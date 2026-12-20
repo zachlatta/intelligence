@@ -1,14 +1,20 @@
 package web
 
 import (
+	"context"
 	"errors"
+	"log"
 	"net/http"
 	"strconv"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/zachlatta/intelligence/internal/accounts"
 	"github.com/zachlatta/intelligence/internal/runcreds"
 	"github.com/zachlatta/intelligence/internal/runtimeimage"
+	"github.com/zachlatta/intelligence/internal/secretbroker"
+	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 // V2 run-credential routes (README, Run credentials). Nothing in V1 calls them: a host agent calls them for a
@@ -197,9 +203,52 @@ func (a *app) mintRunCredential(acct accounts.Account, host string) http.Handler
 			runCredentialError(w, err)
 			return
 		}
+		a.requestRunSecrets(r.Context(), acct.ID, owner.RunID)
 		w.Header().Set("Cache-Control", "no-store")
 		writeJSONStatus(w, http.StatusCreated, credentialJSON{CredentialID: c.ID, Token: tok.Reveal(), Generation: c.Generation,
 			HardExpiresAt: c.HardExpiresAt, IdleTimeoutSeconds: int64(c.IdleTimeout / time.Second)})
+	}
+}
+
+// SecretRequests records what a run requests from the secret broker and what each comes to
+// (secretbroker.Client.Evaluate, the broker's /v1/evaluate).
+type SecretRequests interface {
+	Evaluate(ctx context.Context, account int64, o secretbroker.Owner, reqs []secretbroker.Requested) ([]secretbroker.Decision, error)
+}
+
+// requestRunSecrets is a V2 run container's admission to the secret broker: the PDW access its
+// workflow declares (Definition.PDW), under the account's pdw catalog entry, is requested for the
+// run, so the broker's /pdw/ route finds the request half of requested ∩ granted. A grant is Zach's
+// alone (secret_grants); without one the request comes back ungranted and the run gets no PDW.
+// It never fails the mint: a broker that is down or unset leaves the run without PDW, and says so
+// in the server's log (names and statuses only, never a value).
+func (a *app) requestRunSecrets(ctx context.Context, account int64, run string) {
+	if a.cfg.SecretRequests == nil {
+		return
+	}
+	var access, name string
+	err := a.cfg.DB.QueryRow(ctx, `SELECT coalesce(v.definition->>'pdw', ''), coalesce(c.name, '')
+		FROM workflow_runs r JOIN workflow_versions v ON v.workflow_id = r.workflow_id AND v.version = r.version
+		LEFT JOIN secret_catalog c ON c.account_id = r.account_id AND c.engine = 'pdw'
+		WHERE r.id = $1::uuid AND r.account_id = $2 AND r.runtime = 'container'`, run, account).Scan(&access, &name)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && (name == "" || (access != workflow.PDWRead && access != workflow.PDWWrite))) {
+		return
+	}
+	if err != nil {
+		log.Printf("run %s: reading its declared secrets: %v", run, err)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	ds, err := a.cfg.SecretRequests.Evaluate(ctx, account, secretbroker.Owner{RunID: run}, []secretbroker.Requested{{
+		Name: name, Source: "workflow", Access: access, Why: "The workflow declares pdw: " + access + ".",
+	}})
+	if err != nil {
+		log.Printf("run %s: requesting %s from the secret broker: %v (the run has no PDW access)", run, name, err)
+		return
+	}
+	for _, d := range ds {
+		log.Printf("run %s: secret %s is %s", run, d.Name, d.Status)
 	}
 }
 

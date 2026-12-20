@@ -31,6 +31,9 @@ type hostRunner struct {
 	// TranscriptDir is HOST_RUNNER_TRANSCRIPTS_DIR: where the agents' session files are copied out of
 	// run containers, for the host's agent session ingest; default HOME, off for none.
 	TranscriptDir string
+	// ToolsDir is HOST_RUNNER_TOOLS_DIR: a directory of tools the runtime image does not bake (pdw,
+	// in its bin/), mounted read-only in every run container; unset mounts none.
+	ToolsDir string
 }
 
 // hostRunnerConfig reads HOST_RUNNER and its variables: nil when it is off (the default).
@@ -38,7 +41,7 @@ func hostRunnerConfig(getenv func(string) string, executable func() (string, err
 	switch v := getenv("HOST_RUNNER"); v {
 	case "", "off":
 		for _, k := range []string{"HOST_RUNNER_STATE_DIR", "HOST_RUNNER_GATEWAY_URL", "HOST_RUNNER_GATEWAY_PROXY", "HOST_RUNNER_GATEWAY_ADDRS",
-			"HOST_RUNNER_NFT", "HOST_RUNNER_BINARY", "HOST_RUNNER_TRANSCRIPTS_DIR"} {
+			"HOST_RUNNER_NFT", "HOST_RUNNER_BINARY", "HOST_RUNNER_TRANSCRIPTS_DIR", "HOST_RUNNER_TOOLS_DIR"} {
 			if getenv(k) != "" {
 				return nil, fmt.Errorf("%s is set but HOST_RUNNER is not on", k)
 			}
@@ -69,6 +72,9 @@ func hostRunnerConfig(getenv func(string) string, executable func() (string, err
 			return nil, fmt.Errorf("HOST_RUNNER_TRANSCRIPTS_DIR %q: want an absolute path, or off", v)
 		}
 		r.TranscriptDir = v
+	}
+	if r.ToolsDir = strings.TrimSpace(getenv("HOST_RUNNER_TOOLS_DIR")); r.ToolsDir != "" && !filepath.IsAbs(r.ToolsDir) {
+		return nil, fmt.Errorf("HOST_RUNNER_TOOLS_DIR %q: want an absolute path", r.ToolsDir)
 	}
 	raw := strings.TrimSpace(getenv("HOST_RUNNER_GATEWAY_URL"))
 	u, err := url.Parse(raw)
@@ -171,12 +177,21 @@ func runCheckpointsConfig(getenv func(string) string) (*devbox.ObjectStore, erro
 // runnerManagerConfig is the host's runner.HostConfig, less what needs the running client.
 func (r *hostRunner) managerConfig() runner.HostConfig {
 	return runner.HostConfig{StateDir: r.StateDir, Policy: r.Policy, Binary: r.Binary, GatewayURL: r.GatewayURL,
-		GatewayProxy: r.GatewayProxy, Hosts: r.Hosts, GitName: r.GitName, GitEmail: r.GitEmail, TranscriptDir: r.TranscriptDir, Engine: runner.Docker{},
+		GatewayProxy: r.GatewayProxy, Hosts: r.Hosts, GitName: r.GitName, GitEmail: r.GitEmail, TranscriptDir: r.TranscriptDir, ToolsDir: r.ToolsDir, Engine: runner.Docker{},
 		Network: &netfw.Manager{NFT: r.NFT}}
 }
 
 // gitCredentials is the secret broker's client on socket, or nil when it is unset.
 func gitCredentials(socket string) web.GitCredentials {
+	if socket == "" {
+		return nil
+	}
+	return secretbroker.NewClient(socket)
+}
+
+// secretRequests is the secret broker's client on socket, for V2 admission requests, or nil when
+// it is unset.
+func secretRequests(socket string) web.SecretRequests {
 	if socket == "" {
 		return nil
 	}

@@ -298,8 +298,9 @@ The hierarchy is hosts > workspaces > agents:
   the list price in effect when it started, and is NULL when one has no price: an estimate, as
   subscriptions are not billed per token. No row holds a token, a secret's value or a body.
 - The secret broker's GitHub App engine (V2; nothing in V1 writes or reads them):
-  `workflow_runs.repo_url` (a V2 run's canonical repository, `github.com/<owner>/<repo>`; NULL for
-  V1 runs, whose `repo` stays the checkout's directory), `repo_land_leases` (the per-repository
+  `workflow_runs.repo_url` (a V2 run's canonical repository, `github.com/<owner>/<repo>`, written
+  with its `repo` when it starts or its finder chooses; NULL for V1 runs, whose `repo` stays the
+  checkout's directory, and for a V2 run with no GitHub repository), `repo_land_leases` (the per-repository
   land lease: the run that holds it, when it was taken, its expiry and its release; at most one
   unreleased lease per repository; the land service writes it) and `secret_github_tokens` (each
   installation token the broker minted, beside its `derived_credentials` row: repository, profile
@@ -491,8 +492,9 @@ runtime is refused, and only the routes below write them.
 `intelligence secret-broker` (`internal/secretbroker`) is the one process that holds the upstream
 roots for run secrets: the dedicated Vaultwarden broker account, the PDW issuer token (the pdw
 engine, below) and the GitHub App's private key (GitHub App engine, below). The gateway's secret,
-`/pdw/` and `/git/` routes call it (`secretbroker.Client`); V2 admission and the container socket
-will. It is kept apart from the server three ways:
+`/pdw/` and `/git/` routes call it (`secretbroker.Client`), and so does the server, for V2 admission
+(`/v1/evaluate`) and containers' git credentials (`/v1/github/credential`). It is kept apart from
+the server three ways:
 
 - **Its own database role.** The migration makes the group role `intelligence_secret_broker`; with
   `SECRET_BROKER_DATABASE_URL` set, the server creates or updates that URL's login role as a member
@@ -525,8 +527,11 @@ Policy is `requested ∩ granted`:
   lowers it), narrowing a minting engine's `access` to `read` and expiring. The most specific live
   grant applies: workflow, then repository, then account.
 - `secret_requests` is what a run asked for, from its workflow, its repository or
-  itself: the server will send them at admission (`POST /v1/evaluate` on the socket) once V2
-  admission exists, and each comes back `granted`, `awaiting_approval`, `per_use`, `denied`,
+  itself. The server sends a V2 run's at admission (`POST /v1/evaluate` on the socket), when the host
+  mints its container's run credential: the PDW access its workflow declares (`"pdw"`, V2 workflow
+  runs, below), under the account's pdw catalog entry, with source `workflow`. A broker that is
+  down or unset (`BROKER_SOCKET`) leaves the run without it, and the server logs why; the mint goes
+  on. Each comes back `granted`, `awaiting_approval`, `per_use`, `denied`,
   `ungranted` (an ask for Zach) or `unknown`. A request grants nothing, so a repository file or an injected commit cannot pull a
   secret into a run. A request may strengthen the delivery, never weaken it below the catalog's.
 - `secret_approvals`: a `per_run` grant asks once per run (shown with the run's own approval);
@@ -568,7 +573,8 @@ PDW's master secret and seals it in the broker: `intelligence secret-broker put-
 
 - **Policy.** PDW is a catalog entry with `"engine": "pdw"` (one per account, no vault item or proxy
   rule, delivered by `proxy` only, approval `none` or `per_run`), requested and granted like any
-  other. A workflow that declares `pdw: read` requests it with `"access": "read"`, and a grant may
+  other. A V2 workflow that declares `"pdw": "read"` requests it with `"access": "read"` at
+  admission (`"pdw": "write"` with `"access": "write"`; none, nothing), and a grant may
   pin `read`; either one makes the run's access read (`Decision.access`). Without either it is
   `write`: PDW's own review gate still decides every mutation.
 - **`POST /v1/pdw {gateway_token, host, method, path, rejected_credential_id}`**, for the gateway's
@@ -617,7 +623,8 @@ one repository and to a profile's least permissions, never `workflows`, `adminis
 - **Profiles.** `read`: `contents:read`, `metadata:read`. `land`: `contents:write`,
   `metadata:read`, only while the run holds the repository's live land lease
   (`repo_land_leases`: unreleased and before its expiry).
-- **Which repositories.** The run's own (`workflow_runs.repo_url`), or a catalog entry with engine
+- **Which repositories.** The run's own (`workflow_runs.repo_url`, which the server writes with
+  the run's repository: V2 workflow runs, Repository), or a catalog entry with engine
   `github_app` named after the repository (`github.com/acme/lib`; no vault item or proxy rule;
   approval `none` or `per_run`) that the run requested and was granted, like any catalog entry.
   Anything else is refused with the reason: `<repo> is not granted to this run`.
@@ -1034,8 +1041,8 @@ each CLI behaves behind it.
   (`-broker-socket`, `INTELLIGENCE_GATEWAY_BROKER_SOCKET`, by default the broker's own path) and
   stay in the gateway's memory: `/git/` and `/secrets/` values are cached at most 5 minutes (never
   one a `per_use` approval paid for), `/pdw/` ones not at all. The container authenticates with
-  its `igt_` as the bearer, `x-api-key` or a Basic password (what git's credential helper sends),
-  and each route must be in the token's routes, else 403 (the broker checks again):
+  its `igt_` as the bearer (or as the pdw CLI sends it, `Bearer <client>:<igt_…>`), `x-api-key` or
+  a Basic password (what git's credential helper sends), and each route must be in the token's routes, else 403 (the broker checks again):
   - `/pdw/<path>` (route `pdw`): to PDW, at the origin the broker names, with the run's PDW child
     token (`Authorization: Bearer <client>:<token>`). The broker is asked on every request, with
     its method and path, so a run's PDW access holds (only PDW's tools API, and with read access
@@ -1190,6 +1197,15 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   `ws://localhost/ws` (`runner.PaseoSockURL`): the socket carries the connection, but the daemon
   sees the URL's host as `Host` and its DNS-rebinding guard answers a non-loopback one with 403.
   `paseotest` refuses one the same way.
+- **Tools and PDW.** With `HOST_RUNNER_TOOLS_DIR`, the host's tools directory is mounted read-only
+  at `/opt/intelligence/tools` (its `bin/` is on the image's `PATH`): tools the image does not bake,
+  such as `pdw`. When the run's gateway token carries the `pdw` route (a workflow that declares
+  `"pdw"`), the container gets `INTELLIGENCE_RUNNER_PDW=on`, and the runner starts the Paseo daemon
+  (so every agent) with `PDW_API_URL=<gateway>/pdw`, `PDW_SECRET_TOKEN` the run's gateway token,
+  `PDW_CLIENT_NAME=intelligence-run` and `PDW_NO_AUTO_UPDATE=1`, and no other `PDW_` setting: the
+  agents' `pdw` reaches PDW only through the gateway's `/pdw/` route, which swaps the gateway token
+  for the run's own PDW child token (secret broker's pdw engine), so no PDW credential enters the
+  container.
 - **Agent socket.** `io/agent.sock`, served by the host, forwards only `/v2/git-credential` (to `POST
   /api/v2/run-credentials/git-credential`, with the run credential and the container id added) and
   this run's own `/api/workflow-runs/{id}/(moves|suggestions|answers|answer-resolution|secrets/fetch)`,
@@ -2237,8 +2253,24 @@ a V2 container toggle in the Trigger panel. A V2 workflow's runs start only when
   host directories). The host is optional: empty or `auto` is any container host of the pool, a
   host of the account pins it. A run cannot wait on dependencies yet.
 - **Start.** The run is `queued` in the pool (`scheduler.Enqueue`, with the host as its affinity),
-  with the repository when the project is fixed or the caller named one (an https URL). A pool no
+  with the repository when the project is fixed or the caller named one. A pool no
   host of which could ever take it answers 409.
+- **Repository.** A V2 run's repository has one identity from proposal to broker
+  (`internal/workflow/v2repo.go`). A fixed project, a caller's or run proposal's `repo` and the
+  finder's choice may name it as an https URL (with or without `.git`), a GitHub ssh remote,
+  `github.com/<owner>/<repo>`, or (a caller or proposal only) a directory one of the account's hosts
+  reports, by its origin; each comes to the https URL the container clones (`workflow_runs.repo`,
+  `https://github.com/<owner>/<repo>`) and, for GitHub, the canonical `github.com/<owner>/<repo>`,
+  lower-cased (`workflow_runs.repo_url`), which the secret broker's GitHub App engine compares a
+  container's git credential request with: the run's own repository gets a read token, any other is
+  refused unless granted. A run proposal of a V2 workflow is checked the same way when proposed: its
+  `repo` is resolved and stored as the URL (no host directory check), a workflow with no host may be
+  proposed, and `dependsOn` is refused. A V1 run keeps its host directory and no `repo_url`.
+- **PDW.** A V2 definition may declare `"pdw": "read"` or `"write"` (a V1 one is refused: its agents
+  use the host's own PDW login). Its runs' gateway tokens get the `pdw` route, their admission
+  requests the account's pdw catalog entry with that access (Secret broker), and their containers
+  get the `pdw` CLI set up for the gateway (Run containers, Tools and PDW). PDW is delivered only
+  where a grant meets the request; with no grant the run works without it.
 - **Launch.** Placing it, the pool scheduler calls `Engine.LaunchContainer`, which queues the run's
   `run_container_create` on that host: the newest published runtime image, the run's repository
   and branch (`wf-<workflow>-<task>-<id12>`), the booked CPUs and memory, the providers the
@@ -5364,6 +5396,9 @@ Host (in `~/.config/intelligence/host.env`):
   `~/.local/state/intelligence-runs`. Keep it short: a run's sockets live under it.
 - `HOST_RUNNER_BINARY`: the `intelligence` binary run containers mount read-only; default this one.
 - `HOST_RUNNER_GIT_NAME`, `HOST_RUNNER_GIT_EMAIL`: optional; the committer run containers' git uses.
+- `HOST_RUNNER_TOOLS_DIR`: optional; an absolute directory of tools the runtime image does not bake
+  (`pdw` in its `bin/`), mounted read-only in every run container at `/opt/intelligence/tools`
+  (Run containers (V2), Tools and PDW); unset mounts none.
 - `HOST_RUNNER_TRANSCRIPTS_DIR`: where the agents' session files are copied out of run containers
   (Run containers (V2), Agent transcripts), an absolute path; default `HOME`, so they land among the
   host's own `~/.claude/projects` and `~/.codex/sessions`; `off` copies none.

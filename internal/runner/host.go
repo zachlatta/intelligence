@@ -42,7 +42,10 @@ type HostConfig struct {
 	// Binary is the host's intelligence binary, mounted read-only at /usr/local/bin/intelligence:
 	// the container runs the host's version, as the server expects, as its entrypoint (RunnerBinary).
 	// "" mounts none (the image must have one there).
-	Binary       string
+	Binary string
+	// ToolsDir is a host directory of tools the image does not bake (pdw, in its bin/), mounted
+	// read-only at ToolsDir, so a new pdw needs no image rebuild. "" mounts none.
+	ToolsDir     string
 	GatewayURL   string // INTELLIGENCE_GATEWAY_URL in the container
 	GatewayProxy string // INTELLIGENCE_GATEWAY_PROXY in the container
 	// Hosts are /etc/hosts entries (name:addr) every run container gets: the gateway's names at its
@@ -344,6 +347,9 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 	if spec.NoPaseo {
 		env[EnvPaseo] = "off"
 	}
+	if slices.Contains(spec.Routes, "pdw") {
+		env[EnvPDW] = "on" // the runner points its agents' pdw at the gateway's /pdw/ route
+	}
 	netArgs, err := netfw.ContainerArgs(spec.RunID)
 	if err != nil {
 		return fail(err)
@@ -351,6 +357,9 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 	mounts := []Mount{{Source: work, Target: WorkDir}, {Source: ioDir, Target: IODir}}
 	if m.cfg.Binary != "" {
 		mounts = append(mounts, Mount{Source: m.cfg.Binary, Target: RunnerBinary, ReadOnly: true})
+	}
+	if m.cfg.ToolsDir != "" {
+		mounts = append(mounts, Mount{Source: m.cfg.ToolsDir, Target: ToolsDir, ReadOnly: true})
 	}
 	pids := spec.PidsLimit
 	if pids == 0 {

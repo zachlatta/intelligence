@@ -35,6 +35,8 @@ type v2Rig struct {
 	daemon *paseotest.Daemon
 	state  string // the runner's state directory: each run's directory under it
 	copies string // the host's transcript directory: its agent session ingest reads it
+	eng    *fakeEngine
+	tools  string // the host's tools directory (HOST_RUNNER_TOOLS_DIR): pdw for its containers
 	m      *runner.Manager
 	w      *hostclient.Watcher
 	reg    *fleet.Registry
@@ -79,8 +81,8 @@ func newV2Rig(t *testing.T) *v2Rig {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(state) })
-	copies := t.TempDir()
-	m, err := runner.NewManager(runner.HostConfig{StateDir: state, TranscriptDir: copies, Server: srv.URL, Key: func() (string, error) { return key, nil },
+	copies, tools := t.TempDir(), t.TempDir()
+	m, err := runner.NewManager(runner.HostConfig{StateDir: state, TranscriptDir: copies, ToolsDir: tools, Server: srv.URL, Key: func() (string, error) { return key, nil },
 		Client: s3.srv.Client(), Engine: eng, Network: nw, Policy: netfw.GatewayPolicy(netip.AddrFrom4([4]byte{203, 0, 113, 9})),
 		GatewayURL: "https://gateway.invalid:8443", GitName: "Run", GitEmail: "run@example.com", ReadyTimeout: 30 * time.Second,
 		Heartbeat: time.Hour, Logf: t.Logf})
@@ -88,7 +90,7 @@ func newV2Rig(t *testing.T) *v2Rig {
 		t.Fatal(err)
 	}
 	t.Cleanup(m.Close)
-	return &v2Rig{t: t, d: d, h: h, key: key, repo: (&url.URL{Scheme: "file", Path: bare}).String(), daemon: daemon, state: state, copies: copies, m: m,
+	return &v2Rig{t: t, d: d, h: h, key: key, repo: (&url.URL{Scheme: "file", Path: bare}).String(), daemon: daemon, state: state, copies: copies, tools: tools, eng: eng, m: m,
 		w: &hostclient.Watcher{RunContainers: m}, reg: fleet.New(d.Owner),
 		sched: &scheduler.Scheduler{DB: d.Owner, Launch: h.srv.wf.LaunchContainer, Logf: t.Logf}}
 }

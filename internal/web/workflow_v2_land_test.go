@@ -412,9 +412,10 @@ func TestV2LandTellsTheOtherLiveRunsOnTheRepository(t *testing.T) {
 	if err := g.d.Owner.QueryRow(ctx, `SELECT base_sha, landed_sha FROM repo_land_requests WHERE run_id = $1`, a.id).Scan(&base, &landed); err != nil {
 		t.Fatal(err)
 	}
+	// c may land too before this reads: b then has two notices, and this one is a's.
 	var told string
 	if err := g.d.Owner.QueryRow(ctx, `SELECT args->>'text' FROM commands WHERE kind = 'send_message' AND args->>'agentId' = $1
-		AND args->>'text' LIKE 'Another run landed%'`, b.orch).Scan(&told); err != nil {
+		AND args->>'text' LIKE 'Another run landed%' AND strpos(args->>'text', $2) > 0`, b.orch, "Run "+a.id).Scan(&told); err != nil {
 		t.Fatalf("b's orchestrator was not told: %v", err)
 	}
 	for _, want := range []string{a.id, base[:12] + ".." + landed[:12], "2 files changed", "no files renamed or moved"} {

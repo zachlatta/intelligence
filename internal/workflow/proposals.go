@@ -213,6 +213,16 @@ func (e *Engine) Propose(ctx context.Context, account int64, proposer string, r 
 			r.Workflow = &copy
 			r.Workflow.Deleted, r.Workflow.IsDefault = true, false
 		case "run": // The reviewed workflow is unchanged; approval refuses drift from it.
+			if before.Definition.IsV2() {
+				// A V2 run is checked as it will start (startContainerRunTx): any container host
+				// of the pool, and its repository's URL rather than a host's directory.
+				if err := checkV2RunProposal(ctx, tx, account, before.Definition.normalized(), &r); err != nil {
+					return err
+				}
+				copy := *before
+				r.Workflow = &copy
+				break
+			}
 			if before.Definition.Host == "" {
 				return bad("workflow must name a host before proposing a run")
 			}
@@ -523,4 +533,34 @@ func (e *Engine) DecideWithSecrets(ctx context.Context, account int64, actorUser
 		flushPushes()
 	})
 	return refusal
+}
+
+// checkV2RunProposal checks a run proposal of V2 workflow d as its run will start
+// (startContainerRunTx): the host, if any, is the account's, a V2 run waits on no other run yet,
+// and an explicit repository is resolved now to the URL its container will clone (resolveV2Repo),
+// so the proposal shows, and its approval starts, the repository the secret broker will authorize.
+func checkV2RunProposal(ctx context.Context, tx pgx.Tx, account int64, d Definition, r *ProposalRequest) error {
+	if r.Host == d.Host {
+		r.Host = "" // the workflow's own host is the default, not a choice
+	}
+	if r.Host != "" && r.Host != HostAuto {
+		if err := ownsHost(ctx, tx, account, r.Host); err != nil {
+			return err
+		}
+	}
+	if len(r.DependsOn) > 0 {
+		return bad("a V2 run cannot wait on other runs yet: propose it without dependsOn")
+	}
+	if r.Repo == "" {
+		return nil
+	}
+	if d.Project.Mode != ProjectMatch {
+		return bad("this V2 workflow always works in %s: propose its run without a repo", d.Project.Directory)
+	}
+	clone, err := resolveV2Repo(ctx, tx, account, r.Repo)
+	if err != nil {
+		return err
+	}
+	r.Repo = clone
+	return nil
 }

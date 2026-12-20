@@ -136,6 +136,10 @@ type Config struct {
 	// GitCredentials is the secret broker's client (BROKER_SOCKET), for V2 containers' git
 	// read tokens; nil answers the route 503.
 	GitCredentials GitCredentials
+	// SecretRequests is the secret broker's client (BROKER_SOCKET) for a V2 run container's
+	// admission: the secrets its workflow declares (its PDW access) are requested when the
+	// container's run credential is minted; nil requests none, so the broker grants none.
+	SecretRequests SecretRequests
 	// EmbedSigningKey optionally overrides the HMAC-SHA256 key used to sign presigned MCP App
 	// embed tokens; when empty, a domain-separated key is derived from the server's database
 	// read-only password. EmbedTokenTTL sets how long presigned embed links stay valid (default 24h).

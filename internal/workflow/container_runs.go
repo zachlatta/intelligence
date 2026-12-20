@@ -96,16 +96,23 @@ func (e *Engine) startContainerRunTx(ctx context.Context, tx pgx.Tx, account int
 			return "", err
 		}
 	}
+	// The repository's one identity (v2repo.go): the URL the container clones, and repo_url,
+	// what the secret broker authorizes the container's git credential against.
 	repo, selected := "", false
 	switch d.Project.Mode {
 	case ProjectFixed:
-		repo, selected = d.Project.Directory, true
+		clone, ok := v2RepoURL(d.Project.Directory)
+		if !ok {
+			return "", bad("a V2 workflow's fixed project is its repository's https URL (https://github.com/<owner>/<repo>), not %s", d.Project.Directory)
+		}
+		repo, selected = clone, true
 	case ProjectMatch:
 		if explicitRepo != "" {
-			if !v2Repo(explicitRepo) {
-				return "", bad("a V2 run's repository is its https URL (https://github.com/<owner>/<repo>), not %s", explicitRepo)
+			clone, err := resolveV2Repo(ctx, tx, account, explicitRepo)
+			if err != nil {
+				return "", err
 			}
-			repo, selected = explicitRepo, true
+			repo, selected = clone, true
 		}
 	}
 	title := explicitTitleFrom(ctx)
@@ -125,10 +132,10 @@ func (e *Engine) startContainerRunTx(ctx context.Context, tx pgx.Tx, account int
 	var id string
 	if err := tx.QueryRow(ctx, `INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, task_summary, input, status, queue_reason,
 		created_at, updated_at, repo, requested_repo, project_selected, queued_at_creation, requested_at, answer_expected, priority, host_chosen,
-		host_auto, runtime)
-		VALUES ($1, $2, $3, '', $4, $5, $6, $7, '', $8, $8, $9, $10, $11, true, $12, $13, $14, $15, $16, $17) RETURNING id::text`,
+		host_auto, runtime, repo_url)
+		VALUES ($1, $2, $3, '', $4, $5, $6, $7, '', $8, $8, $9, $10, $11, true, $12, $13, $14, $15, $16, $17, $18) RETURNING id::text`,
 		account, workflowID, version, title, summary, input, Queued, now, repo, explicitRepo, selected, requestedAt, answerExpected,
-		d.EffectivePriority(), affinity != "" && affinity != d.Host, affinity == "", RuntimeContainer).Scan(&id); err != nil {
+		d.EffectivePriority(), affinity != "" && affinity != d.Host, affinity == "", RuntimeContainer, repoURLColumn(repo)).Scan(&id); err != nil {
 		return "", err
 	}
 	r, err := scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.id = $1", id))
@@ -222,7 +229,7 @@ func (e *Engine) createContainer(ctx context.Context, tx pgx.Tx, r run, cpus flo
 		}
 	}
 	args, err := json.Marshal(hostclient.RunContainerCreateArgs{RunID: r.ID, Generation: gen, Image: image, Repo: r.Repo, Branch: branch,
-		CPUs: cpus, MemoryMB: int(mem >> 20), Providers: providers})
+		CPUs: cpus, MemoryMB: int(mem >> 20), Providers: providers, Routes: r.Def.containerRoutes()})
 	if err != nil {
 		return err
 	}
@@ -342,10 +349,13 @@ func (e *Engine) containerProject(ctx context.Context, tx pgx.Tx, r run, choice 
 	repo := strings.TrimSpace(choice)
 	if repo == "none" {
 		repo = ""
-	} else if !v2Repo(repo) {
+	} else if clone, ok := v2RepoURL(repo); ok {
+		repo = clone
+	} else {
 		return "", bad("%q is not a repository's https URL (https://github.com/<owner>/<repo>), or none.", repo)
 	}
-	if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET repo = $2, project_selected = true, updated_at = $3 WHERE id = $1`, r.ID, repo, e.Now()); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET repo = $2, repo_url = $3, project_selected = true, updated_at = $4 WHERE id = $1`,
+		r.ID, repo, repoURLColumn(repo), e.Now()); err != nil {
 		return "", err
 	}
 	r.Repo, r.ProjectSelected = repo, true

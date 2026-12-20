@@ -256,6 +256,29 @@ func TestPDWRouteInjectsTheChildToken(t *testing.T) {
 	}
 }
 
+// TestPDWRouteTakesThePDWCLIsBearer: the pdw CLI sends its client name with its token
+// (Authorization: Bearer <client>:<token>), so a container's pdw, configured with the run's gateway
+// token, reaches the /pdw/ route as is. Only a gateway token after the client name counts, and
+// neither reaches PDW.
+func TestPDWRouteTakesThePDWCLIsBearer(t *testing.T) {
+	t.Parallel()
+	h, toks := newSecretHarness(t, nil, [][]string{{"pdw"}})
+	tok := toks[0]
+	resp, body := h.do(t, "POST", "", "/pdw/api/tools/sql", "intelligence-run:"+tok, strings.NewReader(`{"sql":"select 1"}`))
+	if resp.StatusCode != 200 || body != "ok" {
+		t.Fatalf("the pdw CLI's bearer: %d %s", resp.StatusCode, body)
+	}
+	saw := h.upstreamSaw()
+	if len(saw) != 1 || saw[0].Header.Get("Authorization") != "Bearer run-client:"+h.pdw {
+		t.Fatalf("upstream saw %+v", saw)
+	}
+	for _, bad := range []string{"intelligence-run:not-a-token", "intelligence-run:", ":" + tok + "x"} {
+		if resp, _ := h.do(t, "POST", "", "/pdw/api/tools/sql", bad, strings.NewReader(`{}`)); resp.StatusCode != http.StatusUnauthorized {
+			t.Errorf("bearer %q: %d, want 401", strings.ReplaceAll(bad, tok, "igt_…"), resp.StatusCode)
+		}
+	}
+}
+
 // TestPDWRouteRetriesARefusedToken: PDW answers 401 for a child it no longer knows; the gateway
 // names it to the broker, which mints another, and sends the same request again. The container
 // sees only the second answer.

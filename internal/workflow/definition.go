@@ -42,6 +42,28 @@ type Definition struct {
 	// Signoff is a V2 workflow's sign-off policy (internal/signoff): none, risk (also "") or always.
 	// A V1 workflow names none: its sign-off steps work as they always have.
 	Signoff string `json:"signoff,omitempty"`
+	// PDW is a V2 workflow's PDW access: "" (none), read or write. Its runs request the account's
+	// pdw secret catalog entry with that access when their container is admitted, and their
+	// gateway tokens carry the pdw route; the secret broker gives a run PDW only where a grant
+	// meets that request (requested ∩ granted). A V1 workflow names none: its agents use the
+	// host's own PDW login.
+	PDW string `json:"pdw,omitempty"`
+}
+
+// A V2 workflow's PDW access (Definition.PDW).
+const (
+	PDWRead  = "read"
+	PDWWrite = "write"
+)
+
+// containerRoutes are the secret-injection routes a V2 run's gateway token allows: pdw when the
+// workflow declares PDW access. A container reaches its own repository through git's credential
+// helper (the broker's github_app engine), and a land derives its own git and land token.
+func (d Definition) containerRoutes() []string {
+	if d.IsV2() && (d.PDW == PDWRead || d.PDW == PDWWrite) {
+		return []string{"pdw"}
+	}
+	return nil
 }
 
 // SignoffPolicy is the sign-off policy runs of d follow: "" for a V1 workflow, else the one it
@@ -259,6 +281,10 @@ func (d Definition) Validate() error {
 		return fmt.Errorf("host %q is not a host's name", d.Host)
 	case d.IsV2() && d.Project.Mode == ProjectFixed && !v2Repo(d.Project.Directory):
 		return errors.New("a V2 workflow's fixed project is its repository's https URL (https://github.com/<owner>/<repo>): its runs clone it in their own container")
+	case d.PDW != "" && d.PDW != PDWRead && d.PDW != PDWWrite:
+		return fmt.Errorf("pdw %q: want %s or %s (or leave it empty for no PDW access)", d.PDW, PDWRead, PDWWrite)
+	case d.PDW != "" && !d.IsV2():
+		return errors.New("only a V2 workflow declares pdw access: a V1 run's agents use the host's own PDW login")
 	case d.IsV2() && d.Project.Mode == ProjectMap:
 		return errors.New("a V2 workflow cannot map its project yet: mapped routes are host directories")
 	case d.Trigger != TriggerTask && d.Trigger != TriggerManual && d.Trigger != TriggerEmail && d.Trigger != TriggerVoiceMemo:

@@ -440,3 +440,52 @@ func TestSuperviseWithoutARepository(t *testing.T) {
 		t.Fatal("cloned with no repository")
 	}
 }
+
+// A run whose gateway token carries the pdw route (INTELLIGENCE_RUNNER_PDW=on) starts its agents
+// with the pdw CLI pointed at the gateway's /pdw/ route and signed in with the run's gateway token:
+// the gateway swaps it for the run's own PDW child token, so no PDW credential enters the
+// container. Without the route the agents get no PDW settings at all, whatever the image had.
+func TestPaseoEnvPointsPDWAtTheGateway(t *testing.T) {
+	t.Parallel()
+	tok := "igt_" + strings.Repeat("b", 43)
+	cfg := func(pdw string) *Config {
+		env := map[string]string{EnvRunID: testRun, EnvRepo: "https://github.com/example-org/example-repo", EnvBranch: "wf-task-1", EnvPDW: pdw}
+		c, err := ConfigFromEnv(func(k string) string { return env[k] })
+		if err != nil {
+			t.Fatal(err)
+		}
+		root := t.TempDir()
+		c.IO, c.Work = filepath.Join(root, "io"), filepath.Join(root, "work")
+		c.Environ = []string{"PATH=/usr/bin", "INTELLIGENCE_GATEWAY_URL=https://gateway.example.com:8443/", "PDW_API_URL=https://stale.example.com"}
+		if err := os.MkdirAll(c.IO, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		gw, _ := json.Marshal(GatewayToken{Token: tok, ExpiresAt: time.Unix(2000000000, 0)})
+		if err := os.WriteFile(filepath.Join(c.IO, GatewayName), gw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return &c
+	}
+	env, err := cfg("on").paseoEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, kv := range []string{"PDW_API_URL=https://gateway.example.com:8443/pdw", "PDW_SECRET_TOKEN=" + tok,
+		"PDW_CLIENT_NAME=intelligence-run", "PDW_NO_AUTO_UPDATE=1"} {
+		if !envHas(env, kv) {
+			t.Errorf("with the pdw route the agents lack %s", strings.ReplaceAll(kv, tok, "igt_…"))
+		}
+	}
+	if envHas(env, "PDW_API_URL=https://stale.example.com") {
+		t.Error("the image's PDW_API_URL survived")
+	}
+	env, err = cfg("").paseoEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range env {
+		if strings.HasPrefix(e, "PDW_") {
+			t.Errorf("without the pdw route the agents got %s", strings.ReplaceAll(e, tok, "igt_…"))
+		}
+	}
+}

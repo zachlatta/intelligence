@@ -1,0 +1,84 @@
+package workflow
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+)
+
+// A V2 run's repository has one identity from proposal to broker: the https URL its container
+// clones, and the canonical github.com/<owner>/<repo> the secret broker authorizes
+// (workflow_runs.repo_url). Every way a caller may name a GitHub repository comes to the same pair.
+func TestV2RepoIdentity(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ in, clone, canonical string }{
+		{"https://github.com/example-org/example-repo", "https://github.com/example-org/example-repo", "github.com/example-org/example-repo"},
+		{"https://github.com/Example-Org/Example-Repo.git", "https://github.com/Example-Org/Example-Repo", "github.com/example-org/example-repo"},
+		{"https://github.com/example-org/example-repo/", "https://github.com/example-org/example-repo", "github.com/example-org/example-repo"},
+		{"https://GitHub.com/example-org/example-repo", "https://github.com/example-org/example-repo", "github.com/example-org/example-repo"},
+		{"git" + "@github.com:example-org/example-repo.git", "https://github.com/example-org/example-repo", "github.com/example-org/example-repo"},
+		{"ssh://git" + "@github.com/example-org/example-repo.git", "https://github.com/example-org/example-repo", "github.com/example-org/example-repo"},
+		{"github.com/example-org/example-repo", "https://github.com/example-org/example-repo", "github.com/example-org/example-repo"},
+		{"  https://github.com/example-org/my.repo_1  ", "https://github.com/example-org/my.repo_1", "github.com/example-org/my.repo_1"},
+		// Another forge clones, but the broker mints only GitHub App tokens: no repo_url.
+		{"https://git.example.com/example-org/example-repo", "https://git.example.com/example-org/example-repo", ""},
+		// A local mirror (tests): clones, no repo_url.
+		{"file:///srv/mirrors/example-repo.git", "file:///srv/mirrors/example-repo.git", ""},
+	} {
+		clone, ok := v2RepoURL(tc.in)
+		if !ok || clone != tc.clone {
+			t.Errorf("v2RepoURL(%q) = %q, %v; want %q", tc.in, clone, ok, tc.clone)
+			continue
+		}
+		if got := canonicalRepo(clone); got != tc.canonical {
+			t.Errorf("canonicalRepo(%q) = %q, want %q", clone, got, tc.canonical)
+		}
+	}
+	for _, in := range []string{
+		"", "none", "/srv/example-repo", "example-repo", "github.com/example-org",
+		"https://github.com/example-org", "https://github.com/example-org/example-repo/tree/main",
+		"https://user:pw" + "@github.com/example-org/example-repo", "https://github.com/example-org/example-repo?x=1",
+		"http://github.com/example-org/example-repo", "https://github.com/-bad/example-repo",
+		"https://github.com/example-org/..", "git" + "@gitlab.example.com:example-org/example-repo.git",
+	} {
+		if clone, ok := v2RepoURL(in); ok {
+			t.Errorf("v2RepoURL(%q) = %q, want refused", in, clone)
+		}
+	}
+}
+
+// A V2 workflow may declare its PDW access: read or write, which its runs request from the
+// secret broker and which puts the pdw route on their gateway tokens. A V1 workflow cannot: its
+// agents use the host's own PDW login, as before.
+func TestDefinitionPDW(t *testing.T) {
+	t.Parallel()
+	base := func(runtime, pdw string) Definition {
+		return Definition{Host: "host-a", Trigger: TriggerTask, Runtime: runtime, PDW: pdw,
+			Project:      Project{Mode: ProjectFixed, Directory: "https://github.com/example-org/example-repo"},
+			Orchestrator: Orchestrator{Provider: "claude", Model: "claude-opus-5-5", Instructions: "Run it."},
+			Steps:        []Step{{ID: "a", Kind: KindStep, Title: "A", Instructions: "Do it."}}}
+	}
+	for _, pdw := range []string{"", PDWRead, PDWWrite} {
+		if err := base(RuntimeV2, pdw).Validate(); err != nil {
+			t.Errorf("V2 with pdw %q: %v", pdw, err)
+		}
+	}
+	if err := base(RuntimeV2, "admin").Validate(); err == nil || !strings.Contains(err.Error(), "pdw") {
+		t.Errorf("pdw admin: %v", err)
+	}
+	v1 := base("", PDWRead)
+	v1.Project.Directory = "/srv/example-repo"
+	if err := v1.Validate(); err == nil || !strings.Contains(err.Error(), "V2") {
+		t.Errorf("a V1 workflow declaring pdw: %v", err)
+	}
+	raw, _ := json.Marshal(base(RuntimeV2, ""))
+	if strings.Contains(string(raw), `"pdw"`) {
+		t.Errorf("unset pdw serialized: %s", raw)
+	}
+	if got := base(RuntimeV2, PDWRead).containerRoutes(); strings.Join(got, ",") != "pdw" {
+		t.Errorf("routes with pdw read: %v", got)
+	}
+	if got := base(RuntimeV2, "").containerRoutes(); len(got) != 0 {
+		t.Errorf("routes without pdw: %v", got)
+	}
+}

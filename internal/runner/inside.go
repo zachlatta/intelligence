@@ -46,6 +46,11 @@ const PaseoSockURL = "ws://localhost/ws"
 // its entrypoint.
 const RunnerBinary = "/usr/local/bin/intelligence"
 
+// ToolsDir is where a run container finds the host's tools directory (HOST_RUNNER_TOOLS_DIR),
+// read-only: tools the runtime image does not bake, such as pdw, in its bin/, which the image's
+// PATH names (Dockerfile.runner).
+const ToolsDir = "/opt/intelligence/tools"
+
 // Paths and names inside a run container.
 const (
 	IODir         = "/run/intelligence/sock" // the run's io directory, shared with the host
@@ -76,6 +81,7 @@ const (
 	EnvGitName    = "INTELLIGENCE_RUNNER_GIT_NAME"
 	EnvGitEmail   = "INTELLIGENCE_RUNNER_GIT_EMAIL"
 	EnvRuntimeEnv = "INTELLIGENCE_RUNNER_RUNTIME_ENV" // the image's login renderer (default intelligence-runtime-env)
+	EnvPDW        = "INTELLIGENCE_RUNNER_PDW"         // "on": the run's gateway token carries the pdw route
 )
 
 // Phases a run container reports (run_containers.phase).
@@ -125,13 +131,16 @@ type File struct {
 
 // Config is what Supervise needs, from the environment (ConfigFromEnv).
 type Config struct {
-	RunID    string
-	Repo     string // clone URL
-	Branch   string
-	Base     string
-	IO       string
-	Work     string
-	Paseo    bool
+	RunID  string
+	Repo   string // clone URL
+	Branch string
+	Base   string
+	IO     string
+	Work   string
+	Paseo  bool
+	// PDW is whether the run's gateway token carries the pdw route: its agents' pdw CLI then
+	// reaches PDW through the gateway's /pdw/ route with the run's gateway token (paseoEnv).
+	PDW      bool
 	GitName  string
 	GitEmail string
 	// RuntimeEnv renders the agent CLIs' logins from the gateway token and runs a command
@@ -194,7 +203,7 @@ func CloneURL(raw string) (string, string, error) {
 // git as arguments.
 func ConfigFromEnv(getenv func(string) string) (Config, error) {
 	c := Config{RunID: getenv(EnvRunID), Repo: getenv(EnvRepo), Branch: getenv(EnvBranch), Base: getenv(EnvBase),
-		IO: getenv(EnvIO), Work: getenv(EnvWork), Paseo: getenv(EnvPaseo) != "off", GitName: getenv(EnvGitName),
+		IO: getenv(EnvIO), Work: getenv(EnvWork), Paseo: getenv(EnvPaseo) != "off", PDW: getenv(EnvPDW) == "on", GitName: getenv(EnvGitName),
 		GitEmail: getenv(EnvGitEmail), RuntimeEnv: getenv(EnvRuntimeEnv)}
 	if c.IO == "" {
 		c.IO = IODir
@@ -831,8 +840,24 @@ func (c *Config) paseoEnv() ([]string, error) {
 	if g.Token != "" {
 		set = append(set, "INTELLIGENCE_RUN_TOKEN="+g.Token, fmt.Sprintf("INTELLIGENCE_RUN_TOKEN_EXPIRES_AT=%d", g.ExpiresAt.Unix()))
 	}
-	return withEnv(c.environ(), set...), nil
+	// No PDW settings but the run's own: the pdw CLI at the gateway's /pdw/ route, signed in with
+	// the gateway token, which the gateway swaps for the run's PDW child token (the secret
+	// broker's pdw engine). It sends Bearer <client>:<token>, which the route takes.
+	var env []string
+	for _, kv := range c.environ() {
+		if !strings.HasPrefix(kv, "PDW_") {
+			env = append(env, kv)
+		}
+	}
+	if gw := strings.TrimRight(envOf(env, "INTELLIGENCE_GATEWAY_URL"), "/"); c.PDW && gw != "" && g.Token != "" {
+		set = append(set, "PDW_API_URL="+gw+"/pdw", "PDW_SECRET_TOKEN="+g.Token, "PDW_CLIENT_NAME="+PDWClientName, "PDW_NO_AUTO_UPDATE=1")
+	}
+	return withEnv(env, set...), nil
 }
+
+// PDWClientName is the client name a run container's pdw CLI sends (the gateway replaces it with
+// the run's PDW child's own).
+const PDWClientName = "intelligence-run"
 
 func (c *Config) startPaseo(ctx context.Context, home string, env []string) error {
 	if c.StartPaseo != nil {

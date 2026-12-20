@@ -378,7 +378,8 @@ func orSlash(p string) string {
 }
 
 // secretClientToken is the gateway token the client sent: its bearer, a Basic password (or
-// user) that is one (git, through a credential helper), else its x-api-key.
+// user) that is one (git, through a credential helper), else its x-api-key. A bearer of the pdw
+// CLI's shape, <client>:<token>, is its token: a container's pdw sends the run's gateway token so.
 func secretClientToken(r *http.Request) string {
 	if user, pass, ok := r.BasicAuth(); ok {
 		if strings.HasPrefix(pass, "igt_") {
@@ -386,7 +387,11 @@ func secretClientToken(r *http.Request) string {
 		}
 		return user
 	}
-	return clientToken(r)
+	tok := clientToken(r)
+	if _, after, ok := strings.Cut(tok, ":"); ok && strings.HasPrefix(after, "igt_") {
+		return after
+	}
+	return tok
 }
 
 // secretError is a gateway-made error on a secret route: plain text for git (which prints it),

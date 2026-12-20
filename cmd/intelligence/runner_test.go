@@ -38,9 +38,23 @@ func TestHostRunnerConfig(t *testing.T) {
 			t.Fatalf("HOST_RUNNER_TRANSCRIPTS_DIR=%s: %+v %v", v, r, err)
 		}
 	}
+	// Tools the image does not bake (pdw): none unless HOST_RUNNER_TOOLS_DIR names a directory.
+	if r.managerConfig().ToolsDir != "" {
+		t.Fatalf("a tools directory by default: %q", r.managerConfig().ToolsDir)
+	}
+	withTools := map[string]string{"HOST_RUNNER_TOOLS_DIR": "/srv/intelligence-tools"}
+	for k2, v2 := range on {
+		withTools[k2] = v2
+	}
+	if r, err := hostRunnerConfig(env(withTools), exe); err != nil || r.managerConfig().ToolsDir != "/srv/intelligence-tools" {
+		t.Fatalf("HOST_RUNNER_TOOLS_DIR: %+v %v", r, err)
+	}
+	if _, err := hostRunnerConfig(env(map[string]string{"HOST_RUNNER_TOOLS_DIR": "/srv/intelligence-tools"}), exe); err == nil {
+		t.Fatal("HOST_RUNNER_TOOLS_DIR without HOST_RUNNER=on was accepted")
+	}
 	for k, v := range map[string]string{"HOST_RUNNER": "yes", "HOST_RUNNER_GATEWAY_URL": "ftp://gw", "HOST_RUNNER_GATEWAY_ADDRS": "",
 		"HOST_RUNNER_STATE_DIR": "relative", "HOST_RUNNER_GATEWAY_PROXY": "nope",
-		"HOST_RUNNER_TRANSCRIPTS_DIR": "relative"} {
+		"HOST_RUNNER_TRANSCRIPTS_DIR": "relative", "HOST_RUNNER_TOOLS_DIR": "relative"} {
 		bad := map[string]string{}
 		for k2, v2 := range on {
 			bad[k2] = v2

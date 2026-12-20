@@ -1,0 +1,299 @@
+package web
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/runner"
+	"github.com/zachlatta/intelligence/internal/secretbroker"
+	"github.com/zachlatta/intelligence/internal/workflow"
+)
+
+// fakeSecretRequests is the secret broker's Evaluate, recording what each run asked for.
+type fakeSecretRequests struct {
+	mu   sync.Mutex
+	reqs map[string][]secretbroker.Requested // by run
+	acct []int64
+}
+
+func (f *fakeSecretRequests) Evaluate(_ context.Context, account int64, o secretbroker.Owner, reqs []secretbroker.Requested) ([]secretbroker.Decision, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.reqs == nil {
+		f.reqs = map[string][]secretbroker.Requested{}
+	}
+	f.reqs[o.RunID] = append(f.reqs[o.RunID], reqs...)
+	f.acct = append(f.acct, account)
+	var out []secretbroker.Decision
+	for _, r := range reqs {
+		out = append(out, secretbroker.Decision{Name: r.Name, Status: "ungranted"})
+	}
+	return out, nil
+}
+
+func (f *fakeSecretRequests) of(run string) []secretbroker.Requested {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.reqs[run]
+}
+
+// v2RunRepo is a run's repository as the container clones it and as the secret broker authorizes
+// it ("" for NULL).
+func (g *v2Rig) v2RunRepo(run string) (repo, repoURL string) {
+	g.t.Helper()
+	if err := g.d.Owner.QueryRow(g.t.Context(), `SELECT repo, coalesce(repo_url, '') FROM workflow_runs WHERE id = $1`, run).Scan(&repo, &repoURL); err != nil {
+		g.t.Fatal(err)
+	}
+	return repo, repoURL
+}
+
+// createArgs is the newest generation's create command: the finder's choice queues a second one.
+func (g *v2Rig) createArgs(run string) hostclient.RunContainerCreateArgs {
+	g.t.Helper()
+	var raw json.RawMessage
+	if err := g.d.Owner.QueryRow(g.t.Context(), `SELECT args FROM commands WHERE kind = 'run_container_create' AND args->>'runId' = $1
+		ORDER BY created_at DESC LIMIT 1`, run).Scan(&raw); err != nil {
+		g.t.Fatal(err)
+	}
+	var a hostclient.RunContainerCreateArgs
+	if err := json.Unmarshal(raw, &a); err != nil {
+		g.t.Fatal(err)
+	}
+	return a
+}
+
+// reportRepos has host-a report a checkout of each directory with its origin, as its Paseo daemon
+// does (hosts.projects, read through host_repositories).
+func (g *v2Rig) reportRepos(dirOrigin map[string]string) {
+	g.t.Helper()
+	var projects []map[string]string
+	for dir, origin := range dirOrigin {
+		projects = append(projects, map[string]string{"kind": "git", "directory": dir, "name": dir[strings.LastIndex(dir, "/")+1:], "originUrl": origin})
+	}
+	b, _ := json.Marshal(projects)
+	if _, err := g.d.Owner.Exec(g.t.Context(), `UPDATE hosts SET projects = $1 WHERE name = 'host-a'`, b); err != nil {
+		g.t.Fatal(err)
+	}
+}
+
+// A fixed V2 project's run carries the repository's one identity: the https URL its container
+// clones and the canonical github.com/<owner>/<repo> the secret broker authorizes the
+// container's git credential against (workflow_runs.repo_url). Before, the launcher wrote only
+// repo and the broker read only repo_url, so no run could read its own private repository.
+func TestV2FixedRunCarriesRepoURL(t *testing.T) {
+	t.Parallel()
+	g := newV2Rig(t)
+	wf := g.workflow("Fixed", v2Definition(workflow.Project{Mode: workflow.ProjectFixed, Directory: "https://github.com/Example-Org/Example-Repo.git"}))
+	run := g.start(wf, "Fix the README")
+	repo, repoURL := g.v2RunRepo(run)
+	if repo != "https://github.com/Example-Org/Example-Repo" || repoURL != "github.com/example-org/example-repo" {
+		t.Fatalf("repo %q repo_url %q", repo, repoURL)
+	}
+	g.pass()
+	if a := g.createArgs(run); a.Repo != repo || len(a.Routes) != 0 {
+		t.Fatalf("run_container_create repo %q routes %v: a workflow without pdw gets no secret routes", a.Repo, a.Routes)
+	}
+}
+
+// A run started with an explicit repository resolves it to the same identity, in any form a
+// caller names it: an https URL, a GitHub ssh remote, or a directory a host of the account
+// reports (what V1 proposals and agents name), by its origin. A directory no host reports with a
+// GitHub origin is refused, and so is a V1-style relative name.
+func TestV2ExplicitRepoResolves(t *testing.T) {
+	t.Parallel()
+	g := newV2Rig(t)
+	g.reportRepos(map[string]string{
+		"/srv/example-repo": "git" + "@github.com:example-org/example-repo.git",
+		"/srv/local-only":   "",
+	})
+	wf := g.workflow("Match", v2Definition(workflow.Project{Mode: workflow.ProjectMatch, Provider: "claude", Instructions: "Pick the repository."}))
+	startWith := func(repo string) (int, string) {
+		body, _ := json.Marshal(map[string]string{"workflowId": wf, "input": "Fix it", "repo": repo})
+		rec := call(t, g.h, http.MethodPost, "/api/workflow-runs", string(body), sameOriginFetch)
+		var out struct {
+			ID string `json:"id"`
+		}
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		if out.ID == "" {
+			return rec.Code, rec.Body.String()
+		}
+		return rec.Code, out.ID
+	}
+	for _, in := range []string{"/srv/example-repo", "git" + "@github.com:example-org/example-repo.git", "https://github.com/example-org/example-repo.git"} {
+		code, run := startWith(in)
+		if code/100 != 2 {
+			t.Fatalf("repo %q: %d %s", in, code, run)
+		}
+		repo, repoURL := g.v2RunRepo(run)
+		if repo != "https://github.com/example-org/example-repo" || repoURL != "github.com/example-org/example-repo" {
+			t.Fatalf("repo %q: run repo %q repo_url %q", in, repo, repoURL)
+		}
+	}
+	for _, in := range []string{"/srv/local-only", "/srv/unknown", "example-repo"} {
+		if code, body := startWith(in); code != http.StatusBadRequest {
+			t.Fatalf("repo %q: %d %s, want 400", in, code, body)
+		}
+	}
+}
+
+// The project finder's choice sets repo_url with the repository, and none clears both.
+func TestV2FinderChoiceSetsRepoURL(t *testing.T) {
+	t.Parallel()
+	g := newV2Rig(t)
+	wf := g.workflow("Find", v2Definition(workflow.Project{Mode: workflow.ProjectMatch, Provider: "claude", Instructions: "Pick the repository."}))
+	run := g.start(wf, "Fix the README")
+	g.pass()
+	if kinds := g.deliver(); strings.Join(kinds, ",") != "run_container_create,create_agent" {
+		t.Fatalf("host-a ran %v", kinds)
+	}
+	g.move(run, `{"move":"project","directory":"https://github.com/Example-Org/Example-Repo.git"}`)
+	repo, repoURL := g.v2RunRepo(run)
+	if repo != "https://github.com/Example-Org/Example-Repo" || repoURL != "github.com/example-org/example-repo" {
+		t.Fatalf("after the finder's choice: repo %q repo_url %q", repo, repoURL)
+	}
+	if a := g.createArgs(run); a.Repo != repo || a.Generation != 1 {
+		t.Fatalf("the next generation clones %q (generation %d)", a.Repo, a.Generation)
+	}
+}
+
+// A V2 workflow that declares PDW access gives its runs' gateway tokens the pdw route, and its
+// containers the pdw CLI (the host's tools directory, read-only) set up to reach PDW through the
+// gateway; a workflow without it gets neither the route nor the PDW settings.
+func TestV2PDWWorkflowGetsThePDWRoute(t *testing.T) {
+	t.Parallel()
+	g := newV2Rig(t)
+	d := v2Definition(workflow.Project{Mode: workflow.ProjectFixed, Directory: g.repo})
+	d.PDW = workflow.PDWRead
+	run := g.start(g.workflow("PDW", d), "Read the warehouse")
+	plain := g.start(g.workflow("No PDW", v2Definition(workflow.Project{Mode: workflow.ProjectFixed, Directory: g.repo})), "Fix it")
+	g.pass()
+	if a := g.createArgs(run); strings.Join(a.Routes, ",") != "pdw" {
+		t.Fatalf("routes %v, want pdw", a.Routes)
+	}
+	g.deliver()
+	spec := func(run string) runner.ContainerSpec {
+		g.t.Helper()
+		eng := g.eng
+		eng.mu.Lock()
+		defer eng.mu.Unlock()
+		for _, s := range eng.specs {
+			if s.Labels[runner.LabelRun] == run {
+				return s
+			}
+		}
+		t.Fatalf("no container for run %s", run)
+		return runner.ContainerSpec{}
+	}
+	s := spec(run)
+	if s.Env[runner.EnvPDW] != "on" {
+		t.Fatalf("the PDW run's container env %v lacks %s=on", s.Env, runner.EnvPDW)
+	}
+	tools := false
+	for _, m := range s.Mounts {
+		if m.Target == runner.ToolsDir && m.Source == g.tools && m.ReadOnly {
+			tools = true
+		}
+	}
+	if !tools {
+		t.Fatalf("the container's mounts %+v lack the host's tools directory, read-only at %s", s.Mounts, runner.ToolsDir)
+	}
+	if v, ok := spec(plain).Env[runner.EnvPDW]; ok {
+		t.Fatalf("a run without pdw has %s=%q", runner.EnvPDW, v)
+	}
+}
+
+// A run proposal for a V2 workflow is checked as a V2 run will be: a workflow with no host (any
+// container host) can be proposed, and its repo is the repository's URL, or a directory a host of
+// the account reports, resolved by its origin, not a directory on the workflow's host. Approval
+// starts the run with the repository's one identity.
+func TestV2RunProposalRepo(t *testing.T) {
+	t.Parallel()
+	g := newV2Rig(t)
+	g.reportRepos(map[string]string{"/srv/example-repo": "https://github.com/example-org/example-repo.git"})
+	d := v2Definition(workflow.Project{Mode: workflow.ProjectMatch, Provider: "claude", Instructions: "Pick the repository."})
+	d.Host, d.Runtime = "", workflow.RuntimeV2
+	body, _ := json.Marshal(map[string]any{"name": "Any host", "definition": d})
+	rec := call(t, g.h, http.MethodPost, "/api/workflows", string(body), sameOriginFetch)
+	var created struct {
+		ID string `json:"id"`
+	}
+	if _ = json.Unmarshal(rec.Body.Bytes(), &created); rec.Code != http.StatusCreated || created.ID == "" {
+		t.Fatalf("create workflow: %d %s", rec.Code, rec.Body)
+	}
+	wf := created.ID
+	propose := func(repo string) (int, string) {
+		b, _ := json.Marshal(map[string]any{"operation": "run", "workflowId": wf, "input": "Fix it", "summary": "Fix it", "repo": repo})
+		rec := call(t, anon(g.h), http.MethodPost, "/api/workflow-proposals", string(b), map[string]string{"Authorization": "Bearer " + g.key})
+		var p struct{ ID string }
+		_ = json.Unmarshal(rec.Body.Bytes(), &p)
+		if p.ID == "" {
+			return rec.Code, rec.Body.String()
+		}
+		return rec.Code, p.ID
+	}
+	for _, in := range []string{"https://github.com/example-org/example-repo", "/srv/example-repo"} {
+		code, id := propose(in)
+		if code != http.StatusCreated {
+			t.Fatalf("propose repo %q: %d %s", in, code, id)
+		}
+		if rec := call(t, g.h, http.MethodPost, "/api/workflow-proposals/"+id+"/approve", `{}`, sameOriginFetch); rec.Code != http.StatusOK {
+			t.Fatalf("approve repo %q: %d %s", in, rec.Code, rec.Body)
+		}
+		var run string
+		if err := g.d.Owner.QueryRow(t.Context(), `SELECT started_run_id::text FROM workflow_proposals WHERE id = $1`, id).Scan(&run); err != nil {
+			t.Fatal(err)
+		}
+		repo, repoURL := g.v2RunRepo(run)
+		if repo != "https://github.com/example-org/example-repo" || repoURL != "github.com/example-org/example-repo" {
+			t.Fatalf("proposed repo %q: run repo %q repo_url %q", in, repo, repoURL)
+		}
+	}
+	if code, body := propose("/srv/unknown"); code != http.StatusBadRequest {
+		t.Fatalf("an unreported directory: %d %s, want 400", code, body)
+	}
+}
+
+// When a run container is admitted (its host mints its run credential), the server asks the
+// secret broker for the PDW access the workflow declares, under the account's pdw catalog entry:
+// the request half of requested ∩ granted, which the broker's /pdw/ route checks. A workflow that
+// declares none, or an account with no pdw entry, asks for nothing.
+func TestV2AdmissionRequestsDeclaredPDW(t *testing.T) {
+	t.Parallel()
+	g := newV2Rig(t)
+	ctx := t.Context()
+	f := &fakeSecretRequests{}
+	g.h.srv.cfg.SecretRequests = f
+	d := v2Definition(workflow.Project{Mode: workflow.ProjectMatch, Provider: "claude", Instructions: "Pick the repository."})
+	d.PDW = workflow.PDWRead
+	withPDW := g.workflow("PDW", d)
+	without := g.workflow("No PDW", v2Definition(workflow.Project{Mode: workflow.ProjectMatch, Provider: "claude", Instructions: "Pick the repository."}))
+
+	// No pdw catalog entry yet: nothing to ask for.
+	early := g.start(withPDW, "Read the warehouse")
+	g.pass()
+	g.deliver()
+	if got := f.of(early); len(got) != 0 {
+		t.Fatalf("with no pdw catalog entry the run asked for %+v", got)
+	}
+
+	if _, err := g.d.Owner.Exec(ctx, `INSERT INTO secret_catalog (account_id, name, engine, delivery_default, sensitivity)
+		SELECT account_id, 'example/pdw', 'pdw', 'proxy', 'high' FROM workflow_runs WHERE id = $1`, early); err != nil {
+		t.Fatal(err)
+	}
+	run := g.start(withPDW, "Read the warehouse")
+	plain := g.start(without, "Fix the README")
+	g.pass()
+	g.deliver()
+	got := f.of(run)
+	if len(got) != 1 || got[0].Name != "example/pdw" || got[0].Access != "read" || got[0].Source != "workflow" {
+		t.Fatalf("the PDW run asked for %+v, want example/pdw read from its workflow", got)
+	}
+	if got := f.of(plain); len(got) != 0 {
+		t.Fatalf("a workflow without pdw asked for %+v", got)
+	}
+}
