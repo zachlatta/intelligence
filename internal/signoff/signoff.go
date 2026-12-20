@@ -3,7 +3,8 @@
 // rules and an independent classifier of the change's content both have to call the change low
 // risk for it to be approved without Zach. A step's requireHumanSignoff always needs him.
 //
-// The change is what the run would land: its commits past its base and its uncommitted work, as
+// The change is what the run would land: its commits and uncommitted work since its merge base with
+// its base branch (work the base branch gained meanwhile is not the run's), as
 // the runner reads them from the run's checkout at the checkpoint it takes on entering the step
 // (runner.WriteCheckpoint), never as the run's own agents describe it.
 package signoff
@@ -48,6 +49,14 @@ type Diff struct {
 	Added string `json:"added,omitempty"`
 	// Truncated says Files or Added was cut at its limit: the classifier did not see everything.
 	Truncated bool `json:"truncated,omitempty"`
+	// Base is the commit the change was read from: the merge base of the run's HEAD and its base
+	// branch, so work already on the base branch is not counted as the run's ("" from an older
+	// runner, which read it from the base branch's tip).
+	Base string `json:"base,omitempty"`
+	// Hold is why the runner could not tell the run's own change apart with confidence (no or
+	// several merge bases, a base branch reset under the run, work both sides changed, a shallow
+	// checkout): each needs a human.
+	Hold []string `json:"hold,omitempty"`
 }
 
 // File is one changed path: Status is git's (A, M, D, R, C, T), OldPath a rename's or copy's
@@ -85,6 +94,8 @@ func Decide(ctx context.Context, policy string, requireHuman bool, d *Diff, c Cl
 		return Decision{Reasons: []string{"signoff: none"}}
 	case d == nil:
 		return Decision{Human: true, Reasons: []string{"the change could not be read, so its risk is unknown"}}
+	case len(d.Hold) > 0:
+		return Decision{Human: true, Reasons: append(slices.Clone(d.Hold), PathRules(d)...)}
 	case len(d.Files) == 0 && !d.Truncated:
 		return Decision{Reasons: []string{"no changes to land"}}
 	}

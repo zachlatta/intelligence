@@ -191,3 +191,30 @@ func TestCheckPolicy(t *testing.T) {
 		t.Errorf("sometimes: %v", err)
 	}
 }
+
+// A change whose review the runner could not pin to one clear ancestor (Diff.Hold: no or several
+// merge bases, a reset base branch, work both sides changed) needs a human, even when it is empty
+// or its paths and content look harmless; the classifier is not asked. Only policy none, Zach's
+// own choice, still approves it.
+func TestDecideHoldNeedsAHuman(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	for _, d := range []*Diff{
+		{Files: []File{{Path: "docs/a.md", Status: "M", Added: 1}}, Hold: []string{"ancestry: two merge bases"}},
+		{Files: []File{}, Hold: []string{"ancestry: two merge bases"}},
+	} {
+		c := &stubClassifier{}
+		got := Decide(ctx, PolicyRisk, false, d, c)
+		if !got.Human || !strings.Contains(strings.Join(got.Reasons, "; "), "ancestry: two merge bases") || c.calls != 0 {
+			t.Errorf("held %+v: %+v (classifier called %d times)", d, got, c.calls)
+		}
+		if got := Decide(ctx, PolicyNone, false, d, c); got.Human {
+			t.Errorf("policy none on a held change: %+v", got)
+		}
+	}
+	// A held change with a high-risk path keeps that reason as well.
+	d := &Diff{Files: []File{{Path: "schema.sql", Status: "A", Added: 1}}, Hold: []string{"overlap: x"}}
+	if got := Decide(ctx, PolicyRisk, false, d, &stubClassifier{}); !got.Human || len(got.Reasons) != 2 {
+		t.Errorf("held migration: %+v", got)
+	}
+}

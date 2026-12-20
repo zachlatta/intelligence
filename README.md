@@ -2788,6 +2788,15 @@ or `back`):
   the files, their line counts and the added lines, never the agents' own account of it). Until
   that checkpoint's command finishes the orchestrator's moves there are refused with a 409, and
   then it is told the outcome.
+- **The run's own change.** The runner reads the change from the merge base of HEAD and
+  `origin/<base>` (`runner.reviewChange`), so work the base branch gained meanwhile is not counted
+  as the run's; the checkpoint's bundle, restore and delivery still go from the branch's tip. It
+  holds the change for Zach (`signoff.Diff.Hold`, the reasons `ancestry:` and `overlap:`) when that
+  is unclear: no merge base or several (a criss-cross merge), a shallow checkout, a base branch
+  that no longer contains a commit it pointed at (its reflog in the run's clone, or the base of the
+  checkpoint the run was restored from), or a file both sides changed where neither the run's work
+  nor its HEAD has the base branch's version (a rename's old path counts; a file the run's work
+  already landed with, edited since or not, does not).
 - **Risk.** Deterministic path rules need Zach for a migration (`migrations/`, `*.sql`), auth,
   session or crypto code, deploy configuration (Dockerfile, compose, `deploy/`, Terraform),
   a dependency manifest or lock file, CI and build configuration (`.github/`, `.githooks/`,
@@ -2797,7 +2806,7 @@ or `back`):
   more than 50 files or 2,000 changed lines, more than 10 deletions, a non-image binary, a change
   too large to read, or an added line that looks like a private key or credential, a schema change,
   a program run, a download piped into a shell or TLS checks turned off. A change that could not
-  be read needs him; an empty one is approved.
+  be read or is held needs him; an empty one is approved.
 - **Approved.** A `signoff_auto` event records the reasons and the run moves on to its next step
   by itself, as by `next`.
 - **Needs Zach.** A `signoff_required` event records the reasons; the run stays on the step, and

@@ -138,8 +138,8 @@ type Meta struct {
 	BaseCommit string `json:"base_commit"` // origin/<base> when written: the bundle's prerequisite
 	Bundle     *File  `json:"bundle,omitempty"`
 	Diff       *File  `json:"diff,omitempty"`
-	// Change is what the run would land against BaseCommit (its commits and uncommitted work), as
-	// a V2 sign-off classifies it; nil when there is no base commit to compare with.
+	// Change is what the run would land (its commits and uncommitted work) since its merge base with
+	// BaseCommit, as a V2 sign-off classifies it; nil when there is no base commit to compare with.
 	Change *signoff.Diff `json:"change,omitempty"`
 }
 
@@ -541,6 +541,16 @@ func readRestore(ioDir string) (Meta, bool, error) {
 	return m, true, nil
 }
 
+// restoredBase is the base commit of the checkpoint the run was restored from (io/restore), if
+// any: a sign-off's review holds the change when origin's base branch no longer contains it.
+func restoredBase(ioDir string) []string {
+	m, ok, err := readRestore(ioDir)
+	if err != nil || !ok || m.BaseCommit == "" {
+		return nil
+	}
+	return []string{m.BaseCommit}
+}
+
 // checkFile checks that name has f's size and SHA-256.
 func checkFile(name string, f *File) error {
 	fh, err := os.Open(name)
@@ -595,8 +605,10 @@ func restore(ctx context.Context, env []string, repo, dir string, m Meta) error 
 
 // WriteCheckpoint writes repo's checkpoint to out: a bundle of HEAD's commits that origin/<base>
 // lacks (none when there are none), the uncommitted changes including untracked files as a binary
-// diff (none when clean), and meta.json. The checkout and its index are left as they were.
-func WriteCheckpoint(ctx context.Context, env []string, repo, base, out string) (Meta, error) {
+// diff (none when clean), and meta.json with the change a sign-off reviews (reviewChange: from
+// the merge base, with earlier base commits the run had, which origin/<base> must still contain).
+// The checkout and its index are left as they were.
+func WriteCheckpoint(ctx context.Context, env []string, repo, base, out string, earlier ...string) (Meta, error) {
 	var m Meta
 	if err := os.RemoveAll(out); err != nil {
 		return m, err
@@ -646,7 +658,7 @@ func WriteCheckpoint(ctx context.Context, env []string, repo, base, out string) 
 	}
 	diff, err := gitBytes(ctx, ienv, repo, "diff", "--cached", "--binary", "--no-color", "--no-ext-diff", "HEAD")
 	if err == nil && m.BaseCommit != "" {
-		m.Change, err = readChange(ctx, ienv, repo, m.BaseCommit)
+		m.Change, err = reviewChange(ctx, env, ienv, repo, "origin/"+m.Base, head, m.BaseCommit, earlier)
 	}
 	_ = os.Remove(idx)
 	if err != nil {
@@ -1152,7 +1164,7 @@ func Supervise(ctx context.Context, c *Config) error {
 		scancel()
 	}
 	if st.Repo != "" {
-		m, err := WriteCheckpoint(cctx, c.gitEnv(), st.Repo, st.Base, filepath.Join(c.IO, CollectDir))
+		m, err := WriteCheckpoint(cctx, c.gitEnv(), st.Repo, st.Base, filepath.Join(c.IO, CollectDir), restoredBase(c.IO)...)
 		if err != nil {
 			return fail(fmt.Errorf("the last checkpoint: %w", err))
 		}
@@ -1189,7 +1201,7 @@ func Main(ctx context.Context, args []string, getenv func(string) string, stdout
 			return 2
 		}
 		_, name, _ := CloneURL(c.Repo)
-		m, err := WriteCheckpoint(ctx, c.gitEnv(), filepath.Join(c.Work, name), c.Base, out)
+		m, err := WriteCheckpoint(ctx, c.gitEnv(), filepath.Join(c.Work, name), c.Base, out, restoredBase(c.IO)...)
 		if err != nil {
 			_, _ = fmt.Fprintln(stderr, "intelligence runner checkpoint: "+err.Error())
 			return 1
