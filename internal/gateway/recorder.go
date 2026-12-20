@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -28,8 +29,12 @@ type Record struct {
 	Provider     string `json:"provider"`
 	LoginID      string `json:"login_id,omitempty"`
 	Path         string `json:"path"`
-	Status       int    `json:"status"` // 0: no response
-	ErrorType    string `json:"error_type,omitempty"`
+	// ClientSession is the session id the client sent, when it is a UUID; ClientSessionState says
+	// whether it sent one (Provider.clientSession). "" state: not read (stored as unrecorded).
+	ClientSession      string `json:"client_session,omitempty"`
+	ClientSessionState string `json:"client_session_state,omitempty"`
+	Status             int    `json:"status"` // 0: no response
+	ErrorType          string `json:"error_type,omitempty"`
 	Usage
 	BytesUp   int64     `json:"bytes_up"`
 	BytesDown int64     `json:"bytes_down"`
@@ -287,34 +292,70 @@ func (r *Recorder) replay(ctx context.Context) error {
 // gateway_login_state, and the quota windows those headers report to usage_readings (source
 // gateway), as the database owner.
 type DBStore struct {
-	DB *pgxpool.Pool
+	DB   *pgxpool.Pool
+	Logf func(format string, args ...any)
+
+	legacyLogged atomic.Bool
 }
 
-const requestColumns = `account_id, run_id, credential_id, host, provider, login_id, model, path,
+// legacyRequestColumns are gateway_requests' columns before client sessions were kept: what a
+// gateway that predates them writes, and what this one falls back to against a schema that does
+// not have them yet (the server not yet migrated), so no request goes uncounted meanwhile.
+const legacyRequestColumns = `account_id, run_id, credential_id, host, provider, login_id, model, path,
 	status, error_type, input_tokens, cache_write_tokens, cache_read_tokens, output_tokens, reasoning_tokens, bytes_up, bytes_down,
 	started_at, ttfb_ms, duration_ms`
 
-// requestValues lists placeholders for requestArgs' 20 values, numbered from n+1, so a statement can
-// carry two rows' arguments (insertFailover).
-func requestValues(n int) string {
-	return fmt.Sprintf(`$%d, nullif($%d, '')::uuid, nullif($%d, '')::uuid, $%d, $%d, nullif($%d, '')::uuid, $%d, $%d, $%d, $%d, $%d, $%d,
-	$%d, $%d, $%d, $%d, $%d, $%d, $%d, $%d`, n+1, n+2, n+3, n+4, n+5, n+6, n+7, n+8, n+9, n+10, n+11, n+12, n+13, n+14, n+15, n+16,
-		n+17, n+18, n+19, n+20)
+const requestColumns = legacyRequestColumns + `, client_session, client_session_state`
+
+// legacyArgCount and requestArgCount are how many of requestArgs' values each column list takes;
+// insertFailover numbers the second row's placeholders after them.
+const (
+	legacyArgCount  = 20
+	requestArgCount = 22
+)
+
+// requestValues lists placeholders for the first n of requestArgs' values, numbered from from+1,
+// so a statement can carry two rows' arguments (insertFailover).
+func requestValues(from, n int) string {
+	casts := map[int]string{2: "uuid", 3: "uuid", 6: "uuid"}
+	parts := make([]string, n)
+	for i := range n {
+		if c := casts[i+1]; c != "" {
+			parts[i] = fmt.Sprintf("nullif($%d, '')::%s", from+i+1, c)
+			continue
+		}
+		parts[i] = fmt.Sprintf("$%d", from+i+1)
+	}
+	return strings.Join(parts, ", ")
 }
 
-var insertRequest = `INSERT INTO gateway_requests (` + requestColumns + `) VALUES (` + requestValues(0) + `)`
+// inserts are the two statements a column list writes with: one request, and a request with the
+// attempt it failed over from (written first; the request's failover_from names it).
+type inserts struct {
+	request, failover string
+	args              int
+}
 
-// insertFailover writes the attempt a request failed over from, then the request, whose
-// failover_from names it.
-var insertFailover = `WITH f AS (INSERT INTO gateway_requests (` + requestColumns + `) VALUES (` + requestValues(0) + `) RETURNING id)
-	INSERT INTO gateway_requests (` + requestColumns + `, failover_from) SELECT ` + requestValues(20) + `, f.id FROM f`
+func newInserts(cols string, n int) inserts {
+	return inserts{
+		request: `INSERT INTO gateway_requests (` + cols + `) VALUES (` + requestValues(0, n) + `)`,
+		failover: `WITH f AS (INSERT INTO gateway_requests (` + cols + `) VALUES (` + requestValues(0, n) + `) RETURNING id)
+	INSERT INTO gateway_requests (` + cols + `, failover_from) SELECT ` + requestValues(n, n) + `, f.id FROM f`,
+		args: n,
+	}
+}
+
+var (
+	currentInserts = newInserts(requestColumns, requestArgCount)
+	legacyInserts  = newInserts(legacyRequestColumns, legacyArgCount)
+)
 
 // insertStatement writes rec, and the attempt it failed over from if any.
-func insertStatement(rec Record) statement {
+func (in inserts) insertStatement(rec Record) statement {
 	if rec.FailoverFrom == nil {
-		return statement{insertRequest, requestArgs(rec)}
+		return statement{in.request, requestArgs(rec)[:in.args]}
 	}
-	return statement{insertFailover, append(requestArgs(*rec.FailoverFrom), requestArgs(rec)...)}
+	return statement{in.failover, append(requestArgs(*rec.FailoverFrom)[:in.args], requestArgs(rec)[:in.args]...)}
 }
 
 // attempts is recs with each failed-over attempt beside the request that retried it.
@@ -392,7 +433,31 @@ func requestArgs(rec Record) []any {
 	return []any{rec.AccountID, rec.RunID, rec.CredentialID, rec.Host, rec.Provider, rec.LoginID, rec.Model, rec.Path,
 		rec.Status, rec.ErrorType, nonNeg(rec.InputTokens), nonNeg(rec.CacheWriteTokens), nonNeg(rec.CacheReadTokens),
 		nonNeg(rec.OutputTokens), nonNeg(rec.ReasoningTokens), nonNeg(rec.BytesUp), nonNeg(rec.BytesDown), rec.StartedAt,
-		rec.TTFB, rec.Duration}
+		rec.TTFB, rec.Duration, sessionID(rec), sessionState(rec)}
+}
+
+// sessionState is rec's client_session_state: unrecorded when it has none (a record no session was
+// read for, or one an older gateway spooled), and never a session id without its uuid state.
+func sessionState(rec Record) string {
+	switch rec.ClientSessionState {
+	case SessionAbsent, SessionMalformed, SessionConflicting:
+		return rec.ClientSessionState
+	case SessionUUID:
+		if sessionUUID.MatchString(rec.ClientSession) {
+			return SessionUUID
+		}
+		return SessionMalformed
+	}
+	return "unrecorded"
+}
+
+// sessionID is rec's client_session: its session id only in the uuid state, so a record built by
+// hand (or replayed from a spool file someone edited) never stores other text there.
+func sessionID(rec Record) string {
+	if sessionState(rec) == SessionUUID {
+		return strings.ToLower(rec.ClientSession)
+	}
+	return ""
 }
 
 // latestPerLogin is each login's newest answered record in recs.
@@ -437,10 +502,37 @@ func refused(err error) bool {
 }
 
 func (s *DBStore) Write(ctx context.Context, recs []Record) (int, error) {
+	dropped, err := s.write(ctx, recs, currentInserts)
+	if !missingSessionColumns(err) {
+		return dropped, err
+	}
+	// The server has not added the session columns yet (the gateway deployed first): keep the
+	// accounting, without the session evidence, rather than holding every record back.
+	if s.legacyLogged.CompareAndSwap(false, true) {
+		s.logf("gateway: gateway_requests has no client session columns yet; writing requests without them until it does")
+	}
+	return s.write(ctx, recs, legacyInserts)
+}
+
+// missingSessionColumns says whether err is the database not knowing the client session columns.
+func missingSessionColumns(err error) bool {
+	var pg *pgconn.PgError
+	return errors.As(err, &pg) && pg.Code == "42703" && strings.Contains(pg.Message, "client_session")
+}
+
+func (s *DBStore) logf(format string, args ...any) {
+	if s.Logf != nil {
+		s.Logf(format, args...)
+		return
+	}
+	log.Printf(format, args...)
+}
+
+func (s *DBStore) write(ctx context.Context, recs []Record, in inserts) (int, error) {
 	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
 		b := &pgx.Batch{}
 		for _, rec := range recs {
-			st := insertStatement(rec)
+			st := in.insertStatement(rec)
 			b.Queue(st.sql, st.args...)
 		}
 		for _, rec := range latestPerLogin(attempts(recs)) {
@@ -468,7 +560,7 @@ func (s *DBStore) Write(ctx context.Context, recs []Record) (int, error) {
 			return err == nil, err
 		}
 		for _, rec := range recs {
-			st := insertStatement(rec)
+			st := in.insertStatement(rec)
 			ok, err := each(st.sql, st.args)
 			if err != nil {
 				return err

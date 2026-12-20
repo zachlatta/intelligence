@@ -1097,6 +1097,66 @@ each CLI behaves behind it.
   added to `gateway_egress` every second. While the database is unreachable the sums stay in memory
   (up to 100,000 rows; past it new rows are dropped and logged), and what is left at exit is
   written to a file in the spool directory, which the next flush of a gateway sharing it adds back.
+- **Which agent made a call.** The gateway verifies a request's token, so each `gateway_requests`
+  row's run, token and host are trusted. It cannot tell a V2 run's agents apart: they share the
+  container, its relay and its token, and anything a request carries that names an agent (a header,
+  a body) is the guest's own say-so, so `gateway_requests.agent_id` stays empty and no header that
+  claims an agent is read. What it keeps is the client's session id (Claude Code's
+  `X-Claude-Code-Session-Id`, Codex's `session-id`) in `client_session`, only when it is a UUID
+  (lower-cased); `client_session_state` says `uuid`, `absent`, `malformed` (something else was
+  sent, and is not kept, so no text a guest chooses reaches a row or a log), `conflicting` (more
+  than one different value, in a repeated header or several session headers: none is chosen or
+  kept) or `unrecorded` (a gateway that predates it, a spooled record of one, or a secret route).
+  Routing is unchanged: affinity still keys on the first session header's value, as before.
+  Every attempt of a
+  request (a failover, a refreshed retry) and every WebSocket response keeps it. Every minute (the
+  renewal loop's `Heartbeat`), at each checkpoint and before removal, the run's host reads the
+  agents of the run's own Paseo daemon, archived ones included, and sends the session each holds
+  with its host key: `POST /api/v2/runs/{id}/container/agent-sessions {"container_id",
+  "generation", "agents": [{"id", "parent", "provider", "session_id"}]}` (a report unchanged since
+  the last one the server took is not sent). The run must be a container run placed on that host
+  and the report from its current container and generation (409 otherwise, 403 from another host);
+  an agent with no session yet, or one that is not a UUID, is left out. Each becomes a
+  `run_agent_sessions` row, first and last seen, with the role the run gave the agent then
+  (`orchestrator` or `project_finder`, so a restarted run's old orchestrator keeps its role). It
+  answers `{"run_id", "recorded"}`. Read-only views reconcile the two, never on timing, token
+  counts or an agent a request names:
+  - `gateway_request_agents`: one row per `gateway_requests` row. `trusted_scope` is what the
+    gateway verified (`run`, `token` for a host-scoped or client token, `none`). `agent_evidence`
+    is `guest_reported` when exactly one agent of the same run and provider reported the request's
+    session (`agent_id`, `agent_role`), `ambiguous` when more than one did (`candidate_agents`;
+    a resumed session after a restart, or a daemon that reports one session for two agents), else
+    `unknown` with `unknown_reason`: `not_a_run`, `not_a_model_call`, `session_not_recorded`,
+    `no_session`, `malformed_session`, `conflicting_sessions` or `session_not_reported` (no agent
+    of this run reported it: a session of another run's agent never matches).
+    `session_in_transcripts` says whether the
+    run's copied transcripts (`run_agent_transcripts`) include that session. No agent association is
+    trusted: the session header and the daemon's report both come from inside the container, so a
+    guest can make one agent's calls look like another's within its own run, but never another
+    run's, and never change the run's totals.
+  - `run_agent_roles`: each reported agent's role from the run's own records: `orchestrator`,
+    `project_finder`, `reviewer` (it recorded a gate review), `builder` (it was in the run's daemon
+    when the run left a work step, `workflow_run_step_agents`) or `other`.
+  - `run_gateway_agent_usage`: a run's requests, failovers, failed requests and tokens by provider
+    and agent (or candidate set, or unknown reason); its rows add up to the run's whole use.
+  - `gateway_attribution_totals`: requests and tokens by run, provider and login, split into
+    guest-reported, ambiguous and unknown; the parts add up to the totals, which are
+    `gateway_requests`' own, by run or by login.
+
+  Not covered: an agent that started and ended between two reads and was not kept archived by the
+  daemon, requests a CLI sends without a session id,
+  Antigravity (it sends no session id), V1 hosts' agents (no run agents are reported) and requests
+  made before this change. They are all `unknown`, never guessed.
+
+  **Upgrade order.** The server and the gateway deploy separately; deploy the server first (it adds
+  the columns when it starts), then the gateway, then hosts. Any order keeps every request counted:
+  a gateway that predates the columns writes its rows (and replays its spool) as before, and they
+  read as `unrecorded`; a newer gateway on a schema without them writes each batch without the
+  session columns (logged once) rather than holding records back, and tries them again with the
+  next batch; a newer gateway's spool file replays in an older one, which ignores the session
+  fields. A host that predates the route sends no reports, and its runs' calls stay `unknown`
+  (`session_not_reported`); an older server answers a newer host's report with 404, which the host
+  logs and tries again next minute.
 - **Secret-injection routes.** The same pipeline serves non-LLM secrets, so their values never
   reach a host or a container: they come from the secret broker over its Unix socket
   (`-broker-socket`, `INTELLIGENCE_GATEWAY_BROKER_SOCKET`, by default the broker's own path) and

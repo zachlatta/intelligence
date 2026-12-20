@@ -336,6 +336,26 @@ func TestRunContainerLifecycle(t *testing.T) {
 	if err := d.Owner.QueryRow(ctx, `SELECT cpu_sampled_at IS NOT NULL, running FROM run_containers WHERE run_id = $1`, runID).Scan(&sampled, &running); err != nil || !sampled || !running {
 		t.Fatalf("no CPU sample: %v %v %v", sampled, running, err)
 	}
+	// The host reports which session each agent of the run's daemon holds, archived agents
+	// included; an agent with no session yet is left out.
+	withSession := func(a map[string]any, session string) map[string]any {
+		a["persistence"] = map[string]any{"sessionId": session, "metadata": map[string]any{"never": "copied"}}
+		return a
+	}
+	archived := withSession(paseotest.Agent("sub-1", "ws", "closed"), "55555555-5555-4555-8555-555555555555")
+	archived["archivedAt"] = "2026-11-08T12:00:00.000Z"
+	eng.daemon.SetAgents(withSession(paseotest.Agent("orch-1", "ws", "running"), "66666666-6666-4666-8666-666666666666"),
+		archived, paseotest.Agent("new-1", "ws", "running"))
+	if err := m.ReportAgentSessions(ctx, runID); err != nil {
+		t.Fatal(err)
+	}
+	var sessions string
+	if err := d.Owner.QueryRow(ctx, `SELECT string_agg(agent_id || ' ' || parent_id || ' ' || provider || ' ' || session_id || ' g' || generation, ',' ORDER BY agent_id)
+		FROM run_agent_sessions WHERE run_id = $1`, runID).Scan(&sessions); err != nil ||
+		sessions != "orch-1 parent-1 claude 66666666-6666-4666-8666-666666666666 g0,sub-1 parent-1 claude 55555555-5555-4555-8555-555555555555 g0" {
+		t.Fatalf("run_agent_sessions %q (%v)", sessions, err)
+	}
+	eng.daemon.SetAgents()
 	// The container got a hardened spec, its own network and the gateway token, never the root.
 	s := eng.specs[res.Container]
 	args := strings.Join(runner.DockerRunArgs(s), " ")

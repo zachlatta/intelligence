@@ -355,7 +355,13 @@ type pageInfo struct {
 }
 
 // Agents reads every unarchived agent and subscribes to their updates.
-func (c *Client) Agents(ctx context.Context) ([]Agent, error) {
+func (c *Client) Agents(ctx context.Context) ([]Agent, error) { return c.agents(ctx, false) }
+
+// AgentsWithArchived is Agents with the archived agents the daemon still lists, so a sub-agent
+// that finished between two reads is not missed (a V2 run's agent sessions).
+func (c *Client) AgentsWithArchived(ctx context.Context) ([]Agent, error) { return c.agents(ctx, true) }
+
+func (c *Client) agents(ctx context.Context, archived bool) ([]Agent, error) {
 	var out []Agent
 	err := c.fetchAll(ctx, "fetch_agents_request", "created_at", func(raw json.RawMessage) (pageInfo, error) {
 		var p struct {
@@ -366,7 +372,7 @@ func (c *Client) Agents(ctx context.Context) ([]Agent, error) {
 			return pageInfo{}, err
 		}
 		for _, e := range p.Entries {
-			if e.Agent.ArchivedAt.IsZero() {
+			if archived || e.Agent.ArchivedAt.IsZero() {
 				out = append(out, e.Agent)
 			}
 		}

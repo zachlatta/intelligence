@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -28,6 +29,53 @@ func (p *Provider) sessionKey(h http.Header) string {
 	}
 	return ""
 }
+
+// Client session states, as gateway_requests.client_session_state stores them. A record with
+// none ("") is one this gateway did not read a session for (a secret route), or one an older
+// gateway spooled: it is stored as unrecorded.
+const (
+	SessionAbsent      = "absent"      // the request named no session
+	SessionUUID        = "uuid"        // it named one in the shape the CLIs send: client_session holds it
+	SessionMalformed   = "malformed"   // it named something else, which is not kept
+	SessionConflicting = "conflicting" // it named more than one (repeated or several headers): none is kept
+)
+
+// clientSession is the session id the client sent, as evidence for reconciling requests with a
+// run's agents (README, Agent API gateway, Which agent made a call). It reads every value of every
+// one of the provider's session headers: one UUID (lower-cased; repeated as is counts once), the
+// shape Claude Code's X-Claude-Code-Session-Id and Codex's session-id take, is kept; two or more
+// different values are conflicting and none is picked; anything else is malformed. Only a UUID is
+// ever kept, so no text a guest chooses reaches a row or a log. The client sends it, so it is never
+// proof of which agent sent the request, only a key a run's own report of its agents can be
+// matched on. Routing reads its own key (sessionKey) and is unchanged by it.
+func (p *Provider) clientSession(h http.Header) (id, state string) {
+	seen := map[string]bool{}
+	malformed := false
+	for _, name := range p.sessionHeaders {
+		for _, v := range h.Values(name) {
+			v = strings.TrimSpace(v)
+			switch {
+			case v == "":
+			case sessionUUID.MatchString(v):
+				seen[strings.ToLower(v)] = true
+			default:
+				malformed = true
+			}
+		}
+	}
+	switch {
+	case len(seen) > 1 || (len(seen) == 1 && malformed):
+		return "", SessionConflicting
+	case malformed:
+		return "", SessionMalformed
+	}
+	for v := range seen {
+		return v, SessionUUID
+	}
+	return "", SessionAbsent
+}
+
+var sessionUUID = regexp.MustCompile(`^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$`)
 
 // truncate keeps at most n bytes of s as valid UTF-8 (Postgres text refuses anything else): a cut
 // never splits a character, and invalid bytes are dropped.

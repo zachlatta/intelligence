@@ -149,6 +149,9 @@ type run struct {
 	paseo  *paseo.Client
 	cancel context.CancelFunc // the renewal loop
 	done   chan struct{}
+	// sessionsSent is the last agent-sessions report the server took (sessionsKey), so an
+	// unchanged one is not sent again every heartbeat.
+	sessionsSent string
 }
 
 // Manager keeps one container per run on this host; each run's state is also on disk (run.json),
@@ -658,6 +661,11 @@ func (m *Manager) Exec(ctx context.Context, runID string, argv []string) (ExecRe
 // object storage with the server's presigned URLs. A checkout with nothing past its base and
 // nothing uncommitted has nothing to keep: no checkpoint is recorded.
 func (m *Manager) Checkpoint(ctx context.Context, runID, reason string, step *int) (CheckpointResult, error) {
+	if r := m.get(runID); r != nil {
+		if err := m.reportAgentSessions(ctx, r); err != nil {
+			m.cfg.Logf("runner: run %s: reporting its agents' sessions: %v", runID, err)
+		}
+	}
 	return m.checkpoint(ctx, runID, reason, step, "")
 }
 
@@ -898,6 +906,10 @@ func (m *Manager) Remove(ctx context.Context, runID string, collect bool) (Remov
 		return res, err
 	}
 	res := RemoveResult{Container: r.st.Container}
+	// The agents' sessions, once more before the daemon goes (best effort).
+	if err := m.reportAgentSessions(ctx, r); err != nil {
+		m.cfg.Logf("runner: run %s: reporting its agents' sessions: %v", runID, err)
+	}
 	report := func(phase, detail string) {
 		if err := m.api.report(ctx, r.st.owner(), phaseReport{ContainerID: r.st.Container, Generation: r.st.Generation, Phase: phase, Detail: detail}); err != nil {
 			m.cfg.Logf("runner: run %s: reporting %s: %v", runID, phase, err)
@@ -1056,6 +1068,9 @@ func (m *Manager) startRenewal(r *run) {
 			if err := m.sampleUsage(ctx, r); err != nil {
 				m.cfg.Logf("runner: run %s: sampling its CPU: %v", r.st.RunID, err)
 			}
+			if err := m.reportAgentSessions(ctx, r); err != nil {
+				m.cfg.Logf("runner: run %s: reporting its agents' sessions: %v", r.st.RunID, err)
+			}
 		}
 	}()
 }
@@ -1111,6 +1126,56 @@ func (m *Manager) sampleUsage(ctx context.Context, r *run) error {
 		return err
 	}
 	return m.api.usage(ctx, runID, usageReport{ContainerID: container, Generation: gen, Running: u.Running, CPUUsageUsec: u.CPUUsageUsec})
+}
+
+// ReportAgentSessions reads which provider session each agent of the run's Paseo daemon holds
+// (archived agents included) and reports them to the server (POST
+// /api/v2/runs/{id}/container/agent-sessions), as the renewal loop does every Heartbeat and each
+// checkpoint and removal do. An agent with no session yet is left out; a report the server
+// already took is not sent again. The daemon is in the container: this is the guest's account of
+// its agents, which the server keeps as such (README, Agent API gateway, Which agent made a call).
+func (m *Manager) ReportAgentSessions(ctx context.Context, runID string) error {
+	r := m.get(runID)
+	if r == nil {
+		return fmt.Errorf("no run container for run %s on this host", runID)
+	}
+	return m.reportAgentSessions(ctx, r)
+}
+
+func (m *Manager) reportAgentSessions(ctx context.Context, r *run) error {
+	r.mu.Lock()
+	runID, container, gen, hasPaseo, sent := r.st.RunID, r.st.Container, r.st.Generation, r.st.Paseo, r.sessionsSent
+	r.mu.Unlock()
+	if !hasPaseo {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	c, err := m.Paseo(ctx, runID)
+	if err != nil {
+		return err
+	}
+	list, err := c.AgentsWithArchived(ctx)
+	if err != nil {
+		return err
+	}
+	rep := agentSessionsReport{ContainerID: container, Generation: gen, Agents: []agentSession{}}
+	for _, a := range list {
+		if s := strings.TrimSpace(a.SessionID()); s != "" && a.ID != "" && len(rep.Agents) < maxRunAgents {
+			rep.Agents = append(rep.Agents, agentSession{ID: a.ID, Parent: a.ParentAgentID(), Provider: a.Provider, SessionID: s})
+		}
+	}
+	key := rep.key()
+	if key == sent {
+		return nil
+	}
+	if err := m.api.agentSessions(ctx, runID, rep); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	r.sessionsSent = key
+	r.mu.Unlock()
+	return nil
 }
 
 // Resume picks up the run containers a restarted host client left running: their agent sockets,

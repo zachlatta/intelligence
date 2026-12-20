@@ -48,6 +48,7 @@ var (
 func (a *app) runContainerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v2/runs/{id}/container", a.hostWrite(a.reportRunContainer))
 	mux.HandleFunc("POST /api/v2/runs/{id}/container/usage", a.hostWrite(a.reportRunContainerUsage))
+	mux.HandleFunc("POST /api/v2/runs/{id}/container/agent-sessions", a.hostWrite(a.reportRunAgentSessions))
 	mux.HandleFunc("POST /api/v2/runs/{id}/checkpoints", a.hostWrite(a.createCheckpoint))
 	mux.HandleFunc("POST /api/v2/runs/{id}/checkpoints/latest", a.hostWrite(a.latestCheckpoint))
 	mux.HandleFunc("POST /api/v2/runs/{id}/checkpoints/{checkpoint}/complete", a.hostWrite(a.completeCheckpoint))

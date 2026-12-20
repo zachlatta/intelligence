@@ -334,6 +334,7 @@ func (p *Proxy) serveGranted(w http.ResponseWriter, r *http.Request, prov *Provi
 
 	rec := Record{AccountID: grant.AccountID, RunID: grant.RunID, CredentialID: grant.CredentialID, Host: host,
 		Provider: prov.Name, Path: recPath, StartedAt: start}
+	rec.ClientSession, rec.ClientSessionState = prov.clientSession(r.Header)
 	session := false // a WebSocket session records each of its responses itself
 	defer func() {
 		if !session {

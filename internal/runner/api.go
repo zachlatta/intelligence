@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -208,6 +210,35 @@ type usageReport struct {
 
 func (a api) usage(ctx context.Context, runID string, u usageReport) error {
 	return a.post(ctx, "/api/v2/runs/"+runID+"/container/usage", "", u, nil)
+}
+
+// agentSessionsReport is POST /api/v2/runs/{id}/container/agent-sessions: the session each agent
+// of the run's Paseo daemon holds.
+type agentSessionsReport struct {
+	ContainerID string         `json:"container_id"`
+	Generation  int            `json:"generation"`
+	Agents      []agentSession `json:"agents"`
+}
+
+type agentSession struct {
+	ID        string `json:"id"`
+	Parent    string `json:"parent,omitempty"`
+	Provider  string `json:"provider"`
+	SessionID string `json:"session_id"`
+}
+
+// key identifies the report's content, to skip sending it again unchanged.
+func (r agentSessionsReport) key() string {
+	parts := make([]string, 0, len(r.Agents))
+	for _, a := range r.Agents {
+		parts = append(parts, a.ID+"\x00"+a.Parent+"\x00"+a.Provider+"\x00"+a.SessionID)
+	}
+	sort.Strings(parts)
+	return r.ContainerID + "\x01" + strconv.Itoa(r.Generation) + "\x01" + strings.Join(parts, "\x01")
+}
+
+func (a api) agentSessions(ctx context.Context, runID string, r agentSessionsReport) error {
+	return a.post(ctx, "/api/v2/runs/"+runID+"/container/agent-sessions", "", r, nil)
 }
 
 type checkpointFile struct {
