@@ -536,31 +536,72 @@ func (e *Engine) DecideWithSecrets(ctx context.Context, account int64, actorUser
 }
 
 // checkV2RunProposal checks a run proposal of V2 workflow d as its run will start
-// (startContainerRunTx): the host, if any, is the account's, a V2 run waits on no other run yet,
-// and an explicit repository is resolved now to the URL its container will clone (resolveV2Repo),
-// so the proposal shows, and its approval starts, the repository the secret broker will authorize.
+// (startContainerRunTx): a V2 run waits on no other run yet, and its host and repo follow
+// v2ProposalHostRepo, so the proposal shows, and its approval starts, the repository the secret
+// broker will authorize.
 func checkV2RunProposal(ctx context.Context, tx pgx.Tx, account int64, d Definition, r *ProposalRequest) error {
-	if r.Host == d.Host {
-		r.Host = "" // the workflow's own host is the default, not a choice
-	}
-	if r.Host != "" && r.Host != HostAuto {
-		if err := ownsHost(ctx, tx, account, r.Host); err != nil {
-			return err
-		}
-	}
 	if len(r.DependsOn) > 0 {
 		return bad("a V2 run cannot wait on other runs yet: propose it without dependsOn")
 	}
-	if r.Repo == "" {
-		return nil
-	}
-	if d.Project.Mode != ProjectMatch {
-		return bad("this V2 workflow always works in %s: propose its run without a repo", d.Project.Directory)
-	}
-	clone, err := resolveV2Repo(ctx, tx, account, r.Repo)
+	host, repo, err := v2ProposalHostRepo(ctx, tx, account, d, r.Host, r.Repo)
 	if err != nil {
 		return err
 	}
-	r.Repo = clone
+	r.Host, r.Repo = host, repo
 	return nil
+}
+
+// v2ProposalHostRepo is the host and repo a run proposal of V2 workflow d keeps, whether proposed,
+// edited on its review page or prefilled: the host "" (the workflow's own, or any container host),
+// auto, or one of the account's, with no V1 check that it reports a directory; the repo resolved
+// to the URL its container clones (resolveV2Repo), and none on a fixed project.
+func v2ProposalHostRepo(ctx context.Context, tx pgx.Tx, account int64, d Definition, host, repo string) (string, string, error) {
+	host, repo = strings.TrimSpace(host), strings.TrimSpace(repo)
+	if host == d.Host {
+		host = "" // the workflow's own host is the default, not a choice
+	}
+	if host != "" && host != HostAuto {
+		if !hostclient.ValidName(host) {
+			return "", "", bad("%q is not a host's name", host)
+		}
+		if err := ownsHost(ctx, tx, account, host); err != nil {
+			return "", "", err
+		}
+	}
+	if repo == "" {
+		return host, "", nil
+	}
+	if d.Project.Mode != ProjectMatch {
+		return "", "", bad("this V2 workflow always works in %s: propose its run without a repo", d.Project.Directory)
+	}
+	clone, err := resolveV2Repo(ctx, tx, account, repo)
+	if err != nil {
+		return "", "", err
+	}
+	return host, clone, nil
+}
+
+// proposalV2Definition is the workflow definition a run proposal snapshotted (before_state) and
+// whether it is V2: a V2 proposal's edits and prefills follow v2ProposalHostRepo.
+func proposalV2Definition(ctx context.Context, tx pgx.Tx, proposalID string) (Definition, bool, error) {
+	var raw []byte
+	if err := tx.QueryRow(ctx, `SELECT coalesce(before_state->'definition', 'null'::jsonb) FROM workflow_proposals WHERE id = $1`,
+		proposalID).Scan(&raw); err != nil {
+		return Definition{}, false, err
+	}
+	var d Definition
+	if err := json.Unmarshal(raw, &d); err != nil {
+		return Definition{}, false, err
+	}
+	return d.normalized(), d.IsV2(), nil
+}
+
+// asPrefillRefusal is err as the prefill and proposal-edit routes answer it: a refusal is a 400
+// with its reason.
+func asPrefillRefusal(err error) error {
+	var r *Refusal
+	if errors.As(err, &r) {
+		return prefillBad("%s", r.Msg)
+	}
+	return err
 }

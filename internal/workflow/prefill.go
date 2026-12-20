@@ -125,7 +125,23 @@ func (e *Engine) recordPrefill(ctx context.Context, tx pgx.Tx, account int64, cr
 		if f.Recommend != "" && f.Recommend != "approve" && f.Recommend != "deny" {
 			return PrefillResult{}, prefillBad("for a pending proposal, recommend must be approve or deny")
 		}
-		if f.Host != "" {
+		d, v2 := Definition{}, false
+		if m.propOp == "run" {
+			if d, v2, err = proposalV2Definition(ctx, tx, m.propID); err != nil {
+				return PrefillResult{}, err
+			}
+		}
+		if v2 {
+			// As a V2 run proposal is checked when proposed: the repo resolved and kept as its URL.
+			host, repo, err := v2ProposalHostRepo(ctx, tx, account, d, f.Host, f.Repo)
+			if err != nil {
+				return PrefillResult{}, asPrefillRefusal(err)
+			}
+			if f.Host != "" && host == "" {
+				host = f.Host // the workflow's own host, suggested as such
+			}
+			f.Host, f.Repo = host, repo
+		} else if f.Host != "" {
 			if _, err := chooseProposalHost(ctx, tx, account, m.wfName, m.defHost, f.Host, f.Repo); err != nil {
 				return PrefillResult{}, err
 			}
@@ -254,6 +270,23 @@ func (e *Engine) EditRunProposal(ctx context.Context, account int64, proposalID 
 		if summary != "" {
 			nextSummary = summary
 		}
+		d, v2, err := proposalV2Definition(ctx, tx, proposalID)
+		if err != nil {
+			return err
+		}
+		v2Host := "" // a V2 proposal's checked host ("" for the workflow's own)
+		if v2 {
+			// As a V2 run proposal is checked when proposed: the repo resolved and kept as its URL,
+			// and the host any of the account's (or auto), with no V1 directory check.
+			if edit.Repo == nil {
+				repoVal = ""
+			}
+			host, repo, err := v2ProposalHostRepo(ctx, tx, account, d, hostFlag, repoVal)
+			if err != nil {
+				return asPrefillRefusal(err)
+			}
+			repoVal, v2Host = repo, host
+		}
 		nextRepo := curRepo
 		finalInput := input
 		if edit.Repo != nil {
@@ -267,7 +300,7 @@ func (e *Engine) EditRunProposal(ctx context.Context, account int64, proposalID 
 			} else {
 				finalInput = body
 			}
-		} else if nextRepo == "" {
+		} else if nextRepo == "" && !v2 {
 			target := curHost
 			if target == "" {
 				target = defHost
@@ -280,7 +313,9 @@ func (e *Engine) EditRunProposal(ctx context.Context, account int64, proposalID 
 			return prefillBad("run input must contain 1 to 1048576 bytes")
 		}
 		nextHost := curHost
-		if hostFlag != "" {
+		if v2 && hostFlag != "" {
+			nextHost = v2Host
+		} else if hostFlag != "" {
 			wfHost, err := chooseProposalHost(ctx, tx, account, wfName, defHost, hostFlag, nextRepo)
 			if err != nil {
 				return err

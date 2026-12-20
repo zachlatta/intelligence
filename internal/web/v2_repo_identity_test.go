@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"sync"
@@ -295,5 +296,133 @@ func TestV2AdmissionRequestsDeclaredPDW(t *testing.T) {
 	}
 	if got := f.of(plain); len(got) != 0 {
 		t.Fatalf("a workflow without pdw asked for %+v", got)
+	}
+}
+
+// v2HostlessWorkflow makes a V2 workflow of project with no host (any container host) and
+// returns its id and account.
+func (g *v2Rig) v2HostlessWorkflow(name string, project workflow.Project) (string, int64) {
+	g.t.Helper()
+	d := v2Definition(project)
+	d.Host, d.Runtime = "", workflow.RuntimeV2
+	body, _ := json.Marshal(map[string]any{"name": name, "definition": d})
+	rec := call(g.t, g.h, http.MethodPost, "/api/workflows", string(body), sameOriginFetch)
+	var created struct {
+		ID string `json:"id"`
+	}
+	if _ = json.Unmarshal(rec.Body.Bytes(), &created); rec.Code != http.StatusCreated || created.ID == "" {
+		g.t.Fatalf("create workflow: %d %s", rec.Code, rec.Body)
+	}
+	var acct int64
+	if err := g.d.Owner.QueryRow(g.t.Context(), `SELECT account_id FROM workflows WHERE id = $1`, created.ID).Scan(&acct); err != nil {
+		g.t.Fatal(err)
+	}
+	return created.ID, acct
+}
+
+// proposeRun proposes a run of wf with the host's key, with no repo, and returns the proposal.
+func (g *v2Rig) proposeRun(wf string) string {
+	g.t.Helper()
+	b, _ := json.Marshal(map[string]any{"operation": "run", "workflowId": wf, "input": "Fix it", "summary": "Fix it"})
+	rec := call(g.t, anon(g.h), http.MethodPost, "/api/workflow-proposals", string(b), map[string]string{"Authorization": "Bearer " + g.key})
+	var p struct{ ID string }
+	if _ = json.Unmarshal(rec.Body.Bytes(), &p); rec.Code != http.StatusCreated || p.ID == "" {
+		g.t.Fatalf("propose: %d %s", rec.Code, rec.Body)
+	}
+	return p.ID
+}
+
+// Editing a V2 run proposal on its review page, and an agent's prefill of one, follow the rules
+// a new V2 run proposal does (TestV2RunProposalRepo): the repo is resolved to the URL the
+// container clones and stored so, a directory no host reports is refused at once rather than at
+// approval, a host is any of the account's (or auto) with no V1 host-directory check, and a fixed
+// project takes no repo.
+func TestV2RunProposalEditAndPrefillRepo(t *testing.T) {
+	t.Parallel()
+	g := newV2Rig(t)
+	ctx := t.Context()
+	g.reportRepos(map[string]string{"/srv/example-repo": "https://github.com/example-org/example-repo.git"})
+	const want = "https://github.com/example-org/example-repo"
+	wf, acct := g.v2HostlessWorkflow("Any host", workflow.Project{Mode: workflow.ProjectMatch, Provider: "claude", Instructions: "Pick the repository."})
+	prop := g.proposeRun(wf)
+	edit := func(prop, repo, host string) (int, string) {
+		b, _ := json.Marshal(map[string]any{"input": "Fix it", "summary": "Fix it", "repo": repo, "host": host})
+		rec := call(t, g.h, http.MethodPost, "/api/workflow-proposals/"+prop+"/edit", string(b), sameOriginFetch)
+		return rec.Code, rec.Body.String()
+	}
+	stored := func(prop string) (repo, host string) {
+		if err := g.d.Owner.QueryRow(ctx, `SELECT repo, host FROM workflow_proposals WHERE id = $1`, prop).Scan(&repo, &host); err != nil {
+			t.Fatal(err)
+		}
+		return repo, host
+	}
+	for _, tc := range []struct{ repo, host, wantHost string }{
+		{"git" + "@github.com:example-org/example-repo.git", "", ""},
+		{"/srv/example-repo", "", ""},
+		{want, "host-a", "host-a"},
+		{want + ".git", workflow.HostAuto, workflow.HostAuto},
+	} {
+		if code, body := edit(prop, tc.repo, tc.host); code != http.StatusNoContent {
+			t.Fatalf("edit repo %q host %q: %d %s", tc.repo, tc.host, code, body)
+		}
+		if repo, host := stored(prop); repo != want || host != tc.wantHost {
+			t.Fatalf("edit repo %q host %q stored repo %q host %q", tc.repo, tc.host, repo, host)
+		}
+	}
+	for _, tc := range []struct{ repo, host string }{{"/srv/unknown", ""}, {"example-repo", ""}, {want, "no-such-host"}} {
+		if code, body := edit(prop, tc.repo, tc.host); code != http.StatusBadRequest {
+			t.Fatalf("edit repo %q host %q: %d %s, want 400", tc.repo, tc.host, code, body)
+		}
+	}
+
+	prefill := func(prop, repo, host string) (string, error) {
+		res, err := g.h.srv.wf.PrefillForAccount(ctx, acct, "mcp:test", workflow.PrefillRequest{Target: prop, Repo: repo, Host: host, Note: "Try this"})
+		if err != nil {
+			return "", err
+		}
+		var r string
+		if err := g.d.Owner.QueryRow(ctx, `SELECT repo FROM workflow_prefill_entries WHERE id = $1`, res.ID).Scan(&r); err != nil {
+			t.Fatal(err)
+		}
+		return r, nil
+	}
+	for _, tc := range []struct{ repo, host string }{{"git" + "@github.com:example-org/example-repo.git", ""}, {"/srv/example-repo", "host-a"}, {want, workflow.HostAuto}} {
+		if r, err := prefill(prop, tc.repo, tc.host); err != nil || r != want {
+			t.Fatalf("prefill repo %q host %q: stored %q, %v", tc.repo, tc.host, r, err)
+		}
+	}
+	for _, tc := range []struct{ repo, host string }{{"/srv/unknown", ""}, {want, "no-such-host"}} {
+		var pe *workflow.PrefillError
+		if _, err := prefill(prop, tc.repo, tc.host); !errors.As(err, &pe) || pe.Status != http.StatusBadRequest {
+			t.Fatalf("prefill repo %q host %q: %v, want a 400 refusal", tc.repo, tc.host, err)
+		}
+	}
+
+	// A fixed V2 project takes no repo, edited or prefilled.
+	fixed, _ := g.v2HostlessWorkflow("Fixed", workflow.Project{Mode: workflow.ProjectFixed, Directory: want})
+	fp := g.proposeRun(fixed)
+	if code, body := edit(fp, want, ""); code != http.StatusBadRequest {
+		t.Fatalf("edit a fixed V2 proposal's repo: %d %s, want 400", code, body)
+	}
+	if _, err := prefill(fp, want, ""); err == nil {
+		t.Fatal("a prefill gave a fixed V2 proposal a repo")
+	}
+	if code, body := edit(fp, "", "host-a"); code != http.StatusNoContent {
+		t.Fatalf("edit a fixed V2 proposal's host: %d %s", code, body)
+	}
+
+	// Approval starts the edited run with the repository's one identity.
+	if code, body := edit(prop, "git"+"@github.com:example-org/example-repo.git", ""); code != http.StatusNoContent {
+		t.Fatalf("edit: %d %s", code, body)
+	}
+	if rec := call(t, g.h, http.MethodPost, "/api/workflow-proposals/"+prop+"/approve", `{}`, sameOriginFetch); rec.Code != http.StatusOK {
+		t.Fatalf("approve: %d %s", rec.Code, rec.Body)
+	}
+	var run string
+	if err := g.d.Owner.QueryRow(ctx, `SELECT started_run_id::text FROM workflow_proposals WHERE id = $1`, prop).Scan(&run); err != nil {
+		t.Fatal(err)
+	}
+	if repo, repoURL := g.v2RunRepo(run); repo != want || repoURL != "github.com/example-org/example-repo" {
+		t.Fatalf("the edited proposal's run: repo %q repo_url %q", repo, repoURL)
 	}
 }
