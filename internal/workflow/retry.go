@@ -186,13 +186,7 @@ func reconnectWait(ctx context.Context, tx pgx.Tx, r run, due, at time.Time, msg
 	if !r.nothingRan() {
 		return false, "", nil
 	}
-	var reconnecting bool
-	err := tx.QueryRow(ctx, `SELECT NOT h.draining AND h.archived_at IS NULL AND h.start_retry_keys AND NOT (coalesce(s.online, false) AND coalesce(s.connected, false))
-		FROM hosts h LEFT JOIN host_status s USING (name) WHERE h.name=$1`, r.Host).Scan(&reconnecting)
-	if errors.Is(err, pgx.ErrNoRows) || err == nil && !reconnecting {
-		return false, "", nil
-	}
-	if err != nil {
+	if reconnecting, err := hostReconnecting(ctx, tx, r.Host); err != nil || !reconnecting {
 		return false, "", err
 	}
 	since := due
@@ -204,9 +198,21 @@ func reconnectWait(ctx context.Context, tx pgx.Tx, r run, due, at time.Time, msg
 		return false, fmt.Sprintf("Start retry %d of %d was due at %s, but %s %d minutes after it was due. Last start error: %s",
 			r.StartRetries+1, StartRetryLimit, since.UTC().Format(time.RFC3339), why, int(ReconnectWaitLimit.Minutes()), msg), err
 	}
-	_, err = tx.Exec(ctx, `UPDATE workflow_runs SET start_retry_queued=true, queue_reason=$3, start_retry_at=$2,
+	_, err := tx.Exec(ctx, `UPDATE workflow_runs SET start_retry_queued=true, queue_reason=$3, start_retry_at=$2,
 		reconnect_wait_due_at=coalesce(reconnect_wait_due_at, $4) WHERE id=$1`, r.ID, at, reconnectReason(r.Host), since)
 	return err == nil, "", err
+}
+
+// hostReconnecting says whether host is away only until it reconnects: offline, or its Paseo daemon
+// not connected, while not draining, archived or lacking retry keys. An unknown host is not.
+func hostReconnecting(ctx context.Context, tx pgx.Tx, host string) (bool, error) {
+	var reconnecting bool
+	err := tx.QueryRow(ctx, `SELECT NOT h.draining AND h.archived_at IS NULL AND h.start_retry_keys AND NOT (coalesce(s.online, false) AND coalesce(s.connected, false))
+		FROM hosts h LEFT JOIN host_status s USING (name) WHERE h.name=$1`, host).Scan(&reconnecting)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	return reconnecting, err
 }
 
 // replaceAwayRetry re-places r's due start retry, once, on another host, when r's host is away
@@ -231,15 +237,11 @@ func (e *Engine) replaceAwayRetry(ctx context.Context, tx pgx.Tx, r run, due, at
 	if at.Before(since.Add(StartReplaceGrace)) {
 		return r, false, nil
 	}
-	var away, replaced bool
-	err := tx.QueryRow(ctx, `SELECT NOT h.draining AND h.archived_at IS NULL AND h.start_retry_keys
-			AND NOT (coalesce(s.online, false) AND coalesce(s.connected, false)),
-			(SELECT replaced_at IS NOT NULL FROM workflow_runs WHERE id = $2)
-		FROM hosts h LEFT JOIN host_status s USING (name) WHERE h.name = $1`, r.Host, r.ID).Scan(&away, &replaced)
-	if errors.Is(err, pgx.ErrNoRows) || err == nil && (!away || replaced) {
-		return r, false, nil
+	if away, err := hostReconnecting(ctx, tx, r.Host); err != nil || !away {
+		return r, false, err
 	}
-	if err != nil {
+	var replaced bool
+	if err := tx.QueryRow(ctx, "SELECT replaced_at IS NOT NULL FROM workflow_runs WHERE id = $1", r.ID).Scan(&replaced); err != nil || replaced {
 		return r, false, err
 	}
 	repos, err := runPlacementRepos(ctx, tx, r)
@@ -282,7 +284,7 @@ func (e *Engine) replaceAwayRetry(ctx context.Context, tx pgx.Tx, r run, due, at
 	if r.StartedByHand {
 		priority = PriorityImmediate
 	}
-	to, err := e.firstWithRoom(ctx, tx, candidates, needs, r.Account, r.ID, r.WorkflowID, repos[0], true, priority)
+	to, err := e.firstWithRoom(ctx, tx, candidates, needs, r.Account, r.ID, r.WorkflowID, r.Repo, r.ProjectSelected, priority)
 	if err != nil || to == "" {
 		return r, false, err
 	}
