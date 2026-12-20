@@ -20,7 +20,9 @@ import (
 // and seeds bots, writes their files and adds routines with the token's create action, and talks
 // to them, runs their routines and cancels their turns with launch or input; every use is in
 // agent_approval_token_uses. A turn's host acts for the turn it runs, and only for its own bot:
-// the server finds the bot from the turn and never takes one from the caller.
+// the server finds the bot from the turn and never takes one from the caller. Its file reads
+// (/api/bot-turns/{id}/files) are the one bot read that is not SQL, by design: the turn's runtime
+// boundary. A host key still reads the whole account, every bot included, through /api/sql.
 
 // maxBotRequest bounds a bot route's JSON body: a 256 KiB file, escaped, with room to spare.
 const maxBotRequest = 2 << 20

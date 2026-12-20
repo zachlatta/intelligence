@@ -4438,7 +4438,11 @@ gate command runs on a host.
   `bots.created_by_agent_token_id` and `bot_routines.created_by_agent_token_id` name the token.
 - A turn's host, with its key, for the turn it runs (`starting` or `running`) and only that turn's
   bot: the server finds the bot from the turn and never takes one from the caller. Another host's
-  or account's turn is 404, a finished one 409.
+  or account's turn is 404, a finished one 409. `/api/bot-turns/{id}/files` is the one bot read
+  that is not SQL, by design: it is the turn's runtime boundary, so a turn's agent reads, searches
+  and writes its own bot's files and no other's. It is not yet a read boundary for a host: in V1 a
+  host key still reads every bot of its account (files included) through `/api/sql`, as any
+  account-scoped reader does.
 
 A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 
