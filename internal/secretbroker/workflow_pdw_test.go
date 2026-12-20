@@ -439,3 +439,63 @@ func TestWorkflowPDWDeliveryIsProxyInheritedOrExplicit(t *testing.T) {
 		t.Fatalf("explicit: broker %+v", d)
 	}
 }
+
+// Two names of one fixed repository may each have a grant (atlas and github.com/example/atlas).
+// The broker takes whichever it reads first, so where they differ the view promises neither
+// term, the stricter one included, and says the coverage is ambiguous, in either insertion order
+// and again after the workflow's own grant (which settles it) is revoked. Aliases that agree are
+// not ambiguous.
+func TestWorkflowPDWRepositoryAliasesThatDisagreeAreAmbiguous(t *testing.T) {
+	t.Parallel()
+	loose := GrantSpec{Catalog: "pdw", PrincipalKind: "repo", Principal: "atlas", Access: "read", Approval: "none"}
+	strict := GrantSpec{Catalog: "pdw", PrincipalKind: "repo", Principal: "github.com/example/atlas", Access: "read", Approval: "per_run"}
+	for name, order := range map[string][]GrantSpec{"loose first": {loose, strict}, "strict first": {strict, loose}} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := setup(t)
+			f.v2(t, 1, f.wf, "read", "https://github.com/example/atlas")
+			f.catalog(t, 1, CatalogEntry{Name: "pdw", Engine: "pdw", Sensitivity: "low"})
+			for _, g := range order {
+				f.grant(t, 1, g)
+			}
+			ambiguous := func(stage string) {
+				t.Helper()
+				a := f.access(t, 1, f.wf)
+				if !a.CoverageAmbiguous || a.CoveredBy != "repo" || !a.RunsGetPDW || len(a.BroaderGrants) != 2 ||
+					a.EffectiveApproval != "" || a.EffectiveAccess != "read" || a.EffectiveDelivery != "proxy" {
+					t.Fatalf("%s: view %+v", stage, a)
+				}
+				// The broker gives one of the two: the view must not have named either.
+				d := f.decide(t, f.v2Run(t, f.wf, "https://github.com/example/atlas", "github.com/example/atlas"), "read")
+				if d.Access != "read" || d.Delivery != "proxy" || (d.Status != "granted" && d.Status != "awaiting_approval") {
+					t.Fatalf("%s: broker %+v", stage, d)
+				}
+			}
+			ambiguous("both aliases")
+
+			// The workflow's own grant decides alone, with the stricter approval carried.
+			until := f.clk.now().Add(time.Hour)
+			a, err := f.admin.GrantWorkflowPDWRead(ctx, 1, "zach", f.wf, WorkflowPDWGrant{ExpiresAt: &until, Approval: "none"})
+			if err != nil || a.CoverageAmbiguous || a.CoveredBy != "workflow" || a.EffectiveApproval != "per_run" {
+				t.Fatalf("own grant: %+v %v", a, err)
+			}
+			if d := f.decide(t, f.v2Run(t, f.wf, "https://github.com/example/atlas", "github.com/example/atlas"), "read"); d.Status != "awaiting_approval" {
+				t.Fatalf("own grant: broker %+v", d)
+			}
+			if _, err := f.admin.RevokeWorkflowPDW(ctx, 1, "zach", f.wf); err != nil {
+				t.Fatal(err)
+			}
+			ambiguous("after revoke")
+		})
+	}
+
+	// Aliases with the same terms are not ambiguous.
+	f := setup(t)
+	f.v2(t, 1, f.wf, "read", "https://github.com/example/atlas")
+	f.catalog(t, 1, CatalogEntry{Name: "pdw", Engine: "pdw", Sensitivity: "low"})
+	f.grant(t, 1, strict)
+	f.grant(t, 1, GrantSpec{Catalog: "pdw", PrincipalKind: "repo", Principal: "atlas", Access: "read", Approval: "per_run"})
+	if a := f.access(t, 1, f.wf); a.CoverageAmbiguous || a.EffectiveApproval != "per_run" || len(a.BroaderGrants) != 2 {
+		t.Fatalf("agreeing aliases: %+v", a)
+	}
+}

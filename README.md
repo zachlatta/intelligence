@@ -568,7 +568,10 @@ live, then its fixed project's repository's, then the account's; `runs_get_pdw`;
 `pending_approvals`). A repository grant reaches a fixed project's runs when it names the clone URL
 (`https://github.com/<owner>/<repo>`), its last element or the canonical `github.com/<owner>/<repo>`,
 compared exactly as the broker compares a run's `repo` and `repo_url`; with no fixed project it
-reaches only runs in that repository, so none is counted on. It writes with two signed-in browser
+reaches only runs in that repository, so none is counted on. One repository may have a grant under more than one
+of those names; the broker takes whichever it reads first, so where they differ the view says
+`coverage_ambiguous` and leaves each term they differ in NULL instead of naming the stricter one,
+and the panel lists them all with their terms (also as what runs fall back to after a revoke). It writes with two signed-in browser
 routes:
 
 - `PUT /api/workflows/{id}/pdw-access {"expires_at", "approval", "set_up"}` grants the workflow

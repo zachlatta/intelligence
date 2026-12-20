@@ -43,17 +43,18 @@ SELECT w.id AS workflow_id,
        END AS covered_by,
        coalesce(b.grants, '[]'::jsonb) AS broader_grants,
        e.runs_get_pdw,
+       (gov.n > 1 AND (gov.access IS NULL OR gov.approval IS NULL OR gov.delivery IS NULL)) AS coverage_ambiguous,
        CASE
            WHEN NOT e.runs_get_pdw THEN 'none'
-           WHEN d.declared = 'read' OR gov.access = 'read' THEN 'read'
-           ELSE 'write'
+           WHEN d.declared = 'read' THEN 'read'
+           ELSE gov.access -- NULL: the matching grants differ (coverage_ambiguous)
        END AS effective_access,
        CASE
            WHEN c.id IS NULL THEN NULL
-           WHEN gov.rank IS NULL OR gov.rank <= c.rank THEN c.approval
-           ELSE gov.approval
+           WHEN gov.n = 0 THEN c.approval
+           ELSE gov.approval -- NULL: the matching grants differ (coverage_ambiguous)
        END AS effective_approval,
-       CASE WHEN e.runs_get_pdw THEN coalesce(gov.delivery, c.delivery_default) END AS effective_delivery,
+       CASE WHEN e.runs_get_pdw THEN gov.delivery END AS effective_delivery,
        coalesce(p.pending, 0) AS pending_approvals
 FROM workflows w
 JOIN workflow_versions v ON v.workflow_id = w.id AND v.version = w.version
@@ -106,25 +107,34 @@ LEFT JOIN LATERAL (
       AND (sg.principal_kind = 'account_default' OR rp.names IS NULL OR sg.principal = ANY (rp.names))
 ) b ON true
 LEFT JOIN LATERAL (
-    -- The grant that decides for every run of the workflow, as the broker picks it: its own while
-    -- live, else its fixed project's repository's, else the account's (the strictest first among
-    -- equals).
-    SELECT o.kind, o.access, o.approval, o.delivery,
-           CASE o.approval WHEN 'none' THEN 0 WHEN 'per_run' THEN 1 WHEN 'per_use' THEN 2 END AS rank
+    -- The grants that decide for every run of the workflow, as the broker picks them: its own
+    -- while live, else its fixed project's repository's, else the account's. Each is what a run
+    -- would get under it (access, approval never below the catalog's, delivery). Only repository
+    -- grants can tie: several names of one repository (its URL, its last element, github.com/...)
+    -- may each have a grant, and the broker takes whichever it reads first, so where they differ
+    -- in a term that term is NULL here, never the stricter one, and coverage_ambiguous says so.
+    SELECT min(t.kind) AS kind, count(*) AS n,
+           CASE WHEN count(DISTINCT t.access) = 1 THEN min(t.access) END AS access,
+           CASE WHEN count(DISTINCT t.approval) = 1 THEN min(t.approval) END AS approval,
+           CASE WHEN count(DISTINCT t.delivery) = 1 THEN min(t.delivery) END AS delivery
     FROM (
-        SELECT 'workflow' AS kind, 3 AS pri, g.access, g.approval, g.delivery WHERE g.live
-        UNION ALL
-        SELECT 'repo', 2, sg.access, sg.approval, sg.delivery FROM secret_grants sg
-        WHERE rp.names IS NOT NULL AND sg.catalog_id = c.id AND sg.principal_kind = 'repo' AND sg.revoked_at IS NULL
-          AND (sg.expires_at IS NULL OR sg.expires_at > now()) AND sg.principal = ANY (rp.names)
-        UNION ALL
-        SELECT 'account', 1, sg.access, sg.approval, sg.delivery FROM secret_grants sg
-        WHERE sg.catalog_id = c.id AND sg.principal_kind = 'account_default' AND sg.revoked_at IS NULL
-          AND (sg.expires_at IS NULL OR sg.expires_at > now())
-    ) o
-    ORDER BY o.pri DESC, CASE o.approval WHEN 'per_use' THEN 2 WHEN 'per_run' THEN 1 ELSE 0 END DESC,
-             (o.access = 'read') DESC NULLS LAST
-    LIMIT 1
+        SELECT o.kind, o.pri, max(o.pri) OVER () AS top, coalesce(o.access, 'write') AS access,
+               CASE WHEN (CASE o.approval WHEN 'none' THEN 0 WHEN 'per_run' THEN 1 WHEN 'per_use' THEN 2 END) > c.rank
+                    THEN o.approval ELSE c.approval END AS approval,
+               coalesce(o.delivery, c.delivery_default) AS delivery
+        FROM (
+            SELECT 'workflow' AS kind, 3 AS pri, g.access, g.approval, g.delivery WHERE g.live
+            UNION ALL
+            SELECT 'repo', 2, sg.access, sg.approval, sg.delivery FROM secret_grants sg
+            WHERE rp.names IS NOT NULL AND sg.catalog_id = c.id AND sg.principal_kind = 'repo' AND sg.revoked_at IS NULL
+              AND (sg.expires_at IS NULL OR sg.expires_at > now()) AND sg.principal = ANY (rp.names)
+            UNION ALL
+            SELECT 'account', 1, sg.access, sg.approval, sg.delivery FROM secret_grants sg
+            WHERE sg.catalog_id = c.id AND sg.principal_kind = 'account_default' AND sg.revoked_at IS NULL
+              AND (sg.expires_at IS NULL OR sg.expires_at > now())
+        ) o
+    ) t
+    WHERE t.pri = t.top
 ) gov ON true
 CROSS JOIN LATERAL (
     SELECT (d.v2 AND d.declared IN ('read', 'write') AND c.id IS NOT NULL AND gov.kind IS NOT NULL) AS runs_get_pdw
@@ -137,4 +147,4 @@ LEFT JOIN LATERAL (
 WHERE w.deleted_at IS NULL;
 
 COMMENT ON VIEW workflow_pdw_access IS
-    'Each workflow''s PDW access through the secret broker (V2): state (not_v2, setup_needed = no PDW catalog entry yet, none, granted, expired), its own grant (access, approval, delivery, expiry, who granted it), fixed_repo, broader_grants (live account-wide grants and grants of its fixed project''s repository, or of any repository without one; never changed by the workflow''s), covered_by (the grant that decides for its runs as the broker picks it: workflow, then repo, then account; none), runs_get_pdw, effective_access, effective_approval (per_run: each run waits for the owner''s approval), effective_delivery (proxy: only through the gateway''s /pdw/ route) and pending_approvals';
+    'Each workflow''s PDW access through the secret broker (V2): state (not_v2, setup_needed = no PDW catalog entry yet, none, granted, expired), its own grant (access, approval, delivery, expiry, who granted it), fixed_repo, broader_grants (live account-wide grants and grants of its fixed project''s repository, or of any repository without one; never changed by the workflow''s), covered_by (the grant that decides for its runs as the broker picks it: workflow, then repo, then account; none), runs_get_pdw, coverage_ambiguous (several grants of the fixed project''s repository, under different names, decide with different terms: the broker takes whichever it reads first), effective_access, effective_approval (per_run: each run waits for the owner''s approval), effective_delivery (proxy: only through the gateway''s /pdw/ route), each NULL where the deciding grants differ, and pending_approvals';

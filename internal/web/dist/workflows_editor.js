@@ -99,13 +99,34 @@
     return ms >= 0 ? `in ${n}` : `${n} ago`;
   }
   var approvalText = (a) => a === "none" ? "no further approval" : a === "per_use" ? "approval for every use" : "your approval for each run";
-  function fallbackGrant(a) {
+  function fallbackGrants(a) {
     const broader = a.broader_grants || [];
-    return (a.fixed_repo ? broader.find((g) => g.principal_kind === "repo") : undefined) ?? broader.find((g) => g.principal_kind === "account_default") ?? null;
+    const repos = a.fixed_repo ? broader.filter((g) => g.principal_kind === "repo") : [];
+    if (repos.length)
+      return repos;
+    return broader.filter((g) => g.principal_kind === "account_default");
+  }
+  var rank = { none: 0, per_run: 1, per_use: 2 };
+  function terms(g, a) {
+    const cat = a.catalog_approval || "per_run";
+    const approval = g.approval && (rank[g.approval] ?? 0) > (rank[cat] ?? 0) ? g.approval : cat;
+    const access = g.access === "read" || a.declared_access === "read" ? "read-only" : "read and write";
+    return `${access}, ${approval === "per_run" ? "each run approved by you" : approval === "none" ? "no further approval" : approvalText(approval)}${g.expires_at ? `, until ${when(g.expires_at)}` : ""}`;
+  }
+  function disagree(gs, a) {
+    return new Set(gs.map((g) => terms(g, a).replace(/, until .*$/, ""))).size > 1;
   }
   function grantName(g) {
     return g.principal_kind === "account_default" ? "the account-wide grant" : `the grant of the repository ${g.principal}`;
   }
+  function grantsName(gs, a) {
+    if (gs.length === 1 && gs[0])
+      return grantName(gs[0]);
+    if (!disagree(gs, a))
+      return `the ${gs.length} grants of this repository (${gs.map((g) => g.principal).join(", ")}), which agree`;
+    return `one of the ${gs.length} grants of this repository, which differ: ${gs.map((g) => `${g.principal} (${terms(g, a)})`).join(" or ")}. The secret broker uses whichever it reads first, so which one applies is not fixed`;
+  }
+  var settle = "Revoke all but one of them, or give this workflow a grant of its own below, to make it certain.";
   function broaderText(g, fixed) {
     const who = g.principal_kind === "account_default" ? "Every workflow of the account" : fixed ? `This workflow's repository (${g.principal})` : `Runs that work in the repository ${g.principal}`;
     const access = g.access === "read" ? "read-only" : "read and write";
@@ -113,11 +134,14 @@
     return `${who}: ${access}, ${ends}${g.approval ? `, ${approvalText(g.approval)}` : ""}`;
   }
   function afterText(a) {
-    const fb = fallbackGrant(a);
+    const fb = fallbackGrants(a);
     const own = a.state === "granted" ? "When its own grant ends or you revoke it" : "Without a grant of its own";
-    if (fb) {
-      const access = fb.access === "read" ? "read-only" : "read and write";
-      return `${own}, its runs fall back to ${grantName(fb)} (${access}${fb.expires_at ? ` until ${when(fb.expires_at)}` : ""}), which this page never changes: they keep PDW through it.`;
+    if (fb.length > 1 && disagree(fb, a)) {
+      return `${own}, its runs fall back to ${grantsName(fb, a)}. ${settle} None of these grants is changed here.`;
+    }
+    if (fb.length) {
+      const one = fb[0];
+      return `${own}, its runs fall back to ${grantsName(fb, a)} (${terms(one, a)}), which this page never changes: they keep PDW through it.`;
     }
     if (!a.fixed_repo && (a.broader_grants || []).some((g) => g.principal_kind === "repo")) {
       return `${own}, only runs that work in a repository granted above keep PDW; the rest get none.`;
@@ -149,10 +173,11 @@
       parts.push(`<div class="meta" id="pdw-broader"><p style="margin:.3rem 0">Broader grants that also reach it (granting or revoking here never changes them${a.covered_by === "workflow" ? "; while this workflow's own grant lasts, it decides for its runs" : ""}):</p><ul style="margin:.2rem 0 .4rem 1.1rem;padding:0">${broader.map((g) => `<li>${esc(broaderText(g, !!a.fixed_repo))}</li>`).join("")}</ul></div>`);
     }
     const scope = a.effective_access === "read" ? "read-only PDW: PDW's read tools (sql, search, context and the like) through the gateway's /pdw/ proxy; writes, proposals and notifications are refused" : a.effective_access === "write" ? "read and write PDW through the gateway's /pdw/ proxy (PDW's own review still decides every change)" : "";
-    const fallback = fallbackGrant(a);
-    const through = a.covered_by === "workflow" ? "this workflow's own grant" : fallback ? grantName(fallback) : "a broader grant";
+    const fallback = fallbackGrants(a);
+    const through = a.covered_by === "workflow" ? "this workflow's own grant" : fallback.length ? grantsName(fallback, a) : "a broader grant";
     const delivery = a.effective_delivery === "proxy" ? `Delivery: proxy, only through the gateway's /pdw/ route (${a.covered_by === "workflow" && a.grant_delivery ? "pinned on the grant" : "the account's PDW policy"}).` : a.effective_delivery ? `Delivery: ${a.effective_delivery}.` : "";
-    const runs = a.runs_get_pdw ? `<p id="pdw-runs"><b>Runs get</b> ${esc(scope)}, through ${esc(through)}. Each run has its own short-lived PDW token, kept in the secret broker; none enters its container. ${esc(delivery)} <b>Before each run:</b> ${a.effective_approval === "per_run" ? "each run waits until you approve it here" : a.effective_approval === "none" ? "no further approval; it gets PDW as it starts" : esc(approvalText(a.effective_approval))}.</p>` : a.covered_by === "repo" ? `<p id="pdw-runs">Runs get PDW only when they work in a repository granted above.</p>` : `<p id="pdw-runs"><b>Runs get no PDW</b>${a.state === "expired" ? " since the grant expired" : ""}.</p>`;
+    const before = a.effective_approval === "per_run" ? "each run waits until you approve it here" : a.effective_approval === "none" ? "no further approval; it gets PDW as it starts" : a.effective_approval ? esc(approvalText(a.effective_approval)) : "depends on which of the grants above applies";
+    const runs = a.coverage_ambiguous ? `<p class="banner note" id="pdw-runs"><b>Coverage is ambiguous.</b> Runs get PDW through ${esc(through)}. ${scope ? `Either way: ${esc(scope)}. ` : ""}${esc(delivery)} <b>Before each run:</b> ${before}. ${esc(settle)}</p>` : a.runs_get_pdw ? `<p id="pdw-runs"><b>Runs get</b> ${esc(scope)}, through ${esc(through)}. Each run has its own short-lived PDW token, kept in the secret broker; none enters its container. ${esc(delivery)} <b>Before each run:</b> ${before}.</p>` : a.covered_by === "repo" ? `<p id="pdw-runs">Runs get PDW only when they work in a repository granted above.</p>` : `<p id="pdw-runs"><b>Runs get no PDW</b>${a.state === "expired" ? " since the grant expired" : ""}.</p>`;
     parts.push(runs);
     if (a.declared_access !== "read" && a.declared_access !== "write") {
       parts.push(`<p class="banner note" id="pdw-undeclared">This workflow's runs do not ask for PDW yet. Choose <b>Read-only</b> under Runs ask for PDW above and save; a grant alone gives a run nothing it did not ask for.</p>`);
@@ -294,13 +319,14 @@
       const revoke = root.querySelector("#pdw-revoke");
       if (revoke) {
         revoke.onclick = () => {
-          const fb = s.access ? fallbackGrant(s.access) : null;
-          if (!confirm(`Revoke this workflow's PDW grant? ${fb ? `Its runs fall back to ${grantName(fb)}, which stays as it is.` : "Its runs' next PDW request is refused. Broader grants stay as they are."}`))
+          const fb = s.access ? fallbackGrants(s.access) : [];
+          if (!confirm(`Revoke this workflow's PDW grant? ${s.access && fb.length ? `Its runs fall back to ${grantsName(fb, s.access)}. Those grants stay as they are.` : "Its runs' next PDW request is refused. Broader grants stay as they are."}`))
             return;
           revoke.disabled = true;
           act(() => fetchJSON("DELETE", `/api/workflows/${workflowID}/pdw-access`), () => {
-            const fb = s.access?.runs_get_pdw ? fallbackGrant(s.access) : null;
-            return fb ? `Revoked this workflow's own PDW grant. Its runs still get PDW through ${grantName(fb)}, which stays as it is.` : "Revoked this workflow's own PDW grant. No other grant covers its runs: their next PDW request is refused.";
+            const a = s.access;
+            const fb = a?.runs_get_pdw ? fallbackGrants(a) : [];
+            return a && fb.length ? `Revoked this workflow's own PDW grant. Its runs still get PDW through ${grantsName(fb, a)}.${a.coverage_ambiguous ? ` ${settle}` : " It stays as it is."}` : "Revoked this workflow's own PDW grant. No other grant covers its runs: their next PDW request is refused.";
           });
         };
       }

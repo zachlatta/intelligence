@@ -52,29 +52,33 @@ type BroaderGrant struct {
 
 // WorkflowPDWAccess is a workflow_pdw_access row: the workflow's PDW access as its owner sees it.
 type WorkflowPDWAccess struct {
-	WorkflowID        string         `json:"workflow_id"`
-	WorkflowName      string         `json:"workflow_name"`
-	V2                bool           `json:"v2"`
-	DeclaredAccess    string         `json:"declared_access"`
-	FixedRepo         string         `json:"fixed_repo"`
-	CatalogName       string         `json:"catalog_name"`
-	CatalogApproval   string         `json:"catalog_approval"`
-	CatalogDelivery   string         `json:"catalog_delivery"`
-	GrantID           string         `json:"grant_id"`
-	GrantAccess       string         `json:"grant_access"`
-	GrantApproval     string         `json:"grant_approval"`
-	GrantDelivery     string         `json:"grant_delivery"`
-	GrantExpiresAt    *time.Time     `json:"grant_expires_at"`
-	GrantGrantedBy    string         `json:"grant_granted_by"`
-	GrantGrantedAt    *time.Time     `json:"grant_granted_at"`
-	State             string         `json:"state"`
-	CoveredBy         string         `json:"covered_by"`
-	BroaderGrants     []BroaderGrant `json:"broader_grants"`
-	RunsGetPDW        bool           `json:"runs_get_pdw"`
-	EffectiveAccess   string         `json:"effective_access"`
-	EffectiveApproval string         `json:"effective_approval"`
-	EffectiveDelivery string         `json:"effective_delivery"`
-	PendingApprovals  int            `json:"pending_approvals"`
+	WorkflowID      string         `json:"workflow_id"`
+	WorkflowName    string         `json:"workflow_name"`
+	V2              bool           `json:"v2"`
+	DeclaredAccess  string         `json:"declared_access"`
+	FixedRepo       string         `json:"fixed_repo"`
+	CatalogName     string         `json:"catalog_name"`
+	CatalogApproval string         `json:"catalog_approval"`
+	CatalogDelivery string         `json:"catalog_delivery"`
+	GrantID         string         `json:"grant_id"`
+	GrantAccess     string         `json:"grant_access"`
+	GrantApproval   string         `json:"grant_approval"`
+	GrantDelivery   string         `json:"grant_delivery"`
+	GrantExpiresAt  *time.Time     `json:"grant_expires_at"`
+	GrantGrantedBy  string         `json:"grant_granted_by"`
+	GrantGrantedAt  *time.Time     `json:"grant_granted_at"`
+	State           string         `json:"state"`
+	CoveredBy       string         `json:"covered_by"`
+	BroaderGrants   []BroaderGrant `json:"broader_grants"`
+	RunsGetPDW      bool           `json:"runs_get_pdw"`
+	// CoverageAmbiguous: several grants of the fixed project's repository (under different names)
+	// decide with different terms, and the broker takes whichever it reads first; the effective
+	// terms they differ in are "".
+	CoverageAmbiguous bool   `json:"coverage_ambiguous"`
+	EffectiveAccess   string `json:"effective_access"`
+	EffectiveApproval string `json:"effective_approval"`
+	EffectiveDelivery string `json:"effective_delivery"`
+	PendingApprovals  int    `json:"pending_approvals"`
 }
 
 // WorkflowPDW reads the account's workflow wf's PDW access (workflow_pdw_access).

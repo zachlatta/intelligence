@@ -25,6 +25,7 @@ function access(over: Partial<PDWAccess>): PDWAccess {
     covered_by: "none",
     broader_grants: [],
     runs_get_pdw: false,
+    coverage_ambiguous: false,
     effective_access: "none",
     effective_approval: "per_run",
     effective_delivery: null,
@@ -73,7 +74,7 @@ describe("PDW access panel", () => {
     expect(html).toContain("read tools (sql, search");
     expect(html).toContain("through this workflow&#39;s own grant");
     expect(html).toContain("Delivery: proxy, only through the gateway&#39;s /pdw/ route (the account&#39;s PDW policy)");
-    expect(html).toContain("its runs fall back to the account-wide grant (read and write)");
+    expect(html).toContain("its runs fall back to the account-wide grant (read-only, each run approved by you)");
     expect(html).toContain("each run waits until you approve it here");
     expect(html).toContain("Every workflow of the account: read and write, no expiry");
     expect(html).toContain("never changes them");
@@ -108,7 +109,7 @@ describe("PDW access panel", () => {
   test("after the workflow's grant: a matching repository grant over the account's, else lost", () => {
     const repo = { id: "r1", principal_kind: "repo", principal: "github.com/example/app", access: "read", approval: "per_run", delivery: null, expires_at: null };
     const acct = { id: "a1", principal_kind: "account_default", principal: "", access: "write", approval: null, delivery: null, expires_at: null };
-    expect(afterText(access({ state: "granted", broader_grants: [repo, acct] }))).toContain("fall back to the grant of the repository github.com/example/app (read-only)");
+    expect(afterText(access({ state: "granted", broader_grants: [repo, acct] }))).toContain("fall back to the grant of the repository github.com/example/app (read-only, each run approved by you)");
     expect(afterText(access({ state: "granted", broader_grants: [acct] }))).toContain("fall back to the account-wide grant");
     expect(afterText(access({ state: "granted" }))).toContain("their next PDW request is refused");
     // no fixed project: a repository grant reaches only runs in that repository
@@ -119,6 +120,31 @@ describe("PDW access panel", () => {
     const html = panel(access({ state: "none", covered_by: "repo", runs_get_pdw: true, effective_access: "read", effective_delivery: "proxy", broader_grants: [repo] }));
     expect(html).toContain("through the grant of the repository github.com/example/app");
     expect(html).not.toContain("refused.");
+  });
+
+  test("two aliases of the fixed repository that differ: ambiguous, both shown, neither promised", () => {
+    const loose = { id: "r1", principal_kind: "repo", principal: "atlas", access: "read", approval: "none", delivery: null, expires_at: null };
+    const strict = { id: "r2", principal_kind: "repo", principal: "github.com/example/atlas", access: "read", approval: "per_run", delivery: null, expires_at: null };
+    const base = { fixed_repo: "https://github.com/example/atlas", catalog_approval: "none", broader_grants: [loose, strict] };
+    // after a revoke: the repository's grants decide, and the broker takes either
+    const html = panel(
+      access({ ...base, state: "none", covered_by: "repo", runs_get_pdw: true, coverage_ambiguous: true, effective_access: "read", effective_approval: null, effective_delivery: "proxy" }),
+    );
+    expect(html).toContain("Coverage is ambiguous.");
+    expect(html).toContain("atlas (read-only, no further approval) or github.com/example/atlas (read-only, each run approved by you)");
+    expect(html).toContain("uses whichever it reads first");
+    expect(html).toContain("depends on which of the grants above applies");
+    expect(html).not.toContain("each run waits until you approve it here");
+    expect(html).not.toContain("no further approval; it gets PDW as it starts");
+    expect(html).toContain("Revoke all but one of them");
+    // with the workflow's own grant, what follows it says the same
+    const after = afterText(access({ ...base, state: "granted", covered_by: "workflow" }));
+    expect(after).toContain("fall back to one of the 2 grants of this repository, which differ");
+    expect(after).toContain("atlas (read-only, no further approval) or github.com/example/atlas (read-only, each run approved by you)");
+    expect(after).not.toContain("they keep PDW through it");
+    // aliases that agree are named together, with their shared terms
+    const agree = afterText(access({ ...base, state: "granted", broader_grants: [{ ...loose, approval: "per_run" }, strict] }));
+    expect(agree).toContain("the 2 grants of this repository (atlas, github.com/example/atlas), which agree (read-only, each run approved by you)");
   });
 
   test("relative times", () => {
