@@ -1191,8 +1191,9 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   `/usr/local/bin/intelligence` and replaces the image's entrypoint (`--entrypoint`), with the
   command `runner`. The image's `intelligence-runtime-env` refuses the gateway URL without a token,
   and the container's environment has no token, so the runner calls it for the Paseo daemon with
-  the token from `io/gateway.json` instead. Neither token is in the container's spec: the run credential
-  never enters the container, and the gateway token is the file `io/gateway.json`. A container that
+  its relay's placeholder instead (Credentials, below). Neither token is in the container's spec:
+  the run credential never enters the container, and the gateway token is the file
+  `io/gateway.json`, which only the runner reads. A container that
   exits before it is ready fails the run with the last lines of its output (`docker logs`).
 - **`intelligence runner`** (inside). It writes git's global config in `/work/home`
   (`credential.https://github.com.helper = !intelligence git-credential`, `useHttpPath`), clones
@@ -1201,7 +1202,7 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   (checked against its sha256 and `git bundle verify`), then the diff. A checkout the work
   directory already has (a restarted container) is kept as is. With a gateway proxy, git's HTTPS goes
   through its CONNECT port with the gateway token. It then starts the run's own Paseo daemon
-  through `intelligence-runtime-env` (so its agents get the gateway logins) and serves it on
+  through `intelligence-runtime-env` (so its agents get the gateway logins, at its relay) and serves it on
   `io/paseo.sock`, a Unix socket it bridges to the daemon's loopback port, with the daemon's local
   credential in `io/paseo-credential`. It reports each phase (`cloning`, `restoring`, `starting`,
   `ready`, `failed`, ...) in `io/status.json` and as a JSON line on stdout, with any token redacted.
@@ -1215,11 +1216,11 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   at `/opt/intelligence/tools` (its `bin/` is on the image's `PATH`): tools the image does not bake,
   such as `pdw`. When the run's gateway token carries the `pdw` route (a workflow that declares
   `"pdw"`), the container gets `INTELLIGENCE_RUNNER_PDW=on`, and the runner starts the Paseo daemon
-  (so every agent) with `PDW_API_URL=<gateway>/pdw`, `PDW_SECRET_TOKEN` the run's gateway token,
-  `PDW_CLIENT_NAME=intelligence-run` and `PDW_NO_AUTO_UPDATE=1`, and no other `PDW_` setting: the
-  agents' `pdw` reaches PDW only through the gateway's `/pdw/` route, which swaps the gateway token
-  for the run's own PDW child token (secret broker's pdw engine), so no PDW credential enters the
-  container.
+  (so every agent) with `PDW_API_URL` the relay's `/pdw` (Credentials, below), `PDW_SECRET_TOKEN`
+  its placeholder, `PDW_CLIENT_NAME=intelligence-run` and `PDW_NO_AUTO_UPDATE=1`, and no other
+  `PDW_` setting: the agents' `pdw` reaches PDW only through the relay, which sends the run's
+  current gateway token, and the gateway's `/pdw/` route, which swaps it for the run's own PDW
+  child token (secret broker's pdw engine), so no PDW credential enters the container.
 - **Agent socket.** `io/agent.sock`, served by the host, forwards only `/v2/git-credential` (to `POST
   /api/v2/run-credentials/git-credential`, with the run credential and the container id added) and
   this run's own `/api/workflow-runs/{id}/(moves|suggestions|answers|answer-resolution|secrets/fetch)`,
@@ -1228,9 +1229,17 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   watchdog (Run container liveness (V2), below).
 - **Credentials.** Every minute the host heartbeats the run credential, renews it (same container
   and generation) an hour before its hard expiry, and derives a new gateway token an hour before the
-  current one ends (into `io/gateway.json`). The daemon's agents read the token when they start, so
-  a renewal reaches agents started after it. Removal revokes the credential (`container_exit`),
-  which revokes every gateway token derived from it.
+  current one ends (into `io/gateway.json`, replaced atomically). The daemon and its agents never
+  hold it: the runner serves the gateway relay (`gatewayrelay.Relay`, the one a V1 host in gateway
+  mode serves) on the container's loopback, and starts the daemon with the relay as its gateway URL,
+  CONNECT proxy and pdw route (`PDW_API_URL=http://127.0.0.1:<port>/pdw`), and a fixed placeholder,
+  `igt_run-gateway-relay`, as `INTELLIGENCE_RUN_TOKEN` and `PDW_SECRET_TOKEN` (loopback in
+  `NO_PROXY`). The relay reads `io/gateway.json` for each request and sends the current token in the
+  placeholder's place, so a renewal reaches agents started before it as well as after; a stream in
+  flight finishes on the token it started with; with no usable token (missing, empty, malformed or
+  expired) it answers 503 and sends nothing on. Land tokens are separate (the land's own io
+  directory) and the runner's own git reads the file directly. Removal revokes the credential
+  (`container_exit`), which revokes every gateway token derived from it.
 - **Checkpoints.** `intelligence runner checkpoint` writes a git bundle of `HEAD`'s commits that
   `origin/<base>` lacks and a binary diff of the uncommitted changes, untracked files included
   (through a throwaway index, so the agent's own is untouched), with `meta.json`. A clean checkout

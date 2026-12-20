@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
@@ -33,6 +34,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/zachlatta/intelligence/internal/gatewayrelay"
 	"github.com/zachlatta/intelligence/internal/paseo"
 	"github.com/zachlatta/intelligence/internal/signoff"
 )
@@ -165,6 +167,10 @@ type Config struct {
 	StopPaseo func(ctx context.Context, home string, env []string) error
 	Stdout    io.Writer
 	Now       func() time.Time
+
+	// relay is the loopback address of the gateway relay Supervise serves for the daemon's
+	// agents ("" when the container has no gateway).
+	relay string
 }
 
 var (
@@ -854,29 +860,104 @@ func readGateway(ioDir string) (GatewayToken, error) {
 }
 
 // paseoEnv is the environment the Paseo daemon (and so every agent) starts with: the run's HOME,
-// the agent socket, and the gateway token for intelligence-runtime-env to render the logins from.
-func (c *Config) paseoEnv() ([]string, error) {
-	g, err := readGateway(c.IO)
-	if err != nil {
-		return nil, err
-	}
+// the agent socket and, with a gateway, the relay (serveRelay) and its placeholder for
+// intelligence-runtime-env to render the logins from. It never holds the gateway token itself:
+// an agent's environment is fixed when it starts, and the host renews the token in
+// io/gateway.json. No PDW settings but the run's own: with the pdw route, the pdw CLI at the
+// gateway's /pdw/ route through the relay, which swaps the placeholder for the gateway token, and
+// the gateway that for the run's PDW child token (the secret broker's pdw engine).
+func (c *Config) paseoEnv() []string {
 	set := []string{"HOME=" + c.home(), EnvAgentSock + "=" + filepath.Join(c.IO, AgentSockName), EnvRunID + "=" + c.RunID}
-	if g.Token != "" {
-		set = append(set, "INTELLIGENCE_RUN_TOKEN="+g.Token, fmt.Sprintf("INTELLIGENCE_RUN_TOKEN_EXPIRES_AT=%d", g.ExpiresAt.Unix()))
-	}
-	// No PDW settings but the run's own: the pdw CLI at the gateway's /pdw/ route, signed in with
-	// the gateway token, which the gateway swaps for the run's PDW child token (the secret
-	// broker's pdw engine). It sends Bearer <client>:<token>, which the route takes.
 	var env []string
 	for _, kv := range c.environ() {
 		if !strings.HasPrefix(kv, "PDW_") {
 			env = append(env, kv)
 		}
 	}
-	if gw := strings.TrimRight(envOf(env, "INTELLIGENCE_GATEWAY_URL"), "/"); c.PDW && gw != "" && g.Token != "" {
-		set = append(set, "PDW_API_URL="+gw+"/pdw", "PDW_SECRET_TOKEN="+g.Token, "PDW_CLIENT_NAME="+PDWClientName, "PDW_NO_AUTO_UPDATE=1")
+	if c.relay == "" {
+		return withEnv(env, set...)
 	}
-	return withEnv(env, set...), nil
+	relay := "http://" + c.relay
+	noProxy := loopbackNoProxy(envOf(c.environ(), "NO_PROXY"))
+	set = append(set, "INTELLIGENCE_GATEWAY_URL="+relay, "INTELLIGENCE_GATEWAY_PROXY="+c.relay,
+		"INTELLIGENCE_RUN_TOKEN="+RelayPlaceholder, fmt.Sprintf("INTELLIGENCE_RUN_TOKEN_EXPIRES_AT=%d", c.now().Add(relayLoginLife).Unix()),
+		"NO_PROXY="+noProxy, "no_proxy="+noProxy)
+	if c.PDW {
+		set = append(set, "PDW_API_URL="+relay+"/pdw", "PDW_SECRET_TOKEN="+RelayPlaceholder, "PDW_CLIENT_NAME="+PDWClientName, "PDW_NO_AUTO_UPDATE=1")
+	}
+	return withEnv(env, set...)
+}
+
+// RelayPlaceholder is the gateway token a run container's Paseo daemon, and so every agent, holds
+// (INTELLIGENCE_RUN_TOKEN, PDW_SECRET_TOKEN): not a secret, and the same for the container's life.
+// The agents reach the gateway only through the runner's loopback relay (serveRelay), which
+// replaces it with the token io/gateway.json holds when each request arrives, so the host's
+// renewals reach agents started before them as well as after.
+const RelayPlaceholder = "igt_run-gateway-relay"
+
+// relayLoginLife is how long the placeholder logins the runtime image writes from it say they
+// last: the relay supplies the real token, so the CLIs must never try to refresh it themselves.
+const relayLoginLife = 365 * 24 * time.Hour
+
+// errNoGatewayToken is the relay's refusal when io/gateway.json holds no usable token.
+var errNoGatewayToken = errors.New("the run has no usable gateway token right now (io/gateway.json)")
+
+// gatewayToken is the current token in io/gateway.json, read anew for each request through the
+// relay: a missing, empty, malformed or expired one is refused, so it reaches no upstream.
+func (c *Config) gatewayToken(context.Context) (string, error) {
+	g, err := readGateway(c.IO)
+	if err != nil || g.Token == "" || (!g.ExpiresAt.IsZero() && !c.now().Before(g.ExpiresAt)) {
+		return "", errNoGatewayToken
+	}
+	return g.Token, nil
+}
+
+// serveRelay serves the gateway relay (gatewayrelay.Relay) on the container's loopback, in front
+// of the gateway's provider routes (INTELLIGENCE_GATEWAY_URL) and CONNECT port
+// (INTELLIGENCE_GATEWAY_PROXY), until stop. It returns its address, or "" when the container has
+// no gateway.
+func (c *Config) serveRelay() (addr string, stop func(), err error) {
+	raw := strings.TrimRight(envOf(c.environ(), "INTELLIGENCE_GATEWAY_URL"), "/")
+	if raw == "" {
+		return "", func() {}, nil
+	}
+	gw, err := url.Parse(raw)
+	if err != nil || (gw.Scheme != "https" && gw.Scheme != "http") || gw.Host == "" {
+		return "", nil, errors.New("INTELLIGENCE_GATEWAY_URL is not an http or https URL")
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return "", nil, fmt.Errorf("the gateway relay: %w", err)
+	}
+	relay := &gatewayrelay.Relay{Gateway: gw, Proxy: envOf(c.environ(), "INTELLIGENCE_GATEWAY_PROXY"), Token: c.gatewayToken,
+		Logf: func(format string, args ...any) { c.logf(format, args...) }}
+	srv := &http.Server{Handler: relay, ReadHeaderTimeout: 30 * time.Second}
+	go func() { _ = srv.Serve(ln) }()
+	return ln.Addr().String(), func() { _ = srv.Close() }, nil
+}
+
+// logf writes a line to stderr with any token redacted.
+func (c *Config) logf(format string, args ...any) {
+	_, _ = fmt.Fprintln(os.Stderr, "intelligence runner: "+Redact(fmt.Sprintf(format, args...)))
+}
+
+// loopbackNoProxy is noProxy with loopback in it, so the agents reach the relay directly rather
+// than through it as their proxy.
+func loopbackNoProxy(noProxy string) string {
+	have := map[string]bool{}
+	var out []string
+	for _, h := range strings.Split(noProxy, ",") {
+		if h = strings.TrimSpace(h); h != "" && !have[h] {
+			have[h] = true
+			out = append(out, h)
+		}
+	}
+	for _, h := range []string{"localhost", "127.0.0.1", "::1"} {
+		if !have[h] {
+			out = append(out, h)
+		}
+	}
+	return strings.Join(out, ",")
 }
 
 // PDWClientName is the client name a run container's pdw CLI sends (the gateway replaces it with
@@ -923,9 +1004,13 @@ func Supervise(ctx context.Context, c *Config) error {
 	if c.Paseo {
 		st.Phase = PhaseStarting
 		c.report(st)
-		if env, err = c.paseoEnv(); err != nil {
+		addr, stopRelay, err := c.serveRelay()
+		if err != nil {
 			return fail(err)
 		}
+		defer stopRelay()
+		c.relay = addr
+		env = c.paseoEnv()
 		if err := os.MkdirAll(home, 0o700); err != nil {
 			return fail(err)
 		}

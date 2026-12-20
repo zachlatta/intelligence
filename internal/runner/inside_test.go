@@ -289,9 +289,15 @@ func TestSuperviseBridgesPaseoAndCollects(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if !envHas(startEnv, "INTELLIGENCE_RUN_TOKEN="+tok) || !envHas(startEnv, "INTELLIGENCE_RUN_TOKEN_EXPIRES_AT=2000000000") ||
-		!envHas(startEnv, EnvAgentSock+"="+filepath.Join(c.IO, AgentSockName)) {
-		t.Fatal("the daemon did not get the gateway token and agent socket")
+	// No gateway here: the daemon gets the agent socket and no token (TestRunContainerAgentsFollowGatewayTokenRotation
+	// has one, behind the relay).
+	if !envHas(startEnv, EnvAgentSock+"="+filepath.Join(c.IO, AgentSockName)) {
+		t.Fatal("the daemon did not get the agent socket")
+	}
+	for _, kv := range startEnv {
+		if strings.Contains(kv, tok) || strings.HasPrefix(kv, "INTELLIGENCE_RUN_TOKEN=") {
+			t.Fatalf("the daemon got a token: %s", strings.ReplaceAll(kv, tok, "igt_…"))
+		}
 	}
 	cred, err := os.ReadFile(filepath.Join(c.IO, PaseoCredName))
 	if err != nil {
@@ -460,12 +466,13 @@ func TestSuperviseWithoutARepository(t *testing.T) {
 }
 
 // A run whose gateway token carries the pdw route (INTELLIGENCE_RUNNER_PDW=on) starts its agents
-// with the pdw CLI pointed at the gateway's /pdw/ route and signed in with the run's gateway token:
-// the gateway swaps it for the run's own PDW child token, so no PDW credential enters the
-// container. Without the route the agents get no PDW settings at all, whatever the image had.
+// with the pdw CLI pointed at the gateway's /pdw/ route through the runner's relay, signed in with
+// the relay's placeholder: the relay puts the run's gateway token in its place, and the gateway
+// swaps that for the run's own PDW child token, so no PDW credential, nor the gateway token, is in
+// an agent's environment. Without the route the agents get no PDW settings at all, whatever the
+// image had.
 func TestPaseoEnvPointsPDWAtTheGateway(t *testing.T) {
 	t.Parallel()
-	tok := "igt_" + strings.Repeat("b", 43)
 	cfg := func(pdw string) *Config {
 		env := map[string]string{EnvRunID: testRun, EnvRepo: "https://github.com/example-org/example-repo", EnvBranch: "wf-task-1", EnvPDW: pdw}
 		c, err := ConfigFromEnv(func(k string) string { return env[k] })
@@ -474,36 +481,26 @@ func TestPaseoEnvPointsPDWAtTheGateway(t *testing.T) {
 		}
 		root := t.TempDir()
 		c.IO, c.Work = filepath.Join(root, "io"), filepath.Join(root, "work")
-		c.Environ = []string{"PATH=/usr/bin", "INTELLIGENCE_GATEWAY_URL=https://gateway.example.com:8443/", "PDW_API_URL=https://stale.example.com"}
-		if err := os.MkdirAll(c.IO, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		gw, _ := json.Marshal(GatewayToken{Token: tok, ExpiresAt: time.Unix(2000000000, 0)})
-		if err := os.WriteFile(filepath.Join(c.IO, GatewayName), gw, 0o600); err != nil {
-			t.Fatal(err)
-		}
+		c.Environ = []string{"PATH=/usr/bin", "INTELLIGENCE_GATEWAY_URL=https://gateway.example.com:8443/", "PDW_API_URL=https://stale.example.com",
+			"NO_PROXY=localhost,gateway.example.com"}
+		c.relay = "127.0.0.1:41234"
 		return &c
 	}
-	env, err := cfg("on").paseoEnv()
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, kv := range []string{"PDW_API_URL=https://gateway.example.com:8443/pdw", "PDW_SECRET_TOKEN=" + tok,
-		"PDW_CLIENT_NAME=intelligence-run", "PDW_NO_AUTO_UPDATE=1"} {
+	env := cfg("on").paseoEnv()
+	for _, kv := range []string{"PDW_API_URL=http://127.0.0.1:41234/pdw", "PDW_SECRET_TOKEN=" + RelayPlaceholder,
+		"PDW_CLIENT_NAME=intelligence-run", "PDW_NO_AUTO_UPDATE=1", "INTELLIGENCE_GATEWAY_URL=http://127.0.0.1:41234",
+		"INTELLIGENCE_GATEWAY_PROXY=127.0.0.1:41234", "INTELLIGENCE_RUN_TOKEN=" + RelayPlaceholder,
+		"NO_PROXY=localhost,gateway.example.com,127.0.0.1,::1"} {
 		if !envHas(env, kv) {
-			t.Errorf("with the pdw route the agents lack %s", strings.ReplaceAll(kv, tok, "igt_…"))
+			t.Errorf("with the pdw route the agents lack %s", kv)
 		}
 	}
 	if envHas(env, "PDW_API_URL=https://stale.example.com") {
 		t.Error("the image's PDW_API_URL survived")
 	}
-	env, err = cfg("").paseoEnv()
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, e := range env {
+	for _, e := range cfg("").paseoEnv() {
 		if strings.HasPrefix(e, "PDW_") {
-			t.Errorf("without the pdw route the agents got %s", strings.ReplaceAll(e, tok, "igt_…"))
+			t.Errorf("without the pdw route the agents got %s", e)
 		}
 	}
 }
