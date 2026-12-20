@@ -1,0 +1,106 @@
+{{template "embedhead" .}}
+<body>
+<style>
+.grant { display: flex; flex-direction: column; gap: 4px; }
+.acts { margin: 0; padding-left: 16px; font-size: 12px; }
+.acts b { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
+.narrow { display: flex; flex-direction: column; gap: 6px; border-top: 1px solid var(--i-border); padding-top: 8px; }
+.narrow-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-size: 12px; }
+.narrow-row label.check { display: inline-flex; align-items: center; gap: 4px; }
+.narrow-row input[type=checkbox] { width: auto; margin: 0; }
+.narrow-row select { font: inherit; color: var(--i-fg); background: var(--i-input); border: 1px solid var(--i-border); border-radius: var(--i-radius); padding: 4px 6px; }
+.narrow-row .grow { flex: 1 1 200px; min-width: 0; }
+.confirm { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; }
+.confirm .field { flex: 1 1 200px; }
+.tone-ok { color: var(--i-ok); } .tone-bad { color: var(--i-bad); } .tone-warn { color: var(--i-info); } .tone-muted { color: var(--i-muted); }
+.status { margin: 0; font-size: 12px; font-weight: 600; }
+.warn-box { margin: 0; font-size: 12px; color: var(--i-bad); border: 1px solid var(--i-bad); border-radius: var(--i-radius); padding: 6px 8px; }
+</style>
+<div id="embed" class="panel"
+  data-kind="agent_token"
+  data-state="{{.State}}"
+  data-agent-token-id="{{.TokenID}}"
+  data-version="{{.Version}}"
+  data-status="{{.Status}}"
+  data-decided="{{.Decided}}">
+{{if eq .State "expired"}}
+  <p class="muted">This inline link has expired. Use Open in Intelligence to review this request.</p>
+  <p id="err" class="error" role="alert">{{.Error}}</p>
+{{else if eq .State "invalid"}}
+  <p class="muted">This inline link is invalid. Use Open in Intelligence to review this request.</p>
+  <p id="err" class="error" role="alert">{{.Error}}</p>
+{{else if eq .State "not-found"}}
+  <p class="muted">Agent token request not found in {{.Username}}’s account.</p>
+  <p id="err" class="error" role="alert">{{.Error}}</p>
+{{else}}
+  <div class="row">
+    <p class="status tone-{{.StatusTone}}">{{.StatusText}}</p>
+    <p class="muted">Request <span class="mono">{{.TokenID}}</span></p>
+  </div>
+  <p id="err" class="error" role="alert">{{.Error}}</p>
+  <section class="substance" aria-label="What the agent asks for">
+    <div class="substance-head">
+      <span class="substance-op">Agent token request</span>
+      <span class="substance-meta">asked {{.CreatedAt}}{{if .Pending}} · ends {{.RequestExpiresAt}} if undecided{{end}}</span>
+    </div>
+    <dl class="facts">
+      <dt>Asked by</dt><dd>{{if .AgentID}}agent <span class="mono">{{.AgentID}}</span> on {{end}}host <span class="mono">{{.Host}}</span></dd>
+      {{if .Reason}}<dt>Why</dt><dd class="substance-summary">{{.Reason}}</dd>{{end}}
+      <dt>Scope</dt><dd>{{.Asked.ScopeLabel}}{{with .Asked.TargetName}}: <b>{{.}}</b>{{end}}{{with .Asked.TargetID}} <span class="mono">{{.}}</span>{{end}}</dd>
+      <dt>May</dt><dd><ul class="acts">{{range .Asked.Actions}}<li><b>{{.Name}}</b>: {{.Text}}</li>{{end}}</ul></dd>
+      <dt>For</dt><dd>{{.Asked.Lifetime}}</dd>
+    </dl>
+    <p class="muted">A token never decides proposals, never answers a run waiting on secrets, and never starts, retries, cancels or moves a run.</p>
+  </section>
+  {{with .Granted}}
+  <section class="substance grant" aria-label="What was granted">
+    <div class="substance-head"><span class="substance-op">Granted</span><span class="substance-meta">{{.Lifetime}}</span></div>
+    <dl class="facts">
+      <dt>Scope</dt><dd>{{.ScopeLabel}}{{with .TargetName}}: <b>{{.}}</b>{{end}}{{with .TargetID}} <span class="mono">{{.}}</span>{{end}}</dd>
+      <dt>May</dt><dd><ul class="acts">{{range .Actions}}<li><b>{{.Name}}</b>: {{.Text}}</li>{{end}}</ul></dd>
+      <dt>Until</dt><dd>{{$.ExpiresAt}}</dd>
+      <dt>Claimed</dt><dd>{{if $.ClaimedAt}}{{$.ClaimedAt}}{{else}}not yet{{end}}</dd>
+      {{if $.RevokedAt}}<dt>Revoked</dt><dd>{{$.RevokedAt}}{{with $.RevokeReason}}: {{.}}{{end}}</dd>{{end}}
+    </dl>
+  </section>
+  {{end}}
+  {{if .DecidedAt}}<p class="muted">Decided {{.DecidedAt}} by <span class="mono">{{.DecidedBy}}</span>{{with .DecidedVia}} {{.}}{{end}}{{with .Note}}: {{.}}{{end}}</p>{{end}}
+  {{if .Unfamiliar}}<p class="warn-box">This request has permissions this panel cannot show ({{range $i, $u := .Unfamiliar}}{{if $i}}, {{end}}{{$u}}{{end}}), so it cannot approve it here. Open it in Intelligence to review it all.</p>{{end}}
+  {{if .Pending}}
+  <form id="decide-form" class="narrow" method="POST" action="/embed/form/agent-tokens/{{.TokenID}}/deny" autocomplete="off">
+    <input type="hidden" name="token" value="{{.Token}}">
+    <input type="hidden" name="theme" value="{{.Theme}}">
+    <input type="hidden" name="version" value="{{.Version}}">
+    {{if not .Unfamiliar}}
+    <div class="narrow-row">
+      <span class="muted">Allow</span>
+      {{range .Asked.Actions}}<label class="check"><input type="checkbox" name="actions" value="{{.Name}}" checked>{{.Name}}</label>{{end}}
+      <label class="muted" for="ttl">for</label>
+      <select id="ttl" name="ttl"><option value="" selected>{{.Asked.Lifetime}}</option>{{range .TTLChoices}}<option value="{{.Value}}">{{.Label}} from approval</option>{{end}}</select>
+    </div>
+    {{if .ScopeChoices}}
+    <div class="narrow-row">
+      <label class="muted" for="scope">Scope</label>
+      <select id="scope" name="scope"><option value="" selected>As asked: {{.Asked.ScopeLabel}}</option>{{range .ScopeChoices}}<option value="{{.Value}}">Narrow to {{.Label}}</option>{{end}}</select>
+      <input class="grow" type="text" name="scopeValue" placeholder="Workflow or run id, or the repository" aria-label="Narrow to" list="narrow-values">
+      <datalist id="narrow-values">{{range .Workflows}}<option value="{{.Value}}">Workflow: {{.Label}}</option>{{end}}{{range .Runs}}<option value="{{.Value}}">Run: {{.Label}}</option>{{end}}</datalist>
+    </div>
+    {{end}}
+    {{end}}
+    <div class="narrow-row"><input class="grow" type="text" name="note" maxlength="2000" placeholder="Optional note for the record" aria-label="Note"></div>
+    <div class="confirm">
+      <div class="field">
+        <label for="password">Your Intelligence password, to confirm it is you ({{.Username}})</label>
+        <input id="password" type="password" name="password" autocomplete="current-password" required>
+      </div>
+      {{if not .Unfamiliar}}<button type="submit" class="primary" data-action="approve" formaction="/embed/form/agent-tokens/{{.TokenID}}/approve">Approve</button>{{end}}
+      <button type="submit" class="danger" data-action="deny" formaction="/embed/form/agent-tokens/{{.TokenID}}/deny">Deny</button>
+    </div>
+    <p class="muted">Only you decide: the chat, the agent that asked and this card’s link cannot. Never paste your password into the chat.</p>
+  </form>
+  {{end}}
+{{end}}
+</div>
+<script src="/embed/embed.js"></script>
+</body>
+</html>

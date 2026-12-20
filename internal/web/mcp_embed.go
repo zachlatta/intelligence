@@ -77,7 +77,8 @@ func deriveEmbedSignKey(cfg Config) []byte {
 }
 
 // What a presigned embed token is for. The scope is part of what is signed, so a proposal's token
-// never opens a schedule's panel, nor a schedule's a proposal's.
+// never opens a schedule's panel, nor a schedule's a proposal's (nor either an agent token
+// request's: embedScopeAgentToken).
 const (
 	embedScopeProposal = "proposal"
 	embedScopeSchedule = "schedule"
@@ -212,6 +213,11 @@ func (a *app) mcpEmbedRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /embed/workflow-schedules/{id}", a.embedSchedulePage)
 	mux.HandleFunc("POST /embed/api/workflow-schedules/{id}/approve", a.embedApproveSchedule)
 	mux.HandleFunc("POST /embed/form/workflow-schedules/{id}/approve", a.embedFormApproveSchedule)
+	// An agent token request's panel decides only by native form, with the owner's password.
+	mux.HandleFunc("GET /embed/agent-tokens/{id}", a.embedAgentTokenPage)
+	for _, action := range []string{"approve", "deny"} {
+		mux.HandleFunc("POST /embed/form/agent-tokens/{id}/"+action, a.embedFormDecideAgentToken(action))
+	}
 }
 
 func embedFormOriginAllowed(r *http.Request) bool {

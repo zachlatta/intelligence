@@ -1,5 +1,13 @@
 [
   {
+    "id": "mcp-apps-inline-agent-token-review",
+    "released": "2026-12-20",
+    "title": "Decide agents' token requests inline in T3 Code",
+    "summary": "When an agent asks you for an approval token, a chat app with MCP Apps, such as T3 Code (directly or through PDW), can show it as an Intelligence card with the new MCP tool show_agent_token: who asked and why, the exact workflow, run or repository, what each action allows and how long it lasts. Narrow it if you like, type your Intelligence password in the card's panel, then Approve or Deny: the agent, the chat and the card's link cannot decide. The card then shows what you granted until it expires or is revoked.",
+    "media": "mcp-apps-inline-agent-token-review.png",
+    "mediaAlt": "An MCP Apps chat host against a local instance with throwaway data, under a show_agent_token tool call: an Intelligence card, Agent token request, Waiting for your decision, asked by agent agent-docs on host host-1 for one workflow, Task from Intelligence, with approve and input for 8 hours from approval, its reason and what each action does. Below it, the framed Intelligence panel repeats the request, with approve unticked, the lifetime set to 1 hour from approval, a scope menu, a note box, a filled password field and Approve and Deny buttons."
+  },
+  {
     "id": "agent-approval-tokens",
     "released": "2026-12-20",
     "title": "Let an agent approve, deny or answer runs for you, for a while",

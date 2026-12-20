@@ -32,13 +32,21 @@ FROM workflow_schedule_status s
 WHERE s.status = 'pending_approval' OR (s.status = 'paused' AND s.approved_at IS NULL)
 ORDER BY s.name, s.id LIMIT 50`
 
+// ownerInputAgentTokensSQL lists the agents' requests for an approval token still waiting on the
+// owner: what each asked for, for how long, and why.
+const ownerInputAgentTokensSQL = `SELECT t.id, t.requested_agent_id, t.requested_host, t.requested_scope, t.requested_scope_value,
+       t.requested_actions, t.requested_ttl_seconds, t.reason, t.created_at, t.request_expires_at
+FROM agent_approval_token_status t
+WHERE t.effective_status = 'pending'
+ORDER BY t.created_at DESC, t.id DESC LIMIT 50`
+
 const ownerInputPlaceholder = "{{owner_input}}"
 
 // ownerInputGuide is the "What needs owner input" guide, with links on the deployment at origin
 // (requestOrigin), so agents never guess the hostname.
 func ownerInputGuide(origin string) string {
 	return "## What needs owner input\n\n" +
-		"To answer \"what needs my input\", run the three queries with `query` and link each row. A proposal\n" +
+		"To answer \"what needs my input\", run the four queries with `query` and link each row. A proposal\n" +
 		"needs review while `workflow_proposal_status.effective_status = 'pending'` (not expired or\n" +
 		"stale; `status` alone still says pending after expiry). A run needs a reply or sign-off while\n" +
 		"`workflow_runs.status = 'waiting'`; `note` is its question.\n\n" +
@@ -51,10 +59,13 @@ func ownerInputGuide(origin string) string {
 		"Workflow schedules an agent made or changed, which fire nothing until the owner approves them\n" +
 		"(`pending_approval`, or staged `paused` with `approved_at IS NULL`):\n\n" +
 		"```sql\n" + ownerInputSchedulesSQL + "\n```\n\n" +
+		"Agents' requests for an approval token, which work only once the owner approves them\n" +
+		"(`agent_approval_token_status.effective_status = 'pending'`; `requested_ttl_seconds` counts from approval):\n\n" +
+		"```sql\n" + ownerInputAgentTokensSQL + "\n```\n\n" +
 		"Links on this deployment (replace `<id>` with the row's `id`): review a proposal at\n" +
 		"`" + origin + "/workflow-proposals/<id>`, reply to a waiting run at\n" +
-		"`" + origin + "/workflow-runs/<id>`, approve a schedule at `" + origin + "/schedules/<id>`. Only\n" +
-		"the owner acts there, in the browser.\n\n" +
+		"`" + origin + "/workflow-runs/<id>`, approve a schedule at `" + origin + "/schedules/<id>`, decide an\n" +
+		"agent token request at `" + origin + "/agent-tokens#token-<id>`. Only the owner acts there, in the browser.\n\n" +
 		"To show a pending proposal in the chat (an MCP Apps host such as T3 Code), call\n" +
 		"`show_proposal` with its `id`: the review card then frames inline Approve and Reject through a\n" +
 		"freshly presigned `embedURL`. It writes nothing, so never re-propose or prefill a proposal just\n" +
@@ -63,7 +74,12 @@ func ownerInputGuide(origin string) string {
 		"Likewise, to show a schedule waiting for approval in the chat, call `show_schedule` with its\n" +
 		"`id`: the card frames an inline Approve through a freshly presigned `embedURL`, which approves\n" +
 		"only the version it shows. It writes nothing; never link\n" +
-		"`" + origin + "/embed/workflow-schedules/<id>` yourself.\n"
+		"`" + origin + "/embed/workflow-schedules/<id>` yourself.\n\n" +
+		"To show an agent token request in the chat, call `show_agent_token` with its `id`: the card shows who\n" +
+		"asked, why, the exact targets, actions and lifetime, and frames Approve, narrow and Deny. It writes\n" +
+		"nothing, and its link cannot decide: each decision takes the owner's account password, typed into\n" +
+		"Intelligence's own frame. Never ask for the password in the chat; without MCP Apps, send the owner to\n" +
+		"`" + origin + "/agent-tokens#token-<id>`.\n"
 }
 
 // renderMCPReadme is the readme with the owner-input guide for this deployment.

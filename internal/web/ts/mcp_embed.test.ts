@@ -198,4 +198,51 @@ describe("mcp_embed.ts", () => {
     expect(JSON.parse(String(calls[0]!.init?.body))).toEqual({ version: "1766145600123456" });
     expect(posted).toContainEqual({ type: "intelligence:embed-decided", scheduleId: SCHEDULE_ID, decision: "approve" });
   });
+  test("an agent token panel never fetches or reads its password: it submits natively once and reports a decision", async () => {
+    const id = "44444444-5555-4666-8777-888888888888";
+    const html = (decided: string) => `<body>
+      <div id="embed" class="panel" data-kind="agent_token" data-state="ready" data-agent-token-id="${id}" data-version="abc" data-status="pending" data-decided="${decided}">
+        <form id="decide-form" method="POST" action="/embed/form/agent-tokens/${id}/deny">
+          <input type="hidden" name="token" value="${EMBED_TOKEN}">
+          <input type="hidden" name="theme" value="">
+          <input id="password" type="password" name="password" value="secret-typed-by-owner">
+          <button type="submit" data-action="approve" formaction="/embed/form/agent-tokens/${id}/approve">Approve</button>
+          <button type="submit" data-action="deny" formaction="/embed/form/agent-tokens/${id}/deny">Deny</button>
+        </form>
+        <p id="err" class="error" role="alert"></p>
+      </div></body>`;
+    dom = installDom({ url: `https://intel.example.test/embed/agent-tokens/${id}?token=${EMBED_TOKEN}`, html: html("") });
+    const posted: unknown[] = [];
+    Object.defineProperty(window, "parent", { configurable: true, value: { postMessage: (msg: unknown) => posted.push(msg) } });
+    let fetched = 0;
+    globalThis.fetch = (async () => {
+      fetched++;
+      return new Response("{}", { status: 200 });
+    }) as unknown as typeof fetch;
+    loadTSModule("mcp_embed.ts");
+    await tick();
+    expect(posted).toContainEqual({ type: "intelligence:embed-ready" });
+    const form = document.getElementById("decide-form") as unknown as HTMLFormElement;
+    const first = new Event("submit", { bubbles: true, cancelable: true });
+    form.dispatchEvent(first);
+    expect(first.defaultPrevented).toBe(false);
+    const second = new Event("submit", { bubbles: true, cancelable: true });
+    form.dispatchEvent(second);
+    expect(second.defaultPrevented).toBe(true);
+    await tick();
+    expect(fetched).toBe(0);
+    expect(JSON.stringify(posted)).not.toContain("secret-typed-by-owner");
+    // A command over postMessage decides nothing.
+    window.dispatchEvent(new MessageEvent("message", { source: window.parent, data: { type: "intelligence:embed-approve", password: "x" } }));
+    await tick();
+    expect(fetched).toBe(0);
+    await dom.cleanup();
+
+    dom = installDom({ url: `https://intel.example.test/embed/agent-tokens/${id}?token=${EMBED_TOKEN}&decided=deny`, html: html("deny") });
+    const after: unknown[] = [];
+    Object.defineProperty(window, "parent", { configurable: true, value: { postMessage: (msg: unknown) => after.push(msg) } });
+    loadTSModule("mcp_embed.ts");
+    await tick();
+    expect(after).toContainEqual({ type: "intelligence:embed-decided", agentTokenId: id, decision: "deny" });
+  });
 });

@@ -8,6 +8,8 @@ const PROPOSAL = "11111111-2222-4333-8444-555555555555";
 const RUN = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 const PREFILL = "99999999-8888-4777-8666-555555555555";
 const SCHEDULE = "33333333-4444-4555-8666-777777777777";
+const AGENT_TOKEN = "44444444-5555-4666-8777-888888888888";
+const WORKFLOW = "55555555-6666-4777-8888-999999999999";
 const ORIGIN = "https://intelligence.test";
 
 type Msg = { jsonrpc: string; id?: number; method?: string; params?: Record<string, unknown>; result?: unknown };
@@ -449,6 +451,148 @@ describe("mcp review app", () => {
       expect(document.querySelector("iframe.embed-frame")).toBeNull();
       expect(text()).toContain("daily at 02:00");
       expect(text()).toContain("Approve it in Intelligence");
+    }
+  });
+  // An agent token request, as agent_approval_token_status reads it (to_jsonb), with names.
+  function agentTokenRequest(over: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+      id: AGENT_TOKEN, account_id: 1, status: "pending", effective_status: "pending", active: false,
+      requested_host: "build-box", requested_agent_id: "agent-docs", reason: "Approve the <b>docs</b> sign-offs",
+      requested_scope: "workflow", requested_scope_value: WORKFLOW, requested_actions: ["approve", "input"],
+      requested_ttl_seconds: 28800, created_at: "2026-12-20T10:00:00Z", request_expires_at: "2026-12-21T10:00:00Z",
+      scope: null, scope_value: null, actions: null, ttl_seconds: null, decided_at: null, decided_by: "", decided_via: "",
+      decision_note: "", expires_at: null, claimed_at: null, token_prefix: "", revoked_at: null, revoked_by: "",
+      revoke_reason: "", last_used_at: null, use_count: 0, ...over,
+    };
+  }
+
+  function agentTokenResult(embedURL: string): Msg {
+    return { jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { isError: false, structuredContent: {
+      id: AGENT_TOKEN, status: "pending", needsDecision: true, agentTokenURL: `${ORIGIN}/agent-tokens#token-${AGENT_TOKEN}`, embedURL,
+    } } };
+  }
+
+  test("show_agent_token shows who asked, why, the exact targets, actions and lifetime, frames its panel and follows the decision", async () => {
+    let request = agentTokenRequest();
+    const embedURL = `${ORIGIN}/embed/agent-tokens/${AGENT_TOKEN}?token=v1.1.1000.2000.sig`;
+    const h = start((sql) => {
+      expect(sql).toContain(`'${AGENT_TOKEN}'`);
+      expect(sql).toContain("mcp-app:agent-token");
+      return sqlResult({ request, requested_workflow_name: "Docs task", requested_run_title: null, workflow_name: request.scope === "workflow" ? "Docs task" : null, run_title: null });
+    }, ORIGIN);
+    await settle();
+    h.deliver(agentTokenResult(embedURL));
+    await settle();
+    expect(h.queries[0]).toContain("FROM agent_approval_token_status");
+    for (const want of ["Agent token request", "Waiting for your decision", "agent agent-docs on host build-box",
+      "Approve the <b>docs</b> sign-offs", `One workflow: Docs task (${WORKFLOW})`, "approve, input", "8 hours from approval",
+      "Approve a waiting run’s sign-off step", "Reply to a run’s ask"]) {
+      expect(text()).toContain(want);
+    }
+    expect(document.querySelector("#app b")).toBeNull();
+    const frame = document.querySelector("iframe.embed-frame") as HTMLIFrameElement | null;
+    expect(frame).not.toBeNull();
+    expect(frame!.src).toBe(`${embedURL}&theme=dark`);
+    env!.window.dispatchEvent(new MessageEvent("message", {
+      origin: ORIGIN, source: frame!.contentWindow as unknown as Window, data: { type: "intelligence:embed-ready" },
+    }) as never);
+    expect(text()).toContain("Only you can decide, with your Intelligence password");
+
+    click("open");
+    await settle();
+    expect(h.sent.find((m) => m.method === "ui/open-link")?.params?.url).toBe(`${ORIGIN}/agent-tokens#token-${AGENT_TOKEN}`);
+    // The card calls nothing but its reads: no tool decides a token.
+    const calls = h.sent.filter((m) => m.method === "tools/call").map((m) => m.params?.name);
+    expect(new Set(calls)).toEqual(new Set(["query"]));
+
+    // Narrowed and approved in the panel: the card shows the effective grant and drops the frame.
+    request = agentTokenRequest({ status: "approved", effective_status: "approved", scope: "workflow", scope_value: WORKFLOW,
+      actions: ["input"], ttl_seconds: 3600, decided_at: "2026-12-20T10:05:00Z", decided_by: "account:someone",
+      decided_via: "mcp_card", expires_at: "2026-12-20T11:05:00Z", decision_note: "Docs only" });
+    env!.window.dispatchEvent(new MessageEvent("message", {
+      origin: ORIGIN, source: frame!.contentWindow as unknown as Window, data: { type: "intelligence:embed-decided", decision: "approve" },
+    }) as never);
+    await settle();
+    for (const want of ["Approved · waiting for the agent to claim it", "Granted", "1 hour", "not yet", "in a chat", "Docs only"]) {
+      expect(text()).toContain(want);
+    }
+    expect(document.querySelector("iframe.embed-frame")).toBeNull();
+
+    // Revoked elsewhere: Refresh shows it, and the card has nothing left to wait for.
+    request = { ...request, effective_status: "revoked", revoked_at: "2026-12-20T10:30:00Z", revoke_reason: "done" };
+    click("refresh");
+    await settle();
+    expect(text()).toContain("Approved · Revoked");
+    expect(text()).toContain("done");
+    expect(text()).not.toContain("updating live");
+  });
+
+  test("an agent token request decided elsewhere, or expired, drops the frame on refresh", async () => {
+    let request = agentTokenRequest();
+    const h = start(() => sqlResult({ request, requested_workflow_name: "Docs task" }), ORIGIN);
+    await settle();
+    h.deliver(agentTokenResult(`${ORIGIN}/embed/agent-tokens/${AGENT_TOKEN}?token=v1.1.1000.2000.sig`));
+    await settle();
+    expect(document.querySelector("iframe.embed-frame")).not.toBeNull();
+    request = agentTokenRequest({ status: "denied", effective_status: "denied", decided_at: "2026-12-20T10:05:00Z",
+      decided_by: "account:someone", decided_via: "browser", decision_note: "Too broad" });
+    click("refresh");
+    await settle();
+    expect(text()).toContain("Denied");
+    expect(text()).toContain("Too broad");
+    expect(text()).toContain("in Intelligence");
+    expect(document.querySelector("iframe.embed-frame")).toBeNull();
+
+    request = agentTokenRequest({ effective_status: "request_expired" });
+    click("refresh");
+    await settle();
+    expect(text()).toContain("Ended undecided");
+    expect(document.querySelector("iframe.embed-frame")).toBeNull();
+  });
+
+  test("an agent token request with anything the card does not know frames no decision (fail closed)", async () => {
+    for (const over of [
+      { requested_workflow_ids: [WORKFLOW, PROPOSAL] },
+      { requested_can_launch: true },
+      { requested_actions: ["approve", "launch"] },
+      { requested_scope: "projects" },
+    ]) {
+      const h = start(() => sqlResult({ request: JSON.stringify(agentTokenRequest(over)), requested_workflow_name: "Docs task" }), ORIGIN);
+      await settle();
+      h.deliver(agentTokenResult(`${ORIGIN}/embed/agent-tokens/${AGENT_TOKEN}?token=v1.1.1000.2000.sig`));
+      await settle();
+      expect(document.querySelector("iframe.embed-frame")).toBeNull();
+      expect(text()).toContain("permissions this card cannot show");
+      expect(text()).toContain("Decide it in Intelligence");
+      expect((document.querySelector('[data-action="open"]') as HTMLButtonElement).disabled).toBe(false);
+      h.deliver({ jsonrpc: "2.0", id: 999, method: "ui/resource-teardown", params: {} });
+      await env?.cleanup();
+      env = undefined;
+      host = undefined;
+    }
+    // An unknown column left empty shows nothing more and blocks nothing.
+    const h = start(() => sqlResult({ request: agentTokenRequest({ requested_workflow_ids: [], requested_can_launch: false }) }), ORIGIN);
+    await settle();
+    h.deliver(agentTokenResult(`${ORIGIN}/embed/agent-tokens/${AGENT_TOKEN}?token=v1.1.1000.2000.sig`));
+    await settle();
+    expect(document.querySelector("iframe.embed-frame")).not.toBeNull();
+  });
+
+  test("an agent token embedURL must name that request's panel, and without one the card falls back to Intelligence", async () => {
+    const h = start(() => sqlResult({ request: agentTokenRequest() }), ORIGIN);
+    await settle();
+    for (const bad of [
+      `${ORIGIN}/embed/workflow-schedules/${AGENT_TOKEN}?token=v1.1.1.2.sig`,
+      `${ORIGIN}/embed/agent-tokens/${PROPOSAL}?token=v1.1.1.2.sig`,
+      `${ORIGIN}/embed/agent-tokens/${AGENT_TOKEN}`,
+      `https://evil.example/embed/agent-tokens/${AGENT_TOKEN}?token=v1.1.1.2.sig`,
+      "",
+    ]) {
+      h.deliver(agentTokenResult(bad));
+      await settle();
+      expect(document.querySelector("iframe.embed-frame")).toBeNull();
+      expect(text()).toContain("Waiting for your decision");
+      expect(text()).toContain("Decide it in Intelligence; this card cannot decide anything.");
     }
   });
 });

@@ -93,7 +93,7 @@ func mcpResources(cfg Config) []map[string]any {
 		"uri":         mcpReviewAppURI,
 		"name":        "review",
 		"title":       "Intelligence review card",
-		"description": "Inline card for a workflow proposal or a run's waiting ask: details, live status, the prefilled suggestion, presigned inline approval when PUBLIC_URL is configured, and an Open in Intelligence button.",
+		"description": "Inline card for a workflow proposal, a run's waiting ask, a workflow schedule or an agent token request: details, live status, the prefilled suggestion, presigned inline approval when PUBLIC_URL is configured, and an Open in Intelligence button.",
 		"mimeType":    mcpAppMimeType,
 		"_meta":       mcpUIResourceMeta(cfg),
 	}}

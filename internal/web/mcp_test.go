@@ -533,7 +533,7 @@ func TestMCPAppsToolsListAttachesTheReviewApp(t *testing.T) {
 	// query has no card of its own (no resourceUri) but is visible to the app as well as the model:
 	// the card reads its details and live status through it, and a host or proxy that only lets an
 	// app call tools marked for it would otherwise refuse those reads.
-	want := map[string]string{"propose_mutation": mcpReviewAppURI, "workflow_prefill": mcpReviewAppURI, "show_proposal": mcpReviewAppURI, "show_schedule": mcpReviewAppURI, "query": ""}
+	want := map[string]string{"propose_mutation": mcpReviewAppURI, "workflow_prefill": mcpReviewAppURI, "show_proposal": mcpReviewAppURI, "show_schedule": mcpReviewAppURI, "show_agent_token": mcpReviewAppURI, "query": ""}
 	if len(withUI) != len(want) {
 		t.Fatalf("tools with a UI = %v, want %v", withUI, want)
 	}
@@ -836,9 +836,16 @@ func TestMCPReviewAppQueriesMatchTheSchema(t *testing.T) {
 	_, _, schedule := createSchedule(t, anon(h), map[string]string{"Authorization": "Bearer " + key},
 		`{"workflowId":"`+wf+`","name":"Watch","input":"Watch it.","cron":"0 2 * * *","timezone":"America/New_York"}`)
 
+	asked := requestAgentToken(t, h, key, `{"scope":"workflow","scopeValue":"`+wf+`","actions":["approve"],"ttl":"1h","reason":"Docs"}`)
+	granted := requestAgentToken(t, h, key, `{"scope":"all","actions":["input"],"ttl":"1h"}`)
+	if r := call(t, h, http.MethodPost, "/api/agent-tokens/"+granted.ID+"/approve", `{"scope":"run","scopeValue":"`+run+`"}`, sameOriginFetch); r.Code != http.StatusOK {
+		t.Fatalf("approve agent token = %d %s", r.Code, r.Body)
+	}
+
 	ids := map[string][]string{
 		"proposal-details": {proposal.ID}, "proposal-status": {proposal.ID}, "proposal-prefill": {proposal.ID},
 		"run": {run}, "prefill": {proposalPrefill.ID, askPrefill.ID}, "schedule": {schedule},
+		"agent-token": {asked.ID, granted.ID},
 	}
 	found := map[string]bool{}
 	for _, m := range mcpAppSQLRe.FindAllStringSubmatch(mcpReviewAppHTML, -1) {

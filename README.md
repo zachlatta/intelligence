@@ -1718,12 +1718,12 @@ untrusted drafts until the owner approves the exact change in a signed-in browse
 
 The MCP endpoint also serves an MCP Apps
 review card (extension `io.modelcontextprotocol/ui`, app protocol `2026-01-26`), so a host that
-renders MCP Apps, such as T3 Code, shows a proposal, a run's waiting ask or a workflow schedule
+renders MCP Apps, such as T3 Code, shows a proposal, a run's waiting ask, a workflow schedule or an agent token request
 inline in the chat:
 
 - `initialize` advertises the `resources` capability and the extension (`mimeTypes:
   ["text/html;profile=mcp-app"]`). `tools/list` gives `propose_mutation`, `workflow_prefill`,
-  `show_proposal` and `show_schedule` `_meta.ui.resourceUri: "ui://intelligence/review"` (visible
+  `show_proposal`, `show_schedule` and `show_agent_token` `_meta.ui.resourceUri: "ui://intelligence/review"` (visible
   to the model and the app). `query` has `_meta.ui.visibility: ["model", "app"]` and no
   `resourceUri`: it shows no card, but the card reads its details and live status through it, so a
   host or proxy that only lets an app call tools marked for it still serves those reads.
@@ -1776,7 +1776,26 @@ inline in the chat:
   suggested edit (`workflow_prefill_entries`). It grants nothing new, since `workflow_prefill`
   already returns an `embedURL` for any of the account's proposals. The owner-input guide in
   `readme` and `propose_mutation_help` and the server instructions send agents to it.
-- **Approving a schedule.** A workflow schedule an agent made or changed with a host key waits for
+- **Deciding an agent token request.** `show_agent_token` (`id`, a request UUID or unique prefix in
+  the token's account) returns `id`, `status` (`agent_approval_token_status.effective_status`),
+  `needsDecision`, `agentTokenURL` (`/agent-tokens#token-{id}`, the signed-in page and the
+  fallback for clients without MCP Apps) and, while the request is pending and `PUBLIC_URL` is
+  configured, a presigned `embedURL` (`<PUBLIC_URL>/embed/agent-tokens/{id}?token=...`, scope
+  `agent_token`, one account, one request, 24 hours, dies with a password change). It never
+  returns the claim secret or a token, and writes nothing. The card reads the whole
+  `agent_approval_token_status` row (`to_jsonb`) and frames the panel only while the request is
+  pending and it knows every column, scope and action in it; anything else (a permission added
+  later) and it says what it cannot show and sends the owner to Intelligence. The panel decides
+  only by native form post, `POST /embed/form/agent-tokens/{id}/approve|deny` (fields `token`,
+  `version`, `password`, optional `scope`, `scopeValue`, `actions`, `ttl`, `note`, `theme`), with
+  the origin, content-type and `Authorization` rules of a proposal's form; there is no JSON route,
+  so no script ever handles the password, and the card around the frame cannot read it. The server
+  checks the account password (argon2id), then that `version` is the request as shown (a request
+  decided elsewhere, expired or repeated is refused as changed), that the grant only keeps or
+  narrows what was asked, and that the request holds no permission the panel does not know (deny
+  still works then). Every try is a row of `agent_token_inline_attempts` (`approved`, `denied`,
+  `bad_password`, `locked` or `refused` with why; never the password); after five wrong passwords
+  in 15 minutes the account's panels refuse every decision for a while (the page still works).
   approval (Workflow schedules, below). `show_schedule` (`id`, a schedule UUID or unique prefix in
   the token's account) returns `id`, `name`, `status`, `needsApproval` (`pending_approval`, or a
   staged schedule `paused` with `approved_at` NULL), `scheduleURL` (`/schedules/{id}`) and, while it
@@ -1805,7 +1824,9 @@ without cookies or a browser session. That means whoever holds the MCP token rec
 and therefore technically has the capability to approve or reject that proposal via `embedURL`
 without a browser login (agents are instructed to leave approval and rejection to the human rather
 than calling `embedURL` themselves); a schedule's `embedURL` likewise lets its holder approve that
-schedule, and nothing else. Each presigned embed token is strictly scoped to one account
+schedule, and nothing else. `show_agent_token`'s `embedURL` is the exception: it only shows the
+request, and deciding it also takes the account password, so holding it grants nothing (an agent
+must never approve a token for itself). Each presigned embed token is strictly scoped to one account
 and one proposal or schedule UUID (never a general session, never accepted on `/api/*` or `/api/sql`, never
 valid for another proposal, and never able to undo, sign off or answer asks), expires after 24
 hours, and is invalidated on password change; `resources/read` returns no secrets or tokens, and
@@ -1816,8 +1837,9 @@ opaque origin) and never accepts action commands over `postMessage`. Everything 
 shows is set as text, never parsed as HTML; it interpolates only checked UUIDs into its SQL; it has
 no network access of its own. Tests:
 `TestMCPApps*`, `TestMCPEmbed*`, `TestMCPReviewApp*`, `TestMCPShowSchedule*`, `TestScheduleEmbed*`,
+`TestMCPShowAgentToken*`, `TestAgentTokenInline*`, `TestAgentTokenKnownColumnsMatchTheSchema`,
 `ts/mcp_app.test.ts`, `ts/mcp_embed.test.ts`,
-`TestMCPAppBrowser` and `TestMCPEmbedApprovalBrowser` (set `MCP_APP_BROWSER_OUT`) in headless
+`TestMCPAppBrowser`, `TestMCPEmbedApprovalBrowser` and `TestMCPAgentTokenBrowser` (set `MCP_APP_BROWSER_OUT`) in headless
 Chromium.
 
 ### Accounts and host keys
@@ -1902,7 +1924,9 @@ returns id and approvalURL, `withdraw_mutation` takes id and a required reason, 
 returns the schema and an example. `show_proposal` (annotated read-only) takes a proposal `id` or
 unique prefix and returns its `id`, `status`, `approvalURL` and, while pending, a fresh presigned
 `embedURL` (Reopening a proposal, above). `show_schedule` (annotated read-only) does the same for a
-workflow schedule, with `scheduleURL` and `needsApproval` (Approving a schedule, above). They also return JSON text and `structuredContent`.
+workflow schedule, with `scheduleURL` and `needsApproval` (Approving a schedule, above), and
+`show_agent_token` for an agent approval token request, with `agentTokenURL` and `needsDecision`
+(Deciding an agent token request, above). They also return JSON text and `structuredContent`.
 `comment_proposal` is also a write to review state: it takes `id` and `text` and posts a discussion
 reply under the authenticated MCP token. It cannot approve or resume a workflow.
 `workflow_input` (`runId`, an id or unique prefix, and `text`) sends mid-run guidance to a
@@ -3123,6 +3147,19 @@ selected its repository yet is covered by no repo scope.
    actions and its lifetime, then **Approve** or **Deny** (`POST /api/agent-tokens/{id}/approve` or
    `/deny`, signed-in browser only: a host key, MCP token or agent token gets 401). Live tokens are
    listed with **Revoke** (`/revoke`), which stops one at once, and what agents did with them.
+   `agent_approval_tokens.decided_via` says where each decision was made: `browser` or `mcp_card`.
+   **Inline, in a chat.** In an MCP Apps host (T3 Code, or through PDW as
+   `intelligence__show_agent_token`), the MCP tool `show_agent_token` shows a request in the
+   review card: who asked, why, the exact targets (a workflow or run by name and id), each action
+   in words, the lifetime from approval and its state, then the effective grant after a decision,
+   expiry or revocation. The card frames `/embed/agent-tokens/{id}` (Inline review cards in MCP
+   Apps hosts, below), where the owner may keep or narrow what was asked (fewer actions, a shorter
+   lifetime, a scope inside the one asked: every run to a repository, workflow or run, a
+   repository or workflow to one of its runs) and approves or denies by typing the account
+   password. The presigned link in the tool result only shows the request: unlike a proposal's or
+   schedule's, it decides nothing on its own, so the agent that asked, the host, an MCP token, a
+   host key or a result copied from the chat can never grant a token. The decision is the same
+   one-time claim and audit as on the page.
 3. **Claim.** `intelligence agent-token claim <id> [--wait 30m]` (or `request --wait`) polls `POST
    /api/agent-tokens/{id}/claim` with the claim secret and the same host's key: 202 while Zach has
    not decided, 403 when he denied it (or for another host or a wrong secret), 409 once claimed,

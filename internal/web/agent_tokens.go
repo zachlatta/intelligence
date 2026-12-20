@@ -93,7 +93,9 @@ func (a *app) requestAgentToken(acct accounts.Account, host string) http.Handler
 			"id": t.ID, "approvalURL": approvalURL, "claimSecret": secret, "requestExpiresAt": t.RequestExpiresAt,
 			"scope": t.RequestedScope, "scopeValue": t.RequestedScopeValue, "actions": t.RequestedActions,
 			"ttlSeconds": t.RequestedTTLSeconds,
-			"message":    "Asked Zach for agent approval token " + t.ID + ": he approves or denies it at " + approvalURL,
+			"message": "Asked Zach for agent approval token " + t.ID + ": he approves or denies it at " + approvalURL +
+				" (in an MCP Apps chat, show it to him inline with the Intelligence MCP tool show_agent_token, id " + t.ID +
+				"; only he can decide it, with his password, in its panel)",
 		})
 	}
 }

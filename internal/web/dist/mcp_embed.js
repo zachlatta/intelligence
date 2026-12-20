@@ -71,6 +71,19 @@
     if (typeof ResizeObserver !== "undefined") {
       new ResizeObserver(() => reportHeight()).observe(document.documentElement);
     }
+    if (rootEl.dataset.kind === "agent_token") {
+      const form = document.getElementById("decide-form");
+      form?.addEventListener("submit", (ev) => {
+        guardNativeSubmit(ev);
+      });
+      const decidedToken = rootEl.dataset.decided ?? "";
+      if (decidedToken === "approve" || decidedToken === "deny") {
+        postToParent({ type: "intelligence:embed-decided", agentTokenId: rootEl.dataset.agentTokenId ?? "", decision: decidedToken });
+      }
+      postToParent({ type: "intelligence:embed-ready" });
+      reportHeight();
+      return;
+    }
     const approveForm = document.getElementById("approve-form");
     const rejectForm = document.getElementById("reject-form");
     async function decide(action) {

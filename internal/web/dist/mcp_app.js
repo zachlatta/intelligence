@@ -14,7 +14,8 @@
     status: null,
     readError: "",
     checkedAt: null,
-    polling: false
+    polling: false,
+    unfamiliar: []
   };
   var host = window.parent;
   var nextID = 1;
@@ -140,6 +141,7 @@
   function onToolResult(result) {
     state.target = null;
     state.toolError = "";
+    state.unfamiliar = [];
     if (result.isError === true) {
       const content = Array.isArray(result.content) ? result.content : [];
       const text = content.map((c) => isObj(c) && c.type === "text" ? str(c.text) : "").join(`
@@ -149,8 +151,11 @@
       return;
     }
     const sc = isObj(result.structuredContent) ? result.structuredContent : {};
-    const url = safeURL(str(sc.approvalURL) || str(sc.reviewURL) || str(sc.scheduleURL));
-    if (str(sc.scheduleURL) && UUID_RE.test(str(sc.id))) {
+    const url = safeURL(str(sc.approvalURL) || str(sc.reviewURL) || str(sc.scheduleURL) || str(sc.agentTokenURL));
+    if (str(sc.agentTokenURL) && UUID_RE.test(str(sc.id))) {
+      const id = str(sc.id);
+      state.target = { kind: "agent_token", id, prefillId: "", url, embedUrl: safeEmbedURL(str(sc.embedURL), id, "agent-tokens") };
+    } else if (str(sc.scheduleURL) && UUID_RE.test(str(sc.id))) {
       const id = str(sc.id);
       state.target = { kind: "schedule", id, prefillId: "", url, embedUrl: safeEmbedURL(str(sc.embedURL), id, "workflow-schedules") };
     } else if (str(sc.approvalURL) && UUID_RE.test(str(sc.id))) {
@@ -256,6 +261,130 @@ ORDER BY created_at DESC, id LIMIT 1`;
 FROM workflow_schedules s
 LEFT JOIN workflows w ON w.id = s.workflow_id
 WHERE s.id = '$ID' LIMIT 1`;
+  var AGENT_TOKEN_SQL = `SELECT /* mcp-app:agent-token */ to_jsonb(t) AS request,
+       (SELECT w.name FROM workflows w WHERE t.requested_scope = 'workflow' AND w.id::text = t.requested_scope_value) AS requested_workflow_name,
+       (SELECT coalesce(nullif(r.task_summary, ''), r.title) FROM workflow_runs r
+         WHERE t.requested_scope = 'run' AND r.id::text = t.requested_scope_value) AS requested_run_title,
+       (SELECT w.name FROM workflows w WHERE t.scope = 'workflow' AND w.id::text = t.scope_value) AS workflow_name,
+       (SELECT coalesce(nullif(r.task_summary, ''), r.title) FROM workflow_runs r
+         WHERE t.scope = 'run' AND r.id::text = t.scope_value) AS run_title
+FROM agent_approval_token_status t
+WHERE t.id = '$ID' LIMIT 1`;
+  var AGENT_TOKEN_FIELDS = new Set([
+    "account_id",
+    "actions",
+    "active",
+    "claimed_at",
+    "created_at",
+    "decided_at",
+    "decided_by",
+    "decided_via",
+    "decision_note",
+    "effective_status",
+    "expires_at",
+    "id",
+    "last_used_at",
+    "reason",
+    "request_expires_at",
+    "requested_actions",
+    "requested_agent_id",
+    "requested_host",
+    "requested_scope",
+    "requested_scope_value",
+    "requested_ttl_seconds",
+    "revoke_reason",
+    "revoked_at",
+    "revoked_by",
+    "scope",
+    "scope_value",
+    "status",
+    "token_prefix",
+    "ttl_seconds",
+    "use_count"
+  ]);
+  var AGENT_TOKEN_SCOPES = new Set(["all", "repo", "workflow", "run"]);
+  var AGENT_TOKEN_ACTIONS = {
+    approve: "Approve a waiting run’s sign-off step",
+    deny: "Deny what a waiting run asked (an ask or a sign-off)",
+    input: "Reply to a run’s ask, or send a live run more input"
+  };
+  var AGENT_TOKEN_ENDED = new Set(["denied", "request_expired", "expired", "revoked"]);
+  function emptyValue(v) {
+    if (v === null || v === undefined || v === false || v === 0 || v === "")
+      return true;
+    if (Array.isArray(v))
+      return v.length === 0;
+    return isObj(v) && Object.keys(v).length === 0;
+  }
+  function strings(v) {
+    return Array.isArray(v) ? v.map((x) => str(x)) : [];
+  }
+  function agentTokenRow(row) {
+    let req = row.request;
+    if (typeof req === "string") {
+      try {
+        req = JSON.parse(req);
+      } catch {
+        req = null;
+      }
+    }
+    if (!isObj(req))
+      return [{}, ["an unreadable request"]];
+    const unknown = [];
+    for (const [k, v] of Object.entries(req)) {
+      if (!AGENT_TOKEN_FIELDS.has(k) && !emptyValue(v))
+        unknown.push(k);
+    }
+    for (const k of ["requested_scope", "scope"]) {
+      const v = str(req[k]);
+      if (v && !AGENT_TOKEN_SCOPES.has(v))
+        unknown.push("scope " + v);
+    }
+    for (const a of [...strings(req.requested_actions), ...strings(req.actions)]) {
+      if (!(a in AGENT_TOKEN_ACTIONS) && !unknown.includes("action " + a))
+        unknown.push("action " + a);
+    }
+    const out = { ...req };
+    for (const k of ["requested_workflow_name", "requested_run_title", "workflow_name", "run_title"])
+      out[k] = row[k] ?? null;
+    return [out, unknown.sort()];
+  }
+  function ttlText(secs) {
+    if (!Number.isFinite(secs) || secs <= 0)
+      return "";
+    const plural = (n, unit) => n + " " + unit + (n === 1 ? "" : "s");
+    if (secs % 86400 === 0)
+      return plural(secs / 86400, "day");
+    if (secs % 3600 === 0)
+      return plural(secs / 3600, "hour");
+    if (secs % 60 === 0)
+      return plural(secs / 60, "minute");
+    return plural(secs, "second");
+  }
+  function agentTokenScopeText(scope, value, name) {
+    switch (scope) {
+      case "all":
+        return "Every run in this account";
+      case "repo":
+        return "One repository: " + value;
+      case "workflow":
+        return "One workflow: " + (name ? name + " (" + value + ")" : value);
+      case "run":
+        return "One run: " + (name ? name + " (" + value + ")" : value);
+    }
+    return scope + (value ? ": " + value : "");
+  }
+  function agentTokenActionsText(actions) {
+    return actions.map((a) => a + ": " + (AGENT_TOKEN_ACTIONS[a] ?? "a permission this card does not know")).join(`
+`);
+  }
+  function when(v) {
+    const raw = str(v);
+    if (!raw)
+      return "";
+    const d = new Date(raw);
+    return Number.isNaN(d.getTime()) ? raw : d.toLocaleString();
+  }
   function sql(template, id) {
     if (!UUID_RE.test(id))
       throw new Error("not a UUID: " + id);
@@ -275,7 +404,18 @@ WHERE s.id = '$ID' LIMIT 1`;
         return sql(SCHEDULE_SQL, t.id);
       case "ask":
         return runSQL(t.id);
+      case "agent_token":
+        return sql(AGENT_TOKEN_SQL, t.id);
     }
+  }
+  function readRow(t, row) {
+    if (!row)
+      return null;
+    if (t.kind !== "agent_token")
+      return row;
+    const [flat, unknown] = agentTokenRow(row);
+    state.unfamiliar = unknown;
+    return flat;
   }
   function scheduleNeedsApproval(s) {
     const st = str(s.status);
@@ -336,7 +476,7 @@ WHERE s.id = '$ID' LIMIT 1`;
       return;
     try {
       const rows = await query(targetSQL(t, true));
-      state.details = rows[0] ?? null;
+      state.details = readRow(t, rows[0]);
       state.status = state.details;
       if (wantsPrefill(t))
         state.prefill = (await query(prefillSQL(t)))[0] ?? null;
@@ -355,8 +495,12 @@ WHERE s.id = '$ID' LIMIT 1`;
       return loadDetails();
     try {
       const rows = await query(targetSQL(t, false));
-      if (rows[0])
-        state.status = rows[0];
+      const row = readRow(t, rows[0]);
+      if (row) {
+        state.status = row;
+        if (t.kind === "agent_token")
+          state.details = row;
+      }
       if (t.prefillId)
         state.prefill = (await query(prefillSQL(t)))[0] ?? state.prefill;
       else if (wantsPrefill(t))
@@ -375,6 +519,8 @@ WHERE s.id = '$ID' LIMIT 1`;
       return false;
     if (t.kind === "schedule")
       return !scheduleNeedsApproval(s);
+    if (t.kind === "agent_token")
+      return AGENT_TOKEN_ENDED.has(str(s.effective_status));
     if (t.kind === "proposal") {
       if (s.effective_status === "pending")
         return false;
@@ -452,7 +598,7 @@ WHERE s.id = '$ID' LIMIT 1`;
     }
   }
   function syncEmbed(slot, t) {
-    const framed = t?.kind === "proposal" || t?.kind === "schedule" && !(state.status && !scheduleNeedsApproval(state.status));
+    const framed = t?.kind === "proposal" || t?.kind === "schedule" && !(state.status && !scheduleNeedsApproval(state.status)) || t?.kind === "agent_token" && str(state.status?.effective_status) === "pending" && state.unfamiliar.length === 0;
     const wantURL = t && framed && EMBED_ORIGIN && safeOrigin(t.url) === EMBED_ORIGIN ? t.embedUrl : "";
     if (!wantURL) {
       if (embedFor) {
@@ -470,7 +616,7 @@ WHERE s.id = '$ID' LIMIT 1`;
       u.searchParams.set("theme", currentTheme);
     const frame = document.createElement("iframe");
     frame.className = "embed-frame pending";
-    frame.title = t?.kind === "schedule" ? "Intelligence schedule approval" : "Intelligence proposal approval";
+    frame.title = t?.kind === "schedule" ? "Intelligence schedule approval" : t?.kind === "agent_token" ? "Intelligence agent token decision" : "Intelligence proposal approval";
     frame.src = u.toString();
     embedFrame = frame;
     slot.replaceChildren(frame);
@@ -514,6 +660,25 @@ WHERE s.id = '$ID' LIMIT 1`;
     if (t.kind === "ask") {
       const [label, tone] = run(str(s.status));
       return str(s.status) === "waiting" ? [label, tone] : ["Answered · " + label, tone];
+    }
+    if (t.kind === "agent_token") {
+      switch (str(s.effective_status)) {
+        case "pending":
+          return ["Waiting for your decision", "warn"];
+        case "request_expired":
+          return ["Ended undecided", "muted"];
+        case "denied":
+          return ["Denied", "bad"];
+        case "approved":
+          return ["Approved · waiting for the agent to claim it", "ok"];
+        case "active":
+          return ["Approved · Active", "ok"];
+        case "expired":
+          return ["Approved · Expired", "muted"];
+        case "revoked":
+          return ["Approved · Revoked", "muted"];
+      }
+      return [str(s.effective_status) || "Unknown", "muted"];
     }
     if (t.kind === "schedule") {
       switch (str(s.status)) {
@@ -657,6 +822,15 @@ WHERE s.id = '$ID' LIMIT 1`;
     if (state.target?.kind === "ask") {
       return checked + "Only you can answer, in Intelligence; this card cannot reply for you.";
     }
+    if (state.target?.kind === "agent_token") {
+      if (state.unfamiliar.length)
+        return checked + "Decide it in Intelligence: this card cannot show all it asks for.";
+      if (state.status && str(state.status.effective_status) !== "pending")
+        return checked + "Revoke it or see what the agent did with it in Intelligence.";
+      if (embedState === "ready")
+        return checked + "Only you can decide, with your Intelligence password in the panel below; this chat and the agent cannot.";
+      return checked + "Decide it in Intelligence; this card cannot decide anything.";
+    }
     if (state.target?.kind === "schedule") {
       if (state.status && !scheduleNeedsApproval(state.status))
         return checked + "Pause, change or delete it in Intelligence.";
@@ -673,7 +847,7 @@ WHERE s.id = '$ID' LIMIT 1`;
     const app = document.getElementById("app");
     if (!app)
       return;
-    const sig = JSON.stringify([state.args, state.toolError, state.target, state.details, state.prefill, state.status, state.readError, state.polling]);
+    const sig = JSON.stringify([state.args, state.toolError, state.target, state.details, state.prefill, state.status, state.readError, state.polling, state.unfamiliar]);
     if (sig === lastRender && footEl) {
       footEl.textContent = footText();
       return;
@@ -708,12 +882,12 @@ WHERE s.id = '$ID' LIMIT 1`;
       return;
     }
     const op = str(d.operation) || str(args.operation);
-    const kind = t?.kind === "ask" ? "Question from a run" : t?.kind === "schedule" ? "Workflow schedule" : OPERATION[op] ?? (t ? "Proposal" : "Intelligence review");
+    const kind = t?.kind === "ask" ? "Question from a run" : t?.kind === "schedule" ? "Workflow schedule" : t?.kind === "agent_token" ? "Agent token request" : OPERATION[op] ?? (t ? "Proposal" : "Intelligence review");
     const head = el("header", "head");
     const [label, tone] = statusLabel();
     head.append(el("span", "kind", kind), pill(t ? label : "Waiting for the result", t ? tone : "muted"));
     card.append(head);
-    const title = t?.kind === "schedule" ? str(d.name) : str(d.workflow_name) || str(d.title);
+    const title = t?.kind === "schedule" ? str(d.name) : t?.kind === "agent_token" ? state.details ? "An agent asks for an approval token" : "" : str(d.workflow_name) || str(d.title);
     if (title)
       card.append(el("h1", "title", title));
     const meta = el("div", "meta");
@@ -722,6 +896,17 @@ WHERE s.id = '$ID' LIMIT 1`;
       field(meta, "Step", str(d.step_title));
       field(meta, "Host", str(d.host));
       field(meta, "Repo", str(d.requested_repo));
+    } else if (t?.kind === "agent_token") {
+      const agent = str(d.requested_agent_id);
+      field(meta, "Asked by", str(d.requested_host) ? (agent ? "agent " + agent + " on " : "") + "host " + str(d.requested_host) : "");
+      if (str(d.requested_scope)) {
+        field(meta, "Scope", agentTokenScopeText(str(d.requested_scope), str(d.requested_scope_value), str(d.requested_workflow_name) || str(d.requested_run_title)));
+      }
+      field(meta, "May", strings(d.requested_actions).join(", "));
+      const ttl = ttlText(Number(d.requested_ttl_seconds));
+      field(meta, "For", ttl ? ttl + " from approval" : "");
+      if (str(d.effective_status) === "pending")
+        field(meta, "Request ends", when(d.request_expires_at));
     } else if (t?.kind === "schedule") {
       field(meta, "Workflow", str(d.workflow_name));
       const when = cadenceText(d);
@@ -738,12 +923,37 @@ WHERE s.id = '$ID' LIMIT 1`;
       field(meta, "Repo", str(d.repo) || str(args.repo));
     }
     if (t)
-      field(meta, t.kind === "ask" ? "Run" : t.kind === "schedule" ? "Schedule" : "Proposal", t.id.slice(0, 8));
+      field(meta, t.kind === "ask" ? "Run" : t.kind === "schedule" ? "Schedule" : t.kind === "agent_token" ? "Request" : "Proposal", t.id.slice(0, 8));
     if (meta.childElementCount)
       card.append(meta);
     const s = state.status ?? {};
     if (t?.kind === "ask") {
       block(card, str(s.status) === "waiting" ? "The run asks" : "The run asked", str(s.note) || str(d.note), "prose");
+    } else if (t?.kind === "agent_token") {
+      block(card, "Why", str(d.reason), "prose");
+      block(card, "What it may do", agentTokenActionsText(strings(d.requested_actions)), "prose");
+      if (str(d.status) === "approved") {
+        const granted = el("section", "prefill");
+        const gh = el("div", "prefill-head");
+        gh.append(el("span", "label", "Granted"));
+        granted.append(gh);
+        field(granted, "Scope", agentTokenScopeText(str(d.scope), str(d.scope_value), str(d.workflow_name) || str(d.run_title)));
+        field(granted, "May", strings(d.actions).join(", "));
+        field(granted, "For", ttlText(Number(d.ttl_seconds)));
+        field(granted, "Until", when(d.expires_at));
+        field(granted, "Claimed", str(d.claimed_at) ? when(d.claimed_at) : "not yet");
+        field(granted, "Revoked", str(d.revoked_at) ? when(d.revoked_at) + (str(d.revoke_reason) ? ": " + str(d.revoke_reason) : "") : "");
+        field(granted, "Used", str(d.use_count) && str(d.use_count) !== "0" ? str(d.use_count) + " times" : "");
+        card.append(granted);
+      }
+      if (str(d.decided_at)) {
+        const via = str(d.decided_via) === "mcp_card" ? " in a chat" : str(d.decided_via) === "browser" ? " in Intelligence" : "";
+        field(card, "Decided", when(d.decided_at) + " by " + str(d.decided_by) + via);
+      }
+      block(card, str(d.status) === "denied" ? "Denied because" : "Note", str(d.decision_note), "prose");
+      if (state.unfamiliar.length) {
+        card.append(el("p", "error", "This request has permissions this card cannot show (" + state.unfamiliar.join(", ") + "), so it offers no decision here. Review it all in Intelligence."));
+      }
     } else if (t?.kind === "schedule") {
       block(card, "Input each run gets", str(d.input));
       if (str(s.status) === "ended" && str(s.end_reason))
@@ -836,7 +1046,7 @@ WHERE s.id = '$ID' LIMIT 1`;
     const box = el("div", "chat");
     const input = el("textarea", "chat-input");
     input.rows = 1;
-    input.placeholder = t.kind === "ask" ? "Ask the agent to change the draft…" : t.kind === "schedule" ? "Ask the agent to change this schedule…" : "Ask the agent to revise this…";
+    input.placeholder = t.kind === "ask" ? "Ask the agent to change the draft…" : t.kind === "schedule" ? "Ask the agent to change this schedule…" : t.kind === "agent_token" ? "Ask the agent about this request…" : "Ask the agent to revise this…";
     input.setAttribute("aria-label", "Message the agent");
     const send = el("button", "secondary", "Send to chat");
     send.type = "button";
@@ -845,7 +1055,7 @@ WHERE s.id = '$ID' LIMIT 1`;
       const text = input.value.trim();
       if (!text)
         return;
-      const about = t.kind === "ask" ? "Intelligence run " + t.id + " (its waiting ask)" : t.kind === "schedule" ? "Intelligence workflow schedule " + t.id : "Intelligence proposal " + t.id;
+      const about = t.kind === "ask" ? "Intelligence run " + t.id + " (its waiting ask)" : t.kind === "schedule" ? "Intelligence workflow schedule " + t.id : t.kind === "agent_token" ? "Intelligence agent token request " + t.id : "Intelligence proposal " + t.id;
       request("ui/message", { role: "user", content: [{ type: "text", text: text + `
 
 (About ` + about + ".)" }] }).then(() => {

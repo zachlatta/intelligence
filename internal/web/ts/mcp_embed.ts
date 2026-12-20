@@ -2,6 +2,10 @@
 // /embed/workflow-schedules/{id}, which only approves) framed by the ui://intelligence/review MCP
 // App card.
 //
+// An agent token request's panel (/embed/agent-tokens/{id}, data-kind="agent_token") decides only by
+// its native form post, carrying the owner's password: this script never reads that form's fields
+// and never submits it, it only stops a second submission and tells the card a decision was made.
+//
 // Security boundary: this script never accepts approve/reject commands over postMessage.
 // Only direct user clicks in this document call /embed/api/* (or submit /embed/form/* in
 // opaque-origin sandboxes) using the presigned, proposal-scoped token rendered into this page.
@@ -97,6 +101,20 @@ function init(): void {
 
   if (typeof ResizeObserver !== "undefined") {
     new ResizeObserver(() => reportHeight()).observe(document.documentElement);
+  }
+
+  if (rootEl.dataset.kind === "agent_token") {
+    const form = document.getElementById("decide-form") as HTMLFormElement | null;
+    form?.addEventListener("submit", (ev) => {
+      guardNativeSubmit(ev);
+    });
+    const decidedToken = rootEl.dataset.decided ?? "";
+    if (decidedToken === "approve" || decidedToken === "deny") {
+      postToParent({ type: "intelligence:embed-decided", agentTokenId: rootEl.dataset.agentTokenId ?? "", decision: decidedToken });
+    }
+    postToParent({ type: "intelligence:embed-ready" });
+    reportHeight();
+    return;
   }
 
   const approveForm = document.getElementById("approve-form") as HTMLFormElement | null;

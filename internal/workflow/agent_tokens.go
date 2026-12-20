@@ -330,11 +330,7 @@ func (e *Engine) ApproveAgentToken(ctx context.Context, account int64, id, by st
 				return err
 			}
 		}
-		out, err = scanAgentToken(tx.QueryRow(ctx, `UPDATE agent_approval_tokens
-			SET status = 'approved', scope = $3, scope_value = $4, actions = $5, ttl_seconds = $6,
-			    decided_at = $7, decided_by = $8, decision_note = $9, expires_at = $7::timestamptz + ($6::int * interval '1 second')
-			WHERE id = $1 AND account_id = $2 RETURNING `+agentTokenColumns,
-			t.ID, account, scope, value, actions, ttl, now, by, note))
+		out, err = approveAgentTokenTx(ctx, tx, account, t.ID, scope, value, actions, ttl, now, by, note, AgentTokenDecidedInBrowser)
 		return err
 	})
 	return out, err
@@ -367,8 +363,8 @@ func (e *Engine) DenyAgentToken(ctx context.Context, account int64, id, by, note
 		if err := pendingAgentToken(t, now); err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `UPDATE agent_approval_tokens SET status = 'denied', decided_at = $3, decided_by = $4, decision_note = $5
-			WHERE id = $1 AND account_id = $2`, t.ID, account, now, by, note)
+		_, err = tx.Exec(ctx, `UPDATE agent_approval_tokens SET status = 'denied', decided_at = $3, decided_by = $4, decision_note = $5,
+			decided_via = $6 WHERE id = $1 AND account_id = $2`, t.ID, account, now, by, note, AgentTokenDecidedInBrowser)
 		return err
 	})
 }
