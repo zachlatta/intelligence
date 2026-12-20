@@ -727,11 +727,7 @@ func (r *run) hasCheckout() bool {
 	if r.st.Repo == "" || err != nil {
 		return false
 	}
-	fi, err := os.Stat(filepath.Join(r.dir, "work", name, ".git"))
-	if err != nil {
-		return false
-	}
-	return fi.IsDir()
+	return isCheckout(filepath.Join(r.dir, "work", name))
 }
 
 // renewGateway derives a new gateway token from the run's credential and writes it to io.

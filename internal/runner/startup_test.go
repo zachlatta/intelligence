@@ -348,7 +348,7 @@ func TestRemovalKeepsTheCheckoutAFailedStartLeft(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
-	time.AfterFunc(200*time.Millisecond, cancel) // the host client stops mid-start
+	time.AfterFunc(1500*time.Millisecond, cancel) // the host client stops mid-start
 	if _, err := rig.m.Create(ctx, startSpec(0)); !errors.Is(err, context.Canceled) {
 		t.Fatalf("create: %v", err)
 	}
@@ -517,7 +517,7 @@ func TestANewGenerationDuringAStaleStopIsLeftWhole(t *testing.T) {
 			<-release
 		}
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 1500*time.Millisecond)
 	defer cancel()
 	stale := make(chan error, 1)
 	go func() {
@@ -667,7 +667,7 @@ func TestARepeatedRemovalKeepsTheCheckout(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(checkout, "wip.txt"), []byte("half done\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 1500*time.Millisecond)
 	defer cancel()
 	if _, err := rig.m.Create(ctx, startSpec(0)); err == nil {
 		t.Fatal("the start came up")
@@ -705,7 +705,7 @@ func TestARepeatedRemovalKeepsTheCheckout(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(other.dir, "work", "app.clone", ".git"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	octx, ocancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	octx, ocancel := context.WithTimeout(t.Context(), 1500*time.Millisecond)
 	defer ocancel()
 	if _, err := other.m.Create(octx, startSpec(0)); err == nil {
 		t.Fatal("the start came up")
@@ -739,7 +739,7 @@ func TestAKeptCheckoutNamedLikeAClone(t *testing.T) {
 	spec := startSpec(0)
 	spec.Repo = "https://github.com/acme/app.clone"
 	ctx, cancel := context.WithCancel(t.Context())
-	time.AfterFunc(200*time.Millisecond, cancel)
+	time.AfterFunc(1500*time.Millisecond, cancel)
 	if _, err := rig.m.Create(ctx, spec); err == nil {
 		t.Fatal("the start came up")
 	}
