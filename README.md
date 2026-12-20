@@ -2648,9 +2648,11 @@ their land steps are unchanged.
   recorded before that was kept counts as the commit of the run's last review before it); and the
   latest required checks there passed. The change is `gate_attestations.change_id`, which the gate
   runner records with each commit's checks (`runner.ChangeID`: a hash of the diff from the commit's
-  merge base with the base branch, with no context lines, line numbers or blob ids), so an ordinary
-  rebase (Up to date with main's) keeps it and any edit does not; a commit with none recorded counts
-  only as itself. So an edit after a gate's review or a sign-off is never landed, even when a later
+  merge base with the base branch, with three lines of context but no line numbers or blob ids), so
+  an ordinary rebase (Up to date with main's, on a main that changed other lines) keeps it, and any
+  edit does not, nor moving a line past unchanged code, nor a rebase on a main that edited lines
+  within the context (that run goes back for a fresh review); a commit with none recorded counts only
+  as itself. So an edit after a gate's review or a sign-off is never landed, even when a later
   gate passed it, and neither is a later rejection or a failing check: the refusal lists each step
   that did not decide on the commit and names the first, to go back to (`intelligence workflow
   back`) so every decision from there is made again. With no gate before it, the newest commit with

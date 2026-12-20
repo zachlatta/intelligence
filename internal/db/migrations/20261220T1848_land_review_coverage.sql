@@ -6,5 +6,5 @@
 ALTER TABLE gate_attestations ADD COLUMN change_id text CHECK (change_id IS NULL OR change_id ~ '^c1:[0-9a-f]{64}$');
 ALTER TABLE signoff_reviews ADD COLUMN sha text CHECK (sha IS NULL OR sha ~ '^[0-9a-f]{40}([0-9a-f]{24})?$');
 
-COMMENT ON COLUMN gate_attestations.change_id IS 'for a check: what the checked commit changes since its merge base with the base branch (no context lines, line numbers or blob ids), so an ordinary rebase keeps it and an edit does not; null when the runner could not read it';
+COMMENT ON COLUMN gate_attestations.change_id IS 'for a check: what the checked commit changes since its merge base with the base branch (three lines of context, without line numbers or blob ids), so an ordinary rebase keeps it and an edit, or a line moved past unchanged code, does not; null when the runner could not read it';
 COMMENT ON COLUMN signoff_reviews.sha IS 'the run''s HEAD this sign-off decided on: the commit the risk policy read, else HEAD as the run entered the step; null for a decision recorded before it was kept, or when the host did not report HEAD';

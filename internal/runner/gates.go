@@ -604,11 +604,13 @@ func ReadGateResult(dir string) (GateResult, error) {
 const changeIDVersion = "c1:"
 
 // ChangeID identifies what commit sha changes since it left base (a ref of the base branch): a
-// hash of the diff from their merge base to sha with no context lines, no line numbers and no blob
-// ids, so rebasing the commit on a base that moved (one that changed other lines, even beside the
-// change's) keeps it, and any edit to what the change adds or removes does not. A gate records it
-// with its checks; the land service lands a commit only when the change every gate and sign-off
-// passed is this one.
+// hash of the diff from their merge base to sha with its three lines of context on each side but
+// no line numbers and no blob ids. Rebasing the commit on a base that moved elsewhere keeps it;
+// any edit to what the change adds or removes, or to where those lines sit (a guard moved past the
+// call it guards, a different one of two identical lines removed), does not, and neither does a
+// base that edited lines within the context, which sends the run back for a fresh review rather
+// than land code nobody read in place. A gate records it with its checks; the land service lands
+// a commit only when the change every gate and sign-off passed is this one.
 func ChangeID(ctx context.Context, env []string, repo, sha, base string) (string, error) {
 	if !shaRE.MatchString(sha) {
 		return "", fmt.Errorf("%q is not a commit's id", sha)
@@ -617,15 +619,20 @@ func ChangeID(ctx context.Context, env []string, repo, sha, base string) (string
 	if err != nil {
 		return "", fmt.Errorf("no merge base of %s with %s: %w", short(sha), base, err)
 	}
-	patch, err := gitBytes(ctx, env, repo, "-c", "core.quotePath=true", "diff", "-U0", "--no-color", "--no-ext-diff", "--no-textconv",
+	patch, err := gitBytes(ctx, env, repo, "-c", "core.quotePath=true", "diff", "-U3", "--no-color", "--no-ext-diff", "--no-textconv",
 		"--no-renames", "--binary", "--full-index", "--src-prefix=a/", "--dst-prefix=b/", mb, sha)
 	if err != nil {
 		return "", err
 	}
 	h := sha256.New()
 	for line := range bytes.SplitSeq(patch, []byte("\n")) {
-		if bytes.HasPrefix(line, []byte("index ")) || bytes.HasPrefix(line, []byte("@@")) {
-			continue // blob ids and line numbers: a rebase changes them, not the change
+		switch {
+		case bytes.HasPrefix(line, []byte("index ")):
+			continue // blob ids: a rebase changes them, not the change
+		case bytes.HasPrefix(line, []byte("@@")):
+			// A hunk's line numbers (and the function line after them) move with a rebase; where
+			// one hunk ends and the next starts does not.
+			line = []byte("@@")
 		}
 		h.Write(line)
 		h.Write([]byte{'\n'})

@@ -3,6 +3,7 @@ package runner
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -274,13 +275,16 @@ func TestThisRepositorysGatesParse(t *testing.T) {
 }
 
 // A commit's change is what it changes since it left the base branch (its merge base with it): an
-// ordinary rebase on a base that moved, even one that changed lines near the change's, keeps it; an
-// edit, however small, does not.
+// ordinary rebase on a base that moved elsewhere in the same file keeps it; an edit, however small,
+// does not.
 func TestChangeIDSurvivesARebaseNotAnEdit(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	env := gateEnv(t)
-	lines := "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n"
+	var lines string
+	for i := 1; i <= 20; i++ {
+		lines += strconv.Itoa(i) + "\n"
+	}
 	dir, base := gateRepo(t, map[string]string{"a.txt": lines})
 	const ref = "refs/remotes/origin/main"
 	gitT(t, dir, "update-ref", ref, base)
@@ -317,9 +321,9 @@ func TestChangeIDSurvivesARebaseNotAnEdit(t *testing.T) {
 		t.Fatal("a change has the empty change's id")
 	}
 
-	// main moves: a line beside the change's, and a new file.
+	// main moves: a line of the same file away from the change's, and a new file.
 	gitT(t, dir, "switch", "-q", "--detach", base)
-	write("a.txt", strings.Replace(lines, "5\n", "five\n", 1))
+	write("a.txt", strings.Replace(lines, "14\n15\n", "14\nfifteen\n", 1))
 	write("other.txt", "other\n")
 	moved := commit("main moved")
 	gitT(t, dir, "update-ref", ref, moved)
@@ -348,5 +352,59 @@ func TestChangeIDSurvivesARebaseNotAnEdit(t *testing.T) {
 	write("guide.md", "# Guide \n") // whitespace counts too
 	if got := id(commit("space")); got == want {
 		t.Fatal("a whitespace edit kept the change's id")
+	}
+
+	// A base that edited a line within the change's context (two lines from it) is another change
+	// in place: the rebase goes back for a fresh review rather than land code nobody read there.
+	gitT(t, dir, "switch", "-q", "--detach", moved)
+	write("a.txt", strings.Replace(strings.Replace(lines, "14\n15\n", "14\nfifteen\n", 1), "5\n", "five\n", 1))
+	near := commit("main moved beside the change")
+	gitT(t, dir, "update-ref", ref, near)
+	gitT(t, dir, "switch", "-q", "--detach", rebased)
+	gitT(t, dir, "rebase", "-q", ref)
+	if got := id(gitT(t, dir, "rev-parse", "HEAD")); got == want {
+		t.Fatal("a rebase on a base that edited the change's context kept the change's id")
+	}
+}
+
+// Where a change's lines sit is part of it: moving a guard past the call it guards, or removing a
+// different one of several identical lines, adds and removes the same lines but is another change.
+// So is the same change rebased on a base that edited the lines right beside it: its context moved,
+// and the run goes back for a fresh review rather than land code nobody read in place.
+func TestChangeIDKeepsWhereTheLinesSit(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	env := gateEnv(t)
+	src := "func f(x *T) {\n\tprepare()\n\tuse(x)\n\tdone()\n}\n"
+	dir, base := gateRepo(t, map[string]string{"f.go": src, "dup.txt": "a\nsame\nb\nsame\nc\n"})
+	const ref = "refs/remotes/origin/main"
+	gitT(t, dir, "update-ref", ref, base)
+	change := func(files map[string]string) string {
+		t.Helper()
+		gitT(t, dir, "switch", "-q", "--detach", base)
+		for name, body := range files {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		gitT(t, dir, "commit", "-q", "-am", "change")
+		c, err := ChangeID(ctx, env, dir, gitT(t, dir, "rev-parse", "HEAD"), ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	// The change adds a guard after use(x); an edit moves it before use(x): the same added lines.
+	guard := "\tif x == nil {\n\t\treturn\n\t}\n"
+	after := change(map[string]string{"f.go": strings.Replace(src, "\tuse(x)\n", "\tuse(x)\n"+guard, 1)})
+	before := change(map[string]string{"f.go": strings.Replace(src, "\tuse(x)\n", guard+"\tuse(x)\n", 1)})
+	if after == before {
+		t.Fatal("moving the added guard past use(x) kept the change's id")
+	}
+	if again := change(map[string]string{"f.go": strings.Replace(src, "\tuse(x)\n", "\tuse(x)\n"+guard, 1)}); again != after {
+		t.Fatalf("the same change twice: %s, then %s", after, again)
+	}
+	if first, second := change(map[string]string{"dup.txt": "a\nb\nsame\nc\n"}), change(map[string]string{"dup.txt": "a\nsame\nb\nc\n"}); first == second {
+		t.Fatal("removing a different one of two identical lines kept the change's id")
 	}
 }
