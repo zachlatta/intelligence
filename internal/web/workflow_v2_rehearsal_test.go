@@ -3,16 +3,21 @@ package web
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -42,6 +47,7 @@ import (
 const (
 	rehearsalImageEnv  = "INTELLIGENCE_V2_REHEARSAL_IMAGE"
 	rehearsalBinaryEnv = "INTELLIGENCE_V2_REHEARSAL_BINARY"
+	rehearsalLabel     = "intelligence.rehearsal" // its value is one invocation's id
 	fakeGatewayDirEnv  = "INTELLIGENCE_REHEARSAL_FAKEGW_DIR"
 )
 
@@ -134,12 +140,12 @@ func TestV2RehearsalFakeGateway(t *testing.T) {
 // names, and the throwaway origin mounted at its own path (a file:// origin).
 type rehearsalEngine struct {
 	runner.Docker
-	image, origin string
+	image, origin, id string
 }
 
 func (e rehearsalEngine) Run(ctx context.Context, s runner.ContainerSpec) error {
 	s.Image = e.image
-	labels := map[string]string{"intelligence.rehearsal": "1"} // the rehearsal's cleanup removes it, and its live-state check skips it
+	labels := map[string]string{rehearsalLabel: e.id} // this rehearsal's cleanup removes it, and its live-state check skips it
 	for k, v := range s.Labels {
 		labels[k] = v
 	}
@@ -148,12 +154,11 @@ func (e rehearsalEngine) Run(ctx context.Context, s runner.ContainerSpec) error 
 	return e.Docker.Run(ctx, s)
 }
 
-// rehearsalNetwork gives each run a plain Docker bridge named as netfw names it, with the fake
-// gateway on it as "gateway", and no host firewall rules at all.
+// rehearsalNetwork gives each run an internal Docker bridge (no route off it, and no host
+// firewall rules) named as netfw names it, with the fake gateway on it as "gateway".
 type rehearsalNetwork struct {
-	t                 *testing.T
 	image, bin, state string
-	user              string
+	user, id          string
 }
 
 func docker(ctx context.Context, args ...string) (string, error) {
@@ -167,10 +172,10 @@ func (n rehearsalNetwork) Create(ctx context.Context, runID string, _ netfw.Poli
 		return netfw.Network{}, err
 	}
 	_ = n.Remove(ctx, runID)
-	if out, err := docker(ctx, "network", "create", "--label", "intelligence.rehearsal=1", names.Network); err != nil {
+	if out, err := docker(ctx, "network", "create", "--internal", "--label", rehearsalLabel+"="+n.id, names.Network); err != nil {
 		return netfw.Network{}, fmt.Errorf("network: %v: %s", err, out)
 	}
-	if out, err := docker(ctx, "run", "-d", "--name", names.Network+"-gw", "--label", "intelligence.rehearsal=1", "--network", names.Network,
+	if out, err := docker(ctx, "run", "-d", "--name", names.Network+"-gw", "--label", rehearsalLabel+"="+n.id, "--network", names.Network,
 		"--network-alias", "gateway", "--user", n.user, "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
 		"--mount", "type=bind,source="+n.bin+",target=/fakegw,readonly", "--mount", "type=bind,source="+n.state+",target=/gw",
 		"-e", fakeGatewayDirEnv+"=/gw", "--entrypoint", "/fakegw", n.image,
@@ -196,28 +201,82 @@ type rehearsal struct {
 	*v2Rig
 	gw    string // the fake gateway's directory
 	image string
+	id    string // this invocation's value of rehearsalLabel on every Docker object it makes
 	live  liveState
 }
 
-// liveState is what of this host's live V2 setup the rehearsal must leave alone.
+// liveState is what of this host's live V2 setup the rehearsal must leave alone. Each field is
+// what was observed; an observation that failed is in unread instead, so it can never pass as
+// "unchanged".
 type liveState struct {
-	containers, networks string
-	config               string // the host runner's and gateway's configuration (not state the live host client writes as it works)
-	nft                  string // the live run fence's sha256 ("" when unreadable)
+	containers, networks map[string]bool // every Docker object but this rehearsal's, by name: true for a live V2 one
+	config               string          // sha256 over the configuration files' sha256s ("absent" for a missing one)
+	nft                  string          // the live run fence's sha256, or "absent" when this host has none
+	unread               []string
 }
 
-func readLiveState(t *testing.T) liveState {
+// liveConfigFiles are the host runner's and gateway's configuration under ~/.config/intelligence,
+// not the state the live host client rewrites as it works.
+var liveConfigFiles = []string{"runner.env", "gateway.env", "gateway-ca.crt", "client-gateway.json",
+	"client-gateway-ca.crt", "ghcr-pull.token", "runtime-image-rebuild.env"}
+
+// readLiveState observes this host's live state, leaving out only this rehearsal's (id's) own
+// Docker objects: another rehearsal's count as live.
+func readLiveState(t *testing.T, id string) liveState {
 	t.Helper()
 	ctx := t.Context()
 	var s liveState
-	s.containers, _ = docker(ctx, "ps", "-a", "--filter", "label!=intelligence.rehearsal", "--format", "{{.Names}}")
-	s.networks, _ = docker(ctx, "network", "ls", "--filter", "label!=intelligence.rehearsal", "--format", "{{.Name}}")
-	home, _ := os.UserHomeDir()
-	if out, err := exec.CommandContext(ctx, "sh", "-c", `cd "$1"/.config/intelligence && cat runner.env gateway.env gateway-ca.crt client-gateway.json client-gateway-ca.crt ghcr-pull.token runtime-image-rebuild.env 2>/dev/null | sha256sum`, "sh", home).Output(); err == nil {
-		s.config = strings.Fields(string(out) + " -")[0]
+	var err error
+	// Docker has no "label is not this value" filter: list every object with its labels and leave
+	// this rehearsal's out here.
+	objects := func(kind, name string, args ...string) map[string]bool {
+		out, err := docker(ctx, append(args, "--format", `{{`+name+`}}{{"\t"}}{{.Label "`+rehearsalLabel+`"}}{{"\t"}}{{.Label "intelligence.run"}}`)...)
+		if err != nil {
+			s.unread = append(s.unread, fmt.Sprintf("%s: %v: %s", kind, err, out))
+			return nil
+		}
+		m := map[string]bool{}
+		for _, l := range strings.Split(out, "\n") {
+			f := strings.Split(l, "\t")
+			if l == "" || len(f) != 3 || f[1] == id {
+				continue
+			}
+			m[f[0]] = strings.HasPrefix(f[0], "ir-") || f[2] != ""
+		}
+		return m
 	}
-	if out, err := exec.CommandContext(ctx, "sudo", "-n", "nft", "list", "table", "inet", "intelligence_runner").Output(); err == nil {
-		s.nft = fmt.Sprintf("%x", sha256.Sum256(out))
+	s.containers = objects("containers", ".Names", "ps", "-a")
+	s.networks = objects("networks", ".Name", "network", "ls")
+	if home, err := os.UserHomeDir(); err != nil {
+		s.unread = append(s.unread, "configuration: "+err.Error())
+	} else {
+		var sums []string
+		for _, name := range liveConfigFiles {
+			b, err := os.ReadFile(filepath.Join(home, ".config", "intelligence", name))
+			switch {
+			case errors.Is(err, fs.ErrNotExist):
+				sums = append(sums, name+" absent")
+			case err != nil:
+				s.unread = append(s.unread, "configuration "+name+": "+err.Error())
+			default:
+				sums = append(sums, fmt.Sprintf("%s %x", name, sha256.Sum256(b)))
+			}
+		}
+		s.config = fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join(sums, "\n"))))
+	}
+	tables, err := exec.CommandContext(ctx, "sudo", "-n", "nft", "list", "tables").CombinedOutput()
+	switch {
+	case err != nil:
+		s.unread = append(s.unread, fmt.Sprintf("run fence: nft list tables: %v: %s", err, strings.TrimSpace(string(tables))))
+	case !strings.Contains(string(tables)+"\n", "table inet intelligence_runner\n"):
+		s.nft = "absent"
+	default:
+		out, err := exec.CommandContext(ctx, "sudo", "-n", "nft", "list", "table", "inet", "intelligence_runner").Output()
+		if err != nil {
+			s.unread = append(s.unread, "run fence: "+err.Error())
+		} else {
+			s.nft = fmt.Sprintf("%x", sha256.Sum256(out))
+		}
 	}
 	return s
 }
@@ -254,10 +313,18 @@ func newRehearsal(t *testing.T) *rehearsal {
 		t.Fatal(err)
 	}
 	user := strconv.Itoa(os.Getuid()) + ":" + strconv.Itoa(os.Getgid())
-	r := &rehearsal{gw: gw, image: img, live: readLiveState(t)}
+	idb := make([]byte, 6)
+	if _, err := rand.Read(idb); err != nil {
+		t.Fatal(err)
+	}
+	id := hex.EncodeToString(idb)
+	r := &rehearsal{gw: gw, image: img, id: id, live: readLiveState(t, id)}
+	if len(r.live.unread) > 0 {
+		t.Fatalf("this host's live state is unreadable, so the rehearsal could not show it unchanged: %s", strings.Join(r.live.unread, "; "))
+	}
 	r.v2Rig = newV2RigWith(t, func(c *runner.HostConfig, bare string) {
-		c.Engine = rehearsalEngine{image: img, origin: bare}
-		c.Network = rehearsalNetwork{t: t, image: img, bin: self, state: gw, user: user}
+		c.Engine = rehearsalEngine{image: img, origin: bare, id: id}
+		c.Network = rehearsalNetwork{image: img, bin: self, state: gw, user: user, id: id}
 		c.Binary = bin
 		c.GatewayURL, c.GatewayProxy = "http://gateway:8443", "gateway:3128"
 		c.GitName, c.GitEmail = "", "" // the host names no identity
@@ -279,15 +346,27 @@ func newRehearsal(t *testing.T) *rehearsal {
 			c.ToolsDir = ""
 		}
 	})
+	// The safety net, after the test's own leak check: only this rehearsal's objects, by its id.
 	t.Cleanup(func() {
 		ctx := context.Background()
-		out, _ := docker(ctx, "ps", "-aq", "--filter", "label=intelligence.rehearsal")
-		for _, id := range strings.Fields(out) {
-			_, _ = docker(ctx, "rm", "-f", id)
+		mine := "label=" + rehearsalLabel + "=" + id
+		out, err := docker(ctx, "ps", "-aq", "--filter", mine)
+		if err != nil {
+			t.Errorf("listing this rehearsal's containers to remove: %v: %s", err, out)
 		}
-		out, _ = docker(ctx, "network", "ls", "-q", "--filter", "label=intelligence.rehearsal")
-		for _, id := range strings.Fields(out) {
-			_, _ = docker(ctx, "network", "rm", id)
+		for _, c := range strings.Fields(out) {
+			if out, err := docker(ctx, "rm", "-f", c); err != nil {
+				t.Errorf("removing container %s: %v: %s", c, err, out)
+			}
+		}
+		out, err = docker(ctx, "network", "ls", "-q", "--filter", mine)
+		if err != nil {
+			t.Errorf("listing this rehearsal's networks to remove: %v: %s", err, out)
+		}
+		for _, n := range strings.Fields(out) {
+			if out, err := docker(ctx, "network", "rm", n); err != nil {
+				t.Errorf("removing network %s: %v: %s", n, err, out)
+			}
 		}
 	})
 	return r
@@ -410,7 +489,7 @@ func (r *rehearsal) renewGateway(run string) (old, renewed string) {
 		r.t.Fatalf("the old gateway token: %v", err)
 	}
 	if rec := call(r.t, r.h, http.MethodPost, "/api/gateway-tokens/"+id+"/revoke", `{}`, sameOriginFetch); rec.Code != http.StatusOK {
-		r.t.Fatalf("revoking the old gateway token: %d %s", rec.Code, rec.Body)
+		r.t.Fatalf("revoking the old gateway token: %d %s", rec.Code, runner.Redact(rec.Body.String()))
 	}
 	return old, g.Token
 }
@@ -552,8 +631,8 @@ func TestV2Rehearsal(t *testing.T) {
 	case !strings.Contains(envOut, "INTELLIGENCE_RUN_TOKEN="+runner.RelayPlaceholder):
 		t.Errorf("a. an agent's environment is not on the relay's placeholder: %s", runner.Redact(envOut))
 	default:
-		logf("a. scoped access: the container's spec holds no irt_/igt_ token and no Docker socket; an agent's shell holds only %s (%s); the token is io/gateway.json (%s…, expires %s)",
-			runner.RelayPlaceholder, strings.Join(strings.Fields(strings.ReplaceAll(envOut, "\nend", "")), " "), gwTok[:8], r.gatewayFile(run).ExpiresAt.Format(time.RFC3339))
+		logf("a. scoped access: the container's spec holds no irt_/igt_ token and no Docker socket; an agent's shell holds only %s (%s); the token is only in io/gateway.json (expires %s)",
+			runner.RelayPlaceholder, strings.Join(strings.Fields(strings.ReplaceAll(envOut, "\nend", "")), " "), r.gatewayFile(run).ExpiresAt.Format(time.RFC3339))
 	}
 	relayURL := ""
 	for _, l := range strings.Split(envOut, "\n") {
@@ -627,7 +706,7 @@ func TestV2Rehearsal(t *testing.T) {
 			}
 			kinds[key]++
 		default:
-			t.Errorf("c. %s %s reached the gateway with another token (%.8s)", h.kind, h.path, h.token)
+			t.Errorf("c. %s %s reached the gateway with another token (empty: %t)", h.kind, h.path, h.token == "")
 		}
 	}
 	logf("c. after the rotation the gateway saw only the renewed token: %v", kinds)
@@ -809,21 +888,65 @@ func TestV2Rehearsal(t *testing.T) {
 		r.endAndCollect(run, end, logf)
 	}
 
+	// No leaks: every run container this rehearsal started was removed by the runner itself, as
+	// was every run network with its gateway sidecar; the cleanup is only a safety net.
+	if out, err := docker(ctx, "ps", "-a", "--filter", "label="+rehearsalLabel+"="+r.id, "--format", "{{.Names}}"); err != nil || out != "" {
+		t.Errorf("leaked containers: %q %v", out, err)
+	}
+	if out, err := docker(ctx, "network", "ls", "--filter", "label="+rehearsalLabel+"="+r.id, "--format", "{{.Name}}"); err != nil || out != "" {
+		t.Errorf("leaked networks: %q %v", out, err)
+	} else {
+		logf("no leaks: the runner removed every run container, run network and gateway sidecar this rehearsal made")
+	}
+
 	// h. Live state untouched.
-	after := readLiveState(t)
+	after := readLiveState(t, r.id)
 	switch {
-	case after.containers != r.live.containers:
-		t.Errorf("h. this host's other containers changed:\nbefore %s\nafter  %s", r.live.containers, after.containers)
-	case after.networks != r.live.networks:
-		t.Errorf("h. this host's networks changed:\nbefore %s\nafter  %s", r.live.networks, after.networks)
+	case len(after.unread) > 0:
+		t.Errorf("h. this host's live state could not be read, so it is not shown unchanged: %s", strings.Join(after.unread, "; "))
+	case len(goneObjects(r.live.containers, after.containers, true)) > 0:
+		t.Errorf("h. live V2 containers are gone: %v", goneObjects(r.live.containers, after.containers, true))
+	case len(goneObjects(r.live.networks, after.networks, true)) > 0:
+		t.Errorf("h. live V2 networks are gone: %v", goneObjects(r.live.networks, after.networks, true))
 	case after.config != r.live.config:
 		t.Errorf("h. this host's runner configuration changed")
 	case after.nft != r.live.nft:
 		t.Errorf("h. this host's live run fence (nft inet intelligence_runner) changed")
 	default:
-		logf("h. live state: this host's other containers, Docker networks, runner configuration (sha256 %.12s) and live run fence (sha256 %.12s) are as before; the rig's server is a test database and its gateway a sidecar",
-			after.config, after.nft)
+		logf("h. live state: all %d other containers and %d networks from before are still here (live V2 ones: %d and %d); runner configuration (%.12s) and live run fence (%.12s) are as before; the rig's server is a test database and its gateway a sidecar",
+			len(r.live.containers), len(r.live.networks), countV2(r.live.containers), countV2(r.live.networks), after.config, after.nft)
+		// The rehearsal removes nothing not labelled with its id, but other work on a shared host
+		// may remove its own objects meanwhile: these name what went, so a reader can tell which.
+		if g := goneObjects(r.live.containers, after.containers, false); len(g) > 0 {
+			t.Errorf("h. containers from before are gone: %v", g)
+		}
+		if g := goneObjects(r.live.networks, after.networks, false); len(g) > 0 {
+			t.Errorf("h. networks from before are gone: %v", g)
+		}
 	}
+}
+
+// goneObjects is the objects in before that are not in after: the live V2 ones (v2), or the others.
+func goneObjects(before, after map[string]bool, v2 bool) []string {
+	var g []string
+	for name, isV2 := range before {
+		if _, ok := after[name]; !ok && isV2 == v2 {
+			g = append(g, name)
+		}
+	}
+	sort.Strings(g)
+	return g
+}
+
+// countV2 is how many of objects are live V2 ones.
+func countV2(objects map[string]bool) int {
+	n := 0
+	for _, v2 := range objects {
+		if v2 {
+			n++
+		}
+	}
+	return n
 }
 
 func jsonOf(v any) []byte {
