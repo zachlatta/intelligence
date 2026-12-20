@@ -21,8 +21,8 @@ func TestConfigFromEnvDefaultsAServiceGitIdentity(t *testing.T) {
 	if c.GitName != DefaultGitName || c.GitEmail != DefaultGitEmail {
 		t.Fatalf("identity %q <%q>, want the service identity", c.GitName, c.GitEmail)
 	}
-	if !strings.HasSuffix(DefaultGitEmail, ".invalid") {
-		t.Fatalf("the service email %q must not be deliverable", DefaultGitEmail)
+	if !strings.HasSuffix(DefaultGitEmail, "@example.com") {
+		t.Fatalf("the service email %q must be at the reserved example.com", DefaultGitEmail)
 	}
 	env[EnvGitName] = "Run Bot"
 	if c, _ = ConfigFromEnv(get); c.GitName != "Run Bot" || c.GitEmail != DefaultGitEmail {

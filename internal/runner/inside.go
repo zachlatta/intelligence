@@ -90,10 +90,11 @@ const (
 )
 
 // The git identity a run container commits as when the host names none (HOST_RUNNER_GIT_NAME,
-// HOST_RUNNER_GIT_EMAIL): a service, never a person, at an address that cannot receive mail.
+// HOST_RUNNER_GIT_EMAIL): a service, never a person, at the reserved example.com domain, where
+// no one receives mail.
 const (
 	DefaultGitName  = "Intelligence Runner"
-	DefaultGitEmail = "noreply@intelligence.invalid"
+	DefaultGitEmail = "noreply@example.com"
 )
 
 // Phases a run container reports (run_containers.phase).

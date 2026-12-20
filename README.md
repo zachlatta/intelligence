@@ -5525,7 +5525,7 @@ Host (in `~/.config/intelligence/host.env`):
 - `HOST_RUNNER_BINARY`: the `intelligence` binary run containers mount read-only; default this one.
 - `HOST_RUNNER_GIT_NAME`, `HOST_RUNNER_GIT_EMAIL`: optional; the committer run containers' git uses.
   Either one left unset is the service identity's (`Intelligence Runner`,
-  `noreply@intelligence.invalid`), never the host's own git config.
+  `noreply@example.com`), never the host's own git config.
 - `HOST_RUNNER_TOOLS_DIR`: optional; an absolute directory of tools the runtime image does not bake
   (`pdw` in its `bin/`), mounted read-only in every run container at `/opt/intelligence/tools`
   (Run containers (V2), Tools and PDW); unset mounts none.
