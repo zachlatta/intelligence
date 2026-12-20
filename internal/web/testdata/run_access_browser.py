@@ -95,7 +95,7 @@ with sync_playwright() as p:
 
     # Grant web-1 for one exact command, after its review.
     page.locator("#run-access-grant-form summary").click()
-    page.select_option("#run-access-target", "web-1")
+    page.select_option("#run-access-target", label="web-1 (ops on web-1.example.com)")
     page.select_option("#run-access-minutes", "15")
     page.fill("#run-access-command", COMMAND)
     page.click("#run-access-review-btn")

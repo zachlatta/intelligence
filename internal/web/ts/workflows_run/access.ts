@@ -28,11 +28,20 @@ export interface AccessApproval {
   decided_by: string;
   used_at: string | null;
   requested_access: string | null;
+  /** The run's request's delivery; null: the catalog's. */
   requested_delivery: string | null;
   request_source: string | null;
+  catalog_delivery?: string;
+  /** How many live grants could cover the run (the broker uses the most specific). */
+  live_grants?: number;
+  /** The distinct access each of those grants would give (write where none is pinned). */
+  grant_accesses?: string[] | null;
+  /** The distinct delivery each of those grants would give. */
+  possible_deliveries?: string[] | null;
 }
 
 export interface SSHTargetRow {
+  id: string;
   name: string;
   login: string;
   address: string;
@@ -158,18 +167,59 @@ const where = (t: { login: string; address: string; port: number }): string =>
 
 const kindOf = (a: AccessApproval): string => (a.catalog_engine === "pdw" ? "PDW" : "Proxy secret");
 
-function accessText(a: AccessApproval): string {
-  if (a.catalog_engine === "pdw") {
-    return a.requested_access === "write" ? "read and write (PDW's own review still decides each change)" : "read-only";
-  }
-  return "calls to its API through the gateway";
+/**
+ * Whether PDW access is read-only whatever grant covers the run: the run asked for read-only
+ * (no grant widens it), or every live grant that could cover it pins read.
+ */
+export function readOnlyGuaranteed(a: AccessApproval): boolean {
+  if (a.requested_access === "read") return true;
+  const g = a.grant_accesses ?? [];
+  return (a.live_grants ?? 0) > 0 && g.length > 0 && g.every((x) => x === "read");
 }
 
-function deliveryText(d: string | null): string {
-  if (d === "proxy" || !d) return "proxy: through the gateway, the value never enters the container";
-  if (d === "exec_env") return "exec_env: an environment variable in the container";
-  if (d === "tmpfs_file") return "tmpfs_file: a file in the container's memory";
+/** PDW access that may include write: neither the request nor every grant limits it to read. */
+export const mayWrite = (a: AccessApproval): boolean => a.catalog_engine === "pdw" && !readOnlyGuaranteed(a) && (a.live_grants ?? 0) > 0;
+
+/** The access in words, never claiming read-only unless it is guaranteed. */
+export function accessText(a: AccessApproval): { text: string; warn: boolean } {
+  if (a.catalog_engine !== "pdw") return { text: "calls to its API through the gateway", warn: false };
+  if (a.requested_access === "read") return { text: "read-only: the run asked for read-only, and no grant widens it", warn: false };
+  if (readOnlyGuaranteed(a)) return { text: "read-only: every live grant that could cover the run is read-only", warn: false };
+  if (!(a.live_grants ?? 0)) return { text: "not decided: no live grant covers the run now, so its PDW requests are refused whatever you choose", warn: true };
+  const asked = a.requested_access === "write" ? "The run asked for read and write" : "The run did not ask for read-only";
+  return { text: `may include write. ${asked}, and a grant that could cover it allows write (PDW's own review still decides each change)`, warn: true };
+}
+
+const intoGuest = (d: string): boolean => d === "exec_env" || d === "tmpfs_file";
+
+function oneDelivery(d: string): string {
+  if (d === "proxy") return "proxy: through the gateway, the value never enters the container";
+  if (d === "exec_env") return "exec_env: the value enters the container as an environment variable";
+  if (d === "tmpfs_file") return "tmpfs_file: the value enters the container as a file in its memory";
   return d;
+}
+
+/**
+ * The delivery in words: what every live grant that could cover the run would give. A grant may
+ * pin one that differs from the request; when they differ, each is named, and a value that would
+ * enter the container is flagged.
+ */
+export function deliveryText(a: AccessApproval): { text: string; warn: boolean } {
+  const possible = a.possible_deliveries ?? [];
+  const asked = a.requested_delivery ?? a.catalog_delivery ?? "";
+  const warn = possible.some(intoGuest);
+  if (possible.length === 1 && possible[0]) {
+    const d = possible[0];
+    const pinned = asked && d !== asked ? ` (the run asked for ${asked}; the grant gives ${d})` : "";
+    return { text: `${oneDelivery(d)}${pinned}`, warn };
+  }
+  if (possible.length > 1) {
+    return {
+      text: `depends on which grant covers the run: ${possible.join(" or ")}${asked ? ` (the run asked for ${asked})` : ""}.${warn ? " With exec_env or tmpfs_file the value enters the container." : ""}`,
+      warn,
+    };
+  }
+  return { text: asked ? `${oneDelivery(asked)}, as asked; no live grant covers the run now` : "no live grant covers the run now", warn: intoGuest(asked) };
 }
 
 const scopeText = (a: AccessApproval): string =>
@@ -237,12 +287,12 @@ export function accessHTML(s: AccessState, now: Date): string {
   <dl class="ra-facts">
     <dt>Run</dt><dd>${esc(s.title || s.run)} <span class="meta mono">${esc(s.run.slice(0, 8))}</span></dd>
     <dt>Scope</dt><dd>${esc(scopeText(a))}</dd>
-    <dt>Access</dt><dd>${esc(accessText(a))}</dd>
-    <dt>Delivery</dt><dd>${esc(deliveryText(a.requested_delivery))}</dd>
+    <dt>Access</dt><dd${accessText(a).warn ? ' class="ra-warn"' : ""}>${esc(accessText(a).text)}</dd>
+    <dt>Delivery</dt><dd${deliveryText(a).warn ? ' class="ra-warn"' : ""}>${esc(deliveryText(a).text)}</dd>
     ${a.why ? `<dt>Why</dt><dd>${esc(a.why)}</dd>` : ""}
     ${a.cost_estimate ? `<dt>Cost</dt><dd>${esc(a.cost_estimate)}</dd>` : ""}
   </dl>
-  <div class="ra-actions"><button type="button" class="btn sm primary" data-approve="${esc(a.id)}"${s.busy ? " disabled" : ""}>${a.scope === "per_use" ? "Approve one use" : `Approve ${esc(kindOf(a))} for this run`}</button><button type="button" class="btn sm ghost" data-deny="${esc(a.id)}"${s.busy ? " disabled" : ""}>Deny</button></div>
+  <div class="ra-actions"><button type="button" class="btn sm primary" data-approve="${esc(a.id)}"${s.busy ? " disabled" : ""}>${a.scope === "per_use" ? "Approve one use" : mayWrite(a) ? "Approve PDW for this run (may include write)" : `Approve ${esc(kindOf(a))} for this run`}</button><button type="button" class="btn sm ghost" data-deny="${esc(a.id)}"${s.busy ? " disabled" : ""}>Deny</button></div>
 </li>`,
         )
         .join("")}</ul><p class="hint">After you approve, the agent may need to retry the request that was refused.</p>`,
@@ -346,7 +396,7 @@ function grantFormHTML(s: AccessState, d: AccessData, now: Date): string {
 </div>`;
   }
   const options = d.targets
-    .map((t) => `<option value="${esc(t.name)}"${t.name === s.target ? " selected" : ""}>${esc(t.name)} (${esc(where(t))})</option>`)
+    .map((t) => `<option value="${esc(t.id)}"${t.id === s.target ? " selected" : ""}>${esc(t.name)} (${esc(where(t))})</option>`)
     .join("");
   const durations = DURATIONS.map((m) => `<option value="${m}"${m === s.minutes ? " selected" : ""}>${esc(span(m))}</option>`).join("");
   return `<details class="ra-grant" id="run-access-grant-form"${s.target || s.command || s.mode === "any" ? " open" : ""}><summary>Grant SSH access to this run</summary>
@@ -391,7 +441,7 @@ export function failure(e: unknown, action: "decide" | "grant" | "revoke", comma
             ? "That approval was already decided (perhaps in another tab), or is not yours. The panel now shows where it stands."
             : action === "revoke"
               ? "That grant had already ended or been revoked. The panel now shows where it stands."
-              : "That target or run is not this account's, or the target was removed.";
+              : "Nothing was granted: the target you reviewed was removed or replaced since, or the run is not this account's. Review the grant again.";
         break;
       case 409:
         msg = "The run has ended, so there is nothing left to decide.";
@@ -421,10 +471,10 @@ export async function loadAccess(run: string): Promise<AccessData | null> {
   const [runRows, approvals, targets, grants, sessions] = await Promise.all([
     querySQLRows(`SELECT status, runtime FROM workflow_runs WHERE id = '${run}'`),
     querySQLRows(
-      `SELECT to_jsonb(a) FROM (SELECT id::text, catalog_name, catalog_engine, scope, why, cost_estimate, status, effective_status, actionable, requested_at, decided_at, decided_by, used_at, requested_access, requested_delivery, request_source FROM secret_approval_status WHERE run_id = '${run}' ORDER BY actionable DESC, requested_at DESC LIMIT 50) a`,
+      `SELECT to_jsonb(a) FROM (SELECT id::text, catalog_name, catalog_engine, scope, why, cost_estimate, status, effective_status, actionable, requested_at, decided_at, decided_by, used_at, requested_access, requested_delivery, request_source, catalog_delivery, live_grants, grant_accesses, possible_deliveries FROM secret_approval_status WHERE run_id = '${run}' ORDER BY actionable DESC, requested_at DESC LIMIT 50) a`,
     ),
     querySQLRows(
-      `SELECT to_jsonb(t) FROM (SELECT name, login, address, port, extract(epoch FROM max_session)::int AS max_session_seconds FROM ssh_targets WHERE disabled_at IS NULL ORDER BY name LIMIT 100) t`,
+      `SELECT to_jsonb(t) FROM (SELECT id::text, name, login, address, port, extract(epoch FROM max_session)::int AS max_session_seconds FROM ssh_targets WHERE disabled_at IS NULL ORDER BY name LIMIT 100) t`,
     ),
     querySQLRows(
       `SELECT to_jsonb(g) FROM (SELECT id::text, target, login, address, port, command, reason, granted_by, granted_at, expires_at, revoked_at, revoked_by, revoke_reason, state, sessions, open_sessions, last_session_at FROM ssh_grant_status WHERE run_id = '${run}' ORDER BY granted_at DESC LIMIT 50) g`,
@@ -481,8 +531,14 @@ export function mountAccess(section: HTMLElement, now: () => Date = () => new Da
       const data = await loadAccess(run);
       if (mine !== version) return;
       s.data = data;
-      if (s.data && !s.data.targets.some((t) => t.name === s.target)) s.target = "";
-      if (s.review && (!s.data || ended(s.data.runStatus) || !s.data.targets.some((t) => t.name === s.review?.target.name))) s.review = null;
+      if (s.data && !s.data.targets.some((t) => t.id === s.target)) s.target = "";
+      // A reviewed target that was removed (or replaced under its name) is no longer the one the
+      // owner confirmed: the review is dropped, and they review again.
+      const reviewed = s.review?.target.id;
+      if (s.review && (!s.data || ended(s.data.runStatus) || !s.data.targets.some((t) => t.id === reviewed))) {
+        if (s.data && !ended(s.data.runStatus)) s.error = "The target you reviewed was removed or replaced. Choose a target and review the grant again.";
+        s.review = null;
+      }
       if (s.revoking && !s.data?.grants.some((g) => g.id === s.revoking && g.state === "live")) s.revoking = "";
     } catch (e) {
       if (mine !== version) return;
@@ -562,7 +618,7 @@ export function mountAccess(section: HTMLElement, now: () => Date = () => new Da
       review.onclick = () => {
         s.error = "";
         s.notice = "";
-        const t = s.data?.targets.find((x) => x.name === s.target);
+        const t = s.data?.targets.find((x) => x.id === s.target);
         const cmd = s.command.trim();
         if (!t) s.error = "Choose a target.";
         else if (!DURATIONS.includes(s.minutes)) s.error = "Choose how long the grant lasts.";
@@ -594,7 +650,7 @@ export function mountAccess(section: HTMLElement, now: () => Date = () => new Da
         const until = new Date(now().getTime() + r.minutes * 60e3);
         void act(
           async () => {
-            await fetchJSON("POST", "/api/ssh-grants", { run_id: run, target: r.target.name, command: r.command, reason: r.reason, expires_at: until.toISOString() });
+            await fetchJSON("POST", "/api/ssh-grants", { run_id: run, target: r.target.name, target_id: r.target.id, command: r.command, reason: r.reason, expires_at: until.toISOString() });
             s.review = null;
             s.command = "";
             s.reason = "";

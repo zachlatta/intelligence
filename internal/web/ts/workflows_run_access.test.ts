@@ -3,6 +3,8 @@ import { installDom, tick } from "./testutil/dom.ts";
 import { APIError } from "./api/client";
 import {
   accessHTML,
+  accessText,
+  deliveryText,
   approvalHistory,
   failure,
   grantHistory,
@@ -39,6 +41,10 @@ function approval(over: Partial<AccessApproval>): AccessApproval {
     requested_access: "read",
     requested_delivery: "proxy",
     request_source: "workflow",
+    catalog_delivery: "proxy",
+    live_grants: 1,
+    grant_accesses: ["write"],
+    possible_deliveries: ["proxy"],
     ...over,
   };
 }
@@ -66,7 +72,9 @@ function grant(over: Partial<SSHGrantRow>): SSHGrantRow {
   };
 }
 
-const target = { name: "web-1", login: "ops", address: "web-1.example.com", port: 22, max_session_seconds: 3600 };
+const T1 = "00000000-0000-4000-8000-0000000000d1";
+const T2 = "00000000-0000-4000-8000-0000000000d2";
+const target = { id: T1, name: "web-1", login: "ops", address: "web-1.example.com", port: 22, max_session_seconds: 3600 };
 
 function data(over: Partial<AccessData> = {}): AccessData {
   return { runStatus: "running", v2: true, approvals: [], targets: [target], grants: [], sessions: [], ...over };
@@ -93,7 +101,7 @@ describe("run Access panel markup", () => {
     expect(html).toContain("00000000"); // the run's short id
     expect(html).toContain("<b class=\"mono\">pdw</b>");
     expect(html).toContain("this whole run");
-    expect(html).toContain("read-only");
+    expect(html).toContain("read-only: the run asked for read-only");
     expect(html).toContain("proxy: through the gateway, the value never enters the container");
     expect(html).toContain("example/STATUS_API_KEY");
     expect(html).toContain("one use (asked again for every call)");
@@ -293,7 +301,7 @@ describe("run Access panel actions", () => {
       await tick(10);
       const body = section.querySelector("#run-access-body") as HTMLElement;
       const sel = body.querySelector("#run-access-target") as HTMLSelectElement;
-      sel.value = "web-1";
+      sel.value = T1;
       sel.dispatchEvent(new Event("change"));
       (body.querySelector("#run-access-review-btn") as HTMLButtonElement).click();
       await tick(1);
@@ -308,9 +316,10 @@ describe("run Access panel actions", () => {
       (body.querySelector("#run-access-grant") as HTMLButtonElement).click();
       await tick(10);
       const sent = calls.find((c) => c.url === "/api/ssh-grants");
-      const req = JSON.parse(sent?.body ?? "{}") as { run_id: string; target: string; command: string; expires_at: string };
+      const req = JSON.parse(sent?.body ?? "{}") as { run_id: string; target: string; target_id: string; command: string; expires_at: string };
       expect(req.run_id).toBe(RUN);
       expect(req.target).toBe("web-1");
+      expect(req.target_id).toBe(T1);
       expect(req.command).toBe(MARKER);
       expect(new Date(req.expires_at).getTime() - now.getTime()).toBe(30 * 60e3);
       const notice = body.querySelector("#run-access-status")?.textContent ?? "";
@@ -334,7 +343,7 @@ describe("run Access panel actions", () => {
       await tick(10);
       const body = section.querySelector("#run-access-body") as HTMLElement;
       const sel = body.querySelector("#run-access-target") as HTMLSelectElement;
-      sel.value = "web-1";
+      sel.value = T1;
       sel.dispatchEvent(new Event("change"));
       const any = body.querySelector("#run-access-mode-any") as HTMLInputElement;
       any.checked = true;
@@ -409,6 +418,82 @@ describe("run Access panel actions", () => {
       mountAccess(section, () => now);
       await tick(10);
       expect(section.innerHTML).toContain("signed out");
+    } finally {
+      await dom.cleanup();
+    }
+  });
+});
+
+describe("run Access panel scope it cannot guarantee", () => {
+  test("PDW shows read-only only when the request or every grant guarantees it", () => {
+    expect(accessText(approval({})).text).toContain("read-only");
+    expect(accessText(approval({ requested_access: null, grant_accesses: ["read"] })).text).toContain("every live grant that could cover the run is read-only");
+    const open = accessText(approval({ requested_access: null, grant_accesses: ["read", "write"] }));
+    expect(open.text).not.toContain("read-only:");
+    expect(open.text).toContain("may include write");
+    expect(open.warn).toBe(true);
+    const none = accessText(approval({ requested_access: null, live_grants: 0, grant_accesses: [] }));
+    expect(none.text).toContain("no live grant covers the run");
+    const html = accessHTML(state({ data: data({ approvals: [approval({ requested_access: null })] }) }), now);
+    expect(html).toContain("Approve PDW for this run (may include write)");
+    expect(html).not.toContain("read-only:");
+  });
+
+  test("delivery follows a grant's pin where it differs from the request, and flags a value entering the container", () => {
+    const pinned = deliveryText(approval({ catalog_engine: "static", possible_deliveries: ["exec_env"] }));
+    expect(pinned.text).toContain("the run asked for proxy; the grant gives exec_env");
+    expect(pinned.text).toContain("enters the container");
+    expect(pinned.warn).toBe(true);
+    const either = deliveryText(approval({ catalog_engine: "static", possible_deliveries: ["exec_env", "proxy"] }));
+    expect(either.text).toContain("depends on which grant covers the run: exec_env or proxy");
+    expect(either.warn).toBe(true);
+    expect(deliveryText(approval({})).warn).toBe(false);
+  });
+});
+
+describe("run Access panel stale target", () => {
+  test("a reviewed target removed and replaced under its name drops the review; Grant cannot reach the new one", async () => {
+    const dom = installDom({ html });
+    try {
+      let targets = [target];
+      const calls = fakeServer(
+        () => data({ targets }),
+        () => ({ status: 404, text: "not found" }),
+      );
+      const section = dom.document.getElementById("run-access") as unknown as HTMLElement;
+      const panel = mountAccess(section, () => now);
+      await tick(10);
+      const body = section.querySelector("#run-access-body") as HTMLElement;
+      const sel = body.querySelector("#run-access-target") as HTMLSelectElement;
+      sel.value = T1;
+      sel.dispatchEvent(new Event("change"));
+      const cmd = body.querySelector("#run-access-command") as HTMLInputElement;
+      cmd.value = "uptime";
+      cmd.dispatchEvent(new Event("input"));
+      (body.querySelector("#run-access-review-btn") as HTMLButtonElement).click();
+      await tick(1);
+      expect(body.innerHTML).toContain("web-1.example.com");
+
+      // Removed and replaced under the same name while the review is open.
+      targets = [{ ...target, id: T2, address: "web-2.example.com" }];
+      await panel?.reload();
+      expect(body.querySelector("#run-access-review")).toBeNull();
+      expect(body.innerHTML).toContain("The target you reviewed was removed or replaced");
+      expect(calls.some((c) => c.url === "/api/ssh-grants")).toBe(false);
+
+      // A grant sent before the panel noticed: the server refuses the reviewed id.
+      targets = [target];
+      await panel?.reload();
+      const sel2 = body.querySelector("#run-access-target") as HTMLSelectElement;
+      sel2.value = T1;
+      sel2.dispatchEvent(new Event("change"));
+      (body.querySelector("#run-access-review-btn") as HTMLButtonElement).click();
+      await tick(1);
+      (body.querySelector("#run-access-grant") as HTMLButtonElement).click();
+      await tick(10);
+      const sent = JSON.parse(calls.find((c) => c.url === "/api/ssh-grants")?.body ?? "{}") as { target_id: string };
+      expect(sent.target_id).toBe(T1);
+      expect(body.querySelector("#run-access-error")?.textContent).toContain("removed or replaced");
     } finally {
       await dom.cleanup();
     }

@@ -123,20 +123,51 @@
   }
   var where = (t) => `${t.login} on ${t.address}${t.port && t.port !== 22 ? ` port ${t.port}` : ""}`;
   var kindOf = (a) => a.catalog_engine === "pdw" ? "PDW" : "Proxy secret";
-  function accessText(a) {
-    if (a.catalog_engine === "pdw") {
-      return a.requested_access === "write" ? "read and write (PDW's own review still decides each change)" : "read-only";
-    }
-    return "calls to its API through the gateway";
+  function readOnlyGuaranteed(a) {
+    if (a.requested_access === "read")
+      return true;
+    const g = a.grant_accesses ?? [];
+    return (a.live_grants ?? 0) > 0 && g.length > 0 && g.every((x) => x === "read");
   }
-  function deliveryText(d) {
-    if (d === "proxy" || !d)
+  var mayWrite = (a) => a.catalog_engine === "pdw" && !readOnlyGuaranteed(a) && (a.live_grants ?? 0) > 0;
+  function accessText(a) {
+    if (a.catalog_engine !== "pdw")
+      return { text: "calls to its API through the gateway", warn: false };
+    if (a.requested_access === "read")
+      return { text: "read-only: the run asked for read-only, and no grant widens it", warn: false };
+    if (readOnlyGuaranteed(a))
+      return { text: "read-only: every live grant that could cover the run is read-only", warn: false };
+    if (!(a.live_grants ?? 0))
+      return { text: "not decided: no live grant covers the run now, so its PDW requests are refused whatever you choose", warn: true };
+    const asked = a.requested_access === "write" ? "The run asked for read and write" : "The run did not ask for read-only";
+    return { text: `may include write. ${asked}, and a grant that could cover it allows write (PDW's own review still decides each change)`, warn: true };
+  }
+  var intoGuest = (d) => d === "exec_env" || d === "tmpfs_file";
+  function oneDelivery(d) {
+    if (d === "proxy")
       return "proxy: through the gateway, the value never enters the container";
     if (d === "exec_env")
-      return "exec_env: an environment variable in the container";
+      return "exec_env: the value enters the container as an environment variable";
     if (d === "tmpfs_file")
-      return "tmpfs_file: a file in the container's memory";
+      return "tmpfs_file: the value enters the container as a file in its memory";
     return d;
+  }
+  function deliveryText(a) {
+    const possible = a.possible_deliveries ?? [];
+    const asked = a.requested_delivery ?? a.catalog_delivery ?? "";
+    const warn = possible.some(intoGuest);
+    if (possible.length === 1 && possible[0]) {
+      const d = possible[0];
+      const pinned = asked && d !== asked ? ` (the run asked for ${asked}; the grant gives ${d})` : "";
+      return { text: `${oneDelivery(d)}${pinned}`, warn };
+    }
+    if (possible.length > 1) {
+      return {
+        text: `depends on which grant covers the run: ${possible.join(" or ")}${asked ? ` (the run asked for ${asked})` : ""}.${warn ? " With exec_env or tmpfs_file the value enters the container." : ""}`,
+        warn
+      };
+    }
+    return { text: asked ? `${oneDelivery(asked)}, as asked; no live grant covers the run now` : "no live grant covers the run now", warn: intoGuest(asked) };
   }
   var scopeText = (a) => a.scope === "per_use" ? "one use (asked again for every call)" : "this whole run";
   function approvalHistory(a) {
@@ -194,12 +225,12 @@
   <dl class="ra-facts">
     <dt>Run</dt><dd>${esc(s.title || s.run)} <span class="meta mono">${esc(s.run.slice(0, 8))}</span></dd>
     <dt>Scope</dt><dd>${esc(scopeText(a))}</dd>
-    <dt>Access</dt><dd>${esc(accessText(a))}</dd>
-    <dt>Delivery</dt><dd>${esc(deliveryText(a.requested_delivery))}</dd>
+    <dt>Access</dt><dd${accessText(a).warn ? ' class="ra-warn"' : ""}>${esc(accessText(a).text)}</dd>
+    <dt>Delivery</dt><dd${deliveryText(a).warn ? ' class="ra-warn"' : ""}>${esc(deliveryText(a).text)}</dd>
     ${a.why ? `<dt>Why</dt><dd>${esc(a.why)}</dd>` : ""}
     ${a.cost_estimate ? `<dt>Cost</dt><dd>${esc(a.cost_estimate)}</dd>` : ""}
   </dl>
-  <div class="ra-actions"><button type="button" class="btn sm primary" data-approve="${esc(a.id)}"${s.busy ? " disabled" : ""}>${a.scope === "per_use" ? "Approve one use" : `Approve ${esc(kindOf(a))} for this run`}</button><button type="button" class="btn sm ghost" data-deny="${esc(a.id)}"${s.busy ? " disabled" : ""}>Deny</button></div>
+  <div class="ra-actions"><button type="button" class="btn sm primary" data-approve="${esc(a.id)}"${s.busy ? " disabled" : ""}>${a.scope === "per_use" ? "Approve one use" : mayWrite(a) ? "Approve PDW for this run (may include write)" : `Approve ${esc(kindOf(a))} for this run`}</button><button type="button" class="btn sm ghost" data-deny="${esc(a.id)}"${s.busy ? " disabled" : ""}>Deny</button></div>
 </li>`).join("")}</ul><p class="hint">After you approve, the agent may need to retry the request that was refused.</p>`);
     }
     parts.push(`<h3 class="ra-h">SSH</h3>`);
@@ -268,7 +299,7 @@
   <div class="ra-actions"><button type="button" class="btn sm primary" id="run-access-grant"${s.busy ? " disabled" : ""}>Grant SSH access</button><button type="button" class="btn sm ghost" id="run-access-back"${s.busy ? " disabled" : ""}>Back</button></div>
 </div>`;
     }
-    const options = d.targets.map((t) => `<option value="${esc(t.name)}"${t.name === s.target ? " selected" : ""}>${esc(t.name)} (${esc(where(t))})</option>`).join("");
+    const options = d.targets.map((t) => `<option value="${esc(t.id)}"${t.id === s.target ? " selected" : ""}>${esc(t.name)} (${esc(where(t))})</option>`).join("");
     const durations = DURATIONS.map((m) => `<option value="${m}"${m === s.minutes ? " selected" : ""}>${esc(span(m))}</option>`).join("");
     return `<details class="ra-grant" id="run-access-grant-form"${s.target || s.command || s.mode === "any" ? " open" : ""}><summary>Grant SSH access to this run</summary>
   <p class="meta" style="margin:.4rem 0">Enabled targets: ${d.targets.map((t) => `<span class="mono">${esc(t.name)}</span>`).join(", ")}.</p>
@@ -304,7 +335,7 @@
           msg = "This change must come from your own signed-in browser session on this site.";
           break;
         case 404:
-          msg = action === "decide" ? "That approval was already decided (perhaps in another tab), or is not yours. The panel now shows where it stands." : action === "revoke" ? "That grant had already ended or been revoked. The panel now shows where it stands." : "That target or run is not this account's, or the target was removed.";
+          msg = action === "decide" ? "That approval was already decided (perhaps in another tab), or is not yours. The panel now shows where it stands." : action === "revoke" ? "That grant had already ended or been revoked. The panel now shows where it stands." : "Nothing was granted: the target you reviewed was removed or replaced since, or the run is not this account's. Review the grant again.";
           break;
         case 409:
           msg = "The run has ended, so there is nothing left to decide.";
@@ -328,8 +359,8 @@
       return null;
     const [runRows, approvals, targets, grants, sessions] = await Promise.all([
       querySQLRows(`SELECT status, runtime FROM workflow_runs WHERE id = '${run}'`),
-      querySQLRows(`SELECT to_jsonb(a) FROM (SELECT id::text, catalog_name, catalog_engine, scope, why, cost_estimate, status, effective_status, actionable, requested_at, decided_at, decided_by, used_at, requested_access, requested_delivery, request_source FROM secret_approval_status WHERE run_id = '${run}' ORDER BY actionable DESC, requested_at DESC LIMIT 50) a`),
-      querySQLRows(`SELECT to_jsonb(t) FROM (SELECT name, login, address, port, extract(epoch FROM max_session)::int AS max_session_seconds FROM ssh_targets WHERE disabled_at IS NULL ORDER BY name LIMIT 100) t`),
+      querySQLRows(`SELECT to_jsonb(a) FROM (SELECT id::text, catalog_name, catalog_engine, scope, why, cost_estimate, status, effective_status, actionable, requested_at, decided_at, decided_by, used_at, requested_access, requested_delivery, request_source, catalog_delivery, live_grants, grant_accesses, possible_deliveries FROM secret_approval_status WHERE run_id = '${run}' ORDER BY actionable DESC, requested_at DESC LIMIT 50) a`),
+      querySQLRows(`SELECT to_jsonb(t) FROM (SELECT id::text, name, login, address, port, extract(epoch FROM max_session)::int AS max_session_seconds FROM ssh_targets WHERE disabled_at IS NULL ORDER BY name LIMIT 100) t`),
       querySQLRows(`SELECT to_jsonb(g) FROM (SELECT id::text, target, login, address, port, command, reason, granted_by, granted_at, expires_at, revoked_at, revoked_by, revoke_reason, state, sessions, open_sessions, last_session_at FROM ssh_grant_status WHERE run_id = '${run}' ORDER BY granted_at DESC LIMIT 50) g`),
       querySQLRows(`SELECT to_jsonb(s) FROM (SELECT s.id::text, t.name AS target, s.command_match, s.command_bytes, s.started_at, s.expires_at, s.ended_at, s.end_reason, s.exit_status FROM ssh_sessions s JOIN ssh_targets t ON t.id = s.target_id WHERE s.run_id = '${run}' ORDER BY s.started_at DESC LIMIT 50) s`)
     ]);
@@ -374,10 +405,14 @@
         if (mine !== version)
           return;
         s.data = data;
-        if (s.data && !s.data.targets.some((t) => t.name === s.target))
+        if (s.data && !s.data.targets.some((t) => t.id === s.target))
           s.target = "";
-        if (s.review && (!s.data || ended(s.data.runStatus) || !s.data.targets.some((t) => t.name === s.review?.target.name)))
+        const reviewed = s.review?.target.id;
+        if (s.review && (!s.data || ended(s.data.runStatus) || !s.data.targets.some((t) => t.id === reviewed))) {
+          if (s.data && !ended(s.data.runStatus))
+            s.error = "The target you reviewed was removed or replaced. Choose a target and review the grant again.";
           s.review = null;
+        }
         if (s.revoking && !s.data?.grants.some((g) => g.id === s.revoking && g.state === "live"))
           s.revoking = "";
       } catch (e) {
@@ -461,7 +496,7 @@
         review.onclick = () => {
           s.error = "";
           s.notice = "";
-          const t = s.data?.targets.find((x) => x.name === s.target);
+          const t = s.data?.targets.find((x) => x.id === s.target);
           const cmd = s.command.trim();
           if (!t)
             s.error = "Choose a target.";
@@ -498,7 +533,7 @@
             return;
           const until = new Date(now().getTime() + r.minutes * 60000);
           act(async () => {
-            await fetchJSON("POST", "/api/ssh-grants", { run_id: run, target: r.target.name, command: r.command, reason: r.reason, expires_at: until.toISOString() });
+            await fetchJSON("POST", "/api/ssh-grants", { run_id: run, target: r.target.name, target_id: r.target.id, command: r.command, reason: r.reason, expires_at: until.toISOString() });
             s.review = null;
             s.command = "";
             s.reason = "";

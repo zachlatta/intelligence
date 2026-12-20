@@ -315,10 +315,14 @@ func (a *Admin) DisableSSHTarget(ctx context.Context, account int64, id string) 
 }
 
 // SSHGrantSpec is a grant as a browser writes it: one container run, one live target by name,
-// until ExpiresAt (at most 24 hours away), optionally one exact command.
+// until ExpiresAt (at most 24 hours away), optionally one exact command. TargetID, when given,
+// binds it to the very target the owner reviewed: a target removed and replaced under the same
+// name since is refused (ErrNotFound), never granted. Without it (older callers) the live
+// target of that name is granted.
 type SSHGrantSpec struct {
 	RunID     string    `json:"run_id"`
 	Target    string    `json:"target"`
+	TargetID  string    `json:"target_id,omitempty"`
 	Command   string    `json:"command"` // "": any command
 	Reason    string    `json:"reason"`
 	ExpiresAt time.Time `json:"expires_at"`
@@ -328,7 +332,7 @@ type SSHGrantSpec struct {
 func (a *Admin) GrantSSH(ctx context.Context, account int64, by string, g SSHGrantSpec) (string, error) {
 	now := a.now()
 	switch {
-	case !isUUID(g.RunID) || !sshaccess.ValidTargetName(g.Target):
+	case !isUUID(g.RunID) || !sshaccess.ValidTargetName(g.Target) || (g.TargetID != "" && !isUUID(g.TargetID)):
 		return "", ErrNotFound
 	case by == "":
 		return "", &InputError{"no one to grant it"}
@@ -344,18 +348,25 @@ func (a *Admin) GrantSSH(ctx context.Context, account int64, by string, g SSHGra
 	var id string
 	err := pgx.BeginFunc(ctx, a.DB, func(tx pgx.Tx) error {
 		var runtime, status, target string
-		err := tx.QueryRow(ctx, `SELECT r.runtime, r.status, coalesce(t.id::text, '')
-			FROM workflow_runs r
-			LEFT JOIN ssh_targets t ON t.account_id = r.account_id AND t.name = $3 AND t.disabled_at IS NULL
+		err := tx.QueryRow(ctx, `SELECT r.runtime, r.status FROM workflow_runs r
 			WHERE r.id = $1::uuid AND r.account_id = $2
-			FOR SHARE OF r`, g.RunID, account, g.Target).Scan(&runtime, &status, &target)
+			FOR SHARE OF r`, g.RunID, account).Scan(&runtime, &status)
 		switch {
 		case errors.Is(err, pgx.ErrNoRows):
 			return ErrNotFound
 		case err != nil:
 			return err
-		case target == "":
+		}
+		// The live target of that name (and id, when the browser names the one it reviewed),
+		// locked so that its removal waits for this grant (and then revokes it) or comes first.
+		err = tx.QueryRow(ctx, `SELECT id::text FROM ssh_targets
+			WHERE account_id = $1 AND name = $2 AND disabled_at IS NULL AND ($3 = '' OR id = nullif($3, '')::uuid)
+			FOR SHARE`, account, g.Target, g.TargetID).Scan(&target)
+		switch {
+		case errors.Is(err, pgx.ErrNoRows):
 			return ErrNotFound
+		case err != nil:
+			return err
 		case runtime != "container":
 			return &InputError{"SSH grants are for V2 container runs; a V1 run's agents use their host's own SSH"}
 		case status == "succeeded" || status == "failed" || status == "canceled":

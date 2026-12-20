@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/json"
 	"net/http"
 	"strings"
 	"sync"
@@ -75,6 +76,12 @@ func seedRunAccess(t *testing.T, h http.Handler, d dbtest.DB) runAccessFixture {
 		VALUES ($1, 'pdw', 'pdw', 'proxy', 'high', 'per_run', 'someone') RETURNING id::text`, acct.ID)
 	scan(&proxy, `INSERT INTO secret_catalog (account_id, name, vault_item_id, delivery_default, proxy_rule, sensitivity, approval, created_by)
 		VALUES ($1, 'example/STATUS_API_KEY', 'item-1', 'proxy', '{"host":"api.example.com","header":"Authorization","template":"Bearer {{value}}"}', 'spend', 'per_use', 'someone') RETURNING id::text`, acct.ID)
+	// Live grants: PDW account-wide with no access pinned (write, unless the run asks for read);
+	// the proxy secret account-wide as requested, and for this workflow pinned to exec_env, a
+	// delivery into the container.
+	exec(`INSERT INTO secret_grants (account_id, catalog_id, principal_kind, principal, granted_by) VALUES ($1, $2, 'account_default', '', 'someone')`, acct.ID, pdw)
+	exec(`INSERT INTO secret_grants (account_id, catalog_id, principal_kind, principal, granted_by) VALUES ($1, $2, 'account_default', '', 'someone')`, acct.ID, proxy)
+	exec(`INSERT INTO secret_grants (account_id, catalog_id, principal_kind, principal, delivery, granted_by) VALUES ($1, $2, 'workflow', $3, 'exec_env', 'someone')`, acct.ID, proxy, wf)
 	for _, run := range []string{f.Live, f.Ended} {
 		exec(`INSERT INTO secret_requests (account_id, run_id, name, delivery, source, why, access) VALUES ($1, $2, 'pdw', 'proxy', 'workflow', 'The workflow declares pdw: read.', 'read')`, acct.ID, run)
 		exec(`INSERT INTO secret_requests (account_id, run_id, name, delivery, source, why) VALUES ($1, $2, 'example/STATUS_API_KEY', 'proxy', 'workflow', 'The workflow declares it.')`, acct.ID, run)
@@ -175,6 +182,24 @@ func TestRunAccessReadsThroughSQL(t *testing.T) {
 	got = sqlQuery(t, h, `SELECT catalog_name, scope, requested_access, requested_delivery, effective_status FROM secret_approval_status WHERE id = '`+f.ProxyApproval+`'`)
 	if !strings.Contains(got, `["example/STATUS_API_KEY","per_use",null,"proxy","pending"]`) {
 		t.Fatalf("proxy approval as the panel reads it: %s", got)
+	}
+	// What the live grants allow, beside what was asked: the run asked PDW for read-only (so it is,
+	// whatever the grant), and the proxy secret as a proxy, while one grant pins exec_env.
+	got = sqlQuery(t, h, `SELECT live_grants, grant_accesses, possible_deliveries FROM secret_approval_status WHERE id = '`+f.PDWApproval+`'`)
+	if !strings.Contains(got, `[1,["write"],["proxy"]]`) {
+		t.Fatalf("PDW approval's grants: %s", got)
+	}
+	got = sqlQuery(t, h, `SELECT live_grants, possible_deliveries FROM secret_approval_status WHERE id = '`+f.ProxyApproval+`'`)
+	if !strings.Contains(got, `[2,["exec_env","proxy"]]`) {
+		t.Fatalf("proxy approval's possible deliveries: %s", got)
+	}
+	// A request that does not ask for read-only: the grant decides, and it allows write.
+	if _, err := d.Owner.Exec(t.Context(), `UPDATE secret_requests SET access = NULL WHERE run_id = $1 AND name = 'pdw'`, f.Live); err != nil {
+		t.Fatal(err)
+	}
+	got = sqlQuery(t, h, `SELECT requested_access, grant_accesses FROM secret_approval_status WHERE id = '`+f.PDWApproval+`'`)
+	if !strings.Contains(got, `[null,["write"]]`) {
+		t.Fatalf("PDW approval with no access asked: %s", got)
 	}
 	got = sqlQuery(t, h, `SELECT effective_status, actionable FROM secret_approval_status WHERE id = '`+f.EndedApproval+`'`)
 	if !strings.Contains(got, `["run_ended",false]`) {
@@ -286,6 +311,50 @@ func TestRunAccessConcurrentAndStaleActions(t *testing.T) {
 		t.Fatalf("another account decides: %d", rec.Code)
 	}
 
+	// A target removed and replaced under its name while the owner reviews a grant: the grant
+	// names the target it reviewed by id, so it cannot reach the new machine.
+	if rec := call(t, h, http.MethodDelete, "/api/ssh-targets/"+f.Target, "", sameOriginFetch); rec.Code != http.StatusNoContent {
+		t.Fatalf("remove target: %d %s", rec.Code, rec.Body)
+	}
+	replacement := `{"name":"web-1","address":"web-2.example.com","login":"ops","host_keys":["` + syntheticHostKey(t) + `"]}`
+	rec := call(t, h, http.MethodPost, "/api/ssh-targets", replacement, sameOriginFetch)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("replace target: %d %s", rec.Code, rec.Body)
+	}
+	var newTarget struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &newTarget)
+	withID := func(id string) string {
+		return strings.Replace(grant(f.Live, command), `"target":"web-1"`, `"target":"web-1","target_id":"`+id+`"`, 1)
+	}
+	if rec := call(t, h, http.MethodPost, "/api/ssh-grants", withID(f.Target), sameOriginFetch); rec.Code != http.StatusNotFound {
+		t.Fatalf("grant of the reviewed, since removed target = %d %s", rec.Code, rec.Body)
+	}
+	if rec := call(t, h, http.MethodPost, "/api/ssh-grants", strings.Replace(withID(newTarget.ID), `"target":"web-1"`, `"target":"old-db"`, 1), sameOriginFetch); rec.Code != http.StatusNotFound {
+		t.Fatalf("grant whose name and id disagree = %d", rec.Code)
+	}
+	if rec := call(t, h, http.MethodPost, "/api/ssh-grants", withID("not-a-uuid"), sameOriginFetch); rec.Code != http.StatusNotFound {
+		t.Fatalf("grant with a bad target id = %d", rec.Code)
+	}
+	var n int
+	if err := d.Owner.QueryRow(ctx, `SELECT count(*) FROM ssh_grants WHERE target_id = $1`, newTarget.ID).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("grants of the replacement target: %d %v", n, err)
+	}
+	rec = call(t, h, http.MethodPost, "/api/ssh-grants", withID(newTarget.ID), sameOriginFetch)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("grant of the reviewed target by id = %d %s", rec.Code, rec.Body)
+	}
+	if err := d.Owner.QueryRow(ctx, `SELECT count(*) FROM ssh_grants WHERE target_id = $1`, newTarget.ID).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("grants of the replacement target: %d %v", n, err)
+	}
+	// Removing a target revoked its grants, so the run's live grant is the one just made.
+	var liveGrant string
+	if err := d.Owner.QueryRow(ctx, `SELECT id::text FROM ssh_grants WHERE target_id = $1`, newTarget.ID).Scan(&liveGrant); err != nil {
+		t.Fatal(err)
+	}
+	f.LiveGrant = liveGrant
+
 	// Two tabs revoking one grant at once: it is revoked once.
 	codes = codes[:4]
 	for i := range codes {
@@ -312,7 +381,7 @@ func TestRunAccessConcurrentAndStaleActions(t *testing.T) {
 	}
 
 	// The exact-command grant the panel makes by default, then the run ends under it.
-	rec := call(t, h, http.MethodPost, "/api/ssh-grants", grant(f.Live, command), sameOriginFetch)
+	rec = call(t, h, http.MethodPost, "/api/ssh-grants", grant(f.Live, command), sameOriginFetch)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("grant: %d %s", rec.Code, rec.Body)
 	}
@@ -326,7 +395,6 @@ func TestRunAccessConcurrentAndStaleActions(t *testing.T) {
 		t.Fatalf("approval after the run was canceled = %d", rec.Code)
 	}
 	// Nothing about a grant's command went into the run's events.
-	var n int
 	if err := d.Owner.QueryRow(context.Background(), `SELECT count(*) FROM workflow_run_events WHERE run_id = $1 AND text LIKE '%synthetic-marker%'`, f.Live).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("command in run events: %d %v", n, err)
 	}

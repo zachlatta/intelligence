@@ -574,9 +574,15 @@ Policy is `requested ∩ granted`:
   `effective_status` (`pending`, `approved`, `denied`, or `run_ended` for one left pending) and
   `actionable` (pending on a run that has not ended, queued, waiting or parked for sign-off
   included); the PDW panel and `pending_approvals` count only actionable ones. It also reads
-  `run_runtime` (`container` for V2) and what the run asked for of that entry (its
-  `secret_requests` row): `requested_access` (PDW's `read` or `write`), `requested_delivery` (the
-  request's, else the catalog's default) and `request_source`.
+  `run_runtime` (`container` for V2), what the run asked for of that entry (its
+  `secret_requests` row): `requested_access` (PDW's `read` or `write`; NULL when not asked),
+  `requested_delivery` (NULL: the catalog's) and `request_source`, `catalog_delivery`, and what the
+  live grants that could cover the run allow: `live_grants`, `grant_accesses` (write where none is
+  pinned) and `possible_deliveries` (a grant's pin, else the request's when at least as strong as
+  the catalog's, else the catalog's). The broker uses the most specific grant, so these are a
+  superset (every repository grant of the entry counts): the run page says read-only only when the
+  run asked for read-only or every candidate pins read, and names one delivery only when every
+  candidate gives it.
 
 These change only from a signed-in browser session (same-origin JSON; a host key or API key gets
 401): `POST /api/secret-catalog`, `PUT` and `DELETE /api/secret-catalog/{id}`,
@@ -861,8 +867,10 @@ on the target changes but what its operator set up once.
   own agents get 401): `POST /api/ssh-targets` `{"name", "address", "port", "login", "principal",
   "host_keys", "max_session_seconds"}` (201 `{"id"}`; a live target's name is unique, 409; no
   private key field, 400), `DELETE /api/ssh-targets/{id}` (removed, its grants revoked),
-  `POST /api/ssh-grants` `{"run_id", "target", "command", "reason", "expires_at"}` (201 `{"id"}`;
-  404 for another account's run or an unknown target) and `POST /api/ssh-grants/{id}/revoke` `{}`
+  `POST /api/ssh-grants` `{"run_id", "target", "target_id", "command", "reason", "expires_at"}` (201 `{"id"}`;
+  404 for another account's run or an unknown target; `target_id`, optional, binds the grant to the
+  target the owner reviewed, so one removed and replaced under the same name since is a 404, and
+  the target row is locked while the grant is made) and `POST /api/ssh-grants/{id}/revoke` `{}`
   (204; 404 when not live). An agent that needs access asks for it with `intelligence workflow ask`.
 - **The run page's Access panel.** A V2 run's page (`/workflow-runs/{id}`; not a V1 run's, nor
   the embedded page) has an Access panel (`internal/web/ts/workflows_run/access.ts`) where the
@@ -872,13 +880,18 @@ on the target changes but what its operator set up once.
   `POST /api/secret-approvals/{id}/approve|deny`, from the signed-in browser session:
   - **Waiting for your approval**: each actionable approval of the run (PDW for the run, or a
     declared proxy secret for the run or one use), with the run, scope, name, requested access,
-    delivery, the agent's reason and cost estimate, and Approve and Deny.
+    delivery, the agent's reason and cost estimate, and Approve and Deny. PDW access that is not
+    guaranteed read-only says it may include write (so does its Approve button), and a delivery
+    that a grant pins differently from the request, or that would put the value in the container
+    (`exec_env`, `tmpfs_file`), is named and flagged.
   - **SSH**: the run's live grants (target, login and address, the exact command or "any command",
     sessions) with Revoke, which asks first; the account's enabled targets; and a grant form: a
     target, a short length (5 minutes to 4 hours, 30 minutes by default) and one exact command by
     default. Any command is a separate choice with its own tick and a warning. Review grant shows
     who (this run and its agents), where, how long (counted from the Grant click) and the command
-    scope; only Grant sends it.
+    scope; only Grant sends it, with the reviewed target's id. A review whose target was removed
+    or replaced in the meantime is dropped when the panel next reads, and the server refuses the
+    old id in any case.
   - **History**: approvals approved, used, denied or ended (pending when the run ended), grants
     expired, revoked, ended with the run or with their target, and sessions (never their
     commands, input or output).
