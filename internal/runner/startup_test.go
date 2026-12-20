@@ -700,10 +700,15 @@ func TestARepeatedRemovalKeepsTheCheckout(t *testing.T) {
 		t.Fatal("a container is left")
 	}
 
-	// Only a partial clone: nothing to keep, so the run's directory goes.
+	// Only a partial clone of its repository: nothing to keep, so the run's directory goes.
 	other := newStartRig(t)
 	if err := os.MkdirAll(filepath.Join(other.dir, "work", "app.clone", ".git"), 0o700); err != nil {
 		t.Fatal(err)
+	}
+	octx, ocancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer ocancel()
+	if _, err := other.m.Create(octx, startSpec(0)); err == nil {
+		t.Fatal("the start came up")
 	}
 	other.restart(t)
 	if _, err := other.m.Remove(t.Context(), startRun, true); err != nil {
@@ -711,6 +716,56 @@ func TestARepeatedRemovalKeepsTheCheckout(t *testing.T) {
 	}
 	if _, err := os.Stat(other.dir); !os.IsNotExist(err) {
 		t.Fatal("a run with only a partial clone kept its directory")
+	}
+}
+
+// A repository whose name ends in .clone: its checkout (work/app.clone) is the work, and only
+// work/app.clone.clone is a clone in progress, through the first removal, a removal run again and
+// one after a restart. What says so on the host (kept.json) names the checkout and holds no
+// credential.
+func TestAKeptCheckoutNamedLikeAClone(t *testing.T) {
+	t.Parallel()
+	rig := newStartRig(t)
+	work := filepath.Join(rig.dir, "work")
+	checkout := filepath.Join(work, "app.clone")
+	for _, d := range []string{filepath.Join(checkout, ".git"), filepath.Join(work, "app.clone.clone", ".git")} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(checkout, "draft.txt"), []byte("draft\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	spec := startSpec(0)
+	spec.Repo = "https://github.com/acme/app.clone"
+	ctx, cancel := context.WithCancel(t.Context())
+	time.AfterFunc(200*time.Millisecond, cancel)
+	if _, err := rig.m.Create(ctx, spec); err == nil {
+		t.Fatal("the start came up")
+	}
+	for i, when := range []string{"the removal", "the removal again", "the removal after a restart"} {
+		if i == 2 {
+			rig.restart(t)
+		}
+		res, err := rig.m.Remove(t.Context(), startRun, true)
+		if err != nil || !strings.Contains(res.CheckpointError, "kept") {
+			t.Fatalf("%s: %+v %v", when, res, err)
+		}
+		if b, err := os.ReadFile(filepath.Join(checkout, "draft.txt")); err != nil || string(b) != "draft\n" {
+			t.Fatalf("%s: the checkout's work is gone: %v", when, err)
+		}
+		if _, err := os.Stat(filepath.Join(work, "app.clone.clone")); !os.IsNotExist(err) {
+			t.Fatalf("%s: the clone in progress is left", when)
+		}
+		b, err := os.ReadFile(filepath.Join(rig.dir, keptName))
+		if err != nil || !strings.Contains(string(b), `"app.clone"`) || strings.Contains(string(b), "irt_") {
+			t.Fatalf("%s: %s is %q (%v)", when, keptName, b, err)
+		}
+		for _, gone := range []string{"io", "run.json"} {
+			if _, err := os.Stat(filepath.Join(rig.dir, gone)); !os.IsNotExist(err) {
+				t.Fatalf("%s: %s is left", when, gone)
+			}
+		}
 	}
 }
 

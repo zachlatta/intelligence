@@ -1525,8 +1525,10 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   container that already stopped left its last checkpoint in `io/collect`, uploaded the same way.
   When no last checkpoint was taken (no container, or it failed) and the run has a checkout, the
   work directory stays on the host and the removal's `checkpointError` and `removed` report say so.
-  The run's record, `io` and any clone in progress (`<repo>.clone`) go, and a removal run again
-  (its answer lost, or the host client restarted) keeps the same checkout. A run with no finished
+  The run's record, `io` and the clone in progress beside the checkout (`<repo>.clone`) go, and a
+  host-only `kept.json` (no credential) names the checkout, so a removal run again (its answer
+  lost, or the host client restarted) keeps the same one, a repository named `*.clone` included;
+  with no name to go by, it keeps every directory with a `.git`. A run with no finished
   checkout keeps nothing. A start whose credential is still on its way when its run is removed
   stands down when it arrives (revoking it) rather than recreating what the removal took away; a
   newer generation asked for after the removal starts as ever.

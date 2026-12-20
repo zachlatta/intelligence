@@ -1108,11 +1108,11 @@ func (m *Manager) Remove(ctx context.Context, runID string, collect bool) (Remov
 		var res RemoveResult
 		if dir, derr := m.runDir(runID); derr == nil {
 			res.Transcripts = m.copyTranscripts(runID, dir)
-			if collect && hasKeptCheckout(dir) {
+			if name := keptCheckoutName(dir); collect && hasKeptCheckout(dir, name) {
 				// A checkout an earlier removal (or a failed start) kept, its record gone: the
 				// removal run again (its answer lost, the host client restarted) keeps it too.
 				res.CheckpointError = "no last checkpoint: the run has no container on this host; " + checkoutKept
-				err = errors.Join(err, keepOnlyCheckout(dir))
+				err = errors.Join(err, keepOnlyCheckout(dir, name))
 			} else {
 				_ = os.RemoveAll(dir)
 			}
@@ -1186,46 +1186,75 @@ func (m *Manager) Remove(ctx context.Context, runID string, collect bool) (Remov
 // checkoutKept says, in a removal's result and report, that the run's checkout stayed on the host.
 const checkoutKept = "its checkout is kept on this host"
 
-// hasKeptCheckout says whether the run directory dir's work directory holds a finished checkout:
-// a directory with a .git directory, not a clone in progress (<repo>.clone, Prepare).
-func hasKeptCheckout(dir string) bool {
+// keptName is the host-only note a removal that keeps a run's checkout leaves in its directory
+// (keptCheckout): which directory of work/ is the checkout. It holds no credential.
+const keptName = "kept.json"
+
+type keptCheckout struct {
+	Checkout string `json:"checkout"`
+}
+
+// keptCheckoutName is the checkout an earlier removal kept in the run directory dir ("" when none
+// says).
+func keptCheckoutName(dir string) string {
+	var k keptCheckout
+	b, err := os.ReadFile(filepath.Join(dir, keptName))
+	if err != nil || json.Unmarshal(b, &k) != nil || k.Checkout != filepath.Base(k.Checkout) || strings.HasPrefix(k.Checkout, ".") {
+		return ""
+	}
+	return k.Checkout
+}
+
+// isCheckout says whether p is a directory with a .git directory.
+func isCheckout(p string) bool {
+	fi, err := os.Stat(filepath.Join(p, ".git"))
+	if err != nil {
+		return false
+	}
+	return fi.IsDir()
+}
+
+// hasKeptCheckout says whether the run directory dir's work directory holds a checkout to keep:
+// the one name says (keptCheckoutName), or, when none does, any directory with a .git directory
+// (with no name to tell a checkout from a clone in progress, none is taken for one).
+func hasKeptCheckout(dir, name string) bool {
 	work := filepath.Join(dir, "work")
+	if name != "" {
+		return isCheckout(filepath.Join(work, name))
+	}
 	entries, err := os.ReadDir(work)
 	if err != nil {
 		return false
 	}
 	for _, e := range entries {
-		if !e.IsDir() || strings.HasSuffix(e.Name(), ".clone") {
-			continue
-		}
-		if fi, err := os.Stat(filepath.Join(work, e.Name(), ".git")); err == nil && fi.IsDir() {
+		if e.IsDir() && isCheckout(filepath.Join(work, e.Name())) {
 			return true
 		}
 	}
 	return false
 }
 
-// keepOnlyCheckout removes all of the run directory dir but its work directory, and the clones
-// in progress in that: what stays is the checkout and its home, with no record or credential.
-func keepOnlyCheckout(dir string) error {
+// keepOnlyCheckout removes all of the run directory dir but its work directory, and, for the
+// checkout name ("" unknown), the clone in progress beside it (<name>.clone, Prepare). What stays
+// is the work directory and a note naming its checkout (keptName), with no record or credential.
+func keepOnlyCheckout(dir, name string) error {
 	var errs []error
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return err
 	}
 	for _, e := range entries {
-		if e.Name() != "work" {
+		if e.Name() != "work" && e.Name() != keptName {
 			errs = append(errs, os.RemoveAll(filepath.Join(dir, e.Name())))
 		}
 	}
-	work, err := os.ReadDir(filepath.Join(dir, "work"))
-	if err != nil {
-		return errors.Join(append(errs, err)...)
-	}
-	for _, e := range work {
-		if strings.HasSuffix(e.Name(), ".clone") {
-			errs = append(errs, os.RemoveAll(filepath.Join(dir, "work", e.Name())))
+	if name != "" {
+		errs = append(errs, os.RemoveAll(filepath.Join(dir, "work", name+".clone")))
+		b, err := json.Marshal(keptCheckout{Checkout: name})
+		if err == nil {
+			err = writeFileAtomic(filepath.Join(dir, keptName), b, 0o600)
 		}
+		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
 }
@@ -1289,7 +1318,8 @@ func (m *Manager) teardown(ctx context.Context, r *run, reason string, how teard
 	case len(errs) > 0:
 		// The record stays for the removal to run again.
 	case how == removeKeepCheckout:
-		if err := keepOnlyCheckout(r.dir); err != nil {
+		_, name, _ := CloneURL(r.st.Repo)
+		if err := keepOnlyCheckout(r.dir, name); err != nil {
 			errs = append(errs, fmt.Errorf("removing its directory: %w", err))
 		}
 	default:
