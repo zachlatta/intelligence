@@ -33,6 +33,9 @@ type phaseRow struct {
 }
 
 type stubServer struct {
+	// minted, when set, runs after a credential of generation gen is minted and before the host
+	// hears of it (a slow answer).
+	minted  func(gen int)
 	mu      sync.Mutex
 	gen     int // the newest credential generation minted
 	row     *phaseRow
@@ -44,7 +47,12 @@ func (s *stubServer) handler(w http.ResponseWriter, r *http.Request) {
 	var in map[string]any
 	_ = json.NewDecoder(r.Body).Decode(&in)
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	locked := true
+	defer func() {
+		if locked {
+			s.mu.Unlock()
+		}
+	}()
 	refuse := func(status int, msg string) {
 		w.WriteHeader(status)
 		_ = json.NewEncoder(w).Encode(map[string]string{"message": msg})
@@ -61,6 +69,11 @@ func (s *stubServer) handler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.gen = gen
+		if hook := s.minted; hook != nil {
+			s.mu.Unlock()
+			locked = false
+			hook(gen)
+		}
 		answer(map[string]any{"token": "irt_" + in["container_id"].(string), "generation": gen, "hard_expires_at": time.Now().Add(24 * time.Hour)})
 	case strings.HasSuffix(p, "/gateway-tokens"):
 		answer(map[string]any{"token": "igt_test", "expires_at": time.Now().Add(time.Hour)})
@@ -112,6 +125,8 @@ func (s *stubServer) revokedTokens() []string {
 // startEngine's containers report cloning and stay there (a slow clone), but for the generations
 // in up, which come up ready.
 type startEngine struct {
+	// stopping, when set, runs as a container's stop begins (a slow stop).
+	stopping  func(container string)
 	mu        sync.Mutex
 	up        map[int]bool
 	running   map[string]bool
@@ -142,6 +157,12 @@ func (e *startEngine) Exec(context.Context, string, string, string, []string) (E
 }
 
 func (e *startEngine) Stop(_ context.Context, container string, _ time.Duration) error {
+	e.mu.Lock()
+	hook := e.stopping
+	e.mu.Unlock()
+	if hook != nil {
+		hook(container)
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	delete(e.running, container)
@@ -429,5 +450,131 @@ func TestAStaleStartDoesNotRetireItsReplacement(t *testing.T) {
 	}
 	if row := rig.srv.current(); row.Phase != PhaseRemoved || row.Generation != 1 {
 		t.Fatalf("row %+v", row)
+	}
+}
+
+// assertReplacementLive checks generation gen is the run's live, recorded, ready container.
+func assertReplacementLive(t *testing.T, rig *startRig, gen int) {
+	t.Helper()
+	if ok, _ := rig.eng.Running(t.Context(), containerOf(gen)); !ok {
+		t.Fatalf("generation %d's container is not running", gen)
+	}
+	if runs := rig.m.Runs(); len(runs) != 1 {
+		t.Fatalf("the manager holds %v", runs)
+	}
+	b, err := os.ReadFile(filepath.Join(rig.dir, "run.json"))
+	var st state
+	if err != nil || json.Unmarshal(b, &st) != nil || st.Generation != gen || st.Failed {
+		t.Fatalf("the run's record: %s (%v)", b, err)
+	}
+	if _, err := ReadStatus(filepath.Join(rig.dir, "io")); err != nil {
+		t.Fatalf("generation %d's status file: %v", gen, err)
+	}
+	if c, r := rig.nw.counts(); c-r != 1 {
+		t.Fatalf("network created %d, removed %d: the run has none", c, r)
+	}
+	for _, tok := range rig.srv.revokedTokens() {
+		if tok == "irt_"+containerOf(gen) {
+			t.Fatalf("generation %d's credential was revoked", gen)
+		}
+	}
+	if row := rig.srv.current(); row.Phase != PhaseReady || row.Generation != gen {
+		t.Fatalf("the row is %+v", row)
+	}
+}
+
+// A newer generation that starts while a failed older one is still stopping its container waits
+// for that teardown, rather than coming up only to have the old one remove its container,
+// network, record and status file from under it.
+func TestANewGenerationDuringAStaleStopIsLeftWhole(t *testing.T) {
+	t.Parallel()
+	rig := newStartRig(t)
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	rig.eng.stopping = func(c string) {
+		if c == containerOf(0) {
+			once.Do(func() { close(entered) })
+			<-release
+		}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+	stale := make(chan error, 1)
+	go func() {
+		_, err := rig.m.Create(ctx, startSpec(0))
+		stale <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("generation 0 never began its teardown")
+	}
+	rig.eng.mu.Lock()
+	rig.eng.up[1] = true
+	rig.eng.mu.Unlock()
+	fresh := make(chan error, 1)
+	go func() {
+		_, err := rig.m.Create(t.Context(), startSpec(1))
+		fresh <- err
+	}()
+	time.Sleep(300 * time.Millisecond) // generation 1 gets every chance to come up meanwhile
+	close(release)
+	for _, c := range []struct {
+		name string
+		ch   chan error
+		ok   bool
+	}{{"generation 0", stale, false}, {"generation 1", fresh, true}} {
+		select {
+		case err := <-c.ch:
+			if (err == nil) != c.ok {
+				t.Fatalf("%s: %v", c.name, err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s never finished", c.name)
+		}
+	}
+	assertReplacementLive(t, rig, 1)
+}
+
+// An older generation whose credential's answer arrives after a newer generation started stands
+// down: it neither detaches nor removes the newer one, and its own credential is revoked.
+func TestALateCredentialDoesNotDisturbTheNewerGeneration(t *testing.T) {
+	t.Parallel()
+	rig := newStartRig(t)
+	minted, release := make(chan struct{}), make(chan struct{})
+	rig.srv.minted = func(gen int) {
+		if gen == 0 {
+			close(minted)
+			<-release
+		}
+	}
+	stale := make(chan error, 1)
+	go func() {
+		_, err := rig.m.Create(t.Context(), startSpec(0))
+		stale <- err
+	}()
+	select {
+	case <-minted:
+	case <-time.After(10 * time.Second):
+		t.Fatal("generation 0's credential was never minted")
+	}
+	rig.eng.mu.Lock()
+	rig.eng.up[1] = true
+	rig.eng.mu.Unlock()
+	if _, err := rig.m.Create(t.Context(), startSpec(1)); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	select {
+	case err := <-stale:
+		if err == nil || !strings.Contains(err.Error(), "newer generation") {
+			t.Fatalf("the late start: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the late start never finished")
+	}
+	assertReplacementLive(t, rig, 1)
+	if got := rig.srv.revokedTokens(); len(got) != 1 || got[0] != "irt_"+containerOf(0) {
+		t.Fatalf("revoked %v, want generation 0's alone", got)
 	}
 }

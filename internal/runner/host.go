@@ -167,6 +167,9 @@ type Manager struct {
 	// started is the newest generation of each run whose start began on this host (its
 	// credential minted): an older one still starting is stale, and stands down.
 	started map[string]int
+	// starts serializes, per run, what a start does to the run's containers, network, directory
+	// and place in runs (all but its wait for ready) with other generations' and the removal.
+	starts map[string]*sync.Mutex
 }
 
 // NewManager refuses a cfg without the network fence: a run container never starts unfenced.
@@ -216,6 +219,31 @@ func (m *Manager) now() time.Time {
 	return time.Now()
 }
 
+// lockRun takes runID's start lock (Manager.starts) and returns its release.
+func (m *Manager) lockRun(runID string) func() {
+	m.mu.Lock()
+	if m.starts == nil {
+		m.starts = map[string]*sync.Mutex{}
+	}
+	l := m.starts[runID]
+	if l == nil {
+		l = &sync.Mutex{}
+		m.starts[runID] = l
+	}
+	m.mu.Unlock()
+	l.Lock()
+	return l.Unlock
+}
+
+// newerStarted is the newer generation than gen of runID that began starting on this host, if one
+// did.
+func (m *Manager) newerStarted(runID string, gen int) (int, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	g, ok := m.started[runID]
+	return g, ok && g > gen
+}
+
 // noteStart records that generation gen of runID began starting on this host.
 func (m *Manager) noteStart(runID string, gen int) {
 	m.mu.Lock()
@@ -231,10 +259,7 @@ func (m *Manager) noteStart(runID string, gen int) {
 // superseded is the newer generation of r's run that began starting on this host since r, if one
 // did: r's run network, containers and directory are now that generation's.
 func (m *Manager) superseded(r *run) (int, bool) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	g, ok := m.started[r.st.RunID]
-	return g, ok && g > r.st.Generation
+	return m.newerStarted(r.st.RunID, r.st.Generation)
 }
 
 // cleanupContext is ctx without its cancellation or deadline, bounded by the time a teardown
@@ -309,6 +334,32 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 	if err != nil {
 		return CreateResult{}, fmt.Errorf("the run credential: %w", err)
 	}
+	// From here what the start does to the run on this host is one generation's at a time: its
+	// lock is held but while it waits for the container to be ready.
+	unlock := m.lockRun(spec.RunID)
+	held := true
+	lock := func() {
+		if !held {
+			unlock, held = m.lockRun(spec.RunID), true
+		}
+	}
+	release := func() {
+		if held {
+			held = false
+			unlock()
+		}
+	}
+	defer release()
+	if n, ok := m.newerStarted(spec.RunID, spec.Generation); ok {
+		// The credential's answer came after a newer generation's start began: this one stands
+		// down, touching nothing of the newer one's.
+		cctx, cancel := m.cleanupContext(ctx)
+		defer cancel()
+		if err := m.api.revoke(cctx, root.Token, name, "container_exit"); err != nil {
+			m.cfg.Logf("runner: run %s: revoking %s's run credential: %v", spec.RunID, name, err)
+		}
+		return CreateResult{}, fmt.Errorf("a newer generation (%d) of the run started on this host", n)
+	}
 	m.noteStart(spec.RunID, spec.Generation)
 	// One container per run: the run's earlier one (if this host has one) goes.
 	m.detach(spec.RunID)
@@ -340,6 +391,7 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 	report(PhaseCreating, "", "", "")
 	r := &run{st: st, dir: dir}
 	fail := func(err error) (CreateResult, error) {
+		lock() // no newer generation's start acts on the run while this one tears down
 		// The start may have failed because its command's time ran out or the host client is
 		// stopping: its teardown and its report still happen, in their own bounded time, so the
 		// server's record says failed rather than the phase it was in.
@@ -425,9 +477,14 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 	m.mu.Lock()
 	m.runs[spec.RunID] = r
 	m.mu.Unlock()
+	release()
 	status, err := m.waitReady(ctx, r)
 	if err != nil {
 		return fail(err)
+	}
+	lock()
+	if n, ok := m.superseded(r); ok {
+		return fail(fmt.Errorf("the run container was replaced by a newer generation (%d) on this host", n))
 	}
 	if r.st.Paseo {
 		if _, err := m.Paseo(ctx, spec.RunID); err != nil {
@@ -964,6 +1021,7 @@ func (m *Manager) Remove(ctx context.Context, runID string, collect bool) (Remov
 	if !runIDRE.MatchString(runID) {
 		return RemoveResult{}, errors.New("a run container needs the run's id")
 	}
+	defer m.lockRun(runID)()
 	r := m.record(runID)
 	if r == nil {
 		// Nothing recorded: still make sure no container or network of the run is left.

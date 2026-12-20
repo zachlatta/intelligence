@@ -1126,16 +1126,13 @@ const createTeardownReserve = 2 * time.Minute
 // createDeadline is a run_container_create's deadline: a container's start (a clone or a
 // checkpoint's restore, then Paseo) may take most of an hour, the runner bounding it with its
 // ReadyTimeout, so it runs until its command expires, less createTeardownReserve (a tenth of
-// what is left, when that is less). It is never earlier than deadline, the ordinary one.
+// what is left, when that is less), longer or shorter than the ordinary deadline: never past its
+// expiry. A command with no expiry keeps the ordinary deadline.
 func createDeadline(now, deadline, expires time.Time) time.Time {
 	if expires.IsZero() {
 		return deadline
 	}
-	reserve := min(createTeardownReserve, expires.Sub(now)/10)
-	if d := expires.Add(-reserve); d.After(deadline) {
-		return d
-	}
-	return deadline
+	return expires.Add(-min(createTeardownReserve, expires.Sub(now)/10))
 }
 
 func (r *Runner) report(ctx context.Context, u CommandUpdate) {

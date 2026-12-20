@@ -1438,13 +1438,16 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   exits before it is ready fails the run with the last lines of its output (`docker logs`).
   A start may take as long as its command lives (an hour), less a reserve for its teardown (two
   minutes, or a tenth of what is left), not the host's ordinary five-minute command limit: a slow
-  clone or restore is bounded by the runner's `ReadyTimeout` (30 minutes) instead. A start that
+  clone or restore is bounded by the runner's `ReadyTimeout` (30 minutes) instead. Its deadline is
+  never past its expiry, however little of that is left. A start that
   fails, its command's time having run out or the host client stopping included, still tears its
   container, credential and network down and reports `failed` (with any cleanup that failed), in
   its own bounded time; it keeps the work directory (a surviving checkout may have work no
   checkpoint has) and a failed record (`run.json`, `failed`) that only the run's removal acts on.
   A start a newer generation replaced on the host stops waiting, and touches only its own
-  container and credential.
+  container and credential. What starts do to a run on the host (all but the wait for ready) and
+  its removal run one at a time: a newer generation waits for an older one's teardown, and an
+  older one whose credential arrives after a newer one began stands down and revokes it.
 - **`intelligence runner`** (inside). It writes git's global config in `/work/home`
   (`credential.https://github.com.helper = !intelligence git-credential`, `useHttpPath`), clones
   the repository (`--filter=blob:none`) onto the run branch from `origin/<base>` (the default

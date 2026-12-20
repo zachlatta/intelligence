@@ -231,12 +231,13 @@ func TestRunContainerCreateHasTheStartupBudget(t *testing.T) {
 		t.Fatalf("interrupted: %s %q after %v", got.Status, got.Error, time.Since(start))
 	}
 
-	// A command that expires sooner than the ordinary timeout keeps the ordinary timeout, as before.
-	f = &slowCreate{}
-	r = newRunner(f)
-	r.run(t.Context(), Command{ID: "c4", Kind: RunContainerCreateKind, Args: create, ExpiresAt: time.Now().Add(timeout / 2)})
-	if d := f.deadlines[0]; time.Until(d) > timeout {
-		t.Fatalf("a create about to expire: deadline in %v", time.Until(d))
+	// A create queued close to its expiry ends before it, though the ordinary timeout is longer.
+	f = &slowCreate{clone: time.Hour}
+	r = &Runner{Exec: (&Watcher{RunContainers: f}).Execute, Report: (&updates{}).report, Timeout: time.Hour}
+	soon := time.Now().Add(4 * timeout)
+	got = r.run(t.Context(), Command{ID: "c4", Kind: RunContainerCreateKind, Args: create, ExpiresAt: soon})
+	if d := f.deadlines[0]; !d.Before(soon) || got.Status != CommandFailed {
+		t.Fatalf("a create about to expire: deadline %v, expiry %v, %s", d, soon, got.Status)
 	}
 
 	// Every other run container command keeps its own limit: exec, checkpoint and remove the
@@ -254,7 +255,8 @@ func TestRunContainerCreateHasTheStartupBudget(t *testing.T) {
 }
 
 // The production budget: a create queued for an hour may run 58 minutes, past the runner's 30
-// minute ReadyTimeout, leaving two for its teardown and report.
+// minute ReadyTimeout, leaving two for its teardown and report. Whatever is left of a create's
+// life, its deadline is within it.
 func TestCreateDeadline(t *testing.T) {
 	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
 	ordinary := now.Add(5 * time.Minute)
@@ -263,8 +265,12 @@ func TestCreateDeadline(t *testing.T) {
 	}{
 		{now.Add(time.Hour), now.Add(58 * time.Minute)},
 		{now.Add(10 * time.Minute), now.Add(9 * time.Minute)},
-		{now.Add(4 * time.Minute), ordinary},
-		{time.Time{}, ordinary},
+		// Queued close to its expiry: still within it, with its reserve, never the ordinary
+		// five minutes past it.
+		{now.Add(4 * time.Minute), now.Add(4*time.Minute - 24*time.Second)},
+		{now.Add(time.Minute), now.Add(54 * time.Second)},
+		{now.Add(30 * time.Second), now.Add(27 * time.Second)},
+		{time.Time{}, ordinary}, // no expiry: the ordinary timeout
 	} {
 		if got := createDeadline(now, ordinary, c.expires); !got.Equal(c.want) {
 			t.Errorf("expiring %v: deadline %v, want %v", c.expires, got, c.want)
