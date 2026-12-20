@@ -2258,7 +2258,8 @@ func (e *Engine) Reply(ctx context.Context, account int64, runID, text string) e
 }
 
 // ReplyFromBrowser sends Zach's reply from an authenticated Intelligence browser session.
-// Only this path may pass approve=true to record an explicit signoff_approved decision.
+// Only this path and ActWithAgentToken (an agent approval token Zach granted the approve action)
+// may pass approve=true to record an explicit signoff_approved decision.
 func (e *Engine) ReplyFromBrowser(ctx context.Context, account int64, runID, text string, approve bool) error {
 	if !uuidRe.MatchString(runID) {
 		return ErrNotFound
@@ -2803,9 +2804,10 @@ func stepRequiresHumanSignoff(r run) bool {
 }
 
 // hasHumanSignoffApproval reports whether the current visit to step has an ask followed by an
-// explicit typed human browser approval event (kind='signoff_approved', api_key_id IS NULL)
-// strictly after the latest ask on this visit. Plain replies, rejections, email replies, API-key
-// calls, and approvals from earlier visits or before a re-ask never satisfy this check.
+// explicit typed approval event (kind='signoff_approved', api_key_id IS NULL), from Zach's browser
+// or an agent approval token he granted the approve action, strictly after the latest ask on this
+// visit. Plain replies, rejections, email replies, API-key calls, and approvals from earlier
+// visits or before a re-ask never satisfy this check.
 func hasHumanSignoffApproval(ctx context.Context, tx pgx.Tx, runID string, step int) (bool, error) {
 	var visitStart int64
 	if err := tx.QueryRow(ctx, `SELECT coalesce(max(id), 0) FROM workflow_run_events

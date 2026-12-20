@@ -2353,7 +2353,8 @@ or `back`):
 - **Approved.** A `signoff_auto` event records the reasons and the run moves on to its next step
   by itself, as by `next`.
 - **Needs Zach.** A `signoff_required` event records the reasons; the run stays on the step, and
-  only his Approve sign-off in a signed-in browser moves it past (as `requireHumanSignoff` does:
+  only his Approve sign-off in a signed-in browser (or an agent approval token he granted the
+  approve action, Agent approval tokens, below) moves it past (as `requireHumanSignoff` does:
   `skip`, API-key and email answers are refused). The orchestrator's `ask` there parks the run in
   `parked_signoff`: like `waiting` it holds no host room (the scheduler and `host_capacity` leave
   it out), so other runs are placed; only its own `on_success` dependents wait on it. The run page
@@ -2801,7 +2802,8 @@ with. A run:
    server does. The one exception is a `signoff` step with `requireHumanSignoff: true` (the
    editor's “Require explicit browser sign-off approval”): the server refuses `skip`, and refuses
    `next` and `done` until the current visit has an `ask` followed by a `signoff_approved` event.
-   Only the **Approve sign-off** button in a signed-in browser records that event. Plain replies
+   Only the **Approve sign-off** button in a signed-in browser, or an agent approval token Zach
+   granted the approve action (Agent approval tokens, below), records that event. Plain replies
    and rejections still reach the orchestrator; email replies and API-key replies or input on that
    step are refused (403). The orchestrator moves the run with:
    - `intelligence workflow next --run <id> --summary '...'`: the step is done; prints the next
@@ -2837,8 +2839,8 @@ with. A run:
      come by several paths, the events are already the record (readable with SQL), and runs whose
      input predates the rule are covered with no migration. Only `input` events count, not the
      run's first input, which can quote such words without granting them. A step that requires a
-     human sign-off (`requireHumanSignoff`) can always ask, since only his browser approval moves it
-     on. A run on 2026-12-03 is why: after two such inputs it asked three times whether to do
+     human sign-off (`requireHumanSignoff`) can always ask, since only his browser approval (or an
+     agent approval token he granted approve) moves it on. A run on 2026-12-03 is why: after two such inputs it asked three times whether to do
      what it already recommended, and about 8.5 of its 21 hours went to waiting for his yes.
 
      **Standing inputs for future runs.** Account-level standing instructions carry an expiry (up to
