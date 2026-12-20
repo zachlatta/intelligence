@@ -2637,7 +2637,14 @@ it, `internal/runner/verify.go` verifies. A repository that declares none of it 
   /v2/server-health` there is forwarded by the host, with no key, credential, header, query or
   body of the run's, to `/healthz` of the server the host already reports to, and never follows a
   redirect. So no address or credential comes from the run, and nothing but the server's health
-  is reachable. The runner counts only the answer's `version` field, and only while the server is
+  is reachable. Nor does the server's answer reach the guest as it is: the host reads at most 4 KiB
+  of a 200 or 503, wants exactly one JSON object whose `status` (and `database`, if any) is a
+  short lower-case word and whose `version` is a commit id or build name, and answers only
+  `{"status", "database", "version"}` re-encoded from those fields, with the same 200 or 503 and
+  none of the upstream's headers. Anything else (an ingress's error page, another status code,
+  a redirect, a malformed, oversized or trailing body, a field that fails its check) is one generic
+  502, `the Intelligence server's health check gave no valid answer`; extra fields are dropped.
+  The runner counts only the answer's `version` field, and only while the server is
   healthy (200, `status` ok, `database` ok): a server on the landed commit whose database is
   unreachable, a dropped connection or a 502 while it restarts, or a stale or unrelated commit
   are each polled again until the deadline, then end `timed_out` with what it last reported or

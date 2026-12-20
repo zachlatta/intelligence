@@ -217,16 +217,70 @@ func (p agentProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.Copy(w, resp.Body)
 }
 
-// serverHealth answers SelfHealthRoute with the /healthz of the server this host reports to (Deploy
+// selfHealthFailure is all the guest learns when the server's health check gives no answer the host
+// can validate: never the upstream's status line, body or headers (an ingress's error page, say).
+const selfHealthFailure = "the Intelligence server's health check gave no valid answer"
+
+// maxSelfHealthBody bounds what the host reads of the server's /healthz: its answer is a few dozen
+// bytes, so anything over this is not it.
+const maxSelfHealthBody = 4 << 10
+
+// The fields of a health summary: short lower-case words for status and database (the server says
+// "ok" or "database unreachable"), and a commit id or a build name for version.
+var (
+	healthWordRE    = regexp.MustCompile(`^[a-z][a-z ]{0,47}$`)
+	healthVersionRE = regexp.MustCompile(`^[0-9A-Za-z][0-9A-Za-z._+-]{0,79}$`)
+)
+
+// healthSummary is everything the guest is told of the server's health, re-encoded by the host.
+type healthSummary struct {
+	Status   string `json:"status"`
+	Database string `json:"database"`
+	Version  string `json:"version"`
+}
+
+// validHealth reads the server's /healthz answer: a 200 or a 503 whose body is one JSON object with
+// a valid status and version (and database, when it has one). Other fields are dropped; anything
+// else is not a health answer.
+func validHealth(code int, body []byte) (healthSummary, bool) {
+	if code != http.StatusOK && code != http.StatusServiceUnavailable {
+		return healthSummary{}, false
+	}
+	var in struct {
+		Status   *string `json:"status"`
+		Database *string `json:"database"`
+		Version  *string `json:"version"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(body))
+	if err := dec.Decode(&in); err != nil || dec.More() || in.Status == nil || in.Version == nil {
+		return healthSummary{}, false
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return healthSummary{}, false
+	}
+	h := healthSummary{Status: *in.Status, Version: *in.Version}
+	if in.Database != nil {
+		h.Database = *in.Database
+	}
+	if !healthWordRE.MatchString(h.Status) || !healthVersionRE.MatchString(h.Version) ||
+		(h.Database != "" && !healthWordRE.MatchString(h.Database)) {
+		return healthSummary{}, false
+	}
+	return h, true
+}
+
+// serverHealth answers SelfHealthRoute from the /healthz of the server this host reports to (Deploy
 // verification of the Intelligence server itself): a fixed GET, with no key, credential, header,
-// query or body of the run's, so it reads only what the server's health check shows anyone who
-// reaches it: its status and the commit it runs.
+// query or body of the run's, and no redirect followed. The guest gets only a summary the host
+// re-encodes from validated fields, 200 when the server answered 200 and 503 when it answered 503,
+// or selfHealthFailure (502): never the upstream's body or headers.
 func (p agentProxy) serverHealth(w http.ResponseWriter, r *http.Request) {
+	fail := func() { sockMessage(w, http.StatusBadGateway, selfHealthFailure) }
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(p.m.cfg.Server, "/")+"/healthz", nil)
 	if err != nil {
-		sockMessage(w, http.StatusBadGateway, "the host has no server to ask")
+		fail()
 		return
 	}
 	req.Header.Set("Accept", "application/json")
@@ -236,21 +290,24 @@ func (p agentProxy) serverHealth(w http.ResponseWriter, r *http.Request) {
 	}}
 	resp, err := c.Do(req)
 	if err != nil {
-		sockMessage(w, http.StatusBadGateway, "the run's agent socket could not reach the server")
+		fail()
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()
-	b, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-	if err != nil {
-		sockMessage(w, http.StatusBadGateway, "the server's health check broke off")
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxSelfHealthBody+1))
+	if err != nil || len(b) > maxSelfHealthBody {
+		fail()
 		return
 	}
-	if v := resp.Header.Get("Content-Type"); v != "" {
-		w.Header().Set("Content-Type", v)
+	h, ok := validHealth(resp.StatusCode, b)
+	if !ok {
+		fail()
+		return
 	}
+	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(resp.StatusCode)
-	_, _ = w.Write(b)
+	_ = json.NewEncoder(w).Encode(h)
 }
 
 // serveAgentSock serves the run's agent socket in its io directory.

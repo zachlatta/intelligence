@@ -200,6 +200,76 @@ func TestAgentSocketForwardsOnlyTheServersOwnHealth(t *testing.T) {
 	}
 }
 
+// The host never passes on what the server's address answers as it is: only a summary it
+// re-encodes from validated fields (status, database, version), with 200 for a healthy server and
+// 503 for one that says it is not, or one generic failure. An ingress's error page, a diagnostic in
+// an extra field or a header, an oversized or malformed body: none reach the guest.
+func TestAgentSocketReturnsOnlyAValidatedHealthSummary(t *testing.T) {
+	t.Parallel()
+	const secret = "ingress-diagnostic-10-0-0-1-upstream-pod-xyz"
+	sha := strings.Repeat("a", 40)
+	generic := `{"error":"` + selfHealthFailure + `","message":"` + selfHealthFailure + `"}` + "\n"
+	for name, c := range map[string]struct {
+		code     int
+		body     string
+		wantCode int
+		want     string
+	}{
+		"healthy": {200, `{"status":"ok","version":"` + sha + `","database":"ok"}`, 200,
+			`{"status":"ok","database":"ok","version":"` + sha + `"}` + "\n"},
+		"dev build": {200, `{"status":"ok","version":"dev","database":"ok"}`, 200, `{"status":"ok","database":"ok","version":"dev"}` + "\n"},
+		"database unreachable": {503, `{"status":"database unreachable","version":"` + sha + `"}`, 503,
+			`{"status":"database unreachable","database":"","version":"` + sha + `"}` + "\n"},
+		"extra field on 200": {200, `{"status":"ok","version":"` + sha + `","database":"ok","debug":"` + secret + `","n":{"x":1}}`, 200,
+			`{"status":"ok","database":"ok","version":"` + sha + `"}` + "\n"},
+		"extra field on 503": {503, `{"status":"database unreachable","version":"` + sha + `","error":"` + secret + `"}`, 503,
+			`{"status":"database unreachable","database":"","version":"` + sha + `"}` + "\n"},
+		"ingress html 502":      {502, `<html><body><h1>502 Bad Gateway</h1>` + secret + `</body></html>`, 502, generic},
+		"ingress json 502":      {502, `{"message":"` + secret + `"}`, 502, generic},
+		"valid json on 500":     {500, `{"status":"ok","version":"` + sha + `","database":"ok"}`, 502, generic},
+		"redirect":              {302, `{"status":"ok","version":"` + sha + `","database":"ok"}`, 502, generic},
+		"html 200":              {200, `<html>` + sha + secret + `</html>`, 502, generic},
+		"truncated":             {200, `{"status":"ok","version":"` + sha, 502, generic},
+		"trailing data":         {200, `{"status":"ok","version":"dev","database":"ok"} ` + secret, 502, generic},
+		"array":                 {200, `[{"status":"ok"}]`, 502, generic},
+		"wrong type":            {200, `{"status":"ok","version":12345678,"database":"ok"}`, 502, generic},
+		"no version":            {200, `{"status":"ok","database":"ok"}`, 502, generic},
+		"no status":             {200, `{"version":"dev","database":"ok"}`, 502, generic},
+		"diagnostic in status":  {503, `{"status":"` + secret + ` <a href=x>","version":"dev"}`, 502, generic},
+		"diagnostic in version": {200, `{"status":"ok","version":"dev ` + secret + `","database":"ok"}`, 502, generic},
+		"diagnostic in db":      {200, `{"status":"ok","version":"dev","database":"` + secret + `"}`, 502, generic},
+		"long status":           {503, `{"status":"` + strings.Repeat("x", 100) + `","version":"dev"}`, 502, generic},
+		"oversized":             {200, `{"status":"ok","version":"dev","database":"ok","pad":"` + strings.Repeat("x", 64<<10) + `"}`, 502, generic},
+		"empty":                 {200, ``, 502, generic},
+	} {
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/html")
+			w.Header().Set("X-Upstream-Debug", secret)
+			w.Header().Set("Location", "https://app.example.com/")
+			w.WriteHeader(c.code)
+			_, _ = io.WriteString(w, c.body)
+		}))
+		m := &Manager{cfg: HostConfig{Server: up.URL, Key: func() (string, error) { return "host-key", nil }, Client: http.DefaultClient}}
+		rec := httptest.NewRecorder()
+		agentProxy{m: m, r: &run{}}.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, SelfHealthRoute, nil))
+		up.Close()
+		if rec.Code != c.wantCode || rec.Body.String() != c.want {
+			t.Errorf("%s: %d %q, want %d %q", name, rec.Code, rec.Body.String(), c.wantCode, c.want)
+		}
+		for k, v := range rec.Header() {
+			if k != "Content-Type" && k != "Cache-Control" {
+				t.Errorf("%s: header %s: %v reached the guest", name, k, v)
+			}
+		}
+		if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
+			t.Errorf("%s: Content-Type %q", name, ct)
+		}
+		if strings.Contains(rec.Body.String(), secret) {
+			t.Errorf("%s: the upstream diagnostic reached the guest", name)
+		}
+	}
+}
+
 // The server reports the landed commit, healthy: verified, through the agent socket alone (the run
 // has no proxy here, and the server's address is nowhere in the run's environment or gates.yaml).
 func TestRunVerifySelfVerifiesTheLandedCommit(t *testing.T) {
@@ -266,8 +336,9 @@ func TestRunVerifySelfFailedDeploy(t *testing.T) {
 		"database": {healthStep{code: http.StatusServiceUnavailable, status: "database unreachable", version: l.Landed}, "database unreachable"},
 		"not ok":   {healthStep{code: http.StatusOK, status: "draining", version: l.Landed, database: "ok"}, "draining"},
 		"no db":    {healthStep{code: http.StatusOK, status: "ok", version: l.Landed, database: "down"}, "database down"},
-		"html":     {healthStep{code: http.StatusOK, raw: "<html>" + l.Landed + "</html>"}, "not the server's health"},
-		"error":    {healthStep{code: http.StatusInternalServerError, raw: "boom " + l.Landed}, "500"},
+		// The host gives a generic failure for anything it cannot validate, never its body.
+		"html":  {healthStep{code: http.StatusOK, raw: "<html>" + l.Landed + "</html>"}, "answered 502: " + selfHealthFailure},
+		"error": {healthStep{code: http.StatusInternalServerError, raw: "boom " + l.Landed}, "answered 502: " + selfHealthFailure},
 	} {
 		s.server.set(c.step)
 		res := s.verifySelf(l.Landed, l.Base, 200*time.Millisecond)

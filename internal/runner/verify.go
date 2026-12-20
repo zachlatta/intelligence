@@ -133,6 +133,13 @@ func pollSelf(ctx context.Context, client *http.Client) (string, error) {
 	}
 	var h selfHealth
 	if json.Unmarshal(b, &h) != nil || (h.Status == "" && h.Version == "") {
+		// The agent socket's own refusal or failure (a host message, never the upstream's body).
+		var sock struct {
+			Message string `json:"message"`
+		}
+		if resp.StatusCode/100 != 2 && json.Unmarshal(b, &sock) == nil && sock.Message != "" {
+			return "", fmt.Errorf("the run's agent socket answered %d: %s", resp.StatusCode, reportedVersion(sock.Message))
+		}
 		if resp.StatusCode/100 != 2 {
 			return "", fmt.Errorf("the server's /healthz answered %d: %s", resp.StatusCode, reportedVersion(string(b)))
 		}
