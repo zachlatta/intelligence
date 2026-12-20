@@ -1,0 +1,490 @@
+package bot
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/webpush"
+)
+
+// Turn statuses: queued -> starting -> running -> succeeded, failed or canceled.
+const (
+	TurnQueued    = "queued"
+	TurnStarting  = "starting"
+	TurnRunning   = "running"
+	TurnSucceeded = "succeeded"
+	TurnFailed    = "failed"
+	TurnCanceled  = "canceled"
+)
+
+// Urgencies of a bot's notice, lowest first.
+const (
+	UrgencyLow    = "low"
+	UrgencyNormal = "normal"
+	UrgencyUrgent = "urgent"
+)
+
+const (
+	maxSummaryBytes   = 8 << 10
+	maxNoticeTitle    = 200
+	maxNoticeBodyRune = 2000
+)
+
+// Turn's Host is the only host whose key acts for it once it starts.
+type Turn struct {
+	ID          string     `json:"id"`
+	Account     int64      `json:"-"`
+	BotID       string     `json:"botId"`
+	ThreadID    string     `json:"threadId"`
+	Kind        string     `json:"kind"`
+	ModelClass  string     `json:"modelClass"`
+	RoutineID   *string    `json:"routineId,omitempty"`
+	Status      string     `json:"status"`
+	Outcome     string     `json:"outcome"`
+	Replied     bool       `json:"replied"`
+	NotifyCount int        `json:"notifyCount"`
+	Host        string     `json:"host"`
+	AgentID     string     `json:"agentId"`
+	Summary     string     `json:"summary"`
+	Error       string     `json:"error"`
+	CreatedAt   time.Time  `json:"createdAt"`
+	StartedAt   *time.Time `json:"startedAt,omitempty"`
+	FinishedAt  *time.Time `json:"finishedAt,omitempty"`
+}
+
+const turnColumns = `id::text, account_id, bot_id::text, thread_id::text, kind, model_class, routine_id::text, status, outcome, replied,
+	notify_count, host, agent_id, summary, error, created_at, started_at, finished_at`
+
+func scanTurn(row pgx.Row) (Turn, error) {
+	var t Turn
+	err := row.Scan(&t.ID, &t.Account, &t.BotID, &t.ThreadID, &t.Kind, &t.ModelClass, &t.RoutineID, &t.Status, &t.Outcome, &t.Replied,
+		&t.NotifyCount, &t.Host, &t.AgentID, &t.Summary, &t.Error, &t.CreatedAt, &t.StartedAt, &t.FinishedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return t, ErrNotFound
+	}
+	return t, err
+}
+
+func lockTurn(ctx context.Context, tx pgx.Tx, account int64, id string) (Turn, error) {
+	id = strings.TrimSpace(id)
+	if !uuidRe.MatchString(id) {
+		return Turn{}, ErrNotFound
+	}
+	return scanTurn(tx.QueryRow(ctx, `SELECT `+turnColumns+` FROM bot_turns WHERE id = $1::uuid AND account_id = $2 FOR UPDATE`, id, account))
+}
+
+// GetTurn reads any status; another account's turn is ErrNotFound.
+func (s *Store) GetTurn(ctx context.Context, account int64, id string) (Turn, error) {
+	if !uuidRe.MatchString(strings.TrimSpace(id)) {
+		return Turn{}, ErrNotFound
+	}
+	return scanTurn(s.DB.QueryRow(ctx, `SELECT `+turnColumns+` FROM bot_turns WHERE id = $1::uuid AND account_id = $2`, strings.TrimSpace(id), account))
+}
+
+// NextTurn is the oldest queued turn of the account's bot botID, or ErrNotFound.
+func (s *Store) NextTurn(ctx context.Context, account int64, botID string) (Turn, error) {
+	return scanTurn(s.DB.QueryRow(ctx, `SELECT `+turnColumns+` FROM bot_turns WHERE account_id = $1 AND bot_id = $2::uuid AND status = 'queued'
+		ORDER BY created_at, id LIMIT 1`, account, botID))
+}
+
+// StartTurn moves the account's queued turn id to starting on host (the execution engine's
+// claim): only host's key acts for it from then on. A bot runs one turn at a time, and only while
+// active.
+func (s *Store) StartTurn(ctx context.Context, account int64, id, host, agentID string) (Turn, error) {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return Turn{}, bad("a turn starts on a host")
+	}
+	return s.moveTurn(ctx, account, id, func(tx pgx.Tx, t *Turn, now time.Time) error {
+		if t.Status != TurnQueued {
+			return conflict("turn %s is %s, not queued", t.ID, t.Status)
+		}
+		var status string
+		if err := tx.QueryRow(ctx, `SELECT status FROM bots WHERE id = $1 AND deleted_at IS NULL`, t.BotID).Scan(&status); err != nil || status != StatusActive {
+			return conflict("the bot is not active")
+		}
+		_, err := tx.Exec(ctx, `UPDATE bot_turns SET status = 'starting', host = $2, agent_id = $3, started_at = $4 WHERE id = $1`, t.ID, host, cleanAgentID(agentID), now)
+		if isUnique(err, "bot_turns_one_active") {
+			return conflict("the bot is already running a turn")
+		}
+		return err
+	})
+}
+
+// RunTurn moves the account's starting turn id, on host, to running.
+func (s *Store) RunTurn(ctx context.Context, account int64, id, host string) (Turn, error) {
+	return s.moveTurn(ctx, account, id, func(tx pgx.Tx, t *Turn, now time.Time) error {
+		if t.Host != host {
+			return ErrNotFound
+		}
+		if t.Status != TurnStarting {
+			return conflict("turn %s is %s, not starting", t.ID, t.Status)
+		}
+		_, err := tx.Exec(ctx, `UPDATE bot_turns SET status = 'running', running_at = $2 WHERE id = $1`, t.ID, now)
+		return err
+	})
+}
+
+// moveTurn runs fn on the account's turn id under its row lock, then announces its bot and
+// returns the turn as fn left it.
+func (s *Store) moveTurn(ctx context.Context, account int64, id string, fn func(tx pgx.Tx, t *Turn, now time.Time) error) (Turn, error) {
+	var out Turn
+	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		t, err := lockTurn(ctx, tx, account, id)
+		if err != nil {
+			return err
+		}
+		if err := fn(tx, &t, s.now()); err != nil {
+			return err
+		}
+		if err := publish(ctx, tx, account, t.BotID); err != nil {
+			return err
+		}
+		out, err = scanTurn(tx.QueryRow(ctx, `SELECT `+turnColumns+` FROM bot_turns WHERE id = $1`, t.ID))
+		return err
+	})
+	return out, err
+}
+
+// hostTurn runs fn for host on the account's turn id, which host must be running (starting or
+// running). A turn another host runs, or another account's, is ErrNotFound; one that has
+// finished or not started is a conflict. The bot is the turn's own: a caller never names one.
+func (s *Store) hostTurn(ctx context.Context, account int64, host, id string, fn func(tx pgx.Tx, t *Turn, now time.Time) error) (Turn, error) {
+	return s.moveTurn(ctx, account, id, func(tx pgx.Tx, t *Turn, now time.Time) error {
+		if host == "" || t.Host != host {
+			return ErrNotFound
+		}
+		if t.Status != TurnStarting && t.Status != TurnRunning {
+			return conflict("turn %s is %s: a host acts only for a turn it is running", t.ID, t.Status)
+		}
+		if t.Status == TurnStarting {
+			if _, err := tx.Exec(ctx, `UPDATE bot_turns SET status = 'running', running_at = $2 WHERE id = $1`, t.ID, now); err != nil {
+				return err
+			}
+			t.Status = TurnRunning
+		}
+		return fn(tx, t, now)
+	})
+}
+
+// HostTurn is the account's turn id, when host is running it (else ErrNotFound or a conflict).
+func (s *Store) HostTurn(ctx context.Context, account int64, host, id string) (Turn, error) {
+	var out Turn
+	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		t, err := lockTurn(ctx, tx, account, id)
+		if err != nil {
+			return err
+		}
+		if host == "" || t.Host != host {
+			return ErrNotFound
+		}
+		if t.Status != TurnStarting && t.Status != TurnRunning {
+			return conflict("turn %s is %s: a host acts only for a turn it is running", t.ID, t.Status)
+		}
+		out = t
+		return nil
+	})
+	return out, err
+}
+
+// turnActor is the turn as the author of what it writes: a chat turn's are the bot's, a
+// routine's or heartbeat's the routine's.
+func turnActor(t Turn) Actor {
+	origin := OriginBot
+	if t.Kind != "message" {
+		origin = OriginRoutine
+	}
+	return Actor{Name: "turn:" + t.ID, Origin: origin, TurnID: t.ID}
+}
+
+// Reply posts text to the thread of the turn host is running, as the bot.
+func (s *Store) Reply(ctx context.Context, account int64, host, turnID, text string) (Message, error) {
+	text, err := checkBody(text)
+	if err != nil {
+		return Message{}, err
+	}
+	var out Message
+	_, err = s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
+		a := turnActor(*t)
+		out = Message{BotID: t.BotID, ThreadID: t.ThreadID, Role: "bot", Origin: a.Origin, Author: a.Name, Body: text, TurnID: t.ID, CreatedAt: now}
+		if err := tx.QueryRow(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, turn_id, created_at)
+			VALUES ($1, $2, $3, 'bot', $4, $5, $6, $7, $8) RETURNING id`, account, t.BotID, t.ThreadID, a.Origin, a.Name, text, t.ID, now).Scan(&out.ID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE bot_threads SET last_message_at = $2 WHERE id = $1`, t.ThreadID, now); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `UPDATE bot_turns SET replied = true, outcome = 'replied' WHERE id = $1`, t.ID)
+		return err
+	})
+	return out, err
+}
+
+func clipSummary(s string) (string, error) {
+	s = strings.TrimSpace(s)
+	if len(s) > maxSummaryBytes || !utf8Valid(s) {
+		return "", bad("the summary must be UTF-8 text of at most %d bytes", maxSummaryBytes)
+	}
+	return s, nil
+}
+
+// Quiet marks the routine or heartbeat turn host is running as having found nothing new
+// (outcome no_change), without posting to its thread.
+func (s *Store) Quiet(ctx context.Context, account int64, host, turnID, summary string) (Turn, error) {
+	summary, err := clipSummary(summary)
+	if err != nil {
+		return Turn{}, err
+	}
+	return s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
+		if t.Replied {
+			return conflict("turn %s already replied: it changed something", t.ID)
+		}
+		_, err := tx.Exec(ctx, `UPDATE bot_turns SET outcome = 'no_change', summary = CASE WHEN $2 = '' THEN summary ELSE $2 END WHERE id = $1`, t.ID, summary)
+		return err
+	})
+}
+
+// finish ends the turn host is running as status (succeeded or failed). A routine's turn counts
+// toward its consecutive failures; past its limit the routine pauses itself.
+func (s *Store) finish(ctx context.Context, account int64, host, turnID, status, summary, errText string) (Turn, error) {
+	summary, err := clipSummary(summary)
+	if err != nil {
+		return Turn{}, err
+	}
+	errText, err = clipSummary(errText)
+	if err != nil {
+		return Turn{}, err
+	}
+	if status == TurnFailed && errText == "" {
+		errText = "failed"
+	}
+	return s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
+		outcome := t.Outcome
+		switch {
+		case status == TurnFailed:
+			outcome = "failed"
+		case outcome == "":
+			outcome = "done"
+		}
+		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET status = $2, outcome = $3, summary = CASE WHEN $4 = '' THEN summary ELSE $4 END,
+			error = $5, finished_at = $6 WHERE id = $1`, t.ID, status, outcome, summary, errText, now); err != nil {
+			return err
+		}
+		if t.RoutineID == nil {
+			return nil
+		}
+		if status == TurnSucceeded {
+			_, err := tx.Exec(ctx, `UPDATE bot_routines SET consecutive_failures = 0 WHERE id = $1`, *t.RoutineID)
+			return err
+		}
+		_, err := tx.Exec(ctx, `UPDATE bot_routines SET consecutive_failures = consecutive_failures + 1,
+				status = CASE WHEN status = 'active' AND max_consecutive_failures > 0 AND consecutive_failures + 1 >= max_consecutive_failures
+					THEN 'paused' ELSE status END,
+				status_reason = CASE WHEN status = 'active' AND max_consecutive_failures > 0 AND consecutive_failures + 1 >= max_consecutive_failures
+					THEN 'paused after ' || (consecutive_failures + 1) || ' failed turns in a row' ELSE status_reason END,
+				next_at = CASE WHEN status = 'active' AND max_consecutive_failures > 0 AND consecutive_failures + 1 >= max_consecutive_failures
+					THEN NULL ELSE next_at END,
+				updated_at = $2
+			WHERE id = $1`, *t.RoutineID, now)
+		return err
+	})
+}
+
+// Done ends the turn host is running as succeeded.
+func (s *Store) Done(ctx context.Context, account int64, host, turnID, summary string) (Turn, error) {
+	return s.finish(ctx, account, host, turnID, TurnSucceeded, summary, "")
+}
+
+// Fail ends the turn host is running as failed, with why.
+func (s *Store) Fail(ctx context.Context, account int64, host, turnID, why string) (Turn, error) {
+	return s.finish(ctx, account, host, turnID, TurnFailed, "", why)
+}
+
+// CancelTurn cancels the account's unfinished turn turnID of the bot ref names.
+func (s *Store) CancelTurn(ctx context.Context, account int64, actor Actor, ref, turnID string) (Turn, error) {
+	var out Turn
+	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		b, err := loadBot(ctx, tx, account, ref, false)
+		if err != nil {
+			return err
+		}
+		t, err := lockTurn(ctx, tx, account, turnID)
+		if err != nil {
+			return err
+		}
+		if t.BotID != b.ID {
+			return ErrNotFound
+		}
+		switch t.Status {
+		case TurnQueued, TurnStarting, TurnRunning:
+		default:
+			return conflict("turn %s already %s", t.ID, t.Status)
+		}
+		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET status = 'canceled', outcome = 'canceled', canceled_by = $2, finished_at = $3 WHERE id = $1`,
+			t.ID, actor.Name, s.now()); err != nil {
+			return err
+		}
+		if err := s.useToken(ctx, tx, account, actor, ActionBotTurnCancel, b.ID); err != nil {
+			return err
+		}
+		if err := publish(ctx, tx, account, b.ID); err != nil {
+			return err
+		}
+		out, err = scanTurn(tx.QueryRow(ctx, `SELECT `+turnColumns+` FROM bot_turns WHERE id = $1`, t.ID))
+		return err
+	})
+	return out, err
+}
+
+// Notice is what a turn asks to tell the owner.
+type Notice struct {
+	Title   string `json:"title"`
+	Body    string `json:"body"`
+	Urgency string `json:"urgency"`
+}
+
+// Notified is what became of a notice: delivered (a notification_events row, and a Web Push)
+// or held back by the bot's notify policy or quiet hours (Reason).
+type Notified struct {
+	Notified bool   `json:"notified"`
+	EventID  int64  `json:"eventId,omitempty"`
+	Reason   string `json:"reason,omitempty"`
+}
+
+// passes: all lets everything through, important drops low, urgent_only keeps urgent, none nothing.
+func passes(policy, urgency string) bool {
+	switch policy {
+	case NotifyAll:
+		return true
+	case NotifyImportant:
+		return urgency != UrgencyLow
+	case NotifyUrgentOnly:
+		return urgency == UrgencyUrgent
+	}
+	return false
+}
+
+// Notify tells the account's owner what the turn host is running asks: a notification_events
+// row (kind bot_alert, conversation bot-<bot id>, link /bots/<slug>) and a Web Push, unless the
+// bot's notify policy or quiet hours hold it back. A turn sends at most five.
+func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, n Notice) (Notified, error) {
+	title, err := oneLine("title", n.Title, maxNoticeTitle, true)
+	if err != nil {
+		return Notified{}, err
+	}
+	body := strings.TrimSpace(n.Body)
+	if len([]rune(body)) > maxNoticeBodyRune || !utf8Valid(body) {
+		return Notified{}, bad("the body is longer than %d characters", maxNoticeBodyRune)
+	}
+	urgency := strings.TrimSpace(n.Urgency)
+	if urgency == "" {
+		urgency = UrgencyNormal
+	}
+	switch urgency {
+	case UrgencyLow, UrgencyNormal, UrgencyUrgent:
+	default:
+		return Notified{}, bad("urgency is low, normal or urgent, not %q", urgency)
+	}
+	var out Notified
+	var b Bot
+	_, err = s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
+		if t.NotifyCount >= notifyLimitPerRun {
+			return &Error{Status: 429, Msg: "a turn sends at most 5 notices"}
+		}
+		var err error
+		if b, err = loadBot(ctx, tx, account, t.BotID, false); err != nil {
+			return err
+		}
+		var quiet QuietHours
+		_ = json.Unmarshal(b.QuietHours, &quiet)
+		switch {
+		case !passes(b.NotifyPolicy, urgency):
+			out.Reason = "held back: the bot's notify policy is " + b.NotifyPolicy
+			return nil
+		case urgency != UrgencyUrgent && quiet.quiet(now):
+			out.Reason = "held back: quiet hours"
+			return nil
+		}
+		id, err := webpush.RecordEvent(ctx, tx, account, webpush.NotificationEvent{
+			Kind: "bot_alert", ConversationID: "bot-" + b.ID, ConversationTitle: b.Name,
+			Title: title, Body: body, URL: "/bots/" + b.Slug, Tag: "bot-" + b.ID, CreatedAt: now,
+		})
+		if err != nil {
+			return err
+		}
+		out = Notified{Notified: true, EventID: id}
+		_, err = tx.Exec(ctx, `UPDATE bot_turns SET notify_count = notify_count + 1, outcome = CASE WHEN outcome = '' THEN 'notified' ELSE outcome END WHERE id = $1`, t.ID)
+		return err
+	})
+	if err != nil || !out.Notified || s.Push == nil {
+		return out, err
+	}
+	if _, _, perr := s.Push.SendAccount(ctx, account, webpush.Message{Title: title, Body: body, URL: "/bots/" + b.Slug,
+		Tag: "bot-" + b.ID, SuppressAndroidBrowserIfSSE: true}); perr != nil {
+		log.Printf("bot %s: push: %v", b.ID, perr)
+	}
+	return out, nil
+}
+
+// HostFiles is the files of the bot whose turn host is running, without content.
+func (s *Store) HostFiles(ctx context.Context, account int64, host, turnID, prefix string) ([]File, error) {
+	t, err := s.HostTurn(ctx, account, host, turnID)
+	if err != nil {
+		return nil, err
+	}
+	return s.listFiles(ctx, account, t.BotID, prefix)
+}
+
+// HostReadFile is one file of the bot whose turn host is running.
+func (s *Store) HostReadFile(ctx context.Context, account int64, host, turnID, path string) (File, error) {
+	t, err := s.HostTurn(ctx, account, host, turnID)
+	if err != nil {
+		return File{}, err
+	}
+	return s.readFile(ctx, account, t.BotID, path)
+}
+
+// HostSearchFiles searches the files of the bot whose turn host is running, and no other bot's.
+func (s *Store) HostSearchFiles(ctx context.Context, account int64, host, turnID, query string, limit int) ([]SearchHit, error) {
+	t, err := s.HostTurn(ctx, account, host, turnID)
+	if err != nil {
+		return nil, err
+	}
+	return s.searchFiles(ctx, account, t.BotID, query, limit)
+}
+
+// HostWriteFile writes a file of the bot whose turn host is running, as the turn.
+func (s *Store) HostWriteFile(ctx context.Context, account int64, host, turnID, path, content, expectSHA256 string) (File, error) {
+	path, err := CleanPath(path)
+	if err != nil {
+		return File{}, err
+	}
+	if err := checkContent(content); err != nil {
+		return File{}, err
+	}
+	var out File
+	_, err = s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
+		var err error
+		out, err = writeFile(ctx, tx, account, t.BotID, turnActor(*t), path, content, strings.TrimSpace(expectSHA256), now)
+		return err
+	})
+	return out, err
+}
+
+// HostDeleteFile deletes a file of the bot whose turn host is running, as the turn.
+func (s *Store) HostDeleteFile(ctx context.Context, account int64, host, turnID, path string) error {
+	path, err := CleanPath(path)
+	if err != nil {
+		return err
+	}
+	_, err = s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
+		return deleteFile(ctx, tx, account, t.BotID, turnActor(*t), path, now)
+	})
+	return err
+}

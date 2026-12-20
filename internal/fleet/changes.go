@@ -174,5 +174,12 @@ func HostResourcesTopic(host string) string { return "hostres:" + host }
 // NotificationsTopic: a new notification event was recorded for accountID.
 func NotificationsTopic(accountID int64) string { return fmt.Sprintf("notif:%d", accountID) }
 
+// BotTopic: bot id changed: a message was posted, a turn was queued or moved, a file or routine
+// changed. Live bot streams and the bot execution engine wake on it.
+func BotTopic(id string) string { return "bot:" + id }
+
+// BotsTopic: any bot of accountID changed (as BotTopic), so a watcher of every bot wakes once.
+func BotsTopic(accountID int64) string { return fmt.Sprintf("bots:%d", accountID) }
+
 // DevboxTopic: a burst devbox proposal or instance changed for accountID.
 func DevboxTopic(accountID int64) string { return fmt.Sprintf("devbox:%d", accountID) }

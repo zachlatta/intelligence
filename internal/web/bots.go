@@ -1,0 +1,545 @@
+package web
+
+import (
+	"encoding/json"
+	"errors"
+	"log"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/zachlatta/intelligence/internal/accounts"
+	"github.com/zachlatta/intelligence/internal/bot"
+	"github.com/zachlatta/intelligence/internal/workflow"
+)
+
+// Bots (README, Bots): their writes. Reads are SQL (bots, bot_files, bot_threads, bot_messages,
+// bot_turns, bot_routines, bot_routine_firings and the views bot_status and bot_routine_status).
+//
+// The owner's browser session makes every change. An agent with an agent approval token makes
+// and seeds bots, writes their files and adds routines with the token's create action, and talks
+// to them, runs their routines and cancels their turns with launch or input; every use is in
+// agent_approval_token_uses. A turn's host acts for the turn it runs, and only for its own bot:
+// the server finds the bot from the turn and never takes one from the caller.
+
+// maxBotRequest bounds a bot route's JSON body: a 256 KiB file, escaped, with room to spare.
+const maxBotRequest = 2 << 20
+
+func (a *app) botRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("POST /api/bots", a.botCaller(bot.ActionBotCreate, a.createBot))
+	mux.HandleFunc("PUT /api/bots/{id}", a.write(a.botOwner(a.updateBot)))
+	mux.HandleFunc("DELETE /api/bots/{id}", a.write(a.botOwner(a.deleteBot)))
+	mux.HandleFunc("POST /api/bots/{id}/threads", a.botCaller(bot.ActionBotThread, a.createBotThread))
+	mux.HandleFunc("POST /api/bots/{id}/messages", a.botCaller(bot.ActionBotMessage, a.postBotMessage))
+	mux.HandleFunc("PUT /api/bots/{id}/files", a.botCaller(bot.ActionBotFilePut, a.putBotFile))
+	mux.HandleFunc("DELETE /api/bots/{id}/files", a.botCaller(bot.ActionBotFileDelete, a.deleteBotFile))
+	mux.HandleFunc("POST /api/bots/{id}/routines", a.botCaller(bot.ActionBotRoutineCreate, a.createBotRoutine))
+	mux.HandleFunc("PUT /api/bots/{id}/routines/{rid}", a.write(a.botOwner(a.updateBotRoutine)))
+	mux.HandleFunc("DELETE /api/bots/{id}/routines/{rid}", a.write(a.botOwner(a.deleteBotRoutine)))
+	mux.HandleFunc("POST /api/bots/{id}/routines/{rid}/approve", a.write(a.botOwner(a.approveBotRoutine)))
+	mux.HandleFunc("POST /api/bots/{id}/routines/{rid}/run", a.botCaller(bot.ActionBotRoutineRun, a.runBotRoutine))
+	mux.HandleFunc("POST /api/bots/{id}/turns/{tid}/cancel", a.botCaller(bot.ActionBotTurnCancel, a.cancelBotTurn))
+	// a turn's host, with its key: only for the turn it runs, only its own bot
+	mux.HandleFunc("POST /api/bot-turns/{id}/reply", a.hostWrite(a.botTurnReply))
+	mux.HandleFunc("POST /api/bot-turns/{id}/quiet", a.hostWrite(a.botTurnQuiet))
+	mux.HandleFunc("POST /api/bot-turns/{id}/notify", a.hostWrite(a.botTurnNotify))
+	mux.HandleFunc("GET /api/bot-turns/{id}/files", a.hostRead(a.botTurnFilesGet))
+	mux.HandleFunc("POST /api/bot-turns/{id}/files", a.hostWrite(a.botTurnFilesPost))
+	mux.HandleFunc("POST /api/bot-turns/{id}/done", a.hostWrite(a.botTurnDone))
+	mux.HandleFunc("POST /api/bot-turns/{id}/fail", a.hostWrite(a.botTurnFail))
+}
+
+// botHandler serves one bot route for account as actor.
+type botHandler func(account int64, actor bot.Actor) http.HandlerFunc
+
+// botOwner adapts h to the owner's browser session (a.write).
+func (a *app) botOwner(h botHandler) func(viewer) http.HandlerFunc {
+	return func(v viewer) http.HandlerFunc { return h(v.acct.ID, bot.Owner(v.acct.Username)) }
+}
+
+// botCaller serves h to the owner's browser session, or to an agent with a live agent approval
+// token (Authorization: Bearer iapt_...) whose actions allow action; a refused token's attempt is
+// recorded. Anyone else gets 401.
+func (a *app) botCaller(action string, h botHandler) http.HandlerFunc {
+	owner := a.write(a.botOwner(h))
+	return func(w http.ResponseWriter, r *http.Request) {
+		raw, ok := bearerOf(r)
+		if !ok {
+			owner(w, r)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		if !strings.HasPrefix(raw, workflow.AgentTokenPrefix) {
+			workflowMessage(w, http.StatusUnauthorized, "send an agent approval token (Authorization: Bearer "+workflow.AgentTokenPrefix+"...) or sign in: a host key does not change bots")
+			return
+		}
+		if (r.Method != http.MethodDelete || r.ContentLength > 0) && !requireJSON(w, r) {
+			return
+		}
+		t, err := a.wf.AgentTokenByToken(r.Context(), raw)
+		if errors.Is(err, workflow.ErrAgentTokenInvalid) {
+			workflowMessage(w, http.StatusUnauthorized, err.Error())
+			return
+		}
+		if err != nil {
+			botAnswer(w, err)
+			return
+		}
+		signedInAs(r, t.Account)
+		actor := bot.Token(t.ID, r.Header.Get(workflow.AgentHeader))
+		if !bot.TokenAllows(t.Actions, action) {
+			err := &bot.Error{Status: http.StatusForbidden, Msg: "this agent approval token does not allow " + action + ": it needs " + strings.Join(bot.TokenGrants[action], " or ")}
+			botAnswer(w, a.bots.RecordTokenRefusal(r.Context(), t.Account, actor, action, r.PathValue("id"), err))
+			return
+		}
+		rec := &statusRecorder{ResponseWriter: w}
+		h(t.Account, actor)(rec, r)
+		if rec.status == http.StatusForbidden && rec.err != nil {
+			_ = a.bots.RecordTokenRefusal(r.Context(), t.Account, actor, action, r.PathValue("id"), rec.err)
+		}
+	}
+}
+
+// statusRecorder keeps the status a bot route answered and the refusal it answered with.
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+	err    error
+}
+
+func (s *statusRecorder) WriteHeader(code int) {
+	s.status = code
+	s.ResponseWriter.WriteHeader(code)
+}
+
+// hostRead serves h to a request with a host's key (no body needed), as hostWrite does a write.
+func (a *app) hostRead(h func(accounts.Account, string) http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		acct, host, ok := a.hostCaller(w, r)
+		if ok {
+			h(acct, host)(w, r)
+		}
+	}
+}
+
+func decodeBot(w http.ResponseWriter, r *http.Request, v any) bool {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBotRequest))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			workflowMessage(w, http.StatusRequestEntityTooLarge, "request body is larger than 2 MiB")
+			return false
+		}
+		workflowMessage(w, http.StatusBadRequest, "bad request: "+err.Error())
+		return false
+	}
+	return true
+}
+
+// botAnswer writes err's answer: its own status for a bot refusal, else 500.
+func botAnswer(w http.ResponseWriter, err error) {
+	code := bot.Status(err)
+	msg := err.Error()
+	if code == http.StatusInternalServerError {
+		log.Printf("bots: %v", err)
+	}
+	if rec, ok := w.(*statusRecorder); ok {
+		rec.err = err
+	}
+	workflowMessage(w, code, msg)
+}
+
+func botJSON(w http.ResponseWriter, code int, v any) {
+	writeJSONStatus(w, code, v)
+}
+
+// createBot: POST /api/bots (bot.Spec): 201 the bot.
+func (a *app) createBot(account int64, actor bot.Actor) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var spec bot.Spec
+		if !decodeBot(w, r, &spec) {
+			return
+		}
+		b, err := a.bots.Create(r.Context(), account, actor, spec)
+		if err != nil {
+			botAnswer(w, err)
+			return
+		}
+		botJSON(w, http.StatusCreated, b)
+	}
+}
+
+// updateBot: PUT /api/bots/{id} (bot.Patch): 200 the bot. {id} is its id or slug.
+func (a *app) updateBot(account int64, actor bot.Actor) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var p bot.Patch
+		if !decodeBot(w, r, &p) {
+			return
+		}
+		b, err := a.bots.Update(r.Context(), account, actor, r.PathValue("id"), p)
+		if err != nil {
+			botAnswer(w, err)
+			return
+		}
+		botJSON(w, http.StatusOK, b)
+	}
+}
+
+// deleteBot: DELETE /api/bots/{id}: archives it.
+func (a *app) deleteBot(account int64, actor bot.Actor) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if err := a.bots.Delete(r.Context(), account, actor, r.PathValue("id")); err != nil {
+			botAnswer(w, err)
+			return
+		}
+		botJSON(w, http.StatusOK, map[string]any{"deleted": true})
+	}
+}
+
+// createBotThread: POST /api/bots/{id}/threads {"title"}: 201 the thread.
+func (a *app) createBotThread(account int64, actor bot.Actor) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Title string `json:"title"`
+		}
+		if !decodeBot(w, r, &req) {
+			return
+		}
+		th, err := a.bots.CreateThread(r.Context(), account, actor, r.PathValue("id"), req.Title)
+		if err != nil {
+			botAnswer(w, err)
+			return
+		}
+		botJSON(w, http.StatusCreated, th)
+	}
+}
+
+// postBotMessage: POST /api/bots/{id}/messages {"text", "threadId"?}: 201 the message, with the
+// turn queued to answer it.
+func (a *app) postBotMessage(account int64, actor bot.Actor) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Text     string `json:"text"`
+			ThreadID string `json:"threadId"`
+		}
+		if !decodeBot(w, r, &req) {
+			return
+		}
+		m, err := a.bots.PostMessage(r.Context(), account, actor, r.PathValue("id"), req.ThreadID, req.Text)
+		if err != nil {
+			botAnswer(w, err)
+			return
+		}
+		botJSON(w, http.StatusCreated, m)
+	}
+}
+
+// putBotFile: PUT /api/bots/{id}/files {"path", "content", "expectSha256"?}: 200 the file
+// (without content). expectSha256 "new" means the file must not exist yet.
+func (a *app) putBotFile(account int64, actor bot.Actor) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Path         string `json:"path"`
+			Content      string `json:"content"`
+			ExpectSHA256 string `json:"expectSha256"`
+		}
+		if !decodeBot(w, r, &req) {
+			return
+		}
+		f, err := a.bots.PutFile(r.Context(), account, actor, r.PathValue("id"), req.Path, req.Content, req.ExpectSHA256)
+		if err != nil {
+			botAnswer(w, err)
+			return
+		}
+		botJSON(w, http.StatusOK, f)
+	}
+}
+
+// deleteBotFile: DELETE /api/bots/{id}/files {"path"} (or ?path=).
+func (a *app) deleteBotFile(account int64, actor bot.Actor) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Path string `json:"path"`
+		}
+		if r.ContentLength > 0 {
+			if !decodeBot(w, r, &req) {
+				return
+			}
+		} else {
+			req.Path = r.URL.Query().Get("path")
+		}
+		if err := a.bots.DeleteFile(r.Context(), account, actor, r.PathValue("id"), req.Path); err != nil {
+			botAnswer(w, err)
+			return
+		}
+		botJSON(w, http.StatusOK, map[string]any{"deleted": true, "path": req.Path})
+	}
+}
+
+// createBotRoutine: POST /api/bots/{id}/routines (bot.RoutineSpec): 201 the routine; an agent's
+// waits for the owner's approval.
+func (a *app) createBotRoutine(account int64, actor bot.Actor) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var spec bot.RoutineSpec
+		if !decodeBot(w, r, &spec) {
+			return
+		}
+		rt, err := a.bots.CreateRoutine(r.Context(), account, actor, r.PathValue("id"), spec)
+		if err != nil {
+			botAnswer(w, err)
+			return
+		}
+		botJSON(w, http.StatusCreated, rt)
+	}
+}
+
+// updateBotRoutine: PUT /api/bots/{id}/routines/{rid} (bot.RoutineSpec, each field optional).
+func (a *app) updateBotRoutine(account int64, actor bot.Actor) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var spec bot.RoutineSpec
+		if !decodeBot(w, r, &spec) {
+			return
+		}
+		rt, err := a.bots.UpdateRoutine(r.Context(), account, actor, r.PathValue("id"), r.PathValue("rid"), spec)
+		if err != nil {
+			botAnswer(w, err)
+			return
+		}
+		botJSON(w, http.StatusOK, rt)
+	}
+}
+
+// deleteBotRoutine: DELETE /api/bots/{id}/routines/{rid}.
+func (a *app) deleteBotRoutine(account int64, actor bot.Actor) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if err := a.bots.DeleteRoutine(r.Context(), account, actor, r.PathValue("id"), r.PathValue("rid")); err != nil {
+			botAnswer(w, err)
+			return
+		}
+		botJSON(w, http.StatusOK, map[string]any{"deleted": true})
+	}
+}
+
+// approveBotRoutine: POST /api/bots/{id}/routines/{rid}/approve {}: an agent's routine fires.
+func (a *app) approveBotRoutine(account int64, actor bot.Actor) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req struct{}
+		if !decodeBot(w, r, &req) {
+			return
+		}
+		rt, err := a.bots.ApproveRoutine(r.Context(), account, actor, r.PathValue("id"), r.PathValue("rid"))
+		if err != nil {
+			botAnswer(w, err)
+			return
+		}
+		botJSON(w, http.StatusOK, rt)
+	}
+}
+
+// runBotRoutine: POST /api/bots/{id}/routines/{rid}/run {}: 201 {"turnId"}.
+func (a *app) runBotRoutine(account int64, actor bot.Actor) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req struct{}
+		if !decodeBot(w, r, &req) {
+			return
+		}
+		turn, err := a.bots.RunRoutine(r.Context(), account, actor, r.PathValue("id"), r.PathValue("rid"))
+		if err != nil {
+			botAnswer(w, err)
+			return
+		}
+		botJSON(w, http.StatusCreated, map[string]string{"turnId": turn})
+	}
+}
+
+// cancelBotTurn: POST /api/bots/{id}/turns/{tid}/cancel {}: 200 the turn.
+func (a *app) cancelBotTurn(account int64, actor bot.Actor) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req struct{}
+		if !decodeBot(w, r, &req) {
+			return
+		}
+		t, err := a.bots.CancelTurn(r.Context(), account, actor, r.PathValue("id"), r.PathValue("tid"))
+		if err != nil {
+			botAnswer(w, err)
+			return
+		}
+		botJSON(w, http.StatusOK, t)
+	}
+}
+
+// botTurnReply: POST /api/bot-turns/{id}/reply {"text"}: 201 the bot's message.
+func (a *app) botTurnReply(acct accounts.Account, host string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Text string `json:"text"`
+		}
+		if !decodeBot(w, r, &req) {
+			return
+		}
+		m, err := a.bots.Reply(r.Context(), acct.ID, host, r.PathValue("id"), req.Text)
+		if err != nil {
+			botAnswer(w, err)
+			return
+		}
+		botJSON(w, http.StatusCreated, m)
+	}
+}
+
+// botTurnQuiet: POST /api/bot-turns/{id}/quiet {"summary"?}: 200 the turn (outcome no_change).
+func (a *app) botTurnQuiet(acct accounts.Account, host string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Summary string `json:"summary"`
+		}
+		if !decodeBot(w, r, &req) {
+			return
+		}
+		t, err := a.bots.Quiet(r.Context(), acct.ID, host, r.PathValue("id"), req.Summary)
+		if err != nil {
+			botAnswer(w, err)
+			return
+		}
+		botJSON(w, http.StatusOK, t)
+	}
+}
+
+// botTurnNotify: POST /api/bot-turns/{id}/notify {"title", "body", "urgency"}: 200
+// {"notified", "eventId"?, "reason"?}.
+func (a *app) botTurnNotify(acct accounts.Account, host string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req bot.Notice
+		if !decodeBot(w, r, &req) {
+			return
+		}
+		n, err := a.bots.Notify(r.Context(), acct.ID, host, r.PathValue("id"), req)
+		if err != nil {
+			botAnswer(w, err)
+			return
+		}
+		botJSON(w, http.StatusOK, n)
+	}
+}
+
+// botTurnFilesGet: GET /api/bot-turns/{id}/files: ?path= reads one file, ?q= searches, else lists
+// (?prefix= keeps the paths under it). Always the turn's own bot's files.
+func (a *app) botTurnFilesGet(acct accounts.Account, host string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		a.botTurnFiles(w, r, acct.ID, host, botFileOp{Path: q.Get("path"), Query: q.Get("q"), Prefix: q.Get("prefix"), Limit: q.Get("limit")}, true)
+	}
+}
+
+// botFileOp is a turn's file operation: op list, read, search, write or delete.
+type botFileOp struct {
+	Op           string `json:"op"`
+	Path         string `json:"path"`
+	Content      string `json:"content"`
+	ExpectSHA256 string `json:"expectSha256"`
+	Query        string `json:"query"`
+	Prefix       string `json:"prefix"`
+	Limit        string `json:"limit"`
+}
+
+// botTurnFilesPost: POST /api/bot-turns/{id}/files {"op", "path"?, "content"?, "expectSha256"?,
+// "query"?, "prefix"?}.
+func (a *app) botTurnFilesPost(acct accounts.Account, host string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var op botFileOp
+		if !decodeBot(w, r, &op) {
+			return
+		}
+		a.botTurnFiles(w, r, acct.ID, host, op, false)
+	}
+}
+
+func (a *app) botTurnFiles(w http.ResponseWriter, r *http.Request, account int64, host string, op botFileOp, get bool) {
+	ctx, turn := r.Context(), r.PathValue("id")
+	if get {
+		switch {
+		case op.Path != "":
+			op.Op = "read"
+		case op.Query != "":
+			op.Op = "search"
+		default:
+			op.Op = "list"
+		}
+	}
+	switch op.Op {
+	case "list":
+		files, err := a.bots.HostFiles(ctx, account, host, turn, op.Prefix)
+		if err != nil {
+			botAnswer(w, err)
+			return
+		}
+		botJSON(w, http.StatusOK, map[string]any{"files": files})
+	case "read":
+		f, err := a.bots.HostReadFile(ctx, account, host, turn, op.Path)
+		if err != nil {
+			botAnswer(w, err)
+			return
+		}
+		botJSON(w, http.StatusOK, f)
+	case "search":
+		limit, _ := strconv.Atoi(op.Limit)
+		hits, err := a.bots.HostSearchFiles(ctx, account, host, turn, op.Query, limit)
+		if err != nil {
+			botAnswer(w, err)
+			return
+		}
+		botJSON(w, http.StatusOK, map[string]any{"hits": hits})
+	case "write":
+		f, err := a.bots.HostWriteFile(ctx, account, host, turn, op.Path, op.Content, op.ExpectSHA256)
+		if err != nil {
+			botAnswer(w, err)
+			return
+		}
+		botJSON(w, http.StatusOK, f)
+	case "delete":
+		if err := a.bots.HostDeleteFile(ctx, account, host, turn, op.Path); err != nil {
+			botAnswer(w, err)
+			return
+		}
+		botJSON(w, http.StatusOK, map[string]any{"deleted": true, "path": op.Path})
+	default:
+		workflowMessage(w, http.StatusBadRequest, "op is list, read, search, write or delete")
+	}
+}
+
+// botTurnDone: POST /api/bot-turns/{id}/done {"summary"?}: 200 the turn, succeeded.
+func (a *app) botTurnDone(acct accounts.Account, host string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Summary string `json:"summary"`
+		}
+		if !decodeBot(w, r, &req) {
+			return
+		}
+		t, err := a.bots.Done(r.Context(), acct.ID, host, r.PathValue("id"), req.Summary)
+		if err != nil {
+			botAnswer(w, err)
+			return
+		}
+		botJSON(w, http.StatusOK, t)
+	}
+}
+
+// botTurnFail: POST /api/bot-turns/{id}/fail {"error"}: 200 the turn, failed.
+func (a *app) botTurnFail(acct accounts.Account, host string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Error string `json:"error"`
+		}
+		if !decodeBot(w, r, &req) {
+			return
+		}
+		t, err := a.bots.Fail(r.Context(), acct.ID, host, r.PathValue("id"), req.Error)
+		if err != nil {
+			botAnswer(w, err)
+			return
+		}
+		botJSON(w, http.StatusOK, t)
+	}
+}

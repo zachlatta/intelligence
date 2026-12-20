@@ -1,0 +1,609 @@
+package bot
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+	_ "time/tzdata" // routines name IANA zones, whatever the image has
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/schedule"
+)
+
+// Routine statuses.
+const (
+	RoutineActive          = "active"
+	RoutinePaused          = "paused"
+	RoutinePendingApproval = "pending_approval" // made by an agent: fires only once the owner approves it
+	RoutineEnded           = "ended"
+)
+
+// Overlap policies: what a slot does while an earlier turn of its routine is unfinished.
+const (
+	OverlapSkip  = "skip"
+	OverlapQueue = "queue"
+)
+
+const (
+	minEvery             = time.Minute
+	maxInstructionsBytes = 64 << 10
+	maxGateBytes         = 4096
+	fireBatch            = 100
+)
+
+// Routine is one bot_routines row; exactly one of Cron, EverySeconds and RunAt is set.
+type Routine struct {
+	ID                     string     `json:"id"`
+	BotID                  string     `json:"botId"`
+	Name                   string     `json:"name"`
+	Instructions           string     `json:"instructions"`
+	Cron                   string     `json:"cron,omitempty"`
+	EverySeconds           *int       `json:"everySeconds,omitempty"`
+	RunAt                  *time.Time `json:"runAt,omitempty"`
+	TZ                     string     `json:"tz"`
+	GateCommand            string     `json:"gateCommand"`
+	IsolatedSession        bool       `json:"isolatedSession"`
+	OverlapPolicy          string     `json:"overlapPolicy"`
+	ModelClass             string     `json:"modelClass"`
+	MaxConsecutiveFailures int        `json:"maxConsecutiveFailures"`
+	ConsecutiveFailures    int        `json:"consecutiveFailures"`
+	Status                 string     `json:"status"`
+	StatusReason           string     `json:"statusReason"`
+	NextAt                 *time.Time `json:"nextAt,omitempty"`
+	CreatedBy              string     `json:"createdBy"`
+	CreatedAt              time.Time  `json:"createdAt"`
+}
+
+const routineColumns = `id::text, bot_id::text, name, instructions, coalesce(cron, ''), every_seconds, run_at, tz, gate_command,
+	isolated_session, overlap_policy, model_class, max_consecutive_failures, consecutive_failures, status, status_reason, next_at,
+	created_by, created_at`
+
+func scanRoutine(row pgx.Row) (Routine, error) {
+	var r Routine
+	err := row.Scan(&r.ID, &r.BotID, &r.Name, &r.Instructions, &r.Cron, &r.EverySeconds, &r.RunAt, &r.TZ, &r.GateCommand,
+		&r.IsolatedSession, &r.OverlapPolicy, &r.ModelClass, &r.MaxConsecutiveFailures, &r.ConsecutiveFailures, &r.Status,
+		&r.StatusReason, &r.NextAt, &r.CreatedBy, &r.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return r, ErrNotFound
+	}
+	return r, err
+}
+
+// RoutineSpec is a new routine (POST /api/bots/{id}/routines), or with Patch a change to one.
+// Every is a Go duration (30m, 2h); At is RFC 3339.
+type RoutineSpec struct {
+	Name                   *string `json:"name"`
+	Instructions           *string `json:"instructions"`
+	Cron                   *string `json:"cron"`
+	Every                  *string `json:"every"`
+	At                     *string `json:"at"`
+	TZ                     *string `json:"tz"`
+	GateCommand            *string `json:"gateCommand"`
+	IsolatedSession        *bool   `json:"isolatedSession"`
+	OverlapPolicy          *string `json:"overlapPolicy"`
+	ModelClass             *string `json:"modelClass"`
+	MaxConsecutiveFailures *int    `json:"maxConsecutiveFailures"`
+	Status                 *string `json:"status"` // active or paused, for a change
+}
+
+// cadence is when a routine's slots are.
+type cadence struct {
+	cron   *schedule.Cron
+	loc    *time.Location
+	every  time.Duration
+	anchor time.Time
+	at     *time.Time
+}
+
+func cadenceOf(r Routine) (cadence, error) {
+	switch {
+	case r.Cron != "":
+		c, err := schedule.ParseCron(r.Cron)
+		if err != nil {
+			return cadence{}, bad("%v", err)
+		}
+		loc, err := time.LoadLocation(r.TZ)
+		if err != nil {
+			return cadence{}, bad("time zone %q: %v", r.TZ, err)
+		}
+		return cadence{cron: &c, loc: loc}, nil
+	case r.EverySeconds != nil:
+		return cadence{every: time.Duration(*r.EverySeconds) * time.Second, anchor: r.CreatedAt.Truncate(time.Second)}, nil
+	case r.RunAt != nil:
+		return cadence{at: r.RunAt}, nil
+	}
+	return cadence{}, bad("a routine needs a cadence: cron, every or at")
+}
+
+// next is the first slot strictly after after, and whether there is one.
+func (c cadence) next(after time.Time) (time.Time, bool) {
+	switch {
+	case c.cron != nil:
+		t, ok := c.cron.Next(after, c.loc)
+		return t.UTC(), ok
+	case c.every > 0:
+		if after.Before(c.anchor) {
+			return c.anchor, true
+		}
+		n := after.Sub(c.anchor)/c.every + 1
+		return c.anchor.Add(n * c.every).UTC(), true
+	case c.at != nil:
+		if c.at.After(after) {
+			return c.at.UTC(), true
+		}
+	}
+	return time.Time{}, false
+}
+
+// apply sets the fields spec gives on r and checks the result.
+func (spec RoutineSpec) apply(r *Routine, now time.Time) error {
+	var err error
+	if spec.Name != nil {
+		if r.Name, err = oneLine("name", *spec.Name, maxNameRunes, true); err != nil {
+			return err
+		}
+	}
+	if spec.Instructions != nil {
+		r.Instructions = strings.TrimSpace(*spec.Instructions)
+	}
+	if r.Name == "" {
+		return bad("name is required")
+	}
+	if r.Instructions == "" || len(r.Instructions) > maxInstructionsBytes || !utf8Valid(r.Instructions) {
+		return bad("instructions are required: UTF-8 text of at most %d bytes", maxInstructionsBytes)
+	}
+	cadences := 0
+	for _, v := range []*string{spec.Cron, spec.Every, spec.At} {
+		if v != nil && strings.TrimSpace(*v) != "" {
+			cadences++
+		}
+	}
+	if cadences > 1 {
+		return bad("give one cadence: cron, every or at")
+	}
+	if cadences == 1 {
+		r.Cron, r.EverySeconds, r.RunAt = "", nil, nil
+		switch {
+		case spec.Cron != nil && strings.TrimSpace(*spec.Cron) != "":
+			r.Cron = strings.TrimSpace(*spec.Cron)
+		case spec.Every != nil && strings.TrimSpace(*spec.Every) != "":
+			d, err := time.ParseDuration(strings.TrimSpace(*spec.Every))
+			if err != nil || d < minEvery || d%time.Second != 0 || d > 366*24*time.Hour {
+				return bad("every is a duration from 1m to 366 days in whole seconds (30m, 2h), not %q", *spec.Every)
+			}
+			secs := int(d / time.Second)
+			r.EverySeconds = &secs
+		default:
+			at, err := time.Parse(time.RFC3339, strings.TrimSpace(*spec.At))
+			if err != nil {
+				return bad("at is an RFC 3339 time (2026-12-21T09:00:00-05:00), not %q", *spec.At)
+			}
+			if !at.After(now) {
+				return bad("at %s has passed", at.UTC().Format(time.RFC3339))
+			}
+			at = at.UTC()
+			r.RunAt = &at
+		}
+	}
+	if spec.TZ != nil {
+		r.TZ = strings.TrimSpace(*spec.TZ)
+	}
+	if r.TZ == "" {
+		r.TZ = "UTC"
+	}
+	if _, err := time.LoadLocation(r.TZ); err != nil {
+		return bad("time zone %q: %v", r.TZ, err)
+	}
+	if spec.GateCommand != nil {
+		r.GateCommand = strings.TrimSpace(*spec.GateCommand)
+	}
+	if len(r.GateCommand) > maxGateBytes || !utf8Valid(r.GateCommand) {
+		return bad("gate command is longer than %d bytes", maxGateBytes)
+	}
+	if spec.IsolatedSession != nil {
+		r.IsolatedSession = *spec.IsolatedSession
+	}
+	if spec.OverlapPolicy != nil {
+		r.OverlapPolicy = strings.TrimSpace(*spec.OverlapPolicy)
+	}
+	switch r.OverlapPolicy {
+	case "":
+		r.OverlapPolicy = OverlapSkip
+	case OverlapSkip, OverlapQueue:
+	default:
+		return bad("overlap policy is skip or queue, not %q", r.OverlapPolicy)
+	}
+	if spec.ModelClass != nil {
+		r.ModelClass = strings.TrimSpace(*spec.ModelClass)
+	}
+	switch r.ModelClass {
+	case "":
+		r.ModelClass = "background"
+	case "background", "foreground":
+	default:
+		return bad("model class is background or foreground, not %q", r.ModelClass)
+	}
+	if spec.MaxConsecutiveFailures != nil {
+		r.MaxConsecutiveFailures = *spec.MaxConsecutiveFailures
+	}
+	if r.MaxConsecutiveFailures < 0 || r.MaxConsecutiveFailures > 100 {
+		return bad("max consecutive failures is 0 (never pause) to 100")
+	}
+	c, err := cadenceOf(*r)
+	if err != nil {
+		return err
+	}
+	if _, ok := c.next(now); !ok {
+		return bad("this cadence never fires again")
+	}
+	return nil
+}
+
+// activate sets r's next slot after now.
+func activate(r *Routine, now time.Time) {
+	c, err := cadenceOf(*r)
+	if err != nil {
+		r.NextAt = nil
+		return
+	}
+	if next, ok := c.next(now); ok {
+		r.NextAt = &next
+		return
+	}
+	r.NextAt = nil
+	r.Status, r.StatusReason = RoutineEnded, "no slots left"
+}
+
+func saveRoutine(ctx context.Context, tx pgx.Tx, r Routine, now time.Time) error {
+	_, err := tx.Exec(ctx, `UPDATE bot_routines SET name = $2, instructions = $3, cron = nullif($4, ''), every_seconds = $5, run_at = $6, tz = $7,
+			gate_command = $8, isolated_session = $9, overlap_policy = $10, model_class = $11, max_consecutive_failures = $12,
+			consecutive_failures = $13, status = $14, status_reason = $15, next_at = $16, updated_at = $17
+		WHERE id = $1`, r.ID, r.Name, r.Instructions, r.Cron, r.EverySeconds, r.RunAt, r.TZ, r.GateCommand, r.IsolatedSession,
+		r.OverlapPolicy, r.ModelClass, r.MaxConsecutiveFailures, r.ConsecutiveFailures, r.Status, r.StatusReason, r.NextAt, now)
+	return err
+}
+
+func lockRoutine(ctx context.Context, tx pgx.Tx, account int64, botID, id string) (Routine, error) {
+	id = strings.TrimSpace(id)
+	if !uuidRe.MatchString(id) {
+		return Routine{}, ErrNotFound
+	}
+	return scanRoutine(tx.QueryRow(ctx, `SELECT `+routineColumns+` FROM bot_routines WHERE id = $1::uuid AND bot_id = $2 AND account_id = $3 FOR UPDATE`,
+		id, botID, account))
+}
+
+// CreateRoutine adds a routine to the account's bot ref names. The owner's is active at once; an
+// agent's waits for the owner's approval (pending_approval), as it can run a gate command.
+func (s *Store) CreateRoutine(ctx context.Context, account int64, actor Actor, ref string, spec RoutineSpec) (Routine, error) {
+	now := s.now()
+	r := Routine{CreatedAt: now.Truncate(time.Second), CreatedBy: actor.Name, MaxConsecutiveFailures: 3}
+	if spec.Name == nil || spec.Instructions == nil {
+		return Routine{}, bad("a routine needs a name and instructions")
+	}
+	if spec.Cron == nil && spec.Every == nil && spec.At == nil {
+		return Routine{}, bad("a routine needs a cadence: cron (with tz), every or at")
+	}
+	if err := spec.apply(&r, now); err != nil {
+		return Routine{}, err
+	}
+	r.Status = RoutineActive
+	if spec.Status != nil && *spec.Status == RoutinePaused {
+		r.Status = RoutinePaused
+	}
+	if actor.TokenID != "" {
+		r.Status = RoutinePendingApproval
+	}
+	if r.Status == RoutineActive {
+		activate(&r, now)
+	}
+	var out Routine
+	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		b, err := loadBot(ctx, tx, account, ref, true)
+		if err != nil {
+			return err
+		}
+		var tokenRef any
+		if actor.TokenID != "" {
+			tokenRef = actor.TokenID
+		}
+		if err := tx.QueryRow(ctx, `INSERT INTO bot_routines (account_id, bot_id, name, instructions, cron, every_seconds, run_at, tz, gate_command,
+				isolated_session, overlap_policy, model_class, max_consecutive_failures, status, next_at, created_by, created_by_agent_token_id,
+				created_at, updated_at)
+			VALUES ($1, $2, $3, $4, nullif($5, ''), $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $18) RETURNING id::text`,
+			account, b.ID, r.Name, r.Instructions, r.Cron, r.EverySeconds, r.RunAt, r.TZ, r.GateCommand, r.IsolatedSession, r.OverlapPolicy,
+			r.ModelClass, r.MaxConsecutiveFailures, r.Status, r.NextAt, actor.Name, tokenRef, r.CreatedAt).Scan(&r.ID); err != nil {
+			return err
+		}
+		if err := s.useToken(ctx, tx, account, actor, ActionBotRoutineCreate, b.ID); err != nil {
+			return err
+		}
+		if err := publish(ctx, tx, account, b.ID); err != nil {
+			return err
+		}
+		out, err = lockRoutine(ctx, tx, account, b.ID, r.ID)
+		return err
+	})
+	return out, err
+}
+
+// UpdateRoutine changes the account's routine id of the bot ref names (the owner only). Its
+// failures in a row start over; an active one's next slot is counted again from now.
+func (s *Store) UpdateRoutine(ctx context.Context, account int64, actor Actor, ref, id string, spec RoutineSpec) (Routine, error) {
+	return s.changeRoutine(ctx, account, ref, id, func(r *Routine, now time.Time) error {
+		if err := spec.apply(r, now); err != nil {
+			return err
+		}
+		if spec.Status != nil {
+			switch *spec.Status {
+			case RoutineActive, RoutinePaused:
+				if r.Status == RoutinePendingApproval && *spec.Status == RoutineActive {
+					return conflict("approve the routine to make it active")
+				}
+				if r.Status != RoutinePendingApproval {
+					r.Status = *spec.Status
+				}
+			default:
+				return bad("status is active or paused, not %q", *spec.Status)
+			}
+		}
+		r.ConsecutiveFailures, r.StatusReason = 0, ""
+		r.NextAt = nil
+		if r.Status == RoutineActive || r.Status == RoutineEnded && spec.hasCadence() {
+			r.Status = RoutineActive
+			activate(r, now)
+		}
+		return nil
+	})
+}
+
+func (spec RoutineSpec) hasCadence() bool {
+	for _, v := range []*string{spec.Cron, spec.Every, spec.At} {
+		if v != nil && strings.TrimSpace(*v) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// ApproveRoutine lets a routine an agent made fire (the owner only).
+func (s *Store) ApproveRoutine(ctx context.Context, account int64, actor Actor, ref, id string) (Routine, error) {
+	var out Routine
+	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		b, err := loadBot(ctx, tx, account, ref, false)
+		if err != nil {
+			return err
+		}
+		r, err := lockRoutine(ctx, tx, account, b.ID, id)
+		if err != nil {
+			return err
+		}
+		if r.Status != RoutinePendingApproval {
+			return conflict("routine %s is %s, not waiting for approval", r.ID, r.Status)
+		}
+		now := s.now()
+		r.Status, r.StatusReason = RoutineActive, ""
+		activate(&r, now)
+		if err := saveRoutine(ctx, tx, r, now); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE bot_routines SET approved_by = $2, approved_at = $3 WHERE id = $1`, r.ID, actor.Name, now); err != nil {
+			return err
+		}
+		if err := publish(ctx, tx, account, b.ID); err != nil {
+			return err
+		}
+		out, err = lockRoutine(ctx, tx, account, b.ID, r.ID)
+		return err
+	})
+	return out, err
+}
+
+func (s *Store) changeRoutine(ctx context.Context, account int64, ref, id string, fn func(r *Routine, now time.Time) error) (Routine, error) {
+	var out Routine
+	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		b, err := loadBot(ctx, tx, account, ref, false)
+		if err != nil {
+			return err
+		}
+		r, err := lockRoutine(ctx, tx, account, b.ID, id)
+		if err != nil {
+			return err
+		}
+		now := s.now()
+		if err := fn(&r, now); err != nil {
+			return err
+		}
+		if err := saveRoutine(ctx, tx, r, now); err != nil {
+			return err
+		}
+		if err := publish(ctx, tx, account, b.ID); err != nil {
+			return err
+		}
+		out, err = lockRoutine(ctx, tx, account, b.ID, r.ID)
+		return err
+	})
+	return out, err
+}
+
+// DeleteRoutine removes the account's routine id of the bot ref names, with its firings.
+func (s *Store) DeleteRoutine(ctx context.Context, account int64, actor Actor, ref, id string) error {
+	return pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		b, err := loadBot(ctx, tx, account, ref, false)
+		if err != nil {
+			return err
+		}
+		r, err := lockRoutine(ctx, tx, account, b.ID, id)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM bot_routines WHERE id = $1`, r.ID); err != nil {
+			return err
+		}
+		return publish(ctx, tx, account, b.ID)
+	})
+}
+
+// fire records one firing of r (locked) for slot (nil: run by hand) and, unless it is skipped,
+// queues its turn on the bot's default thread. It returns the turn, or "" when skipped.
+func fire(ctx context.Context, tx pgx.Tx, account int64, r Routine, kind string, slot *time.Time, by string, now time.Time) (string, string, error) {
+	var botStatus, thread string
+	if err := tx.QueryRow(ctx, `SELECT b.status, coalesce((SELECT id::text FROM bot_threads WHERE bot_id = b.id AND is_default), '')
+		FROM bots b WHERE b.id = $1 AND b.deleted_at IS NULL`, r.BotID).Scan(&botStatus, &thread); err != nil {
+		return "", "", err
+	}
+	reason := ""
+	switch {
+	case botStatus != StatusActive:
+		reason = "the bot is " + botStatus
+	case r.OverlapPolicy == OverlapSkip:
+		var busy bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_turns WHERE routine_id = $1 AND status IN ('queued', 'starting', 'running'))`,
+			r.ID).Scan(&busy); err != nil {
+			return "", "", err
+		}
+		if busy {
+			reason = "an earlier turn of this routine is unfinished"
+		}
+	}
+	var turn string
+	if reason == "" {
+		if err := tx.QueryRow(ctx, `INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, model_class, routine_id, created_by, created_at)
+			VALUES ($1, $2, $3, 'routine', $4, $5, $6, $7) RETURNING id::text`, account, r.BotID, thread, r.ModelClass, r.ID, by, now).Scan(&turn); err != nil {
+			return "", "", err
+		}
+	}
+	status := "fired"
+	var turnRef any = turn
+	if turn == "" {
+		status, turnRef = "skipped", nil
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO bot_routine_firings (account_id, bot_id, routine_id, kind, slot, status, reason, turn_id, fired_by, at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`, account, r.BotID, r.ID, kind, slot, status, reason, turnRef, by, now); err != nil {
+		return "", "", err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE bot_routines SET last_fired_at = $2 WHERE id = $1`, r.ID, now); err != nil {
+		return "", "", err
+	}
+	return turn, reason, nil
+}
+
+// RunRoutine fires the account's routine id of the bot ref names now, by hand: a routine waiting
+// for approval never runs.
+func (s *Store) RunRoutine(ctx context.Context, account int64, actor Actor, ref, id string) (string, error) {
+	var turn string
+	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		b, err := loadBot(ctx, tx, account, ref, false)
+		if err != nil {
+			return err
+		}
+		r, err := lockRoutine(ctx, tx, account, b.ID, id)
+		if err != nil {
+			return err
+		}
+		if r.Status == RoutinePendingApproval {
+			return conflict("routine %s waits for the owner's approval", r.ID)
+		}
+		var reason string
+		if turn, reason, err = fire(ctx, tx, account, r, "manual", nil, actor.Name, s.now()); err != nil {
+			return err
+		}
+		if turn == "" {
+			return conflict("routine %s did not run: %s", r.ID, reason)
+		}
+		if err := s.useToken(ctx, tx, account, actor, ActionBotRoutineRun, b.ID); err != nil {
+			return err
+		}
+		return publish(ctx, tx, account, b.ID)
+	})
+	return turn, err
+}
+
+// FireDue fires every account's active routines whose next slot has come, once per slot (a slot
+// missed while the server was down fires once, as the newest), and moves each to its next slot;
+// a one-time routine ends. It returns how many slots it fired or skipped.
+func (s *Store) FireDue(ctx context.Context) (int, error) {
+	now := s.now()
+	n := 0
+	for {
+		done := 0
+		err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+			rows, err := tx.Query(ctx, `SELECT `+routineColumns+`, account_id FROM bot_routines
+				WHERE status = 'active' AND next_at <= $1 ORDER BY next_at LIMIT $2 FOR UPDATE SKIP LOCKED`, now, fireBatch)
+			if err != nil {
+				return err
+			}
+			type due struct {
+				r       Routine
+				account int64
+			}
+			var list []due
+			for rows.Next() {
+				var d due
+				err := rows.Scan(&d.r.ID, &d.r.BotID, &d.r.Name, &d.r.Instructions, &d.r.Cron, &d.r.EverySeconds, &d.r.RunAt, &d.r.TZ,
+					&d.r.GateCommand, &d.r.IsolatedSession, &d.r.OverlapPolicy, &d.r.ModelClass, &d.r.MaxConsecutiveFailures,
+					&d.r.ConsecutiveFailures, &d.r.Status, &d.r.StatusReason, &d.r.NextAt, &d.r.CreatedBy, &d.r.CreatedAt, &d.account)
+				if err != nil {
+					rows.Close()
+					return err
+				}
+				list = append(list, d)
+			}
+			if err := rows.Err(); err != nil {
+				return err
+			}
+			for _, d := range list {
+				r := d.r
+				c, err := cadenceOf(r)
+				if err != nil {
+					r.Status, r.StatusReason, r.NextAt = RoutinePaused, fmt.Sprintf("bad cadence: %v", err), nil
+					if err := saveRoutine(ctx, tx, r, now); err != nil {
+						return err
+					}
+					continue
+				}
+				// the newest slot that has come: earlier missed ones coalesce into it
+				slot := *r.NextAt
+				for i := 0; i < 10000; i++ {
+					nx, ok := c.next(slot)
+					if !ok || nx.After(now) {
+						break
+					}
+					slot = nx
+				}
+				var seen bool
+				if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_routine_firings WHERE routine_id = $1 AND kind = 'scheduled' AND slot = $2)`,
+					r.ID, slot).Scan(&seen); err != nil {
+					return err
+				}
+				if !seen {
+					if _, _, err := fire(ctx, tx, d.account, r, "scheduled", &slot, "scheduler", now); err != nil {
+						return err
+					}
+					n++
+				}
+				if nx, ok := c.next(slot); ok && c.at == nil {
+					r.NextAt = &nx
+				} else {
+					r.NextAt, r.Status, r.StatusReason = nil, RoutineEnded, "fired its one time"
+				}
+				if err := saveRoutine(ctx, tx, r, now); err != nil {
+					return err
+				}
+				if err := publish(ctx, tx, d.account, r.BotID); err != nil {
+					return err
+				}
+			}
+			done = len(list)
+			return nil
+		})
+		if err != nil {
+			return n, err
+		}
+		if done < fireBatch {
+			return n, nil
+		}
+	}
+}

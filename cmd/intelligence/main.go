@@ -109,6 +109,9 @@ func main() {
 	case "readme":
 		server, _, _ := workflow.HostConfig(os.Getenv) // only for links: the guide reads without a key
 		fmt.Print(web.CLIReadme(server))
+	case "bot", "bots":
+		// bots: read with this host's key, changed with an agent approval token, and a turn's moves
+		os.Exit(workflow.BotCLI(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, http.DefaultClient))
 	case "schedule", "schedules":
 		os.Exit(workflow.ScheduleCLI(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, http.DefaultClient))
 	case "hosts":
@@ -141,7 +144,7 @@ func main() {
 	case "version":
 		fmt.Println(version(os.Getenv))
 	default:
-		err = fmt.Errorf("unknown command %q: want server, host, probe, gateway, secret-broker, git-credential, ssh, runner, workflow, agent-token, sql, schema, describe, readme, hosts, sandbox, client, secret, broker, paseo, commit-check, vapid-keys or version", cmd)
+		err = fmt.Errorf("unknown command %q: want server, host, probe, gateway, secret-broker, git-credential, ssh, runner, workflow, agent-token, bot, sql, schema, describe, readme, hosts, sandbox, client, secret, broker, paseo, commit-check, vapid-keys or version", cmd)
 	}
 	if err != nil {
 		log.Fatal(err)

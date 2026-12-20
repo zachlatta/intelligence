@@ -58,6 +58,11 @@ One binary, with these commands:
   their descriptions, `intelligence describe <name>` one relation's columns, and `intelligence
   readme` prints the SQL guide (the MCP readme, with these commands for its tools). Not inside a V2
   run's container: its agent socket serves only the run's own moves.
+- `intelligence bot ls|show|create|message|file|routine|reply|quiet|notify|done|fail`: bots
+  (Bots, below). `ls` and `show <slug|id>` read through `/api/sql` with the host's key; `create`,
+  `message`, `file put|rm` and `routine create|run` act with an agent approval token; `reply`,
+  `quiet`, `notify`, `file ls|read|write|rm|search`, `done` and `fail` take `--turn <id>` and act,
+  with the host's key, only for the bot turn this host runs.
 - `intelligence hosts intermittent <host> on|off`: marks one of the account's hosts as one that
   comes and goes, or not (Hosts that come and go, below). `intelligence hosts archive <host>` and
   `unarchive <host>` put an old host away and bring it back (Archived hosts, below). It reaches the server with the host's
@@ -215,6 +220,13 @@ The hierarchy is hosts > workspaces > agents:
   token), `agent_approval_token_uses` (every use on a run, allowed or refused and why) and the view
   `agent_approval_token_status` (the same without hashes, with `effective_status` and `active`);
   `workflow_run_events.agent_token_id` names the token an event came from: Agent approval tokens, below.
+- `bots` (each bot: slug, name, role, primary, template, status, foreground and background
+  models, runtime `paseo` or `container`, host, repository, `pdw_capabilities`, notify policy,
+  quiet hours, who made it), `bot_files` (each bot's own files, siloed per bot, with SHA-256 and
+  provenance `origin_class`) and `bot_file_revisions` (append-only history of every write and
+  delete), `bot_threads`, `bot_messages`, `bot_turns` (serialized execution turns),
+  `bot_routines` and `bot_routine_firings`, with the views `bot_status` and `bot_routine_status`;
+  `agent_approval_token_uses.bot_id` names the bot an agent token touched: Bots, below.
 - `gmail_connections` (the account's Gmail mailbox: its address, the account holder's own
   addresses, how far it is read, and its Google token, sealed with `CONNECTIONS_KEY`, so reading it
   gives nothing) and `emails` (every email it received, and what it did and why): Email triggers,
@@ -4364,6 +4376,89 @@ host keys as a bearer token):
   `mem_peak_pct = 90`, `load_per_cpu = 1.0`, `reserved_memory_bytes = 4 GiB`, `reserved_cpus = 2`)
   to keep headroom free for computer use, leaving all other hosts unchanged.
 
+### Bots
+
+Bots are persistent, specialized AI teammates the account owns (`internal/bot`). This is phase 1
+of 4: the data model, storage, API and CLI. The execution engine (phase 2), live streams and the
+bot pages (phase 3) come later, so nothing yet runs a queued turn on its own.
+
+**A bot** has a `slug` (`^[a-z0-9][a-z0-9-]{0,47}$`, unique among the account's live bots), a name
+and role, at most one `is_primary` bot per account (its chief of staff), explicit foreground
+(`provider`, `model`, `thinking`) and background (`bg_provider`, `bg_model`, `bg_thinking`) models,
+a `runtime` (`paseo` now, `container` for V2), an optional `host`, `repo` (a checkout's absolute
+path) and `repo_url`, `pdw_capabilities` (default `["pdw_read","skills_read"]`, so shared PDW data
+and skills stay read-only), a `notify_policy` (`all`, `important` (default: normal and urgent),
+`urgent_only` or `none`) and `quiet_hours` (`{"start":"22:00","end":"07:00","tz":"<zone>"}`, which
+hold back all but urgent notices). Deleting a bot archives it: its unfinished turns are canceled,
+its routines end, and its files and history stay readable.
+
+**Files.** Each bot has its own files in Postgres, and no other bot's: `SOUL.md`, `AGENTS.md`,
+`USER.md`, `MEMORY.md`, `memory/YYYY-MM-DD.md`, a `SKILL.md` for each of its own skills (one directory per skill under its
+skills directory, layered over the read-only shared ones), `pages/<slug>.md` and `state/*.json`. A path is relative, at most 512
+bytes and 8 segments, with no `.` or `..` segment, leading `/`, backslash, NUL or other control
+character; content is UTF-8 of at most 256 KiB (413 past it). Every write is atomic with its
+`bot_file_revisions` row; `expectSha256` (or `new`) refuses a write over someone else's change
+(409). Full-text search (`to_tsvector('english', path || ' ' || content)`, GIN-indexed) is always
+filtered to one bot. `origin_class` says where content came from: `owner` (a browser), `bot` (a
+chat turn), `routine` (a routine turn), `external_untrusted` (another agent, through an agent
+approval token) or `system` (a template). Creating a bot seeds `SOUL.md`, `AGENTS.md` and
+`MEMORY.md` from its template (`blank`, `chief-of-staff` or `monitor`); `files` in the request
+replace any of them.
+
+**Threads, messages and turns.** Every bot has a default thread, made with it. A posted message
+queues a `bot_turns` row (`queued`), unless its thread already has a message turn waiting to
+start, which reads every new message. A turn goes `queued`, `starting` (a host took it),
+`running`, then `succeeded`, `failed` or `canceled`; a bot runs one turn at a time (a unique
+index). Every change sends `NOTIFY` on the bot's topics (`fleet.BotTopic`, `bot:<id>`, and
+`fleet.BotsTopic`, `bots:<account>`), so a stream or the engine wakes once it commits.
+
+**Routines** run instructions on a cadence: `cron` in an IANA `tz` (the parser workflow schedules
+use), `every` (at least 1m) or once `at`, with an optional `gateCommand` the turn runs first,
+`isolatedSession`, `overlapPolicy` `skip` (default) or `queue`, the model class (`background` by
+default) and `maxConsecutiveFailures` (default 3; the routine pauses itself after that many failed
+turns in a row; 0 never). `bot_routine_firings` keeps one row per scheduled slot (unique), fired or
+skipped and why, and each manual run. `bot.Store.FireDue` fires due slots; the phase 2 engine
+calls it. A routine an agent makes waits for the owner's approval (`pending_approval`), since its
+gate command runs on a host.
+
+**Who may change what.**
+
+- The owner's browser session: every route below.
+- An agent with an agent approval token (`Authorization: Bearer iapt_...`; Agent approval tokens,
+  above): with `create`, `POST /api/bots`, `PUT` and `DELETE /api/bots/{id}/files` and `POST
+  /api/bots/{id}/routines`; with `launch` or `input`, `POST /api/bots/{id}/messages`, `.../threads`,
+  `.../routines/{rid}/run` and `.../turns/{tid}/cancel`. Only the action is checked, not the token's
+  run scope. A token cannot make a primary bot or give PDW capabilities beyond the read-only
+  default (403), and what it writes is `external_untrusted`. Every use, allowed or refused, is in
+  `agent_approval_token_uses` (`bot_id`, action `bot_create`, `bot_file_put`, `bot_file_delete`,
+  `bot_routine_create`, `bot_message`, `bot_thread`, `bot_routine_run` or `bot_turn_cancel`);
+  `bots.created_by_agent_token_id` and `bot_routines.created_by_agent_token_id` name the token.
+- A turn's host, with its key, for the turn it runs (`starting` or `running`) and only that turn's
+  bot: the server finds the bot from the turn and never takes one from the caller. Another host's
+  or account's turn is 404, a finished one 409.
+
+A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
+
+| Route | Who | Does |
+| --- | --- | --- |
+| `POST /api/bots` | owner, token `create` | 201 the bot (`slug`, `name`, `role`, `primary`, `template`, `provider`, `model`, `thinking`, `bgProvider`, `bgModel`, `bgThinking`, `runtime`, `host`, `repo`, `repoUrl`, `pdwCapabilities`, `notifyPolicy`, `quietHours`, `files`) |
+| `PUT /api/bots/{id}`, `DELETE /api/bots/{id}` | owner | change any field (and `status` `active` or `paused`); archive |
+| `POST /api/bots/{id}/threads` `{"title"}` | owner, token `launch`/`input` | 201 the thread |
+| `POST /api/bots/{id}/messages` `{"text", "threadId"?}` | owner, token `launch`/`input` | 201 the message with its `turnId` |
+| `PUT /api/bots/{id}/files` `{"path", "content", "expectSha256"?}`, `DELETE` `{"path"}` | owner, token `create` | write (with a revision), delete |
+| `POST /api/bots/{id}/routines` | owner, token `create` | 201 the routine (`name`, `instructions`, `cron`+`tz` or `every` or `at`, `gateCommand`, `isolatedSession`, `overlapPolicy`, `modelClass`, `maxConsecutiveFailures`) |
+| `PUT`, `DELETE /api/bots/{id}/routines/{rid}`, `POST .../approve` | owner | change, remove, approve an agent's |
+| `POST /api/bots/{id}/routines/{rid}/run` | owner, token `launch`/`input` | 201 `{"turnId"}` |
+| `POST /api/bots/{id}/turns/{tid}/cancel` | owner, token `launch`/`input` | cancel an unfinished turn |
+| `POST /api/bot-turns/{id}/reply` `{"text"}` | the turn's host | post the bot's reply to the turn's thread (`replied`, outcome `replied`) |
+| `POST /api/bot-turns/{id}/quiet` `{"summary"?}` | the turn's host | outcome `no_change`, nothing posted |
+| `POST /api/bot-turns/{id}/notify` `{"title", "body", "urgency"}` | the turn's host | a `bot_alert` `notification_events` row (conversation `bot-<id>`, link `/bots/<slug>`) and a Web Push, unless the notify policy or quiet hours hold it back (`{"notified": false, "reason"}`); at most 5 a turn (429) |
+| `GET /api/bot-turns/{id}/files` (`?path=`, `?q=`, `?prefix=`), `POST` `{"op": "list"\|"read"\|"search"\|"write"\|"delete", ...}` | the turn's host | its own bot's files |
+| `POST /api/bot-turns/{id}/done` `{"summary"?}`, `.../fail` `{"error"}` | the turn's host | end the turn; a routine's failures count toward its pause |
+
+For example, each live bot and its queue: `SELECT slug, status, queued_turns, active_turn_status,
+active_routines, pending_routines FROM bot_status WHERE deleted_at IS NULL ORDER BY slug`.
+
 ### Activity estimates
 
 The workflow status command records the activity timestamp. Activity lines contain no clock
@@ -5137,6 +5232,7 @@ browser that is not signed in to `/login`, and an API route answers 401. Only `/
 the account and enrollment routes, the host binaries and the streams (with a host key) are open.
 
 - `GET /`: redirects to `/workflows`.
+- `/api/bots/...` and `/api/bot-turns/...`: bots and their turns (Bots, above).
 - `POST /api/devbox/proposals` `{"repos"?}`: quotes a burst devbox now, by hand. It makes the
   detector's checks (a quote within the per-box spend cap, monthly budget headroom, the active-box
   limit, no other pending proposal) but needs no queue pressure, with no Web Push. 200 `{"proposalId", "provider", "cpus", "ramGiB",

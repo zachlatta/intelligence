@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/zachlatta/intelligence/internal/accounts"
+	"github.com/zachlatta/intelligence/internal/bot"
 	"github.com/zachlatta/intelligence/internal/db"
 	"github.com/zachlatta/intelligence/internal/devbox"
 	"github.com/zachlatta/intelligence/internal/email"
@@ -167,6 +168,7 @@ type app struct {
 	sseTerminalGrace time.Duration  // override for tests; default defaultSSETerminalGrace
 	queueKicks       chan struct{}  // pending background queue pass (kickQueue); nil: passes run inline
 	embedSignKey     []byte         // 32-byte HMAC-SHA256 key for presigned /embed/* tokens
+	bots             *bot.Store     // bots: their definitions, files, threads, turns and routines
 }
 
 //go:embed index.html
@@ -262,6 +264,10 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 			Now:    cfg.Now,
 		}
 		a.wf.Push = a.push
+	}
+	a.bots = &bot.Store{DB: cfg.DB, Now: cfg.Now}
+	if a.push != nil {
+		a.bots.Push = a.push
 	}
 	a.wf.Notify = cfg.HostAlerts
 	a.wf.NotifyAccount = cfg.PDWAccount
@@ -542,6 +548,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	a.secretBrokerRoutes(mux)
 	a.sshAccessRoutes(mux)
 	a.agentTokenRoutes(mux)
+	a.botRoutes(mux)
 	mux.HandleFunc("POST /api/broker/logins", a.hostWrite(a.enrollBrokerLogin))
 	mux.HandleFunc("POST /api/broker/leases/sync", a.syncBrokerLeases)
 	mux.HandleFunc("POST /api/broker/leases", a.write(a.issueBrokerLeases))

@@ -51,6 +51,11 @@ narrow the query. When truncated, continue with a stable key cursor, not an unbo
 | Resources, usage, diffs | `host_current`, `host_minutes`, `host_days`, `host_filesystems`, `agent_days`, `usage_current`, `workspace_diff_files` |
 | Released features (What's New) and which this account has not seen | `whats_new`, `whats_new_unseen` |
 | Broken or soon-ending logins, agents a dead login stopped, and how each was recovered | `login_alerts`, `login_incidents`, `agent_interruptions` (status, outcome, run_id) |
+| Bots: identity, models, runtime, policy, counts and active turn | `bot_status` (`deleted_at IS NULL` for live bots), `bots` |
+| A bot's own files and their history (siloed per bot) | `bot_files` (filter `bot_id`; full-text: `to_tsvector('english', path \|\| ' ' \|\| content) @@ websearch_to_tsquery('english', ...)`), `bot_file_revisions` |
+| Bot threads, messages and turns | `bot_threads`, `bot_messages` (order by id), `bot_turns` (status, outcome, host) |
+| Bot routines, their firings, and which wait for approval | `bot_routine_status` (`status = 'pending_approval'`), `bot_routines`, `bot_routine_firings` |
+| What agents did to bots with agent approval tokens | `agent_approval_token_uses` (`bot_id`, actions `bot_*`) |
 
 Host and agent IDs form a composite key: join on both, never agent ID alone. Run `step`
 is a zero-based index into the saved `workflow_versions.definition` JSON's `steps` array.

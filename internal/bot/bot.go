@@ -1,0 +1,771 @@
+// Package bot is Bots: persistent, specialized AI teammates an account owns (README, Bots).
+//
+// Each bot has its identity, role, explicit foreground and background models, runtime, optional
+// repository, PDW capabilities and notification policy (bots); its own files, kept in Postgres
+// and siloed per bot, with an append-only revision history (bot_files, bot_file_revisions); chat
+// threads and messages (bot_threads, bot_messages); serialized execution turns (bot_turns); and
+// routines that fire on a cadence (bot_routines, bot_routine_firings).
+//
+// Everything here writes as the server's owner role, always filtered by account; reads for pages
+// and clients are SQL. Every change announces the bot's topics (fleet.BotTopic, fleet.BotsTopic)
+// in its own transaction, so a live stream or the execution engine wakes after it commits.
+package bot
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/zachlatta/intelligence/internal/fleet"
+	"github.com/zachlatta/intelligence/internal/webpush"
+)
+
+// Runtimes, statuses, templates, origin classes and notify policies, as the schema checks them.
+const (
+	RuntimePaseo     = "paseo"
+	RuntimeContainer = "container"
+
+	StatusActive   = "active"
+	StatusPaused   = "paused"
+	StatusArchived = "archived"
+
+	TemplateBlank        = "blank"
+	TemplateChiefOfStaff = "chief-of-staff"
+	TemplateMonitor      = "monitor"
+
+	OriginOwner             = "owner"
+	OriginBot               = "bot"
+	OriginRoutine           = "routine"
+	OriginExternalUntrusted = "external_untrusted"
+	OriginSystem            = "system"
+
+	NotifyAll        = "all"
+	NotifyImportant  = "important"
+	NotifyUrgentOnly = "urgent_only"
+	NotifyNone       = "none"
+)
+
+// Templates are the starter presets a bot can be made from.
+var Templates = []string{TemplateBlank, TemplateChiefOfStaff, TemplateMonitor}
+
+// DefaultPDWCapabilities keep shared PDW data and skills read-only.
+var DefaultPDWCapabilities = []string{"pdw_read", "skills_read"}
+
+const (
+	maxNameRunes      = 200
+	maxRoleRunes      = 2000
+	maxTitleRunes     = 200
+	maxCapabilities   = 32
+	maxMessageBytes   = 256 << 10
+	maxInitialFiles   = 32
+	maxModelFieldLen  = 200
+	maxRepoLen        = 1000
+	maxHostLen        = 200
+	notifyLimitPerRun = 5
+)
+
+var (
+	slugRe       = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,47}$`)
+	uuidRe       = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	providerRe   = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
+	capabilityRe = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
+	clockRe      = regexp.MustCompile(`^([01][0-9]|2[0-3]):[0-5][0-9]$`)
+)
+
+// Error is a refusal with the HTTP status it answers.
+type Error struct {
+	Status int
+	Msg    string
+}
+
+func (e *Error) Error() string { return e.Msg }
+
+// ErrNotFound: no such bot, thread, file, routine or turn in the account (or, for a host, none
+// it may act for). Another account's is never told apart from none.
+var ErrNotFound = &Error{Status: 404, Msg: "not found"}
+
+// ErrTokenInvalid: the agent approval token is unknown, revoked, expired or never claimed.
+var ErrTokenInvalid = &Error{Status: 401, Msg: "bad, expired or revoked agent approval token"}
+
+func bad(format string, a ...any) error { return &Error{Status: 400, Msg: fmt.Sprintf(format, a...)} }
+func forbidden(format string, a ...any) error {
+	return &Error{Status: 403, Msg: fmt.Sprintf(format, a...)}
+}
+func conflict(format string, a ...any) error {
+	return &Error{Status: 409, Msg: fmt.Sprintf(format, a...)}
+}
+
+// Status is the HTTP status err answers: its own for an *Error, else 500.
+func Status(err error) int {
+	var e *Error
+	if errors.As(err, &e) {
+		return e.Status
+	}
+	return 500
+}
+
+// Pusher sends a Web Push notification to every device of an account (webpush.Store).
+type Pusher interface {
+	SendAccount(ctx context.Context, accountID int64, msg webpush.Message) (sent, expired int, err error)
+}
+
+// Store writes as the owner role, so every method filters by the account it is given.
+type Store struct {
+	DB   *pgxpool.Pool
+	Now  func() time.Time
+	Push Pusher // nil: notices are recorded but not pushed
+}
+
+func (s *Store) now() time.Time {
+	if s.Now != nil {
+		return s.Now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+// Actor is who makes a change: the account in a browser, an agent through an agent approval
+// token, a turn on its host, or the server itself.
+type Actor struct {
+	Name    string // account:<username>, agent-token:<id>, turn:<id>, scheduler
+	Origin  string // the provenance its content gets (origin_class)
+	TokenID string // the agent approval token, for an agent
+	AgentID string // the agent's PASEO_AGENT_ID, when it sent one
+	TurnID  string // the turn, for a bot's own writes
+}
+
+// Owner's content is the account's own words (origin owner).
+func Owner(username string) Actor { return Actor{Name: "account:" + username, Origin: OriginOwner} }
+
+// Token is an agent acting through an agent approval token on the owner's behalf: what it writes
+// is never the owner's own words, so it is external_untrusted.
+func Token(tokenID, agentID string) Actor {
+	return Actor{Name: "agent-token:" + tokenID, Origin: OriginExternalUntrusted, TokenID: tokenID, AgentID: agentID}
+}
+
+// Bot is a live bots row with its default thread; DefaultThreadID is where messages without a thread go.
+type Bot struct {
+	ID                    string          `json:"id"`
+	Account               int64           `json:"-"`
+	Slug                  string          `json:"slug"`
+	Name                  string          `json:"name"`
+	Role                  string          `json:"role"`
+	Primary               bool            `json:"primary"`
+	Template              string          `json:"template"`
+	Status                string          `json:"status"`
+	Provider              string          `json:"provider"`
+	Model                 string          `json:"model"`
+	Thinking              string          `json:"thinking"`
+	BGProvider            string          `json:"bgProvider"`
+	BGModel               string          `json:"bgModel"`
+	BGThinking            string          `json:"bgThinking"`
+	Runtime               string          `json:"runtime"`
+	Host                  string          `json:"host"`
+	Repo                  string          `json:"repo"`
+	RepoURL               string          `json:"repoUrl"`
+	PDWCapabilities       []string        `json:"pdwCapabilities"`
+	NotifyPolicy          string          `json:"notifyPolicy"`
+	QuietHours            json.RawMessage `json:"quietHours"`
+	CreatedBy             string          `json:"createdBy"`
+	CreatedByAgentTokenID *string         `json:"createdByAgentTokenId,omitempty"`
+	CreatedAt             time.Time       `json:"createdAt"`
+	UpdatedAt             time.Time       `json:"updatedAt"`
+	DefaultThreadID       string          `json:"defaultThreadId"`
+}
+
+const botColumns = `b.id::text, b.account_id, b.slug, b.name, b.role, b.is_primary, b.template, b.status, b.provider, b.model,
+	b.thinking, b.bg_provider, b.bg_model, b.bg_thinking, b.runtime, b.host, b.repo, b.repo_url, b.pdw_capabilities,
+	b.notify_policy, b.quiet_hours, b.created_by, b.created_by_agent_token_id::text, b.created_at, b.updated_at,
+	coalesce((SELECT th.id::text FROM bot_threads th WHERE th.bot_id = b.id AND th.is_default), '')`
+
+func scanBot(row pgx.Row) (Bot, error) {
+	var b Bot
+	var caps, quiet []byte
+	err := row.Scan(&b.ID, &b.Account, &b.Slug, &b.Name, &b.Role, &b.Primary, &b.Template, &b.Status, &b.Provider, &b.Model,
+		&b.Thinking, &b.BGProvider, &b.BGModel, &b.BGThinking, &b.Runtime, &b.Host, &b.Repo, &b.RepoURL, &caps,
+		&b.NotifyPolicy, &quiet, &b.CreatedBy, &b.CreatedByAgentTokenID, &b.CreatedAt, &b.UpdatedAt, &b.DefaultThreadID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return b, ErrNotFound
+	}
+	if err != nil {
+		return b, err
+	}
+	if err := json.Unmarshal(caps, &b.PDWCapabilities); err != nil {
+		return b, err
+	}
+	b.QuietHours = quiet
+	return b, nil
+}
+
+type querier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// loadBot is the account's live bot ref names: its id or its slug. lock takes its row lock.
+func loadBot(ctx context.Context, q querier, account int64, ref string, lock bool) (Bot, error) {
+	ref = strings.TrimSpace(ref)
+	var cond string
+	switch {
+	case uuidRe.MatchString(ref):
+		cond = "b.id = $2::uuid"
+		ref = strings.ToLower(ref)
+	case slugRe.MatchString(ref):
+		cond = "b.slug = $2"
+	default:
+		return Bot{}, ErrNotFound
+	}
+	sql := `SELECT ` + botColumns + ` FROM bots b WHERE b.account_id = $1 AND b.deleted_at IS NULL AND ` + cond
+	if lock {
+		sql += ` FOR UPDATE OF b`
+	}
+	return scanBot(q.QueryRow(ctx, sql, account, ref))
+}
+
+// Get is the account's live bot ref names (its id or slug), or ErrNotFound.
+func (s *Store) Get(ctx context.Context, account int64, ref string) (Bot, error) {
+	return loadBot(ctx, s.DB, account, ref, false)
+}
+
+// publish announces bot's change on its topics, in tx: the wake comes after the change commits.
+func publish(ctx context.Context, tx pgx.Tx, account int64, botID string) error {
+	if _, err := tx.Exec(ctx, fleet.NotifySQL, fleet.BotTopic(botID)); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, fleet.NotifySQL, fleet.BotsTopic(account))
+	return err
+}
+
+// PublishEvent announces that bot botID of account changed, so its live streams and the
+// execution engine wake at once (fleet.BotTopic, fleet.BotsTopic). Run it in the transaction
+// that makes the change.
+func PublishEvent(ctx context.Context, tx pgx.Tx, account int64, botID string) error {
+	return publish(ctx, tx, account, botID)
+}
+
+// Spec is a new bot (POST /api/bots).
+type Spec struct {
+	Slug            string            `json:"slug"`
+	Name            string            `json:"name"`
+	Role            string            `json:"role"`
+	Primary         bool              `json:"primary"`
+	Template        string            `json:"template"`
+	Provider        string            `json:"provider"`
+	Model           string            `json:"model"`
+	Thinking        string            `json:"thinking"`
+	BGProvider      string            `json:"bgProvider"`
+	BGModel         string            `json:"bgModel"`
+	BGThinking      string            `json:"bgThinking"`
+	Runtime         string            `json:"runtime"`
+	Host            string            `json:"host"`
+	Repo            string            `json:"repo"`
+	RepoURL         string            `json:"repoUrl"`
+	PDWCapabilities []string          `json:"pdwCapabilities"`
+	NotifyPolicy    string            `json:"notifyPolicy"`
+	QuietHours      *QuietHours       `json:"quietHours"`
+	Files           map[string]string `json:"files"` // initial files by path; they replace a template's
+}
+
+// Patch changes a bot (PUT /api/bots/{id}): each field given replaces the bot's.
+type Patch struct {
+	Name            *string     `json:"name"`
+	Role            *string     `json:"role"`
+	Primary         *bool       `json:"primary"`
+	Status          *string     `json:"status"`
+	Provider        *string     `json:"provider"`
+	Model           *string     `json:"model"`
+	Thinking        *string     `json:"thinking"`
+	BGProvider      *string     `json:"bgProvider"`
+	BGModel         *string     `json:"bgModel"`
+	BGThinking      *string     `json:"bgThinking"`
+	Runtime         *string     `json:"runtime"`
+	Host            *string     `json:"host"`
+	Repo            *string     `json:"repo"`
+	RepoURL         *string     `json:"repoUrl"`
+	PDWCapabilities *[]string   `json:"pdwCapabilities"`
+	NotifyPolicy    *string     `json:"notifyPolicy"`
+	QuietHours      *QuietHours `json:"quietHours"`
+}
+
+// QuietHours hold back normal notices between Start and End (HH:MM, wrapping midnight when End
+// is earlier) in TZ. The zero value is none.
+type QuietHours struct {
+	Start string `json:"start,omitempty"`
+	End   string `json:"end,omitempty"`
+	TZ    string `json:"tz,omitempty"`
+}
+
+func (q QuietHours) check() error {
+	if q == (QuietHours{}) {
+		return nil
+	}
+	if !clockRe.MatchString(q.Start) || !clockRe.MatchString(q.End) || q.Start == q.End {
+		return bad("quiet hours need start and end as different HH:MM times (22:00 to 07:00)")
+	}
+	if q.TZ != "" {
+		if _, err := time.LoadLocation(q.TZ); err != nil {
+			return bad("quiet hours time zone %q: %v", q.TZ, err)
+		}
+	}
+	return nil
+}
+
+// quiet compares minutes of the day in q's zone, so a window that wraps midnight works.
+func (q QuietHours) quiet(t time.Time) bool {
+	if q == (QuietHours{}) {
+		return false
+	}
+	loc := time.UTC
+	if q.TZ != "" {
+		if l, err := time.LoadLocation(q.TZ); err == nil {
+			loc = l
+		}
+	}
+	h, m, _ := t.In(loc).Clock()
+	now, start, end := h*60+m, minutes(q.Start), minutes(q.End)
+	if start < end {
+		return now >= start && now < end
+	}
+	return now >= start || now < end
+}
+
+// minutes is the minute of the day an HH:MM clockRe accepted names.
+func minutes(hhmm string) int {
+	h, m := int(hhmm[0]-'0')*10+int(hhmm[1]-'0'), int(hhmm[3]-'0')*10+int(hhmm[4]-'0')
+	return h*60 + m
+}
+
+func oneLine(what, v string, maxRunes int, required bool) (string, error) {
+	v = strings.TrimSpace(v)
+	if required && v == "" {
+		return "", bad("%s is required", what)
+	}
+	if utf8.RuneCountInString(v) > maxRunes {
+		return "", bad("%s is longer than %d characters", what, maxRunes)
+	}
+	if strings.ContainsAny(v, "\x00\r\n") {
+		return "", bad("%s must be one line", what)
+	}
+	return v, nil
+}
+
+func checkModel(what, provider, model, thinking string) error {
+	if !providerRe.MatchString(provider) {
+		return bad("%sprovider is required: a provider name such as claude or codex, not %q", what, provider)
+	}
+	if model == "" || len(model) > maxModelFieldLen || strings.ContainsAny(model, " \t\r\n\x00") {
+		return bad("%smodel is required: the model id, one word", what)
+	}
+	if len(thinking) > maxModelFieldLen || strings.ContainsAny(thinking, " \t\r\n\x00") {
+		return bad("%sthinking must be one word", what)
+	}
+	return nil
+}
+
+func checkCapabilities(caps []string) ([]string, error) {
+	if caps == nil {
+		return slices.Clone(DefaultPDWCapabilities), nil
+	}
+	if len(caps) > maxCapabilities {
+		return nil, bad("at most %d PDW capabilities", maxCapabilities)
+	}
+	out := []string{}
+	for _, c := range caps {
+		c = strings.TrimSpace(c)
+		if !capabilityRe.MatchString(c) {
+			return nil, bad("PDW capability %q: lower-case letters, digits and _", c)
+		}
+		if !slices.Contains(out, c) {
+			out = append(out, c)
+		}
+	}
+	return out, nil
+}
+
+// normalize checks b's fields in place, as Create and Update store them.
+func normalize(b *Bot, quiet QuietHours) error {
+	var err error
+	if b.Name, err = oneLine("name", b.Name, maxNameRunes, true); err != nil {
+		return err
+	}
+	b.Role = strings.TrimSpace(b.Role)
+	if utf8.RuneCountInString(b.Role) > maxRoleRunes || strings.ContainsRune(b.Role, 0) {
+		return bad("role is longer than %d characters", maxRoleRunes)
+	}
+	for _, f := range []*string{&b.Provider, &b.Model, &b.Thinking, &b.BGProvider, &b.BGModel, &b.BGThinking, &b.Host, &b.Repo, &b.RepoURL} {
+		*f = strings.TrimSpace(*f)
+	}
+	if err := checkModel("", b.Provider, b.Model, b.Thinking); err != nil {
+		return err
+	}
+	if err := checkModel("background ", b.BGProvider, b.BGModel, b.BGThinking); err != nil {
+		return err
+	}
+	switch b.Runtime {
+	case RuntimePaseo, RuntimeContainer:
+	default:
+		return bad("runtime is paseo or container, not %q", b.Runtime)
+	}
+	switch b.Status {
+	case StatusActive, StatusPaused:
+	default:
+		return bad("status is active or paused, not %q", b.Status)
+	}
+	switch b.NotifyPolicy {
+	case NotifyAll, NotifyImportant, NotifyUrgentOnly, NotifyNone:
+	default:
+		return bad("notify policy is all, important, urgent_only or none, not %q", b.NotifyPolicy)
+	}
+	if _, err := oneLine("host", b.Host, maxHostLen, false); err != nil {
+		return err
+	}
+	if _, err := oneLine("repo", b.Repo, maxRepoLen, false); err != nil {
+		return err
+	}
+	if b.Repo != "" && !strings.HasPrefix(b.Repo, "/") {
+		return bad("repo is the absolute path of a checkout (/srv/app); name a remote with repoUrl")
+	}
+	if _, err := oneLine("repoUrl", b.RepoURL, maxRepoLen, false); err != nil {
+		return err
+	}
+	if b.PDWCapabilities, err = checkCapabilities(b.PDWCapabilities); err != nil {
+		return err
+	}
+	if err := quiet.check(); err != nil {
+		return err
+	}
+	b.QuietHours, _ = json.Marshal(quiet)
+	return nil
+}
+
+func isUnique(err error, constraint string) bool {
+	var pg *pgconn.PgError
+	return errors.As(err, &pg) && pg.Code == "23505" && (constraint == "" || pg.ConstraintName == constraint)
+}
+
+// Create makes a bot, its default thread and its starter files (the template's, replaced by any
+// spec.Files gives), each file with its first revision. An agent's token must carry create; it
+// cannot make a primary bot or widen the PDW capabilities past the read-only default.
+func (s *Store) Create(ctx context.Context, account int64, actor Actor, spec Spec) (Bot, error) {
+	slug := strings.TrimSpace(spec.Slug)
+	if !slugRe.MatchString(slug) {
+		return Bot{}, bad("slug %q: 1 to 48 lower-case letters, digits and -, starting with a letter or digit", slug)
+	}
+	tmpl := strings.TrimSpace(spec.Template)
+	if tmpl == "" {
+		tmpl = TemplateBlank
+	}
+	if !slices.Contains(Templates, tmpl) {
+		return Bot{}, bad("template is %s, not %q", strings.Join(Templates, ", "), tmpl)
+	}
+	b := Bot{Account: account, Slug: slug, Name: spec.Name, Role: spec.Role, Primary: spec.Primary, Template: tmpl, Status: StatusActive,
+		Provider: spec.Provider, Model: spec.Model, Thinking: spec.Thinking, BGProvider: spec.BGProvider, BGModel: spec.BGModel,
+		BGThinking: spec.BGThinking, Runtime: strings.TrimSpace(spec.Runtime), Host: spec.Host, Repo: spec.Repo, RepoURL: spec.RepoURL,
+		PDWCapabilities: spec.PDWCapabilities, NotifyPolicy: strings.TrimSpace(spec.NotifyPolicy)}
+	if b.Runtime == "" {
+		b.Runtime = RuntimePaseo
+	}
+	if b.NotifyPolicy == "" {
+		b.NotifyPolicy = NotifyImportant
+	}
+	var quiet QuietHours
+	if spec.QuietHours != nil {
+		quiet = *spec.QuietHours
+	}
+	if err := normalize(&b, quiet); err != nil {
+		return Bot{}, err
+	}
+	if len(spec.Files) > maxInitialFiles {
+		return Bot{}, bad("at most %d initial files", maxInitialFiles)
+	}
+	type seed struct{ path, content, origin, actor string }
+	var seeds []seed
+	for _, f := range templateFiles(tmpl, b.Name, b.Role) {
+		if _, given := spec.Files[f.Path]; !given {
+			seeds = append(seeds, seed{f.Path, f.Content, OriginSystem, "template:" + tmpl})
+		}
+	}
+	paths := make([]string, 0, len(spec.Files))
+	for p := range spec.Files {
+		paths = append(paths, p)
+	}
+	slices.Sort(paths)
+	for _, p := range paths {
+		clean, err := CleanPath(p)
+		if err != nil {
+			return Bot{}, err
+		}
+		if err := checkContent(spec.Files[p]); err != nil {
+			return Bot{}, err
+		}
+		seeds = append(seeds, seed{clean, spec.Files[p], actor.Origin, actor.Name})
+	}
+	if actor.TokenID != "" {
+		if b.Primary {
+			return Bot{}, forbidden("only the owner can make a primary bot; leave primary out")
+		}
+		for _, c := range b.PDWCapabilities {
+			if !slices.Contains(DefaultPDWCapabilities, c) {
+				return Bot{}, forbidden("an agent token can give a bot only the read-only PDW capabilities (%s); the owner widens them", strings.Join(DefaultPDWCapabilities, ", "))
+			}
+		}
+	}
+	now := s.now()
+	var out Bot
+	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		var tokenRef any
+		if actor.TokenID != "" {
+			tokenRef = actor.TokenID
+		}
+		caps, _ := json.Marshal(b.PDWCapabilities)
+		var id string
+		err := tx.QueryRow(ctx, `INSERT INTO bots (account_id, slug, name, role, is_primary, template, status, provider, model, thinking,
+				bg_provider, bg_model, bg_thinking, runtime, host, repo, repo_url, pdw_capabilities, notify_policy, quiet_hours,
+				created_by, created_by_agent_token_id, created_at, updated_at)
+			VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $22)
+			RETURNING id::text`,
+			account, b.Slug, b.Name, b.Role, b.Primary, b.Template, b.Provider, b.Model, b.Thinking, b.BGProvider, b.BGModel,
+			b.BGThinking, b.Runtime, b.Host, b.Repo, b.RepoURL, caps, b.NotifyPolicy, b.QuietHours, actor.Name, tokenRef, now).Scan(&id)
+		switch {
+		case isUnique(err, "bots_account_slug"):
+			return conflict("this account already has a bot named %s", b.Slug)
+		case isUnique(err, "bots_account_primary"):
+			return conflict("this account already has a primary bot; make it not primary first")
+		case err != nil:
+			return err
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO bot_threads (account_id, bot_id, title, is_default, created_by, created_at)
+			VALUES ($1, $2, 'Main', true, $3, $4)`, account, id, actor.Name, now); err != nil {
+			return err
+		}
+		for _, f := range seeds {
+			a := actor
+			a.Origin, a.Name = f.origin, f.actor
+			if _, err := writeFile(ctx, tx, account, id, a, f.path, f.content, "", now); err != nil {
+				return err
+			}
+		}
+		if err := s.useToken(ctx, tx, account, actor, ActionBotCreate, id); err != nil {
+			return err
+		}
+		if err := publish(ctx, tx, account, id); err != nil {
+			return err
+		}
+		out, err = loadBot(ctx, tx, account, id, false)
+		return err
+	})
+	return out, err
+}
+
+// Update applies p to the account's bot ref names (owner only: a browser).
+func (s *Store) Update(ctx context.Context, account int64, actor Actor, ref string, p Patch) (Bot, error) {
+	var out Bot
+	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		b, err := loadBot(ctx, tx, account, ref, true)
+		if err != nil {
+			return err
+		}
+		var quiet QuietHours
+		_ = json.Unmarshal(b.QuietHours, &quiet)
+		set := func(dst *string, v *string) {
+			if v != nil {
+				*dst = strings.TrimSpace(*v)
+			}
+		}
+		set(&b.Name, p.Name)
+		set(&b.Role, p.Role)
+		set(&b.Status, p.Status)
+		set(&b.Provider, p.Provider)
+		set(&b.Model, p.Model)
+		set(&b.Thinking, p.Thinking)
+		set(&b.BGProvider, p.BGProvider)
+		set(&b.BGModel, p.BGModel)
+		set(&b.BGThinking, p.BGThinking)
+		set(&b.Runtime, p.Runtime)
+		set(&b.Host, p.Host)
+		set(&b.Repo, p.Repo)
+		set(&b.RepoURL, p.RepoURL)
+		set(&b.NotifyPolicy, p.NotifyPolicy)
+		if p.Primary != nil {
+			b.Primary = *p.Primary
+		}
+		if p.PDWCapabilities != nil {
+			b.PDWCapabilities = *p.PDWCapabilities
+			if b.PDWCapabilities == nil {
+				b.PDWCapabilities = []string{}
+			}
+		}
+		if p.QuietHours != nil {
+			quiet = *p.QuietHours
+		}
+		if err := normalize(&b, quiet); err != nil {
+			return err
+		}
+		caps, _ := json.Marshal(b.PDWCapabilities)
+		_, err = tx.Exec(ctx, `UPDATE bots SET name = $2, role = $3, is_primary = $4, status = $5, provider = $6, model = $7,
+				thinking = $8, bg_provider = $9, bg_model = $10, bg_thinking = $11, runtime = $12, host = $13, repo = $14,
+				repo_url = $15, pdw_capabilities = $16, notify_policy = $17, quiet_hours = $18, updated_at = $19
+			WHERE id = $1`,
+			b.ID, b.Name, b.Role, b.Primary, b.Status, b.Provider, b.Model, b.Thinking, b.BGProvider, b.BGModel, b.BGThinking,
+			b.Runtime, b.Host, b.Repo, b.RepoURL, caps, b.NotifyPolicy, b.QuietHours, s.now())
+		if isUnique(err, "bots_account_primary") {
+			return conflict("this account already has a primary bot; make it not primary first")
+		}
+		if err != nil {
+			return err
+		}
+		if err := publish(ctx, tx, account, b.ID); err != nil {
+			return err
+		}
+		out, err = loadBot(ctx, tx, account, b.ID, false)
+		return err
+	})
+	return out, err
+}
+
+// Delete archives the account's bot ref names: it takes no more turns, its queued and active
+// turns are canceled and its routines end; its files, threads and history stay readable.
+func (s *Store) Delete(ctx context.Context, account int64, actor Actor, ref string) error {
+	return pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		b, err := loadBot(ctx, tx, account, ref, true)
+		if err != nil {
+			return err
+		}
+		now := s.now()
+		if _, err := tx.Exec(ctx, `UPDATE bots SET status = 'archived', is_primary = false, deleted_at = $2, updated_at = $2 WHERE id = $1`, b.ID, now); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET status = 'canceled', outcome = 'canceled', canceled_by = $2, finished_at = $3
+			WHERE bot_id = $1 AND status IN ('queued', 'starting', 'running')`, b.ID, actor.Name, now); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE bot_routines SET status = 'ended', status_reason = 'bot deleted', next_at = NULL, updated_at = $2
+			WHERE bot_id = $1 AND status <> 'ended'`, b.ID, now); err != nil {
+			return err
+		}
+		return publish(ctx, tx, account, b.ID)
+	})
+}
+
+// Thread belongs to one bot; a message names it to stay out of the default thread.
+type Thread struct {
+	ID        string    `json:"id"`
+	BotID     string    `json:"botId"`
+	Title     string    `json:"title"`
+	Default   bool      `json:"default"`
+	CreatedAt time.Time `json:"createdAt"`
+}
+
+// CreateThread starts a new thread with the account's bot ref names.
+func (s *Store) CreateThread(ctx context.Context, account int64, actor Actor, ref, title string) (Thread, error) {
+	title, err := oneLine("title", title, maxTitleRunes, false)
+	if err != nil {
+		return Thread{}, err
+	}
+	var out Thread
+	err = pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		b, err := loadBot(ctx, tx, account, ref, true)
+		if err != nil {
+			return err
+		}
+		out = Thread{BotID: b.ID, Title: title, CreatedAt: s.now()}
+		if err := tx.QueryRow(ctx, `INSERT INTO bot_threads (account_id, bot_id, title, created_by, created_at) VALUES ($1, $2, $3, $4, $5) RETURNING id::text`,
+			account, b.ID, title, actor.Name, out.CreatedAt).Scan(&out.ID); err != nil {
+			return err
+		}
+		if err := s.useToken(ctx, tx, account, actor, ActionBotThread, b.ID); err != nil {
+			return err
+		}
+		return publish(ctx, tx, account, b.ID)
+	})
+	return out, err
+}
+
+// Message is user (to the bot) or bot (its reply); TurnID is the turn it queued or that posted it.
+type Message struct {
+	ID        int64     `json:"id"`
+	BotID     string    `json:"botId"`
+	ThreadID  string    `json:"threadId"`
+	Role      string    `json:"role"`
+	Origin    string    `json:"originClass"`
+	Author    string    `json:"author"`
+	Body      string    `json:"body"`
+	TurnID    string    `json:"turnId,omitempty"`
+	CreatedAt time.Time `json:"createdAt"`
+}
+
+func checkBody(text string) (string, error) {
+	if strings.TrimSpace(text) == "" {
+		return "", bad("the message is empty")
+	}
+	if len(text) > maxMessageBytes {
+		return "", bad("the message is longer than %d bytes", maxMessageBytes)
+	}
+	if !utf8.ValidString(text) || strings.ContainsRune(text, 0) {
+		return "", bad("the message must be UTF-8 text without NUL characters")
+	}
+	return text, nil
+}
+
+// PostMessage posts text to a thread of the account's bot ref names (its default thread when
+// threadID is empty) and queues a turn to answer it. A thread that already has a message turn
+// waiting to start gets no second one: that turn reads every new message.
+func (s *Store) PostMessage(ctx context.Context, account int64, actor Actor, ref, threadID, text string) (Message, error) {
+	text, err := checkBody(text)
+	if err != nil {
+		return Message{}, err
+	}
+	var out Message
+	err = pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		b, err := loadBot(ctx, tx, account, ref, true)
+		if err != nil {
+			return err
+		}
+		thread := b.DefaultThreadID
+		if strings.TrimSpace(threadID) != "" {
+			if !uuidRe.MatchString(strings.TrimSpace(threadID)) {
+				return ErrNotFound
+			}
+			if err := tx.QueryRow(ctx, `SELECT id::text FROM bot_threads WHERE id = $1::uuid AND bot_id = $2 AND account_id = $3 AND archived_at IS NULL`,
+				strings.TrimSpace(threadID), b.ID, account).Scan(&thread); errors.Is(err, pgx.ErrNoRows) {
+				return ErrNotFound
+			} else if err != nil {
+				return err
+			}
+		}
+		now := s.now()
+		out = Message{BotID: b.ID, ThreadID: thread, Role: "user", Origin: actor.Origin, Author: actor.Name, Body: text, CreatedAt: now}
+		if err := tx.QueryRow(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
+			VALUES ($1, $2, $3, 'user', $4, $5, $6, $7) RETURNING id`, account, b.ID, thread, actor.Origin, actor.Name, text, now).Scan(&out.ID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE bot_threads SET last_message_at = $2 WHERE id = $1`, thread, now); err != nil {
+			return err
+		}
+		err = tx.QueryRow(ctx, `SELECT id::text FROM bot_turns WHERE thread_id = $1 AND kind = 'message' AND status = 'queued' ORDER BY created_at LIMIT 1`,
+			thread).Scan(&out.TurnID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			err = tx.QueryRow(ctx, `INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, model_class, trigger_message_id, created_by, created_at)
+				VALUES ($1, $2, $3, 'message', 'foreground', $4, $5, $6) RETURNING id::text`, account, b.ID, thread, out.ID, actor.Name, now).Scan(&out.TurnID)
+		}
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE bot_messages SET turn_id = $2 WHERE id = $1`, out.ID, out.TurnID); err != nil {
+			return err
+		}
+		if err := s.useToken(ctx, tx, account, actor, ActionBotMessage, b.ID); err != nil {
+			return err
+		}
+		return publish(ctx, tx, account, b.ID)
+	})
+	return out, err
+}

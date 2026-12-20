@@ -1,0 +1,138 @@
+package workflow
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+)
+
+const testTurn = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+
+// botCLIServer records the bot CLI's requests and answers each with a small JSON body.
+func botCLIServer(t *testing.T) (func() []cliCall, func(string) string, *httptest.Server) {
+	t.Helper()
+	keyFile := filepath.Join(t.TempDir(), "host.key")
+	if err := os.WriteFile(keyFile, []byte("test-host-key\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var calls []cliCall
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var body map[string]any
+		_ = json.Unmarshal(raw, &body)
+		mu.Lock()
+		calls = append(calls, cliCall{r.Method, r.URL.Path, r.Header.Get("Authorization"), body})
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/api/sql":
+			_, _ = w.Write([]byte(`{"columns":[{"name":"slug","type":"text"},{"name":"status","type":"text"}],"rows":[["chief","active"]],"rowCount":1}`))
+		case strings.HasSuffix(r.URL.Path, "/files") && body["op"] == "read":
+			_, _ = w.Write([]byte(`{"path":"MEMORY.md","content":"# Memory\n"}`))
+		case strings.HasSuffix(r.URL.Path, "/reply") && body["text"] == "":
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"message":"the message is empty"}`))
+		default:
+			_, _ = w.Write([]byte(`{"id":"x","status":"ok"}`))
+		}
+	}))
+	t.Cleanup(srv.Close)
+	getenv := func(k string) string {
+		switch k {
+		case "HOST_SERVER":
+			return srv.URL
+		case "HOST_KEY_FILE":
+			return keyFile
+		case "INTELLIGENCE_AGENT_TOKEN":
+			return "iapt_test"
+		case "HOME":
+			return t.TempDir()
+		}
+		return ""
+	}
+	return func() []cliCall { mu.Lock(); defer mu.Unlock(); return append([]cliCall(nil), calls...) }, getenv, srv
+}
+
+func TestBotCLISendsEachCommandWithTheRightCredential(t *testing.T) {
+	t.Parallel()
+	calls, getenv, srv := botCLIServer(t)
+	run := func(stdin string, args ...string) (int, string, string) {
+		var out, errBuf bytes.Buffer
+		code := BotCLI(context.Background(), args, getenv, strings.NewReader(stdin), &out, &errBuf, srv.Client())
+		return code, out.String(), errBuf.String()
+	}
+	cases := []struct {
+		args       []string
+		stdin      string
+		method     string
+		path, auth string
+		body       map[string]any
+	}{
+		{[]string{"ls"}, "", "POST", "/api/sql", "Bearer test-host-key", nil},
+		{[]string{"create", "--slug", "chief", "--name", "Chief", "--provider", "claude", "--model", "claude-opus-5-5", "--bg-provider", "claude", "--bg-model", "claude-haiku-5-5", "--template", "chief-of-staff"},
+			"", "POST", "/api/bots", "Bearer iapt_test", map[string]any{"slug": "chief", "bgModel": "claude-haiku-5-5", "template": "chief-of-staff"}},
+		{[]string{"message", "chief", "--text", "-"}, "What is on today?", "POST", "/api/bots/chief/messages", "Bearer iapt_test", map[string]any{"text": "What is on today?"}},
+		{[]string{"file", "put", "chief", "--path", "USER.md", "--content", "Works mornings."}, "", "PUT", "/api/bots/chief/files", "Bearer iapt_test", map[string]any{"path": "USER.md", "content": "Works mornings."}},
+		{[]string{"file", "rm", "chief", "--path", "USER.md"}, "", "DELETE", "/api/bots/chief/files", "Bearer iapt_test", map[string]any{"path": "USER.md"}},
+		{[]string{"routine", "create", "chief", "--name", "Morning", "--instructions", "Brief me.", "--cron", "0 7 * * *", "--tz", "America/New_York", "--max-failures", "2"},
+			"", "POST", "/api/bots/chief/routines", "Bearer iapt_test", map[string]any{"cron": "0 7 * * *", "tz": "America/New_York", "maxConsecutiveFailures": float64(2)}},
+		{[]string{"routine", "run", "chief", testTurn}, "", "POST", "/api/bots/chief/routines/" + testTurn + "/run", "Bearer iapt_test", nil},
+		{[]string{"reply", "--turn", testTurn, "--text", "Done."}, "", "POST", "/api/bot-turns/" + testTurn + "/reply", "Bearer test-host-key", map[string]any{"text": "Done."}},
+		{[]string{"quiet", "--turn", testTurn, "--summary", "Nothing new."}, "", "POST", "/api/bot-turns/" + testTurn + "/quiet", "Bearer test-host-key", map[string]any{"summary": "Nothing new."}},
+		{[]string{"notify", "--turn", testTurn, "--title", "Site down", "--body", "502s", "--urgency", "urgent"}, "", "POST", "/api/bot-turns/" + testTurn + "/notify", "Bearer test-host-key", map[string]any{"urgency": "urgent"}},
+		{[]string{"file", "write", "--turn", testTurn, "--path", "state/last.json", "--content", "{}"}, "", "POST", "/api/bot-turns/" + testTurn + "/files", "Bearer test-host-key", map[string]any{"op": "write", "content": "{}"}},
+		{[]string{"file", "search", "--turn", testTurn, "zebra", "crossing"}, "", "POST", "/api/bot-turns/" + testTurn + "/files", "Bearer test-host-key", map[string]any{"op": "search", "query": "zebra crossing"}},
+		{[]string{"done", "--turn", testTurn, "--summary", "ok"}, "", "POST", "/api/bot-turns/" + testTurn + "/done", "Bearer test-host-key", nil},
+		{[]string{"fail", "--turn", testTurn, "--error", "broke"}, "", "POST", "/api/bot-turns/" + testTurn + "/fail", "Bearer test-host-key", map[string]any{"error": "broke"}},
+	}
+	for _, c := range cases {
+		before := len(calls())
+		code, _, errOut := run(c.stdin, c.args...)
+		if code != 0 {
+			t.Errorf("%v: exit %d: %s", c.args, code, errOut)
+			continue
+		}
+		cs := calls()
+		if len(cs) != before+1 {
+			t.Errorf("%v: %d calls", c.args, len(cs)-before)
+			continue
+		}
+		got := cs[len(cs)-1]
+		if got.method != c.method || got.path != c.path || got.auth != c.auth {
+			t.Errorf("%v: sent %s %s %s, want %s %s %s", c.args, got.method, got.path, got.auth, c.method, c.path, c.auth)
+		}
+		for k, v := range c.body {
+			if got.body[k] != v {
+				t.Errorf("%v: body %s = %#v, want %#v", c.args, k, got.body[k], v)
+			}
+		}
+	}
+
+	// read prints the content itself.
+	if code, out, _ := run("", "file", "read", "--turn", testTurn, "--path", "MEMORY.md"); code != 0 || out != "# Memory\n" {
+		t.Errorf("file read = %d %q", code, out)
+	}
+	// show reads three relations through SQL; a bad ref never reaches the server.
+	before := len(calls())
+	if code, _, _ := run("", "show", "chief"); code != 0 || len(calls()) != before+3 {
+		t.Errorf("show: exit %d, %d calls", code, len(calls())-before)
+	}
+	if code, _, _ := run("", "show", "x'; DROP TABLE bots; --"); code != 2 {
+		t.Errorf("show with an injected ref: exit %d, want 2", code)
+	}
+	if code, _, _ := run("", "reply", "--turn", "not-a-turn", "--text", "x"); code != 2 {
+		t.Errorf("reply with a bad turn: exit %d, want 2", code)
+	}
+	if code, _, errOut := run("", "reply", "--turn", testTurn, "--text", ""); code != 2 {
+		t.Errorf("reply without text: exit %d (%s), want 2", code, errOut)
+	}
+}

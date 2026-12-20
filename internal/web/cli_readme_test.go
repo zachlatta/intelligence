@@ -13,7 +13,7 @@ func TestCLIReadmeIsTheSQLGuideForTheCommandLine(t *testing.T) {
 	for _, want := range []string{
 		"intelligence sql", "intelligence schema", "intelligence describe", "intelligence workflow input",
 		"# Intelligence: the SQL guide", "## Where to look", "workflow_run_events",
-		"https://intelligence.example/workflow-runs/<id>",
+		"https://intelligence.example/workflow-runs/<id>", "bot_status", "bot_files", "bot_routine_status",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("readme lacks %q", want)

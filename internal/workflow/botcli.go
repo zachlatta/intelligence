@@ -1,0 +1,319 @@
+package workflow
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"regexp"
+	"strings"
+	"time"
+)
+
+// BotCLIUsage is the help of `intelligence bot`.
+const BotCLIUsage = `usage: intelligence bot <command> ...
+
+Bots are persistent AI teammates with their own files, threads, turns and routines (README, Bots).
+
+Read (this host's key, through /api/sql):
+  intelligence bot ls
+  intelligence bot show <slug|id>
+
+Change, as an agent with an agent approval token (INTELLIGENCE_AGENT_TOKEN, --token-file <path>,
+--token <request id>, or the only saved one; intelligence agent-token request ... --actions create,input):
+  intelligence bot create --slug <slug> --name <name> --provider <p> --model <m> --bg-provider <p> --bg-model <m>
+      [--thinking <t>] [--bg-thinking <t>] [--role <text>] [--template blank|chief-of-staff|monitor]
+      [--runtime paseo|container] [--host <host>] [--repo <path>] [--repo-url <host/owner/name>]
+      [--notify-policy all|important|urgent_only|none]                                 (needs create)
+  intelligence bot message <bot> --text <text>|@<file>|- [--thread <id>]              (needs launch or input)
+  intelligence bot file put <bot> --path <path> --content <text>|@<file>|- [--expect <sha256>|new]   (create)
+  intelligence bot file rm <bot> --path <path>                                         (needs create)
+  intelligence bot routine create <bot> --name <name> --instructions <text>|@<file>|-
+      (--cron '<expr>' [--tz <zone>] | --every <duration> | --at <RFC 3339>)
+      [--gate <command>] [--isolated] [--overlap skip|queue] [--max-failures <n>]     (needs create;
+      waits for the owner's approval)
+  intelligence bot routine run <bot> <routine id>                                      (needs launch or input)
+
+Inside a turn, with this host's key, for the turn this host runs and its own bot only:
+  intelligence bot reply --turn <id> --text <text>|@<file>|-
+  intelligence bot quiet --turn <id> [--summary <text>]
+  intelligence bot notify --turn <id> --title <title> [--body <text>] [--urgency low|normal|urgent]
+  intelligence bot file ls|read|write|rm|search --turn <id> [--path <path>] [--content <text>|@<file>|-]
+      [--expect <sha256>|new] [--query <words>] [--prefix <dir/>]
+  intelligence bot done --turn <id> [--summary <text>]
+  intelligence bot fail --turn <id> --error <text>`
+
+var botRefRe = regexp.MustCompile(`^([a-z0-9][a-z0-9-]{0,47}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$`)
+
+// botFlags parses args (flags and positional arguments in any order) with fs, and returns the
+// positional ones.
+func botFlags(fs *flag.FlagSet, args []string) ([]string, error) {
+	var pos []string
+	for rest := args; ; {
+		if err := fs.Parse(rest); err != nil {
+			return nil, err
+		}
+		if fs.NArg() == 0 {
+			return pos, nil
+		}
+		pos = append(pos, fs.Arg(0))
+		rest = fs.Args()[1:]
+	}
+}
+
+// BotCLI is `intelligence bot ...`. It returns the exit code.
+func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer, client *http.Client) int {
+	usage := func(err error) int {
+		fmt.Fprintf(stderr, "%v\n\n%s\n", err, BotCLIUsage)
+		return 2
+	}
+	if len(args) == 0 {
+		return usage(errors.New("want ls, show, create, message, file, routine, reply, quiet, notify, done or fail"))
+	}
+	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
+		fmt.Fprintln(stdout, BotCLIUsage)
+		return 0
+	}
+	if agentSock(getenv) != "" {
+		fmt.Fprintln(stderr, "intelligence bot does not work inside a run's container")
+		return 1
+	}
+	c := agentTokenClient{ctx: ctx, getenv: getenv, stdout: stdout, stderr: stderr, client: client, sleep: time.Sleep}
+	cmd, rest := args[0], args[1:]
+	sub := ""
+	if (cmd == "file" || cmd == "routine") && len(rest) > 0 {
+		sub, rest = rest[0], rest[1:]
+	}
+	fs := flag.NewFlagSet("intelligence bot "+cmd, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	str := func(name string) *string { return fs.String(name, "", "") }
+	tokenFile, tokenID := str("token-file"), str("token")
+	turn := str("turn")
+	text, thread, summary, errText := str("text"), str("thread"), str("summary"), str("error")
+	title, body, urgency := str("title"), str("body"), str("urgency")
+	path, content, expect, query, prefix := str("path"), str("content"), str("expect"), str("query"), str("prefix")
+	slug, name, role, tmpl := str("slug"), str("name"), str("role"), str("template")
+	provider, model, thinking := str("provider"), str("model"), str("thinking")
+	bgProvider, bgModel, bgThinking := str("bg-provider"), str("bg-model"), str("bg-thinking")
+	runtime, host, repo, repoURL, notifyPolicy := str("runtime"), str("host"), str("repo"), str("repo-url"), str("notify-policy")
+	instructions, cron, tz, every, at, gate, overlap := str("instructions"), str("cron"), str("tz"), str("every"), str("at"), str("gate"), str("overlap")
+	isolated := fs.Bool("isolated", false, "")
+	maxFailures := fs.Int("max-failures", -1, "")
+	pos, err := botFlags(fs, rest)
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			fmt.Fprintln(stdout, BotCLIUsage)
+			return 0
+		}
+		return usage(err)
+	}
+	stdinUsed := false
+	readText := func(flagName, raw string) (string, error) {
+		return readTextFlag(flagName, raw, stdin, &stdinUsed)
+	}
+	bot := func() (string, error) {
+		if len(pos) == 0 || !botRefRe.MatchString(pos[0]) {
+			return "", errors.New("name the bot: its slug or id")
+		}
+		return pos[0], nil
+	}
+	tok := func() (string, error) {
+		t, _, err := c.token(*tokenFile, *tokenID)
+		return t, err
+	}
+	// withToken sends body to path with the agent approval token.
+	withToken := func(method, path string, body any) int {
+		t, err := tok()
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		return c.printJSON(c.do(method, path, t, body))
+	}
+	turnPath := func(action string) (string, error) {
+		id := strings.TrimSpace(*turn)
+		if !botRefRe.MatchString(id) || !strings.Contains(id, "-") || len(id) != 36 {
+			return "", errors.New("--turn is the turn's id")
+		}
+		return "/api/bot-turns/" + id + action, nil
+	}
+	withKey := func(action string, body any) int {
+		p, err := turnPath(action)
+		if err != nil {
+			return usage(err)
+		}
+		return c.printJSON(c.do(http.MethodPost, p, "", body))
+	}
+
+	switch cmd {
+	case "ls", "list":
+		return c.botSQL(`SELECT slug, name, status, is_primary AS primary, provider || '/' || model AS model, runtime, files, queued_turns,
+			coalesce(active_turn_status, '') AS active, active_routines, pending_routines, last_message_at
+			FROM bot_status WHERE deleted_at IS NULL ORDER BY is_primary DESC, slug`)
+	case "show":
+		ref, err := bot()
+		if err != nil {
+			return usage(err)
+		}
+		cond := "slug = '" + ref + "' AND deleted_at IS NULL"
+		if len(ref) == 36 && strings.Count(ref, "-") == 4 {
+			cond = "id = '" + strings.ToLower(ref) + "'::uuid"
+		}
+		if code := c.botSQL(`SELECT * FROM bot_status WHERE ` + cond); code != 0 {
+			return code
+		}
+		fmt.Fprintln(stdout)
+		if code := c.botSQL(`SELECT path, size_bytes, origin_class, revision, updated_at FROM bot_files WHERE bot_id = (SELECT id FROM bot_status WHERE ` + cond + `) ORDER BY path`); code != 0 {
+			return code
+		}
+		fmt.Fprintln(stdout)
+		return c.botSQL(`SELECT id, name, status, coalesce(cron, every_seconds::text || 's', run_at::text) AS cadence, tz, next_at, last_firing_status, last_turn_outcome
+			FROM bot_routine_status WHERE bot_id = (SELECT id FROM bot_status WHERE ` + cond + `) ORDER BY created_at`)
+	case "create":
+		spec := map[string]any{"slug": *slug, "name": *name, "role": *role, "template": *tmpl, "provider": *provider, "model": *model,
+			"thinking": *thinking, "bgProvider": *bgProvider, "bgModel": *bgModel, "bgThinking": *bgThinking, "runtime": *runtime,
+			"host": *host, "repo": *repo, "repoUrl": *repoURL, "notifyPolicy": *notifyPolicy}
+		return withToken(http.MethodPost, "/api/bots", spec)
+	case "message":
+		ref, err := bot()
+		if err != nil {
+			return usage(err)
+		}
+		msg, err := readText("--text", *text)
+		if err != nil || strings.TrimSpace(msg) == "" {
+			return usage(errors.Join(errors.New("message needs --text <text>|@<file>|-"), err))
+		}
+		return withToken(http.MethodPost, "/api/bots/"+ref+"/messages", map[string]string{"text": msg, "threadId": *thread})
+	case "routine":
+		ref, err := bot()
+		if err != nil {
+			return usage(err)
+		}
+		switch sub {
+		case "create":
+			ins, err := readText("--instructions", *instructions)
+			if err != nil {
+				return usage(err)
+			}
+			spec := map[string]any{"name": *name, "instructions": ins, "isolatedSession": *isolated}
+			for k, v := range map[string]string{"cron": *cron, "tz": *tz, "every": *every, "at": *at, "gateCommand": *gate, "overlapPolicy": *overlap} {
+				if v != "" {
+					spec[k] = v
+				}
+			}
+			if *maxFailures >= 0 {
+				spec["maxConsecutiveFailures"] = *maxFailures
+			}
+			return withToken(http.MethodPost, "/api/bots/"+ref+"/routines", spec)
+		case "run":
+			if len(pos) != 2 || !botRefRe.MatchString(pos[1]) {
+				return usage(errors.New("routine run needs the bot and the routine's id"))
+			}
+			return withToken(http.MethodPost, "/api/bots/"+ref+"/routines/"+pos[1]+"/run", map[string]any{})
+		}
+		return usage(fmt.Errorf("routine %q: want create or run", sub))
+	case "file":
+		if *turn == "" {
+			ref, err := bot()
+			if err != nil {
+				return usage(errors.Join(errors.New("file commands name a bot (with a token) or --turn (with this host's key)"), err))
+			}
+			switch sub {
+			case "put", "write":
+				data, err := readText("--content", *content)
+				if err != nil {
+					return usage(err)
+				}
+				return withToken(http.MethodPut, "/api/bots/"+ref+"/files", map[string]string{"path": *path, "content": data, "expectSha256": *expect})
+			case "rm", "delete":
+				return withToken(http.MethodDelete, "/api/bots/"+ref+"/files", map[string]string{"path": *path})
+			}
+			return usage(fmt.Errorf("file %q with a bot: want put or rm (ls, read and search are SQL: intelligence sql, or --turn inside a turn)", sub))
+		}
+		op := map[string]string{"ls": "list", "list": "list", "read": "read", "cat": "read", "write": "write", "put": "write",
+			"rm": "delete", "delete": "delete", "search": "search"}[sub]
+		if op == "" {
+			return usage(fmt.Errorf("file %q: want ls, read, write, rm or search", sub))
+		}
+		req := map[string]string{"op": op, "path": *path, "prefix": *prefix, "query": *query, "expectSha256": *expect}
+		if op == "search" && *query == "" && len(pos) > 0 {
+			req["query"] = strings.Join(pos, " ")
+		}
+		if op == "write" {
+			data, err := readText("--content", *content)
+			if err != nil {
+				return usage(err)
+			}
+			req["content"] = data
+		}
+		p, err := turnPath("/files")
+		if err != nil {
+			return usage(err)
+		}
+		a := c.do(http.MethodPost, p, "", req)
+		if op == "read" && a.err == nil && a.status == http.StatusOK {
+			var f struct {
+				Content string `json:"content"`
+			}
+			if json.Unmarshal(a.body, &f) == nil {
+				fmt.Fprint(stdout, f.Content)
+				return 0
+			}
+		}
+		return c.printJSON(a)
+	case "reply":
+		msg, err := readText("--text", *text)
+		if err != nil || strings.TrimSpace(msg) == "" {
+			return usage(errors.Join(errors.New("reply needs --text <text>|@<file>|-"), err))
+		}
+		return withKey("/reply", map[string]string{"text": msg})
+	case "quiet":
+		return withKey("/quiet", map[string]string{"summary": *summary})
+	case "notify":
+		b, err := readText("--body", *body)
+		if err != nil {
+			return usage(err)
+		}
+		return withKey("/notify", map[string]string{"title": *title, "body": b, "urgency": *urgency})
+	case "done":
+		return withKey("/done", map[string]string{"summary": *summary})
+	case "fail":
+		return withKey("/fail", map[string]string{"error": *errText})
+	}
+	return usage(fmt.Errorf("unknown command %q", cmd))
+}
+
+// printJSON shows a 2xx answer's JSON indented on stdout, else its message on stderr.
+func (c agentTokenClient) printJSON(a agentTokenAnswer) int {
+	if a.err != nil || a.status/100 != 2 {
+		return c.print(a)
+	}
+	var out bytes.Buffer
+	if json.Indent(&out, a.body, "", "  ") != nil {
+		fmt.Fprintln(c.stdout, strings.TrimSpace(string(a.body)))
+		return 0
+	}
+	fmt.Fprintln(c.stdout, out.String())
+	return 0
+}
+
+// botSQL prints query's answer as aligned columns, read with this host's key.
+func (c agentTokenClient) botSQL(query string) int {
+	a := c.do(http.MethodPost, "/api/sql", "", map[string]any{"query": query, "limit": 1000})
+	if a.err != nil || a.status/100 != 2 {
+		return c.print(a)
+	}
+	dec := json.NewDecoder(bytes.NewReader(a.body))
+	dec.UseNumber()
+	var res sqlAnswer
+	if err := dec.Decode(&res); err != nil {
+		fmt.Fprintf(c.stderr, "the server's answer is not SQL results: %v\n", err)
+		return 1
+	}
+	writeSQLTable(c.stdout, res)
+	return 0
+}
