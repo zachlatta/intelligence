@@ -109,8 +109,10 @@ To list the suggestions still waiting on the human, query `workflow_prefills WHE
 ## Inline review cards (MCP Apps)
 
 The server speaks the MCP Apps extension (`io.modelcontextprotocol/ui`, app protocol `2026-01-26`).
-`initialize` advertises `resources` and the extension; `tools/list` gives `propose_mutation` and
-`workflow_prefill` `_meta.ui.resourceUri: "ui://intelligence/review"`; `resources/list` and
+`initialize` advertises `resources` and the extension; `tools/list` gives `propose_mutation`,
+`workflow_prefill` and `show_proposal` `_meta.ui.resourceUri: "ui://intelligence/review"`;
+`show_proposal` (`id` or unique prefix) shows an existing proposal again, writing nothing, with a
+fresh signed `embedURL` while it is pending; `resources/list` and
 `resources/read` serve that one app as a self-contained HTML document
 (`mimeType: "text/html;profile=mcp-app"`), with `_meta.ui.csp` naming no domains. An unknown URI
 returns error `-32002`. A host such as T3 Code renders it in a sandboxed iframe beside the tool's

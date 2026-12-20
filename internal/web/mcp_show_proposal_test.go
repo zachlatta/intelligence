@@ -126,4 +126,7 @@ func TestMCPGuidesReopeningProposalsThroughShowProposal(t *testing.T) {
 	if !strings.Contains(mcpInstructions, "show_proposal") {
 		t.Errorf("MCP instructions do not mention show_proposal")
 	}
+	if !strings.Contains(mcpReadme, "`show_proposal`") {
+		t.Errorf("MCP readme's inline review cards section does not name show_proposal")
+	}
 }
