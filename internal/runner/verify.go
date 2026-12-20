@@ -66,11 +66,16 @@ func deployConfig(top map[string]string, checks []GateCheck) (*DeployConfig, err
 		}
 		return nil, nil
 	}
-	u, err := url.Parse(raw)
-	// The run reaches the deploy only through the gateway's CONNECT tunnel, which carries https:
-	// plain http is for a loopback address alone.
-	if err != nil || (u.Scheme != "https" && (u.Scheme != "http" || !loopbackHost(u.Hostname()))) || u.Host == "" || u.User != nil {
-		return nil, fmt.Errorf("deploy_version_url %q: want an https URL (http only on a loopback address)", raw)
+	if raw == SelfDeployURL {
+		// The Intelligence server itself, asked through the run's agent socket: never reverted by
+		// itself, since a revert would land on the very server whose deploy failed.
+		if top["deploy_on_failure"] == DeployAutoRevert {
+			return nil, fmt.Errorf("deploy_version_url %s reports a failure, never reverts it: drop deploy_on_failure: auto_revert", SelfDeployURL)
+		}
+	} else if u, err := url.Parse(raw); err != nil || (u.Scheme != "https" && (u.Scheme != "http" || !loopbackHost(u.Hostname()))) || u.Host == "" || u.User != nil {
+		// The run reaches the deploy only through the gateway's CONNECT tunnel, which carries https:
+		// plain http is for a loopback address alone.
+		return nil, fmt.Errorf("deploy_version_url %q: want an https URL (http only on a loopback address) or %s", raw, SelfDeployURL)
 	}
 	d := &DeployConfig{VersionURL: raw, Timeout: DefaultDeployTimeout, OnFailure: DeployReport, SmokeTimeout: smoke}
 	if v := top["deploy_timeout"]; v != "" {
@@ -88,6 +93,76 @@ func deployConfig(top map[string]string, checks []GateCheck) (*DeployConfig, err
 		return nil, fmt.Errorf("deploy_on_failure %q: want report or auto_revert", v)
 	}
 	return d, nil
+}
+
+// The Intelligence server's own deploy (README, Deploy verification (V2)). Its /healthz is private
+// to its own network, which a run's gateway proxy does not reach, and must not. So a repository
+// whose deploy is the Intelligence server itself names SelfDeployURL as its deploy_version_url, and
+// the runner asks the run's agent socket instead: the host forwards SelfHealthRoute, a fixed GET with
+// nothing of the run's, to the /healthz of the server it already reports to. No address, URL or
+// credential comes from the run.
+const (
+	SelfDeployURL   = "intelligence:healthz" // gates.yaml's deploy_version_url for the Intelligence server itself
+	SelfHealthRoute = "/v2/server-health"    // the agent socket's route to the server's /healthz
+)
+
+// selfHealth is what the server's /healthz answers.
+type selfHealth struct {
+	Status   string `json:"status"`
+	Version  string `json:"version"`
+	Database string `json:"database"`
+}
+
+// pollSelf asks the server's /healthz through the run's agent socket. It returns the version the
+// server reports, and an error unless it answered 200 with status ok and its database ok; a server
+// that runs a version but is not healthy gives both.
+func pollSelf(ctx context.Context, client *http.Client) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://agent-socket"+SelfHealthRoute, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Accept", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("the run's agent socket: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxVersionBody))
+	if err != nil {
+		return "", err
+	}
+	var h selfHealth
+	if json.Unmarshal(b, &h) != nil || (h.Status == "" && h.Version == "") {
+		if resp.StatusCode/100 != 2 {
+			return "", fmt.Errorf("the server's /healthz answered %d: %s", resp.StatusCode, reportedVersion(string(b)))
+		}
+		return "", fmt.Errorf("the server's /healthz answered 200 with what is not the server's health: %s", reportedVersion(string(b)))
+	}
+	version := strings.TrimSpace(h.Version)
+	switch {
+	case resp.StatusCode/100 != 2:
+		return version, fmt.Errorf("the server's /healthz answered %d: %s", resp.StatusCode, h.Status)
+	case h.Status != "ok":
+		return version, fmt.Errorf("the server is not healthy: %s", h.Status)
+	case h.Database != "ok":
+		return version, fmt.Errorf("the server is not healthy: database %s", h.Database)
+	}
+	return version, nil
+}
+
+// selfClient reaches the run's agent socket (EnvAgentSock in env) and nothing else.
+func selfClient(env []string) *http.Client {
+	sock := envOf(env, EnvAgentSock)
+	return &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{
+		Proxy: nil,
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			if sock == "" {
+				return nil, errors.New("no agent socket (" + EnvAgentSock + ")")
+			}
+			return (&net.Dialer{}).DialContext(ctx, "unix", sock)
+		},
+		DisableKeepAlives: true, // each poll dials again: a restarted host serves a new socket
+	}}
 }
 
 // loopbackHost says host is localhost or a loopback address.
@@ -179,9 +254,18 @@ func RunVerify(ctx context.Context, env []string, repo string, o VerifyOptions) 
 	if interval <= 0 {
 		interval = DefaultDeployPoll
 	}
+	self := d.VersionURL == SelfDeployURL
 	client := o.Client
-	if client == nil {
+	switch {
+	case self:
+		// Only ever the run's agent socket, whatever client the caller gave.
+		client = selfClient(env)
+	case client == nil:
 		client = &http.Client{Timeout: 30 * time.Second, Transport: proxyTransport(env)}
+	}
+	poll := func() (string, error) { return pollVersion(ctx, client, d.VersionURL) }
+	if self {
+		poll = func() (string, error) { return pollSelf(ctx, client) }
 	}
 	remote := o.Remote
 	if remote == "" {
@@ -193,9 +277,13 @@ func RunVerify(ctx context.Context, env []string, repo string, o VerifyOptions) 
 	var lastErr string
 	for {
 		res.Polls++
-		body, err := pollVersion(ctx, client, d.VersionURL)
+		body, err := poll()
 		if err != nil {
 			lastErr = err.Error()
+			if body != "" {
+				// It runs something, but is not healthy: what it runs is the record.
+				res.Seen = reportedVersion(body)
+			}
 		} else {
 			lastErr = ""
 			if m := versionMatch(body, o.Sha); m != "" {
@@ -241,6 +329,9 @@ func RunVerify(ctx context.Context, env []string, repo string, o VerifyOptions) 
 	if len(smoke) == 0 {
 		res.Outcome = VerifyVerified
 		res.Detail = fmt.Sprintf("%s reported %s", d.VersionURL, res.Seen)
+		if self {
+			res.Detail = fmt.Sprintf("the Intelligence server reported %s, healthy (status ok, database ok)", res.Seen)
+		}
 		return res, nil
 	}
 	out, ok, err := runSmoke(ctx, env, repo, o, d, smoke)

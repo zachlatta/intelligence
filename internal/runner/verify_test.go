@@ -36,7 +36,19 @@ func TestParseGatesDeployConfig(t *testing.T) {
 	if err != nil || cfg.Deploy != nil {
 		t.Fatalf("no deploy: %+v %v", cfg.Deploy, err)
 	}
+	// The Intelligence server's own health, asked through the run's agent socket: report only.
+	cfg, err = ParseGatesConfig([]byte("deploy_version_url: intelligence:healthz\ndeploy_timeout: 90m\nchecks:\n  - {name: test, run: make test}\n"))
+	if err != nil || cfg.Deploy == nil || cfg.Deploy.VersionURL != SelfDeployURL || cfg.Deploy.Timeout != 90*time.Minute || cfg.Deploy.OnFailure != DeployReport {
+		t.Fatalf("self: %+v %v", cfg.Deploy, err)
+	}
 	for _, bad := range []string{
+		// No automatic revert of Intelligence itself.
+		"deploy_version_url: intelligence:healthz\ndeploy_on_failure: auto_revert\nchecks:\n  - {name: test, run: make test}\n",
+		// Only the one fixed target: no other path, host or form.
+		"deploy_version_url: intelligence:/healthz\nchecks:\n  - {name: test, run: make test}\n",
+		"deploy_version_url: intelligence:metrics\nchecks:\n  - {name: test, run: make test}\n",
+		"deploy_version_url: intelligence://app.example.com/healthz\nchecks:\n  - {name: test, run: make test}\n",
+		"deploy_version_url: INTELLIGENCE:healthz\nchecks:\n  - {name: test, run: make test}\n",
 		"deploy_version_url: ftp://app.example.com/v\nchecks:\n  - {name: test, run: make test}\n",
 		// The run reaches the deploy only through the gateway's CONNECT tunnel: plain http only on loopback.
 		"deploy_version_url: http://app.example.com/v\nchecks:\n  - {name: test, run: make test}\n",

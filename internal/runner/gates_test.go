@@ -260,4 +260,15 @@ func TestThisRepositorysGatesParse(t *testing.T) {
 	if err != nil || len(checks) != 2 || checks[0].Name != "preflight" || checks[1].Run != "make test" || !checks[1].Heavy {
 		t.Fatalf("%+v %v", checks, err)
 	}
+	// Any deploy verification it declares is report-only: Intelligence never reverts itself.
+	cfg, err := ParseGatesConfig(src)
+	if err != nil || (cfg.Deploy != nil && (cfg.Deploy.VersionURL != SelfDeployURL || cfg.Deploy.OnFailure != DeployReport)) {
+		t.Fatalf("deploy %+v %v", cfg.Deploy, err)
+	}
+	// The configuration it is to declare once this binary is deployed (README, Deploy verification
+	// (V2)): the runners of a deploy before it refuse SelfDeployURL, so it lands on its own.
+	cfg, err = ParseGatesConfig(append([]byte("deploy_version_url: "+SelfDeployURL+"\ndeploy_timeout: 90m\ndeploy_on_failure: report\n"), src...))
+	if err != nil || cfg.Deploy == nil || cfg.Deploy.VersionURL != SelfDeployURL || cfg.Deploy.Timeout != 90*time.Minute || len(cfg.Checks) != 2 {
+		t.Fatalf("self deploy %+v %v", cfg.Deploy, err)
+	}
 }

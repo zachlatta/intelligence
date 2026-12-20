@@ -2629,6 +2629,23 @@ it, `internal/runner/verify.go` verifies. A repository that declares none of it 
   or `auto_revert`. A check with `smoke: true` runs only after the deploy reports the commit, never
   as a gate or on a land, with `INTELLIGENCE_DEPLOY_SHA` and `INTELLIGENCE_DEPLOY_URL` set; the
   `deploy_` keys and smoke checks need `deploy_version_url`. The landed commit's file counts.
+- **Intelligence itself.** Its `/healthz` is private to its own network, which a run's gateway
+  proxy does not reach (and must not), so the repository whose deploy is the Intelligence server
+  names the fixed value `deploy_version_url: intelligence:healthz` (nothing else of that form is
+  accepted, and `deploy_on_failure: auto_revert` is refused with it: a failure is reported, never
+  reverted). The runner then polls the run's agent socket instead of a URL: `GET
+  /v2/server-health` there is forwarded by the host, with no key, credential, header, query or
+  body of the run's, to `/healthz` of the server the host already reports to, and never follows a
+  redirect. So no address or credential comes from the run, and nothing but the server's health
+  is reachable. The runner counts only the answer's `version` field, and only while the server is
+  healthy (200, `status` ok, `database` ok): a server on the landed commit whose database is
+  unreachable, a dropped connection or a 502 while it restarts, or a stale or unrelated commit
+  are each polled again until the deadline, then end `timed_out` with what it last reported or
+  why the last poll failed. A later commit counts only by its full id, once the base branch
+  confirms it has the landed one. Smoke checks get `INTELLIGENCE_DEPLOY_URL=intelligence:healthz`.
+  The runners of a deploy from before this was added refuse the value (a bad file fails the
+  checks), so the Intelligence repository declares it in a land of its own, after the change
+  that added it is deployed and no V2 run on it started before that deploy is still live.
 - **Waiting for the deploy.** When a land lands and its gates.yaml names a URL, the server keeps a
   `repo_deploy_verifications` row (status `verifying`), records a `deploy_verifying` event, queues
   `run_container_verify` (`runId`, `sha`, `base`, `verificationId`; it lives the timeout, the smoke

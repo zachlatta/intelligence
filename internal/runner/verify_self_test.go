@@ -1,0 +1,352 @@
+package runner
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// fakeServer is an isolated stand-in for the Intelligence server's /healthz: each answer is what
+// the current step says (a status code, a status and a version), or a dropped connection, so a
+// test can play a deploy through a restart.
+type fakeServer struct {
+	srv   *httptest.Server
+	mu    sync.Mutex
+	step  healthStep
+	polls atomic.Int64
+	paths []string
+	auth  []string
+}
+
+type healthStep struct {
+	code     int    // 0: drop the connection (the server is restarting)
+	status   string // "ok" when healthy
+	version  string
+	database string
+	raw      string // a body of its own, instead of the JSON
+}
+
+func newFakeServer(t *testing.T, s healthStep) *fakeServer {
+	f := &fakeServer{step: s}
+	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.polls.Add(1)
+		f.mu.Lock()
+		s := f.step
+		f.paths = append(f.paths, r.Method+" "+r.URL.RequestURI())
+		f.auth = append(f.auth, r.Header.Get("Authorization"))
+		f.mu.Unlock()
+		if s.code == 0 {
+			if hj, ok := w.(http.Hijacker); ok {
+				if c, _, err := hj.Hijack(); err == nil {
+					_ = c.Close()
+				}
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(s.code)
+		if s.raw != "" {
+			_, _ = io.WriteString(w, s.raw)
+			return
+		}
+		b, _ := json.Marshal(map[string]string{"status": s.status, "version": s.version, "database": s.database})
+		_, _ = w.Write(b)
+	}))
+	t.Cleanup(f.srv.Close)
+	return f
+}
+
+func (f *fakeServer) set(s healthStep) {
+	f.mu.Lock()
+	f.step = s
+	f.mu.Unlock()
+}
+
+func healthy(version string) healthStep {
+	return healthStep{code: http.StatusOK, status: "ok", version: version, database: "ok"}
+}
+
+// selfSock serves a run's agent socket (the real agentProxy) on a unix socket, in front of server,
+// and returns the socket's path.
+func selfSock(t *testing.T, server string) string {
+	t.Helper()
+	// A unix socket's path is short: keep it out of the test's long temporary directory.
+	dir, err := os.MkdirTemp("", "isock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, AgentSockName)
+	l, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &Manager{cfg: HostConfig{Server: server, Key: func() (string, error) { return "host-key", nil }, Client: http.DefaultClient}}
+	r := &run{st: state{RunID: "11111111-2222-3333-4444-555555555555", Container: "ir-111111112222-g0"}}
+	srv := &http.Server{Handler: agentProxy{m: m, r: r}, ReadHeaderTimeout: 10 * time.Second}
+	go func() { _ = srv.Serve(l) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	return sock
+}
+
+// selfRig is a land rig whose gates.yaml verifies the deploy against the Intelligence server
+// itself, with the run's agent socket in front of a fake server.
+type selfRig struct {
+	*landRig
+	server *fakeServer
+	sock   string
+}
+
+func newSelfRig(t *testing.T, first healthStep) *selfRig {
+	t.Helper()
+	f := newFakeServer(t, first)
+	g := newLandRig(t, "deploy_version_url: intelligence:healthz\nchecks:\n  - {name: readme, run: test -f README.md}\n")
+	return &selfRig{landRig: g, server: f, sock: selfSock(t, f.srv.URL)}
+}
+
+func (s *selfRig) verifySelf(sha, base string, timeout time.Duration) VerifyResult {
+	s.t.Helper()
+	env := append(s.env(), EnvAgentSock+"="+s.sock, "GIT_AUTHOR_NAME=Run", "GIT_AUTHOR_EMAIL=run@example.com")
+	res, err := RunVerify(context.Background(), env, s.clone, VerifyOptions{Sha: sha, Base: base, Branch: "main",
+		Scratch: filepath.Join(s.t.TempDir(), "verify"), Interval: 10 * time.Millisecond, Timeout: timeout})
+	if err != nil {
+		s.t.Fatalf("RunVerify: %v", err)
+	}
+	return res
+}
+
+func (s *selfRig) landOne() LandResult {
+	s.t.Helper()
+	sha := s.commit(s.clone, "add a", map[string]string{"a.txt": "a\n"})
+	l := s.land(sha, "", nil)
+	if l.Outcome != LandLanded {
+		s.t.Fatalf("land %+v", l)
+	}
+	return l
+}
+
+// The run's agent socket forwards one fixed read, GET /v2/server-health, to the server's own
+// /healthz: without the host key, the run credential or anything of the request's, and nothing else.
+func TestAgentSocketForwardsOnlyTheServersOwnHealth(t *testing.T) {
+	t.Parallel()
+	f := newFakeServer(t, healthy(strings.Repeat("a", 40)))
+	sock := selfSock(t, f.srv.URL)
+	c := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", sock)
+	}}}
+	send := func(method, target string) (int, string) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), method, "http://agent"+target, strings.NewReader(""))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer forged")
+		resp, err := c.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b)
+	}
+	for _, c := range []struct{ method, target string }{
+		{http.MethodPost, SelfHealthRoute},
+		{http.MethodGet, SelfHealthRoute + "?url=https://app.example.com/"},
+		{http.MethodGet, SelfHealthRoute + "/x"},
+		{http.MethodGet, "/v2/server-health/../../api/sql"},
+		{http.MethodGet, "/healthz"},
+		{http.MethodGet, "/api/sql"},
+		{http.MethodGet, "/https://app.example.com/healthz"},
+		{http.MethodGet, gitCredentialRoute},
+	} {
+		if code, _ := send(c.method, c.target); code != http.StatusForbidden {
+			t.Errorf("%s %s: %d, want 403", c.method, c.target, code)
+		}
+	}
+	if n := f.polls.Load(); n != 0 {
+		t.Fatalf("%d refused requests reached the server", n)
+	}
+	code, body := send(http.MethodGet, SelfHealthRoute)
+	if code != http.StatusOK || !strings.Contains(body, strings.Repeat("a", 40)) {
+		t.Fatalf("server health: %d %s", code, body)
+	}
+	// What the server answers passes through, an unhealthy one included.
+	f.set(healthStep{code: http.StatusServiceUnavailable, status: "database unreachable", version: "v"})
+	if code, body := send(http.MethodGet, SelfHealthRoute); code != http.StatusServiceUnavailable || !strings.Contains(body, "database unreachable") {
+		t.Fatalf("unhealthy: %d %s", code, body)
+	}
+	// A server that is down is a 502 from the socket, not a hang.
+	f.set(healthStep{})
+	if code, _ := send(http.MethodGet, SelfHealthRoute); code != http.StatusBadGateway {
+		t.Fatalf("down: %d, want 502", code)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i, p := range f.paths {
+		if p != "GET /healthz" || f.auth[i] != "" {
+			t.Fatalf("forwarded %q with Authorization %q", p, f.auth[i])
+		}
+	}
+}
+
+// The server reports the landed commit, healthy: verified, through the agent socket alone (the run
+// has no proxy here, and the server's address is nowhere in the run's environment or gates.yaml).
+func TestRunVerifySelfVerifiesTheLandedCommit(t *testing.T) {
+	t.Parallel()
+	s := newSelfRig(t, healthy(""))
+	l := s.landOne()
+	s.server.set(healthy(l.Landed))
+	res := s.verifySelf(l.Landed, l.Base, 5*time.Second)
+	if res.Outcome != VerifyVerified || res.Seen != l.Landed || res.URL != SelfDeployURL || res.Policy != DeployReport {
+		t.Fatalf("verify %+v", res)
+	}
+	if !strings.Contains(res.Detail, "healthy") {
+		t.Fatalf("detail %q", res.Detail)
+	}
+}
+
+// A wrong deploy (an unrelated commit) never verifies: timed out, saying what it runs, no revert.
+func TestRunVerifySelfWrongDeploy(t *testing.T) {
+	t.Parallel()
+	s := newSelfRig(t, healthy(""))
+	l := s.landOne()
+	gitT(t, s.other, "checkout", "-q", "-b", "side", l.Base)
+	other := s.commit(s.other, "elsewhere", map[string]string{"c.txt": "c\n"})
+	gitT(t, s.other, "push", "-q", "origin", other+":refs/heads/side")
+	gitT(t, s.clone, "fetch", "-q", "origin", "side")
+	s.server.set(healthy(other))
+	res := s.verifySelf(l.Landed, l.Base, 300*time.Millisecond)
+	if res.Outcome != VerifyTimedOut || res.Seen != other || res.Revert != "" || !strings.Contains(res.Detail, "last reported "+other) {
+		t.Fatalf("verify %+v", res)
+	}
+	// Nor does a made-up commit the repository does not have.
+	s.server.set(healthy(strings.Repeat("e", 40)))
+	if res := s.verifySelf(l.Landed, l.Base, 200*time.Millisecond); res.Outcome != VerifyTimedOut || res.Seen != strings.Repeat("e", 40) {
+		t.Fatalf("unknown commit: %+v", res)
+	}
+	if s.remoteMain() != l.Landed {
+		t.Fatalf("main moved to %s: report only", s.remoteMain())
+	}
+}
+
+// A stale deploy (still the commit the land rebased on, an ancestor of the landed one) never
+// verifies.
+func TestRunVerifySelfStaleDeploy(t *testing.T) {
+	t.Parallel()
+	s := newSelfRig(t, healthy(""))
+	l := s.landOne()
+	s.server.set(healthy(l.Base))
+	res := s.verifySelf(l.Landed, l.Base, 300*time.Millisecond)
+	if res.Outcome != VerifyTimedOut || res.Seen != l.Base || res.Polls < 2 || !strings.Contains(res.Detail, "never reported "+short(l.Landed)) {
+		t.Fatalf("verify %+v", res)
+	}
+}
+
+// A failed deploy: the server runs the landed commit but is not healthy (its database unreachable,
+// a 200 that is not ok, an answer that is not its health). It never verifies, and the detail says why.
+func TestRunVerifySelfFailedDeploy(t *testing.T) {
+	t.Parallel()
+	s := newSelfRig(t, healthy(""))
+	l := s.landOne()
+	for name, c := range map[string]struct {
+		step healthStep
+		want string
+	}{
+		"database": {healthStep{code: http.StatusServiceUnavailable, status: "database unreachable", version: l.Landed}, "database unreachable"},
+		"not ok":   {healthStep{code: http.StatusOK, status: "draining", version: l.Landed, database: "ok"}, "draining"},
+		"no db":    {healthStep{code: http.StatusOK, status: "ok", version: l.Landed, database: "down"}, "database down"},
+		"html":     {healthStep{code: http.StatusOK, raw: "<html>" + l.Landed + "</html>"}, "not the server's health"},
+		"error":    {healthStep{code: http.StatusInternalServerError, raw: "boom " + l.Landed}, "500"},
+	} {
+		s.server.set(c.step)
+		res := s.verifySelf(l.Landed, l.Base, 200*time.Millisecond)
+		if res.Outcome != VerifyTimedOut || res.Revert != "" || !strings.Contains(res.Detail, c.want) {
+			t.Errorf("%s: verify %+v", name, res)
+		}
+	}
+}
+
+// A deploy that never comes back (the server stays down) times out, saying the last poll failed.
+func TestRunVerifySelfTimesOut(t *testing.T) {
+	t.Parallel()
+	s := newSelfRig(t, healthStep{})
+	l := s.landOne()
+	start := time.Now()
+	res := s.verifySelf(l.Landed, l.Base, 300*time.Millisecond)
+	if res.Outcome != VerifyTimedOut || time.Since(start) < 300*time.Millisecond || res.Polls < 2 ||
+		!strings.Contains(res.Detail, "the last poll failed") || !strings.Contains(res.Detail, "502") {
+		t.Fatalf("verify %+v", res)
+	}
+	// No agent socket at all: the same, never a fetch elsewhere.
+	env := append(s.env(), EnvAgentSock+"="+filepath.Join(t.TempDir(), "none.sock"))
+	res, err := RunVerify(t.Context(), env, s.clone, VerifyOptions{Sha: l.Landed, Base: l.Base, Branch: "main",
+		Scratch: filepath.Join(t.TempDir(), "v"), Interval: 10 * time.Millisecond, Timeout: 100 * time.Millisecond})
+	if err != nil || res.Outcome != VerifyTimedOut || !strings.Contains(res.Detail, "agent socket") {
+		t.Fatalf("no socket: %+v %v", res, err)
+	}
+}
+
+// A restart: the old release, then the server gone, then up but its database not yet, then the
+// landed commit, healthy: verified once it is all of that, not before.
+func TestRunVerifySelfThroughARestart(t *testing.T) {
+	t.Parallel()
+	s := newSelfRig(t, healthy(""))
+	l := s.landOne()
+	s.server.set(healthy(l.Base))
+	steps := []healthStep{
+		{}, // dropped connections while the old process stops
+		{code: http.StatusBadGateway, raw: "bad gateway"},
+		{code: http.StatusServiceUnavailable, status: "database unreachable", version: l.Landed},
+		healthy(l.Landed),
+	}
+	go func() {
+		for _, st := range steps {
+			time.Sleep(60 * time.Millisecond)
+			s.server.set(st)
+		}
+	}()
+	res := s.verifySelf(l.Landed, l.Base, 10*time.Second)
+	if res.Outcome != VerifyVerified || res.Seen != l.Landed || res.Polls < 5 {
+		t.Fatalf("verify %+v", res)
+	}
+}
+
+// A later land deployed on top: a confirmed descendant of the landed commit verifies; the server's
+// short or unconfirmed version does not stand in for one.
+func TestRunVerifySelfAcceptsAConfirmedDescendant(t *testing.T) {
+	t.Parallel()
+	s := newSelfRig(t, healthy(""))
+	l := s.landOne()
+	later := s.moveMain("add b", map[string]string{"b.txt": "b\n"})
+	s.server.set(healthy(later))
+	res := s.verifySelf(l.Landed, l.Base, 5*time.Second)
+	if res.Outcome != VerifyVerified || res.Seen != later {
+		t.Fatalf("verify %+v", res)
+	}
+	// Twelve digits of the later commit cannot be confirmed as a descendant.
+	s.server.set(healthy(later[:12]))
+	if res := s.verifySelf(l.Landed, l.Base, 200*time.Millisecond); res.Outcome != VerifyTimedOut {
+		t.Fatalf("a short descendant verified: %+v", res)
+	}
+	// The landed commit's own short id is enough, as with any deploy.
+	s.server.set(healthy(l.Landed[:12]))
+	if res := s.verifySelf(l.Landed, l.Base, 5*time.Second); res.Outcome != VerifyVerified {
+		t.Fatalf("short landed id: %+v", res)
+	}
+	// Hex elsewhere in the answer (another field) never counts: only its version.
+	s.server.set(healthStep{code: http.StatusOK, raw: fmt.Sprintf(`{"status":"ok","database":"ok","version":"dev","note":%q}`, l.Landed)})
+	if res := s.verifySelf(l.Landed, l.Base, 200*time.Millisecond); res.Outcome != VerifyTimedOut || res.Seen != "dev" {
+		t.Fatalf("matched outside version: %+v", res)
+	}
+}

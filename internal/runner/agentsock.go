@@ -126,6 +126,10 @@ func sockMessage(w http.ResponseWriter, code int, msg string) {
 }
 
 func (p agentProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet && r.URL.Path == SelfHealthRoute && r.URL.RawQuery == "" && r.URL.RawPath == "" {
+		p.serverHealth(w, r)
+		return
+	}
 	if r.Method != http.MethodPost || r.URL.RawQuery != "" || r.URL.RawPath != "" || path.Clean(r.URL.Path) != r.URL.Path {
 		sockMessage(w, http.StatusForbidden, "the run's agent socket serves only its git-credential and workflow-run routes")
 		return
@@ -211,6 +215,42 @@ func (p agentProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(resp.StatusCode)
 	_, _ = io.Copy(w, resp.Body)
+}
+
+// serverHealth answers SelfHealthRoute with the /healthz of the server this host reports to (Deploy
+// verification of the Intelligence server itself): a fixed GET, with no key, credential, header,
+// query or body of the run's, so it reads only what the server's health check shows anyone who
+// reaches it: its status and the commit it runs.
+func (p agentProxy) serverHealth(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(p.m.cfg.Server, "/")+"/healthz", nil)
+	if err != nil {
+		sockMessage(w, http.StatusBadGateway, "the host has no server to ask")
+		return
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Cache-Control", "no-cache")
+	c := &http.Client{Transport: p.m.cfg.Client.Transport, CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse // the server's own answer, never one elsewhere
+	}}
+	resp, err := c.Do(req)
+	if err != nil {
+		sockMessage(w, http.StatusBadGateway, "the run's agent socket could not reach the server")
+		return
+	}
+	defer func() { _ = resp.Body.Close() }()
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if err != nil {
+		sockMessage(w, http.StatusBadGateway, "the server's health check broke off")
+		return
+	}
+	if v := resp.Header.Get("Content-Type"); v != "" {
+		w.Header().Set("Content-Type", v)
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(resp.StatusCode)
+	_, _ = w.Write(b)
 }
 
 // serveAgentSock serves the run's agent socket in its io directory.
