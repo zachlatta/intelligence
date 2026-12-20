@@ -74,8 +74,12 @@ describe("PDW access panel", () => {
     expect(html).toContain("read tools (sql, search");
     expect(html).toContain("through this workflow&#39;s own grant");
     expect(html).toContain("Delivery: proxy, only through the gateway&#39;s /pdw/ route (the account&#39;s PDW policy)");
-    expect(html).toContain("its runs fall back to the account-wide grant (read-only, each run approved by you)");
-    expect(html).toContain("each run waits until you approve it here");
+    expect(html).toContain("its runs fall back to the account-wide grant (read-only, PDW approved by you for each run)");
+    expect(html).toContain("the run starts, but its PDW requests are refused until you approve PDW for it here; its agent may need to retry them after");
+    expect(html).not.toContain("waits until you approve");
+    expect(html).toContain("These runs are already running");
+    expect(html).toContain('id="pdw-refresh"');
+    expect(html).toContain("press Refresh to see runs that asked since the page loaded");
     expect(html).toContain("Every workflow of the account: read and write, no expiry");
     expect(html).toContain("never changes them");
     expect(html).toContain("Renew until");
@@ -109,7 +113,7 @@ describe("PDW access panel", () => {
   test("after the workflow's grant: a matching repository grant over the account's, else lost", () => {
     const repo = { id: "r1", principal_kind: "repo", principal: "github.com/example/app", access: "read", approval: "per_run", delivery: null, expires_at: null };
     const acct = { id: "a1", principal_kind: "account_default", principal: "", access: "write", approval: null, delivery: null, expires_at: null };
-    expect(afterText(access({ state: "granted", broader_grants: [repo, acct] }))).toContain("fall back to the grant of the repository github.com/example/app (read-only, each run approved by you)");
+    expect(afterText(access({ state: "granted", broader_grants: [repo, acct] }))).toContain("fall back to the grant of the repository github.com/example/app (read-only, PDW approved by you for each run)");
     expect(afterText(access({ state: "granted", broader_grants: [acct] }))).toContain("fall back to the account-wide grant");
     expect(afterText(access({ state: "granted" }))).toContain("their next PDW request is refused");
     // no fixed project: a repository grant reaches only runs in that repository
@@ -131,20 +135,55 @@ describe("PDW access panel", () => {
       access({ ...base, state: "none", covered_by: "repo", runs_get_pdw: true, coverage_ambiguous: true, effective_access: "read", effective_approval: null, effective_delivery: "proxy" }),
     );
     expect(html).toContain("Coverage is ambiguous.");
-    expect(html).toContain("atlas (read-only, no further approval) or github.com/example/atlas (read-only, each run approved by you)");
+    expect(html).toContain("atlas (read-only, no further approval) or github.com/example/atlas (read-only, PDW approved by you for each run)");
     expect(html).toContain("uses whichever it reads first");
     expect(html).toContain("depends on which of the grants above applies");
-    expect(html).not.toContain("each run waits until you approve it here");
+    expect(html).not.toContain("PDW requests are refused until you approve PDW for it here");
     expect(html).not.toContain("no further approval; it gets PDW as it starts");
     expect(html).toContain("Revoke all but one of them");
     // with the workflow's own grant, what follows it says the same
     const after = afterText(access({ ...base, state: "granted", covered_by: "workflow" }));
     expect(after).toContain("fall back to one of the 2 grants of this repository, which differ");
-    expect(after).toContain("atlas (read-only, no further approval) or github.com/example/atlas (read-only, each run approved by you)");
+    expect(after).toContain("atlas (read-only, no further approval) or github.com/example/atlas (read-only, PDW approved by you for each run)");
     expect(after).not.toContain("they keep PDW through it");
     // aliases that agree are named together, with their shared terms
     const agree = afterText(access({ ...base, state: "granted", broader_grants: [{ ...loose, approval: "per_run" }, strict] }));
-    expect(agree).toContain("the 2 grants of this repository (atlas, github.com/example/atlas), which agree (read-only, each run approved by you)");
+    expect(agree).toContain("the 2 grants of this repository (atlas, github.com/example/atlas), which agree (read-only, PDW approved by you for each run)");
+  });
+
+  test("Refresh reads the approvals again, so a run that asked after the page loaded shows", async () => {
+    const dom = installDom({ html: `<body><div id="pdw-access"></div></body>` });
+    try {
+      const WF2 = "00000000-0000-4000-8000-00000000000b";
+      const row = access({ workflow_id: WF2, state: "granted", grant_id: "g1", grant_access: "read", grant_expires_at: "2026-12-27T12:00:00Z", runs_get_pdw: true, effective_access: "read", covered_by: "workflow", effective_delivery: "proxy" });
+      let pending: unknown[][] = [];
+      let sqlCalls = 0;
+      (globalThis as Record<string, unknown>).fetch = async (url: string, opts: { method: string; body?: string }) => {
+        const q = String((JSON.parse(opts.body || "{}") as { query?: string }).query);
+        if (url === "/api/sql") sqlCalls++;
+        const rows = q.includes("workflow_pdw_access") ? [[row]] : pending;
+        return { ok: true, status: 200, text: async () => JSON.stringify({ rows }) };
+      };
+      const root = dom.document.getElementById("pdw-access") as unknown as HTMLElement;
+      mountPDWAccess(root, WF2, () => now);
+      await tick(5);
+      expect(root.innerHTML).toContain("No run is waiting.");
+      expect(root.innerHTML).toContain("does not update by itself");
+
+      // A run starts while the editor is open: nothing changes until Refresh.
+      pending = [["00000000-0000-4000-8000-0000000000a2", "00000000-0000-4000-8000-0000000000b2", "Late run", "2026-12-20T11:59:00Z"]];
+      await tick(5);
+      expect(root.innerHTML).not.toContain("Late run");
+      const before = sqlCalls;
+      (root.querySelector("#pdw-refresh") as HTMLButtonElement).click();
+      await tick(10);
+      expect(sqlCalls).toBe(before + 2);
+      expect(root.innerHTML).toContain("Late run");
+      expect(root.innerHTML).toContain('data-pdw-approve="00000000-0000-4000-8000-0000000000a2"');
+      expect(root.innerHTML).toContain("Refreshed at");
+    } finally {
+      await dom.cleanup();
+    }
   });
 
   test("relative times", () => {

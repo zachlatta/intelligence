@@ -98,7 +98,7 @@
     const n = abs >= 2 * DAY ? `${Math.round(abs / DAY)} days` : abs >= 2 * 3600000 ? `${Math.round(abs / 3600000)} hours` : `${Math.max(1, Math.round(abs / 60000))} minutes`;
     return ms >= 0 ? `in ${n}` : `${n} ago`;
   }
-  var approvalText = (a) => a === "none" ? "no further approval" : a === "per_use" ? "approval for every use" : "your approval for each run";
+  var approvalText = (a) => a === "none" ? "no further approval" : a === "per_use" ? "approval for every use" : "PDW approved by you for each run";
   function fallbackGrants(a) {
     const broader = a.broader_grants || [];
     const repos = a.fixed_repo ? broader.filter((g) => g.principal_kind === "repo") : [];
@@ -111,7 +111,7 @@
     const cat = a.catalog_approval || "per_run";
     const approval = g.approval && (rank[g.approval] ?? 0) > (rank[cat] ?? 0) ? g.approval : cat;
     const access = g.access === "read" || a.declared_access === "read" ? "read-only" : "read and write";
-    return `${access}, ${approval === "per_run" ? "each run approved by you" : approval === "none" ? "no further approval" : approvalText(approval)}${g.expires_at ? `, until ${when(g.expires_at)}` : ""}`;
+    return `${access}, ${approval === "per_run" ? "PDW approved by you for each run" : approval === "none" ? "no further approval" : approvalText(approval)}${g.expires_at ? `, until ${when(g.expires_at)}` : ""}`;
   }
   function disagree(gs, a) {
     return new Set(gs.map((g) => terms(g, a).replace(/, until .*$/, ""))).size > 1;
@@ -176,7 +176,7 @@
     const fallback = fallbackGrants(a);
     const through = a.covered_by === "workflow" ? "this workflow's own grant" : fallback.length ? grantsName(fallback, a) : "a broader grant";
     const delivery = a.effective_delivery === "proxy" ? `Delivery: proxy, only through the gateway's /pdw/ route (${a.covered_by === "workflow" && a.grant_delivery ? "pinned on the grant" : "the account's PDW policy"}).` : a.effective_delivery ? `Delivery: ${a.effective_delivery}.` : "";
-    const before = a.effective_approval === "per_run" ? "each run waits until you approve it here" : a.effective_approval === "none" ? "no further approval; it gets PDW as it starts" : a.effective_approval ? esc(approvalText(a.effective_approval)) : "depends on which of the grants above applies";
+    const before = a.effective_approval === "per_run" ? "the run starts, but its PDW requests are refused until you approve PDW for it here; its agent may need to retry them after" : a.effective_approval === "none" ? "no further approval; it gets PDW as it starts" : a.effective_approval ? esc(approvalText(a.effective_approval)) : "depends on which of the grants above applies";
     const runs = a.coverage_ambiguous ? `<p class="banner note" id="pdw-runs"><b>Coverage is ambiguous.</b> Runs get PDW through ${esc(through)}. ${scope ? `Either way: ${esc(scope)}. ` : ""}${esc(delivery)} <b>Before each run:</b> ${before}. ${esc(settle)}</p>` : a.runs_get_pdw ? `<p id="pdw-runs"><b>Runs get</b> ${esc(scope)}, through ${esc(through)}. Each run has its own short-lived PDW token, kept in the secret broker; none enters its container. ${esc(delivery)} <b>Before each run:</b> ${before}.</p>` : a.covered_by === "repo" ? `<p id="pdw-runs">Runs get PDW only when they work in a repository granted above.</p>` : `<p id="pdw-runs"><b>Runs get no PDW</b>${a.state === "expired" ? " since the grant expired" : ""}.</p>`;
     parts.push(runs);
     if (a.declared_access !== "read" && a.declared_access !== "write") {
@@ -185,8 +185,13 @@
       parts.push(`<p class="hint">The workflow asks for read and write; the grant keeps it read-only.</p>`);
     }
     parts.push(`<p class="hint" id="pdw-after">${esc(afterText(a))}</p>`);
+    const refreshRow = `<div style="display:flex;gap:.4rem;align-items:center;flex-wrap:wrap;margin:.4rem 0 .2rem"><b>PDW waiting for your approval</b><span class="grow"></span><button type="button" class="btn sm ghost" id="pdw-refresh">Refresh</button></div>`;
+    const refreshHint = `<p class="hint" id="pdw-refresh-hint">This list does not update by itself: press Refresh to see runs that asked since the page loaded.</p>`;
+    if (!s.pending.length && (a.effective_approval === "per_run" || a.effective_approval === null || a.pending_approvals > 0)) {
+      parts.push(`<div id="pdw-pending">${refreshRow}<p class="meta" style="margin:.2rem 0">No run is waiting.</p>${refreshHint}</div>`);
+    }
     if (s.pending.length) {
-      parts.push(`<div id="pdw-pending"><p style="margin:.4rem 0 .2rem"><b>Waiting for your approval</b></p><ul style="list-style:none;margin:0;padding:0">${s.pending.map((p) => `<li style="display:flex;gap:.4rem;align-items:center;flex-wrap:wrap;padding:.3rem 0;border-top:1px solid var(--line)"><a href="/workflow-runs/${esc(p.runID)}">${esc(p.title || p.runID)}</a><span class="meta">asked ${esc(when(p.requestedAt))}</span><span class="grow"></span><button type="button" class="btn sm primary" data-pdw-approve="${esc(p.id)}">Approve PDW for this run</button><button type="button" class="btn sm ghost" data-pdw-deny="${esc(p.id)}">Deny</button></li>`).join("")}</ul></div>`);
+      parts.push(`<div id="pdw-pending">${refreshRow}<p class="hint" style="margin:.2rem 0">These runs are already running; their PDW requests are refused until you approve. After you approve, an agent may need to retry its PDW request.</p><ul style="list-style:none;margin:0;padding:0">${s.pending.map((p) => `<li style="display:flex;gap:.4rem;align-items:center;flex-wrap:wrap;padding:.3rem 0;border-top:1px solid var(--line)"><a href="/workflow-runs/${esc(p.runID)}">${esc(p.title || p.runID)}</a><span class="meta">asked ${esc(when(p.requestedAt))}</span><span class="grow"></span><button type="button" class="btn sm primary" data-pdw-approve="${esc(p.id)}">Approve PDW for this run</button><button type="button" class="btn sm ghost" data-pdw-deny="${esc(p.id)}">Deny</button></li>`).join("")}</ul>${refreshHint}</div>`);
     }
     const catalogStrict = a.catalog_approval === "per_run" && a.state !== "setup_needed";
     const verb = a.state === "granted" ? "Renew until" : a.state === "expired" ? "Renew" : a.state === "setup_needed" ? "Set up PDW and grant read-only" : "Grant read-only";
@@ -196,10 +201,10 @@
     parts.push(blocked ? `<p class="hint" id="pdw-broader-own">This workflow's own grant already allows more than read-only until a date. Revoke it first to replace it with a read-only grant.</p>` : `<div class="fields" id="pdw-grant-form" style="margin-top:.5rem">
     <div><label for="pdw-until">Read-only until</label><input type="datetime-local" id="pdw-until" value="${esc(s.until)}" min="${esc(min)}" max="${esc(max)}"></div>
     <div><label for="pdw-approval">Before each run${a.state === "setup_needed" ? " (becomes the account's PDW policy)" : ""}</label><select id="pdw-approval">
-      <option value="per_run"${s.approval === "per_run" ? " selected" : ""}>Ask me to approve each run</option>
+      <option value="per_run"${s.approval === "per_run" ? " selected" : ""}>Ask me to approve PDW for each run</option>
       <option value="none"${s.approval === "none" ? " selected" : ""}${catalogStrict ? " disabled" : ""}>No further approval</option>
     </select></div></div>
-    ${catalogStrict ? `<p class="hint">The account's PDW policy asks for approval of each run; a grant never lowers it.</p>` : `<p class="hint">A stricter approval already set on a grant this replaces, or on a broader grant, still applies.</p>`}
+    ${catalogStrict ? `<p class="hint">The account's PDW policy asks for approval of each run; a grant never lowers it. Approval does not hold a run back: it starts, and only its PDW requests are refused until you approve.</p>` : `<p class="hint">A stricter approval already set on a grant this replaces, or on a broader grant, still applies.</p>`}
     ${a.state === "setup_needed" ? `<label class="check" style="margin-top:.4rem"><input type="checkbox" id="pdw-setup"${s.setUp ? " checked" : ""}> Set up PDW for this account (first time)</label>` : ""}
     <p class="hint">Up to ${MAX_DAYS} days; renew it after. Nothing is issued now: each run gets its token when it first reaches PDW.</p>`);
     const buttons = [
@@ -314,6 +319,18 @@
             approval: s.approval,
             set_up: s.access?.state === "setup_needed" && s.setUp
           }), `${renew ? "Renewed" : "Granted"}: read-only PDW until ${at.toLocaleString()}.`);
+        };
+      }
+      const reload = root.querySelector("#pdw-refresh");
+      if (reload) {
+        reload.onclick = () => {
+          reload.disabled = true;
+          s.error = "";
+          s.notice = "";
+          refresh().then(() => {
+            s.notice = `Refreshed at ${now().toLocaleTimeString()}.`;
+            draw();
+          });
         };
       }
       const revoke = root.querySelector("#pdw-revoke");

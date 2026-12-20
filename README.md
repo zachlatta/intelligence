@@ -558,12 +558,15 @@ These change only from a signed-in browser session (same-origin JSON; a host key
 **Read-only PDW for a workflow** (`internal/secretbroker/workflow_pdw.go`). The owner of a V2
 workflow gives it read-only PDW until a time they choose from its editor (Trigger, PDW access),
 which shows what access it already has, what that means for its runs and the PDW approvals its
-runs are waiting on (Approve and Deny there). It reads `workflow_pdw_access` through `/api/sql`
+runs are waiting on (Approve and Deny there; the list loads with the page and again on Refresh,
+so a run that starts while the page is open shows after Refresh). It reads `workflow_pdw_access` through `/api/sql`
 (`state`: `not_v2`, `setup_needed`, `none`, `granted` or `expired`; the workflow's own grant;
 `fixed_repo`; the live account and repository grants that also reach it, `broader_grants`;
 `covered_by`, the grant that decides for its runs as the broker picks it: the workflow's own while
 live, then its fixed project's repository's, then the account's; `runs_get_pdw`;
-`effective_access`; `effective_approval`, `per_run` when each run waits for the owner's approval;
+`effective_access`; `effective_approval`, `per_run` when each run needs the owner's approval of PDW (the run starts
+anyway; only its PDW requests are refused, 403, until approved, and its agent may need to retry
+them);
 `effective_delivery`, `proxy`, inherited from the catalog or pinned on the grant;
 `pending_approvals`). A repository grant reaches a fixed project's runs when it names the clone URL
 (`https://github.com/<owner>/<repo>`), its last element or the canonical `github.com/<owner>/<repo>`,

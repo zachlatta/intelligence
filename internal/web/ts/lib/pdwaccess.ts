@@ -89,7 +89,7 @@ export function relative(iso: string, now: Date): string {
 }
 
 const approvalText = (a: string | null | undefined): string =>
-  a === "none" ? "no further approval" : a === "per_use" ? "approval for every use" : "your approval for each run";
+  a === "none" ? "no further approval" : a === "per_use" ? "approval for every use" : "PDW approved by you for each run";
 
 /**
  * The broader grants that decide for the workflow's runs when it has no live grant of its own, as
@@ -112,7 +112,7 @@ function terms(g: BroaderPDWGrant, a: PDWAccess): string {
   const cat = a.catalog_approval || "per_run";
   const approval = g.approval && (rank[g.approval] ?? 0) > (rank[cat] ?? 0) ? g.approval : cat;
   const access = g.access === "read" || a.declared_access === "read" ? "read-only" : "read and write";
-  return `${access}, ${approval === "per_run" ? "each run approved by you" : approval === "none" ? "no further approval" : approvalText(approval)}${g.expires_at ? `, until ${when(g.expires_at)}` : ""}`;
+  return `${access}, ${approval === "per_run" ? "PDW approved by you for each run" : approval === "none" ? "no further approval" : approvalText(approval)}${g.expires_at ? `, until ${when(g.expires_at)}` : ""}`;
 }
 
 /** Whether grants gs would give a run different terms. */
@@ -213,7 +213,7 @@ export function pdwAccessHTML(s: PanelState, now: Date): string {
         : "";
   const before =
     a.effective_approval === "per_run"
-      ? "each run waits until you approve it here"
+      ? "the run starts, but its PDW requests are refused until you approve PDW for it here; its agent may need to retry them after"
       : a.effective_approval === "none"
         ? "no further approval; it gets PDW as it starts"
         : a.effective_approval
@@ -234,13 +234,18 @@ export function pdwAccessHTML(s: PanelState, now: Date): string {
   }
   parts.push(`<p class="hint" id="pdw-after">${esc(afterText(a))}</p>`);
 
-  // Approvals runs are waiting on.
+  // Approvals runs are waiting on. A run that starts while the page is open shows after Refresh.
+  const refreshRow = `<div style="display:flex;gap:.4rem;align-items:center;flex-wrap:wrap;margin:.4rem 0 .2rem"><b>PDW waiting for your approval</b><span class="grow"></span><button type="button" class="btn sm ghost" id="pdw-refresh">Refresh</button></div>`;
+  const refreshHint = `<p class="hint" id="pdw-refresh-hint">This list does not update by itself: press Refresh to see runs that asked since the page loaded.</p>`;
+  if (!s.pending.length && (a.effective_approval === "per_run" || a.effective_approval === null || a.pending_approvals > 0)) {
+    parts.push(`<div id="pdw-pending">${refreshRow}<p class="meta" style="margin:.2rem 0">No run is waiting.</p>${refreshHint}</div>`);
+  }
   if (s.pending.length) {
-    parts.push(`<div id="pdw-pending"><p style="margin:.4rem 0 .2rem"><b>Waiting for your approval</b></p><ul style="list-style:none;margin:0;padding:0">${s.pending
+    parts.push(`<div id="pdw-pending">${refreshRow}<p class="hint" style="margin:.2rem 0">These runs are already running; their PDW requests are refused until you approve. After you approve, an agent may need to retry its PDW request.</p><ul style="list-style:none;margin:0;padding:0">${s.pending
       .map(
         (p) => `<li style="display:flex;gap:.4rem;align-items:center;flex-wrap:wrap;padding:.3rem 0;border-top:1px solid var(--line)"><a href="/workflow-runs/${esc(p.runID)}">${esc(p.title || p.runID)}</a><span class="meta">asked ${esc(when(p.requestedAt))}</span><span class="grow"></span><button type="button" class="btn sm primary" data-pdw-approve="${esc(p.id)}">Approve PDW for this run</button><button type="button" class="btn sm ghost" data-pdw-deny="${esc(p.id)}">Deny</button></li>`,
       )
-      .join("")}</ul></div>`);
+      .join("")}</ul>${refreshHint}</div>`);
   }
 
   // The owner's decision.
@@ -255,10 +260,10 @@ export function pdwAccessHTML(s: PanelState, now: Date): string {
       : `<div class="fields" id="pdw-grant-form" style="margin-top:.5rem">
     <div><label for="pdw-until">Read-only until</label><input type="datetime-local" id="pdw-until" value="${esc(s.until)}" min="${esc(min)}" max="${esc(max)}"></div>
     <div><label for="pdw-approval">Before each run${a.state === "setup_needed" ? " (becomes the account's PDW policy)" : ""}</label><select id="pdw-approval">
-      <option value="per_run"${s.approval === "per_run" ? " selected" : ""}>Ask me to approve each run</option>
+      <option value="per_run"${s.approval === "per_run" ? " selected" : ""}>Ask me to approve PDW for each run</option>
       <option value="none"${s.approval === "none" ? " selected" : ""}${catalogStrict ? " disabled" : ""}>No further approval</option>
     </select></div></div>
-    ${catalogStrict ? `<p class="hint">The account's PDW policy asks for approval of each run; a grant never lowers it.</p>` : `<p class="hint">A stricter approval already set on a grant this replaces, or on a broader grant, still applies.</p>`}
+    ${catalogStrict ? `<p class="hint">The account's PDW policy asks for approval of each run; a grant never lowers it. Approval does not hold a run back: it starts, and only its PDW requests are refused until you approve.</p>` : `<p class="hint">A stricter approval already set on a grant this replaces, or on a broader grant, still applies.</p>`}
     ${a.state === "setup_needed" ? `<label class="check" style="margin-top:.4rem"><input type="checkbox" id="pdw-setup"${s.setUp ? " checked" : ""}> Set up PDW for this account (first time)</label>` : ""}
     <p class="hint">Up to ${MAX_DAYS} days; renew it after. Nothing is issued now: each run gets its token when it first reaches PDW.</p>`,
   );
@@ -383,6 +388,18 @@ export function mountPDWAccess(root: HTMLElement | null, workflowID: string, now
             }),
           `${renew ? "Renewed" : "Granted"}: read-only PDW until ${at.toLocaleString()}.`,
         );
+      };
+    }
+    const reload = root.querySelector<HTMLButtonElement>("#pdw-refresh");
+    if (reload) {
+      reload.onclick = () => {
+        reload.disabled = true;
+        s.error = "";
+        s.notice = "";
+        void refresh().then(() => {
+          s.notice = `Refreshed at ${now().toLocaleTimeString()}.`;
+          draw();
+        });
       };
     }
     const revoke = root.querySelector<HTMLButtonElement>("#pdw-revoke");
