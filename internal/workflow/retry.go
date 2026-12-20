@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"strings"
 	"time"
 
@@ -29,6 +30,10 @@ const (
 	// by then. hostwatch alerts through it after 10 minutes: on a host that stops reporting
 	// (silent), and on one that keeps reporting with its Paseo daemon disconnected (daemon).
 	ReconnectWaitLimit = 60 * time.Minute
+	// StartReplaceGrace is how long past due a start retry waits for its host to reconnect before
+	// it is re-placed, once, on another connected host with its repository and room
+	// (replaceAwayRetry), when nothing has started and no one pinned the run to its host.
+	StartReplaceGrace = 5 * time.Minute
 )
 
 // retryStart schedules a retry and makes it eligible for the host's capacity queue
@@ -64,6 +69,16 @@ func (e *Engine) retryStart(ctx context.Context, tx pgx.Tx, r run, c fleet.Comma
 	}
 	if err != nil {
 		return true, msg, err
+	}
+	if !ready {
+		moved, ok, err := e.replaceAwayRetry(ctx, tx, r, *due, at)
+		if err != nil {
+			return true, msg, err
+		}
+		if ok {
+			// Due now on its new host, which is ready: the same retry, sent or queued there.
+			return e.retryStart(ctx, tx, moved, c, msg, workspaceID, at)
+		}
 	}
 	if !ready && (overdue || r.ReconnectWaitDueAt != nil) {
 		// A host that comes and goes (a laptop) and is away has not failed the run: it sleeps. The
@@ -192,6 +207,101 @@ func reconnectWait(ctx context.Context, tx pgx.Tx, r run, due, at time.Time, msg
 	_, err = tx.Exec(ctx, `UPDATE workflow_runs SET start_retry_queued=true, queue_reason=$3, start_retry_at=$2,
 		reconnect_wait_due_at=coalesce(reconnect_wait_due_at, $4) WHERE id=$1`, r.ID, at, reconnectReason(r.Host), since)
 	return err == nil, "", err
+}
+
+// replaceAwayRetry re-places r's due start retry, once, on another host, when r's host is away
+// (offline, or its Paseo daemon not connected, as reconnectWait waits for) and StartReplaceGrace has
+// passed since the retry was first due: a daemon that stopped talking to Intelligence otherwise held
+// every run made meanwhile for ReconnectWaitLimit and then failed it, while another host with the
+// same repository was connected and idle. Only a run that has started nothing (no agent and no
+// workspace), was never re-placed (replaced_at), and was not pinned to its host by a person (a host
+// chosen by hand, not host auto) moves, and only to a host that is ready for a retry, reports the
+// run's repository and has room. The move goes through moveRunHost (kind replace), with its reason
+// in workflow_run_host_moves and the run's events. The caller holds r.Host's queue lock and r's
+// row; another host's queue lock is only tried, never waited for (lock order is by name), so a
+// busy one is left for the next pass. ok says it moved; moved is r as it is now, due at at.
+func (e *Engine) replaceAwayRetry(ctx context.Context, tx pgx.Tx, r run, due, at time.Time) (moved run, ok bool, _ error) {
+	if !r.nothingRan() || r.WorkspaceID != "" || r.HostChosen && !r.HostAuto || r.Runtime == RuntimeContainer {
+		return r, false, nil
+	}
+	since := due
+	if r.ReconnectWaitDueAt != nil {
+		since = *r.ReconnectWaitDueAt
+	}
+	if at.Before(since.Add(StartReplaceGrace)) {
+		return r, false, nil
+	}
+	var away, replaced bool
+	err := tx.QueryRow(ctx, `SELECT NOT h.draining AND h.archived_at IS NULL AND h.start_retry_keys
+			AND NOT (coalesce(s.online, false) AND coalesce(s.connected, false)),
+			(SELECT replaced_at IS NOT NULL FROM workflow_runs WHERE id = $2)
+		FROM hosts h LEFT JOIN host_status s USING (name) WHERE h.name = $1`, r.Host, r.ID).Scan(&away, &replaced)
+	if errors.Is(err, pgx.ErrNoRows) || err == nil && (!away || replaced) {
+		return r, false, nil
+	}
+	if err != nil {
+		return r, false, err
+	}
+	repos, err := runPlacementRepos(ctx, tx, r)
+	if err != nil || len(repos) == 0 {
+		return r, false, err // a finder run with no repository yet: leave it to its host
+	}
+	hosts, err := e.eligibleHosts(ctx, tx, r.Account, repos)
+	if err != nil {
+		return r, false, err
+	}
+	needs := runModelNeeds(r)
+	others := slices.DeleteFunc(hosts, func(h string) bool { return h == r.Host })
+	if others, err = capableHosts(ctx, tx, others, needs); err != nil || len(others) == 0 {
+		return r, false, err
+	}
+	if others, err = e.filterDevboxLifetime(ctx, tx, others, r.Account, r.WorkflowID, at); err != nil {
+		return r, false, err
+	}
+	var candidates []string
+	for _, h := range others {
+		ready, err := retryHostReady(ctx, tx, h, at)
+		if errors.Is(err, pgx.ErrNoRows) || err == nil && !ready {
+			continue
+		}
+		if err != nil {
+			return r, false, err
+		}
+		locked, err := tryLockQueue(ctx, tx, h)
+		if err != nil {
+			return r, false, err
+		}
+		if locked {
+			candidates = append(candidates, h)
+		}
+	}
+	if len(candidates) == 0 {
+		return r, false, nil
+	}
+	priority := r.Priority
+	if r.StartedByHand {
+		priority = PriorityImmediate
+	}
+	to, err := e.firstWithRoom(ctx, tx, candidates, needs, r.Account, r.ID, r.WorkflowID, repos[0], true, priority)
+	if err != nil || to == "" {
+		return r, false, err
+	}
+	why, err := retryHostNotReady(ctx, tx, r.Host)
+	if err != nil {
+		return r, false, err
+	}
+	why = strings.Replace(why, " was still ", " was ", 1)
+	reason := fmt.Sprintf("%s %d minutes after its start retry was due; %s is connected, reports %s and has room",
+		why, int(at.Sub(since).Minutes()), to, strings.Join(repos, " and "))
+	if err := e.moveRunHost(ctx, tx, r, to, "replace", reason); err != nil {
+		return r, false, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET start_retry_at = $2, start_retry_queued = false, reconnect_wait_due_at = NULL
+		WHERE id = $1`, r.ID, at); err != nil {
+		return r, false, err
+	}
+	moved, err = scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.id = $1", r.ID))
+	return moved, err == nil, err
 }
 
 // A draining or archived host takes no retries, and an intermittent host is ready only while available at at

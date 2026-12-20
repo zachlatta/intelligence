@@ -1761,6 +1761,9 @@ func (e runEvent) Line() string {
 		return "Start failed; retry queued: " + e.Text
 	case "start_retry_sent":
 		return "Retry sent: " + e.Text
+	case "moved":
+		// "moved from host-a to host-b: why", "set to host auto: …", "kept on host-a, …"
+		return "Host " + e.Text
 	}
 	return e.Kind + " " + e.Text
 }
