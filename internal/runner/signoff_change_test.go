@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"net/url"
 	"os"
 	"os/exec"
@@ -53,6 +54,7 @@ func newCPRepo(t *testing.T) *cpRepo {
 	r.base = r.git("rev-parse", "HEAD")
 	r.git("update-ref", "-m", "clone: from origin", "refs/remotes/origin/main", r.base)
 	r.git("checkout", "-q", "-b", "wf-task")
+	r.git("config", "--local", startBaseKey, r.base) // as Prepare records it
 	return r
 }
 
@@ -103,9 +105,13 @@ func (r *cpRepo) commitOn(parents []string, changes map[string]string) string {
 	if len(parents) > 0 {
 		run("read-tree", parents[0])
 	}
-	for name, body := range changes {
+	for name, body := range changes { // deletions first, so a folder can become a file
 		if body == deleted {
 			run("update-index", "--force-remove", "--", name)
+		}
+	}
+	for name, body := range changes {
+		if body == deleted {
 			continue
 		}
 		f := filepath.Join(r.t.TempDir(), "blob")
@@ -349,6 +355,24 @@ func TestSignoffChangeOverlappingDivergence(t *testing.T) {
 			r.write("internal/auth/token.go", "package auth // run\n")
 			r.commitAll("auth")
 		}, "internal/auth/token.go"},
+		// A file on one side where the other has a folder: no path is equal, but they collide.
+		{"run adds under a path main adds as a file", map[string]string{"docs/guide": "main's file\n"}, func(r *cpRepo) {
+			r.write("docs/guide/page.md", "run's page\n")
+			r.commitAll("page")
+		}, "docs/guide"},
+		{"run's untracked file under a path main adds as a file", map[string]string{"docs/guide": "main's file\n"}, func(r *cpRepo) {
+			r.write("docs/guide/page.md", "run's page\n")
+		}, "docs/guide"},
+		{"run adds a file where main adds a folder", map[string]string{"docs/guide/page.md": "main's page\n"}, func(r *cpRepo) {
+			r.write("docs/guide", "run's file\n")
+			r.commitAll("file")
+		}, "docs/guide"},
+		{"main renames a file to a folder the run adds under", map[string]string{"docs/a.md": deleted, "docs/guide": "# A\n\nfirst\n"}, func(r *cpRepo) {
+			r.write("docs/guide/page.md", "run's page\n")
+		}, "docs/guide"},
+		{"run renames a file to a path main adds under", map[string]string{"docs/guide/page.md": "main's page\n"}, func(r *cpRepo) {
+			r.git("mv", "docs/a.md", "docs/guide")
+		}, "docs/guide"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -360,6 +384,40 @@ func TestSignoffChangeOverlappingDivergence(t *testing.T) {
 				t.Fatalf("change %+v", m.Change)
 			}
 			wantHuman(t, m.Change, "overlap:", tc.path)
+		})
+	}
+}
+
+// Paths that only share a name prefix, not a folder, do not collide; nor does a folder turned into
+// a file that already landed as it is.
+func TestSignoffChangeNoPrefixCollision(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		main map[string]string
+		run  func(r *cpRepo)
+	}{
+		{"main's file beside the run's folder", map[string]string{"docs/guide": "main's file\n"}, func(r *cpRepo) {
+			r.write("docs/guide-2/page.md", "run's page\n")
+		}},
+		{"main's folder beside the run's file", map[string]string{"docs/guide-2/page.md": "main's page\n"}, func(r *cpRepo) {
+			r.write("docs/guide", "run's file\n")
+		}},
+		{"main's dotted sibling", map[string]string{"docs/guide.md": "main's file\n"}, func(r *cpRepo) {
+			r.write("docs/guide/page.md", "run's page\n")
+		}},
+		{"a folder turned into a file, landed as it is", map[string]string{"docs/a.md": deleted, "docs": "now a file\n"}, func(r *cpRepo) {
+			r.git("rm", "-q", "docs/a.md")
+			r.write("docs", "now a file\n")
+			r.commitAll("folder to file")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r := newCPRepo(t)
+			r.mainCommit(tc.main)
+			tc.run(r)
+			wantAuto(t, r.checkpoint().Change)
 		})
 	}
 }
@@ -567,5 +625,205 @@ func TestRestoredBase(t *testing.T) {
 	}
 	if got := restoredBase(io); len(got) != 1 || got[0] != base {
 		t.Fatalf("restored base %v", got)
+	}
+}
+
+// upstream is a bare origin whose main has commits A then B; it returns the bare repository's
+// directory, its file URL and the two commits.
+func upstream(t *testing.T) (bare, u, a, b string) {
+	t.Helper()
+	root := t.TempDir()
+	src := filepath.Join(root, "src")
+	bare = filepath.Join(root, "app.git")
+	gitT(t, root, "init", "-q", "-b", "main", src)
+	if err := os.WriteFile(filepath.Join(src, "README.md"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitT(t, src, "add", ".")
+	gitT(t, src, "commit", "-q", "-m", "A")
+	a = gitT(t, src, "rev-parse", "HEAD")
+	if err := os.WriteFile(filepath.Join(src, "schema.sql"), []byte("CREATE TABLE t (id int);\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitT(t, src, "add", ".")
+	gitT(t, src, "commit", "-q", "-m", "B")
+	b = gitT(t, src, "rev-parse", "HEAD")
+	gitT(t, root, "clone", "-q", "--bare", src, bare)
+	return bare, (&url.URL{Scheme: "file", Path: bare}).String(), a, b
+}
+
+// preparedRun is a run's checkout as Prepare makes it (a fresh partial clone of u, on its own
+// branch from origin/main) with an untracked docs file, and the config to checkpoint it with.
+func preparedRun(t *testing.T, u string) (*Config, Status) {
+	t.Helper()
+	c := testConfig(t, u)
+	c.Environ = append(c.Environ, "HOME="+t.TempDir(), "GIT_AUTHOR_NAME=a", "GIT_AUTHOR_EMAIL=a@example.com", "GIT_COMMITTER_NAME=a", "GIT_COMMITTER_EMAIL=a@example.com")
+	if err := os.MkdirAll(c.IO, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	st, err := Prepare(t.Context(), c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(st.Repo, "docs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(st.Repo, "docs", "guide.md"), []byte("# Guide\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return c, st
+}
+
+func checkpointOf(t *testing.T, c *Config, st Status) Meta {
+	t.Helper()
+	m, err := WriteCheckpoint(t.Context(), c.gitEnv(), st.Repo, st.Base, filepath.Join(t.TempDir(), "cp"), restoredBase(c.IO)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+// Upstream main goes A → B, the run is cloned at B, then main is reset to A and the run fetches:
+// a fresh clone's origin/main has no reflog entry for B, so only the start base Prepare recorded
+// shows the reset. Without it, B's migration would be the run's change and might be approved.
+func TestSignoffChangeFreshCloneMainReset(t *testing.T) {
+	t.Parallel()
+	bare, u, a, b := upstream(t)
+	c, st := preparedRun(t, u)
+	if st.Head != b {
+		t.Fatalf("cut from %s, want %s", st.Head, b)
+	}
+	gitT(t, bare, "update-ref", "refs/heads/main", a)
+	if _, err := git(t.Context(), c.gitEnv(), st.Repo, "fetch", "-q", "origin"); err != nil {
+		t.Fatal(err)
+	}
+	// The premise: the reflog does not remember B.
+	if log, _ := git(t.Context(), c.gitEnv(), st.Repo, "reflog", "show", "--format=%H", "refs/remotes/origin/main", "--"); strings.Contains(log, b) {
+		t.Fatalf("origin/main's reflog remembers B: %s", log)
+	}
+	m := checkpointOf(t, c, st)
+	if m.StartBase != b || m.BaseCommit != a {
+		t.Fatalf("checkpoint start base %s, base commit %s", m.StartBase, m.BaseCommit)
+	}
+	wantHuman(t, m.Change, "ancestry:", short(b), "reset")
+}
+
+// Main moved forward after the clone: the start base is on it, so nothing is held.
+func TestSignoffChangeFreshCloneMainFastForward(t *testing.T) {
+	t.Parallel()
+	bare, u, _, b := upstream(t)
+	c, st := preparedRun(t, u)
+	other := filepath.Join(t.TempDir(), "other")
+	gitT(t, filepath.Dir(other), "clone", "-q", u, other)
+	if err := os.WriteFile(filepath.Join(other, "NOTES.md"), []byte("later\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitT(t, other, "add", ".")
+	gitT(t, other, "commit", "-q", "-m", "C")
+	gitT(t, other, "push", "-q", "origin", "HEAD:main")
+	if _, err := git(t.Context(), c.gitEnv(), st.Repo, "fetch", "-q", "origin"); err != nil {
+		t.Fatal(err)
+	}
+	m := checkpointOf(t, c, st)
+	if m.StartBase != b || m.BaseCommit != gitT(t, bare, "rev-parse", "main") {
+		t.Fatalf("checkpoint %+v", m)
+	}
+	wantFiles(t, m.Change, map[string]string{"docs/guide.md": "A"})
+	wantAuto(t, m.Change)
+}
+
+// The start base record missing, blank, not a commit id, naming a commit the checkout lacks, or
+// unreadable: the run's base is not verified, so the change is held.
+func TestSignoffChangeStartBaseEvidence(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		set  func(t *testing.T, repo string)
+		why  string
+	}{
+		{"missing", func(t *testing.T, repo string) { gitT(t, repo, "config", "--local", "--unset", startBaseKey) }, "no record"},
+		{"blank", func(t *testing.T, repo string) { gitT(t, repo, "config", "--local", startBaseKey, "") }, "no record"},
+		{"not a commit id", func(t *testing.T, repo string) { gitT(t, repo, "config", "--local", startBaseKey, "main") }, "not a commit id"},
+		{"a commit the checkout lacks", func(t *testing.T, repo string) {
+			gitT(t, repo, "config", "--local", startBaseKey, strings.Repeat("ab", 20))
+		}, "abababababab"},
+		{"two records", func(t *testing.T, repo string) {
+			gitT(t, repo, "config", "--local", "--add", startBaseKey, strings.Repeat("ab", 20))
+		}, "could not be read"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, u, _, _ := upstream(t)
+			c, st := preparedRun(t, u)
+			tc.set(t, st.Repo)
+			wantHuman(t, checkpointOf(t, c, st).Change, "ancestry:", tc.why)
+		})
+	}
+	// A checkout the runner prepared before it recorded a start base (a volume that outlived its
+	// container) is held the same way.
+	r := newCPRepo(t)
+	r.git("config", "--local", "--unset", startBaseKey)
+	wantHuman(t, r.checkpoint().Change, "ancestry:", "no record")
+}
+
+// The start base goes with the run's checkpoint and is restored with it, so a reset before the
+// container was lost still shows after; a checkpoint without one (from an older runner) restores
+// none, and is held.
+func TestSignoffChangeStartBaseSurvivesRestore(t *testing.T) {
+	t.Parallel()
+	bare, u, a, b := upstream(t)
+	c, st := preparedRun(t, u)
+	out := filepath.Join(t.TempDir(), "cp")
+	m, err := WriteCheckpoint(t.Context(), c.gitEnv(), st.Repo, st.Base, out)
+	if err != nil || m.StartBase != b || m.Diff == nil {
+		t.Fatalf("checkpoint %+v, %v", m, err)
+	}
+	got, err := ReadMeta(out)
+	if err != nil || got.StartBase != b {
+		t.Fatalf("meta.json start base %q, %v", got.StartBase, err)
+	}
+	gitT(t, bare, "update-ref", "refs/heads/main", a)
+	restoreInto := func(meta Meta) (*Config, Status) {
+		fresh := testConfig(t, u)
+		fresh.Environ = c.Environ
+		dir := filepath.Join(fresh.IO, RestoreName)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		mb, _ := json.Marshal(meta)
+		if err := os.WriteFile(filepath.Join(dir, MetaName), mb, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		d, _ := os.ReadFile(filepath.Join(out, DiffName))
+		if err := os.WriteFile(filepath.Join(dir, DiffName), d, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		st2, err := Prepare(t.Context(), fresh)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fresh, st2
+	}
+	// Restored after main was reset to A: the fresh clone was cut from A, but the run started at B.
+	meta := m
+	meta.Head = a // the run had no commits of its own; restore puts back its uncommitted work on A
+	fresh, st2 := restoreInto(meta)
+	if sb := gitT(t, st2.Repo, "config", "--local", "--get", startBaseKey); sb != b {
+		t.Fatalf("restored start base %q, want %s", sb, b)
+	}
+	wantHuman(t, checkpointOf(t, fresh, st2).Change, "ancestry:", short(b))
+	// An older checkpoint with no start base restores none.
+	meta.StartBase = ""
+	fresh, st2 = restoreInto(meta)
+	wantHuman(t, checkpointOf(t, fresh, st2).Change, "ancestry:", "no record")
+}
+
+// A reflog that cannot be read, or whose existence cannot be, holds the change rather than being
+// skipped (here, a directory git cannot read as a repository at all).
+func TestResetHoldsUnreadableReflog(t *testing.T) {
+	t.Parallel()
+	hold := resetHolds(t.Context(), os.Environ(), t.TempDir(), "origin/main", strings.Repeat("ab", 20), nil)
+	if len(hold) != 1 || !strings.Contains(hold[0], "reflog") {
+		t.Fatalf("holds %v", hold)
 	}
 }

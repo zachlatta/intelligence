@@ -157,7 +157,7 @@ func TestRunContainerRoutes(t *testing.T) {
 			Files        []checkpointFileJSON `json:"files"`
 		}
 		_ = json.Unmarshal(post("/api/v2/runs/"+run+"/checkpoints", `{"container_id":"`+c0+`","reason":"next","step":1,"head":"`+head+`",
-			"branch":"wf-task-1","base":"main","base_commit":"`+head1+`","files":[`+strings.Join(fs, ",")+`]}`, hdr(keyA, root), http.StatusCreated), &out)
+			"branch":"wf-task-1","base":"main","base_commit":"`+head1+`","start_base":"`+head1+`","files":[`+strings.Join(fs, ",")+`]}`, hdr(keyA, root), http.StatusCreated), &out)
 		return out.CheckpointID, out.Files
 	}
 	put := func(u string, b []byte) {
@@ -182,8 +182,9 @@ func TestRunContainerRoutes(t *testing.T) {
 	if s3.count() != 2 {
 		t.Fatalf("%d objects in the bucket", s3.count())
 	}
-	// A bad checkpoint: no files, a short head, a diff twice, a URL given.
+	// A bad checkpoint: no files, a short head, a diff twice, a URL given, a start base that is no commit id.
 	for _, body := range []string{
+		`{"container_id":"` + c0 + `","reason":"next","head":"` + head2 + `","start_base":"main","files":[{"kind":"bundle","bytes":1,"sha256":"` + sha256Hex(bundle) + `"}]}`,
 		`{"container_id":"` + c0 + `","reason":"next","head":"` + head2 + `","files":[]}`,
 		`{"container_id":"` + c0 + `","reason":"next","head":"abc","files":[{"kind":"bundle","bytes":1,"sha256":"` + sha256Hex(bundle) + `"}]}`,
 		`{"container_id":"` + c0 + `","reason":"later","head":"` + head2 + `","files":[{"kind":"bundle","bytes":1,"sha256":"` + sha256Hex(bundle) + `"}]}`,
@@ -204,10 +205,11 @@ func TestRunContainerRoutes(t *testing.T) {
 		CheckpointID string               `json:"checkpoint_id"`
 		Head         string               `json:"head"`
 		Branch       string               `json:"branch"`
+		StartBase    string               `json:"start_base"`
 		Files        []checkpointFileJSON `json:"files"`
 	}
 	_ = json.Unmarshal(post("/api/v2/runs/"+run+"/checkpoints/latest", `{"container_id":"`+c1+`"}`, hdr(keyA, root), http.StatusOK), &latest)
-	if latest.CheckpointID != id1 || latest.Head != head2 || latest.Branch != "wf-task-1" || len(latest.Files) != 2 {
+	if latest.CheckpointID != id1 || latest.Head != head2 || latest.Branch != "wf-task-1" || latest.StartBase != head1 || len(latest.Files) != 2 {
 		t.Fatalf("latest %+v", latest)
 	}
 	resp, err := s3.srv.Client().Get(latest.Files[0].URL)

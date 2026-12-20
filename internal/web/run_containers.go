@@ -266,7 +266,7 @@ type checkpointFileJSON struct {
 }
 
 // createCheckpoint is POST /api/v2/runs/{id}/checkpoints {"container_id", "reason", "step", "head",
-// "branch", "base", "base_commit", "files": [{"kind": "bundle"|"diff", "bytes", "sha256"}]} with
+// "branch", "base", "base_commit", "start_base", "files": [{"kind": "bundle"|"diff", "bytes", "sha256"}]} with
 // the container's run credential: it records the checkpoint's files and answers 201
 // {"checkpoint_id", "files": [{"kind", "bytes", "sha256", "url"}]}, each url a presigned PUT good
 // for an hour. Complete it once every file is uploaded.
@@ -280,6 +280,7 @@ func (a *app) createCheckpoint(acct accounts.Account, host string) http.HandlerF
 			Branch      string               `json:"branch"`
 			Base        string               `json:"base"`
 			BaseCommit  string               `json:"base_commit"`
+			StartBase   string               `json:"start_base"`
 			Files       []checkpointFileJSON `json:"files"`
 		}
 		if !decodeJSON(w, r, &in) || !a.checkpointsConfigured(w) {
@@ -287,7 +288,8 @@ func (a *app) createCheckpoint(acct accounts.Account, host string) http.HandlerF
 		}
 		bad := !checkpointReasons[in.Reason] || !gitSHARE.MatchString(in.Head) || len(in.Files) == 0 || len(in.Files) > 2 ||
 			(in.Branch != "" && !gitRefNameRE.MatchString(in.Branch)) || (in.Base != "" && !gitRefNameRE.MatchString(in.Base)) ||
-			(in.BaseCommit != "" && !gitSHARE.MatchString(in.BaseCommit)) || (in.Step != nil && *in.Step < 0)
+			(in.BaseCommit != "" && !gitSHARE.MatchString(in.BaseCommit)) || (in.StartBase != "" && !gitSHARE.MatchString(in.StartBase)) ||
+			(in.Step != nil && *in.Step < 0)
 		seen := map[string]bool{}
 		for _, f := range in.Files {
 			if (f.Kind != "bundle" && f.Kind != "diff") || seen[f.Kind] || f.Bytes <= 0 || f.Bytes > maxCheckpointBytes ||
@@ -302,7 +304,7 @@ func (a *app) createCheckpoint(acct accounts.Account, host string) http.HandlerF
 		}
 		runID := r.PathValue("id")
 		if collecting(r) {
-			a.createCollectCheckpoint(w, r, acct, host, runID, in.ContainerID, in.Reason, in.Head, in.Branch, in.Base, in.BaseCommit, in.Files)
+			a.createCollectCheckpoint(w, r, acct, host, runID, in.ContainerID, in.Reason, in.Head, in.Branch, in.Base, in.BaseCommit, in.StartBase, in.Files)
 			return
 		}
 		cred, ok := a.runRoot(w, r, host, runID, in.ContainerID)
@@ -321,10 +323,10 @@ func (a *app) createCheckpoint(acct accounts.Account, host string) http.HandlerF
 				key := fmt.Sprintf("run-checkpoints/%d/%s/%s/%s", acct.ID, runID, cp, f.Kind)
 				if _, err := tx.Exec(r.Context(), `INSERT INTO run_artifacts
 					(checkpoint_id, account_id, run_id, kind, reason, step, host, container_id, generation, head, branch, base,
-					 base_commit, object_key, bytes, sha256, created_at, expires_at)
-					VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)`,
+					 base_commit, object_key, bytes, sha256, created_at, expires_at, start_base)
+					VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)`,
 					cp, acct.ID, runID, f.Kind, in.Reason, in.Step, host, in.ContainerID, cred.Generation, in.Head, in.Branch, in.Base,
-					in.BaseCommit, key, f.Bytes, f.SHA256, now, now.Add(checkpointKeep)); err != nil {
+					in.BaseCommit, key, f.Bytes, f.SHA256, now, now.Add(checkpointKeep), in.StartBase); err != nil {
 					return err
 				}
 				u, err := store.PresignPut(key, checkpointURLTTL)
@@ -348,7 +350,7 @@ func (a *app) createCheckpoint(acct accounts.Account, host string) http.HandlerF
 // createCollectCheckpoint is createCheckpoint for an ended run's removal (collectAuth): the
 // reason must be collect, and the container may have one only.
 func (a *app) createCollectCheckpoint(w http.ResponseWriter, r *http.Request, acct accounts.Account, host, runID, container, reason, head,
-	branch, base, baseCommit string, files []checkpointFileJSON) {
+	branch, base, baseCommit, startBase string, files []checkpointFileJSON) {
 	if reason != "collect" {
 		workflowMessage(w, http.StatusBadRequest, "a removal records only its collect checkpoint")
 		return
@@ -385,10 +387,10 @@ func (a *app) createCollectCheckpoint(w http.ResponseWriter, r *http.Request, ac
 			key := fmt.Sprintf("run-checkpoints/%d/%s/%s/%s", acct.ID, runID, cp, f.Kind)
 			if _, err := tx.Exec(r.Context(), `INSERT INTO run_artifacts
 				(checkpoint_id, account_id, run_id, kind, reason, step, host, container_id, generation, head, branch, base,
-				 base_commit, object_key, bytes, sha256, created_at, expires_at)
-				VALUES ($1, $2, $3, $4, 'collect', NULL, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
+				 base_commit, object_key, bytes, sha256, created_at, expires_at, start_base)
+				VALUES ($1, $2, $3, $4, 'collect', NULL, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)`,
 				cp, acct.ID, runID, f.Kind, host, container, gen, head, branch, base,
-				baseCommit, key, f.Bytes, f.SHA256, now, now.Add(checkpointKeep)); err != nil {
+				baseCommit, key, f.Bytes, f.SHA256, now, now.Add(checkpointKeep), startBase); err != nil {
 				return err
 			}
 			u, err := store.PresignPut(key, checkpointURLTTL)
@@ -489,7 +491,7 @@ func (a *app) completeCheckpoint(acct accounts.Account, host string) http.Handle
 
 // latestCheckpoint is POST /api/v2/runs/{id}/checkpoints/latest {"container_id"} with the
 // container's run credential: the run's newest complete, unexpired checkpoint, 200
-// {"checkpoint_id", "head", "branch", "base", "base_commit", "files": [{"kind", "bytes",
+// {"checkpoint_id", "head", "branch", "base", "base_commit", "start_base", "files": [{"kind", "bytes",
 // "sha256", "url"}]} with presigned GETs good for an hour, or 404 when it has none.
 func (a *app) latestCheckpoint(_ accounts.Account, host string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -503,12 +505,12 @@ func (a *app) latestCheckpoint(_ accounts.Account, host string) http.HandlerFunc
 		if _, ok := a.runRoot(w, r, host, runID, in.ContainerID); !ok {
 			return
 		}
-		var cp, head, branch, base, baseCommit string
-		err := a.cfg.DB.QueryRow(r.Context(), `SELECT checkpoint_id::text, head, branch, base, base_commit FROM run_artifacts a
+		var cp, head, branch, base, baseCommit, startBase string
+		err := a.cfg.DB.QueryRow(r.Context(), `SELECT checkpoint_id::text, head, branch, base, base_commit, start_base FROM run_artifacts a
 			WHERE run_id = $1 AND expires_at > $2
-			GROUP BY checkpoint_id, head, branch, base, base_commit
+			GROUP BY checkpoint_id, head, branch, base, base_commit, start_base
 			HAVING bool_and(uploaded_at IS NOT NULL)
-			ORDER BY max(created_at) DESC LIMIT 1`, runID, a.now()).Scan(&cp, &head, &branch, &base, &baseCommit)
+			ORDER BY max(created_at) DESC LIMIT 1`, runID, a.now()).Scan(&cp, &head, &branch, &base, &baseCommit, &startBase)
 		if errors.Is(err, pgx.ErrNoRows) {
 			workflowMessage(w, http.StatusNotFound, "this run has no checkpoint")
 			return
@@ -539,7 +541,7 @@ func (a *app) latestCheckpoint(_ accounts.Account, host string) http.HandlerFunc
 			return
 		}
 		w.Header().Set("Cache-Control", "no-store")
-		writeJSON(w, map[string]any{"checkpoint_id": cp, "head": head, "branch": branch, "base": base, "base_commit": baseCommit, "files": files})
+		writeJSON(w, map[string]any{"checkpoint_id": cp, "head": head, "branch": branch, "base": base, "base_commit": baseCommit, "start_base": startBase, "files": files})
 	}
 }
 

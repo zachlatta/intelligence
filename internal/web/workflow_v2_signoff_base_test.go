@@ -56,6 +56,7 @@ func TestV2SignoffReviewsOnlyTheRunsChangeAfterMainMoves(t *testing.T) {
 	g := newV2Rig(t)
 	wf := g.workflow("Write docs", signoffDefinition(g.repo, "risk", false))
 	run, work := g.startedRun(wf, "Document it")
+	start := e2eGit(t, work, "rev-parse", "origin/main")
 	g.commit(work, "docs/guide.md", "# Guide\n\nRun the tests before you push.\n")
 	g.landElsewhere(map[string]string{
 		"internal/db/migrations/20261205T0600_add_table.sql": "CREATE TABLE t (id int);\n",
@@ -72,6 +73,36 @@ func TestV2SignoffReviewsOnlyTheRunsChangeAfterMainMoves(t *testing.T) {
 	}
 	if status, _, step := g.run(run); status != workflow.Running || step != 2 {
 		t.Fatalf("after the auto approval the run is %s at step %d", status, step)
+	}
+	// The checkpoint the server keeps carries the commit the run started from, for a restore.
+	var kept string
+	if err := g.d.Owner.QueryRow(t.Context(), `SELECT start_base FROM run_artifacts WHERE run_id = $1 AND kind = 'bundle'`, run).Scan(&kept); err != nil || kept != start {
+		t.Fatalf("the checkpoint's start base %q (%v), want %s", kept, err, start)
+	}
+}
+
+// Main is reset under the run (it was cut from a commit main then dropped, and fetched since): a
+// fresh clone's reflog does not remember the dropped commit, but the start base the runner recorded
+// does, so the sign-off needs Zach rather than counting the dropped migration as the run's.
+func TestV2SignoffHoldsWhenMainIsResetUnderAFreshClone(t *testing.T) {
+	t.Parallel()
+	g := newV2Rig(t)
+	g.landElsewhere(map[string]string{"internal/db/migrations/20261205T0600_add_table.sql": "CREATE TABLE t (id int);\n"})
+	wf := g.workflow("Write docs", signoffDefinition(g.repo, "risk", false))
+	run, work := g.startedRun(wf, "Document it")
+	dropped := e2eGit(t, work, "rev-parse", "origin/main")
+	bare := strings.TrimPrefix(g.repo, "file://")
+	e2eGit(t, bare, "update-ref", "refs/heads/main", dropped+"^")
+	e2eGit(t, work, "fetch", "-q", "origin")
+	g.commit(work, "docs/guide.md", "# Guide\n")
+	g.workMove(run, `{"move":"next","summary":"wrote the guide"}`)
+	g.deliver()
+	decision, reasons, _ := g.review(run)
+	if why := strings.Join(reasons, "; "); decision != "human" || !strings.Contains(why, "ancestry: origin/main no longer contains "+dropped[:12]) {
+		t.Fatalf("review %s %v", decision, reasons)
+	}
+	if status, _, step := g.run(run); status != workflow.Running || step != 1 {
+		t.Fatalf("after the review the run is %s at step %d", status, step)
 	}
 }
 

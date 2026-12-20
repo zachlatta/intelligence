@@ -136,8 +136,11 @@ type Meta struct {
 	Branch     string `json:"branch"`      // the checked-out branch ("" when detached)
 	Base       string `json:"base"`        // the base branch on origin
 	BaseCommit string `json:"base_commit"` // origin/<base> when written: the bundle's prerequisite
-	Bundle     *File  `json:"bundle,omitempty"`
-	Diff       *File  `json:"diff,omitempty"`
+	// StartBase is the commit of origin/<base> the run started from (startBaseKey), carried through
+	// checkpoints and restores so a review can tell a base branch reset under the run.
+	StartBase string `json:"start_base,omitempty"`
+	Bundle    *File  `json:"bundle,omitempty"`
+	Diff      *File  `json:"diff,omitempty"`
 	// Change is what the run would land (its commits and uncommitted work) since its merge base with
 	// BaseCommit, as a V2 sign-off classifies it; nil when there is no base commit to compare with.
 	Change *signoff.Diff `json:"change,omitempty"`
@@ -478,6 +481,11 @@ func Prepare(ctx context.Context, c *Config) (Status, error) {
 	if _, err := git(ctx, env, tmp, "checkout", "--no-track", "-B", c.Branch, "refs/remotes/origin/"+base); err != nil {
 		return st, err
 	}
+	// The commit the run starts from, for its sign-off reviews (startBaseKey).
+	start, err := git(ctx, env, tmp, "rev-parse", "--verify", "refs/remotes/origin/"+base+"^{commit}")
+	if err != nil {
+		return st, err
+	}
 	if m, ok, err := readRestore(c.IO); err != nil {
 		return st, err
 	} else if ok {
@@ -486,6 +494,15 @@ func Prepare(ctx context.Context, c *Config) (Status, error) {
 			return st, fmt.Errorf("restoring checkpoint %s: %w", short(m.Head), err)
 		}
 		st.Restored = m.Head
+		// The run started where its checkpoint says; one from before start bases were kept says
+		// nothing, which holds its reviews.
+		start = ""
+		if shaRE.MatchString(m.StartBase) {
+			start = m.StartBase
+		}
+	}
+	if err := setStartBase(ctx, env, tmp, start); err != nil {
+		return st, err
 	}
 	if err := os.Rename(tmp, repo); err != nil {
 		return st, err
@@ -657,8 +674,12 @@ func WriteCheckpoint(ctx context.Context, env []string, repo, base, out string, 
 		return m, err
 	}
 	diff, err := gitBytes(ctx, ienv, repo, "diff", "--cached", "--binary", "--no-color", "--no-ext-diff", "HEAD")
+	start, startErr := readStartBase(ctx, env, repo)
+	if startErr == nil && shaRE.MatchString(start) {
+		m.StartBase = start
+	}
 	if err == nil && m.BaseCommit != "" {
-		m.Change, err = reviewChange(ctx, env, ienv, repo, "origin/"+m.Base, head, m.BaseCommit, earlier)
+		m.Change, err = reviewChange(ctx, env, ienv, repo, "origin/"+m.Base, head, m.BaseCommit, start, startErr, earlier)
 	}
 	_ = os.Remove(idx)
 	if err != nil {

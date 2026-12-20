@@ -783,7 +783,7 @@ func (m *Manager) fetchRestore(ctx context.Context, r *run, dir string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	meta := Meta{Head: cp.Head, Branch: cp.Branch, Base: cp.Base, BaseCommit: cp.BaseCommit}
+	meta := Meta{Head: cp.Head, Branch: cp.Branch, Base: cp.Base, BaseCommit: cp.BaseCommit, StartBase: cp.StartBase}
 	for _, f := range cp.Files {
 		var file string
 		switch f.Kind {

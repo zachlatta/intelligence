@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"path"
 	"slices"
 	"strings"
 
@@ -19,17 +20,81 @@ import (
 // bundle and delivery still go from the tip (Meta.BaseCommit); only the review reads from the
 // merge base. Where the run's own change cannot be told apart with confidence, the change is held
 // for a human (signoff.Diff.Hold) and nothing about it is approved automatically.
+//
+// A base branch reset under the run (main moved back, or rewritten, after the run was cut from it)
+// would make commits main dropped look like the run's. The reflog of origin/<base> cannot show it
+// alone: a fresh clone starts with no entry for where the branch was. So Prepare records the commit
+// the run started from in the checkout's git config (startBaseKey), every checkpoint carries it
+// (Meta.StartBase), a restore puts it back, and the review holds the change when the record is
+// missing, is not a commit id, names a commit the checkout lacks, or origin/<base> no longer
+// contains it.
+
+// startBaseKey is the checkout's git config key holding the commit of origin/<base> the run
+// started from.
+const startBaseKey = "intelligence.startBase"
 
 // maxHolds bounds the reasons one kind of doubt adds.
 const maxHolds = 3
 
+// maxInvolved bounds the paths an overlap check compares; past it the change is held.
+const maxInvolved = 1000
+
+// setStartBase records sha as the commit the run started from in repo ("" records that it is
+// unknown, which holds every review).
+func setStartBase(ctx context.Context, env []string, repo, sha string) error {
+	_, err := git(ctx, env, repo, "config", "--local", "--replace-all", startBaseKey, sha)
+	return err
+}
+
+// readStartBase is the commit the run started from as repo records it ("" when it records none);
+// more than one record is an error.
+func readStartBase(ctx context.Context, env []string, repo string) (string, error) {
+	out, code := gitCode(ctx, env, repo, "config", "--local", "--get-all", startBaseKey)
+	switch {
+	case code == 1:
+		return "", nil
+	case code != 0:
+		return "", fmt.Errorf("git config exited %d", code)
+	case strings.Contains(out, "\n"):
+		return "", errors.New("it is recorded more than once")
+	}
+	return out, nil
+}
+
+// gitCode runs git and returns its output and exit code (-1 when it did not run).
+func gitCode(ctx context.Context, env []string, repo string, args ...string) (string, int) {
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir, cmd.Env = repo, env
+	out, err := cmd.Output()
+	var ee *exec.ExitError
+	switch {
+	case err == nil:
+		return strings.TrimSpace(string(out)), 0
+	case errors.As(err, &ee):
+		return "", ee.ExitCode()
+	}
+	return "", -1
+}
+
 // reviewChange reads the change a sign-off reviews from the checkout: from the merge base of head
 // and baseCommit (origin/<base> as ref names it) to the index ienv names (HEAD and the uncommitted
-// work). earlier are base commits the run had before (a restored checkpoint's), which baseCommit
-// must still contain. Doubts about the ancestry become Hold reasons, never a failed checkpoint;
+// work). start is the commit the run started from (startBaseKey; startErr when it could not be
+// read) and earlier other base commits the run had (a restored checkpoint's): baseCommit must
+// still contain each. Doubts about the ancestry become Hold reasons, never a failed checkpoint;
 // a change that cannot be read at all is an error.
-func reviewChange(ctx context.Context, env, ienv []string, repo, ref, head, baseCommit string, earlier []string) (*signoff.Diff, error) {
-	from, hold := changeBase(ctx, env, repo, ref, head, baseCommit, earlier)
+func reviewChange(ctx context.Context, env, ienv []string, repo, ref, head, baseCommit, start string, startErr error, earlier []string) (*signoff.Diff, error) {
+	var hold []string
+	switch {
+	case startErr != nil:
+		hold = append(hold, "ancestry: the record of the commit this run started from could not be read: "+startErr.Error())
+	case start == "":
+		hold = append(hold, "ancestry: the checkout has no record of the commit this run started from, so a reset of "+ref+
+			" under the run cannot be ruled out")
+	default:
+		earlier = append([]string{start}, earlier...)
+	}
+	from, ancestry := changeBase(ctx, env, repo, ref, head, baseCommit, earlier)
+	hold = append(hold, ancestry...)
 	d, err := readChange(ctx, ienv, repo, from)
 	if err != nil {
 		return nil, err
@@ -89,15 +154,23 @@ func mergeBases(ctx context.Context, env []string, repo, a, b string) ([]string,
 	return bases, nil
 }
 
-// resetHolds says why ref was reset under the run: a commit it pointed at before (in its reflog,
-// which a fresh clone starts, or among earlier) that baseCommit does not contain, or that the
-// checkout lacks.
+// resetHolds says why ref was reset under the run: a commit it pointed at before (earlier, then
+// its reflog when it has one) that baseCommit does not contain, or that the checkout lacks. A
+// reflog that exists but cannot be read is a reason too.
 func resetHolds(ctx context.Context, env []string, repo, ref, baseCommit string, earlier []string) []string {
-	prior := slices.Clone(earlier)
-	if out, err := git(ctx, env, repo, "reflog", "show", "--format=%H", "-n", "100", "refs/remotes/"+ref, "--"); err == nil {
-		prior = append(prior, strings.Fields(out)...)
-	}
 	var hold []string
+	prior := slices.Clone(earlier)
+	switch _, code := gitCode(ctx, env, repo, "reflog", "exists", "refs/remotes/"+ref); code {
+	case 0:
+		out, err := git(ctx, env, repo, "reflog", "show", "--format=%H", "-n", "100", "refs/remotes/"+ref, "--")
+		if err != nil {
+			hold = append(hold, "ancestry: the reflog of "+ref+" could not be read: "+err.Error())
+		}
+		prior = append(prior, strings.Fields(out)...)
+	case 1: // no reflog: the start base is the evidence
+	default:
+		hold = append(hold, "ancestry: whether "+ref+" has a reflog could not be read")
+	}
 	seen := map[string]bool{}
 	for _, p := range prior {
 		if seen[p] || p == baseCommit {
@@ -105,7 +178,7 @@ func resetHolds(ctx context.Context, env []string, repo, ref, baseCommit string,
 		}
 		seen[p] = true
 		if !shaRE.MatchString(p) {
-			hold = append(hold, "ancestry: an earlier base of the run is not a commit id")
+			hold = append(hold, "ancestry: a recorded base of the run is not a commit id")
 		} else if _, err := git(ctx, env, repo, "merge-base", "--is-ancestor", p, baseCommit); err != nil {
 			hold = append(hold, fmt.Sprintf("ancestry: %s no longer contains %s, which it pointed at before (a reset or rewritten base branch), "+
 				"so this run's base is not verified", ref, short(p)))
@@ -117,17 +190,19 @@ func resetHolds(ctx context.Context, env []string, repo, ref, baseCommit string,
 	return hold
 }
 
-// overlap says why work the base branch gained since mb overlaps the run's change d: a path
-// both changed (a rename's old path included) where the run's version, in the index ienv names,
-// differs from baseCommit's and so does its HEAD's. A path where either agrees (the run's work already
-// landed, with or without an edit on top since) is no overlap.
-// A read that fails is a reason too.
+// overlap says why work the base branch gained since mb overlaps the run's change d. The two
+// collide on a path both changed (a rename's old path included), and on a file one side changed
+// where the other changed something inside a folder of that name (a slash-delimited prefix, so
+// docs/guide and docs/guide-2/page.md do not). Such a path is no overlap when the run's version
+// of it, in its work (the index ienv names) or at its HEAD, is baseCommit's: the run's work
+// already landed, with or without an edit on top since. A read that fails is a reason too.
 func overlap(ctx context.Context, env, ienv []string, repo, ref, mb, baseCommit string, d *signoff.Diff) []string {
 	out, err := gitBytes(ctx, env, repo, "diff", "-z", "--name-status", "-M", "--no-ext-diff", mb, baseCommit)
 	if err != nil {
 		return []string{"overlap: what " + ref + " changed since the merge base could not be read: " + err.Error()}
 	}
 	theirs := map[string]bool{}
+	under := map[string][]string{} // a folder → the paths the base branch changed in it
 	fields := strings.Split(strings.TrimRight(string(out), "\x00"), "\x00")
 	for i := 0; i < len(fields) && fields[i] != ""; {
 		n := 1
@@ -136,25 +211,53 @@ func overlap(ctx context.Context, env, ienv []string, repo, ref, mb, baseCommit 
 		}
 		for _, p := range fields[i+1 : min(i+1+n, len(fields))] {
 			theirs[p] = true
+			for dir := path.Dir(p); dir != "." && dir != "/"; dir = path.Dir(dir) {
+				under[dir] = append(under[dir], p)
+			}
 		}
 		i += 1 + n
 	}
-	var both []string
-	for _, f := range d.Files {
-		for _, p := range []string{f.Path, f.OldPath} {
-			if p != "" && theirs[p] && !slices.Contains(both, p) {
-				both = append(both, p)
+	var involved []string
+	seen := map[string]bool{}
+	add := func(ps ...string) {
+		for _, p := range ps {
+			if !seen[p] {
+				seen[p] = true
+				involved = append(involved, p)
 			}
 		}
 	}
-	if len(both) == 0 {
+	for _, f := range d.Files {
+		for _, p := range []string{f.Path, f.OldPath} {
+			if p == "" {
+				continue
+			}
+			if theirs[p] {
+				add(p)
+			}
+			for _, q := range under[p] { // the base branch changed paths inside the run's file's name
+				add(p, q)
+				if len(involved) > maxInvolved {
+					break
+				}
+			}
+			for dir := path.Dir(p); dir != "." && dir != "/"; dir = path.Dir(dir) {
+				if theirs[dir] { // the base branch changed a file named as the run's folder
+					add(p, dir)
+				}
+			}
+		}
+		if len(involved) > maxInvolved {
+			return []string{fmt.Sprintf("overlap: %s changed more than %d paths this run's change collides with; rebase on %s so the review "+
+				"reads only this run's change", ref, maxInvolved, ref)}
+		}
+	}
+	if len(involved) == 0 {
 		return nil
 	}
-	// Main's version is the run's own when it matches the run's work (landed already) or the run's
-	// HEAD (its commit landed, and any edit on top is the run's alone).
 	differs := func(e []string, args ...string) (map[string]bool, error) {
 		out, err := gitBytes(ctx, withEnv(e, "GIT_LITERAL_PATHSPECS=1"), repo,
-			append(append([]string{"diff", "-z", "--name-only", "--no-renames", "--no-ext-diff"}, args...), append([]string{"--"}, both...)...)...)
+			append(append([]string{"diff", "-z", "--name-only", "--no-renames", "--no-ext-diff"}, args...), append([]string{"--"}, involved...)...)...)
 		set := map[string]bool{}
 		for _, p := range strings.Split(string(out), "\x00") {
 			set[p] = true
@@ -163,16 +266,16 @@ func overlap(ctx context.Context, env, ienv []string, repo, ref, mb, baseCommit 
 	}
 	fromWork, err := differs(ienv, "--cached", baseCommit)
 	if err != nil {
-		return []string{"overlap: whether this run's versions of " + listed(both, 10) + " match " + ref + "'s could not be read: " + err.Error()}
+		return []string{"overlap: whether this run's versions of " + listed(involved, 10) + " match " + ref + "'s could not be read: " + err.Error()}
 	}
 	fromHead, err := differs(env, baseCommit, "HEAD")
 	if err != nil {
-		return []string{"overlap: whether this run's commits' versions of " + listed(both, 10) + " match " + ref + "'s could not be read: " + err.Error()}
+		return []string{"overlap: whether this run's commits' versions of " + listed(involved, 10) + " match " + ref + "'s could not be read: " + err.Error()}
 	}
-	both = slices.DeleteFunc(both, func(p string) bool { return !fromWork[p] || !fromHead[p] })
-	if len(both) == 0 {
+	conflicted := slices.DeleteFunc(involved, func(p string) bool { return !fromWork[p] || !fromHead[p] })
+	if len(conflicted) == 0 {
 		return nil
 	}
 	return []string{fmt.Sprintf("overlap: %s also changed %s since the merge base %s, and this run's version differs; "+
-		"rebase on %s so the review reads only this run's change", ref, listed(both, 10), short(mb), ref)}
+		"rebase on %s so the review reads only this run's change", ref, listed(conflicted, 10), short(mb), ref)}
 }

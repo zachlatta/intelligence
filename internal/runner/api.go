@@ -254,6 +254,7 @@ type checkpointRecord struct {
 	Branch       string           `json:"branch"`
 	Base         string           `json:"base"`
 	BaseCommit   string           `json:"base_commit"`
+	StartBase    string           `json:"start_base,omitempty"` // "" from a server before start bases
 	Files        []checkpointFile `json:"files"`
 }
 
@@ -268,7 +269,7 @@ func (a api) createCheckpoint(ctx context.Context, runID string, auth checkpoint
 	var out checkpointRecord
 	name, val := auth.header()
 	err := a.postAs(ctx, "/api/v2/runs/"+runID+"/checkpoints", name, val, map[string]any{"container_id": container, "reason": reason,
-		"step": step, "head": m.Head, "branch": m.Branch, "base": m.Base, "base_commit": m.BaseCommit, "files": files}, &out)
+		"step": step, "head": m.Head, "branch": m.Branch, "base": m.Base, "base_commit": m.BaseCommit, "start_base": m.StartBase, "files": files}, &out)
 	return out, err
 }
 

@@ -2793,10 +2793,17 @@ or `back`):
   as the run's; the checkpoint's bundle, restore and delivery still go from the branch's tip. It
   holds the change for Zach (`signoff.Diff.Hold`, the reasons `ancestry:` and `overlap:`) when that
   is unclear: no merge base or several (a criss-cross merge), a shallow checkout, a base branch
-  that no longer contains a commit it pointed at (its reflog in the run's clone, or the base of the
-  checkpoint the run was restored from), or a file both sides changed where neither the run's work
-  nor its HEAD has the base branch's version (a rename's old path counts; a file the run's work
-  already landed with, edited since or not, does not).
+  reset under the run, or work both sides changed. A reset shows by the commit the run started
+  from: the runner records it in the checkout's git config (`intelligence.startBase`) when it
+  clones, every checkpoint carries it (`run_artifacts.start_base`) and a restore puts it back, since
+  a fresh clone's reflog does not remember where the branch was. The change is held when that record
+  is missing (a checkout or checkpoint from before it was kept), blank, more than one, not a commit
+  id or a commit the checkout lacks, or when `origin/<base>` no longer contains it, its reflog's
+  earlier commits or the restored checkpoint's base; a reflog that cannot be read holds it too.
+  Work overlaps on a path both changed (a rename's old path counts) and on a file one side changed
+  where the other changed something in a folder of that name (`docs/guide` against
+  `docs/guide/page.md`, never `docs/guide-2/page.md`), unless the run's work or its HEAD has the
+  base branch's version of it (its work already landed, edited since or not).
 - **Risk.** Deterministic path rules need Zach for a migration (`migrations/`, `*.sql`), auth,
   session or crypto code, deploy configuration (Dockerfile, compose, `deploy/`, Terraform),
   a dependency manifest or lock file, CI and build configuration (`.github/`, `.githooks/`,
