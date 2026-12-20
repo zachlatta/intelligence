@@ -22,7 +22,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/zachlatta/intelligence/internal/sshaccess"
 	"io"
 	"net"
 	"net/http"
@@ -38,6 +37,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/gatewayrelay"
 	"github.com/zachlatta/intelligence/internal/paseo"
 	"github.com/zachlatta/intelligence/internal/signoff"
+	"github.com/zachlatta/intelligence/internal/sshaccess"
 )
 
 // PaseoSockURL is the URL the host dials the run's daemon at over io/paseo.sock. The socket

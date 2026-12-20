@@ -44,6 +44,22 @@ type Lab struct {
 // stage, for one). principals are what the login's AuthorizedPrincipalsFile lists.
 func Start(t testing.TB, principals ...string) *Lab {
 	t.Helper()
+	return start(t, freeLoopback, principals...)
+}
+
+// freeLoopback is a loopback port free a moment ago: listened on, noted and closed. Anything may
+// take it before sshd binds it.
+func freeLoopback() (string, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return "", err
+	}
+	addr := ln.Addr().String()
+	return addr, ln.Close()
+}
+
+func start(t testing.TB, pick func() (string, error), principals ...string) *Lab {
+	t.Helper()
 	sshd, err := exec.LookPath("sshd")
 	if err != nil {
 		for _, p := range []string{"/usr/sbin/sshd", "/usr/local/sbin/sshd"} {
@@ -98,14 +114,11 @@ func Start(t testing.TB, principals ...string) *Lab {
 	}
 	writeFile(t, filepath.Join(dir, "principals", l.Login), strings.Join(principals, "\n")+"\n", 0o644)
 
-	// A free loopback port: listen, note it, close, and hand it to sshd (retried below if taken).
-	for attempt := 0; attempt < 5; attempt++ {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
+	// A free loopback port, handed to sshd; retried on another if it was taken in between.
+	for attempt := 0; attempt < 10; attempt++ {
+		if l.Addr, err = pick(); err != nil {
 			t.Fatal(err)
 		}
-		l.Addr = ln.Addr().String()
-		_ = ln.Close()
 		_, port, _ := net.SplitHostPort(l.Addr)
 		conf := strings.Join([]string{
 			"Port " + port,
@@ -134,33 +147,77 @@ func Start(t testing.TB, principals ...string) *Lab {
 			t.Skipf("sshd would not start: %v", err)
 		}
 		l.cmd = cmd
-		if l.waitListening(5 * time.Second) {
+		exited := make(chan struct{})
+		go func() { _ = cmd.Wait(); close(exited) }()
+		if l.waitListening(exited, 5*time.Second) {
 			t.Cleanup(func() {
 				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
-				_ = cmd.Wait()
+				<-exited
 				if t.Failed() {
 					t.Logf("sshd log:\n%s", l.logs.String())
 				}
 			})
 			return l
 		}
+		// Taken (sshd could not bind it and exited, or something else answers there), or slow:
+		// stop this sshd and try another port.
 		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		_ = cmd.Wait()
+		<-exited
 	}
 	t.Skipf("sshd did not start listening on loopback: %s", l.logs.String())
 	return nil
 }
 
-func (l *Lab) waitListening(d time.Duration) bool {
+// waitListening says whether this lab's sshd is serving at l.Addr: it has not exited, and the
+// server there proves it holds the lab's host key. A server that answers with another key holds
+// the port instead of sshd, which then cannot bind it.
+func (l *Lab) waitListening(exited <-chan struct{}, d time.Duration) bool {
 	end := time.Now().Add(d)
 	for time.Now().Before(end) {
-		if c, err := net.DialTimeout("tcp", l.Addr, 200*time.Millisecond); err == nil {
-			_ = c.Close()
+		select {
+		case <-exited:
+			return false
+		default:
+		}
+		ours, err := l.answers()
+		if ours {
 			return true
+		}
+		var refused *net.OpError
+		if err != nil && !errors.As(err, &refused) {
+			return false // something else answers there
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
 	return false
+}
+
+// answers says whether the server at l.Addr proves it holds the lab's host key in an SSH key
+// exchange: that is this lab's sshd, not whatever else may listen there.
+func (l *Lab) answers() (bool, error) {
+	var ours bool
+	conf := &ssh.ClientConfig{User: l.Login,
+		HostKeyCallback: func(_ string, _ net.Addr, k ssh.PublicKey) error {
+			ours = bytes.Equal(k.Marshal(), l.HostKey.Marshal())
+			if !ours {
+				return errors.New("not the lab's host key")
+			}
+			return nil
+		}}
+	nc, err := net.DialTimeout("tcp", l.Addr, time.Second)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = nc.Close() }()
+	// A listener that accepts and never speaks is not the lab either.
+	if err := nc.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		return false, err
+	}
+	c, chans, reqs, err := ssh.NewClientConn(nc, l.Addr, conf) // no auth method: the exchange is all it needs
+	if err == nil {
+		_ = ssh.NewClient(c, chans, reqs).Close()
+	}
+	return ours, err
 }
 
 func writeFile(t testing.TB, path, s string, mode os.FileMode) {
