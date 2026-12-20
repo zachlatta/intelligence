@@ -1168,6 +1168,9 @@ func renderWorkflows(w http.ResponseWriter, name string, data map[string]any) {
 type runStatusTab struct {
 	Key, Label string
 	Statuses   []string
+	// Unanswered: the tab also lists runs that owed an answer and ended without one
+	// (workflow_runs_ended_unanswered), as the Needs you section above it does.
+	Unanswered bool
 	Count      int
 	Selected   bool
 }
@@ -1179,7 +1182,7 @@ func runStatusTabs(selected string) []runStatusTab {
 		{Key: "waiting_dependency", Label: "Waiting on dep", Statuses: []string{workflow.WaitingDependency}},
 		{Key: "dependency_blocked", Label: "Blocked", Statuses: []string{workflow.DependencyBlocked}},
 		{Key: "queued", Label: "Queued", Statuses: []string{workflow.Queued}},
-		{Key: "waiting", Label: "Needs you", Statuses: []string{workflow.Waiting, workflow.ParkedSignoff}},
+		{Key: "waiting", Label: "Needs you", Statuses: []string{workflow.Waiting, workflow.ParkedSignoff}, Unanswered: true},
 		{Key: "stalled", Label: "Stalled", Statuses: []string{workflow.Stalled}},
 		{Key: "completed", Label: "Completed", Statuses: []string{workflow.Succeeded}},
 		{Key: "failed", Label: "Failed", Statuses: []string{workflow.Failed}},
@@ -1245,9 +1248,19 @@ func workflowsPage(cfg Config, v viewer) http.HandlerFunc {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		// Runs that owed an answer and ended without one: failed or canceled, so counted apart from
+		// the waiting statuses the Needs you tab also counts.
+		var unansweredCount int
+		if err := v.pool.QueryRow(ctx, "SELECT count(*) FROM workflow_runs_ended_unanswered").Scan(&unansweredCount); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
 		statuses := []string{}
 		var selected runStatusTab
 		for i := range tabs {
+			if tabs[i].Unanswered {
+				tabs[i].Count += unansweredCount
+			}
 			for _, c := range byStatus {
 				if tabs[i].Key == "all" {
 					tabs[i].Count += c.Count
@@ -1264,7 +1277,7 @@ func workflowsPage(cfg Config, v viewer) http.HandlerFunc {
 				statuses = append(statuses, tabs[i].Statuses...)
 			}
 		}
-		list, err := readRunsPage(ctx, v.pool, r.URL.Query().Get("q"), r.URL.Query().Get("page"), statuses...)
+		list, err := readRunsPage(ctx, v.pool, r.URL.Query().Get("q"), r.URL.Query().Get("page"), selected.Unanswered, statuses...)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return

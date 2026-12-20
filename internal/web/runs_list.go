@@ -73,7 +73,9 @@ func likeEscape(s string) string {
 // readRunsPage reads one page of the account's runs, through its role, so the page shows what
 // the same SQL would. A search matches runs that hold every word of it, in any case, anywhere in
 // runSearchText.
-func readRunsPage(ctx context.Context, p *pgxpool.Pool, query, page string, statuses ...string) (runsPage, error) {
+// With unanswered, it also lists the runs in workflow_runs_ended_unanswered (the Needs you tab), which
+// end failed or canceled, so are never among the waiting statuses it lists beside them.
+func readRunsPage(ctx context.Context, p *pgxpool.Pool, query, page string, unanswered bool, statuses ...string) (runsPage, error) {
 	out := runsPage{Query: strings.TrimSpace(query), Page: 1}
 	if n, err := strconv.Atoi(page); err == nil && n > 1 && n <= 1_000_000 {
 		out.Page = n
@@ -87,12 +89,13 @@ func readRunsPage(ctx context.Context, p *pgxpool.Pool, query, page string, stat
 	}
 	statuses = append([]string{}, statuses...)
 	where := `WHERE (SELECT bool_and(` + runSearchText + ` ILIKE pat) FROM unnest($1::text[]) pat) IS NOT FALSE
-		AND (cardinality($2::text[]) = 0 OR r.status = ANY($2)) `
-	if err := p.QueryRow(ctx, `SELECT count(*) FROM workflow_runs r JOIN workflows w ON w.id = r.workflow_id `+where, words, statuses).Scan(&out.Total); err != nil {
+		AND ((cardinality($2::text[]) = 0 AND NOT $3) OR r.status = ANY($2)
+			OR ($3 AND r.id IN (SELECT u.id FROM workflow_runs_ended_unanswered u))) `
+	if err := p.QueryRow(ctx, `SELECT count(*) FROM workflow_runs r JOIN workflows w ON w.id = r.workflow_id `+where, words, statuses, unanswered).Scan(&out.Total); err != nil {
 		return out, err
 	}
-	rows, err := p.Query(ctx, runRowSelect+where+"ORDER BY r.created_at DESC, r.id DESC LIMIT $3 OFFSET $4",
-		words, statuses, runsPerPage, int64(out.Page-1)*runsPerPage)
+	rows, err := p.Query(ctx, runRowSelect+where+"ORDER BY r.created_at DESC, r.id DESC LIMIT $4 OFFSET $5",
+		words, statuses, unanswered, runsPerPage, int64(out.Page-1)*runsPerPage)
 	if err != nil {
 		return out, err
 	}

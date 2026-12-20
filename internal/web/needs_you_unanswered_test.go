@@ -2,6 +2,8 @@ package web
 
 import (
 	"net/http"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -81,6 +83,36 @@ func TestNeedsYouListsEndedRunsThatOwedAnAnswer(t *testing.T) {
 		}
 		return page[start : start+end]
 	}
+	// The Runs table's Needs you tab counts and lists them too, as the section above it does.
+	needsYouTab := func() (int, string) {
+		t.Helper()
+		page := get(t, h, "/workflows?status=waiting", nil).Body.String()
+		m := regexp.MustCompile(`data-run-count="waiting">(\d+)<`).FindStringSubmatch(page)
+		if m == nil {
+			t.Fatal("no Needs you tab count")
+		}
+		n, _ := strconv.Atoi(m[1])
+		start := strings.Index(page, `<div id="runs">`)
+		if start < 0 {
+			t.Fatal("no runs table")
+		}
+		return n, page[start:]
+	}
+	n, runs := needsYouTab()
+	if n != 4 {
+		t.Errorf("Needs you tab count = %d, want 4 (two failed, one retried-to-be, one canceled)", n)
+	}
+	for _, id := range []string{neverStarted, failedLater, retried, canceled} {
+		if !strings.Contains(runs, `href="/workflow-runs/`+id+`"`) {
+			t.Errorf("Needs you tab misses %s", id)
+		}
+	}
+	for _, id := range []string{succeeded, answered, task} {
+		if strings.Contains(runs, `href="/workflow-runs/`+id+`"`) {
+			t.Errorf("Needs you tab lists %s", id)
+		}
+	}
+
 	s := section()
 	if !strings.HasPrefix(s, `<section id="waiting-runs" aria-label="Needs you">`) {
 		t.Fatalf("Needs you section is hidden: %.200s", s)
@@ -154,6 +186,18 @@ func TestNeedsYouListsEndedRunsThatOwedAnAnswer(t *testing.T) {
 	if !strings.Contains(s, `data-unanswered-run="`+failedLater+`"`) {
 		t.Errorf("Needs you dropped %s, which is still unanswered", failedLater)
 	}
+	n, runs = needsYouTab()
+	if n != 1 {
+		t.Errorf("Needs you tab count after Dismiss and Retry = %d, want 1", n)
+	}
+	for _, id := range []string{neverStarted, canceled, retried} {
+		if strings.Contains(runs, `href="/workflow-runs/`+id+`"`) {
+			t.Errorf("Needs you tab still lists %s after it was dismissed or retried", id)
+		}
+	}
+	if !strings.Contains(runs, `href="/workflow-runs/`+failedLater+`"`) {
+		t.Errorf("Needs you tab dropped %s, which is still unanswered", failedLater)
+	}
 
 	// An answer recorded later (by its host) drops it too.
 	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO workflow_run_answers (run_id, account_id, channel, message_id, sent_at, checked)
@@ -162,5 +206,8 @@ func TestNeedsYouListsEndedRunsThatOwedAnAnswer(t *testing.T) {
 	}
 	if strings.Contains(section(), `data-unanswered-run="`+failedLater+`"`) {
 		t.Errorf("Needs you still lists %s after it was answered", failedLater)
+	}
+	if n, _ := needsYouTab(); n != 0 {
+		t.Errorf("Needs you tab count after the answer = %d, want 0", n)
 	}
 }
