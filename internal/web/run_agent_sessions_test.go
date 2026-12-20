@@ -55,6 +55,12 @@ func TestRunAgentSessionsRoute(t *testing.T) {
 	first := f.clock.Now()
 	f.clock.Add(time.Minute)
 	l.reportSessions(t, http.StatusOK, reportedAgent{"orch-1", "", "claude", sessOrch})
+	// A daemon that lists one agent's session twice (in any case) in one report is taken once,
+	// not refused for touching a row twice in one statement.
+	if out := l.reportSessions(t, http.StatusOK, reportedAgent{"orch-1", "", "claude", sessOrch},
+		reportedAgent{"orch-1", "", "claude", strings.ToUpper(sessOrch)}); out["recorded"] != 1.0 {
+		t.Fatalf("duplicate report answer %v", out)
+	}
 
 	rows, err := f.d.Owner.Query(ctx, `SELECT agent_id, parent_id, session_id, role_at_report, first_seen_at, last_seen_at, generation
 		FROM run_agent_sessions WHERE run_id = $1 ORDER BY agent_id`, l.id)

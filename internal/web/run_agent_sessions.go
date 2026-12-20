@@ -52,6 +52,7 @@ func (a *app) reportRunAgentSessions(acct accounts.Account, host string) http.Ha
 			return
 		}
 		var ids, parents, providers, sessions []string
+		seen := map[[3]string]bool{} // one row per (agent, provider, session): the upsert touches each once
 		for _, ag := range in.Agents {
 			if ag.ID == "" || len(ag.ID) > 200 || len(ag.Parent) > 200 || !providerNameRE.MatchString(ag.Provider) {
 				workflowMessage(w, http.StatusBadRequest, "each agent wants an id and a parent of at most 200 bytes and a provider name")
@@ -61,6 +62,11 @@ func (a *app) reportRunAgentSessions(acct accounts.Account, host string) http.Ha
 			if !sessionUUIDRE.MatchString(s) {
 				continue // no session yet, or not one a client sends: nothing to match on
 			}
+			k := [3]string{ag.ID, ag.Provider, s}
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
 			ids, parents, providers, sessions = append(ids, ag.ID), append(parents, ag.Parent), append(providers, ag.Provider), append(sessions, s)
 		}
 		runID := r.PathValue("id")
