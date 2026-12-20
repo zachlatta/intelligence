@@ -396,3 +396,55 @@ func TestComposedRunPoliciesAreIndependent(t *testing.T) {
 		t.Fatal("the upstream was reached with the broker down")
 	}
 }
+
+// TestProxyLeaseIsCheckedWhenTheBrokerAnswers: the gateway's clock is read again once the broker
+// answers. A lease that ended while the broker was answering (a slow answer), at its deadline
+// exactly or past it, is refused and nothing goes upstream; one that still has time is used.
+// /git/ and /pdw/ are as before.
+func TestProxyLeaseIsCheckedWhenTheBrokerAnswers(t *testing.T) {
+	t.Parallel()
+	clk := &clock{t: time.Now().UTC().Truncate(time.Second)}
+	h, toks := newSecretHarness(t, nil, [][]string{{"secrets", "git", "pdw"}}, func(s *SecretRoutes) { s.Now = clk.now })
+	tok := toks[0]
+	for _, tc := range []struct {
+		name    string
+		advance time.Duration // how far the clock moves while the broker answers a 15-second lease
+		status  int
+	}{
+		{"still live", 15*time.Second - time.Nanosecond, 200},
+		{"ends at the deadline exactly", 15 * time.Second, 503},
+		{"ended past it", 16 * time.Second, 503},
+	} {
+		expires := clk.now().Add(15 * time.Second)
+		h.source.mu.Lock()
+		s := h.source.values["secret/billing/ANY"]
+		s.expiresAt = expires
+		h.source.values["secret/billing/ANY"] = s
+		h.source.during = func() { clk.add(tc.advance) }
+		h.source.mu.Unlock()
+		before := len(h.upstreamSaw())
+		resp, body := h.do(t, "GET", "", "/secrets/billing%2FANY/v1", tok, nil)
+		if resp.StatusCode != tc.status {
+			t.Fatalf("%s: %d %s", tc.name, resp.StatusCode, body)
+		}
+		if reached := len(h.upstreamSaw()) - before; (tc.status == 200) != (reached == 1) {
+			t.Fatalf("%s: %d requests reached the upstream", tc.name, reached)
+		}
+	}
+	// The same slow answers for /git/ and /pdw/ change nothing: their tokens have no gateway-side
+	// lease check, as before.
+	h.source.mu.Lock()
+	for _, k := range []string{"git/acme/widgets", "pdw"} {
+		s := h.source.values[k]
+		s.expiresAt = clk.now().Add(15 * time.Second)
+		h.source.values[k] = s
+	}
+	h.source.during = func() { clk.add(15 * time.Second) }
+	h.source.mu.Unlock()
+	if resp, _ := h.do(t, "GET", "", "/git/acme/widgets.git/info/refs?service=git-upload-pack", tok, nil); resp.StatusCode != 200 {
+		t.Fatalf("git: %d", resp.StatusCode)
+	}
+	if resp, _ := h.do(t, "GET", "", "/pdw/api/tools", tok, nil); resp.StatusCode != 200 {
+		t.Fatalf("pdw: %d", resp.StatusCode)
+	}
+}

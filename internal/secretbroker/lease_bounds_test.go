@@ -326,3 +326,47 @@ func TestRunPoliciesAreIndependent(t *testing.T) {
 		t.Fatalf("approved run after its grant's revocation: %v", err)
 	}
 }
+
+// TestLeaseIsLiveWhenTheDeliveryIsDecided: with a clock that moves on every reading once the vault
+// has answered (slow policy queries), a delivery is either refused or a lease that is still live by
+// the broker's last reading of the clock; never one that ended while it was decided, at the
+// grant's deadline exactly or past it.
+func TestLeaseIsLiveWhenTheDeliveryIsDecided(t *testing.T) {
+	t.Parallel()
+	for offset := range 16 {
+		f := setup(t)
+		f.catalog(t, 1, stripe)
+		g := f.grant(t, 1, GrantSpec{Catalog: stripe.Name, PrincipalKind: "account_default", ExpiresAt: expiring(f.clk.now().Add(30 * time.Second))})
+		deadline := f.grantDeadline(t, g)
+		f.request(t, 1, f.run, stripe.Name)
+		req := ProxyRequest{GatewayToken: f.gatewayFor(t, f.run, "c1"), Host: "host-a", Name: stripe.Name}
+		var (
+			ticking bool
+			last    time.Time
+		)
+		base := f.clk.now
+		f.b.Now = func() time.Time {
+			if !ticking {
+				return base()
+			}
+			// Each reading is a millisecond after the last: the queries between are slow.
+			f.clk.add(time.Millisecond)
+			last = base()
+			return last
+		}
+		eng := &pausingEngine{Engine: f.b.Static}
+		f.b.Static = eng
+		eng.during = func() {
+			f.clk.set(deadline.Add(-time.Duration(offset) * time.Millisecond))
+			ticking = true
+		}
+		l, err := f.b.Proxy(ctx, req)
+		var denied *DeniedError
+		switch {
+		case err == nil && !last.Before(l.ExpiresAt):
+			t.Fatalf("offset %dms: a lease ending %v delivered at %v", offset, l.ExpiresAt, last)
+		case err != nil && !errors.As(err, &denied) && !errors.Is(err, ErrUnauthorized):
+			t.Fatalf("offset %dms: %v", offset, err)
+		}
+	}
+}

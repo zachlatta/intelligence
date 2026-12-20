@@ -691,8 +691,16 @@ func (b *Broker) authorize(ctx context.Context, rt root, check recheck, name, wa
 		if gateway {
 			detail = "gateway"
 		}
-		return b.audit(ctx, tx, event{account: rt.AccountID, kind: "fetch", root: rt, derived: l.CredentialID,
-			name: r.Name, delivery: r.delivery, detail: detail})
+		if err := b.audit(ctx, tx, event{account: rt.AccountID, kind: "fetch", root: rt, derived: l.CredentialID,
+			name: r.Name, delivery: r.delivery, detail: detail}); err != nil {
+			return err
+		}
+		// The queries above may have been slow: the lease must still be live as the delivery
+		// commits, else nothing is recorded or delivered.
+		if !b.now().Before(l.ExpiresAt) {
+			return &DeniedError{Reason: name + "'s lease ended while the delivery was decided: ask again"}
+		}
+		return nil
 	})
 	if err != nil {
 		return Lease{}, err

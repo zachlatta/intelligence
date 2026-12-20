@@ -654,8 +654,11 @@ and `/v1/ssh` (SSH access (V2), below); the server will call the rest):
   each gateway `/secrets/` request checks the run's request, the live grant, the delivery, the
   run's `per_run` or this use's `per_use` approval, and a live run credential (and gateway token
   and route), before the vault is read and again, in the transaction that records the delivery,
-  after it, so what was revoked, ended or decided while the vault answered stops it. A grant is
-  live until its `expires_at`: at that instant exactly, it is over.
+  after it, so what was revoked, ended or decided while the vault answered stops it. The broker
+  reads its clock again as the delivery commits, and the gateway reads its own again when the
+  broker's answer arrives: a lease that ended meanwhile (slow queries, a slow answer) is refused
+  and nothing goes upstream. A grant or lease is live until its deadline: at that instant exactly,
+  it is over.
 - **Refusing new requests is not recalling a value.** Revoking a grant, or its expiry, refuses the
   next request at once; it cannot take back what was already delivered. A `/secrets/` value goes
   only into the request it was fetched for, and a request already sent upstream finishes (a revoked

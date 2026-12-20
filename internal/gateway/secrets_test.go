@@ -32,9 +32,16 @@ type fakeSecrets struct {
 	values map[string]Secret // by kind/name ("pdw", "git/acme/widgets", "git-push/acme/widgets", "secret/<name>")
 	err    error
 	asked  []SecretRequest
+	during func() // runs while the broker answers (a slow answer), before the lock
 }
 
 func (f *fakeSecrets) Secret(_ context.Context, req SecretRequest) (Secret, error) {
+	f.mu.Lock()
+	during := f.during
+	f.mu.Unlock()
+	if during != nil {
+		during()
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.asked = append(f.asked, req)

@@ -621,7 +621,9 @@ func (s *SecretRoutes) secret(ctx context.Context, credential string, req Secret
 		}
 	}
 	sec, err := s.Source.Secret(ctx, req)
-	if err == nil && req.Kind == SecretProxy && !sec.expiresAt.IsZero() && !now.Before(sec.expiresAt) {
+	// The clock is read again: the broker's answer may have been slow, and a lease that ended
+	// while it answered (at its deadline exactly, or past it) is not used.
+	if err == nil && req.Kind == SecretProxy && !sec.expiresAt.IsZero() && !s.now().Before(sec.expiresAt) {
 		return Secret{}, errLeaseEnded
 	}
 	if err != nil || !cacheable {
