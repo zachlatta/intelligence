@@ -173,6 +173,11 @@ type Manager struct {
 	// starts serializes, per run, what a start does to the run's containers, network, directory
 	// and place in runs (all but its wait for ready) with other generations' and the removal.
 	starts map[string]*sync.Mutex
+	// asked is the newest generation of each run whose start this host was asked for (before its
+	// credential is minted); removedThrough is, for each run removed here, the newest one asked
+	// for when it was: a start of that generation or older that was in flight stands down.
+	asked          map[string]int
+	removedThrough map[string]int
 }
 
 // NewManager refuses a cfg without the network fence: a run container never starts unfenced.
@@ -245,6 +250,45 @@ func (m *Manager) newerStarted(runID string, gen int) (int, bool) {
 	defer m.mu.Unlock()
 	g, ok := m.started[runID]
 	return g, ok && g > gen
+}
+
+// noteAsked records that a start of generation gen of runID was asked for.
+func (m *Manager) noteAsked(runID string, gen int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.asked == nil {
+		m.asked = map[string]int{}
+	}
+	if g, ok := m.asked[runID]; !ok || gen > g {
+		m.asked[runID] = gen
+	}
+}
+
+// noteRemoved records runID's removal, through the newest generation asked for or recorded (gen,
+// -1 for none): a start of one of those still in flight stands down (removedBefore).
+func (m *Manager) noteRemoved(runID string, gen int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if g, ok := m.asked[runID]; ok && g > gen {
+		gen = g
+	}
+	if gen < 0 {
+		return
+	}
+	if m.removedThrough == nil {
+		m.removedThrough = map[string]int{}
+	}
+	if g, ok := m.removedThrough[runID]; !ok || gen > g {
+		m.removedThrough[runID] = gen
+	}
+}
+
+// removedBefore says whether runID was removed after a start of generation gen was asked for.
+func (m *Manager) removedBefore(runID string, gen int) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	g, ok := m.removedThrough[runID]
+	return ok && gen <= g
 }
 
 // noteStart records that generation gen of runID began starting on this host.
@@ -331,6 +375,7 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 	if err != nil {
 		return CreateResult{}, err
 	}
+	m.noteAsked(spec.RunID, spec.Generation)
 	// The credential first: a stale generation is refused here, before the run's newer container,
 	// which this host may be running, is touched. Minting a newer one revokes the older's.
 	root, err := m.api.mintRoot(ctx, ownerPath(spec.RunID), name, spec.Generation, spec.Image)
@@ -353,6 +398,16 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 		}
 	}
 	defer release()
+	if m.removedBefore(spec.RunID, spec.Generation) {
+		// The run was removed while its credential was on its way: the removal stands, and this
+		// start touches nothing (it would recreate what the removal took away).
+		cctx, cancel := m.cleanupContext(ctx)
+		defer cancel()
+		if err := m.api.revoke(cctx, root.Token, name, "container_exit"); err != nil {
+			m.cfg.Logf("runner: run %s: revoking %s's run credential: %v", spec.RunID, name, err)
+		}
+		return CreateResult{}, errRunRemoved
+	}
 	if n, ok := m.newerStarted(spec.RunID, spec.Generation); ok {
 		// The credential's answer came after a newer generation's start began: this one stands
 		// down, touching nothing of the newer one's.
@@ -1042,13 +1097,25 @@ func (m *Manager) Remove(ctx context.Context, runID string, collect bool) (Remov
 	}
 	defer m.lockRun(runID)()
 	r := m.record(runID)
+	gen := -1
+	if r != nil {
+		gen = r.st.Generation
+	}
+	m.noteRemoved(runID, gen)
 	if r == nil {
 		// Nothing recorded: still make sure no container or network of the run is left.
 		err := errors.Join(m.cfg.Engine.RemoveRun(ctx, runID), m.cfg.Network.Remove(ctx, runID))
 		var res RemoveResult
 		if dir, derr := m.runDir(runID); derr == nil {
 			res.Transcripts = m.copyTranscripts(runID, dir)
-			_ = os.RemoveAll(dir)
+			if collect && hasKeptCheckout(dir) {
+				// A checkout an earlier removal (or a failed start) kept, its record gone: the
+				// removal run again (its answer lost, the host client restarted) keeps it too.
+				res.CheckpointError = "no last checkpoint: the run has no container on this host; " + checkoutKept
+				err = errors.Join(err, keepOnlyCheckout(dir))
+			} else {
+				_ = os.RemoveAll(dir)
+			}
 		}
 		return res, err
 	}
@@ -1093,11 +1160,10 @@ func (m *Manager) Remove(ctx context.Context, runID string, collect bool) (Remov
 	how := removeAll
 	if collect && res.Checkpoint == nil && r.hasCheckout() {
 		how = removeKeepCheckout
-		const kept = "its checkout is kept on this host"
 		if res.CheckpointError == "" {
-			res.CheckpointError = "no last checkpoint: the run's container was not running; " + kept
+			res.CheckpointError = "no last checkpoint: the run's container was not running; " + checkoutKept
 		} else {
-			res.CheckpointError += "; " + kept
+			res.CheckpointError += "; " + checkoutKept
 		}
 	}
 	// The container's home goes with it: its agents' sessions are copied out first.
@@ -1115,6 +1181,53 @@ func (m *Manager) Remove(ctx context.Context, runID string, collect bool) (Remov
 	}
 	report(PhaseRemoved, res.CheckpointError)
 	return res, nil
+}
+
+// checkoutKept says, in a removal's result and report, that the run's checkout stayed on the host.
+const checkoutKept = "its checkout is kept on this host"
+
+// hasKeptCheckout says whether the run directory dir's work directory holds a finished checkout:
+// a directory with a .git directory, not a clone in progress (<repo>.clone, Prepare).
+func hasKeptCheckout(dir string) bool {
+	work := filepath.Join(dir, "work")
+	entries, err := os.ReadDir(work)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if !e.IsDir() || strings.HasSuffix(e.Name(), ".clone") {
+			continue
+		}
+		if fi, err := os.Stat(filepath.Join(work, e.Name(), ".git")); err == nil && fi.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
+// keepOnlyCheckout removes all of the run directory dir but its work directory, and the clones
+// in progress in that: what stays is the checkout and its home, with no record or credential.
+func keepOnlyCheckout(dir string) error {
+	var errs []error
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if e.Name() != "work" {
+			errs = append(errs, os.RemoveAll(filepath.Join(dir, e.Name())))
+		}
+	}
+	work, err := os.ReadDir(filepath.Join(dir, "work"))
+	if err != nil {
+		return errors.Join(append(errs, err)...)
+	}
+	for _, e := range work {
+		if strings.HasSuffix(e.Name(), ".clone") {
+			errs = append(errs, os.RemoveAll(filepath.Join(dir, "work", e.Name())))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // teardownHow is what a teardown leaves of a run's directory.
@@ -1176,10 +1289,8 @@ func (m *Manager) teardown(ctx context.Context, r *run, reason string, how teard
 	case len(errs) > 0:
 		// The record stays for the removal to run again.
 	case how == removeKeepCheckout:
-		for _, p := range []string{filepath.Join(r.dir, "io"), filepath.Join(r.dir, "run.json")} {
-			if err := os.RemoveAll(p); err != nil {
-				errs = append(errs, fmt.Errorf("removing its directory: %w", err))
-			}
+		if err := keepOnlyCheckout(r.dir); err != nil {
+			errs = append(errs, fmt.Errorf("removing its directory: %w", err))
 		}
 	default:
 		if err := os.RemoveAll(r.dir); err != nil {

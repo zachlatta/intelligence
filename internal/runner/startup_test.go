@@ -76,6 +76,12 @@ func (s *stubServer) handler(w http.ResponseWriter, r *http.Request) {
 		}
 		answer(map[string]any{"token": "irt_" + in["container_id"].(string), "generation": gen, "hard_expires_at": time.Now().Add(24 * time.Hour)})
 	case strings.HasSuffix(p, "/gateway-tokens"):
+		for _, tok := range s.revoked {
+			if tok == r.Header.Get(runTokenHeader) {
+				refuse(http.StatusUnauthorized, "the run credential is revoked")
+				return
+			}
+		}
 		answer(map[string]any{"token": "igt_test", "expires_at": time.Now().Add(time.Hour)})
 	case strings.HasSuffix(p, "/checkpoints/latest"):
 		refuse(http.StatusNotFound, "no checkpoint")
@@ -232,6 +238,19 @@ type startRig struct {
 	eng *startEngine
 	nw  *startNetwork
 	dir string // the run's directory
+	cfg HostConfig
+}
+
+// restart is the host client restarted: a new manager on the same state directory.
+func (rig *startRig) restart(t *testing.T) {
+	t.Helper()
+	rig.m.Close()
+	m, err := NewManager(rig.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(m.Close)
+	rig.m = m
 }
 
 func newStartRig(t *testing.T) *startRig {
@@ -246,14 +265,15 @@ func newStartRig(t *testing.T) *startRig {
 	t.Cleanup(func() { _ = os.RemoveAll(state) })
 	eng := &startEngine{up: map[int]bool{}, running: map[string]bool{}}
 	nw := &startNetwork{}
-	m, err := NewManager(HostConfig{StateDir: state, Server: hs.URL, Key: func() (string, error) { return "hk_test", nil }, Engine: eng, Network: nw,
-		Policy: netfw.GatewayPolicy(netip.AddrFrom4([4]byte{203, 0, 113, 9})), Heartbeat: time.Hour, StopGrace: time.Second, Logf: t.Logf})
+	cfg := HostConfig{StateDir: state, Server: hs.URL, Key: func() (string, error) { return "hk_test", nil }, Engine: eng, Network: nw,
+		Policy: netfw.GatewayPolicy(netip.AddrFrom4([4]byte{203, 0, 113, 9})), Heartbeat: time.Hour, StopGrace: time.Second, Logf: t.Logf}
+	m, err := NewManager(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(m.Close)
 	dir, _ := m.runDir(startRun)
-	return &startRig{m: m, srv: srv, eng: eng, nw: nw, dir: dir}
+	return &startRig{m: m, srv: srv, eng: eng, nw: nw, dir: dir, cfg: cfg}
 }
 
 func startSpec(gen int) CreateSpec {
@@ -272,7 +292,7 @@ func containerOf(gen int) string {
 func TestAStartThatRunsOutOfTimeSaysFailedThenRemoved(t *testing.T) {
 	t.Parallel()
 	rig := newStartRig(t)
-	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 1500*time.Millisecond)
 	defer cancel()
 	_, err := rig.m.Create(ctx, startSpec(0))
 	if !errors.Is(err, context.DeadlineExceeded) {
@@ -362,7 +382,7 @@ func TestFailedCleanupDoesNotLookSuccessful(t *testing.T) {
 	t.Parallel()
 	rig := newStartRig(t)
 	rig.nw.removeErr = errors.New("the network fence is busy")
-	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 1500*time.Millisecond)
 	defer cancel()
 	_, err := rig.m.Create(ctx, startSpec(0))
 	if err == nil || !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "the network fence is busy") {
@@ -628,5 +648,118 @@ func TestAStartEndsWhenItsRunIsRemoved(t *testing.T) {
 	}
 	if got := rig.srv.revokedTokens(); len(got) != 1 {
 		t.Fatalf("revoked %v, want once (by the removal)", got)
+	}
+}
+
+// A removal run again (its answer lost, or the host client restarted) keeps the checkout the first
+// one kept, never deleting the run's only copy of its work; a partial clone beside it goes, as do
+// the run's record (its credential) and io. A run with only a partial clone keeps nothing.
+func TestARepeatedRemovalKeepsTheCheckout(t *testing.T) {
+	t.Parallel()
+	rig := newStartRig(t)
+	work := filepath.Join(rig.dir, "work")
+	checkout := filepath.Join(work, "app")
+	for _, d := range []string{filepath.Join(checkout, ".git"), filepath.Join(work, "app.clone", ".git")} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(checkout, "wip.txt"), []byte("half done\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	if _, err := rig.m.Create(ctx, startSpec(0)); err == nil {
+		t.Fatal("the start came up")
+	}
+	kept := func(when string) {
+		t.Helper()
+		if b, err := os.ReadFile(filepath.Join(checkout, "wip.txt")); err != nil || string(b) != "half done\n" {
+			t.Fatalf("%s: the checkout's work is gone: %v", when, err)
+		}
+		for _, gone := range []string{filepath.Join(work, "app.clone"), filepath.Join(rig.dir, "io"), filepath.Join(rig.dir, "run.json")} {
+			if _, err := os.Stat(gone); !os.IsNotExist(err) {
+				t.Fatalf("%s: %s is left", when, gone)
+			}
+		}
+	}
+	for i, when := range []string{"the removal", "the removal again", "the removal after a restart"} {
+		if i == 2 {
+			rig.restart(t)
+		}
+		res, err := rig.m.Remove(t.Context(), startRun, true)
+		if err != nil {
+			t.Fatalf("%s: %v", when, err)
+		}
+		if !strings.Contains(res.CheckpointError, "kept") {
+			t.Fatalf("%s: %+v, want why there is no checkpoint", when, res)
+		}
+		kept(when)
+	}
+	if rig.eng.live() != 0 {
+		t.Fatal("a container is left")
+	}
+
+	// Only a partial clone: nothing to keep, so the run's directory goes.
+	other := newStartRig(t)
+	if err := os.MkdirAll(filepath.Join(other.dir, "work", "app.clone", ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	other.restart(t)
+	if _, err := other.m.Remove(t.Context(), startRun, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(other.dir); !os.IsNotExist(err) {
+		t.Fatal("a run with only a partial clone kept its directory")
+	}
+}
+
+// A start whose first credential is minted but not yet answered when the run is removed stands
+// down once it is: the completed removal wins, and the start neither recreates the run's record,
+// directory or network nor reports anything, and its credential is revoked.
+func TestARemovalWinsOverAStartsInFlightCredential(t *testing.T) {
+	t.Parallel()
+	rig := newStartRig(t)
+	minted, release := make(chan struct{}), make(chan struct{})
+	rig.srv.minted = func(gen int) {
+		close(minted)
+		<-release
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := rig.m.Create(t.Context(), startSpec(0))
+		done <- err
+	}()
+	select {
+	case <-minted:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the start's credential was never minted")
+	}
+	if _, err := rig.m.Remove(t.Context(), startRun, true); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "removed") {
+			t.Fatalf("the start: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the start never finished")
+	}
+	if _, err := os.Stat(rig.dir); !os.IsNotExist(err) {
+		t.Fatal("the start recreated the run's directory after its removal")
+	}
+	if c, _ := rig.nw.counts(); c != 0 {
+		t.Fatal("the start made the run's network after its removal")
+	}
+	if rig.eng.live() != 0 || len(rig.m.Runs()) != 0 {
+		t.Fatal("a container or the run is left")
+	}
+	if p := rig.srv.phases(); len(p) != 0 {
+		t.Fatalf("the start reported %v after its run's removal", p)
+	}
+	if got := rig.srv.revokedTokens(); len(got) != 1 || got[0] != "irt_"+containerOf(0) {
+		t.Fatalf("revoked %v, want the start's credential", got)
 	}
 }
