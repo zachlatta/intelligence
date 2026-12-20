@@ -488,7 +488,8 @@ func TestV2DefaultPDWEndToEnd(t *testing.T) {
 		t.Fatalf("the ungranted run's start-here read: %d %s %s", code, typ, body)
 	}
 
-	// Opted out: no route, no pdw, no reminder, nothing requested.
+	// Opted out: no pdw route, no pdw, no reminder, nothing requested. The ssh route stays: it is
+	// only a place to ask, and each session still needs the owner's SSH grant for the run.
 	env := g.agentEnv(runs["out"])
 	for k := range env {
 		if strings.HasPrefix(k, "PDW_") {
@@ -498,8 +499,8 @@ func TestV2DefaultPDWEndToEnd(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(g.runHome(runs["out"]), ".claude", "CLAUDE.md")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("the opted-out run's agents got the PDW startup reminder: %v", err)
 	}
-	if a := g.createArgs(runs["out"]); len(a.Routes) != 0 {
-		t.Fatalf("the opted-out run's routes: %v", a.Routes)
+	if a := g.createArgs(runs["out"]); strings.Join(a.Routes, ",") != "ssh" {
+		t.Fatalf("the opted-out run's routes: %v, want ssh alone", a.Routes)
 	}
 	if n := g.count(`SELECT count(*) FROM secret_requests WHERE run_id = $1`, runs["out"]); n != 0 {
 		t.Fatalf("the opted-out run requested %d secrets", n)

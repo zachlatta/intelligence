@@ -96,8 +96,8 @@ func TestV2FixedRunCarriesRepoURL(t *testing.T) {
 		t.Fatalf("repo %q repo_url %q", repo, repoURL)
 	}
 	g.pass()
-	if a := g.createArgs(run); a.Repo != repo || strings.Join(a.Routes, ",") != "pdw" {
-		t.Fatalf("run_container_create repo %q routes %v: a workflow that names no pdw gets only the pdw route (read by default)", a.Repo, a.Routes)
+	if a := g.createArgs(run); a.Repo != repo || strings.Join(a.Routes, ",") != "ssh,pdw" {
+		t.Fatalf("run_container_create repo %q routes %v: a workflow that names no pdw gets the ssh route and pdw (read by default)", a.Repo, a.Routes)
 	}
 }
 
@@ -179,12 +179,12 @@ func TestV2PDWWorkflowGetsThePDWRoute(t *testing.T) {
 	plain := g.start(g.workflow("No PDW", out), "Fix it")
 	g.pass()
 	for _, r := range []string{run, byDefault} {
-		if a := g.createArgs(r); strings.Join(a.Routes, ",") != "pdw" {
-			t.Fatalf("routes %v, want pdw", a.Routes)
+		if a := g.createArgs(r); strings.Join(a.Routes, ",") != "ssh,pdw" {
+			t.Fatalf("routes %v, want ssh,pdw", a.Routes)
 		}
 	}
-	if a := g.createArgs(plain); len(a.Routes) != 0 {
-		t.Fatalf("a workflow that opts out of PDW has routes %v", a.Routes)
+	if a := g.createArgs(plain); strings.Join(a.Routes, ",") != "ssh" {
+		t.Fatalf("a workflow that opts out of PDW has routes %v, want ssh alone", a.Routes)
 	}
 	g.deliver()
 	spec := func(run string) runner.ContainerSpec {
@@ -336,6 +336,45 @@ func TestV2AdmissionRequestsDeclaredSecrets(t *testing.T) {
 	if len(got) != 2 || got[0].Name != "example/STRIPE_KEY" || got[1].Name != "example/APIFY_TOKEN" ||
 		got[0].Source != "workflow" || got[0].Delivery != "proxy" {
 		t.Fatalf("the run asked for %+v, want both declared secrets by proxy from its workflow", got)
+	}
+
+	// With a pdw catalog entry, the default asks for read-only PDW beside the declared secrets,
+	// and none drops PDW alone: the secrets are still asked for, and their routes and ssh stay.
+	if _, err := g.d.Owner.Exec(context.Background(), `INSERT INTO secret_catalog (account_id, name, engine, delivery_default, sensitivity)
+		SELECT account_id, 'example/pdw', 'pdw', 'proxy', 'high' FROM workflow_runs WHERE id = $1`, run); err != nil {
+		t.Fatal(err)
+	}
+	out := d
+	out.PDW = workflow.PDWNone
+	byDefault := g.start(wf, "Refund the order")
+	optOut := g.start(g.workflow("Secrets, no PDW", out), "Refund the order")
+	g.pass()
+	g.deliver()
+	names := func(r string) string {
+		var n []string
+		for _, q := range f.of(r) {
+			n = append(n, q.Name+":"+q.Access+q.Delivery)
+		}
+		return strings.Join(n, ",")
+	}
+	if got := names(byDefault); got != "example/pdw:read,example/STRIPE_KEY:proxy,example/APIFY_TOKEN:proxy" {
+		t.Errorf("the default run asked for %s", got)
+	}
+	if got := names(optOut); got != "example/STRIPE_KEY:proxy,example/APIFY_TOKEN:proxy" {
+		t.Errorf("the run that opts out of pdw asked for %s", got)
+	}
+	for r, want := range map[string]string{
+		byDefault: "ssh,pdw,secrets/example/STRIPE_KEY,secrets/example/APIFY_TOKEN",
+		optOut:    "ssh,secrets/example/STRIPE_KEY,secrets/example/APIFY_TOKEN",
+	} {
+		if a := g.createArgs(r); strings.Join(a.Routes, ",") != want {
+			t.Errorf("run %s routes %v, want %s", r, a.Routes, want)
+		}
+	}
+	// The ssh route is only a place to ask: admission grants no SSH access.
+	var grants int
+	if err := g.d.Owner.QueryRow(context.Background(), `SELECT count(*) FROM ssh_grants`).Scan(&grants); err != nil || grants != 0 {
+		t.Fatalf("admission made %d SSH grant(s): %v", grants, err)
 	}
 }
 
