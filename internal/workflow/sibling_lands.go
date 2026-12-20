@@ -168,13 +168,17 @@ func withRebase(why, detail string) string {
 
 // stepRules are the rules StepMessage appends for what step i of d is.
 func stepRules(d Definition, i int, v Vars) string {
+	var rules string
 	switch {
 	case baseCheckGate(d, i):
-		return "\n\n" + v.fill(BaseCheckRule)
-	case d.Steps[i].ID == LandStepID:
-		return "\n\n" + v.fill(LandReportRule)
+		rules = "\n\n" + v.fill(BaseCheckRule)
+	case d.Steps[i].ID == LandStepID && !d.IsV2(): // a V2 run's land service reports its lands
+		rules = "\n\n" + v.fill(LandReportRule)
 	}
-	return ""
+	if d.IsV2() {
+		rules += v2StepRules(d, i, v)
+	}
+	return rules
 }
 
 // remoteKey is a git remote's repository as the land service names it (landRepoKey): https, ssh

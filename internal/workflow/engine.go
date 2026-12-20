@@ -1962,7 +1962,7 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 		if err != nil {
 			return "", err
 		}
-		return done + "\n\n" + step + gateNote + reviewStale + enteringLand(r, r.Step+1) + sameTurnReminder, set(Running, r.Step+1, "")
+		return done + "\n\n" + step + gateNote + reviewStale + sameTurnReminder, set(Running, r.Step+1, "")
 	case "back":
 		to := r.Def.Index(m.Step)
 		if to < 0 || to >= r.Step {

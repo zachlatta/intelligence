@@ -278,17 +278,6 @@ func refuseLeavingLand(ctx context.Context, tx pgx.Tx, r run) error {
 	return conflict("Not moved: Intelligence is verifying the deploy of %s. Wait for the message that says how it went.", shortSha(v.Sha))
 }
 
-// enteringLand is what the orchestrator should know as r enters its land step.
-func enteringLand(r run, to int) string {
-	if r.Runtime != RuntimeContainer || r.Repo == "" || to < 0 || to >= len(r.Def.Steps) || r.Def.Steps[to].ID != LandStepID {
-		return ""
-	}
-	return "\n\nThis is a V2 run: Intelligence's land service lands it. Commit everything, then run `intelligence workflow land --run " + r.ID +
-		"`: the runs of the repository land one at a time, each rebased on the base branch, rechecked and pushed by the runner with a " +
-		"credential only the land service holds (you cannot push from the container). A conflict or a failing check sends the run back " +
-		"to its build step with the text."
-}
-
 // ReconcileLand gives each repository's free land lease to its oldest waiting request, ends the
 // requests whose lease expired, and follows land commands that finished unheard.
 func (e *Engine) ReconcileLand(ctx context.Context) error {

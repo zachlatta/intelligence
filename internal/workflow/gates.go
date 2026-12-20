@@ -167,13 +167,10 @@ func (e *Engine) enteringGate(ctx context.Context, tx pgx.Tx, r run, to int) (st
 	if r.Runtime != RuntimeContainer || r.Repo == "" || r.Def.Steps[to].Kind != KindGate {
 		return "", nil
 	}
-	note := "\n\nThis is a V2 run: leaving this gate (next, skip or done) needs the runner's mechanical checks " +
-		"(.intelligence/gates.yaml) passing at the run's current commit, and a passing review there recorded by its reviewer, " +
-		"a fresh sub-agent that did not work on a build step (the orchestrator and the build's agents are refused): " +
-		"`intelligence workflow review --run " + r.ID + " pass|fail --summary <text>`. A new commit needs both again."
+	// What leaving the gate needs is in the step's message (V2GateRule).
 	head := runnerReportFrom(ctx).Head
 	if head == "" {
-		return note, nil // they start when the gate is left
+		return "", nil // they start when the gate is left
 	}
 	g, err := latestGateRun(ctx, tx, r.ID, head)
 	if err != nil {
@@ -187,7 +184,7 @@ func (e *Engine) enteringGate(ctx context.Context, tx pgx.Tx, r run, to int) (st
 			return "", err
 		}
 	}
-	return note + " The checks have started at " + shortSha(head) + ".", nil
+	return "\n\nThe mechanical checks have started at " + shortSha(head) + ".", nil
 }
 
 // requireAttestations refuses leaving r's gate step (by m) unless its checks and review pass at its

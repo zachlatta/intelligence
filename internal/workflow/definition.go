@@ -510,8 +510,11 @@ func OrchestratorPrompt(name string, d Definition, v Vars) (string, error) {
 		"  intelligence workflow fail --run %[1]s --why '<why>'    the run cannot be done\n\n"+
 		"Text with $, backticks or ! goes in single quotes or through - or @<file> (for --summary, --why, --now, --reason and --not-needed), because double quotes let the shell eat $569. next after the last step finishes the run.\n\n", v.Run)
 	b.WriteString("Workflow instructions take precedence over conflicting shared skill defaults (including start-here, agent-factory and paseo-cli); " +
-		"keep system, host, repository and user constraints. Only the orchestrator moves the run. " +
-		"Pass each sub-agent its role, current step, run id, task context and limits, including this workflow contract. " +
+		"keep system, host, repository and user constraints. Only the orchestrator moves the run. ")
+	if d.IsV2() {
+		b.WriteString(V2ReviewerContract + " ")
+	}
+	b.WriteString("Pass each sub-agent its role, current step, run id, task context and limits, including this workflow contract. " +
 		"Follow this workflow's model choices rather than a shared skill's default.\n\n" +
 		"Builders may edit, test and commit in the worktree; do not push, land, deploy or change external systems before the step that authorizes it. " +
 		"Uploading images and Markdown files to files.zachlatta.com to show Zach is an exception to this external-change limit: follow the file-delivery rule below in any step. The exception also covers access-only changes requested by Zach or an authorized sharing manager for an existing artifact, unless the step forbids the change. Checkers follow their step's edit limits. Shared skill writes and queued mutations are external changes too: " +
@@ -537,7 +540,7 @@ func OrchestratorPrompt(name string, d Definition, v Vars) (string, error) {
 // StepMessage is step i's title and filled instructions, as the orchestrator gets them.
 func StepMessage(d Definition, i int, v Vars) (string, error) {
 	s := d.Steps[i]
-	text := strings.TrimSpace(v.fill(s.Instructions)) + "\n\n" + NoPullRequestRule + "\n\n" + CredentialHandoffRule + "\n\n" + UnattendedShellRule + "\n\n" + v.fill(SharedDeliverableRule) + "\n\n" + FileDeliveryRule + "\n\n" + DeliverableEmailRule + "\n\n" + v.fill(RunAnswerRule) + "\n\n" + PreApprovalAskRule + "\n\n" + v.fill(ClaimHolderAskRule) + "\n\n" + v.fill(EarlyAskRule) + stepRules(d, i, v)
+	text := strings.TrimSpace(v.fill(s.Instructions)) + "\n\n" + landingRule(d, v) + "\n\n" + CredentialHandoffRule + "\n\n" + UnattendedShellRule + "\n\n" + v.fill(SharedDeliverableRule) + "\n\n" + FileDeliveryRule + "\n\n" + DeliverableEmailRule + "\n\n" + v.fill(RunAnswerRule) + "\n\n" + PreApprovalAskRule + "\n\n" + v.fill(ClaimHolderAskRule) + "\n\n" + v.fill(EarlyAskRule) + stepRules(d, i, v)
 	if v.ReplyThread != nil && i == len(d.Steps)-1 {
 		text += "\n\n" + replyThreadStepRule(v.Run, *v.ReplyThread)
 	}

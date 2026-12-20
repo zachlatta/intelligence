@@ -1,0 +1,127 @@
+package workflow
+
+import (
+	"strings"
+	"testing"
+)
+
+// v2Prompts are the orchestrator's prompt and every step's message of d run as a V2 workflow on a
+// repository.
+func v2Prompts(t *testing.T, d Definition, v Vars) (orchestrator string, steps []string) {
+	t.Helper()
+	d.Runtime = RuntimeV2
+	orchestrator = mustOrchestratorPrompt(t, "Factory Task", d, v)
+	for i := range d.Steps {
+		steps = append(steps, mustStepMessage(t, d, i, v))
+	}
+	return orchestrator, steps
+}
+
+// A V2 run's container holds only read credentials, and Intelligence's land service lands it, so
+// nothing a V2 orchestrator or its workers are told may say to push, land on main themselves or
+// report a push with `landed` (which the server refuses for V2): the starting workflow and a saved
+// one with its own wording alike. The V2 text replaces V1's push rules; V1's own text is unchanged
+// (TestWorkflowsLandWithoutPullRequests).
+func TestV2InstructionsNeverSayToPush(t *testing.T) {
+	t.Parallel()
+	saved := clone(Starting)
+	saved.Orchestrator.Instructions = "Coordinate this task."
+	saved.Steps[saved.Index("land")].Instructions = "Land on main the way AGENTS.md says and wait for the deploy."
+	v := Vars{Run: "run-1", Input: "Fix the example page", Repo: "https://github.com/example/app", Branch: "wf-factory-task-fix-run-1"}
+	for name, d := range map[string]Definition{"starting": Starting, "saved": saved} {
+		t.Run(name, func(t *testing.T) {
+			orch, steps := v2Prompts(t, d, v)
+			all := append([]string{orch}, steps...)
+			for i, p := range all {
+				for _, bad := range []string{"git push origin HEAD:main", "push the rebased commits straight to main",
+					"intelligence workflow landed", NoPullRequestRule, LandReportRule} {
+					if strings.Contains(p, bad) {
+						t.Errorf("prompt %d tells a V2 run %q", i, bad)
+					}
+				}
+				if n := strings.Count(p, v.fill(V2LandingRule)); n != 1 {
+					t.Errorf("prompt %d has the V2 landing rule %d times, want once", i, n)
+				}
+			}
+			for i, s := range d.Steps {
+				msg := steps[i]
+				switch {
+				case s.ID == LandStepID:
+					if !strings.Contains(msg, "intelligence workflow land --run run-1") || !strings.Contains(msg, v.fill(V2LandStepRule)) {
+						t.Errorf("the land step does not say to land through the land service:\n%s", msg)
+					}
+				case s.Kind == KindGate:
+					if !strings.Contains(msg, "intelligence workflow review --run run-1 pass|fail") || !strings.Contains(msg, v.fill(V2GateRule)) {
+						t.Errorf("gate %s does not say how its reviewer records the review:\n%s", s.ID, msg)
+					}
+				case s.Kind == KindSignoff:
+					if !strings.Contains(msg, V2SignoffRule) {
+						t.Errorf("the sign-off step does not say the policy decides it:\n%s", msg)
+					}
+				}
+				if s.Kind != KindGate && strings.Contains(msg, V2GateRule[:40]) {
+					t.Errorf("step %s (%s) has the gate rule", s.ID, s.Kind)
+				}
+			}
+			// Only the orchestrator moves the run, but a V2 gate's reviewer records its own review.
+			if !strings.Contains(orch, V2ReviewerContract) {
+				t.Errorf("the V2 contract does not let the gate's reviewer record its review")
+			}
+		})
+	}
+	// The rules say what replaces the V1 wording, so a step's own push wording cannot win.
+	for _, want := range []string{"never git push", "intelligence workflow land --run {{run}}", "read-only", "landed", "Pass this rule to every worker"} {
+		if !strings.Contains(V2LandingRule, want) {
+			t.Errorf("V2 landing rule misses %q", want)
+		}
+	}
+	for _, want := range []string{"Commit everything", "intelligence workflow land --run {{run}}", "back to its build step", "Do not move past"} {
+		if !strings.Contains(V2LandStepRule, want) {
+			t.Errorf("V2 land step rule misses %q", want)
+		}
+	}
+	// gh has no login in a run container: a visibility check that fails is not a reason to skip
+	// the public repository review.
+	if !strings.Contains(V2LandingRule, "treat the repository as public") {
+		t.Errorf("V2 landing rule does not say how to read visibility without gh")
+	}
+}
+
+// A V2 run with no repository has nothing to land: its land step gets neither V1's push report
+// nor the land service's instructions, and its gates no review rule (the server checks none).
+func TestV2InstructionsWithoutARepository(t *testing.T) {
+	t.Parallel()
+	_, steps := v2Prompts(t, Starting, Vars{Run: "run-1", Input: "Answer a question"})
+	land := steps[Starting.Index(LandStepID)]
+	for _, bad := range []string{LandReportRule, V2LandStepRule[:40], "git push origin HEAD:main"} {
+		if strings.Contains(land, bad) {
+			t.Errorf("a V2 run without a repository is told %q", bad)
+		}
+	}
+	if strings.Contains(steps[Starting.Index("meets")], "intelligence workflow review") {
+		t.Errorf("a V2 gate without a repository asks for a review attestation")
+	}
+}
+
+// V1 runs keep their wording: the push rule and the land report, and none of V2's.
+func TestV1InstructionsHaveNoV2Rules(t *testing.T) {
+	t.Parallel()
+	v := Vars{Run: "run-1", Input: "Fix it", Repo: "/repos/app", Branch: "wf-x"}
+	for _, runtime := range []string{"", RuntimeV1, RuntimePaseo} {
+		d := clone(Starting)
+		d.Runtime = runtime
+		orch := mustOrchestratorPrompt(t, "Factory Task", d, v)
+		if strings.Contains(orch, V2ReviewerContract) || strings.Contains(orch, "V2") {
+			t.Errorf("runtime %q: the V1 orchestrator prompt mentions V2", runtime)
+		}
+		for i := range d.Steps {
+			msg := mustStepMessage(t, d, i, v)
+			if strings.Contains(msg, "V2") || !strings.Contains(msg, NoPullRequestRule) {
+				t.Errorf("runtime %q step %d: V1 wording changed", runtime, i)
+			}
+		}
+		if !strings.Contains(mustStepMessage(t, d, d.Index(LandStepID), v), v.fill(LandReportRule)) {
+			t.Errorf("runtime %q: the V1 land step lost its push report rule", runtime)
+		}
+	}
+}

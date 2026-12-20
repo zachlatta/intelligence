@@ -2266,6 +2266,17 @@ a V2 container toggle in the Trigger panel. A V2 workflow's runs start only when
   `gateway_down`, and to `waiting_quota` while the gateway's last answer to it in ten minutes
   refused it for want of a login (`gateway_requests.error_type = 'intelligence_no_login'`), and
   back to `running` when that clears (a `resumed` event) or the orchestrator moves.
+- **Instructions.** A V2 run's orchestrator and workers are told what V2 does, in every step's
+  message, saved workflows (Factory Task) included (`internal/workflow/v2_instructions.go`). V1's
+  push rules (push the rebased commits straight to main; report the push with `landed`) are
+  replaced by the V2 landing rule: never push or open a pull request (the container's repository
+  credentials are read-only), land with `intelligence workflow land`, and read a visibility `gh`
+  cannot (it has no login in the container) as public. Each gate adds what leaving it needs and that
+  its reviewer records its own review (Gate attestations, below), the one workflow command a worker
+  runs; a sign-off step, that its policy decides it (Sign-off policy); the land step, how the land
+  service lands it (Land service). V1 runs get the same text as before, byte for byte.
+  `TestV2FactoryTaskEndToEnd` runs the starting workflow's steps as a V2 workflow on a throwaway
+  repository: build, the four gates, the sign-off and the land to main, with nobody asked.
 
 #### Sign-off policy
 
