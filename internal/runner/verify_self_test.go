@@ -40,8 +40,8 @@ type healthStep struct {
 func newFakeServer(t *testing.T, s healthStep) *fakeServer {
 	f := &fakeServer{step: s}
 	f.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		f.polls.Add(1)
 		f.mu.Lock()
+		f.polls.Add(1) // under the lock, with the step it answers: a test waiting on polls sees it served
 		s := f.step
 		f.paths = append(f.paths, r.Method+" "+r.URL.RequestURI())
 		f.auth = append(f.auth, r.Header.Get("Authorization"))
@@ -381,15 +381,28 @@ func TestRunVerifySelfThroughARestart(t *testing.T) {
 		{code: http.StatusServiceUnavailable, status: "database unreachable", version: l.Landed},
 		healthy(l.Landed),
 	}
+	// Each step moves on only once the server has answered the one before, whatever the timing,
+	// so every step is seen; a verify before the last step would leave the server short of it.
+	stop := make(chan struct{})
+	defer close(stop)
 	go func() {
 		for _, st := range steps {
-			time.Sleep(60 * time.Millisecond)
+			for n := s.server.polls.Load(); s.server.polls.Load() <= n; {
+				select {
+				case <-stop:
+					return
+				case <-time.After(time.Millisecond):
+				}
+			}
 			s.server.set(st)
 		}
 	}()
 	res := s.verifySelf(l.Landed, l.Base, 10*time.Second)
-	if res.Outcome != VerifyVerified || res.Seen != l.Landed || res.Polls < 5 {
-		t.Fatalf("verify %+v", res)
+	s.server.mu.Lock()
+	last := s.server.step
+	s.server.mu.Unlock()
+	if res.Outcome != VerifyVerified || res.Seen != l.Landed || last != healthy(l.Landed) || res.Polls < 2 {
+		t.Fatalf("verify %+v, server at %+v", res, last)
 	}
 }
 
