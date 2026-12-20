@@ -272,3 +272,81 @@ func TestThisRepositorysGatesParse(t *testing.T) {
 		t.Fatalf("self deploy %+v %v", cfg.Deploy, err)
 	}
 }
+
+// A commit's change is what it changes since it left the base branch (its merge base with it): an
+// ordinary rebase on a base that moved, even one that changed lines near the change's, keeps it; an
+// edit, however small, does not.
+func TestChangeIDSurvivesARebaseNotAnEdit(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	env := gateEnv(t)
+	lines := "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n"
+	dir, base := gateRepo(t, map[string]string{"a.txt": lines})
+	const ref = "refs/remotes/origin/main"
+	gitT(t, dir, "update-ref", ref, base)
+	write := func(name, body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commit := func(msg string) string {
+		t.Helper()
+		gitT(t, dir, "add", ".")
+		gitT(t, dir, "commit", "-q", "-m", msg)
+		return gitT(t, dir, "rev-parse", "HEAD")
+	}
+	id := func(sha string) string {
+		t.Helper()
+		c, err := ChangeID(ctx, env, dir, sha, ref)
+		if err != nil || c == "" {
+			t.Fatalf("change of %s: %q %v", short(sha), c, err)
+		}
+		return c
+	}
+	if empty := id(base); empty == "" {
+		t.Fatal("no change has no id")
+	}
+
+	gitT(t, dir, "switch", "-q", "-c", "work")
+	write("a.txt", strings.Replace(lines, "3\n", "three\n", 1))
+	write("guide.md", "# Guide\n")
+	built := commit("the change")
+	want := id(built)
+	if id(base) == want {
+		t.Fatal("a change has the empty change's id")
+	}
+
+	// main moves: a line beside the change's, and a new file.
+	gitT(t, dir, "switch", "-q", "--detach", base)
+	write("a.txt", strings.Replace(lines, "5\n", "five\n", 1))
+	write("other.txt", "other\n")
+	moved := commit("main moved")
+	gitT(t, dir, "update-ref", ref, moved)
+	gitT(t, dir, "switch", "-q", "work")
+	if got := id(built); got != want {
+		t.Fatalf("the unrebased commit's change moved with main: %s, want %s", got, want)
+	}
+	gitT(t, dir, "rebase", "-q", ref)
+	rebased := gitT(t, dir, "rev-parse", "HEAD")
+	if rebased == built {
+		t.Fatal("the rebase made no new commit")
+	}
+	if got := id(rebased); got != want {
+		t.Fatalf("an ordinary rebase changed the change: %s, want %s", got, want)
+	}
+	gitT(t, dir, "commit", "-q", "--amend", "-m", "the change, reworded")
+	if got := id(gitT(t, dir, "rev-parse", "HEAD")); got != want {
+		t.Fatalf("a reworded message changed the change: %s, want %s", got, want)
+	}
+
+	write("guide.md", "# Guide\n\nA late edit.\n")
+	if got := id(commit("late")); got == want {
+		t.Fatal("an edit kept the change's id")
+	}
+	gitT(t, dir, "reset", "-q", "--hard", rebased)
+	write("guide.md", "# Guide \n") // whitespace counts too
+	if got := id(commit("space")); got == want {
+		t.Fatal("a whitespace edit kept the change's id")
+	}
+}

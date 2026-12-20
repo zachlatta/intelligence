@@ -26,8 +26,9 @@ import (
 //   - At its land step (id land) a V2 run's orchestrator asks to land with `intelligence workflow
 //     land`: a repo_land_requests row for the run's HEAD (from the host, which adds it to the move)
 //     and the newest commit of the run whose required checks passed (attested). After a gate, the
-//     request is refused unless the gates' reviews and checks still cover that HEAD (landAttested):
-//     a commit made after the last review never lands.
+//     request is refused unless every gate's review and sign-off before the step decided on that
+//     HEAD or the same change, and its checks passed (landAttested): an edit made after a review
+//     or a sign-off never lands.
 //   - A repository's requests wait in order for its land lease (repo_land_leases). The server gives
 //     the lease to the oldest waiting request and queues run_container_land on its run's host,
 //     which lands the commit under it: fetch, rebase on the base branch, the required checks again
@@ -169,7 +170,7 @@ func gatesBefore(d Definition, i int) []int {
 	return gates
 }
 
-// landReturnStep is the step a refused land sends r back to for fresh checks and reviews: its build
+// landReturnStep is the step a land step with gates before it sends an edit back to: its build
 // step, else its first gate.
 func landReturnStep(d Definition, land int, gates []int) string {
 	if to := buildStepBefore(d, land); to >= 0 {
@@ -178,68 +179,153 @@ func landReturnStep(d Definition, land int, gates []int) string {
 	return d.Steps[gates[0]].ID
 }
 
-// landAttested checks that the reviews and checks of r's gates still cover head, the commit it
-// asks to land, and returns the commit whose checks the land service may trust (attested). Each
-// gate is left only with its checks and review passing at the commit then (requireAttestations), so
-// a later gate covers what changed since an earlier one (a rebase at Up to date with main). What it
-// cannot cover is a commit made after the last gate, or a verdict recorded after one passed:
+// changeOf is what commit sha of r changes since it left the base branch (runner.ChangeID, kept
+// with its checks), "" when unknown.
+func changeOf(ctx context.Context, tx pgx.Tx, runID, sha string) (string, error) {
+	var change string
+	err := tx.QueryRow(ctx, `SELECT change_id FROM gate_attestations WHERE run_id = $1 AND sha = $2 AND kind = 'check' AND change_id IS NOT NULL
+		ORDER BY id DESC LIMIT 1`, runID, sha).Scan(&change)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	return change, err
+}
+
+// landProblem is a step before the land step whose decision does not cover the commit asked to land.
+type landProblem struct {
+	step int
+	why  string
+}
+
+// landAttested checks that every review and sign-off before r's land step still covers head, the
+// commit it asks to land, and returns the commit whose checks the land service may trust (attested):
 //
-//   - the last gate's latest review must be a pass at head;
-//   - every earlier gate's latest review must be a pass (a later rejection stands);
-//   - the latest run of the required checks at head must have passed.
+//   - the latest review of every gate before the land step is a pass, of head or of a commit with
+//     the same change (runner.ChangeID: an ordinary rebase, as Up to date with main makes, keeps
+//     it; an edit does not), and the last gate's is of head itself;
+//   - the latest decision of every sign-off step before it approved head or the same change
+//     (signoff_reviews.sha; one recorded before that was kept counts as the commit of the run's
+//     last review before it);
+//   - the latest run of the required checks at head passed.
 //
-// A run with no gate before its land step has no reviewed commit to keep: it lands what it has
-// committed, its checks run before the push.
+// So an edit made after a gate's review or a sign-off never lands, even when a later gate passed
+// it: the run goes back to the first step that did not see it, and every decision from there is
+// made again. A run with no gate before its land step has no reviewed commit to keep: it lands what
+// it has committed, its checks run before the push.
 func landAttested(ctx context.Context, tx pgx.Tx, r run, head string) (string, error) {
 	gates := gatesBefore(r.Def, r.Step)
 	if len(gates) == 0 {
 		return attestedCommit(ctx, tx, r.ID, head)
 	}
-	at := shortSha(head)
-	back := fmt.Sprintf("Do not commit at the land step. Land the commit the last gate reviewed, or send the change back for fresh checks "+
-		"and reviews: intelligence workflow back --run %s %s --why '<what changed>'.", r.ID, landReturnStep(r.Def, r.Step, gates))
-	type verdict struct{ sha, result string }
-	latest := map[int]verdict{}
-	rows, err := tx.Query(ctx, `SELECT DISTINCT ON (step) step, sha, result FROM gate_attestations
-		WHERE run_id = $1 AND kind = 'review' AND step = ANY($2::int[]) ORDER BY step, id DESC`, r.ID, gates)
+	headChange, err := changeOf(ctx, tx, r.ID, head)
 	if err != nil {
 		return "", err
 	}
-	for rows.Next() {
-		var step int
-		var v verdict
-		if err := rows.Scan(&step, &v.sha, &v.result); err != nil {
-			rows.Close()
-			return "", err
+	// covers says a decision made at sha holds for head: the same commit, or the same change.
+	covers := func(sha string) (bool, error) {
+		if sha == head {
+			return true, nil
 		}
-		latest[step] = v
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return "", err
-	}
-	for _, i := range gates {
-		title := fmt.Sprintf("step %d (%s)", i+1, r.Def.Steps[i].Title)
-		v, ok := latest[i]
-		switch {
-		case !ok:
-			return "", conflict("Not landed: %s has no review recorded, so %s is not reviewed. %s", title, at, back)
-		case v.result != runner.GatePass:
-			return "", conflict("Not landed: the latest review at %s is not a pass (%s at %s). %s", title, v.result, shortSha(v.sha), back)
+		if headChange == "" {
+			return false, nil
 		}
+		c, err := changeOf(ctx, tx, r.ID, sha)
+		return c == headChange, err
 	}
-	if last := latest[gates[len(gates)-1]]; last.sha != head {
-		return "", conflict("Not landed: %s is not the commit the last gate, step %d (%s), reviewed (%s): a commit made after its review "+
-			"lands only after the gates check and review it. %s", at, gates[len(gates)-1]+1, r.Def.Steps[gates[len(gates)-1]].Title, shortSha(last.sha), back)
+	var problems []landProblem
+	last := gates[len(gates)-1]
+	for i := 0; i < r.Step; i++ {
+		switch r.Def.Steps[i].Kind {
+		case KindGate:
+			var sha, result string
+			err := tx.QueryRow(ctx, `SELECT sha, result FROM gate_attestations WHERE run_id = $1 AND step = $2 AND kind = 'review'
+				ORDER BY id DESC LIMIT 1`, r.ID, i).Scan(&sha, &result)
+			if errors.Is(err, pgx.ErrNoRows) {
+				problems = append(problems, landProblem{i, "no review is recorded"})
+				continue
+			}
+			if err != nil {
+				return "", err
+			}
+			ok, err := covers(sha)
+			switch {
+			case err != nil:
+				return "", err
+			case result != runner.GatePass:
+				problems = append(problems, landProblem{i, fmt.Sprintf("its latest review is %s, at %s", result, shortSha(sha))})
+			case i == last && sha != head:
+				problems = append(problems, landProblem{i, fmt.Sprintf("its latest review passed %s, not this commit", shortSha(sha))})
+			case !ok:
+				problems = append(problems, landProblem{i, fmt.Sprintf("its latest review passed %s, a different change", shortSha(sha))})
+			}
+		case KindSignoff:
+			why, err := signoffCovers(ctx, tx, r, i, covers)
+			if err != nil {
+				return "", err
+			}
+			if why != "" {
+				problems = append(problems, landProblem{i, why})
+			}
+		}
 	}
 	g, err := latestGateRun(ctx, tx, r.ID, head)
 	if err != nil {
 		return "", err
 	}
 	if g == nil || !g.finished() || !g.passed() {
-		return "", conflict("Not landed: the required mechanical checks have not passed at %s. %s", at, back)
+		problems = append(problems, landProblem{last, "the required mechanical checks have not passed at this commit"})
 	}
-	return head, nil
+	if len(problems) == 0 {
+		return head, nil
+	}
+	first := problems[0].step
+	var b strings.Builder
+	fmt.Fprintf(&b, "Not landed: %s is not the change the run's gates reviewed and its sign-off approved, so nothing was queued.\n", shortSha(head))
+	for _, p := range problems {
+		first = min(first, p.step)
+		fmt.Fprintf(&b, "\n- step %d (%s): %s.", p.step+1, r.Def.Steps[p.step].Title, p.why)
+	}
+	fmt.Fprintf(&b, "\n\nDo not commit at the land step. Land the commit the last gate reviewed, or send the run back so each step from the first "+
+		"of these decides again at this commit: intelligence workflow back --run %s %s --why '<what changed>'.", r.ID, r.Def.Steps[first].ID)
+	return "", conflict("%s", b.String())
+}
+
+// signoffCovers says why sign-off step i of r does not cover the commit covers is about, "" when
+// it does.
+func signoffCovers(ctx context.Context, tx pgx.Tx, r run, i int, covers func(string) (bool, error)) (string, error) {
+	var decision string
+	var sha *string
+	var created time.Time
+	err := tx.QueryRow(ctx, `SELECT decision, sha, created_at FROM signoff_reviews WHERE run_id = $1 AND step = $2 ORDER BY id DESC LIMIT 1`,
+		r.ID, i).Scan(&decision, &sha, &created)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "no sign-off decision is recorded", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if decision != reviewAuto && decision != reviewHuman {
+		return "its sign-off was not decided (" + decision + ")", nil
+	}
+	if sha == nil {
+		// Decided before the commit was kept: it decided on the commit the run's last review before
+		// it passed, which the run left that gate at.
+		var before string
+		err := tx.QueryRow(ctx, `SELECT sha FROM gate_attestations WHERE run_id = $1 AND kind = 'review' AND created_at <= $2
+			ORDER BY created_at DESC, id DESC LIMIT 1`, r.ID, created).Scan(&before)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "its sign-off recorded no commit", nil
+		}
+		if err != nil {
+			return "", err
+		}
+		sha = &before
+	}
+	ok, err := covers(*sha)
+	if err != nil || ok {
+		return "", err
+	}
+	return fmt.Sprintf("its sign-off decided on %s, a different change", shortSha(*sha)), nil
 }
 
 // land is the land move: it asks the land service to land the run's HEAD, or says where its land

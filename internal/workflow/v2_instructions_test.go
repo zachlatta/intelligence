@@ -213,3 +213,21 @@ func TestV2LandStepAfterGateWithoutBuild(t *testing.T) {
 		t.Fatalf("a land after a gate with no build step does not keep the reviewed commit:\n%s", msg)
 	}
 }
+
+// The land service lands only the change every gate and sign-off before it decided on (an ordinary
+// rebase keeps it), so a gate's rule says a fix made there goes back to build, not on to the next
+// gate, and a land step's rule says a refused land names the step to go back to.
+func TestV2RulesSayAFixGoesBackThroughEveryGate(t *testing.T) {
+	t.Parallel()
+	for _, want := range []string{"ordinary rebase", "intelligence workflow back --run {{run}}", "every gate", "sign-off"} {
+		if !strings.Contains(V2GateRule, want) {
+			t.Errorf("V2 gate rule misses %q", want)
+		}
+	}
+	if strings.Contains(V2GateRule, "Commit any fix (or rebase) made in this gate first") {
+		t.Error("V2 gate rule still has a gate commit its own fixes and move on")
+	}
+	if !strings.Contains(V2LandStepRule, "go back to the step it names") {
+		t.Error("V2 land step rule does not say a refused land names the step to go back to")
+	}
+}

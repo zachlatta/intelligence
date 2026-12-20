@@ -2510,11 +2510,13 @@ a V2 container toggle in the Trigger panel. A V2 workflow's runs start only when
   cannot (it has no login in the container) as public. Each gate adds what leaving it needs and that
   its reviewer records its own review (Gate attestations, below), the one workflow command a worker
   runs; a sign-off step, that its policy decides it (Sign-off policy); the land step, how the land
-  service lands it (Land service). After a gate the land step lands only the reviewed HEAD, clean
-  (the land service refuses any other commit), and sends any edit back to build (`intelligence
-  workflow back`; the first gate when there is no build step) for the gates to check and review the
-  new commit; with no gate before it, it commits everything and lands. V1 runs get the same text as
-  before, byte for byte.
+  service lands it (Land service). A gate commits only a rebase on the base branch and sends any
+  other fix back to build, since the land service lands only the change every gate and sign-off
+  before it decided on. After a gate the land step lands only the reviewed HEAD, clean, and sends
+  any edit back to build (`intelligence workflow back`; the first gate when there is no build step)
+  for the gates to check and review the new commit, and a refused land back to the step it names;
+  with no gate before it, it commits everything and lands. V1 runs get the same text as before, byte
+  for byte.
   `TestV2FactoryTaskEndToEnd` runs the starting workflow's steps as a V2 workflow on a throwaway
   repository: build, the four gates, the sign-off and the land to main, with nobody asked.
 
@@ -2556,7 +2558,9 @@ or `back`):
   account one push listing its parked runs, at most every 2 hours (`signoff_digests`).
   `ReconcileSignoffReviews` decides a review whose checkpoint command finished or expired unheard.
 - **SQL.** `signoff_reviews` keeps each decision (`pending`, `auto`, `human`, or `stale` when the
-  run moved first), its reasons and the changed files classified.
+  run moved first), its reasons, the changed files classified and the commit it decided on (`sha`:
+  the one the risk policy's checkpoint read, else the HEAD the host reported as the run entered the
+  step), which a land checks (Land service).
 
 Not yet: post-land verification (T3.5); a mapped project; the reviewer is deterministic, not a
 model; a parked run's container is not hibernated.
@@ -2599,10 +2603,11 @@ blocks the move until both are given again at it. V1 runs and their gates are un
   so only what is committed counts, and uncommitted edits neither pass nor fail a check), runs each
   in its own process group with its timeout, stops after the first required failure (the rest are
   `skipped`), removes the worktree and writes the outcomes (the tail of each check's output, 8 KiB,
-  run tokens redacted). The command may run until it expires (5 hours). Each outcome becomes a
-  `gate_attestations` row (`kind` check: `result` pass, fail, timeout, skipped or error, the command,
-  exit code, duration and output tail); a host that could not run them gives one `runner` row of
-  result error. A `gate_checks` run event sums them up.
+  run tokens redacted). It also reads the commit's change (`runner.ChangeID`, against its merge
+  base with the base branch's remote-tracking ref), which a land compares. The command may run until
+  it expires (5 hours). Each outcome becomes a `gate_attestations` row (`kind` check: `result` pass,
+  fail, timeout, skipped or error, the command, exit code, duration, output tail and `change_id`); a
+  host that could not run them gives one `runner` row of result error. A `gate_checks` run event sums them up.
 - **The run's HEAD and agents come from the host.** The run's agent socket adds
   `X-Intelligence-Runner-Head` (`intelligence runner head`, the checkout's HEAD) and
   `X-Intelligence-Runner-Agents` (the agents in the run's Paseo daemon, with each one's parent, as
@@ -2636,13 +2641,20 @@ their land steps are unchanged.
   agent socket the move carries the run's HEAD; the server keeps a `repo_land_requests` row for
   that commit and the run's newest commit whose required checks passed (`attested`), and answers
   where the land stands: waiting for the lease (how many ahead) or landing. With a gate before the
-  land step, a new request is refused (409, nothing queued, saying where to go back to) unless the
-  reviews and checks still cover that commit: the last gate's latest review is a pass at it, every
-  earlier gate's latest review is a pass, and the latest required checks there passed. Each gate is
-  left only with its own passing at the commit then, so a later gate's review covers what changed
-  since an earlier one (the rebase at Up to date with main); a commit made after the last review,
-  a later rejection, a later review of another commit or a failing check is not landed. With no gate
-  before it, the newest commit with passing checks is `attested`, as before. Asking again only says
+  land step, a new request is refused (409, nothing queued) unless every decision before the step
+  still covers that commit: each gate's latest review is a pass of it or of a commit with the same
+  change, the last gate's of the commit itself; each sign-off step's latest decision (automatic or
+  needing Zach, then approved) was made on it or the same change (`signoff_reviews.sha`; a decision
+  recorded before that was kept counts as the commit of the run's last review before it); and the
+  latest required checks there passed. The change is `gate_attestations.change_id`, which the gate
+  runner records with each commit's checks (`runner.ChangeID`: a hash of the diff from the commit's
+  merge base with the base branch, with no context lines, line numbers or blob ids), so an ordinary
+  rebase (Up to date with main's) keeps it and any edit does not; a commit with none recorded counts
+  only as itself. So an edit after a gate's review or a sign-off is never landed, even when a later
+  gate passed it, and neither is a later rejection or a failing check: the refusal lists each step
+  that did not decide on the commit and names the first, to go back to (`intelligence workflow
+  back`) so every decision from there is made again. With no gate before it, the newest commit with
+  passing checks is `attested`, as before. Asking again only says
   where it stands; once landed at the same HEAD it says so. Entering a land step says this.
   `next`, `skip`, `done` or `back` out of the land step is refused (409) while its land is waiting
   or landing. A V1 run's `land` is 400.

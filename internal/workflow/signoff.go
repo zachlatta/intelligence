@@ -78,8 +78,29 @@ func autoApproved(ctx context.Context, tx pgx.Tx, r run) (bool, error) {
 	return decision == reviewAuto, err
 }
 
+type signoffHeadKey struct{}
+
+// withSignoffHead carries the commit a risk sign-off's checkpoint read, for recordReview.
+func withSignoffHead(ctx context.Context, head string) context.Context {
+	return context.WithValue(ctx, signoffHeadKey{}, head)
+}
+
+// signoffHead is the commit a sign-off decides on: the one its checkpoint read, else the run's
+// HEAD the host reported on the move that entered the step; "" when neither is known.
+func signoffHead(ctx context.Context) *string {
+	head, _ := ctx.Value(signoffHeadKey{}).(string)
+	if !commitRe.MatchString(head) {
+		head = runnerReportFrom(ctx).Head
+	}
+	if head == "" {
+		return nil
+	}
+	return &head
+}
+
 // recordReview records r's review of its current step: a new one when id is 0, else it decides
-// pending review id. d is nil while pending; change is what was classified.
+// pending review id. d is nil while pending; change is what was classified. Either way it keeps
+// the commit decided on (signoff_reviews.sha), which a land checks still is the one it lands.
 func (e *Engine) recordReview(ctx context.Context, tx pgx.Tx, r run, id int64, decision string, d *signoff.Decision, change *signoff.Diff, command *string) error {
 	reasons := []string{}
 	at := e.Now()
@@ -95,13 +116,14 @@ func (e *Engine) recordReview(ctx context.Context, tx pgx.Tx, r run, id int64, d
 		truncated = change.Truncated
 	}
 	if id != 0 {
-		_, err := tx.Exec(ctx, `UPDATE signoff_reviews SET decision = $2, reasons = $3, files = $4, truncated = $5, decided_at = $6 WHERE id = $1`,
-			id, decision, reasonsJSON, files, truncated, decided)
+		_, err := tx.Exec(ctx, `UPDATE signoff_reviews SET decision = $2, reasons = $3, files = $4, truncated = $5, decided_at = $6,
+			sha = coalesce($7, sha) WHERE id = $1`,
+			id, decision, reasonsJSON, files, truncated, decided, signoffHead(ctx))
 		return err
 	}
-	_, err := tx.Exec(ctx, `INSERT INTO signoff_reviews (account_id, run_id, step, policy, decision, reasons, files, truncated, command_id, created_at, decided_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::uuid, $10, $11)`,
-		r.Account, r.ID, r.Step, r.Def.SignoffPolicy(), decision, reasonsJSON, files, truncated, command, at, decided)
+	_, err := tx.Exec(ctx, `INSERT INTO signoff_reviews (account_id, run_id, step, policy, decision, reasons, files, truncated, command_id, created_at, decided_at, sha)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::uuid, $10, $11, $12)`,
+		r.Account, r.ID, r.Step, r.Def.SignoffPolicy(), decision, reasonsJSON, files, truncated, command, at, decided, signoffHead(ctx))
 	return err
 }
 
@@ -209,8 +231,10 @@ func (e *Engine) signoffChangeRead(ctx context.Context, c fleet.Command, res hos
 			return err
 		}
 		var change *signoff.Diff
+		decideCtx := ctx
 		if c.Status == hostclient.CommandSucceeded && res.RunContainer != nil && res.RunContainer.Checkpoint != nil {
 			change = res.RunContainer.Checkpoint.Change
+			decideCtx = withSignoffHead(ctx, res.RunContainer.Checkpoint.Head) // the commit whose change was read
 		}
 		d := signoff.Decide(ctx, signoff.PolicyRisk, false, change, e.classifier())
 		if change == nil && c.Error != "" {
@@ -222,7 +246,7 @@ func (e *Engine) signoffChangeRead(ctx context.Context, c fleet.Command, res hos
 			}
 			r.Status = Running
 		}
-		msg, err := e.decideSignoff(ctx, tx, r, reviewID, d, change, "Intelligence read the change.")
+		msg, err := e.decideSignoff(decideCtx, tx, r, reviewID, d, change, "Intelligence read the change.")
 		if err != nil {
 			return err
 		}

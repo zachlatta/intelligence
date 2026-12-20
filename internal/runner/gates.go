@@ -1,7 +1,10 @@
 package runner
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -91,6 +94,9 @@ type GateResult struct {
 	Head   string        `json:"head"`
 	Source string        `json:"source"` // GatesFile, AGENTS.md (the make test fallback) or GatesNone
 	Checks []GateOutcome `json:"checks"`
+	// Change is ChangeID of Head against the base branch: the same for an ordinary rebase of the
+	// commit, different after an edit. "" when it could not be read (no base branch).
+	Change string `json:"change,omitempty"`
 }
 
 // Passed reports whether every required check passed (a commit with no checks passes).
@@ -594,6 +600,57 @@ func ReadGateResult(dir string) (GateResult, error) {
 }
 
 // checkoutDir is the run's checkout in the container, or "" when it has no repository.
+// changeIDVersion prefixes a ChangeID, so a different reading is never mistaken for this one.
+const changeIDVersion = "c1:"
+
+// ChangeID identifies what commit sha changes since it left base (a ref of the base branch): a
+// hash of the diff from their merge base to sha with no context lines, no line numbers and no blob
+// ids, so rebasing the commit on a base that moved (one that changed other lines, even beside the
+// change's) keeps it, and any edit to what the change adds or removes does not. A gate records it
+// with its checks; the land service lands a commit only when the change every gate and sign-off
+// passed is this one.
+func ChangeID(ctx context.Context, env []string, repo, sha, base string) (string, error) {
+	if !shaRE.MatchString(sha) {
+		return "", fmt.Errorf("%q is not a commit's id", sha)
+	}
+	mb, err := git(ctx, env, repo, "merge-base", base, sha)
+	if err != nil {
+		return "", fmt.Errorf("no merge base of %s with %s: %w", short(sha), base, err)
+	}
+	patch, err := gitBytes(ctx, env, repo, "-c", "core.quotePath=true", "diff", "-U0", "--no-color", "--no-ext-diff", "--no-textconv",
+		"--no-renames", "--binary", "--full-index", "--src-prefix=a/", "--dst-prefix=b/", mb, sha)
+	if err != nil {
+		return "", err
+	}
+	h := sha256.New()
+	for line := range bytes.SplitSeq(patch, []byte("\n")) {
+		if bytes.HasPrefix(line, []byte("index ")) || bytes.HasPrefix(line, []byte("@@")) {
+			continue // blob ids and line numbers: a rebase changes them, not the change
+		}
+		h.Write(line)
+		h.Write([]byte{'\n'})
+	}
+	return changeIDVersion + hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// baseRef is the remote-tracking ref of the run's base branch in its checkout: the configured
+// base, else origin's default branch; "" when there is none.
+func (c *Config) baseRef(ctx context.Context, dir string) string {
+	base := c.Base
+	if base == "" {
+		ref, err := git(ctx, c.gitEnv(), dir, "symbolic-ref", "--short", "refs/remotes/origin/HEAD")
+		if err != nil {
+			return ""
+		}
+		base = strings.TrimPrefix(ref, "origin/")
+	}
+	ref := "refs/remotes/origin/" + base
+	if _, err := git(ctx, c.gitEnv(), dir, "rev-parse", "--verify", "--quiet", ref+"^{commit}"); err != nil {
+		return ""
+	}
+	return ref
+}
+
 func (c *Config) checkoutDir() string {
 	if c.Repo == "" {
 		return ""
@@ -623,6 +680,10 @@ func mainGate(ctx context.Context, c *Config, sha, out string) (GateResult, erro
 	res, err := RunGates(ctx, c.gitEnv(), dir, sha, filepath.Join(c.Work, ".gates", sha[:12]))
 	if err != nil {
 		return res, err
+	}
+	if ref := c.baseRef(ctx, dir); ref != "" {
+		// Without it the server holds the commit itself, not its change, to what was reviewed.
+		res.Change, _ = ChangeID(ctx, c.gitEnv(), dir, sha, ref)
 	}
 	b, err := json.Marshal(res)
 	if err != nil {

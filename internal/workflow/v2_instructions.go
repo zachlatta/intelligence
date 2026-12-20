@@ -30,8 +30,11 @@ const V2GateRule = "V2 gate attestations: leaving this gate (next, skip or done)
 	"and a passing review at that commit recorded by the gate's reviewer: a fresh sub-agent that worked on no build step " +
 	"(the orchestrator, the build's agents and any agent they started are refused). The reviewer records its own verdict from inside this run, " +
 	"after its review: intelligence workflow review --run {{run}} pass|fail --summary '<what it checked and found>'. " +
-	"That is the one workflow command a worker runs, and it does not move the run. Commit any fix (or rebase) made in this gate first: " +
-	"a new commit needs the checks and a review again at it, so the reviewer reviews the final commit. " +
+	"That is the one workflow command a worker runs, and it does not move the run. " +
+	"The land service lands only the change every gate and sign-off before it passed: an ordinary rebase on the base branch keeps the change, any other edit does not. " +
+	"Commit a rebase made in this gate before its review (a new commit needs the checks and a review again at it, so the reviewer reviews the final commit), " +
+	"but send any other fix back to the build step (intelligence workflow back --run {{run}} <build step id> --why '<what must change>') so every gate and the sign-off see it: " +
+	"a fix committed here passes this gate and is then refused at land. " +
 	"A refused next says what is missing; while the checks run, carry on and try again in a few minutes."
 
 // V2SignoffRule is appended to each sign-off step of a V2 run: its policy decides the step.
@@ -48,7 +51,8 @@ const V2LandStepRule = "V2 land: Intelligence's land service lands this run; do 
 	"whatever the instructions above say. Land only the reviewed change: check that HEAD is the commit the last gate reviewed and git status clean, " +
 	"and do not commit at this step. If anything needs to change (an edit, a fix, uncommitted work), send it back with " +
 	"intelligence workflow back --run {{run}} {{build}} --why '<what must change>', so the change is committed there and the gates check it and get a fresh review at the new commit. " +
-	"Then run intelligence workflow land --run {{run}}: " + v2LandService
+	"Then run intelligence workflow land --run {{run}}. It lands only the change every gate and sign-off before it decided on; if it refuses, go back to the step it names " +
+	"(intelligence workflow back) so each decision from there is made again at the new commit. Otherwise " + v2LandService
 
 // V2UngatedLandStepRule replaces LandReportRule at the land step of a V2 run with a repository and
 // no gate before it: there is no reviewed commit to keep.
