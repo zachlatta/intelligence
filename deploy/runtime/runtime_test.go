@@ -233,6 +233,8 @@ func TestDockerfileRunner(t *testing.T) {
 		`ENTRYPOINT ["/usr/local/bin/intelligence-runtime-env"]`,
 		" postgresql-18 ",
 		"create_main_cluster = false",
+		// ssl-cert (postgresql-common's) makes a private key at install; the test server needs none
+		"rm -f /etc/ssl/private/ssl-cert-snakeoil.key /etc/ssl/certs/ssl-cert-snakeoil.pem",
 	} {
 		if !strings.Contains(df, want) {
 			t.Errorf("Dockerfile.runner lacks %q", want)
