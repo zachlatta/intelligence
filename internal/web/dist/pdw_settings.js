@@ -1,0 +1,281 @@
+(() => {
+  // internal/web/ts/api/client.ts
+  class APIError extends Error {
+    status;
+    statusText;
+    body;
+    constructor(message, status, statusText, body) {
+      super(message);
+      this.name = "APIError";
+      this.status = status;
+      this.statusText = statusText;
+      this.body = body;
+    }
+  }
+  async function fetchJSON(method, path, body, opts = {}) {
+    const headers = {};
+    const init = { method, headers };
+    if (body !== undefined) {
+      headers["Content-Type"] = "application/json";
+      init.body = JSON.stringify(body);
+    }
+    if (opts.keepalive !== undefined)
+      init.keepalive = opts.keepalive;
+    if (opts.credentials !== undefined)
+      init.credentials = opts.credentials;
+    if (opts.signal !== undefined)
+      init.signal = opts.signal;
+    const r = await fetch(path, init);
+    if (r.status === 401 && opts.redirectOnUnauthorized) {
+      if (location.pathname !== "/login") {
+        location.href = "/login?next=" + encodeURIComponent(location.pathname);
+      }
+      throw new APIError("signed out", 401, r.statusText ?? "", null);
+    }
+    let rawText = "";
+    let parsed = undefined;
+    if (r.status !== 204) {
+      if (typeof r.text === "function") {
+        rawText = await r.text();
+        if (rawText) {
+          try {
+            parsed = JSON.parse(rawText);
+          } catch {
+            parsed = { error: rawText };
+          }
+        }
+      } else if (typeof r.json === "function") {
+        try {
+          parsed = await r.json();
+        } catch {
+          parsed = undefined;
+        }
+      }
+    }
+    if (!r.ok) {
+      const obj = parsed && typeof parsed === "object" ? parsed : null;
+      const msg = obj && typeof obj.error === "string" && obj.error || obj && typeof obj.message === "string" && obj.message || rawText || `${r.status} ${r.statusText ?? ""}`.trim();
+      throw new APIError(msg, r.status, r.statusText ?? "", parsed ?? rawText);
+    }
+    return parsed === undefined ? {} : parsed;
+  }
+  async function querySQL(query, opts = {}) {
+    const req = opts.limit !== undefined ? { query, limit: opts.limit } : { query };
+    return fetchJSON("POST", "/api/sql", req, {
+      signal: opts.signal,
+      redirectOnUnauthorized: opts.redirectOnUnauthorized
+    });
+  }
+  async function querySQLRows(query, opts = {}) {
+    const res = await querySQL(query, opts);
+    return res.rows || [];
+  }
+
+  // internal/web/ts/lib/format.ts
+  var escMap = {
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;"
+  };
+  function esc(s) {
+    return String(s ?? "").replace(/[&<>"']/g, (c) => escMap[c] ?? c);
+  }
+
+  // internal/web/ts/lib/pdwstanding.ts
+  var when = (iso) => iso ? new Date(iso).toLocaleString() : "";
+  var approvalText = (a) => a === "none" ? "no further approval" : a === "per_use" ? "approval of every use" : "your approval of each run";
+  function who(e) {
+    if (e.principal_kind === "repo")
+      return `Runs in the repository ${e.principal}`;
+    return e.workflow_name ? `Workflow ${e.workflow_name}` : `Workflow ${e.principal}`;
+  }
+  function terms(e) {
+    const access = e.access === "read" ? "read-only" : "read and write";
+    return `${access}, ${approvalText(e.effective_approval)}${e.expires_at ? `, until ${when(e.expires_at)}` : ", no expiry"}`;
+  }
+  var actionText = {
+    standing_read_enabled: "Turned standing read-only PDW on",
+    standing_read_revoked: "Revoked standing read-only PDW",
+    grant_superseded: "Moved a workflow grant to standing read",
+    grant_restored: "Restored a workflow grant"
+  };
+  function auditHTML(events) {
+    if (!events.length)
+      return `<p class="meta" id="pdw-audit-empty">No changes yet.</p>`;
+    return `<ul class="pdw-list" id="pdw-audit-list">${events.map((e) => `<li><b>${esc(actionText[e.action] || e.action)}</b><span class="meta">${esc(when(e.at))} by ${esc(e.actor)}</span><span class="pdw-why">${esc(e.scope)}</span></li>`).join("")}</ul>`;
+  }
+  function statusHTML(r) {
+    const saved = r.state === "on" ? "on (saved)" : "off";
+    let broker;
+    if (r.broker_enforces_standing) {
+      broker = `enforced: a secret broker that knows standing read (${esc(r.broker_version || "unknown version")}) reported in ${esc(when(r.broker_seen_at))}. A broker of an older release that still serves runs does not report, and keeps asking for approval of each run.`;
+    } else if (r.broker_seen_at) {
+      broker = `not confirmed: the secret broker last reported in ${esc(when(r.broker_seen_at))}${r.broker_version ? ` (${esc(r.broker_version)})` : ""} without enforcing it now. Until one does, runs keep asking for approval of each run, as before.`;
+    } else {
+      broker = "not confirmed: no secret broker has reported that it enforces standing read. An older broker ignores it, so runs keep asking for approval of each run, as before.";
+    }
+    let issuer;
+    if (!r.issuer_sealed) {
+      issuer = "none: the secret broker holds no PDW issuer for this account, so no run can get a PDW token even where access is allowed.";
+    } else {
+      const n = r.children_since_issuer ?? 0;
+      issuer = `sealed ${esc(when(r.issuer_sealed_at))}. Since then it minted ${n} run token${n === 1 ? "" : "s"}${r.last_child_minted_at ? `, the last ${esc(when(r.last_child_minted_at))}` : ""}. Whether it can mint for a given workflow is known only when one of its runs asks: PDW decides which workflows the issuer may act for.`;
+      const un = r.unasserted_workflows || [];
+      issuer += " Where PDW declines to let it assert a workflow, the run still gets an ordinary read-only agent token, so this is not a limit on which workflows read.";
+      if (un.length)
+        issuer += ` It minted without asserting ${un.map((w) => esc(w)).join(", ")}: those runs read as plain agent tokens.`;
+    }
+    return `<dl class="pdw-facts" id="pdw-standing-status-grid" style="margin:.2rem 0 .5rem"><dt><b>Saved policy</b></dt><dd id="pdw-saved">${saved}</dd><dt><b>Secret broker</b></dt><dd id="pdw-broker">${broker}</dd><dt><b>PDW issuer</b></dt><dd id="pdw-issuer">${issuer}</dd></dl>`;
+  }
+  function standingHTML(s) {
+    const r = s.row;
+    if (!r) {
+      return `<p class="banner note" id="pdw-standing-setup">PDW is not set up for this account yet. Give a V2 workflow PDW access from its page (Trigger, PDW access) first; that adds PDW to the account's secret catalog.</p>`;
+    }
+    const parts = [];
+    parts.push(statusHTML(r));
+    if (r.state === "on") {
+      parts.push(`<p id="pdw-standing-status"><span class="status st-done">on</span> Saved: every V2 workflow's runs that started since ${esc(when(r.granted_at))} read PDW with no further approval, unless a grant below decides for them. Turned on by ${esc(r.granted_by || "")}.</p>`);
+    } else {
+      parts.push(`<p id="pdw-standing-status"><span class="badge">off</span> V2 runs get PDW only where a workflow, repository or account-wide grant allows it. The account's PDW policy asks for ${esc(approvalText(r.catalog_approval))}.</p>`);
+    }
+    if (r.exceptions.length) {
+      const choose = r.state === "off" && !r.blocked_reason;
+      parts.push(`<div id="pdw-exceptions"><p style="margin:.5rem 0 .2rem"><b>Grants that keep deciding for their runs</b> (${r.state === "on" ? "exceptions to standing read" : "they stay as they are unless you move one below"}):</p><ul class="pdw-list">${r.exceptions.map((e) => {
+        const label = `${esc(who(e))}: ${esc(terms(e))}`;
+        if (!choose)
+          return `<li data-grant="${esc(e.id)}">${label}</li>`;
+        if (!e.selectable)
+          return `<li data-grant="${esc(e.id)}">${label}<span class="pdw-why">Stays: ${esc(e.reason)}.</span></li>`;
+        return `<li data-grant="${esc(e.id)}"><label class="check"><input type="checkbox" data-move="${esc(e.id)}"${s.selected.has(e.id) ? " checked" : ""}> Move to standing read: ${label}</label><span class="pdw-why">Unticked, it keeps deciding for its runs. Ticked, its runs that start after you confirm read with no further approval; earlier runs keep this grant.</span></li>`;
+      }).join("")}</ul></div>`);
+    }
+    if (r.superseded.length) {
+      parts.push(`<div id="pdw-superseded"><p style="margin:.5rem 0 .2rem"><b>Workflow grants moved to standing read</b> (they still decide for runs that started before; revoking standing read restores them):</p><ul class="pdw-list">${r.superseded.map((g) => `<li>${esc(who(g))}: ${g.access === "read" ? "read-only" : "read and write"}, ${esc(approvalText(g.approval))}, moved ${esc(when(g.superseded_at))} by ${esc(g.superseded_by)}</li>`).join("")}</ul></div>`);
+    }
+    if (r.state === "on") {
+      parts.push(`<div style="display:flex;gap:.4rem;margin-top:.6rem"><button type="button" class="btn sm" id="pdw-standing-revoke">Revoke standing read</button></div>`);
+      return parts.join("");
+    }
+    if (r.blocked_reason === "account_grant") {
+      parts.push(`<p class="banner note" id="pdw-standing-blocked">An account-wide PDW grant already decides for every run, so standing read would never apply. Revoke it first (it is not changed here), then come back.</p>`);
+      return parts.join("");
+    }
+    if (r.blocked_reason) {
+      parts.push(`<p class="banner note" id="pdw-standing-blocked">The account's PDW policy asks for approval of every use, so standing read cannot apply.</p>`);
+      return parts.join("");
+    }
+    const moving = r.exceptions.filter((e) => s.selected.has(e.id));
+    parts.push(`<div id="pdw-standing-review" class="banner note" style="margin-top:.6rem"><b>You are about to allow</b> read-only PDW, with no further approval, for every V2 workflow of this account, now and later, for runs that start from now on.
+    ${moving.length ? `It also moves ${moving.length === 1 ? "this grant" : `these ${moving.length} grants`} to standing read: ${moving.map((e) => esc(who(e))).join(", ")}.` : "No grant is moved."}
+    ${r.exceptions.length - moving.length ? ` ${r.exceptions.length - moving.length} other grant${r.exceptions.length - moving.length === 1 ? " keeps" : "s keep"} deciding for their runs.` : ""}
+    Write access, other secrets, SSH and runs already started are not changed.
+    <p style="margin:.4rem 0 0" id="pdw-standing-assertion"><b>The issuer does not limit which workflows read.</b> When PDW declines to let the issuer assert a workflow's identity, the secret broker still mints that run an ordinary read-only agent token (without the workflow's identity), so the issuer's list of workflows it may act for is not a project or workflow access restriction: every V2 workflow covered here can read. What limits it is this choice, the read-only proxy and the grants above.</p></div>
+    <label class="check" style="margin-top:.5rem"><input type="checkbox" id="pdw-standing-confirm"${s.confirmed ? " checked" : ""}> I understand that every current and future V2 workflow's new runs can read my PDW data without asking me first.</label>
+    <div style="display:flex;gap:.4rem;margin-top:.5rem"><button type="button" class="btn sm primary" id="pdw-standing-enable"${s.confirmed ? "" : " disabled"}>Allow standing read-only PDW</button></div>`);
+    return parts.join("");
+  }
+  async function loadStanding() {
+    const [rows, events] = await Promise.all([
+      querySQLRows(`SELECT to_jsonb(s) FROM pdw_standing_read s`),
+      querySQLRows(`SELECT at, actor, action, scope FROM secret_policy_events ORDER BY at DESC, id DESC LIMIT 50`)
+    ]);
+    const raw = rows[0]?.[0];
+    const row = raw && typeof raw === "object" ? raw : typeof raw === "string" ? JSON.parse(raw) : null;
+    return { row, events: events.map((e) => ({ at: String(e[0] ?? ""), actor: String(e[1] ?? ""), action: String(e[2] ?? ""), scope: String(e[3] ?? "") })) };
+  }
+  function mountStanding(root, audit, progress) {
+    const s = { row: null, selected: new Set, confirmed: false, events: [] };
+    const say = (text, warn = false) => {
+      if (!progress)
+        return;
+      progress.textContent = text;
+      progress.className = warn ? "progress warn" : "meta";
+    };
+    const draw = () => {
+      root.innerHTML = standingHTML(s);
+      if (audit)
+        audit.innerHTML = auditHTML(s.events);
+      wire();
+    };
+    const reload = async () => {
+      try {
+        const got = await loadStanding();
+        s.row = got.row;
+        s.events = got.events;
+        const ids = new Set((s.row?.exceptions || []).map((e) => e.id));
+        s.selected = new Set([...s.selected].filter((id) => ids.has(id)));
+      } catch (e) {
+        say(e instanceof Error ? e.message : String(e), true);
+      }
+      s.confirmed = false;
+      draw();
+    };
+    const wire = () => {
+      root.querySelectorAll("[data-move]").forEach((box) => {
+        box.onchange = () => {
+          const id = box.dataset.move || "";
+          if (box.checked)
+            s.selected.add(id);
+          else
+            s.selected.delete(id);
+          s.confirmed = false;
+          draw();
+        };
+      });
+      const confirmBox = root.querySelector("#pdw-standing-confirm");
+      if (confirmBox) {
+        confirmBox.onchange = () => {
+          s.confirmed = confirmBox.checked;
+          draw();
+        };
+      }
+      const enable = root.querySelector("#pdw-standing-enable");
+      if (enable && s.row) {
+        const row = s.row;
+        enable.onclick = async () => {
+          if (!s.confirmed)
+            return;
+          enable.disabled = true;
+          say("Saving…");
+          try {
+            await fetchJSON("POST", "/api/pdw/standing-read", {
+              confirm: true,
+              review_token: row.review_token,
+              transition_grant_ids: [...s.selected]
+            });
+            s.selected.clear();
+            say("Standing read-only PDW is on for V2 runs that start from now on.");
+          } catch (e) {
+            say(`${e instanceof Error ? e.message : String(e)} Nothing was changed.`, true);
+          }
+          await reload();
+        };
+      }
+      const revoke = root.querySelector("#pdw-standing-revoke");
+      if (revoke) {
+        revoke.onclick = async () => {
+          if (!confirm("Revoke standing read-only PDW? The next PDW request of every run it covered is refused, and the workflow grants moved to it come back as they were."))
+            return;
+          revoke.disabled = true;
+          say("Revoking…");
+          try {
+            await fetchJSON("DELETE", "/api/pdw/standing-read", { grant_id: s.row?.grant_id || "" });
+            say("Revoked standing read-only PDW.");
+          } catch (e) {
+            say(e instanceof Error ? e.message : String(e), true);
+          }
+          await reload();
+        };
+      }
+    };
+    reload();
+  }
+
+  // internal/web/ts/pdw_settings.ts
+  var root = document.getElementById("pdw-standing");
+  if (root)
+    mountStanding(root, document.getElementById("pdw-audit"), document.getElementById("pdw-standing-progress"));
+})();

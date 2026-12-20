@@ -359,12 +359,28 @@ func (a *Admin) RevokeGrant(ctx context.Context, account int64, by, id string) e
 	if !isUUID(id) || by == "" {
 		return ErrNotFound
 	}
-	tag, err := a.DB.Exec(ctx, `UPDATE secret_grants SET revoked_at = $3, revoked_by = $4
-		WHERE id = $1::uuid AND account_id = $2 AND revoked_at IS NULL`, id, account, a.now(), by)
-	if err == nil && tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return err
+	return pgx.BeginFunc(ctx, a.DB, func(tx pgx.Tx) error {
+		// The table lock first, as every grant change takes it, so two never wait on each other.
+		if err := lockGrants(ctx, tx); err != nil {
+			return err
+		}
+		var kind string
+		err := tx.QueryRow(ctx, `SELECT principal_kind FROM secret_grants WHERE id = $1::uuid AND account_id = $2 AND revoked_at IS NULL FOR UPDATE`,
+			id, account).Scan(&kind)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if kind == standingKind {
+			// Standing read-only PDW: as PDW settings revokes it, restoring the grants it superseded.
+			return a.revokeStanding(ctx, tx, account, by, id)
+		}
+		_, err = tx.Exec(ctx, `UPDATE secret_grants SET revoked_at = $3, revoked_by = $4 WHERE id = $1::uuid AND account_id = $2`,
+			id, account, a.now(), by)
+		return err
+	})
 }
 
 // DecideApproval approves or denies the account's pending approval id, while its run has not

@@ -82,6 +82,11 @@ type WorkflowPDWAccess struct {
 	// DeclaredByDefault: the V2 workflow names no pdw, so its runs ask for read, the default
 	// (DeclaredAccess "read"); a workflow that opts out (pdw none) has DeclaredAccess "".
 	DeclaredByDefault bool `json:"declared_by_default"`
+	// GrantSupersededAt: the workflow's own grant was moved to standing read then, and decides only
+	// for its runs created before.
+	GrantSupersededAt *time.Time `json:"grant_superseded_at"`
+	// StandingRead: the account has standing read-only PDW for its V2 workflows on.
+	StandingRead bool `json:"standing_read"`
 }
 
 // WorkflowPDW reads the account's workflow wf's PDW access (workflow_pdw_access).
@@ -160,6 +165,10 @@ func (a *Admin) GrantWorkflowPDWRead(ctx context.Context, account int64, by, wf 
 		return WorkflowPDWAccess{}, &InputError{Msg: "approval: none or per_run (or empty: the account's PDW policy)"}
 	}
 	err := pgx.BeginFunc(ctx, a.DB, func(tx pgx.Tx) error {
+		// The grants' table lock first, as every grant change takes it (lockGrants).
+		if err := lockGrants(ctx, tx); err != nil {
+			return err
+		}
 		def, err := lockWorkflow(ctx, tx, account, wf)
 		if err != nil {
 			return err
@@ -261,6 +270,9 @@ func (a *Admin) RevokeWorkflowPDW(ctx context.Context, account int64, by, wf str
 		return WorkflowPDWAccess{}, ErrBadRequest
 	}
 	err := pgx.BeginFunc(ctx, a.DB, func(tx pgx.Tx) error {
+		if err := lockGrants(ctx, tx); err != nil {
+			return err
+		}
 		if _, err := lockWorkflow(ctx, tx, account, wf); err != nil {
 			return err
 		}

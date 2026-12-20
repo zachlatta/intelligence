@@ -35,7 +35,8 @@ export interface PDWAccess {
   grant_granted_by: string | null;
   grant_granted_at: string | null;
   state: "not_v2" | "setup_needed" | "none" | "granted" | "expired";
-  covered_by: "workflow" | "account" | "repo" | "none";
+  /** standing: standing read-only PDW for every V2 workflow (PDW settings). */
+  covered_by: "workflow" | "account" | "repo" | "standing" | "none";
   broader_grants: BroaderPDWGrant[] | null;
   runs_get_pdw: boolean;
   /** Several grants of the fixed project's repository decide with different terms (see fallbackGrants). */
@@ -47,6 +48,20 @@ export interface PDWAccess {
   pending_approvals: number;
   /** The V2 workflow names no PDW access, so its runs ask for read-only, the default (absent from an older server). */
   declared_by_default?: boolean;
+  /** When its own grant was moved to standing read: it decides only for runs created before (absent from an older server). */
+  grant_superseded_at?: string | null;
+  /** The account has standing read-only PDW for V2 workflows on (absent from an older server). */
+  standing_read?: boolean;
+}
+
+/** The link to PDW settings, where standing read-only PDW for every V2 workflow is chosen. */
+export function standingLinkHTML(a: PDWAccess): string {
+  const text = a.standing_read
+    ? a.covered_by === "standing"
+      ? "Standing read-only PDW for every V2 workflow is saved as on and covers this workflow's new runs; PDW settings shows whether the secret broker enforces it yet."
+      : "Standing read-only PDW for every V2 workflow is saved as on; this workflow's runs follow the grant above instead."
+    : "To let every V2 workflow, current and future, read PDW without approving each run, choose standing read-only access.";
+  return `<p class="hint" id="pdw-standing-link">${esc(text)} <a href="/settings/pdw">PDW settings</a></p>`;
 }
 
 export interface PendingPDWApproval {
@@ -159,7 +174,10 @@ export function afterText(a: PDWAccess): string {
     return `${own}, its runs fall back to ${grantsName(fb, a)} (${terms(one, a)}), which this page never changes: they keep PDW through it.`;
   }
   if (!a.fixed_repo && (a.broader_grants || []).some((g) => g.principal_kind === "repo")) {
-    return `${own}, only runs that work in a repository granted above keep PDW; the rest get none.`;
+    return `${own}, only runs that work in a repository granted above keep PDW; the rest ${a.standing_read ? "follow standing read-only PDW (PDW settings)" : "get none"}.`;
+  }
+  if (a.standing_read) {
+    return `${own}, its new runs follow standing read-only PDW for every V2 workflow (PDW settings): read-only, no further approval.`;
   }
   return a.state === "granted"
     ? "It covers runs that asked for PDW as they started. When it ends or you revoke it, no other grant covers them: their next PDW request is refused."
@@ -181,6 +199,8 @@ export function pdwAccessHTML(s: PanelState, now: Date): string {
   // What it has now.
   if (a.state === "setup_needed") {
     parts.push(`<p class="banner note" id="pdw-setup-needed"><b>PDW is not set up for this account yet.</b> Granting access below sets it up first: it adds PDW to the account's secret catalog (sensitivity high, delivered only through the gateway's /pdw/ proxy). <b>Account policy:</b> the choice under Before each run becomes the account's PDW approval policy, for every workflow granted PDW from now on, and later grants can only make it stricter. <b>This workflow only:</b> read-only access and the end date. Nothing else changes.</p>`);
+  } else if (a.state === "granted" && a.grant_superseded_at) {
+    parts.push(`<p id="pdw-grant-now"><span class="badge">moved to standing read</span> Its own read-only grant was moved to standing read ${esc(when(a.grant_superseded_at))}: it decides only for runs that started before. Revoking standing read in PDW settings restores it.</p>`);
   } else if (a.state === "granted" && a.grant_expires_at) {
     parts.push(`<p id="pdw-grant-now"><span class="status st-done">${a.grant_access === "read" ? "read-only" : "read and write"}</span> until <b>${esc(when(a.grant_expires_at))}</b> (${esc(relative(a.grant_expires_at, now))})${a.grant_granted_by ? `, granted by ${esc(a.grant_granted_by)}` : ""}${a.grant_granted_at ? ` on ${esc(when(a.grant_granted_at))}` : ""}.</p>`);
   } else if (a.state === "granted") {
@@ -206,7 +226,13 @@ export function pdwAccessHTML(s: PanelState, now: Date): string {
         : "";
   const fallback = fallbackGrants(a);
   const through =
-    a.covered_by === "workflow" ? "this workflow's own grant" : fallback.length ? grantsName(fallback, a) : "a broader grant";
+    a.covered_by === "workflow"
+      ? "this workflow's own grant"
+      : a.covered_by === "standing"
+        ? "standing read-only PDW for every V2 workflow (PDW settings)"
+        : fallback.length
+          ? grantsName(fallback, a)
+          : "a broader grant";
   const delivery =
     a.effective_delivery === "proxy"
       ? `Delivery: proxy, only through the gateway's /pdw/ route (${a.covered_by === "workflow" && a.grant_delivery ? "pinned on the grant" : "the account's PDW policy"}).`
@@ -237,6 +263,7 @@ export function pdwAccessHTML(s: PanelState, now: Date): string {
     parts.push(`<p class="hint">The workflow asks for read and write; the grant keeps it read-only.</p>`);
   }
   parts.push(`<p class="hint" id="pdw-after">${esc(afterText(a))}</p>`);
+  parts.push(standingLinkHTML(a));
 
   // Approvals runs are waiting on. A run that starts while the page is open shows after Refresh.
   const refreshRow = `<div style="display:flex;gap:.4rem;align-items:center;flex-wrap:wrap;margin:.4rem 0 .2rem"><b>PDW waiting for your approval</b><span class="grow"></span><button type="button" class="btn sm ghost" id="pdw-refresh">Refresh</button></div>`;

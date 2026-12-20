@@ -299,3 +299,27 @@ describe("PDW access panel", () => {
     }
   });
 });
+
+describe("PDW access panel and standing read", () => {
+  test("links to PDW settings, and names standing read when it covers the workflow", () => {
+    const off = panel(access({}));
+    expect(off).toContain('id="pdw-standing-link"');
+    expect(off).toContain('href="/settings/pdw"');
+    expect(off).toContain("current and future");
+    const on = panel(
+      access({ standing_read: true, covered_by: "standing", runs_get_pdw: true, effective_access: "read", effective_approval: "none", effective_delivery: "proxy", broader_grants: [] }),
+    );
+    expect(on).toContain("through standing read-only PDW for every V2 workflow (PDW settings)");
+    expect(on).toContain("no further approval; it gets PDW as it starts");
+    expect(on).toContain("covers this workflow&#39;s new runs");
+    expect(on).toContain("its new runs follow standing read-only PDW");
+  });
+
+  test("a grant moved to standing read says it decides only for earlier runs", () => {
+    const html = panel(
+      access({ state: "granted", grant_id: "g1", grant_access: "read", grant_expires_at: "2026-12-22T12:00:00Z", grant_superseded_at: "2026-12-20T11:00:00Z", standing_read: true, covered_by: "standing", runs_get_pdw: true, effective_access: "read", effective_approval: "none" }),
+    );
+    expect(html).toContain("moved to standing read");
+    expect(html).toContain("decides only for runs that started before");
+  });
+});

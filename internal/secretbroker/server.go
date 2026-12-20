@@ -125,6 +125,7 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stdin i
 		return err
 	}
 	defer closeDB()
+	b.Version = version
 	if sub == "put-root" {
 		if account <= 0 || name == "" {
 			return errors.New("put-root needs -account and -name, and the value on stdin")

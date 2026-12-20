@@ -1,5 +1,13 @@
 [
   {
+    "id": "pdw-standing-read",
+    "released": "2026-12-20",
+    "title": "Let every V2 workflow read PDW without approving each run",
+    "summary": "PDW settings (on the Account page, or from any V2 workflow's PDW access panel) can turn on standing read-only PDW for every V2 workflow, current and future, for runs that start after you confirm. It explains who gets access, that writes stay refused and that each run gets its own short-lived token. It lists every grant that keeps deciding, lets you move selected per-run read grants in the same decision, and shows whether the secret broker enforces it, the PDW issuer's reach and every change. Revoke turns it off.",
+    "media": "pdw-standing-read.png",
+    "mediaAlt": "The PDW settings page on a local instance with throwaway data: what standing read-only access means (who, what, how, stricter grants stay, revoking), the saved policy off, the secret broker reported as enforcing it, the PDW issuer sealed with no run tokens minted yet, two per-run read-only grants of the example workflows Example digest (ticked to move to standing read) and Example triage, a review saying what will be allowed and that the issuer's list of workflows it may act for is not an access restriction (PDW may decline to assert a workflow, and the run then reads as an ordinary read-only agent token), an understanding checkbox and a disabled Allow standing read-only PDW button."
+  },
+  {
     "id": "needs-you-never-answered",
     "released": "2026-12-20",
     "title": "Needs you lists runs that ended without the answer they owed",

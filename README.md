@@ -628,6 +628,54 @@ request follows the broader grant that still covers it (the panel names it), or 
 none does. A run gets PDW only when it asked for it as it started, which every V2 workflow's runs
 do (read-only) unless it opts out with `"pdw": "none"` (the editor's Runs ask for PDW: No PDW).
 
+**Standing read-only PDW** (`internal/secretbroker/standing_pdw.go`). The owner can let every V2
+workflow of the account, the current ones and any made later, read PDW with no further approval,
+from PDW settings (`/settings/pdw`, linked from each V2 workflow's PDW panel). It is one grant of
+the account's pdw catalog entry with `principal_kind` `v2_workflows` (principal `all`, access
+`read`, approval `none`); the catalog's own policy is never changed. The broker reads it below every
+other grant and only:
+
+- for V2 runs (`workflow_runs.runtime` `container`) created at or after it was granted (the time is
+  taken once the decision holds the grants' table lock), so a run already queued or running keeps
+  the approval it was asked for;
+- where no workflow, repository or account-wide grant decides for the run: each of those keeps
+  deciding, so a stricter grant stays effective, and an account-wide grant blocks turning it on;
+- for a run whose own per-run PDW approval was never asked (one denied or pending still decides);
+- read only: the access is forced to read, and PDW's write tools stay refused (`PDWAllows`). Each
+  run's child token is minted as above (at most 8 hours, idle 30 minutes, revoked with the run); where PDW declines to let the issuer assert the workflow, it is an ordinary read-only agent child, so the issuer's assertion list is not a workflow or project access restriction, and the page says so before the owner confirms).
+
+The owner reviews every live grant it would sit under (`exceptions`) and may move selected
+read-only workflow grants of V2 workflows to it in the same decision: a moved grant is
+`superseded_at` (by, and `superseded_for` the standing grant) and decides only for runs created
+before; a read-only one still caps the workflow's later runs at read, whatever grant then decides
+for them, past its own expiry too, until it is revoked or restored. A write grant, a repository's, a V1 workflow's, and any grant while a live repository
+grant allows writes (access `write` or unset) cannot be moved. Routes (signed-in browser session,
+same-origin JSON; a host or API key gets 401):
+
+- `POST /api/pdw/standing-read {"confirm": true, "review_token", "transition_grant_ids"}` turns it
+  on. `review_token` is `pdw_standing_read.review_token` as reviewed: a change to the catalog's
+  policy or any grant since is 409 `{"error", "stale": true}`; 409 `setup_needed` with no pdw
+  catalog entry, and 409 for an unsafe or ambiguous decision or when it is on already. 200 with the
+  `pdw_standing_read` row.
+- `DELETE /api/pdw/standing-read {"grant_id"}` revokes the standing grant named (another is 409
+  stale) and restores the grants it superseded; every run's next PDW request then follows them or
+  is refused. `DELETE /api/secret-grants/{id}` of it does the same.
+
+`pdw_standing_read` (one row per account with PDW in its catalog) reads its state, the exceptions
+(with `selectable` and `reason`), the moved grants, `review_token`, the current issuer (sealed when,
+children minted since, `unasserted_workflows` it could not act for; a replaced issuer's children
+are not counted) and what the broker reported. `secret_policy_events` records each change: who
+(`actor`), when (`at`), the action (`standing_read_enabled`, `standing_read_revoked`,
+`grant_superseded`, `grant_restored`) and its scope.
+
+**Mixed releases.** A broker that predates standing read matches no `v2_workflows` grant and reads a
+moved grant as live, so runs keep their per-run approval (it fails closed). Each broker that knows
+it writes its version and capabilities (`standing_v2_read`) to `secret_broker_status` every minute
+for each account with PDW; PDW settings says standing read is enforced only when one reported in
+the last 5 minutes, and otherwise that it is saved but not confirmed. Deploy order: the server
+(which applies the migration) first, then the broker; the gateway is unchanged. Turning it on
+changes nothing on upgrade: it is off until the owner confirms it.
+
 Delivery, on the broker's socket (the gateway calls `/v1/proxy`, `/v1/pdw`, `/v1/github/proxy`
 and `/v1/ssh` (SSH access (V2), below); the server will call the rest):
 

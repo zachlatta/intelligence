@@ -84,6 +84,10 @@
   }
 
   // internal/web/ts/lib/pdwaccess.ts
+  function standingLinkHTML(a) {
+    const text = a.standing_read ? a.covered_by === "standing" ? "Standing read-only PDW for every V2 workflow is saved as on and covers this workflow's new runs; PDW settings shows whether the secret broker enforces it yet." : "Standing read-only PDW for every V2 workflow is saved as on; this workflow's runs follow the grant above instead." : "To let every V2 workflow, current and future, read PDW without approving each run, choose standing read-only access.";
+    return `<p class="hint" id="pdw-standing-link">${esc(text)} <a href="/settings/pdw">PDW settings</a></p>`;
+  }
   var UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   var DAY = 24 * 3600 * 1000;
   var MAX_DAYS = 90;
@@ -144,7 +148,10 @@
       return `${own}, its runs fall back to ${grantsName(fb, a)} (${terms(one, a)}), which this page never changes: they keep PDW through it.`;
     }
     if (!a.fixed_repo && (a.broader_grants || []).some((g) => g.principal_kind === "repo")) {
-      return `${own}, only runs that work in a repository granted above keep PDW; the rest get none.`;
+      return `${own}, only runs that work in a repository granted above keep PDW; the rest ${a.standing_read ? "follow standing read-only PDW (PDW settings)" : "get none"}.`;
+    }
+    if (a.standing_read) {
+      return `${own}, its new runs follow standing read-only PDW for every V2 workflow (PDW settings): read-only, no further approval.`;
     }
     return a.state === "granted" ? "It covers runs that asked for PDW as they started. When it ends or you revoke it, no other grant covers them: their next PDW request is refused." : "No other grant covers its runs.";
   }
@@ -159,6 +166,8 @@
     const parts = [];
     if (a.state === "setup_needed") {
       parts.push(`<p class="banner note" id="pdw-setup-needed"><b>PDW is not set up for this account yet.</b> Granting access below sets it up first: it adds PDW to the account's secret catalog (sensitivity high, delivered only through the gateway's /pdw/ proxy). <b>Account policy:</b> the choice under Before each run becomes the account's PDW approval policy, for every workflow granted PDW from now on, and later grants can only make it stricter. <b>This workflow only:</b> read-only access and the end date. Nothing else changes.</p>`);
+    } else if (a.state === "granted" && a.grant_superseded_at) {
+      parts.push(`<p id="pdw-grant-now"><span class="badge">moved to standing read</span> Its own read-only grant was moved to standing read ${esc(when(a.grant_superseded_at))}: it decides only for runs that started before. Revoking standing read in PDW settings restores it.</p>`);
     } else if (a.state === "granted" && a.grant_expires_at) {
       parts.push(`<p id="pdw-grant-now"><span class="status st-done">${a.grant_access === "read" ? "read-only" : "read and write"}</span> until <b>${esc(when(a.grant_expires_at))}</b> (${esc(relative(a.grant_expires_at, now))})${a.grant_granted_by ? `, granted by ${esc(a.grant_granted_by)}` : ""}${a.grant_granted_at ? ` on ${esc(when(a.grant_granted_at))}` : ""}.</p>`);
     } else if (a.state === "granted") {
@@ -174,7 +183,7 @@
     }
     const scope = a.effective_access === "read" ? "read-only PDW: PDW's read tools (sql, search, context and the like) through the gateway's /pdw/ proxy; writes, proposals and notifications are refused" : a.effective_access === "write" ? "read and write PDW through the gateway's /pdw/ proxy (PDW's own review still decides every change)" : "";
     const fallback = fallbackGrants(a);
-    const through = a.covered_by === "workflow" ? "this workflow's own grant" : fallback.length ? grantsName(fallback, a) : "a broader grant";
+    const through = a.covered_by === "workflow" ? "this workflow's own grant" : a.covered_by === "standing" ? "standing read-only PDW for every V2 workflow (PDW settings)" : fallback.length ? grantsName(fallback, a) : "a broader grant";
     const delivery = a.effective_delivery === "proxy" ? `Delivery: proxy, only through the gateway's /pdw/ route (${a.covered_by === "workflow" && a.grant_delivery ? "pinned on the grant" : "the account's PDW policy"}).` : a.effective_delivery ? `Delivery: ${a.effective_delivery}.` : "";
     const before = a.effective_approval === "per_run" ? "the run starts, but its PDW requests are refused until you approve PDW for it here; its agent may need to retry them after" : a.effective_approval === "none" ? "no further approval; it gets PDW as it starts" : a.effective_approval ? esc(approvalText(a.effective_approval)) : "depends on which of the grants above applies";
     const runs = a.coverage_ambiguous ? `<p class="banner note" id="pdw-runs"><b>Coverage is ambiguous.</b> Runs get PDW through ${esc(through)}. ${scope ? `Either way: ${esc(scope)}. ` : ""}${esc(delivery)} <b>Before each run:</b> ${before}. ${esc(settle)}</p>` : a.runs_get_pdw ? `<p id="pdw-runs"><b>Runs get</b> ${esc(scope)}, through ${esc(through)}. Each run has its own short-lived PDW token, kept in the secret broker; none enters its container. ${esc(delivery)} <b>Before each run:</b> ${before}.</p>` : a.covered_by === "repo" ? `<p id="pdw-runs">Runs get PDW only when they work in a repository granted above.</p>` : `<p id="pdw-runs"><b>Runs get no PDW</b>${a.state === "expired" ? " since the grant expired" : ""}.</p>`;
@@ -187,6 +196,7 @@
       parts.push(`<p class="hint">The workflow asks for read and write; the grant keeps it read-only.</p>`);
     }
     parts.push(`<p class="hint" id="pdw-after">${esc(afterText(a))}</p>`);
+    parts.push(standingLinkHTML(a));
     const refreshRow = `<div style="display:flex;gap:.4rem;align-items:center;flex-wrap:wrap;margin:.4rem 0 .2rem"><b>PDW waiting for your approval</b><span class="grow"></span><button type="button" class="btn sm ghost" id="pdw-refresh">Refresh</button></div>`;
     const refreshHint = `<p class="hint" id="pdw-refresh-hint">This list does not update by itself: press Refresh to see runs that asked since the page loaded.</p>`;
     if (!s.pending.length && (a.effective_approval === "per_run" || a.effective_approval === null || a.pending_approvals > 0)) {

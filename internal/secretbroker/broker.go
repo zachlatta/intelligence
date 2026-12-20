@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -65,6 +66,11 @@ type Broker struct {
 	PDW    *PDWEngine     // the pdw engine (per-run PDW child tokens); nil: not configured
 	Box    *secretbox.Box // BROKER_SEALING_KEY: seals the broker's upstream roots
 	Now    func() time.Time
+	// Version is reported with its capabilities in secret_broker_status (ReportStatus).
+	Version string
+
+	statusMu  sync.Mutex
+	startedAt time.Time
 }
 
 func (b *Broker) now() time.Time {
@@ -118,17 +124,22 @@ type querier interface {
 	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
 }
 
-// principals are what a run's grants can name: its workflow and its repository.
+// principals are what a run's grants can name: its workflow and its repository; and, for standing
+// read-only PDW, whether it is a V2 run and when it was created.
 type principals struct {
+	runID      string
 	workflowID string
 	repos      []string
+	v2         bool
+	createdAt  time.Time
 }
 
 func (b *Broker) principals(ctx context.Context, q querier, account int64, o Owner) (principals, error) {
-	var p principals
+	p := principals{runID: o.RunID}
 	var repo, repoURL string
-	err := q.QueryRow(ctx, `SELECT workflow_id::text, repo, coalesce(repo_url, '') FROM workflow_runs WHERE id = $1::uuid AND account_id = $2`,
-		o.RunID, account).Scan(&p.workflowID, &repo, &repoURL)
+	err := q.QueryRow(ctx, `SELECT workflow_id::text, repo, coalesce(repo_url, ''), runtime = 'container', created_at
+		FROM workflow_runs WHERE id = $1::uuid AND account_id = $2`,
+		o.RunID, account).Scan(&p.workflowID, &repo, &repoURL, &p.v2, &p.createdAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return p, ErrNotFound
 	}
@@ -175,30 +186,61 @@ func (b *Broker) resolve(ctx context.Context, q querier, account int64, p princi
 	if repos == nil {
 		repos = []string{}
 	}
-	rows, err := q.Query(ctx, `SELECT id::text, principal_kind, delivery, approval, access, expires_at FROM secret_grants
-		WHERE catalog_id = $1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > $2)
+	// A workflow grant moved to standing read decides only for runs created before it was moved
+	// (moved: it no longer decides for this run), but a read-only one still caps the workflow's
+	// later runs at read, whichever grant decides for them; standing read (v2_workflows) only for
+	// V2 runs created at or after it was granted, and only for PDW (README "Secret broker",
+	// Standing read-only PDW).
+	rows, err := q.Query(ctx, `SELECT id::text, principal_kind, delivery, approval, access, expires_at,
+			superseded_at IS NOT NULL AND $5 >= superseded_at AS moved
+		FROM secret_grants
+		WHERE catalog_id = $1 AND revoked_at IS NULL
+		  -- A moved grant caps at read past its own expiry, as long as it stays moved (not revoked;
+		  -- revoking standing read restores it, and then its expiry applies again), as
+		  -- workflow_pdw_access says; every other grant, and a moved one for earlier runs, only
+		  -- while live.
+		  AND (expires_at IS NULL OR expires_at > $2 OR (superseded_at IS NOT NULL AND $5 >= superseded_at))
 		  AND (principal_kind = 'account_default'
 		       OR (principal_kind = 'workflow' AND principal = $3)
-		       OR (principal_kind = 'repo' AND principal = ANY ($4)))`,
-		r.ID, b.now(), p.workflowID, repos)
+		       OR (principal_kind = 'repo' AND principal = ANY ($4))
+		       OR (principal_kind = 'v2_workflows' AND principal = 'all' AND access = 'read' AND $6 AND $5 >= granted_at))`,
+		r.ID, b.now(), p.workflowID, repos, p.createdAt, p.v2 && r.Engine == "pdw")
 	if err != nil {
 		return r, err
 	}
-	gs, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (grant, error) {
+	readCap := false
+	var gs []grant
+	_, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (struct{}, error) {
 		var g grant
-		return g, row.Scan(&g.ID, &g.Kind, &g.Delivery, &g.Approval, &g.Access, &g.ExpiresAt)
+		var moved bool
+		if err := row.Scan(&g.ID, &g.Kind, &g.Delivery, &g.Approval, &g.Access, &g.ExpiresAt, &moved); err != nil {
+			return struct{}{}, err
+		}
+		if moved {
+			readCap = readCap || (g.Access != nil && *g.Access == "read")
+		} else {
+			gs = append(gs, g)
+		}
+		return struct{}{}, nil
 	})
 	if err != nil {
 		return r, err
 	}
 	g, ok := pickGrant(gs)
+	if ok && readCap {
+		read := "read"
+		g.Access = &read
+	}
 	if !ok {
 		return r, &DeniedError{Reason: name + " is not granted to this run's workflow, repository or account"}
 	}
 	r.grant = g
 	r.delivery = effectiveDelivery(g.Delivery, requested, r.DeliveryDefault)
 	r.approval = effectiveApproval(r.Approval, r.Sensitivity, g.Approval)
-	return r, nil
+	if g.Kind == standingKind {
+		r.approval, err = b.standingApproval(ctx, q, r, p)
+	}
+	return r, err
 }
 
 // Requested is one secret a run asks for, from its workflow's or repository's declarations or
@@ -900,6 +942,7 @@ func (b *Broker) listen(ctx context.Context, every time.Duration) error {
 		if _, err := b.Sweep(ctx); err != nil {
 			return err
 		}
+		_ = b.ReportStatus(ctx) // best effort: PDW settings then says enforcement is unconfirmed
 		wait, cancel := context.WithTimeout(ctx, every)
 		_, err := conn.Conn().WaitForNotification(wait)
 		cancel()

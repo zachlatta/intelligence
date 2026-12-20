@@ -1,0 +1,50 @@
+{{define "pdw-settings"}}<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PDW settings · Intelligence</title>
+{{template "css"}}
+<script src="/pdw_settings.js" defer></script>
+<style>
+  .pdw-list { list-style: none; margin: .3rem 0 .6rem; padding: 0; }
+  .pdw-list li { display: flex; flex-wrap: wrap; gap: .35rem .6rem; align-items: baseline; padding: .4rem 0; border-top: 1px solid var(--line); font-size: 13.5px; }
+  .pdw-list li:first-child { border-top: 0; }
+  .pdw-list label.check { display: inline-flex; gap: .35rem; align-items: baseline; }
+  .pdw-why { color: var(--muted); font-size: 12.5px; }
+  .pdw-facts { margin: .3rem 0 .4rem 1.1rem; padding: 0; font-size: 13.5px; }
+  .pdw-facts li { margin: .2rem 0; }
+  #pdw-standing-progress { min-height: 1.2rem; }
+</style>
+</head>
+<body>
+{{template "top" "/account"}}
+<main class="container page mid" data-page="pdw-settings">
+<div class="page-head">
+  <div><h1>PDW settings</h1><p class="sub">How this account's V2 workflows reach PDW through the gateway's /pdw/ proxy. V1 workflows use their host's own PDW login and are not changed here.</p></div>
+  <a class="btn sm" href="/workflows">Workflows</a>
+</div>
+
+<section class="card" id="pdw-standing-card">
+  <div class="card-head"><h2>Standing read-only access for V2 workflows</h2></div>
+  <div class="card-body">
+    <ul class="pdw-facts" id="pdw-standing-facts">
+      <li><b>Who:</b> every V2 workflow of this account, the ones you have now and any you make later, for runs that start after you turn it on. Runs already queued, waiting or running keep the approval they were asked for. A workflow that opts out (No PDW) gets nothing.</li>
+      <li><b>What:</b> read-only. Only PDW's read tools (sql, search, context and the like) pass the proxy. Writes, proposals, notifications, other connections' tools, secrets, SSH, credential administration and token delegation are refused. A workflow that asks for write still gets read only.</li>
+      <li><b>How:</b> each run gets its own temporary PDW child token on its first PDW request, minted by the secret broker through the PDW issuer. It lives at most 8 hours (less when the run's credential ends sooner), idles out after 30 minutes, never enters the run's container, and is revoked when the run ends. If the issuer is missing or revoked in PDW, no child can be minted and PDW requests fail. When PDW declines to let the issuer assert a workflow's identity, the broker mints an ordinary read-only agent child instead, so the issuer's list of workflows is not an access restriction.</li>
+      <li><b>Stricter grants stay:</b> a workflow, repository or account-wide grant still decides for its runs, and an approval already asked of a run (denied or waiting) still decides for that run. The account's PDW policy itself is not changed.</li>
+      <li><b>Revoking</b> turns it off at once: the next PDW request of every run it covered is refused, and the workflow grants you moved to it come back as they were.</li>
+    </ul>
+    <p id="pdw-standing-progress" class="meta" role="status"></p>
+    <div id="pdw-standing"><p class="meta">Loading…</p></div>
+  </div>
+</section>
+
+<section class="card" id="pdw-audit-card">
+  <div class="card-head"><h2>Changes</h2><span class="meta grow">Who changed standing read-only PDW, when and its scope, newest first.</span></div>
+  <div class="card-body" id="pdw-audit"><p class="meta">Loading…</p></div>
+</section>
+</main>
+</body>
+</html>
+{{end}}
