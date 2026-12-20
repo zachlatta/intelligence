@@ -52,7 +52,7 @@ const sshTargetsSQL = `SELECT t.id::text, t.name, t.address, t.port, t.login, t.
 		(SELECT count(*) FROM ssh_sessions s WHERE s.target_id = t.id AND s.ended_at IS NULL)
 	FROM ssh_targets t WHERE t.disabled_at IS NULL ORDER BY t.name, t.created_at`
 
-// sshRemovedTargetsSQL is the account's latest removed targets.
+// sshRemovedTargetsSQL is the 20 latest removed targets: their grants were revoked on removal, so it counts none.
 const sshRemovedTargetsSQL = `SELECT t.id::text, t.name, t.address, t.port, t.login, t.principal, t.host_keys,
 		extract(epoch FROM t.max_session)::bigint, t.created_by, t.created_at, t.disabled_at, 0, 0,
 		(SELECT count(*) FROM ssh_sessions s WHERE s.target_id = t.id AND s.ended_at IS NULL)
