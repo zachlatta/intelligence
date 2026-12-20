@@ -159,19 +159,31 @@ func newAgentClient(t *testing.T, env []string) agentClient {
 // get calls path on the gateway URL with the agent's bearer, as a provider CLI does.
 func (a agentClient) get(t *testing.T, path string) (int, string) {
 	t.Helper()
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, a.env["INTELLIGENCE_GATEWAY_URL"]+path, strings.NewReader("{}"))
+	code, body, err := a.call(t.Context(), path)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("%s: %v (%d %q)", path, err, code, body)
+	}
+	return code, body
+}
+
+// call is get for any goroutine: it returns what went wrong, a cut-off answer included, rather
+// than failing the test.
+func (a agentClient) call(ctx context.Context, path string) (int, string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.env["INTELLIGENCE_GATEWAY_URL"]+path, strings.NewReader("{}"))
+	if err != nil {
+		return 0, "", err
 	}
 	req.Header.Set("Authorization", "Bearer "+a.env["INTELLIGENCE_RUN_TOKEN"])
 	req.Header.Set("X-Api-Key", a.env["INTELLIGENCE_RUN_TOKEN"])
-	res, err := http.DefaultTransport.(*http.Transport).Clone().RoundTrip(req)
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	defer tr.CloseIdleConnections()
+	res, err := tr.RoundTrip(req)
 	if err != nil {
-		t.Fatal(err)
+		return 0, "", err
 	}
 	defer func() { _ = res.Body.Close() }()
-	b, _ := io.ReadAll(res.Body)
-	return res.StatusCode, string(b)
+	b, err := io.ReadAll(res.Body)
+	return res.StatusCode, string(b), err
 }
 
 // pdw calls the pdw route as the pdw CLI does: PDW_API_URL with Bearer <client>:<token>.
@@ -275,10 +287,15 @@ func TestRunContainerAgentsFollowGatewayTokenRotation(t *testing.T) {
 		t.Fatalf("before rotation: %d %s", code, body)
 	}
 	// A stream starts on the old token.
-	streamDone := make(chan string, 1)
+	type answer struct {
+		code int
+		body string
+		err  error
+	}
+	streamDone := make(chan answer, 1)
 	go func() {
-		_, body := open.get(t, "/anthropic/stream")
-		streamDone <- body
+		code, body, err := open.call(t.Context(), "/anthropic/stream")
+		streamDone <- answer{code, body, err}
 	}()
 	deadline := time.Now().Add(5 * time.Second)
 	for gw.lastSeen() != oldTok || gw.hits.Load() < 2 {
@@ -308,8 +325,8 @@ func TestRunContainerAgentsFollowGatewayTokenRotation(t *testing.T) {
 		}
 	}
 	close(gw.release)
-	if body := <-streamDone; body != "first\nlast\n" {
-		t.Fatalf("the stream in flight across the rotation: %q", body)
+	if a := <-streamDone; a.err != nil || a.code != http.StatusOK || a.body != "first\nlast\n" {
+		t.Fatalf("the stream in flight across the rotation: %d %q %v", a.code, a.body, a.err)
 	}
 
 	// No usable token: missing, expired or malformed. Nothing reaches the gateway.

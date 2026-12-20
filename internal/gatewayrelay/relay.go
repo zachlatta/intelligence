@@ -98,6 +98,12 @@ func (g *Relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			},
 		}
 	})
+	// The gateway may answer before it has the whole body (a stream's first event): an HTTP/1
+	// server would then drain the body it has not sent on yet, so the forward of it fails and the
+	// stream is cut off mid-answer. Keep the body flowing while the answer streams back.
+	if err := http.NewResponseController(w).EnableFullDuplex(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		g.logf("gateway relay: %s %s: %v", r.Method, r.URL.Path, err)
+	}
 	g.proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), relayTokenKey{}, tok)))
 }
 
