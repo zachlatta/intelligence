@@ -292,7 +292,7 @@ func (s *SSHRoute) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		logID, err = s.Log.Start(ctx, SSHSessionRecord{AccountID: sess.AccountID, GrantID: sess.GrantID, RunID: sess.RunID, TargetID: sess.TargetID,
 			CredentialID: sess.CredentialID, Host: host, CommandMatch: commandMatch(sess.Pinned), CommandBytes: len(command),
 			CertSerial: strconv.FormatUint(sess.Key.Cert.Serial, 10),
-			StartedAt: start, ExpiresAt: sess.ExpiresAt})
+			StartedAt:  start, ExpiresAt: sess.ExpiresAt})
 		if err != nil {
 			s.logf("gateway: ssh %s run=%s: recording the session: %v", target, grant.RunID, err)
 			s.refuse(w, http.StatusServiceUnavailable, errUnavailable, "the gateway cannot record the session right now")
