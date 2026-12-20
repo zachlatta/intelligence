@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"time"
 )
 
+// Reconciled is what ReconcileWorkspaces found, and did when not only checking.
 type Reconciled struct {
 	Added   int    // workspaces only in workspaces.json, added to workspaces.v2.json
 	Updated int    // workspaces changed later in workspaces.json than in workspaces.v2.json
@@ -58,13 +60,8 @@ func ReconcileWorkspaces(home string, check bool) (Reconciled, error) {
 		if !recordTime(r).After(recordTime(v2[i])) {
 			continue
 		}
-		merged := make(map[string]json.RawMessage, len(v2[i]))
-		for k, v := range v2[i] {
-			merged[k] = v
-		}
-		for k, v := range r {
-			merged[k] = v
-		}
+		merged := maps.Clone(v2[i])
+		maps.Copy(merged, r)
 		v2[i] = merged
 		out.Updated++
 	}
@@ -94,8 +91,7 @@ func ReconcileWorkspaces(home string, check bool) (Reconciled, error) {
 }
 
 // readWorkspaceRecords reads a registry file and its permissions: nil with no error when there is
-// none. Every record
-// keeps all its fields, the ones this package does not know included.
+// none. Every record keeps all its fields, the ones this package does not know included.
 func readWorkspaceRecords(path string) ([]map[string]json.RawMessage, fs.FileMode, error) {
 	b, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
