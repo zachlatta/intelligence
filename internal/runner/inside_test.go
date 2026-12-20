@@ -504,3 +504,76 @@ func TestPaseoEnvPointsPDWAtTheGateway(t *testing.T) {
 		}
 	}
 }
+
+// superviseUntilReady runs Supervise on c until it reports ready, then stops it.
+func superviseUntilReady(t *testing.T, c *Config) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- Supervise(ctx, c) }()
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		if s, err := ReadStatus(c.IO); err == nil && s.Phase == PhaseReady {
+			break
+		} else if err == nil && s.Phase == PhaseFailed {
+			t.Fatalf("failed: %s", s.Error)
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("never ready")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A run whose gateway token carries the pdw route starts its agents as a host's do: told, in the
+// user-level instructions Claude Code (~/.claude/CLAUDE.md), Codex (~/.codex/AGENTS.md) and
+// Antigravity (~/.gemini/GEMINI.md) read at every start, to read the start-here skill through
+// their pdw at their first substantive turn. The repository's own AGENTS.md need not say it. The
+// reminder replaces any older copy (a restarted container keeps its home), names no credential,
+// and says what PDW's refusals mean, so an agent neither stalls on them nor reaches for another
+// login. A run without the route gets none.
+func TestSuperviseWritesThePDWStartupReminder(t *testing.T) {
+	t.Parallel()
+	c := testConfig(t, "")
+	c.PDW = true
+	stale := filepath.Join(c.Work, "home", ".claude", "CLAUDE.md")
+	if err := os.MkdirAll(filepath.Dir(stale), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(stale, []byte("an older reminder\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	superviseUntilReady(t, c)
+	for _, f := range StartupFiles {
+		b, err := os.ReadFile(filepath.Join(c.Work, "home", f))
+		if err != nil {
+			t.Fatalf("%s: %v", f, err)
+		}
+		s := string(b)
+		if s != PDWStartup {
+			t.Errorf("%s holds %q, want the PDW startup reminder", f, s)
+		}
+	}
+	for _, want := range []string{`pdw call skills__skill_read --data '{"name":"start-here"}'`, "End of start-here.",
+		"intelligence_approval_pending", "never ask for a PDW token", "not curl", "no separate check of its last line",
+		"do not retry it in a loop", "intelligence_forbidden"} {
+		if !strings.Contains(PDWStartup, want) {
+			t.Errorf("the startup reminder lacks %q", want)
+		}
+	}
+	if Redact(PDWStartup) != PDWStartup || strings.Contains(PDWStartup, "igt_") || strings.Contains(PDWStartup, "irt_") {
+		t.Error("the startup reminder carries a token")
+	}
+
+	off := testConfig(t, "")
+	superviseUntilReady(t, off)
+	for _, f := range StartupFiles {
+		if _, err := os.Stat(filepath.Join(off.Work, "home", f)); !os.IsNotExist(err) {
+			t.Errorf("a run without the pdw route has %s (%v)", f, err)
+		}
+	}
+}

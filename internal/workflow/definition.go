@@ -42,11 +42,13 @@ type Definition struct {
 	// Signoff is a V2 workflow's sign-off policy (internal/signoff): none, risk (also "") or always.
 	// A V1 workflow names none: its sign-off steps work as they always have.
 	Signoff string `json:"signoff,omitempty"`
-	// PDW is a V2 workflow's PDW access: "" (none), read or write. Its runs request the account's
-	// pdw secret catalog entry with that access when their container is admitted, and their
-	// gateway tokens carry the pdw route; the secret broker gives a run PDW only where a grant
-	// meets that request (requested ∩ granted). A V1 workflow names none: its agents use the
-	// host's own PDW login.
+	// PDW is a V2 workflow's PDW access: "" (the default, read), read, write, or none to opt out
+	// (EffectivePDW). Its runs request the account's pdw secret catalog entry with that access
+	// when their container is admitted, their gateway tokens carry the pdw route, and their agents
+	// are told at startup to read the start-here skill with pdw, as a V1 host's are; the secret
+	// broker gives a run PDW only where an owner's grant meets that request (requested ∩
+	// granted), so the default grants nothing. A V1 workflow names none (or none): its agents use
+	// the host's own PDW login.
 	PDW string `json:"pdw,omitempty"`
 }
 
@@ -54,13 +56,28 @@ type Definition struct {
 const (
 	PDWRead  = "read"
 	PDWWrite = "write"
+	PDWNone  = "none" // opts a V2 workflow out of its default read access
 )
 
-// containerRoutes are the secret-injection routes a V2 run's gateway token allows: pdw when the
-// workflow declares PDW access. A container reaches its own repository through git's credential
+// EffectivePDW is the PDW access runs of d request through the gateway: "" for a V1 workflow
+// (its agents use the host's own PDW login) or a V2 one that opts out (none), write when it asks
+// for write, and read otherwise, so a V2 workflow, an older one that names no pdw included, gets
+// read-only PDW without opting in, wherever an owner's grant allows it.
+func (d Definition) EffectivePDW() string {
+	switch {
+	case !d.IsV2() || d.PDW == PDWNone:
+		return ""
+	case d.PDW == PDWWrite:
+		return PDWWrite
+	}
+	return PDWRead
+}
+
+// containerRoutes are the secret-injection routes a V2 run's gateway token allows: pdw unless the
+// workflow opts out of PDW. A container reaches its own repository through git's credential
 // helper (the broker's github_app engine), and a land derives its own git and land token.
 func (d Definition) containerRoutes() []string {
-	if d.IsV2() && (d.PDW == PDWRead || d.PDW == PDWWrite) {
+	if d.EffectivePDW() != "" {
 		return []string{"pdw"}
 	}
 	return nil
@@ -281,9 +298,9 @@ func (d Definition) Validate() error {
 		return fmt.Errorf("host %q is not a host's name", d.Host)
 	case d.IsV2() && d.Project.Mode == ProjectFixed && !v2Repo(d.Project.Directory):
 		return errors.New("a V2 workflow's fixed project is its repository's https URL (https://github.com/<owner>/<repo>): its runs clone it in their own container")
-	case d.PDW != "" && d.PDW != PDWRead && d.PDW != PDWWrite:
-		return fmt.Errorf("pdw %q: want %s or %s (or leave it empty for no PDW access)", d.PDW, PDWRead, PDWWrite)
-	case d.PDW != "" && !d.IsV2():
+	case d.PDW != "" && d.PDW != PDWRead && d.PDW != PDWWrite && d.PDW != PDWNone:
+		return fmt.Errorf("pdw %q: want %s, %s or %s (or leave it empty for the default, %s)", d.PDW, PDWRead, PDWWrite, PDWNone, PDWRead)
+	case (d.PDW == PDWRead || d.PDW == PDWWrite) && !d.IsV2():
 		return errors.New("only a V2 workflow declares pdw access: a V1 run's agents use the host's own PDW login")
 	case d.IsV2() && d.Project.Mode == ProjectMap:
 		return errors.New("a V2 workflow cannot map its project yet: mapped routes are host directories")
@@ -549,6 +566,9 @@ func OrchestratorPrompt(name string, d Definition, v Vars) (string, error) {
 		"Preserve scratch needed by later steps. A worker reports back and ends its turn; the orchestrator owns reuse and archiving. " +
 		"After a successful ask, end your turn and wait for the reply message; do not poll or create a wakeup.\n\n" +
 		PublicRepoRule + "\n\n")
+	if r := pdwRule(d); r != "" {
+		b.WriteString(r + "\n\n")
+	}
 	b.WriteString("Lifecycle: after next, skip or back, keep working in the same turn using the returned instructions. Wait for sub-agents in the foreground. End your turn only after a successful ask or after the run is finished, done or failed.\n\n")
 	b.WriteString(ModelQuotaWaitRule + "\n\n")
 	startStep := v.StartStep

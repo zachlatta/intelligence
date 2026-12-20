@@ -961,6 +961,57 @@ func loopbackNoProxy(noProxy string) string {
 	return strings.Join(out, ",")
 }
 
+// PDWStartupCall is how an agent reads the start-here skill at startup, as a V1 host's agents are
+// told to in their own user-level instructions.
+const PDWStartupCall = `pdw call skills__skill_read --data '{"name":"start-here"}'`
+
+// PDWHowToRead is how an agent reads start-here in a run: with the guest pdw CLI exactly as
+// written, which reaches PDW through the run's own route, once, whole. A live run read it with a
+// direct HTTP request, saw only excerpts and checked its closing line apart; this says not to.
+const PDWHowToRead = "Run it with the pdw CLI exactly as written (not curl or another HTTP client, and not PDW_API_URL directly), " +
+	"once, and read its output whole and unpiped: no head, cut, tail, wc, grep or excerpt, and no separate check of its last line " +
+	"(the output ends with 'End of start-here.')."
+
+// PDWRefusals is what a run's agents are told about their pdw: it is set up for the run's own
+// route, needs no credential, and what PDW's refusals through it mean (the gateway's error types,
+// which pdw prints with exit status 1). A pending approval refuses every call until the owner
+// decides, so retrying in a loop only adds refusals.
+const PDWRefusals = "This run's pdw is already set up: it reaches PDW only through the run's own gateway route, " +
+	"with the access the workflow's owner granted. It needs no login: never ask for a PDW token, and never use a host's PDW login, " +
+	"its MCP connection or a credential from anywhere else; grants and approvals are the owner's, in the workflow's PDW access, " +
+	"never yours to ask for or change. If a pdw call fails with intelligence_approval_pending, the owner has not approved PDW for " +
+	"this run yet, and every call is refused until they decide: do not retry it in a loop; carry on with work that needs no PDW, " +
+	"try once more only before a later step or worker that needs it, and say so in your report. If it fails with " +
+	"intelligence_forbidden (denied, not granted, or a write the run's access refuses) or intelligence_not_configured, do not retry: " +
+	"carry on without PDW and say what you could not read."
+
+// PDWStartup is the startup reminder a run with the pdw route writes into its agents' user-level
+// instructions (StartupFiles): what a V1 host's own instructions tell its agents, for this run's pdw.
+const PDWStartup = "# Startup in this Intelligence run\n\n" +
+	"At your first substantive turn, read the start-here skill once: `" + PDWStartupCall + "`. " + PDWHowToRead +
+	" Skip it on later turns of the same session (if 'End of start-here.' is already in your context) and when you are a " +
+	"sub-agent with a narrow, self-contained brief such as a gate check or review. Skills are MCP-only; there is no sk CLI.\n\n" +
+	PDWRefusals + "\n"
+
+// StartupFiles are where, under HOME, Claude Code, Codex and Antigravity read their user-level
+// instructions at every start.
+var StartupFiles = []string{".claude/CLAUDE.md", ".codex/AGENTS.md", ".gemini/GEMINI.md"}
+
+// writeStartup writes PDWStartup into each of StartupFiles under home, replacing an older copy (a
+// restarted container keeps its home).
+func writeStartup(home string) error {
+	for _, f := range StartupFiles {
+		name := filepath.Join(home, filepath.FromSlash(f))
+		if err := os.MkdirAll(filepath.Dir(name), 0o700); err != nil {
+			return err
+		}
+		if err := writeFileAtomic(name, []byte(PDWStartup), 0o644); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // PDWClientName is the client name a run container's pdw CLI sends (the gateway replaces it with
 // the run's PDW child's own).
 const PDWClientName = "intelligence-run"
@@ -999,6 +1050,12 @@ func Supervise(ctx context.Context, c *Config) error {
 	st, err := Prepare(ctx, c)
 	if err != nil {
 		return fail(err)
+	}
+	if c.PDW {
+		// Its agents start as a host's do: told to read start-here through their pdw.
+		if err := writeStartup(c.home()); err != nil {
+			return fail(fmt.Errorf("the agents' startup instructions: %w", err))
+		}
 	}
 	home := filepath.Join(c.Work, ".paseo")
 	var env []string

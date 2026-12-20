@@ -79,6 +79,9 @@ type WorkflowPDWAccess struct {
 	EffectiveApproval string `json:"effective_approval"`
 	EffectiveDelivery string `json:"effective_delivery"`
 	PendingApprovals  int    `json:"pending_approvals"`
+	// DeclaredByDefault: the V2 workflow names no pdw, so its runs ask for read, the default
+	// (DeclaredAccess "read"); a workflow that opts out (pdw none) has DeclaredAccess "".
+	DeclaredByDefault bool `json:"declared_by_default"`
 }
 
 // WorkflowPDW reads the account's workflow wf's PDW access (workflow_pdw_access).

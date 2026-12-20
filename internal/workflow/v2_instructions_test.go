@@ -159,3 +159,42 @@ func TestV1InstructionsHaveNoV2Rules(t *testing.T) {
 		}
 	}
 }
+
+// A V2 run's agents get PDW as a V1 run's do, with no opt-in: by default the orchestrator is told
+// that its pdw CLI is already set up for the run (read-only unless the workflow asks for write),
+// to read the start-here skill at startup through it, and what PDW's answers mean while the
+// owner's grant is pending, denied or missing, never to reach for a host credential instead; and
+// to pass that on to every worker. A workflow that opts out (pdw none) and V1 runs, whose agents
+// use the host's own login and its own startup reminder, get none of it.
+func TestV2RunsGetPDWStartup(t *testing.T) {
+	t.Parallel()
+	v := Vars{Run: "run-1", Input: "Fix it", Repo: "https://github.com/example/app", Branch: "wf-x"}
+	startup := `pdw call skills__skill_read --data '{"name":"start-here"}'`
+	for _, tc := range []struct{ pdw, access string }{{"", "read-only"}, {PDWRead, "read-only"}, {PDWWrite, "read and write"}} {
+		d := clone(Starting)
+		d.PDW = tc.pdw
+		orch, _ := v2Prompts(t, d, v)
+		for _, want := range []string{startup, "intelligence_approval_pending", tc.access, "Pass this rule to every worker",
+			"never ask for a PDW token", "host's", "before you start your first worker", "not curl", "whole and unpiped",
+			"no separate check of its last line", "do not retry it in a loop", "intelligence_forbidden", "grants and approvals are the owner's"} {
+			if !strings.Contains(orch, want) {
+				t.Errorf("pdw %q: the V2 orchestrator prompt lacks %q", tc.pdw, want)
+			}
+		}
+		if n := strings.Count(orch, startup); n != 1 {
+			t.Errorf("pdw %q: the startup read appears %d times, want once", tc.pdw, n)
+		}
+	}
+	d := clone(Starting)
+	d.PDW = PDWNone
+	if orch, _ := v2Prompts(t, d, v); strings.Contains(orch, startup) || strings.Contains(orch, "intelligence_approval_pending") {
+		t.Errorf("a V2 workflow that opts out of PDW is told to use it:\n%s", orch)
+	}
+	for _, runtime := range []string{"", RuntimeV1} {
+		d := clone(Starting)
+		d.Runtime = runtime
+		if orch := mustOrchestratorPrompt(t, "Factory Task", d, v); strings.Contains(orch, startup) || strings.Contains(orch, "intelligence_approval_pending") {
+			t.Errorf("runtime %q: a V1 orchestrator is told about the gateway's PDW", runtime)
+		}
+	}
+}

@@ -560,7 +560,8 @@ workflow gives it read-only PDW until a time they choose from its editor (Trigge
 which shows what access it already has, what that means for its runs and the PDW approvals its
 runs are waiting on (Approve and Deny there; the list loads with the page and again on Refresh,
 so a run that starts while the page is open shows after Refresh). It reads `workflow_pdw_access` through `/api/sql`
-(`state`: `not_v2`, `setup_needed`, `none`, `granted` or `expired`; the workflow's own grant;
+(`state`: `not_v2`, `setup_needed`, `none`, `granted` or `expired`; `declared_access`, what its
+runs ask for: `read` by default, with `declared_by_default`, empty when it opts out; the workflow's own grant;
 `fixed_repo`; the live account and repository grants that also reach it, `broader_grants`;
 `covered_by`, the grant that decides for its runs as the broker picks it: the workflow's own while
 live, then its fixed project's repository's, then the account's; `runs_get_pdw`;
@@ -598,8 +599,8 @@ routes:
 Neither issues a credential: a run gets its PDW child token from the broker on its first call, and
 the broker checks the grants on every request, so after the expiry or the revocation a run's next
 request follows the broader grant that still covers it (the panel names it), or is refused when
-none does. A run gets PDW only when its workflow also declares `"pdw"` (the editor's
-Runs ask for PDW, for a V2 workflow) and asked for it as it started.
+none does. A run gets PDW only when it asked for it as it started, which every V2 workflow's runs
+do (read-only) unless it opts out with `"pdw": "none"` (the editor's Runs ask for PDW: No PDW).
 
 Delivery, on the broker's socket (the gateway calls `/v1/proxy`, `/v1/pdw` and
 `/v1/github/proxy`; the server will call the rest):
@@ -630,8 +631,8 @@ PDW's master secret and seals it in the broker: `intelligence secret-broker put-
 
 - **Policy.** PDW is a catalog entry with `"engine": "pdw"` (one per account, no vault item or proxy
   rule, delivered by `proxy` only, approval `none` or `per_run`), requested and granted like any
-  other. A V2 workflow that declares `"pdw": "read"` requests it with `"access": "read"` at
-  admission (`"pdw": "write"` with `"access": "write"`; none, nothing), and a grant may
+  other. A V2 workflow requests it with `"access": "read"` at admission, by default or when it
+  names `"pdw": "read"` (`"pdw": "write"` with `"access": "write"`; `"pdw": "none"`, nothing), and a grant may
   pin `read`; either one makes the run's access read (`Decision.access`). Without either it is
   `write`: PDW's own review gate still decides every mutation.
 - **`POST /v1/pdw {gateway_token, host, method, path, rejected_credential_id}`**, for the gateway's
@@ -1261,8 +1262,16 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   `paseotest` refuses one the same way.
 - **Tools and PDW.** With `HOST_RUNNER_TOOLS_DIR`, the host's tools directory is mounted read-only
   at `/opt/intelligence/tools` (its `bin/` is on the image's `PATH`): tools the image does not bake,
-  such as `pdw`. When the run's gateway token carries the `pdw` route (a workflow that declares
-  `"pdw"`), the container gets `INTELLIGENCE_RUNNER_PDW=on`, and the runner starts the Paseo daemon
+  such as `pdw`. When the run's gateway token carries the `pdw` route (every V2 workflow's unless
+  it opts out with `"pdw": "none"`), the container gets `INTELLIGENCE_RUNNER_PDW=on`, and the runner
+  writes the startup reminder a V1 host's own instructions give its agents (`runner.PDWStartup`:
+  read the start-here skill once with the pdw CLI, `pdw call skills__skill_read`, exactly as written
+  (never curl or `PDW_API_URL` directly), whole and unpiped, with no excerpt or separate check of its
+  last line; on `intelligence_approval_pending` carry on without retrying in a loop, on
+  `intelligence_forbidden` not at all; never ask for a PDW token, a grant or an approval, or use a
+  host's login) into the user-level instructions Claude Code, Codex and Antigravity read at
+  every start (`~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.gemini/GEMINI.md` in `/work/home`),
+  so a repository's own AGENTS.md need not say it, and starts the Paseo daemon
   (so every agent) with `PDW_API_URL` the relay's `/pdw` (Credentials, below), `PDW_SECRET_TOKEN`
   its placeholder, `PDW_CLIENT_NAME=intelligence-run` and `PDW_NO_AUTO_UPDATE=1`, and no other
   `PDW_` setting: the agents' `pdw` reaches PDW only through the relay, which sends the run's
@@ -2409,13 +2418,26 @@ a V2 container toggle in the Trigger panel. A V2 workflow's runs start only when
   refused unless granted. A run proposal of a V2 workflow is checked the same way when proposed: its
   `repo` is resolved and stored as the URL (no host directory check), a workflow with no host may be
   proposed, and `dependsOn` is refused. A V1 run keeps its host directory and no `repo_url`.
-- **PDW.** A V2 definition may declare `"pdw": "read"` or `"write"` (a V1 one is refused: its agents
-  use the host's own PDW login). Its runs' gateway tokens get the `pdw` route, their admission
-  requests the account's pdw catalog entry with that access (Secret broker), and their containers
-  get the `pdw` CLI set up for the gateway (Run containers, Tools and PDW). PDW is delivered only
-  where a grant meets the request; with no grant the run works without it. The editor's Trigger
-  panel sets the declaration (Runs ask for PDW) and, once saved as V2, its owner's read-only grant
-  (Secret broker, Read-only PDW for a workflow).
+- **PDW.** A V2 workflow's runs get read-only PDW by default, as a V1 run's agents have the host's
+  own PDW login without asking (`Definition.EffectivePDW`): a definition that names no `"pdw"`, an
+  older one included, asks for `read`; `"pdw": "write"` asks for write, and `"pdw": "none"` opts
+  out (a V1 one may name only `none`: its agents use the host's own PDW login). Unless it opts out,
+  its runs' gateway tokens get the `pdw` route, their admission requests the account's pdw catalog
+  entry with that access (Secret broker), their containers get the `pdw` CLI set up for the gateway
+  and their agents the start-here startup reminder (Run containers, Tools and PDW), and the
+  orchestrator is told the same, to read start-here before it starts its first worker, and to pass
+  it to every worker (`V2PDWRule`). PDW is delivered only where an owner's grant meets the request; the default grants
+  nothing, and with no grant the run works without it. The editor's Trigger panel sets it (Runs
+  ask for PDW: Read-only (default), Read and write, No PDW) and, once saved as V2, its owner's
+  read-only grant (Secret broker, Read-only PDW for a workflow). `TestV2DefaultPDWEndToEnd` runs it
+  end to end through a run's own route (the runner's relay, the gateway's `/pdw/` route and the
+  secret broker, with PDW's `{"ok", "data"}` answers): a granted run lists the tools and reads
+  start-here, read-only; a per-run approval answers `intelligence_approval_pending` until approved;
+  a denied, ungranted or not set up one is refused; one that opts out gets nothing; and no grant
+  changes. Where the real `pdw` CLI is on `PATH` (or `INTELLIGENCE_TEST_PDW_CLI`), it also runs the
+  startup command with the agents' own environment: the whole start-here (exit 0), and exit 1 with
+  `intelligence_approval_pending` or `intelligence_forbidden`; the image build's test stage has no
+  `pdw` and checks the same requests without it.
 - **Launch.** Placing it, the pool scheduler calls `Engine.LaunchContainer`, which queues the run's
   `run_container_create` on that host: the newest published runtime image, the run's repository
   and branch (`wf-<workflow>-<task>-<id12>`), the booked CPUs and memory, the providers the

@@ -36,6 +36,13 @@ type fakeEngine struct {
 	dones map[string]chan struct{}
 	runs  map[string]string // container → run id
 	cpu   int64
+	// agentEnv is the environment each container's runner started its Paseo daemon, and so every
+	// agent, with: how an agent's pdw reaches PDW (through the runner's relay).
+	agentEnv map[string][]string // container → environment
+	// gateway: the runner sees the container's gateway settings (INTELLIGENCE_GATEWAY_URL and
+	// _PROXY), so it serves its relay in front of a real gateway (newPDWRig); off, they stay out
+	// of its environment and the relay never starts.
+	gateway bool
 }
 
 func (f *fakeEngine) hostEnv(s runner.ContainerSpec) map[string]string {
@@ -82,8 +89,24 @@ func (f *fakeEngine) Run(_ context.Context, s runner.ContainerSpec) error {
 		return err
 	}
 	c.Environ = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1")
+	f.mu.Lock()
+	gw := f.gateway
+	f.mu.Unlock()
+	if gw {
+		for _, k := range []string{"INTELLIGENCE_GATEWAY_URL", "INTELLIGENCE_GATEWAY_PROXY"} {
+			if v := s.Env[k]; v != "" {
+				c.Environ = append(c.Environ, k+"="+v)
+			}
+		}
+	}
 	u, _ := url.Parse(f.daemon.URL())
-	c.StartPaseo = func(_ context.Context, home string, _ []string) error {
+	c.StartPaseo = func(_ context.Context, home string, agentEnv []string) error {
+		f.mu.Lock()
+		if f.agentEnv == nil {
+			f.agentEnv = map[string][]string{}
+		}
+		f.agentEnv[s.Name] = agentEnv
+		f.mu.Unlock()
 		if err := os.WriteFile(filepath.Join(home, "paseo.pid"), []byte(`{"listen":"`+u.Host+`"}`), 0o600); err != nil {
 			return err
 		}

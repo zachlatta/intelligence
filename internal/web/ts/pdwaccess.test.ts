@@ -105,9 +105,23 @@ describe("PDW access panel", () => {
     expect(html).toContain('id="pdw-revoke"');
   });
 
-  test("a workflow whose runs do not ask for PDW is told so", () => {
-    expect(panel(access({ declared_access: "" }))).toContain("do not ask for PDW yet");
+  test("a workflow that opts out of PDW is told so, and how to opt back in", () => {
+    const html = panel(access({ declared_access: "" }));
+    expect(html).toContain("opts out of PDW");
+    expect(html).toContain("Read-only (default)");
+    expect(html).not.toContain('id="pdw-default"');
     expect(panel(access({ v2: false, state: "not_v2" }))).toContain("Save this workflow as a V2 workflow");
+  });
+
+  test("a workflow that names no PDW access asks for read-only by default and reads start-here with it", () => {
+    const html = panel(access({ declared_access: "read", declared_by_default: true, runs_get_pdw: true, covered_by: "account", effective_access: "read" }));
+    expect(html).toContain('id="pdw-default"');
+    expect(html).toContain("read-only PDW by default");
+    expect(html).toContain("start-here");
+    expect(html).toContain("No PDW");
+    expect(html).not.toContain("opts out of PDW");
+    // An older server's row, without the column, shows no default note.
+    expect(panel(access({ declared_access: "read" }))).not.toContain('id="pdw-default"');
   });
 
   test("after the workflow's grant: a matching repository grant over the account's, else lost", () => {

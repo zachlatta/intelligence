@@ -180,7 +180,9 @@
     const runs = a.coverage_ambiguous ? `<p class="banner note" id="pdw-runs"><b>Coverage is ambiguous.</b> Runs get PDW through ${esc(through)}. ${scope ? `Either way: ${esc(scope)}. ` : ""}${esc(delivery)} <b>Before each run:</b> ${before}. ${esc(settle)}</p>` : a.runs_get_pdw ? `<p id="pdw-runs"><b>Runs get</b> ${esc(scope)}, through ${esc(through)}. Each run has its own short-lived PDW token, kept in the secret broker; none enters its container. ${esc(delivery)} <b>Before each run:</b> ${before}.</p>` : a.covered_by === "repo" ? `<p id="pdw-runs">Runs get PDW only when they work in a repository granted above.</p>` : `<p id="pdw-runs"><b>Runs get no PDW</b>${a.state === "expired" ? " since the grant expired" : ""}.</p>`;
     parts.push(runs);
     if (a.declared_access !== "read" && a.declared_access !== "write") {
-      parts.push(`<p class="banner note" id="pdw-undeclared">This workflow's runs do not ask for PDW yet. Choose <b>Read-only</b> under Runs ask for PDW above and save; a grant alone gives a run nothing it did not ask for.</p>`);
+      parts.push(`<p class="banner note" id="pdw-undeclared">This workflow opts out of PDW (No PDW under Runs ask for PDW above), so its runs ask for none and no grant gives them any. To give them PDW wherever a grant allows it, choose <b>Read-only (default)</b> there and save.</p>`);
+    } else if (a.declared_by_default) {
+      parts.push(`<p class="hint" id="pdw-default">Its runs ask for read-only PDW by default, as every V2 workflow's do, and their agents read the start-here skill through it at startup; they get it only where a grant here allows it. To opt out, choose <b>No PDW</b> under Runs ask for PDW above and save.</p>`);
     } else if (a.declared_access === "write" && a.effective_access === "read") {
       parts.push(`<p class="hint">The workflow asks for read and write; the grant keeps it read-only.</p>`);
     }
@@ -718,11 +720,11 @@
       ], d.signoff || "")}</select>
     <p class="hint">At a sign-off step, Risk reads the run's change: migrations, auth, session or crypto code, deploy config, dependencies, CI, AGENTS.md and files that decide what a public repository shows need Zach, as does anything the content check finds risky; the rest is approved automatically and the run goes on. A run waiting for Zach holds no room, and he gets one digest of them at most every 2 hours. A step's Require explicit browser sign-off approval always needs him.</p>
     <label>Runs ask for PDW</label><select data-d="pdw">${opts([
-        ["", "No PDW"],
-        ["read", "Read-only"],
-        ["write", "Read and write"]
-      ], d.pdw || "")}</select>
-    <p class="hint">Saved with the workflow. A run asks for it when it starts, and gets it only where PDW access below (or a broader grant) allows it.</p>
+        ["", "Read-only (default)"],
+        ["write", "Read and write"],
+        ["none", "No PDW"]
+      ], d.pdw === "read" ? "" : d.pdw || "")}</select>
+    <p class="hint">Saved with the workflow. Every V2 workflow's runs ask for read-only PDW unless it opts out, and their agents read the start-here skill through it at startup. A run gets PDW only where PDW access below (or a broader grant) allows it.</p>
     ${isV2(saved.definition) ? `<div id="pdw-access"></div>` : `<p class="hint">Save this workflow as V2 to grant it PDW access.</p>`}` : ""}
     <label>Runs on</label><select data-d="host">${d.host || isV2(d) ? "" : `<option value="" selected disabled>Pick a host</option>`}${opts(hostOpts, d.host || "")}</select>
     <p class="hint">${isV2(d) ? "A V2 run's container goes on this host, or on any container host of the pool when none is picked." : "Every run of this workflow happens on this host: its project is found among the host's repositories, and its worktree and agents are made there."}</p>

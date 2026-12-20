@@ -96,8 +96,8 @@ func TestV2FixedRunCarriesRepoURL(t *testing.T) {
 		t.Fatalf("repo %q repo_url %q", repo, repoURL)
 	}
 	g.pass()
-	if a := g.createArgs(run); a.Repo != repo || len(a.Routes) != 0 {
-		t.Fatalf("run_container_create repo %q routes %v: a workflow without pdw gets no secret routes", a.Repo, a.Routes)
+	if a := g.createArgs(run); a.Repo != repo || strings.Join(a.Routes, ",") != "pdw" {
+		t.Fatalf("run_container_create repo %q routes %v: a workflow that names no pdw gets only the pdw route (read by default)", a.Repo, a.Routes)
 	}
 }
 
@@ -162,19 +162,29 @@ func TestV2FinderChoiceSetsRepoURL(t *testing.T) {
 	}
 }
 
-// A V2 workflow that declares PDW access gives its runs' gateway tokens the pdw route, and its
-// containers the pdw CLI (the host's tools directory, read-only) set up to reach PDW through the
-// gateway; a workflow without it gets neither the route nor the PDW settings.
+// A V2 workflow gets PDW by default, as a V1 run's agents do on their host: its runs' gateway
+// tokens carry the pdw route, and its containers the pdw CLI (the host's tools directory,
+// read-only) set up to reach PDW through the gateway, whether it names pdw (read) or, like an older
+// definition, names none. A workflow that opts out (pdw none) gets neither the route nor the PDW
+// settings.
 func TestV2PDWWorkflowGetsThePDWRoute(t *testing.T) {
 	t.Parallel()
 	g := newV2Rig(t)
 	d := v2Definition(workflow.Project{Mode: workflow.ProjectFixed, Directory: g.repo})
 	d.PDW = workflow.PDWRead
 	run := g.start(g.workflow("PDW", d), "Read the warehouse")
-	plain := g.start(g.workflow("No PDW", v2Definition(workflow.Project{Mode: workflow.ProjectFixed, Directory: g.repo})), "Fix it")
+	byDefault := g.start(g.workflow("Default", v2Definition(workflow.Project{Mode: workflow.ProjectFixed, Directory: g.repo})), "Fix it")
+	out := v2Definition(workflow.Project{Mode: workflow.ProjectFixed, Directory: g.repo})
+	out.PDW = workflow.PDWNone
+	plain := g.start(g.workflow("No PDW", out), "Fix it")
 	g.pass()
-	if a := g.createArgs(run); strings.Join(a.Routes, ",") != "pdw" {
-		t.Fatalf("routes %v, want pdw", a.Routes)
+	for _, r := range []string{run, byDefault} {
+		if a := g.createArgs(r); strings.Join(a.Routes, ",") != "pdw" {
+			t.Fatalf("routes %v, want pdw", a.Routes)
+		}
+	}
+	if a := g.createArgs(plain); len(a.Routes) != 0 {
+		t.Fatalf("a workflow that opts out of PDW has routes %v", a.Routes)
 	}
 	g.deliver()
 	spec := func(run string) runner.ContainerSpec {
@@ -194,6 +204,9 @@ func TestV2PDWWorkflowGetsThePDWRoute(t *testing.T) {
 	if s.Env[runner.EnvPDW] != "on" {
 		t.Fatalf("the PDW run's container env %v lacks %s=on", s.Env, runner.EnvPDW)
 	}
+	if s := spec(byDefault); s.Env[runner.EnvPDW] != "on" {
+		t.Fatalf("the default run's container env %v lacks %s=on", s.Env, runner.EnvPDW)
+	}
 	tools := false
 	for _, m := range s.Mounts {
 		if m.Target == runner.ToolsDir && m.Source == g.tools && m.ReadOnly {
@@ -204,7 +217,7 @@ func TestV2PDWWorkflowGetsThePDWRoute(t *testing.T) {
 		t.Fatalf("the container's mounts %+v lack the host's tools directory, read-only at %s", s.Mounts, runner.ToolsDir)
 	}
 	if v, ok := spec(plain).Env[runner.EnvPDW]; ok {
-		t.Fatalf("a run without pdw has %s=%q", runner.EnvPDW, v)
+		t.Fatalf("a run that opts out of pdw has %s=%q", runner.EnvPDW, v)
 	}
 }
 
@@ -260,9 +273,10 @@ func TestV2RunProposalRepo(t *testing.T) {
 }
 
 // When a run container is admitted (its host mints its run credential), the server asks the
-// secret broker for the PDW access the workflow declares, under the account's pdw catalog entry:
-// the request half of requested ∩ granted, which the broker's /pdw/ route checks. A workflow that
-// declares none, or an account with no pdw entry, asks for nothing.
+// secret broker for the workflow's PDW access, under the account's pdw catalog entry: the request
+// half of requested ∩ granted, which the broker's /pdw/ route checks. A workflow that names no pdw
+// asks for read, the default; one that opts out (pdw none), or an account with no pdw entry, asks
+// for nothing.
 func TestV2AdmissionRequestsDeclaredPDW(t *testing.T) {
 	t.Parallel()
 	g := newV2Rig(t)
@@ -272,7 +286,10 @@ func TestV2AdmissionRequestsDeclaredPDW(t *testing.T) {
 	d := v2Definition(workflow.Project{Mode: workflow.ProjectMatch, Provider: "claude", Instructions: "Pick the repository."})
 	d.PDW = workflow.PDWRead
 	withPDW := g.workflow("PDW", d)
-	without := g.workflow("No PDW", v2Definition(workflow.Project{Mode: workflow.ProjectMatch, Provider: "claude", Instructions: "Pick the repository."}))
+	byDefault := g.workflow("Default", v2Definition(workflow.Project{Mode: workflow.ProjectMatch, Provider: "claude", Instructions: "Pick the repository."}))
+	out := v2Definition(workflow.Project{Mode: workflow.ProjectMatch, Provider: "claude", Instructions: "Pick the repository."})
+	out.PDW = workflow.PDWNone
+	without := g.workflow("No PDW", out)
 
 	// No pdw catalog entry yet: nothing to ask for.
 	early := g.start(withPDW, "Read the warehouse")
@@ -287,15 +304,18 @@ func TestV2AdmissionRequestsDeclaredPDW(t *testing.T) {
 		t.Fatal(err)
 	}
 	run := g.start(withPDW, "Read the warehouse")
+	def := g.start(byDefault, "Read the warehouse")
 	plain := g.start(without, "Fix the README")
 	g.pass()
 	g.deliver()
-	got := f.of(run)
-	if len(got) != 1 || got[0].Name != "example/pdw" || got[0].Access != "read" || got[0].Source != "workflow" {
-		t.Fatalf("the PDW run asked for %+v, want example/pdw read from its workflow", got)
+	for _, r := range []string{run, def} {
+		got := f.of(r)
+		if len(got) != 1 || got[0].Name != "example/pdw" || got[0].Access != "read" || got[0].Source != "workflow" {
+			t.Fatalf("the PDW run asked for %+v, want example/pdw read from its workflow", got)
+		}
 	}
 	if got := f.of(plain); len(got) != 0 {
-		t.Fatalf("a workflow without pdw asked for %+v", got)
+		t.Fatalf("a workflow that opts out of pdw asked for %+v", got)
 	}
 }
 

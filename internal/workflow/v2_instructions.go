@@ -1,6 +1,10 @@
 package workflow
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/zachlatta/intelligence/internal/runner"
+)
 
 // What a V2 run's orchestrator and workers are told in place of V1's landing wording. A V2 run's
 // container holds only read credentials for its repository, its gates need attestations, its
@@ -59,6 +63,27 @@ const v2LandService = "the runs of the repository land one at a time, each rebas
 
 // V2ReviewerContract follows "Only the orchestrator moves the run." in a V2 run's contract.
 const V2ReviewerContract = "In this V2 run a gate's reviewer also records its own verdict with intelligence workflow review, which does not move the run."
+
+// V2PDWRule is what a V2 run's orchestrator is told, and passes to every worker, when its workflow
+// gets PDW (Definition.EffectivePDW, read by default): its agents' pdw is the run's own, how to
+// read start-here with it at startup, as a V1 host's agents are told, and what its refusals mean.
+// {{access}} is read-only or read and write. Its container's agents also find the startup
+// reminder in their own user-level instructions (runner.PDWStartup).
+const V2PDWRule = "PDW in this V2 run: its agents get {{access}} PDW by default, wherever the workflow's owner grants it. " +
+	"Read the start-here skill once, before you start your first worker, if you have not: " + runner.PDWStartupCall + ". " +
+	runner.PDWHowToRead + " " + runner.PDWRefusals + " Pass this rule to every worker."
+
+// pdwRule is the PDW rule a run of d gets in its orchestrator prompt: "" for a V1 workflow or one
+// that opts out of PDW.
+func pdwRule(d Definition) string {
+	switch d.EffectivePDW() {
+	case PDWRead:
+		return strings.ReplaceAll(V2PDWRule, "{{access}}", "read-only")
+	case PDWWrite:
+		return strings.ReplaceAll(V2PDWRule, "{{access}}", "read and write")
+	}
+	return ""
+}
 
 // landingRule is the rule every step of d gets about pull requests and pushing.
 func landingRule(d Definition, v Vars) string {

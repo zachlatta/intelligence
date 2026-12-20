@@ -45,6 +45,8 @@ export interface PDWAccess {
   effective_approval: string | null;
   effective_delivery: string | null;
   pending_approvals: number;
+  /** The V2 workflow names no PDW access, so its runs ask for read-only, the default (absent from an older server). */
+  declared_by_default?: boolean;
 }
 
 export interface PendingPDWApproval {
@@ -228,7 +230,9 @@ export function pdwAccessHTML(s: PanelState, now: Date): string {
       : `<p id="pdw-runs"><b>Runs get no PDW</b>${a.state === "expired" ? " since the grant expired" : ""}.</p>`;
   parts.push(runs);
   if (a.declared_access !== "read" && a.declared_access !== "write") {
-    parts.push(`<p class="banner note" id="pdw-undeclared">This workflow's runs do not ask for PDW yet. Choose <b>Read-only</b> under Runs ask for PDW above and save; a grant alone gives a run nothing it did not ask for.</p>`);
+    parts.push(`<p class="banner note" id="pdw-undeclared">This workflow opts out of PDW (No PDW under Runs ask for PDW above), so its runs ask for none and no grant gives them any. To give them PDW wherever a grant allows it, choose <b>Read-only (default)</b> there and save.</p>`);
+  } else if (a.declared_by_default) {
+    parts.push(`<p class="hint" id="pdw-default">Its runs ask for read-only PDW by default, as every V2 workflow's do, and their agents read the start-here skill through it at startup; they get it only where a grant here allows it. To opt out, choose <b>No PDW</b> under Runs ask for PDW above and save.</p>`);
   } else if (a.declared_access === "write" && a.effective_access === "read") {
     parts.push(`<p class="hint">The workflow asks for read and write; the grant keeps it read-only.</p>`);
   }

@@ -1,5 +1,13 @@
 [
   {
+    "id": "v2-workflows-pdw-by-default",
+    "released": "2026-12-20",
+    "title": "V2 workflows get read-only PDW by default",
+    "summary": "A V2 workflow's runs now ask for read-only PDW without opting in, as V1 runs have the host's PDW, and their agents read the start-here skill through it at startup. A run gets PDW only where your grant allows it, and only through its own gateway route. Open a V2 workflow's Trigger panel: Runs ask for PDW is Read-only (default), with Read and write, or No PDW to opt out.",
+    "media": "v2-workflows-pdw-by-default.png",
+    "mediaAlt": "A V2 workflow's Trigger panel on a local instance with throwaway data: Runs ask for PDW set to Read-only (default), a hint that every V2 workflow's runs ask for read-only PDW unless it opts out and read the start-here skill through it at startup, and PDW access showing an account-wide read-only grant, what runs get through it, and a note that its runs ask for read-only PDW by default and how to opt out with No PDW."
+  },
+  {
     "id": "mcp-apps-inline-signoff",
     "released": "2026-12-20",
     "title": "Sign off a run inline in an MCP Apps chat",

@@ -7,8 +7,8 @@ import (
 	"time"
 )
 
-// v2 makes account's workflow wf a V2 workflow whose runs request PDW with access declared
-// ("" declares none), with a fixed project at repo ("" for none).
+// v2 makes account's workflow wf a V2 workflow whose runs request PDW with access declared ("" names
+// no pdw: read by default; none opts out), with a fixed project at repo ("" for none).
 func (f fixture) v2(t *testing.T, account int64, wf, declared, repo string) {
 	t.Helper()
 	def := map[string]any{"runtime": "v2", "steps": []any{}}
@@ -251,7 +251,7 @@ func TestWorkflowPDWReadGrantRefusals(t *testing.T) {
 	if _, err := f.admin.GrantWorkflowPDWRead(ctx, 1, "zach", f.wf, WorkflowPDWGrant{ExpiresAt: &until, SetUp: true}); !errors.As(err, &bad) {
 		t.Fatalf("a V1 workflow: %v", err)
 	}
-	f.v2(t, 1, f.wf, "", "")
+	f.v2(t, 1, f.wf, "none", "")
 	for _, g := range []WorkflowPDWGrant{
 		{SetUp: true},
 		{ExpiresAt: &past, SetUp: true},
@@ -272,7 +272,7 @@ func TestWorkflowPDWReadGrantRefusals(t *testing.T) {
 	if _, err := f.admin.WorkflowPDW(ctx, 1, acct2WF); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("another account's status: %v", err)
 	}
-	// A workflow that declares no PDW may still be granted; its status says its runs do not ask.
+	// A workflow that opts out of PDW may still be granted; its status says its runs do not ask.
 	a, err := f.admin.GrantWorkflowPDWRead(ctx, 1, "zach", f.wf, WorkflowPDWGrant{ExpiresAt: &until, SetUp: true})
 	if err != nil || a.State != "granted" || a.DeclaredAccess != "" || a.RunsGetPDW {
 		t.Fatalf("undeclared: %+v %v", a, err)
@@ -497,5 +497,36 @@ func TestWorkflowPDWRepositoryAliasesThatDisagreeAreAmbiguous(t *testing.T) {
 	f.grant(t, 1, GrantSpec{Catalog: "pdw", PrincipalKind: "repo", Principal: "atlas", Access: "read", Approval: "per_run"})
 	if a := f.access(t, 1, f.wf); a.CoverageAmbiguous || a.EffectiveApproval != "per_run" || len(a.BroaderGrants) != 2 {
 		t.Fatalf("agreeing aliases: %+v", a)
+	}
+}
+
+// A V2 workflow's runs ask for read-only PDW by default, so the view says so for one that names no
+// pdw (an older definition included), with declared_by_default, and its runs get PDW wherever a
+// grant reaches them, read-only even under a grant that allows write. One that opts out (pdw none)
+// asks for nothing, whatever reaches it; one that asks for write is no default. A V1 workflow has
+// no PDW through the gateway.
+func TestWorkflowPDWDefaultsToReadForV2(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	if a := f.access(t, 1, f.wf); a.State != "not_v2" || a.DeclaredAccess != "" || a.DeclaredByDefault || a.RunsGetPDW {
+		t.Fatalf("a V1 workflow: %+v", a)
+	}
+	f.v2(t, 1, f.wf, "", "")
+	if a := f.access(t, 1, f.wf); a.State != "setup_needed" || a.DeclaredAccess != "read" || !a.DeclaredByDefault || a.RunsGetPDW {
+		t.Fatalf("a V2 workflow naming no pdw, before setup: %+v", a)
+	}
+	f.catalog(t, 1, CatalogEntry{Name: "pdw", Engine: "pdw", Sensitivity: "low"})
+	f.grant(t, 1, GrantSpec{Catalog: "pdw", PrincipalKind: "account_default"}) // write, no approval
+	if a := f.access(t, 1, f.wf); a.DeclaredAccess != "read" || !a.DeclaredByDefault || !a.RunsGetPDW || a.CoveredBy != "account" ||
+		a.EffectiveAccess != "read" || a.EffectiveApproval != "none" {
+		t.Fatalf("a V2 workflow naming no pdw, under the account's grant: %+v", a)
+	}
+	f.v2(t, 1, f.wf, "none", "")
+	if a := f.access(t, 1, f.wf); a.DeclaredAccess != "" || a.DeclaredByDefault || a.RunsGetPDW || a.EffectiveAccess != "none" || a.CoveredBy != "account" {
+		t.Fatalf("a V2 workflow that opts out: %+v", a)
+	}
+	f.v2(t, 1, f.wf, "write", "")
+	if a := f.access(t, 1, f.wf); a.DeclaredAccess != "write" || a.DeclaredByDefault || !a.RunsGetPDW || a.EffectiveAccess != "write" {
+		t.Fatalf("a V2 workflow asking for write: %+v", a)
 	}
 }

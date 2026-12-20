@@ -47,9 +47,11 @@ func TestV2RepoIdentity(t *testing.T) {
 	}
 }
 
-// A V2 workflow may declare its PDW access: read or write, which its runs request from the
-// secret broker and which puts the pdw route on their gateway tokens. A V1 workflow cannot: its
-// agents use the host's own PDW login, as before.
+// A V2 workflow gets read-only PDW by default, as a V1 run's agents get the host's own PDW login
+// without asking: a definition that names no pdw (older ones included) requests read access and
+// puts the pdw route on its runs' gateway tokens. It may ask for write, or opt out with none. The
+// request grants nothing: the secret broker gives a run PDW only where an owner's grant meets it.
+// A V1 workflow cannot ask for PDW through the gateway: its agents use the host's own PDW login.
 func TestDefinitionPDW(t *testing.T) {
 	t.Parallel()
 	base := func(runtime, pdw string) Definition {
@@ -58,7 +60,7 @@ func TestDefinitionPDW(t *testing.T) {
 			Orchestrator: Orchestrator{Provider: "claude", Model: "claude-opus-5-5", Instructions: "Run it."},
 			Steps:        []Step{{ID: "a", Kind: KindStep, Title: "A", Instructions: "Do it."}}}
 	}
-	for _, pdw := range []string{"", PDWRead, PDWWrite} {
+	for _, pdw := range []string{"", PDWRead, PDWWrite, PDWNone} {
 		if err := base(RuntimeV2, pdw).Validate(); err != nil {
 			t.Errorf("V2 with pdw %q: %v", pdw, err)
 		}
@@ -66,19 +68,42 @@ func TestDefinitionPDW(t *testing.T) {
 	if err := base(RuntimeV2, "admin").Validate(); err == nil || !strings.Contains(err.Error(), "pdw") {
 		t.Errorf("pdw admin: %v", err)
 	}
-	v1 := base("", PDWRead)
+	for _, pdw := range []string{PDWRead, PDWWrite} {
+		v1 := base("", pdw)
+		v1.Project.Directory = "/srv/example-repo"
+		if err := v1.Validate(); err == nil || !strings.Contains(err.Error(), "V2") {
+			t.Errorf("a V1 workflow declaring pdw %s: %v", pdw, err)
+		}
+	}
+	v1 := base("", PDWNone)
 	v1.Project.Directory = "/srv/example-repo"
-	if err := v1.Validate(); err == nil || !strings.Contains(err.Error(), "V2") {
-		t.Errorf("a V1 workflow declaring pdw: %v", err)
+	if err := v1.Validate(); err != nil {
+		t.Errorf("a V1 workflow naming pdw none (what it has through the gateway): %v", err)
 	}
 	raw, _ := json.Marshal(base(RuntimeV2, ""))
 	if strings.Contains(string(raw), `"pdw"`) {
 		t.Errorf("unset pdw serialized: %s", raw)
 	}
-	if got := base(RuntimeV2, PDWRead).containerRoutes(); strings.Join(got, ",") != "pdw" {
-		t.Errorf("routes with pdw read: %v", got)
-	}
-	if got := base(RuntimeV2, "").containerRoutes(); len(got) != 0 {
-		t.Errorf("routes without pdw: %v", got)
+	for _, tc := range []struct{ runtime, pdw, want string }{
+		{RuntimeV2, "", PDWRead}, // the default, older definitions included
+		{RuntimeV2, PDWRead, PDWRead},
+		{RuntimeV2, PDWWrite, PDWWrite},
+		{RuntimeV2, PDWNone, ""},
+		{RuntimeContainer, "", PDWRead},
+		{"", "", ""}, // V1: the host's own login, never the gateway's route
+		{RuntimeV1, "", ""},
+		{"", PDWNone, ""},
+	} {
+		d := base(tc.runtime, tc.pdw)
+		if got := d.EffectivePDW(); got != tc.want {
+			t.Errorf("runtime %q pdw %q: EffectivePDW %q, want %q", tc.runtime, tc.pdw, got, tc.want)
+		}
+		want := ""
+		if tc.want != "" {
+			want = "pdw"
+		}
+		if got := strings.Join(d.containerRoutes(), ","); got != want {
+			t.Errorf("runtime %q pdw %q: routes %q, want %q", tc.runtime, tc.pdw, got, want)
+		}
 	}
 }

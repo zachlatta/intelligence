@@ -70,7 +70,7 @@ interface WorkflowDefinition {
   runtime?: string;
   // A V2 workflow's sign-off policy: "" or "risk" (the default), "none" or "always".
   signoff?: string;
-  // A V2 workflow's PDW access its runs ask for: "" (none), "read" or "write"; granted on its own.
+  // A V2 workflow's PDW access its runs ask for: "" (read, the default), "read", "write" or "none" (opted out); granted on its own.
   pdw?: string;
   host?: string;
   project: ProjectConfig;
@@ -628,13 +628,13 @@ function inspector(): string {
     <p class="hint">At a sign-off step, Risk reads the run's change: migrations, auth, session or crypto code, deploy config, dependencies, CI, AGENTS.md and files that decide what a public repository shows need Zach, as does anything the content check finds risky; the rest is approved automatically and the run goes on. A run waiting for Zach holds no room, and he gets one digest of them at most every 2 hours. A step's Require explicit browser sign-off approval always needs him.</p>
     <label>Runs ask for PDW</label><select data-d="pdw">${opts(
       [
-        ["", "No PDW"],
-        ["read", "Read-only"],
+        ["", "Read-only (default)"],
         ["write", "Read and write"],
+        ["none", "No PDW"],
       ],
-      d.pdw || "",
+      d.pdw === "read" ? "" : d.pdw || "",
     )}</select>
-    <p class="hint">Saved with the workflow. A run asks for it when it starts, and gets it only where PDW access below (or a broader grant) allows it.</p>
+    <p class="hint">Saved with the workflow. Every V2 workflow's runs ask for read-only PDW unless it opts out, and their agents read the start-here skill through it at startup. A run gets PDW only where PDW access below (or a broader grant) allows it.</p>
     ${isV2(saved.definition) ? `<div id="pdw-access"></div>` : `<p class="hint">Save this workflow as V2 to grant it PDW access.</p>`}`
         : ""
     }
