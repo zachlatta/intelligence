@@ -71,6 +71,11 @@ const (
 	// GoTmpDir is GOTMPDIR, in WorkDir: Docker mounts the container's /tmp noexec, and go build, go
 	// tool and go test run the binaries they build from GOTMPDIR (Prepare makes it).
 	GoTmpDir = ".go-tmp"
+	// SecretDir is the run's private secret directory, where `intelligence secret get --to-file
+	// <file name>` writes: in the container's /tmp tmpfs, so in memory only, never in the checkout
+	// a checkpoint copies, the io directory the host shares or the work volume that outlives the
+	// container, and gone with the container (README, Temporary secrets in a run container).
+	SecretDir = "/tmp/intelligence-secrets"
 )
 
 // The runner's environment, set by the host when it creates the container.
@@ -87,6 +92,7 @@ const (
 	EnvGitEmail   = "INTELLIGENCE_RUNNER_GIT_EMAIL"
 	EnvRuntimeEnv = "INTELLIGENCE_RUNNER_RUNTIME_ENV" // the image's login renderer (default intelligence-runtime-env)
 	EnvPDW        = "INTELLIGENCE_RUNNER_PDW"         // "on": the run's gateway token carries the pdw route
+	EnvSecretDir  = "INTELLIGENCE_SECRET_DIR"         // the run's private secret directory (default SecretDir)
 )
 
 // The git identity a run container commits as when the host names none (HOST_RUNNER_GIT_NAME,

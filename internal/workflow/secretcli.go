@@ -13,23 +13,33 @@ import (
 	"os/exec"
 	"regexp"
 	"strings"
-	"syscall"
 	"time"
+
+	"github.com/zachlatta/intelligence/internal/runner"
 )
 
 // SecretCLIUsage is `intelligence secret`'s help.
-const SecretCLIUsage = `usage: intelligence secret <get|env> --run <id> ...
+const SecretCLIUsage = `usage: intelligence secret <get|env|dir> ...
 
 Agents on a workflow run's host fetch the secrets Zach stored for the run, with the host's key:
 
   env --run <id> VAR=<name> [VAR=<name>]... -- <command> [args]...
-                                            run command with each value in its environment
-  get --run <id> --to-file <path> <name>    write the value to a 0600 file (not through a symlink)
+                                            run command with each value in its environment (preferred)
+  get --run <id> --to-file <file> <name>    write the value to a new 0600 file, replacing any file
+                                            there whole (never through a symlink or a hard link)
   get --run <id> <name>                     print the value to a pipe (refused when stdout is a terminal);
                                             not for agents: an agent's shell output is its transcript
+  dir                                       print the run container's private secret directory
+
+In a V2 run container, <file> is a file name: the file goes in the run's private secret directory
+(` + "`intelligence secret dir`" + `, $INTELLIGENCE_SECRET_DIR): 0700, in memory, outside the checkout, HOME
+and the io directory, and gone when the container ends (a restart included: fetch it again). Any
+other place is refused before the secret is fetched. On a V1 host <file> is a path: keep it out of
+any checkout, and delete it when done.
 
 <name> is the secret's name as asked (case-insensitive) or its id. Each fetch is recorded on the
-run (who, when, which), never the value. Never print, log or paste a value.
+run (who, when, which), never the value. Never print, log or paste a value. A command or file you
+give a value to can copy it: give it only to the command that needs it.
 `
 
 var envVarRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
@@ -49,14 +59,35 @@ func StdoutIsTerminal(w io.Writer) bool {
 
 // SecretCLI is `intelligence secret`. isTerminal says whether stdout is a terminal.
 func SecretCLI(ctx context.Context, args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer, client *http.Client, isTerminal func(io.Writer) bool) int {
+	return SecretCLIWith(ctx, SecretCLIOptions{}, args, getenv, stdin, stdout, stderr, client, isTerminal)
+}
+
+// SecretCLIWith is SecretCLI with opts.
+func SecretCLIWith(ctx context.Context, opts SecretCLIOptions, args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer, client *http.Client, isTerminal func(io.Writer) bool) int {
 	usage := func(err error) int {
 		fmt.Fprintf(stderr, "%v\n\n%s", err, SecretCLIUsage)
 		return 2
 	}
-	if len(args) == 0 || (args[0] != "get" && args[0] != "env") {
-		return usage(errors.New("want get or env"))
+	if len(args) == 0 || (args[0] != "get" && args[0] != "env" && args[0] != "dir") {
+		return usage(errors.New("want get, env or dir"))
 	}
 	sub := args[0]
+	if sub == "dir" {
+		if len(args) > 1 {
+			return usage(errors.New("dir takes no arguments"))
+		}
+		if !inRunContainer(getenv) {
+			fmt.Fprintln(stderr, "there is a private secret directory only in a V2 run container; on this host, give --to-file a path outside any checkout, or use `intelligence secret env`")
+			return 1
+		}
+		dir, err := privateSecretDir(getenv, opts)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		fmt.Fprintln(stdout, dir)
+		return 0
+	}
 	fs := flag.NewFlagSet("secret "+sub, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	run := fs.String("run", "", "")
@@ -87,6 +118,10 @@ func SecretCLI(ctx context.Context, args []string, getenv func(string) string, s
 	if *run == "" {
 		return usage(errors.New("--run is required"))
 	}
+	if own := strings.TrimSpace(getenv(runner.EnvRunID)); inRunContainer(getenv) && own != "" && *run != own {
+		fmt.Fprintf(stderr, "this container is run %s's: its agents fetch only that run's secrets, not run %s's\n", own, *run)
+		return 1
+	}
 	fetch := func(name string) (string, error) {
 		return fetchSecret(ctx, getenv, client, *run, name)
 	}
@@ -99,9 +134,15 @@ func SecretCLI(ctx context.Context, args []string, getenv func(string) string, s
 			fmt.Fprintln(stderr, "refusing to print a secret to a terminal: pipe it into the command that needs it, or use --to-file <path> or `intelligence secret env`")
 			return 1
 		}
+		target := ""
 		if *toFile != "" {
-			if fi, err := os.Lstat(*toFile); err == nil && !fi.Mode().IsRegular() {
-				fmt.Fprintf(stderr, "%s is not a regular file; not writing a secret to it\n", *toFile)
+			var err error
+			if target, err = secretFileTarget(getenv, opts, *toFile); err != nil {
+				fmt.Fprintln(stderr, err)
+				return 1
+			}
+			if fi, err := os.Lstat(target); err == nil && !fi.Mode().IsRegular() {
+				fmt.Fprintln(stderr, notRegular(target))
 				return 1
 			}
 		}
@@ -110,17 +151,17 @@ func SecretCLI(ctx context.Context, args []string, getenv func(string) string, s
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
-		if *toFile == "" {
+		if target == "" {
 			_, err = io.WriteString(stdout, v)
 		} else {
-			err = writeSecretFile(*toFile, v)
+			err = writeSecretFile(target, v)
 		}
 		if err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
-		if *toFile != "" {
-			fmt.Fprintf(stderr, "wrote %s (0600)\n", *toFile)
+		if target != "" {
+			fmt.Fprintf(stderr, "wrote %s (0600)\n", target)
 		}
 		return 0
 	default: // env
@@ -158,22 +199,6 @@ func SecretCLI(ctx context.Context, args []string, getenv func(string) string, s
 		}
 		return 0
 	}
-}
-
-func writeSecretFile(path, v string) error {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|syscall.O_NOFOLLOW, 0o600)
-	if err != nil {
-		return err
-	}
-	if err := f.Chmod(0o600); err != nil {
-		f.Close()
-		return err
-	}
-	if _, err := io.WriteString(f, v); err != nil {
-		f.Close()
-		return err
-	}
-	return f.Close()
 }
 
 // fetchSecret asks the server for one secret of run, with this host's key.
