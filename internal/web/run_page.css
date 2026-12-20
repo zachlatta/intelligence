@@ -175,6 +175,34 @@
 .composer-card .reply-host { margin-top: 0; }
 .composer-card .reply-host textarea { min-height: 2.6rem; }
 
+/* A V2 run's Access panel (workflows_run/access.ts): approvals it waits on, its SSH grants. */
+.run-access .card-body { padding: .7rem 1rem .9rem; }
+.ra-bar { display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; }
+.ra-h { margin: .9rem 0 .35rem; font-size: 13.5px; }
+.ra-list { list-style: none; margin: 0; padding: 0; }
+.ra-item { padding: .55rem 0; border-top: 1px solid var(--line); }
+.ra-line { display: flex; gap: .4rem; align-items: center; flex-wrap: wrap; }
+.ra-facts { display: grid; grid-template-columns: 6rem minmax(0, 1fr); gap: .15rem .6rem; margin: .4rem 0; font-size: 13px; }
+.ra-facts dt { color: var(--fg-2); }
+.ra-facts dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.ra-cmd { white-space: pre-wrap; overflow-wrap: anywhere; }
+.ra-warn { color: var(--red); }
+.ra-actions { display: flex; gap: .4rem; flex-wrap: wrap; margin-top: .4rem; }
+.ra-confirm, .ra-review { margin-top: .5rem; padding: .6rem .7rem; border: 1px solid var(--orange-line); border-radius: 8px; background: var(--orange-bg); }
+.ra-confirm p { margin: 0 0 .3rem; }
+.ra-review h4 { margin: 0 0 .3rem; font-size: 13.5px; }
+.ra-grant, .ra-history, .ra-help { margin-top: .7rem; }
+.ra-grant > summary, .ra-help > summary { cursor: pointer; font-weight: 600; }
+.ra-history > summary { cursor: pointer; display: flex; gap: .5rem; align-items: baseline; flex-wrap: wrap; }
+.ra-history > summary .ra-h { margin: .4rem 0; display: inline; }
+.ra-past li { padding: .3rem 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.ra-mode { border: 0; padding: 0; margin: .7rem 0 .2rem; }
+.ra-mode legend { font-size: 12.5px; color: var(--fg-2); padding: 0; margin-bottom: .25rem; }
+.ra-mode input[type="text"] { width: 100%; margin: .2rem 0 .1rem; }
+.ra-mode label.check { margin: .25rem 0; }
+.run-access input[type="text"] { width: 100%; }
+.ra-help .md p { margin: .4rem 0; }
+
 @media (max-width: 68rem) {
   .run-layout { grid-template-columns: minmax(0, 1fr); }
   .run-side { position: static; max-height: none; overflow: visible; }
@@ -194,4 +222,7 @@
   .ci .tname { display: none; }
   .ci .tbody { padding-left: .7rem; }
   .ci-agent { max-width: 14rem; }
+  .ra-facts { grid-template-columns: minmax(0, 1fr); }
+  .ra-facts dt { margin-top: .25rem; }
+  .ra-actions .btn { flex: 1 1 auto; }
 }

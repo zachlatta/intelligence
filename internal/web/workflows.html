@@ -643,6 +643,10 @@
   </div>
 </section>{{end}}</div>
 <p class="meta" id="input-saved" role="status" hidden>Note saved. See <a href="#run-history">What happened</a> for delivery status.</p>
+{{if and .RunV2 (not .Embed)}}<section class="card run-access" id="run-access" aria-labelledby="run-access-heading" data-run-access="{{.Run.ID}}" data-run-title="{{.Run.Title}}" data-run-ended="{{if eq .Run.Status "succeeded" "failed" "canceled"}}true{{else}}false{{end}}">
+  <div class="card-head"><h2 id="run-access-heading">Access</h2><span class="meta grow">PDW, proxy secrets and SSH this run needs</span></div>
+  <div class="card-body" id="run-access-body"><p class="meta">Loading this run's access…</p><noscript><p class="hint">This panel needs JavaScript.</p></noscript></div>
+</section>{{end}}
 </div>
 <aside class="run-side" id="run-side">
 <section class="card side-card"><div class="card-head"><h2>Request</h2></div><div class="card-body"><div class="request">{{.Run.Input}}</div>

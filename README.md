@@ -573,7 +573,10 @@ Policy is `requested ∩ granted`:
   deciding it answers 409. The view `secret_approval_status` reads each approval with its run:
   `effective_status` (`pending`, `approved`, `denied`, or `run_ended` for one left pending) and
   `actionable` (pending on a run that has not ended, queued, waiting or parked for sign-off
-  included); the PDW panel and `pending_approvals` count only actionable ones.
+  included); the PDW panel and `pending_approvals` count only actionable ones. It also reads
+  `run_runtime` (`container` for V2) and what the run asked for of that entry (its
+  `secret_requests` row): `requested_access` (PDW's `read` or `write`), `requested_delivery` (the
+  request's, else the catalog's default) and `request_source`.
 
 These change only from a signed-in browser session (same-origin JSON; a host key or API key gets
 401): `POST /api/secret-catalog`, `PUT` and `DELETE /api/secret-catalog/{id}`,
@@ -861,6 +864,35 @@ on the target changes but what its operator set up once.
   `POST /api/ssh-grants` `{"run_id", "target", "command", "reason", "expires_at"}` (201 `{"id"}`;
   404 for another account's run or an unknown target) and `POST /api/ssh-grants/{id}/revoke` `{}`
   (204; 404 when not live). An agent that needs access asks for it with `intelligence workflow ask`.
+- **The run page's Access panel.** A V2 run's page (`/workflow-runs/{id}`; not a V1 run's, nor
+  the embedded page) has an Access panel (`internal/web/ts/workflows_run/access.ts`) where the
+  owner sees and acts on what the run needs, without the workflow editor or handwritten HTTP
+  calls. It reads through `/api/sql` (`secret_approval_status`, `ssh_targets`, `ssh_grant_status`,
+  `ssh_sessions`) and changes nothing but through the routes above and
+  `POST /api/secret-approvals/{id}/approve|deny`, from the signed-in browser session:
+  - **Waiting for your approval**: each actionable approval of the run (PDW for the run, or a
+    declared proxy secret for the run or one use), with the run, scope, name, requested access,
+    delivery, the agent's reason and cost estimate, and Approve and Deny.
+  - **SSH**: the run's live grants (target, login and address, the exact command or "any command",
+    sessions) with Revoke, which asks first; the account's enabled targets; and a grant form: a
+    target, a short length (5 minutes to 4 hours, 30 minutes by default) and one exact command by
+    default. Any command is a separate choice with its own tick and a warning. Review grant shows
+    who (this run and its agents), where, how long (counted from the Grant click) and the command
+    scope; only Grant sends it.
+  - **History**: approvals approved, used, denied or ended (pending when the run ended), grants
+    expired, revoked, ended with the run or with their target, and sessions (never their
+    commands, input or output).
+  - It reads again on Refresh, after each change and when the run changes. A stale action (decided
+    or revoked in another tab, or a run that has ended) is refused by the route and the panel says
+    so and shows where things stand. Notices and errors never repeat a command. An ended run's
+    panel shows its history only. It never decides or grants anything by itself.
+
+  **How a V2 agent asks for SSH access.** It asks the owner with `intelligence workflow ask`,
+  naming the target, the exact command and why. The owner grants it on the run's page. The agent
+  then runs `intelligence ssh <target> -- <command> [args...]`; it never handles a key (the gateway
+  holds a short-lived certificate for each session), and passes any value the command needs on
+  stdin, never in its arguments. PDW and proxy secrets need no ask: the run requests them as it
+  starts, and a per-run or per-use approval waits in the same panel.
 - **`intelligence ssh <target> -- <command> [args...]`** (or one shell command string) inside the
   container runs one command: stdin to it, its stdout and stderr back, its exit status as the
   CLI's (255 when the session ended otherwise, with the reason on stderr). No pty, no interactive

@@ -1,7 +1,8 @@
 // Workflow run detail page (/workflow-runs/{id}): the live chat of its agents (workflows_run/chat),
 // live refresh of the sections around it, resume/retry/start/cancel, reply/additional input with
-// attachments and dictation, and temporary secrets.
+// attachments and dictation, temporary secrets, and a V2 run's Access panel (workflows_run/access).
 
+import { mountAccess } from "./workflows_run/access";
 import { mountRunChat, type RunChat } from "./workflows_run/chat";
 
 const mainEl = document.querySelector<HTMLElement>("main[data-run-id]");
@@ -456,6 +457,12 @@ async function refresh(all?: boolean): Promise<void> {
 
 bind();
 
+// A V2 run's Access panel keeps its own state (it is outside the sections refresh swaps) and reads
+// again when the run changes, as well as on its Refresh and after each change it makes.
+const accessSection = $("#run-access");
+const access = accessSection ? mountAccess(accessSection) : null;
+let accessSoon: ReturnType<typeof setTimeout> | undefined;
+
 // The chat follows the run's stream; a change to the run (its state, or a move) refreshes the
 // sections around it at once. Without the stream (it is reconnecting) the page refreshes every 4
 // seconds; with it, every 20, for the times that age.
@@ -468,6 +475,10 @@ if (chatSection && run && typeof EventSource !== "undefined") {
     onRunChange: () => {
       clearTimeout(soon);
       soon = setTimeout(() => void refresh(), 250);
+      if (access) {
+        clearTimeout(accessSoon);
+        accessSoon = setTimeout(() => void access.reload(), 1000);
+      }
     },
     formatTime: globalThis.localTime ? (d: Date) => globalThis.localTime?.format("time", d) ?? "" : undefined,
   });

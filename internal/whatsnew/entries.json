@@ -1,5 +1,13 @@
 [
   {
+    "id": "v2-run-page-access",
+    "released": "2026-12-20",
+    "title": "See and act on a V2 run's access on its own page",
+    "summary": "A V2 run's page now has an Access panel: the PDW and proxy secret approvals the run waits on, with the run, scope, name, requested access and delivery, and Approve and Deny there; its history of approved, denied, expired and ended decisions and grants; and SSH: the account's enabled targets, the run's grants and sessions, a grant of one target for a short time you pick (one exact command by default, any command only as a separate choice with a warning), confirmed before it is made, and Revoke. Refresh, or any change, reads it again. It also says how an agent asks for access.",
+    "media": "v2-run-page-access.png",
+    "mediaAlt": "The Access panel of a V2 run named Rotate certificates on a local instance with throwaway data: two approvals waiting, a proxy secret example/STATUS_API_KEY for one use and PDW read-only for this whole run, each with its run, scope, access, delivery and reason and Approve and Deny buttons; a live SSH grant of web-1 as ops on web-1.example.com for exactly systemctl status web with two sessions, one open, and a Revoke button; a collapsed Grant SSH access to this run form; a history with a revoked and an expired grant and two sessions; and a collapsed How an agent asks for access."
+  },
+  {
     "id": "pdw-standing-read",
     "released": "2026-12-20",
     "title": "Let every V2 workflow read PDW without approving each run",
