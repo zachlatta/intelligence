@@ -20,13 +20,21 @@ import (
 const AgentTokenCLIUsage = `usage: intelligence agent-token <command> [...]
 
 Ask Zach for a temporary agent approval token, then approve, deny or answer workflow runs with it
-on his behalf, only within the scope, actions and time he allows (README, Agent approval tokens).
+on his behalf, and, only if he grants it, launch runs of the workflows he selects or create new
+workflows, within the scope, actions and time he allows (README, Agent approval tokens).
 
-  request --scope all|repo|workflow|run [--repo <path>|.|origin|<host/owner/name>] [--workflow <id>] [--run <id>]
-          --actions approve,deny,input [--ttl 1h] [--reason <text>|@<file>|-] [--wait <duration>]
+  request --scope all|repo|workflow|workflows|run [--repo <path>|.|origin|<host/owner/name>]
+          [--workflow <id>[,<id>...]]... [--run <id>]
+          --actions approve,deny,input,launch,create [--launch-repo <repo>]...
+          [--ttl 1h] [--reason <text>|@<file>|-] [--wait <duration>]
                                 ask with this host's key; prints the approval URL to give Zach. The
                                 scope is inferred from --repo, --workflow or --run when --scope is
-                                left out. --repo names exactly one repository: . is this checkout's
+                                left out: several workflows (repeat --workflow or separate ids with
+                                commas) are one workflows scope, which Zach reviews as a list and
+                                may grant in part. launch starts runs of exactly those workflows;
+                                --launch-repo (repeatable) asks to launch only in those
+                                repositories. create makes new workflows. Neither is granted unless
+                                Zach checks it: approving as asked never grants them. --repo names exactly one repository: . is this checkout's
                                 path (what a V1 run's selected checkout matches), origin its remote
                                 as host/owner/name (what a V2 run's repository URL matches); a bare
                                 name such as widget, or alpha/widget without its host, is refused.
@@ -41,12 +49,23 @@ on his behalf, only within the scope, actions and time he allows (README, Agent 
   deny    --run <id> [--text <text>|@<file>|-]   deny what the waiting run asked (needs deny)
   reply   --run <id> --text <text>|@<file>|-     answer the run's ask without approving (needs input)
   input   --run <id> --text <text>|@<file>|-     send a live run more input (needs input)
+  launch  --workflow <id> --input <text>|@<file>|- [--repo <repo>] [--idempotency-key <key>]
+                                start a run of a selected workflow (needs launch), as the Workflows
+                                page would: its sign-off steps still apply. One key starts at most
+                                one run: the CLI makes a key and retries a failed send with it, and
+                                a retry with the same key answers the first run
+  create  <file>|-  [--idempotency-key <key>]
+                                create a workflow from JSON {"name", "description", "definition"}
+                                (needs create). It starts no run and cannot have an email, voice
+                                memo or API trigger; it is never the default, and this token cannot
+                                launch it
   revoke                        end the token now
 
-A token covers only these decisions on workflow runs: approving a sign-off step, denying what a
-waiting run asked, replying to an ask, and sending a live run more input. It never approves or
-rejects proposals (workflow changes, run proposals, schedules) and never answers a run waiting on
-secrets: those stay with Zach in Intelligence.
+A token covers only these: approving a sign-off step, denying what a waiting run asked, replying
+to an ask, sending a live run more input, and, when granted, launching the selected workflows and
+creating new ones. It never approves or rejects proposals (workflow changes, run proposals,
+schedules), changes an existing workflow, issues secrets, approves tokens or answers a run
+waiting on secrets: those stay with Zach in Intelligence.
 
 The token comes from INTELLIGENCE_AGENT_TOKEN, --token-file <path>, --token <request id>, or the
 only token saved in ~/.config/intelligence/agent-tokens. --run takes a prefix of the id. What you
@@ -60,7 +79,7 @@ func AgentTokenCLI(ctx context.Context, args []string, getenv func(string) strin
 		return 2
 	}
 	if len(args) == 0 {
-		return usage(errors.New("want request, claim, status, approve, deny, reply, input or revoke"))
+		return usage(errors.New("want request, claim, status, approve, deny, reply, input, launch, create or revoke"))
 	}
 	if agentSock(getenv) != "" {
 		fmt.Fprintln(stderr, "intelligence agent-token does not work inside a run's container: its agent socket serves only the run's own moves")
@@ -139,6 +158,90 @@ func AgentTokenCLI(ctx context.Context, args []string, getenv func(string) strin
 			return 1
 		}
 		return c.print(c.do(http.MethodPost, "/api/agent-token/runs/"+ref+"/"+cmd, token, map[string]string{"text": *text}))
+	case AgentTokenLaunch:
+		fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		wf := fs.String("workflow", "", "")
+		input := fs.String("input", "", "")
+		repo := fs.String("repo", "", "")
+		idem := fs.String("idempotency-key", "", "")
+		tokenFile := fs.String("token-file", "", "")
+		tokenID := fs.String("token", "", "")
+		if err := fs.Parse(rest); err != nil {
+			return usage(err)
+		}
+		if fs.NArg() > 0 {
+			return usage(fmt.Errorf("unexpected argument %q", fs.Arg(0)))
+		}
+		id := strings.ToLower(strings.TrimSpace(*wf))
+		if id == "" {
+			return usage(errors.New("launch needs --workflow <id>"))
+		}
+		tf := textFlags{stdin: stdin}
+		if err := tf.resolve("--input", input); err != nil {
+			return usage(err)
+		}
+		if strings.TrimSpace(*input) == "" {
+			return usage(errors.New("launch needs --input"))
+		}
+		for _, w := range tf.warnings {
+			fmt.Fprintln(stderr, w)
+		}
+		token, _, err := c.token(*tokenFile, *tokenID)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		key, err := idempotencyKeyOr(*idem)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		r := *repo
+		if r != "" {
+			r = repoOf(c.ctx, r, c.getenv("PWD"))
+		}
+		return c.print(c.retrying("/api/agent-token/workflows/"+id+"/runs", token, key, AgentTokenLaunchRequest{Input: *input, Repo: r}))
+	case AgentTokenCreate:
+		if len(rest) == 0 || (strings.HasPrefix(rest[0], "-") && rest[0] != "-") {
+			return usage(errors.New("create needs a JSON file, @<file> or - for standard input"))
+		}
+		fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		idem := fs.String("idempotency-key", "", "")
+		tokenFile := fs.String("token-file", "", "")
+		tokenID := fs.String("token", "", "")
+		if err := fs.Parse(rest[1:]); err != nil {
+			return usage(err)
+		}
+		var b []byte
+		var err error
+		switch src := strings.TrimPrefix(rest[0], "@"); src {
+		case "-":
+			b, err = io.ReadAll(io.LimitReader(stdin, 4<<20))
+		default:
+			b, err = os.ReadFile(src)
+		}
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		var body json.RawMessage
+		if err := json.Unmarshal(b, &body); err != nil {
+			fmt.Fprintf(stderr, "create: the workflow is not JSON: %v\n", err)
+			return 1
+		}
+		token, _, err := c.token(*tokenFile, *tokenID)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		key, err := idempotencyKeyOr(*idem)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		return c.print(c.retrying("/api/agent-token/workflows", token, key, body))
 	}
 	return usage(fmt.Errorf("unknown command %q", cmd))
 }
@@ -164,6 +267,35 @@ type agentTokenAnswer struct {
 
 // do sends body (JSON) to path on the server, authorised by auth: a token, or "" for the host key.
 func (c agentTokenClient) do(method, path, auth string, body any) agentTokenAnswer {
+	return c.doKeyed(method, path, auth, "", body)
+}
+
+// retrying POSTs body to path with the token and Idempotency-Key key, sending it again (same key)
+// up to three times when it did not get through or the server failed, so a launch or creation
+// whose answer was lost is never made twice.
+func (c agentTokenClient) retrying(path, token, key string, body any) agentTokenAnswer {
+	var a agentTokenAnswer
+	for attempt := range 3 {
+		if attempt > 0 {
+			c.sleep(time.Duration(attempt) * 2 * time.Second)
+		}
+		a = c.doKeyed(http.MethodPost, path, token, key, body)
+		if a.err == nil && a.status < 500 {
+			return a
+		}
+	}
+	return a
+}
+
+// idempotencyKeyOr is key, or a fresh random one when key is empty.
+func idempotencyKeyOr(key string) (string, error) {
+	if key = strings.TrimSpace(key); key != "" {
+		return cleanIdempotencyKey(key)
+	}
+	return randomSecret("iapt-launch-")
+}
+
+func (c agentTokenClient) doKeyed(method, path, auth, idem string, body any) agentTokenAnswer {
 	server, key, err := hostConfig(c.getenv)
 	if err != nil {
 		return agentTokenAnswer{err: err}
@@ -188,6 +320,9 @@ func (c agentTokenClient) do(method, path, auth string, body any) agentTokenAnsw
 	req.Header.Set("Authorization", "Bearer "+auth)
 	if agent := strings.TrimSpace(c.getenv("PASEO_AGENT_ID")); agent != "" {
 		req.Header.Set(AgentHeader, agent)
+	}
+	if idem != "" {
+		req.Header.Set("Idempotency-Key", idem)
 	}
 	resp, err := HostClient(c.getenv, c.client).Do(req)
 	if err != nil {
@@ -227,7 +362,9 @@ func (c agentTokenClient) request(args []string, stdin io.Reader, usage func(err
 	fs.SetOutput(io.Discard)
 	scope := fs.String("scope", "", "")
 	repo := fs.String("repo", "", "")
-	wf := fs.String("workflow", "", "")
+	var wfs, launchRepos listFlag
+	fs.Var(&wfs, "workflow", "")
+	fs.Var(&launchRepos, "launch-repo", "")
 	run := fs.String("run", "", "")
 	actions := fs.String("actions", "", "")
 	ttl := fs.String("ttl", "1h", "")
@@ -240,7 +377,7 @@ func (c agentTokenClient) request(args []string, stdin io.Reader, usage func(err
 		return usage(fmt.Errorf("unexpected argument %q", fs.Arg(0)))
 	}
 	given := 0
-	for _, v := range []string{*repo, *wf, *run} {
+	for _, v := range []string{*repo, strings.Join(wfs, ","), *run} {
 		if v != "" {
 			given++
 		}
@@ -249,16 +386,22 @@ func (c agentTokenClient) request(args []string, stdin io.Reader, usage func(err
 		return usage(errors.New("give only one of --repo, --workflow and --run"))
 	}
 	value := ""
+	var workflows []string
 	switch {
 	case *repo != "":
 		value = repoOf(c.ctx, *repo, c.getenv("PWD"))
 		if *scope == "" {
 			*scope = AgentTokenScopeRepo
 		}
-	case *wf != "":
-		value = *wf
+	case len(wfs) == 1 && *scope != AgentTokenScopeWorkflows:
+		value = wfs[0]
 		if *scope == "" {
 			*scope = AgentTokenScopeWorkflow
+		}
+	case len(wfs) > 0:
+		workflows = wfs
+		if *scope == "" {
+			*scope = AgentTokenScopeWorkflows
 		}
 	case *run != "":
 		value = *run
@@ -280,7 +423,8 @@ func (c agentTokenClient) request(args []string, stdin io.Reader, usage func(err
 		fmt.Fprintln(c.stderr, w)
 	}
 	a := c.do(http.MethodPost, "/api/agent-tokens", "", AgentTokenRequest{
-		Scope: *scope, ScopeValue: value, Actions: strings.Split(*actions, ","), TTL: *ttl, Reason: *reason,
+		Scope: *scope, ScopeValue: value, Workflows: workflows, Actions: strings.Split(*actions, ","), TTL: *ttl, Reason: *reason,
+		LaunchRepos: launchRepos.resolved(c.ctx, c.getenv("PWD")),
 	})
 	if a.err != nil || a.status != http.StatusCreated {
 		return c.print(a)
@@ -409,4 +553,27 @@ func (c agentTokenClient) token(file, id string) (string, string, error) {
 		return "", "", fmt.Errorf("agent approval token: %w", err)
 	}
 	return strings.TrimSpace(string(b)), file, nil
+}
+
+// listFlag is a repeatable flag whose values may also be comma-separated.
+type listFlag []string
+
+func (l *listFlag) String() string { return strings.Join(*l, ",") }
+
+func (l *listFlag) Set(v string) error {
+	for _, part := range strings.Split(v, ",") {
+		if part = strings.TrimSpace(part); part != "" {
+			*l = append(*l, part)
+		}
+	}
+	return nil
+}
+
+// resolved is each repository as repoOf names it (., origin or a directory resolved here).
+func (l listFlag) resolved(ctx context.Context, pwd string) []string {
+	var out []string
+	for _, r := range l {
+		out = append(out, repoOf(ctx, r, pwd))
+	}
+	return out
 }

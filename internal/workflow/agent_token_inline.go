@@ -52,6 +52,8 @@ var agentTokenKnownColumns = map[string]bool{
 	"decided_by": true, "decision_note": true, "expires_at": true, "claimed_at": true, "token_hash": true,
 	"token_prefix": true, "revoked_at": true, "revoked_by": true, "revoke_reason": true,
 	"last_used_at": true, "use_count": true, "decided_via": true,
+	// a workflows scope's selection and launch's repositories (agent_token_grants.go)
+	"requested_workflow_ids": true, "workflow_ids": true, "requested_launch_repos": true, "launch_repos": true,
 }
 
 // AgentTokenKnownColumns lists agentTokenKnownColumns, sorted (for the schema test).
@@ -101,7 +103,7 @@ func unfamiliarAgentTokenColumns(row map[string]any) []string {
 // an action outside the known ones.
 func unfamiliarAgentTokenValues(t AgentToken) []string {
 	known := func(s string) bool {
-		return s == AgentTokenScopeAll || s == AgentTokenScopeRepo || s == AgentTokenScopeWorkflow || s == AgentTokenScopeRun
+		return s == AgentTokenScopeAll || s == AgentTokenScopeRepo || s == AgentTokenScopeWorkflow || s == AgentTokenScopeWorkflows || s == AgentTokenScopeRun
 	}
 	var out []string
 	if !known(t.RequestedScope) {
@@ -166,20 +168,42 @@ func (e *Engine) AgentTokenByID(ctx context.Context, account int64, id string) (
 // decision applies only to the request as it was shown.
 func AgentTokenVersion(t AgentToken) string {
 	h := sha256.New()
-	_, _ = fmt.Fprintf(h, "%q|%q|%q|%q|%q|%q|%q|%q|%d|%d", t.ID, t.Status, t.RequestedHost, t.RequestedAgentID, t.Reason,
+	_, _ = fmt.Fprintf(h, "%q|%q|%q|%q|%q|%q|%q|%q|%d|%d|%q|%q", t.ID, t.Status, t.RequestedHost, t.RequestedAgentID, t.Reason,
 		t.RequestedScope, t.RequestedScopeValue, strings.Join(t.RequestedActions, ","), t.RequestedTTLSeconds,
-		t.RequestExpiresAt.UnixMicro())
+		t.RequestExpiresAt.UnixMicro(), strings.Join(t.RequestedWorkflowIDs, ","), strings.Join(t.RequestedLaunchRepos, ","))
 	return hex.EncodeToString(h.Sum(nil))[:32]
 }
 
-// agentTokenScopeWithin reports whether granting scope (value) stays within the scope asked for
-// (reqScope, reqValue): the same, or narrower. A run scope is narrower than a workflow scope only
-// for a run of that workflow (runWorkflow), and than a repo scope only for a run that works in
-// that repository (runRepo, canonical, "" when it has selected none).
-func agentTokenScopeWithin(reqScope, reqValue, scope, value, runWorkflow, runRepo string) bool {
+// agentTokenScopeWithin reports whether granting scope (value, or the selection workflows) stays
+// within the scope asked for (reqScope, reqValue or reqWorkflows): the same, or narrower. A run
+// scope is narrower than a workflow scope (or selection) only for a run of that workflow
+// (runWorkflow), and than a repo scope only for a run that works in that repository (runRepo,
+// canonical, "" when it has selected none). A selection is narrowed by keeping a subset of it, or
+// one of its workflows as a workflow scope.
+func agentTokenScopeWithin(reqScope, reqValue string, reqWorkflows []string, scope, value string, workflows []string, runWorkflow, runRepo string) bool {
+	inSelection := func(ids []string) bool {
+		if len(ids) == 0 {
+			return false
+		}
+		for _, id := range ids {
+			if !slices.Contains(reqWorkflows, strings.ToLower(id)) {
+				return false
+			}
+		}
+		return true
+	}
 	switch reqScope {
 	case AgentTokenScopeAll:
-		return scope == AgentTokenScopeAll || scope == AgentTokenScopeRepo || scope == AgentTokenScopeWorkflow || scope == AgentTokenScopeRun
+		return scope == AgentTokenScopeAll || scope == AgentTokenScopeRepo || scope == AgentTokenScopeWorkflow || scope == AgentTokenScopeWorkflows || scope == AgentTokenScopeRun
+	case AgentTokenScopeWorkflows:
+		switch scope {
+		case AgentTokenScopeWorkflows:
+			return inSelection(workflows)
+		case AgentTokenScopeWorkflow:
+			return inSelection([]string{value})
+		case AgentTokenScopeRun:
+			return runWorkflow != "" && inSelection([]string{runWorkflow})
+		}
 	case AgentTokenScopeRepo:
 		want, err := canonicalAgentTokenRepo(reqValue)
 		if err != nil {
@@ -196,6 +220,8 @@ func agentTokenScopeWithin(reqScope, reqValue, scope, value, runWorkflow, runRep
 		switch scope {
 		case AgentTokenScopeWorkflow:
 			return strings.EqualFold(value, reqValue)
+		case AgentTokenScopeWorkflows:
+			return len(workflows) == 1 && strings.EqualFold(workflows[0], reqValue)
 		case AgentTokenScopeRun:
 			return runWorkflow != "" && strings.EqualFold(runWorkflow, reqValue)
 		}
@@ -219,15 +245,39 @@ func agentTokenActionsWithin(asked, grant []string) bool {
 }
 
 // AgentTokenInlineDecision is the owner's decision in the inline panel. Version is the request's
-// AgentTokenVersion the panel showed. Scope, ScopeValue, Actions and TTL left empty keep what was
-// asked; set, they may only narrow it.
+// AgentTokenVersion the panel showed. Scope, ScopeValue, Workflows, TTL and LaunchRepos left
+// empty (nil) keep what was asked; set, they may only narrow it. Actions left empty keeps only the
+// run decisions asked for (launch and create are granted only when Actions names them), unless
+// ActionsChosen says the owner chose them, when empty is refused. Workflows applies to a
+// selection only.
 type AgentTokenInlineDecision struct {
-	Version    string
-	Scope      string
-	ScopeValue string
-	Actions    []string
-	TTL        string
-	Note       string
+	Version       string
+	Scope         string
+	ScopeValue    string
+	Workflows     []string
+	Actions       []string
+	ActionsChosen bool
+	LaunchRepos   *[]string
+	TTL           string
+	Note          string
+}
+
+// agentTokenLaunchReposWithin reports whether granting launch repositories grant keeps or narrows
+// asked: with asked empty (launches anywhere a workflow's project allows), any restriction
+// narrows; otherwise grant must be a non-empty subset of asked.
+func agentTokenLaunchReposWithin(asked, grant []string) bool {
+	if len(asked) == 0 {
+		return true
+	}
+	if len(grant) == 0 {
+		return false
+	}
+	for _, r := range grant {
+		if !slices.Contains(asked, r) {
+			return false
+		}
+	}
+	return true
 }
 
 // DecideAgentTokenInline approves or denies (action) account's pending request id from the inline
@@ -269,13 +319,40 @@ func (e *Engine) DecideAgentTokenInline(ctx context.Context, account int64, id, 
 		if len(unknown) > 0 {
 			return fmt.Errorf("%w (%s): decide it in Intelligence", ErrAgentTokenUnfamiliar, strings.Join(unknown, ", "))
 		}
-		scope, value := t.RequestedScope, t.RequestedScopeValue
-		if s := strings.ToLower(strings.TrimSpace(d.Scope)); s != "" {
-			scope, value = s, d.ScopeValue
+		scope, value, workflows := t.RequestedScope, t.RequestedScopeValue, t.RequestedWorkflowIDs
+		if s := strings.ToLower(strings.TrimSpace(d.Scope)); s != "" && s != t.RequestedScope {
+			scope, value, workflows = s, d.ScopeValue, nil
+		} else if s != "" && d.ScopeValue != "" {
+			value = d.ScopeValue
 		}
-		if scope, value, err = normalizeAgentTokenScope(ctx, tx, account, scope, value); err != nil {
+		if d.Workflows != nil && scope == AgentTokenScopeWorkflows {
+			workflows = d.Workflows
+		}
+		var actions []string
+		for _, a := range t.RequestedActions {
+			if slices.Contains(AgentTokenRunActions, a) {
+				actions = append(actions, a)
+			}
+		}
+		if len(d.Actions) > 0 {
+			actions = d.Actions
+		} else if d.ActionsChosen {
+			return bad("check at least one action to approve, or deny the request")
+		} else if len(actions) == 0 {
+			return bad("the agent asked only for %s: grant it by checking it (launch and create are never granted implicitly)", strings.Join(t.RequestedActions, " and "))
+		}
+		repos := t.RequestedLaunchRepos
+		if d.LaunchRepos != nil {
+			repos = *d.LaunchRepos
+		}
+		if !slices.Contains(actions, AgentTokenLaunch) {
+			repos = nil
+		}
+		shape, err := normalizeAgentTokenShape(ctx, tx, account, scope, value, workflows, actions, repos)
+		if err != nil {
 			return err
 		}
+		scope, value, workflows, actions = shape.scope, shape.value, shape.workflows, shape.actions
 		var runWorkflow, runRepo string
 		if scope == AgentTokenScopeRun {
 			var repo, repoURL string
@@ -285,15 +362,13 @@ func (e *Engine) DecideAgentTokenInline(ctx context.Context, account int64, id, 
 			}
 			runRepo = runAgentTokenRepo(repo, repoURL)
 		}
-		if !agentTokenScopeWithin(t.RequestedScope, t.RequestedScopeValue, scope, value, runWorkflow, runRepo) {
+		if !agentTokenScopeWithin(t.RequestedScope, t.RequestedScopeValue, t.RequestedWorkflowIDs, scope, value, workflows, runWorkflow, runRepo) {
 			return fmt.Errorf("%w: the scope asked for is %s, not %s", ErrAgentTokenTooWide,
 				AgentTokenScopeLabel(t.RequestedScope, t.RequestedScopeValue), AgentTokenScopeLabel(scope, value))
 		}
-		actions := t.RequestedActions
-		if len(d.Actions) > 0 {
-			if actions, err = normalizeAgentTokenActions(d.Actions); err != nil {
-				return err
-			}
+		if slices.Contains(actions, AgentTokenLaunch) && !agentTokenLaunchReposWithin(t.RequestedLaunchRepos, shape.launchRepos) {
+			return fmt.Errorf("%w: the launch repositories asked for are %s, not %s", ErrAgentTokenTooWide,
+				orNone(strings.Join(t.RequestedLaunchRepos, ", ")), orNone(strings.Join(shape.launchRepos, ", ")))
 		}
 		if !agentTokenActionsWithin(t.RequestedActions, actions) {
 			return fmt.Errorf("%w: the actions asked for are %s, not %s", ErrAgentTokenTooWide,
@@ -309,19 +384,20 @@ func (e *Engine) DecideAgentTokenInline(ctx context.Context, account int64, id, 
 			return fmt.Errorf("%w: the lifetime asked for is %s, not %s", ErrAgentTokenTooWide,
 				time.Duration(t.RequestedTTLSeconds)*time.Second, time.Duration(ttl)*time.Second)
 		}
-		out, err = approveAgentTokenTx(ctx, tx, account, t.ID, scope, value, actions, ttl, now, by, note, AgentTokenDecidedInMCPCard)
+		out, err = approveAgentTokenTx(ctx, tx, account, t.ID, shape, ttl, now, by, note, AgentTokenDecidedInMCPCard)
 		return err
 	})
 	return out, err
 }
 
-func approveAgentTokenTx(ctx context.Context, tx pgx.Tx, account int64, id, scope, value string, actions []string, ttl int, now time.Time, by, note, via string) (AgentToken, error) {
+func approveAgentTokenTx(ctx context.Context, tx pgx.Tx, account int64, id string, shape agentTokenShape, ttl int, now time.Time, by, note, via string) (AgentToken, error) {
 	return scanAgentToken(tx.QueryRow(ctx, `UPDATE agent_approval_tokens
 		SET status = 'approved', scope = $3, scope_value = $4, actions = $5, ttl_seconds = $6,
 		    decided_at = $7, decided_by = $8, decision_note = $9, decided_via = $10,
-		    expires_at = $7::timestamptz + ($6::int * interval '1 second')
+		    expires_at = $7::timestamptz + ($6::int * interval '1 second'),
+		    workflow_ids = $11::uuid[], launch_repos = $12
 		WHERE id = $1 AND account_id = $2 RETURNING `+agentTokenColumns,
-		id, account, scope, value, actions, ttl, now, by, note, via))
+		id, account, shape.scope, shape.value, shape.actions, ttl, now, by, note, via, shape.workflows, shape.launchRepos))
 }
 
 // RecordAgentTokenInlineAttempt records one decision tried in the inline panel (README, Agent

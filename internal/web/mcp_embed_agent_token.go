@@ -7,8 +7,10 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/zachlatta/intelligence/internal/accounts"
 	"github.com/zachlatta/intelligence/internal/workflow"
@@ -51,17 +53,30 @@ var agentTokenActionText = map[string]string{
 	workflow.AgentTokenApprove: "Approve a waiting run’s sign-off step",
 	workflow.AgentTokenDeny:    "Deny what a waiting run asked (an ask or a sign-off)",
 	workflow.AgentTokenInput:   "Reply to a run’s ask, or send a live run more input",
+	workflow.AgentTokenLaunch:  "Launch a run of a selected workflow (Factory Task included) with its input, in its project",
+	workflow.AgentTokenCreate:  "Create a new workflow (never starts a run, turns on a trigger or changes a default)",
 }
 
-type embedAgentTokenAction struct{ Name, Text string }
+// embedAgentTokenAction is one action; Default says whether the panel checks it as it opens
+// (the run decisions do; launch and create never do).
+type embedAgentTokenAction struct {
+	Name, Text string
+	Default    bool
+}
 
-// embedAgentTokenGrant is a scope, its target and actions, asked for or granted.
+// embedAgentTokenGrant is a scope, its target and actions, asked for or granted, with the
+// workflows it names (with each one's project reach) and the repositories launches are kept to.
 type embedAgentTokenGrant struct {
 	Scope, ScopeLabel string
 	TargetName        string // the workflow's name, or the run's title
 	TargetID          string // the workflow's or run's id, or the repository
 	Actions           []embedAgentTokenAction
 	Lifetime          string
+	Workflows         []workflow.AgentTokenWorkflow
+	Launch, Create    bool
+	LaunchRepos       []string
+	RunActions        []string // approve, deny or input, for the launch repositories' note
+	OpenLaunch        []string // workflows a launch could take to any repository the agent names
 }
 
 type embedChoice struct{ Value, Label string }
@@ -124,8 +139,10 @@ func agentTokenStatusText(status string) (string, string) {
 	return status, "muted"
 }
 
-func (a *app) embedAgentTokenGrantView(r *http.Request, v viewer, scope, value string, actions []string, ttlSecs int) embedAgentTokenGrant {
-	g := embedAgentTokenGrant{Scope: scope, ScopeLabel: workflow.AgentTokenScopeLabel(scope, value), Lifetime: ttlLabel(ttlSecs)}
+// embedAgentTokenGrantView describes a grant (scope, value, actions, lifetime) and, of wfs (the
+// workflows the request names), those it covers, with the launch repositories.
+func (a *app) embedAgentTokenGrantView(r *http.Request, v viewer, scope, value string, actions []string, ttlSecs int, wfs []workflow.AgentTokenWorkflow, launchRepos []string) embedAgentTokenGrant {
+	g := embedAgentTokenGrant{Scope: scope, ScopeLabel: workflow.AgentTokenScopeLabel(scope, value), Lifetime: ttlLabel(ttlSecs), LaunchRepos: launchRepos}
 	switch scope {
 	case workflow.AgentTokenScopeAll:
 		g.ScopeLabel = "Every run"
@@ -149,9 +166,36 @@ func (a *app) embedAgentTokenGrantView(r *http.Request, v viewer, scope, value s
 		if !ok {
 			text = "A permission this panel does not know"
 		}
-		g.Actions = append(g.Actions, embedAgentTokenAction{Name: act, Text: text})
+		runAction := slices.Contains(workflow.AgentTokenRunActions, act)
+		g.Actions = append(g.Actions, embedAgentTokenAction{Name: act, Text: text, Default: runAction})
+		if runAction {
+			g.RunActions = append(g.RunActions, act)
+		}
+	}
+	g.Launch = slices.Contains(actions, workflow.AgentTokenLaunch)
+	g.Create = slices.Contains(actions, workflow.AgentTokenCreate)
+	if scope == workflow.AgentTokenScopeWorkflows || g.Launch {
+		g.Workflows = wfs
+	}
+	if g.Launch && len(launchRepos) == 0 {
+		for _, w := range wfs {
+			if w.AnyRepository {
+				g.OpenLaunch = append(g.OpenLaunch, w.Name)
+			}
+		}
 	}
 	return g
+}
+
+// pickAgentTokenWorkflows is those of wfs requested (granted false) or granted (true).
+func pickAgentTokenWorkflows(wfs []workflow.AgentTokenWorkflow, granted bool) []workflow.AgentTokenWorkflow {
+	var out []workflow.AgentTokenWorkflow
+	for _, w := range wfs {
+		if (granted && w.Granted) || (!granted && w.Requested) {
+			out = append(out, w)
+		}
+	}
+	return out
 }
 
 func (a *app) embedAgentTokenPage(w http.ResponseWriter, r *http.Request) {
@@ -210,7 +254,12 @@ func (a *app) fillEmbedAgentToken(r *http.Request, v viewer, t workflow.AgentTok
 	data.AgentID, data.Host, data.Reason = t.RequestedAgentID, t.RequestedHost, t.Reason
 	data.CreatedAt, data.RequestExpiresAt = embedTime(&t.CreatedAt), embedTime(&t.RequestExpiresAt)
 	data.Version = workflow.AgentTokenVersion(t)
-	data.Asked = a.embedAgentTokenGrantView(r, v, t.RequestedScope, t.RequestedScopeValue, t.RequestedActions, t.RequestedTTLSeconds)
+	wfs, err := a.wf.AgentTokenWorkflows(ctx, v.acct.ID, t.ID)
+	if err != nil {
+		return err
+	}
+	data.Asked = a.embedAgentTokenGrantView(r, v, t.RequestedScope, t.RequestedScopeValue, t.RequestedActions, t.RequestedTTLSeconds,
+		pickAgentTokenWorkflows(wfs, false), t.RequestedLaunchRepos)
 	data.Asked.Lifetime += " from approval"
 	unfamiliar, err := a.wf.AgentTokenUnfamiliar(ctx, v.acct.ID, t.ID)
 	if err != nil {
@@ -235,7 +284,7 @@ func (a *app) fillEmbedAgentToken(r *http.Request, v viewer, t workflow.AgentTok
 		}
 	}
 	if t.Status == "approved" {
-		g := a.embedAgentTokenGrantView(r, v, t.Scope, t.ScopeValue, t.Actions, t.TTLSeconds)
+		g := a.embedAgentTokenGrantView(r, v, t.Scope, t.ScopeValue, t.Actions, t.TTLSeconds, pickAgentTokenWorkflows(wfs, true), t.LaunchRepos)
 		data.Granted = &g
 		data.ExpiresAt, data.ClaimedAt, data.RevokedAt = embedTime(t.ExpiresAt), embedTime(t.ClaimedAt), embedTime(t.RevokedAt)
 		var reason string
@@ -258,6 +307,11 @@ func (a *app) embedAgentTokenChoices(r *http.Request, v viewer, t workflow.Agent
 		data.ScopeChoices = []embedChoice{{"repo", "One repository"}, {"workflow", "One workflow"}, {"run", "One run"}}
 	case workflow.AgentTokenScopeRepo, workflow.AgentTokenScopeWorkflow:
 		data.ScopeChoices = []embedChoice{{"run", "One run"}}
+	case workflow.AgentTokenScopeWorkflows:
+		data.ScopeChoices = []embedChoice{{"workflow", "One workflow"}, {"run", "One run"}}
+		for _, w := range data.Asked.Workflows {
+			data.Workflows = append(data.Workflows, embedChoice{w.ID, w.Name})
+		}
 	}
 	for _, c := range embedAgentTokenTTLs {
 		if c.secs < t.RequestedTTLSeconds {
@@ -276,14 +330,17 @@ func (a *app) embedAgentTokenChoices(r *http.Request, v viewer, t workflow.Agent
 		}
 	}
 	if len(data.ScopeChoices) > 0 {
-		wf := ""
-		if t.RequestedScope == workflow.AgentTokenScopeWorkflow {
-			wf = t.RequestedScopeValue
+		wfs := []string{}
+		switch t.RequestedScope {
+		case workflow.AgentTokenScopeWorkflow:
+			wfs = []string{t.RequestedScopeValue}
+		case workflow.AgentTokenScopeWorkflows:
+			wfs = t.RequestedWorkflowIDs
 		}
 		if rows, err := v.pool.Query(ctx, `SELECT r.id::text, coalesce(nullif(r.task_summary, ''), r.title) || coalesce(' · ' || w.name, '')
 			FROM workflow_runs r LEFT JOIN workflows w ON w.id = r.workflow_id
-			WHERE r.status NOT IN ('succeeded', 'failed', 'canceled') AND ($1 = '' OR r.workflow_id::text = $1)
-			ORDER BY r.updated_at DESC LIMIT 30`, wf); err == nil {
+			WHERE r.status NOT IN ('succeeded', 'failed', 'canceled') AND (cardinality($1::text[]) = 0 OR r.workflow_id::text = ANY($1))
+			ORDER BY r.updated_at DESC LIMIT 30`, wfs); err == nil {
 			for rows.Next() {
 				var c embedChoice
 				if rows.Scan(&c.Value, &c.Label) == nil {
@@ -308,14 +365,16 @@ func agentTokenEmbedError(code string) string {
 	case "unfamiliar":
 		return "This request has a permission this panel cannot show. Decide it in Intelligence."
 	case "refused":
-		return "Could not record the decision. Check what you narrowed it to (a run must be within the scope asked), or open it in Intelligence."
+		return "Could not record the decision. Check what you narrowed it to (at least one action, at least one workflow, a run within the scope asked), or open it in Intelligence."
 	}
 	return ""
 }
 
 // embedFormDecideAgentToken: POST /embed/form/agent-tokens/{id}/approve or /deny, a native form
 // post from the panel with the presigned token, the version shown, the owner's password and any
-// narrowing (scope, scopeValue, actions, ttl) and note, answered with a 303 back to the panel.
+// narrowing (scope, scopeValue, actions, workflows, launchRepos, ttl; each *Shown field says the
+// panel showed that choice, so an empty one is the owner's) and note, answered with a 303 back to
+// the panel.
 // There is deliberately no JSON route: no script handles the password.
 func (a *app) embedFormDecideAgentToken(action string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -376,12 +435,23 @@ func (a *app) embedFormDecideAgentToken(action string) http.HandlerFunc {
 			return
 		}
 		decision := workflow.AgentTokenInlineDecision{
-			Version:    r.PostForm.Get("version"),
-			Scope:      r.PostForm.Get("scope"),
-			ScopeValue: r.PostForm.Get("scopeValue"),
-			Actions:    r.PostForm["actions"],
-			TTL:        r.PostForm.Get("ttl"),
-			Note:       r.PostForm.Get("note"),
+			Version:       r.PostForm.Get("version"),
+			Scope:         r.PostForm.Get("scope"),
+			ScopeValue:    r.PostForm.Get("scopeValue"),
+			Actions:       r.PostForm["actions"],
+			ActionsChosen: r.PostForm.Get("actionsShown") != "",
+			TTL:           r.PostForm.Get("ttl"),
+			Note:          r.PostForm.Get("note"),
+		}
+		if r.PostForm.Get("workflowsShown") != "" {
+			decision.Workflows = append([]string{}, r.PostForm["workflows"]...)
+		}
+		if r.PostForm.Get("launchReposShown") != "" {
+			repos := []string{}
+			for _, raw := range r.PostForm["launchRepos"] {
+				repos = append(repos, strings.FieldsFunc(raw, func(c rune) bool { return c == ',' || unicode.IsSpace(c) })...)
+			}
+			decision.LaunchRepos = &repos
 		}
 		_, err = a.wf.DecideAgentTokenInline(ctx, v.acct.ID, id, agentTokenBy(v.acct), action, decision)
 		var refusal *workflow.Refusal

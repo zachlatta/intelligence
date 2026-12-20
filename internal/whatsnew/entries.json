@@ -1,5 +1,13 @@
 [
   {
+    "id": "agent-token-workflow-launch-grants",
+    "released": "2026-12-20",
+    "title": "Grant an agent one token over several workflows, and let it launch or create workflows",
+    "summary": "An agent can ask for one agent token over several workflows (agent-token request --workflow <id>,<id>): it covers their runs, including ones already waiting on you. On Agent tokens, or its show_agent_token card in a chat, you see each workflow by name, id and project and grant all or some at once. Two powers stay off unless you check them: launch runs starts the selected workflows, such as a Factory Task with its input and repository, only in repositories you allow and once per retry (agent-token launch); create workflows makes a workflow that starts nothing (agent-token create).",
+    "media": "agent-token-workflow-launch-grants.png",
+    "mediaAlt": "The Agent tokens page on a local instance with throwaway data: under Waiting for you, agent agent-docs-7 on host-1 asks for Selected workflows with approve, input and launch for 8 hours, marked may start runs, listing Docs refresh (fixed: /w/app), Factory Task (match: any repository host host-1 reports that the agent names, marked any repository) and Release notes (routes: /w/docs and /w/site), with a red warning that with launch and no launch repositories the agent may name any repository the host reports. The form shows the three checked and Weekly cleanup unchecked, each with its project, approve and input checked, launch runs and create workflows unchecked, a Launch only in box with a note that it restricts launches only, and Approve and Deny. Below, Live tokens lists a token that may launch Factory Task, warning that the agent may name any repository, and create new workflows."
+  },
+  {
     "id": "mcp-apps-inline-agent-token-review",
     "released": "2026-12-20",
     "title": "Decide agents' token requests inline in T3 Code",

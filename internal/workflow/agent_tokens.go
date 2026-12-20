@@ -33,18 +33,28 @@ const AgentTokenPrefix = "iapt_"
 
 // Agent approval token scopes and actions.
 const (
-	AgentTokenScopeAll      = "all"
-	AgentTokenScopeRepo     = "repo"
-	AgentTokenScopeWorkflow = "workflow"
-	AgentTokenScopeRun      = "run"
+	AgentTokenScopeAll       = "all"
+	AgentTokenScopeRepo      = "repo"
+	AgentTokenScopeWorkflow  = "workflow"
+	AgentTokenScopeWorkflows = "workflows" // a selection of workflows (AgentToken.WorkflowIDs)
+	AgentTokenScopeRun       = "run"
 
 	AgentTokenApprove = "approve" // approve a sign-off step
 	AgentTokenDeny    = "deny"    // deny what a waiting run asked (an ask or a sign-off)
 	AgentTokenInput   = "input"   // reply to an ask, or send a run more input
+	// AgentTokenLaunch starts runs of the token's selected workflows (a workflow or workflows
+	// scope only), within its approved repositories. Granted only when the human names it: never by approving as asked.
+	AgentTokenLaunch = "launch"
+	// AgentTokenCreate makes a new workflow definition, which starts no run, has no automatic
+	// trigger, is never the default and joins no launch grant. Granted only when the human names it.
+	AgentTokenCreate = "create"
 )
 
 // AgentTokenActions are the actions a token can carry, in display order.
-var AgentTokenActions = []string{AgentTokenApprove, AgentTokenDeny, AgentTokenInput}
+var AgentTokenActions = []string{AgentTokenApprove, AgentTokenDeny, AgentTokenInput, AgentTokenLaunch, AgentTokenCreate}
+
+// AgentTokenRunActions are the actions that decide on an existing run.
+var AgentTokenRunActions = []string{AgentTokenApprove, AgentTokenDeny, AgentTokenInput}
 
 const (
 	// AgentTokenRequestTTL is how long a request waits for Zach's decision.
@@ -56,6 +66,10 @@ const (
 	MaxAgentTokenInputsPerRun = 10
 	maxAgentTokenReasonLen    = 2000
 	maxAgentTokenScopeLen     = 500
+	// MaxAgentTokenWorkflows bounds a workflows scope's selection.
+	MaxAgentTokenWorkflows = 50
+	// MaxAgentTokenLaunchRepos bounds the repositories a token may launch into.
+	MaxAgentTokenLaunchRepos = 20
 )
 
 // ErrAgentTokenPending is a claim of a token Zach has not decided yet.
@@ -67,20 +81,31 @@ var ErrAgentTokenInvalid = errors.New("bad, expired or revoked agent approval to
 // AgentTokenRequest is an agent's ask: ScopeValue names the repository, workflow or run (empty
 // for all), and TTL counts from Zach's approval, not from the request.
 type AgentTokenRequest struct {
-	Scope      string   `json:"scope"`
-	ScopeValue string   `json:"scopeValue,omitempty"`
-	Actions    []string `json:"actions"`
-	TTL        string   `json:"ttl"`
-	Reason     string   `json:"reason,omitempty"`
+	Scope      string `json:"scope"`
+	ScopeValue string `json:"scopeValue,omitempty"`
+	// Workflows is a workflows scope's selection: workflow UUIDs of the account.
+	Workflows []string `json:"workflows,omitempty"`
+	Actions   []string `json:"actions"`
+	// LaunchRepos are the only repositories launches may start in (with launch; empty: the
+	// workflow's own project choice).
+	LaunchRepos []string `json:"launchRepos,omitempty"`
+	TTL         string   `json:"ttl"`
+	Reason      string   `json:"reason,omitempty"`
 }
 
 // AgentTokenGrant is what Zach approves: each field left empty keeps what the agent asked for.
 type AgentTokenGrant struct {
-	Scope      string   `json:"scope,omitempty"`
-	ScopeValue *string  `json:"scopeValue,omitempty"`
-	Actions    []string `json:"actions,omitempty"`
-	TTL        string   `json:"ttl,omitempty"`
-	Note       string   `json:"note,omitempty"`
+	Scope      string  `json:"scope,omitempty"`
+	ScopeValue *string `json:"scopeValue,omitempty"`
+	// Workflows, when set, is the selection granted (for a workflows scope): any subset of what
+	// was asked, or other workflows of the account.
+	Workflows []string `json:"workflows,omitempty"`
+	Actions   []string `json:"actions,omitempty"`
+	// LaunchRepos, when set, replaces the repositories asked for ([] allows the workflow's own
+	// project choice).
+	LaunchRepos *[]string `json:"launchRepos,omitempty"`
+	TTL         string    `json:"ttl,omitempty"`
+	Note        string    `json:"note,omitempty"`
 }
 
 // AgentToken is one request and, once approved, its token (never the token itself).
@@ -107,6 +132,12 @@ type AgentToken struct {
 	ClaimedAt           *time.Time `json:"claimedAt,omitempty"`
 	TokenPrefix         string     `json:"tokenPrefix,omitempty"`
 	RevokedAt           *time.Time `json:"revokedAt,omitempty"`
+	// RequestedWorkflowIDs and WorkflowIDs are a workflows scope's selection, asked and granted.
+	RequestedWorkflowIDs []string `json:"requestedWorkflows,omitempty"`
+	WorkflowIDs          []string `json:"workflows,omitempty"`
+	// RequestedLaunchRepos and LaunchRepos are the repositories launches may start in.
+	RequestedLaunchRepos []string `json:"requestedLaunchRepos,omitempty"`
+	LaunchRepos          []string `json:"launchRepos,omitempty"`
 }
 
 // HasAction reports whether the granted token carries action.
@@ -115,14 +146,16 @@ func (t AgentToken) HasAction(action string) bool { return slices.Contains(t.Act
 const agentTokenColumns = `id::text, account_id, status, requested_host, requested_agent_id, reason, requested_scope,
 	requested_scope_value, requested_actions, requested_ttl_seconds, created_at, request_expires_at,
 	coalesce(scope, ''), coalesce(scope_value, ''), coalesce(actions, '{}'), coalesce(ttl_seconds, 0), decided_at, decided_by,
-	expires_at, claimed_at, token_prefix, revoked_at`
+	expires_at, claimed_at, token_prefix, revoked_at, requested_workflow_ids::text[], workflow_ids::text[],
+	requested_launch_repos, launch_repos`
 
 func scanAgentToken(row pgx.Row) (AgentToken, error) {
 	var t AgentToken
 	err := row.Scan(&t.ID, &t.Account, &t.Status, &t.RequestedHost, &t.RequestedAgentID, &t.Reason, &t.RequestedScope,
 		&t.RequestedScopeValue, &t.RequestedActions, &t.RequestedTTLSeconds, &t.CreatedAt, &t.RequestExpiresAt,
 		&t.Scope, &t.ScopeValue, &t.Actions, &t.TTLSeconds, &t.DecidedAt, &t.DecidedBy,
-		&t.ExpiresAt, &t.ClaimedAt, &t.TokenPrefix, &t.RevokedAt)
+		&t.ExpiresAt, &t.ClaimedAt, &t.TokenPrefix, &t.RevokedAt, &t.RequestedWorkflowIDs, &t.WorkflowIDs,
+		&t.RequestedLaunchRepos, &t.LaunchRepos)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return t, ErrNotFound
 	}
@@ -151,7 +184,7 @@ func normalizeAgentTokenActions(actions []string) ([]string, error) {
 			continue
 		}
 		if !slices.Contains(AgentTokenActions, a) {
-			return nil, bad("unknown action %q: want approve, deny or input", a)
+			return nil, bad("unknown action %q: want approve, deny, input, launch or create", a)
 		}
 		seen[a] = true
 	}
@@ -162,7 +195,7 @@ func normalizeAgentTokenActions(actions []string) ([]string, error) {
 		}
 	}
 	if len(out) == 0 {
-		return nil, bad("actions must name at least one of approve, deny or input")
+		return nil, bad("actions must name at least one of approve, deny, input, launch or create")
 	}
 	return out, nil
 }
@@ -226,8 +259,122 @@ func normalizeAgentTokenScope(ctx context.Context, q pgx.Tx, account int64, scop
 			return "", "", bad("run %s not found", value)
 		}
 		return scope, value, nil
+	case AgentTokenScopeWorkflows:
+		return "", "", bad("a workflows scope names its workflows in workflows, not scopeValue")
 	}
-	return "", "", bad("scope must be all, repo, workflow or run")
+	return "", "", bad("scope must be all, repo, workflow, workflows or run")
+}
+
+// agentTokenShape is a request's or grant's normalized scope, selection, actions and launch
+// repositories.
+type agentTokenShape struct {
+	scope, value string
+	workflows    []string
+	actions      []string
+	launchRepos  []string
+}
+
+// normalizeAgentTokenShape checks a scope (with its value or workflow selection), actions and
+// launch repositories together for account: every selected workflow is the account's and not
+// deleted; launch needs explicit workflows (a workflow or workflows scope), and launch
+// repositories need launch.
+func normalizeAgentTokenShape(ctx context.Context, q pgx.Tx, account int64, scope, value string, workflows, actions, launchRepos []string) (agentTokenShape, error) {
+	var out agentTokenShape
+	var err error
+	if out.actions, err = normalizeAgentTokenActions(actions); err != nil {
+		return out, err
+	}
+	if strings.EqualFold(strings.TrimSpace(scope), AgentTokenScopeWorkflows) {
+		out.scope = AgentTokenScopeWorkflows
+		if out.workflows, err = normalizeAgentTokenWorkflows(ctx, q, account, workflows); err != nil {
+			return out, err
+		}
+	} else {
+		if len(workflows) > 0 {
+			return out, bad("only a workflows scope takes a workflow selection")
+		}
+		if out.scope, out.value, err = normalizeAgentTokenScope(ctx, q, account, scope, value); err != nil {
+			return out, err
+		}
+	}
+	launch := slices.Contains(out.actions, AgentTokenLaunch)
+	if launch && out.scope != AgentTokenScopeWorkflow && out.scope != AgentTokenScopeWorkflows {
+		return out, bad("launch needs the exact workflows it may start: a workflow or workflows scope, not %s", out.scope)
+	}
+	if len(launchRepos) > 0 && !launch {
+		return out, bad("launch repositories need the launch action")
+	}
+	if len(launchRepos) > MaxAgentTokenLaunchRepos {
+		return out, bad("at most %d launch repositories", MaxAgentTokenLaunchRepos)
+	}
+	out.launchRepos = []string{}
+	for _, raw := range launchRepos {
+		if strings.ContainsAny(raw, "\r\n\x00") || len(raw) > maxAgentTokenScopeLen {
+			return out, bad("a launch repository must be a single line of at most %d characters", maxAgentTokenScopeLen)
+		}
+		repo, err := canonicalAgentTokenRepo(raw)
+		if err != nil {
+			return out, err
+		}
+		if !slices.Contains(out.launchRepos, repo) {
+			out.launchRepos = append(out.launchRepos, repo)
+		}
+	}
+	if out.workflows == nil {
+		out.workflows = []string{}
+	}
+	return out, nil
+}
+
+// normalizeAgentTokenWorkflows is a workflows scope's selection, lower case and deduplicated in
+// the order given: 1 to MaxAgentTokenWorkflows of account's workflows, none deleted. A refusal
+// names the workflow.
+func normalizeAgentTokenWorkflows(ctx context.Context, q pgx.Tx, account int64, ids []string) ([]string, error) {
+	var out []string
+	for _, id := range ids {
+		id = strings.ToLower(strings.TrimSpace(id))
+		if id == "" || slices.Contains(out, id) {
+			continue
+		}
+		if !uuidRe.MatchString(id) {
+			return nil, bad("workflow %q is not a workflow's UUID", id)
+		}
+		out = append(out, id)
+	}
+	if len(out) == 0 {
+		return nil, bad("a workflows scope needs at least one workflow's UUID")
+	}
+	if len(out) > MaxAgentTokenWorkflows {
+		return nil, bad("a workflows scope names at most %d workflows", MaxAgentTokenWorkflows)
+	}
+	rows, err := q.Query(ctx, `SELECT id::text, deleted_at IS NOT NULL FROM workflows WHERE account_id = $1 AND id = ANY($2::uuid[])`, account, out)
+	if err != nil {
+		return nil, err
+	}
+	deleted := map[string]bool{}
+	for rows.Next() {
+		var id string
+		var del bool
+		if err := rows.Scan(&id, &del); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		deleted[id] = del
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for _, id := range out {
+		del, ok := deleted[id]
+		switch {
+		case !ok:
+			return nil, bad("workflow %s not found", id)
+		case del:
+			return nil, bad("workflow %s is deleted: leave it out of the selection", id)
+		}
+	}
+	return out, nil
 }
 
 // RequestAgentToken records an agent's request for a token, from host (agentID, when known). It
@@ -235,10 +382,6 @@ func normalizeAgentTokenScope(ctx context.Context, q pgx.Tx, account int64, scop
 // only the secret's hash is kept.
 func (e *Engine) RequestAgentToken(ctx context.Context, account int64, host, agentID string, req AgentTokenRequest) (AgentToken, string, error) {
 	now := e.Now().UTC()
-	actions, err := normalizeAgentTokenActions(req.Actions)
-	if err != nil {
-		return AgentToken{}, "", err
-	}
 	ttl, err := normalizeAgentTokenTTL(req.TTL, now)
 	if err != nil {
 		return AgentToken{}, "", err
@@ -263,16 +406,18 @@ func (e *Engine) RequestAgentToken(ctx context.Context, account int64, host, age
 	}
 	var out AgentToken
 	err = pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
-		scope, value, err := normalizeAgentTokenScope(ctx, tx, account, req.Scope, req.ScopeValue)
+		shape, err := normalizeAgentTokenShape(ctx, tx, account, req.Scope, req.ScopeValue, req.Workflows, req.Actions, req.LaunchRepos)
 		if err != nil {
 			return err
 		}
 		out, err = scanAgentToken(tx.QueryRow(ctx, `INSERT INTO agent_approval_tokens
 			(account_id, requested_host, requested_agent_id, reason, requested_scope, requested_scope_value,
-			 requested_actions, requested_ttl_seconds, claim_hash, created_at, request_expires_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+			 requested_actions, requested_ttl_seconds, claim_hash, created_at, request_expires_at,
+			 requested_workflow_ids, requested_launch_repos)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::uuid[], $13)
 			RETURNING `+agentTokenColumns,
-			account, host, agentID, reason, scope, value, actions, ttl, hashSecret(secret), now, now.Add(AgentTokenRequestTTL)))
+			account, host, agentID, reason, shape.scope, shape.value, shape.actions, ttl, hashSecret(secret), now, now.Add(AgentTokenRequestTTL),
+			shape.workflows, shape.launchRepos))
 		return err
 	})
 	if err != nil {
@@ -306,22 +451,38 @@ func (e *Engine) ApproveAgentToken(ctx context.Context, account int64, id, by st
 		if err := pendingAgentToken(t, now); err != nil {
 			return err
 		}
-		scope, value := t.RequestedScope, t.RequestedScopeValue
-		if grant.Scope != "" {
-			scope = grant.Scope
-			value = ""
+		scope, value, workflows := t.RequestedScope, t.RequestedScopeValue, t.RequestedWorkflowIDs
+		if grant.Scope != "" && !strings.EqualFold(grant.Scope, t.RequestedScope) {
+			scope, value, workflows = grant.Scope, "", nil
 		}
 		if grant.ScopeValue != nil {
 			value = *grant.ScopeValue
 		}
-		if scope, value, err = normalizeAgentTokenScope(ctx, tx, account, scope, value); err != nil {
-			return err
+		if grant.Workflows != nil {
+			workflows = grant.Workflows
 		}
-		actions := t.RequestedActions
+		// launch and create are granted only when the approval names them: approving as asked
+		// keeps only the run decisions the agent asked for.
+		var actions []string
+		for _, a := range t.RequestedActions {
+			if slices.Contains(AgentTokenRunActions, a) {
+				actions = append(actions, a)
+			}
+		}
 		if len(grant.Actions) > 0 {
 			actions = grant.Actions
+		} else if len(actions) == 0 {
+			return bad("the agent asked only for %s: grant it by naming it in actions (launch and create are never granted implicitly)", strings.Join(t.RequestedActions, " and "))
 		}
-		if actions, err = normalizeAgentTokenActions(actions); err != nil {
+		repos := t.RequestedLaunchRepos
+		if grant.LaunchRepos != nil {
+			repos = *grant.LaunchRepos
+		}
+		if !slices.Contains(actions, AgentTokenLaunch) && grant.LaunchRepos == nil {
+			repos = nil // launch taken away: its repositories go with it
+		}
+		shape, err := normalizeAgentTokenShape(ctx, tx, account, scope, value, workflows, actions, repos)
+		if err != nil {
 			return err
 		}
 		ttl := t.RequestedTTLSeconds
@@ -330,7 +491,7 @@ func (e *Engine) ApproveAgentToken(ctx context.Context, account int64, id, by st
 				return err
 			}
 		}
-		out, err = approveAgentTokenTx(ctx, tx, account, t.ID, scope, value, actions, ttl, now, by, note, AgentTokenDecidedInBrowser)
+		out, err = approveAgentTokenTx(ctx, tx, account, t.ID, shape, ttl, now, by, note, AgentTokenDecidedInBrowser)
 		return err
 	})
 	return out, err
@@ -571,6 +732,8 @@ func agentTokenScopeMatches(t AgentToken, runID, workflowID, repo, repoURL strin
 		return true
 	case AgentTokenScopeWorkflow:
 		return strings.EqualFold(t.ScopeValue, workflowID)
+	case AgentTokenScopeWorkflows:
+		return slices.Contains(t.WorkflowIDs, strings.ToLower(workflowID))
 	case AgentTokenScopeRun:
 		return strings.EqualFold(t.ScopeValue, runID)
 	case AgentTokenScopeRepo:
@@ -590,6 +753,8 @@ func AgentTokenScopeLabel(scope, value string) string {
 		return "Repository " + value
 	case AgentTokenScopeWorkflow:
 		return "Workflow " + shortRef(value)
+	case AgentTokenScopeWorkflows:
+		return "Selected workflows"
 	case AgentTokenScopeRun:
 		return "Run " + shortRef(value)
 	}
@@ -624,7 +789,7 @@ func (e *Engine) ActWithAgentToken(ctx context.Context, t AgentToken, runID, act
 		if action == "reply" {
 			need = AgentTokenInput
 		}
-		if !slices.Contains(AgentTokenActions, need) {
+		if !slices.Contains(AgentTokenRunActions, need) {
 			return bad("unknown action %q: want approve, deny, reply or input", action)
 		}
 		if !cur.HasAction(need) {
@@ -687,29 +852,46 @@ func (e *Engine) ActWithAgentToken(ctx context.Context, t AgentToken, runID, act
 		if _, err := tx.Exec(ctx, `UPDATE agent_approval_tokens SET use_count = use_count + 1, last_used_at = $2 WHERE id = $1`, cur.ID, e.Now()); err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `INSERT INTO agent_approval_token_uses (token_id, account_id, run_id, action, agent_id, at, allowed)
-			VALUES ($1, $2, $3, $4, $5, $6, true)`, cur.ID, cur.Account, r.ID, action, agentID, e.Now())
+		_, err = tx.Exec(ctx, `INSERT INTO agent_approval_token_uses (token_id, account_id, run_id, workflow_id, action, agent_id, at, allowed)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, true)`, cur.ID, cur.Account, r.ID, r.WorkflowID, action, agentID, e.Now())
 		return err
 	})
 	if err != nil {
-		var runRef any
+		var runRef, wfRef any
 		if uuidRe.MatchString(runID) {
-			var exists bool
-			if qerr := e.p.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM workflow_runs WHERE id = $1 AND account_id = $2)`, runID, t.Account).Scan(&exists); qerr == nil && exists {
-				runRef = runID
+			var wf string
+			if qerr := e.p.QueryRow(ctx, `SELECT workflow_id::text FROM workflow_runs WHERE id = $1 AND account_id = $2`, runID, t.Account).Scan(&wf); qerr == nil {
+				runRef, wfRef = runID, wf
 			}
 		}
-		why := err.Error()
-		if errors.Is(err, ErrNotFound) {
-			why = "no such run in this account"
-		}
-		if len(why) > 500 {
-			why = why[:500]
-		}
-		if _, lerr := e.p.Exec(ctx, `INSERT INTO agent_approval_token_uses (token_id, account_id, run_id, action, agent_id, at, allowed, refusal)
-			VALUES ($1, $2, $3, $4, $5, $6, false, $7)`, t.ID, t.Account, runRef, action, agentID, e.Now(), why); lerr != nil {
-			return errors.Join(err, lerr)
-		}
+		return e.recordAgentTokenRefusal(ctx, t, action, agentID, runRef, wfRef, "", err, "no such run in this account")
+	}
+	return nil
+}
+
+// recordAgentTokenRefusal records that t was refused for action (on runRef and wfRef, when they
+// are the account's), and returns err. notFound says why for ErrNotFound.
+func (e *Engine) recordAgentTokenRefusal(ctx context.Context, t AgentToken, action, agentID string, runRef, wfRef any, idem string, err error, notFound string) error {
+	why := err.Error()
+	if errors.Is(err, ErrNotFound) {
+		why = notFound
+	}
+	if len(why) > 500 {
+		why = why[:500]
+	}
+	if _, lerr := e.p.Exec(ctx, `INSERT INTO agent_approval_token_uses (token_id, account_id, run_id, workflow_id, action, agent_id, at, allowed, refusal, idempotency_key)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, false, $8, $9)`, t.ID, t.Account, runRef, wfRef, action, agentID, e.Now(), why, idem); lerr != nil {
+		return errors.Join(err, lerr)
 	}
 	return err
+}
+
+// cleanAgentID is the PASEO_AGENT_ID a request names, or "" when it is not one line of at most
+// 200 characters.
+func cleanAgentID(agentID string) string {
+	agentID = strings.TrimSpace(agentID)
+	if len(agentID) > 200 || strings.ContainsAny(agentID, "\r\n\x00") {
+		return ""
+	}
+	return agentID
 }

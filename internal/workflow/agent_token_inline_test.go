@@ -46,8 +46,66 @@ func TestAgentTokenScopeWithin(t *testing.T) {
 		{"unknown granted scope", AgentTokenScopeAll, "", "projects", "", "", "", false},
 	}
 	for _, c := range cases {
-		if got := agentTokenScopeWithin(c.reqScope, c.reqValue, c.scope, c.value, c.runWorkflow, c.runRepo); got != c.want {
+		if got := agentTokenScopeWithin(c.reqScope, c.reqValue, nil, c.scope, c.value, nil, c.runWorkflow, c.runRepo); got != c.want {
 			t.Errorf("%s: within = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// TestAgentTokenSelectionScopeWithin: a selection of workflows is narrowed inline by keeping a
+// subset of it, one of its workflows, or a run of one; never by adding a workflow or widening.
+func TestAgentTokenSelectionScopeWithin(t *testing.T) {
+	t.Parallel()
+	a, b, c := "aaaaaaaa-0000-4000-8000-000000000001", "aaaaaaaa-0000-4000-8000-000000000002", "aaaaaaaa-0000-4000-8000-000000000003"
+	run := "bbbbbbbb-0000-4000-8000-000000000001"
+	asked := []string{a, b}
+	cases := []struct {
+		name         string
+		scope, value string
+		workflows    []string
+		runWorkflow  string
+		want         bool
+	}{
+		{"as asked", AgentTokenScopeWorkflows, "", []string{a, b}, "", true},
+		{"a subset", AgentTokenScopeWorkflows, "", []string{b}, "", true},
+		{"one more", AgentTokenScopeWorkflows, "", []string{a, b, c}, "", false},
+		{"another", AgentTokenScopeWorkflows, "", []string{c}, "", false},
+		{"empty", AgentTokenScopeWorkflows, "", nil, "", false},
+		{"one of them", AgentTokenScopeWorkflow, a, nil, "", true},
+		{"one outside", AgentTokenScopeWorkflow, c, nil, "", false},
+		{"a run of one", AgentTokenScopeRun, run, nil, b, true},
+		{"a run of another", AgentTokenScopeRun, run, nil, c, false},
+		{"every run", AgentTokenScopeAll, "", nil, "", false},
+		{"a repo", AgentTokenScopeRepo, "github.com/alpha/widget", nil, "", false},
+	}
+	for _, x := range cases {
+		if got := agentTokenScopeWithin(AgentTokenScopeWorkflows, "", asked, x.scope, x.value, x.workflows, x.runWorkflow, ""); got != x.want {
+			t.Errorf("%s: within = %v, want %v", x.name, got, x.want)
+		}
+	}
+	if !agentTokenScopeWithin(AgentTokenScopeAll, "", nil, AgentTokenScopeWorkflows, "", []string{c}, "", "") {
+		t.Error("every run narrowed to a selection should be within")
+	}
+	if !agentTokenScopeWithin(AgentTokenScopeWorkflow, a, nil, AgentTokenScopeWorkflows, "", []string{a}, "", "") ||
+		agentTokenScopeWithin(AgentTokenScopeWorkflow, a, nil, AgentTokenScopeWorkflows, "", []string{a, b}, "", "") {
+		t.Error("a workflow scope is within itself as a one-workflow selection, and nothing wider")
+	}
+}
+
+func TestAgentTokenLaunchReposWithin(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		asked, grant []string
+		want         bool
+	}{
+		{nil, nil, true},
+		{nil, []string{"github.com/example/widget"}, true},
+		{[]string{"github.com/example/widget"}, []string{"github.com/example/widget"}, true},
+		{[]string{"github.com/example/widget"}, nil, false},
+		{[]string{"github.com/example/widget"}, []string{"github.com/example/other"}, false},
+	} {
+		if got := agentTokenLaunchReposWithin(c.asked, c.grant); got != c.want {
+			t.Errorf("asked %v grant %v = %v, want %v", c.asked, c.grant, got, c.want)
 		}
 	}
 }
@@ -94,6 +152,10 @@ func TestAgentTokenVersion(t *testing.T) {
 		"actions": func(t *AgentToken) { t.RequestedActions = []string{AgentTokenApprove, AgentTokenDeny} },
 		"ttl":     func(t *AgentToken) { t.RequestedTTLSeconds = 7200 },
 		"expiry":  func(t *AgentToken) { t.RequestExpiresAt = t.RequestExpiresAt.Add(time.Second) },
+		"workflows": func(t *AgentToken) {
+			t.RequestedWorkflowIDs = []string{"66666666-7777-8888-9999-000000000000"}
+		},
+		"launch repos": func(t *AgentToken) { t.RequestedLaunchRepos = []string{"github.com/alpha/widget"} },
 	}
 	for name, change := range changes {
 		c := base
@@ -117,7 +179,7 @@ func TestUnfamiliarAgentTokenColumns(t *testing.T) {
 		t.Fatalf("known columns flagged: %v", got)
 	}
 	var empties map[string]any
-	if err := json.Unmarshal([]byte(`{"workflow_ids":[],"can_create":false,"note":"","n":0,"x":null,"o":{}}`), &empties); err != nil {
+	if err := json.Unmarshal([]byte(`{"budget_ids":[],"can_create":false,"note":"","n":0,"x":null,"o":{}}`), &empties); err != nil {
 		t.Fatal(err)
 	}
 	for k, v := range empties {
@@ -127,14 +189,14 @@ func TestUnfamiliarAgentTokenColumns(t *testing.T) {
 		t.Errorf("empty unknown columns flagged: %v", got)
 	}
 	var set map[string]any
-	if err := json.Unmarshal([]byte(`{"workflow_ids":["a"],"can_launch":true,"projects":{"a":1}}`), &set); err != nil {
+	if err := json.Unmarshal([]byte(`{"budget_ids":["a"],"can_launch":true,"projects":{"a":1}}`), &set); err != nil {
 		t.Fatal(err)
 	}
 	for k, v := range set {
 		row[k] = v
 	}
 	got := unfamiliarAgentTokenColumns(row)
-	if len(got) != 3 || got[0] != "can_launch" || got[1] != "projects" || got[2] != "workflow_ids" {
-		t.Errorf("unknown set columns = %v, want can_launch, projects, workflow_ids", got)
+	if len(got) != 3 || got[0] != "budget_ids" || got[1] != "can_launch" || got[2] != "projects" {
+		t.Errorf("unknown set columns = %v, want budget_ids, can_launch, projects", got)
 	}
 }

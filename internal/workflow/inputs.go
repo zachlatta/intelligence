@@ -26,6 +26,9 @@ type input struct {
 	At    time.Time
 	Kind  string // reply, message or input
 	Text  string // the message first sent for it, verbatim
+	// From is who sent it when not Zach himself (inputSender): an agent with his agent approval
+	// token, an MCP client, an agent with a host's key or an API key. Redelivery keeps saying so.
+	From string
 }
 
 // undeliveredInputs are run's inputs, oldest first, that no message carried: each carrier failed or
@@ -57,6 +60,7 @@ func undeliveredInputs(ctx context.Context, tx pgx.Tx, runID string, now time.Ti
 		if err := row.Scan(&in.Event, &in.At, &in.Kind, &cmdText, &rawText, &src.apiKeyName, &src.mcpTokenID, &src.host, &src.agentID, &src.standingInputID, &src.agentTokenID); err != nil {
 			return in, err
 		}
+		in.From = inputSender(src)
 		if cmdText != "" {
 			in.Text = cmdText
 		} else if in.Kind == "input" {
@@ -79,6 +83,28 @@ func inputSourceFrom(ctx context.Context) inputSource {
 	h := hostActorFrom(ctx)
 	return inputSource{apiKeyName: apiActorFrom(ctx).KeyName, mcpTokenID: mcpActorFrom(ctx).TokenID, host: h.Host, agentID: actorAgentID(ctx),
 		agentTokenID: agentTokenActorFrom(ctx).TokenID}
+}
+
+// inputSender names who sent an input from s when it was not Zach himself, or "" (Zach, or his
+// standing input).
+func inputSender(s inputSource) string {
+	switch {
+	case s.standingInputID != "":
+		return ""
+	case s.agentTokenID != "" && s.agentID != "":
+		return fmt.Sprintf("agent %s with Zach's agent approval token %s (on his behalf, not Zach directly)", s.agentID, shortRef(s.agentTokenID))
+	case s.agentTokenID != "":
+		return fmt.Sprintf("an agent with Zach's agent approval token %s (on his behalf, not Zach directly)", shortRef(s.agentTokenID))
+	case s.mcpTokenID != "":
+		return fmt.Sprintf("MCP token %s (an MCP client, not Zach directly)", shortRef(s.mcpTokenID))
+	case s.host != "" && s.agentID != "":
+		return fmt.Sprintf("agent %s on host %q (an agent with the host's key, not Zach directly)", s.agentID, s.host)
+	case s.host != "":
+		return fmt.Sprintf("an agent on host %q (an agent with the host's key, not Zach directly)", s.host)
+	case s.apiKeyName != "":
+		return fmt.Sprintf("API key %q (not Zach directly)", s.apiKeyName)
+	}
+	return ""
 }
 
 func formatInputHeading(s inputSource) string {
@@ -131,7 +157,8 @@ func (e *Engine) deliverQueuedInputs(ctx context.Context, tx pgx.Tx, r run, afte
 		return nil
 	}
 	rows, err := tx.Query(ctx, `SELECT e.id, e.at, e.kind, e.text, coalesce(k.name, ''), coalesce(e.mcp_token_id::text, ''),
-		coalesce(e.actor_host, ''), coalesce(e.actor_agent_id, ''), coalesce(e.standing_input_id::text, '')
+		coalesce(e.actor_host, ''), coalesce(e.actor_agent_id, ''), coalesce(e.standing_input_id::text, ''),
+		coalesce(e.agent_token_id::text, '')
 		FROM workflow_run_events e
 		LEFT JOIN workflow_api_keys k ON k.id=e.api_key_id
 		WHERE e.run_id=$1 AND e.kind='input'
@@ -146,7 +173,7 @@ func (e *Engine) deliverQueuedInputs(ctx context.Context, tx pgx.Tx, r run, afte
 	}
 	items, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (queuedItem, error) {
 		var q queuedItem
-		err := row.Scan(&q.in.Event, &q.in.At, &q.in.Kind, &q.in.Text, &q.src.apiKeyName, &q.src.mcpTokenID, &q.src.host, &q.src.agentID, &q.src.standingInputID)
+		err := row.Scan(&q.in.Event, &q.in.At, &q.in.Kind, &q.in.Text, &q.src.apiKeyName, &q.src.mcpTokenID, &q.src.host, &q.src.agentID, &q.src.standingInputID, &q.src.agentTokenID)
 		return q, err
 	})
 	if err != nil || len(items) == 0 {
@@ -211,12 +238,23 @@ func redelivery(ins []input) string {
 		return ""
 	}
 	var b strings.Builder
-	b.WriteString("Zach's input below may not have reached you: it was recorded while your host could not deliver it, and its message failed or timed out. Here it is verbatim, oldest first. Act on it before anything else, but check first: if you already did what it asks (a timed-out message may still have arrived), do not do it again.\n\n")
+	whose := "Zach's input below"
+	for _, in := range ins {
+		if in.From != "" {
+			whose = "The input below (each part says who sent it)"
+		}
+	}
+	b.WriteString(whose + " may not have reached you: it was recorded while your host could not deliver it, and its message failed or timed out. Here it is verbatim, oldest first. Act on it before anything else, but check first: if you already did what it asks (a timed-out message may still have arrived), do not do it again.\n\n")
 	for _, in := range ins {
 		at := in.At.UTC().Format(time.RFC3339)
-		if in.Kind == "reply" {
+		switch {
+		case in.Kind == "reply" && in.From == "":
 			fmt.Fprintf(&b, "--- Zach's reply to your note (your open ask), recorded %s. It answers that question. Do not ask it again. ---\n", at)
-		} else {
+		case in.Kind == "reply":
+			fmt.Fprintf(&b, "--- Reply to your note (your open ask) from %s, recorded %s. It answers that question. Do not ask it again. ---\n", in.From, at)
+		case in.From != "":
+			fmt.Fprintf(&b, "--- More input for this run from %s, recorded %s ---\n", in.From, at)
+		default:
 			fmt.Fprintf(&b, "--- More input for this run, recorded %s ---\n", at)
 		}
 		b.WriteString(strings.TrimSpace(in.Text))
@@ -242,3 +280,14 @@ func answeredAsk(ins []input) bool {
 }
 
 const answeredAskMessage = "Not asked: Zach already answered your question, and his reply may not have reached you. Act on it; the run is still running. Do not end your turn: carry on in this turn as his reply says.\n\n"
+
+// answeredAskMessageFor is answeredAskMessage for ins, naming who answered when it was not Zach
+// himself (an agent with his agent approval token, for one).
+func answeredAskMessageFor(ins []input) string {
+	for _, in := range ins {
+		if in.Kind == "reply" && in.From != "" {
+			return "Not asked: your question was already answered by " + in.From + ", and that reply may not have reached you. Act on it; the run is still running. Do not end your turn: carry on in this turn as that reply says.\n\n"
+		}
+	}
+	return answeredAskMessage
+}

@@ -15,6 +15,9 @@
 .tone-ok { color: var(--i-ok); } .tone-bad { color: var(--i-bad); } .tone-warn { color: var(--i-info); } .tone-muted { color: var(--i-muted); }
 .status { margin: 0; font-size: 12px; font-weight: 600; }
 .warn-box { margin: 0; font-size: 12px; color: var(--i-bad); border: 1px solid var(--i-bad); border-radius: var(--i-radius); padding: 6px 8px; }
+.reach { color: var(--i-muted); font-size: 11px; }
+.any-repo { color: var(--i-bad); font-size: 11px; font-weight: 600; }
+.narrow-row .wf-list { display: flex; flex-direction: column; gap: 2px; flex: 1 1 100%; }
 </style>
 <div id="embed" class="panel"
   data-kind="agent_token"
@@ -47,21 +50,27 @@
       <dt>Asked by</dt><dd>{{if .AgentID}}agent <span class="mono">{{.AgentID}}</span> on {{end}}host <span class="mono">{{.Host}}</span></dd>
       {{if .Reason}}<dt>Why</dt><dd class="substance-summary">{{.Reason}}</dd>{{end}}
       <dt>Scope</dt><dd>{{.Asked.ScopeLabel}}{{with .Asked.TargetName}}: <b>{{.}}</b>{{end}}{{with .Asked.TargetID}} <span class="mono">{{.}}</span>{{end}}</dd>
+      {{template "agent-token-workflows" .Asked}}
       <dt>May</dt><dd><ul class="acts">{{range .Asked.Actions}}<li><b>{{.Name}}</b>: {{.Text}}</li>{{end}}</ul></dd>
+      {{template "agent-token-launch-repos" .Asked}}
       <dt>For</dt><dd>{{.Asked.Lifetime}}</dd>
     </dl>
-    <p class="muted">A token never decides proposals, never answers a run waiting on secrets, and never starts, retries, cancels or moves a run.</p>
+    {{template "agent-token-open-launch" .Asked}}
+    <p class="muted">A token never decides proposals, never changes an existing workflow, never issues secrets or approves tokens, never answers a run waiting on secrets, and never retries, cancels or moves a run. It starts runs only with <b>launch</b> and adds workflows only with <b>create</b>, and only if you check them.</p>
   </section>
   {{with .Granted}}
   <section class="substance grant" aria-label="What was granted">
     <div class="substance-head"><span class="substance-op">Granted</span><span class="substance-meta">{{.Lifetime}}</span></div>
     <dl class="facts">
       <dt>Scope</dt><dd>{{.ScopeLabel}}{{with .TargetName}}: <b>{{.}}</b>{{end}}{{with .TargetID}} <span class="mono">{{.}}</span>{{end}}</dd>
+      {{template "agent-token-workflows" .}}
       <dt>May</dt><dd><ul class="acts">{{range .Actions}}<li><b>{{.Name}}</b>: {{.Text}}</li>{{end}}</ul></dd>
+      {{template "agent-token-launch-repos" .}}
       <dt>Until</dt><dd>{{$.ExpiresAt}}</dd>
       <dt>Claimed</dt><dd>{{if $.ClaimedAt}}{{$.ClaimedAt}}{{else}}not yet{{end}}</dd>
       {{if $.RevokedAt}}<dt>Revoked</dt><dd>{{$.RevokedAt}}{{with $.RevokeReason}}: {{.}}{{end}}</dd>{{end}}
     </dl>
+    {{template "agent-token-open-launch" .}}
   </section>
   {{end}}
   {{if .DecidedAt}}<p class="muted">Decided {{.DecidedAt}} by <span class="mono">{{.DecidedBy}}</span>{{with .DecidedVia}} {{.}}{{end}}{{with .Note}}: {{.}}{{end}}</p>{{end}}
@@ -72,12 +81,29 @@
     <input type="hidden" name="theme" value="{{.Theme}}">
     <input type="hidden" name="version" value="{{.Version}}">
     {{if not .Unfamiliar}}
+    <input type="hidden" name="actionsShown" value="1">
     <div class="narrow-row">
       <span class="muted">Allow</span>
-      {{range .Asked.Actions}}<label class="check"><input type="checkbox" name="actions" value="{{.Name}}" checked>{{.Name}}</label>{{end}}
+      {{range .Asked.Actions}}<label class="check"><input type="checkbox" name="actions" value="{{.Name}}"{{if .Default}} checked{{end}}>{{.Name}}</label>{{end}}
       <label class="muted" for="ttl">for</label>
       <select id="ttl" name="ttl"><option value="" selected>{{.Asked.Lifetime}}</option>{{range .TTLChoices}}<option value="{{.Value}}">{{.Label}} from approval</option>{{end}}</select>
     </div>
+    {{if or .Asked.Launch .Asked.Create}}<p class="muted">Launch and create stay off unless you check them: approving as asked never grants them.</p>{{end}}
+    {{if eq .Asked.Scope "workflows"}}
+    <input type="hidden" name="workflowsShown" value="1">
+    <div class="narrow-row">
+      <span class="muted">Workflows (uncheck to leave one out)</span>
+      <div class="wf-list">{{range .Asked.Workflows}}<label class="check"><input type="checkbox" name="workflows" value="{{.ID}}" checked>{{.Name}} <span class="mono reach">{{.ID}}</span></label>{{end}}</div>
+    </div>
+    {{end}}
+    {{if .Asked.Launch}}
+    <input type="hidden" name="launchReposShown" value="1">
+    <div class="narrow-row">
+      <label class="muted" for="launch-repos">Launch only in</label>
+      <input id="launch-repos" class="grow" type="text" name="launchRepos" value="{{range $i, $r := .Asked.LaunchRepos}}{{if $i}}, {{end}}{{$r}}{{end}}" placeholder="github.com/owner/name or /path/of/checkout, comma separated (empty: each workflow’s project)" aria-label="Launch only in">
+    </div>
+    <p class="muted">This restricts <b>launches only</b>{{with .Asked.RunActions}}: {{range $i, $a := .}}{{if $i}}, {{end}}{{$a}}{{end}} still cover the runs of the workflows above in any repository{{end}}. Set repositories where the agent named none, or keep or shorten its list; never more than it asked.</p>
+    {{end}}
     {{if .ScopeChoices}}
     <div class="narrow-row">
       <label class="muted" for="scope">Scope</label>
@@ -104,3 +130,6 @@
 <script src="/embed/embed.js"></script>
 </body>
 </html>
+{{define "agent-token-workflows"}}{{if .Workflows}}<dt>Workflows</dt><dd><ul class="acts">{{range .Workflows}}<li><b>{{.Name}}</b>{{if .Deleted}} (deleted){{end}} <span class="mono">{{.ID}}</span><br><span class="reach">{{.Project}}</span>{{if and $.Launch .AnyRepository (not $.LaunchRepos)}} <span class="any-repo">any repository</span>{{end}}</li>{{end}}</ul></dd>{{end}}{{end}}
+{{define "agent-token-launch-repos"}}{{if .Launch}}<dt>Launch in</dt><dd>{{if .LaunchRepos}}only <span class="mono">{{range $i, $r := .LaunchRepos}}{{if $i}}, {{end}}{{$r}}{{end}}</span> (this restricts launches only{{with .RunActions}}: {{range $i, $a := .}}{{if $i}}, {{end}}{{$a}}{{end}} cover those workflows’ runs in any repository{{end}}){{else}}each workflow’s project, as listed{{end}}</dd>{{end}}{{end}}
+{{define "agent-token-open-launch"}}{{with .OpenLaunch}}<p class="warn-box" data-open-launch>With no launch repositories set, the agent may launch {{range $i, $n := .}}{{if $i}}, {{end}}{{$n}}{{end}} in any repository the host reports, of its own choosing. Set “Launch only in” to restrict it.</p>{{end}}{{end}}

@@ -36,17 +36,37 @@
     const actions = Array.from(form.querySelectorAll('[name="actions"]:checked')).map((c) => c.value);
     const ttl = form.querySelector('[name="ttl"]')?.value ?? "";
     const note = form.querySelector('[name="note"]')?.value.trim() ?? "";
+    const repos = form.querySelector('[name="launchRepos"]')?.value ?? "";
     const grant = {
       scope,
-      scopeValue: scope === "all" ? "" : value,
-      actions
+      scopeValue: scope === "all" || scope === "workflows" ? "" : value,
+      actions,
+      launchRepos: actions.includes("launch") ? repos.split(/[,\n]/).map((r) => r.trim()).filter((r) => r !== "") : []
     };
+    if (scope === "workflows") {
+      grant.workflows = Array.from(form.querySelectorAll('[name="workflows"]:checked')).map((c) => c.value);
+    }
     if (ttl)
       grant.ttl = ttl;
     if (note)
       grant.note = note;
     return grant;
   }
+  function showSelection(form) {
+    const scope = form.querySelector('[name="scope"]')?.value;
+    const box = form.querySelector("[data-workflows-for]");
+    const value = form.querySelector('[name="scopeValue"]');
+    if (box)
+      box.hidden = scope !== "workflows";
+    if (value)
+      value.hidden = scope === "all" || scope === "workflows";
+  }
+  document.querySelectorAll("form[data-approve-form]").forEach(showSelection);
+  document.addEventListener("change", (event) => {
+    const target = event.target;
+    if (target instanceof HTMLSelectElement && target.name === "scope" && target.form)
+      showSelection(target.form);
+  });
   async function run(button, path, body, done) {
     if (button.disabled)
       return;
@@ -69,6 +89,10 @@
     const grant = grantOf(form);
     if (grant.actions.length === 0) {
       say("Choose at least one thing the agent may do.", true);
+      return;
+    }
+    if (grant.workflows && grant.workflows.length === 0) {
+      say("Select at least one workflow, or choose another scope.", true);
       return;
     }
     const button = form.querySelector("[data-approve-token]");

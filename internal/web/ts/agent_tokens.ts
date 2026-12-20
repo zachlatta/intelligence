@@ -36,29 +36,59 @@ async function api(path: string, body: unknown): Promise<void> {
   }
 }
 
-// grantOf reads what the approve form says: the scope, its value, the checked actions, the
-// lifetime (empty keeps what the agent asked for) and a note.
-function grantOf(form: HTMLFormElement): {
+interface Grant {
   scope: string;
   scopeValue: string;
+  workflows?: string[];
   actions: string[];
+  launchRepos: string[];
   ttl?: string;
   note?: string;
-} {
+}
+
+// grantOf reads what the approve form says: the scope, its value or its workflow selection, the
+// checked actions, the launch repositories, the lifetime (empty keeps what the agent asked for)
+// and a note.
+function grantOf(form: HTMLFormElement): Grant {
   const scope = form.querySelector<HTMLSelectElement>('[name="scope"]')?.value ?? "all";
   const value = form.querySelector<HTMLInputElement>('[name="scopeValue"]')?.value.trim() ?? "";
   const actions = Array.from(form.querySelectorAll<HTMLInputElement>('[name="actions"]:checked')).map((c) => c.value);
   const ttl = form.querySelector<HTMLSelectElement>('[name="ttl"]')?.value ?? "";
   const note = form.querySelector<HTMLInputElement>('[name="note"]')?.value.trim() ?? "";
-  const grant: { scope: string; scopeValue: string; actions: string[]; ttl?: string; note?: string } = {
+  const repos = form.querySelector<HTMLInputElement>('[name="launchRepos"]')?.value ?? "";
+  const grant: Grant = {
     scope,
-    scopeValue: scope === "all" ? "" : value,
+    scopeValue: scope === "all" || scope === "workflows" ? "" : value,
     actions,
+    launchRepos: actions.includes("launch")
+      ? repos
+          .split(/[,\n]/)
+          .map((r) => r.trim())
+          .filter((r) => r !== "")
+      : [],
   };
+  if (scope === "workflows") {
+    grant.workflows = Array.from(form.querySelectorAll<HTMLInputElement>('[name="workflows"]:checked')).map((c) => c.value);
+  }
   if (ttl) grant.ttl = ttl;
   if (note) grant.note = note;
   return grant;
 }
+
+// showSelection shows a form's workflow checklist only while its scope is Selected workflows.
+function showSelection(form: HTMLFormElement): void {
+  const scope = form.querySelector<HTMLSelectElement>('[name="scope"]')?.value;
+  const box = form.querySelector<HTMLElement>("[data-workflows-for]");
+  const value = form.querySelector<HTMLInputElement>('[name="scopeValue"]');
+  if (box) box.hidden = scope !== "workflows";
+  if (value) value.hidden = scope === "all" || scope === "workflows";
+}
+
+document.querySelectorAll<HTMLFormElement>("form[data-approve-form]").forEach(showSelection);
+document.addEventListener("change", (event) => {
+  const target = event.target;
+  if (target instanceof HTMLSelectElement && target.name === "scope" && target.form) showSelection(target.form);
+});
 
 async function run(button: HTMLButtonElement, path: string, body: unknown, done: string): Promise<void> {
   if (button.disabled) return;
@@ -81,6 +111,10 @@ document.addEventListener("submit", (event) => {
   const grant = grantOf(form);
   if (grant.actions.length === 0) {
     say("Choose at least one thing the agent may do.", true);
+    return;
+  }
+  if (grant.workflows && grant.workflows.length === 0) {
+    say("Select at least one workflow, or choose another scope.", true);
     return;
   }
   const button = form.querySelector<HTMLButtonElement>("[data-approve-token]");

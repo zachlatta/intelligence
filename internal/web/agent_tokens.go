@@ -6,6 +6,7 @@ import (
 	"errors"
 	"html/template"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -47,6 +48,8 @@ func (a *app) agentTokenRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/agent-token", a.agentTokenCaller(a.agentTokenWhoami))
 	mux.HandleFunc("POST /api/agent-token/revoke", a.agentTokenCaller(a.agentTokenRevokeSelf))
 	mux.HandleFunc("POST /api/agent-token/runs/{id}/{action}", a.agentTokenCaller(a.agentTokenRunAction))
+	mux.HandleFunc("POST /api/agent-token/workflows", a.agentTokenCaller(a.agentTokenCreateWorkflow))
+	mux.HandleFunc("POST /api/agent-token/workflows/{id}/runs", a.agentTokenCaller(a.agentTokenLaunch))
 }
 
 func ttlLabel(secs int) string {
@@ -92,6 +95,7 @@ func (a *app) requestAgentToken(acct accounts.Account, host string) http.Handler
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"id": t.ID, "approvalURL": approvalURL, "claimSecret": secret, "requestExpiresAt": t.RequestExpiresAt,
 			"scope": t.RequestedScope, "scopeValue": t.RequestedScopeValue, "actions": t.RequestedActions,
+			"workflows": t.RequestedWorkflowIDs, "launchRepos": t.RequestedLaunchRepos,
 			"ttlSeconds": t.RequestedTTLSeconds,
 			"message": "Asked Zach for agent approval token " + t.ID + ": he approves or denies it at " + approvalURL +
 				" (in an MCP Apps chat, show it to him inline with the Intelligence MCP tool show_agent_token, id " + t.ID +
@@ -128,9 +132,14 @@ func (a *app) claimAgentToken(acct accounts.Account, host string) http.HandlerFu
 			workflowResult(w, "", err)
 			return
 		}
+		wfs, err := a.wf.AgentTokenWorkflows(r.Context(), acct.ID, t.ID)
+		if err != nil {
+			workflowResult(w, "", err)
+			return
+		}
 		writeJSON(w, map[string]any{"id": t.ID, "token": token, "expiresAt": t.ExpiresAt, "scope": t.Scope,
-			"scopeValue": t.ScopeValue, "actions": t.Actions,
-			"message": "Claimed agent approval token " + t.ID + " (" + workflow.AgentTokenScopeLabel(t.Scope, t.ScopeValue) + "; " + strings.Join(t.Actions, ", ") + ")"})
+			"scopeValue": t.ScopeValue, "actions": t.Actions, "workflows": grantedWorkflows(wfs), "launchRepos": t.LaunchRepos,
+			"message": "Claimed agent approval token " + t.ID + " (" + agentTokenGrantSummary(t, wfs) + ")"})
 	}
 }
 
@@ -214,13 +223,145 @@ func (a *app) agentTokenCaller(h func(workflow.AgentToken) http.HandlerFunc) htt
 	}
 }
 
+// grantedWorkflows are the workflows of wfs the token was granted.
+func grantedWorkflows(wfs []workflow.AgentTokenWorkflow) []workflow.AgentTokenWorkflow {
+	out := []workflow.AgentTokenWorkflow{}
+	for _, w := range wfs {
+		if w.Granted {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
+// agentTokenGrantSummary says in one line what t allows: which runs it decides and how, which
+// workflows it may launch and where, and whether it may create workflows. wfs names its workflows.
+func agentTokenGrantSummary(t workflow.AgentToken, wfs []workflow.AgentTokenWorkflow) string {
+	var names, open []string
+	for _, w := range grantedWorkflows(wfs) {
+		n := w.Name
+		if w.Deleted {
+			n += " (deleted)"
+		}
+		names = append(names, n+" "+w.ID+" ["+w.Project+"]")
+		if w.AnyRepository {
+			open = append(open, w.Name)
+		}
+	}
+	var parts []string
+	var decide []string
+	for _, act := range t.Actions {
+		if slices.Contains(workflow.AgentTokenRunActions, act) {
+			decide = append(decide, act)
+		}
+	}
+	scope := workflow.AgentTokenScopeLabel(t.Scope, t.ScopeValue)
+	if len(names) > 0 {
+		scope = "workflows " + strings.Join(names, ", ")
+	}
+	if len(decide) > 0 {
+		parts = append(parts, strings.Join(decide, ", ")+" on runs of "+scope)
+	}
+	if t.HasAction(workflow.AgentTokenLaunch) {
+		where := "only in each workflow's project as listed"
+		if len(open) > 0 {
+			where = "in each workflow's project as listed; with no launch repositories set, the agent may name ANY repository the host reports for " + strings.Join(open, ", ")
+		}
+		if len(t.LaunchRepos) > 0 {
+			where = "only in " + strings.Join(t.LaunchRepos, ", ")
+			if len(decide) > 0 {
+				where += " (this restricts launches only: " + strings.Join(decide, ", ") + " cover those runs in any repository)"
+			}
+		}
+		parts = append(parts, "launch "+scope+" "+where)
+	}
+	if t.HasAction(workflow.AgentTokenCreate) {
+		parts = append(parts, "create new workflows (no runs, no automatic triggers; not launchable with this token)")
+	}
+	return strings.Join(parts, "; ")
+}
+
 // agentTokenWhoami: GET /api/agent-token: the token's grant (never the token).
 func (a *app) agentTokenWhoami(t workflow.AgentToken) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		wfs, err := a.wf.AgentTokenWorkflows(r.Context(), t.Account, t.ID)
+		if err != nil {
+			workflowResult(w, "", err)
+			return
+		}
 		writeJSON(w, map[string]any{"id": t.ID, "scope": t.Scope, "scopeValue": t.ScopeValue, "actions": t.Actions,
+			"workflows": grantedWorkflows(wfs), "launchRepos": t.LaunchRepos,
 			"expiresAt": t.ExpiresAt, "requestedHost": t.RequestedHost,
-			"message": "Agent approval token " + t.ID + ": " + workflow.AgentTokenScopeLabel(t.Scope, t.ScopeValue) + "; " + strings.Join(t.Actions, ", ") + "; expires " + derefTime(t.ExpiresAt).UTC().Format(time.RFC3339)})
+			"message": "Agent approval token " + t.ID + ": " + agentTokenGrantSummary(t, wfs) + "; expires " + derefTime(t.ExpiresAt).UTC().Format(time.RFC3339)})
 	}
+}
+
+// agentTokenLaunch: POST /api/agent-token/workflows/{id}/runs {"input", "repo"?} with the token
+// and an Idempotency-Key header: 201 {"runId", "workflowId", "replayed": false, "message"}, or 200
+// with the first run for a retry with the same key.
+func (a *app) agentTokenLaunch(t workflow.AgentToken) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req workflow.AgentTokenLaunchRequest
+		if !decodeWorkflowJSON(w, r, &req) {
+			return
+		}
+		out, err := a.wf.LaunchWithAgentToken(r.Context(), t, r.PathValue("id"), req, r.Header.Get("Idempotency-Key"), r.Header.Get(workflow.AgentHeader))
+		if !agentTokenAnswer(w, err, "no such workflow in this account") {
+			return
+		}
+		msg := "Launched run " + out.RunID + " of workflow " + out.WorkflowID + " with agent approval token " + short(t.ID) + ", on Zach's behalf."
+		code := http.StatusCreated
+		if out.Replayed {
+			msg = "This launch already started run " + out.RunID + " (same Idempotency-Key); no new run."
+			code = http.StatusOK
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(code)
+		_ = json.NewEncoder(w).Encode(map[string]any{"runId": out.RunID, "workflowId": out.WorkflowID, "replayed": out.Replayed,
+			"runURL": requestOrigin(a.cfg, r) + "/workflow-runs/" + out.RunID, "message": msg})
+	}
+}
+
+// agentTokenCreateWorkflow: POST /api/agent-token/workflows {"name", "description"?, "definition"}
+// with the token (and optionally an Idempotency-Key header): 201 {"workflowId", "message"}, or 200
+// with the first workflow for a retry with the same key.
+func (a *app) agentTokenCreateWorkflow(t workflow.AgentToken) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req workflow.AgentTokenCreateRequest
+		if !decodeWorkflowJSON(w, r, &req) {
+			return
+		}
+		out, err := a.wf.CreateWithAgentToken(r.Context(), t, req, r.Header.Get("Idempotency-Key"), r.Header.Get(workflow.AgentHeader))
+		if !agentTokenAnswer(w, err, "not found") {
+			return
+		}
+		msg := "Created workflow " + out.WorkflowID + " with agent approval token " + short(t.ID) + ". It starts nothing by itself; launching it needs a token that names it."
+		code := http.StatusCreated
+		if out.Replayed {
+			msg = "This creation already made workflow " + out.WorkflowID + " (same Idempotency-Key); nothing new."
+			code = http.StatusOK
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(code)
+		_ = json.NewEncoder(w).Encode(map[string]any{"workflowId": out.WorkflowID, "replayed": out.Replayed,
+			"workflowURL": requestOrigin(a.cfg, r) + "/workflows/" + out.WorkflowID, "message": msg})
+	}
+}
+
+// agentTokenAnswer writes err's answer (401 for a dead token, 404 with notFound) and reports
+// whether there was none.
+func agentTokenAnswer(w http.ResponseWriter, err error, notFound string) bool {
+	switch {
+	case err == nil:
+		return true
+	case errors.Is(err, workflow.ErrAgentTokenInvalid):
+		workflowMessage(w, http.StatusUnauthorized, err.Error())
+	case errors.Is(err, workflow.ErrNotFound):
+		workflowMessage(w, http.StatusNotFound, notFound)
+	default:
+		workflowResult(w, "", err)
+	}
+	return false
 }
 
 // agentTokenRevokeSelf: POST /api/agent-token/revoke {}: the agent ends the token it holds.
@@ -299,29 +440,101 @@ type agentTokenView struct {
 	ID, Status, EffectiveStatus, RequestedHost, RequestedAgentID, Reason string
 	RequestedScope, RequestedScopeValue, Scope, ScopeValue               string
 	RequestedActions, Actions                                            []string
+	RequestedLaunchRepos, LaunchRepos                                    []string
 	RequestedTTLSeconds, TTLSeconds, UseCount                            int
 	CreatedAt, RequestExpiresAt                                          time.Time
 	DecidedAt, ExpiresAt, ClaimedAt, RevokedAt, LastUsedAt               *time.Time
 	DecidedBy, DecisionNote, TokenPrefix, RevokedBy, RevokeReason        string
+	// Named are the workflows the token names (agent_approval_token_workflows), Choices what the
+	// approve form offers: the ones asked for first (checked), then the account's others.
+	Named   []workflow.AgentTokenWorkflow
+	Choices []agentTokenChoice
+}
+
+// Requested reports whether the agent asked for action.
+func (t agentTokenView) Requested(action string) bool {
+	return slices.Contains(t.RequestedActions, action)
+}
+
+// Granted reports whether the token carries action: launch and create show only when granted.
+func (t agentTokenView) Granted(action string) bool { return slices.Contains(t.Actions, action) }
+
+// RunActions are the granted actions that decide on runs.
+func (t agentTokenView) RunActions() []string {
+	var out []string
+	for _, a := range t.Actions {
+		if slices.Contains(workflow.AgentTokenRunActions, a) {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// GrantedWorkflows are what a live token covers and, with launch, may start (not what was asked).
+func (t agentTokenView) GrantedWorkflows() []workflow.AgentTokenWorkflow {
+	return grantedWorkflows(t.Named)
+}
+
+// AnyRequestedOpen reports whether a workflow the agent asked for would launch into any
+// repository the agent names (a matched project), so the form warns when no repository limits it.
+func (t agentTokenView) AnyRequestedOpen() bool {
+	for _, w := range t.RequestedWorkflows() {
+		if w.AnyRepository {
+			return true
+		}
+	}
+	return false
+}
+
+// OpenGranted names the granted workflows a launch could start in any repository the agent names.
+func (t agentTokenView) OpenGranted() []string {
+	var out []string
+	for _, w := range t.GrantedWorkflows() {
+		if w.AnyRepository {
+			out = append(out, w.Name)
+		}
+	}
+	return out
+}
+
+// AnyGrantedOpen decides whether the live token warns that its launches are unlimited in repository.
+func (t agentTokenView) AnyGrantedOpen() bool { return len(t.OpenGranted()) > 0 }
+
+// RequestedWorkflows are the named workflows the agent asked for.
+func (t agentTokenView) RequestedWorkflows() []workflow.AgentTokenWorkflow {
+	out := []workflow.AgentTokenWorkflow{}
+	for _, w := range t.Named {
+		if w.Requested {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
+// agentTokenChoice is one workflow the approve form offers to select.
+type agentTokenChoice struct {
+	ID, Name, Project                 string
+	Requested, Deleted, AnyRepository bool
 }
 
 type agentTokenUseView struct {
-	TokenID, RunID, Action, AgentID, Refusal string
-	At                                       time.Time
-	Allowed                                  bool
+	TokenID, RunID, WorkflowID, Action, AgentID, Refusal string
+	At                                                   time.Time
+	Allowed                                              bool
 }
 
 func agentTokensPage(cfg Config, v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
+		fail := func(err error) { http.Error(w, err.Error(), http.StatusInternalServerError) }
 		rows, err := v.pool.Query(ctx, `SELECT id::text, status, effective_status, requested_host, requested_agent_id, reason,
 				requested_scope, requested_scope_value, coalesce(scope, ''), coalesce(scope_value, ''),
 				requested_actions, coalesce(actions, '{}'), requested_ttl_seconds, coalesce(ttl_seconds, 0), use_count,
 				created_at, request_expires_at, decided_at, expires_at, claimed_at, revoked_at, last_used_at,
-				decided_by, decision_note, token_prefix, revoked_by, revoke_reason
+				decided_by, decision_note, token_prefix, revoked_by, revoke_reason, requested_launch_repos, launch_repos
 			FROM agent_approval_token_status ORDER BY created_at DESC, id DESC LIMIT 200`)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			fail(err)
 			return
 		}
 		all, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (agentTokenView, error) {
@@ -330,17 +543,72 @@ func agentTokensPage(cfg Config, v viewer) http.HandlerFunc {
 				&t.RequestedScope, &t.RequestedScopeValue, &t.Scope, &t.ScopeValue,
 				&t.RequestedActions, &t.Actions, &t.RequestedTTLSeconds, &t.TTLSeconds, &t.UseCount,
 				&t.CreatedAt, &t.RequestExpiresAt, &t.DecidedAt, &t.ExpiresAt, &t.ClaimedAt, &t.RevokedAt, &t.LastUsedAt,
-				&t.DecidedBy, &t.DecisionNote, &t.TokenPrefix, &t.RevokedBy, &t.RevokeReason)
+				&t.DecidedBy, &t.DecisionNote, &t.TokenPrefix, &t.RevokedBy, &t.RevokeReason, &t.RequestedLaunchRepos, &t.LaunchRepos)
 			return t, err
 		})
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			fail(err)
+			return
+		}
+		nrows, err := v.pool.Query(ctx, `SELECT token_id::text, `+workflow.AgentTokenWorkflowColumns+`
+			FROM agent_approval_token_workflows
+			WHERE token_id IN (SELECT id FROM agent_approval_token_status ORDER BY created_at DESC, id DESC LIMIT 200)
+			ORDER BY lower(workflow_name), workflow_id`)
+		if err != nil {
+			fail(err)
+			return
+		}
+		named := map[string][]workflow.AgentTokenWorkflow{}
+		if _, err := pgx.CollectRows(nrows, func(row pgx.CollectableRow) (struct{}, error) {
+			var tok string
+			n, err := workflow.ScanAgentTokenWorkflow(row, &tok)
+			named[tok] = append(named[tok], n)
+			return struct{}{}, err
+		}); err != nil {
+			fail(err)
+			return
+		}
+		wfRows, err := v.pool.Query(ctx, `SELECT w.id::text, w.name, coalesce(v.definition -> 'project', '{}'::jsonb),
+				coalesce(v.definition ->> 'host', ''), coalesce(v.definition ->> 'runtime', '')
+			FROM workflows w LEFT JOIN workflow_versions v ON v.workflow_id = w.id AND v.version = w.version
+			WHERE w.deleted_at IS NULL ORDER BY lower(w.name), w.id`)
+		if err != nil {
+			fail(err)
+			return
+		}
+		type wfOption struct {
+			ID, Name, Project string
+			AnyRepository     bool
+		}
+		workflows, err := pgx.CollectRows(wfRows, func(row pgx.CollectableRow) (wfOption, error) {
+			var o wfOption
+			var project []byte
+			var host, runtime string
+			err := row.Scan(&o.ID, &o.Name, &project, &host, &runtime)
+			o.Project, o.AnyRepository = workflow.ProjectReach(project, host, runtime)
+			return o, err
+		})
+		if err != nil {
+			fail(err)
 			return
 		}
 		var pending, live, past []agentTokenView
 		for _, t := range all {
+			t.Named = named[t.ID]
 			switch t.EffectiveStatus {
 			case "pending":
+				seen := map[string]bool{}
+				for _, n := range t.Named {
+					if n.Requested {
+						t.Choices = append(t.Choices, agentTokenChoice{ID: n.ID, Name: n.Name, Project: n.Project, Requested: true, Deleted: n.Deleted, AnyRepository: n.AnyRepository})
+						seen[n.ID] = true
+					}
+				}
+				for _, o := range workflows {
+					if !seen[o.ID] {
+						t.Choices = append(t.Choices, agentTokenChoice{ID: o.ID, Name: o.Name, Project: o.Project, AnyRepository: o.AnyRepository})
+					}
+				}
 				pending = append(pending, t)
 			case "approved", "active":
 				live = append(live, t)
@@ -351,34 +619,19 @@ func agentTokensPage(cfg Config, v viewer) http.HandlerFunc {
 		if len(past) > 30 {
 			past = past[:30]
 		}
-		urows, err := v.pool.Query(ctx, `SELECT token_id::text, coalesce(run_id::text, ''), action, agent_id, refusal, at, allowed
+		urows, err := v.pool.Query(ctx, `SELECT token_id::text, coalesce(run_id::text, ''), coalesce(workflow_id::text, ''), action, agent_id, refusal, at, allowed
 			FROM agent_approval_token_uses ORDER BY at DESC, id DESC LIMIT 50`)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			fail(err)
 			return
 		}
 		uses, err := pgx.CollectRows(urows, func(row pgx.CollectableRow) (agentTokenUseView, error) {
 			var u agentTokenUseView
-			err := row.Scan(&u.TokenID, &u.RunID, &u.Action, &u.AgentID, &u.Refusal, &u.At, &u.Allowed)
+			err := row.Scan(&u.TokenID, &u.RunID, &u.WorkflowID, &u.Action, &u.AgentID, &u.Refusal, &u.At, &u.Allowed)
 			return u, err
 		})
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		wfRows, err := v.pool.Query(ctx, `SELECT id::text, name FROM workflows WHERE deleted_at IS NULL ORDER BY lower(name)`)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		type wfOption struct{ ID, Name string }
-		workflows, err := pgx.CollectRows(wfRows, func(row pgx.CollectableRow) (wfOption, error) {
-			var o wfOption
-			err := row.Scan(&o.ID, &o.Name)
-			return o, err
-		})
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			fail(err)
 			return
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -387,7 +640,7 @@ func agentTokensPage(cfg Config, v viewer) http.HandlerFunc {
 			"Version": cfg.Version, "Now": cfg.Now(), "Pending": pending, "Live": live, "Past": past, "Uses": uses,
 			"Workflows": workflows, "AllActions": workflow.AgentTokenActions,
 		}); err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			fail(err)
 		}
 	}
 }

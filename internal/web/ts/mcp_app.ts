@@ -323,14 +323,19 @@ LEFT JOIN workflows w ON w.id = s.workflow_id
 WHERE s.id = '$ID' LIMIT 1`;
 
 // An agent token request, as a whole row of agent_approval_token_status (so a column added later is
-// seen, not silently dropped), with the names of the workflow or run its scopes name.
+// seen, not silently dropped), with the names of the workflow or run its scopes name and every
+// workflow it names (agent_approval_token_workflows: asked for, granted, and each one's project).
 const AGENT_TOKEN_SQL = `SELECT /* mcp-app:agent-token */ to_jsonb(t) AS request,
        (SELECT w.name FROM workflows w WHERE t.requested_scope = 'workflow' AND w.id::text = t.requested_scope_value) AS requested_workflow_name,
        (SELECT coalesce(nullif(r.task_summary, ''), r.title) FROM workflow_runs r
          WHERE t.requested_scope = 'run' AND r.id::text = t.requested_scope_value) AS requested_run_title,
        (SELECT w.name FROM workflows w WHERE t.scope = 'workflow' AND w.id::text = t.scope_value) AS workflow_name,
        (SELECT coalesce(nullif(r.task_summary, ''), r.title) FROM workflow_runs r
-         WHERE t.scope = 'run' AND r.id::text = t.scope_value) AS run_title
+         WHERE t.scope = 'run' AND r.id::text = t.scope_value) AS run_title,
+       (SELECT coalesce(jsonb_agg(jsonb_build_object('id', w.workflow_id, 'name', w.workflow_name, 'deleted', w.workflow_deleted,
+               'requested', w.requested, 'granted', w.granted, 'project', w.project, 'host', w.workflow_host,
+               'runtime', w.workflow_runtime) ORDER BY lower(w.workflow_name), w.workflow_id), '[]'::jsonb)
+         FROM agent_approval_token_workflows w WHERE w.token_id = t.id) AS workflows
 FROM agent_approval_token_status t
 WHERE t.id = '$ID' LIMIT 1`;
 
@@ -341,16 +346,20 @@ WHERE t.id = '$ID' LIMIT 1`;
 const AGENT_TOKEN_FIELDS = new Set([
   "account_id", "actions", "active", "claimed_at", "created_at", "decided_at", "decided_by", "decided_via",
   "decision_note", "effective_status", "expires_at", "id", "last_used_at", "reason", "request_expires_at",
-  "requested_actions", "requested_agent_id", "requested_host", "requested_scope", "requested_scope_value",
-  "requested_ttl_seconds", "revoke_reason", "revoked_at", "revoked_by", "scope", "scope_value", "status",
-  "token_prefix", "ttl_seconds", "use_count",
+  "launch_repos", "requested_actions", "requested_agent_id", "requested_host", "requested_launch_repos",
+  "requested_scope", "requested_scope_value", "requested_ttl_seconds", "requested_workflow_ids", "revoke_reason",
+  "revoked_at", "revoked_by", "scope", "scope_value", "status", "token_prefix", "ttl_seconds", "use_count",
+  "workflow_ids",
 ]);
-const AGENT_TOKEN_SCOPES = new Set(["all", "repo", "workflow", "run"]);
+const AGENT_TOKEN_SCOPES = new Set(["all", "repo", "workflow", "workflows", "run"]);
 const AGENT_TOKEN_ACTIONS: Record<string, string> = {
   approve: "Approve a waiting run’s sign-off step",
   deny: "Deny what a waiting run asked (an ask or a sign-off)",
   input: "Reply to a run’s ask, or send a live run more input",
+  launch: "Launch a run of a selected workflow (Factory Task included) with its input, in its project",
+  create: "Create a new workflow (never starts a run, turns on a trigger or changes a default)",
 };
+const AGENT_TOKEN_RUN_ACTIONS = ["approve", "deny", "input"];
 const AGENT_TOKEN_ENDED = new Set(["denied", "request_expired", "expired", "revoked"]);
 
 function emptyValue(v: Json | undefined): boolean {
@@ -388,7 +397,86 @@ function agentTokenRow(row: Row): [Row, string[]] {
   }
   const out: Row = { ...req };
   for (const k of ["requested_workflow_name", "requested_run_title", "workflow_name", "run_title"]) out[k] = row[k] ?? null;
+  let wfs: Json | undefined = row.workflows;
+  if (typeof wfs === "string") {
+    try {
+      wfs = JSON.parse(wfs) as Json;
+    } catch {
+      wfs = null;
+    }
+  }
+  out.workflows = Array.isArray(wfs) ? wfs : [];
   return [out, unknown.sort()];
+}
+
+// projectReach says which repositories a run of a workflow could work in, as the server's
+// workflow.ProjectReach does, and whether that is any repository the launching agent names.
+function projectReach(w: Row): [string, boolean] {
+  let p: Json | undefined = w.project;
+  if (typeof p === "string") {
+    try {
+      p = JSON.parse(p) as Json;
+    } catch {
+      p = null;
+    }
+  }
+  if (!isObj(p)) return ["unknown project", false];
+  switch (str(p.mode)) {
+    case "fixed": return ["fixed: " + str(p.directory), false];
+    case "map": {
+      const dirs: string[] = [];
+      for (const r of Array.isArray(p.routes) ? p.routes : []) {
+        if (!isObj(r)) continue;
+        const d = str(r.directory) + (str(r.slug) ? " (" + str(r.slug) + ")" : "");
+        if (!dirs.includes(d)) dirs.push(d);
+      }
+      return ["routes: " + dirs.join(", "), false];
+    }
+    case "match":
+      if (str(w.runtime) === "container" || !str(w.host)) return ["match: any repository the agent names (or the one its finder picks)", true];
+      return ["match: any repository host " + str(w.host) + " reports that the agent names (or the one its finder picks)", true];
+  }
+  return ["project mode " + str(p.mode), false];
+}
+
+// agentTokenWorkflows lists the workflows a request names that were asked for (granted false) or
+// granted (true): each one's name, id and project reach. open names those a launch could take to
+// any repository the agent names (none when launch repositories restrict it).
+function agentTokenWorkflows(d: Row, granted: boolean, launch: boolean, repos: string[]): { text: string; open: string[] } {
+  const lines: string[] = [];
+  const open: string[] = [];
+  for (const w of Array.isArray(d.workflows) ? d.workflows : []) {
+    if (!isObj(w) || w[granted ? "granted" : "requested"] !== true) continue;
+    const [reach, any] = projectReach(w);
+    const name = str(w.name) || "(no name)";
+    lines.push(name + (w.deleted === true ? " (deleted)" : "") + " (" + str(w.id) + ")\n  " + reach + (launch && any && !repos.length ? " · any repository" : ""));
+    if (launch && any && !repos.length) open.push(name);
+  }
+  return { text: lines.join("\n"), open };
+}
+
+// agentTokenLaunchText says where launches may start: launchRepos only (restricting launches,
+// never the run actions), or each workflow's own project.
+function agentTokenLaunchText(actions: string[], repos: string[]): string {
+  if (!actions.includes("launch")) return "";
+  if (!repos.length) return "Each workflow’s project, as listed";
+  const run = actions.filter((a) => AGENT_TOKEN_RUN_ACTIONS.includes(a));
+  return "Only " + repos.join(", ") + " (this restricts launches only" + (run.length ? ": " + run.join(", ") + " cover those workflows’ runs in any repository" : "") + ")";
+}
+
+// agentTokenGrantFields shows a grant's workflows (for a selection, or with launch) and where
+// launches may start, with a warning for workflows a launch could take to any repository.
+function agentTokenGrantFields(parent: HTMLElement, d: Row, scope: string, actions: string[], repos: string[], granted: boolean): void {
+  const launch = actions.includes("launch");
+  if (scope !== "workflows" && !launch) return;
+  const { text, open } = agentTokenWorkflows(d, granted, launch, repos);
+  block(parent, granted ? "Granted workflows" : "Workflows", text, "prose");
+  field(parent, "Launch in", agentTokenLaunchText(actions, repos));
+  if (open.length) {
+    const warn = el("p", "error", "With no launch repositories set, the agent may launch " + open.join(", ") + " in any repository the host reports, of its own choosing.");
+    warn.dataset.openLaunch = "";
+    parent.append(warn);
+  }
 }
 
 function ttlText(secs: number): string {
@@ -406,6 +494,7 @@ function agentTokenScopeText(scope: string, value: string, name: string): string
     case "all": return "Every run in this account";
     case "repo": return "One repository: " + value;
     case "workflow": return "One workflow: " + (name ? name + " (" + value + ")" : value);
+    case "workflows": return "Selected workflows (listed below)";
     case "run": return "One run: " + (name ? name + " (" + value + ")" : value);
   }
   return scope + (value ? ": " + value : "");
@@ -927,6 +1016,10 @@ function render(): void {
   } else if (t?.kind === "agent_token") {
     block(card, "Why", str(d.reason), "prose");
     block(card, "What it may do", agentTokenActionsText(strings(d.requested_actions)), "prose");
+    agentTokenGrantFields(card, d, str(d.requested_scope), strings(d.requested_actions), strings(d.requested_launch_repos), false);
+    if (strings(d.requested_actions).some((a) => a === "launch" || a === "create")) {
+      field(card, "Launch, create", "Off unless the owner checks them: approving as asked never grants them");
+    }
     if (str(d.status) === "approved") {
       const granted = el("section", "prefill");
       const gh = el("div", "prefill-head");
@@ -934,6 +1027,7 @@ function render(): void {
       granted.append(gh);
       field(granted, "Scope", agentTokenScopeText(str(d.scope), str(d.scope_value), str(d.workflow_name) || str(d.run_title)));
       field(granted, "May", strings(d.actions).join(", "));
+      agentTokenGrantFields(granted, d, str(d.scope), strings(d.actions), strings(d.launch_repos), true);
       field(granted, "For", ttlText(Number(d.ttl_seconds)));
       field(granted, "Until", when(d.expires_at));
       field(granted, "Claimed", str(d.claimed_at) ? when(d.claimed_at) : "not yet");

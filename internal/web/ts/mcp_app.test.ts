@@ -552,9 +552,9 @@ describe("mcp review app", () => {
 
   test("an agent token request with anything the card does not know frames no decision (fail closed)", async () => {
     for (const over of [
-      { requested_workflow_ids: [WORKFLOW, PROPOSAL] },
+      { requested_budget_ids: [WORKFLOW, PROPOSAL] },
       { requested_can_launch: true },
-      { requested_actions: ["approve", "launch"] },
+      { requested_actions: ["approve", "merge"] },
       { requested_scope: "projects" },
     ]) {
       const h = start(() => sqlResult({ request: JSON.stringify(agentTokenRequest(over)), requested_workflow_name: "Docs task" }), ORIGIN);
@@ -571,11 +571,49 @@ describe("mcp review app", () => {
       host = undefined;
     }
     // An unknown column left empty shows nothing more and blocks nothing.
-    const h = start(() => sqlResult({ request: agentTokenRequest({ requested_workflow_ids: [], requested_can_launch: false }) }), ORIGIN);
+    const h = start(() => sqlResult({ request: agentTokenRequest({ requested_budget_ids: [], requested_can_launch: false }) }), ORIGIN);
     await settle();
     h.deliver(agentTokenResult(`${ORIGIN}/embed/agent-tokens/${AGENT_TOKEN}?token=v1.1.1000.2000.sig`));
     await settle();
     expect(document.querySelector("iframe.embed-frame")).not.toBeNull();
+  });
+
+  test("a request over a selection of workflows shows each one's name, id and project reach, launch and create off by default, and the effective grant", async () => {
+    const OTHER = "77777777-8888-4999-8aaa-bbbbbbbbbbbb";
+    const workflows: Record<string, unknown>[] = [
+      { id: WORKFLOW, name: "Docs task", deleted: false, requested: true, granted: false, project: { mode: "fixed", directory: "/w/docs" }, host: "build-box", runtime: "" },
+      { id: OTHER, name: "Factory Task", deleted: false, requested: true, granted: false, project: { mode: "match" }, host: "build-box", runtime: "" },
+    ];
+    let request = agentTokenRequest({ requested_scope: "workflows", requested_scope_value: "", requested_workflow_ids: [WORKFLOW, OTHER],
+      requested_actions: ["approve", "launch", "create"], requested_launch_repos: [] });
+    const h = start(() => sqlResult({ request, workflows: JSON.stringify(workflows) }), ORIGIN);
+    await settle();
+    h.deliver(agentTokenResult(`${ORIGIN}/embed/agent-tokens/${AGENT_TOKEN}?token=v1.1.1000.2000.sig`));
+    await settle();
+    expect(h.queries[0]).toContain("agent_approval_token_workflows");
+    for (const want of ["Selected workflows", `Docs task (${WORKFLOW})`, "fixed: /w/docs", `Factory Task (${OTHER})`,
+      "match: any repository host build-box reports", "Launch a run of a selected workflow", "Create a new workflow",
+      "Off unless the owner checks them", "Each workflow’s project, as listed", "the agent may launch Factory Task in any repository"]) {
+      expect(text()).toContain(want);
+    }
+    expect(document.querySelector("[data-open-launch]")).not.toBeNull();
+    expect(text()).not.toContain("permissions this card cannot show");
+    expect(document.querySelector("iframe.embed-frame")).not.toBeNull();
+
+    // Approved in the panel for one of the two, with launch kept to one repository.
+    workflows[1] = { ...workflows[1]!, granted: true };
+    request = { ...request, status: "approved", effective_status: "approved", scope: "workflows", scope_value: "", workflow_ids: [OTHER],
+      actions: ["approve", "launch"], launch_repos: ["github.com/example/docs"], ttl_seconds: 3600, decided_at: "2026-12-20T10:05:00Z",
+      decided_by: "account:someone", decided_via: "mcp_card", expires_at: "2026-12-20T11:05:00Z" };
+    click("refresh");
+    await settle();
+    const granted = text().slice(text().indexOf("Granted"));
+    for (const want of ["Granted workflows", `Factory Task (${OTHER})`, "approve, launch",
+      "Only github.com/example/docs (this restricts launches only: approve cover those workflows’ runs in any repository)"]) {
+      expect(granted).toContain(want);
+    }
+    expect(granted).not.toContain(`Docs task (${WORKFLOW})`);
+    expect(granted).not.toContain("any repository the host reports");
   });
 
   test("an agent token embedURL must name that request's panel, and without one the card falls back to Intelligence", async () => {

@@ -76,10 +76,11 @@ One binary, with these commands:
   their own logins (Direct clients through the gateway, below). It needs no host key.
 - `intelligence secret`: what agents on a workflow run's host run to fetch a secret Zach
   stored for the run (Temporary secrets, below). It reaches the server with the host's key.
-- `intelligence agent-token request|claim|status|approve|deny|reply|input|revoke`: an agent asks
-  Zach for a temporary agent approval token (with the host's key), claims it once he approves, and
-  approves sign-offs, denies asks, or answers runs with it on his behalf, within the scope, actions
-  and time he allows (Agent approval tokens, below).
+- `intelligence agent-token request|claim|status|approve|deny|reply|input|launch|create|revoke`: an
+  agent asks Zach for a temporary agent approval token (with the host's key), claims it once he
+  approves, and approves sign-offs, denies asks, or answers runs with it on his behalf, and, only
+  when he grants it, launches runs of the workflows he selected or creates new workflows, within
+  the scope, actions and time he allows (Agent approval tokens, below).
 - `intelligence broker enroll|wipe`: enrolls a dedicated subscription login with the server's
   subscription broker, for devboxes to lease, and wipes a devbox's leased credentials at teardown
   (Subscription broker, below). It reaches the server with the host's key.
@@ -1787,8 +1788,10 @@ inline in the chat:
   pending and it knows every column, scope and action in it; anything else (a permission added
   later) and it says what it cannot show and sends the owner to Intelligence. The panel decides
   only by native form post, `POST /embed/form/agent-tokens/{id}/approve|deny` (fields `token`,
-  `version`, `password`, optional `scope`, `scopeValue`, `actions`, `ttl`, `note`, `theme`), with
-  the origin, content-type and `Authorization` rules of a proposal's form; there is no JSON route,
+  `version`, `password`, optional `scope`, `scopeValue`, `actions`, `workflows`, `launchRepos`,
+  `ttl`, `note`, `theme`, and `actionsShown`, `workflowsShown` and `launchReposShown`, which say
+  the panel showed that choice so an empty one is the owner's: no action checked is refused, never
+  read as "as asked"), with the origin, content-type and `Authorization` rules of a proposal's form; there is no JSON route,
   so no script ever handles the password, and the card around the frame cannot read it. The server
   checks the account password (argon2id), then that `version` is the request as shown (a request
   decided elsewhere, expired or repeated is refused as changed), that the grant only keeps or
@@ -3112,14 +3115,56 @@ orchestrator something, a run's agent uses `status` or `ask`.
 
 An agent can ask Zach for a temporary token that lets it approve, deny or give input to workflow
 runs on its own, so a run need not wait on him for decisions he is happy to hand over: only for
-one repository, one workflow, one run or every run, only for the actions he allows, and only for
-as long as he allows (`internal/workflow/agent_tokens.go`).
+one repository, one workflow, a selection of workflows, one run or every run, only for the actions
+he allows, and only for as long as he allows (`internal/workflow/agent_tokens.go`). Two more
+actions, each granted only when Zach checks it himself (the form leaves them unchecked even when the
+agent asked, and approving as asked never grants them), let a token start runs
+of the workflows he selected (`launch`) or make new workflows (`create`)
+(`internal/workflow/agent_token_grants.go`).
 
-**What a token covers.** Only these decisions on workflow runs: approving a sign-off step,
-denying what a waiting run asked, replying to an ask, and sending a live run more input. It never
-approves, rejects or edits proposals (workflow changes, run proposals, schedules, devboxes), never
-answers a run waiting on secrets, and never starts, retries, cancels or moves a run: those stay
-with Zach in Intelligence.
+**What a token covers.** These decisions on workflow runs: approving a sign-off step, denying what
+a waiting run asked, replying to an ask, and sending a live run more input; with `launch`, starting
+runs of its selected workflows; with `create`, making new workflow definitions. It never approves,
+rejects or edits proposals (workflow changes, run proposals, schedules, devboxes), never changes or
+deletes an existing workflow, never issues secrets or approves tokens, never answers a run waiting
+on secrets, and never retries, cancels or moves a run: those stay with Zach in Intelligence.
+
+**A selection of workflows.** A `workflows` scope names one to 50 of the account's workflows (by
+UUID; none deleted, none another account's: each is refused, 400, naming it, when asked for and
+when approved). It covers every run of those workflows: runs already in progress, including one
+that was waiting on Zach before the token was asked for, and runs started later while the token
+lives. Zach sees the exact list, with names and ids, as checkboxes, and grants all of it, a subset
+or other workflows of his in one decision. A `workflow` scope stays one workflow.
+
+**Launch.** `launch` needs explicit targets: a `workflow` or `workflows` scope (asked for with
+every run, a repository or a run, it is refused, 400). The token starts runs of exactly those
+workflows, never of a workflow it does not name (403), not even one it created. Launch
+repositories (`launchRepos`, each one repository as a repo scope names it) restrict where its runs
+may work: a run whose repository (its explicit `repo`, or the one a fixed project names) is not
+among them, or that names none, is refused (403) before anything starts. Without them, a run works
+in its workflow's project, which the review form, the live tokens and `status` show for each
+workflow: `fixed: <directory>`, `routes: <directories>`, or for a matched project (such as a
+Factory Task) `match: any repository host <host> reports`, since the agent may name any of them;
+the page warns when nothing limits a matched one. Launch repositories restrict launches only: approve, deny and input
+on the same token still cover every run of its workflows, whatever repository it works in (the page
+and `status` say so); to bind those to one repository, grant a repo scope instead. A launch goes through the run start the Workflows page uses (the
+workflow's validation, host and repository checks, capacity queue, and every sign-off step, which
+the token approves only if it also carries approve), with the agent's input and, for a matched
+project such as a Factory Task, its repository. It needs an `Idempotency-Key`: a retry with the
+same key and request answers the first run (200, `replayed`), the same key for something else is
+refused (409), so a lost answer never starts a second run. The run records the token in
+`workflow_runs.agent_token_id`, and its page says which agent launched it with which token.
+
+**Create.** `create` makes one new workflow from `{"name", "description", "definition"}` through
+the normal validation and host checks, and does nothing more: no run starts, an email, voice-memo
+or API trigger is refused (403; propose it instead), it is never the default, and it joins no
+token's selection. `workflows.created_by_agent_token_id` records the token. Creating and launching
+are independent grants: a token with both still launches only the workflows Zach selected, so
+launching a workflow an agent created always takes a grant that names it.
+
+**Upgrades never widen.** Tokens and requests from before `launch` and `create` keep exactly the
+scope and actions they had; approving a request as asked grants only the run decisions it asked
+for (a request for only launch or create is refused, 400, until Zach names them in `actions`).
 
 **One repository means one.** A repo scope names exactly one repository, kept in one of two
 canonical forms: the absolute path of a checkout (`/srv/app`), or `host/owner/name` in lower case
@@ -3133,10 +3178,13 @@ forge or a file mirror). The repository it asked for (`requested_repo`)
 never stands in, a checkout path never covers a run with a repository URL, and a run that has not
 selected its repository yet is covered by no repo scope.
 
-1. **Ask.** On an enrolled host, `intelligence agent-token request --scope all|repo|workflow|run
-   [--repo <path>|.|origin|<host/owner/name>] [--workflow <id>] [--run <id>] --actions approve,deny,input [--ttl 1h]
-   [--reason <text>|@<file>|-] [--wait 30m]` (`POST /api/agent-tokens` with the host's key). The
-   scope is inferred from `--repo`, `--workflow` or `--run` when `--scope` is left out. `--repo .`
+1. **Ask.** On an enrolled host, `intelligence agent-token request --scope all|repo|workflow|workflows|run
+   [--repo <path>|.|origin|<host/owner/name>] [--workflow <id>[,<id>...]]... [--run <id>]
+   --actions approve,deny,input,launch,create [--launch-repo <repo>]... [--ttl 1h]
+   [--reason <text>|@<file>|-] [--wait 30m]` (`POST /api/agent-tokens` with the host's key, JSON
+   `{"scope", "scopeValue", "workflows", "actions", "launchRepos", "ttl", "reason"}`). The
+   scope is inferred from `--repo`, `--workflow` or `--run` when `--scope` is left out; several
+   workflows (repeated `--workflow`, or ids separated by commas) are one `workflows` scope. `--repo .`
    is the checkout's main repository path (a worktree's too), what a V1 run's selected checkout
    matches; `--repo origin` is its origin remote, what a V2 run's repository URL matches. `--ttl` is a
    duration (`90m`, `8h`, `7d`; at most 30 days) counted from Zach's approval. It answers the request
@@ -3144,20 +3192,27 @@ selected its repository yet is covered by no repo scope.
    keeps mode 600 in `~/.config/intelligence/agent-tokens/<id>.claim`. A request no one decides
    ends after 24 hours.
 2. **Decide.** **Agent tokens** (`/agent-tokens`, in the page switcher) lists each request with who
-   asked and why. Zach can change its scope (every run, a repository, a workflow or a run), its
-   actions and its lifetime, then **Approve** or **Deny** (`POST /api/agent-tokens/{id}/approve` or
-   `/deny`, signed-in browser only: a host key, MCP token or agent token gets 401). Live tokens are
+   asked and why. Zach can change its scope (every run, a repository, a workflow, selected workflows or a
+   run), uncheck workflows of a selection, change its actions (launch and create are marked and
+   explained), its launch repositories and its lifetime, then **Approve** or **Deny** (`POST
+   /api/agent-tokens/{id}/approve` with `{"scope"?, "scopeValue"?, "workflows"?, "actions"?,
+   "launchRepos"?, "ttl"?, "note"?}`, each left out keeping what was asked, or `/deny`, signed-in
+   browser only: a host key, MCP token or agent token gets 401). Live tokens are
    listed with **Revoke** (`/revoke`), which stops one at once, and what agents did with them.
    `agent_approval_tokens.decided_via` says where each decision was made: `browser` or `mcp_card`.
    **Inline, in a chat.** In an MCP Apps host (T3 Code, or through PDW as
    `intelligence__show_agent_token`), the MCP tool `show_agent_token` shows a request in the
-   review card: who asked, why, the exact targets (a workflow or run by name and id), each action
-   in words, the lifetime from approval and its state, then the effective grant after a decision,
+   review card: who asked, why, the exact targets (a workflow or run by name and id, or each
+   workflow of a selection by name, id and project reach, with the any-repository warning), each
+   action in words, the launch repositories, the lifetime from approval and its state, then the
+   effective grant (the workflows kept, the actions, where launches may start) after a decision,
    expiry or revocation. The card frames `/embed/agent-tokens/{id}` (Inline review cards in MCP
    Apps hosts, below), where the owner may keep or narrow what was asked (fewer actions, a shorter
-   lifetime, a scope inside the one asked: every run to a repository, workflow or run, a
-   repository or workflow to one of its runs) and approves or denies by typing the account
-   password. The presigned link in the tool result only shows the request: unlike a proposal's or
+   lifetime, some of the selected workflows, launch repositories set or shortened, a scope inside
+   the one asked: every run to a repository, workflow or run, a repository, workflow or selection
+   to one of its runs, a selection to one of its workflows) and approves or denies by typing the
+   account password. As on the page, the panel checks approve, deny and input as asked but never
+   launch or create: those are granted only when the owner checks them. The presigned link in the tool result only shows the request: unlike a proposal's or
    schedule's, it decides nothing on its own, so the agent that asked, the host, an MCP token, a
    host key or a result copied from the chat can never grant a token. The decision is the same
    one-time claim and audit as on the page.
@@ -3178,17 +3233,32 @@ selected its repository yet is covered by no repo scope.
    alone is refused on a human sign-off step, 403, unless the token also allows approve, and past 10
    token inputs per run per hour, 409). A run waiting on secrets is answered only on its page (409).
    The orchestrator reads each as an agent's, sent with Zach's token on his behalf, never as Zach's
-   own words; the run page names the agent and the token.
+   own words; the run page names the agent and the token. That holds for input queued before the
+   orchestrator starts, and when a message that carried a reply or input fails and it goes again
+   (with a continuation, or with the refusal of an ask it already answered): the redelivery names
+   the agent and token, not Zach.
+   `intelligence agent-token launch --workflow <id> --input <text>|@<file>|- [--repo <repo>]
+   [--idempotency-key <key>]` (`POST /api/agent-token/workflows/{id}/runs` with `{"input",
+   "repo"?}` and an `Idempotency-Key` header: 201 `{"runId", "runURL", "replayed": false}`, 200 for
+   a retry) starts a run (Launch, above); the CLI makes a key and retries a send that failed with
+   it. `intelligence agent-token create <file>|- [--idempotency-key <key>]` (`POST
+   /api/agent-token/workflows`: 201 `{"workflowId", "workflowURL"}`) makes a workflow (Create, above).
 5. **Check.** Every request is checked under the token's row lock: a token that is revoked,
    expired, or never claimed answers 401; an action it does not carry, or a run outside its scope
    (One repository means one, above), 403, naming the repository the run works in.
-   `intelligence agent-token status` (`GET /api/agent-token`) says what a token allows, and
+   `intelligence agent-token status` (`GET /api/agent-token`) says what a token allows (its
+   workflows by name and id, which it may launch and where, and whether it may create), and
    `revoke` (`POST /api/agent-token/revoke`) ends it from the agent's side.
 
 The audit trail is SQL: `agent_approval_token_status` (who asked, what Zach granted, and where each
 stands: `pending`, `request_expired`, `denied`, `approved` until claimed, `active`, `expired` or
-`revoked`), `agent_approval_token_uses` (each use, allowed or refused and why, with the agent's
-`PASEO_AGENT_ID`) and `workflow_run_events.agent_token_id` with `actor_agent_id`. For example:
+`revoked`, with `requested_workflow_ids`, `workflow_ids`, `requested_launch_repos` and
+`launch_repos`), `agent_approval_token_workflows` (each workflow a token names, with its name,
+whether deleted, asked for, granted and `launchable`), `agent_approval_token_uses` (each use:
+approve, deny, reply, input, launch or create, allowed or refused and why, with the run, the
+workflow, the agent's `PASEO_AGENT_ID` and a launch's idempotency key; never the token or claim
+secret), `workflow_run_events.agent_token_id` with `actor_agent_id`, `workflow_runs.agent_token_id`
+and `workflows.created_by_agent_token_id`. For example:
 `SELECT u.at, u.action, u.allowed, u.refusal, u.run_id, t.scope, t.scope_value FROM
 agent_approval_token_uses u JOIN agent_approval_token_status t ON t.id = u.token_id ORDER BY u.at DESC`.
 
@@ -5046,15 +5116,18 @@ origin (another site's request is refused with 403), and those with a body must 
 - `POST /api/workflow-runs/{id}/reply` with `{"text", "approve"?}`: answers the note the run waits on (204;
   409 when it waits on none). `"approve": true` is valid only on a sign-off step and also records a
   `signoff_approved` event (empty text becomes “Approved”).
-- `POST /api/agent-tokens` with `{"scope", "scopeValue"?, "actions", "ttl"?, "reason"?}` and a
-  host's key: an agent asks for an agent approval token (201 `{"id", "approvalURL",
-  "claimSecret", ...}`). `POST /api/agent-tokens/{id}/claim` `{"claimSecret"}` with the same host's
-  key: 200 `{"id", "token", "expiresAt", "scope", "scopeValue", "actions"}` once, 202 while
-  pending. `POST /api/agent-tokens/{id}/approve` `{"scope"?, "scopeValue"?, "actions"?, "ttl"?,
-  "note"?}`, `/deny` `{"note"?}` and `/revoke` `{"reason"?}`: signed-in browser only. With the
-  token (`Authorization: Bearer iapt_...`) only: `GET /api/agent-token`, `POST
-  /api/agent-token/revoke` `{}` and `POST /api/agent-token/runs/{id}/approve|deny|reply|input`
-  `{"text"}` (Agent approval tokens, above). `GET /agent-tokens`: the page.
+- `POST /api/agent-tokens` with `{"scope", "scopeValue"?, "workflows"?, "actions", "launchRepos"?,
+  "ttl"?, "reason"?}` and a host's key: an agent asks for an agent approval token (201 `{"id",
+  "approvalURL", "claimSecret", ...}`). `POST /api/agent-tokens/{id}/claim` `{"claimSecret"}` with
+  the same host's key: 200 `{"id", "token", "expiresAt", "scope", "scopeValue", "actions",
+  "workflows", "launchRepos"}` once, 202 while pending. `POST /api/agent-tokens/{id}/approve`
+  `{"scope"?, "scopeValue"?, "workflows"?, "actions"?, "launchRepos"?, "ttl"?, "note"?}`, `/deny`
+  `{"note"?}` and `/revoke` `{"reason"?}`: signed-in browser only. With the token
+  (`Authorization: Bearer iapt_...`) only: `GET /api/agent-token`, `POST /api/agent-token/revoke`
+  `{}`, `POST /api/agent-token/runs/{id}/approve|deny|reply|input` `{"text"}`, `POST
+  /api/agent-token/workflows/{id}/runs` `{"input", "repo"?}` with an `Idempotency-Key` header
+  (launch) and `POST /api/agent-token/workflows` `{"name", "description"?, "definition"}` (create)
+  (Agent approval tokens, above). `GET /agent-tokens`: the page.
 - `POST /api/workflow-runs/replies` with `{"replies": [{"runId", "text"}]}` (1 to 50 different
   full run ids): same-origin browser session only, like `/reply`, with no MCP or API-key path.
   Sends each reply through the same engine call as `/reply` (without `approve`), each in its own
