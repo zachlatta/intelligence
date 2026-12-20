@@ -47,7 +47,7 @@ type Definition struct {
 	// when their container is admitted, their gateway tokens carry the pdw route, and their agents
 	// are told at startup to read the start-here skill with pdw, as a V1 host's are; the secret
 	// broker gives a run PDW only where an owner's grant meets that request (requested ∩
-	// granted), so the default grants nothing. A V1 workflow names none (or none): its agents use
+	// granted), so the default grants nothing. A V1 workflow names no pdw (or none): its agents use
 	// the host's own PDW login.
 	PDW string `json:"pdw,omitempty"`
 }
