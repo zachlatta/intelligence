@@ -1,7 +1,6 @@
 package hostclient
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -9,15 +8,13 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"net"
 	"net/http"
-	"net/http/httputil"
 	"net/netip"
-	"net/url"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/zachlatta/intelligence/internal/gatewayrelay"
 	"github.com/zachlatta/intelligence/internal/paseo"
 )
 
@@ -158,175 +155,9 @@ func MintHostGatewayToken(client *http.Client, server string, keys *Keys) func(c
 	}
 }
 
-// GatewayRelay is the host's loopback relay to the gateway. A CONNECT is sent on to the gateway's
-// CONNECT port (Proxy) with the token as its Proxy-Authorization; any other request whose target
-// is a path (/anthropic/..., the gateway's provider routes) goes to Gateway with the token as its
-// bearer, its other headers and body as they are, streamed back as it comes. The agent's own
-// credentials never go on. Serve it on loopback only.
-type GatewayRelay struct {
-	Gateway *url.URL // the gateway's HTTP port, https://<gateway>:8443
-	Proxy   string   // the gateway's CONNECT port, <gateway>:3128
-	Token   func(ctx context.Context) (string, error)
-	// Dial reaches Proxy; nil is a net.Dialer.
-	Dial func(ctx context.Context, network, addr string) (net.Conn, error)
-	// Transport carries forwarded requests; nil is one with no proxy and no compression of its own.
-	Transport http.RoundTripper
-	Logf      func(format string, args ...any)
-
-	once  sync.Once
-	proxy *httputil.ReverseProxy
-}
-
-func (g *GatewayRelay) logf(format string, args ...any) {
-	if g.Logf != nil {
-		g.Logf(format, args...)
-		return
-	}
-	log.Printf(format, args...)
-}
-
-type relayTokenKey struct{}
-
-func (g *GatewayRelay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodConnect {
-		g.connect(w, r)
-		return
-	}
-	if r.URL.IsAbs() || !strings.HasPrefix(r.URL.Path, "/") {
-		http.Error(w, "the gateway relay only tunnels (CONNECT) and serves the gateway's provider routes", http.StatusMethodNotAllowed)
-		return
-	}
-	tok, err := g.Token(r.Context())
-	if err != nil {
-		g.logf("gateway relay: %s %s: %v", r.Method, r.URL.Path, err)
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Retry-After", "60")
-		w.WriteHeader(http.StatusServiceUnavailable)
-		_, _ = io.WriteString(w, `{"type":"error","error":{"type":"intelligence_gateway_unavailable","message":"this host has no gateway token right now"}}`)
-		return
-	}
-	g.once.Do(func() {
-		tr := g.Transport
-		if tr == nil {
-			tr = &http.Transport{Proxy: nil, DisableCompression: true, ForceAttemptHTTP2: true,
-				MaxIdleConnsPerHost: 32, IdleConnTimeout: 90 * time.Second, TLSHandshakeTimeout: 15 * time.Second}
-		}
-		target := g.Gateway
-		g.proxy = &httputil.ReverseProxy{
-			Rewrite: func(pr *httputil.ProxyRequest) {
-				pr.SetURL(target)
-				pr.Out.Host = target.Host
-				for _, h := range []string{"Authorization", "X-Api-Key", "Proxy-Authorization", "Cookie", "Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto"} {
-					pr.Out.Header.Del(h)
-				}
-				if tok, ok := pr.In.Context().Value(relayTokenKey{}).(string); ok {
-					pr.Out.Header.Set("Authorization", "Bearer "+tok)
-				}
-			},
-			Transport:     tr,
-			FlushInterval: -1,
-			ErrorLog:      log.New(io.Discard, "", 0),
-			ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-				if !errors.Is(err, context.Canceled) {
-					g.logf("gateway relay: %s %s: %v", r.Method, r.URL.Path, err)
-				}
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusBadGateway)
-				_, _ = io.WriteString(w, `{"type":"error","error":{"type":"intelligence_gateway_unavailable","message":"the gateway relay could not reach the gateway"}}`)
-			},
-		}
-	})
-	g.proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), relayTokenKey{}, tok)))
-}
-
-// connect tunnels one CONNECT through the gateway's CONNECT port.
-func (g *GatewayRelay) connect(w http.ResponseWriter, r *http.Request) {
-	target := r.RequestURI
-	if _, _, err := net.SplitHostPort(target); err != nil {
-		http.Error(w, "CONNECT needs host:port", http.StatusBadRequest)
-		return
-	}
-	tok, err := g.Token(r.Context())
-	if err != nil {
-		g.logf("gateway relay: CONNECT %s: %v", target, err)
-		http.Error(w, "this host has no gateway token right now", http.StatusServiceUnavailable)
-		return
-	}
-	dial := g.Dial
-	if dial == nil {
-		dial = (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext
-	}
-	up, err := dial(r.Context(), "tcp", g.Proxy)
-	if err != nil {
-		g.logf("gateway relay: CONNECT %s: %v", target, err)
-		http.Error(w, "the gateway relay could not reach the gateway", http.StatusBadGateway)
-		return
-	}
-	_ = up.SetDeadline(time.Now().Add(30 * time.Second))
-	if _, err := fmt.Fprintf(up, "CONNECT %s HTTP/1.1\r\nHost: %s\r\nProxy-Authorization: Bearer %s\r\n\r\n", target, target, tok); err != nil {
-		_ = up.Close()
-		http.Error(w, "the gateway relay could not reach the gateway", http.StatusBadGateway)
-		return
-	}
-	upr := bufio.NewReader(up)
-	resp, err := http.ReadResponse(upr, &http.Request{Method: http.MethodConnect})
-	if err != nil {
-		_ = up.Close()
-		g.logf("gateway relay: CONNECT %s: %v", target, err)
-		http.Error(w, "the gateway relay could not reach the gateway", http.StatusBadGateway)
-		return
-	}
-	if resp.StatusCode != http.StatusOK {
-		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
-		_ = up.Close()
-		code := resp.StatusCode
-		if code == http.StatusProxyAuthRequired {
-			// the host's token was refused: asking the agent for proxy credentials would not help
-			code = http.StatusBadGateway
-		}
-		g.logf("gateway relay: CONNECT %s: the gateway answered %s", target, resp.Status)
-		http.Error(w, strings.TrimSpace(string(msg)), code)
-		return
-	}
-	_ = up.SetDeadline(time.Time{})
-	hj, ok := w.(http.Hijacker)
-	if !ok {
-		_ = up.Close()
-		http.Error(w, "cannot tunnel", http.StatusInternalServerError)
-		return
-	}
-	client, cbuf, err := hj.Hijack()
-	if err != nil {
-		_ = up.Close()
-		return
-	}
-	defer func() { _, _ = client.Close(), up.Close() }()
-	if _, err := io.WriteString(client, "HTTP/1.1 200 Connection established\r\n\r\n"); err != nil {
-		return
-	}
-	done := make(chan struct{}, 2)
-	go func() {
-		// what the client sent after its CONNECT, then the rest
-		_, _ = io.Copy(up, io.MultiReader(io.LimitReader(cbuf, int64(cbuf.Reader.Buffered())), client))
-		closeWrite(up)
-		done <- struct{}{}
-	}()
-	go func() {
-		_, _ = io.Copy(client, io.MultiReader(io.LimitReader(upr, int64(upr.Buffered())), up))
-		closeWrite(client)
-		done <- struct{}{}
-	}()
-	<-done
-	<-done
-}
-
-func closeWrite(c net.Conn) {
-	if cw, ok := c.(interface{ CloseWrite() error }); ok {
-		_ = cw.CloseWrite()
-		return
-	}
-	_ = c.Close()
-}
+// GatewayRelay is the host's loopback relay to the gateway (gatewayrelay.Relay; a V2 run
+// container serves the same relay on its own loopback).
+type GatewayRelay = gatewayrelay.Relay
 
 // ParseGatewayRelayAddr checks the relay's listen address: a loopback address and port, so only
 // this host's processes reach it.
