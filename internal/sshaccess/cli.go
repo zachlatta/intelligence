@@ -13,7 +13,12 @@ import (
 // route (http://127.0.0.1:<port>/ssh), set for every agent of a V2 run.
 const EnvSSHURL = "INTELLIGENCE_SSH_URL"
 
+// targetNameRE is an SSH target's name (ssh_targets.name's check).
 var targetNameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,62}$`)
+
+// ValidTargetName is whether name is an SSH target's name: lower-case letters, digits, '.', '_'
+// and '-', at most 63, starting with a letter or digit.
+func ValidTargetName(name string) bool { return targetNameRE.MatchString(name) }
 
 const cliUsage = `usage: intelligence ssh <target> -- <command> [args...]
        intelligence ssh <target> '<shell command>'
@@ -32,7 +37,7 @@ func CLI(ctx context.Context, args []string, getenv func(string) string, stdin i
 		_, _ = io.WriteString(stdout, cliUsage)
 		return 0
 	}
-	if len(args) < 2 || !targetNameRE.MatchString(args[0]) {
+	if len(args) < 2 || !ValidTargetName(args[0]) {
 		_, _ = io.WriteString(stderr, cliUsage)
 		return 2
 	}

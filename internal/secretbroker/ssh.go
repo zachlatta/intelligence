@@ -78,7 +78,7 @@ func (b *Broker) SSHSession(ctx context.Context, req SSHRequest) (SSHSession, er
 	if !ok || req.Host == "" {
 		return SSHSession{}, ErrUnauthorized
 	}
-	if !sshTargetNameRE.MatchString(req.Target) || req.Command == "" || len(req.Command) > sshaccess.MaxCommand ||
+	if !sshaccess.ValidTargetName(req.Target) || req.Command == "" || len(req.Command) > sshaccess.MaxCommand ||
 		strings.ContainsRune(req.Command, 0) {
 		return SSHSession{}, ErrBadRequest
 	}
@@ -230,10 +230,9 @@ func (b *Broker) sweepSSH(ctx context.Context, now time.Time) (int, error) {
 }
 
 var (
-	sshTargetNameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,62}$`)
-	sshAddressRE    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.:-]{0,252}$`)
-	sshLoginRE      = regexp.MustCompile(`^[a-z_][a-z0-9_.-]{0,31}$`)
-	sshPrincipalRE  = regexp.MustCompile(`^[A-Za-z0-9_.@-]{1,128}$`)
+	sshAddressRE   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.:-]{0,252}$`)
+	sshLoginRE     = regexp.MustCompile(`^[a-z_][a-z0-9_.-]{0,31}$`)
+	sshPrincipalRE = regexp.MustCompile(`^[A-Za-z0-9_.@-]{1,128}$`)
 )
 
 // SSHTarget is a target as a browser writes it: where, as whom, the principal its sshd admits
@@ -259,7 +258,7 @@ func (t *SSHTarget) clean() error {
 		t.MaxSessionSeconds = 3600
 	}
 	switch {
-	case !sshTargetNameRE.MatchString(t.Name):
+	case !sshaccess.ValidTargetName(t.Name):
 		return &InputError{"name: lower-case letters, digits, '.', '_' and '-', at most 63"}
 	case !sshAddressRE.MatchString(t.Address):
 		return &InputError{"address: a host name or IP address"}
@@ -329,7 +328,7 @@ type SSHGrantSpec struct {
 func (a *Admin) GrantSSH(ctx context.Context, account int64, by string, g SSHGrantSpec) (string, error) {
 	now := a.now()
 	switch {
-	case !isUUID(g.RunID) || !sshTargetNameRE.MatchString(g.Target):
+	case !isUUID(g.RunID) || !sshaccess.ValidTargetName(g.Target):
 		return "", ErrNotFound
 	case by == "":
 		return "", &InputError{"no one to grant it"}

@@ -12,7 +12,8 @@
 //     the certificate's end, so a session cut without a word still ends on the target.
 //   - Run (the gateway) dials the target, checks its host key against the pinned keys, runs the
 //     command, and when its context ends (the grant expired or was revoked, the run ended, the
-//     gateway drains) signals the command (TERM, then KILL after a grace) before closing.
+//     gateway drains) closes the connection, and the supervisor ends the command on the target
+//     (OpenSSH refuses a signal to a forced-command session).
 //   - The frame protocol carries one session's stdin, stdout, stderr and end between the agent's
 //     `intelligence ssh` and the gateway, over an HTTP upgrade through the container's relay.
 //

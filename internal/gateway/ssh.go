@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -452,42 +453,11 @@ func (d *DBSSHGrants) Live(ctx context.Context, account int64, grant string) (bo
 }
 
 // Run listens for ssh_grant_revoked until ctx ends and calls revoked with each grant's id,
-// reconnecting after an error.
-func (d *DBSSHGrants) Run(ctx context.Context, revoked func(grant string), logf func(string, ...any)) {
-	for ctx.Err() == nil {
-		err := d.listen(ctx, revoked)
-		if err != nil && ctx.Err() == nil {
-			if logf != nil {
-				logf("gateway: ssh grant revocation listener: %v", err)
-			}
-			select {
-			case <-ctx.Done():
-			case <-time.After(5 * time.Second):
-			}
-		}
-	}
-}
-
-func (d *DBSSHGrants) listen(ctx context.Context, revoked func(string)) error {
-	conn, err := d.DB.Acquire(ctx)
-	if err != nil {
-		return err
-	}
-	defer conn.Release()
-	if _, err := conn.Exec(ctx, "LISTEN ssh_grant_revoked"); err != nil {
-		return err
-	}
-	defer func() { _, _ = conn.Exec(context.WithoutCancel(ctx), "UNLISTEN ssh_grant_revoked") }()
-	for {
-		n, err := conn.Conn().WaitForNotification(ctx)
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil
-			}
-			return err
-		}
-		revoked(n.Payload)
-	}
+// reconnecting after a drop (listenLoop). A notice missed while it reconnects is caught by each
+// session's re-check (SSHRoute.Recheck).
+func (d *DBSSHGrants) Run(ctx context.Context, revoked func(grant string)) {
+	var listening atomic.Bool
+	_ = listenLoop(ctx, d.DB, "ssh_grant_revoked", &listening, func() {}, revoked)
 }
 
 // DBSSHSessions writes ssh_sessions as the database owner: metadata only, never the command's

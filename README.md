@@ -31,8 +31,9 @@ One binary, with these commands:
 - `intelligence gateway [-http-addr :8443] [-proxy-addr :3128] [-drain-timeout 45m]
   [-broker-socket path]`: the agent API gateway, its own Coolify resource from the same image
   (Deploy, below): `/healthz`, the Anthropic and OpenAI (Codex) reverse proxies at `/anthropic/*`
-  and `/openai/*`, the secret-injection routes `/pdw/`, `/git/` and `/secrets/`, the SSH route `/ssh/` (SSH access (V2)), and the CONNECT
-  egress proxy on `:3128` (Agent API gateway, below), and a drain on SIGTERM.
+  and `/openai/*`, the secret-injection routes `/pdw/`, `/git/` and `/secrets/`, the SSH route
+  `/ssh/` (SSH access (V2), below), and the CONNECT egress proxy on `:3128` (Agent API gateway,
+  below), and a drain on SIGTERM.
 - `intelligence secret-broker [-socket path]` and `intelligence secret-broker put-root -account N
   -name NAME`: the secret broker (V2), its own process and container beside the server (Secret
   broker (V2), below; deploy/secret-broker). It reads the Vaultwarden broker account and hands

@@ -390,7 +390,7 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stderr 
 		// The stall watchdog reads each run's streams in flight and last call (run_liveness_at).
 		func(c context.Context) { activity.Run(c, pool, instanceName(), nil) },
 		// A revoked SSH grant (or its run's end, or its target's removal) ends its open sessions.
-		func(c context.Context) { sshGrants.Run(c, func(g string) { sshRoute.Revoke(g) }, log.Printf) },
+		func(c context.Context) { sshGrants.Run(c, func(g string) { sshRoute.Revoke(g) }) },
 	} {
 		wg.Add(1)
 		go func() { defer wg.Done(); run(bg) }()

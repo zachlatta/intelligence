@@ -92,7 +92,7 @@ func TestSSHAccessEndToEnd(t *testing.T) {
 	grants := &DBSSHGrants{DB: pool}
 	route := &SSHRoute{Verifier: verifier, WhoIs: &fakeWhoIs{host: "host-a"}, Source: secretbroker.NewClient(sock), Grants: grants,
 		Log: &DBSSHSessions{DB: pool}, Recheck: time.Hour, Logf: logs.logf}
-	runUntilCleanup(t, func(c context.Context) { grants.Run(c, func(g string) { route.Revoke(g) }, t.Logf) })
+	runUntilCleanup(t, func(c context.Context) { grants.Run(c, func(g string) { route.Revoke(g) }) })
 	verifier.OnCut = func(id string) { route.Cut(id) }
 	gw := httptest.NewServer(route)
 	defer gw.Close()
