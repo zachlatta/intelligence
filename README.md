@@ -644,9 +644,25 @@ and `/v1/ssh` (SSH access (V2), below); the server will call the rest):
   rule's host, path prefix and methods, and masks the value in the answer, so the value never
   enters the container. This is V1's `intelligence secret` for a catalog secret, without the value.
 - A delivery is a lease: a `derived_credentials` row (kind `vault_secret`, the catalog entry's id
-  as `upstream_ref`) lasting the catalog's lease or until the run credential's hard expiry, if
-  sooner. A run fetching the same entry again gets the same lease. Refusals are 401 (credential),
+  as `upstream_ref`) ending at the first of the catalog's lease, the run credential's hard expiry
+  and the deadline of the grant the broker picked. A run fetching the same entry again gets the
+  same lease while it ends within those limits as they are now; one that ends later (delivered
+  under a grant since revoked or replaced by a shorter one, or before the catalog's lease was
+  shortened) is ended and a new lease is made. Refusals are 401 (credential),
   403 (policy, with the reason), 202 (waiting for approval) and 503 (engine not configured).
+- **Every delivery is decided now.** A live lease is a record, never an authority: each fetch and
+  each gateway `/secrets/` request checks the run's request, the live grant, the delivery, the
+  run's `per_run` or this use's `per_use` approval, and a live run credential (and gateway token
+  and route), before the vault is read and again, in the transaction that records the delivery,
+  after it, so what was revoked, ended or decided while the vault answered stops it. A grant is
+  live until its `expires_at`: at that instant exactly, it is over.
+- **Refusing new requests is not recalling a value.** Revoking a grant, or its expiry, refuses the
+  next request at once; it cannot take back what was already delivered. A `/secrets/` value goes
+  only into the request it was fetched for, and a request already sent upstream finishes (a revoked
+  gateway token cuts it; a revoked grant does not). An `exec_env` or `tmpfs_file` value stays in the
+  container's process until it ends, whatever the lease says, and the upstream still honours a
+  static key until it is rotated: rotate it when a run that had it is suspect (the `expose`
+  events, below).
 
 Every mint, fetch, refusal (`deny`), revocation and exposure is a `secret_events` row, by name and
 id, never a value. When a run credential is revoked (the cascade marks its leases revoked) or a
@@ -1291,8 +1307,9 @@ each CLI behaves behind it.
 - **Secret-injection routes.** The same pipeline serves non-LLM secrets, so their values never
   reach a host or a container: they come from the secret broker over its Unix socket
   (`-broker-socket`, `INTELLIGENCE_GATEWAY_BROKER_SOCKET`, by default the broker's own path) and
-  stay in the gateway's memory: `/git/` and `/secrets/` values are cached at most 5 minutes (never
-  one a `per_use` approval paid for), `/pdw/` ones not at all. The container authenticates with
+  stay in the gateway's memory: `/git/` tokens are cached at most 5 minutes, `/secrets/` and
+  `/pdw/` values not at all: the broker decides every `/secrets/` request as it comes (a broker
+  that cannot answer is a 503, never a value the gateway had before). The container authenticates with
   its `igt_` as the bearer (or as the pdw CLI sends it, `Bearer <client>:<igt_…>`), `x-api-key` or
   a Basic password (what git's credential helper sends), and each route must be in the token's routes, else 403 (the broker checks again):
   - `/pdw/<path>` (route `pdw`): to PDW, at the origin the broker names, with the run's PDW child

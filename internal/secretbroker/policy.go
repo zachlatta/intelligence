@@ -4,6 +4,7 @@ import (
 	"path"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/zachlatta/intelligence/internal/agenttext"
 )
@@ -61,6 +62,9 @@ type grant struct {
 	Delivery *string
 	Approval *string
 	Access   *string
+	// ExpiresAt is the grant's own deadline (nil: none). A lease delivered under the grant ends by
+	// it.
+	ExpiresAt *time.Time
 }
 
 // effectiveAccess is what a minting engine's credential may do: read when the grant or the run's

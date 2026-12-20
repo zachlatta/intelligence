@@ -148,8 +148,9 @@ func (d *DBLandLeases) Holds(ctx context.Context, account int64, run, repo strin
 // GitHubUpstream is where the /git/ route sends smart-HTTP requests.
 const GitHubUpstream = "https://github.com"
 
-// DefaultSecretCacheTTL bounds how long the gateway keeps a value the broker handed it before it
-// asks again (a revoked gateway token is refused before the cache is read).
+// DefaultSecretCacheTTL bounds how long the gateway keeps a GitHub token the broker handed it
+// before it asks again (a revoked gateway token is refused before the cache is read). Catalog
+// proxy secrets and PDW tokens are not cached (secret).
 const DefaultSecretCacheTTL = 5 * time.Minute
 
 // Aliases: a container's /etc/hosts may name the gateway these, so a tool's base URL is
@@ -592,13 +593,20 @@ func (s *SecretRoutes) upstreamFor(r *http.Request, rt secretRoute, sec Secret) 
 	return u, nil
 }
 
-// secret is the value for req, from the in-memory cache while it is fresh, else from the broker.
-// A delivery that used a per_use approval is neither read from nor put in the cache: the next
-// one needs its own approval.
+// errLeaseEnded: the broker answered with a lease that has already ended by the gateway's clock.
+var errLeaseEnded = errors.New("the secret broker sent a lease that has ended")
+
+// secret is the value for req. A /git/ token comes from the in-memory cache while it is fresh,
+// else from the broker. A catalog proxy secret (/secrets/) and PDW are asked of the broker on
+// every request, and never kept: each request needs the broker's current authority (the run's
+// request, a live grant, the delivery, the run's or this use's approval, a live run credential and
+// gateway token), so a revoked or expired grant stops the very next request, and a broker that
+// cannot answer refuses it (fail closed). A value already fetched or a lease still live is never a
+// stand-in for that decision.
 func (s *SecretRoutes) secret(ctx context.Context, credential string, req SecretRequest) (Secret, error) {
-	// PDW is asked every time: it checks each method and path against the run's access, and
-	// answers from its own memory once the child is minted.
-	cacheable := req.ApprovalID == "" && req.Kind != SecretPDW
+	// PDW checks each method and path against the run's access, and answers from its own memory
+	// once the child is minted. A delivery that used a per_use approval is one delivery.
+	cacheable := req.Kind == SecretGit && req.ApprovalID == ""
 	key := credential + "\x00" + req.Kind + "\x00" + req.Name + "\x00" + req.Repo
 	if req.Push {
 		key += "\x00push"
@@ -613,6 +621,9 @@ func (s *SecretRoutes) secret(ctx context.Context, credential string, req Secret
 		}
 	}
 	sec, err := s.Source.Secret(ctx, req)
+	if err == nil && req.Kind == SecretProxy && !sec.expiresAt.IsZero() && !now.Before(sec.expiresAt) {
+		return Secret{}, errLeaseEnded
+	}
 	if err != nil || !cacheable {
 		return sec, err
 	}

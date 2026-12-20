@@ -175,7 +175,7 @@ func (b *Broker) resolve(ctx context.Context, q querier, account int64, p princi
 	if repos == nil {
 		repos = []string{}
 	}
-	rows, err := q.Query(ctx, `SELECT id::text, principal_kind, delivery, approval, access FROM secret_grants
+	rows, err := q.Query(ctx, `SELECT id::text, principal_kind, delivery, approval, access, expires_at FROM secret_grants
 		WHERE catalog_id = $1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > $2)
 		  AND (principal_kind = 'account_default'
 		       OR (principal_kind = 'workflow' AND principal = $3)
@@ -186,7 +186,7 @@ func (b *Broker) resolve(ctx context.Context, q querier, account int64, p princi
 	}
 	gs, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (grant, error) {
 		var g grant
-		return g, row.Scan(&g.ID, &g.Kind, &g.Delivery, &g.Approval, &g.Access)
+		return g, row.Scan(&g.ID, &g.Kind, &g.Delivery, &g.Approval, &g.Access, &g.ExpiresAt)
 	})
 	if err != nil {
 		return r, err
@@ -337,12 +337,17 @@ type root struct {
 // suspended, past its hard expiry or idle. The server's sweep revokes those; the broker only
 // refuses them.
 func (b *Broker) liveRoot(ctx context.Context, cond string, arg any) (root, error) {
+	return b.liveRootIn(ctx, b.DB, cond, arg)
+}
+
+// liveRootIn is liveRoot read through q (a delivery's transaction).
+func (b *Broker) liveRootIn(ctx context.Context, q querier, cond string, arg any) (root, error) {
 	var (
 		r                  root
 		idleEnd            time.Time
 		revoked, suspended bool
 	)
-	err := b.DB.QueryRow(ctx, `SELECT id::text, account_id, run_id::text,
+	err := q.QueryRow(ctx, `SELECT id::text, account_id, run_id::text,
 			host, container_id, generation, hard_expires_at, coalesce(last_used_at, created_at) + idle_timeout,
 			revoked_at IS NOT NULL, suspended_at IS NOT NULL
 		FROM run_credentials WHERE `+cond, arg).
@@ -397,14 +402,21 @@ func (b *Broker) Fetch(ctx context.Context, req FetchRequest) (Lease, error) {
 		agenttext.Validate(req.Why+" "+req.CostEstimate) != nil {
 		return Lease{}, ErrBadRequest
 	}
-	rt, err := b.liveRoot(ctx, `token_hash = $1`, hash)
+	check := func(ctx context.Context, q querier) (root, error) {
+		rt, err := b.liveRootIn(ctx, q, `token_hash = $1`, hash)
+		if err != nil {
+			return root{}, err
+		}
+		if rt.Host != req.Host || rt.ContainerID != req.ContainerID {
+			return root{}, ErrUnauthorized
+		}
+		return rt, nil
+	}
+	rt, err := check(ctx, b.DB)
 	if err != nil {
 		return Lease{}, err
 	}
-	if rt.Host != req.Host || rt.ContainerID != req.ContainerID {
-		return Lease{}, ErrUnauthorized
-	}
-	return b.deliver(ctx, rt, req.Name, req.Delivery, false, req.ApprovalID, req.Why, req.CostEstimate)
+	return b.deliver(ctx, rt, check, req.Name, req.Delivery, false, req.ApprovalID, req.Why, req.CostEstimate)
 }
 
 // ProxyRequest is the gateway's request for a proxy-delivered secret, to inject into a run's
@@ -427,21 +439,37 @@ func (b *Broker) Proxy(ctx context.Context, req ProxyRequest) (Lease, error) {
 	if !validName(req.Name) || (req.ApprovalID != "" && !isUUID(req.ApprovalID)) {
 		return Lease{}, ErrBadRequest
 	}
-	rt, routes, err := b.gatewayRoot(ctx, hash, req.Host)
+	// The token, its route and its run credential are read again in the delivery's transaction,
+	// after the vault read (check).
+	check := func(ctx context.Context, q querier) (root, error) {
+		rt, routes, err := b.gatewayRootIn(ctx, q, hash, req.Host)
+		if err != nil {
+			return root{}, err
+		}
+		if !slices.Contains(routes, "secrets") && !slices.Contains(routes, "secrets/"+req.Name) {
+			return rt, &DeniedError{Reason: "the gateway token does not allow the secrets/" + req.Name + " route"}
+		}
+		return rt, nil
+	}
+	rt, err := check(ctx, b.DB)
+	var denied *DeniedError
+	if errors.As(err, &denied) {
+		_ = b.audit(ctx, b.DB, event{account: rt.AccountID, kind: "deny", root: rt, name: req.Name, delivery: "proxy", detail: denied.Reason})
+	}
 	if err != nil {
 		return Lease{}, err
 	}
-	if !slices.Contains(routes, "secrets") && !slices.Contains(routes, "secrets/"+req.Name) {
-		denied := &DeniedError{Reason: "the gateway token does not allow the secrets/" + req.Name + " route"}
-		_ = b.audit(ctx, b.DB, event{account: rt.AccountID, kind: "deny", root: rt, name: req.Name, delivery: "proxy", detail: denied.Reason})
-		return Lease{}, denied
-	}
-	return b.deliver(ctx, rt, req.Name, "proxy", true, req.ApprovalID, "", "")
+	return b.deliver(ctx, rt, check, req.Name, "proxy", true, req.ApprovalID, "", "")
 }
 
 // gatewayRoot is the live run credential a gateway token (by its hash) was derived from, used
 // from host, with the token's routes. A host-scoped token has no run, so no root: unauthorized.
 func (b *Broker) gatewayRoot(ctx context.Context, hash []byte, host string) (root, []string, error) {
+	return b.gatewayRootIn(ctx, b.DB, hash, host)
+}
+
+// gatewayRootIn is gatewayRoot read through q (a delivery's transaction).
+func (b *Broker) gatewayRootIn(ctx context.Context, q querier, hash []byte, host string) (root, []string, error) {
 	var (
 		rootID    *string
 		tokenHost string
@@ -449,7 +477,7 @@ func (b *Broker) gatewayRoot(ctx context.Context, hash []byte, host string) (roo
 		expires   *time.Time
 		revoked   bool
 	)
-	err := b.DB.QueryRow(ctx, `SELECT run_credential_id::text, host, routes, expires_at, revoked_at IS NOT NULL
+	err := q.QueryRow(ctx, `SELECT run_credential_id::text, host, routes, expires_at, revoked_at IS NOT NULL
 		FROM derived_credentials WHERE token_hash = $1 AND kind = 'gateway'`, hash).
 		Scan(&rootID, &tokenHost, &routes, &expires, &revoked)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -461,7 +489,7 @@ func (b *Broker) gatewayRoot(ctx context.Context, hash []byte, host string) (roo
 	if rootID == nil || revoked || tokenHost != host || (expires != nil && !b.now().Before(*expires)) {
 		return root{}, nil, ErrUnauthorized
 	}
-	rt, err := b.liveRoot(ctx, `id = $1::uuid`, *rootID)
+	rt, err := b.liveRootIn(ctx, q, `id = $1::uuid`, *rootID)
 	if err != nil {
 		return root{}, nil, err
 	}
@@ -471,11 +499,26 @@ func (b *Broker) gatewayRoot(ctx context.Context, hash []byte, host string) (roo
 	return rt, routes, nil
 }
 
+// recheck reads a delivery's run credential again (and, for the gateway, its token and route)
+// through q, for the delivery's transaction.
+type recheck func(ctx context.Context, q querier) (root, error)
+
 // deliver is Fetch's and Proxy's policy and lease: requested ∩ granted, the right delivery, the
 // approval, then the value and its lease row, with mint and fetch events. A refusal is a deny
 // event.
-func (b *Broker) deliver(ctx context.Context, rt root, name, want string, gateway bool, approvalID, why, cost string) (Lease, error) {
-	l, err := b.authorize(ctx, rt, name, want, gateway, approvalID, why, cost)
+//
+// Every delivery is decided now: a lease already delivered (still live) is never the authority for
+// another. The policy is checked before the vault is read and again, with the run credential
+// (check), in the transaction that records the delivery, after the read, so what was revoked, ended
+// or decided while the vault answered stops it. A lease ends by the catalog's lease length, the
+// run credential's hard expiry and the deadline of the grant the broker picked, whichever is first.
+//
+// This refuses new requests; it cannot take back a value already handed over. A value the gateway
+// used goes only into the request it was fetched for (the gateway keeps no proxy value between
+// requests), and an exec_env or tmpfs_file value is in the container until it ends: the sweep marks
+// those exposed, for rotation.
+func (b *Broker) deliver(ctx context.Context, rt root, check recheck, name, want string, gateway bool, approvalID, why, cost string) (Lease, error) {
+	l, err := b.authorize(ctx, rt, check, name, want, gateway, approvalID, why, cost)
 	var denied *DeniedError
 	if errors.As(err, &denied) {
 		_ = b.audit(ctx, b.DB, event{account: rt.AccountID, kind: "deny", root: rt, name: name, delivery: want, detail: denied.Reason})
@@ -483,60 +526,71 @@ func (b *Broker) deliver(ctx context.Context, rt root, name, want string, gatewa
 	return l, err
 }
 
-func (b *Broker) authorize(ctx context.Context, rt root, name, want string, gateway bool, approvalID, why, cost string) (Lease, error) {
-	p, err := b.principals(ctx, b.DB, rt.AccountID, rt.Owner)
+// policy is what a delivery of name to rt comes to, read through q: the run's request, the entry
+// and the grant the broker picks, the delivery, and the approval it waits on (useID: the per_use
+// approval it uses).
+func (b *Broker) policy(ctx context.Context, q querier, rt root, name, want string, gateway bool, approvalID, why, cost string) (resolved, string, error) {
+	p, err := b.principals(ctx, q, rt.AccountID, rt.Owner)
 	if err != nil {
-		return Lease{}, err
+		return resolved{}, "", err
 	}
 	run := rt.Owner.args()
 	var requested *string
-	err = b.DB.QueryRow(ctx, `SELECT delivery FROM secret_requests
+	err = q.QueryRow(ctx, `SELECT delivery FROM secret_requests
 		WHERE run_id = $1::uuid AND name = $2`,
 		run, name).Scan(&requested)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return Lease{}, &DeniedError{Reason: name + " was not requested by this run's workflow or repository"}
+		return resolved{}, "", &DeniedError{Reason: name + " was not requested by this run's workflow or repository"}
 	}
 	if err != nil {
-		return Lease{}, err
+		return resolved{}, "", err
 	}
 	req := ""
 	if requested != nil {
 		req = *requested
 	}
-	r, err := b.resolve(ctx, b.DB, rt.AccountID, p, name, req)
+	r, err := b.resolve(ctx, q, rt.AccountID, p, name, req)
 	if err != nil {
-		return Lease{}, err
+		return resolved{}, "", err
 	}
 	switch {
 	case r.Engine == "github_app":
-		return Lease{}, &DeniedError{Reason: name + " is a GitHub repository, not a secret: git reaches it through intelligence git-credential or the gateway's /git/ route"}
+		return resolved{}, "", &DeniedError{Reason: name + " is a GitHub repository, not a secret: git reaches it through intelligence git-credential or the gateway's /git/ route"}
 	case r.Engine == "pdw":
-		return Lease{}, &DeniedError{Reason: name + " is PDW: the broker mints a PDW token for the gateway's /pdw/ route, never a value"}
+		return resolved{}, "", &DeniedError{Reason: name + " is PDW: the broker mints a PDW token for the gateway's /pdw/ route, never a value"}
 	case gateway && r.delivery != "proxy":
-		return Lease{}, &DeniedError{Reason: name + " is granted as " + r.delivery + ", not to the gateway"}
+		return resolved{}, "", &DeniedError{Reason: name + " is granted as " + r.delivery + ", not to the gateway"}
 	case !gateway && r.delivery == "proxy":
-		return Lease{}, &DeniedError{Reason: name + " is proxy only: the gateway injects it, and it never enters the container"}
+		return resolved{}, "", &DeniedError{Reason: name + " is proxy only: the gateway injects it, and it never enters the container"}
 	case !gateway && want != "" && want != r.delivery:
-		return Lease{}, &DeniedError{Reason: name + " is granted as " + r.delivery + ", not " + want}
+		return resolved{}, "", &DeniedError{Reason: name + " is granted as " + r.delivery + ", not " + want}
 	}
 	useID := ""
 	switch r.approval {
 	case "per_run":
-		id, status, err := b.runApproval(ctx, b.DB, rt.AccountID, rt.Owner, r.ID, why, cost)
+		id, status, err := b.runApproval(ctx, q, rt.AccountID, rt.Owner, r.ID, why, cost)
 		if err != nil {
-			return Lease{}, err
+			return resolved{}, "", err
 		}
 		switch status {
 		case "pending":
-			return Lease{}, &PendingError{ApprovalID: id, Scope: "per_run"}
+			return resolved{}, "", &PendingError{ApprovalID: id, Scope: "per_run"}
 		case "denied":
-			return Lease{}, &DeniedError{Reason: name + " was denied for this run"}
+			return resolved{}, "", &DeniedError{Reason: name + " was denied for this run"}
 		}
 	case "per_use":
-		useID, err = b.useApproval(ctx, rt, r.ID, approvalID, name, why, cost)
+		useID, err = b.useApproval(ctx, q, rt, r.ID, approvalID, name, why, cost)
 		if err != nil {
-			return Lease{}, err
+			return resolved{}, "", err
 		}
+	}
+	return r, useID, nil
+}
+
+func (b *Broker) authorize(ctx context.Context, rt root, check recheck, name, want string, gateway bool, approvalID, why, cost string) (Lease, error) {
+	r, useID, err := b.policy(ctx, b.DB, rt, name, want, gateway, approvalID, why, cost)
+	if err != nil {
+		return Lease{}, err
 	}
 	var eng Engine
 	if r.Engine == "static" {
@@ -549,12 +603,50 @@ func (b *Broker) authorize(ctx context.Context, rt root, name, want string, gate
 	if err != nil {
 		return Lease{}, err
 	}
-	l := Lease{Name: r.Name, Value: val, Delivery: r.delivery}
-	if gateway {
-		l.ProxyRule = r.ProxyRule
-	}
-	now := b.now()
+	var l Lease
 	err = pgx.BeginFunc(ctx, b.DB, func(tx pgx.Tx) error {
+		// The vault read may have been slow: decide again, as of now, before anything is recorded.
+		now := b.now()
+		cur, err := check(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if cur.ID != rt.ID {
+			return ErrUnauthorized
+		}
+		use := approvalID
+		if useID != "" {
+			use = useID // the approval this delivery took: still approved and unused
+		}
+		r2, useID2, err := b.policy(ctx, tx, cur, name, want, gateway, use, why, cost)
+		if err != nil {
+			return err
+		}
+		if r2.ID != r.ID || r2.Engine != r.Engine || r2.VaultItemID != r.VaultItemID || r2.Field != r.Field {
+			return &DeniedError{Reason: name + " changed in the catalog while it was read: ask again"}
+		}
+		r, useID, rt = r2, useID2, cur
+		l = Lease{Name: r.Name, Value: val, Delivery: r.delivery}
+		if gateway {
+			l.ProxyRule = r.ProxyRule
+		}
+		// The latest a lease of this entry may end: the catalog's lease length, the run credential's
+		// hard expiry and the picked grant's deadline. A live lease that ends later (delivered under a
+		// grant since revoked or replaced, or before the catalog's lease was shortened) is ended now.
+		bound := now.Add(r.MaxLease)
+		if rt.HardExpiresAt.Before(bound) {
+			bound = rt.HardExpiresAt
+		}
+		if g := r.grant.ExpiresAt; g != nil && g.Before(bound) {
+			bound = *g
+		}
+		if _, err := tx.Exec(ctx, `UPDATE derived_credentials SET revoked_at = $4
+			WHERE run_credential_id = $1::uuid AND kind = 'vault_secret' AND upstream_ref = $2 AND delivery = $3
+			  AND revoked_at IS NULL AND expires_at > $4
+			  AND expires_at > least(minted_at + make_interval(secs => $5), $6, coalesce($7, 'infinity'::timestamptz))`,
+			rt.ID, r.ID, r.delivery, now, r.MaxLease.Seconds(), rt.HardExpiresAt, r.grant.ExpiresAt); err != nil {
+			return err
+		}
 		if useID != "" {
 			tag, err := tx.Exec(ctx, `UPDATE secret_approvals SET used_at = $2
 				WHERE id = $1::uuid AND status = 'approved' AND scope = 'per_use' AND used_at IS NULL`, useID, now)
@@ -565,20 +657,18 @@ func (b *Broker) authorize(ctx context.Context, rt root, name, want string, gate
 				return &DeniedError{Reason: "approval " + useID + " was already used"}
 			}
 		} else {
-			// Once per run: a live lease of the same entry and delivery is delivered again.
+			// Once per run: a live lease of the same entry and delivery, within the bound, is
+			// delivered again.
 			err := tx.QueryRow(ctx, `SELECT id::text, expires_at FROM derived_credentials
 				WHERE run_credential_id = $1::uuid AND kind = 'vault_secret' AND upstream_ref = $2 AND delivery = $3
-				  AND revoked_at IS NULL AND expires_at > $4
-				ORDER BY minted_at DESC LIMIT 1`, rt.ID, r.ID, r.delivery, now).Scan(&l.CredentialID, &l.ExpiresAt)
+				  AND revoked_at IS NULL AND expires_at > $4 AND expires_at <= $5
+				ORDER BY minted_at DESC LIMIT 1`, rt.ID, r.ID, r.delivery, now, bound).Scan(&l.CredentialID, &l.ExpiresAt)
 			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 				return err
 			}
 		}
 		if l.CredentialID == "" {
-			l.ExpiresAt = now.Add(r.MaxLease)
-			if rt.HardExpiresAt.Before(l.ExpiresAt) {
-				l.ExpiresAt = rt.HardExpiresAt
-			}
+			l.ExpiresAt = bound
 			if err := tx.QueryRow(ctx, `INSERT INTO derived_credentials
 				(account_id, run_credential_id, kind, host, upstream_ref, delivery, minted_at, expires_at)
 				VALUES ($1, $2::uuid, 'vault_secret', $3, $4, $5, $6, $7) RETURNING id::text`,
@@ -612,13 +702,13 @@ func (b *Broker) authorize(ctx context.Context, rt root, name, want string, gate
 
 // useApproval finds the per_use approval a delivery of catalog entry id uses: the one named, or
 // any approved and unused; else it asks for one (pending). It returns the approved approval's id.
-func (b *Broker) useApproval(ctx context.Context, rt root, catalogID, approvalID, name, why, cost string) (string, error) {
+func (b *Broker) useApproval(ctx context.Context, q querier, rt root, catalogID, approvalID, name, why, cost string) (string, error) {
 	run := rt.Owner.args()
 	owner := `catalog_id = $1 AND run_id = $2::uuid AND scope = 'per_use'`
 	if approvalID != "" {
 		var status string
 		var used bool
-		err := b.DB.QueryRow(ctx, `SELECT status, used_at IS NOT NULL FROM secret_approvals WHERE `+owner+` AND id = $3::uuid`,
+		err := q.QueryRow(ctx, `SELECT status, used_at IS NOT NULL FROM secret_approvals WHERE `+owner+` AND id = $3::uuid`,
 			catalogID, run, approvalID).Scan(&status, &used)
 		switch {
 		case errors.Is(err, pgx.ErrNoRows):
@@ -635,7 +725,7 @@ func (b *Broker) useApproval(ctx context.Context, rt root, catalogID, approvalID
 		return approvalID, nil
 	}
 	var id, status string
-	err := b.DB.QueryRow(ctx, `SELECT id::text, status FROM secret_approvals WHERE `+owner+`
+	err := q.QueryRow(ctx, `SELECT id::text, status FROM secret_approvals WHERE `+owner+`
 		AND (status = 'pending' OR (status = 'approved' AND used_at IS NULL))
 		ORDER BY status = 'approved' DESC, requested_at LIMIT 1`, catalogID, run).Scan(&id, &status)
 	switch {
@@ -646,11 +736,11 @@ func (b *Broker) useApproval(ctx context.Context, rt root, catalogID, approvalID
 	case !errors.Is(err, pgx.ErrNoRows):
 		return "", err
 	}
-	if _, err := b.DB.Exec(ctx, `INSERT INTO secret_approvals (account_id, catalog_id, run_id, scope, why, cost_estimate)
+	if _, err := q.Exec(ctx, `INSERT INTO secret_approvals (account_id, catalog_id, run_id, scope, why, cost_estimate)
 		VALUES ($1, $2, $3, 'per_use', $4, $5) ON CONFLICT DO NOTHING`, rt.AccountID, catalogID, run, why, cost); err != nil {
 		return "", err
 	}
-	if err := b.DB.QueryRow(ctx, `SELECT id::text FROM secret_approvals WHERE `+owner+` AND status = 'pending'`,
+	if err := q.QueryRow(ctx, `SELECT id::text FROM secret_approvals WHERE `+owner+` AND status = 'pending'`,
 		catalogID, run).Scan(&id); err != nil {
 		return "", err
 	}

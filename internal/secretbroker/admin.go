@@ -351,8 +351,10 @@ func (a *Admin) Grant(ctx context.Context, account int64, by string, g GrantSpec
 	return id, err
 }
 
-// RevokeGrant ends the account's grant id. Deliveries already made keep their lease until it
-// ends; no new one is made.
+// RevokeGrant ends the account's grant id: from now, no delivery is made under it (the broker
+// decides each delivery as it comes, and a live lease is no authority for another). It cannot recall
+// a value already handed over: one in a container stays there until the process ends, and a static
+// key works upstream until it is rotated.
 func (a *Admin) RevokeGrant(ctx context.Context, account int64, by, id string) error {
 	if !isUUID(id) || by == "" {
 		return ErrNotFound
