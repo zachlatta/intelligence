@@ -717,6 +717,23 @@ func TestSavedWorkflowsKeepResultsOutOfPublicRepositories(t *testing.T) {
 	}
 }
 
+// publicRepoExamplesRule is how builders learn, before the public gate, to keep real details
+// out of the examples and wording inside a change.
+const publicRepoExamplesRule = "In tests, fixtures, examples, comments, docs and commit messages, use invented generic values " +
+	"(example.com, Example Portal, user@example.com, synthetic UUIDs); never copy people, sites, hostnames, ids, tokens, " +
+	"counts, dates or wording from the task, from Zach or from production data."
+
+func TestPublicRepositoryRuleTellsBuildersToUseInventedExamples(t *testing.T) {
+	t.Parallel()
+	if !strings.Contains(PublicRepoRule, publicRepoExamplesRule) {
+		t.Fatalf("public repository rule misses the examples rule:\n%s", PublicRepoRule)
+	}
+	p := mustOrchestratorPrompt(t, "Starting", Starting, Vars{Run: "run-1", Repo: "/srv/dev/app"})
+	if n := strings.Count(p, publicRepoExamplesRule); n != 1 {
+		t.Fatalf("the examples rule occurs %d times in the orchestrator prompt, want once", n)
+	}
+}
+
 func TestTheStartingWorkflowChecksPublicRepositoriesBeforeLanding(t *testing.T) {
 	t.Parallel()
 	i := Starting.Index("public")
