@@ -4302,6 +4302,14 @@ make base-images # pinned and upstream base image digests, and BusyBox in postgr
 make run        # http://localhost:8080 (needs DATABASE_URL and READONLY_DATABASE_URL)
 ```
 
+The V2 rehearsal (`TestV2Rehearsal` in `internal/web`) is skipped unless
+`INTELLIGENCE_V2_REHEARSAL_IMAGE` names a runtime image. With it set, the test runs V2 runs end to
+end on this host's Docker: the real image with this checkout's runner, a throwaway bare repository
+as origin, a test database and a sidecar gateway. It covers scoped access, a fresh clone, gateway
+token renewal, restore, model quota, the gate, the land and every way a run ends, and checks that
+this host's own containers, networks, runner configuration and run fence are unchanged.
+`INTELLIGENCE_V2_REHEARSAL_BINARY` runs an older runner binary in the containers instead.
+
 The image build runs the suite again in the Dockerfile's `test` stage, on Alpine, where
 `sha256sum`, `sed`, `grep`, `tar`, `find` and the other tools are BusyBox's, not GNU's. A test that
 runs a shell script can pass on a GNU host and fail there, and then no image is built and nothing

@@ -45,6 +45,13 @@ type v2Rig struct {
 
 func newV2Rig(t *testing.T) *v2Rig {
 	t.Helper()
+	return newV2RigWith(t, nil)
+}
+
+// newV2RigWith is newV2Rig with host-a's runner configured by setup, given the rig's repository
+// (its bare origin's directory) before the runner starts.
+func newV2RigWith(t *testing.T, setup func(c *runner.HostConfig, bare string)) *v2Rig {
+	t.Helper()
 	s3 := newFakeS3(t)
 	gc := &fakeGitCreds{}
 	d := dbtest.New(t)
@@ -82,10 +89,14 @@ func newV2Rig(t *testing.T) *v2Rig {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(state) })
 	copies, tools := t.TempDir(), t.TempDir()
-	m, err := runner.NewManager(runner.HostConfig{StateDir: state, TranscriptDir: copies, ToolsDir: tools, Server: srv.URL, Key: func() (string, error) { return key, nil },
+	cfg := runner.HostConfig{StateDir: state, TranscriptDir: copies, ToolsDir: tools, Server: srv.URL, Key: func() (string, error) { return key, nil },
 		Client: s3.srv.Client(), Engine: eng, Network: nw, Policy: netfw.GatewayPolicy(netip.AddrFrom4([4]byte{203, 0, 113, 9})),
 		GatewayURL: "https://gateway.invalid:8443", GitName: "Run", GitEmail: "run@example.com", ReadyTimeout: 30 * time.Second,
-		Heartbeat: time.Hour, Logf: t.Logf})
+		Heartbeat: time.Hour, Logf: t.Logf}
+	if setup != nil {
+		setup(&cfg, bare)
+	}
+	m, err := runner.NewManager(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
