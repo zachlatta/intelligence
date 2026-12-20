@@ -257,20 +257,36 @@ func TestThisRepositorysGatesParse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The gates: preflight (public, so landing runs it on the rebased range) and the heavy suite.
 	checks, err := ParseGates(src)
-	if err != nil || len(checks) != 2 || checks[0].Name != "preflight" || checks[1].Run != "make test" || !checks[1].Heavy {
+	want := []GateCheck{
+		{Name: "preflight", Run: "make preflight", Timeout: 10 * time.Minute, Required: true, Public: true},
+		{Name: "test", Run: "make test", Timeout: 45 * time.Minute, Heavy: true, Required: true},
+	}
+	if err != nil || len(checks) != len(want) {
 		t.Fatalf("%+v %v", checks, err)
 	}
-	// Any deploy verification it declares is report-only: Intelligence never reverts itself.
+	for i, c := range checks {
+		if c != want[i] {
+			t.Fatalf("check %d: %+v, want %+v", i, c, want[i])
+		}
+	}
+	// Every land is verified against the Intelligence server itself (README, Deploy verification
+	// (V2)): its own health through the run's agent socket, reported and never reverted, for long
+	// enough that the production image build (the whole suite again) and its rollout fit, and no
+	// longer than the cap.
 	cfg, err := ParseGatesConfig(src)
-	if err != nil || (cfg.Deploy != nil && (cfg.Deploy.VersionURL != SelfDeployURL || cfg.Deploy.OnFailure != DeployReport)) {
+	if err != nil || cfg.Deploy == nil {
 		t.Fatalf("deploy %+v %v", cfg.Deploy, err)
 	}
-	// The configuration it is to declare once this binary is deployed (README, Deploy verification
-	// (V2)): the runners of a deploy before it refuse SelfDeployURL, so it lands on its own.
-	cfg, err = ParseGatesConfig(append([]byte("deploy_version_url: "+SelfDeployURL+"\ndeploy_timeout: 90m\ndeploy_on_failure: report\n"), src...))
-	if err != nil || cfg.Deploy == nil || cfg.Deploy.VersionURL != SelfDeployURL || cfg.Deploy.Timeout != 90*time.Minute || len(cfg.Checks) != 2 {
-		t.Fatalf("self deploy %+v %v", cfg.Deploy, err)
+	if d := *cfg.Deploy; d != (DeployConfig{VersionURL: SelfDeployURL, Timeout: SelfDeployTimeout, OnFailure: DeployReport}) {
+		t.Fatalf("deploy %+v", d)
+	}
+	if SelfDeployTimeout <= DefaultDeployTimeout || SelfDeployTimeout >= MaxDeployTimeout {
+		t.Fatalf("deploy_timeout %s: want between the default %s and the cap %s", SelfDeployTimeout, DefaultDeployTimeout, MaxDeployTimeout)
+	}
+	if len(cfg.smokeChecks()) != 0 {
+		t.Fatalf("smoke checks %+v", cfg.smokeChecks())
 	}
 }
 
@@ -442,3 +458,6 @@ func TestRebaseOfTellsRepeatedBlocksApart(t *testing.T) {
 		t.Fatal("the reviewed edit, rebased, is not covered")
 	}
 }
+
+// SelfDeployTimeout is this repository's own deploy_timeout (.intelligence/gates.yaml).
+const SelfDeployTimeout = 90 * time.Minute

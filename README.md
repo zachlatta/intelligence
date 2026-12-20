@@ -2790,8 +2790,14 @@ it, `internal/runner/verify.go` verifies. A repository that declares none of it 
   why the last poll failed. A later commit counts only by its full id, once the base branch
   confirms it has the landed one. Smoke checks get `INTELLIGENCE_DEPLOY_URL=intelligence:healthz`.
   The runners of a deploy from before this was added refuse the value (a bad file fails the
-  checks), so the Intelligence repository declares it in a land of its own, after the change
-  that added it is deployed and no V2 run on it started before that deploy is still live.
+  checks), so the Intelligence repository declared it in a land of its own, once the server, the
+  CLI and the V2 runners reported the release that added it and no V2 run started before it was
+  still live. Its `.intelligence/gates.yaml` now names `deploy_version_url: intelligence:healthz`,
+  `deploy_timeout: 90m` (long enough for the production image build, which runs the whole suite
+  again, and its rollout; the host's verify command lives 2 hours with the margin) and
+  `deploy_on_failure: report`, beside its unchanged `preflight` and heavy `test` checks;
+  `TestThisRepositorysGatesParse` requires exactly that, and the self-deploy tests verify with
+  those very lines.
 - **Waiting for the deploy.** When a land lands and its gates.yaml names a URL, the server keeps a
   `repo_deploy_verifications` row (status `verifying`), records a `deploy_verifying` event, queues
   `run_container_verify` (`runId`, `sha`, `base`, `verificationId`; it lives the timeout, the smoke

@@ -108,10 +108,32 @@ type selfRig struct {
 	sock   string
 }
 
+// shippedDeployKeys is the deploy_ lines of this repository's own gates.yaml, exactly as shipped,
+// so the self-deploy tests verify with its configuration rather than a copy of it.
+func shippedDeployKeys(t *testing.T) string {
+	t.Helper()
+	src, err := os.ReadFile(filepath.Join("..", "..", GatesFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var keys strings.Builder
+	for _, line := range strings.Split(string(src), "\n") {
+		if strings.HasPrefix(line, "deploy_") {
+			keys.WriteString(line + "\n")
+		}
+	}
+	return keys.String()
+}
+
 func newSelfRig(t *testing.T, first healthStep) *selfRig {
 	t.Helper()
 	f := newFakeServer(t, first)
-	g := newLandRig(t, "deploy_version_url: intelligence:healthz\nchecks:\n  - {name: readme, run: test -f README.md}\n")
+	gates := shippedDeployKeys(t) + "checks:\n  - {name: readme, run: test -f README.md}\n"
+	cfg, err := ParseGatesConfig([]byte(gates))
+	if err != nil || cfg.Deploy == nil || *cfg.Deploy != (DeployConfig{VersionURL: SelfDeployURL, Timeout: SelfDeployTimeout, OnFailure: DeployReport}) {
+		t.Fatalf("the shipped deploy keys %q: %+v %v", gates, cfg.Deploy, err)
+	}
+	g := newLandRig(t, gates)
 	return &selfRig{landRig: g, server: f, sock: selfSock(t, f.srv.URL)}
 }
 
@@ -342,7 +364,7 @@ func TestRunVerifySelfFailedDeploy(t *testing.T) {
 	} {
 		s.server.set(c.step)
 		res := s.verifySelf(l.Landed, l.Base, 200*time.Millisecond)
-		if res.Outcome != VerifyTimedOut || res.Revert != "" || !strings.Contains(res.Detail, c.want) {
+		if res.Outcome != VerifyTimedOut || res.Policy != DeployReport || res.Revert != "" || res.NoRevert != "" || !strings.Contains(res.Detail, c.want) {
 			t.Errorf("%s: verify %+v", name, res)
 		}
 	}
@@ -356,7 +378,8 @@ func TestRunVerifySelfTimesOut(t *testing.T) {
 	start := time.Now()
 	res := s.verifySelf(l.Landed, l.Base, 300*time.Millisecond)
 	if res.Outcome != VerifyTimedOut || time.Since(start) < 300*time.Millisecond || res.Polls < 2 ||
-		!strings.Contains(res.Detail, "the last poll failed") || !strings.Contains(res.Detail, "502") {
+		!strings.Contains(res.Detail, "the last poll failed") || !strings.Contains(res.Detail, "502") ||
+		res.Policy != DeployReport || res.Revert != "" || res.NoRevert != "" || !res.Failed() {
 		t.Fatalf("verify %+v", res)
 	}
 	// No agent socket at all: the same, never a fetch elsewhere.

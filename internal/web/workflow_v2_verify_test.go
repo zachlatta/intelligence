@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -12,6 +14,7 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/runner"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -182,6 +185,51 @@ func TestV2DeployVerificationTimesOutAndReports(t *testing.T) {
 	}
 	if code, msg := g.sockMove(r.id, r.orch, `{"move":"next","summary":"reported"}`); code != http.StatusOK {
 		t.Fatalf("next after reporting: %d %s", code, msg)
+	}
+}
+
+// This repository's own deploy verification, as its gates.yaml ships it: a land verifies against
+// the Intelligence server itself (intelligence:healthz), under the report policy, for its
+// deploy_timeout, and the host's verify command lives that long and the margin, no longer.
+func TestV2SelfDeployVerificationUsesTheShippedConfig(t *testing.T) {
+	t.Parallel()
+	src, err := os.ReadFile(filepath.Join("..", "..", runner.GatesFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var keys strings.Builder
+	for _, line := range strings.Split(string(src), "\n") {
+		if strings.HasPrefix(line, "deploy_") {
+			keys.WriteString(line + "\n")
+		}
+	}
+	g, runs := landRigWith(t, 1, keys.String()+"checks:\n  - {name: readme, run: test -f README.md}\n")
+	ctx := t.Context()
+	r := runs[0]
+	g.landOne(r, "add a", map[string]string{"a.txt": "a\n"})
+	held := g.deliverHolding(hostclient.RunContainerVerifyKind)
+	if g.landStatuses()["landed"] != 1 || len(held) != 1 || g.verificationStatuses()["verifying"] != 1 {
+		t.Fatalf("after the land: %v, %d verify commands, %v", g.landStatuses(), len(held), g.verificationStatuses())
+	}
+	var url, policy, sha string
+	var timeout int
+	if err := g.d.Owner.QueryRow(ctx, `SELECT version_url, policy, timeout_seconds, sha FROM repo_deploy_verifications WHERE run_id = $1`, r.id).
+		Scan(&url, &policy, &timeout, &sha); err != nil {
+		t.Fatal(err)
+	}
+	if url != runner.SelfDeployURL || policy != runner.DeployReport || timeout != int((90*time.Minute)/time.Second) || sha != g.remoteGit("rev-parse", "main") {
+		t.Fatalf("verification: %s %s %ds %s", url, policy, timeout, sha)
+	}
+	var lives time.Duration
+	if err := g.d.Owner.QueryRow(ctx, `SELECT extract(epoch FROM expires_at - created_at)::bigint * 1000000000 FROM commands WHERE id = $1`, held[0].ID).
+		Scan(&lives); err != nil {
+		t.Fatal(err)
+	}
+	if lives != 2*time.Hour {
+		t.Fatalf("the verify command lives %s", lives)
+	}
+	if msg := g.lastMessageTo(r.orch, "Landed %"); !strings.Contains(msg, "verifies the deploy") || !strings.Contains(msg, runner.SelfDeployURL) {
+		t.Fatalf("the landed message: %s", msg)
 	}
 }
 
