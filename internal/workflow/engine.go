@@ -1191,7 +1191,14 @@ func projectStartArgs(ctx context.Context, tx pgx.Tx, r run) (json.RawMessage, e
 }
 
 func (e *Engine) orchestratorStartArgs(ctx context.Context, tx pgx.Tx, r run) (json.RawMessage, error) {
-	d, err := e.fillModels(ctx, tx, r, 0)
+	// A V2 run's orchestrator also starts again in each new container generation (a restore after
+	// Resume, a lost host, a restarted container): it goes on from the step the run is on, with
+	// that step's models filled. A V1 run starts at step 0 unless rescheduled (below).
+	start := 0
+	if r.Runtime == RuntimeContainer && r.Step >= 0 && r.Step < len(r.Def.Steps) {
+		start = r.Step
+	}
+	d, err := e.fillModels(ctx, tx, r, start)
 	if err != nil {
 		return nil, err
 	}
@@ -1208,6 +1215,7 @@ func (e *Engine) orchestratorStartArgs(ctx context.Context, tx pgx.Tx, r run) (j
 	} else if sec != "" {
 		v.LaunchSecrets = sec
 	}
+	v.StartStep = start
 	if d.Trigger == TriggerEmail || d.Trigger == TriggerVoiceMemo {
 		live, err := liveRuns(ctx, tx, r.Account, r.ID)
 		if err != nil {
