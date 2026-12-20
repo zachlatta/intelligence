@@ -4324,9 +4324,23 @@ the archived workspace through Paseo's recovery protocol before refreshing the a
 before sending the prompt (agent inspection, workspace recovery or refresh) permits a cold start;
 the failed command's result records `notDelivered` and `failureStage`. Failures during the send
 remain uncertain and cannot start a second agent. An older run or a run without an orchestrator
-also starts cold. All these follow-ups include
-the thread's sent messages as verbatim decoded text/HTML MIME bodies and the earlier runs' notes
-and events. Gmail read failures retry intake rather than losing that context.
+also starts cold.
+
+Only a V1 run whose workflow is still V1 is resumed (one V1 version to the next still resumes, on
+the earlier version). A follow-up, by email or from the run page, to a finished run on another
+runtime than its workflow's current version (V1 to V2, V2 to V2, or V2 back to V1) starts a new run
+of the current version on its runtime: a V2 one waits in its pool for a container host as any V2
+run does, and while the server has the V2 runtime off, or no container host could ever take it,
+it is refused (the email is kept as ignored with why; the run page gets the error), never resumed
+on V1. Nothing of the earlier run's agent, workspace, run credential or answers carries over;
+its `email_cold_start` event names both runtimes and versions. A model named in the email or chosen
+on the run page is checked where the new run starts: the workflow's host for V1, the account's
+hosts for V2. Runs live at the switch keep their own version and runtime.
+
+All these follow-ups include the thread's earlier requests (from `emails`), its sent messages as
+verbatim decoded text/HTML MIME bodies and the earlier runs' notes and events; a run page follow-up
+includes the earlier run's request and notes. Gmail read failures retry intake rather than losing
+that context.
 `workflow_run_events` records `email_continuation_requested`, `email_continued`, or `email_cold_start`;
 continuation events expose `continued_run_id` for SQL review, and the run page links the earlier run. A delivery error or expiry that might
 have sent the prompt fails the follow-up visibly rather than launching a second answering agent.

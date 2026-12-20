@@ -26,7 +26,10 @@ const EmailReplyRule = `For follow-up email replies, compare your answer with ea
 	`Read the entire thread before answering. Answer this new email once; earlier sent answers do not count as delivery of this follow-up. Pass these rules to every worker.`
 
 // ContinueEmailTx reserves a separate request/answer lifecycle with the same agent,
-// on the earlier workflow version. Admission and startup use the ordinary engine paths.
+// on the earlier workflow version. Admission and startup use the ordinary engine paths. It
+// continues only a V1 (paseo) run whose workflow is still on V1: after a switch of runtime the
+// follow-up must start fresh on the current version (ok false), never keep the old environment.
+// One V1 version to the next still resumes, as it always has.
 func (e *Engine) ContinueEmailTx(ctx context.Context, tx pgx.Tx, account int64, previous, input string, requestedAt time.Time) (string, bool, error) {
 	if err := agenttext.Validate(input); err != nil {
 		return "", false, credentialRefusal(err)
@@ -58,6 +61,13 @@ func (e *Engine) ContinueEmailTx(ctx context.Context, tx pgx.Tx, account int64, 
 	}
 	// Only a paseo run's orchestrator can be continued here; a container run's follow-up starts cold.
 	if r.Runtime != RuntimePaseo || finished == nil || !finished.After(e.Now().Add(-24*time.Hour)) || r.Orchestrator == "" || (r.Status != Succeeded && r.Status != Failed && r.Status != Canceled) {
+		return "", false, nil
+	}
+	current, err := currentRuntimeTx(ctx, tx, account, r.WorkflowID)
+	if err != nil {
+		return "", false, err
+	}
+	if current != r.Runtime {
 		return "", false, nil
 	}
 	estimate, err := repositoryMemory(ctx, tx, account, r.Host, r.WorkflowID, r.Repo, true)
@@ -215,9 +225,75 @@ func (e *Engine) emailContinued(ctx context.Context, tx pgx.Tx, r run, c fleet.C
 }
 
 // EmailColdStartTx records that follow-up run started a new orchestrator although it replies
-// to previous, which finished too long ago or had no orchestrator to resume.
+// to previous, which finished too long ago, had no orchestrator to resume, or ran on another
+// runtime than the workflow's current version.
 func (e *Engine) EmailColdStartTx(ctx context.Context, tx pgx.Tx, account int64, run, previous string) error {
-	return e.EmailColdStartReasonTx(ctx, tx, account, run, previous, fmt.Sprintf("New orchestrator: run %s finished over 24 hours ago or had none.", previous))
+	reason := fmt.Sprintf("New orchestrator: run %s finished over 24 hours ago or had none.", previous)
+	var prevRuntime, nextRuntime string
+	var prevVersion, nextVersion int
+	err := tx.QueryRow(ctx, `SELECT p.runtime, p.version, n.runtime, n.version FROM workflow_runs p, workflow_runs n
+		WHERE p.id = $1 AND p.account_id = $3 AND n.id = $2 AND n.account_id = $3`, previous, run, account).Scan(&prevRuntime, &prevVersion, &nextRuntime, &nextVersion)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+	if err == nil && prevRuntime != nextRuntime {
+		reason = fmt.Sprintf("New orchestrator on %s: run %s ran on %s (workflow version %d); the workflow is now %s (version %d), so this follow-up started fresh there. No agent, workspace, access or sent answer of run %s carries over; earlier sent answers and run notes are in the input.",
+			runtimeLabel(nextRuntime), previous, runtimeLabel(prevRuntime), prevVersion, runtimeLabel(nextRuntime), nextVersion, previous)
+	}
+	return e.EmailColdStartReasonTx(ctx, tx, account, run, previous, reason)
+}
+
+// runtimeLabel is how a run page names runtime: V1 (paseo) or V2 (container).
+func runtimeLabel(runtime string) string {
+	if runtime == RuntimeContainer {
+		return "V2"
+	}
+	return "V1"
+}
+
+// currentRuntimeTx is the runtime a new run of workflowID would be on: its current version's.
+// A deleted (or missing) workflow is on no runtime ("").
+func currentRuntimeTx(ctx context.Context, tx pgx.Tx, account int64, workflowID string) (string, error) {
+	d, err := currentDefinitionTx(ctx, tx, account, workflowID)
+	if errors.Is(err, ErrNotFound) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return d.EffectiveRuntime(), nil
+}
+
+func currentDefinitionTx(ctx context.Context, tx pgx.Tx, account int64, workflowID string) (Definition, error) {
+	var raw []byte
+	err := tx.QueryRow(ctx, `SELECT v.definition FROM workflows w JOIN workflow_versions v ON v.workflow_id = w.id AND v.version = w.version
+		WHERE w.id = $1 AND w.account_id = $2 AND w.deleted_at IS NULL`, workflowID, account).Scan(&raw)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Definition{}, ErrNotFound
+	}
+	if err != nil {
+		return Definition{}, err
+	}
+	var d Definition
+	if err := json.Unmarshal(raw, &d); err != nil {
+		return Definition{}, err
+	}
+	return d.normalized(), nil
+}
+
+// FollowUpModelHostTx is the host a model named for a follow-up of workflowID is checked against:
+// where a fresh run of its current version starts. That is the workflow's host for V1 (the
+// account's every host when it is placed), and the account's every host for V2, whose agents
+// call their models through the gateway, not a host's own logins.
+func (e *Engine) FollowUpModelHostTx(ctx context.Context, tx pgx.Tx, account int64, workflowID string) (string, error) {
+	d, err := currentDefinitionTx(ctx, tx, account, workflowID)
+	if err != nil {
+		return "", err
+	}
+	if d.IsV2() || d.Host == HostAuto {
+		return "", nil
+	}
+	return d.Host, nil
 }
 
 // EmailColdStartReasonTx records an email_cold_start event with a custom explanation linking to previous.
@@ -246,11 +322,11 @@ func (e *Engine) FollowUpRun(ctx context.Context, account int64, previous, text,
 	ctx, flushPushes := e.CollectPushes(ctx)
 	var id string
 	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
-		var workflowID, host, status, prevInput string
+		var workflowID, status, prevInput string
 		var deleted bool
-		err := tx.QueryRow(ctx, `SELECT r.workflow_id::text, r.host, r.status, r.input, w.deleted_at IS NOT NULL
+		err := tx.QueryRow(ctx, `SELECT r.workflow_id::text, r.status, r.input, w.deleted_at IS NOT NULL
 			FROM workflow_runs r JOIN workflows w ON w.id = r.workflow_id
-			WHERE r.id = $1 AND r.account_id = $2`, previous, account).Scan(&workflowID, &host, &status, &prevInput, &deleted)
+			WHERE r.id = $1 AND r.account_id = $2`, previous, account).Scan(&workflowID, &status, &prevInput, &deleted)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}
@@ -271,6 +347,10 @@ func (e *Engine) FollowUpRun(ctx context.Context, account int64, previous, text,
 			text, previous, status, prevInput, history)
 		now := e.Now()
 		if strings.TrimSpace(provider) != "" || strings.TrimSpace(model) != "" {
+			host, err := e.FollowUpModelHostTx(ctx, tx, account, workflowID)
+			if err != nil {
+				return err
+			}
 			ov, err := e.ValidateManualModelOverride(ctx, tx, account, host, provider, model)
 			if err != nil {
 				return err

@@ -519,17 +519,19 @@ func (s *Service) reply(ctx context.Context, tx pgx.Tx, account int64, fromZach 
 	}
 	switch status {
 	case workflow.Succeeded, workflow.Failed, workflow.Canceled:
-		history, err := s.followUpHistory(ctx, tx, account, m.ThreadID)
+		history, err := s.followUpHistory(ctx, tx, account, m.ThreadID, m.MessageID)
 		if err != nil {
 			return d, err
 		}
 		input += fmt.Sprintf("\n\nIt replies in the thread of an earlier run of this workflow, %s, which is over (%s).\n\n%s\n\n%s", run, status, workflow.EmailReplyRule, history)
 		requested, _ := mail.ParseDate(m.Date)
-		var prevHost string
-		if err := tx.QueryRow(ctx, "SELECT host FROM workflow_runs WHERE id=$1 AND account_id=$2", run, account).Scan(&prevHost); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		// A named model is checked where the follow-up would start a new orchestrator: on the
+		// workflow's current version and runtime, not the earlier run's host.
+		modelHost, err := s.Engine.FollowUpModelHostTx(ctx, tx, account, wf)
+		if err != nil {
 			return d, err
 		}
-		overrideRes, err := s.Engine.ResolveEmailModelOverride(ctx, tx, account, prevHost, wf, m.Text)
+		overrideRes, err := s.Engine.ResolveEmailModelOverride(ctx, tx, account, modelHost, wf, m.Text)
 		if err != nil {
 			return d, err
 		}
