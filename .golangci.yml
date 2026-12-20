@@ -3,6 +3,8 @@
 # nilaway is not a golangci-lint linter: make lint runs it with `go vet -vettool`.
 version: "2"
 run:
+  # Separate worktrees may hold the two test leases. Wait for the other lint run.
+  allow-serial-runners: true
   # Lint the code that ships and the tests, with the default build tags plus lint (the repo-wide
   # hygiene walks in internal/hygiene and internal/dbtest).
   build-tags:

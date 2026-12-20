@@ -5106,6 +5106,10 @@ make base-images # pinned and upstream base image digests, and BusyBox in postgr
 make run        # http://localhost:8080 (needs DATABASE_URL and READONLY_DATABASE_URL)
 ```
 
+With at least six CPUs available, the local race suite starts alongside the serial checks
+under one capacity lease, with one race package per two CPUs up to six packages. Both must pass. Use `TEST_JOBS=1` to run them sequentially.
+The race suite starts long packages first and includes every package matched by `./...`.
+
 The V2 rehearsal (`TestV2Rehearsal` in `internal/web`) is skipped unless
 `INTELLIGENCE_V2_REHEARSAL_IMAGE` names a runtime image. With it set, the test runs V2 runs end to
 end on this host's Docker: the real image with this checkout's runner, a throwaway bare repository
@@ -5159,12 +5163,14 @@ holds there; it gates no push and no deploy, so a red run is the signal to bump.
 Tests talk to a fake Paseo daemon (`internal/paseo/paseotest`). Database tests get an isolated
 migrated database and read-only role (`internal/dbtest`) on the server in `TEST_DATABASE_URL`,
 which `scripts/with-test-postgres` sets when it is empty. By default, `scripts/with-test-postgres`
-reuses a warm tmpfs-backed Postgres 18 container (`intelligence-test-pg-warm`, published on
-`127.0.0.1:15432`) so repeated runs skip container startup and keep `TEST_DATABASE_URL` stable for
+reuses a warm tmpfs-backed Postgres 18 container based on Debian Bookworm for glibc.
+Docker publishes the container (`intelligence-test-pg-warm`) on
+`127.0.0.1:15432` so repeated runs skip container startup and keep `TEST_DATABASE_URL` stable for
 Go's test cache. Tests connect to the container's address on Docker's bridge network when the host
 can reach it, because the published port goes through `docker-proxy`, which makes every query's
 round trip 2-3x slower; `INTELLIGENCE_TEST_PG_VIA_PORT=1` uses the published port instead. Set `INTELLIGENCE_TEST_PG_EPHEMERAL=1` for a one-shot throwaway container removed on exit (or
-`INTELLIGENCE_TEST_PG_RESET=1` to recreate the warm container). Without Docker (a V2 run
+`INTELLIGENCE_TEST_PG_RESET=1` to recreate the warm container when idle, including to switch
+from Alpine to Bookworm). Without Docker (a V2 run
 container, which is never given the host's socket), or with `INTELLIGENCE_TEST_PG_LOCAL=1`, it runs a
 private Postgres from the server binaries instead (`initdb` on `PATH`, else
 `/usr/lib/postgresql/<major>/bin`, which the runtime image has): its data in its own directory under

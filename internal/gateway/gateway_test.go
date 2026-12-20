@@ -18,8 +18,8 @@ import (
 	"github.com/zachlatta/intelligence/internal/gatewayauth"
 )
 
-// start runs the gateway on loopback ephemeral ports and returns its addresses and its result.
-func start(t *testing.T, ctx context.Context, c Config) (httpAddr, proxyAddr string, done <-chan error) {
+// start runs the gateway on loopback ephemeral ports and returns the HTTP address, proxy listener and result.
+func start(t *testing.T, ctx context.Context, c Config) (httpAddr string, proxy *net.TCPListener, done <-chan error) {
 	t.Helper()
 	httpLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -31,7 +31,7 @@ func start(t *testing.T, ctx context.Context, c Config) (httpAddr, proxyAddr str
 	}
 	ch := make(chan error, 1)
 	go func() { ch <- Serve(ctx, c, httpLn, proxyLn) }()
-	return httpLn.Addr().String(), proxyLn.Addr().String(), ch
+	return httpLn.Addr().String(), proxyLn.(*net.TCPListener), ch
 }
 
 func TestHealthzAnswers(t *testing.T) {
@@ -69,8 +69,8 @@ func TestProxyPortAcceptsThenCloses(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	_, proxyAddr, done := start(t, ctx, Config{DrainTimeout: time.Second})
-	conn, err := net.Dial("tcp", proxyAddr)
+	_, proxy, done := start(t, ctx, Config{DrainTimeout: time.Second})
+	conn, err := net.Dial("tcp", proxy.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,8 +84,14 @@ func TestProxyPortAcceptsThenCloses(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatalf("Serve: %v", err)
 	}
-	if _, err := net.DialTimeout("tcp", proxyAddr, time.Second); err == nil {
-		t.Fatal("proxy port still accepts after shutdown")
+	// Another parallel test may have bound the same ephemeral port by now.
+	// Check the actual listener. A live one would time out or accept a client.
+	_ = proxy.SetDeadline(time.Now())
+	if c, err := proxy.Accept(); !errors.Is(err, net.ErrClosed) {
+		if c != nil {
+			_ = c.Close()
+		}
+		t.Fatalf("Accept after shutdown: %v, want net.ErrClosed", err)
 	}
 }
 
@@ -329,8 +335,8 @@ func TestServeRunsTheConnectProxyAndDrainsIt(t *testing.T) {
 	cp := &ConnectProxy{Verifier: verifier, WhoIs: h.whois, Resolve: h.dns.resolve, AllowPrivate: true, Logf: t.Logf}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	_, proxyAddr, done := start(t, ctx, Config{DrainTimeout: 200 * time.Millisecond, Connect: cp})
-	h.addr = proxyAddr
+	_, proxy, done := start(t, ctx, Config{DrainTimeout: 200 * time.Millisecond, Connect: cp})
+	h.addr = proxy.Addr().String()
 	if resp, _, _ := h.connect(t, "example.com:443", ""); resp.StatusCode != http.StatusProxyAuthRequired {
 		t.Fatalf("unauthenticated CONNECT: %d, want 407", resp.StatusCode)
 	}

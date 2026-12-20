@@ -126,13 +126,16 @@ if [ "${INTELLIGENCE_TEST_PG_LOCAL:-0}" = 1 ] || ! command -v docker >/dev/null 
   exit $?
 fi
 
+# The local suite spends much of its time allocating inside Postgres.
+# Use glibc here, as the Alpine image needs a separate allocator for this load.
+pg_image=postgres:18-bookworm
 if [ "${INTELLIGENCE_TEST_PG_EPHEMERAL:-0}" = 1 ]; then
   name="intelligence-test-pg-$$"
   docker run -d --rm --name "$name" \
     --tmpfs /var/lib/postgresql/18/docker:rw,size=4g \
     --shm-size=1g \
     -e POSTGRES_PASSWORD=test -e POSTGRES_INITDB_ARGS="-c scram_iterations=1" \
-    -p 127.0.0.1::5432 postgres:18-alpine \
+    -p 127.0.0.1::5432 "$pg_image" \
     "${pg_args[@]}" >/dev/null
   trap 'docker stop "$name" >/dev/null 2>&1 || true' EXIT
   for _ in $(seq 1 200); do
@@ -203,7 +206,7 @@ fi
       --tmpfs /var/lib/postgresql/18/docker:rw,size=4g \
       --shm-size=1g \
       -e POSTGRES_PASSWORD=test -e POSTGRES_INITDB_ARGS="-c scram_iterations=1" \
-      -p "127.0.0.1:${port}:5432" postgres:18-alpine \
+      -p "127.0.0.1:${port}:5432" "$pg_image" \
       "${pg_args[@]}" >/dev/null
     for _ in $(seq 1 200); do
       docker exec "$name" pg_isready -U postgres -h 127.0.0.1 >/dev/null 2>&1 && break

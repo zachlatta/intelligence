@@ -37,6 +37,9 @@ func TestDockerTestStagePostgresIsTunedLikeMakeTest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if !strings.Contains(string(script), "pg_image=postgres:18-bookworm") || strings.Count(string(script), `"$pg_image"`) != 2 {
+		t.Error("both local test containers should use the same glibc Postgres image")
+	}
 	stage := dockerStage(t, "test")
 	if !regexp.MustCompile(`--mount=type=tmpfs,target=/run/pgtest\b`).MatchString(stage) {
 		t.Error("the test stage's Postgres data (/run/pgtest) is not on a tmpfs mount")
@@ -208,4 +211,18 @@ func readDockerfile(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return string(b)
+}
+
+// The local race suite should start its longest packages early too, with or
+// without a caller-supplied database. Keep ./... so new packages run as well.
+func TestLocalRaceSuiteStartsSlowPackagesFirst(t *testing.T) {
+	t.Parallel()
+	data, err := os.ReadFile("../../Makefile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !regexp.MustCompile(`(?m)^TEST_PACKAGES := .*\./internal/web .*\./internal/db .*\./\.\.\.$`).Match(data) ||
+		strings.Count(string(data), "go test $(GO_TEST_FLAGS) $(TEST_PACKAGES)") != 2 {
+		t.Error("both local race commands must use the complete, slowest-first package list")
+	}
 }

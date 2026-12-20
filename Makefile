@@ -1,4 +1,4 @@
-.PHONY: test test-suite test-full test-pkg whatsnew-shot test-docker base-images lint lint-go fmt-vet preflight hooks run docker typecheck typecheck-baseline typecheck-if-available build-web check-web-dist test-web gen-web-types
+.PHONY: test test-suite test-checks test-race test-full test-pkg whatsnew-shot test-docker base-images lint lint-go fmt-vet preflight hooks run docker typecheck typecheck-baseline typecheck-if-available build-web check-web-dist test-web gen-web-types
 
 # Canonical Go test flags shared across test-suite, test-full, test-pkg, and lint so Go's test
 # cache hits consistently across targets and worktrees (-trimpath). go vet runs right before go
@@ -13,10 +13,11 @@
 #   GOGC=50 GOMEMLIMIT=384MiB -p 6 -parallel 12:      1287 MiB peak Go RSS (fastest, ~32s @ load 25)
 # Combined with the shared warm Postgres container (~1.6 GiB, bounded by dbtest stale-hash GC),
 # two concurrent suites stay around ~4.2 GiB total RSS.
-# Cap -p at min(6, nproc) and -parallel at min(12, nproc) so a 16-core host runs -p 6 -parallel 12
-# while smaller CI runners (2-4 vCPUs) do not oversubscribe Postgres or starve timing-sensitive tests.
+# When checks overlap, budget one package per two CPUs, up to six. Each package
+# can run many database tests at once. Small CI runners keep serial checks
+# and one package per CPU. Cap per-package parallelism at twelve.
 NPROC := $(shell nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
-GO_TEST_P := $(shell if [ "$(NPROC)" -lt 6 ]; then echo "$(NPROC)"; else echo 6; fi)
+GO_TEST_P := $(shell n=$(NPROC); if [ "$$n" -ge 12 ]; then echo 6; elif [ "$$n" -ge 6 ]; then echo $$((n / 2)); else echo "$$n"; fi)
 GO_TEST_PARALLEL := $(shell if [ "$(NPROC)" -lt 12 ]; then echo "$(NPROC)"; else echo 12; fi)
 GO_TEST_ENV := GORACE=atexit_sleep_ms=0 GOGC=50 GOMEMLIMIT=384MiB
 GO_TEST_FLAGS := -race -trimpath -vet=off -ldflags='-s -w' -p $(GO_TEST_P) -parallel $(GO_TEST_PARALLEL) -timeout=30m
@@ -24,7 +25,7 @@ GO_TEST_FLAGS := -race -trimpath -vet=off -ldflags='-s -w' -p $(GO_TEST_P) -para
 # Repo-wide walk checks live behind the lint build tag so editing a single package does not bust
 # unrelated packages in go test ./..., while make lint / make test / CI still run every check
 # (TestMakeLintRunsEveryLintTest fails when a lint-tagged test is missing here).
-LINT_TESTS := ^(TestRepositoryIsClean|TestRepositoryTracksNoAgentOutput|TestOutgoingCommitsAddNoAgentOutput|TestDockerTypecheckStageCopiesEveryTSConfig|TestBrowserTestsDoNotShellOutToNode|TestNoRestatingDocComments|TestNoServerFormattedClockTimes|TestNoTestWritesScratchInsideTheRepository|TestMakeLintRunsEveryLintTest|TestEveryDatabasePackageClonesATemplate|TestEveryDatabasePackageTestRunsInParallel|TestScriptsUnderTestUseNoGNUOnlyOptions|TestCIRunsTheDockerTestStage|TestDockerTestStagePostgresIsTunedLikeMakeTest|TestDockerTestStagePostgresAllocatesWithJemalloc|TestDockerTestStageMountsTheSource|TestDockerTypeCheckRunsBesideTheTests|TestDockerTestStageRunsTheSlowestPackagesFirst|TestDockerTestStageBuildsTheReleaseBinariesBesideTheTests|TestDockerReleaseBuildsLinuxAmd64Once|TestDockerTestsCompileLikeTheReleaseBinaries|TestDockerfilesPinBaseImagesByDigest|TestUnpinnedBaseImages|TestCIChecksBaseImageDriftWeekly)$$
+LINT_TESTS := ^(TestLocalRaceSuiteStartsSlowPackagesFirst|TestRepositoryIsClean|TestRepositoryTracksNoAgentOutput|TestOutgoingCommitsAddNoAgentOutput|TestDockerTypecheckStageCopiesEveryTSConfig|TestBrowserTestsDoNotShellOutToNode|TestNoRestatingDocComments|TestNoServerFormattedClockTimes|TestNoTestWritesScratchInsideTheRepository|TestMakeLintRunsEveryLintTest|TestEveryDatabasePackageClonesATemplate|TestEveryDatabasePackageTestRunsInParallel|TestScriptsUnderTestUseNoGNUOnlyOptions|TestCIRunsTheDockerTestStage|TestDockerTestStagePostgresIsTunedLikeMakeTest|TestDockerTestStagePostgresAllocatesWithJemalloc|TestDockerTestStageMountsTheSource|TestDockerTypeCheckRunsBesideTheTests|TestDockerTestStageRunsTheSlowestPackagesFirst|TestDockerTestStageBuildsTheReleaseBinariesBesideTheTests|TestDockerReleaseBuildsLinuxAmd64Once|TestDockerTestsCompileLikeTheReleaseBinaries|TestDockerfilesPinBaseImagesByDigest|TestUnpinnedBaseImages|TestCIChecksBaseImageDriftWeekly)$$
 # The lint checks read files and run no concurrent code under test, so they skip -race (3-4x faster).
 LINT_FLAGS = $(filter-out -race,$(GO_TEST_FLAGS))
 
@@ -32,16 +33,25 @@ LINT_FLAGS = $(filter-out -race,$(GO_TEST_FLAGS))
 # scripts/with-test-postgres reuses a warm tmpfs Postgres 18 on 127.0.0.1:15432 (stable URL so
 # Go's test cache hits for unchanged DB packages).
 test:
-	scripts/with-test-capacity $(MAKE) test-suite
+	scripts/with-test-capacity $(MAKE) -j$(TEST_JOBS) test-suite
 
-# Internal target: the supervising test target holds capacity across formatting, vet, lint and Postgres.
-test-suite: typecheck-if-available
+# Keep both jobs under one host lease. Run checks serially alongside the race
+# suite only on larger hosts. Make waits for both and propagates either failure.
+TEST_JOBS := $(shell if [ "$(NPROC)" -ge 6 ]; then echo 2; else echo 1; fi)
+# Start long packages first, as in the image build. Go deduplicates ./... .
+TEST_PACKAGES := ./internal/web ./internal/runner ./internal/db ./internal/dbtest ./internal/devbox ./deploy/devbox ./internal/preflight ./...
+
+test-suite: test-race test-checks
+
+test-checks: typecheck-if-available
 	scripts/skip-unchanged fmt-vet ':(glob)**/*.go' go.mod go.sum Makefile -- $(MAKE) --no-print-directory fmt-vet
 	$(MAKE) --no-print-directory lint
+
+test-race:
 	@if [ -n "$$TEST_DATABASE_URL" ]; then \
-		$(GO_TEST_ENV) go test $(GO_TEST_FLAGS) ./...; \
+		$(GO_TEST_ENV) go test $(GO_TEST_FLAGS) $(TEST_PACKAGES); \
 	else \
-		scripts/with-test-postgres env $(GO_TEST_ENV) go test $(GO_TEST_FLAGS) ./...; \
+		scripts/with-test-postgres env $(GO_TEST_ENV) go test $(GO_TEST_FLAGS) $(TEST_PACKAGES); \
 	fi
 
 # gofmt and go vet over every package. make test skips them when no Go file, go.mod, go.sum or this
@@ -54,7 +64,7 @@ fmt-vet:
 # Forced uncached full run (pre-land / CI): identical flags plus -count=1, and every check runs
 # (INTELLIGENCE_NO_SKIP: scripts/skip-unchanged never skips; CI never skips either).
 test-full:
-	scripts/with-test-capacity env INTELLIGENCE_NO_SKIP=1 $(MAKE) test-suite GO_TEST_FLAGS="$(GO_TEST_FLAGS) -count=1"
+	scripts/with-test-capacity env INTELLIGENCE_NO_SKIP=1 $(MAKE) -j$(TEST_JOBS) test-suite GO_TEST_FLAGS="$(GO_TEST_FLAGS) -count=1"
 
 # Repo-wide lint checks (hygiene scan, tracked/outgoing agent output, doc comments, server clock
 # formatting, dbtest template/parallel checks, GNU-only options in scripts tests run, CI running the
