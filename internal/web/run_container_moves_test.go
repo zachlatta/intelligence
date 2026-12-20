@@ -101,9 +101,22 @@ func TestContainerRunMovesCheckpointAndEndRemoves(t *testing.T) {
 		t.Fatalf("%d checkpoints after a refused move", n)
 	}
 
-	// The run ends: its container is collected and removed.
-	if code, msg := hostMove(t, h, key, run, map[string]string{"move": "done", "summary": "landed"}); code != http.StatusOK {
-		t.Fatalf("done: %d %s", code, msg)
+	// A caller's word that it landed does not end a run with a land step: with no HEAD from the
+	// host and no land by the service, the run's work is not shown delivered.
+	if code, msg := hostMove(t, h, key, run, map[string]string{"move": "done", "summary": "landed"}); code != http.StatusConflict {
+		t.Fatalf("done on the caller's word: %d %s", code, msg)
+	}
+	if n := len(commandsOf(t, d, hostclient.RunContainerRemoveKind)); n != 0 {
+		t.Fatalf("a refused done queued %d removals", n)
+	}
+	// The run ends with nothing to deliver (the host reads no commit past the base branch): its
+	// container is collected and removed.
+	body, _ := json.Marshal(map[string]string{"move": "done", "summary": "nothing changed"})
+	rec := call(t, anon(h), http.MethodPost, "/api/workflow-runs/"+run+"/moves", string(body), map[string]string{"Authorization": "Bearer " + key,
+		runner.AgentsHeader: runner.EncodeRunAgents([]runner.RunAgent{{ID: "agent-1"}}),
+		runner.HeadHeader:   strings.Repeat("ab", 20), runner.AheadHeader: "0", runner.UncommittedHeader: "0"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("done: %d %s", rec.Code, rec.Body)
 	}
 	rm := commandsOf(t, d, hostclient.RunContainerRemoveKind)
 	var a hostclient.RunContainerRemoveArgs

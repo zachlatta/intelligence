@@ -170,6 +170,13 @@ func (e *Engine) decideSignoff(ctx context.Context, tx pgx.Tx, r run, id int64, 
 			return "", err
 		}
 		msg, err := e.move(ctx, tx, r, Move{Move: "next", Summary: "Sign-off approved automatically: " + why})
+		var undelivered *deliveryRefusal
+		if errors.As(err, &undelivered) {
+			// Approved, but its evidence does not show the run's work delivered (delivery.go): the run
+			// stays on the step, and its orchestrator moves on itself once it is.
+			msg, err = fmt.Sprintf("%s\n\nThe sign-off is approved and stays approved, but the run did not move on. When the above is "+
+				"done, intelligence workflow next --run %s.", undelivered.Msg, r.ID), nil
+		}
 		if err != nil {
 			return "", err
 		}
@@ -235,6 +242,8 @@ func (e *Engine) signoffChangeRead(ctx context.Context, c fleet.Command, res hos
 		if c.Status == hostclient.CommandSucceeded && res.RunContainer != nil && res.RunContainer.Checkpoint != nil {
 			change = res.RunContainer.Checkpoint.Change
 			decideCtx = withSignoffHead(ctx, res.RunContainer.Checkpoint.Head) // the commit whose change was read
+			// What the checkpoint held past the base branch: an approval that ends the run needs it.
+			decideCtx = withCheckpointDelivery(decideCtx, res.RunContainer.Checkpoint)
 		}
 		d := signoff.Decide(ctx, signoff.PolicyRisk, false, change, e.classifier())
 		if change == nil && c.Error != "" {

@@ -111,6 +111,14 @@ func (e *headEngine) Exec(_ context.Context, _, _, _ string, argv []string) (Exe
 	e.mu.Lock()
 	e.argv = append(e.argv, argv)
 	e.mu.Unlock()
+	if len(argv) > 6 && argv[0] == "git" {
+		switch argv[6] {
+		case "rev-list":
+			return ExecResult{Output: "2\n"}, nil
+		case "status": // a tracked edit, a renamed file (two records) and a new file
+			return ExecResult{Output: " M report.md\x00R  new.md\x00old.md\x00?? notes.txt\x00"}, nil
+		}
+	}
 	return ExecResult{Output: e.head + "\n"}, nil
 }
 
@@ -120,7 +128,7 @@ func (e *headEngine) Exec(_ context.Context, _, _, _ string, argv []string) (Exe
 func TestAgentSocketStampsHeadOnGateMoves(t *testing.T) {
 	const runID = "11111111-2222-3333-4444-555555555555"
 	head := strings.Repeat("ab", 20)
-	type hit struct{ move, head, agents string }
+	type hit struct{ move, head, agents, ahead, uncommitted string }
 	var mu sync.Mutex
 	var hits []hit
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -128,7 +136,7 @@ func TestAgentSocketStampsHeadOnGateMoves(t *testing.T) {
 		var body map[string]string
 		_ = json.Unmarshal(b, &body)
 		mu.Lock()
-		hits = append(hits, hit{body["move"], r.Header.Get(HeadHeader), r.Header.Get(AgentsHeader)})
+		hits = append(hits, hit{body["move"], r.Header.Get(HeadHeader), r.Header.Get(AgentsHeader), r.Header.Get(AheadHeader), r.Header.Get(UncommittedHeader)})
 		mu.Unlock()
 		_, _ = io.WriteString(w, `{}`)
 	}))
@@ -143,6 +151,8 @@ func TestAgentSocketStampsHeadOnGateMoves(t *testing.T) {
 			strings.NewReader(`{"move":"`+mv+`"}`))
 		req.Header.Set(HeadHeader, strings.Repeat("0", 40))
 		req.Header.Set(AgentsHeader, EncodeRunAgents([]RunAgent{{ID: "forged"}}))
+		req.Header.Set(AheadHeader, "0") // an agent's claim that nothing needs delivering
+		req.Header.Set(UncommittedHeader, "0")
 		resp, err := sock.Client().Do(req)
 		if err != nil {
 			t.Fatal(err)
@@ -153,14 +163,18 @@ func TestAgentSocketStampsHeadOnGateMoves(t *testing.T) {
 		t.Fatalf("hits %+v", hits)
 	}
 	for _, h := range hits[:2] {
-		if h.head != head || h.agents != "" {
-			t.Errorf("%s reached the server with head %q agents %q", h.move, h.head, h.agents)
+		if h.head != head || h.agents != "" || h.ahead != "2" || h.uncommitted != "3" {
+			t.Errorf("%s reached the server with head %q agents %q ahead %q uncommitted %q", h.move, h.head, h.agents, h.ahead, h.uncommitted)
 		}
 	}
-	if hits[2].head != "" || hits[2].agents != "" {
+	if hits[2].head != "" || hits[2].agents != "" || hits[2].ahead != "" || hits[2].uncommitted != "" {
 		t.Errorf("status carried %+v", hits[2])
 	}
-	if len(eng.argv) != 2 || strings.Join(eng.argv[0], " ") != "intelligence runner head" {
+	// HEAD with the runner; what lies past origin's default branch with git itself, so a container
+	// whose mounted runner predates the check answers too.
+	if len(eng.argv) != 6 || strings.Join(eng.argv[0], " ") != "intelligence runner head" ||
+		strings.Join(eng.argv[1], " ") != "git --no-optional-locks -c core.fsmonitor=false -C app rev-list --count HEAD --not refs/remotes/origin/HEAD" ||
+		strings.Join(eng.argv[2], " ") != "git --no-optional-locks -c core.fsmonitor=false -C app status --porcelain=v1 -z --untracked-files=all" {
 		t.Errorf("ran %v", eng.argv)
 	}
 
@@ -171,6 +185,25 @@ func TestAgentSocketStampsHeadOnGateMoves(t *testing.T) {
 	for _, bad := range []string{"", "!!", EncodeRunAgents([]RunAgent{{ID: ""}})} {
 		if _, ok := DecodeRunAgents(bad); ok {
 			t.Errorf("decoded %q", bad)
+		}
+	}
+}
+
+// A checkpoint says what its checkout held past origin's base branch: its bundle (commits HEAD has
+// that the base lacks) and its diff (uncommitted changes, ignored files left out).
+func TestCheckpointDelivery(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		meta Meta
+		want Delivery
+	}{
+		{Meta{}, Delivery{}},
+		{Meta{Bundle: &File{}}, Delivery{Ahead: 1}},
+		{Meta{Diff: &File{}}, Delivery{Uncommitted: 1}},
+		{Meta{Bundle: &File{}, Diff: &File{}}, Delivery{Ahead: 1, Uncommitted: 1}},
+	} {
+		if got := deliveryOf(c.meta); got == nil || *got != c.want {
+			t.Errorf("%+v: %+v, want %+v", c.meta, got, c.want)
 		}
 	}
 }

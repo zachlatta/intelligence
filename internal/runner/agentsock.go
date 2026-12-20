@@ -14,6 +14,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -35,6 +36,12 @@ const maxMoveBody = 8 << 20
 const (
 	HeadHeader   = "X-Intelligence-Runner-Head"   // the run's checkout's HEAD
 	AgentsHeader = "X-Intelligence-Runner-Agents" // the run's agents, base64url JSON []RunAgent
+	// AheadHeader is how many commits the run's HEAD has that origin's base branch lacks, and
+	// UncommittedHeader how many uncommitted changes its checkout has (tracked edits and new files
+	// Git does not ignore); each is absent when the host could not read it. The server's delivery
+	// check rests on them.
+	AheadHeader       = "X-Intelligence-Runner-Ahead"
+	UncommittedHeader = "X-Intelligence-Runner-Uncommitted"
 )
 
 // RunAgent is one agent in a run's container, as its Paseo daemon has it.
@@ -89,7 +96,7 @@ func DecodeRunAgents(v string) ([]RunAgent, bool) {
 
 // runnerReport is the run's HEAD (none without a checkout) and its agents, encoded (none when its
 // Paseo daemon cannot say), read within a few seconds.
-func (m *Manager) runnerReport(ctx context.Context, r *run) (head, agents string) {
+func (m *Manager) runnerReport(ctx context.Context, r *run) (head, agents, ahead, uncommitted string) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	if r.st.Repo != "" && m.cfg.Engine != nil {
@@ -97,6 +104,9 @@ func (m *Manager) runnerReport(ctx context.Context, r *run) (head, agents string
 			if h := strings.TrimSpace(res.Output); shaRE.MatchString(h) {
 				head = h
 			}
+		}
+		if head != "" {
+			ahead, uncommitted = m.deliveryReport(ctx, r)
 		}
 	}
 	if c, err := m.Paseo(ctx, r.st.RunID); err == nil {
@@ -108,7 +118,42 @@ func (m *Manager) runnerReport(ctx context.Context, r *run) (head, agents string
 			agents = EncodeRunAgents(out)
 		}
 	}
-	return head, agents
+	return head, agents, ahead, uncommitted
+}
+
+// deliveryReport reads, with git in the run's container (so a container started before this was
+// added answers too), how many commits HEAD has that origin's base branch lacks and how many
+// uncommitted changes the checkout has, untracked files Git ignores left out. Each is "" when it
+// could not be read.
+func (m *Manager) deliveryReport(ctx context.Context, r *run) (ahead, uncommitted string) {
+	_, name, err := CloneURL(r.st.Repo)
+	if err != nil {
+		return "", ""
+	}
+	base := "refs/remotes/origin/HEAD"
+	if r.st.Base != "" {
+		base = "refs/remotes/origin/" + r.st.Base
+	}
+	gitIn := func(args ...string) (string, bool) {
+		argv := append([]string{"git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", name}, args...)
+		res, err := m.cfg.Engine.Exec(ctx, r.st.Container, m.cfg.User, WorkDir, argv)
+		return res.Output, err == nil && res.ExitCode == 0
+	}
+	if out, ok := gitIn("rev-list", "--count", "HEAD", "--not", base); ok {
+		if n, err := strconv.Atoi(strings.TrimSpace(out)); err == nil && n >= 0 {
+			ahead = strconv.Itoa(n)
+		}
+	}
+	if out, ok := gitIn("status", "--porcelain=v1", "-z", "--untracked-files=all"); ok {
+		n := 0
+		for _, rec := range strings.Split(out, "\x00") {
+			if len(rec) > 3 && rec[2] == ' ' {
+				n++
+			}
+		}
+		uncommitted = strconv.Itoa(n)
+	}
+	return ahead, uncommitted
 }
 
 // agentProxy serves one run container's agent socket. The container never holds the host key or
@@ -190,11 +235,17 @@ func (p agentProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		req.Header.Set(runTokenHeader, root)
 	}
 	if stamp {
-		// What the run's HEAD and agents are, from the host, never from the agent: the server's gate
-		// attestations and reviewer checks rest on them.
-		head, agents := p.m.runnerReport(r.Context(), p.r)
+		// What the run's HEAD, agents and undelivered work are, from the host, never from the agent:
+		// the server's gate attestations, reviewer checks and delivery check rest on them.
+		head, agents, ahead, uncommitted := p.m.runnerReport(r.Context(), p.r)
 		if head != "" {
 			req.Header.Set(HeadHeader, head)
+		}
+		if ahead != "" {
+			req.Header.Set(AheadHeader, ahead)
+		}
+		if uncommitted != "" {
+			req.Header.Set(UncommittedHeader, uncommitted)
 		}
 		if agents != "" {
 			req.Header.Set(AgentsHeader, agents)

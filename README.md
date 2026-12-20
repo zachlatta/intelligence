@@ -2832,9 +2832,13 @@ blocks the move until both are given again at it. V1 runs and their gates are un
   error, the command, exit code, duration, output tail and `rebase_of`); a host that could not run
   them gives one `runner` row of result error. A `gate_checks` run event sums them up.
 - **The run's HEAD and agents come from the host.** The run's agent socket adds
-  `X-Intelligence-Runner-Head` (`intelligence runner head`, the checkout's HEAD) and
+  `X-Intelligence-Runner-Head` (`intelligence runner head`, the checkout's HEAD),
   `X-Intelligence-Runner-Agents` (the agents in the run's Paseo daemon, with each one's parent, as
-  base64url JSON) to each `next`, `skip`, `done`, `back`, `review` and `land` it forwards; it never forwards
+  base64url JSON), `X-Intelligence-Runner-Ahead` (how many commits HEAD has that origin's base
+  branch lacks) and `X-Intelligence-Runner-Uncommitted` (how many uncommitted changes the checkout
+  has, tracked edits and new files Git does not ignore), the last two read with `git` in the
+  container, so one started before they were added answers too, and left out when they cannot be
+  read, to each `next`, `skip`, `done`, `back`, `review` and `land` it forwards; it never forwards
   an agent's own. A gate move without a HEAD is refused (409): make it inside the container.
 - **Reviews.** The gate's reviewer records its verdict:
   `intelligence workflow review --run <id> pass|fail --summary <text>`, a `gate_attestations` row
@@ -2884,6 +2888,27 @@ their land steps are unchanged.
   says where it stands; once landed at the same HEAD it says so. Entering a land step says this.
   `next`, `skip`, `done` or `back` out of the land step is refused (409) while its land is waiting
   or landing. A V1 run's `land` is 400.
+- **Delivery.** A V2 run with a repository whose definition has a land step ends as succeeded
+  (`done`, or `next` or `skip` at its last step), or leaves its land step (`next`, `skip` or
+  `done`), only on the host's evidence that the land service delivered its work or it has none
+  (`internal/workflow/delivery.go`): the host read the checkout as the move was made (the agent
+  socket's headers, above; for an automatic sign-off, the checkpoint it decided on, whose bundle and
+  diff say the same, `runner.Delivery`), the checkout has no uncommitted change (a land delivers
+  commits only; files Git ignores do not count), and HEAD has no commit past the base branch (an
+  unchanged run, one that only caught up with main, one whose work main already has) or the service
+  landed that HEAD for the run (a `landed` request for that commit or the commit it landed as, so a
+  land the service rebased counts). Otherwise the move is refused (409) and the run stays: when the
+  host could not read the checkout (a move not through the socket, a failed read), to try again,
+  with no earlier land taken for what the run has now; else with what to do: commit, go on to the
+  land step and land there, `intelligence workflow land` at it, or, after an edit since a land,
+  land again (from a later step, `back` to the land step first). An automatic sign-off whose
+  evidence falls short stays approved and leaves the move to the orchestrator, with the reason. A
+  refusal pushes, queues and approves nothing, and a caller's summary or claimed push is no
+  evidence. `fail`, `back`, the service's send-backs, a steer, a workflow without a land step, a
+  run with no repository and V1 runs are unchanged.
+  `TestV2RunEndsOnlyAfterTheLandServiceDeliveredItsWork` and
+  `TestV2AutomaticSignoffEndsARunOnlyOnItsCheckpointsEvidence` run each case on a local repository
+  with the service's real push.
 - **The lease.** The requests of a repository (the lease's key: `github.com/<owner>/<repo>` in
   lower case, or `local/<hash>/<name>` for a file repository) wait in order. In a transaction of its
   own, holding the repository's advisory lock, the server releases a lease past its expiry (its

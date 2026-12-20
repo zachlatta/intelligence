@@ -92,6 +92,12 @@ func TestV2FactoryTaskEndToEnd(t *testing.T) {
 	g.daemon.SetAgents(runAgent(orch, ""), runAgent("builder-1", orch))
 	g.commit(work, "docs/guide.md", "# Guide\n\nRun the tests before you land.\n")
 	head := strings.TrimSpace(e2eGit(t, work, "rev-parse", "HEAD"))
+	// Ending the run here, with the commit undelivered, is refused: it says to go on and land.
+	if code, msg := g.sockMove(run, orch, `{"move":"done","summary":"wrote the guide"}`); code != http.StatusConflict ||
+		!strings.Contains(msg, "not delivered") || !strings.Contains(msg, "intelligence workflow land --run "+run) {
+		t.Fatalf("done at the build step with an undelivered commit: %d %s", code, msg)
+	}
+	at(stepOf("build"))
 	if msg := move(orch, `{"move":"next","summary":"wrote the guide"}`); !strings.Contains(msg, "intelligence workflow review --run "+run+" pass|fail") {
 		t.Fatalf("entering the first gate, the orchestrator was not told how its reviewer records the review:\n%s", msg)
 	}
@@ -130,6 +136,13 @@ func TestV2FactoryTaskEndToEnd(t *testing.T) {
 		}
 	}
 	g.deliver()
+	// Leaving the land step before the land service landed it is refused, whichever way.
+	for _, body := range []string{`{"move":"next","summary":"landed"}`, `{"move":"done","summary":"landed"}`, `{"move":"skip","why":"landed"}`} {
+		if code, msg := g.sockMove(run, orch, body); code != http.StatusConflict || !strings.Contains(msg, "intelligence workflow land --run "+run) {
+			t.Fatalf("%s before the land: %d %s", body, code, msg)
+		}
+		at(stepOf(workflow.LandStepID))
+	}
 
 	// Land: the land service lands it on main, and the run finishes.
 	move(orch, `{"move":"land"}`)

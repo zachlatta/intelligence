@@ -105,6 +105,30 @@ type CheckpointResult struct {
 	Change *signoff.Diff `json:"change,omitempty"`
 	// Transcripts are the agents' session files copied out of the container with it.
 	Transcripts []TranscriptFile `json:"transcripts,omitempty"`
+	// Delivery is what the checkout held that its base branch lacks when it was taken: the
+	// server's evidence for an automatic move that ends a run (nil from a host before it).
+	Delivery *Delivery `json:"delivery,omitempty"`
+}
+
+// Delivery is what a V2 run's checkout holds that origin's base branch lacks, as the host reads
+// it (never the run's agents): Ahead commits on HEAD (for a checkpoint, 1 for any), and
+// Uncommitted changes, tracked or new files Git does not ignore (for a checkpoint, 1 for any).
+type Delivery struct {
+	Ahead       int `json:"ahead"`
+	Uncommitted int `json:"uncommitted"`
+}
+
+// deliveryOf is the Delivery a checkpoint's meta shows: its bundle holds HEAD's commits that
+// origin's base branch lacks, its diff the uncommitted changes (ignored files left out).
+func deliveryOf(meta Meta) *Delivery {
+	d := &Delivery{}
+	if meta.Bundle != nil {
+		d.Ahead = 1
+	}
+	if meta.Diff != nil {
+		d.Uncommitted = 1
+	}
+	return d
 }
 
 // RemoveResult says whether the last checkpoint was kept: removal goes on when it fails.
@@ -903,7 +927,7 @@ func (m *Manager) uploadCheckpoint(ctx context.Context, r *run, dir, reason stri
 	}
 	defer func() { _ = os.RemoveAll(dir) }()
 	if meta.Bundle == nil && meta.Diff == nil {
-		return CheckpointResult{Head: meta.Head, Change: meta.Change}, nil
+		return CheckpointResult{Head: meta.Head, Change: meta.Change, Delivery: deliveryOf(meta)}, nil
 	}
 	auth := checkpointAuth{Root: r.st.Root, Collect: collect}
 	rec, err := m.api.createCheckpoint(ctx, r.st.RunID, auth, r.st.Container, reason, step, meta)
@@ -922,7 +946,7 @@ func (m *Manager) uploadCheckpoint(ctx context.Context, r *run, dir, reason stri
 	if err := m.api.completeCheckpoint(ctx, r.st.RunID, auth, r.st.Container, rec.CheckpointID); err != nil {
 		return CheckpointResult{}, err
 	}
-	return CheckpointResult{CheckpointID: rec.CheckpointID, Head: meta.Head, Files: len(rec.Files), Change: meta.Change}, nil
+	return CheckpointResult{CheckpointID: rec.CheckpointID, Head: meta.Head, Files: len(rec.Files), Change: meta.Change, Delivery: deliveryOf(meta)}, nil
 }
 
 // ErrNoCheckout refuses gate checks of a run with no repository.

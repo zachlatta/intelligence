@@ -1928,6 +1928,11 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 				return "", err
 			}
 		}
+		// A V2 run with a land step does not end, or leave that step, with work the land service
+		// has not delivered (delivery.go).
+		if err := requireDelivery(ctx, tx, r, m.Move == "done" || r.Step >= last); err != nil {
+			return "", err
+		}
 		text := m.Summary
 		if m.Move == "skip" {
 			text = m.Why

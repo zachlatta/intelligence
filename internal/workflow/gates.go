@@ -35,12 +35,17 @@ import (
 //     runner.AgentsHeader); an agent cannot. A new commit has no attestations, so it blocks the move
 //     until both are given again.
 
-// RunnerReport is what the host's agent socket says about a V2 run on a move: its checkout's HEAD
-// and its agents (HasAgents is false when it could not list them).
+// RunnerReport is what the host's agent socket says about a V2 run on a move: its checkout's HEAD,
+// its agents (HasAgents is false when it could not list them), and how many commits HEAD has that
+// origin's base branch lacks and uncommitted changes the checkout has (HasDelivery is false unless
+// it read both).
 type RunnerReport struct {
-	Head      string
-	Agents    []runner.RunAgent
-	HasAgents bool
+	Head        string
+	Agents      []runner.RunAgent
+	HasAgents   bool
+	Ahead       int
+	Uncommitted int
+	HasDelivery bool
 }
 
 type runnerReportKey struct{}
@@ -49,6 +54,10 @@ type runnerReportKey struct{}
 func WithRunnerReport(ctx context.Context, rep RunnerReport) context.Context {
 	if !commitRe.MatchString(rep.Head) {
 		rep.Head = ""
+	}
+	if rep.Head == "" || rep.Ahead < 0 || rep.Uncommitted < 0 {
+		// The counts are about a HEAD: without one they say nothing.
+		rep.Ahead, rep.Uncommitted, rep.HasDelivery = 0, 0, false
 	}
 	return context.WithValue(ctx, runnerReportKey{}, rep)
 }

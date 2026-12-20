@@ -32,9 +32,10 @@ func (g *v2Rig) sockMove(run, agent, body string) (int, string) {
 	if agent != "" {
 		req.Header.Set(workflow.AgentHeader, agent)
 	}
-	// What an agent might claim: the socket drops both.
+	// What an agent might claim: the socket drops all three.
 	req.Header.Set(runner.HeadHeader, strings.Repeat("0", 40))
 	req.Header.Set(runner.AgentsHeader, runner.EncodeRunAgents([]runner.RunAgent{{ID: agent}}))
+	req.Header.Set(runner.AheadHeader, "0")
 	resp, err := c.Do(req)
 	if err != nil {
 		g.t.Fatal(err)

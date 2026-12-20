@@ -54,3 +54,26 @@ func TestLandRepoKey(t *testing.T) {
 		t.Errorf("two file repositories share the key %q", a)
 	}
 }
+
+// The host's counts of what lies past the base branch are about its HEAD: without a HEAD (or with
+// a malformed one, or a negative count) the delivery check is told nothing.
+func TestRunnerReportDeliveryNeedsAHead(t *testing.T) {
+	t.Parallel()
+	head := "0123456789012345678901234567890123456789"
+	for _, c := range []struct {
+		rep  RunnerReport
+		want bool
+	}{
+		{RunnerReport{Head: head, HasDelivery: true}, true},
+		{RunnerReport{Head: head, Ahead: 3, Uncommitted: 1, HasDelivery: true}, true},
+		{RunnerReport{HasDelivery: true}, false},
+		{RunnerReport{Head: "HEAD", HasDelivery: true}, false},
+		{RunnerReport{Head: head, Ahead: -1, HasDelivery: true}, false},
+		{RunnerReport{Head: head, Uncommitted: -1, HasDelivery: true}, false},
+	} {
+		got := runnerReportFrom(WithRunnerReport(context.Background(), c.rep))
+		if got.HasDelivery != c.want || (c.want && (got.Ahead != c.rep.Ahead || got.Uncommitted != c.rep.Uncommitted)) {
+			t.Errorf("%+v: got %+v", c.rep, got)
+		}
+	}
+}

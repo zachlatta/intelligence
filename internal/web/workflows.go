@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -551,10 +552,16 @@ func (a *app) moveRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := workflow.WithCallerAgentID(r.Context(), r.Header.Get(workflow.AgentHeader))
-	// A V2 run's HEAD and agents, which the host's agent socket adds to its moves (the run's agents
-	// cannot): its gates rest on them.
+	// A V2 run's HEAD, agents and commits past its base branch, which the host's agent socket adds
+	// to its moves (the run's agents cannot): its gates and its delivery check rest on them.
 	agents, hasAgents := runner.DecodeRunAgents(r.Header.Get(runner.AgentsHeader))
-	ctx = workflow.WithRunnerReport(ctx, workflow.RunnerReport{Head: strings.TrimSpace(r.Header.Get(runner.HeadHeader)), Agents: agents, HasAgents: hasAgents})
+	rep := workflow.RunnerReport{Head: strings.TrimSpace(r.Header.Get(runner.HeadHeader)), Agents: agents, HasAgents: hasAgents}
+	ahead, aerr := strconv.Atoi(strings.TrimSpace(r.Header.Get(runner.AheadHeader)))
+	uncommitted, uerr := strconv.Atoi(strings.TrimSpace(r.Header.Get(runner.UncommittedHeader)))
+	if aerr == nil && uerr == nil {
+		rep.Ahead, rep.Uncommitted, rep.HasDelivery = ahead, uncommitted, true
+	}
+	ctx = workflow.WithRunnerReport(ctx, rep)
 	msg, err := a.wf.MoveRun(ctx, host, r.PathValue("id"), m)
 	if err == nil && m.Move != "summarize" { // labeling a run must not start it or another queued run
 		a.kickQueue(r.Context()) // a run that ended may make room for a queued one
