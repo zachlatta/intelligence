@@ -302,8 +302,6 @@ func (d Definition) Validate() error {
 		return fmt.Errorf("pdw %q: want %s, %s or %s (or leave it empty for the default, %s)", d.PDW, PDWRead, PDWWrite, PDWNone, PDWRead)
 	case (d.PDW == PDWRead || d.PDW == PDWWrite) && !d.IsV2():
 		return errors.New("only a V2 workflow declares pdw access: a V1 run's agents use the host's own PDW login")
-	case d.IsV2() && d.Project.Mode == ProjectMap && d.Project.TreeSource != nil:
-		return errors.New("a V2 workflow's map routes by its keys alone: a Git outline (treeSource) is a host's directory, which its runs' containers do not have")
 	case d.Trigger != TriggerTask && d.Trigger != TriggerManual && d.Trigger != TriggerEmail && d.Trigger != TriggerVoiceMemo:
 		return fmt.Errorf("trigger %q: want %s, %s, %s or %s", d.Trigger, TriggerTask, TriggerManual, TriggerEmail, TriggerVoiceMemo)
 	case d.Trigger == TriggerVoiceMemo && d.VoiceMemo == nil:

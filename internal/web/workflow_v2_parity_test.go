@@ -331,14 +331,10 @@ func TestV2MappedProject(t *testing.T) {
 		t.Fatalf("the dependent mapped run clones %q", a.Repo)
 	}
 
-	// Routes that are host directories, or a Git outline on a host, are V1's.
+	// Routes that are host directories are V1's (a Git outline's checkout is a host's directory:
+	// workflow_v2_outline_test.go).
 	for _, d := range []workflow.Definition{
 		mapDefinition(workflow.ProjectRoute{Keys: []string{"app"}, Directory: "/srv/app"}),
-		func() workflow.Definition {
-			d := mapDefinition(workflow.ProjectRoute{Keys: []string{"app"}, Directory: g.repo})
-			d.Project.TreeSource = &workflow.ProjectTreeSource{Directory: "/srv/outline", Path: "outline.md"}
-			return d
-		}(),
 	} {
 		d.Runtime = workflow.RuntimeV2
 		if rec := call(t, g.h, http.MethodPost, "/api/workflows", wfBody(t, "Bad map", d), sameOriginFetch); rec.Code != http.StatusBadRequest {

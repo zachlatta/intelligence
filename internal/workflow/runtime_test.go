@@ -41,7 +41,7 @@ func TestDefinitionRuntime(t *testing.T) {
 
 // A V2 workflow's runs clone their repository in their own container, so a fixed project names
 // the repository's URL (not a host directory), a mapped project's routes name repositories by
-// URL too (and have no Git outline on a host), and the host is optional: empty or auto is any
+// URL too (its Git outline, if any, is a host's checkout, read before the run), and the host is optional: empty or auto is any
 // host of the pool, a name pins it.
 func TestDefinitionV2Project(t *testing.T) {
 	t.Parallel()
@@ -86,6 +86,10 @@ func TestDefinitionV2Project(t *testing.T) {
 		{"map with a git outline", v2(func(d *Definition) {
 			d.Project = Project{Mode: ProjectMap, Routes: []ProjectRoute{{Keys: []string{"k"}, Directory: "https://github.com/acme/app"}},
 				TreeSource: &ProjectTreeSource{Directory: "/srv/outline", Path: "outline.md"}}
+		}), ""},
+		{"map with a git outline outside its checkout", v2(func(d *Definition) {
+			d.Project = Project{Mode: ProjectMap, Routes: []ProjectRoute{{Keys: []string{"k"}, Directory: "https://github.com/acme/app"}},
+				TreeSource: &ProjectTreeSource{Directory: "/srv/outline", Path: "../outline.md"}}
 		}), "treeSource"},
 		{"bad host", v2(func(d *Definition) { d.Host = "no such host!" }), "is not a host's name"},
 	} {
@@ -187,11 +191,11 @@ func TestV2RouteIdentity(t *testing.T) {
 	if got := d.Project.Routes[0].Directory; got != "https://github.com/Acme/Web.git" {
 		t.Fatalf("normalized V2 route %q", got)
 	}
-	rt, err := resolveV2Route(d, "---\nkeys: [web, web-alt]\n---\nFix it.")
+	rt, err := resolveV2Route(d, "---\nkeys: [web, web-alt]\n---\nFix it.", nil)
 	if err != nil || rt.Directory != "https://github.com/Acme/Web" || canonicalRepo(rt.Directory) != "github.com/acme/web" {
 		t.Fatalf("route %+v %v", rt, err)
 	}
-	if _, err := resolveV2Route(d, "---\nkeys: [web, app]\n---\nBoth."); err == nil || !strings.Contains(err.Error(), "multiple repositories") {
+	if _, err := resolveV2Route(d, "---\nkeys: [web, app]\n---\nBoth.", nil); err == nil || !strings.Contains(err.Error(), "multiple repositories") {
 		t.Fatalf("two repositories: %v", err)
 	}
 	v1 := Definition{Project: Project{Mode: ProjectMap, Routes: []ProjectRoute{{Keys: []string{"a"}, Directory: "/srv/app/"}}}}.normalized()

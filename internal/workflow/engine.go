@@ -686,15 +686,24 @@ func (e *Engine) verifiedTree(ctx context.Context, account int64, workflowID, in
 	if !gitCommitSHARe.MatchString(hdr.commitSHA) {
 		return nil, bad("mapped workflow with treeSource requires a 40-character hex outline_commit_sha in leading YAML frontmatter")
 	}
-	if chosen == HostAuto {
-		return nil, bad("host auto cannot place a mapped workflow whose routes come from Git (treeSource): name a host")
-	}
-	host := d.Host
-	if chosen != "" && chosen != d.Host {
-		host = chosen
-	}
-	if host == "" {
-		return nil, bad("this workflow does not say which host it runs on: pick one in its editor, and save")
+	var host string
+	if d.IsV2() {
+		// A V2 run's container is placed later, on any container host: the outline is read now,
+		// on a host of the account's with its checkout, and never reaches the container.
+		if host, err = v2OutlineHost(ctx, e.p, account, d, chosen); err != nil {
+			return nil, err
+		}
+	} else {
+		if chosen == HostAuto {
+			return nil, bad("host auto cannot place a mapped workflow whose routes come from Git (treeSource): name a host")
+		}
+		host = d.Host
+		if chosen != "" && chosen != d.Host {
+			host = chosen
+		}
+		if host == "" {
+			return nil, bad("this workflow does not say which host it runs on: pick one in its editor, and save")
+		}
 	}
 	var owns bool
 	if err := e.p.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM host_keys WHERE host = $1 AND account_id = $2)", host, account).Scan(&owns); err != nil {

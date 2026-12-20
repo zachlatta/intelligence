@@ -129,10 +129,11 @@ func ResolveProjectRoute(routes []ProjectRoute, treeSource *ProjectTreeSource, i
 }
 
 // resolveV2Route is a V2 mapped workflow's route for input: its Directory is the URL the run's
-// container clones. A V2 map has no Git outline (treeSource): its keys route directly.
-func resolveV2Route(d Definition, input string) (ProjectRoute, error) {
+// container clones. A map with a Git outline (treeSource) routes by the outline vt verified on a
+// host (verifiedV2Route); one without routes its keys directly.
+func resolveV2Route(d Definition, input string, vt *verifiedTreeData) (ProjectRoute, error) {
 	if d.Project.TreeSource != nil {
-		return ProjectRoute{}, bad("a V2 workflow cannot route by a Git outline on a host (treeSource)")
+		return verifiedV2Route(d, input, vt)
 	}
 	return resolveRoute(d.Project.Routes, nil, input, "", "", true)
 }

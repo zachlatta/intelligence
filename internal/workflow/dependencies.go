@@ -532,7 +532,7 @@ func requestedRepoForRunTx(ctx context.Context, tx pgx.Tx, r run) (repo string, 
 // treeSource, caller must call prepareVerifiedTree outside the transaction and pass its ctx and err.
 func (e *Engine) releaseDependentRunTx(ctx context.Context, tx pgx.Tx, r run, overridden bool, verifyErr error) error {
 	if r.Runtime == RuntimeContainer {
-		return e.releaseContainerRunTx(ctx, tx, r, overridden)
+		return e.releaseContainerRunTx(ctx, tx, r, overridden, verifyErr)
 	}
 	d := r.Def.normalized()
 	failStart := func(reason string) error {

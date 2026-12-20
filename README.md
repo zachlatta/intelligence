@@ -2404,14 +2404,27 @@ a V2 container toggle in the Trigger panel. A V2 workflow's runs start only when
   which the container clones), not a host directory. A mapped project's routes name repositories
   the same way, each by its one identity (Repository, below): two spellings of one repository are
   one, so keys on both route to it and a key on both is no conflict, while keys on two
-  repositories are refused as in V1. A V2 map routes by its keys alone: a Git outline
-  (`treeSource`) is a host's directory, so it is refused. The host is optional: empty or `auto` is
-  any container host of the pool, a host of the account pins it.
+  repositories are refused as in V1. A map may take its routes from a Git outline
+  (`treeSource`, a checkout on a host): see Outline routing, below. The host is optional: empty or
+  `auto` is any container host of the pool, a host of the account pins it.
 - **Start.** The run is `queued` in the pool (`scheduler.Enqueue`, with the host as its affinity),
   with the repository when the project is fixed or mapped (its route, resolved now; a map takes no
   `repo`) or the caller named one. A pool no host of which could ever take it answers 409, and a
   provider the deployment disables (the orchestrator's, or a per-run choice's) answers 400, as V1
   refuses to start it.
+- **Outline routing.** A V2 map with `treeSource` is checked as a V1 one is, before the run is
+  made (`internal/workflow/v2_outline.go`): Intelligence reads the outline at the input's
+  `outline_commit_sha` with `read_git_file` on a host of the account's with its checkout (the host
+  the caller chose or the workflow names, when it has it; else any that does, connected ones
+  first), which refuses a commit off origin's default branch or an outline that changed since, then
+  verifies the input's `contract_tree` against it and walks it, most specific first, to one route.
+  A stale commit, a tree the outline does not have and an input with no tree are refused (400)
+  before any run is made. The route's repository is pinned on the run (`workflow_runs.repo`, and
+  its canonical `repo_url`) before the pool scheduler places it. The outline, its checkout and the
+  host that read it never reach the run's container: it clones the pinned repository only, with the
+  providers, routes and credentials of any V2 run. A run that waits on others is routed when it is
+  released, by the outline read then, so an outline that changed while it waited fails it there.
+  A schedule's run of such a workflow is refused, as V1's is: its input's commit is fixed.
 - **Per-run model.** A schedule's `provider`, `model` and `thinking` (and a retry of a run that
   had them) are kept on the run (`workflow_runs.orchestrator_provider`, `orchestrator_model`,
   `orchestrator_thinking`) as in V1: its container may call that provider, and its orchestrator
@@ -2422,7 +2435,8 @@ a V2 container toggle in the Trigger panel. A V2 workflow's runs start only when
   credential mint, which needs the run placed on that host, is refused. When every dependency is
   satisfied (or Zach starts a `dependency_blocked` one anyway), `ReconcileDependencies` puts it in
   its pool with that request (`scheduler.EnqueueHeld`), once, and its orchestrator is told what the
-  upstream runs did. Its repository was chosen when it was made. A V2 run's host is its placement,
+  upstream runs did. Its repository was chosen when it was made (an outline-routed one's, when
+  it is released). A V2 run's host is its placement,
   so it cannot be moved to a host by hand (`POST /api/workflow-runs/{id}/host` answers 409).
 - **Repository.** A V2 run's repository has one identity from proposal to broker
   (`internal/workflow/v2repo.go`). A fixed project, a caller's or run proposal's `repo` and the

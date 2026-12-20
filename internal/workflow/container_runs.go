@@ -117,7 +117,12 @@ func (e *Engine) startContainerRunTx(ctx context.Context, tx pgx.Tx, account int
 		if explicitRepo != "" {
 			return "", bad("mapped project workflows do not accept an explicit repo")
 		}
-		route, err := resolveV2Route(d, input)
+		if d.Project.TreeSource != nil && len(deps) > 0 {
+			// Its outline is read and verified when it is released (releaseContainerRunTx), as
+			// V1's is, so an outline that changed while it waited is refused then.
+			break
+		}
+		route, err := resolveV2Route(d, input, verifiedTreeFrom(ctx))
 		if err != nil {
 			return "", err
 		}
@@ -125,7 +130,7 @@ func (e *Engine) startContainerRunTx(ctx context.Context, tx pgx.Tx, account int
 	}
 	// A provider the deployment disables is refused now, as V1 refuses to start it: the run's
 	// container could not call it.
-	if err := checkWorkflowProviders(ctx, tx, d, !selected); err != nil {
+	if err := checkWorkflowProviders(ctx, tx, d, !selected && d.Project.Mode != ProjectMap); err != nil {
 		return "", bad("%v", err)
 	}
 	title := explicitTitleFrom(ctx)
@@ -233,7 +238,7 @@ func (e *Engine) queuedInPool(ctx context.Context, tx pgx.Tx, r run, affinity st
 // anyway), in its pool with the request held for it when it was made. Its repository was chosen
 // then; it gets no host until the pool scheduler places it. While the server has the V2 runtime
 // off it is refused, and the run keeps waiting. The caller holds r's row.
-func (e *Engine) releaseContainerRunTx(ctx context.Context, tx pgx.Tx, r run, overridden bool) error {
+func (e *Engine) releaseContainerRunTx(ctx context.Context, tx pgx.Tx, r run, overridden bool, verifyErr error) error {
 	now := e.Now()
 	fail := func(reason string) error {
 		if err := e.event(ctx, tx, r, "error", nil, nil, reason); err != nil {
@@ -252,8 +257,28 @@ func (e *Engine) releaseContainerRunTx(ctx context.Context, tx pgx.Tx, r run, ov
 	if !e.ContainerRuntime {
 		return bad("%s", errContainerRuntimeOff) // it waits: nothing would launch its container
 	}
-	if err := checkWorkflowProviders(ctx, tx, r.Def, !r.ProjectSelected); err != nil {
+	d := r.Def.normalized()
+	if err := checkWorkflowProviders(ctx, tx, d, !r.ProjectSelected && d.Project.Mode != ProjectMap); err != nil {
 		return fail("start-time validation failed: " + err.Error())
+	}
+	if d.Project.Mode == ProjectMap && !r.ProjectSelected {
+		// A map with a Git outline: routed now, by the outline verified on a host for this release.
+		if verifyErr != nil {
+			var refusal *Refusal
+			if errors.As(verifyErr, &refusal) && refusal.HostNotReady {
+				return e.startCheckWait(ctx, tx, r, verifyErr.Error(), fail)
+			}
+			return fail("start-time validation failed: " + verifyErr.Error())
+		}
+		route, err := resolveV2Route(d, r.Input, verifiedTreeFrom(ctx))
+		if err != nil {
+			return fail("start-time validation failed: " + err.Error())
+		}
+		if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET repo = $2, repo_url = $3, project_selected = true WHERE id = $1`,
+			r.ID, route.Directory, repoURLColumn(route.Directory)); err != nil {
+			return err
+		}
+		r.Repo, r.ProjectSelected = route.Directory, true
 	}
 	if err := scheduler.EnqueueHeld(ctx, tx, r.ID, now); err != nil {
 		if errors.Is(err, scheduler.ErrNoEligibleHost) || errors.Is(err, scheduler.ErrNotHeld) || errors.Is(err, scheduler.ErrBadRequest) {

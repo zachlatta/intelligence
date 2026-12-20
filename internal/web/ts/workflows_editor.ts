@@ -352,10 +352,11 @@ function projectRoutesPanel(p: ProjectConfig): string {
   const ts = p.treeSource || { directory: "", path: "" };
   const host = def().host ?? "";
   // A V2 run clones its route's repository in its own container: a route names its URL, not a
-  // host's directory, and there is no Git outline on a host to verify keys against.
+  // host's directory. Its Git outline, if any, is a checkout on any host of the account's, read
+  // there before the run starts; it never reaches the container.
   const v2 = isV2(def());
-  const hostRepos = v2 ? [] : allRepos.filter((r) => r.hosts.includes(host));
-  const dl = v2 ? "" : `<datalist id="host-repos-list">${hostRepos.map((r) => `<option value="${esc(r.directory)}">${esc(repoLabel(r))}</option>`).join("")}</datalist>`;
+  const hostRepos = v2 ? allRepos : allRepos.filter((r) => r.hosts.includes(host));
+  const dl = `<datalist id="host-repos-list">${hostRepos.map((r) => `<option value="${esc(r.directory)}">${esc(repoLabel(r))}</option>`).join("")}</datalist>`;
   const dirField = v2
     ? (rt: ProjectRoute, i: number) => `<label>The repository's URL</label>
       <input class="mono" data-route-i="${i}" data-route-f="directory" value="${esc(rt.directory || "")}" placeholder="https://github.com/owner/repo">`
@@ -377,15 +378,16 @@ function projectRoutesPanel(p: ProjectConfig): string {
     </div>`,
     )
     .join("");
-  const treeBox = v2
-    ? `<p class="hint">A V2 run clones the repository its keys route to in its own container. Two spellings of one repository are one repository. Keys route directly: a Git-verified tree needs a host's checkout, which V2 runs do not use.</p>`
-    : `<div style="border:1px solid var(--line);border-radius:var(--radius);padding:.6rem .7rem;margin-top:.7rem;background:var(--bg-subtle)" id="tree-source-box">
+  const treeHint = v2
+    ? `When set, runs must include <code>contract_tree</code> and <code>outline_commit_sha</code>. Before a V2 run starts, Intelligence reads the outline on a host of yours with this checkout (the workflow's host when it has one), checks that it matches the current tip of origin's default branch, verifies every node and parent link, and pins the repository the tree routes to on the run. The outline and its checkout never reach the run's container. A run that waits on others is routed when it is released. When unset, only direct keys in <code>routes</code> match. Two spellings of one repository are one repository.`
+    : `When set, runs must include <code>contract_tree</code> and <code>outline_commit_sha</code>; Intelligence checks via the host (without changing the checkout; refreshes the origin tracking ref) that the outline at <code>outline_commit_sha</code> matches the current tip of origin's default branch and verifies every node and parent link before routing. When unset, only direct keys in <code>routes</code> match (no hierarchy is trusted).`;
+  const treeBox = `<div style="border:1px solid var(--line);border-radius:var(--radius);padding:.6rem .7rem;margin-top:.7rem;background:var(--bg-subtle)" id="tree-source-box">
       <b style="font-size:12.5px">Git tree verification (optional)</b>
-      <label style="margin-top:.35rem">Outline repository directory on host</label>
+      <label style="margin-top:.35rem">${v2 ? "Outline repository directory on a host" : "Outline repository directory on host"}</label>
       <input class="mono" data-ts="directory" value="${esc(ts.directory || "")}" placeholder="/path/to/demo-contracts" list="host-repos-list">
       <label>Outline file path (repo-relative)</label>
       <input class="mono" data-ts="path" value="${esc(ts.path || "")}" placeholder="outliner/outline.md">
-      <p class="hint">When set, runs must include <code>contract_tree</code> and <code>outline_commit_sha</code>; Intelligence checks via the host (without changing the checkout; refreshes the origin tracking ref) that the outline at <code>outline_commit_sha</code> matches the current tip of origin's default branch and verifies every node and parent link before routing. When unset, only direct keys in <code>routes</code> match (no hierarchy is trusted).</p>
+      <p class="hint">${treeHint}</p>
     </div>`;
   return `${dl}${rows || `<p class="hint">No routes yet. Add at least one route below.</p>`}
     <div style="margin-top:.6rem"><button type="button" class="btn sm" id="add-project-route">+ Add route</button></div>
