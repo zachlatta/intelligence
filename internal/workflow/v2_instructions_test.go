@@ -47,8 +47,12 @@ func TestV2InstructionsNeverSayToPush(t *testing.T) {
 				msg := steps[i]
 				switch {
 				case s.ID == LandStepID:
-					if !strings.Contains(msg, "intelligence workflow land --run run-1") || !strings.Contains(msg, v.fill(V2LandStepRule)) {
-						t.Errorf("the land step does not say to land through the land service:\n%s", msg)
+					if !strings.Contains(msg, "intelligence workflow land --run run-1") ||
+						!strings.Contains(msg, strings.ReplaceAll(v.fill(V2LandStepRule), "{{build}}", "build")) {
+						t.Errorf("the land step does not say to land the reviewed HEAD through the land service:\n%s", msg)
+					}
+					if !strings.Contains(msg, "intelligence workflow back --run run-1 build --why") || strings.Contains(msg, "{{") {
+						t.Errorf("the land step does not send edits back to build for a fresh review:\n%s", msg)
 					}
 				case s.Kind == KindGate:
 					if !strings.Contains(msg, "intelligence workflow review --run run-1 pass|fail") || !strings.Contains(msg, v.fill(V2GateRule)) {
@@ -75,10 +79,40 @@ func TestV2InstructionsNeverSayToPush(t *testing.T) {
 			t.Errorf("V2 landing rule misses %q", want)
 		}
 	}
-	for _, want := range []string{"Commit everything", "intelligence workflow land --run {{run}}", "back to its build step", "Do not move past"} {
-		if !strings.Contains(V2LandStepRule, want) {
-			t.Errorf("V2 land step rule misses %q", want)
+	for _, want := range []string{"intelligence workflow land --run {{run}}", "back to its build step", "Do not move past"} {
+		if !strings.Contains(V2LandStepRule, want) || !strings.Contains(V2UngatedLandStepRule, want) {
+			t.Errorf("V2 land step rules miss %q", want)
 		}
+	}
+	// A gated run's last review is at a commit, and the land service checks no review: a commit
+	// made at land would land unreviewed, so the land step asks for the reviewed HEAD, clean, and
+	// sends any edit back to build for the gates to check and review again.
+	for _, want := range []string{"HEAD is the commit the last gate reviewed", "git status clean", "do not commit at this step",
+		"intelligence workflow back --run {{run}} {{build}}", "fresh review"} {
+		if !strings.Contains(V2LandStepRule, want) {
+			t.Errorf("gated V2 land step rule misses %q", want)
+		}
+	}
+	if strings.Contains(V2LandStepRule, "Commit everything") {
+		t.Errorf("gated V2 land step rule says to commit at land, after the last review")
+	}
+	if !strings.Contains(V2UngatedLandStepRule, "Commit everything") {
+		t.Errorf("ungated V2 land step rule does not say to commit before landing")
+	}
+}
+
+// A V2 workflow with no gate before its land step has no reviewed commit to keep: its land step
+// says to commit everything and land, and not the gated rule.
+func TestV2UngatedLandStep(t *testing.T) {
+	t.Parallel()
+	d := Definition{Runtime: RuntimeV2, Orchestrator: Starting.Orchestrator, Steps: []Step{
+		{ID: "build", Kind: KindStep, Title: "Do the work", Instructions: "Do it."},
+		{ID: LandStepID, Kind: KindStep, Title: "Land", Instructions: "Land it."},
+	}}
+	v := Vars{Run: "run-1", Input: "Fix it", Repo: "https://github.com/example/app", Branch: "wf-x"}
+	land := mustStepMessage(t, d, 1, v)
+	if !strings.Contains(land, v.fill(V2UngatedLandStepRule)) || strings.Contains(land, v.fill(V2LandStepRule)) {
+		t.Errorf("an ungated V2 land step does not get the ungated rule:\n%s", land)
 	}
 	// gh has no login in a run container: a visibility check that fails is not a reason to skip
 	// the public repository review.

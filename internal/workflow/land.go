@@ -609,12 +609,16 @@ func failedChecksText(l *runner.LandResult) string {
 
 // buildStep is the step a land sends a run back to: the step with id build, else the first work
 // step before the land step; -1 when there is none.
-func buildStep(r run) int {
-	if i := r.Def.Index("build"); i >= 0 && i < r.Step {
+func buildStep(r run) int { return buildStepBefore(r.Def, r.Step) }
+
+// buildStepBefore is the step a land at step land of d sends the run back to: the step with id
+// build, else the first work step before land; -1 when there is none.
+func buildStepBefore(d Definition, land int) int {
+	if i := d.Index("build"); i >= 0 && i < land {
 		return i
 	}
-	for i := 0; i < r.Step && i < len(r.Def.Steps); i++ {
-		if r.Def.Steps[i].Kind == KindStep {
+	for i := 0; i < land && i < len(d.Steps); i++ {
+		if d.Steps[i].Kind == KindStep {
 			return i
 		}
 	}

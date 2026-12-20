@@ -1,5 +1,7 @@
 package workflow
 
+import "strings"
+
 // What a V2 run's orchestrator and workers are told in place of V1's landing wording. A V2 run's
 // container holds only read credentials for its repository, its gates need attestations, its
 // sign-off is its policy's, and Intelligence's land service lands it (README, V2 workflow runs).
@@ -34,10 +36,23 @@ const V2SignoffRule = "V2 sign-off: this run's sign-off policy decides this step
 	"Do not skip this step or move past it yourself. When it needs Zach, write the note these instructions describe and ask him with " +
 	"intelligence workflow ask; only his Approve sign-off in Intelligence moves the run past it."
 
-// V2LandStepRule replaces LandReportRule at the land step of a V2 run with a repository.
+// V2LandStepRule replaces LandReportRule at the land step of a V2 run with a repository and a gate
+// before it. The last gate's review is at a commit and the land service checks no review, so a
+// commit made here would land unreviewed: any edit goes back to build ({{build}}, the step
+// buildStep sends a land back to) for the gates to check and review again.
 const V2LandStepRule = "V2 land: Intelligence's land service lands this run; do not rebase onto main and push, or land on main yourself, " +
-	"whatever the instructions above say. Commit everything (git status clean), then run intelligence workflow land --run {{run}}: " +
-	"the runs of the repository land one at a time, each rebased on the base branch, checked again and pushed by the runner " +
+	"whatever the instructions above say. Land only the reviewed change: check that HEAD is the commit the last gate reviewed and git status clean, " +
+	"and do not commit at this step. If anything needs to change (an edit, a fix, uncommitted work), send it back with " +
+	"intelligence workflow back --run {{run}} {{build}} --why '<what must change>', so the change is committed there and the gates check it and get a fresh review at the new commit. " +
+	"Then run intelligence workflow land --run {{run}}: " + v2LandService
+
+// V2UngatedLandStepRule replaces LandReportRule at the land step of a V2 run with a repository and
+// no gate before it: there is no reviewed commit to keep.
+const V2UngatedLandStepRule = "V2 land: Intelligence's land service lands this run; do not rebase onto main and push, or land on main yourself, " +
+	"whatever the instructions above say. Commit everything (git status clean), then run intelligence workflow land --run {{run}}: " + v2LandService
+
+// v2LandService is how the land service lands a V2 run and what the orchestrator does meanwhile.
+const v2LandService = "the runs of the repository land one at a time, each rebased on the base branch, checked again and pushed by the runner " +
 	"with a credential only the land service holds. Then wait for Intelligence's message. Landed (and, when the repository declares a deploy check " +
 	"in .intelligence/gates.yaml, the deploy verified) means carry on with this step; a conflict or a failing check sends the run back to its build step " +
 	"with the text; running land again only says where it stands. Do not move past this step while the land or its deploy check is in flight."
@@ -62,7 +77,20 @@ func v2StepRules(d Definition, i int, v Vars) string {
 	case s.Kind == KindSignoff:
 		return "\n\n" + V2SignoffRule
 	case s.ID == LandStepID && v.Repo != "":
-		return "\n\n" + v.fill(V2LandStepRule)
+		if build := buildStepBefore(d, i); build >= 0 && gateBefore(d, i) {
+			return "\n\n" + strings.ReplaceAll(v.fill(V2LandStepRule), "{{build}}", d.Steps[build].ID)
+		}
+		return "\n\n" + v.fill(V2UngatedLandStepRule)
 	}
 	return ""
+}
+
+// gateBefore says whether d has a gate before step i.
+func gateBefore(d Definition, i int) bool {
+	for _, s := range d.Steps[:i] {
+		if s.Kind == KindGate {
+			return true
+		}
+	}
+	return false
 }
