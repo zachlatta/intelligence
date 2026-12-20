@@ -1241,7 +1241,16 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   presigned GETs. They are never pushed to origin.
 - **Remove.** With `collect`, a last checkpoint (if it fails the removal goes on and says why), then
   the agents' transcripts (below), `docker stop` (30 s), the container's removal, the credential's
-  revocation, the network and the run's directory.
+  revocation, the network and the run's directory. Every end of a run queues it, `done`, `cancel`
+  and `fail` alike, as the run's `archive_command`. The run's credentials are revoked the moment it
+  ends, so the last checkpoint goes up on the removal instead: the host reports `collecting`, the
+  server answers with `collect_command`, the removal's id, while the run has ended, that command is
+  its archive command, taken by that host and not expired, and the container is the run's current
+  one; the host then records and completes the checkpoint (`POST .../checkpoints` and
+  `.../complete`, reason `collect`) with `X-Intelligence-Collect-Command: <id>` in place of the run
+  credential. Nothing else takes it: no other route, reason or container, no read (`latest`), a
+  second collect checkpoint of the container (409), and a revoked run credential stays refused. A
+  container that already stopped left its last checkpoint in `io/collect`, uploaded the same way.
 - **Agent transcripts.** The run's agents write their CLI sessions in the container's `HOME`
   (`/work/home`: Claude Code's `.claude/projects`, Codex's `.codex/sessions`), which goes with the
   container. After each checkpoint and before removal the host copies them
@@ -2304,7 +2313,8 @@ a V2 container toggle in the Trigger panel. A V2 workflow's runs start only when
   finder's container's home.
 - **Moves and the end.** Moves come through the container's agent socket as in V1. Each `next`,
   `back` and `skip` checkpoints the container, and the end of the run (succeeded, failed or
-  canceled) removes it after a last checkpoint. A run placed again after its host was lost starts
+  canceled; an orchestrator's `fail` too, where V1 keeps the workspace) removes it after a last
+  checkpoint. A run placed again after its host was lost starts
   a new orchestrator in the new container, from the last checkpoint, at the step it was on.
 - **Waits.** A V2 run holds its container while it waits. Besides `waiting` (an ask) and
   `waiting_budget` (over its token cap, set by the gateway), the server's minute stall worker

@@ -658,6 +658,12 @@ func (m *Manager) Exec(ctx context.Context, runID string, argv []string) (ExecRe
 // object storage with the server's presigned URLs. A checkout with nothing past its base and
 // nothing uncommitted has nothing to keep: no checkpoint is recorded.
 func (m *Manager) Checkpoint(ctx context.Context, runID, reason string, step *int) (CheckpointResult, error) {
+	return m.checkpoint(ctx, runID, reason, step, "")
+}
+
+// checkpoint is Checkpoint, recorded with the removal command collect when it is not "" (the
+// run has ended: its run credential is revoked).
+func (m *Manager) checkpoint(ctx context.Context, runID, reason string, step *int, collect string) (CheckpointResult, error) {
 	r := m.get(runID)
 	if r == nil {
 		return CheckpointResult{}, ErrNoRun
@@ -677,7 +683,7 @@ func (m *Manager) Checkpoint(ctx context.Context, runID, reason string, step *in
 	if res.ExitCode != 0 {
 		return CheckpointResult{}, fmt.Errorf("the runner could not write a checkpoint (exit %d): %s", res.ExitCode, lastLines(res.Output, 20))
 	}
-	cp, err := m.uploadCheckpoint(ctx, r, out, reason, step)
+	cp, err := m.uploadCheckpoint(ctx, r, out, reason, step, collect)
 	if err != nil {
 		return cp, err
 	}
@@ -685,7 +691,7 @@ func (m *Manager) Checkpoint(ctx context.Context, runID, reason string, step *in
 	return cp, nil
 }
 
-func (m *Manager) uploadCheckpoint(ctx context.Context, r *run, dir, reason string, step *int) (CheckpointResult, error) {
+func (m *Manager) uploadCheckpoint(ctx context.Context, r *run, dir, reason string, step *int, collect string) (CheckpointResult, error) {
 	meta, err := ReadMeta(dir)
 	if err != nil {
 		return CheckpointResult{}, err
@@ -694,7 +700,8 @@ func (m *Manager) uploadCheckpoint(ctx context.Context, r *run, dir, reason stri
 	if meta.Bundle == nil && meta.Diff == nil {
 		return CheckpointResult{Head: meta.Head, Change: meta.Change}, nil
 	}
-	rec, err := m.api.createCheckpoint(ctx, r.st.RunID, r.st.Root, r.st.Container, reason, step, meta)
+	auth := checkpointAuth{Root: r.st.Root, Collect: collect}
+	rec, err := m.api.createCheckpoint(ctx, r.st.RunID, auth, r.st.Container, reason, step, meta)
 	if err != nil {
 		return CheckpointResult{}, err
 	}
@@ -707,7 +714,7 @@ func (m *Manager) uploadCheckpoint(ctx context.Context, r *run, dir, reason stri
 			return CheckpointResult{}, err
 		}
 	}
-	if err := m.api.completeCheckpoint(ctx, r.st.RunID, r.st.Root, r.st.Container, rec.CheckpointID); err != nil {
+	if err := m.api.completeCheckpoint(ctx, r.st.RunID, auth, r.st.Container, rec.CheckpointID); err != nil {
 		return CheckpointResult{}, err
 	}
 	return CheckpointResult{CheckpointID: rec.CheckpointID, Head: meta.Head, Files: len(rec.Files), Change: meta.Change}, nil
@@ -886,16 +893,21 @@ func (m *Manager) Remove(ctx context.Context, runID string, collect bool) (Remov
 		}
 	}
 	if collect && r.st.Repo != "" {
-		report(PhaseCollecting, "")
+		// An ended run's credential was revoked when it ended: the server answers the collecting
+		// report with the removal command it takes the last checkpoint with instead.
+		ans, rerr := m.api.reportPhase(ctx, r.st.owner(), phaseReport{ContainerID: r.st.Container, Generation: r.st.Generation, Phase: PhaseCollecting})
+		if rerr != nil {
+			m.cfg.Logf("runner: run %s: reporting %s: %v", runID, PhaseCollecting, rerr)
+		}
 		running, _ := m.cfg.Engine.Running(ctx, r.st.Container)
 		var cp CheckpointResult
 		var err error
 		if running {
-			cp, err = m.Checkpoint(ctx, runID, "collect", nil)
+			cp, err = m.checkpoint(ctx, runID, "collect", nil, ans.CollectCommand)
 		} else if _, serr := os.Stat(filepath.Join(r.dir, "io", CollectDir, MetaName)); serr == nil {
 			// The container already stopped and left its last checkpoint.
 			r.mu.Lock()
-			cp, err = m.uploadCheckpoint(ctx, r, filepath.Join(r.dir, "io", CollectDir), "collect", nil)
+			cp, err = m.uploadCheckpoint(ctx, r, filepath.Join(r.dir, "io", CollectDir), "collect", nil, ans.CollectCommand)
 			r.mu.Unlock()
 		}
 		if err != nil {

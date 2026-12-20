@@ -403,6 +403,10 @@ func TestV2WorkflowRunsEndToEnd(t *testing.T) {
 		t.Fatalf("the container's home is still there: %v", err)
 	}
 	transcriptCopied("after the container's removal")
+	// Its last checkpoint is kept though the run's credential was revoked when it ended.
+	if head, kinds := g.collected(run); head == "" || len(kinds) == 0 {
+		t.Fatalf("no last checkpoint was kept: %q %v", head, kinds)
+	}
 	var live int
 	_ = g.d.Owner.QueryRow(ctx, `SELECT count(*) FROM run_credentials WHERE run_id = $1 AND revoked_at IS NULL`, run).Scan(&live)
 	if live != 0 {

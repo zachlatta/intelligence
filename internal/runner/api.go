@@ -15,6 +15,26 @@ import (
 // runTokenHeader carries a container's run credential to the server, beside the host key.
 const runTokenHeader = "X-Intelligence-Run-Token"
 
+// CollectCommandHeader carries, in place of a run credential, the id of the run_container_remove
+// command the host is running for a run that has ended (its credentials revoked the moment it
+// ended): the server takes it, from that host, for one thing only, the removal's last checkpoint
+// (README, Run containers (V2), Remove).
+const CollectCommandHeader = "X-Intelligence-Collect-Command"
+
+// checkpointAuth is how the host records a checkpoint: with the container's run credential, or,
+// once the run has ended, with its removal command's id (Collect).
+type checkpointAuth struct {
+	Root    string
+	Collect string
+}
+
+func (c checkpointAuth) header() (string, string) {
+	if c.Collect != "" {
+		return CollectCommandHeader, c.Collect
+	}
+	return runTokenHeader, c.Root
+}
+
 // APIError is a refusal from the server: its status and message (never a token).
 type APIError struct {
 	Status  int
@@ -31,6 +51,11 @@ type api struct {
 }
 
 func (a api) post(ctx context.Context, path, root string, in, out any) error {
+	return a.postAs(ctx, path, runTokenHeader, root, in, out)
+}
+
+// postAs is post with the credential val in header name ("" for none).
+func (a api) postAs(ctx context.Context, path, name, val string, in, out any) error {
 	b, err := json.Marshal(in)
 	if err != nil {
 		return err
@@ -45,8 +70,8 @@ func (a api) post(ctx context.Context, path, root string, in, out any) error {
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(key))
-	if root != "" {
-		req.Header.Set(runTokenHeader, root)
+	if val != "" {
+		req.Header.Set(name, val)
 	}
 	resp, err := a.client.Do(req)
 	if err != nil {
@@ -154,10 +179,23 @@ type phaseReport struct {
 }
 
 func (a api) report(ctx context.Context, owner string, p phaseReport) error {
+	_, err := a.reportPhase(ctx, owner, p)
+	return err
+}
+
+// phaseAnswer is the server's answer to a phase report. CollectCommand is, for a collecting
+// report of an ended run, the removal command the host may record the last checkpoint with.
+type phaseAnswer struct {
+	CollectCommand string `json:"collect_command,omitempty"`
+}
+
+func (a api) reportPhase(ctx context.Context, owner string, p phaseReport) (phaseAnswer, error) {
 	if len(p.Detail) > 4000 {
 		p.Detail = p.Detail[:4000]
 	}
-	return a.post(ctx, owner+"/container", "", p, nil)
+	var out phaseAnswer
+	err := a.post(ctx, owner+"/container", "", p, &out)
+	return out, err
 }
 
 // usageReport is POST /api/v2/runs/{id}/container/usage: the container's cgroup CPU sample.
@@ -188,7 +226,7 @@ type checkpointRecord struct {
 	Files        []checkpointFile `json:"files"`
 }
 
-func (a api) createCheckpoint(ctx context.Context, runID, root, container, reason string, step *int, m Meta) (checkpointRecord, error) {
+func (a api) createCheckpoint(ctx context.Context, runID string, auth checkpointAuth, container, reason string, step *int, m Meta) (checkpointRecord, error) {
 	var files []checkpointFile
 	if m.Bundle != nil {
 		files = append(files, checkpointFile{Kind: "bundle", Bytes: m.Bundle.Bytes, SHA256: m.Bundle.SHA256})
@@ -197,13 +235,15 @@ func (a api) createCheckpoint(ctx context.Context, runID, root, container, reaso
 		files = append(files, checkpointFile{Kind: "diff", Bytes: m.Diff.Bytes, SHA256: m.Diff.SHA256})
 	}
 	var out checkpointRecord
-	err := a.post(ctx, "/api/v2/runs/"+runID+"/checkpoints", root, map[string]any{"container_id": container, "reason": reason,
+	name, val := auth.header()
+	err := a.postAs(ctx, "/api/v2/runs/"+runID+"/checkpoints", name, val, map[string]any{"container_id": container, "reason": reason,
 		"step": step, "head": m.Head, "branch": m.Branch, "base": m.Base, "base_commit": m.BaseCommit, "files": files}, &out)
 	return out, err
 }
 
-func (a api) completeCheckpoint(ctx context.Context, runID, root, container, id string) error {
-	return a.post(ctx, "/api/v2/runs/"+runID+"/checkpoints/"+id+"/complete", root, map[string]string{"container_id": container}, nil)
+func (a api) completeCheckpoint(ctx context.Context, runID string, auth checkpointAuth, container, id string) error {
+	name, val := auth.header()
+	return a.postAs(ctx, "/api/v2/runs/"+runID+"/checkpoints/"+id+"/complete", name, val, map[string]string{"container_id": container}, nil)
 }
 
 // latestCheckpoint is the run's newest complete checkpoint, or ok false when it has none.

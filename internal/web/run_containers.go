@@ -86,6 +86,7 @@ func (a *app) reportRunContainer(acct accounts.Account, host string) http.Handle
 			in.Detail = "(detail withheld: " + err.Error() + ")"
 		}
 		runID := r.PathValue("id")
+		collect := ""
 		err := pgx.BeginFunc(r.Context(), a.cfg.DB, func(tx pgx.Tx) error {
 			if err := placedContainerRun(r.Context(), tx, acct.ID, runID, host); err != nil {
 				return err
@@ -118,15 +119,24 @@ func (a *app) reportRunContainer(acct accounts.Account, host string) http.Handle
 				runID, acct.ID, host, in.ContainerID, in.Generation, in.Image, in.Phase, in.Detail, in.Head, in.Restored, a.now()); err != nil {
 				return err
 			}
-			_, err = tx.Exec(r.Context(), `INSERT INTO run_container_events (run_id, account_id, at, host, container_id, generation, phase, detail)
-				VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`, runID, acct.ID, a.now(), host, in.ContainerID, in.Generation, in.Phase, in.Detail)
+			if _, err = tx.Exec(r.Context(), `INSERT INTO run_container_events (run_id, account_id, at, host, container_id, generation, phase, detail)
+				VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`, runID, acct.ID, a.now(), host, in.ContainerID, in.Generation, in.Phase, in.Detail); err != nil {
+				return err
+			}
+			if in.Phase == "collecting" {
+				collect, err = activeRemoval(r.Context(), tx, acct.ID, runID, host, in.ContainerID, a.now())
+			}
 			return err
 		})
 		if err != nil {
 			runCredentialError(w, err)
 			return
 		}
-		writeJSON(w, map[string]any{"run_id": runID, "phase": in.Phase})
+		out := map[string]any{"run_id": runID, "phase": in.Phase}
+		if collect != "" {
+			out["collect_command"] = collect
+		}
+		writeJSON(w, out)
 	}
 }
 
@@ -176,6 +186,58 @@ func (a *app) runRoot(w http.ResponseWriter, r *http.Request, host, runID, conta
 		return c, false
 	}
 	return c, true
+}
+
+// collectCommandHeader carries the run's removal command in place of a run credential
+// (runner.CollectCommandHeader).
+const collectCommandHeader = "X-Intelligence-Collect-Command"
+
+// errNoCollect refuses a collect checkpoint that is not the active removal's.
+var errNoCollect = errors.New("no removal of this run's container is collecting on this host")
+
+// activeRemoval is the id of the run_container_remove command host is running now for runID's
+// container, when the run has ended and that command is its archive command, and "" otherwise.
+// It is the one thing that stands in for an ended run's revoked credential: for the removal's
+// last checkpoint, from that host, for that container, while the command is live.
+func activeRemoval(ctx context.Context, tx pgx.Tx, acct int64, runID, host, container string, now time.Time) (string, error) {
+	var id string
+	err := tx.QueryRow(ctx, `SELECT c.id::text FROM workflow_runs r
+		JOIN commands c ON c.id = r.archive_command
+		JOIN run_containers rc ON rc.run_id = r.id
+		WHERE r.id = $1::uuid AND r.account_id = $2 AND r.runtime = 'container' AND r.host = $3
+			AND r.status IN ('succeeded', 'failed', 'canceled')
+			AND c.kind = 'run_container_remove' AND c.host = $3 AND c.args->>'runId' = r.id::text
+			AND c.status IN ('sent', 'running') AND c.expires_at > $5
+			AND rc.host = $3 AND rc.container_id = $4 AND rc.phase = 'collecting'`, runID, acct, host, container, now).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	return id, err
+}
+
+// collectAuth checks a collect command presented instead of a run credential: the request's
+// command must be activeRemoval's. It answers the refusal itself.
+func (a *app) collectAuth(w http.ResponseWriter, r *http.Request, tx pgx.Tx, acct int64, host, runID, container string) bool {
+	command := strings.TrimSpace(r.Header.Get(collectCommandHeader))
+	if !uuidPattern.MatchString(runID) || !uuidPattern.MatchString(command) || !validContainerID(container) {
+		workflowMessage(w, http.StatusUnauthorized, errNoCollect.Error())
+		return false
+	}
+	active, err := activeRemoval(r.Context(), tx, acct, runID, host, container, a.now())
+	if err != nil {
+		runCredentialError(w, err)
+		return false
+	}
+	if active == "" || active != command {
+		workflowMessage(w, http.StatusUnauthorized, errNoCollect.Error())
+		return false
+	}
+	return true
+}
+
+// collecting reports whether r carries a collect command (and no run credential).
+func collecting(r *http.Request) bool {
+	return r.Header.Get(collectCommandHeader) != "" && r.Header.Get(runTokenHeader) == ""
 }
 
 func (a *app) checkpointsConfigured(w http.ResponseWriter) bool {
@@ -229,6 +291,10 @@ func (a *app) createCheckpoint(acct accounts.Account, host string) http.HandlerF
 			return
 		}
 		runID := r.PathValue("id")
+		if collecting(r) {
+			a.createCollectCheckpoint(w, r, acct, host, runID, in.ContainerID, in.Reason, in.Head, in.Branch, in.Base, in.BaseCommit, in.Files)
+			return
+		}
 		cred, ok := a.runRoot(w, r, host, runID, in.ContainerID)
 		if !ok {
 			return
@@ -269,10 +335,76 @@ func (a *app) createCheckpoint(acct accounts.Account, host string) http.HandlerF
 	}
 }
 
+// createCollectCheckpoint is createCheckpoint for an ended run's removal (collectAuth): the
+// reason must be collect, and the container may have one only.
+func (a *app) createCollectCheckpoint(w http.ResponseWriter, r *http.Request, acct accounts.Account, host, runID, container, reason, head,
+	branch, base, baseCommit string, files []checkpointFileJSON) {
+	if reason != "collect" {
+		workflowMessage(w, http.StatusBadRequest, "a removal records only its collect checkpoint")
+		return
+	}
+	store := a.cfg.RunCheckpoints
+	var cp string
+	out := make([]checkpointFileJSON, 0, len(files))
+	refused := false
+	err := pgx.BeginFunc(r.Context(), a.cfg.DB, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(r.Context(), `SELECT 1 FROM workflow_runs WHERE id = $1::uuid FOR UPDATE`, runID); err != nil {
+			return err
+		}
+		if !a.collectAuth(w, r, tx, acct.ID, host, runID, container) {
+			refused = true
+			return nil
+		}
+		var gen int
+		var taken bool
+		if err := tx.QueryRow(r.Context(), `SELECT rc.generation, EXISTS (SELECT 1 FROM run_artifacts a
+			WHERE a.run_id = rc.run_id AND a.container_id = rc.container_id AND a.reason = 'collect')
+			FROM run_containers rc WHERE rc.run_id = $1`, runID).Scan(&gen, &taken); err != nil {
+			return err
+		}
+		if taken {
+			workflowMessage(w, http.StatusConflict, "this container's collect checkpoint is already recorded")
+			refused = true
+			return nil
+		}
+		if err := tx.QueryRow(r.Context(), `SELECT gen_random_uuid()::text`).Scan(&cp); err != nil {
+			return err
+		}
+		now := a.now()
+		for _, f := range files {
+			key := fmt.Sprintf("run-checkpoints/%d/%s/%s/%s", acct.ID, runID, cp, f.Kind)
+			if _, err := tx.Exec(r.Context(), `INSERT INTO run_artifacts
+				(checkpoint_id, account_id, run_id, kind, reason, step, host, container_id, generation, head, branch, base,
+				 base_commit, object_key, bytes, sha256, created_at, expires_at)
+				VALUES ($1, $2, $3, $4, 'collect', NULL, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
+				cp, acct.ID, runID, f.Kind, host, container, gen, head, branch, base,
+				baseCommit, key, f.Bytes, f.SHA256, now, now.Add(checkpointKeep)); err != nil {
+				return err
+			}
+			u, err := store.PresignPut(key, checkpointURLTTL)
+			if err != nil {
+				return err
+			}
+			f.URL = u
+			out = append(out, f)
+		}
+		return nil
+	})
+	if refused {
+		return
+	}
+	if err != nil {
+		runCredentialError(w, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSONStatus(w, http.StatusCreated, map[string]any{"checkpoint_id": cp, "files": out})
+}
+
 // completeCheckpoint is POST /api/v2/runs/{id}/checkpoints/{checkpoint}/complete {"container_id"}
 // with the container's run credential: every file of the checkpoint is in object storage at its
 // recorded size, so it can be restored. 409 when one is missing or the wrong size.
-func (a *app) completeCheckpoint(_ accounts.Account, host string) http.HandlerFunc {
+func (a *app) completeCheckpoint(acct accounts.Account, host string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
 			ContainerID string `json:"container_id"`
@@ -281,7 +413,21 @@ func (a *app) completeCheckpoint(_ accounts.Account, host string) http.HandlerFu
 			return
 		}
 		runID, cp := r.PathValue("id"), r.PathValue("checkpoint")
-		if _, ok := a.runRoot(w, r, host, runID, in.ContainerID); !ok {
+		reason := "" // any
+		if collecting(r) {
+			ok := false
+			if err := pgx.BeginFunc(r.Context(), a.cfg.DB, func(tx pgx.Tx) error {
+				ok = a.collectAuth(w, r, tx, acct.ID, host, runID, in.ContainerID)
+				return nil
+			}); err != nil {
+				runCredentialError(w, err)
+				return
+			}
+			if !ok {
+				return
+			}
+			reason = "collect"
+		} else if _, ok := a.runRoot(w, r, host, runID, in.ContainerID); !ok {
 			return
 		}
 		if !uuidPattern.MatchString(cp) {
@@ -289,7 +435,7 @@ func (a *app) completeCheckpoint(_ accounts.Account, host string) http.HandlerFu
 			return
 		}
 		rows, err := a.cfg.DB.Query(r.Context(), `SELECT object_key, bytes, head FROM run_artifacts
-			WHERE run_id = $1 AND checkpoint_id = $2 AND container_id = $3`, runID, cp, in.ContainerID)
+			WHERE run_id = $1 AND checkpoint_id = $2 AND container_id = $3 AND ($4 = '' OR reason = $4)`, runID, cp, in.ContainerID, reason)
 		if err != nil {
 			runCredentialError(w, err)
 			return

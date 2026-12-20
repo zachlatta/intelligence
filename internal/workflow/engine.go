@@ -1836,7 +1836,9 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 				return err
 			}
 		}
-		if status == Succeeded {
+		// A failed V1 run keeps its workspace for inspection; a failed V2 run's container goes,
+		// after a last checkpoint that keeps its work.
+		if status == Succeeded || (status == Failed && r.Runtime == RuntimeContainer) {
 			return e.archiveRun(ctx, tx, r)
 		}
 		return nil
@@ -2097,6 +2099,9 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 		if err := e.event(ctx, tx, r, "fail", ptr(r.Step), nil, m.Why); err != nil {
 			return "", err
 		}
+		if r.Runtime == RuntimeContainer {
+			return "The run is marked failed. Its container is removed after a last checkpoint of its work (commits and uncommitted files). End your turn.", set(Failed, r.Step, "")
+		}
 		return "The run is marked failed. The workspace stays for inspection. Archive any sub-agents you started outside this workspace, then end your turn.", set(Failed, r.Step, "")
 	}
 	return "", bad("unknown move %q: want next, back, skip, ask, done, fail, claim, steer, review or land.", m.Move)
@@ -2109,8 +2114,14 @@ const sameTurnReminder = "\n\nContinue in this same turn. Wait for sub-agents in
 func (e *Engine) archiveRun(ctx context.Context, tx pgx.Tx, r run) error {
 	if r.Runtime == RuntimeContainer {
 		// V2: the run's container goes, after a last checkpoint of its work (README, Run containers).
+		// The removal is the run's archive command: while its host runs it, it is what the host
+		// records that checkpoint with, the run's credentials being revoked when it ended.
 		args, _ := json.Marshal(hostclient.RunContainerRemoveArgs{RunID: r.ID, Collect: true})
-		_, err := fleet.EnqueueTx(ctx, tx, r.Host, hostclient.RunContainerRemoveKind, args, replyTTL, e.Now())
+		c, err := fleet.EnqueueTx(ctx, tx, r.Host, hostclient.RunContainerRemoveKind, args, replyTTL, e.Now())
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, "UPDATE workflow_runs SET archive_command = $2 WHERE id = $1", r.ID, c.ID)
 		return err
 	}
 	if r.WorkspaceID == "" {
