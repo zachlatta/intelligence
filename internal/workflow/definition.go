@@ -584,7 +584,7 @@ func OrchestratorPrompt(name string, d Definition, v Vars) (string, error) {
 // StepMessage is step i's title and filled instructions, as the orchestrator gets them.
 func StepMessage(d Definition, i int, v Vars) (string, error) {
 	s := d.Steps[i]
-	text := strings.TrimSpace(v.fill(s.Instructions)) + "\n\n" + landingRule(d, v) + "\n\n" + CredentialHandoffRule + "\n\n" + UnattendedShellRule + "\n\n" + v.fill(SharedDeliverableRule) + "\n\n" + FileDeliveryRule + "\n\n" + DeliverableEmailRule + "\n\n" + v.fill(RunAnswerRule) + "\n\n" + PreApprovalAskRule + "\n\n" + v.fill(ClaimHolderAskRule) + "\n\n" + v.fill(EarlyAskRule) + stepRules(d, i, v)
+	text := strings.TrimSpace(v.fill(s.Instructions)) + "\n\n" + landingRule(d, v) + "\n\n" + credentialHandoff(d) + "\n\n" + UnattendedShellRule + "\n\n" + v.fill(SharedDeliverableRule) + "\n\n" + FileDeliveryRule + "\n\n" + DeliverableEmailRule + "\n\n" + v.fill(RunAnswerRule) + "\n\n" + PreApprovalAskRule + "\n\n" + v.fill(ClaimHolderAskRule) + "\n\n" + v.fill(EarlyAskRule) + stepRules(d, i, v)
 	if v.ReplyThread != nil && i == len(d.Steps)-1 {
 		text += "\n\n" + replyThreadStepRule(v.Run, *v.ReplyThread)
 	}
@@ -601,6 +601,18 @@ const NoPullRequestRule = "Never open a pull request (gh pr create, a GitHub con
 	"If pushing to main is rejected or the repository requires a pull request, do not open one: ask Zach. Pass this rule to every worker."
 
 const CredentialHandoffRule = "Never paste credentials into a sub-agent's prompt, brief, message, command text or report. Pass an environment variable name or the path of a 0600 file on the worker's host, never its value. Use the worker's existing scoped credentials when available; keep credential files outside tracked files. Pass this rule to every worker."
+
+// V2SecretFileRule is how a V2 run's agents put a secret in a file: only in the run container's
+// private in-memory directory, never in the checkout a checkpoint copies.
+const V2SecretFileRule = "In this V2 run container, put a secret in a file only with `intelligence secret get --run <id> --to-file <file name> <name>`: it writes a 0600 file in the run's private secret directory (`intelligence secret dir`), in memory, outside the checkout, HOME and the io directory, so no checkpoint takes it, and it is gone when the container ends or restarts. It refuses any other place before fetching. Never copy a secret into the checkout, HOME or io; code you give a value to can copy it, so give it only to the command that needs it. Pass the file's path, never its content, to workers."
+
+// credentialHandoff is CredentialHandoffRule, with V2SecretFileRule for a V2 run.
+func credentialHandoff(d Definition) string {
+	if d.IsV2() {
+		return CredentialHandoffRule + " " + V2SecretFileRule
+	}
+	return CredentialHandoffRule
+}
 
 // DeliverableEmailRule is appended at runtime, like FileDeliveryRule, so saved workflows get it
 // too. Without it a run whose result is a report finished with that report only on its run page

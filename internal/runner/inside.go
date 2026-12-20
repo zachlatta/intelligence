@@ -162,6 +162,9 @@ type Config struct {
 	PDW      bool
 	GitName  string
 	GitEmail string
+	// SecretDir is the run's private secret directory (EnvSecretDir, default SecretDir), which
+	// Prepare makes 0700 and the agents get; "" for none.
+	SecretDir string
 	// RuntimeEnv renders the agent CLIs' logins from the gateway token and runs a command
 	// (intelligence-runtime-env).
 	RuntimeEnv string
@@ -227,7 +230,10 @@ func CloneURL(raw string) (string, string, error) {
 func ConfigFromEnv(getenv func(string) string) (Config, error) {
 	c := Config{RunID: getenv(EnvRunID), Repo: getenv(EnvRepo), Branch: getenv(EnvBranch), Base: getenv(EnvBase),
 		IO: getenv(EnvIO), Work: getenv(EnvWork), Paseo: getenv(EnvPaseo) != "off", PDW: getenv(EnvPDW) == "on", GitName: getenv(EnvGitName),
-		GitEmail: getenv(EnvGitEmail), RuntimeEnv: getenv(EnvRuntimeEnv)}
+		GitEmail: getenv(EnvGitEmail), RuntimeEnv: getenv(EnvRuntimeEnv), SecretDir: getenv(EnvSecretDir)}
+	if c.SecretDir == "" {
+		c.SecretDir = SecretDir
+	}
 	if c.IO == "" {
 		c.IO = IODir
 	}
@@ -416,6 +422,11 @@ func Prepare(ctx context.Context, c *Config) (Status, error) {
 			return st, err
 		}
 	}
+	if c.SecretDir != "" {
+		if err := makeSecretDir(c.SecretDir); err != nil {
+			return st, err
+		}
+	}
 	env := c.gitEnv()
 	for _, kv := range [][2]string{
 		{"credential.https://github.com.helper", ""}, // clear any helper before ours
@@ -481,6 +492,26 @@ func Prepare(ctx context.Context, c *Config) (Status, error) {
 	head, err := git(ctx, env, repo, "rev-parse", "HEAD")
 	st.Head = head
 	return st, err
+}
+
+// makeSecretDir makes the run's private secret directory 0700, or tightens an existing one to 0700;
+// anything but a directory there (a symlink included) fails the run. `intelligence secret` checks
+// it again, with where it is, before every fetch into it.
+func makeSecretDir(dir string) error {
+	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+		return fmt.Errorf("the run's secret directory: %w", err)
+	}
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return fmt.Errorf("the run's secret directory: %w", err)
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("the run's secret directory %s is not a directory", dir)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return fmt.Errorf("the run's secret directory: %w", err)
+	}
+	return nil
 }
 
 func short(sha string) string {
@@ -874,7 +905,11 @@ func readGateway(ioDir string) (GatewayToken, error) {
 // gateway's /pdw/ route through the relay, which swaps the placeholder for the gateway token, and
 // the gateway that for the run's PDW child token (the secret broker's pdw engine).
 func (c *Config) paseoEnv() []string {
-	set := []string{"HOME=" + c.home(), EnvAgentSock + "=" + filepath.Join(c.IO, AgentSockName), EnvRunID + "=" + c.RunID}
+	set := []string{"HOME=" + c.home(), EnvAgentSock + "=" + filepath.Join(c.IO, AgentSockName), EnvRunID + "=" + c.RunID,
+		EnvWork + "=" + c.Work, EnvIO + "=" + c.IO}
+	if c.SecretDir != "" {
+		set = append(set, EnvSecretDir+"="+c.SecretDir)
+	}
 	var env []string
 	for _, kv := range c.environ() {
 		if !strings.HasPrefix(kv, "PDW_") {

@@ -278,10 +278,10 @@ func (e *Engine) loadLaunchSecretsSection(ctx context.Context, tx pgx.Tx, r run)
 	if err != nil || len(list) == 0 {
 		return "", err
 	}
-	return formatLaunchSecretsSection(r.ID, r.Host, e.Now(), list), nil
+	return formatLaunchSecretsSection(r.ID, r.Host, r.Runtime == RuntimeContainer, e.Now(), list), nil
 }
 
-func formatLaunchSecretsSection(runID, host string, now time.Time, list []launchSecretRow) string {
+func formatLaunchSecretsSection(runID, host string, container bool, now time.Time, list []launchSecretRow) string {
 	if len(list) == 0 {
 		return ""
 	}
@@ -289,7 +289,7 @@ func formatLaunchSecretsSection(runID, host string, now time.Time, list []launch
 	var unavailLines []string
 	for _, s := range list {
 		if s.Status == "stored" && s.ExpiresAt != nil && now.Before(*s.ExpiresAt) {
-			line := secretFetchLine(runID, pendingSecretRow{ID: s.ID, Name: s.Name, Username: s.Username})
+			line := secretFetchLine(runID, container, pendingSecretRow{ID: s.ID, Name: s.Name, Username: s.Username})
 			line += fmt.Sprintf(" (expires %s)", s.ExpiresAt.UTC().Format(time.RFC3339))
 			availLines = append(availLines, line)
 		} else {
@@ -313,7 +313,7 @@ func formatLaunchSecretsSection(runID, host string, now time.Time, list []launch
 	b.WriteString("Secrets attached at launch:\n\n")
 	if len(availLines) > 0 {
 		fmt.Fprintf(&b, "Zach attached %d encrypted secret(s) for this run in Intelligence. They are fetchable only with the host key of %s (by any agent of this run there), and wiped at their expiry or when the run ends, whichever is first.\n\n%s\n\n%s",
-			len(availLines), host, strings.Join(availLines, "\n"), secretFetchRules)
+			len(availLines), host, strings.Join(availLines, "\n"), secretFetchRules(container))
 	}
 	if len(unavailLines) > 0 {
 		if len(availLines) > 0 {
@@ -505,7 +505,7 @@ func (e *Engine) SubmitSecretsFromBrowser(ctx context.Context, account int64, ac
 				return err
 			}
 			names = append(names, strconv.Quote(p.Name))
-			lines = append(lines, secretFetchLine(r.ID, p))
+			lines = append(lines, secretFetchLine(r.ID, r.Runtime == RuntimeContainer, p))
 		}
 		noteTrimmed := strings.TrimSpace(note)
 		summary := fmt.Sprintf("Stored %d secret(s) in Intelligence: %s", len(pending), strings.Join(names, ", "))
@@ -514,7 +514,7 @@ func (e *Engine) SubmitSecretsFromBrowser(ctx context.Context, account int64, ac
 		}
 		var msg strings.Builder
 		fmt.Fprintf(&msg, "Zach stored %d secret(s) for this run in Intelligence. They are encrypted, fetchable only with the host key of %s (by any agent of this run there), and wiped at %s or when the run ends, whichever is first.\n\n%s\n\n%s",
-			len(pending), r.Host, expires.UTC().Format(time.RFC3339), strings.Join(lines, "\n"), secretFetchRules)
+			len(pending), r.Host, expires.UTC().Format(time.RFC3339), strings.Join(lines, "\n"), secretFetchRules(r.Runtime == RuntimeContainer))
 		if noteTrimmed != "" {
 			fmt.Fprintf(&msg, "\n\nZach's note:\n\n%s", noteTrimmed)
 		}
@@ -528,15 +528,27 @@ func (e *Engine) SubmitSecretsFromBrowser(ctx context.Context, account int64, ac
 }
 
 // secretFetchRules tells the orchestrator how to fetch a stored secret without ever seeing or
-// spreading its value; every message that hands it secrets ends with it.
-const secretFetchRules = "Fetch a value only into the command or file that needs it, with one of these two commands: `intelligence secret env` sets it in that command's environment, and `intelligence secret get --to-file <path>` writes a 0600 file. " +
-	"Your shell's output is your transcript: never run a command that prints a value. " +
-	"Never print, echo, log, commit or paste a secret value into chat, notes, events, files in a repository or transcripts; pass it on to workers by these commands, not by value. Each fetch is recorded on the run."
+// spreading its value; every message that hands it secrets ends with it. container is a V2 run's:
+// its secret files go only in the container's private in-memory directory.
+func secretFetchRules(container bool) string {
+	file := "`intelligence secret get --to-file <path>` writes a new 0600 file: put it outside any checkout (never in a repository, where it could be committed or archived) and delete it when done. "
+	if container {
+		file = "`intelligence secret get --to-file <file name>` writes a new 0600 file in this run's private secret directory (`intelligence secret dir` prints it): in memory, outside the checkout, HOME and the io directory, so no checkpoint takes it, and gone when the container ends or restarts (fetch it again then). Any other place is refused before the secret is fetched. "
+	}
+	return "Fetch a value only into the command or file that needs it, with one of these two commands: `intelligence secret env` sets it in that command's environment (preferred), and " + file +
+		"Your shell's output is your transcript: never run a command that prints a value. " +
+		"A command or file you give a value to can copy it, so give it only to the command that needs it. " +
+		"Never print, echo, log, commit or paste a secret value into chat, notes, events, files in a repository or transcripts; pass it on to workers by these commands, not by value. Each fetch is recorded on the run."
+}
 
 // secretFetchLine is how the orchestrator fetches one secret, by name, without seeing it.
-func secretFetchLine(runID string, p pendingSecretRow) string {
-	line := fmt.Sprintf("- %q: `intelligence secret env --run %s %s=%s -- <command>` or `intelligence secret get --run %s --to-file <path> %s`",
-		p.Name, runID, secretEnvName(p.Name), shellWord(p.Name), runID, shellWord(p.Name))
+func secretFetchLine(runID string, container bool, p pendingSecretRow) string {
+	target := "<path>"
+	if container {
+		target = "<file name>"
+	}
+	line := fmt.Sprintf("- %q: `intelligence secret env --run %s %s=%s -- <command>` or `intelligence secret get --run %s --to-file %s %s`",
+		p.Name, runID, secretEnvName(p.Name), shellWord(p.Name), runID, target, shellWord(p.Name))
 	if p.Username != "" {
 		line += fmt.Sprintf(" (username: %s)", p.Username)
 	}

@@ -88,7 +88,7 @@ func TestOrchestratorPromptIncludesLaunchSecretsNotProjectPrompt(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 11, 29, 20, 0, 0, 0, time.UTC)
 	exp := now.Add(SecretTTL)
-	sec := formatLaunchSecretsSection("run-42", "box-1", now, []launchSecretRow{
+	sec := formatLaunchSecretsSection("run-42", "box-1", false, now, []launchSecretRow{
 		{ID: "s1", Name: "Stripe API key", Username: "acct_demo", Status: "stored", ExpiresAt: &exp},
 		{ID: "s2", Name: "Deploy key", Status: "dismissed"},
 		{ID: "s3", Name: "Old token", Status: "purged", PurgeReason: "deleted"},
@@ -121,5 +121,54 @@ func TestOrchestratorPromptIncludesLaunchSecretsNotProjectPrompt(t *testing.T) {
 	}
 	if strings.Contains(proj, "Secrets attached at launch") || strings.Contains(proj, "intelligence secret") {
 		t.Fatalf("ProjectPrompt unexpectedly contains launch secret instructions:\n%s", proj)
+	}
+}
+
+// A V2 run's orchestrator is told the container's safe path: a file name, written in the run's
+// private in-memory directory; never a path into the checkout. A V1 run's keeps <path> and is told
+// to keep it out of any checkout. Both say code given a value can copy it.
+func TestSecretFetchGuidanceNamesTheSafePath(t *testing.T) {
+	t.Parallel()
+	exp := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	rows := []launchSecretRow{{ID: "s1", Name: "Stripe API key", Status: "stored", ExpiresAt: &exp}}
+	v2 := formatLaunchSecretsSection("run-42", "box-1", true, exp.Add(-time.Hour), rows)
+	for _, want := range []string{
+		"intelligence secret env --run run-42 STRIPE_API_KEY='Stripe API key' -- <command>",
+		"intelligence secret get --run run-42 --to-file <file name> 'Stripe API key'",
+		"intelligence secret dir",
+		"private",
+		"refused",
+		"can copy it",
+	} {
+		if !strings.Contains(v2, want) {
+			t.Errorf("V2 guidance lacks %q:\n%s", want, v2)
+		}
+	}
+	if strings.Contains(v2, "--to-file <path>") {
+		t.Errorf("V2 guidance offers a path:\n%s", v2)
+	}
+	v1 := formatLaunchSecretsSection("run-42", "box-1", false, exp.Add(-time.Hour), rows)
+	for _, want := range []string{"--to-file <path> 'Stripe API key'", "outside any checkout", "can copy it"} {
+		if !strings.Contains(v1, want) {
+			t.Errorf("V1 guidance lacks %q:\n%s", want, v1)
+		}
+	}
+	// Every V2 step message passes the rule on to workers; V1 keeps CredentialHandoffRule alone.
+	v := Vars{Run: "run-1", Input: "Fix it", Repo: "https://github.com/example/app", Branch: "wf-x"}
+	d := clone(Starting)
+	d.Runtime = RuntimeV2
+	for i := range d.Steps {
+		if msg := mustStepMessage(t, d, i, v); !strings.Contains(msg, V2SecretFileRule) || !strings.Contains(msg, CredentialHandoffRule) {
+			t.Errorf("V2 step %d lacks the secret file rule", i)
+		}
+	}
+	if !strings.Contains(V2SecretFileRule, "--to-file <file name>") || !strings.Contains(V2SecretFileRule, "intelligence secret dir") {
+		t.Errorf("V2SecretFileRule does not name the safe path: %s", V2SecretFileRule)
+	}
+	d.Runtime = RuntimeV1
+	for i := range d.Steps {
+		if strings.Contains(mustStepMessage(t, d, i, v), V2SecretFileRule) {
+			t.Errorf("V1 step %d got the V2 secret file rule", i)
+		}
 	}
 }

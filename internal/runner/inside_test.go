@@ -416,6 +416,50 @@ func TestPrepareMakesGoTmpDir(t *testing.T) {
 	}
 }
 
+// The run's private secret directory (`intelligence secret get --to-file <file name>`) is in the
+// container's /tmp tmpfs by default; Prepare makes it 0700 (tightening a looser one) and the agents
+// get its path, with the work and io directories the CLI keeps secret files out of.
+func TestPrepareMakesThePrivateSecretDir(t *testing.T) {
+	t.Parallel()
+	env := map[string]string{EnvRunID: testRun, EnvBranch: "wf-task-1"}
+	c, err := ConfigFromEnv(func(k string) string { return env[k] })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.SecretDir != SecretDir || !strings.HasPrefix(SecretDir, "/tmp/") {
+		t.Fatalf("default secret directory %q, want %s in the container's /tmp tmpfs", c.SecretDir, SecretDir)
+	}
+	tc := testConfig(t, "")
+	tc.SecretDir = filepath.Join(t.TempDir(), "tmp", "intelligence-secrets")
+	if err := os.MkdirAll(filepath.Dir(tc.SecretDir), 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(tc.SecretDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Prepare(t.Context(), tc); err != nil {
+		t.Fatal(err)
+	}
+	if fi, err := os.Lstat(tc.SecretDir); err != nil || !fi.IsDir() || fi.Mode().Perm() != 0o700 {
+		t.Fatalf("secret directory %v %v, want a 0700 directory", fi, err)
+	}
+	agents := tc.paseoEnv()
+	for _, kv := range []string{EnvSecretDir + "=" + tc.SecretDir, EnvWork + "=" + tc.Work, EnvIO + "=" + tc.IO} {
+		if !envHas(agents, kv) {
+			t.Errorf("the agents lack %s", kv)
+		}
+	}
+	// A symlink in its place is refused, not followed.
+	link := testConfig(t, "")
+	link.SecretDir = filepath.Join(t.TempDir(), "secrets")
+	if err := os.Symlink(link.Work, link.SecretDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Prepare(t.Context(), link); err == nil || !strings.Contains(err.Error(), "secret directory") {
+		t.Fatalf("Prepare with a symlinked secret directory: %v", err)
+	}
+}
+
 // A V2 run's project finder works before the run has a repository: its container starts with none,
 // git configured in its home, nothing cloned, and stops with no checkpoint to collect.
 func TestSuperviseWithoutARepository(t *testing.T) {

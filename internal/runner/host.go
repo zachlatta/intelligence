@@ -338,6 +338,8 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 		EnvRunID: spec.RunID, EnvRepo: spec.Repo, EnvBranch: spec.Branch, EnvIO: IODir, EnvWork: WorkDir,
 		EnvAgentSock: filepath.Join(IODir, AgentSockName), "HOME": filepath.Join(WorkDir, "home"),
 		"GOTMPDIR": filepath.Join(WorkDir, GoTmpDir),
+		// in the /tmp tmpfs below: secret files stay in memory and go with the container
+		EnvSecretDir: SecretDir,
 	}
 	for k, v := range map[string]string{EnvBase: spec.Base, EnvGitName: m.cfg.GitName, EnvGitEmail: m.cfg.GitEmail,
 		"INTELLIGENCE_GATEWAY_URL": m.cfg.GatewayURL, "INTELLIGENCE_GATEWAY_PROXY": m.cfg.GatewayProxy} {

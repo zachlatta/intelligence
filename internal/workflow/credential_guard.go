@@ -353,9 +353,9 @@ func (e *Engine) storePlainReplyAsSecret(ctx context.Context, tx pgx.Tx, r run, 
 		return "", err
 	}
 
-	fetchLine := secretFetchLine(r.ID, row)
+	fetchLine := secretFetchLine(r.ID, r.Runtime == RuntimeContainer, row)
 	msg := fmt.Sprintf("Zach replied with a value that looked like a secret, so Intelligence stored it encrypted as %q instead of recording it in plain text. "+
 		"It is fetchable only with the host key of %s (by any agent of this run there), and wiped at %s or when the run ends, whichever is first.\n\n%s\n\n%s",
-		row.Name, r.Host, expires.UTC().Format(time.RFC3339), fetchLine, secretFetchRules)
+		row.Name, r.Host, expires.UTC().Format(time.RFC3339), fetchLine, secretFetchRules(r.Runtime == RuntimeContainer))
 	return msg, nil
 }

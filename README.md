@@ -75,7 +75,9 @@ One binary, with these commands:
   Codex and Antigravity (`agy`), and T3 Code's instances, at the gateway with a client gateway token, without touching
   their own logins (Direct clients through the gateway, below). It needs no host key.
 - `intelligence secret`: what agents on a workflow run's host run to fetch a secret Zach
-  stored for the run (Temporary secrets, below). It reaches the server with the host's key.
+  stored for the run (Temporary secrets, below). It reaches the server with the host's key (in a
+  V2 run container, through its agent socket). `intelligence secret dir` prints a V2 run
+  container's private secret directory, the only place `get --to-file` writes there.
 - `intelligence agent-token request|claim|status|approve|deny|reply|input|launch|create|revoke`: an
   agent asks Zach for a temporary agent approval token (with the host's key), claims it once he
   approves, and approves sign-offs, denies asks, or answers runs with it on his behalf, and, only
@@ -1294,7 +1296,9 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   agent socket and starts the container: `--init --cap-drop ALL --security-opt no-new-privileges
   --read-only`, the run's user (the host client's uid), caps, `netfw.ContainerArgs`, `/tmp` on
   tmpfs (Docker's default `noexec`; `GOTMPDIR` is `/work/.go-tmp`, which the runner makes, so
-  `go build`, `go tool` and `go test` run what they build), and two host directories: `work/` at
+  `go build`, `go tool` and `go test` run what they build; the run's private secret directory,
+  `/tmp/intelligence-secrets`, 0700, is there too: Temporary secrets, Secret files in a V2 run
+  container), and two host directories: `work/` at
   `/work` (checkouts, `HOME`, the Paseo home) and `io/` at `/run/intelligence/sock`. The host's own `intelligence` binary is mounted read-only at
   `/usr/local/bin/intelligence` and replaces the image's entrypoint (`--entrypoint`), with the
   command `runner`. The image's `intelligence-runtime-env` refuses the gateway URL without a token,
@@ -3278,13 +3282,40 @@ without a note; a plain reply instead dismisses them.
   is offered only the first two of these, since an agent's shell output is its transcript:
   - `intelligence secret env --run <id> STRIPE_API_KEY='Stripe API key' -- <command>` runs the
     command with the value in its environment;
-  - `intelligence secret get --run <id> --to-file <path> <name>` writes it to a 0600 file (not
-    through a symlink);
+  - `intelligence secret get --run <id> --to-file <path> <name>` writes it to a new 0600 file:
+    written beside the target and renamed over it, so an existing file is replaced whole, never
+    written through (a symlink or anything but a regular file there is refused, and a hard link's
+    other name keeps its content), and a failed fetch leaves the old file and no partial one. In a
+    V2 run container `<path>` is a file name (below);
   - `intelligence secret get --run <id> <name>` prints it to a pipe, and refuses a terminal (for
     a person piping it into another command, not for agents).
 
   `<name>` is the name asked for (any case) or the secret's id. Each fetch adds a
   `workflow_run_secret_fetches` row and a `secret_fetched` event (host, which secret, when).
+- **Secret files in a V2 run container.** A checkpoint takes the checkout's untracked files (Run
+  containers (V2), Checkpoints), the work volume (HOME included) outlives the container, and the
+  io directory is the host's. So in a container (one with an agent socket) `get --to-file` takes
+  a file name, or a path directly in the run's private secret directory, and writes the file
+  there: `/tmp/intelligence-secrets` (`runner.SecretDir`, `INTELLIGENCE_SECRET_DIR` in the
+  agents' environment), in the container's own `/tmp` tmpfs, which the runner makes 0700 at
+  start. `intelligence secret dir` prints it. Before fetching, the CLI refuses any other target
+  (the checkout, io, HOME, the work volume, a subdirectory, a relative path) and a directory
+  that is not safe: not absolute, in or holding a git checkout, HOME, the work volume or the io
+  directory (symlinks resolved), a symlink itself, not a directory, not this user's, not 0700, or
+  not on a tmpfs or ramfs (statfs). A `--run` other than the container's own run is refused
+  before fetching too (the agent socket forwards only that run's routes anyway). Each run has its
+  own container and so its own tmpfs; the files go when the container does (a restart included:
+  the agent fetches again), and no checkpoint, collect or restore carries them. Orchestrators of
+  V2 runs are offered `--to-file <file name>`, and V2 step messages carry `V2SecretFileRule` for
+  workers; V1 hosts keep `--to-file <path>` and are told to keep it out of any checkout.
+- **The trust boundary.** This keeps a secret out of places that persist or travel by accident.
+  It does not contain a process that has the value: any code in the container running as the
+  run's user (every agent, and any command given the value or the file's path) can read the
+  directory, copy the value into the checkout, print it or send it out. So hand a value only to
+  the command that needs it, prefer `intelligence secret env`, and treat everything that ran with
+  it as having it. Brokered credentials are a different path: a catalog `proxy` secret never
+  enters the container at all (the gateway's `/secrets/<name>/` route fills it in), and the agent
+  socket forwards no secret broker route; nothing here fetches one.
 - A secret lives at most 7 days after it was stored, and is wiped sooner when its run ends
   (succeeded, failed or canceled: a trigger on `workflow_runs`, whatever ended it) or when Zach
   deletes it from the run page's Secrets card. Wiping clears the ciphertext and keeps the row

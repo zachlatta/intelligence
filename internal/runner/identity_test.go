@@ -45,7 +45,7 @@ func TestPreparedCheckoutCommitsAndRebasesWithoutAHostIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	root := t.TempDir()
-	c.IO, c.Work = filepath.Join(root, "io"), filepath.Join(root, "work")
+	c.IO, c.Work, c.SecretDir = filepath.Join(root, "io"), filepath.Join(root, "work"), filepath.Join(root, "secrets")
 	var base []string
 	for _, kv := range os.Environ() {
 		if k, _, _ := strings.Cut(kv, "="); strings.HasPrefix(k, "GIT_") || k == "EMAIL" || k == "HOME" || k == "XDG_CONFIG_HOME" {
