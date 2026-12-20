@@ -152,6 +152,9 @@ type run struct {
 	paseo  *paseo.Client
 	cancel context.CancelFunc // the renewal loop
 	done   chan struct{}
+	// removed is set by the run's removal: a start still waiting for this container stops, and
+	// leaves the removal's outcome as it is.
+	removed atomic.Bool
 	// sessionsSent is the last agent-sessions report the server took (sessionsKey), so an
 	// unchanged one is not sent again every heartbeat.
 	sessionsSent string
@@ -392,6 +395,13 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 	r := &run{st: st, dir: dir}
 	fail := func(err error) (CreateResult, error) {
 		lock() // no newer generation's start acts on the run while this one tears down
+		if r.removed.Load() {
+			// The removal tore it all down and reported it removed: nothing is left to do or say.
+			if !errors.Is(err, errRunRemoved) {
+				err = fmt.Errorf("%w (%v)", errRunRemoved, err)
+			}
+			return CreateResult{}, err
+		}
 		// The start may have failed because its command's time ran out or the host client is
 		// stopping: its teardown and its report still happen, in their own bounded time, so the
 		// server's record says failed rather than the phase it was in.
@@ -483,6 +493,9 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 		return fail(err)
 	}
 	lock()
+	if r.removed.Load() {
+		return fail(errRunRemoved)
+	}
 	if n, ok := m.superseded(r); ok {
 		return fail(fmt.Errorf("the run container was replaced by a newer generation (%d) on this host", n))
 	}
@@ -504,6 +517,9 @@ func (m *Manager) waitReady(ctx context.Context, r *run) (Status, error) {
 	last := ""
 	checks := 0
 	for {
+		if r.removed.Load() {
+			return Status{}, errRunRemoved
+		}
 		s, err := ReadStatus(ioDir)
 		// After the read: a newer generation's start (which writes the same status file) began
 		// before the status it wrote could be read here.
@@ -767,6 +783,9 @@ func (m *Manager) upload(ctx context.Context, url, from string, size int64) erro
 	}
 	return nil
 }
+
+// errRunRemoved ends a start whose run was removed while its container was starting.
+var errRunRemoved = errors.New("the run was removed while its container was starting")
 
 // ErrNoRun is a command for a run this host has no container for.
 var ErrNoRun = errors.New("no run container for this run on this host")
@@ -1033,6 +1052,7 @@ func (m *Manager) Remove(ctx context.Context, runID string, collect bool) (Remov
 		}
 		return res, err
 	}
+	r.removed.Store(true) // a start still waiting for this container stops (Create)
 	res := RemoveResult{Container: r.st.Container}
 	// The agents' sessions, once more before the daemon goes (best effort).
 	if err := m.reportAgentSessions(ctx, r); err != nil {

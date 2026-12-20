@@ -266,3 +266,64 @@ func TestRunContainerRoutesUnconfigured(t *testing.T) {
 		}
 	}
 }
+
+// A removed container stays removed: a late report of its own generation (a start that ended after
+// its run's removal: failed, ready, cloning) is refused and changes nothing, while the removal
+// itself may be reported again, and a newer generation's reports go on as ever.
+func TestRunContainerRemovedStaysRemoved(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	h := newServer(t, d, d.Owner, "v", func(*Config) {})
+	acct := h.fixture.acct
+	key := keyOf(t, h, "host-a")
+	var wf, run string
+	if err := d.Owner.QueryRow(t.Context(), `INSERT INTO workflows (account_id, name, version, created_at, updated_at) VALUES ($1, 'task', 1, now(), now()) RETURNING id::text`, acct.ID).Scan(&wf); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO workflow_versions (workflow_id, version, account_id, definition, created_at) VALUES ($1, 1, $2, '{"steps":[]}'::jsonb, now())`, wf, acct.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Owner.QueryRow(t.Context(), `INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status, created_at, updated_at, runtime)
+		VALUES ($1, $2, 1, 'host-a', 'Run', 'in', 'running', now(), now(), 'container') RETURNING id::text`, acct.ID, wf).Scan(&run); err != nil {
+		t.Fatal(err)
+	}
+	report := func(gen int, phase string, want int) {
+		t.Helper()
+		c := "ir-" + run[:8] + run[9:13] + "-g" + itoa(gen)
+		rec := call(t, anon(h), http.MethodPost, "/api/v2/runs/"+run+"/container",
+			`{"container_id":"`+c+`","generation":`+itoa(gen)+`,"phase":"`+phase+`","detail":"x"}`, map[string]string{"Authorization": "Bearer " + key})
+		if rec.Code != want {
+			t.Fatalf("%s at generation %d: %d %s, want %d", phase, gen, rec.Code, rec.Body, want)
+		}
+	}
+	row := func() (int, string, bool) {
+		var gen int
+		var phase string
+		var removed bool
+		if err := d.Owner.QueryRow(t.Context(), `SELECT generation, phase, removed_at IS NOT NULL FROM run_containers WHERE run_id = $1`, run).Scan(&gen, &phase, &removed); err != nil {
+			t.Fatal(err)
+		}
+		return gen, phase, removed
+	}
+	report(0, "creating", http.StatusOK)
+	report(0, "cloning", http.StatusOK)
+	// A removal that failed is not removed: the removal can run again and say removed.
+	report(0, "failed", http.StatusOK)
+	report(0, "collecting", http.StatusOK)
+	report(0, "removed", http.StatusOK)
+	for _, late := range []string{"failed", "ready", "cloning", "collecting"} {
+		report(0, late, http.StatusConflict)
+		if gen, phase, removed := row(); gen != 0 || phase != "removed" || !removed {
+			t.Fatalf("after a late %s: generation %d %s removed=%v", late, gen, phase, removed)
+		}
+	}
+	report(0, "removed", http.StatusOK) // a removal run again
+	if _, phase, removed := row(); phase != "removed" || !removed {
+		t.Fatalf("after the removal again: %s removed=%v", phase, removed)
+	}
+	report(1, "creating", http.StatusOK)
+	if gen, phase, removed := row(); gen != 1 || phase != "creating" || removed {
+		t.Fatalf("a newer generation: generation %d %s removed=%v", gen, phase, removed)
+	}
+	report(1, "ready", http.StatusOK)
+}

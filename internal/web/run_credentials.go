@@ -390,6 +390,7 @@ func runCredentialError(w http.ResponseWriter, err error) {
 		{runcreds.ErrStaleGeneration, http.StatusConflict},
 		{runcreds.ErrKilled, http.StatusConflict},
 		{runcreds.ErrGatewayRevoked, http.StatusConflict},
+		{errContainerRemoved, http.StatusConflict},
 	} {
 		if errors.Is(err, c.err) {
 			code, msg = c.code, c.err.Error()

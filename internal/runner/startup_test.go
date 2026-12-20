@@ -578,3 +578,55 @@ func TestALateCredentialDoesNotDisturbTheNewerGeneration(t *testing.T) {
 		t.Fatalf("revoked %v, want generation 0's alone", got)
 	}
 }
+
+// A start still waiting for its container when the run is removed stops waiting at once, and
+// neither tears down again nor reports failed (or ready) over the removal.
+func TestAStartEndsWhenItsRunIsRemoved(t *testing.T) {
+	t.Parallel()
+	rig := newStartRig(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := rig.m.Create(ctx, startSpec(0)) // its time would run for most of an hour
+		done <- err
+	}()
+	deadline := time.Now().Add(10 * time.Second)
+	for rig.srv.current().Phase != PhaseCloning {
+		if time.Now().After(deadline) {
+			t.Fatal("the start never began cloning")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, err := rig.m.Remove(t.Context(), startRun, true); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "removed") || strings.Contains(err.Error(), "cleanup failed") {
+			t.Fatalf("the start: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the start is still waiting after its run was removed")
+	}
+	cancel()
+	phases := rig.srv.phases()
+	if last := phases[len(phases)-1]; last != PhaseRemoved {
+		t.Fatalf("phases %v: the removal was overwritten", phases)
+	}
+	if row := rig.srv.current(); row.Phase != PhaseRemoved || row.Generation != 0 {
+		t.Fatalf("row %+v", row)
+	}
+	if rig.eng.live() != 0 || len(rig.m.Runs()) != 0 {
+		t.Fatal("a container or the run is left")
+	}
+	if _, err := os.Stat(rig.dir); !os.IsNotExist(err) {
+		t.Fatal("the run's directory is left")
+	}
+	if _, r := rig.nw.counts(); r != 1 {
+		t.Fatalf("the network was removed %d times, want once (by the removal)", r)
+	}
+	if got := rig.srv.revokedTokens(); len(got) != 1 {
+		t.Fatalf("revoked %v, want once (by the removal)", got)
+	}
+}

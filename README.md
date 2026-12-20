@@ -1526,7 +1526,10 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   When no last checkpoint was taken (no container, or it failed) and the run has a checkout, the
   work directory stays on the host and the removal's `checkpointError` and `removed` report say so.
   A removal whose cleanup fails (the container, the credential or the network) fails, reports
-  `failed` rather than `removed`, and keeps the run's record, so it can be run again.
+  `failed` rather than `removed`, and keeps the run's record, so it can be run again. A start still
+  waiting for the container it removed stops at once, without a teardown or a report of its own;
+  and the server refuses (409) any phase but `removed` for a generation already reported removed, so
+  a late report cannot bring it back (a newer generation's reports go on as ever).
 - **Agent transcripts.** The run's agents write their CLI sessions in the container's `HOME`
   (`/work/home`: Claude Code's `.claude/projects`, Codex's `.codex/sessions`), which goes with the
   container. After each checkpoint and before removal the host copies them

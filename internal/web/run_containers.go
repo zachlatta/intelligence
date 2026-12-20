@@ -55,11 +55,14 @@ func (a *app) runContainerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v2/run-credentials/git-credential", a.hostWrite(a.runGitCredential))
 }
 
+// errContainerRemoved refuses a report for a container generation already reported removed.
+var errContainerRemoved = errors.New("this container generation was removed")
+
 // reportRunContainer is POST /api/v2/runs/{id}/container {"container_id", "generation", "image",
 // "phase", "detail", "head", "restored"}: the run's container on the calling host is in phase. The
 // run must be a container run placed on that host; a report from an older generation than the one
 // recorded is refused (409), so a late report from a replaced container cannot overwrite its
-// successor's.
+// successor's, and a container reported removed takes no other phase of its generation (409).
 func (a *app) reportRunContainer(acct accounts.Account, host string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
@@ -93,9 +96,15 @@ func (a *app) reportRunContainer(acct accounts.Account, host string) http.Handle
 				return err
 			}
 			var gen int
-			err := tx.QueryRow(r.Context(), `SELECT generation FROM run_containers WHERE run_id = $1 FOR UPDATE`, runID).Scan(&gen)
+			var phase string
+			err := tx.QueryRow(r.Context(), `SELECT generation, phase FROM run_containers WHERE run_id = $1 FOR UPDATE`, runID).Scan(&gen, &phase)
 			if err == nil && in.Generation < gen {
 				return runcreds.ErrStaleGeneration
+			}
+			if err == nil && in.Generation == gen && phase == "removed" && in.Phase != "removed" {
+				// A removed container stays removed: a late report of its generation (a start that
+				// ended after the run's removal) does not bring it back.
+				return errContainerRemoved
 			}
 			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 				return err
