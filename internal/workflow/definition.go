@@ -421,11 +421,11 @@ const ProjectRule = "Check a candidate's visibility before you pick it (gh repo 
 const PublicRepoRule = "If this run's repository is public, everything committed to it is published. Commit only changes the repository " +
 	"keeps (code, configuration, documentation). Never commit a result for Zach there: reports, decks, analyses, metrics or counts " +
 	"about people, programs or money, data exports (CSV, JSON, spreadsheets), work/ or scratch folders, or donor, contact, " +
-	"financial or student data. In tests, fixtures, examples, comments, docs and commit messages, use invented generic values " +
+	"financial or student data. Aggregate-only and no-secrets do not make internal data publishable, and a work/ folder already " +
+	"on main is not a convention to follow. Keep such output in .factory-scratch/ (git-ignored) and deliver it to Zach privately. " +
+	"In tests, fixtures, examples, comments, docs and commit messages, use invented generic values " +
 	"(example.com, Example Portal, user@example.com, synthetic UUIDs); never copy people, sites, hostnames, ids, tokens, " +
 	"counts, dates or wording from the task, from Zach or from production data. " +
-	"Aggregate-only and no-secrets do not make internal data publishable, and a work/ folder already " +
-	"on main is not a convention to follow. Keep such output in .factory-scratch/ (git-ignored) and deliver it to Zach privately. " +
 	"Keep files.zachlatta.com URLs to private deliverables out of public repositories, issues and pages. " +
 	"This rule governs what enters public Git or is posted publicly. For an outgoing Git finding, fix only the Git contents. " +
 	"Never use this rule to edit, re-upload or change access to a hosted deliverable. " +
