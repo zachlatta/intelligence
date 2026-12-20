@@ -57,6 +57,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/sandbox"
 	"github.com/zachlatta/intelligence/internal/secretbox"
 	"github.com/zachlatta/intelligence/internal/secretbroker"
+	"github.com/zachlatta/intelligence/internal/sshaccess"
 	"github.com/zachlatta/intelligence/internal/streams"
 	"github.com/zachlatta/intelligence/internal/subbroker"
 	"github.com/zachlatta/intelligence/internal/timing"
@@ -95,6 +96,9 @@ func main() {
 	case "git-credential":
 		// git's credential helper inside a V2 run's container: read tokens from agent.sock
 		os.Exit(gitcredential.Run(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, time.Now))
+	case "ssh":
+		// one SSH session to a granted target, through the gateway, inside a V2 run's container
+		os.Exit(sshaccess.CLI(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr))
 	case "runner":
 		// a V2 run container's command: prepare the checkout, run its Paseo daemon, checkpoint
 		os.Exit(runner.Main(ctx, os.Args[2:], os.Getenv, os.Stdout, os.Stderr))
@@ -137,7 +141,7 @@ func main() {
 	case "version":
 		fmt.Println(version(os.Getenv))
 	default:
-		err = fmt.Errorf("unknown command %q: want server, host, probe, gateway, secret-broker, git-credential, runner, workflow, agent-token, sql, schema, describe, readme, hosts, sandbox, client, secret, broker, paseo, commit-check, vapid-keys or version", cmd)
+		err = fmt.Errorf("unknown command %q: want server, host, probe, gateway, secret-broker, git-credential, ssh, runner, workflow, agent-token, sql, schema, describe, readme, hosts, sandbox, client, secret, broker, paseo, commit-check, vapid-keys or version", cmd)
 	}
 	if err != nil {
 		log.Fatal(err)

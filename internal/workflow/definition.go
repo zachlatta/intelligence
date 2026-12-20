@@ -50,6 +50,43 @@ type Definition struct {
 	// granted), so the default grants nothing. A V1 workflow names no pdw (or none): its agents use
 	// the host's own PDW login.
 	PDW string `json:"pdw,omitempty"`
+	// Secrets are the secret catalog's proxy entries a V2 workflow's runs use, by name
+	// (acme/STRIPE_KEY): each is requested when a run's container is admitted, and the run's
+	// gateway token carries its secrets/<name> route, so its agents reach the entry's API through
+	// the gateway, which injects the value; the value never enters the container. The broker
+	// delivers only where a grant meets the request (requested ∩ granted). A V1 workflow names
+	// none: its agents use `intelligence secret`.
+	Secrets []string `json:"secrets,omitempty"`
+}
+
+// MaxWorkflowSecrets bounds Definition.Secrets.
+const MaxWorkflowSecrets = 20
+
+// secretNameRE is a secret catalog name (secret_catalog's check), short enough that its route,
+// secrets/<name>, fits a gateway token's route names (128).
+var secretNameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,119}$`)
+
+func (d Definition) checkSecrets() error {
+	if len(d.Secrets) == 0 {
+		return nil
+	}
+	if !d.IsV2() {
+		return errors.New("only a V2 workflow declares secrets: a V1 run's agents use intelligence secret")
+	}
+	if len(d.Secrets) > MaxWorkflowSecrets {
+		return fmt.Errorf("secrets: at most %d", MaxWorkflowSecrets)
+	}
+	seen := map[string]bool{}
+	for _, n := range d.Secrets {
+		if !secretNameRE.MatchString(n) || strings.Contains(n, "..") {
+			return fmt.Errorf("secrets: %q is not a secret catalog name", n)
+		}
+		if seen[n] {
+			return fmt.Errorf("secrets: %q is listed twice", n)
+		}
+		seen[n] = true
+	}
+	return nil
 }
 
 // A V2 workflow's PDW access (Definition.PDW).
@@ -73,14 +110,23 @@ func (d Definition) EffectivePDW() string {
 	return PDWRead
 }
 
-// containerRoutes are the secret-injection routes a V2 run's gateway token allows: pdw unless the
-// workflow opts out of PDW. A container reaches its own repository through git's credential
+// containerRoutes are the secret-injection routes a V2 run's gateway token allows: ssh, so its
+// agents may ask for SSH sessions (each needs the owner's grant for the run and target: README,
+// SSH access (V2)); pdw unless the workflow opts out of PDW (EffectivePDW); and secrets/<name> for
+// each proxy secret it declares. A container reaches its own repository through git's credential
 // helper (the broker's github_app engine), and a land derives its own git and land token.
 func (d Definition) containerRoutes() []string {
-	if d.EffectivePDW() != "" {
-		return []string{"pdw"}
+	if !d.IsV2() {
+		return nil
 	}
-	return nil
+	routes := []string{"ssh"}
+	if d.EffectivePDW() != "" {
+		routes = append(routes, "pdw")
+	}
+	for _, n := range d.Secrets {
+		routes = append(routes, "secrets/"+n)
+	}
+	return routes
 }
 
 // SignoffPolicy is the sign-off policy runs of d follow: "" for a V1 workflow, else the one it
@@ -302,6 +348,8 @@ func (d Definition) Validate() error {
 		return fmt.Errorf("pdw %q: want %s, %s or %s (or leave it empty for the default, %s)", d.PDW, PDWRead, PDWWrite, PDWNone, PDWRead)
 	case (d.PDW == PDWRead || d.PDW == PDWWrite) && !d.IsV2():
 		return errors.New("only a V2 workflow declares pdw access: a V1 run's agents use the host's own PDW login")
+	case d.checkSecrets() != nil:
+		return d.checkSecrets()
 	case d.Trigger != TriggerTask && d.Trigger != TriggerManual && d.Trigger != TriggerEmail && d.Trigger != TriggerVoiceMemo:
 		return fmt.Errorf("trigger %q: want %s, %s, %s or %s", d.Trigger, TriggerTask, TriggerManual, TriggerEmail, TriggerVoiceMemo)
 	case d.Trigger == TriggerVoiceMemo && d.VoiceMemo == nil:

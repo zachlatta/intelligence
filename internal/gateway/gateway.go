@@ -68,8 +68,8 @@ type Config struct {
 	// broker logins it serves.
 	HubKey     string
 	HubAccount string
-	// Routes serves every path but /healthz; nil answers 404. Run sets it to the secret routes,
-	// which pass everything else to the provider proxy.
+	// Routes serves every path but /healthz; nil answers 404. Run sets it to the SSH route, which
+	// passes everything else to the secret routes, and they to the provider proxy.
 	Routes http.Handler
 	// Connect serves the proxy port; nil accepts and closes each connection. Run sets it.
 	Connect *ConnectProxy
@@ -322,7 +322,20 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stderr 
 		TrustedForwarders:          c.TrustedForwarders,
 		Next:                       proxy,
 	}
-	c.Routes = secrets
+	// SSH sessions to administration targets, under the run's SSH grants (README, SSH access (V2)).
+	sshGrants := &DBSSHGrants{DB: pool}
+	sshRoute := &SSHRoute{
+		Verifier:                   verifier,
+		WhoIs:                      whois,
+		Source:                     secretbroker.NewClient(c.BrokerSocket),
+		Grants:                     sshGrants,
+		Log:                        &DBSSHSessions{DB: pool},
+		Activity:                   activity,
+		TrustForwardedFromLoopback: c.TrustForwarded,
+		TrustedForwarders:          c.TrustedForwarders,
+		Next:                       secrets,
+	}
+	c.Routes = sshRoute
 	hub := &Hub{DB: pool, Box: box, Key: c.HubKey, Router: router, Refresher: router.Refresher, WhoIs: whois,
 		TrustForwardedFromLoopback: c.TrustForwarded, TrustedForwarders: c.TrustedForwarders}
 	if c.HubKey != "" {
@@ -339,6 +352,7 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stderr 
 		proxy.Cut(id)
 		secrets.Cut(id)
 		intercepted.Cut(id)
+		sshRoute.Cut(id)
 	}
 	if c.TrustForwarded && c.TrustedForwarders != nil {
 		log.Printf("intelligence gateway: callers named by tailscale serve on loopback and on %v", c.TrustedForwarders)
@@ -375,6 +389,8 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stderr 
 		func(c context.Context) { gatewayhealth.RunHeartbeat(c, pool, instanceName(), version, nil) },
 		// The stall watchdog reads each run's streams in flight and last call (run_liveness_at).
 		func(c context.Context) { activity.Run(c, pool, instanceName(), nil) },
+		// A revoked SSH grant (or its run's end, or its target's removal) ends its open sessions.
+		func(c context.Context) { sshGrants.Run(c, func(g string) { sshRoute.Revoke(g) }, log.Printf) },
 	} {
 		wg.Add(1)
 		go func() { defer wg.Done(); run(bg) }()

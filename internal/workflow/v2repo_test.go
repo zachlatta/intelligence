@@ -98,12 +98,61 @@ func TestDefinitionPDW(t *testing.T) {
 		if got := d.EffectivePDW(); got != tc.want {
 			t.Errorf("runtime %q pdw %q: EffectivePDW %q, want %q", tc.runtime, tc.pdw, got, tc.want)
 		}
-		want := ""
+		want := "" // a V1 run's token carries no secret routes
+		if d.IsV2() {
+			want = "ssh" // every V2 run may ask for SSH sessions: each still needs the owner's grant
+		}
 		if tc.want != "" {
-			want = "pdw"
+			want += ",pdw"
 		}
 		if got := strings.Join(d.containerRoutes(), ","); got != want {
 			t.Errorf("runtime %q pdw %q: routes %q, want %q", tc.runtime, tc.pdw, got, want)
 		}
+	}
+}
+
+// A V2 workflow declares the catalog's proxy secrets its runs use; each is requested at admission
+// and becomes its own secrets/<name> route on the run's gateway token.
+func TestV2WorkflowDeclaresProxySecrets(t *testing.T) {
+	t.Parallel()
+	d := Definition{Host: "host-a", Trigger: TriggerTask, Runtime: RuntimeV2, Secrets: []string{"acme/STRIPE_KEY", "ops/APIFY_TOKEN"},
+		Project:      Project{Mode: ProjectFixed, Directory: "https://github.com/example-org/example-repo"},
+		Orchestrator: Orchestrator{Provider: "claude", Model: "claude-opus-5-5", Instructions: "Run it."},
+		Steps:        []Step{{ID: "a", Kind: KindStep, Title: "A", Instructions: "Do it."}}}
+	if err := d.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	// The default (no pdw named) and the opt-out (none) both keep the ssh route and the declared
+	// secrets' routes: only pdw itself comes and goes.
+	for _, tc := range []struct{ pdw, want string }{
+		{"", "ssh,pdw,secrets/acme/STRIPE_KEY,secrets/ops/APIFY_TOKEN"},
+		{PDWWrite, "ssh,pdw,secrets/acme/STRIPE_KEY,secrets/ops/APIFY_TOKEN"},
+		{PDWNone, "ssh,secrets/acme/STRIPE_KEY,secrets/ops/APIFY_TOKEN"},
+	} {
+		c := d
+		c.PDW = tc.pdw
+		if err := c.Validate(); err != nil {
+			t.Fatalf("pdw %q: %v", tc.pdw, err)
+		}
+		if got := strings.Join(c.containerRoutes(), ","); got != tc.want {
+			t.Errorf("pdw %q: routes %s, want %s", tc.pdw, got, tc.want)
+		}
+	}
+	for _, bad := range [][]string{{"no spaces"}, {"acme/A", "acme/A"}, {""}, make([]string, 21)} {
+		b := d
+		b.Secrets = bad
+		if err := b.Validate(); err == nil || !strings.Contains(err.Error(), "secrets") {
+			t.Errorf("secrets %q: %v", bad, err)
+		}
+	}
+	v1 := d
+	v1.Runtime = ""
+	v1.Project.Directory = "/srv/example-repo"
+	if err := v1.Validate(); err == nil || !strings.Contains(err.Error(), "V2") {
+		t.Errorf("a V1 workflow declaring secrets: %v", err)
+	}
+	raw, _ := json.Marshal(Definition{Runtime: RuntimeV2})
+	if strings.Contains(string(raw), `"secrets"`) {
+		t.Errorf("unset secrets serialized: %s", raw)
 	}
 }

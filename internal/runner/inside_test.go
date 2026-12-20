@@ -547,6 +547,12 @@ func TestPaseoEnvPointsPDWAtTheGateway(t *testing.T) {
 			t.Errorf("without the pdw route the agents got %s", e)
 		}
 	}
+	// SSH sessions and proxy secrets go through the relay too, with or without PDW.
+	for _, kv := range []string{"INTELLIGENCE_SSH_URL=http://127.0.0.1:41234/ssh", "INTELLIGENCE_SECRETS_URL=http://127.0.0.1:41234/secrets"} {
+		if !envHas(cfg("").paseoEnv(), kv) {
+			t.Errorf("the agents lack %s", kv)
+		}
+	}
 }
 
 // superviseUntilReady runs Supervise on c until it reports ready, then stops it.

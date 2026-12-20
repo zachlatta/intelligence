@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/zachlatta/intelligence/internal/sshaccess"
 	"io"
 	"net"
 	"net/http"
@@ -923,12 +924,21 @@ func (c *Config) paseoEnv() []string {
 	noProxy := loopbackNoProxy(envOf(c.environ(), "NO_PROXY"))
 	set = append(set, "INTELLIGENCE_GATEWAY_URL="+relay, "INTELLIGENCE_GATEWAY_PROXY="+c.relay,
 		"INTELLIGENCE_RUN_TOKEN="+RelayPlaceholder, fmt.Sprintf("INTELLIGENCE_RUN_TOKEN_EXPIRES_AT=%d", c.now().Add(relayLoginLife).Unix()),
-		"NO_PROXY="+noProxy, "no_proxy="+noProxy)
+		"NO_PROXY="+noProxy, "no_proxy="+noProxy,
+		// intelligence ssh (the gateway's /ssh/ route) and the workflow's proxy secrets
+		// ($INTELLIGENCE_SECRETS_URL/<name>/<path>), through the relay like every gateway call.
+		EnvSSHURL+"="+relay+"/ssh", EnvSecretsURL+"="+relay+"/secrets")
 	if c.PDW {
 		set = append(set, "PDW_API_URL="+relay+"/pdw", "PDW_SECRET_TOKEN="+RelayPlaceholder, "PDW_CLIENT_NAME="+PDWClientName, "PDW_NO_AUTO_UPDATE=1")
 	}
 	return withEnv(env, set...)
 }
+
+// The relay's SSH and secrets routes, as a run container's agents find them.
+const (
+	EnvSSHURL     = sshaccess.EnvSSHURL
+	EnvSecretsURL = "INTELLIGENCE_SECRETS_URL"
+)
 
 // RelayPlaceholder is the gateway token a run container's Paseo daemon, and so every agent, holds
 // (INTELLIGENCE_RUN_TOKEN, PDW_SECRET_TOKEN): not a secret, and the same for the container's life.

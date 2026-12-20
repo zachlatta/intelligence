@@ -31,7 +31,7 @@ One binary, with these commands:
 - `intelligence gateway [-http-addr :8443] [-proxy-addr :3128] [-drain-timeout 45m]
   [-broker-socket path]`: the agent API gateway, its own Coolify resource from the same image
   (Deploy, below): `/healthz`, the Anthropic and OpenAI (Codex) reverse proxies at `/anthropic/*`
-  and `/openai/*`, the secret-injection routes `/pdw/`, `/git/` and `/secrets/`, and the CONNECT
+  and `/openai/*`, the secret-injection routes `/pdw/`, `/git/` and `/secrets/`, the SSH route `/ssh/` (SSH access (V2)), and the CONNECT
   egress proxy on `:3128` (Agent API gateway, below), and a drain on SIGTERM.
 - `intelligence secret-broker [-socket path]` and `intelligence secret-broker put-root -account N
   -name NAME`: the secret broker (V2), its own process and container beside the server (Secret
@@ -40,6 +40,8 @@ One binary, with these commands:
 - `intelligence git-credential get|store|erase`: git's credential helper inside a V2 run's
   container. It asks the container's agent socket for a repository-scoped GitHub read token and
   caches it until ten minutes before it expires (GitHub App engine, below).
+- `intelligence ssh <target> -- <command>`: inside a V2 run's container, one command on an SSH
+  target the run's owner granted the run, through the gateway (SSH access (V2), below).
 - `intelligence runner [checkpoint [--out DIR]]`: a V2 run container's command: it clones the run's
   repository, restores its checkpoint, serves its own Paseo daemon to the host on a socket, and
   writes checkpoints (Run containers (V2), below).
@@ -542,7 +544,9 @@ Policy is `requested ∩ granted`:
 - `secret_requests` is what a run asked for, from its workflow, its repository or
   itself. The server sends a V2 run's at admission (`POST /v1/evaluate` on the socket), when the host
   mints its container's run credential: the PDW access its workflow declares (`"pdw"`, V2 workflow
-  runs, below), under the account's pdw catalog entry, with source `workflow`. A broker that is
+  runs, below), under the account's pdw catalog entry, and each proxy secret it declares
+  (`"secrets": ["acme/STRIPE_KEY", ...]`, at most 20, V2 only), by name with delivery `proxy`, all
+  with source `workflow`. A broker that is
   down or unset (`BROKER_SOCKET`) leaves the run without it, and the server logs why; the mint goes
   on. Each comes back `granted`, `awaiting_approval`, `per_use`, `denied`,
   `ungranted` (an ask for Zach) or `unknown`. A request grants nothing, so a repository file or an injected commit cannot pull a
@@ -611,8 +615,8 @@ request follows the broader grant that still covers it (the panel names it), or 
 none does. A run gets PDW only when it asked for it as it started, which every V2 workflow's runs
 do (read-only) unless it opts out with `"pdw": "none"` (the editor's Runs ask for PDW: No PDW).
 
-Delivery, on the broker's socket (the gateway calls `/v1/proxy`, `/v1/pdw` and
-`/v1/github/proxy`; the server will call the rest):
+Delivery, on the broker's socket (the gateway calls `/v1/proxy`, `/v1/pdw`, `/v1/github/proxy`
+and `/v1/ssh` (SSH access (V2), below); the server will call the rest):
 
 - `POST /v1/fetch {run_token, host, container_id, name, delivery, approval_id, why, cost_estimate}`:
   the server will forward it from a container's agent socket once that socket exists. The broker
@@ -620,7 +624,12 @@ Delivery, on the broker's socket (the gateway calls `/v1/proxy`, `/v1/pdw` and
   `tmpfs_file` secrets; a proxy secret is refused, since it must never enter the container.
 - `POST /v1/proxy {gateway_token, host, name, approval_id}`: for the gateway's `/secrets/<name>/`
   route, with the catalog's proxy rule. The `igt_` must be derived from a live run credential,
-  used from its host, and allow the route `secrets` or `secrets/<name>`.
+  used from its host, and allow the route `secrets` or `secrets/<name>`. A V2 run's token carries
+  `secrets/<name>` for each secret its workflow declares, and its agents reach the entry's API as
+  `$INTELLIGENCE_SECRETS_URL/<name, with / as %2F>/<path>` (the run's relay, which adds the token;
+  Run containers (V2)): the gateway fills the catalog's header template, sends it only to the
+  rule's host, path prefix and methods, and masks the value in the answer, so the value never
+  enters the container. This is V1's `intelligence secret` for a catalog secret, without the value.
 - A delivery is a lease: a `derived_credentials` row (kind `vault_secret`, the catalog entry's id
   as `upstream_ref`) lasting the catalog's lease or until the run credential's hard expiry, if
   sooner. A run fetching the same entry again gets the same lease. Refusals are 401 (credential),
@@ -733,6 +742,79 @@ other than github.com gets no answer, so git tries its other helpers. A V2 run c
 socket (Run containers (V2)) serves `/v2/git-credential`: the host agent forwards it to the server's
 `POST /api/v2/run-credentials/git-credential`, which calls the broker's `/v1/github/credential`
 (`BROKER_SOCKET`).
+
+### SSH access (V2)
+
+A V1 run's agents run on their host and reach other machines with the host's own `ssh`. A V2
+run's container reaches only the gateway, so its agents get SSH access to an administration target the
+same way they get secrets: brokered, scoped and temporary, with the owner's grant
+(`internal/sshaccess`, `internal/secretbroker/ssh.go`, `internal/gateway/ssh.go`). The container
+never holds a private key, never reaches the target itself, never forwards an agent, and nothing
+on the target changes but what its operator set up once.
+
+- **Targets.** `ssh_targets`: a name (`web-1`), an address and port, the login, the principal the
+  target's sshd admits for that login, one to eight pinned host keys (OpenSSH public key lines;
+  the gateway refuses any other) and the longest one session may last (`max_session`, an hour by
+  default, at most 8). Metadata only. The operator sets the target up once: `TrustedUserCAKeys`
+  with the account's SSH user CA's public key, and an `AuthorizedPrincipalsFile` listing the
+  principal for the login (a target may list `intelligence-run-<run id>` instead, to admit one run
+  only). Intelligence never edits a target.
+- **The CA.** The account's user CA is a sealed broker root, `ssh_user_ca` (`intelligence
+  secret-broker put-root -account N -name ssh_user_ca < ca_key`, an OpenSSH private key). Without
+  it SSH sessions answer 503.
+- **Grants.** `ssh_grants` gives one live V2 container run one live target until `expires_at` (at
+  most 24 hours away), optionally pinned to one exact `command`. A V1 run gets none. It ends at
+  its expiry; when the owner revokes it; when its run ends (succeeded, failed or canceled, a trigger
+  on `workflow_runs`: `run_ended`); and when its target is removed (`target_disabled`). Each
+  revocation sends `NOTIFY ssh_grant_revoked`. `ssh_grant_status` shows each grant's `state`
+  (`live`, `expired`, `revoked`) and its sessions.
+- **Routes** (signed-in browser session only, same-origin JSON; a host key, an API key and the run's
+  own agents get 401): `POST /api/ssh-targets` `{"name", "address", "port", "login", "principal",
+  "host_keys", "max_session_seconds"}` (201 `{"id"}`; a live target's name is unique, 409; no
+  private key field, 400), `DELETE /api/ssh-targets/{id}` (removed, its grants revoked),
+  `POST /api/ssh-grants` `{"run_id", "target", "command", "reason", "expires_at"}` (201 `{"id"}`;
+  404 for another account's run or an unknown target) and `POST /api/ssh-grants/{id}/revoke` `{}`
+  (204; 404 when not live). An agent that needs access asks for it with `intelligence workflow ask`.
+- **`intelligence ssh <target> -- <command> [args...]`** (or one shell command string) inside the
+  container runs one command: stdin to it, its stdout and stderr back, its exit status as the
+  CLI's (255 when the session ended otherwise, with the reason on stderr). No pty, no interactive
+  shell, no forwarding. It asks `INTELLIGENCE_SSH_URL` (the run's relay, `http://127.0.0.1:<port>/ssh`)
+  for an HTTP upgrade (`intelligence-ssh/1`, the command in `X-Intelligence-Ssh-Command`), and
+  the relay adds the run's gateway token, as for every gateway call.
+- **The gateway's `/ssh/<target>` route** checks the token (its host, by WhoIs; the `ssh` route,
+  which every V2 run's token carries, since the grant is the policy), then asks the broker
+  (`POST /v1/ssh` on its socket) for the session. The broker checks the token again, finds the
+  run's live grant for the target that allows the command (pinned to it, or to none), makes a fresh
+  ed25519 key and signs a user certificate with the CA: principals the target's and
+  `intelligence-run-<run id>`, key id `intelligence run=<id> grant=<id> target=<name>` (sshd logs
+  it), valid from 30 seconds ago until the grant, the run credential or the target's longest
+  session ends, whichever is first, `force-command` the exact remote command, and no extensions
+  at all (no pty, no agent, port or X11 forwarding, no user rc). Each is a `derived_credentials`
+  row (`ssh_cert`, the grant as `upstream_ref`) with a `mint` event; a refusal is a `deny` event,
+  and the agent gets 403 with the reason. The key lives only in the broker's and the gateway's
+  memory. The gateway dials the target, checks its host key against the pins, offering only their
+  algorithms, and runs the command. Each session is an `ssh_sessions` row: the agent's command, the
+  certificate's serial, start, end and `end_reason`.
+- **Ending a session.** OpenSSH refuses a client's signal to a forced-command session, and closing
+  a session without a pty sends its command nothing, so the remote command is a supervisor
+  (`sshaccess.Wrap`, POSIX sh): it runs the agent's command in sshd's new process group and, when
+  its sshd session process goes (the connection closed) or the certificate's time is up, sends the
+  whole group TERM, then KILL two seconds later. So the gateway ends a session by closing it, and
+  one cut without a word still ends on time. It does so when the grant is revoked or the run
+  ends (the `NOTIFY`, at once), at the grant's end (a timer), when a re-check every 15 seconds finds
+  the grant or the gateway token gone, on a hard revoke of the token, when the agent goes away, and
+  when the gateway drains (after the drain timeout). The broker's sweep then settles each
+  certificate (`revoke_result` `ok`, a `revoke` event). A process the command detaches into
+  another session (`setsid`, a daemon) is out of reach, as with any SSH session.
+- **The lab.** `internal/sshaccess/sshlab` runs an isolated OpenSSH target for tests: `sshd` as the
+  test's own user on a free loopback port, with a host key and user CA made fresh in a temporary
+  directory, trusting only that CA for the principals it lists. `TestLab*` (sshaccess) check the
+  certificate, pinning, principals, expiry, refused forwarding, the forced command and every way a
+  command ends; `TestSSHAccessEndToEnd` (gateway) runs the whole path against Postgres: the owner's
+  target and grant, the broker as its own role on its socket, the real token verifier, the run's
+  relay, a session, the owner's revocation and the run's end each ending a command in flight on the
+  target, the next session refused and every certificate settled. Hosts without `sshd` (the image
+  build's Alpine stage) skip them.
 
 ### Agent API gateway (V2)
 
@@ -1359,7 +1441,9 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   current one ends (into `io/gateway.json`, replaced atomically). The daemon and its agents never
   hold it: the runner serves the gateway relay (`gatewayrelay.Relay`, the one a V1 host in gateway
   mode serves) on the container's loopback, and starts the daemon with the relay as its gateway URL,
-  CONNECT proxy and pdw route (`PDW_API_URL=http://127.0.0.1:<port>/pdw`), and a fixed placeholder,
+  CONNECT proxy and pdw route (`PDW_API_URL=http://127.0.0.1:<port>/pdw`), its SSH and proxy
+  secret routes (`INTELLIGENCE_SSH_URL=http://127.0.0.1:<port>/ssh`, `INTELLIGENCE_SECRETS_URL=
+  http://127.0.0.1:<port>/secrets`; SSH access (V2), Secret broker (V2)), and a fixed placeholder,
   `igt_run-gateway-relay`, as `INTELLIGENCE_RUN_TOKEN` and `PDW_SECRET_TOKEN` (loopback in
   `NO_PROXY`). The relay reads `io/gateway.json` for each request and sends the current token in the
   placeholder's place, so a renewal reaches agents started before it as well as after; a stream in

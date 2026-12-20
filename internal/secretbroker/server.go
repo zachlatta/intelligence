@@ -21,6 +21,7 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/db"
 	"github.com/zachlatta/intelligence/internal/secretbox"
+	"github.com/zachlatta/intelligence/internal/sshaccess"
 )
 
 // DefaultSocket is where the broker listens: a Unix socket in a directory shared only with the
@@ -288,6 +289,7 @@ type errorJSON struct {
 //	POST /v1/github/credential GitHubCredentialRequest → a read token, for a container (agent.sock)
 //	POST /v1/github/proxy      GitHubProxyRequest → a read or land token, for the gateway's /git/ route
 //	POST /v1/pdw      PDWRequest → the run's PDW child token, for the gateway's /pdw/ route
+//	POST /v1/ssh      SSHRequest → one SSH session's key and certificate, for the gateway's /ssh/ route
 //
 // A refusal is 401 (credential), 403 (policy), 202 with approval_id (waiting for approval), 503
 // (engine not configured) or 502 (PDW's issuer failed).
@@ -357,7 +359,42 @@ func Handler(b *Broker, version string) http.Handler {
 		writeJSON(w, http.StatusOK, pdwJSON{Token: t.Token.Reveal(), ClientName: t.ClientName, BaseURL: t.BaseURL, Access: t.Access,
 			CredentialID: t.CredentialID, TokenID: t.TokenID, ExpiresAt: t.ExpiresAt})
 	})
+	mux.HandleFunc("POST /v1/ssh", func(w http.ResponseWriter, r *http.Request) {
+		var in SSHRequest
+		if !decodeBody(w, r, &in) {
+			return
+		}
+		s, err := b.SSHSession(r.Context(), in)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		key, err := s.Key.PrivateKeyPEM()
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, sshJSON{GrantID: s.GrantID, TargetID: s.TargetID, RunID: s.RunID, AccountID: s.AccountID,
+			CredentialID: s.CredentialID, Addr: s.Addr, Login: s.Login, HostKeys: s.HostKeys, Command: s.Command, ExpiresAt: s.ExpiresAt,
+			PrivateKey: string(key), Certificate: s.Key.CertificateLine()})
+	})
 	return mux
+}
+
+// sshJSON is one SSH session on the wire, the one place its key is written out.
+type sshJSON struct {
+	GrantID      string    `json:"grant_id"`
+	TargetID     string    `json:"target_id"`
+	RunID        string    `json:"run_id"`
+	AccountID    int64     `json:"account_id"`
+	CredentialID string    `json:"derived_credential_id"`
+	Addr         string    `json:"addr"`
+	Login        string    `json:"login"`
+	HostKeys     []string  `json:"host_keys"`
+	Command      string    `json:"command"`
+	ExpiresAt    time.Time `json:"expires_at"`
+	PrivateKey   string    `json:"private_key"`
+	Certificate  string    `json:"certificate"`
 }
 
 func decodeBody(w http.ResponseWriter, r *http.Request, v any) bool {
@@ -548,6 +585,21 @@ func (c *Client) PDW(ctx context.Context, req PDWRequest) (PDWToken, error) {
 	}
 	return PDWToken{Token: Value{s: t.Token}, ClientName: t.ClientName, BaseURL: t.BaseURL, Access: t.Access,
 		CredentialID: t.CredentialID, TokenID: t.TokenID, ExpiresAt: t.ExpiresAt}, nil
+}
+
+// SSH is Broker.SSHSession over the socket, for the gateway's /ssh/ route: one session's key and
+// certificate. Keep them in memory only.
+func (c *Client) SSH(ctx context.Context, req SSHRequest) (SSHSession, error) {
+	var t sshJSON
+	if err := c.post(ctx, "/v1/ssh", req, &t); err != nil {
+		return SSHSession{}, err
+	}
+	key, err := sshaccess.ParseMinted([]byte(t.PrivateKey), t.Certificate)
+	if err != nil {
+		return SSHSession{}, fmt.Errorf("secret broker: %w", err)
+	}
+	return SSHSession{GrantID: t.GrantID, TargetID: t.TargetID, RunID: t.RunID, AccountID: t.AccountID, CredentialID: t.CredentialID,
+		Addr: t.Addr, Login: t.Login, HostKeys: t.HostKeys, Command: t.Command, ExpiresAt: t.ExpiresAt, Key: key}, nil
 }
 
 // Healthy is whether the broker answers its health check.

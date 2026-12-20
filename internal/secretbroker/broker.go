@@ -677,7 +677,8 @@ func (b *Broker) audit(ctx context.Context, q querier, e event) error {
 // the database) and every lease past its expiry gets its revoke_result and a revoke event. A
 // static secret delivered into a container (exec_env, tmpfs_file) cannot be recalled: it is
 // exposed, with an expose event, for the rotation report. One the gateway held is ok. GitHub
-// installation tokens are deleted upstream (sweepGitHub). It returns how many leases it finished.
+// installation tokens are deleted upstream (sweepGitHub); SSH session certificates are settled
+// (sweepSSH). It returns how many leases it finished.
 func (b *Broker) Sweep(ctx context.Context) (int, error) {
 	now := b.now()
 	// Leases past their expiry, or of a root revoked while they were minted.
@@ -752,7 +753,11 @@ func (b *Broker) Sweep(ctx context.Context) (int, error) {
 		}
 	}
 	gh, err := b.sweepGitHub(ctx, now)
-	return n + gh, err
+	if err != nil {
+		return n + gh, err
+	}
+	sh, err := b.sweepSSH(ctx, now)
+	return n + gh + sh, err
 }
 
 // Run sweeps when a run credential is revoked (LISTEN run_credential_revoked) and every interval

@@ -319,6 +319,26 @@ func TestV2AdmissionRequestsDeclaredPDW(t *testing.T) {
 	}
 }
 
+// A V2 workflow's declared proxy secrets are requested at admission, each by name with source
+// workflow, beside its PDW access: the request half the broker's /secrets/<name>/ route checks.
+func TestV2AdmissionRequestsDeclaredSecrets(t *testing.T) {
+	t.Parallel()
+	g := newV2Rig(t)
+	f := &fakeSecretRequests{}
+	g.h.srv.cfg.SecretRequests = f
+	d := v2Definition(workflow.Project{Mode: workflow.ProjectMatch, Provider: "claude", Instructions: "Pick the repository."})
+	d.Secrets = []string{"example/STRIPE_KEY", "example/APIFY_TOKEN"}
+	wf := g.workflow("Secrets", d)
+	run := g.start(wf, "Refund the order")
+	g.pass()
+	g.deliver()
+	got := f.of(run)
+	if len(got) != 2 || got[0].Name != "example/STRIPE_KEY" || got[1].Name != "example/APIFY_TOKEN" ||
+		got[0].Source != "workflow" || got[0].Delivery != "proxy" {
+		t.Fatalf("the run asked for %+v, want both declared secrets by proxy from its workflow", got)
+	}
+}
+
 // v2HostlessWorkflow makes a V2 workflow of project with no host (any container host) and
 // returns its id and account.
 func (g *v2Rig) v2HostlessWorkflow(name string, project workflow.Project) (string, int64) {

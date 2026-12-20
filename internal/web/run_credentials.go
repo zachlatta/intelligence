@@ -219,11 +219,12 @@ type SecretRequests interface {
 
 // requestRunSecrets is a V2 run container's admission to the secret broker: the run's PDW access
 // (Definition.EffectivePDW: read by default, write when its workflow asks, none when it opts out),
-// under the account's pdw catalog entry, is requested for the run, so the broker's /pdw/ route
-// finds the request half of requested ∩ granted. A grant is the owner's alone (secret_grants);
-// without one the request comes back ungranted and the run gets no PDW.
-// It never fails the mint: a broker that is down or unset leaves the run without PDW, and says so
-// in the server's log (names and statuses only, never a value).
+// under the account's pdw catalog entry, and each proxy secret its workflow declares
+// (Definition.Secrets), by name, are requested for the run, so the broker's /pdw/ and
+// /secrets/<name>/ routes find the request half of requested ∩ granted. A grant is the owner's
+// alone (secret_grants); without one a request comes back ungranted and the run gets nothing, and
+// nothing here grants SSH access. It never fails the mint: a broker that is down or unset leaves
+// the run without them, and says so in the server's log (names and statuses only, never a value).
 func (a *app) requestRunSecrets(ctx context.Context, account int64, run string) {
 	if a.cfg.SecretRequests == nil {
 		return
@@ -234,7 +235,7 @@ func (a *app) requestRunSecrets(ctx context.Context, account int64, run string) 
 		FROM workflow_runs r JOIN workflow_versions v ON v.workflow_id = r.workflow_id AND v.version = r.version
 		LEFT JOIN secret_catalog c ON c.account_id = r.account_id AND c.engine = 'pdw'
 		WHERE r.id = $1::uuid AND r.account_id = $2 AND r.runtime = 'container'`, run, account).Scan(&raw, &name)
-	if errors.Is(err, pgx.ErrNoRows) || (err == nil && name == "") {
+	if errors.Is(err, pgx.ErrNoRows) {
 		return
 	}
 	if err != nil {
@@ -243,26 +244,30 @@ func (a *app) requestRunSecrets(ctx context.Context, account int64, run string) 
 	}
 	var d workflow.Definition
 	if err := json.Unmarshal(raw, &d); err != nil {
-		log.Printf("run %s: reading its workflow's definition: %v (the run has no PDW access)", run, err)
+		log.Printf("run %s: reading its workflow's definition: %v (the run has no PDW access or declared secrets)", run, err)
 		return
 	}
 	// The run is a container run, whatever its definition says now.
 	d.Runtime = workflow.RuntimeV2
-	access := d.EffectivePDW()
-	if access == "" {
-		return
+	var reqs []secretbroker.Requested
+	if access := d.EffectivePDW(); access != "" && name != "" {
+		why := "The workflow declares pdw: " + access + "."
+		if d.PDW == "" {
+			why = "A V2 workflow's runs ask for read-only PDW by default."
+		}
+		reqs = append(reqs, secretbroker.Requested{Name: name, Source: "workflow", Access: access, Why: why})
 	}
-	why := "The workflow declares pdw: " + access + "."
-	if d.PDW == "" {
-		why = "A V2 workflow's runs ask for read-only PDW by default."
+	for _, n := range d.Secrets {
+		reqs = append(reqs, secretbroker.Requested{Name: n, Source: "workflow", Delivery: "proxy", Why: "The workflow declares it in secrets."})
+	}
+	if len(reqs) == 0 {
+		return
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer cancel()
-	ds, err := a.cfg.SecretRequests.Evaluate(ctx, account, secretbroker.Owner{RunID: run}, []secretbroker.Requested{{
-		Name: name, Source: "workflow", Access: access, Why: why,
-	}})
+	ds, err := a.cfg.SecretRequests.Evaluate(ctx, account, secretbroker.Owner{RunID: run}, reqs)
 	if err != nil {
-		log.Printf("run %s: requesting %s from the secret broker: %v (the run has no PDW access)", run, name, err)
+		log.Printf("run %s: requesting %d declared secret(s) from the secret broker: %v (the run has none of them)", run, len(reqs), err)
 		return
 	}
 	for _, d := range ds {
