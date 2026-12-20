@@ -84,9 +84,9 @@ func TestV2InstructionsNeverSayToPush(t *testing.T) {
 			t.Errorf("V2 land step rules miss %q", want)
 		}
 	}
-	// A gated run's last review is at a commit, and the land service checks no review: a commit
-	// made at land would land unreviewed, so the land step asks for the reviewed HEAD, clean, and
-	// sends any edit back to build for the gates to check and review again.
+	// A gated run lands only the commit its last gate reviewed (the land service refuses any other),
+	// so the land step asks for the reviewed HEAD, clean, and sends any edit back to build for the
+	// gates to check and review again.
 	for _, want := range []string{"HEAD is the commit the last gate reviewed", "git status clean", "do not commit at this step",
 		"intelligence workflow back --run {{run}} {{build}}", "fresh review"} {
 		if !strings.Contains(V2LandStepRule, want) {
@@ -196,5 +196,20 @@ func TestV2RunsGetPDWStartup(t *testing.T) {
 		if orch := mustOrchestratorPrompt(t, "Factory Task", d, v); strings.Contains(orch, startup) || strings.Contains(orch, "intelligence_approval_pending") {
 			t.Errorf("runtime %q: a V1 orchestrator is told about the gateway's PDW", runtime)
 		}
+	}
+}
+
+// A V2 workflow whose gates come before any work step still lands only the reviewed commit (the
+// land service refuses any other), so its land step gets the gated rule, sending an edit back to its
+// first gate for a fresh review.
+func TestV2LandStepAfterGateWithoutBuild(t *testing.T) {
+	t.Parallel()
+	d := Definition{Runtime: RuntimeV2, Orchestrator: Starting.Orchestrator, Steps: []Step{
+		{ID: "verify", Kind: KindGate, Title: "Review", Instructions: "Review the change."},
+		{ID: LandStepID, Kind: KindStep, Title: "Land", Instructions: "Land it."},
+	}}
+	msg := mustStepMessage(t, d, 1, Vars{Run: "run-1", Input: "Check it", Repo: "https://github.com/example/app"})
+	if strings.Contains(msg, "Commit everything") || !strings.Contains(msg, "intelligence workflow back --run run-1 verify") {
+		t.Fatalf("a land after a gate with no build step does not keep the reviewed commit:\n%s", msg)
 	}
 }

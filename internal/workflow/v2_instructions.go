@@ -41,9 +41,9 @@ const V2SignoffRule = "V2 sign-off: this run's sign-off policy decides this step
 	"intelligence workflow ask; only his Approve sign-off in Intelligence moves the run past it."
 
 // V2LandStepRule replaces LandReportRule at the land step of a V2 run with a repository and a gate
-// before it. The last gate's review is at a commit and the land service checks no review, so a
-// commit made here would land unreviewed: any edit goes back to build ({{build}}, the step
-// buildStep sends a land back to) for the gates to check and review again.
+// before it. The land service lands only the commit the last gate reviewed (landAttested refuses
+// any other), so any edit goes back to build ({{build}}: the build step, else the first gate) for
+// the gates to check and review again.
 const V2LandStepRule = "V2 land: Intelligence's land service lands this run; do not rebase onto main and push, or land on main yourself, " +
 	"whatever the instructions above say. Land only the reviewed change: check that HEAD is the commit the last gate reviewed and git status clean, " +
 	"and do not commit at this step. If anything needs to change (an edit, a fix, uncommitted work), send it back with " +
@@ -102,20 +102,10 @@ func v2StepRules(d Definition, i int, v Vars) string {
 	case s.Kind == KindSignoff:
 		return "\n\n" + V2SignoffRule
 	case s.ID == LandStepID && v.Repo != "":
-		if build := buildStepBefore(d, i); build >= 0 && gateBefore(d, i) {
-			return "\n\n" + strings.ReplaceAll(v.fill(V2LandStepRule), "{{build}}", d.Steps[build].ID)
+		if gates := gatesBefore(d, i); len(gates) > 0 {
+			return "\n\n" + strings.ReplaceAll(v.fill(V2LandStepRule), "{{build}}", landReturnStep(d, i, gates))
 		}
 		return "\n\n" + v.fill(V2UngatedLandStepRule)
 	}
 	return ""
-}
-
-// gateBefore says whether d has a gate before step i.
-func gateBefore(d Definition, i int) bool {
-	for _, s := range d.Steps[:i] {
-		if s.Kind == KindGate {
-			return true
-		}
-	}
-	return false
 }

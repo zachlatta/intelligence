@@ -25,7 +25,9 @@ import (
 //
 //   - At its land step (id land) a V2 run's orchestrator asks to land with `intelligence workflow
 //     land`: a repo_land_requests row for the run's HEAD (from the host, which adds it to the move)
-//     and the newest commit of the run whose required checks passed (attested).
+//     and the newest commit of the run whose required checks passed (attested). After a gate, the
+//     request is refused unless the gates' reviews and checks still cover that HEAD (landAttested):
+//     a commit made after the last review never lands.
 //   - A repository's requests wait in order for its land lease (repo_land_leases). The server gives
 //     the lease to the oldest waiting request and queues run_container_land on its run's host,
 //     which lands the commit under it: fetch, rebase on the base branch, the required checks again
@@ -156,6 +158,90 @@ func attestedCommit(ctx context.Context, tx pgx.Tx, runID, head string) (string,
 	return sha, err
 }
 
+// gatesBefore is the gate steps of d before step i, in order.
+func gatesBefore(d Definition, i int) []int {
+	var gates []int
+	for j := 0; j < i && j < len(d.Steps); j++ {
+		if d.Steps[j].Kind == KindGate {
+			gates = append(gates, j)
+		}
+	}
+	return gates
+}
+
+// landReturnStep is the step a refused land sends r back to for fresh checks and reviews: its build
+// step, else its first gate.
+func landReturnStep(d Definition, land int, gates []int) string {
+	if to := buildStepBefore(d, land); to >= 0 {
+		return d.Steps[to].ID
+	}
+	return d.Steps[gates[0]].ID
+}
+
+// landAttested checks that the reviews and checks of r's gates still cover head, the commit it
+// asks to land, and returns the commit whose checks the land service may trust (attested). Each
+// gate is left only with its checks and review passing at the commit then (requireAttestations), so
+// a later gate covers what changed since an earlier one (a rebase at Up to date with main). What it
+// cannot cover is a commit made after the last gate, or a verdict recorded after one passed:
+//
+//   - the last gate's latest review must be a pass at head;
+//   - every earlier gate's latest review must be a pass (a later rejection stands);
+//   - the latest run of the required checks at head must have passed.
+//
+// A run with no gate before its land step has no reviewed commit to keep: it lands what it has
+// committed, its checks run before the push.
+func landAttested(ctx context.Context, tx pgx.Tx, r run, head string) (string, error) {
+	gates := gatesBefore(r.Def, r.Step)
+	if len(gates) == 0 {
+		return attestedCommit(ctx, tx, r.ID, head)
+	}
+	at := shortSha(head)
+	back := fmt.Sprintf("Do not commit at the land step. Land the commit the last gate reviewed, or send the change back for fresh checks "+
+		"and reviews: intelligence workflow back --run %s %s --why '<what changed>'.", r.ID, landReturnStep(r.Def, r.Step, gates))
+	type verdict struct{ sha, result string }
+	latest := map[int]verdict{}
+	rows, err := tx.Query(ctx, `SELECT DISTINCT ON (step) step, sha, result FROM gate_attestations
+		WHERE run_id = $1 AND kind = 'review' AND step = ANY($2::int[]) ORDER BY step, id DESC`, r.ID, gates)
+	if err != nil {
+		return "", err
+	}
+	for rows.Next() {
+		var step int
+		var v verdict
+		if err := rows.Scan(&step, &v.sha, &v.result); err != nil {
+			rows.Close()
+			return "", err
+		}
+		latest[step] = v
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	for _, i := range gates {
+		title := fmt.Sprintf("step %d (%s)", i+1, r.Def.Steps[i].Title)
+		v, ok := latest[i]
+		switch {
+		case !ok:
+			return "", conflict("Not landed: %s has no review recorded, so %s is not reviewed. %s", title, at, back)
+		case v.result != runner.GatePass:
+			return "", conflict("Not landed: the latest review at %s is not a pass (%s at %s). %s", title, v.result, shortSha(v.sha), back)
+		}
+	}
+	if last := latest[gates[len(gates)-1]]; last.sha != head {
+		return "", conflict("Not landed: %s is not the commit the last gate, step %d (%s), reviewed (%s): a commit made after its review "+
+			"lands only after the gates check and review it. %s", at, gates[len(gates)-1]+1, r.Def.Steps[gates[len(gates)-1]].Title, shortSha(last.sha), back)
+	}
+	g, err := latestGateRun(ctx, tx, r.ID, head)
+	if err != nil {
+		return "", err
+	}
+	if g == nil || !g.finished() || !g.passed() {
+		return "", conflict("Not landed: the required mechanical checks have not passed at %s. %s", at, back)
+	}
+	return head, nil
+}
+
 // land is the land move: it asks the land service to land the run's HEAD, or says where its land
 // stands.
 func (e *Engine) land(ctx context.Context, tx pgx.Tx, r run, m Move) (string, error) {
@@ -198,7 +284,7 @@ func (e *Engine) land(ctx context.Context, tx pgx.Tx, r run, m Move) (string, er
 		}
 		return landedMessage(r, *q), nil
 	}
-	attested, err := attestedCommit(ctx, tx, r.ID, head)
+	attested, err := landAttested(ctx, tx, r, head)
 	if err != nil {
 		return "", err
 	}

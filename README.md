@@ -2510,10 +2510,11 @@ a V2 container toggle in the Trigger panel. A V2 workflow's runs start only when
   cannot (it has no login in the container) as public. Each gate adds what leaving it needs and that
   its reviewer records its own review (Gate attestations, below), the one workflow command a worker
   runs; a sign-off step, that its policy decides it (Sign-off policy); the land step, how the land
-  service lands it (Land service). The land service checks no review, so after a gate the land step
-  lands only the reviewed HEAD, clean, and sends any edit back to build (`intelligence workflow
-  back`) for the gates to check and review the new commit; with no gate before it, it commits
-  everything and lands. V1 runs get the same text as before, byte for byte.
+  service lands it (Land service). After a gate the land step lands only the reviewed HEAD, clean
+  (the land service refuses any other commit), and sends any edit back to build (`intelligence
+  workflow back`; the first gate when there is no build step) for the gates to check and review the
+  new commit; with no gate before it, it commits everything and lands. V1 runs get the same text as
+  before, byte for byte.
   `TestV2FactoryTaskEndToEnd` runs the starting workflow's steps as a V2 workflow on a throwaway
   repository: build, the four gates, the sign-off and the land to main, with nobody asked.
 
@@ -2630,10 +2631,18 @@ asking Zach. `internal/workflow/land.go` drives it, `internal/runner/land.go` la
 their land steps are unchanged.
 
 - **Asking.** At its step with id `land` (the Starting workflow's "Land and deploy"), the
-  orchestrator commits everything and runs `intelligence workflow land --run <id>`. Through the
+  orchestrator keeps the reviewed HEAD, clean (with no gate before the step, it commits everything)
+  and runs `intelligence workflow land --run <id>`. Through the
   agent socket the move carries the run's HEAD; the server keeps a `repo_land_requests` row for
   that commit and the run's newest commit whose required checks passed (`attested`), and answers
-  where the land stands: waiting for the lease (how many ahead) or landing. Asking again only says
+  where the land stands: waiting for the lease (how many ahead) or landing. With a gate before the
+  land step, a new request is refused (409, nothing queued, saying where to go back to) unless the
+  reviews and checks still cover that commit: the last gate's latest review is a pass at it, every
+  earlier gate's latest review is a pass, and the latest required checks there passed. Each gate is
+  left only with its own passing at the commit then, so a later gate's review covers what changed
+  since an earlier one (the rebase at Up to date with main); a commit made after the last review,
+  a later rejection, a later review of another commit or a failing check is not landed. With no gate
+  before it, the newest commit with passing checks is `attested`, as before. Asking again only says
   where it stands; once landed at the same HEAD it says so. Entering a land step says this.
   `next`, `skip`, `done` or `back` out of the land step is refused (409) while its land is waiting
   or landing. A V1 run's `land` is 400.
