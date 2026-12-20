@@ -58,6 +58,12 @@ func TestMemoryEstimateViewsReadOnlyTheMatchingRuns(t *testing.T) {
 	other := createWorkflow(t, h, def)
 	hostRuns(t, d, wf, "host-1", "/srv/a", 2*gib, 3*gib)
 	hostRuns(t, d, other, "host-2", "/srv/b", 5*gib, 5*gib, 5*gib, 5*gib, 5*gib, 5*gib, 5*gib, 5*gib)
+	// dbtest empties a reused database with DELETE, which keeps the planner's statistics: a slot
+	// that last held newRunAgentsFixture's thousands of snapshots would plan these reads for them.
+	// Statistics of this test's own rows, as autovacuum would gather in production.
+	if _, err := d.Owner.Exec(t.Context(), "ANALYZE workflow_run_agents"); err != nil {
+		t.Fatal(err)
+	}
 	var account int64
 	var run string
 	if err := d.Owner.QueryRow(t.Context(), `SELECT account_id, id::text FROM workflow_runs WHERE workflow_id=$1 AND repo='/srv/a' LIMIT 1`, wf).Scan(&account, &run); err != nil {
