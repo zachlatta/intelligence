@@ -1,2 +1,4 @@
 # False positive: fake bad-bearer test fixture in TestMarkingAHostIntermittentWithAHostKey.
 69bc56d1463b18c9da58a8fdc3327f2fae1b3a7f:internal/web/intermittent_host_test.go:generic-api-key:398
+# False positive: synthetic high-entropy word in TestPlainReplyWithHighEntropyWordIsRedacted.
+1218a0187514d1cb67f4578d60e081e2b1e5f232:internal/web/credential_ask_test.go:generic-api-key:294
