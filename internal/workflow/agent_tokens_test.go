@@ -33,6 +33,10 @@ func TestAgentTokenScopeMatches(t *testing.T) {
 		{AgentTokenScopeRepo, "/w/widget", "/w/widget", "https://github.com/alpha/widget", false},
 		// a URL scope never matches a run that has only a checkout path
 		{AgentTokenScopeRepo, "github.com/alpha/widget", "/w/widget", "", false},
+		// a V2 run on another forge has no repo_url: its clone URL in repo binds, strictly
+		{AgentTokenScopeRepo, "example.com/alpha/widget", "https://example.com/alpha/widget", "", true},
+		{AgentTokenScopeRepo, "example.com/beta/widget", "https://example.com/alpha/widget", "", false},
+		{AgentTokenScopeRepo, "/srv/mirror/widget", "file:///srv/mirror/widget", "", true},
 		// a run that has not selected its repository is covered by no repository scope
 		{AgentTokenScopeRepo, "/w/app", "", "", false},
 		{"nonsense", "", "/w/app", "", false},

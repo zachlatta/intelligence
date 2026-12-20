@@ -547,21 +547,23 @@ var (
 )
 
 // runAgentTokenRepo is the one repository a run works in, as canonicalAgentTokenRepo writes it: a
-// V2 run's repository URL when it has one, else its selected checkout. The repository it asked
-// for (requested_repo) never stands in: it is a request, not what the run works on. "" when the
-// run has selected none yet.
+// V2 GitHub run's repo_url when it has one, else its selected repo (a V1 run's checkout directory,
+// or the clone URL of a V2 run on another forge or a file mirror; v2repo.go). The repository it
+// asked for (requested_repo) never stands in: it is a request, not what the run works on. "" when
+// the run has selected none yet.
 func runAgentTokenRepo(repo, repoURL string) string {
-	if strings.TrimSpace(repoURL) != "" {
-		r, err := canonicalAgentTokenRepo(repoURL)
-		if err != nil {
-			return ""
-		}
-		return r
+	raw := strings.TrimSpace(repoURL)
+	if raw == "" {
+		raw = strings.TrimSpace(repo)
 	}
-	if strings.HasPrefix(strings.TrimSpace(repo), "/") {
-		return path.Clean(strings.TrimSpace(repo))
+	if raw == "" {
+		return ""
 	}
-	return ""
+	r, err := canonicalAgentTokenRepo(raw)
+	if err != nil {
+		return ""
+	}
+	return r
 }
 
 // agentTokenScopeMatches reports whether t's scope covers runID of workflowID, whose selected

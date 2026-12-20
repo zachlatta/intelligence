@@ -3077,8 +3077,9 @@ for a remote in any URL form (`https://github.com/alpha/widget.git`, `github.com
 and `github.com/alpha/widget` are all `github.com/alpha/widget`). A bare name (`widget`),
 `owner/name` without its host (`alpha/widget`) or a relative path could name repositories of
 different owners, so it is refused (400) when asked for and when approved. A run is covered only by
-the repository it works in: a V2 run's repository URL (`workflow_runs.repo_url`) when it has one,
-else its selected checkout (`workflow_runs.repo`). The repository it asked for (`requested_repo`)
+the repository it works in: a V2 GitHub run's `workflow_runs.repo_url` when it has one, else its
+selected `workflow_runs.repo` (a V1 run's checkout directory, or a V2 run's clone URL on another
+forge or a file mirror). The repository it asked for (`requested_repo`)
 never stands in, a checkout path never covers a run with a repository URL, and a run that has not
 selected its repository yet is covered by no repo scope.
 
