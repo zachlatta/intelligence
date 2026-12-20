@@ -2603,11 +2603,13 @@ blocks the move until both are given again at it. V1 runs and their gates are un
   so only what is committed counts, and uncommitted edits neither pass nor fail a check), runs each
   in its own process group with its timeout, stops after the first required failure (the rest are
   `skipped`), removes the worktree and writes the outcomes (the tail of each check's output, 8 KiB,
-  run tokens redacted). It also reads the commit's change (`runner.ChangeID`, against its merge
-  base with the base branch's remote-tracking ref), which a land compares. The command may run until
-  it expires (5 hours). Each outcome becomes a `gate_attestations` row (`kind` check: `result` pass,
-  fail, timeout, skipped or error, the command, exit code, duration, output tail and `change_id`); a
-  host that could not run them gives one `runner` row of result error. A `gate_checks` run event sums them up.
+  run tokens redacted). The server also sends the run's other commits its gates reviewed or its
+  sign-offs decided on (`reviewed`; the host passes them as `INTELLIGENCE_GATE_REVIEWED`, which an
+  older runner ignores), and the runner says which of them the commit is an ordinary rebase of
+  (`runner.RebaseOf`), which a land compares. The command may run until it expires (5 hours). Each
+  outcome becomes a `gate_attestations` row (`kind` check: `result` pass, fail, timeout, skipped or
+  error, the command, exit code, duration, output tail and `rebase_of`); a host that could not run
+  them gives one `runner` row of result error. A `gate_checks` run event sums them up.
 - **The run's HEAD and agents come from the host.** The run's agent socket adds
   `X-Intelligence-Runner-Head` (`intelligence runner head`, the checkout's HEAD) and
   `X-Intelligence-Runner-Agents` (the agents in the run's Paseo daemon, with each one's parent, as
@@ -2642,17 +2644,18 @@ their land steps are unchanged.
   that commit and the run's newest commit whose required checks passed (`attested`), and answers
   where the land stands: waiting for the lease (how many ahead) or landing. With a gate before the
   land step, a new request is refused (409, nothing queued) unless every decision before the step
-  still covers that commit: each gate's latest review is a pass of it or of a commit with the same
-  change, the last gate's of the commit itself; each sign-off step's latest decision (automatic or
-  needing Zach, then approved) was made on it or the same change (`signoff_reviews.sha`; a decision
-  recorded before that was kept counts as the commit of the run's last review before it); and the
-  latest required checks there passed. The change is `gate_attestations.change_id`, which the gate
-  runner records with each commit's checks (`runner.ChangeID`: a hash of the diff from the commit's
-  merge base with the base branch, with three lines of context but no line numbers or blob ids), so
-  an ordinary rebase (Up to date with main's, on a main that changed other lines) keeps it, and any
-  edit does not, nor moving a line past unchanged code, nor a rebase on a main that edited lines
-  within the context (that run goes back for a fresh review); a commit with none recorded counts only
-  as itself. So an edit after a gate's review or a sign-off is never landed, even when a later
+  still covers that commit: each gate's latest review is a pass of it or of a commit it is an
+  ordinary rebase of, the last gate's of the commit itself; each sign-off step's latest decision
+  (automatic or needing Zach, then approved) was made on it or a commit it is an ordinary rebase of
+  (`signoff_reviews.sha`; a decision recorded before that was kept counts as the commit of the run's
+  last review before it); and the latest required checks there passed. An ordinary rebase is one git
+  proves on the whole tree when the commit's checks run (`gate_attestations.rebase_of`,
+  `runner.RebaseOf`): the reviewed commit's merge base with the base branch is an ancestor of the
+  commit's, and the reviewed commit replayed from it onto the commit's base (`git merge-tree`, as a
+  rebase does) merges cleanly to exactly the commit's tree. Up to date with main's rebase is one, and
+  a reworded commit; an edit is not, wherever it sits and however alike the code around it (two
+  functions with the same body), nor anything git cannot show (a conflict, an older base, a runner
+  that was not asked), which goes back for a fresh review. So an edit after a gate's review or a sign-off is never landed, even when a later
   gate passed it, and neither is a later rejection or a failing check: the refusal lists each step
   that did not decide on the commit and names the first, to go back to (`intelligence workflow
   back`) so every decision from there is made again. With no gate before it, the newest commit with

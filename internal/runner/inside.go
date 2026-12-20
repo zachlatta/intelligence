@@ -1159,7 +1159,11 @@ func Main(ctx context.Context, args []string, getenv func(string) string, stdout
 			_, _ = fmt.Fprintln(stderr, "usage: intelligence runner gate --sha COMMIT_ID --out ABSOLUTE_DIR")
 			return 2
 		}
-		res, err := mainGate(ctx, &c, args[2], filepath.Clean(args[4]))
+		var reviewed []string
+		if v := strings.TrimSpace(getenv(GateReviewedEnv)); v != "" {
+			reviewed = strings.Split(v, ",")
+		}
+		res, err := mainGate(ctx, &c, args[2], filepath.Clean(args[4]), reviewed)
 		if err != nil {
 			_, _ = fmt.Fprintln(stderr, "intelligence runner gate: "+Redact(err.Error()))
 			return 1

@@ -134,6 +134,12 @@ func (f *fakeEngine) Exec(ctx context.Context, container, _, _ string, argv []st
 	}
 	env := f.hostEnv(s)
 	env["HOME"] = env[runner.EnvWork] + "/home"
+	// `env K=V intelligence runner ...`, as the host passes a gate its reviewed commits.
+	if len(argv) > 2 && argv[0] == "env" && strings.Contains(argv[1], "=") && argv[2] == "intelligence" {
+		k, v, _ := strings.Cut(argv[1], "=")
+		env[k] = v
+		argv = argv[2:]
+	}
 	if len(argv) < 2 || argv[0] != "intelligence" || argv[1] != "runner" {
 		cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 		cmd.Dir = env[runner.EnvWork]

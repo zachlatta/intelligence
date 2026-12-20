@@ -1,10 +1,7 @@
 package runner
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -94,9 +91,9 @@ type GateResult struct {
 	Head   string        `json:"head"`
 	Source string        `json:"source"` // GatesFile, AGENTS.md (the make test fallback) or GatesNone
 	Checks []GateOutcome `json:"checks"`
-	// Change is ChangeID of Head against the base branch: the same for an ordinary rebase of the
-	// commit, different after an edit. "" when it could not be read (no base branch).
-	Change string `json:"change,omitempty"`
+	// RebaseOf is the commits the gate was asked about (GateReviewedEnv) that Head is an ordinary
+	// rebase of (RebaseOf).
+	RebaseOf []string `json:"rebaseOf,omitempty"`
 }
 
 // Passed reports whether every required check passed (a commit with no checks passes).
@@ -600,44 +597,66 @@ func ReadGateResult(dir string) (GateResult, error) {
 }
 
 // checkoutDir is the run's checkout in the container, or "" when it has no repository.
-// changeIDVersion prefixes a ChangeID, so a different reading is never mistaken for this one.
-const changeIDVersion = "c1:"
+// GateReviewedEnv carries the commits of the run that its gates reviewed or its sign-offs decided
+// on (comma-separated) to `intelligence runner gate`, which says which of them the checked commit
+// is an ordinary rebase of (RebaseOf). An environment variable, not a flag: a runner that predates
+// it ignores it, and its gates then count only the reviewed commit itself.
+const GateReviewedEnv = "INTELLIGENCE_GATE_REVIEWED"
 
-// ChangeID identifies what commit sha changes since it left base (a ref of the base branch): a
-// hash of the diff from their merge base to sha with its three lines of context on each side but
-// no line numbers and no blob ids. Rebasing the commit on a base that moved elsewhere keeps it;
-// any edit to what the change adds or removes, or to where those lines sit (a guard moved past the
-// call it guards, a different one of two identical lines removed), does not, and neither does a
-// base that edited lines within the context, which sends the run back for a fresh review rather
-// than land code nobody read in place. A gate records it with its checks; the land service lands
-// a commit only when the change every gate and sign-off passed is this one.
-func ChangeID(ctx context.Context, env []string, repo, sha, base string) (string, error) {
-	if !shaRE.MatchString(sha) {
-		return "", fmt.Errorf("%q is not a commit's id", sha)
+// maxGateReviewed bounds the commits one gate run compares.
+const maxGateReviewed = 50
+
+// RebaseOf is those of reviewed that head is an ordinary rebase of, with base the ref of the base
+// branch. Git must prove it on the whole tree: the reviewed commit's merge base with base is an
+// ancestor of head's (head sits on the same base or one that moved on from it), and replaying
+// the reviewed commit's change from its merge base onto head's (git merge-tree, as a rebase
+// does) merges cleanly to exactly head's tree. A reworded commit and a clean rebase on a moved
+// base are; any edit is not, wherever it is and however alike the code around it, and neither is
+// anything git cannot show (a conflict, an older base, an unknown commit). head itself is never
+// listed: the server compares that.
+func RebaseOf(ctx context.Context, env []string, repo, head, base string, reviewed []string) []string {
+	if !shaRE.MatchString(head) {
+		return nil
 	}
-	mb, err := git(ctx, env, repo, "merge-base", base, sha)
+	headTree, err := git(ctx, env, repo, "rev-parse", "--verify", "--quiet", head+"^{tree}")
 	if err != nil {
-		return "", fmt.Errorf("no merge base of %s with %s: %w", short(sha), base, err)
+		return nil
 	}
-	patch, err := gitBytes(ctx, env, repo, "-c", "core.quotePath=true", "diff", "-U3", "--no-color", "--no-ext-diff", "--no-textconv",
-		"--no-renames", "--binary", "--full-index", "--src-prefix=a/", "--dst-prefix=b/", mb, sha)
+	headBase, err := git(ctx, env, repo, "merge-base", base, head)
 	if err != nil {
-		return "", err
+		return nil
 	}
-	h := sha256.New()
-	for line := range bytes.SplitSeq(patch, []byte("\n")) {
-		switch {
-		case bytes.HasPrefix(line, []byte("index ")):
-			continue // blob ids: a rebase changes them, not the change
-		case bytes.HasPrefix(line, []byte("@@")):
-			// A hunk's line numbers (and the function line after them) move with a rebase; where
-			// one hunk ends and the next starts does not.
-			line = []byte("@@")
+	var out []string
+	seen := map[string]bool{head: true}
+	for _, r := range reviewed {
+		if seen[r] || !shaRE.MatchString(r) || len(seen) > maxGateReviewed {
+			continue
 		}
-		h.Write(line)
-		h.Write([]byte{'\n'})
+		seen[r] = true
+		rBase, err := git(ctx, env, repo, "merge-base", base, r)
+		if err != nil {
+			continue
+		}
+		if _, err := git(ctx, env, repo, "merge-base", "--is-ancestor", rBase, headBase); err != nil {
+			continue
+		}
+		tree, err := git(ctx, env, repo, "rev-parse", "--verify", "--quiet", r+"^{tree}")
+		if err != nil {
+			continue
+		}
+		if rBase != headBase {
+			// A conflict exits non-zero: not proven.
+			merged, err := git(ctx, env, repo, "merge-tree", "--write-tree", "--no-messages", "--merge-base="+rBase, headBase, r)
+			if err != nil {
+				continue
+			}
+			tree, _, _ = strings.Cut(merged, "\n")
+		}
+		if tree == headTree {
+			out = append(out, r)
+		}
 	}
-	return changeIDVersion + hex.EncodeToString(h.Sum(nil)), nil
+	return out
 }
 
 // baseRef is the remote-tracking ref of the run's base branch in its checkout: the configured
@@ -679,7 +698,7 @@ func mainHead(ctx context.Context, c *Config) (string, error) {
 }
 
 // mainGate is `intelligence runner gate --sha SHA --out DIR`: the checks at SHA, written to DIR.
-func mainGate(ctx context.Context, c *Config, sha, out string) (GateResult, error) {
+func mainGate(ctx context.Context, c *Config, sha, out string, reviewed []string) (GateResult, error) {
 	dir := c.checkoutDir()
 	if dir == "" {
 		return GateResult{}, errors.New("this run has no repository")
@@ -688,9 +707,9 @@ func mainGate(ctx context.Context, c *Config, sha, out string) (GateResult, erro
 	if err != nil {
 		return res, err
 	}
-	if ref := c.baseRef(ctx, dir); ref != "" {
-		// Without it the server holds the commit itself, not its change, to what was reviewed.
-		res.Change, _ = ChangeID(ctx, c.gitEnv(), dir, sha, ref)
+	if ref := c.baseRef(ctx, dir); ref != "" && len(reviewed) > 0 {
+		// Without it the server holds each review to the commit itself.
+		res.RebaseOf = RebaseOf(ctx, c.gitEnv(), dir, sha, ref, reviewed)
 	}
 	b, err := json.Marshal(res)
 	if err != nil {

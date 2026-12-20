@@ -274,137 +274,171 @@ func TestThisRepositorysGatesParse(t *testing.T) {
 	}
 }
 
-// A commit's change is what it changes since it left the base branch (its merge base with it): an
-// ordinary rebase on a base that moved elsewhere in the same file keeps it; an edit, however small,
-// does not.
-func TestChangeIDSurvivesARebaseNotAnEdit(t *testing.T) {
+// rebaseRepo is a repository whose main (also refs/remotes/origin/main) holds files, for RebaseOf.
+type rebaseRepo struct {
+	t    *testing.T
+	dir  string
+	base string
+	env  []string
+}
+
+const originMain = "refs/remotes/origin/main"
+
+func newRebaseRepo(t *testing.T, files map[string]string) *rebaseRepo {
+	t.Helper()
+	dir, base := gateRepo(t, files)
+	gitT(t, dir, "update-ref", originMain, base)
+	return &rebaseRepo{t: t, dir: dir, base: base, env: gateEnv(t)}
+}
+
+// commitOn commits files (path to content, applied with edit) on a detached HEAD at parent.
+func (g *rebaseRepo) commitOn(parent, msg string, edit func(name, body string) string, names ...string) string {
+	g.t.Helper()
+	gitT(g.t, g.dir, "switch", "-q", "--detach", parent)
+	for _, name := range names {
+		b, err := os.ReadFile(filepath.Join(g.dir, name))
+		if err != nil && !os.IsNotExist(err) {
+			g.t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(g.dir, name), []byte(edit(name, string(b))), 0o644); err != nil {
+			g.t.Fatal(err)
+		}
+	}
+	gitT(g.t, g.dir, "add", ".")
+	gitT(g.t, g.dir, "commit", "-q", "-m", msg)
+	return gitT(g.t, g.dir, "rev-parse", "HEAD")
+}
+
+// moveMain moves origin/main to sha, as a fetch after another land would.
+func (g *rebaseRepo) moveMain(sha string) { gitT(g.t, g.dir, "update-ref", originMain, sha) }
+
+// rebase is sha rebased on origin/main, as an agent's `git rebase origin/main` makes it.
+func (g *rebaseRepo) rebase(sha string) string {
+	g.t.Helper()
+	gitT(g.t, g.dir, "switch", "-q", "--detach", sha)
+	gitT(g.t, g.dir, "rebase", "-q", originMain)
+	return gitT(g.t, g.dir, "rev-parse", "HEAD")
+}
+
+// covers says head is an ordinary rebase of reviewed (RebaseOf lists it).
+func (g *rebaseRepo) covers(head, reviewed string) bool {
+	g.t.Helper()
+	got := RebaseOf(g.t.Context(), g.env, g.dir, head, originMain, []string{reviewed})
+	return len(got) == 1 && got[0] == reviewed
+}
+
+func replaceIn(old, new string) func(string, string) string {
+	return func(_, body string) string { return strings.Replace(body, old, new, 1) }
+}
+
+// A commit is an ordinary rebase of a reviewed one only when git proves it: the reviewed commit
+// replayed on the commit's own base (a descendant of the one it was reviewed on) merges cleanly
+// to exactly the commit's whole tree. Rewording it, or rebasing it on a main that moved, even
+// beside the change, is one; any edit is not, nor moving a line past code that did not change, nor
+// a commit on an older base.
+func TestRebaseOfNeedsTheWholeTree(t *testing.T) {
 	t.Parallel()
-	ctx := t.Context()
-	env := gateEnv(t)
 	var lines string
 	for i := 1; i <= 20; i++ {
 		lines += strconv.Itoa(i) + "\n"
 	}
-	dir, base := gateRepo(t, map[string]string{"a.txt": lines})
-	const ref = "refs/remotes/origin/main"
-	gitT(t, dir, "update-ref", ref, base)
-	write := func(name, body string) {
-		t.Helper()
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
-			t.Fatal(err)
+	g := newRebaseRepo(t, map[string]string{"a.txt": lines, "f.go": "func f(x *T) {\n\tprepare()\n\tuse(x)\n\tdone()\n}\n"})
+	reviewed := g.commitOn(g.base, "the change", func(name, body string) string {
+		if name == "guide.md" {
+			return "# Guide\n"
 		}
+		return strings.Replace(body, "3\n", "three\n", 1)
+	}, "a.txt", "guide.md")
+
+	if g.covers(reviewed, reviewed) {
+		t.Fatal("RebaseOf lists the commit itself: the server compares that")
 	}
-	commit := func(msg string) string {
-		t.Helper()
-		gitT(t, dir, "add", ".")
-		gitT(t, dir, "commit", "-q", "-m", msg)
-		return gitT(t, dir, "rev-parse", "HEAD")
+	gitT(t, g.dir, "switch", "-q", "--detach", reviewed)
+	gitT(t, g.dir, "commit", "-q", "--amend", "-m", "the change, reworded")
+	if reworded := gitT(t, g.dir, "rev-parse", "HEAD"); !g.covers(reworded, reviewed) {
+		t.Fatal("a reworded commit is not covered")
 	}
-	id := func(sha string) string {
-		t.Helper()
-		c, err := ChangeID(ctx, env, dir, sha, ref)
-		if err != nil || c == "" {
-			t.Fatalf("change of %s: %q %v", short(sha), c, err)
-		}
-		return c
-	}
-	if empty := id(base); empty == "" {
-		t.Fatal("no change has no id")
+	if edited := g.commitOn(reviewed, "late", replaceIn("# Guide\n", "# Guide\n\nA late edit.\n"), "guide.md"); g.covers(edited, reviewed) {
+		t.Fatal("an edit on top of the reviewed commit is covered")
 	}
 
-	gitT(t, dir, "switch", "-q", "-c", "work")
-	write("a.txt", strings.Replace(lines, "3\n", "three\n", 1))
-	write("guide.md", "# Guide\n")
-	built := commit("the change")
-	want := id(built)
-	if id(base) == want {
-		t.Fatal("a change has the empty change's id")
+	// main moves twice: elsewhere, then right beside the change (lines 1 and 5).
+	far := g.commitOn(g.base, "main far", replaceIn("14\n15\n", "14\nfifteen\n"), "a.txt")
+	g.moveMain(far)
+	rebased := g.rebase(reviewed)
+	if !g.covers(rebased, reviewed) {
+		t.Fatal("an ordinary rebase on a main that moved elsewhere is not covered")
+	}
+	near := g.commitOn(far, "main near", func(_, body string) string {
+		return strings.Replace(strings.Replace(body, "1\n2\n", "one\n2\n", 1), "4\n5\n", "4\nfive\n", 1)
+	}, "a.txt")
+	g.moveMain(near)
+	if again := g.rebase(rebased); !g.covers(again, reviewed) || !g.covers(again, rebased) {
+		t.Fatal("a clean rebase on a main that edited lines beside the change is not covered")
+	}
+	if edited := g.commitOn(g.rebase(reviewed), "late", replaceIn("three\n", "THREE\n"), "a.txt"); g.covers(edited, reviewed) {
+		t.Fatal("an edit made with a rebase is covered")
+	}
+	// A commit on an older base than the reviewed one's is not its rebase.
+	if g.covers(reviewed, rebased) {
+		t.Fatal("the reviewed commit, on the older base, counts as a rebase of its rebase")
 	}
 
-	// main moves: a line of the same file away from the change's, and a new file.
-	gitT(t, dir, "switch", "-q", "--detach", base)
-	write("a.txt", strings.Replace(lines, "14\n15\n", "14\nfifteen\n", 1))
-	write("other.txt", "other\n")
-	moved := commit("main moved")
-	gitT(t, dir, "update-ref", ref, moved)
-	gitT(t, dir, "switch", "-q", "work")
-	if got := id(built); got != want {
-		t.Fatalf("the unrebased commit's change moved with main: %s, want %s", got, want)
+	// The change adds a guard after use(x); an edit moves it before use(x): the same added lines.
+	guard := "\tif x == nil {\n\t\treturn\n\t}\n"
+	after := g.commitOn(g.base, "guard", replaceIn("\tuse(x)\n", "\tuse(x)\n"+guard), "f.go")
+	before := g.commitOn(g.base, "guard moved", replaceIn("\tuse(x)\n", guard+"\tuse(x)\n"), "f.go")
+	if g.covers(before, after) {
+		t.Fatal("moving the added guard past use(x) is covered")
 	}
-	gitT(t, dir, "rebase", "-q", ref)
-	rebased := gitT(t, dir, "rev-parse", "HEAD")
-	if rebased == built {
-		t.Fatal("the rebase made no new commit")
-	}
-	if got := id(rebased); got != want {
-		t.Fatalf("an ordinary rebase changed the change: %s, want %s", got, want)
-	}
-	gitT(t, dir, "commit", "-q", "--amend", "-m", "the change, reworded")
-	if got := id(gitT(t, dir, "rev-parse", "HEAD")); got != want {
-		t.Fatalf("a reworded message changed the change: %s, want %s", got, want)
-	}
-
-	write("guide.md", "# Guide\n\nA late edit.\n")
-	if got := id(commit("late")); got == want {
-		t.Fatal("an edit kept the change's id")
-	}
-	gitT(t, dir, "reset", "-q", "--hard", rebased)
-	write("guide.md", "# Guide \n") // whitespace counts too
-	if got := id(commit("space")); got == want {
-		t.Fatal("a whitespace edit kept the change's id")
-	}
-
-	// A base that edited a line within the change's context (two lines from it) is another change
-	// in place: the rebase goes back for a fresh review rather than land code nobody read there.
-	gitT(t, dir, "switch", "-q", "--detach", moved)
-	write("a.txt", strings.Replace(strings.Replace(lines, "14\n15\n", "14\nfifteen\n", 1), "5\n", "five\n", 1))
-	near := commit("main moved beside the change")
-	gitT(t, dir, "update-ref", ref, near)
-	gitT(t, dir, "switch", "-q", "--detach", rebased)
-	gitT(t, dir, "rebase", "-q", ref)
-	if got := id(gitT(t, dir, "rev-parse", "HEAD")); got == want {
-		t.Fatal("a rebase on a base that edited the change's context kept the change's id")
+	if got := RebaseOf(t.Context(), g.env, g.dir, rebased, originMain, []string{"main", reviewed, strings.Repeat("0", 40), after}); len(got) != 1 || got[0] != reviewed {
+		t.Fatalf("RebaseOf of a list: %v, want only %s", got, short(reviewed))
 	}
 }
 
-// Where a change's lines sit is part of it: moving a guard past the call it guards, or removing a
-// different one of several identical lines, adds and removes the same lines but is another change.
-// So is the same change rebased on a base that edited the lines right beside it: its context moved,
-// and the run goes back for a fresh review rather than land code nobody read in place.
-func TestChangeIDKeepsWhereTheLinesSit(t *testing.T) {
+// Two functions with the same body and the same lines around it, named apart outside any diff's
+// context: editing one is not editing the other, on the same base or across a rebase, though a
+// diff with its context lines reads the same for both.
+func TestRebaseOfTellsRepeatedBlocksApart(t *testing.T) {
 	t.Parallel()
-	ctx := t.Context()
-	env := gateEnv(t)
-	src := "func f(x *T) {\n\tprepare()\n\tuse(x)\n\tdone()\n}\n"
-	dir, base := gateRepo(t, map[string]string{"f.go": src, "dup.txt": "a\nsame\nb\nsame\nc\n"})
-	const ref = "refs/remotes/origin/main"
-	gitT(t, dir, "update-ref", ref, base)
-	change := func(files map[string]string) string {
-		t.Helper()
-		gitT(t, dir, "switch", "-q", "--detach", base)
-		for name, body := range files {
-			if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
-				t.Fatal(err)
+	block := func(name string) string {
+		return "// " + name + " is kept in step with its twin.\n//\n//\n//\n//\nfunc " + name + "() {\n" +
+			"\tstep1()\n\tstep2()\n\tstep3()\n\tstep4()\n\tcheck()\n\tstep5()\n\tstep6()\n\tstep7()\n\tstep8()\n}\n\n\n\n\n"
+	}
+	src := block("first") + block("second")
+	g := newRebaseRepo(t, map[string]string{"twins.go": src})
+	edit := func(name string) func(string, string) string {
+		return func(_, body string) string {
+			i := strings.Index(body, "func "+name+"()")
+			j := i + strings.Index(body[i:], "\tcheck()\n")
+			return body[:j] + "\tverify()\n" + body[j+len("\tcheck()\n"):]
+		}
+	}
+	first := g.commitOn(g.base, "replace the first check", edit("first"), "twins.go")
+	second := g.commitOn(g.base, "replace the second check", edit("second"), "twins.go")
+	d1 := gitT(t, g.dir, "diff", "-U3", g.base, first)
+	d2 := gitT(t, g.dir, "diff", "-U3", g.base, second)
+	strip := func(d string) string {
+		var keep []string
+		for _, l := range strings.Split(d, "\n") {
+			if !strings.HasPrefix(l, "@@") && !strings.HasPrefix(l, "index ") {
+				keep = append(keep, l)
 			}
 		}
-		gitT(t, dir, "commit", "-q", "-am", "change")
-		c, err := ChangeID(ctx, env, dir, gitT(t, dir, "rev-parse", "HEAD"), ref)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return c
+		return strings.Join(keep, "\n")
 	}
-	// The change adds a guard after use(x); an edit moves it before use(x): the same added lines.
-	guard := "\tif x == nil {\n\t\treturn\n\t}\n"
-	after := change(map[string]string{"f.go": strings.Replace(src, "\tuse(x)\n", "\tuse(x)\n"+guard, 1)})
-	before := change(map[string]string{"f.go": strings.Replace(src, "\tuse(x)\n", guard+"\tuse(x)\n", 1)})
-	if after == before {
-		t.Fatal("moving the added guard past use(x) kept the change's id")
+	if strip(d1) != strip(d2) {
+		t.Fatalf("the fixture's two edits read differently in a context diff:\n%s\n---\n%s", d1, d2)
 	}
-	if again := change(map[string]string{"f.go": strings.Replace(src, "\tuse(x)\n", "\tuse(x)\n"+guard, 1)}); again != after {
-		t.Fatalf("the same change twice: %s, then %s", after, again)
+	if g.covers(second, first) || g.covers(first, second) {
+		t.Fatal("editing one twin is covered by a review of editing the other, on the same base")
 	}
-	if first, second := change(map[string]string{"dup.txt": "a\nb\nsame\nc\n"}), change(map[string]string{"dup.txt": "a\nsame\nb\nc\n"}); first == second {
-		t.Fatal("removing a different one of two identical lines kept the change's id")
+	main := g.commitOn(g.base, "main moved", func(_, body string) string { return body + "// more\n" }, "twins.go")
+	g.moveMain(main)
+	if g.covers(g.rebase(second), first) {
+		t.Fatal("editing the other twin, rebased, is covered by a review of editing the first")
+	}
+	if !g.covers(g.rebase(first), first) {
+		t.Fatal("the reviewed edit, rebased, is not covered")
 	}
 }

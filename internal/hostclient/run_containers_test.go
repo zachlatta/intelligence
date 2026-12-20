@@ -33,7 +33,7 @@ func (f *fakeRunContainers) Verify(_ context.Context, _ string, sha, base string
 	return runner.VerifyResult{Outcome: runner.VerifyVerified, Sha: sha, Polls: 1}, f.failNext
 }
 
-func (f *fakeRunContainers) Gate(_ context.Context, _ string, sha string) (runner.GateResult, error) {
+func (f *fakeRunContainers) Gate(_ context.Context, _ string, sha string, _ []string) (runner.GateResult, error) {
 	f.gates = append(f.gates, sha)
 	return runner.GateResult{Head: sha, Source: runner.GatesFile, Checks: []runner.GateOutcome{{Name: "test", Result: runner.GatePass, Required: true}}}, f.failNext
 }

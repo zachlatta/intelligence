@@ -219,12 +219,10 @@ func TestV2FactoryTaskLandsOnlyTheReviewedChange(t *testing.T) {
 		f.passGate("public")
 		f.at(workflow.LandStepID)
 
-		var builtChange, reviewedChange string
-		if err := f.g.d.Owner.QueryRow(ctx, `SELECT
-			(SELECT change_id FROM gate_attestations WHERE run_id = $1 AND sha = $2 AND kind = 'check' LIMIT 1),
-			(SELECT change_id FROM gate_attestations WHERE run_id = $1 AND sha = $3 AND kind = 'check' LIMIT 1)`,
-			f.run, built, reviewed).Scan(&builtChange, &reviewedChange); err != nil || builtChange == "" || builtChange != reviewedChange {
-			t.Fatalf("the rebase's change %q, the build's %q (%v): want the same", reviewedChange, builtChange, err)
+		// git proved the rebase an ordinary rebase of the commit Meets and Fits reviewed.
+		if n := countRows(t, f.g.d, `SELECT count(*) FROM gate_attestations WHERE run_id = $1 AND sha = $2 AND kind = 'check' AND $3 = ANY(rebase_of)`,
+			f.run, reviewed, built); n == 0 {
+			t.Fatalf("the rebased %s is not recorded as a rebase of the reviewed %s", reviewed, built)
 		}
 		var signedOff string
 		if err := f.g.d.Owner.QueryRow(ctx, `SELECT sha FROM signoff_reviews WHERE run_id = $1`, f.run).Scan(&signedOff); err != nil || signedOff != reviewed {
@@ -370,6 +368,51 @@ func TestV2FactoryTaskLandsOnlyTheReviewedChange(t *testing.T) {
 		if got := f.g.remoteGit("show", "main:docs/guide.md"); !strings.Contains(got, "A late change") {
 			t.Fatalf("main has %q", got)
 		}
+	})
+
+	// Two functions with the same body and the same lines around it: Meets, Fits and the sign-off
+	// passed an edit to the first; with the rebase at Up to date with main, the edit moves to the
+	// second, which reads the same in a diff with its context lines. Up to date with main and the
+	// public check pass it, but it is not a rebase of what the others reviewed.
+	t.Run("an edit to the twin of a repeated block, made with the rebase at main", func(t *testing.T) {
+		t.Parallel()
+		f := newFactoryRun(t, "", false)
+		if err := os.WriteFile(f.flag, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		block := func(name string) string {
+			return "// " + name + " is kept in step with its twin.\n//\n//\n//\n//\nfunc " + name + "() {\n" +
+				"\tstep1()\n\tstep2()\n\tstep3()\n\tstep4()\n\tcheck()\n\tstep5()\n\tstep6()\n\tstep7()\n\tstep8()\n}\n\n\n\n\n"
+		}
+		src := block("first") + block("second")
+		edit := func(name string) string {
+			i := strings.Index(src, "func "+name+"()")
+			j := i + strings.Index(src[i:], "\tcheck()\n")
+			return src[:j] + "\tverify()\n" + src[j+len("\tcheck()\n"):]
+		}
+		// main gains the twins first, as the base both edits start from.
+		e2eGit(t, f.seed, "pull", "-q", "--rebase", "origin", "main")
+		f.g.commit(f.seed, "twins.go", src)
+		e2eGit(t, f.seed, "push", "-q", "origin", "HEAD:main")
+		e2eGit(t, f.work, "pull", "-q", "--rebase", "origin", "main")
+
+		f.at("build")
+		f.g.commit(f.work, "twins.go", edit("first"))
+		f.move(f.orch, `{"move":"next","summary":"replaced the first check"}`)
+		f.g.deliver()
+		f.passGate("meets")
+		f.passGate("fit")
+		f.at("main")
+		f.pushMain("other.txt")
+		e2eGit(t, f.work, "pull", "-q", "--rebase", "origin", "main")
+		if err := os.WriteFile(filepath.Join(f.work, "twins.go"), []byte(edit("second")), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		e2eGit(t, f.work, "commit", "-q", "-a", "--amend", "--no-edit")
+		f.passGate("main")
+		f.autoSignOff()
+		f.passGate("public")
+		f.refused("the other twin edited with the rebase", "a different change", "meets")
 	})
 }
 

@@ -42,7 +42,7 @@ type RunContainers interface {
 	Checkpoint(ctx context.Context, runID, reason string, step *int) (runner.CheckpointResult, error)
 	Remove(ctx context.Context, runID string, collect bool) (runner.RemoveResult, error)
 	// Gate runs the run's declared checks at sha.
-	Gate(ctx context.Context, runID, sha string) (runner.GateResult, error)
+	Gate(ctx context.Context, runID, sha string, reviewed []string) (runner.GateResult, error)
 	// Land lands sha, rechecking unless its rebased tree is attested's.
 	Land(ctx context.Context, runID, sha, attested string) (runner.LandResult, error)
 	// Verify verifies the deploy of the landed commit sha, which landed on base.
@@ -103,6 +103,9 @@ type RunContainerGateArgs struct {
 	RunID string `json:"runId"`
 	Sha   string `json:"sha"`
 	Step  int    `json:"step"`
+	// Reviewed is the run's other commits its gates reviewed or its sign-offs decided on: the
+	// result says which of them Sha is an ordinary rebase of.
+	Reviewed []string `json:"reviewed,omitempty"`
 }
 
 // RunContainerLandArgs lands the run's commit Sha under land request RequestID; Attested is a
@@ -197,6 +200,11 @@ func parseRunContainer(kind string, decode func(any) error) (any, error) {
 		if !runIDOK(a.RunID) || !commitIDPattern.MatchString(a.Sha) || a.Step < 0 {
 			return nil, errors.New("run_container_gate needs runId, a commit's sha and a step")
 		}
+		for _, c := range a.Reviewed {
+			if !commitIDPattern.MatchString(c) {
+				return nil, errors.New("run_container_gate's reviewed are commits' ids")
+			}
+		}
 		return a, nil
 	case RunContainerLandKind:
 		var a RunContainerLandArgs
@@ -255,7 +263,7 @@ func executeRunContainer(ctx context.Context, rc RunContainers, parsed any) (Com
 		out.Remove = &r
 	case RunContainerGateArgs:
 		var r runner.GateResult
-		r, err = rc.Gate(ctx, a.RunID, a.Sha)
+		r, err = rc.Gate(ctx, a.RunID, a.Sha, a.Reviewed)
 		if err != nil {
 			return CommandResult{}, err
 		}

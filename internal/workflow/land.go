@@ -179,16 +179,19 @@ func landReturnStep(d Definition, land int, gates []int) string {
 	return d.Steps[gates[0]].ID
 }
 
-// changeOf is what commit sha of r changes since it left the base branch (runner.ChangeID, kept
-// with its checks), "" when unknown.
-func changeOf(ctx context.Context, tx pgx.Tx, runID, sha string) (string, error) {
-	var change string
-	err := tx.QueryRow(ctx, `SELECT change_id FROM gate_attestations WHERE run_id = $1 AND sha = $2 AND kind = 'check' AND change_id IS NOT NULL
-		ORDER BY id DESC LIMIT 1`, runID, sha).Scan(&change)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return "", nil
+// rebasesOf is the commits of r that git proved head an ordinary rebase of when its checks ran
+// (gate_attestations.rebase_of, runner.RebaseOf).
+func rebasesOf(ctx context.Context, tx pgx.Tx, runID, head string) (map[string]bool, error) {
+	rows, err := tx.Query(ctx, `SELECT DISTINCT unnest(rebase_of) FROM gate_attestations WHERE run_id = $1 AND sha = $2 AND kind = 'check'`, runID, head)
+	if err != nil {
+		return nil, err
 	}
-	return change, err
+	shas, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	out := map[string]bool{}
+	for _, s := range shas {
+		out[s] = true
+	}
+	return out, err
 }
 
 // landProblem is a step before the land step whose decision does not cover the commit asked to land.
@@ -200,12 +203,13 @@ type landProblem struct {
 // landAttested checks that every review and sign-off before r's land step still covers head, the
 // commit it asks to land, and returns the commit whose checks the land service may trust (attested):
 //
-//   - the latest review of every gate before the land step is a pass, of head or of a commit with
-//     the same change (runner.ChangeID: an ordinary rebase, as Up to date with main makes, keeps
-//     it; an edit does not), and the last gate's is of head itself;
-//   - the latest decision of every sign-off step before it approved head or the same change
-//     (signoff_reviews.sha; one recorded before that was kept counts as the commit of the run's
-//     last review before it);
+//   - the latest review of every gate before the land step is a pass, of head or of a commit head
+//     is an ordinary rebase of (runner.RebaseOf, which git proves on the whole tree when head's
+//     checks run: Up to date with main's rebase is one; an edit, wherever it is, is not), and the
+//     last gate's is of head itself;
+//   - the latest decision of every sign-off step before it approved head or a commit head is an
+//     ordinary rebase of (signoff_reviews.sha; one recorded before that was kept counts as the
+//     commit of the run's last review before it);
 //   - the latest run of the required checks at head passed.
 //
 // So an edit made after a gate's review or a sign-off never lands, even when a later gate passed
@@ -217,21 +221,13 @@ func landAttested(ctx context.Context, tx pgx.Tx, r run, head string) (string, e
 	if len(gates) == 0 {
 		return attestedCommit(ctx, tx, r.ID, head)
 	}
-	headChange, err := changeOf(ctx, tx, r.ID, head)
+	rebases, err := rebasesOf(ctx, tx, r.ID, head)
 	if err != nil {
 		return "", err
 	}
-	// covers says a decision made at sha holds for head: the same commit, or the same change.
-	covers := func(sha string) (bool, error) {
-		if sha == head {
-			return true, nil
-		}
-		if headChange == "" {
-			return false, nil
-		}
-		c, err := changeOf(ctx, tx, r.ID, sha)
-		return c == headChange, err
-	}
+	// covers says a decision made at sha holds for head: the same commit, or one git proved head an
+	// ordinary rebase of. Anything else needs the decision made again.
+	covers := func(sha string) (bool, error) { return sha == head || rebases[sha], nil }
 	var problems []landProblem
 	last := gates[len(gates)-1]
 	for i := 0; i < r.Step; i++ {
@@ -256,7 +252,7 @@ func landAttested(ctx context.Context, tx pgx.Tx, r run, head string) (string, e
 			case i == last && sha != head:
 				problems = append(problems, landProblem{i, fmt.Sprintf("its latest review passed %s, not this commit", shortSha(sha))})
 			case !ok:
-				problems = append(problems, landProblem{i, fmt.Sprintf("its latest review passed %s, a different change", shortSha(sha))})
+				problems = append(problems, landProblem{i, fmt.Sprintf("its latest review passed %s, a different change (not this commit, nor one it is a clean rebase of)", shortSha(sha))})
 			}
 		case KindSignoff:
 			why, err := signoffCovers(ctx, tx, r, i, covers)
@@ -325,7 +321,7 @@ func signoffCovers(ctx context.Context, tx pgx.Tx, r run, i int, covers func(str
 	if err != nil || ok {
 		return "", err
 	}
-	return fmt.Sprintf("its sign-off decided on %s, a different change", shortSha(*sha)), nil
+	return fmt.Sprintf("its sign-off decided on %s, a different change (not this commit, nor one it is a clean rebase of)", shortSha(*sha)), nil
 }
 
 // land is the land move: it asks the land service to land the run's HEAD, or says where its land

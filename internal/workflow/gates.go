@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -58,9 +59,6 @@ func runnerReportFrom(ctx context.Context) RunnerReport {
 }
 
 var commitRe = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
-
-// changeIDRe matches what runner.ChangeID writes: a host's other answer is kept as no change.
-var changeIDRe = regexp.MustCompile(`^c1:[0-9a-f]{64}$`)
 
 // gateTTL bounds a run_container_gate: every check's timeout together (runner.MaxGateTotal), and
 // time to start.
@@ -138,9 +136,22 @@ func latestGateRun(ctx context.Context, tx pgx.Tx, runID, sha string) (*gateRun,
 	return g, err
 }
 
-// queueGate queues the run's checks at sha on its host, for step.
+// queueGate queues the run's checks at sha on its host, for step, asking which of the run's other
+// reviewed and signed-off commits sha is an ordinary rebase of.
 func (e *Engine) queueGate(ctx context.Context, tx pgx.Tx, r run, sha string, step int) error {
-	args, err := json.Marshal(hostclient.RunContainerGateArgs{RunID: r.ID, Sha: sha, Step: step})
+	rows, err := tx.Query(ctx, `SELECT sha FROM (
+			SELECT sha, max(created_at) AS at FROM gate_attestations WHERE run_id = $1 AND kind = 'review' AND sha <> $2 GROUP BY sha
+			UNION ALL
+			SELECT sha, max(created_at) FROM signoff_reviews WHERE run_id = $1 AND sha IS NOT NULL AND sha <> $2 GROUP BY sha
+		) c GROUP BY sha ORDER BY max(at) DESC LIMIT 50`, r.ID, sha)
+	if err != nil {
+		return err
+	}
+	reviewed, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return err
+	}
+	args, err := json.Marshal(hostclient.RunContainerGateArgs{RunID: r.ID, Sha: sha, Step: step, Reviewed: reviewed})
 	if err != nil {
 		return err
 	}
@@ -423,18 +434,23 @@ func (e *Engine) gateCommandUpdated(ctx context.Context, c fleet.Command, res ho
 			}
 			out = append(out, row{name: "runner", result: runner.GateError, required: true, log: why})
 		}
-		// What the commit changes since it left the base branch: what a land compares (landAttested).
-		var change *string
-		if g != nil && g.Head == a.Sha && changeIDRe.MatchString(g.Change) {
-			change = &g.Change
+		// The reviewed commits git proved this one an ordinary rebase of, of those the gate was
+		// asked about: what a land compares (landAttested).
+		var rebaseOf []string
+		if g != nil && g.Head == a.Sha {
+			for _, sha := range g.RebaseOf {
+				if commitRe.MatchString(sha) && sha != a.Sha && slices.Contains(a.Reviewed, sha) {
+					rebaseOf = append(rebaseOf, sha)
+				}
+			}
 		}
 		var added int64
 		var summary []string
 		for _, o := range out {
 			tag, err := tx.Exec(ctx, `INSERT INTO gate_attestations (account_id, run_id, step, sha, kind, check_name, result, required, command,
-				source, exit_code, duration_ms, log_tail, command_id, change_id)
+				source, exit_code, duration_ms, log_tail, command_id, rebase_of)
 				VALUES ($1, $2, $3, $4, 'check', $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) ON CONFLICT DO NOTHING`,
-				r.Account, r.ID, a.Step, a.Sha, o.name, o.result, o.required, o.command, o.source, o.exit, o.ms, o.log, c.ID, change)
+				r.Account, r.ID, a.Step, a.Sha, o.name, o.result, o.required, o.command, o.source, o.exit, o.ms, o.log, c.ID, rebaseOf)
 			if err != nil {
 				return err
 			}

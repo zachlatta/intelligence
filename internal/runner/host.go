@@ -726,7 +726,9 @@ var ErrNoCheckout = errors.New("this run has no repository to check")
 // Gate runs the checks the run's repository declares at sha (`intelligence runner gate`, in the
 // container, on a scratch checkout of sha) and returns their outcomes. It does not hold the run's
 // lock: checks may take most of an hour, and moves and checkpoints go on meanwhile.
-func (m *Manager) Gate(ctx context.Context, runID, sha string) (GateResult, error) {
+// reviewed is the run's commits its gates reviewed or its sign-offs decided on, which the result
+// says Head is an ordinary rebase of (GateResult.RebaseOf).
+func (m *Manager) Gate(ctx context.Context, runID, sha string, reviewed []string) (GateResult, error) {
 	r := m.get(runID)
 	if r == nil {
 		return GateResult{}, ErrNoRun
@@ -740,8 +742,17 @@ func (m *Manager) Gate(ctx context.Context, runID, sha string) (GateResult, erro
 	name := "gate-" + sha[:12]
 	out := filepath.Join(r.dir, "io", name)
 	defer func() { _ = os.RemoveAll(out) }()
-	res, err := m.cfg.Engine.Exec(ctx, r.st.Container, m.cfg.User, WorkDir,
-		[]string{"intelligence", "runner", "gate", "--sha", sha, "--out", filepath.Join(IODir, name)})
+	argv := []string{"intelligence", "runner", "gate", "--sha", sha, "--out", filepath.Join(IODir, name)}
+	var ok []string
+	for _, c := range reviewed {
+		if shaRE.MatchString(c) && len(ok) < maxGateReviewed {
+			ok = append(ok, c)
+		}
+	}
+	if len(ok) > 0 {
+		argv = append([]string{"env", GateReviewedEnv + "=" + strings.Join(ok, ",")}, argv...)
+	}
+	res, err := m.cfg.Engine.Exec(ctx, r.st.Container, m.cfg.User, WorkDir, argv)
 	if err != nil {
 		return GateResult{}, err
 	}
