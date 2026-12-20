@@ -182,6 +182,13 @@ func TestCreateSeedsTemplateFilesAndADefaultThread(t *testing.T) {
 	if err != nil || b2.Status != StatusPaused || strings.Join(b2.PDWCapabilities, ",") != "pdw_read" || !strings.Contains(string(b2.QuietHours), "America/New_York") {
 		t.Fatalf("update = %+v (%v)", b2, err)
 	}
+	// Only capabilities the secret broker knows: an unknown one would reach nothing, silently.
+	for _, bad := range [][]string{{"pdw_write"}, {"pdw_read", "everything"}, {"read"}} {
+		wantStatus(t, func() error {
+			_, err := f.s.Update(f.ctx, f.ann, owner, "chief", Patch{PDWCapabilities: &bad})
+			return err
+		}(), 400)
+	}
 	badQuiet := QuietHours{Start: "25:00", End: "07:00"}
 	wantStatus(t, func() error {
 		_, err := f.s.Update(f.ctx, f.ann, owner, "chief", Patch{QuietHours: &badQuiet})
@@ -560,7 +567,7 @@ func TestAgentTokensAreCheckedAndAudited(t *testing.T) {
 	prim.Primary = true
 	wantStatus(t, func() error { _, err := f.s.Create(f.ctx, f.ann, creator, prim); return err }(), 403)
 	wide := spec("wide")
-	wide.PDWCapabilities = []string{"pdw_read", "pdw_write"}
+	wide.PDWCapabilities = []string{"pdw_read", "skills_write"}
 	wantStatus(t, func() error { _, err := f.s.Create(f.ctx, f.ann, creator, wide); return err }(), 403)
 	// Its files are external_untrusted.
 	fl, err := f.s.PutFile(f.ctx, f.ann, creator, "helper", "USER.md", "From another agent.", "")
@@ -630,7 +637,7 @@ func TestTokensNeedScopeAllAndLeaveProtectedBotsAlone(t *testing.T) {
 		t.Fatal(err)
 	}
 	wide := spec("writer")
-	wide.PDWCapabilities = []string{"pdw_read", "skills_read", "pdw_write"}
+	wide.PDWCapabilities = []string{"pdw_read", "skills_read", "skills_write"}
 	if _, err := f.s.Create(f.ctx, f.ann, owner, wide); err != nil {
 		t.Fatal(err)
 	}

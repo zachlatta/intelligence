@@ -28,6 +28,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/zachlatta/intelligence/internal/fleet"
+	"github.com/zachlatta/intelligence/internal/secretbroker"
 	"github.com/zachlatta/intelligence/internal/webpush"
 )
 
@@ -390,6 +391,10 @@ func checkCapabilities(caps []string) ([]string, error) {
 		c = strings.TrimSpace(c)
 		if !capabilityRe.MatchString(c) {
 			return nil, bad("PDW capability %q: lower-case letters, digits and _", c)
+		}
+		// Only the secret broker's capabilities: an unknown one would reach nothing, silently.
+		if !slices.Contains(secretbroker.PDWCapabilities, c) {
+			return nil, bad("PDW capability %q: one of %s", c, strings.Join(secretbroker.PDWCapabilities, ", "))
 		}
 		if !slices.Contains(out, c) {
 			out = append(out, c)

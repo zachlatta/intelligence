@@ -276,7 +276,7 @@ func TestBotTokensCannotChangeProtectedBots(t *testing.T) {
 	acct := h.(*testServer).acct.ID
 	for _, body := range []string{
 		`{"slug":"chief","name":"Chief","primary":true,"provider":"claude","model":"m","bgProvider":"claude","bgModel":"m"}`,
-		`{"slug":"writer","name":"Writer","pdwCapabilities":["pdw_read","skills_read","pdw_write"],"provider":"claude","model":"m","bgProvider":"claude","bgModel":"m"}`,
+		`{"slug":"writer","name":"Writer","pdwCapabilities":["pdw_read","skills_read","skills_write"],"provider":"claude","model":"m","bgProvider":"claude","bgModel":"m"}`,
 		`{"slug":"plain","name":"Plain","provider":"claude","model":"m","bgProvider":"claude","bgModel":"m"}`,
 	} {
 		if rec := call(t, h, http.MethodPost, "/api/bots", body, sameOriginFetch); rec.Code != http.StatusCreated {

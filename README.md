@@ -838,8 +838,21 @@ PDW's master secret and seals it in the broker: `intelligence secret-broker put-
   `intelligence__suggest_model`, `intelligence__workflow_input`, the `show_` cards), every other
   `<connection>__<tool>` and any tool not yet listed are refused (403, a `deny` event). Each name
   is exact; no prefix matches. The list lives in the broker alone: the gateway asks the broker on
-  every `/pdw/` request and keeps no list of its own, so a change to it needs only the broker. It answers `{token, client_name, base_url, access, derived_credential_id, token_id,
+  every `/pdw/` request and keeps no list of its own, so a change to it needs only the broker. It answers `{token, client_name, base_url, access, capabilities, derived_credential_id, token_id,
   expires_at}`: the gateway sends `Authorization: Bearer <client_name>:<token>` to `base_url`.
+- **PDW capabilities** (`secretbroker.PDWAllowsCapabilities`) are composable profiles for a
+  principal that must reach more than read but less than write: a bot (`bots.pdw_capabilities`,
+  Bots, below). Each names its tools exactly (no prefix, and a tool PDW adds later is refused
+  until listed): `pdw_read` (PDW's own read tools and `intelligence__query`), `skills_read`
+  (`skills__skill_list`, `skill_search`, `skill_read`, `skill_file`, `knowledge_search`,
+  `skill_history`, `skill_stats`), `pdw_propose_mutation` (`propose_mutation`,
+  `withdraw_mutation`, still under PDW's review gate and its auto-approval policies), `pdw_notify`
+  (`notify`), `pdw_feed_push` (`feed_push`, `feed_update`), `zrl_bot_email` (the agents' mailbox:
+  its reads, `check_style`, `reply_to_message` and `create_reply_draft`; no new mail, forward,
+  filter, label or delete) and `skills_write` (`skills__skill_write`, `skill_edit`,
+  `skill_delete`, `skill_reindex`), which is in no default and reaches nothing unless granted on
+  its own. `GET /api/tools` takes any known capability; an unknown one reaches nothing; anything
+  no capability lists is 403 with a `deny` event. `read` and `write` keep what they always reached.
 - **Minting.** Lazily, on the run's first call: scope `agent`, TTL the run credential's remaining
   life or 8 hours if sooner, idle 30 minutes, named `intelligence-run-<run>-<generation>`, labelled
   `run_id`, `workflow_id` and `host`, asserting `parent_principal: workflow:<id>` (when Zach has not
@@ -4697,7 +4710,8 @@ and role, at most one `is_primary` bot per account (its chief of staff), explici
 (`provider`, `model`, `thinking`) and background (`bg_provider`, `bg_model`, `bg_thinking`) models,
 a `runtime` (`paseo` now, `container` for V2), an optional `host`, `repo` (a checkout's absolute
 path) and `repo_url`, `pdw_capabilities` (default `["pdw_read","skills_read"]`, so shared PDW data
-and skills stay read-only), a `notify_policy` (`all`, `important` (default: normal and urgent),
+and skills stay read-only; each one of the secret broker's PDW capabilities, Secret broker (V2),
+else 400), a `notify_policy` (`all`, `important` (default: normal and urgent),
 `urgent_only` or `none`) and `quiet_hours` (`{"start":"22:00","end":"07:00","tz":"<zone>"}`, which
 hold back all but urgent notices). Deleting a bot archives it: its unfinished turns are canceled,
 its routines end, and its files and history stay readable.
