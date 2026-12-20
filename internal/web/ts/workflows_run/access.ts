@@ -115,6 +115,8 @@ export interface AccessState {
   understood: boolean;
   review: GrantReview | null;
   revoking: string;
+  /** Each collapsible section's open state as the owner left it, by id: a redraw keeps it. */
+  open: Record<string, boolean>;
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -142,6 +144,7 @@ export function newAccessState(run: string, title: string): AccessState {
     understood: false,
     review: null,
     revoking: "",
+    open: {},
   };
 }
 
@@ -515,6 +518,14 @@ export function mountAccess(section: HTMLElement, now: () => Date = () => new Da
     const focusID = active instanceof HTMLElement && body.contains(active) ? active.id : "";
     const caret = active instanceof HTMLInputElement && active.type === "text" ? active.selectionStart : null;
     body.innerHTML = accessHTML(s, now());
+    // Keep each section as the owner left it (open or closed): the markup's default applies only
+    // to one they have not touched. A toggle event is queued, so the one a restore causes records
+    // the same value.
+    body.querySelectorAll<HTMLDetailsElement>("details[id]").forEach((d) => {
+      const was = s.open[d.id];
+      if (was !== undefined) d.open = was;
+      d.addEventListener("toggle", () => (s.open[d.id] = d.open));
+    });
     wire();
     if (focusID) {
       const el = document.getElementById(focusID);

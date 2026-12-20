@@ -499,3 +499,61 @@ describe("run Access panel stale target", () => {
     }
   });
 });
+
+describe("run Access panel redraws", () => {
+  test("a section the owner opened (grant form, history, help) stays open after reload, and one they closed stays closed", async () => {
+    const dom = installDom({ html });
+    try {
+      fakeServer(
+        () => data({ grants: [grant({ state: "expired" })] }),
+        () => ({ status: 404 }),
+      );
+      const section = dom.document.getElementById("run-access") as unknown as HTMLElement;
+      const panel = mountAccess(section, () => now);
+      await tick(10);
+      const body = section.querySelector("#run-access-body") as HTMLElement;
+      const details = (id: string): HTMLDetailsElement => body.querySelector(`#${id}`) as unknown as HTMLDetailsElement;
+      for (const id of ["run-access-grant-form", "run-access-history", "run-access-help"]) {
+        expect(details(id).open).toBe(false);
+        details(id).open = true;
+      }
+      await tick(5); // toggle events are queued
+      await panel?.reload();
+      await panel?.reload();
+      for (const id of ["run-access-grant-form", "run-access-history", "run-access-help"]) {
+        expect(details(id).open).toBe(true);
+      }
+      // The target dropdown is still there to choose from.
+      expect(body.querySelector("#run-access-target")).not.toBeNull();
+      details("run-access-help").open = false;
+      await tick(5);
+      await panel?.reload();
+      expect(details("run-access-help").open).toBe(false);
+      expect(details("run-access-grant-form").open).toBe(true);
+    } finally {
+      await dom.cleanup();
+    }
+  });
+});
+
+test("a section the owner never touched follows the markup's default: History opens once the run ends", async () => {
+  const dom = installDom({ html });
+  try {
+    let status = "running";
+    fakeServer(
+      () => data({ runStatus: status, grants: [grant({ state: "expired" })] }),
+      () => ({ status: 404 }),
+    );
+    const section = dom.document.getElementById("run-access") as unknown as HTMLElement;
+    const panel = mountAccess(section, () => now);
+    await tick(10);
+    const body = section.querySelector("#run-access-body") as HTMLElement;
+    expect((body.querySelector("#run-access-history") as unknown as HTMLDetailsElement).open).toBe(false);
+    status = "succeeded";
+    await panel?.reload();
+    await tick(5);
+    expect((body.querySelector("#run-access-history") as unknown as HTMLDetailsElement).open).toBe(true);
+  } finally {
+    await dom.cleanup();
+  }
+});

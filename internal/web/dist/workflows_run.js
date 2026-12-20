@@ -105,7 +105,8 @@
       reason: "",
       understood: false,
       review: null,
-      revoking: ""
+      revoking: "",
+      open: {}
     };
   }
   var when = (iso) => iso ? new Date(iso).toLocaleString() : "";
@@ -388,6 +389,12 @@
       const focusID = active instanceof HTMLElement && body.contains(active) ? active.id : "";
       const caret = active instanceof HTMLInputElement && active.type === "text" ? active.selectionStart : null;
       body.innerHTML = accessHTML(s, now());
+      body.querySelectorAll("details[id]").forEach((d) => {
+        const was = s.open[d.id];
+        if (was !== undefined)
+          d.open = was;
+        d.addEventListener("toggle", () => s.open[d.id] = d.open);
+      });
       wire();
       if (focusID) {
         const el = document.getElementById(focusID);
