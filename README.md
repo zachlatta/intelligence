@@ -648,7 +648,8 @@ The owner reviews every live grant it would sit under (`exceptions`) and may mov
 read-only workflow grants of V2 workflows to it in the same decision: a moved grant is
 `superseded_at` (by, and `superseded_for` the standing grant) and decides only for runs created
 before; a read-only one still caps the workflow's later runs at read, whatever grant then decides
-for them, past its own expiry too, until it is revoked or restored. A write grant, a repository's, a V1 workflow's, and any grant while a live repository
+for them, past its own expiry too, until it is revoked or restored. A write grant, a
+repository's, a V1 workflow's, and any grant while a live repository
 grant allows writes (access `write` or unset) cannot be moved. Routes (signed-in browser session,
 same-origin JSON; a host or API key gets 401):
 
