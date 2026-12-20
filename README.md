@@ -1765,12 +1765,12 @@ untrusted drafts until the owner approves the exact change in a signed-in browse
 
 The MCP endpoint also serves an MCP Apps
 review card (extension `io.modelcontextprotocol/ui`, app protocol `2026-01-26`), so a host that
-renders MCP Apps, such as T3 Code, shows a proposal, a run's waiting ask, a workflow schedule or an agent token request
-inline in the chat:
+renders MCP Apps, such as T3 Code, shows a proposal, a run's waiting ask, a workflow schedule, an agent token request
+or a run's sign-off inline in the chat:
 
 - `initialize` advertises the `resources` capability and the extension (`mimeTypes:
   ["text/html;profile=mcp-app"]`). `tools/list` gives `propose_mutation`, `workflow_prefill`,
-  `show_proposal`, `show_schedule` and `show_agent_token` `_meta.ui.resourceUri: "ui://intelligence/review"` (visible
+  `show_proposal`, `show_schedule`, `show_agent_token` and `show_signoff` `_meta.ui.resourceUri: "ui://intelligence/review"` (visible
   to the model and the app). `query` has `_meta.ui.visibility: ["model", "app"]` and no
   `resourceUri`: it shows no card, but the card reads its details and live status through it, so a
   host or proxy that only lets an app call tools marked for it still serves those reads.
@@ -1866,6 +1866,39 @@ inline in the chat:
   approval is recorded as the account's browser approval (`approved_by` is its username), and a
   staged schedule stays paused for its host to resume, as on the schedules page. `show_schedule`
   writes nothing. The owner-input guide lists schedules waiting for approval and sends agents to it.
+- **Signing off a run.** A run waiting on a sign-off step's ask (an ordinary V1 sign-off, as the
+  Factory Task's, or a `requireHumanSignoff` one) or parked for its V2 sign-off (`parked_signoff`)
+  is shown with `show_signoff` (`id`, a run UUID or unique prefix in the token's account). It returns
+  `id`, `status`, `kind` (`ordinary`, `required` or `parked`), `step`, `stepTitle`,
+  `needsDecision`, `askEventId` (the ask, a `workflow_run_events` id), `secretsPending` (names of
+  secrets the run also asks for, never values), `signoffURL` (`/workflow-runs/{id}`, the fallback)
+  and, while the run waits on that ask with no secrets and `PUBLIC_URL` is configured, a presigned
+  `embedURL` (`<PUBLIC_URL>/embed/signoffs/{id}?ask=<askEventId>&token=...`). A run on another step
+  is an error that points to `workflow_prefill`. It writes nothing. The link is signed with the
+  scope `signoff:<askEventId>`: one account, one run, one ask, 24 hours, dies with a password
+  change. Reopened in an old chat after the run asked again, it shows only that ask, in its own
+  words, says it no longer waits on it, and shows nothing later (not the new question, its secrets or
+  a later review); the panel reads the run, the ask and its secrets in one repeatable-read snapshot.
+  The panel shows the run, the step, the ask and, for a V2 run, the sign-off policy's reasons and
+  the changed files, and offers **Approve sign-off** (optional note) and, apart from it, **Reply
+  without approving**. Both decide only by native form post, `POST
+  /embed/form/signoffs/{id}/approve|reply` (fields `token`, `version`, `password`, `text`, `theme`),
+  with the origin, content-type and `Authorization` rules of a proposal's form, and there is no JSON
+  route, so no script ever handles the password. The server checks the account password, that the
+  link's ask is the one `version` names, and, under the run's lock, that the run still waits on that
+  very ask (a re-ask, even in the same words, is a new one and refused as changed), on a sign-off
+  step, with no secrets pending (a reply would dismiss them, so those stay on the run page); then it
+  answers as the run page does (`signoff_approved` for an approval; a reply never approves, and on a
+  required or V2 sign-off the orchestrator is told so). The decision and its audit row in
+  `signoff_inline_attempts` commit in one transaction; every refused try is a row too (`bad_password`,
+  `locked` or `refused` with why; never the password or the reply). Wrong passwords count with the
+  agent token panel's (`workflow.InlinePasswordFailures`): five in 15 minutes and every inline panel
+  of the account refuses decisions for a while. The owner-input runs query lists runs `waiting` or
+  `parked_signoff`, with `needs` (`signoff` or `reply`), and sends agents to `show_signoff`. The card
+  reads the run through `query` and stops framing the panel once the run no longer waits on its ask.
+- **Tool prefixes.** The card reads through the `query` tool as its host knows it: when the host's
+  `hostContext.toolInfo.tool.name` is one of the card's tools behind a prefix (PDW lists them as
+  `intelligence__<tool>`), it calls `<prefix>query`; otherwise `query`.
 
 Threat model. When `PUBLIC_URL` is configured, `propose_mutation`, proposal-targeted
 `workflow_prefill`, `show_proposal` (pending proposals only) and `show_schedule` (schedules waiting
@@ -1876,9 +1909,12 @@ without a browser login (agents are instructed to leave approval and rejection t
 than calling `embedURL` themselves); a schedule's `embedURL` likewise lets its holder approve that
 schedule, and nothing else. `show_agent_token`'s `embedURL` is the exception: it only shows the
 request, and deciding it also takes the account password, so holding it grants nothing (an agent
-must never approve a token for itself). Each presigned embed token is strictly scoped to one account
-and one proposal or schedule UUID (never a general session, never accepted on `/api/*` or `/api/sql`, never
-valid for another proposal, and never able to undo, sign off or answer asks), expires after 24
+must never approve a token for itself). `show_signoff`'s `embedURL` likewise only shows the ask:
+approving a sign-off or replying to it also takes the account password, so the agent that asked
+can never sign off its own work. Each presigned embed token is strictly scoped to one account
+and one proposal, schedule, agent token request or run (a run's for one ask) (never a general session, never
+accepted on `/api/*` or `/api/sql`, never valid for another, and never able to undo, sign off or answer
+asks on its own: a sign-off's link does so only with the account password typed beside it), expires after 24
 hours, and is invalidated on password change; `resources/read` returns no secrets or tokens, and
 `/embed/*` refuses any `Authorization` header. When `PUBLIC_URL` is not configured, no `embedURL`
 is minted and approval requires opening `approvalURL` in a signed-in browser. The inner approval
@@ -1888,8 +1924,9 @@ shows is set as text, never parsed as HTML; it interpolates only checked UUIDs i
 no network access of its own. Tests:
 `TestMCPApps*`, `TestMCPEmbed*`, `TestMCPReviewApp*`, `TestMCPShowSchedule*`, `TestScheduleEmbed*`,
 `TestMCPShowAgentToken*`, `TestAgentTokenInline*`, `TestAgentTokenKnownColumnsMatchTheSchema`,
+`TestMCPShowSignoff*`, `TestMCPSignoff*`, `TestMCPOwnerInputListsParkedSignoffs`,
 `ts/mcp_app.test.ts`, `ts/mcp_embed.test.ts`,
-`TestMCPAppBrowser`, `TestMCPEmbedApprovalBrowser` and `TestMCPAgentTokenBrowser` (set `MCP_APP_BROWSER_OUT`) in headless
+`TestMCPAppBrowser`, `TestMCPEmbedApprovalBrowser`, `TestMCPAgentTokenBrowser` and `TestMCPSignoffBrowser` (390 and 760 px; set `MCP_APP_BROWSER_OUT`) in headless
 Chromium.
 
 ### Accounts and host keys
@@ -2454,8 +2491,9 @@ or `back`):
 - **Approved.** A `signoff_auto` event records the reasons and the run moves on to its next step
   by itself, as by `next`.
 - **Needs Zach.** A `signoff_required` event records the reasons; the run stays on the step, and
-  only his Approve sign-off in a signed-in browser (or an agent approval token he granted the
-  approve action, Agent approval tokens, below) moves it past (as `requireHumanSignoff` does:
+  only his Approve sign-off in a signed-in browser, in an MCP Apps chat's sign-off card with his
+  password (`show_signoff`, Inline review cards in MCP Apps hosts), or by an agent approval token he
+  granted the approve action (Agent approval tokens, below) moves it past (as `requireHumanSignoff` does:
   `skip`, API-key and email answers are refused). The orchestrator's `ask` there parks the run in
   `parked_signoff`: like `waiting` it holds no host room (the scheduler and `host_capacity` leave
   it out), so other runs are placed; only its own `on_success` dependents wait on it. The run page

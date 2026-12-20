@@ -505,7 +505,11 @@ func TestMCPAppsToolsListAttachesTheReviewApp(t *testing.T) {
 	var out struct {
 		Result struct {
 			Tools []struct {
-				Name string `json:"name"`
+				Name        string `json:"name"`
+				Annotations struct {
+					ReadOnly    bool `json:"readOnlyHint"`
+					Destructive bool `json:"destructiveHint"`
+				} `json:"annotations"`
 				Meta *struct {
 					UI struct {
 						ResourceURI string   `json:"resourceUri"`
@@ -518,8 +522,13 @@ func TestMCPAppsToolsListAttachesTheReviewApp(t *testing.T) {
 	mcpJSON(t, h, token, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`, &out)
 	withUI := map[string]string{}
 	for _, tool := range out.Result.Tools {
+		// A show_ tool only shows (show_signoff shows a sign-off for the human to decide), and says so.
+		shows := strings.HasPrefix(tool.Name, "show_") && tool.Annotations.ReadOnly && !tool.Annotations.Destructive
+		if strings.HasPrefix(tool.Name, "show_") && !shows {
+			t.Errorf("tool %q is not marked read-only", tool.Name)
+		}
 		for _, banned := range []string{"approve", "reject", "answer", "reply", "signoff", "undo"} {
-			if strings.Contains(tool.Name, banned) {
+			if strings.Contains(tool.Name, banned) && !shows {
 				t.Errorf("tool %q looks like a human-only action", tool.Name)
 			}
 		}
@@ -533,7 +542,7 @@ func TestMCPAppsToolsListAttachesTheReviewApp(t *testing.T) {
 	// query has no card of its own (no resourceUri) but is visible to the app as well as the model:
 	// the card reads its details and live status through it, and a host or proxy that only lets an
 	// app call tools marked for it would otherwise refuse those reads.
-	want := map[string]string{"propose_mutation": mcpReviewAppURI, "workflow_prefill": mcpReviewAppURI, "show_proposal": mcpReviewAppURI, "show_schedule": mcpReviewAppURI, "show_agent_token": mcpReviewAppURI, "query": ""}
+	want := map[string]string{"propose_mutation": mcpReviewAppURI, "workflow_prefill": mcpReviewAppURI, "show_proposal": mcpReviewAppURI, "show_schedule": mcpReviewAppURI, "show_agent_token": mcpReviewAppURI, "show_signoff": mcpReviewAppURI, "query": ""}
 	if len(withUI) != len(want) {
 		t.Fatalf("tools with a UI = %v, want %v", withUI, want)
 	}
@@ -845,7 +854,11 @@ func TestMCPReviewAppQueriesMatchTheSchema(t *testing.T) {
 	ids := map[string][]string{
 		"proposal-details": {proposal.ID}, "proposal-status": {proposal.ID}, "proposal-prefill": {proposal.ID},
 		"run": {run}, "prefill": {proposalPrefill.ID, askPrefill.ID}, "schedule": {schedule},
-		"agent-token": {asked.ID, granted.ID},
+		"agent-token": {asked.ID, granted.ID}, "signoff": {run},
+	}
+	var askID string
+	if err := h.(*testServer).d.Owner.QueryRow(t.Context(), `SELECT max(id)::text FROM workflow_run_events WHERE run_id = $1 AND kind = 'ask'`, run).Scan(&askID); err != nil {
+		t.Fatal(err)
 	}
 	found := map[string]bool{}
 	for _, m := range mcpAppSQLRe.FindAllStringSubmatch(mcpReviewAppHTML, -1) {
@@ -855,7 +868,7 @@ func TestMCPReviewAppQueriesMatchTheSchema(t *testing.T) {
 			t.Errorf("no fixture for the app's %s query", name)
 		}
 		for _, id := range ids[name] {
-			got := mcpOK(t, h, token, "query", map[string]any{"query": strings.Replace(m[1], "$ID", id, 1), "limit": 5})
+			got := mcpOK(t, h, token, "query", map[string]any{"query": strings.Replace(strings.Replace(m[1], "$ID", id, 1), "$ASK", askID, 1), "limit": 5})
 			if !strings.Contains(got, `"rowCount":1`) {
 				t.Errorf("%s for %s: %s", name, id, got)
 			}

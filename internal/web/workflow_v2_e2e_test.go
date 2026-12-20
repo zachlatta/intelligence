@@ -49,8 +49,9 @@ func newV2Rig(t *testing.T) *v2Rig {
 }
 
 // newV2RigWith is newV2Rig with host-a's runner configured by setup, given the rig's repository
-// (its bare origin's directory) before the runner starts.
-func newV2RigWith(t *testing.T, setup func(c *runner.HostConfig, bare string)) *v2Rig {
+// (its bare origin's directory) before the runner starts, and the server's configuration changed
+// by opts.
+func newV2RigWith(t *testing.T, setup func(c *runner.HostConfig, bare string), opts ...func(*Config)) *v2Rig {
 	t.Helper()
 	s3 := newFakeS3(t)
 	gc := &fakeGitCreds{}
@@ -59,6 +60,9 @@ func newV2RigWith(t *testing.T, setup func(c *runner.HostConfig, bare string)) *
 		c.RunCheckpoints = s3.store()
 		c.GitCredentials = gc
 		c.WorkflowContainerRuntime = true
+		for _, opt := range opts {
+			opt(c)
+		}
 	})
 	publishTestImage(t, d, testImageDigest)
 	key := keyOf(t, h, "host-a")

@@ -16,6 +16,15 @@
 // the owner decides: each decision there takes the account password, typed into that frame, which
 // this card never sees. The card refuses to frame a request holding anything it does not know
 // (AGENT_TOKEN_FIELDS, AGENT_TOKEN_SCOPES, AGENT_TOKEN_ACTIONS): fail closed.
+// For a show_signoff result (a run waiting on the owner's sign-off: an ordinary or required V1
+// sign-off step's ask, or a V2 run parked for its sign-off) it shows the run, the step, the ask it
+// was shown for and why the sign-off needs the owner, and frames /embed/signoffs/{run}?ask=..., a
+// link signed for that one ask, where Approve sign-off and a separate Reply each take the account
+// password typed into that frame. Once the run no longer waits on that ask it says so and frames
+// nothing: a later ask needs show_signoff again.
+// It reads through the host's tools/call bridge with the read-only query tool, named as the host
+// knows it: a proxy that lists tools as <prefix>query (PDW's intelligence__query, for one) shows the
+// card its own tool's prefixed name in hostContext.toolInfo, and the card calls <prefix>query.
 // All text it shows is set with textContent, never parsed as HTML.
 
 const APP_PROTOCOL = "2026-01-26";
@@ -31,8 +40,9 @@ type Row = { [k: string]: Json };
 type Tone = "warn" | "ok" | "bad" | "info" | "muted";
 
 interface Target {
-  kind: "proposal" | "ask" | "schedule" | "agent_token";
+  kind: "proposal" | "ask" | "schedule" | "agent_token" | "signoff";
   id: string; // proposal, run, workflow schedule or agent token request UUID
+  ask: number; // a sign-off's ask event id (workflow_run_events.id) the result was for; 0 otherwise
   prefillId: string; // the MCP prefill this result made, if any
   url: string; // the browser page where the human acts
   embedUrl: string; // presigned /embed/workflow-proposals/{id}?token=... (or workflow-schedules)
@@ -81,6 +91,18 @@ let embedState: "idle" | "loading" | "ready" | "unavailable" = "idle";
 let embedTimer: ReturnType<typeof setTimeout> | undefined;
 let currentTheme = "";
 let initialized = false; // the host answered ui/initialize; nothing but it is sent before
+// The tools this card's own tool might be (the tools whose results it renders), longest first, so
+// the prefix a host or proxy put before them is what is left.
+const CARD_TOOLS = ["propose_mutation", "workflow_prefill", "show_agent_token", "show_proposal", "show_schedule", "show_signoff"];
+let toolPrefix = ""; // what the host puts before this server's tool names ("" when nothing)
+
+// prefixOf is the prefix before one of CARD_TOOLS in name (a tool name as the host knows it), or "".
+function prefixOf(name: string): string {
+  for (const t of CARD_TOOLS) {
+    if (name.endsWith(t) && /^[A-Za-z0-9_.:\/-]*$/.test(name.slice(0, -t.length))) return name.slice(0, -t.length);
+  }
+  return "";
+}
 
 function safeOrigin(raw: string): string {
   try {
@@ -172,6 +194,9 @@ window.addEventListener("message", (ev: MessageEvent) => {
 
 function applyHostContext(ctx: Obj): void {
   const root = document.documentElement;
+  const info = isObj(ctx.toolInfo) ? ctx.toolInfo : {};
+  const tool = isObj(info.tool) ? info.tool : {};
+  if (typeof tool.name === "string") toolPrefix = prefixOf(tool.name);
   if (ctx.theme === "dark" || ctx.theme === "light") {
     currentTheme = ctx.theme;
     root.dataset.theme = ctx.theme;
@@ -204,21 +229,26 @@ function onToolResult(result: Obj): void {
     return;
   }
   const sc = isObj(result.structuredContent) ? result.structuredContent : {};
-  const url = safeURL(str(sc.approvalURL) || str(sc.reviewURL) || str(sc.scheduleURL) || str(sc.agentTokenURL));
-  if (str(sc.agentTokenURL) && UUID_RE.test(str(sc.id))) {
+  const url = safeURL(str(sc.approvalURL) || str(sc.reviewURL) || str(sc.scheduleURL) || str(sc.agentTokenURL) || str(sc.signoffURL));
+  if (str(sc.signoffURL) && UUID_RE.test(str(sc.id))) {
     const id = str(sc.id);
-    state.target = { kind: "agent_token", id, prefillId: "", url, embedUrl: safeEmbedURL(str(sc.embedURL), id, "agent-tokens") };
+    const ask = typeof sc.askEventId === "number" && Number.isSafeInteger(sc.askEventId) && sc.askEventId > 0 ? sc.askEventId : 0;
+    const embed = ask ? safeEmbedURL(str(sc.embedURL), id, "signoffs") : "";
+    state.target = { kind: "signoff", id, ask, prefillId: "", url, embedUrl: embed && new URL(embed).searchParams.get("ask") === String(ask) ? embed : "" };
+  } else if (str(sc.agentTokenURL) && UUID_RE.test(str(sc.id))) {
+    const id = str(sc.id);
+    state.target = { kind: "agent_token", id, ask: 0, prefillId: "", url, embedUrl: safeEmbedURL(str(sc.embedURL), id, "agent-tokens") };
   } else if (str(sc.scheduleURL) && UUID_RE.test(str(sc.id))) {
     const id = str(sc.id);
-    state.target = { kind: "schedule", id, prefillId: "", url, embedUrl: safeEmbedURL(str(sc.embedURL), id, "workflow-schedules") };
+    state.target = { kind: "schedule", id, ask: 0, prefillId: "", url, embedUrl: safeEmbedURL(str(sc.embedURL), id, "workflow-schedules") };
   } else if (str(sc.approvalURL) && UUID_RE.test(str(sc.id))) {
     const id = str(sc.id);
-    state.target = { kind: "proposal", id, prefillId: "", url, embedUrl: safeEmbedURL(str(sc.embedURL), id) };
+    state.target = { kind: "proposal", id, ask: 0, prefillId: "", url, embedUrl: safeEmbedURL(str(sc.embedURL), id) };
   } else if (sc.target === "proposal" && UUID_RE.test(str(sc.proposalId))) {
     const id = str(sc.proposalId);
-    state.target = { kind: "proposal", id, prefillId: uuidOr(sc.id), url, embedUrl: safeEmbedURL(str(sc.embedURL), id) };
+    state.target = { kind: "proposal", id, ask: 0, prefillId: uuidOr(sc.id), url, embedUrl: safeEmbedURL(str(sc.embedURL), id) };
   } else if (sc.target === "ask" && UUID_RE.test(str(sc.runId))) {
-    state.target = { kind: "ask", id: str(sc.runId), prefillId: uuidOr(sc.id), url, embedUrl: "" };
+    state.target = { kind: "ask", id: str(sc.runId), ask: 0, prefillId: uuidOr(sc.id), url, embedUrl: "" };
   } else {
     state.toolError = "This result has no proposal, run or schedule to show.";
   }
@@ -243,7 +273,7 @@ function safeURL(raw: string): string {
   }
 }
 
-function safeEmbedURL(raw: string, id: string, panel: "workflow-proposals" | "workflow-schedules" | "agent-tokens" = "workflow-proposals"): string {
+function safeEmbedURL(raw: string, id: string, panel: "workflow-proposals" | "workflow-schedules" | "agent-tokens" | "signoffs" = "workflow-proposals"): string {
   if (!raw || !EMBED_ORIGIN) return "";
   try {
     const u = new URL(raw);
@@ -260,7 +290,7 @@ function safeEmbedURL(raw: string, id: string, panel: "workflow-proposals" | "wo
 // query runs one read-only SELECT through the host's tools/call bridge, as the MCP token the
 // host already holds, and returns its rows as objects. Interpolated ids are checked UUIDs.
 async function query(sql: string): Promise<Row[]> {
-  const res = await request("tools/call", { name: "query", arguments: { query: sql, limit: 5 } });
+  const res = await request("tools/call", { name: toolPrefix + "query", arguments: { query: sql, limit: 5 } });
   if (!isObj(res)) throw new Error("no result");
   if (res.isError === true) {
     const content = Array.isArray(res.content) ? res.content : [];
@@ -304,6 +334,28 @@ const RUN_SQL = `SELECT /* mcp-app:run */ r.id, coalesce(nullif(r.task_summary, 
 FROM workflow_runs r
 LEFT JOIN workflows w ON w.id = r.workflow_id
 LEFT JOIN workflow_versions v ON v.workflow_id = r.workflow_id AND v.version = r.version
+WHERE r.id = '$ID' LIMIT 1`;
+
+// A run on its sign-off step, with the ask it waits on now (ask_event_id, on this visit to the
+// step) and, of the ask the card was shown for ($ASK), its words, the secrets it asks for and the
+// sign-off policy's review before it.
+const SIGNOFF_SQL = `SELECT /* mcp-app:signoff */ r.id, coalesce(nullif(r.task_summary, ''), r.title) AS title, r.host,
+       coalesce(nullif(r.repo, ''), r.requested_repo) AS repo, r.runtime, w.name AS workflow_name, r.step,
+       v.definition->'steps'->r.step->>'title' AS step_title, v.definition->'steps'->r.step->>'kind' AS step_kind,
+       coalesce((v.definition->'steps'->r.step->>'requireHumanSignoff')::boolean, false) AS require_human,
+       r.status, r.error,
+       (SELECT e.id FROM workflow_run_events e WHERE e.run_id = r.id AND e.kind = 'ask' AND e.step = r.step
+          AND e.id > (SELECT coalesce(max(x.id), 0) FROM workflow_run_events x WHERE x.run_id = r.id AND x.to_step = r.step)
+        ORDER BY e.id DESC LIMIT 1) AS ask_event_id,
+       a.text AS ask_text, a.at AS asked_at,
+       (SELECT count(*) FROM workflow_run_secrets s WHERE s.run_id = r.id AND s.ask_event_id = a.id AND s.status = 'pending') AS secrets_pending,
+       (SELECT jsonb_build_object('decision', sr.decision, 'reasons', sr.reasons, 'files', coalesce(jsonb_array_length(sr.files), 0))
+          FROM signoff_reviews sr WHERE sr.run_id = r.id AND sr.step = a.step AND sr.created_at <= a.at
+         ORDER BY sr.id DESC LIMIT 1) AS review
+FROM workflow_runs r
+LEFT JOIN workflows w ON w.id = r.workflow_id
+LEFT JOIN workflow_versions v ON v.workflow_id = r.workflow_id AND v.version = r.version
+LEFT JOIN workflow_run_events a ON a.id = $ASK AND a.run_id = r.id AND a.kind = 'ask'
 WHERE r.id = '$ID' LIMIT 1`;
 
 const PREFILL_SQL = `SELECT /* mcp-app:prefill */ id, target_kind, recommendation, note, summary, input, reply_text,
@@ -531,7 +583,22 @@ function targetSQL(t: Target, full: boolean): string {
     case "schedule": return sql(SCHEDULE_SQL, t.id);
     case "ask": return runSQL(t.id);
     case "agent_token": return sql(AGENT_TOKEN_SQL, t.id);
+    case "signoff": {
+      if (!Number.isSafeInteger(t.ask) || t.ask < 0) throw new Error("not an ask id");
+      return sql(SIGNOFF_SQL, t.id).replace("$ASK", String(t.ask));
+    }
   }
+}
+
+// signoffWaits: the run still waits on the very ask the card was shown for.
+function signoffWaits(t: Target, s: Row): boolean {
+  const st = str(s.status);
+  return t.ask > 0 && str(s.ask_event_id) === String(t.ask) && (st === "waiting" || st === "parked_signoff");
+}
+
+function signoffKind(d: Row): string {
+  if (str(d.runtime) === "container" || str(d.status) === "parked_signoff") return "parked";
+  return d.require_human === true || str(d.require_human) === "true" ? "required" : "ordinary";
 }
 
 // readRow is what the card keeps of a target's row; for an agent token request it also notes what
@@ -638,6 +705,7 @@ function settled(): boolean {
   if (!t || !s) return false;
   if (t.kind === "schedule") return !scheduleNeedsApproval(s);
   if (t.kind === "agent_token") return AGENT_TOKEN_ENDED.has(str(s.effective_status));
+  if (t.kind === "signoff") return !signoffWaits(t, s);
   if (t.kind === "proposal") {
     if (s.effective_status === "pending") return false;
     return !s.started_run_id || FINISHED_RUN.has(str(s.run_status));
@@ -717,7 +785,8 @@ function syncEmbed(slot: Element, t: Target | null): void {
   // An agent token request's panel is framed only once the card has read the request, found it
   // waiting on the owner, and knows everything in it.
   const framed = t?.kind === "proposal" || (t?.kind === "schedule" && !(state.status && !scheduleNeedsApproval(state.status))) ||
-    (t?.kind === "agent_token" && str(state.status?.effective_status) === "pending" && state.unfamiliar.length === 0);
+    (t?.kind === "agent_token" && str(state.status?.effective_status) === "pending" && state.unfamiliar.length === 0) ||
+    (t?.kind === "signoff" && !!state.status && signoffWaits(t, state.status) && str(state.status.secrets_pending) === "0");
   const wantURL = t && framed && EMBED_ORIGIN && safeOrigin(t.url) === EMBED_ORIGIN ? t.embedUrl : "";
   if (!wantURL) {
     if (embedFor) {
@@ -733,7 +802,7 @@ function syncEmbed(slot: Element, t: Target | null): void {
   if (currentTheme) u.searchParams.set("theme", currentTheme);
   const frame = document.createElement("iframe");
   frame.className = "embed-frame pending";
-  frame.title = t?.kind === "schedule" ? "Intelligence schedule approval" : t?.kind === "agent_token" ? "Intelligence agent token decision" : "Intelligence proposal approval";
+  frame.title = t?.kind === "schedule" ? "Intelligence schedule approval" : t?.kind === "agent_token" ? "Intelligence agent token decision" : t?.kind === "signoff" ? "Intelligence sign-off" : "Intelligence proposal approval";
   frame.src = u.toString();
   embedFrame = frame;
   slot.replaceChildren(frame);
@@ -766,8 +835,16 @@ function statusLabel(): [string, Tone] {
     return [st || "Unknown", "muted"];
   };
   if (t.kind === "ask") {
+    // A run parked for its sign-off still waits on the owner: it is not answered.
     const [label, tone] = run(str(s.status));
-    return str(s.status) === "waiting" ? [label, tone] : ["Answered · " + label, tone];
+    return str(s.status) === "waiting" || str(s.status) === "parked_signoff" ? [label, tone] : ["Answered · " + label, tone];
+  }
+  if (t.kind === "signoff") {
+    if (signoffWaits(t, s)) return [str(s.secrets_pending) !== "0" ? "Waiting on you · it also asks for secrets" : "Waiting on your sign-off", "warn"];
+    const st = str(s.status);
+    if ((st === "waiting" || st === "parked_signoff") && str(s.ask_event_id)) return ["It asked again · show it again", "info"];
+    if (FINISHED_RUN.has(st)) return ["Answered · " + run(st)[0], run(st)[1]];
+    return ["Answered · " + run(st)[0].toLowerCase(), "ok"];
   }
   if (t.kind === "agent_token") {
     switch (str(s.effective_status)) {
@@ -908,6 +985,13 @@ function footText(): string {
   if (state.target?.kind === "ask") {
     return checked + "Only you can answer, in Intelligence; this card cannot reply for you.";
   }
+  if (state.target?.kind === "signoff") {
+    const t = state.target;
+    if (state.status && !signoffWaits(t, state.status)) return checked + "This card was for one ask; it no longer waits on it. See where the run is in Intelligence.";
+    if (state.status && str(state.status.secrets_pending) !== "0") return checked + "It also asks for secrets: answer it on its page in Intelligence.";
+    if (embedState === "ready") return checked + "Only you can sign off or reply, with your Intelligence password in the panel below; this chat and the agent cannot.";
+    return checked + "Sign off in Intelligence; this card cannot sign off.";
+  }
   if (state.target?.kind === "agent_token") {
     if (state.unfamiliar.length) return checked + "Decide it in Intelligence: this card cannot show all it asks for.";
     if (state.status && str(state.status.effective_status) !== "pending") return checked + "Revoke it or see what the agent did with it in Intelligence.";
@@ -968,7 +1052,7 @@ function render(): void {
   }
 
   const op = str(d.operation) || str(args.operation);
-  const kind = t?.kind === "ask" ? "Question from a run" : t?.kind === "schedule" ? "Workflow schedule" : t?.kind === "agent_token" ? "Agent token request" : OPERATION[op] ?? (t ? "Proposal" : "Intelligence review");
+  const kind = t?.kind === "signoff" ? ({ ordinary: "Sign-off", required: "Required sign-off", parked: "Sign-off · parked run" }[signoffKind(d)] ?? "Sign-off") : t?.kind === "ask" ? "Question from a run" : t?.kind === "schedule" ? "Workflow schedule" : t?.kind === "agent_token" ? "Agent token request" : OPERATION[op] ?? (t ? "Proposal" : "Intelligence review");
   const head = el("header", "head");
   const [label, tone] = statusLabel();
   head.append(el("span", "kind", kind), pill(t ? label : "Waiting for the result", t ? tone : "muted"));
@@ -978,7 +1062,12 @@ function render(): void {
   if (title) card.append(el("h1", "title", title));
 
   const meta = el("div", "meta");
-  if (t?.kind === "ask") {
+  if (t?.kind === "signoff") {
+    field(meta, "Task", str(d.workflow_name) ? str(d.title) : "");
+    field(meta, "Step", str(d.step_title));
+    field(meta, "Host", str(d.host));
+    field(meta, "Repo", str(d.repo));
+  } else if (t?.kind === "ask") {
     field(meta, "Task", str(d.workflow_name) ? str(d.title) : "");
     field(meta, "Step", str(d.step_title));
     field(meta, "Host", str(d.host));
@@ -1007,12 +1096,32 @@ function render(): void {
     field(meta, "Host", str(d.host) || str(args.host) || str(d.workflow_host));
     field(meta, "Repo", str(d.repo) || str(args.repo));
   }
-  if (t) field(meta, t.kind === "ask" ? "Run" : t.kind === "schedule" ? "Schedule" : t.kind === "agent_token" ? "Request" : "Proposal", t.id.slice(0, 8));
+  if (t) field(meta, t.kind === "ask" || t.kind === "signoff" ? "Run" : t.kind === "schedule" ? "Schedule" : t.kind === "agent_token" ? "Request" : "Proposal", t.id.slice(0, 8));
   if (meta.childElementCount) card.append(meta);
 
   const s = state.status ?? {};
-  if (t?.kind === "ask") {
-    block(card, str(s.status) === "waiting" ? "The run asks" : "The run asked", str(s.note) || str(d.note), "prose");
+  if (t?.kind === "signoff") {
+    const waits = !!state.status && signoffWaits(t, state.status);
+    block(card, waits ? "The run asks" : "The run asked", str(s.ask_text) || str(d.ask_text), "prose");
+    let review: Json | undefined = s.review ?? d.review;
+    if (typeof review === "string") {
+      try {
+        review = JSON.parse(review) as Json;
+      } catch {
+        review = null;
+      }
+    }
+    if (isObj(review)) {
+      block(card, "Why it needs you", strings(review.reasons).join("\n"), "prose");
+      if (Number(review.files) > 0) field(card, "Changed", review.files + " file" + (Number(review.files) === 1 ? "" : "s") + " (listed in the panel and in Intelligence)");
+    }
+    if (signoffKind(d) !== "ordinary") field(card, "Approval", "Only Approve sign-off moves the run past this step; a reply never does");
+    if (waits && str(s.secrets_pending) !== "0") {
+      card.append(el("p", "error", "It also asks for secrets, so it is answered on its page in Intelligence: an answer here would dismiss them."));
+    }
+  } else if (t?.kind === "ask") {
+    const waits = str(s.status) === "waiting" || str(s.status) === "parked_signoff";
+    block(card, waits ? "The run asks" : "The run asked", str(s.note) || str(d.note), "prose");
   } else if (t?.kind === "agent_token") {
     block(card, "Why", str(d.reason), "prose");
     block(card, "What it may do", agentTokenActionsText(strings(d.requested_actions)), "prose");
@@ -1063,7 +1172,7 @@ function render(): void {
   if (state.readError) card.append(el("p", "error", state.readError));
 
   const actions = el("div", "actions");
-  const open = el("button", "primary", t?.kind === "ask" ? "Open in Intelligence to answer" : "Open in Intelligence");
+  const open = el("button", "primary", t?.kind === "ask" || t?.kind === "signoff" ? "Open in Intelligence to answer" : "Open in Intelligence");
   open.type = "button";
   open.dataset.action = "open";
   open.disabled = !t?.url;
@@ -1135,7 +1244,7 @@ function chatBox(t: Target): HTMLElement {
   const box = el("div", "chat");
   const input = el("textarea", "chat-input");
   input.rows = 1;
-  input.placeholder = t.kind === "ask" ? "Ask the agent to change the draft…" : t.kind === "schedule" ? "Ask the agent to change this schedule…" : t.kind === "agent_token" ? "Ask the agent about this request…" : "Ask the agent to revise this…";
+  input.placeholder = t.kind === "signoff" ? "Ask the agent about this change…" : t.kind === "ask" ? "Ask the agent to change the draft…" : t.kind === "schedule" ? "Ask the agent to change this schedule…" : t.kind === "agent_token" ? "Ask the agent about this request…" : "Ask the agent to revise this…";
   input.setAttribute("aria-label", "Message the agent");
   const send = el("button", "secondary", "Send to chat");
   send.type = "button";
@@ -1143,7 +1252,7 @@ function chatBox(t: Target): HTMLElement {
   send.addEventListener("click", () => {
     const text = input.value.trim();
     if (!text) return;
-    const about = t.kind === "ask" ? "Intelligence run " + t.id + " (its waiting ask)" : t.kind === "schedule" ? "Intelligence workflow schedule " + t.id : t.kind === "agent_token" ? "Intelligence agent token request " + t.id : "Intelligence proposal " + t.id;
+    const about = t.kind === "signoff" ? "Intelligence run " + t.id + " (its sign-off)" : t.kind === "ask" ? "Intelligence run " + t.id + " (its waiting ask)" : t.kind === "schedule" ? "Intelligence workflow schedule " + t.id : t.kind === "agent_token" ? "Intelligence agent token request " + t.id : "Intelligence proposal " + t.id;
     request("ui/message", { role: "user", content: [{ type: "text", text: text + "\n\n(About " + about + ".)" }] })
       .then(() => {
         note.textContent = "Sent to the chat.";

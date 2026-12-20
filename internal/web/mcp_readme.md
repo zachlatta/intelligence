@@ -111,7 +111,7 @@ To list the suggestions still waiting on the human, query `workflow_prefills WHE
 
 The server speaks the MCP Apps extension (`io.modelcontextprotocol/ui`, app protocol `2026-01-26`).
 `initialize` advertises `resources` and the extension; `tools/list` gives `propose_mutation`,
-`workflow_prefill`, `show_proposal`, `show_schedule` and `show_agent_token` `_meta.ui.resourceUri: "ui://intelligence/review"`
+`workflow_prefill`, `show_proposal`, `show_schedule`, `show_agent_token` and `show_signoff` `_meta.ui.resourceUri: "ui://intelligence/review"`
 and `query` `_meta.ui.visibility: ["model", "app"]` with no card (the card reads through it);
 `show_proposal` (`id` or unique prefix) shows an existing proposal again, writing nothing, with a
 fresh signed `embedURL` while it is pending; `show_schedule` (`id` or unique prefix) shows a
@@ -119,7 +119,11 @@ workflow schedule, writing nothing, with a fresh signed `embedURL` while it wait
 (the panel only approves, and only the version it shows); `show_agent_token` (`id` or unique
 prefix) shows an agent's request for an approval token, writing nothing, with a signed `embedURL`
 while it waits on the human (its panel shows the request; deciding there takes the account
-password, which only the human types); `resources/list` and
+password, which only the human types); `show_signoff` (`id`, a run UUID or unique prefix) shows a
+run on a sign-off step and the ask it waits on (ordinary or required sign-off, or `parked_signoff`),
+writing nothing, with a signed `embedURL` while it waits on that ask and no secrets (its panel
+shows the ask; Approve sign-off and a separate Reply there each take the account password, and name
+the exact ask shown); `resources/list` and
 `resources/read` serve that one app as a self-contained HTML document
 (`mimeType: "text/html;profile=mcp-app"`), with `_meta.ui.csp` naming no domains. An unknown URI
 returns error `-32002`. A host such as T3 Code renders it in a sandboxed iframe beside the tool's
@@ -146,9 +150,13 @@ only shows the request. Approving, narrowing or denying an agent approval token 
 the account password, typed by the human into Intelligence's own frame, so no tool result, MCP
 token, host key or agent token is enough to grant one, and an agent can never approve its own.
 Never ask the human for their password in the chat; send them to the card or to `agentTokenURL`
-(`/agent-tokens#token-<id>`). When
+(`/agent-tokens#token-<id>`). `show_signoff`'s `embedURL` likewise only shows the ask: approving a
+sign-off or replying to it there takes the account password, so an agent holding the result can
+never sign off its own work; a decision applies only to the very ask the panel showed (a re-ask, even
+in the same words, needs a fresh look), and a run waiting on secrets is answered on its page
+(`signoffURL`, `/workflow-runs/<id>`). When
 `PUBLIC_URL` is not configured, no `embedURL` is returned and approval requires opening
-`approvalURL` (or a schedule's `scheduleURL`) in a signed-in browser; undo, sign-off and answering asks always require a signed-in
+`approvalURL` (or a schedule's `scheduleURL`) in a signed-in browser; undo, sign-off and answering asks otherwise require a signed-in
 browser.
 
 ## Example queries

@@ -40,7 +40,7 @@ afterEach(async () => {
   env = undefined;
 });
 
-function start(answer: (sql: string) => unknown, embedOrigin = ""): Host {
+function start(answer: (sql: string) => unknown, embedOrigin = "", hostContext: Record<string, unknown> = {}): Host {
   const attr = embedOrigin ? ` data-embed-origin="${embedOrigin}"` : "";
   env = installDom({ html: `<head></head><body><main id="app"${attr}></main></body>` });
   const win = env.window as unknown as Window;
@@ -62,7 +62,7 @@ function start(answer: (sql: string) => unknown, embedOrigin = ""): Host {
           protocolVersion: "2026-01-26",
           hostInfo: { name: "fake-host", version: "1" },
           hostCapabilities: { openLinks: {}, serverTools: {} },
-          hostContext: { theme: "dark", styles: { variables: { "--background": "#101010", "--primary": "#5b8def", "bad name": "x" } } },
+          hostContext: { theme: "dark", styles: { variables: { "--background": "#101010", "--primary": "#5b8def", "bad name": "x" } }, ...hostContext },
         };
       } else if (msg.method === "tools/call") {
         const sql = String((msg.params?.arguments as Record<string, unknown>)?.query ?? "");
@@ -632,5 +632,109 @@ describe("mcp review app", () => {
       expect(text()).toContain("Waiting for your decision");
       expect(text()).toContain("Decide it in Intelligence; this card cannot decide anything.");
     }
+  });
+
+  describe("show_signoff", () => {
+    const ASK = 4242;
+    function signoffRow(over: Record<string, unknown> = {}): Record<string, unknown> {
+      return {
+        id: RUN, title: "Add the billing table", host: "build-box", repo: "github.com/example/app", runtime: "container",
+        workflow_name: "Factory Task", step: 5, step_title: "Zach's sign-off", step_kind: "signoff", require_human: false,
+        status: "parked_signoff", error: "", ask_event_id: ASK, ask_text: "Please sign off the <b>new</b> table.",
+        asked_at: "2026-12-20T10:00:00Z", secrets_pending: 0,
+        review: JSON.stringify({ decision: "human", reasons: ["migration: internal/db/migrations/x.sql"], files: 3 }), ...over,
+      };
+    }
+    function signoffResult(embedURL: string, over: Record<string, unknown> = {}): Msg {
+      return { jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { isError: false, structuredContent: {
+        id: RUN, status: "parked_signoff", kind: "parked", stepTitle: "Zach's sign-off", needsDecision: true, askEventId: ASK,
+        secretsPending: [], signoffURL: `${ORIGIN}/workflow-runs/${RUN}`, embedURL, ...over,
+      } } };
+    }
+    const embedURL = `${ORIGIN}/embed/signoffs/${RUN}?ask=${ASK}&token=v1.1.1000.2000.sig`;
+
+    test("frames the panel for its one ask, reads through a prefixed query tool, and lets go when the run asks again", async () => {
+      let row = signoffRow();
+      const h = start((sql) => {
+        expect(sql).toContain("mcp-app:signoff");
+        expect(sql).toContain(`'${RUN}'`);
+        expect(sql).toContain(`a.id = ${ASK} `);
+        return sqlResult(row);
+      }, ORIGIN, { toolInfo: { id: 7, tool: { name: "intelligence__show_signoff" } } });
+      await settle();
+      h.deliver(signoffResult(embedURL));
+      await settle();
+      for (const want of ["Sign-off · parked run", "Waiting on your sign-off", "Add the billing table", "Zach's sign-off",
+        "Please sign off the <b>new</b> table.", "migration: internal/db/migrations/x.sql", "3 files", "Only Approve sign-off moves the run past this step"]) {
+        expect(text()).toContain(want);
+      }
+      expect(document.querySelector("#app b")).toBeNull();
+      const frame = document.querySelector("iframe.embed-frame") as HTMLIFrameElement | null;
+      expect(frame?.src).toBe(`${embedURL}&theme=dark`);
+      expect(frame?.title).toBe("Intelligence sign-off");
+      env!.window.dispatchEvent(new MessageEvent("message", {
+        origin: ORIGIN, source: frame!.contentWindow as unknown as Window, data: { type: "intelligence:embed-ready" },
+      }) as never);
+      expect(text()).toContain("Only you can sign off or reply, with your Intelligence password");
+      // Every read goes through the query tool as the host knows it; nothing else is called.
+      const calls = h.sent.filter((m) => m.method === "tools/call").map((m) => m.params?.name);
+      expect(calls.length).toBeGreaterThan(0);
+      expect(new Set(calls)).toEqual(new Set(["intelligence__query"]));
+
+      // The run asked again (in the same words): this card's ask is over; it frames nothing.
+      row = signoffRow({ ask_event_id: ASK + 7 });
+      click("refresh");
+      await settle();
+      expect(text()).toContain("It asked again · show it again");
+      expect(text()).toContain("Please sign off the <b>new</b> table.");
+      expect(document.querySelector("iframe.embed-frame")).toBeNull();
+      expect(text()).not.toContain("updating live");
+    });
+
+    test("an approved sign-off reads as answered; one waiting on secrets frames nothing", async () => {
+      let row = signoffRow({ secrets_pending: 1, runtime: "paseo", status: "waiting", require_human: true });
+      const h = start(() => sqlResult(row), ORIGIN);
+      await settle();
+      h.deliver(signoffResult(embedURL));
+      await settle();
+      expect(text()).toContain("Required sign-off");
+      expect(text()).toContain("it also asks for secrets");
+      expect(document.querySelector("iframe.embed-frame")).toBeNull();
+      // With no prefix, the plain tool name.
+      expect(new Set(h.sent.filter((m) => m.method === "tools/call").map((m) => m.params?.name))).toEqual(new Set(["query"]));
+      row = signoffRow({ status: "running", runtime: "paseo" });
+      click("refresh");
+      await settle();
+      expect(text()).toContain("Answered · running");
+      expect(text()).toContain("The run asked");
+    });
+
+    test("an embedURL for another ask, panel or origin is never framed", async () => {
+      for (const bad of [`${ORIGIN}/embed/signoffs/${RUN}?ask=${ASK + 1}&token=x`, `${ORIGIN}/embed/agent-tokens/${RUN}?ask=${ASK}&token=x`,
+        `https://evil.example/embed/signoffs/${RUN}?ask=${ASK}&token=x`]) {
+        const h = start(() => sqlResult(signoffRow()), ORIGIN);
+        await settle();
+        h.deliver(signoffResult(bad));
+        await settle();
+        expect(document.querySelector("iframe.embed-frame")).toBeNull();
+        host?.deliver({ jsonrpc: "2.0", id: 999, method: "ui/resource-teardown", params: {} });
+        await env?.cleanup();
+        env = undefined;
+        host = undefined;
+      }
+    });
+  });
+
+  test("a prefill on a run parked for its sign-off still waits on the owner", async () => {
+    const h = start((sql) => {
+      if (sql.includes("workflow_prefills")) return sqlResult({ id: PREFILL, recommendation: "approve", note: "Safe", reply_text: "", status: "pending", active: true });
+      return sqlResult({ id: RUN, title: "Add a table", workflow_name: "Factory Task", step_title: "Sign-off", status: "parked_signoff", note: "Sign off?", host: "host-1" });
+    });
+    await settle();
+    h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PREFILL, target: "ask", runId: RUN, reviewURL: `${ORIGIN}/workflow-runs/${RUN}` } } });
+    await settle();
+    expect(text()).toContain("Waiting on your sign-off");
+    expect(text()).not.toContain("Answered");
+    expect(text()).toContain("The run asks");
   });
 });

@@ -1,5 +1,13 @@
 [
   {
+    "id": "mcp-apps-inline-signoff",
+    "released": "2026-12-20",
+    "title": "Sign off a run inline in an MCP Apps chat",
+    "summary": "When a run waits on your sign-off (an ordinary or required sign-off step, or a V2 run parked for its sign-off), an agent in an MCP Apps chat such as T3 Code (also through PDW) can show it with show_signoff: the card shows the run, the step, what it asks and, for a V2 run, why it needs you and the changed files, with Approve sign-off and a separate Reply that never approves. Each takes your Intelligence password in Intelligence's own frame and applies only to the ask you saw; a run that also asks for secrets is answered on its page. The owner-input list now includes parked sign-offs.",
+    "media": "mcp-apps-inline-signoff.png",
+    "mediaAlt": "An MCP Apps chat on a local instance with throwaway data showing the sign-off card for a run named Tidy the docs index: a Waiting on your sign-off badge, the task, step, host and repo, the run's question, Open in Intelligence to answer and Refresh, and Intelligence's framed panel with the same details, an optional note, a password field, an Approve sign-off button, a collapsed Reply without approving, and a note that only the owner decides."
+  },
+  {
     "id": "workflow-pdw-read-access",
     "released": "2026-12-20",
     "title": "Give a V2 workflow read-only PDW until a date you choose",

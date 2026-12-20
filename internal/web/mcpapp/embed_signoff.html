@@ -1,0 +1,123 @@
+{{template "embedhead" .}}
+<body>
+<style>
+.tone-ok { color: var(--i-ok); } .tone-warn { color: var(--i-info); } .tone-muted { color: var(--i-muted); }
+.status { margin: 0; font-size: 12px; font-weight: 600; }
+.warn-box { margin: 0; font-size: 12px; color: var(--i-bad); border: 1px solid var(--i-bad); border-radius: var(--i-radius); padding: 6px 8px; overflow-wrap: anywhere; }
+.reasons, .files { margin: 0; padding-left: 16px; font-size: 12px; overflow-wrap: anywhere; }
+.files { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; max-height: 160px; overflow: auto; }
+.decide { display: flex; flex-direction: column; gap: 6px; border-top: 1px solid var(--i-border); padding-top: 8px; margin: 0; }
+.confirm { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; }
+.confirm .field { flex: 1 1 200px; }
+.confirm button { flex: 0 0 auto; }
+details.reply-instead > summary { cursor: pointer; font-size: 12px; font-weight: 600; color: var(--i-muted); }
+details.reply-instead[open] > summary { margin-bottom: 6px; }
+@media (max-width: 420px) {
+  .facts { grid-template-columns: 1fr; }
+  .facts dt { margin-top: 4px; }
+  .confirm button { flex: 1 1 100%; }
+}
+</style>
+<div id="embed" class="panel"
+  data-kind="signoff"
+  data-state="{{.State}}"
+  data-run-id="{{.RunID}}"
+  data-ask="{{.Ask}}"
+  data-version="{{.Version}}"
+  data-status="{{.Status}}"
+  data-signoff-kind="{{.Kind}}"
+  data-decided="{{.Decided}}">
+{{if eq .State "expired"}}
+  <p class="muted">This inline link has expired. Use Open in Intelligence to answer this run.</p>
+  <p id="err" class="error" role="alert">{{.Error}}</p>
+{{else if eq .State "invalid"}}
+  <p class="muted">This inline link is invalid. Use Open in Intelligence to answer this run.</p>
+  <p id="err" class="error" role="alert">{{.Error}}</p>
+{{else if eq .State "not-found"}}
+  <p class="muted">Run not found in {{.Username}}’s account.</p>
+  <p id="err" class="error" role="alert">{{.Error}}</p>
+{{else if eq .State "replaced"}}
+  <div class="row">
+    <p class="status tone-muted">No longer waiting on this ask</p>
+    <p class="muted">Run <span class="mono">{{.RunID}}</span></p>
+  </div>
+  <p id="err" class="error" role="alert">{{.Error}}</p>
+  <section class="substance" aria-label="The ask this link was for">
+    <div class="substance-head">
+      <span class="substance-op">{{.KindText}}</span>
+      {{if .AskedAt}}<span class="substance-meta">asked {{.AskedAt}}</span>{{end}}
+    </div>
+    {{if .Title}}<p class="substance-wf">{{.Title}}</p>{{end}}
+    <dl class="facts">
+      {{if .Workflow}}<dt>Workflow</dt><dd>{{.Workflow}}</dd>{{end}}
+      <dt>Step</dt><dd>{{.StepTitle}}</dd>
+    </dl>
+    {{if .Note}}<p class="substance-summary" data-ask>{{.Note}}</p>{{end}}
+  </section>
+  <p class="muted">{{if .Decided}}Your answer was sent.{{else}}It was answered, the run moved on, or it asked again.{{end}} To see what it waits on now, open the run in Intelligence or show its sign-off again in the chat.</p>
+{{else if eq .State "not-signoff"}}
+  <p class="muted">This run is no longer on a sign-off step. Open it in Intelligence to see where it is.</p>
+  <p id="err" class="error" role="alert">{{.Error}}</p>
+{{else}}
+  <div class="row">
+    <p class="status tone-{{.StatusTone}}">{{.StatusText}}</p>
+    <p class="muted">Run <span class="mono">{{.RunID}}</span></p>
+  </div>
+  <p id="err" class="error" role="alert">{{.Error}}</p>
+  <section class="substance" aria-label="What the run asks you to sign off">
+    <div class="substance-head">
+      <span class="substance-op">{{.KindText}}</span>
+      {{if .AskedAt}}<span class="substance-meta">asked {{.AskedAt}}</span>{{end}}
+    </div>
+    {{if .Title}}<p class="substance-wf">{{.Title}}</p>{{end}}
+    <dl class="facts">
+      {{if .Workflow}}<dt>Workflow</dt><dd>{{.Workflow}}</dd>{{end}}
+      <dt>Step</dt><dd>{{.StepTitle}}</dd>
+      {{if .Host}}<dt>Host</dt><dd class="mono">{{.Host}}</dd>{{end}}
+      {{if .Repo}}<dt>Repo</dt><dd class="mono">{{.Repo}}</dd>{{end}}
+    </dl>
+    {{if .Note}}<p class="substance-summary" data-ask>{{.Note}}</p>{{end}}
+    {{with .Review}}
+    {{if .Reasons}}<div><span class="substance-op">Why it needs you</span><ul class="reasons">{{range .Reasons}}<li>{{.}}</li>{{end}}</ul></div>{{end}}
+    {{if .Files}}<div><span class="substance-op">Changed files</span><ul class="files">{{range .Files}}<li>{{.Status}} {{.Path}}{{if .Binary}} (binary){{else}} +{{.Added}} −{{.Deleted}}{{end}}</li>{{end}}</ul>{{if .More}}<p class="muted">More than this changed: see it all in Intelligence.</p>{{end}}</div>{{end}}
+    {{end}}
+  </section>
+  {{if .Secrets}}<p class="warn-box">It also asks for secrets ({{range $i, $n := .Secrets}}{{if $i}}, {{end}}{{$n}}{{end}}). Give them, or reply without them, on its page in Intelligence: an answer here would dismiss them.</p>{{end}}
+  {{if .Decide}}
+  {{if eq .Kind "ordinary"}}<p class="muted">Approve sign-off records your explicit approval. A reply goes to the run as your words, and is not an approval.</p>{{else}}<p class="muted">Only Approve sign-off moves this run past the step. A reply goes to the run as your words, and never approves it.</p>{{end}}
+  <form id="approve-form" class="decide" method="POST" action="/embed/form/signoffs/{{.RunID}}/approve" autocomplete="off">
+    <input type="hidden" name="token" value="{{.Token}}">
+    <input type="hidden" name="theme" value="{{.Theme}}">
+    <input type="hidden" name="version" value="{{.Version}}">
+    <input type="text" name="text" maxlength="4000" placeholder="Optional note with your approval" aria-label="Note with your approval">
+    <div class="confirm">
+      <div class="field">
+        <label for="approve-password">Your Intelligence password, to confirm it is you ({{.Username}})</label>
+        <input id="approve-password" type="password" name="password" autocomplete="current-password" required>
+      </div>
+      <button type="submit" class="primary" data-action="approve">Approve sign-off</button>
+    </div>
+  </form>
+  <details class="reply-instead">
+    <summary>Reply without approving</summary>
+    <form id="reply-form" class="decide" method="POST" action="/embed/form/signoffs/{{.RunID}}/reply" autocomplete="off">
+      <input type="hidden" name="token" value="{{.Token}}">
+      <input type="hidden" name="theme" value="{{.Theme}}">
+      <input type="hidden" name="version" value="{{.Version}}">
+      <textarea name="text" maxlength="20000" required placeholder="What should the run change or answer? This does not approve the sign-off." aria-label="Reply without approving"></textarea>
+      <div class="confirm">
+        <div class="field">
+          <label for="reply-password">Your Intelligence password ({{.Username}})</label>
+          <input id="reply-password" type="password" name="password" autocomplete="current-password" required>
+        </div>
+        <button type="submit" data-action="reply">Send reply</button>
+      </div>
+    </form>
+  </details>
+  <p class="muted">Only you decide: the chat, the agent that asked and this card’s link cannot. Never paste your password into the chat.</p>
+  {{end}}
+{{end}}
+</div>
+<script src="/embed/embed.js"></script>
+</body>
+</html>

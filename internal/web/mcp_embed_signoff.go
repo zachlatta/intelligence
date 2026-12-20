@@ -1,0 +1,305 @@
+package web
+
+import (
+	_ "embed"
+	"errors"
+	"html/template"
+	"log"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+
+	"github.com/zachlatta/intelligence/internal/accounts"
+	"github.com/zachlatta/intelligence/internal/workflow"
+)
+
+// The presigned sign-off panel, /embed/signoffs/{run}: what the MCP App review card frames so the
+// owner reads a run's sign-off ask (the run, the step, what it asks and, for a V2 run, why the
+// sign-off policy needs the owner and the changed files) and answers it inside the chat.
+//
+// Its presigned link is signed as an agent token request's is (scope "signoff": one account, one
+// run, 24 hours, dies with a password change), and like that one it only shows: the link travels
+// through the MCP result that the model, the host and any agent sharing the session can read, and
+// the agent that asked for the sign-off must never be able to give it. So both decisions, Approve
+// sign-off and Reply (which never approves), take the account password, typed by the owner into
+// this frame and sent by a native form post that no script reads, and each names the ask it showed
+// (workflow.SignoffAsk.Version, its event id): a re-ask, even in the same words, is refused until
+// the panel shows it. A run that also waits on secrets is left to its page, where they can be given.
+// Wrong passwords count with the agent token panel's (workflow.InlinePasswordFailures).
+
+const embedScopeSignoff = "signoff"
+
+//go:embed mcpapp/embed_signoff.html
+var embedSignoffHTML string
+
+var embedSignoffTmpl = template.Must(template.Must(embedProposalTmpl.Clone()).New("embed_signoff.html").Parse(embedSignoffHTML))
+
+// signoffScope is the signed scope of a link to run's ask askEventID: the link opens that ask
+// only, so a card reopened in an old chat never shows a later ask or the secrets it names.
+func signoffScope(askEventID int64) string {
+	return embedScopeSignoff + ":" + strconv.FormatInt(askEventID, 10)
+}
+
+func (a *app) embedSignoffURL(accountID int64, runID string, askEventID int64) string {
+	origin := embedOrigin(a.cfg)
+	if origin == "" || accountID <= 0 || !proposalIDRe.MatchString(runID) || askEventID <= 0 {
+		return ""
+	}
+	tok := a.signEmbedToken(signoffScope(askEventID), accountID, runID)
+	return origin + "/embed/signoffs/" + runID + "?ask=" + strconv.FormatInt(askEventID, 10) + "&token=" + url.QueryEscape(tok)
+}
+
+// parseAsk is a positive ask event id, or 0.
+func parseAsk(raw string) int64 {
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || n <= 0 || strconv.FormatInt(n, 10) != raw {
+		return 0
+	}
+	return n
+}
+
+type embedSignoffPageData struct {
+	State, Theme, Username, RunID  string
+	Ask                            int64
+	Token, Version, Decided, Error string
+
+	Title, Workflow, Host, Repo string
+	StepTitle, Kind, KindText   string
+	Note, AskedAt               string
+	Status, StatusText          string
+	StatusTone                  string // ok, warn or muted
+	Waiting, Decide             bool   // it waits on its ask; the panel may decide it (no secrets)
+	Secrets                     []string
+	Review                      *workflow.SignoffReview
+}
+
+func signoffKindText(kind string) string {
+	switch kind {
+	case workflow.SignoffRequired:
+		return "Required sign-off"
+	case workflow.SignoffParked:
+		return "Sign-off (V2, parked)"
+	}
+	return "Sign-off"
+}
+
+func signoffStatusText(s workflow.SignoffAsk) (string, string) {
+	switch {
+	case s.Waiting && len(s.PendingSecrets) > 0:
+		return "Waiting on you · it also asks for secrets", "warn"
+	case s.Waiting:
+		return "Waiting on your sign-off", "warn"
+	case s.AskEventID == 0 && (s.Status == workflow.Running || s.Status == workflow.Waiting):
+		return "On its sign-off step · it has not asked yet", "muted"
+	}
+	switch s.Status {
+	case "succeeded":
+		return "Answered · the run succeeded", "ok"
+	case "failed":
+		return "The run failed", "muted"
+	case "canceled":
+		return "The run was canceled", "muted"
+	}
+	return "Answered · the run goes on (" + s.Status + ")", "ok"
+}
+
+func (a *app) embedSignoffPage(w http.ResponseWriter, r *http.Request) {
+	setEmbedPageHeaders(w)
+	if !refuseEmbedAuthHeader(w, r) {
+		return
+	}
+	id := r.PathValue("id")
+	if !proposalIDRe.MatchString(id) {
+		http.Error(w, "invalid run id", http.StatusBadRequest)
+		return
+	}
+	tok := r.URL.Query().Get("token")
+	ask := parseAsk(r.URL.Query().Get("ask"))
+	data := embedSignoffPageData{
+		State: "invalid",
+		Theme: normalizeEmbedTheme(r.URL.Query().Get("theme")),
+		RunID: id,
+		Ask:   ask,
+		Error: signoffEmbedError(r.URL.Query().Get("err")),
+	}
+	vw, err := viewer{}, errEmbedTokenInvalid
+	if ask > 0 {
+		vw, err = a.embedViewerFor(r, signoffScope(ask), id, tok)
+	}
+	switch {
+	case errors.Is(err, errEmbedTokenExpired):
+		data.State = "expired"
+	case errors.Is(err, errEmbedTokenInvalid):
+	case err != nil:
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	default:
+		data.Username = vw.acct.Username
+		s, err := a.wf.SignoffAskOf(r.Context(), vw.acct.ID, id, ask)
+		switch {
+		case errors.Is(err, workflow.ErrNotFound):
+			data.State = "not-found"
+		case errors.Is(err, workflow.ErrNotSignoff):
+			data.State = "not-signoff"
+		case err != nil:
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		case s.Replaced:
+			// The ask this link was signed for, in its own words; nothing that came after it.
+			data.State = "replaced"
+			data.Title, data.Workflow = s.Title, s.Workflow
+			data.StepTitle, data.Kind, data.KindText = s.StepTitle, s.Kind, signoffKindText(s.Kind)
+			data.Note, data.AskedAt = s.Note, embedTime(&s.AskedAt)
+			data.Version = s.Version()
+			switch d := r.URL.Query().Get("decided"); d {
+			case workflow.SignoffInlineApprove, workflow.SignoffInlineReply:
+				data.Decided = d
+			}
+		default:
+			data.State = "ready"
+			data.Title, data.Workflow, data.Host, data.Repo = s.Title, s.Workflow, s.Host, s.Repo
+			data.StepTitle, data.Kind, data.KindText = s.StepTitle, s.Kind, signoffKindText(s.Kind)
+			data.Note, data.AskedAt = s.Note, embedTime(&s.AskedAt)
+			data.Status = s.Status
+			data.StatusText, data.StatusTone = signoffStatusText(s)
+			data.Waiting, data.Secrets, data.Review = s.Waiting, s.PendingSecrets, s.Review
+			data.Version = s.Version()
+			data.Decide = s.Waiting && len(s.PendingSecrets) == 0
+			if data.Decide {
+				data.Token = tok
+			}
+			switch d := r.URL.Query().Get("decided"); d {
+			case workflow.SignoffInlineApprove, workflow.SignoffInlineReply:
+				data.Decided = d
+			}
+		}
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_ = embedSignoffTmpl.Execute(w, data)
+}
+
+func signoffEmbedError(code string) string {
+	switch code {
+	case "bad_password":
+		return "Enter your Intelligence password to decide: it was missing or wrong."
+	case "locked":
+		return "Too many wrong passwords. Wait 15 minutes, or answer it in Intelligence."
+	case "changed":
+		return "This ask changed since you read it: it was answered elsewhere, the run moved, or it asked again. Here it is as it is now."
+	case "secrets":
+		return "This run also asks for secrets. Give them, or reply without them, on its page in Intelligence."
+	case "refused":
+		return "Could not record that. A reply needs text; or open the run in Intelligence."
+	}
+	return ""
+}
+
+// askOfVersion is the ask event id a posted version names for run, or 0.
+func askOfVersion(run, version string) int64 {
+	rest, ok := strings.CutPrefix(version, run+":")
+	if !ok {
+		return 0
+	}
+	n, err := strconv.ParseInt(rest, 10, 64)
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
+}
+
+// embedFormDecideSignoff: POST /embed/form/signoffs/{run}/approve or /reply, a native form post
+// from the panel with the presigned token, the version (ask) shown, the owner's password and text
+// (an optional note with an approval; the reply itself), answered with a 303 back to the panel.
+// There is deliberately no JSON route: no script handles the password.
+func (a *app) embedFormDecideSignoff(action string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if !refuseEmbedAuthHeader(w, r) {
+			return
+		}
+		if !embedFormOriginAllowed(r) {
+			http.Error(w, "cross-site request refused", http.StatusForbidden)
+			return
+		}
+		if !parseEmbedForm(w, r) {
+			return
+		}
+		id := r.PathValue("id")
+		if !proposalIDRe.MatchString(id) {
+			http.Error(w, "invalid run id", http.StatusBadRequest)
+			return
+		}
+		tok := r.PostForm.Get("token")
+		version := r.PostForm.Get("version")
+		// The link is signed for one ask: the version posted must name it, or the token fails.
+		ask := askOfVersion(id, version)
+		if ask <= 0 {
+			writeEmbedTokenError(w, errEmbedTokenInvalid)
+			return
+		}
+		v, err := a.embedViewerFor(r, signoffScope(ask), id, tok)
+		if err != nil {
+			writeEmbedTokenError(w, err)
+			return
+		}
+		ctx := r.Context()
+		back := func(key, value string) {
+			http.Redirect(w, r, embedRedirectURL("/embed/signoffs/"+id, tok, r.PostForm.Get("theme"),
+				url.Values{"ask": {strconv.FormatInt(ask, 10)}, key: {value}}), http.StatusSeeOther)
+		}
+		record := func(outcome, detail string) {
+			if err := a.wf.RecordSignoffInlineAttempt(ctx, v.acct.ID, id, ask, action, outcome, detail); err != nil {
+				log.Printf("run %s: record inline sign-off %s attempt: %v", id, action, err)
+			}
+		}
+		since := a.cfg.Now().Add(-workflow.AgentTokenInlineFailureWindow)
+		failures, err := a.wf.InlinePasswordFailures(ctx, v.acct.ID, since)
+		if err != nil {
+			http.Error(w, "could not check the decision", http.StatusInternalServerError)
+			return
+		}
+		if failures >= workflow.MaxAgentTokenInlinePasswordFailures {
+			record("locked", "too many wrong passwords")
+			back("err", "locked")
+			return
+		}
+		password := r.PostForm.Get("password")
+		if password == "" {
+			record("refused", "no password")
+			back("err", "bad_password")
+			return
+		}
+		if _, err := a.store.Authenticate(ctx, v.acct.Username, password); err != nil {
+			if !errors.Is(err, accounts.ErrBadCredentials) {
+				http.Error(w, "could not check the password", http.StatusInternalServerError)
+				return
+			}
+			record("bad_password", "")
+			back("err", "bad_password")
+			return
+		}
+		// The decision records its own audit row in its transaction; only refusals are recorded here.
+		err = a.wf.DecideSignoffInline(ctx, v.acct.ID, id, version, action, r.PostForm.Get("text"), since)
+		var refusal *workflow.Refusal
+		switch {
+		case err == nil:
+			back("decided", action)
+		case errors.Is(err, workflow.ErrInlineLocked):
+			record("locked", "too many wrong passwords")
+			back("err", "locked")
+		case errors.Is(err, workflow.ErrSignoffAskChanged):
+			record("refused", err.Error())
+			back("err", "changed")
+		case errors.Is(err, workflow.ErrSignoffNeedsSecrets):
+			record("refused", err.Error())
+			back("err", "secrets")
+		case errors.Is(err, workflow.ErrNotFound), errors.As(err, &refusal):
+			record("refused", err.Error())
+			back("err", "refused")
+		default:
+			log.Printf("run %s: inline sign-off %s: %v", id, action, err)
+			http.Error(w, "could not record the decision", http.StatusInternalServerError)
+		}
+	}
+}

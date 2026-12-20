@@ -5,6 +5,8 @@
 // An agent token request's panel (/embed/agent-tokens/{id}, data-kind="agent_token") decides only by
 // its native form post, carrying the owner's password: this script never reads that form's fields
 // and never submits it, it only stops a second submission and tells the card a decision was made.
+// A run's sign-off panel (/embed/signoffs/{run}, data-kind="signoff") is the same: its Approve
+// sign-off and Reply forms each carry the owner's password, and this script never reads them.
 //
 // Security boundary: this script never accepts approve/reject commands over postMessage.
 // Only direct user clicks in this document call /embed/api/* (or submit /embed/form/* in
@@ -111,6 +113,22 @@ function init(): void {
     const decidedToken = rootEl.dataset.decided ?? "";
     if (decidedToken === "approve" || decidedToken === "deny") {
       postToParent({ type: "intelligence:embed-decided", agentTokenId: rootEl.dataset.agentTokenId ?? "", decision: decidedToken });
+    }
+    postToParent({ type: "intelligence:embed-ready" });
+    reportHeight();
+    return;
+  }
+
+  if (rootEl.dataset.kind === "signoff") {
+    for (const id of ["approve-form", "reply-form"]) {
+      (document.getElementById(id) as HTMLFormElement | null)?.addEventListener("submit", (ev) => {
+        guardNativeSubmit(ev);
+      });
+    }
+    document.querySelector("details.reply-instead")?.addEventListener("toggle", () => reportHeight());
+    const decidedSignoff = rootEl.dataset.decided ?? "";
+    if (decidedSignoff === "approve" || decidedSignoff === "reply") {
+      postToParent({ type: "intelligence:embed-decided", runId: rootEl.dataset.runId ?? "", decision: decidedSignoff });
     }
     postToParent({ type: "intelligence:embed-ready" });
     reportHeight();

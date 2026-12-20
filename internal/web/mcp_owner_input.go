@@ -15,13 +15,15 @@ LEFT JOIN (SELECT proposal_id, count(*) AS dependencies,
 WHERE p.effective_status = 'pending'
 ORDER BY p.created_at DESC, p.id DESC LIMIT 50`
 
-// ownerInputRunsSQL lists the runs waiting on the owner (an ask or a sign-off), with the title of
-// the step each waits in, read from the run's own workflow version.
-const ownerInputRunsSQL = `SELECT r.id, coalesce(nullif(r.task_summary, ''), r.title) AS title, r.step,
-       v.definition->'steps'->r.step->>'title' AS step_title, r.note, r.updated_at
+// ownerInputRunsSQL lists the runs waiting on the owner: an ask (waiting) or a sign-off (waiting on a
+// sign-off step's ask, or a V2 run parked for its sign-off, parked_signoff), with the title of the
+// step each waits in, read from the run's own workflow version, and what it needs: signoff or reply.
+const ownerInputRunsSQL = `SELECT r.id, coalesce(nullif(r.task_summary, ''), r.title) AS title, r.status,
+       CASE WHEN r.status = 'parked_signoff' OR v.definition->'steps'->r.step->>'kind' = 'signoff' THEN 'signoff' ELSE 'reply' END AS needs,
+       r.step, v.definition->'steps'->r.step->>'title' AS step_title, r.note, r.updated_at
 FROM workflow_runs r
 JOIN workflow_versions v ON v.workflow_id = r.workflow_id AND v.version = r.version
-WHERE r.status = 'waiting'
+WHERE r.status IN ('waiting', 'parked_signoff')
 ORDER BY r.updated_at DESC, r.id DESC LIMIT 50`
 
 // ownerInputSchedulesSQL lists the workflow schedules waiting for the owner's approval: made or
@@ -49,12 +51,13 @@ func ownerInputGuide(origin string) string {
 		"To answer \"what needs my input\", run the four queries with `query` and link each row. A proposal\n" +
 		"needs review while `workflow_proposal_status.effective_status = 'pending'` (not expired or\n" +
 		"stale; `status` alone still says pending after expiry). A run needs a reply or sign-off while\n" +
-		"`workflow_runs.status = 'waiting'`; `note` is its question.\n\n" +
+		"`workflow_runs.status = 'waiting'` (an ask) or `status = 'parked_signoff'` (a V2 run parked for its sign-off);\n" +
+		"`note` is its question, and `needs` says `signoff` (it waits on a sign-off step) or `reply`.\n\n" +
 		"Pending proposals, newest first, with dependency state from\n" +
 		"`workflow_proposal_dependency_status` (`dependencies_blocked` > 0 means approval will not\n" +
 		"start the run until a blocked dependency is fixed):\n\n" +
 		"```sql\n" + ownerInputProposalsSQL + "\n```\n\n" +
-		"Runs waiting on the owner, newest first, with the current step's title:\n\n" +
+		"Runs waiting on the owner (asks and sign-offs, parked ones included), newest first, with the current step's title:\n\n" +
 		"```sql\n" + ownerInputRunsSQL + "\n```\n\n" +
 		"Workflow schedules an agent made or changed, which fire nothing until the owner approves them\n" +
 		"(`pending_approval`, or staged `paused` with `approved_at IS NULL`):\n\n" +
@@ -79,7 +82,16 @@ func ownerInputGuide(origin string) string {
 		"asked, why, the exact targets, actions and lifetime, and frames Approve, narrow and Deny. It writes\n" +
 		"nothing, and its link cannot decide: each decision takes the owner's account password, typed into\n" +
 		"Intelligence's own frame. Never ask for the password in the chat; without MCP Apps, send the owner to\n" +
-		"`" + origin + "/agent-tokens#token-<id>`.\n"
+		"`" + origin + "/agent-tokens#token-<id>`.\n\n" +
+		"To show a run waiting on its sign-off in the chat (`needs = 'signoff'`: an ordinary or required\n" +
+		"sign-off step's ask, or `parked_signoff`), call `show_signoff` with its `id`: the card shows the run,\n" +
+		"the step, what it asks and, for a V2 run, why the sign-off policy needs the owner and the changed files,\n" +
+		"and frames Approve sign-off and a separate Reply (which never approves). It writes nothing, and its\n" +
+		"link cannot decide: each decision takes the owner's account password, typed into Intelligence's own\n" +
+		"frame, and names the exact ask it showed. A run that also waits on secrets is answered on its page.\n" +
+		"Never approve a sign-off for the owner or ask for the password in the chat; without MCP Apps, send\n" +
+		"the owner to `" + origin + "/workflow-runs/<id>`. Other waiting runs (`needs = 'reply'`): `workflow_prefill`\n" +
+		"can draft a reply for the owner to review.\n"
 }
 
 // renderMCPReadme is the readme with the owner-input guide for this deployment.

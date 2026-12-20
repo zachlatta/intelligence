@@ -84,6 +84,21 @@
       reportHeight();
       return;
     }
+    if (rootEl.dataset.kind === "signoff") {
+      for (const id of ["approve-form", "reply-form"]) {
+        document.getElementById(id)?.addEventListener("submit", (ev) => {
+          guardNativeSubmit(ev);
+        });
+      }
+      document.querySelector("details.reply-instead")?.addEventListener("toggle", () => reportHeight());
+      const decidedSignoff = rootEl.dataset.decided ?? "";
+      if (decidedSignoff === "approve" || decidedSignoff === "reply") {
+        postToParent({ type: "intelligence:embed-decided", runId: rootEl.dataset.runId ?? "", decision: decidedSignoff });
+      }
+      postToParent({ type: "intelligence:embed-ready" });
+      reportHeight();
+      return;
+    }
     const approveForm = document.getElementById("approve-form");
     const rejectForm = document.getElementById("reject-form");
     async function decide(action) {

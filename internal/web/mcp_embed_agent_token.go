@@ -28,9 +28,10 @@ import (
 // origin, or an opaque one: either way the card around it cannot read it) and sent by a native
 // form post that no script reads. A decision names the version of the request the panel showed,
 // may only keep or narrow what was asked, and is refused for a request holding a permission this
-// panel does not know. Wrong passwords are counted in agent_token_inline_attempts: past
-// MaxAgentTokenInlinePasswordFailures in AgentTokenInlineFailureWindow, the account's panels take
-// no decision (the signed-in /agent-tokens page still does).
+// panel does not know. Wrong passwords are counted in agent_token_inline_attempts, together with
+// the sign-off panel's (workflow.InlinePasswordFailures): past MaxAgentTokenInlinePasswordFailures in
+// AgentTokenInlineFailureWindow, the account's inline panels take no decision (the signed-in pages
+// still do).
 
 const embedScopeAgentToken = "agent_token"
 
@@ -409,7 +410,7 @@ func (a *app) embedFormDecideAgentToken(action string) http.HandlerFunc {
 				log.Printf("agent token %s: record inline %s attempt: %v", id, action, err)
 			}
 		}
-		failures, err := a.wf.AgentTokenInlinePasswordFailures(ctx, v.acct.ID, a.cfg.Now().Add(-workflow.AgentTokenInlineFailureWindow))
+		failures, err := a.wf.InlinePasswordFailures(ctx, v.acct.ID, a.cfg.Now().Add(-workflow.AgentTokenInlineFailureWindow))
 		if err != nil {
 			http.Error(w, "could not check the decision", http.StatusInternalServerError)
 			return

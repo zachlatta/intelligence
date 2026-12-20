@@ -412,17 +412,9 @@ func (e *Engine) RecordAgentTokenInlineAttempt(ctx context.Context, account int6
 	return err
 }
 
-// AgentTokenInlinePasswordFailures is how many wrong passwords the account's inline panels took
-// since since: the panel stops taking passwords past MaxAgentTokenInlinePasswordFailures.
-func (e *Engine) AgentTokenInlinePasswordFailures(ctx context.Context, account int64, since time.Time) (int, error) {
-	var n int
-	err := e.p.QueryRow(ctx, `SELECT count(*) FROM agent_token_inline_attempts
-		WHERE account_id = $1 AND outcome = 'bad_password' AND at > $2`, account, since).Scan(&n)
-	return n, err
-}
-
-// Wrong passwords the inline panels of one account take in AgentTokenInlineFailureWindow before
-// they refuse every decision (the /agent-tokens page still works).
+// Wrong passwords the inline panels of one account (agent token requests and sign-offs together,
+// InlinePasswordFailures) take in AgentTokenInlineFailureWindow before they refuse every decision
+// (the signed-in pages still work).
 const (
 	MaxAgentTokenInlinePasswordFailures = 5
 	AgentTokenInlineFailureWindow       = 15 * time.Minute
