@@ -24,7 +24,7 @@ import (
 // TranscriptFile is one agent session file copied out of a run's container.
 type TranscriptFile struct {
 	Provider  string `json:"provider"`  // claude or codex
-	SessionID string `json:"sessionId"` // the file's name without .jsonl
+	SessionID string `json:"sessionId"` // the file's name without .jsonl (for Codex, rollout-<time>-<UUID>: the server reads the UUID)
 	Path      string `json:"path"`      // where it is, relative to the host's transcript directory
 	Bytes     int64  `json:"bytes"`
 	SHA256    string `json:"sha256"`

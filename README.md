@@ -1285,7 +1285,9 @@ each CLI behaves behind it.
     `no_session`, `malformed_session`, `conflicting_sessions` or `session_not_reported` (no agent
     of this run reported it: a session of another run's agent never matches).
     `session_in_transcripts` says whether the
-    run's copied transcripts (`run_agent_transcripts`) include that session. No agent association is
+    run's copied transcripts (`run_agent_transcripts`, same run, account and provider) include that
+    session, by their `client_session` (a Codex rollout name's UUID too, see Run containers, Agent
+    transcripts); it is guest-made evidence too, and never makes an agent known. No agent association is
     trusted: the session header and the daemon's report both come from inside the container, so a
     guest can make one agent's calls look like another's within its own run, but never another
     run's, and never change the run's totals.
@@ -1570,10 +1572,15 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   `.codex/sessions/intelligence-run-<run>/...`, where the host's agent session ingest (PDW) reads
   them with every other agent's. It reads the home through an `os.Root` and copies only regular
   `.jsonl` files (at most 256 MiB each, 1 GiB a copy), so a symlink left in the container cannot take
-  a host file out. Each copy is in the command's result (`transcripts`: provider, session id, path,
-  bytes, sha256), and the server keeps it in `run_agent_transcripts`, the run's audit trail of its
-  agents' sessions: which, where on which host, how large, and which command copied each last. A
-  copy that fails is logged; the move or removal goes on.
+  a host file out. Each copy is in the command's result (`transcripts`: provider, session id (the
+  file's name less `.jsonl`), path, bytes, sha256), and the server keeps it in
+  `run_agent_transcripts`, the run's audit trail of its agents' sessions: which, where on which
+  host, how large, and which command copied each last. Its `client_session` is the session id the
+  name stands for, derived from the stored row (so older rows and older hosts' reports count too):
+  the name when it is exactly a lower-case UUID (Claude Code's `<UUID>.jsonl`), or for Codex the
+  UUID that ends an exact rollout name (`rollout-YYYY-MM-DDTHH-MM-SS-<UUID>.jsonl`, the session-id
+  Codex sends the gateway), else empty: a suffix after the UUID, another prefix, a malformed date
+  or upper case stand for no session. A copy that fails is logged; the move or removal goes on.
 - **State.** `run_containers` (each run's current container: host, container, generation, image,
   phase, head, the checkpoint it restored), `run_container_events` (every phase reported, `POST
   /api/v2/runs/{id}/container`, refused from an older generation), `run_artifacts` (each
