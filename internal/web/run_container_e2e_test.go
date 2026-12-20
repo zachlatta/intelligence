@@ -41,7 +41,9 @@ type fakeEngine struct {
 	agentEnv map[string][]string // container → environment
 	// tmpfs is each container's stand-in for its tmpfs mounts (its /tmp): a directory of its own,
 	// made when it starts and removed when it stops, as Docker's tmpfs goes with the container.
-	tmpfs map[string]string // container → host directory
+	// tmpfsMu guards tmpfs alone: hostEnv reads it, and callers may hold mu.
+	tmpfsMu sync.Mutex
+	tmpfs   map[string]string // container → host directory
 	// gateway: the runner sees the container's gateway settings (INTELLIGENCE_GATEWAY_URL and
 	// _PROXY), so it serves its relay in front of a real gateway (newPDWRig); off, they stay out
 	// of its environment and the relay never starts.
@@ -54,14 +56,14 @@ func (f *fakeEngine) hostEnv(s runner.ContainerSpec) map[string]string {
 		env[k] = v
 	}
 	mounts := append([]runner.Mount(nil), s.Mounts...)
-	f.mu.Lock()
+	f.tmpfsMu.Lock()
 	if root := f.tmpfs[s.Name]; root != "" {
 		for _, t := range s.Tmpfs {
 			target, _, _ := strings.Cut(t, ":")
 			mounts = append(mounts, runner.Mount{Source: filepath.Join(root, strings.TrimPrefix(target, "/")), Target: target})
 		}
 	}
-	f.mu.Unlock()
+	f.tmpfsMu.Unlock()
 	for k, v := range s.Env { // each value once, from the container's path: a host path may be in /tmp too
 		for _, m := range mounts {
 			if v == m.Target || strings.HasPrefix(v, m.Target+"/") {
@@ -88,12 +90,12 @@ func (f *fakeEngine) Run(_ context.Context, s runner.ContainerSpec) error {
 			return err
 		}
 	}
-	f.mu.Lock()
+	f.tmpfsMu.Lock()
 	if f.tmpfs == nil {
 		f.tmpfs = map[string]string{}
 	}
 	f.tmpfs[s.Name] = root
-	f.mu.Unlock()
+	f.tmpfsMu.Unlock()
 	f.t.Cleanup(func() { _ = os.RemoveAll(root) })
 	env := f.hostEnv(s)
 	if s.Entrypoint == "" {
@@ -207,9 +209,9 @@ func (f *fakeEngine) stop(container string, wait bool) {
 		}
 	}
 	// a stopped container's tmpfs is gone
-	f.mu.Lock()
+	f.tmpfsMu.Lock()
 	root := f.tmpfs[container]
-	f.mu.Unlock()
+	f.tmpfsMu.Unlock()
 	if root != "" {
 		_ = os.RemoveAll(root)
 	}

@@ -157,8 +157,10 @@ func TestRunContainerSecretFilesStayPrivate(t *testing.T) {
 			k, v, _ := strings.Cut(kv, "=")
 			env[k] = v
 		}
-		tmpRoot := eng.tmpfs[container]
 		eng.mu.Unlock()
+		eng.tmpfsMu.Lock()
+		tmpRoot := eng.tmpfs[container]
+		eng.tmpfsMu.Unlock()
 		opts := workflow.SecretCLIOptions{RAMBacked: func(dir string) (bool, error) {
 			return strings.HasPrefix(dir, tmpRoot+"/"), nil
 		}}
@@ -176,8 +178,8 @@ func TestRunContainerSecretFilesStayPrivate(t *testing.T) {
 	}
 	runDir := func(run string) string { return filepath.Join(state, strings.ReplaceAll(run, "-", "")[:12]) }
 	secretDir := func(container string) string {
-		eng.mu.Lock()
-		defer eng.mu.Unlock()
+		eng.tmpfsMu.Lock()
+		defer eng.tmpfsMu.Unlock()
 		return filepath.Join(eng.tmpfs[container], strings.TrimPrefix(runner.SecretDir, "/"))
 	}
 	work := filepath.Join(runDir(runA), "work", "app")
