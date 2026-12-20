@@ -13,6 +13,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/zachlatta/intelligence/internal/dbtest"
+	"github.com/zachlatta/intelligence/internal/secretbroker"
 )
 
 // synthHostKey is a fresh synthetic OpenSSH public host key line and its SHA256 fingerprint.
@@ -52,14 +53,38 @@ func jsonString(t *testing.T, v any) string {
 	return string(b)
 }
 
-// sshTargetBody is a registration request for a synthetic target.
-func sshTargetBody(t *testing.T, name, hostKey string, verified bool, fingerprints ...string) string {
+// sshTarget is the synthetic target name with hostKey pinned (with a comment), as a page sends it.
+func sshTarget(name, hostKey string) secretbroker.SSHTarget {
+	return secretbroker.SSHTarget{Name: name, Address: name + ".example.com", Port: 2222, Login: "ops",
+		Principal: "intelligence-target-" + name, HostKeys: []string{hostKey + " root@" + name}, MaxSessionSeconds: 1800}
+}
+
+// reviewDigest is the digest of target's review, as POST /api/ssh-targets/review answers it.
+func reviewDigest(t *testing.T, target secretbroker.SSHTarget) string {
+	t.Helper()
+	r, err := secretbroker.ReviewSSHTarget(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r.Digest()
+}
+
+// sshTargetBodyOf is a registration request for target: the owner's confirmation, the reviewed
+// digest and fingerprints.
+func sshTargetBodyOf(t *testing.T, target secretbroker.SSHTarget, verified bool, digest string, fingerprints ...string) string {
 	t.Helper()
 	return jsonString(t, map[string]any{
-		"name": name, "address": name + ".example.com", "port": 2222, "login": "ops", "principal": "intelligence-target-" + name,
-		"host_keys": []string{hostKey + " root@" + name}, "max_session_seconds": 1800,
-		"host_keys_verified": verified, "fingerprints": fingerprints,
+		"name": target.Name, "address": target.Address, "port": target.Port, "login": target.Login, "principal": target.Principal,
+		"host_keys": target.HostKeys, "max_session_seconds": target.MaxSessionSeconds,
+		"host_keys_verified": verified, "review_digest": digest, "fingerprints": fingerprints,
 	})
+}
+
+// sshTargetBody is a confirmed registration request for a synthetic target, as reviewed.
+func sshTargetBody(t *testing.T, name, hostKey string, fingerprint string) string {
+	t.Helper()
+	target := sshTarget(name, hostKey)
+	return sshTargetBodyOf(t, target, true, reviewDigest(t, target), fingerprint)
 }
 
 func sshCount(t *testing.T, d dbtest.DB, query string, args ...any) int {
@@ -105,14 +130,16 @@ func TestSSHTargetReviewRoute(t *testing.T) {
 	var r struct {
 		Name, Address, Login, Principal string
 		Port                            int
-		MaxSessionSeconds               int64                                `json:"max_session_seconds"`
+		MaxSessionSeconds               int64 `json:"max_session_seconds"`
+		Digest                          string
 		HostKeys                        []struct{ Type, Fingerprint string } `json:"host_keys"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &r); err != nil {
 		t.Fatal(err)
 	}
 	if r.Name != "web-1" || r.Port != 22 || r.Principal != "ops" || r.MaxSessionSeconds != 3600 ||
-		len(r.HostKeys) != 1 || r.HostKeys[0].Type != "ssh-ed25519" || r.HostKeys[0].Fingerprint != fp {
+		len(r.HostKeys) != 1 || r.HostKeys[0].Type != "ssh-ed25519" || r.HostKeys[0].Fingerprint != fp ||
+		r.Digest != reviewDigest(t, secretbroker.SSHTarget{Name: "web-1", Address: "198.51.100.10", Login: "ops", HostKeys: []string{hostKey}}) {
 		t.Fatalf("review = %+v", r)
 	}
 	if strings.Contains(rec.Body.String(), "root@web-1") {
@@ -161,14 +188,41 @@ func TestSSHTargetRegistrationNeedsAConfirmedReview(t *testing.T) {
 	h, d := dbServer(t)
 	hostKey, fp := synthHostKey(t)
 	_, otherFP := synthHostKey(t)
+	target := sshTarget("web-1", hostKey)
+	digest := reviewDigest(t, target)
+	moved := target
+	moved.Address = "198.51.100.10"
 	for name, c := range map[string]struct {
 		body string
 		want int
 	}{
-		"not confirmed":        {sshTargetBody(t, "web-1", hostKey, false, fp), http.StatusBadRequest},
-		"no fingerprints":      {sshTargetBody(t, "web-1", hostKey, true), http.StatusBadRequest},
-		"stale fingerprints":   {sshTargetBody(t, "web-1", hostKey, true, otherFP), http.StatusConflict},
-		"one fingerprint more": {sshTargetBody(t, "web-1", hostKey, true, fp, otherFP), http.StatusConflict},
+		"not confirmed":        {sshTargetBodyOf(t, target, false, digest, fp), http.StatusBadRequest},
+		"no fingerprints":      {sshTargetBodyOf(t, target, true, digest), http.StatusBadRequest},
+		"no review digest":     {sshTargetBodyOf(t, target, true, "", fp), http.StatusBadRequest},
+		"stale fingerprints":   {sshTargetBodyOf(t, target, true, digest, otherFP), http.StatusConflict},
+		"one fingerprint more": {sshTargetBodyOf(t, target, true, digest, fp, otherFP), http.StatusConflict},
+		// The same keys at another address, login, port, principal or longest session is not what was reviewed.
+		"address since review": {sshTargetBodyOf(t, moved, true, digest, fp), http.StatusConflict},
+		"login since review": {func() string {
+			x := target
+			x.Login = "root"
+			return sshTargetBodyOf(t, x, true, digest, fp)
+		}(), http.StatusConflict},
+		"port since review": {func() string {
+			x := target
+			x.Port = 22
+			return sshTargetBodyOf(t, x, true, digest, fp)
+		}(), http.StatusConflict},
+		"principal since review": {func() string {
+			x := target
+			x.Principal = "ops"
+			return sshTargetBodyOf(t, x, true, digest, fp)
+		}(), http.StatusConflict},
+		"session since review": {func() string {
+			x := target
+			x.MaxSessionSeconds = 8 * 3600
+			return sshTargetBodyOf(t, x, true, digest, fp)
+		}(), http.StatusConflict},
 	} {
 		if rec := call(t, h, http.MethodPost, "/api/ssh-targets", c.body, sameOriginFetch); rec.Code != c.want {
 			t.Fatalf("%s: %d %s, want %d", name, rec.Code, rec.Body, c.want)
@@ -177,7 +231,7 @@ func TestSSHTargetRegistrationNeedsAConfirmedReview(t *testing.T) {
 	if n := sshCount(t, d, `SELECT count(*) FROM ssh_targets`); n != 0 {
 		t.Fatalf("unconfirmed registrations stored %d targets", n)
 	}
-	if rec := call(t, h, http.MethodPost, "/api/ssh-targets", sshTargetBody(t, "web-1", hostKey, true, fp), sameOriginFetch); rec.Code != http.StatusCreated {
+	if rec := call(t, h, http.MethodPost, "/api/ssh-targets", sshTargetBodyOf(t, target, true, digest, fp), sameOriginFetch); rec.Code != http.StatusCreated {
 		t.Fatalf("confirmed: %d %s", rec.Code, rec.Body)
 	}
 	var keys []string
@@ -218,6 +272,18 @@ func TestSSHTargetsPage(t *testing.T) {
 			t.Errorf("empty page lacks %q", want)
 		}
 	}
+	// Nothing on the page can submit a draft natively (before or without its script): no form,
+	// no named field, no submit button.
+	reg := body[strings.Index(body, `id="register"`):]
+	reg = reg[:strings.Index(reg, "</section>")]
+	for _, bad := range []string{"<form", " name=", `type="submit"`, "<button>", "formaction"} {
+		if strings.Contains(reg, bad) {
+			t.Errorf("the register section holds %q", bad)
+		}
+	}
+	if strings.Contains(body, "<form") {
+		t.Error("the page holds a form")
+	}
 	if page.Header().Get("Cache-Control") != "no-store" {
 		t.Errorf("Cache-Control = %q", page.Header().Get("Cache-Control"))
 	}
@@ -229,11 +295,11 @@ func TestSSHTargetsPage(t *testing.T) {
 	}
 	hostKey, fp := synthHostKey(t)
 	var created struct{ ID string }
-	rec := call(t, h, http.MethodPost, "/api/ssh-targets", sshTargetBody(t, "web-1", hostKey, true, fp), sameOriginFetch)
+	rec := call(t, h, http.MethodPost, "/api/ssh-targets", sshTargetBody(t, "web-1", hostKey, fp), sameOriginFetch)
 	if rec.Code != http.StatusCreated || json.Unmarshal(rec.Body.Bytes(), &created) != nil {
 		t.Fatalf("register: %d %s", rec.Code, rec.Body)
 	}
-	if rec := call(t, h, http.MethodPost, "/api/ssh-targets", sshTargetBody(t, "web-1", hostKey, true, fp), sameOriginFetch); rec.Code != http.StatusConflict {
+	if rec := call(t, h, http.MethodPost, "/api/ssh-targets", sshTargetBody(t, "web-1", hostKey, fp), sameOriginFetch); rec.Code != http.StatusConflict {
 		t.Fatalf("duplicate: %d %s", rec.Code, rec.Body)
 	}
 	run := sshTestRun(t, d, acct.ID)
@@ -251,20 +317,21 @@ func TestSSHTargetsPage(t *testing.T) {
 	// Another account sees none of it and cannot remove it.
 	other := sessionFor(t, ts.store, extraAccountFor(t, h, "other"))
 	otherPage := call(t, h, http.MethodGet, "/ssh-targets", "", nil, other)
-	if otherPage.Code != http.StatusOK || strings.Contains(otherPage.Body.String(), created.ID) || strings.Contains(otherPage.Body.String(), fp) ||
+	if otherPage.Code != http.StatusOK || strings.Contains(otherPage.Body.String(), created.ID) || strings.Contains(otherPage.Body.String(), strings.ReplaceAll(fp, "+", "&#43;")) ||
 		!strings.Contains(otherPage.Body.String(), `id="ca-missing"`) {
 		t.Fatalf("other account's page shows this account's target or CA: %d", otherPage.Code)
 	}
 	if rec := call(t, h, http.MethodDelete, "/api/ssh-targets/"+created.ID, "", sameOriginFetch, other); rec.Code != http.StatusNotFound {
 		t.Fatalf("other account removes it: %d", rec.Code)
 	}
-	if rec := call(t, h, http.MethodPost, "/api/ssh-targets", sshTargetBody(t, "web-1", hostKey, true, fp), sameOriginFetch, other); rec.Code != http.StatusCreated {
+	if rec := call(t, h, http.MethodPost, "/api/ssh-targets", sshTargetBody(t, "web-1", hostKey, fp), sameOriginFetch, other); rec.Code != http.StatusCreated {
 		t.Fatalf("another account's own web-1: %d %s", rec.Code, rec.Body)
 	}
 
 	page = call(t, h, http.MethodGet, "/ssh-targets", "", nil)
 	body = page.Body.String()
-	for _, want := range []string{`id="ca-configured"`, created.ID, "web-1.example.com", "2222", "intelligence-target-web-1", fp, "ssh-ed25519",
+	fpHTML := strings.ReplaceAll(fp, "+", "&#43;") // as html/template writes it
+	for _, want := range []string{`id="ca-configured"`, created.ID, "web-1.example.com", "2222", "intelligence-target-web-1", fpHTML, "ssh-ed25519",
 		`data-live-grants="1"`, `data-open-sessions="1"`, "30m"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("page lacks %q", want)
@@ -293,7 +360,7 @@ func TestSSHTargetsPage(t *testing.T) {
 	}
 
 	var again struct{ ID string }
-	rec = call(t, h, http.MethodPost, "/api/ssh-targets", sshTargetBody(t, "web-1", hostKey, true, fp), sameOriginFetch)
+	rec = call(t, h, http.MethodPost, "/api/ssh-targets", sshTargetBody(t, "web-1", hostKey, fp), sameOriginFetch)
 	if rec.Code != http.StatusCreated || json.Unmarshal(rec.Body.Bytes(), &again) != nil || again.ID == created.ID {
 		t.Fatalf("register again: %d %s", rec.Code, rec.Body)
 	}

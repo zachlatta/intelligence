@@ -866,10 +866,11 @@ on the target changes but what its operator set up once.
 - **Routes** (signed-in browser session only, same-origin JSON; a host key, an API key and the run's
   own agents get 401): `POST /api/ssh-targets/review` `{"name", "address", "port", "login",
   "principal", "host_keys", "max_session_seconds"}` (200: what registering would store, each pinned
-  key's `type` and SHA256 `fingerprint`, as `ssh-keygen -l` prints it; stores nothing, contacts no
-  host), `POST /api/ssh-targets` (the same, plus `"host_keys_verified": true`, the owner's word that
-  they checked the fingerprints against the target themselves, and the reviewed `"fingerprints"`:
-  without them 400, other than the keys' 409; 201 `{"id"}`; a live target's name is unique, 409; no
+  key's `type` and SHA256 `fingerprint`, as `ssh-keygen -l` prints it, and the review's `digest`;
+  stores nothing, contacts no host), `POST /api/ssh-targets` (the same, plus `"host_keys_verified":
+  true`, the owner's word that they checked the fingerprints against the target themselves, the
+  reviewed `"fingerprints"` and its `"review_digest"`, which covers every field and key: without
+  them 400, for any other target 409; 201 `{"id"}`; a live target's name is unique, 409; no
   private key field, 400; a value that looks like a private key, token or password, in any field or
   a key's comment, 400 without repeating it), `DELETE /api/ssh-targets/{id}` (removed, its grants
   revoked; 404 when already removed or another account's),
@@ -887,7 +888,11 @@ on the target changes but what its operator set up once.
   agents then use `intelligence ssh`. It claims no connection was tested. Registering reviews the
   draft first and needs the owner's independent host-key confirmation; removing first reads, fresh,
   what it ends. A field that looks like a private key or credential is cleared in the browser and
-  never sent; the draft is never stored (no browser storage, cleared when the page is left).
+  never sent, and so is a host key line that is not a supported public key (its type's wire data,
+  checked in the browser; comments are stripped before sending). The register section is not a
+  form and names no field, so nothing submits without its script. An edit, Clear, leaving the page
+  or a newer review aborts a review in flight and its late answer is ignored. The draft is never
+  stored (no browser storage, cleared when the page is left).
   `TestSSHTargetsBrowser` (`SSH_TARGETS_BROWSER_OUT`) walks it at desktop and phone sizes.
 - **The run page's Access panel.** A V2 run's page (`/workflow-runs/{id}`; not a V1 run's, nor
   the embedded page) has an Access panel (`internal/web/ts/workflows_run/access.ts`) where the

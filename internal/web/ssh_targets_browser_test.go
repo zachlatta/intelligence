@@ -38,7 +38,7 @@ func TestSSHTargetsBrowser(t *testing.T) {
 			}
 			dbKey, dbFP := synthHostKey(t)
 			var target, grant struct{ ID string }
-			rec := call(t, h, http.MethodPost, "/api/ssh-targets", sshTargetBody(t, "db-1", dbKey, true, dbFP), sameOriginFetch)
+			rec := call(t, h, http.MethodPost, "/api/ssh-targets", sshTargetBody(t, "db-1", dbKey, dbFP), sameOriginFetch)
 			if rec.Code != http.StatusCreated || json.Unmarshal(rec.Body.Bytes(), &target) != nil {
 				t.Fatalf("db-1: %d %s", rec.Code, rec.Body)
 			}

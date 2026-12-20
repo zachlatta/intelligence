@@ -15,13 +15,80 @@ export function looksSecret(value: string): boolean {
   return PRIVATE_KEY_RE.test(value) || TOKEN_RE.test(value);
 }
 
-// looksSecretKeyLines is whether the host keys box holds (part of) a private key, or a key line
-// whose comment looks like a credential. A key's type and base64 are left out of the token check.
+// The host key types a target may pin, and what each one's wire data holds after its type.
+const KEY_TYPES = new Set(["ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521", "ssh-rsa"]);
+const ECDSA_POINT: Record<string, number> = { nistp256: 65, nistp384: 97, nistp521: 133 };
+const B64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+
+export interface KeyLine {
+  type: string;
+  // the base64 wire data
+  data: string;
+  comment: string;
+}
+
+function decodeBase64(b64: string): Uint8Array | null {
+  if (b64.length % 4 !== 0 || !B64_RE.test(b64)) return null;
+  try {
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+// wireStrings splits SSH wire data into its length-prefixed strings, or null when it does not
+// split exactly.
+function wireStrings(b: Uint8Array): Uint8Array[] | null {
+  const out: Uint8Array[] = [];
+  let off = 0;
+  while (off < b.length) {
+    if (off + 4 > b.length) return null;
+    const n = ((b[off]! << 24) >>> 0) + (b[off + 1]! << 16) + (b[off + 2]! << 8) + b[off + 3]!;
+    off += 4;
+    if (n > b.length - off) return null;
+    out.push(b.subarray(off, off + n));
+    off += n;
+  }
+  return out;
+}
+
+function ascii(b: Uint8Array | undefined): string {
+  return b ? String.fromCharCode(...b) : "";
+}
+
+// parseKeyLine is line as a supported OpenSSH public host key line (a type, wire data that is
+// that type's public key, then an optional comment), or null for anything else.
+export function parseKeyLine(line: string): KeyLine | null {
+  const fields = line.trim().split(/\s+/);
+  const [type, data] = fields;
+  if (!type || !data || !KEY_TYPES.has(type)) return null;
+  const raw = decodeBase64(data);
+  const parts = raw && wireStrings(raw);
+  if (!parts || ascii(parts[0]) !== type) return null;
+  let ok = false;
+  if (type === "ssh-ed25519") {
+    ok = parts.length === 2 && parts[1]!.length === 32;
+  } else if (type.startsWith("ecdsa-sha2-")) {
+    const curve = type.slice("ecdsa-sha2-".length);
+    ok = parts.length === 3 && ascii(parts[1]) === curve && parts[2]!.length === ECDSA_POINT[curve] && parts[2]![0] === 4;
+  } else {
+    ok = parts.length === 3 && parts[1]!.length >= 1 && parts[2]!.length >= 128; // e, then n of at least 1024 bits
+  }
+  return ok ? { type, data, comment: fields.slice(2).join(" ") } : null;
+}
+
+// looksSecretKeyLines is whether the host keys box holds (part of) a private key or anything
+// credential-shaped. Only a valid public key line's type and wire data are exempt from the
+// token check (its base64 may hold any of those shapes by chance); its comment is not, and
+// neither is any other line, in whole.
 export function looksSecretKeyLines(text: string): boolean {
   if (PRIVATE_KEY_RE.test(text)) return true;
   return keyLines(text).some((line) => {
-    const fields = line.split(/\s+/);
-    return fields.length > 2 && looksSecret(fields.slice(2).join(" "));
+    const k = parseKeyLine(line);
+    return looksSecret(k ? k.comment : line);
   });
 }
 
@@ -31,6 +98,31 @@ export function keyLines(text: string): string[] {
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter((l) => l !== "");
+}
+
+// pinnedKeys are the box's lines as the page sends them (type and wire data, comments
+// stripped), or the first line (1-based) that is not a supported public host key line.
+export function pinnedKeys(text: string): { keys: string[] } | { badLine: number } {
+  const keys: string[] = [];
+  const lines = keyLines(text);
+  for (let i = 0; i < lines.length; i++) {
+    const k = parseKeyLine(lines[i]!);
+    if (!k) return { badLine: i + 1 };
+    keys.push(k.type + " " + k.data);
+  }
+  return { keys };
+}
+
+// BadKeyLine: line (1-based) of the host keys box is not a supported public host key line.
+export class BadKeyLine extends Error {
+  readonly line: number;
+  constructor(line: number) {
+    super(
+      `Pinned host keys line ${line} is not an OpenSSH public host key line (ssh-ed25519, ecdsa-sha2-nistp256/384/521 or ssh-rsa, ` +
+        "then its base64). The box was cleared and nothing was sent: paste only the target's public key lines.",
+    );
+    this.line = line;
+  }
 }
 
 export interface TargetDraft {
@@ -54,14 +146,18 @@ export interface DraftFields {
 }
 
 // draftOf is the target the form describes. The server validates it again (and fully).
+// It throws when a host key line is not a supported public key line: nothing is sent then.
 export function draftOf(f: DraftFields): TargetDraft {
+  const pinned = pinnedKeys(f.hostKeys);
+  if ("badLine" in pinned) throw new BadKeyLine(pinned.badLine);
+  const keys = pinned.keys;
   return {
     name: f.name.trim(),
     address: f.address.trim(),
     port: Number.parseInt(f.port, 10) || 0,
     login: f.login.trim(),
     principal: f.principal.trim(),
-    host_keys: keyLines(f.hostKeys),
+    host_keys: keys,
     max_session_seconds: Math.round((Number.parseFloat(f.maxMinutes) || 0) * 60),
   };
 }

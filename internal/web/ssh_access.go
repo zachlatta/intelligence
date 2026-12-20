@@ -22,11 +22,20 @@ func (a *app) sshAccessRoutes(mux *http.ServeMux) {
 
 // sshTargetRequest is a target as the owner registers it: the target (never a private key: an
 // unknown field is 400), their confirmation that they checked its host keys themselves, and the
-// fingerprints they reviewed (POST /api/ssh-targets/review), which must be the keys' exactly.
+// fingerprints and digest of the review they confirmed (POST /api/ssh-targets/review), which must
+// be this target's exactly: every field and every key.
 type sshTargetRequest struct {
 	secretbroker.SSHTarget
 	HostKeysVerified bool     `json:"host_keys_verified"`
 	Fingerprints     []string `json:"fingerprints"`
+	ReviewDigest     string   `json:"review_digest"`
+}
+
+// sshTargetReviewed is POST /api/ssh-targets/review's answer: the review and its digest, which
+// registering it must send back.
+type sshTargetReviewed struct {
+	secretbroker.SSHTargetReview
+	Digest string `json:"digest"`
 }
 
 // reviewSSHTarget is POST /api/ssh-targets/review: a secretbroker.SSHTarget → 200
@@ -44,13 +53,13 @@ func (a *app) reviewSSHTarget(_ viewer) http.HandlerFunc {
 			return
 		}
 		w.Header().Set("Cache-Control", "no-store")
-		writeJSONStatus(w, http.StatusOK, review)
+		writeJSONStatus(w, http.StatusOK, sshTargetReviewed{review, review.Digest()})
 	}
 }
 
 // createSSHTarget is POST /api/ssh-targets: an sshTargetRequest → 201 {"id"}. Without
-// host_keys_verified it is 400; with fingerprints other than the keys' (a draft changed since
-// its review) 409, as for a live target's name already taken.
+// host_keys_verified, fingerprints or review_digest it is 400; when they are not this target's
+// (a draft changed since its review) 409, as for a live target's name already taken.
 func (a *app) createSSHTarget(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var t sshTargetRequest
@@ -69,8 +78,11 @@ func (a *app) createSSHTarget(v viewer) http.HandlerFunc {
 		case len(t.Fingerprints) == 0:
 			http.Error(w, "fingerprints: the host keys' fingerprints you reviewed (POST /api/ssh-targets/review)", http.StatusBadRequest)
 			return
-		case !slices.Equal(t.Fingerprints, review.Fingerprints()):
-			http.Error(w, "the host keys are not the ones you reviewed: review them again", http.StatusConflict)
+		case t.ReviewDigest == "":
+			http.Error(w, "review_digest: the digest of the review you confirmed (POST /api/ssh-targets/review)", http.StatusBadRequest)
+			return
+		case !slices.Equal(t.Fingerprints, review.Fingerprints()) || t.ReviewDigest != review.Digest():
+			http.Error(w, "the target is not the one you reviewed: review it again", http.StatusConflict)
 			return
 		}
 		id, err := a.secretAdmin.CreateSSHTarget(r.Context(), v.acct.ID, v.acct.Username, t.SSHTarget)

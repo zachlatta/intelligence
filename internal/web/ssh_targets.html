@@ -72,7 +72,7 @@
 <h2 class="section-title" id="targets">Targets</h2>
 <div id="ssh-targets">
 {{range .Targets}}
-<article class="card target" data-target-id="{{.ID}}" data-target-name="{{.Name}}">
+<article class="card target" id="target-{{.ID}}" data-target-id="{{.ID}}" data-target-name="{{.Name}}">
   <div class="target-head"><h3>{{.Name}}</h3><span class="badge">{{if .LiveGrants}}{{.LiveGrants}} live grant{{if ne .LiveGrants 1}}s{{end}}{{else}}no live grant{{end}}</span>
     {{if .OpenSessions}}<span class="badge red">{{.OpenSessions}} open session{{if ne .OpenSessions 1}}s{{end}}</span>{{end}}
     <span class="grow"></span>
@@ -96,26 +96,29 @@
 </div>
 
 <h2 class="section-title" id="register-title">Register a target</h2>
-<form id="register" class="card form" autocomplete="off" novalidate>
+<section id="register" class="card form" aria-labelledby="register-title">
+  {{/* Not a <form>, and no field has a name: nothing here can be submitted natively (before or
+       without ssh_targets.js), so no draft can reach a URL or a request but through the review. */}}
+  <noscript><p class="progress warn">This page needs JavaScript to review and register a target; without it nothing you type here is sent anywhere.</p></noscript>
   <p class="public-only"><b>Public metadata only.</b> Never paste a private key, passphrase, password or token here: the page refuses one, clears the field and sends nothing. Nothing you type is saved until you confirm, and nothing is kept in this browser.</p>
   <div class="fields">
     <div><label for="ssh-name">Name <span class="meta">(agents use it: lower-case, digits, . _ -)</span></label>
-      <input id="ssh-name" name="name" maxlength="63" placeholder="web-1" autocomplete="off" autocapitalize="none" spellcheck="false" required></div>
+      <input id="ssh-name" maxlength="63" placeholder="web-1" autocomplete="off" autocapitalize="none" spellcheck="false"></div>
     <div><label for="ssh-address">Address <span class="meta">(host name or IP)</span></label>
-      <input id="ssh-address" name="address" maxlength="253" placeholder="web-1.example.com" autocomplete="off" autocapitalize="none" spellcheck="false" required></div>
+      <input id="ssh-address" maxlength="253" placeholder="web-1.example.com" autocomplete="off" autocapitalize="none" spellcheck="false"></div>
     <div><label for="ssh-port">Port</label>
-      <input id="ssh-port" name="port" type="number" min="1" max="65535" value="22" autocomplete="off" required></div>
+      <input id="ssh-port" type="number" min="1" max="65535" value="22" autocomplete="off"></div>
     <div><label for="ssh-login">Login <span class="meta">(Unix user)</span></label>
-      <input id="ssh-login" name="login" maxlength="32" placeholder="ops" autocomplete="off" autocapitalize="none" spellcheck="false" required></div>
+      <input id="ssh-login" maxlength="32" placeholder="ops" autocomplete="off" autocapitalize="none" spellcheck="false"></div>
     <div><label for="ssh-principal">Principal <span class="meta">(empty: the login)</span></label>
-      <input id="ssh-principal" name="principal" maxlength="128" placeholder="intelligence-target-web-1" autocomplete="off" autocapitalize="none" spellcheck="false"></div>
+      <input id="ssh-principal" maxlength="128" placeholder="intelligence-target-web-1" autocomplete="off" autocapitalize="none" spellcheck="false"></div>
     <div><label for="ssh-max">Longest session <span class="meta">(minutes, up to 480)</span></label>
-      <input id="ssh-max" name="max_minutes" type="number" min="1" max="480" value="60" autocomplete="off" required></div>
+      <input id="ssh-max" type="number" min="1" max="480" value="60" autocomplete="off"></div>
   </div>
   <label for="ssh-hostkeys">Pinned host keys <span class="meta">(one to eight OpenSSH <b>public</b> key lines, as in the target's <code>/etc/ssh/ssh_host_*_key.pub</code>; one per line)</span></label>
-  <textarea id="ssh-hostkeys" name="host_keys" placeholder="ssh-ed25519 AAAAC3Nza... (a public key line)" autocomplete="off" autocapitalize="none" spellcheck="false" required></textarea>
-  <div class="form-actions"><button class="btn primary" type="submit" id="ssh-review-btn">Review</button>
-    <button class="btn" type="button" id="ssh-clear">Clear</button></div>
+  <textarea id="ssh-hostkeys" placeholder="ssh-ed25519 AAAAC3Nza... (a public key line)" autocomplete="off" autocapitalize="none" spellcheck="false"></textarea>
+  <div class="form-actions"><button class="btn primary" type="button" id="ssh-review-btn" disabled>Review</button>
+    <button class="btn" type="button" id="ssh-clear" disabled>Clear</button></div>
   <div class="review" id="ssh-review" hidden>
     <h3>Check before you register</h3>
     <p class="meta">This is exactly what would be stored. Key comments are dropped.</p>
@@ -125,7 +128,7 @@
     <div class="form-actions"><button class="btn primary" type="button" id="ssh-register-btn" disabled>Register target</button>
       <button class="btn" type="button" id="ssh-edit-btn">Edit</button></div>
   </div>
-</form>
+</section>
 
 {{if .Removed}}
 <h2 class="section-title">Removed targets</h2>

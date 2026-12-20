@@ -62,6 +62,26 @@ with sync_playwright() as p:
             print(f"SKIP: chromium does not start: {exc}")
             sys.exit(77)
 
+    # Without JavaScript nothing on the page can send a draft: no form, no named field, no submit.
+    nojs = browser.new_context(viewport=size, java_script_enabled=False)
+    nojs.add_cookies([{"name": cookie_name, "value": cookie_val, "domain": host, "path": "/"}])
+    np = nojs.new_page()
+    nojs_sent = []
+    np.goto(base + "/ssh-targets")
+    np.on("request", lambda req: nojs_sent.append((req.method, req.url, req.post_data or "")))
+    url_before = np.url
+    np.fill("#ssh-name", "web-1")
+    np.fill("#ssh-address", "web-1.example.com")
+    np.fill("#ssh-hostkeys", private_key)
+    np.press("#ssh-name", "Enter")
+    np.press("#ssh-address", "Enter")
+    np.locator("#ssh-review-btn").click(force=True)
+    np.wait_for_timeout(500)
+    assert np.url == url_before, f"the draft navigated without JS: {np.url}"
+    assert not nojs_sent, f"requests without JS: {nojs_sent}"
+    assert np.locator("form").count() == 0
+    nojs.close()
+
     ctx = browser.new_context(viewport=size, device_scale_factor=2, color_scheme="light",
                               is_mobile=viewport == "phone", has_touch=viewport == "phone")
     ctx.add_cookies([{"name": cookie_name, "value": cookie_val, "domain": host, "path": "/"}])
@@ -113,11 +133,65 @@ with sync_playwright() as p:
     assert storage == 0, f"the page kept {storage} items in browser storage"
 
     # An invalid public key: refused by the server, without repeating it.
-    fill_draft("web-1", "ssh-ed25519 AAAAnotbase64")
-    page.locator("#ssh-review-btn").click()
-    expect(progress).to_contain_text("Not taken: host_keys")
-    assert "AAAAnotbase64" not in progress.inner_text()
-    expect(page.locator("#ssh-review")).to_be_hidden()
+    for bad in ["ssh-ed25519 AAAAnotbase64", "hunter2hunter2", "passphrase: correct horse"]:
+        before = len(sent)
+        fill_draft("web-1", bad)
+        page.locator("#ssh-review-btn").click()
+        expect(progress).to_contain_text("nothing was sent")
+        assert bad not in progress.inner_text()
+        assert all(bad not in u and bad not in b for _, u, b in sent), f"{bad!r} left the browser"
+        expect(page.locator("#ssh-hostkeys")).to_have_value("")
+        expect(page.locator("#ssh-review")).to_be_hidden()
+        assert len(sent) == before, f"{bad!r} reached the network"
+
+    # A review answer held until after the draft changed fills nothing and cannot be registered:
+    # after an edit, after Clear, after a newer review.
+    held = []
+    page.route("**/api/ssh-targets/review", lambda route: held.append(route))
+
+    def release_all():
+        while held:
+            r = held.pop(0)
+            try:
+                r.continue_()
+            except Exception:
+                pass  # the page aborted it, as it should
+        page.wait_for_timeout(500)
+
+    for invalidate in ["edit", "clear", "newer review"]:
+        fill_draft("web-1", host_key)
+        page.locator("#ssh-review-btn").click()
+        page.wait_for_timeout(300)
+        assert len(held) == 1, (invalidate, held)
+        if invalidate == "edit":
+            page.fill("#ssh-address", "198.51.100.10")
+        elif invalidate == "clear":
+            page.locator("#ssh-clear").click()
+        else:
+            first = held.pop(0)
+            page.fill("#ssh-address", "198.51.100.10")
+            page.unroute("**/api/ssh-targets/review")
+            page.locator("#ssh-review-btn").click()
+            expect(page.locator("#ssh-review")).to_contain_text("198.51.100.10")
+            try:
+                first.continue_()
+            except Exception:
+                pass
+            page.wait_for_timeout(500)
+            expect(page.locator("#ssh-review")).to_contain_text("198.51.100.10")
+            expect(page.locator("#ssh-review")).not_to_contain_text("web-1.example.com")
+            page.route("**/api/ssh-targets/review", lambda route: held.append(route))
+            page.locator("#ssh-clear").click()
+            continue
+        release_all()
+        expect(page.locator("#ssh-review")).to_be_hidden()
+        expect(page.locator("#ssh-register-btn")).to_be_disabled()
+        if invalidate == "clear":
+            expect(page.locator("#ssh-name")).to_have_value("")
+        else:
+            expect(page.locator("#ssh-address")).to_have_value("198.51.100.10")
+        page.locator("#ssh-clear").click()
+    page.unroute("**/api/ssh-targets/review")
 
     # Review, confirm, register.
     fill_draft("web-1", host_key + " root@web-1")
@@ -128,6 +202,9 @@ with sync_playwright() as p:
     expect(review).to_contain_text("web-1.example.com port 2222")
     expect(review).to_contain_text("30m")
     assert "root@web-1" not in review.inner_text(), "the review shows the dropped key comment"
+    review_bodies = [b for m, u, b in sent if m == "POST" and u.endswith("/api/ssh-targets/review")]
+    assert review_bodies and host_key.split()[1] in review_bodies[-1], "no review request with the key"
+    assert all("root@web-1" not in b for b in review_bodies), "a key comment left the browser"
     expect(page.locator("#ssh-register-btn")).to_be_disabled()
     page.locator("#ssh-verified").check()
     expect(page.locator("#ssh-register-btn")).to_be_enabled()
@@ -190,8 +267,9 @@ with sync_playwright() as p:
     page.evaluate("() => window.scrollTo(0, 0)")
     shot(page, "final")
 
+    assert any(m == "POST" and u.endswith("/api/ssh-targets/review") for m, u, _ in sent), "no review was exercised"
     for method, url, body in sent:
-        for needle in ["PRIVATE KEY", private_key.splitlines()[1], "ghp_A1b2"]:
+        for needle in ["PRIVATE KEY", private_key.splitlines()[1], "ghp_A1b2", "correct horse", "hunter2", "root@"]:
             assert needle not in body, f"{method} {url} carried a secret"
     assert not foreign, f"requests left the local server: {foreign}"
     assert not errors, f"page errors: {errors}"

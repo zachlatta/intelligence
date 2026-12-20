@@ -2,6 +2,9 @@ package secretbroker
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -357,6 +360,15 @@ func (r SSHTargetReview) Fingerprints() []string {
 		out[i] = k.Fingerprint
 	}
 	return out
+}
+
+// Digest binds a confirmation to this exact review: every field and every pinned key, in order.
+// Registering checks the request's review against it, so a confirmation of one target never
+// registers another (another address, login, port, principal, longest session or key).
+func (r SSHTargetReview) Digest() string {
+	b, _ := json.Marshal(r) // a struct of strings and numbers always marshals
+	sum := sha256.Sum256(b)
+	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
 // ReviewSSHTarget validates t as CreateSSHTarget would and returns what it would store. It reads

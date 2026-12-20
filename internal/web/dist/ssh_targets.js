@@ -77,25 +77,102 @@
   function looksSecret(value) {
     return PRIVATE_KEY_RE.test(value) || TOKEN_RE.test(value);
   }
+  var KEY_TYPES = new Set(["ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521", "ssh-rsa"]);
+  var ECDSA_POINT = { nistp256: 65, nistp384: 97, nistp521: 133 };
+  var B64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+  function decodeBase64(b64) {
+    if (b64.length % 4 !== 0 || !B64_RE.test(b64))
+      return null;
+    try {
+      const bin = atob(b64);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0;i < bin.length; i++)
+        out[i] = bin.charCodeAt(i);
+      return out;
+    } catch {
+      return null;
+    }
+  }
+  function wireStrings(b) {
+    const out = [];
+    let off = 0;
+    while (off < b.length) {
+      if (off + 4 > b.length)
+        return null;
+      const n = (b[off] << 24 >>> 0) + (b[off + 1] << 16) + (b[off + 2] << 8) + b[off + 3];
+      off += 4;
+      if (n > b.length - off)
+        return null;
+      out.push(b.subarray(off, off + n));
+      off += n;
+    }
+    return out;
+  }
+  function ascii(b) {
+    return b ? String.fromCharCode(...b) : "";
+  }
+  function parseKeyLine(line) {
+    const fields = line.trim().split(/\s+/);
+    const [type, data] = fields;
+    if (!type || !data || !KEY_TYPES.has(type))
+      return null;
+    const raw = decodeBase64(data);
+    const parts = raw && wireStrings(raw);
+    if (!parts || ascii(parts[0]) !== type)
+      return null;
+    let ok = false;
+    if (type === "ssh-ed25519") {
+      ok = parts.length === 2 && parts[1].length === 32;
+    } else if (type.startsWith("ecdsa-sha2-")) {
+      const curve = type.slice("ecdsa-sha2-".length);
+      ok = parts.length === 3 && ascii(parts[1]) === curve && parts[2].length === ECDSA_POINT[curve] && parts[2][0] === 4;
+    } else {
+      ok = parts.length === 3 && parts[1].length >= 1 && parts[2].length >= 128;
+    }
+    return ok ? { type, data, comment: fields.slice(2).join(" ") } : null;
+  }
   function looksSecretKeyLines(text) {
     if (PRIVATE_KEY_RE.test(text))
       return true;
     return keyLines(text).some((line) => {
-      const fields = line.split(/\s+/);
-      return fields.length > 2 && looksSecret(fields.slice(2).join(" "));
+      const k = parseKeyLine(line);
+      return looksSecret(k ? k.comment : line);
     });
   }
   function keyLines(text) {
     return text.split(/\r?\n/).map((l) => l.trim()).filter((l) => l !== "");
   }
+  function pinnedKeys(text) {
+    const keys = [];
+    const lines = keyLines(text);
+    for (let i = 0;i < lines.length; i++) {
+      const k = parseKeyLine(lines[i]);
+      if (!k)
+        return { badLine: i + 1 };
+      keys.push(k.type + " " + k.data);
+    }
+    return { keys };
+  }
+
+  class BadKeyLine extends Error {
+    line;
+    constructor(line) {
+      super(`Pinned host keys line ${line} is not an OpenSSH public host key line (ssh-ed25519, ecdsa-sha2-nistp256/384/521 or ssh-rsa, ` + "then its base64). The box was cleared and nothing was sent: paste only the target's public key lines.");
+      this.line = line;
+    }
+  }
   function draftOf(f) {
+    const pinned = pinnedKeys(f.hostKeys);
+    if ("badLine" in pinned)
+      throw new BadKeyLine(pinned.badLine);
+    const keys = pinned.keys;
     return {
       name: f.name.trim(),
       address: f.address.trim(),
       port: Number.parseInt(f.port, 10) || 0,
       login: f.login.trim(),
       principal: f.principal.trim(),
-      host_keys: keyLines(f.hostKeys),
+      host_keys: keys,
       max_session_seconds: Math.round((Number.parseFloat(f.maxMinutes) || 0) * 60)
     };
   }
@@ -157,252 +234,320 @@
     }
   }
 
-  // internal/web/ts/ssh_targets.ts
-  var progress = document.getElementById("ssh-progress");
-  var form = document.getElementById("register");
-  var reviewBox = document.getElementById("ssh-review");
-  var reviewFields = document.getElementById("ssh-review-fields");
-  var verified = document.getElementById("ssh-verified");
-  var registerBtn = document.getElementById("ssh-register-btn");
-  function say(text, warn = false) {
-    if (!progress)
-      return;
-    progress.textContent = text;
-    progress.className = warn ? "progress warn" : "progress meta";
-  }
-  function statusOf(err) {
-    if (err instanceof APIError)
-      return [err.status, err.message];
-    return [0, ""];
-  }
-  function input(name) {
-    return form?.querySelector(`[name="${name}"]`) ?? null;
-  }
-  function value(name) {
-    return input(name)?.value ?? "";
-  }
-  var reviewed = null;
-  function dropReview() {
-    reviewed = null;
-    if (reviewBox)
-      reviewBox.hidden = true;
-    if (verified)
-      verified.checked = false;
-    if (registerBtn)
-      registerBtn.disabled = true;
-    reviewFields?.replaceChildren();
-  }
-  function clearForm() {
-    form?.reset();
-    dropReview();
-  }
+  // internal/web/ts/lib/sshtargets_page.ts
   var SECRET_WARNING = "That looked like a private key, passphrase, password or token, so the field was cleared and nothing was sent. " + "A target is public metadata only: paste the target's public host key lines (ssh-ed25519 AAAA...).";
-  function refuseSecrets() {
-    let found = false;
-    for (const name of ["name", "address", "login", "principal"]) {
-      const el = input(name);
-      if (el && looksSecret(el.value)) {
-        el.value = "";
+  var FIELDS = ["ssh-name", "ssh-address", "ssh-port", "ssh-login", "ssh-principal", "ssh-max", "ssh-hostkeys"];
+  var DEFAULTS = { "ssh-port": "22", "ssh-max": "60" };
+  function mountSSHTargets(doc, deps) {
+    const box = doc.getElementById("register");
+    const progress = doc.getElementById("ssh-progress");
+    const reviewBox = doc.getElementById("ssh-review");
+    const reviewFields = doc.getElementById("ssh-review-fields");
+    const verified = doc.getElementById("ssh-verified");
+    const reviewBtn = doc.getElementById("ssh-review-btn");
+    const registerBtn = doc.getElementById("ssh-register-btn");
+    const clearBtn = doc.getElementById("ssh-clear");
+    if (!box || !reviewBox || !reviewFields || !verified || !reviewBtn || !registerBtn)
+      return null;
+    const field = (id) => doc.getElementById(id);
+    const value = (id) => field(id)?.value ?? "";
+    function say(text, warn = false) {
+      if (!progress)
+        return;
+      progress.textContent = text;
+      progress.className = warn ? "progress warn" : "progress meta";
+    }
+    let generation = 0;
+    let inflight = null;
+    let reviewed = null;
+    let registering = false;
+    function invalidate() {
+      generation++;
+      inflight?.abort();
+      inflight = null;
+      reviewed = null;
+      reviewBox.hidden = true;
+      verified.checked = false;
+      registerBtn.disabled = true;
+      reviewFields.replaceChildren();
+    }
+    function clear() {
+      invalidate();
+      for (const id of FIELDS) {
+        const f = field(id);
+        if (f)
+          f.value = DEFAULTS[id] ?? "";
+      }
+    }
+    function refuseSecrets() {
+      let found = false;
+      for (const id of ["ssh-name", "ssh-address", "ssh-login", "ssh-principal"]) {
+        const f = field(id);
+        if (f && looksSecret(f.value)) {
+          f.value = "";
+          found = true;
+        }
+      }
+      const keys = field("ssh-hostkeys");
+      if (keys && looksSecretKeyLines(keys.value)) {
+        keys.value = "";
         found = true;
       }
+      if (found) {
+        invalidate();
+        say(SECRET_WARNING, true);
+      }
+      return found;
     }
-    const keys = input("host_keys");
-    if (keys && looksSecretKeyLines(keys.value)) {
-      keys.value = "";
-      found = true;
+    function row(label, text, mono = true) {
+      const dt = doc.createElement("dt");
+      dt.textContent = label;
+      const dd = doc.createElement("dd");
+      if (mono) {
+        const code = doc.createElement("code");
+        code.textContent = text;
+        dd.append(code);
+      } else {
+        dd.textContent = text;
+      }
+      reviewFields.append(dt, dd);
     }
-    if (found) {
-      dropReview();
-      say(SECRET_WARNING, true);
-    }
-    return found;
-  }
-  function row(dl, label, text, mono = true) {
-    const dt = document.createElement("dt");
-    dt.textContent = label;
-    const dd = document.createElement("dd");
-    if (mono) {
-      const code = document.createElement("code");
-      code.textContent = text;
-      dd.append(code);
-    } else {
-      dd.textContent = text;
-    }
-    dl.append(dt, dd);
-  }
-  function showReview(r) {
-    if (!reviewFields || !reviewBox)
-      return;
-    reviewFields.replaceChildren();
-    row(reviewFields, "Name", r.name);
-    row(reviewFields, "Destination", r.address + " port " + r.port);
-    row(reviewFields, "Login", r.login);
-    row(reviewFields, "Principal", r.principal);
-    row(reviewFields, "Longest session", sessionText(r.max_session_seconds), false);
-    const dt = document.createElement("dt");
-    dt.textContent = "Pinned host keys";
-    const dd = document.createElement("dd");
-    const list = document.createElement("ul");
-    list.className = "fp-list";
-    for (const k of r.host_keys) {
-      const li = document.createElement("li");
-      const type = document.createElement("span");
-      type.className = "meta";
-      type.textContent = k.type + " ";
-      const fp = document.createElement("span");
-      fp.className = "fp";
-      fp.textContent = k.fingerprint;
-      li.append(type, fp);
-      list.append(li);
-    }
-    dd.append(list);
-    reviewFields.append(dt, dd);
-    reviewBox.hidden = false;
-    if (verified)
+    function showReview(r) {
+      reviewFields.replaceChildren();
+      row("Name", r.name);
+      row("Destination", r.address + " port " + r.port);
+      row("Login", r.login);
+      row("Principal", r.principal);
+      row("Longest session", sessionText(r.max_session_seconds), false);
+      const dt = doc.createElement("dt");
+      dt.textContent = "Pinned host keys";
+      const dd = doc.createElement("dd");
+      const list = doc.createElement("ul");
+      list.className = "fp-list";
+      for (const k of r.host_keys) {
+        const li = doc.createElement("li");
+        const type = doc.createElement("span");
+        type.className = "meta";
+        type.textContent = k.type + " ";
+        const fp = doc.createElement("span");
+        fp.className = "fp";
+        fp.textContent = k.fingerprint;
+        li.append(type, fp);
+        list.append(li);
+      }
+      dd.append(list);
+      reviewFields.append(dt, dd);
+      reviewBox.hidden = false;
       verified.checked = false;
-    if (registerBtn)
       registerBtn.disabled = true;
-  }
-  async function review() {
-    dropReview();
-    if (refuseSecrets())
-      return;
-    const draft = draftOf({
-      name: value("name"),
-      address: value("address"),
-      port: value("port"),
-      login: value("login"),
-      principal: value("principal"),
-      maxMinutes: value("max_minutes"),
-      hostKeys: value("host_keys")
-    });
-    say("Checking the draft (nothing is stored, and no host is contacted)…");
-    try {
-      const r = await fetchJSON("POST", "/api/ssh-targets/review", draft, { redirectOnUnauthorized: true });
-      reviewed = { draft, fingerprints: r.host_keys.map((k) => k.fingerprint) };
-      showReview(r);
-      say("Check every value and fingerprint below, then confirm.");
-      reviewBox?.scrollIntoView({ block: "nearest" });
-    } catch (err) {
-      const [status, text] = statusOf(err);
-      say(errorText("review", status, text), true);
     }
-  }
-  async function register() {
-    if (!reviewed || !verified?.checked) {
-      say("Review the target and confirm you checked its host keys first.", true);
-      return;
-    }
-    const { draft, fingerprints } = reviewed;
-    if (registerBtn)
-      registerBtn.disabled = true;
-    try {
-      await fetchJSON("POST", "/api/ssh-targets", { ...draft, host_keys_verified: true, fingerprints }, { redirectOnUnauthorized: true });
-      clearForm();
-      say("Registered " + draft.name + ". It grants no access by itself: a run still needs its own grant.");
-      location.reload();
-    } catch (err) {
-      const [status, text] = statusOf(err);
-      say(errorText("register", status, text), true);
-      if (status === 409)
-        dropReview();
-      else if (registerBtn)
-        registerBtn.disabled = !verified?.checked;
-    }
-  }
-  async function askRemove(b) {
-    const card = b.closest("article.target");
-    const box = card?.querySelector("[data-impact]");
-    const text = box?.querySelector("[data-impact-text]");
-    if (!card || !box || !text)
-      return;
-    const id = b.dataset.id ?? "";
-    const name = b.dataset.name ?? "";
-    b.disabled = true;
-    say("Reading what removing " + name + " would end…");
-    try {
-      const impact = impactOf(await querySQLRows(impactSQL(id), { redirectOnUnauthorized: true }));
-      if (!impact || !impact.live) {
-        say(errorText("remove", 404, ""), true);
-        setTimeout(() => location.reload(), 1500);
+    async function review() {
+      invalidate();
+      if (refuseSecrets())
+        return;
+      let draft;
+      try {
+        draft = draftOf({
+          name: value("ssh-name"),
+          address: value("ssh-address"),
+          port: value("ssh-port"),
+          login: value("ssh-login"),
+          principal: value("ssh-principal"),
+          maxMinutes: value("ssh-max"),
+          hostKeys: value("ssh-hostkeys")
+        });
+      } catch (err) {
+        if (!(err instanceof BadKeyLine))
+          throw err;
+        const keys = field("ssh-hostkeys");
+        if (keys)
+          keys.value = "";
+        say(err.message, true);
         return;
       }
-      text.textContent = impactText(name, impact);
-      box.hidden = false;
-      say("");
-    } catch (err) {
-      const [status, msg] = statusOf(err);
-      say(errorText("remove", status, msg), true);
-    } finally {
-      b.disabled = false;
-    }
-  }
-  async function confirmRemove(b) {
-    const id = b.dataset.id ?? "";
-    const name = b.dataset.name ?? "";
-    b.disabled = true;
-    try {
-      await fetchJSON("DELETE", "/api/ssh-targets/" + encodeURIComponent(id), undefined, { redirectOnUnauthorized: true });
-      say("Removed " + name + ": its grants are revoked and its sessions end.");
-      location.reload();
-    } catch (err) {
-      const [status, msg] = statusOf(err);
-      say(errorText("remove", status, msg), true);
-      if (status === 404)
-        setTimeout(() => location.reload(), 1500);
-      b.disabled = false;
-    }
-  }
-  form?.addEventListener("submit", (e) => {
-    e.preventDefault();
-    review();
-  });
-  form?.addEventListener("input", (e) => {
-    if (e.target === verified) {
-      if (registerBtn)
-        registerBtn.disabled = !(verified?.checked && reviewed);
-      return;
-    }
-    if (!refuseSecrets() && reviewed) {
-      dropReview();
-      say("Changed since its review: review it again.");
-    }
-  });
-  document.getElementById("ssh-clear")?.addEventListener("click", () => {
-    clearForm();
-    say("");
-  });
-  document.getElementById("ssh-edit-btn")?.addEventListener("click", () => {
-    dropReview();
-    input("name")?.focus();
-  });
-  registerBtn?.addEventListener("click", () => void register());
-  window.addEventListener("pagehide", clearForm);
-  window.addEventListener("pageshow", (e) => {
-    if (e.persisted)
-      clearForm();
-  });
-  document.addEventListener("click", (e) => {
-    const target = e.target;
-    if (!(target instanceof Element))
-      return;
-    const b = target.closest("button[data-act]");
-    if (!b)
-      return;
-    switch (b.dataset.act) {
-      case "remove":
-        askRemove(b);
-        break;
-      case "confirm-remove":
-        confirmRemove(b);
-        break;
-      case "cancel-remove": {
-        const box = b.closest("[data-impact]");
-        if (box)
-          box.hidden = true;
-        say("Kept.");
-        break;
+      if (draft.host_keys.length === 0) {
+        say("Paste at least one of the target's public host key lines first: nothing was sent.", true);
+        return;
+      }
+      const mine = generation;
+      const ctl = new AbortController;
+      inflight = ctl;
+      say("Checking the draft (nothing is stored, and no host is contacted)…");
+      try {
+        const answer = await deps.review(draft, ctl.signal);
+        if (mine !== generation)
+          return;
+        inflight = null;
+        reviewed = { draft, answer };
+        showReview(answer);
+        say("Check every value and fingerprint below, then confirm.");
+        reviewBox.scrollIntoView?.({ block: "nearest" });
+      } catch (err) {
+        if (mine !== generation)
+          return;
+        inflight = null;
+        const e = deps.errorOf(err);
+        if (e)
+          say(errorText("review", e.status, e.text), true);
       }
     }
+    async function register() {
+      const confirmed = reviewed;
+      if (!confirmed || !verified.checked || registering) {
+        say("Review the target and confirm you checked its host keys first.", true);
+        return;
+      }
+      const mine = generation;
+      registering = true;
+      registerBtn.disabled = true;
+      try {
+        const { id } = await deps.register({
+          ...confirmed.draft,
+          host_keys_verified: true,
+          fingerprints: confirmed.answer.host_keys.map((k) => k.fingerprint),
+          review_digest: confirmed.answer.digest
+        });
+        clear();
+        say(`Registered ${confirmed.draft.name} (ID ${id}). It grants no access by itself: a run still needs its own grant.`);
+        deps.go("/ssh-targets#target-" + encodeURIComponent(id));
+      } catch (err) {
+        const e = deps.errorOf(err);
+        if (e)
+          say(errorText("register", e.status, e.text), true);
+        if (!e || e.status === 409 || mine !== generation)
+          invalidate();
+        else
+          registerBtn.disabled = !verified.checked;
+      } finally {
+        registering = false;
+      }
+    }
+    async function askRemove(b) {
+      const card = b.closest("article.target");
+      const impactBox = card?.querySelector("[data-impact]");
+      const text = impactBox?.querySelector("[data-impact-text]");
+      if (!card || !impactBox || !text)
+        return;
+      const id = b.dataset.id ?? "";
+      const name = b.dataset.name ?? "";
+      b.disabled = true;
+      say("Reading what removing " + name + " would end…");
+      try {
+        const impact = await deps.impact(id);
+        if (!impact || !impact.live) {
+          say(errorText("remove", 404, ""), true);
+          deps.later(() => deps.go(), 1500);
+          return;
+        }
+        text.textContent = impactText(name, impact);
+        impactBox.hidden = false;
+        say("");
+      } catch (err) {
+        const e = deps.errorOf(err);
+        if (e)
+          say(errorText("remove", e.status, e.text), true);
+      } finally {
+        b.disabled = false;
+      }
+    }
+    async function confirmRemove(b) {
+      const id = b.dataset.id ?? "";
+      const name = b.dataset.name ?? "";
+      b.disabled = true;
+      try {
+        await deps.remove(id);
+        say("Removed " + name + ": its grants are revoked and its sessions end.");
+        deps.go();
+      } catch (err) {
+        const e = deps.errorOf(err);
+        if (e)
+          say(errorText("remove", e.status, e.text), true);
+        if (e?.status === 404)
+          deps.later(() => deps.go(), 1500);
+        b.disabled = false;
+      }
+    }
+    box.addEventListener("input", (e) => {
+      if (e.target === verified) {
+        registerBtn.disabled = !(verified.checked && reviewed);
+        return;
+      }
+      const had = reviewed !== null || inflight !== null;
+      if (!refuseSecrets()) {
+        invalidate();
+        if (had)
+          say("Changed since its review: review it again.");
+      }
+    });
+    box.addEventListener("keydown", (e) => {
+      const t = e.target;
+      if (e.key === "Enter" && t instanceof HTMLElement && t.tagName === "INPUT" && t !== verified) {
+        e.preventDefault();
+        review();
+      }
+    });
+    reviewBtn.addEventListener("click", () => void review());
+    registerBtn.addEventListener("click", () => void register());
+    clearBtn?.addEventListener("click", () => {
+      clear();
+      say("");
+    });
+    doc.getElementById("ssh-edit-btn")?.addEventListener("click", () => {
+      invalidate();
+      field("ssh-name")?.focus();
+    });
+    doc.addEventListener("click", (e) => {
+      const target = e.target;
+      if (!(target instanceof Element))
+        return;
+      const b = target.closest("button[data-act]");
+      if (!b)
+        return;
+      switch (b.dataset.act) {
+        case "remove":
+          askRemove(b);
+          break;
+        case "confirm-remove":
+          confirmRemove(b);
+          break;
+        case "cancel-remove": {
+          const impactBox = b.closest("[data-impact]");
+          if (impactBox)
+            impactBox.hidden = true;
+          say("Kept.");
+          break;
+        }
+      }
+    });
+    reviewBtn.disabled = false;
+    if (clearBtn)
+      clearBtn.disabled = false;
+    return { review, register, clear };
+  }
+
+  // internal/web/ts/ssh_targets.ts
+  var page = mountSSHTargets(document, {
+    review: (draft, signal) => fetchJSON("POST", "/api/ssh-targets/review", draft, { redirectOnUnauthorized: true, signal }),
+    register: (req) => fetchJSON("POST", "/api/ssh-targets", req, { redirectOnUnauthorized: true }),
+    impact: async (id) => impactOf(await querySQLRows(impactSQL(id), { redirectOnUnauthorized: true })),
+    remove: (id) => fetchJSON("DELETE", "/api/ssh-targets/" + encodeURIComponent(id), undefined, { redirectOnUnauthorized: true }),
+    errorOf: (err) => {
+      if (err instanceof DOMException && err.name === "AbortError")
+        return null;
+      if (err instanceof APIError)
+        return { status: err.status, text: err.message };
+      return { status: 0, text: "" };
+    },
+    go: (url) => {
+      if (url)
+        location.replace(url);
+      location.reload();
+    },
+    later: (fn, ms) => void setTimeout(fn, ms)
+  });
+  window.addEventListener("pagehide", () => page?.clear());
+  window.addEventListener("pageshow", (e) => {
+    if (e.persisted)
+      page?.clear();
   });
 })();

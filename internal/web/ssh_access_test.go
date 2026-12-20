@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+
+	"github.com/zachlatta/intelligence/internal/secretbroker"
 )
 
 // SSH targets and grants change only from a signed-in browser session's same-origin JSON request:
@@ -41,7 +43,8 @@ func TestSSHAccessRoutesNeedABrowserSession(t *testing.T) {
 	}
 	sshPub, _ := ssh.NewPublicKey(pub)
 	hostKey := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub)))
-	target := `{"name":"web-1","address":"web-1.example.com","login":"ops","principal":"intelligence-target-web-1","host_keys":["` + hostKey + ` web-1"],"max_session_seconds":1800,"host_keys_verified":true,"fingerprints":["` + ssh.FingerprintSHA256(sshPub) + `"]}`
+	target := `{"name":"web-1","address":"web-1.example.com","login":"ops","principal":"intelligence-target-web-1","host_keys":["` + hostKey + ` web-1"],"max_session_seconds":1800,"host_keys_verified":true,"fingerprints":["` + ssh.FingerprintSHA256(sshPub) + `"],"review_digest":"` +
+		reviewDigest(t, secretbroker.SSHTarget{Name: "web-1", Address: "web-1.example.com", Login: "ops", Principal: "intelligence-target-web-1", HostKeys: []string{hostKey}, MaxSessionSeconds: 1800}) + `"}`
 	host(http.MethodPost, "/api/ssh-targets", target)
 	if rec := call(t, h, http.MethodPost, "/api/ssh-targets", target, map[string]string{"Sec-Fetch-Site": "cross-site"}); rec.Code != http.StatusForbidden {
 		t.Fatalf("cross-site: %d", rec.Code)

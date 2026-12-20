@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/pem"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -127,5 +128,44 @@ func TestReviewSSHTargetRefusesADuplicateHostKey(t *testing.T) {
 	if _, err := ReviewSSHTarget(SSHTarget{Name: "web-1", Address: "web-1.example.com", Login: "ops",
 		HostKeys: []string{edLine, edLine + " again"}}); !errors.As(err, &in) {
 		t.Fatalf("duplicate host key: %v", err)
+	}
+}
+
+// A review's digest covers every field the owner confirms: any change makes another digest.
+func TestSSHTargetReviewDigest(t *testing.T) {
+	t.Parallel()
+	edLine, _ := synthPublicKey(t, false)
+	ecLine, _ := synthPublicKey(t, true)
+	base := SSHTarget{Name: "web-1", Address: "web-1.example.com", Port: 2222, Login: "ops", Principal: "p-1",
+		HostKeys: []string{edLine}, MaxSessionSeconds: 1800}
+	digest := func(tg SSHTarget) string {
+		r, err := ReviewSSHTarget(tg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r.Digest()
+	}
+	want := digest(base)
+	commented := base
+	commented.HostKeys = []string{edLine + " a comment"}
+	if digest(commented) != want || !strings.HasPrefix(want, "sha256:") {
+		t.Fatalf("a key comment, which is not stored, changed the digest (or it is %q)", want)
+	}
+	for name, edit := range map[string]func(*SSHTarget){
+		"name":      func(x *SSHTarget) { x.Name = "web-2" },
+		"address":   func(x *SSHTarget) { x.Address = "198.51.100.10" },
+		"port":      func(x *SSHTarget) { x.Port = 22 },
+		"login":     func(x *SSHTarget) { x.Login = "root" },
+		"principal": func(x *SSHTarget) { x.Principal = "p-2" },
+		"session":   func(x *SSHTarget) { x.MaxSessionSeconds = 3600 },
+		"keys":      func(x *SSHTarget) { x.HostKeys = []string{edLine, ecLine} },
+		"key order": func(x *SSHTarget) { x.HostKeys = []string{ecLine} },
+	} {
+		x := base
+		x.HostKeys = slices.Clone(base.HostKeys)
+		edit(&x)
+		if digest(x) == want {
+			t.Errorf("%s: same digest", name)
+		}
 	}
 }
