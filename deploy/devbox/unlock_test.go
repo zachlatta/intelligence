@@ -129,6 +129,7 @@ func copyExe(t *testing.T, from, to string) string {
 		t.Fatal(err)
 	}
 	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
 		t.Fatal(err)
 	}
 	if err := out.Close(); err != nil {
@@ -227,8 +228,8 @@ func keys(m map[string]bool) []string {
 	return ks
 }
 
-// deadline gives a context that ends a little before the test's own deadline (-timeout), so a wait that never ends fails
-// the test with what it waited for instead of panicking the whole binary.
+// deadline gives a context that ends a little before the test's own deadline (-timeout), so a
+// wait that never ends fails the test with what it waited for instead of panicking the whole binary.
 func (b *unlockBox) deadline() (context.Context, context.CancelFunc) {
 	ctx := b.t.Context()
 	if d, ok := b.t.Deadline(); ok {
