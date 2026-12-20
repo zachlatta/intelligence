@@ -492,9 +492,10 @@ type commandRow struct {
 }
 
 // CommandUpdated follows a host command of the engine's (bot_turn_start, bot_workspace_collect,
-// bot_gate_run) once it finished or expired; any other command is no concern of it.
+// bot_gate_run) once it finished or expired; any other command is no concern of it. A nil
+// engine (a server built without one) follows none.
 func (e *Engine) CommandUpdated(ctx context.Context, commandID string) error {
-	if !uuidRe.MatchString(commandID) {
+	if e == nil || !uuidRe.MatchString(commandID) {
 		return nil
 	}
 	var c commandRow
