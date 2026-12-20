@@ -33,6 +33,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/zachlatta/intelligence/internal/paseo"
 	"github.com/zachlatta/intelligence/internal/signoff"
 )
 
@@ -51,7 +52,7 @@ const (
 	WorkDir       = "/work"                  // the run's work directory: checkouts, HOME and the Paseo home
 	AgentSockName = "agent.sock"             // the host's agent socket, in IODir
 	PaseoSockName = "paseo.sock"             // the run's Paseo daemon, in IODir
-	PaseoCredName = "paseo-credential"       // the daemon's local credential, in IODir
+	PaseoCredName = "paseo-credential"       // the daemon's local credential, in IODir ("" on Paseo 0.22 and later)
 	GatewayName   = "gateway.json"           // the run's current gateway token, in IODir (gatewayFile)
 	StatusName    = "status.json"            // the runner's phase, in IODir (Status)
 	RestoreName   = "restore"                // the checkpoint to restore, in IODir (Checkpoint files)
@@ -707,10 +708,10 @@ func ReadMeta(dir string) (Meta, error) {
 	return m, nil
 }
 
-// bridge serves sock and forwards each connection to the TCP address addr() names at that moment:
-// the host dials the run's Paseo daemon, which listens only on the container's loopback, through
-// it. It stops when ctx ends.
-func bridge(ctx context.Context, sock string, addr func() (string, error)) error {
+// bridge serves sock and forwards each connection to the address upstream() names at that moment
+// ("tcp" or "unix"): the host dials the run's Paseo daemon, which listens only inside the
+// container, through it. It stops when ctx ends.
+func bridge(ctx context.Context, sock string, upstream func() (network, addr string, err error)) error {
 	_ = os.Remove(sock)
 	l, err := net.Listen("unix", sock)
 	if err != nil {
@@ -732,12 +733,12 @@ func bridge(ctx context.Context, sock string, addr func() (string, error)) error
 			}
 			go func() {
 				defer func() { _ = c.Close() }()
-				a, err := addr()
+				network, a, err := upstream()
 				if err != nil {
 					return
 				}
 				var d net.Dialer
-				up, err := d.DialContext(ctx, "tcp", a)
+				up, err := d.DialContext(ctx, network, a)
 				if err != nil {
 					return
 				}
@@ -745,7 +746,7 @@ func bridge(ctx context.Context, sock string, addr func() (string, error)) error
 				done := make(chan struct{})
 				go func() {
 					_, _ = io.Copy(up, c)
-					if t, ok := up.(*net.TCPConn); ok {
+					if t, ok := up.(interface{ CloseWrite() error }); ok {
 						_ = t.CloseWrite()
 					}
 					close(done)
@@ -759,26 +760,41 @@ func bridge(ctx context.Context, sock string, addr func() (string, error)) error
 	return nil
 }
 
-// paseoAddr is the TCP address the daemon in home listens on, from its paseo.pid, on loopback.
-func paseoAddr(home string) (string, error) {
-	b, err := os.ReadFile(filepath.Join(home, "paseo.pid"))
+// paseoUpstream is where the bridge reaches the daemon in home (paseo.LocalEndpoint): its owner
+// socket (Paseo 0.22 and later) or its TCP listener on loopback.
+func paseoUpstream(home string) (network, addr string, err error) {
+	e, err := paseo.LocalEndpoint(home)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
-	var lock struct {
-		Listen string `json:"listen"`
+	if e.Socket != "" {
+		return "unix", e.Socket, nil
 	}
-	if err := json.Unmarshal(b, &lock); err != nil || lock.Listen == "" {
-		return "", errors.New("paseo.pid has no listen address")
+	return "tcp", e.Addr, nil
+}
+
+// waitPaseo waits within the given time for the daemon in home to say how it takes its owner, and
+// returns the credential the host sends over the bridge: the local credential, or "" for an owner
+// socket, which needs none.
+func waitPaseo(ctx context.Context, home string, within time.Duration) (string, error) {
+	deadline := time.Now().Add(within)
+	for {
+		e, err := paseo.LocalEndpoint(home)
+		if err == nil && (e.Socket != "" || e.Token != "") {
+			return e.Token, nil
+		}
+		if time.Now().After(deadline) {
+			if err == nil {
+				err = errors.New("an empty local credential")
+			}
+			return "", err
+		}
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
 	}
-	host, port, err := net.SplitHostPort(lock.Listen)
-	if err != nil {
-		return "", fmt.Errorf("the daemon listens on %q: only TCP is bridged", lock.Listen)
-	}
-	if ip := net.ParseIP(host); host == "" || (ip != nil && ip.IsUnspecified()) {
-		host = "127.0.0.1"
-	}
-	return net.JoinHostPort(host, port), nil
 }
 
 // GatewayToken is the run's current gateway token, as the host writes it to io/gateway.json.
@@ -867,14 +883,14 @@ func Supervise(ctx context.Context, c *Config) error {
 		if err := c.startPaseo(ctx, home, env); err != nil {
 			return fail(fmt.Errorf("starting the Paseo daemon: %w", err))
 		}
-		cred, err := waitFile(ctx, filepath.Join(home, "local-credential"), 2*time.Minute)
+		cred, err := waitPaseo(ctx, home, 2*time.Minute)
 		if err != nil {
-			return fail(fmt.Errorf("the Paseo daemon wrote no local credential: %w", err))
+			return fail(fmt.Errorf("the Paseo daemon published neither an owner socket nor a local credential: %w", err))
 		}
-		if err := writeFileAtomic(filepath.Join(c.IO, PaseoCredName), bytes.TrimSpace(cred), 0o600); err != nil {
+		if err := writeFileAtomic(filepath.Join(c.IO, PaseoCredName), []byte(cred), 0o600); err != nil {
 			return fail(err)
 		}
-		if err := bridge(ctx, filepath.Join(c.IO, PaseoSockName), func() (string, error) { return paseoAddr(home) }); err != nil {
+		if err := bridge(ctx, filepath.Join(c.IO, PaseoSockName), func() (string, string, error) { return paseoUpstream(home) }); err != nil {
 			return fail(fmt.Errorf("serving the Paseo socket: %w", err))
 		}
 	}
@@ -902,27 +918,6 @@ func Supervise(ctx context.Context, c *Config) error {
 	st.Phase = PhaseStopped
 	c.report(st)
 	return nil
-}
-
-func waitFile(ctx context.Context, name string, within time.Duration) ([]byte, error) {
-	deadline := time.Now().Add(within)
-	for {
-		b, err := os.ReadFile(name)
-		if err == nil && len(bytes.TrimSpace(b)) > 0 {
-			return b, nil
-		}
-		if time.Now().After(deadline) {
-			if err == nil {
-				err = errors.New("empty")
-			}
-			return nil, err
-		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(100 * time.Millisecond):
-		}
-	}
 }
 
 // Main is `intelligence runner [checkpoint [--out DIR]]`, with ctx ending on SIGTERM. It returns

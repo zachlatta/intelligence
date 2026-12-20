@@ -31,7 +31,7 @@ type Target struct {
 	// Socket, when set, is a Unix socket every connection goes through instead of URL's host: a
 	// V2 run container's daemon, which the host reaches only by the socket its container serves.
 	Socket   string
-	Token    string // the daemon's local credential
+	Token    string // the daemon's local credential; "" on an owner socket, which needs none
 	ClientID string // a stable id for this client
 }
 
@@ -243,10 +243,12 @@ func Dial(ctx context.Context, t Target) (*Client, error) {
 	conn.SetReadLimit(64 << 20)
 	hello := map[string]any{
 		"type": "hello", "clientId": t.ClientID, "clientType": "cli", "protocolVersion": ProtocolVersion,
-		"auth": map[string]any{"kind": "localCredential", "token": t.Token},
 		// opt in to explicit subscriptions: otherwise every running agent's timeline is streamed
 		"capabilities": map[string]bool{"hello_rejection": true, "owned_subscriptions": true,
 			"explicit_event_subscriptions": true, "selective_agent_timeline": true, "all_providers": true},
+	}
+	if t.Token != "" { // none on an owner socket (Paseo 0.22 and later), which admits its owner
+		hello["auth"] = map[string]any{"kind": "localCredential", "token": t.Token}
 	}
 	if err := writeJSON(ctx, conn, hello); err != nil {
 		conn.CloseNow()

@@ -44,6 +44,7 @@ type Daemon struct {
 	silent             bool                     // never answers requests
 	delays             map[string]time.Duration // how long to wait before answering each request type, as a busy daemon does
 	accepted           int
+	tcpOwnerless       bool // the TCP listener refuses the local credential, as Paseo 0.22's does
 	timelines          map[string]timeline
 	created            map[string]map[string]any // what each creation idempotency key made
 	createdRequest     map[string]string         // each creation key's request, to refuse a different one
@@ -205,6 +206,28 @@ func New(t *testing.T, token string) *Daemon {
 
 func (f *Daemon) URL() string { return "ws" + strings.TrimPrefix(f.srv.URL, "http") + "/ws" }
 
+// ownerConn marks a request that came in on the owner socket.
+type ownerConn struct{}
+
+// ServeOwnerSocket also serves the daemon on a Unix socket at path, as Paseo 0.22 and later serve
+// their owner: a connection there is the owner's, so its hello needs no credential.
+func (f *Daemon) ServeOwnerSocket(path string) {
+	f.t.Helper()
+	l, err := net.Listen("unix", path)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	srv := &http.Server{ReadHeaderTimeout: 10 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.serve(w, r.WithContext(context.WithValue(r.Context(), ownerConn{}, true)))
+	})}
+	go func() { _ = srv.Serve(l) }()
+	f.t.Cleanup(func() { _ = srv.Close() })
+}
+
+// RefuseLocalCredential makes the TCP listener refuse a hello with the local credential, as Paseo
+// 0.22 and later do: only the owner socket admits the owner without a password.
+func (f *Daemon) RefuseLocalCredential() { f.mu.Lock(); f.tcpOwnerless = true; f.mu.Unlock() }
+
 func (f *Daemon) serve(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/ws" {
 		http.NotFound(w, r)
@@ -221,9 +244,11 @@ func (f *Daemon) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	c.SetReadLimit(1 << 20)
 	ctx := r.Context()
+	owner, _ := ctx.Value(ownerConn{}).(bool)
 	f.mu.Lock()
 	f.conns = append(f.conns, c)
 	f.accepted++
+	ownerless := f.tcpOwnerless
 	f.mu.Unlock()
 	helloed := false
 	for {
@@ -241,7 +266,7 @@ func (f *Daemon) serve(w http.ResponseWriter, r *http.Request) {
 			f.hellos = append(f.hellos, m)
 			f.mu.Unlock()
 			auth, _ := m["auth"].(map[string]any)
-			if auth["kind"] != "localCredential" || auth["token"] != f.token {
+			if !owner && (ownerless || auth["kind"] != "localCredential" || auth["token"] != f.token) {
 				f.write(c, map[string]any{"type": "hello.rejected", "reason": "incorrect_password"})
 				c.Close(4001, "Incorrect password")
 				return

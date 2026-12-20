@@ -124,6 +124,9 @@ func main() {
 	case "broker":
 		// nil client: one that never follows a redirect, so a credential goes only to the server named
 		os.Exit(subbroker.CLI(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, nil, nil))
+	case "paseo":
+		// host-side maintenance of the local Paseo daemon's state (its workspace registries)
+		os.Exit(runPaseo(os.Args[2:], os.Getenv, os.Stdout, os.Stderr))
 	case "commit-check":
 		os.Exit(runCommitCheck(ctx, os.Args[2:], os.Getenv, os.Hostname, os.Stderr))
 	case "vapid-keys":
@@ -131,7 +134,7 @@ func main() {
 	case "version":
 		fmt.Println(version(os.Getenv))
 	default:
-		err = fmt.Errorf("unknown command %q: want server, host, probe, gateway, secret-broker, git-credential, runner, workflow, sql, schema, describe, readme, hosts, sandbox, client, secret, broker, commit-check, vapid-keys or version", cmd)
+		err = fmt.Errorf("unknown command %q: want server, host, probe, gateway, secret-broker, git-credential, runner, workflow, sql, schema, describe, readme, hosts, sandbox, client, secret, broker, paseo, commit-check, vapid-keys or version", cmd)
 	}
 	if err != nil {
 		log.Fatal(err)

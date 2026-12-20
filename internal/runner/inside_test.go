@@ -193,6 +193,60 @@ func TestCheckpointRestoresHeadInAFreshContainer(t *testing.T) {
 	}
 }
 
+// A run's daemon on Paseo 0.22 or later writes no local credential and admits its owner only on
+// the owner socket paseo.pid names: Supervise bridges io/paseo.sock to that socket and hands the
+// host an empty credential, so the host's hello carries none.
+func TestSuperviseBridgesTheOwnerSocketOfPaseo022(t *testing.T) {
+	daemon := paseotest.New(t, "tok_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+	daemon.RefuseLocalCredential()
+	sockDir, err := os.MkdirTemp("", "pso")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	owner := filepath.Join(sockDir, "owner.sock")
+	daemon.ServeOwnerSocket(owner)
+	u, _ := url.Parse(daemon.URL())
+	c := testConfig(t, origin(t))
+	c.Paseo = true
+	c.StartPaseo = func(_ context.Context, home string, _ []string) error {
+		lock := `{"pid":1,"listen":"` + u.Host + `","ownerEndpoint":"` + owner + `","serverId":"srv_test"}`
+		return os.WriteFile(filepath.Join(home, "paseo.pid"), []byte(lock), 0o600)
+	}
+	c.StopPaseo = func(context.Context, string, []string) error { return nil }
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- Supervise(ctx, c) }()
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		if s, err := ReadStatus(c.IO); err == nil && s.Phase == PhaseReady {
+			break
+		} else if err == nil && s.Phase == PhaseFailed {
+			t.Fatalf("failed: %s", s.Error)
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("never ready")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	cred, err := os.ReadFile(filepath.Join(c.IO, PaseoCredName))
+	if err != nil || len(bytes.TrimSpace(cred)) != 0 {
+		t.Fatalf("io credential = %q, %v; want an empty one", cred, err)
+	}
+	pc, err := paseo.Dial(t.Context(), paseo.Target{URL: PaseoSockURL, Socket: filepath.Join(c.IO, PaseoSockName), Token: string(cred), ClientID: "host"})
+	if err != nil {
+		t.Fatalf("dialing the run's daemon through its socket: %v", err)
+	}
+	if _, err := pc.DaemonStatus(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	pc.Close()
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
 // Supervise starts the run's Paseo daemon, serves it on io/paseo.sock for the host and reports
 // ready; SIGTERM (ctx ending) stops it and writes the last checkpoint to io/collect.
 func TestSuperviseBridgesPaseoAndCollects(t *testing.T) {

@@ -3867,8 +3867,8 @@ workflow run retains that agent; a host that loses its daemon keeps its transcri
 
 ### Talking to Paseo
 
-`internal/paseo` speaks the daemon's protocol directly: a WebSocket at `ws://<listen>/ws` from
-`~/.paseo/paseo.pid`, a hello authenticated with `~/.paseo/local-credential`, then
+`internal/paseo` speaks the daemon's protocol directly: a WebSocket to the daemon `~/.paseo/paseo.pid`
+names, then
 `daemon.get_status`, `fetch_workspaces` and `fetch_agents` requests (paged, the first page
 subscribing), and pushed `workspace_update` and `agent_update` messages. Commands use
 `workspace.create`, `agent.create`, `workspace.title.set`, `archive_workspace`, `update_agent`,
@@ -3882,6 +3882,35 @@ explicit subscriptions; without that the daemon streams every running agent's ti
 only the fields stored here: agent records can carry credentials in other fields. The protocol is
 not published as stable; `internal/paseo/paseotest` is a fake daemon that validates requests the
 way Paseo 0.15 does, and the client was checked against a live daemon.
+
+How the host reaches its daemon depends on the Paseo version, and the host reads `paseo.pid` again
+on every reconnect, so an upgrade or a rollback needs no change here:
+
+- **Paseo 0.22 and later:** the owner socket `paseo.pid` names in `ownerEndpoint`, a Unix socket
+  only the daemon's user can open (in `$XDG_RUNTIME_DIR/paseo/` or `/tmp/paseo-<uid>/`). A
+  connection there is the owner's, so the hello carries no credential. The TCP listener no longer
+  takes the local credential, and 0.22 removes `~/.paseo/local-credential`; a stale copy left by an
+  older daemon is ignored. Right after an in-place upgrade from 0.21 the old supervisor leaves
+  `ownerEndpoint` out of `paseo.pid`; the host then takes the socket from
+  `~/.paseo/worker-owner-endpoint.json`, as Paseo does, only when that record names the same
+  supervisor and server and its worker is still running in this boot.
+- **Before 0.22:** `ws://<listen>/ws` (loopback when it listens on every interface), with a hello
+  authenticated by `~/.paseo/local-credential`.
+
+A run container's daemon is bridged to `io/paseo.sock` the same way: the bridge forwards to the
+owner socket or the TCP listener, and `io/paseo-credential` is empty for an owner socket.
+
+**Returning to 0.22 after a rollback loses workspaces unless the registries are reconciled.**
+Paseo 0.22 keeps its workspace registry in `~/.paseo/projects/workspaces.v2.json`: its first start
+copies `workspaces.json` there once, and it never reads `workspaces.json` again. A daemon rolled
+back to 0.21 reads and writes only `workspaces.json`, so every workspace made or changed during the
+rollback (workflow runs' included) is missing after the return. Before starting 0.22 again, stop
+the daemon and run `intelligence paseo reconcile-workspaces` (`--home DIR`, default
+`HOST_PASEO_HOME` or `~/.paseo`). It adds the workspaces only `workspaces.json` has and takes a
+later change there (`updatedAt`) over the v2 record, removes nothing, never writes
+`workspaces.json`, and copies the v2 file to `workspaces.v2.json.before-reconcile-<time>` first. It
+refuses while the daemon runs. `--check` only reports, runs beside a live daemon, and exits 1 when
+the v2 file is missing a change.
 
 ### Unattended permission recovery
 

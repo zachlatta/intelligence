@@ -12,33 +12,122 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
-// LocalTarget is the daemon running from Paseo home dir (~/.paseo): its listen address from
-// paseo.pid and its local credential, which only the daemon's user can read.
-func LocalTarget(home, clientID string) (Target, error) {
+// Endpoint is how the daemon running from a Paseo home dir (~/.paseo) takes its owner, from that
+// home's paseo.pid:
+//
+//   - Paseo 0.22 and later: the owner socket the lock names (ownerEndpoint), a Unix socket only
+//     the daemon's user can open. A connection there is the owner's and needs no credential; the
+//     TCP listener no longer takes the local credential, and the daemon removes that file.
+//   - Before 0.22: the TCP listener (listen) with the local credential (local-credential).
+type Endpoint struct {
+	Socket string // the owner socket; when set, Addr and Token are unused
+	Addr   string // the TCP listener, on loopback when the daemon listens on every interface
+	Token  string // the local credential, with Addr
+}
+
+// LocalEndpoint reads the Endpoint of the daemon running from home.
+func LocalEndpoint(home string) (Endpoint, error) {
 	b, err := os.ReadFile(filepath.Join(home, "paseo.pid"))
 	if err != nil {
-		return Target{}, fmt.Errorf("no running Paseo daemon found (reading paseo.pid): %w", err)
+		return Endpoint{}, fmt.Errorf("no running Paseo daemon found (reading paseo.pid): %w", err)
 	}
 	var lock struct {
-		Listen string `json:"listen"`
+		PID           int    `json:"pid"`
+		Listen        string `json:"listen"`
+		OwnerEndpoint string `json:"ownerEndpoint"`
+		ServerID      string `json:"serverId"`
 	}
-	if err := json.Unmarshal(b, &lock); err != nil || lock.Listen == "" {
-		return Target{}, fmt.Errorf("paseo.pid has no listen address")
+	if err := json.Unmarshal(b, &lock); err != nil {
+		return Endpoint{}, fmt.Errorf("paseo.pid is not a daemon lock: %w", err)
+	}
+	owner := lock.OwnerEndpoint
+	if owner == "" && lock.Listen != "" && lock.ServerID != "" {
+		owner = workerOwnerEndpoint(home, lock.PID, lock.ServerID)
+	}
+	if owner != "" {
+		if !filepath.IsAbs(owner) {
+			return Endpoint{}, fmt.Errorf("the daemon's owner endpoint %q is not a Unix socket", owner)
+		}
+		return Endpoint{Socket: owner}, nil
+	}
+	if lock.Listen == "" {
+		return Endpoint{}, errors.New("paseo.pid has neither an owner endpoint nor a listen address")
 	}
 	host, port, err := net.SplitHostPort(lock.Listen)
 	if err != nil || strings.HasPrefix(lock.Listen, "/") {
-		return Target{}, fmt.Errorf("the daemon listens on %q: only TCP listen addresses are supported", lock.Listen)
+		return Endpoint{}, fmt.Errorf("the daemon listens on %q: only TCP listen addresses are supported", lock.Listen)
 	}
 	if ip := net.ParseIP(host); host == "" || (ip != nil && ip.IsUnspecified()) {
 		host = "127.0.0.1" // listening on every interface: dial loopback
 	}
 	tok, err := os.ReadFile(filepath.Join(home, "local-credential"))
 	if err != nil {
-		return Target{}, fmt.Errorf("reading the daemon's local credential: %w", err)
+		return Endpoint{}, fmt.Errorf("paseo.pid has no owner endpoint (Paseo 0.22 and later), and reading the daemon's local credential (earlier versions): %w", err)
 	}
-	return Target{URL: "ws://" + net.JoinHostPort(host, port) + "/ws", Token: strings.TrimSpace(string(tok)), ClientID: clientID}, nil
+	return Endpoint{Addr: net.JoinHostPort(host, port), Token: strings.TrimSpace(string(tok))}, nil
+}
+
+// workerOwnerEndpoint is the owner socket a Paseo 0.22 worker published in
+// worker-owner-endpoint.json, or "". An in-place upgrade from 0.21 keeps the old supervisor
+// running, and it leaves ownerEndpoint out of paseo.pid; Paseo itself trusts the record only for
+// that supervisor (pid) and server, while the worker that wrote it runs in this boot.
+func workerOwnerEndpoint(home string, supervisor int, serverID string) string {
+	b, err := os.ReadFile(filepath.Join(home, "worker-owner-endpoint.json"))
+	if err != nil {
+		return ""
+	}
+	var r struct {
+		PID           *int    `json:"pid"`
+		SupervisorPID *int    `json:"supervisorPid"`
+		ServerID      string  `json:"serverId"`
+		OwnerEndpoint string  `json:"ownerEndpoint"`
+		StartedAt     string  `json:"startedAt"`
+		BootID        *string `json:"bootId"`
+	}
+	if json.Unmarshal(b, &r) != nil || r.PID == nil || r.SupervisorPID == nil || r.OwnerEndpoint == "" || r.StartedAt == "" {
+		return ""
+	}
+	if *r.SupervisorPID != supervisor || r.ServerID != serverID || !processRunning(*r.PID) {
+		return ""
+	}
+	if r.BootID != nil {
+		if boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id"); err == nil && strings.TrimSpace(string(boot)) != *r.BootID {
+			return "" // written during another boot: its pid names some other process now
+		}
+	}
+	return r.OwnerEndpoint
+}
+
+// processRunning reports whether a process with pid exists (one of another user's counts).
+func processRunning(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	p, err := os.FindProcess(pid)
+	if err != nil {
+		return false
+	}
+	err = p.Signal(syscall.Signal(0))
+	return err == nil || errors.Is(err, syscall.EPERM)
+}
+
+// OwnerSocketURL is the URL a client dials over an owner socket: the host is only the Host header,
+// which the daemon wants loopback.
+const OwnerSocketURL = "ws://localhost/ws"
+
+// LocalTarget is the daemon running from home (LocalEndpoint), for clientID.
+func LocalTarget(home, clientID string) (Target, error) {
+	e, err := LocalEndpoint(home)
+	if err != nil {
+		return Target{}, err
+	}
+	if e.Socket != "" {
+		return Target{URL: OwnerSocketURL, Socket: e.Socket, ClientID: clientID}, nil
+	}
+	return Target{URL: "ws://" + e.Addr + "/ws", Token: e.Token, ClientID: clientID}, nil
 }
 
 // CreationKey is the idempotency key a workspace was created with, from the receipt the daemon
