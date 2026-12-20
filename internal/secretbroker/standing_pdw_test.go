@@ -3,6 +3,7 @@ package secretbroker
 import (
 	"errors"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -694,5 +695,44 @@ func TestStandingPDWReadBrokerSupportAndIssuerReach(t *testing.T) {
 	}
 	if s := f.standing(t, 1); s.ChildrenSinceIssuer != 0 || s.LastChildMintedAt != nil || len(s.UnassertedWorkflows) != 0 {
 		t.Fatalf("a replaced issuer's children counted: %+v", s)
+	}
+}
+
+// While standing read is on, pdw_standing_read still reports what overrides it: an account-wide
+// grant made afterwards (it decides for every run) and a catalog policy changed to per_use.
+func TestStandingPDWReadReportsWhatOverridesItWhileOn(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	f.pilot(t)
+	if _, err := f.admin.EnableStandingPDWRead(ctx, 1, "zach", StandingPDWReadChoice{Confirm: true, ReviewToken: f.standing(t, 1).ReviewToken}); err != nil {
+		t.Fatal(err)
+	}
+	later := f.workflowOf(t, 1)
+	f.v2(t, 1, later, "", "")
+	if s := f.standing(t, 1); s.State != "on" || s.BlockedReason != "" || len(s.AccountGrants) != 0 {
+		t.Fatalf("in effect: %+v", s)
+	}
+
+	acct := f.grant(t, 1, GrantSpec{Catalog: "pdw", PrincipalKind: "account_default"})
+	s := f.standing(t, 1)
+	if s.State != "on" || s.BlockedReason != "account_grant" || len(s.AccountGrants) != 1 || !strings.Contains(string(s.AccountGrants[0]), acct) ||
+		!strings.Contains(string(s.AccountGrants[0]), `"access": "write"`) {
+		t.Fatalf("an account grant while on: %+v", s)
+	}
+	if d := f.decideAs(t, 1, f.runAt(t, 1, later, "container", f.clk.now()), "read"); d.Status != "awaiting_approval" {
+		t.Fatalf("the account grant decides: %+v", d)
+	}
+	if err := f.admin.RevokeGrant(ctx, 1, "zach", acct); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := f.d.Owner.Exec(ctx, `UPDATE secret_catalog SET approval = 'per_use' WHERE account_id = 1 AND engine = 'pdw'`); err != nil {
+		t.Fatal(err)
+	}
+	if s := f.standing(t, 1); s.State != "on" || s.BlockedReason != "catalog_per_use" || s.CatalogApproval != "per_use" {
+		t.Fatalf("a per_use policy while on: %+v", s)
+	}
+	if d := f.decideAs(t, 1, f.runAt(t, 1, later, "container", f.clk.now()), "read"); d.Status != "per_use" {
+		t.Fatalf("per_use decides: %+v", d)
 	}
 }

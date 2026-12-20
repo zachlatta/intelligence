@@ -139,3 +139,29 @@ describe("PDW settings: saved policy, broker enforcement and issuer reach", () =
     expect(html).not.toContain("every workflow can");
   });
 });
+
+describe("PDW settings: standing read saved but overridden", () => {
+  const on = { state: "on" as const, grant_id: "s1", granted_by: "owner", granted_at: "2026-12-20T12:00:00Z" };
+
+  test("an account-wide grant added later decides instead, with its terms", () => {
+    const html = standingHTML(
+      state(row({ ...on, blocked_reason: "account_grant", account_grants: [{ id: "acct-1", access: "write", approval: null, expires_at: null, granted_by: "owner" }] })),
+    );
+    expect(html).toContain("on (saved), but not in effect");
+    expect(html).toContain("on, not in effect");
+    expect(html).toContain("An account-wide PDW grant decides for every run instead");
+    expect(html).toContain('data-account-grant="acct-1"');
+    expect(html).toContain("read and write");
+    expect(html).toContain("your approval of each run, no expiry");
+    expect(html).not.toContain("read PDW with no further approval");
+    expect(html).toContain('id="pdw-standing-revoke"');
+  });
+
+  test("a per_use catalog policy overrides it", () => {
+    const html = standingHTML(state(row({ ...on, catalog_approval: "per_use", blocked_reason: "catalog_per_use" })));
+    expect(html).toContain("on, not in effect");
+    expect(html).toContain("asks for approval of every use");
+    expect(html).not.toContain("read PDW with no further approval");
+    expect(html).toContain('id="pdw-standing-revoke"');
+  });
+});

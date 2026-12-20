@@ -107,7 +107,7 @@
     return `<ul class="pdw-list" id="pdw-audit-list">${events.map((e) => `<li><b>${esc(actionText[e.action] || e.action)}</b><span class="meta">${esc(when(e.at))} by ${esc(e.actor)}</span><span class="pdw-why">${esc(e.scope)}</span></li>`).join("")}</ul>`;
   }
   function statusHTML(r) {
-    const saved = r.state === "on" ? "on (saved)" : "off";
+    const saved = r.state !== "on" ? "off" : r.blocked_reason ? "on (saved), but not in effect: see below" : "on (saved)";
     let broker;
     if (r.broker_enforces_standing) {
       broker = `enforced: a secret broker that knows standing read (${esc(r.broker_version || "unknown version")}) reported in ${esc(when(r.broker_seen_at))}. A broker of an older release that still serves runs does not report, and keeps asking for approval of each run.`;
@@ -129,6 +129,19 @@
     }
     return `<dl class="pdw-facts" id="pdw-standing-status-grid" style="margin:.2rem 0 .5rem"><dt><b>Saved policy</b></dt><dd id="pdw-saved">${saved}</dd><dt><b>Secret broker</b></dt><dd id="pdw-broker">${broker}</dd><dt><b>PDW issuer</b></dt><dd id="pdw-issuer">${issuer}</dd></dl>`;
   }
+  var approvalRank = { none: 0, per_run: 1, per_use: 2 };
+  function overrideHTML(r) {
+    const head = `<p id="pdw-standing-status"><span class="badge">on, not in effect</span> Standing read is saved (turned on by ${esc(r.granted_by || "")} ${esc(when(r.granted_at))}), but runs do not get it now.`;
+    if (r.blocked_reason === "account_grant") {
+      const grants = r.account_grants || [];
+      const items = grants.map((g) => {
+        const approval = g.approval && (approvalRank[g.approval] ?? 0) > (approvalRank[r.catalog_approval] ?? 0) ? g.approval : r.catalog_approval;
+        return `<li data-account-grant="${esc(g.id)}">Every run of the account: ${g.access === "read" ? "read-only" : "read and write (no access limit set on the grant; a workflow that asks for read still gets read)"}, ${esc(approvalText(approval))}, ${g.expires_at ? `until ${esc(when(g.expires_at))}` : "no expiry"}, granted by ${esc(g.granted_by)}</li>`;
+      }).join("");
+      return `${head} An account-wide PDW grant decides for every run instead, and it ranks above standing read:</p><ul class="pdw-list" id="pdw-standing-override">${items}</ul><p class="hint">Standing read takes effect again for new runs once that grant ends or is revoked (it is not changed here).</p>`;
+    }
+    return `${head} The account's PDW policy asks for approval of every use, which standing read never lowers, and one PDW token cannot be approved per use: runs get no PDW through it.</p><p class="hint" id="pdw-standing-override">Standing read takes effect again once the account's PDW policy asks for approval per run or none.</p>`;
+  }
   function standingHTML(s) {
     const r = s.row;
     if (!r) {
@@ -136,7 +149,9 @@
     }
     const parts = [];
     parts.push(statusHTML(r));
-    if (r.state === "on") {
+    if (r.state === "on" && r.blocked_reason) {
+      parts.push(overrideHTML(r));
+    } else if (r.state === "on") {
       parts.push(`<p id="pdw-standing-status"><span class="status st-done">on</span> Saved: every V2 workflow's runs that started since ${esc(when(r.granted_at))} read PDW with no further approval, unless a grant below decides for them. Turned on by ${esc(r.granted_by || "")}.</p>`);
     } else {
       parts.push(`<p id="pdw-standing-status"><span class="badge">off</span> V2 runs get PDW only where a workflow, repository or account-wide grant allows it. The account's PDW policy asks for ${esc(approvalText(r.catalog_approval))}.</p>`);
