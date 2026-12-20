@@ -864,14 +864,31 @@ on the target changes but what its operator set up once.
   revocation sends `NOTIFY ssh_grant_revoked`. `ssh_grant_status` shows each grant's `state`
   (`live`, `expired`, `revoked`) and its sessions.
 - **Routes** (signed-in browser session only, same-origin JSON; a host key, an API key and the run's
-  own agents get 401): `POST /api/ssh-targets` `{"name", "address", "port", "login", "principal",
-  "host_keys", "max_session_seconds"}` (201 `{"id"}`; a live target's name is unique, 409; no
-  private key field, 400), `DELETE /api/ssh-targets/{id}` (removed, its grants revoked),
+  own agents get 401): `POST /api/ssh-targets/review` `{"name", "address", "port", "login",
+  "principal", "host_keys", "max_session_seconds"}` (200: what registering would store, each pinned
+  key's `type` and SHA256 `fingerprint`, as `ssh-keygen -l` prints it; stores nothing, contacts no
+  host), `POST /api/ssh-targets` (the same, plus `"host_keys_verified": true`, the owner's word that
+  they checked the fingerprints against the target themselves, and the reviewed `"fingerprints"`:
+  without them 400, other than the keys' 409; 201 `{"id"}`; a live target's name is unique, 409; no
+  private key field, 400; a value that looks like a private key, token or password, in any field or
+  a key's comment, 400 without repeating it), `DELETE /api/ssh-targets/{id}` (removed, its grants
+  revoked; 404 when already removed or another account's),
   `POST /api/ssh-grants` `{"run_id", "target", "target_id", "command", "reason", "expires_at"}` (201 `{"id"}`;
   404 for another account's run or an unknown target; `target_id`, optional, binds the grant to the
   target the owner reviewed, so one removed and replaced under the same name since is a 404, and
   the target row is locked while the grant is made) and `POST /api/ssh-grants/{id}/revoke` `{}`
   (204; 404 when not live). An agent that needs access asks for it with `intelligence workflow ask`.
+- **The SSH targets page** (`/ssh-targets`, linked from Account) is the owner's setup path: it
+  lists the account's targets (ID, destination, login, principal, longest session, each pinned key's
+  fingerprint, live grants and open sessions) and the removed ones, says whether the broker's SSH
+  user CA is configured from the sealed root's presence alone (`secret_broker_roots`, its times,
+  never its bytes), and explains that registering grants no access: the operator-managed CA, the
+  target's sshd trusting it, network reachability and a separate per-run grant are all needed, and
+  agents then use `intelligence ssh`. It claims no connection was tested. Registering reviews the
+  draft first and needs the owner's independent host-key confirmation; removing first reads, fresh,
+  what it ends. A field that looks like a private key or credential is cleared in the browser and
+  never sent; the draft is never stored (no browser storage, cleared when the page is left).
+  `TestSSHTargetsBrowser` (`SSH_TARGETS_BROWSER_OUT`) walks it at desktop and phone sizes.
 - **The run page's Access panel.** A V2 run's page (`/workflow-runs/{id}`; not a V1 run's, nor
   the embedded page) has an Access panel (`internal/web/ts/workflows_run/access.ts`) where the
   owner sees and acts on what the run needs, without the workflow editor or handwritten HTTP

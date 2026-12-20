@@ -157,6 +157,12 @@
   </tr>{{else}}<tr><td colspan="7" class="meta">No client gateway tokens yet.</td></tr>{{end}}</tbody>
 </table></div></div>
 
+<h2 class="section-title" id="ssh">SSH targets</h2>
+<div class="card form">
+  <p class="meta">Register the machines a V2 run may be granted SSH to (metadata and pinned public host keys only), review their fingerprints and remove them. Registering grants no access: each run still needs its own grant.</p>
+  <div class="form-actions"><a class="btn" href="/ssh-targets">Manage SSH targets</a></div>
+</div>
+
 <h2 class="section-title">Password</h2>
 <form id="password" class="card form">
   <input type="text" name="username" value="{{.Username}}" autocomplete="username" hidden>

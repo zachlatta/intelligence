@@ -41,7 +41,7 @@ func TestSSHAccessRoutesNeedABrowserSession(t *testing.T) {
 	}
 	sshPub, _ := ssh.NewPublicKey(pub)
 	hostKey := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(sshPub)))
-	target := `{"name":"web-1","address":"web-1.example.com","login":"ops","principal":"intelligence-target-web-1","host_keys":["` + hostKey + ` web-1"],"max_session_seconds":1800}`
+	target := `{"name":"web-1","address":"web-1.example.com","login":"ops","principal":"intelligence-target-web-1","host_keys":["` + hostKey + ` web-1"],"max_session_seconds":1800,"host_keys_verified":true,"fingerprints":["` + ssh.FingerprintSHA256(sshPub) + `"]}`
 	host(http.MethodPost, "/api/ssh-targets", target)
 	if rec := call(t, h, http.MethodPost, "/api/ssh-targets", target, map[string]string{"Sec-Fetch-Site": "cross-site"}); rec.Code != http.StatusForbidden {
 		t.Fatalf("cross-site: %d", rec.Code)

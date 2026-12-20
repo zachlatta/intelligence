@@ -1,5 +1,13 @@
 [
   {
+    "id": "ssh-targets-page",
+    "released": "2026-12-20",
+    "title": "Register and remove SSH targets for V2 runs",
+    "summary": "Account now links to SSH targets, where you register the machines a V2 run may be granted SSH to. You review the destination, port, login, principal, longest session and each pinned public host key's fingerprint, and confirm you checked the fingerprints on the target yourself, before it is saved. The page shows whether the broker's SSH user CA is configured, and what removing a target ends (its live grants and open sessions) before you confirm. It refuses a pasted private key or token without sending it. Registering grants no access: a run still needs its own grant.",
+    "media": "ssh-targets-page.png",
+    "mediaAlt": "The SSH targets page on a local instance with throwaway data: an explanation that registering a target grants no access and what else is needed, the broker SSH user CA marked configured, a target db-1 with 1 live grant and 1 open session, its ID, destination db-1.example.com port 2222, login ops, principal, a 30m longest session and an ssh-ed25519 SHA256 fingerprint, a Remove button, and the Register a target form with its public-metadata-only warning."
+  },
+  {
     "id": "v2-run-page-access",
     "released": "2026-12-20",
     "title": "See and act on a V2 run's access on its own page",

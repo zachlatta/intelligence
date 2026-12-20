@@ -2,6 +2,7 @@ package web
 
 import (
 	"net/http"
+	"slices"
 
 	"github.com/zachlatta/intelligence/internal/secretbroker"
 )
@@ -12,21 +13,67 @@ import (
 // ask for SSH access (intelligence workflow ask) but never grant it. All of it reads through
 // /api/sql (ssh_targets, ssh_grants, ssh_grant_status, ssh_sessions).
 func (a *app) sshAccessRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("POST /api/ssh-targets/review", a.write(a.reviewSSHTarget))
 	mux.HandleFunc("POST /api/ssh-targets", a.write(a.createSSHTarget))
 	mux.HandleFunc("DELETE /api/ssh-targets/{id}", a.write(a.disableSSHTarget))
 	mux.HandleFunc("POST /api/ssh-grants", a.write(a.createSSHGrant))
 	mux.HandleFunc("POST /api/ssh-grants/{id}/revoke", a.write(a.revokeSSHGrant))
 }
 
-// createSSHTarget is POST /api/ssh-targets: a secretbroker.SSHTarget (no private key: an
-// unknown field is 400) → 201 {"id"}.
-func (a *app) createSSHTarget(v viewer) http.HandlerFunc {
+// sshTargetRequest is a target as the owner registers it: the target (never a private key: an
+// unknown field is 400), their confirmation that they checked its host keys themselves, and the
+// fingerprints they reviewed (POST /api/ssh-targets/review), which must be the keys' exactly.
+type sshTargetRequest struct {
+	secretbroker.SSHTarget
+	HostKeysVerified bool     `json:"host_keys_verified"`
+	Fingerprints     []string `json:"fingerprints"`
+}
+
+// reviewSSHTarget is POST /api/ssh-targets/review: a secretbroker.SSHTarget → 200
+// secretbroker.SSHTargetReview, what registering it would store, with each pinned host key's
+// fingerprint. It stores nothing and looks nothing up: the keys are the owner's own.
+func (a *app) reviewSSHTarget(_ viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var t secretbroker.SSHTarget
 		if !decodeSecretBroker(w, r, &t) {
 			return
 		}
-		id, err := a.secretAdmin.CreateSSHTarget(r.Context(), v.acct.ID, v.acct.Username, t)
+		review, err := secretbroker.ReviewSSHTarget(t)
+		if err != nil {
+			secretBrokerError(w, err)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSONStatus(w, http.StatusOK, review)
+	}
+}
+
+// createSSHTarget is POST /api/ssh-targets: an sshTargetRequest → 201 {"id"}. Without
+// host_keys_verified it is 400; with fingerprints other than the keys' (a draft changed since
+// its review) 409, as for a live target's name already taken.
+func (a *app) createSSHTarget(v viewer) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var t sshTargetRequest
+		if !decodeSecretBroker(w, r, &t) {
+			return
+		}
+		review, err := secretbroker.ReviewSSHTarget(t.SSHTarget)
+		if err != nil {
+			secretBrokerError(w, err)
+			return
+		}
+		switch {
+		case !t.HostKeysVerified:
+			http.Error(w, "host_keys_verified: confirm you checked the pinned host keys' fingerprints against the target yourself", http.StatusBadRequest)
+			return
+		case len(t.Fingerprints) == 0:
+			http.Error(w, "fingerprints: the host keys' fingerprints you reviewed (POST /api/ssh-targets/review)", http.StatusBadRequest)
+			return
+		case !slices.Equal(t.Fingerprints, review.Fingerprints()):
+			http.Error(w, "the host keys are not the ones you reviewed: review them again", http.StatusConflict)
+			return
+		}
+		id, err := a.secretAdmin.CreateSSHTarget(r.Context(), v.acct.ID, v.acct.Username, t.SSHTarget)
 		if err != nil {
 			secretBrokerError(w, err)
 			return

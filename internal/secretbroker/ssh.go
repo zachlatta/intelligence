@@ -257,6 +257,14 @@ func (t *SSHTarget) clean() error {
 	if t.MaxSessionSeconds == 0 {
 		t.MaxSessionSeconds = 3600
 	}
+	if looksSecret(t.Name) || looksSecret(t.Address) || looksSecret(t.Login) || looksSecret(t.Principal) {
+		return errSSHTargetSecret
+	}
+	for _, l := range t.HostKeys {
+		if looksSecretKeyLine(l) {
+			return errSSHTargetSecret
+		}
+	}
 	switch {
 	case !sshaccess.ValidTargetName(t.Name):
 		return &InputError{"name: lower-case letters, digits, '.', '_' and '-', at most 63"}
@@ -277,11 +285,103 @@ func (t *SSHTarget) clean() error {
 	if err != nil {
 		return &InputError{"host_keys: " + strings.TrimPrefix(err.Error(), "sshaccess: ")}
 	}
+	seen := map[string]bool{}
 	t.HostKeys = t.HostKeys[:0]
 	for _, k := range keys {
-		t.HostKeys = append(t.HostKeys, strings.TrimSpace(string(ssh.MarshalAuthorizedKey(k)))) // without a comment
+		line := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(k))) // without a comment
+		if seen[line] {
+			return &InputError{"host_keys: the same host key twice: pin each once"}
+		}
+		seen[line] = true
+		t.HostKeys = append(t.HostKeys, line)
 	}
 	return nil
+}
+
+// errSSHTargetSecret refuses a target that holds what looks like a private key, a token or a
+// password. It never repeats the input.
+var errSSHTargetSecret = &InputError{"this looks like a private key, token or password, and was not taken: " +
+	"a target is public metadata only (pin the host's OpenSSH public key lines, as in its /etc/ssh/ssh_host_*_key.pub)"}
+
+var (
+	// sshPrivateKeyRE: any private key's armour or PuTTY's file header, wherever it appears.
+	sshPrivateKeyRE = regexp.MustCompile(`(?i)PRIVATE KEY|Proc-Type:\s*4,ENCRYPTED|PuTTY-User-Key-File|BEGIN SSH2 ENCRYPTED`)
+	// sshTokenRE: common token shapes and a labelled password, outside a key's base64 (which
+	// may hold any of these by chance).
+	sshTokenRE = regexp.MustCompile(`(?i)\b(gh[pousr]_|github_pat_|glpat-|xox[abprs]-|sk-|sk_live_|rk_live_|pdw_|ibk_|imcp_|iwfk_|irt_|igt_)[A-Za-z0-9_-]{8,}|` +
+		`\bAKIA[0-9A-Z]{16}\b|\b(password|passphrase|passwd|secret|token|api[_-]?key)\s*[:=]`)
+)
+
+// looksSecret is whether a metadata field (not a key's base64) looks like a credential.
+func looksSecret(s string) bool {
+	return sshPrivateKeyRE.MatchString(s) || sshTokenRE.MatchString(s) || agenttext.Validate(s) != nil
+}
+
+// looksSecretKeyLine is whether a host key line looks like (part of) a private key, or its
+// comment like a credential: its type and base64 are left out of the token check.
+func looksSecretKeyLine(l string) bool {
+	if sshPrivateKeyRE.MatchString(l) {
+		return true
+	}
+	fields := strings.Fields(l)
+	if len(fields) > 2 {
+		return looksSecret(strings.Join(fields[2:], " "))
+	}
+	return false
+}
+
+// SSHHostKeyReview is one pinned host key as the owner checks it: its type and SHA256
+// fingerprint, as `ssh-keygen -l` prints them.
+type SSHHostKeyReview struct {
+	Type        string `json:"type"`
+	Fingerprint string `json:"fingerprint"`
+}
+
+// SSHTargetReview is exactly what registering a target would store, for the owner to check
+// before confirming: the defaults filled in and each pinned key's fingerprint. Never a key
+// comment, which is not stored.
+type SSHTargetReview struct {
+	Name              string             `json:"name"`
+	Address           string             `json:"address"`
+	Port              int                `json:"port"`
+	Login             string             `json:"login"`
+	Principal         string             `json:"principal"`
+	MaxSessionSeconds int64              `json:"max_session_seconds"`
+	HostKeys          []SSHHostKeyReview `json:"host_keys"`
+}
+
+// Fingerprints are the review's host keys' fingerprints, in order.
+func (r SSHTargetReview) Fingerprints() []string {
+	out := make([]string, len(r.HostKeys))
+	for i, k := range r.HostKeys {
+		out[i] = k.Fingerprint
+	}
+	return out
+}
+
+// ReviewSSHTarget validates t as CreateSSHTarget would and returns what it would store. It reads
+// nothing but t: no host is looked up or contacted.
+func ReviewSSHTarget(t SSHTarget) (SSHTargetReview, error) {
+	t.HostKeys = slices.Clone(t.HostKeys)
+	if err := t.clean(); err != nil {
+		return SSHTargetReview{}, err
+	}
+	r := SSHTargetReview{Name: t.Name, Address: t.Address, Port: t.Port, Login: t.Login, Principal: t.Principal,
+		MaxSessionSeconds: t.MaxSessionSeconds}
+	for _, l := range t.HostKeys {
+		r.HostKeys = append(r.HostKeys, HostKeyReview(l))
+	}
+	return r, nil
+}
+
+// HostKeyReview is a stored pinned host key line's type and fingerprint ("" for a line that
+// does not parse, which the table's writers never store).
+func HostKeyReview(line string) SSHHostKeyReview {
+	pk, _, _, _, err := ssh.ParseAuthorizedKey([]byte(line))
+	if err != nil {
+		return SSHHostKeyReview{}
+	}
+	return SSHHostKeyReview{Type: pk.Type(), Fingerprint: ssh.FingerprintSHA256(pk)}
 }
 
 // CreateSSHTarget adds a target to the account. A live target's name is unique (ErrConflict).

@@ -572,6 +572,9 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	// the Credentials page: every broker login, its health and leases (reads are SQL)
 	mux.HandleFunc("GET /credentials.js", credentialsScript)
 	mux.HandleFunc("GET /credentials", a.page(func(v viewer) http.HandlerFunc { return credentialsPage(cfg, v) }))
+	// the SSH targets page (linked from Account): V2 SSH targets, reviewed and registered through /api/ssh-targets
+	mux.HandleFunc("GET /ssh_targets.js", sshTargetsScript)
+	mux.HandleFunc("GET /ssh-targets", a.page(func(v viewer) http.HandlerFunc { return sshTargetsPage(cfg, v) }))
 	mux.HandleFunc("POST /api/workflow-runs/{id}/secrets/{secret}/delete", a.write(a.deleteRunSecret))
 	mux.HandleFunc("POST /api/workflow-runs/{id}/input", a.runInput)
 	mux.HandleFunc("POST /api/workflow-standing-inputs", a.createStandingInput)

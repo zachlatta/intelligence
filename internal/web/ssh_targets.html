@@ -1,0 +1,141 @@
+{{define "ssh-targets"}}<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SSH targets · Intelligence</title>
+{{template "css"}}
+<script src="/ssh_targets.js" defer></script>
+<style>
+  .ssh-page .card { padding: .9rem 1.1rem 1rem; margin-bottom: .9rem; }
+  .ssh-page .card > h2 { font-size: 14.5px; margin: 0 0 .5rem; }
+  .ssh-page ul.facts { margin: .2rem 0 0 1.1rem; padding: 0; font-size: 13.5px; }
+  .ssh-page ul.facts li { margin: .3rem 0; }
+  .ca-status { display: flex; flex-wrap: wrap; gap: .4rem .7rem; align-items: center; }
+  .target-head { display: flex; flex-wrap: wrap; gap: .35rem .7rem; align-items: center; }
+  .target-head h3 { margin: 0; font-size: 15px; }
+  .target-head .grow { flex: 1; }
+  dl.kv { display: grid; grid-template-columns: max-content 1fr; gap: .3rem .9rem; margin: .7rem 0 0; font-size: 13.5px; }
+  dl.kv dt { color: var(--muted); }
+  dl.kv dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+  .fp { font-family: var(--mono, monospace); font-size: 12.5px; overflow-wrap: anywhere; }
+  .fp-list { list-style: none; margin: 0; padding: 0; }
+  .fp-list li + li { margin-top: .2rem; }
+  .impact { margin-top: .8rem; padding: .7rem .9rem; border: 1px solid var(--red-line); background: var(--red-bg); border-radius: var(--radius); font-size: 13.5px; }
+  .impact[hidden], .review[hidden] { display: none; }
+  .review { margin-top: 1rem; padding: .8rem .9rem; border: 1px solid var(--line-strong); background: var(--bg-subtle); border-radius: var(--radius); }
+  .review h3 { margin: 0 0 .3rem; font-size: 14px; }
+  .confirm-row { display: flex; flex-wrap: wrap; gap: .5rem; align-items: flex-start; margin-top: .8rem; font-size: 13.5px; }
+  .confirm-row input { margin-top: .2rem; flex: none; min-width: 0; }
+  .confirm-row label { flex: 1; min-width: 12rem; margin: 0; }
+  .public-only { font-size: 13px; padding: .55rem .8rem; border: 1px solid var(--orange-line); background: var(--orange-bg); border-radius: var(--radius); margin: .6rem 0 0; }
+  #ssh-hostkeys { font-family: var(--mono, monospace); font-size: 12px; min-height: 6rem; }
+  #ssh-progress { min-height: 1.2rem; margin: .4rem 0 .8rem; }
+  .progress.warn { padding: .55rem .8rem; border-radius: var(--radius); border: 1px solid var(--red-line); background: var(--red-bg); white-space: pre-wrap; font-size: 13px; }
+  .removed-list { list-style: none; margin: 0; padding: 0; font-size: 13px; }
+  .removed-list li { padding: .35rem 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+  .removed-list li:first-child { border-top: 0; }
+  @media (max-width: 40rem) { dl.kv { grid-template-columns: 1fr; gap: .1rem; } dl.kv dd { margin-bottom: .35rem; } }
+</style>
+</head>
+<body>
+{{template "top" "/account"}}
+<main class="container page mid ssh-page" data-page="ssh-targets">
+<div class="page-head">
+  <div><h1>SSH targets</h1>
+  <p class="sub">The machines a V2 run may be granted SSH to: public metadata only (where, as whom, the pinned host keys and the longest session). Only you, signed in here, can register or remove one.</p></div>
+  <a class="btn sm" href="/account">Account</a>
+</div>
+<p id="ssh-progress" class="progress meta" role="status" aria-live="polite"></p>
+
+<section class="card" id="what-it-does">
+  <h2>What registering a target does, and does not</h2>
+  <ul class="facts">
+    <li><b>Registering a target grants no access.</b> It records metadata only. No key, password or token is ever entered here, and this page refuses one.</li>
+    <li>For a run's agents to reach it, all of these are needed: the operator-managed SSH user CA in the broker (its status is below), the target's own sshd trusting it (<code>TrustedUserCAKeys</code>, and an <code>AuthorizedPrincipalsFile</code> listing the principal for the login), network reachability from the gateway to the address and port, and a <b>separate grant you make for that one run</b>, which ends when it expires, when you revoke it, when the run ends or when the target is removed.</li>
+    <li>With a grant, the run's agents use <code>intelligence ssh &lt;target&gt; -- &lt;command&gt;</code>: the gateway holds a short-lived certificate for each session; the run never holds a key.</li>
+    <li>Intelligence has <b>not tested</b> a connection to any target listed here. Registering never connects to, scans or looks up a host, and never learns host keys over the network: you supply them.</li>
+  </ul>
+</section>
+
+<section class="card" id="ca-status">
+  <h2>Broker SSH user CA</h2>
+  {{if .CAConfigured}}
+  <div class="ca-status" id="ca-configured"><span class="badge green">configured</span>
+    <span class="meta">A sealed SSH user CA (<code>{{.CARoot}}</code>) is present for this account, last set {{at .CAUpdated "minute"}}. Only its presence is shown: never its key. Whether a target trusts it is up to that target's operator.</span></div>
+  {{else}}
+  <div class="ca-status" id="ca-missing"><span class="badge red">not configured</span>
+    <span class="meta">No SSH user CA (<code>{{.CARoot}}</code>) is sealed in the broker for this account, so no session can start yet, even with a grant. An operator sets it up outside this page; you can still register targets.</span></div>
+  {{end}}
+</section>
+
+<h2 class="section-title" id="targets">Targets</h2>
+<div id="ssh-targets">
+{{range .Targets}}
+<article class="card target" data-target-id="{{.ID}}" data-target-name="{{.Name}}">
+  <div class="target-head"><h3>{{.Name}}</h3><span class="badge">{{if .LiveGrants}}{{.LiveGrants}} live grant{{if ne .LiveGrants 1}}s{{end}}{{else}}no live grant{{end}}</span>
+    {{if .OpenSessions}}<span class="badge red">{{.OpenSessions}} open session{{if ne .OpenSessions 1}}s{{end}}</span>{{end}}
+    <span class="grow"></span>
+    <button class="btn sm danger" type="button" data-act="remove" data-id="{{.ID}}" data-name="{{.Name}}" data-live-grants="{{.LiveGrants}}" data-open-sessions="{{.OpenSessions}}">Remove…</button></div>
+  <dl class="kv">
+    <dt>ID</dt><dd><code>{{.ID}}</code></dd>
+    <dt>Destination</dt><dd><code>{{.Address}}</code> port <code>{{.Port}}</code></dd>
+    <dt>Login</dt><dd><code>{{.Login}}</code></dd>
+    <dt>Principal</dt><dd><code>{{.Principal}}</code></dd>
+    <dt>Longest session</dt><dd>{{sessionText .MaxSessionSeconds}}</dd>
+    <dt>Pinned host keys</dt><dd><ul class="fp-list">{{range .HostKeys}}<li><span class="meta">{{.Type}}</span> <span class="fp">{{.Fingerprint}}</span></li>{{end}}</ul></dd>
+    <dt>Registered</dt><dd class="meta">{{at .CreatedAt "minute"}}{{with .CreatedBy}} by {{.}}{{end}}</dd>
+  </dl>
+  <div class="impact" data-impact hidden>
+    <p data-impact-text></p>
+    <div class="form-actions"><button class="btn sm danger" type="button" data-act="confirm-remove" data-id="{{.ID}}" data-name="{{.Name}}">Remove {{.Name}}</button>
+      <button class="btn sm" type="button" data-act="cancel-remove">Keep it</button></div>
+  </div>
+</article>
+{{else}}<p class="empty-state" id="no-targets">No SSH targets yet.</p>{{end}}
+</div>
+
+<h2 class="section-title" id="register-title">Register a target</h2>
+<form id="register" class="card form" autocomplete="off" novalidate>
+  <p class="public-only"><b>Public metadata only.</b> Never paste a private key, passphrase, password or token here: the page refuses one, clears the field and sends nothing. Nothing you type is saved until you confirm, and nothing is kept in this browser.</p>
+  <div class="fields">
+    <div><label for="ssh-name">Name <span class="meta">(agents use it: lower-case, digits, . _ -)</span></label>
+      <input id="ssh-name" name="name" maxlength="63" placeholder="web-1" autocomplete="off" autocapitalize="none" spellcheck="false" required></div>
+    <div><label for="ssh-address">Address <span class="meta">(host name or IP)</span></label>
+      <input id="ssh-address" name="address" maxlength="253" placeholder="web-1.example.com" autocomplete="off" autocapitalize="none" spellcheck="false" required></div>
+    <div><label for="ssh-port">Port</label>
+      <input id="ssh-port" name="port" type="number" min="1" max="65535" value="22" autocomplete="off" required></div>
+    <div><label for="ssh-login">Login <span class="meta">(Unix user)</span></label>
+      <input id="ssh-login" name="login" maxlength="32" placeholder="ops" autocomplete="off" autocapitalize="none" spellcheck="false" required></div>
+    <div><label for="ssh-principal">Principal <span class="meta">(empty: the login)</span></label>
+      <input id="ssh-principal" name="principal" maxlength="128" placeholder="intelligence-target-web-1" autocomplete="off" autocapitalize="none" spellcheck="false"></div>
+    <div><label for="ssh-max">Longest session <span class="meta">(minutes, up to 480)</span></label>
+      <input id="ssh-max" name="max_minutes" type="number" min="1" max="480" value="60" autocomplete="off" required></div>
+  </div>
+  <label for="ssh-hostkeys">Pinned host keys <span class="meta">(one to eight OpenSSH <b>public</b> key lines, as in the target's <code>/etc/ssh/ssh_host_*_key.pub</code>; one per line)</span></label>
+  <textarea id="ssh-hostkeys" name="host_keys" placeholder="ssh-ed25519 AAAAC3Nza... (a public key line)" autocomplete="off" autocapitalize="none" spellcheck="false" required></textarea>
+  <div class="form-actions"><button class="btn primary" type="submit" id="ssh-review-btn">Review</button>
+    <button class="btn" type="button" id="ssh-clear">Clear</button></div>
+  <div class="review" id="ssh-review" hidden>
+    <h3>Check before you register</h3>
+    <p class="meta">This is exactly what would be stored. Key comments are dropped.</p>
+    <dl class="kv" id="ssh-review-fields"></dl>
+    <div class="confirm-row"><input type="checkbox" id="ssh-verified">
+      <label for="ssh-verified">I checked each fingerprint above against the target itself, independently of this page (for example on its console: <code>ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub</code>), not from a network scan such as <code>ssh-keyscan</code>.</label></div>
+    <div class="form-actions"><button class="btn primary" type="button" id="ssh-register-btn" disabled>Register target</button>
+      <button class="btn" type="button" id="ssh-edit-btn">Edit</button></div>
+  </div>
+</form>
+
+{{if .Removed}}
+<h2 class="section-title">Removed targets</h2>
+<section class="card" id="removed-targets">
+  <p class="meta">A removed target stays on record. Its grants were revoked when it was removed. Registering the name again makes a new target with a new ID, and needs new grants.</p>
+  <ul class="removed-list">{{range .Removed}}<li><b>{{.Name}}</b> <span class="meta">{{.Login}}@{{.Address}}:{{.Port}} · removed {{with .DisabledAt}}{{at (deref .) "minute"}}{{end}}</span><br><code class="meta">{{.ID}}</code></li>{{end}}</ul>
+</section>
+{{end}}
+<footer title="{{.Version}}">version {{short .Version}}</footer>
+</main>
+</body>
+</html>
+{{end}}
