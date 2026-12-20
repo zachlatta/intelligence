@@ -757,6 +757,11 @@ func (b *Broker) Sweep(ctx context.Context) (int, error) {
 		return n + gh, err
 	}
 	sh, err := b.sweepSSH(ctx, now)
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "42P01" {
+		// a broker released before the server has migrated: no ssh tables yet, so no certificates
+		return n + gh, nil
+	}
 	return n + gh + sh, err
 }
 

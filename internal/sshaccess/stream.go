@@ -49,7 +49,8 @@ const (
 	EndClientGone = "client_gone" // the agent went away
 )
 
-// End is the session's last frame.
+// End is the session's last frame, sent once; an agent that sees the connection drop without one
+// treats the session as lost.
 type End struct {
 	Ended      string `json:"ended"`
 	ExitStatus int    `json:"exit_status"`
@@ -263,7 +264,8 @@ func Exec(ctx context.Context, rawURL, command string, stdin io.Reader, stdout, 
 	}
 }
 
-// ParseCommand reads CommandHeader's value.
+// ParseCommand reads CommandHeader's value: base64url without padding, at most MaxCommand bytes,
+// not empty.
 func ParseCommand(h http.Header) (string, bool) {
 	b, err := base64.RawURLEncoding.DecodeString(h.Get(CommandHeader))
 	if err != nil || len(b) == 0 || len(b) > MaxCommand {

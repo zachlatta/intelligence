@@ -46,7 +46,8 @@ var (
 // may list it to admit one run only.
 func RunPrincipal(runID string) string { return "intelligence-run-" + runID }
 
-// CertSpec is one session's certificate.
+// CertSpec is what one session's certificate certifies: Mint refuses one without a login,
+// principal, run, command or window.
 type CertSpec struct {
 	Login     string // the target account sshd logs in as
 	Principal string // the principal the target's AuthorizedPrincipalsFile lists for Login
@@ -133,7 +134,8 @@ func (m Minted) PrivateKeyPEM() ([]byte, error) {
 	return pem.EncodeToMemory(b), nil
 }
 
-// CertificateLine is the certificate in authorized_keys form.
+// CertificateLine is the certificate in authorized_keys form, without a comment: public, safe to
+// send beside the key over the broker's socket.
 func (m Minted) CertificateLine() string {
 	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(m.Cert)))
 }
@@ -235,7 +237,8 @@ func Wrap(command string, d time.Duration) string {
 	return "exec sh -c " + shellQuote(supervisor) + " intelligence-ssh " + shellQuote(command) + " " + strconv.FormatInt(secs, 10)
 }
 
-// Target is where a session goes.
+// Target is where a session goes. HostKeys are pinned: Dial refuses every other key, and offers
+// only their algorithms.
 type Target struct {
 	Addr     string // host:port
 	Login    string
@@ -339,7 +342,8 @@ const (
 	EndLost     = "lost"     // the connection dropped before an exit status came
 )
 
-// Result is how a session ended.
+// Result is how a session ended. A canceled session has no exit status: the target ends the
+// command itself (Wrap).
 type Result struct {
 	Ended      string
 	ExitStatus int    // EndExit: the command's status (128+n for a signal n, when the target says which)

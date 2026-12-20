@@ -148,7 +148,8 @@ func TestSSHRouteRunsAGrantedCommandOnTheTarget(t *testing.T) {
 		t.Fatalf("broker asked %+v", rig.src.asked)
 	}
 	eventually(t, "the session's end recorded", func() bool { return rig.log.end("1") == sshaccess.EndExit })
-	if r := rig.log.recs[0]; r.Command != `tr a-z A-Z; echo done >&2; exit 2` || r.RunID != sshTestRun || r.CertSerial == "" || r.Host != "host-a" {
+	if r := rig.log.recs[0]; r.CommandMatch != "unpinned" || r.CommandBytes != len(`tr a-z A-Z; echo done >&2; exit 2`) || r.RunID != sshTestRun ||
+		r.CertSerial == "" || r.Host != "host-a" {
 		t.Fatalf("record %+v", r)
 	}
 	// Other paths go on.
@@ -184,6 +185,12 @@ func TestSSHRouteRefusals(t *testing.T) {
 	rig.src.err = secretbroker.ErrEngine
 	if _, err := sshaccess.Exec(context.Background(), rig.url+"/ssh/lab", "uptime", nil, nil, nil); !errors.As(err, &e) || e.Status != http.StatusServiceUnavailable {
 		t.Fatalf("no CA: %v", err)
+	}
+	// A broker released before SSH has no /v1/ssh (404): SSH is not set up yet, said so.
+	rig.src.err = secretbroker.ErrNotFound
+	if _, err := sshaccess.Exec(context.Background(), rig.url+"/ssh/lab", "uptime", nil, nil, nil); !errors.As(err, &e) ||
+		e.Status != http.StatusServiceUnavailable || !strings.Contains(e.Message, "secret broker") || !strings.Contains(e.Message, "SSH") {
+		t.Fatalf("old broker: %v", err)
 	}
 	// A token without the ssh route never reaches the broker.
 	noRoute := newSSHRig(t, time.Minute, "pdw")

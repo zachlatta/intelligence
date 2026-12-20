@@ -375,7 +375,7 @@ func Handler(b *Broker, version string) http.Handler {
 			return
 		}
 		writeJSON(w, http.StatusOK, sshJSON{GrantID: s.GrantID, TargetID: s.TargetID, RunID: s.RunID, AccountID: s.AccountID,
-			CredentialID: s.CredentialID, Addr: s.Addr, Login: s.Login, HostKeys: s.HostKeys, Command: s.Command, ExpiresAt: s.ExpiresAt,
+			CredentialID: s.CredentialID, Addr: s.Addr, Login: s.Login, HostKeys: s.HostKeys, Command: s.Command, Pinned: s.Pinned, ExpiresAt: s.ExpiresAt,
 			PrivateKey: string(key), Certificate: s.Key.CertificateLine()})
 	})
 	return mux
@@ -392,6 +392,7 @@ type sshJSON struct {
 	Login        string    `json:"login"`
 	HostKeys     []string  `json:"host_keys"`
 	Command      string    `json:"command"`
+	Pinned       bool      `json:"pinned"`
 	ExpiresAt    time.Time `json:"expires_at"`
 	PrivateKey   string    `json:"private_key"`
 	Certificate  string    `json:"certificate"`
@@ -599,7 +600,7 @@ func (c *Client) SSH(ctx context.Context, req SSHRequest) (SSHSession, error) {
 		return SSHSession{}, fmt.Errorf("secret broker: %w", err)
 	}
 	return SSHSession{GrantID: t.GrantID, TargetID: t.TargetID, RunID: t.RunID, AccountID: t.AccountID, CredentialID: t.CredentialID,
-		Addr: t.Addr, Login: t.Login, HostKeys: t.HostKeys, Command: t.Command, ExpiresAt: t.ExpiresAt, Key: key}, nil
+		Addr: t.Addr, Login: t.Login, HostKeys: t.HostKeys, Command: t.Command, Pinned: t.Pinned, ExpiresAt: t.ExpiresAt, Key: key}, nil
 }
 
 // Healthy is whether the broker answers its health check.

@@ -793,8 +793,20 @@ on the target changes but what its operator set up once.
   row (`ssh_cert`, the grant as `upstream_ref`) with a `mint` event; a refusal is a `deny` event,
   and the agent gets 403 with the reason. The key lives only in the broker's and the gateway's
   memory. The gateway dials the target, checks its host key against the pins, offering only their
-  algorithms, and runs the command. Each session is an `ssh_sessions` row: the agent's command, the
-  certificate's serial, start, end and `end_reason`.
+  algorithms, and runs the command. Each session is an `ssh_sessions` row: `command_match`
+  (`pinned`, the grant's exact command, or `unpinned`), `command_bytes`, the certificate's serial,
+  start, end and `end_reason`. Never the command's text, its stdin or its output: an agent's command
+  may hold anything, and the row outlives the grant. A pinned grant's `command` is the owner's own
+  (refused if it looks like a credential). Nothing logs a command, stdin or output either: the
+  gateway logs the target, run, grant and how the session ended; a refusal names the target only.
+  `TestSSHAccessEndToEnd` puts synthetic markers in a command's arguments, its stdin and its output
+  and finds none in any SSH, secret, credential or gateway row or in the gateway's log, for a refused
+  session, an open one and a finished one.
+- **Secrets on the target: stdin, not arguments.** A command's arguments are visible on the target
+  (its process list, and sshd's own log of the forced command at `LogLevel VERBOSE`) and are part of
+  the certificate the gateway holds in memory. Pass a value the command needs on stdin (`printf
+  '%s' "$VALUE" | intelligence ssh web-1 -- tool --password-stdin`), which is streamed to the
+  command and kept nowhere, or keep it on the target.
 - **Ending a session.** OpenSSH refuses a client's signal to a forced-command session, and closing
   a session without a pty sends its command nothing, so the remote command is a supervisor
   (`sshaccess.Wrap`, POSIX sh): it runs the agent's command in sshd's new process group and, when
@@ -804,8 +816,23 @@ on the target changes but what its operator set up once.
   ends (the `NOTIFY`, at once), at the grant's end (a timer), when a re-check every 15 seconds finds
   the grant or the gateway token gone, on a hard revoke of the token, when the agent goes away, and
   when the gateway drains (after the drain timeout). The broker's sweep then settles each
-  certificate (`revoke_result` `ok`, a `revoke` event). A process the command detaches into
-  another session (`setsid`, a daemon) is out of reach, as with any SSH session.
+  certificate (`revoke_result` `ok`, a `revoke` event).
+- **Limits of remote cleanup.** The supervisor ends the command's process group, so background
+  jobs, `nohup` and processes ignoring TERM end too (KILL). It cannot end what the command moves out
+  of reach: a process in another session or process group (`setsid`, a double fork, a service it
+  starts through `systemctl`, `at` or cron), or what a privileged command changes. Those last past
+  the session, as with any SSH session: grant a pinned command when that matters. The supervisor
+  needs a POSIX `sh`, `date`, `kill` and `ps` on the target and a login shell that runs `exec sh -c
+  ...`; it notices a closed connection within about a second, and its own deadline counts from the
+  session's start on the target's clock. A target whose sshd keeps its session process after the
+  connection closes ends the command at the deadline only.
+- **Releases.** The gateway, the secret broker and the server deploy apart, in any order: a broker
+  released before SSH access answers the gateway's `/v1/ssh` with 404, which the agent gets as 503
+  "SSH access is not available yet"; a broker running before the server's migration settles no SSH
+  certificates (there are none) and sweeps the rest as before; a gateway released before it sends
+  `/ssh/` on to the provider routes (404); and runs started before the server's release carry no
+  `ssh` route (403) until their next container generation. No existing route, row or token changes
+  meaning.
 - **The lab.** `internal/sshaccess/sshlab` runs an isolated OpenSSH target for tests: `sshd` as the
   test's own user on a free loopback port, with a host key and user CA made fresh in a temporary
   directory, trusting only that CA for the principals it lists. `TestLab*` (sshaccess) check the

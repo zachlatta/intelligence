@@ -12,8 +12,10 @@
 -- each revocation sends NOTIFY ssh_grant_revoked, so the gateway ends the grant's open sessions
 -- at once.
 --
--- ssh_sessions is each brokered session: its command, certificate serial, start, end and why it
--- ended (the gateway writes them).
+-- ssh_sessions is each brokered session: whether its command was the grant's pinned one, its
+-- length, the certificate's serial, start, end and why it ended (the gateway writes them). Never
+-- the command's text, its stdin or its output: an agent's command may hold anything, and this
+-- table outlives the grant.
 
 CREATE TABLE ssh_targets (
     id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -78,7 +80,8 @@ CREATE TABLE ssh_sessions (
     target_id             uuid NOT NULL,
     derived_credential_id uuid,
     host                  text NOT NULL DEFAULT '',
-    command               text NOT NULL CHECK (length(command) BETWEEN 1 AND 16384),
+    command_match         text NOT NULL CHECK (command_match IN ('pinned', 'unpinned')),
+    command_bytes         integer NOT NULL CHECK (command_bytes BETWEEN 1 AND 16384),
     cert_serial           text NOT NULL DEFAULT '',
     started_at            timestamptz NOT NULL DEFAULT now(),
     expires_at            timestamptz NOT NULL,
@@ -94,7 +97,9 @@ CREATE INDEX ssh_sessions_grant ON ssh_sessions (grant_id, started_at DESC);
 CREATE INDEX ssh_sessions_open ON ssh_sessions (started_at) WHERE ended_at IS NULL;
 CREATE INDEX ssh_sessions_account ON ssh_sessions (account_id, started_at DESC);
 
-COMMENT ON TABLE ssh_sessions IS 'Each SSH session the gateway brokered for a run: the command, the certificate''s serial, when it started and ended, and why (exit, expired, revoked, drained, error, client_gone, lost)';
+COMMENT ON TABLE ssh_sessions IS 'Each SSH session the gateway brokered for a run: whether its command was the grant''s pinned one and its length (never its text, stdin or output), the certificate''s serial, when it started and ended, and why (exit, expired, revoked, drained, error, client_gone, lost)';
+COMMENT ON COLUMN ssh_sessions.command_match IS 'pinned: the command was exactly the grant''s pinned command (ssh_grants.command); unpinned: the grant pins none, and the command is not kept';
+COMMENT ON COLUMN ssh_sessions.command_bytes IS 'The agent''s command''s length in bytes: the command itself is never stored';
 COMMENT ON COLUMN ssh_sessions.host IS 'The host the run''s request came from (its gateway token''s)';
 COMMENT ON COLUMN ssh_sessions.expires_at IS 'The session certificate''s end: the grant''s, the run credential''s or the target''s longest session, whichever is first';
 

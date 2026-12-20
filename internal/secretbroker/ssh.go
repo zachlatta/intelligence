@@ -51,8 +51,10 @@ type SSHSession struct {
 	Login        string
 	HostKeys     []string
 	Command      string
-	ExpiresAt    time.Time
-	Key          sshaccess.Minted
+	// Pinned: the grant pins exactly this command (else it pins none).
+	Pinned    bool
+	ExpiresAt time.Time
+	Key       sshaccess.Minted
 }
 
 // sshGrant is a live grant's row, with its target's.
@@ -144,7 +146,8 @@ func (b *Broker) SSHSession(ctx context.Context, req SSHRequest) (SSHSession, er
 		return SSHSession{}, err
 	}
 	return SSHSession{GrantID: g.id, TargetID: g.targetID, RunID: rt.Owner.RunID, AccountID: rt.AccountID, CredentialID: credID,
-		Addr: joinHostPort(g.address, g.port), Login: g.login, HostKeys: g.hostKeys, Command: command, ExpiresAt: end, Key: key}, nil
+		Addr: joinHostPort(g.address, g.port), Login: g.login, HostKeys: g.hostKeys, Command: command, Pinned: g.command != nil,
+		ExpiresAt: end, Key: key}, nil
 }
 
 func joinHostPort(host string, port int) string {

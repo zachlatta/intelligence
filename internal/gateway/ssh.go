@@ -32,7 +32,8 @@ type SSHGrants interface {
 	Live(ctx context.Context, account int64, grant string) (bool, error)
 }
 
-// SSHSessionRecord is one brokered session, as ssh_sessions keeps it. Never a key.
+// SSHSessionRecord is one brokered session, as ssh_sessions keeps it: metadata only. Never a key,
+// and never the command's text, its stdin or its output, which may hold anything.
 type SSHSessionRecord struct {
 	AccountID    int64
 	GrantID      string
@@ -40,7 +41,8 @@ type SSHSessionRecord struct {
 	TargetID     string
 	CredentialID string
 	Host         string
-	Command      string // the agent's command, as it asked
+	CommandMatch string // pinned (the grant's exact command) or unpinned
+	CommandBytes int
 	CertSerial   string
 	StartedAt    time.Time
 	ExpiresAt    time.Time
@@ -247,6 +249,9 @@ func (s *SSHRoute) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.refuse(w, http.StatusBadRequest, errBadRequest, "the secret broker refused the request: a target name and a command")
 		case errors.Is(err, secretbroker.ErrEngine):
 			s.refuse(w, http.StatusServiceUnavailable, errNotConfigured, "SSH access is not set up: no SSH user CA in the secret broker")
+		case errors.Is(err, secretbroker.ErrNotFound):
+			// a secret broker released before SSH access has no /v1/ssh
+			s.refuse(w, http.StatusServiceUnavailable, errNotConfigured, "SSH access is not available yet: the secret broker predates it (deploy the broker with the gateway)")
 		default:
 			s.logf("gateway: ssh %s run=%s: the secret broker: %v", target, grant.RunID, err)
 			s.refuse(w, http.StatusServiceUnavailable, errUnavailable, "the gateway cannot reach the secret broker right now")
@@ -285,7 +290,8 @@ func (s *SSHRoute) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var logID string
 	if s.Log != nil {
 		logID, err = s.Log.Start(ctx, SSHSessionRecord{AccountID: sess.AccountID, GrantID: sess.GrantID, RunID: sess.RunID, TargetID: sess.TargetID,
-			CredentialID: sess.CredentialID, Host: host, Command: command, CertSerial: strconv.FormatUint(sess.Key.Cert.Serial, 10),
+			CredentialID: sess.CredentialID, Host: host, CommandMatch: commandMatch(sess.Pinned), CommandBytes: len(command),
+			CertSerial: strconv.FormatUint(sess.Key.Cert.Serial, 10),
 			StartedAt: start, ExpiresAt: sess.ExpiresAt})
 		if err != nil {
 			s.logf("gateway: ssh %s run=%s: recording the session: %v", target, grant.RunID, err)
@@ -328,6 +334,13 @@ func (s *SSHRoute) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	})
 	s.finish(logID, end)
 	s.logf("gateway: ssh %s run=%s grant=%s: session ended: %s %d", target, grant.RunID, sess.GrantID, end.Ended, end.ExitStatus)
+}
+
+func commandMatch(pinned bool) string {
+	if pinned {
+		return "pinned"
+	}
+	return "unpinned"
 }
 
 // watch re-reads the grant and the gateway token every Recheck until ctx ends, and ends the
@@ -477,15 +490,17 @@ func (d *DBSSHGrants) listen(ctx context.Context, revoked func(string)) error {
 	}
 }
 
-// DBSSHSessions writes ssh_sessions as the database owner.
+// DBSSHSessions writes ssh_sessions as the database owner: metadata only, never the command's
+// text, its stdin or its output.
 type DBSSHSessions struct{ DB *pgxpool.Pool }
 
 func (d *DBSSHSessions) Start(ctx context.Context, rec SSHSessionRecord) (string, error) {
 	var id string
-	err := d.DB.QueryRow(ctx, `INSERT INTO ssh_sessions (account_id, grant_id, run_id, target_id, derived_credential_id, host, command,
-			cert_serial, started_at, expires_at)
-		VALUES ($1, $2::uuid, $3::uuid, $4::uuid, nullif($5, '')::uuid, $6, $7, $8, $9, $10) RETURNING id::text`,
-		rec.AccountID, rec.GrantID, rec.RunID, rec.TargetID, rec.CredentialID, rec.Host, rec.Command, rec.CertSerial, rec.StartedAt, rec.ExpiresAt).Scan(&id)
+	err := d.DB.QueryRow(ctx, `INSERT INTO ssh_sessions (account_id, grant_id, run_id, target_id, derived_credential_id, host,
+			command_match, command_bytes, cert_serial, started_at, expires_at)
+		VALUES ($1, $2::uuid, $3::uuid, $4::uuid, nullif($5, '')::uuid, $6, $7, $8, $9, $10, $11) RETURNING id::text`,
+		rec.AccountID, rec.GrantID, rec.RunID, rec.TargetID, rec.CredentialID, rec.Host, rec.CommandMatch, rec.CommandBytes,
+		rec.CertSerial, rec.StartedAt, rec.ExpiresAt).Scan(&id)
 	return id, err
 }
 

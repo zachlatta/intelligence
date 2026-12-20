@@ -83,18 +83,15 @@ func TestSSHAccessEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	grant, err := admin.GrantSSH(ctx, 1, "ann", secretbroker.SSHGrantSpec{RunID: run, Target: "lab", Reason: "check disk", ExpiresAt: time.Now().Add(time.Hour)})
-	if err != nil {
-		t.Fatal(err)
-	}
 
 	// The gateway's route, as Run wires it.
 	pool := f.pool(t)
+	var logs lockedBuffer
 	verifier := &gatewayauth.Verifier{DB: pool}
 	runUntilCleanup(t, func(c context.Context) { _ = verifier.Run(c) })
 	grants := &DBSSHGrants{DB: pool}
 	route := &SSHRoute{Verifier: verifier, WhoIs: &fakeWhoIs{host: "host-a"}, Source: secretbroker.NewClient(sock), Grants: grants,
-		Log: &DBSSHSessions{DB: pool}, Recheck: time.Hour, Logf: t.Logf}
+		Log: &DBSSHSessions{DB: pool}, Recheck: time.Hour, Logf: logs.logf}
 	runUntilCleanup(t, func(c context.Context) { grants.Run(c, func(g string) { route.Revoke(g) }, t.Logf) })
 	verifier.OnCut = func(id string) { route.Cut(id) }
 	gw := httptest.NewServer(route)
@@ -105,35 +102,94 @@ func TestSSHAccessEndToEnd(t *testing.T) {
 	defer relay.Close()
 	sshURL := relay.URL + "/ssh/lab"
 
-	// 1. A session runs and is recorded.
-	var out bytes.Buffer
-	end, err := sshaccess.Exec(ctx, sshURL, "echo disk ok; exit 3", nil, &out, nil)
+	// Synthetic markers stand for a credential an agent put in a command's arguments, its stdin, or
+	// its output: none may be kept anywhere, whether the session is refused, open or done.
+	const markArg, markIn, markOut = "synthetic-arg-c0ffee51", "synthetic-stdin-c0ffee52", "synthetic-out-c0ffee53"
+	marked := `cat >/dev/null; echo ` + markOut + `; exit 3 # ` + markArg
+	noMarkers := func(when string) {
+		t.Helper()
+		var dump string
+		if err := f.d.Owner.QueryRow(ctx, `SELECT concat_ws(' ',
+				(SELECT string_agg(row_to_json(x)::text, ' ') FROM ssh_sessions x),
+				(SELECT string_agg(row_to_json(x)::text, ' ') FROM ssh_grants x),
+				(SELECT string_agg(row_to_json(x)::text, ' ') FROM ssh_grant_status x),
+				(SELECT string_agg(row_to_json(x)::text, ' ') FROM secret_events x),
+				(SELECT string_agg(row_to_json(x)::text, ' ') FROM derived_credentials x),
+				(SELECT string_agg(row_to_json(x)::text, ' ') FROM gateway_requests x))`).Scan(&dump); err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range []string{markArg, markIn, markOut, gwTok.Reveal(), "PRIVATE KEY"} {
+			if strings.Contains(dump, m) || strings.Contains(logs.String(), m) {
+				t.Fatalf("%s: %q reached a row or the gateway's log", when, m)
+			}
+		}
+	}
+	lastEnd := func() (reason string) {
+		t.Helper()
+		_ = f.d.Owner.QueryRow(ctx, `SELECT end_reason FROM ssh_sessions ORDER BY started_at DESC LIMIT 1`).Scan(&reason)
+		return reason
+	}
+	var refusal *sshaccess.Error
+
+	// 1. Refused: no grant yet, then a grant pinned to another command.
+	if _, err := sshaccess.Exec(ctx, sshURL, marked, strings.NewReader(markIn), nil, nil); !errors.As(err, &refusal) || refusal.Status != 403 {
+		t.Fatalf("without a grant: %v", err)
+	}
+	pinned, err := admin.GrantSSH(ctx, 1, "ann", secretbroker.SSHGrantSpec{RunID: run, Target: "lab", Command: "df -h /", ExpiresAt: time.Now().Add(time.Hour)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if end.Ended != sshaccess.EndExit || end.ExitStatus != 3 || out.String() != "disk ok\n" {
+	if _, err := sshaccess.Exec(ctx, sshURL, marked, strings.NewReader(markIn), nil, nil); !errors.As(err, &refusal) || refusal.Status != 403 {
+		t.Fatalf("another command than the pinned one: %v", err)
+	}
+	var out bytes.Buffer
+	if end, err := sshaccess.Exec(ctx, sshURL, "df -h /", nil, &out, nil); err != nil || end.Ended != sshaccess.EndExit || end.ExitStatus != 0 {
+		t.Fatalf("the pinned command: %+v %v", end, err)
+	}
+	var match string
+	var size int
+	if err := f.d.Owner.QueryRow(ctx, `SELECT command_match, command_bytes FROM ssh_sessions ORDER BY started_at DESC LIMIT 1`).Scan(&match, &size); err != nil ||
+		match != "pinned" || size != len("df -h /") {
+		t.Fatalf("pinned session record %q %d %v", match, size, err)
+	}
+	noMarkers("refused")
+	if err := admin.RevokeSSHGrant(ctx, 1, "ann", pinned); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. A grant for any command: a session runs, stdin in, output out, and is recorded.
+	grant, err := admin.GrantSSH(ctx, 1, "ann", secretbroker.SSHGrantSpec{RunID: run, Target: "lab", Reason: "check disk", ExpiresAt: time.Now().Add(time.Hour)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	end, err := sshaccess.Exec(ctx, sshURL, marked, strings.NewReader(markIn), &out, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if end.Ended != sshaccess.EndExit || end.ExitStatus != 3 || out.String() != markOut+"\n" {
 		t.Fatalf("end %+v stdout %q", end, out.String())
 	}
-	sessionEnd := func(command string) (reason string) {
-		t.Helper()
-		_ = f.d.Owner.QueryRow(ctx, `SELECT end_reason FROM ssh_sessions WHERE command = $1 ORDER BY started_at DESC LIMIT 1`, command).Scan(&reason)
-		return reason
+	eventually(t, "the session's record", func() bool { return lastEnd() == "exit" })
+	if err := f.d.Owner.QueryRow(ctx, `SELECT command_match, command_bytes FROM ssh_sessions ORDER BY started_at DESC LIMIT 1`).Scan(&match, &size); err != nil ||
+		match != "unpinned" || size != len(marked) {
+		t.Fatalf("session record %q %d %v", match, size, err)
 	}
-	eventually(t, "the first session's record", func() bool { return sessionEnd("echo disk ok; exit 3") == "exit" })
+	noMarkers("done")
 
-	long := func(name string) (int, chan sshaccess.End, string) {
+	long := func(name string) (int, chan sshaccess.End) {
 		t.Helper()
 		pidFile := filepath.Join(l.StateDir, name+".pid")
-		cmd := fmt.Sprintf(`echo $$ > %s; sleep 300 & wait`, pidFile)
+		cmd := fmt.Sprintf(`echo $$ > %s; echo %s; sleep 300 & wait # %s`, pidFile, markOut, markArg)
 		ends := make(chan sshaccess.End, 1)
 		go func() {
-			end, err := sshaccess.Exec(ctx, sshURL, cmd, nil, nil, nil)
+			end, err := sshaccess.Exec(ctx, sshURL, cmd, strings.NewReader(markIn), nil, nil)
 			if err != nil {
 				end.Message = err.Error()
 			}
 			ends <- end
 		}()
-		return sshlab.ReadPid(t, pidFile, 10*time.Second), ends, cmd
+		return sshlab.ReadPid(t, pidFile, 10*time.Second), ends
 	}
 	wait := func(ends chan sshaccess.End, want string) {
 		t.Helper()
@@ -147,8 +203,9 @@ func TestSSHAccessEndToEnd(t *testing.T) {
 		}
 	}
 
-	// 2. The owner revokes the grant while a command runs: NOTIFY ends it on the target at once.
-	pid, ends, cmd := long("revoked")
+	// 3. The owner revokes the grant while a command runs: NOTIFY ends it on the target at once.
+	pid, ends := long("revoked")
+	noMarkers("open")
 	start := time.Now()
 	if err := admin.RevokeSSHGrant(ctx, 1, "ann", grant); err != nil {
 		t.Fatal(err)
@@ -156,27 +213,26 @@ func TestSSHAccessEndToEnd(t *testing.T) {
 	wait(ends, sshaccess.EndRevoked)
 	sshlab.WaitDead(t, pid, 10*time.Second)
 	t.Logf("revocation to the command's end on the target: %v", time.Since(start).Round(time.Millisecond))
-	eventually(t, "the revoked session's record", func() bool { return sessionEnd(cmd) == "revoked" })
+	eventually(t, "the revoked session's record", func() bool { return lastEnd() == "revoked" })
 
-	// 3. The revoked grant refuses the next session, before any connection to the target.
-	var refusal *sshaccess.Error
+	// 4. The revoked grant refuses the next session, before any connection to the target.
 	if _, err := sshaccess.Exec(ctx, sshURL, "uptime", nil, nil, nil); !errors.As(err, &refusal) || refusal.Status != 403 {
 		t.Fatalf("after the revocation: %v", err)
 	}
 
-	// 4. A new grant; the run ends while a command runs.
+	// 5. A new grant; the run ends while a command runs.
 	if _, err := admin.GrantSSH(ctx, 1, "ann", secretbroker.SSHGrantSpec{RunID: run, Target: "lab", ExpiresAt: time.Now().Add(time.Hour)}); err != nil {
 		t.Fatal(err)
 	}
-	pid, ends, cmd = long("run-ended")
+	pid, ends = long("run-ended")
 	if _, err := f.d.Owner.Exec(ctx, `UPDATE workflow_runs SET status = 'succeeded' WHERE id = $1::uuid`, run); err != nil {
 		t.Fatal(err)
 	}
 	wait(ends, sshaccess.EndRevoked)
 	sshlab.WaitDead(t, pid, 10*time.Second)
-	eventually(t, "the run-ended session's record", func() bool { return sessionEnd(cmd) == "revoked" })
+	eventually(t, "the run-ended session's record", func() bool { return lastEnd() == "revoked" })
 
-	// 5. Cleanup: no session open, every grant revoked, every certificate settled by the sweep.
+	// 6. Cleanup: no session open, every grant revoked, every certificate settled by the sweep.
 	if _, err := broker.Sweep(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -188,19 +244,12 @@ func TestSSHAccessEndToEnd(t *testing.T) {
 			(SELECT count(*) FROM derived_credentials WHERE kind = 'ssh_cert')`).Scan(&open, &live, &unsettled, &certs); err != nil {
 		t.Fatal(err)
 	}
-	if open != 0 || live != 0 || unsettled != 0 || certs != 3 {
+	if open != 0 || live != 0 || unsettled != 0 || certs != 4 {
 		t.Fatalf("open sessions %d, live grants %d, unsettled certificates %d of %d", open, live, unsettled, certs)
 	}
 	var state string
 	if err := f.d.Owner.QueryRow(ctx, `SELECT state FROM ssh_grant_status WHERE id = $1::uuid AND target_id = $2::uuid`, grant, targetID).Scan(&state); err != nil || state != "revoked" {
 		t.Fatalf("grant state %q %v", state, err)
 	}
-	// No key or token in any row.
-	var dump string
-	if err := f.d.Owner.QueryRow(ctx, `SELECT coalesce(string_agg(row_to_json(s)::text, ' '), '') FROM ssh_sessions s`).Scan(&dump); err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(dump, gwTok.Reveal()) || strings.Contains(dump, "PRIVATE KEY") {
-		t.Fatal("a token or key reached ssh_sessions")
-	}
+	noMarkers("cleaned up")
 }
