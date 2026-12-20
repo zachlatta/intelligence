@@ -133,6 +133,9 @@ type state struct {
 	CapTokens      int64     `json:"cap_tokens"`
 	GatewayExpires time.Time `json:"gateway_expires_at"`
 	Paseo          bool      `json:"paseo"`
+	// Failed marks the record a failed start leaves (its container, network and credential gone,
+	// a checkout it found kept): no command but the run's removal acts on it.
+	Failed bool `json:"failed,omitempty"`
 }
 
 // owner is the server path of the run the container belongs to.
@@ -161,6 +164,9 @@ type Manager struct {
 	api  api
 	mu   sync.Mutex
 	runs map[string]*run
+	// started is the newest generation of each run whose start began on this host (its
+	// credential minted): an older one still starting is stale, and stands down.
+	started map[string]int
 }
 
 // NewManager refuses a cfg without the network fence: a run container never starts unfenced.
@@ -200,7 +206,7 @@ func NewManager(cfg HostConfig) (*Manager, error) {
 	if err := os.MkdirAll(cfg.StateDir, 0o700); err != nil {
 		return nil, err
 	}
-	return &Manager{cfg: cfg, api: api{server: cfg.Server, key: cfg.Key, client: cfg.Client}, runs: map[string]*run{}}, nil
+	return &Manager{cfg: cfg, api: api{server: cfg.Server, key: cfg.Key, client: cfg.Client}, runs: map[string]*run{}, started: map[string]int{}}, nil
 }
 
 func (m *Manager) now() time.Time {
@@ -208,6 +214,34 @@ func (m *Manager) now() time.Time {
 		return m.cfg.Now()
 	}
 	return time.Now()
+}
+
+// noteStart records that generation gen of runID began starting on this host.
+func (m *Manager) noteStart(runID string, gen int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.started == nil {
+		m.started = map[string]int{}
+	}
+	if g, ok := m.started[runID]; !ok || gen > g {
+		m.started[runID] = gen
+	}
+}
+
+// superseded is the newer generation of r's run that began starting on this host since r, if one
+// did: r's run network, containers and directory are now that generation's.
+func (m *Manager) superseded(r *run) (int, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	g, ok := m.started[r.st.RunID]
+	return g, ok && g > r.st.Generation
+}
+
+// cleanupContext is ctx without its cancellation or deadline, bounded by the time a teardown
+// takes (the container's stop grace, then the server and network calls): what a failed start
+// cleans up and reports with.
+func (m *Manager) cleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), m.cfg.StopGrace+time.Minute)
 }
 
 var imageRE = regexp.MustCompile(`^[a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64}$`)
@@ -275,6 +309,7 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 	if err != nil {
 		return CreateResult{}, fmt.Errorf("the run credential: %w", err)
 	}
+	m.noteStart(spec.RunID, spec.Generation)
 	// One container per run: the run's earlier one (if this host has one) goes.
 	m.detach(spec.RunID)
 	if err := m.cfg.Engine.RemoveRun(ctx, spec.RunID); err != nil {
@@ -295,18 +330,26 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 	}
 	st := state{RunID: spec.RunID, Container: name, Generation: spec.Generation, Image: spec.Image, Repo: spec.Repo,
 		Branch: spec.Branch, Base: spec.Base, Providers: spec.Providers, Routes: spec.Routes, CapTokens: spec.CapTokens, Paseo: !spec.NoPaseo}
-	report := func(phase, detail, head, restored string) {
+	reportWith := func(ctx context.Context, phase, detail, head, restored string) {
 		if err := m.api.report(ctx, st.owner(), phaseReport{ContainerID: name, Generation: spec.Generation, Image: spec.Image,
 			Phase: phase, Detail: detail, Head: head, Restored: restored}); err != nil {
 			m.cfg.Logf("runner: run %s: reporting %s: %v", spec.RunID, phase, err)
 		}
 	}
+	report := func(phase, detail, head, restored string) { reportWith(ctx, phase, detail, head, restored) }
 	report(PhaseCreating, "", "", "")
 	r := &run{st: st, dir: dir}
 	fail := func(err error) (CreateResult, error) {
-		report(PhaseFailed, err.Error(), "", "")
+		// The start may have failed because its command's time ran out or the host client is
+		// stopping: its teardown and its report still happen, in their own bounded time, so the
+		// server's record says failed rather than the phase it was in.
+		cctx, cancel := m.cleanupContext(ctx)
+		defer cancel()
 		// The work directory stays: it may be a surviving checkout with work no checkpoint has.
-		m.teardown(context.WithoutCancel(ctx), r, "container_exit", false)
+		if cerr := m.teardown(cctx, r, "container_exit", failedStart); cerr != nil {
+			err = fmt.Errorf("%w (and its cleanup failed: %v)", err, cerr)
+		}
+		reportWith(cctx, PhaseFailed, err.Error(), "", "")
 		return CreateResult{}, err
 	}
 	r.setRoot(root)
@@ -384,16 +427,10 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 	m.mu.Unlock()
 	status, err := m.waitReady(ctx, r)
 	if err != nil {
-		m.mu.Lock()
-		delete(m.runs, spec.RunID)
-		m.mu.Unlock()
 		return fail(err)
 	}
 	if r.st.Paseo {
 		if _, err := m.Paseo(ctx, spec.RunID); err != nil {
-			m.mu.Lock()
-			delete(m.runs, spec.RunID)
-			m.mu.Unlock()
 			return fail(fmt.Errorf("connecting to the run's Paseo daemon: %w", err))
 		}
 	}
@@ -411,6 +448,11 @@ func (m *Manager) waitReady(ctx context.Context, r *run) (Status, error) {
 	checks := 0
 	for {
 		s, err := ReadStatus(ioDir)
+		// After the read: a newer generation's start (which writes the same status file) began
+		// before the status it wrote could be read here.
+		if n, ok := m.superseded(r); ok {
+			return s, fmt.Errorf("the run container was replaced by a newer generation (%d) on this host", n)
+		}
 		if err == nil && s.Phase != last {
 			last = s.Phase
 			switch s.Phase {
@@ -532,10 +574,36 @@ func (m *Manager) get(runID string) *run {
 		return r
 	}
 	r, err := m.load(runID)
+	if err != nil || r.st.Failed {
+		return nil // a failed start's record is only its removal's (record)
+	}
+	return r
+}
+
+// record is get, or the record a failed start left.
+func (m *Manager) record(runID string) *run {
+	if r := m.get(runID); r != nil {
+		return r
+	}
+	r, err := m.load(runID)
 	if err != nil {
 		return nil
 	}
 	return r
+}
+
+// hasCheckout says whether r's work directory holds its repository's checkout (a clone in
+// progress is elsewhere, Prepare).
+func (r *run) hasCheckout() bool {
+	_, name, err := CloneURL(r.st.Repo)
+	if r.st.Repo == "" || err != nil {
+		return false
+	}
+	fi, err := os.Stat(filepath.Join(r.dir, "work", name, ".git"))
+	if err != nil {
+		return false
+	}
+	return fi.IsDir()
 }
 
 // renewGateway derives a new gateway token from the run's credential and writes it to io.
@@ -896,7 +964,7 @@ func (m *Manager) Remove(ctx context.Context, runID string, collect bool) (Remov
 	if !runIDRE.MatchString(runID) {
 		return RemoveResult{}, errors.New("a run container needs the run's id")
 	}
-	r := m.get(runID)
+	r := m.record(runID)
 	if r == nil {
 		// Nothing recorded: still make sure no container or network of the run is left.
 		err := errors.Join(m.cfg.Engine.RemoveRun(ctx, runID), m.cfg.Network.Remove(ctx, runID))
@@ -942,46 +1010,120 @@ func (m *Manager) Remove(ctx context.Context, runID string, collect bool) (Remov
 			res.Checkpoint = &cp
 		}
 	}
+	// Work the last checkpoint could not keep (no container to take it in, or it failed) stays on
+	// this host, as a failed start leaves it, rather than going with the run's directory.
+	how := removeAll
+	if collect && res.Checkpoint == nil && r.hasCheckout() {
+		how = removeKeepCheckout
+		const kept = "its checkout is kept on this host"
+		if res.CheckpointError == "" {
+			res.CheckpointError = "no last checkpoint: the run's container was not running; " + kept
+		} else {
+			res.CheckpointError += "; " + kept
+		}
+	}
 	// The container's home goes with it: its agents' sessions are copied out first.
 	res.Transcripts = m.copyTranscripts(runID, r.dir)
-	m.teardown(ctx, r, "container_exit", true)
+	if err := m.teardown(ctx, r, "container_exit", how); err != nil {
+		// Not removed: the record stays, so the removal can be run again.
+		err = fmt.Errorf("removing the run's container: %w", err)
+		cctx, cancel := m.cleanupContext(ctx)
+		defer cancel()
+		if rerr := m.api.report(cctx, r.st.owner(), phaseReport{ContainerID: r.st.Container, Generation: r.st.Generation, Phase: PhaseFailed,
+			Detail: err.Error()}); rerr != nil {
+			m.cfg.Logf("runner: run %s: reporting %s: %v", runID, PhaseFailed, rerr)
+		}
+		return res, err
+	}
 	report(PhaseRemoved, res.CheckpointError)
 	return res, nil
 }
 
+// teardownHow is what a teardown leaves of a run's directory.
+type teardownHow int
+
+const (
+	// failedStart keeps the work directory (it may be a surviving checkout with work no checkpoint
+	// has) and a failed record (state.Failed) for the run's removal.
+	failedStart        teardownHow = iota
+	removeAll                      // the run's whole directory goes
+	removeKeepCheckout             // all but the work directory goes
+)
+
 // teardown stops and removes r's container, revokes its credential and removes its network and
-// its directory (with all, the work directory too; otherwise only what is not the checkout). Each
-// step runs whatever the earlier ones did.
-func (m *Manager) teardown(ctx context.Context, r *run, reason string, all bool) {
-	m.detach(r.st.RunID)
+// its directory (how says what of the directory stays). Each step runs whatever the earlier ones
+// did, and what failed is the error. Failed, the run's record stays, so its removal can run again.
+// A start a newer generation replaced on this host touches only its own container and credential:
+// the run's network, containers and directory are the newer one's.
+func (m *Manager) teardown(ctx context.Context, r *run, reason string, how teardownHow) error {
+	m.detachRun(r)
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	_, replaced := m.superseded(r)
+	var errs []error
 	if err := m.cfg.Engine.Stop(ctx, r.st.Container, m.cfg.StopGrace); err != nil {
-		m.cfg.Logf("runner: run %s: stopping %s: %v", r.st.RunID, r.st.Container, err)
+		errs = append(errs, fmt.Errorf("stopping %s: %w", r.st.Container, err))
 	}
-	if err := m.cfg.Engine.RemoveRun(ctx, r.st.RunID); err != nil {
-		m.cfg.Logf("runner: run %s: removing its containers: %v", r.st.RunID, err)
+	if !replaced {
+		if err := m.cfg.Engine.RemoveRun(ctx, r.st.RunID); err != nil {
+			errs = append(errs, fmt.Errorf("removing its containers: %w", err))
+		}
 	}
 	if r.st.Root != "" {
 		if err := m.api.revoke(ctx, r.st.Root, r.st.Container, reason); err != nil {
 			var ae *APIError
 			// Already revoked or expired is the outcome wanted.
 			if !errors.As(err, &ae) || (ae.Status != http.StatusUnauthorized && ae.Status != http.StatusConflict) {
-				m.cfg.Logf("runner: run %s: revoking its run credential: %v", r.st.RunID, err)
+				errs = append(errs, fmt.Errorf("revoking its run credential: %w", err))
 			}
 		}
 	}
-	if err := m.cfg.Network.Remove(ctx, r.st.RunID); err != nil {
-		m.cfg.Logf("runner: run %s: removing its network: %v", r.st.RunID, err)
+	if !replaced {
+		if err := m.cfg.Network.Remove(ctx, r.st.RunID); err != nil {
+			errs = append(errs, fmt.Errorf("removing its network: %w", err))
+		}
 	}
-	gone := r.dir
-	if !all {
-		gone = filepath.Join(r.dir, "io")
-		_ = os.Remove(filepath.Join(r.dir, "run.json"))
+	if replaced {
+		return errors.Join(errs...)
 	}
-	if err := os.RemoveAll(gone); err != nil {
-		m.cfg.Logf("runner: run %s: removing its directory: %v", r.st.RunID, err)
+	switch {
+	case how == failedStart:
+		if err := os.RemoveAll(filepath.Join(r.dir, "io")); err != nil {
+			errs = append(errs, fmt.Errorf("removing its io directory: %w", err))
+		}
+		r.st.Failed = true
+		if err := m.save(r); err != nil {
+			errs = append(errs, fmt.Errorf("recording the failed start: %w", err))
+		}
+	case len(errs) > 0:
+		// The record stays for the removal to run again.
+	case how == removeKeepCheckout:
+		for _, p := range []string{filepath.Join(r.dir, "io"), filepath.Join(r.dir, "run.json")} {
+			if err := os.RemoveAll(p); err != nil {
+				errs = append(errs, fmt.Errorf("removing its directory: %w", err))
+			}
+		}
+	default:
+		if err := os.RemoveAll(r.dir); err != nil {
+			errs = append(errs, fmt.Errorf("removing its directory: %w", err))
+		}
 	}
+	err := errors.Join(errs...)
+	if err != nil {
+		m.cfg.Logf("runner: run %s: tearing down %s: %v", r.st.RunID, r.st.Container, err)
+	}
+	return err
+}
+
+// detachRun is detach for r alone: it leaves a newer run in r's place, but always stops what r
+// itself holds (its renewal loop, agent socket and Paseo connection).
+func (m *Manager) detachRun(r *run) {
+	m.mu.Lock()
+	if m.runs[r.st.RunID] == r {
+		delete(m.runs, r.st.RunID)
+	}
+	m.mu.Unlock()
+	stopRun(r)
 }
 
 // detach forgets the run: its renewal loop, agent socket and Paseo connection stop.
@@ -993,6 +1135,11 @@ func (m *Manager) detach(runID string) {
 	if r == nil {
 		return
 	}
+	stopRun(r)
+}
+
+// stopRun stops what r holds on this host: its renewal loop, agent socket and Paseo connection.
+func stopRun(r *run) {
 	if r.cancel != nil {
 		r.cancel()
 		<-r.done

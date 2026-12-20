@@ -1436,6 +1436,15 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   the run credential never enters the container, and the gateway token is the file
   `io/gateway.json`, which only the runner reads. A container that
   exits before it is ready fails the run with the last lines of its output (`docker logs`).
+  A start may take as long as its command lives (an hour), less a reserve for its teardown (two
+  minutes, or a tenth of what is left), not the host's ordinary five-minute command limit: a slow
+  clone or restore is bounded by the runner's `ReadyTimeout` (30 minutes) instead. A start that
+  fails, its command's time having run out or the host client stopping included, still tears its
+  container, credential and network down and reports `failed` (with any cleanup that failed), in
+  its own bounded time; it keeps the work directory (a surviving checkout may have work no
+  checkpoint has) and a failed record (`run.json`, `failed`) that only the run's removal acts on.
+  A start a newer generation replaced on the host stops waiting, and touches only its own
+  container and credential.
 - **`intelligence runner`** (inside). It writes git's global config in `/work/home`
   (`credential.https://github.com.helper = !intelligence git-credential`, `useHttpPath`), clones
   the repository (`--filter=blob:none`) onto the run branch from `origin/<base>` (the default
@@ -1511,6 +1520,10 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   credential. Nothing else takes it: no other route, reason or container, no read (`latest`), a
   second collect checkpoint of the container (409), and a revoked run credential stays refused. A
   container that already stopped left its last checkpoint in `io/collect`, uploaded the same way.
+  When no last checkpoint was taken (no container, or it failed) and the run has a checkout, the
+  work directory stays on the host and the removal's `checkpointError` and `removed` report say so.
+  A removal whose cleanup fails (the container, the credential or the network) fails, reports
+  `failed` rather than `removed`, and keeps the run's record, so it can be run again.
 - **Agent transcripts.** The run's agents write their CLI sessions in the container's `HOME`
   (`/work/home`: Claude Code's `.claude/projects`, Codex's `.codex/sessions`), which goes with the
   container. After each checkpoint and before removal the host copies them

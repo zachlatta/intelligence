@@ -1,0 +1,433 @@
+package runner
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/zachlatta/intelligence/internal/runner/netfw"
+)
+
+// Synthetic V2 container starts on a short test clock: a stub server that keeps each run's
+// container row as the real one does (a report from an older generation than the row's is
+// refused), an engine whose containers stay cloning unless told to come up, and a network fence
+// that can fail its removal.
+
+const startRun = "0123abcd-0000-4000-8000-00000000beef"
+
+type phaseRow struct {
+	Container  string
+	Generation int
+	Phase      string
+	Detail     string
+}
+
+type stubServer struct {
+	mu      sync.Mutex
+	gen     int // the newest credential generation minted
+	row     *phaseRow
+	reports []phaseRow
+	revoked []string
+}
+
+func (s *stubServer) handler(w http.ResponseWriter, r *http.Request) {
+	var in map[string]any
+	_ = json.NewDecoder(r.Body).Decode(&in)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	refuse := func(status int, msg string) {
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(map[string]string{"message": msg})
+	}
+	answer := func(v any) { _ = json.NewEncoder(w).Encode(v) }
+	gen := 0
+	if g, ok := in["generation"].(float64); ok {
+		gen = int(g)
+	}
+	switch p := r.URL.Path; {
+	case strings.HasSuffix(p, "/credentials"):
+		if gen < s.gen {
+			refuse(http.StatusConflict, "a newer container generation of this run exists")
+			return
+		}
+		s.gen = gen
+		answer(map[string]any{"token": "irt_" + in["container_id"].(string), "generation": gen, "hard_expires_at": time.Now().Add(24 * time.Hour)})
+	case strings.HasSuffix(p, "/gateway-tokens"):
+		answer(map[string]any{"token": "igt_test", "expires_at": time.Now().Add(time.Hour)})
+	case strings.HasSuffix(p, "/checkpoints/latest"):
+		refuse(http.StatusNotFound, "no checkpoint")
+	case strings.HasSuffix(p, "/revoke"):
+		s.revoked = append(s.revoked, r.Header.Get(runTokenHeader))
+		answer(map[string]any{})
+	case strings.HasSuffix(p, "/container"):
+		row := phaseRow{Container: in["container_id"].(string), Generation: gen, Phase: in["phase"].(string)}
+		row.Detail, _ = in["detail"].(string)
+		if s.row != nil && gen < s.row.Generation {
+			refuse(http.StatusConflict, "a newer container generation of this run exists")
+			return
+		}
+		s.row = &row
+		s.reports = append(s.reports, row)
+		answer(map[string]any{"phase": row.Phase})
+	default:
+		answer(map[string]any{})
+	}
+}
+
+func (s *stubServer) current() phaseRow {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.row == nil {
+		return phaseRow{}
+	}
+	return *s.row
+}
+
+func (s *stubServer) phases() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []string
+	for _, r := range s.reports {
+		out = append(out, r.Phase)
+	}
+	return out
+}
+
+func (s *stubServer) revokedTokens() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.revoked...)
+}
+
+// startEngine's containers report cloning and stay there (a slow clone), but for the generations
+// in up, which come up ready.
+type startEngine struct {
+	mu        sync.Mutex
+	up        map[int]bool
+	running   map[string]bool
+	removeErr error
+}
+
+func (e *startEngine) Run(_ context.Context, s ContainerSpec) error {
+	var io string
+	for _, m := range s.Mounts {
+		if m.Target == IODir {
+			io = m.Source
+		}
+	}
+	gen, _ := strconv.Atoi(s.Labels[LabelGeneration])
+	e.mu.Lock()
+	phase := PhaseCloning
+	if e.up[gen] {
+		phase = PhaseReady
+	}
+	e.running[s.Name] = true
+	e.mu.Unlock()
+	b, _ := json.Marshal(Status{Phase: phase, Head: strings.Repeat("a", 40)})
+	return os.WriteFile(filepath.Join(io, StatusName), b, 0o600)
+}
+
+func (e *startEngine) Exec(context.Context, string, string, string, []string) (ExecResult, error) {
+	return ExecResult{ExitCode: 1, Output: "No such container"}, nil
+}
+
+func (e *startEngine) Stop(_ context.Context, container string, _ time.Duration) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	delete(e.running, container)
+	return nil
+}
+
+func (e *startEngine) RemoveRun(_ context.Context, runID string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.removeErr != nil {
+		return e.removeErr
+	}
+	n, _ := netfw.NamesFor(runID)
+	for c := range e.running {
+		if strings.HasPrefix(c, "ir-"+n.Short+"-") {
+			delete(e.running, c)
+		}
+	}
+	return nil
+}
+
+func (e *startEngine) Running(_ context.Context, container string) (bool, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.running[container], nil
+}
+
+func (e *startEngine) live() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return len(e.running)
+}
+
+type startNetwork struct {
+	mu        sync.Mutex
+	created   int
+	removed   int
+	removeErr error
+}
+
+func (n *startNetwork) Create(_ context.Context, runID string, _ netfw.Policy) (netfw.Network, error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.created++
+	return netfw.Network{RunID: runID}, nil
+}
+
+func (n *startNetwork) Remove(context.Context, string) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.removeErr != nil {
+		return n.removeErr
+	}
+	n.removed++
+	return nil
+}
+
+func (n *startNetwork) counts() (int, int) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.created, n.removed
+}
+
+type startRig struct {
+	m   *Manager
+	srv *stubServer
+	eng *startEngine
+	nw  *startNetwork
+	dir string // the run's directory
+}
+
+func newStartRig(t *testing.T) *startRig {
+	t.Helper()
+	srv := &stubServer{gen: -1}
+	hs := httptest.NewServer(http.HandlerFunc(srv.handler))
+	t.Cleanup(hs.Close)
+	state, err := os.MkdirTemp("", "ir")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(state) })
+	eng := &startEngine{up: map[int]bool{}, running: map[string]bool{}}
+	nw := &startNetwork{}
+	m, err := NewManager(HostConfig{StateDir: state, Server: hs.URL, Key: func() (string, error) { return "hk_test", nil }, Engine: eng, Network: nw,
+		Policy: netfw.GatewayPolicy(netip.AddrFrom4([4]byte{203, 0, 113, 9})), Heartbeat: time.Hour, StopGrace: time.Second, Logf: t.Logf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(m.Close)
+	dir, _ := m.runDir(startRun)
+	return &startRig{m: m, srv: srv, eng: eng, nw: nw, dir: dir}
+}
+
+func startSpec(gen int) CreateSpec {
+	return CreateSpec{RunID: startRun, Generation: gen, Image: "ghcr.io/acme/intelligence-runtime@sha256:" + strings.Repeat("1", 64),
+		Repo: "https://github.com/acme/app", Branch: "wf-task-1", NoPaseo: true}
+}
+
+func containerOf(gen int) string {
+	c, _ := ContainerName(startRun, gen)
+	return c
+}
+
+// A start whose host command runs out of time mid-clone tears its container down and says so: the
+// server's row says failed, not cloning, though the command's context had ended. A removal after
+// the manager let go of the run then finds what the failed start left and reports it removed.
+func TestAStartThatRunsOutOfTimeSaysFailedThenRemoved(t *testing.T) {
+	t.Parallel()
+	rig := newStartRig(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+	_, err := rig.m.Create(ctx, startSpec(0))
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("create: %v", err)
+	}
+	row := rig.srv.current()
+	if row.Phase != PhaseFailed || row.Generation != 0 || row.Container != containerOf(0) || !strings.Contains(row.Detail, "deadline exceeded") {
+		t.Fatalf("after the failed start the row is %+v (phases %v)", row, rig.srv.phases())
+	}
+	if !strings.Contains(strings.Join(rig.srv.phases(), ","), PhaseCloning) {
+		t.Fatalf("phases %v, want cloning before the failure", rig.srv.phases())
+	}
+	if rig.eng.live() != 0 {
+		t.Fatal("the container is left")
+	}
+	if c, r := rig.nw.counts(); c != 1 || r != 1 {
+		t.Fatalf("network created %d, removed %d", c, r)
+	}
+	if got := rig.srv.revokedTokens(); len(got) != 1 || got[0] != "irt_"+containerOf(0) {
+		t.Fatalf("revoked %v", got)
+	}
+	if len(rig.m.Runs()) != 0 {
+		t.Fatal("the manager still holds the failed start")
+	}
+
+	// The run ended: its removal (with a last checkpoint, which there is no container for).
+	res, err := rig.m.Remove(t.Context(), startRun, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Container != containerOf(0) {
+		t.Fatalf("removed %+v", res)
+	}
+	if row := rig.srv.current(); row.Phase != PhaseRemoved || row.Generation != 0 || row.Container != containerOf(0) {
+		t.Fatalf("after removal the row is %+v", row)
+	}
+	if _, err := os.Stat(rig.dir); !os.IsNotExist(err) {
+		t.Fatal("the run's directory is left, with nothing in it to keep")
+	}
+}
+
+// A failed start keeps a checkout an earlier container left (work no checkpoint has), and so does
+// the removal that ends the run, which cannot take its last checkpoint without a container: it
+// says so rather than reporting a clean collection.
+func TestRemovalKeepsTheCheckoutAFailedStartLeft(t *testing.T) {
+	t.Parallel()
+	rig := newStartRig(t)
+	checkout := filepath.Join(rig.dir, "work", "app")
+	if err := os.MkdirAll(filepath.Join(checkout, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(checkout, "wip.txt"), []byte("half done\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	time.AfterFunc(200*time.Millisecond, cancel) // the host client stops mid-start
+	if _, err := rig.m.Create(ctx, startSpec(0)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("create: %v", err)
+	}
+	if row := rig.srv.current(); row.Phase != PhaseFailed {
+		t.Fatalf("row %+v", row)
+	}
+	res, err := rig.m.Remove(t.Context(), startRun, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Checkpoint != nil || !strings.Contains(res.CheckpointError, "kept") {
+		t.Fatalf("remove %+v, want no checkpoint and why", res)
+	}
+	if b, err := os.ReadFile(filepath.Join(checkout, "wip.txt")); err != nil || string(b) != "half done\n" {
+		t.Fatalf("the surviving checkout is gone: %v", err)
+	}
+	if row := rig.srv.current(); row.Phase != PhaseRemoved || !strings.Contains(row.Detail, "kept") {
+		t.Fatalf("row %+v", row)
+	}
+	if _, err := os.Stat(filepath.Join(rig.dir, "io")); !os.IsNotExist(err) {
+		t.Fatal("the run's io directory is left")
+	}
+	if _, err := os.Stat(filepath.Join(rig.dir, "run.json")); !os.IsNotExist(err) {
+		t.Fatal("the run's record is left")
+	}
+}
+
+// Cleanup that fails does not look like success: the failed start's error and report name it, the
+// removal fails and is not reported removed, and a later removal, once cleanup works, finishes.
+func TestFailedCleanupDoesNotLookSuccessful(t *testing.T) {
+	t.Parallel()
+	rig := newStartRig(t)
+	rig.nw.removeErr = errors.New("the network fence is busy")
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+	_, err := rig.m.Create(ctx, startSpec(0))
+	if err == nil || !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "the network fence is busy") {
+		t.Fatalf("create: %v", err)
+	}
+	if row := rig.srv.current(); row.Phase != PhaseFailed || !strings.Contains(row.Detail, "the network fence is busy") {
+		t.Fatalf("row %+v", row)
+	}
+	if _, err := rig.m.Remove(t.Context(), startRun, true); err == nil || !strings.Contains(err.Error(), "the network fence is busy") {
+		t.Fatalf("remove: %v", err)
+	}
+	if row := rig.srv.current(); row.Phase == PhaseRemoved {
+		t.Fatalf("an incomplete removal reported removed: %+v", row)
+	}
+	rig.nw.mu.Lock()
+	rig.nw.removeErr = nil
+	rig.nw.mu.Unlock()
+	if _, err := rig.m.Remove(t.Context(), startRun, true); err != nil {
+		t.Fatal(err)
+	}
+	if row := rig.srv.current(); row.Phase != PhaseRemoved || row.Container != containerOf(0) {
+		t.Fatalf("row %+v", row)
+	}
+	if _, r := rig.nw.counts(); r != 1 {
+		t.Fatalf("network removed %d times", r)
+	}
+}
+
+// A start replaced by a newer generation on the same host stops waiting, and its failure neither
+// retires the replacement (its container, network, credential, place in the manager) nor
+// overwrites the replacement's row.
+func TestAStaleStartDoesNotRetireItsReplacement(t *testing.T) {
+	t.Parallel()
+	rig := newStartRig(t)
+	stale := make(chan error, 1)
+	go func() {
+		_, err := rig.m.Create(t.Context(), startSpec(0))
+		stale <- err
+	}()
+	deadline := time.Now().Add(10 * time.Second)
+	for rig.srv.current().Phase != PhaseCloning {
+		if time.Now().After(deadline) {
+			t.Fatal("generation 0 never started cloning")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	rig.eng.mu.Lock()
+	rig.eng.up[1] = true
+	rig.eng.mu.Unlock()
+	res, err := rig.m.Create(t.Context(), startSpec(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-stale:
+		if err == nil || !strings.Contains(err.Error(), "newer generation") {
+			t.Fatalf("the stale start: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the stale start is still waiting")
+	}
+	if ok, _ := rig.eng.Running(t.Context(), res.Container); !ok {
+		t.Fatal("the stale start stopped its replacement")
+	}
+	if _, r := rig.nw.counts(); r != 0 {
+		t.Fatal("the stale start removed the run's network")
+	}
+	for _, tok := range rig.srv.revokedTokens() {
+		if tok == "irt_"+containerOf(1) {
+			t.Fatal("the stale start revoked its replacement's credential")
+		}
+	}
+	if runs := rig.m.Runs(); len(runs) != 1 {
+		t.Fatalf("the manager holds %v", runs)
+	}
+	if row := rig.srv.current(); row.Phase != PhaseReady || row.Generation != 1 {
+		t.Fatalf("the replacement's row is %+v", row)
+	}
+	if _, err := os.Stat(filepath.Join(rig.dir, "run.json")); err != nil {
+		t.Fatalf("the replacement's record: %v", err)
+	}
+	// Its removal removes the replacement.
+	if _, err := rig.m.Remove(t.Context(), startRun, true); err != nil {
+		t.Fatal(err)
+	}
+	if row := rig.srv.current(); row.Phase != PhaseRemoved || row.Generation != 1 {
+		t.Fatalf("row %+v", row)
+	}
+}

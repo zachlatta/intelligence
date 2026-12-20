@@ -1100,6 +1100,9 @@ func (r *Runner) run(ctx context.Context, cmd Command) CommandUpdate {
 	if (cmd.waitsForTurn() || cmd.Kind == RunContainerGateKind || cmd.Kind == RunContainerLandKind || cmd.Kind == RunContainerVerifyKind) && cmd.ExpiresAt.After(deadline) {
 		deadline = cmd.ExpiresAt
 	}
+	if cmd.Kind == RunContainerCreateKind {
+		deadline = createDeadline(now(), deadline, cmd.ExpiresAt)
+	}
 	ectx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	res, err := r.Exec(ectx, cmd)
@@ -1114,6 +1117,25 @@ func (r *Runner) run(ctx context.Context, cmd Command) CommandUpdate {
 		b = json.RawMessage("{}")
 	}
 	return CommandUpdate{ID: cmd.ID, Status: CommandSucceeded, Result: b}
+}
+
+// createTeardownReserve is what a run container's create leaves of its command's life for a
+// failed start's teardown and its report, so the failure, not an expiry, reaches the server.
+const createTeardownReserve = 2 * time.Minute
+
+// createDeadline is a run_container_create's deadline: a container's start (a clone or a
+// checkpoint's restore, then Paseo) may take most of an hour, the runner bounding it with its
+// ReadyTimeout, so it runs until its command expires, less createTeardownReserve (a tenth of
+// what is left, when that is less). It is never earlier than deadline, the ordinary one.
+func createDeadline(now, deadline, expires time.Time) time.Time {
+	if expires.IsZero() {
+		return deadline
+	}
+	reserve := min(createTeardownReserve, expires.Sub(now)/10)
+	if d := expires.Add(-reserve); d.After(deadline) {
+		return d
+	}
+	return deadline
 }
 
 func (r *Runner) report(ctx context.Context, u CommandUpdate) {

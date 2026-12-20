@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/zachlatta/intelligence/internal/paseo"
 	"github.com/zachlatta/intelligence/internal/runner"
@@ -155,4 +157,117 @@ func TestRunContainerCommandsExecute(t *testing.T) {
 
 func (f *fakeRunContainers) Paseo(context.Context, string) (*paseo.Client, error) {
 	return nil, runner.ErrNoRun
+}
+
+// slowCreate is a host whose run container takes clone to come up (a slow private checkout),
+// unless its context ends first. It keeps the deadline each create ran with.
+type slowCreate struct {
+	fakeRunContainers
+	clone     time.Duration
+	mu        sync.Mutex
+	deadlines []time.Time
+}
+
+func (f *slowCreate) Create(ctx context.Context, s runner.CreateSpec) (runner.CreateResult, error) {
+	d, _ := ctx.Deadline()
+	f.mu.Lock()
+	f.deadlines = append(f.deadlines, d)
+	f.mu.Unlock()
+	select {
+	case <-ctx.Done():
+		return runner.CreateResult{}, ctx.Err()
+	case <-time.After(f.clone):
+	}
+	return f.fakeRunContainers.Create(ctx, s)
+}
+
+// A V2 run's container may take as long to come up as its create command lives (less a reserve for
+// its teardown and failure report), not the host's ordinary command timeout: a slow clone that
+// outlasts that timeout still finishes. A shorter parent limit and cancellation still end it, and
+// other commands keep the ordinary timeout.
+func TestRunContainerCreateHasTheStartupBudget(t *testing.T) {
+	t.Parallel()
+	img := "ghcr.io/acme/intelligence-runtime@sha256:" + strings.Repeat("1", 64)
+	create := json.RawMessage(`{"runId":"` + rcRun + `","generation":1,"image":"` + img + `","repo":"https://github.com/acme/app","branch":"wf-1"}`)
+	const timeout = 50 * time.Millisecond // the host's ordinary command timeout, on a short test clock
+	newRunner := func(f *slowCreate) *Runner {
+		w := &Watcher{RunContainers: f}
+		return &Runner{Exec: w.Execute, Report: (&updates{}).report, Timeout: timeout}
+	}
+
+	// The clone takes six times the ordinary timeout and finishes well within the command's life.
+	f := &slowCreate{clone: 6 * timeout}
+	r := newRunner(f)
+	expires := time.Now().Add(10 * time.Second)
+	got := r.run(t.Context(), Command{ID: "c1", Kind: RunContainerCreateKind, Args: create, ExpiresAt: expires})
+	if got.Status != CommandSucceeded {
+		t.Fatalf("a slow clone within the command's life: %s %q", got.Status, got.Error)
+	}
+	if d := f.deadlines[0]; !d.Before(expires) || expires.Sub(d) > 2*time.Second {
+		t.Fatalf("create deadline %v, want shortly before its expiry %v", d, expires)
+	}
+
+	// A parent with a shorter limit still ends it.
+	f = &slowCreate{clone: time.Hour}
+	r = newRunner(f)
+	ctx, cancel := context.WithTimeout(t.Context(), 4*timeout)
+	defer cancel()
+	got = r.run(ctx, Command{ID: "c2", Kind: RunContainerCreateKind, Args: create, ExpiresAt: time.Now().Add(time.Hour)})
+	if got.Status != CommandFailed || !strings.Contains(got.Error, "deadline exceeded") {
+		t.Fatalf("under a shorter parent limit: %s %q", got.Status, got.Error)
+	}
+	if pd, _ := ctx.Deadline(); !f.deadlines[0].Equal(pd) {
+		t.Fatalf("create deadline %v, want the parent's %v", f.deadlines[0], pd)
+	}
+
+	// Interrupted (the host client stopping): it ends at once.
+	f = &slowCreate{clone: time.Hour}
+	r = newRunner(f)
+	ictx, interrupt := context.WithCancel(t.Context())
+	time.AfterFunc(timeout, interrupt)
+	start := time.Now()
+	got = r.run(ictx, Command{ID: "c3", Kind: RunContainerCreateKind, Args: create, ExpiresAt: time.Now().Add(time.Hour)})
+	if got.Status != CommandFailed || !strings.Contains(got.Error, "canceled") || time.Since(start) > 5*time.Second {
+		t.Fatalf("interrupted: %s %q after %v", got.Status, got.Error, time.Since(start))
+	}
+
+	// A command that expires sooner than the ordinary timeout keeps the ordinary timeout, as before.
+	f = &slowCreate{}
+	r = newRunner(f)
+	r.run(t.Context(), Command{ID: "c4", Kind: RunContainerCreateKind, Args: create, ExpiresAt: time.Now().Add(timeout / 2)})
+	if d := f.deadlines[0]; time.Until(d) > timeout {
+		t.Fatalf("a create about to expire: deadline in %v", time.Until(d))
+	}
+
+	// Every other run container command keeps its own limit: exec, checkpoint and remove the
+	// ordinary timeout.
+	var execDeadline time.Time
+	r = &Runner{Exec: func(ctx context.Context, c Command) (CommandResult, error) {
+		execDeadline, _ = ctx.Deadline()
+		return CommandResult{}, nil
+	}, Report: (&updates{}).report, Timeout: time.Minute}
+	r.run(t.Context(), Command{ID: "c5", Kind: RunContainerExecKind, ExpiresAt: time.Now().Add(time.Hour),
+		Args: json.RawMessage(`{"runId":"` + rcRun + `","argv":["make","test"]}`)})
+	if time.Until(execDeadline) > time.Minute {
+		t.Fatalf("exec deadline in %v, want the ordinary timeout", time.Until(execDeadline))
+	}
+}
+
+// The production budget: a create queued for an hour may run 58 minutes, past the runner's 30
+// minute ReadyTimeout, leaving two for its teardown and report.
+func TestCreateDeadline(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	ordinary := now.Add(5 * time.Minute)
+	for _, c := range []struct {
+		expires, want time.Time
+	}{
+		{now.Add(time.Hour), now.Add(58 * time.Minute)},
+		{now.Add(10 * time.Minute), now.Add(9 * time.Minute)},
+		{now.Add(4 * time.Minute), ordinary},
+		{time.Time{}, ordinary},
+	} {
+		if got := createDeadline(now, ordinary, c.expires); !got.Equal(c.want) {
+			t.Errorf("expiring %v: deadline %v, want %v", c.expires, got, c.want)
+		}
+	}
 }

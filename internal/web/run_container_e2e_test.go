@@ -547,3 +547,85 @@ func TestRunContainerLifecycle(t *testing.T) {
 		t.Fatalf("checkpoint reasons %v", reasonsCP)
 	}
 }
+
+// slowCloneEngine's containers report cloning and stay there, as a slow private clone does.
+type slowCloneEngine struct{ *fakeEngine }
+
+func (e slowCloneEngine) Run(_ context.Context, s runner.ContainerSpec) error {
+	done := make(chan struct{})
+	close(done) // nothing runs in it: stopping it waits for nothing
+	e.mu.Lock()
+	e.specs[s.Name], e.runs[s.Name], e.stops[s.Name], e.dones[s.Name] = s, s.Labels[runner.LabelRun], func() {}, done
+	e.mu.Unlock()
+	return os.WriteFile(filepath.Join(e.hostEnv(s)[runner.EnvIO], runner.StatusName), []byte(`{"phase":"cloning"}`), 0o600)
+}
+
+// A V2 start whose host command runs out of time mid-clone is recorded as failed, not left
+// cloning, though its command's context had ended; the run's removal afterwards, with the manager
+// no longer holding the run, records it removed. Its credential is revoked and its network gone.
+func TestRunContainerStartOutOfTimeIsRecordedFailedThenRemoved(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	h := newServer(t, d, d.Owner, "v", func(*Config) {})
+	publishTestImage(t, d, testImageDigest)
+	acct := h.fixture.acct
+	key := keyOf(t, h, "host-a")
+	srv := httptest.NewServer(anon(h))
+	t.Cleanup(srv.Close)
+	var wf, runID string
+	if err := d.Owner.QueryRow(t.Context(), `INSERT INTO workflows (account_id, name, version, created_at, updated_at) VALUES ($1, 'task', 1, now(), now()) RETURNING id::text`, acct.ID).Scan(&wf); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO workflow_versions (workflow_id, version, account_id, definition, created_at) VALUES ($1, 1, $2, '{"steps":[]}'::jsonb, now())`, wf, acct.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Owner.QueryRow(t.Context(), `INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status, created_at, updated_at, runtime)
+		VALUES ($1, $2, 1, 'host-a', 'Run', 'in', 'running', now(), now(), 'container') RETURNING id::text`, acct.ID, wf).Scan(&runID); err != nil {
+		t.Fatal(err)
+	}
+	eng := &fakeEngine{t: t, specs: map[string]runner.ContainerSpec{}, stops: map[string]context.CancelFunc{}, dones: map[string]chan struct{}{}, runs: map[string]string{}}
+	nw := &fakeNetwork{created: map[string]int{}, removed: map[string]int{}}
+	state, err := os.MkdirTemp("", "ir")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(state) })
+	m, err := runner.NewManager(runner.HostConfig{StateDir: state, Server: srv.URL, Key: func() (string, error) { return key, nil },
+		Engine: slowCloneEngine{eng}, Network: nw, Policy: netfw.GatewayPolicy(netip.AddrFrom4([4]byte{203, 0, 113, 9})),
+		Heartbeat: time.Hour, StopGrace: time.Second, Logf: t.Logf})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(m.Close)
+	spec := runner.CreateSpec{RunID: runID, Generation: 0, Image: "ghcr.io/acme/intelligence-runtime@sha256:" + strings.Repeat("1", 64),
+		Repo: "https://github.com/acme/app", Branch: "wf-task-1", Providers: []string{"claude"}, NoRestore: true}
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond) // the host command's deadline, on a short clock
+	defer cancel()
+	if _, err := m.Create(ctx, spec); err == nil || !strings.Contains(err.Error(), "deadline exceeded") {
+		t.Fatalf("create: %v", err)
+	}
+	row := func() (string, string, bool) {
+		var phase, detail string
+		var removed bool
+		if err := d.Owner.QueryRow(t.Context(), `SELECT phase, detail, removed_at IS NOT NULL FROM run_containers WHERE run_id = $1`, runID).Scan(&phase, &detail, &removed); err != nil {
+			t.Fatal(err)
+		}
+		return phase, detail, removed
+	}
+	if phase, detail, removed := row(); phase != "failed" || !strings.Contains(detail, "deadline exceeded") || removed {
+		t.Fatalf("after the failed start: %s %q removed=%v", phase, detail, removed)
+	}
+	var live int
+	if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM run_credentials WHERE run_id = $1 AND revoked_at IS NULL`, runID).Scan(&live); err != nil || live != 0 {
+		t.Fatalf("%d live run credentials (%v)", live, err)
+	}
+	if nw.removed[runID] != 1 || len(eng.runs) != 0 {
+		t.Fatalf("network removed %d, containers left %v", nw.removed[runID], eng.runs)
+	}
+	if _, err := m.Remove(t.Context(), runID, true); err != nil {
+		t.Fatal(err)
+	}
+	if phase, _, removed := row(); phase != "removed" || !removed {
+		t.Fatalf("after removal: %s removed=%v", phase, removed)
+	}
+}
