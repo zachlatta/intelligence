@@ -17,6 +17,7 @@ import (
 const (
 	RoutineActive          = "active"
 	RoutinePaused          = "paused"
+	RoutineAutoPaused      = "auto_paused"      // failed max_consecutive_failures times in a row; the owner resumes it
 	RoutinePendingApproval = "pending_approval" // made by an agent: fires only once the owner approves it
 	RoutineEnded           = "ended"
 )
@@ -449,42 +450,87 @@ func (s *Store) DeleteRoutine(ctx context.Context, account int64, actor Actor, r
 	})
 }
 
-// fire records one firing of r (locked) for slot (nil: run by hand) and, unless it is skipped,
-// queues its turn on the bot's default thread. It returns the turn, or "" when skipped.
-func fire(ctx context.Context, tx pgx.Tx, account int64, r Routine, kind string, slot *time.Time, by string, now time.Time) (string, string, error) {
+// GateFunc queues routine r's gate command in tx and returns its command's id (Engine.gate).
+type GateFunc func(ctx context.Context, tx pgx.Tx, account int64, r Routine, now time.Time) (string, error)
+
+// routineBlocked is the bot's default thread, and why r's turn cannot be queued now ("" when it
+// can): its bot is not active, or (overlap skip) an earlier turn of it is unfinished or, with
+// gating, its gate is still running.
+func routineBlocked(ctx context.Context, tx pgx.Tx, r Routine, gating bool) (string, string, error) {
 	var botStatus, thread string
 	if err := tx.QueryRow(ctx, `SELECT b.status, coalesce((SELECT id::text FROM bot_threads WHERE bot_id = b.id AND is_default), '')
 		FROM bots b WHERE b.id = $1 AND b.deleted_at IS NULL`, r.BotID).Scan(&botStatus, &thread); err != nil {
 		return "", "", err
 	}
-	reason := ""
-	switch {
-	case botStatus != StatusActive:
-		reason = "the bot is " + botStatus
-	case r.OverlapPolicy == OverlapSkip:
-		var busy bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_turns WHERE routine_id = $1 AND status IN ('queued', 'starting', 'running'))`,
-			r.ID).Scan(&busy); err != nil {
-			return "", "", err
-		}
-		if busy {
-			reason = "an earlier turn of this routine is unfinished"
-		}
+	if botStatus != StatusActive {
+		return thread, "the bot is " + botStatus, nil
+	}
+	if r.OverlapPolicy != OverlapSkip {
+		return thread, "", nil
+	}
+	var busy bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_turns WHERE routine_id = $1 AND status IN ('queued', 'starting', 'running'))
+		OR ($2 AND EXISTS (SELECT 1 FROM bot_routine_firings WHERE routine_id = $1 AND status = 'gating'))`, r.ID, gating).Scan(&busy); err != nil {
+		return "", "", err
+	}
+	if busy {
+		return thread, "an earlier turn of this routine is unfinished", nil
+	}
+	return thread, "", nil
+}
+
+// queueRoutineTurn queues r's turn on its bot's default thread, with what its gate said, unless
+// routineBlocked says why not. It returns the turn, or "" and why.
+func queueRoutineTurn(ctx context.Context, tx pgx.Tx, account int64, r Routine, by string, now time.Time, gateSummary string, gateData any) (string, string, error) {
+	thread, reason, err := routineBlocked(ctx, tx, r, false)
+	if err != nil || reason != "" {
+		return "", reason, err
 	}
 	var turn string
-	if reason == "" {
-		if err := tx.QueryRow(ctx, `INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, model_class, routine_id, created_by, created_at)
-			VALUES ($1, $2, $3, 'routine', $4, $5, $6, $7) RETURNING id::text`, account, r.BotID, thread, r.ModelClass, r.ID, by, now).Scan(&turn); err != nil {
+	err = tx.QueryRow(ctx, `INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, model_class, routine_id, created_by, created_at, gate_summary, gate_data)
+		VALUES ($1, $2, $3, 'routine', $4, $5, $6, $7, $8, $9) RETURNING id::text`, account, r.BotID, thread, r.ModelClass, r.ID, by, now,
+		gateSummary, gateData).Scan(&turn)
+	return turn, "", err
+}
+
+// fire records one firing of r (locked) for slot (nil: run by hand) and, unless it is skipped,
+// queues its turn on the bot's default thread. A scheduled slot of a routine with a gate command,
+// when gate is set, queues the gate instead (status gating): Engine.gated queues the turn only
+// if the gate says to. It returns the turn, or "" and why none.
+func fire(ctx context.Context, tx pgx.Tx, account int64, r Routine, kind string, slot *time.Time, by string, now time.Time, gate GateFunc) (string, string, error) {
+	_, reason, err := routineBlocked(ctx, tx, r, true)
+	if err != nil {
+		return "", "", err
+	}
+	status, turn := "skipped", ""
+	var gateCmd any
+	switch {
+	case reason != "":
+	case gate != nil && r.GateCommand != "" && kind == "scheduled":
+		cmd, err := gate(ctx, tx, account, r, now)
+		var refused *Error
+		switch {
+		case errors.As(err, &refused):
+			reason = "its gate could not run: " + refused.Msg
+		case err != nil:
+			return "", "", err
+		default:
+			status, gateCmd, reason = "gating", cmd, "waiting for its gate command"
+		}
+	default:
+		if turn, reason, err = queueRoutineTurn(ctx, tx, account, r, by, now, "", nil); err != nil {
 			return "", "", err
 		}
+		if turn != "" {
+			status = "fired"
+		}
 	}
-	status := "fired"
-	var turnRef any = turn
-	if turn == "" {
-		status, turnRef = "skipped", nil
+	var turnRef any
+	if turn != "" {
+		turnRef = turn
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO bot_routine_firings (account_id, bot_id, routine_id, kind, slot, status, reason, turn_id, fired_by, at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`, account, r.BotID, r.ID, kind, slot, status, reason, turnRef, by, now); err != nil {
+	if _, err := tx.Exec(ctx, `INSERT INTO bot_routine_firings (account_id, bot_id, routine_id, kind, slot, status, reason, turn_id, fired_by, at, gate_command_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`, account, r.BotID, r.ID, kind, slot, status, reason, turnRef, by, now, gateCmd); err != nil {
 		return "", "", err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE bot_routines SET last_fired_at = $2 WHERE id = $1`, r.ID, now); err != nil {
@@ -510,7 +556,7 @@ func (s *Store) RunRoutine(ctx context.Context, account int64, actor Actor, ref,
 			return conflict("routine %s waits for the owner's approval", r.ID)
 		}
 		var reason string
-		if turn, reason, err = fire(ctx, tx, account, r, "manual", nil, actor.Name, s.now()); err != nil {
+		if turn, reason, err = fire(ctx, tx, account, r, "manual", nil, actor.Name, s.now(), nil); err != nil {
 			return err
 		}
 		if turn == "" {
@@ -582,7 +628,7 @@ func (s *Store) FireDue(ctx context.Context) (int, error) {
 					return err
 				}
 				if !seen {
-					if _, _, err := fire(ctx, tx, d.account, r, "scheduled", &slot, "scheduler", now); err != nil {
+					if _, _, err := fire(ctx, tx, d.account, r, "scheduled", &slot, "scheduler", now, s.Gate); err != nil {
 						return err
 					}
 					n++

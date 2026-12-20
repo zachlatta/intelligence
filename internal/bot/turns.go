@@ -264,7 +264,9 @@ func (s *Store) finish(ctx context.Context, account int64, host, turnID, status,
 	if status == TurnFailed && errText == "" {
 		errText = "failed"
 	}
-	return s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
+	var pushes []pending
+	out, err := s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
+		pushes = nil
 		outcome := t.Outcome
 		switch {
 		case status == TurnFailed:
@@ -283,17 +285,14 @@ func (s *Store) finish(ctx context.Context, account int64, host, turnID, status,
 			_, err := tx.Exec(ctx, `UPDATE bot_routines SET consecutive_failures = 0 WHERE id = $1`, *t.RoutineID)
 			return err
 		}
-		_, err := tx.Exec(ctx, `UPDATE bot_routines SET consecutive_failures = consecutive_failures + 1,
-				status = CASE WHEN status = 'active' AND max_consecutive_failures > 0 AND consecutive_failures + 1 >= max_consecutive_failures
-					THEN 'paused' ELSE status END,
-				status_reason = CASE WHEN status = 'active' AND max_consecutive_failures > 0 AND consecutive_failures + 1 >= max_consecutive_failures
-					THEN 'paused after ' || (consecutive_failures + 1) || ' failed turns in a row' ELSE status_reason END,
-				next_at = CASE WHEN status = 'active' AND max_consecutive_failures > 0 AND consecutive_failures + 1 >= max_consecutive_failures
-					THEN NULL ELSE next_at END,
-				updated_at = $2
-			WHERE id = $1`, *t.RoutineID, now)
+		p, err := routineFailedTx(ctx, tx, *t.RoutineID, now)
+		pushes = addPending(pushes, p)
 		return err
 	})
+	if err == nil {
+		s.sendPushes(ctx, pushes)
+	}
+	return out, err
 }
 
 // Done ends the turn host is running as succeeded.

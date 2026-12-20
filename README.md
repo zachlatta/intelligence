@@ -4475,9 +4475,10 @@ host keys as a bearer token):
 
 ### Bots
 
-Bots are persistent, specialized AI teammates the account owns (`internal/bot`). This is phase 1
-of 4: the data model, storage, API and CLI. The execution engine (phase 2), live streams and the
-bot pages (phase 3) come later, so nothing yet runs a queued turn on its own.
+Bots are persistent, specialized AI teammates the account owns (`internal/bot`). Phases 1 and 2 of
+4 are here: the data model, storage, API and CLI, and the execution engine that runs their turns
+and routines on enrolled hosts (Execution, below). Live streams and the bot pages (phase 3) and
+the container runtime (phase 4) come later.
 
 **A bot** has a `slug` (`^[a-z0-9][a-z0-9-]{0,47}$`, unique among the account's live bots), a name
 and role, at most one `is_primary` bot per account (its chief of staff), explicit foreground
@@ -4514,9 +4515,65 @@ use), `every` (at least 1m) or once `at`, with an optional `gateCommand` the tur
 `isolatedSession`, `overlapPolicy` `skip` (default) or `queue`, the model class (`background` by
 default) and `maxConsecutiveFailures` (default 3; the routine pauses itself after that many failed
 turns in a row; 0 never). `bot_routine_firings` keeps one row per scheduled slot (unique), fired or
-skipped and why, and each manual run. `bot.Store.FireDue` fires due slots; the phase 2 engine
-calls it. A routine an agent makes waits for the owner's approval (`pending_approval`), since its
-gate command runs on a host.
+skipped and why, and each manual run. A routine an agent makes waits for the owner's approval
+(`pending_approval`), since its gate command runs on a host. A routine whose turns (or gate) fail
+`maxConsecutiveFailures` times in a row pauses itself (`auto_paused`, with `status_reason`) and
+sends one `bot_routine_paused` notice; setting its status back to `active` resumes it.
+
+**Execution** (`internal/bot/engine.go`, `scheduler.go`; `bot.Engine`, run by the server's
+workers) makes a pass every 15 seconds, and at once when a message is posted, a routine is run by
+hand or one of its host commands finishes:
+
+- **Routines.** Due slots fire (`FOR UPDATE SKIP LOCKED`, once per slot, as before). A scheduled
+  slot of a routine with a `gate_command` first queues `bot_gate_run` (firing `gating`): the host
+  runs it with `sh -c` in the bot's directory, for at most 30 seconds and 1 MiB of output, at no
+  model cost. Its last non-empty stdout line `{"wakeAgent": false, "summary": "..."}` records the
+  firing `gate_skipped`; `{"wakeAgent": true, "summary": "...", "data": ...}`, or a zero exit
+  without such a line, queues the turn with that summary and data in its prompt (`fired`); a
+  nonzero exit skips the slot quietly. A gate that cannot run (timeout, too much output, a
+  malformed verdict) is `gate_failed` and counts toward the routine's pause. A manual run skips
+  the gate.
+- **Turns.** A bot runs at most one turn at a time (`starting` or `running`), the oldest queued
+  first. Its runtime's `TurnLauncher` starts it: `paseo` (V1) queues `bot_turn_start` on the bot's
+  `host`, else the host of its warm agent while connected, else the account's first connected,
+  non-archived, non-draining, non-ephemeral host (no host: it stays queued); `container` fails it
+  with `container runtime for bots is wired in V2` until phase 4 plugs a launcher in. A chat turn
+  runs on the foreground model, a routine's on its model class (background by default:
+  `bg_provider`, `bg_model`, `bg_thinking`). `bot_turns` records the `runtime`, `provider`,
+  `model`, `thinking`, `start_command_id`, `workspace_id` and whether it `reused_agent`.
+- **On the host.** `bot_turn_start` writes the bot's files into its own directory,
+  `~/.local/share/intelligence/bots/<bot id>` (mode 0700; `hostclient.Watcher.BotsDir`), refusing
+  any path that is absolute, hidden, has `..` or passes through a symlink, and removes workspace
+  files the bot no longer has; it writes the turn's id to `.turn`. The directory is a Paseo
+  directory workspace: no Git repository. Unless the turn is isolated (`isolatedSession`), the
+  bot's warm agent (its last succeeded turn's, on the same host, provider and model) is unparked
+  if archived and gets the turn with steer; if it is gone or errored a new agent starts there with
+  the whole bot prompt and `INTELLIGENCE_BOT_ID`, `INTELLIGENCE_BOT_TURN_ID` and
+  `INTELLIGENCE_BOT_DIR` in its env. `intelligence bot reply|quiet|notify|file|done|fail` take the
+  turn from `--turn`, else `$INTELLIGENCE_BOT_DIR/.turn`, else `$INTELLIGENCE_BOT_TURN_ID`.
+- **The prompt** (`internal/bot/prompt.go`) gives the bot's identity (name, slug, role, bot and
+  turn ids), `SOUL.md`, `AGENTS.md` and `USER.md` (4,000 characters each) and `MEMORY.md`
+  (12,000), an index of its own skills, pages and recent memory, the rules (its memory, skills
+  and pages stay in its own files; shared skills only through `pdw call skills__skill_search` and
+  `skills__skill_read`, never `skill_write`, `skill_edit` or `skill_delete`), the `intelligence
+  bot` commands, then the turn: the thread's new messages, or the routine's instructions (and what
+  its gate said) with the `HEARTBEAT_OK` / `NO_REPLY` convention.
+- **Reconciling.** A running turn ends when its agent has been `idle` for 10 seconds after
+  answering (`transcript_entries` after the turn's `transcript_seq`, a reply or a quiet). Unless
+  the bot already replied or kept quiet, its final `assistant_message` is posted to the thread as
+  its reply (outcome `replied`), so no answer is dropped; a routine's `HEARTBEAT_OK` or `NO_REPLY`
+  (alone, or as the first or last word) posts nothing (`no_change`). It fails when its start
+  command fails or expires, its agent errors, goes missing for 5 minutes or stops for 10 without
+  answering, or it runs for 2 hours (its agent is canceled); a routine's failure counts toward its
+  pause.
+- **Settling.** Each finished turn queues `bot_workspace_collect`, which returns the bot's
+  workspace files (`SOUL.md`, `AGENTS.md`, `USER.md`, `MEMORY.md`, `memory/*.md`,
+  each skill's `SKILL.md` in its skills directory, `pages/*.md`, `state/*.json`; each at most 256 KiB of UTF-8, no hidden,
+  symlinked or binary file) that differ from the checksums it started with (`base_files`); they
+  are written to `bot_files` as the turn (`origin_class` `bot` or `routine`, with revisions), and a
+  file deleted there is deleted. A file someone else changed during the turn keeps their change. A
+  turn that replied notifies the owner (`bot_reply` for a chat turn, `bot_alert` for a routine;
+  conversation `bot-<id>`, link `/bots/<slug>`), as `notify_policy` and `quiet_hours` allow.
 
 **Who may change what.**
 

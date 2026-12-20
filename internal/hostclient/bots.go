@@ -1,0 +1,739 @@
+package hostclient
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"maps"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"syscall"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/zachlatta/intelligence/internal/paseo"
+)
+
+// Bots (README, Bots): each bot's turns run in a directory of its own on the host,
+// <BotsDir>/<bot id> (~/.local/share/intelligence/bots/<bot id>, mode 0700), as a Paseo directory
+// workspace: no Git repository. The server sends the bot's files with each turn; the host writes
+// them there, continues the bot's warm agent or starts one, and later returns what the agent
+// changed so it lands in bot_files. A routine's gate command runs there too, with no agent.
+const (
+	// BotTurnStartKind writes the bot's files into its directory and starts the turn's agent.
+	BotTurnStartKind = "bot_turn_start"
+	// BotWorkspaceCollectKind returns the bot's workspace files that changed during a turn.
+	BotWorkspaceCollectKind = "bot_workspace_collect"
+	// BotGateRunKind runs a routine's gate command in the bot's directory.
+	BotGateRunKind = "bot_gate_run"
+)
+
+// Bot workspace limits.
+const (
+	BotFileMaxBytes      = 256 << 10 // a workspace file the host collects, as bot_files holds
+	botCollectMaxBytes   = 8 << 20   // all the content one collect returns
+	botGateMaxOutput     = 1 << 20   // a gate's stdout (and, apart, its stderr)
+	botGateDefaultLimit  = 30 * time.Second
+	botMaxFiles          = 2000
+	botMaxPathBytes      = 512
+	botMaxPathDepth      = 8
+	botTurnFile          = ".turn" // the turn the bot's directory serves now, for `intelligence bot`
+	botTurnIDEnv         = "INTELLIGENCE_BOT_TURN_ID"
+	botIDEnv             = "INTELLIGENCE_BOT_ID"
+	botDirEnv            = "INTELLIGENCE_BOT_DIR"
+	botLabel             = "intelligence.bot"
+	botTurnLabel         = "intelligence.bot-turn"
+	defaultBotsDirSuffix = ".local/share/intelligence/bots"
+)
+
+// BotSkillsDir is the directory of a bot's own skills: one directory per skill, with its SKILL.md.
+const BotSkillsDir = "skills"
+
+// BotSkillPath is the path of the bot's own skill name's SKILL.md.
+func BotSkillPath(name string) string { return path.Join(BotSkillsDir, name, "SKILL.md") }
+
+var botUUIDRe = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+// BotFile is one of a bot's files, as the server sends it to its directory.
+type BotFile struct {
+	Path    string `json:"path"`
+	Content string `json:"content"`
+}
+
+// BotTurnStartArgs start a bot's turn: its Files are written into its directory (and its other
+// workspace files there removed), then ReuseAgentID, the bot's warm agent, gets TurnPrompt, unless
+// the turn is isolated, the agent is gone or errored, or it runs another provider or model; else
+// a new agent starts there with Prompt (the whole bot prompt).
+type BotTurnStartArgs struct {
+	BotID           string            `json:"botId"`
+	TurnID          string            `json:"turnId"`
+	Files           []BotFile         `json:"files,omitempty"`
+	Provider        string            `json:"provider"`
+	Model           string            `json:"model,omitempty"`
+	Thinking        string            `json:"thinking,omitempty"`
+	Mode            string            `json:"mode,omitempty"`
+	Title           string            `json:"title,omitempty"`
+	Prompt          string            `json:"prompt"`
+	TurnPrompt      string            `json:"turnPrompt,omitempty"`
+	ReuseAgentID    string            `json:"reuseAgentId,omitempty"`
+	IsolatedSession bool              `json:"isolatedSession,omitempty"`
+	Labels          map[string]string `json:"labels,omitempty"`
+}
+
+// BotWorkspaceCollectArgs collect a bot's workspace files that differ from Base ({path: sha256},
+// what its turn started with).
+type BotWorkspaceCollectArgs struct {
+	BotID  string            `json:"botId"`
+	TurnID string            `json:"turnId"`
+	Base   map[string]string `json:"base,omitempty"`
+}
+
+// BotGateRunArgs run Command with sh -c in the bot's directory.
+type BotGateRunArgs struct {
+	BotID   string `json:"botId"`
+	Command string `json:"command"`
+}
+
+// BotFileChange is a workspace file that changed during a turn, with its kind (soul, agents,
+// user, memory, skill, page or state).
+type BotFileChange struct {
+	Path    string `json:"path"`
+	Kind    string `json:"kind"`
+	Content string `json:"content"`
+	SHA256  string `json:"sha256"`
+}
+
+// BotFilesResult is bot_workspace_collect's: the changed files, the base files the agent
+// deleted, and the files it could not take (too large, binary, not UTF-8, a symlink), each with why.
+type BotFilesResult struct {
+	Changed []BotFileChange `json:"changed"`
+	Deleted []string        `json:"deleted,omitempty"`
+	Skipped []string        `json:"skipped,omitempty"`
+}
+
+// BotGateResult is bot_gate_run's: whether to wake the routine's agent, and what the gate said.
+type BotGateResult struct {
+	WakeAgent bool            `json:"wakeAgent"`
+	Summary   string          `json:"summary,omitempty"`
+	Data      json.RawMessage `json:"data,omitempty"`
+	ExitCode  int             `json:"exitCode"`
+	Stderr    string          `json:"stderr,omitempty"` // its tail, when it exited nonzero
+}
+
+// BotFilePath checks p as a path in a bot's directory: relative, at most 512 bytes and 8
+// segments, UTF-8, with no empty, hidden (.name), . or .. segment, backslash or control character.
+func BotFilePath(p string) error {
+	switch {
+	case p == "" || len(p) > botMaxPathBytes || !utf8.ValidString(p):
+		return fmt.Errorf("bot file path %q: 1 to %d bytes of UTF-8", p, botMaxPathBytes)
+	case strings.HasPrefix(p, "/") || strings.ContainsRune(p, '\\'):
+		return fmt.Errorf("bot file path %q must be relative, with / between directories", p)
+	}
+	for _, r := range p {
+		if unicode.IsControl(r) {
+			return fmt.Errorf("bot file path %q has a control character", p)
+		}
+	}
+	segs := strings.Split(p, "/")
+	if len(segs) > botMaxPathDepth {
+		return fmt.Errorf("bot file path %q is deeper than %d directories", p, botMaxPathDepth)
+	}
+	for _, s := range segs {
+		if s == "" || strings.HasPrefix(s, ".") || strings.TrimSpace(s) != s {
+			return fmt.Errorf("bot file path %q has an empty, hidden or padded segment: it stays in the bot's directory", p)
+		}
+	}
+	return nil
+}
+
+// BotWorkspaceKind is the kind of a workspace file the host syncs back (SOUL.md, AGENTS.md,
+// USER.md, MEMORY.md, memory/*.md, each skill's SKILL.md (BotSkillPath), pages/*.md, state/*.json), or false.
+func BotWorkspaceKind(p string) (string, bool) {
+	switch p {
+	case "SOUL.md":
+		return "soul", true
+	case "AGENTS.md":
+		return "agents", true
+	case "USER.md":
+		return "user", true
+	case "MEMORY.md":
+		return "memory", true
+	}
+	segs := strings.Split(p, "/")
+	if BotFilePath(p) != nil {
+		return "", false
+	}
+	switch {
+	case len(segs) == 2 && segs[0] == "memory" && strings.HasSuffix(segs[1], ".md"):
+		return "memory", true
+	case len(segs) == 3 && segs[0] == BotSkillsDir && segs[2] == "SKILL.md":
+		return "skill", true
+	case len(segs) == 2 && segs[0] == "pages" && strings.HasSuffix(segs[1], ".md"):
+		return "page", true
+	case len(segs) == 2 && segs[0] == "state" && strings.HasSuffix(segs[1], ".json"):
+		return "state", true
+	}
+	return "", false
+}
+
+func checkBotID(kind, id string) error {
+	if !botUUIDRe.MatchString(id) {
+		return fmt.Errorf("%s needs botId, the bot's lower-case UUID", kind)
+	}
+	return nil
+}
+
+// parseBot checks the bot command kinds' arguments (ParseCommand).
+func parseBot(kind string, decode func(any) error) (any, error) {
+	switch kind {
+	case BotTurnStartKind:
+		var a BotTurnStartArgs
+		if err := decode(&a); err != nil {
+			return nil, err
+		}
+		if err := checkBotID(kind, a.BotID); err != nil {
+			return nil, err
+		}
+		if !botUUIDRe.MatchString(a.TurnID) {
+			return nil, errors.New("bot_turn_start needs turnId, the turn's lower-case UUID")
+		}
+		if a.Provider == "" || strings.TrimSpace(a.Prompt) == "" {
+			return nil, errors.New("bot_turn_start needs a provider and a prompt")
+		}
+		if len(a.Files) > botMaxFiles {
+			return nil, fmt.Errorf("bot_turn_start: at most %d files", botMaxFiles)
+		}
+		seen := map[string]bool{}
+		for _, f := range a.Files {
+			if err := BotFilePath(f.Path); err != nil {
+				return nil, fmt.Errorf("bot_turn_start: %w", err)
+			}
+			if seen[f.Path] {
+				return nil, fmt.Errorf("bot_turn_start: %s twice", f.Path)
+			}
+			seen[f.Path] = true
+		}
+		return a, nil
+	case BotWorkspaceCollectKind:
+		var a BotWorkspaceCollectArgs
+		if err := decode(&a); err != nil {
+			return nil, err
+		}
+		if err := checkBotID(kind, a.BotID); err != nil {
+			return nil, err
+		}
+		for p := range a.Base {
+			if err := BotFilePath(p); err != nil {
+				return nil, fmt.Errorf("bot_workspace_collect: %w", err)
+			}
+		}
+		return a, nil
+	case BotGateRunKind:
+		var a BotGateRunArgs
+		if err := decode(&a); err != nil {
+			return nil, err
+		}
+		if err := checkBotID(kind, a.BotID); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(a.Command) == "" || len(a.Command) > 4096 || strings.ContainsRune(a.Command, 0) {
+			return nil, errors.New("bot_gate_run needs a command of at most 4096 bytes")
+		}
+		return a, nil
+	}
+	return nil, fmt.Errorf("unknown command kind %q", kind)
+}
+
+func isBotKind(kind string) bool {
+	return kind == BotTurnStartKind || kind == BotWorkspaceCollectKind || kind == BotGateRunKind
+}
+
+// botsDir is where bots' directories are: BotsDir, else ~/.local/share/intelligence/bots.
+func (w *Watcher) botsDir() (string, error) {
+	if w.BotsDir != "" {
+		return w.BotsDir, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return "", errors.New("no home directory for the bots' directories")
+	}
+	return filepath.Join(home, defaultBotsDirSuffix), nil
+}
+
+// botDir is the bot's own directory, made (0700) if missing. It must be a real directory, never
+// a symlink, so nothing written there lands elsewhere.
+func (w *Watcher) botDir(botID string) (string, error) {
+	root, err := w.botsDir()
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		return "", err
+	}
+	dir := filepath.Join(root, botID)
+	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+		return "", err
+	}
+	st, err := os.Lstat(dir)
+	if err != nil {
+		return "", err
+	}
+	if st.Mode()&fs.ModeSymlink != 0 || !st.IsDir() {
+		return "", fmt.Errorf("bot directory %s is a symlink or not a directory", dir)
+	}
+	if st.Mode().Perm() != 0o700 {
+		if err := os.Chmod(dir, 0o700); err != nil {
+			return "", err
+		}
+	}
+	return dir, nil
+}
+
+// executeBot runs a bot command kind: gate and collect need no Paseo daemon.
+func (w *Watcher) executeBot(ctx context.Context, cmd Command, parsed any) (CommandResult, error) {
+	switch a := parsed.(type) {
+	case BotGateRunArgs:
+		dir, err := w.botDir(a.BotID)
+		if err != nil {
+			return CommandResult{}, err
+		}
+		g, err := w.runBotGate(ctx, dir, a)
+		if err != nil {
+			return CommandResult{}, err
+		}
+		return CommandResult{Gate: &g}, nil
+	case BotWorkspaceCollectArgs:
+		root, err := w.botsDir()
+		if err != nil {
+			return CommandResult{}, err
+		}
+		dir := filepath.Join(root, a.BotID)
+		st, err := os.Lstat(dir)
+		if errors.Is(err, fs.ErrNotExist) {
+			return CommandResult{BotFiles: &BotFilesResult{Changed: []BotFileChange{}}}, nil
+		}
+		if err != nil {
+			return CommandResult{}, err
+		}
+		if st.Mode()&fs.ModeSymlink != 0 || !st.IsDir() {
+			return CommandResult{}, fmt.Errorf("bot directory %s is a symlink or not a directory", dir)
+		}
+		r, err := collectBotWorkspace(dir, a.Base)
+		return CommandResult{BotFiles: &r}, err
+	case BotTurnStartArgs:
+		return w.startBotTurn(ctx, cmd, a)
+	}
+	return CommandResult{}, fmt.Errorf("unknown command kind %q", cmd.Kind)
+}
+
+// startBotTurn writes the bot's files into its directory, then continues its warm agent or starts one.
+func (w *Watcher) startBotTurn(ctx context.Context, cmd Command, a BotTurnStartArgs) (CommandResult, error) {
+	dir, err := w.botDir(a.BotID)
+	if err != nil {
+		return CommandResult{}, err
+	}
+	if err := materializeBotFiles(dir, a.Files); err != nil {
+		return CommandResult{}, err
+	}
+	if err := writeBotFile(dir, botTurnFile, a.TurnID+"\n"); err != nil {
+		return CommandResult{}, err
+	}
+	c := w.waitClient(ctx, cmd)
+	if c == nil {
+		return CommandResult{}, errors.New("not connected to the Paseo daemon")
+	}
+	key := cmd.IdempotencyKey
+	if key == "" {
+		key = cmd.ID
+	}
+	model, thinking := w.startModel(a.Provider, a.Model, a.Thinking)
+	turnPrompt := a.TurnPrompt
+	if turnPrompt == "" {
+		turnPrompt = a.Prompt
+	}
+	if a.ReuseAgentID != "" && !a.IsolatedSession {
+		if r, ok := w.continueBotAgent(ctx, c, cmd, a, dir, model, turnPrompt); ok {
+			return r, nil
+		}
+	}
+	wsID := ""
+	w.mu.Lock()
+	for _, ws := range w.workspaces {
+		if ws.Directory == dir {
+			wsID = ws.ID
+			break
+		}
+	}
+	w.mu.Unlock()
+	if wsID == "" {
+		ws, err := c.CreateWorkspace(ctx, paseo.CreateWorkspace{Cwd: dir, Title: a.Title, IdempotencyKey: key + ":workspace"})
+		if err != nil {
+			return CommandResult{}, fmt.Errorf("bot workspace: %w", err)
+		}
+		wsID = ws.ID
+	}
+	if err := w.ensureProviderReady(ctx, a.Provider); err != nil {
+		return CommandResult{WorkspaceID: wsID}, err
+	}
+	labels := map[string]string{botLabel: a.BotID, botTurnLabel: a.TurnID}
+	maps.Copy(labels, a.Labels)
+	env := map[string]string{botIDEnv: a.BotID, botTurnIDEnv: a.TurnID, botDirEnv: dir}
+	maps.Copy(env, w.AgentEnv)
+	ag := CreateAgentArgs{WorkspaceID: wsID, Cwd: dir, Provider: a.Provider, Model: model, Thinking: thinking, Mode: a.Mode,
+		Title: a.Title, Prompt: a.Prompt, Labels: labels}
+	res, err := createAgent(ctx, c, w.Credentials, env, ag, key, key+":agent", key+":agent:retry:"+cmd.ID)
+	res.WorkspaceID = cmpOr(res.WorkspaceID, wsID)
+	if err != nil {
+		return res, fmt.Errorf("bot agent: %w", err)
+	}
+	return res, nil
+}
+
+func cmpOr(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
+}
+
+// continueBotAgent steers the turn into the bot's warm agent when it is still the bot's (in its
+// directory, on the same provider and model, not errored), unparking it first if archived.
+func (w *Watcher) continueBotAgent(ctx context.Context, c *paseo.Client, cmd Command, a BotTurnStartArgs, dir, model, text string) (CommandResult, bool) {
+	ag, err := c.InspectAgent(ctx, a.ReuseAgentID)
+	if err != nil || ag == nil {
+		return CommandResult{}, false
+	}
+	switch {
+	case ag.Cwd != "" && filepath.Clean(ag.Cwd) != dir,
+		ag.Provider != a.Provider,
+		a.Model != "" && ag.Model != a.Model && ag.Model != model && ag.ModelName() != a.Model && ag.ModelName() != model,
+		ag.Status == "error" || ag.Status == "closed":
+		return CommandResult{}, false
+	}
+	if !ag.ArchivedAt.IsZero() {
+		if err := c.RefreshAgent(ctx, ag.ID); err != nil {
+			return CommandResult{}, false
+		}
+		w.mu.Lock()
+		if w.agents != nil {
+			ag.ArchivedAt = time.Time{}
+			w.agents[ag.ID] = *ag
+		}
+		w.mu.Unlock()
+	}
+	if err := c.SendMessage(ctx, ag.ID, text, cmd.ID, paseo.Steer); err != nil {
+		return CommandResult{}, false
+	}
+	return CommandResult{WorkspaceID: ag.WorkspaceID, AgentID: ag.ID, Reused: true}, true
+}
+
+// safeBotPath is rel under dir, refusing any symlink or non-directory on the way, and making the
+// missing directories (0700).
+func safeBotPath(dir, rel string) (string, error) {
+	segs := strings.Split(rel, "/")
+	cur := dir
+	for _, s := range segs[:len(segs)-1] {
+		cur = filepath.Join(cur, s)
+		st, err := os.Lstat(cur)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			if err := os.Mkdir(cur, 0o700); err != nil {
+				return "", err
+			}
+			continue
+		case err != nil:
+			return "", err
+		case st.Mode()&fs.ModeSymlink != 0:
+			return "", fmt.Errorf("bot file %s: %s is a symlink: a bot writes only inside its own directory", rel, cur)
+		case !st.IsDir():
+			return "", fmt.Errorf("bot file %s: %s is not a directory", rel, cur)
+		}
+	}
+	full := filepath.Join(dir, filepath.FromSlash(rel))
+	if r, err := filepath.Rel(dir, full); err != nil || r == ".." || strings.HasPrefix(r, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("bot file %s escapes the bot's directory", rel)
+	}
+	if st, err := os.Lstat(full); err == nil && (st.Mode()&fs.ModeSymlink != 0 || !st.Mode().IsRegular()) {
+		return "", fmt.Errorf("bot file %s is a symlink or not a regular file", rel)
+	}
+	return full, nil
+}
+
+// writeBotFile writes content at rel in dir (0600) through a temporary file, so a reader never
+// sees half of it.
+func writeBotFile(dir, rel, content string) error {
+	full, err := safeBotPath(dir, rel)
+	if err != nil {
+		return err
+	}
+	if cur, err := os.ReadFile(full); err == nil && string(cur) == content {
+		return nil
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(full), ".write-*")
+	if err != nil {
+		return err
+	}
+	_, werr := tmp.WriteString(content)
+	cerr := tmp.Close()
+	if werr == nil {
+		werr = cerr
+	}
+	if werr == nil {
+		werr = os.Chmod(tmp.Name(), 0o600)
+	}
+	if werr == nil {
+		werr = os.Rename(tmp.Name(), full)
+	}
+	if werr != nil {
+		_ = os.Remove(tmp.Name())
+	}
+	return werr
+}
+
+// materializeBotFiles makes dir's workspace files exactly files: each is written, and a workspace
+// file (BotWorkspaceKind) the server no longer has is removed. Anything else there stays.
+func materializeBotFiles(dir string, files []BotFile) error {
+	want := map[string]bool{}
+	for _, f := range files {
+		if err := BotFilePath(f.Path); err != nil {
+			return err
+		}
+		if err := writeBotFile(dir, f.Path, f.Content); err != nil {
+			return err
+		}
+		want[f.Path] = true
+	}
+	return walkBotWorkspace(dir, func(rel string, d fs.DirEntry) error {
+		if want[rel] || !d.Type().IsRegular() {
+			return nil
+		}
+		return os.Remove(filepath.Join(dir, filepath.FromSlash(rel)))
+	})
+}
+
+// walkBotWorkspace calls fn for each entry at a workspace file's path (BotWorkspaceKind) in dir,
+// symlinks included, without following one or going into any other directory.
+func walkBotWorkspace(dir string, fn func(rel string, d fs.DirEntry) error) error {
+	return filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if p == dir {
+				return err
+			}
+			return nil
+		}
+		rel, rerr := filepath.Rel(dir, p)
+		if rerr != nil {
+			return rerr
+		}
+		rel = filepath.ToSlash(rel)
+		if d.IsDir() {
+			if rel == "." {
+				return nil
+			}
+			segs := strings.Split(rel, "/")
+			switch {
+			case len(segs) == 1 && slices.Contains([]string{"memory", BotSkillsDir, "pages", "state"}, rel):
+				return nil
+			case len(segs) == 2 && segs[0] == BotSkillsDir && BotFilePath(rel) == nil:
+				return nil
+			}
+			return filepath.SkipDir
+		}
+		if _, ok := BotWorkspaceKind(rel); !ok {
+			return nil
+		}
+		return fn(rel, d)
+	})
+}
+
+func sha256Hex(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+// collectBotWorkspace is dir's workspace files that differ from base, and base's that are gone.
+func collectBotWorkspace(dir string, base map[string]string) (BotFilesResult, error) {
+	r := BotFilesResult{Changed: []BotFileChange{}}
+	total := 0
+	present := map[string]bool{}
+	err := walkBotWorkspace(dir, func(rel string, d fs.DirEntry) error {
+		present[rel] = true
+		if d.Type()&fs.ModeSymlink != 0 {
+			r.Skipped = append(r.Skipped, rel+": a symlink")
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			r.Skipped = append(r.Skipped, rel+": not a regular file")
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return nil
+		}
+		if info.Size() > BotFileMaxBytes {
+			r.Skipped = append(r.Skipped, rel+": larger than 256 KiB")
+			return nil
+		}
+		b, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(rel)))
+		if err != nil {
+			r.Skipped = append(r.Skipped, rel+": "+err.Error())
+			return nil
+		}
+		switch {
+		case bytes.IndexByte(b, 0) >= 0:
+			r.Skipped = append(r.Skipped, rel+": binary")
+			return nil
+		case !utf8.Valid(b):
+			r.Skipped = append(r.Skipped, rel+": not UTF-8")
+			return nil
+		}
+		content := string(b)
+		sum := sha256Hex(content)
+		if base[rel] == sum {
+			return nil
+		}
+		if total+len(b) > botCollectMaxBytes {
+			r.Skipped = append(r.Skipped, rel+": past the 8 MiB a collect returns")
+			return nil
+		}
+		total += len(b)
+		kind, _ := BotWorkspaceKind(rel)
+		r.Changed = append(r.Changed, BotFileChange{Path: rel, Kind: kind, Content: content, SHA256: sum})
+		return nil
+	})
+	if err != nil {
+		return r, err
+	}
+	for p := range base {
+		if _, ok := BotWorkspaceKind(p); ok && !present[p] {
+			r.Deleted = append(r.Deleted, p)
+		}
+	}
+	slices.Sort(r.Deleted)
+	slices.SortFunc(r.Changed, func(a, b BotFileChange) int { return strings.Compare(a.Path, b.Path) })
+	return r, nil
+}
+
+// capBuffer keeps at most max bytes and remembers whether more came.
+type capBuffer struct {
+	buf  bytes.Buffer
+	max  int
+	over bool
+}
+
+func (b *capBuffer) Write(p []byte) (int, error) {
+	if room := b.max - b.buf.Len(); room < len(p) {
+		b.over = true
+		if room > 0 {
+			b.buf.Write(p[:room])
+		}
+		return len(p), nil
+	}
+	return b.buf.Write(p)
+}
+
+// runBotGate runs a's command with sh -c in dir, in its own process group, for at most 30s.
+// The last non-empty stdout line, when it is a JSON object, is the verdict ({"wakeAgent": bool,
+// "summary", "data"}); without one a zero exit wakes the agent and a nonzero exit does not.
+func (w *Watcher) runBotGate(ctx context.Context, dir string, a BotGateRunArgs) (BotGateResult, error) {
+	limit := w.botGateTimeout
+	if limit <= 0 {
+		limit = botGateDefaultLimit
+	}
+	cctx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	cmd := exec.CommandContext(cctx, "sh", "-c", a.Command)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), botIDEnv+"="+a.BotID, botDirEnv+"="+dir)
+	cmd.Stdin = nil
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = 2 * time.Second
+	stdout := &capBuffer{max: botGateMaxOutput}
+	stderr := &capBuffer{max: 64 << 10}
+	cmd.Stdout, cmd.Stderr = stdout, stderr
+	err := cmd.Run()
+	if cctx.Err() == context.DeadlineExceeded {
+		return BotGateResult{}, fmt.Errorf("gate command timed out after %s", limit)
+	}
+	if stdout.over {
+		return BotGateResult{}, errors.New("gate command wrote more than 1 MiB to stdout")
+	}
+	g := BotGateResult{}
+	var ee *exec.ExitError
+	switch {
+	case errors.As(err, &ee):
+		g.ExitCode = ee.ExitCode()
+	case err != nil:
+		return BotGateResult{}, fmt.Errorf("gate command: %w", err)
+	}
+	line := lastLine(stdout.buf.String())
+	if strings.HasPrefix(line, "{") {
+		var v struct {
+			WakeAgent *bool           `json:"wakeAgent"`
+			Summary   string          `json:"summary"`
+			Data      json.RawMessage `json:"data"`
+		}
+		if err := json.Unmarshal([]byte(line), &v); err != nil || v.WakeAgent == nil {
+			return BotGateResult{}, fmt.Errorf("gate command's last line is not {\"wakeAgent\": true|false, ...}: %.200s", line)
+		}
+		g.WakeAgent, g.Summary = *v.WakeAgent, clipRunes(v.Summary, 2000)
+		if len(v.Data) > 0 && string(v.Data) != "null" {
+			if len(v.Data) > 64<<10 {
+				return BotGateResult{}, errors.New("gate command's data is larger than 64 KiB")
+			}
+			var compact bytes.Buffer
+			if err := json.Compact(&compact, v.Data); err == nil {
+				g.Data = compact.Bytes()
+			}
+		}
+		if g.ExitCode != 0 {
+			g.WakeAgent = false
+		}
+	} else {
+		g.WakeAgent = g.ExitCode == 0
+	}
+	if g.ExitCode != 0 {
+		g.Stderr = clipRunes(tail(stderr.buf.String(), 2000), 2000)
+		if g.Summary == "" {
+			g.Summary = fmt.Sprintf("gate exited %d", g.ExitCode)
+		}
+	}
+	return g, nil
+}
+
+func lastLine(s string) string {
+	lines := strings.Split(s, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		if l := strings.TrimSpace(lines[i]); l != "" {
+			return l
+		}
+	}
+	return ""
+}
+
+func tail(s string, n int) string {
+	if len(s) <= n {
+		return strings.TrimSpace(s)
+	}
+	return strings.TrimSpace(strings.ToValidUTF8(s[len(s)-n:], ""))
+}
+
+func clipRunes(s string, n int) string {
+	s = strings.TrimSpace(s)
+	if utf8.RuneCountInString(s) <= n {
+		return s
+	}
+	return string([]rune(s)[:n])
+}

@@ -136,3 +136,36 @@ func TestBotCLISendsEachCommandWithTheRightCredential(t *testing.T) {
 		t.Errorf("reply without text: exit %d (%s), want 2", code, errOut)
 	}
 }
+
+func TestBotCLIFindsTheCurrentTurnInsideABotDirectory(t *testing.T) {
+	t.Parallel()
+	calls, base, srv := botCLIServer(t)
+	dir := t.TempDir()
+	const fresh = "bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	env := map[string]string{}
+	getenv := func(k string) string {
+		if v, ok := env[k]; ok {
+			return v
+		}
+		return base(k)
+	}
+	run := func(args ...string) int {
+		var out, errBuf bytes.Buffer
+		return BotCLI(context.Background(), args, getenv, strings.NewReader(""), &out, &errBuf, srv.Client())
+	}
+	// a warm agent keeps the env of the turn that started it: the directory's .turn names the current one
+	env["INTELLIGENCE_BOT_TURN_ID"] = testTurn
+	if code := run("reply", "--text", "hi"); code != 0 || calls()[len(calls())-1].path != "/api/bot-turns/"+testTurn+"/reply" {
+		t.Fatalf("from env: exit %d, %+v", code, calls())
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".turn"), []byte(fresh+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env["INTELLIGENCE_BOT_DIR"] = dir
+	if code := run("quiet"); code != 0 || calls()[len(calls())-1].path != "/api/bot-turns/"+fresh+"/quiet" {
+		t.Fatalf("from .turn: exit %d, %+v", code, calls())
+	}
+	if code := run("done", "--turn", testTurn); code != 0 || calls()[len(calls())-1].path != "/api/bot-turns/"+testTurn+"/done" {
+		t.Fatalf("--turn wins: exit %d", code)
+	}
+}

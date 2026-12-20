@@ -1,0 +1,332 @@
+package hostclient
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/zachlatta/intelligence/internal/paseo/paseotest"
+)
+
+const (
+	testBotID  = "11111111-2222-4333-8444-555555555555"
+	testTurnID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+)
+
+func botWatcher(t *testing.T, d *paseotest.Daemon) *Watcher {
+	t.Helper()
+	w := watcher(t, d)
+	w.BotsDir = filepath.Join(t.TempDir(), "bots")
+	eventually(t, w, "connected", func(s PaseoStatus) bool { return s.Connected })
+	return w
+}
+
+func botStartArgs(t *testing.T, files map[string]string, extra map[string]any) string {
+	t.Helper()
+	var fs []BotFile
+	for p, c := range files {
+		fs = append(fs, BotFile{Path: p, Content: c})
+	}
+	a := map[string]any{"botId": testBotID, "turnId": testTurnID, "files": fs, "provider": "claude", "model": "claude-opus-5-5",
+		"title": "Bot chief", "prompt": "You are Chief.", "turnPrompt": "New turn."}
+	for k, v := range extra {
+		a[k] = v
+	}
+	b, err := json.Marshal(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func TestParseBotCommands(t *testing.T) {
+	t.Parallel()
+	good := map[string]string{
+		BotTurnStartKind:        `{"botId":"` + testBotID + `","turnId":"` + testTurnID + `","provider":"claude","prompt":"go","turnPrompt":"go","files":[{"path":"MEMORY.md","content":"x"}]}`,
+		BotWorkspaceCollectKind: `{"botId":"` + testBotID + `","turnId":"` + testTurnID + `","base":{"MEMORY.md":"` + strings.Repeat("a", 64) + `"}}`,
+		BotGateRunKind:          `{"botId":"` + testBotID + `","command":"echo hi"}`,
+	}
+	for kind, args := range good {
+		if _, err := ParseCommand(kind, json.RawMessage(args)); err != nil {
+			t.Errorf("%s %s: %v", kind, args, err)
+		}
+	}
+	bad := map[string]string{
+		"start no bot":       `{"turnId":"` + testTurnID + `","provider":"claude","prompt":"go"}`,
+		"start bad bot":      `{"botId":"../x","turnId":"` + testTurnID + `","provider":"claude","prompt":"go"}`,
+		"start no provider":  `{"botId":"` + testBotID + `","turnId":"` + testTurnID + `","prompt":"go"}`,
+		"start escape":       `{"botId":"` + testBotID + `","turnId":"` + testTurnID + `","provider":"claude","prompt":"go","files":[{"path":"../x","content":""}]}`,
+		"start absolute":     `{"botId":"` + testBotID + `","turnId":"` + testTurnID + `","provider":"claude","prompt":"go","files":[{"path":"/etc/x","content":""}]}`,
+		"start hidden":       `{"botId":"` + testBotID + `","turnId":"` + testTurnID + `","provider":"claude","prompt":"go","files":[{"path":".turn","content":""}]}`,
+		"start unknown":      `{"botId":"` + testBotID + `","turnId":"` + testTurnID + `","provider":"claude","prompt":"go","shell":"rm"}`,
+		"collect bad base":   `{"botId":"` + testBotID + `","turnId":"` + testTurnID + `","base":{"../x":"y"}}`,
+		"gate empty command": `{"botId":"` + testBotID + `","command":"  "}`,
+	}
+	kinds := map[string]string{"start": BotTurnStartKind, "collect": BotWorkspaceCollectKind, "gate": BotGateRunKind}
+	for name, args := range bad {
+		kind := kinds[strings.Fields(name)[0]]
+		if _, err := ParseCommand(kind, json.RawMessage(args)); err == nil {
+			t.Errorf("%s: %s parsed", name, args)
+		}
+	}
+}
+
+func TestBotTurnStartMaterializesAnIsolatedDirectoryAndStartsAnAgent(t *testing.T) {
+	t.Parallel()
+	d := daemon(t)
+	w := botWatcher(t, d)
+	dir := filepath.Join(w.BotsDir, testBotID)
+	// a stale memory file the server no longer has, and the agent's own scratch, which stays
+	if err := os.MkdirAll(filepath.Join(dir, "memory"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for p, c := range map[string]string{"memory/old.md": "gone", "scratch.txt": "mine"} {
+		if err := os.WriteFile(filepath.Join(dir, p), []byte(c), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res, err := execute(t, w, BotTurnStartKind, botStartArgs(t, map[string]string{
+		"MEMORY.md": "# Memory\n", BotSkillPath("triage"): "Triage.", "pages/week.md": "Week.",
+	}, map[string]any{"thinking": "high"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.AgentID == "" || res.WorkspaceID == "" || res.Reused {
+		t.Fatalf("result = %+v", res)
+	}
+	st, err := os.Stat(dir)
+	if err != nil || st.Mode().Perm() != 0o700 {
+		t.Fatalf("bot dir mode %v (%v)", st, err)
+	}
+	for p, want := range map[string]string{"MEMORY.md": "# Memory\n", BotSkillPath("triage"): "Triage.", "pages/week.md": "Week.", "scratch.txt": "mine", ".turn": testTurnID + "\n"} {
+		got, err := os.ReadFile(filepath.Join(dir, p))
+		if err != nil || string(got) != want {
+			t.Errorf("%s = %q (%v), want %q", p, got, err, want)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, "memory", "old.md")); !os.IsNotExist(err) {
+		t.Errorf("stale memory/old.md kept (%v)", err)
+	}
+	ws := d.Requests("workspace.create.request")
+	if len(ws) != 1 {
+		t.Fatalf("workspace creates = %d", len(ws))
+	}
+	src := ws[0]["source"].(map[string]any)
+	if src["kind"] != "directory" || src["path"] != dir {
+		t.Fatalf("workspace source = %v, want directory %s", src, dir)
+	}
+	ag := d.Requests("agent.create.request")
+	if len(ag) != 1 {
+		t.Fatalf("agent creates = %d", len(ag))
+	}
+	cfg := ag[0]["config"].(map[string]any)
+	if cfg["cwd"] != dir || cfg["provider"] != "claude" || cfg["model"] != "claude-opus-5-5" {
+		t.Fatalf("agent config = %v", cfg)
+	}
+	env, _ := ag[0]["env"].(map[string]any)
+	if env["INTELLIGENCE_BOT_ID"] != testBotID || env["INTELLIGENCE_BOT_TURN_ID"] != testTurnID || env["INTELLIGENCE_BOT_DIR"] != dir {
+		t.Fatalf("agent env = %v", env)
+	}
+	labels := ag[0]["labels"].(map[string]any)
+	if labels["intelligence.bot"] != testBotID || labels["intelligence.bot-turn"] != testTurnID {
+		t.Fatalf("labels = %v", labels)
+	}
+}
+
+func TestBotTurnStartRefusesASymlinkOutOfTheBotDirectory(t *testing.T) {
+	t.Parallel()
+	d := daemon(t)
+	w := botWatcher(t, d)
+	dir := filepath.Join(w.BotsDir, testBotID)
+	outside := t.TempDir()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, "pages")); err != nil {
+		t.Fatal(err)
+	}
+	_, err := execute(t, w, BotTurnStartKind, botStartArgs(t, map[string]string{"pages/escape.md": "out"}, nil))
+	if err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("err = %v, want a symlink refusal", err)
+	}
+	if _, err := os.Stat(filepath.Join(outside, "escape.md")); !os.IsNotExist(err) {
+		t.Fatalf("wrote through the symlink (%v)", err)
+	}
+	if n := len(d.Requests("agent.create.request")); n != 0 {
+		t.Fatalf("agent started after a refused materialization: %d", n)
+	}
+}
+
+func TestBotTurnStartContinuesTheWarmAgent(t *testing.T) {
+	t.Parallel()
+	d := daemon(t)
+	w := botWatcher(t, d)
+	first, err := execute(t, w, BotTurnStartKind, botStartArgs(t, map[string]string{"MEMORY.md": "m"}, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, w, "the bot agent", func(s PaseoStatus) bool {
+		for _, a := range s.Agents {
+			if a.ID == first.AgentID {
+				return true
+			}
+		}
+		return false
+	})
+	// park it, as an idle agent may be: the next turn unparks it and steers the new turn in
+	if _, err := execute(t, w, ArchiveAgentKind, `{"agentId":"`+first.AgentID+`"}`); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	res, err := w.Execute(ctx, Command{ID: "turn-2", Kind: BotTurnStartKind, Args: json.RawMessage(botStartArgs(t, map[string]string{"MEMORY.md": "m2"},
+		map[string]any{"reuseAgentId": first.AgentID, "turnPrompt": "Second turn."}))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Reused || res.AgentID != first.AgentID || res.WorkspaceID != first.WorkspaceID {
+		t.Fatalf("result = %+v, want the warm agent %s", res, first.AgentID)
+	}
+	if n := len(d.Requests("refresh_agent_request")); n != 1 {
+		t.Fatalf("refreshes = %d", n)
+	}
+	sends := d.Requests("send_agent_message_request")
+	if len(sends) != 1 || sends[0]["agentId"] != first.AgentID || !strings.Contains(sends[0]["text"].(string), "Second turn.") {
+		t.Fatalf("sends = %v", sends)
+	}
+	if n := len(d.Requests("agent.create.request")); n != 1 {
+		t.Fatalf("agent creates = %d, want only the first", n)
+	}
+
+	// An isolated turn never continues it; a missing agent falls back to a fresh one.
+	for name, extra := range map[string]map[string]any{
+		"isolated": {"reuseAgentId": first.AgentID, "isolatedSession": true},
+		"missing":  {"reuseAgentId": "agent-gone"},
+		"model":    {"reuseAgentId": first.AgentID, "model": "claude-haiku-5-5"},
+	} {
+		res, err := w.Execute(ctx, Command{ID: "turn-" + name, Kind: BotTurnStartKind, Args: json.RawMessage(botStartArgs(t, nil, extra))})
+		if err != nil || res.Reused || res.AgentID == first.AgentID {
+			t.Fatalf("%s: %+v (%v), want a fresh agent", name, res, err)
+		}
+	}
+}
+
+func TestBotWorkspaceCollectReturnsChangedAllowedFiles(t *testing.T) {
+	t.Parallel()
+	w := &Watcher{BotsDir: t.TempDir()}
+	dir := filepath.Join(w.BotsDir, testBotID)
+	write := func(p, c string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, p)), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, p), []byte(c), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("MEMORY.md", "same")
+	write("USER.md", "changed")
+	write("memory/2026-12-21.md", "new day")
+	write(BotSkillPath("triage"), "new skill")
+	write("pages/week.md", "page")
+	write("state/last.json", `{"n":1}`)
+	write("notes/other.md", "not an allowed path")
+	write(".hidden.md", "hidden")
+	write(BotSkillPath(".secret"), "hidden dir")
+	write("pages/big.md", strings.Repeat("x", 256<<10+1))
+	write("pages/binary.md", "a\x00b")
+	write("pages/bad.md", "\xff\xfe")
+	if err := os.Symlink("/etc/hostname", filepath.Join(dir, "pages", "link.md")); err != nil {
+		t.Fatal(err)
+	}
+	base := map[string]string{"MEMORY.md": sha256Hex("same"), "USER.md": sha256Hex("before"), "pages/gone.md": sha256Hex("x"),
+		"notes/other.md": sha256Hex("whatever")}
+	args, _ := json.Marshal(BotWorkspaceCollectArgs{BotID: testBotID, TurnID: testTurnID, Base: base})
+	res, err := w.Execute(context.Background(), Command{ID: "c1", Kind: BotWorkspaceCollectKind, Args: args})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.BotFiles == nil {
+		t.Fatal("no bot files in the result")
+	}
+	got := map[string]BotFileChange{}
+	for _, c := range res.BotFiles.Changed {
+		got[c.Path] = c
+	}
+	want := map[string]string{"USER.md": "user", "memory/2026-12-21.md": "memory", BotSkillPath("triage"): "skill", "pages/week.md": "page", "state/last.json": "state"}
+	if len(got) != len(want) {
+		t.Fatalf("changed = %+v, want %v", res.BotFiles.Changed, want)
+	}
+	for p, kind := range want {
+		c, ok := got[p]
+		if !ok || c.Kind != kind || c.SHA256 != sha256Hex(c.Content) {
+			t.Errorf("%s = %+v, want kind %s", p, c, kind)
+		}
+	}
+	if strings.Join(res.BotFiles.Deleted, ",") != "pages/gone.md" {
+		t.Errorf("deleted = %v, want pages/gone.md only", res.BotFiles.Deleted)
+	}
+	if len(res.BotFiles.Skipped) != 4 {
+		t.Errorf("skipped = %v, want the big, binary, non-UTF-8 and symlinked pages", res.BotFiles.Skipped)
+	}
+	// A bot that never ran has nothing to collect.
+	args, _ = json.Marshal(BotWorkspaceCollectArgs{BotID: "22222222-2222-4333-8444-555555555555", TurnID: testTurnID})
+	res, err = w.Execute(context.Background(), Command{ID: "c2", Kind: BotWorkspaceCollectKind, Args: args})
+	if err != nil || res.BotFiles == nil || len(res.BotFiles.Changed) != 0 {
+		t.Fatalf("empty collect = %+v (%v)", res, err)
+	}
+}
+
+func TestBotGateRunDecidesWithoutAnAgent(t *testing.T) {
+	t.Parallel()
+	w := &Watcher{BotsDir: t.TempDir()}
+	gate := func(command string) (CommandResult, error) {
+		t.Helper()
+		args, _ := json.Marshal(BotGateRunArgs{BotID: testBotID, Command: command})
+		return w.Execute(context.Background(), Command{ID: "g", Kind: BotGateRunKind, Args: args})
+	}
+	res, err := gate(`echo checking; printf '%s\n' '{"wakeAgent": false, "summary": "nothing new"}'`)
+	if err != nil || res.Gate == nil || res.Gate.WakeAgent || res.Gate.Summary != "nothing new" {
+		t.Fatalf("quiet gate = %+v (%v)", res.Gate, err)
+	}
+	res, err = gate(`pwd > where; echo '{"wakeAgent":true,"summary":"2 new PRs","data":{"prs":[1,2]}}'; echo`)
+	if err != nil || !res.Gate.WakeAgent || res.Gate.Summary != "2 new PRs" || string(res.Gate.Data) != `{"prs":[1,2]}` {
+		t.Fatalf("waking gate = %+v (%v)", res.Gate, err)
+	}
+	where, err := os.ReadFile(filepath.Join(w.BotsDir, testBotID, "where"))
+	if err != nil || strings.TrimSpace(string(where)) != filepath.Join(w.BotsDir, testBotID) {
+		t.Fatalf("gate ran in %q (%v)", where, err)
+	}
+	res, err = gate(`true`)
+	if err != nil || !res.Gate.WakeAgent {
+		t.Fatalf("a plain passing gate wakes: %+v (%v)", res.Gate, err)
+	}
+	res, err = gate(`echo no >&2; exit 3`)
+	if err != nil || res.Gate.WakeAgent || res.Gate.ExitCode != 3 {
+		t.Fatalf("a failing gate skips quietly: %+v (%v)", res.Gate, err)
+	}
+	if _, err := gate(`echo '{"wakeAgent": "yes"'`); err == nil {
+		t.Fatal("a malformed JSON verdict passed")
+	}
+	if _, err := gate(`head -c 2000000 /dev/zero | tr '\0' x`); err == nil || !strings.Contains(err.Error(), "1 MiB") {
+		t.Fatalf("oversized output: %v", err)
+	}
+}
+
+func TestBotGateRunTimesOut(t *testing.T) {
+	t.Parallel()
+	w := &Watcher{BotsDir: t.TempDir(), botGateTimeout: 200 * time.Millisecond}
+	args, _ := json.Marshal(BotGateRunArgs{BotID: testBotID, Command: "sleep 5; echo late"})
+	start := time.Now()
+	_, err := w.Execute(context.Background(), Command{ID: "g", Kind: BotGateRunKind, Args: args})
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("err = %v, want a timeout", err)
+	}
+	if d := time.Since(start); d > 3*time.Second {
+		t.Fatalf("gate took %v to time out", d)
+	}
+}

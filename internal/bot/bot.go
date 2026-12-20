@@ -124,6 +124,9 @@ type Store struct {
 	DB   *pgxpool.Pool
 	Now  func() time.Time
 	Push Pusher // nil: notices are recorded but not pushed
+	// Gate, when set (NewEngine), queues a routine's gate command before a scheduled slot wakes an
+	// agent; nil fires gated routines straight away.
+	Gate GateFunc
 }
 
 func (s *Store) now() time.Time {

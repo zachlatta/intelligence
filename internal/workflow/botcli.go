@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -38,7 +40,8 @@ Change, as an agent with an agent approval token (INTELLIGENCE_AGENT_TOKEN, --to
       waits for the owner's approval)
   intelligence bot routine run <bot> <routine id>                                      (needs launch or input)
 
-Inside a turn, with this host's key, for the turn this host runs and its own bot only:
+Inside a turn, with this host's key, for the turn this host runs and its own bot only (--turn defaults to
+the turn the bot's agent runs now: $INTELLIGENCE_BOT_DIR/.turn, else $INTELLIGENCE_BOT_TURN_ID):
   intelligence bot reply --turn <id> --text <text>|@<file>|-
   intelligence bot quiet --turn <id> [--summary <text>]
   intelligence bot notify --turn <id> --title <title> [--body <text>] [--urgency low|normal|urgent]
@@ -63,6 +66,20 @@ func botFlags(fs *flag.FlagSet, args []string) ([]string, error) {
 		pos = append(pos, fs.Arg(0))
 		rest = fs.Args()[1:]
 	}
+}
+
+// currentBotTurn is the turn a bot's agent runs now, for a command without --turn: the bot
+// directory's .turn (the host rewrites it each turn, so a warm agent's is current), else
+// INTELLIGENCE_BOT_TURN_ID (the env of the turn that started the agent).
+func currentBotTurn(getenv func(string) string) string {
+	if dir := strings.TrimSpace(getenv("INTELLIGENCE_BOT_DIR")); dir != "" {
+		if b, err := os.ReadFile(filepath.Join(dir, ".turn")); err == nil {
+			if id := strings.TrimSpace(string(b)); id != "" {
+				return id
+			}
+		}
+	}
+	return strings.TrimSpace(getenv("INTELLIGENCE_BOT_TURN_ID"))
 }
 
 // BotCLI is `intelligence bot ...`. It returns the exit code.
@@ -136,6 +153,9 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	}
 	turnPath := func(action string) (string, error) {
 		id := strings.TrimSpace(*turn)
+		if id == "" {
+			id = currentBotTurn(getenv)
+		}
 		if !botRefRe.MatchString(id) || !strings.Contains(id, "-") || len(id) != 36 {
 			return "", errors.New("--turn is the turn's id")
 		}

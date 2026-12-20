@@ -238,6 +238,7 @@ func (a *app) postBotMessage(account int64, actor bot.Actor) http.HandlerFunc {
 			botAnswer(w, err)
 			return
 		}
+		a.botEngine.Kick() // start its turn now, not at the next tick
 		botJSON(w, http.StatusCreated, m)
 	}
 }
@@ -356,6 +357,7 @@ func (a *app) runBotRoutine(account int64, actor bot.Actor) http.HandlerFunc {
 			botAnswer(w, err)
 			return
 		}
+		a.botEngine.Kick()
 		botJSON(w, http.StatusCreated, map[string]string{"turnId": turn})
 	}
 }

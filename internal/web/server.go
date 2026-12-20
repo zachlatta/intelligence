@@ -146,6 +146,9 @@ type Config struct {
 	// read-only password. EmbedTokenTTL sets how long presigned embed links stay valid (default 24h).
 	EmbedSigningKey []byte
 	EmbedTokenTTL   time.Duration
+	// BotInterval is how often the bot engine runs a pass on its own (bot.Tick when 0); it also
+	// runs one as soon as a message is posted or one of its host commands finishes.
+	BotInterval time.Duration
 }
 
 type app struct {
@@ -169,6 +172,7 @@ type app struct {
 	queueKicks       chan struct{}  // pending background queue pass (kickQueue); nil: passes run inline
 	embedSignKey     []byte         // 32-byte HMAC-SHA256 key for presigned /embed/* tokens
 	bots             *bot.Store     // bots: their definitions, files, threads, turns and routines
+	botEngine        *bot.Engine    // runs bots' turns and routines (internal/bot/engine.go)
 }
 
 //go:embed index.html
@@ -269,6 +273,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	if a.push != nil {
 		a.bots.Push = a.push
 	}
+	a.botEngine = bot.NewEngine(a.bots)
 	a.wf.Notify = cfg.HostAlerts
 	a.wf.NotifyAccount = cfg.PDWAccount
 	a.wf.SecretBox = cfg.SecretBox
@@ -334,6 +339,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 		}
 		go sched.Run(cfg.Context, cfg.SchedulerInterval)
 		go a.schedules.Run(cfg.Context, cfg.WorkflowScheduleInterval) // workflow schedules: fires their due slots
+		go a.botEngine.Run(cfg.Context, cfg.BotInterval)              // bots: routines, turns and their reconciliation
 		go a.wf.RunStartRetries(cfg.Context)
 		go a.wf.RunStallWatchdog(cfg.Context)
 		go a.wf.RunInterruptionRecovery(cfg.Context)

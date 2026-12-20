@@ -217,7 +217,10 @@ func receive(ctx context.Context, a *app, host, streamID string, f hostclient.Fr
 		if errors.Is(err, fleet.ErrUnknownCommand) {
 			err = nil // nothing to record, and nothing the host can do about it
 		} else if err == nil {
-			err = a.wf.CommandUpdated(ctx, f.Update.ID) // a workflow run waiting on it moves on
+			err = a.wf.CommandUpdated(ctx, f.Update.ID)                            // a workflow run waiting on it moves on
+			if berr := a.botEngine.CommandUpdated(ctx, f.Update.ID); berr != nil { // a bot's turn or gate moves on
+				log.Printf("bot command %s: %v", f.Update.ID, berr)
+			}
 			if err == nil {
 				startQueuedFor(ctx, a) // a run that failed to start may make room
 			}

@@ -232,6 +232,9 @@ type CommandResult struct {
 	ProjectID            string              `json:"projectId,omitempty"`      // devbox_ensure_repo: registered Paseo project id
 	Readiness            *ReadinessReport    `json:"readiness,omitempty"`      // devbox_check_readiness: structured gate report
 	RunContainer         *RunContainerResult `json:"runContainer,omitempty"`   // run_container_*: what it did
+	Reused               bool                `json:"reused,omitempty"`         // bot_turn_start: it continued the bot's warm agent
+	BotFiles             *BotFilesResult     `json:"botFiles,omitempty"`       // bot_workspace_collect: what changed (bots.go)
+	Gate                 *BotGateResult      `json:"gate,omitempty"`           // bot_gate_run: the gate's verdict (bots.go)
 }
 
 // ParseCommand decodes args for kind strictly (no unknown fields) and checks what it needs. The
@@ -437,6 +440,8 @@ func ParseCommand(kind string, args json.RawMessage) (any, error) {
 	case RunContainerCreateKind, RunContainerExecKind, RunContainerCheckpointKind, RunContainerRemoveKind, RunContainerGateKind, RunContainerLandKind,
 		RunContainerVerifyKind:
 		return parseRunContainer(kind, decode) // run_containers.go
+	case BotTurnStartKind, BotWorkspaceCollectKind, BotGateRunKind:
+		return parseBot(kind, decode) // bots.go
 	}
 	return nil, fmt.Errorf("unknown command kind %q", kind)
 }
@@ -496,6 +501,9 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 			return CommandResult{}, errors.New("devbox_push_branch: empty worktree directory")
 		}
 		return CommandResult{WorkspaceID: a.WorkspaceID}, pushWorktreeBranch(ctx, dir, a.Branch)
+	}
+	if isBotKind(cmd.Kind) {
+		return w.executeBot(ctx, cmd, parsed) // bots.go
 	}
 	if isRunContainerKind(cmd.Kind) {
 		return executeRunContainer(ctx, w.RunContainers, parsed)

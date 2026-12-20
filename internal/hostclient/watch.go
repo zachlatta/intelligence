@@ -53,6 +53,10 @@ type Watcher struct {
 	Visibility func(ctx context.Context, origin string) string
 	// HostHooks, when set, are the commit hooks a public repository's workflow worktrees get.
 	HostHooks *HostHooks
+	// BotsDir is where each bot's own directory is (bots.go); "" is
+	// ~/.local/share/intelligence/bots.
+	BotsDir        string
+	botGateTimeout time.Duration // a gate command's limit; default 30s (tests shorten it)
 
 	visOnce    sync.Once
 	visibility *visibilityCache

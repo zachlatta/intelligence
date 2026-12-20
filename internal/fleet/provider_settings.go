@@ -42,6 +42,8 @@ func checkCommandProvider(ctx context.Context, tx pgx.Tx, host, kind string, par
 		}
 	case hostclient.CreateAgentArgs:
 		provider = a.Provider
+	case hostclient.BotTurnStartArgs:
+		provider = a.Provider
 	case hostclient.CreateWorkspaceArgs:
 		if a.Agent != nil {
 			provider = a.Agent.Provider

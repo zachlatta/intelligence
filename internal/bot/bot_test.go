@@ -522,7 +522,7 @@ func TestRoutinesFireOncePerSlotAndPauseAfterFailures(t *testing.T) {
 	}
 	var status, reason string
 	if err := f.d.Owner.QueryRow(f.ctx, `SELECT status, status_reason FROM bot_routines WHERE id = $1`, r.ID).Scan(&status, &reason); err != nil ||
-		status != RoutinePaused || !strings.Contains(reason, "2 failed turns") {
+		status != RoutineAutoPaused || !strings.Contains(reason, "2 failed turns") {
 		t.Fatalf("after two failures: %s %q (%v)", status, reason, err)
 	}
 
