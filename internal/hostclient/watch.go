@@ -272,8 +272,8 @@ func (w *Watcher) session(ctx context.Context) error {
 	cancel()
 	w.signal()
 	// The subscription follows the agents on its own goroutine: its round trip waits on the daemon,
-	// and the updates the daemon pushes meanwhile must still be read, or they pile up until the
-	// connection is dropped as a reader that fell behind.
+	// and the updates the daemon pushes meanwhile must still be read, or the connection is dropped
+	// as a reader that stopped taking them (paseo's updateStall).
 	subCtx, stopSub := context.WithCancel(ctx)
 	resubscribe := make(chan struct{}, 1)
 	subDone := make(chan struct{})

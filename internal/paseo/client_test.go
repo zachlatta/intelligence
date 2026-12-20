@@ -215,6 +215,144 @@ func TestPushedUpdatesArriveAsEvents(t *testing.T) {
 	}
 }
 
+func describe(e Event) string {
+	switch {
+	case e.Agent != nil:
+		return "agent+" + e.Agent.ID + ":" + e.Agent.Title
+	case e.AgentRemoved != "":
+		return "agent-" + e.AgentRemoved
+	case e.Workspace != nil:
+		return "ws+" + e.Workspace.ID
+	case e.WorkspaceRemoved != "":
+		return "ws-" + e.WorkspaceRemoved
+	}
+	return "?"
+}
+
+func nextEvent(t *testing.T, c *Client) Event {
+	t.Helper()
+	select {
+	case e := <-c.Events():
+		return e
+	case <-c.Done():
+		t.Fatalf("connection ended while updates were waiting: %v", c.Err())
+	case <-time.After(3 * time.Second):
+		t.Fatal("no update arrived")
+	}
+	return Event{}
+}
+
+// TestUpdatesWaitForAReaderThatHasNotRunYet: a burst the daemon pushed faster than the reader of
+// Events was scheduled is no sign of a stuck reader. The connection stays, replies to requests
+// still arrive while the updates wait, and the reader then gets every agent's latest state.
+func TestUpdatesWaitForAReaderThatHasNotRunYet(t *testing.T) {
+	t.Parallel()
+	f := paseotest.New(t, token)
+	c := dial(t, f)
+	if _, err := c.Agents(ctx5(t)); err != nil {
+		t.Fatal(err)
+	}
+	const burst = 900
+	for i := range burst {
+		a := paseotest.Agent("a2", "w1", "running")
+		a["title"] = fmt.Sprintf("burst %d", i)
+		f.Push("agent_update", map[string]any{"kind": "upsert", "agent": a})
+	}
+	f.Push("agent_update", map[string]any{"kind": "remove", "agentId": "a3"})
+	// the reply comes after every update on the connection, so the client has read them all
+	if _, err := c.DaemonStatus(ctx5(t)); err != nil {
+		t.Fatalf("a request while updates wait: %v", err)
+	}
+	if err := c.Err(); err != nil {
+		t.Fatalf("connection ended: %v", err)
+	}
+	last := -1
+	for {
+		e := nextEvent(t, c)
+		if e.AgentRemoved == "a3" {
+			break
+		}
+		var i int
+		if e.Agent == nil || e.Agent.ID != "a2" {
+			t.Fatalf("unexpected update %s", describe(e))
+		}
+		if _, err := fmt.Sscanf(e.Agent.Title, "burst %d", &i); err != nil || i <= last {
+			t.Fatalf("update %q after burst %d", e.Agent.Title, last)
+		}
+		last = i
+	}
+	if last != burst-1 {
+		t.Errorf("the last update before the removal was burst %d, want %d", last, burst-1)
+	}
+}
+
+// TestWaitingUpdatesKeepEachOnesLatestInOrder: while updates wait for the reader, a newer one for
+// the same agent or workspace replaces the waiting one and goes to the back, so the reader sees
+// each one's latest state (a removal included) in the order the daemon sent them.
+func TestWaitingUpdatesKeepEachOnesLatestInOrder(t *testing.T) {
+	t.Parallel()
+	f := paseotest.New(t, token)
+	c := dial(t, f)
+	if _, err := c.Agents(ctx5(t)); err != nil {
+		t.Fatal(err)
+	}
+	// the first update waiting may already be on its way to the reader: make it one nothing replaces
+	f.Push("workspace_update", map[string]any{"kind": "upsert", "workspace": paseotest.Workspace("w0", "directory", "done")})
+	if _, err := c.DaemonStatus(ctx5(t)); err != nil {
+		t.Fatal(err)
+	}
+	f.Push("agent_update", map[string]any{"kind": "upsert", "agent": paseotest.Agent("a2", "w1", "running")})
+	f.Push("workspace_update", map[string]any{"kind": "upsert", "workspace": paseotest.Workspace("w1", "worktree", "running")})
+	f.Push("agent_update", map[string]any{"kind": "remove", "agentId": "a2"})
+	f.Push("agent_update", map[string]any{"kind": "upsert", "agent": paseotest.Agent("a3", "w1", "idle")})
+	f.Push("workspace_update", map[string]any{"kind": "remove", "id": "w1"})
+	if _, err := c.DaemonStatus(ctx5(t)); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for len(got) == 0 || got[len(got)-1] != "ws-w1" {
+		got = append(got, describe(nextEvent(t, c)))
+	}
+	if s := strings.Join(got, " "); s != "ws+w0 agent-a2 agent+a3:Agent a3 ws-w1" {
+		t.Errorf("updates = %s", s)
+	}
+}
+
+// TestAReaderThatStopsTakingUpdatesLosesTheConnection: a reader that leaves an update untaken for
+// the stall limit, or lets more agents and workspaces wait than the limit, is stuck: the
+// connection ends and says why, so the caller reconnects and reads everything again.
+// Not parallel: it changes the limits for the clients it dials.
+func TestAReaderThatStopsTakingUpdatesLosesTheConnection(t *testing.T) {
+	restore := SetUpdateLimitsForTest(200*time.Millisecond, 8)
+	defer restore()
+	f := paseotest.New(t, token)
+
+	stalled := dial(t, f)
+	f.Push("agent_update", map[string]any{"kind": "upsert", "agent": paseotest.Agent("a2", "w1", "running")})
+	select {
+	case <-stalled.Done():
+		if err := stalled.Err(); err == nil || !strings.Contains(err.Error(), "took no update") {
+			t.Errorf("Err() = %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("a reader that took no update kept the connection")
+	}
+
+	f.DropAll()
+	full := dial(t, f)
+	for i := range 10 {
+		f.Push("agent_update", map[string]any{"kind": "upsert", "agent": paseotest.Agent(fmt.Sprintf("a%d", i), "w1", "running")})
+	}
+	select {
+	case <-full.Done():
+		if err := full.Err(); err == nil || !strings.Contains(err.Error(), "waiting") {
+			t.Errorf("Err() = %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("more agents waiting than the limit kept the connection")
+	}
+}
+
 func TestADroppedConnectionEndsTheClient(t *testing.T) {
 	t.Parallel()
 	f := paseotest.New(t, token)

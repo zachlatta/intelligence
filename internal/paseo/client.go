@@ -206,8 +206,12 @@ type Client struct {
 	streamEvents  chan TimelineStreamEvent
 	streamDropped chan struct{}
 	info          ServerInfo
-	events        chan Event
-	nextID        atomic.Uint64
+	// updates holds the pushed updates the reader of Events has not taken yet, and deliver hands
+	// them on: the connection's reader never waits for Events, so replies keep arriving.
+	updates *updateQueue
+	events  chan Event
+	stall   time.Duration // how long deliver waits for Events to take an update
+	nextID  atomic.Uint64
 	// writing is held by the one request writing to the connection. A request waits for it under
 	// its own context, then writes under writeTimeout alone: the websocket library closes the whole
 	// connection when a write's context ends during the write, so a caller's context must never
@@ -254,7 +258,7 @@ func Dial(ctx context.Context, t Target) (*Client, error) {
 		conn.CloseNow()
 		return nil, fmt.Errorf("hello: %w", err)
 	}
-	c := &Client{conn: conn, writing: make(chan struct{}, 1), events: make(chan Event, 256), streamEvents: make(chan TimelineStreamEvent, 1024), streamDropped: make(chan struct{}, 1), pending: map[string]chan reply{}, done: make(chan struct{})}
+	c := &Client{conn: conn, writing: make(chan struct{}, 1), updates: newUpdateQueue(maxWaitingUpdates), events: make(chan Event), stall: updateStall, streamEvents: make(chan TimelineStreamEvent, 1024), streamDropped: make(chan struct{}, 1), pending: map[string]chan reply{}, done: make(chan struct{})}
 	for {
 		_, b, err := conn.Read(ctx)
 		if err != nil {
@@ -288,13 +292,19 @@ func Dial(ctx context.Context, t Target) (*Client, error) {
 		}
 	}
 	go c.read()
+	go c.deliver()
 	return c, nil
 }
 
 func (c *Client) Info() ServerInfo { return c.info }
 
-// Events delivers pushed updates for the agents and workspaces this client fetched. It is buffered;
-// a reader that falls far behind loses the connection rather than blocking the daemon.
+// Events delivers pushed updates for the agents and workspaces this client fetched, in the order the
+// daemon sent them. Updates wait for the reader without holding up the connection; while they
+// wait, a newer one for the same agent or workspace replaces the waiting one and goes to the back
+// (each carries the whole record, a removal included), so what waits is bounded by the agents and
+// workspaces, not by how fast the daemon pushes. A reader that leaves an update untaken for
+// updateStall, or lets more than maxWaitingUpdates agents and workspaces wait, is stuck: the
+// connection ends and Err says why.
 func (c *Client) Events() <-chan Event { return c.events }
 
 // TimelineStreamEvents delivers decoded agent_stream payloads for the agents SubscribeTimelines
@@ -529,10 +539,8 @@ func (c *Client) read() {
 		switch m.Message.Type {
 		case "agent_update", "workspace_update":
 			if e, ok := decodeEvent(m.Message.Type, head.Kind, m.Message.Payload); ok {
-				select {
-				case c.events <- e:
-				default:
-					c.fail(errors.New("update reader fell behind"))
+				if n := c.updates.push(e); n > c.updates.max {
+					c.fail(fmt.Errorf("update reader fell behind: %d agents and workspaces waiting", n))
 					c.conn.CloseNow()
 					return
 				}
@@ -577,6 +585,36 @@ func (c *Client) read() {
 			if head.RequestID != "" {
 				c.answer(head.RequestID, reply{payload: m.Message.Payload})
 			}
+		}
+	}
+}
+
+// deliver hands waiting updates to Events, oldest first, until the connection ends. One the reader
+// leaves untaken for c.stall ends the connection.
+func (c *Client) deliver() {
+	stall := time.NewTimer(c.stall)
+	stall.Stop()
+	for {
+		e, ok := c.updates.pop()
+		if !ok {
+			select {
+			case <-c.updates.more:
+				continue
+			case <-c.done:
+				return
+			}
+		}
+		stall.Reset(c.stall)
+		select {
+		case c.events <- e:
+			stall.Stop()
+		case <-stall.C:
+			c.fail(fmt.Errorf("update reader took no update in %s", c.stall))
+			c.conn.CloseNow()
+			return
+		case <-c.done:
+			stall.Stop()
+			return
 		}
 	}
 }
