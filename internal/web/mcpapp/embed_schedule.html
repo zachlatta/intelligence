@@ -1,0 +1,59 @@
+{{template "embedhead" .}}
+<body>
+<div id="embed" class="panel"
+  data-kind="schedule"
+  data-state="{{.State}}"
+  data-schedule-id="{{.ScheduleID}}"
+  data-token="{{.Token}}"
+  data-version="{{.Version}}"
+  data-status="{{.Status}}"
+  data-decided="{{.Decided}}">
+{{if eq .State "expired"}}
+  <p class="muted">This inline approval link has expired. Use Open in Intelligence to review this schedule.</p>
+  <p id="err" class="error" role="alert">{{.Error}}</p>
+{{else if eq .State "invalid"}}
+  <p class="muted">This inline approval link is invalid. Use Open in Intelligence to review this schedule.</p>
+  <p id="err" class="error" role="alert">{{.Error}}</p>
+{{else if eq .State "not-found"}}
+  <p class="muted">Schedule not found in {{.Username}}’s account. It may have been deleted.</p>
+  <p id="err" class="error" role="alert">{{.Error}}</p>
+{{else if .NeedsApproval}}
+  <div class="row">
+    <p class="muted">Approving as <strong>{{.Username}}</strong> · {{if .Staged}}Approving lets its agent start it: it stays paused until its host resumes it.{{else}}Approving lets it start a run at each slot.{{end}}</p>
+  </div>
+  <section class="substance" aria-label="Schedule details">
+    <div class="substance-head">
+      <span class="substance-op">Workflow schedule</span>
+      <span class="substance-meta">{{.Place}}</span>
+    </div>
+    <p class="substance-wf">{{.Name}}</p>
+    <dl class="facts">
+      <dt>Workflow</dt><dd>{{.WorkflowName}}</dd>
+      <dt>When</dt><dd>{{.Cadence}}{{if .Timezone}} ({{.Timezone}}){{end}}</dd>
+      {{if .Limits}}<dt>Limit</dt><dd>{{.Limits}}</dd>{{end}}
+      <dt>Overlap</dt><dd>{{.Overlap}}</dd>
+      {{if .Orchestrator}}<dt>Model</dt><dd>{{.Orchestrator}}</dd>{{end}}
+      <dt>From</dt><dd><span class="mono">{{.CreatedBy}}</span>{{if ne .UpdatedBy .CreatedBy}} · changed by <span class="mono">{{.UpdatedBy}}</span>{{end}}{{if .Source}} · <span class="mono">{{.Source}}</span>{{end}}</dd>
+    </dl>
+    <pre class="substance-pre" aria-label="Input each run gets">{{.Input}}{{if .InputTruncated}}
+… (cut here: Open in Intelligence to read all of it){{end}}</pre>
+  </section>
+  <div class="actions">
+    <form id="approve-form" class="action-form" method="POST" action="/embed/form/workflow-schedules/{{.ScheduleID}}/approve">
+      <input type="hidden" name="token" value="{{.Token}}">
+      <input type="hidden" name="theme" value="{{.Theme}}">
+      <input type="hidden" name="version" value="{{.Version}}">
+      <button type="submit" class="primary" data-action="approve">Approve</button>
+    </form>
+  </div>
+  <p id="err" class="error" role="alert">{{.Error}}</p>
+{{else}}
+  <div class="row">
+    <p class="{{if .Approved}}status-ok{{else}}muted{{end}}">{{.StatusText}} — {{.Name}}</p>
+  </div>
+  <p id="err" class="error" role="alert">{{.Error}}</p>
+{{end}}
+</div>
+<script src="/embed/embed.js"></script>
+</body>
+</html>

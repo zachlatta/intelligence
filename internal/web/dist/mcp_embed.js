@@ -35,8 +35,11 @@
     const opaqueOrigin = window.origin === "null";
     let submitting = false;
     const proposalID = rootEl.dataset.proposalId ?? "";
+    const scheduleID = rootEl.dataset.kind === "schedule" ? rootEl.dataset.scheduleId ?? "" : "";
     const token = rootEl.dataset.token ?? "";
     const decided = rootEl.dataset.decided ?? "";
+    const apiBase = scheduleID ? `/embed/api/workflow-schedules/${encodeURIComponent(scheduleID)}` : `/embed/api/workflow-proposals/${encodeURIComponent(proposalID)}`;
+    const decidedMessage = (decision) => scheduleID ? { type: "intelligence:embed-decided", scheduleId: scheduleID, decision } : { type: "intelligence:embed-decided", proposalId: proposalID, decision };
     const pageState = rootEl.dataset.state ?? "";
     if (pageState === "expired" || pageState === "invalid") {
       postToParent({ type: "intelligence:embed-unavailable", reason: "link-" + pageState });
@@ -73,7 +76,9 @@
     async function decide(action) {
       setError("");
       const payload = {};
-      if (action === "approve") {
+      if (scheduleID) {
+        payload.version = rootEl?.dataset.version ?? "";
+      } else if (action === "approve") {
         const secrets = [];
         document.querySelectorAll("[data-secret-name]").forEach((input) => {
           const name = input.dataset.secretName ?? "";
@@ -90,7 +95,7 @@
       }
       setButtonsDisabled(true);
       try {
-        const resp = await fetch(`/embed/api/workflow-proposals/${encodeURIComponent(proposalID)}/${action}`, {
+        const resp = await fetch(`${apiBase}/${action}`, {
           method: "POST",
           credentials: "omit",
           headers: {
@@ -99,12 +104,18 @@
           },
           body: JSON.stringify(payload)
         });
+        if (scheduleID && resp.status === 412) {
+          const u = new URL(window.location.href);
+          u.searchParams.set("err", "schedule_changed");
+          window.location.replace(u.toString());
+          return;
+        }
         if (!resp.ok) {
           setError(await readErrorText(resp));
           setButtonsDisabled(false);
           return;
         }
-        postToParent({ type: "intelligence:embed-decided", proposalId: proposalID, decision: action });
+        postToParent(decidedMessage(action));
         window.location.replace(window.location.href);
       } catch (e) {
         setError(e instanceof Error ? e.message : String(e));
@@ -132,7 +143,7 @@
       });
     }
     if (decided === "approve" || decided === "reject") {
-      postToParent({ type: "intelligence:embed-decided", proposalId: proposalID, decision: decided });
+      postToParent(decidedMessage(decided));
     }
     postToParent({ type: "intelligence:embed-ready" });
     reportHeight();

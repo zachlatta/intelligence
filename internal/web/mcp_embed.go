@@ -48,8 +48,13 @@ var embedProposalHTML string
 //go:embed dist/mcp_embed.js
 var mcpEmbedJS []byte
 
+//go:embed mcpapp/embed_schedule.html
+var embedScheduleHTML string
+
 var (
+	// Both panels share embed_proposal.html's head and styles ({{template "embedhead"}}).
 	embedProposalTmpl = template.Must(template.New("embed_proposal.html").Parse(embedProposalHTML))
+	embedScheduleTmpl = template.Must(template.Must(embedProposalTmpl.Clone()).New("embed_schedule.html").Parse(embedScheduleHTML))
 	mcpEmbedScript    = asset("mcp_embed.js", "text/javascript; charset=utf-8", mcpEmbedJS)
 )
 
@@ -71,9 +76,21 @@ func deriveEmbedSignKey(cfg Config) []byte {
 	return mac.Sum(nil)
 }
 
-func embedTokenMAC(key []byte, accountID int64, proposalID string, iatMs, expSec int64) []byte {
+// What a presigned embed token is for. The scope is part of what is signed, so a proposal's token
+// never opens a schedule's panel, nor a schedule's a proposal's.
+const (
+	embedScopeProposal = "proposal"
+	embedScopeSchedule = "schedule"
+)
+
+func embedTokenMAC(key []byte, scope string, accountID int64, id string, iatMs, expSec int64) []byte {
 	mac := hmac.New(sha256.New, key)
-	_, _ = fmt.Fprintf(mac, "intelligence-embed:v1:%d:%s:%d:%d", accountID, proposalID, iatMs, expSec)
+	if scope == embedScopeProposal {
+		// Unchanged since proposal tokens were the only kind, so links already handed out still work.
+		_, _ = fmt.Fprintf(mac, "intelligence-embed:v1:%d:%s:%d:%d", accountID, id, iatMs, expSec)
+	} else {
+		_, _ = fmt.Fprintf(mac, "intelligence-embed:%s:v1:%d:%s:%d:%d", scope, accountID, id, iatMs, expSec)
+	}
 	return mac.Sum(nil)
 }
 
@@ -84,11 +101,11 @@ func (a *app) embedTokenTTL() time.Duration {
 	return defaultEmbedTokenTTL
 }
 
-func (a *app) signEmbedToken(accountID int64, proposalID string) string {
+func (a *app) signEmbedToken(scope string, accountID int64, id string) string {
 	now := a.cfg.Now()
 	iatMs := now.UnixMilli()
 	expSec := now.Add(a.embedTokenTTL()).Unix()
-	sig := embedTokenMAC(a.embedSignKey, accountID, proposalID, iatMs, expSec)
+	sig := embedTokenMAC(a.embedSignKey, scope, accountID, id, iatMs, expSec)
 	return fmt.Sprintf("v1.%d.%d.%d.%s", accountID, iatMs, expSec, base64.RawURLEncoding.EncodeToString(sig))
 }
 
@@ -97,12 +114,12 @@ func (a *app) embedProposalURL(accountID int64, proposalID string) string {
 	if origin == "" || accountID <= 0 || !proposalIDRe.MatchString(proposalID) {
 		return ""
 	}
-	tok := a.signEmbedToken(accountID, proposalID)
+	tok := a.signEmbedToken(embedScopeProposal, accountID, proposalID)
 	return origin + "/embed/workflow-proposals/" + proposalID + "?token=" + url.QueryEscape(tok)
 }
 
-func (a *app) verifyEmbedToken(ctx context.Context, proposalID, token string) (viewer, error) {
-	if !proposalIDRe.MatchString(proposalID) || token == "" || len(a.embedSignKey) == 0 {
+func (a *app) verifyEmbedToken(ctx context.Context, scope, id, token string) (viewer, error) {
+	if !proposalIDRe.MatchString(id) || token == "" || len(a.embedSignKey) == 0 {
 		return viewer{}, errEmbedTokenInvalid
 	}
 	parts := strings.Split(token, ".")
@@ -125,7 +142,7 @@ func (a *app) verifyEmbedToken(ctx context.Context, proposalID, token string) (v
 	if err != nil || len(gotSig) != sha256.Size {
 		return viewer{}, errEmbedTokenInvalid
 	}
-	wantSig := embedTokenMAC(a.embedSignKey, accountID, proposalID, iatMs, expSec)
+	wantSig := embedTokenMAC(a.embedSignKey, scope, accountID, id, iatMs, expSec)
 	if !hmac.Equal(gotSig, wantSig) {
 		return viewer{}, errEmbedTokenInvalid
 	}
@@ -149,8 +166,8 @@ func (a *app) verifyEmbedToken(ctx context.Context, proposalID, token string) (v
 	return viewer{acct: acct, pool: p, reg: fleet.New(p)}, nil
 }
 
-func (a *app) embedViewerFor(r *http.Request, proposalID, token string) (viewer, error) {
-	v, err := a.verifyEmbedToken(r.Context(), proposalID, token)
+func (a *app) embedViewerFor(r *http.Request, scope, id, token string) (viewer, error) {
+	v, err := a.verifyEmbedToken(r.Context(), scope, id, token)
 	if err != nil {
 		return viewer{}, err
 	}
@@ -191,6 +208,10 @@ func (a *app) mcpEmbedRoutes(mux *http.ServeMux) {
 		mux.HandleFunc("POST /embed/api/workflow-proposals/{id}/"+action, a.embedDecideProposal(action))
 		mux.HandleFunc("POST /embed/form/workflow-proposals/{id}/"+action, a.embedFormDecideProposal(action))
 	}
+	// A schedule's panel only approves: nothing else (pause, edit, delete) is signed for.
+	mux.HandleFunc("GET /embed/workflow-schedules/{id}", a.embedSchedulePage)
+	mux.HandleFunc("POST /embed/api/workflow-schedules/{id}/approve", a.embedApproveSchedule)
+	mux.HandleFunc("POST /embed/form/workflow-schedules/{id}/approve", a.embedFormApproveSchedule)
 }
 
 func embedFormOriginAllowed(r *http.Request) bool {
@@ -219,7 +240,9 @@ func normalizeEmbedTheme(raw string) string {
 	return ""
 }
 
-func embedRedirectURL(proposalID, token, theme string, extra url.Values) string {
+// embedRedirectURL is the panel at path ("/embed/workflow-proposals/{id}" or
+// "/embed/workflow-schedules/{id}") with its token, theme and extra query.
+func embedRedirectURL(path, token, theme string, extra url.Values) string {
 	q := url.Values{}
 	for k, vals := range extra {
 		for _, v := range vals {
@@ -232,7 +255,6 @@ func embedRedirectURL(proposalID, token, theme string, extra url.Values) string 
 	if t := normalizeEmbedTheme(theme); t != "" {
 		q.Set("theme", t)
 	}
-	path := "/embed/workflow-proposals/" + proposalID
 	if enc := q.Encode(); enc != "" {
 		return path + "?" + enc
 	}
@@ -243,6 +265,10 @@ func embedErrorMessage(code string) string {
 	switch code {
 	case "decide_failed":
 		return "Could not record decision. The proposal may have changed or expired."
+	case "schedule_changed":
+		return "This schedule changed since you read it. Review it again above, then approve."
+	case "approve_failed":
+		return "Could not approve. The schedule may have ended or been deleted."
 	default:
 		return ""
 	}
@@ -315,11 +341,17 @@ func truncateRunes(s string, n int) (string, bool) {
 	return string([]rune(s)[:n]), true
 }
 
-func (a *app) embedProposalPage(w http.ResponseWriter, r *http.Request) {
+// setEmbedPageHeaders are a framed panel's: never cached or referred, scripts and posts only to
+// Intelligence itself, and no X-Frame-Options (the MCP App card frames it).
+func setEmbedPageHeaders(w http.ResponseWriter) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; form-action 'self'; base-uri 'none'")
+}
+
+func (a *app) embedProposalPage(w http.ResponseWriter, r *http.Request) {
+	setEmbedPageHeaders(w)
 	if !refuseEmbedAuthHeader(w, r) {
 		return
 	}
@@ -336,7 +368,7 @@ func (a *app) embedProposalPage(w http.ResponseWriter, r *http.Request) {
 		ProposalID: id,
 		Error:      embedErrorMessage(r.URL.Query().Get("err")),
 	}
-	v, err := a.embedViewerFor(r, id, tok)
+	v, err := a.embedViewerFor(r, embedScopeProposal, id, tok)
 	switch {
 	case errors.Is(err, errEmbedTokenExpired):
 		data.State = "expired"
@@ -465,7 +497,7 @@ func (a *app) embedDecideProposal(action string) http.HandlerFunc {
 			http.Error(w, "invalid proposal id", http.StatusBadRequest)
 			return
 		}
-		v, err := a.embedViewerFor(r, id, r.Header.Get(embedTokenHeader))
+		v, err := a.embedViewerFor(r, embedScopeProposal, id, r.Header.Get(embedTokenHeader))
 		if err != nil {
 			writeEmbedTokenError(w, err)
 			return
@@ -510,7 +542,7 @@ func (a *app) embedFormDecideProposal(action string) http.HandlerFunc {
 			return
 		}
 		tok := r.PostForm.Get("token")
-		v, err := a.embedViewerFor(r, id, tok)
+		v, err := a.embedViewerFor(r, embedScopeProposal, id, tok)
 		if err != nil {
 			writeEmbedTokenError(w, err)
 			return
@@ -532,9 +564,9 @@ func (a *app) embedFormDecideProposal(action string) http.HandlerFunc {
 			}
 		}
 		if err := a.wf.DecideWithSecrets(r.Context(), v.acct.ID, v.acct.Username, id, action, reason, secrets); err != nil {
-			http.Redirect(w, r, embedRedirectURL(id, tok, theme, url.Values{"err": {"decide_failed"}}), http.StatusSeeOther)
+			http.Redirect(w, r, embedRedirectURL("/embed/workflow-proposals/"+id, tok, theme, url.Values{"err": {"decide_failed"}}), http.StatusSeeOther)
 			return
 		}
-		http.Redirect(w, r, embedRedirectURL(id, tok, theme, url.Values{"decided": {action}}), http.StatusSeeOther)
+		http.Redirect(w, r, embedRedirectURL("/embed/workflow-proposals/"+id, tok, theme, url.Values{"decided": {action}}), http.StatusSeeOther)
 	}
 }

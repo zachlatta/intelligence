@@ -47,6 +47,7 @@ narrow the query. When truncated, continue with a stable key cursor, not an unbo
 | Synced transcript metadata and full entries | `transcripts`, `transcript_entries` |
 | Commands and their results | `commands` |
 | Schedules and their runs | `schedule_status`, `schedule_runs` |
+| Workflow schedules, their firings, and which wait for approval | `workflow_schedules`, `workflow_schedule_status`, `workflow_schedule_firings` |
 | Resources, usage, diffs | `host_current`, `host_minutes`, `host_days`, `host_filesystems`, `agent_days`, `usage_current`, `workspace_diff_files` |
 | Released features (What's New) and which this account has not seen | `whats_new`, `whats_new_unseen` |
 | Broken or soon-ending logins, agents a dead login stopped, and how each was recovered | `login_alerts`, `login_incidents`, `agent_interruptions` (status, outcome, run_id) |
@@ -110,9 +111,11 @@ To list the suggestions still waiting on the human, query `workflow_prefills WHE
 
 The server speaks the MCP Apps extension (`io.modelcontextprotocol/ui`, app protocol `2026-01-26`).
 `initialize` advertises `resources` and the extension; `tools/list` gives `propose_mutation`,
-`workflow_prefill` and `show_proposal` `_meta.ui.resourceUri: "ui://intelligence/review"`;
+`workflow_prefill`, `show_proposal` and `show_schedule` `_meta.ui.resourceUri: "ui://intelligence/review"`;
 `show_proposal` (`id` or unique prefix) shows an existing proposal again, writing nothing, with a
-fresh signed `embedURL` while it is pending; `resources/list` and
+fresh signed `embedURL` while it is pending; `show_schedule` (`id` or unique prefix) shows a
+workflow schedule, writing nothing, with a fresh signed `embedURL` while it waits for approval
+(the panel only approves, and only the version it shows); `resources/list` and
 `resources/read` serve that one app as a self-contained HTML document
 (`mimeType: "text/html;profile=mcp-app"`), with `_meta.ui.csp` naming no domains. An unknown URI
 returns error `-32002`. A host such as T3 Code renders it in a sandboxed iframe beside the tool's
@@ -132,9 +135,11 @@ a presigned `embedURL` (scoped to that account and proposal, valid for 24 hours)
 frame Intelligence's approval panel and let the human approve or reject inline without cookies or
 browser login. Because `embedURL` is returned in the tool result, whoever holds the MCP token
 technically has the capability to approve or reject that proposal via `embedURL`; agents should
-still leave approval and rejection to the human rather than calling `embedURL` themselves. When
+still leave approval and rejection to the human rather than calling `embedURL` themselves. The
+same holds for `show_schedule`'s `embedURL`: whoever holds the MCP token can approve that schedule
+through it, so leave approving to the human. When
 `PUBLIC_URL` is not configured, no `embedURL` is returned and approval requires opening
-`approvalURL` in a signed-in browser; undo, sign-off and answering asks always require a signed-in
+`approvalURL` (or a schedule's `scheduleURL`) in a signed-in browser; undo, sign-off and answering asks always require a signed-in
 browser.
 
 ## Example queries

@@ -60,6 +60,7 @@ const (
 type Error struct {
 	Status int
 	Msg    string
+	Stale  bool // ApproveSeen's refusal: the schedule changed since the approver read it
 }
 
 func (e *Error) Error() string { return e.Msg }
@@ -698,12 +699,27 @@ func (s *Service) Resume(ctx context.Context, account int64, actor Actor, id str
 	})
 }
 
-// Approve lets a schedule a host key made or changed fire. Only a browser approves.
+// Approve lets a schedule a host key made or changed fire. Only a browser approves (or the
+// owner's click in a presigned MCP Apps panel, which the web layer passes as the browser).
 func (s *Service) Approve(ctx context.Context, account int64, actor Actor, id string) error {
+	return s.approve(ctx, account, actor, id, nil)
+}
+
+// ApproveSeen approves the schedule only as the approver saw it: seen is the updated_at of the
+// version they read. A schedule changed since (an agent's host key edited it, say) is refused
+// (412, Stale), so a click on an old view never approves what the approver did not read.
+func (s *Service) ApproveSeen(ctx context.Context, account int64, actor Actor, id string, seen time.Time) error {
+	return s.approve(ctx, account, actor, id, &seen)
+}
+
+func (s *Service) approve(ctx context.Context, account int64, actor Actor, id string, seen *time.Time) error {
 	if !actor.Browser {
 		return forbidden("only a signed-in browser approves a schedule")
 	}
 	return s.change(ctx, account, id, func(_ pgx.Tx, sc *Schedule, now time.Time) error {
+		if seen != nil && !sc.UpdatedAt.Equal(*seen) {
+			return &Error{Status: 412, Msg: fmt.Sprintf("schedule %s changed since you read it; review it again", sc.Name), Stale: true}
+		}
 		if sc.Status != StatusPendingApproval {
 			// A paused one (a host made it paused, or paused it while it waited) stays paused.
 			if sc.ApprovedAt == nil {

@@ -18,7 +18,7 @@ func TestMCPOnlySQLReadSurface(t *testing.T) {
 	t.Parallel()
 	want := map[string]bool{"readme": true, "schema_overview": true, "describe_table": true, "query": true,
 		"propose_mutation": true, "withdraw_mutation": true, "propose_mutation_help": true, "comment_proposal": true,
-		"workflow_input": true, "workflow_prefill": true, "suggest_model": true, "show_proposal": true}
+		"workflow_input": true, "workflow_prefill": true, "suggest_model": true, "show_proposal": true, "show_schedule": true}
 	for _, tool := range mcpTools() {
 		if !want[tool.Name] {
 			t.Errorf("unexpected tool %s", tool.Name)

@@ -530,7 +530,7 @@ func TestMCPAppsToolsListAttachesTheReviewApp(t *testing.T) {
 			}
 		}
 	}
-	want := map[string]string{"propose_mutation": mcpReviewAppURI, "workflow_prefill": mcpReviewAppURI, "show_proposal": mcpReviewAppURI}
+	want := map[string]string{"propose_mutation": mcpReviewAppURI, "workflow_prefill": mcpReviewAppURI, "show_proposal": mcpReviewAppURI, "show_schedule": mcpReviewAppURI}
 	if len(withUI) != len(want) {
 		t.Fatalf("tools with a UI = %v, want %v", withUI, want)
 	}
@@ -830,10 +830,12 @@ func TestMCPReviewAppQueriesMatchTheSchema(t *testing.T) {
 		t.Fatalf("ask = %d %s", code, msg)
 	}
 	_ = json.Unmarshal([]byte(mcpOK(t, h, token, "workflow_prefill", map[string]any{"target": run, "input": "us-east-1"})), &askPrefill)
+	_, _, schedule := createSchedule(t, anon(h), map[string]string{"Authorization": "Bearer " + key},
+		`{"workflowId":"`+wf+`","name":"Watch","input":"Watch it.","cron":"0 2 * * *","timezone":"America/New_York"}`)
 
 	ids := map[string][]string{
 		"proposal-details": {proposal.ID}, "proposal-status": {proposal.ID}, "proposal-prefill": {proposal.ID},
-		"run": {run}, "prefill": {proposalPrefill.ID, askPrefill.ID},
+		"run": {run}, "prefill": {proposalPrefill.ID, askPrefill.ID}, "schedule": {schedule},
 	}
 	found := map[string]bool{}
 	for _, m := range mcpAppSQLRe.FindAllStringSubmatch(mcpReviewAppHTML, -1) {

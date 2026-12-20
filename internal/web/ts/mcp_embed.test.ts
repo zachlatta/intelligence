@@ -165,4 +165,37 @@ describe("mcp_embed.ts", () => {
       expect(posted).not.toContainEqual({ type: "intelligence:embed-ready" });
     });
   }
+
+  test("a schedule panel's Approve posts the version it shows to the schedule's own route", async () => {
+    const SCHEDULE_ID = "33333333-4444-4555-8666-777777777777";
+    dom = installDom({
+      url: `https://intel.example.test/embed/workflow-schedules/${SCHEDULE_ID}?token=${EMBED_TOKEN}`,
+      html: `<body><div id="embed" class="panel" data-kind="schedule" data-state="ready" data-schedule-id="${SCHEDULE_ID}"
+        data-token="${EMBED_TOKEN}" data-version="1766145600123456" data-status="pending_approval" data-decided="">
+        <form id="approve-form" class="action-form" method="POST" action="/embed/form/workflow-schedules/${SCHEDULE_ID}/approve">
+          <input type="hidden" name="token" value="${EMBED_TOKEN}">
+          <input type="hidden" name="version" value="1766145600123456">
+          <button type="submit" class="primary" data-action="approve">Approve</button>
+        </form>
+        <p id="err" class="error" role="alert"></p></div></body>`,
+    });
+    const posted: unknown[] = [];
+    Object.defineProperty(window, "parent", { configurable: true, value: { postMessage: (msg: unknown) => posted.push(msg) } });
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    globalThis.fetch = (async (url: string, init?: RequestInit) => {
+      calls.push({ url, init });
+      return new Response(JSON.stringify({ decision: "approve" }), { status: 200 });
+    }) as typeof fetch;
+
+    loadTSModule("mcp_embed.ts");
+    (document.getElementById("approve-form") as unknown as HTMLFormElement).dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await tick();
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.url).toBe(`/embed/api/workflow-schedules/${SCHEDULE_ID}/approve`);
+    expect(calls[0]!.init?.credentials).toBe("omit");
+    expect((calls[0]!.init?.headers as Record<string, string>)["X-Embed-Token"]).toBe(EMBED_TOKEN);
+    expect(JSON.parse(String(calls[0]!.init?.body))).toEqual({ version: "1766145600123456" });
+    expect(posted).toContainEqual({ type: "intelligence:embed-decided", scheduleId: SCHEDULE_ID, decision: "approve" });
+  });
 });

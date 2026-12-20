@@ -1670,12 +1670,13 @@ untrusted drafts until the owner approves the exact change in a signed-in browse
 
 The MCP endpoint also serves an MCP Apps
 review card (extension `io.modelcontextprotocol/ui`, app protocol `2026-01-26`), so a host that
-renders MCP Apps, such as T3 Code, shows a proposal or a run's waiting ask inline in the chat:
+renders MCP Apps, such as T3 Code, shows a proposal, a run's waiting ask or a workflow schedule
+inline in the chat:
 
 - `initialize` advertises the `resources` capability and the extension (`mimeTypes:
-  ["text/html;profile=mcp-app"]`). `tools/list` gives `propose_mutation`, `workflow_prefill` and
-  `show_proposal` `_meta.ui.resourceUri: "ui://intelligence/review"` (visible to the model and
-  the app).
+  ["text/html;profile=mcp-app"]`). `tools/list` gives `propose_mutation`, `workflow_prefill`,
+  `show_proposal` and `show_schedule` `_meta.ui.resourceUri: "ui://intelligence/review"` (visible
+  to the model and the app).
 - `resources/list` and `resources/read` (same bearer token and Origin check as the tools) serve
   that one resource: a self-contained HTML document of a few tens of KB, with `mimeType:
   "text/html;profile=mcp-app"` and `_meta.ui` asking for no `connectDomains`, `resourceDomains` or
@@ -1725,14 +1726,37 @@ renders MCP Apps, such as T3 Code, shows a proposal or a run's waiting ask inlin
   suggested edit (`workflow_prefill_entries`). It grants nothing new, since `workflow_prefill`
   already returns an `embedURL` for any of the account's proposals. The owner-input guide in
   `readme` and `propose_mutation_help` and the server instructions send agents to it.
+- **Approving a schedule.** A workflow schedule an agent made or changed with a host key waits for
+  approval (Workflow schedules, below). `show_schedule` (`id`, a schedule UUID or unique prefix in
+  the token's account) returns `id`, `name`, `status`, `needsApproval` (`pending_approval`, or a
+  staged schedule `paused` with `approved_at` NULL), `scheduleURL` (`/schedules/{id}`) and, while it
+  needs approval and `PUBLIC_URL` is configured, a presigned `embedURL`
+  (`<PUBLIC_URL>/embed/workflow-schedules/{id}?token=...`). The card then shows the schedule (its
+  workflow, cadence in words, placement, limits, who made or changed it and the input each run
+  gets) and frames the panel, which shows the same and an **Approve** button. The panel only
+  approves: pausing, editing and deleting stay in Intelligence, and no route under `/embed/` does
+  them. Its token is signed with the scope `schedule` (so a proposal's token opens no schedule and
+  a schedule's opens no proposal), for one account and one schedule, for 24 hours, and dies with a
+  password change. An approval names the version the panel showed (`version`, the schedule's
+  `updated_at` in microseconds): `POST /embed/api/workflow-schedules/{id}/approve` with
+  `{"version"}` and `X-Embed-Token`, or the native form post
+  `POST /embed/form/workflow-schedules/{id}/approve` (fields `token`, `version`, `theme`) under an
+  opaque-origin sandbox, with the same origin, content-type and `Authorization` rules as a
+  proposal's. A schedule changed since (an agent edited it again) is refused with `412` and the
+  panel redraws the new version saying why, so a click never approves what was not shown. The
+  approval is recorded as the account's browser approval (`approved_by` is its username), and a
+  staged schedule stays paused for its host to resume, as on the schedules page. `show_schedule`
+  writes nothing. The owner-input guide lists schedules waiting for approval and sends agents to it.
 
 Threat model. When `PUBLIC_URL` is configured, `propose_mutation`, proposal-targeted
-`workflow_prefill` and `show_proposal` (pending proposals only) return a presigned `embedURL` in the tool result so inline approval works
+`workflow_prefill`, `show_proposal` (pending proposals only) and `show_schedule` (schedules waiting
+for approval only) return a presigned `embedURL` in the tool result so inline approval works
 without cookies or a browser session. That means whoever holds the MCP token receives `embedURL`
 and therefore technically has the capability to approve or reject that proposal via `embedURL`
 without a browser login (agents are instructed to leave approval and rejection to the human rather
-than calling `embedURL` themselves). Each presigned embed token is strictly scoped to one account
-and one proposal UUID (never a general session, never accepted on `/api/*` or `/api/sql`, never
+than calling `embedURL` themselves); a schedule's `embedURL` likewise lets its holder approve that
+schedule, and nothing else. Each presigned embed token is strictly scoped to one account
+and one proposal or schedule UUID (never a general session, never accepted on `/api/*` or `/api/sql`, never
 valid for another proposal, and never able to undo, sign off or answer asks), expires after 24
 hours, and is invalidated on password change; `resources/read` returns no secrets or tokens, and
 `/embed/*` refuses any `Authorization` header. When `PUBLIC_URL` is not configured, no `embedURL`
@@ -1741,7 +1765,8 @@ iframe runs on Intelligence's own origin (or, under a sandbox without `allow-sam
 opaque origin) and never accepts action commands over `postMessage`. Everything the outer card
 shows is set as text, never parsed as HTML; it interpolates only checked UUIDs into its SQL; it has
 no network access of its own. Tests:
-`TestMCPApps*`, `TestMCPEmbed*`, `TestMCPReviewApp*`, `ts/mcp_app.test.ts`, `ts/mcp_embed.test.ts`,
+`TestMCPApps*`, `TestMCPEmbed*`, `TestMCPReviewApp*`, `TestMCPShowSchedule*`, `TestScheduleEmbed*`,
+`ts/mcp_app.test.ts`, `ts/mcp_embed.test.ts`,
 `TestMCPAppBrowser` and `TestMCPEmbedApprovalBrowser` (set `MCP_APP_BROWSER_OUT`) in headless
 Chromium.
 
@@ -1826,7 +1851,8 @@ The proposal tools are annotated as writes to review state: `propose_mutation` a
 returns id and approvalURL, `withdraw_mutation` takes id and a required reason, and `propose_mutation_help`
 returns the schema and an example. `show_proposal` (annotated read-only) takes a proposal `id` or
 unique prefix and returns its `id`, `status`, `approvalURL` and, while pending, a fresh presigned
-`embedURL` (Reopening a proposal, above). They also return JSON text and `structuredContent`.
+`embedURL` (Reopening a proposal, above). `show_schedule` (annotated read-only) does the same for a
+workflow schedule, with `scheduleURL` and `needsApproval` (Approving a schedule, above). They also return JSON text and `structuredContent`.
 `comment_proposal` is also a write to review state: it takes `id` and `text` and posts a discussion
 reply under the authenticated MCP token. It cannot approve or resume a workflow.
 `workflow_input` (`runId`, an id or unique prefix, and `text`) sends mid-run guidance to a
@@ -2009,7 +2035,9 @@ it, so the agent can stop it when its work is done.
   `pending_approval` and fires nothing until a browser approves it; a host key can pause or delete
   any schedule of its account, and resume or run one that was approved. A host key can stage one
   (`"paused": true`): it is paused and waits for approval, approval keeps it paused, and the host
-  resumes it when it chooses, so a cutover from another scheduler starts it on the minute.
+  resumes it when it chooses, so a cutover from another scheduler starts it on the minute. In an
+  MCP Apps chat such as T3 Code, `show_schedule` shows a schedule waiting for approval with an
+  inline Approve that approves only the version shown (Inline review cards, above).
 - **Model.** `provider` and `model` (with `thinking`) override the workflow's orchestrator for the
   schedule's runs, as Start with another model does.
 

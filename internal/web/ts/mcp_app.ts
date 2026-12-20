@@ -1,12 +1,14 @@
 // mcp_app.ts: the MCP Apps (io.modelcontextprotocol/ui, protocol 2026-01-26) review card the
 // MCP server serves as ui://intelligence/review. An MCP Apps host (T3 Code, for one) renders it in
-// a sandboxed, opaque-origin iframe beside a propose_mutation or workflow_prefill result.
+// a sandboxed, opaque-origin iframe beside a propose_mutation, workflow_prefill, show_proposal or
+// show_schedule result.
 //
 // The outer card only reads through its host over postMessage: the tool's input and result, and
 // live status through the read-only `query` tool (tools/call). It has no network access of its
 // own. When PUBLIC_URL is configured and the tool result includes a presigned, proposal-scoped
 // embedURL, it frames Intelligence's /embed/workflow-proposals/{id} panel so the human can approve
-// or reject inline without cookies or browser login; otherwise its main button asks the host to
+// or reject inline without cookies or browser login (for a show_schedule result, a schedule-scoped
+// embedURL frames /embed/workflow-schedules/{id}, which only approves); otherwise its main button asks the host to
 // open the proposal's review page or the run page (ui/open-link), where the human acts in a
 // signed-in browser, and the card follows the outcome by polling.
 // All text it shows is set with textContent, never parsed as HTML.
@@ -24,11 +26,11 @@ type Row = { [k: string]: Json };
 type Tone = "warn" | "ok" | "bad" | "info" | "muted";
 
 interface Target {
-  kind: "proposal" | "ask";
-  id: string; // proposal or run UUID
+  kind: "proposal" | "ask" | "schedule";
+  id: string; // proposal, run or workflow schedule UUID
   prefillId: string; // the MCP prefill this result made, if any
   url: string; // the browser page where the human acts
-  embedUrl: string; // presigned /embed/workflow-proposals/{id}?token=...
+  embedUrl: string; // presigned /embed/workflow-proposals/{id}?token=... (or workflow-schedules)
 }
 
 interface State {
@@ -194,8 +196,11 @@ function onToolResult(result: Obj): void {
     return;
   }
   const sc = isObj(result.structuredContent) ? result.structuredContent : {};
-  const url = safeURL(str(sc.approvalURL) || str(sc.reviewURL));
-  if (str(sc.approvalURL) && UUID_RE.test(str(sc.id))) {
+  const url = safeURL(str(sc.approvalURL) || str(sc.reviewURL) || str(sc.scheduleURL));
+  if (str(sc.scheduleURL) && UUID_RE.test(str(sc.id))) {
+    const id = str(sc.id);
+    state.target = { kind: "schedule", id, prefillId: "", url, embedUrl: safeEmbedURL(str(sc.embedURL), id, "workflow-schedules") };
+  } else if (str(sc.approvalURL) && UUID_RE.test(str(sc.id))) {
     const id = str(sc.id);
     state.target = { kind: "proposal", id, prefillId: "", url, embedUrl: safeEmbedURL(str(sc.embedURL), id) };
   } else if (sc.target === "proposal" && UUID_RE.test(str(sc.proposalId))) {
@@ -204,7 +209,7 @@ function onToolResult(result: Obj): void {
   } else if (sc.target === "ask" && UUID_RE.test(str(sc.runId))) {
     state.target = { kind: "ask", id: str(sc.runId), prefillId: uuidOr(sc.id), url, embedUrl: "" };
   } else {
-    state.toolError = "This result has no proposal or run to show.";
+    state.toolError = "This result has no proposal, run or schedule to show.";
   }
   render();
   if (state.target) {
@@ -227,13 +232,13 @@ function safeURL(raw: string): string {
   }
 }
 
-function safeEmbedURL(raw: string, proposalID: string): string {
+function safeEmbedURL(raw: string, id: string, panel: "workflow-proposals" | "workflow-schedules" = "workflow-proposals"): string {
   if (!raw || !EMBED_ORIGIN) return "";
   try {
     const u = new URL(raw);
     if (u.protocol !== "https:" && u.protocol !== "http:") return "";
     if (u.origin !== EMBED_ORIGIN) return "";
-    if (u.pathname !== "/embed/workflow-proposals/" + proposalID) return "";
+    if (u.pathname !== `/embed/${panel}/` + id) return "";
     if (!u.searchParams.get("token")) return "";
     return u.href;
   } catch {
@@ -299,6 +304,13 @@ const PROPOSAL_PREFILL_SQL = `SELECT /* mcp-app:proposal-prefill */ id, target_k
 FROM workflow_prefills WHERE proposal_id = '$ID' AND target_kind = 'proposal' AND active
 ORDER BY created_at DESC, id LIMIT 1`;
 
+const SCHEDULE_SQL = `SELECT /* mcp-app:schedule */ s.id, s.name, s.status, s.approved_at, w.name AS workflow_name,
+       s.cron, s.timezone, s.every_seconds, s.run_at, s.host, s.repo, s.input, s.overlap, s.max_runs,
+       s.expires_at, s.next_fire_at, s.created_by, s.updated_by, s.source, s.end_reason
+FROM workflow_schedules s
+LEFT JOIN workflows w ON w.id = s.workflow_id
+WHERE s.id = '$ID' LIMIT 1`;
+
 function sql(template: string, id: string): string {
   if (!UUID_RE.test(id)) throw new Error("not a UUID: " + id);
   return template.replace("$ID", id);
@@ -310,6 +322,55 @@ function proposalSQL(id: string, full: boolean): string {
 
 function runSQL(id: string): string {
   return sql(RUN_SQL, id);
+}
+
+// targetSQL is the read for a target's details (full) or its status.
+function targetSQL(t: Target, full: boolean): string {
+  switch (t.kind) {
+    case "proposal": return proposalSQL(t.id, full);
+    case "schedule": return sql(SCHEDULE_SQL, t.id);
+    case "ask": return runSQL(t.id);
+  }
+}
+
+// scheduleNeedsApproval: a schedule an agent made or changed, or staged paused and never
+// approved, waits for the owner (as the schedules page offers Approve).
+function scheduleNeedsApproval(s: Row): boolean {
+  const st = str(s.status);
+  return st === "pending_approval" || (st === "paused" && !s.approved_at);
+}
+
+const CRON_DAYS: Record<string, string> = { "*": "daily", "1-5": "weekdays", "0,6": "weekends", "6,0": "weekends", "0": "Sundays", "7": "Sundays",
+  "1": "Mondays", "2": "Tuesdays", "3": "Wednesdays", "4": "Thursdays", "5": "Fridays", "6": "Saturdays" };
+
+// cadenceText says when a schedule runs in words, as the schedules page does (schedule.CadenceText).
+function cadenceText(s: Row): string {
+  if (str(s.run_at)) {
+    const at = new Date(str(s.run_at));
+    return "once at " + (Number.isNaN(at.getTime()) ? str(s.run_at) : at.toLocaleString());
+  }
+  if (s.every_seconds !== null && s.every_seconds !== undefined && str(s.every_seconds) !== "") {
+    const secs = Number(s.every_seconds);
+    const h = Math.floor(secs / 3600);
+    const m = Math.floor((secs % 3600) / 60);
+    const rest = secs % 60;
+    return "every " + ((h ? h + "h" : "") + (m ? m + "m" : "") + (rest ? rest + "s" : "") || "0s");
+  }
+  const cron = str(s.cron);
+  const f = cron.trim().split(/\s+/);
+  if (f.length === 5 && f[2] === "*" && f[3] === "*") {
+    const num = (x: string): boolean => /^(0|[1-9][0-9]?)$/.test(x);
+    const pad = (x: string): string => x.padStart(2, "0");
+    if (num(f[0]!) && f[1] === "*" && f[4] === "*") return "hourly at :" + pad(f[0]!);
+    const days = CRON_DAYS[f[4]!];
+    if (num(f[0]!) && num(f[1]!) && days) return `${days} at ${pad(f[1]!)}:${pad(f[0]!)}`;
+  }
+  return cron ? "cron " + cron : "";
+}
+
+function schedulePlace(s: Row): string {
+  const host = str(s.host);
+  return host === "auto" ? "any host with room" : host || "the workflow's host";
 }
 
 // prefillSQL reads the prefill this result made, or else the newest still-active one on the
@@ -326,7 +387,7 @@ async function loadDetails(): Promise<void> {
   const t = state.target;
   if (!t) return;
   try {
-    const rows = await query(t.kind === "proposal" ? proposalSQL(t.id, true) : runSQL(t.id));
+    const rows = await query(targetSQL(t, true));
     state.details = rows[0] ?? null;
     state.status = state.details;
     if (wantsPrefill(t)) state.prefill = (await query(prefillSQL(t)))[0] ?? null;
@@ -343,7 +404,7 @@ async function refreshStatus(): Promise<void> {
   if (!t) return;
   if (!state.details) return loadDetails();
   try {
-    const rows = await query(t.kind === "proposal" ? proposalSQL(t.id, false) : runSQL(t.id));
+    const rows = await query(targetSQL(t, false));
     if (rows[0]) state.status = rows[0];
     if (t.prefillId) state.prefill = (await query(prefillSQL(t)))[0] ?? state.prefill;
     else if (wantsPrefill(t)) state.prefill = (await query(prefillSQL(t)))[0] ?? null;
@@ -360,6 +421,7 @@ function settled(): boolean {
   const t = state.target;
   const s = state.status;
   if (!t || !s) return false;
+  if (t.kind === "schedule") return !scheduleNeedsApproval(s);
   if (t.kind === "proposal") {
     if (s.effective_status === "pending") return false;
     return !s.started_run_id || FINISHED_RUN.has(str(s.run_status));
@@ -435,7 +497,9 @@ function onEmbedMessage(raw: unknown): void {
 }
 
 function syncEmbed(slot: Element, t: Target | null): void {
-  const wantURL = t && t.kind === "proposal" && EMBED_ORIGIN && safeOrigin(t.url) === EMBED_ORIGIN ? t.embedUrl : "";
+  // A schedule's panel only approves: once it no longer waits for approval there is nothing to frame.
+  const framed = t?.kind === "proposal" || (t?.kind === "schedule" && !(state.status && !scheduleNeedsApproval(state.status)));
+  const wantURL = t && framed && EMBED_ORIGIN && safeOrigin(t.url) === EMBED_ORIGIN ? t.embedUrl : "";
   if (!wantURL) {
     if (embedFor) {
       embedFor = "";
@@ -450,7 +514,7 @@ function syncEmbed(slot: Element, t: Target | null): void {
   if (currentTheme) u.searchParams.set("theme", currentTheme);
   const frame = document.createElement("iframe");
   frame.className = "embed-frame pending";
-  frame.title = "Intelligence proposal approval";
+  frame.title = t?.kind === "schedule" ? "Intelligence schedule approval" : "Intelligence proposal approval";
   frame.src = u.toString();
   embedFrame = frame;
   slot.replaceChildren(frame);
@@ -485,6 +549,15 @@ function statusLabel(): [string, Tone] {
   if (t.kind === "ask") {
     const [label, tone] = run(str(s.status));
     return str(s.status) === "waiting" ? [label, tone] : ["Answered · " + label, tone];
+  }
+  if (t.kind === "schedule") {
+    switch (str(s.status)) {
+      case "pending_approval": return ["Waiting for your approval", "warn"];
+      case "paused": return s.approved_at ? ["Approved · paused", "info"] : ["Staged · waiting for your approval", "warn"];
+      case "active": return [s.approved_at ? "Approved · active" : "Active", "ok"];
+      case "ended": return ["Ended", "muted"];
+    }
+    return [str(s.status) || "Unknown", "muted"];
   }
   switch (str(s.effective_status)) {
     case "pending": return ["Waiting for your review", "warn"];
@@ -604,6 +677,11 @@ function footText(): string {
   if (state.target?.kind === "ask") {
     return checked + "Only you can answer, in Intelligence; this card cannot reply for you.";
   }
+  if (state.target?.kind === "schedule") {
+    if (state.status && !scheduleNeedsApproval(state.status)) return checked + "Pause, change or delete it in Intelligence.";
+    if (embedState === "ready") return checked + "Inline approval below uses a presigned, schedule-scoped link that approves only the version it shows.";
+    return checked + "Approve it in Intelligence; this card cannot approve anything.";
+  }
   if (embedState === "ready") {
     return checked + "Inline approvals below use a presigned, proposal-scoped link.";
   }
@@ -653,13 +731,13 @@ function render(): void {
   }
 
   const op = str(d.operation) || str(args.operation);
-  const kind = t?.kind === "ask" ? "Question from a run" : OPERATION[op] ?? (t ? "Proposal" : "Intelligence review");
+  const kind = t?.kind === "ask" ? "Question from a run" : t?.kind === "schedule" ? "Workflow schedule" : OPERATION[op] ?? (t ? "Proposal" : "Intelligence review");
   const head = el("header", "head");
   const [label, tone] = statusLabel();
   head.append(el("span", "kind", kind), pill(t ? label : "Waiting for the result", t ? tone : "muted"));
   card.append(head);
 
-  const title = str(d.workflow_name) || str(d.title);
+  const title = t?.kind === "schedule" ? str(d.name) : str(d.workflow_name) || str(d.title);
   if (title) card.append(el("h1", "title", title));
 
   const meta = el("div", "meta");
@@ -668,16 +746,29 @@ function render(): void {
     field(meta, "Step", str(d.step_title));
     field(meta, "Host", str(d.host));
     field(meta, "Repo", str(d.requested_repo));
+  } else if (t?.kind === "schedule") {
+    field(meta, "Workflow", str(d.workflow_name));
+    const when = cadenceText(d);
+    field(meta, "When", when && str(d.timezone) ? when + " (" + str(d.timezone) + ")" : when);
+    if (state.details) field(meta, "Runs on", schedulePlace(d));
+    field(meta, "Repo", str(d.repo));
+    const limits = [str(d.max_runs) ? "at most " + str(d.max_runs) + " runs" : "", str(d.expires_at) ? "until " + new Date(str(d.expires_at)).toLocaleString() : ""];
+    field(meta, "Limit", limits.filter(Boolean).join(" · "));
+    const by = str(d.updated_by) && str(d.updated_by) !== str(d.created_by) ? str(d.created_by) + " · changed by " + str(d.updated_by) : str(d.created_by);
+    field(meta, "From", by);
   } else {
     field(meta, "Host", str(d.host) || str(args.host) || str(d.workflow_host));
     field(meta, "Repo", str(d.repo) || str(args.repo));
   }
-  if (t) field(meta, t.kind === "ask" ? "Run" : "Proposal", t.id.slice(0, 8));
+  if (t) field(meta, t.kind === "ask" ? "Run" : t.kind === "schedule" ? "Schedule" : "Proposal", t.id.slice(0, 8));
   if (meta.childElementCount) card.append(meta);
 
   const s = state.status ?? {};
   if (t?.kind === "ask") {
     block(card, str(s.status) === "waiting" ? "The run asks" : "The run asked", str(s.note) || str(d.note), "prose");
+  } else if (t?.kind === "schedule") {
+    block(card, "Input each run gets", str(d.input));
+    if (str(s.status) === "ended" && str(s.end_reason)) block(card, "Ended because", str(s.end_reason), "prose");
   } else {
     block(card, "Summary", str(d.summary) || str(args.summary), "prose");
     if (op === "run") block(card, "Task brief", str(d.input) || str(args.input));
@@ -767,7 +858,7 @@ function chatBox(t: Target): HTMLElement {
   const box = el("div", "chat");
   const input = el("textarea", "chat-input");
   input.rows = 1;
-  input.placeholder = t.kind === "ask" ? "Ask the agent to change the draft…" : "Ask the agent to revise this…";
+  input.placeholder = t.kind === "ask" ? "Ask the agent to change the draft…" : t.kind === "schedule" ? "Ask the agent to change this schedule…" : "Ask the agent to revise this…";
   input.setAttribute("aria-label", "Message the agent");
   const send = el("button", "secondary", "Send to chat");
   send.type = "button";
@@ -775,7 +866,7 @@ function chatBox(t: Target): HTMLElement {
   send.addEventListener("click", () => {
     const text = input.value.trim();
     if (!text) return;
-    const about = t.kind === "ask" ? "Intelligence run " + t.id + " (its waiting ask)" : "Intelligence proposal " + t.id;
+    const about = t.kind === "ask" ? "Intelligence run " + t.id + " (its waiting ask)" : t.kind === "schedule" ? "Intelligence workflow schedule " + t.id : "Intelligence proposal " + t.id;
     request("ui/message", { role: "user", content: [{ type: "text", text: text + "\n\n(About " + about + ".)" }] })
       .then(() => {
         note.textContent = "Sent to the chat.";

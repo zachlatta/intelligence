@@ -7,6 +7,7 @@ import { installDom, loadTSModule, type DomEnv } from "./testutil/dom.ts";
 const PROPOSAL = "11111111-2222-4333-8444-555555555555";
 const RUN = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 const PREFILL = "99999999-8888-4777-8666-555555555555";
+const SCHEDULE = "33333333-4444-4555-8666-777777777777";
 const ORIGIN = "https://intelligence.test";
 
 type Msg = { jsonrpc: string; id?: number; method?: string; params?: Record<string, unknown>; result?: unknown };
@@ -200,7 +201,10 @@ describe("mcp review app", () => {
     h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: "x' OR '1'='1", approvalURL: `${ORIGIN}/workflow-proposals/x` } } });
     await settle();
     expect(h.queries.length).toBe(0);
-    expect(text()).toContain("no proposal or run");
+    expect(text()).toContain("no proposal, run or schedule");
+    h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: "x' OR '1'='1", scheduleURL: `${ORIGIN}/schedules/x` } } });
+    await settle();
+    expect(h.queries.length).toBe(0);
 
     h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PROPOSAL, approvalURL: "javascript:alert(1)" } } });
     await settle();
@@ -374,6 +378,77 @@ describe("mcp review app", () => {
       h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: sc } });
       await settle();
       expect(document.querySelector("iframe.embed-frame")).toBeNull();
+    }
+  });
+
+  test("show_schedule frames the signed schedule panel and follows approval live", async () => {
+    let status = "pending_approval";
+    let approvedAt: string | null = null;
+    const embedURL = `${ORIGIN}/embed/workflow-schedules/${SCHEDULE}?token=v1.1.1000.2000.sig`;
+    const h = start((sql) => {
+      expect(sql).toContain(`'${SCHEDULE}'`);
+      expect(sql).toContain("mcp-app:schedule");
+      return sqlResult({
+        id: SCHEDULE, name: "Price watch", status, approved_at: approvedAt, workflow_name: "Scheduled task",
+        cron: "", timezone: "", every_seconds: 7200, run_at: null, host: "auto", repo: "/w/app",
+        input: "Check the price of the widget.", created_by: "host:build-box", updated_by: "host:build-box",
+        max_runs: 12, expires_at: null, next_fire_at: null, end_reason: "",
+      });
+    }, ORIGIN);
+    await settle();
+    h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-input", params: { arguments: { id: SCHEDULE.slice(0, 8) } } });
+    h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { isError: false, structuredContent: {
+      id: SCHEDULE, name: "Price watch", status, needsApproval: true, scheduleURL: `${ORIGIN}/schedules/${SCHEDULE}`, embedURL,
+    } } });
+    await settle();
+    expect(h.queries.length).toBe(1);
+    expect(h.queries[0]).toContain("FROM workflow_schedules");
+    for (const want of ["Workflow schedule", "Waiting for your approval", "Price watch", "Scheduled task", "every 2h",
+      "any host with room", "/w/app", "Check the price of the widget.", "host:build-box", "at most 12 runs"]) {
+      expect(text()).toContain(want);
+    }
+    expect(text()).not.toContain("Proposal");
+
+    const frame = document.querySelector("iframe.embed-frame") as HTMLIFrameElement | null;
+    expect(frame).not.toBeNull();
+    expect(frame!.src).toBe(`${embedURL}&theme=dark`);
+    env!.window.dispatchEvent(new MessageEvent("message", {
+      origin: ORIGIN, source: frame!.contentWindow as unknown as Window, data: { type: "intelligence:embed-ready" },
+    }) as never);
+    expect(text()).toContain("presigned, schedule-scoped link");
+
+    click("open");
+    await settle();
+    expect(h.sent.find((m) => m.method === "ui/open-link")?.params?.url).toBe(`${ORIGIN}/schedules/${SCHEDULE}`);
+
+    status = "active";
+    approvedAt = "2026-12-19T12:00:00Z";
+    env!.window.dispatchEvent(new MessageEvent("message", {
+      origin: ORIGIN, source: frame!.contentWindow as unknown as Window,
+      data: { type: "intelligence:embed-decided", scheduleId: SCHEDULE, decision: "approve" },
+    }) as never);
+    await settle();
+    expect(text()).toContain("Approved · active");
+    // Approved, the card has nothing left to wait for and no frame to show.
+    expect(document.querySelector("iframe.embed-frame")).toBeNull();
+  });
+
+  test("a schedule's embedURL must name that schedule's panel; a proposal's panel is refused", async () => {
+    const h = start(() => sqlResult({ id: SCHEDULE, name: "Watch", status: "pending_approval", approved_at: null, cron: "0 2 * * *", timezone: "UTC" }), ORIGIN);
+    await settle();
+    for (const bad of [
+      `${ORIGIN}/embed/workflow-proposals/${SCHEDULE}?token=v1.1.1.2.sig`,
+      `${ORIGIN}/embed/workflow-schedules/${PROPOSAL}?token=v1.1.1.2.sig`,
+      `${ORIGIN}/embed/workflow-schedules/${SCHEDULE}`,
+      `https://evil.example/embed/workflow-schedules/${SCHEDULE}?token=v1.1.1.2.sig`,
+    ]) {
+      h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: {
+        id: SCHEDULE, status: "pending_approval", needsApproval: true, scheduleURL: `${ORIGIN}/schedules/${SCHEDULE}`, embedURL: bad,
+      } } });
+      await settle();
+      expect(document.querySelector("iframe.embed-frame")).toBeNull();
+      expect(text()).toContain("daily at 02:00");
+      expect(text()).toContain("Approve it in Intelligence");
     }
   });
 });

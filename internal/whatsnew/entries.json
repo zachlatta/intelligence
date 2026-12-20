@@ -1,5 +1,13 @@
 [
   {
+    "id": "mcp-apps-inline-schedule-approval",
+    "released": "2026-12-19",
+    "title": "Approve agents' workflow schedules inline in T3 Code",
+    "summary": "When an agent makes or changes a workflow schedule, it waits for your approval. In a chat app that supports MCP Apps, such as T3 Code, ask what needs your input: the new MCP tool show_schedule shows each waiting schedule as an Intelligence card with its workflow, cadence, limits, who made it and the input each run gets, and an Approve button that works right there, with no sign-in. Approve approves only the version you are looking at; if the agent changes the schedule first, the card shows the new version instead. Pausing, editing and deleting stay on Schedules.",
+    "media": "mcp-apps-inline-schedule-approval.png",
+    "mediaAlt": "An MCP Apps chat host against a local instance with throwaway data, under a show_schedule tool call: an Intelligence card titled Weekly dependency report, Waiting for your approval, with the workflow Task from Intelligence, Mondays at 09:00 (America/New_York), at most 26 runs, from host:host-1, and the input each run gets. Below it, the framed Intelligence panel repeats the schedule's details, approving as someone, with one Approve button."
+  },
+  {
     "id": "wake-run-waiting-on-ended-run",
     "released": "2026-12-18",
     "title": "Wake runs waiting on another run when that run ends",

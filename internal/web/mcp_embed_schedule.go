@@ -1,0 +1,276 @@
+package web
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/zachlatta/intelligence/internal/schedule"
+)
+
+// The presigned schedule panel, /embed/workflow-schedules/{id}: what the MCP App review card frames
+// so the owner approves a schedule an agent made or changed (status pending_approval, or a staged
+// one paused and never approved) inside the chat. Its token is signed for one account and one
+// schedule (scope "schedule", so no proposal's token opens it), lasts 24 hours and dies with a
+// password change, as a proposal panel's does. It only approves: pausing, editing and deleting stay
+// in Intelligence. An approval names the version it showed (the schedule's updated_at, in
+// microseconds) and is refused if the schedule changed since, so it approves only what was read.
+
+// embedScheduleInputRunes bounds the input the panel quotes; longer input says where to read it all.
+const embedScheduleInputRunes = 20000
+
+func (a *app) embedScheduleURL(accountID int64, scheduleID string) string {
+	origin := embedOrigin(a.cfg)
+	if origin == "" || accountID <= 0 || !proposalIDRe.MatchString(scheduleID) {
+		return ""
+	}
+	tok := a.signEmbedToken(embedScopeSchedule, accountID, scheduleID)
+	return origin + "/embed/workflow-schedules/" + scheduleID + "?token=" + url.QueryEscape(tok)
+}
+
+// scheduleNeedsApproval: the schedule waits for the owner, as the schedules page offers Approve.
+func scheduleNeedsApproval(status string, approvedAt *time.Time) bool {
+	return status == schedule.StatusPendingApproval || (status == schedule.StatusPaused && approvedAt == nil)
+}
+
+func scheduleVersion(updatedAt time.Time) string {
+	return strconv.FormatInt(updatedAt.UnixMicro(), 10)
+}
+
+func parseScheduleVersion(v string) (time.Time, bool) {
+	n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+	if err != nil || n <= 0 {
+		return time.Time{}, false
+	}
+	return time.UnixMicro(n), true
+}
+
+type embedSchedulePageData struct {
+	State          string
+	Theme          string
+	Username       string
+	ScheduleID     string
+	Name           string
+	WorkflowName   string
+	Cadence        string
+	Timezone       string
+	Place          string
+	Limits         string
+	Overlap        string
+	Orchestrator   string
+	CreatedBy      string
+	UpdatedBy      string
+	Source         string
+	Input          string
+	InputTruncated bool
+	Status         string
+	StatusText     string
+	Approved       bool
+	NeedsApproval  bool
+	Staged         bool
+	Version        string
+	Token          string
+	Decided        string
+	Error          string
+}
+
+func schedulePlace(host, repo string) string {
+	place := "the workflow's host"
+	switch host {
+	case "":
+	case "auto":
+		place = "any host with room"
+	default:
+		place = host
+	}
+	if repo != "" {
+		place += " · " + repo
+	}
+	return place
+}
+
+func scheduleOverlapText(overlap string) string {
+	switch overlap {
+	case schedule.OverlapQueue:
+		return "a slot starts a run that waits for the last one"
+	case schedule.OverlapAllow:
+		return "a slot starts a run even while one is going"
+	default:
+		return "a slot is skipped while a run is still going"
+	}
+}
+
+func scheduleLimits(s schedule.Schedule) string {
+	var parts []string
+	if s.MaxRuns != nil {
+		parts = append(parts, fmt.Sprintf("at most %d runs", *s.MaxRuns))
+	}
+	if s.ExpiresAt != nil {
+		parts = append(parts, "until "+s.ExpiresAt.UTC().Format(time.RFC3339))
+	}
+	return strings.Join(parts, " · ")
+}
+
+func scheduleStatusText(s schedule.Schedule) string {
+	switch {
+	case s.Status == schedule.StatusActive:
+		return "Approved · active"
+	case s.Status == schedule.StatusPaused && s.ApprovedAt != nil:
+		return "Approved · paused"
+	case s.Status == schedule.StatusEnded:
+		return "Ended: " + s.EndReason
+	}
+	return s.Status
+}
+
+func (a *app) embedSchedulePage(w http.ResponseWriter, r *http.Request) {
+	setEmbedPageHeaders(w)
+	if !refuseEmbedAuthHeader(w, r) {
+		return
+	}
+	id := r.PathValue("id")
+	if !proposalIDRe.MatchString(id) {
+		http.Error(w, "invalid schedule id", http.StatusBadRequest)
+		return
+	}
+	tok := r.URL.Query().Get("token")
+	data := embedSchedulePageData{
+		State:      "invalid",
+		Theme:      normalizeEmbedTheme(r.URL.Query().Get("theme")),
+		ScheduleID: id,
+		Error:      embedErrorMessage(r.URL.Query().Get("err")),
+	}
+	v, err := a.embedViewerFor(r, embedScopeSchedule, id, tok)
+	switch {
+	case errors.Is(err, errEmbedTokenExpired):
+		data.State = "expired"
+	case errors.Is(err, errEmbedTokenInvalid):
+	case err != nil:
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	default:
+		data.Username = v.acct.Username
+		s, err := a.schedules.Get(r.Context(), v.acct.ID, id)
+		switch {
+		case errors.Is(err, schedule.ErrNotFound):
+			data.State = "not-found"
+		case err != nil:
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		default:
+			data.State = "ready"
+			// The workflow's name, read as the account (row-level security), never another's.
+			_ = v.pool.QueryRow(r.Context(), "SELECT name FROM workflows WHERE id = $1", s.WorkflowID).Scan(&data.WorkflowName)
+			data.Name, data.Cadence, data.Timezone = s.Name, s.Cadence(), s.Timezone
+			data.Place, data.Limits, data.Overlap = schedulePlace(s.Host, s.Repo), scheduleLimits(s), scheduleOverlapText(s.Overlap)
+			if s.Provider != "" {
+				data.Orchestrator = s.Provider + " · " + s.Model
+			}
+			data.CreatedBy, data.UpdatedBy, data.Source = s.CreatedBy, s.UpdatedBy, s.Source
+			data.Input, data.InputTruncated = truncateRunes(strings.TrimSpace(s.Input), embedScheduleInputRunes)
+			data.Status, data.StatusText, data.Approved = s.Status, scheduleStatusText(s), s.ApprovedAt != nil
+			data.NeedsApproval = scheduleNeedsApproval(s.Status, s.ApprovedAt)
+			data.Staged = s.Status == schedule.StatusPaused
+			data.Version = scheduleVersion(s.UpdatedAt)
+			if data.NeedsApproval {
+				data.Token = tok
+			}
+			if r.URL.Query().Get("decided") == "approve" && s.ApprovedAt != nil {
+				data.Decided = "approve"
+			}
+		}
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_ = embedScheduleTmpl.Execute(w, data)
+}
+
+// embedApproveSchedule: POST /embed/api/workflow-schedules/{id}/approve with {"version"} and the
+// presigned token in X-Embed-Token, from the panel's own origin: 200 {"decision":"approve"}.
+func (a *app) embedApproveSchedule(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if !refuseEmbedAuthHeader(w, r) {
+		return
+	}
+	if !sameOrigin(r) {
+		http.Error(w, "cross-site request refused", http.StatusForbidden)
+		return
+	}
+	if !requireJSON(w, r) {
+		return
+	}
+	id := r.PathValue("id")
+	if !proposalIDRe.MatchString(id) {
+		http.Error(w, "invalid schedule id", http.StatusBadRequest)
+		return
+	}
+	v, err := a.embedViewerFor(r, embedScopeSchedule, id, r.Header.Get(embedTokenHeader))
+	if err != nil {
+		writeEmbedTokenError(w, err)
+		return
+	}
+	var body struct {
+		Version string `json:"version"`
+	}
+	if !decodeJSON(w, r, &body) {
+		return
+	}
+	seen, ok := parseScheduleVersion(body.Version)
+	if !ok {
+		http.Error(w, "version is required: the schedule version the panel showed", http.StatusBadRequest)
+		return
+	}
+	if err := a.schedules.ApproveSeen(r.Context(), v.acct.ID, schedule.Actor{Browser: true, Name: v.acct.Username}, id, seen); err != nil {
+		scheduleError(w, err)
+		return
+	}
+	writeJSON(w, decideProposalResponse{Decision: "approve"})
+}
+
+// embedFormApproveSchedule is the same approval as a native form post, for a panel framed in a
+// sandbox without allow-same-origin (opaque origin), answered with a 303 back to the panel.
+func (a *app) embedFormApproveSchedule(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if !refuseEmbedAuthHeader(w, r) {
+		return
+	}
+	if !embedFormOriginAllowed(r) {
+		http.Error(w, "cross-site request refused", http.StatusForbidden)
+		return
+	}
+	if !parseEmbedForm(w, r) {
+		return
+	}
+	id := r.PathValue("id")
+	if !proposalIDRe.MatchString(id) {
+		http.Error(w, "invalid schedule id", http.StatusBadRequest)
+		return
+	}
+	tok := r.PostForm.Get("token")
+	v, err := a.embedViewerFor(r, embedScopeSchedule, id, tok)
+	if err != nil {
+		writeEmbedTokenError(w, err)
+		return
+	}
+	back := func(extra url.Values) {
+		http.Redirect(w, r, embedRedirectURL("/embed/workflow-schedules/"+id, tok, r.PostForm.Get("theme"), extra), http.StatusSeeOther)
+	}
+	seen, ok := parseScheduleVersion(r.PostForm.Get("version"))
+	if !ok {
+		back(url.Values{"err": {"approve_failed"}})
+		return
+	}
+	err = a.schedules.ApproveSeen(r.Context(), v.acct.ID, schedule.Actor{Browser: true, Name: v.acct.Username}, id, seen)
+	var se *schedule.Error
+	switch {
+	case errors.As(err, &se) && se.Stale:
+		back(url.Values{"err": {"schedule_changed"}})
+	case err != nil:
+		back(url.Values{"err": {"approve_failed"}})
+	default:
+		back(url.Values{"decided": {"approve"}})
+	}
+}

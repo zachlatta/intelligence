@@ -1,5 +1,6 @@
-// mcp_embed.ts: runs inside Intelligence's own origin (/embed/workflow-proposals/{id})
-// framed by the ui://intelligence/review MCP App card.
+// mcp_embed.ts: runs inside Intelligence's own origin (/embed/workflow-proposals/{id}, or
+// /embed/workflow-schedules/{id}, which only approves) framed by the ui://intelligence/review MCP
+// App card.
 //
 // Security boundary: this script never accepts approve/reject commands over postMessage.
 // Only direct user clicks in this document call /embed/api/* (or submit /embed/form/* in
@@ -50,8 +51,17 @@ function init(): void {
   let submitting = false;
 
   const proposalID = rootEl.dataset.proposalId ?? "";
+  // A schedule's panel approves the version it shows (data-version), at its own route.
+  const scheduleID = rootEl.dataset.kind === "schedule" ? rootEl.dataset.scheduleId ?? "" : "";
   const token = rootEl.dataset.token ?? "";
   const decided = rootEl.dataset.decided ?? "";
+  const apiBase = scheduleID
+    ? `/embed/api/workflow-schedules/${encodeURIComponent(scheduleID)}`
+    : `/embed/api/workflow-proposals/${encodeURIComponent(proposalID)}`;
+  const decidedMessage = (decision: string): Record<string, unknown> =>
+    scheduleID
+      ? { type: "intelligence:embed-decided", scheduleId: scheduleID, decision }
+      : { type: "intelligence:embed-decided", proposalId: proposalID, decision };
 
   // An expired or invalid presigned link cannot approve anything: hand back to the card, which
   // drops the frame and offers Open in Intelligence instead.
@@ -95,7 +105,9 @@ function init(): void {
   async function decide(action: "approve" | "reject"): Promise<void> {
     setError("");
     const payload: Record<string, unknown> = {};
-    if (action === "approve") {
+    if (scheduleID) {
+      payload.version = rootEl?.dataset.version ?? "";
+    } else if (action === "approve") {
       const secrets: Array<{ name: string; value: string }> = [];
       document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>("[data-secret-name]").forEach((input) => {
         const name = input.dataset.secretName ?? "";
@@ -110,7 +122,7 @@ function init(): void {
     }
     setButtonsDisabled(true);
     try {
-      const resp = await fetch(`/embed/api/workflow-proposals/${encodeURIComponent(proposalID)}/${action}`, {
+      const resp = await fetch(`${apiBase}/${action}`, {
         method: "POST",
         credentials: "omit",
         headers: {
@@ -119,12 +131,19 @@ function init(): void {
         },
         body: JSON.stringify(payload),
       });
+      if (scheduleID && resp.status === 412) {
+        // The schedule changed since this panel drew it: draw the new version, saying why.
+        const u = new URL(window.location.href);
+        u.searchParams.set("err", "schedule_changed");
+        window.location.replace(u.toString());
+        return;
+      }
       if (!resp.ok) {
         setError(await readErrorText(resp));
         setButtonsDisabled(false);
         return;
       }
-      postToParent({ type: "intelligence:embed-decided", proposalId: proposalID, decision: action });
+      postToParent(decidedMessage(action));
       window.location.replace(window.location.href);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -155,7 +174,7 @@ function init(): void {
   }
 
   if (decided === "approve" || decided === "reject") {
-    postToParent({ type: "intelligence:embed-decided", proposalId: proposalID, decision: decided });
+    postToParent(decidedMessage(decided));
   }
   postToParent({ type: "intelligence:embed-ready" });
   reportHeight();

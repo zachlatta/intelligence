@@ -24,13 +24,21 @@ JOIN workflow_versions v ON v.workflow_id = r.workflow_id AND v.version = r.vers
 WHERE r.status = 'waiting'
 ORDER BY r.updated_at DESC, r.id DESC LIMIT 50`
 
+// ownerInputSchedulesSQL lists the workflow schedules waiting for the owner's approval: made or
+// changed with a host key (pending_approval), or staged paused and never approved.
+const ownerInputSchedulesSQL = `SELECT s.id, s.name, s.status, s.workflow_name, s.cron, s.timezone, s.every_seconds, s.run_at,
+       s.host, s.created_by, s.source
+FROM workflow_schedule_status s
+WHERE s.status = 'pending_approval' OR (s.status = 'paused' AND s.approved_at IS NULL)
+ORDER BY s.name, s.id LIMIT 50`
+
 const ownerInputPlaceholder = "{{owner_input}}"
 
 // ownerInputGuide is the "What needs owner input" guide, with links on the deployment at origin
 // (requestOrigin), so agents never guess the hostname.
 func ownerInputGuide(origin string) string {
 	return "## What needs owner input\n\n" +
-		"To answer \"what needs my input\", run both queries with `query` and link each row. A proposal\n" +
+		"To answer \"what needs my input\", run the three queries with `query` and link each row. A proposal\n" +
 		"needs review while `workflow_proposal_status.effective_status = 'pending'` (not expired or\n" +
 		"stale; `status` alone still says pending after expiry). A run needs a reply or sign-off while\n" +
 		"`workflow_runs.status = 'waiting'`; `note` is its question.\n\n" +
@@ -40,14 +48,22 @@ func ownerInputGuide(origin string) string {
 		"```sql\n" + ownerInputProposalsSQL + "\n```\n\n" +
 		"Runs waiting on the owner, newest first, with the current step's title:\n\n" +
 		"```sql\n" + ownerInputRunsSQL + "\n```\n\n" +
+		"Workflow schedules an agent made or changed, which fire nothing until the owner approves them\n" +
+		"(`pending_approval`, or staged `paused` with `approved_at IS NULL`):\n\n" +
+		"```sql\n" + ownerInputSchedulesSQL + "\n```\n\n" +
 		"Links on this deployment (replace `<id>` with the row's `id`): review a proposal at\n" +
 		"`" + origin + "/workflow-proposals/<id>`, reply to a waiting run at\n" +
-		"`" + origin + "/workflow-runs/<id>`. Only the owner acts there, in the browser.\n\n" +
+		"`" + origin + "/workflow-runs/<id>`, approve a schedule at `" + origin + "/schedules/<id>`. Only\n" +
+		"the owner acts there, in the browser.\n\n" +
 		"To show a pending proposal in the chat (an MCP Apps host such as T3 Code), call\n" +
 		"`show_proposal` with its `id`: the review card then frames inline Approve and Reject through a\n" +
 		"freshly presigned `embedURL`. It writes nothing, so never re-propose or prefill a proposal just\n" +
 		"to show it again, and never link `" + origin + "/embed/workflow-proposals/<id>` yourself: without\n" +
-		"its signature that link is invalid by design.\n"
+		"its signature that link is invalid by design.\n\n" +
+		"Likewise, to show a schedule waiting for approval in the chat, call `show_schedule` with its\n" +
+		"`id`: the card frames an inline Approve through a freshly presigned `embedURL`, which approves\n" +
+		"only the version it shows. It writes nothing; never link\n" +
+		"`" + origin + "/embed/workflow-schedules/<id>` yourself.\n"
 }
 
 // renderMCPReadme is the readme with the owner-input guide for this deployment.
