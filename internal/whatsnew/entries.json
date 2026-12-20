@@ -1,5 +1,13 @@
 [
   {
+    "id": "bots-chat-workspace",
+    "released": "2026-12-20",
+    "title": "Bots: chat with persistent teammates and see what they keep",
+    "summary": "Bots is in the page switcher (⌘8). The roster lists your bots, primary first, with what each is doing and its newest message; New bot starts one from a preset. A bot's page is a live chat beside an inspector: its living pages, memory (searchable, with revision history), its own skills (shared ones stay read-only), routines with Run now, Pause and a firing log that shows gate-skipped runs that cost no model, and its soul and settings.",
+    "media": "bots-chat-workspace.png",
+    "mediaAlt": "The page of a bot named Chief on a local instance with throwaway data: a chat with the owner's questions and the bot's Markdown answers, including a routine's morning sweep note, a composer at the bottom, and beside it an inspector with tabs for Pages, Memory, Skills, Routines and Soul and settings, open on Pages with a rendered Weekly plan page, its permalink and an Edit button."
+  },
+  {
     "id": "proxy-secrets-owner-page",
     "released": "2026-12-20",
     "title": "Grant a V2 workflow an API key through the proxy",

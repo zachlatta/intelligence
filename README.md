@@ -4687,10 +4687,10 @@ host keys as a bearer token):
 
 ### Bots
 
-Bots are persistent, specialized AI teammates the account owns (`internal/bot`). Phases 1 and 2 of
-4 are here: the data model, storage, API and CLI, and the execution engine that runs their turns
-and routines on enrolled hosts (Execution, below). Live streams and the bot pages (phase 3) and
-the container runtime (phase 4) come later.
+Bots are persistent, specialized AI teammates the account owns (`internal/bot`). Phases 1 to 3 of
+4 are here: the data model, storage, API and CLI, the execution engine that runs their turns and
+routines on enrolled hosts (Execution, below), and the bot pages with their live stream (Pages,
+below). The container runtime (phase 4) comes later.
 
 **A bot** has a `slug` (`^[a-z0-9][a-z0-9-]{0,47}$`, unique among the account's live bots), a name
 and role, at most one `is_primary` bot per account (its chief of staff), explicit foreground
@@ -4831,6 +4831,46 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `POST /api/bot-turns/{id}/notify` `{"title", "body", "urgency"}` | the turn's host | a `bot_alert` `notification_events` row (conversation `bot-<id>`, link `/bots/<slug>`) and a Web Push, unless the notify policy or quiet hours hold it back (`{"notified": false, "reason"}`); at most 5 a turn (429) |
 | `GET /api/bot-turns/{id}/files` (`?path=`, `?q=`, `?prefix=`), `POST` `{"op": "list"\|"read"\|"search"\|"write"\|"delete", ...}` | the turn's host | its own bot's files |
 | `POST /api/bot-turns/{id}/done` `{"summary"?}`, `.../fail` `{"error"}` | the turn's host | end the turn; a routine's failures count toward its pause |
+
+**Pages** (`internal/web/bots_pages.go`, `bots.html`, `ts/bots.ts` and `ts/bots/`), read through
+the account's read-only role, writing only through the routes above:
+
+- `/bots`, Bots in the page switcher (⌘8): the roster from `bot_status`, the primary bot first
+  with its badge, then the active ones; paused and archived ones fold below. Each shows its emoji
+  (`bots.emoji`, at most 16 characters), name, slug, role, what it is doing (`Idle`, `Queued`,
+  `Running`), its newest message's first line and when (`last_message_preview`,
+  `last_message_at`), its active routines, living pages (`pages`), foreground model and runtime
+  (`V1 Paseo` or `V2 Container`). New bot opens a form: a preset (Blank, Chief of staff,
+  Personal Engineering Manager, Home Monitor, Host / Ops Assistant) fills in a stored template,
+  an emoji and a role; then the slug (from the name), host, foreground and background models
+  (`provider/model`, offered from `provider_models`), runtime, PDW capabilities (read-only
+  `pdw_read` and `skills_read` checked), notifications and quiet hours. It sends `POST /api/bots`.
+- `/bots/{slug}` (`?thread=`; an archived bot by its id, read-only): the chat beside an
+  inspector. The chat shows the thread's last 100 messages, Markdown rendered (raw HTML shown as
+  text) with local times, then follows `GET /api/bots/{id}/stream`: new messages, what the bot is
+  doing, and the running turn's agent's activity, with a link to its live transcript. Its
+  composer (⌘ Enter, and dictation where it is set up) posts to `.../messages`; New thread starts
+  a fresh conversation (the bot keeps its files, so its memory); a switcher moves between threads;
+  Cancel turn cancels the running turn, else the oldest queued one. The inspector's tabs:
+  **Pages** renders each `pages/*.md` with its permalink; **Memory** lists `MEMORY.md`, `USER.md`,
+  `memory/*.md` and other files and searches them all (full text, through `/api/sql`);
+  **Skills** lists the bot's own skills (a `SKILL.md` each in its skills directory; shared skills
+  stay read-only to it);
+  **Routines** lists `bot_routine_status` with Run now, Pause, Resume, Approve, Edit, Delete and
+  each routine's firing log (a gate that found nothing to do, `gate skipped · no model run`, apart
+  from a started turn and its result, a failed gate and a skipped slot), and a form for a new one;
+  **Soul & settings** opens `SOUL.md` and `AGENTS.md` and changes the bot's fields, pauses,
+  resumes or archives it. Any file opens in an editor that reads it (and its revisions) through
+  `/api/sql` and saves with the SHA-256 it read, so it never overwrites a turn's change (409).
+- `/bots/{slug}/pages/{name}`: one living page on its own, with when and by whom (owner, bot,
+  routine, template, or an untrusted external agent) it was last written, and a link back.
+- `GET /api/bots/{id}/stream` (`?thread=`, `?after_event_id=`): Server-Sent Events, as the run
+  page's: `bot` (its state: `label`, queued turns, the active turn, its host, agent, agent status
+  and transcript link), `turns` (the thread's newest 10), `message` (each message, oldest first,
+  with its rendered `html`; its id resumes the stream), `blocks` (the running turn's agent's
+  transcript from the turn's first entry, as the run page renders it), then `ready`, then the same
+  as things change. It listens on `fleet.BotTopic`, the running agent's host's agents and its
+  transcript, subscribed before each read, and resumes from `Last-Event-ID`.
 
 For example, each live bot and its queue: `SELECT slug, status, queued_turns, active_turn_status,
 active_routines, pending_routines FROM bot_status WHERE deleted_at IS NULL ORDER BY slug`.
@@ -5615,6 +5655,8 @@ the account and enrollment routes, the host binaries and the streams (with a hos
 
 - `GET /`: redirects to `/workflows`.
 - `/api/bots/...` and `/api/bot-turns/...`: bots and their turns (Bots, above).
+- `GET /bots`, `GET /bots/{slug}`, `GET /bots/{slug}/pages/{name}` and `GET /api/bots/{id}/stream`:
+  the bot pages and their live stream (Bots, Pages, above).
 - `POST /api/devbox/proposals` `{"repos"?}`: quotes a burst devbox now, by hand. It makes the
   detector's checks (a quote within the per-box spend cap, monthly budget headroom, the active-box
   limit, no other pending proposal) but needs no queue pressure, with no Web Push. 200 `{"proposalId", "provider", "cpus", "ramGiB",

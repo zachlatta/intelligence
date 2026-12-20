@@ -1,0 +1,936 @@
+(() => {
+  // internal/web/ts/api/client.ts
+  class APIError extends Error {
+    status;
+    statusText;
+    body;
+    constructor(message, status, statusText, body) {
+      super(message);
+      this.name = "APIError";
+      this.status = status;
+      this.statusText = statusText;
+      this.body = body;
+    }
+  }
+  async function fetchJSON(method, path, body, opts = {}) {
+    const headers = {};
+    const init = { method, headers };
+    if (body !== undefined) {
+      headers["Content-Type"] = "application/json";
+      init.body = JSON.stringify(body);
+    }
+    if (opts.keepalive !== undefined)
+      init.keepalive = opts.keepalive;
+    if (opts.credentials !== undefined)
+      init.credentials = opts.credentials;
+    if (opts.signal !== undefined)
+      init.signal = opts.signal;
+    const r = await fetch(path, init);
+    if (r.status === 401 && opts.redirectOnUnauthorized) {
+      if (location.pathname !== "/login") {
+        location.href = "/login?next=" + encodeURIComponent(location.pathname);
+      }
+      throw new APIError("signed out", 401, r.statusText ?? "", null);
+    }
+    let rawText = "";
+    let parsed = undefined;
+    if (r.status !== 204) {
+      if (typeof r.text === "function") {
+        rawText = await r.text();
+        if (rawText) {
+          try {
+            parsed = JSON.parse(rawText);
+          } catch {
+            parsed = { error: rawText };
+          }
+        }
+      } else if (typeof r.json === "function") {
+        try {
+          parsed = await r.json();
+        } catch {
+          parsed = undefined;
+        }
+      }
+    }
+    if (!r.ok) {
+      const obj = parsed && typeof parsed === "object" ? parsed : null;
+      const msg = obj && typeof obj.error === "string" && obj.error || obj && typeof obj.message === "string" && obj.message || rawText || `${r.status} ${r.statusText ?? ""}`.trim();
+      throw new APIError(msg, r.status, r.statusText ?? "", parsed ?? rawText);
+    }
+    return parsed === undefined ? {} : parsed;
+  }
+  async function querySQL(query, opts = {}) {
+    const req = opts.limit !== undefined ? { query, limit: opts.limit } : { query };
+    return fetchJSON("POST", "/api/sql", req, {
+      signal: opts.signal,
+      redirectOnUnauthorized: opts.redirectOnUnauthorized
+    });
+  }
+  async function querySQLRows(query, opts = {}) {
+    const res = await querySQL(query, opts);
+    return res.rows || [];
+  }
+
+  // internal/web/ts/api/sse.ts
+  function openSSEStream(url, opts) {
+    const es = new EventSource(url);
+    if (opts.onOpen) {
+      es.onopen = () => {
+        opts.onOpen?.();
+      };
+    }
+    if (opts.onError) {
+      es.onerror = (ev) => {
+        opts.onError?.(ev);
+      };
+    }
+    for (const eventName of opts.events) {
+      es.addEventListener(eventName, (ev) => {
+        const me = ev;
+        const lastEventId = me?.lastEventId || "";
+        const handler = opts.on?.[eventName];
+        if (!opts.onEvent && !handler)
+          return;
+        const data = JSON.parse(me.data);
+        if (opts.onEvent) {
+          opts.onEvent({ type: eventName, data, lastEventId });
+        }
+        if (handler) {
+          handler(data, lastEventId);
+        }
+      });
+    }
+    return {
+      get raw() {
+        return es;
+      },
+      get readyState() {
+        return es.readyState;
+      },
+      close() {
+        es.close();
+      }
+    };
+  }
+
+  // internal/web/ts/bots/logic.ts
+  function slugify(name) {
+    const s = name.normalize("NFKD").replace(/[̀-ͯ]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48).replace(/-+$/g, "");
+    return s || "bot";
+  }
+  function splitModel(v) {
+    const t = v.trim();
+    const i = t.indexOf("/");
+    if (i <= 0)
+      return { provider: "", model: t };
+    return { provider: t.slice(0, i), model: t.slice(i + 1) };
+  }
+  function quietHours(v, browserTz) {
+    if (!v.quietStart || !v.quietEnd)
+      return {};
+    return { start: v.quietStart, end: v.quietEnd, tz: v.quietTz.trim() || browserTz };
+  }
+  function botSpec(v, browserTz = "UTC") {
+    const fg = splitModel(v.model);
+    const bg = splitModel(v.bgModel);
+    return {
+      slug: (v.slug ?? "").trim() || slugify(v.name),
+      name: v.name.trim(),
+      emoji: v.emoji.trim(),
+      role: v.role.trim(),
+      primary: !!v.primary,
+      template: v.template || "blank",
+      provider: fg.provider,
+      model: fg.model,
+      thinking: v.thinking.trim(),
+      bgProvider: bg.provider,
+      bgModel: bg.model,
+      bgThinking: v.bgThinking.trim(),
+      runtime: v.runtime || "paseo",
+      host: v.host,
+      repo: "",
+      repoUrl: "",
+      pdwCapabilities: v.pdwCapabilities,
+      notifyPolicy: v.notifyPolicy || "important",
+      quietHours: quietHours(v, browserTz),
+      files: {}
+    };
+  }
+  function botPatch(v, browserTz = "UTC") {
+    const fg = splitModel(v.model);
+    const bg = splitModel(v.bgModel);
+    return {
+      name: v.name.trim(),
+      emoji: v.emoji.trim(),
+      role: v.role.trim(),
+      provider: fg.provider,
+      model: fg.model,
+      thinking: v.thinking.trim(),
+      bgProvider: bg.provider,
+      bgModel: bg.model,
+      bgThinking: v.bgThinking.trim(),
+      runtime: v.runtime,
+      host: v.host,
+      repo: (v.repo ?? "").trim(),
+      repoUrl: (v.repoUrl ?? "").trim(),
+      pdwCapabilities: v.pdwCapabilities,
+      notifyPolicy: v.notifyPolicy,
+      quietHours: quietHours(v, browserTz)
+    };
+  }
+  function routineSpec(v, browserTz = "UTC") {
+    const spec = {
+      name: v.name.trim(),
+      instructions: v.instructions,
+      gateCommand: v.gateCommand.trim(),
+      overlapPolicy: v.overlapPolicy || "skip",
+      modelClass: v.modelClass || "background",
+      isolatedSession: v.isolatedSession
+    };
+    const max = v.maxConsecutiveFailures.trim();
+    if (max !== "")
+      spec.maxConsecutiveFailures = Number(max);
+    if (v.cadence === "every")
+      spec.every = v.every.trim();
+    else if (v.cadence === "at")
+      spec.at = v.at ? new Date(v.at).toISOString() : "";
+    else {
+      spec.cron = v.cron.trim();
+      spec.tz = v.tz.trim() || browserTz;
+    }
+    return spec;
+  }
+  function localInputValue(iso) {
+    const d = new Date(iso);
+    if (isNaN(d.getTime()))
+      return "";
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+  function sqlLiteral(s) {
+    return "'" + s.replace(/\0/g, "").replace(/'/g, "''") + "'";
+  }
+  function fileQuery(botId, path) {
+    return `SELECT path, content, sha256, revision, origin_class, updated_by, updated_at FROM bot_files WHERE bot_id = ${sqlLiteral(botId)}::uuid AND path = ${sqlLiteral(path)}`;
+  }
+  function revisionsQuery(botId, path) {
+    return `SELECT revision, op, origin_class, actor, at, size_bytes, content FROM bot_file_revisions WHERE bot_id = ${sqlLiteral(botId)}::uuid AND path = ${sqlLiteral(path)} ORDER BY revision DESC LIMIT 50`;
+  }
+  var HIT_START = "\x02";
+  var HIT_STOP = "\x03";
+  function searchQuery(botId, q) {
+    const query = sqlLiteral(q);
+    const opts = sqlLiteral(`StartSel=${HIT_START}, StopSel=${HIT_STOP}, MaxWords=24, MinWords=8, MaxFragments=2`);
+    return `SELECT path, ts_headline('english', content, websearch_to_tsquery('english', ${query}), ${opts}) FROM bot_files
+WHERE bot_id = ${sqlLiteral(botId)}::uuid AND to_tsvector('english'::regconfig, path || ' ' || content) @@ websearch_to_tsquery('english', ${query})
+ORDER BY ts_rank(to_tsvector('english'::regconfig, path || ' ' || content), websearch_to_tsquery('english', ${query})) DESC, path LIMIT 30`;
+  }
+  function highlightSegments(headline) {
+    const out = [];
+    let rest = headline;
+    while (rest) {
+      const a = rest.indexOf(HIT_START);
+      if (a < 0) {
+        out.push({ text: rest, hit: false });
+        break;
+      }
+      if (a > 0)
+        out.push({ text: rest.slice(0, a), hit: false });
+      const b = rest.indexOf(HIT_STOP, a + 1);
+      const end = b < 0 ? rest.length : b;
+      out.push({ text: rest.slice(a + 1, end), hit: true });
+      rest = b < 0 ? "" : rest.slice(b + 1);
+    }
+    return out.filter((s) => s.text !== "");
+  }
+  var SKILLS_DIR = "skills";
+  function newFilePath(kind, name) {
+    const n = name.trim().replace(/\.md$/i, "").replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^[-.]+|-+$/g, "");
+    if (!n)
+      return "";
+    switch (kind) {
+      case "pages":
+        return `pages/${n}.md`;
+      case "memory":
+        return `memory/${n}.md`;
+      case "skills":
+        return [SKILLS_DIR, n.toLowerCase(), "SKILL.md"].join("/");
+    }
+    return "";
+  }
+  function newFileContent(kind, name) {
+    const title = name.trim().replace(/\.md$/i, "");
+    if (kind === "skills")
+      return `# ${title}
+
+When to use this skill, and how.
+`;
+    return `# ${title}
+
+`;
+  }
+  function cancelTarget(state, turns) {
+    if (state.activeTurnId)
+      return state.activeTurnId;
+    const queued = turns.filter((t) => t.status === "queued");
+    return queued.length ? queued[queued.length - 1]?.id ?? "" : "";
+  }
+  function stateText(s) {
+    if (s.label === "Running")
+      return s.agentStatus === "running" ? "Running · thinking…" : "Running";
+    if (s.label === "Queued")
+      return s.queuedTurns > 1 ? `Queued (${s.queuedTurns})` : "Queued";
+    return s.label;
+  }
+
+  class MessageLog {
+    seen = new Set;
+    constructor(ids = []) {
+      for (const id of ids)
+        this.seen.add(id);
+    }
+    add(id) {
+      if (this.seen.has(id))
+        return false;
+      this.seen.add(id);
+      return true;
+    }
+    get size() {
+      return this.seen.size;
+    }
+  }
+  function streamURL(botId, threadId, after) {
+    const q = new URLSearchParams({ thread: threadId });
+    if (after > 0)
+      q.set("after_event_id", String(after));
+    return `/api/bots/${encodeURIComponent(botId)}/stream?${q.toString()}`;
+  }
+
+  // internal/web/ts/bots/chat.ts
+  function author(m) {
+    if (m.role === "user")
+      return m.originClass === "external_untrusted" ? "agent" : "You";
+    if (m.role === "bot")
+      return m.originClass === "routine" ? "Bot · routine" : "Bot";
+    return "System";
+  }
+  function messageElement(m) {
+    const el = document.createElement("article");
+    el.className = `msg ${m.role}${m.originClass === "routine" ? " routine" : ""}`;
+    el.dataset.messageId = String(m.id);
+    const head = document.createElement("header");
+    const who = document.createElement("span");
+    who.textContent = author(m);
+    const time = document.createElement("time");
+    time.dateTime = m.createdAt;
+    time.dataset.format = "short";
+    time.title = m.createdAt;
+    time.textContent = m.createdAt;
+    head.append(who, time);
+    const body = document.createElement("div");
+    body.className = "md";
+    body.innerHTML = m.html;
+    el.append(head, body);
+    return el;
+  }
+  function mountBotChat(root, opts) {
+    const say = opts.say ?? (() => {});
+    const go = opts.go ?? ((url) => location.href = url);
+    const log = root.querySelector("#bot-chat");
+    const stateEl = root.querySelector("#bot-state");
+    const cancel = root.querySelector("[data-cancel-turn]");
+    const live = root.querySelector("#bot-live");
+    const liveBlocks = live?.querySelector("[data-live-blocks]") ?? null;
+    const liveLink = live?.querySelector("[data-live-link]") ?? null;
+    const liveLabel = live?.querySelector("[data-live-label]") ?? null;
+    const labels = root.querySelectorAll("[data-bot-label]");
+    const seen = new MessageLog([...root.querySelectorAll("#bot-chat [data-message-id]")].map((el) => Number(el.dataset.messageId)));
+    let state = null;
+    let turns = [];
+    let liveAgent = "";
+    const follow = () => {
+      if (log)
+        log.scrollTop = log.scrollHeight;
+    };
+    follow();
+    const showState = () => {
+      if (!state)
+        return;
+      if (stateEl)
+        stateEl.textContent = stateText(state);
+      labels.forEach((el) => {
+        el.textContent = state?.label ?? "";
+        el.className = "badge" + (state?.label === "Running" ? " green" : state?.label === "Queued" ? " orange" : "");
+      });
+      if (cancel)
+        cancel.hidden = cancelTarget(state, turns) === "";
+      const running = state.label === "Running" && state.agentId !== "";
+      if (live)
+        live.hidden = !running;
+      if (liveLink && state.agentUrl)
+        liveLink.href = state.agentUrl;
+      if (liveLabel)
+        liveLabel.textContent = state.agentStatus === "running" ? "Working · thinking…" : "Working";
+      if (!running && liveBlocks) {
+        liveBlocks.replaceChildren();
+        liveAgent = "";
+      }
+    };
+    const addMessage = (m) => {
+      if (m.threadId !== opts.threadId || !seen.add(m.id))
+        return;
+      log?.querySelector("[data-empty-chat]")?.remove();
+      log?.append(messageElement(m));
+      follow();
+    };
+    const showBlocks = (b) => {
+      if (!liveBlocks)
+        return;
+      if (b.reset || b.agentId !== liveAgent) {
+        liveBlocks.replaceChildren();
+        liveAgent = b.agentId;
+      }
+      for (const el of [...liveBlocks.querySelectorAll("[data-seq]")]) {
+        if (Number(el.dataset.seq) >= b.from)
+          el.remove();
+      }
+      for (const blk of b.blocks) {
+        const div = document.createElement("div");
+        div.dataset.seq = String(blk.seq);
+        div.innerHTML = blk.html;
+        liveBlocks.append(div);
+      }
+      liveBlocks.scrollIntoView?.({ block: "nearest" });
+    };
+    const stream = openSSEStream(streamURL(opts.botId, opts.threadId, opts.after), {
+      events: ["bot", "turns", "message", "blocks", "ready"],
+      on: {
+        bot: (s) => {
+          state = s;
+          showState();
+        },
+        ready: (s) => {
+          state = s;
+          showState();
+        },
+        turns: (t) => {
+          turns = t.turns;
+          showState();
+        },
+        message: addMessage,
+        blocks: showBlocks
+      }
+    });
+    const composer = root.querySelector("#bot-composer");
+    composer?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const box = composer.querySelector("textarea[name=text]");
+      const send = composer.querySelector("button[type=submit]");
+      const text = box?.value.trim() ?? "";
+      if (!text || !box)
+        return;
+      if (send)
+        send.disabled = true;
+      try {
+        await fetchJSON("POST", `/api/bots/${encodeURIComponent(opts.botId)}/messages`, { text, threadId: opts.threadId }, { redirectOnUnauthorized: true });
+        box.value = "";
+        say("");
+      } catch (err) {
+        say(err instanceof Error ? err.message : String(err), true);
+      } finally {
+        if (send)
+          send.disabled = false;
+      }
+    });
+    root.querySelector("[data-new-thread]")?.addEventListener("click", async () => {
+      try {
+        const th = await fetchJSON("POST", `/api/bots/${encodeURIComponent(opts.botId)}/threads`, { title: "" }, { redirectOnUnauthorized: true });
+        go(`/bots/${encodeURIComponent(opts.slug)}?thread=${encodeURIComponent(th.id)}`);
+      } catch (err) {
+        say(err instanceof Error ? err.message : String(err), true);
+      }
+    });
+    root.querySelector("[data-thread-switch]")?.addEventListener("change", (e) => {
+      const v = e.target.value;
+      go(`/bots/${encodeURIComponent(opts.slug)}?thread=${encodeURIComponent(v)}`);
+    });
+    cancel?.addEventListener("click", async () => {
+      const id = state ? cancelTarget(state, turns) : "";
+      if (!id)
+        return;
+      cancel.disabled = true;
+      try {
+        await fetchJSON("POST", `/api/bots/${encodeURIComponent(opts.botId)}/turns/${encodeURIComponent(id)}/cancel`, {}, { redirectOnUnauthorized: true });
+        say("Turn canceled.");
+      } catch (err) {
+        say(err instanceof Error ? err.message : String(err), true);
+      } finally {
+        cancel.disabled = false;
+      }
+    });
+    return {
+      close: () => stream.close(),
+      get state() {
+        return state;
+      }
+    };
+  }
+
+  // internal/web/ts/bots/inspector.ts
+  var browserTz = () => Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  var message = (err) => err instanceof Error ? err.message : String(err);
+  function value(form, name) {
+    const el = form.elements.namedItem(name);
+    if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement)
+      return el.value;
+    return "";
+  }
+  function checked(form, name) {
+    const el = form.elements.namedItem(name);
+    return el instanceof HTMLInputElement && el.checked;
+  }
+  function botFormValues(form) {
+    const preset = form.querySelector("select[name=preset]");
+    const opt = preset?.selectedOptions[0];
+    return {
+      name: value(form, "name"),
+      emoji: value(form, "emoji"),
+      slug: value(form, "slug"),
+      role: value(form, "role"),
+      template: opt?.dataset.template ?? "",
+      primary: checked(form, "primary"),
+      model: value(form, "model"),
+      thinking: value(form, "thinking"),
+      bgModel: value(form, "bgModel"),
+      bgThinking: value(form, "bgThinking"),
+      runtime: value(form, "runtime"),
+      host: value(form, "host"),
+      pdwCapabilities: [...form.querySelectorAll("input[name=pdwCapabilities]:checked")].map((c) => c.value),
+      notifyPolicy: value(form, "notifyPolicy"),
+      quietStart: value(form, "quietStart"),
+      quietEnd: value(form, "quietEnd"),
+      quietTz: value(form, "quietTz"),
+      repo: value(form, "repo"),
+      repoUrl: value(form, "repoUrl")
+    };
+  }
+  function routineFormValues(form) {
+    return {
+      name: value(form, "name"),
+      instructions: value(form, "instructions"),
+      cadence: form.querySelector("[name=cadence]:checked")?.value ?? "cron",
+      cron: value(form, "cron"),
+      tz: value(form, "tz"),
+      every: value(form, "every"),
+      at: value(form, "at"),
+      gateCommand: value(form, "gateCommand"),
+      overlapPolicy: value(form, "overlapPolicy"),
+      modelClass: value(form, "modelClass"),
+      maxConsecutiveFailures: value(form, "maxConsecutiveFailures"),
+      isolatedSession: checked(form, "isolatedSession")
+    };
+  }
+  function selectTab(root, tab) {
+    const tabs = [...root.querySelectorAll("[data-tab]")];
+    if (!tabs.some((t) => t.dataset.tab === tab))
+      return;
+    for (const t of tabs)
+      t.setAttribute("aria-selected", String(t.dataset.tab === tab));
+    for (const p of root.querySelectorAll("[data-panel]"))
+      p.hidden = p.dataset.panel !== tab;
+  }
+  function mountInspector(root, botId, say, reload = () => location.reload()) {
+    const base = `/api/bots/${encodeURIComponent(botId)}`;
+    root.querySelectorAll("[data-tab]").forEach((t) => t.addEventListener("click", () => {
+      selectTab(root, t.dataset.tab ?? "");
+      history.replaceState(null, "", "#" + (t.dataset.tab ?? ""));
+    }));
+    const hash = location.hash.replace(/^#/, "");
+    if (hash)
+      selectTab(root, hash);
+    root.querySelectorAll("[data-show-page]").forEach((b) => b.addEventListener("click", () => {
+      for (const a of root.querySelectorAll("[data-page-name]"))
+        a.hidden = a.dataset.pageName !== b.dataset.showPage;
+    }));
+    const editor = root.querySelector("#bot-editor");
+    const text = editor?.querySelector("[data-editor-text]") ?? null;
+    const pathEl = editor?.querySelector("[data-editor-path]") ?? null;
+    const metaEl = editor?.querySelector("[data-editor-meta]") ?? null;
+    const revs = editor?.querySelector("[data-editor-revisions]") ?? null;
+    let open = null;
+    const show = (f, content, meta) => {
+      open = f;
+      if (pathEl)
+        pathEl.textContent = f.path;
+      if (metaEl)
+        metaEl.textContent = meta;
+      if (text)
+        text.value = content;
+      revs?.replaceChildren();
+      if (editor) {
+        editor.hidden = false;
+        editor.scrollIntoView?.({ block: "nearest" });
+      }
+    };
+    const openFile = async (path) => {
+      try {
+        const rows = await querySQLRows(fileQuery(botId, path), { redirectOnUnauthorized: true });
+        const r = rows[0];
+        if (!r) {
+          say(`${path} is gone.`, true);
+          return;
+        }
+        show({ path, sha256: String(r[2]) }, String(r[1] ?? ""), `revision ${String(r[3])} · by ${String(r[4])}`);
+      } catch (err) {
+        say(message(err), true);
+      }
+    };
+    root.addEventListener("click", (e) => {
+      const b = e.target?.closest("[data-file-path]");
+      if (b?.dataset.filePath)
+        openFile(b.dataset.filePath);
+    });
+    root.querySelectorAll("[data-new-file-go]").forEach((b) => b.addEventListener("click", () => {
+      const kind = b.dataset.newFileGo ?? "";
+      const input = root.querySelector(`input[data-new-file="${kind}"]`);
+      const path = newFilePath(kind, input?.value ?? "");
+      if (!path) {
+        say("Give it a name first.", true);
+        return;
+      }
+      show({ path, sha256: "new" }, newFileContent(kind, input?.value ?? ""), "new file");
+    }));
+    editor?.querySelector("[data-editor-close]")?.addEventListener("click", () => {
+      editor.hidden = true;
+      open = null;
+    });
+    editor?.querySelector("[data-editor-save]")?.addEventListener("click", async () => {
+      if (!open || !text)
+        return;
+      try {
+        await fetchJSON("PUT", `${base}/files`, { path: open.path, content: text.value, expectSha256: open.sha256 }, { redirectOnUnauthorized: true });
+        say(`Saved ${open.path}.`);
+        reload();
+      } catch (err) {
+        say(message(err), true);
+      }
+    });
+    editor?.querySelector("[data-editor-delete]")?.addEventListener("click", async () => {
+      if (!open || open.sha256 === "new" || !confirm(`Delete ${open.path}? Its revisions stay.`))
+        return;
+      try {
+        await fetchJSON("DELETE", `${base}/files`, { path: open.path }, { redirectOnUnauthorized: true });
+        reload();
+      } catch (err) {
+        say(message(err), true);
+      }
+    });
+    editor?.querySelector("[data-editor-history]")?.addEventListener("click", async () => {
+      if (!open || !revs)
+        return;
+      try {
+        const rows = await querySQLRows(revisionsQuery(botId, open.path), { redirectOnUnauthorized: true });
+        revs.replaceChildren(...rows.map((r) => {
+          const li = document.createElement("li");
+          const b = document.createElement("button");
+          b.type = "button";
+          b.className = "btn sm";
+          b.textContent = `rev ${String(r[0])}`;
+          b.addEventListener("click", () => {
+            if (text)
+              text.value = String(r[6] ?? "");
+          });
+          const t = document.createElement("time");
+          t.dateTime = String(r[4]);
+          t.dataset.format = "short";
+          t.textContent = String(r[4]);
+          const meta = document.createElement("span");
+          meta.className = "meta";
+          meta.textContent = ` ${String(r[1])} by ${String(r[2])} (${String(r[3])}) · ${String(r[5])} bytes · `;
+          li.append(b, meta, t);
+          return li;
+        }));
+        if (!rows.length)
+          revs.textContent = "No revisions.";
+      } catch (err) {
+        say(message(err), true);
+      }
+    });
+    const q = root.querySelector("#bot-memory-q");
+    const hits = root.querySelector("#bot-memory-hits");
+    const search = async () => {
+      if (!q || !hits)
+        return;
+      const term = q.value.trim();
+      if (!term) {
+        hits.replaceChildren();
+        return;
+      }
+      try {
+        const rows = await querySQLRows(searchQuery(botId, term), { redirectOnUnauthorized: true });
+        hits.replaceChildren(...rows.map((r) => {
+          const li = document.createElement("li");
+          const b = document.createElement("button");
+          b.type = "button";
+          b.className = "link";
+          b.dataset.filePath = String(r[0]);
+          b.textContent = String(r[0]);
+          const snip = document.createElement("div");
+          snip.className = "meta";
+          for (const seg of highlightSegments(String(r[1] ?? ""))) {
+            if (seg.hit) {
+              const m = document.createElement("mark");
+              m.textContent = seg.text;
+              snip.append(m);
+            } else
+              snip.append(seg.text);
+          }
+          li.append(b, snip);
+          return li;
+        }));
+        if (!rows.length)
+          hits.textContent = "Nothing matches.";
+      } catch (err) {
+        say(message(err), true);
+      }
+    };
+    root.querySelector("[data-memory-search]")?.addEventListener("click", () => void search());
+    q?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        search();
+      }
+    });
+    const rform = root.querySelector("[data-routine-form]");
+    if (rform)
+      mountRoutineForm(rform, base, say, reload);
+    root.querySelectorAll("[data-routine-action]").forEach((b) => b.addEventListener("click", async () => {
+      if (b.dataset.confirm && !confirm(b.dataset.confirm))
+        return;
+      const id = encodeURIComponent(b.dataset.routineId ?? "");
+      const action = b.dataset.routineAction;
+      b.disabled = true;
+      try {
+        if (action === "run") {
+          await fetchJSON("POST", `${base}/routines/${id}/run`, {}, { redirectOnUnauthorized: true });
+          say("Queued: its turn shows in the chat.");
+        } else if (action === "approve") {
+          await fetchJSON("POST", `${base}/routines/${id}/approve`, {}, { redirectOnUnauthorized: true });
+        } else if (action === "pause" || action === "resume") {
+          await fetchJSON("PUT", `${base}/routines/${id}`, { status: action === "pause" ? "paused" : "active" }, { redirectOnUnauthorized: true });
+        } else if (action === "delete") {
+          await fetchJSON("DELETE", `${base}/routines/${id}`, undefined, { redirectOnUnauthorized: true });
+        }
+        if (action !== "run")
+          reload();
+      } catch (err) {
+        say(message(err), true);
+      } finally {
+        b.disabled = false;
+      }
+    }));
+    root.querySelectorAll("[data-routine-edit]").forEach((b) => b.addEventListener("click", () => {
+      if (!rform)
+        return;
+      fillRoutineForm(rform, b.dataset);
+      rform.scrollIntoView?.({ block: "nearest" });
+    }));
+    const settings = root.querySelector("[data-bot-settings]");
+    settings?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        await fetchJSON("PUT", base, botPatch(botFormValues(settings), browserTz()), { redirectOnUnauthorized: true });
+        say("Saved.");
+        reload();
+      } catch (err) {
+        say(message(err), true);
+      }
+    });
+    root.querySelectorAll("[data-bot-action]").forEach((b) => b.addEventListener("click", async () => {
+      if (b.dataset.confirm && !confirm(b.dataset.confirm))
+        return;
+      try {
+        if (b.dataset.botAction === "archive") {
+          await fetchJSON("DELETE", base, undefined, { redirectOnUnauthorized: true });
+          location.href = "/bots";
+          return;
+        }
+        await fetchJSON("PUT", base, { status: b.dataset.botAction === "pause" ? "paused" : "active" }, { redirectOnUnauthorized: true });
+        reload();
+      } catch (err) {
+        say(message(err), true);
+      }
+    }));
+  }
+  function showCadence(form) {
+    const kind = form.querySelector("[name=cadence]:checked")?.value ?? "cron";
+    form.querySelectorAll("[data-cadence]").forEach((el) => {
+      el.hidden = el.dataset.cadence !== kind;
+    });
+  }
+  function setValue(form, name, v) {
+    const el = form.elements.namedItem(name);
+    if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement)
+      el.value = v;
+  }
+  function fillRoutineForm(form, d) {
+    setValue(form, "id", d.routineEdit ?? "");
+    setValue(form, "name", d.name ?? "");
+    setValue(form, "instructions", d.instructions ?? "");
+    setValue(form, "cron", d.cron ?? "");
+    setValue(form, "tz", d.tz ?? "");
+    setValue(form, "every", d.every ?? "");
+    setValue(form, "at", d.at ? localInputValue(d.at) : "");
+    setValue(form, "gateCommand", d.gate ?? "");
+    setValue(form, "overlapPolicy", d.overlap ?? "skip");
+    setValue(form, "modelClass", d.modelClass ?? "background");
+    setValue(form, "maxConsecutiveFailures", d.maxFailures ?? "3");
+    const iso = form.elements.namedItem("isolatedSession");
+    if (iso instanceof HTMLInputElement)
+      iso.checked = d.isolated === "true";
+    const kind = d.cron ? "cron" : d.every ? "every" : d.at ? "at" : "cron";
+    form.querySelectorAll("[name=cadence]").forEach((r) => r.checked = r.value === kind);
+    const title = form.querySelector("[data-routine-form-title]");
+    if (title)
+      title.textContent = `Edit ${d.name ?? "routine"}`;
+    showCadence(form);
+  }
+  function mountRoutineForm(form, base, say, reload) {
+    form.querySelectorAll("[name=cadence]").forEach((r) => r.addEventListener("change", () => showCadence(form)));
+    showCadence(form);
+    const tz = form.elements.namedItem("tz");
+    if (tz instanceof HTMLInputElement)
+      tz.placeholder = browserTz();
+    form.addEventListener("reset", () => {
+      const title = form.querySelector("[data-routine-form-title]");
+      if (title)
+        title.textContent = "New routine";
+      setTimeout(() => showCadence(form));
+    });
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const id = value(form, "id");
+      const spec = routineSpec(routineFormValues(form), browserTz());
+      try {
+        if (id)
+          await fetchJSON("PUT", `${base}/routines/${encodeURIComponent(id)}`, spec, { redirectOnUnauthorized: true });
+        else
+          await fetchJSON("POST", `${base}/routines`, spec, { redirectOnUnauthorized: true });
+        reload();
+      } catch (err) {
+        say(message(err), true);
+      }
+    });
+  }
+
+  // internal/web/ts/bots/roster.ts
+  function mountRoster(root, say, go = (u) => location.href = u) {
+    const form = root.querySelector("form[data-bot-form=create]");
+    if (!form)
+      return;
+    const toggles = root.querySelectorAll("[data-bots-new]");
+    const setOpen = (open) => {
+      form.hidden = !open;
+      toggles.forEach((t) => t.setAttribute("aria-expanded", String(open)));
+      if (open)
+        form.querySelector("input[name=name]")?.focus();
+    };
+    toggles.forEach((t) => t.addEventListener("click", () => setOpen(form.hidden === true)));
+    const field = (name) => form.querySelector(`[name=${name}]`);
+    const name = field("name");
+    const slug = field("slug");
+    const emoji = field("emoji");
+    const role = field("role");
+    const preset = field("preset");
+    let slugEdited = false;
+    slug?.addEventListener("input", () => slugEdited = slug.value !== "");
+    name?.addEventListener("input", () => {
+      if (slug && !slugEdited)
+        slug.value = slugify(name.value);
+    });
+    let lastRole = "";
+    const applyPreset = () => {
+      const opt = preset?.selectedOptions[0];
+      if (!opt)
+        return;
+      if (emoji)
+        emoji.value = opt.dataset.emoji ?? "";
+      if (role && (role.value === "" || role.value === lastRole))
+        role.value = opt.dataset.role ?? "";
+      lastRole = opt.dataset.role ?? "";
+      if (name && !name.value)
+        name.placeholder = opt.textContent ?? "";
+    };
+    preset?.addEventListener("change", applyPreset);
+    applyPreset();
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const submit = form.querySelector("button[type=submit]");
+      if (submit)
+        submit.disabled = true;
+      say("Making it…");
+      try {
+        const b = await fetchJSON("POST", "/api/bots", botSpec(botFormValues(form), Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"), { redirectOnUnauthorized: true });
+        go("/bots/" + encodeURIComponent(b.slug));
+      } catch (err) {
+        say(err instanceof Error ? err.message : String(err), true);
+        if (submit)
+          submit.disabled = false;
+      }
+    });
+  }
+
+  // internal/web/ts/bots.ts
+  function say(text, warn) {
+    const progress = document.getElementById("progress");
+    if (!progress) {
+      if (warn)
+        alert(text);
+      return;
+    }
+    progress.textContent = text;
+    progress.className = warn ? "progress warn" : "progress meta";
+  }
+  function start() {
+    const main = document.querySelector("main[data-page]");
+    if (!main)
+      return;
+    if (main.dataset.page === "bots") {
+      mountRoster(main, say);
+      return;
+    }
+    if (main.dataset.page !== "bot")
+      return;
+    const botId = main.dataset.botId ?? "";
+    mountInspector(main, botId, say);
+    if (main.hasAttribute("data-archived"))
+      return;
+    mountBotChat(main, {
+      botId,
+      slug: main.dataset.botSlug ?? "",
+      threadId: main.dataset.threadId ?? "",
+      after: Number(main.dataset.after ?? "0"),
+      say
+    });
+    const composer = document.getElementById("bot-composer");
+    const text = document.getElementById("bot-text");
+    const mic = document.getElementById("dictate");
+    const tokenPath = composer?.dataset.dictation;
+    const dictation = window.dictation;
+    if (tokenPath && text && mic && composer instanceof HTMLFormElement && dictation) {
+      dictation({
+        text,
+        tokenPath,
+        mic,
+        row: composer,
+        label: () => "Send",
+        send: () => composer.requestSubmit(),
+        warn: (m) => say(m, true)
+      });
+    }
+  }
+  if (document.readyState === "complete")
+    start();
+  else
+    document.addEventListener("DOMContentLoaded", start);
+})();

@@ -652,3 +652,39 @@ func TestTokensNeedScopeAllAndLeaveProtectedBotsAlone(t *testing.T) {
 		t.Fatalf("token write to an ordinary bot: %v", err)
 	}
 }
+
+// TestEmojiIsOneShortLine: a bot's emoji is kept as given (trimmed), changed by a patch, cleared
+// with an empty one, readable through bot_status, and refused when long or multi-line.
+func TestEmojiIsOneShortLine(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	sp := spec("helper")
+	sp.Emoji = " 🛠️ "
+	b, err := f.s.Create(f.ctx, f.ann, owner, sp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.Emoji != "🛠️" {
+		t.Fatalf("emoji = %q", b.Emoji)
+	}
+	var viewed string
+	if err := f.d.Owner.QueryRow(f.ctx, `SELECT emoji FROM bot_status WHERE id = $1`, b.ID).Scan(&viewed); err != nil || viewed != "🛠️" {
+		t.Fatalf("bot_status emoji = %q, %v", viewed, err)
+	}
+	moon := "🌙"
+	if b, err = f.s.Update(f.ctx, f.ann, owner, "helper", Patch{Emoji: &moon}); err != nil || b.Emoji != moon {
+		t.Fatalf("update = %+v, %v", b, err)
+	}
+	empty := ""
+	if b, err = f.s.Update(f.ctx, f.ann, owner, "helper", Patch{Emoji: &empty}); err != nil || b.Emoji != "" {
+		t.Fatalf("clear = %+v, %v", b, err)
+	}
+	long := strings.Repeat("x", 17)
+	if _, err := f.s.Update(f.ctx, f.ann, owner, "helper", Patch{Emoji: &long}); Status(err) != 400 {
+		t.Fatalf("long emoji = %v", err)
+	}
+	sp = spec("other")
+	sp.Emoji = "a\nb"
+	_, err = f.s.Create(f.ctx, f.ann, owner, sp)
+	wantStatus(t, err, 400)
+}

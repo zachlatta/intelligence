@@ -51,6 +51,30 @@ func (a *app) botRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/bot-turns/{id}/fail", a.hostWrite(a.botTurnFail))
 }
 
+// botThreadRequest is POST /api/bots/{id}/threads.
+type botThreadRequest struct {
+	Title string `json:"title"`
+}
+
+// botMessageRequest is POST /api/bots/{id}/messages; an empty threadId is the default thread.
+type botMessageRequest struct {
+	Text     string `json:"text"`
+	ThreadID string `json:"threadId"`
+}
+
+// botFileRequest is PUT /api/bots/{id}/files: expectSha256 is the content's SHA-256 the writer
+// read ("new": the file must not exist yet; empty: overwrite whatever is there).
+type botFileRequest struct {
+	Path         string `json:"path"`
+	Content      string `json:"content"`
+	ExpectSHA256 string `json:"expectSha256"`
+}
+
+// botRunResponse is POST /api/bots/{id}/routines/{rid}/run's answer.
+type botRunResponse struct {
+	TurnID string `json:"turnId"`
+}
+
 // botHandler serves one bot route for account as actor.
 type botHandler func(account int64, actor bot.Actor) http.HandlerFunc
 
@@ -207,9 +231,7 @@ func (a *app) deleteBot(account int64, actor bot.Actor) http.HandlerFunc {
 // createBotThread: POST /api/bots/{id}/threads {"title"}: 201 the thread.
 func (a *app) createBotThread(account int64, actor bot.Actor) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			Title string `json:"title"`
-		}
+		var req botThreadRequest
 		if !decodeBot(w, r, &req) {
 			return
 		}
@@ -226,10 +248,7 @@ func (a *app) createBotThread(account int64, actor bot.Actor) http.HandlerFunc {
 // turn queued to answer it.
 func (a *app) postBotMessage(account int64, actor bot.Actor) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			Text     string `json:"text"`
-			ThreadID string `json:"threadId"`
-		}
+		var req botMessageRequest
 		if !decodeBot(w, r, &req) {
 			return
 		}
@@ -247,11 +266,7 @@ func (a *app) postBotMessage(account int64, actor bot.Actor) http.HandlerFunc {
 // (without content). expectSha256 "new" means the file must not exist yet.
 func (a *app) putBotFile(account int64, actor bot.Actor) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			Path         string `json:"path"`
-			Content      string `json:"content"`
-			ExpectSHA256 string `json:"expectSha256"`
-		}
+		var req botFileRequest
 		if !decodeBot(w, r, &req) {
 			return
 		}
@@ -358,7 +373,7 @@ func (a *app) runBotRoutine(account int64, actor bot.Actor) http.HandlerFunc {
 			return
 		}
 		a.botEngine.Kick()
-		botJSON(w, http.StatusCreated, map[string]string{"turnId": turn})
+		botJSON(w, http.StatusCreated, botRunResponse{TurnID: turn})
 	}
 }
 

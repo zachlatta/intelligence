@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 
+	"github.com/zachlatta/intelligence/internal/bot"
 	"github.com/zachlatta/intelligence/internal/devbox"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/workflow"
@@ -68,6 +69,25 @@ var apiTypeRegistry = []tsNamedType{
 	{tsName: "RunStreamBlock", goType: reflect.TypeFor[runStreamBlock]()},
 	{tsName: "RunStreamBlocks", goType: reflect.TypeFor[runStreamBlocks]()},
 
+	// Bots (internal/bot; README, Bots) and the bot page's stream (GET /api/bots/{id}/stream)
+	{tsName: "BotQuietHours", goType: reflect.TypeFor[bot.QuietHours]()},
+	{tsName: "BotSpec", goType: reflect.TypeFor[bot.Spec]()},
+	{tsName: "BotPatch", goType: reflect.TypeFor[bot.Patch]()},
+	{tsName: "Bot", goType: reflect.TypeFor[bot.Bot]()},
+	{tsName: "BotThread", goType: reflect.TypeFor[bot.Thread]()},
+	{tsName: "BotMessage", goType: reflect.TypeFor[bot.Message]()},
+	{tsName: "BotFile", goType: reflect.TypeFor[bot.File]()},
+	{tsName: "BotRoutineSpec", goType: reflect.TypeFor[bot.RoutineSpec]()},
+	{tsName: "BotRoutine", goType: reflect.TypeFor[bot.Routine]()},
+	{tsName: "BotThreadRequest", goType: reflect.TypeFor[botThreadRequest]()},
+	{tsName: "BotMessageRequest", goType: reflect.TypeFor[botMessageRequest]()},
+	{tsName: "BotFileRequest", goType: reflect.TypeFor[botFileRequest]()},
+	{tsName: "BotRunResponse", goType: reflect.TypeFor[botRunResponse]()},
+	{tsName: "BotStreamState", goType: reflect.TypeFor[botStreamState]()},
+	{tsName: "BotStreamMessage", goType: reflect.TypeFor[botStreamMessage]()},
+	{tsName: "BotStreamTurn", goType: reflect.TypeFor[botStreamTurn]()},
+	{tsName: "BotStreamTurns", goType: reflect.TypeFor[botStreamTurns]()},
+
 	// Burst devbox proposal & management APIs
 	{tsName: "DevboxRepoSpec", goType: reflect.TypeFor[devbox.RepoSpec]()},
 	{tsName: "DevboxReadinessCheck", goType: reflect.TypeFor[hostclient.ReadinessCheck]()},
@@ -90,6 +110,17 @@ var apiTypeRegistry = []tsNamedType{
 }
 
 var apiSSEStreams = []tsSSEStreamSpec{
+	{
+		unionName: "BotSSEEvent",
+		mapName:   "BotSSEEventMap",
+		variants: []tsSSEVariant{
+			{eventName: "bot", dataType: "BotStreamState"},
+			{eventName: "turns", dataType: "BotStreamTurns"},
+			{eventName: "message", dataType: "BotStreamMessage"},
+			{eventName: "blocks", dataType: "RunStreamBlocks"},
+			{eventName: "ready", dataType: "BotStreamState"},
+		},
+	},
 	{
 		unionName: "RunSSEEvent",
 		mapName:   "RunSSEEventMap",

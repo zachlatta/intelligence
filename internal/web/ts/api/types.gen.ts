@@ -178,6 +178,220 @@ export interface RunStreamBlocks {
   blocks: RunStreamBlock[];
 }
 
+export interface BotQuietHours {
+  start?: string;
+  end?: string;
+  tz?: string;
+}
+
+export interface BotSpec {
+  slug: string;
+  name: string;
+  emoji: string;
+  role: string;
+  primary: boolean;
+  template: string;
+  provider: string;
+  model: string;
+  thinking: string;
+  bgProvider: string;
+  bgModel: string;
+  bgThinking: string;
+  runtime: string;
+  host: string;
+  repo: string;
+  repoUrl: string;
+  pdwCapabilities: string[];
+  notifyPolicy: string;
+  quietHours?: BotQuietHours | null;
+  files: Record<string, string>;
+}
+
+export interface BotPatch {
+  name?: string | null;
+  emoji?: string | null;
+  role?: string | null;
+  primary?: boolean | null;
+  status?: string | null;
+  provider?: string | null;
+  model?: string | null;
+  thinking?: string | null;
+  bgProvider?: string | null;
+  bgModel?: string | null;
+  bgThinking?: string | null;
+  runtime?: string | null;
+  host?: string | null;
+  repo?: string | null;
+  repoUrl?: string | null;
+  pdwCapabilities?: string[] | null;
+  notifyPolicy?: string | null;
+  quietHours?: BotQuietHours | null;
+}
+
+export interface Bot {
+  id: string;
+  slug: string;
+  name: string;
+  emoji: string;
+  role: string;
+  primary: boolean;
+  template: string;
+  status: string;
+  provider: string;
+  model: string;
+  thinking: string;
+  bgProvider: string;
+  bgModel: string;
+  bgThinking: string;
+  runtime: string;
+  host: string;
+  repo: string;
+  repoUrl: string;
+  pdwCapabilities: string[];
+  notifyPolicy: string;
+  quietHours: unknown;
+  createdBy: string;
+  createdByAgentTokenId?: string | null;
+  createdAt: string;
+  updatedAt: string;
+  defaultThreadId: string;
+}
+
+export interface BotThread {
+  id: string;
+  botId: string;
+  title: string;
+  default: boolean;
+  createdAt: string;
+}
+
+export interface BotMessage {
+  id: number;
+  botId: string;
+  threadId: string;
+  role: string;
+  originClass: string;
+  author: string;
+  body: string;
+  turnId?: string;
+  createdAt: string;
+}
+
+export interface BotFile {
+  id: string;
+  botId: string;
+  path: string;
+  content?: string;
+  size: number;
+  sha256: string;
+  originClass: string;
+  revision: number;
+  updatedBy: string;
+  updatedAt: string;
+}
+
+export interface BotRoutineSpec {
+  name?: string | null;
+  instructions?: string | null;
+  cron?: string | null;
+  every?: string | null;
+  at?: string | null;
+  tz?: string | null;
+  gateCommand?: string | null;
+  isolatedSession?: boolean | null;
+  overlapPolicy?: string | null;
+  modelClass?: string | null;
+  maxConsecutiveFailures?: number | null;
+  status?: string | null;
+}
+
+export interface BotRoutine {
+  id: string;
+  botId: string;
+  name: string;
+  instructions: string;
+  cron?: string;
+  everySeconds?: number | null;
+  runAt?: string;
+  tz: string;
+  gateCommand: string;
+  isolatedSession: boolean;
+  overlapPolicy: string;
+  modelClass: string;
+  maxConsecutiveFailures: number;
+  consecutiveFailures: number;
+  status: string;
+  statusReason: string;
+  nextAt?: string;
+  createdBy: string;
+  createdAt: string;
+}
+
+export interface BotThreadRequest {
+  title: string;
+}
+
+export interface BotMessageRequest {
+  text: string;
+  threadId: string;
+}
+
+export interface BotFileRequest {
+  path: string;
+  content: string;
+  expectSha256: string;
+}
+
+export interface BotRunResponse {
+  turnId: string;
+}
+
+export interface BotStreamState {
+  botId: string;
+  slug: string;
+  threadId: string;
+  status: string;
+  label: string;
+  queuedTurns: number;
+  activeTurnId: string;
+  activeTurnStatus: string;
+  host: string;
+  agentId: string;
+  agentStatus: string;
+  agentUrl: string;
+}
+
+export interface BotStreamMessage {
+  id: number;
+  threadId: string;
+  role: string;
+  originClass: string;
+  author: string;
+  body: string;
+  html: string;
+  turnId: string;
+  createdAt: string;
+}
+
+export interface BotStreamTurn {
+  id: string;
+  kind: string;
+  status: string;
+  outcome: string;
+  error: string;
+  summary: string;
+  routineName: string;
+  host: string;
+  agentId: string;
+  agentUrl: string;
+  createdAt: string;
+  finishedAt?: string | null;
+}
+
+export interface BotStreamTurns {
+  turns: BotStreamTurn[];
+}
+
 export interface DevboxRepoSpec {
   repo: string;
   directory?: string;
@@ -354,6 +568,21 @@ export interface DevboxRunView {
   status: string;
   from_host?: string;
 }
+
+export interface BotSSEEventMap {
+  bot: BotStreamState;
+  turns: BotStreamTurns;
+  message: BotStreamMessage;
+  blocks: RunStreamBlocks;
+  ready: BotStreamState;
+}
+
+export type BotSSEEvent =
+  | { type: "bot"; data: BotStreamState; lastEventId: string }
+  | { type: "turns"; data: BotStreamTurns; lastEventId: string }
+  | { type: "message"; data: BotStreamMessage; lastEventId: string }
+  | { type: "blocks"; data: RunStreamBlocks; lastEventId: string }
+  | { type: "ready"; data: BotStreamState; lastEventId: string };
 
 export interface RunSSEEventMap {
   run: RunStreamRun;

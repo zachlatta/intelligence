@@ -383,42 +383,61 @@ func (s *runPageStreamer) flushAll() error {
 // grown, a tool call finished, or more blocks followed), or, for a transcript it has not sent (or
 // one the host replaced), from its last runStreamTail entries; nothing when the tail is unchanged.
 func (s *runPageStreamer) flushAgent(agent string) error {
-	host := s.row.Host
-	var epoch string
-	err := s.v.pool.QueryRow(s.ctx, `SELECT epoch FROM transcripts WHERE host = $1 AND agent_id = $2`, host, agent).Scan(&epoch)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil
-	}
-	if err != nil {
+	out, pos, ok, err := agentStreamBlocks(s.ctx, s.a.cfg.Now(), s.v, s.row.Host, agent, s.cursor.agents[agent], 0)
+	if err != nil || pos == nil {
 		return err
 	}
-	cur := s.cursor.agents[agent]
+	s.cursor.agents[agent] = pos
+	if !ok {
+		return nil
+	}
+	return s.send("blocks", s.cursor.encode(), out)
+}
+
+// agentStreamBlocks is what a stream sends next of agent's transcript on host, given cur, where
+// it is (nil: nothing sent yet): its blocks from the start of the last one sent (its tail may have
+// grown, a tool call finished, or more blocks followed), or, for a transcript not sent yet (or one
+// the host replaced), from its last runStreamTail entries and never before seq floor. It answers
+// the stream's new position (nil: unchanged) and whether there is anything to send.
+func agentStreamBlocks(ctx context.Context, now time.Time, v viewer, host, agent string, cur *agentStreamPos, floor int) (runStreamBlocks, *agentStreamPos, bool, error) {
+	var none runStreamBlocks
+	var epoch string
+	err := v.pool.QueryRow(ctx, `SELECT epoch FROM transcripts WHERE host = $1 AND agent_id = $2`, host, agent).Scan(&epoch)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return none, nil, false, nil
+	}
+	if err != nil {
+		return none, nil, false, err
+	}
 	reset := cur == nil || cur.epoch != epoch
 	from, truncated := 0, false
 	if reset {
 		// the first entry of the last runStreamTail, if there are more
-		err := s.v.pool.QueryRow(s.ctx, `SELECT seq_start FROM transcript_entries WHERE host = $1 AND agent_id = $2
+		err := v.pool.QueryRow(ctx, `SELECT seq_start FROM transcript_entries WHERE host = $1 AND agent_id = $2
 			ORDER BY seq_start DESC OFFSET $3 LIMIT 1`, host, agent, runStreamTail).Scan(&from)
 		switch {
 		case errors.Is(err, pgx.ErrNoRows):
 			from = 0
 		case err != nil:
-			return err
+			return none, nil, false, err
 		default:
 			from, truncated = from+1, true
+		}
+		if floor > from {
+			from, truncated = floor, true
 		}
 	} else {
 		from = cur.seqStart
 	}
-	tr, err := s.v.reg.Transcript(s.ctx, host, agent, from)
+	tr, err := v.reg.Transcript(ctx, host, agent, from)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil
+		return none, nil, false, nil
 	}
 	if err != nil {
-		return err
+		return none, nil, false, err
 	}
 	if tr.Epoch != epoch { // replaced between the reads: the next wake sends it
-		return nil
+		return none, nil, false, nil
 	}
 	if truncated && len(tr.Entries) > 0 {
 		from = tr.Entries[0].SeqStart
@@ -426,24 +445,24 @@ func (s *runPageStreamer) flushAgent(agent string) error {
 	blocks := buildBlocks(tr.Entries)
 	if len(blocks) == 0 {
 		if reset {
-			s.cursor.agents[agent] = &agentStreamPos{epoch: epoch}
+			return none, &agentStreamPos{epoch: epoch}, false, nil
 		}
-		return nil
+		return none, nil, false, nil
 	}
 	tail := blocks[len(blocks)-1]
 	lastEnd := tr.Entries[len(tr.Entries)-1].SeqEnd
 	sig := blockSignature(tail)
 	if !reset && len(blocks) == 1 && tail.Seq == cur.seqStart && lastEnd == cur.seqEnd && sig == cur.textLen {
-		return nil
+		return none, nil, false, nil
 	}
 	base := "/hosts/" + host + "/agents/" + agent
 	out := runStreamBlocks{AgentID: agent, Epoch: epoch, From: from, Reset: reset, Truncated: truncated, URL: base,
 		Blocks: make([]runStreamBlock, 0, len(blocks))}
-	data := blocksData{Base: base, Now: s.a.cfg.Now()}
+	data := blocksData{Base: base, Now: now}
 	for _, b := range blocks {
 		var html bytes.Buffer
 		if err := blocksTmpl.ExecuteTemplate(&html, "block", pairOf{data, b}); err != nil {
-			return err
+			return none, nil, false, err
 		}
 		blk := runStreamBlock{Seq: b.Seq, Kind: b.Kind, HTML: html.String()}
 		if at := b.Entries[0].At; !at.IsZero() {
@@ -452,8 +471,7 @@ func (s *runPageStreamer) flushAgent(agent string) error {
 		}
 		out.Blocks = append(out.Blocks, blk)
 	}
-	s.cursor.agents[agent] = &agentStreamPos{epoch: epoch, seqStart: tail.Seq, seqEnd: lastEnd, textLen: sig}
-	return s.send("blocks", s.cursor.encode(), out)
+	return out, &agentStreamPos{epoch: epoch, seqStart: tail.Seq, seqEnd: lastEnd, textLen: sig}, true, nil
 }
 
 // blockSignature tells a block's entries apart from the same seqs before they changed: a tool

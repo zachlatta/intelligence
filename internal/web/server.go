@@ -594,6 +594,10 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	mux.HandleFunc("POST /api/workflow-runs/{id}/answer-resolution", a.recordRunAnswerResolution)
 	mux.HandleFunc("POST /api/workflow-runs/{id}/answer-dismissal", a.write(a.dismissRunAnswer))
 	mux.HandleFunc("GET /workflows", a.page(func(v viewer) http.HandlerFunc { return workflowsPage(cfg, v) }))
+	mux.HandleFunc("GET /bots", a.page(func(v viewer) http.HandlerFunc { return botsPage(cfg, v) }))
+	mux.HandleFunc("GET /bots/{slug}", a.page(func(v viewer) http.HandlerFunc { return botPage(cfg, v) }))
+	mux.HandleFunc("GET /bots/{slug}/pages/{name}", a.page(func(v viewer) http.HandlerFunc { return botLivingPage(cfg, v) }))
+	mux.HandleFunc("GET /api/bots/{id}/stream", a.read(a.botPageStream))
 	// email triggers: the account's Gmail mailbox, connected through Google's sign-in
 	mux.HandleFunc("POST /api/gmail/sign-in", a.write(a.gmailSignIn))
 	mux.HandleFunc("POST /api/gmail/connect", a.write(a.gmailConnect))

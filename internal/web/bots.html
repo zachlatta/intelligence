@@ -1,0 +1,359 @@
+{{define "botshead"}}<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{.}} · Intelligence</title>
+{{template "css"}}
+<style>
+  .bot-avatar { display: inline-flex; align-items: center; justify-content: center; width: 2.4rem; height: 2.4rem; flex: none;
+    border-radius: var(--radius); background: var(--bg-muted); border: 1px solid var(--line); font-size: 1.3rem; }
+  .bot-avatar.sm { width: 1.8rem; height: 1.8rem; font-size: 1rem; }
+  .bot-list { display: grid; gap: .6rem; margin: 0 0 1rem; padding: 0; list-style: none; }
+  .bot-card { display: flex; gap: .85rem; align-items: flex-start; padding: .85rem 1rem; }
+  .bot-card .grow { flex: 1; min-width: 0; }
+  .bot-card h2 { font-size: 15px; margin: 0; display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; }
+  .bot-card h2 a { color: var(--fg); }
+  .bot-card .role { color: var(--fg-2); margin: .2rem 0 0; font-size: 13.5px; overflow-wrap: anywhere; }
+  .bot-card .preview { color: var(--muted); margin: .35rem 0 0; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .bot-card .badges { display: flex; flex-wrap: wrap; gap: .3rem; margin-top: .45rem; }
+  .bot-card .side { text-align: right; font-size: 12.5px; color: var(--muted); white-space: nowrap; }
+  .bot-group { margin: 1.2rem 0 0; }
+  .bot-group > summary { cursor: pointer; font-weight: 600; margin-bottom: .6rem; }
+  .drawer { padding: .25rem 1.25rem 1.25rem; margin-bottom: 1.25rem; }
+  .drawer[hidden] { display: none; }
+  .caps { display: flex; flex-wrap: wrap; gap: .3rem 1rem; }
+  .bot-shell { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 1rem; align-items: start; }
+  @media (max-width: 60rem) { .bot-shell { grid-template-columns: minmax(0, 1fr); } }
+  .chat { display: flex; flex-direction: column; min-height: 32rem; max-height: calc(100vh - 9rem); overflow: hidden; }
+  .chat-head { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; padding: .6rem .9rem; border-bottom: 1px solid var(--line); }
+  .chat-head .grow { flex: 1; }
+  .chat-head select, .chat-head label { width: auto; margin: 0; }
+  .inline-row { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; margin: .4rem 0; }
+  .inline-row input { flex: 1 1 10rem; min-width: 0; width: auto; margin: 0; }
+  .inline-row .grow { flex: 1; }
+  .chat-log { flex: 1; overflow-y: auto; padding: .9rem; display: flex; flex-direction: column; gap: .7rem; }
+  .msg { max-width: 92%; padding: .55rem .8rem; border-radius: var(--radius-lg); border: 1px solid var(--line); background: var(--panel); }
+  .msg.user { align-self: flex-end; background: var(--accent-bg); border-color: var(--accent-line); }
+  .msg.system { align-self: center; background: var(--bg-subtle); color: var(--muted); font-size: 13px; }
+  .msg.routine { border-left: 3px solid var(--orange-line); }
+  .msg header { display: flex; gap: .5rem; align-items: baseline; font-size: 12px; color: var(--muted); margin-bottom: .2rem; }
+  .msg .md { font-size: 14px; overflow-wrap: anywhere; }
+  .live { border-top: 1px dashed var(--line-strong); padding: .5rem .9rem; font-size: 13px; max-height: 16rem; overflow-y: auto; }
+  .live[hidden] { display: none; }
+  .live .thinking::after { content: "…"; animation: none; }
+  .composer-row { display: flex; gap: .5rem; align-items: flex-end; padding: .6rem .9rem; border-top: 1px solid var(--line); flex-wrap: wrap; }
+  .composer-row textarea { flex: 1 1 16rem; min-height: 3.2rem; resize: vertical; }
+  .tabs { display: flex; flex-wrap: wrap; gap: .25rem; padding: .5rem .6rem 0; border-bottom: 1px solid var(--line); }
+  .tabs button { border: 0; background: none; padding: .45rem .7rem; font: inherit; font-size: 13px; color: var(--muted);
+    border-bottom: 2px solid transparent; cursor: pointer; }
+  .tabs button[aria-selected="true"] { color: var(--fg); border-bottom-color: var(--accent); font-weight: 600; }
+  .panel { padding: .9rem 1rem 1rem; }
+  .panel[hidden] { display: none; }
+  .file-list { list-style: none; margin: 0 0 .8rem; padding: 0; display: grid; gap: .25rem; }
+  .file-list li { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; font-size: 13px; }
+  .file-list button.link { border: 0; background: none; padding: 0; color: var(--link); cursor: pointer; font: inherit; font-family: var(--mono); font-size: 12.5px; }
+  .living-page { border: 1px solid var(--line); border-radius: var(--radius); padding: .8rem 1rem; margin-top: .5rem; }
+  .living-page[hidden] { display: none; }
+  .editor textarea { width: 100%; min-height: 16rem; font-family: var(--mono); font-size: 12.5px; }
+  .editor[hidden] { display: none; }
+  .hits { list-style: none; padding: 0; margin: .5rem 0; display: grid; gap: .4rem; font-size: 13px; }
+  .hits mark { background: var(--orange-bg); color: inherit; }
+  .routine { border: 1px solid var(--line); border-radius: var(--radius); padding: .7rem .85rem; margin-bottom: .7rem; }
+  .routine h3 { font-size: 14px; margin: 0; display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; }
+  .routine .acts { display: flex; flex-wrap: wrap; gap: .35rem; margin-top: .5rem; }
+  .routine pre { white-space: pre-wrap; font-size: 12.5px; margin: .4rem 0 0; }
+  .firings { list-style: none; padding: 0; margin: .4rem 0 0; display: grid; gap: .3rem; font-size: 12.5px; }
+  .readonly-note { font-size: 12.5px; color: var(--muted); border: 1px dashed var(--line-strong); border-radius: var(--control-radius); padding: .45rem .6rem; margin: 0 0 .7rem; }
+  .bot-title { display: flex; gap: .8rem; align-items: center; }
+  .perm { padding: 1.2rem 1.4rem; }
+</style>
+<script src="/bots.js" defer></script>
+</head>
+{{end}}
+
+{{define "botbadges"}}{{/* . is a botRow */}}
+{{if .Primary}}<span class="badge blue">Primary</span>{{end}}
+{{if eq .Label "Running"}}<span class="badge green" data-bot-label>Running</span>{{else if eq .Label "Queued"}}<span class="badge orange" data-bot-label>Queued</span>{{else}}<span class="badge" data-bot-label>{{.Label}}</span>{{end}}
+{{end}}
+
+{{define "botcard"}}{{/* .B is a botRow, .Now the time */}}{{$now := .Now}}{{with .B}}
+<li class="card bot-card" data-bot="{{.Slug}}">
+  <span class="bot-avatar" aria-hidden="true">{{.Avatar}}</span>
+  <div class="grow">
+    <h2>{{if .Archived}}<a href="/bots/{{.ID}}">{{.Name}}</a>{{else}}<a href="/bots/{{.Slug}}">{{.Name}}</a>{{end}} <span class="meta mono">{{.Slug}}</span> {{template "botbadges" .}}</h2>
+    {{if .Role}}<p class="role">{{.Role}}</p>{{end}}
+    {{if .LastMessagePreview}}<p class="preview">{{if eq .LastMessageRole "user"}}You: {{end}}{{.LastMessagePreview}}</p>{{end}}
+    <div class="badges">
+      <span class="badge tag" title="foreground model">{{.Provider}} · {{.Model}}</span>
+      <span class="badge" title="where its turns run">{{.RuntimeLabel}}</span>
+      <span class="badge">{{.ActiveRoutines}} {{plural .ActiveRoutines "routine" "routines"}}</span>
+      <span class="badge">{{.Pages}} {{plural .Pages "page" "pages"}}</span>
+      {{if .PendingRoutines}}<span class="badge orange">{{.PendingRoutines}} waiting for approval</span>{{end}}
+    </div>
+  </div>
+  <div class="side">{{with .LastMessageAt}}{{agoAt $now .}}{{else}}no messages yet{{end}}</div>
+</li>
+{{end}}{{end}}
+
+{{define "botmodelfields"}}{{/* . is a botFormData plus the bot being changed (or nil): .Form, .Bot */}}
+<div class="fields">
+  <div><label for="bot-model">Foreground model <span class="meta">(chat: provider/model)</span></label>
+    <input id="bot-model" name="model" class="mono" list="bot-models" required placeholder="claude/claude-opus-5-5" value="{{with .Bot}}{{.Provider}}/{{.Model}}{{end}}"></div>
+  <div><label for="bot-thinking">Thinking</label><input id="bot-thinking" name="thinking" value="{{with .Bot}}{{.Thinking}}{{end}}"></div>
+</div>
+<div class="fields">
+  <div><label for="bot-bgmodel">Background model <span class="meta">(routines)</span></label>
+    <input id="bot-bgmodel" name="bgModel" class="mono" list="bot-models" required placeholder="claude/claude-haiku-5-5" value="{{with .Bot}}{{.BGProvider}}/{{.BGModel}}{{end}}"></div>
+  <div><label for="bot-bgthinking">Thinking</label><input id="bot-bgthinking" name="bgThinking" value="{{with .Bot}}{{.BGThinking}}{{end}}"></div>
+</div>
+<datalist id="bot-models">{{range .Form.Models}}<option value="{{.Value}}">{{.Label}}</option>{{end}}</datalist>
+<div class="fields">
+  <div><label for="bot-runtime">Runtime</label>
+    <select id="bot-runtime" name="runtime">
+      <option value="paseo"{{with .Bot}}{{if eq .Runtime "paseo"}} selected{{end}}{{end}}>V1 Paseo (an agent on an enrolled host)</option>
+      <option value="container"{{with .Bot}}{{if eq .Runtime "container"}} selected{{end}}{{end}}>V2 Container</option>
+    </select></div>
+  <div><label for="bot-host">Host</label>
+    <select id="bot-host" name="host">
+      <option value="">any connected host</option>
+      {{range .Form.Hosts}}<option value="{{.}}"{{if $.Bot}}{{if eq . $.Bot.Host}} selected{{end}}{{end}}>{{.}}</option>{{end}}
+    </select></div>
+</div>
+<fieldset><legend>PDW capabilities <span class="meta">(shared skills stay read-only unless you allow writing)</span></legend>
+<div class="caps">{{range .Form.Capabilities}}<label class="check"><input type="checkbox" name="pdwCapabilities" value="{{.Key}}"{{if $.Bot}}{{if has $.Bot.PDWCapabilities .Key}} checked{{end}}{{else if or (eq .Key "pdw_read") (eq .Key "skills_read")}} checked{{end}}> {{.Label}}</label>{{end}}</div>
+</fieldset>
+<div class="fields">
+  <div><label for="bot-notify">Notifications</label>
+    <select id="bot-notify" name="notifyPolicy">
+      <option value="important"{{with .Bot}}{{if eq .NotifyPolicy "important"}} selected{{end}}{{end}}>important (normal and urgent)</option>
+      <option value="all"{{with .Bot}}{{if eq .NotifyPolicy "all"}} selected{{end}}{{end}}>all</option>
+      <option value="urgent_only"{{with .Bot}}{{if eq .NotifyPolicy "urgent_only"}} selected{{end}}{{end}}>urgent only</option>
+      <option value="none"{{with .Bot}}{{if eq .NotifyPolicy "none"}} selected{{end}}{{end}}>none</option>
+    </select></div>
+  <div><label for="bot-quiet-start">Quiet hours <span class="meta">(from, to; empty for none)</span></label>
+    <div class="inline-row"><input id="bot-quiet-start" name="quietStart" type="time" value="{{with .Bot}}{{.Quiet.Start}}{{end}}"><input name="quietEnd" type="time" aria-label="Quiet hours end" value="{{with .Bot}}{{.Quiet.End}}{{end}}"><input name="quietTz" aria-label="Quiet hours time zone" placeholder="time zone" value="{{with .Bot}}{{.Quiet.TZ}}{{end}}"></div></div>
+</div>
+{{end}}
+
+{{define "bots"}}{{template "botshead" "Bots"}}
+<body>
+{{template "top" "/bots"}}
+<main class="container page mid" data-page="bots">
+<div class="page-head">
+  <div><h1>Bots</h1><p class="sub">Persistent teammates with their own memory, skills, living pages and routines. Chat with one, or read what it keeps.</p></div>
+  <div class="actions"><button type="button" class="btn primary" data-bots-new aria-expanded="false" aria-controls="bot-new">New bot</button></div>
+</div>
+<p id="progress" class="progress"></p>
+
+<form id="bot-new" class="card form drawer" data-bot-form="create" hidden{{if .Dictation}} data-dictation="{{.Dictation}}"{{end}}>
+  <h2 class="section-title">New bot</h2>
+  <label for="bot-preset">Start from</label>
+  <select id="bot-preset" name="preset">
+    {{range .Form.Presets}}<option value="{{.Key}}" data-template="{{.Template}}" data-emoji="{{.Emoji}}" data-role="{{.Role}}">{{.Label}}</option>{{end}}
+  </select>
+  <div class="fields">
+    <div><label for="bot-name">Name</label><input id="bot-name" name="name" required maxlength="200" placeholder="Chief"></div>
+    <div><label for="bot-emoji">Emoji</label><input id="bot-emoji" name="emoji" maxlength="16" placeholder="🤖"></div>
+    <div><label for="bot-slug">Slug <span class="meta">(its address: /bots/slug)</span></label><input id="bot-slug" name="slug" class="mono" required pattern="[a-z0-9][a-z0-9-]{0,47}" placeholder="chief"></div>
+  </div>
+  <label for="bot-role">Role and instructions <span class="meta">(what it is for, in plain words; it goes into its SOUL.md)</span></label>
+  <textarea id="bot-role" name="role" rows="4" maxlength="2000"></textarea>
+  {{template "botmodelfields" (dict "Form" .Form "Bot" nil)}}
+  {{if not .HasPrimary}}<label class="check"><input type="checkbox" name="primary"> primary bot (your chief of staff; pinned first)</label>{{end}}
+  <div class="form-actions"><button class="btn primary" type="submit">Make bot</button><button class="btn" type="button" data-bots-new>Cancel</button></div>
+</form>
+
+{{if .Active}}<ul class="bot-list">{{range .Active}}{{template "botcard" (dict "B" . "Now" $.Now)}}{{end}}</ul>
+{{else}}<p class="empty-state">No bots yet. Make one with <strong>New bot</strong>: start from a preset, give it a role, and chat.</p>{{end}}
+{{if .Paused}}<details class="bot-group" open><summary>Paused ({{len .Paused}})</summary><ul class="bot-list">{{range .Paused}}{{template "botcard" (dict "B" . "Now" $.Now)}}{{end}}</ul></details>{{end}}
+{{if .Archived}}<details class="bot-group"><summary>Archived ({{len .Archived}})</summary><ul class="bot-list">{{range .Archived}}{{template "botcard" (dict "B" . "Now" $.Now)}}{{end}}</ul></details>{{end}}
+<footer title="{{.Version}}">version {{short .Version}}</footer>
+</main>
+</body>
+</html>
+{{end}}
+
+{{define "botmessage"}}{{/* . is a botStreamMessage */}}
+<article class="msg {{.Role}}{{if eq .OriginClass "routine"}} routine{{end}}" data-message-id="{{.ID}}">
+  <header><span>{{if eq .Role "user"}}{{if eq .OriginClass "external_untrusted"}}agent{{else}}You{{end}}{{else if eq .Role "bot"}}{{if eq .OriginClass "routine"}}Bot · routine{{else}}Bot{{end}}{{else}}System{{end}}</span>{{at .CreatedAt "short"}}</header>
+  <div class="md">{{trusted .HTML}}</div>
+</article>
+{{end}}
+
+{{define "botfile"}}{{/* . is a botFileRow */}}
+<li><button type="button" class="link" data-file-path="{{.Path}}">{{.Path}}</button>
+  <span class="meta">{{.Size}} bytes · rev {{.Revision}} · {{.OriginLabel}} · {{at .UpdatedAt "short"}}</span></li>
+{{end}}
+
+{{define "botroutine"}}{{/* . is a botRoutineRow */}}
+<div class="routine" data-routine="{{.ID}}">
+  <h3>{{.Name}}
+    {{if eq .Status "active"}}<span class="badge green">active</span>{{else if eq .Status "pending_approval"}}<span class="badge blue">waiting for approval</span>{{else if eq .Status "auto_paused"}}<span class="badge red">paused after failures</span>{{else if eq .Status "paused"}}<span class="badge orange">paused</span>{{else}}<span class="badge">{{.Status}}</span>{{end}}
+    <span class="badge">{{.ModelClass}} model</span>{{if .IsolatedSession}}<span class="badge">isolated</span>{{end}}</h3>
+  <div class="meta">{{.Cadence}}{{if .Cron}} ({{.TZ}}){{end}}{{with .NextAt}} · next {{at . "short"}}{{end}} · {{.Fired}} fired, {{.Skipped}} skipped{{if .StatusReason}} · {{.StatusReason}}{{end}}</div>
+  {{if .GateCommand}}<div class="meta">Gate (runs first, no model): <code>{{.GateCommand}}</code></div>{{end}}
+  <pre>{{.Instructions}}</pre>
+  <div class="acts">
+    {{if eq .Status "pending_approval"}}<button class="btn sm primary" type="button" data-routine-action="approve" data-routine-id="{{.ID}}">Approve</button>{{end}}
+    {{if ne .Status "pending_approval"}}<button class="btn sm" type="button" data-routine-action="run" data-routine-id="{{.ID}}">Run now</button>{{end}}
+    {{if eq .Status "active"}}<button class="btn sm" type="button" data-routine-action="pause" data-routine-id="{{.ID}}">Pause</button>{{end}}
+    {{if or (eq .Status "paused") (eq .Status "auto_paused")}}<button class="btn sm" type="button" data-routine-action="resume" data-routine-id="{{.ID}}">Resume</button>{{end}}
+    <button class="btn sm" type="button" data-routine-edit="{{.ID}}" data-name="{{.Name}}" data-instructions="{{.Instructions}}" data-cron="{{.Cron}}" data-tz="{{.TZ}}"
+      data-every="{{.EveryText}}" data-at="{{.RunAtISO}}" data-gate="{{.GateCommand}}" data-isolated="{{.IsolatedSession}}" data-overlap="{{.OverlapPolicy}}"
+      data-model-class="{{.ModelClass}}" data-max-failures="{{.MaxConsecutiveFailures}}">Edit</button>
+    <button class="btn sm ghost" type="button" data-routine-action="delete" data-routine-id="{{.ID}}" data-confirm="Delete the routine {{.Name}}?">Delete</button>
+  </div>
+  <details><summary class="meta">Firing log ({{len .Firings}})</summary>
+  {{if .Firings}}<ul class="firings">{{range .Firings}}
+    <li><span class="badge {{.LabelColor}}">{{.LabelText}}</span> {{with .Slot}}{{at . "short"}}{{else}}{{at .At "short"}}{{end}}
+      {{if eq .Kind "manual"}}<span class="meta">run now by {{.FiredBy}}</span>{{end}}
+      {{if .GateSummary}}<span class="meta">· {{.GateSummary}}</span>{{end}}{{if .Reason}}<span class="meta">· {{.Reason}}</span>{{end}}</li>{{end}}
+  </ul>{{else}}<p class="meta">It has not fired yet.</p>{{end}}
+  </details>
+</div>
+{{end}}
+
+{{define "bot"}}{{template "botshead" .Bot.Name}}
+<body>
+{{template "top" "/bots"}}
+<main class="container page" data-page="bot" data-bot-id="{{.Bot.ID}}" data-bot-slug="{{.Bot.Slug}}" data-thread-id="{{.Thread.ID}}" data-after="{{.AfterID}}"{{if .Bot.Archived}} data-archived{{end}}>
+<div class="crumbs"><a href="/bots">Bots</a><span class="sep">/</span><span>{{.Bot.Slug}}</span></div>
+<div class="page-head"><div class="bot-title"><span class="bot-avatar" aria-hidden="true">{{.Bot.Avatar}}</span>
+  <div><h1>{{.Bot.Name}} {{template "botbadges" .Bot}}</h1>
+  <p class="sub">{{if .Bot.Role}}{{.Bot.Role}} · {{end}}<span class="mono">{{.Bot.Provider}}/{{.Bot.Model}}</span> · {{.Bot.RuntimeLabel}}{{if .Bot.Host}} on {{.Bot.Host}}{{end}}</p></div></div></div>
+<p id="progress" class="progress"></p>
+{{if .Bot.Archived}}<p class="banner">This bot is archived: its history stays readable, and it takes no more turns.</p>{{else if eq .Bot.Status "paused"}}<p class="banner">This bot is paused: messages wait until you resume it (Soul &amp; settings).</p>{{end}}
+
+<div class="bot-shell">
+<section class="card chat" aria-label="Chat">
+  <div class="chat-head">
+    <label class="meta" for="bot-thread">Thread</label>
+    <select id="bot-thread" data-thread-switch>{{range .Threads}}<option value="{{.ID}}"{{if eq .ID $.Thread.ID}} selected{{end}}>{{.Name}}</option>{{end}}</select>
+    <button type="button" class="btn sm" data-new-thread title="Start a fresh conversation; the bot keeps its memory">New thread</button>
+    <span class="grow"></span>
+    <span class="meta" id="bot-state" role="status">{{.Bot.Label}}</span>
+    <button type="button" class="btn sm" data-cancel-turn hidden>Cancel turn</button>
+  </div>
+  <div class="chat-log" id="bot-chat" aria-live="polite">
+    {{range .Messages}}{{template "botmessage" .}}{{else}}<p class="meta" data-empty-chat>No messages in this thread yet. Say hello.</p>{{end}}
+  </div>
+  <div class="live" id="bot-live" hidden><div class="meta"><span data-live-label>Working</span> · <a data-live-link href="#" target="_blank" rel="noopener">live transcript</a></div><div data-live-blocks></div></div>
+  <form id="bot-composer" class="composer-row"{{if .Dictation}} data-dictation="{{.Dictation}}"{{end}}>
+    <textarea name="text" id="bot-text" placeholder="Message {{.Bot.Name}} (⌘ Enter sends)" required{{if .Bot.Archived}} disabled{{end}}></textarea>
+    {{if .Dictation}}{{template "dictationbutton"}}{{end}}
+    <button class="btn primary" type="submit"{{if .Bot.Archived}} disabled{{end}}>Send</button>
+  </form>
+</section>
+
+<section class="card inspector" aria-label="Inspector">
+  <div class="tabs" role="tablist">
+    <button type="button" role="tab" data-tab="pages" aria-selected="true">Pages ({{len .Pages}})</button>
+    <button type="button" role="tab" data-tab="memory" aria-selected="false">Memory</button>
+    <button type="button" role="tab" data-tab="skills" aria-selected="false">Skills ({{len .Skills}})</button>
+    <button type="button" role="tab" data-tab="routines" aria-selected="false">Routines ({{len .Routines}})</button>
+    <button type="button" role="tab" data-tab="settings" aria-selected="false">Soul &amp; settings</button>
+  </div>
+
+  <div class="panel" data-panel="pages">
+    <p class="meta">Living pages the bot keeps up to date (<span class="mono">pages/*.md</span>).</p>
+    {{if .Pages}}<ul class="file-list">{{range .Pages}}
+      <li><button type="button" class="link" data-show-page="{{.PageName}}">{{.Path}}</button> <span class="meta">{{.OriginLabel}} · {{at .UpdatedAt "short"}}</span>
+        <a class="meta" href="/bots/{{$.Bot.Slug}}/pages/{{.PageName}}">permalink</a></li>{{end}}
+    </ul>
+    {{range $i, $p := .Pages}}<article class="living-page md" data-page-name="{{$p.PageName}}"{{if $i}} hidden{{end}}>{{$p.HTML}}
+      <p class="meta"><button type="button" class="btn sm" data-file-path="{{$p.Path}}">Edit</button> <a href="/bots/{{$.Bot.Slug}}/pages/{{$p.PageName}}">permalink</a></p></article>{{end}}
+    {{else}}<p class="meta">No living pages yet. Ask the bot to keep one, or write one.</p>{{end}}
+    <div class="inline-row"><input data-new-file="pages" placeholder="new page name" aria-label="New page name" class="mono"><button class="btn sm" type="button" data-new-file-go="pages">New page</button></div>
+  </div>
+
+  <div class="panel" data-panel="memory" hidden>
+    <div class="inline-row"><input type="search" id="bot-memory-q" placeholder="Search its files" aria-label="Search the bot's files"><button class="btn sm" type="button" data-memory-search>Search</button></div>
+    <ul class="hits" id="bot-memory-hits"></ul>
+    <ul class="file-list">{{range .Memory}}{{template "botfile" .}}{{end}}{{range .Other}}{{template "botfile" .}}{{end}}</ul>
+    <div class="inline-row"><input data-new-file="memory" placeholder="note name (memory/name.md)" aria-label="New memory note" class="mono"><button class="btn sm" type="button" data-new-file-go="memory">New note</button></div>
+  </div>
+
+  <div class="panel" data-panel="skills" hidden>
+    <p class="readonly-note">These are this bot's own skills (a <span class="mono">SKILL.md</span> each in its skills directory). Shared fleet skills are read-only to it, through PDW's skills tools{{if has .Bot.PDWCapabilities "skills_write"}} (this bot may write them: see settings){{end}}.</p>
+    {{if .Skills}}<ul class="file-list">{{range .Skills}}{{template "botfile" .}}{{end}}</ul>{{else}}<p class="meta">No skills of its own yet.</p>{{end}}
+    <div class="inline-row"><input data-new-file="skills" placeholder="skill name" aria-label="New skill name" class="mono"><button class="btn sm" type="button" data-new-file-go="skills">New skill</button></div>
+  </div>
+
+  <div class="panel" data-panel="routines" hidden>
+    {{range .Routines}}{{template "botroutine" .}}{{else}}<p class="meta">No routines yet.</p>{{end}}
+    <form id="bot-routine-form" class="form" data-routine-form>
+      <h3 class="section-title" data-routine-form-title>New routine</h3>
+      <input type="hidden" name="id">
+      <label for="rt-name">Name</label><input id="rt-name" name="name" required maxlength="200">
+      <label for="rt-instructions">Instructions</label><textarea id="rt-instructions" name="instructions" rows="4" required></textarea>
+      <div class="fields">
+        <label class="check"><input type="radio" name="cadence" value="cron" checked> cron</label>
+        <label class="check"><input type="radio" name="cadence" value="every"> every</label>
+        <label class="check"><input type="radio" name="cadence" value="at"> once</label>
+      </div>
+      <div class="fields" data-cadence="cron"><div><label for="rt-cron">Cron</label><input id="rt-cron" name="cron" class="mono" placeholder="0 7 * * *"></div>
+        <div><label for="rt-tz">Time zone</label><input id="rt-tz" name="tz" placeholder="America/New_York"></div></div>
+      <div class="fields" data-cadence="every" hidden><div><label for="rt-every">Every <span class="meta">(at least 1m)</span></label><input id="rt-every" name="every" class="mono" placeholder="1h"></div></div>
+      <div class="fields" data-cadence="at" hidden><div><label for="rt-at">At</label><input id="rt-at" name="at" type="datetime-local"></div></div>
+      <label for="rt-gate">Gate command <span class="meta">(optional: runs first at no model cost; {"wakeAgent": false} skips the turn)</span></label>
+      <input id="rt-gate" name="gateCommand" class="mono">
+      <div class="fields">
+        <div><label for="rt-overlap">If its last turn is unfinished</label><select id="rt-overlap" name="overlapPolicy"><option value="skip">skip the slot</option><option value="queue">queue another</option></select></div>
+        <div><label for="rt-model">Model</label><select id="rt-model" name="modelClass"><option value="background">background</option><option value="foreground">foreground</option></select></div>
+        <div><label for="rt-max">Pause after failures <span class="meta">(0 never)</span></label><input id="rt-max" name="maxConsecutiveFailures" type="number" min="0" max="100" value="3"></div>
+      </div>
+      <label class="check"><input type="checkbox" name="isolatedSession"> isolated session (a fresh agent, not its ongoing one)</label>
+      <div class="form-actions"><button class="btn primary" type="submit">Save routine</button><button class="btn" type="reset" data-routine-reset>Clear</button></div>
+    </form>
+  </div>
+
+  <div class="panel" data-panel="settings" hidden>
+    <ul class="file-list">{{range .Soul}}{{template "botfile" .}}{{end}}</ul>
+    <form class="form" data-bot-settings data-bot-form="update">
+      <div class="fields">
+        <div><label for="set-name">Name</label><input id="set-name" name="name" required value="{{.Bot.Name}}"></div>
+        <div><label for="set-emoji">Emoji</label><input id="set-emoji" name="emoji" maxlength="16" value="{{.Bot.Emoji}}"></div>
+      </div>
+      <label for="set-role">Role</label><textarea id="set-role" name="role" rows="3" maxlength="2000">{{.Bot.Role}}</textarea>
+      {{template "botmodelfields" (dict "Form" .Form "Bot" .Bot)}}
+      <div class="fields">
+        <div><label for="set-repo">Attached repository <span class="meta">(checkout path; optional)</span></label><input id="set-repo" name="repo" class="mono" value="{{.Bot.Repo}}"></div>
+        <div><label for="set-repourl">Repository URL <span class="meta">(github.com/owner/name)</span></label><input id="set-repourl" name="repoUrl" class="mono" value="{{.Bot.RepoURL}}"></div>
+      </div>
+      <div class="form-actions"><button class="btn primary" type="submit"{{if .Bot.Archived}} disabled{{end}}>Save settings</button>
+        {{if not .Bot.Archived}}{{if eq .Bot.Status "paused"}}<button class="btn" type="button" data-bot-action="resume">Resume bot</button>{{else}}<button class="btn" type="button" data-bot-action="pause">Pause bot</button>{{end}}
+        <button class="btn ghost" type="button" data-bot-action="archive" data-confirm="Archive {{.Bot.Name}}? Its history stays readable.">Archive</button>{{end}}</div>
+    </form>
+  </div>
+
+  <div class="panel editor" id="bot-editor" hidden>
+    <div class="inline-row"><strong class="mono" data-editor-path></strong><span class="grow"></span><span class="meta" data-editor-meta></span></div>
+    <textarea data-editor-text aria-label="File content"></textarea>
+    <div class="form-actions"><button class="btn primary" type="button" data-editor-save>Save</button><button class="btn" type="button" data-editor-history>History</button>
+      <button class="btn ghost" type="button" data-editor-delete>Delete</button><button class="btn" type="button" data-editor-close>Close</button></div>
+    <ul class="hits" data-editor-revisions></ul>
+  </div>
+</section>
+</div>
+<footer title="{{.Version}}">version {{short .Version}}</footer>
+</main>
+{{if .Dictation}}<script src="/dictation.js" defer></script>{{end}}
+</body>
+</html>
+{{end}}
+
+{{define "botlivingpage"}}{{template "botshead" .Name}}
+<body>
+{{template "top" "/bots"}}
+<main class="container page narrow" data-page="botlivingpage">
+<div class="crumbs"><a href="/bots">Bots</a><span class="sep">/</span><a href="/bots/{{.Bot.Slug}}">{{.Bot.Name}}</a><span class="sep">/</span><span>pages</span></div>
+<p class="meta">{{.Bot.Avatar}} <a href="/bots/{{.Bot.Slug}}">{{.Bot.Name}}</a> keeps this page · updated {{at .File.UpdatedAt "minute"}} · revision {{.File.Revision}}
+  · <span class="badge{{if eq .File.Origin "external_untrusted"}} orange{{end}}" title="who wrote it last: {{.File.UpdatedBy}}">by {{.File.OriginLabel}}</span></p>
+<article class="card perm md">{{.File.HTML}}</article>
+<p><a href="/bots/{{.Bot.Slug}}">← Back to the chat</a></p>
+<footer title="{{.Version}}">version {{short .Version}}</footer>
+</main>
+</body>
+</html>
+{{end}}

@@ -20,6 +20,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
@@ -63,6 +64,7 @@ var DefaultPDWCapabilities = []string{"pdw_read", "skills_read"}
 
 const (
 	maxNameRunes      = 200
+	maxEmojiRunes     = 16
 	maxRoleRunes      = 2000
 	maxTitleRunes     = 200
 	maxCapabilities   = 32
@@ -161,6 +163,7 @@ type Bot struct {
 	Account               int64           `json:"-"`
 	Slug                  string          `json:"slug"`
 	Name                  string          `json:"name"`
+	Emoji                 string          `json:"emoji"`
 	Role                  string          `json:"role"`
 	Primary               bool            `json:"primary"`
 	Template              string          `json:"template"`
@@ -180,22 +183,22 @@ type Bot struct {
 	QuietHours            json.RawMessage `json:"quietHours"`
 	CreatedBy             string          `json:"createdBy"`
 	CreatedByAgentTokenID *string         `json:"createdByAgentTokenId,omitempty"`
-	CreatedAt             time.Time       `json:"createdAt"`
-	UpdatedAt             time.Time       `json:"updatedAt"`
+	CreatedAt             time.Time       `json:"createdAt" tstype:"string"`
+	UpdatedAt             time.Time       `json:"updatedAt" tstype:"string"`
 	DefaultThreadID       string          `json:"defaultThreadId"`
 }
 
 const botColumns = `b.id::text, b.account_id, b.slug, b.name, b.role, b.is_primary, b.template, b.status, b.provider, b.model,
 	b.thinking, b.bg_provider, b.bg_model, b.bg_thinking, b.runtime, b.host, b.repo, b.repo_url, b.pdw_capabilities,
 	b.notify_policy, b.quiet_hours, b.created_by, b.created_by_agent_token_id::text, b.created_at, b.updated_at,
-	coalesce((SELECT th.id::text FROM bot_threads th WHERE th.bot_id = b.id AND th.is_default), '')`
+	coalesce((SELECT th.id::text FROM bot_threads th WHERE th.bot_id = b.id AND th.is_default), ''), b.emoji`
 
 func scanBot(row pgx.Row) (Bot, error) {
 	var b Bot
 	var caps, quiet []byte
 	err := row.Scan(&b.ID, &b.Account, &b.Slug, &b.Name, &b.Role, &b.Primary, &b.Template, &b.Status, &b.Provider, &b.Model,
 		&b.Thinking, &b.BGProvider, &b.BGModel, &b.BGThinking, &b.Runtime, &b.Host, &b.Repo, &b.RepoURL, &caps,
-		&b.NotifyPolicy, &quiet, &b.CreatedBy, &b.CreatedByAgentTokenID, &b.CreatedAt, &b.UpdatedAt, &b.DefaultThreadID)
+		&b.NotifyPolicy, &quiet, &b.CreatedBy, &b.CreatedByAgentTokenID, &b.CreatedAt, &b.UpdatedAt, &b.DefaultThreadID, &b.Emoji)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return b, ErrNotFound
 	}
@@ -258,6 +261,7 @@ func PublishEvent(ctx context.Context, tx pgx.Tx, account int64, botID string) e
 type Spec struct {
 	Slug            string            `json:"slug"`
 	Name            string            `json:"name"`
+	Emoji           string            `json:"emoji"`
 	Role            string            `json:"role"`
 	Primary         bool              `json:"primary"`
 	Template        string            `json:"template"`
@@ -274,12 +278,13 @@ type Spec struct {
 	PDWCapabilities []string          `json:"pdwCapabilities"`
 	NotifyPolicy    string            `json:"notifyPolicy"`
 	QuietHours      *QuietHours       `json:"quietHours"`
-	Files           map[string]string `json:"files"` // initial files by path; they replace a template's
+	Files           map[string]string `json:"files" tstype:"Record<string, string>"` // initial files by path; they replace a template's
 }
 
 // Patch changes a bot (PUT /api/bots/{id}): each field given replaces the bot's.
 type Patch struct {
 	Name            *string     `json:"name"`
+	Emoji           *string     `json:"emoji"`
 	Role            *string     `json:"role"`
 	Primary         *bool       `json:"primary"`
 	Status          *string     `json:"status"`
@@ -399,6 +404,12 @@ func normalize(b *Bot, quiet QuietHours) error {
 	if b.Name, err = oneLine("name", b.Name, maxNameRunes, true); err != nil {
 		return err
 	}
+	if b.Emoji, err = oneLine("emoji", b.Emoji, maxEmojiRunes, false); err != nil {
+		return err
+	}
+	if strings.ContainsFunc(b.Emoji, unicode.IsControl) {
+		return bad("emoji must be one line")
+	}
 	b.Role = strings.TrimSpace(b.Role)
 	if utf8.RuneCountInString(b.Role) > maxRoleRunes || strings.ContainsRune(b.Role, 0) {
 		return bad("role is longer than %d characters", maxRoleRunes)
@@ -469,7 +480,7 @@ func (s *Store) Create(ctx context.Context, account int64, actor Actor, spec Spe
 	if !slices.Contains(Templates, tmpl) {
 		return Bot{}, bad("template is %s, not %q", strings.Join(Templates, ", "), tmpl)
 	}
-	b := Bot{Account: account, Slug: slug, Name: spec.Name, Role: spec.Role, Primary: spec.Primary, Template: tmpl, Status: StatusActive,
+	b := Bot{Account: account, Slug: slug, Name: spec.Name, Emoji: spec.Emoji, Role: spec.Role, Primary: spec.Primary, Template: tmpl, Status: StatusActive,
 		Provider: spec.Provider, Model: spec.Model, Thinking: spec.Thinking, BGProvider: spec.BGProvider, BGModel: spec.BGModel,
 		BGThinking: spec.BGThinking, Runtime: strings.TrimSpace(spec.Runtime), Host: spec.Host, Repo: spec.Repo, RepoURL: spec.RepoURL,
 		PDWCapabilities: spec.PDWCapabilities, NotifyPolicy: strings.TrimSpace(spec.NotifyPolicy)}
@@ -532,11 +543,11 @@ func (s *Store) Create(ctx context.Context, account int64, actor Actor, spec Spe
 		var id string
 		err := tx.QueryRow(ctx, `INSERT INTO bots (account_id, slug, name, role, is_primary, template, status, provider, model, thinking,
 				bg_provider, bg_model, bg_thinking, runtime, host, repo, repo_url, pdw_capabilities, notify_policy, quiet_hours,
-				created_by, created_by_agent_token_id, created_at, updated_at)
-			VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $22)
+				created_by, created_by_agent_token_id, created_at, updated_at, emoji)
+			VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $22, $23)
 			RETURNING id::text`,
 			account, b.Slug, b.Name, b.Role, b.Primary, b.Template, b.Provider, b.Model, b.Thinking, b.BGProvider, b.BGModel,
-			b.BGThinking, b.Runtime, b.Host, b.Repo, b.RepoURL, caps, b.NotifyPolicy, b.QuietHours, actor.Name, tokenRef, now).Scan(&id)
+			b.BGThinking, b.Runtime, b.Host, b.Repo, b.RepoURL, caps, b.NotifyPolicy, b.QuietHours, actor.Name, tokenRef, now, b.Emoji).Scan(&id)
 		switch {
 		case isUnique(err, "bots_account_slug"):
 			return conflict("this account already has a bot named %s", b.Slug)
@@ -584,6 +595,7 @@ func (s *Store) Update(ctx context.Context, account int64, actor Actor, ref stri
 			}
 		}
 		set(&b.Name, p.Name)
+		set(&b.Emoji, p.Emoji)
 		set(&b.Role, p.Role)
 		set(&b.Status, p.Status)
 		set(&b.Provider, p.Provider)
@@ -615,10 +627,10 @@ func (s *Store) Update(ctx context.Context, account int64, actor Actor, ref stri
 		caps, _ := json.Marshal(b.PDWCapabilities)
 		_, err = tx.Exec(ctx, `UPDATE bots SET name = $2, role = $3, is_primary = $4, status = $5, provider = $6, model = $7,
 				thinking = $8, bg_provider = $9, bg_model = $10, bg_thinking = $11, runtime = $12, host = $13, repo = $14,
-				repo_url = $15, pdw_capabilities = $16, notify_policy = $17, quiet_hours = $18, updated_at = $19
+				repo_url = $15, pdw_capabilities = $16, notify_policy = $17, quiet_hours = $18, updated_at = $19, emoji = $20
 			WHERE id = $1`,
 			b.ID, b.Name, b.Role, b.Primary, b.Status, b.Provider, b.Model, b.Thinking, b.BGProvider, b.BGModel, b.BGThinking,
-			b.Runtime, b.Host, b.Repo, b.RepoURL, caps, b.NotifyPolicy, b.QuietHours, s.now())
+			b.Runtime, b.Host, b.Repo, b.RepoURL, caps, b.NotifyPolicy, b.QuietHours, s.now(), b.Emoji)
 		if isUnique(err, "bots_account_primary") {
 			return conflict("this account already has a primary bot; make it not primary first")
 		}
@@ -664,7 +676,7 @@ type Thread struct {
 	BotID     string    `json:"botId"`
 	Title     string    `json:"title"`
 	Default   bool      `json:"default"`
-	CreatedAt time.Time `json:"createdAt"`
+	CreatedAt time.Time `json:"createdAt" tstype:"string"`
 }
 
 // CreateThread starts a new thread with the account's bot ref names.
@@ -702,7 +714,7 @@ type Message struct {
 	Author    string    `json:"author"`
 	Body      string    `json:"body"`
 	TurnID    string    `json:"turnId,omitempty"`
-	CreatedAt time.Time `json:"createdAt"`
+	CreatedAt time.Time `json:"createdAt" tstype:"string"`
 }
 
 func checkBody(text string) (string, error) {

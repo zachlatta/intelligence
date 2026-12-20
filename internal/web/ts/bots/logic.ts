@@ -1,0 +1,260 @@
+// Pure helpers for the bot pages (bots.ts): request bodies from form values, the read-only SQL the
+// inspector sends to /api/sql, and the chat's bookkeeping. No DOM here, so bots.test.ts tests them.
+
+import type { BotPatch, BotQuietHours, BotRoutineSpec, BotSpec, BotStreamState, BotStreamTurn } from "../api/types.gen";
+
+/** slugify makes a bot slug from its name: lower-case letters, digits and single dashes, at most 48. */
+export function slugify(name: string): string {
+  const s = name
+    .normalize("NFKD")
+    .replace(/[̀-ͯ]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48)
+    .replace(/-+$/g, "");
+  return s || "bot";
+}
+
+/** splitModel reads "provider/model" (a model may itself hold slashes); a bare model has no provider. */
+export function splitModel(v: string): { provider: string; model: string } {
+  const t = v.trim();
+  const i = t.indexOf("/");
+  if (i <= 0) return { provider: "", model: t };
+  return { provider: t.slice(0, i), model: t.slice(i + 1) };
+}
+
+/** BotFormValues are a bot form's fields, as plain values. */
+export interface BotFormValues {
+  name: string;
+  emoji: string;
+  slug?: string;
+  role: string;
+  template?: string;
+  primary?: boolean;
+  model: string; // provider/model
+  thinking: string;
+  bgModel: string;
+  bgThinking: string;
+  runtime: string;
+  host: string;
+  pdwCapabilities: string[];
+  notifyPolicy: string;
+  quietStart: string;
+  quietEnd: string;
+  quietTz: string;
+  repo?: string;
+  repoUrl?: string;
+}
+
+function quietHours(v: BotFormValues, browserTz: string): BotQuietHours {
+  if (!v.quietStart || !v.quietEnd) return {};
+  return { start: v.quietStart, end: v.quietEnd, tz: v.quietTz.trim() || browserTz };
+}
+
+/** botSpec is the New bot form as POST /api/bots's body. */
+export function botSpec(v: BotFormValues, browserTz = "UTC"): BotSpec {
+  const fg = splitModel(v.model);
+  const bg = splitModel(v.bgModel);
+  return {
+    slug: (v.slug ?? "").trim() || slugify(v.name),
+    name: v.name.trim(),
+    emoji: v.emoji.trim(),
+    role: v.role.trim(),
+    primary: !!v.primary,
+    template: v.template || "blank",
+    provider: fg.provider,
+    model: fg.model,
+    thinking: v.thinking.trim(),
+    bgProvider: bg.provider,
+    bgModel: bg.model,
+    bgThinking: v.bgThinking.trim(),
+    runtime: v.runtime || "paseo",
+    host: v.host,
+    repo: "",
+    repoUrl: "",
+    pdwCapabilities: v.pdwCapabilities,
+    notifyPolicy: v.notifyPolicy || "important",
+    quietHours: quietHours(v, browserTz),
+    files: {},
+  };
+}
+
+/** botPatch is the settings form as PUT /api/bots/{id}'s body: every field it shows. */
+export function botPatch(v: BotFormValues, browserTz = "UTC"): BotPatch {
+  const fg = splitModel(v.model);
+  const bg = splitModel(v.bgModel);
+  return {
+    name: v.name.trim(),
+    emoji: v.emoji.trim(),
+    role: v.role.trim(),
+    provider: fg.provider,
+    model: fg.model,
+    thinking: v.thinking.trim(),
+    bgProvider: bg.provider,
+    bgModel: bg.model,
+    bgThinking: v.bgThinking.trim(),
+    runtime: v.runtime,
+    host: v.host,
+    repo: (v.repo ?? "").trim(),
+    repoUrl: (v.repoUrl ?? "").trim(),
+    pdwCapabilities: v.pdwCapabilities,
+    notifyPolicy: v.notifyPolicy,
+    quietHours: quietHours(v, browserTz),
+  };
+}
+
+/** RoutineFormValues are the routine form's fields. at is a datetime-local value (the browser's zone). */
+export interface RoutineFormValues {
+  name: string;
+  instructions: string;
+  cadence: string; // cron, every or at
+  cron: string;
+  tz: string;
+  every: string;
+  at: string;
+  gateCommand: string;
+  overlapPolicy: string;
+  modelClass: string;
+  maxConsecutiveFailures: string;
+  isolatedSession: boolean;
+}
+
+/** routineSpec is the routine form as POST (or PUT) /api/bots/{id}/routines's body: exactly one cadence. */
+export function routineSpec(v: RoutineFormValues, browserTz = "UTC"): BotRoutineSpec {
+  const spec: BotRoutineSpec = {
+    name: v.name.trim(),
+    instructions: v.instructions,
+    gateCommand: v.gateCommand.trim(),
+    overlapPolicy: v.overlapPolicy || "skip",
+    modelClass: v.modelClass || "background",
+    isolatedSession: v.isolatedSession,
+  };
+  const max = v.maxConsecutiveFailures.trim();
+  if (max !== "") spec.maxConsecutiveFailures = Number(max);
+  if (v.cadence === "every") spec.every = v.every.trim();
+  else if (v.cadence === "at") spec.at = v.at ? new Date(v.at).toISOString() : "";
+  else {
+    spec.cron = v.cron.trim();
+    spec.tz = v.tz.trim() || browserTz;
+  }
+  return spec;
+}
+
+/** localInputValue is an instant as a datetime-local input's value, in the browser's zone. */
+export function localInputValue(iso: string): string {
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return "";
+  const pad = (n: number): string => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+/** sqlLiteral quotes s as a SQL string literal (standard strings: only ' is special; NUL dropped). */
+export function sqlLiteral(s: string): string {
+  return "'" + s.replace(/\0/g, "").replace(/'/g, "''") + "'";
+}
+
+/** fileQuery reads one of the bot's files with what a safe write needs (sha256). */
+export function fileQuery(botId: string, path: string): string {
+  return `SELECT path, content, sha256, revision, origin_class, updated_by, updated_at FROM bot_files WHERE bot_id = ${sqlLiteral(botId)}::uuid AND path = ${sqlLiteral(path)}`;
+}
+
+/** revisionsQuery lists a file's revisions, newest first. */
+export function revisionsQuery(botId: string, path: string): string {
+  return `SELECT revision, op, origin_class, actor, at, size_bytes, content FROM bot_file_revisions WHERE bot_id = ${sqlLiteral(botId)}::uuid AND path = ${sqlLiteral(path)} ORDER BY revision DESC LIMIT 50`;
+}
+
+// Marks around a search hit's matched words; ts_headline puts them in, highlightSegments takes them out.
+export const HIT_START = "\u0002";
+export const HIT_STOP = "\u0003";
+
+/** searchQuery is a full-text search of the bot's files (the GIN-indexed expression), best first. */
+export function searchQuery(botId: string, q: string): string {
+  const query = sqlLiteral(q);
+  const opts = sqlLiteral(`StartSel=${HIT_START}, StopSel=${HIT_STOP}, MaxWords=24, MinWords=8, MaxFragments=2`);
+  return `SELECT path, ts_headline('english', content, websearch_to_tsquery('english', ${query}), ${opts}) FROM bot_files
+WHERE bot_id = ${sqlLiteral(botId)}::uuid AND to_tsvector('english'::regconfig, path || ' ' || content) @@ websearch_to_tsquery('english', ${query})
+ORDER BY ts_rank(to_tsvector('english'::regconfig, path || ' ' || content), websearch_to_tsquery('english', ${query})) DESC, path LIMIT 30`;
+}
+
+/** highlightSegments splits a headline into text and matched words, for the page to build as text nodes. */
+export function highlightSegments(headline: string): { text: string; hit: boolean }[] {
+  const out: { text: string; hit: boolean }[] = [];
+  let rest = headline;
+  while (rest) {
+    const a = rest.indexOf(HIT_START);
+    if (a < 0) {
+      out.push({ text: rest, hit: false });
+      break;
+    }
+    if (a > 0) out.push({ text: rest.slice(0, a), hit: false });
+    const b = rest.indexOf(HIT_STOP, a + 1);
+    const end = b < 0 ? rest.length : b;
+    out.push({ text: rest.slice(a + 1, end), hit: true });
+    rest = b < 0 ? "" : rest.slice(b + 1);
+  }
+  return out.filter((s) => s.text !== "");
+}
+
+/** SKILLS_DIR is the bot's own skills directory (hostclient.BotSkillsDir): a SKILL.md in a directory per skill. */
+export const SKILLS_DIR = "skills";
+
+/** newFilePath is where a new file of a kind lives: pages/<name>.md, memory/<name>.md, or a skill's SKILL.md in SKILLS_DIR. */
+export function newFilePath(kind: string, name: string): string {
+  const n = name.trim().replace(/\.md$/i, "").replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^[-.]+|-+$/g, "");
+  if (!n) return "";
+  switch (kind) {
+    case "pages":
+      return `pages/${n}.md`;
+    case "memory":
+      return `memory/${n}.md`;
+    case "skills":
+      return [SKILLS_DIR, n.toLowerCase(), "SKILL.md"].join("/");
+  }
+  return "";
+}
+
+/** newFileContent is what a new file starts with. */
+export function newFileContent(kind: string, name: string): string {
+  const title = name.trim().replace(/\.md$/i, "");
+  if (kind === "skills") return `# ${title}\n\nWhen to use this skill, and how.\n`;
+  return `# ${title}\n\n`;
+}
+
+/** cancelTarget is the turn Cancel turn cancels: the running one, else the oldest queued one, else none. */
+export function cancelTarget(state: Pick<BotStreamState, "activeTurnId">, turns: Pick<BotStreamTurn, "id" | "status">[]): string {
+  if (state.activeTurnId) return state.activeTurnId;
+  const queued = turns.filter((t) => t.status === "queued");
+  return queued.length ? (queued[queued.length - 1]?.id ?? "") : "";
+}
+
+/** stateText is the chat's one-line status. */
+export function stateText(s: Pick<BotStreamState, "label" | "agentStatus" | "queuedTurns">): string {
+  if (s.label === "Running") return s.agentStatus === "running" ? "Running · thinking…" : "Running";
+  if (s.label === "Queued") return s.queuedTurns > 1 ? `Queued (${s.queuedTurns})` : "Queued";
+  return s.label;
+}
+
+/** MessageLog remembers the messages a chat shows, so a resumed stream never shows one twice. */
+export class MessageLog {
+  private readonly seen = new Set<number>();
+  constructor(ids: Iterable<number> = []) {
+    for (const id of ids) this.seen.add(id);
+  }
+  /** add says whether id is new (and remembers it). */
+  add(id: number): boolean {
+    if (this.seen.has(id)) return false;
+    this.seen.add(id);
+    return true;
+  }
+  get size(): number {
+    return this.seen.size;
+  }
+}
+
+/** streamURL is the bot's stream for a thread, after the newest message the page already shows. */
+export function streamURL(botId: string, threadId: string, after: number): string {
+  const q = new URLSearchParams({ thread: threadId });
+  if (after > 0) q.set("after_event_id", String(after));
+  return `/api/bots/${encodeURIComponent(botId)}/stream?${q.toString()}`;
+}

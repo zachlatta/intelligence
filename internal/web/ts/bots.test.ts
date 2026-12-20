@@ -1,0 +1,254 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { installDom, type DomEnv } from "./testutil/dom.ts";
+import { FakeEventSource } from "./testutil/eventsource.ts";
+import { mountBotChat, type BotChat } from "./bots/chat.ts";
+import { fillRoutineForm, selectTab } from "./bots/inspector.ts";
+import {
+  botPatch,
+  botSpec,
+  cancelTarget,
+  HIT_START,
+  HIT_STOP,
+  highlightSegments,
+  MessageLog,
+  newFilePath,
+  routineSpec,
+  searchQuery,
+  SKILLS_DIR,
+  slugify,
+  splitModel,
+  sqlLiteral,
+  stateText,
+  streamURL,
+  type BotFormValues,
+} from "./bots/logic.ts";
+import type { BotStreamMessage, BotStreamState } from "./api/types.gen.ts";
+
+// bots/logic.ts: the bot pages' request bodies, SQL and chat bookkeeping; bots/chat.ts: the live
+// chat fed by GET /api/bots/{id}/stream; bots/inspector.ts: tabs and the routine form.
+
+const form = (extra: Partial<BotFormValues> = {}): BotFormValues => ({
+  name: "Example Chief", emoji: " 🧭 ", role: " Keeps the week. ", template: "chief-of-staff", primary: true,
+  model: "claude/claude-opus-5-5", thinking: "", bgModel: "claude/claude-haiku-5-5", bgThinking: "low", runtime: "paseo",
+  host: "", pdwCapabilities: ["pdw_read", "skills_read"], notifyPolicy: "important", quietStart: "", quietEnd: "", quietTz: "", ...extra,
+});
+
+// has: the fields of want that got has, compared as a whole (bun's toMatchObject is not in its typings here).
+function has(got: object, want: Record<string, unknown>): void {
+  const picked: Record<string, unknown> = {};
+  for (const k of Object.keys(want)) picked[k] = (got as Record<string, unknown>)[k];
+  expect(picked).toEqual(want);
+}
+
+describe("logic", () => {
+  test("slugify makes a valid slug", () => {
+    expect(slugify("Example Chief!")).toBe("example-chief");
+    expect(slugify("  Café   Ops  ")).toBe("cafe-ops");
+    expect(slugify("🤖")).toBe("bot");
+    expect(slugify("a".repeat(60))).toHaveLength(48);
+    expect(slugify("x" + "-".repeat(60) + "y")).toBe("x-y");
+  });
+
+  test("splitModel reads provider/model", () => {
+    expect(splitModel("claude/claude-opus-5-5")).toEqual({ provider: "claude", model: "claude-opus-5-5" });
+    expect(splitModel("openrouter/vendor/model-1")).toEqual({ provider: "openrouter", model: "vendor/model-1" });
+    expect(splitModel("bare")).toEqual({ provider: "", model: "bare" });
+  });
+
+  test("botSpec is POST /api/bots's body, with the read-only PDW default kept", () => {
+    const s = botSpec(form(), "America/New_York");
+    has(s, { slug: "example-chief", name: "Example Chief", emoji: "🧭", role: "Keeps the week.", primary: true,
+      template: "chief-of-staff", provider: "claude", model: "claude-opus-5-5", bgProvider: "claude", bgModel: "claude-haiku-5-5",
+      bgThinking: "low", runtime: "paseo", pdwCapabilities: ["pdw_read", "skills_read"], quietHours: {} });
+    has(botSpec(form({ slug: "own", quietStart: "22:00", quietEnd: "07:00" }), "America/New_York"), {
+      slug: "own", quietHours: { start: "22:00", end: "07:00", tz: "America/New_York" } });
+  });
+
+  test("botPatch sends every settings field", () => {
+    const p = botPatch(form({ runtime: "container", host: "host-1", repo: " /srv/example ", repoUrl: "github.com/example/app" }));
+    has(p, { runtime: "container", host: "host-1", repo: "/srv/example", repoUrl: "github.com/example/app", quietHours: {} });
+    expect("slug" in p).toBe(false);
+  });
+
+  test("routineSpec sends exactly one cadence", () => {
+    const base = { name: " Sweep ", instructions: "Check.", cron: "0 7 * * *", tz: "", every: "1h", at: "2026-12-21T07:00",
+      gateCommand: " test -s q ", overlapPolicy: "", modelClass: "", maxConsecutiveFailures: "0", isolatedSession: true };
+    const cron = routineSpec({ ...base, cadence: "cron" }, "Europe/Paris");
+    expect(cron).toEqual({ name: "Sweep", instructions: "Check.", gateCommand: "test -s q", overlapPolicy: "skip", modelClass: "background",
+      isolatedSession: true, maxConsecutiveFailures: 0, cron: "0 7 * * *", tz: "Europe/Paris" });
+    const every = routineSpec({ ...base, cadence: "every" });
+    expect(every.every).toBe("1h");
+    expect(every.cron).toBeUndefined();
+    const at = routineSpec({ ...base, cadence: "at", maxConsecutiveFailures: "" });
+    expect(at.at).toBe(new Date("2026-12-21T07:00").toISOString());
+    expect(at.maxConsecutiveFailures).toBeUndefined();
+  });
+
+  test("sqlLiteral quotes, so a search cannot leave its string", () => {
+    expect(sqlLiteral("it's")).toBe("'it''s'");
+    expect(sqlLiteral("a\0b\\")).toBe("'ab\\'");
+    const q = searchQuery("00000000-0000-0000-0000-000000000001", "x'); DROP TABLE bots; --");
+    expect(q).toContain("'x''); DROP TABLE bots; --'");
+    expect(q).toContain("bot_id = '00000000-0000-0000-0000-000000000001'::uuid");
+  });
+
+  test("highlightSegments splits a headline into text and hits", () => {
+    expect(highlightSegments(`the ${HIT_START}launch${HIT_STOP} plan ${HIT_START}notes${HIT_STOP}`)).toEqual([
+      { text: "the ", hit: false }, { text: "launch", hit: true }, { text: " plan ", hit: false }, { text: "notes", hit: true }]);
+    expect(highlightSegments("<b>plain</b>")).toEqual([{ text: "<b>plain</b>", hit: false }]);
+  });
+
+  test("newFilePath keeps new files where the bot reads them", () => {
+    expect(newFilePath("pages", "Weekly plan")).toBe("pages/Weekly-plan.md");
+    expect(newFilePath("memory", "2026-12-20.md")).toBe("memory/2026-12-20.md");
+    expect(newFilePath("skills", "Triage Inbox")).toBe([SKILLS_DIR, "triage-inbox", "SKILL.md"].join("/"));
+    expect(newFilePath("pages", "../../etc")).toBe("pages/etc.md");
+    expect(newFilePath("pages", "  ")).toBe("");
+    expect(newFilePath("other", "x")).toBe("");
+  });
+
+  test("cancelTarget and stateText", () => {
+    expect(cancelTarget({ activeTurnId: "t-run" }, [{ id: "t-q", status: "queued" }])).toBe("t-run");
+    expect(cancelTarget({ activeTurnId: "" }, [{ id: "t-new", status: "queued" }, { id: "t-old", status: "queued" }])).toBe("t-old");
+    expect(cancelTarget({ activeTurnId: "" }, [{ id: "t", status: "succeeded" }])).toBe("");
+    expect(stateText({ label: "Running", agentStatus: "running", queuedTurns: 0 })).toBe("Running · thinking…");
+    expect(stateText({ label: "Queued", agentStatus: "", queuedTurns: 2 })).toBe("Queued (2)");
+    expect(stateText({ label: "Idle", agentStatus: "", queuedTurns: 0 })).toBe("Idle");
+  });
+
+  test("MessageLog and streamURL", () => {
+    const log = new MessageLog([1, 2]);
+    expect(log.add(2)).toBe(false);
+    expect(log.add(3)).toBe(true);
+    expect(log.add(3)).toBe(false);
+    expect(streamURL("chief", "th-1", 7)).toBe("/api/bots/chief/stream?thread=th-1&after_event_id=7");
+    expect(streamURL("chief", "th-1", 0)).toBe("/api/bots/chief/stream?thread=th-1");
+  });
+});
+
+const PAGE = `<main data-page="bot" data-bot-id="b-1" data-bot-slug="chief" data-thread-id="th-1" data-after="5">
+  <span data-bot-label class="badge">Idle</span>
+  <select data-thread-switch><option value="th-1">Main</option><option value="th-2">Other</option></select>
+  <button data-new-thread>New thread</button><span id="bot-state">Idle</span><button data-cancel-turn hidden>Cancel turn</button>
+  <div id="bot-chat"><article class="msg user" data-message-id="5"><div class="md"><p>hi</p></div></article></div>
+  <div id="bot-live" hidden><span data-live-label></span><a data-live-link href="#">live</a><div data-live-blocks></div></div>
+  <form id="bot-composer"><textarea name="text"></textarea><button type="submit">Send</button></form>
+  <div class="tabs"><button data-tab="pages" aria-selected="true"></button><button data-tab="memory" aria-selected="false"></button></div>
+  <div data-panel="pages"></div><div data-panel="memory" hidden></div>
+  <form data-routine-form><input name="id"><input name="name"><textarea name="instructions"></textarea>
+    <input type="radio" name="cadence" value="cron" checked><input type="radio" name="cadence" value="every"><input type="radio" name="cadence" value="at">
+    <div data-cadence="cron"><input name="cron"><input name="tz"></div><div data-cadence="every" hidden><input name="every"></div>
+    <div data-cadence="at" hidden><input name="at"></div><input name="gateCommand"><select name="overlapPolicy"><option value="skip"></option><option value="queue"></option></select>
+    <select name="modelClass"><option value="background"></option><option value="foreground"></option></select><input name="maxConsecutiveFailures">
+    <input type="checkbox" name="isolatedSession"><h3 data-routine-form-title>New routine</h3></form>
+</main>`;
+
+const msg = (id: number, role: string, html: string, thread = "th-1"): BotStreamMessage => ({
+  id, threadId: thread, role, originClass: role === "bot" ? "bot" : "owner", author: "", body: "", html, turnId: "",
+  createdAt: "2026-12-20T12:00:00Z",
+});
+const state = (extra: Partial<BotStreamState> = {}): BotStreamState => ({
+  botId: "b-1", slug: "chief", threadId: "th-1", status: "active", label: "Idle", queuedTurns: 0, activeTurnId: "",
+  activeTurnStatus: "", host: "", agentId: "", agentStatus: "", agentUrl: "", ...extra,
+});
+
+describe("chat", () => {
+  let dom: DomEnv | undefined;
+  let chat: BotChat;
+  let went: string[];
+  let fetched: { url: string; init: RequestInit }[];
+
+  beforeEach(() => {
+    dom = installDom({ html: PAGE, url: "https://intelligence.test/bots/chief" });
+    FakeEventSource.sources = [];
+    (globalThis as Record<string, unknown>).EventSource = FakeEventSource;
+    went = [];
+    fetched = [];
+    (globalThis as Record<string, unknown>).fetch = async (url: string, init: RequestInit) => {
+      fetched.push({ url, init });
+      return new Response(JSON.stringify({ id: "th-9" }), { status: 201 });
+    };
+    const main = document.querySelector("main") as HTMLElement;
+    chat = mountBotChat(main, { botId: "b-1", slug: "chief", threadId: "th-1", after: 5, go: (u) => went.push(u) });
+  });
+
+  afterEach(async () => {
+    chat.close();
+    await dom?.cleanup();
+    dom = undefined;
+  });
+
+  const es = (): FakeEventSource => FakeEventSource.sources[0] as FakeEventSource;
+
+  test("it opens the thread's stream after the newest message shown, and adds each new one once", () => {
+    expect(es().url).toBe("/api/bots/b-1/stream?thread=th-1&after_event_id=5");
+    es().emit("message", msg(5, "user", "<p>hi</p>"), "v1:5");
+    es().emit("message", msg(6, "bot", "<p><strong>Two</strong> things</p>"), "v1:6");
+    es().emit("message", msg(6, "bot", "<p>again</p>"), "v1:6");
+    es().emit("message", msg(7, "bot", "<p>other thread</p>", "th-2"), "v1:7");
+    const shown = [...document.querySelectorAll("#bot-chat [data-message-id]")].map((e) => (e as HTMLElement).dataset.messageId);
+    expect(shown).toEqual(["5", "6"]);
+    const last = document.querySelector('#bot-chat [data-message-id="6"]') as HTMLElement;
+    expect(last.className).toBe("msg bot");
+    expect(last.querySelector("strong")?.textContent).toBe("Two");
+    expect(last.querySelector("time")?.getAttribute("datetime")).toBe("2026-12-20T12:00:00Z");
+  });
+
+  test("a running turn shows its state, live activity and Cancel turn", () => {
+    es().emit("turns", { turns: [{ id: "t-1", kind: "message", status: "queued", outcome: "", error: "", summary: "", routineName: "",
+      host: "", agentId: "", agentUrl: "", createdAt: "2026-12-20T12:00:00Z", finishedAt: null }] });
+    es().emit("bot", state({ label: "Queued", queuedTurns: 1 }));
+    expect(document.getElementById("bot-state")?.textContent).toBe("Queued");
+    expect((document.querySelector("[data-cancel-turn]") as HTMLElement).hidden).toBe(false);
+    es().emit("bot", state({ label: "Running", activeTurnId: "t-1", activeTurnStatus: "running", host: "host-1", agentId: "a-1",
+      agentStatus: "running", agentUrl: "/hosts/host-1/agents/a-1" }));
+    expect((document.getElementById("bot-live") as HTMLElement).hidden).toBe(false);
+    expect(document.querySelector("[data-live-link]")?.getAttribute("href")).toBe("/hosts/host-1/agents/a-1");
+    expect(document.querySelector("[data-bot-label]")?.textContent).toBe("Running");
+    es().emit("blocks", { agentId: "a-1", epoch: "e", from: 1, reset: true, truncated: false, url: "", blocks: [
+      { seq: 1, at: null, kind: "assistant", html: "<p>Looking</p>" }, { seq: 2, at: null, kind: "tools", html: "<p>tool running</p>" }] });
+    es().emit("blocks", { agentId: "a-1", epoch: "e", from: 2, reset: false, truncated: false, url: "", blocks: [
+      { seq: 2, at: null, kind: "tools", html: "<p>tool done</p>" }] });
+    expect(document.querySelector("[data-live-blocks]")?.textContent).toBe("Lookingtool done");
+    es().emit("bot", state());
+    expect((document.getElementById("bot-live") as HTMLElement).hidden).toBe(true);
+    expect((document.querySelector("[data-cancel-turn]") as HTMLElement).hidden).toBe(false); // the queued turn is still listed
+    es().emit("turns", { turns: [] });
+    expect((document.querySelector("[data-cancel-turn]") as HTMLElement).hidden).toBe(true);
+  });
+
+  test("the composer posts to the API, and New thread and the switcher move to the thread", async () => {
+    const box = document.querySelector("textarea") as HTMLTextAreaElement;
+    box.value = "  What needs me?  ";
+    (document.getElementById("bot-composer") as HTMLFormElement).requestSubmit();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(fetched[0]?.url).toBe("/api/bots/b-1/messages");
+    expect(JSON.parse(String(fetched[0]?.init.body))).toEqual({ text: "What needs me?", threadId: "th-1" });
+    expect(box.value).toBe("");
+    (document.querySelector("[data-new-thread]") as HTMLButtonElement).click();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(fetched[1]?.url).toBe("/api/bots/b-1/threads");
+    expect(went).toEqual(["/bots/chief?thread=th-9"]);
+    const sel = document.querySelector("[data-thread-switch]") as HTMLSelectElement;
+    sel.value = "th-2";
+    sel.dispatchEvent(new Event("change"));
+    expect(went[1]).toBe("/bots/chief?thread=th-2");
+  });
+
+  test("tabs and the routine form", () => {
+    const main = document.querySelector("main") as HTMLElement;
+    selectTab(main, "memory");
+    expect((document.querySelector('[data-panel="memory"]') as HTMLElement).hidden).toBe(false);
+    expect((document.querySelector('[data-panel="pages"]') as HTMLElement).hidden).toBe(true);
+    selectTab(main, "nope");
+    expect((document.querySelector('[data-panel="memory"]') as HTMLElement).hidden).toBe(false);
+    const f = document.querySelector("form[data-routine-form]") as HTMLFormElement;
+    fillRoutineForm(f, { routineEdit: "r-1", name: "Sweep", every: "1h0m0s", isolated: "true", overlap: "queue", modelClass: "foreground", maxFailures: "0" });
+    expect((f.elements.namedItem("id") as HTMLInputElement).value).toBe("r-1");
+    expect((f.querySelector('[name=cadence][value="every"]') as HTMLInputElement).checked).toBe(true);
+    expect((f.querySelector('[data-cadence="every"]') as HTMLElement).hidden).toBe(false);
+    expect((f.querySelector('[data-cadence="cron"]') as HTMLElement).hidden).toBe(true);
+    expect((f.elements.namedItem("isolatedSession") as HTMLInputElement).checked).toBe(true);
+    expect(f.querySelector("[data-routine-form-title]")?.textContent).toBe("Edit Sweep");
+  });
+});

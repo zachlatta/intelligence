@@ -33,7 +33,7 @@ type File struct {
 	Origin    string    `json:"originClass"`
 	Revision  int       `json:"revision"`
 	UpdatedBy string    `json:"updatedBy"`
-	UpdatedAt time.Time `json:"updatedAt"`
+	UpdatedAt time.Time `json:"updatedAt" tstype:"string"`
 }
 
 // SearchHit is one file a search matched, with a snippet of where.

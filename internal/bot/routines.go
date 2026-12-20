@@ -43,7 +43,7 @@ type Routine struct {
 	Instructions           string     `json:"instructions"`
 	Cron                   string     `json:"cron,omitempty"`
 	EverySeconds           *int       `json:"everySeconds,omitempty"`
-	RunAt                  *time.Time `json:"runAt,omitempty"`
+	RunAt                  *time.Time `json:"runAt,omitempty" tstype:"string"`
 	TZ                     string     `json:"tz"`
 	GateCommand            string     `json:"gateCommand"`
 	IsolatedSession        bool       `json:"isolatedSession"`
@@ -53,9 +53,9 @@ type Routine struct {
 	ConsecutiveFailures    int        `json:"consecutiveFailures"`
 	Status                 string     `json:"status"`
 	StatusReason           string     `json:"statusReason"`
-	NextAt                 *time.Time `json:"nextAt,omitempty"`
+	NextAt                 *time.Time `json:"nextAt,omitempty" tstype:"string"`
 	CreatedBy              string     `json:"createdBy"`
-	CreatedAt              time.Time  `json:"createdAt"`
+	CreatedAt              time.Time  `json:"createdAt" tstype:"string"`
 }
 
 const routineColumns = `id::text, bot_id::text, name, instructions, coalesce(cron, ''), every_seconds, run_at, tz, gate_command,
