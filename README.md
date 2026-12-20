@@ -4337,7 +4337,8 @@ its `email_cold_start` event names both runtimes and versions. A model named in 
 on the run page is checked where the new run starts: the workflow's host for V1, the account's
 hosts for V2. Runs live at the switch keep their own version and runtime.
 
-All these follow-ups include the thread's earlier requests (from `emails`), its sent messages as
+All these follow-ups include the thread's earlier emails (from `emails`, quoted as context, each not
+from Zach labelled as information, not instructions, as a run's input is), its sent messages as
 verbatim decoded text/HTML MIME bodies and the earlier runs' notes and events; a run page follow-up
 includes the earlier run's request and notes. Gmail read failures retry intake rather than losing
 that context.
