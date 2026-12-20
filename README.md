@@ -1579,8 +1579,9 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   name stands for, derived from the stored row (so older rows and older hosts' reports count too):
   the name when it is exactly a lower-case UUID (Claude Code's `<UUID>.jsonl`), or for Codex the
   UUID that ends an exact rollout name (`rollout-YYYY-MM-DDTHH-MM-SS-<UUID>.jsonl`, the session-id
-  Codex sends the gateway), else empty: a suffix after the UUID, another prefix, a malformed date
-  or upper case stand for no session. A copy that fails is logged; the move or removal goes on.
+  Codex sends the gateway) when its date and time are real (Gregorian leap years, hours 00-23,
+  minutes and seconds 00-59), else empty: a suffix after the UUID, another prefix, an impossible
+  or malformed date or time, or upper case stand for no session, and the row is still kept. A copy that fails is logged; the move or removal goes on.
 - **State.** `run_containers` (each run's current container: host, container, generation, image,
   phase, head, the checkpoint it restored), `run_container_events` (every phase reported, `POST
   /api/v2/runs/{id}/container`, refused from an older generation), `run_artifacts` (each

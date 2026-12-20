@@ -1,6 +1,7 @@
 package web
 
 import (
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -22,6 +23,60 @@ const (
 	codexSessOtherRun  = "0193f1a2-7b3c-7d4e-8f50-6a7b8c9d0e80" // only in another run's transcripts
 	codexSessNeverSeen = "0193f1a2-7b3c-7d4e-8f50-6a7b8c9d0e91" // in no transcript at all
 )
+
+// run_agent_transcripts.client_session is the session a stored name stands for: a bare lower-case
+// UUID (any provider), or the UUID ending a Codex rollout name whose date and time are a real
+// Gregorian date and clock time. Any other name is still recorded, with its path and session_id as
+// the host reported them, and stands for no session.
+func TestTranscriptClientSessionNeedsARealRolloutTime(t *testing.T) {
+	t.Parallel()
+	f := newStallFixture(t)
+	l := newLivenessRun(t, f)
+	ctx := t.Context()
+	const u = "0193f1a2-7b3c-7d4e-8f50-6a7b8c9d0eaa"
+	cases := []struct {
+		provider, name string
+		want           bool
+	}{
+		{"codex", "rollout-2026-12-20T10-15-30-" + u, true},
+		{"codex", "rollout-2028-02-29T00-00-00-" + u, true}, // a leap year
+		{"codex", "rollout-2000-02-29T23-59-59-" + u, true}, // divisible by 400: a leap year
+		{"codex", "rollout-2026-04-30T12-00-00-" + u, true}, // a 30-day month's last day
+		{"codex", "rollout-2026-01-31T12-00-00-" + u, true}, // a 31-day month's last day
+		{"codex", u, true},  // a bare UUID
+		{"claude", u, true}, // Claude Code's own names
+		{"codex", "rollout-2026-02-29T10-15-30-" + u, false}, // not a leap year
+		{"codex", "rollout-1900-02-29T10-15-30-" + u, false}, // divisible by 100, not 400
+		{"codex", "rollout-2028-02-30T10-15-30-" + u, false},
+		{"codex", "rollout-2026-04-31T10-15-30-" + u, false},
+		{"codex", "rollout-2026-13-01T10-15-30-" + u, false},
+		{"codex", "rollout-2026-00-10T10-15-30-" + u, false},
+		{"codex", "rollout-2026-12-00T10-15-30-" + u, false},
+		{"codex", "rollout-2026-12-32T10-15-30-" + u, false},
+		{"codex", "rollout-0000-01-01T10-15-30-" + u, false},
+		{"codex", "rollout-2026-12-20T24-00-00-" + u, false},
+		{"codex", "rollout-2026-12-20T10-60-00-" + u, false},
+		{"codex", "rollout-2026-12-20T10-15-60-" + u, false},
+		{"codex", "rollout-2026-02-30T24-60-99-" + u, false},
+		{"codex", "rollout-2026-12-20T10-15-30-" + u + "-copy", false},
+		{"codex", "rollout-2026-12-20-" + u, false},
+		{"codex", "rollout-2026-12-20T10-15-30-" + strings.ToUpper(u), false},
+		{"codex", "x" + u, false},
+		{"claude", "rollout-2026-12-20T10-15-30-" + u, false},
+	}
+	for i, c := range cases {
+		p := fmt.Sprintf(".codex/sessions/intelligence-run-%s/case-%d/%s.jsonl", l.id, i, c.name)
+		var got string
+		if err := f.d.Owner.QueryRow(ctx, `INSERT INTO run_agent_transcripts (run_id, account_id, host, path, provider, session_id, bytes, sha256, first_copied_at, copied_at)
+			SELECT id, account_id, 'host-1', $2, $3, $4, 1, $5, now(), now() FROM workflow_runs WHERE id = $1
+			RETURNING client_session`, l.id, p, c.provider, c.name, strings.Repeat("c", 64)).Scan(&got); err != nil {
+			t.Fatalf("%s %s: the row was not kept: %v", c.provider, c.name, err)
+		}
+		if want := map[bool]string{true: u, false: ""}[c.want]; got != want {
+			t.Errorf("%s %s: client_session %q, want %q", c.provider, c.name, got, want)
+		}
+	}
+}
 
 // A V2 run's Codex agents write their sessions as rollout-<date>T<time>-<UUID>.jsonl, and the
 // gateway keeps the UUID Codex sends as its session-id. Through the actual runner copy at a
