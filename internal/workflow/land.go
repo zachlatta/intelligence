@@ -227,7 +227,7 @@ func landAttested(ctx context.Context, tx pgx.Tx, r run, head string) (string, e
 	}
 	// covers says a decision made at sha holds for head: the same commit, or one git proved head an
 	// ordinary rebase of. Anything else needs the decision made again.
-	covers := func(sha string) (bool, error) { return sha == head || rebases[sha], nil }
+	covers := func(sha string) bool { return sha == head || rebases[sha] }
 	var problems []landProblem
 	last := gates[len(gates)-1]
 	for i := 0; i < r.Step; i++ {
@@ -243,15 +243,12 @@ func landAttested(ctx context.Context, tx pgx.Tx, r run, head string) (string, e
 			if err != nil {
 				return "", err
 			}
-			ok, err := covers(sha)
 			switch {
-			case err != nil:
-				return "", err
 			case result != runner.GatePass:
 				problems = append(problems, landProblem{i, fmt.Sprintf("its latest review is %s, at %s", result, shortSha(sha))})
 			case i == last && sha != head:
 				problems = append(problems, landProblem{i, fmt.Sprintf("its latest review passed %s, not this commit", shortSha(sha))})
-			case !ok:
+			case !covers(sha):
 				problems = append(problems, landProblem{i, fmt.Sprintf("its latest review passed %s, a different change (not this commit, nor one it is a clean rebase of)", shortSha(sha))})
 			}
 		case KindSignoff:
@@ -288,7 +285,7 @@ func landAttested(ctx context.Context, tx pgx.Tx, r run, head string) (string, e
 
 // signoffCovers says why sign-off step i of r does not cover the commit covers is about, "" when
 // it does.
-func signoffCovers(ctx context.Context, tx pgx.Tx, r run, i int, covers func(string) (bool, error)) (string, error) {
+func signoffCovers(ctx context.Context, tx pgx.Tx, r run, i int, covers func(string) bool) (string, error) {
 	var decision string
 	var sha *string
 	var created time.Time
@@ -317,9 +314,8 @@ func signoffCovers(ctx context.Context, tx pgx.Tx, r run, i int, covers func(str
 		}
 		sha = &before
 	}
-	ok, err := covers(*sha)
-	if err != nil || ok {
-		return "", err
+	if covers(*sha) {
+		return "", nil
 	}
 	return fmt.Sprintf("its sign-off decided on %s, a different change (not this commit, nor one it is a clean rebase of)", shortSha(*sha)), nil
 }

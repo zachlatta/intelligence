@@ -596,7 +596,6 @@ func ReadGateResult(dir string) (GateResult, error) {
 	return r, nil
 }
 
-// checkoutDir is the run's checkout in the container, or "" when it has no repository.
 // GateReviewedEnv carries the commits of the run that its gates reviewed or its sign-offs decided
 // on (comma-separated) to `intelligence runner gate`, which says which of them the checked commit
 // is an ordinary rebase of (RebaseOf). An environment variable, not a flag: a runner that predates
@@ -677,6 +676,7 @@ func (c *Config) baseRef(ctx context.Context, dir string) string {
 	return ref
 }
 
+// checkoutDir is the run's checkout in the container, or "" when it has no repository.
 func (c *Config) checkoutDir() string {
 	if c.Repo == "" {
 		return ""

@@ -2655,12 +2655,12 @@ their land steps are unchanged.
   rebase does) merges cleanly to exactly the commit's tree. Up to date with main's rebase is one, and
   a reworded commit; an edit is not, wherever it sits and however alike the code around it (two
   functions with the same body), nor anything git cannot show (a conflict, an older base, a runner
-  that was not asked), which goes back for a fresh review. So an edit after a gate's review or a sign-off is never landed, even when a later
-  gate passed it, and neither is a later rejection or a failing check: the refusal lists each step
-  that did not decide on the commit and names the first, to go back to (`intelligence workflow
-  back`) so every decision from there is made again. With no gate before it, the newest commit with
-  passing checks is `attested`, as before. Asking again only says
-  where it stands; once landed at the same HEAD it says so. Entering a land step says this.
+  that was not asked), which goes back for a fresh review. So an edit after a gate's review or a
+  sign-off is never landed, even when a later gate passed it, and neither is a later rejection or a
+  failing check: the refusal lists each step that did not decide on the commit and names the first,
+  to go back to (`intelligence workflow back`) so every decision from there is made again. With no
+  gate before it, the newest commit with passing checks is `attested`, as before. Asking again only
+  says where it stands; once landed at the same HEAD it says so. Entering a land step says this.
   `next`, `skip`, `done` or `back` out of the land step is refused (409) while its land is waiting
   or landing. A V1 run's `land` is 400.
 - **The lease.** The requests of a repository (the lease's key: `github.com/<owner>/<repo>` in
