@@ -419,7 +419,9 @@ func TestEngineTimesOutAndHonorsNotifyPolicy(t *testing.T) {
 		t.Fatalf("notify policy none still notified %d", n)
 	}
 
-	// A turn that runs too long fails, and its agent is told to stop.
+	// A turn that runs too long fails, and its agent is told to stop. (The first turn's
+	// workspace sync lands first: until then the next turn waits.)
+	f.finish(f.commands(hostclient.BotWorkspaceCollectKind)[0].ID, hostclient.CommandSucceeded, hostclient.CommandResult{BotFiles: &hostclient.BotFilesResult{}}, "")
 	m2, err := f.s.PostMessage(f.ctx, f.ann, owner, "hush", "", "Think forever.")
 	if err != nil {
 		t.Fatal(err)
@@ -487,5 +489,139 @@ func TestQuietTokens(t *testing.T) {
 		if got := isQuiet(text); got != want {
 			t.Errorf("isQuiet(%q) = %v, want %v", text, got, want)
 		}
+	}
+}
+
+// runTurn takes the bot's next turn from start to an idle agent that answered text, and returns its id.
+func (f *engineFixture) runTurn(agent string, seq int, text string) string {
+	f.t.Helper()
+	f.pass()
+	starts := f.commands(hostclient.BotTurnStartKind)
+	if len(starts) == 0 {
+		f.t.Fatal("no turn started")
+	}
+	last := starts[len(starts)-1]
+	f.finish(last.ID, hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-bot", AgentID: agent}, "")
+	f.agent(agent, "idle", seq, text)
+	return startArgs(f.t, last).TurnID
+}
+
+func TestEngineWaitsForTheLastTurnsWorkspaceSyncBeforeTheNext(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	f.bot(f.ann, "chief")
+	if _, err := f.s.PostMessage(f.ctx, f.ann, owner, "chief", "", "First."); err != nil {
+		t.Fatal(err)
+	}
+	first := f.runTurn("agent-1", 1, "First answer.")
+	f.pass()
+	f.clock.Add(15 * time.Second)
+	f.pass() // reconciled and settled: its workspace sync is queued
+	if turn, _ := f.turn(first); turn.Status != TurnSucceeded {
+		t.Fatalf("first turn = %+v", turn)
+	}
+	m2, err := f.s.PostMessage(f.ctx, f.ann, owner, "chief", "", "Second.")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		f.pass()
+	}
+	if turn, _ := f.turn(m2.TurnID); turn.Status != TurnQueued || len(f.commands(hostclient.BotTurnStartKind)) != 1 {
+		t.Fatalf("the next turn started before the last one's files came back: %+v", turn)
+	}
+	// startTurn itself refuses too, whoever calls it
+	if err := f.e.startTurn(f.ctx, f.ann, m2.TurnID); err != nil {
+		t.Fatal(err)
+	}
+	if turn, _ := f.turn(m2.TurnID); turn.Status != TurnQueued {
+		t.Fatalf("startTurn started it: %+v", turn)
+	}
+	collects := f.commands(hostclient.BotWorkspaceCollectKind)
+	f.finish(collects[0].ID, hostclient.CommandSucceeded, hostclient.CommandResult{BotFiles: &hostclient.BotFilesResult{Changed: []hostclient.BotFileChange{
+		{Path: "MEMORY.md", Kind: "memory", Content: "Learned something.", SHA256: SHA256("Learned something.")}}}}, "")
+	f.pass()
+	if turn, _ := f.turn(m2.TurnID); turn.Status != TurnStarting {
+		t.Fatalf("after the sync the next turn = %+v", turn)
+	}
+	a := startArgs(t, f.commands(hostclient.BotTurnStartKind)[1])
+	for _, fl := range a.Files {
+		if fl.Path == "MEMORY.md" && fl.Content != "Learned something." {
+			t.Fatalf("the next turn got the stale MEMORY.md %q", fl.Content)
+		}
+	}
+}
+
+func TestEngineWaitsForAnUnsettledTurnBeforeTheNext(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	f.bot(f.ann, "chief")
+	m, err := f.s.PostMessage(f.ctx, f.ann, owner, "chief", "", "First.")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.runTurn("agent-1", 1, "First answer.")
+	if _, err := f.s.Done(f.ctx, f.ann, "host-1", m.TurnID, ""); err != nil {
+		t.Fatal(err)
+	}
+	m2, err := f.s.PostMessage(f.ctx, f.ann, owner, "chief", "", "Second.")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.e.dispatch(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if turn, _ := f.turn(m2.TurnID); turn.Status != TurnQueued {
+		t.Fatalf("the next turn started before the last one settled: %+v", turn)
+	}
+}
+
+func TestEnginePostsTheAnswerOfATurnEndedWithDone(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	b := f.bot(f.ann, "chief")
+	m, err := f.s.PostMessage(f.ctx, f.ann, owner, "chief", "", "Summarize.")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.runTurn("agent-1", 1, "Here is the summary.")
+	if _, err := f.s.Done(f.ctx, f.ann, "host-1", m.TurnID, ""); err != nil {
+		t.Fatal(err)
+	}
+	f.clock.Add(15 * time.Second)
+	f.pass()
+	turn, _ := f.turn(m.TurnID)
+	if turn.Status != TurnSucceeded || !turn.Replied || turn.Outcome != "replied" {
+		t.Fatalf("turn ended with done = %+v", turn)
+	}
+	var body string
+	if err := f.d.Owner.QueryRow(f.ctx, `SELECT body FROM bot_messages WHERE turn_id = $1 AND role = 'bot'`, m.TurnID).Scan(&body); err != nil || body != "Here is the summary." {
+		t.Fatalf("reply %q (%v)", body, err)
+	}
+	var kind, conv string
+	if err := f.d.Owner.QueryRow(f.ctx, `SELECT kind, conversation_id FROM notification_events WHERE account_id = $1`, f.ann).Scan(&kind, &conv); err != nil ||
+		kind != "bot_reply" || conv != "bot-"+b.ID || len(f.push.msgs) != 1 {
+		t.Fatalf("notice %s %s, %d pushes (%v)", kind, conv, len(f.push.msgs), err)
+	}
+
+	// A routine that answers HEARTBEAT_OK and then calls done posts nothing.
+	r, err := f.s.CreateRoutine(f.ctx, f.ann, owner, "chief", RoutineSpec{Name: str("Check"), Instructions: str("Check."), Every: str("1h")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.finish(f.commands(hostclient.BotWorkspaceCollectKind)[0].ID, hostclient.CommandSucceeded, hostclient.CommandResult{BotFiles: &hostclient.BotFilesResult{}}, "")
+	f.clock.Add(time.Hour)
+	rt := f.runTurn("agent-1", 2, "HEARTBEAT_OK")
+	if _, err := f.s.Done(f.ctx, f.ann, "host-1", rt, ""); err != nil {
+		t.Fatal(err)
+	}
+	f.clock.Add(15 * time.Second)
+	f.pass()
+	turn, _ = f.turn(rt)
+	if turn.RoutineID == nil || *turn.RoutineID != r.ID || turn.Outcome != "no_change" || turn.Replied {
+		t.Fatalf("quiet routine ended with done = %+v", turn)
+	}
+	if n := f.count(`SELECT count(*) FROM bot_messages WHERE turn_id = $1`, rt); n != 0 || len(f.push.msgs) != 1 {
+		t.Fatalf("a quiet routine posted %d messages, %d pushes", n, len(f.push.msgs))
 	}
 }

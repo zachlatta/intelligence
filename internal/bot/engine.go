@@ -332,12 +332,22 @@ func addPending(ps []pending, p *pending) []pending {
 	return ps
 }
 
-// dispatch starts the oldest queued turn of each active bot that runs none.
+// blocksNextTurn is the condition on a bot's turn a (as of $now) that keeps its next turn queued:
+// a is starting or running, or a finished turn whose workspace is not back yet, its
+// bot_workspace_collect queued but not landed or a is not settled (settleTurn queues the
+// collect). bot_turn_start rewrites the bot's directory, so starting before the collect has read
+// it would lose what a's agent wrote there. settleFinished settles only the last day's turns, so
+// an older unsettled one blocks nothing.
+const blocksNextTurn = `(a.status IN ('starting', 'running')
+	OR a.status IN ('succeeded', 'failed') AND (a.collect_command_id IS NOT NULL AND a.collected_at IS NULL
+		OR a.settled_at IS NULL AND a.agent_id <> '' AND a.finished_at > $now::timestamptz - interval '1 day'))`
+
+// dispatch starts the oldest queued turn of each active bot that nothing blocks (blocksNextTurn).
 func (e *Engine) dispatch(ctx context.Context) error {
 	rows, err := e.Store.DB.Query(ctx, `SELECT DISTINCT ON (t.bot_id) t.id::text, t.account_id FROM bot_turns t JOIN bots b ON b.id = t.bot_id
 		WHERE t.status = 'queued' AND b.status = 'active' AND b.deleted_at IS NULL
-		  AND NOT EXISTS (SELECT 1 FROM bot_turns a WHERE a.bot_id = t.bot_id AND a.status IN ('starting', 'running'))
-		ORDER BY t.bot_id, t.created_at, t.id LIMIT $1`, engineBatch)
+		  AND NOT EXISTS (SELECT 1 FROM bot_turns a WHERE a.bot_id = t.bot_id AND `+strings.ReplaceAll(blocksNextTurn, "$now", "$2")+`)
+		ORDER BY t.bot_id, t.created_at, t.id LIMIT $1`, engineBatch, e.Store.now())
 	if err != nil {
 		return err
 	}
@@ -378,7 +388,8 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 			return nil, err
 		}
 		var busy bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_turns WHERE bot_id = $1 AND status IN ('starting', 'running'))`, b.ID).Scan(&busy); err != nil || busy {
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_turns a WHERE a.bot_id = $1 AND `+strings.ReplaceAll(blocksNextTurn, "$now", "$2")+`)`,
+			b.ID, now).Scan(&busy); err != nil || busy {
 			return nil, err
 		}
 		in := PromptInput{Bot: b, Turn: t, Files: map[string]string{}, GateSum: gateSum, GateData: gateData}
@@ -739,39 +750,13 @@ func (e *Engine) finalize(ctx context.Context, account int64, id string) error {
 		if err != nil || t.Status != TurnRunning {
 			return nil, err
 		}
-		var seq int
-		if err := tx.QueryRow(ctx, `SELECT transcript_seq FROM bot_turns WHERE id = $1`, t.ID).Scan(&seq); err != nil {
-			return nil, err
-		}
 		outcome := t.Outcome
-		if !t.Replied && outcome != "no_change" {
-			var text string
-			err := tx.QueryRow(ctx, `SELECT text FROM transcript_entries WHERE host = $1 AND agent_id = $2 AND seq_start > $3
-				AND kind = 'assistant_message' AND text <> '' ORDER BY seq_start DESC LIMIT 1`, t.Host, t.AgentID, seq).Scan(&text)
-			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		if needsAnswer(t) {
+			o, err := takeFinalAnswer(ctx, tx, account, t, now)
+			if err != nil {
 				return nil, err
 			}
-			text = strings.TrimSpace(text)
-			switch {
-			case t.Kind != "message" && isQuiet(text):
-				outcome = "no_change"
-			case text != "":
-				if len(text) > maxMessageBytes {
-					text = strings.ToValidUTF8(text[:maxMessageBytes-len("\n[cut]")], "") + "\n[cut]"
-				}
-				a := turnActor(t)
-				if _, err := tx.Exec(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, turn_id, created_at)
-					VALUES ($1, $2, $3, 'bot', $4, $5, $6, $7, $8)`, account, t.BotID, t.ThreadID, a.Origin, a.Name, text, t.ID, now); err != nil {
-					return nil, err
-				}
-				if _, err := tx.Exec(ctx, `UPDATE bot_threads SET last_message_at = $2 WHERE id = $1`, t.ThreadID, now); err != nil {
-					return nil, err
-				}
-				if _, err := tx.Exec(ctx, `UPDATE bot_turns SET replied = true WHERE id = $1`, t.ID); err != nil {
-					return nil, err
-				}
-				outcome = "replied"
-			}
+			outcome = cmpOr(o, outcome)
 		}
 		if outcome == "" {
 			outcome = "done"
@@ -790,6 +775,47 @@ func (e *Engine) finalize(ctx context.Context, account int64, id string) error {
 		return err
 	}
 	return e.settleTurn(ctx, account, id)
+}
+
+// needsAnswer: t has neither replied nor kept quiet, so its agent's final answer is still to be read.
+func needsAnswer(t Turn) bool {
+	return !t.Replied && t.Outcome != "no_change" && t.AgentID != ""
+}
+
+// takeFinalAnswer reads the last assistant_message t's agent wrote after the turn began
+// (transcript_seq): a routine's HEARTBEAT_OK or NO_REPLY is outcome no_change and posts nothing;
+// any other text is posted to t's thread as the bot's reply (outcome replied). No answer: "".
+func takeFinalAnswer(ctx context.Context, tx pgx.Tx, account int64, t Turn, now time.Time) (string, error) {
+	var seq int
+	if err := tx.QueryRow(ctx, `SELECT transcript_seq FROM bot_turns WHERE id = $1`, t.ID).Scan(&seq); err != nil {
+		return "", err
+	}
+	var text string
+	err := tx.QueryRow(ctx, `SELECT text FROM transcript_entries WHERE host = $1 AND agent_id = $2 AND seq_start > $3
+		AND kind = 'assistant_message' AND text <> '' ORDER BY seq_start DESC LIMIT 1`, t.Host, t.AgentID, seq).Scan(&text)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return "", err
+	}
+	text = strings.TrimSpace(text)
+	switch {
+	case t.Kind != "message" && isQuiet(text):
+		return "no_change", nil
+	case text == "":
+		return "", nil
+	}
+	if len(text) > maxMessageBytes {
+		text = strings.ToValidUTF8(text[:maxMessageBytes-len("\n[cut]")], "") + "\n[cut]"
+	}
+	a := turnActor(t)
+	if _, err := tx.Exec(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, turn_id, created_at)
+		VALUES ($1, $2, $3, 'bot', $4, $5, $6, $7, $8)`, account, t.BotID, t.ThreadID, a.Origin, a.Name, text, t.ID, now); err != nil {
+		return "", err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE bot_threads SET last_message_at = $2 WHERE id = $1`, t.ThreadID, now); err != nil {
+		return "", err
+	}
+	_, err = tx.Exec(ctx, `UPDATE bot_turns SET replied = true WHERE id = $1`, t.ID)
+	return "replied", err
 }
 
 // settleFinished settles every recently finished turn not yet settled (one a host ended with
@@ -837,6 +863,26 @@ func (e *Engine) settleTurn(ctx context.Context, account int64, id string) error
 		}
 		if settled != nil || (t.Status != TurnSucceeded && t.Status != TurnFailed) {
 			return nil, nil
+		}
+		if t.Status == TurnSucceeded && needsAnswer(t) {
+			// it ended itself (intelligence bot done) without replying: its final answer is read
+			// as finalize reads it, once the transcript has had Settle to arrive
+			if t.FinishedAt != nil && now.Sub(*t.FinishedAt) < e.settle() {
+				return nil, nil
+			}
+			o, err := takeFinalAnswer(ctx, tx, account, t, now)
+			if err != nil {
+				return nil, err
+			}
+			if o != "" {
+				if _, err := tx.Exec(ctx, `UPDATE bot_turns SET outcome = $2 WHERE id = $1`, t.ID, o); err != nil {
+					return nil, err
+				}
+				t.Outcome, t.Replied = o, o == "replied"
+				if err := publish(ctx, tx, account, t.BotID); err != nil {
+					return nil, err
+				}
+			}
 		}
 		b, err := loadBotAny(ctx, tx, account, t.BotID)
 		if err != nil {
