@@ -36,7 +36,7 @@ func secretBrokerError(w http.ResponseWriter, err error) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 	case errors.Is(err, secretbroker.ErrNotFound):
 		http.Error(w, err.Error(), http.StatusNotFound)
-	case errors.Is(err, secretbroker.ErrConflict):
+	case errors.Is(err, secretbroker.ErrConflict), errors.Is(err, secretbroker.ErrRunEnded):
 		http.Error(w, err.Error(), http.StatusConflict)
 	default:
 		log.Printf("secret broker policy: %v", err)
@@ -126,7 +126,8 @@ func (a *app) revokeSecretGrant(v viewer) http.HandlerFunc {
 }
 
 // decideSecretApproval is POST /api/secret-approvals/{id}/approve|deny {} → 204, for a pending
-// approval.
+// approval of a run that has not ended; 409 once its run has ended (nothing is decided), 404 for
+// one that is not the account's or already decided.
 func (a *app) decideSecretApproval(approve bool) func(v viewer) http.HandlerFunc {
 	return func(v viewer) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {

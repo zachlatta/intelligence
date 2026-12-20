@@ -41,6 +41,10 @@ func (e *InputError) Error() string { return e.Msg }
 // ErrConflict: the name is in the catalog already, or the grant is live already.
 var ErrConflict = errors.New("already exists")
 
+// ErrRunEnded: the approval's run has ended (succeeded, failed or canceled), so it is no longer a
+// decision to make. The approval stays as it was asked, as a record.
+var ErrRunEnded = errors.New("this run has ended: its request is no longer open, and nothing was approved or denied")
+
 // CatalogEntry is a catalog row as a browser writes it: metadata, never a value.
 type CatalogEntry struct {
 	Name            string          `json:"name"`
@@ -361,7 +365,11 @@ func (a *Admin) RevokeGrant(ctx context.Context, account int64, by, id string) e
 	return err
 }
 
-// DecideApproval approves or denies the account's pending approval id.
+// DecideApproval approves or denies the account's pending approval id, while its run has not
+// ended. An approval of a run that has ended (succeeded, failed or canceled) is no longer a
+// decision: it is refused with ErrRunEnded and left exactly as it was asked (secret_approval_status
+// reads it as run_ended). The run's row is locked for share while deciding, so a run ending at the
+// same moment either ends first (and the decision is refused) or waits for the decision.
 func (a *Admin) DecideApproval(ctx context.Context, account int64, by, id string, approve bool) error {
 	if !isUUID(id) || by == "" {
 		return ErrNotFound
@@ -370,10 +378,28 @@ func (a *Admin) DecideApproval(ctx context.Context, account int64, by, id string
 	if approve {
 		status = "approved"
 	}
-	tag, err := a.DB.Exec(ctx, `UPDATE secret_approvals SET status = $3, decided_at = $4, decided_by = $5
-		WHERE id = $1::uuid AND account_id = $2 AND status = 'pending'`, id, account, status, a.now(), by)
-	if err == nil && tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return err
+	return pgx.BeginFunc(ctx, a.DB, func(tx pgx.Tx) error {
+		var current, run string
+		err := tx.QueryRow(ctx, `SELECT sa.status, r.status FROM secret_approvals sa JOIN workflow_runs r ON r.id = sa.run_id
+			WHERE sa.id = $1::uuid AND sa.account_id = $2
+			FOR NO KEY UPDATE OF sa FOR SHARE OF r`, id, account).Scan(&current, &run)
+		switch {
+		case errors.Is(err, pgx.ErrNoRows):
+			return ErrNotFound
+		case err != nil:
+			return err
+		case current != "pending":
+			return ErrNotFound
+		case runEnded(run):
+			return ErrRunEnded
+		}
+		_, err = tx.Exec(ctx, `UPDATE secret_approvals SET status = $2, decided_at = $3, decided_by = $4
+			WHERE id = $1::uuid AND status = 'pending'`, id, status, a.now(), by)
+		return err
+	})
+}
+
+// runEnded says a workflow run's status is final: succeeded, failed or canceled.
+func runEnded(status string) bool {
+	return status == "succeeded" || status == "failed" || status == "canceled"
 }

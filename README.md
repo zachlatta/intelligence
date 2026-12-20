@@ -550,6 +550,13 @@ Policy is `requested ∩ granted`:
 - `secret_approvals`: a `per_run` grant asks once per run (shown with the run's own approval);
   a `per_use` grant asks for every delivery, with the agent's reason and cost estimate, and the
   fetch answers 202 with the approval's id until it is decided. One approval is one delivery.
+  An approval asks about a run that is going: once its run has ended (succeeded, failed or
+  canceled) one still pending is no longer a decision. Its row stays exactly as asked, as the
+  record (nothing is approved, denied or granted, and no one is recorded as deciding), and
+  deciding it answers 409. The view `secret_approval_status` reads each approval with its run:
+  `effective_status` (`pending`, `approved`, `denied`, or `run_ended` for one left pending) and
+  `actionable` (pending on a run that has not ended, queued, waiting or parked for sign-off
+  included); the PDW panel and `pending_approvals` count only actionable ones.
 
 These change only from a signed-in browser session (same-origin JSON; a host key or API key gets
 401): `POST /api/secret-catalog`, `PUT` and `DELETE /api/secret-catalog/{id}`,
@@ -571,7 +578,7 @@ live, then its fixed project's repository's, then the account's; `runs_get_pdw`;
 anyway; only its PDW requests are refused, 403, until approved, and its agent may need to retry
 them);
 `effective_delivery`, `proxy`, inherited from the catalog or pinned on the grant;
-`pending_approvals`). A repository grant reaches a fixed project's runs when it names the clone URL
+`pending_approvals`, those its runs that have not ended wait on). A repository grant reaches a fixed project's runs when it names the clone URL
 (`https://github.com/<owner>/<repo>`), its last element or the canonical `github.com/<owner>/<repo>`,
 compared exactly as the broker compares a run's `repo` and `repo_url`; with no fixed project it
 reaches only runs in that repository, so none is counted on. One repository may have a grant under more than one

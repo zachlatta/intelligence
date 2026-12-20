@@ -102,6 +102,37 @@ func TestSecretBrokerPolicyRoutesNeedABrowserSession(t *testing.T) {
 		t.Fatalf("approval %q %v", status, err)
 	}
 
+	// A run that ended with its approval still pending: neither button decides it (409, nothing
+	// written), the account reads it as run_ended and not actionable, and another account neither
+	// sees nor decides it.
+	var ended string
+	if err := d.Owner.QueryRow(t.Context(), `INSERT INTO secret_approvals (account_id, catalog_id, run_id, scope, why)
+		VALUES ($1, $2, $3, 'per_use', 'one more page') RETURNING id::text`, acct.ID, created.ID, run).Scan(&ended); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Owner.Exec(t.Context(), `UPDATE workflow_runs SET status = 'failed' WHERE id = $1`, run); err != nil {
+		t.Fatal(err)
+	}
+	ts := h.(*testServer)
+	asOther := sessionFor(t, ts.store, extraAccountFor(t, h, "other"))
+	for _, verb := range []string{"approve", "deny"} {
+		if rec := call(t, h, http.MethodPost, "/api/secret-approvals/"+ended+"/"+verb, "{}", sameOriginFetch, asOther); rec.Code != http.StatusNotFound {
+			t.Fatalf("another account's %s: %d %s", verb, rec.Code, rec.Body)
+		}
+		if body := browser(http.MethodPost, "/api/secret-approvals/"+ended+"/"+verb, "{}", http.StatusConflict); !strings.Contains(string(body), "run has ended") {
+			t.Fatalf("%s an ended run's approval: %s", verb, body)
+		}
+	}
+	if err := d.Owner.QueryRow(t.Context(), `SELECT status || ':' || decided_by || ':' || (decided_at IS NULL)::text FROM secret_approvals WHERE id = $1`, ended).Scan(&status); err != nil || status != "pending::true" {
+		t.Fatalf("an ended run's approval was rewritten: %q %v", status, err)
+	}
+	if got := sqlQuery(t, h, `SELECT effective_status, actionable FROM secret_approval_status WHERE id = '`+ended+`'`); !strings.Contains(got, `"run_ended"`) || !strings.Contains(got, "false") {
+		t.Fatalf("read back: %s", got)
+	}
+	if rec := call(t, h, http.MethodPost, "/api/sql", q(`SELECT count(*) FROM secret_approval_status`), sameOriginFetch, asOther); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"rows":[[0]]`) {
+		t.Fatalf("another account reads approvals: %d %s", rec.Code, rec.Body)
+	}
+
 	host(http.MethodDelete, "/api/secret-catalog/"+created.ID, "")
 	browser(http.MethodDelete, "/api/secret-catalog/"+created.ID, "", http.StatusNoContent)
 	browser(http.MethodDelete, "/api/secret-catalog/not-an-id", "", http.StatusNotFound)

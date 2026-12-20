@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { installDom, tick } from "./testutil/dom.ts";
-import { afterText, mountPDWAccess, pdwAccessHTML, relative, type PDWAccess } from "./lib/pdwaccess";
+import { afterText, loadPDWAccess, mountPDWAccess, pdwAccessHTML, relative, type PDWAccess } from "./lib/pdwaccess";
 
 const WF = "00000000-0000-4000-8000-00000000000a";
 const now = new Date("2026-12-20T12:00:00Z");
@@ -195,6 +195,48 @@ describe("PDW access panel", () => {
       expect(root.innerHTML).toContain("Late run");
       expect(root.innerHTML).toContain('data-pdw-approve="00000000-0000-4000-8000-0000000000a2"');
       expect(root.innerHTML).toContain("Refreshed at");
+    } finally {
+      await dom.cleanup();
+    }
+  });
+
+  test("the waiting list reads only approvals the owner can still decide, as pending_approvals counts them", async () => {
+    const queries: string[] = [];
+    (globalThis as Record<string, unknown>).fetch = async (_url: string, opts: { method: string; body?: string }) => {
+      queries.push(String((JSON.parse(opts.body || "{}") as { query?: string }).query));
+      return { ok: true, status: 200, text: async () => JSON.stringify({ rows: [] }) };
+    };
+    await loadPDWAccess(WF);
+    const list = queries.find((q) => !q.includes("workflow_pdw_access")) ?? "";
+    expect(list).toContain("FROM secret_approval_status");
+    expect(list).toContain("AND actionable");
+    expect(list).not.toContain("status = 'pending'");
+  });
+
+  test("a decision the server refuses because the run ended shows why, and the list is read again", async () => {
+    const dom = installDom({ html: `<body><div id="pdw-access"></div></body>` });
+    try {
+      const WF3 = "00000000-0000-4000-8000-00000000000c";
+      const row = access({ workflow_id: WF3, state: "granted", grant_id: "g1", grant_access: "read", grant_expires_at: "2026-12-27T12:00:00Z", runs_get_pdw: true, effective_access: "read", effective_approval: "per_run", covered_by: "workflow", effective_delivery: "proxy", pending_approvals: 1 });
+      let pending: unknown[][] = [["00000000-0000-4000-8000-0000000000a3", "00000000-0000-4000-8000-0000000000b3", "Ended run", "2026-12-20T11:00:00Z"]];
+      (globalThis as Record<string, unknown>).fetch = async (url: string, opts: { method: string; body?: string }) => {
+        if (url === "/api/sql") {
+          const q = String((JSON.parse(opts.body || "{}") as { query?: string }).query);
+          return { ok: true, status: 200, text: async () => JSON.stringify({ rows: q.includes("workflow_pdw_access") ? [[row]] : pending }) };
+        }
+        // The run ended after the page loaded: refused, and no longer listed.
+        pending = [];
+        return { ok: false, status: 409, text: async () => "this run has ended: its request is no longer open, and nothing was approved or denied" };
+      };
+      const root = dom.document.getElementById("pdw-access") as unknown as HTMLElement;
+      mountPDWAccess(root, WF3, () => now);
+      await tick(5);
+      expect(root.innerHTML).toContain("Ended run");
+      (root.querySelector('[data-pdw-approve="00000000-0000-4000-8000-0000000000a3"]') as HTMLButtonElement).click();
+      await tick(10);
+      expect(root.innerHTML).toContain("run has ended");
+      expect(root.innerHTML).not.toContain("Ended run");
+      expect(root.innerHTML).not.toContain("Approved PDW for that run.");
     } finally {
       await dom.cleanup();
     }

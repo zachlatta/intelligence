@@ -235,7 +235,7 @@
       return { access: null, pending: [] };
     const [rows, pending] = await Promise.all([
       querySQLRows(`SELECT to_jsonb(a) FROM workflow_pdw_access a WHERE workflow_id = '${workflowID}'`),
-      querySQLRows(`SELECT sa.id::text, r.id::text, r.title, sa.requested_at FROM secret_approvals sa JOIN workflow_runs r ON r.id = sa.run_id JOIN secret_catalog c ON c.id = sa.catalog_id AND c.engine = 'pdw' WHERE r.workflow_id = '${workflowID}' AND sa.status = 'pending' ORDER BY sa.requested_at DESC LIMIT 20`)
+      querySQLRows(`SELECT id::text, run_id::text, run_title, requested_at FROM secret_approval_status WHERE workflow_id = '${workflowID}' AND catalog_engine = 'pdw' AND actionable ORDER BY requested_at DESC LIMIT 20`)
     ]);
     const raw = rows[0]?.[0];
     const access = raw && typeof raw === "object" ? raw : typeof raw === "string" ? JSON.parse(raw) : null;
