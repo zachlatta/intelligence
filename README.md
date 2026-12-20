@@ -1673,8 +1673,9 @@ review card (extension `io.modelcontextprotocol/ui`, app protocol `2026-01-26`),
 renders MCP Apps, such as T3 Code, shows a proposal or a run's waiting ask inline in the chat:
 
 - `initialize` advertises the `resources` capability and the extension (`mimeTypes:
-  ["text/html;profile=mcp-app"]`). `tools/list` gives `propose_mutation` and `workflow_prefill`
-  `_meta.ui.resourceUri: "ui://intelligence/review"` (visible to the model and the app).
+  ["text/html;profile=mcp-app"]`). `tools/list` gives `propose_mutation`, `workflow_prefill` and
+  `show_proposal` `_meta.ui.resourceUri: "ui://intelligence/review"` (visible to the model and
+  the app).
 - `resources/list` and `resources/read` (same bearer token and Origin check as the tools) serve
   that one resource: a self-contained HTML document of a few tens of KB, with `mimeType:
   "text/html;profile=mcp-app"` and `_meta.ui` asking for no `connectDomains`, `resourceDomains` or
@@ -1714,9 +1715,19 @@ renders MCP Apps, such as T3 Code, shows a proposal or a run's waiting ask inlin
   a presigned link expires, the panel renders a clear expiry notice and directs the user to
   **Open in Intelligence**. Without `PUBLIC_URL`, a valid `embedURL`, or a frame that loads, the
   card hides the frame and falls back to **Open in Intelligence** (`ui/open-link`) and live polling.
+- **Reopening a proposal.** A presigned link is handed out once and lasts 24 hours, and the bare
+  `/embed/workflow-proposals/{id}` link without its `token` is invalid by design. To show an
+  existing proposal again (for example when the owner asks what still needs their input),
+  `show_proposal` (`id`, a proposal UUID or unique prefix in the token's account) returns `id`,
+  `status` (`workflow_proposal_status.effective_status`), `approvalURL` and, while the proposal is
+  pending and `PUBLIC_URL` is configured, a freshly presigned `embedURL`, so the card frames inline
+  Approve and Reject again. It is read-only: it creates no proposal and changes no proposal or
+  suggested edit (`workflow_prefill_entries`). It grants nothing new, since `workflow_prefill`
+  already returns an `embedURL` for any of the account's proposals. The owner-input guide in
+  `readme` and `propose_mutation_help` and the server instructions send agents to it.
 
-Threat model. When `PUBLIC_URL` is configured, `propose_mutation` and proposal-targeted
-`workflow_prefill` return a presigned `embedURL` in the tool result so inline approval works
+Threat model. When `PUBLIC_URL` is configured, `propose_mutation`, proposal-targeted
+`workflow_prefill` and `show_proposal` (pending proposals only) return a presigned `embedURL` in the tool result so inline approval works
 without cookies or a browser session. That means whoever holds the MCP token receives `embedURL`
 and therefore technically has the capability to approve or reject that proposal via `embedURL`
 without a browser login (agents are instructed to leave approval and rejection to the human rather
@@ -1813,7 +1824,9 @@ Read tools (annotated read-only):
 The proposal tools are annotated as writes to review state: `propose_mutation` accepts
 `operation: create|update|delete|run` (`run` requires `workflowId`, `input` and `summary`) and
 returns id and approvalURL, `withdraw_mutation` takes id and a required reason, and `propose_mutation_help`
-returns the schema and an example. They also return JSON text and `structuredContent`.
+returns the schema and an example. `show_proposal` (annotated read-only) takes a proposal `id` or
+unique prefix and returns its `id`, `status`, `approvalURL` and, while pending, a fresh presigned
+`embedURL` (Reopening a proposal, above). They also return JSON text and `structuredContent`.
 `comment_proposal` is also a write to review state: it takes `id` and `text` and posts a discussion
 reply under the authenticated MCP token. It cannot approve or resume a workflow.
 `workflow_input` (`runId`, an id or unique prefix, and `text`) sends mid-run guidance to a

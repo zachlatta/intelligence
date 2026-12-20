@@ -11,12 +11,14 @@ import (
 )
 
 // MCP Apps (the io.modelcontextprotocol/ui extension, protocol 2026-01-26): the MCP server serves
-// one self-contained HTML app, the review card, as a ui:// resource, and propose_mutation and
-// workflow_prefill name it in tools/list so an MCP Apps host renders it beside their results.
+// one self-contained HTML app, the review card, as a ui:// resource, and propose_mutation,
+// workflow_prefill and show_proposal name it in tools/list so an MCP Apps host renders it beside
+// their results.
 //
 // The outer card only reads through the read-only query tool. When PUBLIC_URL is configured, the
 // resource declares PUBLIC_URL's origin as its sole CSP frameDomain, and propose_mutation and
-// workflow_prefill return a presigned, proposal-scoped embedURL so the card can frame
+// workflow_prefill (and show_proposal, for a pending proposal shown again) return a presigned,
+// proposal-scoped embedURL so the card can frame
 // Intelligence's /embed/workflow-proposals/{id} panel without cookies or an embedded login.
 // Without PUBLIC_URL or a frame that loads, the card falls back to opening the review page in
 // the browser (ui/open-link) and keeps polling.

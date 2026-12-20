@@ -42,7 +42,12 @@ func ownerInputGuide(origin string) string {
 		"```sql\n" + ownerInputRunsSQL + "\n```\n\n" +
 		"Links on this deployment (replace `<id>` with the row's `id`): review a proposal at\n" +
 		"`" + origin + "/workflow-proposals/<id>`, reply to a waiting run at\n" +
-		"`" + origin + "/workflow-runs/<id>`. Only the owner acts there, in the browser.\n"
+		"`" + origin + "/workflow-runs/<id>`. Only the owner acts there, in the browser.\n\n" +
+		"To show a pending proposal in the chat (an MCP Apps host such as T3 Code), call\n" +
+		"`show_proposal` with its `id`: the review card then frames inline Approve and Reject through a\n" +
+		"freshly presigned `embedURL`. It writes nothing, so never re-propose or prefill a proposal just\n" +
+		"to show it again, and never link `" + origin + "/embed/workflow-proposals/<id>` yourself: without\n" +
+		"its signature that link is invalid by design.\n"
 }
 
 // renderMCPReadme is the readme with the owner-input guide for this deployment.
