@@ -22,7 +22,7 @@ import (
 // the normal workflow validation, and nothing more: no run, no automatic trigger, never the
 // default, and it joins no token's launch grant.
 
-// AgentTokenLaunch is what an agent launches: the run's input and, optionally, the repository it
+// AgentTokenLaunchRequest is what an agent launches: the run's input and, optionally, the repository it
 // works in (a matched project's explicit choice, as on the Workflows page).
 type AgentTokenLaunchRequest struct {
 	Input string `json:"input"`
