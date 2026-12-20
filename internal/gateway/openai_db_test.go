@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -164,20 +165,22 @@ func TestClaudeQuotaKeepsTheWeekMeterCurrent(t *testing.T) {
 	login := f.enrollClaude(t, "a@example.com", "access-a", f.clk.now().Add(time.Hour))
 	store := &DBStore{DB: f.pool(t)}
 	t0 := time.Now().UTC().Truncate(time.Millisecond)
+	// The week resets three days out, so the window is current whenever the test runs.
+	resets := t0.Add(72 * time.Hour).Truncate(time.Hour)
 	// What a host's cswap last read, two hours ago: stale.
 	if _, err := f.d.Owner.Exec(ctx, `INSERT INTO usage_accounts (provider, account, label, plan, first_seen, last_seen)
 		VALUES ('claude', 'a@example.com', 'a@example.com', 'max', $1, $1)`, t0.Add(-2*time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.d.Owner.Exec(ctx, `INSERT INTO usage_readings (provider, account, window_id, window_seconds, used_pct, resets_at, first_observed, last_observed)
-		VALUES ('claude', 'a@example.com', '7d', 604800, 28, $2, $1, $1)`, t0.Add(-2*time.Hour), time.Unix(1797681600, 0).UTC()); err != nil {
+		VALUES ('claude', 'a@example.com', '7d', 604800, 28, $2, $1, $1)`, t0.Add(-2*time.Hour), resets); err != nil {
 		t.Fatal(err)
 	}
 	ttfb, dur := 40, 1000
 	rec := func(at time.Time, used string) Record {
 		return Record{AccountID: 1, Host: "host-a", Provider: "claude", LoginID: login.ID, Path: "/v1/messages", Status: 200,
 			StartedAt: at, TTFB: &ttfb, Duration: &dur, Quota: map[string]string{
-				"anthropic-ratelimit-unified-7d-utilization": used, "anthropic-ratelimit-unified-7d-reset": "1797681600",
+				"anthropic-ratelimit-unified-7d-utilization": used, "anthropic-ratelimit-unified-7d-reset": strconv.FormatInt(resets.Unix(), 10),
 				"anthropic-ratelimit-unified-7d-status": "allowed"}}
 	}
 	if dropped, err := store.Write(ctx, []Record{rec(t0, "0.29")}); err != nil || dropped != 0 {
@@ -185,7 +188,7 @@ func TestClaudeQuotaKeepsTheWeekMeterCurrent(t *testing.T) {
 	}
 	rs := weekReadings(t, f, "claude", "a@example.com")
 	if len(rs) != 2 || rs[1].used != 29 || rs[1].seconds != 604800 || rs[1].source != "gateway" ||
-		!rs[1].resets.Equal(time.Unix(1797681600, 0).UTC()) || !rs[1].first.Equal(t0.Add(time.Second)) {
+		!rs[1].resets.Equal(resets) || !rs[1].first.Equal(t0.Add(time.Second)) {
 		t.Fatalf("readings %+v", rs)
 	}
 	var stale bool
