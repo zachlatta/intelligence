@@ -395,6 +395,11 @@ const (
 // switchLogin requests a switch when it helps, and says what is pending for the group's best
 // held login, or "" when nothing is.
 func (e *Engine) switchLogin(ctx context.Context, tx pgx.Tx, r run, candidates []json.RawMessage, exclude []string) (string, error) {
+	if r.Runtime == RuntimeContainer {
+		// A V2 run's agents call through the gateway with its logins: switching its host's own
+		// login would only disturb the host's other agents.
+		return "", nil
+	}
 	var target map[string]any
 	best := 0.0
 	for _, raw := range candidates {

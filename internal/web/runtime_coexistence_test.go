@@ -308,7 +308,9 @@ func TestEmailFollowUpsContinueOnlyPaseoRuns(t *testing.T) {
 	}
 }
 
-func TestModelQuotaResumeIgnoresContainerRuns(t *testing.T) {
+// A container run's model-quota wait is resumed only into its ready container (a run with none,
+// as here, is left waiting); TestV2ModelQuotaWaitResumesTheContainersOrchestrator resumes one.
+func TestModelQuotaResumeNeedsAContainerRunsReadyContainer(t *testing.T) {
 	t.Parallel()
 	h, d, _, e, b, wfID, _ := setupModelQuotaFixture(t)
 	run := startRun(t, h, wfID, "Fix the widget")

@@ -169,7 +169,7 @@ func (e *Engine) ReconcileModelWaits(ctx context.Context) error {
 		SET resolved_at = $1, resolved_reason = 'finished'
 		FROM workflow_runs r
 		WHERE r.id = w.run_id AND w.resolved_at IS NULL
-		  AND r.status NOT IN ('running', 'waiting', 'stalled')`, e.Now()); err != nil {
+		  AND r.status NOT IN ('running', 'waiting', 'stalled', $2, $3, $4)`, e.Now(), WaitingGateway, WaitingQuota, WaitingBudget); err != nil {
 		failures = append(failures, fmt.Errorf("cleanup model waits: %w", err))
 	}
 	if err := e.resumeModelWaits(ctx); err != nil {
@@ -189,7 +189,8 @@ func (e *Engine) resumeModelWaits(ctx context.Context) error {
 		FROM workflow_model_waits w
 		JOIN workflow_runs r ON r.id = w.run_id
 		WHERE w.resolved_at IS NULL
-		  AND r.runtime = 'paseo'
+		  AND (r.runtime = 'paseo' OR (r.runtime = 'container' AND EXISTS (
+		      SELECT 1 FROM run_containers rc WHERE rc.run_id = r.id AND rc.host = r.host AND rc.phase = 'ready')))
 		  AND r.status = 'running'
 		  AND r.orchestrator_id <> ''
 		  AND EXISTS (
@@ -243,7 +244,8 @@ func (e *Engine) resumeModelWaits(ctx context.Context) error {
 			text := fmt.Sprintf("Intelligence: an eligible model is available in %s again. Continue step %d (%s) in this turn.\n\nModel suggestion:\n- %s: %s%s",
 				token, r.Step+1, stepTitle, token, sug.Note, sameTurnReminder)
 			args, _ := json.Marshal(hostclient.AgentArgs{AgentID: r.Orchestrator, Text: text, Behavior: hostclient.Queue})
-			c, err := fleet.EnqueueTx(ctx, tx, r.Host, hostclient.SendMessageKind, args, replyTTL, e.Now())
+			// A V2 run's orchestrator is in its container's own Paseo daemon.
+			c, err := e.enqueueAgentCmd(ctx, tx, r, hostclient.SendMessageKind, args, replyTTL)
 			if err != nil {
 				return err
 			}

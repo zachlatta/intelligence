@@ -2322,6 +2322,11 @@ a V2 container toggle in the Trigger panel. A V2 workflow's runs start only when
   `gateway_down`, and to `waiting_quota` while the gateway's last answer to it in ten minutes
   refused it for want of a login (`gateway_requests.error_type = 'intelligence_no_login'`), and
   back to `running` when that clears (a `resumed` event) or the orchestrator moves.
+- **Model groups.** A V2 run's agents use the gateway's logins, so its model suggestions never ask
+  its host to switch login (`switch_login`): the host's own agents keep theirs. A wait for a model
+  group's quota (`workflow_model_waits`) stays open through `waiting_gateway`, `waiting_quota` and
+  `waiting_budget`, and when the group has an eligible model again and the run is `running` with
+  its container `ready`, the orchestrator in that container gets one message to go on.
 - **Instructions.** A V2 run's orchestrator and workers are told what V2 does, in every step's
   message, saved workflows (Factory Task) included (`internal/workflow/v2_instructions.go`). V1's
   push rules (push the rebased commits straight to main; report the push with `landed`) are
