@@ -23,6 +23,46 @@ var liveStatuses = []string{workflow.WaitingDependency, workflow.DependencyBlock
 // activeRunsLimit bounds In progress; the history table below still lists every run.
 const activeRunsLimit = 200
 
+// unansweredRun is a run that owed an answer and ended (failed or canceled) without one
+// (workflow_runs_ended_unanswered): Needs you offers Retry for a failed one and Dismiss for each.
+type unansweredRun struct {
+	ID, Title, Workflow, Status, Error string
+	NothingRan, WorkflowDeleted        bool
+	FinishedAt                         *time.Time
+}
+
+// Label says plainly how it ended without an answer.
+func (u unansweredRun) Label() string {
+	switch {
+	case u.Status == workflow.Canceled:
+		return "Never answered: canceled"
+	case u.NothingRan:
+		return "Never answered: failed before it started"
+	}
+	return "Never answered: failed"
+}
+
+// CanRetry says whether Retry may start it again: only a failed run whose workflow still exists.
+func (u unansweredRun) CanRetry() bool { return u.Status == workflow.Failed && !u.WorkflowDeleted }
+
+// unansweredRunsLimit bounds the ended unanswered runs Needs you lists, newest first.
+const unansweredRunsLimit = 50
+
+// readUnansweredRuns reads the account's ended runs that owed an answer and got none.
+func readUnansweredRuns(ctx context.Context, p *pgxpool.Pool) ([]unansweredRun, error) {
+	rows, err := p.Query(ctx, `SELECT u.id::text, u.title, w.name, u.status, u.error, u.nothing_ran, w.deleted_at IS NOT NULL, u.finished_at
+		FROM workflow_runs_ended_unanswered u JOIN workflows w ON w.id = u.workflow_id
+		ORDER BY coalesce(u.finished_at, u.requested_at) DESC, u.id LIMIT $1`, unansweredRunsLimit)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (unansweredRun, error) {
+		var u unansweredRun
+		err := row.Scan(&u.ID, &u.Title, &u.Workflow, &u.Status, &u.Error, &u.NothingRan, &u.WorkflowDeleted, &u.FinishedAt)
+		return u, err
+	})
+}
+
 // waitingRun is a run waiting on a reply, with how long it has waited and the start of its question.
 type waitingRun struct {
 	runRow

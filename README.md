@@ -3946,6 +3946,17 @@ intelligence workflow answer --run <UUID> --not-needed '<why no answer is due>'|
   migration 0047 ran (when runs were first told to record answers) and has no checked answer. They
   can never be answered, so they leave the view. Agents cannot record this kind.
 
+**Ended without an answer.** `workflow_runs_ended_unanswered` lists runs that expected an answer
+and ended `failed` or `canceled` with no checked answer, no resolution (steered, not needed or
+legacy) and no retry, at once rather than after 30 minutes, canceled ones included. The Workflows
+page's Needs you list shows each, labeled "Never answered: failed before it started" (no agent
+started), "Never answered: failed" or "Never answered: canceled", with **Retry** for a failed run
+(`POST /api/workflow-runs/{id}/retry`: the retry links itself through `retried_from_run_id` and
+steers the request to the new run, so the old one leaves the list) and **Dismiss**, which posts
+`{"reason"}` to `POST /api/workflow-runs/{id}/answer-dismissal` from the signed-in browser and
+records a `not_needed` resolution with that reason and an `answer_dismissed` run event. Dismiss
+takes only an ended run that expected an answer. An answer recorded later drops it too.
+
 These post `{"kind":"steered","steeredTo","reason","at"}` or `{"kind":"not_needed","reason"}` to
 `POST /api/workflow-runs/{id}/answer-resolution` with the run's host key. `workflow_run_answer_status`
 reads each run's `answered_at` (its own first checked answer or one through a steer), `answered_via`

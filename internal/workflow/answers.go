@@ -127,6 +127,39 @@ func (e *Engine) RecordAnswerResolution(ctx context.Context, host, id string, a 
 	})
 }
 
+// DismissAnswer records, for account's ended run id that owed an answer, that none is needed, with
+// reason (Dismiss in the Needs you list). A live run may still answer, so it is refused, as is a run
+// that owed no answer. An identical repeat is accepted; a run already settled differently is refused.
+func (e *Engine) DismissAnswer(ctx context.Context, account int64, id, reason string) error {
+	a := AnswerResolution{Kind: ResolutionNotNeeded, Reason: reason}
+	if !uuidRe.MatchString(id) {
+		return ErrNotFound
+	}
+	if err := a.validate(id); err != nil {
+		return err
+	}
+	return pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+		r, err := e.lockRun(ctx, tx, account, id)
+		if err != nil {
+			return err
+		}
+		if !r.AnswerExpected {
+			return conflict("this run owed no answer")
+		}
+		if r.Status != Succeeded && r.Status != Failed && r.Status != Canceled {
+			return conflict("only an ended run's answer can be dismissed (%s)", strings.ReplaceAll(r.Status, "_", " "))
+		}
+		var had bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM workflow_run_answer_resolutions WHERE run_id = $1)`, id).Scan(&had); err != nil {
+			return err
+		}
+		if err := recordResolution(ctx, tx, r, a); err != nil || had {
+			return err
+		}
+		return e.event(ctx, tx, r, "answer_dismissed", nil, nil, "No answer needed: "+strings.TrimSpace(reason))
+	})
+}
+
 // recordResolution is RecordAnswerResolution for r, locked in tx; a is valid for r.
 func recordResolution(ctx context.Context, tx pgx.Tx, r run, a AnswerResolution) error {
 	id := r.ID

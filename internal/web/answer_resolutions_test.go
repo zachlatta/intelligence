@@ -173,9 +173,9 @@ func TestRunsFromBeforeAnswerRecordingAreMarkedLegacyOnce(t *testing.T) {
 	if _, err := d.Owner.Exec(t.Context(), `UPDATE workflow_runs SET answer_expected=false WHERE id=$1`, oldTask); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.Owner.Exec(t.Context(), `DROP VIEW workflow_runs_unanswered; DROP VIEW workflow_run_answer_status; DROP TABLE workflow_run_answer_resolutions;
+	if _, err := d.Owner.Exec(t.Context(), `DROP VIEW workflow_runs_unanswered; DROP VIEW workflow_runs_ended_unanswered; DROP VIEW workflow_run_answer_status; DROP TABLE workflow_run_answer_resolutions;
  DROP TABLE workflow_run_claims;
- DELETE FROM schema_migrations WHERE version IN ('0050_workflow_answer_resolutions', '20261113T1617_workflow_run_claims')`); err != nil {
+ DELETE FROM schema_migrations WHERE version IN ('0050_workflow_answer_resolutions', '20261113T1617_workflow_run_claims', '20261220T2137_workflow_runs_ended_unanswered')`); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Migrate(t.Context(), d.Owner); err != nil {

@@ -197,6 +197,37 @@
       }
       return;
     }
+    const retryBtn = target.closest("[data-retry-run]");
+    if (retryBtn && !retryBtn.disabled) {
+      retryBtn.disabled = true;
+      try {
+        await api("POST", "/api/workflow-runs/" + (retryBtn.dataset.retryRun ?? "") + "/retry", {});
+        location.reload();
+      } catch (e) {
+        err(e instanceof Error ? e.message : String(e));
+        retryBtn.disabled = false;
+      }
+      return;
+    }
+    const dismissBtn = target.closest("[data-dismiss-unanswered]");
+    if (dismissBtn && !dismissBtn.disabled) {
+      const reasonEl = dismissBtn.closest("[data-unanswered-run]")?.querySelector("[data-dismiss-reason]");
+      const reason = reasonEl?.value.trim() ?? "";
+      if (!reason) {
+        err("Say why no answer is needed, then Dismiss.");
+        reasonEl?.focus();
+        return;
+      }
+      dismissBtn.disabled = true;
+      try {
+        await api("POST", "/api/workflow-runs/" + (dismissBtn.dataset.dismissUnanswered ?? "") + "/answer-dismissal", { reason });
+        location.reload();
+      } catch (e) {
+        err(e instanceof Error ? e.message : String(e));
+        dismissBtn.disabled = false;
+      }
+      return;
+    }
     const button = target.closest("[data-resume-run]");
     if (!button || button.disabled)
       return;
@@ -514,7 +545,9 @@
   });
   function standingFormOpen() {
     const d = document.getElementById("standing-input-details");
-    return Boolean(d?.open);
+    if (d?.open)
+      return true;
+    return Array.from(document.querySelectorAll("[data-dismiss-reason]")).some((el) => el.value !== "" || document.activeElement === el);
   }
   setInterval(async () => {
     const t = document.getElementById("task");

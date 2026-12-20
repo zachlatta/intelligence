@@ -64,6 +64,39 @@ document.addEventListener("click", async (event) => {
     }
     return;
   }
+  // Needs you: a run that owed an answer and ended without one. Retry starts it again; Dismiss
+  // records, with the reason typed beside it, that no answer is needed.
+  const retryBtn = target.closest<HTMLButtonElement>("[data-retry-run]");
+  if (retryBtn && !retryBtn.disabled) {
+    retryBtn.disabled = true;
+    try {
+      await api("POST", "/api/workflow-runs/" + (retryBtn.dataset.retryRun ?? "") + "/retry", {});
+      location.reload();
+    } catch (e) {
+      err(e instanceof Error ? e.message : String(e));
+      retryBtn.disabled = false;
+    }
+    return;
+  }
+  const dismissBtn = target.closest<HTMLButtonElement>("[data-dismiss-unanswered]");
+  if (dismissBtn && !dismissBtn.disabled) {
+    const reasonEl = dismissBtn.closest("[data-unanswered-run]")?.querySelector<HTMLInputElement>("[data-dismiss-reason]");
+    const reason = reasonEl?.value.trim() ?? "";
+    if (!reason) {
+      err("Say why no answer is needed, then Dismiss.");
+      reasonEl?.focus();
+      return;
+    }
+    dismissBtn.disabled = true;
+    try {
+      await api("POST", "/api/workflow-runs/" + (dismissBtn.dataset.dismissUnanswered ?? "") + "/answer-dismissal", { reason });
+      location.reload();
+    } catch (e) {
+      err(e instanceof Error ? e.message : String(e));
+      dismissBtn.disabled = false;
+    }
+    return;
+  }
   const button = target.closest<HTMLButtonElement>("[data-resume-run]");
   if (!button || button.disabled) return;
   button.disabled = true;
@@ -395,7 +428,11 @@ document.addEventListener("submit", async (event) => {
 // keep the runs current while nobody is typing a task
 function standingFormOpen(): boolean {
   const d = document.getElementById("standing-input-details") as HTMLDetailsElement | null;
-  return Boolean(d?.open);
+  if (d?.open) return true;
+  // a Dismiss reason being typed would be lost with the section it is in
+  return Array.from(document.querySelectorAll<HTMLInputElement>("[data-dismiss-reason]")).some(
+    (el) => el.value !== "" || document.activeElement === el,
+  );
 }
 
 setInterval(async () => {

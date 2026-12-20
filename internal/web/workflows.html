@@ -83,6 +83,10 @@
   .ask-q { font-size: 14px; line-height: 1.5; color: var(--fg); overflow-wrap: anywhere; }
   .ask-deadline { font-size: 12.5px; color: var(--orange); font-weight: 500; }
   .ask-foot { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; justify-content: space-between; margin-top: auto; }
+  #unanswered-runs { margin-top: .75rem; }
+  .unanswered-card { border-color: var(--line-strong); border-left-color: var(--red); background: var(--panel); }
+  .unanswered-actions { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; margin-top: auto; }
+  .unanswered-actions input { flex: 1 1 10rem; min-width: 0; font: inherit; font-size: 13px; }
   .bulk-open { display: flex; flex-wrap: wrap; gap: .5rem; margin: 0 0 .75rem; }
   .bulk-panel { border: 1px solid var(--line-strong); border-radius: var(--radius-lg); background: var(--panel); box-shadow: var(--shadow); padding: .85rem 1rem; margin: 0 0 1rem; }
   .bulk-panel[hidden] { display: none; }
@@ -320,8 +324,8 @@
   </section>
 {{end}}
 {{end}}
-<section id="waiting-runs" aria-label="Needs you"{{if and (not .Waiting) (not .PendingStandingInputs) (not .ActiveStandingInputs)}} hidden{{end}}>
-{{if or .Waiting .PendingStandingInputs .ActiveStandingInputs}}<div class="sec-head"><h2 class="section-title">Needs you</h2><span class="badge">{{if .PendingStandingInputs}}{{if .Waiting}}{{add (len .Waiting) (len .PendingStandingInputs)}}{{else}}{{len .PendingStandingInputs}}{{end}}{{else if .Waiting}}{{len .Waiting}}{{else}}0{{end}}</span><span class="meta">{{if .Waiting}}Runs waiting on your reply, oldest first — not holding the queue{{else if .PendingStandingInputs}}Standing inputs waiting for your approval{{else}}Standing inputs active for new runs{{end}}</span></div>
+<section id="waiting-runs" aria-label="Needs you"{{if and (not .Waiting) (not .Unanswered) (not .PendingStandingInputs) (not .ActiveStandingInputs)}} hidden{{end}}>
+{{if or .Waiting .Unanswered .PendingStandingInputs .ActiveStandingInputs}}<div class="sec-head"><h2 class="section-title">Needs you</h2><span class="badge">{{add (add (count .Waiting) (count .Unanswered)) (count .PendingStandingInputs)}}</span><span class="meta">{{if .Waiting}}Runs waiting on your reply, oldest first — not holding the queue{{else if .Unanswered}}Runs that ended without the answer they owed{{else if .PendingStandingInputs}}Standing inputs waiting for your approval{{else}}Standing inputs active for new runs{{end}}</span></div>
 {{if and .BulkReplyable (ge .BulkReplyable 2)}}<div class="bulk-open">{{if and .BulkPrefilled (ge .BulkPrefilled 2)}}<button type="button" class="btn sm primary" data-bulk-reply="prefilled" aria-controls="bulk-reply">Review {{.BulkPrefilled}} prefilled replies</button>{{end}}<button type="button" class="btn sm" data-bulk-reply="choose" aria-controls="bulk-reply">Reply to several</button></div>
 <section class="bulk-panel" id="bulk-reply" aria-labelledby="bulk-reply-title" hidden>
   <h3 id="bulk-reply-title" tabindex="-1">Send several replies</h3>
@@ -346,6 +350,14 @@
   <div class="ask-foot"><span class="meta">{{with .StepOf}}{{.}} · {{end}}waiting {{.Waited}}</span><a class="btn sm primary" href="/workflow-runs/{{.ID}}#reply">Read the note and reply →</a></div>
 </article>{{end}}
 </div>{{end}}
+{{if .Unanswered}}<div class="ask-list" id="unanswered-runs" aria-label="Runs that never answered">{{range .Unanswered}}
+<article class="ask-card unanswered-card" data-unanswered-run="{{.ID}}">
+  <p class="ask-who"><span class="status st-error">{{.Label}}</span> <b>{{.Workflow}}</b></p>
+  <p class="ask-q"><a href="/workflow-runs/{{.ID}}">{{.Title}}</a></p>
+  <p class="meta">{{with .FinishedAt}}Ended {{ago $.Now .}}{{end}}{{with .Error}} · Why it stopped: {{localText .}}{{end}}</p>
+  <div class="unanswered-actions"><input type="text" data-dismiss-reason maxlength="2000" aria-label="Why no answer is needed for {{.Title}}" placeholder="Why no answer is needed"><button type="button" class="btn sm" data-dismiss-unanswered="{{.ID}}">Dismiss</button>{{if .CanRetry}}<button type="button" class="btn sm primary" data-retry-run="{{.ID}}">Retry</button>{{end}}</div>
+</article>{{end}}
+</div>{{end}}
 <div class="standing-box" id="standing-inputs">
   <div class="standing-box-head"><h3>Standing inputs</h3>{{if .ActiveStandingInputs}}<span class="badge">{{len .ActiveStandingInputs}} active</span>{{end}}{{if .PendingStandingInputs}}<span class="badge orange">{{len .PendingStandingInputs}} pending</span>{{end}}<span class="meta">Applied automatically as the first input event on matching new runs until expiry or withdrawal.</span></div>
   {{if or .PendingStandingInputs .ActiveStandingInputs}}<ul class="standing-list">
@@ -363,7 +375,7 @@
   {{template "standing-input-form" .}}
 </div>{{end}}
 </section>
-{{if and (not .Waiting) (not .PendingStandingInputs) (not .ActiveStandingInputs)}}<div id="standing-inputs-empty">{{template "standing-input-form" .}}</div>{{end}}
+{{if and (not .Waiting) (not .Unanswered) (not .PendingStandingInputs) (not .ActiveStandingInputs)}}<div id="standing-inputs-empty">{{template "standing-input-form" .}}</div>{{end}}
 <section id="workflow-map" aria-label="Workflow map">
 <div class="sec-head"><h2 class="section-title">Workflow map</h2><span class="badge" data-dag-count>…</span><span class="badge orange" data-dag-needs hidden></span>
   <span class="meta">Every unfinished run and pending proposal, and what each waits on. Live.</span><span class="grow"></span><button class="btn sm ghost" type="button" data-dag-toggle aria-controls="workflow-map-graph" aria-expanded="true">Hide map</button></div>

@@ -9,6 +9,7 @@ import (
 	"html/template"
 	"log"
 	"net/http"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -45,6 +46,14 @@ var workflowsTmpl = template.Must(template.New("workflows").Funcs(localFuncs).Fu
 		return template.JS(b), err //nolint:gosec // JSON from the server's own values, in a script
 	},
 	"add": func(a, b int) int { return a + b },
+	// count is len that reads a value the page was not given (nil) as none.
+	"count": func(v any) int {
+		rv := reflect.ValueOf(v)
+		if k := rv.Kind(); k == reflect.Slice || k == reflect.Array || k == reflect.Map {
+			return rv.Len()
+		}
+		return 0
+	},
 	// stepsFinished and stepsPercent: how many of a run's steps are done or skipped, and what share
 	"stepsFinished": stepsFinished,
 	"stepsPercent": func(steps []stepView) int {
@@ -1267,6 +1276,11 @@ func workflowsPage(cfg Config, v viewer) http.HandlerFunc {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		unanswered, err := readUnansweredRuns(ctx, v.pool)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
 		activeRuns, err := readActiveRuns(ctx, v.pool)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -1299,7 +1313,7 @@ func workflowsPage(cfg Config, v viewer) http.HandlerFunc {
 			return
 		}
 		renderWorkflows(w, "list", map[string]any{"Version": cfg.Version, "Now": cfg.Now(), "Workflows": wfs,
-			"List": list, "Waiting": waitingRuns, "BulkPrefilled": bulkPrefilled(waitingRuns), "BulkReplyable": bulkReplyable(waitingRuns), "RunTabs": tabs, "RunFilter": selected, "Hosts": hosts, "TaskHosts": taskHosts, "Tasks": tasks, "Starting": workflow.Starting, "Dictation": dictationPath(cfg),
+			"List": list, "Waiting": waitingRuns, "Unanswered": unanswered, "BulkPrefilled": bulkPrefilled(waitingRuns), "BulkReplyable": bulkReplyable(waitingRuns), "RunTabs": tabs, "RunFilter": selected, "Hosts": hosts, "TaskHosts": taskHosts, "Tasks": tasks, "Starting": workflow.Starting, "Dictation": dictationPath(cfg),
 			"QueueHeads": heads, "Active": activeRuns, "StepCounts": stepCounts(activeRuns), "ActiveLimit": activeRunsLimit, "SecretsConfigured": cfg.SecretBox != nil,
 			"PendingStandingInputs": pendingStanding, "ActiveStandingInputs": activeStanding})
 	}
@@ -1762,6 +1776,8 @@ func (e runEvent) Line() string {
 		return "Model override: " + linkRuns(e.Text)
 	case "steer", "steer_unanswered", "email_continuation_requested", "email_continued", "email_cold_start", "retried", "retry_of":
 		return linkRuns(e.Text)
+	case "answer_dismissed":
+		return "Dismissed from Needs you. " + e.Text
 	case "error", "start_check_retry", "stalled", "continuation", "resume", "interrupted", "login_recovery", "worktree_base_fallback", "secret_stored", "secret_fetched", "secret_deleted", "secret_expired", "secrets_dismissed":
 		return e.Text
 	case "start_retry":
@@ -1806,6 +1822,24 @@ func (a *app) recordRunAnswerResolution(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	workflowResult(w, "Answer resolution recorded", a.wf.RecordAnswerResolution(r.Context(), host, r.PathValue("id"), res))
+}
+
+// dismissRunAnswer: POST /api/workflow-runs/{id}/answer-dismissal {"reason"}: records that an ended
+// run that owed an answer needs none (a not_needed resolution with the reason), so it leaves Needs you.
+func (a *app) dismissRunAnswer(v viewer) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Reason string `json:"reason"`
+		}
+		if !decodeJSON(w, r, &req) {
+			return
+		}
+		if err := a.wf.DismissAnswer(r.Context(), v.acct.ID, r.PathValue("id"), req.Reason); err != nil {
+			workflowError(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}
 }
 
 func (r runRow) AnswerTiming() string {

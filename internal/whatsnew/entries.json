@@ -1,5 +1,13 @@
 [
   {
+    "id": "needs-you-never-answered",
+    "released": "2026-12-20",
+    "title": "Needs you lists runs that ended without the answer they owed",
+    "summary": "On the Workflows page, Needs you now also lists each run that was meant to answer someone but failed or was canceled before it did, labeled plainly (for example “Never answered: failed before it started”). Retry starts a failed one again; Dismiss, with a short reason, records that no answer is needed. A run leaves the list once it is answered, retried or dismissed.",
+    "media": "needs-you-never-answered.png",
+    "mediaAlt": "The Needs you section of the Workflows page on a local instance with throwaway data: three cards for an Example Requests workflow, one labeled Never answered: failed before it started for Reschedule the example team lunch, one Never answered: failed for Summarize the example budget sheet, and one Never answered: canceled for Draft a reply to the example vendor, each with when it ended, why it stopped, a Why no answer is needed field and a Dismiss button, and the failed ones with a Retry button."
+  },
+  {
     "id": "v2-workflow-start-parity",
     "released": "2026-12-20",
     "title": "V2 workflows start runs the way V1 ones do",
