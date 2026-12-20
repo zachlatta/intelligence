@@ -392,8 +392,6 @@ func TestGitEnvUsesTheGatewayProxyAndRedacts(t *testing.T) {
 	}
 }
 
-// A V2 run's project finder works before the run has a repository: its container starts with none,
-// git configured in its home, nothing cloned, and stops with no checkpoint to collect.
 // A run container's /tmp is a noexec tmpfs, so go build, go tool and go test put the binaries they
 // run under GOTMPDIR, on the work volume (the host sets it): Prepare makes the directory, since go
 // refuses a GOTMPDIR that does not exist.
@@ -412,6 +410,8 @@ func TestPrepareMakesGoTmpDir(t *testing.T) {
 	}
 }
 
+// A V2 run's project finder works before the run has a repository: its container starts with none,
+// git configured in its home, nothing cloned, and stops with no checkpoint to collect.
 func TestSuperviseWithoutARepository(t *testing.T) {
 	env := map[string]string{EnvRunID: testRun, EnvBranch: "wf-1"}
 	if c, err := ConfigFromEnv(func(k string) string { return env[k] }); err != nil || c.Repo != "" {
