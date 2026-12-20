@@ -4327,13 +4327,13 @@ remain uncertain and cannot start a second agent. An older run or a run without 
 also starts cold.
 
 Only a V1 run whose workflow is still V1 is resumed (one V1 version to the next still resumes, on
-the earlier version). A follow-up, by email or from the run page, to a finished run on another
-runtime than its workflow's current version (V1 to V2, V2 to V2, or V2 back to V1) starts a new run
+the earlier version). A follow-up, by email or from the run page, to a finished run that is not resumed
+(a V1 run whose workflow is now V2, or any V2 run, whether its workflow is still V2 or back on V1) starts a new run
 of the current version on its runtime: a V2 one waits in its pool for a container host as any V2
 run does, and while the server has the V2 runtime off, or no container host could ever take it,
 it is refused (the email is kept as ignored with why; the run page gets the error), never resumed
 on V1. Nothing of the earlier run's agent, workspace, run credential or answers carries over;
-its `email_cold_start` event names both runtimes and versions. A model named in the email or chosen
+when the runtime changed, its `email_cold_start` event names both runtimes and versions. A model named in the email or chosen
 on the run page is checked where the new run starts: the workflow's host for V1, the account's
 hosts for V2. Runs live at the switch keep their own version and runtime.
 
