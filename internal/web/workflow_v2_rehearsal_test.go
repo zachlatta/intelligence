@@ -139,6 +139,11 @@ type rehearsalEngine struct {
 
 func (e rehearsalEngine) Run(ctx context.Context, s runner.ContainerSpec) error {
 	s.Image = e.image
+	labels := map[string]string{"intelligence.rehearsal": "1"} // the rehearsal's cleanup removes it, and its live-state check skips it
+	for k, v := range s.Labels {
+		labels[k] = v
+	}
+	s.Labels = labels
 	s.Mounts = append(s.Mounts, runner.Mount{Source: e.origin, Target: e.origin})
 	return e.Docker.Run(ctx, s)
 }
@@ -205,8 +210,7 @@ func readLiveState(t *testing.T) liveState {
 	t.Helper()
 	ctx := t.Context()
 	var s liveState
-	s.containers, _ = docker(ctx, "ps", "-a", "--filter", "label!=intelligence.rehearsal", "--format", "{{.Names}} {{.Status}}")
-	s.containers = stripRehearsal(s.containers)
+	s.containers, _ = docker(ctx, "ps", "-a", "--filter", "label!=intelligence.rehearsal", "--format", "{{.Names}}")
 	s.networks, _ = docker(ctx, "network", "ls", "--filter", "label!=intelligence.rehearsal", "--format", "{{.Name}}")
 	home, _ := os.UserHomeDir()
 	if out, err := exec.CommandContext(ctx, "sh", "-c", `cd "$1"/.config/intelligence && cat runner.env gateway.env gateway-ca.crt client-gateway.json client-gateway-ca.crt ghcr-pull.token runtime-image-rebuild.env 2>/dev/null | sha256sum`, "sh", home).Output(); err == nil {
@@ -216,20 +220,6 @@ func readLiveState(t *testing.T) liveState {
 		s.nft = fmt.Sprintf("%x", sha256.Sum256(out))
 	}
 	return s
-}
-
-// stripRehearsal drops the rehearsal's own run containers (ir-...-gN, labelled by run, not by
-// the rehearsal) and their uptimes, so only other containers compare.
-func stripRehearsal(ps string) string {
-	var keep []string
-	for _, l := range strings.Split(ps, "\n") {
-		name, _, _ := strings.Cut(l, " ")
-		if l == "" || strings.HasPrefix(name, "ir-") {
-			continue
-		}
-		keep = append(keep, name)
-	}
-	return strings.Join(keep, "\n")
 }
 
 func newRehearsal(t *testing.T) *rehearsal {
