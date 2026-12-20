@@ -1,0 +1,180 @@
+import { describe, expect, test } from "bun:test";
+import { installDom, tick } from "./testutil/dom.ts";
+import { afterText, mountPDWAccess, pdwAccessHTML, relative, type PDWAccess } from "./lib/pdwaccess";
+
+const WF = "00000000-0000-4000-8000-00000000000a";
+const now = new Date("2026-12-20T12:00:00Z");
+
+function access(over: Partial<PDWAccess>): PDWAccess {
+  return {
+    workflow_id: WF,
+    v2: true,
+    declared_access: "read",
+    fixed_repo: "https://github.com/example/app",
+    catalog_name: "pdw",
+    catalog_approval: "per_run",
+    catalog_delivery: "proxy",
+    grant_id: null,
+    grant_access: null,
+    grant_approval: null,
+    grant_delivery: null,
+    grant_expires_at: null,
+    grant_granted_by: null,
+    grant_granted_at: null,
+    state: "none",
+    covered_by: "none",
+    broader_grants: [],
+    runs_get_pdw: false,
+    effective_access: "none",
+    effective_approval: "per_run",
+    effective_delivery: null,
+    pending_approvals: 0,
+    ...over,
+  };
+}
+
+const panel = (a: PDWAccess | null, pending: { id: string; runID: string; title: string; requestedAt: string }[] = []): string =>
+  pdwAccessHTML(
+    { access: a, pending, notice: "", error: "", loaded: true, loading: false, root: null, until: "2026-12-27T12:00", approval: "per_run", setUp: false },
+    now,
+  );
+
+describe("PDW access panel", () => {
+  test("first-time setup says what it sets up and asks for the setup box", () => {
+    const html = panel(access({ state: "setup_needed", catalog_name: "", catalog_approval: null }));
+    expect(html).toContain("PDW is not set up for this account yet");
+    expect(html).toContain('id="pdw-setup"');
+    expect(html).toContain("Set up PDW and grant read-only");
+    // which choice becomes account policy, and which stays with this workflow
+    expect(html).toContain("becomes the account's PDW approval policy");
+    expect(html).toContain("Before each run (becomes the account's PDW policy)");
+    expect(html).toContain("<b>This workflow only:</b> read-only access and the end date");
+    expect(html).not.toContain('id="pdw-revoke"');
+  });
+
+  test("a live read grant shows its scope, expiry and the approval each run needs", () => {
+    const html = panel(
+      access({
+        state: "granted",
+        grant_id: "g1",
+        grant_access: "read",
+        grant_expires_at: "2026-12-22T12:00:00Z",
+        grant_granted_by: "owner",
+        covered_by: "workflow",
+        runs_get_pdw: true,
+        effective_access: "read",
+        effective_delivery: "proxy",
+        broader_grants: [{ id: "b1", principal_kind: "account_default", principal: "", access: "write", approval: null, delivery: null, expires_at: null }],
+      }),
+      [{ id: "00000000-0000-4000-8000-0000000000a1", runID: "00000000-0000-4000-8000-0000000000b1", title: "Pilot <run>", requestedAt: "2026-12-20T11:00:00Z" }],
+    );
+    expect(html).toContain("read-only");
+    expect(html).toContain("in 2 days");
+    expect(html).toContain("read tools (sql, search");
+    expect(html).toContain("through this workflow&#39;s own grant");
+    expect(html).toContain("Delivery: proxy, only through the gateway&#39;s /pdw/ route (the account&#39;s PDW policy)");
+    expect(html).toContain("its runs fall back to the account-wide grant (read and write)");
+    expect(html).toContain("each run waits until you approve it here");
+    expect(html).toContain("Every workflow of the account: read and write, no expiry");
+    expect(html).toContain("never changes them");
+    expect(html).toContain("Renew until");
+    expect(html).toContain('id="pdw-revoke"');
+    expect(html).toContain("Pilot &lt;run&gt;");
+    expect(html).toContain('data-pdw-approve="00000000-0000-4000-8000-0000000000a1"');
+    // the account's policy asks per run: "No further approval" cannot be picked
+    expect(html).toMatch(/value="none"[^>]* disabled/);
+  });
+
+  test("an expired grant offers renewal and says runs get no PDW", () => {
+    const html = panel(access({ state: "expired", grant_id: "g1", grant_access: "read", grant_expires_at: "2026-12-19T12:00:00Z" }));
+    expect(html).toContain("expired");
+    expect(html).toContain("24 hours ago");
+    expect(html).toContain("Runs get no PDW</b> since the grant expired");
+    expect(html).toContain(">Renew<");
+  });
+
+  test("a broader grant of the workflow's own is not offered a narrower one", () => {
+    const html = panel(access({ state: "granted", grant_id: "g1", grant_access: "write", grant_expires_at: null, runs_get_pdw: true, effective_access: "write" }));
+    expect(html).toContain("Revoke it first");
+    expect(html).not.toContain('id="pdw-grant"');
+    expect(html).toContain('id="pdw-revoke"');
+  });
+
+  test("a workflow whose runs do not ask for PDW is told so", () => {
+    expect(panel(access({ declared_access: "" }))).toContain("do not ask for PDW yet");
+    expect(panel(access({ v2: false, state: "not_v2" }))).toContain("Save this workflow as a V2 workflow");
+  });
+
+  test("after the workflow's grant: a matching repository grant over the account's, else lost", () => {
+    const repo = { id: "r1", principal_kind: "repo", principal: "github.com/example/app", access: "read", approval: "per_run", delivery: null, expires_at: null };
+    const acct = { id: "a1", principal_kind: "account_default", principal: "", access: "write", approval: null, delivery: null, expires_at: null };
+    expect(afterText(access({ state: "granted", broader_grants: [repo, acct] }))).toContain("fall back to the grant of the repository github.com/example/app (read-only)");
+    expect(afterText(access({ state: "granted", broader_grants: [acct] }))).toContain("fall back to the account-wide grant");
+    expect(afterText(access({ state: "granted" }))).toContain("their next PDW request is refused");
+    // no fixed project: a repository grant reaches only runs in that repository
+    const loose = afterText(access({ state: "granted", fixed_repo: null, broader_grants: [{ ...repo, principal: "github.com/example/docs" }] }));
+    expect(loose).toContain("only runs that work in a repository granted above keep PDW");
+    expect(loose).not.toContain("refused");
+    // after a revoke with the repository grant still there, nothing promises PDW ends
+    const html = panel(access({ state: "none", covered_by: "repo", runs_get_pdw: true, effective_access: "read", effective_delivery: "proxy", broader_grants: [repo] }));
+    expect(html).toContain("through the grant of the repository github.com/example/app");
+    expect(html).not.toContain("refused.");
+  });
+
+  test("relative times", () => {
+    expect(relative("2026-12-20T12:30:00Z", now)).toBe("in 30 minutes");
+    expect(relative("2026-12-20T18:00:00Z", now)).toBe("in 6 hours");
+    expect(relative("2026-12-17T12:00:00Z", now)).toBe("3 days ago");
+  });
+
+  test("grant, setup and revoke call the API and read the access again", async () => {
+    const dom = installDom({ html: `<body><div id="pdw-access"></div></body>` });
+    try {
+      const calls: { url: string; method: string; body: unknown }[] = [];
+      let row = access({ state: "setup_needed", catalog_name: "", catalog_approval: null });
+      (globalThis as Record<string, unknown>).confirm = () => true;
+      (globalThis as Record<string, unknown>).fetch = async (url: string, opts: { method: string; body?: string }) => {
+        const body = opts.body ? JSON.parse(opts.body) : undefined;
+        calls.push({ url, method: opts.method, body });
+        if (url === "/api/sql") {
+          const q = String((body as { query: string }).query);
+          const rows = q.includes("workflow_pdw_access") ? [[row]] : [];
+          return { ok: true, status: 200, text: async () => JSON.stringify({ rows }) };
+        }
+        if (opts.method === "PUT") row = access({ state: "granted", grant_id: "g1", grant_access: "read", grant_expires_at: "2026-12-27T12:00:00Z", runs_get_pdw: true, effective_access: "read", covered_by: "workflow" });
+        if (opts.method === "DELETE") row = access({ state: "none" });
+        return { ok: true, status: 200, text: async () => "{}" };
+      };
+      const root = dom.document.getElementById("pdw-access") as unknown as HTMLElement;
+      mountPDWAccess(root, WF, () => now);
+      await tick(5);
+      expect(root.innerHTML).toContain("PDW is not set up");
+
+      // Without the setup box ticked, nothing is sent.
+      (root.querySelector("#pdw-grant") as HTMLButtonElement).click();
+      await tick(5);
+      expect(calls.filter((c) => c.method === "PUT")).toEqual([]);
+      expect(root.innerHTML).toContain("Tick Set up PDW");
+
+      const setUp = root.querySelector("#pdw-setup") as HTMLInputElement;
+      setUp.checked = true;
+      setUp.dispatchEvent(new dom.window.Event("change") as unknown as Event);
+      (root.querySelector("#pdw-grant") as HTMLButtonElement).click();
+      await tick(10);
+      const put = calls.find((c) => c.method === "PUT");
+      expect(put?.url).toBe(`/api/workflows/${WF}/pdw-access`);
+      const sent = put?.body as { approval: string; set_up: boolean; expires_at: string };
+      expect([sent.approval, sent.set_up, typeof sent.expires_at]).toEqual(["per_run", true, "string"]);
+      expect(root.innerHTML).toContain("Granted: read-only PDW until");
+      expect(root.innerHTML).toContain('id="pdw-revoke"');
+
+      (root.querySelector("#pdw-revoke") as HTMLButtonElement).click();
+      await tick(10);
+      expect(calls.find((c) => c.method === "DELETE")?.url).toBe(`/api/workflows/${WF}/pdw-access`);
+      expect(root.innerHTML).toContain("Revoked this workflow's own PDW grant. No other grant covers its runs");
+      expect(root.innerHTML).toContain("no PDW grant of its own");
+    } finally {
+      await dom.cleanup();
+    }
+  });
+});

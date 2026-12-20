@@ -555,6 +555,46 @@ These change only from a signed-in browser session (same-origin JSON; a host key
 `DELETE /api/secret-grants/{id}` (the row stays, revoked) and
 `POST /api/secret-approvals/{id}/approve|deny`. All of it reads through `/api/sql`.
 
+**Read-only PDW for a workflow** (`internal/secretbroker/workflow_pdw.go`). The owner of a V2
+workflow gives it read-only PDW until a time they choose from its editor (Trigger, PDW access),
+which shows what access it already has, what that means for its runs and the PDW approvals its
+runs are waiting on (Approve and Deny there). It reads `workflow_pdw_access` through `/api/sql`
+(`state`: `not_v2`, `setup_needed`, `none`, `granted` or `expired`; the workflow's own grant;
+`fixed_repo`; the live account and repository grants that also reach it, `broader_grants`;
+`covered_by`, the grant that decides for its runs as the broker picks it: the workflow's own while
+live, then its fixed project's repository's, then the account's; `runs_get_pdw`;
+`effective_access`; `effective_approval`, `per_run` when each run waits for the owner's approval;
+`effective_delivery`, `proxy`, inherited from the catalog or pinned on the grant;
+`pending_approvals`). A repository grant reaches a fixed project's runs when it names the clone URL
+(`https://github.com/<owner>/<repo>`), its last element or the canonical `github.com/<owner>/<repo>`,
+compared exactly as the broker compares a run's `repo` and `repo_url`; with no fixed project it
+reaches only runs in that repository, so none is counted on. It writes with two signed-in browser
+routes:
+
+- `PUT /api/workflows/{id}/pdw-access {"expires_at", "approval", "set_up"}` grants the workflow
+  the account's pdw catalog entry with `access` `read`, expiring at `expires_at` (required, in the
+  future, at most 90 days away; renew it after). `approval` is `per_run` or `none` (empty: the
+  catalog's). **First-time setup:** with no pdw catalog entry it answers 409 `{"error",
+  "setup_needed": true}` unless `set_up` is true, which first adds one (`pdw`, sensitivity high,
+  delivery `proxy`): the approval chosen then becomes the catalog entry's, the account's PDW policy
+  for every grant (`per_run` by default; a grant only raises it), while read access and the expiry
+  are this workflow's grant alone. **Renewal:** a live read grant with an expiry, or one
+  that has expired, is closed (`revoked_by` the owner) and replaced, so renewal after an expiry
+  works the same. **Preservation:** an existing catalog entry and every account or repository grant
+  stay as they are; their stricter approval (and a replaced live grant's) carries into the new
+  grant, which takes their place for this workflow's runs, and a grant never lowers the catalog's
+  approval. The grant's delivery is left to the catalog's (`proxy`); a replaced live grant's pinned
+  delivery stays. A live workflow grant that allows more (write, or no expiry) is a 409: revoke it first.
+  400 for a V1 workflow, 404 for another account's. Answers 200 with the `workflow_pdw_access` row.
+- `DELETE /api/workflows/{id}/pdw-access` revokes the workflow's own grant (live or expired), never a
+  broader one, and answers its `workflow_pdw_access` row (200; 404 with none to revoke).
+
+Neither issues a credential: a run gets its PDW child token from the broker on its first call, and
+the broker checks the grants on every request, so after the expiry or the revocation a run's next
+request follows the broader grant that still covers it (the panel names it), or is refused when
+none does. A run gets PDW only when its workflow also declares `"pdw"` (the editor's
+Runs ask for PDW, for a V2 workflow) and asked for it as it started.
+
 Delivery, on the broker's socket (the gateway calls `/v1/proxy`, `/v1/pdw` and
 `/v1/github/proxy`; the server will call the rest):
 
@@ -2330,7 +2370,9 @@ a V2 container toggle in the Trigger panel. A V2 workflow's runs start only when
   use the host's own PDW login). Its runs' gateway tokens get the `pdw` route, their admission
   requests the account's pdw catalog entry with that access (Secret broker), and their containers
   get the `pdw` CLI set up for the gateway (Run containers, Tools and PDW). PDW is delivered only
-  where a grant meets the request; with no grant the run works without it.
+  where a grant meets the request; with no grant the run works without it. The editor's Trigger
+  panel sets the declaration (Runs ask for PDW) and, once saved as V2, its owner's read-only grant
+  (Secret broker, Read-only PDW for a workflow).
 - **Launch.** Placing it, the pool scheduler calls `Engine.LaunchContainer`, which queues the run's
   `run_container_create` on that host: the newest published runtime image, the run's repository
   and branch (`wf-<workflow>-<task>-<id12>`), the booked CPUs and memory, the providers the
@@ -5021,6 +5063,10 @@ origin (another site's request is refused with 403), and those with a body must 
 - `DELETE /api/workflows/{id}/api-keys/{keyId}`: revokes key `{keyId}` for workflow `{id}` (204, or
   404 if absent) and immediately disconnects any active SSE streams using it. Requires a same-origin
   browser session.
+- `PUT /api/workflows/{id}/pdw-access` with `{"expires_at", "approval", "set_up"}` and `DELETE
+  /api/workflows/{id}/pdw-access`: grant a V2 workflow read-only PDW until `expires_at` (setting PDW
+  up first when `set_up`), renew it, or revoke it; each answers its `workflow_pdw_access` row
+  (Secret broker (V2), Read-only PDW for a workflow). Requires a same-origin browser session.
 - Scoped workflow API-key routes (all require `Authorization: Bearer iwfk_...`; browser cookies,
   host keys and MCP tokens are not accepted, and workflow API keys are never accepted on `/api/sql`
   or any other route. All errors are JSON; text fields are capped at 1 MiB and bodies at 16 MiB):

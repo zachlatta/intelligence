@@ -1,0 +1,370 @@
+// The PDW access panel of a V2 workflow's editor (Trigger): what PDW access the workflow already
+// has, read through /api/sql (workflow_pdw_access), and the owner's read-only grant until a time
+// they choose, its renewal and its revocation (PUT and DELETE /api/workflows/{id}/pdw-access),
+// with first-time setup when the account has no PDW catalog entry yet, and the approvals runs are
+// waiting on (POST /api/secret-approvals/{id}/approve|deny).
+
+import { fetchJSON, querySQLRows } from "../api/client";
+import { esc } from "./format";
+
+export interface BroaderPDWGrant {
+  id: string;
+  principal_kind: string;
+  principal: string;
+  access: string;
+  approval: string | null;
+  delivery: string | null;
+  expires_at: string | null;
+}
+
+/** A workflow_pdw_access row. */
+export interface PDWAccess {
+  workflow_id: string;
+  v2: boolean;
+  declared_access: string;
+  /** The fixed project's clone URL, or null when each run's repository is chosen per run. */
+  fixed_repo: string | null;
+  catalog_name: string;
+  catalog_approval: string | null;
+  catalog_delivery: string | null;
+  grant_id: string | null;
+  grant_access: string | null;
+  grant_approval: string | null;
+  grant_delivery: string | null;
+  grant_expires_at: string | null;
+  grant_granted_by: string | null;
+  grant_granted_at: string | null;
+  state: "not_v2" | "setup_needed" | "none" | "granted" | "expired";
+  covered_by: "workflow" | "account" | "repo" | "none";
+  broader_grants: BroaderPDWGrant[] | null;
+  runs_get_pdw: boolean;
+  effective_access: "read" | "write" | "none";
+  effective_approval: string | null;
+  effective_delivery: string | null;
+  pending_approvals: number;
+}
+
+export interface PendingPDWApproval {
+  id: string;
+  runID: string;
+  title: string;
+  requestedAt: string;
+}
+
+interface PanelState {
+  access: PDWAccess | null;
+  pending: PendingPDWApproval[];
+  notice: string;
+  error: string;
+  loaded: boolean;
+  loading: boolean;
+  root: HTMLElement | null;
+  until: string;
+  approval: string;
+  setUp: boolean;
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const DAY = 24 * 3600 * 1000;
+/** The furthest a grant may run (secretbroker.MaxWorkflowPDWGrant). */
+export const MAX_DAYS = 90;
+
+/** A Date as a datetime-local input's value, in the browser's own time zone. */
+export function localInput(d: Date): string {
+  const p = (n: number): string => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+const when = (iso: string | null | undefined): string => (iso ? new Date(iso).toLocaleString() : "");
+
+/** How long from now until iso, roughly: "in 2 days", "in 5 hours", "3 days ago". */
+export function relative(iso: string, now: Date): string {
+  const ms = new Date(iso).getTime() - now.getTime();
+  const abs = Math.abs(ms);
+  const n = abs >= 2 * DAY ? `${Math.round(abs / DAY)} days` : abs >= 2 * 3600e3 ? `${Math.round(abs / 3600e3)} hours` : `${Math.max(1, Math.round(abs / 60e3))} minutes`;
+  return ms >= 0 ? `in ${n}` : `${n} ago`;
+}
+
+const approvalText = (a: string | null | undefined): string =>
+  a === "none" ? "no further approval" : a === "per_use" ? "approval for every use" : "your approval for each run";
+
+/**
+ * The broader grant that decides for the workflow's runs when it has no live grant of its own, as
+ * the broker picks it: its fixed project's repository's, else the account's. With no fixed project
+ * only the account's is certain (a repository grant reaches only runs in that repository).
+ */
+export function fallbackGrant(a: PDWAccess): BroaderPDWGrant | null {
+  const broader = a.broader_grants || [];
+  return (a.fixed_repo ? broader.find((g) => g.principal_kind === "repo") : undefined) ?? broader.find((g) => g.principal_kind === "account_default") ?? null;
+}
+
+function grantName(g: BroaderPDWGrant): string {
+  return g.principal_kind === "account_default" ? "the account-wide grant" : `the grant of the repository ${g.principal}`;
+}
+
+function broaderText(g: BroaderPDWGrant, fixed: boolean): string {
+  const who =
+    g.principal_kind === "account_default"
+      ? "Every workflow of the account"
+      : fixed
+        ? `This workflow's repository (${g.principal})`
+        : `Runs that work in the repository ${g.principal}`;
+  const access = g.access === "read" ? "read-only" : "read and write";
+  const ends = g.expires_at ? `until ${when(g.expires_at)}` : "no expiry";
+  return `${who}: ${access}, ${ends}${g.approval ? `, ${approvalText(g.approval)}` : ""}`;
+}
+
+/** What happens when the workflow's own grant ends: its runs fall back to a broader grant, or lose PDW. */
+export function afterText(a: PDWAccess): string {
+  const fb = fallbackGrant(a);
+  const own = a.state === "granted" ? "When its own grant ends or you revoke it" : "Without a grant of its own";
+  if (fb) {
+    const access = fb.access === "read" ? "read-only" : "read and write";
+    return `${own}, its runs fall back to ${grantName(fb)} (${access}${fb.expires_at ? ` until ${when(fb.expires_at)}` : ""}), which this page never changes: they keep PDW through it.`;
+  }
+  if (!a.fixed_repo && (a.broader_grants || []).some((g) => g.principal_kind === "repo")) {
+    return `${own}, only runs that work in a repository granted above keep PDW; the rest get none.`;
+  }
+  return a.state === "granted"
+    ? "It covers runs that asked for PDW as they started. When it ends or you revoke it, no other grant covers them: their next PDW request is refused."
+    : "No other grant covers its runs.";
+}
+
+/** The panel's markup for state s at now. */
+export function pdwAccessHTML(s: PanelState, now: Date): string {
+  const a = s.access;
+  const head = `<h3 style="margin:0 0 .35rem;font-size:.95rem">PDW access</h3>`;
+  const wrap = (body: string): string =>
+    `<div style="margin-top:1rem;padding-top:.8rem;border-top:1px solid var(--line)" id="pdw-access-section">${head}${body}${
+      s.error ? `<p class="banner" role="alert" id="pdw-access-error">${esc(s.error)}</p>` : ""
+    }${s.notice ? `<p class="meta" role="status" id="pdw-access-status">${esc(s.notice)}</p>` : ""}</div>`;
+  if (!s.loaded) return wrap(`<p class="meta">Loading what PDW access this workflow has…</p>`);
+  if (!a || !a.v2) return wrap(`<p class="hint">Save this workflow as a V2 workflow to give its runs PDW through the proxy.</p>`);
+
+  const parts: string[] = [];
+  // What it has now.
+  if (a.state === "setup_needed") {
+    parts.push(`<p class="banner note" id="pdw-setup-needed"><b>PDW is not set up for this account yet.</b> Granting access below sets it up first: it adds PDW to the account's secret catalog (sensitivity high, delivered only through the gateway's /pdw/ proxy). <b>Account policy:</b> the choice under Before each run becomes the account's PDW approval policy, for every workflow granted PDW from now on, and later grants can only make it stricter. <b>This workflow only:</b> read-only access and the end date. Nothing else changes.</p>`);
+  } else if (a.state === "granted" && a.grant_expires_at) {
+    parts.push(`<p id="pdw-grant-now"><span class="status st-done">${a.grant_access === "read" ? "read-only" : "read and write"}</span> until <b>${esc(when(a.grant_expires_at))}</b> (${esc(relative(a.grant_expires_at, now))})${a.grant_granted_by ? `, granted by ${esc(a.grant_granted_by)}` : ""}${a.grant_granted_at ? ` on ${esc(when(a.grant_granted_at))}` : ""}.</p>`);
+  } else if (a.state === "granted") {
+    parts.push(`<p id="pdw-grant-now"><span class="status st-done">${a.grant_access === "read" ? "read-only" : "read and write"}</span> with no expiry${a.grant_granted_by ? `, granted by ${esc(a.grant_granted_by)}` : ""}.</p>`);
+  } else if (a.state === "expired") {
+    parts.push(`<p id="pdw-grant-now"><span class="badge">expired</span> Its read-only grant ended ${esc(when(a.grant_expires_at))} (${esc(relative(a.grant_expires_at || "", now))}). Renew it below.</p>`);
+  } else {
+    parts.push(`<p id="pdw-grant-now" class="meta">This workflow has no PDW grant of its own.</p>`);
+  }
+  const broader = a.broader_grants || [];
+  if (broader.length) {
+    parts.push(`<div class="meta" id="pdw-broader"><p style="margin:.3rem 0">Broader grants that also reach it (granting or revoking here never changes them${a.covered_by === "workflow" ? "; while this workflow's own grant lasts, it decides for its runs" : ""}):</p><ul style="margin:.2rem 0 .4rem 1.1rem;padding:0">${broader
+      .map((g) => `<li>${esc(broaderText(g, !!a.fixed_repo))}</li>`)
+      .join("")}</ul></div>`);
+  }
+
+  // What its runs get, and what each waits on.
+  const scope =
+    a.effective_access === "read"
+      ? "read-only PDW: PDW's read tools (sql, search, context and the like) through the gateway's /pdw/ proxy; writes, proposals and notifications are refused"
+      : a.effective_access === "write"
+        ? "read and write PDW through the gateway's /pdw/ proxy (PDW's own review still decides every change)"
+        : "";
+  const fallback = fallbackGrant(a);
+  const through =
+    a.covered_by === "workflow" ? "this workflow's own grant" : fallback ? grantName(fallback) : "a broader grant";
+  const delivery =
+    a.effective_delivery === "proxy"
+      ? `Delivery: proxy, only through the gateway's /pdw/ route (${a.covered_by === "workflow" && a.grant_delivery ? "pinned on the grant" : "the account's PDW policy"}).`
+      : a.effective_delivery
+        ? `Delivery: ${a.effective_delivery}.`
+        : "";
+  const runs = a.runs_get_pdw
+    ? `<p id="pdw-runs"><b>Runs get</b> ${esc(scope)}, through ${esc(through)}. Each run has its own short-lived PDW token, kept in the secret broker; none enters its container. ${esc(delivery)} <b>Before each run:</b> ${a.effective_approval === "per_run" ? "each run waits until you approve it here" : a.effective_approval === "none" ? "no further approval; it gets PDW as it starts" : esc(approvalText(a.effective_approval))}.</p>`
+    : a.covered_by === "repo"
+      ? `<p id="pdw-runs">Runs get PDW only when they work in a repository granted above.</p>`
+      : `<p id="pdw-runs"><b>Runs get no PDW</b>${a.state === "expired" ? " since the grant expired" : ""}.</p>`;
+  parts.push(runs);
+  if (a.declared_access !== "read" && a.declared_access !== "write") {
+    parts.push(`<p class="banner note" id="pdw-undeclared">This workflow's runs do not ask for PDW yet. Choose <b>Read-only</b> under Runs ask for PDW above and save; a grant alone gives a run nothing it did not ask for.</p>`);
+  } else if (a.declared_access === "write" && a.effective_access === "read") {
+    parts.push(`<p class="hint">The workflow asks for read and write; the grant keeps it read-only.</p>`);
+  }
+  parts.push(`<p class="hint" id="pdw-after">${esc(afterText(a))}</p>`);
+
+  // Approvals runs are waiting on.
+  if (s.pending.length) {
+    parts.push(`<div id="pdw-pending"><p style="margin:.4rem 0 .2rem"><b>Waiting for your approval</b></p><ul style="list-style:none;margin:0;padding:0">${s.pending
+      .map(
+        (p) => `<li style="display:flex;gap:.4rem;align-items:center;flex-wrap:wrap;padding:.3rem 0;border-top:1px solid var(--line)"><a href="/workflow-runs/${esc(p.runID)}">${esc(p.title || p.runID)}</a><span class="meta">asked ${esc(when(p.requestedAt))}</span><span class="grow"></span><button type="button" class="btn sm primary" data-pdw-approve="${esc(p.id)}">Approve PDW for this run</button><button type="button" class="btn sm ghost" data-pdw-deny="${esc(p.id)}">Deny</button></li>`,
+      )
+      .join("")}</ul></div>`);
+  }
+
+  // The owner's decision.
+  const catalogStrict = a.catalog_approval === "per_run" && a.state !== "setup_needed";
+  const verb = a.state === "granted" ? "Renew until" : a.state === "expired" ? "Renew" : a.state === "setup_needed" ? "Set up PDW and grant read-only" : "Grant read-only";
+  const max = localInput(new Date(now.getTime() + MAX_DAYS * DAY));
+  const min = localInput(new Date(now.getTime() + 5 * 60e3));
+  const blocked = a.state === "granted" && (a.grant_access !== "read" || !a.grant_expires_at);
+  parts.push(
+    blocked
+      ? `<p class="hint" id="pdw-broader-own">This workflow's own grant already allows more than read-only until a date. Revoke it first to replace it with a read-only grant.</p>`
+      : `<div class="fields" id="pdw-grant-form" style="margin-top:.5rem">
+    <div><label for="pdw-until">Read-only until</label><input type="datetime-local" id="pdw-until" value="${esc(s.until)}" min="${esc(min)}" max="${esc(max)}"></div>
+    <div><label for="pdw-approval">Before each run${a.state === "setup_needed" ? " (becomes the account's PDW policy)" : ""}</label><select id="pdw-approval">
+      <option value="per_run"${s.approval === "per_run" ? " selected" : ""}>Ask me to approve each run</option>
+      <option value="none"${s.approval === "none" ? " selected" : ""}${catalogStrict ? " disabled" : ""}>No further approval</option>
+    </select></div></div>
+    ${catalogStrict ? `<p class="hint">The account's PDW policy asks for approval of each run; a grant never lowers it.</p>` : `<p class="hint">A stricter approval already set on a grant this replaces, or on a broader grant, still applies.</p>`}
+    ${a.state === "setup_needed" ? `<label class="check" style="margin-top:.4rem"><input type="checkbox" id="pdw-setup"${s.setUp ? " checked" : ""}> Set up PDW for this account (first time)</label>` : ""}
+    <p class="hint">Up to ${MAX_DAYS} days; renew it after. Nothing is issued now: each run gets its token when it first reaches PDW.</p>`,
+  );
+  const buttons = [
+    blocked ? "" : `<button type="button" class="btn sm primary" id="pdw-grant">${esc(verb)}</button>`,
+    a.grant_id ? `<button type="button" class="btn sm ghost" id="pdw-revoke">Revoke</button>` : "",
+  ].join("");
+  parts.push(`<div style="display:flex;gap:.4rem;margin-top:.5rem">${buttons}</div>`);
+  return wrap(parts.join(""));
+}
+
+const states = new Map<string, PanelState>();
+
+function stateOf(workflowID: string, now: Date): PanelState {
+  let s = states.get(workflowID);
+  if (!s) {
+    s = { access: null, pending: [], notice: "", error: "", loaded: false, loading: false, root: null, until: localInput(new Date(now.getTime() + 7 * DAY)), approval: "per_run", setUp: false };
+    states.set(workflowID, s);
+  }
+  return s;
+}
+
+/** Makes the next mount read the workflow's PDW access again (after the workflow is saved). */
+export function rereadPDWAccess(workflowID: string): void {
+  const s = states.get(workflowID);
+  if (s) s.loaded = false;
+}
+
+/** Reads the workflow's PDW access and the PDW approvals its runs wait on, through /api/sql. */
+export async function loadPDWAccess(workflowID: string): Promise<{ access: PDWAccess | null; pending: PendingPDWApproval[] }> {
+  if (!UUID.test(workflowID)) return { access: null, pending: [] };
+  const [rows, pending] = await Promise.all([
+    querySQLRows(`SELECT to_jsonb(a) FROM workflow_pdw_access a WHERE workflow_id = '${workflowID}'`),
+    querySQLRows(
+      `SELECT sa.id::text, r.id::text, r.title, sa.requested_at FROM secret_approvals sa JOIN workflow_runs r ON r.id = sa.run_id JOIN secret_catalog c ON c.id = sa.catalog_id AND c.engine = 'pdw' WHERE r.workflow_id = '${workflowID}' AND sa.status = 'pending' ORDER BY sa.requested_at DESC LIMIT 20`,
+    ),
+  ]);
+  const raw = rows[0]?.[0];
+  const access = raw && typeof raw === "object" ? (raw as PDWAccess) : typeof raw === "string" ? (JSON.parse(raw) as PDWAccess) : null;
+  return {
+    access,
+    pending: pending.map((r) => ({ id: String(r[0]), runID: String(r[1]), title: String(r[2] ?? ""), requestedAt: String(r[3] ?? "") })),
+  };
+}
+
+/**
+ * Shows the workflow's PDW access in root and wires its buttons. The editor calls it each time it
+ * renders its inspector: what was read stays, and it reads once per page (and after each change).
+ */
+export function mountPDWAccess(root: HTMLElement | null, workflowID: string, now: () => Date = () => new Date()): void {
+  if (!root) return;
+  const s = stateOf(workflowID, now());
+  s.root = root;
+  const draw = (): void => {
+    const el = s.root;
+    if (!el) return;
+    el.innerHTML = pdwAccessHTML(s, now());
+    wire(el);
+  };
+  const refresh = async (): Promise<void> => {
+    s.loading = true;
+    try {
+      const got = await loadPDWAccess(workflowID);
+      s.access = got.access;
+      s.pending = got.pending;
+      if (s.access?.grant_approval === "per_run" || s.access?.catalog_approval === "per_run") s.approval = "per_run";
+      else if (s.access?.catalog_approval === "none" && !s.access.grant_approval) s.approval = "none";
+    } catch (e) {
+      s.error = e instanceof Error ? e.message : String(e);
+    }
+    s.loading = false;
+    s.loaded = true;
+    draw();
+  };
+  // done is the notice after a change, worded from the access as it then is.
+  const act = async (fn: () => Promise<unknown>, done: string | (() => string)): Promise<void> => {
+    s.error = "";
+    s.notice = "";
+    let ok = false;
+    try {
+      await fn();
+      ok = true;
+    } catch (e) {
+      s.error = e instanceof Error ? e.message : String(e);
+    }
+    s.loaded = false;
+    await refresh();
+    if (ok) {
+      s.notice = typeof done === "string" ? done : done();
+      draw();
+    }
+  };
+  const wire = (root: HTMLElement): void => {
+    const until = root.querySelector<HTMLInputElement>("#pdw-until");
+    if (until) until.onchange = () => (s.until = until.value);
+    const approval = root.querySelector<HTMLSelectElement>("#pdw-approval");
+    if (approval) approval.onchange = () => (s.approval = approval.value);
+    const setUp = root.querySelector<HTMLInputElement>("#pdw-setup");
+    if (setUp) setUp.onchange = () => (s.setUp = setUp.checked);
+    const grant = root.querySelector<HTMLButtonElement>("#pdw-grant");
+    if (grant) {
+      grant.onclick = () => {
+        const at = new Date(s.until);
+        if (!s.until || Number.isNaN(at.getTime())) {
+          s.error = "Choose when the grant ends.";
+          draw();
+          return;
+        }
+        if (s.access?.state === "setup_needed" && !s.setUp) {
+          s.error = "Tick Set up PDW for this account to set it up first.";
+          draw();
+          return;
+        }
+        grant.disabled = true;
+        const renew = s.access?.state === "granted" || s.access?.state === "expired";
+        void act(
+          () =>
+            fetchJSON("PUT", `/api/workflows/${workflowID}/pdw-access`, {
+              expires_at: at.toISOString(),
+              approval: s.approval,
+              set_up: s.access?.state === "setup_needed" && s.setUp,
+            }),
+          `${renew ? "Renewed" : "Granted"}: read-only PDW until ${at.toLocaleString()}.`,
+        );
+      };
+    }
+    const revoke = root.querySelector<HTMLButtonElement>("#pdw-revoke");
+    if (revoke) {
+      revoke.onclick = () => {
+        const fb = s.access ? fallbackGrant(s.access) : null;
+        if (!confirm(`Revoke this workflow's PDW grant? ${fb ? `Its runs fall back to ${grantName(fb)}, which stays as it is.` : "Its runs' next PDW request is refused. Broader grants stay as they are."}`)) return;
+        revoke.disabled = true;
+        void act(() => fetchJSON("DELETE", `/api/workflows/${workflowID}/pdw-access`), () => {
+          const fb = s.access?.runs_get_pdw ? fallbackGrant(s.access) : null;
+          return fb
+            ? `Revoked this workflow's own PDW grant. Its runs still get PDW through ${grantName(fb)}, which stays as it is.`
+            : "Revoked this workflow's own PDW grant. No other grant covers its runs: their next PDW request is refused.";
+        });
+      };
+    }
+    root.querySelectorAll<HTMLButtonElement>("[data-pdw-approve],[data-pdw-deny]").forEach((b) => {
+      b.onclick = () => {
+        const approve = b.dataset.pdwApprove !== undefined;
+        const id = approve ? b.dataset.pdwApprove : b.dataset.pdwDeny;
+        if (!id || !UUID.test(id)) return;
+        b.disabled = true;
+        void act(() => fetchJSON("POST", `/api/secret-approvals/${id}/${approve ? "approve" : "deny"}`, {}), approve ? "Approved PDW for that run." : "Denied PDW for that run.");
+      };
+    });
+  };
+  draw();
+  if (!s.loaded && !s.loading) void refresh();
+}

@@ -21,6 +21,8 @@ func (a *app) secretBrokerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /api/secret-catalog/{id}", a.write(a.deleteSecretCatalog))
 	mux.HandleFunc("POST /api/secret-grants", a.write(a.createSecretGrant))
 	mux.HandleFunc("DELETE /api/secret-grants/{id}", a.write(a.revokeSecretGrant))
+	mux.HandleFunc("PUT /api/workflows/{id}/pdw-access", a.write(a.grantWorkflowPDW))
+	mux.HandleFunc("DELETE /api/workflows/{id}/pdw-access", a.write(a.revokeWorkflowPDW))
 	mux.HandleFunc("POST /api/secret-approvals/{id}/approve", a.write(a.decideSecretApproval(true)))
 	mux.HandleFunc("POST /api/secret-approvals/{id}/deny", a.write(a.decideSecretApproval(false)))
 }
@@ -138,5 +140,57 @@ func (a *app) decideSecretApproval(approve bool) func(v viewer) http.HandlerFunc
 			}
 			w.WriteHeader(http.StatusNoContent)
 		}
+	}
+}
+
+// workflowPDWError answers a workflow PDW access refusal as JSON {"error"}, with
+// "setup_needed": true when the account has no PDW catalog entry yet.
+func workflowPDWError(w http.ResponseWriter, err error) {
+	var bad *secretbroker.InputError
+	switch {
+	case errors.Is(err, secretbroker.ErrSetupNeeded):
+		writeJSONStatus(w, http.StatusConflict, map[string]any{"error": err.Error(), "setup_needed": true})
+	case errors.Is(err, secretbroker.ErrBroaderGrant):
+		apiError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, secretbroker.ErrConflict):
+		apiError(w, http.StatusConflict, "PDW access changed at the same moment: reload and try again")
+	case errors.As(err, &bad), errors.Is(err, secretbroker.ErrBadRequest):
+		apiError(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, secretbroker.ErrNotFound):
+		apiError(w, http.StatusNotFound, "no such workflow, or it has no PDW grant to revoke")
+	default:
+		log.Printf("workflow PDW access: %v", err)
+		apiError(w, http.StatusInternalServerError, "internal error")
+	}
+}
+
+// grantWorkflowPDW is PUT /api/workflows/{id}/pdw-access {"expires_at", "approval", "set_up"}:
+// the owner gives the V2 workflow read-only PDW until expires_at (secretbroker
+// GrantWorkflowPDWRead) → 200 with its workflow_pdw_access row.
+func (a *app) grantWorkflowPDW(v viewer) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var g secretbroker.WorkflowPDWGrant
+		if !decodeSecretBroker(w, r, &g) {
+			return
+		}
+		out, err := a.secretAdmin.GrantWorkflowPDWRead(r.Context(), v.acct.ID, v.acct.Username, r.PathValue("id"), g)
+		if err != nil {
+			workflowPDWError(w, err)
+			return
+		}
+		writeJSONStatus(w, http.StatusOK, out)
+	}
+}
+
+// revokeWorkflowPDW is DELETE /api/workflows/{id}/pdw-access: ends the workflow's own PDW grant,
+// never a broader one → 200 with its workflow_pdw_access row.
+func (a *app) revokeWorkflowPDW(v viewer) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		out, err := a.secretAdmin.RevokeWorkflowPDW(r.Context(), v.acct.ID, v.acct.Username, r.PathValue("id"))
+		if err != nil {
+			workflowPDWError(w, err)
+			return
+		}
+		writeJSONStatus(w, http.StatusOK, out)
 	}
 }

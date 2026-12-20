@@ -1,5 +1,13 @@
 [
   {
+    "id": "workflow-pdw-read-access",
+    "released": "2026-12-20",
+    "title": "Give a V2 workflow read-only PDW until a date you choose",
+    "summary": "Open a V2 workflow and, in its Trigger panel under PDW access, see what PDW access it already has, from its own grant or a broader one, and what its runs get: read-only scope through the gateway's proxy, the end date and whether each run waits for your approval. Grant read-only access until a time you choose, renew it, or revoke it; broader grants stay as they are. On first use it offers to set PDW up for the account, saying which choice becomes account policy. Runs waiting for approval can be approved there.",
+    "media": "workflow-pdw-read-access.png",
+    "mediaAlt": "The PDW access section of a V2 workflow's Trigger panel on a local instance with throwaway data: a read-only grant until a date in 6 days, granted by owner; a broader read-only grant of the workflow's repository github.com/example/app; what runs get (PDW's read tools through the gateway's /pdw/ proxy, proxy delivery, each run waiting for approval); a note that when the grant ends runs fall back to the repository grant; one run waiting for approval with Approve PDW for this run and Deny; and a Read-only until date, a Before each run menu, Renew until and Revoke."
+  },
+  {
     "id": "agent-token-workflow-launch-grants",
     "released": "2026-12-20",
     "title": "Grant an agent one token over several workflows, and let it launch or create workflows",

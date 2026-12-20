@@ -1,0 +1,140 @@
+-- What PDW access each workflow has through the secret broker (V2), as its owner sees it on the
+-- workflow's page: whether the account has a PDW catalog entry yet (first-time setup), the
+-- workflow's own grant (live, expired or none) with its access, approval, delivery and expiry, the
+-- broader grants that also reach it (account-wide, and per repository), and what that comes to for
+-- its runs, decided as the broker decides it (secretbroker resolve and pickGrant): the workflow's
+-- own live grant, else a live grant of its fixed project's repository, else the account's.
+-- A repository grant names the repository as the broker matches a V2 run's: its clone URL
+-- (workflow_runs.repo, https://github.com/<owner>/<repo>), that URL's last element, or the
+-- canonical github.com/<owner>/<repo> (workflow_runs.repo_url), compared exactly. With no fixed
+-- project a run's repository is chosen per run, so any repository grant may reach it, and none
+-- is counted on.
+-- It changes nothing: grants change only through the browser session's routes
+-- (PUT and DELETE /api/workflows/{id}/pdw-access, POST and DELETE /api/secret-grants).
+
+CREATE VIEW workflow_pdw_access WITH (security_invoker = true) AS
+SELECT w.id AS workflow_id,
+       w.account_id,
+       w.name AS workflow_name,
+       d.v2,
+       d.declared AS declared_access,
+       rp.clone AS fixed_repo,
+       coalesce(c.name, '') AS catalog_name,
+       c.approval AS catalog_approval,
+       c.delivery_default AS catalog_delivery,
+       g.id AS grant_id,
+       CASE WHEN g.id IS NOT NULL THEN coalesce(g.access, 'write') END AS grant_access,
+       g.approval AS grant_approval,
+       g.delivery AS grant_delivery,
+       g.expires_at AS grant_expires_at,
+       g.granted_by AS grant_granted_by,
+       g.granted_at AS grant_granted_at,
+       CASE
+           WHEN NOT d.v2 THEN 'not_v2'
+           WHEN c.id IS NULL THEN 'setup_needed'
+           WHEN g.id IS NULL THEN 'none'
+           WHEN g.live THEN 'granted'
+           ELSE 'expired'
+       END AS state,
+       CASE
+           WHEN gov.kind IS NOT NULL THEN gov.kind
+           WHEN rp.names IS NULL AND b.repo_grants > 0 THEN 'repo'
+           ELSE 'none'
+       END AS covered_by,
+       coalesce(b.grants, '[]'::jsonb) AS broader_grants,
+       e.runs_get_pdw,
+       CASE
+           WHEN NOT e.runs_get_pdw THEN 'none'
+           WHEN d.declared = 'read' OR gov.access = 'read' THEN 'read'
+           ELSE 'write'
+       END AS effective_access,
+       CASE
+           WHEN c.id IS NULL THEN NULL
+           WHEN gov.rank IS NULL OR gov.rank <= c.rank THEN c.approval
+           ELSE gov.approval
+       END AS effective_approval,
+       CASE WHEN e.runs_get_pdw THEN coalesce(gov.delivery, c.delivery_default) END AS effective_delivery,
+       coalesce(p.pending, 0) AS pending_approvals
+FROM workflows w
+JOIN workflow_versions v ON v.workflow_id = w.id AND v.version = w.version
+CROSS JOIN LATERAL (
+    SELECT coalesce(v.definition ->> 'runtime', '') IN ('v2', 'container') AS v2,
+           coalesce(v.definition ->> 'pdw', '') AS declared,
+           CASE WHEN v.definition -> 'project' ->> 'mode' = 'fixed'
+                THEN nullif(btrim(coalesce(v.definition -> 'project' ->> 'directory', '')), '') END AS dir
+) d
+-- The fixed project's names, as workflow.v2RepoURL and canonicalRepo make them.
+CROSS JOIN LATERAL (
+    SELECT regexp_match(d.dir, '^(?:https://github\.com/|github\.com/|git@github\.com:|ssh://git@github\.com/)([A-Za-z0-9][A-Za-z0-9-]*)/([A-Za-z0-9._-]+?)(?:\.git)?/*$', 'i') AS m
+) gh
+CROSS JOIN LATERAL (
+    SELECT x.clone,
+           CASE WHEN x.clone IS NULL THEN NULL
+                WHEN gh.m IS NOT NULL THEN ARRAY[x.clone, gh.m[2], lower('github.com/' || gh.m[1] || '/' || gh.m[2])]
+                ELSE ARRAY[x.clone, regexp_replace(x.clone, '^.*/', '')] END AS names
+    FROM (SELECT CASE WHEN d.dir IS NULL THEN NULL
+                      WHEN gh.m IS NOT NULL THEN 'https://github.com/' || gh.m[1] || '/' || gh.m[2]
+                      ELSE regexp_replace(regexp_replace(d.dir, '/+$', ''), '\.git$', '') END AS clone) x
+) rp
+LEFT JOIN LATERAL (
+    -- The catalog's approval, or its sensitivity's default (low none, high per_run, spend per_use).
+    SELECT sc.id, sc.name, sc.delivery_default, x.approval,
+           CASE x.approval WHEN 'none' THEN 0 WHEN 'per_run' THEN 1 ELSE 2 END AS rank
+    FROM secret_catalog sc
+    CROSS JOIN LATERAL (
+        SELECT coalesce(sc.approval, CASE sc.sensitivity WHEN 'low' THEN 'none' WHEN 'spend' THEN 'per_use' ELSE 'per_run' END) AS approval
+    ) x
+    WHERE sc.account_id = w.account_id AND sc.engine = 'pdw'
+) c ON true
+LEFT JOIN LATERAL (
+    SELECT sg.*, (sg.expires_at IS NULL OR sg.expires_at > now()) AS live
+    FROM secret_grants sg
+    WHERE sg.catalog_id = c.id AND sg.principal_kind = 'workflow' AND sg.principal = w.id::text AND sg.revoked_at IS NULL
+) g ON true
+LEFT JOIN LATERAL (
+    -- The live broader grants that reach the workflow's runs: the account's, and its fixed
+    -- project's repository's (with no fixed project, every repository grant may).
+    SELECT jsonb_agg(jsonb_build_object(
+               'id', sg.id, 'principal_kind', sg.principal_kind, 'principal', sg.principal,
+               'access', coalesce(sg.access, 'write'), 'approval', sg.approval, 'delivery', sg.delivery,
+               'expires_at', sg.expires_at)
+               ORDER BY sg.principal_kind DESC, sg.principal) AS grants,
+           count(*) FILTER (WHERE sg.principal_kind = 'repo') AS repo_grants
+    FROM secret_grants sg
+    WHERE sg.catalog_id = c.id AND sg.principal_kind IN ('account_default', 'repo') AND sg.revoked_at IS NULL
+      AND (sg.expires_at IS NULL OR sg.expires_at > now())
+      AND (sg.principal_kind = 'account_default' OR rp.names IS NULL OR sg.principal = ANY (rp.names))
+) b ON true
+LEFT JOIN LATERAL (
+    -- The grant that decides for every run of the workflow, as the broker picks it: its own while
+    -- live, else its fixed project's repository's, else the account's (the strictest first among
+    -- equals).
+    SELECT o.kind, o.access, o.approval, o.delivery,
+           CASE o.approval WHEN 'none' THEN 0 WHEN 'per_run' THEN 1 WHEN 'per_use' THEN 2 END AS rank
+    FROM (
+        SELECT 'workflow' AS kind, 3 AS pri, g.access, g.approval, g.delivery WHERE g.live
+        UNION ALL
+        SELECT 'repo', 2, sg.access, sg.approval, sg.delivery FROM secret_grants sg
+        WHERE rp.names IS NOT NULL AND sg.catalog_id = c.id AND sg.principal_kind = 'repo' AND sg.revoked_at IS NULL
+          AND (sg.expires_at IS NULL OR sg.expires_at > now()) AND sg.principal = ANY (rp.names)
+        UNION ALL
+        SELECT 'account', 1, sg.access, sg.approval, sg.delivery FROM secret_grants sg
+        WHERE sg.catalog_id = c.id AND sg.principal_kind = 'account_default' AND sg.revoked_at IS NULL
+          AND (sg.expires_at IS NULL OR sg.expires_at > now())
+    ) o
+    ORDER BY o.pri DESC, CASE o.approval WHEN 'per_use' THEN 2 WHEN 'per_run' THEN 1 ELSE 0 END DESC,
+             (o.access = 'read') DESC NULLS LAST
+    LIMIT 1
+) gov ON true
+CROSS JOIN LATERAL (
+    SELECT (d.v2 AND d.declared IN ('read', 'write') AND c.id IS NOT NULL AND gov.kind IS NOT NULL) AS runs_get_pdw
+) e
+LEFT JOIN LATERAL (
+    SELECT count(*) AS pending
+    FROM secret_approvals sa JOIN workflow_runs r ON r.id = sa.run_id
+    WHERE sa.catalog_id = c.id AND sa.status = 'pending' AND r.workflow_id = w.id
+) p ON true
+WHERE w.deleted_at IS NULL;
+
+COMMENT ON VIEW workflow_pdw_access IS
+    'Each workflow''s PDW access through the secret broker (V2): state (not_v2, setup_needed = no PDW catalog entry yet, none, granted, expired), its own grant (access, approval, delivery, expiry, who granted it), fixed_repo, broader_grants (live account-wide grants and grants of its fixed project''s repository, or of any repository without one; never changed by the workflow''s), covered_by (the grant that decides for its runs as the broker picks it: workflow, then repo, then account; none), runs_get_pdw, effective_access, effective_approval (per_run: each run waits for the owner''s approval), effective_delivery (proxy: only through the gateway''s /pdw/ route) and pending_approvals';

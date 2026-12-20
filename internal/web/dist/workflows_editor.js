@@ -1,4 +1,325 @@
 (() => {
+  // internal/web/ts/api/client.ts
+  class APIError extends Error {
+    status;
+    statusText;
+    body;
+    constructor(message, status, statusText, body) {
+      super(message);
+      this.name = "APIError";
+      this.status = status;
+      this.statusText = statusText;
+      this.body = body;
+    }
+  }
+  async function fetchJSON(method, path, body, opts = {}) {
+    const headers = {};
+    const init = { method, headers };
+    if (body !== undefined) {
+      headers["Content-Type"] = "application/json";
+      init.body = JSON.stringify(body);
+    }
+    if (opts.keepalive !== undefined)
+      init.keepalive = opts.keepalive;
+    if (opts.credentials !== undefined)
+      init.credentials = opts.credentials;
+    if (opts.signal !== undefined)
+      init.signal = opts.signal;
+    const r = await fetch(path, init);
+    if (r.status === 401 && opts.redirectOnUnauthorized) {
+      if (location.pathname !== "/login") {
+        location.href = "/login?next=" + encodeURIComponent(location.pathname);
+      }
+      throw new APIError("signed out", 401, r.statusText ?? "", null);
+    }
+    let rawText = "";
+    let parsed = undefined;
+    if (r.status !== 204) {
+      if (typeof r.text === "function") {
+        rawText = await r.text();
+        if (rawText) {
+          try {
+            parsed = JSON.parse(rawText);
+          } catch {
+            parsed = { error: rawText };
+          }
+        }
+      } else if (typeof r.json === "function") {
+        try {
+          parsed = await r.json();
+        } catch {
+          parsed = undefined;
+        }
+      }
+    }
+    if (!r.ok) {
+      const obj = parsed && typeof parsed === "object" ? parsed : null;
+      const msg = obj && typeof obj.error === "string" && obj.error || obj && typeof obj.message === "string" && obj.message || rawText || `${r.status} ${r.statusText ?? ""}`.trim();
+      throw new APIError(msg, r.status, r.statusText ?? "", parsed ?? rawText);
+    }
+    return parsed === undefined ? {} : parsed;
+  }
+  async function querySQL(query, opts = {}) {
+    const req = opts.limit !== undefined ? { query, limit: opts.limit } : { query };
+    return fetchJSON("POST", "/api/sql", req, {
+      signal: opts.signal,
+      redirectOnUnauthorized: opts.redirectOnUnauthorized
+    });
+  }
+  async function querySQLRows(query, opts = {}) {
+    const res = await querySQL(query, opts);
+    return res.rows || [];
+  }
+
+  // internal/web/ts/lib/format.ts
+  var escMap = {
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;"
+  };
+  function esc(s) {
+    return String(s ?? "").replace(/[&<>"']/g, (c) => escMap[c] ?? c);
+  }
+
+  // internal/web/ts/lib/pdwaccess.ts
+  var UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  var DAY = 24 * 3600 * 1000;
+  var MAX_DAYS = 90;
+  function localInput(d) {
+    const p = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+  }
+  var when = (iso) => iso ? new Date(iso).toLocaleString() : "";
+  function relative(iso, now) {
+    const ms = new Date(iso).getTime() - now.getTime();
+    const abs = Math.abs(ms);
+    const n = abs >= 2 * DAY ? `${Math.round(abs / DAY)} days` : abs >= 2 * 3600000 ? `${Math.round(abs / 3600000)} hours` : `${Math.max(1, Math.round(abs / 60000))} minutes`;
+    return ms >= 0 ? `in ${n}` : `${n} ago`;
+  }
+  var approvalText = (a) => a === "none" ? "no further approval" : a === "per_use" ? "approval for every use" : "your approval for each run";
+  function fallbackGrant(a) {
+    const broader = a.broader_grants || [];
+    return (a.fixed_repo ? broader.find((g) => g.principal_kind === "repo") : undefined) ?? broader.find((g) => g.principal_kind === "account_default") ?? null;
+  }
+  function grantName(g) {
+    return g.principal_kind === "account_default" ? "the account-wide grant" : `the grant of the repository ${g.principal}`;
+  }
+  function broaderText(g, fixed) {
+    const who = g.principal_kind === "account_default" ? "Every workflow of the account" : fixed ? `This workflow's repository (${g.principal})` : `Runs that work in the repository ${g.principal}`;
+    const access = g.access === "read" ? "read-only" : "read and write";
+    const ends = g.expires_at ? `until ${when(g.expires_at)}` : "no expiry";
+    return `${who}: ${access}, ${ends}${g.approval ? `, ${approvalText(g.approval)}` : ""}`;
+  }
+  function afterText(a) {
+    const fb = fallbackGrant(a);
+    const own = a.state === "granted" ? "When its own grant ends or you revoke it" : "Without a grant of its own";
+    if (fb) {
+      const access = fb.access === "read" ? "read-only" : "read and write";
+      return `${own}, its runs fall back to ${grantName(fb)} (${access}${fb.expires_at ? ` until ${when(fb.expires_at)}` : ""}), which this page never changes: they keep PDW through it.`;
+    }
+    if (!a.fixed_repo && (a.broader_grants || []).some((g) => g.principal_kind === "repo")) {
+      return `${own}, only runs that work in a repository granted above keep PDW; the rest get none.`;
+    }
+    return a.state === "granted" ? "It covers runs that asked for PDW as they started. When it ends or you revoke it, no other grant covers them: their next PDW request is refused." : "No other grant covers its runs.";
+  }
+  function pdwAccessHTML(s, now) {
+    const a = s.access;
+    const head = `<h3 style="margin:0 0 .35rem;font-size:.95rem">PDW access</h3>`;
+    const wrap = (body) => `<div style="margin-top:1rem;padding-top:.8rem;border-top:1px solid var(--line)" id="pdw-access-section">${head}${body}${s.error ? `<p class="banner" role="alert" id="pdw-access-error">${esc(s.error)}</p>` : ""}${s.notice ? `<p class="meta" role="status" id="pdw-access-status">${esc(s.notice)}</p>` : ""}</div>`;
+    if (!s.loaded)
+      return wrap(`<p class="meta">Loading what PDW access this workflow has…</p>`);
+    if (!a || !a.v2)
+      return wrap(`<p class="hint">Save this workflow as a V2 workflow to give its runs PDW through the proxy.</p>`);
+    const parts = [];
+    if (a.state === "setup_needed") {
+      parts.push(`<p class="banner note" id="pdw-setup-needed"><b>PDW is not set up for this account yet.</b> Granting access below sets it up first: it adds PDW to the account's secret catalog (sensitivity high, delivered only through the gateway's /pdw/ proxy). <b>Account policy:</b> the choice under Before each run becomes the account's PDW approval policy, for every workflow granted PDW from now on, and later grants can only make it stricter. <b>This workflow only:</b> read-only access and the end date. Nothing else changes.</p>`);
+    } else if (a.state === "granted" && a.grant_expires_at) {
+      parts.push(`<p id="pdw-grant-now"><span class="status st-done">${a.grant_access === "read" ? "read-only" : "read and write"}</span> until <b>${esc(when(a.grant_expires_at))}</b> (${esc(relative(a.grant_expires_at, now))})${a.grant_granted_by ? `, granted by ${esc(a.grant_granted_by)}` : ""}${a.grant_granted_at ? ` on ${esc(when(a.grant_granted_at))}` : ""}.</p>`);
+    } else if (a.state === "granted") {
+      parts.push(`<p id="pdw-grant-now"><span class="status st-done">${a.grant_access === "read" ? "read-only" : "read and write"}</span> with no expiry${a.grant_granted_by ? `, granted by ${esc(a.grant_granted_by)}` : ""}.</p>`);
+    } else if (a.state === "expired") {
+      parts.push(`<p id="pdw-grant-now"><span class="badge">expired</span> Its read-only grant ended ${esc(when(a.grant_expires_at))} (${esc(relative(a.grant_expires_at || "", now))}). Renew it below.</p>`);
+    } else {
+      parts.push(`<p id="pdw-grant-now" class="meta">This workflow has no PDW grant of its own.</p>`);
+    }
+    const broader = a.broader_grants || [];
+    if (broader.length) {
+      parts.push(`<div class="meta" id="pdw-broader"><p style="margin:.3rem 0">Broader grants that also reach it (granting or revoking here never changes them${a.covered_by === "workflow" ? "; while this workflow's own grant lasts, it decides for its runs" : ""}):</p><ul style="margin:.2rem 0 .4rem 1.1rem;padding:0">${broader.map((g) => `<li>${esc(broaderText(g, !!a.fixed_repo))}</li>`).join("")}</ul></div>`);
+    }
+    const scope = a.effective_access === "read" ? "read-only PDW: PDW's read tools (sql, search, context and the like) through the gateway's /pdw/ proxy; writes, proposals and notifications are refused" : a.effective_access === "write" ? "read and write PDW through the gateway's /pdw/ proxy (PDW's own review still decides every change)" : "";
+    const fallback = fallbackGrant(a);
+    const through = a.covered_by === "workflow" ? "this workflow's own grant" : fallback ? grantName(fallback) : "a broader grant";
+    const delivery = a.effective_delivery === "proxy" ? `Delivery: proxy, only through the gateway's /pdw/ route (${a.covered_by === "workflow" && a.grant_delivery ? "pinned on the grant" : "the account's PDW policy"}).` : a.effective_delivery ? `Delivery: ${a.effective_delivery}.` : "";
+    const runs = a.runs_get_pdw ? `<p id="pdw-runs"><b>Runs get</b> ${esc(scope)}, through ${esc(through)}. Each run has its own short-lived PDW token, kept in the secret broker; none enters its container. ${esc(delivery)} <b>Before each run:</b> ${a.effective_approval === "per_run" ? "each run waits until you approve it here" : a.effective_approval === "none" ? "no further approval; it gets PDW as it starts" : esc(approvalText(a.effective_approval))}.</p>` : a.covered_by === "repo" ? `<p id="pdw-runs">Runs get PDW only when they work in a repository granted above.</p>` : `<p id="pdw-runs"><b>Runs get no PDW</b>${a.state === "expired" ? " since the grant expired" : ""}.</p>`;
+    parts.push(runs);
+    if (a.declared_access !== "read" && a.declared_access !== "write") {
+      parts.push(`<p class="banner note" id="pdw-undeclared">This workflow's runs do not ask for PDW yet. Choose <b>Read-only</b> under Runs ask for PDW above and save; a grant alone gives a run nothing it did not ask for.</p>`);
+    } else if (a.declared_access === "write" && a.effective_access === "read") {
+      parts.push(`<p class="hint">The workflow asks for read and write; the grant keeps it read-only.</p>`);
+    }
+    parts.push(`<p class="hint" id="pdw-after">${esc(afterText(a))}</p>`);
+    if (s.pending.length) {
+      parts.push(`<div id="pdw-pending"><p style="margin:.4rem 0 .2rem"><b>Waiting for your approval</b></p><ul style="list-style:none;margin:0;padding:0">${s.pending.map((p) => `<li style="display:flex;gap:.4rem;align-items:center;flex-wrap:wrap;padding:.3rem 0;border-top:1px solid var(--line)"><a href="/workflow-runs/${esc(p.runID)}">${esc(p.title || p.runID)}</a><span class="meta">asked ${esc(when(p.requestedAt))}</span><span class="grow"></span><button type="button" class="btn sm primary" data-pdw-approve="${esc(p.id)}">Approve PDW for this run</button><button type="button" class="btn sm ghost" data-pdw-deny="${esc(p.id)}">Deny</button></li>`).join("")}</ul></div>`);
+    }
+    const catalogStrict = a.catalog_approval === "per_run" && a.state !== "setup_needed";
+    const verb = a.state === "granted" ? "Renew until" : a.state === "expired" ? "Renew" : a.state === "setup_needed" ? "Set up PDW and grant read-only" : "Grant read-only";
+    const max = localInput(new Date(now.getTime() + MAX_DAYS * DAY));
+    const min = localInput(new Date(now.getTime() + 5 * 60000));
+    const blocked = a.state === "granted" && (a.grant_access !== "read" || !a.grant_expires_at);
+    parts.push(blocked ? `<p class="hint" id="pdw-broader-own">This workflow's own grant already allows more than read-only until a date. Revoke it first to replace it with a read-only grant.</p>` : `<div class="fields" id="pdw-grant-form" style="margin-top:.5rem">
+    <div><label for="pdw-until">Read-only until</label><input type="datetime-local" id="pdw-until" value="${esc(s.until)}" min="${esc(min)}" max="${esc(max)}"></div>
+    <div><label for="pdw-approval">Before each run${a.state === "setup_needed" ? " (becomes the account's PDW policy)" : ""}</label><select id="pdw-approval">
+      <option value="per_run"${s.approval === "per_run" ? " selected" : ""}>Ask me to approve each run</option>
+      <option value="none"${s.approval === "none" ? " selected" : ""}${catalogStrict ? " disabled" : ""}>No further approval</option>
+    </select></div></div>
+    ${catalogStrict ? `<p class="hint">The account's PDW policy asks for approval of each run; a grant never lowers it.</p>` : `<p class="hint">A stricter approval already set on a grant this replaces, or on a broader grant, still applies.</p>`}
+    ${a.state === "setup_needed" ? `<label class="check" style="margin-top:.4rem"><input type="checkbox" id="pdw-setup"${s.setUp ? " checked" : ""}> Set up PDW for this account (first time)</label>` : ""}
+    <p class="hint">Up to ${MAX_DAYS} days; renew it after. Nothing is issued now: each run gets its token when it first reaches PDW.</p>`);
+    const buttons = [
+      blocked ? "" : `<button type="button" class="btn sm primary" id="pdw-grant">${esc(verb)}</button>`,
+      a.grant_id ? `<button type="button" class="btn sm ghost" id="pdw-revoke">Revoke</button>` : ""
+    ].join("");
+    parts.push(`<div style="display:flex;gap:.4rem;margin-top:.5rem">${buttons}</div>`);
+    return wrap(parts.join(""));
+  }
+  var states = new Map;
+  function stateOf(workflowID, now) {
+    let s = states.get(workflowID);
+    if (!s) {
+      s = { access: null, pending: [], notice: "", error: "", loaded: false, loading: false, root: null, until: localInput(new Date(now.getTime() + 7 * DAY)), approval: "per_run", setUp: false };
+      states.set(workflowID, s);
+    }
+    return s;
+  }
+  function rereadPDWAccess(workflowID) {
+    const s = states.get(workflowID);
+    if (s)
+      s.loaded = false;
+  }
+  async function loadPDWAccess(workflowID) {
+    if (!UUID.test(workflowID))
+      return { access: null, pending: [] };
+    const [rows, pending] = await Promise.all([
+      querySQLRows(`SELECT to_jsonb(a) FROM workflow_pdw_access a WHERE workflow_id = '${workflowID}'`),
+      querySQLRows(`SELECT sa.id::text, r.id::text, r.title, sa.requested_at FROM secret_approvals sa JOIN workflow_runs r ON r.id = sa.run_id JOIN secret_catalog c ON c.id = sa.catalog_id AND c.engine = 'pdw' WHERE r.workflow_id = '${workflowID}' AND sa.status = 'pending' ORDER BY sa.requested_at DESC LIMIT 20`)
+    ]);
+    const raw = rows[0]?.[0];
+    const access = raw && typeof raw === "object" ? raw : typeof raw === "string" ? JSON.parse(raw) : null;
+    return {
+      access,
+      pending: pending.map((r) => ({ id: String(r[0]), runID: String(r[1]), title: String(r[2] ?? ""), requestedAt: String(r[3] ?? "") }))
+    };
+  }
+  function mountPDWAccess(root, workflowID, now = () => new Date) {
+    if (!root)
+      return;
+    const s = stateOf(workflowID, now());
+    s.root = root;
+    const draw = () => {
+      const el = s.root;
+      if (!el)
+        return;
+      el.innerHTML = pdwAccessHTML(s, now());
+      wire(el);
+    };
+    const refresh = async () => {
+      s.loading = true;
+      try {
+        const got = await loadPDWAccess(workflowID);
+        s.access = got.access;
+        s.pending = got.pending;
+        if (s.access?.grant_approval === "per_run" || s.access?.catalog_approval === "per_run")
+          s.approval = "per_run";
+        else if (s.access?.catalog_approval === "none" && !s.access.grant_approval)
+          s.approval = "none";
+      } catch (e) {
+        s.error = e instanceof Error ? e.message : String(e);
+      }
+      s.loading = false;
+      s.loaded = true;
+      draw();
+    };
+    const act = async (fn, done) => {
+      s.error = "";
+      s.notice = "";
+      let ok = false;
+      try {
+        await fn();
+        ok = true;
+      } catch (e) {
+        s.error = e instanceof Error ? e.message : String(e);
+      }
+      s.loaded = false;
+      await refresh();
+      if (ok) {
+        s.notice = typeof done === "string" ? done : done();
+        draw();
+      }
+    };
+    const wire = (root) => {
+      const until = root.querySelector("#pdw-until");
+      if (until)
+        until.onchange = () => s.until = until.value;
+      const approval = root.querySelector("#pdw-approval");
+      if (approval)
+        approval.onchange = () => s.approval = approval.value;
+      const setUp = root.querySelector("#pdw-setup");
+      if (setUp)
+        setUp.onchange = () => s.setUp = setUp.checked;
+      const grant = root.querySelector("#pdw-grant");
+      if (grant) {
+        grant.onclick = () => {
+          const at = new Date(s.until);
+          if (!s.until || Number.isNaN(at.getTime())) {
+            s.error = "Choose when the grant ends.";
+            draw();
+            return;
+          }
+          if (s.access?.state === "setup_needed" && !s.setUp) {
+            s.error = "Tick Set up PDW for this account to set it up first.";
+            draw();
+            return;
+          }
+          grant.disabled = true;
+          const renew = s.access?.state === "granted" || s.access?.state === "expired";
+          act(() => fetchJSON("PUT", `/api/workflows/${workflowID}/pdw-access`, {
+            expires_at: at.toISOString(),
+            approval: s.approval,
+            set_up: s.access?.state === "setup_needed" && s.setUp
+          }), `${renew ? "Renewed" : "Granted"}: read-only PDW until ${at.toLocaleString()}.`);
+        };
+      }
+      const revoke = root.querySelector("#pdw-revoke");
+      if (revoke) {
+        revoke.onclick = () => {
+          const fb = s.access ? fallbackGrant(s.access) : null;
+          if (!confirm(`Revoke this workflow's PDW grant? ${fb ? `Its runs fall back to ${grantName(fb)}, which stays as it is.` : "Its runs' next PDW request is refused. Broader grants stay as they are."}`))
+            return;
+          revoke.disabled = true;
+          act(() => fetchJSON("DELETE", `/api/workflows/${workflowID}/pdw-access`), () => {
+            const fb = s.access?.runs_get_pdw ? fallbackGrant(s.access) : null;
+            return fb ? `Revoked this workflow's own PDW grant. Its runs still get PDW through ${grantName(fb)}, which stays as it is.` : "Revoked this workflow's own PDW grant. No other grant covers its runs: their next PDW request is refused.";
+          });
+        };
+      }
+      root.querySelectorAll("[data-pdw-approve],[data-pdw-deny]").forEach((b) => {
+        b.onclick = () => {
+          const approve = b.dataset.pdwApprove !== undefined;
+          const id = approve ? b.dataset.pdwApprove : b.dataset.pdwDeny;
+          if (!id || !UUID.test(id))
+            return;
+          b.disabled = true;
+          act(() => fetchJSON("POST", `/api/secret-approvals/${id}/${approve ? "approve" : "deny"}`, {}), approve ? "Approved PDW for that run." : "Denied PDW for that run.");
+        };
+      });
+    };
+    draw();
+    if (!s.loaded && !s.loading)
+      refresh();
+  }
+
   // internal/web/ts/workflows_editor.ts
   var dataEl = document.getElementById("workflow-editor-data");
   var data = JSON.parse(dataEl?.textContent || "{}");
@@ -21,12 +342,12 @@
   var dirty = false;
   var $ = (s, el = document) => el.querySelector(s);
   var $$ = (s, el = document) => [...el.querySelectorAll(s)];
-  var escMap = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
-  var esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => escMap[c] ?? c);
-  var vars = (s) => esc(s).replace(/\{\{(input|repo|branch|run|[a-z][a-z0-9_]*_model)\}\}/g, (m) => `<span class="var">${m}</span>`);
+  var escMap2 = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+  var esc2 = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => escMap2[c] ?? c);
+  var vars = (s) => esc2(s).replace(/\{\{(input|repo|branch|run|[a-z][a-z0-9_]*_model)\}\}/g, (m) => `<span class="var">${m}</span>`);
   var V = (n) => "{{" + n + "}}";
   function modelTokenChips(groups) {
-    return `<div class="model-token-chips" data-model-token-chips><p class="meta">Model groups · <button type="button" class="btn sm" data-model-groups-open>Edit groups</button></p><div class="vars">${groups.map((g) => `<button type="button" data-var="${esc(V(g.token))}" title="${esc(g.name)}">${esc(V(g.token))}</button>`).join("")}</div></div>`;
+    return `<div class="model-token-chips" data-model-token-chips><p class="meta">Model groups · <button type="button" class="btn sm" data-model-groups-open>Edit groups</button></p><div class="vars">${groups.map((g) => `<button type="button" data-var="${esc2(V(g.token))}" title="${esc2(g.name)}">${esc2(V(g.token))}</button>`).join("")}</div></div>`;
   }
   var KIND = { step: "Step", gate: "Gate", signoff: "Sign-off" };
   var KIND_DESC = {
@@ -41,7 +362,7 @@
     ["ultrafast", "Ultrafast"]
   ];
   var isCodex = (o) => (o.provider || "").trim() === "codex";
-  var opts = (list, cur) => list.map(([v, l]) => `<option value="${esc(v)}"${v === cur ? " selected" : ""}>${esc(l)}</option>`).join("");
+  var opts = (list, cur) => list.map(([v, l]) => `<option value="${esc2(v)}"${v === cur ? " selected" : ""}>${esc2(l)}</option>`).join("");
   var tierSelect = (o) => isCodex(o) ? opts(TIERS, o.serviceTier || "") : `<option value="">codex only</option>`;
   var err = (m) => {
     const e = $("#error");
@@ -93,12 +414,12 @@
     const p = d.project;
     const o = d.orchestrator;
     const card = (id, kind, ttl, body) => `<div class="node fixed click${sel === id ? " sel" : ""}" data-id="${id}"><div class="nh"><div><div class="kind">${kind}</div><div class="ttl">${ttl}</div></div></div><div class="nb">${body}</div></div>`;
-    return card("__trigger", "Trigger", (d.trigger === "task" ? "Task in Intelligence" : d.trigger === "email" ? "Email" : d.trigger === "voice_memo" ? "Voice memo" : "By hand") + (d.apiTrigger ? " + API" : ""), (d.trigger === "task" ? "A task submitted on the Workflows page. It becomes " + V("input") + "." : d.trigger === "email" ? esc(emailSummary(d.email)) + (mailbox ? ` to <b>${esc(mailbox)}</b>` : "") + ". The email becomes " + V("input") + "." : d.trigger === "voice_memo" ? "A new PDW recording matching the filter. The first 1000 transcript characters become " + V("input") + " with instructions for fetching the full transcript." : "Someone presses Run and types what it should do.") + (d.apiTrigger ? " Also starts via <code>POST /api/workflow-api/runs</code>." : "") + (isV2(d) ? ` Runs in its own V2 container on <b class="mono">${esc(d.host || "any container host")}</b>.` : ` Runs on <b class="mono">${esc(d.host || "no host yet")}</b>.`) + ` Priority: <b>${esc(d.priority || "automatic (" + (d.trigger === "email" || d.trigger === "voice_memo" ? "immediate" : "normal") + ")")}</b>.`) + `<div class="link"></div>` + card("__project", "Before the orchestrator", "Find the project", p.mode === "fixed" ? `Always ${esc(allRepos.find((r) => r.directory === p.directory)?.project || "")} <span class="mono">${esc(p.directory)}</span>.` : p.mode === "map" ? `Mapped from input keys (${(p.routes || []).length} ${(p.routes || []).length === 1 ? "route" : "routes"}${p.treeSource?.directory ? " · Git-verified tree" : ""}). Fails closed on unmapped or mixed keys.` : `An agent (${esc(p.provider)}${p.model ? " · " + esc(p.model) : ""}) picks one of the host's repositories, or none. Then the worktree is made.`) + `<div class="link"></div>` + card("__orch", "In the worktree", "Orchestrator", `${esc(o.provider)}${o.model ? " · " + esc(o.model) : ""}${o.thinking ? " · " + esc(o.thinking) : ""}${o.serviceTier ? " · " + esc(o.serviceTier) : ""}. ` + "Does no work itself: it gets the steps one at a time, starts sub-agents, and decides when to move on.") + `<div class="link"><button class="add" data-insert="0" title="Add a step here">+</button></div>`;
+    return card("__trigger", "Trigger", (d.trigger === "task" ? "Task in Intelligence" : d.trigger === "email" ? "Email" : d.trigger === "voice_memo" ? "Voice memo" : "By hand") + (d.apiTrigger ? " + API" : ""), (d.trigger === "task" ? "A task submitted on the Workflows page. It becomes " + V("input") + "." : d.trigger === "email" ? esc2(emailSummary(d.email)) + (mailbox ? ` to <b>${esc2(mailbox)}</b>` : "") + ". The email becomes " + V("input") + "." : d.trigger === "voice_memo" ? "A new PDW recording matching the filter. The first 1000 transcript characters become " + V("input") + " with instructions for fetching the full transcript." : "Someone presses Run and types what it should do.") + (d.apiTrigger ? " Also starts via <code>POST /api/workflow-api/runs</code>." : "") + (isV2(d) ? ` Runs in its own V2 container on <b class="mono">${esc2(d.host || "any container host")}</b>.` : ` Runs on <b class="mono">${esc2(d.host || "no host yet")}</b>.`) + ` Priority: <b>${esc2(d.priority || "automatic (" + (d.trigger === "email" || d.trigger === "voice_memo" ? "immediate" : "normal") + ")")}</b>.`) + `<div class="link"></div>` + card("__project", "Before the orchestrator", "Find the project", p.mode === "fixed" ? `Always ${esc2(allRepos.find((r) => r.directory === p.directory)?.project || "")} <span class="mono">${esc2(p.directory)}</span>.` : p.mode === "map" ? `Mapped from input keys (${(p.routes || []).length} ${(p.routes || []).length === 1 ? "route" : "routes"}${p.treeSource?.directory ? " · Git-verified tree" : ""}). Fails closed on unmapped or mixed keys.` : `An agent (${esc2(p.provider)}${p.model ? " · " + esc2(p.model) : ""}) picks one of the host's repositories, or none. Then the worktree is made.`) + `<div class="link"></div>` + card("__orch", "In the worktree", "Orchestrator", `${esc2(o.provider)}${o.model ? " · " + esc2(o.model) : ""}${o.thinking ? " · " + esc2(o.thinking) : ""}${o.serviceTier ? " · " + esc2(o.serviceTier) : ""}. ` + "Does no work itself: it gets the steps one at a time, starts sub-agents, and decides when to move on.") + `<div class="link"><button class="add" data-insert="0" title="Add a step here">+</button></div>`;
   }
   function stepCards() {
-    return def().steps.map((s, i) => `<div class="node click k-${s.kind}${sel === s.id ? " sel" : ""}" data-id="${esc(s.id)}" draggable="true">
-      <div class="nh"><span class="grip" title="Drag to reorder">⋮⋮</span><div style="min-width:0"><div class="kind">${KIND[s.kind] || s.kind} ${i + 1}</div><div class="ttl">${esc(s.title)}</div></div>
-      <span class="grow-r"><button class="btn ghost sm" data-del="${esc(s.id)}" title="Remove">✕</button></span></div>
+    return def().steps.map((s, i) => `<div class="node click k-${s.kind}${sel === s.id ? " sel" : ""}" data-id="${esc2(s.id)}" draggable="true">
+      <div class="nh"><span class="grip" title="Drag to reorder">⋮⋮</span><div style="min-width:0"><div class="kind">${KIND[s.kind] || s.kind} ${i + 1}</div><div class="ttl">${esc2(s.title)}</div></div>
+      <span class="grow-r"><button class="btn ghost sm" data-del="${esc2(s.id)}" title="Remove">✕</button></span></div>
       <div class="nb"><div class="instr">${vars(s.instructions)}</div></div></div>
     ${i < def().steps.length - 1 ? `<div class="link"><button class="add" data-insert="${i + 1}" title="Add a step here">+</button></div>` : ""}`).join("") + `<p class="hint" style="margin:.8rem 0 0 .2rem">After the last step, <code>next</code> finishes the run.</p>
     <div style="margin-top:.6rem;display:flex;gap:.4rem">${Object.keys(KIND).map((k) => `<button class="btn sm ghost" data-append="${k}">+ ${KIND[k]}</button>`).join("")}</div>`;
@@ -108,7 +429,7 @@
   }
   function repoPicker(p) {
     if (isV2(def())) {
-      return `<label>The repository's URL</label><input data-p="directory" value="${esc(p.directory)}" placeholder="https://github.com/owner/repo">
+      return `<label>The repository's URL</label><input data-p="directory" value="${esc2(p.directory)}" placeholder="https://github.com/owner/repo">
     <p class="hint">A V2 run clones it in its own container, on the run's branch.</p>`;
     }
     const host = def().host ?? "";
@@ -117,21 +438,21 @@
     const other = typingDir || Boolean(p.directory && !known);
     const options = repos.map((r) => [r.directory, repoLabel(r)]);
     if (!repos.length) {
-      return `<label>Its main checkout on the host</label><input data-p="directory" value="${esc(p.directory)}" placeholder="/path/to/the/repository">
-    <p class="hint">${esc(host || "This workflow's host")} has not reported a repository yet: type its directory.</p>`;
+      return `<label>Its main checkout on the host</label><input data-p="directory" value="${esc2(p.directory)}" placeholder="/path/to/the/repository">
+    <p class="hint">${esc2(host || "This workflow's host")} has not reported a repository yet: type its directory.</p>`;
     }
     return `<label>The repository</label><select id="repo-pick">
       ${!p.directory && !other ? `<option value="" selected disabled>Pick a repository</option>` : ""}
       ${opts(options, other ? "" : p.directory || "")}<option value="__other"${other ? " selected" : ""}>Another directory…</option></select>
-    ${other ? `<label>Its main checkout on the host</label><input data-p="directory" value="${esc(p.directory)}" placeholder="/path/to/the/repository">` : ""}
-    <p class="hint">The repositories ${esc(host)} reported. Each run makes a worktree of it there.</p>`;
+    ${other ? `<label>Its main checkout on the host</label><input data-p="directory" value="${esc2(p.directory)}" placeholder="/path/to/the/repository">` : ""}
+    <p class="hint">The repositories ${esc2(host)} reported. Each run makes a worktree of it there.</p>`;
   }
   function projectRoutesPanel(p) {
     const routes = Array.isArray(p.routes) ? p.routes : [];
     const ts = p.treeSource || { directory: "", path: "" };
     const host = def().host ?? "";
     const hostRepos = allRepos.filter((r) => r.hosts.includes(host));
-    const dl = `<datalist id="host-repos-list">${hostRepos.map((r) => `<option value="${esc(r.directory)}">${esc(repoLabel(r))}</option>`).join("")}</datalist>`;
+    const dl = `<datalist id="host-repos-list">${hostRepos.map((r) => `<option value="${esc2(r.directory)}">${esc2(repoLabel(r))}</option>`).join("")}</datalist>`;
     const rows = routes.map((rt, i) => `<div style="border:1px solid var(--line);border-radius:var(--radius);padding:.6rem .7rem;margin-top:.55rem;background:var(--bg-subtle)" data-route-card="${i}">
       <div style="display:flex;align-items:center;gap:.4rem;margin-bottom:.35rem">
         <b style="font-size:12.5px">Route ${i + 1}</b>
@@ -139,18 +460,18 @@
         <button type="button" class="btn ghost sm" data-route-del="${i}" title="Remove route">✕</button>
       </div>
       <label style="margin-top:.2rem">Repository label (optional)</label>
-      <input data-route-i="${i}" data-route-f="slug" value="${esc(rt.slug || "")}" placeholder="org/repo">
+      <input data-route-i="${i}" data-route-f="slug" value="${esc2(rt.slug || "")}" placeholder="org/repo">
       <label>Repository directory on host</label>
-      <input class="mono" data-route-i="${i}" data-route-f="directory" value="${esc(rt.directory || "")}" placeholder="/path/to/repo" list="host-repos-list">
+      <input class="mono" data-route-i="${i}" data-route-f="directory" value="${esc2(rt.directory || "")}" placeholder="/path/to/repo" list="host-repos-list">
       <label>Keys (comma or newline separated)</label>
-      <textarea class="mono" data-route-i="${i}" data-route-f="keys" style="min-height:4rem;font-size:12px" placeholder="key-uuid-1, key-uuid-2">${esc((rt.keys || []).join(", "))}</textarea>
+      <textarea class="mono" data-route-i="${i}" data-route-f="keys" style="min-height:4rem;font-size:12px" placeholder="key-uuid-1, key-uuid-2">${esc2((rt.keys || []).join(", "))}</textarea>
     </div>`).join("");
     const treeBox = `<div style="border:1px solid var(--line);border-radius:var(--radius);padding:.6rem .7rem;margin-top:.7rem;background:var(--bg-subtle)" id="tree-source-box">
       <b style="font-size:12.5px">Git tree verification (optional)</b>
       <label style="margin-top:.35rem">Outline repository directory on host</label>
-      <input class="mono" data-ts="directory" value="${esc(ts.directory || "")}" placeholder="/path/to/demo-contracts" list="host-repos-list">
+      <input class="mono" data-ts="directory" value="${esc2(ts.directory || "")}" placeholder="/path/to/demo-contracts" list="host-repos-list">
       <label>Outline file path (repo-relative)</label>
-      <input class="mono" data-ts="path" value="${esc(ts.path || "")}" placeholder="outliner/outline.md">
+      <input class="mono" data-ts="path" value="${esc2(ts.path || "")}" placeholder="outliner/outline.md">
       <p class="hint">When set, runs must include <code>contract_tree</code> and <code>outline_commit_sha</code>; Intelligence checks via the host (without changing the checkout; refreshes the origin tracking ref) that the outline at <code>outline_commit_sha</code> matches the current tip of origin's default branch and verifies every node and parent link before routing. When unset, only direct keys in <code>routes</code> match (no hierarchy is trusted).</p>
     </div>`;
     return `${dl}${rows || `<p class="hint">No routes yet. Add at least one route below.</p>`}
@@ -225,7 +546,7 @@
       return `<p class="hint">No mailbox is connected yet. <a href="/workflows/email">Connect Gmail</a>, and its last 30 days of email show here.</p>`;
     }
     if (!recentEmail.length)
-      return `<p class="hint">No email from ${esc(mailbox)} yet.</p>`;
+      return `<p class="hint">No email from ${esc2(mailbox)} yet.</p>`;
     const rows = recentEmail.map((m) => {
       const [ok, why] = matchEmail(f, m);
       const other = ok ? otherEmailWorkflows.find((o) => matchEmail(o.definition.email, m)[0]) : undefined;
@@ -233,19 +554,19 @@
       if (other) {
         const mine = score(f, m);
         const theirs = score(other.definition.email, m);
-        clash = mine > theirs ? `also matches “${esc(other.name)}”; this one is narrower, so it starts` : mine < theirs ? `goes to “${esc(other.name)}”, which is narrower` : `also matches “${esc(other.name)}”: add a field to tell them apart`;
+        clash = mine > theirs ? `also matches “${esc2(other.name)}”; this one is narrower, so it starts` : mine < theirs ? `goes to “${esc2(other.name)}”, which is narrower` : `also matches “${esc2(other.name)}”: add a field to tell them apart`;
       }
       return { m, ok: ok && !(other && score(f, m) < score(other.definition.email, m)), why, clash };
     });
     const n = rows.filter((r) => r.ok).length;
     const list = rows.filter((r) => showAll || r.ok || r.clash).slice(0, 60).map(({ m, ok, why, clash }) => `<li class="${ok ? "" : "no"}">
-      <span class="ic">${ok ? "✓" : "–"}</span><div style="min-width:0"><div><b>${esc(m.name || m.from)}</b> <span class="meta">${esc(m.from)}</span></div>
-      <div class="subj">${esc(m.subject || "(no subject)")}${(m.attachments || []).length ? " \uD83D\uDCCE" : ""}</div>
-      ${!ok && why ? `<div class="meta">${esc(why)}</div>` : ""}${clash ? `<div style="color:var(--orange)">${clash}</div>` : ""}</div></li>`).join("");
+      <span class="ic">${ok ? "✓" : "–"}</span><div style="min-width:0"><div><b>${esc2(m.name || m.from)}</b> <span class="meta">${esc2(m.from)}</span></div>
+      <div class="subj">${esc2(m.subject || "(no subject)")}${(m.attachments || []).length ? " \uD83D\uDCCE" : ""}</div>
+      ${!ok && why ? `<div class="meta">${esc2(why)}</div>` : ""}${clash ? `<div style="color:var(--orange)">${clash}</div>` : ""}</div></li>`).join("");
     return `<div class="preview"><div class="ph"><b>${n} ${n === 1 ? "email matches" : "emails match"}</b><span class="meta">of ${recentEmail.length} recent</span>
       <span class="grow"></span><a href="#" id="preview-all">${showAll ? "Only matches" : "Show all"}</a></div>
     <ul>${list || `<li class="no"><span></span><span class="meta">None of the recent email matches.</span></li>`}</ul></div>
-    <p class="hint">Recent email to ${esc(mailbox)}, matched as you type. Replies in a run's thread go to that run instead.</p>`;
+    <p class="hint">Recent email to ${esc2(mailbox)}, matched as you type. Replies in a run's thread go to that run instead.</p>`;
   }
   function voiceMemoPanel(f = {}) {
     const statusHTML = $("#voice-poll-status")?.innerHTML ?? "";
@@ -253,18 +574,18 @@
       ["title", "Title contains"],
       ["words", "Title or transcript contains"],
       ["without", "Does not contain"]
-    ].map(([k, l]) => `<label>${l}</label><input data-vm="${k}" value="${esc(f[k] || "")}">`).join("")}`;
+    ].map(([k, l]) => `<label>${l}</label><input data-vm="${k}" value="${esc2(f[k] || "")}">`).join("")}`;
   }
   function emailPanel(f) {
-    return `${mailbox ? `<p class="hint">Email to <b>${esc(mailbox)}</b> that matches every field you fill in starts a run.</p>` : ""}
-    <label>From</label><input data-e="from" value="${esc((f.from || []).join(", "))}" placeholder="christina@example.com, @example.org">
+    return `${mailbox ? `<p class="hint">Email to <b>${esc2(mailbox)}</b> that matches every field you fill in starts a run.</p>` : ""}
+    <label>From</label><input data-e="from" value="${esc2((f.from || []).join(", "))}" placeholder="christina@example.com, @example.org">
     <p class="hint">Any of these, separated by commas. <code>@domain</code> is anyone there. Forged senders never match.</p>
-    <label>To</label><input data-e="to" value="${esc(f.to || "")}" placeholder="bot+receipts@example.com">
+    <label>To</label><input data-e="to" value="${esc2(f.to || "")}" placeholder="bot+receipts@example.com">
     <p class="hint">An address with a <code>+tag</code> lets you choose this workflow when you send.</p>
     <div class="fields">
-      <div><label>Subject has</label><input data-e="subject" value="${esc(f.subject || "")}"></div>
-      <div><label>Has the words</label><input data-e="words" value="${esc(f.words || "")}"></div>
-      <div><label>Doesn't have</label><input data-e="without" value="${esc(f.without || "")}"></div></div>
+      <div><label>Subject has</label><input data-e="subject" value="${esc2(f.subject || "")}"></div>
+      <div><label>Has the words</label><input data-e="words" value="${esc2(f.words || "")}"></div>
+      <div><label>Doesn't have</label><input data-e="without" value="${esc2(f.without || "")}"></div></div>
     <label class="check" style="margin-top:.8rem"><input type="checkbox" data-e="attachment"${f.attachment ? " checked" : ""}> Has an attachment</label>
     <label>Replies in the same thread</label><select data-e="replies">${opts([
       ["run", "go to the run the thread started"],
@@ -275,16 +596,16 @@
     <label>Which email this takes</label><div id="preview">${previewHTML(f)}</div>`;
   }
   function apiKeysPanel(enabled) {
-    const fmtTime = (iso) => iso ? esc(new Date(iso).toLocaleString()) : "never";
-    const rows = apiKeys.length ? apiKeys.map((k) => `<li data-api-key-id="${esc(k.id)}" style="padding:.55rem 0;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:.2rem">
+    const fmtTime = (iso) => iso ? esc2(new Date(iso).toLocaleString()) : "never";
+    const rows = apiKeys.length ? apiKeys.map((k) => `<li data-api-key-id="${esc2(k.id)}" style="padding:.55rem 0;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:.2rem">
     <div style="display:flex;align-items:center;gap:.45rem;flex-wrap:wrap">
-      <b>${esc(k.name)}</b>
+      <b>${esc2(k.name)}</b>
       ${k.revokedAt ? `<span class="badge">revoked</span>` : `<span class="status st-done">active</span>`}
       <span class="grow"></span>
-      ${k.revokedAt ? "" : `<button type="button" class="btn ghost sm" data-revoke-api-key="${esc(k.id)}">Revoke</button>`}
+      ${k.revokedAt ? "" : `<button type="button" class="btn ghost sm" data-revoke-api-key="${esc2(k.id)}">Revoke</button>`}
     </div>
     <div class="meta" style="display:flex;flex-wrap:wrap;gap:.2rem .7rem">
-      <span class="mono">${esc(k.prefix)}…</span>
+      <span class="mono">${esc2(k.prefix)}…</span>
       <span>Created ${fmtTime(k.createdAt)}</span>
       <span>Last used ${fmtTime(k.lastUsedAt)}</span>
       ${k.revokedAt ? `<span>Revoked ${fmtTime(k.revokedAt)}</span>` : ""}
@@ -293,7 +614,7 @@
     const reveal = revealedAPIKey ? `<div class="banner note" id="api-key-reveal" style="margin:.7rem 0">
     <p style="margin:0 0 .4rem"><b>Copy this API key now</b> — it will not be shown again.</p>
     <div style="display:flex;gap:.4rem;align-items:center;flex-wrap:wrap">
-      <input type="text" class="mono" id="api-key-secret" readonly value="${esc(revealedAPIKey.key)}" style="flex:1;min-width:12rem">
+      <input type="text" class="mono" id="api-key-secret" readonly value="${esc2(revealedAPIKey.key)}" style="flex:1;min-width:12rem">
       <button type="button" class="btn sm" id="api-key-copy">Copy</button>
       <button type="button" class="btn sm ghost" id="api-key-hide">Done — hide key</button>
     </div>
@@ -301,13 +622,13 @@
     const stateNote = enabled ? !saved.definition.apiTrigger ? `<p class="banner note">Save the workflow to enable API triggering for these keys.</p>` : "" : `<p class="banner note">API triggering is disabled for this workflow. New runs and retries are refused (403); existing runs remain readable and controllable until their key is revoked.</p>`;
     return `<div style="margin-top:1rem;padding-top:.8rem;border-top:1px solid var(--line)" id="api-keys-section">
     <h3 style="margin:0 0 .35rem;font-size:.95rem">API keys</h3>
-    <p class="hint" style="margin-top:0">Trigger with <code>POST ${esc(location.origin)}/api/workflow-api/runs</code> and <code>Authorization: Bearer &lt;key&gt;</code>. Each key is scoped to this workflow only.</p>
+    <p class="hint" style="margin-top:0">Trigger with <code>POST ${esc2(location.origin)}/api/workflow-api/runs</code> and <code>Authorization: Bearer &lt;key&gt;</code>. Each key is scoped to this workflow only.</p>
     ${stateNote}${reveal}
     ${enabled ? `<div style="display:flex;gap:.4rem;align-items:center;margin:.6rem 0">
       <input type="text" id="api-key-name" placeholder="Key name (e.g. ci-prod)" maxlength="100" style="flex:1;min-width:0">
       <button type="button" class="btn sm primary" id="api-key-create">Issue key</button>
     </div>` : ""}
-    ${apiKeyNotice ? `<p class="meta" id="api-key-status">${esc(apiKeyNotice)}</p>` : `<p class="meta" id="api-key-status" hidden></p>`}
+    ${apiKeyNotice ? `<p class="meta" id="api-key-status">${esc2(apiKeyNotice)}</p>` : `<p class="meta" id="api-key-status" hidden></p>`}
     <ul style="list-style:none;margin:.4rem 0 0;padding:0">${rows}</ul>
   </div>`;
   }
@@ -317,11 +638,11 @@
     const agentFields = (o, pre) => {
       const ag = (o.provider || "").trim() === "antigravity";
       return `<div class="fields">
-      <div><label>Provider</label><input data-${pre}="provider" value="${esc(o.provider)}" list="providers"></div>
-      <div><label>Model</label><input data-${pre}="model" value="${esc(o.model)}" placeholder="provider default"></div>
+      <div><label>Provider</label><input data-${pre}="provider" value="${esc2(o.provider)}" list="providers"></div>
+      <div><label>Model</label><input data-${pre}="model" value="${esc2(o.model)}" placeholder="provider default"></div>
       <div><label>Thinking</label><select data-${pre}="thinking"${ag ? " disabled" : ""}>${ag ? `<option value="">in model ID</option>` : opts(THINKING.map((t) => [t, t || "default"]), o.thinking || "")}</select></div>
       <div><label>Speed</label><select data-${pre}="serviceTier"${isCodex(o) ? "" : " disabled"} title="Codex service tier. Faster tiers use more of the plan.">${tierSelect(o)}</select></div></div>
-      <datalist id="providers">${providers.map((p) => `<option>${esc(p)}</option>`).join("")}</datalist>`;
+      <datalist id="providers">${providers.map((p) => `<option>${esc2(p)}</option>`).join("")}</datalist>`;
     };
     const panel = (ttl, sub, body) => `<div class="card-head"><h2>${ttl}</h2>${sub ? `<span class="meta grow">${sub}</span>` : ""}</div><div class="card-body">${body}</div>`;
     if (sel === "__trigger") {
@@ -352,7 +673,14 @@
         ["none", "None — approve every sign-off step"],
         ["always", "Always — Zach signs off every run"]
       ], d.signoff || "")}</select>
-    <p class="hint">At a sign-off step, Risk reads the run's change: migrations, auth, session or crypto code, deploy config, dependencies, CI, AGENTS.md and files that decide what a public repository shows need Zach, as does anything the content check finds risky; the rest is approved automatically and the run goes on. A run waiting for Zach holds no room, and he gets one digest of them at most every 2 hours. A step's Require explicit browser sign-off approval always needs him.</p>` : ""}
+    <p class="hint">At a sign-off step, Risk reads the run's change: migrations, auth, session or crypto code, deploy config, dependencies, CI, AGENTS.md and files that decide what a public repository shows need Zach, as does anything the content check finds risky; the rest is approved automatically and the run goes on. A run waiting for Zach holds no room, and he gets one digest of them at most every 2 hours. A step's Require explicit browser sign-off approval always needs him.</p>
+    <label>Runs ask for PDW</label><select data-d="pdw">${opts([
+        ["", "No PDW"],
+        ["read", "Read-only"],
+        ["write", "Read and write"]
+      ], d.pdw || "")}</select>
+    <p class="hint">Saved with the workflow. A run asks for it when it starts, and gets it only where PDW access below (or a broader grant) allows it.</p>
+    ${isV2(saved.definition) ? `<div id="pdw-access"></div>` : `<p class="hint">Save this workflow as V2 to grant it PDW access.</p>`}` : ""}
     <label>Runs on</label><select data-d="host">${d.host || isV2(d) ? "" : `<option value="" selected disabled>Pick a host</option>`}${opts(hostOpts, d.host || "")}</select>
     <p class="hint">${isV2(d) ? "A V2 run's container goes on this host, or on any container host of the pool when none is picked." : "Every run of this workflow happens on this host: its project is found among the host's repositories, and its worktree and agents are made there."}</p>
     ${d.apiTrigger || apiKeys.length > 0 ? apiKeysPanel(!!d.apiTrigger) : ""}`);
@@ -365,25 +693,25 @@
         ["fixed", "Always one repository"],
         ["map", "Mapped from input keys (deterministic)"]
       ], p.mode)}</select>
-      ${p.mode === "fixed" ? repoPicker(p) : p.mode === "map" ? projectRoutesPanel(p) : `${agentFields(p, "p")}<label>What the agent is told</label><textarea data-p="instructions" class="prompt">${esc(p.instructions)}</textarea>
+      ${p.mode === "fixed" ? repoPicker(p) : p.mode === "map" ? projectRoutesPanel(p) : `${agentFields(p, "p")}<label>What the agent is told</label><textarea data-p="instructions" class="prompt">${esc2(p.instructions)}</textarea>
            <p class="hint">It also gets the task, the host's repositories, and how to answer.</p>`}
       <p class="hint">Then Intelligence makes a git worktree of the repository (or uses the home directory, for none) and starts the orchestrator in it.</p>`);
     }
     if (sel === "__orch") {
       const o = d.orchestrator;
       return panel("Orchestrator", "", `<p class="muted" style="margin-top:0">One per run, in the worktree. It gets one step at a time and decides when each is done. It never does the work itself.</p>
-      ${agentFields(o, "o")}<label>Its standing instructions</label><textarea data-o="instructions" class="prompt" style="min-height:16rem">${esc(o.instructions)}</textarea>
+      ${agentFields(o, "o")}<label>Its standing instructions</label><textarea data-o="instructions" class="prompt" style="min-height:16rem">${esc2(o.instructions)}</textarea>
       <p class="hint">It also gets the run, the list of steps, the <code>intelligence workflow</code> commands (next, back, skip, ask, fail, answer) and the first step.</p>`);
     }
     const s = d.steps.find((x) => x.id === sel);
     if (!s)
       return panel("Steps", "", `<p class="muted">Select a step to edit it, or add one with +.</p>`);
     const i = d.steps.indexOf(s);
-    return panel(`${KIND[s.kind]} ${i + 1}`, KIND_DESC[s.kind] ?? "", `<label>Title</label><input data-s="title" value="${esc(s.title)}">
-    <p class="hint mono">id: ${esc(s.id)} · <code>intelligence workflow back ${esc(s.id)}</code> returns here</p>
+    return panel(`${KIND[s.kind]} ${i + 1}`, KIND_DESC[s.kind] ?? "", `<label>Title</label><input data-s="title" value="${esc2(s.title)}">
+    <p class="hint mono">id: ${esc2(s.id)} · <code>intelligence workflow back ${esc2(s.id)}</code> returns here</p>
     <label>Kind</label><select data-s="kind">${opts(Object.entries(KIND), s.kind)}</select>
     ${s.kind === "signoff" ? `<label class="check" style="margin-top:.7rem"><input type="checkbox" data-s="requireHumanSignoff"${s.requireHumanSignoff ? " checked" : ""}> Require explicit browser sign-off approval (blocks API/email/plain-text replies and skips)</label>` : ""}
-    <label>Instructions to the orchestrator</label><textarea data-s="instructions" class="prompt">${esc(s.instructions)}</textarea>${chips}${modelTokenChips(window.modelGroups?.groups() || [])}
+    <label>Instructions to the orchestrator</label><textarea data-s="instructions" class="prompt">${esc2(s.instructions)}</textarea>${chips}${modelTokenChips(window.modelGroups?.groups() || [])}
     <p class="hint">${s.kind === "gate" ? "Say what to check and which step to send work back to." : s.kind === "signoff" ? "Say when to skip it, and what the note should hold. Zach replies on the run's page; his reply goes to the orchestrator." : "Say when the step is done."}</p>`);
   }
   function render() {
@@ -402,7 +730,7 @@
       return;
     if (json) {
       editorEl.innerHTML = `<div class="card" data-submit="#json-apply"><div class="card-head"><h2>As JSON</h2><span class="meta grow">What <code>PUT /api/workflows/{id}</code> takes as <code>definition</code>.</span><button class="btn sm" id="json-apply" title="⌘/Ctrl Enter">Apply</button></div>
-      <div class="card-body"><textarea class="json" id="json" spellcheck="false">${esc(JSON.stringify(def(), null, 2))}</textarea></div></div>`;
+      <div class="card-body"><textarea class="json" id="json" spellcheck="false">${esc2(JSON.stringify(def(), null, 2))}</textarea></div></div>`;
       const applyBtn = $("#json-apply");
       if (applyBtn) {
         applyBtn.onclick = () => {
@@ -480,6 +808,7 @@ Otherwise write Zach a note in Markdown with …, ask him, and do what his reply
       else {
         delete def().runtime;
         delete def().signoff;
+        delete def().pdw;
       }
       markDirty(true);
     };
@@ -585,6 +914,7 @@ Otherwise write Zach a note in Markdown with …, ask him, and do what his reply
       modelGroupsButton.onclick = () => window.modelGroups?.open();
     bindAPIKeys();
     bindRuntime();
+    mountPDWAccess($("#pdw-access"), wf.id);
     $$("#pipe .node").forEach((el) => {
       el.onclick = (e) => {
         if (e.target instanceof Element && e.target.closest("[data-del]"))
@@ -928,6 +1258,7 @@ Otherwise write Zach a note in Markdown with …, ask him, and do what his reply
     const out = await res.json();
     wf.version = out.version;
     Object.assign(saved, structuredClone(wf));
+    rereadPDWAccess(wf.id);
     dirty = false;
     err("");
     const crumb = $("#crumb");
