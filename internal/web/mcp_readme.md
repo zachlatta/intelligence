@@ -111,7 +111,8 @@ To list the suggestions still waiting on the human, query `workflow_prefills WHE
 
 The server speaks the MCP Apps extension (`io.modelcontextprotocol/ui`, app protocol `2026-01-26`).
 `initialize` advertises `resources` and the extension; `tools/list` gives `propose_mutation`,
-`workflow_prefill`, `show_proposal` and `show_schedule` `_meta.ui.resourceUri: "ui://intelligence/review"`;
+`workflow_prefill`, `show_proposal` and `show_schedule` `_meta.ui.resourceUri: "ui://intelligence/review"`
+and `query` `_meta.ui.visibility: ["model", "app"]` with no card (the card reads through it);
 `show_proposal` (`id` or unique prefix) shows an existing proposal again, writing nothing, with a
 fresh signed `embedURL` while it is pending; `show_schedule` (`id` or unique prefix) shows a
 workflow schedule, writing nothing, with a fresh signed `embedURL` while it waits for approval

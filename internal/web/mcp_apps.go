@@ -51,6 +51,13 @@ var mcpReviewAppHTML = func() string {
 }()
 
 // mcpUIToolMeta is the _meta a tool with the review app carries in tools/list.
+// mcpAppVisibleToolMeta marks a tool the review card calls (query, for its details and live
+// status) as visible to the app as well as the model, without a card of its own: a host or proxy
+// that only lets an app call tools marked for it still serves the card's reads.
+func mcpAppVisibleToolMeta() map[string]any {
+	return map[string]any{"ui": map[string]any{"visibility": []string{"model", "app"}}}
+}
+
 func mcpUIToolMeta() map[string]any {
 	return map[string]any{"ui": map[string]any{"resourceUri": mcpReviewAppURI, "visibility": []string{"model", "app"}}}
 }

@@ -530,7 +530,10 @@ func TestMCPAppsToolsListAttachesTheReviewApp(t *testing.T) {
 			}
 		}
 	}
-	want := map[string]string{"propose_mutation": mcpReviewAppURI, "workflow_prefill": mcpReviewAppURI, "show_proposal": mcpReviewAppURI, "show_schedule": mcpReviewAppURI}
+	// query has no card of its own (no resourceUri) but is visible to the app as well as the model:
+	// the card reads its details and live status through it, and a host or proxy that only lets an
+	// app call tools marked for it would otherwise refuse those reads.
+	want := map[string]string{"propose_mutation": mcpReviewAppURI, "workflow_prefill": mcpReviewAppURI, "show_proposal": mcpReviewAppURI, "show_schedule": mcpReviewAppURI, "query": ""}
 	if len(withUI) != len(want) {
 		t.Fatalf("tools with a UI = %v, want %v", withUI, want)
 	}

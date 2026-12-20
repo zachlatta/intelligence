@@ -270,13 +270,16 @@ func mcpTools() []mcpTool {
 		}
 		return mcpTool{Name: name, Description: desc, InputSchema: schema, Annotations: map[string]any{"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}}
 	}
+	// No required list: query takes the SQL as either `query` or its alias `sql` (the name sibling
+	// SQL tools use); mcpQuery requires exactly one of them. The review card reads through query, so
+	// the app may call it too (it shows no card itself).
+	query := tool("query", "Run one read-only SQL query as this account. Pass the SQL as query (or its alias sql, never both). Default 1000, maximum 10000 rows; 5-second default timeout. No writes or multiple statements.", map[string]any{"query": str("SQL; discover schema and columns first"), "sql": str("Alias for query; pass one or the other")})
+	query.Meta = mcpAppVisibleToolMeta()
 	return append([]mcpTool{
 		tool("readme", "Start here: Intelligence SQL guide, relation map, example queries for runs, events, agents and transcripts, what needs owner input (pending proposals and waiting runs, with links), and reviewed workflow proposals. All app state reads use query; proposals require browser approval to apply.", map[string]any{}),
 		tool("schema_overview", "Find public tables and views with descriptions. Call describe_table for exact columns before writing SQL. Returns columns, rows, rowCount and truncated.", map[string]any{}),
 		tool("describe_table", "Describe exact columns of one public table or view (unqualified name).", map[string]any{"table": str("Public relation name")}, "table"),
-		// No required list: query takes the SQL as either `query` or its alias `sql` (the name sibling
-		// SQL tools use); mcpQuery requires exactly one of them.
-		tool("query", "Run one read-only SQL query as this account. Pass the SQL as query (or its alias sql, never both). Default 1000, maximum 10000 rows; 5-second default timeout. No writes or multiple statements.", map[string]any{"query": str("SQL; discover schema and columns first"), "sql": str("Alias for query; pass one or the other")}),
+		query,
 	}, append(append(proposalMCPTools(), scheduleMCPTools()...), workflowMCPTools()...)...)
 }
 

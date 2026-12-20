@@ -1676,7 +1676,9 @@ inline in the chat:
 - `initialize` advertises the `resources` capability and the extension (`mimeTypes:
   ["text/html;profile=mcp-app"]`). `tools/list` gives `propose_mutation`, `workflow_prefill`,
   `show_proposal` and `show_schedule` `_meta.ui.resourceUri: "ui://intelligence/review"` (visible
-  to the model and the app).
+  to the model and the app). `query` has `_meta.ui.visibility: ["model", "app"]` and no
+  `resourceUri`: it shows no card, but the card reads its details and live status through it, so a
+  host or proxy that only lets an app call tools marked for it still serves those reads.
 - `resources/list` and `resources/read` (same bearer token and Origin check as the tools) serve
   that one resource: a self-contained HTML document of a few tens of KB, with `mimeType:
   "text/html;profile=mcp-app"` and `_meta.ui` asking for no `connectDomains`, `resourceDomains` or
