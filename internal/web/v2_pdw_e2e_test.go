@@ -403,8 +403,18 @@ func TestV2DefaultPDWEndToEnd(t *testing.T) {
 	if code != http.StatusOK || !strings.Contains(body, "End of start-here.") {
 		t.Fatalf("the granted run's start-here read: %d %s", code, body)
 	}
-	if code, body, _ := g.pdwCall(runs["granted"], "intelligence__query", `{"query":"SELECT 1"}`); code != http.StatusOK {
-		t.Fatalf("the granted run's intelligence__query: %d %s", code, body)
+	// Intelligence's reads in its guide's order: readme, schema_overview and describe_table, then
+	// query. Its other tools (here a proposal and a model pick) are refused before they reach PDW.
+	for _, c := range [][2]string{{"intelligence__readme", `{}`}, {"intelligence__schema_overview", `{}`},
+		{"intelligence__describe_table", `{"table":"workflow_runs"}`}, {"intelligence__query", `{"query":"SELECT 1"}`}} {
+		if code, body, _ := g.pdwCall(runs["granted"], c[0], c[1]); code != http.StatusOK {
+			t.Fatalf("the granted run's %s: %d %s", c[0], code, body)
+		}
+	}
+	for _, tool := range []string{"intelligence__propose_mutation", "intelligence__suggest_model", "intelligence__readme_x", "connection_call"} {
+		if code, body, typ := g.pdwCall(runs["granted"], tool, `{}`); code != http.StatusForbidden || typ != "intelligence_forbidden" {
+			t.Fatalf("the granted run's %s with read access: %d %s %s", tool, code, typ, body)
+		}
 	}
 	if code, body, typ := g.pdwCall(runs["granted"], "propose_mutation", `{}`); code != http.StatusForbidden || typ != "intelligence_forbidden" || !strings.Contains(body, "read") {
 		t.Fatalf("a write with default read access: %d %s %s", code, typ, body)
@@ -520,9 +530,17 @@ func TestV2DefaultPDWEndToEnd(t *testing.T) {
 			t.Fatalf("PDW answered %s for another run", c)
 		}
 	}
-	for _, want := range []string{"granted list", "granted skills__skill_read", "granted intelligence__query", "pending skills__skill_read"} {
+	for _, want := range []string{"granted list", "granted skills__skill_read",
+		"granted intelligence__readme", "granted intelligence__schema_overview", "granted intelligence__describe_table", "granted intelligence__query", "pending skills__skill_read"} {
 		if !seen[want] {
 			t.Fatalf("PDW never answered the %s call: %v", want, ch.pdw.answered())
+		}
+	}
+	for tool := range seen {
+		for _, refused := range []string{"propose_mutation", "suggest_model", "readme_x", "connection_call"} {
+			if strings.HasSuffix(tool, " "+refused) || strings.HasSuffix(tool, "__"+refused) {
+				t.Fatalf("PDW answered the refused %s", tool)
+			}
 		}
 	}
 	// The owner's grants are as they set them: the runs granted nothing.

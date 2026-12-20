@@ -276,16 +276,19 @@ func TestPDWReadAccessRefusesWrites(t *testing.T) {
 }
 
 // TestPDWReadAccessTakesTheStartupReads: a run with read access follows the agents' startup, which
-// reads skills through PDW's skills connection, and reads Intelligence's own state, all as the pdw
-// CLI sends them (POST /api/tools/<connection>__<tool>, here over the broker's socket as the
-// gateway asks). Only those named read tools pass: every other connection tool, their writes and
-// connection_call stay refused.
+// reads skills through PDW's skills connection, and reads Intelligence's own state the way its guide
+// says to (readme, then schema_overview and describe_table, then query), all as the pdw CLI sends
+// them (POST /api/tools/<connection>__<tool>, here over the broker's socket as the gateway asks).
+// Only those named read tools pass: every other connection tool (Intelligence's proposals, model
+// picks, inputs, sign-off and token cards among them), their writes and connection_call stay
+// refused, and a name that only starts like a read is no read.
 func TestPDWReadAccessTakesTheStartupReads(t *testing.T) {
 	t.Parallel()
 	f := setupPDW(t, "read")
 	_, _, gw := f.gateway(t, 0, "pdw")
 	c := serveBroker(t, f.b)
-	for _, tool := range []string{"skills__skill_read", "skills__skill_file", "skills__skill_search", "skills__skill_list", "intelligence__query"} {
+	for _, tool := range []string{"skills__skill_read", "skills__skill_file", "skills__skill_search", "skills__skill_list",
+		"intelligence__readme", "intelligence__schema_overview", "intelligence__describe_table", "intelligence__query"} {
 		tok, err := c.PDW(ctx, PDWRequest{GatewayToken: gw, Host: "host-a", Method: http.MethodPost, Path: "/api/tools/" + tool})
 		if err != nil || tok.Access != "read" {
 			t.Fatalf("%s with read access: %q %v", tool, tok.Access, err)
@@ -294,7 +297,12 @@ func TestPDWReadAccessTakesTheStartupReads(t *testing.T) {
 	var denied *DeniedError
 	for _, tool := range []string{"skills__skill_edit", "skills__skill_create", "skills__skill_delete", "skills__skill_file_write",
 		"intelligence__propose_mutation", "intelligence__withdraw_mutation", "intelligence__comment_proposal",
-		"example__query", "example__skill_read", "connection_call", "skills__skill_read_x"} {
+		"intelligence__propose_mutation_help", "intelligence__suggest_model", "intelligence__workflow_input",
+		"intelligence__workflow_prefill", "intelligence__show_proposal", "intelligence__show_schedule",
+		"intelligence__show_agent_token", "intelligence__show_signoff", "intelligence__connection_call",
+		"intelligence__readme_x", "intelligence__describe_table2", "intelligence__schema_overview_all", "intelligence__unknown",
+		"example__query", "example__readme", "example__describe_table", "example__schema_overview", "example__skill_read",
+		"connection_call", "skills__skill_read_x"} {
 		if _, err := c.PDW(ctx, PDWRequest{GatewayToken: gw, Host: "host-a", Method: http.MethodPost, Path: "/api/tools/" + tool}); !errors.As(err, &denied) {
 			t.Fatalf("%s with read access: %v, want refused", tool, err)
 		}

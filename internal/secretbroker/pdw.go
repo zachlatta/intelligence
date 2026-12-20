@@ -360,13 +360,16 @@ func (t PDWToken) Authorization() string {
 // it is listed here. PDW also proxies its connections' tools as <connection>__<tool>; read access
 // reaches only the few named below, each a read, never connection_call or any other connection
 // tool: the skills library's reads (an agent's startup reads its skills this way) and
-// Intelligence's read-only SQL (its query tool runs as Intelligence's read-only role).
+// Intelligence's reads, in its guide's order: readme (the SQL guide), schema_overview and
+// describe_table (fixed catalog queries), then query, all run as Intelligence's read-only role
+// (internal/web/mcp.go). Its other tools (proposals, model picks, workflow inputs, the show_
+// cards) are refused. Each name is exact: no prefix reaches anything.
 var pdwReadTools = []string{
 	"connections", "context", "describe_table", "feed_events", "feed_get", "feed_history", "feed_list",
 	"feed_stats", "get_object", "propose_mutation_help", "query", "readme", "run", "schema_overview",
 	"search", "sql",
 	"skills__skill_read", "skills__skill_file", "skills__skill_search", "skills__skill_list",
-	"intelligence__query",
+	"intelligence__readme", "intelligence__schema_overview", "intelligence__describe_table", "intelligence__query",
 }
 
 var pdwToolRE = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
