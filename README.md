@@ -2401,12 +2401,29 @@ a V2 container toggle in the Trigger panel. A V2 workflow's runs start only when
 `WORKFLOW_CONTAINER_RUNTIME=on` (else 400); `internal/workflow/container_runs.go` drives them.
 
 - **Definition.** A fixed project is the repository's URL (`https://github.com/<owner>/<repo>`,
-  which the container clones), not a host directory; a mapped project is refused (its routes are
-  host directories). The host is optional: empty or `auto` is any container host of the pool, a
-  host of the account pins it. A run cannot wait on dependencies yet.
+  which the container clones), not a host directory. A mapped project's routes name repositories
+  the same way, each by its one identity (Repository, below): two spellings of one repository are
+  one, so keys on both route to it and a key on both is no conflict, while keys on two
+  repositories are refused as in V1. A V2 map routes by its keys alone: a Git outline
+  (`treeSource`) is a host's directory, so it is refused. The host is optional: empty or `auto` is
+  any container host of the pool, a host of the account pins it.
 - **Start.** The run is `queued` in the pool (`scheduler.Enqueue`, with the host as its affinity),
-  with the repository when the project is fixed or the caller named one. A pool no
-  host of which could ever take it answers 409.
+  with the repository when the project is fixed or mapped (its route, resolved now; a map takes no
+  `repo`) or the caller named one. A pool no host of which could ever take it answers 409, and a
+  provider the deployment disables (the orchestrator's, or a per-run choice's) answers 400, as V1
+  refuses to start it.
+- **Per-run model.** A schedule's `provider`, `model` and `thinking` (and a retry of a run that
+  had them) are kept on the run (`workflow_runs.orchestrator_provider`, `orchestrator_model`,
+  `orchestrator_thinking`) as in V1: its container may call that provider, and its orchestrator
+  starts with that model and thinking, whenever it is placed.
+- **Dependencies.** A V2 run or run proposal takes `dependsOn` and `dependencyCondition` as V1's
+  do (a schedule's `overlap: queue` too). Its run is `waiting_dependency` with no host: its pool
+  request is held in `run_placements` (`scheduler.Hold`), which no pass places, and a host's
+  credential mint, which needs the run placed on that host, is refused. When every dependency is
+  satisfied (or Zach starts a `dependency_blocked` one anyway), `ReconcileDependencies` puts it in
+  its pool with that request (`scheduler.EnqueueHeld`), once, and its orchestrator is told what the
+  upstream runs did. Its repository was chosen when it was made. A V2 run's host is its placement,
+  so it cannot be moved to a host by hand (`POST /api/workflow-runs/{id}/host` answers 409).
 - **Repository.** A V2 run's repository has one identity from proposal to broker
   (`internal/workflow/v2repo.go`). A fixed project, a caller's or run proposal's `repo` and the
   finder's choice may name it as an https URL (with or without `.git`), a GitHub ssh remote,
@@ -2417,7 +2434,7 @@ a V2 container toggle in the Trigger panel. A V2 workflow's runs start only when
   container's git credential request with: the run's own repository gets a read token, any other is
   refused unless granted. A run proposal of a V2 workflow is checked the same way when proposed: its
   `repo` is resolved and stored as the URL (no host directory check), a workflow with no host may be
-  proposed, and `dependsOn` is refused. A V1 run keeps its host directory and no `repo_url`.
+  proposed, and its `dependsOn` is kept as any run proposal's. A V1 run keeps its host directory and no `repo_url`.
 - **PDW.** A V2 workflow's runs get read-only PDW by default, as a V1 run's agents have the host's
   own PDW login without asking (`Definition.EffectivePDW`): a definition that names no `"pdw"`, an
   older one included, asks for `read`; `"pdw": "write"` asks for write, and `"pdw": "none"` opts
@@ -4241,7 +4258,8 @@ what's new and Dismiss.
 - `make whatsnew-shot PAGE=/path OUT=internal/whatsnew/media/<id>.png` captures a screenshot
   demo that way (`TestWhatsNewShot` in `internal/web`): the server on its own test database,
   signed in, with `host-1` reporting, plus the rows in `SEED=<file.sql>`; the page loads in headless
-  Chromium (Playwright through uv) and saves as a PNG, cropped to `SELECTOR` if given, failing over
+  Chromium (Playwright through uv), clicks `CLICK` (a CSS selector) first if given, for a panel
+  the page opens on a click, and saves as a PNG, cropped to `SELECTOR` if given, failing over
   1.5 MiB.
 - `make preflight` fails when the branch changes a page template, style sheet, browser script or
   image under `internal/web` without a new entry or a `What's-New: none (<why>)` commit trailer,

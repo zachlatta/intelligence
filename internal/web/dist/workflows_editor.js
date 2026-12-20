@@ -496,8 +496,12 @@
     const routes = Array.isArray(p.routes) ? p.routes : [];
     const ts = p.treeSource || { directory: "", path: "" };
     const host = def().host ?? "";
-    const hostRepos = allRepos.filter((r) => r.hosts.includes(host));
-    const dl = `<datalist id="host-repos-list">${hostRepos.map((r) => `<option value="${esc2(r.directory)}">${esc2(repoLabel(r))}</option>`).join("")}</datalist>`;
+    const v2 = isV2(def());
+    const hostRepos = v2 ? [] : allRepos.filter((r) => r.hosts.includes(host));
+    const dl = v2 ? "" : `<datalist id="host-repos-list">${hostRepos.map((r) => `<option value="${esc2(r.directory)}">${esc2(repoLabel(r))}</option>`).join("")}</datalist>`;
+    const dirField = v2 ? (rt, i) => `<label>The repository's URL</label>
+      <input class="mono" data-route-i="${i}" data-route-f="directory" value="${esc2(rt.directory || "")}" placeholder="https://github.com/owner/repo">` : (rt, i) => `<label>Repository directory on host</label>
+      <input class="mono" data-route-i="${i}" data-route-f="directory" value="${esc2(rt.directory || "")}" placeholder="/path/to/repo" list="host-repos-list">`;
     const rows = routes.map((rt, i) => `<div style="border:1px solid var(--line);border-radius:var(--radius);padding:.6rem .7rem;margin-top:.55rem;background:var(--bg-subtle)" data-route-card="${i}">
       <div style="display:flex;align-items:center;gap:.4rem;margin-bottom:.35rem">
         <b style="font-size:12.5px">Route ${i + 1}</b>
@@ -506,12 +510,11 @@
       </div>
       <label style="margin-top:.2rem">Repository label (optional)</label>
       <input data-route-i="${i}" data-route-f="slug" value="${esc2(rt.slug || "")}" placeholder="org/repo">
-      <label>Repository directory on host</label>
-      <input class="mono" data-route-i="${i}" data-route-f="directory" value="${esc2(rt.directory || "")}" placeholder="/path/to/repo" list="host-repos-list">
+      ${dirField(rt, i)}
       <label>Keys (comma or newline separated)</label>
       <textarea class="mono" data-route-i="${i}" data-route-f="keys" style="min-height:4rem;font-size:12px" placeholder="key-uuid-1, key-uuid-2">${esc2((rt.keys || []).join(", "))}</textarea>
     </div>`).join("");
-    const treeBox = `<div style="border:1px solid var(--line);border-radius:var(--radius);padding:.6rem .7rem;margin-top:.7rem;background:var(--bg-subtle)" id="tree-source-box">
+    const treeBox = v2 ? `<p class="hint">A V2 run clones the repository its keys route to in its own container. Two spellings of one repository are one repository. Keys route directly: a Git-verified tree needs a host's checkout, which V2 runs do not use.</p>` : `<div style="border:1px solid var(--line);border-radius:var(--radius);padding:.6rem .7rem;margin-top:.7rem;background:var(--bg-subtle)" id="tree-source-box">
       <b style="font-size:12.5px">Git tree verification (optional)</b>
       <label style="margin-top:.35rem">Outline repository directory on host</label>
       <input class="mono" data-ts="directory" value="${esc2(ts.directory || "")}" placeholder="/path/to/demo-contracts" list="host-repos-list">

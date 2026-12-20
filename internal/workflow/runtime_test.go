@@ -40,8 +40,9 @@ func TestDefinitionRuntime(t *testing.T) {
 }
 
 // A V2 workflow's runs clone their repository in their own container, so a fixed project names
-// the repository's URL (not a host directory), a mapped project (host directories) is refused,
-// and the host is optional: empty or auto is any host of the pool, a name pins it.
+// the repository's URL (not a host directory), a mapped project's routes name repositories by
+// URL too (and have no Git outline on a host), and the host is optional: empty or auto is any
+// host of the pool, a name pins it.
 func TestDefinitionV2Project(t *testing.T) {
 	t.Parallel()
 	v2 := func(f func(*Definition)) Definition {
@@ -64,9 +65,28 @@ func TestDefinitionV2Project(t *testing.T) {
 		}), ""},
 		{"fixed directory", v2(func(d *Definition) { d.Project = Project{Mode: ProjectFixed, Directory: "/srv/app"} }),
 			"a V2 workflow's fixed project is its repository's https URL"},
-		{"map", v2(func(d *Definition) {
+		{"map of directories", v2(func(d *Definition) {
 			d.Project = Project{Mode: ProjectMap, Routes: []ProjectRoute{{Keys: []string{"k"}, Directory: "/srv/app"}}}
-		}), "a V2 workflow cannot map its project"},
+		}), "a V2 route names its repository's https URL"},
+		{"map of urls", v2(func(d *Definition) {
+			d.Project = Project{Mode: ProjectMap, Routes: []ProjectRoute{{Keys: []string{"k"}, Directory: "https://github.com/acme/app"}}}
+		}), ""},
+		{"one key, two spellings of one repository", v2(func(d *Definition) {
+			d.Project = Project{Mode: ProjectMap, Routes: []ProjectRoute{
+				{Keys: []string{"k"}, Directory: "https://github.com/acme/app"},
+				{Keys: []string{"k"}, Directory: "git" + "@github.com:Acme/App.git"},
+			}}
+		}), ""},
+		{"one key, two repositories", v2(func(d *Definition) {
+			d.Project = Project{Mode: ProjectMap, Routes: []ProjectRoute{
+				{Keys: []string{"k"}, Directory: "https://github.com/acme/app"},
+				{Keys: []string{"k"}, Directory: "https://github.com/acme/web"},
+			}}
+		}), "is mapped to both"},
+		{"map with a git outline", v2(func(d *Definition) {
+			d.Project = Project{Mode: ProjectMap, Routes: []ProjectRoute{{Keys: []string{"k"}, Directory: "https://github.com/acme/app"}},
+				TreeSource: &ProjectTreeSource{Directory: "/srv/outline", Path: "outline.md"}}
+		}), "treeSource"},
 		{"bad host", v2(func(d *Definition) { d.Host = "no such host!" }), "is not a host's name"},
 	} {
 		err := tc.d.Validate()
@@ -151,5 +171,31 @@ func TestContainerWaitFor(t *testing.T) {
 		if got := containerWaitFor(tc.status, tc.state, tc.noLogin); got != tc.want {
 			t.Errorf("containerWaitFor(%s, %s, noLogin %v) = %s, want %s", tc.status, tc.state, tc.noLogin, got, tc.want)
 		}
+	}
+}
+
+// A V2 map keeps its routes' URLs as written (a V1 map cleans its directories), and routes a
+// run's keys by repository identity: two spellings of one repository are one, the first matched
+// route's URL is what the container clones.
+func TestV2RouteIdentity(t *testing.T) {
+	t.Parallel()
+	d := Definition{Runtime: RuntimeV2, Project: Project{Mode: ProjectMap, Routes: []ProjectRoute{
+		{Keys: []string{"web"}, Directory: " https://github.com/Acme/Web.git "},
+		{Keys: []string{"web-alt"}, Directory: "git" + "@github.com:acme/web"},
+		{Keys: []string{"app"}, Directory: "https://github.com/acme/app"},
+	}}}.normalized()
+	if got := d.Project.Routes[0].Directory; got != "https://github.com/Acme/Web.git" {
+		t.Fatalf("normalized V2 route %q", got)
+	}
+	rt, err := resolveV2Route(d, "---\nkeys: [web, web-alt]\n---\nFix it.")
+	if err != nil || rt.Directory != "https://github.com/Acme/Web" || canonicalRepo(rt.Directory) != "github.com/acme/web" {
+		t.Fatalf("route %+v %v", rt, err)
+	}
+	if _, err := resolveV2Route(d, "---\nkeys: [web, app]\n---\nBoth."); err == nil || !strings.Contains(err.Error(), "multiple repositories") {
+		t.Fatalf("two repositories: %v", err)
+	}
+	v1 := Definition{Project: Project{Mode: ProjectMap, Routes: []ProjectRoute{{Keys: []string{"a"}, Directory: "/srv/app/"}}}}.normalized()
+	if got := v1.Project.Routes[0].Directory; got != "/srv/app" {
+		t.Fatalf("normalized V1 route %q", got)
 	}
 }

@@ -251,6 +251,8 @@ func TestQueueResumesOnlyParkedPaseoRuns(t *testing.T) {
 	}
 }
 
+// While the server has the V2 runtime off, a V2 run whose dependencies are done keeps waiting:
+// nothing would launch its container (workflow_v2_parity_test.go releases them with it on).
 func TestDependencyReleaseIgnoresContainerRuns(t *testing.T) {
 	t.Parallel()
 	f := newStallFixture(t)

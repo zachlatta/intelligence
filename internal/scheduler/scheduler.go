@@ -53,6 +53,8 @@ var (
 	ErrNotContainer = errors.New("not a container run: the V1 queue places it")
 	// ErrBadRequest refuses a request with a negative number.
 	ErrBadRequest = errors.New("bad placement request")
+	// ErrNotHeld is EnqueueHeld's answer for a run with no request kept for it (Hold).
+	ErrNotHeld = errors.New("no placement request is held for this run")
 )
 
 // Request is what a container run needs of a host. Zero numbers take the defaults.
@@ -201,6 +203,44 @@ func Enqueue(ctx context.Context, tx pgx.Tx, runID string, req Request, at time.
 	if err != nil {
 		return err
 	}
+	if err := Hold(ctx, tx, runID, req, at); err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `UPDATE workflow_runs SET status = 'queued', host = '', pool = $2, queue_reason = '', updated_at = $3 WHERE id = $1`,
+		runID, req.Pool, at)
+	return err
+}
+
+// EnqueueHeld enqueues runID with the request Hold kept for it, checked again as Enqueue checks
+// it. A run with no held request is ErrNotHeld.
+func EnqueueHeld(ctx context.Context, tx pgx.Tx, runID string, at time.Time) error {
+	var req Request
+	var labels []byte
+	err := tx.QueryRow(ctx, `SELECT pool, affinity, req_cpus, req_mem, req_disk, gpus, gpu_min_vram, gpu_model, labels, arch, oci_runtime
+		FROM run_placements WHERE run_id = $1 AND host IS NULL`, runID).Scan(&req.Pool, &req.Host, &req.CPUs, &req.Mem, &req.Disk, &req.GPUs,
+		&req.GPUMinVRAM, &req.GPUModel, &labels, &req.Arch, &req.OCIRuntime)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotHeld
+	}
+	if err != nil {
+		return err
+	}
+	if len(labels) > 0 {
+		if err := json.Unmarshal(labels, &req.Labels); err != nil {
+			return err
+		}
+	}
+	return Enqueue(ctx, tx, runID, req, at)
+}
+
+// Hold keeps req for container run runID without putting it in its pool's queue: a run that waits
+// on others first (a workflow run dependency), which no pass places and no host holds until
+// EnqueueHeld. It refuses what Enqueue refuses, and leaves the run's status as it is.
+func Hold(ctx context.Context, tx pgx.Tx, runID string, req Request, at time.Time) error {
+	req, err := req.withDefaults()
+	if err != nil {
+		return err
+	}
 	var account int64
 	var runtime string
 	err = tx.QueryRow(ctx, `SELECT account_id, runtime FROM workflow_runs WHERE id = $1 FOR UPDATE`, runID).Scan(&account, &runtime)
@@ -227,9 +267,7 @@ func Enqueue(ctx context.Context, tx pgx.Tx, runID string, req Request, at time.
 		req.Arch, req.OCIRuntime, at); err != nil {
 		return err
 	}
-	_, err = tx.Exec(ctx, `UPDATE workflow_runs SET status = 'queued', host = '', pool = $2, queue_reason = '', updated_at = $3 WHERE id = $1`,
-		runID, req.Pool, at)
-	return err
+	return nil
 }
 
 // checkEligible refuses req (ErrNoEligibleHost) when no host of its pool could take it however idle.

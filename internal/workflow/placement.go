@@ -113,6 +113,9 @@ func reportingHosts(ctx context.Context, tx pgx.Tx, account int64, repos []strin
 // repository (placeReleasedAuto may move it to one), all in name order.
 func (e *Engine) lockReleaseQueues(ctx context.Context, tx pgx.Tx, id, host string) error {
 	r, err := scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.id = $1", id))
+	if err == nil && r.Runtime == RuntimeContainer {
+		return nil // a V2 run waits in its pool, not in a host's queue: the pool scheduler locks its own
+	}
 	if errors.Is(err, ErrNotFound) || err == nil && !r.HostAuto {
 		return lockQueue(ctx, tx, host)
 	}
@@ -419,6 +422,9 @@ func (e *Engine) MoveRunHost(ctx context.Context, account int64, runID, to strin
 		r, err := scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.id = $1 AND r.account_id = $2", runID, account))
 		if err != nil {
 			return err
+		}
+		if r.Runtime == RuntimeContainer {
+			return conflict("a V2 run waits in its pool and runs on the container host the pool scheduler places it on: it cannot be moved to a host by hand")
 		}
 		if r.Status != Queued && r.Status != WaitingDependency || r.WorkspaceID != "" {
 			// Said first, before the target's checks; re-checked below under the locks.

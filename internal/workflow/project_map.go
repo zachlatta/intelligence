@@ -34,21 +34,45 @@ type ContractTreeNode struct {
 	Children []ContractTreeNode `json:"children,omitempty"`
 }
 
-func validateProjectRoutes(routes []ProjectRoute) error {
+// routeRepo is a route's repository as a run uses it, and its identity, which two routes share
+// when they name one repository: for V1, the host directory, cleaned, both times; for V2 (v2), the
+// URL the container clones and the repository's canonical name (v2repo.go), so two spellings of
+// one GitHub repository are one repository.
+func routeRepo(n int, raw string, v2 bool) (repo, identity string, err error) {
+	rawDir := strings.TrimSpace(raw)
+	if v2 {
+		clone, ok := v2RepoURL(rawDir)
+		if !ok {
+			return "", "", fmt.Errorf("project route %d: a V2 route names its repository's https URL (https://github.com/<owner>/<repo>), not %q", n, raw)
+		}
+		if c := canonicalRepo(clone); c != "" {
+			return clone, c, nil
+		}
+		return clone, clone, nil
+	}
+	if rawDir == "" || !path.IsAbs(rawDir) {
+		return "", "", fmt.Errorf("project route %d needs an absolute repository directory on the host", n)
+	}
+	if slices.Contains(strings.Split(rawDir, "/"), "..") {
+		return "", "", fmt.Errorf("project route %d: directory %q must not contain .. segments", n, raw)
+	}
+	clean := path.Clean(rawDir)
+	return clean, clean, nil
+}
+
+// validateRoutes checks a mapped project's routes: each names a repository (routeRepo) and at
+// least one key, and no key leads to two repositories.
+func validateRoutes(routes []ProjectRoute, v2 bool) error {
 	if len(routes) == 0 {
 		return fmt.Errorf("a mapped project needs at least one route")
 	}
 	keyToDir := map[string]string{}
 	for i, rt := range routes {
 		n := i + 1
-		rawDir := strings.TrimSpace(rt.Directory)
-		if rawDir == "" || !path.IsAbs(rawDir) {
-			return fmt.Errorf("project route %d needs an absolute repository directory on the host", n)
+		_, cleanDir, err := routeRepo(n, rt.Directory, v2)
+		if err != nil {
+			return err
 		}
-		if slices.Contains(strings.Split(rawDir, "/"), "..") {
-			return fmt.Errorf("project route %d: directory %q must not contain .. segments", n, rt.Directory)
-		}
-		cleanDir := path.Clean(rawDir)
 		if len(rt.Keys) == 0 {
 			return fmt.Errorf("project route %d (%s) needs at least one key", n, cleanDir)
 		}
@@ -101,7 +125,20 @@ type parsedRoutingHeader struct {
 // When treeSource is nil, Intelligence routes strictly by direct exact match of each key in
 // contract_ids or keys against routes and refuses any caller-supplied tree or ancestor chain.
 func ResolveProjectRoute(routes []ProjectRoute, treeSource *ProjectTreeSource, input, verifiedOutline, verifiedCommit string) (ProjectRoute, error) {
-	if err := validateProjectRoutes(routes); err != nil {
+	return resolveRoute(routes, treeSource, input, verifiedOutline, verifiedCommit, false)
+}
+
+// resolveV2Route is a V2 mapped workflow's route for input: its Directory is the URL the run's
+// container clones. A V2 map has no Git outline (treeSource): its keys route directly.
+func resolveV2Route(d Definition, input string) (ProjectRoute, error) {
+	if d.Project.TreeSource != nil {
+		return ProjectRoute{}, bad("a V2 workflow cannot route by a Git outline on a host (treeSource)")
+	}
+	return resolveRoute(d.Project.Routes, nil, input, "", "", true)
+}
+
+func resolveRoute(routes []ProjectRoute, treeSource *ProjectTreeSource, input, verifiedOutline, verifiedCommit string, v2 bool) (ProjectRoute, error) {
+	if err := validateRoutes(routes, v2); err != nil {
 		return ProjectRoute{}, bad("%s", err)
 	}
 	if treeSource != nil {
@@ -115,10 +152,15 @@ func ResolveProjectRoute(routes []ProjectRoute, treeSource *ProjectTreeSource, i
 	}
 
 	index := make(map[string]ProjectRoute)
-	for _, rt := range routes {
-		cleanDir := path.Clean(strings.TrimSpace(rt.Directory))
+	identity := map[string]string{} // a route's Directory → its repository's identity
+	for i, rt := range routes {
+		dir, id, err := routeRepo(i+1, rt.Directory, v2)
+		if err != nil {
+			return ProjectRoute{}, bad("%s", err)
+		}
+		identity[dir] = id
 		norm := ProjectRoute{
-			Directory: cleanDir,
+			Directory: dir,
 			Slug:      strings.TrimSpace(rt.Slug),
 		}
 		for _, rawKey := range rt.Keys {
@@ -203,7 +245,7 @@ func ResolveProjectRoute(routes []ProjectRoute, treeSource *ProjectTreeSource, i
 		}
 		if chosen == nil {
 			chosen = matched
-		} else if chosen.Directory != matched.Directory {
+		} else if identity[chosen.Directory] != identity[matched.Directory] {
 			return ProjectRoute{}, bad("input keys span multiple repositories (%s and %s); split into one run per repository",
 				formatRouteLabel(*chosen), formatRouteLabel(*matched))
 		}

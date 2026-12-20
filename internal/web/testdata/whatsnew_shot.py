@@ -2,7 +2,7 @@
 
 Arguments: base URL, cookie name, cookie value, page path, output PNG, viewport width, viewport
 height, and a CSS selector ("" for the whole viewport). Loads the page signed in, waits for it to
-settle, and saves the PNG at one device pixel per CSS pixel, so a demo stays small. Exit 77 when
+settle, clicks WHATSNEW_SHOT_CLICK (a CSS selector) when it is set, and saves the PNG at one device pixel per CSS pixel, so a demo stays small. Exit 77 when
 Playwright or Chromium is missing; 1 when the page throws or the selector matches nothing.
 """
 import glob
@@ -58,6 +58,15 @@ with sync_playwright() as p:
         sys.exit(1)
     # pages stream changes, so the network never goes idle: give the scripts a moment instead
     page.wait_for_timeout(800)
+    # WHATSNEW_SHOT_CLICK: a CSS selector to click first, for a panel the page opens on a click.
+    click = os.environ.get("WHATSNEW_SHOT_CLICK", "")
+    if click:
+        try:
+            page.locator(click).first.click(timeout=15000)
+        except Exception:
+            print(f"FAIL: nothing clickable matches {click!r} on {page_path}")
+            sys.exit(1)
+        page.wait_for_timeout(400)
     if selector:
         el = page.locator(selector).first
         try:

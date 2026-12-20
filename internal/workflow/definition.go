@@ -245,7 +245,7 @@ func (d Definition) normalized() Definition {
 		routes := make([]ProjectRoute, len(d.Project.Routes))
 		for i, rt := range d.Project.Routes {
 			dir := strings.TrimSpace(rt.Directory)
-			if dir != "" {
+			if dir != "" && !d.IsV2() { // V2: a URL, kept as written
 				dir = path.Clean(dir)
 			}
 			keys := make([]string, 0, len(rt.Keys))
@@ -302,8 +302,8 @@ func (d Definition) Validate() error {
 		return fmt.Errorf("pdw %q: want %s, %s or %s (or leave it empty for the default, %s)", d.PDW, PDWRead, PDWWrite, PDWNone, PDWRead)
 	case (d.PDW == PDWRead || d.PDW == PDWWrite) && !d.IsV2():
 		return errors.New("only a V2 workflow declares pdw access: a V1 run's agents use the host's own PDW login")
-	case d.IsV2() && d.Project.Mode == ProjectMap:
-		return errors.New("a V2 workflow cannot map its project yet: mapped routes are host directories")
+	case d.IsV2() && d.Project.Mode == ProjectMap && d.Project.TreeSource != nil:
+		return errors.New("a V2 workflow's map routes by its keys alone: a Git outline (treeSource) is a host's directory, which its runs' containers do not have")
 	case d.Trigger != TriggerTask && d.Trigger != TriggerManual && d.Trigger != TriggerEmail && d.Trigger != TriggerVoiceMemo:
 		return fmt.Errorf("trigger %q: want %s, %s, %s or %s", d.Trigger, TriggerTask, TriggerManual, TriggerEmail, TriggerVoiceMemo)
 	case d.Trigger == TriggerVoiceMemo && d.VoiceMemo == nil:
@@ -356,7 +356,7 @@ func (d Definition) Validate() error {
 		}
 	}
 	if d.Project.Mode == ProjectMap {
-		if err := validateProjectRoutes(d.Project.Routes); err != nil {
+		if err := validateRoutes(d.Project.Routes, d.IsV2()); err != nil {
 			return err
 		}
 		if d.Project.TreeSource != nil {

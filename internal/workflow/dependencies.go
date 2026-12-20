@@ -531,6 +531,9 @@ func requestedRepoForRunTx(ctx context.Context, tx pgx.Tx, r run) (repo string, 
 // Caller must hold lockQueue(ctx, tx, r.Host) and FOR UPDATE on r. For map-mode workflows with
 // treeSource, caller must call prepareVerifiedTree outside the transaction and pass its ctx and err.
 func (e *Engine) releaseDependentRunTx(ctx context.Context, tx pgx.Tx, r run, overridden bool, verifyErr error) error {
+	if r.Runtime == RuntimeContainer {
+		return e.releaseContainerRunTx(ctx, tx, r, overridden)
+	}
 	d := r.Def.normalized()
 	failStart := func(reason string) error {
 		now := e.Now()
@@ -731,13 +734,13 @@ func (e *Engine) ReconcileDependencies(ctx context.Context) error {
 		rows, err := e.p.Query(ctx, `SELECT r.id::text, r.host, r.account_id, r.workflow_id::text, r.input,
 				EXISTS (SELECT 1 FROM workflow_run_dependency_status ds WHERE ds.run_id = r.id AND ds.state = 'blocked')
 			FROM workflow_runs r
-			WHERE r.status = $1 AND r.runtime = 'paseo'
+			WHERE r.status = $1 AND (r.runtime = 'paseo' OR $3) -- a V2 run waits while the V2 runtime is off
 			  AND (
 				EXISTS (SELECT 1 FROM workflow_run_dependency_status ds WHERE ds.run_id = r.id AND ds.state = 'blocked')
 				OR (NOT EXISTS (SELECT 1 FROM workflow_run_dependency_status ds WHERE ds.run_id = r.id AND ds.state NOT IN ('satisfied', 'overridden'))
 					AND (r.start_check_retry_at IS NULL OR r.start_check_retry_at <= $2))
 			  )
-			ORDER BY r.created_at, r.id`, WaitingDependency, e.Now())
+			ORDER BY r.created_at, r.id`, WaitingDependency, e.Now(), e.ContainerRuntime)
 		if err != nil {
 			return errors.Join(append(errs, err)...)
 		}

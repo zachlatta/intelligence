@@ -73,16 +73,15 @@ func ownsDefinitionHost(ctx context.Context, tx pgx.Tx, account int64, d Definit
 	return ownsHost(ctx, tx, account, d.Host)
 }
 
-// startContainerRunTx makes a V2 run of workflowID (definition d at version) and puts it in its
-// pool for the scheduler to place. chosen is the host the caller picked ("" for the workflow's,
-// auto for any).
+// startContainerRunTx makes a V2 run of workflowID (definition d at version, with any per-run
+// orchestrator override already applied) and puts it in its pool for the scheduler to place.
+// chosen is the host the caller picked ("" for the workflow's, auto for any). A run with deps
+// waits on them first: it is made waiting_dependency, with no host (so no host can mint its run
+// credential) and its pool request held (scheduler.Hold) until releaseContainerRunTx.
 func (e *Engine) startContainerRunTx(ctx context.Context, tx pgx.Tx, account int64, workflowID string, version int, d Definition,
 	input, chosen, explicitRepo string, requestedAt time.Time, deps []resolvedDep, launch *launchSecretsContext) (string, error) {
 	if !e.ContainerRuntime {
 		return "", bad("%s", errContainerRuntimeOff)
-	}
-	if len(deps) > 0 {
-		return "", bad("a V2 run cannot wait on other runs yet: start it without dependencies")
 	}
 	affinity := d.Host
 	if chosen != "" {
@@ -114,6 +113,20 @@ func (e *Engine) startContainerRunTx(ctx context.Context, tx pgx.Tx, account int
 			}
 			repo, selected = clone, true
 		}
+	case ProjectMap:
+		if explicitRepo != "" {
+			return "", bad("mapped project workflows do not accept an explicit repo")
+		}
+		route, err := resolveV2Route(d, input)
+		if err != nil {
+			return "", err
+		}
+		repo, selected = route.Directory, true
+	}
+	// A provider the deployment disables is refused now, as V1 refuses to start it: the run's
+	// container could not call it.
+	if err := checkWorkflowProviders(ctx, tx, d, !selected); err != nil {
+		return "", bad("%v", err)
 	}
 	title := explicitTitleFrom(ctx)
 	if title == "" {
@@ -127,16 +140,28 @@ func (e *Engine) startContainerRunTx(ctx context.Context, tx pgx.Tx, account int
 		}
 		summary = cleaned
 	}
+	ov := orchestratorOverrideFrom(ctx)
+	waits := len(deps) > 0
+	status := Queued
+	if waits {
+		status = WaitingDependency
+	}
 	answerExpected := apiActorFrom(ctx).KeyID == "" && (d.Trigger == TriggerEmail || d.Trigger == TriggerVoiceMemo)
 	now := e.Now()
 	var id string
 	if err := tx.QueryRow(ctx, `INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, task_summary, input, status, queue_reason,
 		created_at, updated_at, repo, requested_repo, project_selected, queued_at_creation, requested_at, answer_expected, priority, host_chosen,
-		host_auto, runtime, repo_url)
-		VALUES ($1, $2, $3, '', $4, $5, $6, $7, '', $8, $8, $9, $10, $11, true, $12, $13, $14, $15, $16, $17, $18) RETURNING id::text`,
-		account, workflowID, version, title, summary, input, Queued, now, repo, explicitRepo, selected, requestedAt, answerExpected,
-		d.EffectivePriority(), affinity != "" && affinity != d.Host, affinity == "", RuntimeContainer, repoURLColumn(repo)).Scan(&id); err != nil {
+		host_auto, runtime, repo_url, orchestrator_provider, orchestrator_model, orchestrator_thinking)
+		VALUES ($1, $2, $3, '', $4, $5, $6, $7, '', $8, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22) RETURNING id::text`,
+		account, workflowID, version, title, summary, input, status, now, repo, explicitRepo, selected, !waits, requestedAt, answerExpected,
+		d.EffectivePriority(), affinity != "" && affinity != d.Host, affinity == "", RuntimeContainer, repoURLColumn(repo),
+		ov.Provider, ov.Model, ov.Thinking).Scan(&id); err != nil {
 		return "", err
+	}
+	if waits {
+		if err := insertRunDependenciesTx(ctx, tx, account, id, deps, now); err != nil {
+			return "", err
+		}
 	}
 	r, err := scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.id = $1", id))
 	if err != nil {
@@ -154,25 +179,107 @@ func (e *Engine) startContainerRunTx(ctx context.Context, tx pgx.Tx, account int
 	if err := linkOriginTx(ctx, tx, r); err != nil {
 		return "", err
 	}
+	place := scheduler.Enqueue
+	if waits {
+		place = scheduler.Hold
+	}
+	if err := poolRefusal(place(ctx, tx, id, scheduler.Request{Host: affinity}, now)); err != nil {
+		return "", err
+	}
+	if waits {
+		// Released (or blocked) by ReconcileDependencies, which its caller runs after the commit.
+		ev, err := evaluateRunDependenciesTx(ctx, tx, id)
+		if err != nil {
+			return "", err
+		}
+		if len(ev.blocked) > 0 {
+			return id, e.markRunDependencyBlockedTx(ctx, tx, r, formatBlockedDepsReason(ev.blocked))
+		}
+		if ev.allSatisfied {
+			return id, nil
+		}
+		return id, e.event(ctx, tx, r, "waiting_dependency", nil, nil, formatWaitingDepsSummary(ev.waiting))
+	}
 	if selected {
 		if err := e.recordProject(ctx, tx, r, repo); err != nil {
 			return "", err
 		}
 	}
-	err = scheduler.Enqueue(ctx, tx, id, scheduler.Request{Host: affinity}, now)
+	return id, e.queuedInPool(ctx, tx, r, affinity)
+}
+
+// poolRefusal is a pool scheduler's refusal as the engine answers it: 409 when no host of the pool
+// could ever take the run, 400 for a bad request.
+func poolRefusal(err error) error {
 	switch {
 	case errors.Is(err, scheduler.ErrNoEligibleHost):
-		return "", conflict("%v", err)
+		return conflict("%v", err)
 	case errors.Is(err, scheduler.ErrBadRequest):
-		return "", bad("%v", err)
-	case err != nil:
-		return "", err
+		return bad("%v", err)
 	}
+	return err
+}
+
+// queuedInPool records that V2 run r waits in its pool, for affinity or any container host.
+func (e *Engine) queuedInPool(ctx context.Context, tx pgx.Tx, r run, affinity string) error {
 	where := "any container host of pool " + scheduler.DefaultPool
 	if affinity != "" {
 		where = affinity
 	}
-	return id, e.event(ctx, tx, r, "queued", nil, nil, "Waits for "+where+" to run its container (V2)")
+	return e.event(ctx, tx, r, "queued", nil, nil, "Waits for "+where+" to run its container (V2)")
+}
+
+// releaseContainerRunTx puts V2 run r, whose dependencies are satisfied (or which Zach started
+// anyway), in its pool with the request held for it when it was made. Its repository was chosen
+// then; it gets no host until the pool scheduler places it. While the server has the V2 runtime
+// off it is refused, and the run keeps waiting. The caller holds r's row.
+func (e *Engine) releaseContainerRunTx(ctx context.Context, tx pgx.Tx, r run, overridden bool) error {
+	now := e.Now()
+	fail := func(reason string) error {
+		if err := e.event(ctx, tx, r, "error", nil, nil, reason); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET status = $2, error = $3, queue_reason = '', updated_at = $4, finished_at = $4
+			WHERE id = $1`, r.ID, Failed, reason, now); err != nil {
+			return err
+		}
+		if err := e.recordFailureAlert(ctx, tx, r, reason); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, fleet.NotifySQL, fleet.WorkflowRunTopic(r.ID))
+		return err
+	}
+	if !e.ContainerRuntime {
+		return bad("%s", errContainerRuntimeOff) // it waits: nothing would launch its container
+	}
+	if err := checkWorkflowProviders(ctx, tx, r.Def, !r.ProjectSelected); err != nil {
+		return fail("start-time validation failed: " + err.Error())
+	}
+	if err := scheduler.EnqueueHeld(ctx, tx, r.ID, now); err != nil {
+		if errors.Is(err, scheduler.ErrNoEligibleHost) || errors.Is(err, scheduler.ErrNotHeld) || errors.Is(err, scheduler.ErrBadRequest) {
+			return fail("start-time validation failed: " + err.Error())
+		}
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET error = '', start_check_wait_since = NULL, start_check_retry_at = NULL,
+		start_check_ready_since = NULL WHERE id = $1`, r.ID); err != nil {
+		return err
+	}
+	if !overridden {
+		if err := e.event(ctx, tx, r, "dependencies_satisfied", nil, nil, "All upstream dependencies are satisfied."); err != nil {
+			return err
+		}
+	}
+	if r.ProjectSelected {
+		if err := e.recordProject(ctx, tx, r, r.Repo); err != nil {
+			return err
+		}
+	}
+	var affinity string
+	if err := tx.QueryRow(ctx, `SELECT affinity FROM run_placements WHERE run_id = $1`, r.ID).Scan(&affinity); err != nil {
+		return err
+	}
+	return e.queuedInPool(ctx, tx, r, affinity)
 }
 
 // LaunchContainer starts a placed V2 run's container on its host (the pool scheduler's Launch, in

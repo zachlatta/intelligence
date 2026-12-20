@@ -536,13 +536,10 @@ func (e *Engine) DecideWithSecrets(ctx context.Context, account int64, actorUser
 }
 
 // checkV2RunProposal checks a run proposal of V2 workflow d as its run will start
-// (startContainerRunTx): a V2 run waits on no other run yet, and its host and repo follow
-// v2ProposalHostRepo, so the proposal shows, and its approval starts, the repository the secret
-// broker will authorize.
+// (startContainerRunTx): its host and repo follow v2ProposalHostRepo, so the proposal shows, and
+// its approval starts, the repository the secret broker will authorize. Its dependencies are
+// resolved as any run proposal's are.
 func checkV2RunProposal(ctx context.Context, tx pgx.Tx, account int64, d Definition, r *ProposalRequest) error {
-	if len(r.DependsOn) > 0 {
-		return bad("a V2 run cannot wait on other runs yet: propose it without dependsOn")
-	}
 	host, repo, err := v2ProposalHostRepo(ctx, tx, account, d, r.Host, r.Repo)
 	if err != nil {
 		return err
@@ -571,7 +568,10 @@ func v2ProposalHostRepo(ctx context.Context, tx pgx.Tx, account int64, d Definit
 	if repo == "" {
 		return host, "", nil
 	}
-	if d.Project.Mode != ProjectMatch {
+	switch d.Project.Mode {
+	case ProjectMap:
+		return "", "", bad("mapped project workflows do not accept an explicit repo")
+	case ProjectFixed:
 		return "", "", bad("this V2 workflow always works in %s: propose its run without a repo", d.Project.Directory)
 	}
 	clone, err := resolveV2Repo(ctx, tx, account, repo)
