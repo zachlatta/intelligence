@@ -357,11 +357,16 @@ func (t PDWToken) Authorization() string {
 // pdwReadTools are PDW's tools that read and write nothing (PDW's app/internal/server
 // tools_readonly.go, tools_readme.go, tools_scripts.go, tools_objects.go, the feed's reads and
 // propose_mutation_help). Read access reaches only these; a tool PDW adds later is refused until
-// it is listed here.
+// it is listed here. PDW also proxies its connections' tools as <connection>__<tool>; read access
+// reaches only the few named below, each a read, never connection_call or any other connection
+// tool: the skills library's reads (an agent's startup reads its skills this way) and
+// Intelligence's read-only SQL (its query tool runs as Intelligence's read-only role).
 var pdwReadTools = []string{
 	"connections", "context", "describe_table", "feed_events", "feed_get", "feed_history", "feed_list",
 	"feed_stats", "get_object", "propose_mutation_help", "query", "readme", "run", "schema_overview",
 	"search", "sql",
+	"skills__skill_read", "skills__skill_file", "skills__skill_search", "skills__skill_list",
+	"intelligence__query",
 }
 
 var pdwToolRE = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)

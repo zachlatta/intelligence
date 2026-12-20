@@ -582,9 +582,12 @@ PDW's master secret and seals it in the broker: `intelligence secret-broker put-
   credential and allow the route `pdw`, and the run must have requested and been granted PDW. The
   request must be PDW's tools API (`GET /api/tools`, `POST /api/tools/<tool>`, all an agent token
   reaches); with read access only PDW's read tools (`sql`, `search`, `context`, `query`, `run`,
-  `feed_list` and the rest of `secretbroker.PDWAllows`'s list), so `propose_mutation`, `feed_push`,
-  `feed_update`, `notify`, `connection_call` and any tool not yet listed are refused (403, a `deny`
-  event). It answers `{token, client_name, base_url, access, derived_credential_id, token_id,
+  `feed_list` and the rest of `secretbroker.PDWAllows`'s list, and of the tools PDW proxies from its
+  connections only the skills library's reads, `skills__skill_read`, `skills__skill_file`,
+  `skills__skill_search` and `skills__skill_list`, which an agent's startup reads, and
+  Intelligence's read-only `intelligence__query`), so `propose_mutation`, `feed_push`,
+  `feed_update`, `notify`, `connection_call`, every other `<connection>__<tool>` and any tool not
+  yet listed are refused (403, a `deny` event). It answers `{token, client_name, base_url, access, derived_credential_id, token_id,
   expires_at}`: the gateway sends `Authorization: Bearer <client_name>:<token>` to `base_url`.
 - **Minting.** Lazily, on the run's first call: scope `agent`, TTL the run credential's remaining
   life or 8 hours if sooner, idle 30 minutes, named `intelligence-run-<run>-<generation>`, labelled

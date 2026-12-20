@@ -264,13 +264,18 @@ func TestPDWRouteTakesThePDWCLIsBearer(t *testing.T) {
 	t.Parallel()
 	h, toks := newSecretHarness(t, nil, [][]string{{"pdw"}})
 	tok := toks[0]
-	resp, body := h.do(t, "POST", "", "/pdw/api/tools/sql", "intelligence-run:"+tok, strings.NewReader(`{"sql":"select 1"}`))
+	// What `pdw call skills__skill_read --data '{"name":"start-here"}'` sends.
+	resp, body := h.do(t, "POST", "", "/pdw/api/tools/skills__skill_read", "intelligence-run:"+tok, strings.NewReader(`{"name":"start-here"}`))
 	if resp.StatusCode != 200 || body != "ok" {
 		t.Fatalf("the pdw CLI's bearer: %d %s", resp.StatusCode, body)
 	}
 	saw := h.upstreamSaw()
-	if len(saw) != 1 || saw[0].Header.Get("Authorization") != "Bearer run-client:"+h.pdw {
+	if len(saw) != 1 || saw[0].Header.Get("Authorization") != "Bearer run-client:"+h.pdw || saw[0].Path != "/pdw-base/api/tools/skills__skill_read" {
 		t.Fatalf("upstream saw %+v", saw)
+	}
+	// The broker judges the tool from the path the CLI sent, less the route.
+	if asked := h.source.requests(); len(asked) != 1 || asked[0].Method != "POST" || asked[0].Path != "/api/tools/skills__skill_read" {
+		t.Fatalf("asked the broker %+v", asked)
 	}
 	for _, bad := range []string{"intelligence-run:not-a-token", "intelligence-run:", ":" + tok + "x"} {
 		if resp, _ := h.do(t, "POST", "", "/pdw/api/tools/sql", bad, strings.NewReader(`{}`)); resp.StatusCode != http.StatusUnauthorized {

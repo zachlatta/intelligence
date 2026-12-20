@@ -275,6 +275,32 @@ func TestPDWReadAccessRefusesWrites(t *testing.T) {
 	}
 }
 
+// TestPDWReadAccessTakesTheStartupReads: a run with read access follows the agents' startup, which
+// reads skills through PDW's skills connection, and reads Intelligence's own state, all as the pdw
+// CLI sends them (POST /api/tools/<connection>__<tool>, here over the broker's socket as the
+// gateway asks). Only those named read tools pass: every other connection tool, their writes and
+// connection_call stay refused.
+func TestPDWReadAccessTakesTheStartupReads(t *testing.T) {
+	t.Parallel()
+	f := setupPDW(t, "read")
+	_, _, gw := f.gateway(t, 0, "pdw")
+	c := serveBroker(t, f.b)
+	for _, tool := range []string{"skills__skill_read", "skills__skill_file", "skills__skill_search", "skills__skill_list", "intelligence__query"} {
+		tok, err := c.PDW(ctx, PDWRequest{GatewayToken: gw, Host: "host-a", Method: http.MethodPost, Path: "/api/tools/" + tool})
+		if err != nil || tok.Access != "read" {
+			t.Fatalf("%s with read access: %q %v", tool, tok.Access, err)
+		}
+	}
+	var denied *DeniedError
+	for _, tool := range []string{"skills__skill_edit", "skills__skill_create", "skills__skill_delete", "skills__skill_file_write",
+		"intelligence__propose_mutation", "intelligence__withdraw_mutation", "intelligence__comment_proposal",
+		"example__query", "example__skill_read", "connection_call", "skills__skill_read_x"} {
+		if _, err := c.PDW(ctx, PDWRequest{GatewayToken: gw, Host: "host-a", Method: http.MethodPost, Path: "/api/tools/" + tool}); !errors.As(err, &denied) {
+			t.Fatalf("%s with read access: %v, want refused", tool, err)
+		}
+	}
+}
+
 func TestPDWRouteTakesOnlyPDWsToolsAPI(t *testing.T) {
 	t.Parallel()
 	f := setupPDW(t, "")
