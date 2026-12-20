@@ -1796,6 +1796,7 @@ inline in the chat:
   still works then). Every try is a row of `agent_token_inline_attempts` (`approved`, `denied`,
   `bad_password`, `locked` or `refused` with why; never the password); after five wrong passwords
   in 15 minutes the account's panels refuse every decision for a while (the page still works).
+- **Approving a schedule.** A workflow schedule an agent made or changed with a host key waits for
   approval (Workflow schedules, below). `show_schedule` (`id`, a schedule UUID or unique prefix in
   the token's account) returns `id`, `name`, `status`, `needsApproval` (`pending_approval`, or a
   staged schedule `paused` with `approved_at` NULL), `scheduleURL` (`/schedules/{id}`) and, while it
