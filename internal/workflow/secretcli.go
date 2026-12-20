@@ -62,7 +62,8 @@ func SecretCLI(ctx context.Context, args []string, getenv func(string) string, s
 	return SecretCLIWith(ctx, SecretCLIOptions{}, args, getenv, stdin, stdout, stderr, client, isTerminal)
 }
 
-// SecretCLIWith is SecretCLI with opts.
+// SecretCLIWith is SecretCLI with test hooks (SecretCLIOptions): tests stand in a directory for the
+// container's tmpfs, which statfs would reject.
 func SecretCLIWith(ctx context.Context, opts SecretCLIOptions, args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer, client *http.Client, isTerminal func(io.Writer) bool) int {
 	usage := func(err error) int {
 		fmt.Fprintf(stderr, "%v\n\n%s", err, SecretCLIUsage)
