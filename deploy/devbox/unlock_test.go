@@ -1,23 +1,51 @@
 package devbox
 
 import (
+	"bufio"
+	"context"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
 
 // TestMain lets the test binary stand in for askpass and cryptsetup: devbox-unlock finds those by
-// the executable a process runs, so the tests run copies of this binary that only wait.
+// the executable a process runs, so the tests run copies of this binary that only wait. Each copy
+// says it runs by writing its executable's path to the FIFO DEVBOX_TEST_READY names: by then its
+// exec is done, so /proc shows its executable and its environment.
 func TestMain(m *testing.M) {
 	if os.Getenv("DEVBOX_TEST_WAIT") == "1" {
+		if fifo := os.Getenv("DEVBOX_TEST_READY"); fifo != "" {
+			if err := sayReady(fifo); err != nil {
+				_, _ = os.Stderr.WriteString("devbox test fake: " + err.Error() + "\n")
+				os.Exit(1)
+			}
+		}
 		time.Sleep(time.Hour)
 		os.Exit(0)
 	}
 	os.Exit(m.Run())
+}
+
+func sayReady(fifo string) error {
+	self, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	f, err := os.OpenFile(fifo, os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	// One write of less than PIPE_BUF bytes, so the lines of two fakes never mix.
+	if _, err := f.WriteString(self + "\n"); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 const testPass = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -46,6 +74,14 @@ func newUnlockBox(t *testing.T) *unlockBox {
 	}
 	write("luks.img", "", 0o600)
 	write("crypttab", "cryptroot "+b.src+" none luks,discard,initramfs\n", 0o600)
+	// devbox-unlock takes a crypttab older than /proc/1 for one from before cryptroot ran at this
+	// boot. /proc/1's time is when procfs made its inode, which can come after this file is
+	// written, so the fixture is dated an hour ahead: set up at this boot whenever /proc/1 was
+	// made. TestUnlockLeavesAnEarlyBootToCryptrootUnlock dates it back instead.
+	soon := time.Now().Add(time.Hour)
+	if err := os.Chtimes(b.tab, soon, soon); err != nil {
+		t.Fatal(err)
+	}
 	bin := filepath.Join(dir, "bin")
 	if err := os.Mkdir(bin, 0o755); err != nil {
 		t.Fatal(err)
@@ -75,8 +111,14 @@ exit "${FAKE_OPEN_RC:-0}"
 	return b
 }
 
+// copyExe copies the executable from to to. It holds syscall.ForkLock for reading while the copy
+// is open for writing, as the syscall package asks of code that opens file descriptors: otherwise a
+// process another test forks at that moment inherits the descriptor until it execs, and running the
+// copy meanwhile fails with "text file busy".
 func copyExe(t *testing.T, from, to string) string {
 	t.Helper()
+	syscall.ForkLock.RLock()
+	defer syscall.ForkLock.RUnlock()
 	in, err := os.Open(from)
 	if err != nil {
 		t.Fatal(err)
@@ -95,31 +137,117 @@ func copyExe(t *testing.T, from, to string) string {
 	return to
 }
 
+// pipeline is a running fake cryptroot script; done closes when it has exited.
+type pipeline struct {
+	done chan struct{}
+	err  error
+}
+
 // start runs cryptroot's stuck or waiting pipeline: a "cryptroot" script whose askpass waits, and,
-// if withCryptsetup, a cryptsetup for cryptroot waiting too. It returns the script's process.
-func (b *unlockBox) start(withCryptsetup bool) *exec.Cmd {
+// if withCryptsetup, a cryptsetup for cryptroot waiting too. It returns once each of them has said
+// it runs, and fails the test with the script's stderr if the script exits first.
+func (b *unlockBox) start(withCryptsetup bool) *pipeline {
 	b.t.Helper()
 	script := filepath.Join(b.dir, "cryptroot")
 	right := "true"
+	want := map[string]bool{b.askpass: true}
 	if withCryptsetup {
 		right = `CRYPTTAB_NAME=cryptroot "$2"`
+		want[b.cryptsetupEx] = true
 	}
 	body := "#!/bin/sh\nCRYPTTAB_NAME=cryptroot CRYPTTAB_TRIED=0 \"$1\" | " + right + "\n"
 	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
 		b.t.Fatal(err)
 	}
+	fifo := filepath.Join(b.dir, "ready")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		b.t.Fatal(err)
+	}
+	// Opened for reading and writing, so neither this open nor a fake's blocks, and a fake that
+	// closes its end leaves no end of file to read.
+	ready, err := os.OpenFile(fifo, os.O_RDWR, 0)
+	if err != nil {
+		b.t.Fatal(err)
+	}
+	b.t.Cleanup(func() { _ = ready.Close() })
+	lines := make(chan string, 2)
+	go func() {
+		defer close(lines)
+		for sc := bufio.NewScanner(ready); sc.Scan(); {
+			lines <- sc.Text()
+		}
+	}()
+	stderr, err := os.Create(filepath.Join(b.dir, "cryptroot.stderr"))
+	if err != nil {
+		b.t.Fatal(err)
+	}
+	defer stderr.Close()
 	cmd := exec.Command("sh", script, b.askpass, b.cryptsetupEx)
-	cmd.Env = append(os.Environ(), "DEVBOX_TEST_WAIT=1")
+	cmd.Env = append(os.Environ(), "DEVBOX_TEST_WAIT=1", "DEVBOX_TEST_READY="+fifo)
+	cmd.Stderr = stderr
 	if err := cmd.Start(); err != nil {
 		b.t.Fatal(err)
 	}
+	p := &pipeline{done: make(chan struct{})}
+	go func() { p.err = cmd.Wait(); close(p.done) }()
 	b.t.Cleanup(func() {
 		_ = cmd.Process.Kill()
 		_ = exec.Command("sh", "-c", `for d in /proc/[0-9]*; do case "$(readlink -f "$d/exe" 2>/dev/null)" in "$1"|"$2") kill -9 "${d#/proc/}" ;; esac; done`,
 			"sh", b.askpass, b.cryptsetupEx).Run()
+		<-p.done
 	})
-	b.waitFor(func() bool { return b.running(b.askpass) && (!withCryptsetup || b.running(b.cryptsetupEx)) })
-	return cmd
+	ctx, cancel := b.deadline()
+	defer cancel()
+	// The fakes write nothing to stderr, so anything there (the shell failing to run one) is a
+	// failure; the other fake keeps the script running, so it would not show as an exit.
+	check := time.NewTicker(100 * time.Millisecond)
+	defer check.Stop()
+	for len(want) > 0 {
+		select {
+		case l := <-lines:
+			delete(want, l)
+		case <-p.done:
+			b.t.Fatalf("the cryptroot script exited (%v) before %v ran; stderr %q", p.err, keys(want), b.file("cryptroot.stderr"))
+		case <-check.C:
+			if e := b.file("cryptroot.stderr"); e != "" {
+				b.t.Fatalf("%v did not start; stderr %q", keys(want), e)
+			}
+		case <-ctx.Done():
+			b.t.Fatalf("%v did not start before the test's deadline; stderr %q", keys(want), b.file("cryptroot.stderr"))
+		}
+	}
+	return p
+}
+
+func keys(m map[string]bool) []string {
+	var ks []string
+	for k := range m {
+		ks = append(ks, filepath.Base(k))
+	}
+	return ks
+}
+
+// deadline gives a context that ends a little before the test's own deadline (-timeout), so a wait that never ends fails
+// the test with what it waited for instead of panicking the whole binary.
+func (b *unlockBox) deadline() (context.Context, context.CancelFunc) {
+	ctx := b.t.Context()
+	if d, ok := b.t.Deadline(); ok {
+		return context.WithDeadline(ctx, d.Add(-time.Until(d)/10))
+	}
+	return context.WithCancel(ctx)
+}
+
+// waitFor polls ok until it holds or ctx ends. Only for what no process can say itself: that a
+// killed one has gone.
+func (b *unlockBox) waitFor(ctx context.Context, what string, ok func() bool) {
+	b.t.Helper()
+	for !ok() {
+		select {
+		case <-ctx.Done():
+			b.t.Fatalf("timed out waiting for %s", what)
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
 }
 
 func (b *unlockBox) running(exe string) bool {
@@ -130,17 +258,6 @@ func (b *unlockBox) running(exe string) bool {
 		}
 	}
 	return false
-}
-
-// waitFor polls ok until it holds, for up to 30 s: a loaded machine (the image build compiles
-// while it tests) took more than 5 s to start the box's processes.
-func (b *unlockBox) waitFor(ok func() bool) {
-	b.t.Helper()
-	for deadline := time.Now().Add(30 * time.Second); !ok(); time.Sleep(20 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			b.t.Fatal("timed out")
-		}
-	}
 }
 
 func (b *unlockBox) unlock(env ...string) (string, string, int) {
@@ -206,14 +323,16 @@ func TestUnlockOpensTheVolumeWhenCryptsetupIsGone(t *testing.T) {
 	if b.file("open.stdin") != testPass || b.file("unlock.stdin") != "" {
 		t.Errorf("cryptsetup stdin %q, cryptroot-unlock stdin %q", b.file("open.stdin"), b.file("unlock.stdin"))
 	}
-	done := make(chan error, 1)
-	go func() { done <- stuck.Wait() }()
+	// devbox-unlock has sent both the script and askpass SIGKILL before it exits 0; they end when
+	// the kernel next runs them, which a loaded machine can put off for a while.
+	ctx, cancel := b.deadline()
+	defer cancel()
 	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
+	case <-stuck.done:
+	case <-ctx.Done():
 		t.Fatal("the stuck cryptroot script still runs")
 	}
-	b.waitFor(func() bool { return !b.running(b.askpass) })
+	b.waitFor(ctx, "askpass to end", func() bool { return !b.running(b.askpass) })
 }
 
 // If cryptsetup refuses the key (or cannot open the device), its own error comes back and the
