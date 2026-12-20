@@ -701,7 +701,7 @@
 
 {{define "run-event-body" -}}
 {{if eq .Kind "input" -}}
-<div><b>{{if .StandingInputID}}Standing input <span class="mono">{{short .StandingInputID}}</span>{{else if .MCPTokenID}}Additional input from MCP token <span class="mono">{{short .MCPTokenID}}</span>{{else if .ActorHost}}Additional input from agent {{if .ActorAgentID}}<span class="mono">{{.ActorAgentID}}</span> {{end}}on {{.ActorHost}}{{else if .APIKeyName}}Additional input from API key {{.APIKeyName}}{{else}}Additional input{{end}}</b> · <span>
+<div><b>{{if .StandingInputID}}Standing input <span class="mono">{{short .StandingInputID}}</span>{{else if .AgentTokenID}}Additional input from agent {{if .ActorAgentID}}<span class="mono">{{.ActorAgentID}}</span> {{end}}with agent approval token <a class="mono" href="/agent-tokens">{{short .AgentTokenID}}</a>{{else if .MCPTokenID}}Additional input from MCP token <span class="mono">{{short .MCPTokenID}}</span>{{else if .ActorHost}}Additional input from agent {{if .ActorAgentID}}<span class="mono">{{.ActorAgentID}}</span> {{end}}on {{.ActorHost}}{{else if .APIKeyName}}Additional input from API key {{.APIKeyName}}{{else}}Additional input{{end}}</b> · <span>
   {{- if eq .InputStatus "delivered"}}Delivered to orchestrator
   {{- else if eq .InputStatus "queued"}}Queued for orchestrator
   {{- else if eq .InputStatus "pending"}}Delivery pending

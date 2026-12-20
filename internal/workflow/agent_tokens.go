@@ -1,0 +1,627 @@
+package workflow
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/agenttext"
+)
+
+// Agent approval tokens (README, Agent approval tokens): an agent on an enrolled host asks Zach
+// for a temporary token that lets it approve, deny or give input to workflow runs on its own,
+// within a scope and until an expiry. Zach decides in a signed-in browser, and may change the
+// scope, actions and lifetime. The requesting agent then claims the token with the claim secret
+// only it holds; the token is minted then and shown that once. Only hashes are kept.
+
+// AgentTokenPrefix starts every agent approval token, so it is recognisable and never mistaken
+// for a host key.
+const AgentTokenPrefix = "iapt_"
+
+// Agent approval token scopes and actions.
+const (
+	AgentTokenScopeAll      = "all"
+	AgentTokenScopeRepo     = "repo"
+	AgentTokenScopeWorkflow = "workflow"
+	AgentTokenScopeRun      = "run"
+
+	AgentTokenApprove = "approve" // approve a sign-off step
+	AgentTokenDeny    = "deny"    // deny what a waiting run asked (an ask or a sign-off)
+	AgentTokenInput   = "input"   // reply to an ask, or send a run more input
+)
+
+// AgentTokenActions are the actions a token can carry, in display order.
+var AgentTokenActions = []string{AgentTokenApprove, AgentTokenDeny, AgentTokenInput}
+
+const (
+	// AgentTokenRequestTTL is how long a request waits for Zach's decision.
+	AgentTokenRequestTTL = 24 * time.Hour
+	// MaxAgentTokenTTL is the longest lifetime a token can have.
+	MaxAgentTokenTTL = 30 * 24 * time.Hour
+	// MaxAgentTokenInputsPerRun is how many inputs agent tokens may send one run in an hour (all
+	// tokens together), as MaxHostInputsPerRun bounds host keys.
+	MaxAgentTokenInputsPerRun = 10
+	maxAgentTokenReasonLen    = 2000
+	maxAgentTokenScopeLen     = 500
+)
+
+// ErrAgentTokenPending is a claim of a token Zach has not decided yet.
+var ErrAgentTokenPending = errors.New("not decided yet: Zach has not approved or denied this agent approval token")
+
+// ErrAgentTokenInvalid is a token that is unknown, not yet claimed, revoked or expired.
+var ErrAgentTokenInvalid = errors.New("bad, expired or revoked agent approval token")
+
+// AgentTokenRequest is an agent's ask: ScopeValue names the repository, workflow or run (empty
+// for all), and TTL counts from Zach's approval, not from the request.
+type AgentTokenRequest struct {
+	Scope      string   `json:"scope"`
+	ScopeValue string   `json:"scopeValue,omitempty"`
+	Actions    []string `json:"actions"`
+	TTL        string   `json:"ttl"`
+	Reason     string   `json:"reason,omitempty"`
+}
+
+// AgentTokenGrant is what Zach approves: each field left empty keeps what the agent asked for.
+type AgentTokenGrant struct {
+	Scope      string   `json:"scope,omitempty"`
+	ScopeValue *string  `json:"scopeValue,omitempty"`
+	Actions    []string `json:"actions,omitempty"`
+	TTL        string   `json:"ttl,omitempty"`
+	Note       string   `json:"note,omitempty"`
+}
+
+// AgentToken is one request and, once approved, its token (never the token itself).
+type AgentToken struct {
+	ID                  string     `json:"id"`
+	Account             int64      `json:"-"`
+	Status              string     `json:"status"`
+	RequestedHost       string     `json:"requestedHost"`
+	RequestedAgentID    string     `json:"requestedAgentId,omitempty"`
+	Reason              string     `json:"reason,omitempty"`
+	RequestedScope      string     `json:"requestedScope"`
+	RequestedScopeValue string     `json:"requestedScopeValue,omitempty"`
+	RequestedActions    []string   `json:"requestedActions"`
+	RequestedTTLSeconds int        `json:"requestedTtlSeconds"`
+	CreatedAt           time.Time  `json:"createdAt"`
+	RequestExpiresAt    time.Time  `json:"requestExpiresAt"`
+	Scope               string     `json:"scope,omitempty"`
+	ScopeValue          string     `json:"scopeValue,omitempty"`
+	Actions             []string   `json:"actions,omitempty"`
+	TTLSeconds          int        `json:"ttlSeconds,omitempty"`
+	DecidedAt           *time.Time `json:"decidedAt,omitempty"`
+	DecidedBy           string     `json:"decidedBy,omitempty"`
+	ExpiresAt           *time.Time `json:"expiresAt,omitempty"`
+	ClaimedAt           *time.Time `json:"claimedAt,omitempty"`
+	TokenPrefix         string     `json:"tokenPrefix,omitempty"`
+	RevokedAt           *time.Time `json:"revokedAt,omitempty"`
+}
+
+// HasAction reports whether the granted token carries action.
+func (t AgentToken) HasAction(action string) bool { return slices.Contains(t.Actions, action) }
+
+const agentTokenColumns = `id::text, account_id, status, requested_host, requested_agent_id, reason, requested_scope,
+	requested_scope_value, requested_actions, requested_ttl_seconds, created_at, request_expires_at,
+	coalesce(scope, ''), coalesce(scope_value, ''), coalesce(actions, '{}'), coalesce(ttl_seconds, 0), decided_at, decided_by,
+	expires_at, claimed_at, token_prefix, revoked_at`
+
+func scanAgentToken(row pgx.Row) (AgentToken, error) {
+	var t AgentToken
+	err := row.Scan(&t.ID, &t.Account, &t.Status, &t.RequestedHost, &t.RequestedAgentID, &t.Reason, &t.RequestedScope,
+		&t.RequestedScopeValue, &t.RequestedActions, &t.RequestedTTLSeconds, &t.CreatedAt, &t.RequestExpiresAt,
+		&t.Scope, &t.ScopeValue, &t.Actions, &t.TTLSeconds, &t.DecidedAt, &t.DecidedBy,
+		&t.ExpiresAt, &t.ClaimedAt, &t.TokenPrefix, &t.RevokedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return t, ErrNotFound
+	}
+	return t, err
+}
+
+func hashSecret(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+func randomSecret(prefix string) (string, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return prefix + base64.RawURLEncoding.EncodeToString(b), nil
+}
+
+// normalizeAgentTokenActions checks actions and returns them deduplicated, in display order.
+func normalizeAgentTokenActions(actions []string) ([]string, error) {
+	seen := map[string]bool{}
+	for _, a := range actions {
+		a = strings.ToLower(strings.TrimSpace(a))
+		if a == "" {
+			continue
+		}
+		if !slices.Contains(AgentTokenActions, a) {
+			return nil, bad("unknown action %q: want approve, deny or input", a)
+		}
+		seen[a] = true
+	}
+	var out []string
+	for _, a := range AgentTokenActions {
+		if seen[a] {
+			out = append(out, a)
+		}
+	}
+	if len(out) == 0 {
+		return nil, bad("actions must name at least one of approve, deny or input")
+	}
+	return out, nil
+}
+
+// normalizeAgentTokenTTL is raw (a duration such as 1h, 90m or 7d) in whole seconds, at most 30 days.
+func normalizeAgentTokenTTL(raw string, now time.Time) (int, error) {
+	if strings.TrimSpace(raw) == "" {
+		raw = "1h"
+	}
+	exp, err := ParseStandingExpiry(raw, now)
+	if err != nil {
+		return 0, bad("ttl: %s", strings.Replace(err.Error(), "expires", "ttl", 1))
+	}
+	secs := int(exp.Sub(now).Round(time.Second) / time.Second)
+	if secs <= 0 {
+		return 0, bad("ttl must be positive")
+	}
+	return secs, nil
+}
+
+// normalizeAgentTokenScope checks scope and its value for account: a workflow or run must be the
+// account's; a repository is a directory, name or URL; all takes no value.
+func normalizeAgentTokenScope(ctx context.Context, q pgx.Tx, account int64, scope, value string) (string, string, error) {
+	scope = strings.ToLower(strings.TrimSpace(scope))
+	value = strings.TrimSpace(value)
+	switch scope {
+	case AgentTokenScopeAll:
+		return scope, "", nil
+	case AgentTokenScopeRepo:
+		value = strings.TrimSuffix(strings.TrimRight(value, "/"), ".git")
+		if value == "" {
+			return "", "", bad("a repo scope needs the repository (a directory, name or URL)")
+		}
+		if strings.ContainsAny(value, "\r\n\x00") || len(value) > maxAgentTokenScopeLen {
+			return "", "", bad("the repository must be a single line of at most %d characters", maxAgentTokenScopeLen)
+		}
+		return scope, value, nil
+	case AgentTokenScopeWorkflow:
+		value = strings.ToLower(value)
+		if !uuidRe.MatchString(value) {
+			return "", "", bad("a workflow scope needs the workflow's UUID")
+		}
+		var ok bool
+		if err := q.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM workflows WHERE id = $1 AND account_id = $2 AND deleted_at IS NULL)`, value, account).Scan(&ok); err != nil {
+			return "", "", err
+		}
+		if !ok {
+			return "", "", bad("workflow %s not found", value)
+		}
+		return scope, value, nil
+	case AgentTokenScopeRun:
+		value = strings.ToLower(value)
+		if !uuidRe.MatchString(value) {
+			return "", "", bad("a run scope needs the run's full UUID")
+		}
+		var ok bool
+		if err := q.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM workflow_runs WHERE id = $1 AND account_id = $2)`, value, account).Scan(&ok); err != nil {
+			return "", "", err
+		}
+		if !ok {
+			return "", "", bad("run %s not found", value)
+		}
+		return scope, value, nil
+	}
+	return "", "", bad("scope must be all, repo, workflow or run")
+}
+
+// RequestAgentToken records an agent's request for a token, from host (agentID, when known). It
+// returns the request and the claim secret the agent needs to claim the token once Zach approves;
+// only the secret's hash is kept.
+func (e *Engine) RequestAgentToken(ctx context.Context, account int64, host, agentID string, req AgentTokenRequest) (AgentToken, string, error) {
+	now := e.Now().UTC()
+	actions, err := normalizeAgentTokenActions(req.Actions)
+	if err != nil {
+		return AgentToken{}, "", err
+	}
+	ttl, err := normalizeAgentTokenTTL(req.TTL, now)
+	if err != nil {
+		return AgentToken{}, "", err
+	}
+	reason := strings.TrimSpace(req.Reason)
+	if len(reason) > maxAgentTokenReasonLen {
+		return AgentToken{}, "", bad("reason must be at most %d characters", maxAgentTokenReasonLen)
+	}
+	if err := agenttext.Validate(reason); err != nil {
+		return AgentToken{}, "", bad("%s", err)
+	}
+	if strings.ContainsRune(reason, 0) {
+		return AgentToken{}, "", bad("reason cannot contain a NUL character")
+	}
+	agentID = strings.TrimSpace(agentID)
+	if len(agentID) > 200 || strings.ContainsAny(agentID, "\r\n\x00") {
+		agentID = ""
+	}
+	secret, err := randomSecret("iaptc_")
+	if err != nil {
+		return AgentToken{}, "", err
+	}
+	var out AgentToken
+	err = pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+		scope, value, err := normalizeAgentTokenScope(ctx, tx, account, req.Scope, req.ScopeValue)
+		if err != nil {
+			return err
+		}
+		out, err = scanAgentToken(tx.QueryRow(ctx, `INSERT INTO agent_approval_tokens
+			(account_id, requested_host, requested_agent_id, reason, requested_scope, requested_scope_value,
+			 requested_actions, requested_ttl_seconds, claim_hash, created_at, request_expires_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+			RETURNING `+agentTokenColumns,
+			account, host, agentID, reason, scope, value, actions, ttl, hashSecret(secret), now, now.Add(AgentTokenRequestTTL)))
+		return err
+	})
+	if err != nil {
+		return AgentToken{}, "", err
+	}
+	return out, secret, nil
+}
+
+func (e *Engine) lockAgentToken(ctx context.Context, tx pgx.Tx, account int64, id string) (AgentToken, error) {
+	if !uuidRe.MatchString(id) {
+		return AgentToken{}, ErrNotFound
+	}
+	return scanAgentToken(tx.QueryRow(ctx, `SELECT `+agentTokenColumns+` FROM agent_approval_tokens
+		WHERE id = $1 AND account_id = $2 FOR UPDATE`, id, account))
+}
+
+// ApproveAgentToken approves a pending request, as asked or as grant changes it. The token's
+// lifetime starts now.
+func (e *Engine) ApproveAgentToken(ctx context.Context, account int64, id, by string, grant AgentTokenGrant) (AgentToken, error) {
+	now := e.Now().UTC()
+	note := strings.TrimSpace(grant.Note)
+	if len(note) > maxAgentTokenReasonLen {
+		return AgentToken{}, bad("note must be at most %d characters", maxAgentTokenReasonLen)
+	}
+	var out AgentToken
+	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+		t, err := e.lockAgentToken(ctx, tx, account, id)
+		if err != nil {
+			return err
+		}
+		if err := pendingAgentToken(t, now); err != nil {
+			return err
+		}
+		scope, value := t.RequestedScope, t.RequestedScopeValue
+		if grant.Scope != "" {
+			scope = grant.Scope
+			value = ""
+		}
+		if grant.ScopeValue != nil {
+			value = *grant.ScopeValue
+		}
+		if scope, value, err = normalizeAgentTokenScope(ctx, tx, account, scope, value); err != nil {
+			return err
+		}
+		actions := t.RequestedActions
+		if len(grant.Actions) > 0 {
+			actions = grant.Actions
+		}
+		if actions, err = normalizeAgentTokenActions(actions); err != nil {
+			return err
+		}
+		ttl := t.RequestedTTLSeconds
+		if strings.TrimSpace(grant.TTL) != "" {
+			if ttl, err = normalizeAgentTokenTTL(grant.TTL, now); err != nil {
+				return err
+			}
+		}
+		out, err = scanAgentToken(tx.QueryRow(ctx, `UPDATE agent_approval_tokens
+			SET status = 'approved', scope = $3, scope_value = $4, actions = $5, ttl_seconds = $6,
+			    decided_at = $7, decided_by = $8, decision_note = $9, expires_at = $7::timestamptz + ($6::int * interval '1 second')
+			WHERE id = $1 AND account_id = $2 RETURNING `+agentTokenColumns,
+			t.ID, account, scope, value, actions, ttl, now, by, note))
+		return err
+	})
+	return out, err
+}
+
+func pendingAgentToken(t AgentToken, now time.Time) error {
+	switch {
+	case t.Status == "approved":
+		return conflict("this agent approval token is already approved")
+	case t.Status == "denied":
+		return conflict("this agent approval token request was denied")
+	case !t.RequestExpiresAt.After(now):
+		return conflict("this agent approval token request expired before it was decided; the agent can ask again")
+	}
+	return nil
+}
+
+// DenyAgentToken denies a pending request.
+func (e *Engine) DenyAgentToken(ctx context.Context, account int64, id, by, note string) error {
+	now := e.Now().UTC()
+	note = strings.TrimSpace(note)
+	if len(note) > maxAgentTokenReasonLen {
+		return bad("note must be at most %d characters", maxAgentTokenReasonLen)
+	}
+	return pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+		t, err := e.lockAgentToken(ctx, tx, account, id)
+		if err != nil {
+			return err
+		}
+		if err := pendingAgentToken(t, now); err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `UPDATE agent_approval_tokens SET status = 'denied', decided_at = $3, decided_by = $4, decision_note = $5
+			WHERE id = $1 AND account_id = $2`, t.ID, account, now, by, note)
+		return err
+	})
+}
+
+// RevokeAgentToken ends an approved token now (claimed or not). A pending request is denied instead.
+func (e *Engine) RevokeAgentToken(ctx context.Context, account int64, id, by, reason string) error {
+	now := e.Now().UTC()
+	reason = strings.TrimSpace(reason)
+	if len(reason) > maxAgentTokenReasonLen {
+		return bad("reason must be at most %d characters", maxAgentTokenReasonLen)
+	}
+	return pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+		t, err := e.lockAgentToken(ctx, tx, account, id)
+		if err != nil {
+			return err
+		}
+		if t.Status != "approved" {
+			return conflict("only an approved agent approval token can be revoked (this one is %s)", t.Status)
+		}
+		if t.RevokedAt != nil {
+			return conflict("this agent approval token is already revoked")
+		}
+		_, err = tx.Exec(ctx, `UPDATE agent_approval_tokens SET revoked_at = $3, revoked_by = $4, revoke_reason = $5
+			WHERE id = $1 AND account_id = $2`, t.ID, account, now, by, reason)
+		return err
+	})
+}
+
+// ClaimAgentToken hands the requesting host's agent its token, once: with the claim secret, after
+// Zach approved, before it expired. ErrAgentTokenPending while he has not decided.
+func (e *Engine) ClaimAgentToken(ctx context.Context, account int64, host, id, secret string) (AgentToken, string, error) {
+	now := e.Now().UTC()
+	var out AgentToken
+	var token string
+	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+		t, err := e.lockAgentToken(ctx, tx, account, id)
+		if err != nil {
+			return err
+		}
+		var claimHash string
+		if err := tx.QueryRow(ctx, `SELECT claim_hash FROM agent_approval_tokens WHERE id = $1`, t.ID).Scan(&claimHash); err != nil {
+			return err
+		}
+		if t.RequestedHost != host || subtle.ConstantTimeCompare([]byte(claimHash), []byte(hashSecret(strings.TrimSpace(secret)))) != 1 {
+			return forbidden("only the agent that asked for this token can claim it, with its claim secret")
+		}
+		switch {
+		case t.Status == "denied":
+			return forbidden("Zach denied this agent approval token")
+		case t.Status == "pending" && !t.RequestExpiresAt.After(now):
+			return conflict("this agent approval token request expired before Zach decided; ask again")
+		case t.Status == "pending":
+			return ErrAgentTokenPending
+		case t.ClaimedAt != nil:
+			return conflict("this agent approval token was already claimed; it is shown only once")
+		case t.RevokedAt != nil:
+			return conflict("this agent approval token was revoked")
+		case t.ExpiresAt != nil && !t.ExpiresAt.After(now):
+			return conflict("this agent approval token expired before it was claimed")
+		}
+		if token, err = randomSecret(AgentTokenPrefix); err != nil {
+			return err
+		}
+		out, err = scanAgentToken(tx.QueryRow(ctx, `UPDATE agent_approval_tokens SET claimed_at = $2, token_hash = $3, token_prefix = $4
+			WHERE id = $1 RETURNING `+agentTokenColumns, t.ID, now, hashSecret(token), token[:len(AgentTokenPrefix)+6]))
+		return err
+	})
+	if err != nil {
+		return AgentToken{}, "", err
+	}
+	return out, token, nil
+}
+
+// AgentTokenByToken is the claimed, unrevoked, unexpired token raw names, or ErrAgentTokenInvalid.
+func (e *Engine) AgentTokenByToken(ctx context.Context, raw string) (AgentToken, error) {
+	raw = strings.TrimSpace(raw)
+	if !strings.HasPrefix(raw, AgentTokenPrefix) {
+		return AgentToken{}, ErrAgentTokenInvalid
+	}
+	t, err := scanAgentToken(e.p.QueryRow(ctx, `SELECT `+agentTokenColumns+` FROM agent_approval_tokens WHERE token_hash = $1`, hashSecret(raw)))
+	if errors.Is(err, ErrNotFound) {
+		return AgentToken{}, ErrAgentTokenInvalid
+	}
+	if err != nil {
+		return AgentToken{}, err
+	}
+	if !agentTokenLive(t, e.Now()) {
+		return t, ErrAgentTokenInvalid
+	}
+	return t, nil
+}
+
+func agentTokenLive(t AgentToken, now time.Time) bool {
+	return t.Status == "approved" && t.ClaimedAt != nil && t.RevokedAt == nil && t.ExpiresAt != nil && t.ExpiresAt.After(now)
+}
+
+// RevokeOwnAgentToken is an agent ending the token it holds (raw) before it expires.
+func (e *Engine) RevokeOwnAgentToken(ctx context.Context, raw, agentID string) (AgentToken, error) {
+	t, err := e.AgentTokenByToken(ctx, raw)
+	if err != nil {
+		return t, err
+	}
+	by := "agent"
+	if a := strings.TrimSpace(agentID); a != "" && len(a) <= 200 {
+		by = "agent:" + a
+	}
+	return t, e.RevokeAgentToken(ctx, t.Account, t.ID, by, "revoked by the agent holding it")
+}
+
+// agentTokenScopeMatches reports whether t's scope covers a run of workflowID, with its repositories
+// (its checkout directory, the repository it asked for, and a V2 run's canonical URL).
+func agentTokenScopeMatches(t AgentToken, runID, workflowID string, repos ...string) bool {
+	switch t.Scope {
+	case AgentTokenScopeAll:
+		return true
+	case AgentTokenScopeWorkflow:
+		return strings.EqualFold(t.ScopeValue, workflowID)
+	case AgentTokenScopeRun:
+		return strings.EqualFold(t.ScopeValue, runID)
+	case AgentTokenScopeRepo:
+		for _, repo := range repos {
+			repo = strings.TrimSuffix(strings.TrimRight(strings.TrimSpace(repo), "/"), ".git")
+			if repo != "" && StandingScopeMatches("", t.ScopeValue, "", repo) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// AgentTokenScopeLabel says in words what scope (and value) covers.
+func AgentTokenScopeLabel(scope, value string) string {
+	switch scope {
+	case AgentTokenScopeAll:
+		return "Every run"
+	case AgentTokenScopeRepo:
+		return "Repository " + value
+	case AgentTokenScopeWorkflow:
+		return "Workflow " + shortRef(value)
+	case AgentTokenScopeRun:
+		return "Run " + shortRef(value)
+	}
+	return scope
+}
+
+func agentTokenWho(a agentTokenActor) string {
+	if a.AgentID != "" {
+		return fmt.Sprintf("Agent %s, with Zach's agent approval token %s,", a.AgentID, shortRef(a.TokenID))
+	}
+	return fmt.Sprintf("An agent with Zach's agent approval token %s", shortRef(a.TokenID))
+}
+
+// ActWithAgentToken is an agent (agentID) using token t on account's run runID: approve its
+// sign-off, deny what it asked, reply to its ask, or send it more input. It checks, under the
+// token's row lock, that the token is still live, carries the action and covers the run; every
+// attempt, allowed or refused, is recorded in agent_approval_token_uses.
+func (e *Engine) ActWithAgentToken(ctx context.Context, t AgentToken, runID, action, text, agentID string) error {
+	agentID = strings.TrimSpace(agentID)
+	if len(agentID) > 200 || strings.ContainsAny(agentID, "\r\n\x00") {
+		agentID = ""
+	}
+	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+		cur, err := e.lockAgentToken(ctx, tx, t.Account, t.ID)
+		if err != nil {
+			return err
+		}
+		if !agentTokenLive(cur, e.Now()) {
+			return ErrAgentTokenInvalid
+		}
+		need := action
+		if action == "reply" {
+			need = AgentTokenInput
+		}
+		if !slices.Contains(AgentTokenActions, need) {
+			return bad("unknown action %q: want approve, deny, reply or input", action)
+		}
+		if !cur.HasAction(need) {
+			return forbidden("this agent approval token does not allow %s (it allows %s)", need, strings.Join(cur.Actions, ", "))
+		}
+		r, err := e.lockQueueAndRun(ctx, tx, cur.Account, runID)
+		if err != nil {
+			return err
+		}
+		var repoURL string
+		if err := tx.QueryRow(ctx, `SELECT coalesce(repo_url, '') FROM workflow_runs WHERE id = $1`, r.ID).Scan(&repoURL); err != nil {
+			return err
+		}
+		if !agentTokenScopeMatches(cur, r.ID, r.WorkflowID, r.Repo, r.RequestedRepo, repoURL) {
+			return forbidden("this run is outside the agent approval token's scope (%s)", AgentTokenScopeLabel(cur.Scope, cur.ScopeValue))
+		}
+		actx := withAgentTokenActor(ctx, agentTokenActor{TokenID: cur.ID, AgentID: agentID, Deny: action == AgentTokenDeny})
+		switch action {
+		case AgentTokenApprove, AgentTokenDeny, "reply":
+			pending, err := pendingSecretNames(ctx, tx, r.ID)
+			if err != nil {
+				return err
+			}
+			if len(pending) > 0 {
+				return conflict("this run asks for secret(s) %s only Zach can give: answer it on its page", quotedNames(pending))
+			}
+			err = e.replyTxRecording(actx, tx, cur.Account, r.ID, text, "", false, action == AgentTokenApprove)
+			if err != nil {
+				return err
+			}
+		case AgentTokenInput:
+			if err := agenttext.Validate(text); err != nil {
+				return bad("%s", err)
+			}
+			if strings.TrimSpace(text) == "" {
+				return bad("additional input needs text")
+			}
+			if strings.ContainsRune(text, 0) {
+				return bad("additional input cannot contain a NUL character")
+			}
+			if stepRequiresHumanSignoff(r) && !cur.HasAction(AgentTokenApprove) {
+				return forbidden("input is refused during a human sign-off unless the token also allows approve")
+			}
+			var sent int
+			if err := tx.QueryRow(ctx, `SELECT count(*) FROM workflow_run_events
+				WHERE run_id = $1 AND kind = 'input' AND agent_token_id IS NOT NULL AND at > $2`,
+				r.ID, e.Now().Add(-HostInputWindow)).Scan(&sent); err != nil {
+				return err
+			}
+			if sent >= MaxAgentTokenInputsPerRun {
+				return conflict("rate limit reached: agent tokens already sent %d inputs to this run in the last %s", sent, HostInputWindow)
+			}
+			if err := e.addInputLocked(actx, tx, cur.Account, r, text); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.Exec(ctx, `UPDATE agent_approval_tokens SET use_count = use_count + 1, last_used_at = $2 WHERE id = $1`, cur.ID, e.Now()); err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `INSERT INTO agent_approval_token_uses (token_id, account_id, run_id, action, agent_id, at, allowed)
+			VALUES ($1, $2, $3, $4, $5, $6, true)`, cur.ID, cur.Account, r.ID, action, agentID, e.Now())
+		return err
+	})
+	if err != nil {
+		var runRef any
+		if uuidRe.MatchString(runID) {
+			var exists bool
+			if qerr := e.p.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM workflow_runs WHERE id = $1 AND account_id = $2)`, runID, t.Account).Scan(&exists); qerr == nil && exists {
+				runRef = runID
+			}
+		}
+		why := err.Error()
+		if errors.Is(err, ErrNotFound) {
+			why = "no such run in this account"
+		}
+		if len(why) > 500 {
+			why = why[:500]
+		}
+		if _, lerr := e.p.Exec(ctx, `INSERT INTO agent_approval_token_uses (token_id, account_id, run_id, action, agent_id, at, allowed, refusal)
+			VALUES ($1, $2, $3, $4, $5, $6, false, $7)`, t.ID, t.Account, runRef, action, agentID, e.Now(), why); lerr != nil {
+			return errors.Join(err, lerr)
+		}
+	}
+	return err
+}

@@ -119,6 +119,9 @@ func main() {
 	case "client":
 		// an interactive Claude Code or Codex through the gateway with a client gateway token
 		os.Exit(clientgw.CLI(ctx, os.Args[2:], os.Getenv, os.Stdout, os.Stderr, clientgw.Probe))
+	case "agent-token", "agent-tokens":
+		// an agent's temporary approval token: ask Zach for one, claim it, act on runs with it
+		os.Exit(workflow.AgentTokenCLI(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, http.DefaultClient, time.Sleep))
 	case "secret":
 		os.Exit(workflow.SecretCLI(ctx, os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr, http.DefaultClient, workflow.StdoutIsTerminal))
 	case "broker":
@@ -134,7 +137,7 @@ func main() {
 	case "version":
 		fmt.Println(version(os.Getenv))
 	default:
-		err = fmt.Errorf("unknown command %q: want server, host, probe, gateway, secret-broker, git-credential, runner, workflow, sql, schema, describe, readme, hosts, sandbox, client, secret, broker, paseo, commit-check, vapid-keys or version", cmd)
+		err = fmt.Errorf("unknown command %q: want server, host, probe, gateway, secret-broker, git-credential, runner, workflow, agent-token, sql, schema, describe, readme, hosts, sandbox, client, secret, broker, paseo, commit-check, vapid-keys or version", cmd)
 	}
 	if err != nil {
 		log.Fatal(err)

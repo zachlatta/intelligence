@@ -893,6 +893,7 @@ type runEvent struct {
 	ActorHost       string // an agent on this host sent it with the host's key
 	ActorAgentID    string
 	StandingInputID string
+	AgentTokenID    string // an agent sent it with Zach's agent approval token
 }
 
 // stepView is one step of a run as its page shows it.
@@ -1383,7 +1384,8 @@ func readRunPageEvents(ctx context.Context, p *pgxpool.Pool, runID string, after
                  WHEN i.pending THEN 'pending'
                  WHEN i.event_id IS NOT NULL THEN 'failed' ELSE '' END, COALESCE(c.error, ''),
             COALESCE(e.api_key_id::text, ''), COALESCE(ek.name, ''), COALESCE(e.mcp_token_id::text, ''),
-            COALESCE(e.actor_host, ''), COALESCE(e.actor_agent_id, ''), COALESCE(e.standing_input_id::text, '')
+            COALESCE(e.actor_host, ''), COALESCE(e.actor_agent_id, ''), COALESCE(e.standing_input_id::text, ''),
+            COALESCE(e.agent_token_id::text, '')
             FROM workflow_run_events e
             LEFT JOIN workflow_model_suggestions s ON s.id=e.suggestion_id
             LEFT JOIN workflow_run_inputs i ON i.event_id=e.id AND i.run_id=e.run_id AND e.kind='input'
@@ -1397,7 +1399,7 @@ func readRunPageEvents(ctx context.Context, p *pgxpool.Pool, runID string, after
 		var e runEvent
 		var selected []byte
 		var token *string
-		err := row.Scan(&e.ID, &e.Kind, &e.Step, &e.ToStep, &e.Text, &e.At, &selected, &token, &e.InputStatus, &e.InputError, &e.APIKeyID, &e.APIKeyName, &e.MCPTokenID, &e.ActorHost, &e.ActorAgentID, &e.StandingInputID)
+		err := row.Scan(&e.ID, &e.Kind, &e.Step, &e.ToStep, &e.Text, &e.At, &selected, &token, &e.InputStatus, &e.InputError, &e.APIKeyID, &e.APIKeyName, &e.MCPTokenID, &e.ActorHost, &e.ActorAgentID, &e.StandingInputID, &e.AgentTokenID)
 		if err == nil && e.Kind == "model_suggestion" {
 			e.Text = modelSuggestionLine(selected, token)
 		}
@@ -1653,6 +1655,15 @@ func linkRuns(text string) string {
 	return runID.ReplaceAllString(text, "[$0](/workflow-runs/$0)")
 }
 
+// agentTokenActor names the agent that used an agent approval token, and the token.
+func (e runEvent) agentTokenActor() string {
+	who := "An agent"
+	if e.ActorAgentID != "" {
+		who = "Agent `" + e.ActorAgentID + "`"
+	}
+	return who + " with agent approval token [" + short(e.AgentTokenID) + "](/agent-tokens)"
+}
+
 func (e runEvent) Line() string {
 	switch e.Kind {
 	case "status":
@@ -1696,12 +1707,20 @@ func (e runEvent) Line() string {
 		}
 		return "Asked Zach"
 	case "reply":
+		if e.AgentTokenID != "" {
+			return e.agentTokenActor() + " replied: " + e.Text
+		}
 		if e.APIKeyName != "" {
 			return "API key " + e.APIKeyName + " replied: " + e.Text
 		}
 		return "Zach replied: " + e.Text
 	case "signoff_approved":
+		if e.AgentTokenID != "" {
+			return e.agentTokenActor() + " approved sign-off on Zach's behalf: " + e.Text
+		}
 		return "Zach explicitly approved sign-off: " + e.Text
+	case "denied":
+		return e.agentTokenActor() + " denied on Zach's behalf: " + e.Text
 	case "signoff_review":
 		return "Sign-off policy: " + e.Text
 	case "signoff_required":

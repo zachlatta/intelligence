@@ -37,7 +37,7 @@ func undeliveredInputs(ctx context.Context, tx pgx.Tx, runID string, now time.Ti
     WHERE d0.command_id=o.command_id AND d0.via='original'
   ) = 1 THEN coalesce(c0.args->>'text', e.text)
   ELSE '' END,
-  e.text, coalesce(k.name, ''), coalesce(e.mcp_token_id::text, ''), coalesce(e.actor_host, ''), coalesce(e.actor_agent_id, ''), coalesce(e.standing_input_id::text, '')
+  e.text, coalesce(k.name, ''), coalesce(e.mcp_token_id::text, ''), coalesce(e.actor_host, ''), coalesce(e.actor_agent_id, ''), coalesce(e.standing_input_id::text, ''), coalesce(e.agent_token_id::text, '')
  FROM workflow_run_input_deliveries o
  JOIN workflow_run_events e ON e.id=o.event_id
  LEFT JOIN commands c0 ON c0.id=o.command_id
@@ -54,7 +54,7 @@ func undeliveredInputs(ctx context.Context, tx pgx.Tx, runID string, now time.Ti
 		var in input
 		var cmdText, rawText string
 		var src inputSource
-		if err := row.Scan(&in.Event, &in.At, &in.Kind, &cmdText, &rawText, &src.apiKeyName, &src.mcpTokenID, &src.host, &src.agentID, &src.standingInputID); err != nil {
+		if err := row.Scan(&in.Event, &in.At, &in.Kind, &cmdText, &rawText, &src.apiKeyName, &src.mcpTokenID, &src.host, &src.agentID, &src.standingInputID, &src.agentTokenID); err != nil {
 			return in, err
 		}
 		if cmdText != "" {
@@ -71,19 +71,24 @@ func undeliveredInputs(ctx context.Context, tx pgx.Tx, runID string, now time.Ti
 // inputSource is who sent an input other than the human: an API key, an MCP token, or an agent
 // on an enrolled host with the host's key. All empty: the human.
 type inputSource struct {
-	apiKeyName, mcpTokenID, host, agentID, standingInputID string
+	apiKeyName, mcpTokenID, host, agentID, standingInputID, agentTokenID string
 }
 
 // inputSourceFrom is the sender ctx carries (WithAPIActor, WithMCPActor, WithHostActor).
 func inputSourceFrom(ctx context.Context) inputSource {
 	h := hostActorFrom(ctx)
-	return inputSource{apiKeyName: apiActorFrom(ctx).KeyName, mcpTokenID: mcpActorFrom(ctx).TokenID, host: h.Host, agentID: h.AgentID}
+	return inputSource{apiKeyName: apiActorFrom(ctx).KeyName, mcpTokenID: mcpActorFrom(ctx).TokenID, host: h.Host, agentID: actorAgentID(ctx),
+		agentTokenID: agentTokenActorFrom(ctx).TokenID}
 }
 
 func formatInputHeading(s inputSource) string {
 	switch {
 	case s.standingInputID != "":
 		return fmt.Sprintf("Standing input %s for this run:", shortRef(s.standingInputID))
+	case s.agentTokenID != "" && s.agentID != "":
+		return fmt.Sprintf("Additional input from agent %s with Zach's agent approval token %s (an agent Zach granted this token in Intelligence, not Zach directly) for this run:", s.agentID, shortRef(s.agentTokenID))
+	case s.agentTokenID != "":
+		return fmt.Sprintf("Additional input from an agent with Zach's agent approval token %s (an agent Zach granted this token in Intelligence, not Zach directly) for this run:", shortRef(s.agentTokenID))
 	case s.mcpTokenID != "":
 		return fmt.Sprintf("Additional input from MCP token %s (an MCP client, not the human directly) for this run:", shortRef(s.mcpTokenID))
 	case s.host != "" && s.agentID != "":
@@ -110,9 +115,9 @@ func (e *Engine) recordQueuedInput(ctx context.Context, tx pgx.Tx, r run, text s
 		step = ptr(r.Step)
 	}
 	host := hostActorFrom(ctx)
-	if _, err := tx.Exec(ctx, `INSERT INTO workflow_run_events (run_id, account_id, at, kind, step, text, api_key_id, mcp_token_id, actor_host, actor_agent_id)
-		VALUES ($1, $2, $3, 'input', $4, $5, $6, $7, $8, $9)`,
-		r.ID, r.Account, e.Now(), step, text, nullUUID(actor.KeyID), nullUUID(mcpActorFrom(ctx).TokenID), nullText(host.Host), nullText(host.AgentID)); err != nil {
+	if _, err := tx.Exec(ctx, `INSERT INTO workflow_run_events (run_id, account_id, at, kind, step, text, api_key_id, mcp_token_id, actor_host, actor_agent_id, agent_token_id)
+		VALUES ($1, $2, $3, 'input', $4, $5, $6, $7, $8, $9, $10)`,
+		r.ID, r.Account, e.Now(), step, text, nullUUID(actor.KeyID), nullUUID(mcpActorFrom(ctx).TokenID), nullText(host.Host), nullText(actorAgentID(ctx)), nullUUID(agentTokenActorFrom(ctx).TokenID)); err != nil {
 		return err
 	}
 	_, err := tx.Exec(ctx, fleet.NotifySQL, fleet.WorkflowRunTopic(r.ID))
@@ -179,8 +184,8 @@ func (e *Engine) recordInput(ctx context.Context, tx pgx.Tx, r run, kind string,
 	var event int64
 	actor := apiActorFrom(ctx)
 	host := hostActorFrom(ctx)
-	if err := tx.QueryRow(ctx, `INSERT INTO workflow_run_events (run_id, account_id, at, kind, step, text, api_key_id, mcp_token_id, actor_host, actor_agent_id)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id`, r.ID, r.Account, e.Now(), kind, step, eventText, nullUUID(actor.KeyID), nullUUID(mcpActorFrom(ctx).TokenID), nullText(host.Host), nullText(host.AgentID)).Scan(&event); err != nil {
+	if err := tx.QueryRow(ctx, `INSERT INTO workflow_run_events (run_id, account_id, at, kind, step, text, api_key_id, mcp_token_id, actor_host, actor_agent_id, agent_token_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id`, r.ID, r.Account, e.Now(), kind, step, eventText, nullUUID(actor.KeyID), nullUUID(mcpActorFrom(ctx).TokenID), nullText(host.Host), nullText(actorAgentID(ctx)), nullUUID(agentTokenActorFrom(ctx).TokenID)).Scan(&event); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(ctx, fleet.NotifySQL, fleet.WorkflowRunTopic(r.ID)); err != nil {

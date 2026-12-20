@@ -1,5 +1,13 @@
 [
   {
+    "id": "agent-approval-tokens",
+    "released": "2026-12-20",
+    "title": "Let an agent approve, deny or answer runs for you, for a while",
+    "summary": "An agent can now ask you for a temporary token to approve sign-offs, deny asks or answer workflow runs while you are away: intelligence agent-token request, naming the scope (every run, one repository, one workflow or one run), what it may do and for how long. Open Agent tokens from the page switcher to see who asked and why, adjust the scope, actions or lifetime, then Approve or Deny, and revoke a token any time. Anything outside what you allowed, or after it expires, is refused, and every use is listed there and on the run.",
+    "media": "agent-approval-tokens.png",
+    "mediaAlt": "The Agent tokens page on a local instance with throwaway data: under Waiting for you, agent agent-docs-7 on host-1 asks for Repository /w/app with approve, deny and input for 8 hours, with its reason, a scope menu and value, action checkboxes, a lifetime menu, a note box, and Approve and Deny buttons. Below, Live tokens lists a token for one run that may deny and input, with its expiry, use count and Revoke, and What agents did with them lists a deny and a reply that were done and an approve that was refused because the token does not allow approve."
+  },
+  {
     "id": "mcp-apps-inline-schedule-approval",
     "released": "2026-12-19",
     "title": "Approve agents' workflow schedules inline in T3 Code",

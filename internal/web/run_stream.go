@@ -25,7 +25,7 @@ const runStreamTail = 150
 // the run page shows them as dividers in its live chat, and the rest as quiet lines.
 var transitionKinds = map[string]bool{
 	"started": true, "submitted": true, "workspace": true, "next": true, "skip": true, "back": true,
-	"done": true, "fail": true, "cancel": true, "ask": true, "reply": true, "signoff_approved": true,
+	"done": true, "fail": true, "cancel": true, "ask": true, "reply": true, "signoff_approved": true, "denied": true,
 	"signoff_required": true, "stalled": true, "resume": true,
 }
 

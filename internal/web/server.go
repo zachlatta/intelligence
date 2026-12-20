@@ -540,6 +540,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	a.runCredentialRoutes(mux)
 	a.runContainerRoutes(mux)
 	a.secretBrokerRoutes(mux)
+	a.agentTokenRoutes(mux)
 	mux.HandleFunc("POST /api/broker/logins", a.hostWrite(a.enrollBrokerLogin))
 	mux.HandleFunc("POST /api/broker/leases/sync", a.syncBrokerLeases)
 	mux.HandleFunc("POST /api/broker/leases", a.write(a.issueBrokerLeases))

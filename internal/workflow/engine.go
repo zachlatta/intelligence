@@ -602,8 +602,9 @@ func (e *Engine) eventID(ctx context.Context, tx pgx.Tx, r run, kind string, ste
 	actor := apiActorFrom(ctx)
 	host := hostActorFrom(ctx)
 	var id int64
-	if err := tx.QueryRow(ctx, `INSERT INTO workflow_run_events (run_id, account_id, at, kind, step, to_step, text, api_key_id, mcp_token_id, actor_host, actor_agent_id)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id`, r.ID, r.Account, e.Now(), kind, step, to, text, nullUUID(actor.KeyID), nullUUID(mcpActorFrom(ctx).TokenID), nullText(host.Host), nullText(host.AgentID)).Scan(&id); err != nil {
+	tok := agentTokenActorFrom(ctx)
+	if err := tx.QueryRow(ctx, `INSERT INTO workflow_run_events (run_id, account_id, at, kind, step, to_step, text, api_key_id, mcp_token_id, actor_host, actor_agent_id, agent_token_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING id`, r.ID, r.Account, e.Now(), kind, step, to, text, nullUUID(actor.KeyID), nullUUID(mcpActorFrom(ctx).TokenID), nullText(host.Host), nullText(actorAgentID(ctx)), nullUUID(tok.TokenID)).Scan(&id); err != nil {
 		return 0, err
 	}
 	if _, err := tx.Exec(ctx, fleet.NotifySQL, fleet.WorkflowRunTopic(r.ID)); err != nil {
@@ -2277,8 +2278,9 @@ func (e *Engine) replyTx(ctx context.Context, tx pgx.Tx, account int64, runID, t
 // (a secret reply keeps its summary, not the orchestrator's fetch instructions).
 func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64, runID, text, recorded string, fromBrowser, approve bool) error {
 	actor := apiActorFrom(ctx)
-	if approve && (!fromBrowser || actor.KeyID != "") {
-		return forbidden("explicit sign-off approval requires an authenticated human browser session in Intelligence")
+	tok := agentTokenActorFrom(ctx)
+	if approve && ((!fromBrowser && tok.TokenID == "") || actor.KeyID != "") {
+		return forbidden("explicit sign-off approval requires an authenticated human browser session in Intelligence, or an agent approval token Zach granted with the approve action")
 	}
 	r, err := e.lockQueueAndRun(ctx, tx, account, runID)
 	if err != nil {
@@ -2302,6 +2304,9 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 	if approve && strings.TrimSpace(text) == "" {
 		text = "Approved"
 	}
+	if tok.Deny && strings.TrimSpace(text) == "" {
+		text = "Denied"
+	}
 	if err := agenttext.Validate(text); err != nil {
 		return bad("%s", err)
 	}
@@ -2315,7 +2320,7 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 		if actor.KeyID != "" {
 			return forbidden("this sign-off step requires an authenticated human browser action in Intelligence; API-key replies are refused")
 		}
-		if !fromBrowser {
+		if !fromBrowser && tok.TokenID == "" {
 			return forbidden("this sign-off step requires an authenticated human browser action in Intelligence; email replies cannot answer or approve sign-off")
 		}
 	}
@@ -2337,6 +2342,20 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 		if onSignoff {
 			signoffNote = fmt.Sprintf("\n\nNote: This reply came from API key %q, not from Zach. It is not Zach's approval unless this workflow's instructions explicitly authorize this API key to approve sign-off.", actor.KeyName)
 		}
+	} else if tok.TokenID != "" {
+		who := agentTokenWho(tok)
+		switch {
+		case approve:
+			heading = fmt.Sprintf("%s approved this sign-off step on Zach's behalf (Zach granted this token the approve action in Intelligence):", who)
+		case tok.Deny:
+			heading = fmt.Sprintf("%s DENIED what you asked, on Zach's behalf:", who)
+			signoffNote = "\n\nNote: This is a denial. Do NOT do what you asked about, and do NOT advance past this step on its account; apply requested changes (back), re-ask, or fail/cancel as instructed."
+		default:
+			heading = fmt.Sprintf("%s replied to your note on Zach's behalf (not Zach directly):", who)
+			if stepRequiresHumanSignoff(r) {
+				signoffNote = "\n\nNote: This plain reply does NOT approve sign-off. Do NOT advance past this sign-off step; apply requested changes (back), re-ask, or fail/cancel as instructed."
+			}
+		}
 	} else if approve {
 		heading = "Zach explicitly approved this sign-off step in Intelligence:"
 	} else if stepRequiresHumanSignoff(r) {
@@ -2350,7 +2369,7 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 				return err
 			}
 		} else {
-			if !approve {
+			if !approve && tok.TokenID == "" {
 				heading = "A reply arrived for this workflow:"
 			}
 			if err := e.unstall(ctx, tx, r, "Resumed: a reply arrived for the existing orchestrator."); err != nil {
@@ -2364,6 +2383,8 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 		who := "Zach"
 		if actor.KeyID != "" {
 			who = fmt.Sprintf("API key %q (an automated API caller, not Zach)", actor.KeyName)
+		} else if tok.TokenID != "" {
+			who = agentTokenWho(tok) + " (on Zach's behalf, not Zach directly)"
 		}
 		aheadHeading, closing := aheadReplyHeading(r, ahead, who)
 		prompt = fmt.Sprintf("%s\n\n%s\n\n%s", aheadHeading, text, closing)
@@ -2378,6 +2399,8 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 		who := "Zach"
 		if actor.KeyID != "" {
 			who = fmt.Sprintf("API key %q", actor.KeyName)
+		} else if tok.TokenID != "" {
+			who = agentTokenWho(tok)
 		}
 		prompt += fmt.Sprintf("\n\n%s replied without providing the requested secret(s) %s; they were dismissed. Ask again with --secret if you still need them.",
 			who, quotedNames(pendingNames))
@@ -2400,10 +2423,8 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 	if err := e.recordInput(ctx, tx, r, "reply", ptr(r.Step), recorded, c.ID); err != nil {
 		return err
 	}
-	if approve {
-		if err := e.event(ctx, tx, r, "signoff_approved", ptr(r.Step), nil, recorded); err != nil {
-			return err
-		}
+	if err := e.recordDecision(ctx, tx, r, approve, recorded); err != nil {
+		return err
 	}
 	if err := e.dismissPendingSecrets(ctx, tx, r); err != nil {
 		return err
@@ -2417,6 +2438,18 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 	}
 	r.Status = after
 	return e.refreshActivity(ctx, tx, r)
+}
+
+// recordDecision records an explicit sign-off approval (signoff_approved) or an agent token's
+// denial (denied) beside the reply that carried it.
+func (e *Engine) recordDecision(ctx context.Context, tx pgx.Tx, r run, approve bool, recorded string) error {
+	switch {
+	case approve:
+		return e.event(ctx, tx, r, "signoff_approved", ptr(r.Step), nil, recorded)
+	case agentTokenActorFrom(ctx).Deny:
+		return e.event(ctx, tx, r, "denied", ptr(r.Step), nil, recorded)
+	}
+	return nil
 }
 
 // lockQueueAndRun locks account's run runID for an input that may resume it (a reply, or a
@@ -2462,10 +2495,8 @@ func (e *Engine) resumeWaiting(ctx context.Context, tx pgx.Tx, r run, prompt, ki
 		if err != nil {
 			return err
 		}
-		if approve {
-			if err := e.event(ctx, tx, r, "signoff_approved", ptr(r.Step), nil, recorded); err != nil {
-				return err
-			}
+		if err := e.recordDecision(ctx, tx, r, approve, recorded); err != nil {
+			return err
 		}
 		if err := e.dismissPendingSecrets(ctx, tx, r); err != nil {
 			return err
@@ -2511,10 +2542,8 @@ func (e *Engine) resumeWaiting(ctx context.Context, tx pgx.Tx, r run, prompt, ki
 	if err := e.recordInput(ctx, tx, r, kind, ptr(r.Step), recorded, c.ID); err != nil {
 		return err
 	}
-	if approve {
-		if err := e.event(ctx, tx, r, "signoff_approved", ptr(r.Step), nil, recorded); err != nil {
-			return err
-		}
+	if err := e.recordDecision(ctx, tx, r, approve, recorded); err != nil {
+		return err
 	}
 	if err := e.dismissPendingSecrets(ctx, tx, r); err != nil {
 		return err

@@ -76,6 +76,10 @@ One binary, with these commands:
   their own logins (Direct clients through the gateway, below). It needs no host key.
 - `intelligence secret`: what agents on a workflow run's host run to fetch a secret Zach
   stored for the run (Temporary secrets, below). It reaches the server with the host's key.
+- `intelligence agent-token request|claim|status|approve|deny|reply|input|revoke`: an agent asks
+  Zach for a temporary agent approval token (with the host's key), claims it once he approves, and
+  approves sign-offs, denies asks, or answers runs with it on his behalf, within the scope, actions
+  and time he allows (Agent approval tokens, below).
 - `intelligence broker enroll|wipe`: enrolls a dedicated subscription login with the server's
   subscription broker, for devboxes to lease, and wipes a devbox's leased credentials at teardown
   (Subscription broker, below). It reaches the server with the host's key.
@@ -199,6 +203,12 @@ The hierarchy is hosts > workspaces > agents:
   the value; Temporary secrets, below), with the views
   `workflow_run_step_visits` (each time a run was on a step, from its moves) and
   `workflow_run_step_times` (each step's visits and time spent, the current one to now): Workflows, below.
+- `agent_approval_tokens` (each agent's request for a temporary approval token: the host and
+  agent that asked, why, the scope, actions and lifetime asked for and granted, the decision, when
+  it expires, was claimed or revoked, its use count; only SHA-256 hashes of the claim secret and the
+  token), `agent_approval_token_uses` (every use on a run, allowed or refused and why) and the view
+  `agent_approval_token_status` (the same without hashes, with `effective_status` and `active`);
+  `workflow_run_events.agent_token_id` names the token an event came from: Agent approval tokens, below.
 - `gmail_connections` (the account's Gmail mailbox: its address, the account holder's own
   addresses, how far it is read, and its Google token, sealed with `CONNECTIONS_KEY`, so reading it
   gives nothing) and `emails` (every email it received, and what it did and why): Email triggers,
@@ -3046,6 +3056,58 @@ human sign-off step (403), while the run waits on Zach's reply, for a finished r
 input is never counted. Inside a V2 run's container the command refuses: to tell its own
 orchestrator something, a run's agent uses `status` or `ask`.
 
+#### Agent approval tokens
+
+An agent can ask Zach for a temporary token that lets it approve, deny or give input to workflow
+runs on its own, so a run need not wait on him for decisions he is happy to hand over: only for
+one repository, one workflow, one run or every run, only for the actions he allows, and only for
+as long as he allows (`internal/workflow/agent_tokens.go`).
+
+1. **Ask.** On an enrolled host, `intelligence agent-token request --scope all|repo|workflow|run
+   [--repo <dir>|.] [--workflow <id>] [--run <id>] --actions approve,deny,input [--ttl 1h]
+   [--reason <text>|@<file>|-] [--wait 30m]` (`POST /api/agent-tokens` with the host's key). The
+   scope is inferred from `--repo`, `--workflow` or `--run` when `--scope` is left out, and `--repo .`
+   is the checkout's main repository (a worktree's too), as a run's `repo` names it. `--ttl` is a
+   duration (`90m`, `8h`, `7d`; at most 30 days) counted from Zach's approval. It answers the request
+   id, the approval URL to give Zach (`/agent-tokens#token-<id>`) and a claim secret, which the CLI
+   keeps mode 600 in `~/.config/intelligence/agent-tokens/<id>.claim`. A request no one decides
+   ends after 24 hours.
+2. **Decide.** **Agent tokens** (`/agent-tokens`, in the page switcher) lists each request with who
+   asked and why. Zach can change its scope (every run, a repository, a workflow or a run), its
+   actions and its lifetime, then **Approve** or **Deny** (`POST /api/agent-tokens/{id}/approve` or
+   `/deny`, signed-in browser only: a host key, MCP token or agent token gets 401). Live tokens are
+   listed with **Revoke** (`/revoke`), which stops one at once, and what agents did with them.
+3. **Claim.** `intelligence agent-token claim <id> [--wait 30m]` (or `request --wait`) polls `POST
+   /api/agent-tokens/{id}/claim` with the claim secret and the same host's key: 202 while Zach has
+   not decided, 403 when he denied it (or for another host or a wrong secret), 409 once claimed,
+   revoked or expired. The token (`iapt_...`) is minted at the claim and shown that once; the CLI
+   saves it mode 600 as `<id>.token`, never prints it, and removes the claim secret. Postgres keeps
+   only SHA-256 hashes of the claim secret and the token, so `/api/sql` never reads either.
+4. **Act.** `intelligence agent-token approve|deny|reply|input --run <id or prefix> [--text
+   <text>|@<file>|-]` (`POST /api/agent-token/runs/{id}/{action}` with `Authorization: Bearer
+   iapt_...`). The token comes from `INTELLIGENCE_AGENT_TOKEN`, `--token-file`, `--token <id>`, or
+   the only saved one. `approve` (needs approve) approves a waiting run's sign-off step, including a
+   `requireHumanSignoff` or V2 one: it records `signoff_approved` with the token, which the step's
+   check accepts as Zach's delegated approval. `deny` (needs deny) refuses what the waiting run
+   asked, and its orchestrator is told not to go ahead or past the step (a `denied` event). `reply`
+   answers an ask without approving and `input` sends a live run more input (both need input; input
+   alone is refused on a human sign-off step, 403, unless the token also allows approve, and past 10
+   token inputs per run per hour, 409). A run waiting on secrets is answered only on its page (409).
+   The orchestrator reads each as an agent's, sent with Zach's token on his behalf, never as Zach's
+   own words; the run page names the agent and the token.
+5. **Check.** Every request is checked under the token's row lock: a token that is revoked,
+   expired, or never claimed answers 401; an action it does not carry, or a run outside its scope
+   (a repository matches the run's directory, explicit repository or V2 repository URL), 403.
+   `intelligence agent-token status` (`GET /api/agent-token`) says what a token allows, and
+   `revoke` (`POST /api/agent-token/revoke`) ends it from the agent's side.
+
+The audit trail is SQL: `agent_approval_token_status` (who asked, what Zach granted, and where each
+stands: `pending`, `request_expired`, `denied`, `approved` until claimed, `active`, `expired` or
+`revoked`), `agent_approval_token_uses` (each use, allowed or refused and why, with the agent's
+`PASEO_AGENT_ID`) and `workflow_run_events.agent_token_id` with `actor_agent_id`. For example:
+`SELECT u.at, u.action, u.allowed, u.refusal, u.run_id, t.scope, t.scope_value FROM
+agent_approval_token_uses u JOIN agent_approval_token_status t ON t.id = u.token_id ORDER BY u.at DESC`.
+
 #### Backfill task summaries after deployment
 
 Run this once after deploying summary support, and repeat to repair any later missing labels.
@@ -4886,6 +4948,15 @@ origin (another site's request is refused with 403), and those with a body must 
 - `POST /api/workflow-runs/{id}/reply` with `{"text", "approve"?}`: answers the note the run waits on (204;
   409 when it waits on none). `"approve": true` is valid only on a sign-off step and also records a
   `signoff_approved` event (empty text becomes “Approved”).
+- `POST /api/agent-tokens` with `{"scope", "scopeValue"?, "actions", "ttl"?, "reason"?}` and a
+  host's key: an agent asks for an agent approval token (201 `{"id", "approvalURL",
+  "claimSecret", ...}`). `POST /api/agent-tokens/{id}/claim` `{"claimSecret"}` with the same host's
+  key: 200 `{"id", "token", "expiresAt", "scope", "scopeValue", "actions"}` once, 202 while
+  pending. `POST /api/agent-tokens/{id}/approve` `{"scope"?, "scopeValue"?, "actions"?, "ttl"?,
+  "note"?}`, `/deny` `{"note"?}` and `/revoke` `{"reason"?}`: signed-in browser only. With the
+  token (`Authorization: Bearer iapt_...`) only: `GET /api/agent-token`, `POST
+  /api/agent-token/revoke` `{}` and `POST /api/agent-token/runs/{id}/approve|deny|reply|input`
+  `{"text"}` (Agent approval tokens, above). `GET /agent-tokens`: the page.
 - `POST /api/workflow-runs/replies` with `{"replies": [{"runId", "text"}]}` (1 to 50 different
   full run ids): same-origin browser session only, like `/reply`, with no MCP or API-key path.
   Sends each reply through the same engine call as `/reply` (without `approve`), each in its own

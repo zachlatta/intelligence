@@ -101,6 +101,38 @@ func hostActorFrom(ctx context.Context) HostActor {
 	return actor
 }
 
+// agentTokenActor is an agent acting on a run with an agent approval token the human granted
+// (agent_tokens.go): workflow_run_events record agent_token_id and actor_agent_id, and the
+// orchestrator reads what it sent as that agent's, on Zach's behalf, never as Zach's own.
+type agentTokenActor struct {
+	TokenID string
+	AgentID string // PASEO_AGENT_ID of the agent using the token, when it sent one
+	Deny    bool   // the reply denies what the run asked for
+}
+
+type agentTokenActorKey struct{}
+
+func withAgentTokenActor(ctx context.Context, actor agentTokenActor) context.Context {
+	if actor.TokenID == "" {
+		return ctx
+	}
+	actor.AgentID = strings.TrimSpace(actor.AgentID)
+	return context.WithValue(ctx, agentTokenActorKey{}, actor)
+}
+
+func agentTokenActorFrom(ctx context.Context) agentTokenActor {
+	actor, _ := ctx.Value(agentTokenActorKey{}).(agentTokenActor)
+	return actor
+}
+
+// actorAgentID is the agent an event came from: a host-key agent's, or an agent token user's.
+func actorAgentID(ctx context.Context) string {
+	if h := hostActorFrom(ctx); h.Host != "" {
+		return h.AgentID
+	}
+	return agentTokenActorFrom(ctx).AgentID
+}
+
 func nullText(s string) any {
 	if s == "" {
 		return nil

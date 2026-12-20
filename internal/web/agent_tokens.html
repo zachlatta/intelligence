@@ -1,0 +1,131 @@
+{{define "agent-tokens"}}<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent tokens · Intelligence</title>
+{{template "css"}}
+<script src="/agent_tokens.js" defer></script>
+<style>
+  .tok-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: .75rem; }
+  .tok { padding: .8rem 1rem; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg-subtle); }
+  .tok.pending { border-color: var(--orange-line); background: var(--orange-bg); }
+  .tok:target { box-shadow: 0 0 0 3px var(--ring); }
+  .tok-head { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .6rem; }
+  .tok-reason { margin: .45rem 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13.5px; }
+  .tok-form { display: flex; flex-direction: column; gap: .5rem; margin-top: .55rem; }
+  .tok-row { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem .7rem; }
+  .tok-row label.check { display: inline-flex; align-items: center; gap: .3rem; font-size: 13px; }
+  .tok-row select, .tok-row input[type=text] { height: 1.9rem; font-size: 12.5px; }
+  .tok-row select { width: auto; }
+  .tok-row input[type=text] { width: auto; min-width: 14rem; flex: 1; }
+  .tok-form > .tok-row > label.meta, .tok-form > .tok-row > span.meta { margin: 0; }
+  #live th, #uses th, #past th { text-align: left; }
+  #live td, #uses td, #past td { vertical-align: top; }
+  .tok-acts { display: flex; flex-wrap: wrap; gap: .4rem; }
+  td.act { text-align: right; }
+  .nowrap { white-space: nowrap; }
+  .refusal { color: var(--red); font-size: 12.5px; overflow-wrap: anywhere; }
+  .howto pre { white-space: pre-wrap; font-size: 12px; margin: .4rem 0 0; }
+  #progress { min-height: 1.2rem; }
+</style>
+</head>
+<body>
+{{template "top" "/agent-tokens"}}
+<main class="container page mid" data-page="agent-tokens">
+<div class="page-head">
+  <div><h1>Agent tokens</h1><p class="sub">Temporary tokens agents ask you for, so they can approve sign-offs, deny asks or answer workflow runs on your behalf: only within the scope, actions and time you allow. Every use is recorded on the run and below. Tokens are never shown here.</p></div>
+  <a class="btn sm" href="/workflows">Workflows</a>
+</div>
+<p id="progress" class="meta" role="status"></p>
+
+<section class="card" id="pending">
+  <div class="card-head"><h2>Waiting for you</h2>{{if .Pending}}<span class="badge orange">{{len .Pending}}</span>{{end}}<span class="meta grow">Change the scope, actions or lifetime before you approve, or deny.</span></div>
+  <div class="card-body">{{if .Pending}}<ul class="tok-list">{{range .Pending}}
+    <li class="tok pending" id="token-{{.ID}}" data-token="{{.ID}}">
+      <div class="tok-head"><span class="badge orange">Asked</span><b>{{scopeLabel .RequestedScope .RequestedScopeValue}}</b><span class="badge">{{join .RequestedActions ", "}}</span><span class="badge">{{ttlLabel .RequestedTTLSeconds}}</span>
+        <span class="meta">by {{if .RequestedAgentID}}agent <span class="mono">{{.RequestedAgentID}}</span> on {{end}}<span class="mono">{{.RequestedHost}}</span> · {{at .CreatedAt "short"}} · request ends {{at .RequestExpiresAt "short"}}</span></div>
+      {{if .Reason}}<div class="tok-reason">{{.Reason}}</div>{{end}}
+      <form class="tok-form" data-approve-form="{{.ID}}">
+        <div class="tok-row">
+          <label class="meta" for="scope-{{.ID}}">Scope</label>
+          <select id="scope-{{.ID}}" name="scope">
+            <option value="all"{{if eq .RequestedScope "all"}} selected{{end}}>Every run</option>
+            <option value="repo"{{if eq .RequestedScope "repo"}} selected{{end}}>One repository</option>
+            <option value="workflow"{{if eq .RequestedScope "workflow"}} selected{{end}}>One workflow</option>
+            <option value="run"{{if eq .RequestedScope "run"}} selected{{end}}>One run</option>
+          </select>
+          <input type="text" name="scopeValue" value="{{.RequestedScopeValue}}" placeholder="Repository, workflow id or run id" aria-label="Scope value" list="agent-token-workflows">
+        </div>
+        <div class="tok-row">
+          <span class="meta">May</span>
+          {{$req := .RequestedActions}}{{range $a := $.AllActions}}<label class="check"><input type="checkbox" name="actions" value="{{$a}}"{{range $req}}{{if eq . $a}} checked{{end}}{{end}}>{{$a}}</label>{{end}}
+          <label class="meta" for="ttl-{{.ID}}">for</label>
+          <select id="ttl-{{.ID}}" name="ttl">
+            <option value="" selected>{{ttlLabel .RequestedTTLSeconds}} (as asked)</option>
+            <option value="1h">1 hour</option><option value="8h">8 hours</option><option value="24h">1 day</option><option value="7d">7 days</option><option value="30d">30 days</option>
+          </select>
+        </div>
+        <div class="tok-row"><input type="text" name="note" placeholder="Optional note" aria-label="Note"></div>
+        <div class="tok-acts"><button type="submit" class="btn sm primary" data-approve-token="{{.ID}}">Approve</button><button type="button" class="btn sm ghost" data-deny-token="{{.ID}}">Deny</button></div>
+      </form>
+    </li>{{end}}</ul>
+    <datalist id="agent-token-workflows">{{range .Workflows}}<option value="{{.ID}}">{{.Name}}</option>{{end}}</datalist>
+  {{else}}<p class="empty-state">No agent is asking for a token.</p>{{end}}</div>
+</section>
+
+<section class="card" id="live">
+  <div class="card-head"><h2>Live tokens</h2>{{if .Live}}<span class="badge">{{len .Live}}</span>{{end}}<span class="meta grow">Revoke one to stop it at once.</span></div>
+  {{if .Live}}<div class="table-wrap"><table>
+    <thead><tr><th>Scope</th><th>May</th><th>Agent</th><th>Expires</th><th>Uses</th><th></th></tr></thead>
+    <tbody>{{range .Live}}<tr id="token-{{.ID}}">
+      <td><b>{{scopeLabel .Scope .ScopeValue}}</b><div class="meta mono">{{short .ID}}{{if .TokenPrefix}} · {{.TokenPrefix}}…{{end}}</div></td>
+      <td>{{join .Actions ", "}}</td>
+      <td>{{if .RequestedAgentID}}<span class="mono">{{.RequestedAgentID}}</span> on {{end}}<span class="mono">{{.RequestedHost}}</span>{{if not .ClaimedAt}}<div class="meta">approved, not claimed yet</div>{{end}}</td>
+      <td class="nowrap">{{with .ExpiresAt}}{{at (deref .) "short"}}{{end}}</td>
+      <td>{{.UseCount}}{{with .LastUsedAt}}<div class="meta">last {{at (deref .) "short"}}</div>{{end}}</td>
+      <td class="act"><button type="button" class="btn sm ghost" data-revoke-token="{{.ID}}">Revoke</button></td>
+    </tr>{{end}}</tbody>
+  </table></div>{{else}}<div class="card-body"><p class="empty-state">No live token.</p></div>{{end}}
+</section>
+
+<section class="card" id="uses">
+  <div class="card-head"><h2>What agents did with them</h2><span class="meta grow">The latest 50 uses, allowed or refused.</span></div>
+  {{if .Uses}}<div class="table-wrap"><table>
+    <thead><tr><th>When</th><th>Token</th><th>Action</th><th>Run</th><th>Agent</th><th>Result</th></tr></thead>
+    <tbody>{{range .Uses}}<tr>
+      <td class="nowrap">{{at .At "short"}}</td>
+      <td class="mono">{{short .TokenID}}</td>
+      <td>{{.Action}}</td>
+      <td>{{if .RunID}}<a class="mono" href="/workflow-runs/{{.RunID}}">{{short .RunID}}</a>{{end}}</td>
+      <td class="mono">{{.AgentID}}</td>
+      <td>{{if .Allowed}}<span class="badge">done</span>{{else}}<span class="refusal">refused: {{.Refusal}}</span>{{end}}</td>
+    </tr>{{end}}</tbody>
+  </table></div>{{else}}<div class="card-body"><p class="empty-state">No token has been used yet.</p></div>{{end}}
+</section>
+
+{{if .Past}}<section class="card" id="past">
+  <div class="card-head"><h2>Ended</h2><span class="meta grow">Denied, expired and revoked tokens, newest first.</span></div>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Scope</th><th>May</th><th>Agent</th><th>How it ended</th></tr></thead>
+    <tbody>{{range .Past}}<tr>
+      <td>{{if .Scope}}{{scopeLabel .Scope .ScopeValue}}{{else}}{{scopeLabel .RequestedScope .RequestedScopeValue}}{{end}}<div class="meta mono">{{short .ID}}</div></td>
+      <td>{{if .Actions}}{{join .Actions ", "}}{{else}}{{join .RequestedActions ", "}}{{end}}</td>
+      <td>{{if .RequestedAgentID}}<span class="mono">{{.RequestedAgentID}}</span> on {{end}}<span class="mono">{{.RequestedHost}}</span></td>
+      <td>{{if eq .EffectiveStatus "denied"}}Denied{{with .DecisionNote}}: {{.}}{{end}}{{else if eq .EffectiveStatus "revoked"}}Revoked {{with .RevokedAt}}{{at (deref .) "short"}}{{end}}{{with .RevokeReason}}: {{.}}{{end}}{{else if eq .EffectiveStatus "expired"}}Expired {{with .ExpiresAt}}{{at (deref .) "short"}}{{end}}{{else}}Request ended undecided{{end}}</td>
+    </tr>{{end}}</tbody>
+  </table></div>
+</section>{{end}}
+
+<section class="card howto">
+  <div class="card-head"><h2>How an agent asks</h2></div>
+  <div class="card-body"><p class="meta">On an enrolled host, with its key:</p>
+<pre class="mono">intelligence agent-token request --scope repo --repo . --actions approve,deny,input --ttl 1h --reason "…" --wait 30m
+intelligence agent-token approve --run &lt;id&gt; [--text …]   # or deny, reply, input
+intelligence agent-token revoke</pre></div>
+</section>
+<footer title="{{.Version}}">version {{short .Version}}</footer>
+</main>
+</body>
+</html>
+{{end}}
