@@ -18,6 +18,7 @@
 # and is the fallback (Docker Desktop, rootless Docker, or INTELLIGENCE_TEST_PG_VIA_PORT=1).
 #
 # Set INTELLIGENCE_TEST_PG_EPHEMERAL=1 for a one-shot container removed on exit (e.g. CI).
+# Without Docker, or with INTELLIGENCE_TEST_PG_LOCAL=1, it runs a private local Postgres instead (below).
 # Set INTELLIGENCE_TEST_PG_RESET=1 to force recreating the warm container.
 # Logins still use SCRAM-SHA-256 with real passwords, but with one hash iteration instead of 4096.
 set -euo pipefail
@@ -49,6 +50,81 @@ pg_args=(
   -c shared_buffers=256MB
   -c scram_iterations=1
 )
+
+# Without Docker (a V2 run container, which is never given the host's socket), or with
+# INTELLIGENCE_TEST_PG_LOCAL=1: a private Postgres from the server binaries (initdb on PATH, else
+# Debian's /usr/lib/postgresql/<major>/bin, which the runtime image has), its data in its own
+# directory under TMPDIR, listening only on loopback, port 15432 if free (so Go's test cache hits)
+# or another, with the same settings and a password over TCP, run as a child of this script (so
+# a kill of the suite's process group stops it too) and removed with its data when the command
+# ends. A directory left by a killed run whose owner is gone is removed by the next.
+if [ "${INTELLIGENCE_TEST_PG_LOCAL:-0}" = 1 ] || ! command -v docker >/dev/null 2>&1; then
+  bindir=""
+  if p=$(command -v initdb 2>/dev/null); then
+    bindir=$(dirname "$p")
+  else
+    for d in /usr/lib/postgresql/*/bin; do
+      [ -x "$d/initdb" ] && bindir=$d
+    done
+  fi
+  if [ -z "$bindir" ]; then
+    echo "with-test-postgres: no docker and no Postgres server (initdb): install one, or set TEST_DATABASE_URL" >&2
+    exit 1
+  fi
+  base="${TMPDIR:-/tmp}"
+  for d in "$base"/intelligence-test-pg.*; do
+    [ -f "$d/owner" ] || continue
+    owner=$(cat "$d/owner" 2>/dev/null || true)
+    if [ -n "$owner" ] && ! kill -0 "$owner" 2>/dev/null; then
+      rm -rf "$d"
+    fi
+  done
+  dir=$(mktemp -d "$base/intelligence-test-pg.XXXXXX")
+  echo $$ > "$dir/owner"
+  pg_pid=""
+  cleanup() {
+    if [ -n "$pg_pid" ]; then
+      kill -INT "$pg_pid" 2>/dev/null || true
+      wait "$pg_pid" 2>/dev/null || true
+    fi
+    rm -rf "$dir"
+  }
+  trap cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  printf 'test\n' > "$dir/pw"
+  "$bindir/initdb" -D "$dir/data" -U postgres --pwfile="$dir/pw" --auth-local=trust --auth-host=scram-sha-256 \
+    -E UTF8 --no-instructions -c scram_iterations=1 > "$dir/initdb.log" 2>&1 || { cat "$dir/initdb.log" >&2; exit 1; }
+  ready=0
+  for port in 15432 $((20000 + RANDOM % 40000)) $((20000 + RANDOM % 40000)) $((20000 + RANDOM % 40000)); do
+    (exec 3<>"/dev/tcp/127.0.0.1/${port}") 2>/dev/null && continue
+    # no Unix socket (TCP on loopback only; a deep TMPDIR passes the socket path's 107 bytes), and
+    # dynamic shared memory in the data directory, since a container's /dev/shm is 64 MiB
+    "$bindir/postgres" -D "$dir/data" -c unix_socket_directories= -c listen_addresses=127.0.0.1 -p "$port" \
+      -c dynamic_shared_memory_type=mmap "${pg_args[@]}" > "$dir/postgres.log" 2>&1 &
+    pg_pid=$!
+    for _ in $(seq 1 600); do
+      if "$bindir/pg_isready" -q -h 127.0.0.1 -p "$port"; then
+        ready=1
+        break
+      fi
+      kill -0 "$pg_pid" 2>/dev/null || break
+      sleep 0.05
+    done
+    [ "$ready" = 1 ] && break
+    kill -INT "$pg_pid" 2>/dev/null || true
+    wait "$pg_pid" 2>/dev/null || true
+    pg_pid=""
+  done
+  if [ "$ready" != 1 ]; then
+    echo "with-test-postgres: the local Postgres did not start:" >&2
+    tail -20 "$dir/postgres.log" >&2
+    exit 1
+  fi
+  export TEST_DATABASE_URL="postgres://postgres:test@127.0.0.1:${port}/postgres?sslmode=disable"
+  "$@"
+  exit $?
+fi
 
 if [ "${INTELLIGENCE_TEST_PG_EPHEMERAL:-0}" = 1 ]; then
   name="intelligence-test-pg-$$"

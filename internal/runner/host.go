@@ -334,6 +334,7 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 	env := map[string]string{
 		EnvRunID: spec.RunID, EnvRepo: spec.Repo, EnvBranch: spec.Branch, EnvIO: IODir, EnvWork: WorkDir,
 		EnvAgentSock: filepath.Join(IODir, AgentSockName), "HOME": filepath.Join(WorkDir, "home"),
+		"GOTMPDIR": filepath.Join(WorkDir, GoTmpDir),
 	}
 	for k, v := range map[string]string{EnvBase: spec.Base, EnvGitName: m.cfg.GitName, EnvGitEmail: m.cfg.GitEmail,
 		"INTELLIGENCE_GATEWAY_URL": m.cfg.GatewayURL, "INTELLIGENCE_GATEWAY_PROXY": m.cfg.GatewayProxy} {

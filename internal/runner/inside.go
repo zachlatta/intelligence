@@ -66,6 +66,9 @@ const (
 	BundleName    = "bundle"                 // a checkpoint's commits: git bundle of HEAD since the base
 	DiffName      = "diff"                   // a checkpoint's uncommitted changes, untracked files too
 	MetaName      = "meta.json"              // a checkpoint's Meta
+	// GoTmpDir is GOTMPDIR, in WorkDir: Docker mounts the container's /tmp noexec, and go build, go
+	// tool and go test run the binaries they build from GOTMPDIR (Prepare makes it).
+	GoTmpDir = ".go-tmp"
 )
 
 // The runner's environment, set by the host when it creates the container.
@@ -378,6 +381,12 @@ func Prepare(ctx context.Context, c *Config) (Status, error) {
 	st := Status{Repo: repo, Branch: c.Branch}
 	if err := os.MkdirAll(c.home(), 0o700); err != nil {
 		return st, err
+	}
+	// go refuses a GOTMPDIR that does not exist
+	if d := envOf(c.environ(), "GOTMPDIR"); d != "" {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			return st, err
+		}
 	}
 	env := c.gitEnv()
 	for _, kv := range [][2]string{

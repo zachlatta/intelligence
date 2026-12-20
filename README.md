@@ -1185,8 +1185,9 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   no checkout on this host yet, downloads the run's latest checkpoint. It then serves the run's
   agent socket and starts the container: `--init --cap-drop ALL --security-opt no-new-privileges
   --read-only`, the run's user (the host client's uid), caps, `netfw.ContainerArgs`, `/tmp` on
-  tmpfs, and two host directories: `work/` at `/work` (checkouts, `HOME`, the Paseo home) and `io/`
-  at `/run/intelligence/sock`. The host's own `intelligence` binary is mounted read-only at
+  tmpfs (Docker's default `noexec`; `GOTMPDIR` is `/work/.go-tmp`, which the runner makes, so
+  `go build`, `go tool` and `go test` run what they build), and two host directories: `work/` at
+  `/work` (checkouts, `HOME`, the Paseo home) and `io/` at `/run/intelligence/sock`. The host's own `intelligence` binary is mounted read-only at
   `/usr/local/bin/intelligence` and replaces the image's entrypoint (`--entrypoint`), with the
   command `runner`. The image's `intelligence-runtime-env` refuses the gateway URL without a token,
   and the container's environment has no token, so the runner calls it for the Paseo daemon with
@@ -4327,7 +4328,13 @@ reuses a warm tmpfs-backed Postgres 18 container (`intelligence-test-pg-warm`, p
 Go's test cache. Tests connect to the container's address on Docker's bridge network when the host
 can reach it, because the published port goes through `docker-proxy`, which makes every query's
 round trip 2-3x slower; `INTELLIGENCE_TEST_PG_VIA_PORT=1` uses the published port instead. Set `INTELLIGENCE_TEST_PG_EPHEMERAL=1` for a one-shot throwaway container removed on exit (or
-`INTELLIGENCE_TEST_PG_RESET=1` to recreate the warm container). If you point `TEST_DATABASE_URL`
+`INTELLIGENCE_TEST_PG_RESET=1` to recreate the warm container). Without Docker (a V2 run
+container, which is never given the host's socket), or with `INTELLIGENCE_TEST_PG_LOCAL=1`, it runs a
+private Postgres from the server binaries instead (`initdb` on `PATH`, else
+`/usr/lib/postgresql/<major>/bin`, which the runtime image has): its data in its own directory under
+`TMPDIR`, TCP on `127.0.0.1` only (port 15432 when free, else another), no Unix socket, the same
+settings and password, as a child of the script, and removed with its data when the command ends.
+If you point `TEST_DATABASE_URL`
 at your own Postgres, give that server `max_connections=2000` as `scripts/with-test-postgres` does
 so parallel test binaries and pooled connections never run out ("too many clients").
 
@@ -5147,7 +5154,9 @@ Every checkout must use this entry point to participate. Direct unwrapped `go te
 container builds with separate filesystems cannot share a host-local lock. For another operating
 system or container, provision one shared, readable lock directory and set
 `INTELLIGENCE_TEST_CAPACITY_DIR` consistently for every runner, mounting it into containers if
-needed. The directory must already exist. `INTELLIGENCE_TEST_CAPACITY_HELD` is an internal marker
+needed. The directory must already exist. Inside a V2 run container (`INTELLIGENCE_RUNNER_IO` set),
+whose root is read-only and whose own CPU and memory limits bound its suites, the leases default to
+the container's temp directory. `INTELLIGENCE_TEST_CAPACITY_HELD` is an internal marker
 for nested entry points; do not set it yourself.
 
 ## Configuration

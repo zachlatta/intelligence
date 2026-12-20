@@ -21,7 +21,10 @@ to T2.4). V1 hosts and devboxes are unchanged.
   pinned by digest, apt reads the archive snapshot `APT_SNAPSHOT`, npm resolves as of
   `NPM_BEFORE`, and every download is checked against its sha256. The file is copied into the
   image as `/usr/share/intelligence-runtime/versions.env`. In it: git, git-lfs, gh, build tools,
-  jq, ripgrep, Python, the Postgres client, poppler, Go, Node, Bun, uv, `claude` (native),
+  jq, ripgrep, Python, the Postgres client and server (for tests: `make test`'s
+  `scripts/with-test-postgres` runs a private one on the container's loopback, since a run
+  container has no Docker; no cluster is made, no service runs, and the server's binaries stay off
+  `PATH` in `/usr/lib/postgresql/18/bin`), poppler, Go, Node, Bun, uv, `claude` (native),
   `codex` and `paseo` (npm). `agy` has no public pinned download, so the build copies the build
   host's (`RUNTIME_AGY`, else `agy` on `PATH`) and records its sha256 in the manifest and in
   `/usr/share/intelligence-runtime/inputs.sha256`.

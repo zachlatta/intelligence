@@ -14,6 +14,20 @@ import (
 
 const Slots = 2
 
+// Dir is where the leases live: INTELLIGENCE_TEST_CAPACITY_DIR when set; inside a V2 run
+// container (INTELLIGENCE_RUNNER_IO, which only the runner sets) the container's own temp
+// directory, since its root is read-only and its cgroup already bounds what its suites use; else
+// /var/lock, which every user and worktree on a Linux host shares.
+func Dir(getenv func(string) string) string {
+	if d := getenv("INTELLIGENCE_TEST_CAPACITY_DIR"); d != "" {
+		return d
+	}
+	if getenv("INTELLIGENCE_RUNNER_IO") != "" {
+		return os.TempDir()
+	}
+	return "/var/lock"
+}
+
 // Acquire waits for one of two shared advisory locks. Callers must keep the returned
 // descriptor open for their entire suite and pass it to subprocesses as an ExtraFile.
 // The callback reports the waiting state once, before the first wait.

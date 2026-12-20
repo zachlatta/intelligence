@@ -18,7 +18,13 @@ COPY versions.env /usr/share/intelligence-runtime/versions.env
 # Packages from the fixed archive snapshot. The snapshot server is HTTPS-only and the base image
 # has no CA bundle yet, so the first fetch (ca-certificates itself) skips TLS peer checks; apt still
 # verifies the archive's signed InRelease and every package's hash.
+#
+# postgresql-18 is the server for tests (make test's scripts/with-test-postgres runs a private one
+# on the container's loopback, since a run container has no Docker): no cluster is made and no
+# service runs; its binaries are in /usr/lib/postgresql/18/bin, off PATH.
 RUN . /usr/share/intelligence-runtime/versions.env \
+ && mkdir -p /etc/postgresql-common \
+ && printf 'create_main_cluster = false\n' > /etc/postgresql-common/createcluster.conf \
  && rm -f /etc/apt/apt.conf.d/docker-clean \
  && printf 'APT::Snapshot "%s";\n' "$APT_SNAPSHOT" > /etc/apt/apt.conf.d/50runtime-snapshot \
  && printf 'APT::Install-Recommends "false";\nAPT::Install-Suggests "false";\n' > /etc/apt/apt.conf.d/50runtime-norecommends \
@@ -27,7 +33,7 @@ RUN . /usr/share/intelligence-runtime/versions.env \
  && apt-get update \
  && apt-get install -y \
       curl git git-lfs gh openssh-client build-essential pkg-config jq ripgrep unzip zstd xz-utils \
-      file procps less locales tzdata python3 python3-venv poppler-utils postgresql-client \
+      file procps less locales tzdata python3 python3-venv poppler-utils postgresql-client postgresql-18 \
  && locale-gen en_US.UTF-8 \
  && apt-get clean && rm -rf /var/lib/apt/lists/* /var/cache/apt/*.bin
 

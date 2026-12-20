@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -312,6 +313,17 @@ func TestRunContainerLifecycle(t *testing.T) {
 	for _, want := range []string{"--cap-drop ALL", "--read-only", "--network ir-", "--memory 4096m", "intelligence.run=" + runID, "runner"} {
 		if !strings.Contains(args, want) {
 			t.Fatalf("docker run args lack %q: %s", want, args)
+		}
+	}
+	// /tmp stays noexec (Docker's default for --tmpfs); Go builds and runs binaries on the work
+	// volume instead, so make preflight and make test work in the container.
+	if got := s.Env["GOTMPDIR"]; got != filepath.Join(runner.WorkDir, runner.GoTmpDir) {
+		t.Fatalf("GOTMPDIR is %q, want the work volume's %s", got, runner.GoTmpDir)
+	}
+	for _, tmp := range s.Tmpfs {
+		_, opts, _ := strings.Cut(tmp, ":")
+		if slices.Contains(strings.Split(opts, ","), "exec") {
+			t.Fatalf("a tmpfs allows exec: %s", tmp)
 		}
 	}
 	runDir := filepath.Join(state, strings.ReplaceAll(runID, "-", "")[:12])

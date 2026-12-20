@@ -135,3 +135,22 @@ func TestLeaseChild(t *testing.T) {
 	os.Stdin.Read(b[:])
 	os.Exit(0)
 }
+
+// The lease is host-wide in /var/lock. A V2 run container's root is read-only and its own cgroup
+// bounds its suites, so there the lease lives in the container's /tmp; an explicit directory wins.
+func TestDir(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		env  map[string]string
+		want string
+	}{
+		{map[string]string{}, "/var/lock"},
+		{map[string]string{"INTELLIGENCE_RUNNER_IO": "/run/intelligence/sock"}, os.TempDir()},
+		{map[string]string{"INTELLIGENCE_TEST_CAPACITY_DIR": "/srv/lock"}, "/srv/lock"},
+		{map[string]string{"INTELLIGENCE_TEST_CAPACITY_DIR": "/srv/lock", "INTELLIGENCE_RUNNER_IO": "/run/intelligence/sock"}, "/srv/lock"},
+	} {
+		if got := Dir(func(k string) string { return c.env[k] }); got != c.want {
+			t.Errorf("Dir(%v) = %q, want %q", c.env, got, c.want)
+		}
+	}
+}

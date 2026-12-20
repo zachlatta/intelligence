@@ -212,6 +212,8 @@ func TestRuntimePlaceholdersPassTheSecretScan(t *testing.T) {
 // TestDockerfileRunner: the image builds from the devbox pins (no version typed in the
 // Dockerfile), trusts the gateway CA through the system bundle, turns updaters and nonessential
 // traffic off, runs as uid 1000, and bakes no intelligence binary and no login but placeholders.
+// It has the Postgres server, with no cluster and no service, so make test's
+// scripts/with-test-postgres can run a private one inside a run container, which has no Docker.
 func TestDockerfileRunner(t *testing.T) {
 	t.Parallel()
 	df := read(t, filepath.Join("..", "..", "Dockerfile.runner"))
@@ -229,6 +231,8 @@ func TestDockerfileRunner(t *testing.T) {
 		"INTELLIGENCE_RUNTIME_PLACEHOLDERS=1",
 		"USER 1000:1000",
 		`ENTRYPOINT ["/usr/local/bin/intelligence-runtime-env"]`,
+		" postgresql-18 ",
+		"create_main_cluster = false",
 	} {
 		if !strings.Contains(df, want) {
 			t.Errorf("Dockerfile.runner lacks %q", want)

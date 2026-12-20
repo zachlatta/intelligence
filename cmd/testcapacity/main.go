@@ -23,10 +23,7 @@ func run() int {
 	defer stop()
 	// /var/lock is shared by all users and worktrees on Linux. On macOS the
 	// host must provision this shared directory once before running heavy suites.
-	dir := os.Getenv("INTELLIGENCE_TEST_CAPACITY_DIR")
-	if dir == "" {
-		dir = "/var/lock"
-	}
+	dir := testcapacity.Dir(os.Getenv)
 	lease, err := testcapacity.Acquire(ctx, dir, func() { fmt.Fprintln(os.Stderr, "waiting for test capacity (2 host-wide slots)") })
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
