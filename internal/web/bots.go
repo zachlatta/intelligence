@@ -87,6 +87,10 @@ func (a *app) botCaller(action string, h botHandler) http.HandlerFunc {
 		}
 		signedInAs(r, t.Account)
 		actor := bot.Token(t.ID, r.Header.Get(workflow.AgentHeader))
+		if err := bot.TokenScopeAllows(t.Scope); err != nil {
+			botAnswer(w, a.bots.RecordTokenRefusal(r.Context(), t.Account, actor, action, r.PathValue("id"), err))
+			return
+		}
 		if !bot.TokenAllows(t.Actions, action) {
 			err := &bot.Error{Status: http.StatusForbidden, Msg: "this agent approval token does not allow " + action + ": it needs " + strings.Join(bot.TokenGrants[action], " or ")}
 			botAnswer(w, a.bots.RecordTokenRefusal(r.Context(), t.Account, actor, action, r.PathValue("id"), err))

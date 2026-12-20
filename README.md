@@ -4427,9 +4427,12 @@ gate command runs on a host.
 - An agent with an agent approval token (`Authorization: Bearer iapt_...`; Agent approval tokens,
   above): with `create`, `POST /api/bots`, `PUT` and `DELETE /api/bots/{id}/files` and `POST
   /api/bots/{id}/routines`; with `launch` or `input`, `POST /api/bots/{id}/messages`, `.../threads`,
-  `.../routines/{rid}/run` and `.../turns/{tid}/cancel`. Only the action is checked, not the token's
-  run scope. A token cannot make a primary bot or give PDW capabilities beyond the read-only
-  default (403), and what it writes is `external_untrusted`. Every use, allowed or refused, is in
+  `.../routines/{rid}/run` and `.../turns/{tid}/cancel`. Every bot action needs a token with scope
+  `all`: a token scoped to a repository, a workflow, selected workflows or a run is refused (403),
+  so a grant for some runs never reaches a bot. A token cannot make a primary bot or give PDW
+  capabilities beyond the read-only default, and cannot change the files or add routines of the
+  primary bot or of a bot with PDW capabilities beyond that default (403); what it writes is
+  `external_untrusted`. Every use, allowed or refused, is in
   `agent_approval_token_uses` (`bot_id`, action `bot_create`, `bot_file_put`, `bot_file_delete`,
   `bot_routine_create`, `bot_message`, `bot_thread`, `bot_routine_run` or `bot_turn_cancel`);
   `bots.created_by_agent_token_id` and `bot_routines.created_by_agent_token_id` name the token.

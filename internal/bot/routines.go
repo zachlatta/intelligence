@@ -305,6 +305,9 @@ func (s *Store) CreateRoutine(ctx context.Context, account int64, actor Actor, r
 		if err != nil {
 			return err
 		}
+		if err := tokenMayChange(actor, b); err != nil {
+			return err
+		}
 		var tokenRef any
 		if actor.TokenID != "" {
 			tokenRef = actor.TokenID

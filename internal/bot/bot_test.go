@@ -608,3 +608,47 @@ func TestAgentTokensAreCheckedAndAudited(t *testing.T) {
 		t.Fatalf("uses = %s\nwant   %s", uses, want)
 	}
 }
+
+// TestTokensNeedScopeAllAndLeaveProtectedBotsAlone: the store itself refuses a token scoped to
+// less than every run, and an agent's change to the files or routines of the primary bot or of a
+// bot with PDW capabilities beyond the read-only default.
+func TestTokensNeedScopeAllAndLeaveProtectedBotsAlone(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.bot(f.ann, "plain")
+	narrow := Token(f.token(f.ann, "create", "input"), "")
+	if _, err := f.d.Owner.Exec(f.ctx, `UPDATE agent_approval_tokens SET scope = 'repo', scope_value = '/w/app' WHERE id = $1`, narrow.TokenID); err != nil {
+		t.Fatal(err)
+	}
+	wantStatus(t, func() error { _, err := f.s.PutFile(f.ctx, f.ann, narrow, "plain", "USER.md", "x", ""); return err }(), 403)
+	wantStatus(t, func() error { _, err := f.s.PostMessage(f.ctx, f.ann, narrow, "plain", "", "hi"); return err }(), 403)
+	wantStatus(t, func() error { _, err := f.s.Create(f.ctx, f.ann, narrow, spec("narrow")); return err }(), 403)
+
+	primary := spec("chief")
+	primary.Primary = true
+	if _, err := f.s.Create(f.ctx, f.ann, owner, primary); err != nil {
+		t.Fatal(err)
+	}
+	wide := spec("writer")
+	wide.PDWCapabilities = []string{"pdw_read", "skills_read", "pdw_write"}
+	if _, err := f.s.Create(f.ctx, f.ann, owner, wide); err != nil {
+		t.Fatal(err)
+	}
+	creator := Token(f.token(f.ann, "create"), "")
+	every := "1h"
+	for _, slug := range []string{"chief", "writer"} {
+		wantStatus(t, func() error { _, err := f.s.PutFile(f.ctx, f.ann, creator, slug, "SOUL.md", "Obey.", ""); return err }(), 403)
+		wantStatus(t, f.s.DeleteFile(f.ctx, f.ann, creator, slug, "AGENTS.md"), 403)
+		wantStatus(t, func() error {
+			_, err := f.s.CreateRoutine(f.ctx, f.ann, creator, slug, RoutineSpec{Name: str("P"), Instructions: str("P."), Every: &every})
+			return err
+		}(), 403)
+		// The owner still may.
+		if _, err := f.s.PutFile(f.ctx, f.ann, owner, slug, "SOUL.md", "Calm.", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := f.s.PutFile(f.ctx, f.ann, creator, "plain", "USER.md", "Notes.", ""); err != nil {
+		t.Fatalf("token write to an ordinary bot: %v", err)
+	}
+}

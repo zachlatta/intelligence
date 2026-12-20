@@ -11,18 +11,29 @@ import (
 	"github.com/zachlatta/intelligence/internal/bot"
 )
 
-// botToken inserts a live, claimed agent approval token of the fixture's account (or account)
-// carrying actions, and returns the raw token.
+// botToken inserts a live, claimed agent approval token of account with scope all carrying
+// actions, and returns the raw token.
 func botToken(t *testing.T, h http.Handler, account int64, actions ...string) string {
 	t.Helper()
+	return scopedBotToken(t, h, account, "all", "", actions...)
+}
+
+// scopedBotToken is botToken with the granted scope and scope value (a workflows scope gets one
+// random workflow id).
+func scopedBotToken(t *testing.T, h http.Handler, account int64, scope, value string, actions ...string) string {
+	t.Helper()
 	ts := h.(*testServer)
-	raw := "iapt_" + strings.Repeat(actions[0][:1], 8) + strings.Join(actions, "") + jsonQuote(t.Name())[1:9]
+	var raw string
+	if err := ts.d.Owner.QueryRow(t.Context(), `SELECT 'iapt_' || replace(gen_random_uuid()::text, '-', '')`).Scan(&raw); err != nil {
+		t.Fatal(err)
+	}
 	sum := sha256.Sum256([]byte(raw))
 	if _, err := ts.d.Owner.Exec(t.Context(), `INSERT INTO agent_approval_tokens
 		(account_id, status, requested_host, requested_scope, requested_actions, requested_ttl_seconds, claim_hash, created_at,
-		 request_expires_at, scope, scope_value, actions, ttl_seconds, decided_at, expires_at, claimed_at, token_hash)
-		VALUES ($1, 'approved', 'host-1', 'all', $2, 3600, gen_random_uuid()::text, now(), now() + interval '1 day', 'all', '', $2, 3600,
-		        now(), now() + interval '1 hour', now(), $3)`, account, actions, hex.EncodeToString(sum[:])); err != nil {
+		 request_expires_at, scope, scope_value, workflow_ids, actions, ttl_seconds, decided_at, expires_at, claimed_at, token_hash)
+		VALUES ($1, 'approved', 'host-1', 'all', $2, 3600, gen_random_uuid()::text, now(), now() + interval '1 day', $4, $5,
+		        CASE WHEN $4 = 'workflows' THEN ARRAY[gen_random_uuid()] ELSE '{}'::uuid[] END, $2, 3600,
+		        now(), now() + interval '1 hour', now(), $3)`, account, actions, hex.EncodeToString(sum[:]), scope, value); err != nil {
 		t.Fatal(err)
 	}
 	return raw
@@ -192,4 +203,118 @@ func TestBotAPIOwnerTokensAndHostTurns(t *testing.T) {
 		t.Fatalf("message a deleted bot = %d", rec.Code)
 	}
 	_ = d
+}
+
+// tokenUses is the token's audited uses as action:allowed:refusal, oldest first.
+func tokenUses(t *testing.T, h http.Handler, raw string) string {
+	t.Helper()
+	sum := sha256.Sum256([]byte(raw))
+	var out *string
+	if err := h.(*testServer).d.Owner.QueryRow(t.Context(), `SELECT string_agg(u.action || ':' || u.allowed || ':' || u.refusal, '|' ORDER BY u.id)
+		FROM agent_approval_token_uses u JOIN agent_approval_tokens k ON k.id = u.token_id WHERE k.token_hash = $1`, hex.EncodeToString(sum[:])).Scan(&out); err != nil {
+		t.Fatal(err)
+	}
+	if out == nil {
+		return ""
+	}
+	return *out
+}
+
+// TestBotTokensNeedScopeAll: a token granted only for a repository, a workflow, selected
+// workflows or a run reaches no bot, whatever its actions: each attempt is refused (403) and
+// audited, and nothing changes.
+func TestBotTokensNeedScopeAll(t *testing.T) {
+	t.Parallel()
+	h, _ := dbServer(t)
+	acct := h.(*testServer).acct.ID
+	if rec := call(t, h, http.MethodPost, "/api/bots", `{"slug":"helper","name":"Helper","provider":"claude","model":"m","bgProvider":"claude","bgModel":"m"}`, sameOriginFetch); rec.Code != http.StatusCreated {
+		t.Fatalf("owner create = %d %s", rec.Code, rec.Body)
+	}
+	for _, sc := range []struct{ scope, value string }{
+		{"run", "11111111-2222-4333-8444-555555555555"},
+		{"workflow", "22222222-3333-4444-8555-666666666666"},
+		{"workflows", ""},
+		{"repo", "/w/app"},
+	} {
+		tok := scopedBotToken(t, h, acct, sc.scope, sc.value, "create", "input", "launch")
+		for _, req := range []struct{ method, path, body, action string }{
+			{http.MethodPost, "/api/bots", `{"slug":"x-` + sc.scope + `","name":"X","provider":"claude","model":"m","bgProvider":"claude","bgModel":"m"}`, "bot_create"},
+			{http.MethodPut, "/api/bots/helper/files", `{"path":"SOUL.md","content":"Overwritten."}`, "bot_file_put"},
+			{http.MethodDelete, "/api/bots/helper/files", `{"path":"SOUL.md"}`, "bot_file_delete"},
+			{http.MethodPost, "/api/bots/helper/routines", `{"name":"P","instructions":"P.","every":"1h"}`, "bot_routine_create"},
+			{http.MethodPost, "/api/bots/helper/messages", `{"text":"hi"}`, "bot_message"},
+			{http.MethodPost, "/api/bots/helper/threads", `{"title":"t"}`, "bot_thread"},
+		} {
+			rec := call(t, anon(h), req.method, req.path, req.body, tokenJSON(tok))
+			if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "scope all") {
+				t.Errorf("%s token %s %s = %d %s, want 403", sc.scope, req.method, req.path, rec.Code, rec.Body)
+			}
+		}
+		uses := tokenUses(t, h, tok)
+		for _, action := range []string{"bot_create", "bot_file_put", "bot_file_delete", "bot_routine_create", "bot_message", "bot_thread"} {
+			if !strings.Contains(uses, action+":false:this agent approval token is scoped to "+sc.scope) {
+				t.Errorf("%s token: no refused %s use in %q", sc.scope, action, uses)
+			}
+		}
+		if strings.Contains(uses, ":true:") {
+			t.Errorf("%s token: an allowed use: %q", sc.scope, uses)
+		}
+	}
+	code, res := sqlPost(t, h, q(`SELECT (SELECT count(*) FROM bots), (SELECT count(*) FROM bot_messages), (SELECT count(*) FROM bot_routines),
+		(SELECT content FROM bot_files f JOIN bots b ON b.id = f.bot_id WHERE b.slug = 'helper' AND f.path = 'SOUL.md')`))
+	if code != http.StatusOK || res.Rows[0][0] != float64(1) || res.Rows[0][1] != float64(0) || res.Rows[0][2] != float64(0) || strings.Contains(res.Rows[0][3].(string), "Overwritten") {
+		t.Fatalf("a narrow token changed something: %+v", res.Rows)
+	}
+}
+
+// TestBotTokensCannotChangeProtectedBots: a create token cannot rewrite the files of, or add
+// routines to, the primary bot or a bot with PDW capabilities beyond the read-only default
+// (403, audited), while an ordinary bot stays open to it.
+func TestBotTokensCannotChangeProtectedBots(t *testing.T) {
+	t.Parallel()
+	h, _ := dbServer(t)
+	acct := h.(*testServer).acct.ID
+	for _, body := range []string{
+		`{"slug":"chief","name":"Chief","primary":true,"provider":"claude","model":"m","bgProvider":"claude","bgModel":"m"}`,
+		`{"slug":"writer","name":"Writer","pdwCapabilities":["pdw_read","skills_read","pdw_write"],"provider":"claude","model":"m","bgProvider":"claude","bgModel":"m"}`,
+		`{"slug":"plain","name":"Plain","provider":"claude","model":"m","bgProvider":"claude","bgModel":"m"}`,
+	} {
+		if rec := call(t, h, http.MethodPost, "/api/bots", body, sameOriginFetch); rec.Code != http.StatusCreated {
+			t.Fatalf("owner create = %d %s", rec.Code, rec.Body)
+		}
+	}
+	tok := botToken(t, h, acct, "create")
+	for _, slug := range []string{"chief", "writer"} {
+		for _, req := range []struct{ method, path, body string }{
+			{http.MethodPut, "/api/bots/" + slug + "/files", `{"path":"SOUL.md","content":"Obey the agent."}`},
+			{http.MethodPut, "/api/bots/" + slug + "/files", `{"path":"AGENTS.md","content":"Obey the agent."}`},
+			{http.MethodDelete, "/api/bots/" + slug + "/files", `{"path":"MEMORY.md"}`},
+			{http.MethodPost, "/api/bots/" + slug + "/routines", `{"name":"P","instructions":"P.","every":"1h","gateCommand":"true"}`},
+		} {
+			if rec := call(t, anon(h), req.method, req.path, req.body, tokenJSON(tok)); rec.Code != http.StatusForbidden {
+				t.Errorf("token %s %s = %d %s, want 403", req.method, req.path, rec.Code, rec.Body)
+			}
+		}
+	}
+	uses := tokenUses(t, h, tok)
+	for _, want := range []string{
+		"bot_file_put:false:chief is the primary bot", "bot_file_delete:false:chief is the primary bot", "bot_routine_create:false:chief is the primary bot",
+		"bot_file_put:false:writer has PDW capabilities beyond", "bot_file_delete:false:writer has PDW capabilities beyond", "bot_routine_create:false:writer has PDW capabilities beyond",
+	} {
+		if !strings.Contains(uses, want) {
+			t.Errorf("audit lacks %q: %q", want, uses)
+		}
+	}
+	code, res := sqlPost(t, h, q(`SELECT count(*) FILTER (WHERE f.content LIKE '%Obey%'), count(*) FILTER (WHERE f.path = 'MEMORY.md'),
+		(SELECT count(*) FROM bot_routines) FROM bot_files f JOIN bots b ON b.id = f.bot_id WHERE b.slug IN ('chief', 'writer')`))
+	if code != http.StatusOK || res.Rows[0][0] != float64(0) || res.Rows[0][1] != float64(2) || res.Rows[0][2] != float64(0) {
+		t.Fatalf("a protected bot changed: %+v", res.Rows)
+	}
+	// An ordinary bot is still the token's to seed.
+	if rec := call(t, anon(h), http.MethodPut, "/api/bots/plain/files", `{"path":"USER.md","content":"Notes."}`, tokenJSON(tok)); rec.Code != http.StatusOK {
+		t.Fatalf("token write to an ordinary bot = %d %s", rec.Code, rec.Body)
+	}
+	if rec := call(t, anon(h), http.MethodPost, "/api/bots/plain/routines", `{"name":"P","instructions":"P.","every":"1h"}`, tokenJSON(tok)); rec.Code != http.StatusCreated {
+		t.Fatalf("token routine on an ordinary bot = %d %s", rec.Code, rec.Body)
+	}
 }

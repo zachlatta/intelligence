@@ -164,8 +164,11 @@ func (s *Store) PutFile(ctx context.Context, account int64, actor Actor, ref, pa
 	}
 	var out File
 	err = pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
-		b, err := loadBot(ctx, tx, account, ref, false)
+		b, err := loadBot(ctx, tx, account, ref, true)
 		if err != nil {
+			return err
+		}
+		if err := tokenMayChange(actor, b); err != nil {
 			return err
 		}
 		if out, err = writeFile(ctx, tx, account, b.ID, actor, path, content, strings.TrimSpace(expectSHA256), s.now()); err != nil {
@@ -187,8 +190,11 @@ func (s *Store) DeleteFile(ctx context.Context, account int64, actor Actor, ref,
 		return err
 	}
 	return pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
-		b, err := loadBot(ctx, tx, account, ref, false)
+		b, err := loadBot(ctx, tx, account, ref, true)
 		if err != nil {
+			return err
+		}
+		if err := tokenMayChange(actor, b); err != nil {
 			return err
 		}
 		if err := deleteFile(ctx, tx, account, b.ID, actor, path, s.now()); err != nil {

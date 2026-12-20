@@ -46,6 +46,34 @@ func TokenAllows(actions []string, action string) bool {
 	return false
 }
 
+// TokenScopeAllows refuses a token whose scope is narrower than every run of the account (a
+// repository, a workflow, a selection of workflows or one run): such a grant was for those runs
+// only, and must not reach any bot. Bot actions need scope all.
+func TokenScopeAllows(scope string) error {
+	if scope != "all" {
+		return forbidden("this agent approval token is scoped to %s; bot actions need a token with scope all", scope)
+	}
+	return nil
+}
+
+// tokenMayChange refuses an agent's change to b's files or routines when b is the primary bot or
+// has PDW capabilities beyond the read-only default: what such a bot reads and runs is the
+// owner's to set.
+func tokenMayChange(actor Actor, b Bot) error {
+	if actor.TokenID == "" {
+		return nil
+	}
+	if b.Primary {
+		return forbidden("%s is the primary bot: only the owner changes its files and routines", b.Slug)
+	}
+	for _, c := range b.PDWCapabilities {
+		if !slices.Contains(DefaultPDWCapabilities, c) {
+			return forbidden("%s has PDW capabilities beyond %s: only the owner changes its files and routines", b.Slug, strings.Join(DefaultPDWCapabilities, ", "))
+		}
+	}
+	return nil
+}
+
 // useToken, for an agent's actor, checks under the token's row lock that it is still live and
 // allows action, and records the use on botID in agent_approval_token_uses, in tx. For anyone
 // else it does nothing.
@@ -53,11 +81,11 @@ func (s *Store) useToken(ctx context.Context, tx pgx.Tx, account int64, actor Ac
 	if actor.TokenID == "" {
 		return nil
 	}
-	var status string
+	var status, scope string
 	var actions []string
 	var claimed, revoked, expires *time.Time
-	err := tx.QueryRow(ctx, `SELECT status, coalesce(actions, '{}'), claimed_at, revoked_at, expires_at FROM agent_approval_tokens
-		WHERE id = $1::uuid AND account_id = $2 FOR UPDATE`, actor.TokenID, account).Scan(&status, &actions, &claimed, &revoked, &expires)
+	err := tx.QueryRow(ctx, `SELECT status, coalesce(scope, ''), coalesce(actions, '{}'), claimed_at, revoked_at, expires_at FROM agent_approval_tokens
+		WHERE id = $1::uuid AND account_id = $2 FOR UPDATE`, actor.TokenID, account).Scan(&status, &scope, &actions, &claimed, &revoked, &expires)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrTokenInvalid
 	}
@@ -67,6 +95,9 @@ func (s *Store) useToken(ctx context.Context, tx pgx.Tx, account int64, actor Ac
 	now := s.now()
 	if status != "approved" || claimed == nil || revoked != nil || expires == nil || !expires.After(now) {
 		return ErrTokenInvalid
+	}
+	if err := TokenScopeAllows(scope); err != nil {
+		return err
 	}
 	if !TokenAllows(actions, action) {
 		return forbidden("this agent approval token does not allow %s: it needs %s", action, strings.Join(TokenGrants[action], " or "))
