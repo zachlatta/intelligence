@@ -58,11 +58,11 @@ type SSHSession struct {
 // sshGrant is a live grant's row, with its target's.
 type sshGrant struct {
 	id, targetID, address, login, principal string
-	command                                  *string
-	port                                     int
-	hostKeys                                 []string
-	expiresAt                                time.Time
-	maxSession                               time.Duration
+	command                                 *string
+	port                                    int
+	hostKeys                                []string
+	expiresAt                               time.Time
+	maxSession                              time.Duration
 }
 
 // SSHSession signs one session's certificate for a run's gateway token: the token must be live,
