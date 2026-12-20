@@ -106,13 +106,6 @@ const (
 	SelfHealthRoute = "/v2/server-health"    // the agent socket's route to the server's /healthz
 )
 
-// selfHealth is what the server's /healthz answers.
-type selfHealth struct {
-	Status   string `json:"status"`
-	Version  string `json:"version"`
-	Database string `json:"database"`
-}
-
 // pollSelf asks the server's /healthz through the run's agent socket. It returns the version the
 // server reports, and an error unless it answered 200 with status ok and its database ok; a server
 // that runs a version but is not healthy gives both.
@@ -131,7 +124,7 @@ func pollSelf(ctx context.Context, client *http.Client) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	var h selfHealth
+	var h healthSummary // the agent socket's re-encoded summary (agentProxy.serverHealth)
 	if json.Unmarshal(b, &h) != nil || (h.Status == "" && h.Version == "") {
 		// The agent socket's own refusal or failure (a host message, never the upstream's body).
 		var sock struct {
