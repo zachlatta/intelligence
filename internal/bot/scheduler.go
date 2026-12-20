@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -107,7 +108,7 @@ func (e *Engine) gated(ctx context.Context, commandID string, c commandRow) erro
 		}
 		g := c.result.Gate
 		if c.status != hostclient.CommandSucceeded || g == nil {
-			why := cmpOr(c.errText, "the gate returned no verdict")
+			why := cmp.Or(c.errText, "the gate returned no verdict")
 			if _, err := tx.Exec(ctx, `UPDATE bot_routine_firings SET status = 'gate_failed', reason = $2 WHERE id = $1`, firing, clipText(why, 2000)); err != nil {
 				return nil, err
 			}

@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -562,7 +563,7 @@ func (e *Engine) turnStarted(ctx context.Context, commandID string, c commandRow
 			return nil, err
 		}
 		if c.status != hostclient.CommandSucceeded || c.result.AgentID == "" {
-			why := cmpOr(c.errText, "the host started no agent")
+			why := cmp.Or(c.errText, "the host started no agent")
 			p, err := failTurnTx(ctx, tx, account, id, "could not start: "+why, now)
 			return addPending(nil, p), err
 		}
@@ -573,13 +574,6 @@ func (e *Engine) turnStarted(ctx context.Context, commandID string, c commandRow
 		}
 		return nil, publish(ctx, tx, account, botID)
 	})
-}
-
-func cmpOr(a, b string) string {
-	if a != "" {
-		return a
-	}
-	return b
 }
 
 // collected writes the files a turn's agent changed in its workspace into bot_files, as the turn.
@@ -756,7 +750,7 @@ func (e *Engine) finalize(ctx context.Context, account int64, id string) error {
 			if err != nil {
 				return nil, err
 			}
-			outcome = cmpOr(o, outcome)
+			outcome = cmp.Or(o, outcome)
 		}
 		if outcome == "" {
 			outcome = "done"

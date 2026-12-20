@@ -4535,8 +4535,9 @@ hand or one of its host commands finishes:
   the gate.
 - **Turns.** A bot runs at most one turn at a time (`starting` or `running`), the oldest queued
   first; the next also waits until the last one is settled and its workspace sync has landed, so
-  it never rewrites the bot's directory before what the last agent wrote there is read back. Its runtime's `TurnLauncher` starts it: `paseo` (V1) queues `bot_turn_start` on the bot's
-  `host`, else the host of its warm agent while connected, else the account's first connected,
+  it never rewrites the bot's directory before what the last agent wrote there is read back. Its
+  runtime's `TurnLauncher` starts it: `paseo` (V1) queues `bot_turn_start` on the bot's `host`,
+  else the host of its warm agent while connected, else the account's first connected,
   non-archived, non-draining, non-ephemeral host (no host: it stays queued); `container` fails it
   with `container runtime for bots is wired in V2` until phase 4 plugs a launcher in. A chat turn
   runs on the foreground model, a routine's on its model class (background by default:
@@ -4563,8 +4564,8 @@ hand or one of its host commands finishes:
   answering (`transcript_entries` after the turn's `transcript_seq`, a reply or a quiet). Unless
   the bot already replied or kept quiet, its final `assistant_message` is posted to the thread as
   its reply (outcome `replied`), so no answer is dropped (a turn the agent ended with `intelligence
-  bot done` has its final answer read the same way when it settles); a routine's `HEARTBEAT_OK` or `NO_REPLY`
-  (alone, or as the first or last word) posts nothing (`no_change`). It fails when its start
+  bot done` has its final answer read the same way when it settles); a routine's `HEARTBEAT_OK`
+  or `NO_REPLY` (alone, or as the first or last word) posts nothing (`no_change`). It fails when its start
   command fails or expires, its agent errors, goes missing for 5 minutes or stops for 10 without
   answering, or it runs for 2 hours (its agent is canceled); a routine's failure counts toward its
   pause.

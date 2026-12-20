@@ -2,6 +2,7 @@ package hostclient
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -393,18 +394,11 @@ func (w *Watcher) startBotTurn(ctx context.Context, cmd Command, a BotTurnStartA
 	ag := CreateAgentArgs{WorkspaceID: wsID, Cwd: dir, Provider: a.Provider, Model: model, Thinking: thinking, Mode: a.Mode,
 		Title: a.Title, Prompt: a.Prompt, Labels: labels}
 	res, err := createAgent(ctx, c, w.Credentials, env, ag, key, key+":agent", key+":agent:retry:"+cmd.ID)
-	res.WorkspaceID = cmpOr(res.WorkspaceID, wsID)
+	res.WorkspaceID = cmp.Or(res.WorkspaceID, wsID)
 	if err != nil {
 		return res, fmt.Errorf("bot agent: %w", err)
 	}
 	return res, nil
-}
-
-func cmpOr(a, b string) string {
-	if a != "" {
-		return a
-	}
-	return b
 }
 
 // continueBotAgent steers the turn into the bot's warm agent when it is still the bot's (in its
