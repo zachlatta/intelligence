@@ -1,5 +1,13 @@
 [
   {
+    "id": "proxy-secrets-owner-page",
+    "released": "2026-12-20",
+    "title": "Grant a V2 workflow an API key through the proxy",
+    "summary": "Account → Proxy secrets registers an API key kept in Vaultwarden by its item id only, with one host, a narrow path, the methods and a header around the value, approved by you at least once per run. Grant it to one V2 workflow for up to 7 days: the review shows what changes, how far the workflow's runs reach, broader grants and what runs fall back to. Revoke ends that exact grant. The value never enters a run.",
+    "media": "proxy-secrets-owner-page.png",
+    "mediaAlt": "A proxy secret on the Proxy secrets page of a local instance with throwaway data: example/BILLING_API, a Vaultwarden item id, sent only to https://api.billing.example.com/v1/invoices with GET and an Authorization Bearer header, approved once per run, a live grant of the repository billing, and a grant review for the workflow Billing sync listing what will change, that a workflow grant is not access to one run or one repository, the broader grant it falls back to, and warnings that no secret broker is configured and that an item id is only a reference."
+  },
+  {
     "id": "ssh-targets-page",
     "released": "2026-12-20",
     "title": "Register and remove SSH targets for V2 runs",

@@ -553,6 +553,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	a.runContainerRoutes(mux)
 	a.secretBrokerRoutes(mux)
 	a.pdwSettingsRoutes(mux)
+	a.proxySecretRoutes(mux)
 	a.sshAccessRoutes(mux)
 	a.agentTokenRoutes(mux)
 	a.botRoutes(mux)

@@ -163,6 +163,12 @@
   <div class="form-actions"><a class="btn" href="/ssh-targets">Manage SSH targets</a></div>
 </div>
 
+<h2 class="section-title" id="proxy-secrets">Proxy secrets</h2>
+<div class="card form">
+  <p class="meta">Register an API key kept in Vaultwarden, by its item id only, and grant it to one V2 workflow for a short time. Its runs use it through the gateway; the value never enters a run.</p>
+  <div class="form-actions"><a class="btn" href="/proxy-secrets" id="proxy-secrets-link">Proxy secrets</a></div>
+</div>
+
 <h2 class="section-title">Password</h2>
 <form id="password" class="card form">
   <input type="text" name="username" value="{{.Username}}" autocomplete="username" hidden>

@@ -590,6 +590,69 @@ These change only from a signed-in browser session (same-origin JSON; a host key
 `DELETE /api/secret-grants/{id}` (the row stays, revoked) and
 `POST /api/secret-approvals/{id}/approve|deny`. All of it reads through `/api/sql`.
 
+**Proxy secrets from the account page** (`/proxy-secrets`, linked from **Account → Proxy
+secrets**; `internal/secretbroker/proxy_secret.go`). The owner's path for one static API key kept
+in Vaultwarden, without writing a request by hand:
+
+- **Register** (`POST /api/proxy-secrets` `{"name", "vault_item_id", "field", "host",
+  "path_prefix", "methods", "header_name", "header_scheme", "sensitivity", "approval",
+  "max_lease_minutes"}` → 201 with its `proxy_secret_policy` row). Metadata only: the item's id (a
+  UUID), the field that holds the key (`password` by default; never `notes`, `username`, `uri` or
+  `totp`), one public host (no wildcard, address, port or private name such as `.internal` or
+  `.ts.net`), a narrow path prefix (not `/`, no query or dot segment), one or more of `GET`,
+  `HEAD`, `POST`, `PUT`, `PATCH` and `DELETE`, and a header name with a scheme from a fixed list
+  (`Bearer`, `Token`, `Bot` or none), so the template holds nothing but `{{value}}`. It is always
+  delivered by `proxy`, `high` (or `spend`) sensitivity, approved `per_run` at least (`per_use` for
+  spend), with a lease of an hour (5 to 480 minutes). A value, a note, a free-form header or any
+  other field is refused (400), and no refusal repeats what was sent. The page shows every term
+  before the owner confirms. Nothing reads Vaultwarden then: a registered item id is **not proof**
+  the broker can read the item; the first run that asks finds out (a 503 or 403 with the reason).
+- **See it** through `/api/sql`: `proxy_secret_policy` (each static entry's rule spelled out, its
+  approval, `eligible` and `ineligible_reason`: an entry made by hand that delivers into the
+  container, needs no approval, is `low`, allows every path or method, or has a template with more
+  than the value is shown but never granted here; its live grants; the V2 workflows that declare
+  it) and `proxy_secret_workflow_access` (each entry with each workflow: `v2`, `declared`,
+  `project_mode` with `fixed_repo` or `project_repos`, its own grant and `state`, `broader_grants`,
+  `covered_by`, `effective_approval`, `effective_delivery`, `runs_get_secret`, `pending_approvals`
+  and `review_digest`).
+- **Grant one V2 workflow** (`POST /api/proxy-secrets/{id}/grants` `{"workflow_id",
+  "expires_at", "approval", "review_digest"}` → 200 with its `proxy_secret_workflow_access` row).
+  `expires_at` is required, in the future and at most 7 days away; `approval` is `per_run` or
+  `per_use` (empty: the entry's); the grant pins delivery `proxy`. The page first shows what will
+  change (a new grant, or the workflow's current one ended and replaced), what each run waits on,
+  how far it reaches and what runs fall back to. **A workflow grant is not access to one run or
+  one repository:** it covers every run of the workflow, in every repository it works in (a fixed
+  project, each mapped repository, or whatever repository an agent picks). Account-wide and
+  repository grants that also reach the workflow are listed and never changed; their stricter
+  approval, and a replaced grant's, carry into the new grant, which decides for the workflow's runs
+  while it lasts. The workflow must also declare the secret (`"secrets"`, V2 workflow runs) or its
+  runs never ask, and the page says so, as it says when this server has no broker (`BROKER_SOCKET`).
+- **Bound to the review.** In one transaction the route locks the workflow, the entry and the
+  entry's live grants, reads the row again and grants only if its `review_digest` (a digest of the
+  entry's whole policy and identity, the workflow's version, its own grant and the broader grants)
+  is the one reviewed. A replaced entry (deleted and registered again) is a new id: 404. A modified
+  entry, a changed workflow, a grant made meanwhile, or the same review confirmed twice is 409 and
+  grants nothing. A V1 workflow or an ineligible entry is 400; a workflow grant that already allows
+  more (no expiry, or another delivery) is 409: revoke it first. Another account's entry or
+  workflow is 404.
+- **Revoke exactly** (`DELETE /api/proxy-secrets/{id}/grants/{grant}` → 200 with the workflow's
+  row). Only that workflow grant of that entry, live or expired: one already replaced or revoked,
+  a broader grant, or another account's is 404, so a stale page never ends what replaced the grant
+  it showed. As with any grant, the next request is refused at once; a request already sent
+  finishes.
+
+These routes are a signed-in browser session's only (a host key, an API key, a signed link, a
+host client, an agent and a delegate get 401). They add no new kind of authority: what they write
+is an ordinary `secret_catalog` row and `secret_grants` row, which the broker decides on as above,
+and `/api/secret-catalog` and `/api/secret-grants` work for API clients as before. They never
+touch the pdw or github_app engines, SSH grants, run credentials or V1's temporary secrets.
+**Releases:** the server ships this alone; it needs no new broker or gateway, since a run's
+`/secrets/` request already goes through both. A grant made before the broker's Vaultwarden
+engine or the gateway's `/secrets/` route is deployed simply answers 503 (or 404) until they are.
+`TestOwnerProxySecretAllowAndDeny` (gateway) runs it end to end with a synthetic item and a fake
+upstream: refused before the grant and the run's approval, allowed within the rule with the value
+masked, refused for another method, path or workflow and after the exact revocation.
+
 **Read-only PDW for a workflow** (`internal/secretbroker/workflow_pdw.go`). The owner of a V2
 workflow gives it read-only PDW until a time they choose from its editor (Trigger, PDW access),
 which shows what access it already has, what that means for its runs and the PDW approvals its
@@ -5844,6 +5907,12 @@ origin (another site's request is refused with 403), and those with a body must 
   /api/workflows/{id}/pdw-access`: grant a V2 workflow read-only PDW until `expires_at` (setting PDW
   up first when `set_up`), renew it, or revoke it; each answers its `workflow_pdw_access` row
   (Secret broker (V2), Read-only PDW for a workflow). Requires a same-origin browser session.
+- `GET /proxy-secrets` (the page), `POST /api/proxy-secrets`, `POST /api/proxy-secrets/{id}/grants`
+  with `{"workflow_id", "expires_at", "approval", "review_digest"}` and `DELETE
+  /api/proxy-secrets/{id}/grants/{grant}`: register a static Vaultwarden proxy secret by item id
+  and metadata, grant it to one V2 workflow for up to 7 days bound to the reviewed
+  `proxy_secret_workflow_access` row, and revoke that exact grant (Secret broker (V2), Proxy
+  secrets from the account page). Requires a same-origin browser session.
 - Scoped workflow API-key routes (all require `Authorization: Bearer iwfk_...`; browser cookies,
   host keys and MCP tokens are not accepted, and workflow API keys are never accepted on `/api/sql`
   or any other route. All errors are JSON; text fields are capped at 1 MiB and bodies at 16 MiB):
