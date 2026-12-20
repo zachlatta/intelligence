@@ -349,3 +349,94 @@ func TestAgentTokenCLIRequestClaimAndDeny(t *testing.T) {
 		t.Fatalf("after self-revoke: %+v", res)
 	}
 }
+
+// issueAgentToken asks for a token with body, approves it as asked and claims it.
+func issueAgentToken(t *testing.T, h http.Handler, key, body string) (string, string) {
+	t.Helper()
+	req := requestAgentToken(t, h, key, body)
+	if rec := call(t, h, http.MethodPost, "/api/agent-tokens/"+req.ID+"/approve", `{}`, sameOriginFetch); rec.Code != http.StatusOK {
+		t.Fatalf("approve = %d %s", rec.Code, rec.Body)
+	}
+	code, token := claimAgentToken(t, h, key, req.ID, req.ClaimSecret)
+	if code != http.StatusOK {
+		t.Fatalf("claim = %d", code)
+	}
+	return req.ID, token
+}
+
+// TestAgentTokenRepoScopeBindsToTheRunsOneRepository: a repository scope covers exactly the
+// repository a run works in (a V2 run's repository URL, else its selected checkout), never the one
+// it merely asked for, never a same-named repository of another owner, and an ambiguous name is
+// refused when asked for and when approved.
+func TestAgentTokenRepoScopeBindsToTheRunsOneRepository(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	host := sendReport(t, h, wfReport())
+	key := keyOf(t, h, "host-1")
+	wf := fixedWorkflow(t, h)
+	ctx := t.Context()
+
+	// Ambiguous names are refused at request and at approval.
+	for _, value := range []string{"widget", "alpha/widget", "w/app", "./app"} {
+		rec := call(t, h, http.MethodPost, "/api/agent-tokens", `{"scope":"repo","scopeValue":`+jsonQuote(value)+`,"actions":["input"]}`, hostJSON(key))
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "ambiguous") {
+			t.Errorf("request for repo %q = %d %s, want 400 ambiguous", value, rec.Code, rec.Body)
+		}
+	}
+	pending := requestAgentToken(t, h, key, `{"scope":"repo","scopeValue":"/w/app","actions":["input"]}`)
+	if rec := call(t, h, http.MethodPost, "/api/agent-tokens/"+pending.ID+"/approve", `{"scopeValue":"widget"}`, sameOriginFetch); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "ambiguous") {
+		t.Fatalf("approve with repo widget = %d %s, want 400 ambiguous", rec.Code, rec.Body)
+	}
+	// URL forms are kept as host/owner/name.
+	if rec := call(t, h, http.MethodPost, "/api/agent-tokens/"+pending.ID+"/approve", `{"scopeValue":"https://GitHub.com/Alpha/Widget.git"}`, sameOriginFetch); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"scopeValue":"github.com/alpha/widget"`) {
+		t.Fatalf("approve with a URL = %d %s", rec.Code, rec.Body)
+	}
+
+	input := func(token, run string) int {
+		t.Helper()
+		return call(t, h, http.MethodPost, "/api/agent-token/runs/"+run+"/input", `{"text":"carry on"}`, tokenJSON(token)).Code
+	}
+
+	// A V1 run in /w/app that asked for /w/other: its selected checkout binds, not its request.
+	v1 := launchedRun(t, h, host, wf, "V1 task", "orch-v1")
+	if _, err := d.Owner.Exec(ctx, `UPDATE workflow_runs SET requested_repo = '/w/other' WHERE id = $1`, v1); err != nil {
+		t.Fatal(err)
+	}
+	_, requestedTok := issueAgentToken(t, h, key, `{"scope":"repo","scopeValue":"/w/other","actions":["input"]}`)
+	_, checkoutTok := issueAgentToken(t, h, key, `{"scope":"repo","scopeValue":"/w/app/","actions":["input"]}`)
+	if code := input(requestedTok, v1); code != http.StatusForbidden {
+		t.Errorf("token for the requested repository on a run working in another = %d, want 403", code)
+	}
+	if code := input(checkoutTok, v1); code != http.StatusOK {
+		t.Errorf("token for the selected checkout = %d, want 200", code)
+	}
+
+	// A V2 run of github.com/alpha/widget whose checkout is /w/app: only its URL binds.
+	v2 := launchedRun(t, h, host, wf, "V2 task", "orch-v2")
+	if _, err := d.Owner.Exec(ctx, `UPDATE workflow_runs SET repo_url = 'github.com/alpha/widget', requested_repo = 'github.com/beta/widget' WHERE id = $1`, v2); err != nil {
+		t.Fatal(err)
+	}
+	_, alphaTok := issueAgentToken(t, h, key, `{"scope":"repo","scopeValue":"github.com:alpha/widget.git","actions":["input"]}`)
+	_, betaTok := issueAgentToken(t, h, key, `{"scope":"repo","scopeValue":"github.com/beta/widget","actions":["input"]}`)
+	_, otherHostTok := issueAgentToken(t, h, key, `{"scope":"repo","scopeValue":"https://example.com/alpha/widget","actions":["input"]}`)
+	if code := input(betaTok, v2); code != http.StatusForbidden {
+		t.Errorf("token for beta/widget on alpha/widget = %d, want 403", code)
+	}
+	if code := input(otherHostTok, v2); code != http.StatusForbidden {
+		t.Errorf("token for example.com/alpha/widget on github.com/alpha/widget = %d, want 403", code)
+	}
+	if code := input(checkoutTok, v2); code != http.StatusForbidden {
+		t.Errorf("checkout-path token on a run with a repository URL = %d, want 403", code)
+	}
+	if code := input(alphaTok, v2); code != http.StatusOK {
+		t.Errorf("token for alpha/widget (scp form) on alpha/widget = %d, want 200", code)
+	}
+	// ... and an alpha/widget token does not reach the V1 run in /w/app.
+	if code := input(alphaTok, v1); code != http.StatusForbidden {
+		t.Errorf("URL token on a run with only a checkout = %d, want 403", code)
+	}
+	code, res := sqlPost(t, h, q(`SELECT count(*) FILTER (WHERE allowed), count(*) FILTER (WHERE NOT allowed AND refusal LIKE '%outside%') FROM agent_approval_token_uses`))
+	if code != http.StatusOK || res.Rows[0][0] != float64(2) || res.Rows[0][1] != float64(5) {
+		t.Fatalf("uses = %d %+v, want 2 allowed and 5 refused as outside the scope", code, res)
+	}
+}

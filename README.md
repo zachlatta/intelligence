@@ -3065,11 +3065,29 @@ runs on its own, so a run need not wait on him for decisions he is happy to hand
 one repository, one workflow, one run or every run, only for the actions he allows, and only for
 as long as he allows (`internal/workflow/agent_tokens.go`).
 
+**What a token covers.** Only these decisions on workflow runs: approving a sign-off step,
+denying what a waiting run asked, replying to an ask, and sending a live run more input. It never
+approves, rejects or edits proposals (workflow changes, run proposals, schedules, devboxes), never
+answers a run waiting on secrets, and never starts, retries, cancels or moves a run: those stay
+with Zach in Intelligence.
+
+**One repository means one.** A repo scope names exactly one repository, kept in one of two
+canonical forms: the absolute path of a checkout (`/srv/app`), or `host/owner/name` in lower case
+for a remote in any URL form (`https://github.com/alpha/widget.git`, `github.com:alpha/widget` (scp-like)
+and `github.com/alpha/widget` are all `github.com/alpha/widget`). A bare name (`widget`),
+`owner/name` without its host (`alpha/widget`) or a relative path could name repositories of
+different owners, so it is refused (400) when asked for and when approved. A run is covered only by
+the repository it works in: a V2 run's repository URL (`workflow_runs.repo_url`) when it has one,
+else its selected checkout (`workflow_runs.repo`). The repository it asked for (`requested_repo`)
+never stands in, a checkout path never covers a run with a repository URL, and a run that has not
+selected its repository yet is covered by no repo scope.
+
 1. **Ask.** On an enrolled host, `intelligence agent-token request --scope all|repo|workflow|run
-   [--repo <dir>|.] [--workflow <id>] [--run <id>] --actions approve,deny,input [--ttl 1h]
+   [--repo <path>|.|origin|<host/owner/name>] [--workflow <id>] [--run <id>] --actions approve,deny,input [--ttl 1h]
    [--reason <text>|@<file>|-] [--wait 30m]` (`POST /api/agent-tokens` with the host's key). The
-   scope is inferred from `--repo`, `--workflow` or `--run` when `--scope` is left out, and `--repo .`
-   is the checkout's main repository (a worktree's too), as a run's `repo` names it. `--ttl` is a
+   scope is inferred from `--repo`, `--workflow` or `--run` when `--scope` is left out. `--repo .`
+   is the checkout's main repository path (a worktree's too), what a V1 run's selected checkout
+   matches; `--repo origin` is its origin remote, what a V2 run's repository URL matches. `--ttl` is a
    duration (`90m`, `8h`, `7d`; at most 30 days) counted from Zach's approval. It answers the request
    id, the approval URL to give Zach (`/agent-tokens#token-<id>`) and a claim secret, which the CLI
    keeps mode 600 in `~/.config/intelligence/agent-tokens/<id>.claim`. A request no one decides
@@ -3099,7 +3117,7 @@ as long as he allows (`internal/workflow/agent_tokens.go`).
    own words; the run page names the agent and the token.
 5. **Check.** Every request is checked under the token's row lock: a token that is revoked,
    expired, or never claimed answers 401; an action it does not carry, or a run outside its scope
-   (a repository matches the run's directory, explicit repository or V2 repository URL), 403.
+   (One repository means one, above), 403, naming the repository the run works in.
    `intelligence agent-token status` (`GET /api/agent-token`) says what a token allows, and
    `revoke` (`POST /api/agent-token/revoke`) ends it from the agent's side.
 

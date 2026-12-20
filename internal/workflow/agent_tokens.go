@@ -9,6 +9,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/url"
+	"path"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -189,14 +192,14 @@ func normalizeAgentTokenScope(ctx context.Context, q pgx.Tx, account int64, scop
 	case AgentTokenScopeAll:
 		return scope, "", nil
 	case AgentTokenScopeRepo:
-		value = strings.TrimSuffix(strings.TrimRight(value, "/"), ".git")
-		if value == "" {
-			return "", "", bad("a repo scope needs the repository (a directory, name or URL)")
-		}
 		if strings.ContainsAny(value, "\r\n\x00") || len(value) > maxAgentTokenScopeLen {
 			return "", "", bad("the repository must be a single line of at most %d characters", maxAgentTokenScopeLen)
 		}
-		return scope, value, nil
+		repo, err := canonicalAgentTokenRepo(value)
+		if err != nil {
+			return "", "", err
+		}
+		return scope, repo, nil
 	case AgentTokenScopeWorkflow:
 		value = strings.ToLower(value)
 		if !uuidRe.MatchString(value) {
@@ -475,9 +478,96 @@ func (e *Engine) RevokeOwnAgentToken(ctx context.Context, raw, agentID string) (
 	return t, e.RevokeAgentToken(ctx, t.Account, t.ID, by, "revoked by the agent holding it")
 }
 
-// agentTokenScopeMatches reports whether t's scope covers a run of workflowID, with its repositories
-// (its checkout directory, the repository it asked for, and a V2 run's canonical URL).
-func agentTokenScopeMatches(t AgentToken, runID, workflowID string, repos ...string) bool {
+// canonicalAgentTokenRepo is the one repository raw names, as a repo scope keeps and compares it:
+// a checkout's absolute path (cleaned), or host/owner/name in lower case without .git for a
+// remote in any URL form (https://, ssh://, scp-like host:owner/name with or without a user,
+// host/owner/name). A bare name,
+// owner/name without its host, or a relative path could name repositories of different owners
+// or hosts, so it is refused.
+func canonicalAgentTokenRepo(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	ambiguous := func() error {
+		return bad("repository %q is ambiguous: name exactly one, as the absolute path of its checkout (/srv/app; intelligence agent-token request --repo . resolves this checkout) or as host/owner/name (github.com/alpha/widget; --repo origin resolves this checkout's remote)", raw)
+	}
+	if raw == "" {
+		return "", bad("a repo scope needs the repository: the absolute path of its checkout, or host/owner/name such as github.com/alpha/widget")
+	}
+	if strings.HasPrefix(raw, "/") {
+		return path.Clean(raw), nil
+	}
+	var host, rest string
+	switch {
+	case strings.Contains(raw, "://"):
+		u, err := url.Parse(raw)
+		if err != nil {
+			return "", ambiguous()
+		}
+		switch u.Scheme {
+		case "file":
+			if !strings.HasPrefix(u.Path, "/") {
+				return "", ambiguous()
+			}
+			return path.Clean(u.Path), nil
+		case "https", "http", "ssh", "git":
+			host, rest = u.Hostname(), u.Path
+		default:
+			return "", ambiguous()
+		}
+	case strings.Contains(raw, ":") && !strings.Contains(raw[:strings.Index(raw, ":")], "/"):
+		// scp-like: [user@]host:owner/name.git
+		h, p, _ := strings.Cut(raw, ":")
+		if at := strings.LastIndex(h, "@"); at >= 0 {
+			h = h[at+1:]
+		}
+		host, rest = h, p
+	default:
+		h, p, ok := strings.Cut(raw, "/")
+		if !ok || !strings.Contains(h, ".") {
+			return "", ambiguous()
+		}
+		host, rest = h, p
+	}
+	parts := strings.Split(strings.Trim(rest, "/"), "/")
+	if len(parts) != 2 {
+		return "", ambiguous()
+	}
+	host = strings.ToLower(host)
+	owner := strings.ToLower(parts[0])
+	name := strings.TrimSuffix(strings.ToLower(parts[1]), ".git")
+	if !agentTokenHostRe.MatchString(host) || !strings.Contains(host, ".") || !agentTokenRepoPartRe.MatchString(owner) ||
+		!agentTokenRepoPartRe.MatchString(name) || name == "." || name == ".." || owner == "." || owner == ".." {
+		return "", ambiguous()
+	}
+	return host + "/" + owner + "/" + name, nil
+}
+
+var (
+	agentTokenHostRe     = regexp.MustCompile(`^[a-z0-9.-]+$`)
+	agentTokenRepoPartRe = regexp.MustCompile(`^[a-z0-9._-]{1,100}$`)
+)
+
+// runAgentTokenRepo is the one repository a run works in, as canonicalAgentTokenRepo writes it: a
+// V2 run's repository URL when it has one, else its selected checkout. The repository it asked
+// for (requested_repo) never stands in: it is a request, not what the run works on. "" when the
+// run has selected none yet.
+func runAgentTokenRepo(repo, repoURL string) string {
+	if strings.TrimSpace(repoURL) != "" {
+		r, err := canonicalAgentTokenRepo(repoURL)
+		if err != nil {
+			return ""
+		}
+		return r
+	}
+	if strings.HasPrefix(strings.TrimSpace(repo), "/") {
+		return path.Clean(strings.TrimSpace(repo))
+	}
+	return ""
+}
+
+// agentTokenScopeMatches reports whether t's scope covers runID of workflowID, whose selected
+// checkout is repo and V2 repository URL repoURL: a repo scope matches only that one repository,
+// exactly (runAgentTokenRepo).
+func agentTokenScopeMatches(t AgentToken, runID, workflowID, repo, repoURL string) bool {
 	switch t.Scope {
 	case AgentTokenScopeAll:
 		return true
@@ -486,12 +576,9 @@ func agentTokenScopeMatches(t AgentToken, runID, workflowID string, repos ...str
 	case AgentTokenScopeRun:
 		return strings.EqualFold(t.ScopeValue, runID)
 	case AgentTokenScopeRepo:
-		for _, repo := range repos {
-			repo = strings.TrimSuffix(strings.TrimRight(strings.TrimSpace(repo), "/"), ".git")
-			if repo != "" && StandingScopeMatches("", t.ScopeValue, "", repo) {
-				return true
-			}
-		}
+		want, err := canonicalAgentTokenRepo(t.ScopeValue)
+		have := runAgentTokenRepo(repo, repoURL)
+		return err == nil && have != "" && want == have
 	}
 	return false
 }
@@ -553,8 +640,11 @@ func (e *Engine) ActWithAgentToken(ctx context.Context, t AgentToken, runID, act
 		if err := tx.QueryRow(ctx, `SELECT coalesce(repo_url, '') FROM workflow_runs WHERE id = $1`, r.ID).Scan(&repoURL); err != nil {
 			return err
 		}
-		if !agentTokenScopeMatches(cur, r.ID, r.WorkflowID, r.Repo, r.RequestedRepo, repoURL) {
-			return forbidden("this run is outside the agent approval token's scope (%s)", AgentTokenScopeLabel(cur.Scope, cur.ScopeValue))
+		if !agentTokenScopeMatches(cur, r.ID, r.WorkflowID, r.Repo, repoURL) {
+			if cur.Scope == AgentTokenScopeRepo && runAgentTokenRepo(r.Repo, repoURL) == "" {
+				return forbidden("this run has not selected its repository yet, so no repository scope covers it (%s)", AgentTokenScopeLabel(cur.Scope, cur.ScopeValue))
+			}
+			return forbidden("this run is outside the agent approval token's scope (%s; the run works in %s)", AgentTokenScopeLabel(cur.Scope, cur.ScopeValue), orNone(runAgentTokenRepo(r.Repo, repoURL)))
 		}
 		actx := withAgentTokenActor(ctx, agentTokenActor{TokenID: cur.ID, AgentID: agentID, Deny: action == AgentTokenDeny})
 		switch action {

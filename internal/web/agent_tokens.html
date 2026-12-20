@@ -34,13 +34,13 @@
 {{template "top" "/agent-tokens"}}
 <main class="container page mid" data-page="agent-tokens">
 <div class="page-head">
-  <div><h1>Agent tokens</h1><p class="sub">Temporary tokens agents ask you for, so they can approve sign-offs, deny asks or answer workflow runs on your behalf: only within the scope, actions and time you allow. Every use is recorded on the run and below. Tokens are never shown here.</p></div>
+  <div><h1>Agent tokens</h1><p class="sub">Temporary tokens agents ask you for, so they can approve sign-offs, deny asks, reply to asks or send input to workflow runs on your behalf: only within the scope, actions and time you allow. A token never decides proposals and never answers a run waiting on secrets. Every use is recorded on the run and below. Tokens are never shown here.</p></div>
   <a class="btn sm" href="/workflows">Workflows</a>
 </div>
 <p id="progress" class="meta" role="status"></p>
 
 <section class="card" id="pending">
-  <div class="card-head"><h2>Waiting for you</h2>{{if .Pending}}<span class="badge orange">{{len .Pending}}</span>{{end}}<span class="meta grow">Change the scope, actions or lifetime before you approve, or deny.</span></div>
+  <div class="card-head"><h2>Waiting for you</h2>{{if .Pending}}<span class="badge orange">{{len .Pending}}</span>{{end}}<span class="meta grow">Change the scope, actions or lifetime before you approve, or deny. One repository is exactly one: a checkout path or host/owner/name.</span></div>
   <div class="card-body">{{if .Pending}}<ul class="tok-list">{{range .Pending}}
     <li class="tok pending" id="token-{{.ID}}" data-token="{{.ID}}">
       <div class="tok-head"><span class="badge orange">Asked</span><b>{{scopeLabel .RequestedScope .RequestedScopeValue}}</b><span class="badge">{{join .RequestedActions ", "}}</span><span class="badge">{{ttlLabel .RequestedTTLSeconds}}</span>
@@ -55,7 +55,7 @@
             <option value="workflow"{{if eq .RequestedScope "workflow"}} selected{{end}}>One workflow</option>
             <option value="run"{{if eq .RequestedScope "run"}} selected{{end}}>One run</option>
           </select>
-          <input type="text" name="scopeValue" value="{{.RequestedScopeValue}}" placeholder="Repository, workflow id or run id" aria-label="Scope value" list="agent-token-workflows">
+          <input type="text" name="scopeValue" value="{{.RequestedScopeValue}}" placeholder="/path/of/checkout or github.com/owner/name, workflow id or run id" aria-label="Scope value" list="agent-token-workflows" title="One repository: the absolute path of a checkout, or host/owner/name. A bare name such as widget is refused.">
         </div>
         <div class="tok-row">
           <span class="meta">May</span>

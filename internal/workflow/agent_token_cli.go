@@ -22,11 +22,15 @@ const AgentTokenCLIUsage = `usage: intelligence agent-token <command> [...]
 Ask Zach for a temporary agent approval token, then approve, deny or answer workflow runs with it
 on his behalf, only within the scope, actions and time he allows (README, Agent approval tokens).
 
-  request --scope all|repo|workflow|run [--repo <dir>|.] [--workflow <id>] [--run <id>]
+  request --scope all|repo|workflow|run [--repo <path>|.|origin|<host/owner/name>] [--workflow <id>] [--run <id>]
           --actions approve,deny,input [--ttl 1h] [--reason <text>|@<file>|-] [--wait <duration>]
                                 ask with this host's key; prints the approval URL to give Zach. The
                                 scope is inferred from --repo, --workflow or --run when --scope is
-                                left out; --repo . is this checkout's repository. --ttl is a duration
+                                left out. --repo names exactly one repository: . is this checkout's
+                                path (what a V1 run's selected checkout matches), origin its remote
+                                as host/owner/name (what a V2 run's repository URL matches); a bare
+                                name such as widget, or alpha/widget without its host, is refused.
+                                --ttl is a duration
                                 (90m, 8h, 7d; at most 30d) from when Zach approves. --wait claims the
                                 token once he approves, waiting up to that long
   claim   <id> [--wait <duration>]
@@ -38,6 +42,11 @@ on his behalf, only within the scope, actions and time he allows (README, Agent 
   reply   --run <id> --text <text>|@<file>|-     answer the run's ask without approving (needs input)
   input   --run <id> --text <text>|@<file>|-     send a live run more input (needs input)
   revoke                        end the token now
+
+A token covers only these decisions on workflow runs: approving a sign-off step, denying what a
+waiting run asked, replying to an ask, and sending a live run more input. It never approves or
+rejects proposals (workflow changes, run proposals, schedules) and never answers a run waiting on
+secrets: those stay with Zach in Intelligence.
 
 The token comes from INTELLIGENCE_AGENT_TOKEN, --token-file <path>, --token <request id>, or the
 only token saved in ~/.config/intelligence/agent-tokens. --run takes a prefix of the id. What you
@@ -303,8 +312,17 @@ func (c agentTokenClient) request(args []string, stdin io.Reader, usage func(err
 }
 
 // repoOf is the repository --repo names: for ".", or a directory inside a checkout, the
-// checkout's main repository (a worktree's too), as a run's repo names it; otherwise raw itself.
+// checkout's main repository (a worktree's too), as a V1 run's selected checkout names it; for
+// "origin", the URL of this checkout's origin remote, as a V2 run's repository URL names it;
+// otherwise raw itself, which the server refuses unless it names exactly one repository.
 func repoOf(ctx context.Context, raw, pwd string) string {
+	if raw == "origin" {
+		out, err := exec.CommandContext(ctx, "git", "-C", pwd, "remote", "get-url", "origin").Output()
+		if err != nil {
+			return raw
+		}
+		return strings.TrimSpace(string(out))
+	}
 	dir := raw
 	if raw == "." || strings.HasPrefix(raw, "./") || strings.HasPrefix(raw, "../") {
 		dir = filepath.Join(pwd, raw)
