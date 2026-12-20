@@ -87,6 +87,13 @@ const (
 	EnvPDW        = "INTELLIGENCE_RUNNER_PDW"         // "on": the run's gateway token carries the pdw route
 )
 
+// The git identity a run container commits as when the host names none (HOST_RUNNER_GIT_NAME,
+// HOST_RUNNER_GIT_EMAIL): a service, never a person, at an address that cannot receive mail.
+const (
+	DefaultGitName  = "Intelligence Runner"
+	DefaultGitEmail = "noreply@intelligence.invalid"
+)
+
 // Phases a run container reports (run_containers.phase).
 const (
 	PhaseCreating   = "creating"
@@ -216,6 +223,14 @@ func ConfigFromEnv(getenv func(string) string) (Config, error) {
 	}
 	if c.RuntimeEnv == "" {
 		c.RuntimeEnv = "intelligence-runtime-env"
+	}
+	// Without an identity git refuses to commit or rebase, and the container has no other config
+	// to find one in: Prepare writes this one to the run's global config.
+	if strings.TrimSpace(c.GitName) == "" {
+		c.GitName = DefaultGitName
+	}
+	if strings.TrimSpace(c.GitEmail) == "" {
+		c.GitEmail = DefaultGitEmail
 	}
 	if !runIDRE.MatchString(c.RunID) {
 		return c, fmt.Errorf("%s must be the run's id", EnvRunID)
