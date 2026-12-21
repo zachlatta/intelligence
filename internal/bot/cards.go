@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -201,7 +202,20 @@ func ExtractMCPAppFromToolCall(item []byte) (ExtractedMCPApp, bool) {
 		}
 	}
 
-	obj, ok := parseToolOutputObject(it.Detail.Output)
+	output := it.Detail.Output
+	var text string
+	if viaPDW && json.Unmarshal(output, &text) == nil {
+		stdout, ok := shellStdout(text)
+		if !ok {
+			return ExtractedMCPApp{}, false
+		}
+		b, err := json.Marshal(stdout)
+		if err != nil {
+			return ExtractedMCPApp{}, false
+		}
+		output = b
+	}
+	obj, ok := parseToolOutputObject(output)
 	if !ok {
 		return ExtractedMCPApp{}, false
 	}
@@ -300,6 +314,69 @@ func parsePDWCallTool(command string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// shellStdout returns the stdout in a shell tool call's output, without the header a provider
+// puts before it:
+//
+//   - Antigravity's run_command: an optional "Created At: …" and "Completed At: …" line, then
+//     "Command exited with code <n>.", a blank line and "Command output:";
+//   - Codex's: "Exit code: <n>", an optional "Wall time: …" line, then "Output:".
+//
+// Output with no such header is returned as it is. ok is false (fail closed) when the header
+// reports a non-zero or unreadable exit code, is malformed, or the output is Antigravity's
+// truncated preview (the middle of stdout cut out).
+func shellStdout(s string) (stdout string, ok bool) {
+	if strings.HasPrefix(s, "The tool's output was truncated") {
+		return "", false
+	}
+	line, rest := cutLine(s)
+	if strings.HasPrefix(line, "Created At: ") {
+		if line, rest = cutLine(rest); !strings.HasPrefix(line, "Completed At: ") {
+			return "", false
+		}
+		if line, rest = cutLine(rest); !strings.HasPrefix(line, "Command exited with code ") {
+			return "", false
+		}
+	}
+	if code, isAgy := strings.CutPrefix(line, "Command exited with code "); isAgy {
+		code, dot := strings.CutSuffix(code, ".")
+		if !dot || !zeroExit(code) {
+			return "", false
+		}
+		if line, rest = cutLine(rest); line != "" {
+			return "", false
+		}
+		if line, rest = cutLine(rest); line != "Command output:" {
+			return "", false
+		}
+		return rest, true
+	}
+	if code, isCodex := strings.CutPrefix(line, "Exit code: "); isCodex {
+		if !zeroExit(code) {
+			return "", false
+		}
+		line, rest = cutLine(rest)
+		if strings.HasPrefix(line, "Wall time: ") {
+			line, rest = cutLine(rest)
+		}
+		if line != "Output:" {
+			return "", false
+		}
+		return rest, true
+	}
+	return s, true
+}
+
+// cutLine splits s after its first line, dropping the line's \n or \r\n.
+func cutLine(s string) (line, rest string) {
+	line, rest, _ = strings.Cut(s, "\n")
+	return strings.TrimSuffix(line, "\r"), rest
+}
+
+func zeroExit(code string) bool {
+	n, err := strconv.Atoi(strings.TrimSpace(code))
+	return err == nil && n == 0
 }
 
 // parseToolOutputObject parses detail.output into a JSON object, unwrapping:

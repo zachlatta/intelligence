@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 )
 
 func (f *engineFixture) seedPendingTargets(account int64) (proposalID, signoffRunID, scheduleID, tokenID string) {
@@ -296,5 +297,189 @@ func TestExtractPDWCallNamespacedProxiedTool(t *testing.T) {
 	}
 	if ext.Server != MCPServerPDW || ext.ResourceURI != "ui://pdw/mutation-review" || ext.ToolName != "outliner__propose_mutation" {
 		t.Fatalf("extracted = %+v, want server=pdw uri=ui://pdw/mutation-review tool=outliner__propose_mutation", ext)
+	}
+}
+
+// antigravityShellItem is a tool_call transcript item the way Paseo records an Antigravity
+// run_command: a shell detail whose output carries Antigravity's exit-code header before stdout.
+func antigravityShellItem(t *testing.T, command, output string) []byte {
+	t.Helper()
+	item, err := json.Marshal(map[string]any{
+		"type":   "tool_call",
+		"name":   "run_command",
+		"status": "completed",
+		"detail": map[string]any{
+			"type":    "shell",
+			"command": command,
+			"output":  output,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return item
+}
+
+// crlf turns s's line endings into \r\n, as Antigravity's captured stdout has them.
+func crlf(s string) string { return strings.ReplaceAll(s, "\n", "\r\n") }
+
+const exampleTokenID = "00000000-0000-4000-8000-0000000000a1"
+
+func agentTokenStdout() string {
+	inner := `{"agentTokenURL":"https://intel.example.com/agent-tokens#token-` + exampleTokenID +
+		`","embedURL":"https://intel.example.com/embed/agent-tokens/` + exampleTokenID + `?token=secret-embed",` +
+		`"id":"` + exampleTokenID + `","needsDecision":true,"status":"pending"}`
+	b, _ := json.MarshalIndent(map[string]any{
+		"content": []any{map[string]any{"type": "text", "text": inner}},
+		"structuredContent": map[string]any{
+			"agentTokenURL": "https://intel.example.com/agent-tokens#token-" + exampleTokenID,
+			"embedURL":      "https://intel.example.com/embed/agent-tokens/" + exampleTokenID + "?token=secret-embed",
+			"id":            exampleTokenID,
+			"needsDecision": true,
+			"status":        "pending",
+		},
+	}, "", "  ")
+	return string(b) + "\n"
+}
+
+func TestExtractAntigravityRunCommandPDWCall(t *testing.T) {
+	t.Parallel()
+	cmd := `pdw call intelligence__show_agent_token --data '{"id":"` + exampleTokenID + `"}'`
+	headers := map[string]string{
+		"plain":           "Command exited with code 0.\n\nCommand output:\n",
+		"crlf header":     "Command exited with code 0.\r\n\r\nCommand output:\r\n",
+		"with timestamps": "Created At: 2026-01-02T03:04:05-05:00\nCompleted At: 2026-01-02T03:04:06-05:00\nCommand exited with code 0.\n\nCommand output:\n",
+	}
+	for name, header := range headers {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ext, ok := ExtractMCPAppFromToolCall(antigravityShellItem(t, cmd, header+crlf(agentTokenStdout())))
+			if !ok {
+				t.Fatal("ExtractMCPAppFromToolCall(antigravity run_command) = false, want true")
+			}
+			if ext.Server != MCPServerIntelligence || ext.ResourceURI != MCPReviewAppURI || ext.ToolName != "intelligence__show_agent_token" {
+				t.Fatalf("extracted = %+v, want intelligence %s intelligence__show_agent_token", ext, MCPReviewAppURI)
+			}
+			raw := strings.ToLower(string(ext.ToolResult))
+			if strings.Contains(raw, "embedurl") || strings.Contains(raw, "secret-embed") {
+				t.Fatalf("tool result kept the embedURL: %s", ext.ToolResult)
+			}
+			if kind, id := ReviewTargetFromResult(ext.ToolResult); kind != "agent_token" || id != exampleTokenID {
+				t.Fatalf("review target = (%q, %q), want (agent_token, %s)", kind, id, exampleTokenID)
+			}
+		})
+	}
+}
+
+func TestExtractShellOutputRejectsFailedOrTruncatedWrappers(t *testing.T) {
+	t.Parallel()
+	cmd := `pdw call intelligence__show_agent_token --data '{"id":"` + exampleTokenID + `"}'`
+	outputs := map[string]string{
+		"antigravity exit 1":   "Command exited with code 1.\n\nCommand output:\n" + crlf(agentTokenStdout()),
+		"antigravity exit 127": "Created At: 2026-01-02T03:04:05-05:00\nCompleted At: 2026-01-02T03:04:06-05:00\nCommand exited with code 127.\n\nCommand output:\n" + agentTokenStdout(),
+		"exit code missing":    "Command exited with code .\n\nCommand output:\n" + agentTokenStdout(),
+		"no output line":       "Command exited with code 0.\n\n" + agentTokenStdout(),
+		"truncated preview": "The tool's output was truncated due to being too long. You can find the full output in a file at file:///example/output.txt.\n\n" +
+			"Here is a preview with the middle of the output truncated:\nCommand exited with code 0.\n\nCommand output:\n" + agentTokenStdout(),
+		"codex exit 2": "Exit code: 2\nWall time: 0.1 seconds\nOutput:\n" + agentTokenStdout(),
+	}
+	for name, out := range outputs {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			if ext, ok := ExtractMCPAppFromToolCall(antigravityShellItem(t, cmd, out)); ok {
+				t.Fatalf("ExtractMCPAppFromToolCall = %+v, want rejected", ext)
+			}
+		})
+	}
+}
+
+func TestExtractCodexExitCodeWrappedPDWCall(t *testing.T) {
+	t.Parallel()
+	cmd := `pdw call intelligence__show_agent_token --data '{"id":"` + exampleTokenID + `"}'`
+	for name, header := range map[string]string{
+		"with wall time": "Exit code: 0\nWall time: 0.4 seconds\nOutput:\n",
+		"bare":           "Exit code: 0\r\nOutput:\r\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ext, ok := ExtractMCPAppFromToolCall(antigravityShellItem(t, cmd, header+agentTokenStdout()))
+			if !ok || ext.Server != MCPServerIntelligence || ext.ToolName != "intelligence__show_agent_token" {
+				t.Fatalf("ExtractMCPAppFromToolCall = (%+v, %v), want the agent token app", ext, ok)
+			}
+		})
+	}
+}
+
+func TestExtractAntigravityWrappedPDWProposeMutation(t *testing.T) {
+	t.Parallel()
+	out, _ := json.MarshalIndent(map[string]any{
+		"_meta": map[string]any{"ui": map[string]any{"resourceUri": "ui://pdw/mutation-review"}},
+		"structuredContent": map[string]any{
+			"mutationId": "mut-example-1",
+			"embedURL":   "https://pdw.example.com/embed/mut-example-1?token=stripme",
+		},
+	}, "", "  ")
+	for _, tc := range []struct{ tool, server string }{
+		{"propose_mutation", MCPServerPDW},
+		{"outliner__propose_mutation", MCPServerPDW},
+	} {
+		t.Run(tc.tool, func(t *testing.T) {
+			t.Parallel()
+			item := antigravityShellItem(t, `pdw call `+tc.tool+` --data '{"title":"Example"}'`,
+				"Command exited with code 0.\n\nCommand output:\n"+crlf(string(out))+"\r\n")
+			ext, ok := ExtractMCPAppFromToolCall(item)
+			if !ok {
+				t.Fatalf("ExtractMCPAppFromToolCall(%s) = false, want true", tc.tool)
+			}
+			if ext.Server != tc.server || ext.ResourceURI != "ui://pdw/mutation-review" || ext.ToolName != tc.tool {
+				t.Fatalf("extracted = %+v, want server=%s uri=ui://pdw/mutation-review tool=%s", ext, tc.server, tc.tool)
+			}
+			if strings.Contains(string(ext.ToolResult), "stripme") {
+				t.Fatalf("tool result kept the embedURL: %s", ext.ToolResult)
+			}
+		})
+	}
+}
+
+// An Antigravity turn answers in its transcript (no `intelligence bot reply`), so its MCP Apps are
+// captured when the engine finalizes the turn and posts that answer.
+func TestCaptureAntigravityRunCommandOnFinalize(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	_, _, _, tokID := f.seedPendingTargets(f.ann)
+	f.bot(f.ann, "chief")
+	m, _ := f.startChat("chief", "Ask for a session token", "ag-1")
+	out := strings.ReplaceAll(agentTokenStdout(), exampleTokenID, tokID)
+	f.addToolCallEntry("host-1", "ag-1", 1, map[string]any{
+		"type":   "tool_call",
+		"name":   "run_command",
+		"status": "completed",
+		"detail": map[string]any{
+			"type":    "shell",
+			"command": `pdw call intelligence__show_agent_token --data '{"id":"` + tokID + `"}'`,
+			"output":  "Command exited with code 0.\n\nCommand output:\n" + crlf(out),
+		},
+	})
+	f.agent("ag-1", "idle", 2, "Approve the token below.")
+	f.pass()
+	f.clock.Add(15 * time.Second)
+	f.pass()
+	if turn, _ := f.turn(m.TurnID); turn.Status != TurnSucceeded || !turn.Replied {
+		t.Fatalf("turn = %+v, want succeeded and replied", turn)
+	}
+	var msgID int64
+	if err := f.d.Owner.QueryRow(f.ctx, `SELECT id FROM bot_messages WHERE turn_id = $1 AND role = 'bot'`, m.TurnID).Scan(&msgID); err != nil {
+		t.Fatal(err)
+	}
+	invs := f.messageInvocations(msgID)
+	if len(invs) != 1 {
+		t.Fatalf("captured invocations = %d, want 1: %+v", len(invs), invs)
+	}
+	inv := invs[0]
+	if inv.Server != MCPServerIntelligence || inv.ResourceURI != MCPReviewAppURI || inv.ToolName != "intelligence__show_agent_token" || inv.TurnID != m.TurnID {
+		t.Fatalf("invocation = %+v", inv)
+	}
+	if strings.Contains(strings.ToLower(string(inv.ToolResult)), "embedurl") {
+		t.Fatalf("invocation kept the embedURL: %s", inv.ToolResult)
 	}
 }
