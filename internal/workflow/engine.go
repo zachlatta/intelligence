@@ -1792,7 +1792,7 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 		return "", conflict("This run has no orchestrator yet (%s).", strings.ReplaceAll(r.Status, "_", " "))
 	case Waiting, ParkedSignoff:
 		if m.Move == "cancel" {
-			return "", conflict("cancel is only allowed when a human reply or input arrived after the latest ask or status move; use fail if the run cannot be done, or ask to check with Zach.")
+			return "", conflict("%s", cancelNeedsHumanAsk)
 		}
 		return "", conflict("Zach has not replied yet. End your turn: his reply comes as your next message.")
 	}
@@ -2133,7 +2133,7 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 			return "", err
 		}
 		if !ok {
-			return "", conflict("cancel is only allowed when a human reply or input arrived after the latest ask or status move; use fail if the run cannot be done, or ask to check with Zach.")
+			return "", conflict("%s", cancelNeedsHumanAsk)
 		}
 		if err := e.event(ctx, tx, r, "cancel", ptr(r.Step), nil, m.Why); err != nil {
 			return "", err
@@ -2437,7 +2437,7 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 		}
 	}
 	prompt := fmt.Sprintf("%s\n\n%s%s\n\n"+
-		"Decide what it means for the run, then move it with intelligence workflow (next, back, skip, ask or fail) --run %s.", heading, text, signoffNote, r.ID)
+		"Decide what it means for the run, then move it with intelligence workflow (next, back, skip, ask, fail or cancel) --run %s.", heading, text, signoffNote, r.ID)
 	if ahead.Open {
 		who := "Zach"
 		if actor.KeyID != "" {
@@ -2888,6 +2888,9 @@ func hasHumanSignoffApproval(ctx context.Context, tx pgx.Tx, runID string, step 
 	}
 	return approved, nil
 }
+
+// cancelNeedsHumanAsk refuses a cancel move no human asked for since the run last asked or moved.
+const cancelNeedsHumanAsk = "cancel is only allowed when a human reply or input arrived after the latest ask or status move; use fail if the run cannot be done, or ask to check with Zach."
 
 // hasHumanMessageSinceLastAskOrStatus reports whether the run has a human reply or input
 // strictly after its latest ask, status, or step move. Non-human replies and inputs (API keys,

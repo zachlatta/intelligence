@@ -49,6 +49,8 @@ func TestWorkflowCancelAfterHumanReply(t *testing.T) {
 	}
 	if c := b.command(); c.Kind != hostclient.SendMessageKind {
 		t.Fatalf("expected send_message after reply, got %s", c.Kind)
+	} else if !strings.Contains(string(c.Args), "fail or cancel") {
+		t.Errorf("reply prompt does not offer cancel: %s", c.Args)
 	}
 
 	// Orchestrator calls cancel with a reason.
