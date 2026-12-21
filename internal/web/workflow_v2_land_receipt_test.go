@@ -241,6 +241,37 @@ func TestV2LandServerChecksTheReceipt(t *testing.T) {
 		Protocol: runner.LandProtocol, Branch: "main", Attempts: 1, Receipt: receiptFor(t, c)})
 	uncertain("no recheck receipt", c, false)
 
+	// A complete current-protocol result with no receipt at all.
+	complete := func(c fleet.Command, rc *runner.LandReceipt) runner.LandResult {
+		return runner.LandResult{Outcome: runner.LandLanded, Sha: sha, Base: base, Landed: other, Range: base + ".." + other, Pushed: true,
+			Protocol: runner.LandProtocol, Branch: "main", Rechecked: true, Attempts: 1, Files: 1, Receipt: rc}
+	}
+	c = g.heldLand(a, "", nil)
+	g.reportLand(c, complete(c, nil))
+	uncertain("current protocol, no receipt", c, false)
+
+	// The receipt of another command: an earlier one, redelivered, answering for this request.
+	earlier := c
+	c = g.heldLand(a, "", nil)
+	rc = receiptFor(t, c)
+	rc.CommandID, rc.Replayed = earlier.ID, true
+	g.reportLand(c, complete(c, rc))
+	uncertain("another command's receipt", c, false)
+
+	// A receipt from another container generation.
+	c = g.heldLand(a, "", nil)
+	rc = receiptFor(t, c)
+	rc.Generation++
+	g.reportLand(c, complete(c, rc))
+	uncertain("another generation", c, false)
+
+	// A receipt for another attestation.
+	c = g.heldLand(a, "", nil)
+	rc = receiptFor(t, c)
+	rc.Attested = other
+	g.reportLand(c, complete(c, rc))
+	uncertain("another attestation", c, false)
+
 	// A command that failed with no result: the push may have happened.
 	c = g.heldLand(a, "", nil)
 	g.report(c, nil, "the host client stopped")
@@ -249,8 +280,10 @@ func TestV2LandServerChecksTheReceipt(t *testing.T) {
 	// An earlier delivery may still be running: the lease stays held until it expires, and the next
 	// land waits for it.
 	c = g.heldLand(a, "", nil)
+	rc = receiptFor(t, c)
+	rc.Branch = "" // a host that never ran it knows no branch
 	g.reportLand(c, runner.LandResult{Outcome: runner.LandUncertain, Sha: sha, Protocol: runner.LandProtocol, InFlight: true,
-		Detail: "an earlier delivery may still be running", Receipt: receiptFor(t, c)})
+		Detail: "an earlier delivery may still be running", Receipt: rc})
 	uncertain("in flight", c, true)
 	if code, out := g.sockMove(a.id, a.orch, `{"move":"land"}`); code != http.StatusOK || !strings.Contains(out, "waiting for the repository's land lease") {
 		t.Fatalf("land while a delivery may run: %d %s", code, out)
@@ -272,7 +305,7 @@ func TestV2LandServerChecksTheReceipt(t *testing.T) {
 	// A genuine no-op: the branch has the commit. Landed, nothing pushed, no notice, no verification.
 	c = held[0]
 	g.reportLand(c, runner.LandResult{Outcome: runner.LandAlreadyLanded, Sha: sha, Base: base, Landed: sha, Protocol: runner.LandProtocol,
-		Branch: "main", Attempts: 1, Detail: "main already has it", Receipt: receiptFor(t, c)})
+		Branch: "main", Attempts: 1, Detail: "main already has it", Receipt: receiptFor(t, c)}) // receiptFor names main too
 	q := g.landRequest(c.ID)
 	if q.status != "landed" || q.pushed == nil || *q.pushed || q.landed != sha || q.rng == nil || *q.rng != "" {
 		t.Fatalf("no-op: %+v", q)
@@ -290,11 +323,11 @@ func TestV2LandServerChecksTheReceipt(t *testing.T) {
 		t.Fatalf("%d leases held after the no-op", n)
 	}
 	// A result with no receipt (an older host's, or none at all) leaves the receipt columns NULL.
-	if n := g.count(`SELECT count(*) FROM repo_land_requests WHERE run_id = $1 AND status = 'uncertain' AND receipt IS NOT NULL`, a.id); n != 4 {
-		t.Fatalf("%d uncertain requests keep a receipt, want the four a current host bound", n)
+	if n := g.count(`SELECT count(*) FROM repo_land_requests WHERE run_id = $1 AND status = 'uncertain' AND receipt IS NOT NULL`, a.id); n != 7 {
+		t.Fatalf("%d uncertain requests keep a receipt, want the seven bound ones", n)
 	}
-	if n := g.count(`SELECT count(*) FROM repo_land_requests WHERE run_id = $1 AND receipt IS NULL AND pushed IS NULL AND land_range IS NULL`, a.id); n != 2 {
-		t.Fatalf("%d requests without a receipt, want 2", n)
+	if n := g.count(`SELECT count(*) FROM repo_land_requests WHERE run_id = $1 AND receipt IS NULL AND pushed IS NULL`, a.id); n != 3 {
+		t.Fatalf("%d requests without a receipt, want 3", n)
 	}
 }
 
@@ -312,5 +345,87 @@ func TestV2LandExpiredCommandIsUncertain(t *testing.T) {
 	}
 	if q := g.landRequest(c.ID); q.status != "uncertain" {
 		t.Fatalf("expired land: %+v", q)
+	}
+}
+
+// The server refuses contradictory current-protocol evidence for a redelivered command, one
+// mutation of a valid rebased push at a time, as uncertain; and takes valid optional failures,
+// recheck skips with only public checks, and an older host's complete land.
+func TestV2LandServerRefusesContradictoryEvidence(t *testing.T) {
+	t.Parallel()
+	g, runs := landRig(t, 4)
+	a := runs[0]
+	sha := a.commit(t, "change a", map[string]string{"a.txt": "a\n"})
+	if code, out := g.sockMove(a.id, a.orch, `{"move":"next","summary":"built it"}`); code != http.StatusOK {
+		t.Fatalf("into land: %d %s", code, out)
+	}
+	base := g.remoteGit("rev-parse", "main")
+	pushedSha := strings.Repeat("e", 40)
+	valid := func(c fleet.Command, sha string) runner.LandResult {
+		rc := receiptFor(t, c)
+		rc.Replayed = true // a redelivery's answer
+		return runner.LandResult{Outcome: runner.LandLanded, Sha: sha, Base: base, Landed: pushedSha, Range: base + ".." + pushedSha, Pushed: true,
+			Protocol: runner.LandProtocol, Branch: "main", Rechecked: true, Attempts: 1, Files: 1, Receipt: rc,
+			Checks: []runner.GateOutcome{{Name: "readme", Run: "test -f README.md", Required: true, Result: runner.GatePass}}}
+	}
+	cases := []struct {
+		name   string
+		mutate func(*runner.LandResult)
+	}{
+		{"receipt branch differs", func(l *runner.LandResult) { l.Receipt.Branch = "release" }},
+		{"receipt absent", func(l *runner.LandResult) { l.Receipt = nil }},
+		{"rechecked with no checks", func(l *runner.LandResult) { l.Checks = nil }},
+		{"required check failed", func(l *runner.LandResult) { l.Checks[0].Result, l.Checks[0].ExitCode = runner.GateFail, 1 }},
+		{"passing check exited 1", func(l *runner.LandResult) { l.Checks[0].ExitCode = 1 }},
+		{"rechecked and skipped", func(l *runner.LandResult) { l.RecheckSkipped = "the tree is attested" }},
+		{"no attempt", func(l *runner.LandResult) { l.Attempts = 0 }},
+		{"finished but in flight", func(l *runner.LandResult) { l.InFlight = true }},
+	}
+	for _, tc := range cases {
+		c := g.heldLand(a, "", nil)
+		l := valid(c, sha)
+		tc.mutate(&l)
+		g.reportLand(c, l)
+		q := g.landRequest(c.ID)
+		if q.status != "uncertain" || q.landed != "" || (q.pushed != nil && *q.pushed) {
+			t.Fatalf("%s: %+v", tc.name, q)
+		}
+		if n := g.count(`SELECT count(*) FROM repo_land_leases WHERE released_at IS NULL`); n != 0 {
+			t.Fatalf("%s: %d leases held", tc.name, n)
+		}
+	}
+	if n := g.count(`SELECT count(*) FROM repo_deploy_verifications`); n != 0 {
+		t.Fatal("contradictory evidence started a verification")
+	}
+
+	// Positive controls, each on its own run.
+	controls := []struct {
+		name string
+		make func(c fleet.Command, sha string) runner.LandResult
+	}{
+		{"optional failure", func(c fleet.Command, sha string) runner.LandResult {
+			l := valid(c, sha)
+			l.Checks = append(l.Checks, runner.GateOutcome{Name: "lint", Result: runner.GateFail, ExitCode: 1})
+			return l
+		}},
+		{"recheck skipped, public check", func(c fleet.Command, sha string) runner.LandResult {
+			l := valid(c, sha)
+			l.Rechecked, l.RecheckSkipped = false, "the tree is the one whose checks passed"
+			l.Checks = []runner.GateOutcome{{Name: "public", Required: true, Result: runner.GatePass}}
+			return l
+		}},
+		{"older host's complete land", func(_ fleet.Command, sha string) runner.LandResult {
+			return runner.LandResult{Outcome: runner.LandLanded, Sha: sha, Base: base, Landed: pushedSha, Range: base + ".." + pushedSha, Attempts: 1}
+		}},
+	}
+	for i, ctl := range controls {
+		r := runs[i+1]
+		c := g.heldLand(r, "change", map[string]string{"c.txt": "c\n"})
+		var args hostclient.RunContainerLandArgs
+		_ = json.Unmarshal(c.Args, &args)
+		g.reportLand(c, ctl.make(c, args.Sha))
+		if q := g.landRequest(c.ID); q.status != "landed" || q.pushed == nil || !*q.pushed || q.landed != pushedSha {
+			t.Fatalf("%s: %+v", ctl.name, q)
+		}
 	}
 }

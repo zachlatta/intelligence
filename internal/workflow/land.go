@@ -919,6 +919,11 @@ func judgeLand(c fleet.Command, q landRequest, args hostclient.RunContainerLandA
 	if l.Sha != q.Sha {
 		return unsure(fmt.Sprintf("the host reported a land of %s, not %s: the land may or may not have pushed", shortSha(l.Sha), shortSha(q.Sha)))
 	}
+	if l.Receipt == nil && l.Protocol >= runner.LandProtocol {
+		// A current runner's result reaches the server through a current host, which binds it: one with
+		// no receipt is not bound to this request, whatever it says.
+		return unsure("the host's result carries no receipt binding it to this land: the land may or may not have pushed")
+	}
 	if l.Receipt == nil {
 		// An older host: its landed result did not say whether it pushed, and binds nothing.
 		switch l.Outcome {
@@ -952,6 +957,12 @@ func judgeLand(c fleet.Command, q landRequest, args hostclient.RunContainerLandA
 	incomplete := func(why string) landVerdict {
 		return unsure("the host's landed result is incomplete (" + why + "), so it is not taken as landed: the land may or may not have pushed")
 	}
+	if l.Protocol < runner.LandProtocol {
+		return incomplete("a receipt with no current land result")
+	}
+	if why := runner.LandEvidenceProblem(*l); why != "" {
+		return unsure("the host's result contradicts itself (" + why + "): it is not taken as it says, and the land may or may not have pushed")
+	}
 	switch l.Outcome {
 	case runner.LandLanded:
 		switch {
@@ -963,8 +974,6 @@ func judgeLand(c fleet.Command, q landRequest, args hostclient.RunContainerLandA
 			return incomplete(fmt.Sprintf("its range %q is not base..landed", l.Range))
 		case !runner.ValidBranch(l.Branch):
 			return incomplete("no base branch")
-		case !l.Rechecked && l.RecheckSkipped == "":
-			return incomplete("no recheck, and no reason it skipped one")
 		}
 		return landVerdict{status: landLanded, detail: l.Detail, pushed: &yes}
 	case runner.LandAlreadyLanded:

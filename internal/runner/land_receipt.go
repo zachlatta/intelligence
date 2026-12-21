@@ -353,10 +353,17 @@ func checkLandResult(l LandResult) LandResult {
 				return bad("an older runner's landed result with no range of its own")
 			}
 			l.Pushed = true
+			if !l.Rechecked && l.RecheckSkipped == "" {
+				// An older runner recorded no reason; say so rather than leave the receipt incomplete.
+				l.RecheckSkipped = "an older runner did not record why it did not recheck"
+			}
 		}
 		if l.Outcome == LandPushFailed && strings.HasPrefix(l.Detail, "the push was refused") {
 			return bad("an older runner's refused push, which may have been cut short")
 		}
+	}
+	if why := LandEvidenceProblem(l); why != "" {
+		return bad(why)
 	}
 	switch l.Outcome {
 	case LandLanded:
@@ -381,4 +388,53 @@ func checkLandResult(l LandResult) LandResult {
 		return bad("unknown outcome " + strconv.Quote(l.Outcome))
 	}
 	return l
+}
+
+// LandEvidenceProblem says what in a current-protocol land result contradicts itself ("" none):
+// the host and the server both refuse to take such a result as a land, or as proof nothing was
+// pushed. A land that ran tried at least once; only an uncertain one can still be in flight; a
+// land did not both recheck and skip the recheck; a passing check exited 0; and a landed one
+// rechecked with at least one required check, every one of which passed, or says why it did not
+// recheck. Optional checks may fail.
+func LandEvidenceProblem(l LandResult) string {
+	if l.InFlight && l.Outcome != LandUncertain {
+		return "a finished " + l.Outcome + " result says it may still be in flight"
+	}
+	switch l.Outcome {
+	case LandLanded, LandAlreadyLanded, LandConflict, LandChecksFailed, LandPublicFailed, LandPushFailed, LandEquivalent:
+		if l.Attempts < 1 {
+			return "no attempt"
+		}
+	}
+	if l.Receipt != nil && l.Receipt.Branch != l.Branch {
+		return "its receipt names another branch than its result"
+	}
+	if l.Rechecked && l.RecheckSkipped != "" {
+		return "it both rechecked and skipped the recheck"
+	}
+	for _, c := range l.Checks {
+		if c.Result == GatePass && c.ExitCode != 0 {
+			return fmt.Sprintf("check %q passed with exit code %d", c.Name, c.ExitCode)
+		}
+	}
+	if l.Outcome != LandLanded {
+		return ""
+	}
+	if !l.Rechecked && l.RecheckSkipped == "" {
+		return "no recheck, and no reason it skipped one"
+	}
+	required := 0
+	for _, c := range l.Checks {
+		if !c.Required {
+			continue
+		}
+		if c.Result != GatePass {
+			return fmt.Sprintf("required check %q is %s", c.Name, c.Result)
+		}
+		required++
+	}
+	if l.Rechecked && required == 0 {
+		return "it rechecked with no required check's outcome"
+	}
+	return ""
 }

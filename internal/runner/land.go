@@ -506,35 +506,53 @@ const LandDeadlineEnv = "INTELLIGENCE_LAND_DEADLINE"
 // mainLand is `intelligence runner land --sha SHA [--attested SHA] --out DIR`. Its scratch
 // worktree is named for its out directory, which the host names for the land request, so two
 // requests never share one; and one land runs at a time in a container (the work directory's land
-// lock). A land that stops before any push says so (LandNotRun) in its result as well as its error.
+// lock).
+//
+// A land that stops before any push says so (LandNotRun) in its result as well as its error. Only
+// a failure before RunLand returns an outcome is that: RunLand fails only before a push, every push
+// ending in an outcome. Once RunLand has an outcome the push may have happened, so a failure to
+// record it (a full disk, a write limit) is never LandNotRun: the runner records what it can (a
+// compact uncertain result) or nothing, and the host, finding no full result, reports the land
+// uncertain.
 func mainLand(ctx context.Context, c *Config, sha, attested, out string) (LandResult, error) {
-	res, err := mainLandLocked(ctx, c, sha, attested, out)
-	if err != nil {
-		// RunLand fails only before a push: every push ends in an outcome, never an error.
-		nr := LandResult{Outcome: LandNotRun, Sha: sha, Protocol: LandProtocol, Detail: Redact(err.Error())}
-		if b, merr := json.Marshal(nr); merr == nil && os.MkdirAll(out, 0o700) == nil {
-			_ = writeFileAtomic(filepath.Join(out, LandResultName), b, 0o600)
-		}
+	res, ran, err := mainLandLocked(ctx, c, sha, attested, out)
+	if err == nil {
+		return res, nil
+	}
+	var rec LandResult
+	if ran {
+		rec = LandResult{Outcome: LandUncertain, Sha: sha, Protocol: LandProtocol, Attempts: res.Attempts, Base: res.Base, Branch: res.Branch,
+			Detail: "the land ran (" + res.Outcome + ") but the runner could not record its result: it may have pushed"}
+	} else {
+		rec = LandResult{Outcome: LandNotRun, Sha: sha, Protocol: LandProtocol, Detail: Redact(err.Error())}
+	}
+	if b, merr := json.Marshal(rec); merr == nil && os.MkdirAll(out, 0o700) == nil {
+		_ = writeLandResult(filepath.Join(out, LandResultName), b)
 	}
 	return res, err
 }
 
-func mainLandLocked(ctx context.Context, c *Config, sha, attested, out string) (LandResult, error) {
+// writeLandResult writes a land result file (tests: a write that fails).
+var writeLandResult = func(path string, b []byte) error { return writeFileAtomic(path, b, 0o600) }
+
+// mainLandLocked lands and records the result; ran says RunLand returned an outcome, so a push may
+// have happened whatever the error.
+func mainLandLocked(ctx context.Context, c *Config, sha, attested, out string) (LandResult, bool, error) {
 	dir := c.checkoutDir()
 	if dir == "" {
-		return LandResult{}, errors.New("this run has no repository")
+		return LandResult{}, false, errors.New("this run has no repository")
 	}
 	push, pushEnv, err := landPush(c, out)
 	if err != nil {
-		return LandResult{}, err
+		return LandResult{}, false, err
 	}
 	lands := filepath.Join(c.Work, ".land")
 	if err := os.MkdirAll(lands, 0o700); err != nil {
-		return LandResult{}, err
+		return LandResult{}, false, err
 	}
 	unlock, err := lockFile(ctx, filepath.Join(lands, ".lock"))
 	if err != nil {
-		return LandResult{}, fmt.Errorf("waiting for the container's land lock: %w", err)
+		return LandResult{}, false, fmt.Errorf("waiting for the container's land lock: %w", err)
 	}
 	defer unlock()
 	env := c.gitEnv()
@@ -544,16 +562,16 @@ func mainLandLocked(ctx context.Context, c *Config, sha, attested, out string) (
 	res, err := RunLand(ctx, env, dir, LandOptions{Sha: sha, Attested: attested, Branch: landBranch(ctx, c, dir),
 		PushURL: push, PushEnv: pushEnv, Scratch: filepath.Join(lands, filepath.Base(out))})
 	if err != nil {
-		return res, err
+		return res, false, err // before any push: RunLand never fails after one
 	}
 	b, err := json.Marshal(res)
 	if err != nil {
-		return res, err
+		return res, true, err
 	}
 	if err := os.MkdirAll(out, 0o700); err != nil {
-		return res, err
+		return res, true, err
 	}
-	return res, writeFileAtomic(filepath.Join(out, LandResultName), b, 0o600)
+	return res, true, writeLandResult(filepath.Join(out, LandResultName), b)
 }
 
 // landDeadline is the deadline LandDeadlineEnv carries, if any.

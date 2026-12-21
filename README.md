@@ -3436,7 +3436,13 @@ their land steps are unchanged.
   The server takes a result as landed only when its receipt is this request's and command's, it
   pushed, its landed commit differs from its base and its range is `base..landed`, and it rechecked
   or says why not; an older host's (no receipt) only when it landed a commit apart from its base
-  with that range. Anything else that may have pushed is `uncertain`.
+  with that range. A current runner's result with no receipt, or one that contradicts itself
+  (`runner.LandEvidenceProblem`: a receipt naming another branch, no try, a finished result still
+  in flight, a recheck both run and skipped, a passing check with a non-zero exit, a landed one with
+  a required check that did not pass or a recheck with no required check's outcome), is refused the
+  same way, by the host and the server. Optional checks may fail. A runner that pushed and then
+  could not record its result records `uncertain` (or nothing), never `not_run`, which only a
+  failure before any push records. Anything else that may have pushed is `uncertain`.
 - **The outcome** ends the request (`landed`, `conflict`, `checks_failed`, `public_failed`,
   `failed` or `uncertain`), releases the lease (an `uncertain` one whose earlier delivery may still be
   running keeps it until it expires), records a `land_landed`, `land_refused` or `land_failed` event and

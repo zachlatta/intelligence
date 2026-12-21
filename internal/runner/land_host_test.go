@@ -310,6 +310,16 @@ func TestLandExecFailuresAfterTheStart(t *testing.T) {
 	if err != nil || res.Outcome != LandNotRun || !strings.Contains(res.Detail, "no route") {
 		t.Fatalf("not run: %+v %v", res, err)
 	}
+	// A runner that pushed and could not record its full result: exit 1, a compact uncertain record.
+	q = landReq(landCmd2)
+	q.RequestID = 9
+	h.eng.exec = func(_ context.Context, _ []string, out string) (ExecResult, error) {
+		writeLand(t, out, LandResult{Outcome: LandUncertain, Sha: landSha, Protocol: LandProtocol, Detail: "could not record its result"})
+		return ExecResult{ExitCode: 1, Output: "intelligence runner land: file too large"}, nil
+	}
+	if res, err := h.m.Land(t.Context(), q); err != nil || res.Outcome != LandUncertain || res.Pushed {
+		t.Fatalf("unrecorded land: %+v %v", res, err)
+	}
 	entries, _ := os.ReadDir(filepath.Join(h.dir, "io"))
 	if len(entries) != 0 {
 		t.Fatalf("left in io: %v", entries)
@@ -398,5 +408,55 @@ func TestLandResultsThatAreNotLands(t *testing.T) {
 	q.Repo = ""
 	if res, err := h.m.Land(t.Context(), q); err != nil || res.Outcome != LandUncertain {
 		t.Fatalf("another commit's result: %+v %v", res, err)
+	}
+}
+
+// A valid rebased push, as a current host reports a redelivery of it.
+func validRedelivered() LandResult {
+	l := pushedResult()
+	l.Receipt = &LandReceipt{RequestID: 7, CommandID: landCmd, RunID: landHostRun, Generation: 3, Repo: "https://github.com/acme/app", Branch: "main",
+		Sha: landSha, Attested: landSha, Replayed: true}
+	return l
+}
+
+// Contradictory current-protocol evidence is never a land, one mutation at a time; valid optional
+// failures, recheck skips (with public checks) and older runners' complete lands are.
+func TestLandEvidenceProblems(t *testing.T) {
+	t.Parallel()
+	if why := LandEvidenceProblem(validRedelivered()); why != "" {
+		t.Fatalf("a valid land: %s", why)
+	}
+	for name, mutate := range map[string]func(*LandResult){
+		"receipt branch differs":       func(l *LandResult) { l.Receipt.Branch = "release" },
+		"rechecked with no checks":     func(l *LandResult) { l.Checks = nil },
+		"required check failed":        func(l *LandResult) { l.Checks[0].Result, l.Checks[0].ExitCode = GateFail, 1 },
+		"passing check exited 1":       func(l *LandResult) { l.Checks[0].ExitCode = 1 },
+		"rechecked and skipped":        func(l *LandResult) { l.RecheckSkipped = "the tree is attested" },
+		"no attempt":                   func(l *LandResult) { l.Attempts = 0 },
+		"finished but in flight":       func(l *LandResult) { l.InFlight = true },
+		"no recheck and no reason":     func(l *LandResult) { l.Rechecked, l.Checks = false, nil },
+		"only optional checks rechked": func(l *LandResult) { l.Checks[0].Required = false },
+	} {
+		l := validRedelivered()
+		mutate(&l)
+		if why := LandEvidenceProblem(l); why == "" {
+			t.Errorf("%s: taken as evidence", name)
+		}
+		if r := checkLandResult(l); r.Outcome != LandUncertain {
+			t.Errorf("%s: the host reports %s", name, r.Outcome)
+		}
+	}
+	optional := validRedelivered()
+	optional.Checks = append(optional.Checks, GateOutcome{Name: "lint", Result: GateFail, ExitCode: 1})
+	skipped := validRedelivered()
+	skipped.Rechecked, skipped.RecheckSkipped = false, "the tree is the one whose checks passed"
+	skipped.Checks = []GateOutcome{{Name: "public", Result: GatePass, Required: true}}
+	for name, l := range map[string]LandResult{"optional failure": optional, "recheck skipped, public check": skipped} {
+		if why := LandEvidenceProblem(l); why != "" {
+			t.Errorf("%s: %s", name, why)
+		}
+		if r := checkLandResult(l); r.Outcome != LandLanded {
+			t.Errorf("%s: the host reports %+v", name, r)
+		}
 	}
 }
