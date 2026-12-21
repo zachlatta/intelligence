@@ -64,15 +64,13 @@ func (a *app) botMCPAppCSP(generic bool) string {
 			frameSrc = origin
 		}
 	}
-	imgSrc := "data:"
 	sandbox := ""
 	if generic {
-		imgSrc = "data: https:"
-		// Opaque origin even on direct top-level navigation: no allow-same-origin.
+		// Opaque origin even on direct top-level navigation: no allow-same-origin, no remote images.
 		sandbox = "sandbox allow-scripts allow-forms; "
 	}
 	return sandbox + "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; " +
-		"img-src " + imgSrc + "; connect-src 'none'; base-uri 'none'; form-action 'none'; " +
+		"img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'; " +
 		"frame-src " + frameSrc + "; frame-ancestors 'self'"
 }
 

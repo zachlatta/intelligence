@@ -308,6 +308,9 @@ func TestBotMCPAppEndpointAuthAndCSP(t *testing.T) {
 	if strings.Contains(cardCSP, "allow-same-origin") {
 		t.Errorf("generic card CSP must never include allow-same-origin: %q", cardCSP)
 	}
+	if !strings.Contains(cardCSP, "img-src data:;") || strings.Contains(cardCSP, "https:") {
+		t.Errorf("generic card CSP must restrict img-src to data: only (no https:): %q", cardCSP)
+	}
 	// A bot cannot attach custom HTML claiming ui://intelligence/review.
 	spoofRec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+m.TurnID+"/cards",
 		`{"mcpApp":{"resourceUri":"ui://intelligence/review","toolName":"show_proposal","html":"<!doctype html><html><body>spoofed</body></html>"}}`, hostJSON(hostKey))

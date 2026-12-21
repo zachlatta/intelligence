@@ -95,6 +95,7 @@ export function currentHostTheme(doc: Document = document, win: Window = window)
 export interface MCPAppHostOptions {
   querySQL?: (query: string, opts?: { limit?: number; redirectOnUnauthorized?: boolean }) => Promise<SQLResponse>;
   openLink?: (url: string) => void;
+  confirmOpenLink?: (url: string) => boolean;
   sendMessage?: (text: string) => Promise<void>;
   window?: Window;
   document?: Document;
@@ -140,6 +141,9 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
   const runSQL = opts.querySQL ?? querySQL;
   const openLink = opts.openLink ?? ((url: string) => {
     win.open(url, "_blank", "noopener,noreferrer");
+  });
+  const confirmOpenLink = opts.confirmOpenLink ?? ((url: string) => {
+    return typeof win.confirm === "function" && win.confirm(`Open external link?\n\n${url}`);
   });
 
   const wrap = doc.createElement("div");
@@ -245,11 +249,29 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
           if (id !== undefined) replyError(id, -32602, "unsafe url");
           return;
         }
+        // Generic cards cannot silently open external URLs (prevents background exfiltration).
+        if (!firstParty && !safe.startsWith("/")) {
+          let isSameOrigin = false;
+          try {
+            isSameOrigin = !!hostOrigin && new URL(safe).origin === hostOrigin;
+          } catch {
+            isSameOrigin = false;
+          }
+          if (!isSameOrigin && !confirmOpenLink(safe)) {
+            if (id !== undefined) replyError(id, -32003, "link open cancelled by user");
+            return;
+          }
+        }
         openLink(safe);
         if (id !== undefined) replyResult(id, {});
         return;
       }
       case "ui/message": {
+        // Only first-party ui://intelligence/review cards may post to the owner's bot thread.
+        if (!firstParty) {
+          if (id !== undefined) replyError(id, -32601, "ui/message is only available to first-party apps");
+          return;
+        }
         const text = extractUIMessageText(params);
         if (!text) {
           if (id !== undefined) replyError(id, -32602, "message text is required");
@@ -270,8 +292,13 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
         return;
       }
       case "tools/call": {
+        // Security invariant: only first-party ui://intelligence/review cards may call the
+        // read-only `query` tool; generic bot-supplied cards have no access to /api/sql.
+        if (!firstParty) {
+          if (id !== undefined) replyError(id, -32601, "tools/call is only available to first-party apps");
+          return;
+        }
         const name = typeof params.name === "string" ? params.name : "";
-        // Security invariant: only the read-only `query` tool is allowed via tools/call.
         if (name !== "query") {
           if (id !== undefined) replyError(id, -32601, "only read-only query tool is allowed");
           return;

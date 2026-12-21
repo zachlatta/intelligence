@@ -415,6 +415,11 @@ When to use this skill, and how.
     const openLink = opts.openLink ?? ((url) => {
       win.open(url, "_blank", "noopener,noreferrer");
     });
+    const confirmOpenLink = opts.confirmOpenLink ?? ((url) => {
+      return typeof win.confirm === "function" && win.confirm(`Open external link?
+
+${url}`);
+    });
     const wrap = doc.createElement("div");
     wrap.className = "bot-mcp-card";
     wrap.dataset.cardId = card.id;
@@ -512,12 +517,30 @@ When to use this skill, and how.
               replyError(id, -32602, "unsafe url");
             return;
           }
+          if (!firstParty && !safe.startsWith("/")) {
+            let isSameOrigin = false;
+            try {
+              isSameOrigin = !!hostOrigin && new URL(safe).origin === hostOrigin;
+            } catch {
+              isSameOrigin = false;
+            }
+            if (!isSameOrigin && !confirmOpenLink(safe)) {
+              if (id !== undefined)
+                replyError(id, -32003, "link open cancelled by user");
+              return;
+            }
+          }
           openLink(safe);
           if (id !== undefined)
             replyResult(id, {});
           return;
         }
         case "ui/message": {
+          if (!firstParty) {
+            if (id !== undefined)
+              replyError(id, -32601, "ui/message is only available to first-party apps");
+            return;
+          }
           const text = extractUIMessageText(params);
           if (!text) {
             if (id !== undefined)
@@ -540,6 +563,11 @@ When to use this skill, and how.
           return;
         }
         case "tools/call": {
+          if (!firstParty) {
+            if (id !== undefined)
+              replyError(id, -32601, "tools/call is only available to first-party apps");
+            return;
+          }
           const name = typeof params.name === "string" ? params.name : "";
           if (name !== "query") {
             if (id !== undefined)

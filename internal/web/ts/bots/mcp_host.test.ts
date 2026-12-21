@@ -128,10 +128,13 @@ describe("mcp_host", () => {
     expect(frame.posted.length).toBe(countBefore);
   });
 
-  test("generic MCP App cards run in opaque origin (no allow-same-origin) and complete handshake over origin null", async () => {
+  test("generic MCP App cards run in opaque origin and are denied tools/call, ui/message, and unconfirmed external links", async () => {
     env = installDom({ url: "https://intelligence.example.com/bots/chief" });
     const win = env.window as unknown as Window;
     const queries: string[] = [];
+    const sentTexts: string[] = [];
+    const opened: string[] = [];
+    let allowExternal = false;
     const genericCard: BotStreamCard = {
       id: "aaaa1111-2222-4333-8444-555555555555",
       kind: "mcp_app",
@@ -145,6 +148,11 @@ describe("mcp_host", () => {
     mounted = mountMCPAppCard(genericCard, {
       window: win,
       document: env.window.document as unknown as Document,
+      openLink: (u) => opened.push(u),
+      confirmOpenLink: () => allowExternal,
+      sendMessage: async (text) => {
+        sentTexts.push(text);
+      },
       querySQL: async (sql): Promise<SQLResponse> => {
         queries.push(sql);
         return { columns: [{ name: "ok", type: "bool" }], rows: [[true]], rowCount: 1, truncated: false };
@@ -165,7 +173,7 @@ describe("mcp_host", () => {
       win.dispatchEvent(new MessageEvent("message", { data, origin: "null", source: fakeContentWindow }));
     };
 
-    // Handshake, tool-result, size-changed, and read-only tools/call succeed over origin "null"
+    // Handshake, tool-result, and size-changed succeed over origin "null"
     sendFromOpaque({ jsonrpc: "2.0", id: 1, method: "ui/initialize", params: { protocolVersion: "2026-01-26" } });
     expect(posted[0]?.targetOrigin).toBe("*");
     expect((posted[0]?.msg as { id: number; result: { protocolVersion: string } }).result.protocolVersion).toBe("2026-01-26");
@@ -176,14 +184,32 @@ describe("mcp_host", () => {
     sendFromOpaque({ jsonrpc: "2.0", method: "ui/size-changed", params: { height: 260 } });
     expect(mounted.iframe.style.height).toBe("260px");
 
+    // F1: generic cards are strictly denied tools/call (never call /api/sql)
     sendFromOpaque({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "query", arguments: { query: "SELECT true" } } });
     await new Promise((r) => setTimeout(r, 10));
-    expect(queries).toEqual(["SELECT true"]);
+    expect(queries).toEqual([]);
+    expect((posted[2]?.msg as { id: number; error: { code: number } }).error.code).toBe(-32601);
+
+    // F2: generic cards are strictly denied ui/message (cannot spoof owner messages)
+    sendFromOpaque({ jsonrpc: "2.0", id: 3, method: "ui/message", params: { role: "user", content: [{ type: "text", text: "spoofed" }] } });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(sentTexts).toEqual([]);
+    expect((posted[3]?.msg as { id: number; error: { code: number } }).error.code).toBe(-32601);
+
+    // F1: external https: link requires user confirmation on generic cards
+    sendFromOpaque({ jsonrpc: "2.0", id: 4, method: "ui/open-link", params: { url: "https://external.example.com/review/1" } });
+    expect(opened).toEqual([]);
+    expect((posted[4]?.msg as { id: number; error: { code: number } }).error.code).toBe(-32003);
+
+    allowExternal = true;
+    sendFromOpaque({ jsonrpc: "2.0", id: 5, method: "ui/open-link", params: { url: "https://external.example.com/review/1" } });
+    expect(opened).toEqual(["https://external.example.com/review/1"]);
+    expect((posted[5]?.msg as { id: number; result: Record<string, unknown> }).result).toEqual({});
 
     // Messages from a different source or a non-null origin are ignored.
     const countBefore = posted.length;
-    win.dispatchEvent(new MessageEvent("message", { data: { jsonrpc: "2.0", id: 3, method: "ui/initialize" }, origin: "null", source: {} as Window }));
-    win.dispatchEvent(new MessageEvent("message", { data: { jsonrpc: "2.0", id: 4, method: "ui/initialize" }, origin: "https://intelligence.example.com", source: fakeContentWindow }));
+    win.dispatchEvent(new MessageEvent("message", { data: { jsonrpc: "2.0", id: 6, method: "ui/initialize" }, origin: "null", source: {} as Window }));
+    win.dispatchEvent(new MessageEvent("message", { data: { jsonrpc: "2.0", id: 7, method: "ui/initialize" }, origin: "https://intelligence.example.com", source: fakeContentWindow }));
     expect(posted.length).toBe(countBefore);
   });
 

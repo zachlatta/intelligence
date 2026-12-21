@@ -230,7 +230,8 @@ The hierarchy is hosts > workspaces > agents:
   models, each a fixed provider/model or a model group (`model_group_id`, `bg_model_group_id`), runtime `paseo` or `container`, host, repository, `pdw_capabilities`, notify policy,
   quiet hours, who made it), `bot_files` (each bot's own files, siloed per bot, with SHA-256 and
   provenance `origin_class`) and `bot_file_revisions` (append-only history of every write and
-  delete), `bot_threads`, `bot_messages`, `bot_turns` (serialized execution turns),
+  delete), `bot_threads`, `bot_messages`, `bot_message_cards` (structured inline MCP App and Living
+  Page preview cards attached to bot replies; never holds presigned `embedURL`s), `bot_turns` (serialized execution turns),
   `bot_routines` and `bot_routine_firings`, `bot_reads` (each bot's read cursor: the newest
   `bot_messages.id` the account has read), with the views `bot_status` (its `unread_count`: the
   bot's replies past that cursor) and `bot_routine_status`; `agent_approval_token_uses.bot_id` names the bot an agent token touched: Bots, below.
@@ -2335,7 +2336,8 @@ untrusted drafts until the owner approves the exact change in a signed-in browse
 
 The MCP endpoint also serves an MCP Apps
 review card (extension `io.modelcontextprotocol/ui`, app protocol `2026-01-26`), so a host that
-renders MCP Apps, such as T3 Code, shows a proposal, a run's waiting ask, a workflow schedule, an agent token request
+renders MCP Apps, such as T3 Code or Intelligence's own bot chat (`/bots/{slug}`, Bots: Pages,
+below), shows a proposal, a run's waiting ask, a workflow schedule, an agent token request
 or a run's sign-off inline in the chat:
 
 - `initialize` advertises the `resources` capability and the extension (`mimeTypes:
@@ -4944,7 +4946,7 @@ turn settling asks for the next as soon as it is due:
   it; for a routine sharing the bot's session, the bot's last succeeded turn's; on the same host,
   provider and model) is unparked if archived and gets the turn with steer; if it is gone or
   errored a new agent starts there with the whole bot prompt and `INTELLIGENCE_BOT_ID`, `INTELLIGENCE_BOT_TURN_ID` and
-  `INTELLIGENCE_BOT_DIR` in its env. `intelligence bot reply|quiet|notify|file|done|fail` take the
+  `INTELLIGENCE_BOT_DIR` in its env. `intelligence bot reply|card|quiet|notify|file|done|fail` take the
   turn from `--turn`, else `$INTELLIGENCE_BOT_DIR/.turn`, else `$INTELLIGENCE_BOT_TURN_ID`.
 - **The prompt** (`internal/bot/prompt.go`) gives the bot's identity (name, slug, role, bot and
   turn ids), `SOUL.md`, `AGENTS.md` and `USER.md` (4,000 characters each) and `MEMORY.md`
@@ -5002,8 +5004,8 @@ whose runtime is `container` runs each turn in a V2 run container of its own (Ru
   kept for the turn), and reports its phases to `POST /api/v2/bot-turns/{id}/container`. The
   turn's end revokes it (`run_ended`). The secret broker refuses a bot turn's credential every
   route but PDW: no secrets, SSH or Git credential.
-- **Its routes.** The agent's `intelligence bot reply|quiet|notify|file|routine|done|fail|session|runs` go through the
-  container's agent socket (`/v2/bot-turns/{id}/...`), which serves only its own turn's and
+- **Its routes.** The agent's `intelligence bot reply|card|quiet|notify|file|routine|done|fail|session|runs` go through the
+  container's agent socket (`/v2/bot-turns/{id}/...`, including `/v2/bot-turns/{id}/cards`), which serves only its own turn's and
   forwards them to `/api/bot-turns/{id}/...` with the container's run token
   (`X-Intelligence-Run-Token`, `X-Intelligence-Container`); every other socket route is 403. The
   server takes a container turn's routes only with that token, live, from the turn's host and
@@ -5068,6 +5070,8 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `POST /api/bots/{id}/read` `{}` | owner | 200 `{"lastReadMessageId"}`: the bot is read up to its newest message (`bot_reads`, never moving back) |
 | `POST /api/bots/{id}/turns/{tid}/cancel` | owner, token `launch`/`input` | cancel an unfinished turn |
 | `POST /api/bot-turns/{id}/reply` `{"text"}` | the turn's host | post the bot's reply to the turn's thread (`replied`, outcome `replied`) |
+| `POST /api/bot-turns/{id}/cards` | the turn's host | 201 attach an inline MCP App (`proposalId`, `signoffRunId`, `scheduleId`, `agentTokenId`, or generic `mcpApp`) or Living Page (`pagePath`) card to the turn's reply (`bot_message_cards`, capped at 6 per message) |
+| `GET /api/bots/mcp-app` (`?uri=` or `?card=`) | owner | serve the sandboxed HTML for an inline MCP App card (`ui://intelligence/review` from the built-in bundle, or a generic card's HTML under an opaque-origin CSP `sandbox allow-scripts allow-forms; img-src data:`) |
 | `POST /api/bot-turns/{id}/quiet` `{"summary"?}` | the turn's host | outcome `no_change`, nothing posted |
 | `POST /api/bot-turns/{id}/notify` `{"title", "body", "urgency"}` | the turn's host | a `bot_alert` `notification_events` row (conversation `bot-<id>`, link `/bots/<slug>`) and a Web Push, unless the notify policy or quiet hours hold it back (`{"notified": false, "reason"}`); at most 5 a turn (429) |
 | `GET /api/bot-turns/{id}/files` (`?path=`, `?q=`, `?prefix=`), `POST` `{"op": "list"\|"read"\|"search"\|"write"\|"delete", ...}` | the turn's host | its own bot's files |
@@ -5106,7 +5110,16 @@ the account's read-only role, writing only through the routes above:
   its tool steps (the newest named, the rest behind it); the posted reply takes its place. A
   message's attachments show where its references were: an image as a preview that opens the full
   image, any other file as its name, which downloads it; the page reads their bytes through
-  `/api/sql` (`attachments`), a file's only when it is downloaded. Its composer (⌘ Enter, the
+  `/api/sql` (`attachments`), a file's only when it is downloaded. Inline cards (`bot_message_cards`)
+  render below bot replies: `mcp_app` cards mount inside a native MCP Apps host (`ts/bots/mcp_host.ts`,
+  `io.modelcontextprotocol/ui`, protocol `2026-01-26`) serving `ui://intelligence/review` from
+  `GET /api/bots/mcp-app` with freshly minted presigned `embedURL`s on read (never stored in
+  Postgres), read-only `query` forwarding over `/api/sql` and `ui/message` thread replies for
+  first-party review cards only (generic cards run in an opaque-origin sandbox with no `tools/call`,
+  no `ui/message`, `img-src data:` only, and user confirmation before opening external links);
+  `page` cards render clickable Living Page previews (auto-attached when a turn writes `pages/*.md`
+  or `bot_workspace_collect` updates one) that open the formatted page in a slide-over Pages drawer
+  with a direct permalink to `/bots/{slug}/pages/{name}`. Its composer (⌘ Enter, the
   shared file and image picker: **＋ Attach**, drop or paste, with or without words, and dictation
   where it is set up) posts to `.../messages`; New thread starts
   a fresh conversation (the bot keeps its files, so its memory); a switcher moves between threads;
@@ -5131,7 +5144,9 @@ the account's read-only role, writing only through the routes above:
 - `GET /api/bots/{id}/stream` (`?thread=`, `?after_event_id=`): Server-Sent Events, as the run
   page's: `bot` (its state: `label`, queued turns, the active turn, its host, agent, agent status
   and transcript link), `turns` (the thread's newest 10), `message` (each message, oldest first,
-  with its rendered `html`; its id resumes the stream), `blocks` (the running turn's agent's
+  with its rendered `html` and hydrated `cards`; its id resumes the stream), `cards` (updated
+  inline cards for an already-streamed message, such as a Living Page card attached after workspace
+  collection), `blocks` (the running turn's agent's
   transcript from the turn's first entry, as the run page renders it), `activity` (the running
   turn's live reply: its agent's newest `assistant_message` since the turn began, `text` and
   rendered `html`, and its latest 4 tool calls, each a short `label` such as `Reading MEMORY.md`,
