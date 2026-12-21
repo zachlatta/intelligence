@@ -146,7 +146,7 @@ func TestV2ContainerStartRetrySucceedsOnSecondAttempt(t *testing.T) {
 	if retryCount != 1 {
 		t.Fatalf("start_retry event count = %d, want 1", retryCount)
 	}
-	wantRetryText := "Container start failed (git authentication failed); retrying once"
+	wantRetryText := "Retry 1 of 1 now, in a new container. The container start failed (git authentication failed)."
 	if retryText != wantRetryText {
 		t.Fatalf("retry event text = %q, want %q", retryText, wantRetryText)
 	}

@@ -441,10 +441,7 @@ func transientContainerStartFailure(c fleet.Command, repo string) (string, bool)
 		}
 	}
 	for _, s := range []string{
-		"context deadline exceeded",
 		"deadline exceeded",
-		"i/o timeout",
-		"client.timeout",
 		"timed out",
 		"timeout",
 		"was not ready within",
@@ -455,7 +452,6 @@ func transientContainerStartFailure(c fleet.Command, repo string) (string, bool)
 		}
 	}
 	for _, s := range []string{
-		"host disconnected",
 		"disconnected",
 		"stream closed",
 		"connection reset",
@@ -507,7 +503,7 @@ func (e *Engine) retryContainerCreate(ctx context.Context, tx pgx.Tx, r run, rea
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return err
 	}
-	if err := e.event(ctx, tx, r, "start_retry", nil, nil, fmt.Sprintf("Container start failed (%s); retrying once", reason)); err != nil {
+	if err := e.event(ctx, tx, r, "start_retry", nil, nil, fmt.Sprintf("Retry %d of %d now, in a new container. The container start failed (%s).", r.StartRetries+1, containerStartRetryLimit, reason)); err != nil {
 		return err
 	}
 	removeArgs, err := json.Marshal(hostclient.RunContainerRemoveArgs{RunID: r.ID, Collect: false})
