@@ -323,13 +323,15 @@ func parsePDWCallTool(command string) (string, bool) {
 //     "Command exited with code <n>.", a blank line and "Command output:";
 //   - Codex's: "Exit code: <n>", an optional "Wall time: …" line, then "Output:".
 //
-// Output with no such header is returned as it is. ok is false (fail closed) when the header
-// reports a non-zero or unreadable exit code, is malformed, or the output is Antigravity's
-// truncated preview (the middle of stdout cut out).
+// The "Shell cwd was reset to <dir>" line Claude Code's Bash tool appends after stdout when a
+// command changes directory is dropped too. Other output is returned as it is. ok is false
+// (fail closed) when the header reports a non-zero or unreadable exit code, is malformed, or the
+// output is Antigravity's truncated preview (the middle of stdout cut out).
 func shellStdout(s string) (stdout string, ok bool) {
 	if strings.HasPrefix(s, "The tool's output was truncated") {
 		return "", false
 	}
+	s = trimCwdResetTrailer(s)
 	line, rest := cutLine(s)
 	if strings.HasPrefix(line, "Created At: ") {
 		if line, rest = cutLine(rest); !strings.HasPrefix(line, "Completed At: ") {
@@ -366,6 +368,20 @@ func shellStdout(s string) (stdout string, ok bool) {
 		return rest, true
 	}
 	return s, true
+}
+
+// trimCwdResetTrailer drops a final "Shell cwd was reset to <dir>" line (and the whitespace
+// around it) from s. Anything after that line keeps it, so the output still fails to parse.
+func trimCwdResetTrailer(s string) string {
+	body := strings.TrimRight(s, " \t\r\n")
+	i := strings.LastIndexByte(body, '\n')
+	if !strings.HasPrefix(body[i+1:], "Shell cwd was reset to ") {
+		return s
+	}
+	if i < 0 {
+		return ""
+	}
+	return strings.TrimRight(body[:i], "\r")
 }
 
 // cutLine splits s after its first line, dropping the line's \n or \r\n.

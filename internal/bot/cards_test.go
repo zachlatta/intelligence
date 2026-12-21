@@ -483,3 +483,69 @@ func TestCaptureAntigravityRunCommandOnFinalize(t *testing.T) {
 		t.Fatalf("invocation kept the embedURL: %s", inv.ToolResult)
 	}
 }
+
+// claudeBashItem is a tool_call transcript item the way Paseo records Claude Code's Bash tool.
+func claudeBashItem(t *testing.T, command, output string) []byte {
+	t.Helper()
+	item, err := json.Marshal(map[string]any{
+		"type":   "tool_call",
+		"name":   "Bash",
+		"status": "completed",
+		"error":  nil,
+		"detail": map[string]any{"type": "shell", "command": command, "output": output},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return item
+}
+
+// Claude Code's Bash tool appends "Shell cwd was reset to <dir>" after stdout when a command
+// changes directory, so `cd ~; pdw call …` output ends in that line after the JSON.
+func TestExtractClaudeBashPDWCallWithCwdResetTrailer(t *testing.T) {
+	t.Parallel()
+	cmd := `cd ~; pdw call intelligence__show_agent_token --data '{"id":"` + exampleTokenID + `"}' 2>&1 | head -c 1500`
+	trailer := "Shell cwd was reset to /example/bots/00000000-0000-4000-8000-0000000000a1"
+	stdout := strings.TrimSuffix(agentTokenStdout(), "\n")
+	for name, out := range map[string]string{
+		"lf":               stdout + "\n" + trailer,
+		"lf, final lf":     stdout + "\n" + trailer + "\n",
+		"crlf":             crlf(stdout) + "\r\n" + trailer + "\r\n",
+		"no newline after": stdout + "\n\n" + trailer + "  ",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ext, ok := ExtractMCPAppFromToolCall(claudeBashItem(t, cmd, out))
+			if !ok {
+				t.Fatal("ExtractMCPAppFromToolCall(cd; pdw call … + cwd trailer) = false, want true")
+			}
+			if ext.Server != MCPServerIntelligence || ext.ResourceURI != MCPReviewAppURI || ext.ToolName != "intelligence__show_agent_token" {
+				t.Fatalf("extracted = %+v", ext)
+			}
+			if strings.Contains(strings.ToLower(string(ext.ToolResult)), "embedurl") {
+				t.Fatalf("tool result kept the embedURL: %s", ext.ToolResult)
+			}
+		})
+	}
+}
+
+func TestExtractShellOutputRejectsOtherTrailersAndFailedExitsWithCwdTrailer(t *testing.T) {
+	t.Parallel()
+	cmd := `cd ~; pdw call intelligence__show_agent_token --data '{"id":"` + exampleTokenID + `"}'`
+	trailer := "\nShell cwd was reset to /example/bots/00000000-0000-4000-8000-0000000000a1"
+	for name, out := range map[string]string{
+		"other trailing text":    agentTokenStdout() + "pdw call: upstream tool reported isError=true",
+		"text after the trailer": agentTokenStdout() + trailer + "\nmore output",
+		"trailer only":           strings.TrimPrefix(trailer, "\n"),
+		"antigravity exit 1":     "Command exited with code 1.\n\nCommand output:\n" + agentTokenStdout() + trailer,
+		"codex exit 2":           "Exit code: 2\nOutput:\n" + agentTokenStdout() + trailer,
+		"truncated preview":      "The tool's output was truncated due to being too long.\n\nCommand exited with code 0.\n\nCommand output:\n" + agentTokenStdout() + trailer,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			if ext, ok := ExtractMCPAppFromToolCall(claudeBashItem(t, cmd, out)); ok {
+				t.Fatalf("ExtractMCPAppFromToolCall = %+v, want rejected", ext)
+			}
+		})
+	}
+}
