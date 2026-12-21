@@ -99,13 +99,15 @@ func rateLimitedStream(kind string) bool {
 
 // replayBody reads the request body so it can be sent twice. replayable is false for a body over
 // maxReplayBody: body then gives the one stream, and there is no second try.
-func replayBody(r *http.Request) (body func() io.ReadCloser, replayable bool, err error) {
+// buf is the whole body when replayable (nil for none), for the gateway to read without a second
+// copy (classifyGeneration); it must not be changed.
+func replayBody(r *http.Request) (body func() io.ReadCloser, buf []byte, replayable bool, err error) {
 	if r.Body == nil || r.Body == http.NoBody {
-		return func() io.ReadCloser { return http.NoBody }, true, nil
+		return func() io.ReadCloser { return http.NoBody }, nil, true, nil
 	}
-	buf, err := io.ReadAll(io.LimitReader(r.Body, maxReplayBody+1))
+	buf, err = io.ReadAll(io.LimitReader(r.Body, maxReplayBody+1))
 	if err != nil {
-		return nil, false, err
+		return nil, nil, false, err
 	}
 	if len(buf) > maxReplayBody {
 		rest := r.Body
@@ -114,9 +116,9 @@ func replayBody(r *http.Request) (body func() io.ReadCloser, replayable bool, er
 				io.Reader
 				io.Closer
 			}{io.MultiReader(bytes.NewReader(buf), rest), rest}
-		}, false, nil
+		}, nil, false, nil
 	}
-	return func() io.ReadCloser { return io.NopCloser(bytes.NewReader(buf)) }, true, nil
+	return func() io.ReadCloser { return io.NopCloser(bytes.NewReader(buf)) }, buf, true, nil
 }
 
 // serveRouted serves a request on the login the Router picks (doc 04 §1.6):
@@ -141,11 +143,14 @@ func (p *Proxy) serveRouted(w http.ResponseWriter, r *http.Request, prov *Provid
 		return
 	}
 	defer release()
-	body, replayable, err := replayBody(r)
+	body, buf, replayable, err := replayBody(r)
 	if err != nil {
 		rec.ErrorType = "client_closed"
 		return
 	}
+	// A run's generation call keeps agy's own label of it, from the buffer just read, on every
+	// attempt (base below); it changes neither the request nor its routing (key is already set).
+	classifyGeneration(prov, r, rest, grant.RunID, buf, replayable, rec)
 
 	base := *rec
 	avoid := ""

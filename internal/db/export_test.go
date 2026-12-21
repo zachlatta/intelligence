@@ -6,4 +6,5 @@ var (
 	MigrationOrder     = migrationOrder
 	ShippedMigrations  = func() ([]string, error) { return migrationNames(migrationDir()) }
 	ScramSecretMatches = scramSecretMatches
+	MigrationDir       = migrationDir
 )

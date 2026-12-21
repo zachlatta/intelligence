@@ -1489,6 +1489,30 @@ each CLI behaves behind it.
   than one different value, in a repeated header or several session headers: none is chosen or
   kept) or `unrecorded` (a gateway that predates it, a spooled record of one, or a secret route).
   Routing is unchanged: affinity still keys on the first session header's value, as before.
+  Antigravity (agy) sends no session header. On a run's token, the gateway reads each
+  `streamGenerateContent` body's own label from the bounded replay buffer it already keeps (a body
+  past 32 MiB is not read), and keeps it in `generation_kind`:
+  - `agent`: an agent turn, in print mode or ACP. Its `requestType` is exactly `"agent"` and its
+    top-level `requestId` is exactly `agent/<native session UUID>/<milliseconds>/<request
+    UUID>/<index>`. Only the native session UUID is kept, in `client_session` (`uuid`).
+  - `checkpoint`: agy's own checkpoint call. Its `requestType` is exactly `"checkpoint"` and its
+    `requestId` is exactly `checkpoint/<request UUID>`. It names no session (`absent`), so it is
+    charged to the run and to no agent.
+  - `unclassified` (`malformed`): anything else. That covers an encoded body, a body that is not
+    valid UTF-8 and exactly one JSON object, and an escaped, repeated, overlong or excess top-level
+    key (over 64 keys, or a key over 64 bytes). It also covers a `requestId` or `requestType` key
+    in another case, an escaped or oversized value, any other shape, and an id and a type that
+    disagree.
+  - `unrecorded`: every other request, and every row from before the column.
+
+  The nested numeric `request.sessionId` is unrelated and never read. The body is scanned in place
+  (nothing in it is copied), and no request id, request UUID, prompt, body or error text is kept,
+  logged or spooled. The request is forwarded byte for byte, retried and metered as before. The
+  label never moves routing (the run keeps its one binding), never authenticates an agent and is
+  never trusted. A run-less token's calls (a client or host token) are not read at all. The
+  recorder and the database (`gateway_requests_generation_kind`) accept a kind other than
+  `unrecorded` only on a run's `antigravity` `/v1internal:streamGenerateContent` row, an `agent`
+  only with its UUID, and a `checkpoint` or `unclassified` only with no session.
   Every attempt of a
   request (a failover, a refreshed retry) and every WebSocket response keeps it. Every minute (the
   renewal loop's `Heartbeat`), at each checkpoint and before removal, the run's host reads the
@@ -1510,9 +1534,11 @@ each CLI behaves behind it.
     is `guest_reported` when exactly one agent of the same run and provider reported the request's
     session (`agent_id`, `agent_role`), `ambiguous` when more than one did (`candidate_agents`;
     a resumed session after a restart, or a daemon that reports one session for two agents), else
-    `unknown` with `unknown_reason`: `not_a_run`, `not_a_model_call`, `session_not_recorded`,
-    `no_session`, `malformed_session`, `conflicting_sessions` or `session_not_reported` (no agent
-    of this run reported it: a session of another run's agent never matches).
+    `unknown` with `unknown_reason`: `not_a_run`, `not_a_model_call`, `checkpoint` (an Antigravity
+    checkpoint: its charge stays the run's, with no agent), `unclassified_generation`,
+    `session_not_recorded`, `no_session`, `malformed_session`, `conflicting_sessions` or
+    `session_not_reported` (no agent of this run reported it: a session of another run's agent
+    never matches). `generation_kind` is the request's.
     `session_in_transcripts` says whether the
     run's copied transcripts (`run_agent_transcripts`, same run, account and provider) include that
     session, by their `client_session` (a Codex rollout name's UUID too, see Run containers, Agent
@@ -1527,7 +1553,8 @@ each CLI behaves behind it.
     and agent (or candidate set, or unknown reason); its rows add up to the run's whole use.
   - `gateway_attribution_totals`: requests and tokens by run, provider and login, split into
     guest-reported, ambiguous and unknown; the parts add up to the totals, which are
-    `gateway_requests`' own, by run or by login.
+    `gateway_requests`' own, by run or by login. `requests_checkpoint` and `tokens_checkpoint` are
+    the Antigravity checkpoints among the unknown.
 
   Not covered: an agent that started and ended between two reads and was not kept archived by the
   daemon, an agent the daemon's listing leaves out even with archived ones included (an internal
@@ -1535,7 +1562,9 @@ each CLI behaves behind it.
   cannot load), agents past the report's 500, a report that failed (each is best-effort: the
   next read sends it again while the container lasts, none after its removal), requests a CLI
   sends without a session id,
-  Antigravity (it sends no session id), V1 hosts' agents (no run agents are reported) and requests
+  Antigravity calls a gateway predating `generation_kind` served, Antigravity agents whose host
+  reports Paseo's plugin handle rather than its native UUID (the server keeps only a UUID, and
+  never decodes a handle: the runner reports the native UUID once it reads the handle), V1 hosts' agents (no run agents are reported) and requests
   made before this change. A host that predates `filter.includeArchived` on every page reported
   no archived agent, so its runs' short-lived workers' calls stay `unknown`
   (`session_not_reported`); nothing backfills them. They are all `unknown`, never guessed.
@@ -1549,6 +1578,29 @@ each CLI behaves behind it.
   fields. A host that predates the route sends no reports, and its runs' calls stay `unknown`
   (`session_not_reported`); an older server answers a newer host's report with 404, which the host
   logs and tries again next minute.
+
+  **Generation kinds: the separate gateway rollout.** The server's migration
+  (`20261221T1548_gateway_request_generation_kind`) adds `generation_kind` with default
+  `unrecorded` and backfills nothing. Ship it as follows:
+  1. Deploy the server. Then check `SELECT generation_kind, count(*) FROM gateway_requests GROUP BY 1`:
+     every row is `unrecorded`, and run totals in `gateway_attribution_totals` are unchanged.
+  2. Roll out the gateway as its own Coolify resource, from the same image. This is a separate,
+     approved step, never part of the server deploy. The still-deployed gateway keeps writing
+     meanwhile, with sessions and without kinds, and its rows read `unrecorded`.
+  3. After the rollout, a run's agy calls read `agent`, `checkpoint` or `unclassified`, and the
+     gateway's heartbeat (`gateway_heartbeats.version`) shows the new version.
+
+  Any order keeps every charge:
+  - This gateway against the previous schema (no `generation_kind`) writes sessions without kinds,
+    logged once.
+  - Against a schema predating sessions, it writes the accounting alone, logged once.
+  - Both retry the full columns with every batch.
+  - Failovers stay linked, and checkpoints keep their own rows.
+  - Its spool lines replay in the deployed gateway, which ignores `generation_kind`, and the
+    deployed gateway's spool replays here as `unrecorded`.
+
+  To roll back, redeploy the previous gateway: its rows read `unrecorded` again, and nothing else
+  changes.
 - **Secret-injection routes.** The same pipeline serves non-LLM secrets, so their values never
   reach a host or a container: they come from the secret broker over its Unix socket
   (`-broker-socket`, `INTELLIGENCE_GATEWAY_BROKER_SOCKET`, by default the broker's own path) and

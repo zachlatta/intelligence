@@ -192,7 +192,7 @@ func TestConflictingSessionsAreServedAndRecordedWithoutASession(t *testing.T) {
 func TestRequestArgCountsMatchRequestArgs(t *testing.T) {
 	t.Parallel()
 	if n := len(requestArgs(Record{})); n != requestArgCount || strings.Count(currentInserts.request, "$") != n ||
-		strings.Count(legacyInserts.request, "$") != legacyArgCount {
+		strings.Count(sessionInserts.request, "$") != sessionArgCount || strings.Count(legacyInserts.request, "$") != legacyArgCount {
 		t.Fatalf("requestArgs gives %d values, requestArgCount is %d", n, requestArgCount)
 	}
 }

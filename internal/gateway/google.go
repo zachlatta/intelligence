@@ -34,7 +34,9 @@ func Google(upstream *url.URL) *Provider {
 		"listExperiments", "retrieveUserQuotaSummary", "writeTrajectoryAcls", "streamGenerateContent"} {
 		allow["POST /v1internal:"+rpc] = true
 	}
-	return googleProvider(upstream, "google", allow)
+	p := googleProvider(upstream, "google", allow)
+	p.generation = true
+	return p
 }
 
 // googleProvider is a Google host served with the login's bearer: Cloud Code under its prefix,

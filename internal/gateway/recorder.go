@@ -33,8 +33,12 @@ type Record struct {
 	// whether it sent one (Provider.clientSession). "" state: not read (stored as unrecorded).
 	ClientSession      string `json:"client_session,omitempty"`
 	ClientSessionState string `json:"client_session_state,omitempty"`
-	Status             int    `json:"status"` // 0: no response
-	ErrorType          string `json:"error_type,omitempty"`
+	// Generation is how a run's Cloud Code generation call labels itself (GenerationAgent,
+	// GenerationCheckpoint or GenerationUnclassified; classifyGeneration). "": not classified
+	// (stored as unrecorded).
+	Generation string `json:"generation_kind,omitempty"`
+	Status     int    `json:"status"` // 0: no response
+	ErrorType  string `json:"error_type,omitempty"`
 	Usage
 	BytesUp   int64     `json:"bytes_up"`
 	BytesDown int64     `json:"bytes_down"`
@@ -295,7 +299,8 @@ type DBStore struct {
 	DB   *pgxpool.Pool
 	Logf func(format string, args ...any)
 
-	legacyLogged atomic.Bool
+	legacyLogged  atomic.Bool
+	sessionLogged atomic.Bool
 }
 
 // legacyRequestColumns are gateway_requests' columns before client sessions were kept: what a
@@ -305,13 +310,19 @@ const legacyRequestColumns = `account_id, run_id, credential_id, host, provider,
 	status, error_type, input_tokens, cache_write_tokens, cache_read_tokens, output_tokens, reasoning_tokens, bytes_up, bytes_down,
 	started_at, ttfb_ms, duration_ms`
 
-const requestColumns = legacyRequestColumns + `, client_session, client_session_state`
+// sessionRequestColumns are gateway_requests' columns with client sessions and before generation
+// kinds: what the gateway released with sessions writes, and what this one falls back to against
+// that schema.
+const sessionRequestColumns = legacyRequestColumns + `, client_session, client_session_state`
 
-// legacyArgCount and requestArgCount are how many of requestArgs' values each column list takes;
-// insertFailover numbers the second row's placeholders after them.
+const requestColumns = sessionRequestColumns + `, generation_kind`
+
+// legacyArgCount, sessionArgCount and requestArgCount are how many of requestArgs' values each
+// column list takes; insertFailover numbers the second row's placeholders after them.
 const (
 	legacyArgCount  = 20
-	requestArgCount = 22
+	sessionArgCount = 22
+	requestArgCount = 23
 )
 
 // requestValues lists placeholders for the first n of requestArgs' values, numbered from from+1,
@@ -347,6 +358,7 @@ func newInserts(cols string, n int) inserts {
 
 var (
 	currentInserts = newInserts(requestColumns, requestArgCount)
+	sessionInserts = newInserts(sessionRequestColumns, sessionArgCount)
 	legacyInserts  = newInserts(legacyRequestColumns, legacyArgCount)
 )
 
@@ -430,10 +442,44 @@ func loginStatements(rec Record) []statement {
 
 func requestArgs(rec Record) []any {
 	nonNeg := func(n int64) int64 { return max(n, 0) }
-	return []any{rec.AccountID, rec.RunID, rec.CredentialID, rec.Host, rec.Provider, rec.LoginID, rec.Model, rec.Path,
+	args := []any{rec.AccountID, rec.RunID, rec.CredentialID, rec.Host, rec.Provider, rec.LoginID, rec.Model, rec.Path,
 		rec.Status, rec.ErrorType, nonNeg(rec.InputTokens), nonNeg(rec.CacheWriteTokens), nonNeg(rec.CacheReadTokens),
 		nonNeg(rec.OutputTokens), nonNeg(rec.ReasoningTokens), nonNeg(rec.BytesUp), nonNeg(rec.BytesDown), rec.StartedAt,
-		rec.TTFB, rec.Duration, sessionID(rec), sessionState(rec)}
+		rec.TTFB, rec.Duration}
+	session, state, kind := evidence(rec)
+	return append(args, session, state, kind)
+}
+
+// evidence is rec's client_session, client_session_state and generation_kind, consistent with
+// one another as gateway_requests' constraint wants: an agent kind only with its native session, a
+// checkpoint only with none, and anything else a record carries as a kind (one built by hand, or a
+// spool line someone edited) unclassified, with no session kept.
+//
+// Only a run's Cloud Code generation call (classifyGeneration's scope) can carry a kind: on any
+// other record (a run-less token's, another provider's, another path's) a kind is ignored and
+// stored as unrecorded, so nothing can label it an agent call or a checkpoint.
+func evidence(rec Record) (session, state, kind string) {
+	session, state = sessionID(rec), sessionState(rec)
+	if rec.Generation == "" || !generationScope(rec) {
+		return session, state, "unrecorded"
+	}
+	switch rec.Generation {
+	case GenerationAgent:
+		if state == SessionUUID {
+			return session, state, GenerationAgent
+		}
+	case GenerationCheckpoint:
+		if state == SessionAbsent {
+			return "", state, GenerationCheckpoint
+		}
+	}
+	return "", SessionMalformed, GenerationUnclassified
+}
+
+// generationScope says whether rec is a run's Cloud Code generation call, the only record a
+// generation kind may be stored on (gateway_requests_generation_kind checks the same).
+func generationScope(rec Record) bool {
+	return rec.RunID != "" && rec.Provider == antigravity && rec.Path == googleGenerationPath
 }
 
 // sessionState is rec's client_session_state: unrecorded when it has none (a record no session was
@@ -501,23 +547,35 @@ func refused(err error) bool {
 	return errors.As(err, &pg) && strings.HasPrefix(pg.Code, "23")
 }
 
+// Write writes recs with every column the schema has. The server and the gateway deploy
+// separately, so against a schema without generation_kind (the previous one) it writes the
+// sessions without the kinds, and against one without the session columns too it writes the
+// accounting alone, each logged once, rather than holding every record back. It tries the full
+// columns again with every batch, so it uses them as soon as the server adds them.
 func (s *DBStore) Write(ctx context.Context, recs []Record) (int, error) {
 	dropped, err := s.write(ctx, recs, currentInserts)
-	if !missingSessionColumns(err) {
+	if !missingColumn(err, "generation_kind") && !missingColumn(err, "client_session") {
 		return dropped, err
 	}
-	// The server has not added the session columns yet (the gateway deployed first): keep the
-	// accounting, without the session evidence, rather than holding every record back.
+	if missingColumn(err, "generation_kind") {
+		if s.sessionLogged.CompareAndSwap(false, true) {
+			s.logf("gateway: gateway_requests has no generation_kind column yet; writing requests without it until it does")
+		}
+		dropped, err = s.write(ctx, recs, sessionInserts)
+		if !missingColumn(err, "client_session") {
+			return dropped, err
+		}
+	}
 	if s.legacyLogged.CompareAndSwap(false, true) {
 		s.logf("gateway: gateway_requests has no client session columns yet; writing requests without them until it does")
 	}
 	return s.write(ctx, recs, legacyInserts)
 }
 
-// missingSessionColumns says whether err is the database not knowing the client session columns.
-func missingSessionColumns(err error) bool {
+// missingColumn says whether err is the database not knowing a column whose name starts with col.
+func missingColumn(err error, col string) bool {
 	var pg *pgconn.PgError
-	return errors.As(err, &pg) && pg.Code == "42703" && strings.Contains(pg.Message, "client_session")
+	return errors.As(err, &pg) && pg.Code == "42703" && strings.Contains(pg.Message, `"`+col)
 }
 
 func (s *DBStore) logf(format string, args ...any) {

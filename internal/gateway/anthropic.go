@@ -34,6 +34,9 @@ type Provider struct {
 	sessionHeaders []string
 	// errorBody is a gateway-made error in the provider's own JSON shape, so the CLI shows it.
 	errorBody func(typ, msg string) []byte
+	// generation: a run's streamGenerateContent through this provider is classified as agy labels
+	// it (classifyGoogleGeneration). Only the Cloud Code route sets it.
+	generation bool
 }
 
 func (p *Provider) allows(method, path string) bool { return p.allow[method+" "+path] }
