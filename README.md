@@ -1589,8 +1589,15 @@ each CLI behaves behind it.
   2. Roll out the gateway as its own Coolify resource, from the same image. This is a separate,
      approved step, never part of the server deploy. The still-deployed gateway keeps writing
      meanwhile, with sessions and without kinds, and its rows read `unrecorded`.
-  3. After the rollout, a run's agy calls read `agent`, `checkpoint` or `unclassified`, and the
-     gateway's heartbeat (`gateway_heartbeats.version`) shows the new version.
+  3. Verify the rollout in three checks:
+     - A fresh heartbeat in `gateway_heartbeats` is necessary, but it does not prove the upgrade on
+       its own. Its `version` is whatever the build stamped, and that can be a symbolic ref such as
+       `HEAD` rather than a commit SHA.
+     - Independently resolve the approved tag to its commit, and check that commit against what
+       the deployed, healthy gateway instance runs.
+     - Confirm that new requests from a V2 run's agy calls read `agent`, `checkpoint` or
+       `unclassified`, and that earlier rows still read `unrecorded` with their run and login
+       totals unchanged.
 
   Any order keeps every charge:
   - This gateway against the previous schema (no `generation_kind`) writes sessions without kinds,
