@@ -3,7 +3,7 @@
 // New tab shows their count (and says it in its accessible name) and, on other pages, a note under
 // the top bar names the newest. Seeing them is a write: POST /api/whats-new/seen with their ids,
 // sent when the What's New page shows them (it marks each with data-unseen) or when the note is
-// dismissed.
+// dismissed. A page whose body has data-quiet-whatsnew (the Bots chat app) shows no note.
 
 import { markWhatsNewSeen, querySQLRowsOrNull } from "./api/client";
 
@@ -84,7 +84,8 @@ async function run(): Promise<void> {
   }
   const left = (await unseen()).filter((e) => !shown.includes(e.id));
   setCount(left.length);
-  if (left.length && location.pathname !== "/whats-new") note(left);
+  // a quiet page (the Bots chat app, data-quiet-whatsnew) keeps only the switcher's dot
+  if (left.length && location.pathname !== "/whats-new" && !document.body?.hasAttribute("data-quiet-whatsnew")) note(left);
 }
 
 if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", run);

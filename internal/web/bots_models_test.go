@@ -78,8 +78,7 @@ func TestBotOnAModelGroup(t *testing.T) {
 	}
 
 	// The pages name the group and offer it.
-	if page := get(t, h, "/bots", nil).Body.String(); !strings.Contains(page, ">Frontier Models</span>") ||
-		!strings.Contains(page, `<option value="`+g.ID+`" selected>Frontier Models</option>`) {
+	if page := get(t, h, "/bots", nil).Body.String(); !strings.Contains(page, `<option value="`+g.ID+`" selected>Frontier Models</option>`) {
 		t.Fatalf("roster lacks the group: %s", page)
 	}
 	page := get(t, h, "/bots/chief", nil).Body.String()

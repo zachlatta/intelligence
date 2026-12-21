@@ -5,16 +5,33 @@
 import { fetchJSON } from "../api/client";
 import type { Bot, BotSpec } from "../api/types.gen";
 import { botFormValues } from "./inspector";
-import { botSpec, matchesRosterFilter, slugify } from "./logic";
+import { botSpec, inboxTime, matchesRosterFilter, slugify } from "./logic";
 
 type Say = (text: string, warn?: boolean) => void;
 
-/** mountRosterSearch wires the sidebar's live bot search input on both /bots and /bots/{slug}. */
+/** localizeInboxTimes says each roster time again in the reader's own days ("Yesterday", "Saturday"). */
+export function localizeInboxTimes(root: ParentNode, now: Date = new Date()): void {
+  for (const el of root.querySelectorAll<HTMLTimeElement>("time[data-inbox-time]")) {
+    const at = new Date(el.dateTime || el.getAttribute("datetime") || "");
+    if (!isNaN(at)) el.textContent = inboxTime(at, now);
+  }
+}
+
+/**
+ * mountRosterSearch wires the sidebar's live bot search input on both /bots and /bots/{slug}. While
+ * a search is typed, the primary bot's hero steps aside (root gets data-searching) so its row can
+ * match like any other.
+ */
 export function mountRosterSearch(root: HTMLElement): void {
+  localizeInboxTimes(root);
   const input = root.querySelector<HTMLInputElement>("[data-roster-search]");
   if (!input) return;
+  const hero = root.querySelector<HTMLElement>("[data-bot-hero]");
   const filter = (): void => {
     const q = input.value;
+    const searching = q.trim() !== "";
+    root.toggleAttribute("data-searching", searching);
+    if (hero) hero.hidden = searching;
     for (const row of root.querySelectorAll<HTMLElement>(".bot-row[data-bot-search]")) {
       row.hidden = !matchesRosterFilter(row.dataset.botSearch ?? "", q);
     }

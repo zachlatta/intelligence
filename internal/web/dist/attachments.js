@@ -64,16 +64,25 @@
   }
 
   // internal/web/ts/attachments.ts
+  var LIMITS = "up to 8 files, 4 MiB each, 8 MiB total";
+  var PLUS_ICON = '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>';
   function imageAttachments(text, zone = text.closest("form") || text.parentElement, options = {}) {
     const imageTypes = ["image/png", "image/jpeg", "image/gif", "image/webp"];
     const panel = options.panel || document.createElement("div");
     panel.className = "attachments";
     const pick = document.createElement("button");
     pick.type = "button";
-    pick.className = "btn";
-    pick.textContent = "＋ Attach";
-    pick.title = "Attach images or files. Up to 8 files, 4 MiB each, 8 MiB total.";
-    pick.setAttribute("aria-label", "Attach images or files");
+    if (options.compact) {
+      pick.className = "attach-btn";
+      pick.innerHTML = PLUS_ICON;
+      pick.title = "Attach images or files: " + LIMITS + ". Or drop or paste them into the box.";
+      pick.setAttribute("aria-label", "Attach images or files (" + LIMITS + ")");
+    } else {
+      pick.className = "btn";
+      pick.textContent = "＋ Attach";
+      pick.title = "Attach images or files. Up to 8 files, 4 MiB each, 8 MiB total.";
+      pick.setAttribute("aria-label", "Attach images or files");
+    }
     const input = document.createElement("input");
     input.type = "file";
     input.multiple = true;
@@ -92,7 +101,9 @@
     error.setAttribute("role", "alert");
     const actions = document.createElement("span");
     actions.className = "attachment-actions";
-    actions.append(pick, input, hint);
+    actions.append(pick, input);
+    if (!options.compact)
+      actions.append(hint);
     panel.append(previews, error);
     if (options.action)
       options.action.append(actions);

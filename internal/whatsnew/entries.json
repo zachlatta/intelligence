@@ -1,5 +1,13 @@
 [
   {
+    "id": "bots-calm-messaging",
+    "released": "2026-12-21",
+    "title": "Bots: a calm messaging app, with a slim chat header and one pill composer",
+    "summary": "Bots (/bots) now reads like a messaging inbox: your primary bot sits on top with a gold star, and each bot shows just its avatar, name, when it last wrote, its newest line and an unread count, newest first. A chat has one slim header: the bot's name opens its threads, New chat and living pages, beside New chat, Workspace and Settings icons. Replies read as prose in a centered column, with tool steps folded into one line and MCP Apps inline. The composer is one rounded pill: + to attach, the box, the microphone and a round Send that becomes Stop while a turn runs.",
+    "media": "bots-calm-messaging.png",
+    "mediaAlt": "A bot's chat on a local instance with throwaway data, in the light theme at desktop size. On the left, the roster: Chief first with a gold star and Working… under its name, then Ops Watch with 2 unread, Travel, Research Desk and Finance, each with a coloured avatar, a short time and one line of its newest message. On the right, Chief's chat under a one-row header (Chief ▾, Working…, and three icons): a Factory Task proposal app inline, your message in a tinted bubble, a folded line Searching PDW · 3 steps above the reply being written, and a rounded composer with +, Message Chief… and a round Stop button."
+  },
+  {
     "id": "bot-proposals-and-agent-tokens",
     "released": "2026-12-21",
     "title": "Bots: full lifecycle through proposals and agent approval tokens",

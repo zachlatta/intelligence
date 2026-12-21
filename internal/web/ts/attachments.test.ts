@@ -11,6 +11,30 @@ function fakeFile(name = "Screenshot with a very long filename.png", size = 10, 
 }
 
 describe("attachments.ts", () => {
+  test("compact: one round + button that names the limits, and no File limits toggle", async () => {
+    const dom = installDom({
+      html: `<body><form id="zone"><div id="panel"></div><span id="slot"></span><textarea id="text"></textarea></form></body>`,
+    });
+    try {
+      loadTSModule("attachments.ts");
+      const text = dom.document.getElementById("text") as unknown as HTMLTextAreaElement;
+      const zone = dom.document.getElementById("zone") as unknown as HTMLElement;
+      const panel = dom.document.getElementById("panel") as unknown as HTMLElement;
+      const slot = dom.document.getElementById("slot") as unknown as HTMLElement;
+      globalThis.imageAttachments!(text, zone, { panel, action: slot, compact: true });
+      const pick = slot.querySelector("button") as unknown as HTMLButtonElement;
+      expect(pick.className).toBe("attach-btn");
+      expect(pick.getAttribute("aria-label")).toBe("Attach images or files (up to 8 files, 4 MiB each, 8 MiB total)");
+      expect(pick.title).toContain("4 MiB each");
+      expect(pick.querySelector("svg")).not.toBeNull();
+      expect(dom.document.querySelector(".attachment-help")).toBeNull();
+      expect(dom.document.body.textContent).not.toContain("File limits");
+      expect(dom.document.body.textContent).not.toContain("Attach");
+    } finally {
+      await dom.cleanup();
+    }
+  });
+
   test("manages previews, limits, paste/drop, locking, and upload retries", async () => {
     const dom = installDom({
       html: `<body>

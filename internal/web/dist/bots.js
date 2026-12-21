@@ -303,6 +303,42 @@ When to use this skill, and how.
       return s.queuedTurns > 1 ? `Queued (${s.queuedTurns})` : "Queued";
     return s.label;
   }
+  function headerStatus(s) {
+    if (s.label === "Idle")
+      return "";
+    if (s.label === "Running")
+      return "Working…";
+    return stateText(s);
+  }
+  var WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+  var MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  function inboxTime(then, now = new Date) {
+    const ms = now.getTime() - then.getTime();
+    if (ms < 60000)
+      return "Just now";
+    if (ms < 3600000)
+      return `${Math.floor(ms / 60000)}m`;
+    const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const daysAgo = (n) => new Date(today.getFullYear(), today.getMonth(), today.getDate() - n);
+    if (then >= today)
+      return `${Math.floor(ms / 3600000)}h`;
+    if (then >= daysAgo(1))
+      return "Yesterday";
+    if (then >= daysAgo(6))
+      return WEEKDAYS[then.getDay()] ?? "";
+    const date = `${MONTHS[then.getMonth()] ?? ""} ${then.getDate()}`;
+    return then.getFullYear() === now.getFullYear() ? date : `${date}, ${then.getFullYear()}`;
+  }
+  function toolSummary(tools) {
+    const last = tools[tools.length - 1];
+    if (!last)
+      return "";
+    if (tools.length === 1)
+      return last.label;
+    if (last.status === "running" || last.status === "")
+      return `${last.label} · ${tools.length} steps`;
+    return `Ran ${tools.length} steps · ${last.label}`;
+  }
 
   class MessageLog {
     seen = new Set;
@@ -660,70 +696,115 @@ ${url}`);
         return "agent";
       if (m.originClass === "bot")
         return "Chief of Staff";
-      return "You";
+      return "";
     }
     if (m.role === "bot")
-      return m.originClass === "routine" ? "Bot · routine" : "Bot";
-    return "System";
+      return m.originClass === "routine" ? "Routine" : "";
+    return "";
   }
   function messageElement(m) {
     const el = document.createElement("article");
     el.className = `msg ${m.role}${m.originClass === "routine" ? " routine" : ""}`;
     el.dataset.messageId = String(m.id);
-    const head = document.createElement("header");
-    const who = document.createElement("span");
-    who.textContent = author(m);
+    if (m.turnId)
+      el.dataset.turnId = m.turnId;
+    const body = document.createElement("div");
+    body.className = "md";
+    body.innerHTML = m.html;
+    const meta = document.createElement("footer");
+    meta.className = "msg-meta";
+    const who = author(m);
+    if (who) {
+      const w = document.createElement("span");
+      w.className = "msg-who";
+      w.textContent = who;
+      meta.append(w);
+    }
     const time = document.createElement("time");
     time.dateTime = m.createdAt;
     time.dataset.format = "short";
     time.title = m.createdAt;
     time.textContent = m.createdAt;
-    head.append(who, time);
-    const body = document.createElement("div");
-    body.className = "md";
-    body.innerHTML = m.html;
-    el.append(head, body);
+    meta.append(time);
+    el.append(body, meta);
+    globalThis.localTime?.scan(el);
     return el;
   }
+  var TOOL_ICON = '<svg class="tool-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18l3 3 6.3-6.3a4 4 0 0 0 5.4-5.4l-2.6 2.6-2.4-.6-.6-2.4z"/></svg>';
+  var CHEVRON = '<svg class="chev" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>';
   function activityElement(a, el) {
     if (!el) {
       el = document.createElement("article");
       el.className = "msg bot streaming";
-      const head = document.createElement("header");
-      const who = document.createElement("span");
-      who.textContent = "Bot · writing…";
-      head.append(who);
       const body = document.createElement("div");
       body.className = "md";
-      el.append(head, body);
+      el.append(body);
     }
     el.dataset.liveTurn = a.turnId;
     const body = el.querySelector(".md");
     if (body) {
+      body.classList.toggle("thinking", !a.html);
       if (a.html)
         body.innerHTML = a.html;
       else
         body.textContent = "Thinking…";
     }
-    el.querySelector(".bot-tools")?.remove();
-    const last = a.tools[a.tools.length - 1];
-    if (last) {
+    const old = el.querySelector(".bot-tools");
+    const wasOpen = old?.open ?? false;
+    old?.remove();
+    const summaryText = toolSummary(a.tools);
+    if (summaryText) {
       const box = document.createElement("details");
       box.className = "bot-tools";
+      box.open = wasOpen;
+      const last = a.tools[a.tools.length - 1];
+      if (last?.status === "running" || last?.status === "")
+        box.classList.add("running");
       const summary = document.createElement("summary");
-      summary.textContent = a.tools.length > 1 ? `${last.label} · ${a.tools.length} steps` : last.label;
+      summary.innerHTML = TOOL_ICON;
+      const text = document.createElement("span");
+      text.className = "tool-sum";
+      text.textContent = summaryText;
+      summary.append(text);
+      summary.insertAdjacentHTML("beforeend", CHEVRON);
       const list = document.createElement("ul");
       for (const t of a.tools) {
         const li = document.createElement("li");
-        li.className = `tool-pill ${t.status || "running"}`;
+        li.className = `tool-step ${t.status || "running"}`;
         li.title = t.tool;
         li.textContent = t.label;
         list.append(li);
       }
       box.append(summary, list);
-      el.append(box);
+      el.prepend(box);
     }
     return el;
+  }
+  function addCopyButtons(root) {
+    for (const pre of root.querySelectorAll(".md pre")) {
+      if (pre.querySelector(".code-copy"))
+        continue;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "code-copy";
+      btn.textContent = "Copy";
+      btn.setAttribute("aria-label", "Copy code");
+      btn.addEventListener("click", async () => {
+        const code = pre.querySelector("code")?.textContent ?? [...pre.childNodes].filter((n) => n !== btn).map((n) => n.textContent).join("");
+        try {
+          await navigator.clipboard.writeText(code);
+          btn.textContent = "Copied";
+          btn.classList.add("done");
+        } catch {
+          btn.textContent = "Copy failed";
+        }
+        setTimeout(() => {
+          btn.textContent = "Copy";
+          btn.classList.remove("done");
+        }, 1500);
+      });
+      pre.append(btn);
+    }
   }
   async function readAttachments(ids) {
     const out = new Map;
@@ -815,7 +896,6 @@ ${url}`);
     const liveBlocks = live?.querySelector("[data-live-blocks]") ?? null;
     const liveLink = live?.querySelector("[data-live-link]") ?? null;
     const liveLabel = live?.querySelector("[data-live-label]") ?? null;
-    const labels = root.querySelectorAll("[data-bot-label]");
     const seen = new MessageLog([...root.querySelectorAll("#bot-chat [data-message-id]")].map((el) => Number(el.dataset.messageId)));
     let state = null;
     let turns = [];
@@ -824,11 +904,31 @@ ${url}`);
     let bubbleText = "";
     let posted = { turn: "", text: "" };
     const mountedApps = new Map;
+    const follow = () => {
+      if (log)
+        log.scrollTop = log.scrollHeight;
+    };
+    let pinned = true;
+    log?.addEventListener("scroll", () => {
+      pinned = log.scrollHeight - log.scrollTop - log.clientHeight < 96;
+    });
+    const grew = typeof ResizeObserver === "function" ? new ResizeObserver(() => {
+      if (pinned)
+        follow();
+    }) : null;
     const drawer = document.getElementById("bot-page-drawer");
     const drawerTitle = drawer?.querySelector("[data-drawer-title]") ?? null;
     const drawerPath = drawer?.querySelector("[data-drawer-path]") ?? null;
     const drawerLink = drawer?.querySelector("[data-drawer-link]") ?? null;
     const drawerBody = drawer?.querySelector("[data-drawer-body]") ?? null;
+    const drawerEdit = drawer?.querySelector("[data-drawer-edit]") ?? null;
+    drawerEdit?.addEventListener("click", () => {
+      if (drawer)
+        drawer.hidden = true;
+      const workspace = document.getElementById("bot-workspace-drawer");
+      if (workspace?.hidden)
+        root.querySelector("[data-workspace-toggle]")?.click();
+    });
     const closeDrawer = () => {
       if (drawer)
         drawer.hidden = true;
@@ -857,11 +957,16 @@ ${url}`);
         drawerLink.href = page.url || "#";
         drawerLink.hidden = !page.url;
       }
+      if (drawerEdit) {
+        drawerEdit.hidden = !page.pagePath;
+        if (page.pagePath)
+          drawerEdit.dataset.filePath = page.pagePath;
+      }
       drawer.hidden = false;
       const existing = page.pageName ? root.querySelector(`.living-page[data-page-name="${CSS.escape(page.pageName)}"]`) : null;
       if (existing) {
         const clone = existing.cloneNode(true);
-        clone.querySelector("p.meta:last-child")?.remove();
+        clone.querySelector(".page-acts")?.remove();
         drawerBody.innerHTML = clone.innerHTML;
         return;
       }
@@ -912,6 +1017,7 @@ ${url}`);
         msgEl.append(container);
       }
       container.replaceChildren();
+      grew?.observe(container);
       const sendCardMessage = async (text) => {
         await fetchJSON("POST", `/api/bots/${encodeURIComponent(opts.botId)}/messages`, { text, threadId: opts.threadId }, { redirectOnUnauthorized: true });
       };
@@ -965,31 +1071,29 @@ ${url}`);
     document.addEventListener("visibilitychange", seenAgain);
     window.addEventListener("focus", seenAgain);
     markRead();
-    const follow = () => {
-      if (log)
-        log.scrollTop = log.scrollHeight;
-    };
     follow();
-    if (log)
+    if (log) {
       showAttachments(log, say);
+      addCopyButtons(log);
+    }
+    const composer = root.querySelector("#bot-composer");
     const showState = () => {
       if (!state)
         return;
       if (stateEl)
-        stateEl.textContent = stateText(state);
-      labels.forEach((el) => {
-        el.textContent = state?.label ?? "";
-        el.className = "badge" + (state?.label === "Running" ? " green" : state?.label === "Queued" ? " orange" : "");
-      });
+        stateEl.textContent = headerStatus(state);
+      root.dataset.turn = state.label === "Running" ? "running" : state.label === "Queued" ? "queued" : "";
+      const cancellable = cancelTarget(state, turns) !== "";
       if (cancel)
-        cancel.hidden = cancelTarget(state, turns) === "";
+        cancel.hidden = !cancellable;
+      composer?.toggleAttribute("data-busy", cancellable);
       const running = state.label === "Running" && state.agentId !== "";
       if (live)
         live.hidden = !running;
       if (liveLink && state.agentUrl)
         liveLink.href = state.agentUrl;
       if (liveLabel)
-        liveLabel.textContent = state.agentStatus === "running" ? "Working · thinking…" : "Working";
+        liveLabel.textContent = state.agentStatus === "running" ? "Thinking" : "Working";
       if (!running && liveBlocks) {
         liveBlocks.replaceChildren();
         liveAgent = "";
@@ -1009,6 +1113,7 @@ ${url}`);
       bubbleText = a.text;
       log?.querySelector("[data-empty-chat]")?.remove();
       bubble = activityElement(a, bubble ?? undefined);
+      grew?.observe(bubble);
       if (bubble.parentElement !== log || log?.lastElementChild !== bubble)
         log?.append(bubble);
       follow();
@@ -1028,11 +1133,30 @@ ${url}`);
         log?.append(el);
       if (m.cards?.length)
         mountCards(el, m.cards);
+      linkTranscripts();
+      addCopyButtons(el);
       follow();
       showAttachments(el, say);
       if (m.role === "bot") {
         unread = true;
         markRead();
+      }
+    };
+    const linkTranscripts = () => {
+      for (const t of turns) {
+        if (!t.agentUrl)
+          continue;
+        for (const meta of log?.querySelectorAll(`[data-turn-id="${CSS.escape(t.id)}"] .msg-meta`) ?? []) {
+          if (meta.querySelector("a[data-transcript]"))
+            continue;
+          const a = document.createElement("a");
+          a.href = t.agentUrl;
+          a.dataset.transcript = "";
+          a.target = "_blank";
+          a.rel = "noopener";
+          a.textContent = "Transcript";
+          meta.append(a);
+        }
       }
     };
     const updateCards = (ev) => {
@@ -1075,6 +1199,7 @@ ${url}`);
         turns: (t) => {
           turns = t.turns;
           showState();
+          linkTranscripts();
         },
         message: addMessage,
         cards: updateCards,
@@ -1082,22 +1207,42 @@ ${url}`);
         activity: showActivity
       }
     });
-    const composer = root.querySelector("#bot-composer");
     const composerBox = composer?.querySelector("textarea[name=text]") ?? null;
     const isTouchOnly = () => {
       if (typeof window === "undefined" || typeof window.matchMedia !== "function")
         return false;
       return window.matchMedia("(pointer: coarse)").matches && !window.matchMedia("(pointer: fine)").matches && !window.matchMedia("(any-pointer: fine)").matches;
     };
+    let hasFiles = () => false;
+    const markEmpty = () => {
+      composer?.toggleAttribute("data-empty", (composerBox?.value.trim() ?? "") === "" && !hasFiles());
+    };
     const autoGrow = () => {
       if (!composerBox)
         return;
+      markEmpty();
       composerBox.style.height = "auto";
       composerBox.style.height = Math.min(composerBox.scrollHeight, 176) + "px";
     };
     composerBox?.addEventListener("input", autoGrow);
+    const longPlaceholder = composerBox?.placeholder ?? "";
+    const shortPlaceholder = composerBox?.dataset.shortPlaceholder ?? "";
+    const narrow = typeof window.matchMedia === "function" ? window.matchMedia("(max-width: 520px)") : null;
+    const fitPlaceholder = () => {
+      if (composerBox && shortPlaceholder)
+        composerBox.placeholder = narrow?.matches ? shortPlaceholder : longPlaceholder;
+    };
+    fitPlaceholder();
+    narrow?.addEventListener?.("change", fitPlaceholder);
     const panel = composer?.querySelector("#bot-attachments") ?? null;
-    const files = composer && composerBox && panel && globalThis.imageAttachments ? globalThis.imageAttachments(composerBox, composer, { panel }) : null;
+    const attachSlot = composer?.querySelector("#bot-attach-slot") ?? null;
+    const files = composer && composerBox && panel && globalThis.imageAttachments ? globalThis.imageAttachments(composerBox, composer, { panel, action: attachSlot, compact: true }) : null;
+    if (files) {
+      hasFiles = () => files.hasFiles();
+      if (panel && typeof MutationObserver === "function")
+        new MutationObserver(markEmpty).observe(panel, { childList: true, subtree: true });
+    }
+    markEmpty();
     composerBox?.addEventListener("keydown", (e) => {
       if (e.key !== "Enter" || e.shiftKey || e.altKey || e.isComposing || e.keyCode === 229 || e.repeat || e.defaultPrevented)
         return;
@@ -1140,18 +1285,28 @@ ${url}`);
         files?.setDisabled(false);
       }
     });
-    root.querySelector("[data-new-thread]")?.addEventListener("click", async () => {
+    root.querySelectorAll("[data-new-thread]").forEach((btn) => btn.addEventListener("click", async () => {
       try {
         const th = await fetchJSON("POST", `/api/bots/${encodeURIComponent(opts.botId)}/threads`, { title: "" }, { redirectOnUnauthorized: true });
         go(`/bots/${encodeURIComponent(opts.slug)}?thread=${encodeURIComponent(th.id)}`);
       } catch (err) {
         say(err instanceof Error ? err.message : String(err), true);
       }
-    });
-    root.querySelector("[data-thread-switch]")?.addEventListener("change", (e) => {
-      const v = e.target.value;
-      go(`/bots/${encodeURIComponent(opts.slug)}?thread=${encodeURIComponent(v)}`);
-    });
+    }));
+    const threadMenu = root.querySelector("[data-thread-menu]");
+    const closeMenuOutside = (e) => {
+      if (threadMenu?.open && !threadMenu.contains(e.target))
+        threadMenu.open = false;
+    };
+    const closeMenuOnEscape = (e) => {
+      if (e.key === "Escape" && threadMenu?.open) {
+        threadMenu.open = false;
+        threadMenu.querySelector("summary")?.focus();
+      }
+    };
+    document.addEventListener("click", closeMenuOutside);
+    document.addEventListener("keydown", closeMenuOnEscape);
+    threadMenu?.querySelectorAll("[data-open-page]").forEach((b) => b.addEventListener("click", () => threadMenu.open = false));
     cancel?.addEventListener("click", async () => {
       const id = state ? cancelTarget(state, turns) : "";
       if (!id)
@@ -1169,6 +1324,8 @@ ${url}`);
     return {
       close: () => {
         document.removeEventListener("keydown", onKeyDown);
+        document.removeEventListener("click", closeMenuOutside);
+        document.removeEventListener("keydown", closeMenuOnEscape);
         document.removeEventListener("visibilitychange", seenAgain);
         window.removeEventListener("focus", seenAgain);
         for (const apps of mountedApps.values()) {
@@ -1176,6 +1333,7 @@ ${url}`);
             app.destroy();
         }
         mountedApps.clear();
+        grew?.disconnect();
         stream.close();
       },
       get state() {
@@ -1340,6 +1498,10 @@ ${url}`);
       toggles.forEach((b) => b.setAttribute("aria-expanded", String(open)));
     };
     toggles.forEach((b) => b.addEventListener("click", () => setDrawerOpen(drawer?.hidden === true)));
+    root.querySelectorAll("[data-workspace-tab]").forEach((b) => b.addEventListener("click", () => {
+      selectTab(root, b.dataset.workspaceTab ?? "");
+      setDrawerOpen(true);
+    }));
     drawer?.querySelector("[data-workspace-close]")?.addEventListener("click", () => setDrawerOpen(false));
     drawer?.addEventListener("click", (e) => {
       if (e.target === drawer)
@@ -1643,12 +1805,25 @@ ${url}`);
   }
 
   // internal/web/ts/bots/roster.ts
+  function localizeInboxTimes(root, now = new Date) {
+    for (const el of root.querySelectorAll("time[data-inbox-time]")) {
+      const at = new Date(el.dateTime || el.getAttribute("datetime") || "");
+      if (!isNaN(at))
+        el.textContent = inboxTime(at, now);
+    }
+  }
   function mountRosterSearch(root) {
+    localizeInboxTimes(root);
     const input = root.querySelector("[data-roster-search]");
     if (!input)
       return;
+    const hero = root.querySelector("[data-bot-hero]");
     const filter = () => {
       const q = input.value;
+      const searching = q.trim() !== "";
+      root.toggleAttribute("data-searching", searching);
+      if (hero)
+        hero.hidden = searching;
       for (const row of root.querySelectorAll(".bot-row[data-bot-search]")) {
         row.hidden = !matchesRosterFilter(row.dataset.botSearch ?? "", q);
       }

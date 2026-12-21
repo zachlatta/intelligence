@@ -90,13 +90,24 @@ func TestBotsRosterListsTheAccountsBots(t *testing.T) {
 	}
 	for _, want := range []string{
 		`<a data-shortcut="8" data-kbd="⌘8" href="/bots" id="bots-nav" aria-current="page">Bots<span id="bots-unread"></span></a>`,
-		`id="nav-sw-bots"`, `data-unread>1 unread</span>`,
-		`🧭`, `Chief`, `Primary`, `claude-opus-5-5`, `V1 Paseo`, `V2 Container`, `Two things: the **example launch** review`,
-		`1 page`, `1 routine`, `Queued`, `data-bots-new`, `<option value="chief-of-staff"`, `src="/bots.js"`, `<time datetime=`,
+		`id="nav-sw-bots"`, `aria-label="1 unread message" data-unread>1</span>`,
+		`🧭`, `Chief`, `Two things: the **example launch** review`,
+		`bot-dot queued`, `data-bots-new`, `<option value="chief-of-staff"`, `src="/bots.js"`, `<time datetime=`, `data-inbox-time`,
 		`Paused`, `Helper`, `Archived`, `Gone bot`, `value="pdw_read" checked`, `value="skills_read" checked`,
+		// the primary bot's hero spotlight, with its star; a calm search pill
+		`class="bot-hero"`, `href="/bots/chief" data-bot-hero`, `class="bot-star"`, `placeholder="Search"`,
+		// the What's New note stays off the chat app (the switcher keeps its dot)
+		`data-quiet-whatsnew`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("/bots lacks %q", want)
+		}
+	}
+	// the inbox is calm: no technical pills (model, runtime, routine and page counts) in its rows
+	roster := body[strings.Index(body, `aria-label="Bot roster"`):strings.Index(body, `id="bot-new-modal"`)]
+	for _, noisy := range []string{`claude-opus-5-5`, `V1 Paseo`, `V2 Container`, `1 page`, `1 routine`, `class="badge`, `unread</span>`} {
+		if strings.Contains(roster, noisy) {
+			t.Errorf("the roster shows the technical pill %q", noisy)
 		}
 	}
 	if strings.Index(body, ">Chief<") > strings.Index(body, ">Helper<") {
@@ -147,7 +158,7 @@ func TestBotPageShowsChatAndInspector(t *testing.T) {
 	for _, want := range []string{
 		`data-bot-id="` + chief.ID + `"`, `data-thread-id="` + chief.DefaultThreadID + `"`,
 		`What needs me <strong>today</strong>?`, `<strong>example launch</strong>`, `<time datetime=`,
-		`id="bot-composer"`, `New thread`, `id="dictate"`,
+		`id="bot-composer"`, `aria-label="New chat"`, `id="dictate"`,
 		`data-tab="pages"`, `data-tab="memory"`, `data-tab="skills"`, `data-tab="routines"`, `data-tab="settings"`,
 		`pages/weekly-plan.md`, `<h1>Weekly plan</h1>`, `href="/bots/chief/pages/weekly-plan"`,
 		`MEMORY.md`, `memory/2026-12-20.md`, triageSkill, `read-only`,
@@ -231,18 +242,105 @@ func TestBotsChatFirstMobileLayoutAndNewBotModal(t *testing.T) {
 		`class="bots-sidebar"`,
 		`data-roster-search`,
 		`href="/bots"`,
-		`← Bots`,
+		`aria-label="Back to Bots"`,
 		`data-open-page="weekly-plan"`,
-		`New chat`,
+		`aria-label="New chat"`,
 		`data-workspace-toggle`,
+		`data-workspace-tab="settings"`,
 		`id="bot-workspace-drawer"`,
 		`name="primary"`,
 		`id="bot-page-drawer"`,
 		`id="dictate"`,
+		`data-quiet-whatsnew`,
+		// T3-style slim header: the name opens a thread menu (threads, New chat, living pages)
+		`data-thread-menu`, `href="/bots/chief?thread=`, `data-thread-link`,
+		// one pill composer: + attach slot, a short placeholder, mic, a round send and a stop button
+		`class="composer-pill"`, `id="bot-attach-slot"`, `placeholder="Message Chief…"`, `data-short-placeholder="Ask anything"`,
+		`class="send-btn"`, `class="stop-btn" data-cancel-turn hidden`,
 	} {
 		if !strings.Contains(chat, want) {
 			t.Errorf("/bots/chief lacks %q", want)
 		}
+	}
+	for _, gone := range []string{
+		`Enter sends, Shift+Enter`,                                  // a placeholder that clipped on phones
+		`class="page-pills"`,                                        // the second header row
+		`<span class="badge blue">Primary</span>`, `data-bot-label`, // pill stacks in the header
+		`<select id="bot-thread"`, `>Workspace</button>`, `class="btn sm" data-new-thread`, // bordered text buttons
+	} {
+		if strings.Contains(chat, gone) {
+			t.Errorf("/bots/chief still has %q", gone)
+		}
+	}
+}
+
+// TestBotsRosterIsAnInbox: after the primary bot, the bot with the newest message comes first,
+// like a messaging inbox; a bot with none sorts by when it was made.
+func TestBotsRosterIsAnInbox(t *testing.T) {
+	t.Parallel()
+	h, _ := dbServer(t)
+	for _, body := range []string{
+		`{"slug":"alpha","name":"Alpha","provider":"claude","model":"claude-opus-5-5","bgProvider":"claude","bgModel":"claude-haiku-5-5"}`,
+		`{"slug":"zulu","name":"Zulu","provider":"claude","model":"claude-opus-5-5","bgProvider":"claude","bgModel":"claude-haiku-5-5"}`,
+		`{"slug":"mike","name":"Mike","provider":"claude","model":"claude-opus-5-5","bgProvider":"claude","bgModel":"claude-haiku-5-5"}`,
+	} {
+		if rec := call(t, h, http.MethodPost, "/api/bots", body, sameOriginFetch); rec.Code != http.StatusCreated {
+			t.Fatalf("create = %d %s", rec.Code, rec.Body)
+		}
+	}
+	if rec := call(t, h, http.MethodPost, "/api/bots/zulu/messages", `{"text":"Hello"}`, sameOriginFetch); rec.Code >= 300 {
+		t.Fatalf("message = %d %s", rec.Code, rec.Body)
+	}
+	body := get(t, h, "/bots", nil).Body.String()
+	zulu, mike, alpha := strings.Index(body, `data-bot="zulu"`), strings.Index(body, `data-bot="mike"`), strings.Index(body, `data-bot="alpha"`)
+	if zulu < 0 || !(zulu < mike && mike < alpha) {
+		t.Errorf("roster order: zulu %d, mike %d, alpha %d; want zulu (newest message), then mike (newest made), then alpha", zulu, mike, alpha)
+	}
+}
+
+// TestInboxTimeIsShortAndRelative: the roster's timestamps read like a messaging inbox.
+func TestInboxTimeIsShortAndRelative(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 21, 15, 0, 0, 0, time.UTC) // a Monday
+	for _, c := range []struct {
+		at   time.Time
+		want string
+	}{
+		{now.Add(-20 * time.Second), "Just now"},
+		{now.Add(-2 * time.Minute), "2m"},
+		{now.Add(-3 * time.Hour), "3h"},
+		{time.Date(2026, 12, 20, 23, 0, 0, 0, time.UTC), "Yesterday"},
+		{time.Date(2026, 12, 19, 9, 0, 0, 0, time.UTC), "Saturday"},
+		{time.Date(2026, 12, 2, 9, 0, 0, 0, time.UTC), ""}, // inboxAt shows the date
+		{time.Date(2025, 12, 2, 9, 0, 0, 0, time.UTC), ""},
+		{now.Add(time.Minute), "Just now"}, // a clock a little ahead
+	} {
+		if got := inboxTime(now, c.at); got != c.want {
+			t.Errorf("inboxTime(%s) = %q, want %q", c.at, got, c.want)
+		}
+	}
+	if got := string(inboxAt(now, now.Add(-2*time.Minute))); !strings.Contains(got, `data-inbox-time`) || !strings.Contains(got, `>2m</time>`) {
+		t.Errorf("inboxAt = %s", got)
+	}
+	// longer ago, the date, which the browser writes in its own zone
+	if got := string(inboxAt(now, time.Date(2026, 12, 2, 9, 0, 0, 0, time.UTC))); !strings.Contains(got, `<time data-inbox-time datetime="2026-12-02T09:00:00Z" data-format="day"`) {
+		t.Errorf("inboxAt (older) = %s", got)
+	}
+}
+
+// TestBotAvatarToneIsStable: each bot keeps one avatar colour, from its slug.
+func TestBotAvatarToneIsStable(t *testing.T) {
+	t.Parallel()
+	a, b := botRow{Slug: "chief"}, botRow{Slug: "chief"}
+	if a.Tone() != b.Tone() || a.Tone() < 0 || a.Tone() >= botTones {
+		t.Fatalf("tone = %d, %d", a.Tone(), b.Tone())
+	}
+	seen := map[int]bool{}
+	for _, s := range []string{"chief", "ops", "travel", "helper", "scout", "docs", "home", "finance"} {
+		seen[botRow{Slug: s}.Tone()] = true
+	}
+	if len(seen) < 3 {
+		t.Errorf("tones barely vary: %v", seen)
 	}
 }
 

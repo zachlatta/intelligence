@@ -14,7 +14,12 @@ interface PickedFile {
 interface AttachmentOptions {
   panel?: HTMLElement;
   action?: HTMLElement | null;
+  /** compact: a round + icon button that names the limits, with no File limits toggle (the bot chat's pill composer). */
+  compact?: boolean;
 }
+
+const LIMITS = 'up to 8 files, 4 MiB each, 8 MiB total';
+const PLUS_ICON = '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>';
 
 interface AttachmentPicker {
   hasImages: () => boolean;
@@ -33,9 +38,16 @@ function imageAttachments(
   const panel = options.panel || document.createElement('div');
   panel.className = 'attachments';
   const pick = document.createElement('button');
-  pick.type = 'button'; pick.className = 'btn'; pick.textContent = '＋ Attach';
-  pick.title = 'Attach images or files. Up to 8 files, 4 MiB each, 8 MiB total.';
-  pick.setAttribute('aria-label', 'Attach images or files');
+  pick.type = 'button';
+  if (options.compact) {
+    pick.className = 'attach-btn'; pick.innerHTML = PLUS_ICON;
+    pick.title = 'Attach images or files: ' + LIMITS + '. Or drop or paste them into the box.';
+    pick.setAttribute('aria-label', 'Attach images or files (' + LIMITS + ')');
+  } else {
+    pick.className = 'btn'; pick.textContent = '＋ Attach';
+    pick.title = 'Attach images or files. Up to 8 files, 4 MiB each, 8 MiB total.';
+    pick.setAttribute('aria-label', 'Attach images or files');
+  }
   const input = document.createElement('input');
   input.type = 'file'; input.multiple = true; input.hidden = true;
   const hint = document.createElement('details'); hint.className = 'attachment-help';
@@ -44,7 +56,7 @@ function imageAttachments(
   hint.append(summary, limits);
   const previews = document.createElement('div'); previews.className = 'attachment-previews';
   const error = document.createElement('p'); error.className = 'warn'; error.setAttribute('role', 'alert');
-  const actions = document.createElement('span'); actions.className = 'attachment-actions'; actions.append(pick, input, hint);
+  const actions = document.createElement('span'); actions.className = 'attachment-actions'; actions.append(pick, input); if (!options.compact) actions.append(hint);
   panel.append(previews, error);
   if (options.action) options.action.append(actions); else { panel.prepend(actions); if (!options.panel) text.after(panel); }
   let files: PickedFile[] = [], busy = false, disabled = false;

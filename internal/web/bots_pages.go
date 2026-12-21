@@ -5,6 +5,8 @@ import (
 	_ "embed"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"hash/fnv"
 	"html/template"
 	"net/http"
 	"regexp"
@@ -31,7 +33,7 @@ import (
 var botsHTML string
 
 var botsTmpl = template.Must(template.New("bots").Funcs(localFuncs).Funcs(template.FuncMap{
-	"short": short, "ago": ago, "md": localMarkdown,
+	"short": short, "ago": ago, "md": localMarkdown, "inboxAt": inboxAt,
 	"plural": func(n int64, one, many string) string {
 		if n == 1 {
 			return one
@@ -160,6 +162,52 @@ func (b botRow) Avatar() string {
 	return "?"
 }
 
+// botTones is how many avatar colours the roster has (bots.html's .tone-0 to .tone-7).
+const botTones = 8
+
+// Tone is its avatar's colour, one of botTones, the same every time from its slug.
+func (b botRow) Tone() int {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(b.Slug))
+	return int(h.Sum32() % botTones)
+}
+
+// inboxTime is how a messaging inbox says when t was: "Just now", "2m", "3h", "Yesterday" or a
+// weekday within the week; "" when it was longer ago (inboxAt shows the date). Days are now's.
+func inboxTime(now, t time.Time) string {
+	t = t.In(now.Location())
+	d := now.Sub(t)
+	switch {
+	case d < time.Minute:
+		return "Just now"
+	case d < time.Hour:
+		return fmt.Sprintf("%dm", int(d.Minutes()))
+	}
+	y, m, dd := now.Date()
+	today := time.Date(y, m, dd, 0, 0, 0, 0, now.Location())
+	switch {
+	case !t.Before(today):
+		return fmt.Sprintf("%dh", int(d.Hours()))
+	case !t.Before(today.AddDate(0, 0, -1)):
+		return "Yesterday"
+	case !t.Before(today.AddDate(0, 0, -6)):
+		return t.Weekday().String()
+	}
+	return ""
+}
+
+// inboxAt is inboxTime as a <time> the browser says again in its own days (bots/logic.ts
+// inboxTime); older than a week, the date, as localTime's "day" (Jan 2) in the browser's zone.
+func inboxAt(now, t time.Time) template.HTML {
+	label := inboxTime(now, t)
+	if label == "" {
+		return template.HTML(strings.Replace(string(localTime(t, "day")), "<time ", "<time data-inbox-time ", 1)) //nolint:gosec // localTime's own markup
+	}
+	iso := t.UTC().Format(time.RFC3339)
+	return template.HTML(`<time datetime="` + iso + `" data-inbox-time title="` + iso + `">` + //nolint:gosec // an RFC 3339 instant and inboxTime's words
+		template.HTMLEscapeString(label) + `</time>`)
+}
+
 // ModelLabel is how the pages name its foreground model: its model group, or provider/model.
 func (b botRow) ModelLabel() string { return modelLabel(b.ModelGroup, b.Provider, b.Model) }
 
@@ -260,7 +308,7 @@ func newBotFormData(ctx context.Context, p *pgxpool.Pool) (botFormData, error) {
 // loadBotRoster splits the account's bots (read through its own role) into active, paused and
 // archived groups, primary first within active.
 func loadBotRoster(ctx context.Context, p *pgxpool.Pool) (active, paused, archived []botRow, hasPrimary bool, err error) {
-	all, err := readBotRows(ctx, p, `ORDER BY deleted_at IS NOT NULL, is_primary DESC, lower(name), slug`)
+	all, err := readBotRows(ctx, p, `ORDER BY deleted_at IS NOT NULL, is_primary DESC, coalesce(last_message_at, created_at) DESC, lower(name), slug`)
 	if err != nil {
 		return nil, nil, nil, false, err
 	}

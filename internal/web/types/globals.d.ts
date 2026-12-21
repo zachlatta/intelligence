@@ -24,7 +24,7 @@ declare var imageAttachments:
   | ((
       text: HTMLElement,
       zone?: HTMLElement,
-      options?: { panel?: HTMLElement; action?: HTMLElement | null },
+      options?: { panel?: HTMLElement; action?: HTMLElement | null; compact?: boolean },
     ) => {
       hasImages: () => boolean;
       hasFiles: () => boolean;

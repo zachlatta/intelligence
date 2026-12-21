@@ -1,7 +1,8 @@
 // The bot page's live chat: it follows GET /api/bots/{id}/stream (bots_stream.go) and shows each
 // new message (with the images and files it attaches), the bot's turn state, the running turn's
-// reply as its agent writes it (a live bubble with its tool steps) and its agent's transcript; its composer (with the shared file and image picker), New thread,
-// thread switcher and Cancel turn write through /api/bots. Opening it, and each reply that arrives
+// reply as its agent writes it (with its tool steps folded into one line) and its agent's
+// transcript; its pill composer (with the shared file and image picker), New chat and Stop write
+// through /api/bots; the header's thread menu links each thread. Opening it, and each reply that arrives
 // while it is in view, marks the bot read (POST /api/bots/{id}/read), clearing its unread badges.
 
 import { fetchJSON, querySQLRows } from "../api/client";
@@ -21,7 +22,7 @@ import type {
   BotThreadRequest,
   RunStreamBlocks,
 } from "../api/types.gen";
-import { attachmentDataQuery, cancelTarget, fileQuery, MessageLog, stateText, streamURL } from "./logic";
+import { attachmentDataQuery, cancelTarget, fileQuery, headerStatus, MessageLog, streamURL, toolSummary } from "./logic";
 import { mountMCPAppCard, type MountedMCPApp } from "./mcp_host";
 
 export interface BotChat {
@@ -42,79 +43,129 @@ export interface BotChatOptions {
   isActive?: () => boolean;
 }
 
+/** author names who wrote a message when it is not plainly you or the bot ("" then). */
 function author(m: BotStreamMessage): string {
   if (m.role === "user") {
     if (m.originClass === "external_untrusted") return "agent";
     if (m.originClass === "bot") return "Chief of Staff";
-    return "You";
+    return "";
   }
-  if (m.role === "bot") return m.originClass === "routine" ? "Bot · routine" : "Bot";
-  return "System";
+  if (m.role === "bot") return m.originClass === "routine" ? "Routine" : "";
+  return "";
 }
 
-/** messageElement renders one streamed message as the server renders it (bots.html "botmessage"). */
+/**
+ * messageElement renders one streamed message as the server renders it (bots.html "botmessage"):
+ * the prose straight on the canvas (a bubble for yours), then a quiet meta line (who, when, and a
+ * Transcript link once its turn's agent is known).
+ */
 export function messageElement(m: BotStreamMessage): HTMLElement {
   const el = document.createElement("article");
   el.className = `msg ${m.role}${m.originClass === "routine" ? " routine" : ""}`;
   el.dataset.messageId = String(m.id);
-  const head = document.createElement("header");
-  const who = document.createElement("span");
-  who.textContent = author(m);
+  if (m.turnId) el.dataset.turnId = m.turnId;
+  const body = document.createElement("div");
+  body.className = "md";
+  body.innerHTML = m.html; // rendered by the server: raw HTML escaped, unsafe links dropped
+  const meta = document.createElement("footer");
+  meta.className = "msg-meta";
+  const who = author(m);
+  if (who) {
+    const w = document.createElement("span");
+    w.className = "msg-who";
+    w.textContent = who;
+    meta.append(w);
+  }
   const time = document.createElement("time");
   time.dateTime = m.createdAt;
   time.dataset.format = "short";
   time.title = m.createdAt;
   time.textContent = m.createdAt;
-  head.append(who, time);
-  const body = document.createElement("div");
-  body.className = "md";
-  body.innerHTML = m.html; // rendered by the server: raw HTML escaped, unsafe links dropped
-  el.append(head, body);
+  meta.append(time);
+  el.append(body, meta);
+  globalThis.localTime?.scan(el);
   return el;
 }
 
+const TOOL_ICON = '<svg class="tool-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18l3 3 6.3-6.3a4 4 0 0 0 5.4-5.4l-2.6 2.6-2.4-.6-.6-2.4z"/></svg>';
+const CHEVRON = '<svg class="chev" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>';
+
 /**
- * activityElement fills (or makes) the live bubble of a running turn: the reply its agent is
- * writing, as the server rendered it, and its latest tool steps as pills, behind a summary of the
- * newest one.
+ * activityElement fills (or makes) the live reply of a running turn: one quiet, folded line for its
+ * tool steps (T3 Code's "Ran 2 commands ⌄"), then the reply its agent is writing, as the server
+ * rendered it. A line the reader opened stays open as the steps change.
  */
 export function activityElement(a: BotStreamActivity, el?: HTMLElement): HTMLElement {
   if (!el) {
     el = document.createElement("article");
     el.className = "msg bot streaming";
-    const head = document.createElement("header");
-    const who = document.createElement("span");
-    who.textContent = "Bot · writing…";
-    head.append(who);
     const body = document.createElement("div");
     body.className = "md";
-    el.append(head, body);
+    el.append(body);
   }
   el.dataset.liveTurn = a.turnId;
   const body = el.querySelector<HTMLElement>(".md");
   if (body) {
+    body.classList.toggle("thinking", !a.html);
     if (a.html) body.innerHTML = a.html; // rendered by the server: raw HTML escaped, unsafe links dropped
     else body.textContent = "Thinking…";
   }
-  el.querySelector(".bot-tools")?.remove();
-  const last = a.tools[a.tools.length - 1];
-  if (last) {
+  const old = el.querySelector<HTMLDetailsElement>(".bot-tools");
+  const wasOpen = old?.open ?? false;
+  old?.remove();
+  const summaryText = toolSummary(a.tools);
+  if (summaryText) {
     const box = document.createElement("details");
     box.className = "bot-tools";
+    box.open = wasOpen;
+    const last = a.tools[a.tools.length - 1];
+    if (last?.status === "running" || last?.status === "") box.classList.add("running");
     const summary = document.createElement("summary");
-    summary.textContent = a.tools.length > 1 ? `${last.label} · ${a.tools.length} steps` : last.label;
+    summary.innerHTML = TOOL_ICON;
+    const text = document.createElement("span");
+    text.className = "tool-sum";
+    text.textContent = summaryText;
+    summary.append(text);
+    summary.insertAdjacentHTML("beforeend", CHEVRON);
     const list = document.createElement("ul");
     for (const t of a.tools) {
       const li = document.createElement("li");
-      li.className = `tool-pill ${t.status || "running"}`;
+      li.className = `tool-step ${t.status || "running"}`;
       li.title = t.tool;
       li.textContent = t.label;
       list.append(li);
     }
     box.append(summary, list);
-    el.append(box);
+    el.prepend(box);
   }
   return el;
+}
+
+/** addCopyButtons gives each code block in root a quiet Copy button (once). */
+export function addCopyButtons(root: ParentNode): void {
+  for (const pre of root.querySelectorAll<HTMLElement>(".md pre")) {
+    if (pre.querySelector(".code-copy")) continue;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "code-copy";
+    btn.textContent = "Copy";
+    btn.setAttribute("aria-label", "Copy code");
+    btn.addEventListener("click", async () => {
+      const code = pre.querySelector("code")?.textContent ?? [...pre.childNodes].filter((n) => n !== btn).map((n) => n.textContent).join("");
+      try {
+        await navigator.clipboard.writeText(code);
+        btn.textContent = "Copied";
+        btn.classList.add("done");
+      } catch {
+        btn.textContent = "Copy failed";
+      }
+      setTimeout(() => {
+        btn.textContent = "Copy";
+        btn.classList.remove("done");
+      }, 1500);
+    });
+    pre.append(btn);
+  }
 }
 
 /** readAttachments is the bytes of the attachments ids, by id, as Blobs (read through /api/sql). */
@@ -212,7 +263,6 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
   const liveBlocks = live?.querySelector<HTMLElement>("[data-live-blocks]") ?? null;
   const liveLink = live?.querySelector<HTMLAnchorElement>("[data-live-link]") ?? null;
   const liveLabel = live?.querySelector<HTMLElement>("[data-live-label]") ?? null;
-  const labels = root.querySelectorAll<HTMLElement>("[data-bot-label]");
   const seen = new MessageLog(
     [...root.querySelectorAll<HTMLElement>("#bot-chat [data-message-id]")].map((el) => Number(el.dataset.messageId)),
   );
@@ -225,11 +275,31 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
   let posted = { turn: "", text: "" };
   const mountedApps = new Map<HTMLElement, MountedMCPApp[]>();
 
+  const follow = (): void => {
+    if (log) log.scrollTop = log.scrollHeight;
+  };
+  // While the reader is at the bottom, the thread stays there as what it shows grows (an MCP App
+  // sizing itself, a reply being written); scrolled up to read, it stays put.
+  let pinned = true;
+  log?.addEventListener("scroll", () => {
+    pinned = log.scrollHeight - log.scrollTop - log.clientHeight < 96;
+  });
+  const grew = typeof ResizeObserver === "function" ? new ResizeObserver(() => {
+    if (pinned) follow();
+  }) : null;
+
   const drawer = document.getElementById("bot-page-drawer");
   const drawerTitle = drawer?.querySelector<HTMLElement>("[data-drawer-title]") ?? null;
   const drawerPath = drawer?.querySelector<HTMLElement>("[data-drawer-path]") ?? null;
   const drawerLink = drawer?.querySelector<HTMLAnchorElement>("[data-drawer-link]") ?? null;
   const drawerBody = drawer?.querySelector<HTMLElement>("[data-drawer-body]") ?? null;
+  const drawerEdit = drawer?.querySelector<HTMLButtonElement>("[data-drawer-edit]") ?? null;
+  // Edit: the workspace's editor opens the page (inspector.ts follows [data-file-path] clicks)
+  drawerEdit?.addEventListener("click", () => {
+    if (drawer) drawer.hidden = true;
+    const workspace = document.getElementById("bot-workspace-drawer");
+    if (workspace?.hidden) root.querySelector<HTMLButtonElement>("[data-workspace-toggle]")?.click();
+  });
   const closeDrawer = (): void => {
     if (drawer) drawer.hidden = true;
   };
@@ -253,13 +323,17 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
       drawerLink.href = page.url || "#";
       drawerLink.hidden = !page.url;
     }
+    if (drawerEdit) {
+      drawerEdit.hidden = !page.pagePath;
+      if (page.pagePath) drawerEdit.dataset.filePath = page.pagePath;
+    }
     drawer.hidden = false;
     const existing = page.pageName
       ? root.querySelector<HTMLElement>(`.living-page[data-page-name="${CSS.escape(page.pageName)}"]`)
       : null;
     if (existing) {
       const clone = existing.cloneNode(true) as HTMLElement;
-      clone.querySelector("p.meta:last-child")?.remove();
+      clone.querySelector(".page-acts")?.remove();
       drawerBody.innerHTML = clone.innerHTML;
       return;
     }
@@ -314,6 +388,7 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
       msgEl.append(container);
     }
     container.replaceChildren();
+    grew?.observe(container);
     const sendCardMessage = async (text: string): Promise<void> => {
       await fetchJSON<BotMessage, BotMessageRequest>(
         "POST",
@@ -333,7 +408,7 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
     if (apps.length) mountedApps.set(msgEl, apps);
   };
 
-  // Quick Living Page pills in the chat header open the slide-over page drawer smoothly.
+  // The thread menu's living pages open in the slide-over page drawer.
   root.querySelectorAll<HTMLButtonElement>("[data-open-page]").forEach((btn) =>
     btn.addEventListener("click", () => {
       const pageName = btn.dataset.openPage ?? "";
@@ -381,24 +456,24 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
   window.addEventListener("focus", seenAgain);
   markRead();
 
-  const follow = (): void => {
-    if (log) log.scrollTop = log.scrollHeight;
-  };
   follow();
-  if (log) void showAttachments(log, say);
+  if (log) {
+    void showAttachments(log, say);
+    addCopyButtons(log);
+  }
 
+  const composer = root.querySelector<HTMLFormElement>("#bot-composer");
   const showState = (): void => {
     if (!state) return;
-    if (stateEl) stateEl.textContent = stateText(state);
-    labels.forEach((el) => {
-      el.textContent = state?.label ?? "";
-      el.className = "badge" + (state?.label === "Running" ? " green" : state?.label === "Queued" ? " orange" : "");
-    });
-    if (cancel) cancel.hidden = cancelTarget(state, turns) === "";
+    if (stateEl) stateEl.textContent = headerStatus(state);
+    root.dataset.turn = state.label === "Running" ? "running" : state.label === "Queued" ? "queued" : "";
+    const cancellable = cancelTarget(state, turns) !== "";
+    if (cancel) cancel.hidden = !cancellable;
+    composer?.toggleAttribute("data-busy", cancellable);
     const running = state.label === "Running" && state.agentId !== "";
     if (live) live.hidden = !running;
     if (liveLink && state.agentUrl) liveLink.href = state.agentUrl;
-    if (liveLabel) liveLabel.textContent = state.agentStatus === "running" ? "Working · thinking…" : "Working";
+    if (liveLabel) liveLabel.textContent = state.agentStatus === "running" ? "Thinking" : "Working";
     if (!running && liveBlocks) {
       liveBlocks.replaceChildren();
       liveAgent = "";
@@ -416,6 +491,7 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
     bubbleText = a.text;
     log?.querySelector("[data-empty-chat]")?.remove();
     bubble = activityElement(a, bubble ?? undefined);
+    grew?.observe(bubble);
     if (bubble.parentElement !== log || log?.lastElementChild !== bubble) log?.append(bubble);
     follow();
   };
@@ -431,11 +507,30 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
     if (bubble && bubble.parentElement === log) log?.insertBefore(el, bubble);
     else log?.append(el);
     if (m.cards?.length) mountCards(el, m.cards);
+    linkTranscripts();
+    addCopyButtons(el);
     follow();
     void showAttachments(el, say);
     if (m.role === "bot") {
       unread = true;
       markRead();
+    }
+  };
+
+  // Each reply whose turn's agent is known gets a quiet Transcript link in its meta line.
+  const linkTranscripts = (): void => {
+    for (const t of turns) {
+      if (!t.agentUrl) continue;
+      for (const meta of log?.querySelectorAll<HTMLElement>(`[data-turn-id="${CSS.escape(t.id)}"] .msg-meta`) ?? []) {
+        if (meta.querySelector("a[data-transcript]")) continue;
+        const a = document.createElement("a");
+        a.href = t.agentUrl;
+        a.dataset.transcript = "";
+        a.target = "_blank";
+        a.rel = "noopener";
+        a.textContent = "Transcript";
+        meta.append(a);
+      }
     }
   };
 
@@ -478,6 +573,7 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
       turns: (t) => {
         turns = t.turns;
         showState();
+        linkTranscripts();
       },
       message: addMessage,
       cards: updateCards,
@@ -486,7 +582,6 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
     },
   });
 
-  const composer = root.querySelector<HTMLFormElement>("#bot-composer");
   const composerBox = composer?.querySelector<HTMLTextAreaElement>("textarea[name=text]") ?? null;
   const isTouchOnly = (): boolean => {
     if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
@@ -494,17 +589,40 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
       && !window.matchMedia("(pointer: fine)").matches
       && !window.matchMedia("(any-pointer: fine)").matches;
   };
+  // the box grows with what is written; the round Send button dims while it is empty
+  let hasFiles = (): boolean => false;
+  const markEmpty = (): void => {
+    composer?.toggleAttribute("data-empty", (composerBox?.value.trim() ?? "") === "" && !hasFiles());
+  };
   const autoGrow = (): void => {
     if (!composerBox) return;
+    markEmpty();
     composerBox.style.height = "auto";
     composerBox.style.height = Math.min(composerBox.scrollHeight, 176) + "px";
   };
   composerBox?.addEventListener("input", autoGrow);
+  // a short placeholder that never clips: "Message Chief…", or "Ask anything" on a phone
+  const longPlaceholder = composerBox?.placeholder ?? "";
+  const shortPlaceholder = composerBox?.dataset.shortPlaceholder ?? "";
+  const narrow = typeof window.matchMedia === "function" ? window.matchMedia("(max-width: 520px)") : null;
+  const fitPlaceholder = (): void => {
+    if (composerBox && shortPlaceholder) composerBox.placeholder = narrow?.matches ? shortPlaceholder : longPlaceholder;
+  };
+  fitPlaceholder();
+  narrow?.addEventListener?.("change", fitPlaceholder);
   const panel = composer?.querySelector<HTMLElement>("#bot-attachments") ?? null;
-  // the shared file and image picker (attachments.ts): pick, drop or paste; uploads on send
+  const attachSlot = composer?.querySelector<HTMLElement>("#bot-attach-slot") ?? null;
+  // the shared file and image picker (attachments.ts) as the pill's round + button: pick, drop or
+  // paste; its chips sit inside the pill; uploads on send
   const files = composer && composerBox && panel && globalThis.imageAttachments
-    ? globalThis.imageAttachments(composerBox, composer, { panel })
+    ? globalThis.imageAttachments(composerBox, composer, { panel, action: attachSlot, compact: true })
     : null;
+  if (files) {
+    hasFiles = () => files.hasFiles();
+    // a picked or removed file changes whether there is anything to send
+    if (panel && typeof MutationObserver === "function") new MutationObserver(markEmpty).observe(panel, { childList: true, subtree: true });
+  }
+  markEmpty();
   composerBox?.addEventListener("keydown", (e) => {
     if (e.key !== "Enter" || e.shiftKey || e.altKey || e.isComposing || e.keyCode === 229 || e.repeat || e.defaultPrevented) return;
     const mod = e.metaKey || e.ctrlKey;
@@ -542,7 +660,8 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
     }
   });
 
-  root.querySelector<HTMLButtonElement>("[data-new-thread]")?.addEventListener("click", async () => {
+  // New chat: the header's compose icon and the thread menu's item
+  root.querySelectorAll<HTMLButtonElement>("[data-new-thread]").forEach((btn) => btn.addEventListener("click", async () => {
     try {
       const th = await fetchJSON<BotThread, BotThreadRequest>("POST", `/api/bots/${encodeURIComponent(opts.botId)}/threads`, { title: "" },
         { redirectOnUnauthorized: true });
@@ -550,12 +669,22 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
     } catch (err) {
       say(err instanceof Error ? err.message : String(err), true);
     }
-  });
+  }));
 
-  root.querySelector<HTMLSelectElement>("[data-thread-switch]")?.addEventListener("change", (e) => {
-    const v = (e.target as HTMLSelectElement).value;
-    go(`/bots/${encodeURIComponent(opts.slug)}?thread=${encodeURIComponent(v)}`);
-  });
+  // the header's thread menu (a <details> under the bot's name) closes on Escape or a click outside
+  const threadMenu = root.querySelector<HTMLDetailsElement>("[data-thread-menu]");
+  const closeMenuOutside = (e: MouseEvent): void => {
+    if (threadMenu?.open && !threadMenu.contains(e.target as Node | null)) threadMenu.open = false;
+  };
+  const closeMenuOnEscape = (e: KeyboardEvent): void => {
+    if (e.key === "Escape" && threadMenu?.open) {
+      threadMenu.open = false;
+      threadMenu.querySelector("summary")?.focus();
+    }
+  };
+  document.addEventListener("click", closeMenuOutside);
+  document.addEventListener("keydown", closeMenuOnEscape);
+  threadMenu?.querySelectorAll("[data-open-page]").forEach((b) => b.addEventListener("click", () => (threadMenu.open = false)));
 
   cancel?.addEventListener("click", async () => {
     const id = state ? cancelTarget(state, turns) : "";
@@ -575,12 +704,15 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
   return {
     close: () => {
       document.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("click", closeMenuOutside);
+      document.removeEventListener("keydown", closeMenuOnEscape);
       document.removeEventListener("visibilitychange", seenAgain);
       window.removeEventListener("focus", seenAgain);
       for (const apps of mountedApps.values()) {
         for (const app of apps) app.destroy();
       }
       mountedApps.clear();
+      grew?.disconnect();
       stream.close();
     },
     get state() {

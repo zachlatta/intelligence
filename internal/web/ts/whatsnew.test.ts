@@ -18,6 +18,7 @@ async function runWhatsNew(
   path: string,
   unseenRows: [string, string][],
   act: "" | "dismiss" = "",
+  bodyAttrs = "",
 ): Promise<WhatsNewState> {
   const cardsHTML =
     path === "/whats-new"
@@ -26,7 +27,7 @@ async function runWhatsNew(
 
   const dom = installDom({
     url: `https://intelligence.test${path}`,
-    html: `<body>
+    html: `<body ${bodyAttrs}>
       <header class="topbar">
         <a id="nav-whats-new" href="/whats-new">What's New<span class="unseen-count" aria-hidden="true" hidden></span></a>
       </header>
@@ -107,6 +108,15 @@ describe("whatsnew.ts", () => {
       count: "1",
       posts: [],
       note: true,
+    });
+  });
+
+  test("a quiet page (the Bots chat app) keeps the count and dot but shows no note", async () => {
+    expect(await runWhatsNew("/bots", three, "", "data-quiet-whatsnew")).toEqual({
+      label: "What's New, 3 unseen",
+      count: "3",
+      posts: [],
+      note: false,
     });
   });
 

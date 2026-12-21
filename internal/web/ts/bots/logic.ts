@@ -260,6 +260,43 @@ export function stateText(s: Pick<BotStreamState, "label" | "agentStatus" | "que
   return s.label;
 }
 
+/** headerStatus is the chat header's quiet second line: "" when idle (the header shows the model), else what it is doing. */
+export function headerStatus(s: Pick<BotStreamState, "label" | "agentStatus" | "queuedTurns">): string {
+  if (s.label === "Idle") return "";
+  if (s.label === "Running") return "Working…";
+  return stateText(s);
+}
+
+const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/**
+ * inboxTime is how a messaging inbox says when then was, in the browser's days: "Just now", "2m",
+ * "3h", "Yesterday", a weekday within the week, else the date (with its year when not this year).
+ * The server says the same in UTC (bots_pages.go inboxTime) until the page loads.
+ */
+export function inboxTime(then: Date, now: Date = new Date()): string {
+  const ms = now.getTime() - then.getTime();
+  if (ms < 60_000) return "Just now";
+  if (ms < 3600_000) return `${Math.floor(ms / 60_000)}m`;
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const daysAgo = (n: number): Date => new Date(today.getFullYear(), today.getMonth(), today.getDate() - n);
+  if (then >= today) return `${Math.floor(ms / 3600_000)}h`;
+  if (then >= daysAgo(1)) return "Yesterday";
+  if (then >= daysAgo(6)) return WEEKDAYS[then.getDay()] ?? "";
+  const date = `${MONTHS[then.getMonth()] ?? ""} ${then.getDate()}`;
+  return then.getFullYear() === now.getFullYear() ? date : `${date}, ${then.getFullYear()}`;
+}
+
+/** toolSummary is the one quiet line a turn's tool steps fold behind: the newest while it runs, else how many ran. */
+export function toolSummary(tools: { label: string; status: string }[]): string {
+  const last = tools[tools.length - 1];
+  if (!last) return "";
+  if (tools.length === 1) return last.label;
+  if (last.status === "running" || last.status === "") return `${last.label} · ${tools.length} steps`;
+  return `Ran ${tools.length} steps · ${last.label}`;
+}
+
 /** MessageLog remembers the messages a chat shows, so a resumed stream never shows one twice. */
 export class MessageLog {
   private readonly seen = new Set<number>();

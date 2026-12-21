@@ -108,6 +108,13 @@ export function mountInspector(root: HTMLElement, botId: string, say: Say, reloa
     toggles.forEach((b) => b.setAttribute("aria-expanded", String(open)));
   };
   toggles.forEach((b) => b.addEventListener("click", () => setDrawerOpen(drawer?.hidden === true)));
+  // a header shortcut (the settings icon) opens the drawer at its tab
+  root.querySelectorAll<HTMLButtonElement>("[data-workspace-tab]").forEach((b) =>
+    b.addEventListener("click", () => {
+      selectTab(root, b.dataset.workspaceTab ?? "");
+      setDrawerOpen(true);
+    }),
+  );
   drawer?.querySelector("[data-workspace-close]")?.addEventListener("click", () => setDrawerOpen(false));
   drawer?.addEventListener("click", (e) => {
     if (e.target === drawer) setDrawerOpen(false);

@@ -161,7 +161,7 @@
     }
     const left = (await unseen()).filter((e) => !shown.includes(e.id));
     setCount(left.length);
-    if (left.length && location.pathname !== "/whats-new")
+    if (left.length && location.pathname !== "/whats-new" && !document.body?.hasAttribute("data-quiet-whatsnew"))
       note(left);
   }
   if (document.readyState === "loading")

@@ -6,182 +6,384 @@
 <title>{{.}} · Intelligence</title>
 {{template "css"}}
 <style>
-  /* Chat-first, mobile-first Bots app shell */
-  body.bots-body { display: flex; flex-direction: column; height: 100dvh; overflow: hidden; margin: 0; }
+  /* Bots: a calm messaging app. The roster reads like a chat inbox (a primary bot's hero, pill-free
+     rows); a chat is a slim one-row header, an edge-to-edge editorial thread and one pill composer. */
+  .bots-body {
+    --b-canvas: #ffffff; --b-rail: #f7f7f8; --b-surface: #f3f3f5; --b-elev: #ffffff; --b-user: #f0f0f3;
+    --b-hair: rgba(15, 16, 18, .08); --b-hair-strong: rgba(15, 16, 18, .14); --b-focus: rgba(15, 16, 18, .3);
+    --b-fg: #0f1012; --b-fg-2: #3a3c41; --b-muted: #6b6f76; --b-faint: #9a9ea5;
+    --b-hover: rgba(15, 16, 18, .045); --b-active: rgba(15, 16, 18, .075);
+    --b-accent: #0f1012; --b-on-accent: #ffffff; --b-gold: #e2a90f; --b-live: #22b35e; --b-stop: #e5484d;
+    --b-shadow: 0 6px 24px rgba(15, 16, 18, .07), 0 1px 3px rgba(15, 16, 18, .05);
+    --b-pop: 0 14px 40px rgba(15, 16, 18, .14), 0 2px 6px rgba(15, 16, 18, .06);
+    --bg: var(--b-canvas); --bg-subtle: var(--b-surface); --panel: var(--b-elev); --line: var(--b-hair); --line-strong: var(--b-hair-strong);
+    --fg: var(--b-fg); --fg-2: var(--b-fg-2); --muted: var(--b-muted); --faint: var(--b-faint);
+  }
+  @media (prefers-color-scheme: dark) {
+    .bots-body {
+      --b-canvas: #0e0f11; --b-rail: #0b0c0e; --b-surface: #17181b; --b-elev: #18191c; --b-user: #1f2024;
+      --b-hair: rgba(255, 255, 255, .08); --b-hair-strong: rgba(255, 255, 255, .13); --b-focus: rgba(255, 255, 255, .28);
+      --b-fg: #f2f3f5; --b-fg-2: #c9cbd0; --b-muted: #8d9199; --b-faint: #62666d;
+      --b-hover: rgba(255, 255, 255, .05); --b-active: rgba(255, 255, 255, .085);
+      --b-accent: #f2f3f5; --b-on-accent: #0b0c0e; --b-gold: #f5c542; --b-live: #3ddc84; --b-stop: #ff6369;
+      --b-shadow: 0 10px 30px rgba(0, 0, 0, .45), 0 1px 3px rgba(0, 0, 0, .4);
+      --b-pop: 0 18px 48px rgba(0, 0, 0, .6), 0 2px 8px rgba(0, 0, 0, .4);
+    }
+  }
+  body.bots-body { display: flex; flex-direction: column; height: 100dvh; overflow: hidden; margin: 0; background: var(--b-canvas); color: var(--b-fg); }
   body.bots-body > :not(.bots-app) { flex: none; }
-  .bots-app { flex: 1; min-height: 0; display: grid; grid-template-columns: 20rem minmax(0, 1fr); overflow: hidden; background: var(--bg); }
-  .bots-sidebar { display: flex; flex-direction: column; min-height: 0; border-right: 1px solid var(--line); background: var(--panel); }
-  .bots-sidebar-head { display: flex; align-items: center; gap: .5rem; padding: .75rem .9rem .5rem; }
-  .bots-sidebar-head h1 { font-size: 1.05rem; margin: 0; flex: 1; }
-  .bots-search-wrap { padding: 0 .9rem .65rem; border-bottom: 1px solid var(--line); }
-  .bots-search { width: 100%; margin: 0; padding: .42rem .7rem; font-size: 13.5px; border-radius: 999px; background: var(--bg-subtle); border: 1px solid var(--line); color: var(--fg); }
-  .bots-search:focus { outline: none; border-color: var(--accent); background: var(--panel); }
-  .bots-roster-scroll { flex: 1; overflow-y: auto; padding: .45rem .5rem 1.25rem; }
-  .bot-list { display: flex; flex-direction: column; gap: .2rem; margin: 0; padding: 0; list-style: none; }
-  .bot-row { position: relative; border-radius: var(--radius); transition: background .12s ease; }
-  .bot-row:hover { background: var(--bg-subtle); }
-  .bot-row.is-active { background: var(--accent-bg); }
-  .bot-row-link { display: flex; gap: .7rem; align-items: flex-start; padding: .65rem .7rem; text-decoration: none; color: inherit; min-width: 0; }
-  .bot-avatar-wrap { position: relative; flex: none; }
-  .bot-avatar { display: inline-flex; align-items: center; justify-content: center; width: 2.4rem; height: 2.4rem; flex: none;
-    border-radius: 50%; background: var(--bg-muted); border: 1px solid var(--line); font-size: 1.25rem; }
-  .bot-avatar.sm { width: 2rem; height: 2rem; font-size: 1.05rem; }
-  .bot-dot { position: absolute; right: -1px; bottom: -1px; width: .62rem; height: .62rem; border-radius: 50%; border: 2px solid var(--panel); background: var(--muted); }
-  .bot-dot.running { background: var(--green); animation: bot-pulse 1.3s ease-in-out infinite; }
-  .bot-dot.queued { background: var(--orange); }
-  .bot-row-body { flex: 1; min-width: 0; }
-  .bot-row-top { display: flex; align-items: baseline; gap: .35rem; }
-  .bot-row-name { font-size: 14px; font-weight: 600; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .bot-row.has-unread .bot-row-name { font-weight: 700; }
-  .bot-row-time { margin-left: auto; font-size: 11.5px; color: var(--muted); white-space: nowrap; flex: none; }
-  .bot-row-preview { margin: .15rem 0 0; font-size: 12.5px; color: var(--fg-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .bot-row.has-unread .bot-row-preview { color: var(--fg); font-weight: 500; }
-  .bot-row-meta { display: flex; flex-wrap: wrap; align-items: center; gap: .25rem; margin-top: .3rem; }
-  .bot-row-meta .badge { font-size: 11px; padding: .05rem .38rem; }
-  .bot-group { margin: .75rem .25rem 0; }
-  .bot-group > summary { cursor: pointer; font-size: 12px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; padding: .35rem .45rem; }
-  .bot-group .bot-list { margin-top: .25rem; }
-  .bots-sidebar-empty { padding: 1.25rem .75rem; font-size: 13.5px; color: var(--muted); }
+  .bots-app { flex: 1; min-height: 0; display: grid; grid-template-columns: 18.5rem minmax(0, 1fr); overflow: hidden; background: var(--b-canvas); }
+  .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
 
-  /* Right welcome canvas on /bots (desktop) */
+  /* The page switcher, as a round app button in the roster's top-left corner (a regular top bar in an installed window's title bar). */
+  @media not (display-mode: window-controls-overlay) {
+    .bots-body > .topbar { position: fixed; top: env(safe-area-inset-top, 0px); left: 0; z-index: 45; min-height: 0; background: none; border: 0; backdrop-filter: none; -webkit-backdrop-filter: none; }
+    .bots-body > .topbar .topbar-inner { min-height: 0; max-width: none; margin: 0; padding: 10px 0 0 12px; }
+    .bots-body .nav-sw-btn { position: relative; width: 36px; height: 36px; padding: 0; justify-content: center; border: 0; border-radius: 50%; background: var(--b-hover); color: var(--b-fg); }
+    .bots-body .nav-sw-btn:hover, .bots-body .nav-sw-btn[aria-expanded="true"] { background: var(--b-active); border-color: transparent; }
+    .bots-body .nav-sw-btn .brand-mark { width: 18px; height: 18px; }
+    .bots-body .nav-sw-label, .bots-body .nav-sw-caret { display: none; }
+    .bots-body .nav-sw-badge { position: absolute; top: -3px; right: -5px; min-width: 15px; height: 15px; padding: 0 3px; font-size: 9.5px; box-shadow: 0 0 0 2px var(--b-rail); }
+    .bots-body .nav-sw-badge.bots { top: auto; bottom: -3px; }
+    .bots-body .nav-sw-dot { position: absolute; top: 1px; left: 1px; box-shadow: 0 0 0 2px var(--b-rail); }
+  }
+
+  /* Round, borderless icon buttons (36px targets, 18–20px strokes). */
+  .icon-btn { position: relative; display: inline-flex; align-items: center; justify-content: center; flex: none; width: 36px; height: 36px; padding: 0;
+    border: 0; border-radius: 10px; background: none; color: var(--b-fg-2); cursor: pointer; text-decoration: none; transition: background .12s, color .12s; }
+  .icon-btn:hover { background: var(--b-hover); color: var(--b-fg); text-decoration: none; }
+  .icon-btn.round { border-radius: 50%; background: var(--b-hover); }
+  .icon-btn.round:hover { background: var(--b-active); }
+  .icon-btn svg { width: 19px; height: 19px; }
+  .icon-dot { position: absolute; top: 8px; right: 7px; width: 6px; height: 6px; border-radius: 50%; background: var(--b-muted); }
+
+  /* The roster: the left rail on a desktop, the whole inbox on a phone. */
+  .bots-sidebar { position: relative; display: grid; grid-template-columns: 48px minmax(0, 1fr) 48px; grid-template-rows: auto minmax(0, 1fr);
+    grid-template-areas: "nav search new" "list list list"; column-gap: .5rem; min-height: 0; padding: calc(10px + env(safe-area-inset-top, 0px)) 0 0;
+    border-right: 1px solid var(--b-hair); background: var(--b-rail); }
+  .bots-sidebar-head { display: contents; }
+  .bots-nav-slot { grid-area: nav; justify-self: end; width: 36px; height: 36px; }
+  .bots-sidebar-head h1 { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); margin: 0; }
+  .bots-sidebar-head [data-bots-new], .bots-sidebar-head [data-bots-new-link] { grid-area: new; justify-self: start; }
+  .bots-sidebar-head [data-bots-new] svg { width: 18px; height: 18px; }
+  .bots-search-wrap { grid-area: search; min-width: 0; }
+  .bots-search-pill { display: flex; align-items: center; gap: .45rem; height: 36px; margin: 0; padding: 0 .8rem; border-radius: 999px; background: var(--b-hover);
+    color: var(--b-muted); font-weight: 400; cursor: text; transition: background .12s, box-shadow .12s; }
+  .bots-search-pill:focus-within { background: var(--b-active); box-shadow: 0 0 0 1px var(--b-hair-strong); }
+  .bots-search-pill svg { width: 16px; height: 16px; flex: none; }
+  .bots-search-pill input.bots-search { flex: 1; min-width: 0; height: 100%; margin: 0; padding: 0; border: 0; background: none; box-shadow: none; color: var(--b-fg); font-size: 14.5px; }
+  .bots-search-pill input.bots-search:focus { box-shadow: none; outline: none; }
+  .bots-roster-scroll { grid-area: list; min-height: 0; overflow-y: auto; padding: .6rem .5rem 1.25rem; }
+  .bot-list { display: flex; flex-direction: column; gap: 2px; margin: 0; padding: 0; list-style: none; }
+  .bot-row { position: relative; border-radius: 14px; transition: background .12s ease; }
+  .bot-row[hidden] { display: none; }
+  .bot-row:hover { background: var(--b-hover); }
+  .bot-row.is-active { background: var(--b-active); }
+  .bot-row-link { display: flex; gap: .8rem; align-items: center; padding: 12px .7rem; text-decoration: none; color: inherit; min-width: 0; }
+  .bot-row-link:hover { text-decoration: none; color: inherit; }
+  .bot-avatar-wrap { position: relative; flex: none; display: inline-flex; }
+  .bot-avatar { display: inline-flex; align-items: center; justify-content: center; width: 42px; height: 42px; flex: none; border-radius: 50%;
+    font-size: 20px; font-weight: 600; color: #fff; line-height: 1; background: var(--tone, #6b6f76); }
+  .bot-avatar.lg { width: 72px; height: 72px; font-size: 34px; }
+  .tone-0 { --tone: linear-gradient(140deg, #6e56cf, #9b87f5); } .tone-1 { --tone: linear-gradient(140deg, #0b84e8, #5cb8f5); }
+  .tone-2 { --tone: linear-gradient(140deg, #0f9a8a, #4fc7ae); } .tone-3 { --tone: linear-gradient(140deg, #d93b63, #f2809a); }
+  .tone-4 { --tone: linear-gradient(140deg, #ee6a1a, #fdaa5e); } .tone-5 { --tone: linear-gradient(140deg, #2b9a62, #66c592); }
+  .tone-6 { --tone: linear-gradient(140deg, #c43c94, #e27fc7); } .tone-7 { --tone: linear-gradient(140deg, #3d5fd9, #8aa2ff); }
+  .bot-star { position: absolute; right: -3px; bottom: -3px; display: inline-flex; align-items: center; justify-content: center; width: 17px; height: 17px;
+    border-radius: 50%; background: var(--b-gold); color: #3b2a00; font-size: 10px; line-height: 1; box-shadow: 0 0 0 2px var(--b-rail); }
+  .bot-dot { position: absolute; right: 0; top: 0; width: 11px; height: 11px; border-radius: 50%; border: 2px solid var(--b-rail); background: var(--b-muted); }
+  .bot-dot.running { background: var(--b-live); animation: bot-pulse 1.4s ease-in-out infinite; }
+  .bot-dot.queued { background: var(--b-faint); }
+  .bot-row-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+  .bot-row-top, .bot-row-bottom { display: flex; align-items: center; gap: .5rem; min-width: 0; }
+  .bot-row-name { flex: 1; min-width: 0; font-size: 16px; font-weight: 600; letter-spacing: -.01em; color: var(--b-fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .bot-row-time { flex: none; font-size: 12.5px; color: var(--b-muted); white-space: nowrap; }
+  .bot-row.has-unread .bot-row-time { color: var(--b-fg); }
+  .bot-row-preview { flex: 1; min-width: 0; margin: 0; font-size: 14px; color: var(--b-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .bot-row-preview.is-live { color: var(--b-live); }
+  .bot-row.has-unread .bot-row-preview { color: var(--b-fg-2); }
+  .bot-unread { flex: none; display: inline-flex; align-items: center; justify-content: center; min-width: 20px; height: 20px; padding: 0 6px; border-radius: 999px;
+    background: var(--b-accent); color: var(--b-on-accent); font-size: 11.5px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .bot-group { margin: 1rem .35rem 0; }
+  .bot-group > summary { cursor: pointer; font-size: 12.5px; font-weight: 500; color: var(--b-muted); padding: .35rem .4rem; list-style: none; }
+  .bot-group > summary::-webkit-details-marker { display: none; }
+  .bot-group > summary::before { content: "›"; display: inline-block; width: 1em; transition: transform .15s; }
+  .bot-group[open] > summary::before { transform: rotate(90deg); }
+  .bot-group .bot-list { margin-top: .25rem; opacity: .8; }
+  .bots-sidebar-empty { padding: 1.5rem .75rem; font-size: 14px; color: var(--b-muted); text-align: center; }
+  /* The primary bot's hero: a phone's roster only. */
+  .bot-hero { display: none; }
+  .bot-hero[hidden] { display: none !important; }
+
+  /* The desktop canvas beside the roster on /bots. */
   .bots-welcome { display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 2rem; text-align: center; min-height: 0; overflow-y: auto; }
-  .bots-welcome-card { max-width: 26rem; }
-  .bots-welcome-card h2 { margin: 0 0 .4rem; font-size: 1.2rem; }
-  .bots-welcome-card p { margin: 0 0 1rem; color: var(--muted); font-size: 14px; }
+  .bots-welcome-card { max-width: 24rem; display: flex; flex-direction: column; align-items: center; }
+  .bots-welcome-card .bot-avatar-wrap { margin-bottom: .9rem; }
+  .bots-welcome-card .bot-star { box-shadow: 0 0 0 3px var(--b-canvas); width: 22px; height: 22px; font-size: 12px; }
+  .bots-welcome-card h2 { margin: 0 0 .35rem; font-size: 1.25rem; font-weight: 600; letter-spacing: -.02em; }
+  .bots-welcome-card p { margin: 0 0 1.25rem; color: var(--b-muted); font-size: 14.5px; line-height: 1.55; }
   .bots-welcome-acts { display: flex; flex-wrap: wrap; gap: .5rem; justify-content: center; }
+  .pill-btn { display: inline-flex; align-items: center; justify-content: center; gap: .4rem; height: 38px; padding: 0 1.05rem; border-radius: 999px; border: 1px solid var(--b-hair-strong);
+    background: none; color: var(--b-fg); font: inherit; font-size: 14px; font-weight: 500; cursor: pointer; text-decoration: none; }
+  .pill-btn:hover { background: var(--b-hover); color: var(--b-fg); text-decoration: none; }
+  .pill-btn.solid { background: var(--b-accent); border-color: var(--b-accent); color: var(--b-on-accent); }
+  .pill-btn.solid:hover { background: var(--b-accent); color: var(--b-on-accent); opacity: .9; }
+  .bots-version { margin-top: 2.25rem; padding: 0; border: 0; font-size: 11.5px; color: var(--b-faint); }
 
-  /* Right full-bleed chat canvas on /bots/{slug} */
-  .bots-main { display: flex; flex-direction: column; min-width: 0; min-height: 0; height: 100%; background: var(--bg); }
-  .chat-head { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; padding: .6rem 1rem; border-bottom: 1px solid var(--line); background: var(--panel); flex: none; }
-  .bot-back { display: none; padding: .35rem .55rem; min-height: 36px; text-decoration: none; font-weight: 500; }
-  .chat-head-id { display: flex; align-items: center; gap: .6rem; min-width: 0; flex: 1 1 12rem; }
-  .chat-head-text { min-width: 0; }
-  .chat-head-title { display: flex; align-items: center; gap: .35rem; flex-wrap: wrap; }
-  .chat-head-title h1 { font-size: 15.5px; margin: 0; line-height: 1.2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .chat-head-sub { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: .1rem; }
-  .chat-head-acts { display: flex; align-items: center; gap: .35rem; flex-wrap: wrap; }
-  .chat-head select { width: auto; max-width: 9.5rem; margin: 0; font-size: 12.5px; padding: .28rem .5rem; }
-  .page-pills { display: flex; align-items: center; gap: .35rem; padding: .4rem 1rem; border-bottom: 1px solid var(--line); background: var(--bg-subtle); overflow-x: auto; flex: none; }
-  .page-pill { display: inline-flex; align-items: center; gap: .3rem; padding: .22rem .6rem; border-radius: 999px; border: 1px solid var(--line); background: var(--panel); color: var(--fg-2); font-size: 12px; cursor: pointer; white-space: nowrap; font-family: inherit; }
-  .page-pill:hover { border-color: var(--accent-line); color: var(--fg); }
-  .chat-banner { padding: .45rem 1rem; font-size: 12.5px; background: var(--orange-bg); border-bottom: 1px solid var(--orange-line); color: var(--fg); flex: none; }
-  .chat-progress { margin: 0; padding: 0 1rem; font-size: 12.5px; flex: none; }
+  /* A chat: one slim header row, the thread, the composer. */
+  .bots-main { display: flex; flex-direction: column; min-width: 0; min-height: 0; height: 100%; background: var(--b-canvas); }
+  .chat-head { display: flex; align-items: center; gap: .25rem; min-height: 52px; padding: 0 .6rem 0 .9rem; border-bottom: 1px solid var(--b-hair); background: var(--b-canvas); flex: none; }
+  .chat-back { display: none; }
+  .chat-title { position: relative; flex: 1; min-width: 0; display: flex; flex-direction: column; justify-content: center; }
+  .thread-menu { min-width: 0; }
+  .thread-menu > summary { display: inline-flex; align-items: center; gap: .2rem; max-width: 100%; padding: 1px 4px 1px 0; border-radius: 8px; cursor: pointer; list-style: none; }
+  .thread-menu > summary::-webkit-details-marker { display: none; }
+  .thread-menu > summary:hover > svg { color: var(--b-fg); }
+  .thread-menu h1 { margin: 0; font-size: 17px; font-weight: 600; letter-spacing: -.015em; line-height: 1.25; color: var(--b-fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .thread-menu > summary > svg { flex: none; width: 15px; height: 15px; color: var(--b-muted); transition: transform .15s; }
+  .thread-menu[open] > summary > svg { transform: rotate(180deg); }
+  .thread-pop { position: absolute; top: calc(100% + 8px); left: -4px; z-index: 55; width: max-content; min-width: 15rem; max-width: min(21rem, calc(100vw - 1.5rem));
+    max-height: min(26rem, 70dvh); overflow-y: auto; padding: 6px; border: 1px solid var(--b-hair-strong); border-radius: 14px; background: var(--b-elev); box-shadow: var(--b-pop); }
+  .pop-item { display: flex; align-items: center; gap: .6rem; width: 100%; padding: .5rem .6rem; border: 0; border-radius: 9px; background: none; color: var(--b-fg);
+    font: inherit; font-size: 14px; text-align: left; text-decoration: none; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .pop-item:hover { background: var(--b-hover); color: var(--b-fg); text-decoration: none; }
+  .pop-item[aria-current] { font-weight: 600; }
+  .pop-item[aria-current]::after { content: "✓"; margin-left: auto; color: var(--b-muted); font-weight: 400; }
+  .pop-item svg { width: 16px; height: 16px; flex: none; color: var(--b-muted); }
+  .pop-label { padding: .55rem .6rem .25rem; font-size: 11.5px; font-weight: 500; color: var(--b-muted); }
+  .pop-sep { height: 1px; margin: 4px 2px; background: var(--b-hair); }
+  .chat-sub { display: flex; min-width: 0; font-size: 12px; line-height: 1.35; color: var(--b-muted); overflow: hidden; white-space: nowrap; }
+  .chat-sub > span { overflow: hidden; text-overflow: ellipsis; }
+  .chat-state:empty { display: none; }
+  .chat-state:not(:empty) + .chat-model { display: none; }
+  main[data-turn="running"] .chat-state { color: var(--b-fg-2); animation: bot-breathe 1.8s ease-in-out infinite; }
+  .chat-head-acts { display: flex; align-items: center; gap: 2px; flex: none; }
+  .chat-banner { padding: .5rem 1rem; font-size: 13px; color: var(--b-muted); text-align: center; border-bottom: 1px solid var(--b-hair); flex: none; }
+  .chat-progress { margin: 0; padding: .35rem 1rem 0; font-size: 12.5px; text-align: center; flex: none; }
   .chat-progress:empty { display: none; }
-  .chat-log { flex: 1; overflow-y: auto; padding: 1rem max(1rem, calc((100% - 48rem) / 2)) 1.25rem; display: flex; flex-direction: column; gap: .75rem; }
-  .msg { max-width: min(40rem, 88%); width: fit-content; padding: .6rem .85rem; border-radius: 1rem; border: 1px solid var(--line); background: var(--panel); }
-  .msg.bot { align-self: flex-start; border-bottom-left-radius: .3rem; }
-  .msg.user { align-self: flex-end; background: var(--accent-bg); border-color: var(--accent-line); border-bottom-right-radius: .3rem; }
-  .msg.system { align-self: center; background: var(--bg-subtle); color: var(--muted); font-size: 13px; }
-  .msg.routine { border-left: 3px solid var(--orange-line); }
-  .msg header { display: flex; gap: .5rem; align-items: baseline; font-size: 11.5px; color: var(--muted); margin-bottom: .2rem; }
-  .msg .md { font-size: 14.5px; line-height: 1.5; overflow-wrap: anywhere; }
-  .msg.streaming { border-style: dashed; }
-  .msg.streaming header span::after { content: ""; display: inline-block; width: .45rem; height: .45rem; margin-left: .35rem;
-    border-radius: 50%; background: var(--accent); vertical-align: middle; animation: bot-pulse 1.2s ease-in-out infinite; }
-  @keyframes bot-pulse { 50% { opacity: .25; } }
-  @media (prefers-reduced-motion: reduce) { .msg.streaming header span::after, .bot-dot.running { animation: none; } }
-  .bot-tools { margin-top: .35rem; font-size: 12px; color: var(--muted); }
-  .bot-tools summary { cursor: pointer; }
-  .bot-tools ul { list-style: none; display: flex; flex-wrap: wrap; gap: .3rem; margin: .35rem 0 0; padding: 0; }
-  .tool-pill { padding: .1rem .5rem; border: 1px solid var(--line); border-radius: 999px; background: var(--bg-subtle); }
-  .tool-pill.running { border-color: var(--accent-line); color: var(--fg); }
-  .tool-pill.failed { border-color: var(--orange-line); color: var(--orange); }
-  .live { border-top: 1px dashed var(--line-strong); padding: .45rem 1rem; font-size: 12.5px; max-height: 14rem; overflow-y: auto; background: var(--panel); flex: none; }
-  .live[hidden] { display: none; }
-  .live summary { cursor: pointer; }
 
-  /* Sticky safe-area composer with prominent voice dictation button */
-  .composer-wrap { flex: none; border-top: 1px solid var(--line); background: var(--panel); padding: .6rem .9rem calc(.65rem + env(safe-area-inset-bottom, 0px)); }
-  .composer-row { max-width: 48rem; margin: 0 auto; display: flex; flex-direction: column; gap: .45rem; }
-  .composer-row .attachments { margin: 0; }
-  .composer-input-row { display: flex; flex-wrap: wrap; gap: .45rem; align-items: flex-end; }
-  .composer-input-row textarea { flex: 1; min-width: 0; min-height: 2.75rem; max-height: 11rem; resize: none; padding: .58rem .8rem; border-radius: 1rem; line-height: 1.4; font-size: 15px; margin: 0; }
+  /* The thread: a centered 46rem reading column, borderless. */
+  .chat-log { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 1.5rem max(1.5rem, calc((100% - 46rem) / 2)) 1.5rem; display: flex; flex-direction: column; gap: 1.6rem; }
+  .chat-empty { margin: auto; color: var(--b-muted); font-size: 14.5px; text-align: center; }
+  .msg { position: relative; min-width: 0; max-width: 100%; margin: 0; padding: 0; border: 0; background: none; }
+  .msg.bot { align-self: stretch; }
+  .msg.user { align-self: flex-end; max-width: 72%; }
+  .msg.user > .md { padding: .6rem .95rem; border-radius: 20px; background: var(--b-user); font-size: 15px; line-height: 1.5; color: var(--b-fg); }
+  .msg.system { align-self: center; max-width: 34rem; text-align: center; }
+  .msg.system > .md { font-size: 13px; color: var(--b-muted); }
+  .msg .md { min-width: 0; overflow-wrap: anywhere; }
+  .msg.bot > .md { font-size: 16px; line-height: 1.6; color: var(--b-fg); }
+  .msg .md > :first-child { margin-top: 0; }
+  .msg .md > :last-child { margin-bottom: 0; }
+  .msg .md p, .msg .md ul, .msg .md ol { margin: .75em 0; }
+  .msg .md li { margin: .3em 0; }
+  .msg .md li > p { margin: .3em 0; }
+  .msg .md ul, .msg .md ol { padding-left: 1.4em; }
+  .msg .md strong { font-weight: 650; color: var(--b-fg); }
+  .msg .md h1, .msg .md h2, .msg .md h3, .msg .md h4 { margin: 1.4em 0 .5em; font-weight: 650; letter-spacing: -.015em; line-height: 1.3; }
+  .msg .md h1 { font-size: 1.3em; } .msg .md h2 { font-size: 1.18em; } .msg .md h3, .msg .md h4 { font-size: 1.05em; }
+  .msg .md a { color: var(--b-fg); text-decoration: underline; text-decoration-color: var(--b-hair-strong); text-underline-offset: 3px; }
+  .msg .md a:hover { text-decoration-color: currentColor; }
+  .msg .md code { padding: .12em .38em; border: 0; border-radius: 6px; background: var(--b-surface); color: var(--b-fg-2); font-size: .86em; }
+  .msg .md pre { position: relative; margin: 1em 0; padding: .85rem 1rem; border: 1px solid var(--b-hair); border-radius: 12px; background: var(--b-surface); overflow-x: auto; font-size: 13.5px; line-height: 1.55; }
+  .msg .md pre code { padding: 0; background: none; color: var(--b-fg); font-size: inherit; }
+  .code-copy { position: absolute; top: 6px; right: 6px; height: 26px; padding: 0 .55rem; border: 1px solid var(--b-hair); border-radius: 7px; background: var(--b-elev);
+    color: var(--b-muted); font: inherit; font-size: 11.5px; cursor: pointer; opacity: 0; transition: opacity .12s; }
+  .msg .md pre:hover .code-copy, .code-copy:focus-visible, .code-copy.done { opacity: 1; }
+  .msg .md table { display: block; width: max-content; max-width: 100%; overflow-x: auto; margin: 1em 0; border-collapse: collapse; font-size: 14px; }
+  .msg .md th, .msg .md td { padding: .45rem .75rem; border: 0; border-bottom: 1px solid var(--b-hair); text-align: left; vertical-align: top; }
+  .msg .md th { background: none; color: var(--b-muted); font-weight: 600; font-size: 12.5px; border-bottom-color: var(--b-hair-strong); }
+  .msg .md blockquote { margin: 1em 0; padding-left: .9rem; border-left: 2px solid var(--b-hair-strong); color: var(--b-fg-2); }
+  .msg .md hr { border: 0; border-top: 1px solid var(--b-hair); margin: 1.5em 0; }
+  .msg .md img { max-width: 100%; border-radius: 10px; }
+  .msg .md.thinking { color: var(--b-muted); font-size: 15px; animation: bot-breathe 1.8s ease-in-out infinite; }
+  /* A quiet meta line under each message: who (when not plainly you or the bot), when, Transcript. */
+  .msg-meta { display: flex; align-items: center; gap: .55rem; min-height: 1.1rem; margin-top: .3rem; font-size: 12px; color: var(--b-faint); opacity: 0; transition: opacity .15s; }
+  .msg.user > .msg-meta { justify-content: flex-end; }
+  .msg:hover > .msg-meta, .msg:focus-within > .msg-meta, .msg-meta:has(.msg-who) { opacity: 1; }
+  @media (hover: none) { .msg-meta { opacity: .85; } }
+  .msg-meta a { color: var(--b-muted); text-decoration: none; }
+  .msg-meta a:hover { color: var(--b-fg); text-decoration: underline; }
+  .msg-who { color: var(--b-muted); font-weight: 500; }
+  @keyframes bot-pulse { 50% { opacity: .3; } }
+  @keyframes bot-breathe { 50% { opacity: .55; } }
+  @media (prefers-reduced-motion: reduce) { .bot-dot.running, main[data-turn="running"] .chat-state, .msg .md.thinking, .bot-tools.running .tool-icon, .tool-step.running::before { animation: none; } }
+
+  /* Tool steps: one quiet folded line (T3 Code's "Ran 2 commands ⌄"), details on tap. */
+  .bot-tools { margin: 0 0 .7rem; font-size: 13px; color: var(--b-muted); }
+  .bot-tools > summary { display: inline-flex; align-items: center; gap: .45rem; max-width: 100%; margin-left: -.5rem; padding: .25rem .5rem; border-radius: 8px; cursor: pointer; list-style: none; }
+  .bot-tools > summary::-webkit-details-marker { display: none; }
+  .bot-tools > summary:hover { background: var(--b-hover); color: var(--b-fg-2); }
+  .bot-tools .tool-sum { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .bot-tools .tool-icon { flex: none; }
+  .bot-tools.running .tool-icon { animation: bot-breathe 1.4s ease-in-out infinite; }
+  .bot-tools .chev { flex: none; transition: transform .15s; opacity: .8; }
+  .bot-tools[open] .chev { transform: rotate(180deg); }
+  .bot-tools ul { list-style: none; margin: .3rem 0 0; padding: 0 0 0 .55rem; border-left: 1px solid var(--b-hair); display: grid; gap: .2rem; }
+  .tool-step { position: relative; padding-left: .85rem; font-size: 12.5px; color: var(--b-muted); overflow-wrap: anywhere; }
+  .tool-step::before { content: ""; position: absolute; left: 0; top: .6em; width: 5px; height: 5px; border-radius: 50%; background: var(--b-faint); }
+  .tool-step.running { color: var(--b-fg-2); }
+  .tool-step.running::before { background: var(--b-live); animation: bot-pulse 1.2s ease-in-out infinite; }
+  .tool-step.failed { color: var(--b-stop); }
+  .tool-step.failed::before { background: var(--b-stop); }
+  /* The running agent's own steps, under the thread. */
+  .bots-main > .live { flex: none; padding: 0 max(1.5rem, calc((100% - 46rem) / 2)); }
+  .bots-main > .live[hidden] { display: none; }
+  .live .bot-tools { margin: 0 0 .35rem; }
+  .live [data-live-blocks] { max-height: 13rem; overflow-y: auto; padding: .35rem 0 .2rem .55rem; border-left: 1px solid var(--b-hair); font-size: 12.5px; color: var(--b-fg-2); }
+  .live .live-link { display: inline-block; margin: .3rem 0 0 .55rem; font-size: 12px; color: var(--b-muted); }
+
+  /* One pill composer: + · auto-growing box · mic · round Send (Stop while a turn runs). */
+  .composer-wrap { flex: none; padding: .35rem max(.75rem, calc((100% - 46rem) / 2)) calc(.75rem + env(safe-area-inset-bottom, 0px)); background: var(--b-canvas); }
+  .composer-row { position: relative; max-width: 46rem; margin: 0 auto; }
+  .composer-pill { display: flex; flex-direction: column; padding: 5px; border: 1px solid var(--b-hair-strong); border-radius: 26px; background: var(--b-elev); box-shadow: var(--b-shadow); transition: border-color .15s; }
+  .composer-pill:focus-within { border-color: var(--b-focus); }
+  .composer-row.dropping .composer-pill { border-color: var(--b-focus); border-style: dashed; }
+  .composer-row .attachments { margin: 0; padding: 4px 4px 2px; }
+  .composer-row .attachments:has(.attachment-previews:empty):has(.warn:empty) { display: none; }
+  .composer-row .attachment-chip { width: auto; max-width: 14rem; padding: 4px 4px 4px 4px; border: 1px solid var(--b-hair); border-radius: 14px; background: var(--b-surface); }
+  .composer-row .attachment-previews img, .composer-row .attachment-file { width: 2.3rem; height: 2.3rem; border-radius: 10px; }
+  .composer-row .attachment-remove { width: 1.7rem; height: 1.7rem; border-radius: 50%; font-size: 17px; }
+  .composer-row .attachments .warn { margin: .35rem .4rem 0; font-size: 12.5px; color: var(--b-stop); }
+  .composer-input-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 2px; }
   .composer-input-row > .dictation { flex: 1 0 100%; }
-  .composer-actions { display: flex; align-items: center; gap: .35rem; flex: none; }
+  .composer-attach, .composer-attach .attachment-actions { display: inline-flex; flex: none; }
+  .attach-btn, .composer-actions .mic { display: inline-flex; align-items: center; justify-content: center; width: 38px; height: 38px; min-width: 0; min-height: 0; padding: 0;
+    border: 0; border-radius: 50%; background: none; color: var(--b-fg-2); cursor: pointer; box-shadow: none; transition: background .12s, color .12s; }
+  .attach-btn:hover, .composer-actions .mic:hover { background: var(--b-hover); color: var(--b-fg); border: 0; }
+  .attach-btn svg, .composer-actions .mic svg { width: 20px; height: 20px; }
+  .composer-input-row textarea { flex: 1; min-width: 0; min-height: 38px; max-height: 11rem; margin: 0; padding: 8px 6px; border: 0; border-radius: 0; background: none; box-shadow: none;
+    resize: none; color: var(--b-fg); font-size: 16px; line-height: 1.4; }
+  .composer-input-row textarea:focus { border: 0; box-shadow: none; outline: none; }
+  .composer-input-row textarea::placeholder { color: var(--b-muted); opacity: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .composer-input-row textarea.listening, .composer-input-row textarea.listening:focus { border: 0; box-shadow: none; }
+  .composer-actions { display: flex; align-items: center; gap: 2px; flex: none; }
   .composer-actions[hidden] { display: none; }
-  .composer-actions .mic { display: inline-flex; align-items: center; justify-content: center; min-width: 44px; min-height: 44px; padding: 0; border-radius: 999px; border: 1px solid var(--line); background: var(--bg-subtle); color: var(--fg); }
-  .composer-actions .mic:hover { background: var(--bg-muted); border-color: var(--line-strong); }
-  .composer-actions .mic svg { width: 18px; height: 18px; }
-  .composer-actions .send-btn { min-height: 44px; padding: 0 1rem; border-radius: 999px; font-weight: 600; }
-  .composer-row.dropping { outline: 2px dashed var(--accent-line); outline-offset: 2px; border-radius: var(--radius); }
-  .bot-attachment { display: inline-flex; align-items: center; gap: .4rem; max-width: 100%; margin: .15rem 0; padding: .3rem .5rem;
-    border: 1px solid var(--line); border-radius: var(--control-radius); background: var(--bg-subtle); font-size: 12.5px; vertical-align: middle; }
-  .bot-attachment.missing { color: var(--muted); font-style: italic; }
-  .bot-attachment button.link { border: 0; background: none; padding: 0; color: var(--link); cursor: pointer; font: inherit; text-align: left; overflow-wrap: anywhere; }
-  .bot-attachment img { display: block; max-width: min(18rem, 100%); max-height: 14rem; border-radius: 4px; }
+  .send-btn, .stop-btn { display: inline-flex; align-items: center; justify-content: center; width: 38px; height: 38px; padding: 0; border: 0; border-radius: 50%;
+    background: var(--b-accent); color: var(--b-on-accent); cursor: pointer; transition: background .15s, color .15s, transform .15s; }
+  .send-btn svg, .stop-btn svg { width: 18px; height: 18px; }
+  .send-btn:disabled { cursor: default; opacity: .6; }
+  .composer-row[data-empty] .send-btn { background: var(--b-active); color: var(--b-faint); }
+  .stop-btn { background: color-mix(in srgb, var(--b-stop) 16%, var(--b-elev)); color: var(--b-stop); }
+  .stop-btn:hover { background: color-mix(in srgb, var(--b-stop) 24%, var(--b-elev)); }
+  .stop-btn, .stop-btn[hidden] { display: none; }
+  .composer-row[data-busy][data-empty] .stop-btn:not([hidden]) { display: inline-flex; }
+  .composer-row[data-busy][data-empty] .send-btn { display: none; }
+  .composer-row .dictation.large { gap: .35rem; margin-top: 2px; padding: .2rem .25rem .2rem .7rem; border: 0; border-radius: 20px; background: color-mix(in srgb, var(--red) 9%, var(--b-elev)); }
+  .composer-row .dictation.large .dbtn { min-width: 38px; min-height: 38px; padding: 0; border: 0; background: none; }
+  .composer-row .dictation.large .dbtn.dsend { background: var(--b-accent); color: var(--b-on-accent); }
+  .composer-hint { margin: .4rem 0 0; text-align: center; font-size: 11.5px; color: var(--b-faint); }
+
+  /* Attachments in messages. */
+  .bot-attachment { display: inline-flex; align-items: center; gap: .4rem; max-width: 100%; margin: .15rem 0; padding: .35rem .6rem;
+    border: 1px solid var(--b-hair); border-radius: 10px; background: var(--b-surface); font-size: 13px; vertical-align: middle; }
+  .bot-attachment.missing { color: var(--b-muted); font-style: italic; }
+  .bot-attachment button.link { border: 0; background: none; padding: 0; color: var(--b-fg); cursor: pointer; font: inherit; text-align: left; overflow-wrap: anywhere; }
+  .bot-attachment img { display: block; max-width: min(18rem, 100%); max-height: 14rem; border-radius: 8px; }
   .bot-attachment.image { flex-direction: column; align-items: flex-start; padding: .3rem; }
 
-  /* Inline MCP Apps (flush, no double-nested borders) */
-  .bot-cards { display: flex; flex-direction: column; gap: .55rem; margin-top: .55rem; padding: 0; border: 0; background: transparent; }
-  .bot-mcp-card { margin: 0; padding: 0; border: 0; background: transparent; overflow: visible; }
+  /* MCP Apps, flush in the reading column: an app draws its own one hairline card, so the host adds no frame of its own. */
+  .bot-cards { display: flex; flex-direction: column; gap: .75rem; margin-top: 1rem; padding: 0; border: 0; background: transparent; }
+  .bot-mcp-card { margin: 0; padding: 0; border: 0; background: transparent; }
   .bot-mcp-card iframe.mcp-app-frame { display: block; width: 100%; border: 0; min-height: 84px; height: 180px; background: transparent; transition: height .12s ease-out; }
 
-  /* Slide-over drawers (Workspace drawer & Living Page viewer) and New bot modal */
-  .drawer-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, .36); z-index: 60; display: flex; justify-content: flex-end; }
+  /* Slide-over sheets (Workspace, a living page) and the New bot dialog. */
+  .drawer-backdrop { position: fixed; inset: 0; z-index: 60; display: flex; justify-content: flex-end; background: rgba(0, 0, 0, .32); backdrop-filter: blur(2px); -webkit-backdrop-filter: blur(2px); }
   .drawer-backdrop[hidden] { display: none; }
-  .slide-drawer { width: min(36rem, 94vw); height: 100%; background: var(--panel); border-left: 1px solid var(--line);
-    display: flex; flex-direction: column; box-shadow: -8px 0 28px rgba(0, 0, 0, .18); }
-  .slide-drawer-head { display: flex; align-items: center; gap: .5rem; padding: .75rem 1rem; border-bottom: 1px solid var(--line); flex: none; }
+  .slide-drawer { display: flex; flex-direction: column; width: min(34rem, 100vw); height: 100%; border-left: 1px solid var(--b-hair); background: var(--b-canvas); box-shadow: var(--b-pop); }
+  .slide-drawer-head { display: flex; align-items: center; gap: .5rem; min-height: 52px; padding: env(safe-area-inset-top, 0px) .6rem 0 1.1rem; flex: none; }
   .slide-drawer-head .grow { flex: 1; min-width: 0; }
-  .slide-drawer-head h2 { margin: 0; font-size: 15px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .slide-drawer-head h2 { margin: 0; font-size: 16px; font-weight: 600; letter-spacing: -.01em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .slide-drawer-head .meta { font-size: 12px; color: var(--b-muted); }
   .slide-drawer-body { flex: 1; overflow-y: auto; padding: 0; }
-  .page-drawer-body { flex: 1; overflow-y: auto; padding: 1rem 1.2rem; }
-  .modal-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, .42); z-index: 70; display: flex; align-items: center; justify-content: center; padding: 1rem; }
+  .page-drawer-body { flex: 1; overflow-y: auto; padding: .5rem 1.4rem 2rem; font-size: 16px; line-height: 1.6; }
+  .drawer-acts { display: flex; align-items: center; gap: .15rem; }
+  .text-btn { display: inline-flex; align-items: center; height: 32px; padding: 0 .65rem; border: 0; border-radius: 8px; background: none; color: var(--b-fg-2); font: inherit; font-size: 13.5px; cursor: pointer; text-decoration: none; }
+  .text-btn:hover { background: var(--b-hover); color: var(--b-fg); text-decoration: none; }
+  .modal-backdrop { position: fixed; inset: 0; z-index: 70; display: flex; align-items: center; justify-content: center; padding: 1rem; background: rgba(0, 0, 0, .4); backdrop-filter: blur(2px); -webkit-backdrop-filter: blur(2px); }
   .modal-backdrop[hidden] { display: none; }
-  .bot-modal { width: min(36rem, 100%); max-height: 90dvh; overflow-y: auto; padding: 1.25rem 1.35rem; margin: 0; }
-  .bot-modal-head { display: flex; align-items: center; gap: .5rem; margin-bottom: .85rem; }
-  .bot-modal-head h2 { margin: 0; font-size: 1.1rem; flex: 1; }
-  .starter-pills { display: flex; flex-wrap: wrap; gap: .4rem; margin: .35rem 0 .6rem; }
-  .starter-pill { padding: .32rem .75rem; border-radius: 999px; border: 1px solid var(--line); background: var(--bg-subtle); color: var(--fg); font: inherit; font-size: 13px; cursor: pointer; }
-  .starter-pill:hover { border-color: var(--accent-line); }
-  .starter-pill[aria-pressed="true"] { background: var(--accent-bg); border-color: var(--accent); color: var(--fg); font-weight: 600; }
-  .bot-advanced { margin-top: .85rem; padding-top: .65rem; border-top: 1px solid var(--line); }
-  .bot-advanced > summary { cursor: pointer; font-size: 13px; font-weight: 600; color: var(--fg-2); margin-bottom: .5rem; }
+  .bot-modal { width: min(32rem, 100%); max-height: 90dvh; overflow-y: auto; margin: 0; padding: 1.25rem 1.35rem 1.35rem; border: 1px solid var(--b-hair-strong); border-radius: 20px; background: var(--b-elev); box-shadow: var(--b-pop); }
+  .bot-modal-head { display: flex; align-items: center; gap: .5rem; margin-bottom: .35rem; }
+  .bot-modal-head h2 { margin: 0; font-size: 1.15rem; font-weight: 600; letter-spacing: -.015em; flex: 1; }
+  .bot-modal label:first-of-type { margin-top: .5rem; }
+  .bot-modal .form-actions { display: flex; gap: .5rem; justify-content: flex-end; margin-top: 1.1rem; }
+  .starter-pills { display: flex; flex-wrap: wrap; gap: .4rem; margin: .2rem 0 .6rem; }
+  .starter-pill { padding: .35rem .8rem; border-radius: 999px; border: 1px solid var(--b-hair-strong); background: none; color: var(--b-fg); font: inherit; font-size: 13px; cursor: pointer; }
+  .starter-pill:hover { background: var(--b-hover); }
+  .starter-pill[aria-pressed="true"] { background: var(--b-accent); border-color: var(--b-accent); color: var(--b-on-accent); font-weight: 500; }
+  .bot-advanced { margin-top: .9rem; padding-top: .65rem; border-top: 1px solid var(--b-hair); }
+  .bot-advanced > summary { cursor: pointer; font-size: 13px; font-weight: 500; color: var(--b-muted); margin-bottom: .5rem; }
 
-  /* Inspector tabs & content inside Workspace drawer */
-  .tabs { display: flex; flex-wrap: wrap; gap: .2rem; padding: .4rem .7rem 0; border-bottom: 1px solid var(--line); background: var(--panel); position: sticky; top: 0; z-index: 2; }
-  .tabs button { border: 0; background: none; padding: .48rem .65rem; font: inherit; font-size: 13px; color: var(--muted); border-bottom: 2px solid transparent; cursor: pointer; }
-  .tabs button[aria-selected="true"] { color: var(--fg); border-bottom-color: var(--accent); font-weight: 600; }
-  .panel { padding: .9rem 1rem 1.25rem; }
+  /* Workspace tabs and panels. */
+  .tabs { position: sticky; top: 0; z-index: 2; display: flex; flex-wrap: nowrap; gap: .1rem; overflow-x: auto; padding: 0 .9rem; border-bottom: 1px solid var(--b-hair); background: var(--b-canvas); scrollbar-width: none; }
+  .tabs button { flex: none; border: 0; background: none; padding: .6rem .55rem; font: inherit; font-size: 13.5px; color: var(--b-muted); border-bottom: 2px solid transparent; cursor: pointer; }
+  .tabs button:hover { color: var(--b-fg); }
+  .tabs button[aria-selected="true"] { color: var(--b-fg); border-bottom-color: var(--b-fg); font-weight: 600; }
+  .panel { padding: 1rem 1.1rem 1.5rem; }
   .panel[hidden] { display: none; }
-  .inline-row { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; margin: .4rem 0; }
+  .panel > .meta:first-child { margin-top: 0; }
+  .inline-row { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; margin: .5rem 0; }
   .inline-row input { flex: 1 1 10rem; min-width: 0; width: auto; margin: 0; }
   .inline-row .grow { flex: 1; }
   .caps { display: flex; flex-wrap: wrap; gap: .3rem 1rem; }
-  .file-list { list-style: none; margin: 0 0 .8rem; padding: 0; display: grid; gap: .25rem; }
-  .file-list li { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; font-size: 13px; }
-  .file-list button.link { border: 0; background: none; padding: 0; color: var(--link); cursor: pointer; font: inherit; font-family: var(--mono); font-size: 12.5px; }
-  .living-page { border: 1px solid var(--line); border-radius: var(--radius); padding: .8rem 1rem; margin-top: .5rem; }
+  .file-list { list-style: none; margin: 0 0 .8rem; padding: 0; display: grid; gap: 0; }
+  .file-list li { display: flex; flex-wrap: wrap; gap: .25rem .6rem; align-items: baseline; padding: .5rem 0; border-bottom: 1px solid var(--b-hair); font-size: 13px; }
+  .file-list button.link { border: 0; background: none; padding: 0; color: var(--b-fg); cursor: pointer; font: inherit; font-family: var(--mono); font-size: 12.5px; }
+  .file-list button.link:hover { text-decoration: underline; }
+  .living-page { margin-top: .75rem; padding: .25rem 0 0; font-size: 15.5px; line-height: 1.6; }
   .living-page[hidden] { display: none; }
+  .living-page .page-acts { display: flex; gap: .25rem; margin: 1rem 0 0 -.65rem; }
   .editor textarea { width: 100%; min-height: 16rem; font-family: var(--mono); font-size: 12.5px; }
   .editor[hidden] { display: none; }
   .hits { list-style: none; padding: 0; margin: .5rem 0; display: grid; gap: .4rem; font-size: 13px; }
   .hits mark { background: var(--orange-bg); color: inherit; }
-  .routine { border: 1px solid var(--line); border-radius: var(--radius); padding: .7rem .85rem; margin-bottom: .7rem; }
-  .routine h3 { font-size: 14px; margin: 0; display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; }
-  .routine .acts { display: flex; flex-wrap: wrap; gap: .35rem; margin-top: .5rem; }
-  .routine pre { white-space: pre-wrap; font-size: 12.5px; margin: .4rem 0 0; }
+  .routine { border: 1px solid var(--b-hair); border-radius: 14px; padding: .8rem .95rem; margin-bottom: .75rem; }
+  .routine h3 { font-size: 14.5px; margin: 0; display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; }
+  .routine .acts { display: flex; flex-wrap: wrap; gap: .35rem; margin-top: .6rem; }
+  .routine pre { white-space: pre-wrap; font-size: 12.5px; margin: .45rem 0 0; color: var(--b-fg-2); }
   .gate-row { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; }
   .gate-row input { flex: 1; min-width: 0; }
-  .gate-out { border: 1px solid var(--line); border-radius: var(--radius); padding: .5rem .7rem; margin: .5rem 0; font-size: 13px; }
+  .gate-out { border: 1px solid var(--b-hair); border-radius: 10px; padding: .5rem .7rem; margin: .5rem 0; font-size: 13px; }
   .gate-out p { margin: .2rem 0; }
   .gate-out pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; margin: .2rem 0 0; max-height: 16rem; overflow: auto; }
   .firings { list-style: none; padding: 0; margin: .4rem 0 0; display: grid; gap: .3rem; font-size: 12.5px; }
-  .readonly-note { font-size: 12.5px; color: var(--muted); border: 1px dashed var(--line-strong); border-radius: var(--control-radius); padding: .45rem .6rem; margin: 0 0 .7rem; }
+  .readonly-note { font-size: 12.5px; color: var(--b-muted); border-left: 2px solid var(--b-hair-strong); padding: .15rem 0 .15rem .7rem; margin: 0 0 .8rem; }
   .perm { padding: 1.2rem 1.4rem; }
 
-  /* Mobile (< 860px): full-screen inbox on /bots, full-screen chat + full-height sheet on /bots/{slug} */
+  /* A phone (< 860px): the roster is the whole inbox at /bots; a chat is the whole screen. */
   @media (max-width: 859px) {
     .bots-app { grid-template-columns: minmax(0, 1fr); }
     main[data-page="bots"] .bots-welcome { display: none; }
     main[data-page="bot"] .bots-sidebar { display: none; }
-    .bot-back { display: inline-flex; align-items: center; }
-    .chat-head { padding: .5rem .7rem; }
-    .page-pills { padding: .35rem .7rem; }
-    .chat-log { padding: .75rem .7rem 1rem; }
+    body.bots-chat > .topbar { display: none; }
+    .bots-sidebar { grid-template-rows: auto minmax(0, 1fr) auto; grid-template-areas: "nav title new" "list list list" "search search search"; border-right: 0; background: var(--b-canvas); }
+    .bots-sidebar .bot-star, .bots-sidebar .bot-dot { box-shadow: 0 0 0 2px var(--b-canvas); border-color: var(--b-canvas); }
+    .bots-sidebar-head h1 { position: static; grid-area: title; width: auto; height: auto; overflow: visible; clip: auto; align-self: center; text-align: center; font-size: 16px; font-weight: 600; letter-spacing: -.01em; }
+    .bots-search-wrap { padding: .5rem .9rem calc(.75rem + env(safe-area-inset-bottom, 0px)); background: linear-gradient(transparent, var(--b-canvas) 35%); }
+    .bots-search-pill { height: 46px; padding: 0 1.1rem; background: var(--b-surface); box-shadow: 0 0 0 1px var(--b-hair); }
+    .bots-search-pill input.bots-search { font-size: 16px; }
+    .bots-roster-scroll { padding: .25rem .4rem 1rem; }
+    main[data-page="bots"] .bot-hero { display: flex; flex-direction: column; align-items: center; gap: .55rem; margin: 1.1rem auto 1.6rem; padding: .25rem 1rem; width: max-content; max-width: 100%;
+      color: var(--b-fg); text-decoration: none; border-radius: 18px; }
+    main[data-page="bots"] .bot-hero:hover { text-decoration: none; color: var(--b-fg); }
+    main[data-page="bots"] .bot-hero:active .bot-avatar { transform: scale(.97); }
+    .bot-hero .bot-avatar { position: relative; }
+    .bot-hero .bot-avatar.running::after { content: ""; position: absolute; inset: -5px; border-radius: 50%; border: 2px solid var(--b-live); animation: bot-pulse 1.6s ease-in-out infinite; }
+    .bot-hero .bot-star { right: -1px; bottom: -1px; width: 24px; height: 24px; font-size: 13px; box-shadow: 0 0 0 3px var(--b-canvas); }
+    .bot-hero-name { max-width: 14rem; font-size: 16px; font-weight: 600; letter-spacing: -.01em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .bot-hero-sub { margin-top: -.35rem; font-size: 12.5px; color: var(--b-muted); }
+    main[data-page="bots"]:not([data-searching]) .bot-row.is-primary { display: none; }
+    .bot-row-link { padding: 12px .6rem; }
+    .chat-head { min-height: calc(52px + env(safe-area-inset-top, 0px)); padding: env(safe-area-inset-top, 0px) .35rem 0 .25rem; }
+    .chat-back { display: inline-flex; }
+    .chat-log { padding: 1.1rem 1rem 1.25rem; gap: 1.1rem; }
+    .msg.user { max-width: 78%; }
+    .msg.bot > .md { font-size: 15.5px; }
+    .bots-main > .live { padding: 0 1rem; }
+    .composer-wrap { padding: .3rem .6rem calc(.5rem + env(safe-area-inset-bottom, 0px)); }
     .slide-drawer { width: 100vw; border-left: 0; }
     .modal-backdrop { padding: 0; align-items: flex-end; }
-    .bot-modal { width: 100%; max-height: 92dvh; border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
+    .bot-modal { width: 100%; max-height: 92dvh; border-bottom-left-radius: 0; border-bottom-right-radius: 0; padding-bottom: calc(1.35rem + env(safe-area-inset-bottom, 0px)); }
   }
 </style>
 <script src="/attachments.js" defer></script>
@@ -189,32 +391,26 @@
 </head>
 {{end}}
 
-{{define "botbadges"}}{{/* . is a botRow */}}
-{{if .Primary}}<span class="badge blue">Primary</span>{{end}}
-{{if eq .Label "Running"}}<span class="badge green" data-bot-label>Running</span>{{else if eq .Label "Queued"}}<span class="badge orange" data-bot-label>Queued</span>{{else}}<span class="badge" data-bot-label>{{.Label}}</span>{{end}}
-{{end}}
+{{define "boticon"}}{{/* a 24px outline icon: . is its name */}}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">{{if eq . "back"}}<path d="M19 12H5M11 18l-6-6 6-6"/>{{else if eq . "compose"}}<path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/>{{else if eq . "panel"}}<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M15 4v16"/>{{else if eq . "settings"}}<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/>{{else if eq . "search"}}<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>{{else if eq . "plus"}}<path d="M12 5v14M5 12h14"/>{{else if eq . "chev"}}<path d="m6 9 6 6 6-6"/>{{else if eq . "send"}}<path d="M12 19V5M5 12l7-7 7 7"/>{{else if eq . "close"}}<path d="M18 6 6 18M6 6l12 12"/>{{else if eq . "page"}}<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z"/><path d="M14 3v5h5M9 13h6M9 17h4"/>{{else if eq . "thread"}}<path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12Z"/>{{end}}</svg>{{end}}
+
+{{define "botavatar"}}{{/* .B a botRow, .Size "" or "lg", .Live whether it shows a running ring */}}<span class="bot-avatar tone-{{.B.Tone}}{{with .Size}} {{.}}{{end}}{{if .Live}}{{if eq .B.Label "Running"}} running{{end}}{{end}}">{{.B.Avatar}}</span>{{end}}
 
 {{define "botrosteritem"}}{{/* .B is a botRow, .Now the time, .CurrentID active bot id */}}{{$now := .Now}}{{$cur := .CurrentID}}{{with .B}}
-<li class="bot-row{{if eq .ID $cur}} is-active{{end}}{{if and .UnreadCount (not .Archived)}} has-unread{{end}}" data-bot="{{.Slug}}" data-bot-search="{{.Name}} {{.Slug}} {{.Role}}">
+<li class="bot-row{{if eq .ID $cur}} is-active{{end}}{{if and .UnreadCount (not .Archived)}} has-unread{{end}}{{if .Primary}} is-primary{{end}}" data-bot="{{.Slug}}" data-bot-search="{{.Name}} {{.Slug}} {{.Role}}">
   <a class="bot-row-link" href="{{if .Archived}}/bots/{{.ID}}{{else}}/bots/{{.Slug}}{{end}}"{{if eq .ID $cur}} aria-current="page"{{end}}>
     <span class="bot-avatar-wrap" aria-hidden="true">
-      <span class="bot-avatar">{{.Avatar}}</span>
-      {{if eq .Label "Running"}}<span class="bot-dot running" title="Running"></span>{{else if eq .Label "Queued"}}<span class="bot-dot queued" title="Queued"></span>{{end}}
+      {{template "botavatar" (dict "B" .)}}
+      {{if .Primary}}<span class="bot-star" title="Primary bot">★</span>{{end}}
+      {{if eq .Label "Running"}}<span class="bot-dot running" title="Working"></span>{{else if eq .Label "Queued"}}<span class="bot-dot queued" title="Queued"></span>{{end}}
     </span>
     <span class="bot-row-body">
       <span class="bot-row-top">
         <span class="bot-row-name">{{.Name}}</span>
-        {{if .Primary}}<span class="badge blue">Primary</span>{{end}}
-        <span class="bot-row-time">{{with .LastMessageAt}}{{agoAt $now .}}{{else}}new{{end}}</span>
+        {{with .LastMessageAt}}<span class="bot-row-time">{{inboxAt $now .}}</span>{{end}}
       </span>
-      {{if .LastMessagePreview}}<p class="bot-row-preview">{{if eq .LastMessageRole "user"}}You: {{end}}{{.LastMessagePreview}}</p>{{else if .Role}}<p class="bot-row-preview">{{.Role}}</p>{{end}}
-      <span class="bot-row-meta">
-        {{if and .UnreadCount (not .Archived)}}<span class="badge green unread" title="{{.UnreadCount}} new {{plural .UnreadCount "message" "messages"}} from {{.Name}} since you last opened it" data-unread>{{.UnreadCount}} unread</span>{{end}}
-        {{if eq .Label "Running"}}<span class="badge green">Running</span>{{else if eq .Label "Queued"}}<span class="badge orange">Queued</span>{{end}}
-        <span class="badge tag" title="{{if .ModelGroup}}foreground model group: each turn takes its best eligible model{{else}}foreground model{{end}}">{{.ModelLabel}}</span>
-        <span class="badge">{{.RuntimeLabel}}</span>
-        {{if .ActiveRoutines}}<span class="badge">{{.ActiveRoutines}} {{plural .ActiveRoutines "routine" "routines"}}</span>{{end}}
-        {{if .Pages}}<span class="badge">{{.Pages}} {{plural .Pages "page" "pages"}}</span>{{end}}
+      <span class="bot-row-bottom">
+        {{if eq .Label "Running"}}<span class="bot-row-preview is-live">Working…</span>{{else if .LastMessagePreview}}<span class="bot-row-preview">{{if eq .LastMessageRole "user"}}You: {{end}}{{.LastMessagePreview}}</span>{{else if .Role}}<span class="bot-row-preview">{{.Role}}</span>{{else}}<span class="bot-row-preview">No messages yet</span>{{end}}
+        {{if and .UnreadCount (not .Archived)}}<span class="bot-unread" title="{{.UnreadCount}} new {{plural .UnreadCount "message" "messages"}} from {{.Name}} since you last opened it" aria-label="{{.UnreadCount}} unread {{plural .UnreadCount "message" "messages"}}" data-unread>{{.UnreadCount}}</span>{{end}}
       </span>
     </span>
   </a>
@@ -224,15 +420,22 @@
 {{define "botssidebar"}}{{/* .Active, .Paused, .Archived, .Now, .CurrentID, .OnRoster */}}
 <aside class="bots-sidebar" aria-label="Bot roster">
   <div class="bots-sidebar-head">
+    <span class="bots-nav-slot" aria-hidden="true"></span>
     <h1>Bots</h1>
-    {{if .OnRoster}}<button type="button" class="btn primary sm" data-bots-new aria-expanded="{{if .OpenNew}}true{{else}}false{{end}}" aria-controls="bot-new-modal">+ New bot</button>{{else}}<a class="btn primary sm" href="/bots?new=1">+ New bot</a>{{end}}
+    {{if .OnRoster}}<button type="button" class="icon-btn round" data-bots-new aria-expanded="{{if .OpenNew}}true{{else}}false{{end}}" aria-controls="bot-new-modal" aria-label="New bot" title="New bot">{{template "boticon" "plus"}}</button>{{else}}<a class="icon-btn round" href="/bots?new=1" data-bots-new-link aria-label="New bot" title="New bot">{{template "boticon" "plus"}}</a>{{end}}
   </div>
   <div class="bots-search-wrap">
-    <input type="search" class="bots-search" data-roster-search placeholder="Search bots…" aria-label="Search bots">
+    <label class="bots-search-pill">{{template "boticon" "search"}}<input type="search" class="bots-search" data-roster-search placeholder="Search" aria-label="Search bots" autocomplete="off"></label>
   </div>
   <div class="bots-roster-scroll">
+    {{if .OnRoster}}{{with .Active}}{{$p := index . 0}}{{if $p.Primary}}
+    <a class="bot-hero" href="/bots/{{$p.Slug}}" data-bot-hero aria-label="{{$p.Name}}, your primary bot{{if eq $p.Label "Running"}}, working{{end}}">
+      <span class="bot-avatar-wrap">{{template "botavatar" (dict "B" $p "Size" "lg" "Live" true)}}<span class="bot-star" title="Primary bot">★</span></span>
+      <span class="bot-hero-name">{{$p.Name}}</span>
+      {{if eq $p.Label "Running"}}<span class="bot-hero-sub">Working…</span>{{else if $p.UnreadCount}}<span class="bot-hero-sub">{{$p.UnreadCount}} new</span>{{end}}
+    </a>{{end}}{{end}}{{end}}
     {{if .Active}}<ul class="bot-list" data-roster-list>{{range .Active}}{{template "botrosteritem" (dict "B" . "Now" $.Now "CurrentID" $.CurrentID)}}{{end}}</ul>
-    {{else}}<p class="bots-sidebar-empty">No bots yet. Tap <strong>+ New bot</strong> to make one.</p>{{end}}
+    {{else}}<p class="bots-sidebar-empty">No bots yet. Tap <strong>+</strong> to make one.</p>{{end}}
     {{if .Paused}}<details class="bot-group"><summary>Paused ({{len .Paused}})</summary><ul class="bot-list">{{range .Paused}}{{template "botrosteritem" (dict "B" . "Now" $.Now "CurrentID" $.CurrentID)}}{{end}}</ul></details>{{end}}
     {{if .Archived}}<details class="bot-group"><summary>Archived ({{len .Archived}})</summary><ul class="bot-list">{{range .Archived}}{{template "botrosteritem" (dict "B" . "Now" $.Now "CurrentID" $.CurrentID)}}{{end}}</ul></details>{{end}}
   </div>
@@ -290,28 +493,37 @@
 {{end}}
 
 {{define "bots"}}{{template "botshead" "Bots"}}
-<body class="bots-body">
+<body class="bots-body" data-quiet-whatsnew>
 {{template "top" "/bots"}}
 <main class="bots-app" data-page="bots">
   {{template "botssidebar" (dict "Active" .Active "Paused" .Paused "Archived" .Archived "Now" .Now "CurrentID" "" "OnRoster" true "OpenNew" .OpenNew)}}
   <section class="bots-welcome" aria-label="Bots overview">
     <div class="bots-welcome-card">
       <p id="progress" class="progress"></p>
-      <h2>Intelligence Bots</h2>
-      <p>Pick a bot on the left to chat, or create a new teammate with its own memory, living pages and routines.</p>
+      {{with .Active}}{{$first := index . 0}}
+      <span class="bot-avatar-wrap" aria-hidden="true">{{template "botavatar" (dict "B" $first "Size" "lg")}}{{if $first.Primary}}<span class="bot-star">★</span>{{end}}</span>
+      <h2>{{if $first.Primary}}{{$first.Name}} is ready{{else}}Pick a bot to chat{{end}}</h2>
+      <p>Each bot keeps its own memory, living pages and routines. Open one from the list, or make a new teammate.</p>
       <div class="bots-welcome-acts">
-        {{with .Active}}{{$first := index . 0}}<a class="btn primary" href="/bots/{{$first.Slug}}">Open {{$first.Name}}</a>{{end}}
-        <button type="button" class="btn{{if not .Active}} primary{{end}}" data-bots-new aria-expanded="{{if .OpenNew}}true{{else}}false{{end}}" aria-controls="bot-new-modal">+ New bot</button>
+        <a class="pill-btn solid" href="/bots/{{$first.Slug}}">Open {{$first.Name}}</a>
+        <button type="button" class="pill-btn" data-bots-new aria-expanded="{{if $.OpenNew}}true{{else}}false{{end}}" aria-controls="bot-new-modal">New bot</button>
       </div>
-      <footer title="{{.Version}}" style="margin-top:2rem;">version {{short .Version}}</footer>
+      {{else}}
+      <h2>Make your first bot</h2>
+      <p>A bot is a teammate with its own memory, living pages and routines. Describe it in a sentence.</p>
+      <div class="bots-welcome-acts">
+        <button type="button" class="pill-btn solid" data-bots-new aria-expanded="{{if .OpenNew}}true{{else}}false{{end}}" aria-controls="bot-new-modal">New bot</button>
+      </div>
+      {{end}}
+      <footer class="bots-version" title="{{.Version}}">version {{short .Version}}</footer>
     </div>
   </section>
 
   <div class="modal-backdrop" id="bot-new-modal"{{if not .OpenNew}} hidden{{end}}>
-    <form id="bot-new" class="card form bot-modal" role="dialog" aria-modal="true" aria-labelledby="bot-new-title" data-bot-form="create"{{if .Dictation}} data-dictation="{{.Dictation}}"{{end}}>
+    <form id="bot-new" class="form bot-modal" role="dialog" aria-modal="true" aria-labelledby="bot-new-title" data-bot-form="create"{{if .Dictation}} data-dictation="{{.Dictation}}"{{end}}>
       <div class="bot-modal-head">
         <h2 id="bot-new-title">New bot</h2>
-        <button type="button" class="btn sm ghost" data-bots-new aria-label="Close">Close</button>
+        <button type="button" class="icon-btn" data-bots-new aria-label="Close" title="Close">{{template "boticon" "close"}}</button>
       </div>
       <label for="bot-name">Name</label>
       <input id="bot-name" name="name" required maxlength="200" placeholder="Chief">
@@ -339,7 +551,7 @@
           <div><label for="bot-repourl">Repository URL <span class="meta">(github.com/owner/name)</span></label><input id="bot-repourl" name="repoUrl" class="mono"></div>
         </div>
       </details>
-      <div class="form-actions"><button class="btn primary" type="submit">Create bot</button><button class="btn" type="button" data-bots-new>Cancel</button></div>
+      <div class="form-actions"><button class="pill-btn" type="button" data-bots-new>Cancel</button><button class="pill-btn solid" type="submit">Create bot</button></div>
     </form>
   </div>
 </main>
@@ -348,10 +560,10 @@
 {{end}}
 
 {{define "botmessage"}}{{/* . is a botStreamMessage */}}
-<article class="msg {{.Role}}{{if eq .OriginClass "routine"}} routine{{end}}" data-message-id="{{.ID}}">
-  <header><span>{{if eq .Role "user"}}{{if eq .OriginClass "external_untrusted"}}agent{{else if eq .OriginClass "bot"}}Chief of Staff{{else}}You{{end}}{{else if eq .Role "bot"}}{{if eq .OriginClass "routine"}}Bot · routine{{else}}Bot{{end}}{{else}}System{{end}}</span>{{at .CreatedAt "short"}}</header>
+<article class="msg {{.Role}}{{if eq .OriginClass "routine"}} routine{{end}}" data-message-id="{{.ID}}"{{with .TurnID}} data-turn-id="{{.}}"{{end}}>
   <div class="md">{{trusted .HTML}}</div>
   {{if .Cards}}<div class="bot-cards" data-cards="{{json .Cards}}"></div>{{end}}
+  <footer class="msg-meta">{{if eq .Role "user"}}{{if eq .OriginClass "external_untrusted"}}<span class="msg-who">agent</span>{{else if eq .OriginClass "bot"}}<span class="msg-who">Chief of Staff</span>{{end}}{{else if eq .OriginClass "routine"}}<span class="msg-who">Routine</span>{{end}}{{at .CreatedAt "short"}}</footer>
 </article>
 {{end}}
 
@@ -390,57 +602,55 @@
 {{end}}
 
 {{define "bot"}}{{template "botshead" .Bot.Name}}
-<body class="bots-body">
+<body class="bots-body bots-chat" data-quiet-whatsnew>
 {{template "top" "/bots"}}
-<main class="bots-app" data-page="bot" data-bot-id="{{.Bot.ID}}" data-bot-slug="{{.Bot.Slug}}" data-thread-id="{{.Thread.ID}}" data-after="{{.AfterID}}"{{if .Bot.Archived}} data-archived{{end}}>
+<main class="bots-app" data-page="bot" data-bot-id="{{.Bot.ID}}" data-bot-slug="{{.Bot.Slug}}" data-thread-id="{{.Thread.ID}}" data-after="{{.AfterID}}" data-turn="{{if eq .Bot.Label "Running"}}running{{else if eq .Bot.Label "Queued"}}queued{{end}}"{{if .Bot.Archived}} data-archived{{end}}>
   {{template "botssidebar" (dict "Active" .Active "Paused" .Paused "Archived" .Archived "Now" .Now "CurrentID" .Bot.ID "OnRoster" false "OpenNew" false)}}
 
   <section class="bots-main" aria-label="Chat">
-    <div class="chat-head">
-      <a class="btn ghost sm bot-back" href="/bots" aria-label="Back to Bots">← Bots</a>
-      <div class="chat-head-id">
-        <span class="bot-avatar sm" aria-hidden="true">{{.Bot.Avatar}}</span>
-        <div class="chat-head-text">
-          <div class="chat-head-title">
-            <h1>{{.Bot.Name}}</h1>
-            {{template "botbadges" .Bot}}
+    <header class="chat-head">
+      <a class="icon-btn chat-back" href="/bots" aria-label="Back to Bots" title="Back to Bots">{{template "boticon" "back"}}</a>
+      <div class="chat-title">
+        <details class="thread-menu" data-thread-menu>
+          <summary title="Threads, New chat and living pages"><h1>{{.Bot.Name}}</h1>{{template "boticon" "chev"}}<span class="sr-only">: threads</span></summary>
+          <div class="thread-pop">
+            {{if not .Bot.Archived}}<button type="button" class="pop-item" data-new-thread>{{template "boticon" "compose"}}New chat</button><div class="pop-sep"></div>{{end}}
+            <div class="pop-label">Threads</div>
+            {{range .Threads}}<a class="pop-item" href="/bots/{{$.Bot.Slug}}?thread={{.ID}}" data-thread-link{{if eq .ID $.Thread.ID}} aria-current="true"{{end}}>{{template "boticon" "thread"}}{{.Name}}</a>{{end}}
+            {{if .Pages}}<div class="pop-sep"></div><div class="pop-label">Living pages</div>
+            {{range .Pages}}<button type="button" class="pop-item" data-open-page="{{.PageName}}" data-page-path="{{.Path}}" data-page-url="/bots/{{$.Bot.Slug}}/pages/{{.PageName}}">{{template "boticon" "page"}}{{.PageName}}</button>{{end}}{{end}}
           </div>
-          <div class="chat-head-sub">
-            <span id="bot-state" role="status">{{.Bot.Label}}</span> · <span{{if not .Bot.ModelGroup}} class="mono"{{end}} title="foreground model{{if .Bot.ModelGroup}} group{{end}}">{{.Bot.ModelLabel}}</span> · {{.Bot.RuntimeLabel}}{{if .Bot.Host}} on {{.Bot.Host}}{{end}}
-          </div>
-        </div>
+        </details>
+        <div class="chat-sub"><span class="chat-state" id="bot-state" role="status">{{if eq .Bot.Label "Running"}}Working…{{else if ne .Bot.Label "Idle"}}{{.Bot.Label}}{{end}}</span><span class="chat-model{{if not .Bot.ModelGroup}} mono{{end}}" title="foreground model{{if .Bot.ModelGroup}} group{{end}}">{{.Bot.ModelLabel}}</span></div>
       </div>
       <div class="chat-head-acts">
-        <select id="bot-thread" aria-label="Thread" data-thread-switch>{{range .Threads}}<option value="{{.ID}}"{{if eq .ID $.Thread.ID}} selected{{end}}>{{.Name}}</option>{{end}}</select>
-        <button type="button" class="btn sm" data-new-thread title="New thread: start a fresh conversation; the bot keeps its memory">New chat</button>
-        <button type="button" class="btn sm" data-cancel-turn hidden>Cancel turn</button>
-        <button type="button" class="btn sm" data-workspace-toggle aria-expanded="false" aria-controls="bot-workspace-drawer" title="Open Pages, Memory, Skills, Routines &amp; Settings">Workspace</button>
+        {{if not .Bot.Archived}}<button type="button" class="icon-btn" data-new-thread aria-label="New chat" title="New chat: a fresh conversation; the bot keeps its memory">{{template "boticon" "compose"}}</button>{{end}}
+        <button type="button" class="icon-btn" data-workspace-toggle aria-expanded="false" aria-controls="bot-workspace-drawer" aria-label="Workspace" title="Workspace: pages, memory, skills and routines">{{template "boticon" "panel"}}{{if or .Pages .Routines}}<span class="icon-dot" aria-hidden="true"></span>{{end}}</button>
+        <button type="button" class="icon-btn" data-workspace-tab="settings" aria-controls="bot-workspace-drawer" aria-label="Bot settings" title="Bot settings">{{template "boticon" "settings"}}</button>
       </div>
-    </div>
+    </header>
 
-    {{if .Pages}}
-    <div class="page-pills" aria-label="Living pages">
-      {{range .Pages}}<button type="button" class="page-pill" data-open-page="{{.PageName}}" data-page-path="{{.Path}}" data-page-url="/bots/{{$.Bot.Slug}}/pages/{{.PageName}}">📄 {{.PageName}}</button>{{end}}
-    </div>
-    {{end}}
-
-    {{if .Bot.Archived}}<div class="chat-banner">This bot is archived: its history stays readable, and it takes no more turns.</div>{{else if eq .Bot.Status "paused"}}<div class="chat-banner">This bot is paused: messages wait until you resume it (Workspace → Settings).</div>{{end}}
+    {{if .Bot.Archived}}<div class="chat-banner">This bot is archived: its history stays readable, and it takes no more turns.</div>{{else if eq .Bot.Status "paused"}}<div class="chat-banner">This bot is paused: messages wait until you resume it (Settings).</div>{{end}}
     <p id="progress" class="progress chat-progress"></p>
 
     <div class="chat-log" id="bot-chat" aria-live="polite">
-      {{range .Messages}}{{template "botmessage" .}}{{else}}<p class="meta" data-empty-chat>No messages in this thread yet. Say hello.</p>{{end}}
+      {{range .Messages}}{{template "botmessage" .}}{{else}}<p class="chat-empty" data-empty-chat>No messages in this thread yet. Say hello.</p>{{end}}
     </div>
 
-    <div class="live" id="bot-live" hidden><details><summary class="meta"><span data-live-label>Working</span> · steps so far · <a data-live-link href="#" target="_blank" rel="noopener">live transcript</a></summary><div data-live-blocks></div></details></div>
+    <div class="live" id="bot-live" hidden><details class="bot-tools running"><summary><svg class="tool-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 17l6-6-6-6M12 19h8"/></svg><span class="tool-sum"><span data-live-label>Working</span> · live transcript</span><svg class="chev" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></summary><div data-live-blocks></div><a class="live-link" data-live-link href="#" target="_blank" rel="noopener">Open the live transcript</a></details></div>
 
     <div class="composer-wrap">
-      <form id="bot-composer" class="composer-row"{{if .Dictation}} data-dictation="{{.Dictation}}"{{end}}>
-        {{if not .Bot.Archived}}<div class="attachments" id="bot-attachments"></div>{{end}}
-        <div class="composer-input-row">
-          <textarea name="text" id="bot-text" rows="1" placeholder="Message {{.Bot.Name}} (Enter sends, Shift+Enter for a new line; drop or paste files)"{{if .Bot.Archived}} disabled{{end}}></textarea>
-          <div class="composer-actions" id="bot-composer-actions">
-            {{if .Dictation}}{{template "dictationbutton"}}{{end}}
-            <button class="btn primary send-btn" type="submit"{{if .Bot.Archived}} disabled{{end}}>Send</button>
+      <form id="bot-composer" class="composer-row" data-empty{{if .Dictation}} data-dictation="{{.Dictation}}"{{end}}>
+        <div class="composer-pill">
+          {{if not .Bot.Archived}}<div class="attachments" id="bot-attachments"></div>{{end}}
+          <div class="composer-input-row">
+            <span class="composer-attach" id="bot-attach-slot"></span>
+            <textarea name="text" id="bot-text" rows="1" placeholder="Message {{.Bot.Name}}…" data-short-placeholder="Ask anything" aria-label="Message {{.Bot.Name}}" title="Enter sends · Shift+Enter adds a line · drop or paste files"{{if .Bot.Archived}} disabled{{end}}></textarea>
+            <div class="composer-actions" id="bot-composer-actions">
+              {{if .Dictation}}{{template "dictationbutton"}}{{end}}
+              <button class="send-btn" type="submit" aria-label="Send" title="Send (Enter)"{{if .Bot.Archived}} disabled{{end}}>{{template "boticon" "send"}}</button>
+              <button type="button" class="stop-btn" data-cancel-turn hidden aria-label="Stop" title="Stop the running turn"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor"/></svg></button>
+            </div>
           </div>
         </div>
       </form>
@@ -450,15 +660,15 @@
   <div class="drawer-backdrop" id="bot-workspace-drawer" hidden>
     <aside class="slide-drawer inspector" role="dialog" aria-modal="true" aria-label="Workspace and bot info">
       <div class="slide-drawer-head">
-        <div class="grow"><h2>{{.Bot.Name}} · Workspace</h2></div>
-        <button type="button" class="btn sm ghost" data-workspace-close aria-label="Close workspace">Close</button>
+        <div class="grow"><h2>{{.Bot.Name}}</h2><div class="meta">{{.Bot.ModelLabel}}{{if .Bot.Host}} · {{.Bot.Host}}{{end}}</div></div>
+        <button type="button" class="icon-btn" data-workspace-close aria-label="Close workspace" title="Close">{{template "boticon" "close"}}</button>
       </div>
       <div class="slide-drawer-body">
         <div class="tabs" role="tablist">
-          <button type="button" role="tab" data-tab="pages" aria-selected="true">Pages ({{len .Pages}})</button>
+          <button type="button" role="tab" data-tab="pages" aria-selected="true">Pages{{with .Pages}} · {{len .}}{{end}}</button>
           <button type="button" role="tab" data-tab="memory" aria-selected="false">Memory</button>
-          <button type="button" role="tab" data-tab="skills" aria-selected="false">Skills ({{len .Skills}})</button>
-          <button type="button" role="tab" data-tab="routines" aria-selected="false">Routines ({{len .Routines}})</button>
+          <button type="button" role="tab" data-tab="skills" aria-selected="false">Skills{{with .Skills}} · {{len .}}{{end}}</button>
+          <button type="button" role="tab" data-tab="routines" aria-selected="false">Routines{{with .Routines}} · {{len .}}{{end}}</button>
           <button type="button" role="tab" data-tab="settings" aria-selected="false">Settings</button>
         </div>
 
@@ -469,7 +679,7 @@
               <a class="meta" href="/bots/{{$.Bot.Slug}}/pages/{{.PageName}}">permalink</a></li>{{end}}
           </ul>
           {{range $i, $p := .Pages}}<article class="living-page md" data-page-name="{{$p.PageName}}"{{if $i}} hidden{{end}}>{{$p.HTML}}
-            <p class="meta"><button type="button" class="btn sm" data-file-path="{{$p.Path}}">Edit</button> <a href="/bots/{{$.Bot.Slug}}/pages/{{$p.PageName}}">permalink</a></p></article>{{end}}
+            <div class="page-acts"><button type="button" class="text-btn" data-file-path="{{$p.Path}}">Edit</button><a class="text-btn" href="/bots/{{$.Bot.Slug}}/pages/{{$p.PageName}}">Permalink</a></div></article>{{end}}
           {{else}}<p class="meta">No living pages yet. Ask the bot to keep one, or write one.</p>{{end}}
           <div class="inline-row"><input data-new-file="pages" placeholder="new page name" aria-label="New page name" class="mono"><button class="btn sm" type="button" data-new-file-go="pages">New page</button></div>
         </div>
@@ -554,8 +764,11 @@
           <h2 id="bot-page-drawer-title" data-drawer-title>Living Page</h2>
           <div class="meta mono" data-drawer-path></div>
         </div>
-        <a class="btn sm" data-drawer-link href="#" target="_blank" rel="noopener">Open page</a>
-        <button type="button" class="btn sm ghost" data-drawer-close aria-label="Close">Close</button>
+        <div class="drawer-acts">
+          <button type="button" class="text-btn" data-drawer-edit hidden>Edit</button>
+          <a class="text-btn" data-drawer-link href="#" target="_blank" rel="noopener">Permalink</a>
+          <button type="button" class="icon-btn" data-drawer-close aria-label="Close" title="Close">{{template "boticon" "close"}}</button>
+        </div>
       </div>
       <div class="page-drawer-body md" data-drawer-body></div>
     </aside>

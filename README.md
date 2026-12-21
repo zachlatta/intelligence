@@ -5263,14 +5263,19 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 **Pages** (`internal/web/bots_pages.go`, `bots.html`, `ts/bots.ts` and `ts/bots/`), read through
 the account's read-only role, writing only through the routes above:
 
-- `/bots`, Bots in the page switcher (⌘8): the roster from `bot_status`, the primary bot first
-  with its badge, then the active ones; paused and archived ones fold below. Each shows its emoji
-  (`bots.emoji`, at most 16 characters), name, slug, role, what it is doing (`Idle`, `Queued`,
-  `Running`), its newest message's first line and when (`last_message_preview`,
-  `last_message_at`), its active routines, living pages (`pages`), foreground model (its model group's
-  name, `bot_status.model_group`, or `provider/model`), runtime
-  (`V1 Paseo` or `V2 Container`) and, when it has replied since it was last opened, how many
-  messages are unread (`bot_status.unread_count`). The **Bots** menu item, and the page switcher
+- `/bots`, Bots in the page switcher (⌘8): the roster from `bot_status`, read like a messaging
+  inbox: the primary bot first (a gold ★ on its avatar; on a phone, a large avatar at the top of
+  the inbox that opens its chat), then the active ones, the one with the newest message first;
+  paused and archived ones fold below. Each row shows only its avatar (`bots.emoji`, at most 16
+  characters, or its name's first letter, on a colour kept from its slug; a pulsing dot while it
+  works), name, when its newest message came (`last_message_at`, as "Just now", "2m",
+  "Yesterday" or a weekday, in the reader's own days), that message's first line
+  (`last_message_preview`; `Working…` while a turn runs) and, when it has replied since it was
+  last opened, how many messages are unread (`bot_status.unread_count`); its models, runtime,
+  routines and pages are in its chat's Workspace, not the list. A search pill filters it (at the
+  foot of a phone's screen). The page switcher is a round button in the roster's corner, and the
+  What's New note stays off the Bots pages (`data-quiet-whatsnew`; the switcher keeps its dot).
+  The **Bots** menu item, and the page switcher
   beside the proposals count, show how many bots have unread messages, on every page. New bot opens a form: a preset (Blank, Chief of staff,
   Personal Engineering Manager, Home Monitor, Host / Ops Assistant) fills in a stored template,
   an emoji and a role; then the slug (from the name), host, foreground and background models
@@ -5281,12 +5286,18 @@ the account's read-only role, writing only through the routes above:
   notifications, push to feeds, the agents' mailbox, and last, opt-in, write shared skills; the
   read-only `pdw_read` and `skills_read` checked), notifications and quiet hours. It sends `POST
   /api/bots`.
-- `/bots/{slug}` (`?thread=`; an archived bot by its id, read-only): the chat beside an
-  inspector. The chat shows the thread's last 100 messages, Markdown rendered (raw HTML shown as
+- `/bots/{slug}` (`?thread=`; an archived bot by its id, read-only): the chat beside the roster
+  (on a phone, the whole screen, with a back arrow to `/bots`). One slim header row names the bot,
+  with a ▾ menu of its threads, New chat and its living pages, a quiet second line (its model, or
+  `Working…` while a turn runs) and three icons: New chat, Workspace and Settings. The chat shows the thread's last 100 messages, Markdown rendered (raw HTML shown as
   text) with local times, then follows `GET /api/bots/{id}/stream`: new messages, what the bot is
-  doing, and the running turn's agent's activity, with a link to its live transcript. While a turn
-  runs, its reply appears at the foot of the chat as its agent writes it, in a live bubble with
-  its tool steps (the newest named, the rest behind it); the posted reply takes its place. A
+  doing, and the running turn's agent's activity, with a link to its live transcript. The bot's
+  replies are prose straight on the page in a centered reading column (code blocks with a Copy
+  button, tables that scroll sideways), yours sit in a tinted bubble, and each has a quiet line
+  under it with its time and, once its turn's agent is known, a Transcript link. While a turn
+  runs, its reply appears at the foot of the chat as its agent writes it, its tool steps folded
+  into one line above it ("Searching PDW · 3 steps", open on a tap); the posted reply takes its
+  place. A
   message's attachments show where its references were: an image as a preview that opens the full
   image, any other file as its name, which downloads it; the page reads their bytes through
   `/api/sql` (`attachments`), a file's only when it is downloaded. Standard MCP App invocations
@@ -5298,13 +5309,16 @@ the account's read-only role, writing only through the routes above:
   forward read-only `query` calls through `/api/sql` and `ui/message` thread replies; external /
   PDW MCP Apps run in an opaque-origin sandbox (`sandbox="allow-scripts allow-forms"`), forward
   `tools/call` strictly to app-visible read-only tools via `POST /api/bots/mcp/tools/call`, and
-  confirm before opening external links. Living Pages stay accessible from the Living Page pills
-  above chat, the slide-over Workspace drawer, and `/bots/{slug}/pages/{name}` permalinks. Its composer (Enter sends, Shift+Enter
-  adds a new line, ⌘/Ctrl+Enter also sends; on touch-only devices Enter keeps its newline; with the
-  shared file and image picker: **＋ Attach**, drop or paste, with or without words, and dictation
-  where it is set up) posts to `.../messages`; New thread starts
-  a fresh conversation (the bot keeps its files, so its memory); a switcher moves between threads;
-  Cancel turn cancels the running turn, else the oldest queued one. Opening the page, and each
+  confirm before opening external links. Living Pages open from the header's ▾ menu in a reader
+  sheet (with Edit and Permalink), from the slide-over Workspace drawer, and at
+  `/bots/{slug}/pages/{name}` permalinks. Its composer is one rounded pill (Enter sends,
+  Shift+Enter adds a new line, ⌘/Ctrl+Enter also sends; on touch-only devices Enter keeps its
+  newline): a round **+** that attaches images or files (its label names the limits; drop or paste
+  works too, with or without words, and picked files sit as chips inside the pill), the box, the
+  microphone where dictation is set up, and a round Send; it posts to `.../messages`. While a turn
+  can be cancelled and the box is empty, Send becomes a round Stop, which cancels the running
+  turn, else the oldest queued one. New chat starts a fresh conversation (the bot keeps its files,
+  so its memory). Opening the page, and each
   reply that arrives while it is in view and focused (else once it is), marks the bot read
   (`POST /api/bots/{id}/read`). A bot's notices (`bot_reply`, `bot_alert`, `bot_routine_paused`)
   link to `/bots/<slug>`, so tapping one opens its chat. The inspector's tabs:
@@ -5554,7 +5568,7 @@ what's new and Dismiss.
   signed in, with `host-1` reporting, plus the rows in `SEED=<file.sql>`; the page loads in headless
   Chromium (Playwright through uv), clicks `CLICK` (a CSS selector) first if given, for a panel
   the page opens on a click, and saves as a PNG, cropped to `SELECTOR` if given, failing over
-  1.5 MiB.
+  1.5 MiB; `SCHEME=dark` shows it in the dark theme (light by default).
 - `make preflight` fails when the branch changes a page template, style sheet, browser script or
   image under `internal/web` without a new entry or a `What's-New: none (<why>)` commit trailer,
   and when a new entry's demo is missing or over 1.5 MiB.

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { installDom, loadTSModule, type DomEnv } from "./testutil/dom.ts";
 import { FakeEventSource } from "./testutil/eventsource.ts";
-import { mountBotChat, type BotChat } from "./bots/chat.ts";
+import { addCopyButtons, mountBotChat, type BotChat } from "./bots/chat.ts";
 import { fillRoutineForm, mountInspector, newRoutineForm, selectTab } from "./bots/inspector.ts";
 import { gateTestView, mountGateTests } from "./bots/gatetest.ts";
 import { mountRoster } from "./bots/roster.ts";
@@ -11,9 +11,11 @@ import {
   botPatch,
   botSpec,
   cancelTarget,
+  headerStatus,
   HIT_START,
   HIT_STOP,
   highlightSegments,
+  inboxTime,
   matchesRosterFilter,
   MessageLog,
   newFilePath,
@@ -25,6 +27,7 @@ import {
   sqlLiteral,
   stateText,
   streamURL,
+  toolSummary,
   type BotFormValues,
 } from "./bots/logic.ts";
 import type { BotGateTest, BotStreamMessage, BotStreamState } from "./api/types.gen.ts";
@@ -138,6 +141,34 @@ describe("logic", () => {
     expect(stateText({ label: "Idle", agentStatus: "", queuedTurns: 0 })).toBe("Idle");
   });
 
+  test("headerStatus is the chat header's quiet line: nothing when idle, Working… while it runs", () => {
+    expect(headerStatus({ label: "Idle", agentStatus: "", queuedTurns: 0 })).toBe("");
+    expect(headerStatus({ label: "Running", agentStatus: "running", queuedTurns: 0 })).toBe("Working…");
+    expect(headerStatus({ label: "Running", agentStatus: "", queuedTurns: 0 })).toBe("Working…");
+    expect(headerStatus({ label: "Queued", agentStatus: "", queuedTurns: 2 })).toBe("Queued (2)");
+    expect(headerStatus({ label: "Paused", agentStatus: "", queuedTurns: 0 })).toBe("Paused");
+  });
+
+  test("inboxTime says when, like a messaging inbox, in the reader's own days", () => {
+    const now = new Date(2026, 11, 21, 15, 0, 0); // a Monday, local
+    expect(inboxTime(new Date(now.getTime() - 20_000), now)).toBe("Just now");
+    expect(inboxTime(new Date(now.getTime() + 60_000), now)).toBe("Just now");
+    expect(inboxTime(new Date(now.getTime() - 2 * 60_000), now)).toBe("2m");
+    expect(inboxTime(new Date(now.getTime() - 3 * 3600_000), now)).toBe("3h");
+    expect(inboxTime(new Date(2026, 11, 20, 23, 0), now)).toBe("Yesterday");
+    expect(inboxTime(new Date(2026, 11, 19, 9, 0), now)).toBe("Saturday");
+    expect(inboxTime(new Date(2026, 11, 2, 9, 0), now)).toBe("Dec 2");
+    expect(inboxTime(new Date(2025, 11, 2, 9, 0), now)).toBe("Dec 2, 2025");
+  });
+
+  test("toolSummary is one quiet line for a turn's tool steps", () => {
+    const t = (label: string, status: string) => ({ seq: 1, tool: "Bash", label, status });
+    expect(toolSummary([])).toBe("");
+    expect(toolSummary([t("Reading MEMORY.md", "completed")])).toBe("Reading MEMORY.md");
+    expect(toolSummary([t("Reading MEMORY.md", "completed"), t("Searching PDW", "running")])).toBe("Searching PDW · 2 steps");
+    expect(toolSummary([t("Reading MEMORY.md", "completed"), t("Searching PDW", "completed")])).toBe("Ran 2 steps · Searching PDW");
+  });
+
   test("MessageLog and streamURL", () => {
     const log = new MessageLog([1, 2]);
     expect(log.add(2)).toBe(false);
@@ -149,12 +180,15 @@ describe("logic", () => {
 });
 
 const PAGE = `<main data-page="bot" data-bot-id="b-1" data-bot-slug="chief" data-thread-id="th-1" data-after="5">
-  <span data-bot-label class="badge">Idle</span>
-  <select data-thread-switch><option value="th-1">Main</option><option value="th-2">Other</option></select>
-  <button data-new-thread>New thread</button><span id="bot-state">Idle</span><button data-cancel-turn hidden>Cancel turn</button>
-  <div id="bot-chat"><article class="msg user" data-message-id="5"><div class="md"><p>hi</p></div></article></div>
+  <details data-thread-menu><summary><h1>Chief</h1></summary>
+    <button type="button" data-new-thread>New chat</button>
+    <a data-thread-link href="/bots/chief?thread=th-1" aria-current="true">Main</a><a data-thread-link href="/bots/chief?thread=th-2">Other</a></details>
+  <button type="button" data-new-thread aria-label="New chat"></button><span id="bot-state"></span>
+  <div id="bot-chat"><article class="msg user" data-message-id="5"><div class="md"><p>hi</p></div></article>
+    <article class="msg bot" data-message-id="4" data-turn-id="t-0"><div class="md"><p>earlier</p></div><footer class="msg-meta"></footer></article></div>
   <div id="bot-live" hidden><span data-live-label></span><a data-live-link href="#">live</a><div data-live-blocks></div></div>
-  <form id="bot-composer"><textarea name="text"></textarea><button type="submit">Send</button><div id="bot-attachments"></div></form>
+  <form id="bot-composer" data-empty><div id="bot-attachments"></div><span id="bot-attach-slot"></span><textarea name="text"></textarea>
+    <button type="submit" class="send-btn">Send</button><button type="button" class="stop-btn" data-cancel-turn hidden>Stop</button></form>
   <div class="tabs"><button data-tab="pages" aria-selected="true"></button><button data-tab="memory" aria-selected="false"></button></div>
   <div data-panel="pages"></div><div data-panel="memory" hidden></div>
   <form data-routine-form><input name="id"><input name="name"><textarea name="instructions"></textarea>
@@ -210,11 +244,18 @@ describe("chat", () => {
     es().emit("message", msg(6, "bot", "<p>again</p>"), "v1:6");
     es().emit("message", msg(7, "bot", "<p>other thread</p>", "th-2"), "v1:7");
     const shown = [...document.querySelectorAll("#bot-chat [data-message-id]")].map((e) => (e as HTMLElement).dataset.messageId);
-    expect(shown).toEqual(["5", "6"]);
+    expect(shown).toEqual(["5", "4", "6"]);
     const last = document.querySelector('#bot-chat [data-message-id="6"]') as HTMLElement;
     expect(last.className).toBe("msg bot");
     expect(last.querySelector("strong")?.textContent).toBe("Two");
     expect(last.querySelector("time")?.getAttribute("datetime")).toBe("2026-12-20T12:00:00Z");
+    // borderless editorial: no banner header, a quiet meta line under the prose
+    expect(last.querySelector("header")).toBeNull();
+    expect(last.lastElementChild?.className).toBe("msg-meta");
+    expect(last.querySelector(".msg-meta")?.textContent).not.toContain("Bot");
+    // a message from the Chief of Staff (a bot speaking as the owner) says who
+    es().emit("message", { ...msg(8, "user", "<p>delegated</p>"), originClass: "bot" }, "v1:8");
+    expect(document.querySelector('[data-message-id="8"] .msg-who')?.textContent).toBe("Chief of Staff");
   });
 
   test("a running turn shows its state, live activity and Cancel turn", () => {
@@ -223,11 +264,13 @@ describe("chat", () => {
     es().emit("bot", state({ label: "Queued", queuedTurns: 1 }));
     expect(document.getElementById("bot-state")?.textContent).toBe("Queued");
     expect((document.querySelector("[data-cancel-turn]") as HTMLElement).hidden).toBe(false);
+    expect(document.getElementById("bot-composer")?.hasAttribute("data-busy")).toBe(true);
     es().emit("bot", state({ label: "Running", activeTurnId: "t-1", activeTurnStatus: "running", host: "host-1", agentId: "a-1",
       agentStatus: "running", agentUrl: "/hosts/host-1/agents/a-1" }));
     expect((document.getElementById("bot-live") as HTMLElement).hidden).toBe(false);
     expect(document.querySelector("[data-live-link]")?.getAttribute("href")).toBe("/hosts/host-1/agents/a-1");
-    expect(document.querySelector("[data-bot-label]")?.textContent).toBe("Running");
+    expect(document.getElementById("bot-state")?.textContent).toBe("Working…");
+    expect((document.querySelector("main") as HTMLElement).dataset.turn).toBe("running");
     es().emit("blocks", { agentId: "a-1", epoch: "e", from: 1, reset: true, truncated: false, url: "", blocks: [
       { seq: 1, at: null, kind: "assistant", html: "<p>Looking</p>" }, { seq: 2, at: null, kind: "tools", html: "<p>tool running</p>" }] });
     es().emit("blocks", { agentId: "a-1", epoch: "e", from: 2, reset: false, truncated: false, url: "", blocks: [
@@ -238,6 +281,46 @@ describe("chat", () => {
     expect((document.querySelector("[data-cancel-turn]") as HTMLElement).hidden).toBe(false); // the queued turn is still listed
     es().emit("turns", { turns: [] });
     expect((document.querySelector("[data-cancel-turn]") as HTMLElement).hidden).toBe(true);
+    expect(document.getElementById("bot-composer")?.hasAttribute("data-busy")).toBe(false);
+    expect(document.getElementById("bot-state")?.textContent).toBe("");
+    expect((document.querySelector("main") as HTMLElement).dataset.turn).toBe("");
+  });
+
+  test("a code block gets one quiet Copy button that copies its code", async () => {
+    let copied = "";
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (t: string) => { copied = t; } } });
+    es().emit("message", msg(9, "bot", "<pre><code>make test\n</code></pre>"), "v1:9");
+    const el = document.querySelector('[data-message-id="9"]') as HTMLElement;
+    addCopyButtons(el);
+    const buttons = el.querySelectorAll<HTMLButtonElement>("pre .code-copy");
+    expect(buttons.length).toBe(1);
+    buttons[0]?.click();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(copied).toBe("make test\n");
+    expect(buttons[0]?.textContent).toBe("Copied");
+  });
+
+  test("a finished turn's reply gets a quiet Transcript link to its agent", () => {
+    const turn = { id: "t-0", kind: "message", status: "succeeded", outcome: "", error: "", summary: "", routineName: "",
+      host: "host-1", agentId: "a-0", agentUrl: "/hosts/host-1/agents/a-0", createdAt: "2026-12-20T12:00:00Z", finishedAt: null };
+    es().emit("turns", { turns: [turn] });
+    es().emit("turns", { turns: [turn] });
+    const links = document.querySelectorAll('[data-message-id="4"] .msg-meta a[data-transcript]');
+    expect(links.length).toBe(1);
+    expect(links[0]?.getAttribute("href")).toBe("/hosts/host-1/agents/a-0");
+    expect(links[0]?.textContent).toBe("Transcript");
+  });
+
+  test("the round Send button dims while the box is empty, and Stop stands in for it while a turn runs", () => {
+    const form = document.getElementById("bot-composer") as HTMLFormElement;
+    const box = form.querySelector("textarea") as HTMLTextAreaElement;
+    expect(form.hasAttribute("data-empty")).toBe(true);
+    box.value = "steer it";
+    box.dispatchEvent(new Event("input"));
+    expect(form.hasAttribute("data-empty")).toBe(false);
+    box.value = " ";
+    box.dispatchEvent(new Event("input"));
+    expect(form.hasAttribute("data-empty")).toBe(true);
   });
 
   test("a running turn's reply streams into a live bubble with its tool steps, and its posted reply replaces it", () => {
@@ -253,9 +336,16 @@ describe("chat", () => {
     live = document.querySelector('#bot-chat [data-live-turn="t-1"]') as HTMLElement;
     expect(document.querySelectorAll("#bot-chat [data-live-turn]").length).toBe(1);
     expect(live.querySelector(".md strong")?.textContent).toBe("Pong");
-    expect(live.querySelector(".bot-tools summary")?.textContent).toBe("Searching PDW · 2 steps");
-    const pills = [...live.querySelectorAll(".bot-tools li")].map((li) => `${li.textContent}/${li.className}`);
-    expect(pills).toEqual(["Reading MEMORY.md/tool-pill completed", "Searching PDW/tool-pill running"]);
+    expect(live.querySelector(".bot-tools .tool-sum")?.textContent).toBe("Searching PDW · 2 steps");
+    const steps = [...live.querySelectorAll(".bot-tools li")].map((li) => `${li.textContent}/${li.className}`);
+    expect(steps).toEqual(["Reading MEMORY.md/tool-step completed", "Searching PDW/tool-step running"]);
+    // one quiet line, folded until tapped, above the prose; it stays open across updates once opened
+    expect(live.firstElementChild?.classList.contains("bot-tools")).toBe(true);
+    const box = live.querySelector(".bot-tools") as HTMLDetailsElement;
+    expect(box.open).toBe(false);
+    box.open = true;
+    es().emit("activity", { turnId: "t-1", agentId: "a-1", text: "Pong", html: "<p><strong>Pong</strong></p>", tools });
+    expect((document.querySelector('#bot-chat [data-live-turn="t-1"] .bot-tools') as HTMLDetailsElement).open).toBe(true);
     // a message posted meanwhile goes above the live bubble
     es().emit("message", msg(6, "user", "<p>also this</p>"), "v1:6");
     expect((document.querySelector("#bot-chat")?.lastElementChild as HTMLElement).dataset.liveTurn).toBe("t-1");
@@ -281,14 +371,23 @@ describe("chat", () => {
     expect(writes()[0]?.url).toBe("/api/bots/b-1/messages");
     expect(JSON.parse(String(writes()[0]?.init.body))).toEqual({ text: "What needs me?", threadId: "th-1" });
     expect(box.value).toBe("");
-    (document.querySelector("[data-new-thread]") as HTMLButtonElement).click();
+    // New chat, from the header's icon or the thread menu
+    const [inMenu, icon] = [...document.querySelectorAll<HTMLButtonElement>("[data-new-thread]")];
+    icon?.click();
     await new Promise((r) => setTimeout(r, 0));
     expect(writes()[1]?.url).toBe("/api/bots/b-1/threads");
     expect(went).toEqual(["/bots/chief?thread=th-9"]);
-    const sel = document.querySelector("[data-thread-switch]") as HTMLSelectElement;
-    sel.value = "th-2";
-    sel.dispatchEvent(new Event("change"));
-    expect(went[1]).toBe("/bots/chief?thread=th-2");
+    inMenu?.click();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(writes()[2]?.url).toBe("/api/bots/b-1/threads");
+    // the thread menu closes on Escape and on a click outside it
+    const menu = document.querySelector("[data-thread-menu]") as HTMLDetailsElement;
+    menu.open = true;
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    expect(menu.open).toBe(false);
+    menu.open = true;
+    document.getElementById("bot-chat")?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    expect(menu.open).toBe(false);
   });
 
   test("the composer sends images and files, with or without words, through the shared picker", async () => {
@@ -300,8 +399,10 @@ describe("chat", () => {
     let files = true;
     let cleared = 0;
     const panels: (HTMLElement | undefined)[] = [];
+    const options: unknown[] = [];
     (globalThis as Record<string, unknown>).imageAttachments = (_t: HTMLElement, _z: HTMLElement, o: { panel?: HTMLElement }) => {
       panels.push(o?.panel);
+      options.push(o);
       return {
         hasImages: () => files, hasFiles: () => files, setDisabled() {},
         clear() { cleared++; files = false; },
@@ -316,6 +417,9 @@ describe("chat", () => {
     const main = document.querySelector("main") as HTMLElement;
     chat = mountBotChat(main, { botId: "b-1", slug: "chief", threadId: "th-1", after: 5 });
     expect(panels).toEqual([document.getElementById("bot-attachments") as HTMLElement]);
+    expect(options[0]).toEqual({ panel: document.getElementById("bot-attachments"), action: document.getElementById("bot-attach-slot"), compact: true });
+    // a picked file is something to send: the round Send button is not dimmed
+    expect(document.getElementById("bot-composer")?.hasAttribute("data-empty")).toBe(false);
     (document.getElementById("bot-composer") as HTMLFormElement).requestSubmit();
     await new Promise((r) => setTimeout(r, 0));
     expect(posted).toEqual([{ text: "Attached images:\n[attachment:00000000-0000-4000-8000-000000000001]", threadId: "th-1" }]);
@@ -699,8 +803,9 @@ describe("chat-first layout, roster search, starter pills and workspace drawer",
       html: `<main data-page="bots">
         <button type="button" data-bots-new aria-expanded="false">+ New bot</button>
         <input type="search" data-roster-search>
+        <a class="bot-hero" href="/bots/chief" data-bot-hero>Chief</a>
         <ul>
-          <li class="bot-row" data-bot="chief" data-bot-search="Chief chief Primary front door"></li>
+          <li class="bot-row" data-bot="chief" data-bot-search="Chief chief Primary front door"><time data-inbox-time datetime="${new Date(Date.now() - 5 * 60_000).toISOString()}">x</time></li>
           <li class="bot-row" data-bot="ops" data-bot-search="Ops ops Watches hosts"></li>
         </ul>
         <div id="bot-new-modal" hidden>
@@ -728,6 +833,15 @@ describe("chat-first layout, roster search, starter pills and workspace drawer",
     search.dispatchEvent(new Event("input"));
     expect((main.querySelector('[data-bot="chief"]') as HTMLElement).hidden).toBe(true);
     expect((main.querySelector('[data-bot="ops"]') as HTMLElement).hidden).toBe(false);
+    // the primary bot's hero steps aside while searching, so its row can match like any other
+    expect((main.querySelector("[data-bot-hero]") as HTMLElement).hidden).toBe(true);
+    expect(main.hasAttribute("data-searching")).toBe(true);
+    search.value = "";
+    search.dispatchEvent(new Event("input"));
+    expect((main.querySelector("[data-bot-hero]") as HTMLElement).hidden).toBe(false);
+    expect(main.hasAttribute("data-searching")).toBe(false);
+    // inbox times are said again in the reader's own days
+    expect(main.querySelector("[data-inbox-time]")?.textContent).toBe("5m");
 
     // Clicking + New bot opens the modal; clicking a starter pill fills preset, emoji and role.
     const modal = main.querySelector("#bot-new-modal") as HTMLElement;
@@ -745,6 +859,7 @@ describe("chat-first layout, roster search, starter pills and workspace drawer",
     dom = installDom({
       html: `<main data-page="bot" data-bot-id="b-1">
         <button type="button" data-workspace-toggle aria-expanded="false">Workspace</button>
+        <button type="button" data-workspace-tab="routines" aria-label="Routines"></button>
         <div id="bot-workspace-drawer" hidden>
           <button type="button" data-workspace-close>Close</button>
           <button type="button" data-tab="pages" aria-selected="true">Pages</button>
@@ -766,6 +881,11 @@ describe("chat-first layout, roster search, starter pills and workspace drawer",
     (main.querySelector("[data-workspace-close]") as HTMLButtonElement).click();
     expect(drawer.hidden).toBe(true);
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    // the header's settings icon opens it at its tab
+    (main.querySelector('[data-workspace-tab="routines"]') as HTMLButtonElement).click();
+    expect(drawer.hidden).toBe(false);
+    expect((main.querySelector('[data-panel="routines"]') as HTMLElement).hidden).toBe(false);
+    expect((main.querySelector('[data-panel="pages"]') as HTMLElement).hidden).toBe(true);
   });
 
   test("dictation.large stays hidden at load and wraps to its own full-width line when recording", () => {

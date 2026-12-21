@@ -81,7 +81,8 @@ section has the format.
   instance on a throwaway database (signed in, `host-1` reporting a few agents), loads the page in
   headless Chromium (uv and Playwright, like the browser tests) and saves a PNG under 1.5 MiB.
   `SEED=rows.sql` adds throwaway rows first (keep the file in `.factory-scratch/`),
-  `SELECTOR='#id'` crops to one element, and `WIDTH` and `HEIGHT` size the viewport (1000 by 760).
+  `SELECTOR='#id'` crops to one element, `WIDTH` and `HEIGHT` size the viewport (1000 by 760), and
+  `SCHEME=dark` captures the dark theme.
 
 ## Repo hygiene
 
