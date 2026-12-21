@@ -447,7 +447,7 @@
       <form id="bot-composer" class="composer-row"{{if .Dictation}} data-dictation="{{.Dictation}}"{{end}}>
         {{if not .Bot.Archived}}<div class="attachments" id="bot-attachments"></div>{{end}}
         <div class="composer-input-row">
-          <textarea name="text" id="bot-text" rows="1" placeholder="Message {{.Bot.Name}} (⌘ Enter sends; drop or paste files)"{{if .Bot.Archived}} disabled{{end}}></textarea>
+          <textarea name="text" id="bot-text" rows="1" placeholder="Message {{.Bot.Name}} (Enter sends, Shift+Enter for a new line; drop or paste files)"{{if .Bot.Archived}} disabled{{end}}></textarea>
           <div class="composer-actions" id="bot-composer-actions">
             {{if .Dictation}}{{template "dictationbutton"}}{{end}}
             <button class="btn primary send-btn" type="submit"{{if .Bot.Archived}} disabled{{end}}>Send</button>

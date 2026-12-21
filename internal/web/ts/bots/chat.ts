@@ -492,6 +492,12 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
 
   const composer = root.querySelector<HTMLFormElement>("#bot-composer");
   const composerBox = composer?.querySelector<HTMLTextAreaElement>("textarea[name=text]") ?? null;
+  const isTouchOnly = (): boolean => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
+    return window.matchMedia("(pointer: coarse)").matches
+      && !window.matchMedia("(pointer: fine)").matches
+      && !window.matchMedia("(any-pointer: fine)").matches;
+  };
   const autoGrow = (): void => {
     if (!composerBox) return;
     composerBox.style.height = "auto";
@@ -503,10 +509,22 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
   const files = composer && composerBox && panel && globalThis.imageAttachments
     ? globalThis.imageAttachments(composerBox, composer, { panel })
     : null;
+  composerBox?.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" || e.shiftKey || e.altKey || e.isComposing || e.keyCode === 229 || e.repeat || e.defaultPrevented) return;
+    const mod = e.metaKey || e.ctrlKey;
+    if (!mod && isTouchOnly()) return;
+    e.preventDefault();
+    const send = composer?.querySelector<HTMLButtonElement>("button[type=submit]");
+    if (send?.disabled) return;
+    const words = composerBox.value.trim();
+    if (!words && !files?.hasFiles()) return;
+    composer?.requestSubmit();
+  });
   composer?.addEventListener("submit", async (e) => {
     e.preventDefault();
     const box = composerBox;
     const send = composer.querySelector<HTMLButtonElement>("button[type=submit]");
+    if (send?.disabled) return;
     const words = box?.value.trim() ?? "";
     if (!box || (!words && !files?.hasFiles())) return;
     if (send) send.disabled = true;

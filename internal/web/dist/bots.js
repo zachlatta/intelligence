@@ -1118,6 +1118,11 @@ ${url}`);
     });
     const composer = root.querySelector("#bot-composer");
     const composerBox = composer?.querySelector("textarea[name=text]") ?? null;
+    const isTouchOnly = () => {
+      if (typeof window === "undefined" || typeof window.matchMedia !== "function")
+        return false;
+      return window.matchMedia("(pointer: coarse)").matches && !window.matchMedia("(pointer: fine)").matches && !window.matchMedia("(any-pointer: fine)").matches;
+    };
     const autoGrow = () => {
       if (!composerBox)
         return;
@@ -1127,10 +1132,27 @@ ${url}`);
     composerBox?.addEventListener("input", autoGrow);
     const panel = composer?.querySelector("#bot-attachments") ?? null;
     const files = composer && composerBox && panel && globalThis.imageAttachments ? globalThis.imageAttachments(composerBox, composer, { panel }) : null;
+    composerBox?.addEventListener("keydown", (e) => {
+      if (e.key !== "Enter" || e.shiftKey || e.altKey || e.isComposing || e.keyCode === 229 || e.repeat || e.defaultPrevented)
+        return;
+      const mod = e.metaKey || e.ctrlKey;
+      if (!mod && isTouchOnly())
+        return;
+      e.preventDefault();
+      const send = composer?.querySelector("button[type=submit]");
+      if (send?.disabled)
+        return;
+      const words = composerBox.value.trim();
+      if (!words && !files?.hasFiles())
+        return;
+      composer?.requestSubmit();
+    });
     composer?.addEventListener("submit", async (e) => {
       e.preventDefault();
       const box = composerBox;
       const send = composer.querySelector("button[type=submit]");
+      if (send?.disabled)
+        return;
       const words = box?.value.trim() ?? "";
       if (!box || !words && !files?.hasFiles())
         return;

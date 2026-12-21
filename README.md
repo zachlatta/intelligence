@@ -5127,7 +5127,8 @@ the account's read-only role, writing only through the routes above:
   no `ui/message`, `img-src data:` only, and user confirmation before opening external links);
   `page` cards render clickable Living Page previews (auto-attached when a turn writes `pages/*.md`
   or `bot_workspace_collect` updates one) that open the formatted page in a slide-over Pages drawer
-  with a direct permalink to `/bots/{slug}/pages/{name}`. Its composer (⌘ Enter, the
+  with a direct permalink to `/bots/{slug}/pages/{name}`. Its composer (Enter sends, Shift+Enter
+  adds a new line, ⌘/Ctrl+Enter also sends; on touch-only devices Enter keeps its newline; with the
   shared file and image picker: **＋ Attach**, drop or paste, with or without words, and dictation
   where it is set up) posts to `.../messages`; New thread starts
   a fresh conversation (the bot keeps its files, so its memory); a switcher moves between threads;

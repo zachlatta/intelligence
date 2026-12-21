@@ -1,5 +1,13 @@
 [
   {
+    "id": "bot-chat-plain-enter",
+    "released": "2026-12-21",
+    "title": "Bots: plain Enter sends your chat message",
+    "summary": "In a bot's chat, pressing Enter now sends your message right away, and Shift+Enter adds a new line. Cmd/Ctrl+Enter still sends, IME composition and empty boxes stay safe, and touch-only devices keep Enter as a new line so on-screen keyboards can type multiple lines. Other pages keep Cmd/Ctrl+Enter.",
+    "media": "bot-chat-plain-enter.png",
+    "mediaAlt": "A bot's chat page for Chief on a local instance with throwaway data: the roster on the left, two messages in the conversation, and the bottom composer showing the placeholder Message Chief (Enter sends, Shift+Enter for a new line; drop or paste files) beside the Send button."
+  },
+  {
     "id": "bots-chat-first-redesign",
     "released": "2026-12-21",
     "title": "Bots: chat-first messaging layout, Chief of Staff delegation and quick creation",

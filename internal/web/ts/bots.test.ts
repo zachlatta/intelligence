@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import { installDom, type DomEnv } from "./testutil/dom.ts";
+import { installDom, loadTSModule, type DomEnv } from "./testutil/dom.ts";
 import { FakeEventSource } from "./testutil/eventsource.ts";
 import { mountBotChat, type BotChat } from "./bots/chat.ts";
 import { fillRoutineForm, mountInspector, newRoutineForm, selectTab } from "./bots/inspector.ts";
@@ -325,6 +325,149 @@ describe("chat", () => {
     await new Promise((r) => setTimeout(r, 0));
     expect(posted).toHaveLength(1);
     delete (globalThis as Record<string, unknown>).imageAttachments;
+  });
+
+  test("plain Enter sends once and clears the box; Shift+Enter, IME, repeat, empty, and in-flight do not", async () => {
+    const box = document.querySelector("#bot-composer textarea") as HTMLTextAreaElement;
+    const writes = (): { url: string; init: RequestInit }[] => fetched.filter((f) => f.url.endsWith("/messages"));
+    const pressEnter = (init: KeyboardEventInit = {}): KeyboardEvent => {
+      const ev = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, ...init });
+      box.dispatchEvent(ev);
+      return ev;
+    };
+
+    // Plain Enter submits once and clears the box.
+    box.value = "  Hello bot  ";
+    const plain = pressEnter();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(plain.defaultPrevented).toBe(true);
+    expect(writes()).toHaveLength(1);
+    expect(JSON.parse(String(writes()[0]?.init.body))).toEqual({ text: "Hello bot", threadId: "th-1" });
+    expect(box.value).toBe("");
+
+    // Shift+Enter does not submit and keeps default newline behavior.
+    box.value = "line 1";
+    const shift = pressEnter({ shiftKey: true });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(shift.defaultPrevented).toBe(false);
+    expect(writes()).toHaveLength(1);
+
+    // Alt+Enter and key repeat do not submit.
+    expect(pressEnter({ altKey: true }).defaultPrevented).toBe(false);
+    expect(pressEnter({ repeat: true }).defaultPrevented).toBe(false);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(writes()).toHaveLength(1);
+
+    // IME composition (isComposing and keyCode 229) does not submit.
+    expect(pressEnter({ isComposing: true }).defaultPrevented).toBe(false);
+    const ime229 = new KeyboardEvent("keydown", { key: "Enter", keyCode: 229, bubbles: true, cancelable: true });
+    box.dispatchEvent(ime229);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(ime229.defaultPrevented).toBe(false);
+    expect(writes()).toHaveLength(1);
+
+    // Empty / whitespace-only box with no files does not submit.
+    box.value = "   ";
+    pressEnter();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(writes()).toHaveLength(1);
+
+    // Enter while a send is in flight (send button disabled) does not double-send.
+    let resolveSend!: () => void;
+    const inflight = new Promise<void>((r) => { resolveSend = r; });
+    (globalThis as Record<string, unknown>).fetch = async (url: string, init: RequestInit) => {
+      fetched.push({ url, init });
+      await inflight;
+      return new Response(JSON.stringify({ id: 2 }), { status: 201 });
+    };
+    box.value = "first";
+    pressEnter();
+    expect((document.querySelector("#bot-composer button[type=submit]") as HTMLButtonElement).disabled).toBe(true);
+    pressEnter();
+    pressEnter({ metaKey: true });
+    resolveSend();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(writes()).toHaveLength(2);
+    expect(box.value).toBe("");
+    expect((document.querySelector("#bot-composer button[type=submit]") as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  test("plain Enter sends when a file is picked even with an empty box", async () => {
+    chat.close();
+    await dom?.cleanup();
+    dom = installDom({ html: PAGE, url: "https://intelligence.test/bots/chief" });
+    FakeEventSource.sources = [];
+    (globalThis as Record<string, unknown>).EventSource = FakeEventSource;
+    let hasFiles = true;
+    (globalThis as Record<string, unknown>).imageAttachments = () => ({
+      hasImages: () => hasFiles, hasFiles: () => hasFiles, setDisabled() {},
+      clear() { hasFiles = false; },
+      prompt: async () => "Attached files:\n[attachment:00000000-0000-4000-8000-000000000001]",
+    });
+    const posted: unknown[] = [];
+    (globalThis as Record<string, unknown>).fetch = async (url: string, init: RequestInit) => {
+      if (url.endsWith("/messages")) posted.push(JSON.parse(String(init.body)));
+      return new Response(JSON.stringify({ id: 1 }), { status: 201 });
+    };
+    chat = mountBotChat(document.querySelector("main") as HTMLElement, { botId: "b-1", slug: "chief", threadId: "th-1", after: 5 });
+    const box = document.querySelector("#bot-composer textarea") as HTMLTextAreaElement;
+    box.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(posted).toEqual([{ text: "Attached files:\n[attachment:00000000-0000-4000-8000-000000000001]", threadId: "th-1" }]);
+    delete (globalThis as Record<string, unknown>).imageAttachments;
+  });
+
+  test("Cmd+Enter and Ctrl+Enter still submit once even with submitkeys.ts loaded", async () => {
+    loadTSModule("submitkeys.ts");
+    const box = document.querySelector("#bot-composer textarea") as HTMLTextAreaElement;
+    const writes = (): { url: string; init: RequestInit }[] => fetched.filter((f) => f.url.endsWith("/messages"));
+
+    box.value = "via cmd";
+    box.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", metaKey: true, bubbles: true, cancelable: true }));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(writes()).toHaveLength(1);
+    expect(JSON.parse(String(writes()[0]?.init.body))).toEqual({ text: "via cmd", threadId: "th-1" });
+
+    box.value = "via ctrl";
+    box.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", ctrlKey: true, bubbles: true, cancelable: true }));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(writes()).toHaveLength(2);
+    expect(JSON.parse(String(writes()[1]?.init.body))).toEqual({ text: "via ctrl", threadId: "th-1" });
+  });
+
+  test("touch-only (coarse pointer, no fine pointer) keeps Enter as a newline; coarse+fine still sends", async () => {
+    const box = document.querySelector("#bot-composer textarea") as HTMLTextAreaElement;
+    const writes = (): { url: string; init: RequestInit }[] => fetched.filter((f) => f.url.endsWith("/messages"));
+    const setPointer = (queries: Record<string, boolean>): void => {
+      (window as unknown as { matchMedia: (q: string) => MediaQueryList }).matchMedia = (q: string) =>
+        ({ matches: Boolean(queries[q]), media: q }) as MediaQueryList;
+    };
+
+    // Touch-only: coarse pointer only, no fine pointer -> Enter inserts newline, does not submit.
+    setPointer({ "(pointer: coarse)": true, "(pointer: fine)": false, "(any-pointer: fine)": false });
+    box.value = "mobile line";
+    const touchEv = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+    box.dispatchEvent(touchEv);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(touchEv.defaultPrevented).toBe(false);
+    expect(writes()).toHaveLength(0);
+
+    // Hybrid device (e.g. touchscreen laptop): coarse + fine -> Enter submits.
+    setPointer({ "(pointer: coarse)": true, "(pointer: fine)": true, "(any-pointer: fine)": true });
+    const hybridEv = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+    box.dispatchEvent(hybridEv);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(hybridEv.defaultPrevented).toBe(true);
+    expect(writes()).toHaveLength(1);
+
+    // Hybrid device where primary pointer is coarse but any-pointer is fine (e.g. tablet with trackpad): Enter submits.
+    setPointer({ "(pointer: coarse)": true, "(pointer: fine)": false, "(any-pointer: fine)": true });
+    box.value = "tablet with mouse";
+    const tabletEv = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+    box.dispatchEvent(tabletEv);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(tabletEv.defaultPrevented).toBe(true);
+    expect(writes()).toHaveLength(2);
   });
 
   test("a message's attached image shows as a preview and a file as a download, read through /api/sql", async () => {
