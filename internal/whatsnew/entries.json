@@ -1,5 +1,13 @@
 [
   {
+    "id": "agent-token-proposal-lifecycle",
+    "released": "2026-12-21",
+    "title": "Agent tokens and bot sessions can approve, reject, edit, and withdraw proposals",
+    "summary": "Agent tokens and bot sessions can now approve, reject, edit (recording a new revision and resetting any prior approval), and withdraw proposals in scope when granted on Agent tokens (/agent-tokens). Approving workflow, schedule, secret, or token changes requires the separate proposal-approve-privileged permission (off by default). Tokens and sessions never approve proposals their own agent or bot filed or edited, and every decision is recorded on your behalf. CLI: intelligence agent-token proposal and intelligence bot proposals.",
+    "media": "agent-token-proposals.png",
+    "mediaAlt": "The Waiting for you card on Agent tokens on a local instance with throwaway data: a pending request for github.com/example/widget by agent-triage on host-1 shows the five separate Proposal permissions checkboxes (proposal-approve marked riskier, proposal-approve-privileged unchecked and marked high risk and off by default, proposal-reject, proposal-edit, and proposal-withdraw), each with its one-line risk note above the Approve and Deny buttons."
+  },
+  {
     "id": "devbox-propose-specs",
     "released": "2026-12-21",
     "title": "Devboxes: choose a burst devbox's specs and price, and see the closest listings when none match",

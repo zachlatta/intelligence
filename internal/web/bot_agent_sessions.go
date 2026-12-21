@@ -24,6 +24,7 @@ func (a *app) botAgentSessionRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/bot-turns/{id}/agent-session", a.hostRead(a.botTurnBound(a.botSessionGet)))
 	mux.HandleFunc("POST /api/bot-turns/{id}/agent-session", a.hostWrite(a.botTurnBound(a.botSessionPost)))
 	mux.HandleFunc("POST /api/bot-turns/{id}/runs/{run}/{action}", a.hostWrite(a.botTurnBound(a.botSessionRunAction)))
+	mux.HandleFunc("POST /api/bot-turns/{id}/proposals/{proposal}/{action}", a.hostWrite(a.botTurnBound(a.botSessionProposalAction)))
 	mux.HandleFunc("POST /api/bot-turns/{id}/workflows/{workflow}/runs", a.hostWrite(a.botTurnBound(a.botSessionLaunch)))
 }
 
@@ -194,6 +195,21 @@ func (a *app) botSessionRunAction(acct accounts.Account, host string) http.Handl
 			return
 		}
 		a.actAsBot(acct, host, "run", a.agentTokenRunAction)(w, r)
+	}
+}
+
+// botSessionProposalAction: POST /api/bot-turns/{id}/proposals/{proposal}/{action}: approve,
+// reject, edit or withdraw proposal {proposal} (an id or a prefix of one) with the bot's session,
+// as /api/agent-token/proposals/{id}/{action} does with a token.
+func (a *app) botSessionProposalAction(acct accounts.Account, host string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		switch strings.ToLower(r.PathValue("action")) {
+		case "approve", "reject", "edit", "withdraw":
+		default:
+			workflowMessage(w, http.StatusNotFound, "unknown proposal action: want approve, reject, edit or withdraw")
+			return
+		}
+		a.actAsBot(acct, host, "proposal", a.agentTokenProposalAction)(w, r)
 	}
 }
 

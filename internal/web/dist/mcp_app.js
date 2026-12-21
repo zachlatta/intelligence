@@ -355,7 +355,12 @@ WHERE t.id = '$ID' LIMIT 1`;
     deny: "Deny what a waiting run asked (an ask or a sign-off)",
     input: "Reply to a run’s ask, or send a live run more input",
     launch: "Launch a run of a selected workflow (Factory Task included) with its input, in its project",
-    create: "Create a new workflow (never starts a run, turns on a trigger or changes a default)"
+    create: "Create a new workflow (never starts a run, turns on a trigger or changes a default)",
+    "proposal-approve": "Riskier: approve pending run proposals in scope on your behalf (never its own or edited proposals)",
+    "proposal-reject": "Reject pending proposals in scope with a recorded reason",
+    "proposal-edit": "Edit a pending proposal’s summary, input, repo, or proposed state as a new revision (resets any prior approval)",
+    "proposal-withdraw": "Withdraw any pending proposal in scope (not only its own) with a recorded reason",
+    "proposal-approve-privileged": "High risk: also approve proposals that create or change workflows, schedules, secrets, or tokens"
   };
   var AGENT_TOKEN_RUN_ACTIONS = ["approve", "deny", "input"];
   var AGENT_TOKEN_ENDED = new Set(["denied", "request_expired", "expired", "revoked"]);

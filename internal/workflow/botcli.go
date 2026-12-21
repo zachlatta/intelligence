@@ -74,14 +74,18 @@ the turn the bot's agent runs now: $INTELLIGENCE_BOT_DIR/.turn, else $INTELLIGEN
   intelligence bot fail --turn <id> --error <text>
 
 The bot's agent session, inside a turn (README, Bots: Agent sessions): ask the owner once, send them the
-approval link, and once they approve it every later turn of this bot manages runs within it. No token to keep:
-  intelligence bot session request --turn <id> --actions approve,deny,input[,launch]
+approval link, and once they approve it every later turn of this bot manages runs and proposals within it. No token to keep:
+  intelligence bot session request --turn <id> --actions approve,deny,input[,launch,proposal-approve,proposal-reject,proposal-edit,proposal-withdraw,proposal-approve-privileged]
       (--scope all | --workflow <id>[,<id>...]... | --repo <path>|.|origin|<host/owner/name> | --run <id>)
       [--launch-repo <repo>]... [--ttl 7d] [--reason <text>|@<file>|-]
   intelligence bot session status|revoke --turn <id>
   intelligence bot runs approve|deny|reply|input --turn <id> --run <id or prefix> [--text <text>|@<file>|-]
   intelligence bot runs launch --turn <id> --workflow <id> --input <text>|@<file>|- [--repo <repo>]
-      [--idempotency-key <key>]`
+      [--idempotency-key <key>]
+  intelligence bot proposals approve --turn <id> --proposal <id or prefix>
+  intelligence bot proposals reject|withdraw --turn <id> --proposal <id or prefix> --why <text>|@<file>|-
+  intelligence bot proposals edit --turn <id> --proposal <id or prefix> [--summary <text>|@<file>|-]
+      [--input <text>|@<file>|-] [--repo <repo> | --clear-repo] [--proposed-state <file>|@<file>|-]`
 
 // botRunRefRe is a run a bot's session names: its id or a prefix of it (the server resolves it).
 var botRunRefRe = regexp.MustCompile(`^[0-9a-f][0-9a-f-]{0,35}$`)
@@ -141,7 +145,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	}
 	c := agentTokenClient{ctx: ctx, getenv: getenv, stdout: stdout, stderr: stderr, client: client, sleep: time.Sleep}
 	sub := ""
-	if (cmd == "file" || cmd == "routine" || cmd == "session" || cmd == "runs") && len(rest) > 0 {
+	if (cmd == "file" || cmd == "routine" || cmd == "session" || cmd == "runs" || cmd == "proposals") && len(rest) > 0 {
 		sub, rest = rest[0], rest[1:]
 	}
 	fs := flag.NewFlagSet("intelligence bot "+cmd, flag.ContinueOnError)
@@ -161,6 +165,8 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	modelClass, routineStatus := str("model-class"), str("status")
 	scope, runRef, actions, reason, input, idem := str("scope"), str("run"), str("actions"), str("reason"), str("input"), str("idempotency-key")
 	proposalID, signoffID, scheduleID, agentTokenID, mcpAppFlag, pageFlag := str("proposal"), str("signoff"), str("schedule"), str("agent-token"), str("mcp-app"), str("page")
+	why, proposedState := str("why"), str("proposed-state")
+	clearRepo := fs.Bool("clear-repo", false, "")
 	ttl := fs.String("ttl", "1h", "")
 	var wfs, launchRepos listFlag
 	fs.Var(&wfs, "workflow", "")
@@ -568,6 +574,76 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 			return c.print(c.retrying(p, "", key, map[string]string{"input": in, "repo": *repo}))
 		}
 		return usage(fmt.Errorf("runs %q: want approve, deny, reply, input or launch", sub))
+	case "proposals":
+		sub = strings.ToLower(strings.TrimSpace(sub))
+		ref := strings.ToLower(strings.TrimSpace(*proposalID))
+		if !botRunRefRe.MatchString(ref) {
+			return usage(errors.New("--proposal is the proposal's id or a prefix of it"))
+		}
+		switch sub {
+		case "approve":
+			p, err := turnPath("/proposals/" + ref + "/approve")
+			if err != nil {
+				return usage(err)
+			}
+			return c.print(c.do(http.MethodPost, p, "", struct{}{}))
+		case "reject", "withdraw":
+			w, err := readText("--why", *why)
+			if err != nil || strings.TrimSpace(w) == "" {
+				return usage(errors.Join(fmt.Errorf("proposals %s needs --why <text>|@<file>|-", sub), err))
+			}
+			p, err := turnPath("/proposals/" + ref + "/" + sub)
+			if err != nil {
+				return usage(err)
+			}
+			return c.print(c.do(http.MethodPost, p, "", map[string]string{"reason": w}))
+		case "edit":
+			req := map[string]any{}
+			if visited["summary"] {
+				s, err := readText("--summary", *summary)
+				if err != nil {
+					return usage(err)
+				}
+				req["summary"] = s
+			}
+			if visited["input"] {
+				in, err := readText("--input", *input)
+				if err != nil {
+					return usage(err)
+				}
+				req["input"] = in
+			}
+			if *clearRepo {
+				req["repo"] = ""
+			} else if visited["repo"] {
+				r := *repo
+				if r != "" {
+					r = repoOf(ctx, r, getenv("PWD"))
+				}
+				req["repo"] = r
+			}
+			if visited["proposed-state"] {
+				raw, err := readText("--proposed-state", *proposedState)
+				if err != nil {
+					return usage(err)
+				}
+				var st json.RawMessage
+				if err := json.Unmarshal([]byte(raw), &st); err != nil {
+					fmt.Fprintf(stderr, "proposals edit: --proposed-state is not JSON: %v\n", err)
+					return 1
+				}
+				req["proposedState"] = st
+			}
+			if len(req) == 0 {
+				return usage(errors.New("proposals edit needs at least one of --summary, --input, --repo, --clear-repo or --proposed-state"))
+			}
+			p, err := turnPath("/proposals/" + ref + "/edit")
+			if err != nil {
+				return usage(err)
+			}
+			return c.print(c.do(http.MethodPost, p, "", req))
+		}
+		return usage(fmt.Errorf("proposals %q: want approve, reject, edit or withdraw", sub))
 	}
 	return usage(fmt.Errorf("unknown command %q", cmd))
 }

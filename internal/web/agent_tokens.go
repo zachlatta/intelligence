@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	_ "embed"
 	"encoding/json"
 	"errors"
@@ -48,6 +49,7 @@ func (a *app) agentTokenRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/agent-token", a.agentTokenCaller(a.agentTokenWhoami))
 	mux.HandleFunc("POST /api/agent-token/revoke", a.agentTokenCaller(a.agentTokenRevokeSelf))
 	mux.HandleFunc("POST /api/agent-token/runs/{id}/{action}", a.agentTokenCaller(a.agentTokenRunAction))
+	mux.HandleFunc("POST /api/agent-token/proposals/{id}/{action}", a.agentTokenCaller(a.agentTokenProposalAction))
 	mux.HandleFunc("POST /api/agent-token/workflows", a.agentTokenCaller(a.agentTokenCreateWorkflow))
 	mux.HandleFunc("POST /api/agent-token/workflows/{id}/runs", a.agentTokenCaller(a.agentTokenLaunch))
 }
@@ -278,6 +280,15 @@ func agentTokenGrantSummary(t workflow.AgentToken, wfs []workflow.AgentTokenWork
 	if t.HasAction(workflow.AgentTokenCreate) {
 		parts = append(parts, "create new workflows (no runs, no automatic triggers; not launchable with this token)")
 	}
+	var propActs []string
+	for _, act := range t.Actions {
+		if slices.Contains(workflow.AgentTokenProposalActions, act) {
+			propActs = append(propActs, act)
+		}
+	}
+	if len(propActs) > 0 {
+		parts = append(parts, strings.Join(propActs, ", ")+" on proposals of "+scope)
+	}
 	return strings.Join(parts, "; ")
 }
 
@@ -435,6 +446,105 @@ func (a *app) agentTokenRunAction(t workflow.AgentToken) http.HandlerFunc {
 	}
 }
 
+func (a *app) resolveProposalRef(ctx context.Context, account int64, ref string) (string, error) {
+	rows, err := a.cfg.DB.Query(ctx, `SELECT id::text FROM workflow_proposals
+		WHERE account_id = $1 AND id::text LIKE $2 || '%'
+		ORDER BY (id::text = $2) DESC, created_at DESC LIMIT 2`, account, ref)
+	if err != nil {
+		return "", err
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return "", err
+	}
+	switch {
+	case len(ids) == 0:
+		return "", workflow.ErrNotFound
+	case len(ids) > 1 && ids[0] != ref:
+		return "", errors.New("ambiguous proposal prefix: give more characters of the proposal id")
+	}
+	return ids[0], nil
+}
+
+// agentTokenProposalAction: POST /api/agent-token/proposals/{id}/{action} where action is
+// approve, reject, edit or withdraw. {id} may be a full UUID or a unique prefix.
+func (a *app) agentTokenProposalAction(t workflow.AgentToken) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		action := strings.ToLower(strings.TrimSpace(r.PathValue("action")))
+		switch action {
+		case "approve", "reject", "edit", "withdraw":
+		default:
+			workflowMessage(w, http.StatusNotFound, "unknown proposal action: want approve, reject, edit or withdraw")
+			return
+		}
+		ref := strings.ToLower(strings.TrimSpace(r.PathValue("id")))
+		if !proposalPrefixRe.MatchString(ref) {
+			workflowMessage(w, http.StatusNotFound, "no such proposal: want a proposal id or a prefix of one")
+			return
+		}
+		id, err := a.resolveProposalRef(r.Context(), t.Account, ref)
+		switch {
+		case errors.Is(err, workflow.ErrNotFound):
+			workflowMessage(w, http.StatusNotFound, "no such proposal in this account")
+			return
+		case err != nil && strings.Contains(err.Error(), "ambiguous"):
+			workflowMessage(w, http.StatusBadRequest, err.Error())
+			return
+		case err != nil:
+			workflowResult(w, "", err)
+			return
+		}
+		agentID := r.Header.Get(workflow.AgentHeader)
+		var out workflow.AgentTokenProposalResult
+		switch action {
+		case "approve":
+			var req struct{}
+			if !decodeWorkflowJSON(w, r, &req) {
+				return
+			}
+			out, err = a.wf.ApproveProposalWithAgentToken(r.Context(), t, id, agentID)
+		case "reject":
+			var req struct {
+				Reason string `json:"reason"`
+			}
+			if !decodeWorkflowJSON(w, r, &req) {
+				return
+			}
+			out, err = a.wf.RejectProposalWithAgentToken(r.Context(), t, id, req.Reason, agentID)
+		case "withdraw":
+			var req struct {
+				Reason string `json:"reason"`
+			}
+			if !decodeWorkflowJSON(w, r, &req) {
+				return
+			}
+			out, err = a.wf.WithdrawProposalWithAgentToken(r.Context(), t, id, req.Reason, agentID)
+		case "edit":
+			var req workflow.AgentTokenProposalEditRequest
+			if !decodeWorkflowJSON(w, r, &req) {
+				return
+			}
+			out, err = a.wf.EditProposalWithAgentToken(r.Context(), t, id, req, agentID)
+		}
+		if !agentTokenAnswer(w, err, "no such proposal in this account") {
+			return
+		}
+		verb := map[string]string{"approve": "Approved", "reject": "Rejected", "edit": "Edited", "withdraw": "Withdrew"}[action]
+		msg := verb + " proposal " + out.ProposalID + " (" + out.Status + ") with agent approval token " + short(t.ID) + ", on Zach's behalf."
+		if out.StartedRunID != "" {
+			msg += " Started run " + out.StartedRunID + "."
+		}
+		writeJSON(w, map[string]any{
+			"proposalId":   out.ProposalID,
+			"status":       out.Status,
+			"revision":     out.Revision,
+			"startedRunId": out.StartedRunID,
+			"workflowId":   out.WorkflowID,
+			"message":      msg,
+		})
+	}
+}
+
 // agentTokenView is one row of agent_approval_token_status as the page shows it.
 type agentTokenView struct {
 	ID, Status, EffectiveStatus, RequestedHost, RequestedAgentID, Reason string
@@ -466,6 +576,17 @@ func (t agentTokenView) RunActions() []string {
 	var out []string
 	for _, a := range t.Actions {
 		if slices.Contains(workflow.AgentTokenRunActions, a) {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// ProposalActions are the granted actions that handle proposals.
+func (t agentTokenView) ProposalActions() []string {
+	var out []string
+	for _, a := range t.Actions {
+		if slices.Contains(workflow.AgentTokenProposalActions, a) {
 			out = append(out, a)
 		}
 	}
@@ -520,9 +641,9 @@ type agentTokenChoice struct {
 }
 
 type agentTokenUseView struct {
-	TokenID, RunID, WorkflowID, Action, AgentID, Refusal string
-	At                                                   time.Time
-	Allowed                                              bool
+	TokenID, RunID, WorkflowID, ProposalID, Action, AgentID, Refusal string
+	At                                                               time.Time
+	Allowed                                                          bool
 }
 
 func agentTokensPage(cfg Config, v viewer) http.HandlerFunc {
@@ -623,7 +744,7 @@ func agentTokensPage(cfg Config, v viewer) http.HandlerFunc {
 		if len(past) > 30 {
 			past = past[:30]
 		}
-		urows, err := v.pool.Query(ctx, `SELECT token_id::text, coalesce(run_id::text, ''), coalesce(workflow_id::text, ''), action, agent_id, refusal, at, allowed
+		urows, err := v.pool.Query(ctx, `SELECT token_id::text, coalesce(run_id::text, ''), coalesce(workflow_id::text, ''), coalesce(proposal_id::text, ''), action, agent_id, refusal, at, allowed
 			FROM agent_approval_token_uses ORDER BY at DESC, id DESC LIMIT 50`)
 		if err != nil {
 			fail(err)
@@ -631,7 +752,7 @@ func agentTokensPage(cfg Config, v viewer) http.HandlerFunc {
 		}
 		uses, err := pgx.CollectRows(urows, func(row pgx.CollectableRow) (agentTokenUseView, error) {
 			var u agentTokenUseView
-			err := row.Scan(&u.TokenID, &u.RunID, &u.WorkflowID, &u.Action, &u.AgentID, &u.Refusal, &u.At, &u.Allowed)
+			err := row.Scan(&u.TokenID, &u.RunID, &u.WorkflowID, &u.ProposalID, &u.Action, &u.AgentID, &u.Refusal, &u.At, &u.Allowed)
 			return u, err
 		})
 		if err != nil {
@@ -643,6 +764,8 @@ func agentTokensPage(cfg Config, v viewer) http.HandlerFunc {
 		if err := agentTokensTmpl.ExecuteTemplate(w, "agent-tokens", map[string]any{
 			"Version": cfg.Version, "Now": cfg.Now(), "Pending": pending, "Live": live, "Past": past, "Uses": uses,
 			"Workflows": workflows, "AllActions": workflow.AgentTokenActions,
+			"NonProposalActions": []string{workflow.AgentTokenApprove, workflow.AgentTokenDeny, workflow.AgentTokenInput, workflow.AgentTokenLaunch, workflow.AgentTokenCreate},
+			"ProposalActions":    workflow.AgentTokenProposalActions,
 		}); err != nil {
 			fail(err)
 		}

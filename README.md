@@ -64,9 +64,9 @@ One binary, with these commands:
   (Bots, below). `ls` and `show <slug|id>` read through `/api/sql` with the host's key; `create`,
   `message`, `file put|rm` and `routine create|run|test-gate` act with an agent approval token; `reply`,
   `quiet`, `notify`, `file ls|read|write|rm|search`, `routine ls|create|update|pause|resume|rm`,
-  `done`, `fail`, `session request|status|revoke`
-  and `runs approve|deny|reply|input|launch` take `--turn <id>` and act, with the host's key, only
-  for the bot turn this host runs (`session` and `runs` with the bot's agent session: Bots, Agent
+  `done`, `fail`, `session request|status|revoke`,
+  `runs approve|deny|reply|input|launch` and `proposals approve|reject|edit|withdraw` take `--turn <id>` and act, with the host's key, only
+  for the bot turn this host runs (`session`, `runs` and `proposals` with the bot's agent session: Bots, Agent
   sessions, below).
 - `intelligence hosts intermittent <host> on|off`: marks one of the account's hosts as one that
   comes and goes, or not (Hosts that come and go, below). `intelligence hosts archive <host>` and
@@ -91,11 +91,12 @@ One binary, with these commands:
   stored for the run (Temporary secrets, below). It reaches the server with the host's key (in a
   V2 run container, through its agent socket). `intelligence secret dir` prints a V2 run
   container's private secret directory, the only place `get --to-file` writes there.
-- `intelligence agent-token request|claim|status|approve|deny|reply|input|launch|create|revoke`: an
+- `intelligence agent-token request|claim|status|approve|deny|reply|input|launch|create|proposal|revoke`: an
   agent asks Zach for a temporary agent approval token (with the host's key), claims it once he
-  approves, and approves sign-offs, denies asks, or answers runs with it on his behalf, and, only
-  when he grants it, launches runs of the workflows he selected or creates new workflows, within
-  the scope, actions and time he allows (Agent approval tokens, below).
+  approves, and approves sign-offs, denies asks, answers runs, or approves, rejects, edits or
+  withdraws proposals with it on his behalf, and, only when he grants it, launches runs of the
+  workflows he selected or creates new workflows, within the scope, actions and time he allows
+  (Agent approval tokens, below).
 - `intelligence broker enroll|wipe`: enrolls a dedicated subscription login with the server's
   subscription broker, for devboxes to lease, and wipes a devbox's leased credentials at teardown
   (Subscription broker, below). It reaches the server with the host's key.
@@ -3961,12 +3962,21 @@ and approving as asked grants them; Zach unchecks either to leave it out), let a
 of the workflows he selected (`launch`) or make new workflows (`create`)
 (`internal/workflow/agent_token_grants.go`).
 
-**What a token covers.** These decisions on workflow runs: approving a sign-off step, denying what
-a waiting run asked, replying to an ask, and sending a live run more input; with `launch`, starting
-runs of its selected workflows; with `create`, making new workflow definitions. It never approves,
-rejects or edits proposals (workflow changes, run proposals, schedules, devboxes), never changes or
-deletes an existing workflow, never issues secrets or approves tokens, never answers a run waiting
-on secrets, and never retries, cancels or moves a run: those stay with Zach in Intelligence.
+**What a token covers.** These decisions on workflow runs and proposals: approving a sign-off step,
+denying what a waiting run asked, replying to an ask, and sending a live run more input; with
+`launch`, starting runs of its selected workflows; with `create`, making new workflow definitions;
+and with `proposal-approve`, `proposal-reject`, `proposal-edit`, `proposal-withdraw`, and
+`proposal-approve-privileged`, handling the full proposal lifecycle within the token's scope
+(`all`, `repo`, `workflow`, or `workflows`, matched on the proposal's `workflow_id` and `repo`).
+Each proposal permission is off by default and shown as its own checkbox with a one-line risk note
+on `/agent-tokens`. A token or bot session never approves a proposal its own agent or bot filed or
+edited itself, never approves proposals that create or change a workflow, schedule, secret, or
+token unless Zach separately grants `proposal-approve-privileged` (run proposals are the main case
+and need only `proposal-approve`), never issues secrets or approves tokens, never answers a run
+waiting on secrets, and never retries, cancels or moves a run: those stay with Zach in
+Intelligence. Every proposal edit records a new revision in `workflow_proposal_revisions` and
+resets any prior approval; every proposal action records which token or session acted, on Zach's
+behalf, in `workflow_proposal_events` and `agent_approval_token_uses`.
 
 **A selection of workflows.** A `workflows` scope names one to 50 of the account's workflows (by
 UUID; none deleted, none another account's: each is refused, 400, naming it, when asked for and
@@ -4084,6 +4094,10 @@ selected its repository yet is covered by no repo scope.
    a retry) starts a run (Launch, above); the CLI makes a key and retries a send that failed with
    it. `intelligence agent-token create <file>|- [--idempotency-key <key>]` (`POST
    /api/agent-token/workflows`: 201 `{"workflowId", "workflowURL"}`) makes a workflow (Create, above).
+   `intelligence agent-token proposal approve|reject|edit|withdraw --proposal <id> [--why
+   <text>|@<file>|-] [--summary <text>|@<file>|-] [--input <text>|@<file>|-] [--repo <repo> |
+   --clear-repo] [--proposed-state <file>|@<file>|-]` (`POST
+   /api/agent-token/proposals/{id}/{action}`) handles pending proposals in scope on Zach's behalf.
 5. **Check.** Every request is checked under the token's row lock: a token that is revoked,
    expired, or never claimed answers 401; an action it does not carry, or a run outside its scope
    (One repository means one, above), 403, naming the repository the run works in.
@@ -5187,9 +5201,10 @@ grants, across turns, with no token to keep:
   refused (409).
 - **Using it.** Only the bot's own running turns use it: `intelligence bot runs
   approve|deny|reply|input --run <id or prefix> [--text ...]` and `intelligence bot runs launch
-  --workflow <id> --input ... [--repo <r>]` (the bot-turn routes above, the agent token routes'
-  own handlers and checks: scope, actions, launch repositories, sign-off rules, rate limits,
-  `Idempotency-Key`). The server finds the bot from the turn and the session from the bot; the
+  --workflow <id> --input ... [--repo <r>]`, plus `intelligence bot proposals
+  approve|reject|edit|withdraw --proposal <id or prefix> [--why ...]` (the bot-turn routes above, the agent token routes'
+  own handlers and checks: scope, actions, launch repositories, sign-off rules, proposal self-approval
+  and privileged-proposal guards, rate limits, `Idempotency-Key`). The server finds the bot from the turn and the session from the bot; the
   caller names neither. The run page and the orchestrator name the agent as `bot:<slug>`, each use
   is in `agent_approval_token_uses` with `bot_turn_id`, and a launched run's
   `workflow_runs.agent_token_id` is the session. Without a live session the routes answer 401.
@@ -6448,6 +6463,7 @@ origin (another site's request is refused with 403), and those with a body must 
   `{"note"?}` and `/revoke` `{"reason"?}`: signed-in browser only. With the token
   (`Authorization: Bearer iapt_...`) only: `GET /api/agent-token`, `POST /api/agent-token/revoke`
   `{}`, `POST /api/agent-token/runs/{id}/approve|deny|reply|input` `{"text"}`, `POST
+  /api/agent-token/proposals/{id}/approve|reject|edit|withdraw`, `POST
   /api/agent-token/workflows/{id}/runs` `{"input", "repo"?}` with an `Idempotency-Key` header
   (launch) and `POST /api/agent-token/workflows` `{"name", "description"?, "definition"}` (create)
   (Agent approval tokens, above). `GET /agent-tokens`: the page.

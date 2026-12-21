@@ -48,13 +48,29 @@ const (
 	// AgentTokenCreate makes a new workflow definition, which starts no run, has no automatic
 	// trigger, is never the default and joins no launch grant. Approving as asked grants it.
 	AgentTokenCreate = "create"
+	// Proposal lifecycle actions (README, Agent approval tokens): all off unless granted.
+	AgentTokenProposalApprove           = "proposal-approve"
+	AgentTokenProposalReject            = "proposal-reject"
+	AgentTokenProposalEdit              = "proposal-edit"
+	AgentTokenProposalWithdraw          = "proposal-withdraw"
+	AgentTokenProposalApprovePrivileged = "proposal-approve-privileged"
 )
 
 // AgentTokenActions are the actions a token can carry, in display order.
-var AgentTokenActions = []string{AgentTokenApprove, AgentTokenDeny, AgentTokenInput, AgentTokenLaunch, AgentTokenCreate}
+var AgentTokenActions = []string{
+	AgentTokenApprove, AgentTokenDeny, AgentTokenInput, AgentTokenLaunch, AgentTokenCreate,
+	AgentTokenProposalApprove, AgentTokenProposalReject, AgentTokenProposalEdit, AgentTokenProposalWithdraw,
+	AgentTokenProposalApprovePrivileged,
+}
 
 // AgentTokenRunActions are the actions that decide on an existing run.
 var AgentTokenRunActions = []string{AgentTokenApprove, AgentTokenDeny, AgentTokenInput}
+
+// AgentTokenProposalActions are off by default unless granted on /agent-tokens and follow the token's workflow/repo scope.
+var AgentTokenProposalActions = []string{
+	AgentTokenProposalApprove, AgentTokenProposalReject, AgentTokenProposalEdit, AgentTokenProposalWithdraw,
+	AgentTokenProposalApprovePrivileged,
+}
 
 const (
 	// AgentTokenRequestTTL is how long a request waits for Zach's decision.
@@ -187,7 +203,7 @@ func normalizeAgentTokenActions(actions []string) ([]string, error) {
 			continue
 		}
 		if !slices.Contains(AgentTokenActions, a) {
-			return nil, bad("unknown action %q: want approve, deny, input, launch or create", a)
+			return nil, bad("unknown action %q: want one of %s", a, strings.Join(AgentTokenActions, ", "))
 		}
 		seen[a] = true
 	}
@@ -198,7 +214,7 @@ func normalizeAgentTokenActions(actions []string) ([]string, error) {
 		}
 	}
 	if len(out) == 0 {
-		return nil, bad("actions must name at least one of approve, deny, input, launch or create")
+		return nil, bad("actions must name at least one of %s", strings.Join(AgentTokenActions, ", "))
 	}
 	return out, nil
 }
@@ -306,6 +322,9 @@ func normalizeAgentTokenShape(ctx context.Context, q pgx.Tx, account int64, scop
 	}
 	if len(launchRepos) > 0 && !launch {
 		return out, bad("launch repositories need the launch action")
+	}
+	if slices.Contains(out.actions, AgentTokenProposalApprovePrivileged) && !slices.Contains(out.actions, AgentTokenProposalApprove) {
+		return out, bad("proposal-approve-privileged requires proposal-approve")
 	}
 	if len(launchRepos) > MaxAgentTokenLaunchRepos {
 		return out, bad("at most %d launch repositories", MaxAgentTokenLaunchRepos)

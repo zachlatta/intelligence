@@ -19,13 +19,15 @@ import (
 // AgentTokenCLIUsage is `intelligence agent-token`'s help.
 const AgentTokenCLIUsage = `usage: intelligence agent-token <command> [...]
 
-Ask Zach for a temporary agent approval token, then approve, deny or answer workflow runs with it
-on his behalf, and, only if he grants it, launch runs of the workflows he selects or create new
-workflows, within the scope, actions and time he allows (README, Agent approval tokens).
+Ask Zach for a temporary agent approval token, then approve, deny or answer workflow runs, or
+approve, reject, edit or withdraw proposals with it on his behalf, and, only if he grants it,
+launch runs of the workflows he selects or create new workflows, within the scope, actions and
+time he allows (README, Agent approval tokens).
 
   request --scope all|repo|workflow|workflows|run [--repo <path>|.|origin|<host/owner/name>]
           [--workflow <id>[,<id>...]]... [--run <id>]
-          --actions approve,deny,input,launch,create [--launch-repo <repo>]...
+          --actions approve,deny,input,launch,create,proposal-approve,proposal-reject,proposal-edit,proposal-withdraw,proposal-approve-privileged
+          [--launch-repo <repo>]...
           [--ttl 1h] [--reason <text>|@<file>|-] [--wait <duration>]
                                 ask with this host's key; prints the approval URL to give Zach. The
                                 scope is inferred from --repo, --workflow or --run when --scope is
@@ -59,13 +61,30 @@ workflows, within the scope, actions and time he allows (README, Agent approval 
                                 (needs create). It starts no run and cannot have an email, voice
                                 memo or API trigger; it is never the default, and this token cannot
                                 launch it
+  proposal approve  --proposal <id>
+                                approve a pending proposal in scope (needs proposal-approve;
+                                workflow/schedule/secret/token changes also need
+                                proposal-approve-privileged; never approves a proposal its own
+                                agent or bot filed or edited)
+  proposal reject   --proposal <id> --why <text>|@<file>|-
+                                reject a pending proposal in scope with a recorded reason
+                                (needs proposal-reject)
+  proposal edit     --proposal <id> [--summary <text>|@<file>|-] [--input <text>|@<file>|-]
+                    [--repo <repo> | --clear-repo] [--proposed-state <file>|@<file>|-]
+                                edit a pending proposal as a new revision, resetting any prior
+                                approval (needs proposal-edit)
+  proposal withdraw --proposal <id> --why <text>|@<file>|-
+                                withdraw any pending proposal in scope with a recorded reason
+                                (needs proposal-withdraw)
   revoke                        end the token now
 
-A token covers only these: approving a sign-off step, denying what a waiting run asked, replying
-to an ask, sending a live run more input, and, when granted, launching the selected workflows and
-creating new ones. It never approves or rejects proposals (workflow changes, run proposals,
-schedules), changes an existing workflow, issues secrets, approves tokens or answers a run
-waiting on secrets: those stay with Zach in Intelligence.
+A token covers both workflow runs and proposals, only for the actions and scope Zach grants:
+approving a sign-off step, denying what a waiting run asked, replying to an ask, sending a live
+run more input, launching selected workflows, creating new ones, and approving, rejecting,
+editing, or withdrawing proposals in scope. A token never approves a proposal its own agent or
+bot filed or edited, never approves proposals that create or change a workflow, schedule, secret,
+or token unless Zach separately grants proposal-approve-privileged, never issues secrets,
+approves tokens, or answers a run waiting on secrets: those stay with Zach in Intelligence.
 
 The token comes from INTELLIGENCE_AGENT_TOKEN, --token-file <path>, --token <request id>, or the
 only token saved in ~/.config/intelligence/agent-tokens. --run takes a prefix of the id. What you
@@ -79,7 +98,7 @@ func AgentTokenCLI(ctx context.Context, args []string, getenv func(string) strin
 		return 2
 	}
 	if len(args) == 0 {
-		return usage(errors.New("want request, claim, status, approve, deny, reply, input, launch, create or revoke"))
+		return usage(errors.New("want request, claim, status, approve, deny, reply, input, launch, create, proposal or revoke"))
 	}
 	if agentSock(getenv) != "" {
 		fmt.Fprintln(stderr, "intelligence agent-token does not work inside a run's container: its agent socket serves only the run's own moves")
@@ -242,8 +261,109 @@ func AgentTokenCLI(ctx context.Context, args []string, getenv func(string) strin
 			return 1
 		}
 		return c.print(c.retrying("/api/agent-token/workflows", token, key, body))
+	case "proposal":
+		return c.proposal(rest, stdin, usage)
 	}
 	return usage(fmt.Errorf("unknown command %q", cmd))
+}
+
+func (c agentTokenClient) proposal(args []string, stdin io.Reader, usage func(error) int) int {
+	if len(args) == 0 {
+		return usage(errors.New("proposal needs approve, reject, edit or withdraw"))
+	}
+	sub, rest := strings.ToLower(strings.TrimSpace(args[0])), args[1:]
+	switch sub {
+	case "approve", "reject", "edit", "withdraw":
+	default:
+		return usage(fmt.Errorf("unknown proposal command %q: want approve, reject, edit or withdraw", sub))
+	}
+	fs := flag.NewFlagSet("proposal "+sub, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	propRef := fs.String("proposal", "", "")
+	why := fs.String("why", "", "")
+	summary := fs.String("summary", "", "")
+	input := fs.String("input", "", "")
+	repo := fs.String("repo", "", "")
+	clearRepo := fs.Bool("clear-repo", false, "")
+	proposedState := fs.String("proposed-state", "", "")
+	tokenFile := fs.String("token-file", "", "")
+	tokenID := fs.String("token", "", "")
+	if err := fs.Parse(rest); err != nil {
+		return usage(err)
+	}
+	if fs.NArg() > 0 {
+		return usage(fmt.Errorf("unexpected argument %q", fs.Arg(0)))
+	}
+	visited := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+	ref := strings.ToLower(strings.TrimSpace(*propRef))
+	if ref == "" {
+		return usage(fmt.Errorf("proposal %s needs --proposal <id>", sub))
+	}
+	token, _, err := c.token(*tokenFile, *tokenID)
+	if err != nil {
+		fmt.Fprintln(c.stderr, err)
+		return 1
+	}
+	tf := textFlags{stdin: stdin}
+	switch sub {
+	case "approve":
+		return c.print(c.do(http.MethodPost, "/api/agent-token/proposals/"+ref+"/approve", token, struct{}{}))
+	case "reject", "withdraw":
+		if err := tf.resolve("--why", why); err != nil {
+			return usage(err)
+		}
+		for _, w := range tf.warnings {
+			fmt.Fprintln(c.stderr, w)
+		}
+		if strings.TrimSpace(*why) == "" {
+			return usage(fmt.Errorf("proposal %s needs --why <text>|@<file>|-", sub))
+		}
+		return c.print(c.do(http.MethodPost, "/api/agent-token/proposals/"+ref+"/"+sub, token, map[string]string{"reason": *why}))
+	case "edit":
+		req := map[string]any{}
+		if visited["summary"] {
+			if err := tf.resolve("--summary", summary); err != nil {
+				return usage(err)
+			}
+			req["summary"] = *summary
+		}
+		if visited["input"] {
+			if err := tf.resolve("--input", input); err != nil {
+				return usage(err)
+			}
+			req["input"] = *input
+		}
+		if *clearRepo {
+			req["repo"] = ""
+		} else if visited["repo"] {
+			r := *repo
+			if r != "" {
+				r = repoOf(c.ctx, r, c.getenv("PWD"))
+			}
+			req["repo"] = r
+		}
+		if visited["proposed-state"] {
+			raw := *proposedState
+			if err := tf.resolve("--proposed-state", &raw); err != nil {
+				return usage(err)
+			}
+			var st json.RawMessage
+			if err := json.Unmarshal([]byte(raw), &st); err != nil {
+				fmt.Fprintf(c.stderr, "proposal edit: --proposed-state is not JSON: %v\n", err)
+				return 1
+			}
+			req["proposedState"] = st
+		}
+		for _, w := range tf.warnings {
+			fmt.Fprintln(c.stderr, w)
+		}
+		if len(req) == 0 {
+			return usage(errors.New("proposal edit needs at least one of --summary, --input, --repo, --clear-repo or --proposed-state"))
+		}
+		return c.print(c.do(http.MethodPost, "/api/agent-token/proposals/"+ref+"/edit", token, req))
+	}
+	return 1
 }
 
 type agentTokenClient struct {

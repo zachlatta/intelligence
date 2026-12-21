@@ -34,6 +34,7 @@ var runAgentRoute = regexp.MustCompile(`^/api/workflow-runs/([0-9a-f]{8}-[0-9a-f
 // giving it up, deciding on a run (by id or prefix) and launching a workflow's run.
 var botTurnSockRoute = regexp.MustCompile(`^/v2/bot-turns/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/` +
 	`(reply|delegate|cards|quiet|notify|files|routines|done|fail|agent-session|runs/[0-9a-f-]{1,36}/(?:approve|deny|reply|input)|` +
+	`proposals/[0-9a-f-]{1,36}/(?:approve|reject|edit|withdraw)|` +
 	`workflows/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/runs)$`)
 
 // maxMoveBody bounds a request to a run route through the socket.
@@ -198,7 +199,7 @@ func (p agentProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// A bot turn's container: its own turn's commands and nothing else.
 		m := botTurnSockRoute.FindStringSubmatch(r.URL.Path)
 		if m == nil || m[1] != runID {
-			sockMessage(w, http.StatusForbidden, "a bot's agent socket serves only its own turn's commands: /v2/bot-turns/<this turn>/(reply|delegate|cards|quiet|notify|files|routines|done|fail|agent-session|runs/<run>/<action>|workflows/<id>/runs)")
+			sockMessage(w, http.StatusForbidden, "a bot's agent socket serves only its own turn's commands: /v2/bot-turns/<this turn>/(reply|delegate|cards|quiet|notify|files|routines|done|fail|agent-session|runs/<run>/<action>|proposals/<proposal>/<action>|workflows/<id>/runs)")
 			return
 		}
 		b, err := io.ReadAll(io.LimitReader(r.Body, maxMoveBody+1))

@@ -80,7 +80,7 @@ func (e *Engine) RequestBotAgentSession(ctx context.Context, account int64, host
 			return err
 		}
 		if slices.Contains(shape.actions, AgentTokenCreate) {
-			return bad("a bot's agent session manages runs (approve, deny, input, launch); it does not create workflows: leave create out")
+			return bad("a bot's agent session manages runs and proposals; it does not create workflows directly: leave create out")
 		}
 		out, err = scanAgentToken(tx.QueryRow(ctx, `INSERT INTO agent_approval_tokens
 			(account_id, requested_host, requested_agent_id, reason, requested_scope, requested_scope_value,

@@ -108,26 +108,35 @@ func proposalChanges(a, b *workflow.WorkflowState) []proposalChange {
 }
 
 type proposalView struct {
-	ID, WorkflowID, Summary, Operation, Proposer, ProposedBy, RunID, Status, Reason, ReplacesID string
-	Created, Expiry                                                                             time.Time
-	TokenCreated                                                                                *time.Time
-	Decided, Undone                                                                             *time.Time
-	BeforeState, AfterState, AppliedState, UndoState                                            *workflow.WorkflowState
-	Input, StartedRunID                                                                         string
-	RawBefore, RawAfter                                                                         string
-	Target, Dictation                                                                           string
-	Host, Repo                                                                                  string
-	BaseVersion, ResultVersion                                                                  int
-	Pending, Applied, Reopenable                                                                bool
-	SecretsConfigured                                                                           bool
-	Embed                                                                                       bool // framed by the workflow map (?embed=1)
-	SecretSlots                                                                                 []workflow.SecretRequest
-	Reopens                                                                                     []proposalReopen
-	Changes                                                                                     []proposalChange
-	Comments                                                                                    []proposalComment
-	Dependencies                                                                                []dependencyItem
-	Dependents                                                                                  []dependencyItem
-	Prefill                                                                                     *prefillView
+	ID, WorkflowID, Summary, Operation, Proposer, ProposedBy, RunID, Status, Reason, RejectReason, ReplacesID string
+	Created, Expiry                                                                                           time.Time
+	TokenCreated                                                                                              *time.Time
+	Decided, Undone                                                                                           *time.Time
+	BeforeState, AfterState, AppliedState, UndoState                                                          *workflow.WorkflowState
+	Input, StartedRunID                                                                                       string
+	RawBefore, RawAfter                                                                                       string
+	Target, Dictation                                                                                         string
+	Host, Repo                                                                                                string
+	BaseVersion, ResultVersion, Revision                                                                      int
+	DecidedBy, DecidedAgentTokenID, DecidedAgentID                                                            string
+	Pending, Applied, Reopenable                                                                              bool
+	SecretsConfigured                                                                                         bool
+	Embed                                                                                                     bool // framed by the workflow map (?embed=1)
+	SecretSlots                                                                                               []workflow.SecretRequest
+	Reopens                                                                                                   []proposalReopen
+	Events                                                                                                    []proposalEventView
+	Changes                                                                                                   []proposalChange
+	Comments                                                                                                  []proposalComment
+	Dependencies                                                                                              []dependencyItem
+	Dependents                                                                                                []dependencyItem
+	Prefill                                                                                                   *prefillView
+}
+
+type proposalEventView struct {
+	Kind, Actor, ActorAgentID, AgentTokenID, Reason string
+	Revision                                        int
+	OnBehalfOf                                      bool
+	At                                              time.Time
 }
 
 func (p proposalView) Headline() string {
@@ -272,8 +281,9 @@ func (c proposalComment) AnswerPending() bool {
 
 func readProposalViews(ctx context.Context, v viewer, id, wid string) ([]proposalView, error) {
 	rows, err := v.pool.Query(ctx, `SELECT id::text,coalesce(workflow_id::text,''),summary,operation,proposer,proposed_by,run_id,effective_status,
- withdraw_reason,coalesce(replaces_id::text,''),created_at,expires_at,decided_at,undone_at,before_state,proposed_state,after_state,undo_state,
- (SELECT t.created_at FROM mcp_tokens t WHERE 'mcp:' || t.id::text = proposer) AS token_created_at,input,coalesce(started_run_id::text,''),secret_slots,host,repo
+ withdraw_reason,coalesce(reject_reason,''),coalesce(replaces_id::text,''),created_at,expires_at,decided_at,undone_at,before_state,proposed_state,after_state,undo_state,
+ (SELECT t.created_at FROM mcp_tokens t WHERE 'mcp:' || t.id::text = proposer) AS token_created_at,input,coalesce(started_run_id::text,''),secret_slots,host,repo,
+ revision,decided_by,coalesce(decided_agent_token_id::text,''),decided_agent_id
  FROM workflow_proposal_status WHERE ($1='' OR id::text=$1) AND ($2='' OR workflow_id::text=$2)
  ORDER BY (effective_status='pending') DESC,created_at DESC,id LIMIT 200`, id, wid)
 	if err != nil {
@@ -282,7 +292,7 @@ func readProposalViews(ctx context.Context, v viewer, id, wid string) ([]proposa
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (proposalView, error) {
 		var p proposalView
 		var before, after, applied, undo, slotsJSON []byte
-		err := row.Scan(&p.ID, &p.WorkflowID, &p.Summary, &p.Operation, &p.Proposer, &p.ProposedBy, &p.RunID, &p.Status, &p.Reason, &p.ReplacesID, &p.Created, &p.Expiry, &p.Decided, &p.Undone, &before, &after, &applied, &undo, &p.TokenCreated, &p.Input, &p.StartedRunID, &slotsJSON, &p.Host, &p.Repo)
+		err := row.Scan(&p.ID, &p.WorkflowID, &p.Summary, &p.Operation, &p.Proposer, &p.ProposedBy, &p.RunID, &p.Status, &p.Reason, &p.RejectReason, &p.ReplacesID, &p.Created, &p.Expiry, &p.Decided, &p.Undone, &before, &after, &applied, &undo, &p.TokenCreated, &p.Input, &p.StartedRunID, &slotsJSON, &p.Host, &p.Repo, &p.Revision, &p.DecidedBy, &p.DecidedAgentTokenID, &p.DecidedAgentID)
 		if err != nil {
 			return p, err
 		}
@@ -369,6 +379,21 @@ func proposalPage(cfg Config, v viewer) http.HandlerFunc {
 			http.Error(w, err.Error(), 500)
 			return
 		}
+		rows, err = v.pool.Query(r.Context(), `SELECT kind, actor, actor_agent_id, coalesce(agent_token_id::text, ''), coalesce(revision, 0), reason, on_behalf_of, at
+			FROM workflow_proposal_events WHERE proposal_id = $1 ORDER BY id`, id)
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		ps[0].Events, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (proposalEventView, error) {
+			var ev proposalEventView
+			err := row.Scan(&ev.Kind, &ev.Actor, &ev.ActorAgentID, &ev.AgentTokenID, &ev.Revision, &ev.Reason, &ev.OnBehalfOf, &ev.At)
+			return ev, err
+		})
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
 		ps[0].Dependencies, ps[0].Dependents, err = readProposalDependencies(r.Context(), v.pool, id)
 		if err != nil {
 			http.Error(w, err.Error(), 500)
@@ -449,4 +474,4 @@ func workflowVersionPage(v viewer) http.HandlerFunc {
 
 //go:embed proposals.html
 var proposalsHTML string
-var proposalTmpl = template.Must(template.New("proposals").Funcs(localFuncs).Funcs(template.FuncMap{"markdown": markdown, "inlineDiff": proposalInlineDiff}).Parse(proposalsHTML + layoutHTML))
+var proposalTmpl = template.Must(template.New("proposals").Funcs(localFuncs).Funcs(template.FuncMap{"markdown": markdown, "inlineDiff": proposalInlineDiff, "short": short}).Parse(proposalsHTML + layoutHTML))

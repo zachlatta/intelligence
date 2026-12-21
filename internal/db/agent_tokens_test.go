@@ -155,4 +155,47 @@ func TestAgentApprovalTokensSchemaViewAndRLS(t *testing.T) {
 	)`).Scan(&colExists); err != nil || !colExists {
 		t.Fatalf("workflow_run_events.agent_token_id missing: exists=%v err=%v", colExists, err)
 	}
+
+	// Proposal lifecycle actions are allowed, and proposal-approve-privileged requires proposal-approve.
+	if _, err := d.Owner.Exec(ctx, `INSERT INTO agent_approval_tokens
+		(account_id, status, requested_host, requested_scope, requested_actions, requested_ttl_seconds, claim_hash, created_at, request_expires_at)
+		VALUES ($1, 'pending', 'host-1', 'all', ARRAY['proposal-approve-privileged'], 3600, 'x-priv-only', now(), now() + interval '1 hour')`, annID); err == nil {
+		t.Error("proposal-approve-privileged without proposal-approve was accepted")
+	}
+	if _, err := d.Owner.Exec(ctx, `INSERT INTO agent_approval_tokens
+		(account_id, status, requested_host, requested_scope, requested_actions, requested_ttl_seconds, claim_hash, created_at, request_expires_at)
+		VALUES ($1, 'pending', 'host-1', 'all', ARRAY['proposal-approve', 'proposal-approve-privileged', 'proposal-reject', 'proposal-edit', 'proposal-withdraw'], 3600, 'x-prop-all', now(), now() + interval '1 hour')`, annID); err != nil {
+		t.Fatalf("proposal lifecycle actions refused: %v", err)
+	}
+
+	// workflow_proposal_revisions and workflow_proposal_events are RLS-isolated and read-only.
+	var annProp, bobProp string
+	if err := d.Owner.QueryRow(ctx, `INSERT INTO workflow_proposals (account_id, proposer, operation, summary, created_at, expires_at)
+		VALUES ($1, 'host:h1', 'create', 'Ann prop', now(), now() + interval '1 day') RETURNING id::text`, annID).Scan(&annProp); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Owner.QueryRow(ctx, `INSERT INTO workflow_proposals (account_id, proposer, operation, summary, created_at, expires_at)
+		VALUES ($1, 'host:h2', 'create', 'Bob prop', now(), now() + interval '1 day') RETURNING id::text`, bobID).Scan(&bobProp); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Owner.Exec(ctx, `INSERT INTO workflow_proposal_revisions (proposal_id, account_id, revision, summary)
+		VALUES ($1, $2, 1, 'Ann rev'), ($3, $4, 1, 'Bob rev')`, annProp, annID, bobProp, bobID); err != nil {
+		t.Fatalf("insert proposal revisions: %v", err)
+	}
+	if _, err := d.Owner.Exec(ctx, `INSERT INTO workflow_proposal_events (proposal_id, account_id, kind, actor, on_behalf_of)
+		VALUES ($1, $2, 'edited', 'agent:a', true), ($3, $4, 'edited', 'agent:b', true)`, annProp, annID, bobProp, bobID); err != nil {
+		t.Fatalf("insert proposal events: %v", err)
+	}
+	var revCount, evCount int
+	if err := annPool.QueryRow(ctx, `SELECT count(*) FROM workflow_proposal_revisions`).Scan(&revCount); err != nil || revCount != 1 {
+		t.Fatalf("ann sees %d revisions (err=%v), want 1", revCount, err)
+	}
+	if err := annPool.QueryRow(ctx, `SELECT count(*) FROM workflow_proposal_events`).Scan(&evCount); err != nil || evCount != 1 {
+		t.Fatalf("ann sees %d events (err=%v), want 1", evCount, err)
+	}
+	for _, stmt := range []string{`DELETE FROM workflow_proposal_revisions`, `DELETE FROM workflow_proposal_events`} {
+		if _, err := annPool.Exec(ctx, stmt); err == nil {
+			t.Errorf("read-only account role ran %q", stmt)
+		}
+	}
 }
