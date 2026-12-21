@@ -298,9 +298,6 @@ func (a api) latestCheckpoint(ctx context.Context, runID, root, container string
 // routes bind the credential to it.
 const ContainerHeader = "X-Intelligence-Container"
 
-// RunTokenHeader carries a container's run credential to the server, beside the host key.
-const RunTokenHeader = runTokenHeader
-
 // postBotTurn posts in to the bot turn's /api/bot-turns/{id}/<action> with the turn's run
 // credential and its container.
 func (a api) postBotTurn(ctx context.Context, turnID, root, container, action string, in, out any) error {
