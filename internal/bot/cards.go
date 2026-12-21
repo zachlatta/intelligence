@@ -172,7 +172,12 @@ func ExtractMCPAppFromToolCall(item []byte) (ExtractedMCPApp, bool) {
 		viaPDW = true
 		toolName = rawTool
 		if srv, tl, ok := strings.Cut(rawTool, "__"); ok && srv != "" && tl != "" {
-			explicitServer = strings.ToLower(srv)
+			if strings.EqualFold(srv, MCPServerIntelligence) {
+				explicitServer = MCPServerIntelligence
+			} else {
+				// All other `pdw call <conn>__<tool>` calls are served by PDW's MCP gateway.
+				explicitServer = MCPServerPDW
+			}
 			baseTool = tl
 		} else {
 			explicitServer = MCPServerPDW
@@ -414,14 +419,20 @@ func inferMCPServer(resourceURI, explicitServer, metaServer string, viaPDW bool)
 	if resourceURI == MCPReviewAppURI {
 		return MCPServerIntelligence
 	}
+	if strings.HasPrefix(resourceURI, "ui://pdw/") {
+		return MCPServerPDW
+	}
 	if metaServer != "" {
 		return strings.ToLower(metaServer)
 	}
+	if viaPDW {
+		if explicitServer == MCPServerIntelligence {
+			return MCPServerIntelligence
+		}
+		return MCPServerPDW
+	}
 	if explicitServer != "" {
 		return explicitServer
-	}
-	if viaPDW || strings.HasPrefix(resourceURI, "ui://pdw/") {
-		return MCPServerPDW
 	}
 	if u, err := url.Parse(resourceURI); err == nil && u.Host != "" {
 		return strings.ToLower(u.Host)

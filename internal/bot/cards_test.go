@@ -271,3 +271,30 @@ func TestNoRegexURLScrapingWithoutToolCalls(t *testing.T) {
 		t.Fatalf("plain URL in reply produced %d invocations, want 0", len(got))
 	}
 }
+
+func TestExtractPDWCallNamespacedProxiedTool(t *testing.T) {
+	t.Parallel()
+	out, _ := json.Marshal(map[string]any{
+		"_meta": map[string]any{"ui": map[string]any{"resourceUri": "ui://pdw/mutation-review"}},
+		"structuredContent": map[string]any{
+			"mutationId": "mut-outliner-1",
+		},
+	})
+	item, _ := json.Marshal(map[string]any{
+		"type":   "tool_call",
+		"name":   "Bash",
+		"status": "completed",
+		"detail": map[string]any{
+			"type":    "shell",
+			"command": `pdw call outliner__propose_mutation --data '{"title":"Update doc"}'`,
+			"output":  string(out),
+		},
+	})
+	ext, ok := ExtractMCPAppFromToolCall(item)
+	if !ok {
+		t.Fatalf("ExtractMCPAppFromToolCall(outliner__propose_mutation) = false, want true")
+	}
+	if ext.Server != MCPServerPDW || ext.ResourceURI != "ui://pdw/mutation-review" || ext.ToolName != "outliner__propose_mutation" {
+		t.Fatalf("extracted = %+v, want server=pdw uri=ui://pdw/mutation-review tool=outliner__propose_mutation", ext)
+	}
+}

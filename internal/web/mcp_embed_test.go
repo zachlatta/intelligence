@@ -749,22 +749,50 @@ func TestEmbedFormOriginAllowedNestedAndCrossSiteRefused(t *testing.T) {
 	}
 
 	// Native form POST from nested /embed/* iframe sends Origin: <PUBLIC_URL> with
-	// Sec-Fetch-Site: cross-site (ancestor frame on another origin) and/or Sec-Fetch-Dest: empty
-	// with Sec-Fetch-Mode: navigate (Chromium nested iframe form POST).
-	// This MUST succeed (303 redirect with decided=approve) and approve the token.
-	nestedHeaders := map[string]string{
-		"Content-Type":   "application/x-www-form-urlencoded",
-		"Origin":         "https://intel.example.test",
-		"Sec-Fetch-Site": "cross-site",
-		"Sec-Fetch-Mode": "navigate",
-		"Sec-Fetch-Dest": "empty",
+	// Sec-Fetch-Site: cross-site (ancestor frame on another origin) and either Sec-Fetch-Dest:
+	// iframe or Sec-Fetch-Dest: empty (Chromium nested iframe form POST), with Sec-Fetch-Mode:
+	// navigate. Both MUST succeed (303 redirect with decided=approve).
+	_, _, _, tokID2 := seedCardTestTargets(t, ts, ts.acct.ID)
+	shownRaw2 := mcpOK(t, h, mcpToken, "show_agent_token", map[string]any{"id": tokID2})
+	var shown2 struct {
+		EmbedURL string `json:"embedURL"`
 	}
-	rec := call(t, anon(h), http.MethodPost, "/embed/form/agent-tokens/"+tokID+"/approve", formBody, nestedHeaders)
-	if rec.Code != http.StatusSeeOther || !strings.Contains(rec.Header().Get("Location"), "decided=approve") {
-		t.Fatalf("nested embed approve = %d loc=%q body=%q, want 303 decided=approve", rec.Code, rec.Header().Get("Location"), rec.Body.String())
+	if err := json.Unmarshal([]byte(shownRaw2), &shown2); err != nil || shown2.EmbedURL == "" {
+		t.Fatalf("show_agent_token(2) = %s %v", shownRaw2, err)
 	}
-	var status string
-	if err := d.Owner.QueryRow(t.Context(), `SELECT status FROM agent_approval_tokens WHERE id = $1`, tokID).Scan(&status); err != nil || status != "approved" {
-		t.Fatalf("agent token status = %q %v, want approved", status, err)
+	embedTok2 := extractEmbedToken(t, shown2.EmbedURL)
+	pageRec2 := call(t, anon(h), http.MethodGet, "/embed/agent-tokens/"+tokID2+"?token="+url.QueryEscape(embedTok2), "", nil)
+	verMatch2 := regexp.MustCompile(`data-version="([0-9a-f]{32})"`).FindStringSubmatch(pageRec2.Body.String())
+	if len(verMatch2) != 2 {
+		t.Fatalf("missing data-version in embed page 2")
+	}
+	formBody2 := url.Values{
+		"token":        {embedTok2},
+		"version":      {verMatch2[1]},
+		"actionsShown": {"1"},
+		"actions":      {"approve"},
+	}.Encode()
+
+	for _, tc := range []struct {
+		name, id, body, dest string
+	}{
+		{"nested dest=empty", tokID, formBody, "empty"},
+		{"nested dest=iframe", tokID2, formBody2, "iframe"},
+	} {
+		hdrs := map[string]string{
+			"Content-Type":   "application/x-www-form-urlencoded",
+			"Origin":         "https://intel.example.test",
+			"Sec-Fetch-Site": "cross-site",
+			"Sec-Fetch-Mode": "navigate",
+			"Sec-Fetch-Dest": tc.dest,
+		}
+		rec := call(t, anon(h), http.MethodPost, "/embed/form/agent-tokens/"+tc.id+"/approve", tc.body, hdrs)
+		if rec.Code != http.StatusSeeOther || !strings.Contains(rec.Header().Get("Location"), "decided=approve") {
+			t.Fatalf("%s: approve = %d loc=%q body=%q, want 303 decided=approve", tc.name, rec.Code, rec.Header().Get("Location"), rec.Body.String())
+		}
+		var status string
+		if err := d.Owner.QueryRow(t.Context(), `SELECT status FROM agent_approval_tokens WHERE id = $1`, tc.id).Scan(&status); err != nil || status != "approved" {
+			t.Fatalf("%s: agent token status = %q %v, want approved", tc.name, status, err)
+		}
 	}
 }
