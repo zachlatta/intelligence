@@ -12,6 +12,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/zachlatta/intelligence/internal/bot"
 	"github.com/zachlatta/intelligence/internal/fleet"
 )
 
@@ -122,9 +123,9 @@ func botTurnLabel(status, activeTurn string, queued int64) string {
 		return "Running"
 	case queued > 0:
 		return "Queued"
-	case status == "paused":
+	case status == bot.StatusPaused:
 		return "Paused"
-	case status == "archived":
+	case status == bot.StatusArchived:
 		return "Archived"
 	}
 	return "Idle"

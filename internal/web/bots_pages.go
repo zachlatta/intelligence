@@ -92,18 +92,17 @@ var pdwCapabilityChoices = []struct{ Key, Label string }{
 
 // botRow is one bot as bot_status shows it.
 type botRow struct {
-	ID, Slug, Name, Emoji, Role, Template, Status                    string
-	Provider, Model, Thinking, BGProvider, BGModel, BGThinking       string
-	Runtime, Host, Repo, RepoURL, NotifyPolicy, CreatedBy            string
-	ActiveTurnID, ActiveTurnStatus, ActiveTurnHost, ActiveTurnAgent  string
-	LastMessageRole, LastMessagePreview                              string
-	Primary                                                          bool
-	PDWCapabilities                                                  []string
-	Quiet                                                            bot.QuietHours
-	Files, Pages, Threads, QueuedTurns, ActiveRoutines, PendingTurns int64
-	PendingRoutines                                                  int64
-	CreatedAt, UpdatedAt                                             time.Time
-	DeletedAt, LastMessageAt                                         *time.Time
+	ID, Slug, Name, Emoji, Role, Template, Status                       string
+	Provider, Model, Thinking, BGProvider, BGModel, BGThinking          string
+	Runtime, Host, Repo, RepoURL, NotifyPolicy, CreatedBy               string
+	ActiveTurnID, ActiveTurnStatus, ActiveTurnHost, ActiveTurnAgent     string
+	LastMessageRole, LastMessagePreview                                 string
+	Primary                                                             bool
+	PDWCapabilities                                                     []string
+	Quiet                                                               bot.QuietHours
+	Files, Pages, Threads, QueuedTurns, ActiveRoutines, PendingRoutines int64
+	CreatedAt, UpdatedAt                                                time.Time
+	DeletedAt, LastMessageAt                                            *time.Time
 }
 
 const botRowColumns = `id::text, slug, name, emoji, role, template, status, provider, model, thinking, bg_provider, bg_model, bg_thinking,
