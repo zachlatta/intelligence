@@ -12,12 +12,14 @@ package gatewayauth
 import (
 	"context"
 	"errors"
+	"log"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/zachlatta/intelligence/internal/runcreds"
@@ -81,12 +83,22 @@ type Verifier struct {
 	// OnCut, if set, is called with a gateway token's id when a hard revoke asks for its streams
 	// in flight to be cut (NOTIFY run_credential_revoked 'cut:<id>'). It must not block.
 	OnCut func(credentialID string)
+	Logf  func(format string, args ...any)
 
-	mu        sync.Mutex
-	cache     map[[32]byte]entry
-	epoch     uint64 // bumped by every eviction, so a lookup racing one is not cached
-	listening atomic.Bool
-	lookups   atomic.Int64 // database reads, for tests
+	mu                  sync.Mutex
+	cache               map[[32]byte]entry
+	epoch               uint64 // bumped by every eviction, so a lookup racing one is not cached
+	listening           atomic.Bool
+	lookups             atomic.Int64 // database reads, for tests
+	legacyBotTurnLogged atomic.Bool
+}
+
+func (v *Verifier) logf(format string, args ...any) {
+	if v.Logf != nil {
+		v.Logf(format, args...)
+		return
+	}
+	log.Printf(format, args...)
 }
 
 func (v *Verifier) now() time.Time {
@@ -156,7 +168,9 @@ func checkHost(g Grant, host string) (Grant, error) {
 }
 
 // lookup reads the token's grant, and until when it holds without another look: the token's
-// expiry, its root's hard expiry and its root's idle deadline.
+// expiry, its root's hard expiry and its root's idle deadline. When the gateway deploys before the
+// server adds derived_credentials.bot_turn_id, it falls back to the pre-migration query (logged
+// once) so live tokens keep working until the server migrates.
 func (v *Verifier) lookup(ctx context.Context, hash []byte, now time.Time) (Grant, time.Time, error) {
 	v.lookups.Add(1)
 	var (
@@ -177,6 +191,22 @@ func (v *Verifier) lookup(ctx context.Context, hash []byte, now time.Time) (Gran
 		Scan(&g.CredentialID, &g.RunCredentialID, &g.AccountID, &g.RunID, &g.BotID, &g.BotTurnID, &g.RoutineID,
 			&g.Host, &g.Providers, &g.Routes,
 			&g.BudgetUSD, &g.CapTokens, &expires, &revoked, &rootDead, &rootHard, &idleAt)
+	if missingColumn(err, "bot_turn_id") {
+		if v.legacyBotTurnLogged.CompareAndSwap(false, true) {
+			v.logf("gatewayauth: derived_credentials has no bot_turn_id column yet; verifying tokens without bot attribution until the server migrates")
+		}
+		err = v.DB.QueryRow(ctx, `SELECT d.id::text, coalesce(d.run_credential_id::text, ''), d.account_id,
+				coalesce(r.run_id::text, ''), d.host, d.providers, d.routes,
+				d.budget_usd::float8, coalesce(d.cap_tokens, 0), d.expires_at, d.revoked_at IS NOT NULL,
+				coalesce(r.revoked_at IS NOT NULL OR r.suspended_at IS NOT NULL, false),
+				r.hard_expires_at, coalesce(r.last_used_at, r.created_at) + r.idle_timeout
+			FROM derived_credentials d
+			LEFT JOIN run_credentials r ON r.id = d.run_credential_id
+			WHERE d.token_hash = $1 AND d.kind = 'gateway'`, hash).
+			Scan(&g.CredentialID, &g.RunCredentialID, &g.AccountID, &g.RunID,
+				&g.Host, &g.Providers, &g.Routes,
+				&g.BudgetUSD, &g.CapTokens, &expires, &revoked, &rootDead, &rootHard, &idleAt)
+	}
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		return Grant{}, time.Time{}, ErrInvalid
@@ -204,6 +234,11 @@ func (v *Verifier) lookup(ctx context.Context, hash []byte, now time.Time) (Gran
 		g.ExpiresAt = *rootHard
 	}
 	return g, until, nil
+}
+
+func missingColumn(err error, col string) bool {
+	var pg *pgconn.PgError
+	return errors.As(err, &pg) && pg.Code == "42703" && strings.Contains(pg.Message, col)
 }
 
 // Run listens for revocations until ctx ends, reconnecting after a dropped connection. Until it

@@ -575,9 +575,9 @@ func (s *Store) MintBotTurnGateway(ctx context.Context, accountID int64, host, t
 	if !isUUID(turnID) {
 		return Secret{}, Gateway{}, ErrNotFound
 	}
-	var turnHost, status, runtime string
-	err = s.DB.QueryRow(ctx, `SELECT host, status, runtime FROM bot_turns WHERE id = $1::uuid AND account_id = $2`,
-		turnID, accountID).Scan(&turnHost, &status, &runtime)
+	var botID, turnHost, status, runtime string
+	err = s.DB.QueryRow(ctx, `SELECT bot_id::text, host, status, runtime FROM bot_turns WHERE id = $1::uuid AND account_id = $2`,
+		turnID, accountID).Scan(&botID, &turnHost, &status, &runtime)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Secret{}, Gateway{}, ErrNotFound
 	}
@@ -598,6 +598,12 @@ func (s *Store) MintBotTurnGateway(ctx context.Context, accountID int64, host, t
 		ttl = DefaultHostTTL
 	}
 	now := s.now()
+	// Revoke any still-live Paseo gateway tokens from earlier turns of this bot.
+	if _, err := s.DB.Exec(ctx, `UPDATE derived_credentials SET revoked_at = $3, revoke_result = 'ok'
+		WHERE bot_turn_id IN (SELECT id FROM bot_turns WHERE bot_id = $1::uuid AND id <> $2::uuid)
+		  AND revoked_at IS NULL`, botID, turnID, now); err != nil {
+		return Secret{}, Gateway{}, err
+	}
 	g := Gateway{AccountID: accountID, Host: host, Providers: spec.Providers, Routes: spec.Routes,
 		BudgetUSD: spec.BudgetUSD, ExpiresAt: now.Add(ttl), CapTokens: spec.CapTokens, CapSource: CapRequested,
 		BotTurnID: turnID}

@@ -65,7 +65,7 @@ func TestBotTurnAttributionBothRuntimes(t *testing.T) {
 		}
 	}
 	mustRow(&botID, `INSERT INTO bots (account_id, slug, name, provider, model, bg_provider, bg_model, runtime)
-		VALUES (1, 'chief', 'Chief', 'claude', 'claude-test', 'claude', 'claude-test', 'paseo') RETURNING id::text`)
+		VALUES (1, 'helper', 'Helper', 'claude', 'claude-test', 'claude', 'claude-test', 'paseo') RETURNING id::text`)
 	mustRow(&threadID, `INSERT INTO bot_threads (account_id, bot_id, is_default) VALUES (1, $1, true) RETURNING id::text`, botID)
 	mustRow(&routineID, `INSERT INTO bot_routines (account_id, bot_id, name, instructions, cron)
 		VALUES (1, $1, 'Daily digest', 'Summarize', '0 9 * * *') RETURNING id::text`, botID)
@@ -144,13 +144,23 @@ func TestBotTurnAttributionBothRuntimes(t *testing.T) {
 		t.Fatalf("paseo message turn via relay: %d", code)
 	}
 
-	// End Turn 1 (trigger revokes its Paseo gateway token) and start Turn 2 (routine) on the same bot.
+	// Simulate `intelligence bot done`: status becomes 'succeeded' while settled_at is still NULL.
+	// The agent's final post-done LLM call through the relay must still succeed (200) and stay
+	// attributed to paseoMsgTurn until the turn settles.
 	if _, err := f.d.Owner.Exec(ctx, `UPDATE bot_turns SET status = 'succeeded', finished_at = now() WHERE id = $1`, paseoMsgTurn); err != nil {
 		t.Fatal(err)
 	}
-	var liveAfterEnd int
-	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM derived_credentials WHERE bot_turn_id = $1 AND revoked_at IS NULL`, paseoMsgTurn).Scan(&liveAfterEnd); err != nil || liveAfterEnd != 0 {
-		t.Fatalf("expected paseo turn 1 gateway token revoked on turn end, got %d live (err=%v)", liveAfterEnd, err)
+	if code := sendViaRelay(); code != http.StatusOK {
+		t.Fatalf("post-done paseo message turn call via relay: %d, want 200", code)
+	}
+
+	// Once the turn settles (settled_at set), its Paseo gateway token is revoked immediately.
+	if _, err := f.d.Owner.Exec(ctx, `UPDATE bot_turns SET settled_at = now() WHERE id = $1`, paseoMsgTurn); err != nil {
+		t.Fatal(err)
+	}
+	var liveAfterSettle int
+	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM derived_credentials WHERE bot_turn_id = $1 AND revoked_at IS NULL`, paseoMsgTurn).Scan(&liveAfterSettle); err != nil || liveAfterSettle != 0 {
+		t.Fatalf("expected paseo turn 1 gateway token revoked on settle, got %d live (err=%v)", liveAfterSettle, err)
 	}
 
 	mustRow(&paseoRoutineTurn, `INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, routine_id, status, host, runtime, started_at)
@@ -159,12 +169,20 @@ func TestBotTurnAttributionBothRuntimes(t *testing.T) {
 	if code := sendViaRelay(); code != http.StatusOK {
 		t.Fatalf("paseo routine turn via relay: %d", code)
 	}
+	// Canceling a Paseo turn revokes its gateway token immediately (without waiting for settle).
+	if _, err := f.d.Owner.Exec(ctx, `UPDATE bot_turns SET status = 'canceled', finished_at = now() WHERE id = $1`, paseoRoutineTurn); err != nil {
+		t.Fatal(err)
+	}
+	var liveAfterCancel int
+	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM derived_credentials WHERE bot_turn_id = $1 AND revoked_at IS NULL`, paseoRoutineTurn).Scan(&liveAfterCancel); err != nil || liveAfterCancel != 0 {
+		t.Fatalf("expected canceled paseo turn gateway token revoked at once, got %d live (err=%v)", liveAfterCancel, err)
+	}
 
-	// Wait for all 3 requests to flush to gateway_requests and verify attribution + bot_llm_usage.
-	eventually(t, "3 attributed bot requests", func() bool {
+	// Wait for all 4 requests to flush to gateway_requests and verify attribution + bot_llm_usage.
+	eventually(t, "4 attributed bot requests", func() bool {
 		var n int
 		_ = f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM gateway_requests WHERE bot_id = $1 AND bot_turn_id IS NOT NULL`, botID).Scan(&n)
-		return n == 3
+		return n == 4
 	})
 
 	type wantRow struct {
@@ -172,11 +190,12 @@ func TestBotTurnAttributionBothRuntimes(t *testing.T) {
 		runtime   string
 		turnKind  string
 		routineID string
+		wantReqs  int64
 	}
 	for _, want := range []wantRow{
-		{containerTurn, "container", "routine", routineID},
-		{paseoMsgTurn, "paseo", "message", ""},
-		{paseoRoutineTurn, "paseo", "routine", routineID},
+		{containerTurn, "container", "routine", routineID, 1},
+		{paseoMsgTurn, "paseo", "message", "", 2},
+		{paseoRoutineTurn, "paseo", "routine", routineID, 1},
 	} {
 		var gotBot, gotRuntime, gotKind, gotRoutine string
 		var reqs, inTok, outTok int64
@@ -185,9 +204,9 @@ func TestBotTurnAttributionBothRuntimes(t *testing.T) {
 			Scan(&gotBot, &gotRuntime, &gotKind, &gotRoutine, &reqs, &inTok, &outTok); err != nil {
 			t.Fatalf("bot_llm_usage for %s (%s): %v", want.turnID, want.runtime, err)
 		}
-		if gotBot != botID || gotRuntime != want.runtime || gotKind != want.turnKind || gotRoutine != want.routineID || reqs != 1 || outTok == 0 {
-			t.Errorf("turn %s: got bot=%s runtime=%s kind=%s routine=%q reqs=%d in=%d out=%d",
-				want.turnID, gotBot, gotRuntime, gotKind, gotRoutine, reqs, inTok, outTok)
+		if gotBot != botID || gotRuntime != want.runtime || gotKind != want.turnKind || gotRoutine != want.routineID || reqs != want.wantReqs || outTok == 0 {
+			t.Errorf("turn %s: got bot=%s runtime=%s kind=%s routine=%q reqs=%d (want %d) in=%d out=%d",
+				want.turnID, gotBot, gotRuntime, gotKind, gotRoutine, reqs, want.wantReqs, inTok, outTok)
 		}
 	}
 }

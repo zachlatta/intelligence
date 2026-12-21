@@ -35,11 +35,30 @@ CREATE OR REPLACE FUNCTION bot_turns_revoke_credentials_on_end() RETURNS trigger
 BEGIN
     UPDATE run_credentials SET revoked_at = now(), revoke_reason = 'run_ended'
      WHERE bot_turn_id = NEW.id AND revoked_at IS NULL;
+    -- Paseo bot turns set status = 'succeeded' as soon as the agent runs `intelligence bot done`,
+    -- before the agent processes that tool result and finishes its final LLM call. Keep their
+    -- derived_credentials live until settled_at (or immediately on failed/canceled).
+    IF NEW.status IN ('failed', 'canceled') THEN
+        UPDATE derived_credentials SET revoked_at = now(), revoke_result = 'ok'
+         WHERE bot_turn_id = NEW.id AND revoked_at IS NULL;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE FUNCTION bot_turns_revoke_paseo_gateway_on_settle() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
     UPDATE derived_credentials SET revoked_at = now(), revoke_result = 'ok'
      WHERE bot_turn_id = NEW.id AND revoked_at IS NULL;
     RETURN NEW;
 END;
 $$;
+
+CREATE TRIGGER bot_turns_revoke_paseo_gateway_on_settle
+    AFTER UPDATE OF settled_at ON bot_turns
+    FOR EACH ROW
+    WHEN (NEW.settled_at IS NOT NULL AND OLD.settled_at IS NULL)
+    EXECUTE FUNCTION bot_turns_revoke_paseo_gateway_on_settle();
 
 ALTER TABLE gateway_requests
     ADD COLUMN bot_id      uuid REFERENCES bots(id) ON DELETE CASCADE,

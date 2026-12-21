@@ -307,3 +307,29 @@ func TestDroppedListenerBypassesCache(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+// When the gateway deploys before the server runs the migration adding
+// derived_credentials.bot_turn_id, Verify falls back to the pre-migration query (logged once)
+// so live tokens keep working.
+func TestVerifyFallsBackWhenBotTurnColumnMissing(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	_, gw := f.gateway(t, runcreds.Owner{RunID: f.run}, runcreds.GatewaySpec{Providers: []string{"claude"}})
+	if _, err := f.d.Owner.Exec(ctx, `ALTER TABLE derived_credentials DROP COLUMN bot_turn_id CASCADE`); err != nil {
+		t.Fatal(err)
+	}
+	var logged int
+	f.v.Logf = func(string, ...any) { logged++ }
+	for range 2 {
+		g, err := f.v.Verify(ctx, gw, "host-a")
+		if err != nil {
+			t.Fatalf("Verify on pre-migration schema: %v", err)
+		}
+		if g.RunID != f.run || g.Host != "host-a" || !g.AllowsProvider("claude") || g.BotTurnID != "" {
+			t.Fatalf("unexpected grant %+v", g)
+		}
+	}
+	if logged != 1 {
+		t.Fatalf("fallback logged %d times, want 1", logged)
+	}
+}

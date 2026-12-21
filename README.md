@@ -309,7 +309,7 @@ The hierarchy is hosts > workspaces > agents:
   `ssh_cert`, with its delivery, upstream reference, a gateway token's hash, providers, routes and
   budget, expiry, and `revoked_at` with `revoke_result` (`ok`, `already_expired`, `exposed` for a
   secret that cannot be recalled, or `failed:<why>`); a `gateway` row with no run credential is a
-  host-scoped token), `secret_events` (the secret broker's audit of each mint, fetch, proxied use,
+  host-scoped token or, when `bot_turn_id` is set, a Paseo bot turn's gateway token), `secret_events` (the secret broker's audit of each mint, fetch, proxied use,
   revocation, exposure and refusal, by secret name; append-only: a trigger refuses every update,
   delete and truncate except the cascade of a deleted account), `gateway_requests` (each request
   through the gateway: run, bot (`bot_id`, `bot_turn_id`, `routine_id` when a bot turn made it on
@@ -486,7 +486,13 @@ runtime is refused, and only the routes below write them.
   secret-injection routes they may use, an estimated budget and a token cap. One derived from a
   root is bound to its host and ends no later than the root. A host-scoped one
   (`POST /api/v2/hosts/gateway-tokens`, no run) carries its own budget and cap and lasts up to 24
-  hours: the V1 canary's gateway bearer.
+  hours: the V1 canary's gateway bearer. A Paseo bot turn's one
+  (`POST /api/v2/bot-turns/{id}/gateway-tokens`, host key, bound to that host's live Paseo turn
+  via `derived_credentials.bot_turn_id`, up to 24 hours) attributes the turn's gateway requests to
+  its `bot_id`, `bot_turn_id` and `routine_id`; it stays live across `status = 'succeeded'` until
+  `settled_at` so a Paseo agent's post-`done` LLM call succeeds and stays attributed, and revokes
+  immediately on `failed`, `canceled`, `settled_at`, or when a newer turn of the same bot mints a
+  token.
 - **Client gateway tokens.** A long-lived, named host-scoped `igt_` for an interactive client such
   as T3 Code: `POST /api/gateway-tokens` `{"name", "host", "providers", "ttl_days", "cap_tokens",
   "budget_usd"}` (signed-in browser session only, never a host key), or **Account -> Client gateway
@@ -5239,6 +5245,16 @@ turn settling asks for the next as soon as it is due:
   file deleted there is deleted. A file someone else changed during the turn keeps their change. A
   turn that replied notifies the owner (`bot_reply` for a chat turn, `bot_alert` for a routine;
   conversation `bot-<id>`, link `/bots/<slug>`), as `notify_policy` and `quiet_hours` allow.
+- **Gateway attribution on Paseo.** In gateway mode (`HOST_GATEWAY_URL`), a Paseo bot's agent
+  reaches the host's loopback relay through a per-bot path (`/bot/<botID>/anthropic`, and
+  `/bot/<botID>/openai/backend-api/codex` via the provider wrapper note's `botWorkspaces` map in
+  `run-agents.json`). The relay strips `/bot/<botID>` before forwarding and swaps in a turn-scoped
+  `igt_` minted with the host key at `POST /api/v2/bot-turns/{id}/gateway-tokens`
+  (`derived_credentials.bot_turn_id`), updating the active turn on every `bot_turn_start` so warm
+  reused agents attribute each turn to its own `bot_id`, `bot_turn_id` and `routine_id`. The token
+  stays live through `status = 'succeeded'` until `settled_at` (so the agent's post-`done` LLM call
+  succeeds and stays attributed) and revokes immediately on `settled_at`, `failed`, `canceled`, or
+  when a newer turn of the same bot mints a token.
 
 **V2 container turns** (`bot.ContainerLauncher`, `internal/hostclient/bot_containers.go`). A bot
 whose runtime is `container` runs each turn in a V2 run container of its own (Run containers (V2):
