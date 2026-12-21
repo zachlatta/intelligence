@@ -151,9 +151,8 @@ func (e *Engine) gate(ctx context.Context, tx pgx.Tx, account int64, r Routine, 
 	if err != nil {
 		return "", err
 	}
-	var prefer string
-	if err := tx.QueryRow(ctx, `SELECT coalesce((SELECT host FROM bot_turns WHERE bot_id = $1 AND host <> '' AND status = 'succeeded'
-		ORDER BY finished_at DESC LIMIT 1), '')`, b.ID).Scan(&prefer); err != nil {
+	prefer, err := gateHost(ctx, tx, b.ID)
+	if err != nil {
 		return "", err
 	}
 	var d Dispatch
@@ -164,6 +163,15 @@ func (e *Engine) gate(ctx context.Context, tx pgx.Tx, account int64, r Routine, 
 		return err
 	})
 	return d.CommandID, err
+}
+
+// gateHost is the host a bot's gate prefers: the one its last succeeded turn ran on, where its
+// directory is (empty when none).
+func gateHost(ctx context.Context, tx pgx.Tx, botID string) (string, error) {
+	var host string
+	err := tx.QueryRow(ctx, `SELECT coalesce((SELECT host FROM bot_turns WHERE bot_id = $1 AND host <> '' AND status = 'succeeded'
+		ORDER BY finished_at DESC LIMIT 1), '')`, botID).Scan(&host)
+	return host, err
 }
 
 // gateOutcome is what the engine makes of a finished bot_gate_run, failing closed: wake the agent

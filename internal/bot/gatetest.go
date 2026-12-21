@@ -76,15 +76,14 @@ func (e *Engine) TestGate(ctx context.Context, account int64, actor Actor, ref, 
 		switch {
 		case command == "":
 			return bad("a gate test needs a gate command")
-		case len(command) > maxGateBytes || !utf8Valid(command) || strings.ContainsRune(command, 0):
+		case len(command) > maxGateBytes || !utf8Valid(command):
 			return bad("gate command is longer than %d bytes", maxGateBytes)
 		}
 		if err := e.Store.useToken(ctx, tx, account, actor, action, b.ID); err != nil {
 			return err
 		}
-		var prefer string
-		if err := tx.QueryRow(ctx, `SELECT coalesce((SELECT host FROM bot_turns WHERE bot_id = $1 AND host <> '' AND status = 'succeeded'
-			ORDER BY finished_at DESC LIMIT 1), '')`, b.ID).Scan(&prefer); err != nil {
+		prefer, err := gateHost(ctx, tx, b.ID)
+		if err != nil {
 			return err
 		}
 		d, err = e.launcher(b.Runtime).RunGate(ctx, tx, GateSpec{Account: account, Bot: b, Now: e.Store.now(), PreferHost: prefer,
@@ -169,7 +168,7 @@ func gateTestOf(out GateTest, g hostclient.BotGateResult) GateTest {
 	wake, failure := gateOutcome(commandRow{status: hostclient.CommandSucceeded, result: hostclient.CommandResult{Gate: &g}})
 	out.ValidJSON, out.ExitCode, out.Summary, out.Data = g.ValidJSON, g.ExitCode, g.Summary, g.Data
 	out.Stdout, out.Stderr, out.DurationMs = g.Stdout, g.Stderr, g.DurationMs
-	out.OK = failure == "" && g.ValidJSON
+	out.OK = failure == "" && g.OK()
 	out.WakeAgent = wake && out.OK
 	out.Error = cmp.Or(g.Error, failure)
 	if !out.OK && out.Error == "" {
