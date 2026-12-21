@@ -446,7 +446,11 @@ func (a *app) hydrateOneMCPApp(r *http.Request, acct accounts.Account, id, serve
 		ToolName:    tool,
 		AppURL:      "/api/bots/mcp/resource?server=" + url.QueryEscape(server) + "&uri=" + url.QueryEscape(uri),
 	}
-	if server == bot.MCPServerIntelligence && uri == mcpReviewAppURI {
+	switch server {
+	case bot.MCPServerIntelligence:
+		if uri != mcpReviewAppURI {
+			return botStreamCard{}, false
+		}
 		kind, targetID := bot.ReviewTargetFromResult(toolResult)
 		if kind == "" || targetID == "" {
 			return botStreamCard{}, false
@@ -457,16 +461,22 @@ func (a *app) hydrateOneMCPApp(r *http.Request, acct accounts.Account, id, serve
 		}
 		c.StructuredContent = sc
 		return c, true
-	}
-	if server == bot.MCPServerPDW && !a.pdwConfiguredFor(acct) {
+
+	case bot.MCPServerPDW:
+		if !a.pdwConfiguredFor(acct) {
+			return botStreamCard{}, false
+		}
+		if len(toolResult) > 0 && json.Valid(toolResult) {
+			c.StructuredContent = json.RawMessage(toolResult)
+		} else {
+			c.StructuredContent = json.RawMessage(`{}`)
+		}
+		return c, true
+
+	default:
+		// Never emit a dead 404 iframe for an MCP server this host cannot serve.
 		return botStreamCard{}, false
 	}
-	if len(toolResult) > 0 && json.Valid(toolResult) {
-		c.StructuredContent = json.RawMessage(toolResult)
-	} else {
-		c.StructuredContent = json.RawMessage(`{}`)
-	}
-	return c, true
 }
 
 // hydrateReviewTarget resolves a ui://intelligence/review target for accountID and mints a fresh

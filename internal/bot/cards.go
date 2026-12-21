@@ -9,6 +9,7 @@ import (
 	"errors"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -76,6 +77,11 @@ var (
 	}
 )
 
+// IsSupportedMCPServer reports whether Bot Chat's MCP Apps Host can serve resources for server.
+func IsSupportedMCPServer(server string) bool {
+	return server == MCPServerIntelligence || server == MCPServerPDW
+}
+
 // StripEmbedURLs removes any embedURL/embedUrl/embed_url fields recursively from JSON so
 // presigned tokens are never persisted in Postgres.
 func StripEmbedURLs(raw json.RawMessage) json.RawMessage {
@@ -126,14 +132,19 @@ type ExtractedMCPApp struct {
 }
 
 // ExtractMCPAppFromToolCall inspects one transcript_entries.item JSON (kind = 'tool_call') and
-// returns a standard MCP App invocation when the tool call (either a direct MCP tool call or a
+// returns a standard MCP App invocation when the tool call (either a direct Paseo MCP tool call
+// with mcp.{server,tool} / mcp__<server>__<tool> and detail.output.output wrapping, or a
 // `pdw call <tool>` shell invocation) advertises _meta.ui.resourceUri or invokes one of
-// Intelligence's review MCP App tools.
+// Intelligence's review MCP App tools. Unsupported servers are skipped.
 func ExtractMCPAppFromToolCall(item []byte) (ExtractedMCPApp, bool) {
 	var it struct {
 		Name   string          `json:"name"`
 		Status string          `json:"status"`
 		Error  json.RawMessage `json:"error"`
+		MCP    *struct {
+			Server string `json:"server"`
+			Tool   string `json:"tool"`
+		} `json:"mcp"`
 		Detail struct {
 			Type     string          `json:"type"`
 			Command  string          `json:"command"`
@@ -151,20 +162,35 @@ func ExtractMCPAppFromToolCall(item []byte) (ExtractedMCPApp, bool) {
 		return ExtractedMCPApp{}, false
 	}
 
-	var toolName string
+	var explicitServer, baseTool, toolName string
 	var viaPDW bool
 	if it.Detail.Type == "shell" {
-		name, ok := parsePDWCallTool(it.Detail.Command)
+		rawTool, ok := parsePDWCallTool(it.Detail.Command)
 		if !ok {
 			return ExtractedMCPApp{}, false
 		}
-		toolName = name
 		viaPDW = true
+		toolName = rawTool
+		if srv, tl, ok := strings.Cut(rawTool, "__"); ok && srv != "" && tl != "" {
+			explicitServer = strings.ToLower(srv)
+			baseTool = tl
+		} else {
+			explicitServer = MCPServerPDW
+			baseTool = rawTool
+		}
 	} else {
 		if nonMCPDetailTypes[it.Detail.Type] {
 			return ExtractedMCPApp{}, false
 		}
-		toolName = strings.TrimSpace(cmp.Or(it.Detail.ToolName, it.Name))
+		rawName := strings.TrimSpace(cmp.Or(it.Detail.ToolName, it.Name))
+		if it.MCP != nil && (strings.TrimSpace(it.MCP.Server) != "" || strings.TrimSpace(it.MCP.Tool) != "") {
+			explicitServer = strings.ToLower(strings.TrimSpace(it.MCP.Server))
+			baseTool = strings.TrimSpace(it.MCP.Tool)
+			toolName = cmp.Or(baseTool, rawName)
+		} else {
+			explicitServer, baseTool = parseMCPToolIdentity(rawName)
+			toolName = rawName
+		}
 		if toolName == "" {
 			return ExtractedMCPApp{}, false
 		}
@@ -179,14 +205,17 @@ func ExtractMCPAppFromToolCall(item []byte) (ExtractedMCPApp, bool) {
 	}
 
 	resourceURI, metaServer, structured := extractMCPAppPayload(obj)
-	if resourceURI == "" && isIntelligenceReviewTool(toolName) {
+	if resourceURI == "" && isIntelligenceMCPCall(explicitServer, baseTool, viaPDW) {
 		resourceURI = MCPReviewAppURI
 	}
 	if resourceURI == "" || len(resourceURI) > 500 || !mcpAppURIRe.MatchString(resourceURI) {
 		return ExtractedMCPApp{}, false
 	}
 
-	server := inferMCPServer(resourceURI, metaServer, toolName, viaPDW)
+	server := inferMCPServer(resourceURI, explicitServer, metaServer, viaPDW)
+	if !IsSupportedMCPServer(server) {
+		return ExtractedMCPApp{}, false
+	}
 	if len(toolName) > 200 {
 		toolName = toolName[:200]
 	}
@@ -209,9 +238,34 @@ func ExtractMCPAppFromToolCall(item []byte) (ExtractedMCPApp, bool) {
 	}, true
 }
 
+// parseMCPToolIdentity parses Paseo's `mcp__<server>__<tool>` or `<server>__<tool>` naming into
+// (server, baseTool). Bare tool names return ("", name).
+func parseMCPToolIdentity(name string) (server, tool string) {
+	if rest, ok := strings.CutPrefix(name, "mcp__"); ok {
+		if srv, tl, ok := strings.Cut(rest, "__"); ok && srv != "" && tl != "" {
+			return strings.ToLower(srv), tl
+		}
+	}
+	if srv, tl, ok := strings.Cut(name, "__"); ok && srv != "" && tl != "" {
+		return strings.ToLower(srv), tl
+	}
+	return "", name
+}
+
+// isIntelligenceMCPCall reports whether the call targets Intelligence's review MCP App tools.
+// Calls targeting another server (such as mcp__pdw__propose_mutation) return false.
+func isIntelligenceMCPCall(explicitServer, baseTool string, viaPDW bool) bool {
+	if explicitServer != "" && explicitServer != MCPServerIntelligence {
+		return false
+	}
+	if explicitServer == "" && viaPDW {
+		return false
+	}
+	return slices.Contains(intelligenceMCPAppTools, baseTool)
+}
+
 // parsePDWCallTool extracts <tool> from a shell command that invokes `pdw call <tool> ...`.
 func parsePDWCallTool(command string) (string, bool) {
-	// Split on shell command separators and inspect each pipeline segment.
 	segments := strings.FieldsFunc(command, func(r rune) bool {
 		return r == ';' || r == '\n' || r == '&' || r == '|'
 	})
@@ -243,25 +297,59 @@ func parsePDWCallTool(command string) (string, bool) {
 	return "", false
 }
 
-// parseToolOutputObject parses detail.output (either a JSON object or a JSON string holding a
-// JSON object, such as shell stdout from `pdw call`).
+// parseToolOutputObject parses detail.output into a JSON object, unwrapping:
+// - JSON-encoded strings (such as shell stdout from `pdw call`),
+// - Paseo's Claude provider wrapper `{"output": <object|string|content-array>}`, and
+// - bare MCP content arrays `[{"type":"text","text":"{...}"}]`.
 func parseToolOutputObject(raw json.RawMessage) (map[string]any, bool) {
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" || trimmed == "null" {
 		return nil, false
 	}
-	var asStr string
-	if strings.HasPrefix(trimmed, `"`) && json.Unmarshal(raw, &asStr) == nil {
-		trimmed = strings.TrimSpace(asStr)
-	}
-	if !strings.HasPrefix(trimmed, "{") {
+	var val any
+	if json.Unmarshal(raw, &val) != nil {
 		return nil, false
 	}
-	var obj map[string]any
-	if json.Unmarshal([]byte(trimmed), &obj) != nil || obj == nil {
+	return unwrapToolValue(val, 0)
+}
+
+func unwrapToolValue(val any, depth int) (map[string]any, bool) {
+	if depth > 3 || val == nil {
 		return nil, false
 	}
-	return obj, true
+	switch x := val.(type) {
+	case string:
+		s := strings.TrimSpace(x)
+		if !strings.HasPrefix(s, "{") && !strings.HasPrefix(s, "[") {
+			return nil, false
+		}
+		var inner any
+		if json.Unmarshal([]byte(s), &inner) != nil {
+			return nil, false
+		}
+		return unwrapToolValue(inner, depth+1)
+	case []any:
+		return map[string]any{"content": x}, true
+	case map[string]any:
+		// Paseo's Claude provider wraps MCP tool output as {"output": <parsed text content>}.
+		if inner, hasOut := x["output"]; hasOut && isPaseoOutputWrapper(x) {
+			if unwrapped, ok := unwrapToolValue(inner, depth+1); ok {
+				return unwrapped, true
+			}
+		}
+		return x, true
+	default:
+		return nil, false
+	}
+}
+
+func isPaseoOutputWrapper(obj map[string]any) bool {
+	for k := range obj {
+		if k != "output" && k != "isError" && k != "_meta" {
+			return false
+		}
+	}
+	return true
 }
 
 // extractMCPAppPayload extracts (_meta.ui.resourceUri, _meta.ui.server, structuredContent) from a
@@ -275,7 +363,6 @@ func extractMCPAppPayload(obj map[string]any) (resourceURI, metaServer string, s
 		}
 		return resourceURI, metaServer, structured
 	}
-	// If the result uses MCP content[] text blocks, try parsing the first JSON object text block.
 	if content, ok := obj["content"].([]any); ok {
 		for _, item := range content {
 			m, ok := item.(map[string]any)
@@ -323,30 +410,17 @@ func readMetaUI(obj map[string]any) (resourceURI, server string) {
 	return resourceURI, server
 }
 
-func isIntelligenceReviewTool(name string) bool {
-	for _, base := range intelligenceMCPAppTools {
-		if name == base {
-			return true
-		}
-		if strings.HasSuffix(name, base) {
-			prefix := name[:len(name)-len(base)]
-			last := prefix[len(prefix)-1]
-			if last == '_' || last == '.' || last == ':' || last == '/' {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func inferMCPServer(resourceURI, metaServer, toolName string, viaPDW bool) string {
+func inferMCPServer(resourceURI, explicitServer, metaServer string, viaPDW bool) string {
 	if resourceURI == MCPReviewAppURI {
 		return MCPServerIntelligence
 	}
 	if metaServer != "" {
 		return strings.ToLower(metaServer)
 	}
-	if viaPDW || strings.HasPrefix(toolName, "pdw__") || strings.HasPrefix(toolName, "mcp__pdw__") || strings.HasPrefix(resourceURI, "ui://pdw/") {
+	if explicitServer != "" {
+		return explicitServer
+	}
+	if viaPDW || strings.HasPrefix(resourceURI, "ui://pdw/") {
 		return MCPServerPDW
 	}
 	if u, err := url.Parse(resourceURI); err == nil && u.Host != "" {

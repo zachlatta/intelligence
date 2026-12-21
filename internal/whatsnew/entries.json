@@ -42,10 +42,10 @@
   {
     "id": "bot-chat-mcp-apps",
     "released": "2026-12-21",
-    "title": "Bots: inline MCP App review cards and Living Page previews in chat",
-    "summary": "A bot's chat now hosts MCP Apps (io.modelcontextprotocol/ui) and Living Page preview cards inline under its replies. Linking a pending workflow proposal, waiting sign-off, pending schedule or agent token request automatically attaches a live review card (with freshly signed inline review access when PUBLIC_URL is set, never stored in Postgres). Updating a pages/*.md file adds a clickable Living Page card that opens in a slide-over drawer. Bots can also attach cards explicitly with intelligence bot card.",
+    "title": "Bots: native MCP Apps inline in chat",
+    "summary": "A bot's chat now acts as a native MCP Apps Host (io.modelcontextprotocol/ui, protocol 2026-01-26). Whenever a bot turn calls an MCP tool whose definition or result advertises a ui:// resource (such as propose_mutation, show_proposal, show_signoff, show_schedule, show_agent_token, or a PDW MCP App), Intelligence fetches the ui:// resource via standard MCP resources/read and renders it inline under the bot's reply with freshly signed embed access on read (never stored in Postgres).",
     "media": "bot-chat-mcp-apps.png",
-    "mediaAlt": "The page of a bot named Chief on a local instance with throwaway data: inside Chief's reply bubble are an inline Living Page preview card for Weekly Plan (pages/weekly-plan.md) with an Open link and an inline MCP App review card for a pending Factory Task run proposal (Refresh the example onboarding guide on host-1 and github.com/example/docs) marked Waiting for your review, beside the inspector's Pages tab."
+    "mediaAlt": "The chat page of a bot named Chief on a local instance with throwaway data: the owner asks Chief to queue a Factory Task to refresh the example onboarding guide, and Chief's reply mounts a native inline MCP App review card (ui://intelligence/review) for the pending Factory Task run proposal on host-1 and github.com/example/docs marked Waiting for your review, with Refresh and Open in Intelligence actions."
   },
   {
     "id": "bot-unread-badges-and-gate-tests",

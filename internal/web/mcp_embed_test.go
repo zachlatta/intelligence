@@ -749,14 +749,15 @@ func TestEmbedFormOriginAllowedNestedAndCrossSiteRefused(t *testing.T) {
 	}
 
 	// Native form POST from nested /embed/* iframe sends Origin: <PUBLIC_URL> with
-	// Sec-Fetch-Site: cross-site (because an ancestor frame is sandboxed or on another origin).
+	// Sec-Fetch-Site: cross-site (ancestor frame on another origin) and/or Sec-Fetch-Dest: empty
+	// with Sec-Fetch-Mode: navigate (Chromium nested iframe form POST).
 	// This MUST succeed (303 redirect with decided=approve) and approve the token.
 	nestedHeaders := map[string]string{
 		"Content-Type":   "application/x-www-form-urlencoded",
 		"Origin":         "https://intel.example.test",
 		"Sec-Fetch-Site": "cross-site",
 		"Sec-Fetch-Mode": "navigate",
-		"Sec-Fetch-Dest": "iframe",
+		"Sec-Fetch-Dest": "empty",
 	}
 	rec := call(t, anon(h), http.MethodPost, "/embed/form/agent-tokens/"+tokID+"/approve", formBody, nestedHeaders)
 	if rec.Code != http.StatusSeeOther || !strings.Contains(rec.Header().Get("Location"), "decided=approve") {

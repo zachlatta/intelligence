@@ -118,12 +118,16 @@ func TestBotMCPAppsHydrationEmbedURLNeverStoredAndCrossAccountRefused(t *testing
 		t.Fatalf("removed /cards route = %d, want 404/405", rec.Code)
 	}
 
-	// Record standard MCP tool calls in the turn's transcript (including a cross-account proposal from bob).
+	// Record standard MCP tool calls in real Paseo transcript shape (including cross-account proposal from bob).
 	insertTestToolCall(t, ts, "host-1", "ag-1", 1, map[string]any{
-		"type": "tool_call", "name": "intelligence__show_proposal", "status": "completed",
+		"type": "tool_call", "name": "mcp__intelligence__show_proposal",
+		"mcp":    map[string]any{"server": "intelligence", "tool": "show_proposal"},
+		"status": "completed",
 		"detail": map[string]any{"type": "unknown", "output": map[string]any{
-			"id": annProp, "approvalURL": "https://intelligence.example.com/workflow-proposals/" + annProp,
-			"embedURL": "https://intelligence.example.com/embed/workflow-proposals/" + annProp + "?token=never-store",
+			"output": map[string]any{
+				"id": annProp, "approvalURL": "https://intelligence.example.com/workflow-proposals/" + annProp,
+				"embedURL": "https://intelligence.example.com/embed/workflow-proposals/" + annProp + "?token=never-store",
+			},
 		}},
 	})
 	insertTestToolCall(t, ts, "host-1", "ag-1", 2, map[string]any{
@@ -190,7 +194,14 @@ func TestBotMCPAppsHydrationEmbedURLNeverStoredAndCrossAccountRefused(t *testing
 		t.Fatalf("stored invocations = %d, want 4 (no page card, no cross-account proposal): %v", len(stored), stored)
 	}
 
-	// 1. Initial render of /bots/chief includes hydrated MCP Apps with fresh presigned embedURLs, never bob's proposal.
+	// Insert an unsupported server row directly in DB: hydration MUST skip it so no dead 404 iframe renders.
+	if _, err := ts.d.Owner.Exec(t.Context(), `INSERT INTO bot_mcp_app_invocations (account_id, bot_id, thread_id, message_id, server, resource_uri, tool_name, tool_result)
+		VALUES ($1, $2::uuid, $3::uuid, $4, 'figma', 'ui://figma/canvas', 'show_design', '{"id":"frame-1"}'::jsonb)`,
+		ts.acct.ID, chief.ID, botMsg.ThreadID, botMsg.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Initial render of /bots/chief includes hydrated MCP Apps with fresh presigned embedURLs, never bob's proposal or unsupported servers.
 	page := get(t, h, "/bots/chief", nil)
 	if page.Code != http.StatusOK {
 		t.Fatalf("GET /bots/chief = %d %s", page.Code, page.Body)
@@ -198,6 +209,9 @@ func TestBotMCPAppsHydrationEmbedURLNeverStoredAndCrossAccountRefused(t *testing
 	pageHTML := page.Body.String()
 	if strings.Contains(pageHTML, "/embed/workflow-proposals/"+bobProp) {
 		t.Fatalf("/bots/chief minted cross-account embedURL for proposal %s", bobProp)
+	}
+	if strings.Contains(pageHTML, "ui://figma/canvas") || strings.Contains(pageHTML, "server=figma") {
+		t.Fatalf("/bots/chief hydrated unsupported server figma into a dead iframe")
 	}
 	for _, want := range []string{
 		"/api/bots/mcp/resource?server=intelligence",
@@ -474,12 +488,16 @@ func TestBotChatMCPAppApprovalBrowser(t *testing.T) {
 			t.Fatal(err)
 		}
 		insertTestToolCall(t, ts, "host-1", agentID, 1, map[string]any{
-			"type": "tool_call", "name": "intelligence__show_agent_token", "status": "completed",
+			"type": "tool_call", "name": "mcp__intelligence__show_agent_token",
+			"mcp":    map[string]any{"server": "intelligence", "tool": "show_agent_token"},
+			"status": "completed",
 			"detail": map[string]any{
 				"type": "unknown",
 				"output": map[string]any{
-					"id":            tokID,
-					"agentTokenURL": baseIP + "/agent-tokens#token-" + tokID,
+					"output": map[string]any{
+						"id":            tokID,
+						"agentTokenURL": baseIP + "/agent-tokens#token-" + tokID,
+					},
 				},
 			},
 		})

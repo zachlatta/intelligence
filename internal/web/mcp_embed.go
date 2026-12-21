@@ -235,6 +235,9 @@ func (a *app) embedFormOriginAllowed(r *http.Request) bool {
 	if mode != "" && mode != "navigate" {
 		return false
 	}
+	// Chromium sends Sec-Fetch-Dest: empty (with Sec-Fetch-Mode: navigate) on native form POSTs
+	// inside nested iframes such as /embed/agent-tokens/{id} framed inside /bots/{slug}.
+	// Scripted fetch()/XHR calls never send Sec-Fetch-Mode: navigate, so they remain refused above.
 	if dest := r.Header.Get("Sec-Fetch-Dest"); dest != "" && dest != "iframe" && dest != "document" && !(dest == "empty" && mode == "navigate") {
 		return false
 	}

@@ -79,15 +79,17 @@ func TestCaptureMCPAppsFromTranscriptStripsEmbedURLAndEnforcesAccountBoundary(t 
 	f.bot(f.ann, "chief")
 	m, _ := f.startChat("chief", "Review pending items", "ag-1")
 
-	// 1. Direct MCP tool call for show_proposal (with embedURL that MUST be stripped).
+	// 1. Real Paseo Claude provider MCP tool call shape:
+	// name: "mcp__intelligence__show_proposal", mcp: {server, tool}, detail: {type: "unknown", output: {output: ...}}.
 	f.addToolCallEntry("host-1", "ag-1", 1, map[string]any{
 		"type":   "tool_call",
-		"name":   "intelligence__show_proposal",
+		"name":   "mcp__intelligence__show_proposal",
+		"mcp":    map[string]any{"server": "intelligence", "tool": "show_proposal"},
 		"status": "completed",
 		"detail": map[string]any{
 			"type": "unknown",
 			"output": map[string]any{
-				"structuredContent": map[string]any{
+				"output": map[string]any{
 					"id":          annProp,
 					"approvalURL": "https://intel.example.com/workflow-proposals/" + annProp,
 					"embedURL":    "https://intel.example.com/embed/workflow-proposals/" + annProp + "?token=secret-tok",
@@ -177,6 +179,34 @@ func TestCaptureMCPAppsFromTranscriptStripsEmbedURLAndEnforcesAccountBoundary(t 
 		"detail": map[string]any{
 			"type":   "unknown",
 			"output": map[string]any{"_meta": map[string]any{"ui": map[string]any{"resourceUri": "ui://pdw/mutation"}}, "mutationId": "mut-failed"},
+		},
+	})
+
+	// 7. Real Paseo mcp__pdw__propose_mutation WITHOUT _meta: MUST NOT be misclassified as Intelligence!
+	f.addToolCallEntry("host-1", "ag-1", 8, map[string]any{
+		"type":   "tool_call",
+		"name":   "mcp__pdw__propose_mutation",
+		"mcp":    map[string]any{"server": "pdw", "tool": "propose_mutation"},
+		"status": "completed",
+		"detail": map[string]any{
+			"type": "unknown",
+			"output": map[string]any{
+				"output": map[string]any{"id": annProp, "approvalURL": "https://pdw.example.com/mutations/1"},
+			},
+		},
+	})
+	// 8. Unsupported MCP server (e.g. figma): MUST NOT be captured (avoids dead 404 iframes).
+	f.addToolCallEntry("host-1", "ag-1", 9, map[string]any{
+		"type":   "tool_call",
+		"name":   "mcp__figma__show_design",
+		"mcp":    map[string]any{"server": "figma", "tool": "show_design"},
+		"status": "completed",
+		"detail": map[string]any{
+			"type": "unknown",
+			"output": map[string]any{
+				"_meta": map[string]any{"ui": map[string]any{"resourceUri": "ui://figma/canvas"}},
+				"id":    "frame-1",
+			},
 		},
 	})
 
