@@ -3040,7 +3040,11 @@ a V2 container toggle in the Trigger panel. A V2 workflow's runs start only when
   `run_container_create` on that host: the newest published runtime image, the run's repository
   and branch (`wf-<workflow>-<task>-<id12>`), the booked CPUs and memory, the providers the
   definition may use (the enabled ones) and the next container generation. The run is `starting`
-  with the create as its pending command. A failed create fails the run.
+  with the create as its pending command. A container start is retried once on a transient failure
+  (a deadline or timeout, a host disconnect, or a git clone/fetch authentication failure where a
+  fresh repository credential can be minted): the failed container is removed, one new create is
+  queued at the next generation with freshly minted credentials, `start_retries` is incremented and
+  no failure alert is raised. A second failure or a non-transient error fails the run.
 - **Agents.** When the create succeeds (the container is ready), the engine starts the project
   finder (no repository yet), or the orchestrator, in the container's own Paseo daemon: its
   `create_agent` or `create_workspace` carries `runContainer` (the run's id), and the host runs it

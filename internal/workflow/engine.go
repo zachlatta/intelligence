@@ -1306,7 +1306,7 @@ func (e *Engine) startOrchestrator(ctx context.Context, tx pgx.Tx, r run, repo s
 	// the workspace becomes the command that starts the run (launch_command): a run whose finder ran
 	// keeps its place in its host's projected load until the host has made its orchestrator too
 	_, err = tx.Exec(ctx, `UPDATE workflow_runs SET status = $2, repo = $3, branch = $4, workspace_title = $5, pending_command = $6, launch_command = $6, updated_at = $7,
-		start_retries=0, start_retry_at=NULL, start_retry_queued=false, reconnect_wait_due_at=NULL, error='',
+		start_retries = CASE WHEN runtime = 'container' THEN start_retries ELSE 0 END, start_retry_at=NULL, start_retry_queued=false, reconnect_wait_due_at=NULL, error='',
 		title = $8 WHERE id = $1`, r.ID, StartingOrchestrator, repo, r.Branch, wsTitle, c.ID, e.Now(), r.Title)
 	if err != nil {
 		return err

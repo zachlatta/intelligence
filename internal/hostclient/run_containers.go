@@ -54,21 +54,22 @@ type RunContainers interface {
 // RunContainerCreateArgs starts a run's container at Generation, replacing any older one on this
 // host, and restores its latest checkpoint into a new checkout.
 type RunContainerCreateArgs struct {
-	RunID      string   `json:"runId"`
-	Generation int      `json:"generation"`
-	Image      string   `json:"image"`
-	Repo       string   `json:"repo"`
-	Branch     string   `json:"branch"`
-	Base       string   `json:"base,omitempty"`
-	CPUs       float64  `json:"cpus,omitempty"`
-	MemoryMB   int      `json:"memoryMb,omitempty"`
-	PidsLimit  int      `json:"pidsLimit,omitempty"`
-	Providers  []string `json:"providers,omitempty"`
-	Routes     []string `json:"routes,omitempty"`
-	CapTokens  int64    `json:"capTokens,omitempty"`
-	NoPaseo    bool     `json:"noPaseo,omitempty"`
-	NoRestore  bool     `json:"noRestore,omitempty"`
-	TTLSeconds int64    `json:"ttlSeconds,omitempty"`
+	RunID        string   `json:"runId"`
+	Generation   int      `json:"generation"`
+	Image        string   `json:"image"`
+	Repo         string   `json:"repo"`
+	Branch       string   `json:"branch"`
+	Base         string   `json:"base,omitempty"`
+	CPUs         float64  `json:"cpus,omitempty"`
+	MemoryMB     int      `json:"memoryMb,omitempty"`
+	PidsLimit    int      `json:"pidsLimit,omitempty"`
+	Providers    []string `json:"providers,omitempty"`
+	Routes       []string `json:"routes,omitempty"`
+	CapTokens    int64    `json:"capTokens,omitempty"`
+	NoPaseo      bool     `json:"noPaseo,omitempty"`
+	NoRestore    bool     `json:"noRestore,omitempty"`
+	TTLSeconds   int64    `json:"ttlSeconds,omitempty"`
+	AfterCommand *string  `json:"afterCommand,omitempty"`
 }
 
 func (a RunContainerCreateArgs) spec() runner.CreateSpec {

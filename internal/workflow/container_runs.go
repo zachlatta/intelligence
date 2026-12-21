@@ -330,6 +330,10 @@ func (e *Engine) LaunchContainer(ctx context.Context, tx pgx.Tx, p scheduler.Pla
 // published runtime image, with r's repository (none before its finder chose one). The run
 // starts: its pending command is the create, which CommandUpdated follows.
 func (e *Engine) createContainer(ctx context.Context, tx pgx.Tx, r run, cpus float64, mem int64) error {
+	return e.createContainerAfter(ctx, tx, r, cpus, mem, nil)
+}
+
+func (e *Engine) createContainerAfter(ctx context.Context, tx pgx.Tx, r run, cpus float64, mem int64, afterCommand *string) error {
 	var image string
 	err := tx.QueryRow(ctx, `SELECT image_ref FROM runtime_images ORDER BY published_at DESC, digest LIMIT 1`).Scan(&image)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -361,7 +365,7 @@ func (e *Engine) createContainer(ctx context.Context, tx pgx.Tx, r run, cpus flo
 		}
 	}
 	args, err := json.Marshal(hostclient.RunContainerCreateArgs{RunID: r.ID, Generation: gen, Image: image, Repo: r.Repo, Branch: branch,
-		CPUs: cpus, MemoryMB: int(mem >> 20), Providers: providers, Routes: r.Def.containerRoutes()})
+		CPUs: cpus, MemoryMB: int(mem >> 20), Providers: providers, Routes: r.Def.containerRoutes(), AfterCommand: afterCommand})
 	if err != nil {
 		return err
 	}
@@ -403,11 +407,134 @@ func (d Definition) containerProviders() []string {
 	return out
 }
 
+// containerStartRetryLimit is how many times a V2 run's container start is retried on a transient
+// failure before the run fails.
+const containerStartRetryLimit = 1
+
+// transientContainerStartFailure reports whether a failed or expired run_container_create command
+// failed for a transient cause that removing the failed container and creating the next generation
+// with freshly minted credentials can recover from, along with a short plain reason for the run's
+// event.
+func transientContainerStartFailure(c fleet.Command, repo string) (string, bool) {
+	if c.Status == hostclient.CommandExpired {
+		return "timed out", true
+	}
+	errLower := strings.ToLower(strings.TrimSpace(c.Error))
+	if errLower == "" {
+		return "", false
+	}
+	for _, perm := range []string{
+		"manifest unknown",
+		"no such image",
+		"unknown image",
+		"image not found",
+		"pull access denied",
+		"repository not found",
+		"does not exist",
+		"quota",
+		"token cap",
+		"budget",
+		"not granted",
+	} {
+		if strings.Contains(errLower, perm) {
+			return "", false
+		}
+	}
+	for _, s := range []string{
+		"context deadline exceeded",
+		"deadline exceeded",
+		"i/o timeout",
+		"client.timeout",
+		"timed out",
+		"timeout",
+		"was not ready within",
+		"expired before the host could start it",
+	} {
+		if strings.Contains(errLower, s) {
+			return "deadline exceeded", true
+		}
+	}
+	for _, s := range []string{
+		"host disconnected",
+		"disconnected",
+		"stream closed",
+		"connection reset",
+		"broken pipe",
+		"unexpected eof",
+		"context canceled",
+	} {
+		if strings.Contains(errLower, s) {
+			return "host disconnected", true
+		}
+	}
+	if canonicalRepo(repo) != "" && isGitCloneOrFetchAuthError(errLower) {
+		return "git authentication failed", true
+	}
+	return "", false
+}
+
+func isGitCloneOrFetchAuthError(errLower string) bool {
+	isGit := strings.Contains(errLower, "git clone") ||
+		strings.Contains(errLower, "git fetch") ||
+		strings.Contains(errLower, "git operations")
+	if !isGit {
+		return false
+	}
+	for _, s := range []string{
+		"invalid username or token",
+		"invalid username or password",
+		"password authentication is not supported",
+		"authentication failed",
+		"could not read username",
+		"terminal prompts disabled",
+		"http basic: access denied",
+		"returned error: 401",
+		"401 unauthorized",
+	} {
+		if strings.Contains(errLower, s) {
+			return true
+		}
+	}
+	return false
+}
+
+// retryContainerCreate removes the failed container and enqueues one next-generation create with
+// freshly minted credentials, counting it in start_retries without raising a failure alert.
+func (e *Engine) retryContainerCreate(ctx context.Context, tx pgx.Tx, r run, reason string, at time.Time) error {
+	var cpus float64
+	var mem int64
+	err := tx.QueryRow(ctx, `SELECT req_cpus, req_mem FROM run_placements WHERE run_id = $1`, r.ID).Scan(&cpus, &mem)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+	if err := e.event(ctx, tx, r, "start_retry", nil, nil, fmt.Sprintf("Container start failed (%s); retrying once", reason)); err != nil {
+		return err
+	}
+	removeArgs, err := json.Marshal(hostclient.RunContainerRemoveArgs{RunID: r.ID, Collect: false})
+	if err != nil {
+		return err
+	}
+	removeCmd, err := fleet.EnqueueTx(ctx, tx, r.Host, hostclient.RunContainerRemoveKind, removeArgs, replyTTL, at)
+	if err != nil {
+		return err
+	}
+	if err := e.createContainerAfter(ctx, tx, r, cpus, mem, &removeCmd.ID); err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `UPDATE workflow_runs SET start_retries = start_retries + 1 WHERE id = $1`, r.ID)
+	return err
+}
+
 // containerCommandUpdated follows a V2 run's command that finished: its container is ready (or
 // not), its finder started, or its orchestrator started.
 func (e *Engine) containerCommandUpdated(ctx context.Context, tx pgx.Tx, r run, c fleet.Command, res hostclient.CommandResult) error {
 	at := e.Now()
 	if c.Status != hostclient.CommandSucceeded {
+		if c.Kind == hostclient.RunContainerCreateKind && r.StartRetries < containerStartRetryLimit {
+			if reason, ok := transientContainerStartFailure(c, r.Repo); ok {
+				return e.retryContainerCreate(ctx, tx, r, reason, at)
+			}
+		}
 		what := "could not start the orchestrator in the run's container"
 		switch c.Kind {
 		case hostclient.RunContainerCreateKind:
