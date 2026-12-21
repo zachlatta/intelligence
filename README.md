@@ -1794,7 +1794,20 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   stands down when it arrives (revoking it) rather than recreating what the removal took away; a
   newer generation asked for after the removal starts as ever.
   A removal whose cleanup fails (the container, the credential or the network) fails, reports
-  `failed` rather than `removed`, and keeps the run's record, so it can be run again. A start still
+  `failed` rather than `removed`, and keeps the run's record, so it can be run again. A run's
+  agents can leave directories without their owner's write permission (the go command makes its
+  module cache's 0555), which a host that is not root cannot empty. A removal that takes the whole
+  run directory, its container stopped and removed, removes it itself (`runner.removeRunDir`), only
+  through directories it opened without following a symlink, checking each one's mount before it
+  reads, changes or removes anything in it: the run directory must be on its parent's mount, and
+  no directory on another mount, not the host user's or more than 256 deep is entered. In each
+  directory it enters it adds its owner's write and search permission if missing, then unlinks
+  what is in it as it is (a file, which a hard link can share, is never changed). A mount is its
+  device and, on Linux, its `statx` mount id, so a bind mount of the same device is told apart
+  too; elsewhere (and on Linux before 5.8) only the device tells. A kept checkout and a failed
+  start's directory are left as before. Whatever it cannot remove (a directory it cannot read,
+  another mount) fails the removal, which says so, as before: the server takes a removal's
+  transcript receipts only from one that succeeded. A start still
   waiting for the container it removed stops at once, without a teardown or a report of its own;
   and the server refuses (409) any phase but `removed` for a generation already reported removed, so
   a late report cannot bring it back (a newer generation's reports go on as ever).

@@ -1382,7 +1382,8 @@ func (m *Manager) teardown(ctx context.Context, r *run, reason string, how teard
 			errs = append(errs, fmt.Errorf("removing its directory: %w", err))
 		}
 	default:
-		if err := os.RemoveAll(r.dir); err != nil {
+		// Its container is stopped and removed (no error above): a tree it left read-only goes too.
+		if err := removeRunDir(r.dir); err != nil {
 			errs = append(errs, fmt.Errorf("removing its directory: %w", err))
 		}
 	}

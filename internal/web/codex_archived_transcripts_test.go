@@ -101,6 +101,31 @@ func TestV2ArchivedCodexRolloutsAreCopied(t *testing.T) {
 	if err := os.Rename(filepath.Join(home, ".codex/sessions/2026/12/20", liveName), filepath.Join(home, ".codex/archived_sessions", liveName)); err != nil {
 		t.Fatal(err)
 	}
+	// The run kept a Go module cache in its checkout, as the go command leaves one: directories
+	// 0555. Its removal (the host is not root) still takes the whole run directory, and so keeps its
+	// transcripts' receipts, which the server takes only from a removal that succeeded.
+	runHome := filepath.Dir(filepath.Dir(home))
+	cache := filepath.Join(runHome, "work", "app", ".factory-scratch", "go-mod")
+	t.Cleanup(func() { // whatever a failed removal left, writable again for the rig's cleanup
+		_ = filepath.WalkDir(cache, func(p string, d os.DirEntry, err error) error {
+			if err == nil && d.IsDir() {
+				_ = os.Chmod(p, 0o700)
+			}
+			return nil
+		})
+	})
+	mod := filepath.Join(cache, "example.com", "mod@v1.0.0")
+	if err := os.MkdirAll(mod, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mod, "go.mod"), []byte("module example.com/mod\n"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []string{mod, filepath.Dir(mod), cache} {
+		if err := os.Chmod(d, 0o555); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if code, msg := g.sockMove(run, orch, `{"move":"done","summary":"checked"}`); code != http.StatusOK {
 		t.Fatalf("%d %s", code, msg)
 	}
@@ -112,5 +137,12 @@ func TestV2ArchivedCodexRolloutsAreCopied(t *testing.T) {
 	st, err := os.Stat(filepath.Join(g.copies, runDir, "2026/12/20", liveName))
 	if err != nil || st.Size() != int64(len(grown)) || st.Mode().Perm() != 0o600 {
 		t.Fatalf("the host's copy: %v %v", st, err)
+	}
+	if _, err := os.Lstat(runHome); !os.IsNotExist(err) {
+		t.Fatalf("the run's directory is still there: %v", err)
+	}
+	var phase string
+	if err := g.d.Owner.QueryRow(ctx, `SELECT phase FROM run_containers WHERE run_id = $1`, run).Scan(&phase); err != nil || phase != "removed" {
+		t.Fatalf("run_containers phase %q (%v)", phase, err)
 	}
 }
