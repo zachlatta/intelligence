@@ -142,6 +142,7 @@ func TestBotPageShowsChatAndInspector(t *testing.T) {
 		`MEMORY.md`, `memory/2026-12-20.md`, triageSkill, `read-only`,
 		`Morning sweep`, `test -s queue.txt`, `gate skipped`, `Queue empty: nothing to do`, `gate failed`, `Run now`, `Pause`,
 		`SOUL.md`, `AGENTS.md`, `data-bot-settings`, `src="/bots.js"`, `src="/submitkeys.js"`,
+		`<input type="checkbox" name="isolatedSession" checked>`, // a new routine is isolated by default
 	} {
 		if !strings.Contains(body, want) {
 			t.Errorf("/bots/chief lacks %q", want)

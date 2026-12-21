@@ -369,15 +369,34 @@ export function fillRoutineForm(form: HTMLFormElement, d: DOMStringMap): void {
   showCadence(form);
 }
 
+/** isolateNewRoutine checks isolated session, a new routine's default (its own session, not the chat's). */
+function isolateNewRoutine(form: HTMLFormElement): void {
+  const iso = form.elements.namedItem("isolatedSession");
+  if (iso instanceof HTMLInputElement) iso.checked = true;
+  const title = form.querySelector<HTMLElement>("[data-routine-form-title]");
+  if (title) title.textContent = "New routine";
+}
+
+/** newRoutineForm empties the form for a new routine, isolated by default. */
+export function newRoutineForm(form: HTMLFormElement): void {
+  form.reset();
+  setValue(form, "id", "");
+  isolateNewRoutine(form);
+  showCadence(form);
+}
+
 function mountRoutineForm(form: HTMLFormElement, base: string, say: Say, reload: () => void): void {
   form.querySelectorAll<HTMLInputElement>("[name=cadence]").forEach((r) => r.addEventListener("change", () => showCadence(form)));
   showCadence(form);
   const tz = form.elements.namedItem("tz");
   if (tz instanceof HTMLInputElement) tz.placeholder = browserTz();
+  if (!value(form, "id")) isolateNewRoutine(form);
   form.addEventListener("reset", () => {
-    const title = form.querySelector<HTMLElement>("[data-routine-form-title]");
-    if (title) title.textContent = "New routine";
-    setTimeout(() => showCadence(form));
+    // after the reset itself has restored the fields: a new routine is isolated again
+    setTimeout(() => {
+      isolateNewRoutine(form);
+      showCadence(form);
+    });
   });
   form.addEventListener("submit", async (e) => {
     e.preventDefault();

@@ -42,8 +42,9 @@ Change, as an agent with an agent approval token (INTELLIGENCE_AGENT_TOKEN, --to
   intelligence bot file rm <bot> --path <path>                                         (needs create)
   intelligence bot routine create <bot> --name <name> --instructions <text>|@<file>|-
       (--cron '<expr>' [--tz <zone>] | --every <duration> | --at <RFC 3339>)
-      [--gate <command>] [--isolated] [--overlap skip|queue] [--model-class background|foreground]
+      [--gate <command>] [--isolated[=false]] [--overlap skip|queue] [--model-class background|foreground]
       [--max-failures <n>] [--status active|paused]                                    (needs create)
+      A routine runs in a session of its own unless --isolated=false shares the bot's chat session.
   intelligence bot routine run <bot> <routine id>                                      (needs launch or input)
 
 Inside a turn, with this host's key, for the turn this host runs and its own bot only (--turn defaults to
@@ -56,11 +57,11 @@ the turn the bot's agent runs now: $INTELLIGENCE_BOT_DIR/.turn, else $INTELLIGEN
   intelligence bot routine ls --turn <id>
   intelligence bot routine create --turn <id> --name <name> --instructions <text>|@<file>|-
       (--cron '<expr>' [--tz <zone>] | --every <duration> | --at <RFC 3339>)
-      [--gate <command>] [--isolated] [--overlap skip|queue] [--model-class background|foreground]
-      [--max-failures <n>] [--status active|paused]
+      [--gate <command>] [--isolated[=false]] [--overlap skip|queue] [--model-class background|foreground]
+      [--max-failures <n>] [--status active|paused]  (its own session unless --isolated=false)
   intelligence bot routine update --turn <id> <routine id> [--name <name>] [--instructions <text>|@<file>|-]
       [--cron '<expr>' | --every <duration> | --at <RFC 3339>] [--tz <zone>] [--gate <command>]
-      [--isolated] [--overlap skip|queue] [--model-class background|foreground] [--max-failures <n>]
+      [--isolated[=false]] [--overlap skip|queue] [--model-class background|foreground] [--max-failures <n>]
       [--status active|paused]
   intelligence bot routine pause|resume|rm --turn <id> <routine id>
   intelligence bot done --turn <id> [--summary <text>]
@@ -260,7 +261,10 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 			if err != nil {
 				return nil, err
 			}
-			spec := map[string]any{"name": *name, "instructions": ins, "isolatedSession": *isolated}
+			spec := map[string]any{"name": *name, "instructions": ins}
+			if visited["isolated"] { // unset, the routine runs in a session of its own (the server's default)
+				spec["isolatedSession"] = *isolated
+			}
 			for k, v := range map[string]string{"cron": *cron, "tz": *tz, "every": *every, "at": *at, "gateCommand": *gate, "overlapPolicy": *overlap, "modelClass": *modelClass, "status": *routineStatus} {
 				if v != "" {
 					spec[k] = v

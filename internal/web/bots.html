@@ -333,7 +333,7 @@
         <div><label for="rt-model">Model</label><select id="rt-model" name="modelClass"><option value="background">background</option><option value="foreground">foreground</option></select></div>
         <div><label for="rt-max">Pause after failures <span class="meta">(0 never)</span></label><input id="rt-max" name="maxConsecutiveFailures" type="number" min="0" max="100" value="3"></div>
       </div>
-      <label class="check"><input type="checkbox" name="isolatedSession"> isolated session (a fresh agent, not its ongoing one)</label>
+      <label class="check"><input type="checkbox" name="isolatedSession" checked> isolated session (its own agent, not the chat's; uncheck to share it)</label>
       <div class="form-actions"><button class="btn primary" type="submit">Save routine</button><button class="btn" type="reset" data-routine-reset>Clear</button></div>
     </form>
   </div>

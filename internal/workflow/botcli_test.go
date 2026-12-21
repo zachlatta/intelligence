@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -179,6 +180,39 @@ func TestBotCLISendsEachCommandWithTheRightCredential(t *testing.T) {
 	}
 	if len(calls()) != before {
 		t.Errorf("refused commands reached the server: %+v", calls()[before:])
+	}
+}
+
+// routine create sends isolatedSession only when --isolated is given, so a new routine runs in a
+// session of its own by default (the server's default); --isolated=false asks to share the bot's.
+func TestBotCLIRoutineCreateIsIsolatedUnlessAskedToShare(t *testing.T) {
+	t.Parallel()
+	calls, getenv, srv := botCLIServer(t)
+	send := func(args ...string) map[string]any {
+		t.Helper()
+		var out, errBuf bytes.Buffer
+		if code := BotCLI(context.Background(), args, getenv, strings.NewReader(""), &out, &errBuf, srv.Client()); code != 0 {
+			t.Fatalf("%v: exit %d: %s", args, code, errBuf.String())
+		}
+		cs := calls()
+		return cs[len(cs)-1].body
+	}
+	for _, base := range [][]string{
+		{"routine", "create", "chief", "--name", "Sweep", "--instructions", "Sweep.", "--every", "1h"},
+		{"routine", "create", "--turn", testTurn, "--name", "Sweep", "--instructions", "Sweep.", "--every", "1h"},
+	} {
+		if body := send(base...); body["isolatedSession"] != nil {
+			t.Errorf("%v: sent isolatedSession %#v without --isolated", base, body["isolatedSession"])
+		}
+		if body := send(append(slices.Clone(base), "--isolated=false")...); body["isolatedSession"] != false {
+			t.Errorf("%v --isolated=false: isolatedSession %#v", base, body["isolatedSession"])
+		}
+		if body := send(append(slices.Clone(base), "--isolated")...); body["isolatedSession"] != true {
+			t.Errorf("%v --isolated: isolatedSession %#v", base, body["isolatedSession"])
+		}
+	}
+	if !strings.Contains(BotCLIUsage, "--isolated=false") {
+		t.Error("the usage does not say how to share the bot's session")
 	}
 }
 

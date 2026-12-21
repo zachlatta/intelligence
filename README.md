@@ -4826,7 +4826,9 @@ for the files, base64.
 **Routines** run instructions on a cadence: `cron` in an IANA `tz` (the parser workflow schedules
 use), `every` (at least 1m) or once `at`, with an optional `gateCommand` the turn runs first,
 `isolatedSession` (default `true`: its own session, so it never takes a chat's warm agent; `false`
-shares the bot's), `overlapPolicy` `skip` (default) or `queue`, the model class (`background` by
+shares the bot's: `intelligence bot routine create ... --isolated=false`, or unchecking **isolated
+session**, checked for a new routine, in the Routines tab's form; the CLI sends it only when
+`--isolated` is given), `overlapPolicy` `skip` (default) or `queue`, the model class (`background` by
 default) and `maxConsecutiveFailures` (default 3; the routine pauses itself after that many failed
 turns in a row; 0 never). `bot_routine_firings` keeps one row per scheduled slot (unique), fired or
 skipped and why, and each manual run. Routines start active at once without owner approval, whether

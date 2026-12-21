@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { installDom, type DomEnv } from "./testutil/dom.ts";
 import { FakeEventSource } from "./testutil/eventsource.ts";
 import { mountBotChat, type BotChat } from "./bots/chat.ts";
-import { fillRoutineForm, selectTab } from "./bots/inspector.ts";
+import { fillRoutineForm, newRoutineForm, selectTab } from "./bots/inspector.ts";
 import {
   attachmentDataQuery,
   botPatch,
@@ -370,5 +370,21 @@ describe("chat", () => {
     expect((f.querySelector('[data-cadence="cron"]') as HTMLElement).hidden).toBe(true);
     expect((f.elements.namedItem("isolatedSession") as HTMLInputElement).checked).toBe(true);
     expect(f.querySelector("[data-routine-form-title]")?.textContent).toBe("Edit Sweep");
+  });
+
+  test("a new routine is isolated by default; editing one shows what it has", () => {
+    const f = document.querySelector("form[data-routine-form]") as HTMLFormElement;
+    const iso = (): boolean => (f.elements.namedItem("isolatedSession") as HTMLInputElement).checked;
+    newRoutineForm(f);
+    expect(iso()).toBe(true);
+    expect(f.querySelector("[data-routine-form-title]")?.textContent).toBe("New routine");
+    fillRoutineForm(f, { routineEdit: "r-2", name: "Shared", every: "1h0m0s", isolated: "false" });
+    expect(iso()).toBe(false);
+    expect((f.elements.namedItem("id") as HTMLInputElement).value).toBe("r-2");
+    newRoutineForm(f); // back to a new routine: isolated again, no id
+    expect(iso()).toBe(true);
+    expect((f.elements.namedItem("id") as HTMLInputElement).value).toBe("");
+    fillRoutineForm(f, { routineEdit: "r-3", name: "Own", every: "1h0m0s", isolated: "true" });
+    expect(iso()).toBe(true);
   });
 });

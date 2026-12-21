@@ -970,17 +970,27 @@ When to use this skill, and how.
       title.textContent = `Edit ${d.name ?? "routine"}`;
     showCadence(form);
   }
+  function isolateNewRoutine(form) {
+    const iso = form.elements.namedItem("isolatedSession");
+    if (iso instanceof HTMLInputElement)
+      iso.checked = true;
+    const title = form.querySelector("[data-routine-form-title]");
+    if (title)
+      title.textContent = "New routine";
+  }
   function mountRoutineForm(form, base, say, reload) {
     form.querySelectorAll("[name=cadence]").forEach((r) => r.addEventListener("change", () => showCadence(form)));
     showCadence(form);
     const tz = form.elements.namedItem("tz");
     if (tz instanceof HTMLInputElement)
       tz.placeholder = browserTz();
+    if (!value(form, "id"))
+      isolateNewRoutine(form);
     form.addEventListener("reset", () => {
-      const title = form.querySelector("[data-routine-form-title]");
-      if (title)
-        title.textContent = "New routine";
-      setTimeout(() => showCadence(form));
+      setTimeout(() => {
+        isolateNewRoutine(form);
+        showCadence(form);
+      });
     });
     form.addEventListener("submit", async (e) => {
       e.preventDefault();
