@@ -5055,6 +5055,31 @@ also update, pause, resume and delete its own routines). A routine whose turns (
 `maxConsecutiveFailures` times in a row pauses itself (`auto_paused`, with `status_reason`) and
 sends one `bot_routine_paused` notice; setting its status back to `active` resumes it.
 
+**Goals** (`bot_goals`, `bot_goal_events`; `internal/bot/goals.go`, `goals_engine.go`) give any bot
+autonomous multi-round follow-through orchestrated by the server across V1 Paseo hosts, V2
+containers and model groups:
+
+- **Assigning and managing goals.** In any bot chat, `/goal <objective>` starts a tracked goal
+  (or queues it FIFO behind an already-running goal), while `/goal status`, `/goal list`,
+  `/goal pause [id]`, `/goal resume [id]` and `/goal cancel [id]` answer immediately without
+  queuing an LLM turn. Goals can also be created and managed from the **Goals** tab in the
+  Workspace drawer, the `/api/bots/{id}/goals` JSON API, or `intelligence bot goal
+  ls|show|create|checkpoint|pause|resume|cancel`.
+- **Autonomous self-created and delegated goals.** Bots can promote broad multi-step requests or
+  issues surfaced by routines into their own tracked goals (`intelligence bot goal create`) with
+  verifiable finish criteria, and the Primary bot can delegate a tracked goal to a specialist bot
+  with `intelligence bot delegate --to <slug> --text ... --as-goal [--title ...] [--criteria ...]`.
+- **Checkpoints, mandatory self-audit and safety rails.** Each goal round runs as a `kind='goal'`
+  turn (reusing the thread's warm session) and checkpoints via `intelligence bot goal checkpoint
+  --id <id> --decision continue|needs_input|audit|complete --progress "..."`. Claiming `complete`
+  from a work round enters a mandatory `auditing` round that skeptically verifies every criterion
+  against real state before completion (or loops back to `active` if gaps remain). Consecutive
+  rounds without progress or without a checkpoint auto-pause (`stalled`), hitting `max_rounds`
+  auto-pauses (`max_rounds_reached`), and replying in chat when a goal is `needs_input`
+  automatically resumes it and carries the reply into the next round. Live progress appears in the
+  slim Goal Strip beneath the chat header (only when a goal is `active`, `auditing` or
+  `needs_input`) and in the Workspace drawer's Goals tab.
+
 **Execution** (`internal/bot/engine.go`, `scheduler.go`; `bot.Engine`, run by the server's
 workers) makes a pass every 15 seconds, and at once (a second at most) when a message is posted, a
 routine is run by hand, one of its host commands finishes, a running turn's agent runs

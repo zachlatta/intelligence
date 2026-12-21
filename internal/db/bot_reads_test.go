@@ -62,8 +62,8 @@ func TestBotReadsAreSiloedAndCountUnread(t *testing.T) {
 		"queued_turns", "active_turn_id", "active_turn_status", "active_turn_host", "last_turn_finished_at", "active_routines",
 		"pending_routines", "emoji", "pages", "last_message_role", "last_message_preview", "active_turn_agent_id", "model_group_id",
 		"model_group", "model_group_token", "bg_model_group_id", "bg_model_group", "bg_model_group_token", "unread_count"}
-	if !slices.Equal(cols, before) {
-		t.Fatalf("bot_status columns\n got %v\nwant %v", cols, before)
+	if len(cols) < len(before) || !slices.Equal(cols[:len(before)], before) {
+		t.Fatalf("bot_status columns prefix changed\n got %v\nwant prefix %v", cols, before)
 	}
 
 	mustExec := func(q string, args ...any) {

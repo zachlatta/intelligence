@@ -44,6 +44,13 @@ func (a *app) botRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/bots/{id}/routines/{rid}/test-gate", a.botCaller(bot.ActionBotGateTest, a.testBotGate))
 	mux.HandleFunc("POST /api/bots/{id}/test-gate", a.botCaller(bot.ActionBotGateTestCommand, a.testBotGate))
 	mux.HandleFunc("POST /api/bots/{id}/read", a.write(a.botOwner(a.markBotRead)))
+	mux.HandleFunc("GET /api/bots/{id}/goals", a.readOrHost(a.listBotGoals))
+	mux.HandleFunc("POST /api/bots/{id}/goals", a.botCaller(bot.ActionBotMessage, a.createBotGoal))
+	mux.HandleFunc("GET /api/bots/{id}/goals/{goalId}", a.readOrHost(a.getBotGoal))
+	mux.HandleFunc("PATCH /api/bots/{id}/goals/{goalId}", a.botCaller(bot.ActionBotMessage, a.updateBotGoal))
+	mux.HandleFunc("POST /api/bots/{id}/goals/{goalId}/pause", a.botCaller(bot.ActionBotMessage, a.pauseBotGoal))
+	mux.HandleFunc("POST /api/bots/{id}/goals/{goalId}/resume", a.botCaller(bot.ActionBotMessage, a.resumeBotGoal))
+	mux.HandleFunc("POST /api/bots/{id}/goals/{goalId}/cancel", a.botCaller(bot.ActionBotMessage, a.cancelBotGoal))
 	// a turn's host, with its key: only for the turn it runs, only its own bot; a container
 	// turn's also with its container's run token (botTurnBound)
 	mux.HandleFunc("POST /api/bot-turns/{id}/reply", a.hostWrite(a.botTurnBound(a.botTurnReply)))
@@ -54,6 +61,8 @@ func (a *app) botRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/bot-turns/{id}/files", a.hostWrite(a.botTurnBound(a.botTurnFilesPost)))
 	mux.HandleFunc("GET /api/bot-turns/{id}/routines", a.hostRead(a.botTurnBound(a.botTurnRoutinesGet)))
 	mux.HandleFunc("POST /api/bot-turns/{id}/routines", a.hostWrite(a.botTurnBound(a.botTurnRoutinesPost)))
+	mux.HandleFunc("GET /api/bot-turns/{id}/goals", a.hostRead(a.botTurnBound(a.botTurnGoalsGet)))
+	mux.HandleFunc("POST /api/bot-turns/{id}/goals", a.hostWrite(a.botTurnBound(a.botTurnGoalsPost)))
 	mux.HandleFunc("POST /api/bot-turns/{id}/done", a.hostWrite(a.botTurnBound(a.botTurnDone)))
 	mux.HandleFunc("POST /api/bot-turns/{id}/fail", a.hostWrite(a.botTurnBound(a.botTurnFail)))
 	a.botAgentSessionRoutes(mux)
@@ -455,24 +464,38 @@ func (a *app) botTurnReply(acct accounts.Account, host string) http.HandlerFunc 
 	}
 }
 
-// botTurnDelegate: POST /api/bot-turns/{id}/delegate {"to", "text"}: 201 the delegated message.
+// botTurnDelegate: POST /api/bot-turns/{id}/delegate {"to", "text", "asGoal"?, "title"?, "criteria"?, "maxRounds"?}:
+// 201 the delegated message (or {"message", "goal"} when asGoal is true).
 // Primary bot only, depth-1 guarded and rate-limited.
 func (a *app) botTurnDelegate(acct accounts.Account, host string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
-			To   string `json:"to"`
-			Text string `json:"text"`
+			To        string `json:"to"`
+			Text      string `json:"text"`
+			AsGoal    bool   `json:"asGoal"`
+			Title     string `json:"title"`
+			Criteria  string `json:"criteria"`
+			MaxRounds int    `json:"maxRounds"`
 		}
 		if !decodeBot(w, r, &req) {
 			return
 		}
-		m, err := a.bots.Delegate(r.Context(), acct.ID, host, r.PathValue("id"), req.To, req.Text)
+		res, err := a.bots.DelegateWithOptions(r.Context(), acct.ID, host, r.PathValue("id"), req.To, req.Text, bot.DelegateOptions{
+			AsGoal:    req.AsGoal,
+			Title:     req.Title,
+			Criteria:  req.Criteria,
+			MaxRounds: req.MaxRounds,
+		})
 		if err != nil {
 			botAnswer(w, err)
 			return
 		}
 		a.botEngine.Kick() // start the target bot's turn now, not at the next tick
-		botJSON(w, http.StatusCreated, m)
+		if req.AsGoal {
+			botJSON(w, http.StatusCreated, res)
+			return
+		}
+		botJSON(w, http.StatusCreated, res.Message)
 	}
 }
 

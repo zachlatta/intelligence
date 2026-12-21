@@ -65,7 +65,12 @@ Propose bot changes for human review (this host's key, no agent token needed; pr
 Inside a turn, with this host's key, for the turn this host runs and its own bot only (--turn defaults to
 the turn the bot's agent runs now: $INTELLIGENCE_BOT_DIR/.turn, else $INTELLIGENCE_BOT_TURN_ID):
   intelligence bot reply --turn <id> --text <text>|@<file>|-
-  intelligence bot delegate --turn <id> --to <slug|id> --text <text>|@<file>|-         (primary bot only; depth 1)
+  intelligence bot delegate --turn <id> --to <slug|id> --text <text>|@<file>|- [--as-goal] [--title <t>] [--criteria <c>] [--max-rounds <n>]   (primary bot only; depth 1)
+  intelligence bot goal ls [--bot <slug>] [--status open|all]
+  intelligence bot goal show <id-or-prefix> [--bot <slug>]
+  intelligence bot goal create [--bot <slug>] --objective <text>|@<file>|- [--title <t>] [--criteria <c>] [--max-rounds <n>] [--stall-limit <n>]
+  intelligence bot goal checkpoint --id <id> --decision continue|needs_input|audit|complete --progress <text> [--made-progress=true|false] [--reason <text>] [--criteria <text>]
+  intelligence bot goal pause|resume|cancel <id-or-prefix> [--bot <slug>] [--reason <text>]
   intelligence bot quiet --turn <id> [--summary <text>]
   intelligence bot notify --turn <id> --title <title> [--body <text>] [--urgency low|normal|urgent]
   intelligence bot file ls|read|write|rm|search --turn <id> [--path <path>] [--content <text>|@<file>|-]
@@ -149,13 +154,13 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	// Inside a container bot's turn (README, Bots: V2 container turns) the agent socket carries its
 	// turn's commands, and nothing else: the host adds its key and the turn's run credential.
 	inContainer := agentSock(getenv) != ""
-	if inContainer && !slices.Contains([]string{"reply", "delegate", "quiet", "notify", "file", "routine", "done", "fail", "session", "runs"}, cmd) {
-		fmt.Fprintln(stderr, "inside a container, intelligence bot serves only its turn: reply, delegate, quiet, notify, file, routine, done, fail, session and runs")
+	if inContainer && !slices.Contains([]string{"reply", "delegate", "goal", "quiet", "notify", "file", "routine", "done", "fail", "session", "runs"}, cmd) {
+		fmt.Fprintln(stderr, "inside a container, intelligence bot serves only its turn: reply, delegate, goal, quiet, notify, file, routine, done, fail, session and runs")
 		return 1
 	}
 	c := agentTokenClient{ctx: ctx, getenv: getenv, stdout: stdout, stderr: stderr, client: client, sleep: time.Sleep}
 	sub := ""
-	if (cmd == "file" || cmd == "routine" || cmd == "session" || cmd == "runs" || cmd == "proposals" || cmd == "propose") && len(rest) > 0 {
+	if (cmd == "file" || cmd == "routine" || cmd == "goal" || cmd == "session" || cmd == "runs" || cmd == "proposals" || cmd == "propose") && len(rest) > 0 {
 		sub, rest = rest[0], rest[1:]
 	}
 	fs := flag.NewFlagSet("intelligence bot "+cmd, flag.ContinueOnError)
@@ -185,6 +190,13 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	fs.Var(&launchRepos, "launch-repo", "")
 	isolated := fs.Bool("isolated", false, "")
 	maxFailures := fs.Int("max-failures", -1, "")
+	botFlag := str("bot")
+	goalIDFlag, objective, criteria, decision, progress := str("id"), str("objective"), str("criteria"), str("decision"), str("progress")
+	maxRounds := fs.Int("max-rounds", 0, "")
+	stallLimit := fs.Int("stall-limit", 0, "")
+	madeProgress := fs.Bool("made-progress", true, "")
+	asGoal := fs.Bool("as-goal", false, "")
+	preempt := fs.Bool("preempt", false, "")
 	pos, err := botFlags(fs, rest)
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -574,7 +586,34 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		if err != nil || strings.TrimSpace(msg) == "" {
 			return usage(errors.Join(errors.New("delegate needs --text <text>|@<file>|-"), err))
 		}
-		return withKey("/delegate", map[string]string{"to": target, "text": msg})
+		req := map[string]any{"to": target, "text": msg}
+		if *asGoal {
+			req["asGoal"] = true
+			if visited["title"] {
+				req["title"] = *title
+			}
+			if visited["criteria"] {
+				cText, err := readText("--criteria", *criteria)
+				if err != nil {
+					return usage(err)
+				}
+				req["criteria"] = cText
+			}
+			if visited["max-rounds"] {
+				req["maxRounds"] = *maxRounds
+			}
+		}
+		return withKey("/delegate", req)
+	case "goal":
+		return runBotGoalCLI(c, botGoalCLIArgs{
+			sub: sub, pos: pos, visited: visited, inContainer: inContainer,
+			botFlag: *botFlag, turn: *turn, getenv: getenv,
+			goalID: *goalIDFlag, objective: *objective, title: *title, criteria: *criteria,
+			decision: *decision, progress: *progress, reason: *reason, status: *routineStatus,
+			thread: *thread, maxRounds: *maxRounds, stallLimit: *stallLimit,
+			madeProgress: *madeProgress, preempt: *preempt,
+			readText: readText, withKey: withKey, withToken: withToken, usage: usage,
+		})
 	case "quiet":
 		return withKey("/quiet", map[string]string{"summary": *summary})
 	case "notify":

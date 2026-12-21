@@ -467,6 +467,10 @@ func archiveBot(ctx context.Context, tx pgx.Tx, account int64, botID, actorName 
 		WHERE bot_id = $1 AND status IN ('queued', 'starting', 'running')`, botID, actorName, now); err != nil {
 		return nil, err
 	}
+	if _, err := tx.Exec(ctx, `UPDATE bot_goals SET status = 'canceled', pause_reason = 'bot archived', next_round_after = NULL, updated_at = $2
+		WHERE bot_id = $1 AND status IN ('queued', 'active', 'auditing', 'needs_input', 'paused')`, botID, now); err != nil {
+		return nil, err
+	}
 	rrows, err := tx.Query(ctx, `SELECT id::text, status FROM bot_routines WHERE bot_id = $1 AND status <> 'ended' FOR UPDATE`, botID)
 	if err != nil {
 		return nil, err

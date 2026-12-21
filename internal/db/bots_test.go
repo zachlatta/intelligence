@@ -245,3 +245,128 @@ func TestBotsSchemaIsSiloedAndSelfDocumented(t *testing.T) {
 		t.Error("an account role wrote bots")
 	}
 }
+
+// TestBotGoalsSchemaAndRLS verifies bot_goals, bot_goal_events, bot_turns goal columns,
+// bot_status goal summary columns, unique active/auditing constraint, and cross-account RLS.
+func TestBotGoalsSchemaAndRLS(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	ctx := t.Context()
+	if err := db.CheckContract(ctx, d.Owner, d.Readonly); err != nil {
+		t.Fatalf("CheckContract: %v", err)
+	}
+	_, annPool, bobPool := twoAccounts(t, d)
+
+	for _, tbl := range []string{"bot_goals", "bot_goal_events"} {
+		var comment *string
+		if err := d.Owner.QueryRow(ctx, `SELECT obj_description(('public.' || $1)::regclass, 'pg_class')`, tbl).Scan(&comment); err != nil {
+			t.Fatalf("%s: %v", tbl, err)
+		}
+		if comment == nil || *comment == "" {
+			t.Errorf("%s has no COMMENT", tbl)
+		}
+		var rls bool
+		if err := d.Owner.QueryRow(ctx, `SELECT relrowsecurity FROM pg_class WHERE oid = ('public.' || $1)::regclass`, tbl).Scan(&rls); err != nil || !rls {
+			t.Errorf("%s: row-level security %v (%v)", tbl, rls, err)
+		}
+	}
+
+	newBot := func(account int64, slug string) (botID, threadID string) {
+		t.Helper()
+		if err := d.Owner.QueryRow(ctx, `INSERT INTO bots (account_id, slug, name, provider, model, bg_provider, bg_model)
+			VALUES ($1, $2, 'Bot', 'claude', 'opus', 'claude', 'haiku') RETURNING id::text`, account, slug).Scan(&botID); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.Owner.QueryRow(ctx, `INSERT INTO bot_threads (account_id, bot_id, is_default)
+			VALUES ($1, $2, true) RETURNING id::text`, account, botID).Scan(&threadID); err != nil {
+			t.Fatal(err)
+		}
+		return botID, threadID
+	}
+	annBot, annThread := newBot(1, "chief")
+	bobBot, bobThread := newBot(2, "chief")
+
+	// Insert an active goal for ann and a needs_input goal for ann.
+	var g1, g2, bobGoal string
+	if err := d.Owner.QueryRow(ctx, `INSERT INTO bot_goals (account_id, bot_id, thread_id, title, objective, status, round_count, max_rounds)
+		VALUES (1, $1, $2, 'Ship docs', 'Refresh docs end to end', 'active', 2, 10) RETURNING id::text`, annBot, annThread).Scan(&g1); err != nil {
+		t.Fatal(err)
+	}
+	// A second active or auditing goal on the same bot must fail.
+	if _, err := d.Owner.Exec(ctx, `INSERT INTO bot_goals (account_id, bot_id, thread_id, title, objective, status)
+		VALUES (1, $1, $2, 'Second active', 'Conflict', 'auditing')`, annBot, annThread); err == nil {
+		t.Error("a second active/auditing goal on the same bot was accepted")
+	}
+	// Queued and needs_input goals are allowed alongside an active goal.
+	if err := d.Owner.QueryRow(ctx, `INSERT INTO bot_goals (account_id, bot_id, thread_id, title, objective, status)
+		VALUES (1, $1, $2, 'Needs input goal', 'Clarify scope', 'needs_input') RETURNING id::text`, annBot, annThread).Scan(&g2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Owner.Exec(ctx, `INSERT INTO bot_goals (account_id, bot_id, thread_id, title, objective, status)
+		VALUES (1, $1, $2, 'Queued goal', 'Wait in line', 'queued')`, annBot, annThread); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Owner.QueryRow(ctx, `INSERT INTO bot_goals (account_id, bot_id, thread_id, title, objective, status)
+		VALUES (2, $1, $2, 'Bob goal', 'Private to bob', 'active') RETURNING id::text`, bobBot, bobThread).Scan(&bobGoal); err != nil {
+		t.Fatal(err)
+	}
+
+	// Goal events & goal turn columns.
+	var turnID string
+	if err := d.Owner.QueryRow(ctx, `INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, goal_id, goal_round, goal_phase)
+		VALUES (1, $1, $2, 'goal', $3, 3, 'work') RETURNING id::text`, annBot, annThread, g1).Scan(&turnID); err != nil {
+		t.Fatalf("insert goal turn: %v", err)
+	}
+	if _, err := d.Owner.Exec(ctx, `INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, goal_id, goal_phase)
+		VALUES (1, $1, $2, 'goal', $3, 'bogus')`, annBot, annThread, g1); err == nil {
+		t.Error("invalid goal_phase was accepted")
+	}
+	if _, err := d.Owner.Exec(ctx, `INSERT INTO bot_goal_events (account_id, goal_id, bot_id, turn_id, round, kind, decision, summary)
+		VALUES (1, $1, $2, $3, 2, 'checkpoint', 'continue', 'Drafted outline')`, g1, annBot, turnID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Owner.Exec(ctx, `INSERT INTO bot_goal_events (account_id, goal_id, bot_id, round, kind, summary)
+		VALUES (2, $1, $2, 0, 'created', 'Bob created')`, bobGoal, bobBot); err != nil {
+		t.Fatal(err)
+	}
+
+	// bot_status prefers active/auditing over needs_input and counts all open goals.
+	var activeID, activeTitle, activeStatus *string
+	var activeRound, activeMax *int
+	var openGoals int64
+	if err := annPool.QueryRow(ctx, `SELECT active_goal_id::text, active_goal_title, active_goal_status, active_goal_round, active_goal_max_rounds, open_goals
+		FROM bot_status WHERE id = $1`, annBot).Scan(&activeID, &activeTitle, &activeStatus, &activeRound, &activeMax, &openGoals); err != nil {
+		t.Fatal(err)
+	}
+	if activeID == nil || *activeID != g1 || activeTitle == nil || *activeTitle != "Ship docs" ||
+		activeStatus == nil || *activeStatus != "active" || activeRound == nil || *activeRound != 2 ||
+		activeMax == nil || *activeMax != 10 || openGoals != 3 {
+		t.Errorf("bot_status goal summary = (%v, %v, %v, %v, %v, %d)", activeID, activeTitle, activeStatus, activeRound, activeMax, openGoals)
+	}
+
+	// When g1 completes, bot_status falls back to needs_input goal g2.
+	if _, err := d.Owner.Exec(ctx, `UPDATE bot_goals SET status = 'completed', completed_at = now() WHERE id = $1`, g1); err != nil {
+		t.Fatal(err)
+	}
+	if err := annPool.QueryRow(ctx, `SELECT active_goal_id::text, active_goal_status, open_goals FROM bot_status WHERE id = $1`, annBot).
+		Scan(&activeID, &activeStatus, &openGoals); err != nil {
+		t.Fatal(err)
+	}
+	if activeID == nil || *activeID != g2 || activeStatus == nil || *activeStatus != "needs_input" || openGoals != 2 {
+		t.Errorf("bot_status fallback = (%v, %v, %d), want (%s, needs_input, 2)", activeID, activeStatus, openGoals, g2)
+	}
+
+	// RLS isolation on bot_goals and bot_goal_events.
+	for _, tbl := range []string{"bot_goals", "bot_goal_events"} {
+		var annLeak, bobLeak int
+		if err := annPool.QueryRow(ctx, `SELECT count(*) FROM `+tbl+` WHERE account_id <> 1`).Scan(&annLeak); err != nil {
+			t.Fatalf("%s ann: %v", tbl, err)
+		}
+		if err := bobPool.QueryRow(ctx, `SELECT count(*) FROM `+tbl+` WHERE account_id <> 2`).Scan(&bobLeak); err != nil {
+			t.Fatalf("%s bob: %v", tbl, err)
+		}
+		if annLeak != 0 || bobLeak != 0 {
+			t.Errorf("%s RLS leak: ann=%d bob=%d", tbl, annLeak, bobLeak)
+		}
+	}
+}

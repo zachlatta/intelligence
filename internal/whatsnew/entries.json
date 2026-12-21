@@ -1,5 +1,13 @@
 [
   {
+    "id": "bot-goals",
+    "released": "2026-12-21",
+    "title": "Bots: autonomous multi-round Goals and /goal commands",
+    "summary": "Bots now support server-orchestrated multi-round Goals across V1 Paseo hosts, V2 containers and model groups. Start one in chat with /goal <objective> (or control it at zero LLM cost with /goal status, list, pause, resume and cancel), from the Workspace drawer's Goals tab, or via intelligence bot goal. Bots can self-create goals, and Primary bots can delegate tracked goals with --as-goal. Goals checkpoint each round, run a mandatory self-audit before completing, auto-pause on stalls or round limits, and auto-resume when you reply to a needs-input prompt.",
+    "media": "bot-goals.png",
+    "mediaAlt": "A bot's chat on a local instance with throwaway data: Chief's chat shows a slim live Goal Strip beneath the header (Auditing · Audit Q4 onboarding checklist · Round 4/12 · 4m · 18.4k tok with a Pause button), the /goal and /goal status exchange in chat, Ops Watch in the roster marked Needs input, and the Workspace drawer open to the Goals tab showing open goals, verifiable criteria, Pause/Cancel controls, and a collapsed Completed & canceled section."
+  },
+  {
     "id": "bots-calm-messaging",
     "released": "2026-12-21",
     "title": "Bots: a calm messaging app, with a slim chat header and one pill composer",

@@ -1,0 +1,1095 @@
+package bot
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// Goal statuses.
+const (
+	GoalQueued     = "queued"
+	GoalActive     = "active"
+	GoalAuditing   = "auditing"
+	GoalNeedsInput = "needs_input"
+	GoalPaused     = "paused"
+	GoalCompleted  = "completed"
+	GoalCanceled   = "canceled"
+)
+
+// Goal creators.
+const (
+	GoalCreatedByOwner    = "owner"
+	GoalCreatedByBot      = "bot"
+	GoalCreatedByRoutine  = "routine"
+	GoalCreatedByDelegate = "delegate"
+)
+
+// Goal checkpoint decisions.
+const (
+	GoalDecisionContinue   = "continue"
+	GoalDecisionNeedsInput = "needs_input"
+	GoalDecisionAudit      = "audit"
+	GoalDecisionComplete   = "complete"
+)
+
+// Goal turn phases.
+const (
+	GoalPhaseWork  = "work"
+	GoalPhaseAudit = "audit"
+)
+
+// Goal limits and defaults.
+const (
+	DefaultGoalMaxRounds  = 12
+	MaxGoalMaxRounds      = 100
+	DefaultGoalStallLimit = 3
+	MaxGoalStallLimit     = 20
+	maxGoalTitleRunes     = 160
+	maxGoalTextBytes      = 64 << 10
+	maxGoalProgressBytes  = 8 << 10
+	goalRoundGap          = 3 * time.Second
+	goalAuditGap          = 2 * time.Second
+	goalSelfCreateGap     = 2 * time.Second
+	goalFailedRetryGap    = 15 * time.Second
+)
+
+// Goal is an autonomous multi-round objective tracked for a bot.
+type Goal struct {
+	ID              string     `json:"id"`
+	Account         int64      `json:"-"`
+	BotID           string     `json:"botId"`
+	ThreadID        string     `json:"threadId"`
+	Title           string     `json:"title"`
+	Objective       string     `json:"objective"`
+	Criteria        string     `json:"criteria"`
+	Status          string     `json:"status"`
+	CreatedBy       string     `json:"createdBy"`
+	CreatedByBotID  *string    `json:"createdByBotId,omitempty"`
+	SourceTurnID    *string    `json:"sourceTurnId,omitempty"`
+	SourceRoutineID *string    `json:"sourceRoutineId,omitempty"`
+	RoundCount      int        `json:"roundCount"`
+	MaxRounds       int        `json:"maxRounds"`
+	StallCount      int        `json:"stallCount"`
+	StallLimit      int        `json:"stallLimit"`
+	AuditDone       bool       `json:"auditDone"`
+	TokensUsed      int64      `json:"tokensUsed"`
+	ElapsedMs       int64      `json:"elapsedMs"`
+	LastProgress    string     `json:"lastProgress"`
+	BlockedReason   string     `json:"blockedReason"`
+	PauseReason     string     `json:"pauseReason"`
+	AuditSummary    string     `json:"auditSummary"`
+	NextRoundAfter  *time.Time `json:"nextRoundAfter,omitempty" tstype:"string | null"`
+	CreatedAt       time.Time  `json:"createdAt" tstype:"string"`
+	UpdatedAt       time.Time  `json:"updatedAt" tstype:"string"`
+	CompletedAt     *time.Time `json:"completedAt,omitempty" tstype:"string | null"`
+}
+
+// GoalEvent is one lifecycle or checkpoint entry in bot_goal_events.
+type GoalEvent struct {
+	ID           int64     `json:"id"`
+	GoalID       string    `json:"goalId"`
+	BotID        string    `json:"botId"`
+	TurnID       *string   `json:"turnId,omitempty"`
+	Round        int       `json:"round"`
+	Kind         string    `json:"kind"`
+	Decision     string    `json:"decision"`
+	MadeProgress bool      `json:"madeProgress"`
+	Reason       string    `json:"reason"`
+	Summary      string    `json:"summary"`
+	CreatedAt    time.Time `json:"createdAt" tstype:"string"`
+}
+
+// CreateGoalInput creates a new goal for a bot.
+type CreateGoalInput struct {
+	Title           string `json:"title"`
+	Objective       string `json:"objective"`
+	Criteria        string `json:"criteria"`
+	ThreadID        string `json:"threadId"`
+	MaxRounds       int    `json:"maxRounds"`
+	StallLimit      int    `json:"stallLimit"`
+	CreatedBy       string `json:"-"`
+	CreatedByBotID  string `json:"-"`
+	SourceTurnID    string `json:"-"`
+	SourceRoutineID string `json:"-"`
+	Start           *bool  `json:"start,omitempty"`
+}
+
+// UpdateGoalInput edits mutable goal fields.
+type UpdateGoalInput struct {
+	Title      *string `json:"title,omitempty"`
+	Objective  *string `json:"objective,omitempty"`
+	Criteria   *string `json:"criteria,omitempty"`
+	MaxRounds  *int    `json:"maxRounds,omitempty"`
+	StallLimit *int    `json:"stallLimit,omitempty"`
+}
+
+// CheckpointInput records a bot's per-round decision and progress summary.
+type CheckpointInput struct {
+	GoalID       string  `json:"id"`
+	Decision     string  `json:"decision"`
+	Progress     string  `json:"progress"`
+	MadeProgress *bool   `json:"madeProgress,omitempty"`
+	Reason       string  `json:"reason"`
+	Criteria     *string `json:"criteria,omitempty"`
+}
+
+const goalColumns = `id::text, account_id, bot_id::text, thread_id::text, title, objective, criteria, status,
+	created_by, created_by_bot_id::text, source_turn_id::text, source_routine_id::text,
+	round_count, max_rounds, stall_count, stall_limit, audit_done, tokens_used, elapsed_ms,
+	last_progress, blocked_reason, pause_reason, audit_summary, next_round_after,
+	created_at, updated_at, completed_at`
+
+func scanGoal(row pgx.Row) (Goal, error) {
+	var g Goal
+	err := row.Scan(
+		&g.ID, &g.Account, &g.BotID, &g.ThreadID, &g.Title, &g.Objective, &g.Criteria, &g.Status,
+		&g.CreatedBy, &g.CreatedByBotID, &g.SourceTurnID, &g.SourceRoutineID,
+		&g.RoundCount, &g.MaxRounds, &g.StallCount, &g.StallLimit, &g.AuditDone, &g.TokensUsed, &g.ElapsedMs,
+		&g.LastProgress, &g.BlockedReason, &g.PauseReason, &g.AuditSummary, &g.NextRoundAfter,
+		&g.CreatedAt, &g.UpdatedAt, &g.CompletedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return g, ErrNotFound
+	}
+	return g, err
+}
+
+func scanGoalEvent(row pgx.CollectableRow) (GoalEvent, error) {
+	var ev GoalEvent
+	err := row.Scan(&ev.ID, &ev.GoalID, &ev.BotID, &ev.TurnID, &ev.Round, &ev.Kind, &ev.Decision, &ev.MadeProgress, &ev.Reason, &ev.Summary, &ev.CreatedAt)
+	return ev, err
+}
+
+func deriveGoalTitle(title, objective string) (string, error) {
+	t := strings.TrimSpace(title)
+	if t == "" {
+		first := strings.TrimSpace(strings.Split(strings.TrimSpace(objective), "\n")[0])
+		t = oneLineText(first)
+	} else {
+		t = oneLineText(t)
+	}
+	if t == "" {
+		return "", bad("goal title or objective is required")
+	}
+	if !utf8Valid(t) {
+		return "", bad("goal title must be valid UTF-8")
+	}
+	runes := []rune(t)
+	if len(runes) > maxGoalTitleRunes {
+		t = strings.TrimSpace(string(runes[:maxGoalTitleRunes-1])) + "…"
+	}
+	return t, nil
+}
+
+func checkGoalText(name, s string, required bool) (string, error) {
+	s = strings.TrimSpace(s)
+	if required && s == "" {
+		return "", bad("goal %s is required", name)
+	}
+	if len(s) > maxGoalTextBytes || !utf8Valid(s) {
+		return "", bad("goal %s must be valid UTF-8 of at most %d bytes", name, maxGoalTextBytes)
+	}
+	return s, nil
+}
+
+func checkGoalBounds(maxRounds, stallLimit int) (int, int, error) {
+	if maxRounds == 0 {
+		maxRounds = DefaultGoalMaxRounds
+	}
+	if maxRounds < 1 || maxRounds > MaxGoalMaxRounds {
+		return 0, 0, bad("maxRounds must be between 1 and %d", MaxGoalMaxRounds)
+	}
+	if stallLimit == 0 {
+		stallLimit = DefaultGoalStallLimit
+	}
+	if stallLimit < 1 || stallLimit > MaxGoalStallLimit {
+		return 0, 0, bad("stallLimit must be between 1 and %d", MaxGoalStallLimit)
+	}
+	return maxRounds, stallLimit, nil
+}
+
+func insertGoalEventTx(ctx context.Context, tx pgx.Tx, account int64, goalID, botID, turnID string, round int, kind, decision string, madeProgress bool, reason, summary string, now time.Time) error {
+	var turnRef any
+	if strings.TrimSpace(turnID) != "" {
+		turnRef = strings.TrimSpace(turnID)
+	}
+	_, err := tx.Exec(ctx, `INSERT INTO bot_goal_events (account_id, goal_id, bot_id, turn_id, round, kind, decision, made_progress, reason, summary, created_at)
+		VALUES ($1, $2::uuid, $3::uuid, $4, $5, $6, $7, $8, $9, $10, $11)`,
+		account, goalID, botID, turnRef, round, kind, decision, madeProgress, clipText(reason, maxGoalProgressBytes), clipText(summary, maxGoalProgressBytes), now)
+	return err
+}
+
+func resolveGoalTx(ctx context.Context, tx pgx.Tx, account int64, botID, idOrPrefix string, lock bool) (Goal, error) {
+	ref := strings.ToLower(strings.TrimSpace(idOrPrefix))
+	if ref == "" {
+		return Goal{}, ErrNotFound
+	}
+	suffix := ""
+	if lock {
+		suffix = " FOR UPDATE"
+	}
+	if uuidRe.MatchString(ref) {
+		return scanGoal(tx.QueryRow(ctx, `SELECT `+goalColumns+` FROM bot_goals WHERE account_id = $1 AND bot_id = $2::uuid AND id = $3::uuid`+suffix, account, botID, ref))
+	}
+	// Hex prefix match (allow optional hyphens).
+	for _, r := range ref {
+		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || r == '-') {
+			return Goal{}, ErrNotFound
+		}
+	}
+	rows, err := tx.Query(ctx, `SELECT `+goalColumns+` FROM bot_goals WHERE account_id = $1 AND bot_id = $2::uuid AND id::text LIKE $3 ORDER BY created_at DESC LIMIT 2`+suffix, account, botID, ref+"%")
+	if err != nil {
+		return Goal{}, err
+	}
+	defer rows.Close()
+	var matches []Goal
+	for rows.Next() {
+		g, err := scanGoal(rows)
+		if err != nil {
+			return Goal{}, err
+		}
+		matches = append(matches, g)
+	}
+	if err := rows.Err(); err != nil {
+		return Goal{}, err
+	}
+	switch len(matches) {
+	case 0:
+		return Goal{}, ErrNotFound
+	case 1:
+		return matches[0], nil
+	default:
+		return Goal{}, bad("goal prefix %q matches more than one goal; give more characters", idOrPrefix)
+	}
+}
+
+func enqueueGoalTurnTx(ctx context.Context, tx pgx.Tx, account int64, g Goal, actor string, now time.Time) (string, error) {
+	phase := GoalPhaseWork
+	if g.Status == GoalAuditing {
+		phase = GoalPhaseAudit
+	}
+	round := g.RoundCount + 1
+	var turnID string
+	err := tx.QueryRow(ctx, `INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, model_class, goal_id, goal_round, goal_phase, created_by, created_at)
+		VALUES ($1, $2::uuid, $3::uuid, 'goal', 'foreground', $4::uuid, $5, $6, $7, $8) RETURNING id::text`,
+		account, g.BotID, g.ThreadID, g.ID, round, phase, actor, now).Scan(&turnID)
+	if err != nil {
+		return "", err
+	}
+	if err := insertGoalEventTx(ctx, tx, account, g.ID, g.BotID, turnID, round, "round_started", "", true, "", fmt.Sprintf("Round %d (%s) queued", round, phase), now); err != nil {
+		return "", err
+	}
+	return turnID, nil
+}
+
+// promoteNextGoalTx promotes the oldest queued goal of botID to active if no active/auditing goal exists.
+func promoteNextGoalTx(ctx context.Context, tx pgx.Tx, account int64, botID string, now time.Time) (*Goal, error) {
+	var hasRunning bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_goals WHERE bot_id = $1::uuid AND status IN ('active', 'auditing'))`, botID).Scan(&hasRunning); err != nil {
+		return nil, err
+	}
+	if hasRunning {
+		return nil, nil
+	}
+	g, err := scanGoal(tx.QueryRow(ctx, `SELECT `+goalColumns+` FROM bot_goals
+		WHERE account_id = $1 AND bot_id = $2::uuid AND status = 'queued'
+		ORDER BY created_at, id LIMIT 1 FOR UPDATE`, account, botID))
+	if errors.Is(err, ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE bot_goals SET status = 'active', next_round_after = NULL, updated_at = $2 WHERE id = $1::uuid`, g.ID, now); err != nil {
+		return nil, err
+	}
+	g.Status = GoalActive
+	g.NextRoundAfter = nil
+	g.UpdatedAt = now
+	if err := insertGoalEventTx(ctx, tx, account, g.ID, botID, "", g.RoundCount, "promoted", "", true, "", "Promoted from queue to active", now); err != nil {
+		return nil, err
+	}
+	return &g, nil
+}
+
+// createGoalTx creates a goal inside tx. Caller must hold a lock on bot b.
+func createGoalTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, in CreateGoalInput, actorName string, now time.Time) (Goal, error) {
+	objective, err := checkGoalText("objective", in.Objective, true)
+	if err != nil {
+		return Goal{}, err
+	}
+	title, err := deriveGoalTitle(in.Title, objective)
+	if err != nil {
+		return Goal{}, err
+	}
+	criteria, err := checkGoalText("criteria", in.Criteria, false)
+	if err != nil {
+		return Goal{}, err
+	}
+	maxRounds, stallLimit, err := checkGoalBounds(in.MaxRounds, in.StallLimit)
+	if err != nil {
+		return Goal{}, err
+	}
+	createdBy := strings.TrimSpace(in.CreatedBy)
+	if createdBy == "" {
+		createdBy = GoalCreatedByOwner
+	}
+	switch createdBy {
+	case GoalCreatedByOwner, GoalCreatedByBot, GoalCreatedByRoutine, GoalCreatedByDelegate:
+	default:
+		return Goal{}, bad("createdBy must be owner, bot, routine or delegate")
+	}
+	thread := b.DefaultThreadID
+	if strings.TrimSpace(in.ThreadID) != "" {
+		if !uuidRe.MatchString(strings.TrimSpace(in.ThreadID)) {
+			return Goal{}, ErrNotFound
+		}
+		if err := tx.QueryRow(ctx, `SELECT id::text FROM bot_threads WHERE id = $1::uuid AND bot_id = $2::uuid AND account_id = $3 AND archived_at IS NULL`,
+			strings.TrimSpace(in.ThreadID), b.ID, account).Scan(&thread); errors.Is(err, pgx.ErrNoRows) {
+			return Goal{}, ErrNotFound
+		} else if err != nil {
+			return Goal{}, err
+		}
+	}
+	start := true
+	if in.Start != nil {
+		start = *in.Start
+	}
+	var hasRunning bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_goals WHERE bot_id = $1::uuid AND status IN ('active', 'auditing'))`, b.ID).Scan(&hasRunning); err != nil {
+		return Goal{}, err
+	}
+	status := GoalQueued
+	var nextAfter *time.Time
+	if start && !hasRunning {
+		status = GoalActive
+		if in.SourceTurnID != "" && in.CreatedBy != GoalCreatedByDelegate {
+			t := now.Add(goalSelfCreateGap)
+			nextAfter = &t
+		}
+	}
+	var createdByBotRef, sourceTurnRef, sourceRoutineRef any
+	if strings.TrimSpace(in.CreatedByBotID) != "" {
+		createdByBotRef = strings.TrimSpace(in.CreatedByBotID)
+	}
+	if strings.TrimSpace(in.SourceTurnID) != "" {
+		sourceTurnRef = strings.TrimSpace(in.SourceTurnID)
+	}
+	if strings.TrimSpace(in.SourceRoutineID) != "" {
+		sourceRoutineRef = strings.TrimSpace(in.SourceRoutineID)
+	}
+	g, err := scanGoal(tx.QueryRow(ctx, `INSERT INTO bot_goals (
+			account_id, bot_id, thread_id, title, objective, criteria, status,
+			created_by, created_by_bot_id, source_turn_id, source_routine_id,
+			max_rounds, stall_limit, next_round_after, created_at, updated_at
+		) VALUES (
+			$1, $2::uuid, $3::uuid, $4, $5, $6, $7,
+			$8, $9, $10, $11,
+			$12, $13, $14, $15, $15
+		) RETURNING `+goalColumns,
+		account, b.ID, thread, title, objective, criteria, status,
+		createdBy, createdByBotRef, sourceTurnRef, sourceRoutineRef,
+		maxRounds, stallLimit, nextAfter, now))
+	if err != nil {
+		return Goal{}, err
+	}
+	if err := insertGoalEventTx(ctx, tx, account, g.ID, b.ID, in.SourceTurnID, 0, "created", "", true, "", fmt.Sprintf("Created (%s): %s", createdBy, title), now); err != nil {
+		return Goal{}, err
+	}
+	// Enqueue round 1 immediately when starting outside an already-running turn of this bot.
+	if status == GoalActive && nextAfter == nil && b.Status == StatusActive {
+		if _, err := enqueueGoalTurnTx(ctx, tx, account, g, actorName, now); err != nil {
+			return Goal{}, err
+		}
+	}
+	if err := publish(ctx, tx, account, b.ID); err != nil {
+		return Goal{}, err
+	}
+	return g, nil
+}
+
+// CreateGoal creates a new goal for the account's bot ref names.
+func (s *Store) CreateGoal(ctx context.Context, account int64, actor Actor, botRef string, in CreateGoalInput) (Goal, error) {
+	var out Goal
+	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		b, err := loadBot(ctx, tx, account, botRef, true)
+		if err != nil {
+			return err
+		}
+		if in.CreatedBy == "" {
+			in.CreatedBy = GoalCreatedByOwner
+		}
+		if out, err = createGoalTx(ctx, tx, account, b, in, actor.Name, s.now()); err != nil {
+			return err
+		}
+		return s.useToken(ctx, tx, account, actor, ActionBotMessage, b.ID)
+	})
+	return out, err
+}
+
+// ListGoals lists goals for the account's bot ref names, filtered by statusFilter ("", "all",
+// "open", or a specific goal status).
+func (s *Store) ListGoals(ctx context.Context, account int64, botRef, statusFilter string, limit int) ([]Goal, error) {
+	b, err := loadBot(ctx, s.DB, account, botRef, false)
+	if err != nil {
+		return nil, err
+	}
+	return s.listGoalsByBotID(ctx, account, b.ID, statusFilter, limit)
+}
+
+func (s *Store) listGoalsByBotID(ctx context.Context, account int64, botID, statusFilter string, limit int) ([]Goal, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	filter := strings.TrimSpace(statusFilter)
+	cond := ""
+	args := []any{account, botID}
+	switch filter {
+	case "", "all":
+	case "open":
+		cond = " AND status IN ('queued', 'active', 'auditing', 'needs_input', 'paused')"
+	case GoalQueued, GoalActive, GoalAuditing, GoalNeedsInput, GoalPaused, GoalCompleted, GoalCanceled:
+		cond = " AND status = $3"
+		args = append(args, filter)
+	default:
+		return nil, bad("unknown goal status filter %q", filter)
+	}
+	args = append(args, limit)
+	limArg := fmt.Sprintf("$%d", len(args))
+	rows, err := s.DB.Query(ctx, `SELECT `+goalColumns+` FROM bot_goals
+		WHERE account_id = $1 AND bot_id = $2::uuid`+cond+`
+		ORDER BY CASE status
+			WHEN 'active' THEN 0
+			WHEN 'auditing' THEN 1
+			WHEN 'needs_input' THEN 2
+			WHEN 'queued' THEN 3
+			WHEN 'paused' THEN 4
+			ELSE 5
+		END,
+		CASE WHEN status = 'queued' THEN extract(epoch FROM created_at) ELSE -extract(epoch FROM updated_at) END
+		LIMIT `+limArg, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Goal{}
+	for rows.Next() {
+		g, err := scanGoal(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, g)
+	}
+	return out, rows.Err()
+}
+
+// GetGoal reads one goal (by full UUID or unique prefix) and its events (newest first).
+func (s *Store) GetGoal(ctx context.Context, account int64, botRef, idOrPrefix string) (Goal, []GoalEvent, error) {
+	var g Goal
+	var events []GoalEvent
+	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		b, err := loadBot(ctx, tx, account, botRef, false)
+		if err != nil {
+			return err
+		}
+		g, err = resolveGoalTx(ctx, tx, account, b.ID, idOrPrefix, false)
+		if err != nil {
+			return err
+		}
+		events, err = loadGoalEventsTx(ctx, tx, g.ID, 100)
+		return err
+	})
+	return g, events, err
+}
+
+func loadGoalEventsTx(ctx context.Context, tx pgx.Tx, goalID string, limit int) ([]GoalEvent, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 100
+	}
+	rows, err := tx.Query(ctx, `SELECT id, goal_id::text, bot_id::text, turn_id::text, round, kind, decision, made_progress, reason, summary, created_at
+		FROM bot_goal_events WHERE goal_id = $1::uuid ORDER BY id DESC LIMIT $2`, goalID, limit)
+	if err != nil {
+		return nil, err
+	}
+	ev, err := pgx.CollectRows(rows, scanGoalEvent)
+	if err != nil {
+		return nil, err
+	}
+	if ev == nil {
+		ev = []GoalEvent{}
+	}
+	return ev, nil
+}
+
+// UpdateGoal updates title, objective, criteria, maxRounds or stallLimit on a goal.
+func (s *Store) UpdateGoal(ctx context.Context, account int64, actor Actor, botRef, idOrPrefix string, in UpdateGoalInput) (Goal, error) {
+	var out Goal
+	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		b, err := loadBot(ctx, tx, account, botRef, true)
+		if err != nil {
+			return err
+		}
+		if out, err = updateGoalTx(ctx, tx, account, b.ID, idOrPrefix, in, s.now()); err != nil {
+			return err
+		}
+		return s.useToken(ctx, tx, account, actor, ActionBotMessage, b.ID)
+	})
+	return out, err
+}
+
+func updateGoalTx(ctx context.Context, tx pgx.Tx, account int64, botID, idOrPrefix string, in UpdateGoalInput, now time.Time) (Goal, error) {
+	g, err := resolveGoalTx(ctx, tx, account, botID, idOrPrefix, true)
+	if err != nil {
+		return Goal{}, err
+	}
+	if g.Status == GoalCompleted || g.Status == GoalCanceled {
+		return Goal{}, conflict("cannot edit a %s goal", g.Status)
+	}
+	if in.Objective != nil {
+		if g.Objective, err = checkGoalText("objective", *in.Objective, true); err != nil {
+			return Goal{}, err
+		}
+	}
+	if in.Title != nil {
+		if g.Title, err = deriveGoalTitle(*in.Title, g.Objective); err != nil {
+			return Goal{}, err
+		}
+	}
+	if in.Criteria != nil {
+		if g.Criteria, err = checkGoalText("criteria", *in.Criteria, false); err != nil {
+			return Goal{}, err
+		}
+	}
+	maxR, stallL := g.MaxRounds, g.StallLimit
+	if in.MaxRounds != nil {
+		maxR = *in.MaxRounds
+	}
+	if in.StallLimit != nil {
+		stallL = *in.StallLimit
+	}
+	if maxR, stallL, err = checkGoalBounds(maxR, stallL); err != nil {
+		return Goal{}, err
+	}
+	out, err := scanGoal(tx.QueryRow(ctx, `UPDATE bot_goals
+		SET title = $2, objective = $3, criteria = $4, max_rounds = $5, stall_limit = $6, updated_at = $7
+		WHERE id = $1::uuid RETURNING `+goalColumns,
+		g.ID, g.Title, g.Objective, g.Criteria, maxR, stallL, now))
+	if err != nil {
+		return Goal{}, err
+	}
+	return out, publish(ctx, tx, account, botID)
+}
+
+func cancelQueuedGoalTurnsTx(ctx context.Context, tx pgx.Tx, goalID, actorName string, now time.Time) error {
+	_, err := tx.Exec(ctx, `UPDATE bot_turns SET status = 'canceled', outcome = 'canceled', canceled_by = $2, finished_at = $3
+		WHERE goal_id = $1::uuid AND status = 'queued'`, goalID, actorName, now)
+	return err
+}
+
+func resolveDefaultGoalForActionTx(ctx context.Context, tx pgx.Tx, account int64, botID string, statuses []string) (Goal, error) {
+	return scanGoal(tx.QueryRow(ctx, `SELECT `+goalColumns+` FROM bot_goals
+		WHERE account_id = $1 AND bot_id = $2::uuid AND status = ANY($3)
+		ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'auditing' THEN 1 WHEN 'needs_input' THEN 2 WHEN 'paused' THEN 3 ELSE 4 END, updated_at DESC
+		LIMIT 1 FOR UPDATE`, account, botID, statuses))
+}
+
+func pauseGoalTx(ctx context.Context, tx pgx.Tx, account int64, botID, idOrPrefix, reason, actorName string, now time.Time) (Goal, error) {
+	var g Goal
+	var err error
+	if strings.TrimSpace(idOrPrefix) == "" {
+		g, err = resolveDefaultGoalForActionTx(ctx, tx, account, botID, []string{GoalActive, GoalAuditing, GoalNeedsInput, GoalQueued})
+	} else {
+		g, err = resolveGoalTx(ctx, tx, account, botID, idOrPrefix, true)
+	}
+	if err != nil {
+		return Goal{}, err
+	}
+	switch g.Status {
+	case GoalActive, GoalAuditing, GoalNeedsInput, GoalQueued:
+	default:
+		return Goal{}, conflict("goal %s is already %s", g.ID[:8], g.Status)
+	}
+	if err := cancelQueuedGoalTurnsTx(ctx, tx, g.ID, actorName, now); err != nil {
+		return Goal{}, err
+	}
+	reason = cmp.Or(strings.TrimSpace(reason), "paused")
+	out, err := scanGoal(tx.QueryRow(ctx, `UPDATE bot_goals
+		SET status = 'paused', pause_reason = $2, next_round_after = NULL, updated_at = $3
+		WHERE id = $1::uuid RETURNING `+goalColumns, g.ID, clipText(reason, 500), now))
+	if err != nil {
+		return Goal{}, err
+	}
+	if err := insertGoalEventTx(ctx, tx, account, g.ID, botID, "", g.RoundCount, "paused", "", true, reason, "Paused: "+reason, now); err != nil {
+		return Goal{}, err
+	}
+	return out, publish(ctx, tx, account, botID)
+}
+
+// PauseGoal pauses an active, auditing, needs_input or queued goal.
+func (s *Store) PauseGoal(ctx context.Context, account int64, actor Actor, botRef, idOrPrefix, reason string) (Goal, error) {
+	var out Goal
+	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		b, err := loadBot(ctx, tx, account, botRef, true)
+		if err != nil {
+			return err
+		}
+		if out, err = pauseGoalTx(ctx, tx, account, b.ID, idOrPrefix, reason, actor.Name, s.now()); err != nil {
+			return err
+		}
+		return s.useToken(ctx, tx, account, actor, ActionBotMessage, b.ID)
+	})
+	return out, err
+}
+
+func resumeGoalTx(ctx context.Context, tx pgx.Tx, account int64, botID, idOrPrefix string, preempt bool, actorName string, now time.Time) (Goal, error) {
+	var g Goal
+	var err error
+	if strings.TrimSpace(idOrPrefix) == "" {
+		g, err = resolveDefaultGoalForActionTx(ctx, tx, account, botID, []string{GoalNeedsInput, GoalPaused, GoalQueued})
+	} else {
+		g, err = resolveGoalTx(ctx, tx, account, botID, idOrPrefix, true)
+	}
+	if err != nil {
+		return Goal{}, err
+	}
+	switch g.Status {
+	case GoalPaused, GoalNeedsInput, GoalQueued:
+	default:
+		return Goal{}, conflict("goal %s is %s, not paused, needs_input or queued", g.ID[:8], g.Status)
+	}
+	running, rerr := resolveDefaultGoalForActionTx(ctx, tx, account, botID, []string{GoalActive, GoalAuditing})
+	if rerr != nil && !errors.Is(rerr, ErrNotFound) {
+		return Goal{}, rerr
+	}
+	if rerr == nil && running.ID != g.ID {
+		if !preempt {
+			return Goal{}, conflict("bot already has a running goal (%s: %s); pause it first or resume with preempt", running.ID[:8], running.Title)
+		}
+		if _, err := pauseGoalTx(ctx, tx, account, botID, running.ID, "preempted by "+g.ID[:8], actorName, now); err != nil {
+			return Goal{}, err
+		}
+	}
+	// If the goal hit max_rounds, extend by a small bump or let the owner resume with room?
+	// Reset stall_count = 0, clear blocked/pause reasons, set active.
+	// If round_count >= max_rounds and pause_reason == 'max_rounds_reached', give +4 rounds (up to MaxGoalMaxRounds)
+	// so resuming an exhausted goal actually runs!
+	maxRounds := g.MaxRounds
+	if g.RoundCount >= maxRounds && maxRounds < MaxGoalMaxRounds {
+		maxRounds = min(g.RoundCount+4, MaxGoalMaxRounds)
+	}
+	out, err := scanGoal(tx.QueryRow(ctx, `UPDATE bot_goals
+		SET status = 'active', stall_count = 0, blocked_reason = '', pause_reason = '', max_rounds = $2,
+		    next_round_after = NULL, updated_at = $3
+		WHERE id = $1::uuid RETURNING `+goalColumns, g.ID, maxRounds, now))
+	if err != nil {
+		return Goal{}, err
+	}
+	if err := insertGoalEventTx(ctx, tx, account, g.ID, botID, "", g.RoundCount, "resumed", "", true, "", "Resumed by "+cmp.Or(actorName, "owner"), now); err != nil {
+		return Goal{}, err
+	}
+	return out, publish(ctx, tx, account, botID)
+}
+
+// ResumeGoal resumes a paused, needs_input or queued goal.
+func (s *Store) ResumeGoal(ctx context.Context, account int64, actor Actor, botRef, idOrPrefix string, preempt bool) (Goal, error) {
+	var out Goal
+	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		b, err := loadBot(ctx, tx, account, botRef, true)
+		if err != nil {
+			return err
+		}
+		if out, err = resumeGoalTx(ctx, tx, account, b.ID, idOrPrefix, preempt, actor.Name, s.now()); err != nil {
+			return err
+		}
+		return s.useToken(ctx, tx, account, actor, ActionBotMessage, b.ID)
+	})
+	return out, err
+}
+
+func cancelGoalTx(ctx context.Context, tx pgx.Tx, account int64, botID, idOrPrefix, reason, actorName string, now time.Time) (Goal, error) {
+	var g Goal
+	var err error
+	if strings.TrimSpace(idOrPrefix) == "" {
+		g, err = resolveDefaultGoalForActionTx(ctx, tx, account, botID, []string{GoalActive, GoalAuditing, GoalNeedsInput, GoalPaused, GoalQueued})
+	} else {
+		g, err = resolveGoalTx(ctx, tx, account, botID, idOrPrefix, true)
+	}
+	if err != nil {
+		return Goal{}, err
+	}
+	if g.Status == GoalCompleted || g.Status == GoalCanceled {
+		return Goal{}, conflict("goal %s is already %s", g.ID[:8], g.Status)
+	}
+	if err := cancelQueuedGoalTurnsTx(ctx, tx, g.ID, actorName, now); err != nil {
+		return Goal{}, err
+	}
+	reason = cmp.Or(strings.TrimSpace(reason), "canceled")
+	out, err := scanGoal(tx.QueryRow(ctx, `UPDATE bot_goals
+		SET status = 'canceled', pause_reason = $2, next_round_after = NULL, updated_at = $3
+		WHERE id = $1::uuid RETURNING `+goalColumns, g.ID, clipText(reason, 500), now))
+	if err != nil {
+		return Goal{}, err
+	}
+	if err := insertGoalEventTx(ctx, tx, account, g.ID, botID, "", g.RoundCount, "canceled", "", true, reason, "Canceled: "+reason, now); err != nil {
+		return Goal{}, err
+	}
+	if _, err := promoteNextGoalTx(ctx, tx, account, botID, now); err != nil {
+		return Goal{}, err
+	}
+	return out, publish(ctx, tx, account, botID)
+}
+
+// CancelGoal cancels an open goal and promotes the next queued goal if any.
+func (s *Store) CancelGoal(ctx context.Context, account int64, actor Actor, botRef, idOrPrefix, reason string) (Goal, error) {
+	var out Goal
+	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		b, err := loadBot(ctx, tx, account, botRef, true)
+		if err != nil {
+			return err
+		}
+		if out, err = cancelGoalTx(ctx, tx, account, b.ID, idOrPrefix, reason, actor.Name, s.now()); err != nil {
+			return err
+		}
+		return s.useToken(ctx, tx, account, actor, ActionBotMessage, b.ID)
+	})
+	return out, err
+}
+
+// HostGoals lists goals for the bot whose turn host is running.
+func (s *Store) HostGoals(ctx context.Context, account int64, host, turnID, statusFilter string, limit int) ([]Goal, error) {
+	t, err := s.HostTurn(ctx, account, host, turnID)
+	if err != nil {
+		return nil, err
+	}
+	return s.listGoalsByBotID(ctx, account, t.BotID, statusFilter, limit)
+}
+
+// HostGetGoal reads one goal and its events for the bot whose turn host is running.
+func (s *Store) HostGetGoal(ctx context.Context, account int64, host, turnID, idOrPrefix string) (Goal, []GoalEvent, error) {
+	t, err := s.HostTurn(ctx, account, host, turnID)
+	if err != nil {
+		return Goal{}, nil, err
+	}
+	return s.GetGoal(ctx, account, t.BotID, idOrPrefix)
+}
+
+// HostCreateGoal lets a bot self-create a tracked goal during its turn.
+func (s *Store) HostCreateGoal(ctx context.Context, account int64, host, turnID string, in CreateGoalInput) (Goal, error) {
+	var out Goal
+	_, err := s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
+		b, err := loadBot(ctx, tx, account, t.BotID, true)
+		if err != nil {
+			return err
+		}
+		in.CreatedBy = GoalCreatedByBot
+		if t.Kind == "routine" || t.RoutineID != nil {
+			in.CreatedBy = GoalCreatedByRoutine
+		}
+		in.CreatedByBotID = b.ID
+		in.SourceTurnID = t.ID
+		if t.RoutineID != nil {
+			in.SourceRoutineID = *t.RoutineID
+		}
+		if strings.TrimSpace(in.ThreadID) == "" {
+			in.ThreadID = t.ThreadID
+		}
+		out, err = createGoalTx(ctx, tx, account, b, in, "turn:"+t.ID, now)
+		return err
+	})
+	return out, err
+}
+
+// HostUpdateGoal updates a goal of the bot whose turn host is running.
+func (s *Store) HostUpdateGoal(ctx context.Context, account int64, host, turnID, idOrPrefix string, in UpdateGoalInput) (Goal, error) {
+	var out Goal
+	_, err := s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
+		var err error
+		out, err = updateGoalTx(ctx, tx, account, t.BotID, idOrPrefix, in, now)
+		return err
+	})
+	return out, err
+}
+
+// HostPauseGoal pauses a goal of the bot whose turn host is running.
+func (s *Store) HostPauseGoal(ctx context.Context, account int64, host, turnID, idOrPrefix, reason string) (Goal, error) {
+	var out Goal
+	_, err := s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
+		var err error
+		out, err = pauseGoalTx(ctx, tx, account, t.BotID, idOrPrefix, reason, "turn:"+t.ID, now)
+		return err
+	})
+	return out, err
+}
+
+// HostResumeGoal resumes a goal of the bot whose turn host is running.
+func (s *Store) HostResumeGoal(ctx context.Context, account int64, host, turnID, idOrPrefix string, preempt bool) (Goal, error) {
+	var out Goal
+	_, err := s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
+		var err error
+		out, err = resumeGoalTx(ctx, tx, account, t.BotID, idOrPrefix, preempt, "turn:"+t.ID, now)
+		return err
+	})
+	return out, err
+}
+
+// HostCancelGoal cancels a goal of the bot whose turn host is running.
+func (s *Store) HostCancelGoal(ctx context.Context, account int64, host, turnID, idOrPrefix, reason string) (Goal, error) {
+	var out Goal
+	_, err := s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
+		var err error
+		out, err = cancelGoalTx(ctx, tx, account, t.BotID, idOrPrefix, reason, "turn:"+t.ID, now)
+		return err
+	})
+	return out, err
+}
+
+// CheckpointGoal records a bot's per-round checkpoint decision for its active goal during turnID.
+// The state transition (continue, audit, complete, needs_input, stall/max-rounds pause) is applied
+// when the turn settles (settleGoalTurnTx).
+func (s *Store) CheckpointGoal(ctx context.Context, account int64, host, turnID string, in CheckpointInput) (Goal, error) {
+	decision := strings.TrimSpace(in.Decision)
+	switch decision {
+	case GoalDecisionContinue, GoalDecisionNeedsInput, GoalDecisionAudit, GoalDecisionComplete:
+	default:
+		return Goal{}, bad("decision must be continue, needs_input, audit or complete, not %q", decision)
+	}
+	progress, err := checkGoalText("progress", in.Progress, true)
+	if err != nil {
+		return Goal{}, err
+	}
+	reason := strings.TrimSpace(in.Reason)
+	if len(reason) > maxGoalProgressBytes || !utf8Valid(reason) {
+		return Goal{}, bad("reason must be valid UTF-8 of at most %d bytes", maxGoalProgressBytes)
+	}
+	madeProgress := true
+	if in.MadeProgress != nil {
+		madeProgress = *in.MadeProgress
+	}
+	var out Goal
+	_, err = s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
+		var g Goal
+		var gerr error
+		switch {
+		case strings.TrimSpace(in.GoalID) != "":
+			g, gerr = resolveGoalTx(ctx, tx, account, t.BotID, in.GoalID, true)
+		case t.GoalID != nil && *t.GoalID != "":
+			g, gerr = resolveGoalTx(ctx, tx, account, t.BotID, *t.GoalID, true)
+		default:
+			g, gerr = resolveDefaultGoalForActionTx(ctx, tx, account, t.BotID, []string{GoalActive, GoalAuditing})
+		}
+		if gerr != nil {
+			return gerr
+		}
+		if g.Status != GoalActive && g.Status != GoalAuditing {
+			return conflict("goal %s is %s and cannot be checkpointed", g.ID[:8], g.Status)
+		}
+		criteria := g.Criteria
+		if in.Criteria != nil {
+			if criteria, err = checkGoalText("criteria", *in.Criteria, false); err != nil {
+				return err
+			}
+		}
+		round := t.GoalRound
+		if round <= 0 {
+			round = g.RoundCount + 1
+		}
+		out, err = scanGoal(tx.QueryRow(ctx, `UPDATE bot_goals
+			SET last_progress = $2, criteria = $3, updated_at = $4
+			WHERE id = $1::uuid RETURNING `+goalColumns,
+			g.ID, clipText(progress, maxGoalProgressBytes), criteria, now))
+		if err != nil {
+			return err
+		}
+		if err := insertGoalEventTx(ctx, tx, account, g.ID, t.BotID, t.ID, round, "checkpoint", decision, madeProgress, reason, progress, now); err != nil {
+			return err
+		}
+		return publish(ctx, tx, account, t.BotID)
+	})
+	return out, err
+}
+
+// handleGoalSlashCommand handles `/goal ...` messages in PostMessage without queuing an LLM turn
+// for status/list/pause/resume/cancel, and starts/queues a goal for `/goal <objective>`.
+// handled is false if text is not a `/goal` slash command.
+func (s *Store) handleGoalSlashCommand(ctx context.Context, tx pgx.Tx, account int64, b Bot, thread string, actor Actor, text string, now time.Time) (Message, bool, error) {
+	trimmed := strings.TrimSpace(text)
+	if trimmed != "/goal" && !strings.HasPrefix(trimmed, "/goal ") && !strings.HasPrefix(trimmed, "/goal\n") {
+		return Message{}, false, nil
+	}
+	userMsg := Message{BotID: b.ID, ThreadID: thread, Role: "user", Origin: actor.Origin, Author: actor.Name, Body: text, CreatedAt: now}
+	if err := tx.QueryRow(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
+		VALUES ($1, $2, $3, 'user', $4, $5, $6, $7) RETURNING id`,
+		account, b.ID, thread, actor.Origin, actor.Name, text, now).Scan(&userMsg.ID); err != nil {
+		return Message{}, true, err
+	}
+	rest := strings.TrimSpace(strings.TrimPrefix(trimmed, "/goal"))
+	var sub, arg string
+	if rest != "" {
+		fields := strings.Fields(rest)
+		sub = strings.ToLower(fields[0])
+		arg = strings.TrimSpace(strings.TrimPrefix(rest, fields[0]))
+	}
+	var reply string
+	switch sub {
+	case "", "status":
+		reply = formatGoalStatusTx(ctx, tx, account, b.ID)
+	case "list":
+		reply = formatGoalListTx(ctx, tx, account, b.ID)
+	case "pause":
+		g, err := pauseGoalTx(ctx, tx, account, b.ID, arg, "paused via /goal", actor.Name, now)
+		if err != nil {
+			reply = "Could not pause goal: " + err.Error()
+		} else {
+			reply = fmt.Sprintf("Paused goal `%s` — **%s** (Round %d/%d).", g.ID[:8], g.Title, g.RoundCount, g.MaxRounds)
+		}
+	case "resume":
+		g, err := resumeGoalTx(ctx, tx, account, b.ID, arg, false, actor.Name, now)
+		if err != nil {
+			reply = "Could not resume goal: " + err.Error()
+		} else {
+			reply = fmt.Sprintf("Resumed goal `%s` — **%s** (Round %d/%d). Queuing next round.", g.ID[:8], g.Title, g.RoundCount, g.MaxRounds)
+		}
+	case "cancel":
+		g, err := cancelGoalTx(ctx, tx, account, b.ID, arg, "canceled via /goal", actor.Name, now)
+		if err != nil {
+			reply = "Could not cancel goal: " + err.Error()
+		} else {
+			reply = fmt.Sprintf("Canceled goal `%s` — **%s**.", g.ID[:8], g.Title)
+		}
+	default:
+		g, err := createGoalTx(ctx, tx, account, b, CreateGoalInput{
+			Objective: rest,
+			ThreadID:  thread,
+			CreatedBy: GoalCreatedByOwner,
+		}, actor.Name, now)
+		if err != nil {
+			reply = "Could not create goal: " + err.Error()
+		} else if g.Status == GoalQueued {
+			reply = fmt.Sprintf("Queued goal `%s` — **%s** (will start automatically after the active goal finishes).", g.ID[:8], g.Title)
+		} else {
+			reply = fmt.Sprintf("Started goal `%s` — **%s** (max %d rounds). Starting Round 1.", g.ID[:8], g.Title, g.MaxRounds)
+		}
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
+		VALUES ($1, $2, $3, 'bot', 'bot', 'goal-command', $4, $5)`,
+		account, b.ID, thread, reply, now.Add(time.Millisecond)); err != nil {
+		return Message{}, true, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE bot_threads SET last_message_at = $2 WHERE id = $1`, thread, now.Add(time.Millisecond)); err != nil {
+		return Message{}, true, err
+	}
+	if err := s.useToken(ctx, tx, account, actor, ActionBotMessage, b.ID); err != nil {
+		return Message{}, true, err
+	}
+	if err := publish(ctx, tx, account, b.ID); err != nil {
+		return Message{}, true, err
+	}
+	return userMsg, true, nil
+}
+
+func formatDurationShort(ms int64) string {
+	if ms < 1000 {
+		return "0s"
+	}
+	d := time.Duration(ms) * time.Millisecond
+	if d < time.Minute {
+		return fmt.Sprintf("%ds", int(d.Seconds()))
+	}
+	if d < time.Hour {
+		return fmt.Sprintf("%dm", int(d.Minutes()))
+	}
+	return fmt.Sprintf("%dh%dm", int(d.Hours()), int(d.Minutes())%60)
+}
+
+func formatTokensShort(n int64) string {
+	if n < 1000 {
+		return fmt.Sprintf("%d", n)
+	}
+	if n < 1_000_000 {
+		return fmt.Sprintf("%.1fk", float64(n)/1000)
+	}
+	return fmt.Sprintf("%.1fM", float64(n)/1_000_000)
+}
+
+func goalCreatorLabel(c string) string {
+	switch c {
+	case GoalCreatedByOwner:
+		return "You"
+	case GoalCreatedByBot:
+		return "Bot"
+	case GoalCreatedByRoutine:
+		return "Routine"
+	case GoalCreatedByDelegate:
+		return "Delegated"
+	default:
+		return c
+	}
+}
+
+func formatGoalStatusTx(ctx context.Context, tx pgx.Tx, account int64, botID string) string {
+	rows, err := tx.Query(ctx, `SELECT `+goalColumns+` FROM bot_goals
+		WHERE account_id = $1 AND bot_id = $2::uuid AND status IN ('active', 'auditing', 'needs_input', 'queued', 'paused')
+		ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'auditing' THEN 1 WHEN 'needs_input' THEN 2 WHEN 'queued' THEN 3 ELSE 4 END, created_at
+		LIMIT 10`, account, botID)
+	if err != nil {
+		return "Could not read goals."
+	}
+	defer rows.Close()
+	var goals []Goal
+	for rows.Next() {
+		if g, err := scanGoal(rows); err == nil {
+			goals = append(goals, g)
+		}
+	}
+	if len(goals) == 0 {
+		return "No open goals right now. Start one with `/goal <objective>`."
+	}
+	var b strings.Builder
+	b.WriteString("**Goal Status**\n")
+	for _, g := range goals {
+		fmt.Fprintf(&b, "\n- **`%s`** %s — **%s** (Round %d/%d · %s · %s tok)",
+			g.ID[:8], g.Status, g.Title, g.RoundCount, g.MaxRounds, formatDurationShort(g.ElapsedMs), formatTokensShort(g.TokensUsed))
+		if g.Criteria != "" {
+			fmt.Fprintf(&b, "\n  Criteria: %s", oneLineText(clipText(g.Criteria, 180)))
+		}
+		if g.BlockedReason != "" {
+			fmt.Fprintf(&b, "\n  Needs input: %s", oneLineText(clipText(g.BlockedReason, 220)))
+		} else if g.LastProgress != "" {
+			fmt.Fprintf(&b, "\n  Progress: %s", oneLineText(clipText(g.LastProgress, 220)))
+		}
+	}
+	return b.String()
+}
+
+func formatGoalListTx(ctx context.Context, tx pgx.Tx, account int64, botID string) string {
+	rows, err := tx.Query(ctx, `SELECT `+goalColumns+` FROM bot_goals
+		WHERE account_id = $1 AND bot_id = $2::uuid
+		ORDER BY CASE WHEN status IN ('active', 'auditing', 'needs_input', 'queued', 'paused') THEN 0 ELSE 1 END, updated_at DESC
+		LIMIT 15`, account, botID)
+	if err != nil {
+		return "Could not list goals."
+	}
+	defer rows.Close()
+	var goals []Goal
+	for rows.Next() {
+		if g, err := scanGoal(rows); err == nil {
+			goals = append(goals, g)
+		}
+	}
+	if len(goals) == 0 {
+		return "No goals yet. Start one with `/goal <objective>`."
+	}
+	var b strings.Builder
+	b.WriteString("**Goals**\n")
+	for _, g := range goals {
+		fmt.Fprintf(&b, "\n- `%s` [%s · %s] **%s** (Round %d/%d)",
+			g.ID[:8], g.Status, goalCreatorLabel(g.CreatedBy), g.Title, g.RoundCount, g.MaxRounds)
+	}
+	return b.String()
+}

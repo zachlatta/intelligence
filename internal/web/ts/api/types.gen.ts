@@ -392,6 +392,72 @@ export interface BotStreamState {
   agentId: string;
   agentStatus: string;
   agentUrl: string;
+  activeGoal?: BotStreamGoal | null;
+  openGoals: number;
+}
+
+export interface BotStreamGoal {
+  id: string;
+  title: string;
+  status: string;
+  roundCount: number;
+  maxRounds: number;
+  elapsedMs: number;
+  tokensUsed: number;
+  lastProgress: string;
+  blockedReason: string;
+}
+
+export interface BotGoal {
+  id: string;
+  botId: string;
+  threadId: string;
+  title: string;
+  objective: string;
+  criteria: string;
+  status: string;
+  createdBy: string;
+  createdByBotId?: string | null;
+  sourceTurnId?: string | null;
+  sourceRoutineId?: string | null;
+  roundCount: number;
+  maxRounds: number;
+  stallCount: number;
+  stallLimit: number;
+  auditDone: boolean;
+  tokensUsed: number;
+  elapsedMs: number;
+  lastProgress: string;
+  blockedReason: string;
+  pauseReason: string;
+  auditSummary: string;
+  nextRoundAfter?: string | null;
+  createdAt: string;
+  updatedAt: string;
+  completedAt?: string | null;
+}
+
+export interface BotGoalEvent {
+  id: number;
+  goalId: string;
+  botId: string;
+  turnId?: string | null;
+  round: number;
+  kind: string;
+  decision: string;
+  madeProgress: boolean;
+  reason: string;
+  summary: string;
+  createdAt: string;
+}
+
+export interface BotGoalListResponse {
+  goals: BotGoal[];
+}
+
+export interface BotGoalDetailResponse {
+  goal: BotGoal;
+  events: BotGoalEvent[];
 }
 
 export interface BotStreamCard {

@@ -133,14 +133,15 @@ func (e *Engine) followHosts(ctx context.Context, follows map[string]func()) err
 }
 
 // Pass is one round of the engine: fire due routines (gating those with a gate command), follow
-// missed or expired commands, start queued turns, reconcile running ones and settle finished ones.
+// missed or expired commands, promote and schedule autonomous goals, start queued turns, reconcile
+// running ones and settle finished ones.
 func (e *Engine) Pass(ctx context.Context) error {
 	e.resetWake()
 	var errs []error
 	if _, err := e.Store.FireDue(ctx); err != nil {
 		errs = append(errs, err)
 	}
-	errs = append(errs, e.sweep(ctx), e.dispatch(ctx), e.reconcile(ctx), e.settleFinished(ctx))
+	errs = append(errs, e.sweep(ctx), e.advanceGoals(ctx), e.dispatch(ctx), e.reconcile(ctx), e.settleFinished(ctx))
 	return errors.Join(errs...)
 }
 

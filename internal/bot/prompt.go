@@ -44,15 +44,18 @@ type RosterEntry struct {
 
 // PromptInput is what a turn's prompt is made of.
 type PromptInput struct {
-	Bot      Bot
-	Turn     Turn
-	Files    map[string]string // the bot's files by path
-	Messages []Message         // a chat turn's new messages, oldest first
-	History  []Message         // the thread's messages before them, oldest first (threadHistory)
-	Roster   []RosterEntry     // live account bots, populated when Bot.Primary is true
-	Routine  *Routine          // a routine turn's routine
-	GateSum  string            // what its gate said, when it woke the agent
-	GateData json.RawMessage
+	Bot        Bot
+	Turn       Turn
+	Files      map[string]string // the bot's files by path
+	Messages   []Message         // a chat (or resumed goal) turn's new messages, oldest first
+	History    []Message         // the thread's messages before them, oldest first (threadHistory)
+	Roster     []RosterEntry     // live account bots, populated when Bot.Primary is true
+	Routine    *Routine          // a routine turn's routine
+	GateSum    string            // what its gate said, when it woke the agent
+	GateData   json.RawMessage
+	OpenGoals  []Goal      // this bot's currently open goals (prevents duplicates)
+	Goal       *Goal       // active goal for a goal turn
+	GoalEvents []GoalEvent // recent events for Goal, newest first
 }
 
 // BuildPrompt is the turn's prompts: system, the whole bot prompt a new agent starts with (its
@@ -180,7 +183,33 @@ func BuildPrompt(in PromptInput) (system, turn string) {
   ` + "`update <id> ...`" + `, ` + "`pause|resume|rm <id>`" + `)
 - ` + "`intelligence bot done [--summary <text>]`" + `: end the turn early (it ends by itself when you stop)`)
 	if bt.Primary {
-		b.WriteString("\n- `intelligence bot delegate --to <slug> --text <text>|@<file>|-`: hand off a task to a specialist bot in your roster (primary bot only; depth 1)")
+		b.WriteString("\n- `intelligence bot delegate --to <slug> --text <text>|@<file>|- [--as-goal --title <t> --criteria <c>]`: hand off a task (or tracked autonomous goal with `--as-goal`) to a specialist bot in your roster (primary bot only; depth 1)")
+	}
+	b.WriteString(`
+
+## Goals (autonomous multi-round work)
+
+You can manage your own multi-round work like a human teammate. When the owner gives you an open-ended, multi-step
+objective (or a routine uncovers a real problem needing multi-round follow-through), you may automatically create a
+tracked goal (` + "`intelligence bot goal create --title <t> --objective <text> --criteria <verifiable finish line>`" + `)
+with verifiable finish criteria — no approval needed. For quick questions or single-turn replies, just answer directly
+without creating a goal.
+
+- ` + "`intelligence bot goal ls [--status open|all]`" + `: list your goals
+- ` + "`intelligence bot goal show <id-or-prefix>`" + `: inspect one goal and its checkpoint history
+- ` + "`intelligence bot goal create --objective <text>|@<file>|- [--title <t>] [--criteria <c>] [--max-rounds N] [--stall-limit N]`" + `: start (or queue) a tracked goal
+- ` + "`intelligence bot goal checkpoint --id <id> --decision continue|needs_input|audit|complete --progress <summary> [--made-progress=true|false] [--reason <why>] [--criteria <c>]`" + `: record your per-round checkpoint before finishing a goal round
+- ` + "`intelligence bot goal pause|resume|cancel <id-or-prefix> [--reason <why>]`" + `: manage your goals
+`)
+	if len(in.OpenGoals) > 0 {
+		b.WriteString("\n### Your current open goals (avoid creating duplicates)\n\n")
+		for _, g := range in.OpenGoals {
+			fmt.Fprintf(&b, "- `%s` [%s] **%s** (Round %d/%d)", g.ID[:8], g.Status, g.Title, g.RoundCount, g.MaxRounds)
+			if g.LastProgress != "" {
+				fmt.Fprintf(&b, " — %s", oneLineText(clipText(g.LastProgress, 140)))
+			}
+			b.WriteString("\n")
+		}
 	}
 	b.WriteString(`
 
@@ -214,6 +243,58 @@ token to keep, and you never ask for create.
 	tr := in.Turn
 	fmt.Fprintf(&t, "--- Turn %s (bot %s, %s) ---\n", tr.ID, bt.Slug, tr.Kind)
 	switch {
+	case in.Goal != nil:
+		g := in.Goal
+		round := tr.GoalRound
+		if round <= 0 {
+			round = g.RoundCount + 1
+		}
+		if tr.GoalPhase == GoalPhaseAudit {
+			fmt.Fprintf(&t, "\n## Goal Audit Round (Goal `%s`, Round %d)\n\n", g.ID[:8], round)
+			fmt.Fprintf(&t, "- Goal ID: `%s`\n- Title: %s\n- Objective: %s\n", g.ID, g.Title, g.Objective)
+			if g.Criteria != "" {
+				fmt.Fprintf(&t, "- Verifiable criteria:\n%s\n", g.Criteria)
+			} else {
+				t.WriteString("- Verifiable criteria: (none specified — verify the objective end-to-end against real state)\n")
+			}
+			fmt.Fprintf(&t, "- Stats: %d rounds completed · %s elapsed · %s tokens\n", g.RoundCount, formatDurationShort(g.ElapsedMs), formatTokensShort(g.TokensUsed))
+			t.WriteString("\n**Audit instructions:** Skeptically verify EVERY criterion above against real state, files, commands, or tests — never trust prior round claims without checking.\n" +
+				"- If everything is verified: call `intelligence bot goal checkpoint --id " + g.ID + " --decision complete --progress \"<concise verified summary>\"` and post your final summary to the owner.\n" +
+				"- If any gap or unverified claim remains: call `intelligence bot goal checkpoint --id " + g.ID + " --decision continue --progress \"<specific gaps found>\"` (and `intelligence bot quiet` if you have nothing urgent to say in chat yet).\n")
+		} else {
+			fmt.Fprintf(&t, "\n## Active Goal (Round %d of %d)\n\n", round, g.MaxRounds)
+			fmt.Fprintf(&t, "- Goal ID: `%s`\n- Title: %s\n- Objective: %s\n", g.ID, g.Title, g.Objective)
+			if g.Criteria != "" {
+				fmt.Fprintf(&t, "- Verifiable criteria:\n%s\n", g.Criteria)
+			} else {
+				t.WriteString("- Verifiable criteria: (not yet defined — define concrete, verifiable finish criteria in this round via `--criteria \"...\"` on your checkpoint)\n")
+			}
+			fmt.Fprintf(&t, "- Stats: %s elapsed · %s tokens · stalls %d/%d\n", formatDurationShort(g.ElapsedMs), formatTokensShort(g.TokensUsed), g.StallCount, g.StallLimit)
+			if g.StallCount > 0 {
+				t.WriteString("- Reminder: previous round did not record forward progress or a checkpoint. Make sure to call `intelligence bot goal checkpoint` before ending this round.\n")
+			}
+		}
+		if len(in.GoalEvents) > 0 {
+			t.WriteString("\nRecent goal progress:\n")
+			limit := min(len(in.GoalEvents), 6)
+			for i := limit - 1; i >= 0; i-- {
+				ev := in.GoalEvents[i]
+				if ev.Summary == "" {
+					continue
+				}
+				fmt.Fprintf(&t, "- [round %d, %s] %s\n", ev.Round, ev.Kind, oneLineText(clipText(ev.Summary, 240)))
+			}
+		}
+		if len(in.Messages) > 0 {
+			t.WriteString("\nNew owner message(s) for this goal:\n")
+			for _, m := range in.Messages {
+				fmt.Fprintf(&t, "\n[owner, %s]\n%s\n", m.CreatedAt.UTC().Format(time.RFC3339), clip(m.Body, messageBudget, "this message"))
+			}
+		}
+		if tr.GoalPhase != GoalPhaseAudit {
+			fmt.Fprintf(&t, "\n**Required before ending this round:** Call `intelligence bot goal checkpoint --id %s --decision continue|needs_input|audit|complete --progress \"<what you did and what's next>\"`.\n"+
+				"On intermediate rounds (`continue` or `audit`), call `intelligence bot quiet` (or reply `%s`) unless you have an important update for the owner.\n", g.ID, NoReply)
+		}
 	case in.Routine != nil:
 		fmt.Fprintf(&t, "\nRoutine %q fired. Its instructions:\n\n%s\n", in.Routine.Name, in.Routine.Instructions)
 		if in.GateSum != "" || len(in.GateData) > 0 {

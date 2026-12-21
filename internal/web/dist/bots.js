@@ -363,6 +363,312 @@ When to use this skill, and how.
     return `/api/bots/${encodeURIComponent(botId)}/stream?${q.toString()}`;
   }
 
+  // internal/web/ts/bots/goals.ts
+  var OPEN_STATUSES = new Set(["queued", "active", "auditing", "needs_input", "paused"]);
+  function formatDuration(ms) {
+    if (!ms || ms < 1000)
+      return "0s";
+    const sec = Math.floor(ms / 1000);
+    if (sec < 60)
+      return `${sec}s`;
+    const min = Math.floor(sec / 60);
+    if (min < 60)
+      return `${min}m`;
+    return `${Math.floor(min / 60)}h${min % 60}m`;
+  }
+  function formatTokens(n) {
+    if (!n || n < 1000)
+      return String(n || 0);
+    if (n < 1e6)
+      return `${(n / 1000).toFixed(1)}k`;
+    return `${(n / 1e6).toFixed(1)}M`;
+  }
+  function statusLabel(st) {
+    switch (st) {
+      case "active":
+        return "Working";
+      case "auditing":
+        return "Auditing";
+      case "needs_input":
+        return "Needs input";
+      case "queued":
+        return "Queued";
+      case "paused":
+        return "Paused";
+      case "completed":
+        return "Completed";
+      case "canceled":
+        return "Canceled";
+      default:
+        return st;
+    }
+  }
+  function creatorLabel(c) {
+    switch (c) {
+      case "owner":
+        return "You";
+      case "bot":
+        return "Self-assigned";
+      case "routine":
+        return "Routine";
+      case "delegate":
+        return "Delegated";
+      default:
+        return c;
+    }
+  }
+  function goalStats(g) {
+    const parts = [`Round ${g.roundCount}/${g.maxRounds}`, formatDuration(g.elapsedMs)];
+    if (g.tokensUsed > 0)
+      parts.push(`${formatTokens(g.tokensUsed)} tok`);
+    return parts.join(" · ");
+  }
+  function renderGoalStrip(root, state) {
+    const strip = root.querySelector("#bot-goal-strip");
+    const countEl = root.querySelector("[data-goals-count]");
+    if (countEl) {
+      if (state.openGoals > 0) {
+        countEl.textContent = String(state.openGoals);
+        countEl.hidden = false;
+      } else {
+        countEl.textContent = "";
+        countEl.hidden = true;
+      }
+    }
+    if (!strip)
+      return;
+    const g = state.activeGoal;
+    if (!g) {
+      strip.hidden = true;
+      delete strip.dataset.goalId;
+      delete strip.dataset.goalStatus;
+      return;
+    }
+    strip.hidden = false;
+    strip.dataset.goalId = g.id;
+    strip.dataset.goalStatus = g.status;
+    strip.classList.toggle("is-needs-input", g.status === "needs_input");
+    const dot = strip.querySelector("[data-goal-strip-dot]");
+    if (dot)
+      dot.className = `goal-dot ${g.status}`;
+    const st = strip.querySelector("[data-goal-strip-status]");
+    if (st)
+      st.textContent = statusLabel(g.status);
+    const title = strip.querySelector("[data-goal-strip-title]");
+    if (title)
+      title.textContent = g.title;
+    const meta = strip.querySelector("[data-goal-strip-meta]");
+    if (meta) {
+      meta.textContent = g.status === "needs_input" && g.blockedReason ? g.blockedReason : goalStats(g);
+    }
+    const btn = strip.querySelector("[data-goal-strip-action]");
+    if (btn)
+      btn.textContent = g.status === "needs_input" ? "Resume" : "Pause";
+  }
+  function buildGoalCard(g, open) {
+    const art = document.createElement("article");
+    art.className = "goal-card";
+    art.dataset.goalCard = g.id;
+    const head = document.createElement("div");
+    head.className = "goal-card-head";
+    const h3 = document.createElement("h3");
+    h3.className = "goal-card-title";
+    h3.textContent = g.title;
+    const shortId = document.createElement("span");
+    shortId.className = "meta mono";
+    shortId.textContent = g.id.slice(0, 8);
+    head.append(h3, shortId);
+    const badges = document.createElement("div");
+    badges.className = "goal-badges";
+    const stBadge = document.createElement("span");
+    stBadge.className = `goal-badge ${g.status}`;
+    stBadge.textContent = statusLabel(g.status);
+    const crBadge = document.createElement("span");
+    crBadge.className = "goal-badge";
+    crBadge.textContent = creatorLabel(g.createdBy);
+    badges.append(stBadge, crBadge);
+    const stats = document.createElement("div");
+    stats.className = "goal-stats";
+    stats.textContent = goalStats(g);
+    art.append(head, badges, stats);
+    const addSection = (label, text) => {
+      if (!text)
+        return;
+      const sec = document.createElement("div");
+      sec.className = "goal-section";
+      const strong = document.createElement("strong");
+      strong.textContent = label;
+      sec.append(strong, document.createTextNode(text));
+      art.append(sec);
+    };
+    if (open) {
+      addSection("Objective", g.objective);
+      addSection("Verifiable criteria", g.criteria);
+      if (g.blockedReason)
+        addSection("Needs input", g.blockedReason);
+      else
+        addSection("Latest progress", g.lastProgress);
+      const acts = document.createElement("div");
+      acts.className = "goal-acts";
+      const addBtn = (op, label) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "btn sm";
+        b.dataset.goalOp = op;
+        b.dataset.goalId = g.id;
+        b.textContent = label;
+        acts.append(b);
+      };
+      if (g.status === "active" || g.status === "auditing" || g.status === "queued")
+        addBtn("pause", "Pause");
+      if (g.status === "paused" || g.status === "needs_input" || g.status === "queued")
+        addBtn("resume", "Resume");
+      addBtn("cancel", "Cancel");
+      art.append(acts);
+    } else {
+      if (g.auditSummary)
+        addSection("Audit summary", g.auditSummary);
+      else
+        addSection("Last progress", g.lastProgress);
+    }
+    const timeline = document.createElement("details");
+    timeline.className = "goal-timeline";
+    timeline.dataset.goalTimeline = g.id;
+    const sum = document.createElement("summary");
+    sum.textContent = "Activity timeline";
+    const ul = document.createElement("ul");
+    ul.className = "goal-events";
+    ul.dataset.goalEvents = "";
+    timeline.append(sum, ul);
+    art.append(timeline);
+    return art;
+  }
+  function mountGoals(root, botId, say) {
+    const base = `/api/bots/${encodeURIComponent(botId)}/goals`;
+    const listEl = root.querySelector("#bot-goals-list");
+    const strip = root.querySelector("#bot-goal-strip");
+    const runAction = async (goalId, op) => {
+      try {
+        await fetchJSON("POST", `${base}/${encodeURIComponent(goalId)}/${op}`, {});
+        say(`Goal ${op}d.`);
+        await refresh();
+      } catch (err) {
+        say(err instanceof Error ? err.message : String(err), true);
+      }
+    };
+    const refresh = async () => {
+      if (!listEl)
+        return;
+      try {
+        const res = await fetchJSON("GET", `${base}?status=all`);
+        const goals = res.goals ?? [];
+        const open = goals.filter((g) => OPEN_STATUSES.has(g.status));
+        const history2 = goals.filter((g) => !OPEN_STATUSES.has(g.status));
+        listEl.replaceChildren();
+        if (open.length === 0) {
+          const p = document.createElement("p");
+          p.className = "meta";
+          p.textContent = "No open goals yet. Type /goal <objective> in chat or use + New goal above.";
+          listEl.append(p);
+        } else {
+          for (const g of open)
+            listEl.append(buildGoalCard(g, true));
+        }
+        if (history2.length > 0) {
+          const det = document.createElement("details");
+          det.className = "goal-history";
+          const sum = document.createElement("summary");
+          sum.textContent = `Completed & canceled (${history2.length})`;
+          det.append(sum);
+          for (const g of history2)
+            det.append(buildGoalCard(g, false));
+          listEl.append(det);
+        }
+      } catch (err) {
+        say(err instanceof Error ? err.message : String(err), true);
+      }
+    };
+    strip?.querySelector("[data-goal-strip-action]")?.addEventListener("click", () => {
+      const id = strip.dataset.goalId ?? "";
+      if (!id)
+        return;
+      const op = strip.dataset.goalStatus === "needs_input" ? "resume" : "pause";
+      runAction(id, op);
+    });
+    const form = root.querySelector("[data-goal-form]");
+    form?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const fd = new FormData(form);
+      const objective = String(fd.get("objective") ?? "").trim();
+      if (!objective)
+        return;
+      const title = String(fd.get("title") ?? "").trim();
+      const criteria = String(fd.get("criteria") ?? "").trim();
+      const threadId = root.dataset.threadId ?? "";
+      try {
+        await fetchJSON("POST", base, { objective, title, criteria, threadId });
+        form.reset();
+        const details = form.closest("details");
+        if (details)
+          details.open = false;
+        say("Goal created.");
+        await refresh();
+      } catch (err) {
+        say(err instanceof Error ? err.message : String(err), true);
+      }
+    });
+    listEl?.addEventListener("click", (e) => {
+      const btn = e.target?.closest("[data-goal-op]");
+      if (!btn)
+        return;
+      const id = btn.dataset.goalId ?? "";
+      const op = btn.dataset.goalOp ?? "";
+      if (id && (op === "pause" || op === "resume" || op === "cancel")) {
+        runAction(id, op);
+      }
+    });
+    listEl?.addEventListener("toggle", (e) => {
+      const det = e.target;
+      if (!(det instanceof HTMLDetailsElement) || !det.open)
+        return;
+      const goalId = det.dataset.goalTimeline;
+      if (!goalId || det.dataset.loaded === "1")
+        return;
+      det.dataset.loaded = "1";
+      const ul = det.querySelector("[data-goal-events]");
+      if (!ul)
+        return;
+      ul.innerHTML = '<li class="meta">Loading…</li>';
+      fetchJSON("GET", `${base}/${encodeURIComponent(goalId)}`).then((res) => {
+        ul.replaceChildren();
+        const events = res.events ?? [];
+        if (events.length === 0) {
+          const li = document.createElement("li");
+          li.className = "meta";
+          li.textContent = "No events yet.";
+          ul.append(li);
+          return;
+        }
+        for (const ev of events.slice(0, 20)) {
+          const li = document.createElement("li");
+          const k = document.createElement("span");
+          k.className = "goal-ev-kind";
+          k.textContent = ev.round > 0 ? `R${ev.round} ${ev.kind}` : ev.kind;
+          const s = document.createElement("span");
+          s.textContent = ev.summary || ev.reason || ev.decision;
+          li.append(k, s);
+          ul.append(li);
+        }
+      }).catch(() => {
+        ul.innerHTML = '<li class="meta">Could not load events.</li>';
+      });
+    }, true);
+    root.querySelector('[data-tab="goals"]')?.addEventListener("click", () => {
+      refresh();
+    });
+    return { refresh };
+  }
+
   // internal/web/ts/bots/mcp_host.ts
   var MCP_APPS_PROTOCOL = "2026-01-26";
   var MIN_FRAME_HEIGHT = 84;
@@ -1191,10 +1497,13 @@ ${url}`);
         bot: (s) => {
           state = s;
           showState();
+          renderGoalStrip(root, s);
+          root.dispatchEvent(new CustomEvent("bot:state", { detail: s }));
         },
         ready: (s) => {
           state = s;
           showState();
+          renderGoalStrip(root, s);
         },
         turns: (t) => {
           turns = t.turns;
@@ -1940,6 +2249,14 @@ ${url}`);
     mountRosterSearch(main);
     const botId = main.dataset.botId ?? "";
     mountInspector(main, botId, say);
+    const goals = mountGoals(main, botId, say);
+    main.addEventListener("bot:state", () => {
+      const drawer = main.querySelector("#bot-workspace-drawer");
+      const tab = main.querySelector('[data-tab="goals"]');
+      if (drawer && !drawer.hidden && tab?.getAttribute("aria-selected") === "true") {
+        goals.refresh();
+      }
+    });
     if (main.hasAttribute("data-archived"))
       return;
     mountBotChat(main, {

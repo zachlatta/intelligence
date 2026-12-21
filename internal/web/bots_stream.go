@@ -28,21 +28,37 @@ import (
 // botStreamTail is how many of a thread's newest messages a fresh bot stream starts from.
 const botStreamTail = 100
 
+// botStreamGoal is the bot's current active, auditing or needs_input goal, carried in
+// botStreamState so the chat's Goal Strip updates live over SSE.
+type botStreamGoal struct {
+	ID            string `json:"id"`
+	Title         string `json:"title"`
+	Status        string `json:"status"`
+	RoundCount    int    `json:"roundCount"`
+	MaxRounds     int    `json:"maxRounds"`
+	ElapsedMs     int64  `json:"elapsedMs"`
+	TokensUsed    int64  `json:"tokensUsed"`
+	LastProgress  string `json:"lastProgress"`
+	BlockedReason string `json:"blockedReason"`
+}
+
 // botStreamState is "bot": the bot's turn state, first and whenever it changes. Label is what the
 // page says it is doing: Idle, Queued or Running (Paused while the bot is paused and idle).
 type botStreamState struct {
-	BotID            string `json:"botId"`
-	Slug             string `json:"slug"`
-	ThreadID         string `json:"threadId"`
-	Status           string `json:"status"` // the bot's: active, paused or archived
-	Label            string `json:"label"`
-	QueuedTurns      int    `json:"queuedTurns"`
-	ActiveTurnID     string `json:"activeTurnId"`
-	ActiveTurnStatus string `json:"activeTurnStatus"`
-	Host             string `json:"host"`        // the active turn's host
-	AgentID          string `json:"agentId"`     // the active turn's agent, once known
-	AgentStatus      string `json:"agentStatus"` // that agent's Paseo status (running: it is working)
-	AgentURL         string `json:"agentUrl"`    // its live transcript page
+	BotID            string         `json:"botId"`
+	Slug             string         `json:"slug"`
+	ThreadID         string         `json:"threadId"`
+	Status           string         `json:"status"` // the bot's: active, paused or archived
+	Label            string         `json:"label"`
+	QueuedTurns      int            `json:"queuedTurns"`
+	ActiveTurnID     string         `json:"activeTurnId"`
+	ActiveTurnStatus string         `json:"activeTurnStatus"`
+	Host             string         `json:"host"`        // the active turn's host
+	AgentID          string         `json:"agentId"`     // the active turn's agent, once known
+	AgentStatus      string         `json:"agentStatus"` // that agent's Paseo status (running: it is working)
+	AgentURL         string         `json:"agentUrl"`    // its live transcript page
+	ActiveGoal       *botStreamGoal `json:"activeGoal,omitempty"`
+	OpenGoals        int            `json:"openGoals"`
 }
 
 // botStreamMessage is "message": one of the thread's messages, oldest first, with its Markdown
@@ -270,18 +286,30 @@ func resolveBotThread(ctx context.Context, v viewer, ref, thread string) (botRef
 
 func readBotStreamState(ctx context.Context, v viewer, ref botRef) (botStreamState, error) {
 	st := botStreamState{BotID: ref.ID, Slug: ref.Slug, ThreadID: ref.Thread}
-	var queued int64
+	var queued, openGoals int64
 	err := v.pool.QueryRow(ctx, `SELECT s.status, s.queued_turns, coalesce(s.active_turn_id::text, ''), coalesce(s.active_turn_status, ''),
 			coalesce(s.active_turn_host, ''), coalesce(s.active_turn_agent_id, ''),
-			coalesce((SELECT a.status FROM agents a WHERE a.host = s.active_turn_host AND a.id = s.active_turn_agent_id), '')
-		FROM bot_status s WHERE s.id = $1`, ref.ID).Scan(&st.Status, &queued, &st.ActiveTurnID, &st.ActiveTurnStatus, &st.Host, &st.AgentID, &st.AgentStatus)
+			coalesce((SELECT a.status FROM agents a WHERE a.host = s.active_turn_host AND a.id = s.active_turn_agent_id), ''),
+			s.open_goals
+		FROM bot_status s WHERE s.id = $1`, ref.ID).Scan(&st.Status, &queued, &st.ActiveTurnID, &st.ActiveTurnStatus, &st.Host, &st.AgentID, &st.AgentStatus, &openGoals)
 	if err != nil {
 		return st, err
 	}
 	st.QueuedTurns = int(queued)
+	st.OpenGoals = int(openGoals)
 	st.Label = botTurnLabel(st.Status, st.ActiveTurnStatus, queued)
 	if st.Host != "" && st.AgentID != "" {
 		st.AgentURL = "/hosts/" + st.Host + "/agents/" + st.AgentID
+	}
+	var g botStreamGoal
+	gerr := v.pool.QueryRow(ctx, `SELECT id::text, title, status, round_count, max_rounds, elapsed_ms, tokens_used, last_progress, blocked_reason
+		FROM bot_goals WHERE bot_id = $1::uuid AND status IN ('active', 'auditing', 'needs_input')
+		ORDER BY CASE WHEN status IN ('active', 'auditing') THEN 0 ELSE 1 END, updated_at DESC LIMIT 1`, ref.ID).
+		Scan(&g.ID, &g.Title, &g.Status, &g.RoundCount, &g.MaxRounds, &g.ElapsedMs, &g.TokensUsed, &g.LastProgress, &g.BlockedReason)
+	if gerr == nil {
+		st.ActiveGoal = &g
+	} else if !errors.Is(gerr, pgx.ErrNoRows) {
+		return st, gerr
 	}
 	return st, nil
 }
@@ -649,13 +677,29 @@ func sameBotTurn(a, b botStreamTurn) bool {
 		a.Summary == b.Summary && (a.FinishedAt == nil) == (b.FinishedAt == nil)
 }
 
+func sameBotStreamState(a, b botStreamState) bool {
+	if a.BotID != b.BotID || a.Slug != b.Slug || a.ThreadID != b.ThreadID || a.Status != b.Status ||
+		a.Label != b.Label || a.QueuedTurns != b.QueuedTurns || a.ActiveTurnID != b.ActiveTurnID ||
+		a.ActiveTurnStatus != b.ActiveTurnStatus || a.Host != b.Host || a.AgentID != b.AgentID ||
+		a.AgentStatus != b.AgentStatus || a.AgentURL != b.AgentURL || a.OpenGoals != b.OpenGoals {
+		return false
+	}
+	if a.ActiveGoal == nil && b.ActiveGoal == nil {
+		return true
+	}
+	if a.ActiveGoal == nil || b.ActiveGoal == nil {
+		return false
+	}
+	return *a.ActiveGoal == *b.ActiveGoal
+}
+
 // sendState sends the bot's state when it changed (or was never sent).
 func (s *botPageStreamer) sendState() error {
 	st, err := readBotStreamState(s.ctx, s.v, s.ref)
 	if err != nil {
 		return err
 	}
-	if s.sent && st == s.state {
+	if s.sent && sameBotStreamState(st, s.state) {
 		return nil
 	}
 	s.state, s.sent = st, true

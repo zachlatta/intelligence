@@ -206,7 +206,7 @@ const msg = (id: number, role: string, html: string, thread = "th-1"): BotStream
 });
 const state = (extra: Partial<BotStreamState> = {}): BotStreamState => ({
   botId: "b-1", slug: "chief", threadId: "th-1", status: "active", label: "Idle", queuedTurns: 0, activeTurnId: "",
-  activeTurnStatus: "", host: "", agentId: "", agentStatus: "", agentUrl: "", ...extra,
+  activeTurnStatus: "", host: "", agentId: "", agentStatus: "", agentUrl: "", openGoals: 0, ...extra,
 });
 
 describe("chat", () => {

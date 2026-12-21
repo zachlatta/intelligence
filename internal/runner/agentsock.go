@@ -35,7 +35,7 @@ var runAgentRoute = regexp.MustCompile(`^/api/workflow-runs/([0-9a-f]{8}-[0-9a-f
 // They include its agent session's (README, Bots: Agent sessions): asking for it, its status and
 // giving it up, deciding on a run (by id or prefix) and launching a workflow's run.
 var botTurnSockRoute = regexp.MustCompile(`^/v2/bot-turns/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/` +
-	`(reply|delegate|cards|quiet|notify|files|routines|done|fail|agent-session|runs/[0-9a-f-]{1,36}/(?:approve|deny|reply|input)|` +
+	`(reply|delegate|cards|quiet|notify|files|routines|goals|done|fail|agent-session|runs/[0-9a-f-]{1,36}/(?:approve|deny|reply|input)|` +
 	`proposals/[0-9a-f-]{1,36}/(?:approve|reject|edit|withdraw)|` +
 	`workflows/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/runs)$`)
 
@@ -355,7 +355,9 @@ func (p agentProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.serverHealth(w, r)
 		return
 	}
-	if r.Method != http.MethodPost || r.URL.RawQuery != "" || r.URL.RawPath != "" || path.Clean(r.URL.Path) != r.URL.Path {
+	isBotGoalsGet := r.Method == http.MethodGet && p.r.st.BotID != "" && r.URL.RawPath == "" && path.Clean(r.URL.Path) == r.URL.Path &&
+		strings.HasSuffix(r.URL.Path, "/goals")
+	if (!isBotGoalsGet && (r.Method != http.MethodPost || r.URL.RawQuery != "")) || r.URL.RawPath != "" || path.Clean(r.URL.Path) != r.URL.Path {
 		sockMessage(w, http.StatusForbidden, "the run's agent socket serves only its git-credential and workflow-run routes")
 		return
 	}
@@ -369,15 +371,22 @@ func (p agentProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// A bot turn's container: its own turn's commands and nothing else.
 		m := botTurnSockRoute.FindStringSubmatch(r.URL.Path)
 		if m == nil || m[1] != runID {
-			sockMessage(w, http.StatusForbidden, "a bot's agent socket serves only its own turn's commands: /v2/bot-turns/<this turn>/(reply|delegate|cards|quiet|notify|files|routines|done|fail|agent-session|runs/<run>/<action>|proposals/<proposal>/<action>|workflows/<id>/runs)")
+			sockMessage(w, http.StatusForbidden, "a bot's agent socket serves only its own turn's commands: /v2/bot-turns/<this turn>/(reply|delegate|cards|quiet|notify|files|routines|goals|done|fail|agent-session|runs/<run>/<action>|proposals/<proposal>/<action>|workflows/<id>/runs)")
 			return
 		}
-		b, err := io.ReadAll(io.LimitReader(r.Body, maxMoveBody+1))
-		if err != nil || len(b) > maxMoveBody {
-			sockMessage(w, http.StatusRequestEntityTooLarge, "the request is over 8 MiB")
-			return
+		target, withRoot, withContainer = "/api/bot-turns/"+m[1]+"/"+m[2], true, true
+		if isBotGoalsGet {
+			if r.URL.RawQuery != "" {
+				target += "?" + r.URL.RawQuery
+			}
+		} else {
+			b, err := io.ReadAll(io.LimitReader(r.Body, maxMoveBody+1))
+			if err != nil || len(b) > maxMoveBody {
+				sockMessage(w, http.StatusRequestEntityTooLarge, "the request is over 8 MiB")
+				return
+			}
+			body = bytes.NewReader(b)
 		}
-		target, body, withRoot, withContainer = "/api/bot-turns/"+m[1]+"/"+m[2], bytes.NewReader(b), true, true
 	case r.URL.Path == gitCredentialRoute:
 		var in struct {
 			Host string `json:"host"`
@@ -412,7 +421,7 @@ func (p agentProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		sockMessage(w, http.StatusServiceUnavailable, "the host has no key to reach the server with")
 		return
 	}
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, strings.TrimRight(p.m.cfg.Server, "/")+target, body)
+	req, err := http.NewRequestWithContext(r.Context(), r.Method, strings.TrimRight(p.m.cfg.Server, "/")+target, body)
 	if err != nil {
 		sockMessage(w, http.StatusBadGateway, err.Error())
 		return
@@ -423,7 +432,9 @@ func (p agentProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			req.Header.Set(h, v)
 		}
 	}
-	req.Header.Set("Content-Type", "application/json")
+	if r.Method != http.MethodGet {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(key))
 	if withRoot {
 		req.Header.Set(runTokenHeader, root)

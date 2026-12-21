@@ -47,6 +47,9 @@ type Turn struct {
 	Kind        string     `json:"kind"`
 	ModelClass  string     `json:"modelClass"`
 	RoutineID   *string    `json:"routineId,omitempty"`
+	GoalID      *string    `json:"goalId,omitempty"`
+	GoalRound   int        `json:"goalRound,omitempty"`
+	GoalPhase   string     `json:"goalPhase,omitempty"`
 	Status      string     `json:"status"`
 	Outcome     string     `json:"outcome"`
 	Replied     bool       `json:"replied"`
@@ -60,12 +63,12 @@ type Turn struct {
 	FinishedAt  *time.Time `json:"finishedAt,omitempty"`
 }
 
-const turnColumns = `id::text, account_id, bot_id::text, thread_id::text, kind, model_class, routine_id::text, status, outcome, replied,
+const turnColumns = `id::text, account_id, bot_id::text, thread_id::text, kind, model_class, routine_id::text, goal_id::text, goal_round, goal_phase, status, outcome, replied,
 	notify_count, host, agent_id, summary, error, created_at, started_at, finished_at`
 
 func scanTurn(row pgx.Row) (Turn, error) {
 	var t Turn
-	err := row.Scan(&t.ID, &t.Account, &t.BotID, &t.ThreadID, &t.Kind, &t.ModelClass, &t.RoutineID, &t.Status, &t.Outcome, &t.Replied,
+	err := row.Scan(&t.ID, &t.Account, &t.BotID, &t.ThreadID, &t.Kind, &t.ModelClass, &t.RoutineID, &t.GoalID, &t.GoalRound, &t.GoalPhase, &t.Status, &t.Outcome, &t.Replied,
 		&t.NotifyCount, &t.Host, &t.AgentID, &t.Summary, &t.Error, &t.CreatedAt, &t.StartedAt, &t.FinishedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return t, ErrNotFound
@@ -195,11 +198,11 @@ func (s *Store) HostTurn(ctx context.Context, account int64, host, id string) (T
 	return out, err
 }
 
-// turnActor is the turn as the author of what it writes: a chat turn's are the bot's, a
+// turnActor is the turn as the author of what it writes: a chat or goal turn's are the bot's, a
 // routine's or heartbeat's the routine's.
 func turnActor(t Turn) Actor {
 	origin := OriginBot
-	if t.Kind != "message" {
+	if t.Kind != "message" && t.Kind != "goal" {
 		origin = OriginRoutine
 	}
 	return Actor{Name: "turn:" + t.ID, Origin: origin, TurnID: t.ID}
@@ -493,17 +496,37 @@ func (s *Store) HostDeleteFile(ctx context.Context, account int64, host, turnID,
 	return err
 }
 
+// DelegateOptions configures optional goal creation when the primary bot delegates to a specialist.
+type DelegateOptions struct {
+	AsGoal    bool
+	Title     string
+	Criteria  string
+	MaxRounds int
+}
+
+// DelegateResult is what DelegateWithOptions returns: the posted message and, when AsGoal is true,
+// the tracked goal created on the target specialist bot.
+type DelegateResult struct {
+	Message Message `json:"message"`
+	Goal    *Goal   `json:"goal,omitempty"`
+}
+
 // Delegate posts text from an active turn of the account's primary bot to another live bot's
 // default thread (origin_class = 'bot'), queuing or steering a turn on the target bot.
-// Refused (403) unless the calling turn belongs to the primary bot and was not itself triggered
-// by a bot-origin message (max delegation depth 1), refused (400) when targeting itself, and
-// rate-limited to delegateLimitPerRun delegations per turn (429).
 func (s *Store) Delegate(ctx context.Context, account int64, host, turnID, targetRef, text string) (Message, error) {
+	res, err := s.DelegateWithOptions(ctx, account, host, turnID, targetRef, text, DelegateOptions{})
+	return res.Message, err
+}
+
+// DelegateWithOptions delegates text from an active turn of the account's primary bot to another
+// live bot. When opts.AsGoal is true, it creates a tracked goal on the target bot (created_by =
+// 'delegate') instead of a plain one-off message turn.
+func (s *Store) DelegateWithOptions(ctx context.Context, account int64, host, turnID, targetRef, text string, opts DelegateOptions) (DelegateResult, error) {
 	text, err := checkBody(text)
 	if err != nil {
-		return Message{}, err
+		return DelegateResult{}, err
 	}
-	var out Message
+	var res DelegateResult
 	_, err = s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
 		src, err := loadBot(ctx, tx, account, t.BotID, false)
 		if err != nil {
@@ -536,10 +559,38 @@ func (s *Store) Delegate(ctx context.Context, account int64, host, turnID, targe
 		if dst.ID == src.ID {
 			return bad("a bot cannot delegate to itself")
 		}
-		if out, err = postUserMessage(ctx, tx, account, dst, dst.DefaultThreadID, OriginBot, author, text, nil, now); err != nil {
+		if opts.AsGoal {
+			g, err := createGoalTx(ctx, tx, account, dst, CreateGoalInput{
+				Title:          opts.Title,
+				Objective:      text,
+				Criteria:       opts.Criteria,
+				MaxRounds:      opts.MaxRounds,
+				ThreadID:       dst.DefaultThreadID,
+				CreatedBy:      GoalCreatedByDelegate,
+				CreatedByBotID: src.ID,
+				SourceTurnID:   t.ID,
+			}, author, now)
+			if err != nil {
+				return err
+			}
+			msg := Message{BotID: dst.ID, ThreadID: dst.DefaultThreadID, Role: "user", Origin: OriginBot, Author: author, Body: text, CreatedAt: now}
+			if err := tx.QueryRow(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
+				VALUES ($1, $2, $3, 'user', $4, $5, $6, $7) RETURNING id`,
+				account, dst.ID, dst.DefaultThreadID, OriginBot, author, text, now).Scan(&msg.ID); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `UPDATE bot_threads SET last_message_at = $2 WHERE id = $1`, dst.DefaultThreadID, now); err != nil {
+				return err
+			}
+			res = DelegateResult{Message: msg, Goal: &g}
+			return publish(ctx, tx, account, dst.ID)
+		}
+		msg, err := postUserMessage(ctx, tx, account, dst, dst.DefaultThreadID, OriginBot, author, text, nil, now)
+		if err != nil {
 			return err
 		}
+		res = DelegateResult{Message: msg}
 		return publish(ctx, tx, account, dst.ID)
 	})
-	return out, err
+	return res, err
 }

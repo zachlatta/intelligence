@@ -23,6 +23,7 @@ import type {
   RunStreamBlocks,
 } from "../api/types.gen";
 import { attachmentDataQuery, cancelTarget, fileQuery, headerStatus, MessageLog, streamURL, toolSummary } from "./logic";
+import { renderGoalStrip } from "./goals";
 import { mountMCPAppCard, type MountedMCPApp } from "./mcp_host";
 
 export interface BotChat {
@@ -565,10 +566,13 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
       bot: (s) => {
         state = s;
         showState();
+        renderGoalStrip(root, s);
+        root.dispatchEvent(new CustomEvent("bot:state", { detail: s }));
       },
       ready: (s) => {
         state = s;
         showState();
+        renderGoalStrip(root, s);
       },
       turns: (t) => {
         turns = t.turns;

@@ -57,6 +57,65 @@ var botsTmpl = template.Must(template.New("bots").Funcs(localFuncs).Funcs(templa
 		b, _ := json.Marshal(v)
 		return string(b)
 	},
+	"goalDur": func(ms int64) string {
+		if ms < 1000 {
+			return "0s"
+		}
+		d := time.Duration(ms) * time.Millisecond
+		if d < time.Minute {
+			return fmt.Sprintf("%ds", int(d.Seconds()))
+		}
+		if d < time.Hour {
+			return fmt.Sprintf("%dm", int(d.Minutes()))
+		}
+		return fmt.Sprintf("%dh%dm", int(d.Hours()), int(d.Minutes())%60)
+	},
+	"goalTok": func(n int64) string {
+		if n < 1000 {
+			return fmt.Sprintf("%d", n)
+		}
+		if n < 1_000_000 {
+			return fmt.Sprintf("%.1fk", float64(n)/1000)
+		}
+		return fmt.Sprintf("%.1fM", float64(n)/1_000_000)
+	},
+	"goalCreator": func(c string) string {
+		switch c {
+		case bot.GoalCreatedByOwner:
+			return "You"
+		case bot.GoalCreatedByBot:
+			return "Self-assigned"
+		case bot.GoalCreatedByRoutine:
+			return "Routine"
+		case bot.GoalCreatedByDelegate:
+			return "Delegated"
+		default:
+			return c
+		}
+	},
+	"goalStatusLabel": func(st string) string {
+		switch st {
+		case bot.GoalActive:
+			return "Working"
+		case bot.GoalAuditing:
+			return "Auditing"
+		case bot.GoalNeedsInput:
+			return "Needs input"
+		case bot.GoalQueued:
+			return "Queued"
+		case bot.GoalPaused:
+			return "Paused"
+		case bot.GoalCompleted:
+			return "Completed"
+		case bot.GoalCanceled:
+			return "Canceled"
+		default:
+			return st
+		}
+	},
+	"isOpenGoal": func(st string) bool {
+		return st == bot.GoalQueued || st == bot.GoalActive || st == bot.GoalAuditing || st == bot.GoalNeedsInput || st == bot.GoalPaused
+	},
 }).Parse(layoutHTML + botsHTML))
 
 var (
@@ -109,10 +168,13 @@ type botRow struct {
 	Runtime, Host, Repo, RepoURL, NotifyPolicy, CreatedBy           string
 	ActiveTurnID, ActiveTurnStatus, ActiveTurnHost, ActiveTurnAgent string
 	LastMessageRole, LastMessagePreview                             string
+	ActiveGoalID, ActiveGoalTitle, ActiveGoalStatus                 string
+	ActiveGoalRound, ActiveGoalMaxRounds                            int
 	Primary                                                         bool
 	PDWCapabilities                                                 []string
 	Quiet                                                           bot.QuietHours
 	Files, Pages, Threads, QueuedTurns, ActiveRoutines, UnreadCount int64
+	OpenGoals                                                       int64
 	CreatedAt, UpdatedAt                                            time.Time
 	DeletedAt, LastMessageAt                                        *time.Time
 }
@@ -122,7 +184,9 @@ const botRowColumns = `id::text, slug, name, emoji, role, template, status, prov
 	coalesce(active_turn_host, ''), coalesce(active_turn_agent_id, ''), coalesce(last_message_role, ''), coalesce(last_message_preview, ''),
 	is_primary, pdw_capabilities, quiet_hours, files, pages, threads, queued_turns, active_routines,
 	created_at, updated_at, deleted_at, last_message_at, coalesce(model_group_id::text, ''), coalesce(model_group, ''),
-	coalesce(bg_model_group_id::text, ''), coalesce(bg_model_group, ''), unread_count`
+	coalesce(bg_model_group_id::text, ''), coalesce(bg_model_group, ''), unread_count,
+	coalesce(active_goal_id::text, ''), coalesce(active_goal_title, ''), coalesce(active_goal_status, ''),
+	coalesce(active_goal_round, 0), coalesce(active_goal_max_rounds, 0), open_goals`
 
 func scanBotRow(r pgx.CollectableRow) (botRow, error) {
 	var b botRow
@@ -131,7 +195,8 @@ func scanBotRow(r pgx.CollectableRow) (botRow, error) {
 		&b.BGModel, &b.BGThinking, &b.Runtime, &b.Host, &b.Repo, &b.RepoURL, &b.NotifyPolicy, &b.CreatedBy, &b.ActiveTurnID,
 		&b.ActiveTurnStatus, &b.ActiveTurnHost, &b.ActiveTurnAgent, &b.LastMessageRole, &b.LastMessagePreview, &b.Primary, &caps, &quiet,
 		&b.Files, &b.Pages, &b.Threads, &b.QueuedTurns, &b.ActiveRoutines, &b.CreatedAt, &b.UpdatedAt, &b.DeletedAt,
-		&b.LastMessageAt, &b.ModelGroupID, &b.ModelGroup, &b.BGModelGroupID, &b.BGModelGroup, &b.UnreadCount)
+		&b.LastMessageAt, &b.ModelGroupID, &b.ModelGroup, &b.BGModelGroupID, &b.BGModelGroup, &b.UnreadCount,
+		&b.ActiveGoalID, &b.ActiveGoalTitle, &b.ActiveGoalStatus, &b.ActiveGoalRound, &b.ActiveGoalMaxRounds, &b.OpenGoals)
 	if err != nil {
 		return b, err
 	}
@@ -481,25 +546,28 @@ func (f botFiringRow) LabelColor() string { _, c := f.Label(); return c }
 // botPageData is what /bots/{slug} shows: the selected bot's chat, its slide-over workspace
 // drawer, and the account's live roster for the desktop sidebar.
 type botPageData struct {
-	Version    string
-	Now        time.Time
-	Bot        botRow
-	Active     []botRow
-	Paused     []botRow
-	Archived   []botRow
-	HasPrimary bool
-	Thread     botThreadRow
-	Threads    []botThreadRow
-	Messages   []botStreamMessage
-	AfterID    int64
-	Pages      []botFileRow
-	Memory     []botFileRow
-	Skills     []botFileRow
-	Soul       []botFileRow
-	Other      []botFileRow
-	Routines   []botRoutineRow
-	Form       botFormData
-	Dictation  string
+	Version       string
+	Now           time.Time
+	Bot           botRow
+	Active        []botRow
+	Paused        []botRow
+	Archived      []botRow
+	HasPrimary    bool
+	Thread        botThreadRow
+	Threads       []botThreadRow
+	Messages      []botStreamMessage
+	AfterID       int64
+	Pages         []botFileRow
+	Memory        []botFileRow
+	Skills        []botFileRow
+	Soul          []botFileRow
+	Other         []botFileRow
+	Routines      []botRoutineRow
+	Goals         []bot.Goal
+	ActiveGoal    *botStreamGoal
+	OpenGoalCount int
+	Form          botFormData
+	Dictation     string
 }
 
 // loadBotRow is the account's bot ref names: a live bot's slug, or any bot's id.
@@ -656,6 +724,25 @@ func (a *app) botPage(v viewer) http.HandlerFunc {
 		if data.Routines, err = readBotRoutines(ctx, v.pool, b.ID); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
+		}
+		if data.Goals, err = readGoalsForViewer(r, v, b.ID, "all", 50); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		for _, g := range data.Goals {
+			switch g.Status {
+			case bot.GoalQueued, bot.GoalActive, bot.GoalAuditing, bot.GoalNeedsInput, bot.GoalPaused:
+				data.OpenGoalCount++
+			}
+			if data.ActiveGoal == nil && (g.Status == bot.GoalActive || g.Status == bot.GoalAuditing || g.Status == bot.GoalNeedsInput) {
+				sg := botStreamGoal{
+					ID: g.ID, Title: g.Title, Status: g.Status,
+					RoundCount: g.RoundCount, MaxRounds: g.MaxRounds,
+					ElapsedMs: g.ElapsedMs, TokensUsed: g.TokensUsed,
+					LastProgress: g.LastProgress, BlockedReason: g.BlockedReason,
+				}
+				data.ActiveGoal = &sg
+			}
 		}
 		if data.Form, err = newBotFormData(ctx, v.pool); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)

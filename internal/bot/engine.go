@@ -502,7 +502,7 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 		if err := rows.Err(); err != nil {
 			return nil, err
 		}
-		if t.Kind == "message" {
+		if t.Kind == "message" || t.Kind == "goal" {
 			mrows, err := tx.Query(ctx, `SELECT id, origin_class, author, body, created_at FROM bot_messages WHERE turn_id = $1 AND role = 'user' ORDER BY id`, t.ID)
 			if err != nil {
 				return nil, err
@@ -517,6 +517,38 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 			// A new agent knows nothing of the thread: its prompt carries the thread's recent
 			// conversation (a warm agent gets the turn prompt alone, and has it already).
 			if in.History, err = threadHistory(ctx, tx, t.ThreadID, in.Messages); err != nil {
+				return nil, err
+			}
+		}
+		// Inject open goals into every turn's prompt to prevent duplicate self-created goals.
+		ogRows, err := tx.Query(ctx, `SELECT `+goalColumns+` FROM bot_goals
+			WHERE account_id = $1 AND bot_id = $2::uuid AND status IN ('active', 'auditing', 'needs_input', 'queued', 'paused')
+			ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'auditing' THEN 1 WHEN 'needs_input' THEN 2 WHEN 'queued' THEN 3 ELSE 4 END, created_at
+			LIMIT 10`, account, b.ID)
+		if err != nil {
+			return nil, err
+		}
+		for ogRows.Next() {
+			g, err := scanGoal(ogRows)
+			if err != nil {
+				ogRows.Close()
+				return nil, err
+			}
+			in.OpenGoals = append(in.OpenGoals, g)
+		}
+		ogRows.Close()
+		if err := ogRows.Err(); err != nil {
+			return nil, err
+		}
+		if t.GoalID != nil {
+			g, err := scanGoal(tx.QueryRow(ctx, `SELECT `+goalColumns+` FROM bot_goals WHERE id = $1::uuid`, *t.GoalID))
+			if err == nil {
+				in.Goal = &g
+				in.GoalEvents, err = loadGoalEventsTx(ctx, tx, g.ID, 12)
+				if err != nil {
+					return nil, err
+				}
+			} else if !errors.Is(err, ErrNotFound) {
 				return nil, err
 			}
 		}
@@ -566,9 +598,9 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 			WHERE bot_id = $1 AND agent_id <> '' AND status = 'succeeded' AND NOT isolated_session AND runtime = $2
 			ORDER BY finished_at DESC LIMIT 1`
 		warmArgs := []any{b.ID, b.Runtime}
-		if t.Kind == "message" {
+		if t.Kind == "message" || t.Kind == "goal" {
 			warm = `SELECT agent_id, host, provider, model FROM bot_turns
-				WHERE bot_id = $1 AND thread_id = $3 AND kind = 'message' AND agent_id <> '' AND status = 'succeeded' AND NOT isolated_session AND runtime = $2
+				WHERE bot_id = $1 AND thread_id = $3 AND kind IN ('message', 'goal') AND agent_id <> '' AND status = 'succeeded' AND NOT isolated_session AND runtime = $2
 				ORDER BY finished_at DESC LIMIT 1`
 			warmArgs = append(warmArgs, t.ThreadID)
 		}
@@ -1212,7 +1244,15 @@ func (e *Engine) settleTurn(ctx context.Context, account int64, id string) error
 			}
 		}
 		var out []pending
-		if t.Status == TurnSucceeded && t.Replied {
+		goalHandled, goalPushes, goalKick, err := e.settleGoalTurnTx(ctx, tx, account, b, t, now)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, goalPushes...)
+		if goalKick {
+			defer e.Kick()
+		}
+		if !goalHandled && t.Status == TurnSucceeded && t.Replied {
 			var body string
 			err := tx.QueryRow(ctx, `SELECT body FROM bot_messages WHERE turn_id = $1 AND role = 'bot' ORDER BY id DESC LIMIT 1`, t.ID).Scan(&body)
 			if err != nil && !errors.Is(err, pgx.ErrNoRows) {

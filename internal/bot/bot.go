@@ -922,6 +922,12 @@ func (s *Store) PostMessage(ctx context.Context, account int64, actor Actor, ref
 		if err != nil {
 			return err
 		}
+		if actor.Origin == OriginOwner {
+			if msg, handled, err := s.handleGoalSlashCommand(ctx, tx, account, b, thread, actor, text, s.now()); handled {
+				out = msg
+				return err
+			}
+		}
 		if out, err = postUserMessage(ctx, tx, account, b, thread, actor.Origin, actor.Name, text, ids, s.now()); err != nil {
 			return err
 		}
@@ -944,6 +950,43 @@ func postUserMessage(ctx context.Context, tx pgx.Tx, account int64, b Bot, threa
 	}
 	if _, err := tx.Exec(ctx, `UPDATE bot_threads SET last_message_at = $2 WHERE id = $1`, thread, now); err != nil {
 		return Message{}, err
+	}
+	// Auto-resume a goal waiting for owner input in this thread when the owner sends a reply.
+	if origin == OriginOwner {
+		if g, gerr := scanGoal(tx.QueryRow(ctx, `SELECT `+goalColumns+` FROM bot_goals
+			WHERE account_id = $1 AND bot_id = $2::uuid AND thread_id = $3::uuid AND status = 'needs_input'
+			ORDER BY updated_at DESC LIMIT 1 FOR UPDATE`, account, b.ID, thread)); gerr == nil {
+			var hasRunning bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_goals WHERE bot_id = $1::uuid AND status IN ('active', 'auditing'))`, b.ID).Scan(&hasRunning); err != nil {
+				return Message{}, err
+			}
+			if !hasRunning {
+				if _, err := tx.Exec(ctx, `UPDATE bot_goals SET status = 'active', stall_count = 0, blocked_reason = '', pause_reason = '',
+					next_round_after = NULL, updated_at = $2 WHERE id = $1::uuid`, g.ID, now); err != nil {
+					return Message{}, err
+				}
+				if err := insertGoalEventTx(ctx, tx, account, g.ID, b.ID, "", g.RoundCount, "resumed", "", true, "", "owner replied", now); err != nil {
+					return Message{}, err
+				}
+				round := g.RoundCount + 1
+				var turnID string
+				if err := tx.QueryRow(ctx, `INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, model_class, trigger_message_id, goal_id, goal_round, goal_phase, created_by, created_at)
+					VALUES ($1, $2::uuid, $3::uuid, 'goal', 'foreground', $4, $5::uuid, $6, 'work', $7, $8) RETURNING id::text`,
+					account, b.ID, thread, out.ID, g.ID, round, author, now).Scan(&turnID); err != nil {
+					return Message{}, err
+				}
+				if err := insertGoalEventTx(ctx, tx, account, g.ID, b.ID, turnID, round, "round_started", "", true, "", fmt.Sprintf("Round %d (work) queued after owner reply", round), now); err != nil {
+					return Message{}, err
+				}
+				out.TurnID = turnID
+				if _, err := tx.Exec(ctx, `UPDATE bot_messages SET turn_id = $2 WHERE id = $1`, out.ID, out.TurnID); err != nil {
+					return Message{}, err
+				}
+				return out, nil
+			}
+		} else if !errors.Is(gerr, ErrNotFound) {
+			return Message{}, gerr
+		}
 	}
 	turn, steer, err := steerTx(ctx, tx, account, b, thread, out, ids, now)
 	if err != nil {

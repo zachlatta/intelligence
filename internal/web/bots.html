@@ -101,6 +101,55 @@
   .bot-row.has-unread .bot-row-time { color: var(--b-fg); }
   .bot-row-preview { flex: 1; min-width: 0; margin: 0; font-size: 14px; color: var(--b-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .bot-row-preview.is-live { color: var(--b-live); }
+  .bot-row-preview.is-needs-input { color: #d97706; font-weight: 600; }
+  @media (prefers-color-scheme: dark) { .bot-row-preview.is-needs-input { color: #fbbf24; } }
+
+  /* Live Goal Strip beneath the chat header: visible only while a goal is active, auditing or needs_input. */
+  .goal-strip { display: flex; align-items: center; gap: .6rem; padding: .48rem 1rem; border-bottom: 1px solid var(--b-hair); background: color-mix(in srgb, var(--b-accent) 6%, var(--b-canvas)); flex: none; min-width: 0; }
+  .goal-strip[hidden] { display: none; }
+  .goal-strip.is-needs-input { background: color-mix(in srgb, #f59e0b 10%, var(--b-canvas)); }
+  .goal-strip-main { flex: 1; min-width: 0; display: flex; align-items: center; gap: .55rem; border: 0; background: none; padding: 0; text-align: left; font: inherit; color: inherit; cursor: pointer; }
+  .goal-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--b-accent); }
+  .goal-dot.auditing { background: #6366f1; }
+  .goal-dot.needs_input { background: #f59e0b; }
+  .goal-strip-text { flex: 1; min-width: 0; display: flex; align-items: baseline; gap: .45rem; flex-wrap: wrap; }
+  .goal-strip-status { font-size: 11.5px; font-weight: 600; text-transform: uppercase; letter-spacing: .03em; color: var(--b-accent); flex: none; }
+  .goal-strip.is-needs-input .goal-strip-status { color: #d97706; }
+  @media (prefers-color-scheme: dark) { .goal-strip.is-needs-input .goal-strip-status { color: #fbbf24; } }
+  .goal-strip-title { font-size: 13.5px; font-weight: 600; color: var(--b-fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+  .goal-strip-meta { font-size: 12px; color: var(--b-muted); font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .goal-strip-btn { flex: none; padding: .26rem .65rem; border-radius: 999px; border: 1px solid var(--b-hair); background: var(--b-canvas); color: var(--b-fg); font: inherit; font-size: 12px; font-weight: 500; cursor: pointer; }
+  .goal-strip-btn:hover { background: var(--b-surface); }
+
+  /* Goals tab in Workspace drawer. */
+  .goal-new { margin-bottom: .9rem; border: 1px solid var(--b-hair); border-radius: 12px; padding: .55rem .8rem; background: var(--b-surface); }
+  .goal-new summary { cursor: pointer; font-weight: 600; font-size: 13.5px; list-style: none; display: flex; align-items: center; gap: .35rem; }
+  .goal-new summary::-webkit-details-marker { display: none; }
+  .goal-new form { margin-top: .7rem; display: flex; flex-direction: column; gap: .45rem; }
+  .goal-card { border: 1px solid var(--b-hair); border-radius: 12px; padding: .8rem .9rem; margin-bottom: .7rem; background: var(--b-canvas); }
+  .goal-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: .5rem; }
+  .goal-card-title { margin: 0; font-size: 14.5px; font-weight: 600; line-height: 1.3; word-break: break-word; }
+  .goal-badges { display: flex; align-items: center; gap: .35rem; flex-wrap: wrap; margin-top: .35rem; }
+  .goal-badge { display: inline-flex; align-items: center; padding: .12rem .5rem; border-radius: 999px; font-size: 11px; font-weight: 600; background: var(--b-surface); color: var(--b-muted); }
+  .goal-badge.active { background: color-mix(in srgb, var(--b-accent) 14%, transparent); color: var(--b-accent); }
+  .goal-badge.auditing { background: color-mix(in srgb, #6366f1 14%, transparent); color: #6366f1; }
+  .goal-badge.needs_input { background: color-mix(in srgb, #f59e0b 18%, transparent); color: #b45309; }
+  .goal-badge.completed { background: color-mix(in srgb, #10b981 14%, transparent); color: #059669; }
+  @media (prefers-color-scheme: dark) {
+    .goal-badge.needs_input { color: #fbbf24; }
+    .goal-badge.completed { color: #34d399; }
+  }
+  .goal-stats { font-size: 12px; color: var(--b-muted); margin-top: .4rem; font-variant-numeric: tabular-nums; }
+  .goal-section { margin-top: .5rem; font-size: 13px; line-height: 1.45; white-space: pre-wrap; word-break: break-word; }
+  .goal-section strong { display: block; font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: var(--b-muted); margin-bottom: .15rem; }
+  .goal-acts { display: flex; align-items: center; gap: .4rem; flex-wrap: wrap; margin-top: .65rem; }
+  .goal-timeline { margin-top: .55rem; border-top: 1px solid var(--b-hair); padding-top: .45rem; font-size: 12px; }
+  .goal-timeline summary { cursor: pointer; color: var(--b-muted); font-weight: 500; }
+  .goal-events { list-style: none; margin: .45rem 0 0; padding: 0; display: flex; flex-direction: column; gap: .35rem; }
+  .goal-events li { display: flex; gap: .45rem; font-size: 12px; line-height: 1.35; }
+  .goal-ev-kind { font-weight: 600; color: var(--b-muted); flex: none; }
+  .goal-history { margin-top: .9rem; }
+  .goal-history > summary { cursor: pointer; font-size: 13px; color: var(--b-muted); font-weight: 500; margin-bottom: .5rem; }
   .bot-row.has-unread .bot-row-preview { color: var(--b-fg-2); }
   .bot-unread { flex: none; display: inline-flex; align-items: center; justify-content: center; min-width: 20px; height: 20px; padding: 0 6px; border-radius: 999px;
     background: var(--b-accent); color: var(--b-on-accent); font-size: 11.5px; font-weight: 700; font-variant-numeric: tabular-nums; }
@@ -408,7 +457,7 @@
         {{with .LastMessageAt}}<span class="bot-row-time">{{inboxAt $now .}}</span>{{end}}
       </span>
       <span class="bot-row-bottom">
-        {{if eq .Label "Running"}}<span class="bot-row-preview is-live">Working…</span>{{else if .PreviewText}}<span class="bot-row-preview">{{if eq .LastMessageRole "user"}}You: {{end}}{{.PreviewText}}</span>{{else if .Role}}<span class="bot-row-preview">{{.Role}}</span>{{else}}<span class="bot-row-preview">No messages yet</span>{{end}}
+        {{if eq .ActiveGoalStatus "needs_input"}}<span class="bot-row-preview is-needs-input">Needs input · {{.ActiveGoalTitle}}</span>{{else if eq .Label "Running"}}<span class="bot-row-preview is-live">{{if .ActiveGoalTitle}}Goal: {{.ActiveGoalTitle}}{{else}}Working…{{end}}</span>{{else if or (eq .ActiveGoalStatus "active") (eq .ActiveGoalStatus "auditing")}}<span class="bot-row-preview is-live">Goal: {{.ActiveGoalTitle}}</span>{{else if .PreviewText}}<span class="bot-row-preview">{{if eq .LastMessageRole "user"}}You: {{end}}{{.PreviewText}}</span>{{else if .Role}}<span class="bot-row-preview">{{.Role}}</span>{{else}}<span class="bot-row-preview">No messages yet</span>{{end}}
         {{if and .UnreadCount (not .Archived)}}<span class="bot-unread" title="{{.UnreadCount}} new {{plural .UnreadCount "message" "messages"}} from {{.Name}} since you last opened it" aria-label="{{.UnreadCount}} unread {{plural .UnreadCount "message" "messages"}}" data-unread>{{.UnreadCount}}</span>{{end}}
       </span>
     </span>
@@ -629,6 +678,18 @@
       </div>
     </header>
 
+    <div id="bot-goal-strip" class="goal-strip{{if .ActiveGoal}}{{if eq .ActiveGoal.Status "needs_input"}} is-needs-input{{end}}{{end}}"{{if not .ActiveGoal}} hidden{{end}}{{with .ActiveGoal}} data-goal-id="{{.ID}}" data-goal-status="{{.Status}}"{{end}}>
+      <button type="button" class="goal-strip-main" data-workspace-tab="goals" aria-label="Open Goals workspace tab">
+        <span class="goal-dot{{with .ActiveGoal}} {{.Status}}{{end}}" data-goal-strip-dot aria-hidden="true"></span>
+        <span class="goal-strip-text">
+          <span class="goal-strip-status" data-goal-strip-status>{{with .ActiveGoal}}{{goalStatusLabel .Status}}{{end}}</span>
+          <span class="goal-strip-title" data-goal-strip-title>{{with .ActiveGoal}}{{.Title}}{{end}}</span>
+          <span class="goal-strip-meta" data-goal-strip-meta>{{with .ActiveGoal}}{{if eq .Status "needs_input"}}{{.BlockedReason}}{{else}}Round {{.RoundCount}}/{{.MaxRounds}} · {{goalDur .ElapsedMs}}{{if .TokensUsed}} · {{goalTok .TokensUsed}} tok{{end}}{{end}}{{end}}</span>
+        </span>
+      </button>
+      <button type="button" class="goal-strip-btn" data-goal-strip-action>{{with .ActiveGoal}}{{if eq .Status "needs_input"}}Resume{{else}}Pause{{end}}{{else}}Pause{{end}}</button>
+    </div>
+
     {{if .Bot.Archived}}<div class="chat-banner">This bot is archived: its history stays readable, and it takes no more turns.</div>{{else if eq .Bot.Status "paused"}}<div class="chat-banner">This bot is paused: messages wait until you resume it (Settings).</div>{{end}}
     <p id="progress" class="progress chat-progress"></p>
 
@@ -664,11 +725,71 @@
       </div>
       <div class="slide-drawer-body">
         <div class="tabs" role="tablist">
+          <button type="button" role="tab" data-tab="goals" aria-selected="false">Goals{{if .OpenGoalCount}} · <span data-goals-count>{{.OpenGoalCount}}</span>{{else}}<span data-goals-count hidden></span>{{end}}</button>
           <button type="button" role="tab" data-tab="pages" aria-selected="true">Pages{{with .Pages}} · {{len .}}{{end}}</button>
           <button type="button" role="tab" data-tab="memory" aria-selected="false">Memory</button>
           <button type="button" role="tab" data-tab="skills" aria-selected="false">Skills{{with .Skills}} · {{len .}}{{end}}</button>
           <button type="button" role="tab" data-tab="routines" aria-selected="false">Routines{{with .Routines}} · {{len .}}{{end}}</button>
           <button type="button" role="tab" data-tab="settings" aria-selected="false">Settings</button>
+        </div>
+
+        <div class="panel" data-panel="goals" hidden>
+          {{if not .Bot.Archived}}
+          <details class="goal-new" data-goal-new>
+            <summary>+ New goal</summary>
+            <form id="bot-goal-form" data-goal-form>
+              <label for="goal-objective">Objective</label>
+              <textarea id="goal-objective" name="objective" rows="3" required placeholder="What should {{.Bot.Name}} accomplish end-to-end?"></textarea>
+              <label for="goal-title">Title <span class="meta">(optional)</span></label>
+              <input id="goal-title" name="title" maxlength="160" placeholder="Short title">
+              <label for="goal-criteria">Verifiable finish criteria <span class="meta">(optional; checked during self-audit)</span></label>
+              <textarea id="goal-criteria" name="criteria" rows="2" placeholder="How should {{.Bot.Name}} verify it is truly done?"></textarea>
+              <div class="form-actions"><button class="btn primary sm" type="submit">Start goal</button></div>
+            </form>
+          </details>
+          {{end}}
+          <div id="bot-goals-list" data-goals-list>
+            {{$hasOpen := false}}
+            {{range .Goals}}{{if isOpenGoal .Status}}{{$hasOpen = true}}
+            <article class="goal-card" data-goal-card="{{.ID}}">
+              <div class="goal-card-head"><h3 class="goal-card-title">{{.Title}}</h3><span class="meta mono">{{slice .ID 0 8}}</span></div>
+              <div class="goal-badges">
+                <span class="goal-badge {{.Status}}">{{goalStatusLabel .Status}}</span>
+                <span class="goal-badge">{{goalCreator .CreatedBy}}</span>
+              </div>
+              <div class="goal-stats">Round {{.RoundCount}}/{{.MaxRounds}} · {{goalDur .ElapsedMs}}{{if .TokensUsed}} · {{goalTok .TokensUsed}} tok{{end}}</div>
+              <div class="goal-section"><strong>Objective</strong>{{.Objective}}</div>
+              {{if .Criteria}}<div class="goal-section"><strong>Verifiable criteria</strong>{{.Criteria}}</div>{{end}}
+              {{if .BlockedReason}}<div class="goal-section"><strong>Needs input</strong>{{.BlockedReason}}</div>{{else if .LastProgress}}<div class="goal-section"><strong>Latest progress</strong>{{.LastProgress}}</div>{{end}}
+              <div class="goal-acts">
+                {{if or (eq .Status "active") (eq .Status "auditing") (eq .Status "queued")}}<button type="button" class="btn sm" data-goal-op="pause" data-goal-id="{{.ID}}">Pause</button>{{end}}
+                {{if or (eq .Status "paused") (eq .Status "needs_input") (eq .Status "queued")}}<button type="button" class="btn sm" data-goal-op="resume" data-goal-id="{{.ID}}">Resume</button>{{end}}
+                <button type="button" class="btn sm" data-goal-op="cancel" data-goal-id="{{.ID}}">Cancel</button>
+              </div>
+              <details class="goal-timeline" data-goal-timeline="{{.ID}}"><summary>Activity timeline</summary><ul class="goal-events" data-goal-events></ul></details>
+            </article>
+            {{end}}{{end}}
+            {{if not $hasOpen}}<p class="meta">No open goals yet. Type <span class="mono">/goal &lt;objective&gt;</span> in chat or use <strong>+ New goal</strong> above.</p>{{end}}
+            {{$hasHist := false}}
+            {{range .Goals}}{{if not (isOpenGoal .Status)}}{{$hasHist = true}}{{end}}{{end}}
+            {{if $hasHist}}
+            <details class="goal-history">
+              <summary>Completed &amp; canceled</summary>
+              {{range .Goals}}{{if not (isOpenGoal .Status)}}
+              <article class="goal-card" data-goal-card="{{.ID}}">
+                <div class="goal-card-head"><h3 class="goal-card-title">{{.Title}}</h3><span class="meta mono">{{slice .ID 0 8}}</span></div>
+                <div class="goal-badges">
+                  <span class="goal-badge {{.Status}}">{{goalStatusLabel .Status}}</span>
+                  <span class="goal-badge">{{goalCreator .CreatedBy}}</span>
+                </div>
+                <div class="goal-stats">Round {{.RoundCount}}/{{.MaxRounds}} · {{goalDur .ElapsedMs}}{{if .TokensUsed}} · {{goalTok .TokensUsed}} tok{{end}}</div>
+                {{if .AuditSummary}}<div class="goal-section"><strong>Audit summary</strong>{{.AuditSummary}}</div>{{else if .LastProgress}}<div class="goal-section"><strong>Last progress</strong>{{.LastProgress}}</div>{{end}}
+                <details class="goal-timeline" data-goal-timeline="{{.ID}}"><summary>Activity timeline</summary><ul class="goal-events" data-goal-events></ul></details>
+              </article>
+              {{end}}{{end}}
+            </details>
+            {{end}}
+          </div>
         </div>
 
         <div class="panel" data-panel="pages">

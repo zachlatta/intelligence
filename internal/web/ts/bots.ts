@@ -3,6 +3,7 @@
 // goes through /api/bots. See bots/chat.ts, bots/inspector.ts and bots/roster.ts.
 
 import { mountBotChat } from "./bots/chat";
+import { mountGoals } from "./bots/goals";
 import { mountInspector } from "./bots/inspector";
 import { mountRoster, mountRosterSearch } from "./bots/roster";
 
@@ -27,6 +28,14 @@ function start(): void {
   mountRosterSearch(main);
   const botId = main.dataset.botId ?? "";
   mountInspector(main, botId, say);
+  const goals = mountGoals(main, botId, say);
+  main.addEventListener("bot:state", () => {
+    const drawer = main.querySelector<HTMLElement>("#bot-workspace-drawer");
+    const tab = main.querySelector<HTMLButtonElement>('[data-tab="goals"]');
+    if (drawer && !drawer.hidden && tab?.getAttribute("aria-selected") === "true") {
+      void goals.refresh();
+    }
+  });
   if (main.hasAttribute("data-archived")) return;
   mountBotChat(main, {
     botId,
