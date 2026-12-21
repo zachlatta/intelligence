@@ -1572,9 +1572,10 @@ each CLI behaves behind it.
   no archived agent, so its runs' short-lived workers' calls stay `unknown`
   (`session_not_reported`); nothing backfills them. They are all `unknown`, never guessed.
 
-  Before forwarding a stamped move (`next`, `skip`, `done`, `back`, `review`, `land`), the host's
-  agent socket reuses the same validated live and archived roster to send any changed session
-  metadata to `/api/v2/runs/{id}/container/agent-sessions` within a bounded timeout (default 3s)
+  Before forwarding a stamped move (`next`, `skip`, `done`, `back`, `review`, `land`, `base-check`),
+  the host's agent socket reuses the same validated live and archived roster to send any changed
+  session metadata to `/api/v2/runs/{id}/container/agent-sessions` within a bounded timeout
+  (default 3s)
   so a short-lived worker or gate reviewer first appears on the right step before the transition or
   verdict lands. Only provider-specific native UUIDs are sent (`claude` and `codex` bare UUIDs;
   `antigravity`/`gemini` bare UUIDs or Paseo's v1 `plugin:{"version":1,"data":{"sessionId":"<UUID>"}}`
@@ -3285,8 +3286,9 @@ blocks the move until both are given again at it. V1 runs and their gates are un
   branch lacks) and `X-Intelligence-Runner-Uncommitted` (how many uncommitted changes the checkout
   has, tracked edits and new files Git does not ignore), the last two read with `git` in the
   container, so one started before they were added answers too, and left out when they cannot be
-  read, to each `next`, `skip`, `done`, `back`, `review` and `land` it forwards; it never forwards
-  an agent's own. A gate move without a HEAD is refused (409): make it inside the container.
+  read, to each `next`, `skip`, `done`, `back`, `review`, `land` and `base-check` it forwards; it
+  never forwards an agent's own. A gate move without a HEAD is refused (409): make it inside the
+  container.
 - **Reviews.** The gate's reviewer records its verdict:
   `intelligence workflow review --run <id> pass|fail --summary <text>`, a `gate_attestations` row
   of `kind` review with its agent id, for the step and the run's HEAD, and a `review` event. It is

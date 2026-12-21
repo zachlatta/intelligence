@@ -84,8 +84,10 @@ const (
 	defaultSessionSyncTimeout = 3 * time.Second
 )
 
-// stampedMoves are the moves the socket adds HEAD and the run's agents to.
-var stampedMoves = map[string]bool{"next": true, "skip": true, "done": true, "back": true, "review": true, "land": true}
+// stampedMoves are the moves the socket adds HEAD and the run's agents to (and syncs changed
+// session metadata before forwarding). base-check is included so a stale base-check sending a
+// gate back preserves gate-step agent history and session attribution on the gate step.
+var stampedMoves = map[string]bool{"next": true, "skip": true, "done": true, "back": true, "review": true, "land": true, "base-check": true}
 
 func movesStamped(body []byte) bool {
 	var m struct {

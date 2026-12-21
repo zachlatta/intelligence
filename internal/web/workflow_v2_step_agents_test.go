@@ -392,11 +392,13 @@ func TestV2FreshReviewerPerGateAndParentChain(t *testing.T) {
 	}
 }
 
-// Regression test for M1: a stale base-check at a gate on a repo-backed V2 run (sent through the
-// real agent socket, which does not stamp base-check with the agent list) must return 200 and
-// send the run back to step 0 rather than failing with 409. Leaving a gate when the Paseo daemon
-// briefly fails to answer must also skip gate-step agent recording rather than refusing the move,
-// while leaving a work step still fails closed (409) when the agent list is unavailable.
+// Regression test for M1: a stale base-check at a gate on a repo-backed V2 run returns 200 and
+// sends the run back to step 0. With a new host, stamping base-check (and pre-transition session
+// sync) preserves the gate checker's first-step gate record (step_kind = 'gate') and session on
+// the gate step even when the checker archives before build moves next again (no verdict, no
+// builder role). With an older host that omits the agent inventory on base-check (or a transient
+// Paseo daemon hiccup when leaving a gate), the gate move still succeeds, while leaving a work
+// step still fails closed (409) when the agent list is unavailable.
 func TestV2StaleBaseCheckAtGateSendsRunBack(t *testing.T) {
 	t.Parallel()
 	g := newV2Rig(t)
@@ -416,13 +418,27 @@ func TestV2StaleBaseCheckAtGateSendsRunBack(t *testing.T) {
 	if err := g.d.Owner.QueryRow(ctx, `SELECT orchestrator_id FROM workflow_runs WHERE id = $1`, run).Scan(&orch); err != nil || orch == "" {
 		t.Fatalf("orchestrator %q (%v)", orch, err)
 	}
-	g.daemon.SetAgents(runAgent(orch, ""), runAgent("builder-1", orch))
+	const (
+		sessOrch    = "8a000000-0000-4000-8000-000000000001"
+		sessBuild   = "8a000000-0000-4000-8000-000000000002"
+		sessChecker = "8a000000-0000-4000-8000-000000000003"
+	)
+	g.daemon.SetAgents(
+		mixedAgent(orch, "", "claude", sessOrch, false),
+		mixedAgent("builder-1", orch, "claude", sessBuild, false),
+	)
 	if code, msg := g.sockMove(run, orch, `{"move":"next","summary":"built it"}`); code != http.StatusOK {
 		t.Fatalf("next into gate: %d %s", code, msg)
 	}
 	g.deliver()
 
-	// Stale base-check at the gate through the real agent socket returns 200 and moves back to step 0.
+	// Gate 1: a visible checker carrying a session reports a stale base-check through the real
+	// agent socket -> 200 and sends the run back to step 0, preserving gate history & session.
+	g.daemon.SetAgents(
+		mixedAgent(orch, "", "claude", sessOrch, false),
+		mixedAgent("builder-1", orch, "claude", sessBuild, true),
+		mixedAgent("checker-1", orch, "claude", sessChecker, false),
+	)
 	stale := map[string]any{
 		"move": "base-check",
 		"base": map[string]any{
@@ -442,10 +458,69 @@ func TestV2StaleBaseCheckAtGateSendsRunBack(t *testing.T) {
 		t.Fatalf("stale base-check at gate: %d %s (status=%s step=%d), want 200 running step 0", code, msg, status, step)
 	}
 
-	// Re-enter the gate, then simulate a brief Paseo daemon failure when leaving the gate via back:
-	// leaving a gate skips recording gate-step agents instead of refusing with 409.
+	// Archive checker-1 before Build moves next again.
+	g.daemon.SetAgents(
+		mixedAgent(orch, "", "claude", sessOrch, false),
+		mixedAgent("builder-1", orch, "claude", sessBuild, true),
+		mixedAgent("checker-1", orch, "claude", sessChecker, true),
+	)
 	if code, msg := g.sockMove(run, orch, `{"move":"next","summary":"rebased"}`); code != http.StatusOK {
 		t.Fatalf("next back into gate: %d %s", code, msg)
+	}
+	g.deliver()
+
+	// checker-1's first and only step record must be the gate record (step=1, step_kind='gate'),
+	// with 0 verdicts, role 'other' (NOT 'builder'), and session recorded on Gate 1 (step=1).
+	rows, err := g.d.Owner.Query(ctx, `SELECT step, step_kind FROM workflow_run_step_agents WHERE run_id = $1 AND agent_id = 'checker-1' ORDER BY step`, run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var checkerSteps []string
+	for rows.Next() {
+		var s int
+		var k string
+		if err := rows.Scan(&s, &k); err != nil {
+			t.Fatal(err)
+		}
+		checkerSteps = append(checkerSteps, fmt.Sprintf("step=%d kind=%s", s, k))
+	}
+	rows.Close()
+	if strings.Join(checkerSteps, ",") != "step=1 kind=gate" {
+		t.Fatalf("checker-1 step records = %v, want [step=1 kind=gate]", checkerSteps)
+	}
+	var verdicts int
+	if err := g.d.Owner.QueryRow(ctx, `SELECT count(*) FROM gate_attestations WHERE run_id = $1 AND agent_id = 'checker-1'`, run).Scan(&verdicts); err != nil || verdicts != 0 {
+		t.Fatalf("checker-1 verdicts = %d (%v), want 0", verdicts, err)
+	}
+	var sessStep int
+	if err := g.d.Owner.QueryRow(ctx, `SELECT step FROM run_agent_sessions WHERE run_id = $1 AND agent_id = 'checker-1'`, run).Scan(&sessStep); err != nil || sessStep != 1 {
+		t.Fatalf("checker-1 run_agent_sessions.step = %d (%v), want 1", sessStep, err)
+	}
+	roleCode, roleRes := sqlPost(t, g.h, q(`SELECT role FROM run_agent_roles WHERE run_id = '`+run+`' AND agent_id = 'checker-1'`))
+	if roleCode != http.StatusOK || len(roleRes.Rows) != 1 || rowText(roleRes.Rows[0]) != "other" {
+		t.Fatalf("checker-1 run_agent_roles = (%d, %v, %s), want role 'other'", roleCode, roleRes.Rows, roleRes.Error)
+	}
+
+	// Old-runner compatibility: an unstamped stale base-check (no agent headers) still returns 200
+	// and sends the run back to step 0.
+	req := httptest.NewRequest(http.MethodPost, "/api/workflow-runs/"+run+"/moves", strings.NewReader(string(b)))
+	req = req.WithContext(ctx)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+g.key)
+	req.Header.Set(workflow.AgentHeader, "checker-old-runner")
+	rec := httptest.NewRecorder()
+	anon(g.h).ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("old-runner unstamped stale base-check: %d %s, want 200", rec.Code, rec.Body.String())
+	}
+	if _, _, step := g.run(run); step != 0 {
+		t.Fatalf("step after old-runner stale base-check = %d, want 0", step)
+	}
+
+	// Re-enter the gate, then simulate a transient Paseo daemon failure when leaving via back:
+	// leaving a gate skips recording gate-step agents instead of refusing with 409.
+	if code, msg := g.sockMove(run, orch, `{"move":"next","summary":"rebased again"}`); code != http.StatusOK {
+		t.Fatalf("next back into gate 2: %d %s", code, msg)
 	}
 	g.deliver()
 	g.daemon.FailRequest("fetch_agents_request", "transient daemon error")
