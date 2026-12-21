@@ -304,14 +304,14 @@ func TestBotCLIInsideABotContainerUsesTheAgentSocket(t *testing.T) {
 		var out, errBuf bytes.Buffer
 		return BotCLI(context.Background(), args, getenv, strings.NewReader(""), &out, &errBuf, nil)
 	}
-	for _, args := range [][]string{{"reply", "--text", "hi"}, {"quiet"}, {"file", "read", "--path", "MEMORY.md"},
+	for _, args := range [][]string{{"reply", "--text", "hi"}, {"delegate", "--to", "ops", "--text", "check disk"}, {"quiet"}, {"file", "read", "--path", "MEMORY.md"},
 		{"routine", "ls"}, {"routine", "pause", testTurn}, {"session", "status"},
 		{"runs", "approve", "--run", "0123abcd"}, {"done"}} {
 		if code := run(args...); code != 0 {
 			t.Fatalf("%v: exit %d", args, code)
 		}
 	}
-	want := []string{"POST /v2/bot-turns/" + testTurn + "/reply", "POST /v2/bot-turns/" + testTurn + "/quiet",
+	want := []string{"POST /v2/bot-turns/" + testTurn + "/reply", "POST /v2/bot-turns/" + testTurn + "/delegate", "POST /v2/bot-turns/" + testTurn + "/quiet",
 		"POST /v2/bot-turns/" + testTurn + "/files", "POST /v2/bot-turns/" + testTurn + "/routines",
 		"POST /v2/bot-turns/" + testTurn + "/routines", "POST /v2/bot-turns/" + testTurn + "/agent-session",
 		"POST /v2/bot-turns/" + testTurn + "/runs/0123abcd/approve", "POST /v2/bot-turns/" + testTurn + "/done"}

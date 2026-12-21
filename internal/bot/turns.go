@@ -31,9 +31,10 @@ const (
 )
 
 const (
-	maxSummaryBytes   = 8 << 10
-	maxNoticeTitle    = 200
-	maxNoticeBodyRune = 2000
+	maxSummaryBytes     = 8 << 10
+	maxNoticeTitle      = 200
+	maxNoticeBodyRune   = 2000
+	delegateLimitPerRun = 5
 )
 
 // Turn's Host is the only host whose key acts for it once it starts.
@@ -500,4 +501,78 @@ func (s *Store) HostDeleteFile(ctx context.Context, account int64, host, turnID,
 		return deleteFile(ctx, tx, account, t.BotID, turnActor(*t), path, now)
 	})
 	return err
+}
+
+// Delegate posts text from an active turn of the account's primary bot to another live bot's
+// default thread (origin_class = 'bot'), queuing or steering a turn on the target bot.
+// Refused (403) unless the calling turn belongs to the primary bot and was not itself triggered
+// by a bot-origin message (max delegation depth 1), refused (400) when targeting itself, and
+// rate-limited to delegateLimitPerRun delegations per turn (429).
+func (s *Store) Delegate(ctx context.Context, account int64, host, turnID, targetRef, text string) (Message, error) {
+	text, err := checkBody(text)
+	if err != nil {
+		return Message{}, err
+	}
+	var out Message
+	_, err = s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
+		src, err := loadBot(ctx, tx, account, t.BotID, false)
+		if err != nil {
+			return err
+		}
+		if !src.Primary {
+			return forbidden("only the account's primary bot can delegate to another bot")
+		}
+		var fromBot bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_messages WHERE turn_id = $1 AND role = 'user' AND origin_class = 'bot')`,
+			t.ID).Scan(&fromBot); err != nil {
+			return err
+		}
+		if fromBot {
+			return forbidden("delegation depth limit reached: a delegated turn cannot delegate again")
+		}
+		author := "bot:" + src.Slug + ":turn:" + t.ID
+		var used int
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM bot_messages WHERE account_id = $1 AND role = 'user' AND origin_class = 'bot' AND author = $2`,
+			account, author).Scan(&used); err != nil {
+			return err
+		}
+		if used >= delegateLimitPerRun {
+			return &Error{Status: 429, Msg: "a turn delegates at most 5 times"}
+		}
+		dst, err := loadBot(ctx, tx, account, targetRef, true)
+		if err != nil {
+			return err
+		}
+		if dst.ID == src.ID {
+			return bad("a bot cannot delegate to itself")
+		}
+		out = Message{BotID: dst.ID, ThreadID: dst.DefaultThreadID, Role: "user", Origin: OriginBot, Author: author, Body: text, CreatedAt: now}
+		if err := tx.QueryRow(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
+			VALUES ($1, $2, $3, 'user', 'bot', $4, $5, $6) RETURNING id`,
+			account, dst.ID, dst.DefaultThreadID, author, text, now).Scan(&out.ID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE bot_threads SET last_message_at = $2 WHERE id = $1`, dst.DefaultThreadID, now); err != nil {
+			return err
+		}
+		var steer string
+		if out.TurnID, steer, err = steerTx(ctx, tx, account, dst, dst.DefaultThreadID, out, nil, now); err != nil {
+			return err
+		}
+		if out.TurnID == "" {
+			if out.TurnID, err = queueMessageTurn(ctx, tx, account, dst.ID, dst.DefaultThreadID, out.ID, author, nil, now); err != nil {
+				return err
+			}
+		}
+		if steer != "" {
+			if _, err := tx.Exec(ctx, `UPDATE bot_messages SET steer_command_id = $2 WHERE id = $1`, out.ID, steer); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.Exec(ctx, `UPDATE bot_messages SET turn_id = $2 WHERE id = $1`, out.ID, out.TurnID); err != nil {
+			return err
+		}
+		return publish(ctx, tx, account, dst.ID)
+	})
+	return out, err
 }

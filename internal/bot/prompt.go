@@ -30,6 +30,18 @@ const (
 	NoReply     = "NO_REPLY"
 )
 
+// RosterEntry is one live bot in the account, injected into the primary bot's prompt so it
+// always routes from Postgres rather than stale prose memory.
+type RosterEntry struct {
+	Slug             string
+	Name             string
+	Role             string
+	Status           string
+	Primary          bool
+	ActiveTurnStatus string
+	ActiveRoutines   int64
+}
+
 // PromptInput is what a turn's prompt is made of.
 type PromptInput struct {
 	Bot      Bot
@@ -37,6 +49,7 @@ type PromptInput struct {
 	Files    map[string]string // the bot's files by path
 	Messages []Message         // a chat turn's new messages, oldest first
 	History  []Message         // the thread's messages before them, oldest first (threadHistory)
+	Roster   []RosterEntry     // live account bots, populated when Bot.Primary is true
 	Routine  *Routine          // a routine turn's routine
 	GateSum  string            // what its gate said, when it woke the agent
 	GateData json.RawMessage
@@ -104,6 +117,38 @@ func BuildPrompt(in PromptInput) (system, turn string) {
 		list("Recent memory", memory, recentMemoryFiles)
 	}
 
+	if bt.Primary {
+		b.WriteString("\n## Chief of Staff\n\n" +
+			"You are the owner's primary front door. Handle general requests directly, OR delegate to a specialist bot " +
+			"(`intelligence bot delegate --to <slug> --text <text>` or `intelligence bot message <slug> --text ...`), OR " +
+			"create a new specialist bot (`intelligence bot create`) when asked — never scold the owner for messaging the \"wrong\" bot.\n")
+		b.WriteString("\n## Your Bot Roster (live)\n\n")
+		if len(in.Roster) == 0 {
+			b.WriteString("No other live bots yet.\n")
+		} else {
+			for _, r := range in.Roster {
+				var tags []string
+				if r.Primary {
+					tags = append(tags, "primary")
+				}
+				tags = append(tags, r.Status)
+				if r.ActiveTurnStatus != "" {
+					tags = append(tags, "turn: "+r.ActiveTurnStatus)
+				}
+				rWord := "routines"
+				if r.ActiveRoutines == 1 {
+					rWord = "routine"
+				}
+				tags = append(tags, fmt.Sprintf("%d %s", r.ActiveRoutines, rWord))
+				line := fmt.Sprintf("- **%s** (`%s`) [%s]", r.Name, r.Slug, strings.Join(tags, ", "))
+				if role := oneLineText(r.Role); role != "" {
+					line += ": " + role
+				}
+				b.WriteString(line + "\n")
+			}
+		}
+	}
+
 	b.WriteString(`
 ## Rules
 
@@ -131,7 +176,11 @@ func BuildPrompt(in PromptInput) (system, turn string) {
 - ` + "`intelligence bot routine ls|create|update|pause|resume|rm`" + `: manage your own routines (active at once, no approval
   needed; ` + "`create --name <n> --instructions <text>|@<file>|- (--cron '<expr>' [--tz <zone>] | --every <dur> | --at <RFC3339>)`" + `,
   ` + "`update <id> ...`" + `, ` + "`pause|resume|rm <id>`" + `)
-- ` + "`intelligence bot done [--summary <text>]`" + `: end the turn early (it ends by itself when you stop)
+- ` + "`intelligence bot done [--summary <text>]`" + `: end the turn early (it ends by itself when you stop)`)
+	if bt.Primary {
+		b.WriteString("\n- `intelligence bot delegate --to <slug> --text <text>|@<file>|-`: hand off a task to a specialist bot in your roster (primary bot only; depth 1)")
+	}
+	b.WriteString(`
 
 ## Workflow runs: your agent session
 

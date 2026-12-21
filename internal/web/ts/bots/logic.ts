@@ -75,8 +75,8 @@ export function botSpec(v: BotFormValues, browserTz = "UTC"): BotSpec {
     bgThinking: v.bgThinking.trim(),
     runtime: v.runtime || "paseo",
     host: v.host,
-    repo: "",
-    repoUrl: "",
+    repo: (v.repo ?? "").trim(),
+    repoUrl: (v.repoUrl ?? "").trim(),
     pdwCapabilities: v.pdwCapabilities,
     notifyPolicy: v.notifyPolicy || "important",
     quietHours: quietHours(v, browserTz),
@@ -88,7 +88,7 @@ export function botSpec(v: BotFormValues, browserTz = "UTC"): BotSpec {
 export function botPatch(v: BotFormValues, browserTz = "UTC"): BotPatch {
   const fg = splitModel(v.model);
   const bg = splitModel(v.bgModel);
-  return {
+  const patch: BotPatch = {
     name: v.name.trim(),
     emoji: v.emoji.trim(),
     role: v.role.trim(),
@@ -108,6 +108,16 @@ export function botPatch(v: BotFormValues, browserTz = "UTC"): BotPatch {
     notifyPolicy: v.notifyPolicy,
     quietHours: quietHours(v, browserTz),
   };
+  if (v.primary !== undefined) patch.primary = !!v.primary;
+  return patch;
+}
+
+/** matchesRosterFilter reports whether a bot's searchable text matches all whitespace-separated query terms. */
+export function matchesRosterFilter(haystack: string, query: string): boolean {
+  const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (!terms.length) return true;
+  const hay = haystack.toLowerCase();
+  return terms.every((t) => hay.includes(t));
 }
 
 /** RoutineFormValues are the routine form's fields. at is a datetime-local value (the browser's zone). */

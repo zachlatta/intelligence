@@ -701,6 +701,21 @@ func (s *Store) Update(ctx context.Context, account int64, actor Actor, ref stri
 		if err := normalize(&b, quiet); err != nil {
 			return err
 		}
+		if b.Primary {
+			// Promoting this bot to primary cleanly demotes any previous primary bot in one transaction.
+			var prevID string
+			derr := tx.QueryRow(ctx, `UPDATE bots SET is_primary = false, updated_at = $2
+				WHERE account_id = $1 AND is_primary AND id <> $3 AND deleted_at IS NULL RETURNING id::text`,
+				account, s.now(), b.ID).Scan(&prevID)
+			if derr != nil && !errors.Is(derr, pgx.ErrNoRows) {
+				return derr
+			}
+			if prevID != "" {
+				if err := publish(ctx, tx, account, prevID); err != nil {
+					return err
+				}
+			}
+		}
 		caps, _ := json.Marshal(b.PDWCapabilities)
 		_, err = tx.Exec(ctx, `UPDATE bots SET name = $2, role = $3, is_primary = $4, status = $5, provider = $6, model = $7,
 				thinking = $8, bg_provider = $9, bg_model = $10, bg_thinking = $11, runtime = $12, host = $13, repo = $14,

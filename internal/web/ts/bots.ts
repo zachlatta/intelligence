@@ -4,7 +4,7 @@
 
 import { mountBotChat } from "./bots/chat";
 import { mountInspector } from "./bots/inspector";
-import { mountRoster } from "./bots/roster";
+import { mountRoster, mountRosterSearch } from "./bots/roster";
 
 function say(text: string, warn?: boolean): void {
   const progress = document.getElementById("progress");
@@ -24,6 +24,7 @@ function start(): void {
     return;
   }
   if (main.dataset.page !== "bot") return;
+  mountRosterSearch(main);
   const botId = main.dataset.botId ?? "";
   mountInspector(main, botId, say);
   if (main.hasAttribute("data-archived")) return;
@@ -35,16 +36,18 @@ function start(): void {
     say,
   });
   const composer = document.getElementById("bot-composer");
+  const actionsRow = document.getElementById("bot-composer-actions") ?? composer;
   const text = document.getElementById("bot-text");
   const mic = document.getElementById("dictate");
   const tokenPath = composer?.dataset.dictation;
   const dictation = (window as unknown as { dictation?: (o: Record<string, unknown>) => void }).dictation;
-  if (tokenPath && text && mic && composer instanceof HTMLFormElement && dictation) {
+  if (tokenPath && text && mic && actionsRow && composer instanceof HTMLFormElement && dictation) {
     dictation({
       text,
       tokenPath,
       mic,
-      row: composer,
+      row: actionsRow,
+      large: true,
       label: () => "Send",
       send: () => composer.requestSubmit(),
       warn: (m: string) => say(m, true),

@@ -468,6 +468,20 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 			return nil, err
 		}
 		in := PromptInput{Bot: b, Turn: t, Files: map[string]string{}, GateSum: gateSum, GateData: gateData}
+		if b.Primary {
+			rrows, err := tx.Query(ctx, `SELECT slug, name, role, status, is_primary, coalesce(active_turn_status, ''), active_routines
+				FROM bot_status WHERE account_id = $1 AND deleted_at IS NULL ORDER BY is_primary DESC, lower(name), slug`, account)
+			if err != nil {
+				return nil, err
+			}
+			in.Roster, err = pgx.CollectRows(rrows, func(r pgx.CollectableRow) (RosterEntry, error) {
+				var e RosterEntry
+				return e, r.Scan(&e.Slug, &e.Name, &e.Role, &e.Status, &e.Primary, &e.ActiveTurnStatus, &e.ActiveRoutines)
+			})
+			if err != nil {
+				return nil, err
+			}
+		}
 		args := hostclient.BotTurnStartArgs{BotID: b.ID, TurnID: t.ID, Title: "Bot " + b.Name,
 			Labels: map[string]string{"intelligence.bot-slug": b.Slug}}
 		rows, err := tx.Query(ctx, `SELECT path, content, sha256 FROM bot_files WHERE bot_id = $1 ORDER BY path`, b.ID)

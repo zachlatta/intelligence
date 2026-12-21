@@ -98,3 +98,50 @@ func TestClipHistoryKeepsTheNewestWithinBudget(t *testing.T) {
 		t.Fatalf("history is %d bytes", total)
 	}
 }
+
+// A primary bot gets the account's live bot roster and Chief-of-Staff delegation instructions;
+// a non-primary bot gets neither.
+func TestPromptPrimaryBotInjectsLiveRosterAndChiefOfStaffGuidance(t *testing.T) {
+	t.Parallel()
+	roster := []RosterEntry{
+		{Slug: "chief", Name: "Chief", Role: "Primary front door", Status: StatusActive, Primary: true, ActiveTurnStatus: TurnRunning, ActiveRoutines: 2},
+		{Slug: "ops", Name: "Ops Watch", Role: "Watches hosts and disk", Status: StatusActive, ActiveTurnStatus: "", ActiveRoutines: 3},
+		{Slug: "travel", Name: "Travel", Role: "Plans trips", Status: StatusPaused, ActiveRoutines: 0},
+	}
+	primarySys, _ := BuildPrompt(PromptInput{
+		Bot:    Bot{ID: "11111111-2222-4333-8444-555555555555", Slug: "chief", Name: "Chief", Primary: true},
+		Turn:   Turn{ID: "66666666-7777-4888-9999-000000000000", Kind: "message"},
+		Roster: roster,
+	})
+	for _, want := range []string{
+		"## Your Bot Roster (live)",
+		"ops",
+		"Ops Watch",
+		"Watches hosts and disk",
+		"3 routines",
+		"travel",
+		"paused",
+		"primary front door",
+		"never scold",
+		"intelligence bot delegate --to <slug> --text",
+		"intelligence bot create",
+	} {
+		if !strings.Contains(primarySys, want) {
+			t.Errorf("primary bot prompt lacks %q", want)
+		}
+	}
+
+	nonPrimarySys, _ := BuildPrompt(PromptInput{
+		Bot:    Bot{ID: "22222222-2222-4333-8444-555555555555", Slug: "ops", Name: "Ops Watch", Primary: false},
+		Turn:   Turn{ID: "66666666-7777-4888-9999-000000000001", Kind: "message"},
+		Roster: roster,
+	})
+	for _, forbidden := range []string{
+		"## Your Bot Roster (live)",
+		"intelligence bot delegate",
+	} {
+		if strings.Contains(nonPrimarySys, forbidden) {
+			t.Errorf("non-primary bot prompt should not contain %q", forbidden)
+		}
+	}
+}

@@ -334,3 +334,46 @@ func TestBotTokensCannotChangeProtectedBots(t *testing.T) {
 		t.Fatalf("token routine on an ordinary bot = %d %s", rec.Code, rec.Body)
 	}
 }
+
+// TestBotTurnDelegateRoute: POST /api/bot-turns/{id}/delegate lets only the primary bot's active
+// turn delegate to another bot (201, origin_class = 'bot'), and refuses non-primary bots (403).
+func TestBotTurnDelegateRoute(t *testing.T) {
+	t.Parallel()
+	h, _ := dbServer(t)
+	ts := h.(*testServer)
+	key := keyOf(t, h, "host-1")
+	hostJSON := map[string]string{"Authorization": "Bearer " + key, "Content-Type": "application/json"}
+	for _, body := range []string{
+		`{"slug":"chief","name":"Chief","primary":true,"provider":"claude","model":"m","bgProvider":"claude","bgModel":"m"}`,
+		`{"slug":"ops","name":"Ops","provider":"claude","model":"m","bgProvider":"claude","bgModel":"m"}`,
+	} {
+		if rec := call(t, h, http.MethodPost, "/api/bots", body, sameOriginFetch); rec.Code != http.StatusCreated {
+			t.Fatalf("create = %d %s", rec.Code, rec.Body)
+		}
+	}
+	rec := call(t, h, http.MethodPost, "/api/bots/chief/messages", `{"text":"Have ops check disk."}`, sameOriginFetch)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("msg = %d %s", rec.Code, rec.Body)
+	}
+	var m bot.Message
+	decodeBotBody(t, rec.Body.Bytes(), &m)
+	if _, err := ts.srv.bots.StartTurn(t.Context(), ts.acct.ID, m.TurnID, "host-1", "a-1"); err != nil {
+		t.Fatal(err)
+	}
+	delRec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+m.TurnID+"/delegate", `{"to":"ops","text":"Check disk on host-1."}`, hostJSON)
+	if delRec.Code != http.StatusCreated {
+		t.Fatalf("delegate = %d %s", delRec.Code, delRec.Body)
+	}
+	var delMsg bot.Message
+	decodeBotBody(t, delRec.Body.Bytes(), &delMsg)
+	if delMsg.Origin != bot.OriginBot || delMsg.TurnID == "" {
+		t.Fatalf("delegated msg = %+v", delMsg)
+	}
+	if _, err := ts.srv.bots.StartTurn(t.Context(), ts.acct.ID, delMsg.TurnID, "host-1", "a-2"); err != nil {
+		t.Fatal(err)
+	}
+	// Non-primary bot (and delegated turn) is refused 403.
+	if rec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+delMsg.TurnID+"/delegate", `{"to":"chief","text":"Bounce"}`, hostJSON); rec.Code != http.StatusForbidden {
+		t.Fatalf("non-primary delegate = %d %s, want 403", rec.Code, rec.Body)
+	}
+}

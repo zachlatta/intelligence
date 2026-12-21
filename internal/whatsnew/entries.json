@@ -1,5 +1,13 @@
 [
   {
+    "id": "bots-chat-first-redesign",
+    "released": "2026-12-21",
+    "title": "Bots: chat-first messaging layout, Chief of Staff delegation and quick creation",
+    "summary": "Bots now opens as a chat-first messaging app: a searchable 2-column roster beside full-height chat on desktop, and a full-screen inbox and chat on mobile with a sticky safe-area composer and touch-friendly voice bar. Pages, Memory, Skills, Routines (with Test gate) and Settings sit in a slide-over Workspace drawer, with Living Page pills above the chat. The Primary bot gets your live roster on every turn and can delegate to specialists (intelligence bot delegate, depth-1 guarded). New bot creation asks only for a name, role and starter pills, with Advanced settings collapsed.",
+    "media": "bots-chat-first.png",
+    "mediaAlt": "The redesigned chat-first Bots page on a local instance with throwaway data: on the left, a searchable bot roster with + New bot, Chief pinned first as Primary, Ops Watch with 1 unread, Travel, and a collapsed Paused group; on the right, Chief's full-height chat with Living Page pills (open-loops, weekly-plan), New chat and Workspace drawer buttons, an owner message aligned right and Chief's reply confirming delegation to Ops Watch aligned left, and the sticky bottom composer with + Attach, message box and Send button."
+  },
+  {
     "id": "bot-chat-mcp-apps",
     "released": "2026-12-21",
     "title": "Bots: inline MCP App review cards and Living Page previews in chat",

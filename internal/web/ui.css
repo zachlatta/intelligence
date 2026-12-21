@@ -314,6 +314,16 @@ legend { font-size: 12.5px; font-weight: 600; color: var(--fg-2); padding: 0 .4r
 .dictation kbd { font: inherit; font-size: .7rem; opacity: .75; margin-left: .3rem; }
 @media (max-width: 780px), (pointer: coarse) { .dictation kbd { display: none; } }
 textarea.listening, textarea.listening:focus { border-color: var(--red); box-shadow: 0 0 0 3px color-mix(in srgb, var(--red) 25%, transparent); }
+.dictation.large { display: flex; align-items: center; gap: .5rem; padding: .45rem .65rem; border: 1px solid color-mix(in srgb, var(--red) 45%, var(--line)); border-radius: var(--radius-lg); background: color-mix(in srgb, var(--red) 6%, var(--panel)); }
+.dictation.large .dstatus { display: flex; align-items: center; gap: .5rem; flex: 1; min-width: 0; font-size: 12.5px; color: var(--fg-2); }
+.dictation.large .dtime { font-family: var(--mono); font-variant-numeric: tabular-nums; font-weight: 600; color: var(--red); flex: none; }
+.dictation.large .dmeter { display: inline-flex; align-items: center; gap: 2px; height: 1.25rem; flex: 1; max-width: 10rem; }
+.dictation.large .dmeter i { display: block; flex: 1; height: 100%; border-radius: 2px; background: var(--red); transform: scaleY(.15); transform-origin: center; transition: transform .06s linear; }
+.dictation.large .dbtn { display: inline-flex; align-items: center; justify-content: center; min-width: 44px; min-height: 44px; padding: 0 .65rem; border-radius: 999px; border: 1px solid var(--line); background: var(--panel); color: var(--fg); cursor: pointer; }
+.dictation.large .dbtn:hover { background: var(--bg-muted); }
+.dictation.large .dbtn.dsend { background: var(--accent); border-color: var(--accent); color: #fff; }
+.dictation.large .dbtn.dcancel { color: var(--muted); }
+.dictation.large .dactions { display: inline-flex; align-items: center; gap: .35rem; margin-left: auto; }
 
 .attachments { margin: .6rem 0; min-width: 0; }
 .attachment-actions { display: inline-flex; align-items: center; flex-wrap: wrap; gap: .5rem; }

@@ -47,6 +47,7 @@ func (a *app) botRoutes(mux *http.ServeMux) {
 	// a turn's host, with its key: only for the turn it runs, only its own bot; a container
 	// turn's also with its container's run token (botTurnBound)
 	mux.HandleFunc("POST /api/bot-turns/{id}/reply", a.hostWrite(a.botTurnBound(a.botTurnReply)))
+	mux.HandleFunc("POST /api/bot-turns/{id}/delegate", a.hostWrite(a.botTurnBound(a.botTurnDelegate)))
 	mux.HandleFunc("POST /api/bot-turns/{id}/cards", a.hostWrite(a.botTurnBound(a.botTurnCard)))
 	mux.HandleFunc("POST /api/bot-turns/{id}/quiet", a.hostWrite(a.botTurnBound(a.botTurnQuiet)))
 	mux.HandleFunc("POST /api/bot-turns/{id}/notify", a.hostWrite(a.botTurnBound(a.botTurnNotify)))
@@ -451,6 +452,27 @@ func (a *app) botTurnReply(acct accounts.Account, host string) http.HandlerFunc 
 			return
 		}
 		a.botEngine.Kick() // its turn settles once its agent idles, not at the next tick
+		botJSON(w, http.StatusCreated, m)
+	}
+}
+
+// botTurnDelegate: POST /api/bot-turns/{id}/delegate {"to", "text"}: 201 the delegated message.
+// Primary bot only, depth-1 guarded and rate-limited.
+func (a *app) botTurnDelegate(acct accounts.Account, host string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			To   string `json:"to"`
+			Text string `json:"text"`
+		}
+		if !decodeBot(w, r, &req) {
+			return
+		}
+		m, err := a.bots.Delegate(r.Context(), acct.ID, host, r.PathValue("id"), req.To, req.Text)
+		if err != nil {
+			botAnswer(w, err)
+			return
+		}
+		a.botEngine.Kick() // start the target bot's turn now, not at the next tick
 		botJSON(w, http.StatusCreated, m)
 	}
 }

@@ -95,9 +95,26 @@ interface OpenFile {
   sha256: string; // "new" for a file not written yet
 }
 
-/** mountInspector wires the inspector of the bot page root. */
+/** mountInspector wires the slide-over workspace drawer and its tabs on the bot page root. */
 export function mountInspector(root: HTMLElement, botId: string, say: Say, reload: () => void = () => location.reload()): void {
   const base = `/api/bots/${encodeURIComponent(botId)}`;
+
+  // Slide-over Workspace / Info drawer.
+  const drawer = root.querySelector<HTMLElement>("#bot-workspace-drawer");
+  const toggles = root.querySelectorAll<HTMLButtonElement>("[data-workspace-toggle]");
+  const setDrawerOpen = (open: boolean): void => {
+    if (!drawer) return;
+    drawer.hidden = !open;
+    toggles.forEach((b) => b.setAttribute("aria-expanded", String(open)));
+  };
+  toggles.forEach((b) => b.addEventListener("click", () => setDrawerOpen(drawer?.hidden === true)));
+  drawer?.querySelector("[data-workspace-close]")?.addEventListener("click", () => setDrawerOpen(false));
+  drawer?.addEventListener("click", (e) => {
+    if (e.target === drawer) setDrawerOpen(false);
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && drawer && !drawer.hidden) setDrawerOpen(false);
+  });
 
   root.querySelectorAll<HTMLButtonElement>("[data-tab]").forEach((t) =>
     t.addEventListener("click", () => {
@@ -106,7 +123,10 @@ export function mountInspector(root: HTMLElement, botId: string, say: Say, reloa
     }),
   );
   const hash = location.hash.replace(/^#/, "");
-  if (hash) selectTab(root, hash);
+  if (hash && root.querySelector(`[data-tab="${CSS.escape(hash)}"]`)) {
+    selectTab(root, hash);
+    setDrawerOpen(true);
+  }
 
   // Pages: show one rendered page at a time.
   root.querySelectorAll<HTMLButtonElement>("[data-show-page]").forEach((b) =>

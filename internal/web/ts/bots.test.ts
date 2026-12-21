@@ -2,8 +2,9 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { installDom, type DomEnv } from "./testutil/dom.ts";
 import { FakeEventSource } from "./testutil/eventsource.ts";
 import { mountBotChat, type BotChat } from "./bots/chat.ts";
-import { fillRoutineForm, newRoutineForm, selectTab } from "./bots/inspector.ts";
+import { fillRoutineForm, mountInspector, newRoutineForm, selectTab } from "./bots/inspector.ts";
 import { gateTestView, mountGateTests } from "./bots/gatetest.ts";
+import { mountRoster } from "./bots/roster.ts";
 import {
   attachmentDataQuery,
   botPatch,
@@ -12,6 +13,7 @@ import {
   HIT_START,
   HIT_STOP,
   highlightSegments,
+  matchesRosterFilter,
   MessageLog,
   newFilePath,
   routineSpec,
@@ -525,5 +527,100 @@ describe("reading", () => {
     window.dispatchEvent(new Event("focus"));
     await new Promise((r) => setTimeout(r, 0));
     expect(reads).toEqual(["/api/bots/b-1/read"]);
+  });
+});
+
+describe("chat-first layout, roster search, starter pills and workspace drawer", () => {
+  let dom: DomEnv | undefined;
+
+  afterEach(async () => {
+    await dom?.cleanup();
+    dom = undefined;
+  });
+
+  test("matchesRosterFilter matches case-insensitively across words", () => {
+    expect(matchesRosterFilter("Chief chief Primary front door", "")).toBe(true);
+    expect(matchesRosterFilter("Chief chief Primary front door", "chief door")).toBe(true);
+    expect(matchesRosterFilter("Ops Monitor ops Watches hosts", "hosts ops")).toBe(true);
+    expect(matchesRosterFilter("Ops Monitor ops Watches hosts", "travel")).toBe(false);
+  });
+
+  test("botPatch includes primary when toggled in Settings", () => {
+    has(botPatch(form({ primary: true })), { primary: true });
+    has(botPatch(form({ primary: false })), { primary: false });
+  });
+
+  test("mountRoster filters bots, toggles the modal, and applies starter pills", () => {
+    dom = installDom({
+      html: `<main data-page="bots">
+        <button type="button" data-bots-new aria-expanded="false">+ New bot</button>
+        <input type="search" data-roster-search>
+        <ul>
+          <li class="bot-row" data-bot="chief" data-bot-search="Chief chief Primary front door"></li>
+          <li class="bot-row" data-bot="ops" data-bot-search="Ops ops Watches hosts"></li>
+        </ul>
+        <div id="bot-new-modal" hidden>
+          <form data-bot-form="create">
+            <input name="name">
+            <button type="button" data-starter="chief-of-staff" aria-pressed="false">Chief of Staff</button>
+            <button type="button" data-starter="blank" aria-pressed="true">Blank</button>
+            <textarea name="role"></textarea>
+            <select name="preset">
+              <option value="blank" data-template="blank" data-emoji="🤖" data-role="">Blank</option>
+              <option value="chief-of-staff" data-template="chief-of-staff" data-emoji="🧭" data-role="Runs the week.">Chief of staff</option>
+            </select>
+            <input name="slug"><input name="emoji">
+          </form>
+        </div>
+      </main>`,
+      url: "https://intelligence.test/bots",
+    });
+    const main = document.querySelector("main") as HTMLElement;
+    mountRoster(main, () => {});
+
+    // Search filters rows live.
+    const search = main.querySelector("[data-roster-search]") as HTMLInputElement;
+    search.value = "hosts";
+    search.dispatchEvent(new Event("input"));
+    expect((main.querySelector('[data-bot="chief"]') as HTMLElement).hidden).toBe(true);
+    expect((main.querySelector('[data-bot="ops"]') as HTMLElement).hidden).toBe(false);
+
+    // Clicking + New bot opens the modal; clicking a starter pill fills preset, emoji and role.
+    const modal = main.querySelector("#bot-new-modal") as HTMLElement;
+    expect(modal.hidden).toBe(true);
+    (main.querySelector("[data-bots-new]") as HTMLButtonElement).click();
+    expect(modal.hidden).toBe(false);
+    (main.querySelector('[data-starter="chief-of-staff"]') as HTMLButtonElement).click();
+    expect((main.querySelector('select[name="preset"]') as HTMLSelectElement).value).toBe("chief-of-staff");
+    expect((main.querySelector('input[name="emoji"]') as HTMLInputElement).value).toBe("🧭");
+    expect((main.querySelector('textarea[name="role"]') as HTMLTextAreaElement).value).toBe("Runs the week.");
+    expect(main.querySelector('[data-starter="chief-of-staff"]')?.getAttribute("aria-pressed")).toBe("true");
+  });
+
+  test("mountInspector toggles the slide-over workspace drawer", () => {
+    dom = installDom({
+      html: `<main data-page="bot" data-bot-id="b-1">
+        <button type="button" data-workspace-toggle aria-expanded="false">Workspace</button>
+        <div id="bot-workspace-drawer" hidden>
+          <button type="button" data-workspace-close>Close</button>
+          <button type="button" data-tab="pages" aria-selected="true">Pages</button>
+          <button type="button" data-tab="routines" aria-selected="false">Routines</button>
+          <div data-panel="pages"></div>
+          <div data-panel="routines" hidden></div>
+        </div>
+      </main>`,
+      url: "https://intelligence.test/bots/chief",
+    });
+    const main = document.querySelector("main") as HTMLElement;
+    mountInspector(main, "b-1", () => {});
+    const drawer = main.querySelector("#bot-workspace-drawer") as HTMLElement;
+    const toggle = main.querySelector("[data-workspace-toggle]") as HTMLButtonElement;
+    expect(drawer.hidden).toBe(true);
+    toggle.click();
+    expect(drawer.hidden).toBe(false);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    (main.querySelector("[data-workspace-close]") as HTMLButtonElement).click();
+    expect(drawer.hidden).toBe(true);
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
   });
 });

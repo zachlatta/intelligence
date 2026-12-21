@@ -54,6 +54,7 @@ Change, as an agent with an agent approval token (INTELLIGENCE_AGENT_TOKEN, --to
 Inside a turn, with this host's key, for the turn this host runs and its own bot only (--turn defaults to
 the turn the bot's agent runs now: $INTELLIGENCE_BOT_DIR/.turn, else $INTELLIGENCE_BOT_TURN_ID):
   intelligence bot reply --turn <id> --text <text>|@<file>|-
+  intelligence bot delegate --turn <id> --to <slug|id> --text <text>|@<file>|-         (primary bot only; depth 1)
   intelligence bot card --turn <id> (--proposal <id> | --signoff <run-id> | --schedule <id> | --agent-token <id> | --mcp-app @<file>|<json>|- | --page <path>) [--title <text>]
   intelligence bot quiet --turn <id> [--summary <text>]
   intelligence bot notify --turn <id> --title <title> [--body <text>] [--urgency low|normal|urgent]
@@ -134,8 +135,8 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	// Inside a container bot's turn (README, Bots: V2 container turns) the agent socket carries its
 	// turn's commands, and nothing else: the host adds its key and the turn's run credential.
 	inContainer := agentSock(getenv) != ""
-	if inContainer && !slices.Contains([]string{"reply", "card", "quiet", "notify", "file", "routine", "done", "fail", "session", "runs"}, cmd) {
-		fmt.Fprintln(stderr, "inside a container, intelligence bot serves only its turn: reply, card, quiet, notify, file, routine, done, fail, session and runs")
+	if inContainer && !slices.Contains([]string{"reply", "delegate", "card", "quiet", "notify", "file", "routine", "done", "fail", "session", "runs"}, cmd) {
+		fmt.Fprintln(stderr, "inside a container, intelligence bot serves only its turn: reply, delegate, card, quiet, notify, file, routine, done, fail, session and runs")
 		return 1
 	}
 	c := agentTokenClient{ctx: ctx, getenv: getenv, stdout: stdout, stderr: stderr, client: client, sleep: time.Sleep}
@@ -148,7 +149,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	str := func(name string) *string { return fs.String(name, "", "") }
 	tokenFile, tokenID := str("token-file"), str("token")
 	turn := str("turn")
-	text, thread, summary, errText := str("text"), str("thread"), str("summary"), str("error")
+	text, thread, summary, errText, to := str("text"), str("thread"), str("summary"), str("error"), str("to")
 	title, body, urgency := str("title"), str("body"), str("urgency")
 	path, content, expect, query, prefix := str("path"), str("content"), str("expect"), str("query"), str("prefix")
 	slug, name, role, tmpl := str("slug"), str("name"), str("role"), str("template")
@@ -444,6 +445,19 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 			return usage(errors.Join(errors.New("reply needs --text <text>|@<file>|-"), err))
 		}
 		return withKey("/reply", map[string]string{"text": msg})
+	case "delegate":
+		target := strings.TrimSpace(*to)
+		if target == "" && len(pos) > 0 {
+			target = strings.TrimSpace(pos[0])
+		}
+		if !botRefRe.MatchString(target) {
+			return usage(errors.New("delegate needs --to <slug|id>"))
+		}
+		msg, err := readText("--text", *text)
+		if err != nil || strings.TrimSpace(msg) == "" {
+			return usage(errors.Join(errors.New("delegate needs --text <text>|@<file>|-"), err))
+		}
+		return withKey("/delegate", map[string]string{"to": target, "text": msg})
 	case "card":
 		req := map[string]any{}
 		if *title != "" {

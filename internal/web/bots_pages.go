@@ -257,34 +257,54 @@ func newBotFormData(ctx context.Context, p *pgxpool.Pool) (botFormData, error) {
 	return botFormData{Hosts: hosts, Models: models, Groups: groups, Presets: botPresets, Capabilities: pdwCapabilityChoices}, err
 }
 
-// botsPage is GET /bots: the roster, and the New bot form.
+// loadBotRoster splits the account's bots (read through its own role) into active, paused and
+// archived groups, primary first within active.
+func loadBotRoster(ctx context.Context, p *pgxpool.Pool) (active, paused, archived []botRow, hasPrimary bool, err error) {
+	all, err := readBotRows(ctx, p, `ORDER BY deleted_at IS NOT NULL, is_primary DESC, lower(name), slug`)
+	if err != nil {
+		return nil, nil, nil, false, err
+	}
+	for _, b := range all {
+		switch {
+		case b.Archived():
+			archived = append(archived, b)
+		case b.Status == bot.StatusPaused:
+			paused = append(paused, b)
+		default:
+			active = append(active, b)
+		}
+		if b.Primary && !b.Archived() {
+			hasPrimary = true
+		}
+	}
+	return active, paused, archived, hasPrimary, nil
+}
+
+// botsPage is GET /bots: the roster, and the New bot modal.
 func botsPage(cfg Config, v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
-		all, err := readBotRows(ctx, v.pool, `ORDER BY deleted_at IS NOT NULL, is_primary DESC, lower(name), slug`)
+		active, paused, archived, hasPrimary, err := loadBotRoster(ctx, v.pool)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
-		}
-		var active, paused, archived []botRow
-		for _, b := range all {
-			switch {
-			case b.Archived():
-				archived = append(archived, b)
-			case b.Status == bot.StatusPaused:
-				paused = append(paused, b)
-			default:
-				active = append(active, b)
-			}
 		}
 		form, err := newBotFormData(ctx, v.pool)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		renderBots(w, "bots", map[string]any{"Version": cfg.Version, "Now": cfg.Now(), "Active": active, "Paused": paused,
-			"Archived": archived, "HasPrimary": slices.ContainsFunc(all, func(b botRow) bool { return b.Primary && !b.Archived() }),
-			"Form": form, "Dictation": dictationPath(cfg)})
+		renderBots(w, "bots", map[string]any{
+			"Version":    cfg.Version,
+			"Now":        cfg.Now(),
+			"Active":     active,
+			"Paused":     paused,
+			"Archived":   archived,
+			"HasPrimary": hasPrimary,
+			"OpenNew":    r.URL.Query().Get("new") == "1",
+			"Form":       form,
+			"Dictation":  dictationPath(cfg),
+		})
 	}
 }
 
@@ -418,23 +438,28 @@ func (f botFiringRow) Label() (string, string) {
 func (f botFiringRow) LabelText() string  { s, _ := f.Label(); return s }
 func (f botFiringRow) LabelColor() string { _, c := f.Label(); return c }
 
-// botPageData is what /bots/{slug} shows.
+// botPageData is what /bots/{slug} shows: the selected bot's chat, its slide-over workspace
+// drawer, and the account's live roster for the desktop sidebar.
 type botPageData struct {
-	Version   string
-	Now       time.Time
-	Bot       botRow
-	Thread    botThreadRow
-	Threads   []botThreadRow
-	Messages  []botStreamMessage
-	AfterID   int64
-	Pages     []botFileRow
-	Memory    []botFileRow
-	Skills    []botFileRow
-	Soul      []botFileRow
-	Other     []botFileRow
-	Routines  []botRoutineRow
-	Form      botFormData
-	Dictation string
+	Version    string
+	Now        time.Time
+	Bot        botRow
+	Active     []botRow
+	Paused     []botRow
+	Archived   []botRow
+	HasPrimary bool
+	Thread     botThreadRow
+	Threads    []botThreadRow
+	Messages   []botStreamMessage
+	AfterID    int64
+	Pages      []botFileRow
+	Memory     []botFileRow
+	Skills     []botFileRow
+	Soul       []botFileRow
+	Other      []botFileRow
+	Routines   []botRoutineRow
+	Form       botFormData
+	Dictation  string
 }
 
 // loadBotRow is the account's bot ref names: a live bot's slug, or any bot's id.
@@ -558,6 +583,10 @@ func (a *app) botPage(v viewer) http.HandlerFunc {
 			return
 		}
 		data := botPageData{Version: cfg.Version, Now: cfg.Now(), Bot: b, Thread: threads[i], Threads: threads, Dictation: dictationPath(cfg)}
+		if data.Active, data.Paused, data.Archived, data.HasPrimary, err = loadBotRoster(ctx, v.pool); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
 		if data.Messages, err = a.readBotMessages(ctx, r, v, data.Thread.ID, 0, botStreamTail); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return

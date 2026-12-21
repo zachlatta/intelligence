@@ -5070,6 +5070,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `POST /api/bots/{id}/read` `{}` | owner | 200 `{"lastReadMessageId"}`: the bot is read up to its newest message (`bot_reads`, never moving back) |
 | `POST /api/bots/{id}/turns/{tid}/cancel` | owner, token `launch`/`input` | cancel an unfinished turn |
 | `POST /api/bot-turns/{id}/reply` `{"text"}` | the turn's host | post the bot's reply to the turn's thread (`replied`, outcome `replied`) |
+| `POST /api/bot-turns/{id}/delegate` `{"to", "text"}` | the turn's host (primary bot only) | 201 delegate a task from the primary bot's active turn to another live bot (`origin_class = 'bot'`, depth-1 guarded, at most 5 per turn) |
 | `POST /api/bot-turns/{id}/cards` | the turn's host | 201 attach an inline MCP App (`proposalId`, `signoffRunId`, `scheduleId`, `agentTokenId`, or generic `mcpApp`) or Living Page (`pagePath`) card to the turn's reply (`bot_message_cards`, capped at 6 per message) |
 | `GET /api/bots/mcp-app` (`?uri=` or `?card=`) | owner | serve the sandboxed HTML for an inline MCP App card (`ui://intelligence/review` from the built-in bundle, or a generic card's HTML under an opaque-origin CSP `sandbox allow-scripts allow-forms; img-src data:`) |
 | `POST /api/bot-turns/{id}/quiet` `{"summary"?}` | the turn's host | outcome `no_change`, nothing posted |

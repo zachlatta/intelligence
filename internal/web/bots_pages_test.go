@@ -197,6 +197,55 @@ func TestBotPageShowsChatAndInspector(t *testing.T) {
 	}
 }
 
+// TestBotsChatFirstMobileLayoutAndNewBotModal verifies the redesigned 2-column desktop +
+// mobile-first chat layout, slide-over workspace drawer, Living Page pills, zero-friction
+// New bot modal with starter pills and collapsible Advanced settings, and Primary toggle in Settings.
+func TestBotsChatFirstMobileLayoutAndNewBotModal(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.AssemblyAIKey = "throwaway" })
+	seedBotPages(t, h)
+
+	// /bots: sidebar search, starter pills, collapsible Advanced settings.
+	roster := get(t, h, "/bots", nil).Body.String()
+	for _, want := range []string{
+		`class="bots-app"`,
+		`data-roster-search`,
+		`What should this bot do?`,
+		`data-starter="chief-of-staff"`,
+		`data-starter="home-monitor"`,
+		`data-starter="blank"`,
+		`Advanced settings`,
+		`bot-new-modal`,
+	} {
+		if !strings.Contains(roster, want) {
+			t.Errorf("/bots lacks %q", want)
+		}
+	}
+
+	// /bots/chief: 2-column desktop sidebar with roster, mobile back link, Living Page pill,
+	// New chat button, slide-over Workspace drawer, Primary checkbox in Settings, and safe-area composer.
+	chat := get(t, h, "/bots/chief", nil).Body.String()
+	for _, want := range []string{
+		`class="bots-app"`,
+		`class="bots-sidebar"`,
+		`data-roster-search`,
+		`href="/bots"`,
+		`← Bots`,
+		`data-open-page="weekly-plan"`,
+		`New chat`,
+		`data-workspace-toggle`,
+		`id="bot-workspace-drawer"`,
+		`name="primary"`,
+		`id="bot-page-drawer"`,
+		`id="dictate"`,
+	} {
+		if !strings.Contains(chat, want) {
+			t.Errorf("/bots/chief lacks %q", want)
+		}
+	}
+}
+
 func openBotStream(t *testing.T, srv *httptest.Server, cookie *http.Cookie, path, lastID string) (*http.Response, *bufio.Reader) {
 	t.Helper()
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+path, nil)

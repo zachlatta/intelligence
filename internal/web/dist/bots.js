@@ -150,8 +150,8 @@
       bgThinking: v.bgThinking.trim(),
       runtime: v.runtime || "paseo",
       host: v.host,
-      repo: "",
-      repoUrl: "",
+      repo: (v.repo ?? "").trim(),
+      repoUrl: (v.repoUrl ?? "").trim(),
       pdwCapabilities: v.pdwCapabilities,
       notifyPolicy: v.notifyPolicy || "important",
       quietHours: quietHours(v, browserTz),
@@ -161,7 +161,7 @@
   function botPatch(v, browserTz = "UTC") {
     const fg = splitModel(v.model);
     const bg = splitModel(v.bgModel);
-    return {
+    const patch = {
       name: v.name.trim(),
       emoji: v.emoji.trim(),
       role: v.role.trim(),
@@ -181,6 +181,16 @@
       notifyPolicy: v.notifyPolicy,
       quietHours: quietHours(v, browserTz)
     };
+    if (v.primary !== undefined)
+      patch.primary = !!v.primary;
+    return patch;
+  }
+  function matchesRosterFilter(haystack, query) {
+    const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (!terms.length)
+      return true;
+    const hay = haystack.toLowerCase();
+    return terms.every((t) => hay.includes(t));
   }
   function routineSpec(v, browserTz = "UTC") {
     const spec = {
@@ -675,8 +685,13 @@ ${url}`);
 
   // internal/web/ts/bots/chat.ts
   function author(m) {
-    if (m.role === "user")
-      return m.originClass === "external_untrusted" ? "agent" : "You";
+    if (m.role === "user") {
+      if (m.originClass === "external_untrusted")
+        return "agent";
+      if (m.originClass === "bot")
+        return "Chief of Staff";
+      return "You";
+    }
     if (m.role === "bot")
       return m.originClass === "routine" ? "Bot · routine" : "Bot";
     return "System";
@@ -943,6 +958,17 @@ ${url}`);
       if (apps.length)
         mountedApps.set(msgEl, apps);
     };
+    root.querySelectorAll("[data-open-page]").forEach((btn) => btn.addEventListener("click", () => {
+      const pageName = btn.dataset.openPage ?? "";
+      openPageDrawer({
+        id: "",
+        kind: "page",
+        title: pageName,
+        pageName,
+        pagePath: btn.dataset.pagePath ?? `pages/${pageName}.md`,
+        url: btn.dataset.pageUrl ?? ""
+      });
+    }));
     if (log) {
       for (const msgEl of log.querySelectorAll("[data-message-id]")) {
         const slot = msgEl.querySelector(".bot-cards[data-cards]");
@@ -1092,6 +1118,13 @@ ${url}`);
     });
     const composer = root.querySelector("#bot-composer");
     const composerBox = composer?.querySelector("textarea[name=text]") ?? null;
+    const autoGrow = () => {
+      if (!composerBox)
+        return;
+      composerBox.style.height = "auto";
+      composerBox.style.height = Math.min(composerBox.scrollHeight, 176) + "px";
+    };
+    composerBox?.addEventListener("input", autoGrow);
     const panel = composer?.querySelector("#bot-attachments") ?? null;
     const files = composer && composerBox && panel && globalThis.imageAttachments ? globalThis.imageAttachments(composerBox, composer, { panel }) : null;
     composer?.addEventListener("submit", async (e) => {
@@ -1108,6 +1141,7 @@ ${url}`);
         const text = files?.hasFiles() ? await files.prompt(words) : words;
         await fetchJSON("POST", `/api/bots/${encodeURIComponent(opts.botId)}/messages`, { text, threadId: opts.threadId }, { redirectOnUnauthorized: true });
         box.value = "";
+        autoGrow();
         files?.clear();
         say("");
       } catch (err) {
@@ -1309,13 +1343,33 @@ ${url}`);
   }
   function mountInspector(root, botId, say, reload = () => location.reload()) {
     const base = `/api/bots/${encodeURIComponent(botId)}`;
+    const drawer = root.querySelector("#bot-workspace-drawer");
+    const toggles = root.querySelectorAll("[data-workspace-toggle]");
+    const setDrawerOpen = (open) => {
+      if (!drawer)
+        return;
+      drawer.hidden = !open;
+      toggles.forEach((b) => b.setAttribute("aria-expanded", String(open)));
+    };
+    toggles.forEach((b) => b.addEventListener("click", () => setDrawerOpen(drawer?.hidden === true)));
+    drawer?.querySelector("[data-workspace-close]")?.addEventListener("click", () => setDrawerOpen(false));
+    drawer?.addEventListener("click", (e) => {
+      if (e.target === drawer)
+        setDrawerOpen(false);
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && drawer && !drawer.hidden)
+        setDrawerOpen(false);
+    });
     root.querySelectorAll("[data-tab]").forEach((t) => t.addEventListener("click", () => {
       selectTab(root, t.dataset.tab ?? "");
       history.replaceState(null, "", "#" + (t.dataset.tab ?? ""));
     }));
     const hash = location.hash.replace(/^#/, "");
-    if (hash)
+    if (hash && root.querySelector(`[data-tab="${CSS.escape(hash)}"]`)) {
       selectTab(root, hash);
+      setDrawerOpen(true);
+    }
     root.querySelectorAll("[data-show-page]").forEach((b) => b.addEventListener("click", () => {
       for (const a of root.querySelectorAll("[data-page-name]"))
         a.hidden = a.dataset.pageName !== b.dataset.showPage;
@@ -1601,24 +1655,48 @@ ${url}`);
   }
 
   // internal/web/ts/bots/roster.ts
+  function mountRosterSearch(root) {
+    const input = root.querySelector("[data-roster-search]");
+    if (!input)
+      return;
+    const filter = () => {
+      const q = input.value;
+      for (const row of root.querySelectorAll(".bot-row[data-bot-search]")) {
+        row.hidden = !matchesRosterFilter(row.dataset.botSearch ?? "", q);
+      }
+    };
+    input.addEventListener("input", filter);
+  }
   function mountRoster(root, say, go = (u) => location.href = u) {
+    mountRosterSearch(root);
+    const modal = root.querySelector("#bot-new-modal");
     const form = root.querySelector("form[data-bot-form=create]");
     if (!form)
       return;
+    const host = modal ?? form;
     const toggles = root.querySelectorAll("[data-bots-new]");
     const setOpen = (open) => {
-      form.hidden = !open;
+      host.hidden = !open;
       toggles.forEach((t) => t.setAttribute("aria-expanded", String(open)));
       if (open)
         form.querySelector("input[name=name]")?.focus();
     };
-    toggles.forEach((t) => t.addEventListener("click", () => setOpen(form.hidden === true)));
+    toggles.forEach((t) => t.addEventListener("click", () => setOpen(host.hidden === true)));
+    modal?.addEventListener("click", (e) => {
+      if (e.target === modal)
+        setOpen(false);
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && !host.hidden)
+        setOpen(false);
+    });
     const field = (name) => form.querySelector(`[name=${name}]`);
     const name = field("name");
     const slug = field("slug");
     const emoji = field("emoji");
     const role = field("role");
     const preset = field("preset");
+    const pills = [...form.querySelectorAll("[data-starter]")];
     let slugEdited = false;
     slug?.addEventListener("input", () => slugEdited = slug.value !== "");
     name?.addEventListener("input", () => {
@@ -1626,6 +1704,11 @@ ${url}`);
         slug.value = slugify(name.value);
     });
     let lastRole = "";
+    const syncPills = () => {
+      const cur = preset?.value ?? "";
+      for (const p of pills)
+        p.setAttribute("aria-pressed", String(p.dataset.starter === cur));
+    };
     const applyPreset = () => {
       const opt = preset?.selectedOptions[0];
       if (!opt)
@@ -1637,15 +1720,24 @@ ${url}`);
       lastRole = opt.dataset.role ?? "";
       if (name && !name.value)
         name.placeholder = opt.textContent ?? "";
+      syncPills();
     };
     preset?.addEventListener("change", applyPreset);
+    for (const p of pills) {
+      p.addEventListener("click", () => {
+        if (preset && p.dataset.starter) {
+          preset.value = p.dataset.starter;
+          applyPreset();
+        }
+      });
+    }
     applyPreset();
     form.addEventListener("submit", async (e) => {
       e.preventDefault();
       const submit = form.querySelector("button[type=submit]");
       if (submit)
         submit.disabled = true;
-      say("Making it…");
+      say("Creating bot…");
       try {
         const b = await fetchJSON("POST", "/api/bots", botSpec(botFormValues(form), Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"), { redirectOnUnauthorized: true });
         go("/bots/" + encodeURIComponent(b.slug));
@@ -1678,6 +1770,7 @@ ${url}`);
     }
     if (main.dataset.page !== "bot")
       return;
+    mountRosterSearch(main);
     const botId = main.dataset.botId ?? "";
     mountInspector(main, botId, say);
     if (main.hasAttribute("data-archived"))
@@ -1690,16 +1783,18 @@ ${url}`);
       say
     });
     const composer = document.getElementById("bot-composer");
+    const actionsRow = document.getElementById("bot-composer-actions") ?? composer;
     const text = document.getElementById("bot-text");
     const mic = document.getElementById("dictate");
     const tokenPath = composer?.dataset.dictation;
     const dictation = window.dictation;
-    if (tokenPath && text && mic && composer instanceof HTMLFormElement && dictation) {
+    if (tokenPath && text && mic && actionsRow && composer instanceof HTMLFormElement && dictation) {
       dictation({
         text,
         tokenPath,
         mic,
-        row: composer,
+        row: actionsRow,
+        large: true,
         label: () => "Send",
         send: () => composer.requestSubmit(),
         warn: (m) => say(m, true)

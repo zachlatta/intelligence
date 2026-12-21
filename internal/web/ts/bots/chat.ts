@@ -43,7 +43,11 @@ export interface BotChatOptions {
 }
 
 function author(m: BotStreamMessage): string {
-  if (m.role === "user") return m.originClass === "external_untrusted" ? "agent" : "You";
+  if (m.role === "user") {
+    if (m.originClass === "external_untrusted") return "agent";
+    if (m.originClass === "bot") return "Chief of Staff";
+    return "You";
+  }
   if (m.role === "bot") return m.originClass === "routine" ? "Bot · routine" : "Bot";
   return "System";
 }
@@ -331,6 +335,21 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
     if (apps.length) mountedApps.set(msgEl, apps);
   };
 
+  // Quick Living Page pills in the chat header open the slide-over page drawer smoothly.
+  root.querySelectorAll<HTMLButtonElement>("[data-open-page]").forEach((btn) =>
+    btn.addEventListener("click", () => {
+      const pageName = btn.dataset.openPage ?? "";
+      openPageDrawer({
+        id: "",
+        kind: "page",
+        title: pageName,
+        pageName,
+        pagePath: btn.dataset.pagePath ?? `pages/${pageName}.md`,
+        url: btn.dataset.pageUrl ?? "",
+      });
+    }),
+  );
+
   // Hydrate server-rendered message cards on initial page load.
   if (log) {
     for (const msgEl of log.querySelectorAll<HTMLElement>("[data-message-id]")) {
@@ -473,6 +492,12 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
 
   const composer = root.querySelector<HTMLFormElement>("#bot-composer");
   const composerBox = composer?.querySelector<HTMLTextAreaElement>("textarea[name=text]") ?? null;
+  const autoGrow = (): void => {
+    if (!composerBox) return;
+    composerBox.style.height = "auto";
+    composerBox.style.height = Math.min(composerBox.scrollHeight, 176) + "px";
+  };
+  composerBox?.addEventListener("input", autoGrow);
   const panel = composer?.querySelector<HTMLElement>("#bot-attachments") ?? null;
   // the shared file and image picker (attachments.ts): pick, drop or paste; uploads on send
   const files = composer && composerBox && panel && globalThis.imageAttachments
@@ -492,6 +517,7 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
       await fetchJSON<BotMessage, BotMessageRequest>("POST", `/api/bots/${encodeURIComponent(opts.botId)}/messages`,
         { text, threadId: opts.threadId }, { redirectOnUnauthorized: true });
       box.value = "";
+      autoGrow();
       files?.clear();
       say(""); // the stream brings the message, rendered, a moment later
     } catch (err) {
