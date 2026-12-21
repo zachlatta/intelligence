@@ -938,9 +938,15 @@ func (s *Store) handleGoalSlashCommand(ctx context.Context, tx pgx.Tx, account i
 	var reply string
 	switch sub {
 	case "", "status":
-		reply = formatGoalStatusTx(ctx, tx, account, b.ID)
+		var err error
+		if reply, err = formatGoalStatusTx(ctx, tx, account, b.ID); err != nil {
+			return Message{}, true, err
+		}
 	case "list":
-		reply = formatGoalListTx(ctx, tx, account, b.ID)
+		var err error
+		if reply, err = formatGoalListTx(ctx, tx, account, b.ID); err != nil {
+			return Message{}, true, err
+		}
 	case "pause":
 		g, err := pauseGoalTx(ctx, tx, account, b.ID, arg, "paused via /goal", actor.Name, now)
 		if err != nil {
@@ -1032,23 +1038,20 @@ func goalCreatorLabel(c string) string {
 	}
 }
 
-func formatGoalStatusTx(ctx context.Context, tx pgx.Tx, account int64, botID string) string {
+func formatGoalStatusTx(ctx context.Context, tx pgx.Tx, account int64, botID string) (string, error) {
 	rows, err := tx.Query(ctx, `SELECT `+goalColumns+` FROM bot_goals
 		WHERE account_id = $1 AND bot_id = $2::uuid AND status IN ('active', 'auditing', 'needs_input', 'queued', 'paused')
 		ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'auditing' THEN 1 WHEN 'needs_input' THEN 2 WHEN 'queued' THEN 3 ELSE 4 END, created_at
 		LIMIT 10`, account, botID)
 	if err != nil {
-		return "Could not read goals."
+		return "", err
 	}
-	defer rows.Close()
-	var goals []Goal
-	for rows.Next() {
-		if g, err := scanGoal(rows); err == nil {
-			goals = append(goals, g)
-		}
+	goals, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (Goal, error) { return scanGoal(r) })
+	if err != nil {
+		return "", err
 	}
 	if len(goals) == 0 {
-		return "No open goals right now. Start one with `/goal <objective>`."
+		return "No open goals right now. Start one with `/goal <objective>`.", nil
 	}
 	var b strings.Builder
 	b.WriteString("**Goal Status**\n")
@@ -1064,26 +1067,23 @@ func formatGoalStatusTx(ctx context.Context, tx pgx.Tx, account int64, botID str
 			fmt.Fprintf(&b, "\n  Progress: %s", oneLineText(clipText(g.LastProgress, 220)))
 		}
 	}
-	return b.String()
+	return b.String(), nil
 }
 
-func formatGoalListTx(ctx context.Context, tx pgx.Tx, account int64, botID string) string {
+func formatGoalListTx(ctx context.Context, tx pgx.Tx, account int64, botID string) (string, error) {
 	rows, err := tx.Query(ctx, `SELECT `+goalColumns+` FROM bot_goals
 		WHERE account_id = $1 AND bot_id = $2::uuid
 		ORDER BY CASE WHEN status IN ('active', 'auditing', 'needs_input', 'queued', 'paused') THEN 0 ELSE 1 END, updated_at DESC
 		LIMIT 15`, account, botID)
 	if err != nil {
-		return "Could not list goals."
+		return "", err
 	}
-	defer rows.Close()
-	var goals []Goal
-	for rows.Next() {
-		if g, err := scanGoal(rows); err == nil {
-			goals = append(goals, g)
-		}
+	goals, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (Goal, error) { return scanGoal(r) })
+	if err != nil {
+		return "", err
 	}
 	if len(goals) == 0 {
-		return "No goals yet. Start one with `/goal <objective>`."
+		return "No goals yet. Start one with `/goal <objective>`.", nil
 	}
 	var b strings.Builder
 	b.WriteString("**Goals**\n")
@@ -1091,5 +1091,5 @@ func formatGoalListTx(ctx context.Context, tx pgx.Tx, account int64, botID strin
 		fmt.Fprintf(&b, "\n- `%s` [%s · %s] **%s** (Round %d/%d)",
 			g.ID[:8], g.Status, goalCreatorLabel(g.CreatedBy), g.Title, g.RoundCount, g.MaxRounds)
 	}
-	return b.String()
+	return b.String(), nil
 }

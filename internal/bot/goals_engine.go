@@ -83,7 +83,7 @@ func (e *Engine) advanceGoals(ctx context.Context) error {
 				return nil, err
 			}
 			g, err := scanGoal(tx.QueryRow(ctx, `SELECT `+goalColumns+` FROM bot_goals WHERE id = $1::uuid FOR UPDATE`, c.goalID))
-			if errors.Is(err, ErrNotFound) || err != nil {
+			if err != nil {
 				return nil, err
 			}
 			if g.Status != GoalActive && g.Status != GoalAuditing {
@@ -224,7 +224,10 @@ func (e *Engine) settleGoalTurnTx(ctx context.Context, tx pgx.Tx, account int64,
 			if g.StallCount >= g.StallLimit {
 				msg := fmt.Sprintf("Paused goal `%s` (**%s**) after %d failed/stalled rounds (%s). Use `/goal resume %s` to retry.",
 					g.ID[:8], g.Title, g.StallCount, cmp.Or(t.Error, "turn failed"), g.ID[:8])
-				return true, pushes, false, pauseGoal("turn_failed", "stalled", msg)
+				if err := pauseGoal("turn_failed", "stalled", msg); err != nil {
+					return false, nil, false, err
+				}
+				return true, pushes, false, nil
 			}
 			next := now.Add(goalFailedRetryGap)
 			if _, err := tx.Exec(ctx, `UPDATE bot_goals SET stall_count = $2, next_round_after = $3, updated_at = $4 WHERE id = $1::uuid`,
@@ -243,12 +246,18 @@ func (e *Engine) settleGoalTurnTx(ctx context.Context, tx pgx.Tx, account int64,
 		if g.StallCount >= g.StallLimit {
 			msg := fmt.Sprintf("Paused goal `%s` (**%s**) after %d stalled rounds without a checkpoint. Use `/goal resume %s` to continue.",
 				g.ID[:8], g.Title, g.StallCount, g.ID[:8])
-			return true, pushes, false, pauseGoal("stalled", "stalled", msg)
+			if err := pauseGoal("stalled", "stalled", msg); err != nil {
+				return false, nil, false, err
+			}
+			return true, pushes, false, nil
 		}
 		if g.RoundCount >= g.MaxRounds {
 			msg := fmt.Sprintf("Paused goal `%s` (**%s**) after reaching its %d-round budget. Use `/goal resume %s` to give it more rounds.",
 				g.ID[:8], g.Title, g.MaxRounds, g.ID[:8])
-			return true, pushes, false, pauseGoal("max_rounds_reached", "paused", msg)
+			if err := pauseGoal("max_rounds_reached", "paused", msg); err != nil {
+				return false, nil, false, err
+			}
+			return true, pushes, false, nil
 		}
 		next := now.Add(goalRoundGap)
 		if _, err := tx.Exec(ctx, `UPDATE bot_goals SET round_count = $2, stall_count = $3, next_round_after = $4, updated_at = $5 WHERE id = $1::uuid`,
@@ -277,12 +286,18 @@ func (e *Engine) settleGoalTurnTx(ctx context.Context, tx pgx.Tx, account int64,
 		if g.StallCount >= g.StallLimit {
 			msg := fmt.Sprintf("Paused goal `%s` (**%s**) after %d consecutive rounds without forward progress. Last note: %s. Use `/goal resume %s` to continue.",
 				g.ID[:8], g.Title, g.StallCount, oneLineText(clipText(cpSummary, 200)), g.ID[:8])
-			return true, pushes, false, pauseGoal("stalled", "stalled", msg)
+			if err := pauseGoal("stalled", "stalled", msg); err != nil {
+				return false, nil, false, err
+			}
+			return true, pushes, false, nil
 		}
 		if g.RoundCount >= g.MaxRounds {
 			msg := fmt.Sprintf("Paused goal `%s` (**%s**) after reaching its %d-round budget. Last note: %s. Use `/goal resume %s` to give it more rounds.",
 				g.ID[:8], g.Title, g.MaxRounds, oneLineText(clipText(cpSummary, 200)), g.ID[:8])
-			return true, pushes, false, pauseGoal("max_rounds_reached", "paused", msg)
+			if err := pauseGoal("max_rounds_reached", "paused", msg); err != nil {
+				return false, nil, false, err
+			}
+			return true, pushes, false, nil
 		}
 		next := now.Add(goalRoundGap)
 		if _, err := tx.Exec(ctx, `UPDATE bot_goals
