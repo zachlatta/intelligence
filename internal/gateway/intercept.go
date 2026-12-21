@@ -246,7 +246,8 @@ func (it *interceptTunnel) serve(w http.ResponseWriter, r *http.Request, t *Tunn
 	start := p.now()
 	rest := r.URL.EscapedPath()
 	recPath := t.TargetHost + rest
-	rec := Record{AccountID: t.Grant.AccountID, RunID: t.Grant.RunID, CredentialID: t.Grant.CredentialID, Host: t.CallerHost,
+	rec := Record{AccountID: t.Grant.AccountID, RunID: t.Grant.RunID, BotID: t.Grant.BotID, BotTurnID: t.Grant.BotTurnID,
+		RoutineID: t.Grant.RoutineID, CredentialID: t.Grant.CredentialID, Host: t.CallerHost,
 		Provider: antigravity, Path: recPath, StartedAt: start}
 	refuse := func(status int, typ, msg string) {
 		w.Header().Set("Content-Type", "application/json")
@@ -263,7 +264,8 @@ func (it *interceptTunnel) serve(w http.ResponseWriter, r *http.Request, t *Tunn
 		refuse(status, typ, msg)
 		return
 	}
-	rec.AccountID, rec.RunID, rec.CredentialID = grant.AccountID, grant.RunID, grant.CredentialID
+	rec.AccountID, rec.RunID, rec.BotID, rec.BotTurnID, rec.RoutineID, rec.CredentialID =
+		grant.AccountID, grant.RunID, grant.BotID, grant.BotTurnID, grant.RoutineID, grant.CredentialID
 	if answer := it.host.answers[r.Method+" "+rest]; answer != nil {
 		fresh := *t
 		fresh.Grant = grant

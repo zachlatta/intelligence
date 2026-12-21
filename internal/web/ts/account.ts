@@ -2,6 +2,7 @@
 
 import { wireClientGatewayTokens } from "./lib/gatewaytokens";
 import { wireHostArchiveButtons } from "./lib/hostarchive";
+import { wireSQLTokens } from "./lib/sqltokens";
 
 
 const jsonHeaders = { "Content-Type": "application/json" };
@@ -41,6 +42,7 @@ for (const [id, path] of [
 
 // Account settings (/account).
 wireClientGatewayTokens();
+wireSQLTokens();
 
 const mcpCreate = document.getElementById("mcp-create") as HTMLButtonElement | null;
 const mcpSecret = document.getElementById("mcp-secret");

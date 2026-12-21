@@ -121,6 +121,16 @@ func (c accountClientToken) CapText() string {
 const accountClientTokensSQL = `SELECT id::text, name, host, providers, cap_tokens, minted_at, last_used_at, expires_at
 	FROM client_gateway_tokens WHERE active ORDER BY minted_at DESC, id`
 
+type accountSQLToken struct {
+	ID, Name, Prefix string
+	Created          time.Time
+	LastUsed         *time.Time
+	Expires          time.Time
+}
+
+const accountSQLTokensSQL = `SELECT id::text, name, token_prefix, created_at, last_used_at, expires_at
+	FROM sql_read_token_status WHERE active ORDER BY created_at DESC, id`
+
 type accountPushSub struct {
 	ID           string
 	EndpointHost string
@@ -220,6 +230,16 @@ func accountPage(cfg Config, v viewer) http.HandlerFunc {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		rows, err = v.pool.Query(r.Context(), accountSQLTokensSQL)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		sqlTokens, err := pgx.CollectRows(rows, pgx.RowToStructByPos[accountSQLToken])
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
 		rows, err = v.pool.Query(r.Context(), accountPushSubsSQL)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -249,6 +269,7 @@ func accountPage(cfg Config, v viewer) http.HandlerFunc {
 			"Version": cfg.Version, "Username": v.acct.Username, "Hosts": hosts,
 			"MCPTokens": tokens, "MCPTokensSQL": accountMCPTokensSQL,
 			"ClientTokens": clientTokens, "ClientTokensSQL": accountClientTokensSQL,
+			"SQLTokens": sqlTokens, "SQLTokensSQL": accountSQLTokensSQL,
 			"PushSubs": pushSubs, "PushSubsSQL": accountPushSubsSQL, "VAPIDPublicKey": vapidPub,
 			"StreamClients": streamClients, "GatewayPrefill": gatewayPrefillFrom(r.URL.Query(), hosts),
 			"Now": cfg.Now(), "Server": requestOrigin(cfg, r),

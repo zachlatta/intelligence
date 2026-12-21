@@ -24,6 +24,9 @@ import (
 type Record struct {
 	AccountID    int64  `json:"account_id"`
 	RunID        string `json:"run_id,omitempty"`
+	BotID        string `json:"bot_id,omitempty"`
+	BotTurnID    string `json:"bot_turn_id,omitempty"`
+	RoutineID    string `json:"routine_id,omitempty"`
 	CredentialID string `json:"credential_id,omitempty"`
 	Host         string `json:"host"`
 	Provider     string `json:"provider"`
@@ -301,6 +304,7 @@ type DBStore struct {
 
 	legacyLogged  atomic.Bool
 	sessionLogged atomic.Bool
+	botLogged     atomic.Bool
 }
 
 // legacyRequestColumns are gateway_requests' columns before client sessions were kept: what a
@@ -315,20 +319,24 @@ const legacyRequestColumns = `account_id, run_id, credential_id, host, provider,
 // that schema.
 const sessionRequestColumns = legacyRequestColumns + `, client_session, client_session_state`
 
-const requestColumns = sessionRequestColumns + `, generation_kind`
+// genRequestColumns are gateway_requests' columns with generation_kind and before bot attribution.
+const genRequestColumns = sessionRequestColumns + `, generation_kind`
 
-// legacyArgCount, sessionArgCount and requestArgCount are how many of requestArgs' values each
-// column list takes; insertFailover numbers the second row's placeholders after them.
+const requestColumns = genRequestColumns + `, bot_id, bot_turn_id, routine_id`
+
+// legacyArgCount, sessionArgCount, genArgCount and requestArgCount are how many of requestArgs'
+// values each column list takes; insertFailover numbers the second row's placeholders after them.
 const (
 	legacyArgCount  = 20
 	sessionArgCount = 22
-	requestArgCount = 23
+	genArgCount     = 23
+	requestArgCount = 26
 )
 
 // requestValues lists placeholders for the first n of requestArgs' values, numbered from from+1,
 // so a statement can carry two rows' arguments (insertFailover).
 func requestValues(from, n int) string {
-	casts := map[int]string{2: "uuid", 3: "uuid", 6: "uuid"}
+	casts := map[int]string{2: "uuid", 3: "uuid", 6: "uuid", 24: "uuid", 25: "uuid", 26: "uuid"}
 	parts := make([]string, n)
 	for i := range n {
 		if c := casts[i+1]; c != "" {
@@ -358,6 +366,7 @@ func newInserts(cols string, n int) inserts {
 
 var (
 	currentInserts = newInserts(requestColumns, requestArgCount)
+	genInserts     = newInserts(genRequestColumns, genArgCount)
 	sessionInserts = newInserts(sessionRequestColumns, sessionArgCount)
 	legacyInserts  = newInserts(legacyRequestColumns, legacyArgCount)
 )
@@ -447,7 +456,7 @@ func requestArgs(rec Record) []any {
 		nonNeg(rec.OutputTokens), nonNeg(rec.ReasoningTokens), nonNeg(rec.BytesUp), nonNeg(rec.BytesDown), rec.StartedAt,
 		rec.TTFB, rec.Duration}
 	session, state, kind := evidence(rec)
-	return append(args, session, state, kind)
+	return append(args, session, state, kind, rec.BotID, rec.BotTurnID, rec.RoutineID)
 }
 
 // evidence is rec's client_session, client_session_state and generation_kind, consistent with
@@ -554,8 +563,17 @@ func refused(err error) bool {
 // columns again with every batch, so it uses them as soon as the server adds them.
 func (s *DBStore) Write(ctx context.Context, recs []Record) (int, error) {
 	dropped, err := s.write(ctx, recs, currentInserts)
-	if !missingColumn(err, "generation_kind") && !missingColumn(err, "client_session") {
+	if !missingColumn(err, "bot_id") && !missingColumn(err, "generation_kind") && !missingColumn(err, "client_session") {
 		return dropped, err
+	}
+	if missingColumn(err, "bot_id") {
+		if s.botLogged.CompareAndSwap(false, true) {
+			s.logf("gateway: gateway_requests has no bot_id column yet; writing requests without bot attribution until it does")
+		}
+		dropped, err = s.write(ctx, recs, genInserts)
+		if !missingColumn(err, "generation_kind") && !missingColumn(err, "client_session") {
+			return dropped, err
+		}
 	}
 	if missingColumn(err, "generation_kind") {
 		if s.sessionLogged.CompareAndSwap(false, true) {

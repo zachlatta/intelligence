@@ -35,6 +35,11 @@ type Watcher struct {
 	// AgentEnv, when set, is added to every agent create_agent starts (LoginEnv's pointers win): on
 	// a devbox, AgentProxyEnv, so its agents reach their providers through the US proxy.
 	AgentEnv map[string]string
+	// GatewayRelayAddr, when set in gateway mode, is the loopback relay address (host:port) so
+	// Paseo bot turns point at /bot/<botID>/anthropic and get turn-attributed gateway tokens.
+	GatewayRelayAddr string
+	// BotGateway, when set in gateway mode, tracks each Paseo bot's active turn for the relay.
+	BotGateway *BotGatewayTokens
 	// RunContainers, when set (HOST_RUNNER=on), runs the V2 run_container_* commands on this
 	// host. Nil: the host refuses them.
 	RunContainers RunContainers

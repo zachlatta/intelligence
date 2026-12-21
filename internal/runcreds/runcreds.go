@@ -162,6 +162,7 @@ type Gateway struct {
 	CapSource       string // requested, workflow_median, default, or "" (no cap)
 	ExpiresAt       time.Time
 	Name            string // a client gateway token's name; "" for every other
+	BotTurnID       string // "": not a Paseo bot-turn gateway token
 }
 
 // ClientProviders are the providers a client gateway token may call: model APIs only, never a
@@ -560,6 +561,56 @@ func (s *Store) MintHostGateway(ctx context.Context, accountID int64, host strin
 	return sec, g, nil
 }
 
+// MintBotTurnGateway issues an igt_ bound to a live Paseo bot turn placed on host, so gateway
+// requests from that turn carry its bot_id, bot_turn_id and routine_id through the same verified
+// token path as container turns. Ending the turn revokes the token automatically.
+func (s *Store) MintBotTurnGateway(ctx context.Context, accountID int64, host, turnID string, spec GatewaySpec) (Secret, Gateway, error) {
+	spec, err := spec.clean()
+	if err != nil {
+		return Secret{}, Gateway{}, err
+	}
+	if host == "" {
+		return Secret{}, Gateway{}, ErrBadRequest
+	}
+	if !isUUID(turnID) {
+		return Secret{}, Gateway{}, ErrNotFound
+	}
+	var turnHost, status, runtime string
+	err = s.DB.QueryRow(ctx, `SELECT host, status, runtime FROM bot_turns WHERE id = $1::uuid AND account_id = $2`,
+		turnID, accountID).Scan(&turnHost, &status, &runtime)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Secret{}, Gateway{}, ErrNotFound
+	}
+	if err != nil {
+		return Secret{}, Gateway{}, err
+	}
+	if turnHost != host {
+		return Secret{}, Gateway{}, ErrNotPlaced
+	}
+	if runtime != "paseo" {
+		return Secret{}, Gateway{}, ErrBadRequest
+	}
+	if status == "succeeded" || status == "failed" || status == "canceled" {
+		return Secret{}, Gateway{}, ErrEnded
+	}
+	ttl := spec.TTL
+	if ttl == 0 || ttl > DefaultHostTTL {
+		ttl = DefaultHostTTL
+	}
+	now := s.now()
+	g := Gateway{AccountID: accountID, Host: host, Providers: spec.Providers, Routes: spec.Routes,
+		BudgetUSD: spec.BudgetUSD, ExpiresAt: now.Add(ttl), CapTokens: spec.CapTokens, CapSource: CapRequested,
+		BotTurnID: turnID}
+	if g.CapTokens == 0 {
+		g.CapTokens, g.CapSource = s.defaultCap(), CapDefault
+	}
+	sec, err := s.insertGateway(ctx, &g, now, "", "")
+	if err != nil {
+		return Secret{}, Gateway{}, err
+	}
+	return sec, g, nil
+}
+
 // ValidClientName reports whether name, trimmed, can name a client gateway token: one line of at
 // most 100 bytes with no control characters, and nothing agent text refuses.
 func ValidClientName(name string) bool {
@@ -707,16 +758,18 @@ func (s *Store) insertGateway(ctx context.Context, g *Gateway, now time.Time, ru
 	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
 		if err := tx.QueryRow(ctx, `INSERT INTO derived_credentials
 			(account_id, run_credential_id, kind, host, token_hash, delivery, providers, routes, budget_usd, minted_at, expires_at,
-			 cap_tokens, cap_source, client_name)
-			VALUES ($1, nullif($2, '')::uuid, 'gateway', $3, $4, 'exec_env', $5, $6, $7, $8, $9, nullif($10::bigint, 0), $11, nullif($12, ''))
+			 cap_tokens, cap_source, client_name, bot_turn_id)
+			VALUES ($1, nullif($2, '')::uuid, 'gateway', $3, $4, 'exec_env', $5, $6, $7, $8, $9, nullif($10::bigint, 0), $11, nullif($12, ''), nullif($13, '')::uuid)
 			RETURNING id::text`,
 			g.AccountID, g.RunCredentialID, g.Host, hash, g.Providers, g.Routes, g.BudgetUSD, now, g.ExpiresAt,
-			g.CapTokens, g.CapSource, g.Name).Scan(&g.ID); err != nil {
+			g.CapTokens, g.CapSource, g.Name, g.BotTurnID).Scan(&g.ID); err != nil {
 			return err
 		}
 		detail := "gateway token"
 		if g.Name != "" {
 			detail = "client gateway token"
+		} else if g.BotTurnID != "" {
+			detail = "bot turn gateway token"
 		}
 		return audit(ctx, tx, g.AccountID, "mint", runID, g.RunCredentialID, g.ID, g.Host, container, "exec_env", detail)
 	})

@@ -35,6 +35,9 @@ type RunAgents struct {
 	UpdatedAt time.Time `json:"updatedAt"`
 	// Workspaces are the Paseo workspaces that hold a workflow run's agents.
 	Workspaces []string `json:"workspaces"`
+	// BotWorkspaces maps a Paseo bot workspace's id to its bot UUID so the wrapper routes its
+	// agents through the relay's /bot/<botID>/... prefix for turn-level attribution.
+	BotWorkspaces map[string]string `json:"botWorkspaces,omitempty"`
 	// Env is gateway mode's agent env (hostclient.GatewayAgentEnv); empty when gateway mode, or
 	// pointing new agents at it, is off.
 	Env map[string]string `json:"env,omitempty"`
@@ -152,7 +155,8 @@ func relayAllows(ra RunAgents, provider string) bool {
 
 func routeRunAgent(env, args []string, ra RunAgents, now time.Time, dial func(addr string) error) (outEnv, outArgs []string, note string, how relayRoute) {
 	ws := envValue(env, "PASEO_WORKSPACE_ID")
-	if ws == "" || !slices.Contains(ra.Workspaces, ws) || envValue(env, "INTELLIGENCE_CREDENTIALS_DIR") != "" || len(ra.Env) == 0 || len(args) == 0 {
+	botID := ra.BotWorkspaces[ws]
+	if ws == "" || (!slices.Contains(ra.Workspaces, ws) && botID == "") || envValue(env, "INTELLIGENCE_CREDENTIALS_DIR") != "" || len(ra.Env) == 0 || len(args) == 0 {
 		return env, args, "", relayNone
 	}
 	if now.Sub(ra.UpdatedAt) > RunAgentsMaxAge {
@@ -163,11 +167,18 @@ func routeRunAgent(env, args []string, ra RunAgents, now time.Time, dial func(ad
 		return env, args, fmt.Sprintf("the gateway relay on %s does not answer (%v): starting on this host's own login", ra.Relay, err), relayNone
 	}
 	add := maps.Clone(ra.Env)
+	prefix := ""
+	if botID != "" {
+		prefix = "/bot/" + botID
+		if add["ANTHROPIC_BASE_URL"] != "" {
+			add["ANTHROPIC_BASE_URL"] = "http://" + ra.Relay + prefix + "/anthropic"
+		}
+	}
 	outArgs = args
 	how = relayTunnel
 	switch p := relayProviderOf(filepath.Base(args[0])); {
 	case p == "codex" && relayAllows(ra, p):
-		outArgs = CodexGatewayArgs(args, "http://"+ra.Relay+"/openai/backend-api/codex", RelayTokenEnv)
+		outArgs = CodexGatewayArgs(args, "http://"+ra.Relay+prefix+"/openai/backend-api/codex", RelayTokenEnv)
 		add[RelayTokenEnv] = paseo.GatewayRelayPlaceholder
 		how = relayProvider
 	case p == "claude" && relayAllows(ra, p):

@@ -193,7 +193,12 @@ The hierarchy is hosts > workspaces > agents:
 - `usage_accounts`, `usage_readings`, `usage_active` and `usage_sources`: subscription plans' usage
   over time (below), with the views `usage_current`, `usage_pace`, `usage_cycles` and `usage_totals`.
 - `accounts` (username, argon2id password hash, its role), `sessions` (signed-in browsers; a hash
-  of each cookie's token), `host_keys` (each host's account and a hash of its key) and
+  of each cookie's token), `host_keys` (each host's account and a hash of its key),
+  `sql_read_tokens` (narrow read-only SQL tokens `isql_` accepted only on `/api/sql`, executing
+  through the account's own read-only Postgres role with RLS enforced and writes refused: name,
+  prefix, SHA-256 hash, creation, expiry, last-used and revocation times; the view
+  `sql_read_token_status` omits the hash and adds `active`; managed on **Account -> Read-only SQL
+  tokens** via `POST /api/sql-tokens` and `POST /api/sql-tokens/{id}/revoke`) and
   `host_enrollments` (hosts waiting for their code to be entered). An account reads only its own.
 - `workflow_schedules` (a workflow, its input, where it runs, its cadence, overlap and catch-up
   policy, limits, status and next slot), `workflow_schedule_firings` (each slot it fired, skipped,
@@ -307,7 +312,8 @@ The hierarchy is hosts > workspaces > agents:
   host-scoped token), `secret_events` (the secret broker's audit of each mint, fetch, proxied use,
   revocation, exposure and refusal, by secret name; append-only: a trigger refuses every update,
   delete and truncate except the cascade of a deleted account), `gateway_requests` (each request
-  through the gateway: run, host, provider, login, model, path, status, token and byte counts,
+  through the gateway: run, bot (`bot_id`, `bot_turn_id`, `routine_id` when a bot turn made it on
+  either the Paseo or container runtime), host, provider, login, model, path, status, token and byte counts,
   time to first byte and duration, and the request it failed over from), `gateway_login_state`
   (each subscription login's cooling and newest quota headers), `gateway_affinity` (the login each
   session is bound to), `gateway_egress` (CONNECT bytes per run or host, destination and minute),
@@ -324,7 +330,12 @@ The hierarchy is hosts > workspaces > agents:
   (`requested`, `workflow_median` or `default`; empty with no cap) and `cap_exceeded_at`, and a
   client gateway token's `client_name`, and `workflow_runs.status`
   may be `waiting_budget`, `waiting_gateway` or `waiting_quota` (V2 runs only; V2 workflow runs). Views: `run_llm_usage` (per run, provider and model),
-  `workflow_llm_usage` (per workflow), `login_llm_usage_hourly` (per login and hour),
+  `workflow_llm_usage` (per workflow), `bot_llm_usage` (per bot and turn, provider and model:
+  `bot_id`, `bot_slug`, `bot_name`, `bot_turn_id`, `turn_kind`, `routine_id`, `runtime`, `provider`,
+  `model`, `requests`, `errors`, `rate_limited`, `input_tokens`, `cache_write_tokens`,
+  `cache_read_tokens`, `output_tokens`, `reasoning_tokens`, `bytes_up`, `bytes_down`, `first_at`,
+  `last_at`, `turn_started_at`, `turn_finished_at` and `est_cost_usd`),
+  `login_llm_usage_hourly` (per login and hour, with distinct `runs` and `bot_turns`),
   `gateway_health` (per login over the last hour: errors, rate limits, TTFB p50/p95, cooling),
   `gateway_token_budgets` (each gateway token's use against its cap: `scope` `run` or
   `credential`, `cap_tokens`, `used_tokens`, `remaining_tokens`, `used_fraction`, `over_cap`),
@@ -1523,7 +1534,9 @@ each CLI behaves behind it.
   answers `{"run_id", "recorded"}`. Read-only views reconcile the two, never on timing, token
   counts or an agent a request names:
   - `gateway_request_agents`: one row per `gateway_requests` row. `trusted_scope` is what the
-    gateway verified (`run`, `token` for a host-scoped or client token, `none`). `agent_evidence`
+    gateway verified (`run`, `bot_turn` for a bot turn's verified token on either Paseo or
+    container, `token` for a host-scoped or client token, `none`), and `bot_id`, `bot_turn_id` and
+    `routine_id` carry the bot turn's identity when present. `agent_evidence`
     is `guest_reported` when exactly one agent of the same run and provider reported the request's
     session (`agent_id`, `agent_role`), `ambiguous` when more than one did (`candidate_agents`;
     a resumed session after a restart, or a daemon that reports one session for two agents), else

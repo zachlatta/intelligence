@@ -992,17 +992,29 @@ func runHost(ctx context.Context) error {
 		log.Printf("agents reach their providers through %s", c.AgentEnv["HTTPS_PROXY"])
 	}
 	if c.Gateway != nil {
-		stop, err := serveGatewayRelay(ctx, c, b.Link.Keys)
+		botTokens := &hostclient.BotGatewayTokens{
+			Spec:    c.Gateway.Spec,
+			Mint:    hostclient.MintBotTurnGatewayToken(nil, c.Server, b.Link.Keys),
+			BotsDir: filepath.Join(home, ".local", "share", "intelligence", "bots"),
+		}
+		if home == "" {
+			botTokens.BotsDir = ""
+		}
+		b.Watcher.BotGateway = botTokens
+		if c.Gateway.Agents {
+			b.Watcher.GatewayRelayAddr = c.Gateway.Relay
+		}
+		stop, err := serveGatewayRelay(ctx, c, b.Link.Keys, botTokens)
 		if err != nil {
 			return err
 		}
 		defer stop()
 	}
 	// the provider wrapper's note (`intelligence sandbox exec`): in gateway mode, every agent in a
-	// workflow run's workspace, the sub-agents an orchestrator starts with `paseo run` included, is
-	// pointed at the relay; off, the note routes nothing
+	// workflow run's or bot's workspace, the sub-agents an orchestrator starts with `paseo run`
+	// included, is pointed at the relay; off, the note routes nothing
 	if home != "" {
-		notes := runAgentsSync(c, home, b.Watcher.RunWorkspaces)
+		notes := runAgentsSync(c, home, b.Watcher.RunWorkspaces, b.Watcher.BotWorkspaces)
 		go notes.Run(ctx)
 	}
 	if c.AutoUpdate {
@@ -1097,8 +1109,8 @@ func runHost(ctx context.Context) error {
 
 // runAgentsSync is the writer of the provider wrapper's note for home's user: the run workspaces,
 // and gateway mode's agent env, relay and providers when new agents are pointed at the relay.
-func runAgentsSync(c hostSettings, home string, workspaces func() []string) *hostclient.RunAgentsSync {
-	s := &hostclient.RunAgentsSync{Path: sandbox.RunAgentsPath(home), Workspaces: workspaces}
+func runAgentsSync(c hostSettings, home string, workspaces func() []string, botWorkspaces func() map[string]string) *hostclient.RunAgentsSync {
+	s := &hostclient.RunAgentsSync{Path: sandbox.RunAgentsPath(home), Workspaces: workspaces, BotWorkspaces: botWorkspaces}
 	if c.Gateway != nil && c.Gateway.Agents {
 		s.Env, s.Relay, s.Providers = c.AgentEnv, c.Gateway.Relay, c.Gateway.Spec.Providers
 	}
@@ -1108,10 +1120,13 @@ func runAgentsSync(c hostSettings, home string, workspaces func() []string) *hos
 // serveGatewayRelay serves gateway mode's loopback relay (hostclient.GatewayRelay) until ctx
 // ends, with a host-scoped gateway token minted with keys and kept in memory. A relay that cannot
 // listen stops the host client: in gateway mode its agents would have no way to their providers.
-func serveGatewayRelay(ctx context.Context, c hostSettings, keys *hostclient.Keys) (stop func(), err error) {
+func serveGatewayRelay(ctx context.Context, c hostSettings, keys *hostclient.Keys, botTokens *hostclient.BotGatewayTokens) (stop func(), err error) {
 	g := c.Gateway
 	tok := &hostclient.GatewayToken{Spec: g.Spec, Mint: hostclient.MintHostGatewayToken(nil, c.Server, keys)}
 	relay := &hostclient.GatewayRelay{Gateway: g.URL, Proxy: g.Proxy, Token: tok.Token}
+	if botTokens != nil {
+		relay.BotToken = botTokens.Token
+	}
 	ln, err := net.Listen("tcp", g.Relay)
 	if err != nil {
 		return nil, fmt.Errorf("gateway relay: %w", err)

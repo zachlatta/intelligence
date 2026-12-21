@@ -464,6 +464,9 @@ func (w *Watcher) startBotTurn(ctx context.Context, cmd Command, a BotTurnStartA
 	if err := writeBotFile(dir, botTurnFile, a.TurnID+"\n"); err != nil {
 		return CommandResult{}, err
 	}
+	if w.BotGateway != nil {
+		w.BotGateway.SetTurn(a.BotID, a.TurnID)
+	}
 	c := w.waitClient(ctx, cmd)
 	if c == nil {
 		return CommandResult{}, errors.New("not connected to the Paseo daemon")
@@ -505,6 +508,9 @@ func (w *Watcher) startBotTurn(ctx context.Context, cmd Command, a BotTurnStartA
 	maps.Copy(labels, a.Labels)
 	env := map[string]string{botIDEnv: a.BotID, botTurnIDEnv: a.TurnID, botDirEnv: dir}
 	maps.Copy(env, w.AgentEnv)
+	if w.GatewayRelayAddr != "" && env["ANTHROPIC_BASE_URL"] != "" {
+		env["ANTHROPIC_BASE_URL"] = "http://" + w.GatewayRelayAddr + "/bot/" + a.BotID + "/anthropic"
+	}
 	ag := CreateAgentArgs{WorkspaceID: wsID, Cwd: dir, Provider: a.Provider, Model: model, Thinking: thinking, Mode: a.Mode,
 		Title: a.Title, Prompt: a.Prompt, Labels: labels}
 	res, err := createAgent(ctx, c, w.Credentials, env, ag, key, key+":agent", key+":agent:retry:"+cmd.ID)

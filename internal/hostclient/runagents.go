@@ -45,19 +45,38 @@ func (w *Watcher) RunWorkspaces() []string {
 	return out
 }
 
+// BotWorkspaces maps each Paseo workspace holding a live bot agent (intelligence.bot label) to its
+// bot UUID, so the provider wrapper routes the bot's Claude and Codex agents through the relay's
+// per-bot path (/bot/<botID>/...).
+func (w *Watcher) BotWorkspaces() map[string]string {
+	w.init()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	out := map[string]string{}
+	for _, a := range w.agents {
+		if a.ArchivedAt.IsZero() && a.WorkspaceID != "" {
+			if id := a.Labels[botLabel]; botUUIDRe.MatchString(id) {
+				out[a.WorkspaceID] = id
+			}
+		}
+	}
+	return out
+}
+
 // RunAgentsSync keeps the provider wrapper's note (sandbox.RunAgents) current, so `intelligence
 // sandbox exec` points every agent in a workflow run's workspace, the orchestrator's `paseo run`
 // sub-agents included, at the gateway relay in gateway mode. With no Env (gateway mode off, or
 // HOST_GATEWAY_AGENTS=off) the note routes nothing.
 type RunAgentsSync struct {
-	Path       string
-	Workspaces func() []string
-	Env        map[string]string // gateway mode's agent env (GatewayAgentEnv); never a token
-	Relay      string
-	Providers  []string
-	Every      time.Duration // default 5s, well inside sandbox.RunAgentsMaxAge
-	Now        func() time.Time
-	Logf       func(format string, args ...any)
+	Path          string
+	Workspaces    func() []string
+	BotWorkspaces func() map[string]string
+	Env           map[string]string // gateway mode's agent env (GatewayAgentEnv); never a token
+	Relay         string
+	Providers     []string
+	Every         time.Duration // default 5s, well inside sandbox.RunAgentsMaxAge
+	Now           func() time.Time
+	Logf          func(format string, args ...any)
 }
 
 // WriteOnce replaces the note, stamped now: the wrapper ignores one older than
@@ -70,6 +89,11 @@ func (s *RunAgentsSync) WriteOnce() error {
 	ra := sandbox.RunAgents{UpdatedAt: now().UTC(), Workspaces: []string{}}
 	if s.Workspaces != nil {
 		ra.Workspaces = append(ra.Workspaces, s.Workspaces()...)
+	}
+	if s.BotWorkspaces != nil {
+		if bw := s.BotWorkspaces(); len(bw) > 0 {
+			ra.BotWorkspaces = bw
+		}
 	}
 	if len(s.Env) > 0 {
 		ra.Env, ra.Relay, ra.Providers = s.Env, s.Relay, s.Providers

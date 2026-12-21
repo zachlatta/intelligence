@@ -458,7 +458,8 @@ func (s *SecretRoutes) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer s.flights.track(grant.CredentialID, cancel)()
 	defer s.Activity.Begin(grant.AccountID, grant.RunID)()
 
-	rec := Record{AccountID: grant.AccountID, RunID: grant.RunID, CredentialID: grant.CredentialID, Host: host,
+	rec := Record{AccountID: grant.AccountID, RunID: grant.RunID, BotID: grant.BotID, BotTurnID: grant.BotTurnID,
+		RoutineID: grant.RoutineID, CredentialID: grant.CredentialID, Host: host,
 		Provider: rt.provider(), Path: rt.record, StartedAt: start}
 	defer func() { finishRecord(s.Recorder, s.logf, &rec, start, s.now()) }()
 	refuse := func(status int, typ, msg string) {

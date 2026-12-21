@@ -7,6 +7,7 @@ package gatewayrelay
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -15,10 +16,43 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
 )
+
+// ErrNoBotTurn is returned by Relay.BotToken when a bot has no active turn; the relay then falls
+// back to the host-scoped Token so requests outside a turn still succeed.
+var ErrNoBotTurn = errors.New("no active bot turn")
+
+var botPathRe = regexp.MustCompile(`^/bot/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(/.*)$`)
+var botUUIDRe = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+func stripBotPath(p string) (botID, rest string) {
+	m := botPathRe.FindStringSubmatch(p)
+	if m == nil {
+		return "", p
+	}
+	return m[1], m[2]
+}
+
+func botIDFromProxyAuth(h string) string {
+	enc, ok := strings.CutPrefix(strings.TrimSpace(h), "Basic ")
+	if !ok {
+		return ""
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(enc))
+	if err != nil {
+		return ""
+	}
+	user, _, _ := strings.Cut(string(raw), ":")
+	id, ok := strings.CutPrefix(user, "bot-")
+	if !ok || !botUUIDRe.MatchString(id) {
+		return ""
+	}
+	return id
+}
 
 // Relay is a loopback relay to the gateway. A CONNECT is sent on to the gateway's
 // CONNECT port (Proxy) with the token as its Proxy-Authorization; any other request whose target
@@ -29,6 +63,9 @@ type Relay struct {
 	Gateway *url.URL // the gateway's HTTP port, https://<gateway>:8443
 	Proxy   string   // the gateway's CONNECT port, <gateway>:3128
 	Token   func(ctx context.Context) (string, error)
+	// BotToken, when set, returns the active turn's gateway token for a Paseo bot (/bot/<botID>/...
+	// or CONNECT Proxy-Authorization basic user bot-<botID>). ErrNoBotTurn falls back to Token.
+	BotToken func(ctx context.Context, botID string) (string, error)
 	// Dial reaches Proxy; nil is a net.Dialer.
 	Dial func(ctx context.Context, network, addr string) (net.Conn, error)
 	// Transport carries forwarded requests; nil is one with no proxy and no compression of its own.
@@ -48,6 +85,20 @@ func (g *Relay) logf(format string, args ...any) {
 }
 
 type relayTokenKey struct{}
+type relayPathKey struct{}
+
+func (g *Relay) tokenFor(ctx context.Context, botID string) (string, error) {
+	if botID != "" && g.BotToken != nil {
+		tok, err := g.BotToken(ctx, botID)
+		if err == nil {
+			return tok, nil
+		}
+		if !errors.Is(err, ErrNoBotTurn) {
+			return "", err
+		}
+	}
+	return g.Token(ctx)
+}
 
 func (g *Relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodConnect {
@@ -58,7 +109,13 @@ func (g *Relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "the gateway relay only tunnels (CONNECT) and serves the gateway's provider routes", http.StatusMethodNotAllowed)
 		return
 	}
-	tok, err := g.Token(r.Context())
+	botID, restPath := "", ""
+	if g.BotToken != nil {
+		if id, rest := stripBotPath(r.URL.Path); id != "" {
+			botID, restPath = id, rest
+		}
+	}
+	tok, err := g.tokenFor(r.Context(), botID)
 	if err != nil {
 		g.logf("gateway relay: %s %s: %v", r.Method, r.URL.Path, err)
 		w.Header().Set("Content-Type", "application/json")
@@ -78,6 +135,10 @@ func (g *Relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Rewrite: func(pr *httputil.ProxyRequest) {
 				pr.SetURL(target)
 				pr.Out.Host = target.Host
+				if p, ok := pr.In.Context().Value(relayPathKey{}).(string); ok && p != "" {
+					pr.Out.URL.Path = p
+					pr.Out.URL.RawPath = ""
+				}
 				for _, h := range []string{"Authorization", "X-Api-Key", "Proxy-Authorization", "Cookie", "Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto"} {
 					pr.Out.Header.Del(h)
 				}
@@ -104,7 +165,11 @@ func (g *Relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err := http.NewResponseController(w).EnableFullDuplex(); err != nil && !errors.Is(err, http.ErrNotSupported) {
 		g.logf("gateway relay: %s %s: %v", r.Method, r.URL.Path, err)
 	}
-	g.proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), relayTokenKey{}, tok)))
+	ctx := context.WithValue(r.Context(), relayTokenKey{}, tok)
+	if restPath != "" {
+		ctx = context.WithValue(ctx, relayPathKey{}, restPath)
+	}
+	g.proxy.ServeHTTP(w, r.WithContext(ctx))
 }
 
 // connect tunnels one CONNECT through the gateway's CONNECT port.
@@ -114,7 +179,7 @@ func (g *Relay) connect(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "CONNECT needs host:port", http.StatusBadRequest)
 		return
 	}
-	tok, err := g.Token(r.Context())
+	tok, err := g.tokenFor(r.Context(), botIDFromProxyAuth(r.Header.Get("Proxy-Authorization")))
 	if err != nil {
 		g.logf("gateway relay: CONNECT %s: %v", target, err)
 		http.Error(w, "this host has no gateway token right now", http.StatusServiceUnavailable)

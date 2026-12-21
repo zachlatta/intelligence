@@ -1,5 +1,13 @@
 [
   {
+    "id": "bot-usage-and-readonly-sql-tokens",
+    "released": "2026-12-21",
+    "title": "Bot LLM usage attribution and read-only SQL tokens",
+    "summary": "Gateway requests from bot turns now record bot_id, bot_turn_id and routine_id on both the Paseo and container runtimes, summarized in the new bot_llm_usage view (tokens, request counts, model, turn kind, routine and timings). Account (/account#sql-tokens) also adds narrow read-only SQL tokens (isql_) accepted only on /api/sql through your read-only Postgres role, so external analytics consumers can query bots, turns, messages and transcripts without holding a fleet host key.",
+    "media": "bot-usage-and-readonly-sql-tokens.png",
+    "mediaAlt": "The Read-only SQL tokens section on Account (/account#sql-tokens) on a local instance with throwaway data: a form to create a named read-only SQL token with lifetime in days, above a table listing two active tokens (Analytics warehouse sync and Usage dashboard) with their prefixes, created, last-used and expiry timestamps, and Revoke buttons."
+  },
+  {
     "id": "bots-full-pdw-access",
     "released": "2026-12-21",
     "title": "Bots: full PDW access, simplified settings, and shared skill provenance",

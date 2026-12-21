@@ -120,19 +120,36 @@ func (a *app) read(h func(v viewer) http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// readOrHost is read, also serving a request with a host's key (Authorization: Bearer, as
-// `intelligence sql` sends) as the key's account: it reads through that account's read-only role,
-// exactly as the account's session would. A request with a key never falls back to a session.
-func (a *app) readOrHost(h func(v viewer) http.HandlerFunc) http.HandlerFunc {
+// readSQL is readOrHost, also accepting a narrow read-only SQL token (isql_) on /api/sql only.
+// The token runs queries through the account's own read-only Postgres role (RLS enforced, writes
+// refused) and is never accepted by any other route.
+func (a *app) readSQL(h func(v viewer) http.HandlerFunc) http.HandlerFunc {
 	session := a.read(h)
 	return func(w http.ResponseWriter, r *http.Request) {
-		if _, ok := bearerOf(r); !ok {
+		tok, ok := bearerOf(r)
+		if !ok {
 			session(w, r)
 			return
 		}
-		acct, _, ok := a.hostCaller(w, r)
-		if !ok {
-			return
+		var acct accounts.Account
+		if strings.HasPrefix(tok, accounts.SQLReadTokenPrefix) {
+			var err error
+			acct, _, err = a.store.AuthenticateSQLReadToken(r.Context(), tok)
+			if err != nil {
+				if errors.Is(err, accounts.ErrNoSession) || errors.Is(err, accounts.ErrKeyRevoked) {
+					workflowMessage(w, http.StatusUnauthorized, "bad, expired or revoked SQL token")
+					return
+				}
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			signedInAs(r, acct.ID)
+		} else {
+			var hostOK bool
+			acct, _, hostOK = a.hostCaller(w, r)
+			if !hostOK {
+				return
+			}
 		}
 		p, err := a.store.Reader(r.Context(), acct)
 		if err != nil {

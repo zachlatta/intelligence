@@ -10,6 +10,8 @@ import (
 	"log"
 	"net/http"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -185,4 +187,149 @@ func GatewayAgentEnv(addr, serverURL string, extra []string) (map[string]string,
 	env["ANTHROPIC_BASE_URL"] = "http://" + addr + "/anthropic"
 	env["ANTHROPIC_AUTH_TOKEN"] = GatewayRelayPlaceholder
 	return env, nil
+}
+
+// MintBotTurnGatewayToken mints a gateway token bound to a live Paseo bot turn placed on this
+// host (POST /api/v2/bot-turns/{id}/gateway-tokens with the host key).
+func MintBotTurnGatewayToken(client *http.Client, server string, keys *Keys) func(context.Context, string, GatewayTokenSpec) (string, time.Time, error) {
+	if client == nil {
+		client = &http.Client{Timeout: 30 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	}
+	return func(ctx context.Context, turnID string, spec GatewayTokenSpec) (string, time.Time, error) {
+		key, err := keys.Key(ctx)
+		if err != nil {
+			return "", time.Time{}, err
+		}
+		body, err := json.Marshal(spec)
+		if err != nil {
+			return "", time.Time{}, err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+			strings.TrimRight(server, "/")+"/api/v2/bot-turns/"+turnID+"/gateway-tokens", bytes.NewReader(body))
+		if err != nil {
+			return "", time.Time{}, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+key)
+		res, err := client.Do(req)
+		if err != nil {
+			return "", time.Time{}, err
+		}
+		defer func() { _ = res.Body.Close() }()
+		data, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+		if res.StatusCode != http.StatusCreated {
+			return "", time.Time{}, fmt.Errorf("bot turn gateway token: %s", res.Status)
+		}
+		var out struct {
+			Token     string    `json:"token"`
+			ExpiresAt time.Time `json:"expires_at"`
+		}
+		if err := json.Unmarshal(data, &out); err != nil {
+			return "", time.Time{}, errors.New("bot turn gateway token: unreadable answer")
+		}
+		return out.Token, out.ExpiresAt, nil
+	}
+}
+
+type botTurnTokenEntry struct {
+	turnID  string
+	token   string
+	minted  time.Time
+	expires time.Time
+	failed  time.Time
+}
+
+// BotGatewayTokens keeps the active Paseo bot turn's gateway token per bot in memory so the host's
+// loopback GatewayRelay can inject the current turn's igt_ even when a warm Paseo agent is reused
+// across turns.
+type BotGatewayTokens struct {
+	Spec    GatewayTokenSpec
+	Mint    func(ctx context.Context, turnID string, spec GatewayTokenSpec) (token string, expires time.Time, err error)
+	BotsDir string
+	Now     func() time.Time
+	Logf    func(format string, args ...any)
+
+	mu      sync.Mutex
+	entries map[string]*botTurnTokenEntry
+}
+
+func (b *BotGatewayTokens) now() time.Time {
+	if b.Now != nil {
+		return b.Now()
+	}
+	return time.Now()
+}
+
+func (b *BotGatewayTokens) logf(format string, args ...any) {
+	if b.Logf != nil {
+		b.Logf(format, args...)
+		return
+	}
+	log.Printf(format, args...)
+}
+
+// SetTurn records turnID as botID's active turn, replacing any cached token for an earlier turn.
+func (b *BotGatewayTokens) SetTurn(botID, turnID string) {
+	if b == nil || !botUUIDRe.MatchString(botID) || !botUUIDRe.MatchString(turnID) {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.entries == nil {
+		b.entries = map[string]*botTurnTokenEntry{}
+	}
+	if cur := b.entries[botID]; cur != nil && cur.turnID == turnID {
+		return
+	}
+	b.entries[botID] = &botTurnTokenEntry{turnID: turnID}
+}
+
+// Token returns a live igt_ for botID's active turn, minting or renewing it as needed. If no turn
+// is known in memory, it checks <BotsDir>/<botID>/.turn; if none is found, it returns
+// gatewayrelay.ErrNoBotTurn so the relay falls back to the host token.
+func (b *BotGatewayTokens) Token(ctx context.Context, botID string) (string, error) {
+	if b == nil || !botUUIDRe.MatchString(botID) {
+		return "", gatewayrelay.ErrNoBotTurn
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.entries == nil {
+		b.entries = map[string]*botTurnTokenEntry{}
+	}
+	e := b.entries[botID]
+	if e == nil && b.BotsDir != "" {
+		if raw, err := os.ReadFile(filepath.Join(b.BotsDir, botID, botTurnFile)); err == nil {
+			if tid := strings.TrimSpace(string(raw)); botUUIDRe.MatchString(tid) {
+				e = &botTurnTokenEntry{turnID: tid}
+				b.entries[botID] = e
+			}
+		}
+	}
+	if e == nil || e.turnID == "" {
+		return "", gatewayrelay.ErrNoBotTurn
+	}
+	now := b.now()
+	if e.token != "" && now.Before(e.minted.Add(e.expires.Sub(e.minted)/2)) {
+		return e.token, nil
+	}
+	good := e.token != "" && now.Before(e.expires.Add(-gatewayTokenMargin))
+	if good && !e.failed.IsZero() && now.Before(e.failed.Add(gatewayTokenRetry)) {
+		return e.token, nil
+	}
+	tok, exp, err := b.Mint(ctx, e.turnID, b.Spec)
+	if err == nil && (!strings.HasPrefix(tok, "igt_") || !exp.After(now)) {
+		err = errors.New("the server's answer holds no usable gateway token")
+	}
+	if err != nil {
+		e.failed = now
+		if good {
+			b.logf("bot %s turn %s gateway token: renewing: %v", botID, e.turnID, err)
+			return e.token, nil
+		}
+		// If the turn already ended or cannot mint, fall back to the host token rather than stalling.
+		return "", gatewayrelay.ErrNoBotTurn
+	}
+	e.token, e.minted, e.expires, e.failed = tok, now, exp, time.Time{}
+	return tok, nil
 }

@@ -21,8 +21,28 @@ import (
 
 func (a *app) botContainerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v2/bot-turns/{id}/credentials", a.hostWrite(a.mintBotTurnCredential))
+	mux.HandleFunc("POST /api/v2/bot-turns/{id}/gateway-tokens", a.hostWrite(a.mintBotTurnGatewayToken))
 	mux.HandleFunc("POST /api/v2/bot-turns/{id}/container", a.hostWrite(a.reportBotTurnContainer))
 	mux.HandleFunc("POST /api/bot-turns/{id}/finish", a.hostWrite(a.botTurnBound(a.botTurnFinish)))
+}
+
+// mintBotTurnGatewayToken is POST /api/v2/bot-turns/{id}/gateway-tokens {"providers", "routes",
+// "budget_usd", "cap_tokens", "ttl_seconds"} -> an igt_ bound to a live Paseo bot turn placed on
+// the calling host, so its gateway requests record bot_id, bot_turn_id and routine_id through the
+// same verified token path as container turns.
+func (a *app) mintBotTurnGatewayToken(acct accounts.Account, host string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var in gatewaySpecJSON
+		if !decodeJSON(w, r, &in) {
+			return
+		}
+		sec, g, err := a.runCreds.MintBotTurnGateway(r.Context(), acct.ID, host, r.PathValue("id"), in.spec())
+		if err != nil {
+			runCredentialError(w, err)
+			return
+		}
+		writeGatewayToken(w, sec, g)
+	}
 }
 
 // mintBotTurnCredential is POST /api/v2/bot-turns/{id}/credentials {"container_id", "generation",

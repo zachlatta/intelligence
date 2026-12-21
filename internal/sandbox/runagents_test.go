@@ -304,3 +304,22 @@ func TestExecPlanLeavesUnknownCLIsToTheClientGateway(t *testing.T) {
 		t.Fatalf("muse changed: %v %v %v %v", gotEnv, gotArgs, notes, err)
 	}
 }
+
+func TestRouteRunAgentRoutesBotWorkspaceThroughBotPrefix(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	const botID = "11111111-2222-4333-8444-555555555555"
+	ra := routed(now, "claude", "codex")
+	ra.BotWorkspaces = map[string]string{"wks_bot": botID}
+	env := []string{"PASEO_WORKSPACE_ID=wks_bot"}
+
+	outEnv, _, note := RouteRunAgent(env, []string{"claude"}, ra, now, relayUp)
+	if note != "" || !has(outEnv, "ANTHROPIC_BASE_URL=http://127.0.0.1:13128/bot/"+botID+"/anthropic") {
+		t.Fatalf("claude bot workspace: env=%v note=%q", outEnv, note)
+	}
+
+	_, outArgs, note := RouteRunAgent(env, []string{"codex", "exec"}, ra, now, relayUp)
+	if note != "" || !strings.Contains(strings.Join(outArgs, " "), "http://127.0.0.1:13128/bot/"+botID+"/openai/backend-api/codex") {
+		t.Fatalf("codex bot workspace: args=%v note=%q", outArgs, note)
+	}
+}
