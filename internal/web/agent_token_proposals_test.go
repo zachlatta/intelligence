@@ -169,6 +169,45 @@ func TestProposalSelfApprovalAndSelfEditRefused(t *testing.T) {
 	}
 }
 
+// TestProposalApproveRefusesSecretSlots: a run proposal that declares secret slots waits for Zach,
+// who may fill them as he approves it; a token or bot session never approves it (as batch approval
+// leaves it to be approved on its own), and the refusal is recorded.
+func TestProposalApproveRefusesSecretSlots(t *testing.T) {
+	t.Parallel()
+	h, _ := dbServer(t)
+	sendReport(t, h, wfReport())
+	key := keyOf(t, h, "host-1")
+	wf := agentTokenSignoffWorkflow(t, h, "/w/app")
+	_, turn := startedBotTurn(t, h, "slots-bot")
+	sessID := grantBotSession(t, h, key, turn, `{"op":"request","scope":"all","actions":["proposal-approve"],"ttl":"1d","reason":"Approve run proposals"}`)
+
+	body, _ := json.Marshal(map[string]any{
+		"operation": "run", "workflowId": wf, "summary": "Sync billing", "input": "Run billing sync", "proposedBy": "agent-other",
+		"secretSlots": []map[string]any{{"name": "Stripe API key", "purpose": "Read invoices"}},
+	})
+	r := call(t, anon(h), http.MethodPost, "/api/workflow-proposals", string(body), hostJSON(key))
+	if r.Code != http.StatusCreated {
+		t.Fatalf("propose with slots = %d %s", r.Code, r.Body)
+	}
+	var out struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(r.Body.Bytes(), &out); err != nil || out.ID == "" {
+		t.Fatalf("propose body = %s (%v)", r.Body, err)
+	}
+	if rec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+turn+"/proposals/"+out.ID+"/approve", `{}`, hostJSON(key)); rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "secret") {
+		t.Fatalf("approve proposal with secret slots = %d %s, want 403 naming the secret slots", rec.Code, rec.Body)
+	}
+	code, res := sqlPost(t, h, q(`SELECT effective_status FROM workflow_proposal_status WHERE id = `+sqlString(out.ID)))
+	if code != http.StatusOK || len(res.Rows) != 1 || res.Rows[0][0] != "pending" {
+		t.Fatalf("proposal after refused approve = %d %+v, want pending", code, res.Rows)
+	}
+	code, res = sqlPost(t, h, q(`SELECT count(*) FROM agent_approval_token_uses WHERE token_id = `+sqlString(sessID)+` AND proposal_id = `+sqlString(out.ID)+` AND NOT allowed`))
+	if code != http.StatusOK || len(res.Rows) != 1 || res.Rows[0][0] != float64(1) {
+		t.Fatalf("refusal uses = %d %+v, want 1", code, res.Rows)
+	}
+}
+
 // TestProposalPrivilegedApprovalPermission covers:
 //  5. Approving a workflow-change proposal is refused without the separate permission
 //     (proposal-approve-privileged) and allowed when it is granted.

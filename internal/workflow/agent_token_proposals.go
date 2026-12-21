@@ -738,13 +738,13 @@ func (e *Engine) ApproveProposalWithAgentToken(ctx context.Context, t AgentToken
 		var status, op, proposer, proposedBy, filedByAgentID, summary, input, host, repo string
 		var wid *string
 		var before, proposed []byte
-		var expired bool
+		var expired, hasSecretSlots bool
 		var rev int
 		err = tx.QueryRow(ctx, `SELECT status, operation, proposer, proposed_by, filed_by_agent_id, workflow_id::text, summary, input, host, repo,
-			before_state, proposed_state, expires_at <= $3, revision
+			before_state, proposed_state, expires_at <= $3, revision, coalesce(jsonb_array_length(secret_slots), 0) > 0
 			FROM workflow_proposals WHERE id = $1 AND account_id = $2 FOR UPDATE`, proposalID, cur.Account, e.Now()).Scan(
 			&status, &op, &proposer, &proposedBy, &filedByAgentID, &wid, &summary, &input, &host, &repo,
-			&before, &proposed, &expired, &rev)
+			&before, &proposed, &expired, &rev, &hasSecretSlots)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}
@@ -772,6 +772,10 @@ func (e *Engine) ApproveProposalWithAgentToken(ctx context.Context, t AgentToken
 		}
 		if edited {
 			return forbidden("an agent approval token or bot session cannot approve a proposal it edited itself")
+		}
+		if hasSecretSlots {
+			// Zach may fill declared secret slots as he approves; secrets stay with him.
+			return forbidden("this proposal declares secret slots: Zach approves it in Intelligence, where he can fill them")
 		}
 		if isPrivilegedProposal(op) && !cur.HasAction(AgentTokenProposalApprovePrivileged) {
 			return forbidden("approving a %s proposal (creating or changing a workflow, schedule, secret, or token) requires the separate %s permission", op, AgentTokenProposalApprovePrivileged)

@@ -65,7 +65,7 @@ time he allows (README, Agent approval tokens).
                                 approve a pending proposal in scope (needs proposal-approve;
                                 workflow/schedule/secret/token changes also need
                                 proposal-approve-privileged; never approves a proposal its own
-                                agent or bot filed or edited)
+                                agent or bot filed or edited, or one that declares secret slots)
   proposal reject   --proposal <id> --why <text>|@<file>|-
                                 reject a pending proposal in scope with a recorded reason
                                 (needs proposal-reject)

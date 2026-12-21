@@ -446,6 +446,9 @@ func (a *app) agentTokenRunAction(t workflow.AgentToken) http.HandlerFunc {
 	}
 }
 
+// errAmbiguousProposalRef is a proposal prefix that names more than one of the account's proposals.
+var errAmbiguousProposalRef = errors.New("ambiguous proposal prefix: give more characters of the proposal id")
+
 func (a *app) resolveProposalRef(ctx context.Context, account int64, ref string) (string, error) {
 	rows, err := a.cfg.DB.Query(ctx, `SELECT id::text FROM workflow_proposals
 		WHERE account_id = $1 AND id::text LIKE $2 || '%'
@@ -461,7 +464,7 @@ func (a *app) resolveProposalRef(ctx context.Context, account int64, ref string)
 	case len(ids) == 0:
 		return "", workflow.ErrNotFound
 	case len(ids) > 1 && ids[0] != ref:
-		return "", errors.New("ambiguous proposal prefix: give more characters of the proposal id")
+		return "", errAmbiguousProposalRef
 	}
 	return ids[0], nil
 }
@@ -487,7 +490,7 @@ func (a *app) agentTokenProposalAction(t workflow.AgentToken) http.HandlerFunc {
 		case errors.Is(err, workflow.ErrNotFound):
 			workflowMessage(w, http.StatusNotFound, "no such proposal in this account")
 			return
-		case err != nil && strings.Contains(err.Error(), "ambiguous"):
+		case errors.Is(err, errAmbiguousProposalRef):
 			workflowMessage(w, http.StatusBadRequest, err.Error())
 			return
 		case err != nil:

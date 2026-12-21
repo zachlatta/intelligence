@@ -3970,9 +3970,10 @@ and with `proposal-approve`, `proposal-reject`, `proposal-edit`, `proposal-withd
 (`all`, `repo`, `workflow`, or `workflows`, matched on the proposal's `workflow_id` and `repo`).
 Each proposal permission is off by default and shown as its own checkbox with a one-line risk note
 on `/agent-tokens`. A token or bot session never approves a proposal its own agent or bot filed or
-edited itself, never approves proposals that create or change a workflow, schedule, secret, or
-token unless Zach separately grants `proposal-approve-privileged` (run proposals are the main case
-and need only `proposal-approve`), never issues secrets or approves tokens, never answers a run
+edited itself, never approves a run proposal that declares secret slots (Zach approves it, and
+may fill them, in Intelligence), never approves proposals that create or change a workflow,
+schedule, secret, or token unless Zach separately grants `proposal-approve-privileged` (run
+proposals are the main case and need only `proposal-approve`), never issues secrets or approves tokens, never answers a run
 waiting on secrets, and never retries, cancels or moves a run: those stay with Zach in
 Intelligence. Every proposal edit records a new revision in `workflow_proposal_revisions` and
 resets any prior approval; every proposal action records which token or session acted, on Zach's
