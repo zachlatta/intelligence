@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -538,5 +539,109 @@ func TestLandRedeliveryControls(t *testing.T) {
 	res, err := h.m.Land(t.Context(), again)
 	if err != nil || res.Outcome != LandLanded || res.Receipt == nil || !res.Receipt.Replayed || h.eng.execs.Load() != 1 {
 		t.Fatalf("intact replay: %+v %v (execs %d)", res, err, h.eng.execs.Load())
+	}
+}
+
+// damageReceipt changes one field of a finished receipt's result on disk; with redigest, it also
+// seals the damage with a valid digest, as damage the digest cannot catch would look.
+func damageReceipt(t *testing.T, path string, redigest bool, damage func(res map[string]any)) {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rec map[string]any
+	if err := json.Unmarshal(b, &rec); err != nil {
+		t.Fatal(err)
+	}
+	damage(rec["result"].(map[string]any))
+	b, _ = json.Marshal(rec)
+	if redigest {
+		var typed landRecord
+		if err := json.Unmarshal(b, &typed); err != nil {
+			t.Fatal(err)
+		}
+		typed.Digest = landRecordDigest(typed)
+		b, _ = json.Marshal(typed)
+	}
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+var receiptDamage = map[string]func(map[string]any){
+	"branch":        func(r map[string]any) { r["branch"] = "other" },
+	"null check":    func(r map[string]any) { r["checks"].([]any)[0] = nil },
+	"checks_failed": func(r map[string]any) { r["outcome"] = LandChecksFailed },
+	"files -1":      func(r map[string]any) { r["files"] = -1 },
+}
+
+// A finished receipt damaged in one field is never trusted on replay: whether its digest catches
+// the damage or the damage is sealed with a valid digest, the replay is uncertain, runs nothing and
+// mints no token. An intact receipt replays its land.
+func TestLandDamagedReceiptIsUncertain(t *testing.T) {
+	t.Parallel()
+	for name, damage := range receiptDamage {
+		for _, redigest := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/redigest=%v", name, redigest), func(t *testing.T) {
+				h := newLandHost(t, "https://github.com/acme/app")
+				h.eng.exec = func(_ context.Context, _ []string, out string) (ExecResult, error) {
+					writeLand(t, out, pushedResult())
+					return ExecResult{}, nil
+				}
+				if first, err := h.m.Land(t.Context(), landReq(landCmd)); err != nil || first.Outcome != LandLanded {
+					t.Fatalf("first: %+v %v", first, err)
+				}
+				damageReceipt(t, filepath.Join(h.dir, "land", "7.json"), redigest, damage)
+				h.restart(t)
+				q := landReq(landCmd)
+				q.Redelivery = true
+				res, err := h.m.Land(t.Context(), q)
+				if err != nil || res.Outcome != LandUncertain || res.Pushed || res.Files != 0 || res.Landed != "" {
+					t.Fatalf("replay: %+v %v", res, err)
+				}
+				if h.eng.execs.Load() != 1 || h.tokens.Load() != 1 {
+					t.Fatalf("execs %d, tokens %d", h.eng.execs.Load(), h.tokens.Load())
+				}
+			})
+		}
+	}
+	h := newLandHost(t, "https://github.com/acme/app")
+	h.eng.exec = func(_ context.Context, _ []string, out string) (ExecResult, error) {
+		writeLand(t, out, pushedResult())
+		return ExecResult{}, nil
+	}
+	if _, err := h.m.Land(t.Context(), landReq(landCmd)); err != nil {
+		t.Fatal(err)
+	}
+	h.restart(t)
+	res, err := h.m.Land(t.Context(), landReq(landCmd))
+	if err != nil || res.Outcome != LandLanded || !res.Receipt.Replayed || res.Receipt.Branch != "main" || LandEvidenceProblem(res) != "" {
+		t.Fatalf("intact replay: %+v %v", res, err)
+	}
+}
+
+// Inconsistent current-protocol evidence, whatever the receipt says.
+func TestLandEvidenceRejectsInconsistentFields(t *testing.T) {
+	t.Parallel()
+	for name, mutate := range map[string]func(*LandResult){
+		"checks_failed that pushed": func(l *LandResult) { l.Outcome = LandChecksFailed },
+		"push_failed with a range": func(l *LandResult) {
+			l.Outcome, l.Pushed, l.Landed, l.Files, l.Deploy = LandPushFailed, false, "", 0, nil
+		},
+		"not_run with a landed commit": func(l *LandResult) {
+			l.Outcome, l.Pushed, l.Range, l.Files, l.Deploy = LandNotRun, false, "", 0, nil
+		},
+		"negative files":    func(l *LandResult) { l.Files = -1 },
+		"negative attempts": func(l *LandResult) { l.Attempts = -1 },
+		"invalid branch":    func(l *LandResult) { l.Branch, l.Receipt.Branch = "a..b", "a..b" },
+		"null check":        func(l *LandResult) { l.Checks = append(l.Checks, GateOutcome{}) },
+		"unknown result":    func(l *LandResult) { l.Checks[0].Result = "maybe" },
+	} {
+		l := validRedelivered()
+		mutate(&l)
+		if why := LandEvidenceProblem(l); why == "" {
+			t.Errorf("%s: taken as evidence", name)
+		}
 	}
 }

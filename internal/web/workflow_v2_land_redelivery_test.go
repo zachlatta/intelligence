@@ -274,3 +274,136 @@ func bumpGeneration(t *testing.T, dir string) {
 		t.Fatal(err)
 	}
 }
+
+// damageReceipt changes one field of the result in r's finished receipt for request id.
+func damageReceipt(t *testing.T, path string, damage func(map[string]any)) {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rec map[string]any
+	if err := json.Unmarshal(b, &rec); err != nil {
+		t.Fatal(err)
+	}
+	damage(rec["result"].(map[string]any))
+	b, _ = json.Marshal(rec)
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+const deployGates = "checks:\n" +
+	"  - {name: readme, run: test -f README.md}\n" +
+	"  - {name: public, run: '! git log --format=%B \"$INTELLIGENCE_LAND_RANGE\" | grep -q PRIVATE', public: true}\n" +
+	"deploy_version_url: https://deploy.example.com/version\n"
+
+// A real rebased push whose reply is withheld, then a receipt damaged in one field and a
+// redelivery: the server records it uncertain, never a push and never "nothing was pushed"; the
+// land does not run again, no deploy is verified, and reconciliation goes on. The intact receipt
+// replays the land.
+func TestV2LandDamagedReceiptIsUncertain(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"branch", "null check", "checks_failed", "files -1", "intact"} {
+		t.Run(name, func(t *testing.T) {
+			g, runs := landRigWith(t, 1, deployGates)
+			a := runs[0]
+			seedMove(t, g, "other.txt")
+			before := g.remoteGit("rev-parse", "main")
+			c := g.pushUnheard(a)
+			var args hostclient.RunContainerLandArgs
+			_ = json.Unmarshal(c.Args, &args)
+			path := filepath.Join(g.runDir(a), "land", jsonName(args.RequestID))
+			switch name {
+			case "branch":
+				damageReceipt(t, path, func(r map[string]any) { r["branch"] = "other" })
+			case "null check":
+				damageReceipt(t, path, func(r map[string]any) { r["checks"].([]any)[0] = nil })
+			case "checks_failed":
+				damageReceipt(t, path, func(r map[string]any) { r["outcome"] = runner.LandChecksFailed })
+			case "files -1":
+				damageReceipt(t, path, func(r map[string]any) { r["files"] = -1 })
+			}
+			l := g.redeliver(c, g.restartedHost())
+			if err := g.h.srv.wf.ReconcileLand(t.Context()); err != nil {
+				t.Fatalf("reconcile: %v", err)
+			}
+			q := g.landRequest(c.ID)
+			if g.eng.lands.Load() != 1 {
+				t.Fatalf("%d land execs", g.eng.lands.Load())
+			}
+			if got := g.remoteGit("rev-list", "--count", before+"..main"); got != "1" {
+				t.Fatalf("main gained %s commits", got)
+			}
+			verifications := g.count(`SELECT count(*) FROM repo_deploy_verifications`)
+			if name == "intact" {
+				if l.Outcome != runner.LandLanded || q.status != "landed" || q.pushed == nil || !*q.pushed || verifications != 1 {
+					t.Fatalf("intact: %+v %+v (%d verifications)", l, q, verifications)
+				}
+				return
+			}
+			if l.Outcome != runner.LandUncertain || l.Pushed || q.status != "uncertain" || q.pushed != nil || q.landed != "" || q.files != nil {
+				t.Fatalf("damaged: %+v %+v", l, q)
+			}
+			if verifications != 0 {
+				t.Fatal("a damaged receipt started a deploy verification")
+			}
+			if msg := g.lastMessageTo(a.orch, "Landing %"); strings.Contains(msg, "This land pushed nothing") || strings.Contains(msg, "again to retry it") || !strings.Contains(msg, "may or may not have pushed") {
+				t.Fatalf("told %q", msg)
+			}
+			if n := g.count(`SELECT count(*) FROM repo_land_leases WHERE released_at IS NULL`); n != 0 {
+				t.Fatalf("%d leases held", n)
+			}
+		})
+	}
+}
+
+// The server rejects inconsistent current-protocol payloads bound by a valid, replayed receipt,
+// with no digest to catch them: each is uncertain, stores nothing invalid, and reconciliation
+// completes.
+func TestV2LandServerRejectsInconsistentReplays(t *testing.T) {
+	t.Parallel()
+	g, runs := landRigWith(t, 1, deployGates)
+	a := runs[0]
+	sha := a.commit(t, "change a", map[string]string{"a.txt": "a\n"})
+	if code, out := g.sockMove(a.id, a.orch, `{"move":"next","summary":"built it"}`); code != http.StatusOK {
+		t.Fatalf("into land: %d %s", code, out)
+	}
+	base := g.remoteGit("rev-parse", "main")
+	pushed := strings.Repeat("e", 40)
+	for _, tc := range []struct {
+		name   string
+		mutate func(*runner.LandResult)
+	}{
+		{"branch differs from the receipt", func(l *runner.LandResult) { l.Branch = "other" }},
+		{"invalid branch", func(l *runner.LandResult) { l.Branch, l.Receipt.Branch = "a..b", "a..b" }},
+		{"null check", func(l *runner.LandResult) { l.Checks = append(l.Checks, runner.GateOutcome{}) }},
+		{"checks_failed that pushed", func(l *runner.LandResult) { l.Outcome = runner.LandChecksFailed }},
+		{"files -1", func(l *runner.LandResult) { l.Files = -1 }},
+		{"attempts -1", func(l *runner.LandResult) { l.Attempts = -1 }},
+	} {
+		c := g.heldLand(a, "", nil)
+		cmds, err := g.reg.Claim(t.Context(), "host-a", fleet.ClaimOptions{Replay: true}, time.Now())
+		if err != nil || len(cmds) != 1 {
+			t.Fatalf("%s: redelivery %+v %v", tc.name, cmds, err)
+		}
+		rc := receiptFor(t, cmds[0])
+		rc.Replayed = true
+		l := runner.LandResult{Outcome: runner.LandLanded, Sha: sha, Base: base, Landed: pushed, Range: base + ".." + pushed, Pushed: true,
+			Protocol: runner.LandProtocol, Branch: "main", Rechecked: true, Attempts: 1, Files: 1, Receipt: rc,
+			Deploy: &runner.DeployConfig{VersionURL: "https://deploy.example.com/version"},
+			Checks: []runner.GateOutcome{{Name: "readme", Required: true, Result: runner.GatePass}}}
+		tc.mutate(&l)
+		g.reportLand(cmds[0], l)
+		if err := g.h.srv.wf.ReconcileLand(t.Context()); err != nil {
+			t.Fatalf("%s: reconcile: %v", tc.name, err)
+		}
+		q := g.landRequest(c.ID)
+		if q.status != "uncertain" || q.pushed != nil || q.landed != "" || q.files != nil || q.rng != nil {
+			t.Fatalf("%s: %+v", tc.name, q)
+		}
+	}
+	if n := g.count(`SELECT count(*) FROM repo_deploy_verifications`); n != 0 {
+		t.Fatal("an inconsistent payload started a deploy verification")
+	}
+}

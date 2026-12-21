@@ -119,7 +119,7 @@ func RunLand(ctx context.Context, env []string, repo string, o LandOptions) (Lan
 	res.Protocol, res.Branch = LandProtocol, o.Branch
 	if err != nil || !res.Pushed {
 		// Nothing of this land's is on the branch: no range, files or deploy of its own.
-		res.Files, res.Renamed, res.Deploy = 0, nil, nil
+		res.Range, res.Files, res.Renamed, res.Deploy = "", 0, nil, nil
 	}
 	return res, err
 }

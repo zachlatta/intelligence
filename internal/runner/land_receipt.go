@@ -2,6 +2,8 @@ package runner
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -82,6 +84,22 @@ type landRecord struct {
 	StartedAt  time.Time   `json:"startedAt"`
 	FinishedAt *time.Time  `json:"finishedAt,omitempty"`
 	Result     *LandResult `json:"result,omitempty"`
+	// Branch is the branch the finished land ran on, bound here rather than read back from Result.
+	Branch string `json:"branch,omitempty"`
+	// Digest seals the rest (landRecordDigest): a receipt that does not match it is damaged, and is
+	// trusted no more than one that cannot be read.
+	Digest string `json:"digest"`
+}
+
+// landRecordVersion is the receipt format this host writes and trusts.
+const landRecordVersion = 2
+
+// landRecordDigest is the SHA-256 of rec's canonical JSON without its digest.
+func landRecordDigest(rec landRecord) string {
+	rec.Digest = ""
+	b, _ := json.Marshal(rec)
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
 }
 
 var landCommandRE = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
@@ -105,7 +123,7 @@ func readLandRecord(path string) (landRecord, error) {
 		return rec, fmt.Errorf("the receipt is not JSON: %w", err)
 	}
 	switch {
-	case rec.Version != 1:
+	case rec.Version != landRecordVersion:
 		return rec, fmt.Errorf("the receipt has version %d", rec.Version)
 	case rec.State != landStarted && rec.State != landFinished:
 		return rec, fmt.Errorf("the receipt has state %q", rec.State)
@@ -113,13 +131,42 @@ func readLandRecord(path string) (landRecord, error) {
 		return rec, errors.New("the finished receipt has no result")
 	case rec.Binding.RequestID <= 0 || !shaRE.MatchString(rec.Binding.Sha):
 		return rec, errors.New("the receipt binds no request")
+	case rec.Digest == "" || rec.Digest != landRecordDigest(rec):
+		return rec, errors.New("the receipt does not match its digest: it was damaged")
+	}
+	if rec.State == landFinished {
+		if why := replayProblem(rec); why != "" {
+			return rec, errors.New("the receipt's result is not consistent: " + why)
+		}
 	}
 	return rec, nil
 }
 
+// replayProblem says what in a finished receipt's result cannot be replayed as it is ("" none): a
+// result for another commit or branch than the receipt binds, one the host would not report as it
+// is, or one that contradicts itself.
+func replayProblem(rec landRecord) string {
+	res := *rec.Result
+	switch {
+	case res.Sha != rec.Binding.Sha:
+		return "its result is for another commit"
+	case res.Branch != rec.Branch:
+		return "its result names another branch than the receipt"
+	case res.Protocol != LandProtocol:
+		return "its result is not a current one"
+	}
+	if c := checkLandResult(res); c.Outcome != res.Outcome || c.Pushed != res.Pushed {
+		return "its result is not one the host reports as it is"
+	}
+	rb := rec.Binding
+	rb.Branch = rec.Branch
+	res.Receipt = &rb
+	return LandEvidenceProblem(res)
+}
+
 // writeLandRecord writes rec, durably, through a temporary file renamed into place.
 func writeLandRecord(path string, rec landRecord) error {
-	rec.Version = 1
+	rec.Version = landRecordVersion
 	if rec.Result != nil {
 		kept := *rec.Result
 		kept.Receipt = nil
@@ -130,7 +177,9 @@ func writeLandRecord(path string, rec landRecord) error {
 			kept.Checks = append(kept.Checks, c)
 		}
 		rec.Result = &kept
+		rec.Branch = kept.Branch
 	}
+	rec.Digest = landRecordDigest(rec)
 	b, err := json.Marshal(rec)
 	if err != nil {
 		return err
@@ -292,7 +341,7 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 	case rerr == nil && rec.State == landFinished && rec.Result != nil:
 		res := *rec.Result
 		rb := b
-		rb.Branch, rb.Replayed = res.Branch, true
+		rb.Branch, rb.Replayed = rec.Branch, true // the branch the receipt binds
 		res.Receipt = &rb
 		return res, nil
 	case rerr == nil:
@@ -429,6 +478,26 @@ func checkLandResult(l LandResult) LandResult {
 // rechecked with at least one required check, every one of which passed, or says why it did not
 // recheck. Optional checks may fail, and a recheck may hold only optional ones.
 func LandEvidenceProblem(l LandResult) string {
+	switch {
+	case l.Files < 0:
+		return "a negative number of files"
+	case l.Attempts < 0:
+		return "a negative number of tries"
+	case l.Branch != "" && !ValidBranch(l.Branch):
+		return "an invalid branch name"
+	case l.Outcome != LandLanded && (l.Pushed || l.Range != "" || l.Files != 0 || l.Deploy != nil):
+		return "a " + l.Outcome + " result with a push, a range, files or a deploy"
+	case l.Outcome != LandLanded && l.Outcome != LandAlreadyLanded && l.Landed != "":
+		return "a " + l.Outcome + " result with a landed commit"
+	}
+	for _, c := range l.Checks {
+		switch {
+		case c.Name == "":
+			return "a check outcome with no name"
+		case c.Result != GatePass && c.Result != GateFail && c.Result != GateTimeout && c.Result != GateSkipped && c.Result != GateError:
+			return fmt.Sprintf("check %q has an unknown result %q", c.Name, c.Result)
+		}
+	}
 	if l.InFlight && l.Outcome != LandUncertain {
 		return "a finished " + l.Outcome + " result says it may still be in flight"
 	}

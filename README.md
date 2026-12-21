@@ -3438,6 +3438,12 @@ their land steps are unchanged.
   sent more than once only as the host's replay of its first delivery's receipt, or for a command
   it never sent. The receipt binds the result to the request, command, run,
   generation, repository, branch, commit and attestation, and keeps no credential or check output.
+  A SHA-256 digest seals it, and the branch is bound in it rather than read back from the result:
+  a finished receipt that does not match its digest, or whose result is for another commit or
+  branch or contradicts itself, is trusted no more than an unreadable one (`uncertain`, nothing
+  runs). The evidence rules also refuse negative counts, an invalid branch, a check outcome with no
+  name or an unknown result, and any outcome but landed with a push, a range, files or a deploy;
+  a result taken as uncertain stores none of what it claimed.
   The server takes a result as landed only when its receipt is this request's and command's, it
   pushed, its landed commit differs from its base and its range is `base..landed`, and it rechecked
   or says why not; an older host's (no receipt) only when it landed a commit apart from its base

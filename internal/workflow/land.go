@@ -668,7 +668,9 @@ func (e *Engine) finishLand(ctx context.Context, c fleet.Command, res hostclient
 		var rng, branch, skipped *string
 		var files *int
 		if l != nil && l.Sha == q.Sha {
-			q.Attempts, q.Rechecked = l.Attempts, l.Rechecked
+			// Only what the verdict took is kept, and only values the table accepts: a result taken as
+			// uncertain keeps its receipt and tries, nothing it claimed.
+			q.Attempts, q.Rechecked = max(l.Attempts, 0), l.Rechecked && status != landUncertain
 			if commitRe.MatchString(l.Base) {
 				q.BaseSha = l.Base
 			}
@@ -678,7 +680,7 @@ func (e *Engine) finishLand(ctx context.Context, c fleet.Command, res hostclient
 			if l.Receipt != nil {
 				receipt, _ = json.Marshal(l.Receipt)
 			}
-			if l.Protocol >= runner.LandProtocol {
+			if l.Protocol >= runner.LandProtocol && status != landUncertain {
 				// What a current runner proved, its checks' outputs left out (detail has the failing ones).
 				kept := make([]runner.GateOutcome, 0, len(l.Checks))
 				for _, ck := range l.Checks {
@@ -687,10 +689,13 @@ func (e *Engine) finishLand(ctx context.Context, c fleet.Command, res hostclient
 				}
 				checks, _ = json.Marshal(kept)
 				b, sk := l.Branch, l.RecheckSkipped
-				branch, skipped = &b, &sk
+				if runner.ValidBranch(b) {
+					branch = &b
+				}
+				skipped = &sk
 				empty, n := "", 0
 				rng, files = &empty, &n
-				if v.pushed != nil && *v.pushed {
+				if v.pushed != nil && *v.pushed && l.Files >= 0 {
 					rg, f := l.Range, l.Files
 					rng, files = &rg, &f
 					if l.Deploy != nil {
@@ -953,6 +958,9 @@ func judgeLandResult(c fleet.Command, q landRequest, args hostclient.RunContaine
 	}
 	if l.Receipt == nil {
 		// An older host: its landed result did not say whether it pushed, and binds nothing.
+		if l.Files < 0 || l.Attempts < 0 {
+			return unsure("the host's result has a negative count: the land may or may not have pushed")
+		}
 		switch l.Outcome {
 		case runner.LandLanded:
 			if commitRe.MatchString(l.Base) && commitRe.MatchString(l.Landed) && l.Landed != l.Base && l.Range == l.Base+".."+l.Landed {
