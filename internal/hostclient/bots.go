@@ -74,7 +74,7 @@ type BotFile struct {
 }
 
 // BotTurnStartArgs start a bot's turn: its Files are written into its directory (and its other
-// workspace files there removed), then ReuseAgentID, the bot's warm agent, gets TurnPrompt, unless
+// workspace files and instruction shadows there removed), then ReuseAgentID, the bot's warm agent, gets TurnPrompt, unless
 // the turn is isolated, the agent is gone or errored, or it runs another provider or model; else
 // a new agent starts there with Prompt (the whole bot prompt).
 type BotTurnStartArgs struct {
@@ -609,8 +609,16 @@ func writeBotFile(dir, rel, content string) error {
 	return werr
 }
 
+// BotInstructionShadows are the files in a bot's directory that stop its agent loading AGENTS.md
+// there: Claude Code's CLAUDE.md and CLAUDE.local.md, and Codex's AGENTS.override.md. The bot
+// prompt leaves AGENTS.md to the agent only when none of them is a bot file, so the host keeps
+// them exactly as the turn sends them: one left from an earlier turn, a deleted bot file or one
+// the agent wrote itself, is removed, never to hide AGENTS.md from an agent that is not given it.
+var BotInstructionShadows = []string{"CLAUDE.md", "CLAUDE.local.md", "AGENTS.override.md"}
+
 // materializeBotFiles makes dir's workspace files exactly files: each is written, and a workspace
-// file (BotWorkspaceKind) the server no longer has is removed. Anything else there stays.
+// file (BotWorkspaceKind) or instruction shadow (BotInstructionShadows) the turn did not send is
+// removed. Anything else there stays.
 func materializeBotFiles(dir string, files []BotFile) error {
 	want := map[string]bool{}
 	for _, f := range files {
@@ -621,6 +629,18 @@ func materializeBotFiles(dir string, files []BotFile) error {
 			return err
 		}
 		want[f.Path] = true
+	}
+	for _, name := range BotInstructionShadows {
+		st, err := os.Lstat(filepath.Join(dir, name))
+		if want[name] || errors.Is(err, fs.ErrNotExist) || err == nil && st.IsDir() {
+			continue // sent, absent or a directory (no instructions)
+		}
+		if err != nil {
+			return err
+		}
+		if err := os.Remove(filepath.Join(dir, name)); err != nil {
+			return err
+		}
 	}
 	return walkBotWorkspace(dir, func(rel string, d fs.DirEntry) error {
 		if want[rel] || !d.Type().IsRegular() {

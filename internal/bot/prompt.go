@@ -45,7 +45,10 @@ var runtimeLoadedFiles = map[string][]struct {
 	"codex":       {{path: "AGENTS.md", shadows: []string{"AGENTS.override.md"}}},
 }
 
-// runtimeLoads says whether the turn's agent loads bot file path by itself from its directory.
+// runtimeLoads says whether the turn's agent loads bot file path by itself from its directory: it
+// is written there, and no shadow of it is a bot file or written there. A shadow the turn could
+// not write keeps path in the prompt all the same (the host removes any older copy of it,
+// hostclient.BotInstructionShadows, so the agent may then get path twice, but never not at all).
 func (in PromptInput) runtimeLoads(path string) bool {
 	inDir := func(p string) bool {
 		if in.InDirectory != nil {
@@ -54,9 +57,13 @@ func (in PromptInput) runtimeLoads(path string) bool {
 		_, ok := in.Files[p]
 		return ok
 	}
+	shadowed := func(p string) bool {
+		_, ok := in.Files[p]
+		return ok || inDir(p)
+	}
 	for _, f := range runtimeLoadedFiles[in.Provider] {
 		if f.path == path {
-			return inDir(path) && !slices.ContainsFunc(f.shadows, inDir)
+			return inDir(path) && !slices.ContainsFunc(f.shadows, shadowed)
 		}
 	}
 	return false

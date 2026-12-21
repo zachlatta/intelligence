@@ -446,3 +446,56 @@ func TestBotTurnStartRefusesTooManyAttachments(t *testing.T) {
 		t.Fatal("a turn with too many attachments parsed")
 	}
 }
+
+// A file that stops an agent loading AGENTS.md (BotInstructionShadows) is in the bot's directory
+// only when the turn sends it: one left from an earlier turn, a deleted bot file or one the agent
+// wrote itself, is removed. Any other file there stays.
+func TestMaterializeBotFilesRemovesLeftoverInstructionShadows(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	for _, name := range append([]string{"scratch.txt"}, BotInstructionShadows...) {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("left from an earlier turn"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := materializeBotFiles(dir, []BotFile{{Path: "AGENTS.md", Content: "Example rules."}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range BotInstructionShadows {
+		if _, err := os.Lstat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Errorf("leftover %s was not removed: %v", name, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, "scratch.txt")); err != nil {
+		t.Errorf("an unrelated file was removed: %v", err)
+	}
+
+	// Sent, they are written and kept.
+	var sent []BotFile
+	for _, name := range BotInstructionShadows {
+		sent = append(sent, BotFile{Path: name, Content: "Sent " + name})
+	}
+	if err := materializeBotFiles(dir, sent); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range BotInstructionShadows {
+		if b, err := os.ReadFile(filepath.Join(dir, name)); err != nil || string(b) != "Sent "+name {
+			t.Errorf("sent %s = %q, %v", name, b, err)
+		}
+	}
+}
+
+// A directory at a shadow's name is no instruction file: it stays, and the turn still starts.
+func TestMaterializeBotFilesLeavesADirectoryAtAShadowsName(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "CLAUDE.md", "notes"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := materializeBotFiles(dir, nil); err != nil {
+		t.Fatalf("materialize: %v", err)
+	}
+	if st, err := os.Stat(filepath.Join(dir, "CLAUDE.md")); err != nil || !st.IsDir() {
+		t.Fatalf("the directory went: %v", err)
+	}
+}

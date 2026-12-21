@@ -5,6 +5,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/zachlatta/intelligence/internal/hostclient"
 )
 
 // The bot prompt tells every bot how to manage workflow runs itself: ask the owner once for an
@@ -235,6 +237,7 @@ func TestPromptSendsEachBotInstructionFileOnce(t *testing.T) {
 		extra    map[string]string // other bot files in the directory
 		notSent  []string          // bot files the turn did not write into the directory
 		agentsIn map[string]bool   // providers whose prompt must carry AGENTS.md
+		twiceOn  string            // the provider that may get AGENTS.md twice: never none
 	}{
 		{name: "identity files only", agentsIn: map[string]bool{"example": true, "": true}},
 		{name: "a CLAUDE.md", extra: map[string]string{"CLAUDE.md": "Claude file marker."},
@@ -247,6 +250,14 @@ func TestPromptSendsEachBotInstructionFileOnce(t *testing.T) {
 			agentsIn: map[string]bool{"example": true, "": true}},
 		{name: "AGENTS.md not written", notSent: []string{"AGENTS.md"},
 			agentsIn: map[string]bool{"antigravity": true, "claude": true, "codex": true, "example": true, "": true}},
+		// A shadow the turn could not write (the host then removes any old copy, so the agent loads
+		// AGENTS.md too): the prompt keeps AGENTS.md all the same, rather than risk a stale shadow.
+		{name: "a CLAUDE.md not written", extra: map[string]string{"CLAUDE.md": "Claude file marker."}, notSent: []string{"CLAUDE.md"},
+			agentsIn: map[string]bool{"claude": true, "example": true, "": true}, twiceOn: "claude"},
+		{name: "a CLAUDE.local.md not written", extra: map[string]string{"CLAUDE.local.md": "Claude local marker."}, notSent: []string{"CLAUDE.local.md"},
+			agentsIn: map[string]bool{"claude": true, "example": true, "": true}, twiceOn: "claude"},
+		{name: "an AGENTS.override.md not written", extra: map[string]string{"AGENTS.override.md": "Override marker."}, notSent: []string{"AGENTS.override.md"},
+			agentsIn: map[string]bool{"codex": true, "example": true, "": true}, twiceOn: "codex"},
 	}
 	for _, c := range cases {
 		files := maps.Clone(identity)
@@ -271,7 +282,7 @@ func TestPromptSendsEachBotInstructionFileOnce(t *testing.T) {
 					seen += "\n" + files[f]
 				}
 				for path, content := range identity {
-					if n := strings.Count(seen, content); n != 1 {
+					if n := strings.Count(seen, content); n != 1 && (n != 2 || path != "AGENTS.md" || provider != c.twiceOn) {
 						t.Errorf("%s, provider %q, runtime %s: %s reaches the model %d times, want once", c.name, provider, runtime, path, n)
 					}
 				}
@@ -305,6 +316,21 @@ func TestPromptBytesSavedWhenTheRuntimeLoadsAgentsMD(t *testing.T) {
 		}
 		if !strings.Contains(after, "AGENTS.md") {
 			t.Errorf("%s: the prompt no longer says where AGENTS.md is", provider)
+		}
+	}
+}
+
+// The host removes a leftover of every file that stops an agent loading AGENTS.md, so none lingers
+// from an earlier turn to shadow it while the prompt leaves AGENTS.md out.
+func TestHostRemovesEveryAgentsMDShadow(t *testing.T) {
+	t.Parallel()
+	for provider, files := range runtimeLoadedFiles {
+		for _, f := range files {
+			for _, sh := range f.shadows {
+				if !slices.Contains(hostclient.BotInstructionShadows, sh) {
+					t.Errorf("%s: %s shadows %s but hostclient.BotInstructionShadows lacks it", provider, sh, f.path)
+				}
+			}
 		}
 	}
 }

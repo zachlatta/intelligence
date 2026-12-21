@@ -5180,7 +5180,9 @@ turn settling asks for the next as soon as it is due:
 - **On the host.** `bot_turn_start` writes the bot's files into its own directory,
   `~/.local/share/intelligence/bots/<bot id>` (mode 0700; `hostclient.Watcher.BotsDir`), refusing
   any path that is absolute, hidden, has `..` or passes through a symlink, and removes workspace
-  files the bot no longer has; it writes the turn's id to `.turn`. The directory is a Paseo
+  files the bot no longer has and any `CLAUDE.md`, `CLAUDE.local.md` or `AGENTS.override.md` the
+  turn did not send (left from an earlier turn or written by the agent, one would stop its agent
+  loading `AGENTS.md`); it writes the turn's id to `.turn`. The directory is a Paseo
   directory workspace: no Git repository. Unless the turn is isolated (`isolatedSession`), the
   warm agent (for a chat turn, its thread's last succeeded chat turn's, so a routine never evicts
   it; for a routine sharing the bot's session, the bot's last succeeded turn's; on the same host,
@@ -5193,8 +5195,9 @@ turn settling asks for the next as soon as it is due:
   (12,000) (but not `AGENTS.md` when the turn's provider, a model group's choice included, loads it
   from the bot's directory as its project instructions: Claude Code, Codex and Antigravity do, so
   a one-line note stands in for it and it reaches the model once; it stays when the turn could not
-  write it there, or when a bot file there stops the agent loading it: Claude Code's `CLAUDE.md`
-  or `CLAUDE.local.md`, Codex's `AGENTS.override.md`), an index of its own skills,
+  write it there, or when the bot has a file that stops the agent loading it, written there this
+  turn or not: Claude Code's `CLAUDE.md` or `CLAUDE.local.md`, Codex's `AGENTS.override.md`), an
+  index of its own skills,
   pages and recent memory, the rules (its memory, skills
   and pages stay in its own files; shared skills only through `pdw call skills__skill_search` and
   `skills__skill_read`, never `skill_write`, `skill_edit` or `skill_delete`), the `intelligence
