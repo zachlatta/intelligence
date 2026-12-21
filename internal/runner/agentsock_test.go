@@ -2,13 +2,19 @@ package runner
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/zachlatta/intelligence/internal/paseo"
+	"github.com/zachlatta/intelligence/internal/paseo/paseotest"
 )
 
 // The agent socket adds the host key (and, for git-credential, the run credential) host-side, so
@@ -178,14 +184,278 @@ func TestAgentSocketStampsHeadOnGateMoves(t *testing.T) {
 		t.Errorf("ran %v", eng.argv)
 	}
 
-	agents, ok := DecodeRunAgents(EncodeRunAgents([]RunAgent{{ID: "a", Parent: "o"}}))
-	if !ok || len(agents) != 1 || agents[0].Parent != "o" {
+	agents, ok := DecodeRunAgents(EncodeRunAgents([]RunAgent{{ID: "a", Parent: "o", Archived: true}}))
+	if !ok || len(agents) != 1 || agents[0].Parent != "o" || !agents[0].Archived {
 		t.Errorf("round trip %+v %v", agents, ok)
 	}
-	for _, bad := range []string{"", "!!", EncodeRunAgents([]RunAgent{{ID: ""}})} {
+	for _, bad := range []string{
+		"",
+		"!!",
+		EncodeRunAgents([]RunAgent{{ID: ""}}),
+		EncodeRunAgents([]RunAgent{{ID: "dup", Parent: "o"}, {ID: "dup", Parent: "other"}}),
+		base64.RawURLEncoding.EncodeToString([]byte(`[{"id":"a"}]{}`)),
+		base64.RawURLEncoding.EncodeToString([]byte(`[{"id":"` + strings.Repeat("x", 201) + `"}]`)),
+	} {
 		if _, ok := DecodeRunAgents(bad); ok {
 			t.Errorf("decoded %q", bad)
 		}
+	}
+	// Over-limit inventory must be refused rather than silently truncated.
+	over := make([]RunAgent, maxRunAgents+1)
+	for i := range over {
+		over[i] = RunAgent{ID: fmt.Sprintf("a-%03d", i)}
+	}
+	if enc := EncodeRunAgents(over); enc != "" {
+		t.Errorf("EncodeRunAgents truncated %d agents instead of refusing", len(over))
+	}
+	rawOver, _ := json.Marshal(over)
+	if _, ok := DecodeRunAgents(base64.RawURLEncoding.EncodeToString(rawOver)); ok {
+		t.Errorf("DecodeRunAgents accepted %d agents (> %d)", len(over), maxRunAgents)
+	}
+}
+
+// Pre-transition session metadata sync runs BEFORE a stamped move (review, next, done, etc.),
+// reuses the validated live+archived roster (including native Gemini plugin-session decoding),
+// bounds the extra time, keeps failure diagnostics generic, retains heartbeat/checkpoint retries
+// on refusal or timeout, and preserves move authorization and outcomes.
+func TestAgentSocketPreTransitionSessionSync(t *testing.T) {
+	t.Parallel()
+	const (
+		runID     = "11111111-2222-3333-4444-555555555555"
+		sessOrch  = "11111111-1111-4111-8111-111111111111"
+		sessBuild = "22222222-2222-4222-8222-222222222222"
+		sessRev   = "33333333-3333-4333-8333-333333333333"
+	)
+
+	type mode int
+	const (
+		syncOK mode = iota
+		syncRefuse
+		syncTimeout
+	)
+
+	for _, tc := range []struct {
+		name string
+		m    mode
+	}{
+		{"success", syncOK},
+		{"refusal", syncRefuse},
+		{"timeout", syncTimeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			daemon := paseotest.New(t, "test-tok")
+			orch := paseotest.Agent("orch-1", "ws", "running")
+			orch["provider"] = "antigravity"
+			orch["labels"] = map[string]any{}
+			orch["persistence"] = map[string]any{
+				"sessionId": `plugin:{"version":1,"data":{"sessionId":"` + sessOrch + `"}}`,
+				"metadata":  map[string]any{"secret": "never-logged"},
+			}
+			builder := paseotest.Agent("builder-1", "ws", "closed")
+			builder["provider"] = "codex"
+			builder["labels"] = map[string]any{"paseo.parent-agent-id": "orch-1"}
+			builder["archivedAt"] = "2026-12-20T12:00:00.000Z"
+			builder["persistence"] = map[string]any{"sessionId": sessBuild}
+			daemon.SetAgents(orch, builder)
+
+			var mu sync.Mutex
+			var order []string
+			var syncedAgents []agentSession
+			var stampedHeader string
+			failNextSync := tc.m == syncRefuse || tc.m == syncTimeout
+
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				b, _ := io.ReadAll(r.Body)
+				mu.Lock()
+				switch r.URL.Path {
+				case "/api/v2/runs/" + runID + "/container/agent-sessions":
+					order = append(order, "agent-sessions")
+					fail := failNextSync
+					mu.Unlock()
+					if fail && tc.m == syncTimeout {
+						select {
+						case <-time.After(500 * time.Millisecond):
+						case <-r.Context().Done():
+						}
+						return
+					}
+					if fail && tc.m == syncRefuse {
+						w.WriteHeader(http.StatusInternalServerError)
+						_, _ = io.WriteString(w, `{"error":"secret-upstream-detail-never-log"}`)
+						return
+					}
+					var rep agentSessionsReport
+					_ = json.Unmarshal(b, &rep)
+					mu.Lock()
+					syncedAgents = rep.Agents
+					mu.Unlock()
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, `{"run_id":"`+runID+`","recorded":2}`)
+				case "/api/workflow-runs/" + runID + "/moves":
+					order = append(order, "moves")
+					stampedHeader = r.Header.Get(AgentsHeader)
+					mu.Unlock()
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, `{"message":"ok"}`)
+				default:
+					mu.Unlock()
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			t.Cleanup(upstream.Close)
+
+			var logMu sync.Mutex
+			var logs []string
+			m := &Manager{
+				cfg: HostConfig{
+					Server:             upstream.URL,
+					Key:                func() (string, error) { return "host-key", nil },
+					Client:             upstream.Client(),
+					SessionSyncTimeout: 80 * time.Millisecond,
+					Logf: func(f string, a ...any) {
+						logMu.Lock()
+						logs = append(logs, fmt.Sprintf(f, a...))
+						logMu.Unlock()
+					},
+				},
+				api:  api{server: upstream.URL, key: func() (string, error) { return "host-key", nil }, client: upstream.Client()},
+				runs: map[string]*run{},
+			}
+			pc, err := paseo.Dial(t.Context(), paseo.Target{URL: daemon.URL(), Token: "test-tok"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = pc.Close() })
+
+			r := &run{
+				st:    state{RunID: runID, Container: "ir-111111112222-g0", Generation: 0, Paseo: true},
+				paseo: pc,
+			}
+			m.runs[runID] = r
+
+			sock := httptest.NewServer(agentProxy{m: m, r: r})
+			t.Cleanup(sock.Close)
+
+			start := time.Now()
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, sock.URL+"/api/workflow-runs/"+runID+"/moves",
+				strings.NewReader(`{"move":"next"}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := sock.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = resp.Body.Close()
+			elapsed := time.Since(start)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("move status = %d, want 200 (move outcome must be preserved)", resp.StatusCode)
+			}
+			if tc.m == syncTimeout && elapsed >= 400*time.Millisecond {
+				t.Fatalf("timeout took %v, want bounded near 80ms", elapsed)
+			}
+
+			mu.Lock()
+			gotOrder := strings.Join(order, ",")
+			gotHeader := stampedHeader
+			gotSynced := append([]agentSession(nil), syncedAgents...)
+			mu.Unlock()
+			if gotOrder != "agent-sessions,moves" {
+				t.Fatalf("request order = %q, want agent-sessions,moves", gotOrder)
+			}
+			// Stamped header carries both live and archived agents.
+			decoded, ok := DecodeRunAgents(gotHeader)
+			if !ok || len(decoded) != 2 {
+				t.Fatalf("stamped agents = %+v (ok=%v), want 2", decoded, ok)
+			}
+			var sawArchived bool
+			for _, a := range decoded {
+				if a.ID == "builder-1" && a.Archived && a.Parent == "orch-1" {
+					sawArchived = true
+				}
+			}
+			if !sawArchived {
+				t.Fatalf("builder-1 archived flag/parent missing: %+v", decoded)
+			}
+			// Only one fetch_agents_request read was used (roster reused, not fetched twice).
+			if reqs := daemon.Requests("fetch_agents_request"); len(reqs) != 1 {
+				t.Fatalf("fetch_agents_request count = %d, want 1 (reused roster)", len(reqs))
+			}
+
+			switch tc.m {
+			case syncOK:
+				if len(gotSynced) != 2 {
+					t.Fatalf("synced agents = %+v, want 2", gotSynced)
+				}
+				var sawAgy, sawCodex bool
+				for _, a := range gotSynced {
+					if a.ID == "orch-1" && a.Provider == "antigravity" && a.SessionID == sessOrch {
+						sawAgy = true
+					}
+					if a.ID == "builder-1" && a.Provider == "codex" && a.SessionID == sessBuild {
+						sawCodex = true
+					}
+				}
+				if !sawAgy || !sawCodex {
+					t.Fatalf("synced agents = %+v, want decoded antigravity and codex sessions", gotSynced)
+				}
+				// Unchanged roster on next move skips duplicate agent-sessions POST.
+				req2, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, sock.URL+"/api/workflow-runs/"+runID+"/moves",
+					strings.NewReader(`{"move":"review"}`))
+				resp2, err := sock.Client().Do(req2)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_ = resp2.Body.Close()
+				mu.Lock()
+				gotOrder2 := strings.Join(order, ",")
+				mu.Unlock()
+				if gotOrder2 != "agent-sessions,moves,moves" {
+					t.Fatalf("unchanged second move order = %q, want agent-sessions,moves,moves", gotOrder2)
+				}
+				// Adding a reviewer triggers a new pre-transition sync before review.
+				rev := paseotest.Agent("reviewer-1", "ws", "running")
+				rev["provider"] = "claude"
+				rev["labels"] = map[string]any{"paseo.parent-agent-id": "orch-1"}
+				rev["persistence"] = map[string]any{"sessionId": sessRev}
+				daemon.SetAgents(orch, builder, rev)
+				req3, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, sock.URL+"/api/workflow-runs/"+runID+"/moves",
+					strings.NewReader(`{"move":"review"}`))
+				resp3, err := sock.Client().Do(req3)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_ = resp3.Body.Close()
+				mu.Lock()
+				gotOrder3 := strings.Join(order, ",")
+				mu.Unlock()
+				if gotOrder3 != "agent-sessions,moves,moves,agent-sessions,moves" {
+					t.Fatalf("changed third move order = %q, want agent-sessions,moves,moves,agent-sessions,moves", gotOrder3)
+				}
+			case syncRefuse, syncTimeout:
+				// Failure diagnostics must be generic (never leak upstream body or guest metadata).
+				logMu.Lock()
+				allLogs := strings.Join(logs, "\n")
+				logMu.Unlock()
+				if allLogs == "" || strings.Contains(allLogs, "secret-upstream-detail") || strings.Contains(allLogs, "never-logged") {
+					t.Fatalf("logs = %q, want generic diagnostic without upstream/guest detail", allLogs)
+				}
+				// Heartbeat / checkpoint retry must still send the unsent sessions once server recovers.
+				mu.Lock()
+				failNextSync = false
+				mu.Unlock()
+				if err := m.ReportAgentSessions(t.Context(), runID); err != nil {
+					t.Fatalf("retry ReportAgentSessions: %v", err)
+				}
+				mu.Lock()
+				n := len(syncedAgents)
+				mu.Unlock()
+				if n != 2 {
+					t.Fatalf("retry synced %d agents, want 2", n)
+				}
+			}
+		})
 	}
 }
 

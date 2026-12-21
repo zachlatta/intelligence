@@ -17,6 +17,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/zachlatta/intelligence/internal/paseo"
 )
 
 // gitCredentialRoute is the agent socket's route for `intelligence git-credential get`
@@ -59,10 +61,16 @@ type RunAgent struct {
 	ID        string    `json:"id"`
 	Parent    string    `json:"parent,omitempty"`
 	CreatedAt time.Time `json:"createdAt"`
+	Archived  bool      `json:"archived,omitempty"`
 }
 
-// maxRunAgents bounds the agents a move carries.
-const maxRunAgents = 500
+// maxRunAgents bounds the agents a move carries, and maxRunAgentIDLen bounds each id and parent.
+const (
+	maxRunAgents              = 500
+	maxRunAgentIDLen          = 200
+	maxRunAgentsHeaderBytes   = 256 << 10
+	defaultSessionSyncTimeout = 3 * time.Second
+)
 
 // stampedMoves are the moves the socket adds HEAD and the run's agents to.
 var stampedMoves = map[string]bool{"next": true, "skip": true, "done": true, "back": true, "review": true, "land": true}
@@ -74,18 +82,60 @@ func movesStamped(body []byte) bool {
 	return json.Unmarshal(body, &m) == nil && stampedMoves[m.Move]
 }
 
-// EncodeRunAgents encodes at most maxRunAgents of agents, as base64url JSON, for AgentsHeader.
-func EncodeRunAgents(agents []RunAgent) string {
+// validateRunAgents reports whether agents is a valid, complete inventory: within maxRunAgents,
+// with non-empty bounded ids, bounded parents, and no duplicate/conflicting agent ids.
+func validateRunAgents(agents []RunAgent) bool {
 	if len(agents) > maxRunAgents {
-		agents = agents[:maxRunAgents]
+		return false
+	}
+	seen := make(map[string]bool, len(agents))
+	for _, a := range agents {
+		if a.ID == "" || strings.TrimSpace(a.ID) == "" || len(a.ID) > maxRunAgentIDLen || len(a.Parent) > maxRunAgentIDLen {
+			return false
+		}
+		if seen[a.ID] {
+			return false
+		}
+		seen[a.ID] = true
+	}
+	return true
+}
+
+// validatePaseoRoster converts a Paseo daemon's live and archived agent listing into a validated
+// []RunAgent without silently truncating over-limit or malformed inventories.
+func validatePaseoRoster(list []paseo.Agent) ([]RunAgent, bool) {
+	if len(list) > maxRunAgents {
+		return nil, false
+	}
+	out := make([]RunAgent, 0, len(list))
+	for _, a := range list {
+		out = append(out, RunAgent{
+			ID:        a.ID,
+			Parent:    a.ParentAgentID(),
+			CreatedAt: a.CreatedAt,
+			Archived:  !a.ArchivedAt.IsZero(),
+		})
+	}
+	if !validateRunAgents(out) {
+		return nil, false
+	}
+	return out, true
+}
+
+// EncodeRunAgents encodes agents as base64url JSON for AgentsHeader, or returns "" when the
+// inventory is invalid or over maxRunAgents (never silently truncating).
+func EncodeRunAgents(agents []RunAgent) string {
+	if !validateRunAgents(agents) {
+		return ""
 	}
 	b, _ := json.Marshal(agents)
 	return base64.RawURLEncoding.EncodeToString(b)
 }
 
-// DecodeRunAgents reads AgentsHeader's value; ok is false when it is missing or malformed.
+// DecodeRunAgents reads AgentsHeader's value; ok is false when it is missing, malformed,
+// conflicting (duplicate agent ids), or over maxRunAgents.
 func DecodeRunAgents(v string) ([]RunAgent, bool) {
-	if v == "" {
+	if v == "" || len(v) > maxRunAgentsHeaderBytes {
 		return nil, false
 	}
 	b, err := base64.RawURLEncoding.DecodeString(v)
@@ -93,20 +143,24 @@ func DecodeRunAgents(v string) ([]RunAgent, bool) {
 		return nil, false
 	}
 	var out []RunAgent
-	if json.Unmarshal(b, &out) != nil || len(out) > maxRunAgents {
+	dec := json.NewDecoder(bytes.NewReader(b))
+	if err := dec.Decode(&out); err != nil || out == nil {
 		return nil, false
 	}
-	for _, a := range out {
-		if a.ID == "" {
-			return nil, false
-		}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, false
+	}
+	if !validateRunAgents(out) {
+		return nil, false
 	}
 	return out, true
 }
 
-// runnerReport is the run's HEAD (none without a checkout) and its agents, encoded (none when its
-// Paseo daemon cannot say), read within a few seconds.
-func (m *Manager) runnerReport(ctx context.Context, r *run) (head, agents, ahead, uncommitted string) {
+// runnerReport is the run's HEAD (none without a checkout) and its complete validated live and
+// archived agents, encoded (none when its Paseo daemon cannot say or the inventory is invalid or
+// over-limit), read within a few seconds. It returns the raw validated roster so the caller can
+// reuse it for pre-transition session metadata sync without a second daemon read.
+func (m *Manager) runnerReport(ctx context.Context, r *run) (head, agents, ahead, uncommitted string, roster []paseo.Agent) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	if r.st.Repo != "" && m.cfg.Engine != nil {
@@ -120,15 +174,14 @@ func (m *Manager) runnerReport(ctx context.Context, r *run) (head, agents, ahead
 		}
 	}
 	if c, err := m.Paseo(ctx, r.st.RunID); err == nil {
-		if list, err := c.Agents(ctx); err == nil {
-			out := make([]RunAgent, 0, len(list))
-			for _, a := range list {
-				out = append(out, RunAgent{ID: a.ID, Parent: a.ParentAgentID(), CreatedAt: a.CreatedAt})
+		if list, err := c.AgentsWithArchived(ctx); err == nil {
+			if out, ok := validatePaseoRoster(list); ok {
+				agents = EncodeRunAgents(out)
+				roster = list
 			}
-			agents = EncodeRunAgents(out)
 		}
 	}
-	return head, agents, ahead, uncommitted
+	return head, agents, ahead, uncommitted, roster
 }
 
 // deliveryReport reads, with git in the run's container (so a container started before this was
@@ -264,7 +317,12 @@ func (p agentProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if stamp {
 		// What the run's HEAD, agents and undelivered work are, from the host, never from the agent:
 		// the server's gate attestations, reviewer checks and delivery check rest on them.
-		head, agents, ahead, uncommitted := p.m.runnerReport(r.Context(), p.r)
+		head, agents, ahead, uncommitted, roster := p.m.runnerReport(r.Context(), p.r)
+		if len(roster) > 0 {
+			// Best-effort pre-transition session metadata sync from the same validated roster so a
+			// short-lived worker first appears on the right step before the move or review lands.
+			p.m.syncAgentSessionsPreTransition(r.Context(), p.r, roster)
+		}
 		if head != "" {
 			req.Header.Set(HeadHeader, head)
 		}

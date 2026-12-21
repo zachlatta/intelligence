@@ -11,9 +11,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -124,6 +127,74 @@ func (a Agent) ParentAgentID() string { return a.Labels["paseo.parent-agent-id"]
 
 // SessionID is the provider's session id for the agent, or "" before it has one.
 func (a Agent) SessionID() string { return a.Persistence.SessionID }
+
+// NativeSessionID is the agent's provider-specific native UUID session id, or "" when it has none
+// or its handle is not a recognized shape for its provider.
+func (a Agent) NativeSessionID() string { return NativeSessionID(a.Provider, a.Persistence.SessionID) }
+
+var nativeSessionUUIDRE = regexp.MustCompile(`^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$`)
+
+const (
+	pluginSessionPrefix = "plugin:"
+	maxPluginSessionLen = 4096
+)
+
+// NativeSessionID extracts a provider-specific native session UUID (lower-cased) from a Paseo
+// agent's persistence.sessionId, returning "" for unrecognized providers or malformed values.
+//
+//   - claude, codex: bare UUID only.
+//   - antigravity, gemini: bare UUID or Paseo's v1 ACP plugin persistence envelope
+//     `plugin:{"version":1,"data":{"sessionId":"<UUID>"}}`.
+//
+// It never reads persistence.metadata (which can carry credentials).
+func NativeSessionID(provider, raw string) string {
+	if len(raw) > maxPluginSessionLen {
+		return ""
+	}
+	prov := strings.ToLower(strings.TrimSpace(provider))
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	switch prov {
+	case "claude", "codex":
+		if nativeSessionUUIDRE.MatchString(raw) {
+			return strings.ToLower(raw)
+		}
+		return ""
+	case "antigravity", "gemini":
+		if nativeSessionUUIDRE.MatchString(raw) {
+			return strings.ToLower(raw)
+		}
+		if !strings.HasPrefix(raw, pluginSessionPrefix) || len(raw) > maxPluginSessionLen {
+			return ""
+		}
+		var env struct {
+			Version *int `json:"version"`
+			Data    *struct {
+				SessionID string `json:"sessionId"`
+			} `json:"data"`
+		}
+		dec := json.NewDecoder(strings.NewReader(raw[len(pluginSessionPrefix):]))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&env); err != nil {
+			return ""
+		}
+		if _, err := dec.Token(); err != io.EOF {
+			return ""
+		}
+		if env.Version == nil || *env.Version != 1 || env.Data == nil {
+			return ""
+		}
+		s := strings.TrimSpace(env.Data.SessionID)
+		if !nativeSessionUUIDRE.MatchString(s) {
+			return ""
+		}
+		return strings.ToLower(s)
+	default:
+		return ""
+	}
+}
 
 // Workspace is the part of a workspace descriptor Intelligence reads. A workspace is a directory, a
 // local checkout or a git worktree that agents run in.

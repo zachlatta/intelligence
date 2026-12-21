@@ -286,35 +286,77 @@ func lastLines(s string, n int) string {
 	return strings.Join(lines, "\n")
 }
 
-// recordStepAgents keeps which of r's agents existed as it leaves its work step: none of them may
-// review the work. A V2 run with a repository does not leave the step when the host could not list
-// them.
+// recordStepAgents keeps which of r's agents existed as it leaves a work or gate step (and when a
+// review is recorded): work-step agents (step_kind = 'step') may not review the work, while
+// gate-step agents (step_kind = 'gate') preserve first-step evidence and parent links without
+// creating a verdict or conflating them with builders. Already-recorded archived agents are not
+// re-recorded on later steps. A V2 run with a repository does not leave the step when the host
+// could not list them.
 func recordStepAgents(ctx context.Context, tx pgx.Tx, r run) error {
-	if r.Runtime != RuntimeContainer || r.Step < 0 || r.Step >= len(r.Def.Steps) || r.Def.Steps[r.Step].Kind != KindStep {
+	if r.Runtime != RuntimeContainer || r.Step < 0 || r.Step >= len(r.Def.Steps) {
+		return nil
+	}
+	kind := r.Def.Steps[r.Step].Kind
+	if kind != KindStep && kind != KindGate {
 		return nil
 	}
 	rep := runnerReportFrom(ctx)
 	if r.Repo != "" && !rep.HasAgents && !serviceMoveFrom(ctx) {
-		// Without the list no builder would be recorded, and a builder could then review its own work.
-		return conflict("Not moved: Intelligence could not read this V2 run's agents from its container (its Paseo daemon did not answer), " +
+		// Without the complete validated list no builder or gate helper would be recorded, and a
+		// builder could then review its own work.
+		return conflict("Not moved: Intelligence could not read this V2 run's agents from its container (its Paseo daemon did not answer or its agent inventory was invalid), " +
 			"so it cannot record who worked on this step. Make this move with `intelligence workflow` inside the run's container " +
 			"(through its agent socket), and try again in a minute.")
 	}
-	agents := rep.Agents
-	if r.Orchestrator != "" {
-		agents = append(agents, runner.RunAgent{ID: r.Orchestrator})
+	if !rep.HasAgents && kind == KindGate {
+		return nil
 	}
-	for _, a := range agents {
-		if _, err := tx.Exec(ctx, `INSERT INTO workflow_run_step_agents (run_id, account_id, step, agent_id, parent_id)
-			VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING`, r.ID, r.Account, r.Step, a.ID, a.Parent); err != nil {
+	stepKind := "step"
+	if kind == KindGate {
+		stepKind = "gate"
+	}
+	recorded := map[string]bool{}
+	rows, err := tx.Query(ctx, `SELECT DISTINCT agent_id FROM workflow_run_step_agents WHERE run_id = $1`, r.ID)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		recorded[id] = true
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, a := range rep.Agents {
+		// An agent already archived and recorded on an earlier step did not work on this later step.
+		if a.Archived && recorded[a.ID] {
+			continue
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO workflow_run_step_agents (run_id, account_id, step, agent_id, parent_id, step_kind)
+			VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING`, r.ID, r.Account, r.Step, a.ID, a.Parent, stepKind); err != nil {
+			return err
+		}
+		recorded[a.ID] = true
+	}
+	if kind == KindStep && r.Orchestrator != "" {
+		if _, err := tx.Exec(ctx, `INSERT INTO workflow_run_step_agents (run_id, account_id, step, agent_id, parent_id, step_kind)
+			VALUES ($1, $2, $3, $4, '', 'step') ON CONFLICT DO NOTHING`, r.ID, r.Account, r.Step, r.Orchestrator); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// review records a gate's reviewer's verdict at the run's HEAD, refusing a reviewer that worked on
-// a build step.
+// review records a gate's reviewer's verdict at the run's HEAD, refusing archived agents, agents
+// without a continuous parent chain to the run's recorded orchestrator, agents with builder
+// ancestry (even across an archived intermediate parent), and reviewers (or their descendants)
+// that already supplied a verdict on a different gate in the same run. Verdict updates on the same
+// gate and legitimate nested checkers are preserved.
 func (e *Engine) review(ctx context.Context, tx pgx.Tx, r run, m Move) (string, error) {
 	if r.Runtime != RuntimeContainer {
 		return "", bad("review records a V2 run's gate verdict; this run is not V2: leave its gates to their instructions.")
@@ -338,29 +380,43 @@ func (e *Engine) review(ctx context.Context, tx pgx.Tx, r run, m Move) (string, 
 	if reviewer == "" {
 		return "", bad("review needs the reviewing agent's id (PASEO_AGENT_ID): run it as the reviewing agent.")
 	}
+	if r.Orchestrator == "" {
+		return "", forbidden("This run has no recorded orchestrator, so a review's ancestry cannot be verified.")
+	}
 	parents := map[string]string{}
+	archived := map[string]bool{}
 	for _, a := range rep.Agents {
 		parents[a.ID] = a.Parent
+		if a.Archived {
+			archived[a.ID] = true
+		}
 	}
 	if _, ok := parents[reviewer]; !ok {
 		return "", forbidden("%s is not an agent of this run's container, so it cannot review the run.", reviewer)
+	}
+	if archived[reviewer] {
+		return "", forbidden("%s is archived, so it cannot review the run: start a fresh sub-agent to review the work, and have it record its verdict.", reviewer)
 	}
 	if reviewer == r.Orchestrator {
 		return "", forbidden("The orchestrator ran the build, so it cannot review it: start a fresh sub-agent to review the work, and have it record its verdict.")
 	}
 	worked := map[string]int{}
-	rows, err := tx.Query(ctx, `SELECT agent_id, parent_id, min(step) FROM workflow_run_step_agents WHERE run_id = $1 GROUP BY agent_id, parent_id`, r.ID)
+	rows, err := tx.Query(ctx, `SELECT agent_id, parent_id, step_kind, min(step) FROM workflow_run_step_agents WHERE run_id = $1 GROUP BY agent_id, parent_id, step_kind`, r.ID)
 	if err != nil {
 		return "", err
 	}
 	for rows.Next() {
-		var id, parent string
+		var id, parent, stepKind string
 		var step int
-		if err := rows.Scan(&id, &parent, &step); err != nil {
+		if err := rows.Scan(&id, &parent, &stepKind, &step); err != nil {
 			rows.Close()
 			return "", err
 		}
-		worked[id] = step
+		if stepKind == "step" {
+			if prev, exists := worked[id]; !exists || step < prev {
+				worked[id] = step
+			}
+		}
 		if _, ok := parents[id]; !ok {
 			parents[id] = parent
 		}
@@ -369,23 +425,78 @@ func (e *Engine) review(ctx context.Context, tx pgx.Tx, r run, m Move) (string, 
 	if err := rows.Err(); err != nil {
 		return "", err
 	}
-	stepTitle := func(i int) string { return fmt.Sprintf("step %d (%s)", i+1, r.Def.Steps[i].Title) }
+	reviewedOtherGate := map[string]int{}
+	rrows, err := tx.Query(ctx, `SELECT agent_id, min(step) FROM gate_attestations WHERE run_id = $1 AND kind = 'review' AND step <> $2 GROUP BY agent_id`, r.ID, r.Step)
+	if err != nil {
+		return "", err
+	}
+	for rrows.Next() {
+		var id string
+		var step int
+		if err := rrows.Scan(&id, &step); err != nil {
+			rrows.Close()
+			return "", err
+		}
+		reviewedOtherGate[id] = step
+	}
+	rrows.Close()
+	if err := rrows.Err(); err != nil {
+		return "", err
+	}
+	stepTitle := func(i int) string {
+		if i >= 0 && i < len(r.Def.Steps) {
+			return fmt.Sprintf("step %d (%s)", i+1, r.Def.Steps[i].Title)
+		}
+		return fmt.Sprintf("step %d", i+1)
+	}
 	if step, ok := worked[reviewer]; ok {
 		return "", forbidden("%s worked on %s, so it cannot review that work: start a fresh sub-agent to review it, and have it record its verdict.", reviewer, stepTitle(step))
 	}
-	// An agent a build agent started works for the build too; the orchestrator starts every agent,
-	// so it alone does not count.
+	if step, ok := reviewedOtherGate[reviewer]; ok {
+		return "", forbidden("%s already reviewed %s, so it cannot review %s: start a fresh sub-agent for this gate, and have it record its verdict.", reviewer, stepTitle(step), stepTitle(r.Step))
+	}
+	// Require a continuous parent chain from reviewer to the run's recorded orchestrator: reject
+	// missing parents, no parent, self-parents, cycles, builder ancestry (even across an archived
+	// intermediate parent), and prior-gate reviewer ancestry.
 	seen := map[string]bool{reviewer: true}
-	for a := parents[reviewer]; a != "" && a != r.Orchestrator && !seen[a]; a = parents[a] {
-		seen[a] = true
-		if step, ok := worked[a]; ok {
-			return "", forbidden("%s was started by %s, which worked on %s, so it cannot review that work: "+
-				"have the orchestrator start a fresh sub-agent to review it.", reviewer, a, stepTitle(step))
+	for cur := reviewer; ; {
+		parent := parents[cur]
+		if parent == "" {
+			return "", forbidden("%s has no parent linking it to the run's orchestrator, so it cannot review the run: "+
+				"have the orchestrator start a fresh sub-agent for this gate.", reviewer)
 		}
+		if parent == cur {
+			return "", forbidden("%s has an invalid self-parent chain, so it cannot review the run: "+
+				"have the orchestrator start a fresh sub-agent for this gate.", reviewer)
+		}
+		if seen[parent] {
+			return "", forbidden("%s has a cyclic parent chain, so it cannot review the run: "+
+				"have the orchestrator start a fresh sub-agent for this gate.", reviewer)
+		}
+		if parent == r.Orchestrator {
+			break
+		}
+		if _, known := parents[parent]; !known {
+			return "", forbidden("%s's parent %s is not recorded in this run, so its ancestry cannot be verified: "+
+				"have the orchestrator start a fresh sub-agent for this gate.", reviewer, parent)
+		}
+		if step, ok := worked[parent]; ok {
+			return "", forbidden("%s was started by %s, which worked on %s, so it cannot review that work: "+
+				"have the orchestrator start a fresh sub-agent to review it.", reviewer, parent, stepTitle(step))
+		}
+		if step, ok := reviewedOtherGate[parent]; ok {
+			return "", forbidden("%s was started by %s, which already reviewed %s, so it cannot review %s: "+
+				"have the orchestrator start a fresh sub-agent for this gate.", reviewer, parent, stepTitle(step), stepTitle(r.Step))
+		}
+		seen[parent] = true
+		cur = parent
 	}
 	summary := strings.TrimSpace(m.Summary)
 	if _, err := tx.Exec(ctx, `INSERT INTO gate_attestations (account_id, run_id, step, sha, kind, check_name, result, agent_id, log_tail)
 		VALUES ($1, $2, $3, $4, 'review', 'review', $5, $6, $7)`, r.Account, r.ID, r.Step, rep.Head, verdict, reviewer, summary); err != nil {
+		return "", err
+	}
+	if err := recordStepAgents(ctx, tx, r); err != nil {
 		return "", err
 	}
 	text := fmt.Sprintf("Review at %s by %s: %s.", shortSha(rep.Head), reviewer, verdict)

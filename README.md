@@ -1549,7 +1549,8 @@ each CLI behaves behind it.
     run's, and never change the run's totals.
   - `run_agent_roles`: each reported agent's role from the run's own records: `orchestrator`,
     `project_finder`, `reviewer` (it recorded a gate review), `builder` (it was in the run's daemon
-    when the run left a work step, `workflow_run_step_agents`) or `other`.
+    when the run left a work step, `workflow_run_step_agents` with `step_kind = 'step'`) or `other`
+    (including gate-only helpers recorded with `step_kind = 'gate'`).
   - `run_gateway_agent_usage`: a run's requests, failovers, failed requests and tokens by provider
     and agent (or candidate set, or unknown reason); its rows add up to the run's whole use.
   - `gateway_attribution_totals`: requests and tokens by run, provider and login, split into
@@ -1570,6 +1571,17 @@ each CLI behaves behind it.
   made before this change. A host that predates `filter.includeArchived` on every page reported
   no archived agent, so its runs' short-lived workers' calls stay `unknown`
   (`session_not_reported`); nothing backfills them. They are all `unknown`, never guessed.
+
+  Before forwarding a stamped move (`next`, `skip`, `done`, `back`, `review`, `land`), the host's
+  agent socket reuses the same validated live and archived roster to send any changed session
+  metadata to `/api/v2/runs/{id}/container/agent-sessions` within a bounded timeout (default 3s)
+  so a short-lived worker or gate reviewer first appears on the right step before the transition or
+  verdict lands. Only provider-specific native UUIDs are sent (`claude` and `codex` bare UUIDs;
+  `antigravity`/`gemini` bare UUIDs or Paseo's v1 `plugin:{"version":1,"data":{"sessionId":"<UUID>"}}`
+  envelope, never decoding `persistence.metadata`). A failed or timed-out pre-transition sync logs
+  a generic diagnostic, leaves heartbeat and checkpoint retries intact, and never alters move
+  authorization or outcomes. Session reports are guest claims, kept separate from authenticated
+  identity and from the host-stamped inventory that governs gate reviews.
 
   **Upgrade order.** The server and the gateway deploy separately; deploy the server first (it adds
   the columns when it starts), then the gateway, then hosts. Any order keeps every request counted:
@@ -3263,8 +3275,11 @@ blocks the move until both are given again at it. V1 runs and their gates are un
   them gives one `runner` row of result error. A `gate_checks` run event sums them up.
 - **The run's HEAD and agents come from the host.** The run's agent socket adds
   `X-Intelligence-Runner-Head` (`intelligence runner head`, the checkout's HEAD),
-  `X-Intelligence-Runner-Agents` (the agents in the run's Paseo daemon, with each one's parent, as
-  base64url JSON), `X-Intelligence-Runner-Ahead` (how many commits HEAD has that origin's base
+  `X-Intelligence-Runner-Agents` (all live and archived agents across every page of the run's Paseo
+  daemon via `filter.includeArchived` with no subscription, carrying each agent's `parent` and
+  `archived` flag as base64url JSON; missing, malformed, conflicting, duplicate, or over-limit
+  `>500` inventories are rejected with 409 without silently truncating),
+  `X-Intelligence-Runner-Ahead` (how many commits HEAD has that origin's base
   branch lacks) and `X-Intelligence-Runner-Uncommitted` (how many uncommitted changes the checkout
   has, tracked edits and new files Git does not ignore), the last two read with `git` in the
   container, so one started before they were added answers too, and left out when they cannot be
@@ -3273,11 +3288,34 @@ blocks the move until both are given again at it. V1 runs and their gates are un
 - **Reviews.** The gate's reviewer records its verdict:
   `intelligence workflow review --run <id> pass|fail --summary <text>`, a `gate_attestations` row
   of `kind` review with its agent id, for the step and the run's HEAD, and a `review` event. It is
-  refused (403) for an agent not in the run's container, for the orchestrator, for any agent that
-  existed when the run left a work step (`kind` step), and for any agent such an agent started,
-  through the parent lineage; the orchestrator starting an agent does not count. Leaving a work
-  step records its agents in `workflow_run_step_agents` (and the orchestrator always). Outside a
-  gate step a review is refused (409); on a V1 run, 400.
+  refused (403) for an agent not in the run's container, for an archived agent, for the
+  orchestrator, for any agent without a continuous parent chain to the run's recorded orchestrator
+  (no parent, missing parent, self-parent, or cycle), for any agent that existed when the run left
+  a work step (`workflow_run_step_agents.step_kind = 'step'`) or any descendant of one (even across
+  an archived intermediate parent), and for any agent (or its descendant) that already supplied a
+  verdict (`pass` or `fail`) on a different gate step in the same run. Verdict updates on the same
+  gate and legitimate nested checkers spawned under the orchestrator are preserved. Leaving a work
+  step records its agents in `workflow_run_step_agents` with `step_kind = 'step'` (and the
+  orchestrator always); leaving a gate step or recording a review records gate-step agents with
+  `step_kind = 'gate'` so an archived gate helper keeps reliable first-step evidence without
+  creating a verdict or being conflated with a builder. Already-recorded archived agents are not
+  re-recorded on later steps. Outside a gate step a review is refused (409); on a V1 run, 400.
+  Guest-supplied agent ids (`X-Paseo-Agent-Id`) and session reports (`run_agent_sessions`) are
+  never treated as authenticated identity and never override the host-stamped inventory.
+  - **Publication order and coverage.** Deploy the server first (adds `step_kind`, archived-agent
+    ineligibility, parent-chain and fresh-reviewer checks, and strict inventory validation), then
+    hosts (adds `AgentsWithArchived` on moves, `archived` flags, non-truncating validation,
+    pre-transition session sync, and native Gemini plugin-session decoding). During rollout, an
+    older host omitting `archived` remains compatible with a newer server (active-only inventories
+    still work, though archived builders, finishers, and gate helpers are not covered until the
+    host upgrades); a newer host against an older server still records archived work-step agents,
+    while archived-reviewer and fresh-reviewer enforcement activates once the server upgrades.
+    Historical `workflow_run_step_agents` rows default to `step_kind = 'step'` and are unchanged.
+  - **Effects on existing multi-gate workflows.** V2 multi-gate workflows (such as the four-gate
+    Factory Task) must launch a fresh reviewer sub-agent for each distinct gate step; reusing a
+    reviewer from an earlier gate (whether its verdict passed or failed) is refused (403). Updating
+    a verdict on the same gate, normal rework, legitimate nested checkers, landing, deployment
+    checks, and all V1 workflows remain unaffected.
 - **Leaving the gate.** `next`, `skip` or `done` out of the gate step answers 409, saying why and
   not moving the run, until the latest checks at the HEAD all pass (required ones) and the latest
   review for the step there passes. While checks run it says so; a failure lists the failed checks

@@ -767,3 +767,68 @@ func TestAddProjectAndRefreshProviderCatalog(t *testing.T) {
 		t.Fatalf("refreshed = %v", refreshed)
 	}
 }
+
+func TestNativeSessionID(t *testing.T) {
+	t.Parallel()
+	const (
+		u1 = "11111111-1111-4111-8111-111111111111"
+		u2 = "22222222-2222-4222-8222-222222222222"
+	)
+	plugin := func(body string) string { return "plugin:" + body }
+	cases := []struct {
+		name     string
+		provider string
+		raw      string
+		want     string
+	}{
+		{"claude bare uuid", "claude", u1, u1},
+		{"claude upper uuid", "claude", strings.ToUpper(u1), u1},
+		{"claude rejects plugin wrapper", "claude", plugin(`{"version":1,"data":{"sessionId":"` + u1 + `"}}`), ""},
+		{"claude rejects non-uuid", "claude", "not-a-uuid", ""},
+		{"codex bare uuid", "codex", u2, u2},
+		{"codex rejects plugin wrapper", "codex", plugin(`{"version":1,"data":{"sessionId":"` + u2 + `"}}`), ""},
+		{"antigravity plugin v1", "antigravity", plugin(`{"version":1,"data":{"sessionId":"` + u1 + `"}}`), u1},
+		{"antigravity plugin v1 upper", "antigravity", plugin(`{"version":1,"data":{"sessionId":"` + strings.ToUpper(u1) + `"}}`), u1},
+		{"gemini plugin v1", "gemini", plugin(`{"version":1,"data":{"sessionId":"` + u2 + `"}}`), u2},
+		{"antigravity bare uuid", "antigravity", u1, u1},
+		{"antigravity rejects wrong version", "antigravity", plugin(`{"version":2,"data":{"sessionId":"` + u1 + `"}}`), ""},
+		{"antigravity rejects missing version", "antigravity", plugin(`{"data":{"sessionId":"` + u1 + `"}}`), ""},
+		{"antigravity rejects extra top field", "antigravity", plugin(`{"version":1,"extra":true,"data":{"sessionId":"` + u1 + `"}}`), ""},
+		{"antigravity rejects extra data field", "antigravity", plugin(`{"version":1,"data":{"sessionId":"` + u1 + `","secret":"x"}}`), ""},
+		{"antigravity rejects trailing tokens", "antigravity", plugin(`{"version":1,"data":{"sessionId":"` + u1 + `"}}{}`), ""},
+		{"antigravity rejects non-uuid plugin session", "antigravity", plugin(`{"version":1,"data":{"sessionId":"conv-123"}}`), ""},
+		{"antigravity rejects malformed plugin json", "antigravity", plugin(`{bad`), ""},
+		{"antigravity rejects oversized plugin", "antigravity", plugin(`{"version":1,"data":{"sessionId":"` + u1 + `"}}` + strings.Repeat(" ", 4096)), ""},
+		{"unknown provider rejects uuid", "opencode", u1, ""},
+		{"unknown provider rejects plugin", "opencode", plugin(`{"version":1,"data":{"sessionId":"` + u1 + `"}}`), ""},
+		{"empty provider rejects uuid", "", u1, ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := NativeSessionID(c.provider, c.raw); got != c.want {
+				t.Errorf("NativeSessionID(%q, %q) = %q, want %q", c.provider, c.raw, got, c.want)
+			}
+		})
+	}
+
+	// Agent.NativeSessionID decodes antigravity plugin persistence without reading metadata.
+	f := paseotest.New(t, token)
+	agy := paseotest.Agent("agy-1", "w1", "idle")
+	agy["provider"] = "antigravity"
+	agy["persistence"] = map[string]any{
+		"sessionId": plugin(`{"version":1,"data":{"sessionId":"` + u1 + `"}}`),
+		"metadata":  map[string]any{"secret": "never copied"},
+	}
+	f.SetAgents(agy)
+	c := dial(t, f)
+	agents, err := c.AgentsWithArchived(ctx5(t))
+	if err != nil || len(agents) != 1 {
+		t.Fatalf("AgentsWithArchived = %+v, %v", agents, err)
+	}
+	if got := agents[0].NativeSessionID(); got != u1 {
+		t.Errorf("Agent.NativeSessionID() = %q, want %q", got, u1)
+	}
+	if strings.Contains(fmt.Sprintf("%+v", agents[0]), "never copied") {
+		t.Errorf("agent decoded persistence metadata")
+	}
+}

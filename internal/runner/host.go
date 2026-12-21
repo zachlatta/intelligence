@@ -50,14 +50,15 @@ type HostConfig struct {
 	GatewayProxy string // INTELLIGENCE_GATEWAY_PROXY in the container
 	// Hosts are /etc/hosts entries (name:addr) every run container gets: the gateway's names at its
 	// address, since a run network resolves no names but its own containers' (netfw, DNS).
-	Hosts        []string
-	User         string // uid:gid the container runs as; default this process's, so the io and work directories are its
-	GitName      string
-	GitEmail     string
-	ReadyTimeout time.Duration // clone, restore and Paseo start; default 30 minutes
-	Heartbeat    time.Duration // the run credential's heartbeat and renewal check; default a minute
-	RenewBefore  time.Duration // renew a credential or gateway token this long before it ends; default an hour
-	StopGrace    time.Duration // SIGTERM to SIGKILL at removal; default 30 seconds
+	Hosts              []string
+	User               string // uid:gid the container runs as; default this process's, so the io and work directories are its
+	GitName            string
+	GitEmail           string
+	ReadyTimeout       time.Duration // clone, restore and Paseo start; default 30 minutes
+	Heartbeat          time.Duration // the run credential's heartbeat and renewal check; default a minute
+	RenewBefore        time.Duration // renew a credential or gateway token this long before it ends; default an hour
+	StopGrace          time.Duration // SIGTERM to SIGKILL at removal; default 30 seconds
+	SessionSyncTimeout time.Duration // pre-transition session metadata sync cap; default 3 seconds
 	// TranscriptDir is where the agents' session files are copied out of each run's container (at
 	// each checkpoint and before removal), for the host's agent session ingest: the host user's
 	// home, so they land among its own ~/.claude/projects and ~/.codex/sessions. "" copies none.
@@ -1570,9 +1571,16 @@ func (m *Manager) ReportAgentSessions(ctx context.Context, runID string) error {
 	return m.reportAgentSessions(ctx, r)
 }
 
+func (m *Manager) sessionSyncTimeout() time.Duration {
+	if m.cfg.SessionSyncTimeout > 0 {
+		return m.cfg.SessionSyncTimeout
+	}
+	return defaultSessionSyncTimeout
+}
+
 func (m *Manager) reportAgentSessions(ctx context.Context, r *run) error {
 	r.mu.Lock()
-	runID, container, gen, hasPaseo, sent := r.st.RunID, r.st.Container, r.st.Generation, r.st.Paseo, r.sessionsSent
+	runID, hasPaseo := r.st.RunID, r.st.Paseo
 	bot := r.st.BotID != ""
 	r.mu.Unlock()
 	if !hasPaseo || bot { // a bot turn's agents are its turn's; the server keeps no run sessions for it
@@ -1588,11 +1596,41 @@ func (m *Manager) reportAgentSessions(ctx context.Context, r *run) error {
 	if err != nil {
 		return err
 	}
+	if _, ok := validatePaseoRoster(list); !ok {
+		return errors.New("agent roster is invalid or over limit")
+	}
+	return m.syncAgentSessions(ctx, r, list)
+}
+
+func (m *Manager) syncAgentSessionsPreTransition(ctx context.Context, r *run, list []paseo.Agent) {
+	r.mu.Lock()
+	runID, hasPaseo := r.st.RunID, r.st.Paseo
+	bot := r.st.BotID != ""
+	r.mu.Unlock()
+	if !hasPaseo || bot || m.api.server == "" {
+		return
+	}
+	syncCtx, cancel := context.WithTimeout(ctx, m.sessionSyncTimeout())
+	defer cancel()
+	if err := m.syncAgentSessions(syncCtx, r, list); err != nil {
+		if m.cfg.Logf != nil {
+			m.cfg.Logf("runner: run %s: pre-transition session metadata sync failed", runID)
+		}
+	}
+}
+
+func (m *Manager) syncAgentSessions(ctx context.Context, r *run, list []paseo.Agent) error {
+	r.mu.Lock()
+	runID, container, gen, sent := r.st.RunID, r.st.Container, r.st.Generation, r.sessionsSent
+	r.mu.Unlock()
 	rep := agentSessionsReport{ContainerID: container, Generation: gen, Agents: []agentSession{}}
 	for _, a := range list {
-		if s := strings.TrimSpace(a.SessionID()); s != "" && a.ID != "" && len(rep.Agents) < maxRunAgents {
+		if s := a.NativeSessionID(); s != "" && a.ID != "" {
 			rep.Agents = append(rep.Agents, agentSession{ID: a.ID, Parent: a.ParentAgentID(), Provider: a.Provider, SessionID: s})
 		}
+	}
+	if len(rep.Agents) == 0 {
+		return nil
 	}
 	key := rep.key()
 	if key == sent {
