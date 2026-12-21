@@ -3,10 +3,12 @@
 package hygiene
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -335,6 +337,25 @@ esac
 		return -1
 	}
 
+	checkRaceEvent := func(event string) error {
+		args := strings.Fields(strings.TrimPrefix(event, "go-test-race:"))
+		if !slices.Contains(args, "-race") {
+			return fmt.Errorf("missing exact -race argument in %q", event)
+		}
+		webIdx := slices.Index(args, "./internal/web")
+		allIdx := slices.Index(args, "./...")
+		if webIdx < 0 || allIdx < 0 || webIdx >= allIdx || allIdx != len(args)-1 {
+			return fmt.Errorf("expected ./internal/web before trailing ./... in %q", event)
+		}
+		return nil
+	}
+	if err := checkRaceEvent("go-test-race:test -trimpath ./internal/web ./..."); err == nil {
+		t.Fatal("control failed: checkRaceEvent accepted go test args without -race")
+	}
+	if err := checkRaceEvent("go-test-race:test -race ./... ./internal/web"); err == nil {
+		t.Fatal("control failed: checkRaceEvent accepted out-of-order packages")
+	}
+
 	for _, tc := range []struct {
 		name   string
 		target string
@@ -372,8 +393,8 @@ esac
 				t.Fatalf("bun install (%d) must finish before go-test-race (%d) and bun-typecheck (%d): %v",
 					installIdx, raceIdx, typecheckIdx, events)
 			}
-			if !strings.Contains(events[raceIdx], "-race") || !strings.Contains(events[raceIdx], "./internal/web") {
-				t.Fatalf("expected race flag and slow-first package order, got: %s", events[raceIdx])
+			if err := checkRaceEvent(events[raceIdx]); err != nil {
+				t.Fatal(err)
 			}
 
 			// Warm run: node_modules/.installed is already present and up to date, so no reinstall.
