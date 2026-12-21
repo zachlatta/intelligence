@@ -143,14 +143,6 @@ func scanBotRow(r pgx.CollectableRow) (botRow, error) {
 // Label is what it is doing, in a word (botTurnLabel).
 func (b botRow) Label() string { return botTurnLabel(b.Status, b.ActiveTurnStatus, b.QueuedTurns) }
 
-// RuntimeLabel is how the pages name its runtime: V1 Paseo (an enrolled host) or V2 Container.
-func (b botRow) RuntimeLabel() string {
-	if b.Runtime == bot.RuntimeContainer {
-		return "V2 Container"
-	}
-	return "V1 Paseo"
-}
-
 // Avatar is its emoji, or its name's first letter.
 func (b botRow) Avatar() string {
 	if b.Emoji != "" {
