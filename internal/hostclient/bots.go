@@ -103,6 +103,8 @@ type BotWorkspaceCollectArgs struct {
 	Base   map[string]string `json:"base,omitempty"`
 	// Container: the turn ran in its own container: read its /work/bot, then remove it.
 	Container bool `json:"container,omitempty"`
+	// Discard (with Container): the turn was canceled: remove its container without reading it.
+	Discard bool `json:"discard,omitempty"`
 }
 
 // BotGateRunArgs run Command with sh -c in the bot's directory.
@@ -244,6 +246,9 @@ func parseBot(kind string, decode func(any) error) (any, error) {
 		}
 		if a.Container && !botUUIDRe.MatchString(a.TurnID) {
 			return nil, errors.New("bot_workspace_collect of a container turn needs its turnId")
+		}
+		if a.Discard && !a.Container {
+			return nil, errors.New("bot_workspace_collect discards only a container turn's container")
 		}
 		for p := range a.Base {
 			if err := BotFilePath(p); err != nil {

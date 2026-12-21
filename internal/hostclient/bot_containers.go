@@ -206,7 +206,9 @@ func (w *Watcher) collectBotContainer(ctx context.Context, a BotWorkspaceCollect
 		return CommandResult{}, err
 	}
 	out := BotFilesResult{Changed: []BotFileChange{}}
-	if dir, derr := bc.BotDir(a.TurnID); derr == nil {
+	if a.Discard {
+		// a canceled turn: what its agent left is not synced, so nothing is read
+	} else if dir, derr := bc.BotDir(a.TurnID); derr == nil {
 		if out, err = collectBotWorkspace(dir, a.Base); err != nil {
 			return CommandResult{}, err
 		}

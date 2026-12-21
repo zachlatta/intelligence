@@ -53,3 +53,20 @@ GRANT SELECT (id, account_id, bot_id, status, pdw_capabilities) ON bot_turns TO 
 GRANT SELECT (id, account_id, pdw_capabilities, deleted_at) ON bots TO intelligence_secret_broker;
 CREATE POLICY secret_broker_reads ON bot_turns FOR SELECT TO intelligence_secret_broker USING (true);
 CREATE POLICY secret_broker_reads ON bots FOR SELECT TO intelligence_secret_broker USING (true);
+
+-- pdw_write is retired: a bot's PDW capabilities are now the secret broker's
+-- (secretbroker.PDWCapabilities), and what pdw_write offered (proposals) is pdw_propose_mutation.
+-- Each bot that has it gets pdw_propose_mutation in its place, once, the rest kept in order.
+-- bot_turns.pdw_capabilities is new here (every row '[]'), so it holds no pdw_write.
+UPDATE bots b SET pdw_capabilities = (
+    SELECT coalesce(jsonb_agg(to_jsonb(r.cap) ORDER BY r.pos), '[]'::jsonb)
+    FROM (
+        SELECT DISTINCT ON (c.cap) c.cap, c.pos
+        FROM (
+            SELECT CASE WHEN e.cap = 'pdw_write' THEN 'pdw_propose_mutation' ELSE e.cap END AS cap, e.pos
+            FROM jsonb_array_elements_text(b.pdw_capabilities) WITH ORDINALITY AS e(cap, pos)
+        ) c
+        ORDER BY c.cap, c.pos
+    ) r
+)
+WHERE b.pdw_capabilities ? 'pdw_write';

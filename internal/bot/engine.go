@@ -594,7 +594,9 @@ func (e *Engine) collected(ctx context.Context, commandID string, c commandRow) 
 		if err != nil {
 			return nil, err
 		}
-		if c.status == hostclient.CommandSucceeded && c.result.BotFiles != nil {
+		if t.Status == TurnCanceled {
+			// a canceled turn's container was removed unread (removeCanceledContainer)
+		} else if c.status == hostclient.CommandSucceeded && c.result.BotFiles != nil {
 			var baseJSON []byte
 			if err := tx.QueryRow(ctx, `SELECT base_files FROM bot_turns WHERE id = $1`, t.ID).Scan(&baseJSON); err != nil {
 				return nil, err
@@ -827,7 +829,8 @@ func takeFinalAnswer(ctx context.Context, tx pgx.Tx, account int64, t Turn, now 
 // done or fail, too).
 func (e *Engine) settleFinished(ctx context.Context) error {
 	rows, err := e.Store.DB.Query(ctx, `SELECT id::text, account_id FROM bot_turns
-		WHERE settled_at IS NULL AND status IN ('succeeded', 'failed') AND finished_at > $1::timestamptz - interval '1 day'
+		WHERE settled_at IS NULL AND finished_at > $1::timestamptz - interval '1 day'
+		  AND (status IN ('succeeded', 'failed') OR status = 'canceled' AND runtime = 'container' AND host <> '')
 		ORDER BY finished_at LIMIT $2`, e.Store.now(), engineBatch)
 	if err != nil {
 		return err
@@ -866,7 +869,13 @@ func (e *Engine) settleTurn(ctx context.Context, account int64, id string) error
 			Scan(&runtime, &collect, &settled, &baseJSON); err != nil {
 			return nil, err
 		}
-		if settled != nil || (t.Status != TurnSucceeded && t.Status != TurnFailed) {
+		if settled != nil {
+			return nil, nil
+		}
+		if t.Status == TurnCanceled && runtime == RuntimeContainer && t.Host != "" {
+			return nil, e.removeCanceledContainer(ctx, tx, account, t, collect, now)
+		}
+		if t.Status != TurnSucceeded && t.Status != TurnFailed {
 			return nil, nil
 		}
 		if t.Status == TurnSucceeded && needsAnswer(t) {
@@ -936,6 +945,38 @@ func (e *Engine) settleTurn(ctx context.Context, account int64, id string) error
 		_, err = tx.Exec(ctx, `UPDATE bot_turns SET settled_at = $2 WHERE id = $1`, t.ID, now)
 		return out, err
 	})
+}
+
+// removeCanceledContainer settles a canceled container turn that a host took: it queues the
+// removal of the turn's container (bot_workspace_collect with discard, so nothing its agent left is
+// synced) once the turn's start command has finished, so the removal never overtakes the
+// container's creation; a start still under way leaves the turn for a later pass.
+func (e *Engine) removeCanceledContainer(ctx context.Context, tx pgx.Tx, account int64, t Turn, collect string, now time.Time) error {
+	if collect == "" {
+		var starting bool
+		if err := tx.QueryRow(ctx, `SELECT coalesce((SELECT c.status NOT IN ('succeeded', 'failed', 'expired') AND c.expires_at > $2
+				FROM commands c WHERE c.id = t.start_command_id), false)
+			FROM bot_turns t WHERE t.id = $1`, t.ID, now).Scan(&starting); err != nil {
+			return err
+		}
+		if starting {
+			return nil
+		}
+		var d Dispatch
+		err := pgx.BeginFunc(ctx, tx, func(sp pgx.Tx) error {
+			var err error
+			d, err = e.launcher(RuntimeContainer).CollectWorkspace(ctx, sp, CollectSpec{Account: account, Host: t.Host, Now: now,
+				Args: hostclient.BotWorkspaceCollectArgs{BotID: t.BotID, TurnID: t.ID, Discard: true}})
+			return err
+		})
+		if err != nil {
+			e.logf("bot %s turn %s: its container's removal not queued: %v", t.BotID, t.ID, err)
+		} else if _, err := tx.Exec(ctx, `UPDATE bot_turns SET collect_command_id = $2 WHERE id = $1`, t.ID, d.CommandID); err != nil {
+			return err
+		}
+	}
+	_, err := tx.Exec(ctx, `UPDATE bot_turns SET settled_at = $2 WHERE id = $1`, t.ID, now)
+	return err
 }
 
 // loadBotAny is the account's bot id, deleted or not.

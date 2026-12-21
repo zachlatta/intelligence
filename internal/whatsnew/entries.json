@@ -1,5 +1,13 @@
 [
   {
+    "id": "bot-pdw-capabilities",
+    "released": "2026-12-21",
+    "title": "Bots: choose exactly what each bot may do in PDW",
+    "summary": "New bot and a bot's Soul & settings tab list PDW capabilities one by one: read PDW data and shared skills (the default), propose PDW changes (each still reviewed), send notifications, push to feeds, and read and reply in the agents' mailbox. Writing shared skills is last, opt-in, and never on by default. A bot reaches only what is ticked; bots that could write PDW before can now propose changes.",
+    "media": "bot-pdw-capabilities.png",
+    "mediaAlt": "The New bot form on a local instance with throwaway data: preset, name, role, models, runtime and host, then a PDW capabilities box with Read PDW data and Read shared skills ticked, and unticked Propose PDW changes, Send notifications, Push to feeds, Read and reply in the agents' mailbox, and Write shared skills (opt-in), above notifications and quiet hours."
+  },
+  {
     "id": "bots-chat-workspace",
     "released": "2026-12-20",
     "title": "Bots: chat with persistent teammates and see what they keep",

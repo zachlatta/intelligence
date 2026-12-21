@@ -338,4 +338,46 @@ func TestV2BotContainerTurnEndToEnd(t *testing.T) {
 	if got := g.botFile("beta", "memory/beta.md"); got != "Beta's own notes." {
 		t.Fatalf("beta's file = %q", got)
 	}
+
+	// Canceling a running container turn removes its container and its agent with it; what the
+	// agent left in /work/bot is not synced back, and the turn's credential is revoked.
+	rec = call(t, g.h, http.MethodPost, "/api/bots/alpha/messages", `{"text":"Start something long."}`, sameOriginFetch)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("message alpha again: %d %s", rec.Code, rec.Body)
+	}
+	decodeBotBody(t, rec.Body.Bytes(), &msg)
+	cturn := msg.TurnID
+	g.botDeliver()
+	st, ccontainer, _ := g.botTurnRow(cturn)
+	if st != bot.TurnRunning || ccontainer == "" {
+		t.Fatalf("alpha's long turn = %s in %q", st, ccontainer)
+	}
+	cdir, err := g.m.BotDir(cturn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cdir, "memory", "alpha.md"), []byte("Half-written."), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if rec := call(t, g.h, http.MethodPost, "/api/bots/alpha/turns/"+cturn+"/cancel", `{}`, sameOriginFetch); rec.Code != http.StatusOK {
+		t.Fatalf("cancel alpha's turn: %d %s", rec.Code, rec.Body)
+	}
+	if kinds := g.botDeliver(); !contains(kinds, hostclient.BotWorkspaceCollectKind) {
+		t.Fatalf("host-a ran %v after the cancel, want the container's removal", kinds)
+	}
+	if _, err := g.m.BotDir(cturn); !errors.Is(err, runner.ErrNoRun) {
+		t.Fatalf("the canceled turn's container: %v, want ErrNoRun", err)
+	}
+	if running, _ := g.eng.Running(ctx, ccontainer); running {
+		t.Fatalf("the canceled turn's container %s still runs", ccontainer)
+	}
+	if got := g.botFile("alpha", "memory/alpha.md"); got != "Alpha's plan, revised." {
+		t.Fatalf("a canceled turn's file was synced back: %q", got)
+	}
+	if err := g.d.Owner.QueryRow(ctx, `SELECT count(*) FROM run_credentials WHERE bot_turn_id = $1 AND revoked_at IS NULL`, cturn).Scan(&live); err != nil || live != 0 {
+		t.Fatalf("the canceled turn's live credentials = %d %v", live, err)
+	}
+	if st, _, _ := g.botTurnRow(cturn); st != bot.TurnCanceled {
+		t.Fatalf("alpha's canceled turn = %s", st)
+	}
 }

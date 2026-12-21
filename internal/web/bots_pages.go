@@ -18,6 +18,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/bot"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/schedule"
+	"github.com/zachlatta/intelligence/internal/secretbroker"
 )
 
 // The bot pages (README, Bots): the roster (/bots), a bot's chat and inspector (/bots/{slug}) and
@@ -81,13 +82,17 @@ var botPresets = []botPreset{
 		"Watches my hosts (disk, load, failed services, pending updates), fixes what is safe to fix and reports the rest."},
 }
 
-// pdwCapabilityChoices are the PDW capabilities the forms offer; the first two are the
-// read-only default.
+// pdwCapabilityChoices are the PDW capabilities the forms offer: every one of the secret broker's
+// (secretbroker.PDWCapabilities; a test holds them equal), the read-only default first and
+// skills_write, which no default includes, last.
 var pdwCapabilityChoices = []struct{ Key, Label string }{
-	{"pdw_read", "Read PDW data"},
-	{"skills_read", "Read shared skills"},
-	{"pdw_write", "Write PDW data (proposals)"},
-	{"skills_write", "Write shared skills"},
+	{secretbroker.CapPDWRead, "Read PDW data (search, SQL, Intelligence's read tools)"},
+	{secretbroker.CapSkillsRead, "Read shared skills"},
+	{secretbroker.CapPDWProposeMutation, "Propose PDW changes (each goes through PDW's review)"},
+	{secretbroker.CapPDWNotify, "Send notifications"},
+	{secretbroker.CapPDWFeedPush, "Push to feeds"},
+	{secretbroker.CapZRLBotEmail, "Read and reply in the agents' mailbox"},
+	{secretbroker.CapSkillsWrite, "Write shared skills (opt-in: changes every agent's skills)"},
 }
 
 // botRow is one bot as bot_status shows it.

@@ -4852,6 +4852,11 @@ whose runtime is `container` runs each turn in a V2 run container of its own (Ru
   `{"error"}` and fails the turn. The reconciler leaves running container turns to this (and to
   the 2-hour timeout). Settling's `bot_workspace_collect` (with `container`) reads `/work/bot`
   back as Settling does, then removes the container.
+- **Canceled.** A container turn canceled (or whose bot is archived) after a host took it has its
+  container, and so its agent, removed: once its start command has finished, so the removal never
+  overtakes the container's creation, the engine queues `bot_workspace_collect` with `container`
+  and `discard`, which removes the container without reading it; nothing the agent left in
+  `/work/bot` is synced back. Its credential was revoked when it was canceled.
 
 **Who may change what.**
 
@@ -4906,8 +4911,11 @@ the account's read-only role, writing only through the routes above:
   (`V1 Paseo` or `V2 Container`). New bot opens a form: a preset (Blank, Chief of staff,
   Personal Engineering Manager, Home Monitor, Host / Ops Assistant) fills in a stored template,
   an emoji and a role; then the slug (from the name), host, foreground and background models
-  (`provider/model`, offered from `provider_models`), runtime, PDW capabilities (read-only
-  `pdw_read` and `skills_read` checked), notifications and quiet hours. It sends `POST /api/bots`.
+  (`provider/model`, offered from `provider_models`), runtime, PDW capabilities (each of the
+  secret broker's, labelled: read PDW data, read shared skills, propose PDW changes, send
+  notifications, push to feeds, the agents' mailbox, and last, opt-in, write shared skills; the
+  read-only `pdw_read` and `skills_read` checked), notifications and quiet hours. It sends `POST
+  /api/bots`.
 - `/bots/{slug}` (`?thread=`; an archived bot by its id, read-only): the chat beside an
   inspector. The chat shows the thread's last 100 messages, Markdown rendered (raw HTML shown as
   text) with local times, then follows `GET /api/bots/{id}/stream`: new messages, what the bot is
