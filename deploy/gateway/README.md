@@ -45,6 +45,19 @@ gateway itself changes (`internal/gateway`, this directory, or what they depend 
 
 To roll back, point the resource back at the previous tag and deploy again.
 
+### Changes that need their own gateway release
+
+A change to the gateway reaches traffic only when a new tag is released as above: a server deploy
+from `main` never carries it, for V1 hosts in gateway mode and V2 runs alike, since both reach the
+providers through this one resource. Until the release, the running gateway behaves as its tag did.
+
+- **Codex streams without an event-stream media type.** The gateway reads the usage of a
+  successful `POST /backend-api/codex/responses` whose media type arrives as `text/plain` (gzip or
+  not) or not at all as the event stream it is. A gateway released before this records such
+  responses with no model and no tokens, so the usage views, budgets and login readings miss them.
+  Release it as above; nothing else changes, and rows recorded before the release stay as they
+  were (nothing rewrites them).
+
 ### Ports and the tailnet
 
 The gateway is reachable on the tailnet only, under its own machine name (a Tailscale node beside

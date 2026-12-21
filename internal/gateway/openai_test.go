@@ -513,3 +513,37 @@ func TestOpenAIAllowlistAndNoWebSockets(t *testing.T) {
 		t.Errorf("claude-only token on /openai: %d, want 403", resp.StatusCode)
 	}
 }
+
+// Only Codex's generation route, answered with success, is read as a stream when its media type
+// is text/plain or absent; every other route, status, media type and provider keeps its own.
+func TestTapMediaTypeReadsUntypedCodexStreams(t *testing.T) {
+	t.Parallel()
+	codex, claude := OpenAI(nil), Anthropic(nil)
+	const sse = "text/event-stream"
+	for _, c := range []struct {
+		prov         *Provider
+		method, path string
+		status       int
+		ct, want     string
+	}{
+		{codex, "POST", "/backend-api/codex/responses", 200, "", sse},
+		{codex, "POST", "/backend-api/codex/responses", 200, "text/plain", sse},
+		{codex, "POST", "/backend-api/codex/responses", 200, "Text/Plain; charset=utf-8", sse},
+		{codex, "POST", "/backend-api/codex/responses", 200, "text/event-stream", "text/event-stream"},
+		{codex, "POST", "/backend-api/codex/responses", 200, "application/json", "application/json"},
+		{codex, "POST", "/backend-api/codex/responses", 200, "text/html", "text/html"},
+		{codex, "POST", "/backend-api/codex/responses", 200, "text/plain; =bad", "text/plain; =bad"},
+		{codex, "POST", "/backend-api/codex/responses", 500, "text/plain", "text/plain"},
+		{codex, "POST", "/backend-api/codex/responses", 429, "", ""},
+		{codex, "POST", "/backend-api/codex/responses", 101, "", ""},
+		{codex, "GET", "/backend-api/codex/responses", 200, "", ""},
+		{codex, "POST", "/backend-api/codex/responses/compact", 200, "text/plain", "text/plain"},
+		{codex, "GET", "/backend-api/codex/models", 200, "", ""},
+		{claude, "POST", "/v1/messages", 200, "text/plain", "text/plain"},
+		{claude, "POST", "/v1/messages", 200, "", ""},
+	} {
+		if got := c.prov.tapMediaType(c.method, c.path, c.status, c.ct); got != c.want {
+			t.Errorf("%s %s %s %d %q: %q, want %q", c.prov.Name, c.method, c.path, c.status, c.ct, got, c.want)
+		}
+	}
+}

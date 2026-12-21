@@ -504,10 +504,11 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, prov *Provider, 
 				return errRetry // ReverseProxy closes the body and calls ErrorHandler, which writes nothing
 			}
 			body = &meteredBody{ReadCloser: resp.Body, timer: timer, idle: idle, completed: &completed,
-				tap: newTap(prov.newParser(), resp.Header.Get("Content-Type"), resp.Header.Get("Content-Encoding"), func() {
-					completed.Store(true)
-					cancel(errCompleted)
-				})}
+				tap: newTap(prov.newParser(), prov.tapMediaType(r.Method, rest, resp.StatusCode, resp.Header.Get("Content-Type")),
+					resp.Header.Get("Content-Encoding"), func() {
+						completed.Store(true)
+						cancel(errCompleted)
+					})}
 			resp.Body = body
 			return nil
 		},

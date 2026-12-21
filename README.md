@@ -1119,6 +1119,10 @@ each CLI behaves behind it.
   credential; a client's `chatgpt-account-id` is always dropped, so a run cannot choose the account.
   Codex's `originator`, `version`, `session-id`, `thread-id`, `x-codex-turn-state` and other headers
   pass through. `Accept-Encoding` is narrowed to what the usage tap reads (Codex offers `zstd`). A
+  successful `POST /backend-api/codex/responses` whose media type arrives as `text/plain` or not at
+  all is read for usage as the event stream it is (the client still gets the response's own headers
+  and bytes); no other route, status, media type or provider is (`deploy/gateway/README.md`,
+  Changes that need their own gateway release). A
   stream ends at `response.completed` (or `response.incomplete` / `response.failed`): the gateway
   closes it to the client then, as Codex streams were seen held open after it.
 - **Antigravity / agy (base-URL mode, plus interception).** agy runs with

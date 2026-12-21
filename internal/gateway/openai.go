@@ -45,6 +45,12 @@ func OpenAI(upstream *url.URL) *Provider {
 		webSocket: map[string]bool{
 			"GET /backend-api/codex/responses": true,
 		},
+		// The Responses stream is SSE even when its media type arrives as text/plain or not at
+		// all: read it as SSE then, or its usage goes uncounted. Compaction and the model list
+		// answer JSON and are read by their media type alone.
+		untypedStreams: map[string]bool{
+			"POST /backend-api/codex/responses": true,
+		},
 		inject: func(h http.Header, up Upstream) {
 			h.Set("Authorization", "Bearer "+up.AccessToken)
 			h.Del("Chatgpt-Account-Id")

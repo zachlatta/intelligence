@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"encoding/json"
+	"mime"
 	"net/http"
 	"net/url"
 	"strings"
@@ -19,6 +20,10 @@ type Provider struct {
 	// webSocket is the allowlist, in the same form, of the routes that may upgrade to a WebSocket
 	// when the proxy relays them (Proxy.WebSockets).
 	webSocket map[string]bool
+	// untypedStreams is the allowlist, in the same form, of the routes that answer only with an
+	// event stream, whose successful response the usage tap reads as one when its media type is
+	// text/plain or absent (untypedStream).
+	untypedStreams map[string]bool
 	// inject sets the login's credentials (and the headers they need) on the upstream request,
 	// after every client credential is gone.
 	inject    func(h http.Header, up Upstream)
@@ -34,6 +39,24 @@ type Provider struct {
 func (p *Provider) allows(method, path string) bool { return p.allow[method+" "+path] }
 
 func (p *Provider) allowsWebSocket(method, path string) bool { return p.webSocket[method+" "+path] }
+
+// tapMediaType is the media type the usage tap reads a response of status and contentType as. It
+// is contentType, except on a route in untypedStreams: there a successful (2xx) response whose
+// media type is text/plain or absent is read as text/event-stream, since the stream may reach the
+// gateway with its media type dropped upstream, or set to text/plain by an HTTP stack on the way.
+// Only the tap's reading changes: the client gets the response's own headers and bytes.
+func (p *Provider) tapMediaType(method, path string, status int, contentType string) string {
+	if !p.untypedStreams[method+" "+path] || status < 200 || status > 299 {
+		return contentType
+	}
+	if strings.TrimSpace(contentType) == "" {
+		return "text/event-stream"
+	}
+	if media, _, err := mime.ParseMediaType(contentType); err == nil && media == "text/plain" {
+		return "text/event-stream"
+	}
+	return contentType
+}
 
 // AnthropicUpstream is where the Anthropic adapter sends requests.
 const AnthropicUpstream = "https://api.anthropic.com"
