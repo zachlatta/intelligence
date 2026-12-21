@@ -228,7 +228,15 @@ func (e *Engine) DeleteModelGroup(ctx context.Context, account int64, id string)
 		if used {
 			return conflict("group token is used by a workflow or active run; remove those references first")
 		}
-		_, err := tx.Exec(ctx, "UPDATE model_groups SET deleted_at=now() WHERE id=$1", id)
+		var bot string
+		err := tx.QueryRow(ctx, `SELECT slug FROM bots WHERE account_id=$1 AND deleted_at IS NULL AND (model_group_id=$2 OR bg_model_group_id=$2)
+    ORDER BY slug LIMIT 1`, account, id).Scan(&bot)
+		if err == nil {
+			return conflict("group is the model of bot %s; give that bot another model first (/bots/%s, Soul & settings)", bot, bot)
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		_, err = tx.Exec(ctx, "UPDATE model_groups SET deleted_at=now() WHERE id=$1", id)
 		return err
 	})
 }

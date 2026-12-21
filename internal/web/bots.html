@@ -94,7 +94,7 @@
     {{if .Role}}<p class="role">{{.Role}}</p>{{end}}
     {{if .LastMessagePreview}}<p class="preview">{{if eq .LastMessageRole "user"}}You: {{end}}{{.LastMessagePreview}}</p>{{end}}
     <div class="badges">
-      <span class="badge tag" title="foreground model">{{.Provider}} · {{.Model}}</span>
+      <span class="badge tag" title="{{if .ModelGroup}}foreground model group: each turn takes its best eligible model{{else}}foreground model{{end}}">{{.ModelLabel}}</span>
       <span class="badge" title="where its turns run">{{.RuntimeLabel}}</span>
       <span class="badge">{{.ActiveRoutines}} {{plural .ActiveRoutines "routine" "routines"}}</span>
       <span class="badge">{{.Pages}} {{plural .Pages "page" "pages"}}</span>
@@ -106,13 +106,23 @@
 
 {{define "botmodelfields"}}{{/* . is a botFormData plus the bot being changed (or nil): .Form, .Bot */}}
 <div class="fields">
-  <div><label for="bot-model">Foreground model <span class="meta">(chat: provider/model)</span></label>
-    <input id="bot-model" name="model" class="mono" list="bot-models" required placeholder="claude/claude-opus-5-5" value="{{with .Bot}}{{.Provider}}/{{.Model}}{{end}}"></div>
+  <div><label for="bot-group">Foreground model group <span class="meta">(chat: each turn takes the group's best eligible model)</span></label>
+    <select id="bot-group" name="modelGroup">
+      <option value="">none: the fixed model</option>
+      {{range $i, $g := .Form.Groups}}<option value="{{$g.ID}}"{{if $.Bot}}{{if eq $g.ID $.Bot.ModelGroupID}} selected{{end}}{{else if eq $i 0}} selected{{end}}>{{$g.Name}}</option>{{end}}
+    </select></div>
+  <div><label for="bot-model">Fixed model <span class="meta">(provider/model; with a group, its fallback)</span></label>
+    <input id="bot-model" name="model" class="mono" list="bot-models" placeholder="claude/claude-opus-5-5" value="{{with .Bot}}{{.FixedModel}}{{end}}"></div>
   <div><label for="bot-thinking">Thinking</label><input id="bot-thinking" name="thinking" value="{{with .Bot}}{{.Thinking}}{{end}}"></div>
 </div>
 <div class="fields">
-  <div><label for="bot-bgmodel">Background model <span class="meta">(routines)</span></label>
-    <input id="bot-bgmodel" name="bgModel" class="mono" list="bot-models" required placeholder="claude/claude-haiku-5-5" value="{{with .Bot}}{{.BGProvider}}/{{.BGModel}}{{end}}"></div>
+  <div><label for="bot-bggroup">Background model group <span class="meta">(routines)</span></label>
+    <select id="bot-bggroup" name="bgModelGroup">
+      <option value="">none: fixed, else as foreground</option>
+      {{range .Form.Groups}}<option value="{{.ID}}"{{if $.Bot}}{{if eq .ID $.Bot.BGModelGroupID}} selected{{end}}{{end}}>{{.Name}}</option>{{end}}
+    </select></div>
+  <div><label for="bot-bgmodel">Fixed model <span class="meta">(provider/model; with a group, its fallback)</span></label>
+    <input id="bot-bgmodel" name="bgModel" class="mono" list="bot-models" placeholder="empty: as foreground" value="{{with .Bot}}{{.BGFixedModel}}{{end}}"></div>
   <div><label for="bot-bgthinking">Thinking</label><input id="bot-bgthinking" name="bgThinking" value="{{with .Bot}}{{.BGThinking}}{{end}}"></div>
 </div>
 <datalist id="bot-models">{{range .Form.Models}}<option value="{{.Value}}">{{.Label}}</option>{{end}}</datalist>
@@ -228,7 +238,7 @@
 <div class="crumbs"><a href="/bots">Bots</a><span class="sep">/</span><span>{{.Bot.Slug}}</span></div>
 <div class="page-head"><div class="bot-title"><span class="bot-avatar" aria-hidden="true">{{.Bot.Avatar}}</span>
   <div><h1>{{.Bot.Name}} {{template "botbadges" .Bot}}</h1>
-  <p class="sub">{{if .Bot.Role}}{{.Bot.Role}} · {{end}}<span class="mono">{{.Bot.Provider}}/{{.Bot.Model}}</span> · {{.Bot.RuntimeLabel}}{{if .Bot.Host}} on {{.Bot.Host}}{{end}}</p></div></div></div>
+  <p class="sub">{{if .Bot.Role}}{{.Bot.Role}} · {{end}}<span{{if not .Bot.ModelGroup}} class="mono"{{end}} title="foreground model{{if .Bot.ModelGroup}} group{{end}}">{{.Bot.ModelLabel}}</span> · {{.Bot.RuntimeLabel}}{{if .Bot.Host}} on {{.Bot.Host}}{{end}}</p></div></div></div>
 <p id="progress" class="progress"></p>
 {{if .Bot.Archived}}<p class="banner">This bot is archived: its history stays readable, and it takes no more turns.</p>{{else if eq .Bot.Status "paused"}}<p class="banner">This bot is paused: messages wait until you resume it (Soul &amp; settings).</p>{{end}}
 

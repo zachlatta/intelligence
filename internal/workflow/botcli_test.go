@@ -83,6 +83,8 @@ func TestBotCLISendsEachCommandWithTheRightCredential(t *testing.T) {
 		{[]string{"ls"}, "", "POST", "/api/sql", "Bearer test-host-key", nil},
 		{[]string{"create", "--slug", "chief", "--name", "Chief", "--provider", "claude", "--model", "claude-opus-5-5", "--bg-provider", "claude", "--bg-model", "claude-haiku-5-5", "--template", "chief-of-staff"},
 			"", "POST", "/api/bots", "Bearer iapt_test", map[string]any{"slug": "chief", "bgModel": "claude-haiku-5-5", "template": "chief-of-staff"}},
+		{[]string{"create", "--slug", "scout", "--name", "Scout", "--model-group", "frontier_models_model", "--bg-model-group", "Claude Opus 5.5"},
+			"", "POST", "/api/bots", "Bearer iapt_test", map[string]any{"slug": "scout", "modelGroup": "frontier_models_model", "bgModelGroup": "Claude Opus 5.5", "provider": ""}},
 		{[]string{"message", "chief", "--text", "-"}, "What is on today?", "POST", "/api/bots/chief/messages", "Bearer iapt_test", map[string]any{"text": "What is on today?"}},
 		{[]string{"file", "put", "chief", "--path", "USER.md", "--content", "Works mornings."}, "", "PUT", "/api/bots/chief/files", "Bearer iapt_test", map[string]any{"path": "USER.md", "content": "Works mornings."}},
 		{[]string{"file", "rm", "chief", "--path", "USER.md"}, "", "DELETE", "/api/bots/chief/files", "Bearer iapt_test", map[string]any{"path": "USER.md"}},

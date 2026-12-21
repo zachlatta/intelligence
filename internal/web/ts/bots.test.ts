@@ -30,6 +30,7 @@ import type { BotStreamMessage, BotStreamState } from "./api/types.gen.ts";
 
 const form = (extra: Partial<BotFormValues> = {}): BotFormValues => ({
   name: "Example Chief", emoji: " 🧭 ", role: " Keeps the week. ", template: "chief-of-staff", primary: true,
+  modelGroup: "", bgModelGroup: "",
   model: "claude/claude-opus-5-5", thinking: "", bgModel: "claude/claude-haiku-5-5", bgThinking: "low", runtime: "paseo",
   host: "", pdwCapabilities: ["pdw_read", "skills_read"], notifyPolicy: "important", quietStart: "", quietEnd: "", quietTz: "", ...extra,
 });
@@ -77,6 +78,14 @@ describe("logic", () => {
     const p = botPatch(form({ runtime: "container", host: "host-1", repo: " /srv/example ", repoUrl: "github.com/example/app" }));
     has(p, { runtime: "container", host: "host-1", repo: "/srv/example", repoUrl: "github.com/example/app", quietHours: {} });
     expect("slug" in p).toBe(false);
+  });
+
+  test("a model group goes with or without a fixed model, and clears with empty", () => {
+    const g = "00000000-0000-4000-8000-0000000000aa";
+    has(botSpec(form({ modelGroup: g, model: "", bgModel: "" })), { modelGroup: g, bgModelGroup: "", provider: "", model: "",
+      bgProvider: "", bgModel: "" });
+    has(botPatch(form({ modelGroup: g, bgModelGroup: g })), { modelGroup: g, bgModelGroup: g, provider: "claude", model: "claude-opus-5-5" });
+    has(botPatch(form()), { modelGroup: "", bgModelGroup: "" });
   });
 
   test("routineSpec sends exactly one cadence", () => {

@@ -1,5 +1,13 @@
 [
   {
+    "id": "bots-on-model-groups",
+    "released": "2026-12-21",
+    "title": "Bots can run on a model group",
+    "summary": "A bot's model no longer has to be fixed. In New bot on Bots, or a bot's Soul & settings, pick a model group such as Frontier Models for its chats and another for its routines: each turn takes the group's best eligible model, thinking included, when it starts. A fixed provider/model given too is the fallback when nothing in the group is eligible, and bots with a fixed model keep it. From the CLI: intelligence bot create --model-group frontier_models_model.",
+    "media": "bots-on-model-groups.png",
+    "mediaAlt": "The New bot form on Bots, on a local instance with throwaway data: Foreground model group set to Frontier Models with an empty fixed model as its fallback, and Background model group set to none, which follows the foreground."
+  },
+  {
     "id": "bot-routines-no-approval",
     "released": "2026-12-21",
     "title": "Bot routines start active right away, and bots can manage their own",

@@ -28,10 +28,15 @@ Read (this host's key, through /api/sql):
 
 Change, as an agent with an agent approval token (INTELLIGENCE_AGENT_TOKEN, --token-file <path>,
 --token <request id>, or the only saved one; intelligence agent-token request ... --actions create,input):
-  intelligence bot create --slug <slug> --name <name> --provider <p> --model <m> --bg-provider <p> --bg-model <m>
-      [--thinking <t>] [--bg-thinking <t>] [--role <text>] [--template blank|chief-of-staff|monitor]
+  intelligence bot create --slug <slug> --name <name>
+      (--model-group <group> | --provider <p> --model <m> [--thinking <t>])
+      [--bg-model-group <group> | --bg-provider <p> --bg-model <m> [--bg-thinking <t>]]
+      [--role <text>] [--template blank|chief-of-staff|monitor]
       [--runtime paseo|container] [--host <host>] [--repo <path>] [--repo-url <host/owner/name>]
       [--notify-policy all|important|urgent_only|none]                                 (needs create)
+      A model group (its token, name or id: read model_groups) gives each turn the group's best eligible
+      model as it starts; a fixed --provider/--model given too is its fallback. The background (routines)
+      follows the foreground unless given its own.
   intelligence bot message <bot> --text <text>|@<file>|- [--thread <id>]              (needs launch or input)
   intelligence bot file put <bot> --path <path> --content <text>|@<file>|- [--expect <sha256>|new]   (create)
   intelligence bot file rm <bot> --path <path>                                         (needs create)
@@ -143,6 +148,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	slug, name, role, tmpl := str("slug"), str("name"), str("role"), str("template")
 	provider, model, thinking := str("provider"), str("model"), str("thinking")
 	bgProvider, bgModel, bgThinking := str("bg-provider"), str("bg-model"), str("bg-thinking")
+	modelGroup, bgModelGroup := str("model-group"), str("bg-model-group")
 	runtime, host, repo, repoURL, notifyPolicy := str("runtime"), str("host"), str("repo"), str("repo-url"), str("notify-policy")
 	instructions, cron, tz, every, at, gate, overlap := str("instructions"), str("cron"), str("tz"), str("every"), str("at"), str("gate"), str("overlap")
 	modelClass, routineStatus := str("model-class"), str("status")
@@ -209,7 +215,8 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 
 	switch cmd {
 	case "ls", "list":
-		return c.botSQL(`SELECT slug, name, status, is_primary AS primary, provider || '/' || model AS model, runtime, files, queued_turns,
+		return c.botSQL(`SELECT slug, name, status, is_primary AS primary, coalesce(model_group, provider || '/' || model) AS model,
+			coalesce(bg_model_group, bg_provider || '/' || bg_model) AS bg_model, runtime, files, queued_turns,
 			coalesce(active_turn_status, '') AS active, active_routines, last_message_at
 			FROM bot_status WHERE deleted_at IS NULL ORDER BY is_primary DESC, slug`)
 	case "show":
@@ -234,7 +241,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	case "create":
 		spec := map[string]any{"slug": *slug, "name": *name, "role": *role, "template": *tmpl, "provider": *provider, "model": *model,
 			"thinking": *thinking, "bgProvider": *bgProvider, "bgModel": *bgModel, "bgThinking": *bgThinking, "runtime": *runtime,
-			"host": *host, "repo": *repo, "repoUrl": *repoURL, "notifyPolicy": *notifyPolicy}
+			"host": *host, "repo": *repo, "repoUrl": *repoURL, "notifyPolicy": *notifyPolicy, "modelGroup": *modelGroup, "bgModelGroup": *bgModelGroup}
 		return withToken(http.MethodPost, "/api/bots", spec)
 	case "message":
 		ref, err := bot()

@@ -17,6 +17,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/paseo"
 	"github.com/zachlatta/intelligence/internal/webpush"
+	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 // The execution engine (README, Bots: execution) runs queued turns. Each pass it fires due
@@ -50,13 +51,30 @@ type Dispatch struct {
 }
 
 // StartSpec starts a turn. ReuseHost is where the bot's warm agent (Args.ReuseAgentID) lives:
-// a launcher that places the turn elsewhere clears ReuseAgentID.
+// a launcher that places the turn elsewhere clears ReuseAgentID. PickModel, when set, fills
+// Args' provider, model, thinking and mode for the host the launcher picked (a model group's
+// choice depends on the host); a launcher calls it, in tx, before it queues the start.
 type StartSpec struct {
 	Account   int64
 	Bot       Bot
 	Now       time.Time
 	ReuseHost string
 	Args      *hostclient.BotTurnStartArgs
+	PickModel func(ctx context.Context, tx pgx.Tx, host string) error
+}
+
+// pickModel runs s.PickModel for host, if any.
+func (s StartSpec) pickModel(ctx context.Context, tx pgx.Tx, host string) error {
+	if s.PickModel == nil {
+		return nil
+	}
+	return s.PickModel(ctx, tx, host)
+}
+
+// ModelSuggester is the model group suggestion engine (workflow.Engine): it chooses a group's
+// best eligible provider, model and thinking on a host and records the suggestion in tx.
+type ModelSuggester interface {
+	SuggestGroupModelTx(ctx context.Context, tx pgx.Tx, account int64, requestedBy string, req workflow.ModelRequest) (workflow.ModelChoice, error)
 }
 
 // CollectSpec syncs a finished turn's workspace back, from the host that ran it.
@@ -132,6 +150,9 @@ func (p PaseoLauncher) StartTurn(ctx context.Context, tx pgx.Tx, s StartSpec) (D
 	if host != s.ReuseHost {
 		s.Args.ReuseAgentID = ""
 	}
+	if err := s.pickModel(ctx, tx, host); err != nil {
+		return Dispatch{}, err
+	}
 	return enqueue(ctx, tx, host, hostclient.BotTurnStartKind, s.Args, startTTL, s.Now)
 }
 
@@ -164,10 +185,11 @@ func (unwiredContainer) RunGate(context.Context, pgx.Tx, GateSpec) (Dispatch, er
 // second server replica racing it changes nothing twice (row locks and the one-active-turn index).
 type Engine struct {
 	Store       *Store
-	Paseo       TurnLauncher  // runtime paseo; NewEngine sets PaseoLauncher
-	Container   TurnLauncher  // runtime container (phase 4); nil refuses with ErrContainerV2
-	Settle      time.Duration // default 10s
-	TurnTimeout time.Duration // default 2h
+	Paseo       TurnLauncher   // runtime paseo; NewEngine sets PaseoLauncher
+	Container   TurnLauncher   // runtime container (phase 4); nil refuses with ErrContainerV2
+	Models      ModelSuggester // chooses a model group's model for a turn; nil runs only fixed models
+	Settle      time.Duration  // default 10s
+	TurnTimeout time.Duration  // default 2h
 	Logf        func(format string, a ...any)
 
 	kick chan struct{}
@@ -442,9 +464,13 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 				return nil, err
 			}
 		}
+		group := b.ModelGroupID
 		args.Provider, args.Model, args.Thinking = b.Provider, b.Model, b.Thinking
-		if t.ModelClass == "background" && b.BGProvider != "" && b.BGModel != "" {
-			args.Provider, args.Model, args.Thinking = b.BGProvider, b.BGModel, b.BGThinking
+		if t.ModelClass == "background" {
+			group = b.BGModelGroupID
+			if b.BGProvider != "" && b.BGModel != "" || group != "" {
+				args.Provider, args.Model, args.Thinking = b.BGProvider, b.BGModel, b.BGThinking
+			}
 		}
 		args.Mode = paseo.UnattendedMode(args.Provider)
 		system, turn := BuildPrompt(in)
@@ -477,10 +503,30 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 		if !args.IsolatedSession && prevAgent != "" && prevProvider == args.Provider && prevModel == args.Model {
 			args.ReuseAgentID = prevAgent
 		}
+		spec := StartSpec{Account: account, Bot: b, Now: now, ReuseHost: prevHost, Args: &args}
+		var groupRef, suggestionRef any
+		if group != "" {
+			groupRef = group
+			spec.PickModel = func(ctx context.Context, tx pgx.Tx, host string) error {
+				id, err := e.pickGroupModel(ctx, tx, account, b, group, host, &args)
+				if id != "" {
+					suggestionRef = id
+				}
+				if err != nil {
+					return err
+				}
+				// The warm agent carries over only on the same model.
+				args.ReuseAgentID = ""
+				if !args.IsolatedSession && prevAgent != "" && host == prevHost && prevProvider == args.Provider && prevModel == args.Model {
+					args.ReuseAgentID = prevAgent
+				}
+				return nil
+			}
+		}
 		var d Dispatch
 		err = pgx.BeginFunc(ctx, tx, func(sp pgx.Tx) error { // a savepoint: a refusal leaves tx usable to fail the turn
 			var err error
-			d, err = e.launcher(b.Runtime).StartTurn(ctx, sp, StartSpec{Account: account, Bot: b, Now: now, ReuseHost: prevHost, Args: &args})
+			d, err = e.launcher(b.Runtime).StartTurn(ctx, sp, spec)
 			return err
 		})
 		var be *Error
@@ -514,12 +560,51 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 		}
 		capsJSON, _ := json.Marshal(caps)
 		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET status = 'starting', host = $2, runtime = $3, provider = $4, model = $5, thinking = $6,
-				isolated_session = $7, start_command_id = $8, base_files = $9, transcript_seq = $10, started_at = $11, pdw_capabilities = $12
-			WHERE id = $1`, t.ID, d.Host, b.Runtime, args.Provider, args.Model, args.Thinking, args.IsolatedSession, d.CommandID, baseJSON, seq, now, capsJSON); err != nil {
+				isolated_session = $7, start_command_id = $8, base_files = $9, transcript_seq = $10, started_at = $11, pdw_capabilities = $12,
+				model_group_id = $13, model_suggestion_id = $14
+			WHERE id = $1`, t.ID, d.Host, b.Runtime, args.Provider, args.Model, args.Thinking, args.IsolatedSession, d.CommandID, baseJSON, seq, now, capsJSON,
+			groupRef, suggestionRef); err != nil {
 			return nil, err
 		}
 		return nil, publish(ctx, tx, account, b.ID)
 	})
+}
+
+// pickGroupModel fills args with model group group's best eligible provider, model and thinking
+// on host, asked of the suggestion engine for bot b, and returns the suggestion's id. When nothing
+// in the group is eligible (or the group is gone) it keeps b's fixed model in args, if it has
+// one, and otherwise refuses with why, failing the turn.
+func (e *Engine) pickGroupModel(ctx context.Context, tx pgx.Tx, account int64, b Bot, group, host string, args *hostclient.BotTurnStartArgs) (string, error) {
+	fallback := args.Provider != "" && args.Model != ""
+	if e.Models == nil {
+		if fallback {
+			return "", nil
+		}
+		return "", &Error{Status: 503, Msg: "this server has no model group suggestions, and the bot's model is a model group with no fixed model to fall back on"}
+	}
+	var choice workflow.ModelChoice
+	err := pgx.BeginFunc(ctx, tx, func(sp pgx.Tx) error { // a savepoint: a refused group leaves tx usable for the fallback
+		var err error
+		choice, err = e.Models.SuggestGroupModelTx(ctx, sp, account, "bot:"+b.ID, workflow.ModelRequest{Group: group, Host: host})
+		return err
+	})
+	var refused *workflow.Refusal
+	switch {
+	case errors.As(err, &refused):
+		choice = workflow.ModelChoice{Message: refused.Msg}
+	case err != nil:
+		return "", err
+	}
+	if choice.Eligible && choice.Provider != "" && choice.Model != "" {
+		args.Provider, args.Model, args.Thinking = choice.Provider, choice.Model, choice.Thinking
+		args.Mode = paseo.UnattendedMode(args.Provider)
+		return choice.SuggestionID, nil
+	}
+	if fallback {
+		e.logf("bot %s: model group %s: %s; running its fixed model %s/%s", b.Slug, group, choice.Message, args.Provider, args.Model)
+		return choice.SuggestionID, nil
+	}
+	return choice.SuggestionID, &Error{Status: 409, Msg: choice.Message}
 }
 
 // commandRow is what the engine reads of a host command.

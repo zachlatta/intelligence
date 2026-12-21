@@ -197,6 +197,8 @@ export interface BotSpec {
   bgProvider: string;
   bgModel: string;
   bgThinking: string;
+  modelGroup: string;
+  bgModelGroup: string;
   runtime: string;
   host: string;
   repo: string;
@@ -219,6 +221,8 @@ export interface BotPatch {
   bgProvider?: string | null;
   bgModel?: string | null;
   bgThinking?: string | null;
+  modelGroup?: string | null;
+  bgModelGroup?: string | null;
   runtime?: string | null;
   host?: string | null;
   repo?: string | null;
@@ -243,6 +247,10 @@ export interface Bot {
   bgProvider: string;
   bgModel: string;
   bgThinking: string;
+  modelGroupId: string;
+  modelGroup: string;
+  bgModelGroupId: string;
+  bgModelGroup: string;
   runtime: string;
   host: string;
   repo: string;

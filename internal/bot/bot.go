@@ -160,21 +160,28 @@ func Token(tokenID, agentID string) Actor {
 
 // Bot is a live bots row with its default thread; DefaultThreadID is where messages without a thread go.
 type Bot struct {
-	ID                    string          `json:"id"`
-	Account               int64           `json:"-"`
-	Slug                  string          `json:"slug"`
-	Name                  string          `json:"name"`
-	Emoji                 string          `json:"emoji"`
-	Role                  string          `json:"role"`
-	Primary               bool            `json:"primary"`
-	Template              string          `json:"template"`
-	Status                string          `json:"status"`
-	Provider              string          `json:"provider"`
-	Model                 string          `json:"model"`
-	Thinking              string          `json:"thinking"`
-	BGProvider            string          `json:"bgProvider"`
-	BGModel               string          `json:"bgModel"`
-	BGThinking            string          `json:"bgThinking"`
+	ID         string `json:"id"`
+	Account    int64  `json:"-"`
+	Slug       string `json:"slug"`
+	Name       string `json:"name"`
+	Emoji      string `json:"emoji"`
+	Role       string `json:"role"`
+	Primary    bool   `json:"primary"`
+	Template   string `json:"template"`
+	Status     string `json:"status"`
+	Provider   string `json:"provider"`
+	Model      string `json:"model"`
+	Thinking   string `json:"thinking"`
+	BGProvider string `json:"bgProvider"`
+	BGModel    string `json:"bgModel"`
+	BGThinking string `json:"bgThinking"`
+	// ModelGroupID is the model group (model_groups) its foreground turns take their model from,
+	// chosen as each turn starts; "" for the fixed Provider/Model, which is otherwise the fallback.
+	ModelGroupID string `json:"modelGroupId"`
+	ModelGroup   string `json:"modelGroup"` // the group's name
+	// BGModelGroupID is ModelGroupID for background (routine) turns.
+	BGModelGroupID        string          `json:"bgModelGroupId"`
+	BGModelGroup          string          `json:"bgModelGroup"`
 	Runtime               string          `json:"runtime"`
 	Host                  string          `json:"host"`
 	Repo                  string          `json:"repo"`
@@ -192,14 +199,17 @@ type Bot struct {
 const botColumns = `b.id::text, b.account_id, b.slug, b.name, b.role, b.is_primary, b.template, b.status, b.provider, b.model,
 	b.thinking, b.bg_provider, b.bg_model, b.bg_thinking, b.runtime, b.host, b.repo, b.repo_url, b.pdw_capabilities,
 	b.notify_policy, b.quiet_hours, b.created_by, b.created_by_agent_token_id::text, b.created_at, b.updated_at,
-	coalesce((SELECT th.id::text FROM bot_threads th WHERE th.bot_id = b.id AND th.is_default), ''), b.emoji`
+	coalesce((SELECT th.id::text FROM bot_threads th WHERE th.bot_id = b.id AND th.is_default), ''), b.emoji,
+	coalesce(b.model_group_id::text, ''), coalesce((SELECT g.name FROM model_groups g WHERE g.id = b.model_group_id), ''),
+	coalesce(b.bg_model_group_id::text, ''), coalesce((SELECT g.name FROM model_groups g WHERE g.id = b.bg_model_group_id), '')`
 
 func scanBot(row pgx.Row) (Bot, error) {
 	var b Bot
 	var caps, quiet []byte
 	err := row.Scan(&b.ID, &b.Account, &b.Slug, &b.Name, &b.Role, &b.Primary, &b.Template, &b.Status, &b.Provider, &b.Model,
 		&b.Thinking, &b.BGProvider, &b.BGModel, &b.BGThinking, &b.Runtime, &b.Host, &b.Repo, &b.RepoURL, &caps,
-		&b.NotifyPolicy, &quiet, &b.CreatedBy, &b.CreatedByAgentTokenID, &b.CreatedAt, &b.UpdatedAt, &b.DefaultThreadID, &b.Emoji)
+		&b.NotifyPolicy, &quiet, &b.CreatedBy, &b.CreatedByAgentTokenID, &b.CreatedAt, &b.UpdatedAt, &b.DefaultThreadID, &b.Emoji,
+		&b.ModelGroupID, &b.ModelGroup, &b.BGModelGroupID, &b.BGModelGroup)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return b, ErrNotFound
 	}
@@ -260,18 +270,23 @@ func PublishEvent(ctx context.Context, tx pgx.Tx, account int64, botID string) e
 
 // Spec is a new bot (POST /api/bots).
 type Spec struct {
-	Slug            string            `json:"slug"`
-	Name            string            `json:"name"`
-	Emoji           string            `json:"emoji"`
-	Role            string            `json:"role"`
-	Primary         bool              `json:"primary"`
-	Template        string            `json:"template"`
-	Provider        string            `json:"provider"`
-	Model           string            `json:"model"`
-	Thinking        string            `json:"thinking"`
-	BGProvider      string            `json:"bgProvider"`
-	BGModel         string            `json:"bgModel"`
-	BGThinking      string            `json:"bgThinking"`
+	Slug       string `json:"slug"`
+	Name       string `json:"name"`
+	Emoji      string `json:"emoji"`
+	Role       string `json:"role"`
+	Primary    bool   `json:"primary"`
+	Template   string `json:"template"`
+	Provider   string `json:"provider"`
+	Model      string `json:"model"`
+	Thinking   string `json:"thinking"`
+	BGProvider string `json:"bgProvider"`
+	BGModel    string `json:"bgModel"`
+	BGThinking string `json:"bgThinking"`
+	// ModelGroup is a model group (its token, name or id) the foreground turns take their model
+	// from; Provider/Model may then be empty, or stay as the fallback. BGModelGroup is the same
+	// for background turns. A background with neither a group nor a model follows the foreground.
+	ModelGroup      string            `json:"modelGroup"`
+	BGModelGroup    string            `json:"bgModelGroup"`
 	Runtime         string            `json:"runtime"`
 	Host            string            `json:"host"`
 	Repo            string            `json:"repo"`
@@ -295,6 +310,8 @@ type Patch struct {
 	BGProvider      *string     `json:"bgProvider"`
 	BGModel         *string     `json:"bgModel"`
 	BGThinking      *string     `json:"bgThinking"`
+	ModelGroup      *string     `json:"modelGroup"`   // a group's token, name or id; "" for the fixed model
+	BGModelGroup    *string     `json:"bgModelGroup"` // the same for background turns
 	Runtime         *string     `json:"runtime"`
 	Host            *string     `json:"host"`
 	Repo            *string     `json:"repo"`
@@ -366,7 +383,18 @@ func oneLine(what, v string, maxRunes int, required bool) (string, error) {
 	return v, nil
 }
 
-func checkModel(what, provider, model, thinking string) error {
+// checkModel checks a fixed provider/model/thinking; with a model group (grouped) it may be
+// left out entirely.
+func checkModel(what, provider, model, thinking string, grouped bool) error {
+	if grouped && provider == "" && model == "" {
+		if thinking != "" {
+			return bad("%sthinking needs a %smodel: a model group's members carry their own thinking", what, what)
+		}
+		return nil
+	}
+	if !grouped && provider == "" && model == "" {
+		return bad("%smodel: give a model group or a provider/model", what)
+	}
 	if !providerRe.MatchString(provider) {
 		return bad("%sprovider is required: a provider name such as claude or codex, not %q", what, provider)
 	}
@@ -377,6 +405,22 @@ func checkModel(what, provider, model, thinking string) error {
 		return bad("%sthinking must be one word", what)
 	}
 	return nil
+}
+
+// resolveModelGroup is the id and name of the account's live model group ref names: its token
+// (with or without {{ }}), its name (ignoring case) or its id. An empty ref is no group.
+func resolveModelGroup(ctx context.Context, q querier, account int64, ref string) (id, name string, err error) {
+	ref = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(ref), "{{"), "}}"))
+	if ref == "" {
+		return "", "", nil
+	}
+	err = q.QueryRow(ctx, `SELECT id::text, name FROM model_groups
+		WHERE account_id = $1 AND deleted_at IS NULL AND (token = $2 OR lower(name) = lower($2) OR id::text = lower($2))
+		ORDER BY (token = $2) DESC, (id::text = lower($2)) DESC LIMIT 1`, account, ref).Scan(&id, &name)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", "", bad("no model group %q in this account: give a group's token, name or id (read model_groups)", ref)
+	}
+	return id, name, err
 }
 
 func checkCapabilities(caps []string) ([]string, error) {
@@ -422,10 +466,17 @@ func normalize(b *Bot, quiet QuietHours) error {
 	for _, f := range []*string{&b.Provider, &b.Model, &b.Thinking, &b.BGProvider, &b.BGModel, &b.BGThinking, &b.Host, &b.Repo, &b.RepoURL} {
 		*f = strings.TrimSpace(*f)
 	}
-	if err := checkModel("", b.Provider, b.Model, b.Thinking); err != nil {
+	// A background with neither a group nor a model follows the foreground.
+	if b.BGModelGroupID == "" && b.BGProvider == "" && b.BGModel == "" {
+		b.BGModelGroupID, b.BGModelGroup, b.BGProvider, b.BGModel = b.ModelGroupID, b.ModelGroup, b.Provider, b.Model
+		if b.BGThinking == "" {
+			b.BGThinking = b.Thinking
+		}
+	}
+	if err := checkModel("", b.Provider, b.Model, b.Thinking, b.ModelGroupID != ""); err != nil {
 		return err
 	}
-	if err := checkModel("background ", b.BGProvider, b.BGModel, b.BGThinking); err != nil {
+	if err := checkModel("background ", b.BGProvider, b.BGModel, b.BGThinking, b.BGModelGroupID != ""); err != nil {
 		return err
 	}
 	switch b.Runtime {
@@ -495,6 +546,13 @@ func (s *Store) Create(ctx context.Context, account int64, actor Actor, spec Spe
 	if b.NotifyPolicy == "" {
 		b.NotifyPolicy = NotifyImportant
 	}
+	var err error
+	if b.ModelGroupID, b.ModelGroup, err = resolveModelGroup(ctx, s.DB, account, spec.ModelGroup); err != nil {
+		return Bot{}, err
+	}
+	if b.BGModelGroupID, b.BGModelGroup, err = resolveModelGroup(ctx, s.DB, account, spec.BGModelGroup); err != nil {
+		return Bot{}, err
+	}
 	var quiet QuietHours
 	if spec.QuietHours != nil {
 		quiet = *spec.QuietHours
@@ -539,7 +597,7 @@ func (s *Store) Create(ctx context.Context, account int64, actor Actor, spec Spe
 	}
 	now := s.now()
 	var out Bot
-	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+	err = pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
 		var tokenRef any
 		if actor.TokenID != "" {
 			tokenRef = actor.TokenID
@@ -548,11 +606,13 @@ func (s *Store) Create(ctx context.Context, account int64, actor Actor, spec Spe
 		var id string
 		err := tx.QueryRow(ctx, `INSERT INTO bots (account_id, slug, name, role, is_primary, template, status, provider, model, thinking,
 				bg_provider, bg_model, bg_thinking, runtime, host, repo, repo_url, pdw_capabilities, notify_policy, quiet_hours,
-				created_by, created_by_agent_token_id, created_at, updated_at, emoji)
-			VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $22, $23)
+				created_by, created_by_agent_token_id, created_at, updated_at, emoji, model_group_id, bg_model_group_id)
+			VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $22, $23,
+				nullif($24, '')::uuid, nullif($25, '')::uuid)
 			RETURNING id::text`,
 			account, b.Slug, b.Name, b.Role, b.Primary, b.Template, b.Provider, b.Model, b.Thinking, b.BGProvider, b.BGModel,
-			b.BGThinking, b.Runtime, b.Host, b.Repo, b.RepoURL, caps, b.NotifyPolicy, b.QuietHours, actor.Name, tokenRef, now, b.Emoji).Scan(&id)
+			b.BGThinking, b.Runtime, b.Host, b.Repo, b.RepoURL, caps, b.NotifyPolicy, b.QuietHours, actor.Name, tokenRef, now, b.Emoji,
+			b.ModelGroupID, b.BGModelGroupID).Scan(&id)
 		switch {
 		case isUnique(err, "bots_account_slug"):
 			return conflict("this account already has a bot named %s", b.Slug)
@@ -626,16 +686,27 @@ func (s *Store) Update(ctx context.Context, account int64, actor Actor, ref stri
 		if p.QuietHours != nil {
 			quiet = *p.QuietHours
 		}
+		if p.ModelGroup != nil {
+			if b.ModelGroupID, b.ModelGroup, err = resolveModelGroup(ctx, tx, account, *p.ModelGroup); err != nil {
+				return err
+			}
+		}
+		if p.BGModelGroup != nil {
+			if b.BGModelGroupID, b.BGModelGroup, err = resolveModelGroup(ctx, tx, account, *p.BGModelGroup); err != nil {
+				return err
+			}
+		}
 		if err := normalize(&b, quiet); err != nil {
 			return err
 		}
 		caps, _ := json.Marshal(b.PDWCapabilities)
 		_, err = tx.Exec(ctx, `UPDATE bots SET name = $2, role = $3, is_primary = $4, status = $5, provider = $6, model = $7,
 				thinking = $8, bg_provider = $9, bg_model = $10, bg_thinking = $11, runtime = $12, host = $13, repo = $14,
-				repo_url = $15, pdw_capabilities = $16, notify_policy = $17, quiet_hours = $18, updated_at = $19, emoji = $20
+				repo_url = $15, pdw_capabilities = $16, notify_policy = $17, quiet_hours = $18, updated_at = $19, emoji = $20,
+				model_group_id = nullif($21, '')::uuid, bg_model_group_id = nullif($22, '')::uuid
 			WHERE id = $1`,
 			b.ID, b.Name, b.Role, b.Primary, b.Status, b.Provider, b.Model, b.Thinking, b.BGProvider, b.BGModel, b.BGThinking,
-			b.Runtime, b.Host, b.Repo, b.RepoURL, caps, b.NotifyPolicy, b.QuietHours, s.now(), b.Emoji)
+			b.Runtime, b.Host, b.Repo, b.RepoURL, caps, b.NotifyPolicy, b.QuietHours, s.now(), b.Emoji, b.ModelGroupID, b.BGModelGroupID)
 		if isUnique(err, "bots_account_primary") {
 			return conflict("this account already has a primary bot; make it not primary first")
 		}

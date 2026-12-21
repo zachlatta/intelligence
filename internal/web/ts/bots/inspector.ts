@@ -46,6 +46,8 @@ export function botFormValues(form: HTMLFormElement): BotFormValues {
     role: value(form, "role"),
     template: opt?.dataset.template ?? "",
     primary: checked(form, "primary"),
+    modelGroup: value(form, "modelGroup"),
+    bgModelGroup: value(form, "bgModelGroup"),
     model: value(form, "model"),
     thinking: value(form, "thinking"),
     bgModel: value(form, "bgModel"),

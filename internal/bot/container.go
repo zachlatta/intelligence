@@ -52,8 +52,9 @@ func pickContainerHost(ctx context.Context, tx pgx.Tx, account int64, pinned str
 }
 
 // containerSpec is what the bot's turn container runs: the newest runtime image, the bot's model
-// providers, and the pdw route when it has a PDW capability.
-func containerSpec(ctx context.Context, tx pgx.Tx, b Bot, ttl time.Duration) (*hostclient.BotContainerSpec, error) {
+// providers and provider (the one its turn runs on, which a model group chooses), and the pdw
+// route when it has a PDW capability.
+func containerSpec(ctx context.Context, tx pgx.Tx, b Bot, provider string, ttl time.Duration) (*hostclient.BotContainerSpec, error) {
 	var image string
 	err := tx.QueryRow(ctx, `SELECT image_ref FROM runtime_images ORDER BY published_at DESC, digest LIMIT 1`).Scan(&image)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -63,7 +64,7 @@ func containerSpec(ctx context.Context, tx pgx.Tx, b Bot, ttl time.Duration) (*h
 		return nil, err
 	}
 	s := &hostclient.BotContainerSpec{Image: image, Repo: b.RepoURL, TTLSeconds: int64(ttl / time.Second)}
-	for _, p := range []string{b.Provider, b.BGProvider} {
+	for _, p := range []string{b.Provider, b.BGProvider, provider} {
 		if p = strings.TrimSpace(p); p != "" && !slices.Contains(s.Providers, p) {
 			s.Providers = append(s.Providers, p)
 		}
@@ -83,7 +84,10 @@ func (l ContainerLauncher) StartTurn(ctx context.Context, tx pgx.Tx, s StartSpec
 	if ttl <= 0 {
 		ttl = 3 * time.Hour
 	}
-	spec, err := containerSpec(ctx, tx, s.Bot, ttl)
+	if err := s.pickModel(ctx, tx, host); err != nil {
+		return Dispatch{}, err
+	}
+	spec, err := containerSpec(ctx, tx, s.Bot, s.Args.Provider, ttl)
 	if err != nil {
 		return Dispatch{}, err
 	}

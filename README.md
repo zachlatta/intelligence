@@ -227,7 +227,7 @@ The hierarchy is hosts > workspaces > agents:
   Agent sessions, below); `workflow_run_events.agent_token_id` names the token an event came from:
   Agent approval tokens, below.
 - `bots` (each bot: slug, name, role, primary, template, status, foreground and background
-  models, runtime `paseo` or `container`, host, repository, `pdw_capabilities`, notify policy,
+  models, each a fixed provider/model or a model group (`model_group_id`, `bg_model_group_id`), runtime `paseo` or `container`, host, repository, `pdw_capabilities`, notify policy,
   quiet hours, who made it), `bot_files` (each bot's own files, siloed per bot, with SHA-256 and
   provenance `origin_class`) and `bot_file_revisions` (append-only history of every write and
   delete), `bot_threads`, `bot_messages`, `bot_turns` (serialized execution turns),
@@ -4460,9 +4460,11 @@ rankings and history through SQL (`model_groups`, `model_group_members`, `model_
   is eligible the answer is still 200, with `eligible: false` and a `message` naming up to three
   candidates' reasons; an unknown group or host is 400.
 - MCP: the `suggest_model` tool, with the same `group`, `host` and `exclude` arguments.
+- Bots: a bot whose model is a model group asks it once per turn, for the host the turn starts on
+  (Bots, Execution, below).
 
 Each is recorded in `workflow_model_suggestions` with no `run_id` or `step`, the ranked `host` and
-`requested_by` (`host:<name>`, `session` or `mcp:<token id>`; a run's own are `run`), and holds
+`requested_by` (`host:<name>`, `session`, `mcp:<token id>` or `bot:<bot id>`; a run's own are `run`), and holds
 back its quota pool exactly like a run's suggestion, so ask once per agent launched. It writes no
 run event, opens no model-quota wait and never queues a login switch.
 
@@ -4764,6 +4766,13 @@ runtime, which runs each turn in a fenced run container of its own (V2 container
 **A bot** has a `slug` (`^[a-z0-9][a-z0-9-]{0,47}$`, unique among the account's live bots), a name
 and role, at most one `is_primary` bot per account (its chief of staff), explicit foreground
 (`provider`, `model`, `thinking`) and background (`bg_provider`, `bg_model`, `bg_thinking`) models,
+each of which can instead be a model group (Model groups, below):
+`model_group_id` and `bg_model_group_id` name one of the account's `model_groups` (the API takes
+`modelGroup` and `bgModelGroup` as its token, name or id; `""` clears it). With a group, each turn
+takes the group's best eligible provider, model and thinking as it starts (Execution, below), and a
+fixed provider/model given as well is only the fallback for when nothing in the group is eligible;
+without one, the fixed model is required. A background with neither a group nor a model follows
+the foreground. A group a live bot uses cannot be deleted (409). Then
 a `runtime` (`paseo`, V1, or `container`, V2), an optional `host`, `repo` (a checkout's absolute
 path) and `repo_url`, `pdw_capabilities` (default `["pdw_read","skills_read"]`, so shared PDW data
 and skills stay read-only; each one of the secret broker's PDW capabilities, Secret broker (V2),
@@ -4841,8 +4850,16 @@ hand or one of its host commands finishes:
   (`WORKFLOW_CONTAINER_RUNTIME`), and fails it with `container runtime for bots is wired in V2`
   while it is off. A chat turn
   runs on the foreground model, a routine's on its model class (background by default:
-  `bg_provider`, `bg_model`, `bg_thinking`). `bot_turns` records the `runtime`, `provider`,
-  `model`, `thinking`, `start_command_id`, `workspace_id` and whether it `reused_agent`.
+  `bg_provider`, `bg_model`, `bg_thinking`). When that model is a model group, the launcher first
+  picks the host, then asks the group for its best eligible model on that host with the same
+  suggestion engine as workflows (`workflow.Engine.SuggestGroupModelTx`, in the start's
+  transaction: ranked by available quota and charged to its pool, recorded in
+  `workflow_model_suggestions` with `requested_by` `bot:<bot id>`). Nothing eligible (or the group
+  deleted): the fixed model if the bot has one, else the turn fails saying why. A turn that waits
+  for a host asks nothing. The warm agent carries over only while the chosen provider and model
+  stay the same. `bot_turns` records the `runtime`, `provider`,
+  `model`, `thinking`, `model_group_id` and `model_suggestion_id` (for a group), `start_command_id`,
+  `workspace_id` and whether it `reused_agent`.
 - **On the host.** `bot_turn_start` writes the bot's files into its own directory,
   `~/.local/share/intelligence/bots/<bot id>` (mode 0700; `hostclient.Watcher.BotsDir`), refusing
   any path that is absolute, hidden, has `..` or passes through a symlink, and removes workspace
@@ -4953,7 +4970,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 
 | Route | Who | Does |
 | --- | --- | --- |
-| `POST /api/bots` | owner, token `create` | 201 the bot (`slug`, `name`, `role`, `primary`, `template`, `provider`, `model`, `thinking`, `bgProvider`, `bgModel`, `bgThinking`, `runtime`, `host`, `repo`, `repoUrl`, `pdwCapabilities`, `notifyPolicy`, `quietHours`, `files`) |
+| `POST /api/bots` | owner, token `create` | 201 the bot (`slug`, `name`, `role`, `primary`, `template`, `modelGroup`, `bgModelGroup`, `provider`, `model`, `thinking`, `bgProvider`, `bgModel`, `bgThinking`, `runtime`, `host`, `repo`, `repoUrl`, `pdwCapabilities`, `notifyPolicy`, `quietHours`, `files`) |
 | `PUT /api/bots/{id}`, `DELETE /api/bots/{id}` | owner | change any field (and `status` `active` or `paused`); archive |
 | `POST /api/bots/{id}/threads` `{"title"}` | owner, token `launch`/`input` | 201 the thread |
 | `POST /api/bots/{id}/messages` `{"text", "threadId"?}` | owner, token `launch`/`input` | 201 the message with its `turnId`; the owner's text may carry `[attachment:<uuid>]` references (Attachments, above) |
@@ -4979,11 +4996,14 @@ the account's read-only role, writing only through the routes above:
   with its badge, then the active ones; paused and archived ones fold below. Each shows its emoji
   (`bots.emoji`, at most 16 characters), name, slug, role, what it is doing (`Idle`, `Queued`,
   `Running`), its newest message's first line and when (`last_message_preview`,
-  `last_message_at`), its active routines, living pages (`pages`), foreground model and runtime
+  `last_message_at`), its active routines, living pages (`pages`), foreground model (its model group's
+  name, `bot_status.model_group`, or `provider/model`) and runtime
   (`V1 Paseo` or `V2 Container`). New bot opens a form: a preset (Blank, Chief of staff,
   Personal Engineering Manager, Home Monitor, Host / Ops Assistant) fills in a stored template,
   an emoji and a role; then the slug (from the name), host, foreground and background models
-  (`provider/model`, offered from `provider_models`), runtime, PDW capabilities (each of the
+  (each a model group from `model_groups`, Frontier Models preselected for the foreground, and an
+  optional fixed `provider/model` offered from `provider_models`, the fallback with a group; a
+  background left empty follows the foreground), runtime, PDW capabilities (each of the
   secret broker's, labelled: read PDW data, read shared skills, propose PDW changes, send
   notifications, push to feeds, the agents' mailbox, and last, opt-in, write shared skills; the
   read-only `pdw_read` and `skills_read` checked), notifications and quiet hours. It sends `POST

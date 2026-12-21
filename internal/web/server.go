@@ -275,6 +275,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 		a.bots.Push = a.push
 	}
 	a.botEngine = bot.NewEngine(a.bots)
+	a.botEngine.Models = a.wf // a bot on a model group gets its model from the group's suggestions
 	if cfg.WorkflowContainerRuntime {
 		// Container bots run on the V2 runtime only while the server has it on; off, their turns
 		// fail with ErrContainerV2 as before.

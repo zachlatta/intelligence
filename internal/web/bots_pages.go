@@ -99,6 +99,7 @@ var pdwCapabilityChoices = []struct{ Key, Label string }{
 type botRow struct {
 	ID, Slug, Name, Emoji, Role, Template, Status                   string
 	Provider, Model, Thinking, BGProvider, BGModel, BGThinking      string
+	ModelGroupID, ModelGroup, BGModelGroupID, BGModelGroup          string
 	Runtime, Host, Repo, RepoURL, NotifyPolicy, CreatedBy           string
 	ActiveTurnID, ActiveTurnStatus, ActiveTurnHost, ActiveTurnAgent string
 	LastMessageRole, LastMessagePreview                             string
@@ -114,7 +115,8 @@ const botRowColumns = `id::text, slug, name, emoji, role, template, status, prov
 	runtime, host, repo, repo_url, notify_policy, created_by, coalesce(active_turn_id::text, ''), coalesce(active_turn_status, ''),
 	coalesce(active_turn_host, ''), coalesce(active_turn_agent_id, ''), coalesce(last_message_role, ''), coalesce(last_message_preview, ''),
 	is_primary, pdw_capabilities, quiet_hours, files, pages, threads, queued_turns, active_routines,
-	created_at, updated_at, deleted_at, last_message_at`
+	created_at, updated_at, deleted_at, last_message_at, coalesce(model_group_id::text, ''), coalesce(model_group, ''),
+	coalesce(bg_model_group_id::text, ''), coalesce(bg_model_group, '')`
 
 func scanBotRow(r pgx.CollectableRow) (botRow, error) {
 	var b botRow
@@ -123,7 +125,7 @@ func scanBotRow(r pgx.CollectableRow) (botRow, error) {
 		&b.BGModel, &b.BGThinking, &b.Runtime, &b.Host, &b.Repo, &b.RepoURL, &b.NotifyPolicy, &b.CreatedBy, &b.ActiveTurnID,
 		&b.ActiveTurnStatus, &b.ActiveTurnHost, &b.ActiveTurnAgent, &b.LastMessageRole, &b.LastMessagePreview, &b.Primary, &caps, &quiet,
 		&b.Files, &b.Pages, &b.Threads, &b.QueuedTurns, &b.ActiveRoutines, &b.CreatedAt, &b.UpdatedAt, &b.DeletedAt,
-		&b.LastMessageAt)
+		&b.LastMessageAt, &b.ModelGroupID, &b.ModelGroup, &b.BGModelGroupID, &b.BGModelGroup)
 	if err != nil {
 		return b, err
 	}
@@ -154,6 +156,29 @@ func (b botRow) Avatar() string {
 	return "?"
 }
 
+// ModelLabel is how the pages name its foreground model: its model group, or provider/model.
+func (b botRow) ModelLabel() string { return modelLabel(b.ModelGroup, b.Provider, b.Model) }
+
+func modelLabel(group, provider, model string) string {
+	if group != "" {
+		return group
+	}
+	return provider + "/" + model
+}
+
+// FixedModel is its fixed foreground provider/model, or "" when it has none (a group alone).
+func (b botRow) FixedModel() string { return fixedModel(b.Provider, b.Model) }
+
+// BGFixedModel is the settings form's background fixed model: empty for a group alone.
+func (b botRow) BGFixedModel() string { return fixedModel(b.BGProvider, b.BGModel) }
+
+func fixedModel(provider, model string) string {
+	if provider == "" && model == "" {
+		return ""
+	}
+	return provider + "/" + model
+}
+
 // Archived: deleted, kept for its history.
 func (b botRow) Archived() bool { return b.DeletedAt != nil }
 
@@ -167,6 +192,23 @@ func readBotRows(ctx context.Context, p *pgxpool.Pool, where string, args ...any
 
 // modelChoice is a model the hosts report, as provider/model.
 type modelChoice struct{ Value, Label string }
+
+// groupChoice is one of the account's model groups.
+type groupChoice struct{ ID, Name, Token string }
+
+// botModelGroups are the account's live model groups, Frontier Models first (the default for a
+// new bot), then by name.
+func botModelGroups(ctx context.Context, p *pgxpool.Pool) ([]groupChoice, error) {
+	rows, err := p.Query(ctx, `SELECT id::text, name, token FROM model_groups WHERE deleted_at IS NULL
+		ORDER BY token = 'frontier_models_model' DESC, lower(name), token`)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (groupChoice, error) {
+		var g groupChoice
+		return g, r.Scan(&g.ID, &g.Name, &g.Token)
+	})
+}
 
 // botChoices are what the bot forms offer: the account's hosts and the models they report.
 func botChoices(ctx context.Context, p *pgxpool.Pool) (hosts []string, models []modelChoice, err error) {
@@ -197,13 +239,18 @@ func botChoices(ctx context.Context, p *pgxpool.Pool) (hosts []string, models []
 type botFormData struct {
 	Hosts        []string
 	Models       []modelChoice
+	Groups       []groupChoice
 	Presets      []botPreset
 	Capabilities []struct{ Key, Label string }
 }
 
 func newBotFormData(ctx context.Context, p *pgxpool.Pool) (botFormData, error) {
 	hosts, models, err := botChoices(ctx, p)
-	return botFormData{Hosts: hosts, Models: models, Presets: botPresets, Capabilities: pdwCapabilityChoices}, err
+	if err != nil {
+		return botFormData{}, err
+	}
+	groups, err := botModelGroups(ctx, p)
+	return botFormData{Hosts: hosts, Models: models, Groups: groups, Presets: botPresets, Capabilities: pdwCapabilityChoices}, err
 }
 
 // botsPage is GET /bots: the roster, and the New bot form.

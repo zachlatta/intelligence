@@ -32,7 +32,9 @@ export interface BotFormValues {
   role: string;
   template?: string;
   primary?: boolean;
-  model: string; // provider/model
+  modelGroup: string; // a model group's id; "" for the fixed model alone
+  bgModelGroup: string;
+  model: string; // provider/model; with a group, its fallback (may be empty)
   thinking: string;
   bgModel: string;
   bgThinking: string;
@@ -63,6 +65,8 @@ export function botSpec(v: BotFormValues, browserTz = "UTC"): BotSpec {
     role: v.role.trim(),
     primary: !!v.primary,
     template: v.template || "blank",
+    modelGroup: v.modelGroup,
+    bgModelGroup: v.bgModelGroup,
     provider: fg.provider,
     model: fg.model,
     thinking: v.thinking.trim(),
@@ -88,6 +92,8 @@ export function botPatch(v: BotFormValues, browserTz = "UTC"): BotPatch {
     name: v.name.trim(),
     emoji: v.emoji.trim(),
     role: v.role.trim(),
+    modelGroup: v.modelGroup,
+    bgModelGroup: v.bgModelGroup,
     provider: fg.provider,
     model: fg.model,
     thinking: v.thinking.trim(),

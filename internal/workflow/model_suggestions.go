@@ -119,6 +119,22 @@ func inlineChoice(c map[string]any) string {
 // charged to its quota pool like a run's, but opens no model wait, writes no run event and never
 // asks a host to switch logins. requestedBy is host:<name>, session or mcp:<token id>.
 func (e *Engine) SuggestGroupModel(ctx context.Context, account int64, requestedBy string, req ModelRequest) (ModelChoice, error) {
+	var choice ModelChoice
+	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+		var err error
+		choice, err = e.SuggestGroupModelTx(ctx, tx, account, requestedBy, req)
+		return err
+	})
+	if err != nil {
+		return ModelChoice{}, err
+	}
+	return choice, nil
+}
+
+// SuggestGroupModelTx is SuggestGroupModel in the caller's transaction tx, so the suggestion
+// commits only with what it was for: a bot turn's start asks it (requestedBy bot:<bot id>) for the
+// host it picked, and the suggestion is recorded only if the start is.
+func (e *Engine) SuggestGroupModelTx(ctx context.Context, tx pgx.Tx, account int64, requestedBy string, req ModelRequest) (ModelChoice, error) {
 	ref := strings.TrimSpace(req.Group)
 	ref = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(ref, "{{"), "}}"))
 	host := strings.TrimSpace(req.Host)
@@ -130,7 +146,7 @@ func (e *Engine) SuggestGroupModel(ctx context.Context, account int64, requested
 		return ModelChoice{}, errors.New("suggestion outside a run needs its requester")
 	}
 	var choice ModelChoice
-	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+	err := func() error {
 		if host != "" {
 			var owns bool
 			if err := tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM host_keys WHERE host=$1 AND account_id=$2)", host, account).Scan(&owns); err != nil {
@@ -188,7 +204,7 @@ func (e *Engine) SuggestGroupModel(ctx context.Context, account int64, requested
 		return tx.QueryRow(ctx, `INSERT INTO workflow_model_suggestions(account_id,group_id,token,revision,provider,login,long_window,snapshot,message,exclude,host,requested_by)
             VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING id::text`,
 			account, choice.GroupID, choice.Token, revision, provider, login, window, snapshot, choice.Message, exclude, recordedHost, requestedBy).Scan(&choice.SuggestionID)
-	})
+	}()
 	if err != nil {
 		return ModelChoice{}, err
 	}
