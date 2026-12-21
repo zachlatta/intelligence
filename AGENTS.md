@@ -82,7 +82,7 @@ section has the format.
   headless Chromium (uv and Playwright, like the browser tests) and saves a PNG under 1.5 MiB.
   `SEED=rows.sql` adds throwaway rows first (keep the file in `.factory-scratch/`),
   `SELECTOR='#id'` crops to one element, `WIDTH` and `HEIGHT` size the viewport (1000 by 760), and
-  `SCHEME=dark` captures the dark theme.
+  `SCHEME=dark` captures the dark theme (`TOUCH=1`, as a touch phone).
 
 ## Repo hygiene
 

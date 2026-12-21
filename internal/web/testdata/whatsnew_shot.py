@@ -3,7 +3,7 @@
 Arguments: base URL, cookie name, cookie value, page path, output PNG, viewport width, viewport
 height, and a CSS selector ("" for the whole viewport). Loads the page signed in, waits for it to
 settle, clicks WHATSNEW_SHOT_CLICK (a CSS selector) when it is set, in the colour scheme
-WHATSNEW_SHOT_SCHEME (light, the default, or dark), and saves the PNG at one device pixel per CSS pixel, so a demo stays small. Exit 77 when
+WHATSNEW_SHOT_SCHEME (light, the default, or dark), as a phone with WHATSNEW_SHOT_TOUCH=1, and saves the PNG at one device pixel per CSS pixel, so a demo stays small. Exit 77 when
 Playwright or Chromium is missing; 1 when the page throws or the selector matches nothing.
 """
 import glob
@@ -53,7 +53,10 @@ with sync_playwright() as p:
     if scheme not in ("light", "dark"):
         print(f"FAIL: WHATSNEW_SHOT_SCHEME {scheme!r}: give light or dark")
         sys.exit(1)
-    ctx = browser.new_context(viewport={"width": int(width), "height": int(height)}, device_scale_factor=1, color_scheme=scheme)
+    # WHATSNEW_SHOT_TOUCH=1: a phone (touch, no hover), as the page sees one.
+    touch = os.environ.get("WHATSNEW_SHOT_TOUCH", "") == "1"
+    ctx = browser.new_context(viewport={"width": int(width), "height": int(height)}, device_scale_factor=1, color_scheme=scheme,
+                              is_mobile=touch, has_touch=touch)
     ctx.add_cookies([{"name": cookie_name, "value": cookie_val, "domain": host, "path": "/"}])
     page = ctx.new_page()
     errors = []

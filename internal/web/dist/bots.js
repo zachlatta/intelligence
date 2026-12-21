@@ -711,7 +711,7 @@ ${url}`);
     const body = document.createElement("div");
     body.className = "md";
     body.innerHTML = m.html;
-    const meta = document.createElement("footer");
+    const meta = document.createElement("div");
     meta.className = "msg-meta";
     const who = author(m);
     if (who) {

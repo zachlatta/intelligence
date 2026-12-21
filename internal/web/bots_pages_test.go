@@ -257,12 +257,14 @@ func TestBotsChatFirstMobileLayoutAndNewBotModal(t *testing.T) {
 		// one pill composer: + attach slot, a short placeholder, mic, a round send and a stop button
 		`class="composer-pill"`, `id="bot-attach-slot"`, `placeholder="Message Chief…"`, `data-short-placeholder="Ask anything"`,
 		`class="send-btn"`, `class="stop-btn" data-cancel-turn hidden`,
+		`<div class="msg-meta">`, // a plain div: the site's footer rule stays out of the thread
 	} {
 		if !strings.Contains(chat, want) {
 			t.Errorf("/bots/chief lacks %q", want)
 		}
 	}
 	for _, gone := range []string{
+		`<footer class="msg-meta">`,
 		`Enter sends, Shift+Enter`,                                  // a placeholder that clipped on phones
 		`class="page-pills"`,                                        // the second header row
 		`<span class="badge blue">Primary</span>`, `data-bot-label`, // pill stacks in the header

@@ -185,7 +185,7 @@ const PAGE = `<main data-page="bot" data-bot-id="b-1" data-bot-slug="chief" data
     <a data-thread-link href="/bots/chief?thread=th-1" aria-current="true">Main</a><a data-thread-link href="/bots/chief?thread=th-2">Other</a></details>
   <button type="button" data-new-thread aria-label="New chat"></button><span id="bot-state"></span>
   <div id="bot-chat"><article class="msg user" data-message-id="5"><div class="md"><p>hi</p></div></article>
-    <article class="msg bot" data-message-id="4" data-turn-id="t-0"><div class="md"><p>earlier</p></div><footer class="msg-meta"></footer></article></div>
+    <article class="msg bot" data-message-id="4" data-turn-id="t-0"><div class="md"><p>earlier</p></div><div class="msg-meta"></div></article></div>
   <div id="bot-live" hidden><span data-live-label></span><a data-live-link href="#">live</a><div data-live-blocks></div></div>
   <form id="bot-composer" data-empty><div id="bot-attachments"></div><span id="bot-attach-slot"></span><textarea name="text"></textarea>
     <button type="submit" class="send-btn">Send</button><button type="button" class="stop-btn" data-cancel-turn hidden>Stop</button></form>
@@ -252,6 +252,8 @@ describe("chat", () => {
     // borderless editorial: no banner header, a quiet meta line under the prose
     expect(last.querySelector("header")).toBeNull();
     expect(last.lastElementChild?.className).toBe("msg-meta");
+    // a plain div, so the site's footer rule (a hairline, padding, monospace) never reaches it
+    expect(last.lastElementChild?.tagName).toBe("DIV");
     expect(last.querySelector(".msg-meta")?.textContent).not.toContain("Bot");
     // a message from the Chief of Staff (a bot speaking as the owner) says who
     es().emit("message", { ...msg(8, "user", "<p>delegated</p>"), originClass: "bot" }, "v1:8");

@@ -198,7 +198,7 @@
   .msg .md img { max-width: 100%; border-radius: 10px; }
   .msg .md.thinking { color: var(--b-muted); font-size: 15px; animation: bot-breathe 1.8s ease-in-out infinite; }
   /* A quiet meta line under each message: who (when not plainly you or the bot), when, Transcript. */
-  .msg-meta { display: flex; align-items: center; gap: .55rem; min-height: 1.1rem; margin-top: .3rem; font-size: 12px; color: var(--b-faint); opacity: 0; transition: opacity .15s; }
+  .msg-meta { display: flex; align-items: center; gap: .55rem; min-height: 1.1rem; margin-top: .3rem; padding: 0; border: 0; font-family: inherit; font-size: 12px; color: var(--b-faint); opacity: 0; transition: opacity .15s; }
   .msg.user > .msg-meta { justify-content: flex-end; }
   .msg:hover > .msg-meta, .msg:focus-within > .msg-meta, .msg-meta:has(.msg-who) { opacity: 1; }
   @media (hover: none) { .msg-meta { opacity: .85; } }
@@ -563,7 +563,7 @@
 <article class="msg {{.Role}}{{if eq .OriginClass "routine"}} routine{{end}}" data-message-id="{{.ID}}"{{with .TurnID}} data-turn-id="{{.}}"{{end}}>
   <div class="md">{{trusted .HTML}}</div>
   {{if .Cards}}<div class="bot-cards" data-cards="{{json .Cards}}"></div>{{end}}
-  <footer class="msg-meta">{{if eq .Role "user"}}{{if eq .OriginClass "external_untrusted"}}<span class="msg-who">agent</span>{{else if eq .OriginClass "bot"}}<span class="msg-who">Chief of Staff</span>{{end}}{{else if eq .OriginClass "routine"}}<span class="msg-who">Routine</span>{{end}}{{at .CreatedAt "short"}}</footer>
+  <div class="msg-meta">{{if eq .Role "user"}}{{if eq .OriginClass "external_untrusted"}}<span class="msg-who">agent</span>{{else if eq .OriginClass "bot"}}<span class="msg-who">Chief of Staff</span>{{end}}{{else if eq .OriginClass "routine"}}<span class="msg-who">Routine</span>{{end}}{{at .CreatedAt "short"}}</div>
 </article>
 {{end}}
 

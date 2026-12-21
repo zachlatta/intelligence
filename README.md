@@ -5568,7 +5568,7 @@ what's new and Dismiss.
   signed in, with `host-1` reporting, plus the rows in `SEED=<file.sql>`; the page loads in headless
   Chromium (Playwright through uv), clicks `CLICK` (a CSS selector) first if given, for a panel
   the page opens on a click, and saves as a PNG, cropped to `SELECTOR` if given, failing over
-  1.5 MiB; `SCHEME=dark` shows it in the dark theme (light by default).
+  1.5 MiB; `SCHEME=dark` shows it in the dark theme (light by default), `TOUCH=1` as a touch phone.
 - `make preflight` fails when the branch changes a page template, style sheet, browser script or
   image under `internal/web` without a new entry or a `What's-New: none (<why>)` commit trailer,
   and when a new entry's demo is missing or over 1.5 MiB.
