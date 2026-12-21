@@ -15,16 +15,17 @@ import (
 
 // Agent transcripts (README, Run containers). A run's agents run in its container's own Paseo
 // daemon, with HOME in the run's work directory, so the session files their CLIs write (Claude
-// Code's ~/.claude/projects, Codex's ~/.codex/sessions) are in the container's home, which the host
-// removes with the container. CopyTranscripts copies them into the host's own session directories,
+// Code's ~/.claude/projects, Codex's ~/.codex/sessions, agy's full transcripts: see
+// antigravity_transcripts.go) are in the container's home, which the host removes with the
+// container. CopyTranscripts copies them into the host's own session directories,
 // where the host's agent session ingest reads every other agent's, under names that keep each run
 // apart. The host copies at each checkpoint and before it removes the container, and reports what
 // it copied to the server, which keeps it in run_agent_transcripts.
 
 // TranscriptFile is one agent session file copied out of a run's container.
 type TranscriptFile struct {
-	Provider  string `json:"provider"`  // claude or codex
-	SessionID string `json:"sessionId"` // the file's name without .jsonl (for Codex, rollout-<time>-<UUID>: the server reads the UUID)
+	Provider  string `json:"provider"`  // claude, codex or antigravity
+	SessionID string `json:"sessionId"` // the file's name without .jsonl (for Codex, rollout-<time>-<UUID>: the server reads the UUID; for Antigravity, its session directory's UUID)
 	Path      string `json:"path"`      // where it is, relative to the host's transcript directory
 	Bytes     int64  `json:"bytes"`
 	SHA256    string `json:"sha256"`
@@ -107,6 +108,11 @@ func CopyTranscripts(home, dest, runID string) ([]TranscriptFile, error) {
 			errs = append(errs, err)
 		}
 	}
+	lim := defaultTranscriptLimits
+	lim.copy -= total
+	agy, err := copyAntigravityTranscripts(home, dest, runID, lim)
+	out = append(out, agy...)
+	errs = append(errs, err)
 	return out, errors.Join(errs...)
 }
 

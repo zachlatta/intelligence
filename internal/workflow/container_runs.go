@@ -644,7 +644,9 @@ var transcriptSHA = regexp.MustCompile(`^[0-9a-f]{64}$`)
 // recordContainerTranscripts keeps, in run_agent_transcripts, the agents' session files a V2 run's
 // host copied out of its container with a checkpoint or the container's removal (runner
 // CopyTranscripts). A file the host reports oddly (another provider, a path out of its transcript
-// directory) is left out. A command with nothing copied records nothing.
+// directory, an Antigravity copy anywhere but its run's own session directory for a lower-case
+// UUID, another provider's under the Antigravity root, a path already in the report) is left out,
+// the rest kept. A command with nothing copied records nothing.
 func (e *Engine) recordContainerTranscripts(ctx context.Context, c fleet.Command, res hostclient.CommandResult) error {
 	if c.Status != hostclient.CommandSucceeded || res.RunContainer == nil {
 		return nil
@@ -667,12 +669,28 @@ func (e *Engine) recordContainerTranscripts(ctx context.Context, c fleet.Command
 	}
 	return pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		at := e.Now()
+		seen := map[string]bool{}
 		for _, f := range files {
 			p := path.Clean(f.Path)
-			if (f.Provider != "claude" && f.Provider != "codex") || !transcriptSHA.MatchString(f.SHA256) || f.Bytes < 0 ||
+			if !transcriptSHA.MatchString(f.SHA256) || f.Bytes < 0 || seen[p] ||
 				p != f.Path || p == "." || path.IsAbs(p) || p == ".." || strings.HasPrefix(p, "../") {
 				continue
 			}
+			agyRoot := strings.HasPrefix(p, runner.AntigravityTranscriptRoot+"/")
+			switch f.Provider {
+			case "claude", "codex":
+				if agyRoot {
+					continue
+				}
+			case "antigravity":
+				// The path names the run and the session (run_agent_transcripts_antigravity_path).
+				if !uuidRe.MatchString(f.SessionID) || p != runner.AntigravityTranscriptPath(args.RunID, f.SessionID) {
+					continue
+				}
+			default:
+				continue
+			}
+			seen[p] = true
 			if _, err := tx.Exec(ctx, `INSERT INTO run_agent_transcripts (run_id, account_id, host, path, provider, session_id, bytes, sha256,
 				command_id, first_copied_at, copied_at)
 				SELECT r.id, r.account_id, $2, $3, $4, $5, $6, $7, $8, $9, $9 FROM workflow_runs r WHERE r.id = $1 AND r.runtime = 'container'

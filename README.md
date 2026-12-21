@@ -1782,7 +1782,8 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   and the server refuses (409) any phase but `removed` for a generation already reported removed, so
   a late report cannot bring it back (a newer generation's reports go on as ever).
 - **Agent transcripts.** The run's agents write their CLI sessions in the container's `HOME`
-  (`/work/home`: Claude Code's `.claude/projects`, Codex's `.codex/sessions`), which goes with the
+  (`/work/home`: Claude Code's `.claude/projects`, Codex's `.codex/sessions`, agy's
+  `.gemini/antigravity-cli/brain`, below), which goes with the
   container. After each checkpoint and before removal the host copies them
   (`runner.CopyTranscripts`) into its own session directories, `HOST_RUNNER_TRANSCRIPTS_DIR` (the
   host user's home by default), as `.claude/projects/intelligence-run-<run>-<project>/...` and
@@ -1799,6 +1800,39 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   Codex sends the gateway) when its date and time are real (Gregorian leap years, hours 00-23,
   minutes and seconds 00-59), else empty: a suffix after the UUID, another prefix, an impossible
   or malformed date or time, or upper case stand for no session, and the row is still kept. A copy that fails is logged; the move or removal goes on.
+- **Antigravity transcripts.** agy keeps each session in `.gemini/antigravity-cli/brain/<session
+  UUID>/`, and its one authoritative stream is `.system_generated/logs/transcript_full.jsonl` there
+  (`transcript.jsonl` beside it truncates; `chunks/` holds fragments). The same copies (each
+  checkpoint and before removal, same limits, the same `transcripts` report) take only that file
+  (`runner.copyAntigravityTranscripts`), for each session directory named exactly by a lower-case
+  UUID (at most 1024 a copy, the first by id). Every directory on the way, the container's home
+  included, is opened without following a symlink, and the file must be regular with one link, so
+  no symlink, hard link, FIFO or crafted name takes anything else out; agy's credential, settings,
+  summaries database, annotations, truncated transcripts and chunks stay in the container. The copy
+  goes to a root of the host's own, `.intelligence/antigravity-sessions/` under
+  `HOST_RUNNER_TRANSCRIPTS_DIR`, never the host's `~/.gemini`, so the host's own agy never sees a
+  run's session and a run's session never meets the host's of the same id: one directory per run
+  and session, `intelligence-run-<run>-<session UUID>/.system_generated/logs/transcript_full.jsonl`,
+  written through an `os.Root` (nothing out of the root), its directories `0700` and the file
+  `0600`. It is reported as provider `antigravity`, session id the UUID; the server keeps it only
+  in exactly that shape for the command's own run (and the table's
+  `run_agent_transcripts_antigravity_path` check holds every row to it, and keeps other providers
+  out of that root), once per run, host and path, and a later copy updates that row. No transcript
+  text is logged, reported or stored: only the path, size and SHA-256. agy sends the gateway no
+  session id, so the copies match no request (`session_in_transcripts`) and, like every
+  transcript, never name an agent: a run's metering is the gateway's authenticated record alone.
+  **Read-only ingest.** A reader finds the copies on the host by listing the root's directories and
+  taking those named exactly `intelligence-run-<run UUID>-<session UUID>` (both lower case, 90
+  characters), reading only `.system_generated/logs/transcript_full.jsonl` in each; or with
+  `/api/sql`: `SELECT run_id, host, session_id, path, bytes, sha256 FROM run_agent_transcripts
+  WHERE provider = 'antigravity'`. The directory names the run and the session; the file is the
+  guest's own account and proves neither. The root holds no `conversation_summaries.db` or
+  `annotations/`, so a reader finds no title or working directory for them. PDW's Argon reader
+  takes one session directory per session under one configured root
+  (`AGENT_SESSIONS_ARGON_SESSIONS_DIR`, default the host's own `brain`), so it reads these files
+  as they are, but only when pointed at this root instead of the host's own; reading both needs a
+  second root in PDW (a separate change), whose session id should be the UUID read from the
+  directory's name, with the run kept apart.
 - **State.** `run_containers` (each run's current container: host, container, generation, image,
   phase, head, the checkpoint it restored), `run_container_events` (every phase reported, `POST
   /api/v2/runs/{id}/container`, refused from an older generation), `run_artifacts` (each
