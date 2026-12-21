@@ -43,7 +43,7 @@ import (
 const GitHubAppKeyRoot = "github_app_key"
 
 // githubRefreshBefore: a token with less than this left is not handed out again; a new one is
-// minted. `intelligence git-credential` caches a token until the same point.
+// minted.
 const githubRefreshBefore = 10 * time.Minute
 
 // githubProfiles are the permissions each profile asks for, and all a token may have. Never

@@ -3,7 +3,10 @@ package gitcredential
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"io/fs"
 	"net"
 	"net/http"
 	"os"
@@ -18,13 +21,17 @@ import (
 // fakeSock is agent.sock: it answers POST /v2/git-credential with a token for the repositories it
 // grants, as the host agent would after asking the broker.
 type fakeSock struct {
-	path    string
-	mu      sync.Mutex
-	calls   []map[string]string
-	granted map[string]bool
-	n       int
-	ttl     time.Duration
-	now     func() time.Time
+	path       string
+	mu         sync.Mutex
+	calls      []map[string]string
+	granted    map[string]bool
+	fixedToken string // when non-empty, returned on every granted call (broker lease reuse)
+	rejectCode int    // when non-zero, every call fails with this HTTP status
+	rejectMsg  string
+	rawBody    string // when non-empty, returned verbatim with 200 OK
+	n          int
+	ttl        time.Duration
+	now        func() time.Time
 }
 
 func newFakeSock(t *testing.T, now func() time.Time) *fakeSock {
@@ -57,14 +64,28 @@ func (s *fakeSock) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var in map[string]string
 	_ = json.NewDecoder(r.Body).Decode(&in)
 	s.calls = append(s.calls, in)
-	repo := in["host"] + "/" + in["path"]
+	if s.rejectCode != 0 {
+		w.WriteHeader(s.rejectCode)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": s.rejectMsg})
+		return
+	}
+	if s.rawBody != "" {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(s.rawBody))
+		return
+	}
+	repo := in["host"] + "/" + strings.ToLower(in["path"])
 	if !s.granted[repo] {
 		w.WriteHeader(http.StatusForbidden)
 		_ = json.NewEncoder(w).Encode(map[string]string{"error": "secret refused: " + repo + " is not granted to this run: it is not the run's repository"})
 		return
 	}
-	s.n++
-	_ = json.NewEncoder(w).Encode(map[string]any{"repo": repo, "profile": "read", "token": "ghs_fake" + strconv.Itoa(s.n),
+	tok := s.fixedToken
+	if tok == "" {
+		s.n++
+		tok = "ghs_fake" + strconv.Itoa(s.n)
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"repo": repo, "profile": "read", "token": tok,
 		"expires_at": s.now().Add(s.ttl).UTC().Format(time.RFC3339)})
 }
 
@@ -74,72 +95,206 @@ func (s *fakeSock) count() int {
 	return len(s.calls)
 }
 
+func (s *fakeSock) setReject(code int, msg string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.rejectCode, s.rejectMsg = code, msg
+}
+
+func (s *fakeSock) setFixedToken(tok string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.fixedToken = tok
+}
+
 type clock struct{ t time.Time }
 
 func (c *clock) now() time.Time { return c.t }
 
-func run(t *testing.T, sock, cache string, now func() time.Time, input string, args ...string) (int, string, string) {
+func runEnv(t *testing.T, env map[string]string, now func() time.Time, input string, args ...string) (int, string, string) {
 	t.Helper()
-	env := map[string]string{"INTELLIGENCE_AGENT_SOCK": sock, "INTELLIGENCE_GIT_CREDENTIAL_CACHE": cache}
 	var out, errb bytes.Buffer
 	code := Run(context.Background(), args, func(k string) string { return env[k] }, strings.NewReader(input), &out, &errb, now)
 	return code, out.String(), errb.String()
 }
 
+func run(t *testing.T, sock, cache string, now func() time.Time, input string, args ...string) (int, string, string) {
+	t.Helper()
+	return runEnv(t, map[string]string{"INTELLIGENCE_AGENT_SOCK": sock, CacheEnv: cache}, now, input, args...)
+}
+
+func legacyCacheFile(dir, repo string) string {
+	sum := sha256.Sum256([]byte(repo))
+	return filepath.Join(dir, hex.EncodeToString(sum[:16])+".json")
+}
+
+func seedLegacyCache(t *testing.T, dir, repo, tok string, exp time.Time) string {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	p := legacyCacheFile(dir, repo)
+	b, err := json.Marshal(map[string]any{"token": tok, "expires_at": exp.UTC()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func assertNoTokenUnder(t *testing.T, root, tok string) {
+	t.Helper()
+	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		b, err := os.ReadFile(p)
+		if err == nil && strings.Contains(string(b), tok) {
+			t.Fatalf("persisted token %q found in %s", tok, p)
+		}
+		return nil
+	})
+}
+
 const getApp = "protocol=https\nhost=github.com\npath=acme/app.git\n\n"
 
-func TestGetAsksTheSocketAndCachesUntilTenMinutesBeforeExpiry(t *testing.T) {
+// Stale cache files in any of the three legacy cache locations (INTELLIGENCE_GIT_CREDENTIAL_CACHE,
+// $XDG_RUNTIME_DIR/intelligence-git-credential, $HOME/.cache/intelligence/git-credential) must
+// never be reused, and no fresh GitHub token may be persisted in any of them.
+func TestGetIgnoresAllThreeLegacyCacheLocationsAndPersistsNothing(t *testing.T) {
 	t.Parallel()
 	clk := &clock{t: time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)}
-	s := newFakeSock(t, clk.now)
-	cache := filepath.Join(t.TempDir(), "cache")
-	code, out, errs := run(t, s.path, cache, clk.now, getApp, "get")
-	if code != 0 || errs != "" {
-		t.Fatalf("%d %q", code, errs)
+	staleExp := clk.t.Add(55 * time.Minute)
+
+	cases := []struct {
+		name     string
+		setupEnv func(t *testing.T, sock, root string) (env map[string]string, cacheDir string)
+	}{
+		{
+			name: "CacheEnv",
+			setupEnv: func(t *testing.T, sock, root string) (map[string]string, string) {
+				dir := filepath.Join(root, "explicit-cache")
+				return map[string]string{"INTELLIGENCE_AGENT_SOCK": sock, CacheEnv: dir}, dir
+			},
+		},
+		{
+			name: "XDG_RUNTIME_DIR",
+			setupEnv: func(t *testing.T, sock, root string) (map[string]string, string) {
+				xdg := filepath.Join(root, "xdg")
+				return map[string]string{"INTELLIGENCE_AGENT_SOCK": sock, "XDG_RUNTIME_DIR": xdg}, filepath.Join(xdg, "intelligence-git-credential")
+			},
+		},
+		{
+			name: "HOME",
+			setupEnv: func(t *testing.T, sock, root string) (map[string]string, string) {
+				home := filepath.Join(root, "home")
+				return map[string]string{"INTELLIGENCE_AGENT_SOCK": sock, "HOME": home}, filepath.Join(home, ".cache", "intelligence", "git-credential")
+			},
+		},
 	}
-	want := "username=x-access-token\npassword=ghs_fake1\npassword_expiry_utc=" + strconv.FormatInt(clk.t.Add(time.Hour).Unix(), 10) + "\n"
-	if out != want {
-		t.Fatalf("out %q, want %q", out, want)
-	}
-	if s.count() != 1 || s.calls[0]["host"] != "github.com" || s.calls[0]["path"] != "acme/app" {
-		t.Fatalf("calls %v", s.calls)
-	}
-	// The cache is private.
-	fi, err := os.Stat(cache)
-	if err != nil || fi.Mode().Perm() != 0o700 {
-		t.Fatalf("cache dir %v %v", fi.Mode(), err)
-	}
-	files, _ := os.ReadDir(cache)
-	if len(files) != 1 {
-		t.Fatalf("cache files %v", files)
-	}
-	if fi, err := os.Stat(filepath.Join(cache, files[0].Name())); err != nil || fi.Mode().Perm() != 0o600 || strings.Contains(files[0].Name(), "acme") {
-		t.Fatalf("cache file %s %v %v", files[0].Name(), fi.Mode(), err)
-	}
-	// Cached while more than ten minutes are left; the same repository however git spells it.
-	clk.t = clk.t.Add(49 * time.Minute)
-	for _, in := range []string{getApp, "protocol=https\nhost=github.com\npath=Acme/App\n"} {
-		if code, out, _ := run(t, s.path, cache, clk.now, in, "get"); code != 0 || !strings.Contains(out, "password=ghs_fake1\n") || s.count() != 1 {
-			t.Fatalf("cached: %d %q calls %d", code, out, s.count())
-		}
-	}
-	clk.t = clk.t.Add(2 * time.Minute)
-	if code, out, _ := run(t, s.path, cache, clk.now, getApp, "get"); code != 0 || !strings.Contains(out, "password=ghs_fake2\n") || s.count() != 2 {
-		t.Fatalf("refreshed: %d %q calls %d", code, out, s.count())
-	}
-	// erase (git's answer to a refused token) drops the cache; store keeps nothing.
-	if code, out, _ := run(t, s.path, cache, clk.now, getApp, "store"); code != 0 || out != "" {
-		t.Fatalf("store %d %q", code, out)
-	}
-	if code, _, _ := run(t, s.path, cache, clk.now, getApp, "erase"); code != 0 {
-		t.Fatalf("erase %d", code)
-	}
-	if code, out, _ := run(t, s.path, cache, clk.now, getApp, "get"); code != 0 || !strings.Contains(out, "password=ghs_fake3\n") {
-		t.Fatalf("after erase: %d %q", code, out)
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s := newFakeSock(t, clk.now)
+			root := t.TempDir()
+			env, cacheDir := tc.setupEnv(t, s.path, root)
+
+			// Seed a valid-looking unexpired stale token in the legacy cache location.
+			seedLegacyCache(t, cacheDir, "github.com/acme/app", "ghs_stale_revoked", staleExp)
+
+			// First read must contact the socket and return the fresh token, never the stale one.
+			code, out, errs := runEnv(t, env, clk.now, getApp, "get")
+			if code != 0 || errs != "" {
+				t.Fatalf("get 1: code=%d err=%q", code, errs)
+			}
+			want1 := "username=x-access-token\npassword=ghs_fake1\npassword_expiry_utc=" + strconv.FormatInt(clk.t.Add(time.Hour).Unix(), 10) + "\n"
+			if out != want1 {
+				t.Fatalf("get 1 out=%q, want %q", out, want1)
+			}
+			if s.count() != 1 || s.calls[0]["host"] != "github.com" || s.calls[0]["path"] != "acme/app" {
+				t.Fatalf("calls=%v", s.calls)
+			}
+			assertNoTokenUnder(t, root, "ghs_fake1")
+
+			// Second read (even immediately, with different casing) must still contact the socket.
+			code, out, errs = runEnv(t, env, clk.now, "protocol=https\nhost=github.com\npath=Acme/App\n", "get")
+			if code != 0 || errs != "" || !strings.Contains(out, "password=ghs_fake2\n") || s.count() != 2 {
+				t.Fatalf("get 2: code=%d out=%q err=%q calls=%d", code, out, errs, s.count())
+			}
+			assertNoTokenUnder(t, root, "ghs_fake2")
+
+			// Fresh empty directories receive no new cache directory or durable secret file.
+			freshRoot := t.TempDir()
+			freshEnv, freshCacheDir := tc.setupEnv(t, s.path, freshRoot)
+			code, out, errs = runEnv(t, freshEnv, clk.now, getApp, "get")
+			if code != 0 || errs != "" || !strings.Contains(out, "password=ghs_fake3\n") {
+				t.Fatalf("fresh get: code=%d out=%q err=%q", code, out, errs)
+			}
+			if _, err := os.Stat(freshCacheDir); !os.IsNotExist(err) {
+				t.Fatalf("helper created cache dir %s (err=%v)", freshCacheDir, err)
+			}
+			assertNoTokenUnder(t, freshRoot, "ghs_fake3")
+		})
 	}
 }
 
-func TestGetFailsClearlyForUngrantedRepositories(t *testing.T) {
+// Multiple reads keep consulting the socket: when the broker reuses a valid lease, the helper
+// returns it; when the grant is rotated or replaced, the helper immediately picks up the new
+// token; and when the broker refuses, the helper rejects even after earlier success.
+func TestGetHandlesMultipleReadsRotationAndRefusal(t *testing.T) {
+	t.Parallel()
+	clk := &clock{t: time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)}
+	s := newFakeSock(t, clk.now)
+	home := filepath.Join(t.TempDir(), "home")
+	xdg := filepath.Join(t.TempDir(), "xdg")
+	cache := filepath.Join(t.TempDir(), "cache")
+	env := map[string]string{
+		"INTELLIGENCE_AGENT_SOCK": s.path,
+		"HOME":                    home,
+		"XDG_RUNTIME_DIR":         xdg,
+		CacheEnv:                  cache,
+	}
+
+	// Broker reuses a valid scoped credential across multiple reads.
+	s.setFixedToken("ghs_leased_1")
+	for i := 1; i <= 3; i++ {
+		code, out, errs := runEnv(t, env, clk.now, getApp, "get")
+		if code != 0 || errs != "" || !strings.Contains(out, "password=ghs_leased_1\n") || s.count() != i {
+			t.Fatalf("read %d: code=%d out=%q err=%q calls=%d", i, code, out, errs, s.count())
+		}
+	}
+
+	// Grant expires or is replaced with a fresh token: immediate rotation without waiting for TTL.
+	s.setFixedToken("ghs_rotated_2")
+	code, out, errs := runEnv(t, env, clk.now, getApp, "get")
+	if code != 0 || errs != "" || !strings.Contains(out, "password=ghs_rotated_2\n") || s.count() != 4 {
+		t.Fatalf("rotated: code=%d out=%q err=%q calls=%d", code, out, errs, s.count())
+	}
+
+	// Broker refuses after earlier success (e.g. revoked root or revoked grant): must reject.
+	s.setReject(http.StatusUnauthorized, "run credential not accepted")
+	code, out, errs = runEnv(t, env, clk.now, getApp, "get")
+	if code == 0 || out != "quit=1\n" || !strings.Contains(errs, "run credential not accepted") ||
+		strings.Contains(out, "ghs_") || strings.Contains(errs, "ghs_") {
+		t.Fatalf("refusal after success: code=%d out=%q err=%q", code, out, errs)
+	}
+
+	// store and erase are harmless no-ops and persist nothing.
+	for _, op := range []string{"store", "erase"} {
+		code, out, errs := runEnv(t, env, clk.now, getApp, op)
+		if code != 0 || out != "" || errs != "" {
+			t.Fatalf("%s: code=%d out=%q err=%q", op, code, out, errs)
+		}
+	}
+	for _, dir := range []string{home, xdg, cache} {
+		assertNoTokenUnder(t, dir, "ghs_")
+	}
+}
+
+func TestGetFailsClearlyForUngrantedRepositoriesAndOrdinaryHosts(t *testing.T) {
 	t.Parallel()
 	clk := &clock{t: time.Now()}
 	s := newFakeSock(t, clk.now)
@@ -158,11 +313,18 @@ func TestGetFailsClearlyForUngrantedRepositories(t *testing.T) {
 	if code == 0 || out != "quit=1\n" || !strings.Contains(errs, "agent socket") {
 		t.Fatalf("no socket: %d %q %q", code, out, errs)
 	}
-	// Another host is not ours: no answer, so git tries its other helpers.
+	// Another host or non-HTTPS protocol is not ours: no answer, so git tries its other helpers
+	// (ordinary host behavior unaffected).
 	before := s.count()
-	code, out, errs = run(t, s.path, cache, clk.now, "protocol=https\nhost=gitlab.com\npath=acme/app.git\n", "get")
-	if code != 0 || out != "" || errs != "" || s.count() != before {
-		t.Fatalf("other host: %d %q %q", code, out, errs)
+	for _, in := range []string{
+		"protocol=https\nhost=gitlab.com\npath=acme/app.git\n",
+		"protocol=https\nhost=example.com\npath=acme/app.git\n",
+		"protocol=http\nhost=github.com\npath=acme/app.git\n",
+	} {
+		code, out, errs = run(t, s.path, cache, clk.now, in, "get")
+		if code != 0 || out != "" || errs != "" || s.count() != before {
+			t.Fatalf("other host/proto %q: %d %q %q", in, code, out, errs)
+		}
 	}
 	code, _, errs = run(t, s.path, cache, clk.now, "", "frobnicate")
 	if code != 2 || !strings.Contains(errs, "get") {
@@ -170,22 +332,13 @@ func TestGetFailsClearlyForUngrantedRepositories(t *testing.T) {
 	}
 }
 
-func TestGetWorksWithoutACache(t *testing.T) {
+func TestGetNeverLogsCredentialsOnMalformedAnswer(t *testing.T) {
 	t.Parallel()
 	clk := &clock{t: time.Now()}
 	s := newFakeSock(t, clk.now)
-	// A cache directory others can write to is not used.
-	shared := t.TempDir()
-	if err := os.Chmod(shared, 0o777); err != nil {
-		t.Fatal(err)
-	}
-	for i := 1; i <= 2; i++ {
-		code, out, _ := run(t, s.path, shared, clk.now, getApp, "get")
-		if code != 0 || !strings.Contains(out, "password=ghs_fake"+strconv.Itoa(i)+"\n") {
-			t.Fatalf("%d %q", code, out)
-		}
-	}
-	if files, _ := os.ReadDir(shared); len(files) != 0 {
-		t.Fatalf("cached in a shared directory: %v", files)
+	s.rawBody = `{"token":"ghs_secret_with_newline\ninjected","expires_at":"2026-12-04T13:00:00Z"}`
+	code, out, errs := run(t, s.path, t.TempDir(), clk.now, getApp, "get")
+	if code == 0 || out != "quit=1\n" || strings.Contains(errs, "ghs_secret") || strings.Contains(out, "ghs_secret") {
+		t.Fatalf("malformed token leaked: code=%d out=%q err=%q", code, out, errs)
 	}
 }

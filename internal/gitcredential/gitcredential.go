@@ -1,10 +1,11 @@
 // Package gitcredential is `intelligence git-credential` (V2): git's credential helper inside a
 // run's container. For https://github.com/<owner>/<repo> it asks the container's agent socket for
-// a read token; the host agent adds the run credential and its own identity, and the secret
-// broker mints a repository-scoped installation token (contents:read, metadata:read) if the
-// repository is the run's own or granted to it. A token is cached in a private directory until
-// ten minutes before it expires. A write token never comes here: pushes go through the gateway's
-// /git/ route.
+// a read token on every request; the host agent adds the run credential and its own identity, and
+// the secret broker rechecks the current root and repository before reusing a valid scoped
+// installation token (contents:read, metadata:read) or minting a fresh one. No token is cached on
+// disk, so every Git read uses current run authorization even when the container's home or cache
+// directory survives a host restart. A write token never comes here: pushes go through the
+// gateway's /git/ route.
 //
 // The container's git config names it:
 //
@@ -16,16 +17,12 @@ package gitcredential
 import (
 	"bufio"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -37,19 +34,13 @@ import (
 // {"repo", "token", "expires_at"}, or an error JSON ({"error"} or {"message"}).
 const Route = "/v2/git-credential"
 
-// CacheEnv overrides where tokens are cached (default $XDG_RUNTIME_DIR/intelligence-git-credential,
-// else $HOME/.cache/intelligence/git-credential).
+// CacheEnv is retained for compatibility; git-credential never reads or writes a local token
+// cache so every Git read checks current run authorization through the agent socket.
 const CacheEnv = "INTELLIGENCE_GIT_CREDENTIAL_CACHE"
-
-// refreshBefore: a cached token with less than this left is not used.
-const refreshBefore = 10 * time.Minute
 
 // Run is `intelligence git-credential get|store|erase`, with git's request on stdin. It returns
 // the exit code.
 func Run(ctx context.Context, args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer, now func() time.Time) int {
-	if now == nil {
-		now = time.Now
-	}
 	if len(args) != 1 || (args[0] != "get" && args[0] != "store" && args[0] != "erase") {
 		_, _ = fmt.Fprintln(stderr, "usage: intelligence git-credential get|store|erase (git's credential helper; see git help credentials)")
 		return 2
@@ -63,8 +54,8 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stdin i
 		return 0 // not ours: git tries its other helpers
 	}
 	op := args[0]
-	if op == "store" {
-		return 0 // the token is cached as it is fetched; git's copy is not kept
+	if op == "store" || op == "erase" {
+		return 0 // no local token cache is kept
 	}
 	fail := func(msg string) int {
 		_, _ = fmt.Fprintln(stderr, "intelligence git-credential: "+msg)
@@ -74,31 +65,11 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stdin i
 	path := strings.Trim(in["path"], "/")
 	path = strings.TrimSuffix(path, ".git")
 	if path == "" || strings.Count(path, "/") != 1 {
-		if op == "erase" {
-			return 0
-		}
 		return fail("git did not say which repository on github.com: set git config credential.https://github.com.useHttpPath true")
-	}
-	repo := "github.com/" + strings.ToLower(path)
-	dir := cacheDir(getenv)
-	if op == "erase" {
-		if dir != "" {
-			_ = os.Remove(cacheFile(dir, repo))
-		}
-		return 0
-	}
-	if dir != "" {
-		if t, ok := readCache(dir, repo, now()); ok {
-			writeAnswer(stdout, t)
-			return 0
-		}
 	}
 	t, err := ask(ctx, getenv, path)
 	if err != nil {
 		return fail(err.Error())
-	}
-	if dir != "" {
-		writeCache(dir, repo, t)
 	}
 	writeAnswer(stdout, t)
 	return 0
@@ -142,6 +113,7 @@ func ask(ctx context.Context, getenv func(string) string, path string) (token, e
 		var d net.Dialer
 		return d.DialContext(ctx, "unix", sock)
 	}}}
+	defer c.CloseIdleConnections()
 	body, err := json.Marshal(map[string]string{"host": "github.com", "path": path})
 	if err != nil {
 		return token{}, err
@@ -174,62 +146,4 @@ func ask(ctx context.Context, getenv func(string) string, path string) (token, e
 		return token{}, errors.New("the agent socket's answer has no token")
 	}
 	return t, nil
-}
-
-// cacheDir is the token cache, if it is a directory only this user can read and write ("" if
-// none can be had).
-func cacheDir(getenv func(string) string) string {
-	dir := strings.TrimSpace(getenv(CacheEnv))
-	switch {
-	case dir != "":
-	case getenv("XDG_RUNTIME_DIR") != "":
-		dir = filepath.Join(getenv("XDG_RUNTIME_DIR"), "intelligence-git-credential")
-	case getenv("HOME") != "":
-		dir = filepath.Join(getenv("HOME"), ".cache", "intelligence", "git-credential")
-	default:
-		return ""
-	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return ""
-	}
-	fi, err := os.Lstat(dir)
-	if err != nil || !fi.IsDir() || fi.Mode().Perm()&0o077 != 0 {
-		return ""
-	}
-	return dir
-}
-
-// cacheFile is a repository's cache file, named by a hash so a listing does not show which
-// repositories the run reached.
-func cacheFile(dir, repo string) string {
-	sum := sha256.Sum256([]byte(repo))
-	return filepath.Join(dir, hex.EncodeToString(sum[:16])+".json")
-}
-
-func readCache(dir, repo string, now time.Time) (token, bool) {
-	b, err := os.ReadFile(cacheFile(dir, repo))
-	if err != nil {
-		return token{}, false
-	}
-	var t token
-	if json.Unmarshal(b, &t) != nil || t.Token == "" || strings.ContainsAny(t.Token, "\r\n\x00") || t.ExpiresAt.Sub(now) <= refreshBefore {
-		return token{}, false
-	}
-	return t, true
-}
-
-func writeCache(dir, repo string, t token) {
-	b, err := json.Marshal(t)
-	if err != nil {
-		return
-	}
-	f, err := os.CreateTemp(dir, ".tmp-*")
-	if err != nil {
-		return
-	}
-	_, werr := f.Write(b)
-	cerr := f.Close()
-	if werr != nil || cerr != nil || os.Rename(f.Name(), cacheFile(dir, repo)) != nil {
-		_ = os.Remove(f.Name())
-	}
 }

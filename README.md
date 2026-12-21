@@ -39,8 +39,10 @@ One binary, with these commands:
   broker (V2), below; deploy/secret-broker). It reads the Vaultwarden broker account and hands
   catalog secrets to runs by policy, over a local Unix socket only.
 - `intelligence git-credential get|store|erase`: git's credential helper inside a V2 run's
-  container. It asks the container's agent socket for a repository-scoped GitHub read token and
-  caches it until ten minutes before it expires (GitHub App engine, below).
+  container. It asks the container's agent socket for a repository-scoped GitHub read token on every
+  request without caching it on disk, so every Git read uses current run authorization while the
+  broker reuses a valid scoped credential after rechecking the root and repository (GitHub App
+  engine, below).
 - `intelligence ssh <target> -- <command>`: inside a V2 run's container, one command on an SSH
   target the run's owner granted the run, through the gateway (SSH access (V2), below).
 - `intelligence runner [checkpoint [--out DIR]]`: a V2 run container's command: it clones the run's
@@ -929,15 +931,15 @@ container names it, with `useHttpPath` so git says which repository:
 ```
 
 `get` sends `POST /v2/git-credential {"host": "github.com", "path": "<owner>/<repo>"}` to the agent
-socket (`INTELLIGENCE_AGENT_SOCK`, default `/run/intelligence/agent.sock`), where the host agent adds
-the run credential, its host and the container's id and forwards it to `/v1/github/credential`.
-It answers git with `x-access-token` and the token, and caches the token in a private directory
-(`INTELLIGENCE_GIT_CREDENTIAL_CACHE`, else `$XDG_RUNTIME_DIR/intelligence-git-credential`, else
-`~/.cache/intelligence/git-credential`; a directory others can write is not used) until ten minutes
-before it expires. `erase` (git's answer to a refused token) drops the cached one; `store` keeps
-nothing. A refusal is printed with its reason and stops git (`quit=1`) rather than prompting; a host
-other than github.com gets no answer, so git tries its other helpers. A V2 run container's agent
-socket (Run containers (V2)) serves `/v2/git-credential`: the host agent forwards it to the server's
+socket (`INTELLIGENCE_AGENT_SOCK`, default `/run/intelligence/sock/agent.sock`), where the host
+agent adds the run credential, its host and the container's id and forwards it to
+`/v1/github/credential`. It answers git with `x-access-token` and the token and keeps no local
+cache on disk, so every Git read checks current run authorization even when the container's home or
+cache directory survives a host restart, while the broker reuses a valid scoped token until ten
+minutes before it expires. `store` and `erase` keep nothing. A refusal is printed with its reason
+and stops git (`quit=1`) rather than prompting; a host other than github.com gets no answer, so git
+tries its other helpers. A V2 run container's agent socket (Run containers (V2)) serves
+`/v2/git-credential`: the host agent forwards it to the server's
 `POST /api/v2/run-credentials/git-credential`, which calls the broker's `/v1/github/credential`
 (`BROKER_SOCKET`).
 
