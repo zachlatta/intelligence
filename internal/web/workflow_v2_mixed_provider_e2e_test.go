@@ -446,8 +446,12 @@ func TestV2ArchivedGateHelperEdgeCase(t *testing.T) {
 		t.Fatalf("gate-helper-1 verdicts = %d (%v), want 0", helperVerdicts, err)
 	}
 
-	// 4. Not conflated with a builder in run_agent_roles: role is 'other'.
-	code, res := sqlPost(t, g.h, q(`SELECT agent_id, role FROM run_agent_roles WHERE run_id = '`+run+`' AND agent_id IN ('builder-codex', 'gate-helper-1', 'reviewer-meets') ORDER BY agent_id`))
+	// 4. Final run_agent_roles view AFTER land and run completion for all 8 agents:
+	// gate-helper-1 must stay 'other' (NOT silently relabeled as 'builder' after land).
+	if status, _, _ := g.run(run); status != workflow.Succeeded {
+		t.Fatalf("run status after land = %s, want succeeded", status)
+	}
+	code, res := sqlPost(t, g.h, q(`SELECT agent_id, role FROM run_agent_roles WHERE run_id = '`+run+`' ORDER BY agent_id`))
 	if code != http.StatusOK {
 		t.Fatalf("run_agent_roles: %d %s", code, res.Error)
 	}
@@ -455,8 +459,18 @@ func TestV2ArchivedGateHelperEdgeCase(t *testing.T) {
 	for _, r := range res.Rows {
 		roles = append(roles, rowText(r))
 	}
-	wantRoles := []string{"builder-codex builder", "gate-helper-1 other", "reviewer-meets reviewer"}
+	wantRoles := []string{
+		"builder-codex builder",
+		"finisher-agy builder",
+		"gate-helper-1 other",
+		orch + " orchestrator",
+		"reviewer-fit reviewer",
+		"reviewer-main reviewer",
+		"reviewer-meets reviewer",
+		"reviewer-public reviewer",
+	}
+	slices.Sort(wantRoles)
 	if !slices.Equal(roles, wantRoles) {
-		t.Fatalf("run_agent_roles = %v, want %v", roles, wantRoles)
+		t.Fatalf("final run_agent_roles after land\n got: %v\nwant: %v", roles, wantRoles)
 	}
 }

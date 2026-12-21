@@ -120,13 +120,13 @@ func TestV2ArchivedWorkersAndAncestryInStepHistory(t *testing.T) {
 		}
 	}
 
-	// Older host compatibility: a host predating the archived field omits it in AgentsHeader; the
-	// server still decodes it cleanly and accepts a fresh reviewer while rejecting builders.
+	// Older host compatibility: a host predating AgentsAllHeader sends only legacy AgentsHeader
+	// (visible-only); the new server decodes it cleanly and accepts a fresh active reviewer.
 	oldHeader := base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf(
 		`[{"id":%q,"createdAt":"2026-12-20T12:00:00Z"},{"id":"reviewer-old-host","parent":%q,"createdAt":"2026-12-20T12:01:00Z"}]`,
 		orch, orch)))
 	head := strings.TrimSpace(e2eGit(t, work, "rev-parse", "HEAD"))
-	sendRaw := func(agent string, agentsHeaders []string, body string) int {
+	sendRaw := func(agent string, legacyHeaders, allHeaders []string, body string) int {
 		t.Helper()
 		req := httptest.NewRequest(http.MethodPost, "/api/workflow-runs/"+run+"/moves", strings.NewReader(body))
 		req = req.WithContext(ctx)
@@ -134,31 +134,61 @@ func TestV2ArchivedWorkersAndAncestryInStepHistory(t *testing.T) {
 		req.Header.Set("Authorization", "Bearer "+g.key)
 		req.Header.Set(workflow.AgentHeader, agent)
 		req.Header.Set(runner.HeadHeader, head)
-		for _, h := range agentsHeaders {
+		for _, h := range legacyHeaders {
 			req.Header.Add(runner.AgentsHeader, h)
+		}
+		for _, h := range allHeaders {
+			req.Header.Add(runner.AgentsAllHeader, h)
 		}
 		rec := httptest.NewRecorder()
 		anon(g.h).ServeHTTP(rec, req)
 		return rec.Code
 	}
-	// Missing, malformed, conflicting multiple headers, and duplicate agent IDs all fail with 409.
+	// Missing, malformed, conflicting multiple headers, duplicate agent IDs, contradictory
+	// legacy vs complete history, wrong version, and oversized history all fail with 409.
 	dupJSON, _ := json.Marshal([]runner.RunAgent{{ID: orch}, {ID: "reviewer-fresh", Parent: orch}, {ID: "reviewer-fresh", Parent: "other"}})
 	dupHeader := base64.RawURLEncoding.EncodeToString(dupJSON)
+	contradictoryAll := runner.EncodeRunAgentsAll([]runner.RunAgent{
+		{ID: orch},
+		{ID: "reviewer-old-host", Parent: orch, Archived: true}, // archived in All but active in legacy
+	})
+	badVersionAll := base64.RawURLEncoding.EncodeToString([]byte(`{"v":2,"agents":[{"id":"` + orch + `"}]}`))
+	overAgents := make([]runner.RunAgent, 501)
+	for i := range overAgents {
+		overAgents[i] = runner.RunAgent{ID: fmt.Sprintf("ov-%03d", i)}
+	}
+	overAllJSON, _ := json.Marshal(runner.RunAgentsInventory{V: runner.RunAgentsInventoryVersion, Agents: overAgents})
+	overAll := base64.RawURLEncoding.EncodeToString(overAllJSON)
 	for _, tc := range []struct {
-		name string
-		hdrs []string
+		name        string
+		legacy, all []string
 	}{
-		{"missing", nil},
-		{"malformed", []string{"not-valid-base64!!!"}},
-		{"conflicting multiple headers", []string{oldHeader, oldHeader}},
-		{"duplicate agent id", []string{dupHeader}},
+		{"missing", nil, nil},
+		{"malformed legacy", []string{"not-valid-base64!!!"}, nil},
+		{"malformed all", nil, []string{"not-valid-base64!!!"}},
+		{"conflicting multiple legacy headers", []string{oldHeader, oldHeader}, nil},
+		{"conflicting multiple all headers", nil, []string{contradictoryAll, contradictoryAll}},
+		{"duplicate agent id in legacy", []string{dupHeader}, nil},
+		{"contradictory legacy vs all", []string{oldHeader}, []string{contradictoryAll}},
+		{"wrong version in all", nil, []string{badVersionAll}},
+		{"oversized all", nil, []string{overAll}},
 	} {
-		if code := sendRaw("reviewer-fresh", tc.hdrs, `{"move":"review","verdict":"pass"}`); code != http.StatusConflict {
-			t.Errorf("%s AgentsHeader on review: %d, want 409", tc.name, code)
+		if code := sendRaw("reviewer-fresh", tc.legacy, tc.all, `{"move":"review","verdict":"pass"}`); code != http.StatusConflict {
+			t.Errorf("%s on review: %d, want 409", tc.name, code)
 		}
 	}
-	if code := sendRaw("reviewer-old-host", []string{oldHeader}, `{"move":"review","verdict":"pass","summary":"old host ok"}`); code != http.StatusOK {
-		t.Fatalf("older host review without archived field: %d, want 200", code)
+	if code := sendRaw("reviewer-old-host", []string{oldHeader}, nil, `{"move":"review","verdict":"pass","summary":"old host ok"}`); code != http.StatusOK {
+		t.Fatalf("older host review without AgentsAllHeader: %d, want 200", code)
+	}
+	// New runner -> new server: archived checker in AgentsAllHeader is refused (403) even when
+	// legacy AgentsHeader is omitted or consistent.
+	validAllWithRetired := runner.EncodeRunAgentsAll([]runner.RunAgent{
+		{ID: orch},
+		{ID: "rev-retired", Parent: orch, Archived: true},
+	})
+	validVisOnly := runner.EncodeRunAgents([]runner.RunAgent{{ID: orch}})
+	if code := sendRaw("rev-retired", []string{validVisOnly}, []string{validAllWithRetired}, `{"move":"review","verdict":"pass"}`); code != http.StatusForbidden {
+		t.Fatalf("archived checker in AgentsAllHeader: %d, want 403", code)
 	}
 
 	// Legitimate fresh reviewer through the real agent socket succeeds and moves to finish.

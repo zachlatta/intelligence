@@ -11,7 +11,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"regexp"
@@ -140,22 +139,22 @@ const (
 )
 
 // NativeSessionID extracts a provider-specific native session UUID (lower-cased) from a Paseo
-// agent's persistence.sessionId, returning "" for unrecognized providers or malformed values.
+// agent's persistence.sessionId, returning "" for unrecognized providers or malformed/ambiguous
+// values.
 //
-//   - claude, codex: bare UUID only.
-//   - antigravity, gemini: bare UUID or Paseo's v1 ACP plugin persistence envelope
-//     `plugin:{"version":1,"data":{"sessionId":"<UUID>"}}`.
+//   - claude, codex: bare canonical UUID only (no surrounding or interior whitespace).
+//   - antigravity, gemini: bare canonical UUID or Paseo's exact v1 ACP plugin persistence envelope
+//     `plugin:{"version":1,"data":{"sessionId":"<UUID>"}}`. Duplicate keys, differently cased keys
+//     or duplicates, JSON-escaped field-name aliases, escaped UUID characters, non-canonical
+//     whitespace inside or around the UUID, unknown fields, non-integer versions, and trailing
+//     input are all rejected.
 //
 // It never reads persistence.metadata (which can carry credentials).
 func NativeSessionID(provider, raw string) string {
-	if len(raw) > maxPluginSessionLen {
+	if len(raw) > maxPluginSessionLen || raw == "" {
 		return ""
 	}
 	prov := strings.ToLower(strings.TrimSpace(provider))
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return ""
-	}
 	switch prov {
 	case "claude", "codex":
 		if nativeSessionUUIDRE.MatchString(raw) {
@@ -166,33 +165,166 @@ func NativeSessionID(provider, raw string) string {
 		if nativeSessionUUIDRE.MatchString(raw) {
 			return strings.ToLower(raw)
 		}
-		if !strings.HasPrefix(raw, pluginSessionPrefix) || len(raw) > maxPluginSessionLen {
+		if !strings.HasPrefix(raw, pluginSessionPrefix) {
 			return ""
 		}
-		var env struct {
-			Version *int `json:"version"`
-			Data    *struct {
-				SessionID string `json:"sessionId"`
-			} `json:"data"`
-		}
-		dec := json.NewDecoder(strings.NewReader(raw[len(pluginSessionPrefix):]))
-		dec.DisallowUnknownFields()
-		if err := dec.Decode(&env); err != nil {
+		top, ok := parseStrictPluginObject(raw[len(pluginSessionPrefix):])
+		if !ok || len(top) != 2 {
 			return ""
 		}
-		if _, err := dec.Token(); err != io.EOF {
+		verRaw, okV := top["version"]
+		dataRaw, okD := top["data"]
+		if !okV || !okD || verRaw != "1" {
 			return ""
 		}
-		if env.Version == nil || *env.Version != 1 || env.Data == nil {
+		data, ok := parseStrictPluginObject(dataRaw)
+		if !ok || len(data) != 1 {
 			return ""
 		}
-		s := strings.TrimSpace(env.Data.SessionID)
-		if !nativeSessionUUIDRE.MatchString(s) {
+		sessRaw, okS := data["sessionId"]
+		if !okS || len(sessRaw) != 38 || sessRaw[0] != '"' || sessRaw[len(sessRaw)-1] != '"' || strings.ContainsRune(sessRaw, '\\') {
 			return ""
 		}
-		return strings.ToLower(s)
+		uuid := sessRaw[1 : len(sessRaw)-1]
+		if !nativeSessionUUIDRE.MatchString(uuid) {
+			return ""
+		}
+		return strings.ToLower(uuid)
 	default:
 		return ""
+	}
+}
+
+// parseStrictPluginObject parses a single JSON object with no trailing input, rejecting any
+// JSON-escaped key names, control characters in keys, or duplicate keys (exact or case-folded).
+// Values are returned as their raw trimmed JSON slices.
+func parseStrictPluginObject(s string) (map[string]string, bool) {
+	skipWS := func(i int) int {
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n') {
+			i++
+		}
+		return i
+	}
+	i := skipWS(0)
+	if i >= len(s) || s[i] != '{' {
+		return nil, false
+	}
+	i = skipWS(i + 1)
+	if i >= len(s) {
+		return nil, false
+	}
+	out := map[string]string{}
+	seenFold := map[string]bool{}
+	if s[i] == '}' {
+		return out, skipWS(i+1) == len(s)
+	}
+	for {
+		// Key: plain unescaped JSON string literal.
+		if i >= len(s) || s[i] != '"' {
+			return nil, false
+		}
+		keyStart := i + 1
+		i++
+		for i < len(s) && s[i] != '"' {
+			if s[i] == '\\' || s[i] < 0x20 {
+				return nil, false
+			}
+			i++
+		}
+		if i >= len(s) {
+			return nil, false
+		}
+		key := s[keyStart:i]
+		fold := strings.ToLower(key)
+		if seenFold[fold] {
+			return nil, false
+		}
+		seenFold[fold] = true
+		i = skipWS(i + 1)
+		if i >= len(s) || s[i] != ':' {
+			return nil, false
+		}
+		i = skipWS(i + 1)
+		valStart := i
+		valEnd, ok := scanStrictJSONValue(s, i)
+		if !ok {
+			return nil, false
+		}
+		out[key] = s[valStart:valEnd]
+		i = skipWS(valEnd)
+		if i >= len(s) {
+			return nil, false
+		}
+		if s[i] == '}' {
+			return out, skipWS(i+1) == len(s)
+		}
+		if s[i] != ',' {
+			return nil, false
+		}
+		i = skipWS(i + 1)
+	}
+}
+
+func scanStrictJSONValue(s string, i int) (int, bool) {
+	if i >= len(s) {
+		return 0, false
+	}
+	switch s[i] {
+	case '"':
+		i++
+		for i < len(s) {
+			if s[i] == '\\' {
+				i += 2
+				continue
+			}
+			if s[i] < 0x20 {
+				return 0, false
+			}
+			if s[i] == '"' {
+				return i + 1, true
+			}
+			i++
+		}
+		return 0, false
+	case '{':
+		depth := 0
+		inStr := false
+		for i < len(s) {
+			c := s[i]
+			if inStr {
+				if c == '\\' {
+					i += 2
+					continue
+				}
+				if c == '"' {
+					inStr = false
+				}
+				i++
+				continue
+			}
+			switch c {
+			case '"':
+				inStr = true
+			case '{':
+				depth++
+			case '}':
+				depth--
+				if depth == 0 {
+					return i + 1, true
+				}
+			}
+			i++
+		}
+		return 0, false
+	default:
+		start := i
+		for i < len(s) && s[i] != ',' && s[i] != '}' && s[i] != ' ' && s[i] != '\t' && s[i] != '\r' && s[i] != '\n' {
+			i++
+		}
+		if i == start {
+			return 0, false
+		}
+		return i, true
 	}
 }
 

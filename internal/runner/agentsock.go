@@ -47,7 +47,11 @@ const maxMoveBody = 8 << 20
 // forwards only Accept, X-Paseo-Agent-Id and Idempotency-Key of what it sends.
 const (
 	HeadHeader   = "X-Intelligence-Runner-Head"   // the run's checkout's HEAD
-	AgentsHeader = "X-Intelligence-Runner-Agents" // the run's agents, base64url JSON []RunAgent
+	AgentsHeader = "X-Intelligence-Runner-Agents" // legacy: visible (unarchived) agents only, base64url JSON []RunAgent
+	// AgentsAllHeader carries the versioned complete live+archived inventory (base64url JSON
+	// RunAgentsInventory) so an older server reading only AgentsHeader never sees an archived
+	// agent as active during rollout.
+	AgentsAllHeader = "X-Intelligence-Runner-Agents-All"
 	// AheadHeader is how many commits the run's HEAD has that origin's base branch lacks, and
 	// UncommittedHeader how many uncommitted changes its checkout has (tracked edits and new files
 	// Git does not ignore); each is absent when the host could not read it. The server's delivery
@@ -55,6 +59,14 @@ const (
 	AheadHeader       = "X-Intelligence-Runner-Ahead"
 	UncommittedHeader = "X-Intelligence-Runner-Uncommitted"
 )
+
+const RunAgentsInventoryVersion = 1
+
+// RunAgentsInventory is the versioned complete live+archived roster carried in AgentsAllHeader.
+type RunAgentsInventory struct {
+	V      int        `json:"v"`
+	Agents []RunAgent `json:"agents"`
+}
 
 // RunAgent is one agent in a run's container, as its Paseo daemon has it.
 type RunAgent struct {
@@ -122,18 +134,38 @@ func validatePaseoRoster(list []paseo.Agent) ([]RunAgent, bool) {
 	return out, true
 }
 
-// EncodeRunAgents encodes agents as base64url JSON for AgentsHeader, or returns "" when the
-// inventory is invalid or over maxRunAgents (never silently truncating).
+// EncodeRunAgents encodes visible (unarchived) agents as base64url JSON for the legacy
+// AgentsHeader, returning "" if invalid, over maxRunAgents, or containing any archived agent
+// (so an older server reading only AgentsHeader never mistakes an archived agent for active).
 func EncodeRunAgents(agents []RunAgent) string {
 	if !validateRunAgents(agents) {
 		return ""
+	}
+	for _, a := range agents {
+		if a.Archived {
+			return ""
+		}
 	}
 	b, _ := json.Marshal(agents)
 	return base64.RawURLEncoding.EncodeToString(b)
 }
 
-// DecodeRunAgents reads AgentsHeader's value; ok is false when it is missing, malformed,
-// conflicting (duplicate agent ids), or over maxRunAgents.
+// EncodeRunAgentsAll encodes the complete live and archived inventory as base64url JSON
+// RunAgentsInventory for AgentsAllHeader, returning "" when invalid or over maxRunAgents
+// (never silently truncating).
+func EncodeRunAgentsAll(agents []RunAgent) string {
+	if !validateRunAgents(agents) {
+		return ""
+	}
+	if agents == nil {
+		agents = []RunAgent{}
+	}
+	b, _ := json.Marshal(RunAgentsInventory{V: RunAgentsInventoryVersion, Agents: agents})
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+// DecodeRunAgents reads the legacy visible-only AgentsHeader; ok is false when it is missing,
+// malformed, conflicting (duplicate agent ids), over maxRunAgents, or marks any agent archived.
 func DecodeRunAgents(v string) ([]RunAgent, bool) {
 	if v == "" || len(v) > maxRunAgentsHeaderBytes {
 		return nil, false
@@ -153,14 +185,90 @@ func DecodeRunAgents(v string) ([]RunAgent, bool) {
 	if !validateRunAgents(out) {
 		return nil, false
 	}
+	for _, a := range out {
+		if a.Archived {
+			return nil, false
+		}
+	}
 	return out, true
 }
 
-// runnerReport is the run's HEAD (none without a checkout) and its complete validated live and
-// archived agents, encoded (none when its Paseo daemon cannot say or the inventory is invalid or
-// over-limit), read within a few seconds. It returns the raw validated roster so the caller can
-// reuse it for pre-transition session metadata sync without a second daemon read.
-func (m *Manager) runnerReport(ctx context.Context, r *run) (head, agents, ahead, uncommitted string, roster []paseo.Agent) {
+// DecodeRunAgentsAll reads the versioned complete live+archived inventory in AgentsAllHeader; ok
+// is false when missing, malformed, wrong version, conflicting (duplicate ids), or over limit.
+func DecodeRunAgentsAll(v string) ([]RunAgent, bool) {
+	if v == "" || len(v) > maxRunAgentsHeaderBytes {
+		return nil, false
+	}
+	b, err := base64.RawURLEncoding.DecodeString(v)
+	if err != nil {
+		return nil, false
+	}
+	var inv RunAgentsInventory
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&inv); err != nil || inv.V != RunAgentsInventoryVersion || inv.Agents == nil {
+		return nil, false
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, false
+	}
+	if !validateRunAgents(inv.Agents) {
+		return nil, false
+	}
+	return inv.Agents, true
+}
+
+// DecodeRunnerAgentHeaders resolves the host-stamped agent headers from a move request:
+//   - If AgentsAllHeader is present, it must be a single valid versioned inventory; if the legacy
+//     AgentsHeader is also present, its entries must match the exact active (non-archived) subset
+//     of AgentsAllHeader (same ids and parents) with no contradictions.
+//   - If only AgentsHeader is present (an older runner during rollout), its visible-only inventory
+//     is decoded.
+//   - Missing, malformed, duplicated, contradictory, or over-limit headers return (nil, false).
+func DecodeRunnerAgentHeaders(legacyVals, allVals []string) ([]RunAgent, bool) {
+	if len(legacyVals) > 1 || len(allVals) > 1 {
+		return nil, false
+	}
+	if len(allVals) == 1 {
+		all, ok := DecodeRunAgentsAll(allVals[0])
+		if !ok {
+			return nil, false
+		}
+		if len(legacyVals) == 1 {
+			vis, ok := DecodeRunAgents(legacyVals[0])
+			if !ok {
+				return nil, false
+			}
+			active := make(map[string]string, len(all))
+			for _, a := range all {
+				if !a.Archived {
+					active[a.ID] = a.Parent
+				}
+			}
+			if len(vis) != len(active) {
+				return nil, false
+			}
+			for _, a := range vis {
+				parent, ok := active[a.ID]
+				if !ok || parent != a.Parent {
+					return nil, false
+				}
+			}
+		}
+		return all, true
+	}
+	if len(legacyVals) == 1 {
+		return DecodeRunAgents(legacyVals[0])
+	}
+	return nil, false
+}
+
+// runnerReport is the run's HEAD (none without a checkout), its legacy visible-only agents header,
+// and its versioned complete live+archived inventory header (both empty when its Paseo daemon
+// cannot say or the full inventory is invalid or over-limit), read within a few seconds. It
+// returns the raw validated roster so the caller can reuse it for pre-transition session metadata
+// sync without a second daemon read.
+func (m *Manager) runnerReport(ctx context.Context, r *run) (head, agentsVisible, agentsAll, ahead, uncommitted string, roster []paseo.Agent) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	if r.st.Repo != "" && m.cfg.Engine != nil {
@@ -176,12 +284,19 @@ func (m *Manager) runnerReport(ctx context.Context, r *run) (head, agents, ahead
 	if c, err := m.Paseo(ctx, r.st.RunID); err == nil {
 		if list, err := c.AgentsWithArchived(ctx); err == nil {
 			if out, ok := validatePaseoRoster(list); ok {
-				agents = EncodeRunAgents(out)
+				visible := make([]RunAgent, 0, len(out))
+				for _, a := range out {
+					if !a.Archived {
+						visible = append(visible, a)
+					}
+				}
+				agentsVisible = EncodeRunAgents(visible)
+				agentsAll = EncodeRunAgentsAll(out)
 				roster = list
 			}
 		}
 	}
-	return head, agents, ahead, uncommitted, roster
+	return head, agentsVisible, agentsAll, ahead, uncommitted, roster
 }
 
 // deliveryReport reads, with git in the run's container (so a container started before this was
@@ -317,7 +432,7 @@ func (p agentProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if stamp {
 		// What the run's HEAD, agents and undelivered work are, from the host, never from the agent:
 		// the server's gate attestations, reviewer checks and delivery check rest on them.
-		head, agents, ahead, uncommitted, roster := p.m.runnerReport(r.Context(), p.r)
+		head, agentsVisible, agentsAll, ahead, uncommitted, roster := p.m.runnerReport(r.Context(), p.r)
 		if len(roster) > 0 {
 			// Best-effort pre-transition session metadata sync from the same validated roster so a
 			// short-lived worker first appears on the right step before the move or review lands.
@@ -332,8 +447,11 @@ func (p agentProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if uncommitted != "" {
 			req.Header.Set(UncommittedHeader, uncommitted)
 		}
-		if agents != "" {
-			req.Header.Set(AgentsHeader, agents)
+		if agentsVisible != "" {
+			req.Header.Set(AgentsHeader, agentsVisible)
+		}
+		if agentsAll != "" {
+			req.Header.Set(AgentsAllHeader, agentsAll)
 		}
 	}
 	// No client timeout: a workflow wait can hold its request open.

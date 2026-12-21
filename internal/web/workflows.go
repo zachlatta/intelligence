@@ -563,12 +563,12 @@ func (a *app) moveRun(w http.ResponseWriter, r *http.Request) {
 	ctx := workflow.WithCallerAgentID(r.Context(), r.Header.Get(workflow.AgentHeader))
 	// A V2 run's HEAD, agents and commits past its base branch, which the host's agent socket adds
 	// to its moves (the run's agents cannot): its gates and its delivery check rest on them.
-	// Multiple AgentsHeader values are conflicting and treated as missing.
-	var agents []runner.RunAgent
-	var hasAgents bool
-	if vals := r.Header.Values(runner.AgentsHeader); len(vals) == 1 {
-		agents, hasAgents = runner.DecodeRunAgents(vals[0])
-	}
+	// AgentsAllHeader carries the complete live+archived inventory while AgentsHeader stays
+	// visible-only for older servers; conflicting or contradictory headers are treated as missing.
+	agents, hasAgents := runner.DecodeRunnerAgentHeaders(
+		r.Header.Values(runner.AgentsHeader),
+		r.Header.Values(runner.AgentsAllHeader),
+	)
 	rep := workflow.RunnerReport{Head: strings.TrimSpace(r.Header.Get(runner.HeadHeader)), Agents: agents, HasAgents: hasAgents}
 	ahead, aerr := strconv.Atoi(strings.TrimSpace(r.Header.Get(runner.AheadHeader)))
 	uncommitted, uerr := strconv.Atoi(strings.TrimSpace(r.Header.Get(runner.UncommittedHeader)))

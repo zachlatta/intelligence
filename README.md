@@ -3275,10 +3275,12 @@ blocks the move until both are given again at it. V1 runs and their gates are un
   them gives one `runner` row of result error. A `gate_checks` run event sums them up.
 - **The run's HEAD and agents come from the host.** The run's agent socket adds
   `X-Intelligence-Runner-Head` (`intelligence runner head`, the checkout's HEAD),
-  `X-Intelligence-Runner-Agents` (all live and archived agents across every page of the run's Paseo
-  daemon via `filter.includeArchived` with no subscription, carrying each agent's `parent` and
-  `archived` flag as base64url JSON; missing, malformed, conflicting, duplicate, or over-limit
-  `>500` inventories are rejected with 409 without silently truncating),
+  `X-Intelligence-Runner-Agents` (legacy visible-only active agents as base64url JSON `[]RunAgent`,
+  so an older or rolled-back server never mistakes a retired/archived agent for active),
+  `X-Intelligence-Runner-Agents-All` (versioned complete live and archived inventory across every
+  page of the run's Paseo daemon via `filter.includeArchived` with no subscription, carrying each
+  agent's `parent` and `archived` flag; missing, malformed, duplicate, contradictory, wrong-version,
+  or over-limit `>500` inventories are rejected with 409 without silently truncating),
   `X-Intelligence-Runner-Ahead` (how many commits HEAD has that origin's base
   branch lacks) and `X-Intelligence-Runner-Uncommitted` (how many uncommitted changes the checkout
   has, tracked edits and new files Git does not ignore), the last two read with `git` in the
@@ -3302,15 +3304,17 @@ blocks the move until both are given again at it. V1 runs and their gates are un
   re-recorded on later steps. Outside a gate step a review is refused (409); on a V1 run, 400.
   Guest-supplied agent ids (`X-Paseo-Agent-Id`) and session reports (`run_agent_sessions`) are
   never treated as authenticated identity and never override the host-stamped inventory.
-  - **Publication order and coverage.** Deploy the server first (adds `step_kind`, archived-agent
-    ineligibility, parent-chain and fresh-reviewer checks, and strict inventory validation), then
-    hosts (adds `AgentsWithArchived` on moves, `archived` flags, non-truncating validation,
-    pre-transition session sync, and native Gemini plugin-session decoding). During rollout, an
-    older host omitting `archived` remains compatible with a newer server (active-only inventories
-    still work, though archived builders, finishers, and gate helpers are not covered until the
-    host upgrades); a newer host against an older server still records archived work-step agents,
-    while archived-reviewer and fresh-reviewer enforcement activates once the server upgrades.
-    Historical `workflow_run_step_agents` rows default to `step_kind = 'step'` and are unchanged.
+  - **Publication order and coverage.** Deploy the server first (adds `step_kind`,
+    `X-Intelligence-Runner-Agents-All` decoding and cross-checking, archived-agent ineligibility,
+    parent-chain and fresh-reviewer checks, and strict inventory validation), then hosts (adds
+    `AgentsWithArchived` on moves, `X-Intelligence-Runner-Agents-All` alongside visible-only
+    `X-Intelligence-Runner-Agents`, non-truncating validation, pre-transition session sync, and
+    strict native Gemini plugin-session decoding). During rollout, an older host sending only
+    visible-only `X-Intelligence-Runner-Agents` remains compatible with a newer server (archived
+    builders, finishers, and gate helpers are covered once the host upgrades); a newer host talking
+    to an older or rolled-back server keeps `X-Intelligence-Runner-Agents` strictly visible-only so
+    the older server never sees a retired/archived checker as active. Historical
+    `workflow_run_step_agents` rows default to `step_kind = 'step'` and are unchanged.
   - **Effects on existing multi-gate workflows.** V2 multi-gate workflows (such as the four-gate
     Factory Task) must launch a fresh reviewer sub-agent for each distinct gate step; reusing a
     reviewer from an earlier gate (whether its verdict passed or failed) is refused (403). Updating

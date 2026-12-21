@@ -157,6 +157,7 @@ func TestAgentSocketStampsHeadOnGateMoves(t *testing.T) {
 			strings.NewReader(`{"move":"`+mv+`"}`))
 		req.Header.Set(HeadHeader, strings.Repeat("0", 40))
 		req.Header.Set(AgentsHeader, EncodeRunAgents([]RunAgent{{ID: "forged"}}))
+		req.Header.Set(AgentsAllHeader, EncodeRunAgentsAll([]RunAgent{{ID: "forged"}}))
 		req.Header.Set(AheadHeader, "0") // an agent's claim that nothing needs delivering
 		req.Header.Set(UncommittedHeader, "0")
 		resp, err := sock.Client().Do(req)
@@ -184,9 +185,17 @@ func TestAgentSocketStampsHeadOnGateMoves(t *testing.T) {
 		t.Errorf("ran %v", eng.argv)
 	}
 
-	agents, ok := DecodeRunAgents(EncodeRunAgents([]RunAgent{{ID: "a", Parent: "o", Archived: true}}))
-	if !ok || len(agents) != 1 || agents[0].Parent != "o" || !agents[0].Archived {
-		t.Errorf("round trip %+v %v", agents, ok)
+	agents, ok := DecodeRunAgents(EncodeRunAgents([]RunAgent{{ID: "a", Parent: "o"}}))
+	if !ok || len(agents) != 1 || agents[0].Parent != "o" || agents[0].Archived {
+		t.Errorf("legacy round trip %+v %v", agents, ok)
+	}
+	// Legacy EncodeRunAgents refuses archived entries so an older server never sees them as active.
+	if enc := EncodeRunAgents([]RunAgent{{ID: "a", Parent: "o", Archived: true}}); enc != "" {
+		t.Errorf("legacy EncodeRunAgents encoded an archived agent: %q", enc)
+	}
+	allAgents, ok := DecodeRunAgentsAll(EncodeRunAgentsAll([]RunAgent{{ID: "a", Parent: "o"}, {ID: "b", Parent: "o", Archived: true}}))
+	if !ok || len(allAgents) != 2 || allAgents[0].Archived || !allAgents[1].Archived {
+		t.Errorf("versioned round trip %+v %v", allAgents, ok)
 	}
 	for _, bad := range []string{
 		"",
@@ -195,9 +204,22 @@ func TestAgentSocketStampsHeadOnGateMoves(t *testing.T) {
 		EncodeRunAgents([]RunAgent{{ID: "dup", Parent: "o"}, {ID: "dup", Parent: "other"}}),
 		base64.RawURLEncoding.EncodeToString([]byte(`[{"id":"a"}]{}`)),
 		base64.RawURLEncoding.EncodeToString([]byte(`[{"id":"` + strings.Repeat("x", 201) + `"}]`)),
+		base64.RawURLEncoding.EncodeToString([]byte(`[{"id":"a","archived":true}]`)),
 	} {
 		if _, ok := DecodeRunAgents(bad); ok {
-			t.Errorf("decoded %q", bad)
+			t.Errorf("DecodeRunAgents accepted %q", bad)
+		}
+	}
+	for _, badAll := range []string{
+		"",
+		"!!",
+		base64.RawURLEncoding.EncodeToString([]byte(`{"v":2,"agents":[{"id":"a"}]}`)),
+		base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"agents":[{"id":"a"}],"extra":true}`)),
+		base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"agents":[{"id":"a"}]}{}`)),
+		base64.RawURLEncoding.EncodeToString([]byte(`{"v":1,"agents":[{"id":"dup"},{"id":"dup"}]}`)),
+	} {
+		if _, ok := DecodeRunAgentsAll(badAll); ok {
+			t.Errorf("DecodeRunAgentsAll accepted %q", badAll)
 		}
 	}
 	// Over-limit inventory must be refused rather than silently truncated.
@@ -208,9 +230,66 @@ func TestAgentSocketStampsHeadOnGateMoves(t *testing.T) {
 	if enc := EncodeRunAgents(over); enc != "" {
 		t.Errorf("EncodeRunAgents truncated %d agents instead of refusing", len(over))
 	}
+	if enc := EncodeRunAgentsAll(over); enc != "" {
+		t.Errorf("EncodeRunAgentsAll truncated %d agents instead of refusing", len(over))
+	}
 	rawOver, _ := json.Marshal(over)
 	if _, ok := DecodeRunAgents(base64.RawURLEncoding.EncodeToString(rawOver)); ok {
 		t.Errorf("DecodeRunAgents accepted %d agents (> %d)", len(over), maxRunAgents)
+	}
+	rawOverAll, _ := json.Marshal(RunAgentsInventory{V: RunAgentsInventoryVersion, Agents: over})
+	if _, ok := DecodeRunAgentsAll(base64.RawURLEncoding.EncodeToString(rawOverAll)); ok {
+		t.Errorf("DecodeRunAgentsAll accepted %d agents (> %d)", len(over), maxRunAgents)
+	}
+
+	// Cross-header consistency & both rollout directions:
+	visOnly := EncodeRunAgents([]RunAgent{{ID: "orch"}, {ID: "rev-live", Parent: "orch"}})
+	fullInv := EncodeRunAgentsAll([]RunAgent{
+		{ID: "orch"},
+		{ID: "rev-live", Parent: "orch"},
+		{ID: "rev-retired", Parent: "orch", Archived: true},
+	})
+	// New runner -> new server (both headers consistent): succeeds with full live+archived list.
+	if got, ok := DecodeRunnerAgentHeaders([]string{visOnly}, []string{fullInv}); !ok || len(got) != 3 {
+		t.Fatalf("consistent headers = %+v (ok=%v), want 3", got, ok)
+	}
+	// Old runner -> new server (legacy header only): succeeds with visible list.
+	if got, ok := DecodeRunnerAgentHeaders([]string{visOnly}, nil); !ok || len(got) != 2 {
+		t.Fatalf("old runner headers = %+v (ok=%v), want 2", got, ok)
+	}
+	// New runner -> old (630fda50) server decoder: reads only AgentsHeader, ignores unknown fields,
+	// and never sees the retired checker as active.
+	var oldDecoded []struct {
+		ID     string `json:"id"`
+		Parent string `json:"parent,omitempty"`
+	}
+	rawVis, _ := base64.RawURLEncoding.DecodeString(visOnly)
+	if err := json.Unmarshal(rawVis, &oldDecoded); err != nil || len(oldDecoded) != 2 {
+		t.Fatalf("630fda50 decoder on legacy header: %+v (%v)", oldDecoded, err)
+	}
+	for _, a := range oldDecoded {
+		if a.ID == "rev-retired" {
+			t.Fatalf("630fda50 decoder saw retired checker as active in legacy AgentsHeader")
+		}
+	}
+	// Missing, duplicate, and contradictory header combinations are rejected.
+	wrongParentVis := EncodeRunAgents([]RunAgent{{ID: "orch"}, {ID: "rev-live", Parent: "other"}})
+	extraVis := EncodeRunAgents([]RunAgent{{ID: "orch"}, {ID: "rev-live", Parent: "orch"}, {ID: "rev-retired", Parent: "orch"}})
+	missingActiveVis := EncodeRunAgents([]RunAgent{{ID: "orch"}})
+	for _, tc := range []struct {
+		name        string
+		legacy, all []string
+	}{
+		{"missing both", nil, nil},
+		{"duplicate legacy", []string{visOnly, visOnly}, []string{fullInv}},
+		{"duplicate all", []string{visOnly}, []string{fullInv, fullInv}},
+		{"contradictory parent", []string{wrongParentVis}, []string{fullInv}},
+		{"archived leaked into legacy", []string{extraVis}, []string{fullInv}},
+		{"missing active in legacy", []string{missingActiveVis}, []string{fullInv}},
+	} {
+		if _, ok := DecodeRunnerAgentHeaders(tc.legacy, tc.all); ok {
+			t.Errorf("DecodeRunnerAgentHeaders accepted %s", tc.name)
+		}
 	}
 }
 
@@ -262,7 +341,7 @@ func TestAgentSocketPreTransitionSessionSync(t *testing.T) {
 			var mu sync.Mutex
 			var order []string
 			var syncedAgents []agentSession
-			var stampedHeader string
+			var stampedVisibleHeader, stampedAllHeader string
 			failNextSync := tc.m == syncRefuse || tc.m == syncTimeout
 
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -294,7 +373,8 @@ func TestAgentSocketPreTransitionSessionSync(t *testing.T) {
 					_, _ = io.WriteString(w, `{"run_id":"`+runID+`","recorded":2}`)
 				case "/api/workflow-runs/" + runID + "/moves":
 					order = append(order, "moves")
-					stampedHeader = r.Header.Get(AgentsHeader)
+					stampedVisibleHeader = r.Header.Get(AgentsHeader)
+					stampedAllHeader = r.Header.Get(AgentsAllHeader)
 					mu.Unlock()
 					w.Header().Set("Content-Type", "application/json")
 					_, _ = io.WriteString(w, `{"message":"ok"}`)
@@ -358,16 +438,23 @@ func TestAgentSocketPreTransitionSessionSync(t *testing.T) {
 
 			mu.Lock()
 			gotOrder := strings.Join(order, ",")
-			gotHeader := stampedHeader
+			gotVisible := stampedVisibleHeader
+			gotAll := stampedAllHeader
 			gotSynced := append([]agentSession(nil), syncedAgents...)
 			mu.Unlock()
 			if gotOrder != "agent-sessions,moves" {
 				t.Fatalf("request order = %q, want agent-sessions,moves", gotOrder)
 			}
-			// Stamped header carries both live and archived agents.
-			decoded, ok := DecodeRunAgents(gotHeader)
+			// Legacy AgentsHeader carries ONLY visible (unarchived) agents so older servers never
+			// mistake archived agents for active ones.
+			visDecoded, ok := DecodeRunAgents(gotVisible)
+			if !ok || len(visDecoded) != 1 || visDecoded[0].ID != "orch-1" {
+				t.Fatalf("legacy visible AgentsHeader = %+v (ok=%v), want [orch-1] only", visDecoded, ok)
+			}
+			// Versioned AgentsAllHeader carries both live and archived agents.
+			decoded, ok := DecodeRunAgentsAll(gotAll)
 			if !ok || len(decoded) != 2 {
-				t.Fatalf("stamped agents = %+v (ok=%v), want 2", decoded, ok)
+				t.Fatalf("stamped AgentsAllHeader = %+v (ok=%v), want 2", decoded, ok)
 			}
 			var sawArchived bool
 			for _, a := range decoded {
