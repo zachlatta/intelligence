@@ -41,6 +41,9 @@ const CacheEnv = "INTELLIGENCE_GIT_CREDENTIAL_CACHE"
 // Run is `intelligence git-credential get|store|erase`, with git's request on stdin. It returns
 // the exit code.
 func Run(ctx context.Context, args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer, now func() time.Time) int {
+	if now == nil {
+		now = time.Now
+	}
 	if len(args) != 1 || (args[0] != "get" && args[0] != "store" && args[0] != "erase") {
 		_, _ = fmt.Fprintln(stderr, "usage: intelligence git-credential get|store|erase (git's credential helper; see git help credentials)")
 		return 2
@@ -70,6 +73,9 @@ func Run(ctx context.Context, args []string, getenv func(string) string, stdin i
 	t, err := ask(ctx, getenv, path)
 	if err != nil {
 		return fail(err.Error())
+	}
+	if !t.ExpiresAt.After(now()) {
+		return fail("the agent socket returned an expired token for github.com/" + path)
 	}
 	writeAnswer(stdout, t)
 	return 0

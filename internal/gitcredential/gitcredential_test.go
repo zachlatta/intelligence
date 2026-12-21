@@ -25,8 +25,9 @@ type fakeSock struct {
 	mu         sync.Mutex
 	calls      []map[string]string
 	granted    map[string]bool
-	fixedToken string // when non-empty, returned on every granted call (broker lease reuse)
-	rejectCode int    // when non-zero, every call fails with this HTTP status
+	fixedToken string    // when non-empty, returned on every granted call (broker lease reuse)
+	expiresAt  time.Time // when non-zero, returned verbatim instead of now+ttl
+	rejectCode int       // when non-zero, every call fails with this HTTP status
 	rejectMsg  string
 	rawBody    string // when non-empty, returned verbatim with 200 OK
 	n          int
@@ -85,8 +86,12 @@ func (s *fakeSock) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.n++
 		tok = "ghs_fake" + strconv.Itoa(s.n)
 	}
+	exp := s.expiresAt
+	if exp.IsZero() {
+		exp = s.now().Add(s.ttl)
+	}
 	_ = json.NewEncoder(w).Encode(map[string]any{"repo": repo, "profile": "read", "token": tok,
-		"expires_at": s.now().Add(s.ttl).UTC().Format(time.RFC3339)})
+		"expires_at": exp.UTC().Format(time.RFC3339)})
 }
 
 func (s *fakeSock) count() int {
@@ -105,6 +110,12 @@ func (s *fakeSock) setFixedToken(tok string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.fixedToken = tok
+}
+
+func (s *fakeSock) setExpiresAt(exp time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.expiresAt = exp
 }
 
 type clock struct{ t time.Time }
@@ -259,7 +270,9 @@ func TestGetHandlesMultipleReadsRotationAndRefusal(t *testing.T) {
 	}
 
 	// Broker reuses a valid scoped credential across multiple reads.
+	lease1Exp := clk.t.Add(time.Hour)
 	s.setFixedToken("ghs_leased_1")
+	s.setExpiresAt(lease1Exp)
 	for i := 1; i <= 3; i++ {
 		code, out, errs := runEnv(t, env, clk.now, getApp, "get")
 		if code != 0 || errs != "" || !strings.Contains(out, "password=ghs_leased_1\n") || s.count() != i {
@@ -267,14 +280,25 @@ func TestGetHandlesMultipleReadsRotationAndRefusal(t *testing.T) {
 		}
 	}
 
-	// Grant expires or is replaced with a fresh token: immediate rotation without waiting for TTL.
-	s.setFixedToken("ghs_rotated_2")
+	// Advance clock past the grant's expiry: an expired response from the socket must be rejected
+	// fail-closed without leaking the expired token.
+	clk.t = lease1Exp.Add(time.Second)
 	code, out, errs := runEnv(t, env, clk.now, getApp, "get")
-	if code != 0 || errs != "" || !strings.Contains(out, "password=ghs_rotated_2\n") || s.count() != 4 {
+	if code == 0 || out != "quit=1\n" || !strings.Contains(errs, "expired") ||
+		strings.Contains(out, "ghs_") || strings.Contains(errs, "ghs_") || s.count() != 4 {
+		t.Fatalf("expired grant: code=%d out=%q err=%q calls=%d", code, out, errs, s.count())
+	}
+
+	// Grant is replaced with a fresh current token: immediate rotation is accepted.
+	s.setFixedToken("ghs_rotated_2")
+	s.setExpiresAt(clk.t.Add(time.Hour))
+	code, out, errs = runEnv(t, env, clk.now, getApp, "get")
+	if code != 0 || errs != "" || !strings.Contains(out, "password=ghs_rotated_2\n") || s.count() != 5 {
 		t.Fatalf("rotated: code=%d out=%q err=%q calls=%d", code, out, errs, s.count())
 	}
 
-	// Broker refuses after earlier success (e.g. revoked root or revoked grant): must reject.
+	// Broker refuses after earlier success (e.g. revoked root or revoked grant): must reject and
+	// never leak an earlier token.
 	s.setReject(http.StatusUnauthorized, "run credential not accepted")
 	code, out, errs = runEnv(t, env, clk.now, getApp, "get")
 	if code == 0 || out != "quit=1\n" || !strings.Contains(errs, "run credential not accepted") ||
@@ -334,11 +358,72 @@ func TestGetFailsClearlyForUngrantedRepositoriesAndOrdinaryHosts(t *testing.T) {
 
 func TestGetNeverLogsCredentialsOnMalformedAnswer(t *testing.T) {
 	t.Parallel()
-	clk := &clock{t: time.Now()}
+	clk := &clock{t: time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)}
 	s := newFakeSock(t, clk.now)
 	s.rawBody = `{"token":"ghs_secret_with_newline\ninjected","expires_at":"2026-12-04T13:00:00Z"}`
 	code, out, errs := run(t, s.path, t.TempDir(), clk.now, getApp, "get")
 	if code == 0 || out != "quit=1\n" || strings.Contains(errs, "ghs_secret") || strings.Contains(out, "ghs_secret") {
 		t.Fatalf("malformed token leaked: code=%d out=%q err=%q", code, out, errs)
+	}
+}
+
+func TestGetEnforcesExpiryAgainstHelperClock(t *testing.T) {
+	t.Parallel()
+	clk := &clock{t: time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)}
+	s := newFakeSock(t, clk.now)
+	cache := filepath.Join(t.TempDir(), "cache")
+
+	// 1. Expired response on a 200 socket call (expires_at < now) fails closed without printing the token.
+	s.setFixedToken("ghs_already_expired")
+	s.setExpiresAt(clk.t.Add(-time.Second))
+	code, out, errs := run(t, s.path, cache, clk.now, getApp, "get")
+	if code == 0 || out != "quit=1\n" || !strings.Contains(errs, "expired") ||
+		strings.Contains(out, "ghs_already_expired") || strings.Contains(errs, "ghs_already_expired") {
+		t.Fatalf("expired response: code=%d out=%q err=%q", code, out, errs)
+	}
+
+	// 2. Clock boundary (expires_at == now) also fails closed without printing the token.
+	s.setFixedToken("ghs_at_boundary")
+	s.setExpiresAt(clk.t)
+	code, out, errs = run(t, s.path, cache, clk.now, getApp, "get")
+	if code == 0 || out != "quit=1\n" || !strings.Contains(errs, "expired") ||
+		strings.Contains(out, "ghs_at_boundary") || strings.Contains(errs, "ghs_at_boundary") {
+		t.Fatalf("boundary response: code=%d out=%q err=%q", code, out, errs)
+	}
+
+	// 3. Usable short-lived grant still current (expires_at > now) is accepted.
+	for _, rem := range []time.Duration{time.Second, 30 * time.Second} {
+		exp := clk.t.Add(rem)
+		s.setFixedToken("ghs_short_lived_current")
+		s.setExpiresAt(exp)
+		code, out, errs = run(t, s.path, cache, clk.now, getApp, "get")
+		want := "username=x-access-token\npassword=ghs_short_lived_current\npassword_expiry_utc=" + strconv.FormatInt(exp.Unix(), 10) + "\n"
+		if code != 0 || errs != "" || out != want {
+			t.Fatalf("short-lived (%v): code=%d out=%q err=%q, want %q", rem, code, out, errs, want)
+		}
+	}
+
+	// 4. Subsequent authorization refusal cannot leak the earlier valid grant.
+	s.setReject(http.StatusForbidden, "secret refused: github.com/acme/app was revoked")
+	code, out, errs = run(t, s.path, cache, clk.now, getApp, "get")
+	if code == 0 || out != "quit=1\n" || !strings.Contains(errs, "was revoked") ||
+		strings.Contains(out, "ghs_") || strings.Contains(errs, "ghs_") {
+		t.Fatalf("refusal after short-lived grant: code=%d out=%q err=%q", code, out, errs)
+	}
+
+	// 5. Nil clock defaults to time.Now: accepts current grants and rejects already-expired grants.
+	s.setReject(0, "")
+	s.setFixedToken("ghs_nil_clock_current")
+	s.setExpiresAt(time.Now().Add(time.Minute))
+	code, out, errs = run(t, s.path, cache, nil, getApp, "get")
+	if code != 0 || errs != "" || !strings.Contains(out, "password=ghs_nil_clock_current\n") {
+		t.Fatalf("nil clock current: code=%d out=%q err=%q", code, out, errs)
+	}
+	s.setFixedToken("ghs_nil_clock_expired")
+	s.setExpiresAt(time.Now().Add(-time.Second))
+	code, out, errs = run(t, s.path, cache, nil, getApp, "get")
+	if code == 0 || out != "quit=1\n" || !strings.Contains(errs, "expired") ||
+		strings.Contains(out, "ghs_nil_clock_expired") || strings.Contains(errs, "ghs_nil_clock_expired") {
+		t.Fatalf("nil clock expired: code=%d out=%q err=%q", code, out, errs)
 	}
 }
