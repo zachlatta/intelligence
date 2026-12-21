@@ -14,6 +14,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/zachlatta/intelligence/internal/dbtest"
+	"github.com/zachlatta/intelligence/internal/secretbroker"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -316,7 +317,9 @@ func TestRunAccessConcurrentAndStaleActions(t *testing.T) {
 	if rec := call(t, h, http.MethodDelete, "/api/ssh-targets/"+f.Target, "", sameOriginFetch); rec.Code != http.StatusNoContent {
 		t.Fatalf("remove target: %d %s", rec.Code, rec.Body)
 	}
-	replacement := `{"name":"web-1","address":"web-2.example.com","login":"ops","host_keys":["` + syntheticHostKey(t) + `"]}`
+	replacementKey, replacementFingerprint := synthHostKey(t)
+	replacementTarget := secretbroker.SSHTarget{Name: "web-1", Address: "web-2.example.com", Login: "ops", HostKeys: []string{replacementKey}}
+	replacement := sshTargetBodyOf(t, replacementTarget, true, reviewDigest(t, replacementTarget), replacementFingerprint)
 	rec := call(t, h, http.MethodPost, "/api/ssh-targets", replacement, sameOriginFetch)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("replace target: %d %s", rec.Code, rec.Body)
