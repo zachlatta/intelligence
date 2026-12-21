@@ -2,6 +2,7 @@
   // internal/web/ts/proposals.ts
   var mainEl = document.querySelector("main[data-proposal-id]");
   var proposalID = mainEl?.dataset.proposalId ?? "";
+  var proposalRevision = Number(mainEl?.dataset.proposalRevision ?? "0");
   var refreshingThread = false;
   var threadTimer = null;
   var threadRevision = 0;
@@ -324,11 +325,14 @@
         if (errEl)
           errEl.textContent = "";
         let payload = {};
+        if (action === "approve" && Number.isInteger(proposalRevision) && proposalRevision > 0) {
+          payload.revision = proposalRevision;
+        }
         if (action === "approve" && box) {
           try {
             const secrets = collectLaunchSecrets();
             if (secrets.length > 0)
-              payload = { secrets };
+              payload.secrets = secrets;
           } catch (e) {
             if (errEl)
               errEl.textContent = e instanceof Error ? e.message : String(e);

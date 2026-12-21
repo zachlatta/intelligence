@@ -22,7 +22,8 @@ func (a *app) proposeWorkflow(acct accounts.Account, host string) http.HandlerFu
 		if !decodeJSON(w, r, &req) {
 			return
 		}
-		id, err := a.wf.Propose(r.Context(), acct.ID, "host:"+host, req)
+		ctx := workflow.WithProposalFilerAgent(r.Context(), r.Header.Get(workflow.AgentHeader))
+		id, err := a.wf.Propose(ctx, acct.ID, "host:"+host, req)
 		if err != nil {
 			workflowError(w, err)
 			return
@@ -59,15 +60,23 @@ func (a *app) decideProposal(action string) func(viewer) http.HandlerFunc {
 			if !decodeJSON(w, r, &body) {
 				return
 			}
+			if body.Revision < 0 {
+				http.Error(w, "revision must be positive", http.StatusBadRequest)
+				return
+			}
+			ctx := r.Context()
+			if action == "approve" && body.Revision > 0 {
+				ctx = workflow.WithExpectedProposalRevision(ctx, body.Revision)
+			}
 			var err error
 			if action == "reopen" {
 				if len(body.Secrets) > 0 {
 					http.Error(w, "secrets can only be attached when approving a run proposal", http.StatusBadRequest)
 					return
 				}
-				err = a.wf.Reopen(r.Context(), v.acct.ID, r.PathValue("id"))
+				err = a.wf.Reopen(ctx, v.acct.ID, r.PathValue("id"))
 			} else {
-				err = a.wf.DecideWithSecrets(r.Context(), v.acct.ID, v.acct.Username, r.PathValue("id"), action, body.Reason, body.Secrets)
+				err = a.wf.DecideWithSecrets(ctx, v.acct.ID, v.acct.Username, r.PathValue("id"), action, body.Reason, body.Secrets)
 			}
 			if err != nil {
 				workflowError(w, err)
@@ -114,6 +123,14 @@ func (a *app) approveProposalsBatch(v viewer) http.HandlerFunc {
 			seen[id] = true
 			body.IDs[i] = id
 		}
+		revisions := make(map[string]int, len(body.Revisions))
+		for k, rev := range body.Revisions {
+			if rev <= 0 {
+				http.Error(w, fmt.Sprintf("revisions[%q]: revision must be positive", k), http.StatusBadRequest)
+				return
+			}
+			revisions[strings.ToLower(strings.TrimSpace(k))] = rev
+		}
 		plan, err := a.wf.PlanBatchApproval(r.Context(), v.acct.ID, body.IDs)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -130,7 +147,11 @@ func (a *app) approveProposalsBatch(v viewer) http.HandlerFunc {
 					Message: "declares " + slots + "; approve it on its own"})
 				continue
 			}
-			err := a.wf.DecideWithSecrets(r.Context(), v.acct.ID, v.acct.Username, id, "approve", "", nil)
+			ctx := r.Context()
+			if rev := revisions[id]; rev > 0 {
+				ctx = workflow.WithExpectedProposalRevision(ctx, rev)
+			}
+			err := a.wf.DecideWithSecrets(ctx, v.acct.ID, v.acct.Username, id, "approve", "", nil)
 			results = append(results, batchApproveResult(id, err))
 		}
 		writeJSON(w, approveProposalsBatchResponse{Results: results})

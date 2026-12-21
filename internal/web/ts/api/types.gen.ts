@@ -74,6 +74,7 @@ export interface WorkflowSecretSubmission {
 export interface DecideProposalRequest {
   reason?: string;
   secrets?: WorkflowLaunchSecretSubmission[];
+  revision?: number;
 }
 
 export interface DecideProposalResponse {
@@ -82,6 +83,7 @@ export interface DecideProposalResponse {
 
 export interface ApproveProposalsBatchRequest {
   ids: string[];
+  revisions?: Record<string, number>;
 }
 
 export interface ApproveProposalsBatchResult {

@@ -498,11 +498,21 @@ func (a *app) agentTokenProposalAction(t workflow.AgentToken) http.HandlerFunc {
 		var out workflow.AgentTokenProposalResult
 		switch action {
 		case "approve":
-			var req struct{}
+			var req struct {
+				Revision int `json:"revision,omitempty"`
+			}
 			if !decodeWorkflowJSON(w, r, &req) {
 				return
 			}
-			out, err = a.wf.ApproveProposalWithAgentToken(r.Context(), t, id, agentID)
+			if req.Revision < 0 {
+				workflowMessage(w, http.StatusBadRequest, "revision must be positive")
+				return
+			}
+			actx := r.Context()
+			if req.Revision > 0 {
+				actx = workflow.WithExpectedProposalRevision(actx, req.Revision)
+			}
+			out, err = a.wf.ApproveProposalWithAgentToken(actx, t, id, agentID)
 		case "reject":
 			var req struct {
 				Reason string `json:"reason"`

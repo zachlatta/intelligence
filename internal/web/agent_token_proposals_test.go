@@ -450,3 +450,111 @@ func TestAgentTokenAndBotProposalCLI(t *testing.T) {
 		t.Fatalf("bot proposals approve = %d stdout=%q stderr=%q", code, out.String(), errBuf.String())
 	}
 }
+
+// TestProposalSelfApprovalViaHostHeaderRefused (M1 regression): an agent files a run proposal via
+// POST /api/workflow-proposals sending X-Paseo-Agent without proposedBy in JSON, then attempts to
+// approve it with its own agent approval token. Must be refused (403).
+func TestProposalSelfApprovalViaHostHeaderRefused(t *testing.T) {
+	t.Parallel()
+	h, _ := dbServer(t)
+	sendReport(t, h, wfReport())
+	key := keyOf(t, h, "host-1")
+	wf := agentTokenSignoffWorkflow(t, h, "/w/app")
+
+	req := requestAgentToken(t, h, key, `{"scope":"all","actions":["proposal-approve"],"ttl":"1h","reason":"Approve proposals"}`)
+	if rec := call(t, h, http.MethodPost, "/api/agent-tokens/"+req.ID+"/approve", `{}`, sameOriginFetch); rec.Code != http.StatusOK {
+		t.Fatalf("approve token = %d %s", rec.Code, rec.Body)
+	}
+	_, tok := claimAgentToken(t, h, key, req.ID, req.ClaimSecret)
+
+	// File with X-Paseo-Agent header only (no proposedBy in body).
+	body, _ := json.Marshal(map[string]any{"operation": "run", "workflowId": wf, "summary": "Mine", "input": "Do my task"})
+	rec := call(t, anon(h), http.MethodPost, "/api/workflow-proposals", string(body), hostJSON(key))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("propose = %d %s", rec.Code, rec.Body)
+	}
+	var out struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &out)
+
+	// Same agent's token must be refused with 403.
+	rec = call(t, anon(h), http.MethodPost, "/api/agent-token/proposals/"+out.ID+"/approve", `{}`, tokenJSON(tok))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("approve own proposal filed via X-Paseo-Agent = %d %s, want 403", rec.Code, rec.Body)
+	}
+}
+
+// TestProposalApproveRefusesStaleRevisionAfterEdit (M2 regression): after a proposal is edited
+// (bumping revision 1 -> 2), approving with stale revision 1 must be refused with 409 Conflict
+// across single human approve, batch approve, and MCP embed approve (API and form).
+func TestProposalApproveRefusesStaleRevisionAfterEdit(t *testing.T) {
+	t.Parallel()
+	h, _ := dbServerWithPublicURL(t, "https://intel.example.test")
+	sendReport(t, h, wfReport())
+	key := keyOf(t, h, "host-1")
+	wf := agentTokenSignoffWorkflow(t, h, "/w/app")
+
+	req := requestAgentToken(t, h, key, `{"scope":"all","actions":["proposal-edit"],"ttl":"1h","reason":"Edit proposals"}`)
+	if rec := call(t, h, http.MethodPost, "/api/agent-tokens/"+req.ID+"/approve", `{}`, sameOriginFetch); rec.Code != http.StatusOK {
+		t.Fatalf("approve token = %d %s", rec.Code, rec.Body)
+	}
+	_, tok := claimAgentToken(t, h, key, req.ID, req.ClaimSecret)
+
+	p1 := proposeRunForTest(t, h, key, wf, "Original summary", "Original input", "agent-other", "")
+
+	// Review page renders data-proposal-revision="1".
+	page := get(t, h, "/workflow-proposals/"+p1, nil).Body.String()
+	if !strings.Contains(page, `data-proposal-revision="1"`) {
+		t.Fatalf("review page missing data-proposal-revision=\"1\"")
+	}
+
+	// Embed page renders data-revision="1" and hidden revision input.
+	embedTok := h.(*testServer).srv.signEmbedToken(embedScopeProposal, h.(*testServer).acct.ID, p1)
+	embedPage := call(t, anon(h), http.MethodGet, "/embed/workflow-proposals/"+p1+"?token="+embedTok, "", nil).Body.String()
+	if !strings.Contains(embedPage, `data-revision="1"`) || !strings.Contains(embedPage, `name="revision" value="1"`) {
+		t.Fatalf("embed page missing revision 1 attributes")
+	}
+
+	// Agent edits p1 -> revision 2.
+	if rec := call(t, anon(h), http.MethodPost, "/api/agent-token/proposals/"+p1+"/edit", `{"input":"Changed input"}`, tokenJSON(tok)); rec.Code != http.StatusOK {
+		t.Fatalf("edit p1 = %d %s", rec.Code, rec.Body)
+	}
+
+	// 1. Single human approve with revision 1 -> 409 Conflict.
+	if rec := call(t, h, http.MethodPost, "/api/workflow-proposals/"+p1+"/approve", `{"revision":1}`, sameOriginFetch); rec.Code != http.StatusConflict {
+		t.Fatalf("single approve stale revision = %d %s, want 409", rec.Code, rec.Body)
+	}
+
+	// 2. Batch approve with revision 1 -> conflict result for p1.
+	rec := call(t, h, http.MethodPost, "/api/workflow-proposals/approve-batch", `{"ids":["`+p1+`"],"revisions":{"`+p1+`":1}}`, sameOriginFetch)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"status":"conflict"`) {
+		t.Fatalf("batch approve stale revision = %d %s, want conflict result", rec.Code, rec.Body)
+	}
+
+	// 3. Embed API approve with revision 1 -> 409 Conflict.
+	embedHeaders := map[string]string{
+		"Content-Type":   "application/json",
+		"Origin":         "http://example.com",
+		embedTokenHeader: embedTok,
+	}
+	if rec := call(t, anon(h), http.MethodPost, "/embed/api/workflow-proposals/"+p1+"/approve", `{"revision":1}`, embedHeaders); rec.Code != http.StatusConflict {
+		t.Fatalf("embed API approve stale revision = %d %s, want 409", rec.Code, rec.Body)
+	}
+
+	// 4. Embed form approve with revision 1 -> 303 redirect with err=proposal_changed (not approved).
+	formHeaders := map[string]string{
+		"Content-Type":   "application/x-www-form-urlencoded",
+		"Origin":         "http://example.com",
+		"Sec-Fetch-Mode": "navigate",
+	}
+	rec = call(t, anon(h), http.MethodPost, "/embed/form/workflow-proposals/"+p1+"/approve", "token="+embedTok+"&revision=1", formHeaders)
+	if rec.Code != http.StatusSeeOther || !strings.Contains(rec.Header().Get("Location"), "err=proposal_changed") {
+		t.Fatalf("embed form approve stale revision = %d loc=%q, want 303 with err=proposal_changed", rec.Code, rec.Header().Get("Location"))
+	}
+
+	// Approving with current revision 2 succeeds.
+	if rec := call(t, h, http.MethodPost, "/api/workflow-proposals/"+p1+"/approve", `{"revision":2}`, sameOriginFetch); rec.Code != http.StatusOK {
+		t.Fatalf("single approve current revision 2 = %d %s, want 200", rec.Code, rec.Body)
+	}
+}

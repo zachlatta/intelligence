@@ -277,6 +277,8 @@ func embedErrorMessage(code string) string {
 	switch code {
 	case "decide_failed":
 		return "Could not record decision. The proposal may have changed or expired."
+	case "proposal_changed":
+		return "This proposal was edited since you opened it. Review the updated revision above before approving."
 	case "schedule_changed":
 		return "This schedule changed since you read it. Review it again above, then approve."
 	case "approve_failed":
@@ -291,6 +293,7 @@ type embedProposalPageData struct {
 	Theme             string
 	Username          string
 	ProposalID        string
+	Revision          int
 	Operation         string
 	OperationLabel    string
 	WorkflowName      string
@@ -398,13 +401,13 @@ func (a *app) embedProposalPage(w http.ResponseWriter, r *http.Request) {
 		qErr := v.pool.QueryRow(r.Context(), `SELECT p.operation, p.effective_status, coalesce(p.started_run_id::text, ''),
 				p.summary, p.input, p.host, p.repo,
 				coalesce(p.proposed_state->>'name', p.before_state->>'name', w.name, ''),
-				p.before_state, p.proposed_state, p.secret_slots
+				p.before_state, p.proposed_state, p.secret_slots, p.revision
 			FROM workflow_proposal_status p
 			LEFT JOIN workflows w ON w.id = p.workflow_id
 			WHERE p.id = $1`, id).
 			Scan(&data.Operation, &data.Status, &data.StartedRunID,
 				&data.Summary, &inputText, &data.Host, &data.Repo,
-				&data.WorkflowName, &beforeJSON, &proposedJSON, &slotsJSON)
+				&data.WorkflowName, &beforeJSON, &proposedJSON, &slotsJSON, &data.Revision)
 		switch {
 		case errors.Is(qErr, pgx.ErrNoRows):
 			data.State = "not-found"
@@ -518,7 +521,15 @@ func (a *app) embedDecideProposal(action string) http.HandlerFunc {
 		if !decodeJSON(w, r, &body) {
 			return
 		}
-		if err := a.wf.DecideWithSecrets(r.Context(), v.acct.ID, v.acct.Username, id, action, body.Reason, body.Secrets); err != nil {
+		if body.Revision < 0 {
+			http.Error(w, "revision must be positive", http.StatusBadRequest)
+			return
+		}
+		ctx := r.Context()
+		if action == "approve" && body.Revision > 0 {
+			ctx = workflow.WithExpectedProposalRevision(ctx, body.Revision)
+		}
+		if err := a.wf.DecideWithSecrets(ctx, v.acct.ID, v.acct.Username, id, action, body.Reason, body.Secrets); err != nil {
 			workflowError(w, err)
 			return
 		}
@@ -575,8 +586,24 @@ func (a *app) embedFormDecideProposal(action string) http.HandlerFunc {
 				}
 			}
 		}
-		if err := a.wf.DecideWithSecrets(r.Context(), v.acct.ID, v.acct.Username, id, action, reason, secrets); err != nil {
-			http.Redirect(w, r, embedRedirectURL("/embed/workflow-proposals/"+id, tok, theme, url.Values{"err": {"decide_failed"}}), http.StatusSeeOther)
+		ctx := r.Context()
+		if action == "approve" {
+			if rawRev := strings.TrimSpace(r.PostForm.Get("revision")); rawRev != "" {
+				rev, convErr := strconv.Atoi(rawRev)
+				if convErr != nil || rev <= 0 {
+					http.Error(w, "invalid revision", http.StatusBadRequest)
+					return
+				}
+				ctx = workflow.WithExpectedProposalRevision(ctx, rev)
+			}
+		}
+		if err := a.wf.DecideWithSecrets(ctx, v.acct.ID, v.acct.Username, id, action, reason, secrets); err != nil {
+			errCode := "decide_failed"
+			var ref *workflow.Refusal
+			if errors.As(err, &ref) && ref.Conflict && strings.Contains(ref.Msg, "revision") {
+				errCode = "proposal_changed"
+			}
+			http.Redirect(w, r, embedRedirectURL("/embed/workflow-proposals/"+id, tok, theme, url.Values{"err": {errCode}}), http.StatusSeeOther)
 			return
 		}
 		http.Redirect(w, r, embedRedirectURL("/embed/workflow-proposals/"+id, tok, theme, url.Values{"decided": {action}}), http.StatusSeeOther)

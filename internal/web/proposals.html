@@ -188,7 +188,7 @@ details.review-full[open] > summary { margin-bottom: .75rem; }
 {{range .Definition.Steps}}<section class="review-step"><h4>{{.Title}}</h4><p class="meta">{{.Kind}} · {{.ID}}</p><pre class="review-text">{{.Instructions}}</pre></section>{{end}}
 {{else}}<p>No workflow yet.</p>{{end}}{{end}}
 
-{{define "proposal"}}{{if .Embed}}{{template "proposal-head-embedded" "Review workflow proposal"}}{{else}}{{template "proposal-head" "Review workflow proposal"}}{{end}}<main class="container page mid" data-proposal-id="{{.ID}}">
+{{define "proposal"}}{{if .Embed}}{{template "proposal-head-embedded" "Review workflow proposal"}}{{else}}{{template "proposal-head" "Review workflow proposal"}}{{end}}<main class="container page mid" data-proposal-id="{{.ID}}" data-proposal-revision="{{.Revision}}">
 <div class="crumbs"><a href="/workflow-proposals">Proposals</a><span class="sep">/</span>Review</div>
 <section class="review-hero"><span class="review-hero-icon op-{{.Operation}}" aria-hidden="true">{{.OperationIcon}}</span><div class="review-hero-main">
 <div class="review-hero-eyebrow"><span class="pill s-{{.Status}}">{{.Status}}</span><span class="badge">{{.Operation}}</span><span>{{.Target}}{{if .BaseVersion}} · v{{.BaseVersion}}{{else}} · new workflow{{end}}</span></div>

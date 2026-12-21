@@ -50,7 +50,8 @@ ALTER TABLE workflow_proposals
     ADD COLUMN approved_by            text NOT NULL DEFAULT '',
     ADD COLUMN decided_by             text NOT NULL DEFAULT '',
     ADD COLUMN decided_agent_token_id uuid REFERENCES agent_approval_tokens(id) ON DELETE SET NULL,
-    ADD COLUMN decided_agent_id       text NOT NULL DEFAULT '';
+    ADD COLUMN decided_agent_id       text NOT NULL DEFAULT '',
+    ADD COLUMN filed_by_agent_id      text NOT NULL DEFAULT '';
 
 COMMENT ON COLUMN workflow_proposals.revision IS 'Monotonic proposal revision number, starting at 1 and incremented on each edit (see workflow_proposal_revisions)';
 COMMENT ON COLUMN workflow_proposals.approved_at IS 'When the proposal was approved; reset to NULL if a pending proposal is edited';
@@ -58,6 +59,7 @@ COMMENT ON COLUMN workflow_proposals.approved_by IS 'Who approved the proposal; 
 COMMENT ON COLUMN workflow_proposals.decided_by IS 'Actor that decided (approved, rejected, or withdrew) the proposal';
 COMMENT ON COLUMN workflow_proposals.decided_agent_token_id IS 'Agent approval token or bot agent session (agent_approval_tokens.id) that decided this proposal on the owner''s behalf; NULL for human decisions';
 COMMENT ON COLUMN workflow_proposals.decided_agent_id IS 'PASEO_AGENT_ID or bot:<slug> that decided this proposal with an agent approval token or bot agent session';
+COMMENT ON COLUMN workflow_proposals.filed_by_agent_id IS 'Server-recorded PASEO_AGENT_ID (X-Paseo-Agent header) or bot actor that filed this proposal; not caller-overridable via JSON';
 
 -- Append new columns at the end of workflow_proposal_status to preserve existing column order.
 CREATE OR REPLACE VIEW workflow_proposal_status WITH (security_invoker = true) AS
@@ -82,7 +84,8 @@ END AS effective_status,
     p.approved_by,
     p.decided_by,
     p.decided_agent_token_id,
-    p.decided_agent_id
+    p.decided_agent_id,
+    p.filed_by_agent_id
 FROM workflow_proposals p
 LEFT JOIN workflows w ON w.id = p.workflow_id
 LEFT JOIN workflow_versions v ON v.workflow_id = w.id AND v.version = w.version;

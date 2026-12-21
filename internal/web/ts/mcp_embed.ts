@@ -144,6 +144,8 @@ function init(): void {
     if (scheduleID) {
       payload.version = rootEl?.dataset.version ?? "";
     } else if (action === "approve") {
+      const rev = Number(rootEl?.dataset.revision ?? "0");
+      if (Number.isInteger(rev) && rev > 0) payload.revision = rev;
       const secrets: Array<{ name: string; value: string }> = [];
       document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>("[data-secret-name]").forEach((input) => {
         const name = input.dataset.secretName ?? "";
@@ -175,7 +177,14 @@ function init(): void {
         return;
       }
       if (!resp.ok) {
-        setError(await readErrorText(resp));
+        const msg = await readErrorText(resp);
+        if (!scheduleID && action === "approve" && resp.status === 409 && msg.includes("revision")) {
+          const u = new URL(window.location.href);
+          u.searchParams.set("err", "proposal_changed");
+          window.location.replace(u.toString());
+          return;
+        }
+        setError(msg);
         setButtonsDisabled(false);
         return;
       }

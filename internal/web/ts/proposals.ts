@@ -2,6 +2,7 @@
 
 const mainEl = document.querySelector<HTMLElement>("main[data-proposal-id]");
 const proposalID = mainEl?.dataset.proposalId ?? "";
+const proposalRevision = Number(mainEl?.dataset.proposalRevision ?? "0");
 
 // Use the run page's server-rendered refresh pattern. Replace only the thread,
 // leaving the form, its focus and the question being written alone.
@@ -319,10 +320,13 @@ document.getElementById("discussion")?.addEventListener("click", async (event) =
       const errEl = document.querySelector("#error");
       if (errEl) errEl.textContent = "";
       let payload: Record<string, unknown> = {};
+      if (action === "approve" && Number.isInteger(proposalRevision) && proposalRevision > 0) {
+        payload.revision = proposalRevision;
+      }
       if (action === "approve" && box) {
         try {
           const secrets = collectLaunchSecrets();
-          if (secrets.length > 0) payload = { secrets };
+          if (secrets.length > 0) payload.secrets = secrets;
         } catch (e) {
           if (errEl) errEl.textContent = e instanceof Error ? e.message : String(e);
           return;

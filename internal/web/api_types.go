@@ -44,8 +44,9 @@ type savePushSubscriptionResponse struct {
 }
 
 type decideProposalRequest struct {
-	Reason  string                            `json:"reason,omitempty"`
-	Secrets []workflow.LaunchSecretSubmission `json:"secrets,omitempty"`
+	Reason   string                            `json:"reason,omitempty"`
+	Secrets  []workflow.LaunchSecretSubmission `json:"secrets,omitempty"`
+	Revision int                               `json:"revision,omitempty"`
 }
 
 type decideProposalResponse struct {
@@ -53,9 +54,10 @@ type decideProposalResponse struct {
 }
 
 // approveProposalsBatchRequest is POST /api/workflow-proposals/approve-batch: up to
-// maxBatchApprove proposal IDs, each different.
+// maxBatchApprove proposal IDs, each different, with optional reviewed revisions.
 type approveProposalsBatchRequest struct {
-	IDs []string `json:"ids"`
+	IDs       []string       `json:"ids"`
+	Revisions map[string]int `json:"revisions,omitempty" tstype:"Record<string, number>"`
 }
 
 // approveProposalsBatchResult is one proposal's outcome: "approved", "conflict" (no longer

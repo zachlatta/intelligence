@@ -37,6 +37,35 @@ type ProposalRequest struct {
 	SecretSlots []SecretRequest `json:"secretSlots,omitempty"`
 }
 
+type proposalFilerAgentKey struct{}
+type expectedProposalRevisionKey struct{}
+
+// WithProposalFilerAgent attaches the server-observed filing agent identity (e.g. X-Paseo-Agent
+// header) to ctx so Propose records it in workflow_proposals.filed_by_agent_id.
+func WithProposalFilerAgent(ctx context.Context, agentID string) context.Context {
+	return context.WithValue(ctx, proposalFilerAgentKey{}, cleanAgentID(agentID))
+}
+
+func proposalFilerAgentOf(ctx context.Context) string {
+	if s, ok := ctx.Value(proposalFilerAgentKey{}).(string); ok {
+		return s
+	}
+	return ""
+}
+
+// WithExpectedProposalRevision pins an approval in ctx to a specific proposal revision; if the
+// proposal was edited since that revision, approval is refused with a conflict.
+func WithExpectedProposalRevision(ctx context.Context, rev int) context.Context {
+	return context.WithValue(ctx, expectedProposalRevisionKey{}, rev)
+}
+
+func expectedProposalRevisionOf(ctx context.Context) int {
+	if r, ok := ctx.Value(expectedProposalRevisionKey{}).(int); ok && r > 0 {
+		return r
+	}
+	return 0
+}
+
 // Withdraw only removes the caller's pending proposal; it never edits workflows.
 func (e *Engine) Withdraw(ctx context.Context, account int64, proposer, id, reason string) error {
 	if !uuidRe.MatchString(id) {
@@ -305,8 +334,9 @@ func (e *Engine) Propose(ctx context.Context, account int64, proposer string, r 
 				return err
 			}
 		}
-		if err := tx.QueryRow(ctx, `INSERT INTO workflow_proposals(account_id,proposer,operation,workflow_id,summary,before_state,proposed_state,created_at,expires_at,proposed_by,run_id,replaces_id,input,host,repo,secret_slots)
-   VALUES($1,$2,$3,NULLIF($4,'')::uuid,$5,$6,$7,$8::timestamptz,$8::timestamptz+interval '7 days',$9,$10,NULLIF($11,'')::uuid,$12,$13,$14,$15) RETURNING id::text`, account, proposer, r.Operation, r.WorkflowID, r.Summary, b, p, e.Now(), r.ProposedBy, r.RunID, r.ReplacesID, r.Input, r.Host, r.Repo, slotsJSON).Scan(&id); err != nil {
+		filedByAgent := proposalFilerAgentOf(ctx)
+		if err := tx.QueryRow(ctx, `INSERT INTO workflow_proposals(account_id,proposer,operation,workflow_id,summary,before_state,proposed_state,created_at,expires_at,proposed_by,run_id,replaces_id,input,host,repo,secret_slots,filed_by_agent_id)
+   VALUES($1,$2,$3,NULLIF($4,'')::uuid,$5,$6,$7,$8::timestamptz,$8::timestamptz+interval '7 days',$9,$10,NULLIF($11,'')::uuid,$12,$13,$14,$15,$16) RETURNING id::text`, account, proposer, r.Operation, r.WorkflowID, r.Summary, b, p, e.Now(), r.ProposedBy, r.RunID, r.ReplacesID, r.Input, r.Host, r.Repo, slotsJSON, filedByAgent).Scan(&id); err != nil {
 			return err
 		}
 		if len(deps) > 0 {
@@ -395,8 +425,9 @@ func (e *Engine) DecideWithSecrets(ctx context.Context, account int64, actorUser
 		var wid *string
 		var before, proposed, after, secretSlotsJSON []byte
 		var expired bool
-		err := tx.QueryRow(ctx, `SELECT status,workflow_id::text,before_state,proposed_state,after_state,expires_at <= $3,operation,summary,input,host,repo,secret_slots
-   FROM workflow_proposals WHERE id=$1 AND account_id=$2 FOR UPDATE`, id, account, e.Now()).Scan(&status, &wid, &before, &proposed, &after, &expired, &operation, &summary, &input, &host, &repo, &secretSlotsJSON)
+		var rev int
+		err := tx.QueryRow(ctx, `SELECT status,workflow_id::text,before_state,proposed_state,after_state,expires_at <= $3,operation,summary,input,host,repo,secret_slots,revision
+   FROM workflow_proposals WHERE id=$1 AND account_id=$2 FOR UPDATE`, id, account, e.Now()).Scan(&status, &wid, &before, &proposed, &after, &expired, &operation, &summary, &input, &host, &repo, &secretSlotsJSON, &rev)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}
@@ -440,6 +471,9 @@ func (e *Engine) DecideWithSecrets(ctx context.Context, account int64, actorUser
 			}
 			if action != "approve" {
 				return bad("unknown decision")
+			}
+			if wantRev := expectedProposalRevisionOf(ctx); wantRev > 0 && rev != wantRev {
+				return conflict("proposal changed (now revision %d, you reviewed revision %d); reload and review it again", rev, wantRev)
 			}
 		}
 		var current, base, target *WorkflowState

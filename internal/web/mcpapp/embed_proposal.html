@@ -83,6 +83,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible { outline: 2px
 <div id="embed" class="panel"
   data-state="{{.State}}"
   data-proposal-id="{{.ProposalID}}"
+  data-revision="{{.Revision}}"
   data-token="{{.Token}}"
   data-status="{{.Status}}"
   data-operation="{{.Operation}}"
@@ -141,6 +142,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible { outline: 2px
     <form id="approve-form" class="action-form" method="POST" action="/embed/form/workflow-proposals/{{.ProposalID}}/approve">
       <input type="hidden" name="token" value="{{.Token}}">
       <input type="hidden" name="theme" value="{{.Theme}}">
+      <input type="hidden" name="revision" value="{{.Revision}}">
       <button type="submit" class="primary" data-action="approve">Approve</button>
     </form>
     <form id="reject-form" class="action-form" method="POST" action="/embed/form/workflow-proposals/{{.ProposalID}}/reject">

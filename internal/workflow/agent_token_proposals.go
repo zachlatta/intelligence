@@ -100,8 +100,9 @@ func agentTokenProposalScopeMatches(t AgentToken, workflowID, repo string) bool 
 }
 
 // agentTokenSameActorAsProposal reports whether token t (acting as agentID) belongs to the same
-// agent or bot that filed the proposal.
-func agentTokenSameActorAsProposal(t AgentToken, agentID, proposer, proposedBy string) bool {
+// agent or bot that filed the proposal (checking proposer, proposedBy, and server-recorded
+// filedByAgentID).
+func agentTokenSameActorAsProposal(t AgentToken, agentID, proposer, proposedBy, filedByAgentID string) bool {
 	identities := map[string]bool{
 		strings.ToLower("agent-token:" + t.ID): true,
 	}
@@ -125,7 +126,7 @@ func agentTokenSameActorAsProposal(t AgentToken, agentID, proposer, proposedBy s
 		s = strings.ToLower(strings.TrimSpace(s))
 		return s != "" && identities[s]
 	}
-	return check(proposer) || check(proposedBy)
+	return check(proposer) || check(proposedBy) || check(filedByAgentID)
 }
 
 func agentTokenActorLabel(t AgentToken, agentID string) string {
@@ -259,6 +260,9 @@ func (e *Engine) RejectProposalWithAgentToken(ctx context.Context, t AgentToken,
 			refusal = conflict("proposal expired; propose again")
 			_, err = tx.Exec(ctx, `UPDATE workflow_proposals SET status = 'expired', decided_at = $2 WHERE id = $1`, proposalID, e.Now())
 			return err
+		}
+		if wantRev := expectedProposalRevisionOf(ctx); wantRev > 0 && rev != wantRev {
+			return conflict("proposal changed (now revision %d, expected revision %d); review it again", rev, wantRev)
 		}
 		now := e.Now()
 		actor := agentTokenActorLabel(cur, agentID)
@@ -701,15 +705,15 @@ func (e *Engine) ApproveProposalWithAgentToken(ctx context.Context, t AgentToken
 		if err := lockWorkflowAccount(ctx, tx, cur.Account); err != nil {
 			return err
 		}
-		var status, op, proposer, proposedBy, summary, input, host, repo string
+		var status, op, proposer, proposedBy, filedByAgentID, summary, input, host, repo string
 		var wid *string
 		var before, proposed []byte
 		var expired bool
 		var rev int
-		err = tx.QueryRow(ctx, `SELECT status, operation, proposer, proposed_by, workflow_id::text, summary, input, host, repo,
+		err = tx.QueryRow(ctx, `SELECT status, operation, proposer, proposed_by, filed_by_agent_id, workflow_id::text, summary, input, host, repo,
 			before_state, proposed_state, expires_at <= $3, revision
 			FROM workflow_proposals WHERE id = $1 AND account_id = $2 FOR UPDATE`, proposalID, cur.Account, e.Now()).Scan(
-			&status, &op, &proposer, &proposedBy, &wid, &summary, &input, &host, &repo,
+			&status, &op, &proposer, &proposedBy, &filedByAgentID, &wid, &summary, &input, &host, &repo,
 			&before, &proposed, &expired, &rev)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
@@ -725,7 +729,7 @@ func (e *Engine) ApproveProposalWithAgentToken(ctx context.Context, t AgentToken
 		if !agentTokenProposalScopeMatches(cur, wfID, propRepo) {
 			return forbidden("this proposal is outside the agent approval token's scope (%s)", AgentTokenScopeLabel(cur.Scope, cur.ScopeValue))
 		}
-		if agentTokenSameActorAsProposal(cur, agentID, proposer, proposedBy) {
+		if agentTokenSameActorAsProposal(cur, agentID, proposer, proposedBy, filedByAgentID) {
 			return forbidden("an agent approval token or bot session cannot approve a proposal its own agent or bot filed")
 		}
 		edited, err := agentTokenEditedProposalTx(ctx, tx, proposalID, cur, agentID)
@@ -745,6 +749,9 @@ func (e *Engine) ApproveProposalWithAgentToken(ctx context.Context, t AgentToken
 			refusal = conflict("proposal expired; propose again")
 			_, err = tx.Exec(ctx, `UPDATE workflow_proposals SET status = 'expired', decided_at = $2 WHERE id = $1`, proposalID, e.Now())
 			return err
+		}
+		if wantRev := expectedProposalRevisionOf(ctx); wantRev > 0 && rev != wantRev {
+			return conflict("proposal changed (now revision %d, expected revision %d); review it again", rev, wantRev)
 		}
 
 		var current, base, target *WorkflowState

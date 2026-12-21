@@ -80,7 +80,8 @@ func (a *app) mcpProposalCall(w http.ResponseWriter, r *http.Request, id json.Ra
 			return
 		}
 		var proposalID string
-		proposalID, err = a.wf.Propose(r.Context(), acct.ID, proposer, req)
+		propCtx := workflow.WithProposalFilerAgent(r.Context(), r.Header.Get(workflow.AgentHeader))
+		proposalID, err = a.wf.Propose(propCtx, acct.ID, proposer, req)
 		if err == nil {
 			res := map[string]string{"id": proposalID, "approvalURL": a.proposalURL(r, proposalID)}
 			if embedURL := a.embedProposalURL(acct.ID, proposalID); embedURL != "" {
