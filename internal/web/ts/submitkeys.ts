@@ -4,7 +4,8 @@
 //                  submit handler and validation run as they would for a click
 //   [data-submit]  for a box outside a form: a click on the button its selector names
 // A disabled button sends nothing. Plain Enter is left alone (a textarea keeps its newline), as is
-// Shift, ⌥ or a held key, and a box with its own ⌘ Enter (the agent chat) that prevents the default.
+// Shift, ⌥ or a held key, and a box with its own Enter handling (the agent chat, the bot chat) that
+// prevents the default.
 document.addEventListener("keydown", (e: KeyboardEvent) => {
   if (e.key !== "Enter" || !(e.metaKey || e.ctrlKey) || e.shiftKey || e.altKey || e.isComposing || e.repeat || e.defaultPrevented) return;
   const target = e.target as Element | null;

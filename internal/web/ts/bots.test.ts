@@ -368,7 +368,7 @@ describe("chat", () => {
 
     // Empty / whitespace-only box with no files does not submit.
     box.value = "   ";
-    pressEnter();
+    expect(pressEnter().defaultPrevented).toBe(true);
     await new Promise((r) => setTimeout(r, 0));
     expect(writes()).toHaveLength(1);
 
