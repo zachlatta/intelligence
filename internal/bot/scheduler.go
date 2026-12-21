@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -164,9 +166,55 @@ func (e *Engine) gate(ctx context.Context, tx pgx.Tx, account int64, r Routine, 
 	return d.CommandID, err
 }
 
-// gated follows a finished bot_gate_run: wakeAgent true queues the routine's turn with what the
-// gate said; false records gate_skipped (no model cost); a gate that could not run is
-// gate_failed and counts toward the routine's pause.
+// gateOutcome is what the engine makes of a finished bot_gate_run, failing closed: wake the agent
+// only for a valid verdict that says so (exit 0, the last stdout line a JSON object with a boolean
+// wakeAgent); a quiet one skips; anything else (a failed or expired command, a nonzero exit, no
+// verdict, a verdict the host could not vouch for) fails with a diagnostic reason.
+func gateOutcome(c commandRow) (wake bool, failure string) {
+	g := c.result.Gate
+	switch {
+	case c.status != hostclient.CommandSucceeded:
+		return false, cmp.Or(c.errText, "the gate command "+c.status)
+	case g == nil:
+		return false, cmp.Or(c.errText, "the gate returned no verdict")
+	case g.Error != "":
+		return false, gateDiagnostic(g.Error, g)
+	case g.ExitCode != 0:
+		return false, gateDiagnostic(fmt.Sprintf("gate exited %d", g.ExitCode), g)
+	case !g.WakeAgent:
+		// a quiet verdict at exit 0 (a host before validJson sent false only for one) never wakes
+		return false, ""
+	case !g.ValidJSON:
+		return false, gateDiagnostic("the host reported no valid verdict (update its intelligence binary)", g)
+	}
+	return true, ""
+}
+
+// gateDiagnostic is why a gate failed, with its exit code and the tails of what it printed.
+func gateDiagnostic(why string, g *hostclient.BotGateResult) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s (exit %d)", why, g.ExitCode)
+	if s := excerpt(g.Stderr, 500); s != "" {
+		b.WriteString("; stderr: " + s)
+	}
+	if s := excerpt(g.Stdout, 500); s != "" {
+		b.WriteString("; stdout: " + s)
+	}
+	return b.String()
+}
+
+// excerpt is the last n characters of s, trimmed.
+func excerpt(s string, n int) string {
+	r := []rune(strings.TrimSpace(s))
+	if len(r) <= n {
+		return string(r)
+	}
+	return "…" + string(r[len(r)-n:])
+}
+
+// gated follows a finished bot_gate_run (gateOutcome): a waking verdict queues the routine's turn
+// with what the gate said; a quiet one records gate_skipped (no model cost); a gate that failed is
+// gate_failed with why and counts toward the routine's pause.
 func (e *Engine) gated(ctx context.Context, commandID string, c commandRow) error {
 	return e.inTx(ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) {
 		var firing int64
@@ -175,15 +223,14 @@ func (e *Engine) gated(ctx context.Context, commandID string, c commandRow) erro
 		err := tx.QueryRow(ctx, `SELECT id, account_id, routine_id::text, bot_id::text FROM bot_routine_firings
 			WHERE gate_command_id = $1 AND status = 'gating' FOR UPDATE`, commandID).Scan(&firing, &account, &routineID, &botID)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, nil
+			return nil, nil // not a routine's slot: a test of a gate (Engine.TestGate), or settled already
 		}
 		if err != nil {
 			return nil, err
 		}
-		g := c.result.Gate
-		if c.status != hostclient.CommandSucceeded || g == nil {
-			why := cmp.Or(c.errText, "the gate returned no verdict")
-			if _, err := tx.Exec(ctx, `UPDATE bot_routine_firings SET status = 'gate_failed', reason = $2 WHERE id = $1`, firing, clipText(why, 2000)); err != nil {
+		wake, failure := gateOutcome(c)
+		if failure != "" {
+			if _, err := tx.Exec(ctx, `UPDATE bot_routine_firings SET status = 'gate_failed', reason = $2 WHERE id = $1`, firing, clipText(failure, 2000)); err != nil {
 				return nil, err
 			}
 			p, err := routineFailedTx(ctx, tx, routineID, now)
@@ -192,8 +239,9 @@ func (e *Engine) gated(ctx context.Context, commandID string, c commandRow) erro
 			}
 			return addPending(nil, p), publish(ctx, tx, account, botID)
 		}
+		g := c.result.Gate
 		summary := clipText(g.Summary, 2000)
-		if !g.WakeAgent {
+		if !wake {
 			if _, err := tx.Exec(ctx, `UPDATE bot_routine_firings SET status = 'gate_skipped', reason = $2, gate_summary = $2 WHERE id = $1`,
 				firing, summary); err != nil {
 				return nil, err

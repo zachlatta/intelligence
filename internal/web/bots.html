@@ -83,6 +83,12 @@
   .routine h3 { font-size: 14px; margin: 0; display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; }
   .routine .acts { display: flex; flex-wrap: wrap; gap: .35rem; margin-top: .5rem; }
   .routine pre { white-space: pre-wrap; font-size: 12.5px; margin: .4rem 0 0; }
+  .gate-row { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; }
+  .gate-row input { flex: 1; min-width: 0; }
+  .gate-out { border: 1px solid var(--line); border-radius: var(--radius); padding: .5rem .7rem; margin: .5rem 0; font-size: 13px; }
+  .gate-out p { margin: .2rem 0; }
+  .gate-out pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; margin: .2rem 0 0; max-height: 16rem; overflow: auto; }
+  .bot-card.has-unread h2 a { font-weight: 700; }
   .firings { list-style: none; padding: 0; margin: .4rem 0 0; display: grid; gap: .3rem; font-size: 12.5px; }
   .readonly-note { font-size: 12.5px; color: var(--muted); border: 1px dashed var(--line-strong); border-radius: var(--control-radius); padding: .45rem .6rem; margin: 0 0 .7rem; }
   .bot-title { display: flex; gap: .8rem; align-items: center; }
@@ -99,10 +105,10 @@
 {{end}}
 
 {{define "botcard"}}{{/* .B is a botRow, .Now the time */}}{{$now := .Now}}{{with .B}}
-<li class="card bot-card" data-bot="{{.Slug}}">
+<li class="card bot-card{{if and .UnreadCount (not .Archived)}} has-unread{{end}}" data-bot="{{.Slug}}">
   <span class="bot-avatar" aria-hidden="true">{{.Avatar}}</span>
   <div class="grow">
-    <h2>{{if .Archived}}<a href="/bots/{{.ID}}">{{.Name}}</a>{{else}}<a href="/bots/{{.Slug}}">{{.Name}}</a>{{end}} <span class="meta mono">{{.Slug}}</span> {{template "botbadges" .}}</h2>
+    <h2>{{if .Archived}}<a href="/bots/{{.ID}}">{{.Name}}</a>{{else}}<a href="/bots/{{.Slug}}">{{.Name}}</a>{{end}} <span class="meta mono">{{.Slug}}</span> {{template "botbadges" .}}{{if and .UnreadCount (not .Archived)}} <span class="badge green unread" title="{{.UnreadCount}} new {{plural .UnreadCount "message" "messages"}} from {{.Name}} since you last opened it" data-unread>{{.UnreadCount}} unread</span>{{end}}</h2>
     {{if .Role}}<p class="role">{{.Role}}</p>{{end}}
     {{if .LastMessagePreview}}<p class="preview">{{if eq .LastMessageRole "user"}}You: {{end}}{{.LastMessagePreview}}</p>{{end}}
     <div class="badges">
@@ -226,6 +232,7 @@
   <pre>{{.Instructions}}</pre>
   <div class="acts">
     <button class="btn sm" type="button" data-routine-action="run" data-routine-id="{{.ID}}">Run now</button>
+    {{if .GateCommand}}<button class="btn sm" type="button" data-test-gate="{{.ID}}" title="Run its gate once now: no model, no turn, nothing recorded">Test gate</button>{{end}}
     {{if eq .Status "active"}}<button class="btn sm" type="button" data-routine-action="pause" data-routine-id="{{.ID}}">Pause</button>{{end}}
     {{if or (eq .Status "paused") (eq .Status "auto_paused")}}<button class="btn sm" type="button" data-routine-action="resume" data-routine-id="{{.ID}}">Resume</button>{{end}}
     <button class="btn sm" type="button" data-routine-edit="{{.ID}}" data-name="{{.Name}}" data-instructions="{{.Instructions}}" data-cron="{{.Cron}}" data-tz="{{.TZ}}"
@@ -233,6 +240,7 @@
       data-model-class="{{.ModelClass}}" data-max-failures="{{.MaxConsecutiveFailures}}">Edit</button>
     <button class="btn sm ghost" type="button" data-routine-action="delete" data-routine-id="{{.ID}}" data-confirm="Delete the routine {{.Name}}?">Delete</button>
   </div>
+  {{if .GateCommand}}<div class="gate-out" data-gate-result hidden></div>{{end}}
   <details><summary class="meta">Firing log ({{len .Firings}})</summary>
   {{if .Firings}}<ul class="firings">{{range .Firings}}
     <li><span class="badge {{.LabelColor}}">{{.LabelText}}</span> {{with .Slot}}{{at . "short"}}{{else}}{{at .At "short"}}{{end}}
@@ -326,8 +334,9 @@
         <div><label for="rt-tz">Time zone</label><input id="rt-tz" name="tz" placeholder="America/New_York"></div></div>
       <div class="fields" data-cadence="every" hidden><div><label for="rt-every">Every <span class="meta">(at least 1m)</span></label><input id="rt-every" name="every" class="mono" placeholder="1h"></div></div>
       <div class="fields" data-cadence="at" hidden><div><label for="rt-at">At</label><input id="rt-at" name="at" type="datetime-local"></div></div>
-      <label for="rt-gate">Gate command <span class="meta">(optional: runs first at no model cost; {"wakeAgent": false} skips the turn)</span></label>
-      <input id="rt-gate" name="gateCommand" class="mono">
+      <label for="rt-gate">Gate command <span class="meta">(optional: runs first at no model cost; its last line must be {"wakeAgent": true|false}, at exit 0, or the slot fails)</span></label>
+      <div class="gate-row"><input id="rt-gate" name="gateCommand" class="mono"><button class="btn sm" type="button" data-test-gate title="Run this command once on the bot's host now: no model, no turn, nothing saved">Test gate</button></div>
+      <div class="gate-out" data-gate-result hidden></div>
       <div class="fields">
         <div><label for="rt-overlap">If its last turn is unfinished</label><select id="rt-overlap" name="overlapPolicy"><option value="skip">skip the slot</option><option value="queue">queue another</option></select></div>
         <div><label for="rt-model">Model</label><select id="rt-model" name="modelClass"><option value="background">background</option><option value="foreground">foreground</option></select></div>

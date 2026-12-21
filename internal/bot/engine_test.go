@@ -308,7 +308,7 @@ func TestEngineGatesRoutinesAndKeepsHeartbeatsQuiet(t *testing.T) {
 	f.clock.Add(time.Hour)
 	f.pass()
 	gates = f.commands(hostclient.BotGateRunKind)
-	f.finish(gates[1].ID, hostclient.CommandSucceeded, hostclient.CommandResult{Gate: &hostclient.BotGateResult{WakeAgent: true,
+	f.finish(gates[1].ID, hostclient.CommandSucceeded, hostclient.CommandResult{Gate: &hostclient.BotGateResult{WakeAgent: true, ValidJSON: true,
 		Summary: "2 new PRs", Data: json.RawMessage(`{"prs":[41,42]}`)}}, "")
 	var turnID string
 	if err := f.d.Owner.QueryRow(f.ctx, `SELECT turn_id::text FROM bot_routine_firings WHERE routine_id = $1 AND status = 'fired'`, r.ID).Scan(&turnID); err != nil {

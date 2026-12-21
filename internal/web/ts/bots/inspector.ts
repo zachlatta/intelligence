@@ -5,6 +5,7 @@
 
 import { fetchJSON, querySQLRows } from "../api/client";
 import type { Bot, BotFileRequest, BotPatch, BotRoutine, BotRoutineSpec, BotRunResponse } from "../api/types.gen";
+import { mountGateTests } from "./gatetest";
 import {
   botPatch,
   fileQuery,
@@ -273,6 +274,7 @@ export function mountInspector(root: HTMLElement, botId: string, say: Say, reloa
   // Routines.
   const rform = root.querySelector<HTMLFormElement>("[data-routine-form]");
   if (rform) mountRoutineForm(rform, base, say, reload);
+  mountGateTests(root, base, say);
   root.querySelectorAll<HTMLButtonElement>("[data-routine-action]").forEach((b) =>
     b.addEventListener("click", async () => {
       if (b.dataset.confirm && !confirm(b.dataset.confirm)) return;

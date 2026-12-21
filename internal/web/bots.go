@@ -40,6 +40,10 @@ func (a *app) botRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /api/bots/{id}/routines/{rid}", a.write(a.botOwner(a.deleteBotRoutine)))
 	mux.HandleFunc("POST /api/bots/{id}/routines/{rid}/run", a.botCaller(bot.ActionBotRoutineRun, a.runBotRoutine))
 	mux.HandleFunc("POST /api/bots/{id}/turns/{tid}/cancel", a.botCaller(bot.ActionBotTurnCancel, a.cancelBotTurn))
+	// a gate test runs a gate once and answers what it said: no firing, turn or failure count
+	mux.HandleFunc("POST /api/bots/{id}/routines/{rid}/test-gate", a.botCaller(bot.ActionBotGateTest, a.testBotGate))
+	mux.HandleFunc("POST /api/bots/{id}/test-gate", a.botCaller(bot.ActionBotGateTestCommand, a.testBotGate))
+	mux.HandleFunc("POST /api/bots/{id}/read", a.write(a.botOwner(a.markBotRead)))
 	// a turn's host, with its key: only for the turn it runs, only its own bot; a container
 	// turn's also with its container's run token (botTurnBound)
 	mux.HandleFunc("POST /api/bot-turns/{id}/reply", a.hostWrite(a.botTurnBound(a.botTurnReply)))
@@ -76,6 +80,17 @@ type botFileRequest struct {
 // botRunResponse is POST /api/bots/{id}/routines/{rid}/run's answer.
 type botRunResponse struct {
 	TurnID string `json:"turnId"`
+}
+
+// botGateTestRequest is POST /api/bots/{id}/test-gate: the gate command to test (a gate being
+// written, before it is saved). POST .../routines/{rid}/test-gate takes {} and tests the saved one.
+type botGateTestRequest struct {
+	GateCommand string `json:"gateCommand"`
+}
+
+// botReadResponse is POST /api/bots/{id}/read's answer: the read cursor, the newest message read.
+type botReadResponse struct {
+	LastReadMessageID int64 `json:"lastReadMessageId"`
 }
 
 // botHandler serves one bot route for account as actor.
@@ -360,6 +375,47 @@ func (a *app) runBotRoutine(account int64, actor bot.Actor) http.HandlerFunc {
 		}
 		a.botEngine.Kick()
 		botJSON(w, http.StatusCreated, botRunResponse{TurnID: turn})
+	}
+}
+
+// testBotGate: POST /api/bots/{id}/routines/{rid}/test-gate {} or POST /api/bots/{id}/test-gate
+// {"gateCommand"}: runs the gate on the bot's host, waits up to 35s, and answers 200 bot.GateTest
+// (ok, validJson, wakeAgent, exitCode, summary, data, stdout, stderr, error, durationMs). It never
+// fires the routine, queues a turn or changes its failure count.
+func (a *app) testBotGate(account int64, actor bot.Actor) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req botGateTestRequest
+		if !decodeBot(w, r, &req) {
+			return
+		}
+		rid := r.PathValue("rid")
+		if rid != "" && req.GateCommand != "" {
+			workflowMessage(w, http.StatusBadRequest, "a saved routine's gate test takes {}: test a gate command of your own with POST /api/bots/{id}/test-gate")
+			return
+		}
+		res, err := a.botEngine.TestGate(r.Context(), account, actor, r.PathValue("id"), rid, req.GateCommand)
+		if err != nil {
+			botAnswer(w, err)
+			return
+		}
+		botJSON(w, http.StatusOK, res)
+	}
+}
+
+// markBotRead: POST /api/bots/{id}/read {}: the owner has read the bot up to its newest message;
+// 200 {"lastReadMessageId"}.
+func (a *app) markBotRead(account int64, _ bot.Actor) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req struct{}
+		if !decodeBot(w, r, &req) {
+			return
+		}
+		last, err := a.bots.MarkRead(r.Context(), account, r.PathValue("id"))
+		if err != nil {
+			botAnswer(w, err)
+			return
+		}
+		botJSON(w, http.StatusOK, botReadResponse{LastReadMessageID: last})
 	}
 }
 

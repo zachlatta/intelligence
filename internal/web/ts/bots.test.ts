@@ -3,6 +3,7 @@ import { installDom, type DomEnv } from "./testutil/dom.ts";
 import { FakeEventSource } from "./testutil/eventsource.ts";
 import { mountBotChat, type BotChat } from "./bots/chat.ts";
 import { fillRoutineForm, newRoutineForm, selectTab } from "./bots/inspector.ts";
+import { gateTestView, mountGateTests } from "./bots/gatetest.ts";
 import {
   attachmentDataQuery,
   botPatch,
@@ -23,7 +24,7 @@ import {
   streamURL,
   type BotFormValues,
 } from "./bots/logic.ts";
-import type { BotStreamMessage, BotStreamState } from "./api/types.gen.ts";
+import type { BotGateTest, BotStreamMessage, BotStreamState } from "./api/types.gen.ts";
 
 // bots/logic.ts: the bot pages' request bodies, SQL and chat bookkeeping; bots/chat.ts: the live
 // chat fed by GET /api/bots/{id}/stream; bots/inspector.ts: tabs and the routine form.
@@ -156,9 +157,10 @@ const PAGE = `<main data-page="bot" data-bot-id="b-1" data-bot-slug="chief" data
   <form data-routine-form><input name="id"><input name="name"><textarea name="instructions"></textarea>
     <input type="radio" name="cadence" value="cron" checked><input type="radio" name="cadence" value="every"><input type="radio" name="cadence" value="at">
     <div data-cadence="cron"><input name="cron"><input name="tz"></div><div data-cadence="every" hidden><input name="every"></div>
-    <div data-cadence="at" hidden><input name="at"></div><input name="gateCommand"><select name="overlapPolicy"><option value="skip"></option><option value="queue"></option></select>
+    <div data-cadence="at" hidden><input name="at"></div><input name="gateCommand"><button type="button" data-test-gate>Test gate</button><div data-gate-result hidden></div><select name="overlapPolicy"><option value="skip"></option><option value="queue"></option></select>
     <select name="modelClass"><option value="background"></option><option value="foreground"></option></select><input name="maxConsecutiveFailures">
     <input type="checkbox" name="isolatedSession"><h3 data-routine-form-title>New routine</h3></form>
+  <div class="routine" data-routine="r-1"><button type="button" data-test-gate="r-1">Test gate</button><div data-gate-result hidden></div></div>
 </main>`;
 
 const msg = (id: number, role: string, html: string, thread = "th-1"): BotStreamMessage => ({
@@ -272,12 +274,13 @@ describe("chat", () => {
     box.value = "  What needs me?  ";
     (document.getElementById("bot-composer") as HTMLFormElement).requestSubmit();
     await new Promise((r) => setTimeout(r, 0));
-    expect(fetched[0]?.url).toBe("/api/bots/b-1/messages");
-    expect(JSON.parse(String(fetched[0]?.init.body))).toEqual({ text: "What needs me?", threadId: "th-1" });
+    const writes = (): { url: string; init: RequestInit }[] => fetched.filter((f) => !f.url.endsWith("/read"));
+    expect(writes()[0]?.url).toBe("/api/bots/b-1/messages");
+    expect(JSON.parse(String(writes()[0]?.init.body))).toEqual({ text: "What needs me?", threadId: "th-1" });
     expect(box.value).toBe("");
     (document.querySelector("[data-new-thread]") as HTMLButtonElement).click();
     await new Promise((r) => setTimeout(r, 0));
-    expect(fetched[1]?.url).toBe("/api/bots/b-1/threads");
+    expect(writes()[1]?.url).toBe("/api/bots/b-1/threads");
     expect(went).toEqual(["/bots/chief?thread=th-9"]);
     const sel = document.querySelector("[data-thread-switch]") as HTMLSelectElement;
     sel.value = "th-2";
@@ -303,8 +306,8 @@ describe("chat", () => {
       };
     };
     const posted: unknown[] = [];
-    (globalThis as Record<string, unknown>).fetch = async (_url: string, init: RequestInit) => {
-      posted.push(JSON.parse(String(init.body)));
+    (globalThis as Record<string, unknown>).fetch = async (url: string, init: RequestInit) => {
+      if (!url.endsWith("/read")) posted.push(JSON.parse(String(init.body)));
       return new Response(JSON.stringify({ id: 1 }), { status: 201 });
     };
     const main = document.querySelector("main") as HTMLElement;
@@ -386,5 +389,141 @@ describe("chat", () => {
     expect((f.elements.namedItem("id") as HTMLInputElement).value).toBe("");
     fillRoutineForm(f, { routineEdit: "r-3", name: "Own", every: "1h0m0s", isolated: "true" });
     expect(iso()).toBe(true);
+  });
+});
+
+const gateTest = (extra: Partial<BotGateTest> = {}): BotGateTest => ({
+  ok: true, validJson: true, wakeAgent: false, exitCode: 0, summary: "nothing new", data: null, stdout: '{"wakeAgent": false}',
+  stderr: "", error: "", durationMs: 42, host: "host-1", commandId: "c-1", ...extra,
+});
+
+describe("gate tests", () => {
+  let dom: DomEnv | undefined;
+  let fetched: { url: string; init: RequestInit }[];
+  let answer: BotGateTest;
+  const said: string[] = [];
+
+  beforeEach(() => {
+    dom = installDom({ html: PAGE, url: "https://intelligence.test/bots/chief" });
+    fetched = [];
+    answer = gateTest();
+    (globalThis as Record<string, unknown>).fetch = async (url: string, init: RequestInit) => {
+      fetched.push({ url, init });
+      return new Response(JSON.stringify(answer), { status: 200 });
+    };
+    mountGateTests(document.querySelector("main") as HTMLElement, "/api/bots/b-1", (t) => said.push(t));
+  });
+
+  afterEach(async () => {
+    await dom?.cleanup();
+    dom = undefined;
+  });
+
+  test("gateTestView shows the verdict, exit code, JSON validity and both streams", () => {
+    const ok = gateTestView(gateTest({ wakeAgent: true, summary: "2 new PRs", data: { prs: [1, 2] } }));
+    expect(ok.querySelector("[data-gate-verdict]")?.textContent).toBe("Wakes the agent");
+    expect(ok.textContent).toContain("2 new PRs");
+    expect(ok.textContent).toContain('{"prs":[1,2]}');
+    expect(ok.textContent).toContain("exit 0");
+    expect(ok.textContent).toContain("valid JSON");
+    const quiet = gateTestView(gateTest());
+    expect(quiet.querySelector("[data-gate-verdict]")?.textContent).toBe("Skips: no model run");
+    const bad = gateTestView(gateTest({ ok: false, validJson: false, exitCode: 2, stdout: "", stderr: "sh: Syntax error",
+      error: "gate exited 2" }));
+    expect(bad.querySelector("[data-gate-verdict]")?.textContent).toBe("Fails: the routine would not run");
+    expect(bad.querySelector("[data-gate-verdict]")?.className).toContain("red");
+    expect(bad.textContent).toContain("gate exited 2");
+    expect(bad.textContent).toContain("not valid JSON");
+    expect(bad.querySelector("[data-gate-stderr]")?.textContent).toBe("sh: Syntax error");
+    expect(bad.querySelector("[data-gate-stdout]")?.textContent).toBe("(empty)");
+  });
+
+  test("Test gate on a routine tests its saved gate; on the form, the command being written", async () => {
+    (document.querySelector('[data-routine="r-1"] [data-test-gate]') as HTMLButtonElement).click();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(fetched[0]?.url).toBe("/api/bots/b-1/routines/r-1/test-gate");
+    expect(JSON.parse(String(fetched[0]?.init.body))).toEqual({});
+    const out = document.querySelector('[data-routine="r-1"] [data-gate-result]') as HTMLElement;
+    expect(out.hidden).toBe(false);
+    expect(out.textContent).toContain("nothing new");
+
+    const form = document.querySelector("form[data-routine-form]") as HTMLFormElement;
+    (form.elements.namedItem("gateCommand") as HTMLInputElement).value = "  ./check-prs  ";
+    answer = gateTest({ ok: false, validJson: false, error: "gate printed no output" });
+    (form.querySelector("[data-test-gate]") as HTMLButtonElement).click();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(fetched[1]?.url).toBe("/api/bots/b-1/test-gate");
+    expect(JSON.parse(String(fetched[1]?.init.body))).toEqual({ gateCommand: "./check-prs" });
+    expect((form.querySelector("[data-gate-result]") as HTMLElement).textContent).toContain("gate printed no output");
+
+    (form.elements.namedItem("gateCommand") as HTMLInputElement).value = " ";
+    (form.querySelector("[data-test-gate]") as HTMLButtonElement).click();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(fetched).toHaveLength(2);
+    expect(said.at(-1)).toBe("Write a gate command to test first.");
+  });
+});
+
+describe("reading", () => {
+  let dom: DomEnv | undefined;
+  let chat: BotChat | undefined;
+  let reads: string[];
+  let active: boolean;
+
+  beforeEach(() => {
+    dom = installDom({ html: PAGE, url: "https://intelligence.test/bots/chief" });
+    FakeEventSource.sources = [];
+    (globalThis as Record<string, unknown>).EventSource = FakeEventSource;
+    reads = [];
+    active = true;
+    (globalThis as Record<string, unknown>).fetch = async (url: string) => {
+      if (url.endsWith("/read")) reads.push(url);
+      return new Response(JSON.stringify({ lastReadMessageId: 9 }), { status: 200 });
+    };
+  });
+
+  afterEach(async () => {
+    chat?.close();
+    await dom?.cleanup();
+    dom = undefined;
+  });
+
+  test("opening a bot marks it read, and so does each new reply while it is in view", async () => {
+    chat = mountBotChat(document.querySelector("main") as HTMLElement, { botId: "b-1", slug: "chief", threadId: "th-1", after: 5,
+      isActive: () => active });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(reads).toEqual(["/api/bots/b-1/read"]);
+    const es = FakeEventSource.sources[0] as FakeEventSource;
+    es.emit("message", msg(6, "bot", "<p>news</p>"), "v1:6");
+    await new Promise((r) => setTimeout(r, 0));
+    expect(reads).toHaveLength(2);
+    es.emit("message", msg(7, "user", "<p>mine</p>"), "v1:7");
+    await new Promise((r) => setTimeout(r, 0));
+    expect(reads).toHaveLength(2); // the owner's own message is not unread
+
+    // Out of view, a reply waits until the page is back in view.
+    active = false;
+    es.emit("message", msg(8, "bot", "<p>later</p>"), "v1:8");
+    await new Promise((r) => setTimeout(r, 0));
+    expect(reads).toHaveLength(2);
+    active = true;
+    document.dispatchEvent(new Event("visibilitychange"));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(reads).toHaveLength(3);
+    window.dispatchEvent(new Event("focus"));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(reads).toHaveLength(3); // nothing new since
+  });
+
+  test("a page opened in the background waits until it is seen", async () => {
+    active = false;
+    chat = mountBotChat(document.querySelector("main") as HTMLElement, { botId: "b-1", slug: "chief", threadId: "th-1", after: 5,
+      isActive: () => active });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(reads).toHaveLength(0);
+    active = true;
+    window.dispatchEvent(new Event("focus"));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(reads).toEqual(["/api/bots/b-1/read"]);
   });
 });

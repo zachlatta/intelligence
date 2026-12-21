@@ -949,3 +949,31 @@ func (s *Store) PostMessage(ctx context.Context, account int64, actor Actor, ref
 	})
 	return out, err
 }
+
+// MarkRead moves the account's read cursor on its bot ref (bot_reads) to the bot's newest message,
+// never back, and announces it on the bot's topics when it moved. It answers the cursor.
+func (s *Store) MarkRead(ctx context.Context, account int64, ref string) (int64, error) {
+	var cursor int64
+	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		b, err := loadBot(ctx, tx, account, ref, false)
+		if err != nil {
+			return err
+		}
+		var moved bool
+		if err := tx.QueryRow(ctx, `WITH newest AS (SELECT coalesce(max(id), 0) AS id FROM bot_messages WHERE bot_id = $2),
+				old AS (SELECT last_read_message_id FROM bot_reads WHERE account_id = $1 AND bot_id = $2 FOR UPDATE)
+			INSERT INTO bot_reads AS r (account_id, bot_id, last_read_message_id, updated_at)
+			SELECT $1, $2, newest.id, $3 FROM newest
+			ON CONFLICT (account_id, bot_id) DO UPDATE SET last_read_message_id = greatest(r.last_read_message_id, EXCLUDED.last_read_message_id),
+				updated_at = CASE WHEN EXCLUDED.last_read_message_id > r.last_read_message_id THEN EXCLUDED.updated_at ELSE r.updated_at END
+			RETURNING r.last_read_message_id, r.last_read_message_id > coalesce((SELECT last_read_message_id FROM old), -1)`,
+			account, b.ID, s.now()).Scan(&cursor, &moved); err != nil {
+			return err
+		}
+		if !moved {
+			return nil
+		}
+		return publish(ctx, tx, account, b.ID)
+	})
+	return cursor, err
+}

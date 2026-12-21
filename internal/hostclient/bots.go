@@ -135,13 +135,97 @@ type BotFilesResult struct {
 	Skipped []string        `json:"skipped,omitempty"`
 }
 
-// BotGateResult is bot_gate_run's: whether to wake the routine's agent, and what the gate said.
+// BotGateResult is bot_gate_run's: whether to wake the routine's agent, what the gate said, and
+// what it printed. It fails closed: WakeAgent is true only for an OK verdict (exit 0 and a last
+// non-empty stdout line that is a JSON object with a boolean wakeAgent); anything else (a nonzero
+// exit, a timeout, no output, output that is no such object) says why in Error and never wakes.
 type BotGateResult struct {
 	WakeAgent bool            `json:"wakeAgent"`
 	Summary   string          `json:"summary,omitempty"`
 	Data      json.RawMessage `json:"data,omitempty"`
 	ExitCode  int             `json:"exitCode"`
-	Stderr    string          `json:"stderr,omitempty"` // its tail, when it exited nonzero
+	// ValidJSON: the last non-empty stdout line is a verdict ({"wakeAgent": true|false, ...}),
+	// whatever the exit code. A host older than it never sends it, so its verdict fails closed.
+	ValidJSON  bool   `json:"validJson,omitempty"`
+	Error      string `json:"error,omitempty"`  // why the gate failed; empty for an OK verdict
+	Stdout     string `json:"stdout,omitempty"` // its tail
+	Stderr     string `json:"stderr,omitempty"` // its tail
+	DurationMs int64  `json:"durationMs,omitempty"`
+}
+
+// OK reports whether g is a verdict to act on: valid JSON, exit 0 and no error.
+func (g BotGateResult) OK() bool { return g.ValidJSON && g.ExitCode == 0 && g.Error == "" }
+
+// Gate output limits: what a result carries of each stream, a verdict's summary and data.
+const (
+	botGateOutputTail = 4000
+	botGateMaxSummary = 2000
+	botGateMaxData    = 64 << 10
+)
+
+// ParseBotGate reads a finished gate's verdict from its exit code and output. The verdict is
+// stdout's last non-empty line: a JSON object with a boolean "wakeAgent", an optional string
+// "summary" and optional "data" (any JSON). Anything else, or a nonzero exit, fails closed.
+func ParseBotGate(exitCode int, stdout, stderr string) BotGateResult {
+	g := BotGateResult{ExitCode: exitCode, Stdout: clipRunes(tail(stdout, botGateOutputTail), botGateOutputTail),
+		Stderr: clipRunes(tail(stderr, botGateOutputTail), botGateOutputTail)}
+	verdict, why := parseGateVerdict(lastLine(stdout))
+	if why == "" {
+		g.ValidJSON = true
+		g.Summary, g.Data = verdict.summary, verdict.data
+	}
+	switch {
+	case exitCode != 0:
+		g.Error = fmt.Sprintf("gate exited %d", exitCode)
+		if why != "" {
+			g.Error += "; " + why
+		}
+	case why != "":
+		g.Error = why
+	default:
+		g.WakeAgent = verdict.wake
+	}
+	return g
+}
+
+type gateVerdict struct {
+	wake    bool
+	summary string
+	data    json.RawMessage
+}
+
+// parseGateVerdict reads line as a verdict, or says why it is none.
+func parseGateVerdict(line string) (gateVerdict, string) {
+	const shape = `{"wakeAgent": true|false, "summary"?: "...", "data"?: ...}`
+	if line == "" {
+		return gateVerdict{}, "gate printed no output: its last line must be " + shape
+	}
+	var fields map[string]json.RawMessage
+	if !strings.HasPrefix(line, "{") || json.Unmarshal([]byte(line), &fields) != nil || fields == nil {
+		return gateVerdict{}, fmt.Sprintf("gate's last line is not a JSON object (want %s): %.200s", shape, line)
+	}
+	var v gateVerdict
+	raw, ok := fields["wakeAgent"]
+	if !ok || json.Unmarshal(raw, &v.wake) != nil || string(raw) == "null" {
+		return gateVerdict{}, fmt.Sprintf("gate's verdict needs a boolean wakeAgent (true or false), got %.100s", cmp.Or(string(raw), "none"))
+	}
+	if raw, ok := fields["summary"]; ok && string(raw) != "null" {
+		if json.Unmarshal(raw, &v.summary) != nil {
+			return gateVerdict{}, "gate's summary must be a string"
+		}
+		v.summary = clipRunes(v.summary, botGateMaxSummary)
+	}
+	if raw, ok := fields["data"]; ok && string(raw) != "null" {
+		if len(raw) > botGateMaxData {
+			return gateVerdict{}, "gate's data is larger than 64 KiB"
+		}
+		var compact bytes.Buffer
+		if err := json.Compact(&compact, raw); err != nil {
+			return gateVerdict{}, "gate's data is not JSON"
+		}
+		v.data = compact.Bytes()
+	}
+	return v, ""
 }
 
 // BotFilePath checks p as a path in a bot's directory: relative, at most 512 bytes and 8
@@ -333,10 +417,7 @@ func (w *Watcher) executeBot(ctx context.Context, cmd Command, parsed any) (Comm
 		if err != nil {
 			return CommandResult{}, err
 		}
-		g, err := w.runBotGate(ctx, dir, a)
-		if err != nil {
-			return CommandResult{}, err
-		}
+		g := w.runBotGate(ctx, dir, a)
 		return CommandResult{Gate: &g}, nil
 	case BotWorkspaceCollectArgs:
 		if a.Container {
@@ -670,10 +751,10 @@ func (b *capBuffer) Write(p []byte) (int, error) {
 	return b.buf.Write(p)
 }
 
-// runBotGate runs a's command with sh -c in dir, in its own process group, for at most 30s.
-// The last non-empty stdout line, when it is a JSON object, is the verdict ({"wakeAgent": bool,
-// "summary", "data"}); without one a zero exit wakes the agent and a nonzero exit does not.
-func (w *Watcher) runBotGate(ctx context.Context, dir string, a BotGateRunArgs) (BotGateResult, error) {
+// runBotGate runs a's command with sh -c in dir, in its own process group, for at most 30s, and
+// reads its verdict (ParseBotGate). A gate that times out, prints too much or cannot start fails
+// closed with why; its result still carries what it printed.
+func (w *Watcher) runBotGate(ctx context.Context, dir string, a BotGateRunArgs) BotGateResult {
 	limit := w.botGateTimeout
 	if limit <= 0 {
 		limit = botGateDefaultLimit
@@ -690,54 +771,31 @@ func (w *Watcher) runBotGate(ctx context.Context, dir string, a BotGateRunArgs) 
 	stdout := &capBuffer{max: botGateMaxOutput}
 	stderr := &capBuffer{max: 64 << 10}
 	cmd.Stdout, cmd.Stderr = stdout, stderr
+	start := time.Now()
 	err := cmd.Run()
-	if cctx.Err() == context.DeadlineExceeded {
-		return BotGateResult{}, fmt.Errorf("gate command timed out after %s", limit)
-	}
-	if stdout.over {
-		return BotGateResult{}, errors.New("gate command wrote more than 1 MiB to stdout")
-	}
-	g := BotGateResult{}
+	exit := 0
 	var ee *exec.ExitError
 	switch {
 	case errors.As(err, &ee):
-		g.ExitCode = ee.ExitCode()
+		exit = ee.ExitCode()
 	case err != nil:
-		return BotGateResult{}, fmt.Errorf("gate command: %w", err)
+		exit = -1
 	}
-	line := lastLine(stdout.buf.String())
-	if strings.HasPrefix(line, "{") {
-		var v struct {
-			WakeAgent *bool           `json:"wakeAgent"`
-			Summary   string          `json:"summary"`
-			Data      json.RawMessage `json:"data"`
-		}
-		if err := json.Unmarshal([]byte(line), &v); err != nil || v.WakeAgent == nil {
-			return BotGateResult{}, fmt.Errorf("gate command's last line is not {\"wakeAgent\": true|false, ...}: %.200s", line)
-		}
-		g.WakeAgent, g.Summary = *v.WakeAgent, clipRunes(v.Summary, 2000)
-		if len(v.Data) > 0 && string(v.Data) != "null" {
-			if len(v.Data) > 64<<10 {
-				return BotGateResult{}, errors.New("gate command's data is larger than 64 KiB")
-			}
-			var compact bytes.Buffer
-			if err := json.Compact(&compact, v.Data); err == nil {
-				g.Data = compact.Bytes()
-			}
-		}
-		if g.ExitCode != 0 {
-			g.WakeAgent = false
-		}
-	} else {
-		g.WakeAgent = g.ExitCode == 0
+	g := ParseBotGate(exit, stdout.buf.String(), stderr.buf.String())
+	g.DurationMs = time.Since(start).Milliseconds()
+	failed := ""
+	switch {
+	case cctx.Err() == context.DeadlineExceeded:
+		failed = fmt.Sprintf("gate command timed out after %s", limit)
+	case stdout.over:
+		failed = "gate command wrote more than 1 MiB to stdout"
+	case err != nil && ee == nil:
+		failed = fmt.Sprintf("gate command could not run: %v", err)
 	}
-	if g.ExitCode != 0 {
-		g.Stderr = clipRunes(tail(stderr.buf.String(), 2000), 2000)
-		if g.Summary == "" {
-			g.Summary = fmt.Sprintf("gate exited %d", g.ExitCode)
-		}
+	if failed != "" {
+		g.Error, g.WakeAgent, g.Summary, g.Data = failed, false, "", nil
 	}
-	return g, nil
+	return g
 }
 
 func lastLine(s string) string {

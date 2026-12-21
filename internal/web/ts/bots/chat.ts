@@ -1,13 +1,15 @@
 // The bot page's live chat: it follows GET /api/bots/{id}/stream (bots_stream.go) and shows each
 // new message (with the images and files it attaches), the bot's turn state, the running turn's
 // reply as its agent writes it (a live bubble with its tool steps) and its agent's transcript; its composer (with the shared file and image picker), New thread,
-// thread switcher and Cancel turn write through /api/bots.
+// thread switcher and Cancel turn write through /api/bots. Opening it, and each reply that arrives
+// while it is in view, marks the bot read (POST /api/bots/{id}/read), clearing its unread badges.
 
 import { fetchJSON, querySQLRows } from "../api/client";
 import { openSSEStream, type SSEStream } from "../api/sse";
 import type {
   BotMessage,
   BotMessageRequest,
+  BotReadResponse,
   BotSSEEventMap,
   BotStreamActivity,
   BotStreamMessage,
@@ -33,6 +35,8 @@ export interface BotChatOptions {
   say?: (text: string, warn?: boolean) => void;
   /** go navigates (tests replace it). */
   go?: (url: string) => void;
+  /** isActive: the page is in view and focused, so what arrives is read (tests replace it). */
+  isActive?: () => boolean;
 }
 
 function author(m: BotStreamMessage): string {
@@ -218,6 +222,22 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
     bubble = null;
   };
 
+  // Reading: the bot is read once the page is in view; a reply that arrives while it is not waits
+  // until it is (focus, or the tab shown again).
+  const isActive = opts.isActive ?? (() => document.visibilityState === "visible" && document.hasFocus());
+  let unread = true;
+  const markRead = (): void => {
+    if (!unread || !isActive()) return;
+    unread = false;
+    fetchJSON<BotReadResponse>("POST", `/api/bots/${encodeURIComponent(opts.botId)}/read`, {}).catch(() => {
+      unread = true; // try again when next seen
+    });
+  };
+  const seenAgain = (): void => markRead();
+  document.addEventListener("visibilitychange", seenAgain);
+  window.addEventListener("focus", seenAgain);
+  markRead();
+
   const follow = (): void => {
     if (log) log.scrollTop = log.scrollHeight;
   };
@@ -269,6 +289,10 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
     else log?.append(el);
     follow();
     void showAttachments(el, say);
+    if (m.role === "bot") {
+      unread = true;
+      markRead();
+    }
   };
 
   const showBlocks = (b: RunStreamBlocks): void => {
@@ -372,7 +396,11 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
   });
 
   return {
-    close: () => stream.close(),
+    close: () => {
+      stream.close();
+      document.removeEventListener("visibilitychange", seenAgain);
+      window.removeEventListener("focus", seenAgain);
+    },
     get state() {
       return state;
     },

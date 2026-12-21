@@ -60,7 +60,7 @@ One binary, with these commands:
   run's container: its agent socket serves only the run's own moves.
 - `intelligence bot ls|show|create|message|file|routine|reply|quiet|notify|done|fail|session|runs`: bots
   (Bots, below). `ls` and `show <slug|id>` read through `/api/sql` with the host's key; `create`,
-  `message`, `file put|rm` and `routine create|run` act with an agent approval token; `reply`,
+  `message`, `file put|rm` and `routine create|run|test-gate` act with an agent approval token; `reply`,
   `quiet`, `notify`, `file ls|read|write|rm|search`, `routine ls|create|update|pause|resume|rm`,
   `done`, `fail`, `session request|status|revoke`
   and `runs approve|deny|reply|input|launch` take `--turn <id>` and act, with the host's key, only
@@ -231,8 +231,9 @@ The hierarchy is hosts > workspaces > agents:
   quiet hours, who made it), `bot_files` (each bot's own files, siloed per bot, with SHA-256 and
   provenance `origin_class`) and `bot_file_revisions` (append-only history of every write and
   delete), `bot_threads`, `bot_messages`, `bot_turns` (serialized execution turns),
-  `bot_routines` and `bot_routine_firings`, with the views `bot_status` and `bot_routine_status`;
-  `agent_approval_token_uses.bot_id` names the bot an agent token touched: Bots, below.
+  `bot_routines` and `bot_routine_firings`, `bot_reads` (each bot's read cursor: the newest
+  `bot_messages.id` the account has read), with the views `bot_status` (its `unread_count`: the
+  bot's replies past that cursor) and `bot_routine_status`; `agent_approval_token_uses.bot_id` names the bot an agent token touched: Bots, below.
 - `gmail_connections` (the account's Gmail mailbox: its address, the account holder's own
   addresses, how far it is read, and its Google token, sealed with `CONNECTIONS_KEY`, so reading it
   gives nothing) and `emails` (every email it received, and what it did and why): Email triggers,
@@ -4894,12 +4895,26 @@ turn settling asks for the next as soon as it is due:
 - **Routines.** Due slots fire (`FOR UPDATE SKIP LOCKED`, once per slot, as before). A scheduled
   slot of a routine with a `gate_command` first queues `bot_gate_run` (firing `gating`): the host
   runs it with `sh -c` in the bot's directory, for at most 30 seconds and 1 MiB of output, at no
-  model cost. Its last non-empty stdout line `{"wakeAgent": false, "summary": "..."}` records the
-  firing `gate_skipped`; `{"wakeAgent": true, "summary": "...", "data": ...}`, or a zero exit
-  without such a line, queues the turn with that summary and data in its prompt (`fired`); a
-  nonzero exit skips the slot quietly. A gate that cannot run (timeout, too much output, a
-  malformed verdict) is `gate_failed` and counts toward the routine's pause. A manual run skips
-  the gate.
+  model cost. It fails closed: only exit 0 with a last non-empty stdout line that is a JSON object
+  with a boolean `wakeAgent` (and optionally a string `summary` and any JSON `data`) is a verdict
+  (`hostclient.ParseBotGate`). `{"wakeAgent": false, "summary": "..."}` records the firing
+  `gate_skipped` and resets the routine's failures; `{"wakeAgent": true, "summary": "...", "data":
+  ...}` queues the turn with that summary and data in its prompt (`fired`). Anything else, a
+  nonzero exit (with a verdict or not), a timeout, too much output, no output, a line that is no
+  JSON object, a missing or non-boolean `wakeAgent` (`"true"` is a string), or a waking verdict
+  from a host too old to say it was valid JSON (`validJson`), never wakes the agent: the firing is
+  `gate_failed`, its `reason` says why with the exit code and the tails of stderr and stdout, and it
+  counts toward the routine's pause (`auto_paused` and one `bot_routine_paused` notice at
+  `maxConsecutiveFailures`). A manual run skips the gate.
+- **Testing a gate** (`Engine.TestGate`, `internal/bot/gatetest.go`). `POST
+  /api/bots/{id}/routines/{rid}/test-gate` runs a routine's saved gate, and `POST
+  /api/bots/{id}/test-gate {"gateCommand"}` one being written, as `bot_gate_run` on the host a
+  scheduled slot would use, waits up to 35 seconds for it and answers `{ok, validJson, wakeAgent,
+  exitCode, summary, data, stdout, stderr, error, durationMs, host, commandId}` (`ok` is a verdict
+  a slot would act on). It costs no model and changes nothing of the routine's: no firing, no
+  turn, no failure count. A host that does not answer in time gives `ok: false` with why; a
+  container bot's gate is refused (501). `intelligence bot routine test-gate <bot> <routine id>`
+  (or `--gate <command>`) prints the answer and exits 1 unless `ok`.
 - **Turns.** A bot runs at most one turn at a time (`starting` or `running`), the oldest queued
   first; the next also waits until the last one is settled and its workspace sync has landed, so
   it never rewrites the bot's directory before what the last agent wrote there is read back. Its
@@ -5016,15 +5031,17 @@ whose runtime is `container` runs each turn in a V2 run container of its own (Ru
 - The owner's browser session: every route below.
 - An agent with an agent approval token (`Authorization: Bearer iapt_...`; Agent approval tokens,
   above): with `create`, `POST /api/bots`, `PUT` and `DELETE /api/bots/{id}/files` and `POST
-  /api/bots/{id}/routines`; with `launch` or `input`, `POST /api/bots/{id}/messages`, `.../threads`,
-  `.../routines/{rid}/run` and `.../turns/{tid}/cancel`. Every bot action needs a token with scope
+  /api/bots/{id}/routines` and `.../test-gate` (a gate command of its own: as much as adding a
+  routine with it); with `launch` or `input`, `POST /api/bots/{id}/messages`, `.../threads`,
+  `.../routines/{rid}/run`, `.../routines/{rid}/test-gate` and `.../turns/{tid}/cancel`. Every bot action needs a token with scope
   `all`: a token scoped to a repository, a workflow, selected workflows or a run is refused (403),
   so a grant for some runs never reaches a bot. A token cannot make a primary bot or give PDW
   capabilities beyond the read-only default, and cannot change the files or add routines of the
   primary bot or of a bot with PDW capabilities beyond that default (403); what it writes is
   `external_untrusted`. Every use, allowed or refused, is in
   `agent_approval_token_uses` (`bot_id`, action `bot_create`, `bot_file_put`, `bot_file_delete`,
-  `bot_routine_create`, `bot_message`, `bot_thread`, `bot_routine_run` or `bot_turn_cancel`);
+  `bot_routine_create`, `bot_message`, `bot_thread`, `bot_routine_run`, `bot_turn_cancel`,
+  `bot_gate_test` or `bot_gate_test_command`);
   `bots.created_by_agent_token_id` and `bot_routines.created_by_agent_token_id` name the token.
 - A turn's host, with its key, for the turn it runs (`starting` or `running`) and only that turn's
   bot: the server finds the bot from the turn and never takes one from the caller. Another host's
@@ -5046,6 +5063,9 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `POST /api/bots/{id}/routines` | owner, token `create` | 201 the routine (`name`, `instructions`, `cron`+`tz` or `every` or `at`, `gateCommand`, `isolatedSession`, `overlapPolicy`, `modelClass`, `maxConsecutiveFailures`) |
 | `PUT`, `DELETE /api/bots/{id}/routines/{rid}` | owner | change, remove |
 | `POST /api/bots/{id}/routines/{rid}/run` | owner, token `launch`/`input` | 201 `{"turnId"}` |
+| `POST /api/bots/{id}/routines/{rid}/test-gate` `{}` | owner, token `launch`/`input` | 200 the gate test (Testing a gate, above) |
+| `POST /api/bots/{id}/test-gate` `{"gateCommand"}` | owner, token `create` | 200 the gate test of a command not yet saved |
+| `POST /api/bots/{id}/read` `{}` | owner | 200 `{"lastReadMessageId"}`: the bot is read up to its newest message (`bot_reads`, never moving back) |
 | `POST /api/bots/{id}/turns/{tid}/cancel` | owner, token `launch`/`input` | cancel an unfinished turn |
 | `POST /api/bot-turns/{id}/reply` `{"text"}` | the turn's host | post the bot's reply to the turn's thread (`replied`, outcome `replied`) |
 | `POST /api/bot-turns/{id}/quiet` `{"summary"?}` | the turn's host | outcome `no_change`, nothing posted |
@@ -5065,8 +5085,10 @@ the account's read-only role, writing only through the routes above:
   (`bots.emoji`, at most 16 characters), name, slug, role, what it is doing (`Idle`, `Queued`,
   `Running`), its newest message's first line and when (`last_message_preview`,
   `last_message_at`), its active routines, living pages (`pages`), foreground model (its model group's
-  name, `bot_status.model_group`, or `provider/model`) and runtime
-  (`V1 Paseo` or `V2 Container`). New bot opens a form: a preset (Blank, Chief of staff,
+  name, `bot_status.model_group`, or `provider/model`), runtime
+  (`V1 Paseo` or `V2 Container`) and, when it has replied since it was last opened, how many
+  messages are unread (`bot_status.unread_count`). The **Bots** menu item, and the page switcher
+  beside the proposals count, show how many bots have unread messages, on every page. New bot opens a form: a preset (Blank, Chief of staff,
   Personal Engineering Manager, Home Monitor, Host / Ops Assistant) fills in a stored template,
   an emoji and a role; then the slug (from the name), host, foreground and background models
   (each a model group from `model_groups`, Frontier Models preselected for the foreground, and an
@@ -5088,14 +5110,19 @@ the account's read-only role, writing only through the routes above:
   shared file and image picker: **＋ Attach**, drop or paste, with or without words, and dictation
   where it is set up) posts to `.../messages`; New thread starts
   a fresh conversation (the bot keeps its files, so its memory); a switcher moves between threads;
-  Cancel turn cancels the running turn, else the oldest queued one. The inspector's tabs:
+  Cancel turn cancels the running turn, else the oldest queued one. Opening the page, and each
+  reply that arrives while it is in view and focused (else once it is), marks the bot read
+  (`POST /api/bots/{id}/read`). A bot's notices (`bot_reply`, `bot_alert`, `bot_routine_paused`)
+  link to `/bots/<slug>`, so tapping one opens its chat. The inspector's tabs:
   **Pages** renders each `pages/*.md` with its permalink; **Memory** lists `MEMORY.md`, `USER.md`,
   `memory/*.md` and other files and searches them all (full text, through `/api/sql`);
   **Skills** lists the bot's own skills (a `SKILL.md` each in its skills directory; shared skills
   stay read-only to it);
   **Routines** lists `bot_routine_status` with Run now, Pause, Resume, Edit, Delete and
   each routine's firing log (a gate that found nothing to do, `gate skipped · no model run`, apart
-  from a started turn and its result, a failed gate and a skipped slot), and a form for a new one;
+  from a started turn and its result, a failed gate with why and a skipped slot), **Test gate** on
+  each routine with a gate, and a form for a new one whose **Test gate** runs the command being
+  written; each shows the verdict, `validJson`, `wakeAgent`, the exit code, stdout and stderr;
   **Soul & settings** opens `SOUL.md` and `AGENTS.md` and changes the bot's fields, pauses,
   resumes or archives it. Any file opens in an editor that reads it (and its revisions) through
   `/api/sql` and saves with the SHA-256 it read, so it never overwrites a turn's change (409).

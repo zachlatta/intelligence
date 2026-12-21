@@ -354,6 +354,29 @@ export interface BotRunResponse {
   turnId: string;
 }
 
+export interface BotGateTestRequest {
+  gateCommand: string;
+}
+
+export interface BotGateTest {
+  ok: boolean;
+  validJson: boolean;
+  wakeAgent: boolean;
+  exitCode: number;
+  summary: string;
+  data: unknown;
+  stdout: string;
+  stderr: string;
+  error: string;
+  durationMs: number;
+  host: string;
+  commandId: string;
+}
+
+export interface BotReadResponse {
+  lastReadMessageId: number;
+}
+
 export interface BotStreamState {
   botId: string;
   slug: string;

@@ -96,6 +96,7 @@ type GateSpec struct {
 	Bot        Bot
 	Now        time.Time
 	PreferHost string
+	TTL        time.Duration // how long the command waits for the host: gateTTL when 0
 	Args       hostclient.BotGateRunArgs
 }
 
@@ -170,7 +171,7 @@ func (p PaseoLauncher) RunGate(ctx context.Context, tx pgx.Tx, s GateSpec) (Disp
 	if err != nil {
 		return Dispatch{}, err
 	}
-	return enqueue(ctx, tx, host, hostclient.BotGateRunKind, s.Args, gateTTL, s.Now)
+	return enqueue(ctx, tx, host, hostclient.BotGateRunKind, s.Args, cmp.Or(s.TTL, gateTTL), s.Now)
 }
 
 // unwiredContainer is the container runtime until phase 4 gives one.
@@ -197,8 +198,10 @@ type Engine struct {
 	TurnTimeout time.Duration  // default 2h
 	Logf        func(format string, a ...any)
 	// Changes, when set, wakes Run when a host its turns run on reports (an agent went idle), not
-	// only at its tick.
+	// only at its tick, and wakes TestGate as its command finishes instead of at its next poll.
 	Changes Subscriber
+	// GateTestWait is how long TestGate waits for the host (DefaultGateTestWait when 0).
+	GateTestWait time.Duration
 
 	kick chan struct{}
 

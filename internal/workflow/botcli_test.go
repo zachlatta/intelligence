@@ -42,6 +42,10 @@ func botCLIServer(t *testing.T) (func() []cliCall, func(string) string, *httptes
 			_, _ = w.Write([]byte(`{"columns":[{"name":"slug","type":"text"},{"name":"status","type":"text"}],"rows":[["chief","active"]],"rowCount":1}`))
 		case strings.HasSuffix(r.URL.Path, "/files") && body["op"] == "read":
 			_, _ = w.Write([]byte(`{"path":"MEMORY.md","content":"# Memory\n"}`))
+		case strings.HasSuffix(r.URL.Path, "/test-gate") && body["gateCommand"] == "false":
+			_, _ = w.Write([]byte(`{"ok":false,"validJson":false,"wakeAgent":false,"exitCode":1,"error":"gate exited 1"}`))
+		case strings.HasSuffix(r.URL.Path, "/test-gate"):
+			_, _ = w.Write([]byte(`{"ok":true,"validJson":true,"wakeAgent":false,"exitCode":0,"error":""}`))
 		case strings.HasSuffix(r.URL.Path, "/reply") && body["text"] == "":
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = w.Write([]byte(`{"message":"the message is empty"}`))
@@ -92,6 +96,8 @@ func TestBotCLISendsEachCommandWithTheRightCredential(t *testing.T) {
 		{[]string{"routine", "create", "chief", "--name", "Morning", "--instructions", "Brief me.", "--cron", "0 7 * * *", "--tz", "America/New_York", "--max-failures", "2"},
 			"", "POST", "/api/bots/chief/routines", "Bearer iapt_test", map[string]any{"cron": "0 7 * * *", "tz": "America/New_York", "maxConsecutiveFailures": float64(2)}},
 		{[]string{"routine", "run", "chief", testTurn}, "", "POST", "/api/bots/chief/routines/" + testTurn + "/run", "Bearer iapt_test", nil},
+		{[]string{"routine", "test-gate", "chief", testTurn}, "", "POST", "/api/bots/chief/routines/" + testTurn + "/test-gate", "Bearer iapt_test", nil},
+		{[]string{"routine", "test-gate", "chief", "--gate", "./check-prs"}, "", "POST", "/api/bots/chief/test-gate", "Bearer iapt_test", map[string]any{"gateCommand": "./check-prs"}},
 		{[]string{"routine", "ls", "--turn", testTurn}, "", "POST", "/api/bot-turns/" + testTurn + "/routines", "Bearer test-host-key", map[string]any{"op": "list"}},
 		{[]string{"routine", "create", "--turn", testTurn, "--name", "Check", "--instructions", "Check queue.", "--every", "1h"},
 			"", "POST", "/api/bot-turns/" + testTurn + "/routines", "Bearer test-host-key", map[string]any{"op": "create", "name": "Check", "every": "1h"}},
@@ -146,6 +152,16 @@ func TestBotCLISendsEachCommandWithTheRightCredential(t *testing.T) {
 		}
 	}
 
+	// A gate test that is not OK prints its answer and exits 1; it needs the routine or --gate.
+	if code, out, _ := run("", "routine", "test-gate", "chief", "--gate", "false"); code != 1 || !strings.Contains(out, `"error": "gate exited 1"`) {
+		t.Errorf("failing gate test = %d %q", code, out)
+	}
+	if code, _, _ := run("", "routine", "test-gate", "chief"); code != 2 {
+		t.Errorf("gate test with neither routine nor --gate: exit %d, want 2", code)
+	}
+	if code, _, _ := run("", "routine", "test-gate", "chief", testTurn, "--gate", "true"); code != 2 {
+		t.Errorf("gate test with both routine and --gate: exit %d, want 2", code)
+	}
 	// read prints the content itself.
 	if code, out, _ := run("", "file", "read", "--turn", testTurn, "--path", "MEMORY.md"); code != 0 || out != "# Memory\n" {
 		t.Errorf("file read = %d %q", code, out)

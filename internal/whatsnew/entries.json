@@ -1,5 +1,13 @@
 [
   {
+    "id": "bot-unread-badges-and-gate-tests",
+    "released": "2026-12-21",
+    "title": "Bots: unread badges, and Test gate for routines",
+    "summary": "Bots shows how many new messages each bot sent since you last opened it, and the page switcher counts bots with something unread. Opening a bot marks it read, and its notifications open its chat. On a bot's Routines tab, Test gate runs a gate command once, with no model, and shows its JSON verdict, wakeAgent, exit code, stdout and stderr, before you save it too. A gate that fails or prints no {\"wakeAgent\": true|false} line no longer wakes the bot. CLI: intelligence bot routine test-gate.",
+    "media": "bot-unread-badges.png",
+    "mediaAlt": "Bots on a local instance with throwaway data: the page switcher shows Bots with a green 2; Chief has a green 2 unread badge and Ops watch 1 unread, each with its newest message; Reader, already read, below without one."
+  },
+  {
     "id": "bots-live-replies",
     "released": "2026-12-21",
     "title": "Bots: watch the reply appear as the bot writes it",

@@ -20,20 +20,27 @@ const (
 	ActionBotThread        = "bot_thread"
 	ActionBotRoutineRun    = "bot_routine_run"
 	ActionBotTurnCancel    = "bot_turn_cancel"
+	// ActionBotGateTest runs a routine's saved gate command once to see what it says (TestGate).
+	ActionBotGateTest = "bot_gate_test"
+	// ActionBotGateTestCommand runs a gate command of the caller's own once: as much as adding a
+	// routine with that gate, so it needs what that needs.
+	ActionBotGateTestCommand = "bot_gate_test_command"
 )
 
 // TokenGrants is which token actions (agent_approval_tokens.actions) allow each bot action: making
 // and changing a bot's definition, files and routines takes create; talking to it and running
 // its routines takes launch or input.
 var TokenGrants = map[string][]string{
-	ActionBotCreate:        {"create"},
-	ActionBotFilePut:       {"create"},
-	ActionBotFileDelete:    {"create"},
-	ActionBotRoutineCreate: {"create"},
-	ActionBotMessage:       {"launch", "input"},
-	ActionBotThread:        {"launch", "input"},
-	ActionBotRoutineRun:    {"launch", "input"},
-	ActionBotTurnCancel:    {"launch", "input"},
+	ActionBotCreate:          {"create"},
+	ActionBotFilePut:         {"create"},
+	ActionBotFileDelete:      {"create"},
+	ActionBotRoutineCreate:   {"create"},
+	ActionBotMessage:         {"launch", "input"},
+	ActionBotThread:          {"launch", "input"},
+	ActionBotRoutineRun:      {"launch", "input"},
+	ActionBotTurnCancel:      {"launch", "input"},
+	ActionBotGateTest:        {"launch", "input"},
+	ActionBotGateTestCommand: {"create"},
 }
 
 // TokenAllows reports whether a token granted actions may do the bot action action.

@@ -67,6 +67,7 @@ h1, h2, h3 { color: var(--fg); letter-spacing: -.015em; }
   padding: 0 .28rem; border-radius: 999px; background: var(--link); color: #fff; font-size: 10px; font-weight: 700;
   line-height: 1; font-variant-numeric: tabular-nums; }
 .nav-sw-badge[hidden] { display: none; }
+.nav-sw-badge.bots { background: var(--green); }
 .nav-sw-dot { width: .42rem; height: .42rem; border-radius: 50%; background: var(--accent); flex: none; }
 .nav-sw-dot[hidden] { display: none; }
 .nav-sw > .topnav { position: absolute; top: calc(100% + .35rem); left: 0; z-index: 50; min-width: 13.5rem;

@@ -106,7 +106,7 @@ type botRow struct {
 	Primary                                                         bool
 	PDWCapabilities                                                 []string
 	Quiet                                                           bot.QuietHours
-	Files, Pages, Threads, QueuedTurns, ActiveRoutines              int64
+	Files, Pages, Threads, QueuedTurns, ActiveRoutines, UnreadCount int64
 	CreatedAt, UpdatedAt                                            time.Time
 	DeletedAt, LastMessageAt                                        *time.Time
 }
@@ -116,7 +116,7 @@ const botRowColumns = `id::text, slug, name, emoji, role, template, status, prov
 	coalesce(active_turn_host, ''), coalesce(active_turn_agent_id, ''), coalesce(last_message_role, ''), coalesce(last_message_preview, ''),
 	is_primary, pdw_capabilities, quiet_hours, files, pages, threads, queued_turns, active_routines,
 	created_at, updated_at, deleted_at, last_message_at, coalesce(model_group_id::text, ''), coalesce(model_group, ''),
-	coalesce(bg_model_group_id::text, ''), coalesce(bg_model_group, '')`
+	coalesce(bg_model_group_id::text, ''), coalesce(bg_model_group, ''), unread_count`
 
 func scanBotRow(r pgx.CollectableRow) (botRow, error) {
 	var b botRow
@@ -125,7 +125,7 @@ func scanBotRow(r pgx.CollectableRow) (botRow, error) {
 		&b.BGModel, &b.BGThinking, &b.Runtime, &b.Host, &b.Repo, &b.RepoURL, &b.NotifyPolicy, &b.CreatedBy, &b.ActiveTurnID,
 		&b.ActiveTurnStatus, &b.ActiveTurnHost, &b.ActiveTurnAgent, &b.LastMessageRole, &b.LastMessagePreview, &b.Primary, &caps, &quiet,
 		&b.Files, &b.Pages, &b.Threads, &b.QueuedTurns, &b.ActiveRoutines, &b.CreatedAt, &b.UpdatedAt, &b.DeletedAt,
-		&b.LastMessageAt, &b.ModelGroupID, &b.ModelGroup, &b.BGModelGroupID, &b.BGModelGroup)
+		&b.LastMessageAt, &b.ModelGroupID, &b.ModelGroup, &b.BGModelGroupID, &b.BGModelGroup, &b.UnreadCount)
 	if err != nil {
 		return b, err
 	}

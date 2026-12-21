@@ -46,6 +46,10 @@ Change, as an agent with an agent approval token (INTELLIGENCE_AGENT_TOKEN, --to
       [--max-failures <n>] [--status active|paused]                                    (needs create)
       A routine runs in a session of its own unless --isolated=false shares the bot's chat session.
   intelligence bot routine run <bot> <routine id>                                      (needs launch or input)
+  intelligence bot routine test-gate <bot> <routine id>                                (needs launch or input)
+  intelligence bot routine test-gate <bot> --gate <command>                            (needs create)
+      Runs the gate once on the bot's host and prints what it said (ok, validJson, wakeAgent, exitCode,
+      summary, data, stdout, stderr, error, durationMs); exits 1 unless ok. No model, firing or turn.
 
 Inside a turn, with this host's key, for the turn this host runs and its own bot only (--turn defaults to
 the turn the bot's agent runs now: $INTELLIGENCE_BOT_DIR/.turn, else $INTELLIGENCE_BOT_TURN_ID):
@@ -295,8 +299,35 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 					return usage(errors.New("routine run needs the bot and the routine's id"))
 				}
 				return withToken(http.MethodPost, "/api/bots/"+ref+"/routines/"+pos[1]+"/run", map[string]any{})
+			case "test-gate":
+				var path string
+				var body any
+				switch {
+				case len(pos) == 2 && !visited["gate"] && botRefRe.MatchString(pos[1]):
+					path, body = "/api/bots/"+ref+"/routines/"+pos[1]+"/test-gate", map[string]any{}
+				case len(pos) == 1 && visited["gate"]:
+					path, body = "/api/bots/"+ref+"/test-gate", map[string]string{"gateCommand": *gate}
+				default:
+					return usage(errors.New("routine test-gate needs the bot and either the routine's id or --gate <command>"))
+				}
+				t, err := tok()
+				if err != nil {
+					fmt.Fprintln(stderr, err)
+					return 1
+				}
+				a := c.do(http.MethodPost, path, t, body)
+				if code := c.printJSON(a); code != 0 {
+					return code
+				}
+				var res struct {
+					OK bool `json:"ok"`
+				}
+				if json.Unmarshal(a.body, &res) != nil || !res.OK {
+					return 1
+				}
+				return 0
 			}
-			return usage(fmt.Errorf("routine %q: want create or run", sub))
+			return usage(fmt.Errorf("routine %q: want create, run or test-gate", sub))
 		}
 		switch sub {
 		case "ls", "list":

@@ -486,6 +486,20 @@ When to use this skill, and how.
       bubble?.remove();
       bubble = null;
     };
+    const isActive = opts.isActive ?? (() => document.visibilityState === "visible" && document.hasFocus());
+    let unread = true;
+    const markRead = () => {
+      if (!unread || !isActive())
+        return;
+      unread = false;
+      fetchJSON("POST", `/api/bots/${encodeURIComponent(opts.botId)}/read`, {}).catch(() => {
+        unread = true;
+      });
+    };
+    const seenAgain = () => markRead();
+    document.addEventListener("visibilitychange", seenAgain);
+    window.addEventListener("focus", seenAgain);
+    markRead();
     const follow = () => {
       if (log)
         log.scrollTop = log.scrollHeight;
@@ -549,6 +563,10 @@ When to use this skill, and how.
         log?.append(el);
       follow();
       showAttachments(el, say);
+      if (m.role === "bot") {
+        unread = true;
+        markRead();
+      }
     };
     const showBlocks = (b) => {
       if (!liveBlocks)
@@ -644,11 +662,95 @@ When to use this skill, and how.
       }
     });
     return {
-      close: () => stream.close(),
+      close: () => {
+        stream.close();
+        document.removeEventListener("visibilitychange", seenAgain);
+        window.removeEventListener("focus", seenAgain);
+      },
       get state() {
         return state;
       }
     };
+  }
+
+  // internal/web/ts/bots/gatetest.ts
+  function el(tag, text = "", className = "") {
+    const e = document.createElement(tag);
+    if (text)
+      e.textContent = text;
+    if (className)
+      e.className = className;
+    return e;
+  }
+  function verdict(res) {
+    if (!res.ok)
+      return ["Fails: the routine would not run", "red"];
+    return res.wakeAgent ? ["Wakes the agent", "blue"] : ["Skips: no model run", "green"];
+  }
+  function gateTestView(res) {
+    const box = el("div", "", "gate-result");
+    const head = el("p");
+    const [label, color] = verdict(res);
+    const badge = el("span", label, "badge " + color);
+    badge.dataset.gateVerdict = "";
+    const facts = [res.validJson ? "valid JSON" : "not valid JSON", `wakeAgent ${res.wakeAgent}`, `exit ${res.exitCode}`];
+    if (res.durationMs)
+      facts.push(`${res.durationMs} ms`);
+    if (res.host)
+      facts.push(`on ${res.host}`);
+    head.append(badge, " ", el("span", facts.join(" · "), "meta"));
+    box.append(head);
+    if (res.error)
+      box.append(el("p", res.error, "warn"));
+    if (res.summary)
+      box.append(el("p", res.summary));
+    if (res.data !== null && res.data !== undefined)
+      box.append(el("pre", JSON.stringify(res.data)));
+    for (const [name, text] of [["stdout", res.stdout], ["stderr", res.stderr]]) {
+      const d = el("details");
+      d.open = name === "stderr" ? text !== "" : !res.ok;
+      d.append(el("summary", name, "meta"));
+      const pre = el("pre", text || "(empty)");
+      pre.dataset[name === "stdout" ? "gateStdout" : "gateStderr"] = "";
+      d.append(pre);
+      box.append(d);
+    }
+    return box;
+  }
+  async function testGate(url, body, button, out, say) {
+    button.disabled = true;
+    const was = button.textContent;
+    button.textContent = "Testing…";
+    try {
+      const res = await fetchJSON("POST", url, body, { redirectOnUnauthorized: true });
+      if (out) {
+        out.replaceChildren(gateTestView(res));
+        out.hidden = false;
+      }
+    } catch (err) {
+      say(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      button.disabled = false;
+      button.textContent = was;
+    }
+  }
+  function mountGateTests(root, base, say) {
+    root.querySelectorAll("[data-test-gate]").forEach((b) => b.addEventListener("click", () => {
+      const routine = b.dataset.testGate ?? "";
+      const scope = b.closest("form, [data-routine]");
+      const out = scope?.querySelector("[data-gate-result]") ?? null;
+      if (routine) {
+        testGate(`${base}/routines/${encodeURIComponent(routine)}/test-gate`, {}, b, out, say);
+        return;
+      }
+      const input = b.closest("form")?.querySelector("[name=gateCommand]");
+      const gateCommand = input?.value.trim() ?? "";
+      if (!gateCommand) {
+        say("Write a gate command to test first.", true);
+        return;
+      }
+      testGate(`${base}/test-gate`, { gateCommand }, b, out, say);
+    }));
   }
 
   // internal/web/ts/bots/inspector.ts
@@ -881,6 +983,7 @@ When to use this skill, and how.
     const rform = root.querySelector("[data-routine-form]");
     if (rform)
       mountRoutineForm(rform, base, say, reload);
+    mountGateTests(root, base, say);
     root.querySelectorAll("[data-routine-action]").forEach((b) => b.addEventListener("click", async () => {
       if (b.dataset.confirm && !confirm(b.dataset.confirm))
         return;

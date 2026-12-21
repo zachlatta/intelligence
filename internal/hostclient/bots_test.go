@@ -295,41 +295,89 @@ func TestBotGateRunDecidesWithoutAnAgent(t *testing.T) {
 		return w.Execute(context.Background(), Command{ID: "g", Kind: BotGateRunKind, Args: args})
 	}
 	res, err := gate(`echo checking; printf '%s\n' '{"wakeAgent": false, "summary": "nothing new"}'`)
-	if err != nil || res.Gate == nil || res.Gate.WakeAgent || res.Gate.Summary != "nothing new" {
+	if err != nil || res.Gate == nil || res.Gate.WakeAgent || !res.Gate.ValidJSON || !res.Gate.OK() || res.Gate.Summary != "nothing new" {
 		t.Fatalf("quiet gate = %+v (%v)", res.Gate, err)
 	}
+	if !strings.Contains(res.Gate.Stdout, "checking") {
+		t.Fatalf("quiet gate's stdout = %q", res.Gate.Stdout)
+	}
 	res, err = gate(`pwd > where; echo '{"wakeAgent":true,"summary":"2 new PRs","data":{"prs":[1,2]}}'; echo`)
-	if err != nil || !res.Gate.WakeAgent || res.Gate.Summary != "2 new PRs" || string(res.Gate.Data) != `{"prs":[1,2]}` {
+	if err != nil || !res.Gate.WakeAgent || !res.Gate.OK() || res.Gate.Summary != "2 new PRs" || string(res.Gate.Data) != `{"prs":[1,2]}` {
 		t.Fatalf("waking gate = %+v (%v)", res.Gate, err)
 	}
 	where, err := os.ReadFile(filepath.Join(w.BotsDir, testBotID, "where"))
 	if err != nil || strings.TrimSpace(string(where)) != filepath.Join(w.BotsDir, testBotID) {
 		t.Fatalf("gate ran in %q (%v)", where, err)
 	}
+	// Fail closed: a gate that says nothing, or fails, never wakes the agent.
 	res, err = gate(`true`)
-	if err != nil || !res.Gate.WakeAgent {
-		t.Fatalf("a plain passing gate wakes: %+v (%v)", res.Gate, err)
+	if err != nil || res.Gate.WakeAgent || res.Gate.OK() || !strings.Contains(res.Gate.Error, "no output") {
+		t.Fatalf("a silent passing gate must not wake: %+v (%v)", res.Gate, err)
 	}
-	res, err = gate(`echo no >&2; exit 3`)
-	if err != nil || res.Gate.WakeAgent || res.Gate.ExitCode != 3 {
-		t.Fatalf("a failing gate skips quietly: %+v (%v)", res.Gate, err)
+	res, err = gate(`echo no >&2; echo '{"wakeAgent": true}'; exit 3`)
+	if err != nil || res.Gate.WakeAgent || res.Gate.OK() || res.Gate.ExitCode != 3 || !res.Gate.ValidJSON ||
+		!strings.Contains(res.Gate.Error, "exited 3") || !strings.Contains(res.Gate.Stderr, "no") {
+		t.Fatalf("a failing gate must not wake: %+v (%v)", res.Gate, err)
 	}
-	if _, err := gate(`echo '{"wakeAgent": "yes"'`); err == nil {
-		t.Fatal("a malformed JSON verdict passed")
+	res, err = gate(`echo '{"wakeAgent": "yes"'`)
+	if err != nil || res.Gate.WakeAgent || res.Gate.OK() || res.Gate.ValidJSON {
+		t.Fatalf("a malformed JSON verdict passed: %+v (%v)", res.Gate, err)
 	}
-	if _, err := gate(`head -c 2000000 /dev/zero | tr '\0' x`); err == nil || !strings.Contains(err.Error(), "1 MiB") {
-		t.Fatalf("oversized output: %v", err)
+	res, err = gate(`head -c 2000000 /dev/zero | tr '\0' x`)
+	if err != nil || res.Gate.WakeAgent || res.Gate.OK() || !strings.Contains(res.Gate.Error, "1 MiB") {
+		t.Fatalf("oversized output: %+v (%v)", res.Gate, err)
+	}
+	// The broken quoting seen in production: sh fails, the output is no verdict.
+	res, err = gate(`echo '{"wakeAgent": false}`)
+	if err != nil || res.Gate.WakeAgent || res.Gate.OK() || res.Gate.Stderr == "" {
+		t.Fatalf("a gate with broken quoting: %+v (%v)", res.Gate, err)
+	}
+}
+
+// ParseBotGate is the verdict's whole contract: exit 0 and a last non-empty stdout line that is a
+// JSON object with a boolean wakeAgent; anything else fails closed.
+func TestParseBotGateFailsClosed(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name      string
+		exit      int
+		stdout    string
+		ok, wake  bool
+		validJSON bool
+		errHas    string
+	}{
+		{"exit 0, empty stdout", 0, "", false, false, false, "no output"},
+		{"exit 0, blank lines", 0, "\n  \n", false, false, false, "no output"},
+		{"exit 0, not JSON", 0, "all good\n", false, false, false, "not a JSON object"},
+		{"exit 0, a JSON array", 0, `[{"wakeAgent":true}]`, false, false, false, "not a JSON object"},
+		{"exit 0, wakeAgent missing", 0, `{"summary":"x"}`, false, false, false, "wakeAgent"},
+		{"exit 0, wakeAgent a string", 0, `{"wakeAgent":"true"}`, false, false, false, "wakeAgent"},
+		{"exit 0, wakeAgent null", 0, `{"wakeAgent":null}`, false, false, false, "wakeAgent"},
+		{"exit 0, summary not a string", 0, `{"wakeAgent":true,"summary":5}`, false, false, false, "summary"},
+		{"exit 1 with a waking verdict", 1, `{"wakeAgent":true}`, false, false, true, "exited 1"},
+		{"exit 0, valid false", 0, "log line\n{\"wakeAgent\": false, \"summary\": \"quiet\"}\n", true, false, true, ""},
+		{"exit 0, valid true", 0, `{"wakeAgent": true, "summary": "go", "data": {"n": 1}}`, true, true, true, ""},
+	} {
+		g := ParseBotGate(c.exit, c.stdout, "")
+		if g.OK() != c.ok || g.WakeAgent != c.wake || g.ValidJSON != c.validJSON || !strings.Contains(g.Error, c.errHas) ||
+			(c.ok && g.Error != "") {
+			t.Errorf("%s: %+v", c.name, g)
+		}
+	}
+	g := ParseBotGate(0, `{"wakeAgent": true, "summary": "go", "data": {"n": 1}}`, "")
+	if g.Summary != "go" || string(g.Data) != `{"n":1}` {
+		t.Fatalf("valid verdict = %+v", g)
 	}
 }
 
 func TestBotGateRunTimesOut(t *testing.T) {
 	t.Parallel()
 	w := &Watcher{BotsDir: t.TempDir(), botGateTimeout: 200 * time.Millisecond}
-	args, _ := json.Marshal(BotGateRunArgs{BotID: testBotID, Command: "sleep 5; echo late"})
+	args, _ := json.Marshal(BotGateRunArgs{BotID: testBotID, Command: "echo early; sleep 5; echo late"})
 	start := time.Now()
-	_, err := w.Execute(context.Background(), Command{ID: "g", Kind: BotGateRunKind, Args: args})
-	if err == nil || !strings.Contains(err.Error(), "timed out") {
-		t.Fatalf("err = %v, want a timeout", err)
+	res, err := w.Execute(context.Background(), Command{ID: "g", Kind: BotGateRunKind, Args: args})
+	if err != nil || res.Gate == nil || res.Gate.WakeAgent || res.Gate.OK() || !strings.Contains(res.Gate.Error, "timed out") {
+		t.Fatalf("gate = %+v (%v), want a timeout", res.Gate, err)
 	}
 	if d := time.Since(start); d > 3*time.Second {
 		t.Fatalf("gate took %v to time out", d)

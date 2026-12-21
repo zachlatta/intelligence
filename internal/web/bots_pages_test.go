@@ -89,7 +89,8 @@ func TestBotsRosterListsTheAccountsBots(t *testing.T) {
 		t.Fatalf("/bots did not render whole: %s", body[max(0, len(body)-600):])
 	}
 	for _, want := range []string{
-		`<a data-shortcut="8" data-kbd="⌘8" href="/bots" aria-current="page">Bots</a>`,
+		`<a data-shortcut="8" data-kbd="⌘8" href="/bots" id="bots-nav" aria-current="page">Bots<span id="bots-unread"></span></a>`,
+		`id="nav-sw-bots"`, `data-unread>1 unread</span>`,
 		`🧭`, `Chief`, `Primary`, `claude-opus-5-5`, `V1 Paseo`, `V2 Container`, `Two things: the **example launch** review`,
 		`1 page`, `1 routine`, `Queued`, `data-bots-new`, `<option value="chief-of-staff"`, `src="/bots.js"`, `<time datetime=`,
 		`Paused`, `Helper`, `Archived`, `Gone bot`, `value="pdw_read" checked`, `value="skills_read" checked`,
@@ -103,6 +104,16 @@ func TestBotsRosterListsTheAccountsBots(t *testing.T) {
 	}
 	if strings.Contains(body, `method="post"`) || strings.Contains(body, `action="/bots`) {
 		t.Error("the roster posts a form to a page route")
+	}
+	if strings.Count(body, "data-unread>") != 1 {
+		t.Errorf("unread badges = %d, want only chief's", strings.Count(body, "data-unread>"))
+	}
+	// read, its badge goes
+	if rec := call(t, h, http.MethodPost, "/api/bots/chief/read", `{}`, sameOriginFetch); rec.Code != http.StatusOK {
+		t.Fatalf("read = %d %s", rec.Code, rec.Body)
+	}
+	if body := get(t, h, "/bots", nil).Body.String(); strings.Contains(body, "data-unread>") {
+		t.Error("a read bot still shows unread")
 	}
 	if strings.Index(body, `href="/workflows"`) > strings.Index(body, `href="/bots"`) {
 		t.Error("Bots is not after Workflows in the page switcher")
@@ -140,7 +151,7 @@ func TestBotPageShowsChatAndInspector(t *testing.T) {
 		`data-tab="pages"`, `data-tab="memory"`, `data-tab="skills"`, `data-tab="routines"`, `data-tab="settings"`,
 		`pages/weekly-plan.md`, `<h1>Weekly plan</h1>`, `href="/bots/chief/pages/weekly-plan"`,
 		`MEMORY.md`, `memory/2026-12-20.md`, triageSkill, `read-only`,
-		`Morning sweep`, `test -s queue.txt`, `gate skipped`, `Queue empty: nothing to do`, `gate failed`, `Run now`, `Pause`,
+		`Morning sweep`, `test -s queue.txt`, `data-test-gate="`, `data-test-gate title=`, `>Test gate</button>`, `data-gate-result`, `gate skipped`, `Queue empty: nothing to do`, `gate failed`, `Run now`, `Pause`,
 		`SOUL.md`, `AGENTS.md`, `data-bot-settings`, `src="/bots.js"`, `src="/submitkeys.js"`,
 		`<input type="checkbox" name="isolatedSession" checked>`, // a new routine is isolated by default
 	} {
