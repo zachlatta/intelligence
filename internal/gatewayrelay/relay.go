@@ -289,6 +289,28 @@ func (g *Relay) serveBotWithFallback(w http.ResponseWriter, r *http.Request, bot
 	}
 }
 
+// connectUpstream dials the gateway's CONNECT port and asks it to tunnel to target with tok. On
+// error it has already closed the connection it opened.
+func (g *Relay) connectUpstream(ctx context.Context, dial func(context.Context, string, string) (net.Conn, error),
+	target, tok string) (net.Conn, *bufio.Reader, *http.Response, error) {
+	up, err := dial(ctx, "tcp", g.Proxy)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	_ = up.SetDeadline(time.Now().Add(30 * time.Second))
+	if _, err := fmt.Fprintf(up, "CONNECT %s HTTP/1.1\r\nHost: %s\r\nProxy-Authorization: Bearer %s\r\n\r\n", target, target, tok); err != nil {
+		_ = up.Close()
+		return nil, nil, nil, err
+	}
+	upr := bufio.NewReader(up)
+	resp, err := http.ReadResponse(upr, &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		_ = up.Close()
+		return nil, nil, nil, err
+	}
+	return up, upr, resp, nil
+}
+
 // connect tunnels one CONNECT through the gateway's CONNECT port.
 func (g *Relay) connect(w http.ResponseWriter, r *http.Request) {
 	target := r.RequestURI
@@ -307,22 +329,8 @@ func (g *Relay) connect(w http.ResponseWriter, r *http.Request) {
 	if dial == nil {
 		dial = (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext
 	}
-	up, err := dial(r.Context(), "tcp", g.Proxy)
+	up, upr, resp, err := g.connectUpstream(r.Context(), dial, target, tok)
 	if err != nil {
-		g.logf("gateway relay: CONNECT %s: %v", target, err)
-		http.Error(w, "the gateway relay could not reach the gateway", http.StatusBadGateway)
-		return
-	}
-	_ = up.SetDeadline(time.Now().Add(30 * time.Second))
-	if _, err := fmt.Fprintf(up, "CONNECT %s HTTP/1.1\r\nHost: %s\r\nProxy-Authorization: Bearer %s\r\n\r\n", target, target, tok); err != nil {
-		_ = up.Close()
-		http.Error(w, "the gateway relay could not reach the gateway", http.StatusBadGateway)
-		return
-	}
-	upr := bufio.NewReader(up)
-	resp, err := http.ReadResponse(upr, &http.Request{Method: http.MethodConnect})
-	if err != nil {
-		_ = up.Close()
 		g.logf("gateway relay: CONNECT %s: %v", target, err)
 		http.Error(w, "the gateway relay could not reach the gateway", http.StatusBadGateway)
 		return
@@ -334,15 +342,11 @@ func (g *Relay) connect(w http.ResponseWriter, r *http.Request) {
 			}
 			if hostTok, herr := g.Token(r.Context()); herr == nil && hostTok != "" {
 				_ = up.Close()
-				up, err = dial(r.Context(), "tcp", g.Proxy)
-				if err == nil {
-					_ = up.SetDeadline(time.Now().Add(30 * time.Second))
-					if _, ferr := fmt.Fprintf(up, "CONNECT %s HTTP/1.1\r\nHost: %s\r\nProxy-Authorization: Bearer %s\r\n\r\n", target, target, hostTok); ferr == nil {
-						upr = bufio.NewReader(up)
-						if retryResp, rerr := http.ReadResponse(upr, &http.Request{Method: http.MethodConnect}); rerr == nil {
-							resp = retryResp
-						}
-					}
+				up, upr, resp, err = g.connectUpstream(r.Context(), dial, target, hostTok)
+				if err != nil {
+					g.logf("gateway relay: CONNECT %s: retry with the host token: %v", target, err)
+					http.Error(w, "the gateway relay could not reach the gateway", http.StatusBadGateway)
+					return
 				}
 			}
 		}

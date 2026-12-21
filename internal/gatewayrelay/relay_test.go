@@ -3,7 +3,10 @@ package gatewayrelay
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
+	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -78,5 +81,46 @@ func TestRelayStreamsTheAnswerWhileTheRequestBodyIsStillComing(t *testing.T) {
 	rest, err := io.ReadAll(br)
 	if err != nil || string(rest) != "got {\"stream\":true}\nlast\n" {
 		t.Fatalf("the rest of the stream: %q %v", rest, err)
+	}
+}
+
+// A bot's CONNECT refused with 407 retries once with the host token on a new connection; when
+// that second dial fails, the relay answers 502 rather than closing a connection it never got.
+func TestRelayConnectBotRetryDialFailureAnswersBadGateway(t *testing.T) {
+	t.Parallel()
+	const botID = "11111111-2222-4333-8444-555555555555"
+	dials := 0
+	var rejected string
+	g := &Relay{
+		Proxy:    "gateway.invalid:3128",
+		Token:    func(context.Context) (string, error) { return "igt_host", nil },
+		BotToken: func(context.Context, string) (string, error) { return "igt_bot", nil },
+		OnBotTokenRejected: func(id, tok string) {
+			rejected = id + " " + tok
+		},
+		Dial: func(context.Context, string, string) (net.Conn, error) {
+			dials++
+			if dials > 1 {
+				return nil, errors.New("dial refused")
+			}
+			c, s := net.Pipe()
+			go func() {
+				defer func() { _ = s.Close() }()
+				if _, err := http.ReadRequest(bufio.NewReader(s)); err != nil {
+					return
+				}
+				_, _ = io.WriteString(s, "HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n")
+			}()
+			return c, nil
+		},
+		Logf: func(string, ...any) {},
+	}
+	req := httptest.NewRequest(http.MethodConnect, "api.anthropic.com:443", nil)
+	req.RequestURI = "api.anthropic.com:443"
+	req.Header.Set("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte("bot-"+botID+":x")))
+	rec := httptest.NewRecorder()
+	g.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadGateway || dials != 2 || rejected != botID+" igt_bot" {
+		t.Fatalf("code=%d dials=%d rejected=%q", rec.Code, dials, rejected)
 	}
 }
