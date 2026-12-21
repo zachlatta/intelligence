@@ -247,7 +247,7 @@ func (e *Engine) DecideSignoffInline(ctx context.Context, account int64, runID, 
 		if err != nil {
 			return err
 		}
-		if failures >= MaxAgentTokenInlinePasswordFailures {
+		if failures >= MaxInlinePasswordFailures {
 			return ErrInlineLocked
 		}
 		s, err := e.signoffAskTx(ctx, tx, r, 0)
@@ -290,9 +290,17 @@ func recordSignoffInlineAttemptTx(ctx context.Context, tx pgx.Tx, account int64,
 	return err
 }
 
+// Wrong passwords the account's sign-off panels (InlinePasswordFailures) take in
+// InlinePasswordFailureWindow before they refuse every sign-off decision (the signed-in pages
+// still work). The agent token panel asks for no password and never locks.
+const (
+	MaxInlinePasswordFailures   = 5
+	InlinePasswordFailureWindow = 15 * time.Minute
+)
+
 // InlinePasswordFailures is how many wrong passwords the account's inline panels took since since
 // (the sign-off panel's, and any the agent token panel recorded before it stopped asking for one):
-// past MaxAgentTokenInlinePasswordFailures the account's sign-off panels refuse decisions for a while.
+// past MaxInlinePasswordFailures the account's sign-off panels refuse decisions for a while.
 func (e *Engine) InlinePasswordFailures(ctx context.Context, account int64, since time.Time) (int, error) {
 	var n int
 	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {

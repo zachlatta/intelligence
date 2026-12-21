@@ -471,7 +471,7 @@ func TestAgentTokenInlineRefusesOtherAccounts(t *testing.T) {
 	}
 	// Wrong passwords typed into the sign-off panel never lock the agent token panel, which asks
 	// for none: the account's own link still decides.
-	for range workflow.MaxAgentTokenInlinePasswordFailures {
+	for range workflow.MaxInlinePasswordFailures {
 		if _, err := ts.d.Owner.Exec(t.Context(), `INSERT INTO agent_token_inline_attempts (token_id, account_id, action, outcome, detail, at)
 			VALUES ($1, $2, 'approve', 'bad_password', '', now())`, req.ID, ts.acct.ID); err != nil {
 			t.Fatal(err)

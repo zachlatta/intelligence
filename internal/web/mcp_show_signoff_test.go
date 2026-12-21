@@ -448,7 +448,7 @@ func TestMCPSignoffInlineLockout(t *testing.T) {
 	req := requestAgentToken(t, h, key, `{"scope":"all","actions":["approve"],"ttl":"1h"}`)
 	at := showAgentToken(t, h, token, req.ID)
 	_, atVersion := agentTokenPanel(t, h, at.EmbedURL)
-	for range workflow.MaxAgentTokenInlinePasswordFailures {
+	for range workflow.MaxInlinePasswordFailures {
 		f.Set("password", "wrong")
 		if code, q := decideSignoff(t, h, run, "approve", f, opaqueForm); code != http.StatusSeeOther || q.Get("err") != "bad_password" {
 			t.Fatalf("wrong password = %d %v", code, q)

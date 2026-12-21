@@ -253,13 +253,13 @@ func (a *app) embedFormDecideSignoff(action string) http.HandlerFunc {
 				log.Printf("run %s: record inline sign-off %s attempt: %v", id, action, err)
 			}
 		}
-		since := a.cfg.Now().Add(-workflow.AgentTokenInlineFailureWindow)
+		since := a.cfg.Now().Add(-workflow.InlinePasswordFailureWindow)
 		failures, err := a.wf.InlinePasswordFailures(ctx, v.acct.ID, since)
 		if err != nil {
 			http.Error(w, "could not check the decision", http.StatusInternalServerError)
 			return
 		}
-		if failures >= workflow.MaxAgentTokenInlinePasswordFailures {
+		if failures >= workflow.MaxInlinePasswordFailures {
 			record("locked", "too many wrong passwords")
 			back("err", "locked")
 			return

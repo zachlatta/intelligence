@@ -82,8 +82,7 @@ func ownerInputGuide(origin string) string {
 		"asked, why, the exact targets, actions and lifetime, and frames Approve, narrow and Deny, with\n" +
 		"everything asked checked. It writes nothing; like the other cards' panels it decides inline without\n" +
 		"a password, so leave the decision to the owner and never approve a token yourself; without MCP Apps,\n" +
-		"send the owner to\n" +
-		"`" + origin + "/agent-tokens#token-<id>`.\n\n" +
+		"send the owner to `" + origin + "/agent-tokens#token-<id>`.\n\n" +
 		"To show a run waiting on its sign-off in the chat (`needs = 'signoff'`: an ordinary or required\n" +
 		"sign-off step's ask, or `parked_signoff`), call `show_signoff` with its `id`: the card shows the run,\n" +
 		"the step, what it asks and, for a V2 run, why the sign-off policy needs the owner and the changed files,\n" +

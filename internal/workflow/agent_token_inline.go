@@ -406,11 +406,3 @@ func (e *Engine) RecordAgentTokenInlineAttempt(ctx context.Context, account int6
 		id, account, action, outcome, detail, e.Now())
 	return err
 }
-
-// Wrong passwords the account's sign-off panels (InlinePasswordFailures) take in
-// AgentTokenInlineFailureWindow before they refuse every sign-off decision (the signed-in pages
-// still work). The agent token panel asks for no password and never locks.
-const (
-	MaxAgentTokenInlinePasswordFailures = 5
-	AgentTokenInlineFailureWindow       = 15 * time.Minute
-)
