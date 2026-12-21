@@ -218,7 +218,7 @@ func (a *app) embedFormDecideSignoff(action string) http.HandlerFunc {
 		if !refuseEmbedAuthHeader(w, r) {
 			return
 		}
-		if !embedFormOriginAllowed(r) {
+		if !a.embedFormOriginAllowed(r) {
 			http.Error(w, "cross-site request refused", http.StatusForbidden)
 			return
 		}

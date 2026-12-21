@@ -4,8 +4,6 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
-
-	"github.com/zachlatta/intelligence/internal/hostclient"
 )
 
 func (f *engineFixture) seedPendingTargets(account int64) (proposalID, signoffRunID, scheduleID, tokenID string) {
@@ -43,197 +41,203 @@ func (f *engineFixture) seedPendingTargets(account int64) (proposalID, signoffRu
 	return proposalID, signoffRunID, scheduleID, tokenID
 }
 
-func (f *engineFixture) messageCards(msgID int64) []MessageCard {
+func (f *engineFixture) messageInvocations(msgID int64) []MCPAppInvocation {
 	f.t.Helper()
-	rows, err := f.d.Owner.Query(f.ctx, `SELECT `+cardColumns+` FROM bot_message_cards WHERE message_id = $1 ORDER BY created_at, id`, msgID)
+	rows, err := f.d.Owner.Query(f.ctx, `SELECT `+mcpAppColumns+` FROM bot_mcp_app_invocations WHERE message_id = $1 ORDER BY created_at, id`, msgID)
 	if err != nil {
 		f.t.Fatal(err)
 	}
 	defer rows.Close()
-	var out []MessageCard
+	var out []MCPAppInvocation
 	for rows.Next() {
-		c, err := scanCard(rows)
+		inv, err := scanMCPApp(rows)
 		if err != nil {
 			f.t.Fatal(err)
 		}
-		out = append(out, c)
-	}
-	if err := rows.Err(); err != nil {
-		f.t.Fatal(err)
+		out = append(out, inv)
 	}
 	return out
 }
 
-func TestAutoAttachReplyCardsAndCrossAccountIsolation(t *testing.T) {
+func (f *engineFixture) addToolCallEntry(host, agentID string, seq int, item any) {
+	f.t.Helper()
+	b, err := json.Marshal(item)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.exec(`INSERT INTO transcripts (host, agent_id, epoch, synced_at) VALUES ($1, $2, 'e1', now()) ON CONFLICT DO NOTHING`, host, agentID)
+	f.exec(`INSERT INTO transcript_entries (host, agent_id, seq_start, seq_end, item) VALUES ($1, $2, $3, $3, $4::jsonb)`,
+		host, agentID, seq, string(b))
+}
+
+func TestCaptureMCPAppsFromTranscriptStripsEmbedURLAndEnforcesAccountBoundary(t *testing.T) {
 	t.Parallel()
 	f := newEngineFixture(t)
 	annProp, annRun, annSched, annTok := f.seedPendingTargets(f.ann)
-	bobProp, bobRun, bobSched, bobTok := f.seedPendingTargets(f.bob)
+	bobProp, _, _, _ := f.seedPendingTargets(f.bob)
 
-	b := f.bot(f.ann, "chief")
-	m, err := f.s.PostMessage(f.ctx, f.ann, owner, b.ID, "", "Check what needs me")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.s.StartTurn(f.ctx, f.ann, m.TurnID, "host-1", "ag-1"); err != nil {
-		t.Fatal(err)
-	}
+	f.bot(f.ann, "chief")
+	m, _ := f.startChat("chief", "Review pending items", "ag-1")
 
-	replyText := strings.Join([]string{
-		"Pending items for you:",
-		"- Proposal: https://intelligence.example.com/workflow-proposals/" + annProp,
-		"- Duplicate proposal: /workflow-proposals/" + annProp,
-		"- Sign-off: /workflow-runs/" + annRun,
-		"- Schedule: /schedules/" + annSched,
-		"- Agent token: /agent-tokens#token-" + annTok,
-		// Cross-account links must be silently ignored:
-		"- Other account proposal: /workflow-proposals/" + bobProp,
-		"- Other account run: /workflow-runs/" + bobRun,
-		"- Other account schedule: /schedules/" + bobSched,
-		"- Other account token: /agent-tokens#token-" + bobTok,
-	}, "\n")
-
-	botMsg, err := f.s.Reply(f.ctx, f.ann, "host-1", m.TurnID, replyText)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cards := f.messageCards(botMsg.ID)
-	if len(cards) != 4 {
-		t.Fatalf("got %d cards, want 4 (deduped same-account pending targets only): %+v", len(cards), cards)
-	}
-	gotTools := map[string]bool{}
-	for i, c := range cards {
-		if c.Kind != CardKindMCPApp || c.ResourceURI != MCPReviewAppURI {
-			t.Errorf("card %d = (%s, %s, %s), want mcp_app %s", i, c.Kind, c.ResourceURI, c.ToolName, MCPReviewAppURI)
-		}
-		gotTools[c.ToolName] = true
-		if strings.Contains(strings.ToLower(string(c.Payload)), "embedurl") {
-			t.Errorf("card %d payload persisted embedURL: %s", i, c.Payload)
-		}
-	}
-	for _, want := range []string{"show_proposal", "show_signoff", "show_schedule", "show_agent_token"} {
-		if !gotTools[want] {
-			t.Errorf("missing auto-attached card for tool %s (got %v)", want, gotTools)
-		}
-	}
-
-	// Explicit cross-account attachment must fail with ErrNotFound.
-	if _, err := f.s.AttachTurnCard(f.ctx, f.ann, "host-1", m.TurnID, TurnCardInput{ProposalID: bobProp}); err != ErrNotFound {
-		t.Fatalf("AttachTurnCard cross-account proposal = %v, want ErrNotFound", err)
-	}
-}
-
-func TestAttachTurnCardStagingAndGenericStripEmbedURL(t *testing.T) {
-	t.Parallel()
-	f := newEngineFixture(t)
-	propID, _, _, _ := f.seedPendingTargets(f.ann)
-
-	b := f.bot(f.ann, "chief")
-	m, err := f.s.PostMessage(f.ctx, f.ann, owner, b.ID, "", "Review this")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.s.StartTurn(f.ctx, f.ann, m.TurnID, "host-1", "ag-1"); err != nil {
-		t.Fatal(err)
-	}
-
-	// Stage a proposal card and a generic MCP App card BEFORE posting the reply.
-	c1, err := f.s.AttachTurnCard(f.ctx, f.ann, "host-1", m.TurnID, TurnCardInput{ProposalID: propID[:8]})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if c1.MessageID != nil {
-		t.Fatalf("expected staged card with nil messageId, got %d", *c1.MessageID)
-	}
-
-	c2, err := f.s.AttachTurnCard(f.ctx, f.ann, "host-1", m.TurnID, TurnCardInput{
-		MCPApp: &MCPAppCardInput{
-			ResourceURI: "ui://pdw/mutation",
-			ToolName:    "pdw__propose_mutation",
-			Title:       "PDW mutation",
-			Server:      "pdw",
-			ToolResult:  json.RawMessage(`{"id":"m1","embedURL":"https://example.com/secret?token=abc","nested":{"embed_url":"nope","ok":true}}`),
-			HTML:        "<!doctype html><html><body>hi</body></html>",
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(strings.ToLower(string(c2.Payload)), "embedurl") || strings.Contains(strings.ToLower(string(c2.Payload)), "embed_url") {
-		t.Fatalf("generic MCP App card persisted embedURL: %s", c2.Payload)
-	}
-
-	// Posting the reply binds staged cards to the bot message.
-	botMsg, err := f.s.Reply(f.ctx, f.ann, "host-1", m.TurnID, "Here are the cards.")
-	if err != nil {
-		t.Fatal(err)
-	}
-	cards := f.messageCards(botMsg.ID)
-	if len(cards) != 2 {
-		t.Fatalf("got %d cards after reply, want 2", len(cards))
-	}
-}
-
-func TestAutoAttachLivingPageCardOnWriteAndCollect(t *testing.T) {
-	t.Parallel()
-	f := newEngineFixture(t)
-	b := f.bot(f.ann, "chief")
-	m, err := f.s.PostMessage(f.ctx, f.ann, owner, b.ID, "", "Update my weekly plan")
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.pass()
-	starts := f.commands(hostclient.BotTurnStartKind)
-	if len(starts) != 1 {
-		t.Fatalf("want 1 start command, got %d", len(starts))
-	}
-	f.finish(starts[0].ID, hostclient.CommandSucceeded, hostclient.CommandResult{AgentID: "ag-1", WorkspaceID: "wks-bot"}, "")
-
-	// Direct HostWriteFile of pages/weekly-plan.md stages a page card.
-	if _, err := f.s.HostWriteFile(f.ctx, f.ann, "host-1", m.TurnID, "pages/weekly-plan.md",
-		"# Weekly Plan\n\nFocus on **MCP Apps** and shipping iteration 2.\n", ""); err != nil {
-		t.Fatal(err)
-	}
-
-	// Agent finishes with a final answer; finalize posts reply and binds staged page card.
-	f.agent("ag-1", "idle", 1, "Updated your weekly plan and notes.")
-	f.clock.Add(2 * f.e.settle())
-	f.pass()
-	f.clock.Add(2 * f.e.settle())
-	f.pass()
-
-	var botMsgID int64
-	if err := f.d.Owner.QueryRow(f.ctx, `SELECT id FROM bot_messages WHERE turn_id = $1 AND role = 'bot' ORDER BY id DESC LIMIT 1`, m.TurnID).Scan(&botMsgID); err != nil {
-		t.Fatal(err)
-	}
-	cards := f.messageCards(botMsgID)
-	if len(cards) != 1 || cards[0].Kind != CardKindPage || cards[0].Title != "Weekly Plan" {
-		t.Fatalf("after HostWriteFile + finalize, got cards = %+v", cards)
-	}
-
-	// Workspace collect adds another changed living page (pages/roadmap.md) and attaches its card.
-	collects := f.commands(hostclient.BotWorkspaceCollectKind)
-	if len(collects) != 1 {
-		t.Fatalf("want 1 collect command, got %d", len(collects))
-	}
-	f.finish(collects[0].ID, hostclient.CommandSucceeded, hostclient.CommandResult{
-		BotFiles: &hostclient.BotFilesResult{
-			Changed: []hostclient.BotFileChange{
-				{Path: "pages/roadmap.md", Content: "# Q1 Roadmap\n\nShip inline cards in bot chat.\n"},
-				{Path: "MEMORY.md", Content: "Not a living page."},
+	// 1. Direct MCP tool call for show_proposal (with embedURL that MUST be stripped).
+	f.addToolCallEntry("host-1", "ag-1", 1, map[string]any{
+		"type":   "tool_call",
+		"name":   "intelligence__show_proposal",
+		"status": "completed",
+		"detail": map[string]any{
+			"type": "unknown",
+			"output": map[string]any{
+				"structuredContent": map[string]any{
+					"id":          annProp,
+					"approvalURL": "https://intel.example.com/workflow-proposals/" + annProp,
+					"embedURL":    "https://intel.example.com/embed/workflow-proposals/" + annProp + "?token=secret-tok",
+				},
 			},
 		},
-	}, "")
+	})
+	// 2. Shell `pdw call intelligence__show_agent_token` returning MCP CallToolResult JSON.
+	pdwTokOut, _ := json.Marshal(map[string]any{
+		"content": []any{map[string]any{
+			"type": "text",
+			"text": `{"id":"` + annTok + `","agentTokenURL":"https://intel.example.com/agent-tokens#token-` + annTok + `","embedURL":"https://intel.example.com/embed/agent-tokens/` + annTok + `?token=secret-tok2"}`,
+		}},
+	})
+	f.addToolCallEntry("host-1", "ag-1", 2, map[string]any{
+		"type":   "tool_call",
+		"name":   "Bash",
+		"status": "completed",
+		"detail": map[string]any{
+			"type":    "shell",
+			"command": `pdw call intelligence__show_agent_token --data '{"id":"` + annTok + `"}'`,
+			"output":  string(pdwTokOut),
+		},
+	})
+	// 3. Direct MCP tool call for show_schedule + show_signoff.
+	f.addToolCallEntry("host-1", "ag-1", 3, map[string]any{
+		"type":   "tool_call",
+		"name":   "show_schedule",
+		"status": "completed",
+		"detail": map[string]any{
+			"type": "mcp",
+			"output": map[string]any{
+				"id":          annSched,
+				"scheduleURL": "https://intel.example.com/schedules/" + annSched,
+			},
+		},
+	})
+	f.addToolCallEntry("host-1", "ag-1", 4, map[string]any{
+		"type":   "tool_call",
+		"name":   "show_signoff",
+		"status": "completed",
+		"detail": map[string]any{
+			"type": "mcp",
+			"output": map[string]any{
+				"id":         annRun,
+				"askEventId": 42,
+				"signoffURL": "https://intel.example.com/workflow-runs/" + annRun,
+			},
+		},
+	})
+	// 4. PDW MCP App tool with explicit _meta.ui.resourceUri.
+	pdwMutOut, _ := json.Marshal(map[string]any{
+		"_meta": map[string]any{"ui": map[string]any{"resourceUri": "ui://pdw/mutation"}},
+		"structuredContent": map[string]any{
+			"mutationId": "mut-1",
+			"embedURL":   "https://pdw.example.com/embed/mut-1?token=stripme",
+		},
+	})
+	f.addToolCallEntry("host-1", "ag-1", 5, map[string]any{
+		"type":   "tool_call",
+		"name":   "Bash",
+		"status": "completed",
+		"detail": map[string]any{
+			"type":    "shell",
+			"command": `pdw call propose_mutation --data '{}'`,
+			"output":  string(pdwMutOut),
+		},
+	})
+	// 5. Cross-account proposal from bob: MUST NOT be captured.
+	f.addToolCallEntry("host-1", "ag-1", 6, map[string]any{
+		"type":   "tool_call",
+		"name":   "intelligence__show_proposal",
+		"status": "completed",
+		"detail": map[string]any{
+			"type": "unknown",
+			"output": map[string]any{
+				"id":          bobProp,
+				"approvalURL": "https://intel.example.com/workflow-proposals/" + bobProp,
+			},
+		},
+	})
+	// 6. Failed tool call: MUST NOT be captured.
+	f.addToolCallEntry("host-1", "ag-1", 7, map[string]any{
+		"type":   "tool_call",
+		"name":   "pdw__propose_mutation",
+		"status": "failed",
+		"detail": map[string]any{
+			"type":   "unknown",
+			"output": map[string]any{"_meta": map[string]any{"ui": map[string]any{"resourceUri": "ui://pdw/mutation"}}, "mutationId": "mut-failed"},
+		},
+	})
 
-	cards = f.messageCards(botMsgID)
-	if len(cards) != 2 {
-		t.Fatalf("after collect, got %d cards, want 2: %+v", len(cards), cards)
-	}
-	var p map[string]string
-	if err := json.Unmarshal(cards[1].Payload, &p); err != nil {
+	// Writing a living page MUST NOT create any custom page card.
+	if _, err := f.s.HostWriteFile(f.ctx, f.ann, "host-1", m.TurnID, "pages/weekly-plan.md", "# Weekly Plan\n\nBody.\n", "new"); err != nil {
 		t.Fatal(err)
 	}
-	if p["path"] != "pages/roadmap.md" || p["url"] != "/bots/chief/pages/roadmap" || p["title"] != "Q1 Roadmap" || !strings.Contains(p["excerpt"], "Ship inline cards") {
-		t.Fatalf("unexpected collected page card payload: %+v", p)
+
+	// Plain reply text with URLs (no tool call) MUST NOT be regex-scraped into cards;
+	// only the 5 valid MCP App tool calls above are captured.
+	reply, err := f.s.Reply(f.ctx, f.ann, "host-1", m.TurnID, "Here are your reviews. Also see /workflow-proposals/"+bobProp)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	invs := f.messageInvocations(reply.ID)
+	if len(invs) != 5 {
+		t.Fatalf("captured invocations = %d, want 5: %+v", len(invs), invs)
+	}
+	for _, inv := range invs {
+		raw := strings.ToLower(string(inv.ToolResult))
+		if strings.Contains(raw, "embedurl") || strings.Contains(raw, "secret-tok") || strings.Contains(raw, "stripme") {
+			t.Errorf("invocation %s leaked embedURL/token: %s", inv.ID, inv.ToolResult)
+		}
+		if strings.Contains(string(inv.ToolResult), bobProp) {
+			t.Errorf("invocation %s leaked cross-account proposal %s", inv.ID, bobProp)
+		}
+	}
+	var intelCount, pdwCount int
+	for _, inv := range invs {
+		switch inv.Server {
+		case MCPServerIntelligence:
+			if inv.ResourceURI != MCPReviewAppURI {
+				t.Errorf("intelligence inv URI = %q, want %q", inv.ResourceURI, MCPReviewAppURI)
+			}
+			intelCount++
+		case MCPServerPDW:
+			if inv.ResourceURI != "ui://pdw/mutation" {
+				t.Errorf("pdw inv URI = %q, want ui://pdw/mutation", inv.ResourceURI)
+			}
+			pdwCount++
+		default:
+			t.Errorf("unexpected server %q in %+v", inv.Server, inv)
+		}
+	}
+	if intelCount != 4 || pdwCount != 1 {
+		t.Errorf("counts = (intel:%d, pdw:%d), want (4, 1)", intelCount, pdwCount)
+	}
+}
+
+func TestNoRegexURLScrapingWithoutToolCalls(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	annProp, _, _, _ := f.seedPendingTargets(f.ann)
+	f.bot(f.ann, "chief")
+	m, _ := f.startChat("chief", "Just mention the link", "ag-1")
+	reply, err := f.s.Reply(f.ctx, f.ann, "host-1", m.TurnID, "See /workflow-proposals/"+annProp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := f.messageInvocations(reply.ID); len(got) != 0 {
+		t.Fatalf("plain URL in reply produced %d invocations, want 0", len(got))
 	}
 }

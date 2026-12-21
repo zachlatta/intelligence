@@ -66,7 +66,6 @@ Inside a turn, with this host's key, for the turn this host runs and its own bot
 the turn the bot's agent runs now: $INTELLIGENCE_BOT_DIR/.turn, else $INTELLIGENCE_BOT_TURN_ID):
   intelligence bot reply --turn <id> --text <text>|@<file>|-
   intelligence bot delegate --turn <id> --to <slug|id> --text <text>|@<file>|-         (primary bot only; depth 1)
-  intelligence bot card --turn <id> (--proposal <id> | --signoff <run-id> | --schedule <id> | --agent-token <id> | --mcp-app @<file>|<json>|- | --page <path>) [--title <text>]
   intelligence bot quiet --turn <id> [--summary <text>]
   intelligence bot notify --turn <id> --title <title> [--body <text>] [--urgency low|normal|urgent]
   intelligence bot file ls|read|write|rm|search --turn <id> [--path <path>] [--content <text>|@<file>|-]
@@ -140,7 +139,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		return 2
 	}
 	if len(args) == 0 {
-		return usage(errors.New("want ls, show, create, update, delete, propose, message, file, routine, reply, card, quiet, notify, done, fail, session or runs"))
+		return usage(errors.New("want ls, show, create, update, delete, propose, message, file, routine, reply, quiet, notify, done, fail, session or runs"))
 	}
 	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
 		fmt.Fprintln(stdout, BotCLIUsage)
@@ -150,8 +149,8 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	// Inside a container bot's turn (README, Bots: V2 container turns) the agent socket carries its
 	// turn's commands, and nothing else: the host adds its key and the turn's run credential.
 	inContainer := agentSock(getenv) != ""
-	if inContainer && !slices.Contains([]string{"reply", "delegate", "card", "quiet", "notify", "file", "routine", "done", "fail", "session", "runs"}, cmd) {
-		fmt.Fprintln(stderr, "inside a container, intelligence bot serves only its turn: reply, delegate, card, quiet, notify, file, routine, done, fail, session and runs")
+	if inContainer && !slices.Contains([]string{"reply", "delegate", "quiet", "notify", "file", "routine", "done", "fail", "session", "runs"}, cmd) {
+		fmt.Fprintln(stderr, "inside a container, intelligence bot serves only its turn: reply, delegate, quiet, notify, file, routine, done, fail, session and runs")
 		return 1
 	}
 	c := agentTokenClient{ctx: ctx, getenv: getenv, stdout: stdout, stderr: stderr, client: client, sleep: time.Sleep}
@@ -177,7 +176,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	instructions, cron, tz, every, at, gate, overlap := str("instructions"), str("cron"), str("tz"), str("every"), str("at"), str("gate"), str("overlap")
 	modelClass, routineStatus := str("model-class"), str("status")
 	scope, runRef, actions, reason, input, idem := str("scope"), str("run"), str("actions"), str("reason"), str("input"), str("idempotency-key")
-	proposalID, signoffID, scheduleID, agentTokenID, mcpAppFlag, pageFlag := str("proposal"), str("signoff"), str("schedule"), str("agent-token"), str("mcp-app"), str("page")
+	proposalID := str("proposal")
 	why, proposedState := str("why"), str("proposed-state")
 	clearRepo := fs.Bool("clear-repo", false, "")
 	ttl := fs.String("ttl", "1h", "")
@@ -576,36 +575,6 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 			return usage(errors.Join(errors.New("delegate needs --text <text>|@<file>|-"), err))
 		}
 		return withKey("/delegate", map[string]string{"to": target, "text": msg})
-	case "card":
-		req := map[string]any{}
-		if *title != "" {
-			req["title"] = *title
-		}
-		switch {
-		case *proposalID != "":
-			req["proposalId"] = *proposalID
-		case *signoffID != "":
-			req["signoffRunId"] = *signoffID
-		case *scheduleID != "":
-			req["scheduleId"] = *scheduleID
-		case *agentTokenID != "":
-			req["agentTokenId"] = *agentTokenID
-		case *pageFlag != "":
-			req["pagePath"] = *pageFlag
-		case *mcpAppFlag != "":
-			raw, err := readText("--mcp-app", *mcpAppFlag)
-			if err != nil {
-				return usage(err)
-			}
-			var appSpec map[string]any
-			if err := json.Unmarshal([]byte(raw), &appSpec); err != nil {
-				return usage(fmt.Errorf("--mcp-app must be a JSON object: %w", err))
-			}
-			req["mcpApp"] = appSpec
-		default:
-			return usage(errors.New("card needs one of --proposal, --signoff, --schedule, --agent-token, --mcp-app or --page"))
-		}
-		return withKey("/cards", req)
 	case "quiet":
 		return withKey("/quiet", map[string]string{"summary": *summary})
 	case "notify":

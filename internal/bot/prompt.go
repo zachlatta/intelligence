@@ -167,9 +167,11 @@ func BuildPrompt(in PromptInput) (system, turn string) {
 
 - ` + "`intelligence bot reply --text <text>|@<file>|-`" + `: post to the thread (your final answer is posted for you if you
   do not)
-- ` + "`intelligence bot card (--proposal <id> | --signoff <run-id> | --schedule <id> | --agent-token <id> | --mcp-app @<file> | --page <path>)`" + `:
-  attach an inline MCP App review card or Living Page preview card to your reply (linking Intelligence proposal, run,
-  schedule or agent-token URLs or updating ` + "`pages/*.md`" + ` attaches inline cards automatically)
+- Inline reviews: whenever you want the owner to review or approve something inline in chat, call the standard MCP
+  review tool (directly or via ` + "`pdw call`" + `), such as ` + "`intelligence__show_proposal`" + `,
+  ` + "`intelligence__show_agent_token`" + `, ` + "`intelligence__show_schedule`" + `, ` + "`intelligence__show_signoff`" + `,
+  or ` + "`propose_mutation`" + `; Bot Chat automatically hosts any MCP tool whose definition or result advertises an MCP
+  App (` + "`_meta.ui.resourceUri`" + `) inline under your reply.
 - ` + "`intelligence bot quiet [--summary <text>]`" + `: a routine found nothing new: post nothing
 - ` + "`intelligence bot notify --title <t> [--body <b>] [--urgency low|normal|urgent]`" + `: tell the owner on their phone
 - ` + "`intelligence bot file ls|read|write|rm|search [--path <p>] [--content <text>|@<file>|-] [--query <words>]`" + `

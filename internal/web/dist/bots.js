@@ -335,7 +335,7 @@ When to use this skill, and how.
     return typeof v === "object" && v !== null && !Array.isArray(v);
   }
   function isSafeAppFrameURL(raw) {
-    if (!raw || !raw.startsWith("/api/bots/mcp-app?"))
+    if (!raw || !raw.startsWith("/api/bots/mcp/resource?"))
       return false;
     if (raw.startsWith("//") || raw.includes("\\") || /[\r\n]/.test(raw))
       return false;
@@ -396,10 +396,11 @@ When to use this skill, and how.
     }
     return { theme, variables };
   }
+  var FIRST_PARTY_SERVER = "intelligence";
   var FIRST_PARTY_REVIEW_URI = "ui://intelligence/review";
-  var FIRST_PARTY_REVIEW_APP_URL = "/api/bots/mcp-app?uri=" + encodeURIComponent(FIRST_PARTY_REVIEW_URI);
-  function isFirstPartyReviewCard(card) {
-    return card.resourceUri === FIRST_PARTY_REVIEW_URI && card.appUrl === FIRST_PARTY_REVIEW_APP_URL;
+  var FIRST_PARTY_REVIEW_APP_URL = "/api/bots/mcp/resource?server=" + encodeURIComponent(FIRST_PARTY_SERVER) + "&uri=" + encodeURIComponent(FIRST_PARTY_REVIEW_URI);
+  function isFirstPartyReviewApp(card) {
+    return card.server === FIRST_PARTY_SERVER && card.resourceUri === FIRST_PARTY_REVIEW_URI && card.appUrl === FIRST_PARTY_REVIEW_APP_URL;
   }
   function extractUIMessageText(params) {
     const parts = [];
@@ -422,6 +423,9 @@ When to use this skill, and how.
     const win = opts.window ?? window;
     const doc = opts.document ?? document;
     const runSQL = opts.querySQL ?? querySQL;
+    const callServerTool = opts.callServerTool ?? (async (server, name, args) => {
+      return fetchJSON("POST", "/api/bots/mcp/tools/call", { server, name, arguments: args }, { redirectOnUnauthorized: true });
+    });
     const openLink = opts.openLink ?? ((url) => {
       win.open(url, "_blank", "noopener,noreferrer");
     });
@@ -433,14 +437,15 @@ ${url}`);
     const wrap = doc.createElement("div");
     wrap.className = "bot-mcp-card";
     wrap.dataset.cardId = card.id;
+    wrap.dataset.mcpServer = card.server;
     if (card.resourceUri)
       wrap.dataset.resourceUri = card.resourceUri;
-    const firstParty = isFirstPartyReviewCard(card);
+    const firstParty = isFirstPartyReviewApp(card);
     const iframe = doc.createElement("iframe");
     iframe.className = "mcp-app-frame";
     iframe.setAttribute("sandbox", firstParty ? "allow-scripts allow-forms allow-same-origin" : "allow-scripts allow-forms");
     iframe.setAttribute("loading", "lazy");
-    iframe.title = card.title || card.toolName || "MCP App card";
+    iframe.title = card.toolName || card.resourceUri || "MCP App";
     if (card.appUrl && isSafeAppFrameURL(card.appUrl)) {
       iframe.src = card.appUrl;
     }
@@ -503,6 +508,7 @@ ${url}`);
             hostContext: {
               theme,
               styles: { variables },
+              displayMode: "inline",
               toolInfo: { tool: { name: card.toolName || "show_proposal" } }
             }
           });
@@ -573,36 +579,47 @@ ${url}`);
           return;
         }
         case "tools/call": {
-          if (!firstParty) {
-            if (id !== undefined)
-              replyError(id, -32601, "tools/call is only available to first-party apps");
-            return;
-          }
           const name = typeof params.name === "string" ? params.name : "";
-          if (name !== "query") {
-            if (id !== undefined)
-              replyError(id, -32601, "only read-only query tool is allowed");
+          const args = isObj(params.arguments) ? params.arguments : {};
+          if (firstParty) {
+            if (name !== "query" && name !== "intelligence__query") {
+              if (id !== undefined)
+                replyError(id, -32601, "only read-only query tool is allowed");
+              return;
+            }
+            const sql = typeof args.query === "string" ? args.query : typeof args.sql === "string" ? args.sql : "";
+            const limit = typeof args.limit === "number" && Number.isFinite(args.limit) ? args.limit : undefined;
+            runSQL(sql, { limit, redirectOnUnauthorized: true }).then((res) => {
+              if (id !== undefined) {
+                replyResult(id, {
+                  isError: false,
+                  structuredContent: res,
+                  content: [{ type: "text", text: JSON.stringify(res) }]
+                });
+              }
+            }).catch((err) => {
+              const text = err instanceof Error ? err.message : String(err);
+              if (id !== undefined) {
+                replyResult(id, {
+                  isError: true,
+                  content: [{ type: "text", text }]
+                });
+              }
+            });
             return;
           }
-          const args = isObj(params.arguments) ? params.arguments : {};
-          const sql = typeof args.query === "string" ? args.query : "";
-          const limit = typeof args.limit === "number" && Number.isFinite(args.limit) ? args.limit : undefined;
-          runSQL(sql, { limit, redirectOnUnauthorized: true }).then((res) => {
-            if (id !== undefined) {
-              replyResult(id, {
-                isError: false,
-                structuredContent: res,
-                content: [{ type: "text", text: JSON.stringify(res) }]
-              });
-            }
+          if (!name || !card.server) {
+            if (id !== undefined)
+              replyError(id, -32602, "tool name is required");
+            return;
+          }
+          callServerTool(card.server, name, args).then((res) => {
+            if (id !== undefined)
+              replyResult(id, res);
           }).catch((err) => {
             const text = err instanceof Error ? err.message : String(err);
-            if (id !== undefined) {
-              replyResult(id, {
-                isError: true,
-                content: [{ type: "text", text }]
-              });
-            }
+            if (id !== undefined)
+              replyError(id, -32601, text || "tool call refused");
           });
           return;
         }
@@ -634,53 +651,6 @@ ${url}`);
         mq?.removeEventListener?.("change", onThemeChange);
       }
     };
-  }
-  function renderPageCard(card, onOpenPage, doc = document) {
-    const box = doc.createElement("div");
-    box.className = "bot-page-card";
-    box.dataset.cardId = card.id;
-    box.dataset.pageCard = card.pageName || card.pagePath || "";
-    box.setAttribute("role", "button");
-    box.tabIndex = 0;
-    const icon = doc.createElement("span");
-    icon.className = "page-icon";
-    icon.setAttribute("aria-hidden", "true");
-    icon.textContent = "\uD83D\uDCC4";
-    const info = doc.createElement("div");
-    info.className = "page-info";
-    const title = doc.createElement("div");
-    title.className = "page-title";
-    title.textContent = card.title || card.pageName || "Living page";
-    const path = doc.createElement("div");
-    path.className = "page-path";
-    path.textContent = card.pagePath || "";
-    info.append(title, path);
-    if (card.excerpt) {
-      const excerpt = doc.createElement("div");
-      excerpt.className = "page-excerpt";
-      excerpt.textContent = card.excerpt;
-      info.append(excerpt);
-    }
-    box.append(icon, info);
-    const safeURL = isSafeOpenLinkURL(card.url || "");
-    if (safeURL) {
-      const link = doc.createElement("a");
-      link.className = "page-link";
-      link.href = safeURL;
-      link.target = "_blank";
-      link.rel = "noopener noreferrer";
-      link.textContent = "Open ↗";
-      link.addEventListener("click", (e) => e.stopPropagation());
-      box.append(link);
-    }
-    box.addEventListener("click", () => onOpenPage(card));
-    box.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" || e.key === " ") {
-        e.preventDefault();
-        onOpenPage(card);
-      }
-    });
-    return box;
   }
 
   // internal/web/ts/bots/chat.ts
@@ -873,22 +843,22 @@ ${url}`);
         closeDrawer();
     };
     document.addEventListener("keydown", onKeyDown);
-    const openPageDrawer = (card) => {
+    const openPageDrawer = (page) => {
       if (!drawer || !drawerBody) {
-        if (card.url)
-          go(card.url);
+        if (page.url)
+          go(page.url);
         return;
       }
       if (drawerTitle)
-        drawerTitle.textContent = card.title || card.pageName || "Living Page";
+        drawerTitle.textContent = page.title || page.pageName || "Living Page";
       if (drawerPath)
-        drawerPath.textContent = card.pagePath || "";
+        drawerPath.textContent = page.pagePath || "";
       if (drawerLink) {
-        drawerLink.href = card.url || "#";
-        drawerLink.hidden = !card.url;
+        drawerLink.href = page.url || "#";
+        drawerLink.hidden = !page.url;
       }
       drawer.hidden = false;
-      const existing = card.pageName ? root.querySelector(`.living-page[data-page-name="${CSS.escape(card.pageName)}"]`) : null;
+      const existing = page.pageName ? root.querySelector(`.living-page[data-page-name="${CSS.escape(page.pageName)}"]`) : null;
       if (existing) {
         const clone = existing.cloneNode(true);
         clone.querySelector("p.meta:last-child")?.remove();
@@ -896,8 +866,8 @@ ${url}`);
         return;
       }
       drawerBody.textContent = "Loading…";
-      if (card.url) {
-        fetch(card.url, { credentials: "same-origin" }).then((r) => r.ok ? r.text() : Promise.reject(new Error(`HTTP ${r.status}`))).then((html) => {
+      if (page.url) {
+        fetch(page.url, { credentials: "same-origin" }).then((r) => r.ok ? r.text() : Promise.reject(new Error(`HTTP ${r.status}`))).then((html) => {
           const parsed = new DOMParser().parseFromString(html, "text/html");
           const md = parsed.querySelector(".perm .md, main .md");
           if (md) {
@@ -906,17 +876,17 @@ ${url}`);
           }
           throw new Error("missing page content");
         }).catch(async () => {
-          if (!card.pagePath) {
-            drawerBody.textContent = card.excerpt || "Could not load page.";
+          if (!page.pagePath) {
+            drawerBody.textContent = "Could not load page.";
             return;
           }
           try {
-            const rows = await querySQLRows(fileQuery(opts.botId, card.pagePath), { redirectOnUnauthorized: true });
+            const rows = await querySQLRows(fileQuery(opts.botId, page.pagePath), { redirectOnUnauthorized: true });
             const pre = document.createElement("pre");
-            pre.textContent = String(rows[0]?.[1] ?? card.excerpt ?? "");
+            pre.textContent = String(rows[0]?.[1] ?? "");
             drawerBody.replaceChildren(pre);
           } catch {
-            drawerBody.textContent = card.excerpt || "Could not load page.";
+            drawerBody.textContent = "Could not load page.";
           }
         });
       }
@@ -947,12 +917,10 @@ ${url}`);
       };
       const apps = [];
       for (const card of cards) {
-        if (card.kind === "mcp_app" && card.appUrl) {
+        if (card.appUrl) {
           const app = mountMCPAppCard(card, { sendMessage: sendCardMessage });
           apps.push(app);
           container.append(app.element);
-        } else if (card.kind === "page") {
-          container.append(renderPageCard(card, openPageDrawer));
         }
       }
       if (apps.length)
@@ -961,8 +929,6 @@ ${url}`);
     root.querySelectorAll("[data-open-page]").forEach((btn) => btn.addEventListener("click", () => {
       const pageName = btn.dataset.openPage ?? "";
       openPageDrawer({
-        id: "",
-        kind: "page",
         title: pageName,
         pageName,
         pagePath: btn.dataset.pagePath ?? `pages/${pageName}.md`,

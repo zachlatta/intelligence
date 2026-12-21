@@ -22,7 +22,7 @@ import type {
   RunStreamBlocks,
 } from "../api/types.gen";
 import { attachmentDataQuery, cancelTarget, fileQuery, MessageLog, stateText, streamURL } from "./logic";
-import { mountMCPAppCard, renderPageCard, type MountedMCPApp } from "./mcp_host";
+import { mountMCPAppCard, type MountedMCPApp } from "./mcp_host";
 
 export interface BotChat {
   close(): void;
@@ -242,20 +242,20 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
   };
   document.addEventListener("keydown", onKeyDown);
 
-  const openPageDrawer = (card: BotStreamCard): void => {
+  const openPageDrawer = (page: { title?: string; pageName?: string; pagePath?: string; url?: string }): void => {
     if (!drawer || !drawerBody) {
-      if (card.url) go(card.url);
+      if (page.url) go(page.url);
       return;
     }
-    if (drawerTitle) drawerTitle.textContent = card.title || card.pageName || "Living Page";
-    if (drawerPath) drawerPath.textContent = card.pagePath || "";
+    if (drawerTitle) drawerTitle.textContent = page.title || page.pageName || "Living Page";
+    if (drawerPath) drawerPath.textContent = page.pagePath || "";
     if (drawerLink) {
-      drawerLink.href = card.url || "#";
-      drawerLink.hidden = !card.url;
+      drawerLink.href = page.url || "#";
+      drawerLink.hidden = !page.url;
     }
     drawer.hidden = false;
-    const existing = card.pageName
-      ? root.querySelector<HTMLElement>(`.living-page[data-page-name="${CSS.escape(card.pageName)}"]`)
+    const existing = page.pageName
+      ? root.querySelector<HTMLElement>(`.living-page[data-page-name="${CSS.escape(page.pageName)}"]`)
       : null;
     if (existing) {
       const clone = existing.cloneNode(true) as HTMLElement;
@@ -264,8 +264,8 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
       return;
     }
     drawerBody.textContent = "Loading…";
-    if (card.url) {
-      void fetch(card.url, { credentials: "same-origin" })
+    if (page.url) {
+      void fetch(page.url, { credentials: "same-origin" })
         .then((r) => (r.ok ? r.text() : Promise.reject(new Error(`HTTP ${r.status}`))))
         .then((html) => {
           const parsed = new DOMParser().parseFromString(html, "text/html");
@@ -277,17 +277,17 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
           throw new Error("missing page content");
         })
         .catch(async () => {
-          if (!card.pagePath) {
-            drawerBody.textContent = card.excerpt || "Could not load page.";
+          if (!page.pagePath) {
+            drawerBody.textContent = "Could not load page.";
             return;
           }
           try {
-            const rows = await querySQLRows(fileQuery(opts.botId, card.pagePath), { redirectOnUnauthorized: true });
+            const rows = await querySQLRows(fileQuery(opts.botId, page.pagePath), { redirectOnUnauthorized: true });
             const pre = document.createElement("pre");
-            pre.textContent = String(rows[0]?.[1] ?? card.excerpt ?? "");
+            pre.textContent = String(rows[0]?.[1] ?? "");
             drawerBody.replaceChildren(pre);
           } catch {
-            drawerBody.textContent = card.excerpt || "Could not load page.";
+            drawerBody.textContent = "Could not load page.";
           }
         });
     }
@@ -324,12 +324,10 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
     };
     const apps: MountedMCPApp[] = [];
     for (const card of cards) {
-      if (card.kind === "mcp_app" && card.appUrl) {
+      if (card.appUrl) {
         const app = mountMCPAppCard(card, { sendMessage: sendCardMessage });
         apps.push(app);
         container.append(app.element);
-      } else if (card.kind === "page") {
-        container.append(renderPageCard(card, openPageDrawer));
       }
     }
     if (apps.length) mountedApps.set(msgEl, apps);
@@ -340,8 +338,6 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
     btn.addEventListener("click", () => {
       const pageName = btn.dataset.openPage ?? "";
       openPageDrawer({
-        id: "",
-        kind: "page",
         title: pageName,
         pageName,
         pagePath: btn.dataset.pagePath ?? `pages/${pageName}.md`,

@@ -237,7 +237,7 @@ func (a *app) embedFormApproveSchedule(w http.ResponseWriter, r *http.Request) {
 	if !refuseEmbedAuthHeader(w, r) {
 		return
 	}
-	if !embedFormOriginAllowed(r) {
+	if !a.embedFormOriginAllowed(r) {
 		http.Error(w, "cross-site request refused", http.StatusForbidden)
 		return
 	}

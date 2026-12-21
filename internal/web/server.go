@@ -608,7 +608,8 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	mux.HandleFunc("GET /bots/{slug}", a.page(a.botPage))
 	mux.HandleFunc("GET /bots/{slug}/pages/{name}", a.page(func(v viewer) http.HandlerFunc { return botLivingPage(cfg, v) }))
 	mux.HandleFunc("GET /api/bots/{id}/stream", a.read(a.botPageStream))
-	mux.HandleFunc("GET /api/bots/mcp-app", a.read(a.botMCPApp))
+	mux.HandleFunc("GET /api/bots/mcp/resource", a.read(a.botMCPResource))
+	mux.HandleFunc("POST /api/bots/mcp/tools/call", a.write(a.botMCPToolsCall))
 	// email triggers: the account's Gmail mailbox, connected through Google's sign-in
 	mux.HandleFunc("POST /api/gmail/sign-in", a.write(a.gmailSignIn))
 	mux.HandleFunc("POST /api/gmail/connect", a.write(a.gmailConnect))

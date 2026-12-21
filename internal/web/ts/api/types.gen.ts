@@ -396,16 +396,11 @@ export interface BotStreamState {
 
 export interface BotStreamCard {
   id: string;
-  kind: string;
-  title: string;
-  resourceUri?: string;
+  server: string;
+  resourceUri: string;
   toolName?: string;
-  appUrl?: string;
+  appUrl: string;
   structuredContent?: Record<string, unknown> | undefined;
-  pagePath?: string;
-  pageName?: string;
-  excerpt?: string;
-  url?: string;
 }
 
 export interface BotStreamMessage {

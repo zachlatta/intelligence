@@ -233,8 +233,8 @@ The hierarchy is hosts > workspaces > agents:
   models, each a fixed provider/model or a model group (`model_group_id`, `bg_model_group_id`), runtime `paseo` or `container`, host, repository, `pdw_capabilities`, notify policy,
   quiet hours, who made it), `bot_files` (each bot's own files, siloed per bot, with SHA-256 and
   provenance `origin_class`) and `bot_file_revisions` (append-only history of every write and
-  delete), `bot_threads`, `bot_messages`, `bot_message_cards` (structured inline MCP App and Living
-  Page preview cards attached to bot replies; never holds presigned `embedURL`s), `bot_turns` (serialized execution turns),
+  delete), `bot_threads`, `bot_messages`, `bot_mcp_app_invocations` (standard MCP App tool
+  invocations captured from bot turns; never holds presigned `embedURL`s), `bot_turns` (serialized execution turns),
   `bot_routines` and `bot_routine_firings`, `bot_reads` (each bot's read cursor: the newest
   `bot_messages.id` the account has read), with the views `bot_status` (its `unread_count`: the
   bot's replies past that cursor) and `bot_routine_status`; `agent_approval_token_uses.bot_id` names the bot an agent token touched: Bots, below.
@@ -5249,8 +5249,8 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `POST /api/bots/{id}/turns/{tid}/cancel` | owner, token `launch`/`input` | cancel an unfinished turn |
 | `POST /api/bot-turns/{id}/reply` `{"text"}` | the turn's host | post the bot's reply to the turn's thread (`replied`, outcome `replied`) |
 | `POST /api/bot-turns/{id}/delegate` `{"to", "text"}` | the turn's host (primary bot only) | 201 delegate a task from the primary bot's active turn to another live bot (`origin_class = 'bot'`, depth-1 guarded, at most 5 per turn) |
-| `POST /api/bot-turns/{id}/cards` | the turn's host | 201 attach an inline MCP App (`proposalId`, `signoffRunId`, `scheduleId`, `agentTokenId`, or generic `mcpApp`) or Living Page (`pagePath`) card to the turn's reply (`bot_message_cards`, capped at 6 per message) |
-| `GET /api/bots/mcp-app` (`?uri=` or `?card=`) | owner | serve the sandboxed HTML for an inline MCP App card (`ui://intelligence/review` from the built-in bundle, or a generic card's HTML under an opaque-origin CSP `sandbox allow-scripts allow-forms; img-src data:`) |
+| `GET /api/bots/mcp/resource` (`?server=&uri=`) | owner | standard MCP `resources/read` proxy for Bot Chat MCP Apps (`ui://intelligence/review` in-process, or `ui://...` from PDW MCP under an opaque-origin CSP `sandbox allow-scripts allow-forms; img-src data:`) |
+| `POST /api/bots/mcp/tools/call` | owner | standard MCP Apps Host `tools/call` proxy for app-visible read-only tools (`query` for Intelligence via read-only `/api/sql`, or PDW tools verified as `readOnlyHint` + `visibility: ["app"]`) |
 | `POST /api/bot-turns/{id}/quiet` `{"summary"?}` | the turn's host | outcome `no_change`, nothing posted |
 | `POST /api/bot-turns/{id}/notify` `{"title", "body", "urgency"}` | the turn's host | a `bot_alert` `notification_events` row (conversation `bot-<id>`, link `/bots/<slug>`) and a Web Push, unless the notify policy or quiet hours hold it back (`{"notified": false, "reason"}`); at most 5 a turn (429) |
 | `GET /api/bot-turns/{id}/files` (`?path=`, `?q=`, `?prefix=`), `POST` `{"op": "list"\|"read"\|"search"\|"write"\|"delete", ...}` | the turn's host | its own bot's files |
@@ -5289,16 +5289,17 @@ the account's read-only role, writing only through the routes above:
   its tool steps (the newest named, the rest behind it); the posted reply takes its place. A
   message's attachments show where its references were: an image as a preview that opens the full
   image, any other file as its name, which downloads it; the page reads their bytes through
-  `/api/sql` (`attachments`), a file's only when it is downloaded. Inline cards (`bot_message_cards`)
-  render below bot replies: `mcp_app` cards mount inside a native MCP Apps host (`ts/bots/mcp_host.ts`,
-  `io.modelcontextprotocol/ui`, protocol `2026-01-26`) serving `ui://intelligence/review` from
-  `GET /api/bots/mcp-app` with freshly minted presigned `embedURL`s on read (never stored in
-  Postgres), read-only `query` forwarding over `/api/sql` and `ui/message` thread replies for
-  first-party review cards only (generic cards run in an opaque-origin sandbox with no `tools/call`,
-  no `ui/message`, `img-src data:` only, and user confirmation before opening external links);
-  `page` cards render clickable Living Page previews (auto-attached when a turn writes `pages/*.md`
-  or `bot_workspace_collect` updates one) that open the formatted page in a slide-over Pages drawer
-  with a direct permalink to `/bots/{slug}/pages/{name}`. Its composer (Enter sends, Shift+Enter
+  `/api/sql` (`attachments`), a file's only when it is downloaded. Standard MCP App invocations
+  (`bot_mcp_app_invocations`, captured automatically when a turn calls an MCP tool whose definition
+  or result advertises `_meta.ui.resourceUri`) mount inline under bot replies inside a pure native
+  MCP Apps Host (`ts/bots/mcp_host.ts`, `io.modelcontextprotocol/ui`, protocol `2026-01-26`),
+  fetching `ui://` resources from `GET /api/bots/mcp/resource` with freshly minted presigned
+  `embedURL`s on read (never stored in Postgres). First-party `ui://intelligence/review` apps
+  forward read-only `query` calls through `/api/sql` and `ui/message` thread replies; external /
+  PDW MCP Apps run in an opaque-origin sandbox (`sandbox="allow-scripts allow-forms"`), forward
+  `tools/call` strictly to app-visible read-only tools via `POST /api/bots/mcp/tools/call`, and
+  confirm before opening external links. Living Pages stay accessible from the Living Page pills
+  above chat, the slide-over Workspace drawer, and `/bots/{slug}/pages/{name}` permalinks. Its composer (Enter sends, Shift+Enter
   adds a new line, ⌘/Ctrl+Enter also sends; on touch-only devices Enter keeps its newline; with the
   shared file and image picker: **＋ Attach**, drop or paste, with or without words, and dictation
   where it is set up) posts to `.../messages`; New thread starts

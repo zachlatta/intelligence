@@ -1,174 +1,80 @@
 package bot
 
 import (
+	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 )
 
-// Card kinds and limits for structured inline cards on bot messages.
+// Standard MCP Apps (io.modelcontextprotocol/ui, protocol 2026-01-26) captured from bot turns.
 const (
-	CardKindMCPApp      = "mcp_app"
-	CardKindPage        = "page"
-	MCPReviewAppURI     = "ui://intelligence/review"
-	MaxCardsPerMessage  = 6
-	maxCardPayloadBytes = 256 << 10
-	maxCardTitleRunes   = 200
-	maxCardExcerptRunes = 180
+	MCPServerIntelligence = "intelligence"
+	MCPServerPDW          = "pdw"
+	MCPReviewAppURI       = "ui://intelligence/review"
+	MaxMCPAppsPerMessage  = 6
+	maxMCPAppResultBytes  = 256 << 10
 )
 
-// MessageCard is one structured card attached to a bot message (or staged on a turn until its
-// reply is posted). Presigned embedURLs are never stored in Payload.
-type MessageCard struct {
+// MCPAppInvocation is one standard MCP App tool invocation captured from a bot turn's transcript
+// and attached to its reply message. Presigned embedURLs are never stored in ToolResult.
+type MCPAppInvocation struct {
 	ID          string          `json:"id"`
 	Account     int64           `json:"-"`
 	BotID       string          `json:"botId"`
 	ThreadID    string          `json:"threadId"`
 	MessageID   *int64          `json:"messageId,omitempty"`
 	TurnID      string          `json:"turnId,omitempty"`
-	Kind        string          `json:"kind"`
-	Title       string          `json:"title"`
-	ResourceURI string          `json:"resourceUri,omitempty"`
-	ToolName    string          `json:"toolName,omitempty"`
-	Payload     json.RawMessage `json:"payload"`
+	Server      string          `json:"server"`
+	ResourceURI string          `json:"resourceUri"`
+	ToolName    string          `json:"toolName"`
+	ToolResult  json.RawMessage `json:"toolResult"`
 	CreatedAt   time.Time       `json:"createdAt"`
 }
 
-// MCPAppCardInput attaches a generic MCP App card (for example a PDW MCP App tool result).
-type MCPAppCardInput struct {
-	ResourceURI string          `json:"resourceUri"`
-	ToolName    string          `json:"toolName"`
-	Title       string          `json:"title,omitempty"`
-	ToolResult  json.RawMessage `json:"toolResult,omitempty"`
-	HTML        string          `json:"html,omitempty"`
-	Server      string          `json:"server,omitempty"`
-}
+const mcpAppColumns = `id::text, account_id, bot_id::text, thread_id::text, message_id, coalesce(turn_id::text, ''), server, resource_uri, tool_name, tool_result, created_at`
 
-// TurnCardInput is POST /api/bot-turns/{id}/cards: attach one MCP App review card, generic MCP App
-// card, or Living Page preview card to the turn's message.
-type TurnCardInput struct {
-	ProposalID   string           `json:"proposalId,omitempty"`
-	SignoffRunID string           `json:"signoffRunId,omitempty"`
-	ScheduleID   string           `json:"scheduleId,omitempty"`
-	AgentTokenID string           `json:"agentTokenId,omitempty"`
-	MCPApp       *MCPAppCardInput `json:"mcpApp,omitempty"`
-	PagePath     string           `json:"pagePath,omitempty"`
-	Title        string           `json:"title,omitempty"`
-}
-
-const cardColumns = `id::text, account_id, bot_id::text, thread_id::text, message_id, coalesce(turn_id::text, ''), kind, title, resource_uri, tool_name, payload, created_at`
-
-func scanCard(row pgx.Row) (MessageCard, error) {
-	var c MessageCard
-	err := row.Scan(&c.ID, &c.Account, &c.BotID, &c.ThreadID, &c.MessageID, &c.TurnID, &c.Kind, &c.Title, &c.ResourceURI, &c.ToolName, &c.Payload, &c.CreatedAt)
+func scanMCPApp(row pgx.Row) (MCPAppInvocation, error) {
+	var inv MCPAppInvocation
+	err := row.Scan(&inv.ID, &inv.Account, &inv.BotID, &inv.ThreadID, &inv.MessageID, &inv.TurnID, &inv.Server, &inv.ResourceURI, &inv.ToolName, &inv.ToolResult, &inv.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return c, ErrNotFound
+		return inv, ErrNotFound
 	}
-	return c, err
+	return inv, err
 }
 
 var (
-	refPrefixRe  = regexp.MustCompile(`^[0-9a-f-]{1,36}$`)
-	pageSlugRe   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$`)
-	mcpAppURIRe  = regexp.MustCompile(`^ui://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+$`)
-	replyLinkRe  = regexp.MustCompile(`(?i)/(workflow-proposals|workflow-runs|schedules)/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})|/agent-tokens(?:#token-|/)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})`)
-	mdHeadingRe  = regexp.MustCompile(`^\s*#\s+(.+?)\s*#*\s*$`)
-	mdSyntaxRe   = regexp.MustCompile("[`*_~\\[\\]]+")
-	mdLinkTextRe = regexp.MustCompile(`\[([^\]]+)\]\([^)]+\)`)
+	mcpAppURIRe = regexp.MustCompile(`^ui://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+$`)
+	// intelligenceMCPAppTools are the Intelligence MCP server tools whose tools/list definitions
+	// advertise _meta.ui.resourceUri = "ui://intelligence/review".
+	intelligenceMCPAppTools = []string{
+		"propose_mutation",
+		"workflow_prefill",
+		"show_proposal",
+		"show_schedule",
+		"show_agent_token",
+		"show_signoff",
+	}
+	nonMCPDetailTypes = map[string]bool{
+		"read":           true,
+		"write":          true,
+		"edit":           true,
+		"search":         true,
+		"fetch":          true,
+		"sub_agent":      true,
+		"plain_text":     true,
+		"plan":           true,
+		"worktree_setup": true,
+	}
 )
-
-// LivingPageName returns the page slug when path is pages/<name>.md, else "".
-func LivingPageName(path string) string {
-	rest, ok := strings.CutPrefix(path, "pages/")
-	if !ok {
-		return ""
-	}
-	name, ok := strings.CutSuffix(rest, ".md")
-	if !ok || !pageSlugRe.MatchString(name) {
-		return ""
-	}
-	return name
-}
-
-func normalizePagePath(raw string) (string, error) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return "", bad("page path is required")
-	}
-	if !strings.Contains(raw, "/") {
-		if !strings.HasSuffix(raw, ".md") {
-			raw += ".md"
-		}
-		raw = "pages/" + raw
-	}
-	clean, err := CleanPath(raw)
-	if err != nil {
-		return "", err
-	}
-	if LivingPageName(clean) == "" {
-		return "", bad("page must be under pages/<name>.md")
-	}
-	return clean, nil
-}
-
-// PageCardTitleAndExcerpt extracts a short display title (first # Heading or humanized page name)
-// and a plain-text excerpt from a Living Page's Markdown content.
-func PageCardTitleAndExcerpt(pageName, content string) (title, excerpt string) {
-	var bodyLines []string
-	inCode := false
-	for _, raw := range strings.Split(content, "\n") {
-		line := strings.TrimSpace(raw)
-		if strings.HasPrefix(line, "```") {
-			inCode = !inCode
-			continue
-		}
-		if inCode || line == "" {
-			continue
-		}
-		if title == "" {
-			if m := mdHeadingRe.FindStringSubmatch(line); m != nil {
-				title = clipRunes(cleanMarkdownLine(m[1]), maxCardTitleRunes)
-				continue
-			}
-		}
-		if strings.HasPrefix(line, "#") {
-			continue
-		}
-		cleaned := cleanMarkdownLine(line)
-		if cleaned != "" {
-			bodyLines = append(bodyLines, cleaned)
-			if utf8.RuneCountInString(strings.Join(bodyLines, " ")) >= maxCardExcerptRunes {
-				break
-			}
-		}
-	}
-	if title == "" {
-		title = strings.ReplaceAll(strings.ReplaceAll(pageName, "-", " "), "_", " ")
-		title = clipRunes(strings.TrimSpace(title), maxCardTitleRunes)
-	}
-	excerpt = clipRunes(strings.Join(bodyLines, " "), maxCardExcerptRunes)
-	return title, excerpt
-}
-
-func cleanMarkdownLine(s string) string {
-	s = strings.TrimLeft(s, ">-*+ ")
-	s = mdLinkTextRe.ReplaceAllString(s, "$1")
-	s = mdSyntaxRe.ReplaceAllString(s, "")
-	return strings.Join(strings.Fields(s), " ")
-}
-
-func clipRunes(s string, max int) string {
-	if utf8.RuneCountInString(s) <= max {
-		return s
-	}
-	return string([]rune(s)[:max-1]) + "…"
-}
 
 // StripEmbedURLs removes any embedURL/embedUrl/embed_url fields recursively from JSON so
 // presigned tokens are never persisted in Postgres.
@@ -211,178 +117,281 @@ func stripEmbedValue(v any) any {
 	}
 }
 
-func pageCardPayload(botSlug, path, content string) (title string, payload json.RawMessage) {
-	pageName := LivingPageName(path)
-	title, excerpt := PageCardTitleAndExcerpt(pageName, content)
-	b, _ := json.Marshal(map[string]any{
-		"path":     path,
-		"pageName": pageName,
-		"title":    title,
-		"excerpt":  excerpt,
-		"url":      "/bots/" + botSlug + "/pages/" + pageName,
-	})
-	return title, b
-}
-
-// AttachTurnCard explicitly attaches a structured card (Intelligence review target, generic MCP
-// App, or Living Page) to the turn host is running. If the turn has already posted a bot reply,
-// the card attaches to that message; otherwise it is staged on the turn and bound when the reply
-// is posted.
-func (s *Store) AttachTurnCard(ctx context.Context, account int64, host, turnID string, in TurnCardInput) (MessageCard, error) {
-	count := 0
-	for _, set := range []bool{
-		strings.TrimSpace(in.ProposalID) != "",
-		strings.TrimSpace(in.SignoffRunID) != "",
-		strings.TrimSpace(in.ScheduleID) != "",
-		strings.TrimSpace(in.AgentTokenID) != "",
-		in.MCPApp != nil,
-		strings.TrimSpace(in.PagePath) != "",
-	} {
-		if set {
-			count++
-		}
-	}
-	if count != 1 {
-		return MessageCard{}, bad("specify exactly one of proposalId, signoffRunId, scheduleId, agentTokenId, mcpApp or pagePath")
-	}
-
-	var out MessageCard
-	_, err := s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
-		msgID, err := latestTurnBotMessageID(ctx, tx, t.ID)
-		if err != nil {
-			return err
-		}
-		var spec cardInsertSpec
-		switch {
-		case strings.TrimSpace(in.ProposalID) != "":
-			id, title, err := resolveAccountProposal(ctx, tx, account, in.ProposalID)
-			if err != nil {
-				return err
-			}
-			spec = reviewCardSpec("proposal", id, "show_proposal", firstNonEmpty(in.Title, title, "Workflow proposal"))
-		case strings.TrimSpace(in.SignoffRunID) != "":
-			id, title, err := resolveAccountRun(ctx, tx, account, in.SignoffRunID)
-			if err != nil {
-				return err
-			}
-			spec = reviewCardSpec("signoff", id, "show_signoff", firstNonEmpty(in.Title, title, "Run sign-off"))
-		case strings.TrimSpace(in.ScheduleID) != "":
-			id, title, err := resolveAccountSchedule(ctx, tx, account, in.ScheduleID)
-			if err != nil {
-				return err
-			}
-			spec = reviewCardSpec("schedule", id, "show_schedule", firstNonEmpty(in.Title, title, "Workflow schedule"))
-		case strings.TrimSpace(in.AgentTokenID) != "":
-			id, title, err := resolveAccountAgentToken(ctx, tx, account, in.AgentTokenID)
-			if err != nil {
-				return err
-			}
-			spec = reviewCardSpec("agent_token", id, "show_agent_token", firstNonEmpty(in.Title, title, "Agent token request"))
-		case strings.TrimSpace(in.PagePath) != "":
-			p, err := normalizePagePath(in.PagePath)
-			if err != nil {
-				return err
-			}
-			var content, slug string
-			if err := tx.QueryRow(ctx, `SELECT f.content, b.slug FROM bot_files f JOIN bots b ON b.id = f.bot_id
-				WHERE f.bot_id = $1 AND f.path = $2`, t.BotID, p).Scan(&content, &slug); err != nil {
-				if errors.Is(err, pgx.ErrNoRows) {
-					return ErrNotFound
-				}
-				return err
-			}
-			title, payload := pageCardPayload(slug, p, content)
-			if t := strings.TrimSpace(in.Title); t != "" {
-				title = clipRunes(t, maxCardTitleRunes)
-			}
-			spec = cardInsertSpec{Kind: CardKindPage, Title: title, Payload: payload, DedupKey: "page:" + p}
-		case in.MCPApp != nil:
-			s, err := genericMCPAppSpec(*in.MCPApp, in.Title)
-			if err != nil {
-				return err
-			}
-			spec = s
-		}
-		card, err := insertCardTx(ctx, tx, account, *t, msgID, spec, now)
-		if err != nil {
-			return err
-		}
-		out = card
-		return nil
-	})
-	return out, err
-}
-
-type cardInsertSpec struct {
-	Kind        string
-	Title       string
+// ExtractedMCPApp is a standard MCP App invocation parsed from one transcript tool_call entry.
+type ExtractedMCPApp struct {
+	Server      string
 	ResourceURI string
 	ToolName    string
-	Payload     json.RawMessage
-	DedupKey    string
+	ToolResult  json.RawMessage
 }
 
-func reviewCardSpec(targetKind, targetID, toolName, title string) cardInsertSpec {
-	payload, _ := json.Marshal(map[string]any{
-		"targetKind": targetKind,
-		"targetId":   targetID,
-	})
-	return cardInsertSpec{
-		Kind:        CardKindMCPApp,
-		Title:       clipRunes(strings.TrimSpace(title), maxCardTitleRunes),
-		ResourceURI: MCPReviewAppURI,
-		ToolName:    toolName,
-		Payload:     payload,
-		DedupKey:    "review:" + targetKind + ":" + targetID,
+// ExtractMCPAppFromToolCall inspects one transcript_entries.item JSON (kind = 'tool_call') and
+// returns a standard MCP App invocation when the tool call (either a direct MCP tool call or a
+// `pdw call <tool>` shell invocation) advertises _meta.ui.resourceUri or invokes one of
+// Intelligence's review MCP App tools.
+func ExtractMCPAppFromToolCall(item []byte) (ExtractedMCPApp, bool) {
+	var it struct {
+		Name   string          `json:"name"`
+		Status string          `json:"status"`
+		Error  json.RawMessage `json:"error"`
+		Detail struct {
+			Type     string          `json:"type"`
+			Command  string          `json:"command"`
+			ToolName string          `json:"toolName"`
+			Output   json.RawMessage `json:"output"`
+		} `json:"detail"`
 	}
-}
+	if json.Unmarshal(item, &it) != nil {
+		return ExtractedMCPApp{}, false
+	}
+	if strings.EqualFold(it.Status, "failed") || strings.EqualFold(it.Status, "error") || strings.EqualFold(it.Status, "running") {
+		return ExtractedMCPApp{}, false
+	}
+	if len(it.Error) > 0 && string(it.Error) != "null" && string(it.Error) != `""` {
+		return ExtractedMCPApp{}, false
+	}
 
-func genericMCPAppSpec(in MCPAppCardInput, fallbackTitle string) (cardInsertSpec, error) {
-	uri := strings.TrimSpace(in.ResourceURI)
-	if uri == "" || len(uri) > 500 || !mcpAppURIRe.MatchString(uri) {
-		return cardInsertSpec{}, bad("mcpApp.resourceUri must be a valid ui:// URI")
+	var toolName string
+	var viaPDW bool
+	if it.Detail.Type == "shell" {
+		name, ok := parsePDWCallTool(it.Detail.Command)
+		if !ok {
+			return ExtractedMCPApp{}, false
+		}
+		toolName = name
+		viaPDW = true
+	} else {
+		if nonMCPDetailTypes[it.Detail.Type] {
+			return ExtractedMCPApp{}, false
+		}
+		toolName = strings.TrimSpace(cmp.Or(it.Detail.ToolName, it.Name))
+		if toolName == "" {
+			return ExtractedMCPApp{}, false
+		}
 	}
-	if uri == MCPReviewAppURI {
-		return cardInsertSpec{}, bad("use proposalId, signoffRunId, scheduleId or agentTokenId for %s cards", MCPReviewAppURI)
+
+	obj, ok := parseToolOutputObject(it.Detail.Output)
+	if !ok {
+		return ExtractedMCPApp{}, false
 	}
-	toolName := strings.TrimSpace(in.ToolName)
+	if isErr, _ := obj["isError"].(bool); isErr {
+		return ExtractedMCPApp{}, false
+	}
+
+	resourceURI, metaServer, structured := extractMCPAppPayload(obj)
+	if resourceURI == "" && isIntelligenceReviewTool(toolName) {
+		resourceURI = MCPReviewAppURI
+	}
+	if resourceURI == "" || len(resourceURI) > 500 || !mcpAppURIRe.MatchString(resourceURI) {
+		return ExtractedMCPApp{}, false
+	}
+
+	server := inferMCPServer(resourceURI, metaServer, toolName, viaPDW)
 	if len(toolName) > 200 {
-		return cardInsertSpec{}, bad("mcpApp.toolName is too long")
+		toolName = toolName[:200]
 	}
-	title := clipRunes(firstNonEmpty(in.Title, fallbackTitle, toolName, uri), maxCardTitleRunes)
-	payloadMap := map[string]any{}
-	if len(strings.TrimSpace(string(in.ToolResult))) > 0 {
-		if !json.Valid(in.ToolResult) {
-			return cardInsertSpec{}, bad("mcpApp.toolResult must be valid JSON")
-		}
-		payloadMap["toolResult"] = json.RawMessage(StripEmbedURLs(in.ToolResult))
+	if len(server) > 100 {
+		server = server[:100]
 	}
-	if strings.TrimSpace(in.HTML) != "" {
-		if !utf8Valid(in.HTML) {
-			return cardInsertSpec{}, bad("mcpApp.html must be valid UTF-8")
-		}
-		payloadMap["html"] = in.HTML
-	}
-	if s := strings.TrimSpace(in.Server); s != "" {
-		if len(s) > 100 {
-			return cardInsertSpec{}, bad("mcpApp.server is too long")
-		}
-		payloadMap["server"] = s
-	}
-	b, err := json.Marshal(payloadMap)
+	rawResult, err := json.Marshal(structured)
 	if err != nil {
-		return cardInsertSpec{}, err
+		return ExtractedMCPApp{}, false
 	}
-	if len(b) > maxCardPayloadBytes {
-		return cardInsertSpec{}, bad("card payload exceeds %d bytes", maxCardPayloadBytes)
+	sanitized := StripEmbedURLs(rawResult)
+	if len(sanitized) > maxMCPAppResultBytes {
+		return ExtractedMCPApp{}, false
 	}
-	return cardInsertSpec{
-		Kind:        CardKindMCPApp,
-		Title:       title,
-		ResourceURI: uri,
+	return ExtractedMCPApp{
+		Server:      server,
+		ResourceURI: resourceURI,
 		ToolName:    toolName,
-		Payload:     b,
-	}, nil
+		ToolResult:  sanitized,
+	}, true
+}
+
+// parsePDWCallTool extracts <tool> from a shell command that invokes `pdw call <tool> ...`.
+func parsePDWCallTool(command string) (string, bool) {
+	// Split on shell command separators and inspect each pipeline segment.
+	segments := strings.FieldsFunc(command, func(r rune) bool {
+		return r == ';' || r == '\n' || r == '&' || r == '|'
+	})
+	for _, seg := range segments {
+		fields := strings.Fields(seg)
+		for len(fields) > 0 && strings.Contains(fields[0], "=") {
+			fields = fields[1:]
+		}
+		if len(fields) < 3 {
+			continue
+		}
+		prog := fields[0]
+		if i := strings.LastIndex(prog, "/"); i >= 0 {
+			prog = prog[i+1:]
+		}
+		if prog != "pdw" || fields[1] != "call" {
+			continue
+		}
+		for _, tok := range fields[2:] {
+			if strings.HasPrefix(tok, "-") {
+				continue
+			}
+			clean := strings.Trim(tok, `"'`)
+			if clean != "" {
+				return clean, true
+			}
+		}
+	}
+	return "", false
+}
+
+// parseToolOutputObject parses detail.output (either a JSON object or a JSON string holding a
+// JSON object, such as shell stdout from `pdw call`).
+func parseToolOutputObject(raw json.RawMessage) (map[string]any, bool) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return nil, false
+	}
+	var asStr string
+	if strings.HasPrefix(trimmed, `"`) && json.Unmarshal(raw, &asStr) == nil {
+		trimmed = strings.TrimSpace(asStr)
+	}
+	if !strings.HasPrefix(trimmed, "{") {
+		return nil, false
+	}
+	var obj map[string]any
+	if json.Unmarshal([]byte(trimmed), &obj) != nil || obj == nil {
+		return nil, false
+	}
+	return obj, true
+}
+
+// extractMCPAppPayload extracts (_meta.ui.resourceUri, _meta.ui.server, structuredContent) from a
+// standard MCP CallToolResult or direct JSON tool result.
+func extractMCPAppPayload(obj map[string]any) (resourceURI, metaServer string, structured map[string]any) {
+	resourceURI, metaServer = readMetaUI(obj)
+	if sc, ok := obj["structuredContent"].(map[string]any); ok && sc != nil {
+		structured = sc
+		if resourceURI == "" {
+			resourceURI, metaServer = readMetaUI(sc)
+		}
+		return resourceURI, metaServer, structured
+	}
+	// If the result uses MCP content[] text blocks, try parsing the first JSON object text block.
+	if content, ok := obj["content"].([]any); ok {
+		for _, item := range content {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			if typ, _ := m["type"].(string); typ != "text" {
+				continue
+			}
+			text, _ := m["text"].(string)
+			text = strings.TrimSpace(text)
+			if !strings.HasPrefix(text, "{") {
+				continue
+			}
+			var inner map[string]any
+			if json.Unmarshal([]byte(text), &inner) == nil && inner != nil {
+				if resourceURI == "" {
+					resourceURI, metaServer = readMetaUI(inner)
+				}
+				if sc, ok := inner["structuredContent"].(map[string]any); ok && sc != nil {
+					return resourceURI, metaServer, sc
+				}
+				return resourceURI, metaServer, inner
+			}
+		}
+	}
+	return resourceURI, metaServer, obj
+}
+
+func readMetaUI(obj map[string]any) (resourceURI, server string) {
+	meta, _ := obj["_meta"].(map[string]any)
+	if meta == nil {
+		return "", ""
+	}
+	ui, _ := meta["ui"].(map[string]any)
+	if ui == nil {
+		return "", ""
+	}
+	if uri, ok := ui["resourceUri"].(string); ok {
+		resourceURI = strings.TrimSpace(uri)
+	}
+	if srv, ok := ui["server"].(string); ok {
+		server = strings.TrimSpace(srv)
+	}
+	return resourceURI, server
+}
+
+func isIntelligenceReviewTool(name string) bool {
+	for _, base := range intelligenceMCPAppTools {
+		if name == base {
+			return true
+		}
+		if strings.HasSuffix(name, base) {
+			prefix := name[:len(name)-len(base)]
+			last := prefix[len(prefix)-1]
+			if last == '_' || last == '.' || last == ':' || last == '/' {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func inferMCPServer(resourceURI, metaServer, toolName string, viaPDW bool) string {
+	if resourceURI == MCPReviewAppURI {
+		return MCPServerIntelligence
+	}
+	if metaServer != "" {
+		return strings.ToLower(metaServer)
+	}
+	if viaPDW || strings.HasPrefix(toolName, "pdw__") || strings.HasPrefix(toolName, "mcp__pdw__") || strings.HasPrefix(resourceURI, "ui://pdw/") {
+		return MCPServerPDW
+	}
+	if u, err := url.Parse(resourceURI); err == nil && u.Host != "" {
+		return strings.ToLower(u.Host)
+	}
+	return ""
+}
+
+// ReviewTargetFromResult identifies the Intelligence review target (proposal, signoff, schedule,
+// agent_token, or ask) referenced by a ui://intelligence/review tool_result.
+func ReviewTargetFromResult(raw json.RawMessage) (kind, id string) {
+	var m map[string]any
+	if json.Unmarshal(raw, &m) != nil || m == nil {
+		return "", ""
+	}
+	str := func(k string) string {
+		s, _ := m[k].(string)
+		return strings.TrimSpace(s)
+	}
+	idVal := strings.ToLower(str("id"))
+	switch {
+	case str("signoffURL") != "" && uuidRe.MatchString(idVal):
+		return "signoff", idVal
+	case str("agentTokenURL") != "" && uuidRe.MatchString(idVal):
+		return "agent_token", idVal
+	case str("scheduleURL") != "" && uuidRe.MatchString(idVal):
+		return "schedule", idVal
+	case str("approvalURL") != "" && uuidRe.MatchString(idVal):
+		return "proposal", idVal
+	case str("target") == "proposal" && uuidRe.MatchString(strings.ToLower(str("proposalId"))):
+		return "proposal", strings.ToLower(str("proposalId"))
+	case str("target") == "ask" && uuidRe.MatchString(strings.ToLower(str("runId"))):
+		return "ask", strings.ToLower(str("runId"))
+	}
+	return "", ""
+}
+
+func invocationDedupKey(server, resourceURI, toolName string, toolResult json.RawMessage) string {
+	if server == MCPServerIntelligence && resourceURI == MCPReviewAppURI {
+		if kind, id := ReviewTargetFromResult(toolResult); kind != "" && id != "" {
+			return "intelligence:" + kind + ":" + id
+		}
+	}
+	h := sha256.Sum256(toolResult)
+	return server + ":" + resourceURI + ":" + toolName + ":" + hex.EncodeToString(h[:8])
 }
 
 func latestTurnBotMessageID(ctx context.Context, tx pgx.Tx, turnID string) (*int64, error) {
@@ -397,241 +406,118 @@ func latestTurnBotMessageID(ctx context.Context, tx pgx.Tx, turnID string) (*int
 	return &id, nil
 }
 
-func cardDedupKey(kind string, payload json.RawMessage) string {
-	var m map[string]any
-	if json.Unmarshal(payload, &m) != nil {
-		return ""
+// verifyAccountReviewTarget checks that an Intelligence review target belongs to account.
+// Cross-account IDs return false so a turn can never attach another account's target.
+func verifyAccountReviewTarget(ctx context.Context, tx pgx.Tx, account int64, kind, id string) (bool, error) {
+	var query string
+	switch kind {
+	case "proposal":
+		query = `SELECT 1 FROM workflow_proposals WHERE account_id = $1 AND id = $2::uuid`
+	case "signoff", "ask":
+		query = `SELECT 1 FROM workflow_runs WHERE account_id = $1 AND id = $2::uuid`
+	case "schedule":
+		query = `SELECT 1 FROM workflow_schedules WHERE account_id = $1 AND id = $2::uuid`
+	case "agent_token":
+		query = `SELECT 1 FROM agent_approval_tokens WHERE account_id = $1 AND id = $2::uuid`
+	default:
+		return false, nil
 	}
-	if kind == CardKindPage {
-		if p, ok := m["path"].(string); ok && p != "" {
-			return "page:" + p
-		}
+	var one int
+	err := tx.QueryRow(ctx, query, account, id).Scan(&one)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
 	}
-	if kind == CardKindMCPApp {
-		tk, _ := m["targetKind"].(string)
-		tid, _ := m["targetId"].(string)
-		if tk != "" && tid != "" {
-			return "review:" + tk + ":" + tid
-		}
-	}
-	return ""
+	return err == nil, err
 }
 
-// insertCardTx inserts a card (or updates an existing matching card for the same message/turn),
-// capping at MaxCardsPerMessage.
-func insertCardTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, msgID *int64, spec cardInsertSpec, now time.Time) (MessageCard, error) {
-	spec.Payload = StripEmbedURLs(spec.Payload)
-	var existing []MessageCard
-	var rows pgx.Rows
-	var err error
-	if msgID != nil {
-		rows, err = tx.Query(ctx, `SELECT `+cardColumns+` FROM bot_message_cards WHERE message_id = $1 ORDER BY created_at, id`, *msgID)
-	} else {
-		rows, err = tx.Query(ctx, `SELECT `+cardColumns+` FROM bot_message_cards WHERE turn_id = $1 AND message_id IS NULL ORDER BY created_at, id`, t.ID)
+// captureTurnMCPAppsTx scans turn t's transcript_entries (tool_call items since t's
+// transcript_seq) for standard MCP App tool invocations and records them on msgID in
+// bot_mcp_app_invocations (deduplicated, capped at MaxMCPAppsPerMessage, with presigned
+// embedURLs stripped). Returns true if any new invocation was inserted.
+func captureTurnMCPAppsTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, msgID int64, now time.Time) (bool, error) {
+	if t.Host == "" || t.AgentID == "" {
+		return false, nil
 	}
+	var seq int
+	if err := tx.QueryRow(ctx, `SELECT transcript_seq FROM bot_turns WHERE id = $1`, t.ID).Scan(&seq); err != nil {
+		return false, err
+	}
+	rows, err := tx.Query(ctx, `SELECT item FROM transcript_entries
+		WHERE host = $1 AND agent_id = $2 AND seq_start > $3 AND kind = 'tool_call'
+		ORDER BY seq_start ASC`, t.Host, t.AgentID, seq)
 	if err != nil {
-		return MessageCard{}, err
+		return false, err
 	}
-	existing, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (MessageCard, error) { return scanCard(r) })
-	if err != nil {
-		return MessageCard{}, err
-	}
-	if spec.DedupKey != "" {
-		for _, c := range existing {
-			if cardDedupKey(c.Kind, c.Payload) == spec.DedupKey {
-				if spec.Kind == CardKindPage {
-					return scanCard(tx.QueryRow(ctx, `UPDATE bot_message_cards SET title = $2, payload = $3 WHERE id = $1 RETURNING `+cardColumns,
-						c.ID, spec.Title, spec.Payload))
-				}
-				return c, nil
-			}
+	var items [][]byte
+	for rows.Next() {
+		var item []byte
+		if err := rows.Scan(&item); err != nil {
+			rows.Close()
+			return false, err
 		}
+		items = append(items, item)
 	}
-	if len(existing) >= MaxCardsPerMessage {
-		return MessageCard{}, bad("a message can have at most %d cards", MaxCardsPerMessage)
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return false, err
 	}
-	return scanCard(tx.QueryRow(ctx, `INSERT INTO bot_message_cards (account_id, bot_id, thread_id, message_id, turn_id, kind, title, resource_uri, tool_name, payload, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING `+cardColumns,
-		account, t.BotID, t.ThreadID, msgID, t.ID, spec.Kind, spec.Title, spec.ResourceURI, spec.ToolName, spec.Payload, now))
-}
+	if len(items) == 0 {
+		return false, nil
+	}
 
-// bindAndAutoAttachReplyCardsTx binds any staged cards from turn t to msgID, then scans body for
-// pending Intelligence proposals, waiting sign-offs, pending schedules, and pending agent tokens
-// belonging to the SAME account, attaching up to MaxCardsPerMessage total cards.
-func bindAndAutoAttachReplyCardsTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, msgID int64, body string, now time.Time) error {
-	if _, err := tx.Exec(ctx, `UPDATE bot_message_cards SET message_id = $1 WHERE turn_id = $2 AND message_id IS NULL`, msgID, t.ID); err != nil {
-		return err
+	existingRows, err := tx.Query(ctx, `SELECT `+mcpAppColumns+` FROM bot_mcp_app_invocations WHERE message_id = $1 ORDER BY created_at, id`, msgID)
+	if err != nil {
+		return false, err
 	}
-	type candidate struct{ kind, id string }
-	var cands []candidate
-	seen := map[candidate]bool{}
-	for _, m := range replyLinkRe.FindAllStringSubmatch(body, -1) {
-		var c candidate
-		if m[3] != "" {
-			c = candidate{kind: "agent_token", id: strings.ToLower(m[3])}
-		} else {
-			id := strings.ToLower(m[2])
-			switch strings.ToLower(m[1]) {
-			case "workflow-proposals":
-				c = candidate{kind: "proposal", id: id}
-			case "workflow-runs":
-				c = candidate{kind: "signoff", id: id}
-			case "schedules":
-				c = candidate{kind: "schedule", id: id}
-			}
-		}
-		if c.kind != "" && !seen[c] {
-			seen[c] = true
-			cands = append(cands, c)
-		}
+	existing, err := pgx.CollectRows(existingRows, func(r pgx.CollectableRow) (MCPAppInvocation, error) { return scanMCPApp(r) })
+	if err != nil {
+		return false, err
 	}
-	for _, c := range cands {
-		spec, ok, err := resolvePendingAutoTarget(ctx, tx, account, c.kind, c.id)
-		if err != nil {
-			return err
-		}
+	seen := make(map[string]string, len(existing))
+	for _, inv := range existing {
+		seen[invocationDedupKey(inv.Server, inv.ResourceURI, inv.ToolName, inv.ToolResult)] = inv.ID
+	}
+	count := len(existing)
+	added := false
+
+	for _, item := range items {
+		ext, ok := ExtractMCPAppFromToolCall(item)
 		if !ok {
 			continue
 		}
-		_, err = insertCardTx(ctx, tx, account, t, &msgID, spec, now)
-		if err != nil {
-			if Status(err) == 400 {
-				break // cap reached
+		if ext.Server == MCPServerIntelligence && ext.ResourceURI == MCPReviewAppURI {
+			kind, id := ReviewTargetFromResult(ext.ToolResult)
+			if kind == "" || id == "" {
+				continue
 			}
-			return err
+			owned, err := verifyAccountReviewTarget(ctx, tx, account, kind, id)
+			if err != nil {
+				return added, err
+			}
+			if !owned {
+				continue
+			}
 		}
+		key := invocationDedupKey(ext.Server, ext.ResourceURI, ext.ToolName, ext.ToolResult)
+		if existingID, dup := seen[key]; dup {
+			if _, err := tx.Exec(ctx, `UPDATE bot_mcp_app_invocations SET tool_name = $2, tool_result = $3 WHERE id = $1::uuid`,
+				existingID, ext.ToolName, ext.ToolResult); err != nil {
+				return added, err
+			}
+			continue
+		}
+		if count >= MaxMCPAppsPerMessage {
+			break
+		}
+		var newID string
+		if err := tx.QueryRow(ctx, `INSERT INTO bot_mcp_app_invocations (account_id, bot_id, thread_id, message_id, turn_id, server, resource_uri, tool_name, tool_result, created_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id::text`,
+			account, t.BotID, t.ThreadID, msgID, t.ID, ext.Server, ext.ResourceURI, ext.ToolName, ext.ToolResult, now).Scan(&newID); err != nil {
+			return added, err
+		}
+		seen[key] = newID
+		count++
+		added = true
 	}
-	return nil
-}
-
-// attachPageCardTx attaches (or updates) a Living Page preview card for path when path is
-// pages/<name>.md. It silently stops if the message already has MaxCardsPerMessage cards.
-func attachPageCardTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, msgID *int64, path, content string, now time.Time) (bool, error) {
-	if LivingPageName(path) == "" {
-		return false, nil
-	}
-	var slug string
-	if err := tx.QueryRow(ctx, `SELECT slug FROM bots WHERE id = $1`, t.BotID).Scan(&slug); err != nil {
-		return false, err
-	}
-	title, payload := pageCardPayload(slug, path, content)
-	spec := cardInsertSpec{Kind: CardKindPage, Title: title, Payload: payload, DedupKey: "page:" + path}
-	_, err := insertCardTx(ctx, tx, account, t, msgID, spec, now)
-	if err != nil {
-		if Status(err) == 400 {
-			return false, nil // cap reached
-		}
-		return false, err
-	}
-	return true, nil
-}
-
-// resolvePendingAutoTarget checks whether id belongs to account AND is currently pending/waiting
-// for a human decision. Cross-account IDs return ok=false without error.
-func resolvePendingAutoTarget(ctx context.Context, tx pgx.Tx, account int64, kind, id string) (cardInsertSpec, bool, error) {
-	switch kind {
-	case "proposal":
-		var summary string
-		err := tx.QueryRow(ctx, `SELECT summary FROM workflow_proposal_status
-			WHERE account_id = $1 AND id = $2::uuid AND effective_status = 'pending'`, account, id).Scan(&summary)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return cardInsertSpec{}, false, nil
-		}
-		if err != nil {
-			return cardInsertSpec{}, false, err
-		}
-		return reviewCardSpec("proposal", id, "show_proposal", firstNonEmpty(summary, "Workflow proposal")), true, nil
-	case "signoff":
-		var title string
-		err := tx.QueryRow(ctx, `SELECT coalesce(nullif(r.task_summary, ''), r.title)
-			FROM workflow_runs r
-			LEFT JOIN workflow_versions v ON v.workflow_id = r.workflow_id AND v.version = r.version
-			WHERE r.account_id = $1 AND r.id = $2::uuid
-			  AND (r.status = 'parked_signoff' OR (r.status = 'waiting' AND v.definition->'steps'->r.step->>'kind' = 'signoff'))`, account, id).Scan(&title)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return cardInsertSpec{}, false, nil
-		}
-		if err != nil {
-			return cardInsertSpec{}, false, err
-		}
-		return reviewCardSpec("signoff", id, "show_signoff", firstNonEmpty(title, "Run sign-off")), true, nil
-	case "schedule":
-		var name string
-		err := tx.QueryRow(ctx, `SELECT name FROM workflow_schedules
-			WHERE account_id = $1 AND id = $2::uuid AND (status = 'pending_approval' OR (status = 'paused' AND approved_at IS NULL))`, account, id).Scan(&name)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return cardInsertSpec{}, false, nil
-		}
-		if err != nil {
-			return cardInsertSpec{}, false, err
-		}
-		return reviewCardSpec("schedule", id, "show_schedule", firstNonEmpty(name, "Workflow schedule")), true, nil
-	case "agent_token":
-		var reason string
-		err := tx.QueryRow(ctx, `SELECT reason FROM agent_approval_token_status
-			WHERE account_id = $1 AND id = $2::uuid AND effective_status = 'pending'`, account, id).Scan(&reason)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return cardInsertSpec{}, false, nil
-		}
-		if err != nil {
-			return cardInsertSpec{}, false, err
-		}
-		return reviewCardSpec("agent_token", id, "show_agent_token", firstNonEmpty(reason, "Agent token request")), true, nil
-	}
-	return cardInsertSpec{}, false, nil
-}
-
-func resolveAccountTarget(ctx context.Context, tx pgx.Tx, query, label string, account int64, rawRef string) (string, string, error) {
-	ref := strings.ToLower(strings.TrimSpace(rawRef))
-	if !refPrefixRe.MatchString(ref) {
-		return "", "", bad("%s id must be a UUID or prefix", label)
-	}
-	rows, err := tx.Query(ctx, query, account, ref)
-	if err != nil {
-		return "", "", err
-	}
-	type match struct{ id, title string }
-	found, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (match, error) {
-		var m match
-		return m, r.Scan(&m.id, &m.title)
-	})
-	if err != nil {
-		return "", "", err
-	}
-	switch {
-	case len(found) == 0:
-		return "", "", ErrNotFound
-	case len(found) > 1 && found[0].id != ref:
-		return "", "", bad("%s id %q matches more than one item; use a longer prefix", label, ref)
-	}
-	return found[0].id, found[0].title, nil
-}
-
-func resolveAccountProposal(ctx context.Context, tx pgx.Tx, account int64, ref string) (string, string, error) {
-	return resolveAccountTarget(ctx, tx, `SELECT id::text, summary FROM workflow_proposal_status
-		WHERE account_id = $1 AND id::text LIKE $2 || '%' ORDER BY (id::text = $2) DESC, created_at DESC LIMIT 2`, "proposal", account, ref)
-}
-
-func resolveAccountRun(ctx context.Context, tx pgx.Tx, account int64, ref string) (string, string, error) {
-	return resolveAccountTarget(ctx, tx, `SELECT id::text, coalesce(nullif(task_summary, ''), title) FROM workflow_runs
-		WHERE account_id = $1 AND id::text LIKE $2 || '%' ORDER BY (id::text = $2) DESC, created_at DESC LIMIT 2`, "run", account, ref)
-}
-
-func resolveAccountSchedule(ctx context.Context, tx pgx.Tx, account int64, ref string) (string, string, error) {
-	return resolveAccountTarget(ctx, tx, `SELECT id::text, name FROM workflow_schedules
-		WHERE account_id = $1 AND id::text LIKE $2 || '%' ORDER BY (id::text = $2) DESC, created_at DESC LIMIT 2`, "schedule", account, ref)
-}
-
-func resolveAccountAgentToken(ctx context.Context, tx pgx.Tx, account int64, ref string) (string, string, error) {
-	return resolveAccountTarget(ctx, tx, `SELECT id::text, reason FROM agent_approval_token_status
-		WHERE account_id = $1 AND id::text LIKE $2 || '%' ORDER BY (id::text = $2) DESC, created_at DESC LIMIT 2`, "agent token", account, ref)
-}
-
-func firstNonEmpty(vals ...string) string {
-	for _, v := range vals {
-		if s := strings.TrimSpace(v); s != "" {
-			return s
-		}
-	}
-	return ""
+	return added, nil
 }

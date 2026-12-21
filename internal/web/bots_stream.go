@@ -604,16 +604,16 @@ func cardFingerprint(cards []botStreamCard) string {
 	for _, c := range cards {
 		b.WriteString(c.ID)
 		b.WriteByte(':')
-		b.WriteString(c.Title)
+		b.WriteString(c.ResourceURI)
 		b.WriteByte(';')
 	}
 	return b.String()
 }
 
-// refreshCards checks recent messages in this thread for cards added after the message was
-// streamed (for example after workspace collection attaches a Living Page card).
+// refreshCards checks recent messages in this thread for MCP App invocations captured after the
+// message was streamed (for example when trailing transcript entries settle at turn end).
 func (s *botPageStreamer) refreshCards(first bool) error {
-	rows, err := s.v.pool.Query(s.ctx, `SELECT DISTINCT message_id FROM bot_message_cards
+	rows, err := s.v.pool.Query(s.ctx, `SELECT DISTINCT message_id FROM bot_mcp_app_invocations
 		WHERE thread_id = $1 AND message_id IS NOT NULL AND message_id <= $2
 		ORDER BY message_id DESC LIMIT 20`, s.ref.Thread, s.cursor.eventID)
 	if err != nil {

@@ -879,17 +879,6 @@ func (e *Engine) collected(ctx context.Context, commandID string, c commandRow) 
 					return nil, err
 				default:
 					changed = true
-					if LivingPageName(p) != "" {
-						msgID, err := latestTurnBotMessageID(ctx, tx, t.ID)
-						if err != nil {
-							return nil, err
-						}
-						if msgID != nil {
-							if _, err := attachPageCardTx(ctx, tx, t.Account, t, msgID, p, f.Content, now); err != nil {
-								return nil, err
-							}
-						}
-					}
 				}
 			}
 			for _, p := range c.result.BotFiles.Deleted {
@@ -1102,7 +1091,7 @@ func takeFinalAnswer(ctx context.Context, tx pgx.Tx, account int64, t Turn, now 
 		VALUES ($1, $2, $3, 'bot', $4, $5, $6, $7, $8) RETURNING id`, account, t.BotID, t.ThreadID, a.Origin, a.Name, text, t.ID, now).Scan(&msgID); err != nil {
 		return "", err
 	}
-	if err := bindAndAutoAttachReplyCardsTx(ctx, tx, account, t, msgID, text, now); err != nil {
+	if _, err := captureTurnMCPAppsTx(ctx, tx, account, t, msgID, now); err != nil {
 		return "", err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE bot_threads SET last_message_at = $2 WHERE id = $1`, t.ThreadID, now); err != nil {
@@ -1183,6 +1172,22 @@ func (e *Engine) settleTurn(ctx context.Context, account int64, id string) error
 				t.Outcome, t.Replied = o, o == "replied"
 				if err := publish(ctx, tx, account, t.BotID); err != nil {
 					return nil, err
+				}
+			}
+		} else if t.Replied && t.Host != "" && t.AgentID != "" {
+			msgID, err := latestTurnBotMessageID(ctx, tx, t.ID)
+			if err != nil {
+				return nil, err
+			}
+			if msgID != nil {
+				added, err := captureTurnMCPAppsTx(ctx, tx, account, t, *msgID, now)
+				if err != nil {
+					return nil, err
+				}
+				if added {
+					if err := publish(ctx, tx, account, t.BotID); err != nil {
+						return nil, err
+					}
 				}
 			}
 		}

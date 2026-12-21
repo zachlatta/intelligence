@@ -111,20 +111,10 @@
   .bot-attachment img { display: block; max-width: min(18rem, 100%); max-height: 14rem; border-radius: 4px; }
   .bot-attachment.image { flex-direction: column; align-items: flex-start; padding: .3rem; }
 
-  /* Inline MCP Apps & Living Page cards */
-  .bot-cards { display: flex; flex-direction: column; gap: .55rem; margin-top: .55rem; }
-  .bot-mcp-card { border-radius: var(--radius); overflow: hidden; }
+  /* Inline MCP Apps (flush, no double-nested borders) */
+  .bot-cards { display: flex; flex-direction: column; gap: .55rem; margin-top: .55rem; padding: 0; border: 0; background: transparent; }
+  .bot-mcp-card { margin: 0; padding: 0; border: 0; background: transparent; overflow: visible; }
   .bot-mcp-card iframe.mcp-app-frame { display: block; width: 100%; border: 0; min-height: 84px; height: 180px; background: transparent; transition: height .12s ease-out; }
-  .bot-page-card { display: flex; align-items: flex-start; gap: .65rem; padding: .6rem .75rem; border: 1px solid var(--line);
-    border-radius: var(--radius); background: var(--bg-subtle); cursor: pointer; text-align: left; width: 100%; color: inherit; font: inherit; }
-  .bot-page-card:hover { border-color: var(--accent-line); background: var(--panel); }
-  .bot-page-card .page-icon { flex: none; font-size: 1.05rem; line-height: 1.3; }
-  .bot-page-card .page-info { flex: 1; min-width: 0; }
-  .bot-page-card .page-title { font-weight: 600; font-size: 13.5px; color: var(--fg); overflow-wrap: anywhere; }
-  .bot-page-card .page-path { font-family: var(--mono); font-size: 11.5px; color: var(--muted); }
-  .bot-page-card .page-excerpt { font-size: 12.5px; color: var(--fg-2); margin-top: .2rem; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
-  .bot-page-card .page-link { flex: none; font-size: 12px; color: var(--link); text-decoration: none; white-space: nowrap; }
-  .bot-page-card .page-link:hover { text-decoration: underline; }
 
   /* Slide-over drawers (Workspace drawer & Living Page viewer) and New bot modal */
   .drawer-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, .36); z-index: 60; display: flex; justify-content: flex-end; }

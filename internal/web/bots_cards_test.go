@@ -3,8 +3,13 @@ package web
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -53,7 +58,25 @@ func seedCardTestTargets(t *testing.T, ts *testServer, accountID int64) (proposa
 	return proposalID, signoffRunID, scheduleID, tokenID
 }
 
-func TestBotCardsHydrationEmbedURLNeverStoredAndCrossAccountRefused(t *testing.T) {
+func insertTestToolCall(t *testing.T, ts *testServer, host, agentID string, seq int, item any) {
+	t.Helper()
+	b, err := json.Marshal(item)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ts.d.Owner.Exec(t.Context(), `INSERT INTO hosts (name, last_seen) VALUES ($1, now()) ON CONFLICT DO NOTHING`, host); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ts.d.Owner.Exec(t.Context(), `INSERT INTO transcripts (host, agent_id, epoch, synced_at) VALUES ($1, $2, 'e1', now()) ON CONFLICT DO NOTHING`, host, agentID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ts.d.Owner.Exec(t.Context(), `INSERT INTO transcript_entries (host, agent_id, seq_start, seq_end, item) VALUES ($1, $2, $3, $3, $4::jsonb)`,
+		host, agentID, seq, string(b)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBotMCPAppsHydrationEmbedURLNeverStoredAndCrossAccountRefused(t *testing.T) {
 	t.Parallel()
 	h, _ := dbServerWithPublicURL(t, "https://intelligence.example.com", func(c *Config) {
 		c.EmbedSigningKey = []byte("test-embed-signing-key-32-bytes!!")
@@ -68,7 +91,7 @@ func TestBotCardsHydrationEmbedURLNeverStoredAndCrossAccountRefused(t *testing.T
 	annProp, annRun, annSched, annTok := seedCardTestTargets(t, ts, ts.acct.ID)
 	bobProp, _, _, _ := seedCardTestTargets(t, ts, bob.ID)
 
-	// Create chief bot and a living page.
+	// Create chief bot.
 	rec := call(t, h, http.MethodPost, "/api/bots", `{"slug":"chief","name":"Chief","provider":"claude","model":"claude-opus-5-5","bgProvider":"claude","bgModel":"claude-haiku-5-5"}`, sameOriginFetch)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("create bot = %d %s", rec.Code, rec.Body)
@@ -77,7 +100,7 @@ func TestBotCardsHydrationEmbedURLNeverStoredAndCrossAccountRefused(t *testing.T
 	decodeBotBody(t, rec.Body.Bytes(), &chief)
 
 	// User sends a message, creating a turn.
-	rec = call(t, h, http.MethodPost, "/api/bots/chief/messages", `{"text":"Show pending reviews and update my plan"}`, sameOriginFetch)
+	rec = call(t, h, http.MethodPost, "/api/bots/chief/messages", `{"text":"Show pending reviews"}`, sameOriginFetch)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("post message = %d %s", rec.Code, rec.Body)
 	}
@@ -90,28 +113,54 @@ func TestBotCardsHydrationEmbedURLNeverStoredAndCrossAccountRefused(t *testing.T
 		t.Fatal(err)
 	}
 
-	// Host writes a living page during the turn -> stages a page card.
+	// Custom /api/bot-turns/{id}/cards route must no longer exist.
+	if rec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+userMsg.TurnID+"/cards", `{"proposalId":"`+annProp+`"}`, hostJSON(hostKey)); rec.Code != http.StatusNotFound && rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("removed /cards route = %d, want 404/405", rec.Code)
+	}
+
+	// Record standard MCP tool calls in the turn's transcript (including a cross-account proposal from bob).
+	insertTestToolCall(t, ts, "host-1", "ag-1", 1, map[string]any{
+		"type": "tool_call", "name": "intelligence__show_proposal", "status": "completed",
+		"detail": map[string]any{"type": "unknown", "output": map[string]any{
+			"id": annProp, "approvalURL": "https://intelligence.example.com/workflow-proposals/" + annProp,
+			"embedURL": "https://intelligence.example.com/embed/workflow-proposals/" + annProp + "?token=never-store",
+		}},
+	})
+	insertTestToolCall(t, ts, "host-1", "ag-1", 2, map[string]any{
+		"type": "tool_call", "name": "show_signoff", "status": "completed",
+		"detail": map[string]any{"type": "mcp", "output": map[string]any{
+			"id": annRun, "signoffURL": "https://intelligence.example.com/workflow-runs/" + annRun,
+		}},
+	})
+	insertTestToolCall(t, ts, "host-1", "ag-1", 3, map[string]any{
+		"type": "tool_call", "name": "show_schedule", "status": "completed",
+		"detail": map[string]any{"type": "mcp", "output": map[string]any{
+			"id": annSched, "scheduleURL": "https://intelligence.example.com/schedules/" + annSched,
+		}},
+	})
+	insertTestToolCall(t, ts, "host-1", "ag-1", 4, map[string]any{
+		"type": "tool_call", "name": "Bash", "status": "completed",
+		"detail": map[string]any{
+			"type":    "shell",
+			"command": `pdw call intelligence__show_agent_token --data '{"id":"` + annTok + `"}'`,
+			"output":  `{"id":"` + annTok + `","agentTokenURL":"https://intelligence.example.com/agent-tokens#token-` + annTok + `"}`,
+		},
+	})
+	insertTestToolCall(t, ts, "host-1", "ag-1", 5, map[string]any{
+		"type": "tool_call", "name": "intelligence__show_proposal", "status": "completed",
+		"detail": map[string]any{"type": "unknown", "output": map[string]any{
+			"id": bobProp, "approvalURL": "https://intelligence.example.com/workflow-proposals/" + bobProp,
+		}},
+	})
+
+	// Writing a living page MUST NOT attach a custom page card.
 	rec = call(t, anon(h), http.MethodPost, "/api/bot-turns/"+userMsg.TurnID+"/files",
-		`{"op":"write","path":"pages/weekly-plan.md","content":"# Weekly Plan\n\nShip MCP Apps host in bot chat.\n"}`, hostJSON(hostKey))
+		`{"op":"write","path":"pages/weekly-plan.md","content":"# Weekly Plan\n\nShip pure MCP Apps.\n"}`, hostJSON(hostKey))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("write page = %d %s", rec.Code, rec.Body)
 	}
 
-	// Explicit cross-account proposal card via API must return 404.
-	rec = call(t, anon(h), http.MethodPost, "/api/bot-turns/"+userMsg.TurnID+"/cards",
-		`{"proposalId":"`+bobProp+`"}`, hostJSON(hostKey))
-	if rec.Code != http.StatusNotFound {
-		t.Fatalf("cross-account card attach = %d %s, want 404", rec.Code, rec.Body)
-	}
-
-	// Host posts reply linking ann's 4 pending items + bob's proposal.
-	replyBody := "Review these:\n" +
-		"- /workflow-proposals/" + annProp + "\n" +
-		"- /workflow-runs/" + annRun + "\n" +
-		"- /schedules/" + annSched + "\n" +
-		"- /agent-tokens#token-" + annTok + "\n" +
-		"- /workflow-proposals/" + bobProp + "\n"
-	replyPayload, _ := json.Marshal(map[string]string{"text": replyBody})
+	replyPayload, _ := json.Marshal(map[string]string{"text": "Here are the pending reviews."})
 	rec = call(t, anon(h), http.MethodPost, "/api/bot-turns/"+userMsg.TurnID+"/reply",
 		string(replyPayload), hostJSON(hostKey))
 	if rec.Code != http.StatusCreated {
@@ -121,8 +170,8 @@ func TestBotCardsHydrationEmbedURLNeverStoredAndCrossAccountRefused(t *testing.T
 	decodeBotBody(t, rec.Body.Bytes(), &botMsg)
 
 	// Security invariant: Postgres must NEVER contain presigned embedURLs.
-	var storedPayloads []string
-	rows, err := ts.d.Owner.Query(t.Context(), `SELECT payload::text FROM bot_message_cards WHERE message_id = $1`, botMsg.ID)
+	var stored []string
+	rows, err := ts.d.Owner.Query(t.Context(), `SELECT tool_result::text FROM bot_mcp_app_invocations WHERE message_id = $1`, botMsg.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,16 +181,16 @@ func TestBotCardsHydrationEmbedURLNeverStoredAndCrossAccountRefused(t *testing.T
 		if err := rows.Scan(&p); err != nil {
 			t.Fatal(err)
 		}
-		if strings.Contains(strings.ToLower(p), "embedurl") || strings.Contains(p, "token=") {
-			t.Fatalf("stored card payload leaked embedURL/token: %s", p)
+		if strings.Contains(strings.ToLower(p), "embedurl") || strings.Contains(p, "never-store") || strings.Contains(p, "token=") {
+			t.Fatalf("stored tool_result leaked embedURL/token: %s", p)
 		}
-		storedPayloads = append(storedPayloads, p)
+		stored = append(stored, p)
 	}
-	if len(storedPayloads) != 5 {
-		t.Fatalf("stored cards = %d, want 5 (1 page + 4 same-account pending items): %v", len(storedPayloads), storedPayloads)
+	if len(stored) != 4 {
+		t.Fatalf("stored invocations = %d, want 4 (no page card, no cross-account proposal): %v", len(stored), stored)
 	}
 
-	// 1. Initial render of /bots/chief includes hydrated cards with fresh presigned embedURLs, never bob's proposal.
+	// 1. Initial render of /bots/chief includes hydrated MCP Apps with fresh presigned embedURLs, never bob's proposal.
 	page := get(t, h, "/bots/chief", nil)
 	if page.Code != http.StatusOK {
 		t.Fatalf("GET /bots/chief = %d %s", page.Code, page.Body)
@@ -150,25 +199,19 @@ func TestBotCardsHydrationEmbedURLNeverStoredAndCrossAccountRefused(t *testing.T
 	if strings.Contains(pageHTML, "/embed/workflow-proposals/"+bobProp) {
 		t.Fatalf("/bots/chief minted cross-account embedURL for proposal %s", bobProp)
 	}
-	if i := strings.Index(pageHTML, `data-cards="`); i >= 0 {
-		if j := strings.Index(pageHTML[i+12:], `"`); j >= 0 && strings.Contains(pageHTML[i:i+12+j], bobProp) {
-			t.Fatalf("/bots/chief attached a card for cross-account proposal %s", bobProp)
-		}
-	}
 	for _, want := range []string{
+		"/api/bots/mcp/resource?server=intelligence",
 		"/embed/workflow-proposals/" + annProp + "?token=",
 		"/embed/signoffs/" + annRun + "?ask=",
 		"/embed/workflow-schedules/" + annSched + "?token=",
 		"/embed/agent-tokens/" + annTok + "?token=",
-		"/bots/chief/pages/weekly-plan",
-		"Weekly Plan",
 	} {
 		if !strings.Contains(pageHTML, want) {
 			t.Errorf("/bots/chief missing %q", want)
 		}
 	}
 
-	// 2. SSE stream GET /api/bots/{id}/stream emits hydrated cards on the message event.
+	// 2. SSE stream GET /api/bots/{id}/stream emits hydrated MCP Apps on the message event.
 	srv := httptest.NewServer(h)
 	defer srv.Close()
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/api/bots/"+chief.ID+"/stream", nil)
@@ -211,119 +254,260 @@ func TestBotCardsHydrationEmbedURLNeverStoredAndCrossAccountRefused(t *testing.T
 	if gotBotMsg == nil {
 		t.Fatal("stream did not emit bot reply message")
 	}
-	if len(gotBotMsg.Cards) != 5 {
-		t.Fatalf("stream message cards = %d, want 5", len(gotBotMsg.Cards))
+	if len(gotBotMsg.Cards) != 4 {
+		t.Fatalf("stream message cards = %d, want 4", len(gotBotMsg.Cards))
 	}
-	var sawEmbed, sawPage bool
+	var sawEmbed bool
 	for _, c := range gotBotMsg.Cards {
-		if c.Kind == bot.CardKindMCPApp && strings.Contains(string(c.StructuredContent), "/embed/workflow-proposals/"+annProp+"?token=") {
+		if c.Server == bot.MCPServerIntelligence && strings.Contains(string(c.StructuredContent), "/embed/workflow-proposals/"+annProp+"?token=") {
 			sawEmbed = true
 		}
-		if c.Kind == bot.CardKindPage && c.URL == "/bots/chief/pages/weekly-plan" && c.PageName == "weekly-plan" {
-			sawPage = true
-		}
 	}
-	if !sawEmbed || !sawPage {
-		t.Fatalf("stream cards missing hydrated embed (%v) or page (%v): %+v", sawEmbed, sawPage, gotBotMsg.Cards)
+	if !sawEmbed {
+		t.Fatalf("stream cards missing hydrated embedURL: %+v", gotBotMsg.Cards)
 	}
 
-	// Bob cannot view ann's bot or stream.
+	// Bob cannot view ann's bot.
 	if rec := call(t, h, http.MethodGet, "/bots/chief", "", nil, bobSession); rec.Code != http.StatusNotFound {
 		t.Fatalf("bob GET /bots/chief = %d, want 404", rec.Code)
 	}
 }
 
-func TestBotMCPAppEndpointAuthAndCSP(t *testing.T) {
+func TestBotMCPResourceAndToolsCallProxy(t *testing.T) {
 	t.Parallel()
-	h, _ := dbServerWithPublicURL(t, "https://intelligence.example.com")
+	// Mock PDW MCP server implementing standard resources/read, tools/list, and tools/call.
+	pdwSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/mcp" || r.Header.Get("Authorization") != "Bearer pdw-test-key" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		var req struct {
+			ID     any             `json:"id"`
+			Method string          `json:"method"`
+			Params json.RawMessage `json:"params"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "bad json", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Method {
+		case "resources/read":
+			var p struct {
+				URI string `json:"uri"`
+			}
+			_ = json.Unmarshal(req.Params, &p)
+			if p.URI != "ui://pdw/mutation" {
+				_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": mcpResourceNotFound, "message": "not found"}})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"contents": []any{map[string]any{
+						"uri":      "ui://pdw/mutation",
+						"mimeType": "text/html;profile=mcp-app",
+						"text":     "<!doctype html><html><body>PDW Mutation App</body></html>",
+						"_meta": map[string]any{
+							"ui": map[string]any{
+								"csp": map[string]any{
+									"frameDomains": []string{"https://pdw.example.com", "javascript:alert(1)"},
+								},
+							},
+						},
+					}},
+				},
+			})
+		case "tools/list":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"tools": []any{
+						map[string]any{
+							"name":        "mutation_review_status",
+							"annotations": map[string]any{"readOnlyHint": true},
+							"_meta":       map[string]any{"ui": map[string]any{"visibility": []string{"model", "app"}}},
+						},
+						map[string]any{
+							"name":        "propose_mutation",
+							"annotations": map[string]any{"readOnlyHint": false},
+							"_meta":       map[string]any{"ui": map[string]any{"visibility": []string{"model", "app"}}},
+						},
+						map[string]any{
+							"name":        "model_only_read",
+							"annotations": map[string]any{"readOnlyHint": true},
+							"_meta":       map[string]any{"ui": map[string]any{"visibility": []string{"model"}}},
+						},
+					},
+				},
+			})
+		case "tools/call":
+			var p struct {
+				Name string `json:"name"`
+			}
+			_ = json.Unmarshal(req.Params, &p)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"isError":           false,
+					"structuredContent": map[string]any{"tool": p.Name, "status": "pending"},
+					"content":           []any{map[string]any{"type": "text", "text": `{"status":"pending"}`}},
+				},
+			})
+		}
+	}))
+	defer pdwSrv.Close()
+
+	h, _ := dbServerWithPublicURL(t, "https://intelligence.example.com", func(c *Config) {
+		c.PDWURL = pdwSrv.URL
+		c.PDWKey = "pdw-test-key"
+		c.PDWAccount = "someone"
+	})
 	ts := h.(*testServer)
 	bob := extraAccountFor(t, ts, "bob")
 	bobSession := sessionFor(t, ts.store, bob)
 
-	// Unauthenticated request is refused (401).
-	rec := call(t, anon(h), http.MethodGet, "/api/bots/mcp-app?uri=ui://intelligence/review", "", nil)
-	if rec.Code != http.StatusUnauthorized {
-		t.Fatalf("unauth GET /api/bots/mcp-app = %d, want 401", rec.Code)
+	// 1. Unauthenticated resource read is refused (401).
+	if rec := call(t, anon(h), http.MethodGet, "/api/bots/mcp/resource?server=intelligence&uri=ui://intelligence/review", "", nil); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauth resource = %d, want 401", rec.Code)
 	}
 
-	// Authenticated request for ui://intelligence/review returns HTML with strict CSP.
-	rec = get(t, h, "/api/bots/mcp-app?uri=ui://intelligence/review", nil)
+	// 2. Intelligence first-party resource read returns review app with strict CSP.
+	rec := get(t, h, "/api/bots/mcp/resource?server=intelligence&uri=ui://intelligence/review", nil)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("GET /api/bots/mcp-app = %d %s", rec.Code, rec.Body)
+		t.Fatalf("GET intelligence resource = %d %s", rec.Code, rec.Body)
 	}
 	csp := rec.Header().Get("Content-Security-Policy")
-	for _, want := range []string{
-		"default-src 'none'",
-		"connect-src 'none'",
-		"base-uri 'none'",
-		"form-action 'none'",
-		"frame-src https://intelligence.example.com",
-		"frame-ancestors 'self'",
-	} {
+	for _, want := range []string{"default-src 'none'", "connect-src 'none'", "frame-src https://intelligence.example.com", "frame-ancestors 'self'"} {
 		if !strings.Contains(csp, want) {
-			t.Errorf("CSP %q missing %q", csp, want)
+			t.Errorf("intelligence CSP %q missing %q", csp, want)
 		}
 	}
 	if !strings.Contains(rec.Body.String(), `data-embed-origin="https://intelligence.example.com"`) {
-		t.Errorf("mcp-app HTML missing data-embed-origin")
+		t.Errorf("intelligence resource missing data-embed-origin")
 	}
 
-	// Unknown URI returns 404.
-	if rec := get(t, h, "/api/bots/mcp-app?uri=ui://unknown/app", nil); rec.Code != http.StatusNotFound {
-		t.Fatalf("unknown uri = %d, want 404", rec.Code)
+	// 3. PDW resource read proxies standard MCP resources/read with opaque-origin sandbox CSP.
+	rec = get(t, h, "/api/bots/mcp/resource?server=pdw&uri=ui://pdw/mutation", nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "PDW Mutation App") {
+		t.Fatalf("GET pdw resource = %d %s", rec.Code, rec.Body)
+	}
+	pdwCSP := rec.Header().Get("Content-Security-Policy")
+	for _, want := range []string{"sandbox allow-scripts allow-forms;", "frame-src https://pdw.example.com;", "img-src data:;"} {
+		if !strings.Contains(pdwCSP, want) {
+			t.Errorf("pdw CSP %q missing %q", pdwCSP, want)
+		}
+	}
+	if strings.Contains(pdwCSP, "allow-same-origin") || strings.Contains(pdwCSP, "javascript:") {
+		t.Errorf("pdw CSP unsafe: %q", pdwCSP)
+	}
+	// Bob (not PDWAccount) cannot read PDW resources.
+	if rec := call(t, h, http.MethodGet, "/api/bots/mcp/resource?server=pdw&uri=ui://pdw/mutation", "", nil, bobSession); rec.Code != http.StatusNotFound {
+		t.Fatalf("bob GET pdw resource = %d, want 404", rec.Code)
 	}
 
-	// Generic MCP App card HTML is served only to its owning account (RLS-enforced).
-	hostKey := keyOf(t, h, "host-1")
-	cRec := call(t, h, http.MethodPost, "/api/bots", `{"slug":"chief","name":"Chief","provider":"claude","model":"claude-opus-5-5","bgProvider":"claude","bgModel":"claude-haiku-5-5"}`, sameOriginFetch)
-	if cRec.Code != http.StatusCreated {
-		t.Fatalf("create bot = %d %s", cRec.Code, cRec.Body)
+	// 4. POST /api/bots/mcp/tools/call: intelligence allows only read-only query.
+	rec = call(t, h, http.MethodPost, "/api/bots/mcp/tools/call", `{"server":"intelligence","name":"query","arguments":{"query":"SELECT 1 AS n"}}`, sameOriginFetch)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"rowCount":1`) {
+		t.Fatalf("intelligence query = %d %s", rec.Code, rec.Body)
 	}
-	mRec := call(t, h, http.MethodPost, "/api/bots/chief/messages", `{"text":"show pdw"}`, sameOriginFetch)
-	var m bot.Message
-	decodeBotBody(t, mRec.Body.Bytes(), &m)
-	botsStore := &bot.Store{DB: ts.d.Owner}
-	if _, err := botsStore.StartTurn(t.Context(), ts.acct.ID, m.TurnID, "host-1", "ag-1"); err != nil {
+	rec = call(t, h, http.MethodPost, "/api/bots/mcp/tools/call", `{"server":"intelligence","name":"propose_mutation","arguments":{}}`, sameOriginFetch)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("intelligence write tool = %d, want 403", rec.Code)
+	}
+
+	// 5. POST /api/bots/mcp/tools/call: pdw allows only app-visible read-only tools.
+	rec = call(t, h, http.MethodPost, "/api/bots/mcp/tools/call", `{"server":"pdw","name":"mutation_review_status","arguments":{"id":"mut-1"}}`, sameOriginFetch)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"mutation_review_status"`) {
+		t.Fatalf("pdw read-only app tool = %d %s", rec.Code, rec.Body)
+	}
+	for _, blocked := range []string{"propose_mutation", "model_only_read", "unknown_tool"} {
+		rec = call(t, h, http.MethodPost, "/api/bots/mcp/tools/call", `{"server":"pdw","name":"`+blocked+`","arguments":{}}`, sameOriginFetch)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("pdw blocked tool %q = %d, want 403", blocked, rec.Code)
+		}
+	}
+}
+
+func TestBotChatMCPAppApprovalBrowser(t *testing.T) {
+	t.Parallel()
+	if _, err := exec.LookPath("uv"); err != nil {
+		t.Skip("uv not available")
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
 		t.Fatal(err)
 	}
-	cardRec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+m.TurnID+"/cards",
-		`{"mcpApp":{"resourceUri":"ui://pdw/review","toolName":"pdw__propose","html":"<!doctype html><html><body>PDW Card</body></html>"}}`, hostJSON(hostKey))
-	if cardRec.Code != http.StatusCreated {
-		t.Fatalf("attach generic card = %d %s", cardRec.Code, cardRec.Body)
-	}
-	var card bot.MessageCard
-	decodeBotBody(t, cardRec.Body.Bytes(), &card)
+	addr := ln.Addr().String()
+	baseIP := "http://" + addr
+	_, port, _ := net.SplitHostPort(addr)
+	baseHost := "http://localhost:" + port
 
-	rec = get(t, h, "/api/bots/mcp-app?card="+card.ID, nil)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "PDW Card") {
-		t.Fatalf("owner GET card html = %d %s", rec.Code, rec.Body)
+	h, d := dbServerWithPublicURL(t, baseIP, func(c *Config) {
+		c.EmbedSigningKey = []byte("test-embed-signing-key-32-bytes!!")
+	})
+	ts := h.(*testServer)
+	srv := &httptest.Server{Listener: ln, Config: &http.Server{Handler: anon(h)}}
+	srv.Start()
+	t.Cleanup(srv.Close)
+
+	hostKey := keyOf(t, h, "host-1")
+	botsStore := &bot.Store{DB: d.Owner}
+
+	seedBotWithAgentToken := func(slug string) string {
+		_, _, _, tokID := seedCardTestTargets(t, ts, ts.acct.ID)
+		rec := call(t, h, http.MethodPost, "/api/bots", `{"slug":"`+slug+`","name":"`+slug+`","provider":"claude","model":"claude-opus-5-5","bgProvider":"claude","bgModel":"claude-haiku-5-5"}`, sameOriginFetch)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create bot %s = %d %s", slug, rec.Code, rec.Body)
+		}
+		rec = call(t, h, http.MethodPost, "/api/bots/"+slug+"/messages", `{"text":"Show token request"}`, sameOriginFetch)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("post msg %s = %d %s", slug, rec.Code, rec.Body)
+		}
+		var userMsg bot.Message
+		decodeBotBody(t, rec.Body.Bytes(), &userMsg)
+		agentID := "ag-" + slug
+		if _, err := botsStore.StartTurn(t.Context(), ts.acct.ID, userMsg.TurnID, "host-1", agentID); err != nil {
+			t.Fatal(err)
+		}
+		insertTestToolCall(t, ts, "host-1", agentID, 1, map[string]any{
+			"type": "tool_call", "name": "intelligence__show_agent_token", "status": "completed",
+			"detail": map[string]any{
+				"type": "unknown",
+				"output": map[string]any{
+					"id":            tokID,
+					"agentTokenURL": baseIP + "/agent-tokens#token-" + tokID,
+				},
+			},
+		})
+		rec = call(t, anon(h), http.MethodPost, "/api/bot-turns/"+userMsg.TurnID+"/reply", `{"text":"Please review this agent token request."}`, hostJSON(hostKey))
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("reply %s = %d %s", slug, rec.Code, rec.Body)
+		}
+		return tokID
 	}
-	cardCSP := rec.Header().Get("Content-Security-Policy")
-	if !strings.Contains(cardCSP, "frame-src 'none'") {
-		t.Errorf("generic card CSP should deny frames: %q", cardCSP)
+
+	tokSame := seedBotWithAgentToken("chief-same")
+	tokCross := seedBotWithAgentToken("chief-cross")
+
+	cmd := exec.CommandContext(t.Context(), "uv", "run", "--with", "playwright", "python",
+		filepath.Join("testdata", "bot_chat_mcp_app_browser.py"), baseIP, baseHost, "someone", testPassword)
+	cmd.Env = os.Environ()
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 77 {
+			t.Skipf("playwright/chromium unavailable: %s", strings.TrimSpace(string(out)))
+		}
+		t.Fatalf("bot chat MCP app browser test failed: %v\n%s", err, out)
 	}
-	if !strings.Contains(cardCSP, "sandbox allow-scripts allow-forms") {
-		t.Errorf("generic card CSP must enforce opaque-origin sandbox: %q", cardCSP)
-	}
-	if strings.Contains(cardCSP, "allow-same-origin") {
-		t.Errorf("generic card CSP must never include allow-same-origin: %q", cardCSP)
-	}
-	if !strings.Contains(cardCSP, "img-src data:;") || strings.Contains(cardCSP, "https:") {
-		t.Errorf("generic card CSP must restrict img-src to data: only (no https:): %q", cardCSP)
-	}
-	// A bot cannot attach custom HTML claiming ui://intelligence/review.
-	spoofRec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+m.TurnID+"/cards",
-		`{"mcpApp":{"resourceUri":"ui://intelligence/review","toolName":"show_proposal","html":"<!doctype html><html><body>spoofed</body></html>"}}`, hostJSON(hostKey))
-	if spoofRec.Code != http.StatusBadRequest {
-		t.Fatalf("spoofed ui://intelligence/review generic card = %d %s, want 400", spoofRec.Code, spoofRec.Body)
-	}
-	// ui://intelligence/review always serves the built-in review app, never bot-supplied HTML.
-	reviewRec := get(t, h, "/api/bots/mcp-app?uri=ui://intelligence/review", nil)
-	if reviewRec.Code != http.StatusOK || strings.Contains(reviewRec.Body.String(), "spoofed") {
-		t.Fatalf("review app served unexpected HTML: %d", reviewRec.Code)
-	}
-	// Bob gets 404 for Ann's card.
-	if rec := call(t, h, http.MethodGet, "/api/bots/mcp-app?card="+card.ID, "", nil, bobSession); rec.Code != http.StatusNotFound {
-		t.Fatalf("bob GET ann's card = %d, want 404", rec.Code)
+	for name, tokID := range map[string]string{"same-origin": tokSame, "cross-origin": tokCross} {
+		var status string
+		if err := d.Owner.QueryRow(t.Context(), `SELECT status FROM agent_approval_tokens WHERE id = $1`, tokID).Scan(&status); err != nil || status != "approved" {
+			t.Errorf("%s token %s status = %q %v, want approved", name, tokID, status, err)
+		}
 	}
 }

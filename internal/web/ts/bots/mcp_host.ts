@@ -1,16 +1,19 @@
-// Native MCP Apps Host (io.modelcontextprotocol/ui, protocol 2026-01-26) and Living Page preview
-// card renderer for Intelligence Bot Chat (/bots/{slug}).
+// Pure native MCP Apps Host (io.modelcontextprotocol/ui, protocol 2026-01-26) for Intelligence
+// Bot Chat (/bots/{slug}).
 //
 // Security invariants:
-// - Every MCP App runs inside a sandboxed iframe loaded from same-origin /api/bots/mcp-app?...
-// - Only the read-only `query` tool is forwarded over `tools/call` (via the signed-in owner's
-//   read-only /api/sql endpoint). All write tools and unknown tools are strictly refused.
+// - Every MCP App runs inside a sandboxed iframe loaded from same-origin
+//   /api/bots/mcp/resource?server=...&uri=... (backed by standard MCP resources/read).
+// - First-party Intelligence MCP App (ui://intelligence/review) runs with
+//   sandbox="allow-scripts allow-forms allow-same-origin" and proxies read-only `query` tools/call
+//   via the owner's read-only /api/sql endpoint.
+// - External / PDW MCP Apps run in an opaque-origin sandbox (sandbox="allow-scripts allow-forms",
+//   no allow-same-origin) and proxy tools/call through POST /api/bots/mcp/tools/call, which
+//   enforces server-side app-visible read-only tool allowlisting.
 // - `ui/open-link` only opens safe relative `/` or `https:` (or same-origin `http:`) URLs;
 //   `javascript:`, `data:`, `vbscript:` and protocol-relative `//` URLs are refused.
-// - All human decisions happen inside Intelligence's signed-in embed panel (or PDW's signed
-//   review frame) rendered by the app.
 
-import { querySQL } from "../api/client";
+import { fetchJSON, querySQL } from "../api/client";
 import type { BotStreamCard, SQLResponse } from "../api/types.gen";
 
 export const MCP_APPS_PROTOCOL = "2026-01-26";
@@ -23,9 +26,9 @@ function isObj(v: unknown): v is Obj {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
-/** isSafeAppFrameURL allows only same-origin /api/bots/mcp-app?... URLs. */
+/** isSafeAppFrameURL allows only same-origin /api/bots/mcp/resource?... URLs. */
 export function isSafeAppFrameURL(raw: string): boolean {
-  if (!raw || !raw.startsWith("/api/bots/mcp-app?")) return false;
+  if (!raw || !raw.startsWith("/api/bots/mcp/resource?")) return false;
   if (raw.startsWith("//") || raw.includes("\\") || /[\r\n]/.test(raw)) return false;
   return true;
 }
@@ -94,6 +97,7 @@ export function currentHostTheme(doc: Document = document, win: Window = window)
 
 export interface MCPAppHostOptions {
   querySQL?: (query: string, opts?: { limit?: number; redirectOnUnauthorized?: boolean }) => Promise<SQLResponse>;
+  callServerTool?: (server: string, name: string, args: Obj) => Promise<Obj>;
   openLink?: (url: string) => void;
   confirmOpenLink?: (url: string) => boolean;
   sendMessage?: (text: string) => Promise<void>;
@@ -101,11 +105,13 @@ export interface MCPAppHostOptions {
   document?: Document;
 }
 
+const FIRST_PARTY_SERVER = "intelligence";
 const FIRST_PARTY_REVIEW_URI = "ui://intelligence/review";
-const FIRST_PARTY_REVIEW_APP_URL = "/api/bots/mcp-app?uri=" + encodeURIComponent(FIRST_PARTY_REVIEW_URI);
+const FIRST_PARTY_REVIEW_APP_URL =
+  "/api/bots/mcp/resource?server=" + encodeURIComponent(FIRST_PARTY_SERVER) + "&uri=" + encodeURIComponent(FIRST_PARTY_REVIEW_URI);
 
-function isFirstPartyReviewCard(card: BotStreamCard): boolean {
-  return card.resourceUri === FIRST_PARTY_REVIEW_URI && card.appUrl === FIRST_PARTY_REVIEW_APP_URL;
+function isFirstPartyReviewApp(card: BotStreamCard): boolean {
+  return card.server === FIRST_PARTY_SERVER && card.resourceUri === FIRST_PARTY_REVIEW_URI && card.appUrl === FIRST_PARTY_REVIEW_APP_URL;
 }
 
 function extractUIMessageText(params: Obj): string {
@@ -132,13 +138,23 @@ export interface MountedMCPApp {
 }
 
 /**
- * mountMCPAppCard mounts one `kind === "mcp_app"` card inside a sandboxed iframe and wires the
+ * mountMCPAppCard mounts one standard MCP App inside a sandboxed iframe and wires the
  * MCP Apps (`io.modelcontextprotocol/ui`, protocol `2026-01-26`) JSON-RPC 2.0 postMessage host.
  */
 export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {}): MountedMCPApp {
   const win = opts.window ?? window;
   const doc = opts.document ?? document;
   const runSQL = opts.querySQL ?? querySQL;
+  const callServerTool =
+    opts.callServerTool ??
+    (async (server: string, name: string, args: Obj): Promise<Obj> => {
+      return fetchJSON<Obj, { server: string; name: string; arguments: Obj }>(
+        "POST",
+        "/api/bots/mcp/tools/call",
+        { server, name, arguments: args },
+        { redirectOnUnauthorized: true },
+      );
+    });
   const openLink = opts.openLink ?? ((url: string) => {
     win.open(url, "_blank", "noopener,noreferrer");
   });
@@ -149,17 +165,18 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
   const wrap = doc.createElement("div");
   wrap.className = "bot-mcp-card";
   wrap.dataset.cardId = card.id;
+  wrap.dataset.mcpServer = card.server;
   if (card.resourceUri) wrap.dataset.resourceUri = card.resourceUri;
 
-  const firstParty = isFirstPartyReviewCard(card);
+  const firstParty = isFirstPartyReviewApp(card);
   const iframe = doc.createElement("iframe");
   iframe.className = "mcp-app-frame";
   // Only Intelligence's built-in ui://intelligence/review app gets allow-same-origin;
-  // generic/third-party MCP App cards run in an opaque origin (no allow-same-origin) so their
-  // script can never reach window.parent.document or parent.fetch under the owner's session.
+  // external / PDW MCP Apps run in an opaque origin (no allow-same-origin) so their script can
+  // never reach window.parent.document or parent.fetch under the owner's session.
   iframe.setAttribute("sandbox", firstParty ? "allow-scripts allow-forms allow-same-origin" : "allow-scripts allow-forms");
   iframe.setAttribute("loading", "lazy");
-  iframe.title = card.title || card.toolName || "MCP App card";
+  iframe.title = card.toolName || card.resourceUri || "MCP App";
   if (card.appUrl && isSafeAppFrameURL(card.appUrl)) {
     iframe.src = card.appUrl;
   }
@@ -172,7 +189,7 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
     const target = iframe.contentWindow;
     if (!target) return;
     // Opaque-origin iframes have origin "null" and require targetOrigin "*";
-    // first-party review cards pin to the host's own origin.
+    // first-party review apps pin to the host's own origin.
     const targetOrigin = firstParty && win.location?.origin && win.location.origin !== "null" ? win.location.origin : "*";
     target.postMessage(msg, targetOrigin);
   };
@@ -203,7 +220,7 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
     if (!iframe.contentWindow || ev.source !== iframe.contentWindow) return;
     const hostOrigin = win.location?.origin ?? "";
     if (!firstParty) {
-      // Generic cards run in an opaque origin ("null").
+      // External / PDW apps run in an opaque origin ("null").
       if (ev.origin && ev.origin !== "null") return;
     } else if (ev.origin && ev.origin !== "null" && hostOrigin && ev.origin !== hostOrigin) {
       return;
@@ -226,6 +243,7 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
           hostContext: {
             theme,
             styles: { variables },
+            displayMode: "inline",
             toolInfo: { tool: { name: card.toolName || "show_proposal" } },
           },
         });
@@ -249,7 +267,7 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
           if (id !== undefined) replyError(id, -32602, "unsafe url");
           return;
         }
-        // Generic cards cannot silently open external URLs (prevents background exfiltration).
+        // External / PDW apps cannot silently open external URLs.
         if (!firstParty && !safe.startsWith("/")) {
           let isSameOrigin = false;
           try {
@@ -267,7 +285,7 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
         return;
       }
       case "ui/message": {
-        // Only first-party ui://intelligence/review cards may post to the owner's bot thread.
+        // Only first-party ui://intelligence/review apps may post to the owner's bot thread.
         if (!firstParty) {
           if (id !== undefined) replyError(id, -32601, "ui/message is only available to first-party apps");
           return;
@@ -292,38 +310,49 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
         return;
       }
       case "tools/call": {
-        // Security invariant: only first-party ui://intelligence/review cards may call the
-        // read-only `query` tool; generic bot-supplied cards have no access to /api/sql.
-        if (!firstParty) {
-          if (id !== undefined) replyError(id, -32601, "tools/call is only available to first-party apps");
-          return;
-        }
         const name = typeof params.name === "string" ? params.name : "";
-        if (name !== "query") {
-          if (id !== undefined) replyError(id, -32601, "only read-only query tool is allowed");
+        const args = isObj(params.arguments) ? params.arguments : {};
+        if (firstParty) {
+          if (name !== "query" && name !== "intelligence__query") {
+            if (id !== undefined) replyError(id, -32601, "only read-only query tool is allowed");
+            return;
+          }
+          const sql = typeof args.query === "string" ? args.query : typeof args.sql === "string" ? args.sql : "";
+          const limit = typeof args.limit === "number" && Number.isFinite(args.limit) ? args.limit : undefined;
+          void runSQL(sql, { limit, redirectOnUnauthorized: true })
+            .then((res) => {
+              if (id !== undefined) {
+                replyResult(id, {
+                  isError: false,
+                  structuredContent: res,
+                  content: [{ type: "text", text: JSON.stringify(res) }],
+                });
+              }
+            })
+            .catch((err: unknown) => {
+              const text = err instanceof Error ? err.message : String(err);
+              if (id !== undefined) {
+                replyResult(id, {
+                  isError: true,
+                  content: [{ type: "text", text }],
+                });
+              }
+            });
           return;
         }
-        const args = isObj(params.arguments) ? params.arguments : {};
-        const sql = typeof args.query === "string" ? args.query : "";
-        const limit = typeof args.limit === "number" && Number.isFinite(args.limit) ? args.limit : undefined;
-        void runSQL(sql, { limit, redirectOnUnauthorized: true })
+        // External / PDW MCP Apps: forward to server-side proxy which enforces app-visible
+        // read-only tool allowlisting for card.server.
+        if (!name || !card.server) {
+          if (id !== undefined) replyError(id, -32602, "tool name is required");
+          return;
+        }
+        void callServerTool(card.server, name, args)
           .then((res) => {
-            if (id !== undefined) {
-              replyResult(id, {
-                isError: false,
-                structuredContent: res,
-                content: [{ type: "text", text: JSON.stringify(res) }],
-              });
-            }
+            if (id !== undefined) replyResult(id, res);
           })
           .catch((err: unknown) => {
             const text = err instanceof Error ? err.message : String(err);
-            if (id !== undefined) {
-              replyResult(id, {
-                isError: true,
-                content: [{ type: "text", text }],
-              });
-            }
+            if (id !== undefined) replyError(id, -32601, text || "tool call refused");
           });
         return;
       }
@@ -356,67 +385,4 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
       mq?.removeEventListener?.("change", onThemeChange);
     },
   };
-}
-
-/**
- * renderPageCard creates a compact, clickable Living Page preview card below a bot message.
- * Clicking the card opens the formatted page in the slide-over Pages drawer; clicking the direct
- * link opens the permalink in a new tab.
- */
-export function renderPageCard(
-  card: BotStreamCard,
-  onOpenPage: (card: BotStreamCard) => void,
-  doc: Document = document,
-): HTMLElement {
-  const box = doc.createElement("div");
-  box.className = "bot-page-card";
-  box.dataset.cardId = card.id;
-  box.dataset.pageCard = card.pageName || card.pagePath || "";
-  box.setAttribute("role", "button");
-  box.tabIndex = 0;
-
-  const icon = doc.createElement("span");
-  icon.className = "page-icon";
-  icon.setAttribute("aria-hidden", "true");
-  icon.textContent = "📄";
-
-  const info = doc.createElement("div");
-  info.className = "page-info";
-  const title = doc.createElement("div");
-  title.className = "page-title";
-  title.textContent = card.title || card.pageName || "Living page";
-  const path = doc.createElement("div");
-  path.className = "page-path";
-  path.textContent = card.pagePath || "";
-  info.append(title, path);
-  if (card.excerpt) {
-    const excerpt = doc.createElement("div");
-    excerpt.className = "page-excerpt";
-    excerpt.textContent = card.excerpt;
-    info.append(excerpt);
-  }
-
-  box.append(icon, info);
-
-  const safeURL = isSafeOpenLinkURL(card.url || "");
-  if (safeURL) {
-    const link = doc.createElement("a");
-    link.className = "page-link";
-    link.href = safeURL;
-    link.target = "_blank";
-    link.rel = "noopener noreferrer";
-    link.textContent = "Open ↗";
-    link.addEventListener("click", (e) => e.stopPropagation());
-    box.append(link);
-  }
-
-  box.addEventListener("click", () => onOpenPage(card));
-  box.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" || e.key === " ") {
-      e.preventDefault();
-      onOpenPage(card);
-    }
-  });
-
-  return box;
 }

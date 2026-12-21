@@ -227,23 +227,53 @@ func (a *app) mcpEmbedRoutes(mux *http.ServeMux) {
 	}
 }
 
-func embedFormOriginAllowed(r *http.Request) bool {
+func (a *app) embedFormOriginAllowed(r *http.Request) bool {
 	if mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || mt != "application/x-www-form-urlencoded" {
 		return false
 	}
-	if mode := r.Header.Get("Sec-Fetch-Mode"); mode != "" && mode != "navigate" {
+	mode := r.Header.Get("Sec-Fetch-Mode")
+	if mode != "" && mode != "navigate" {
 		return false
 	}
-	if dest := r.Header.Get("Sec-Fetch-Dest"); dest != "" && dest != "iframe" && dest != "document" {
+	if dest := r.Header.Get("Sec-Fetch-Dest"); dest != "" && dest != "iframe" && dest != "document" && !(dest == "empty" && mode == "navigate") {
 		return false
 	}
 	if sameOrigin(r) {
 		return true
 	}
-	// In a nested sandbox without allow-same-origin (e.g. allow-scripts allow-forms),
-	// browsers send Origin: null and Sec-Fetch-Site: cross-site on native form posts.
-	// Named cross-site origins (e.g. https://evil.example) are always refused.
-	return r.Header.Get("Origin") == "null"
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "null" {
+		// In a nested sandbox without allow-same-origin (e.g. allow-scripts allow-forms),
+		// browsers send Origin: null and Sec-Fetch-Site: cross-site on native form posts.
+		return true
+	}
+	// When an /embed/* panel is nested inside a cross-origin or sandboxed ancestor (or when
+	// /bots/{slug} is accessed on a different hostname than PUBLIC_URL), browsers send
+	// Sec-Fetch-Site: cross-site (or same-site) from the ancestor chain even though Origin is
+	// Intelligence's own origin. Allow only Intelligence's exact origin; refuse all others.
+	if origin == "" {
+		return false
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" || u.User != nil || (u.Scheme != "https" && u.Scheme != "http") {
+		return false
+	}
+	normalized := u.Scheme + "://" + u.Host
+	if pub := embedOrigin(a.cfg); pub != "" {
+		if normalized == pub {
+			return true
+		}
+		if pu, err := url.Parse(pub); err == nil && pu.Host == u.Host {
+			return false
+		}
+	}
+	if u.Host == r.Host {
+		return true
+	}
+	if xfh := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Host"), ",")[0]); xfh != "" && u.Host == xfh {
+		return true
+	}
+	return false
 }
 
 func normalizeEmbedTheme(raw string) string {
@@ -607,7 +637,7 @@ func (a *app) embedFormDecideProposal(action string) http.HandlerFunc {
 		if !refuseEmbedAuthHeader(w, r) {
 			return
 		}
-		if !embedFormOriginAllowed(r) {
+		if !a.embedFormOriginAllowed(r) {
 			http.Error(w, "cross-site request refused", http.StatusForbidden)
 			return
 		}

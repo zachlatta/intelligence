@@ -678,3 +678,92 @@ func TestMCPDocsStatePresignedEmbedCapabilityPlainly(t *testing.T) {
 		t.Errorf("propose_mutation description still contains stale claim: %q", proposeDesc)
 	}
 }
+
+func TestEmbedFormOriginAllowedNestedAndCrossSiteRefused(t *testing.T) {
+	t.Parallel()
+	h, d := dbServerWithPublicURL(t, "https://intel.example.test", func(c *Config) {
+		c.EmbedSigningKey = []byte("test-embed-signing-key-32-bytes!!")
+	})
+	ts := h.(*testServer)
+	_, _, _, tokID := seedCardTestTargets(t, ts, ts.acct.ID)
+	_, mcpToken := mintMCP(t, h)
+	shownRaw := mcpOK(t, h, mcpToken, "show_agent_token", map[string]any{"id": tokID})
+	var shown struct {
+		EmbedURL string `json:"embedURL"`
+	}
+	if err := json.Unmarshal([]byte(shownRaw), &shown); err != nil || shown.EmbedURL == "" {
+		t.Fatalf("show_agent_token = %s %v", shownRaw, err)
+	}
+	embedTok := extractEmbedToken(t, shown.EmbedURL)
+	pageRec := call(t, anon(h), http.MethodGet, "/embed/agent-tokens/"+tokID+"?token="+url.QueryEscape(embedTok), "", nil)
+	if pageRec.Code != http.StatusOK {
+		t.Fatalf("GET embed agent token page = %d %s", pageRec.Code, pageRec.Body)
+	}
+	verMatch := regexp.MustCompile(`data-version="([0-9a-f]{32})"`).FindStringSubmatch(pageRec.Body.String())
+	if len(verMatch) != 2 {
+		t.Fatalf("missing data-version in embed page")
+	}
+	version := verMatch[1]
+
+	formBody := url.Values{
+		"token":        {embedTok},
+		"version":      {version},
+		"actionsShown": {"1"},
+		"actions":      {"approve"},
+	}.Encode()
+
+	// Named third-party origin MUST still be refused (403).
+	for name, hdrs := range map[string]map[string]string{
+		"evil origin cross-site": {
+			"Content-Type":   "application/x-www-form-urlencoded",
+			"Origin":         "https://evil.example",
+			"Sec-Fetch-Site": "cross-site",
+			"Sec-Fetch-Mode": "navigate",
+			"Sec-Fetch-Dest": "iframe",
+		},
+		"sibling subdomain same-site": {
+			"Content-Type":   "application/x-www-form-urlencoded",
+			"Origin":         "https://other.example.test",
+			"Sec-Fetch-Site": "same-site",
+			"Sec-Fetch-Mode": "navigate",
+			"Sec-Fetch-Dest": "iframe",
+		},
+		"empty origin cross-site": {
+			"Content-Type":   "application/x-www-form-urlencoded",
+			"Sec-Fetch-Site": "cross-site",
+			"Sec-Fetch-Mode": "navigate",
+			"Sec-Fetch-Dest": "iframe",
+		},
+		"cors fetch with public origin": {
+			"Content-Type":   "application/x-www-form-urlencoded",
+			"Origin":         "https://intel.example.test",
+			"Sec-Fetch-Site": "cross-site",
+			"Sec-Fetch-Mode": "cors",
+			"Sec-Fetch-Dest": "empty",
+		},
+	} {
+		rec := call(t, anon(h), http.MethodPost, "/embed/form/agent-tokens/"+tokID+"/approve", formBody, hdrs)
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("%s: status = %d, want 403", name, rec.Code)
+		}
+	}
+
+	// Native form POST from nested /embed/* iframe sends Origin: <PUBLIC_URL> with
+	// Sec-Fetch-Site: cross-site (because an ancestor frame is sandboxed or on another origin).
+	// This MUST succeed (303 redirect with decided=approve) and approve the token.
+	nestedHeaders := map[string]string{
+		"Content-Type":   "application/x-www-form-urlencoded",
+		"Origin":         "https://intel.example.test",
+		"Sec-Fetch-Site": "cross-site",
+		"Sec-Fetch-Mode": "navigate",
+		"Sec-Fetch-Dest": "iframe",
+	}
+	rec := call(t, anon(h), http.MethodPost, "/embed/form/agent-tokens/"+tokID+"/approve", formBody, nestedHeaders)
+	if rec.Code != http.StatusSeeOther || !strings.Contains(rec.Header().Get("Location"), "decided=approve") {
+		t.Fatalf("nested embed approve = %d loc=%q body=%q, want 303 decided=approve", rec.Code, rec.Header().Get("Location"), rec.Body.String())
+	}
+	var status string
+	if err := d.Owner.QueryRow(t.Context(), `SELECT status FROM agent_approval_tokens WHERE id = $1`, tokID).Scan(&status); err != nil || status != "approved" {
+		t.Fatalf("agent token status = %q %v, want approved", status, err)
+	}
+}
