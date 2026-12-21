@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -95,12 +96,15 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		fmt.Fprintln(stdout, BotCLIUsage)
 		return 0
 	}
-	if agentSock(getenv) != "" {
-		fmt.Fprintln(stderr, "intelligence bot does not work inside a run's container")
+	cmd, rest := args[0], args[1:]
+	// Inside a container bot's turn (README, Bots: V2 container turns) the agent socket carries its
+	// turn's commands, and nothing else: the host adds its key and the turn's run credential.
+	inContainer := agentSock(getenv) != ""
+	if inContainer && !slices.Contains([]string{"reply", "quiet", "notify", "file", "done", "fail"}, cmd) {
+		fmt.Fprintln(stderr, "inside a container, intelligence bot serves only its turn: reply, quiet, notify, file, done and fail")
 		return 1
 	}
 	c := agentTokenClient{ctx: ctx, getenv: getenv, stdout: stdout, stderr: stderr, client: client, sleep: time.Sleep}
-	cmd, rest := args[0], args[1:]
 	sub := ""
 	if (cmd == "file" || cmd == "routine") && len(rest) > 0 {
 		sub, rest = rest[0], rest[1:]
@@ -158,6 +162,9 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		}
 		if !botRefRe.MatchString(id) || !strings.Contains(id, "-") || len(id) != 36 {
 			return "", errors.New("--turn is the turn's id")
+		}
+		if inContainer {
+			return "/v2/bot-turns/" + id + action, nil // the agent socket's route for the turn
 		}
 		return "/api/bot-turns/" + id + action, nil
 	}
@@ -237,7 +244,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		}
 		return usage(fmt.Errorf("routine %q: want create or run", sub))
 	case "file":
-		if *turn == "" {
+		if *turn == "" && !inContainer {
 			ref, err := bot()
 			if err != nil {
 				return usage(errors.Join(errors.New("file commands name a bot (with a token) or --turn (with this host's key)"), err))

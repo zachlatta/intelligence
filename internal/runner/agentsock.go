@@ -27,6 +27,11 @@ const gitCredentialRoute = "/v2/git-credential"
 // its own run only: moves, suggestions, answers and secret fetches.
 var runAgentRoute = regexp.MustCompile(`^/api/workflow-runs/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/(moves|suggestions|answers|answer-resolution|secrets/fetch)$`)
 
+// botTurnSockRoute is a container bot's agent socket's one family of routes: its own turn's
+// commands (`intelligence bot` inside the container), forwarded to /api/bot-turns/{id}/<action>
+// with the turn's run credential and container, so the server binds each to that credential.
+var botTurnSockRoute = regexp.MustCompile(`^/v2/bot-turns/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/(reply|quiet|notify|files|done|fail)$`)
+
 // maxMoveBody bounds a request to a run route through the socket.
 const maxMoveBody = 8 << 20
 
@@ -183,8 +188,21 @@ func (p agentProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	runID, container, root := p.r.st.RunID, p.r.st.Container, p.r.currentRoot()
 	var target string
 	var body io.Reader
-	var withRoot, stamp bool
+	var withRoot, stamp, withContainer bool
 	switch {
+	case p.r.st.BotID != "":
+		// A bot turn's container: its own turn's commands and nothing else.
+		m := botTurnSockRoute.FindStringSubmatch(r.URL.Path)
+		if m == nil || m[1] != runID {
+			sockMessage(w, http.StatusForbidden, "a bot's agent socket serves only its own turn's commands: /v2/bot-turns/<this turn>/(reply|quiet|notify|files|done|fail)")
+			return
+		}
+		b, err := io.ReadAll(io.LimitReader(r.Body, maxMoveBody+1))
+		if err != nil || len(b) > maxMoveBody {
+			sockMessage(w, http.StatusRequestEntityTooLarge, "the request is over 8 MiB")
+			return
+		}
+		target, body, withRoot, withContainer = "/api/bot-turns/"+m[1]+"/"+m[2], bytes.NewReader(b), true, true
 	case r.URL.Path == gitCredentialRoute:
 		var in struct {
 			Host string `json:"host"`
@@ -233,6 +251,9 @@ func (p agentProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(key))
 	if withRoot {
 		req.Header.Set(runTokenHeader, root)
+	}
+	if withContainer {
+		req.Header.Set(ContainerHeader, container)
 	}
 	if stamp {
 		// What the run's HEAD, agents and undelivered work are, from the host, never from the agent:

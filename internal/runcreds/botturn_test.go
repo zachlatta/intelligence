@@ -1,0 +1,122 @@
+package runcreds
+
+import (
+	"errors"
+	"testing"
+
+	"github.com/zachlatta/intelligence/internal/dbtest"
+)
+
+// botTurn makes a bot of account with one turn in status on host, dispatched to runtime, and
+// returns the bot's and the turn's ids.
+func botTurn(t *testing.T, d dbtest.DB, account int64, slug, host, status, runtime string) (string, string) {
+	t.Helper()
+	var bot, thread, turn string
+	if err := d.Owner.QueryRow(ctx, `INSERT INTO bots (account_id, slug, name, provider, model, bg_provider, bg_model, runtime)
+		VALUES ($1, $2, $2, 'claude', 'm', 'claude', 'm', $3) RETURNING id::text`, account, slug, runtime).Scan(&bot); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Owner.QueryRow(ctx, `INSERT INTO bot_threads (account_id, bot_id, is_default) VALUES ($1, $2, true) RETURNING id::text`,
+		account, bot).Scan(&thread); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Owner.QueryRow(ctx, `INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, status, host, runtime, started_at, finished_at)
+		VALUES ($1, $2, $3, 'message', $4, $5, $6, now(), CASE WHEN $4 IN ('succeeded', 'failed', 'canceled') THEN now() END) RETURNING id::text`,
+		account, bot, thread, status, host, runtime).Scan(&turn); err != nil {
+		t.Fatal(err)
+	}
+	return bot, turn
+}
+
+func TestMintForAContainerBotTurn(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	_, turn := botTurn(t, f.d, 1, "helper", "host-a", "starting", "container")
+	tok, c := f.mint(t, Owner{BotTurnID: turn}, "ib-1-g0", 0)
+	if c.Owner.BotTurnID != turn || c.Owner.RunID != "" {
+		t.Fatalf("owner %+v", c.Owner)
+	}
+	var runID, turnCol *string
+	if err := f.d.Owner.QueryRow(ctx, `SELECT run_id::text, bot_turn_id::text FROM run_credentials WHERE id = $1`, c.ID).Scan(&runID, &turnCol); err != nil {
+		t.Fatal(err)
+	}
+	if runID != nil || turnCol == nil || *turnCol != turn {
+		t.Fatalf("row run_id %v bot_turn_id %v", runID, turnCol)
+	}
+	// It authenticates bound to its container, and to its turn, never to a run or another turn.
+	b := Binding{Host: "host-a", ContainerID: "ib-1-g0"}
+	if got, err := f.s.Authenticate(ctx, tok.Reveal(), b); err != nil || got.Owner.BotTurnID != turn {
+		t.Fatalf("authenticate %+v %v", got, err)
+	}
+	b.Owner = Owner{BotTurnID: turn}
+	if _, err := f.s.Authenticate(ctx, tok.Reveal(), b); err != nil {
+		t.Fatalf("bound to its turn: %v", err)
+	}
+	_, otherTurn := botTurn(t, f.d, 1, "other", "host-a", "running", "container")
+	for _, o := range []Owner{{BotTurnID: otherTurn}, {RunID: f.run}} {
+		b.Owner = o
+		if _, err := f.s.Authenticate(ctx, tok.Reveal(), b); !errors.Is(err, ErrWrongRun) {
+			t.Fatalf("bound to %+v: %v", o, err)
+		}
+	}
+	// A run's credential is not a bot turn's.
+	runTok, _ := f.mint(t, Owner{RunID: f.run}, "c1", 0)
+	if _, err := f.s.Authenticate(ctx, runTok.Reveal(), Binding{Host: "host-a", ContainerID: "c1", Owner: Owner{BotTurnID: turn}}); !errors.Is(err, ErrWrongRun) {
+		t.Fatalf("run credential as a bot turn's: %v", err)
+	}
+	// Its gateway token derives as any root's, with its own cap (no workflow baseline).
+	_, g, err := f.s.MintGateway(ctx, tok.Reveal(), Binding{Host: "host-a", ContainerID: "ib-1-g0"}, GatewaySpec{Routes: []string{"pdw"}, Providers: []string{"anthropic"}})
+	if err != nil || g.CapSource != CapDefault {
+		t.Fatalf("gateway %+v %v", g, err)
+	}
+	// The turn's end revokes the credential and what derives from it.
+	if _, err := f.d.Owner.Exec(ctx, `UPDATE bot_turns SET status = 'succeeded', finished_at = now() WHERE id = $1`, turn); err != nil {
+		t.Fatal(err)
+	}
+	if r := f.reason(t, c.ID); r != "run_ended" {
+		t.Fatalf("revoke reason %q", r)
+	}
+	var live bool
+	if err := f.d.Owner.QueryRow(ctx, `SELECT revoked_at IS NULL FROM derived_credentials WHERE id = $1`, g.ID).Scan(&live); err != nil || live {
+		t.Fatalf("gateway token live %v (%v)", live, err)
+	}
+	if _, err := f.s.Authenticate(ctx, tok.Reveal(), Binding{Host: "host-a", ContainerID: "ib-1-g0"}); !errors.Is(err, ErrRevoked) {
+		t.Fatalf("after the turn: %v", err)
+	}
+}
+
+func TestMintRefusesBotTurnsItShouldNot(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	_, paseoTurn := botTurn(t, f.d, 1, "v1", "host-a", "running", "paseo")
+	_, elsewhere := botTurn(t, f.d, 1, "far", "host-b", "starting", "container")
+	_, ended := botTurn(t, f.d, 1, "done", "host-a", "succeeded", "container")
+	_, otherAccount := botTurn(t, f.d, 2, "theirs", "host-a", "running", "container")
+	_, live := botTurn(t, f.d, 1, "live", "host-a", "running", "container")
+	for _, tc := range []struct {
+		owner Owner
+		want  error
+	}{
+		{Owner{BotTurnID: paseoTurn}, ErrNotContainer},
+		{Owner{BotTurnID: elsewhere}, ErrNotPlaced},
+		{Owner{BotTurnID: ended}, ErrEnded},
+		{Owner{BotTurnID: otherAccount}, ErrNotFound},
+		{Owner{BotTurnID: "not-a-uuid"}, ErrNotFound},
+		{Owner{BotTurnID: "00000000-0000-4000-8000-000000000000"}, ErrNotFound},
+		{Owner{BotTurnID: live, RunID: f.run}, ErrBadRequest},
+	} {
+		_, _, err := f.s.Mint(ctx, MintRequest{AccountID: 1, Host: "host-a", Owner: tc.owner, ContainerID: "ib-x-g0"})
+		if !errors.Is(err, tc.want) {
+			t.Errorf("%+v: %v, want %v", tc.owner, err, tc.want)
+		}
+	}
+	// A turn has one live credential: a newer generation replaces it, an older one is refused.
+	_, c0 := f.mint(t, Owner{BotTurnID: live}, "ib-l-g0", 0)
+	_, c1 := f.mint(t, Owner{BotTurnID: live}, "ib-l-g1", 1)
+	if r := f.reason(t, c0.ID); r != "generation" || c1.Generation != 1 {
+		t.Fatalf("replaced: %q", r)
+	}
+	if _, _, err := f.s.Mint(ctx, MintRequest{AccountID: 1, Host: "host-a", Owner: Owner{BotTurnID: live}, ContainerID: "ib-l-g0"}); !errors.Is(err, ErrStaleGeneration) {
+		t.Fatalf("older generation: %v", err)
+	}
+}

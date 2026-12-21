@@ -83,6 +83,29 @@ type CreateSpec struct {
 	NoPaseo    bool          // an exec-only container: no Paseo daemon
 	NoRestore  bool          // start from the base even if the run has a checkpoint
 	TTL        time.Duration // the intelligence.expires_at label; default 48 hours
+	// BotID makes this a container bot's turn (README, Bots: V2 container turns): RunID is the
+	// turn's id, the server's owner of the credential is the turn (/api/v2/bot-turns/<id>), the
+	// bot's files live in /work/bot (BotDir), and the agent socket serves only the turn's routes.
+	BotID string
+}
+
+// BotWorkDir is a container bot's own directory in its turn's container: its files, apart from
+// any checkout in /work/<repo>.
+const BotWorkDir = WorkDir + "/bot"
+
+// Bot environment in a container bot's turn, as `intelligence bot` reads it.
+const (
+	EnvBotID     = "INTELLIGENCE_BOT_ID"
+	EnvBotTurnID = "INTELLIGENCE_BOT_TURN_ID"
+	EnvBotDir    = "INTELLIGENCE_BOT_DIR"
+)
+
+// owner is the server path of what spec's credential belongs to: the run, or the bot turn.
+func (s CreateSpec) owner() string {
+	if s.BotID != "" {
+		return botTurnPath(s.RunID)
+	}
+	return ownerPath(s.RunID)
 }
 
 // CreateResult names the container and where its checkout starts: Restored is set when that
@@ -157,13 +180,20 @@ type state struct {
 	CapTokens      int64     `json:"cap_tokens"`
 	GatewayExpires time.Time `json:"gateway_expires_at"`
 	Paseo          bool      `json:"paseo"`
+	// BotID: the container is a container bot's turn (RunID), not a workflow run's.
+	BotID string `json:"bot_id,omitempty"`
 	// Failed marks the record a failed start leaves (its container, network and credential gone,
 	// a checkout it found kept): no command but the run's removal acts on it.
 	Failed bool `json:"failed,omitempty"`
 }
 
-// owner is the server path of the run the container belongs to.
-func (s state) owner() string { return ownerPath(s.RunID) }
+// owner is the server path of the run (or bot turn) the container belongs to.
+func (s state) owner() string {
+	if s.BotID != "" {
+		return botTurnPath(s.RunID)
+	}
+	return ownerPath(s.RunID)
+}
 
 // run is a live run on this host. mu serializes what changes it (checkpoints, renewals,
 // teardown); its agent socket reads only root, which never waits on them.
@@ -373,6 +403,8 @@ func (s CreateSpec) Validate() error {
 		return errors.New("a run container needs a valid branch (and base)")
 	case s.CPUs < 0 || s.CPUs > 256 || s.MemoryMB < 0 || s.MemoryMB > 1<<21 || s.PidsLimit < 0:
 		return errors.New("resources out of range")
+	case s.BotID != "" && !runIDRE.MatchString(s.BotID):
+		return errors.New("a bot turn's container needs the bot's id")
 	}
 	if s.Repo == "" {
 		// No repository yet: a V2 run's project finder works in its home directory.
@@ -402,7 +434,7 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 	m.noteAsked(spec.RunID, spec.Generation)
 	// The credential first: a stale generation is refused here, before the run's newer container,
 	// which this host may be running, is touched. Minting a newer one revokes the older's.
-	root, err := m.api.mintRoot(ctx, ownerPath(spec.RunID), name, spec.Generation, spec.Image)
+	root, err := m.api.mintRoot(ctx, spec.owner(), name, spec.Generation, spec.Image)
 	if err != nil {
 		return CreateResult{}, fmt.Errorf("the run credential: %w", err)
 	}
@@ -452,6 +484,9 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 	_, repoName, _ := CloneURL(spec.Repo)
 	ioDir, work := filepath.Join(dir, "io"), filepath.Join(dir, "work")
 	dirErr := os.MkdirAll(work, 0o700)
+	if dirErr == nil && spec.BotID != "" {
+		dirErr = os.MkdirAll(filepath.Join(work, "bot"), 0o700)
+	}
 	if dirErr == nil {
 		dirErr = os.RemoveAll(ioDir)
 	}
@@ -462,7 +497,8 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 		dirErr = fmt.Errorf("the run's socket path under %s is too long for a Unix socket: set a shorter HOST_RUNNER_STATE_DIR", m.cfg.StateDir)
 	}
 	st := state{RunID: spec.RunID, Container: name, Generation: spec.Generation, Image: spec.Image, Repo: spec.Repo,
-		Branch: spec.Branch, Base: spec.Base, Providers: spec.Providers, Routes: spec.Routes, CapTokens: spec.CapTokens, Paseo: !spec.NoPaseo}
+		Branch: spec.Branch, Base: spec.Base, Providers: spec.Providers, Routes: spec.Routes, CapTokens: spec.CapTokens, Paseo: !spec.NoPaseo,
+		BotID: spec.BotID}
 	reportWith := func(ctx context.Context, phase, detail, head, restored string) {
 		if err := m.api.report(ctx, st.owner(), phaseReport{ContainerID: name, Generation: spec.Generation, Image: spec.Image,
 			Phase: phase, Detail: detail, Head: head, Restored: restored}); err != nil {
@@ -536,6 +572,9 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 	}
 	if spec.NoPaseo {
 		env[EnvPaseo] = "off"
+	}
+	if spec.BotID != "" {
+		env[EnvBotID], env[EnvBotTurnID], env[EnvBotDir] = spec.BotID, spec.RunID, BotWorkDir
 	}
 	if slices.Contains(spec.Routes, "pdw") {
 		env[EnvPDW] = "on" // the runner points its agents' pdw at the gateway's /pdw/ route
@@ -1503,7 +1542,7 @@ func (m *Manager) SampleUsage(ctx context.Context, runID string) error {
 
 func (m *Manager) sampleUsage(ctx context.Context, r *run) error {
 	ur, ok := m.cfg.Engine.(UsageReader)
-	if !ok {
+	if !ok || r.st.BotID != "" { // a bot turn has no run liveness to feed
 		return nil
 	}
 	r.mu.Lock()
@@ -1533,8 +1572,9 @@ func (m *Manager) ReportAgentSessions(ctx context.Context, runID string) error {
 func (m *Manager) reportAgentSessions(ctx context.Context, r *run) error {
 	r.mu.Lock()
 	runID, container, gen, hasPaseo, sent := r.st.RunID, r.st.Container, r.st.Generation, r.st.Paseo, r.sessionsSent
+	bot := r.st.BotID != ""
 	r.mu.Unlock()
-	if !hasPaseo {
+	if !hasPaseo || bot { // a bot turn's agents are its turn's; the server keeps no run sessions for it
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -1641,4 +1681,25 @@ func gatewayNoProxy(gatewayURL string) string {
 		return ""
 	}
 	return imageNoProxy + "," + u.Hostname()
+}
+
+// BotDir is the host directory mounted at BotWorkDir in a container bot's turn's container:
+// where the host writes the bot's files before the turn and reads them back after.
+func (m *Manager) BotDir(turnID string) (string, error) {
+	r := m.get(turnID)
+	if r == nil || r.st.BotID == "" {
+		return "", ErrNoRun
+	}
+	return filepath.Join(r.dir, "work", "bot"), nil
+}
+
+// FinishBotTurn tells the server a container bot's turn's agent finished with answer (its last
+// message, "" for none), or failed (errText), with the turn's run credential: the server posts the
+// answer as the bot's reply unless the turn already replied or kept quiet, and ends the turn.
+func (m *Manager) FinishBotTurn(ctx context.Context, turnID, answer, errText string) error {
+	r := m.get(turnID)
+	if r == nil || r.st.BotID == "" {
+		return ErrNoRun
+	}
+	return m.api.postBotTurn(ctx, turnID, r.currentRoot(), r.st.Container, "finish", map[string]string{"answer": answer, "error": errText}, nil)
 }

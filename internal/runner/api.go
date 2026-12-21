@@ -116,6 +116,11 @@ func ownerPath(id string) string {
 	return "/api/v2/runs/" + id
 }
 
+// botTurnPath is the server's V2 path of a container bot's turn.
+func botTurnPath(id string) string {
+	return "/api/v2/bot-turns/" + id
+}
+
 func (a api) mintRoot(ctx context.Context, owner, container string, gen int, image string) (rootCredential, error) {
 	var c rootCredential
 	digest := ""
@@ -287,4 +292,45 @@ func (a api) latestCheckpoint(ctx context.Context, runID, root, container string
 		return out, false, nil
 	}
 	return out, err == nil, err
+}
+
+// ContainerHeader names, beside a run credential, the container that presents it: a bot turn's
+// routes bind the credential to it.
+const ContainerHeader = "X-Intelligence-Container"
+
+// RunTokenHeader carries a container's run credential to the server, beside the host key.
+const RunTokenHeader = runTokenHeader
+
+// postBotTurn posts in to the bot turn's /api/bot-turns/{id}/<action> with the turn's run
+// credential and its container.
+func (a api) postBotTurn(ctx context.Context, turnID, root, container, action string, in, out any) error {
+	b, err := json.Marshal(in)
+	if err != nil {
+		return err
+	}
+	key, err := a.key()
+	if err != nil || strings.TrimSpace(key) == "" {
+		return errors.New("no host key to reach the server with")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(a.server, "/")+"/api/bot-turns/"+turnID+"/"+action, bytes.NewReader(b))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(key))
+	req.Header.Set(runTokenHeader, root)
+	req.Header.Set(ContainerHeader, container)
+	resp, err := a.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode/100 != 2 {
+		return &APIError{Status: resp.StatusCode, Message: strings.TrimSpace(string(body))}
+	}
+	if out == nil {
+		return nil
+	}
+	return json.Unmarshal(body, out)
 }

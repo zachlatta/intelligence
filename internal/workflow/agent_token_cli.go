@@ -317,7 +317,9 @@ func (c agentTokenClient) doKeyed(method, path, auth, idem string, body any) age
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	req.Header.Set("Authorization", "Bearer "+auth)
+	if auth != "" { // through an agent socket there is none: the host adds its own
+		req.Header.Set("Authorization", "Bearer "+auth)
+	}
 	if agent := strings.TrimSpace(c.getenv("PASEO_AGENT_ID")); agent != "" {
 		req.Header.Set(AgentHeader, agent)
 	}

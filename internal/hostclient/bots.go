@@ -90,6 +90,9 @@ type BotTurnStartArgs struct {
 	ReuseAgentID    string            `json:"reuseAgentId,omitempty"`
 	IsolatedSession bool              `json:"isolatedSession,omitempty"`
 	Labels          map[string]string `json:"labels,omitempty"`
+	// Container runs the turn in a V2 run container of its own (a container bot), not in the
+	// bot's directory on this host (bot_containers.go).
+	Container *BotContainerSpec `json:"container,omitempty"`
 }
 
 // BotWorkspaceCollectArgs collect a bot's workspace files that differ from Base ({path: sha256},
@@ -98,6 +101,8 @@ type BotWorkspaceCollectArgs struct {
 	BotID  string            `json:"botId"`
 	TurnID string            `json:"turnId"`
 	Base   map[string]string `json:"base,omitempty"`
+	// Container: the turn ran in its own container: read its /work/bot, then remove it.
+	Container bool `json:"container,omitempty"`
 }
 
 // BotGateRunArgs run Command with sh -c in the bot's directory.
@@ -212,6 +217,9 @@ func parseBot(kind string, decode func(any) error) (any, error) {
 		if a.Provider == "" || strings.TrimSpace(a.Prompt) == "" {
 			return nil, errors.New("bot_turn_start needs a provider and a prompt")
 		}
+		if a.Container != nil && (a.Container.Image == "" || a.ReuseAgentID != "") {
+			return nil, errors.New("bot_turn_start: a container turn needs its image, and starts a fresh agent")
+		}
 		if len(a.Files) > botMaxFiles {
 			return nil, fmt.Errorf("bot_turn_start: at most %d files", botMaxFiles)
 		}
@@ -233,6 +241,9 @@ func parseBot(kind string, decode func(any) error) (any, error) {
 		}
 		if err := checkBotID(kind, a.BotID); err != nil {
 			return nil, err
+		}
+		if a.Container && !botUUIDRe.MatchString(a.TurnID) {
+			return nil, errors.New("bot_workspace_collect of a container turn needs its turnId")
 		}
 		for p := range a.Base {
 			if err := BotFilePath(p); err != nil {
@@ -315,6 +326,9 @@ func (w *Watcher) executeBot(ctx context.Context, cmd Command, parsed any) (Comm
 		}
 		return CommandResult{Gate: &g}, nil
 	case BotWorkspaceCollectArgs:
+		if a.Container {
+			return w.collectBotContainer(ctx, a)
+		}
 		root, err := w.botsDir()
 		if err != nil {
 			return CommandResult{}, err
@@ -333,6 +347,9 @@ func (w *Watcher) executeBot(ctx context.Context, cmd Command, parsed any) (Comm
 		r, err := collectBotWorkspace(dir, a.Base)
 		return CommandResult{BotFiles: &r}, err
 	case BotTurnStartArgs:
+		if a.Container != nil {
+			return w.startBotContainerTurn(ctx, cmd, a)
+		}
 		return w.startBotTurn(ctx, cmd, a)
 	}
 	return CommandResult{}, fmt.Errorf("unknown command kind %q", cmd.Kind)

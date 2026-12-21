@@ -81,15 +81,26 @@ func (b *Broker) now() time.Time {
 	return now().UTC().Truncate(time.Microsecond)
 }
 
-// Owner is what a request is for: one workflow run.
+// Owner is what a request is for: one workflow run, or (a run credential's owner, for PDW only)
+// one turn of a container bot.
 type Owner struct {
-	RunID string `json:"run_id,omitempty"`
+	RunID     string `json:"run_id,omitempty"`
+	BotTurnID string `json:"bot_turn_id,omitempty"`
 }
 
 func (o Owner) ok() bool { return isUUID(o.RunID) }
 
-// args is the owner as the run_id column takes it.
-func (o Owner) args() any { return o.RunID }
+// args is the owner as the run_id column takes it: NULL for a bot turn, which matches no run's row.
+func (o Owner) args() any {
+	if o.RunID == "" {
+		return nil
+	}
+	return o.RunID
+}
+
+// errBotTurnRoot refuses a bot turn's run credential everywhere but PDW: a bot reaches no catalog
+// secret, GitHub token or SSH session (README, Bots: V2 container turns).
+var errBotTurnRoot = &DeniedError{Reason: "a bot turn's run credential reaches only PDW, through its PDW capabilities"}
 
 // nullable is s, or NULL when s is empty.
 func nullable(s string) any {
@@ -136,6 +147,9 @@ type principals struct {
 
 func (b *Broker) principals(ctx context.Context, q querier, account int64, o Owner) (principals, error) {
 	p := principals{runID: o.RunID}
+	if !o.ok() {
+		return p, errBotTurnRoot
+	}
 	var repo, repoURL string
 	err := q.QueryRow(ctx, `SELECT workflow_id::text, repo, coalesce(repo_url, ''), runtime = 'container', created_at
 		FROM workflow_runs WHERE id = $1::uuid AND account_id = $2`,
@@ -384,16 +398,25 @@ func (b *Broker) liveRoot(ctx context.Context, cond string, arg any) (root, erro
 
 // liveRootIn is liveRoot read through q (a delivery's transaction).
 func (b *Broker) liveRootIn(ctx context.Context, q querier, cond string, arg any) (root, error) {
+	r, err := b.liveAnyRootIn(ctx, q, cond, arg)
+	if err == nil && r.Owner.BotTurnID != "" {
+		return r, errBotTurnRoot
+	}
+	return r, err
+}
+
+// liveAnyRootIn is liveRootIn that also takes a bot turn's run credential: for PDW only.
+func (b *Broker) liveAnyRootIn(ctx context.Context, q querier, cond string, arg any) (root, error) {
 	var (
 		r                  root
 		idleEnd            time.Time
 		revoked, suspended bool
 	)
-	err := q.QueryRow(ctx, `SELECT id::text, account_id, run_id::text,
+	err := q.QueryRow(ctx, `SELECT id::text, account_id, coalesce(run_id::text, ''), coalesce(bot_turn_id::text, ''),
 			host, container_id, generation, hard_expires_at, coalesce(last_used_at, created_at) + idle_timeout,
 			revoked_at IS NOT NULL, suspended_at IS NOT NULL
 		FROM run_credentials WHERE `+cond, arg).
-		Scan(&r.ID, &r.AccountID, &r.Owner.RunID, &r.Host, &r.ContainerID, &r.Generation, &r.HardExpiresAt, &idleEnd, &revoked, &suspended)
+		Scan(&r.ID, &r.AccountID, &r.Owner.RunID, &r.Owner.BotTurnID, &r.Host, &r.ContainerID, &r.Generation, &r.HardExpiresAt, &idleEnd, &revoked, &suspended)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return r, ErrUnauthorized
 	}
@@ -512,6 +535,15 @@ func (b *Broker) gatewayRoot(ctx context.Context, hash []byte, host string) (roo
 
 // gatewayRootIn is gatewayRoot read through q (a delivery's transaction).
 func (b *Broker) gatewayRootIn(ctx context.Context, q querier, hash []byte, host string) (root, []string, error) {
+	rt, routes, err := b.gatewayAnyRootIn(ctx, q, hash, host)
+	if err == nil && rt.Owner.BotTurnID != "" {
+		return rt, nil, errBotTurnRoot
+	}
+	return rt, routes, err
+}
+
+// gatewayAnyRootIn is gatewayRootIn that also takes a bot turn's gateway token: for PDW only.
+func (b *Broker) gatewayAnyRootIn(ctx context.Context, q querier, hash []byte, host string) (root, []string, error) {
 	var (
 		rootID    *string
 		tokenHost string
@@ -531,7 +563,7 @@ func (b *Broker) gatewayRootIn(ctx context.Context, q querier, hash []byte, host
 	if rootID == nil || revoked || tokenHost != host || (expires != nil && !b.now().Before(*expires)) {
 		return root{}, nil, ErrUnauthorized
 	}
-	rt, err := b.liveRootIn(ctx, q, `id = $1::uuid`, *rootID)
+	rt, err := b.liveAnyRootIn(ctx, q, `id = $1::uuid`, *rootID)
 	if err != nil {
 		return root{}, nil, err
 	}
@@ -837,7 +869,7 @@ func (b *Broker) Sweep(ctx context.Context) (int, error) {
 		return n, err
 	}
 	rows, err := b.DB.Query(ctx, `SELECT d.id::text, d.account_id, d.delivery, rc.id::text,
-			rc.run_id::text, rc.host, rc.container_id,
+			coalesce(rc.run_id::text, ''), rc.host, rc.container_id,
 			coalesce(c.name, ''), coalesce(rc.revoke_reason, '')
 		FROM derived_credentials d
 		JOIN run_credentials rc ON rc.id = d.run_credential_id

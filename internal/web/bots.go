@@ -41,14 +41,15 @@ func (a *app) botRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/bots/{id}/routines/{rid}/approve", a.write(a.botOwner(a.approveBotRoutine)))
 	mux.HandleFunc("POST /api/bots/{id}/routines/{rid}/run", a.botCaller(bot.ActionBotRoutineRun, a.runBotRoutine))
 	mux.HandleFunc("POST /api/bots/{id}/turns/{tid}/cancel", a.botCaller(bot.ActionBotTurnCancel, a.cancelBotTurn))
-	// a turn's host, with its key: only for the turn it runs, only its own bot
-	mux.HandleFunc("POST /api/bot-turns/{id}/reply", a.hostWrite(a.botTurnReply))
-	mux.HandleFunc("POST /api/bot-turns/{id}/quiet", a.hostWrite(a.botTurnQuiet))
-	mux.HandleFunc("POST /api/bot-turns/{id}/notify", a.hostWrite(a.botTurnNotify))
-	mux.HandleFunc("GET /api/bot-turns/{id}/files", a.hostRead(a.botTurnFilesGet))
-	mux.HandleFunc("POST /api/bot-turns/{id}/files", a.hostWrite(a.botTurnFilesPost))
-	mux.HandleFunc("POST /api/bot-turns/{id}/done", a.hostWrite(a.botTurnDone))
-	mux.HandleFunc("POST /api/bot-turns/{id}/fail", a.hostWrite(a.botTurnFail))
+	// a turn's host, with its key: only for the turn it runs, only its own bot; a container
+	// turn's also with its container's run token (botTurnBound)
+	mux.HandleFunc("POST /api/bot-turns/{id}/reply", a.hostWrite(a.botTurnBound(a.botTurnReply)))
+	mux.HandleFunc("POST /api/bot-turns/{id}/quiet", a.hostWrite(a.botTurnBound(a.botTurnQuiet)))
+	mux.HandleFunc("POST /api/bot-turns/{id}/notify", a.hostWrite(a.botTurnBound(a.botTurnNotify)))
+	mux.HandleFunc("GET /api/bot-turns/{id}/files", a.hostRead(a.botTurnBound(a.botTurnFilesGet)))
+	mux.HandleFunc("POST /api/bot-turns/{id}/files", a.hostWrite(a.botTurnBound(a.botTurnFilesPost)))
+	mux.HandleFunc("POST /api/bot-turns/{id}/done", a.hostWrite(a.botTurnBound(a.botTurnDone)))
+	mux.HandleFunc("POST /api/bot-turns/{id}/fail", a.hostWrite(a.botTurnBound(a.botTurnFail)))
 }
 
 // botThreadRequest is POST /api/bots/{id}/threads.

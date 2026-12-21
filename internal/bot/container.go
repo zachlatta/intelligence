@@ -1,0 +1,180 @@
+package bot
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/hostclient"
+)
+
+// The container runtime (README, Bots: V2 container turns): a bot whose runtime is container runs
+// each turn in a fenced V2 run container of its own on one of the account's container hosts
+// (host_capacity runtime container or both, with HOST_RUNNER on), from the newest published
+// runtime image. The host mints the container's run credential for the turn
+// (/api/v2/bot-turns/{id}/credentials), and the gateway token derived from it carries the pdw
+// route, which the secret broker limits to the bot's PDW capabilities and nothing else. The
+// container's agent reaches the server only through its agent socket, for its own turn
+// (/v2/bot-turns/{id}/...), each call bound to the turn's run credential and container. The
+// host reports the agent's final answer (finish); bot_workspace_collect reads /work/bot back and
+// removes the container.
+
+// containerStartTTL bounds a container turn's start: an image pull and Paseo's start take longer
+// than a host directory's.
+const containerStartTTL = 30 * time.Minute
+
+// ContainerLauncher runs a container bot's turn in a V2 run container of its own on a container
+// host, through the host's runner (README, Bots, V2 container turns).
+type ContainerLauncher struct {
+	// TTL is the container's intelligence.expires_at label: at most this long; default 3 hours.
+	TTL time.Duration
+}
+
+// pickContainerHost is the account's available, ready container host for the bot: bot.host when set
+// (and a container host), else the first by name.
+func pickContainerHost(ctx context.Context, tx pgx.Tx, account int64, pinned string, now time.Time) (string, error) {
+	var host string
+	err := tx.QueryRow(ctx, `SELECT h.name FROM hosts h
+		JOIN host_capacity c ON c.host = h.name AND c.runtime IN ('container', 'both')
+		WHERE EXISTS (SELECT 1 FROM host_keys k WHERE k.host = h.name AND k.account_id = $1)
+		  AND c.lifecycle = 'ready' AND host_availability(h, $3::timestamptz) = 'available'
+		  AND ($2 = '' OR h.name = $2)
+		ORDER BY h.name LIMIT 1`, account, pinned, now).Scan(&host)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", ErrNoHost
+	}
+	return host, err
+}
+
+// containerSpec is what the bot's turn container runs: the newest runtime image, the bot's model
+// providers, and the pdw route when it has a PDW capability.
+func containerSpec(ctx context.Context, tx pgx.Tx, b Bot, ttl time.Duration) (*hostclient.BotContainerSpec, error) {
+	var image string
+	err := tx.QueryRow(ctx, `SELECT image_ref FROM runtime_images ORDER BY published_at DESC, digest LIMIT 1`).Scan(&image)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, &Error{Status: 409, Msg: "no runtime image is published yet (intelligence runtime-image publish)"}
+	}
+	if err != nil {
+		return nil, err
+	}
+	s := &hostclient.BotContainerSpec{Image: image, Repo: b.RepoURL, TTLSeconds: int64(ttl / time.Second)}
+	for _, p := range []string{b.Provider, b.BGProvider} {
+		if p = strings.TrimSpace(p); p != "" && !slices.Contains(s.Providers, p) {
+			s.Providers = append(s.Providers, p)
+		}
+	}
+	if len(b.PDWCapabilities) > 0 {
+		s.Routes = []string{"pdw"}
+	}
+	return s, nil
+}
+
+func (l ContainerLauncher) StartTurn(ctx context.Context, tx pgx.Tx, s StartSpec) (Dispatch, error) {
+	host, err := pickContainerHost(ctx, tx, s.Account, s.Bot.Host, s.Now)
+	if err != nil {
+		return Dispatch{}, err
+	}
+	ttl := l.TTL
+	if ttl <= 0 {
+		ttl = 3 * time.Hour
+	}
+	spec, err := containerSpec(ctx, tx, s.Bot, ttl)
+	if err != nil {
+		return Dispatch{}, err
+	}
+	// Each turn has a container of its own: no warm agent carries over.
+	s.Args.ReuseAgentID, s.Args.Container = "", spec
+	return enqueue(ctx, tx, host, hostclient.BotTurnStartKind, s.Args, containerStartTTL, s.Now)
+}
+
+func (ContainerLauncher) CollectWorkspace(ctx context.Context, tx pgx.Tx, s CollectSpec) (Dispatch, error) {
+	s.Args.Container = true
+	return enqueue(ctx, tx, s.Host, hostclient.BotWorkspaceCollectKind, s.Args, collectTTL, s.Now)
+}
+
+// ErrContainerGate: a container bot's routine has nowhere to run a gate command yet.
+var ErrContainerGate = &Error{Status: 501, Msg: "a container bot's routine cannot run a gate command yet: remove the gate, or run the bot on paseo"}
+
+func (ContainerLauncher) RunGate(context.Context, pgx.Tx, GateSpec) (Dispatch, error) {
+	return Dispatch{}, ErrContainerGate
+}
+
+// TurnContainer is the runtime of the account's turn id that host runs and, for a container
+// turn, the container its run credential is bound to ("" until the host minted it). A turn
+// another host runs is ErrNotFound.
+func (s *Store) TurnContainer(ctx context.Context, account int64, host, id string) (runtime, container string, err error) {
+	if !uuidRe.MatchString(id) {
+		return "", "", ErrNotFound
+	}
+	err = s.DB.QueryRow(ctx, `SELECT runtime, container_id FROM bot_turns WHERE id = $1 AND account_id = $2 AND host = $3`,
+		id, account, host).Scan(&runtime, &container)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", "", ErrNotFound
+	}
+	return runtime, container, err
+}
+
+// BindContainer records the container a container turn's run credential is bound to: the first
+// one minted, by the host running the turn. A turn keeps that container.
+func (s *Store) BindContainer(ctx context.Context, account int64, host, id, container string) error {
+	_, err := s.hostTurn(ctx, account, host, id, func(tx pgx.Tx, t *Turn, _ time.Time) error {
+		var runtime, cur string
+		if err := tx.QueryRow(ctx, `SELECT runtime, container_id FROM bot_turns WHERE id = $1`, t.ID).Scan(&runtime, &cur); err != nil {
+			return err
+		}
+		switch {
+		case runtime != RuntimeContainer:
+			return conflict("turn %s does not run in a container", t.ID)
+		case cur != "" && cur != container:
+			return conflict("turn %s already runs in container %s", t.ID, cur)
+		}
+		_, err := tx.Exec(ctx, `UPDATE bot_turns SET container_id = $2 WHERE id = $1`, t.ID, container)
+		return err
+	})
+	return err
+}
+
+// FinishContainer ends the container turn host is running once its agent finished: errText fails
+// it; else answer, the agent's last message, is posted as the bot's reply unless the turn already
+// replied or kept quiet (a routine's HEARTBEAT_OK or NO_REPLY posts nothing), and it succeeds.
+func (s *Store) FinishContainer(ctx context.Context, account int64, host, turnID, answer, errText string) (Turn, error) {
+	if strings.TrimSpace(errText) != "" {
+		return s.Fail(ctx, account, host, turnID, errText)
+	}
+	answer = strings.TrimSpace(answer)
+	if len(answer) > maxMessageBytes {
+		answer = strings.ToValidUTF8(answer[:maxMessageBytes-len("\n[cut]")], "") + "\n[cut]"
+	}
+	_, err := s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
+		if !needsAnswer(*t) || answer == "" {
+			return nil
+		}
+		if t.Kind != "message" && isQuiet(answer) {
+			_, err := tx.Exec(ctx, `UPDATE bot_turns SET outcome = 'no_change' WHERE id = $1`, t.ID)
+			return err
+		}
+		a := turnActor(*t)
+		if _, err := tx.Exec(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, turn_id, created_at)
+			VALUES ($1, $2, $3, 'bot', $4, $5, $6, $7, $8)`, account, t.BotID, t.ThreadID, a.Origin, a.Name, answer, t.ID, now); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE bot_threads SET last_message_at = $2 WHERE id = $1`, t.ThreadID, now); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `UPDATE bot_turns SET replied = true, outcome = 'replied' WHERE id = $1`, t.ID)
+		return err
+	})
+	if err != nil {
+		return Turn{}, err
+	}
+	t, err := s.Done(ctx, account, host, turnID, "")
+	if err != nil {
+		return Turn{}, fmt.Errorf("ending the turn: %w", err)
+	}
+	return t, nil
+}

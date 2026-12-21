@@ -586,7 +586,7 @@ func (b *Broker) sweepGitHub(ctx context.Context, now time.Time) (int, error) {
 		return 0, err
 	}
 	rows, err := b.DB.Query(ctx, `SELECT d.id::text, d.account_id, d.delivery, d.expires_at, d.revoke_result, t.sealed, t.repo, t.profile,
-			rc.id::text, rc.run_id::text, rc.host, rc.container_id,
+			rc.id::text, coalesce(rc.run_id::text, ''), rc.host, rc.container_id,
 			coalesce(rc.revoke_reason, '')
 		FROM derived_credentials d
 		JOIN secret_github_tokens t ON t.derived_credential_id = d.id

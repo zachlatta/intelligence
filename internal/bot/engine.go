@@ -488,9 +488,16 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 			}
 		}
 		baseJSON, _ := json.Marshal(base)
+		// The PDW capabilities it starts with: a container turn's PDW reach is these and the bot's
+		// current ones together (secret broker), so widening the bot waits for its next turn.
+		caps := b.PDWCapabilities
+		if caps == nil {
+			caps = []string{}
+		}
+		capsJSON, _ := json.Marshal(caps)
 		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET status = 'starting', host = $2, runtime = $3, provider = $4, model = $5, thinking = $6,
-				isolated_session = $7, start_command_id = $8, base_files = $9, transcript_seq = $10, started_at = $11
-			WHERE id = $1`, t.ID, d.Host, b.Runtime, args.Provider, args.Model, args.Thinking, args.IsolatedSession, d.CommandID, baseJSON, seq, now); err != nil {
+				isolated_session = $7, start_command_id = $8, base_files = $9, transcript_seq = $10, started_at = $11, pdw_capabilities = $12
+			WHERE id = $1`, t.ID, d.Host, b.Runtime, args.Provider, args.Model, args.Thinking, args.IsolatedSession, d.CommandID, baseJSON, seq, now, capsJSON); err != nil {
 			return nil, err
 		}
 		return nil, publish(ctx, tx, account, b.ID)
@@ -649,17 +656,17 @@ func (e *Engine) collected(ctx context.Context, commandID string, c commandRow) 
 
 // running is a running turn as the reconciler sees it, with its agent.
 type running struct {
-	id, host, agentID, outcome, agentStatus string
-	account                                 int64
-	since                                   time.Time
-	idleSince                               *time.Time
-	replied, agentKnown, answered           bool
+	id, host, agentID, outcome, agentStatus, runtime string
+	account                                          int64
+	since                                            time.Time
+	idleSince                                        *time.Time
+	replied, agentKnown, answered                    bool
 }
 
 // reconcile ends running turns whose agents finished (idle, after answering, for Settle), errored
 // or went missing, and those running past TurnTimeout.
 func (e *Engine) reconcile(ctx context.Context) error {
-	rows, err := e.Store.DB.Query(ctx, `SELECT t.id::text, t.account_id, t.host, t.agent_id, t.outcome, coalesce(a.status, ''), a.id IS NOT NULL,
+	rows, err := e.Store.DB.Query(ctx, `SELECT t.id::text, t.account_id, t.host, t.agent_id, t.runtime, t.outcome, coalesce(a.status, ''), a.id IS NOT NULL,
 			coalesce(t.running_at, t.started_at, t.created_at), t.idle_since, t.replied,
 			EXISTS (SELECT 1 FROM transcript_entries x WHERE x.host = t.host AND x.agent_id = t.agent_id AND x.seq_start > t.transcript_seq
 				AND x.kind = 'assistant_message' AND x.text <> '')
@@ -670,7 +677,7 @@ func (e *Engine) reconcile(ctx context.Context) error {
 	}
 	list, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (running, error) {
 		var x running
-		return x, r.Scan(&x.id, &x.account, &x.host, &x.agentID, &x.outcome, &x.agentStatus, &x.agentKnown, &x.since, &x.idleSince, &x.replied, &x.answered)
+		return x, r.Scan(&x.id, &x.account, &x.host, &x.agentID, &x.runtime, &x.outcome, &x.agentStatus, &x.agentKnown, &x.since, &x.idleSince, &x.replied, &x.answered)
 	})
 	if err != nil {
 		return err
@@ -703,6 +710,10 @@ func (e *Engine) reconcileOne(ctx context.Context, x running, now time.Time) err
 	switch {
 	case now.Sub(x.since) > e.timeout():
 		return fail(fmt.Sprintf("timed out after %s", e.timeout()))
+	case x.runtime == RuntimeContainer:
+		// Its agent is in its container's own Paseo daemon, which the host watches and reports on
+		// (finish); the host's agents and transcripts know nothing of it.
+		return nil
 	case x.agentID == "":
 		return nil
 	case !x.agentKnown:

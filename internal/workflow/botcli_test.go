@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/zachlatta/intelligence/internal/runner"
 )
 
 const testTurn = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
@@ -167,5 +170,64 @@ func TestBotCLIFindsTheCurrentTurnInsideABotDirectory(t *testing.T) {
 	}
 	if code := run("done", "--turn", testTurn); code != 0 || calls()[len(calls())-1].path != "/api/bot-turns/"+testTurn+"/done" {
 		t.Fatalf("--turn wins: exit %d", code)
+	}
+}
+
+// Inside a container bot's turn, `intelligence bot` reaches the server only through the
+// container's agent socket, and only for its turn's commands: the host adds its key and the
+// turn's run credential there.
+func TestBotCLIInsideABotContainerUsesTheAgentSocket(t *testing.T) {
+	t.Parallel()
+	sock := filepath.Join(t.TempDir(), "agent.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var paths, auths []string
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths, auths = append(paths, r.Method+" "+r.URL.Path), append(auths, r.Header.Get("Authorization"))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, ".turn"), []byte(testTurn+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{"HOME": t.TempDir(), runner.EnvAgentSock: sock, "INTELLIGENCE_BOT_DIR": dir}
+	getenv := func(k string) string { return env[k] }
+	run := func(args ...string) int {
+		var out, errBuf bytes.Buffer
+		return BotCLI(context.Background(), args, getenv, strings.NewReader(""), &out, &errBuf, nil)
+	}
+	for _, args := range [][]string{{"reply", "--text", "hi"}, {"quiet"}, {"file", "read", "--path", "MEMORY.md"}, {"done"}} {
+		if code := run(args...); code != 0 {
+			t.Fatalf("%v: exit %d", args, code)
+		}
+	}
+	want := []string{"POST /v2/bot-turns/" + testTurn + "/reply", "POST /v2/bot-turns/" + testTurn + "/quiet",
+		"POST /v2/bot-turns/" + testTurn + "/files", "POST /v2/bot-turns/" + testTurn + "/done"}
+	mu.Lock()
+	defer mu.Unlock()
+	if strings.Join(paths, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("paths %v", paths)
+	}
+	for _, a := range auths {
+		if strings.TrimPrefix(a, "Bearer ") != "" {
+			t.Fatalf("a credential left the container: %q", a)
+		}
+	}
+	// Nothing but its turn's commands: no bot management, no SQL.
+	for _, args := range [][]string{{"ls"}, {"message", "chief", "--text", "x"}, {"create", "--slug", "x"}} {
+		if code := run(args...); code == 0 {
+			t.Fatalf("%v ran inside the container", args)
+		}
+	}
+	if len(paths) != len(want) {
+		t.Fatalf("refused commands reached the socket: %v", paths)
 	}
 }

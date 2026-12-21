@@ -28,7 +28,10 @@ type fakePDW struct {
 	mints     []fakeMint // every accepted mint body, in order
 	failNext  int        // the next N revokes answer 503
 	refuseAll bool       // every mint answers 503
-	srv       *httptest.Server
+	// botPrincipals: this PDW knows bot:<id> principals (bot:<id> needs workflow_id bot-<id>);
+	// without it, like PDW today, only workflow:<id> is spelled right (400 otherwise).
+	botPrincipals bool
+	srv           *httptest.Server
 }
 
 type fakeMint struct {
@@ -132,6 +135,13 @@ func (p *fakePDW) mint(w http.ResponseWriter, r *http.Request) {
 		return
 	case !slices.Equal(keys, []string{"host", "run_id", "workflow_id"}):
 		http.Error(w, "a child carries exactly run_id, workflow_id, host", http.StatusBadRequest)
+		return
+	case p.botPrincipals && strings.HasPrefix(body.ParentPrincipal, "bot:") && !slices.Contains(p.allowed, body.ParentPrincipal):
+		http.Error(w, "this issuer may not assert that principal: "+body.ParentPrincipal, http.StatusForbidden)
+		return
+	case p.botPrincipals && strings.HasPrefix(body.ParentPrincipal, "bot:") && "bot-"+strings.TrimPrefix(body.ParentPrincipal, "bot:") == body.Labels["workflow_id"]:
+	case body.ParentPrincipal != "" && !strings.HasPrefix(body.ParentPrincipal, "workflow:"):
+		http.Error(w, "parent_principal must be spelled workflow:<id>", http.StatusBadRequest)
 		return
 	case body.ParentPrincipal != "" && body.ParentPrincipal != "workflow:"+body.Labels["workflow_id"]:
 		http.Error(w, "parent_principal does not name this run's workflow_id label", http.StatusBadRequest)

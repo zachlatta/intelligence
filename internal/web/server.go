@@ -64,7 +64,8 @@ type Config struct {
 	SQLTimeout time.Duration // per SQL API query; default 5s
 	BinDir     string        // host binaries, intelligence-<os>-<arch>, served for self-update; "" = none
 	// WorkflowContainerRuntime lets workflows with runtime v2 start runs (WORKFLOW_CONTAINER_RUNTIME):
-	// the pool scheduler places each and launches its container, where its agents run.
+	// the pool scheduler places each and launches its container, where its agents run. It also
+	// runs container bots' turns (bot.ContainerLauncher).
 	WorkflowContainerRuntime bool
 	// HostMonitoringOrder is the hosts Host monitoring (/resources) lists first, in order
 	// (HOST_MONITORING_ORDER); remaining hosts follow in their existing order.
@@ -274,6 +275,11 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 		a.bots.Push = a.push
 	}
 	a.botEngine = bot.NewEngine(a.bots)
+	if cfg.WorkflowContainerRuntime {
+		// Container bots run on the V2 runtime only while the server has it on; off, their turns
+		// fail with ErrContainerV2 as before.
+		a.botEngine.Container = bot.ContainerLauncher{}
+	}
 	a.wf.Notify = cfg.HostAlerts
 	a.wf.NotifyAccount = cfg.PDWAccount
 	a.wf.SecretBox = cfg.SecretBox
@@ -557,6 +563,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	a.sshAccessRoutes(mux)
 	a.agentTokenRoutes(mux)
 	a.botRoutes(mux)
+	a.botContainerRoutes(mux)
 	mux.HandleFunc("POST /api/broker/logins", a.hostWrite(a.enrollBrokerLogin))
 	mux.HandleFunc("POST /api/broker/leases/sync", a.syncBrokerLeases)
 	mux.HandleFunc("POST /api/broker/leases", a.write(a.issueBrokerLeases))

@@ -183,7 +183,7 @@ func (b *Broker) liveSSHGrant(ctx context.Context, rt root, target, command stri
 // revoked, is revoked with result ok (its key was only ever in the gateway's memory, and the
 // certificate is useless past its end), with a revoke event.
 func (b *Broker) sweepSSH(ctx context.Context, now time.Time) (int, error) {
-	rows, err := b.DB.Query(ctx, `SELECT d.id::text, d.account_id, rc.id::text, rc.run_id::text, rc.host, rc.container_id,
+	rows, err := b.DB.Query(ctx, `SELECT d.id::text, d.account_id, rc.id::text, coalesce(rc.run_id::text, ''), rc.host, rc.container_id,
 			coalesce(t.name, ''),
 			CASE WHEN g.revoked_at IS NOT NULL THEN 'grant revoked: ' || g.revoke_reason
 			     WHEN rc.revoked_at IS NOT NULL THEN 'run credential revoked: ' || coalesce(rc.revoke_reason, '')

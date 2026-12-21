@@ -385,7 +385,7 @@ var pdwToolRE = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
 // capability reaches nothing. skills_write, the fleet-wide shared skill library's writes, is in
 // no default and reaches nothing unless it is granted on its own.
 const (
-	CapPDWRead            = "pdw_read"             // PDW's own read tools and Intelligence's query
+	CapPDWRead            = "pdw_read"             // PDW's own read tools and Intelligence's read tools
 	CapSkillsRead         = "skills_read"          // the shared skill library's reads
 	CapPDWProposeMutation = "pdw_propose_mutation" // propose and withdraw a reviewed mutation
 	CapPDWNotify          = "pdw_notify"           // notify
@@ -396,10 +396,10 @@ const (
 
 // pdwCapabilityTools are each capability's tools, by their exact names in PDW's tools API.
 var pdwCapabilityTools = map[string][]string{
-	// PDW's own reads (pdwReadTools' first part) and Intelligence's read-only query.
+	// PDW's own reads (pdwReadTools' first part) and Intelligence's read-only guide and query.
 	CapPDWRead: {"connections", "context", "describe_table", "feed_events", "feed_get", "feed_history", "feed_list",
 		"feed_stats", "get_object", "propose_mutation_help", "query", "readme", "run", "schema_overview", "search", "sql",
-		"intelligence__query"},
+		"intelligence__readme", "intelligence__schema_overview", "intelligence__describe_table", "intelligence__query"},
 	CapSkillsRead: {"skills__skill_list", "skills__skill_search", "skills__skill_read", "skills__skill_file",
 		"skills__knowledge_search", "skills__skill_history", "skills__skill_stats"},
 	// PDW's own proposals, which still go through its review gate and auto-approval policies.
@@ -508,9 +508,20 @@ func PDWAllowsCapabilities(caps []string, method, path string) error {
 }
 
 // pdwPolicy is what a run may do with PDW: the account's pdw catalog entry, requested by the run
-// and granted to its workflow, repository or account (requested ∩ granted), with its access.
+// and granted to its workflow, repository or account (requested ∩ granted), with its access. For
+// a bot turn it is the bot's capability profile instead (caps, access "capabilities").
 type pdwPolicy struct {
 	name, access, workflowID string
+	botID                    string   // a bot turn's bot
+	caps                     []string // a bot turn's PDW capabilities; nil for a run
+}
+
+// allows is PDWAllows or PDWAllowsCapabilities, as pol is a run's or a bot turn's.
+func (pol pdwPolicy) allows(method, path string) error {
+	if pol.botID != "" {
+		return PDWAllowsCapabilities(pol.caps, method, path)
+	}
+	return PDWAllows(pol.access, method, path)
 }
 
 func (b *Broker) pdwPolicy(ctx context.Context, rt root) (pdwPolicy, error) {
@@ -521,6 +532,9 @@ func (b *Broker) pdwPolicy(ctx context.Context, rt root) (pdwPolicy, error) {
 	}
 	if err != nil {
 		return pol, err
+	}
+	if rt.Owner.BotTurnID != "" {
+		return b.botPDWPolicy(ctx, rt, pol)
 	}
 	run := rt.Owner.args()
 	var asked *string
@@ -564,6 +578,38 @@ func (b *Broker) pdwPolicy(ctx context.Context, rt root) (pdwPolicy, error) {
 	return pol, nil
 }
 
+// botPDWPolicy is a container bot turn's PDW reach: the capabilities the turn started with that
+// its bot still has (IntersectPDWCapabilities), so the owner narrowing the bot reaches a running
+// turn at once and widening it waits for the next. The bot's pdw_capabilities, which only its
+// owner widens past the read-only default, are its grant: no secret_requests or secret_grants
+// row, and no per-run approval (a turn has no one to wait on). A turn that is not starting or
+// running, or a bot that is archived, reaches nothing.
+func (b *Broker) botPDWPolicy(ctx context.Context, rt root, pol pdwPolicy) (pdwPolicy, error) {
+	var status string
+	var archived bool
+	var turnCaps, botCaps []byte
+	err := b.DB.QueryRow(ctx, `SELECT t.bot_id::text, t.status, t.pdw_capabilities, b.pdw_capabilities, b.deleted_at IS NOT NULL
+		FROM bot_turns t JOIN bots b ON b.id = t.bot_id
+		WHERE t.id = $1::uuid AND t.account_id = $2`, rt.Owner.BotTurnID, rt.AccountID).
+		Scan(&pol.botID, &status, &turnCaps, &botCaps, &archived)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return pol, ErrUnauthorized
+	}
+	if err != nil {
+		return pol, err
+	}
+	if archived || (status != "starting" && status != "running") {
+		return pol, &DeniedError{Reason: "the bot turn has ended, or its bot is archived"}
+	}
+	var fromTurn, fromBot []string
+	if json.Unmarshal(turnCaps, &fromTurn) != nil || json.Unmarshal(botCaps, &fromBot) != nil {
+		return pol, &DeniedError{Reason: "the bot's PDW capabilities are unreadable"}
+	}
+	pol.access = "capabilities"
+	pol.caps = IntersectPDWCapabilities(fromTurn, fromBot)
+	return pol, nil
+}
+
 // PDWToken gives the gateway the PDW child token of the run behind req's gateway token, minting it
 // on the run's first call and replacing it before it expires or idles out. The gateway token must
 // be live, from its host, derived from a live run credential and allow the route pdw; the run must
@@ -577,7 +623,7 @@ func (b *Broker) PDWToken(ctx context.Context, req PDWRequest) (PDWToken, error)
 	if len(req.Method) > 16 || len(req.Path) > 1024 || (req.Rejected != "" && !isUUID(req.Rejected)) {
 		return PDWToken{}, ErrBadRequest
 	}
-	rt, routes, err := b.gatewayRoot(ctx, hash, req.Host)
+	rt, routes, err := b.gatewayAnyRootIn(ctx, b.DB, hash, req.Host)
 	if err != nil {
 		return PDWToken{}, err
 	}
@@ -595,7 +641,7 @@ func (b *Broker) PDWToken(ctx context.Context, req PDWRequest) (PDWToken, error)
 	if err != nil {
 		return PDWToken{}, deny(pol.name, err)
 	}
-	if err := PDWAllows(pol.access, req.Method, req.Path); err != nil {
+	if err := pol.allows(req.Method, req.Path); err != nil {
 		return PDWToken{}, deny(pol.name, err)
 	}
 	if b.PDW == nil {
@@ -651,7 +697,7 @@ func (b *Broker) pdwChild(ctx context.Context, rt root, pol pdwPolicy, rejected 
 			return PDWToken{}, err
 		}
 	}
-	return PDWToken{Token: h.token, ClientName: h.clientName, BaseURL: e.base, Access: pol.access,
+	return PDWToken{Token: h.token, ClientName: h.clientName, BaseURL: e.base, Access: pol.access, Capabilities: pol.caps,
 		CredentialID: h.credID, TokenID: h.tokenID, ExpiresAt: h.expires}, nil
 }
 
@@ -672,6 +718,11 @@ func (b *Broker) pdwMint(ctx context.Context, rt root, pol pdwPolicy, now time.T
 	}
 	id, workflow := rt.Owner.RunID, pol.workflowID
 	principal := "workflow:" + workflow
+	if pol.botID != "" {
+		// A bot turn: its child is the bot's, labelled with the turn as its run, and asserts
+		// bot:<id> so a PDW mutation policy grant can name the bot itself.
+		id, workflow, principal = "bot-"+rt.Owner.BotTurnID, "bot-"+pol.botID, "bot:"+pol.botID
+	}
 	req := pdwChildRequest{
 		Name: PDWChildPrefix + id + "-" + strconv.Itoa(rt.Generation), Scope: "agent",
 		TTL: ttl.String(), IdleTimeout: PDWIdle.String(), ParentPrincipal: principal,
@@ -679,8 +730,9 @@ func (b *Broker) pdwMint(ctx context.Context, rt root, pol pdwPolicy, now time.T
 	}
 	child, err := b.PDW.mintChild(ctx, issuer, req)
 	var pe *pdwError
-	if errors.As(err, &pe) && pe.status == http.StatusForbidden {
-		// The issuer may not assert this workflow: mint a plain agent child, whose proposals PDW reviews.
+	if errors.As(err, &pe) && (pe.status == http.StatusForbidden || pol.botID != "" && pe.status == http.StatusBadRequest) {
+		// The issuer may not assert this principal (or, for bot:<id>, this PDW does not know the
+		// spelling yet): mint a plain agent child, whose proposals PDW reviews.
 		req.ParentPrincipal = ""
 		child, err = b.PDW.mintChild(ctx, issuer, req)
 	}
@@ -691,7 +743,7 @@ func (b *Broker) pdwMint(ctx context.Context, rt root, pol pdwPolicy, now time.T
 	if child.ExpiresAt.IsZero() {
 		expires = now.Add(ttl)
 	}
-	asserted := "no principal (the issuer may not assert workflow:" + workflow + ")"
+	asserted := "no principal (the issuer may not assert " + principal + ")"
 	if req.ParentPrincipal != "" {
 		asserted = "principal " + req.ParentPrincipal
 	}
@@ -726,7 +778,7 @@ func (b *Broker) pdwMint(ctx context.Context, rt root, pol pdwPolicy, now time.T
 // anyway. It returns how many it finished.
 func (b *Broker) sweepPDW(ctx context.Context, now time.Time) (int, error) {
 	rows, err := b.DB.Query(ctx, `SELECT d.id::text, d.account_id, d.upstream_ref, d.expires_at, d.revoked_at >= d.expires_at,
-			rc.id::text, rc.run_id::text, rc.host, rc.container_id,
+			rc.id::text, coalesce(rc.run_id::text, ''), rc.host, rc.container_id,
 			rc.revoke_reason,
 			coalesce((SELECT c.name FROM secret_catalog c WHERE c.account_id = d.account_id AND c.engine = 'pdw'), 'pdw')
 		FROM derived_credentials d

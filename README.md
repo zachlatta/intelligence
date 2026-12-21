@@ -838,21 +838,23 @@ PDW's master secret and seals it in the broker: `intelligence secret-broker put-
   `intelligence__suggest_model`, `intelligence__workflow_input`, the `show_` cards), every other
   `<connection>__<tool>` and any tool not yet listed are refused (403, a `deny` event). Each name
   is exact; no prefix matches. The list lives in the broker alone: the gateway asks the broker on
-  every `/pdw/` request and keeps no list of its own, so a change to it needs only the broker. It answers `{token, client_name, base_url, access, capabilities, derived_credential_id, token_id,
+  every `/pdw/` request and keeps no list of its own, so a change to it needs only the broker. It
+  answers `{token, client_name, base_url, access, capabilities, derived_credential_id, token_id,
   expires_at}`: the gateway sends `Authorization: Bearer <client_name>:<token>` to `base_url`.
 - **PDW capabilities** (`secretbroker.PDWAllowsCapabilities`) are composable profiles for a
   principal that must reach more than read but less than write: a bot (`bots.pdw_capabilities`,
-  Bots, below). Each names its tools exactly (no prefix, and a tool PDW adds later is refused
-  until listed): `pdw_read` (PDW's own read tools and `intelligence__query`), `skills_read`
-  (`skills__skill_list`, `skill_search`, `skill_read`, `skill_file`, `knowledge_search`,
-  `skill_history`, `skill_stats`), `pdw_propose_mutation` (`propose_mutation`,
-  `withdraw_mutation`, still under PDW's review gate and its auto-approval policies), `pdw_notify`
-  (`notify`), `pdw_feed_push` (`feed_push`, `feed_update`), `zrl_bot_email` (the agents' mailbox:
-  its reads, `check_style`, `reply_to_message` and `create_reply_draft`; no new mail, forward,
-  filter, label or delete) and `skills_write` (`skills__skill_write`, `skill_edit`,
-  `skill_delete`, `skill_reindex`), which is in no default and reaches nothing unless granted on
-  its own. `GET /api/tools` takes any known capability; an unknown one reaches nothing; anything
-  no capability lists is 403 with a `deny` event. `read` and `write` keep what they always reached.
+  Bots, below). Each names its tools exactly (no prefix, and a tool PDW adds later is refused until
+  listed): `pdw_read` (PDW's own read tools and Intelligence's `readme`, `schema_overview`,
+  `describe_table` and `query`), `skills_read` (`skills__skill_list`, `skill_search`, `skill_read`,
+  `skill_file`, `knowledge_search`, `skill_history`, `skill_stats`), `pdw_propose_mutation`
+  (`propose_mutation`, `withdraw_mutation`, still under PDW's review gate and its auto-approval
+  policies), `pdw_notify` (`notify`), `pdw_feed_push` (`feed_push`, `feed_update`), `zrl_bot_email`
+  (the agents' mailbox: its reads, `check_style`, `reply_to_message` and `create_reply_draft`; no
+  new mail, forward, filter, label or delete) and `skills_write` (`skills__skill_write`,
+  `skill_edit`, `skill_delete`, `skill_reindex`), which is in no default and reaches nothing unless
+  granted on its own. `GET /api/tools` takes any known capability; an unknown one reaches nothing;
+  anything no capability lists is 403 with a `deny` event. `read` and `write` keep what they always
+  reached.
 - **Minting.** Lazily, on the run's first call: scope `agent`, TTL the run credential's remaining
   life or 8 hours if sooner, idle 30 minutes, named `intelligence-run-<run>-<generation>`, labelled
   `run_id`, `workflow_id` and `host`, asserting `parent_principal: workflow:<id>` (when Zach has not
@@ -1721,7 +1723,9 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
 - **Agent socket.** `io/agent.sock`, served by the host, forwards only `/v2/git-credential` (to `POST
   /api/v2/run-credentials/git-credential`, with the run credential and the container id added) and
   this run's own `/api/workflow-runs/{id}/(moves|suggestions|answers|answer-resolution|secrets/fetch)`,
-  with the host key added host-side.
+  with the host key added host-side. A container bot turn's socket forwards only its own turn's
+  `/v2/bot-turns/{id}/(reply|quiet|notify|files|done|fail)`, with the run credential and the
+  container id added too (Bots, V2 container turns).
 - **Liveness.** Every minute the host also samples the container's cgroup CPU for the stall
   watchdog (Run container liveness (V2), below).
 - **Credentials.** Every minute the host heartbeats the run credential, renews it (same container
@@ -4700,15 +4704,15 @@ host keys as a bearer token):
 
 ### Bots
 
-Bots are persistent, specialized AI teammates the account owns (`internal/bot`). Phases 1 to 3 of
-4 are here: the data model, storage, API and CLI, the execution engine that runs their turns and
-routines on enrolled hosts (Execution, below), and the bot pages with their live stream (Pages,
-below). The container runtime (phase 4) comes later.
+Bots are persistent, specialized AI teammates the account owns (`internal/bot`): the data model,
+storage, API and CLI, the execution engine that runs their turns and routines on enrolled hosts
+(Execution, below), the bot pages with their live stream (Pages, below), and the V2 container
+runtime, which runs each turn in a fenced run container of its own (V2 container turns, below).
 
 **A bot** has a `slug` (`^[a-z0-9][a-z0-9-]{0,47}$`, unique among the account's live bots), a name
 and role, at most one `is_primary` bot per account (its chief of staff), explicit foreground
 (`provider`, `model`, `thinking`) and background (`bg_provider`, `bg_model`, `bg_thinking`) models,
-a `runtime` (`paseo` now, `container` for V2), an optional `host`, `repo` (a checkout's absolute
+a `runtime` (`paseo`, V1, or `container`, V2), an optional `host`, `repo` (a checkout's absolute
 path) and `repo_url`, `pdw_capabilities` (default `["pdw_read","skills_read"]`, so shared PDW data
 and skills stay read-only; each one of the secret broker's PDW capabilities, Secret broker (V2),
 else 400), a `notify_policy` (`all`, `important` (default: normal and urgent),
@@ -4764,8 +4768,10 @@ hand or one of its host commands finishes:
   it never rewrites the bot's directory before what the last agent wrote there is read back. Its
   runtime's `TurnLauncher` starts it: `paseo` (V1) queues `bot_turn_start` on the bot's `host`,
   else the host of its warm agent while connected, else the account's first connected,
-  non-archived, non-draining, non-ephemeral host (no host: it stays queued); `container` fails it
-  with `container runtime for bots is wired in V2` until phase 4 plugs a launcher in. A chat turn
+  non-archived, non-draining, non-ephemeral host (no host: it stays queued); `container` runs it
+  in a run container (V2 container turns, below) while the server has the V2 runtime on
+  (`WORKFLOW_CONTAINER_RUNTIME`), and fails it with `container runtime for bots is wired in V2`
+  while it is off. A chat turn
   runs on the foreground model, a routine's on its model class (background by default:
   `bg_provider`, `bg_model`, `bg_thinking`). `bot_turns` records the `runtime`, `provider`,
   `model`, `thinking`, `start_command_id`, `workspace_id` and whether it `reused_agent`.
@@ -4803,6 +4809,49 @@ hand or one of its host commands finishes:
   file deleted there is deleted. A file someone else changed during the turn keeps their change. A
   turn that replied notifies the owner (`bot_reply` for a chat turn, `bot_alert` for a routine;
   conversation `bot-<id>`, link `/bots/<slug>`), as `notify_policy` and `quiet_hours` allow.
+
+**V2 container turns** (`bot.ContainerLauncher`, `internal/hostclient/bot_containers.go`). A bot
+whose runtime is `container` runs each turn in a V2 run container of its own (Run containers (V2):
+`runner.Manager`, keyed by the turn's id, so `ir-<turn12>-g0`), never in a directory on the host:
+
+- **Placing.** The turn goes to the bot's `host` when set, else the account's first container host
+  (`runtime` `container` or `both`, lifecycle `ready`, `host_availability` `available`; none: it
+  stays queued) as `bot_turn_start` with `container`: the newest published runtime image (none:
+  the turn fails, 409), the bot's providers, and the gateway route `pdw` when it has a PDW
+  capability. The turn snapshots the bot's `pdw_capabilities` (`bot_turns.pdw_capabilities`).
+  Container turns never reuse a warm agent, and a routine with a gate command is refused (501)
+  until containers run gates.
+- **In the container.** The host starts the container (its network fence, gateway relay and run
+  credential as any V2 run's), writes the bot's files into `/work/bot` (`runner.BotWorkDir`, mode
+  0700; apart from `/work/<repo>`, a checkout of the bot's `repo_url` when it has one, which must
+  be public: a bot turn gets no Git credential), and starts
+  the turn's agent there in the container's own Paseo daemon, with `INTELLIGENCE_BOT_ID`,
+  `INTELLIGENCE_BOT_TURN_ID` and `INTELLIGENCE_BOT_DIR=/work/bot`. No host login, env or other
+  bot's files go in.
+- **Its credential.** The host mints the container's `irt_` with `POST
+  /api/v2/bot-turns/{id}/credentials` (`run_credentials.bot_turn_id`, not a run: exactly one of
+  `run_id` and `bot_turn_id`), which binds the turn to that container (`bot_turns.container_id`,
+  kept for the turn), and reports its phases to `POST /api/v2/bot-turns/{id}/container`. The
+  turn's end revokes it (`run_ended`). The secret broker refuses a bot turn's credential every
+  route but PDW: no secrets, SSH or Git credential.
+- **Its routes.** The agent's `intelligence bot reply|quiet|notify|file|done|fail` go through the
+  container's agent socket (`/v2/bot-turns/{id}/...`), which serves only its own turn's and
+  forwards them to `/api/bot-turns/{id}/...` with the container's run token
+  (`X-Intelligence-Run-Token`, `X-Intelligence-Container`); every other socket route is 403. The
+  server takes a container turn's routes only with that token, live, from the turn's host and
+  bound to the turn and its container (403 otherwise; a host key alone is not enough).
+- **Its PDW.** The container's gateway token (`igt_`) reaches `/pdw/` with the turn's PDW
+  capabilities intersected with the bot's current ones (a narrowing applies at once, a widening
+  at the next turn), enforced by the broker (`PDWAllowsCapabilities`), and only while the turn is
+  `starting` or `running` and the bot is not archived. Its PDW child is
+  `intelligence-run-bot-<turn>-0`, labelled `workflow_id` `bot-<bot id>`, and asserts principal
+  `bot:<bot id>`; an issuer that refuses that principal mints the child without one.
+- **Its end.** The host watches the agent: idle twice in a row, it posts `POST
+  /api/bot-turns/{id}/finish {"answer"}`, the agent's last message (posted as the reply unless the
+  turn already replied or kept quiet, as Reconciling does); an errored or closed agent posts
+  `{"error"}` and fails the turn. The reconciler leaves running container turns to this (and to
+  the 2-hour timeout). Settling's `bot_workspace_collect` (with `container`) reads `/work/bot`
+  back as Settling does, then removes the container.
 
 **Who may change what.**
 
