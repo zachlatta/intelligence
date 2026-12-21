@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -24,14 +25,33 @@ import (
 // branch moved starts again, up to Tries times with a jittered backoff. A conflict, a failing check
 // or a failing public check lands nothing and says why: the server sends the run back to Build.
 
-// The outcome of a land.
+// The outcome of a land. Only LandLanded pushed anything, and only with Pushed set: the remote
+// reported the branch updated to Landed by this land's own push. Every other outcome pushed
+// nothing, except LandUncertain, which may have.
 const (
 	LandLanded       = "landed"
 	LandConflict     = "conflict"      // the rebase conflicted: Conflict holds the files and hunks
 	LandChecksFailed = "checks_failed" // a required check failed on the rebased commit
 	LandPublicFailed = "public_failed" // a public-repository check failed on the rebased range
-	LandPushFailed   = "push_failed"   // the push was refused, or the branch moved before every try
+	LandPushFailed   = "push_failed"   // the remote refused the push, or the branch moved before every try
+	// LandAlreadyLanded: the base branch already has the commit itself, so this land pushed nothing
+	// (a genuine no-op). Landed is the commit asked, and there is no range or deploy of its own.
+	LandAlreadyLanded = "already_landed"
+	// LandEquivalent: rebased on the base branch, the commit changes nothing; the branch has the same
+	// changes from other commits. This land pushed nothing, and who pushed them is not known: patch
+	// equivalence proves nothing about it.
+	LandEquivalent = "equivalent"
+	// LandUncertain: the push may have happened, and nothing proves whether it did (git reported no
+	// outcome, the branch was already at the commit, or a delivery of this land started and never
+	// recorded how it ended). Nothing retries it on its own.
+	LandUncertain = "uncertain"
+	// LandNotRun: the land stopped before any push: nothing was pushed.
+	LandNotRun = "not_run"
 )
+
+// LandProtocol is the version of the land result this runner writes: results without it come from
+// an older runner, whose landed outcome did not say whether it pushed.
+const LandProtocol = 2
 
 // DefaultLandTries is how many times a land fetches, rebases and pushes before giving up on a
 // branch that keeps moving.
@@ -65,6 +85,16 @@ type LandResult struct {
 	Detail         string        `json:"detail,omitempty"`
 	// Deploy is how the landed commit's gates.yaml verifies its deploy (landed only; nil: it does not).
 	Deploy *DeployConfig `json:"deploy,omitempty"`
+	// Protocol is LandProtocol (0: an older runner). Branch is the base branch landed on. Pushed says
+	// the remote reported the branch moved to Landed by this land's own push.
+	Protocol int    `json:"protocol,omitempty"`
+	Branch   string `json:"branch,omitempty"`
+	Pushed   bool   `json:"pushed,omitempty"`
+	// InFlight (uncertain only): an earlier delivery of this land may still be running, so the land
+	// lease stays held until it expires.
+	InFlight bool `json:"inFlight,omitempty"`
+	// Receipt binds the result to the request, command and target the host ran it for (host side).
+	Receipt *LandReceipt `json:"receipt,omitempty"`
 }
 
 // LandOptions: Attested is what lets a rebase that left the tree unchanged skip the recheck.
@@ -78,23 +108,26 @@ type LandOptions struct {
 	Tries    int    // zero: DefaultLandTries
 	Sleep    func(time.Duration)
 
-	beforePush func(attempt int) // tests: main moving just before a push
+	beforePush func(attempt int, landed string) // tests: main moving just before a push
 }
 
 // RunLand lands o.Sha from the checkout repo. The error is for a land that could not run at all
 // (a bad commit, a fetch that failed); every other outcome is in the result.
 func RunLand(ctx context.Context, env []string, repo string, o LandOptions) (LandResult, error) {
 	res, err := runLand(ctx, env, repo, o)
-	if err == nil && res.Outcome == LandLanded && shaRE.MatchString(res.Landed) && shaRE.MatchString(res.Base) && res.Landed != res.Base {
-		if files, renamed, serr := ChangeSummary(ctx, env, repo, res.Base, res.Landed); serr == nil {
-			res.Files, res.Renamed = files, renamed
-		}
+	res.Protocol, res.Branch = LandProtocol, o.Branch
+	if err != nil || !res.Pushed {
+		// Nothing of this land's is on the branch: no range, files or deploy of its own.
+		res.Files, res.Renamed, res.Deploy = 0, nil, nil
+		return res, err
 	}
-	if err == nil && res.Outcome == LandLanded && shaRE.MatchString(res.Landed) {
-		// The landed commit's gates.yaml says whether its deploy is verified (verify.go).
-		if cfg, _, cerr := gatesConfigAt(ctx, env, repo, res.Landed); cerr == nil {
-			res.Deploy = cfg.Deploy
-		}
+	if files, renamed, serr := ChangeSummary(ctx, env, repo, res.Base, res.Landed); serr == nil {
+		res.Files, res.Renamed = files, renamed
+	}
+	// The pushed commit's own gates.yaml says whether its deploy is verified (verify.go): never the
+	// branch's tip, which may have moved on since.
+	if cfg, _, cerr := gatesConfigAt(ctx, env, repo, res.Landed); cerr == nil {
+		res.Deploy = cfg.Deploy
 	}
 	return res, err
 }
@@ -135,7 +168,7 @@ func runLand(ctx context.Context, env []string, repo string, o LandOptions) (Lan
 	netEnv := withEnv(env, o.PushEnv...)
 	for attempt := 1; attempt <= tries; attempt++ {
 		res.Attempts = attempt
-		res.Checks, res.Rechecked, res.RecheckSkipped, res.Range = nil, false, "", ""
+		res.Checks, res.Rechecked, res.RecheckSkipped, res.Range, res.Landed = nil, false, "", "", ""
 		if _, err := git(ctx, netEnv, repo, "fetch", "--quiet", "--no-tags", remote,
 			"+refs/heads/"+o.Branch+":refs/remotes/origin/"+o.Branch); err != nil {
 			return res, fmt.Errorf("fetching %s: %w", o.Branch, err)
@@ -166,8 +199,10 @@ func runLand(ctx context.Context, env []string, repo string, o LandOptions) (Lan
 func landOnce(ctx context.Context, env, netEnv []string, repo, remote string, o LandOptions, attempt int, res *LandResult) (bool, error) {
 	base := res.Base
 	if _, err := git(ctx, env, repo, "merge-base", "--is-ancestor", o.Sha, base); err == nil {
-		res.Outcome, res.Landed = LandLanded, base
-		res.Detail = fmt.Sprintf("%s already has %s: nothing to push", o.Branch, short(o.Sha))
+		// A genuine no-op: the branch has this very commit. This land pushed nothing, and the commit
+		// on the branch is the one asked, not the branch's tip.
+		res.Outcome, res.Landed = LandAlreadyLanded, o.Sha
+		res.Detail = fmt.Sprintf("%s already has %s (at %s): this land pushed nothing", o.Branch, short(o.Sha), short(base))
 		return true, nil
 	}
 	scratch := o.Scratch
@@ -179,6 +214,8 @@ func landOnce(ctx context.Context, env, netEnv []string, repo, remote string, o 
 	}
 	_, _ = git(ctx, env, repo, "worktree", "prune")
 	if _, err := git(ctx, env, repo, "worktree", "add", "--detach", "--force", scratch, o.Sha); err != nil {
+		_ = os.RemoveAll(scratch)
+		_, _ = git(context.WithoutCancel(ctx), env, repo, "worktree", "prune")
 		return false, err
 	}
 	defer func() {
@@ -206,8 +243,11 @@ func landOnce(ctx context.Context, env, netEnv []string, repo, remote string, o 
 		landed = h
 	}
 	if landed == base {
-		res.Outcome, res.Landed = LandLanded, base
-		res.Detail = fmt.Sprintf("%s already has every change of %s: nothing to push", o.Branch, short(o.Sha))
+		// The rebase dropped every change: the branch has the same changes from other commits. This
+		// land pushed nothing; which commits those are, and who pushed them, the patches cannot say.
+		res.Outcome = LandEquivalent
+		res.Detail = fmt.Sprintf("rebased on %s (%s), %s changes nothing: the branch already has the same changes from other commits. "+
+			"This land pushed nothing, and cannot tell who pushed them", o.Branch, short(base), short(o.Sha))
 		return true, nil
 	}
 	res.Range = base + ".." + landed
@@ -240,6 +280,8 @@ func landOnce(ctx context.Context, env, netEnv []string, repo, remote string, o 
 		}
 	} else if !need {
 		res.RecheckSkipped = why
+	} else {
+		res.RecheckSkipped = "the repository declares no required checks"
 	}
 	if len(public) > 0 {
 		out, ok := runCheckList(ctx, checkEnv, scratch, public)
@@ -251,19 +293,54 @@ func landOnce(ctx context.Context, env, netEnv []string, repo, remote string, o 
 		}
 	}
 	if o.beforePush != nil {
-		o.beforePush(attempt)
+		o.beforePush(attempt, landed)
 	}
 	out, err := gitOutput(ctx, netEnv, repo, "push", "--porcelain", remote, landed+":refs/heads/"+o.Branch)
-	if err == nil {
-		res.Outcome, res.Landed = LandLanded, landed
+	flag, summary, reported := pushStatus(out, "refs/heads/"+o.Branch)
+	switch {
+	case reported && (flag == ' ' || flag == '*'):
+		// The remote reported the branch moved to landed: this land's push.
+		res.Outcome, res.Landed, res.Pushed = LandLanded, landed, true
 		return true, nil
+	case reported && flag == '!' && (strings.Contains(summary, "[rejected]") || strings.Contains(summary, "non-fast-forward") ||
+		strings.Contains(summary, "fetch first")):
+		return false, nil // the branch moved: nothing pushed, try again
+	case reported && flag == '!':
+		res.Outcome = LandPushFailed
+		res.Detail = "the remote refused the push, so nothing was pushed: " + lastLines(cleanOutput(out), 20)
+		return false, nil
+	case reported && flag == '=':
+		res.Outcome = LandUncertain
+		res.Detail = fmt.Sprintf("%s was already at %s when this land pushed it: something else pushed that very commit, and this land "+
+			"cannot tell what. It may have been an earlier delivery of this land", o.Branch, short(landed))
+		return false, nil
 	}
-	if strings.Contains(out, "[rejected]") || strings.Contains(out, "non-fast-forward") || strings.Contains(out, "fetch first") {
-		return false, nil // the branch moved: try again
+	res.Outcome = LandUncertain
+	said := "git reported no outcome for the branch"
+	if err != nil {
+		said = "the push failed with no outcome for the branch"
 	}
-	res.Outcome = LandPushFailed
-	res.Detail = "the push was refused: " + lastLines(cleanOutput(out), 20)
+	res.Detail = fmt.Sprintf("pushing %s (%s rebased on %s) to %s: %s, so it may or may not have moved the branch: %s", short(landed),
+		short(o.Sha), short(base), o.Branch, said, lastLines(cleanOutput(out), 20))
 	return false, nil
+}
+
+// pushStatus is what `git push --porcelain` said about ref: its flag (' ' fast-forward, '*' new,
+// '=' up to date, '!' rejected, ...) and summary, and whether it said anything about it at all.
+func pushStatus(out, ref string) (byte, string, bool) {
+	for _, line := range strings.Split(strings.ReplaceAll(out, "\r", "\n"), "\n") {
+		if len(line) < 3 || line[1] != '\t' {
+			continue
+		}
+		refs, summary, ok := strings.Cut(line[2:], "\t")
+		if !ok {
+			continue
+		}
+		if _, to, _ := strings.Cut(refs, ":"); to == ref {
+			return line[0], summary, true
+		}
+	}
+	return 0, "", false
 }
 
 // recheckNeeded says whether landed needs the required checks again, and if not, why.
@@ -422,8 +499,27 @@ func landBranch(ctx context.Context, c *Config, repo string) string {
 	return "main"
 }
 
-// mainLand is `intelligence runner land --sha SHA [--attested SHA] --out DIR`.
+// LandDeadlineEnv carries the host's deadline for `runner land` (Unix seconds): a land whose host
+// client stopped mid-land stops by itself when its lease would expire.
+const LandDeadlineEnv = "INTELLIGENCE_LAND_DEADLINE"
+
+// mainLand is `intelligence runner land --sha SHA [--attested SHA] --out DIR`. Its scratch
+// worktree is named for its out directory, which the host names for the land request, so two
+// requests never share one; and one land runs at a time in a container (the work directory's land
+// lock). A land that stops before any push says so (LandNotRun) in its result as well as its error.
 func mainLand(ctx context.Context, c *Config, sha, attested, out string) (LandResult, error) {
+	res, err := mainLandLocked(ctx, c, sha, attested, out)
+	if err != nil {
+		// RunLand fails only before a push: every push ends in an outcome, never an error.
+		nr := LandResult{Outcome: LandNotRun, Sha: sha, Protocol: LandProtocol, Detail: Redact(err.Error())}
+		if b, merr := json.Marshal(nr); merr == nil && os.MkdirAll(out, 0o700) == nil {
+			_ = writeFileAtomic(filepath.Join(out, LandResultName), b, 0o600)
+		}
+	}
+	return res, err
+}
+
+func mainLandLocked(ctx context.Context, c *Config, sha, attested, out string) (LandResult, error) {
 	dir := c.checkoutDir()
 	if dir == "" {
 		return LandResult{}, errors.New("this run has no repository")
@@ -432,12 +528,21 @@ func mainLand(ctx context.Context, c *Config, sha, attested, out string) (LandRe
 	if err != nil {
 		return LandResult{}, err
 	}
+	lands := filepath.Join(c.Work, ".land")
+	if err := os.MkdirAll(lands, 0o700); err != nil {
+		return LandResult{}, err
+	}
+	unlock, err := lockFile(ctx, filepath.Join(lands, ".lock"))
+	if err != nil {
+		return LandResult{}, fmt.Errorf("waiting for the container's land lock: %w", err)
+	}
+	defer unlock()
 	env := c.gitEnv()
 	if c.GitName != "" && c.GitEmail != "" {
 		env = withEnv(env, "GIT_COMMITTER_NAME="+c.GitName, "GIT_COMMITTER_EMAIL="+c.GitEmail)
 	}
 	res, err := RunLand(ctx, env, dir, LandOptions{Sha: sha, Attested: attested, Branch: landBranch(ctx, c, dir),
-		PushURL: push, PushEnv: pushEnv, Scratch: filepath.Join(c.Work, ".land", sha[:12])})
+		PushURL: push, PushEnv: pushEnv, Scratch: filepath.Join(lands, filepath.Base(out))})
 	if err != nil {
 		return res, err
 	}
@@ -449,6 +554,15 @@ func mainLand(ctx context.Context, c *Config, sha, attested, out string) (LandRe
 		return res, err
 	}
 	return res, writeFileAtomic(filepath.Join(out, LandResultName), b, 0o600)
+}
+
+// landDeadline is the deadline LandDeadlineEnv carries, if any.
+func landDeadline(v string) (time.Time, bool) {
+	n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+	if err != nil || n <= 0 {
+		return time.Time{}, false
+	}
+	return time.Unix(n, 0), true
 }
 
 // ReadLandResult reads a `runner land` result from dir.

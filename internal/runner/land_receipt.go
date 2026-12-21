@@ -1,0 +1,384 @@
+package runner
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+)
+
+// Land receipts (README, V2 workflow runs, Land service). A host can get one run_container_land
+// more than once: the server sends a command again when a host's stream comes back before its
+// result was acknowledged, and a host client that restarted remembers nothing of the commands it
+// ran. A land must never run twice for one request, so the host keeps a receipt for each, in the
+// run's directory beside run.json: never in its io or work directories, which the container can
+// write. A delivery takes the request's lock (an flock, so a second host client waits too), then:
+//
+//   - no receipt: it records the start, derives the land's push token, runs the land, and records
+//     the result, which it reports;
+//   - a finished receipt: it reports the recorded result again, running nothing and deriving no
+//     token (a replay);
+//   - a started receipt with no result (a host client that stopped mid-land): the push may or may
+//     not have happened, and nothing can prove which, so it reports the land uncertain, runs
+//     nothing, and records that;
+//   - a receipt bound to another command, commit or container, or one it cannot read: uncertain
+//     too, and nothing runs.
+//
+// The receipt keeps no credential and no command output beyond the result's own fields.
+
+// LandReceipt is what binds a land result to what it was run for: the request, run, command and
+// container generation, the repository, branch, the reviewed commit and its attestation.
+type LandReceipt struct {
+	RequestID  int64  `json:"requestId"`
+	CommandID  string `json:"commandId"`
+	RunID      string `json:"runId"`
+	Container  string `json:"container,omitempty"`
+	Generation int    `json:"generation"`
+	Repo       string `json:"repo"`
+	Branch     string `json:"branch,omitempty"`
+	Sha        string `json:"sha"`
+	Attested   string `json:"attested,omitempty"`
+	// Replayed: this answer is the recorded one, for a delivery after the first.
+	Replayed bool `json:"replayed,omitempty"`
+}
+
+// LandRequest is one run_container_land: land Sha (rechecking unless its rebased tree is
+// Attested's) for land request RequestID, delivered as command CommandID. Generation and Repo,
+// when given, are the container generation and repository the server granted it for: a host whose
+// container is another refuses it.
+type LandRequest struct {
+	RunID      string
+	Sha        string
+	Attested   string
+	RequestID  int64
+	CommandID  string
+	Generation *int
+	Repo       string
+}
+
+// Receipt states.
+const (
+	landStarted  = "started"
+	landFinished = "finished"
+)
+
+// landRecord is a receipt as the host keeps it.
+type landRecord struct {
+	Version    int         `json:"version"`
+	Binding    LandReceipt `json:"binding"`
+	State      string      `json:"state"`
+	StartedAt  time.Time   `json:"startedAt"`
+	FinishedAt *time.Time  `json:"finishedAt,omitempty"`
+	Result     *LandResult `json:"result,omitempty"`
+}
+
+var landCommandRE = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+// landReceiptDir is where r's receipts live: its run directory, which is never mounted.
+func landReceiptDir(r *run) string { return filepath.Join(r.dir, "land") }
+
+func landRecordPath(dir string, request int64) string {
+	return filepath.Join(dir, strconv.FormatInt(request, 10)+".json")
+}
+
+// readLandRecord reads a receipt: os.ErrNotExist when there is none, another error when it is not
+// one.
+func readLandRecord(path string) (landRecord, error) {
+	var rec landRecord
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return rec, err
+	}
+	if err := json.Unmarshal(b, &rec); err != nil {
+		return rec, fmt.Errorf("the receipt is not JSON: %w", err)
+	}
+	switch {
+	case rec.Version != 1:
+		return rec, fmt.Errorf("the receipt has version %d", rec.Version)
+	case rec.State != landStarted && rec.State != landFinished:
+		return rec, fmt.Errorf("the receipt has state %q", rec.State)
+	case rec.State == landFinished && (rec.Result == nil || rec.Result.Outcome == ""):
+		return rec, errors.New("the finished receipt has no result")
+	case rec.Binding.RequestID <= 0 || !shaRE.MatchString(rec.Binding.Sha):
+		return rec, errors.New("the receipt binds no request")
+	}
+	return rec, nil
+}
+
+// writeLandRecord writes rec, durably, through a temporary file renamed into place.
+func writeLandRecord(path string, rec landRecord) error {
+	rec.Version = 1
+	if rec.Result != nil {
+		kept := *rec.Result
+		kept.Receipt = nil
+		// The checks' outcomes, not their output: no command log is kept beyond the result's text.
+		kept.Checks = nil
+		for _, c := range rec.Result.Checks {
+			c.Output = ""
+			kept.Checks = append(kept.Checks, c)
+		}
+		rec.Result = &kept
+	}
+	b, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	_, werr := f.Write(b)
+	serr := f.Sync()
+	cerr := f.Close()
+	if err := errors.Join(werr, serr, cerr); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if d, err := os.Open(filepath.Dir(path)); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
+}
+
+// lockFile takes an exclusive flock on path, waiting for it until ctx ends. The lock is the open
+// file's: a second host client (or goroutine) opening the same path waits, and a holder that dies
+// releases it.
+func lockFile(ctx context.Context, path string) (func(), error) {
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	for {
+		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			return func() {
+				_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+				_ = f.Close()
+			}, nil
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EINTR) {
+			_ = f.Close()
+			return nil, err
+		}
+		t := time.NewTimer(50 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			_ = f.Close()
+			return nil, ctx.Err()
+		case <-t.C:
+		}
+	}
+}
+
+// Land lands q.Sha (`intelligence runner land`, in the container): it rebases it on the base
+// branch, rechecks unless the tree is attested's, runs the public checks on the rebased range and
+// pushes. It runs at most once per request, under the request's receipt (above). For an https
+// repository the host first derives a gateway token with only the git and land routes, for this
+// land alone, and leaves it in the land's out directory, which is removed afterwards. Like Gate, it
+// does not hold the run's lock.
+//
+// Its error is only for a request it cannot even take (malformed). Every other outcome is a
+// result bound to q by its Receipt: LandNotRun when nothing ran, LandUncertain when a push may have
+// happened and nothing proves it.
+func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
+	if !runIDRE.MatchString(q.RunID) || !shaRE.MatchString(q.Sha) || (q.Attested != "" && !shaRE.MatchString(q.Attested)) ||
+		q.RequestID <= 0 || !landCommandRE.MatchString(q.CommandID) {
+		return LandResult{}, errors.New("a land needs a run, a commit's id, a request and its command")
+	}
+	b := LandReceipt{RequestID: q.RequestID, CommandID: q.CommandID, RunID: q.RunID, Repo: q.Repo, Sha: q.Sha, Attested: q.Attested}
+	if q.Generation != nil {
+		b.Generation = *q.Generation
+	}
+	notRun := func(why string) LandResult {
+		rb := b
+		return LandResult{Outcome: LandNotRun, Sha: q.Sha, Protocol: LandProtocol, Detail: why, Receipt: &rb}
+	}
+	r := m.get(q.RunID)
+	if r == nil {
+		return notRun("the run has no container on this host: nothing ran"), nil
+	}
+	if r.st.Repo == "" {
+		return notRun(ErrNoCheckout.Error() + ": nothing ran"), nil
+	}
+	b.Container, b.Repo = r.st.Container, r.st.Repo
+	if q.Generation == nil {
+		b.Generation = r.st.Generation
+	}
+	switch {
+	case q.Generation != nil && *q.Generation != r.st.Generation:
+		return notRun(fmt.Sprintf("the land was granted for the run's container generation %d, and this host runs generation %d: nothing ran",
+			*q.Generation, r.st.Generation)), nil
+	case q.Repo != "" && q.Repo != r.st.Repo:
+		return notRun("the land was granted for another repository than this container's: nothing ran"), nil
+	}
+	dir := landReceiptDir(r)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return notRun("the host could not keep the land's receipt: " + err.Error()), nil
+	}
+	unlock, err := lockFile(ctx, filepath.Join(dir, strconv.FormatInt(q.RequestID, 10)+".lock"))
+	if err != nil {
+		// Another delivery of this land holds the lock still: it may be landing now.
+		res := LandResult{Outcome: LandUncertain, Sha: q.Sha, Protocol: LandProtocol, InFlight: true, Receipt: &b,
+			Detail: "another delivery of this land was still running on this host when this one ran out of time: it may push"}
+		return res, nil
+	}
+	defer unlock()
+	path := landRecordPath(dir, q.RequestID)
+	name := fmt.Sprintf("land-%d-%s", q.RequestID, q.Sha)
+	out := filepath.Join(r.dir, "io", name)
+	finish := func(started time.Time, res LandResult) LandResult {
+		rb := b
+		if res.Branch != "" {
+			rb.Branch = res.Branch
+		}
+		res.Receipt = &rb
+		at := time.Now().UTC()
+		if err := writeLandRecord(path, landRecord{Binding: b, State: landFinished, StartedAt: started, FinishedAt: &at, Result: &res}); err != nil {
+			m.cfg.Logf("runner: run %s: keeping land request %d's receipt: %v", q.RunID, q.RequestID, err)
+		}
+		return res
+	}
+	rec, rerr := readLandRecord(path)
+	switch {
+	case rerr != nil && !errors.Is(rerr, os.ErrNotExist):
+		// A receipt it cannot read: a land may have run under it. Nothing runs again.
+		res := LandResult{Outcome: LandUncertain, Sha: q.Sha, Protocol: LandProtocol, Receipt: &b,
+			Detail: "the host's receipt of this land cannot be read (" + rerr.Error() + "): a delivery may have pushed, and nothing ran again"}
+		return res, nil
+	case rerr == nil && rec.Binding != b:
+		res := LandResult{Outcome: LandUncertain, Sha: q.Sha, Protocol: LandProtocol, Receipt: &b,
+			Detail: fmt.Sprintf("the host's receipt of land request %d is bound to another command, commit or container: a delivery may have pushed, and nothing ran again",
+				q.RequestID)}
+		return res, nil
+	case rerr == nil && rec.State == landFinished && rec.Result != nil:
+		res := *rec.Result
+		rb := b
+		rb.Branch, rb.Replayed = res.Branch, true
+		res.Receipt = &rb
+		return res, nil
+	case rerr == nil:
+		// Started and never finished: the host client stopped mid-land. Its runner may still be
+		// running in the container, and may have pushed. Nothing proves either: say so, run nothing,
+		// and leave no credential behind.
+		_ = os.Remove(filepath.Join(out, LandTokenName))
+		res := LandResult{Outcome: LandUncertain, Sha: q.Sha, Protocol: LandProtocol, InFlight: true,
+			Detail: fmt.Sprintf("an earlier delivery of this land started on this host at %s and its outcome was never recorded: "+
+				"it may have pushed, and may still be running. Nothing ran again", rec.StartedAt.UTC().Format(time.RFC3339))}
+		return finish(rec.StartedAt, res), nil
+	}
+	started := time.Now().UTC()
+	if err := writeLandRecord(path, landRecord{Binding: b, State: landStarted, StartedAt: started}); err != nil {
+		return notRun("the host could not record the land's start: " + err.Error()), nil
+	}
+	_ = os.RemoveAll(out)
+	defer func() { _ = os.RemoveAll(out) }()
+	if err := os.MkdirAll(out, 0o700); err != nil {
+		return finish(started, notRun("the land's out directory: "+err.Error())), nil
+	}
+	token := filepath.Join(out, LandTokenName)
+	defer func() { _ = os.Remove(token) }()
+	if strings.HasPrefix(r.st.Repo, "https://") {
+		g, err := m.api.deriveLandToken(ctx, r.st.Root, r.st.Container, LandTokenTTL)
+		if err != nil {
+			return finish(started, notRun("the land token: "+Redact(err.Error()))), nil
+		}
+		tb, err := json.Marshal(g)
+		if err != nil {
+			return finish(started, notRun("the land token: "+err.Error())), nil
+		}
+		if err := writeFileAtomic(token, tb, 0o600); err != nil {
+			return finish(started, notRun("the land token: "+err.Error())), nil
+		}
+	}
+	argv := []string{"intelligence", "runner", "land", "--sha", q.Sha}
+	if dl, ok := ctx.Deadline(); ok {
+		argv = append([]string{"env", LandDeadlineEnv + "=" + strconv.FormatInt(dl.Unix(), 10)}, argv...)
+	}
+	if q.Attested != "" {
+		argv = append(argv, "--attested", q.Attested)
+	}
+	argv = append(argv, "--out", filepath.Join(IODir, name))
+	ex, err := m.cfg.Engine.Exec(ctx, r.st.Container, m.cfg.User, WorkDir, argv)
+	_ = os.Remove(token)
+	uncertain := func(why string) LandResult {
+		return finish(started, LandResult{Outcome: LandUncertain, Sha: q.Sha, Protocol: LandProtocol,
+			Detail: why + ": the land may have pushed before it stopped, and nothing ran again"})
+	}
+	if err != nil {
+		return uncertain("running the land in the container failed (" + Redact(err.Error()) + ")"), nil
+	}
+	l, lerr := ReadLandResult(out)
+	if ex.ExitCode != 0 {
+		if lerr == nil && l.Outcome == LandNotRun && l.Protocol >= LandProtocol && l.Sha == q.Sha {
+			return finish(started, notRun("the runner stopped before any push: "+Redact(l.Detail))), nil
+		}
+		return uncertain(fmt.Sprintf("the runner could not land (exit %d): %s", ex.ExitCode, lastLines(Redact(ex.Output), 20))), nil
+	}
+	if lerr != nil {
+		return uncertain("the runner left no land result (" + lerr.Error() + ")"), nil
+	}
+	if l.Sha != q.Sha {
+		return uncertain(fmt.Sprintf("the runner reported landing %s, not %s", short(l.Sha), short(q.Sha))), nil
+	}
+	return finish(started, checkLandResult(l)), nil
+}
+
+// checkLandResult takes a runner's result as the host reports it. An older runner's (no Protocol)
+// landed outcome did not say whether it pushed: it pushed only when it landed a commit other than
+// its base, with the range between them; any other landed outcome of it is uncertain. A result
+// whose fields do not fit its outcome is uncertain too, never landed.
+func checkLandResult(l LandResult) LandResult {
+	bad := func(why string) LandResult {
+		return LandResult{Outcome: LandUncertain, Sha: l.Sha, Protocol: LandProtocol, Attempts: l.Attempts, Base: l.Base, Branch: l.Branch,
+			Detail: "the runner's result is not a complete land (" + why + "): it may have pushed"}
+	}
+	if l.Protocol < LandProtocol {
+		l.Protocol = LandProtocol
+		if l.Outcome == LandLanded {
+			if !shaRE.MatchString(l.Base) || !shaRE.MatchString(l.Landed) || l.Landed == l.Base || l.Range != l.Base+".."+l.Landed {
+				return bad("an older runner's landed result with no range of its own")
+			}
+			l.Pushed = true
+		}
+		if l.Outcome == LandPushFailed && strings.HasPrefix(l.Detail, "the push was refused") {
+			return bad("an older runner's refused push, which may have been cut short")
+		}
+	}
+	switch l.Outcome {
+	case LandLanded:
+		switch {
+		case !l.Pushed:
+			return bad("landed without a push")
+		case !shaRE.MatchString(l.Base) || !shaRE.MatchString(l.Landed) || l.Landed == l.Base:
+			return bad("no landed commit apart from its base")
+		case l.Range != l.Base+".."+l.Landed:
+			return bad("its range is not base..landed")
+		}
+	case LandAlreadyLanded:
+		if l.Pushed || l.Landed != l.Sha || l.Range != "" || !shaRE.MatchString(l.Base) {
+			return bad("a no-op that claims a push or a range")
+		}
+	case LandConflict, LandChecksFailed, LandPublicFailed, LandPushFailed, LandEquivalent, LandUncertain, LandNotRun:
+		if l.Pushed {
+			return bad(l.Outcome + " with a push")
+		}
+		l.Landed, l.Deploy = "", nil
+	default:
+		return bad("unknown outcome " + strconv.Quote(l.Outcome))
+	}
+	return l
+}

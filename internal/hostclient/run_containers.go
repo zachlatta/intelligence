@@ -43,8 +43,9 @@ type RunContainers interface {
 	Remove(ctx context.Context, runID string, collect bool) (runner.RemoveResult, error)
 	// Gate runs the run's declared checks at sha.
 	Gate(ctx context.Context, runID, sha string, reviewed []string) (runner.GateResult, error)
-	// Land lands sha, rechecking unless its rebased tree is attested's.
-	Land(ctx context.Context, runID, sha, attested string) (runner.LandResult, error)
+	// Land lands q.Sha, rechecking unless its rebased tree is q.Attested's, at most once per
+	// request (runner.LandReceipt).
+	Land(ctx context.Context, q runner.LandRequest) (runner.LandResult, error)
 	// Verify verifies the deploy of the landed commit sha, which landed on base.
 	Verify(ctx context.Context, runID, sha, base string) (runner.VerifyResult, error)
 	// Paseo is the run's own Paseo daemon, over the socket its container serves.
@@ -110,12 +111,16 @@ type RunContainerGateArgs struct {
 }
 
 // RunContainerLandArgs lands the run's commit Sha under land request RequestID; Attested is a
-// commit whose checks passed ("" none).
+// commit whose checks passed ("" none). Generation and Repo are the run's container generation and
+// repository the land was granted for (absent from an older server): a host whose container is
+// another runs nothing.
 type RunContainerLandArgs struct {
-	RunID     string `json:"runId"`
-	Sha       string `json:"sha"`
-	Attested  string `json:"attested,omitempty"`
-	RequestID int64  `json:"requestId"`
+	RunID      string `json:"runId"`
+	Sha        string `json:"sha"`
+	Attested   string `json:"attested,omitempty"`
+	RequestID  int64  `json:"requestId"`
+	Generation *int   `json:"generation,omitempty"`
+	Repo       string `json:"repo,omitempty"`
 }
 
 // RunContainerVerifyArgs verifies the deploy of Sha, which land request RequestID landed on Base
@@ -212,7 +217,8 @@ func parseRunContainer(kind string, decode func(any) error) (any, error) {
 		if err := decode(&a); err != nil {
 			return nil, err
 		}
-		if !runIDOK(a.RunID) || !commitIDPattern.MatchString(a.Sha) || (a.Attested != "" && !commitIDPattern.MatchString(a.Attested)) || a.RequestID <= 0 {
+		if !runIDOK(a.RunID) || !commitIDPattern.MatchString(a.Sha) || (a.Attested != "" && !commitIDPattern.MatchString(a.Attested)) || a.RequestID <= 0 ||
+			(a.Generation != nil && *a.Generation < 0) {
 			return nil, errors.New("run_container_land needs runId, a commit's sha and a requestId")
 		}
 		return a, nil
@@ -239,7 +245,7 @@ func isRunContainerKind(kind string) bool {
 }
 
 // executeRunContainer runs a parsed run container command on rc.
-func executeRunContainer(ctx context.Context, rc RunContainers, parsed any) (CommandResult, error) {
+func executeRunContainer(ctx context.Context, rc RunContainers, cmd Command, parsed any) (CommandResult, error) {
 	if rc == nil {
 		return CommandResult{}, errors.New("this host does not run V2 run containers (HOST_RUNNER is off)")
 	}
@@ -271,7 +277,8 @@ func executeRunContainer(ctx context.Context, rc RunContainers, parsed any) (Com
 		out.Gate = &r
 	case RunContainerLandArgs:
 		var r runner.LandResult
-		r, err = rc.Land(ctx, a.RunID, a.Sha, a.Attested)
+		r, err = rc.Land(ctx, runner.LandRequest{RunID: a.RunID, Sha: a.Sha, Attested: a.Attested, RequestID: a.RequestID,
+			CommandID: cmd.ID, Generation: a.Generation, Repo: a.Repo})
 		if err != nil {
 			return CommandResult{}, err
 		}

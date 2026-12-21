@@ -21,13 +21,15 @@ type fakeRunContainers struct {
 	removed  []bool
 	gates    []string
 	lands    []string
+	landReqs []runner.LandRequest
 	verifies []string
 	failNext error
 }
 
-func (f *fakeRunContainers) Land(_ context.Context, _ string, sha, attested string) (runner.LandResult, error) {
-	f.lands = append(f.lands, sha+"/"+attested)
-	return runner.LandResult{Outcome: runner.LandLanded, Sha: sha, Landed: sha, Attempts: 1}, f.failNext
+func (f *fakeRunContainers) Land(_ context.Context, q runner.LandRequest) (runner.LandResult, error) {
+	f.lands = append(f.lands, q.Sha+"/"+q.Attested)
+	f.landReqs = append(f.landReqs, q)
+	return runner.LandResult{Outcome: runner.LandLanded, Sha: q.Sha, Landed: q.Sha, Attempts: 1}, f.failNext
 }
 
 func (f *fakeRunContainers) Verify(_ context.Context, _ string, sha, base string) (runner.VerifyResult, error) {
@@ -143,6 +145,19 @@ func TestRunContainerCommandsExecute(t *testing.T) {
 	res, err = w.Execute(t.Context(), Command{ID: "c6", Kind: RunContainerLandKind, Args: json.RawMessage(`{"runId":"` + rcRun + `","sha":"` + sha + `","requestId":3}`)})
 	if err != nil || res.RunContainer.Land == nil || res.RunContainer.Land.Outcome != runner.LandLanded || f.lands[0] != sha+"/" {
 		t.Fatalf("land: %+v %v", res, err)
+	}
+	// The land is bound to its command, and to the generation and repository it was granted for.
+	if q := f.landReqs[0]; q.CommandID != "c6" || q.RequestID != 3 || q.RunID != rcRun || q.Generation != nil || q.Repo != "" {
+		t.Fatalf("land request %+v", q)
+	}
+	_, err = w.Execute(t.Context(), Command{ID: "c8", Kind: RunContainerLandKind, Args: json.RawMessage(`{"runId":"` + rcRun + `","sha":"` + sha +
+		`","requestId":4,"generation":0,"repo":"https://github.com/acme/app"}`)})
+	if q := f.landReqs[1]; err != nil || q.CommandID != "c8" || q.Generation == nil || *q.Generation != 0 || q.Repo != "https://github.com/acme/app" {
+		t.Fatalf("bound land request %+v %v", q, err)
+	}
+	if _, err := w.Execute(t.Context(), Command{ID: "c9", Kind: RunContainerLandKind, Args: json.RawMessage(`{"runId":"` + rcRun + `","sha":"` + sha +
+		`","requestId":5,"generation":-1}`)}); err == nil {
+		t.Fatal("a negative generation was taken")
 	}
 	res, err = w.Execute(t.Context(), Command{ID: "c7", Kind: RunContainerVerifyKind, Args: json.RawMessage(`{"runId":"` + rcRun + `","sha":"` + sha + `","base":"` + strings.Repeat("b", 40) + `","verificationId":4}`)})
 	if err != nil || res.RunContainer.Verify == nil || res.RunContainer.Verify.Outcome != runner.VerifyVerified || f.verifies[0] != sha+"/"+strings.Repeat("b", 40) {

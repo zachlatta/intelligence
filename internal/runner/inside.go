@@ -1261,7 +1261,13 @@ func Main(ctx context.Context, args []string, getenv func(string) string, stdout
 			_, _ = fmt.Fprintln(stderr, "usage: intelligence runner land --sha COMMIT_ID [--attested COMMIT_ID] --out ABSOLUTE_DIR")
 			return 2
 		}
-		res, err := mainLand(ctx, &c, sha, attested, out)
+		lctx := ctx
+		if d, ok := landDeadline(getenv(LandDeadlineEnv)); ok {
+			var cancel context.CancelFunc
+			lctx, cancel = context.WithDeadline(ctx, d)
+			defer cancel()
+		}
+		res, err := mainLand(lctx, &c, sha, attested, out)
 		if err != nil {
 			_, _ = fmt.Fprintln(stderr, "intelligence runner land: "+Redact(err.Error()))
 			return 1

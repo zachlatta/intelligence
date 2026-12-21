@@ -62,6 +62,10 @@ const (
 	landLanded   = "landed"
 	landFailed   = "failed"
 	landCanceled = "canceled"
+	// landUncertain: the push may have happened and nothing proves it (runner.LandUncertain, a result
+	// the server cannot take as a land, or none at all from a host that received the command). It is
+	// never landed and never retried on its own.
+	landUncertain = "uncertain"
 )
 
 func onLandStep(r run) bool {
@@ -119,17 +123,18 @@ type landRequest struct {
 	Rechecked, SentBack                 bool
 	BaseSha, LandedSha, Detail, Command string
 	LeaseID                             *string
+	Pushed                              *bool // nil: not known (uncertain, or from before receipts)
 	Requested                           time.Time
 	Started                             *time.Time
 }
 
 const landRequestCols = `id, run_id::text, repo, sha, attested, status, step, attempts, rechecked, sent_back, base_sha, landed_sha, detail,
-	coalesce(command_id::text, ''), lease_id::text, requested_at, started_at, kind`
+	coalesce(command_id::text, ''), lease_id::text, requested_at, started_at, kind, pushed`
 
 func scanLandRequest(row pgx.Row) (landRequest, error) {
 	var q landRequest
 	err := row.Scan(&q.ID, &q.RunID, &q.Repo, &q.Sha, &q.Attested, &q.Status, &q.Step, &q.Attempts, &q.Rechecked, &q.SentBack,
-		&q.BaseSha, &q.LandedSha, &q.Detail, &q.Command, &q.LeaseID, &q.Requested, &q.Started, &q.Kind)
+		&q.BaseSha, &q.LandedSha, &q.Detail, &q.Command, &q.LeaseID, &q.Requested, &q.Started, &q.Kind, &q.Pushed)
 	return q, err
 }
 
@@ -414,6 +419,11 @@ func plural(n int, one, many string) string {
 }
 
 func landedMessage(r run, q landRequest) string {
+	if q.Pushed != nil && !*q.Pushed {
+		return fmt.Sprintf("Landed %s on %s: the base branch already had this very commit (at %s), so this land pushed nothing, and there is "+
+			"no deploy of it to verify. Carry on with the rest of this step, then intelligence workflow next --run %s.",
+			shortSha(q.Sha), q.Repo, shortSha(q.BaseSha), r.ID)
+	}
 	how := fmt.Sprintf("as %s, rebased on %s", shortSha(q.LandedSha), shortSha(q.BaseSha))
 	if q.LandedSha == q.Sha {
 		how = "as it was"
@@ -565,7 +575,17 @@ func (e *Engine) grantLand(ctx context.Context, tx pgx.Tx, account int64, repo s
 			VALUES ($1, $2, $3, $4, $5) RETURNING id::text`, account, repo, q.RunID, at, at.Add(landTTL)).Scan(&lease); err != nil {
 			return err
 		}
-		args, err := json.Marshal(hostclient.RunContainerLandArgs{RunID: q.RunID, Sha: q.Sha, Attested: q.Attested, RequestID: q.ID})
+		// The land is bound to the run's container generation and repository: a host whose container
+		// is another runs nothing.
+		var gen *int
+		var g int
+		if err := tx.QueryRow(ctx, `SELECT generation FROM run_containers WHERE run_id = $1`, q.RunID).Scan(&g); err == nil {
+			gen = &g
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		args, err := json.Marshal(hostclient.RunContainerLandArgs{RunID: q.RunID, Sha: q.Sha, Attested: q.Attested, RequestID: q.ID,
+			Generation: gen, Repo: r.Repo})
 		if err != nil {
 			return err
 		}
@@ -626,47 +646,64 @@ func (e *Engine) finishLand(ctx context.Context, c fleet.Command, res hostclient
 		}
 		account, repo = r.Account, q.Repo
 		at := e.Now()
-		if q.LeaseID != nil {
+		var args hostclient.RunContainerLandArgs
+		_ = json.Unmarshal(c.Args, &args)
+		var l *runner.LandResult
+		if c.Status == hostclient.CommandSucceeded && res.RunContainer != nil && res.RunContainer.Land != nil {
+			l = res.RunContainer.Land
+		}
+		v := judgeLand(c, q, args, l)
+		if q.LeaseID != nil && !v.holdLease {
 			if _, err := tx.Exec(ctx, `UPDATE repo_land_leases SET released_at = $2 WHERE id = $1 AND released_at IS NULL`, *q.LeaseID, at); err != nil {
 				return err
 			}
 		}
-		status, detail := landFailed, ""
-		var l *runner.LandResult
-		if c.Status == hostclient.CommandSucceeded && res.RunContainer != nil && res.RunContainer.Land != nil && res.RunContainer.Land.Sha == q.Sha {
-			l = res.RunContainer.Land
-		}
-		switch {
-		case l == nil:
-			detail = c.Error
-			if detail == "" {
-				detail = "the host reported no result"
+		status, detail := v.status, v.detail
+		q.Status, q.Detail, q.Pushed = status, detail, v.pushed
+		var checks, deploy, receipt []byte
+		var rng, branch, skipped *string
+		var files *int
+		if l != nil && l.Sha == q.Sha {
+			q.Attempts, q.Rechecked = l.Attempts, l.Rechecked
+			if commitRe.MatchString(l.Base) {
+				q.BaseSha = l.Base
 			}
-			if c.Status == hostclient.CommandExpired {
-				detail = "the host did not land it in time: " + detail
-			}
-		case l.Outcome == runner.LandLanded && commitRe.MatchString(l.Landed):
-			status, detail = landLanded, l.Detail
-		case l.Outcome == runner.LandConflict:
-			status, detail = runner.LandConflict, l.Conflict
-		case l.Outcome == runner.LandChecksFailed, l.Outcome == runner.LandPublicFailed:
-			status, detail = l.Outcome, failedChecksText(l)
-		default:
-			detail = l.Detail
-		}
-		q.Status, q.Detail = status, detail
-		if l != nil {
-			q.Attempts, q.Rechecked, q.BaseSha = l.Attempts, l.Rechecked, l.Base
 			if status == landLanded {
 				q.LandedSha = l.Landed
 			}
+			if l.Receipt != nil {
+				receipt, _ = json.Marshal(l.Receipt)
+			}
+			if l.Protocol >= runner.LandProtocol {
+				// What a current runner proved, its checks' outputs left out (detail has the failing ones).
+				kept := make([]runner.GateOutcome, 0, len(l.Checks))
+				for _, ck := range l.Checks {
+					ck.Output = ""
+					kept = append(kept, ck)
+				}
+				checks, _ = json.Marshal(kept)
+				b, sk := l.Branch, l.RecheckSkipped
+				branch, skipped = &b, &sk
+				empty, n := "", 0
+				rng, files = &empty, &n
+				if v.pushed != nil && *v.pushed {
+					rg, f := l.Range, l.Files
+					rng, files = &rg, &f
+					if l.Deploy != nil {
+						deploy, _ = json.Marshal(l.Deploy)
+					}
+				}
+			}
 		}
 		if _, err := tx.Exec(ctx, `UPDATE repo_land_requests SET status = $2, detail = $3, attempts = $4, rechecked = $5, base_sha = $6,
-			landed_sha = $7, finished_at = $8 WHERE id = $1`, q.ID, q.Status, q.Detail, q.Attempts, q.Rechecked, q.BaseSha, q.LandedSha, at); err != nil {
+			landed_sha = $7, finished_at = $8, pushed = $9, land_range = $10, files = $11, branch = $12, recheck_skipped = $13, checks = $14,
+			deploy = $15, receipt = $16 WHERE id = $1`, q.ID, q.Status, q.Detail, q.Attempts, q.Rechecked, q.BaseSha, q.LandedSha, at,
+			q.Pushed, rng, files, branch, skipped, checks, deploy, receipt); err != nil {
 			return err
 		}
-		if status == landLanded && l != nil && commitRe.MatchString(q.BaseSha) && q.LandedSha != q.BaseSha {
-			// main moved: the other live runs on the repository are told once this commits
+		pushed := v.pushed != nil && *v.pushed
+		if status == landLanded && pushed && l != nil && commitRe.MatchString(q.BaseSha) && q.LandedSha != q.BaseSha {
+			// main moved by this land's own push: the other live runs on the repository are told once this commits
 			notice = &landNotice{account: r.Account, runID: r.ID, title: r.TaskSummary, repo: r.Repo, host: r.Host, base: q.BaseSha,
 				landed: q.LandedSha, files: l.Files, renamed: l.Renamed, filesUnknown: l.Files == 0, revert: q.Kind == landKindRevert}
 			if strings.TrimSpace(notice.title) == "" {
@@ -694,7 +731,7 @@ func (e *Engine) finishLand(ctx context.Context, c fleet.Command, res hostclient
 		}
 		switch status {
 		case landLanded:
-			if l != nil && l.Deploy != nil && l.Deploy.VersionURL != "" && commitRe.MatchString(q.LandedSha) {
+			if pushed && l != nil && l.Deploy != nil && l.Deploy.VersionURL != "" && commitRe.MatchString(q.LandedSha) {
 				// The deploy is verified before the orchestrator carries on (verify.go).
 				if err := e.startVerification(ctx, tx, r, q, *l.Deploy); err != nil {
 					return err
@@ -703,9 +740,10 @@ func (e *Engine) finishLand(ctx context.Context, c fleet.Command, res hostclient
 			}
 			return e.sendInput(ctx, tx, r, "message", "Landed", landedMessage(r, q), nil)
 		case landFailed:
-			return e.sendInput(ctx, tx, r, "message", "Land did not finish", fmt.Sprintf("Landing %s did not finish: %s\n\nNothing was "+
-				"pushed by a land that failed this way unless the message says so. Run intelligence workflow land --run %s again to retry it.",
-				shortSha(q.Sha), strings.TrimSpace(detail), r.ID), nil)
+			return e.sendInput(ctx, tx, r, "message", "Land did not finish", fmt.Sprintf("Landing %s did not finish: %s\n\nThis land "+
+				"pushed nothing. Run intelligence workflow land --run %s again to retry it.", shortSha(q.Sha), strings.TrimSpace(detail), r.ID), nil)
+		case landUncertain:
+			return e.sendInput(ctx, tx, r, "message", "Land outcome unknown", uncertainMessage(r, q), nil)
 		}
 		return e.sendBackFromLand(ctx, tx, r, q)
 	})
@@ -726,7 +764,7 @@ func landEventKind(status string) string {
 	switch status {
 	case landLanded:
 		return "landed"
-	case landFailed:
+	case landFailed, landUncertain:
 		return "failed"
 	}
 	return "refused"
@@ -735,6 +773,10 @@ func landEventKind(status string) string {
 func landEventText(q landRequest) string {
 	switch q.Status {
 	case landLanded:
+		if q.Pushed != nil && !*q.Pushed {
+			return fmt.Sprintf("Landed %s on %s: the base branch already had it (at %s); this land pushed nothing.", shortSha(q.Sha), q.Repo,
+				shortSha(q.BaseSha))
+		}
 		how := "as " + shortSha(q.LandedSha) + ", rebased"
 		if q.LandedSha == q.Sha {
 			how = "as it was"
@@ -751,6 +793,8 @@ func landEventText(q landRequest) string {
 	case runner.LandChecksFailed, runner.LandPublicFailed:
 		return fmt.Sprintf("Landing %s on %s: %s, nothing was pushed (repo_land_requests.detail has the output).", shortSha(q.Sha), q.Repo,
 			strings.ReplaceAll(q.Status, "_", " "))
+	case landUncertain:
+		return fmt.Sprintf("Landing %s on %s may or may not have pushed, and nothing proves which: %s", shortSha(q.Sha), q.Repo, lastLines(q.Detail, 30))
 	}
 	return fmt.Sprintf("Landing %s on %s: %s. %s", shortSha(q.Sha), q.Repo, strings.ReplaceAll(q.Status, "_", " "), lastLines(q.Detail, 30))
 }
@@ -840,4 +884,112 @@ func withServiceMove(ctx context.Context) context.Context {
 func serviceMoveFrom(ctx context.Context) bool {
 	v, _ := ctx.Value(serviceMoveKey{}).(bool)
 	return v
+}
+
+// landVerdict is what the server makes of a land command's outcome.
+type landVerdict struct {
+	status, detail string
+	pushed         *bool // whether this land pushed: nil when not known
+	holdLease      bool  // an earlier delivery may still be running: the lease stays held until it expires
+}
+
+// judgeLand decides what a finished run_container_land proved. Only a result bound to this very
+// request and command, whose fields fit its outcome, counts: a landed one needs this land's own
+// push of a commit other than its base, with the range between them and a recheck or the reason it
+// skipped one. An older host's result (no receipt) counts as landed only when it is complete
+// (landed apart from its base, with that range). Anything else that may have pushed is uncertain:
+// never landed, and never "nothing was pushed".
+func judgeLand(c fleet.Command, q landRequest, args hostclient.RunContainerLandArgs, l *runner.LandResult) landVerdict {
+	yes, no := true, false
+	unsure := func(why string) landVerdict { return landVerdict{status: landUncertain, detail: why} }
+	if l == nil {
+		why := strings.TrimSpace(c.Error)
+		if why == "" {
+			why = "the host reported no result"
+		}
+		if c.Status == hostclient.CommandExpired && c.SentAt.IsZero() {
+			// Never sent to the host: nothing ran.
+			return landVerdict{status: landFailed, detail: "the host was not connected to receive the land before it expired: " + why, pushed: &no}
+		}
+		if c.Status == hostclient.CommandExpired {
+			why = "the host did not land it in time: " + why
+		}
+		return unsure(why + ": the land may or may not have pushed")
+	}
+	if l.Sha != q.Sha {
+		return unsure(fmt.Sprintf("the host reported a land of %s, not %s: the land may or may not have pushed", shortSha(l.Sha), shortSha(q.Sha)))
+	}
+	if l.Receipt == nil {
+		// An older host: its landed result did not say whether it pushed, and binds nothing.
+		switch l.Outcome {
+		case runner.LandLanded:
+			if commitRe.MatchString(l.Base) && commitRe.MatchString(l.Landed) && l.Landed != l.Base && l.Range == l.Base+".."+l.Landed {
+				return landVerdict{status: landLanded, detail: l.Detail, pushed: &yes}
+			}
+			return unsure(fmt.Sprintf("the host's landed result has no push of its own (base %s, landed %s, range %q): the land may or may not "+
+				"have pushed, and an earlier delivery of it may have", shortSha(l.Base), shortSha(l.Landed), l.Range))
+		case runner.LandConflict:
+			return landVerdict{status: runner.LandConflict, detail: l.Conflict, pushed: &no}
+		case runner.LandChecksFailed, runner.LandPublicFailed:
+			return landVerdict{status: l.Outcome, detail: failedChecksText(l), pushed: &no}
+		case runner.LandPushFailed:
+			if !strings.HasPrefix(l.Detail, "the push was refused") {
+				return landVerdict{status: landFailed, detail: l.Detail, pushed: &no}
+			}
+		}
+		return unsure(strings.TrimSpace(l.Detail + ": the land may or may not have pushed"))
+	}
+	rc := *l.Receipt
+	gen := rc.Generation
+	if args.Generation != nil {
+		gen = *args.Generation
+	}
+	if rc.RequestID != q.ID || rc.CommandID != c.ID || rc.RunID != q.RunID || rc.Sha != q.Sha || rc.Attested != q.Attested ||
+		rc.Generation != gen || (args.Repo != "" && rc.Repo != args.Repo) {
+		return unsure("the host's result is bound to another request, command, commit, container or repository than this land's: " +
+			"the land may or may not have pushed")
+	}
+	incomplete := func(why string) landVerdict {
+		return unsure("the host's landed result is incomplete (" + why + "), so it is not taken as landed: the land may or may not have pushed")
+	}
+	switch l.Outcome {
+	case runner.LandLanded:
+		switch {
+		case !l.Pushed:
+			return incomplete("no push of its own")
+		case !commitRe.MatchString(l.Base) || !commitRe.MatchString(l.Landed) || l.Landed == l.Base:
+			return incomplete("no landed commit apart from its base")
+		case l.Range != l.Base+".."+l.Landed:
+			return incomplete(fmt.Sprintf("its range %q is not base..landed", l.Range))
+		case !runner.ValidBranch(l.Branch):
+			return incomplete("no base branch")
+		case !l.Rechecked && l.RecheckSkipped == "":
+			return incomplete("no recheck, and no reason it skipped one")
+		}
+		return landVerdict{status: landLanded, detail: l.Detail, pushed: &yes}
+	case runner.LandAlreadyLanded:
+		if l.Pushed || l.Landed != q.Sha || l.Range != "" || !commitRe.MatchString(l.Base) {
+			return incomplete("a no-op with a push or a range")
+		}
+		return landVerdict{status: landLanded, detail: l.Detail, pushed: &no}
+	case runner.LandConflict:
+		return landVerdict{status: runner.LandConflict, detail: l.Conflict, pushed: &no}
+	case runner.LandChecksFailed, runner.LandPublicFailed:
+		return landVerdict{status: l.Outcome, detail: failedChecksText(l), pushed: &no}
+	case runner.LandPushFailed, runner.LandEquivalent, runner.LandNotRun:
+		return landVerdict{status: landFailed, detail: l.Detail, pushed: &no}
+	case runner.LandUncertain:
+		return landVerdict{status: landUncertain, detail: l.Detail, holdLease: l.InFlight}
+	}
+	return unsure(fmt.Sprintf("the host reported an outcome Intelligence does not know (%q): the land may or may not have pushed", l.Outcome))
+}
+
+// uncertainMessage tells r's orchestrator its land q may or may not have pushed.
+func uncertainMessage(r run, q landRequest) string {
+	return fmt.Sprintf("Landing %s may or may not have pushed: %s\n\nThe land service will not retry it on its own, and no deploy was "+
+		"verified for it. Check the base branch yourself (git fetch origin, then git log origin/<base branch>) for this change. If it is there "+
+		"and you can tell it is this run's, carry on with the rest of this step and check its deploy as the step says; if you cannot tell, ask "+
+		"Zach with intelligence workflow ask --run %s (blocked by: other) with what you found. Running intelligence workflow land --run %s "+
+		"again asks for a new land: it pushes only what the base branch lacks, and says so when it already has the change.",
+		shortSha(q.Sha), strings.TrimSpace(q.Detail), r.ID, r.ID)
 }

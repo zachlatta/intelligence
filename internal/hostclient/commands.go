@@ -506,7 +506,7 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 		return w.executeBot(ctx, cmd, parsed) // bots.go
 	}
 	if isRunContainerKind(cmd.Kind) {
-		return executeRunContainer(ctx, w.RunContainers, parsed)
+		return executeRunContainer(ctx, w.RunContainers, cmd, parsed)
 	}
 	if run, _, _ := splitRunContainer(cmd.Kind, cmd.Args); run != "" {
 		return w.executeInRunContainer(ctx, cmd, run, parsed)

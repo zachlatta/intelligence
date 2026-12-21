@@ -1,0 +1,402 @@
+package runner
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/zachlatta/intelligence/internal/runner/netfw"
+)
+
+// The host's side of a land: receipts, replays, overlapping deliveries and cleanup. Synthetic
+// fixtures only: a fake engine whose Exec stands in for `runner land` in the container.
+
+const (
+	landHostRun = "0123abcd-0000-4000-8000-00000000a001"
+	landCmd     = "0123abcd-0000-4000-8000-00000000c001"
+	landCmd2    = "0123abcd-0000-4000-8000-00000000c002"
+)
+
+// landEngine runs `intelligence runner land` through exec, with the out directory as the host
+// sees it.
+type landEngine struct {
+	startEngine
+	io    string
+	execs atomic.Int32
+	exec  func(ctx context.Context, argv []string, out string) (ExecResult, error)
+}
+
+func (e *landEngine) Exec(ctx context.Context, _, _, _ string, argv []string) (ExecResult, error) {
+	e.execs.Add(1)
+	out := ""
+	for i, a := range argv {
+		if a == "--out" && i+1 < len(argv) {
+			out = filepath.Join(e.io, strings.TrimPrefix(argv[i+1], IODir+"/"))
+		}
+	}
+	return e.exec(ctx, argv, out)
+}
+
+type landHost struct {
+	m      *Manager
+	eng    *landEngine
+	dir    string // the run's directory
+	state  string
+	tokens *atomic.Int32
+	cfg    HostConfig
+}
+
+// newLandHost is a host with one run container (generation 3) on repo.
+func newLandHost(t *testing.T, repo string) *landHost {
+	t.Helper()
+	var tokens atomic.Int32
+	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/gateway-tokens") {
+			tokens.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"token": "igt_landtoken", "expires_at": time.Now().Add(time.Hour)})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{})
+	}))
+	t.Cleanup(hs.Close)
+	state, err := os.MkdirTemp("", "il")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(state) })
+	n, err := netfw.NamesFor(landHostRun)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(state, n.Short)
+	for _, d := range []string{"io", "work"} {
+		if err := os.MkdirAll(filepath.Join(dir, d), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st := state0(repo)
+	b, _ := json.Marshal(st)
+	if err := os.WriteFile(filepath.Join(dir, "run.json"), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	eng := &landEngine{startEngine: startEngine{up: map[int]bool{}, running: map[string]bool{}}, io: filepath.Join(dir, "io")}
+	cfg := HostConfig{StateDir: state, Server: hs.URL, Key: func() (string, error) { return "hk_test", nil },
+		Engine: eng, Network: &startNetwork{}, Policy: netfw.GatewayPolicy(netip.AddrFrom4([4]byte{203, 0, 113, 9})),
+		Heartbeat: time.Hour, StopGrace: time.Second, Logf: t.Logf}
+	h := &landHost{eng: eng, dir: dir, state: state, tokens: &tokens, cfg: cfg}
+	h.restart(t)
+	return h
+}
+
+func state0(repo string) state {
+	return state{RunID: landHostRun, Container: "ir-x-g3", Generation: 3, Repo: repo, Branch: "wf-1", Root: "irt_x"}
+}
+
+// restart is a new host client on the same state directory: it remembers only what is on disk.
+func (h *landHost) restart(t *testing.T) {
+	t.Helper()
+	m, err := NewManager(h.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(m.Close)
+	h.m = m
+}
+
+func writeLand(t *testing.T, out string, res LandResult) {
+	t.Helper()
+	b, _ := json.Marshal(res)
+	if err := os.MkdirAll(out, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(out, LandResultName), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+var (
+	landSha   = strings.Repeat("a", 40)
+	landBase  = strings.Repeat("b", 40)
+	landPushd = strings.Repeat("c", 40)
+)
+
+func pushedResult() LandResult {
+	return LandResult{Outcome: LandLanded, Sha: landSha, Base: landBase, Landed: landPushd, Range: landBase + ".." + landPushd, Files: 2,
+		Attempts: 1, Rechecked: true, Checks: []GateOutcome{{Name: "test", Result: GatePass, Required: true, Output: "all good"}},
+		Protocol: LandProtocol, Branch: "main", Pushed: true, Deploy: &DeployConfig{VersionURL: "https://deploy.example.com/v"}}
+}
+
+func landReq(cmd string) LandRequest {
+	g := 3
+	return LandRequest{RunID: landHostRun, Sha: landSha, Attested: landSha, RequestID: 7, CommandID: cmd, Generation: &g,
+		Repo: "https://github.com/acme/app"}
+}
+
+// A delivered land runs once and keeps a receipt outside the container's directories; a delivery
+// again, after a host client restart too, gets the recorded result back: nothing runs, no new push
+// token is minted, and the receipt binds it to the request, command, run, generation, repository,
+// branch, commit and attestation.
+func TestLandReplayReportsTheReceiptAndRunsNothing(t *testing.T) {
+	t.Parallel()
+	h := newLandHost(t, "https://github.com/acme/app")
+	var sawToken bool
+	h.eng.exec = func(_ context.Context, argv []string, out string) (ExecResult, error) {
+		b, err := os.ReadFile(filepath.Join(out, LandTokenName))
+		sawToken = err == nil && strings.Contains(string(b), "igt_landtoken")
+		if argv[0] != "env" || !strings.HasPrefix(argv[1], LandDeadlineEnv+"=") {
+			t.Errorf("argv %v carries no deadline", argv)
+		}
+		writeLand(t, out, pushedResult())
+		return ExecResult{}, nil
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
+	defer cancel()
+	first, err := h.m.Land(ctx, landReq(landCmd))
+	if err != nil || first.Outcome != LandLanded || !first.Pushed || !sawToken {
+		t.Fatalf("first: %+v %v (token %v)", first, err, sawToken)
+	}
+	want := LandReceipt{RequestID: 7, CommandID: landCmd, RunID: landHostRun, Container: "ir-x-g3", Generation: 3, Repo: "https://github.com/acme/app",
+		Branch: "main", Sha: landSha, Attested: landSha}
+	if first.Receipt == nil || *first.Receipt != want {
+		t.Fatalf("receipt %+v, want %+v", first.Receipt, want)
+	}
+	if first.Checks[0].Output != "all good" {
+		t.Fatalf("the first answer lost its check output: %+v", first.Checks)
+	}
+	// The receipt is in the run's directory, not its io or work, and holds no credential or log.
+	b, err := os.ReadFile(filepath.Join(h.dir, "land", "7.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "igt_") || strings.Contains(string(b), "all good") {
+		t.Fatalf("the receipt keeps a credential or output: %s", b)
+	}
+	for _, d := range []string{"io", "work"} {
+		_ = filepath.WalkDir(filepath.Join(h.dir, d), func(p string, _ os.DirEntry, _ error) error {
+			if strings.Contains(p, "land-7") || strings.HasSuffix(p, LandTokenName) {
+				t.Errorf("left in the container's directories: %s", p)
+			}
+			return nil
+		})
+	}
+
+	h.restart(t)
+	again, err := h.m.Land(ctx, landReq(landCmd))
+	if err != nil || again.Outcome != LandLanded || again.Landed != landPushd || again.Range != first.Range || again.Deploy == nil {
+		t.Fatalf("replay: %+v %v", again, err)
+	}
+	if again.Receipt == nil || !again.Receipt.Replayed || again.Receipt.CommandID != landCmd {
+		t.Fatalf("replay receipt %+v", again.Receipt)
+	}
+	if n := h.eng.execs.Load(); n != 1 {
+		t.Fatalf("%d execs, want 1", n)
+	}
+	if n := h.tokens.Load(); n != 1 {
+		t.Fatalf("%d land tokens minted, want 1", n)
+	}
+}
+
+// Two deliveries at once (two host clients, or a stream that came back): one runs, the other waits
+// on the request's lock and reports the same result.
+func TestLandOverlappingDeliveriesRunOnce(t *testing.T) {
+	t.Parallel()
+	h := newLandHost(t, "file:///srv/app.git")
+	release := make(chan struct{})
+	h.eng.exec = func(_ context.Context, _ []string, out string) (ExecResult, error) {
+		<-release
+		writeLand(t, out, pushedResult())
+		return ExecResult{}, nil
+	}
+	other, err := NewManager(h.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(other.Close)
+	var wg sync.WaitGroup
+	results := make([]LandResult, 2)
+	for i, m := range []*Manager{h.m, other} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			q := landReq(landCmd)
+			q.Repo = "file:///srv/app.git"
+			results[i], _ = m.Land(t.Context(), q)
+		}()
+	}
+	time.Sleep(200 * time.Millisecond)
+	close(release)
+	wg.Wait()
+	if n := h.eng.execs.Load(); n != 1 {
+		t.Fatalf("%d execs, want 1", n)
+	}
+	for i, r := range results {
+		if r.Outcome != LandLanded || r.Landed != landPushd || r.Range != landBase+".."+landPushd {
+			t.Fatalf("delivery %d: %+v", i, r)
+		}
+	}
+	if results[0].Receipt.Replayed == results[1].Receipt.Replayed {
+		t.Fatalf("both deliveries say replayed=%v", results[0].Receipt.Replayed)
+	}
+}
+
+// A host client that stopped mid-land (before or after the push: it cannot know which) leaves a
+// started receipt. The next delivery runs nothing, mints no token, and reports the land uncertain
+// and possibly still in flight; and so does every delivery after it.
+func TestLandInterruptedDeliveryIsUncertain(t *testing.T) {
+	t.Parallel()
+	h := newLandHost(t, "https://github.com/acme/app")
+	if err := os.MkdirAll(filepath.Join(h.dir, "land"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	b := LandReceipt{RequestID: 7, CommandID: landCmd, RunID: landHostRun, Container: "ir-x-g3", Generation: 3, Repo: "https://github.com/acme/app",
+		Sha: landSha, Attested: landSha}
+	if err := writeLandRecord(landRecordPath(filepath.Join(h.dir, "land"), 7), landRecord{Binding: b, State: landStarted, StartedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	// What the stopped delivery left in the container's io directory: its push token.
+	stale := filepath.Join(h.dir, "io", "land-7-"+landSha)
+	_ = os.MkdirAll(stale, 0o700)
+	_ = os.WriteFile(filepath.Join(stale, LandTokenName), []byte(`{"token":"igt_old"}`), 0o600)
+	h.eng.exec = func(context.Context, []string, string) (ExecResult, error) {
+		t.Error("an interrupted land ran again")
+		return ExecResult{}, nil
+	}
+	for range 2 {
+		res, err := h.m.Land(t.Context(), landReq(landCmd))
+		if err != nil || res.Outcome != LandUncertain || !res.InFlight || res.Pushed || !strings.Contains(res.Detail, "may have pushed") {
+			t.Fatalf("land: %+v %v", res, err)
+		}
+		if res.Receipt == nil || res.Receipt.RequestID != 7 {
+			t.Fatalf("receipt %+v", res.Receipt)
+		}
+	}
+	if h.tokens.Load() != 0 {
+		t.Fatal("a land token was minted for an interrupted land")
+	}
+	if _, err := os.Stat(filepath.Join(stale, LandTokenName)); !os.IsNotExist(err) {
+		t.Fatalf("the stopped delivery's token is still in the container's io directory: %v", err)
+	}
+}
+
+// An exec that fails after the land started (the engine lost the container, a deadline killed
+// it) is uncertain: the runner may have pushed. A runner that says it stopped before any push is
+// not run. Either way the token is gone.
+func TestLandExecFailuresAfterTheStart(t *testing.T) {
+	t.Parallel()
+	h := newLandHost(t, "https://github.com/acme/app")
+	h.eng.exec = func(_ context.Context, _ []string, out string) (ExecResult, error) {
+		return ExecResult{ExitCode: 137, Output: "killed"}, nil
+	}
+	res, err := h.m.Land(t.Context(), landReq(landCmd))
+	if err != nil || res.Outcome != LandUncertain || res.InFlight || res.Pushed {
+		t.Fatalf("killed land: %+v %v", res, err)
+	}
+	q := landReq(landCmd2)
+	q.RequestID = 8
+	h.eng.exec = func(_ context.Context, _ []string, out string) (ExecResult, error) {
+		writeLand(t, out, LandResult{Outcome: LandNotRun, Sha: landSha, Protocol: LandProtocol, Detail: "fetching main: no route"})
+		return ExecResult{ExitCode: 1, Output: "intelligence runner land: fetching main: no route"}, nil
+	}
+	res, err = h.m.Land(t.Context(), q)
+	if err != nil || res.Outcome != LandNotRun || !strings.Contains(res.Detail, "no route") {
+		t.Fatalf("not run: %+v %v", res, err)
+	}
+	entries, _ := os.ReadDir(filepath.Join(h.dir, "io"))
+	if len(entries) != 0 {
+		t.Fatalf("left in io: %v", entries)
+	}
+}
+
+// A land bound to another container generation or repository than the host's runs nothing; a
+// receipt bound to another command or commit, or one the host cannot read, runs nothing either and
+// is uncertain.
+func TestLandWrongBindingAndMalformedReceipts(t *testing.T) {
+	t.Parallel()
+	h := newLandHost(t, "https://github.com/acme/app")
+	h.eng.exec = func(context.Context, []string, string) (ExecResult, error) {
+		t.Error("ran a land it should not have")
+		return ExecResult{}, nil
+	}
+	stale := landReq(landCmd)
+	g := 2
+	stale.Generation = &g
+	if res, err := h.m.Land(t.Context(), stale); err != nil || res.Outcome != LandNotRun || !strings.Contains(res.Detail, "generation") {
+		t.Fatalf("stale generation: %+v %v", res, err)
+	}
+	other := landReq(landCmd)
+	other.Repo = "https://github.com/acme/other"
+	if res, err := h.m.Land(t.Context(), other); err != nil || res.Outcome != LandNotRun {
+		t.Fatalf("other repository: %+v %v", res, err)
+	}
+	dir := filepath.Join(h.dir, "land")
+	_ = os.MkdirAll(dir, 0o700)
+	b := LandReceipt{RequestID: 7, CommandID: landCmd2, RunID: landHostRun, Container: "ir-x-g3", Generation: 3, Repo: "https://github.com/acme/app",
+		Sha: landSha, Attested: landSha}
+	done := pushedResult()
+	if err := writeLandRecord(landRecordPath(dir, 7), landRecord{Binding: b, State: landFinished, StartedAt: time.Now(), Result: &done}); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := h.m.Land(t.Context(), landReq(landCmd)); err != nil || res.Outcome != LandUncertain || res.Pushed {
+		t.Fatalf("another command's receipt: %+v %v", res, err)
+	}
+	if err := os.WriteFile(landRecordPath(dir, 7), []byte(`{"version":1,"state":"finished"`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := h.m.Land(t.Context(), landReq(landCmd)); err != nil || res.Outcome != LandUncertain || !strings.Contains(res.Detail, "cannot be read") {
+		t.Fatalf("malformed receipt: %+v %v", res, err)
+	}
+	if h.tokens.Load() != 0 {
+		t.Fatal("minted a land token for a land that did not run")
+	}
+}
+
+// A result the host cannot take as a land is never reported landed: an older runner's landed
+// result with base equal to landed (the duplicate delivery's), a landed result with no push or no
+// range, or one for another commit.
+func TestLandResultsThatAreNotLands(t *testing.T) {
+	t.Parallel()
+	old := LandResult{Outcome: LandLanded, Sha: landSha, Base: landBase, Landed: landBase, Attempts: 2}
+	if r := checkLandResult(old); r.Outcome != LandUncertain {
+		t.Fatalf("older runner's empty land: %+v", r)
+	}
+	oldPushed := LandResult{Outcome: LandLanded, Sha: landSha, Base: landBase, Landed: landPushd, Range: landBase + ".." + landPushd, Attempts: 1}
+	if r := checkLandResult(oldPushed); r.Outcome != LandLanded || !r.Pushed {
+		t.Fatalf("older runner's complete land: %+v", r)
+	}
+	noPush := pushedResult()
+	noPush.Pushed = false
+	if r := checkLandResult(noPush); r.Outcome != LandUncertain {
+		t.Fatalf("landed with no push: %+v", r)
+	}
+	noRange := pushedResult()
+	noRange.Range = ""
+	if r := checkLandResult(noRange); r.Outcome != LandUncertain {
+		t.Fatalf("landed with no range: %+v", r)
+	}
+	tip := pushedResult()
+	tip.Landed = tip.Base
+	if r := checkLandResult(tip); r.Outcome != LandUncertain {
+		t.Fatalf("landed on its base: %+v", r)
+	}
+	h := newLandHost(t, "file:///srv/app.git")
+	h.eng.exec = func(_ context.Context, _ []string, out string) (ExecResult, error) {
+		r := pushedResult()
+		r.Sha = landBase
+		writeLand(t, out, r)
+		return ExecResult{}, nil
+	}
+	q := landReq(landCmd)
+	q.Repo = ""
+	if res, err := h.m.Land(t.Context(), q); err != nil || res.Outcome != LandUncertain {
+		t.Fatalf("another commit's result: %+v %v", res, err)
+	}
+}

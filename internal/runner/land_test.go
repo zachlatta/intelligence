@@ -79,11 +79,17 @@ func (g *landRig) env() []string {
 
 func (g *landRig) land(sha, attested string, tweak func(*LandOptions)) LandResult {
 	g.t.Helper()
+	return g.landEnv(sha, attested, g.env(), tweak)
+}
+
+// landEnv is land with env as the runner's environment.
+func (g *landRig) landEnv(sha, attested string, env []string, tweak func(*LandOptions)) LandResult {
+	g.t.Helper()
 	o := LandOptions{Sha: sha, Attested: attested, Branch: "main", Scratch: filepath.Join(g.t.TempDir(), "land"), Sleep: func(time.Duration) {}}
 	if tweak != nil {
 		tweak(&o)
 	}
-	res, err := RunLand(context.Background(), g.env(), g.clone, o)
+	res, err := RunLand(context.Background(), env, g.clone, o)
 	if err != nil {
 		g.t.Fatalf("RunLand: %v", err)
 	}
@@ -188,7 +194,7 @@ func TestRunLandRetriesWhenMainMoves(t *testing.T) {
 	var moved string
 	res := g.land(sha, sha, func(o *LandOptions) {
 		o.Sleep = func(d time.Duration) { sleeps = append(sleeps, d) }
-		o.beforePush = func(attempt int) {
+		o.beforePush = func(attempt int, _ string) {
 			if attempt == 1 {
 				moved = g.moveMain("add c", map[string]string{"c.txt": "c\n"})
 			}
@@ -207,7 +213,7 @@ func TestRunLandRetriesWhenMainMoves(t *testing.T) {
 	n := 0
 	res = g2.land(sha2, sha2, func(o *LandOptions) {
 		o.Tries = 3
-		o.beforePush = func(int) { n++; g2.moveMain("busy", map[string]string{"busy.txt": strings.Repeat("x", n)}) }
+		o.beforePush = func(int, string) { n++; g2.moveMain("busy", map[string]string{"busy.txt": strings.Repeat("x", n)}) }
 	})
 	if res.Outcome != LandPushFailed || res.Attempts != 3 || !strings.Contains(res.Detail, "main moved") {
 		t.Fatalf("busy main: %+v", res)

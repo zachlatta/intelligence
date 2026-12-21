@@ -349,9 +349,12 @@ The hierarchy is hosts > workspaces > agents:
 - The land service (V2; nothing in V1 writes or reads it): `repo_land_requests` (each V2 run's ask
   to land a commit: the lease's repository key, the step, the commit and the run's newest attested
   commit, its status `waiting`, `landing`, `landed`, `conflict`, `checks_failed`, `public_failed`,
-  `failed` or `canceled`, its lease and `run_container_land` command, the tries, whether it
-  rechecked, the base and landed commits, the conflict text or failing checks' output, and whether
-  it sent the run back to Build). At most one open request per run.
+  `failed`, `uncertain` or `canceled`, its lease and `run_container_land` command, the tries, whether
+  it rechecked, the base and landed commits, the conflict text or failing checks' output, and whether
+  it sent the run back to Build; and, since land receipts, whether this land pushed, the branch, the
+  pushed range, the files, why it did not recheck, the checks' outcomes without their output, the
+  landed commit's deploy configuration and the host's receipt, NULL on older rows). At most one open
+  request per run.
 - `devbox_proposals`, `devbox_instances` (each ephemeral burst devbox's lifecycle state, timers,
   accrued spend, `wiping_started_at`, `wipe_method` and `wipe_verified_at` recorded before deletion,
   and `step`/`step_at`: the provisioning step under way, `order`, `robot_ready`, `rescue`, `install`,
@@ -3398,7 +3401,8 @@ their land steps are unchanged.
   own, holding the repository's advisory lock, the server releases a lease past its expiry (its
   request becomes `failed`), and when none is live gives one (`repo_land_leases`, 5 hours) to the
   oldest waiting request whose run is still at that land step (others become `canceled`), queues
-  `run_container_land` (`runId`, `sha`, `attested`, `requestId`) on its host and records a
+  `run_container_land` (`runId`, `sha`, `attested`, `requestId`, and the run container's
+  `generation` and `repo` it was granted for) on its host and records a
   `land_started` event. It runs after each `land` move, after each land finishes, and each minute
   in the stall watchdog's pass, which also follows land commands that finished or expired unheard.
 - **Landing.** The host derives a gateway token with only the `git` and `land` routes, living at
@@ -3406,22 +3410,48 @@ their land steps are unchanged.
   directly), leaves it in the land's io directory and runs `intelligence runner land --sha <sha>
   [--attested <sha>] --out <io dir>` in the container. The runner fetches the base branch (its
   configured base, else origin's default, else `main`), rebases the commit on it in a scratch
-  worktree (`/work/.land/<sha12>`; hooks off), runs the required checks again on the rebased
+  worktree (`/work/.land/land-<request>-<sha>`, one land at a time per container under
+  `/work/.land/.lock`; hooks off), runs the required checks again on the rebased
   commit unless its tree is the attested one's (or `rebase_recheck: disjoint` applies), runs the
   `public` checks on the rebased range (`INTELLIGENCE_LAND_BASE`, `INTELLIGENCE_LAND_RANGE`) and
   pushes `<rebased>:refs/heads/<base>` without a force, through the gateway's `/git/` route, where
   the broker mints a `land` token only while the run holds the lease. A push rejected because the
-  branch moved fetches, rebases and checks again, up to 5 tries with a jittered backoff. The host
-  removes the token file when the runner ends.
-- **The outcome** ends the request (`landed`, `conflict`, `checks_failed`, `public_failed` or
-  `failed`), releases the lease, records a `land_landed`, `land_refused` or `land_failed` event and
+  branch moved fetches, rebases and checks again, up to 5 tries with a jittered backoff. Only a push
+  the remote reports moved the branch to the rebased commit is a land (`pushed`); a commit the
+  branch already has is a no-op (`already_landed`: nothing pushed, no range or deploy of its own); a
+  rebase that drops every change (`equivalent`) and a refused push pushed nothing; a push git reports
+  no outcome for, or reports up to date, is `uncertain`. The runner reads the deploy configuration
+  from the commit it pushed, never the branch's tip, and stops by the host's deadline
+  (`INTELLIGENCE_LAND_DEADLINE`). The host removes the token file on every path.
+- **Receipts.** A host can get one `run_container_land` more than once (a stream that came back,
+  a host client that restarted), and must never land it twice. It keeps a receipt per request in the
+  run's directory beside `run.json` (`land/<request>.json`, never in the container's io or work
+  directories), under the request's flock: a first delivery records its start, then its result; a
+  later or overlapping one waits on the lock and reports the recorded result again (`replayed`),
+  running nothing and minting no token; a start with no result (the host client stopped mid-land)
+  is reported `uncertain` and in flight, and nothing runs again. A receipt bound to another command,
+  commit or container, or unreadable, is uncertain too; a land granted for another container
+  generation or repository runs nothing. The receipt binds the result to the request, command, run,
+  generation, repository, branch, commit and attestation, and keeps no credential or check output.
+  The server takes a result as landed only when its receipt is this request's and command's, it
+  pushed, its landed commit differs from its base and its range is `base..landed`, and it rechecked
+  or says why not; an older host's (no receipt) only when it landed a commit apart from its base
+  with that range. Anything else that may have pushed is `uncertain`.
+- **The outcome** ends the request (`landed`, `conflict`, `checks_failed`, `public_failed`,
+  `failed` or `uncertain`), releases the lease (an `uncertain` one whose earlier delivery may still be
+  running keeps it until it expires), records a `land_landed`, `land_refused` or `land_failed` event and
   gives the lease to the next request. Landed tells the orchestrator to carry on with the step, and
   tells the other live runs on the repository what landed (Sibling lands and stale branches, below).
   A conflict (the conflicted files and hunks, with the markers), a failing check or a failing
   public check (their output's tails) sends the run back to its build step (id `build`, else the
   first work step) with that text, and messages the orchestrator; the third time for the same
-  reason the run stays and the orchestrator is told to ask Zach. `failed` (the host could not
-  land it, the branch kept moving) tells the orchestrator to run `land` again.
+  reason the run stays and the orchestrator is told to ask Zach. `failed` (nothing was pushed: the
+  host could not land it, the branch kept moving, it already had the same changes) tells the
+  orchestrator to run `land` again. `uncertain` (a command expired or failed with no result once
+  sent, an incomplete or wrongly bound result) is never landed or retried on its own: the
+  orchestrator is told the push may or may not have happened, to check the base branch, and to ask
+  Zach if it cannot tell. Only a pushed land tells the other runs or starts a deploy verification;
+  a no-op lands with neither.
 
 #### Deploy verification (V2)
 
