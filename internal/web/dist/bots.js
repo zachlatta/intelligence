@@ -1221,6 +1221,10 @@ ${url}`);
       if (!composerBox)
         return;
       markEmpty();
+      if (composerBox.value === "") {
+        composerBox.style.height = "";
+        return;
+      }
       composerBox.style.height = "auto";
       composerBox.style.height = Math.min(composerBox.scrollHeight, 176) + "px";
     };

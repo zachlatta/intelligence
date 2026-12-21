@@ -920,4 +920,40 @@ describe("chat-first layout, roster search, starter pills and workspace drawer",
     expect(getComputedStyle(bar).display).toBe("flex");
     expect(getComputedStyle(retry).display).toBe("none");
   });
+
+  test("composer submit resets multiline height cleanly and does not focus the textarea", async () => {
+    dom = installDom({
+      html: `<main data-page="bot" data-bot-id="b-1" data-bot-slug="chief" data-thread-id="t-1" data-after="0">
+        <div id="bot-chat"></div>
+        <form id="bot-composer" data-empty>
+          <div id="bot-attachments"></div><span id="bot-attach-slot"></span>
+          <textarea name="text" id="bot-text" rows="1"></textarea>
+          <button type="submit">Send</button>
+        </form>
+      </main>`,
+      url: "https://intelligence.test/bots/chief",
+    });
+    (globalThis as unknown as { EventSource: unknown }).EventSource = FakeEventSource;
+    (globalThis as unknown as { fetch: unknown }).fetch = async () =>
+      new Response(JSON.stringify({ id: 1, threadId: "t-1", role: "user", text: "line1\nline2" }), { status: 200 });
+    const main = document.querySelector("main") as HTMLElement;
+    const chat = mountBotChat(main, { botId: "b-1", slug: "chief", threadId: "t-1", after: 0, say: () => {} });
+    try {
+      const form = document.getElementById("bot-composer") as HTMLFormElement;
+      const box = document.getElementById("bot-text") as HTMLTextAreaElement;
+      box.value = "line 1\nline 2\nline 3";
+      box.style.height = "120px";
+      expect(document.activeElement).not.toBe(box);
+
+      form.requestSubmit();
+      await new Promise((r) => setTimeout(r, 20));
+
+      expect(box.value).toBe("");
+      expect(box.style.height).toBe("");
+      expect(form.hasAttribute("data-empty")).toBe(true);
+      expect(document.activeElement).not.toBe(box);
+    } finally {
+      chat.close();
+    }
+  });
 });

@@ -215,6 +215,13 @@ func TestDictationCanOnlyInsert(t *testing.T) {
 	runBunTest(t, "ts/dictation.test.ts", "insertOnly uses Done append mode")
 }
 
+// TestDictationFocusBehavior: sending or canceling a voice note does not focus the textarea (and
+// blurs it if focused), while edit, done, and empty-send still focus it.
+func TestDictationFocusBehavior(t *testing.T) {
+	t.Parallel()
+	runBunTest(t, "ts/dictation.test.ts", "focus behavior on send, cancel, edit, done, and empty send")
+}
+
 // TestDictationBarWrapsOnNarrowScreens guards cce6417: on a phone the dictation bar keeps its
 // status readable and wraps its grouped buttons onto the next row when needed.
 func TestDictationBarWrapsOnNarrowScreens(t *testing.T) {

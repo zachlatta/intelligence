@@ -566,4 +566,164 @@ describe("dictation.js large bar", () => {
       await dom.cleanup();
     }
   });
+
+  test("focus behavior on send, cancel, edit, done, and empty send", async () => {
+    // 1. Send with transcribed text: does not focus text, and blurs it if already focused.
+    const tSend = await setup();
+    try {
+      let focusCalls = 0;
+      let blurCalls = 0;
+      const origFocus = tSend.text.focus.bind(tSend.text);
+      const origBlur = tSend.text.blur.bind(tSend.text);
+      tSend.text.focus = () => { focusCalls++; origFocus(); };
+      tSend.text.blur = () => { blurCalls++; origBlur(); };
+
+      // Case A: text is focused before send -> must blur and never call focus().
+      origFocus();
+      expect(tSend.dom.document.activeElement).toBe(tSend.text as unknown as Element);
+      tSend.mic.click();
+      await tick(15);
+      tSend.sockets[0]!.open();
+      tSend.sockets[0]!.message({ type: "Begin" });
+      tSend.sockets[0]!.message({ type: "Turn", turn_order: 0, transcript: "hello bot" });
+      tSend.btn("send").click();
+      await tick(5);
+      tSend.sockets[0]!.message({ type: "Termination" });
+      await tick(10);
+      expect(tSend.sent()).toBe(1);
+      expect(focusCalls).toBe(0);
+      expect(blurCalls).toBe(1);
+      expect(tSend.dom.document.activeElement).not.toBe(tSend.text as unknown as Element);
+
+      // Case B: text is NOT focused before send -> must not focus or blur.
+      tSend.text.value = "";
+      tSend.mic.click();
+      await tick(15);
+      tSend.sockets[1]!.open();
+      tSend.sockets[1]!.message({ type: "Begin" });
+      tSend.sockets[1]!.message({ type: "Turn", turn_order: 0, transcript: "second note" });
+      tSend.btn("send").click();
+      await tick(5);
+      tSend.sockets[1]!.message({ type: "Termination" });
+      await tick(10);
+      expect(tSend.sent()).toBe(2);
+      expect(focusCalls).toBe(0);
+      expect(blurCalls).toBe(1);
+      expect(tSend.dom.document.activeElement).not.toBe(tSend.text as unknown as Element);
+
+      // Case C: cancel restores original text without focusing, and blurs if focused.
+      tSend.text.value = "prior draft";
+      origFocus();
+      expect(tSend.dom.document.activeElement).toBe(tSend.text as unknown as Element);
+      tSend.mic.click();
+      await tick(15);
+      tSend.sockets[2]!.open();
+      tSend.sockets[2]!.message({ type: "Turn", turn_order: 0, transcript: "discard me" });
+      tSend.btn("cancel").click();
+      await tick(10);
+      expect(tSend.text.value).toBe("prior draft");
+      expect(tSend.sent()).toBe(2);
+      expect(focusCalls).toBe(0);
+      expect(blurCalls).toBe(2);
+      expect(tSend.dom.document.activeElement).not.toBe(tSend.text as unknown as Element);
+
+      // Case D: edit still focuses text so the user can edit.
+      tSend.mic.click();
+      await tick(15);
+      tSend.sockets[3]!.open();
+      tSend.sockets[3]!.message({ type: "Turn", turn_order: 0, transcript: "keep editing" });
+      tSend.btn("edit").click();
+      await tick(5);
+      tSend.sockets[3]!.message({ type: "Termination" });
+      await tick(10);
+      expect(tSend.sent()).toBe(2);
+      expect(focusCalls).toBe(1);
+      expect(tSend.dom.document.activeElement).toBe(tSend.text as unknown as Element);
+
+      // Case E: send when nothing was heard still focuses text and warns.
+      tSend.text.value = "";
+      origBlur();
+      tSend.mic.click();
+      await tick(15);
+      tSend.sockets[4]!.open();
+      tSend.btn("send").click();
+      await tick(5);
+      tSend.sockets[4]!.message({ type: "Termination" });
+      await tick(10);
+      expect(tSend.sent()).toBe(2);
+      expect(tSend.warnings).toContain("Dictation: heard nothing");
+      expect(focusCalls).toBe(2);
+      expect(tSend.dom.document.activeElement).toBe(tSend.text as unknown as Element);
+    } finally {
+      await tSend.dom.cleanup();
+    }
+
+    // 2. Done (insertOnly / append mode): still focuses text so the user can keep editing.
+    const dom = installDom({
+      html: `<body><div id="row"><textarea id="text"></textarea><button id="mic" type="button">Mic</button></div></body>`,
+    });
+    try {
+      URL.createObjectURL = () => "blob:tap";
+      URL.revokeObjectURL = () => {};
+      const g = globalThis as Record<string, unknown>;
+      const w = dom.window as unknown as Record<string, unknown>;
+      class FakeAudioContext {
+        sampleRate = 16000;
+        state = "running";
+        audioWorklet = { addModule: async () => {} };
+        destination = {};
+        createMediaStreamSource() { return { connect() {} }; }
+        close() { return Promise.resolve(); }
+      }
+      g.AudioContext = FakeAudioContext;
+      w.AudioContext = FakeAudioContext;
+      g.AudioWorkletNode = class { port = {}; connect() {} };
+      Object.defineProperty(globalThis, "navigator", {
+        configurable: true,
+        value: { mediaDevices: { getUserMedia: async () => ({ getTracks: () => [{ stop() {} }] }) } },
+      });
+      const sockets: Sock[] = [];
+      class FakeWS implements Sock {
+        static OPEN = 1;
+        url: string;
+        readyState = 0;
+        sent: unknown[] = [];
+        onopen?: () => void;
+        onmessage?: (ev: { data: string }) => void;
+        onclose?: (ev: { code: number; reason: string }) => void;
+        constructor(u: string) { this.url = u; sockets.push(this); }
+        send(d: unknown) { this.sent.push(d); }
+        close() { this.readyState = 3; }
+        open() { this.readyState = 1; this.onopen?.(); }
+        message(obj: Record<string, unknown>) { this.onmessage?.({ data: JSON.stringify(obj) }); }
+        closeWith(code: number, reason: string) { this.readyState = 3; this.onclose?.({ code, reason }); }
+      }
+      g.WebSocket = FakeWS;
+      g.fetch = async () => ({ ok: true, status: 200, json: async () => ({ token: "t", url: "wss://x/?a=1" }) });
+      loadWebScript("dictation.js");
+
+      const text = dom.document.getElementById("text") as unknown as HTMLTextAreaElement;
+      const mic = dom.document.getElementById("mic") as unknown as HTMLButtonElement;
+      const row = dom.document.getElementById("row") as unknown as HTMLElement;
+      let sent = 0;
+      getDictation()({
+        text, tokenPath: "/t", mic, row, label: () => "Send",
+        send: () => { sent++; }, warn: () => {}, insertOnly: true,
+      });
+      mic.click();
+      await tick(15);
+      sockets[0]!.open();
+      sockets[0]!.message({ type: "Turn", turn_order: 0, transcript: "appended" });
+      const bar = row.nextElementSibling as HTMLElement;
+      (bar.querySelector("[data-act=send]") as HTMLButtonElement).click();
+      await tick(5);
+      sockets[0]!.message({ type: "Termination" });
+      await tick(10);
+      expect(sent).toBe(0);
+      expect(text.value).toBe("appended");
+      expect(dom.document.activeElement).toBe(text as unknown as Element);
+    } finally {
+      await dom.cleanup();
+    }
+  });
 });

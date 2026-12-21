@@ -281,10 +281,13 @@ window.dictation = ({ text, tokenPath, mic, row, label, send = () => {}, warn, a
     if (action === 'cancel') text.value = s.original; else render(s);
     text.dispatchEvent(new Event('input'));
     show(null);
-    text.focus();
-    if (action === 'send') {
-      if (words(s) || (large && text.value.trim())) send();
-      else warn('Dictation: heard nothing');
+    const shouldSend = action === 'send' && Boolean(words(s) || (large && text.value.trim()));
+    if (action === 'cancel' || shouldSend) {
+      if (document.activeElement === text) text.blur();
+      if (shouldSend) send();
+    } else {
+      text.focus();
+      if (action === 'send') warn('Dictation: heard nothing');
     }
   }
 
