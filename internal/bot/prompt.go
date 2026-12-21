@@ -24,6 +24,19 @@ const (
 	gateDataBudget     = 4000
 )
 
+// runtimeLoadedFiles are the bot files each provider's agent loads by itself from its working
+// directory, the bot's directory on a host or in a container, as its project instructions:
+// Antigravity's workspace rules (the model sees AGENTS.md as a <RULE[...AGENTS.md]>), Claude Code's
+// project instructions (AGENTS.md where there is no CLAUDE.md, and a bot's directory has none: it
+// is not a bot file) and Codex's project docs. The prompt leaves them out: that copy is the one the
+// agent treats as its instructions, and it is cut far later than the prompt's (Antigravity at 24 KB,
+// Codex at 32 KiB). Any other provider gets them in the prompt.
+var runtimeLoadedFiles = map[string][]string{
+	"antigravity": {"AGENTS.md"},
+	"claude":      {"AGENTS.md"},
+	"codex":       {"AGENTS.md"},
+}
+
 // Quiet tokens: a routine turn whose final answer is one of these posts nothing.
 const (
 	HeartbeatOK = "HEARTBEAT_OK"
@@ -44,8 +57,11 @@ type RosterEntry struct {
 
 // PromptInput is what a turn's prompt is made of.
 type PromptInput struct {
-	Bot        Bot
-	Turn       Turn
+	Bot  Bot
+	Turn Turn
+	// Provider is the provider the turn's agent runs on: a bot file its agent loads by itself
+	// (runtimeLoadedFiles) is left out of the prompt, so it reaches the model once.
+	Provider   string
 	Files      map[string]string // the bot's files by path
 	Messages   []Message         // a chat (or resumed goal) turn's new messages, oldest first
 	History    []Message         // the thread's messages before them, oldest first (threadHistory)
@@ -79,6 +95,10 @@ func BuildPrompt(in PromptInput) (system, turn string) {
 	}{{"SOUL.md", identityFileBudget}, {"AGENTS.md", identityFileBudget}, {"USER.md", identityFileBudget}, {"MEMORY.md", memoryFileBudget}} {
 		content, ok := in.Files[f.path]
 		if !ok || strings.TrimSpace(content) == "" {
+			continue
+		}
+		if slices.Contains(runtimeLoadedFiles[in.Provider], f.path) {
+			fmt.Fprintf(&b, "\n## %s\n\nYour agent loaded it from your directory as its project instructions: it is not repeated here.\n", f.path)
 			continue
 		}
 		fmt.Fprintf(&b, "\n## %s\n\n%s\n", f.path, clip(content, f.budget, f.path))

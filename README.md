@@ -5190,7 +5190,10 @@ turn settling asks for the next as soon as it is due:
   turn from `--turn`, else `$INTELLIGENCE_BOT_DIR/.turn`, else `$INTELLIGENCE_BOT_TURN_ID`.
 - **The prompt** (`internal/bot/prompt.go`) gives the bot's identity (name, slug, role, bot and
   turn ids), `SOUL.md`, `AGENTS.md` and `USER.md` (4,000 characters each) and `MEMORY.md`
-  (12,000), an index of its own skills, pages and recent memory, the rules (its memory, skills
+  (12,000) (but not `AGENTS.md` when the turn's provider, a model group's choice included, loads it
+  from the bot's directory as its project instructions: Claude Code, Codex and Antigravity do, so
+  a one-line note stands in for it and it reaches the model once), an index of its own skills,
+  pages and recent memory, the rules (its memory, skills
   and pages stay in its own files; shared skills only through `pdw call skills__skill_search` and
   `skills__skill_read`, never `skill_write`, `skill_edit` or `skill_delete`), the `intelligence
   bot` commands, then the turn: the thread's new messages, or the routine's instructions (and what

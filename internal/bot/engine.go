@@ -570,6 +570,7 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 			}
 		}
 		args.Mode = paseo.UnattendedMode(args.Provider)
+		in.Provider = args.Provider
 		system, turn := BuildPrompt(in)
 		args.Prompt, args.TurnPrompt = system+"\n"+turn, turn
 		// The files the turn attaches go to the host in the same frame, base64: the bot files
@@ -623,6 +624,10 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 				if err != nil {
 					return err
 				}
+				// The whole prompt leaves out what the chosen provider's agent loads by itself.
+				in.Provider = args.Provider
+				system, _ := BuildPrompt(in)
+				args.Prompt = system + "\n" + turn
 				// The warm agent carries over only on the same model.
 				args.ReuseAgentID = ""
 				if !args.IsolatedSession && prevAgent != "" && host == prevHost && prevProvider == args.Provider && prevModel == args.Model {

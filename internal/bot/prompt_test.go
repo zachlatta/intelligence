@@ -176,3 +176,76 @@ func TestPromptSharedVsLocalSkillsAndProvenance(t *testing.T) {
 		}
 	}
 }
+
+// runtimeInstructionFiles are the bot files each provider's agent loads by itself from its
+// working directory (the bot's directory, on a host or in a container) as project instructions:
+// Antigravity's workspace rules (AGENTS.md, shown to the model as a <RULE[...AGENTS.md]>), Claude
+// Code's project instructions (AGENTS.md where there is no CLAUDE.md, and a bot's directory never
+// has one) and Codex's project docs (AGENTS.md). A provider not listed loads none of them.
+var runtimeInstructionFiles = map[string][]string{
+	"antigravity": {"AGENTS.md"},
+	"claude":      {"AGENTS.md"},
+	"codex":       {"AGENTS.md"},
+	"example":     nil,
+	"":            nil,
+}
+
+// Each of a bot's instruction files reaches the model exactly once per turn, on every provider
+// and runtime: in the composed prompt, unless the provider's agent already loads it from the
+// bot's directory as its instructions, which is the copy kept.
+func TestPromptSendsEachBotInstructionFileOnce(t *testing.T) {
+	t.Parallel()
+	files := map[string]string{
+		"SOUL.md":   "Soul marker: speak plainly and keep promises.",
+		"AGENTS.md": "Agents marker: always check the queue before answering.\n\n## Example rules\n\n- one\n- two",
+		"USER.md":   "User marker: the owner prefers short answers.",
+		"MEMORY.md": "Memory marker: the weekly report goes out on Mondays.",
+	}
+	for provider, loaded := range runtimeInstructionFiles {
+		for _, runtime := range []string{RuntimePaseo, RuntimeContainer} {
+			system, turn := BuildPrompt(PromptInput{
+				Bot:      Bot{ID: "11111111-2222-4333-8444-555555555555", Slug: "example-bot", Name: "Example Bot", Runtime: runtime},
+				Turn:     Turn{ID: "66666666-7777-4888-9999-000000000000", Kind: "message"},
+				Provider: provider,
+				Files:    files,
+				Messages: []Message{{ID: 1, Role: "user", Body: "Hello"}},
+			})
+			// What the model sees on a new agent's turn: the prompt, plus what the runtime loads.
+			seen := system + "\n" + turn
+			for _, f := range loaded {
+				seen += "\n" + files[f]
+			}
+			for path, content := range files {
+				if n := strings.Count(seen, content); n != 1 {
+					t.Errorf("provider %q, runtime %s: %s reaches the model %d times, want once", provider, runtime, path, n)
+				}
+			}
+		}
+	}
+}
+
+// The bytes a new agent's prompt saves on a provider that loads AGENTS.md itself: the whole file,
+// less a one-line note saying where it is.
+func TestPromptBytesSavedWhenTheRuntimeLoadsAgentsMD(t *testing.T) {
+	t.Parallel()
+	agents := strings.Repeat("Follow the example checklist before every reply.\n", 40) // about 2 KB, a realistic AGENTS.md
+	in := PromptInput{
+		Bot:   Bot{ID: "11111111-2222-4333-8444-555555555555", Slug: "example-bot", Name: "Example Bot", Runtime: RuntimePaseo},
+		Turn:  Turn{ID: "66666666-7777-4888-9999-000000000000", Kind: "message"},
+		Files: map[string]string{"SOUL.md": "Soul.", "AGENTS.md": agents},
+	}
+	in.Provider = "example"
+	before, _ := BuildPrompt(in)
+	for _, provider := range []string{"antigravity", "claude", "codex"} {
+		in.Provider = provider
+		after, _ := BuildPrompt(in)
+		saved := len(before) - len(after)
+		t.Logf("%s: system prompt %d -> %d bytes (%d saved; AGENTS.md is %d bytes)", provider, len(before), len(after), saved, len(agents))
+		if saved < len(agents)-200 {
+			t.Errorf("%s: saved %d bytes, want about the %d of AGENTS.md", provider, saved, len(agents))
+		}
+		if !strings.Contains(after, "AGENTS.md") {
+			t.Errorf("%s: the prompt no longer says where AGENTS.md is", provider)
+		}
+	}
+}

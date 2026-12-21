@@ -224,3 +224,48 @@ func TestContainerSpecCarriesTheChosenProvider(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestEnginePromptLeavesOutWhatTheChosenProviderLoads: the whole bot prompt is composed for the
+// provider the turn runs on, also when a model group chooses it as the turn starts. A provider
+// whose agent loads AGENTS.md from the bot's directory gets it there only; any other gets it in
+// the prompt.
+func TestEnginePromptLeavesOutWhatTheChosenProviderLoads(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	g := f.modelGroup(f.ann, "Frontier Models", "frontier_models_model")
+	f.e.Models = &fakeModels{t: f.t, choices: map[string][]workflow.ModelChoice{g: {choice("antigravity", "example-model", "")}}}
+	const agents = "Example rule: check the example queue before every reply."
+
+	start := func(slug string, sp Spec) hostclient.BotTurnStartArgs {
+		t.Helper()
+		if _, err := f.s.Create(f.ctx, f.ann, owner, sp); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.s.PutFile(f.ctx, f.ann, owner, slug, "AGENTS.md", agents, ""); err != nil {
+			t.Fatal(err)
+		}
+		n := len(f.commands(hostclient.BotTurnStartKind))
+		m, err := f.s.PostMessage(f.ctx, f.ann, owner, slug, "", "Hi")
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.pass()
+		starts := f.commands(hostclient.BotTurnStartKind)
+		if len(starts) != n+1 {
+			tu, extra := f.turn(m.TurnID)
+			t.Fatalf("%s: %d starts, want %d; turn %+v %v", slug, len(starts), n+1, tu, extra)
+		}
+		return startArgs(t, starts[n])
+	}
+
+	// A model group picks antigravity over the bot's fixed provider: AGENTS.md is left to the agent.
+	sp := Spec{Slug: "grouped", Name: "Grouped", Provider: "example-provider", Model: "example-model", ModelGroup: g}
+	if a := start("grouped", sp); a.Provider != "antigravity" || strings.Contains(a.Prompt, agents) || !strings.Contains(a.Prompt, "## AGENTS.md") {
+		t.Fatalf("antigravity start: provider %q, AGENTS.md in prompt %v", a.Provider, strings.Contains(a.Prompt, agents))
+	}
+	// A fixed provider that loads no AGENTS.md of its own gets it in the prompt.
+	sp = Spec{Slug: "fixed", Name: "Fixed", Provider: "example-provider", Model: "example-model"}
+	if a := start("fixed", sp); a.Provider != "example-provider" || strings.Count(a.Prompt, agents) != 1 {
+		t.Fatalf("fixed start: provider %q, AGENTS.md in prompt %d times", a.Provider, strings.Count(a.Prompt, agents))
+	}
+}
