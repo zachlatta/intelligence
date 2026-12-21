@@ -124,40 +124,8 @@ func TestABotTurnContainerIsBoundToItsTurn(t *testing.T) {
 			t.Fatalf("forwarded %+v", last)
 		}
 	}
-	// GET /v2/bot-turns/<this turn>/goals (with optional query) is forwarded to /api/bot-turns/<this turn>/goals.
-	getReq, err := http.NewRequest(http.MethodGet, "http://sock/v2/bot-turns/"+botTurnRun+"/goals?status=open", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	getResp, err := client.Do(getReq)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = getResp.Body.Close()
-	if getResp.StatusCode != http.StatusOK {
-		t.Fatalf("own turn's GET /goals: %d", getResp.StatusCode)
-	}
-	mu.Lock()
-	lastGet := calls[len(calls)-1]
-	mu.Unlock()
-	if lastGet.path != "/api/bot-turns/"+botTurnRun+"/goals" || lastGet.root != "irt_"+res.Container || lastGet.container != res.Container {
-		t.Fatalf("forwarded GET /goals: %+v", lastGet)
-	}
-	// GET /v2/bot-turns/<other turn>/goals is forbidden.
-	badGet, err := http.NewRequest(http.MethodGet, "http://sock/v2/bot-turns/"+otherTurn+"/goals", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	badResp, err := client.Do(badGet)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = badResp.Body.Close()
-	if badResp.StatusCode != http.StatusForbidden {
-		t.Fatalf("other turn's GET /goals: %d, want 403", badResp.StatusCode)
-	}
 	before := len(calls)
-	for _, p := range []string{"/v2/bot-turns/" + otherTurn + "/reply", "/v2/bot-turns/" + botTurnRun + "/finish",
+	for _, p := range []string{"/v2/bot-turns/" + otherTurn + "/reply", "/v2/bot-turns/" + otherTurn + "/goals", "/v2/bot-turns/" + botTurnRun + "/finish",
 		"/api/workflow-runs/" + botTurnRun + "/moves", gitCredentialRoute, "/v2/bot-turns/" + botTurnRun + "/../" + otherTurn + "/reply",
 		"/v2/bot-turns/" + botTurnRun + "/runs/" + otherTurn + "/merge", "/v2/bot-turns/" + botTurnRun + "/workflows/x/runs",
 		"/v2/bot-turns/" + botTurnRun + "/agent-session/claim"} {

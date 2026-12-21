@@ -437,29 +437,6 @@ export interface BotGoal {
   completedAt?: string | null;
 }
 
-export interface BotGoalEvent {
-  id: number;
-  goalId: string;
-  botId: string;
-  turnId?: string | null;
-  round: number;
-  kind: string;
-  decision: string;
-  madeProgress: boolean;
-  reason: string;
-  summary: string;
-  createdAt: string;
-}
-
-export interface BotGoalListResponse {
-  goals: BotGoal[];
-}
-
-export interface BotGoalDetailResponse {
-  goal: BotGoal;
-  events: BotGoalEvent[];
-}
-
 export interface BotStreamCard {
   id: string;
   server: string;

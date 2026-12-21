@@ -5062,8 +5062,9 @@ containers and model groups:
 - **Assigning and managing goals.** In any bot chat, `/goal <objective>` starts a tracked goal
   (or queues it FIFO behind an already-running goal), while `/goal status`, `/goal list`,
   `/goal pause [id]`, `/goal resume [id]` and `/goal cancel [id]` answer immediately without
-  queuing an LLM turn. Goals can also be created and managed from the **Goals** tab in the
-  Workspace drawer, the `/api/bots/{id}/goals` JSON API, or `intelligence bot goal
+  queuing an LLM turn. Goals are read with read-only SQL (`/api/sql` against `bot_goals`,
+  `bot_goal_events` and `bot_status`) and mutated from the **Goals** tab in the Workspace drawer,
+  the `/api/bots/{id}/goals` JSON write routes, or `intelligence bot goal
   ls|show|create|checkpoint|pause|resume|cancel`.
 - **Autonomous self-created and delegated goals.** Bots can promote broad multi-step requests or
   issues surfaced by routines into their own tracked goals (`intelligence bot goal create`) with

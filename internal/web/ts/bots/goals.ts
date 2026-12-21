@@ -1,12 +1,91 @@
 // Live Goal Strip and Workspace Drawer Goals tab for /bots/{slug}.
-// Reads via GET /api/bots/{id}/goals (and SSE BotStreamState.activeGoal); mutates via POST /api/bots/{id}/goals*.
+// Reads bot_goals and bot_goal_events through read-only /api/sql (and SSE BotStreamState.activeGoal);
+// mutates through POST /api/bots/{id}/goals*.
 
-import { fetchJSON } from "../api/client";
-import type { BotGoal, BotGoalDetailResponse, BotGoalListResponse, BotStreamGoal, BotStreamState } from "../api/types.gen";
+import { fetchJSON, querySQLRows } from "../api/client";
+import type { BotGoal, BotStreamGoal, BotStreamState } from "../api/types.gen";
+import { goalEventsQuery, goalsQuery } from "./logic";
 
 type Say = (text: string, warn?: boolean) => void;
 
 const OPEN_STATUSES = new Set(["queued", "active", "auditing", "needs_input", "paused"]);
+
+interface GoalView {
+  id: string;
+  botId: string;
+  threadId: string;
+  title: string;
+  objective: string;
+  criteria: string;
+  status: string;
+  createdBy: string;
+  roundCount: number;
+  maxRounds: number;
+  stallCount: number;
+  stallLimit: number;
+  auditDone: boolean;
+  tokensUsed: number;
+  elapsedMs: number;
+  lastProgress: string;
+  blockedReason: string;
+  pauseReason: string;
+  auditSummary: string;
+}
+
+interface GoalEventView {
+  id: number;
+  round: number;
+  kind: string;
+  decision: string;
+  madeProgress: boolean;
+  reason: string;
+  summary: string;
+}
+
+function asString(v: unknown): string {
+  return v == null ? "" : String(v);
+}
+
+function asNumber(v: unknown): number {
+  const n = Number(v ?? 0);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function rowToGoal(row: unknown[]): GoalView {
+  return {
+    id: asString(row[0]),
+    botId: asString(row[1]),
+    threadId: asString(row[2]),
+    title: asString(row[3]),
+    objective: asString(row[4]),
+    criteria: asString(row[5]),
+    status: asString(row[6]),
+    createdBy: asString(row[7]),
+    roundCount: asNumber(row[8]),
+    maxRounds: asNumber(row[9]),
+    stallCount: asNumber(row[10]),
+    stallLimit: asNumber(row[11]),
+    auditDone: Boolean(row[12]),
+    tokensUsed: asNumber(row[13]),
+    elapsedMs: asNumber(row[14]),
+    lastProgress: asString(row[15]),
+    blockedReason: asString(row[16]),
+    pauseReason: asString(row[17]),
+    auditSummary: asString(row[18]),
+  };
+}
+
+function rowToGoalEvent(row: unknown[]): GoalEventView {
+  return {
+    id: asNumber(row[0]),
+    round: asNumber(row[1]),
+    kind: asString(row[2]),
+    decision: asString(row[3]),
+    madeProgress: Boolean(row[4]),
+    reason: asString(row[5]),
+    summary: asString(row[6]),
+  };
+}
 
 function formatDuration(ms: number): string {
   if (!ms || ms < 1000) return "0s";
@@ -59,7 +138,7 @@ function creatorLabel(c: string): string {
   }
 }
 
-function goalStats(g: Pick<BotGoal, "roundCount" | "maxRounds" | "elapsedMs" | "tokensUsed">): string {
+function goalStats(g: Pick<GoalView, "roundCount" | "maxRounds" | "elapsedMs" | "tokensUsed">): string {
   const parts = [`Round ${g.roundCount}/${g.maxRounds}`, formatDuration(g.elapsedMs)];
   if (g.tokensUsed > 0) parts.push(`${formatTokens(g.tokensUsed)} tok`);
   return parts.join(" · ");
@@ -104,7 +183,7 @@ export function renderGoalStrip(root: HTMLElement, state: BotStreamState): void 
   if (btn) btn.textContent = g.status === "needs_input" ? "Resume" : "Pause";
 }
 
-function buildGoalCard(g: BotGoal, open: boolean): HTMLElement {
+function buildGoalCard(g: GoalView, open: boolean): HTMLElement {
   const art = document.createElement("article");
   art.className = "goal-card";
   art.dataset.goalCard = g.id;
@@ -204,8 +283,8 @@ export function mountGoals(root: HTMLElement, botId: string, say: Say): { refres
   const refresh = async (): Promise<void> => {
     if (!listEl) return;
     try {
-      const res = await fetchJSON<BotGoalListResponse>("GET", `${base}?status=all`);
-      const goals = res.goals ?? [];
+      const rows = await querySQLRows(goalsQuery(botId), { limit: 50 });
+      const goals = rows.map(rowToGoal);
       const open = goals.filter((g) => OPEN_STATUSES.has(g.status));
       const history = goals.filter((g) => !OPEN_STATUSES.has(g.status));
       listEl.replaceChildren();
@@ -283,10 +362,10 @@ export function mountGoals(root: HTMLElement, botId: string, say: Say): { refres
       const ul = det.querySelector<HTMLUListElement>("[data-goal-events]");
       if (!ul) return;
       ul.innerHTML = '<li class="meta">Loading…</li>';
-      void fetchJSON<BotGoalDetailResponse>("GET", `${base}/${encodeURIComponent(goalId)}`)
-        .then((res) => {
+      void querySQLRows(goalEventsQuery(goalId), { limit: 30 })
+        .then((rows) => {
           ul.replaceChildren();
-          const events = res.events ?? [];
+          const events = rows.map(rowToGoalEvent);
           if (events.length === 0) {
             const li = document.createElement("li");
             li.className = "meta";

@@ -237,6 +237,20 @@
   function revisionsQuery(botId, path) {
     return `SELECT revision, op, origin_class, actor, at, size_bytes, content FROM bot_file_revisions WHERE bot_id = ${sqlLiteral(botId)}::uuid AND path = ${sqlLiteral(path)} ORDER BY revision DESC LIMIT 50`;
   }
+  function goalsQuery(botId) {
+    return `SELECT id::text, bot_id::text, thread_id::text, title, objective, criteria, status, created_by,
+round_count, max_rounds, stall_count, stall_limit, audit_done, tokens_used, elapsed_ms,
+last_progress, blocked_reason, pause_reason, audit_summary, created_at, updated_at, completed_at
+FROM bot_goals WHERE bot_id = ${sqlLiteral(botId)}::uuid
+ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'auditing' THEN 1 WHEN 'needs_input' THEN 2 WHEN 'queued' THEN 3 WHEN 'paused' THEN 4 ELSE 5 END,
+CASE WHEN status = 'queued' THEN extract(epoch FROM created_at) ELSE -extract(epoch FROM updated_at) END
+LIMIT 50`;
+  }
+  function goalEventsQuery(goalId) {
+    return `SELECT id, round, kind, decision, made_progress, reason, summary, created_at
+FROM bot_goal_events WHERE goal_id = ${sqlLiteral(goalId)}::uuid
+ORDER BY id DESC LIMIT 30`;
+  }
   var HIT_START = "\x02";
   var HIT_STOP = "\x03";
   function searchQuery(botId, q) {
@@ -365,6 +379,47 @@ When to use this skill, and how.
 
   // internal/web/ts/bots/goals.ts
   var OPEN_STATUSES = new Set(["queued", "active", "auditing", "needs_input", "paused"]);
+  function asString(v) {
+    return v == null ? "" : String(v);
+  }
+  function asNumber(v) {
+    const n = Number(v ?? 0);
+    return Number.isFinite(n) ? n : 0;
+  }
+  function rowToGoal(row) {
+    return {
+      id: asString(row[0]),
+      botId: asString(row[1]),
+      threadId: asString(row[2]),
+      title: asString(row[3]),
+      objective: asString(row[4]),
+      criteria: asString(row[5]),
+      status: asString(row[6]),
+      createdBy: asString(row[7]),
+      roundCount: asNumber(row[8]),
+      maxRounds: asNumber(row[9]),
+      stallCount: asNumber(row[10]),
+      stallLimit: asNumber(row[11]),
+      auditDone: Boolean(row[12]),
+      tokensUsed: asNumber(row[13]),
+      elapsedMs: asNumber(row[14]),
+      lastProgress: asString(row[15]),
+      blockedReason: asString(row[16]),
+      pauseReason: asString(row[17]),
+      auditSummary: asString(row[18])
+    };
+  }
+  function rowToGoalEvent(row) {
+    return {
+      id: asNumber(row[0]),
+      round: asNumber(row[1]),
+      kind: asString(row[2]),
+      decision: asString(row[3]),
+      madeProgress: Boolean(row[4]),
+      reason: asString(row[5]),
+      summary: asString(row[6])
+    };
+  }
   function formatDuration(ms) {
     if (!ms || ms < 1000)
       return "0s";
@@ -560,8 +615,8 @@ When to use this skill, and how.
       if (!listEl)
         return;
       try {
-        const res = await fetchJSON("GET", `${base}?status=all`);
-        const goals = res.goals ?? [];
+        const rows = await querySQLRows(goalsQuery(botId), { limit: 50 });
+        const goals = rows.map(rowToGoal);
         const open = goals.filter((g) => OPEN_STATUSES.has(g.status));
         const history2 = goals.filter((g) => !OPEN_STATUSES.has(g.status));
         listEl.replaceChildren();
@@ -639,9 +694,9 @@ When to use this skill, and how.
       if (!ul)
         return;
       ul.innerHTML = '<li class="meta">Loading…</li>';
-      fetchJSON("GET", `${base}/${encodeURIComponent(goalId)}`).then((res) => {
+      querySQLRows(goalEventsQuery(goalId), { limit: 30 }).then((rows) => {
         ul.replaceChildren();
-        const events = res.events ?? [];
+        const events = rows.map(rowToGoalEvent);
         if (events.length === 0) {
           const li = document.createElement("li");
           li.className = "meta";

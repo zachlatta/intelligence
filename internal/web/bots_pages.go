@@ -660,6 +660,44 @@ func readBotRoutines(ctx context.Context, p *pgxpool.Pool, botID string) ([]botR
 	return routines, nil
 }
 
+func readBotGoals(ctx context.Context, p *pgxpool.Pool, botID string, limit int) ([]bot.Goal, error) {
+	rows, err := p.Query(ctx, `SELECT id::text, account_id, bot_id::text, thread_id::text, title, objective, criteria, status,
+			created_by, created_by_bot_id::text, source_turn_id::text, source_routine_id::text,
+			round_count, max_rounds, stall_count, stall_limit, audit_done, tokens_used, elapsed_ms,
+			last_progress, blocked_reason, pause_reason, audit_summary, next_round_after,
+			created_at, updated_at, completed_at
+		FROM bot_goals WHERE bot_id = $1::uuid
+		ORDER BY CASE status
+			WHEN 'active' THEN 0
+			WHEN 'auditing' THEN 1
+			WHEN 'needs_input' THEN 2
+			WHEN 'queued' THEN 3
+			WHEN 'paused' THEN 4
+			ELSE 5
+		END,
+		CASE WHEN status = 'queued' THEN extract(epoch FROM created_at) ELSE -extract(epoch FROM updated_at) END
+		LIMIT $2`, botID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []bot.Goal{}
+	for rows.Next() {
+		var g bot.Goal
+		if err := rows.Scan(
+			&g.ID, &g.Account, &g.BotID, &g.ThreadID, &g.Title, &g.Objective, &g.Criteria, &g.Status,
+			&g.CreatedBy, &g.CreatedByBotID, &g.SourceTurnID, &g.SourceRoutineID,
+			&g.RoundCount, &g.MaxRounds, &g.StallCount, &g.StallLimit, &g.AuditDone, &g.TokensUsed, &g.ElapsedMs,
+			&g.LastProgress, &g.BlockedReason, &g.PauseReason, &g.AuditSummary, &g.NextRoundAfter,
+			&g.CreatedAt, &g.UpdatedAt, &g.CompletedAt,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, g)
+	}
+	return out, rows.Err()
+}
+
 // botPage is GET /bots/{slug} (?thread=): the bot's chat beside its inspector.
 func (a *app) botPage(v viewer) http.HandlerFunc {
 	cfg := a.cfg
@@ -725,7 +763,7 @@ func (a *app) botPage(v viewer) http.HandlerFunc {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		if data.Goals, err = readGoalsForViewer(r, v, b.ID, "all", 50); err != nil {
+		if data.Goals, err = readBotGoals(ctx, v.pool, b.ID, 50); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}

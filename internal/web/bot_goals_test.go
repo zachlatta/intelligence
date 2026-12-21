@@ -1,6 +1,7 @@
 package web
 
 import (
+	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
@@ -32,7 +33,8 @@ func TestBotGoalsAPIAndTurnRoutesAndRLS(t *testing.T) {
 		t.Fatalf("create ops = %d %s", rec.Code, rec.Body)
 	}
 
-	// 1. Account-scoped goal CRUD: POST, GET list, GET detail, PATCH, pause, resume, cancel.
+	// 1. Account-scoped goal writes: POST create, PATCH, pause, resume, cancel.
+	// Reads go through /api/sql (no GET /api/bots/{id}/goals endpoints).
 	rec = call(t, h, http.MethodPost, "/api/bots/chief/goals",
 		`{"title":"Audit docs","objective":"Review all docs","criteria":"Zero broken links","maxRounds":8}`,
 		sameOriginFetch)
@@ -45,24 +47,35 @@ func TestBotGoalsAPIAndTurnRoutesAndRLS(t *testing.T) {
 		t.Fatalf("goal = %+v", g)
 	}
 
-	rec = call(t, h, http.MethodGet, "/api/bots/chief/goals?status=open", "", nil)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("list goals = %d %s", rec.Code, rec.Body)
+	// Verify /api/sql reads bot_goals and bot_goal_events for the owner.
+	sqlRead := func(handler http.Handler, query string, cookies ...*http.Cookie) [][]any {
+		t.Helper()
+		payload, _ := json.Marshal(map[string]any{"query": query})
+		rec := call(t, handler, http.MethodPost, "/api/sql", string(payload), sameOriginFetch, cookies...)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("/api/sql (%s) = %d %s", query, rec.Code, rec.Body)
+		}
+		var out struct {
+			Rows [][]any `json:"rows"`
+		}
+		decodeBotBody(t, rec.Body.Bytes(), &out)
+		return out.Rows
 	}
-	var list botGoalListResponse
-	decodeBotBody(t, rec.Body.Bytes(), &list)
-	if len(list.Goals) != 1 || list.Goals[0].ID != g.ID {
-		t.Fatalf("list = %+v", list.Goals)
+	rows := sqlRead(h, `SELECT id::text, title, status, max_rounds FROM bot_goals WHERE bot_id = '`+chief.ID+`'::uuid`)
+	if len(rows) != 1 || rows[0][0] != g.ID || rows[0][1] != "Audit docs" {
+		t.Fatalf("sql bot_goals rows = %+v", rows)
+	}
+	evRows := sqlRead(h, `SELECT kind FROM bot_goal_events WHERE goal_id = '`+g.ID+`'::uuid`)
+	if len(evRows) == 0 {
+		t.Fatalf("expected bot_goal_events rows via /api/sql, got 0")
 	}
 
-	rec = call(t, h, http.MethodGet, "/api/bots/chief/goals/"+g.ID[:8], "", nil)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("get goal = %d %s", rec.Code, rec.Body)
+	// Removed GET read endpoints are not registered (405 Method Not Allowed on POST/PATCH paths).
+	if rec := call(t, h, http.MethodGet, "/api/bots/chief/goals", "", nil); rec.Code != http.StatusMethodNotAllowed && rec.Code != http.StatusNotFound {
+		t.Fatalf("GET /api/bots/chief/goals = %d, want 404 or 405", rec.Code)
 	}
-	var detail botGoalDetailResponse
-	decodeBotBody(t, rec.Body.Bytes(), &detail)
-	if detail.Goal.ID != g.ID || len(detail.Events) == 0 {
-		t.Fatalf("detail = %+v", detail)
+	if rec := call(t, h, http.MethodGet, "/api/bots/chief/goals/"+g.ID, "", nil); rec.Code != http.StatusMethodNotAllowed && rec.Code != http.StatusNotFound {
+		t.Fatalf("GET /api/bots/chief/goals/{id} = %d, want 404 or 405", rec.Code)
 	}
 
 	rec = call(t, h, http.MethodPatch, "/api/bots/chief/goals/"+g.ID, `{"maxRounds":10}`, sameOriginFetch)
@@ -80,13 +93,18 @@ func TestBotGoalsAPIAndTurnRoutesAndRLS(t *testing.T) {
 		t.Fatalf("resume goal = %d %s", rec.Code, rec.Body)
 	}
 
-	// 2. Cross-account RLS isolation: another account cannot read or mutate ann's bot goals.
+	// 2. Cross-account RLS isolation: another account sees 0 rows via /api/sql and gets 404 on writes.
 	other := extraAccountFor(t, h, "other")
 	otherCookie := sessionFor(t, ts.store, other)
+	if got := sqlRead(anon(h), `SELECT id::text FROM bot_goals`, otherCookie); len(got) != 0 {
+		t.Fatalf("cross-account /api/sql bot_goals leaked %d rows", len(got))
+	}
+	if got := sqlRead(anon(h), `SELECT id FROM bot_goal_events`, otherCookie); len(got) != 0 {
+		t.Fatalf("cross-account /api/sql bot_goal_events leaked %d rows", len(got))
+	}
 	for _, tc := range []struct{ method, path, body string }{
-		{http.MethodGet, "/api/bots/" + chief.ID + "/goals", ""},
-		{http.MethodGet, "/api/bots/" + chief.ID + "/goals/" + g.ID, ""},
 		{http.MethodPost, "/api/bots/" + chief.ID + "/goals", `{"objective":"hijack"}`},
+		{http.MethodPatch, "/api/bots/" + chief.ID + "/goals/" + g.ID, `{"maxRounds":99}`},
 		{http.MethodPost, "/api/bots/" + chief.ID + "/goals/" + g.ID + "/pause", `{}`},
 		{http.MethodPost, "/api/bots/" + chief.ID + "/goals/" + g.ID + "/cancel", `{}`},
 	} {
@@ -96,11 +114,10 @@ func TestBotGoalsAPIAndTurnRoutesAndRLS(t *testing.T) {
 		}
 	}
 
-	// 3. Turn-scoped routes: GET/POST /api/bot-turns/{id}/goals and delegate asGoal=true.
+	// 3. Turn-scoped routes: POST /api/bot-turns/{id}/goals (list, show, checkpoint) and delegate asGoal=true.
 	bs := &bot.Store{DB: ts.d.Owner}
 	turn, err := bs.NextTurn(t.Context(), ts.acct.ID, chief.ID)
 	if err != nil {
-		// Re-queue a turn via message if round 1 was canceled on pause.
 		m, merr := bs.PostMessage(t.Context(), ts.acct.ID, bot.Owner("ann"), chief.ID, "", "checking in")
 		if merr != nil {
 			t.Fatal(merr)
@@ -115,13 +132,21 @@ func TestBotGoalsAPIAndTurnRoutesAndRLS(t *testing.T) {
 	}
 
 	// Wrong host is rejected (404).
-	if rec := call(t, anon(h), http.MethodGet, "/api/bot-turns/"+turn.ID+"/goals", "", hostJSON(key2)); rec.Code != http.StatusNotFound {
-		t.Fatalf("wrong host GET goals = %d", rec.Code)
+	if rec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+turn.ID+"/goals", `{"op":"list"}`, hostJSON(key2)); rec.Code != http.StatusNotFound {
+		t.Fatalf("wrong host POST goals = %d", rec.Code)
 	}
-	// Right host lists goals and checkpoints.
-	rec = call(t, anon(h), http.MethodGet, "/api/bot-turns/"+turn.ID+"/goals?status=open", "", hostJSON(key1))
+	// Removed GET /api/bot-turns/{id}/goals is not registered.
+	if rec := call(t, anon(h), http.MethodGet, "/api/bot-turns/"+turn.ID+"/goals", "", hostJSON(key1)); rec.Code != http.StatusMethodNotAllowed && rec.Code != http.StatusNotFound {
+		t.Fatalf("GET /api/bot-turns/{id}/goals = %d, want 404 or 405", rec.Code)
+	}
+	// Right host lists, shows, and checkpoints via POST.
+	rec = call(t, anon(h), http.MethodPost, "/api/bot-turns/"+turn.ID+"/goals", `{"op":"list","status":"open"}`, hostJSON(key1))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), g.ID) {
-		t.Fatalf("turn GET goals = %d %s", rec.Code, rec.Body)
+		t.Fatalf("turn POST goals list = %d %s", rec.Code, rec.Body)
+	}
+	rec = call(t, anon(h), http.MethodPost, "/api/bot-turns/"+turn.ID+"/goals", `{"op":"show","id":"`+g.ID[:8]+`"}`, hostJSON(key1))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"events"`) {
+		t.Fatalf("turn POST goals show = %d %s", rec.Code, rec.Body)
 	}
 	rec = call(t, anon(h), http.MethodPost, "/api/bot-turns/"+turn.ID+"/goals",
 		`{"op":"checkpoint","id":"`+g.ID+`","decision":"continue","progress":"Checked first half"}`,

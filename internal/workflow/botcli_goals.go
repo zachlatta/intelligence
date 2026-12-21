@@ -122,19 +122,57 @@ func runBotGoalTurnCLI(a botGoalCLIArgs, id string) int {
 	return a.usage(fmt.Errorf("goal %q: want ls, show, create, checkpoint, pause, resume or cancel", a.sub))
 }
 
+func sqlQuote(s string) string {
+	return "'" + strings.ReplaceAll(strings.ReplaceAll(s, "\x00", ""), "'", "''") + "'"
+}
+
 func runBotGoalHostCLI(c agentTokenClient, a botGoalCLIArgs, targetBot, id string) int {
+	botWhere := "b.slug = " + sqlQuote(targetBot) + " AND b.deleted_at IS NULL"
+	if uuidRe.MatchString(targetBot) {
+		botWhere = "b.id = " + sqlQuote(targetBot) + "::uuid"
+	}
 	switch a.sub {
 	case "ls", "list":
-		q := ""
-		if strings.TrimSpace(a.status) != "" {
-			q = "?status=" + strings.TrimSpace(a.status)
+		statusCond := ""
+		switch st := strings.TrimSpace(a.status); st {
+		case "", "all":
+		case "open":
+			statusCond = " AND g.status IN ('queued', 'active', 'auditing', 'needs_input', 'paused')"
+		case "queued", "active", "auditing", "needs_input", "paused", "completed", "canceled":
+			statusCond = " AND g.status = " + sqlQuote(st)
+		default:
+			return a.usage(fmt.Errorf("unknown goal status %q", st))
 		}
-		return c.printJSON(c.do(http.MethodGet, "/api/bots/"+targetBot+"/goals"+q, "", nil))
+		return c.botSQL(`SELECT left(g.id::text, 8) AS id, g.status, g.created_by, g.title,
+			g.round_count || '/' || g.max_rounds AS rounds, g.tokens_used AS tokens, g.elapsed_ms, g.updated_at
+			FROM bot_goals g JOIN bots b ON b.id = g.bot_id
+			WHERE ` + botWhere + statusCond + `
+			ORDER BY CASE g.status WHEN 'active' THEN 0 WHEN 'auditing' THEN 1 WHEN 'needs_input' THEN 2 WHEN 'queued' THEN 3 WHEN 'paused' THEN 4 ELSE 5 END, g.updated_at DESC
+			LIMIT 50`)
 	case "show":
 		if id == "" {
 			return a.usage(errors.New("goal show needs <id-or-prefix>"))
 		}
-		return c.printJSON(c.do(http.MethodGet, "/api/bots/"+targetBot+"/goals/"+id, "", nil))
+		ref := strings.ToLower(strings.TrimSpace(id))
+		for _, r := range ref {
+			if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || r == '-') {
+				return a.usage(fmt.Errorf("invalid goal id or prefix %q", id))
+			}
+		}
+		idCond := "g.id::text LIKE " + sqlQuote(ref+"%")
+		if uuidRe.MatchString(ref) {
+			idCond = "g.id = " + sqlQuote(ref) + "::uuid"
+		}
+		if code := c.botSQL(`SELECT g.id::text, g.status, g.created_by, g.title, g.objective, g.criteria,
+			g.round_count, g.max_rounds, g.stall_count, g.stall_limit, g.audit_done, g.tokens_used, g.elapsed_ms,
+			g.last_progress, g.blocked_reason, g.pause_reason, g.audit_summary, g.created_at, g.updated_at, g.completed_at
+			FROM bot_goals g JOIN bots b ON b.id = g.bot_id
+			WHERE ` + botWhere + ` AND ` + idCond + ` LIMIT 5`); code != 0 {
+			return code
+		}
+		return c.botSQL(`SELECT e.id, e.round, e.kind, e.decision, e.made_progress, e.reason, e.summary, e.created_at
+			FROM bot_goal_events e JOIN bot_goals g ON g.id = e.goal_id JOIN bots b ON b.id = g.bot_id
+			WHERE ` + botWhere + ` AND ` + idCond + ` ORDER BY e.id DESC LIMIT 30`)
 	case "create":
 		obj, err := a.readText("--objective", a.objective)
 		if err != nil || strings.TrimSpace(obj) == "" {
