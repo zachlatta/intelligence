@@ -305,7 +305,7 @@ describe("dictation.js large bar", () => {
     closeWith(code: number, reason: string): void;
   }
 
-  async function setup(opts: { draft?: string; getUserMedia?: () => Promise<unknown>; level?: number } = {}) {
+  async function setup(opts: { draft?: string; getUserMedia?: () => Promise<unknown>; level?: number; insertOnly?: boolean } = {}) {
     const dom = installDom({
       html: `<body><div id="box"><textarea id="text"></textarea><div id="row"><button id="mic" type="button">Mic</button></div></div></body>`,
     });
@@ -390,7 +390,7 @@ describe("dictation.js large bar", () => {
     let sent = 0;
     getDictation()({
       text, tokenPath: "/t", mic, row, label: () => "Send",
-      send: () => { sent++; }, warn: (m) => warnings.push(m), large: true,
+      send: () => { sent++; }, warn: (m) => warnings.push(m), large: true, insertOnly: opts.insertOnly,
     });
     const bar = () => row.nextElementSibling as HTMLElement;
     const btn = (act: string) => bar().querySelector(`[data-act=${act}]`) as HTMLButtonElement;
@@ -659,71 +659,21 @@ describe("dictation.js large bar", () => {
     }
 
     // 2. Done (insertOnly / append mode): still focuses text so the user can keep editing.
-    const dom = installDom({
-      html: `<body><div id="row"><textarea id="text"></textarea><button id="mic" type="button">Mic</button></div></body>`,
-    });
+    const tDone = await setup({ insertOnly: true });
     try {
-      URL.createObjectURL = () => "blob:tap";
-      URL.revokeObjectURL = () => {};
-      const g = globalThis as Record<string, unknown>;
-      const w = dom.window as unknown as Record<string, unknown>;
-      class FakeAudioContext {
-        sampleRate = 16000;
-        state = "running";
-        audioWorklet = { addModule: async () => {} };
-        destination = {};
-        createMediaStreamSource() { return { connect() {} }; }
-        close() { return Promise.resolve(); }
-      }
-      g.AudioContext = FakeAudioContext;
-      w.AudioContext = FakeAudioContext;
-      g.AudioWorkletNode = class { port = {}; connect() {} };
-      Object.defineProperty(globalThis, "navigator", {
-        configurable: true,
-        value: { mediaDevices: { getUserMedia: async () => ({ getTracks: () => [{ stop() {} }] }) } },
-      });
-      const sockets: Sock[] = [];
-      class FakeWS implements Sock {
-        static OPEN = 1;
-        url: string;
-        readyState = 0;
-        sent: unknown[] = [];
-        onopen?: () => void;
-        onmessage?: (ev: { data: string }) => void;
-        onclose?: (ev: { code: number; reason: string }) => void;
-        constructor(u: string) { this.url = u; sockets.push(this); }
-        send(d: unknown) { this.sent.push(d); }
-        close() { this.readyState = 3; }
-        open() { this.readyState = 1; this.onopen?.(); }
-        message(obj: Record<string, unknown>) { this.onmessage?.({ data: JSON.stringify(obj) }); }
-        closeWith(code: number, reason: string) { this.readyState = 3; this.onclose?.({ code, reason }); }
-      }
-      g.WebSocket = FakeWS;
-      g.fetch = async () => ({ ok: true, status: 200, json: async () => ({ token: "t", url: "wss://x/?a=1" }) });
-      loadWebScript("dictation.js");
-
-      const text = dom.document.getElementById("text") as unknown as HTMLTextAreaElement;
-      const mic = dom.document.getElementById("mic") as unknown as HTMLButtonElement;
-      const row = dom.document.getElementById("row") as unknown as HTMLElement;
-      let sent = 0;
-      getDictation()({
-        text, tokenPath: "/t", mic, row, label: () => "Send",
-        send: () => { sent++; }, warn: () => {}, insertOnly: true,
-      });
-      mic.click();
+      tDone.mic.click();
       await tick(15);
-      sockets[0]!.open();
-      sockets[0]!.message({ type: "Turn", turn_order: 0, transcript: "appended" });
-      const bar = row.nextElementSibling as HTMLElement;
-      (bar.querySelector("[data-act=send]") as HTMLButtonElement).click();
+      tDone.sockets[0]!.open();
+      tDone.sockets[0]!.message({ type: "Turn", turn_order: 0, transcript: "appended" });
+      tDone.btn("send").click();
       await tick(5);
-      sockets[0]!.message({ type: "Termination" });
+      tDone.sockets[0]!.message({ type: "Termination" });
       await tick(10);
-      expect(sent).toBe(0);
-      expect(text.value).toBe("appended");
-      expect(dom.document.activeElement).toBe(text as unknown as Element);
+      expect(tDone.sent()).toBe(0);
+      expect(tDone.text.value).toBe("appended");
+      expect(tDone.dom.document.activeElement).toBe(tDone.text as unknown as Element);
     } finally {
-      await dom.cleanup();
+      await tDone.dom.cleanup();
     }
   });
 });
