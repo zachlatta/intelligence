@@ -100,7 +100,7 @@ func (o Owner) args() any {
 
 // errBotTurnRoot refuses a bot turn's run credential everywhere but PDW: a bot reaches no catalog
 // secret, GitHub token or SSH session (README, Bots: V2 container turns).
-var errBotTurnRoot = &DeniedError{Reason: "a bot turn's run credential reaches only PDW, through its PDW capabilities"}
+var errBotTurnRoot = &DeniedError{Reason: "a bot turn's run credential reaches only PDW"}
 
 // nullable is s, or NULL when s is empty.
 func nullable(s string) any {

@@ -23,7 +23,7 @@ import (
 // back and removes the container.
 
 // BotContainerSpec is what a container bot's turn runs in: the run container's image, resources
-// and gateway token (Providers, Routes; pdw reaches what the bot's PDW capabilities allow), and
+// and gateway token (Providers, Routes; pdw reaches PDW's tools API with full write access), and
 // an optional repository checked out beside /work/bot.
 type BotContainerSpec struct {
 	Image      string   `json:"image"`

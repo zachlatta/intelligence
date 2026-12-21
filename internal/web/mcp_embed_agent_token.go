@@ -56,7 +56,7 @@ var agentTokenActionText = map[string]string{
 	workflow.AgentTokenProposalEdit:              "Edit a pending proposal’s summary, input, repo, or proposed state as a new revision (resets any prior approval)",
 	workflow.AgentTokenProposalWithdraw:          "Withdraw any pending proposal in scope (not only its own) with a recorded reason",
 	workflow.AgentTokenProposalApprovePrivileged: "High risk: also approve proposals that create or change workflows, bots, schedules, secrets, or tokens",
-	workflow.AgentTokenBotEdit:                   "Edit any bot’s model/model group, runtime, primary flag, PDW capabilities, role, status, notify policy, files and routines (requires scope all)",
+	workflow.AgentTokenBotEdit:                   "Edit any bot’s model/model group, runtime, primary flag, role, status, notify policy, files and routines (requires scope all)",
 	workflow.AgentTokenBotDelete:                 "Archive/delete any bot (requires scope all)",
 }
 

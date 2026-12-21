@@ -18,7 +18,7 @@ import (
 // (host_capacity runtime container or both, with HOST_RUNNER on), from the newest published
 // runtime image. The host mints the container's run credential for the turn
 // (/api/v2/bot-turns/{id}/credentials), and the gateway token derived from it carries the pdw
-// route, which the secret broker limits to the bot's PDW capabilities and nothing else. The
+// route, which the secret broker limits to PDW's tools API (full write access) and nothing else. The
 // container's agent reaches the server only through its agent socket, for its own turn
 // (/v2/bot-turns/{id}/...), each call bound to the turn's run credential and container. The
 // host reports the agent's final answer (finish); bot_workspace_collect reads /work/bot back and
@@ -53,7 +53,7 @@ func pickContainerHost(ctx context.Context, tx pgx.Tx, account int64, pinned str
 
 // containerSpec is what the bot's turn container runs: the newest runtime image, the bot's model
 // providers and provider (the one its turn runs on, which a model group chooses), and the pdw
-// route when it has a PDW capability.
+// route (every bot gets full PDW access).
 func containerSpec(ctx context.Context, tx pgx.Tx, b Bot, provider string, ttl time.Duration) (*hostclient.BotContainerSpec, error) {
 	var image string
 	err := tx.QueryRow(ctx, `SELECT image_ref FROM runtime_images ORDER BY published_at DESC, digest LIMIT 1`).Scan(&image)

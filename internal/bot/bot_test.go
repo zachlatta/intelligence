@@ -698,8 +698,7 @@ func TestAgentTokensAreCheckedAndAudited(t *testing.T) {
 }
 
 // TestTokensNeedScopeAllAndLeaveProtectedBotsAlone: the store itself refuses a token scoped to
-// less than every run, and an agent's change to the files or routines of the primary bot or of a
-// bot with PDW capabilities beyond the read-only default.
+// less than every run, and an agent's change to the files or routines of the primary bot.
 func TestTokensNeedScopeAllAndLeaveProtectedBotsAlone(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)

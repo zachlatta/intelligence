@@ -1,7 +1,7 @@
 // Package bot is Bots: persistent, specialized AI teammates an account owns (README, Bots).
 //
 // Each bot has its identity, role, explicit foreground and background models, runtime, optional
-// repository, PDW capabilities and notification policy (bots); its own files, kept in Postgres
+// repository and notification policy (bots); its own files, kept in Postgres
 // and siloed per bot, with an append-only revision history (bot_files, bot_file_revisions); chat
 // threads and messages (bot_threads, bot_messages); serialized execution turns (bot_turns); and
 // routines that fire on a cadence (bot_routines, bot_routine_firings).
@@ -486,7 +486,7 @@ func isUnique(err error, constraint string) bool {
 
 // Create makes a bot, its default thread and its starter files (the template's, replaced by any
 // spec.Files gives), each file with its first revision. An agent's token must carry create; it
-// cannot make a primary bot or widen the PDW capabilities past the read-only default.
+// cannot make a primary bot.
 func (s *Store) Create(ctx context.Context, account int64, actor Actor, spec Spec) (Bot, error) {
 	slug := strings.TrimSpace(spec.Slug)
 	if !slugRe.MatchString(slug) {

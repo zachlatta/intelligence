@@ -25,8 +25,7 @@ func (f *engineFixture) publishImage() {
 }
 
 // A container bot's turn goes to a ready container host as a bot_turn_start with its container:
-// the newest runtime image, the bot's providers and the pdw route for its PDW capabilities, the
-// capabilities snapshotted on the turn. With no image published the turn fails; with no container
+// the newest runtime image, the bot's providers and the pdw route. With no image published the turn fails; with no container
 // host it waits; the reconciler leaves a running container turn to its host's watcher; its
 // workspace sync collects the container; and a gate is refused (501) until containers run gates.
 func TestContainerLauncherStartsCollectsAndRefusesGates(t *testing.T) {

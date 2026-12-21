@@ -55,8 +55,8 @@ const (
 	AgentTokenProposalWithdraw          = "proposal-withdraw"
 	AgentTokenProposalApprovePrivileged = "proposal-approve-privileged"
 	// AgentTokenBotEdit edits any bot's configuration (model/model group, runtime, primary,
-	// PDW capabilities, role, status, notify policy), files and routines (including primary or
-	// elevated-PDW bots). Requires scope all.
+	// role, status, notify policy), files and routines (including the primary bot). Requires scope
+	// all.
 	AgentTokenBotEdit = "bot_edit"
 	// AgentTokenBotDelete archives/deletes any bot. Requires scope all.
 	AgentTokenBotDelete = "bot_delete"

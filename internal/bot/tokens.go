@@ -32,7 +32,7 @@ const (
 )
 
 // TokenGrants is which token actions (agent_approval_tokens.actions) allow each bot action: making
-// a bot takes create; editing a bot, its files or routines (including primary or elevated-PDW bots)
+// a bot takes create; editing a bot, its files or routines (including the primary bot)
 // takes bot_edit; archiving a bot takes bot_delete; talking to it and running its routines takes
 // launch or input.
 var TokenGrants = map[string][]string{

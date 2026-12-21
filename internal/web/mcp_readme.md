@@ -73,7 +73,7 @@ queues a workflow (`create`, `update`, `delete`, `run`) or bot (`bot_create`, `b
 URL for browser review; opening it alone applies nothing. Workflow updates/deletes require the
 current workflowId and baseVersion. Bot updates/deletes require `botId` or `botSlug` (and accept an
 optional `baseUpdatedAt` RFC 3339 guard against `bots.updated_at`); `bot_update` takes a partial
-`bot` patch (including model groups, runtime, primary, PDW capabilities, and optional `files` /
+`bot` patch (including model groups, runtime, primary, and optional `files` /
 `deleteFiles`), displays a field-by-field diff, and supports Undo. There is no approval, undo or
 direct write tool. Choosing the default workflow and step-level patches are not supported.
 

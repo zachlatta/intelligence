@@ -281,7 +281,7 @@ func agentTokenGrantSummary(t workflow.AgentToken, wfs []workflow.AgentTokenWork
 		parts = append(parts, "create new workflows and non-primary bots (no runs, no automatic triggers; not launchable with this token)")
 	}
 	if t.HasAction(workflow.AgentTokenBotEdit) {
-		parts = append(parts, "edit any bot (settings, model/model group, runtime, primary, PDW capabilities, files, routines)")
+		parts = append(parts, "edit any bot (settings, model/model group, runtime, primary, files, routines)")
 	}
 	if t.HasAction(workflow.AgentTokenBotDelete) {
 		parts = append(parts, "delete (archive) bots")

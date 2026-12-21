@@ -366,7 +366,7 @@ WHERE t.id = '$ID' LIMIT 1`;
     "proposal-edit": "Edit a pending proposal’s summary, input, repo, or proposed state as a new revision (resets any prior approval)",
     "proposal-withdraw": "Withdraw any pending proposal in scope (not only its own) with a recorded reason",
     "proposal-approve-privileged": "High risk: also approve proposals that create or change workflows, bots, schedules, secrets, or tokens",
-    bot_edit: "Edit any bot’s model/model group, runtime, primary flag, PDW capabilities, role, status, notify policy, files and routines (requires scope all)",
+    bot_edit: "Edit any bot’s model/model group, runtime, primary flag, role, status, notify policy, files and routines (requires scope all)",
     bot_delete: "Archive/delete any bot (requires scope all)"
   };
   var AGENT_TOKEN_RUN_ACTIONS = ["approve", "deny", "input"];

@@ -321,7 +321,7 @@ func TestAgentTokenBotEditAndDelete(t *testing.T) {
 		t.Fatalf("repo-scoped bot_edit request = %d %s, want 400", rec.Code, rec.Body)
 	}
 
-	// Owner creates a primary bot with elevated PDW capabilities and a routine.
+	// Owner creates a primary bot and a routine.
 	rec := call(t, h, http.MethodPost, "/api/bots",
 		`{"slug":"chief","name":"Chief","primary":true,"provider":"claude","model":"claude-opus-5-5","bgProvider":"claude","bgModel":"claude-haiku-5-5"}`,
 		sameOriginFetch)
@@ -362,7 +362,7 @@ func TestAgentTokenBotEditAndDelete(t *testing.T) {
 		t.Fatalf("repo-scoped update = %d %s", rec.Code, rec.Body)
 	}
 
-	// Token with bot_edit can update bot settings, edit primary/elevated-PDW bot files, and update/delete routines.
+	// Token with bot_edit can update bot settings, edit primary bot files, and update/delete routines.
 	editor := botToken(t, h, acct, "bot_edit")
 	if rec := call(t, anon(h), http.MethodPut, "/api/bots/chief", `{"name":"Chief Edited","runtime":"container","status":"paused"}`, tokenJSON(editor)); rec.Code != http.StatusOK ||
 		!strings.Contains(rec.Body.String(), `"Chief Edited"`) || !strings.Contains(rec.Body.String(), `"container"`) {
