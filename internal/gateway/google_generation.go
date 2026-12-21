@@ -59,8 +59,8 @@ func (p *Provider) classifiesGeneration(method, rest string) bool {
 //     checkpoint/<request UUID>;
 //   - unclassified otherwise: an encoded body, a body that is not valid UTF-8 and exactly one JSON
 //     object, an escaped, repeated, overlong or excess top-level key, a requestId or requestType
-//     key in another case, an escaped, oversized or other-shaped value, or an id and type that
-//     disagree.
+//     key in another case or in snake_case (request_id, request_type, in any case), an escaped,
+//     oversized or other-shaped value, or an id and type that disagree.
 //
 // The nested request.sessionId (a number agy sends) is unrelated and never read. Nothing of the
 // request id but the native UUID is returned, so no request UUID, prompt or body text can reach a
@@ -144,8 +144,8 @@ func generationLabel(body []byte) (id, typ string, ok bool) {
 				} else {
 					rawType = s.b[from:s.i]
 				}
-			case bytes.EqualFold(key, []byte("requestId")), bytes.EqualFold(key, []byte("requestType")):
-				return "", "", false // another case of either: which one upstream reads is ambiguous
+			case labelAlias(key):
+				return "", "", false // another spelling of either: which one upstream reads is ambiguous
 			default:
 				if !s.value(0) {
 					return "", "", false
@@ -168,6 +168,15 @@ func generationLabel(body []byte) (id, typ string, ok bool) {
 		return "", "", false
 	}
 	return string(rawID), string(rawType), true
+}
+
+// labelAlias says whether key is another spelling of requestId or requestType that upstream's
+// JSON reading may take for it: any letter case, camelCase or snake_case (request_id,
+// REQUEST_TYPE). Only the exact camelCase keys are labels; an alias beside or instead of them makes
+// the call unclassified.
+func labelAlias(key []byte) bool {
+	return bytes.EqualFold(key, []byte("requestId")) || bytes.EqualFold(key, []byte("requestType")) ||
+		bytes.EqualFold(key, []byte("request_id")) || bytes.EqualFold(key, []byte("request_type"))
 }
 
 // labelScanner walks a JSON text in place (RFC 8259), checking it without building anything.

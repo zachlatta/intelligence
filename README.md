@@ -1501,8 +1501,9 @@ each CLI behaves behind it.
   - `unclassified` (`malformed`): anything else. That covers an encoded body, a body that is not
     valid UTF-8 and exactly one JSON object, and an escaped, repeated, overlong or excess top-level
     key (over 64 keys, or a key over 64 bytes). It also covers a `requestId` or `requestType` key
-    in another case, an escaped or oversized value, any other shape, and an id and a type that
-    disagree.
+    in another case or in snake_case (`request_id`, `request_type`, in any case, beside or
+    instead of the camelCase keys), an escaped or oversized value, any other shape, and an id and
+    a type that disagree.
   - `unrecorded`: every other request, and every row from before the column.
 
   The nested numeric `request.sessionId` is unrelated and never read. The body is scanned in place
@@ -1563,8 +1564,9 @@ each CLI behaves behind it.
   next read sends it again while the container lasts, none after its removal), requests a CLI
   sends without a session id,
   Antigravity calls a gateway predating `generation_kind` served, Antigravity agents whose host
-  reports Paseo's plugin handle rather than its native UUID (the server keeps only a UUID, and
-  never decodes a handle: the runner reports the native UUID once it reads the handle), V1 hosts' agents (no run agents are reported) and requests
+  reports Paseo's plugin handle rather than its native UUID (the server keeps only a UUID and
+  never decodes a handle; reading the native UUID out of the handle is a separate runner change,
+  and until a host has it, its Antigravity agents report nothing to match), V1 hosts' agents (no run agents are reported) and requests
   made before this change. A host that predates `filter.includeArchived` on every page reported
   no archived agent, so its runs' short-lived workers' calls stay `unknown`
   (`session_not_reported`); nothing backfills them. They are all `unknown`, never guessed.
