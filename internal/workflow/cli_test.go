@@ -217,6 +217,7 @@ func TestTheCLISendsEachMoveWithTheBoxsKey(t *testing.T) {
 		{[]string{"ask", "--run", "r1", "--for-step", "land", "--note", note}, Move{Move: "ask", Note: "## A question", ForStep: "land"}},
 		{[]string{"done", "--run", "r1"}, Move{Move: "done"}},
 		{[]string{"fail", "--run", "r1", "--why", "no such repo"}, Move{Move: "fail", Why: "no such repo"}},
+		{[]string{"cancel", "--run", "r1", "--why", "human asked to stop"}, Move{Move: "cancel", Why: "human asked to stop"}},
 	} {
 		code, out, errOut := runCLI(t, home, "", c.args...)
 		if code != 0 || out != "moved: "+c.want.Move+"\n" {
@@ -247,6 +248,8 @@ func TestTheCLIRefusesWhatItCannotSend(t *testing.T) {
 		{"next", "--run", "r1", "--for-step", "land"},                        // --for-step is ask's
 		{"ask", "--run", "r1", "--note", "-", "--blocked-by", "convenience"}, // no such reason
 		{"ask", "--run", "r1", "--note", "-", "--blocked-by", "other"},       // other without --why
+		{"cancel", "--run", "r1", "extra", "--why", "stop"},                  // cancel takes no positional arg
+		{"cancel", "--why", "stop"},                                          // no run
 	} {
 		if code, _, errOut := runCLI(t, home, "", args...); code == 0 || errOut == "" {
 			t.Errorf("%v: %d, want a usage error", args, code)
@@ -470,6 +473,8 @@ func TestCLITextFlagsReadFromStdinAndFile(t *testing.T) {
 		{"", []string{"skip", "--run", "r", "--why", "@" + textFile}, Move{Move: "skip", Why: "Saved $2,331 vs $1,042"}},
 		{"Charge $2,331 declined\n", []string{"fail", "--run", "r", "--why", "-"}, Move{Move: "fail", Why: "Charge $2,331 declined"}},
 		{"", []string{"fail", "--run", "r", "--why", "@" + textFile}, Move{Move: "fail", Why: "Saved $2,331 vs $1,042"}},
+		{"Human asked to cancel $2,331 order\n", []string{"cancel", "--run", "r", "--why", "-"}, Move{Move: "cancel", Why: "Human asked to cancel $2,331 order"}},
+		{"", []string{"cancel", "--run", "r", "--why", "@" + textFile}, Move{Move: "cancel", Why: "Saved $2,331 vs $1,042"}},
 		{"Needs $569 approval\n", []string{"ask", "--run", "r", "--note", noteFile, "--blocked-by", "other", "--why", "-"}, Move{Move: "ask", Note: "Question body", BlockedBy: "other", Why: "Needs $569 approval"}},
 		{"Checking $2,331 invoice\n", []string{"status", "--run", "r", "--now", "-"}, Move{Move: "status", Now: "Checking $2,331 invoice"}},
 		{"", []string{"status", "--run", "r", "--now", "@" + textFile}, Move{Move: "status", Now: "Saved $2,331 vs $1,042"}},

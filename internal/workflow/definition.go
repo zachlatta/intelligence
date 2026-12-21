@@ -596,7 +596,8 @@ func OrchestratorPrompt(name string, d Definition, v Vars) (string, error) {
 		"  intelligence workflow skip --run %[1]s --why '<why>'    skip a step its instructions let you skip\n"+
 		"  intelligence workflow ask --run %[1]s --note note.md [--secret '<name>[: <purpose>]'] [--blocked-by destructive|credential|security|money|scope-change|other [--why '<one line>']]    ask Zach (Markdown); add --secret when you need a password or API key (Zach gets a password field; a credential ask always gets a Credential password field even without --secret; Intelligence keeps the value encrypted, fetchable only with this run's host key, never in events or transcripts, and tells you how to fetch it with `intelligence secret env` or `intelligence secret get --to-file`, never a command that prints it; repeat --secret for each, or --multiline-secret for a PEM key; for a client gateway token, link the note to [Account](/account?host=<host>&providers=<csv>&name=<name>#gateway-tokens), which opens its form set for that host; a plain reply that leaves the fields blank dismisses them, and you are told so); then end your turn: his reply comes as your next message. Never ask about a claim held by another live run that is itself waiting on Zach: wait on that run with status --waiting-on <its run id> and end your turn; Intelligence wakes this run when it lands or ends\n"+
 		"  intelligence workflow ask --run %[1]s --for-step <later step id> --note note.md [--secret '<name>[: <purpose>]']    ask Zach now for what a later step needs that only Zach can give (a token, a login, access, a paid account); the run keeps running, so keep working in this turn; it waits on the ask only if it reaches that step unanswered\n"+
-		"  intelligence workflow fail --run %[1]s --why '<why>'    the run cannot be done\n\n"+
+		"  intelligence workflow fail --run %[1]s --why '<why>'    the run cannot be done\n"+
+		"  intelligence workflow cancel --run %[1]s --why '<why>'    the human asked to stop this run\n\n"+
 		"Text with $, backticks or ! goes in single quotes or through - or @<file> (for --summary, --why, --now, --reason and --not-needed), because double quotes let the shell eat $569. next after the last step finishes the run.\n\n", v.Run)
 	b.WriteString("Workflow instructions take precedence over conflicting shared skill defaults (including start-here, agent-factory and paseo-cli); " +
 		"keep system, host, repository and user constraints. Only the orchestrator moves the run. ")
@@ -615,7 +616,7 @@ func OrchestratorPrompt(name string, d Definition, v Vars) (string, error) {
 	if r := pdwRule(d); r != "" {
 		b.WriteString(r + "\n\n")
 	}
-	b.WriteString("Lifecycle: after next, skip or back, keep working in the same turn using the returned instructions. Wait for sub-agents in the foreground. End your turn only after a successful ask or after the run is finished, done or failed.\n\n")
+	b.WriteString("Lifecycle: after next, skip or back, keep working in the same turn using the returned instructions. Wait for sub-agents in the foreground. End your turn only after a successful ask or after the run is finished, done, failed or canceled.\n\n")
 	b.WriteString(ModelQuotaWaitRule + "\n\n")
 	startStep := v.StartStep
 	if startStep < 0 || startStep >= len(d.Steps) {

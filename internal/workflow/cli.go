@@ -58,6 +58,7 @@ The agents of a workflow run move it with these, on the run's host:
                                        reaches that step unanswered
   done      --run <id> [--summary <text>|@<file>|-]  finish the run now
   fail      --run <id> --why <text>|@<file>|-
+  cancel    --run <id> --why <text>|@<file>|-   the human asked to stop this run
   suggest   --run <id> <group_token> [--exclude <provider/model>]  record a fresh suggestion without moving
   suggest   <group> [--host <host>] [--exclude <provider/model,...>] [--json]
                                        outside a run: a model from a model group (its token, such as
@@ -584,7 +585,7 @@ func parseCLI(args []string, stdin io.Reader) (Move, string, []string, error) {
 			break
 		}
 		m.Landed = &LandReport{Base: base, Landed: pushed}
-	case "next", "skip", "done", "fail", "land", "base-check":
+	case "next", "skip", "done", "fail", "cancel", "land", "base-check":
 	default:
 		err = fmt.Errorf("unknown move %q", m.Move)
 	}

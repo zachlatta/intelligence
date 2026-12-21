@@ -3665,9 +3665,12 @@ with. A run:
    - `intelligence workflow next --run <id> --summary '...'`: the step is done; prints the next
      step's instructions (after the last step, the run is finished).
    - `back --run <id> <step id> --why '...'`: back to an earlier step, with what is missing.
-   - `skip --run <id> --why '...'`, `done --run <id> [--summary '...']` and `fail --run <id> --why '...'`.
+   - `skip --run <id> --why '...'`, `done --run <id> [--summary '...']`, `fail --run <id> --why '...'`
+     and `cancel --run <id> --why '...'` (accepted only when the run's latest human reply or input
+     arrived after its latest ask or status move, so an agent cannot cancel on its own judgment;
+     otherwise refused, telling the agent to use `fail` or `ask`).
    - Every free-text flag (`--summary` on `next`/`done`/`review`/`summarize`, `--why` on
-     `back`/`skip`/`fail`/`ask`, `--now` on `status`, `--reason`/`--not-needed` on `answer`, and
+     `back`/`skip`/`fail`/`cancel`/`ask`, `--now` on `status`, `--reason`/`--not-needed` on `answer`, and
      `--reason` on `withdraw`) accepts literal text, `@<file>` to read from a file, or `-` for
      standard input (trailing CR/LF stripped). Text with `$`, backticks or `!` goes in single
      quotes or through `-` or `@<file>`, because double quotes let the shell eat `$569`; a literal

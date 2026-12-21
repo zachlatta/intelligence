@@ -1791,6 +1791,9 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 	case FindingProject, StartingOrchestrator:
 		return "", conflict("This run has no orchestrator yet (%s).", strings.ReplaceAll(r.Status, "_", " "))
 	case Waiting, ParkedSignoff:
+		if m.Move == "cancel" {
+			return "", conflict("cancel is only allowed when a human reply or input arrived after the latest ask or status move; use fail if the run cannot be done, or ask to check with Zach.")
+		}
 		return "", conflict("Zach has not replied yet. End your turn: his reply comes as your next message.")
 	}
 	if v2Signoff(r) {
@@ -1809,14 +1812,18 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 	set := func(status string, step int, note string) error {
 		var finished any
 		errText := ""
-		if status == Succeeded || status == Failed {
+		if status == Succeeded || status == Failed || status == Canceled {
 			finished = e.Now()
 		}
-		if status == Failed {
+		if status == Failed || status == Canceled {
 			errText = m.Why
 		}
 		if finished != nil {
-			if _, err := e.resolveModelWait(ctx, tx, r.ID, "finished", nil); err != nil {
+			waitStatus := "finished"
+			if status == Canceled {
+				waitStatus = "canceled"
+			}
+			if _, err := e.resolveModelWait(ctx, tx, r.ID, waitStatus, nil); err != nil {
 				return err
 			}
 			if err := fleet.CaptureWorkflowAgents(ctx, tx, r.Host, r.ID, e.Now()); err != nil {
@@ -1837,7 +1844,7 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 			return err
 		}
 
-		if status == Succeeded || status == Failed {
+		if status == Succeeded || status == Failed || status == Canceled {
 			noteEndedRun(ctx, updated, status)
 		}
 		if status == Failed {
@@ -1845,9 +1852,9 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 				return err
 			}
 		}
-		// A failed V1 run keeps its workspace for inspection; a failed V2 run's container goes,
-		// after a last checkpoint that keeps its work.
-		if status == Succeeded || (status == Failed && r.Runtime == RuntimeContainer) {
+		// A failed or canceled V1 run keeps its workspace for inspection (matching UI cancel);
+		// a failed or canceled V2 run's container goes, after a last checkpoint that keeps its work.
+		if status == Succeeded || ((status == Failed || status == Canceled) && r.Runtime == RuntimeContainer) {
 			return e.archiveRun(ctx, tx, r)
 		}
 		return nil
@@ -2117,8 +2124,26 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 			return "The run is marked failed. Its container is removed after a last checkpoint of its work (commits and uncommitted files). End your turn.", set(Failed, r.Step, "")
 		}
 		return "The run is marked failed. The workspace stays for inspection. Archive any sub-agents you started outside this workspace, then end your turn.", set(Failed, r.Step, "")
+	case "cancel":
+		if strings.TrimSpace(m.Why) == "" {
+			return "", bad("say why with --why.")
+		}
+		ok, err := hasHumanMessageSinceLastAskOrStatus(ctx, tx, r.ID)
+		if err != nil {
+			return "", err
+		}
+		if !ok {
+			return "", conflict("cancel is only allowed when a human reply or input arrived after the latest ask or status move; use fail if the run cannot be done, or ask to check with Zach.")
+		}
+		if err := e.event(ctx, tx, r, "cancel", ptr(r.Step), nil, m.Why); err != nil {
+			return "", err
+		}
+		if r.Runtime == RuntimeContainer {
+			return "The run is marked canceled. Its container is removed after a last checkpoint of its work (commits and uncommitted files). End your turn.", set(Canceled, r.Step, "")
+		}
+		return "The run is marked canceled. The workspace stays for inspection. Archive any sub-agents you started outside this workspace, then end your turn.", set(Canceled, r.Step, "")
 	}
-	return "", bad("unknown move %q: want next, back, skip, ask, done, fail, claim, steer, review or land.", m.Move)
+	return "", bad("unknown move %q: want next, back, skip, ask, done, fail, cancel, claim, steer, review or land.", m.Move)
 }
 
 const sameTurnReminder = "\n\nContinue in this same turn. Wait for sub-agents in the foreground; end your turn only after a successful ask or when the run is finished. Leave every gate to its instructions."
@@ -2862,6 +2887,33 @@ func hasHumanSignoffApproval(ctx context.Context, tx pgx.Tx, runID string, step 
 		return false, err
 	}
 	return approved, nil
+}
+
+// hasHumanMessageSinceLastAskOrStatus reports whether the run has a human reply or input
+// strictly after its latest ask, status, or step move. Non-human replies and inputs (API keys,
+// MCP clients, host agents, agent approval tokens, and automatic standing inputs) do not count.
+func hasHumanMessageSinceLastAskOrStatus(ctx context.Context, tx pgx.Tx, runID string) (bool, error) {
+	var humanID int64
+	if err := tx.QueryRow(ctx, `SELECT coalesce(max(id), 0) FROM workflow_run_events
+		WHERE run_id = $1
+		  AND kind IN ('reply', 'input')
+		  AND api_key_id IS NULL
+		  AND mcp_token_id IS NULL
+		  AND actor_host IS NULL
+		  AND agent_token_id IS NULL
+		  AND standing_input_id IS NULL`, runID).Scan(&humanID); err != nil {
+		return false, err
+	}
+	if humanID == 0 {
+		return false, nil
+	}
+	var latestMoveID int64
+	if err := tx.QueryRow(ctx, `SELECT coalesce(max(id), 0) FROM workflow_run_events
+		WHERE run_id = $1
+		  AND kind IN ('ask', 'status', 'next', 'skip', 'back')`, runID).Scan(&latestMoveID); err != nil {
+		return false, err
+	}
+	return humanID > latestMoveID, nil
 }
 
 // Cancel ends account's run and stops its agent (the orchestrator, or the project finder).
