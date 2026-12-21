@@ -426,6 +426,132 @@ describe("hosts/devboxes.ts", () => {
       expect(section.querySelector(".dbx-proposal")).toBeNull();
     });
 
+    const DEFAULTS = {
+      defaults: { minRamGiB: 128, minCpus: 4, maxHourlyUsd: 0.3125, locations: ["fsn1", "nbg1", "hel1"], preferFast: false },
+      saved: false, max_hourly_limit_usd: 1, locations: ["fsn1", "nbg1", "hel1"], hard_lifetime_min: 480,
+    };
+    const field = (name: string): HTMLInputElement => form().querySelector<HTMLInputElement>(`input[name="${name}"]`)!;
+    const loc = (l: string): HTMLInputElement => form().querySelector<HTMLInputElement>(`input[name="location"][value="${l}"]`)!;
+
+    test("shows the spec and price fields with the defaults as placeholders", () => {
+      stream().emit("devboxes", payload([], { propose_defaults: DEFAULTS }));
+      expect(field("min_ram_gib").placeholder).toBe("128");
+      expect(field("min_cpus").placeholder).toBe("4");
+      expect(field("max_hourly_usd").placeholder).toBe("0.3125");
+      expect(field("min_ram_gib").value).toBe("");
+      expect(text(".dbx-per-lifetime")).toBe("$2.50 per 8h");
+      field("max_hourly_usd").value = "0.5";
+      field("max_hourly_usd").dispatchEvent(new Event("input", { bubbles: true }));
+      expect(text(".dbx-per-lifetime")).toBe("$4.00 per 8h");
+      expect(["fsn1", "nbg1", "hel1"].map((l) => loc(l).checked)).toEqual([true, true, true]);
+      expect(field("prefer_fast").checked).toBe(false);
+      // a re-render keeps what was typed
+      stream().emit("devboxes", payload([box({})], { propose_defaults: DEFAULTS }));
+      expect(field("max_hourly_usd").value).toBe("0.5");
+    });
+
+    test("sends the specs and price it was given, and only those", async () => {
+      stream().emit("devboxes", payload([], { propose_defaults: DEFAULTS }));
+      field("min_ram_gib").value = "96";
+      field("min_cpus").value = "8";
+      field("max_hourly_usd").value = "0.5";
+      loc("hel1").checked = false;
+      field("prefer_fast").checked = true;
+      submit();
+      await settle();
+      expect(calls).toHaveLength(1);
+      expect(JSON.parse(calls[0]!.body)).toEqual({
+        quote: { minRamGiB: 96, minCpus: 8, maxHourlyUsd: 0.5, locations: ["fsn1", "nbg1"], preferFast: true },
+      });
+    });
+
+    test("refuses specs that are not whole numbers, and no location, before posting", async () => {
+      stream().emit("devboxes", payload([], { propose_defaults: DEFAULTS }));
+      field("min_ram_gib").value = "1.5";
+      submit();
+      await settle();
+      expect(calls).toHaveLength(0);
+      expect(text(".dbx-propose-msg")).toContain("RAM");
+      field("min_ram_gib").value = "";
+      for (const l of ["fsn1", "nbg1", "hel1"]) loc(l).checked = false;
+      submit();
+      await settle();
+      expect(calls).toHaveLength(0);
+      expect(text(".dbx-propose-msg")).toContain("location");
+    });
+
+    test("Save as my default saves the form's specs, then proposes", async () => {
+      // the save answers with the defaults as they now are, then the proposal
+      reply = async () => new Response(JSON.stringify(calls.length === 1 ? { ...DEFAULTS, saved: true } : proposed), { status: 200 });
+      stream().emit("devboxes", payload([], { propose_defaults: DEFAULTS }));
+      field("min_ram_gib").value = "96";
+      field("save_default").checked = true;
+      submit();
+      await settle();
+      expect(calls.map((c) => c.url)).toEqual(["/api/devbox/quote-defaults", "/api/devbox/proposals"]);
+      expect(JSON.parse(calls[0]!.body)).toEqual({ minRamGiB: 96, minCpus: 4, maxHourlyUsd: 0.3125, locations: ["fsn1", "nbg1", "hel1"], preferFast: false });
+      expect(JSON.parse(calls[1]!.body)).toEqual({ quote: { minRamGiB: 96 } });
+      expect(field("save_default").checked).toBe(false);
+    });
+
+    test("nothing matching shows a note and the closest listings, not an error, and Use these specs fills the form", async () => {
+      const spec = (productId: string, ramGiB: number, cpus: number, location: string, hourlyUsd: number) => ({
+        provider: "hetzner_auction", productId, location, cpus, ramGiB, diskGB: 1024, hourlyUsd, monthlyUsd: 0, bootEstMin: 15,
+      });
+      reply = async () => new Response(JSON.stringify({
+        proposalId: "", provider: "", cpus: 0, ramGiB: 0, hourlyUsd: 0, estTotalUsd: 0, idleTimeoutMin: 0, hardLifetimeMin: 0,
+        spendCapUsd: 0, triggerReason: "", expiresAt: "",
+        limits: { minRamGiB: 128, minCpus: 4, maxHourlyUsd: 0.3125, locations: ["fsn1", "nbg1", "hel1"], preferFast: false },
+        matches: [],
+        closest: [spec("1000006", 64, 12, "fsn1", 0.2356), spec("1000007", 64, 16, "hel1", 0.2749), spec("1000004", 128, 32, "nbg1", 0.5236)],
+        note: "No auction listing matches these specs right now",
+      }), { status: 200 });
+      stream().emit("devboxes", payload([], { propose_defaults: DEFAULTS }));
+      submit();
+      await settle();
+      const msg = section.querySelector<HTMLElement>(".dbx-propose-msg")!;
+      expect(msg.classList.contains("is-err")).toBe(false);
+      expect(section.querySelector(".dbx-error, [role=alert]")).toBeNull();
+      expect(text(".dbx-nomatch")).toContain("No auction listing matches these specs right now");
+      const items = [...section.querySelectorAll<HTMLElement>(".dbx-nomatch li")];
+      expect(items).toHaveLength(3);
+      expect(items[0]!.textContent).toContain("64 GB");
+      expect(items[0]!.textContent).toContain("12 threads");
+      expect(items[0]!.textContent).toContain("fsn1");
+      expect(items[0]!.textContent).toContain("$0.2356/h");
+      expect(section.querySelector(".dbx-proposal")).toBeNull();
+
+      items[2]!.querySelector<HTMLButtonElement>("button.dbx-use-specs")!.click();
+      expect(field("min_ram_gib").value).toBe("128");
+      expect(field("min_cpus").value).toBe("32");
+      expect(field("max_hourly_usd").value).toBe("0.5236");
+      expect(loc("nbg1").checked).toBe(true);
+
+      // the next proposal that matches clears the note
+      reply = async () => new Response(JSON.stringify(proposed), { status: 200 });
+      submit();
+      await settle();
+      expect(JSON.parse(calls[1]!.body)).toEqual({ quote: { minRamGiB: 128, minCpus: 32, maxHourlyUsd: 0.5236 } });
+      expect(section.querySelector<HTMLElement>(".dbx-nomatch")!.hidden).toBe(true);
+    });
+
+    test("an auction it cannot reach is an error that says to try again", async () => {
+      reply = async () => new Response("could not reach the devbox auction (hetzner_auction): robot answered 503; try again in a minute\n", { status: 502 });
+      stream().emit("devboxes", payload([], { propose_defaults: DEFAULTS }));
+      submit();
+      await settle();
+      const msg = section.querySelector<HTMLElement>(".dbx-propose-msg")!;
+      expect(msg.classList.contains("is-err")).toBe(true);
+      expect(msg.textContent).toContain("try again");
+    });
+
+    test("a proposal card shows the specs and price it asked for", () => {
+      const pr = proposal();
+      pr.spec_json.limits = { minRamGiB: 128, minCpus: 4, maxHourlyUsd: 0.5, locations: ["fsn1"], preferFast: true };
+      stream().emit("devboxes", payload([], { proposals: [pr] }));
+      expect(text(".dbx-proposal .dbx-asked")).toBe("Asked for ≥128 GB · ≥4 threads · ≤$0.50/h · fsn1 · fastest CPU");
+    });
+
     test("unconfigured autoscaling (503) says so", async () => {
       reply = async () => new Response("devbox autoscaling is not configured on this server\n", { status: 503 });
       stream().emit("devboxes", payload([]));

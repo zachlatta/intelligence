@@ -1,5 +1,13 @@
 [
   {
+    "id": "devbox-propose-specs",
+    "released": "2026-12-21",
+    "title": "Devboxes: choose a burst devbox's specs and price, and see the closest listings when none match",
+    "summary": "The Propose burst devbox form on Hosts (/hosts#devboxes) now takes a minimum RAM, minimum CPU threads, a maximum price per hour (also shown for the box's whole lifetime), the locations (fsn1, nbg1, hel1) and a Fastest CPU under the ceiling option. Fields left empty keep the defaults shown as placeholders, and Save as my default keeps your choices for later proposals. When no auction listing matches, you see a note and the closest listings instead of an error, each with Use these specs to fill the form. A proposal's card shows the specs and price it asked for.",
+    "media": "devbox-propose-specs.png",
+    "mediaAlt": "The Devboxes section of a local Hosts page with throwaway data. Below the owner/repo and /path fields are RAM ≥ 512 GiB, Threads ≥ 4, Max $ 0.3125 per hour ($2.50 per 8h), fsn1, nbg1 and hel1 ticked, Fastest CPU under the ceiling and Save as my default boxes, and the Propose burst devbox button. Below it a neutral note: No auction listing matches these specs right now (≥512 GB · ≥4 threads · ≤$0.3125/h · fsn1, nbg1, hel1). The closest listings: 64 GB · 12 threads in fsn1 at $0.2356/h and 128 GB · 32 threads in nbg1 at $0.2987/h, each with a Use these specs button."
+  },
+  {
     "id": "bot-chat-plain-enter",
     "released": "2026-12-21",
     "title": "Bots: plain Enter sends your chat message",

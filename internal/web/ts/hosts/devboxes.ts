@@ -4,14 +4,26 @@
 // provisioning step, an hourly accrual, a resource report from a box, or a run starting or ending.
 // Between events a one-second timer only moves the countdowns; nothing here polls.
 
-import { addDevboxRepo, approveDevboxProposal, denyDevboxProposal, proposeDevbox, verifyDevbox } from "../api/devboxes";
+import {
+  addDevboxRepo,
+  approveDevboxProposal,
+  denyDevboxProposal,
+  proposeDevbox,
+  saveDevboxQuoteDefaults,
+  verifyDevbox,
+} from "../api/devboxes";
 import { openSSEStream, type SSEStream } from "../api/sse";
 import type {
   DevboxesPayload,
   DevboxesSSEEventMap,
   DevboxEventView,
   DevboxProposalView,
+  DevboxProposeDefaults,
+  DevboxQuoteOverrides,
+  DevboxQuoteRequest,
+  DevboxSpec,
   DevboxView,
+  ProposeDevboxRequest,
   ProposeDevboxResponse,
 } from "../api/types.gen";
 import { esc, gb } from "../lib/format";
@@ -70,6 +82,22 @@ function t(iso: string | null | undefined): number | null {
 
 function usd(v: number): string {
   return `$${(Number.isFinite(v) ? v : 0).toFixed(2)}`;
+}
+
+/** A price ceiling: up to four decimals, at least two ($0.3125, $0.50). */
+function price(v: number): string {
+  return `$${(Number.isFinite(v) ? v : 0).toFixed(4).replace(/0{1,2}$/, "")}`;
+}
+
+/** What a quote asked for: ≥128 GB · ≥4 threads · ≤$0.31/h · fsn1, nbg1 · fastest CPU. */
+function askedText(q: DevboxQuoteRequest): string {
+  return [
+    `≥${q.minRamGiB} GB`,
+    q.minCpus > 0 ? `≥${q.minCpus} threads` : "",
+    `≤${price(q.maxHourlyUsd)}/h`,
+    (q.locations ?? []).join(", "),
+    q.preferFast ? "fastest CPU" : "",
+  ].filter(Boolean).join(" · ");
 }
 
 function words(s: string): string {
@@ -300,6 +328,7 @@ export function proposalHTML(p: DevboxProposalView): string {
     `<span class="meta">${esc(words(p.provider))}</span>` +
     (expires !== null ? live("dbx-age meta", expires, "until", "expires in {}") : "") + `</div>` +
     `<p class="dbx-now"><b>${esc(size)}</b> · ${esc(limits)}</p>` +
+    (spec?.limits ? `<p class="dbx-asked meta">Asked for ${esc(askedText(spec.limits))}</p>` : "") +
     (p.trigger_reason ? `<p class="dbx-reason">${esc(p.trigger_reason)}</p>` : "") +
     (repos.length ? `<p class="meta">Repositories: ${esc(repos.join(", "))}</p>` : "") +
     `<div class="dbx-actions"><button type="button" class="btn sm primary dbx-approve" data-proposal-id="${id}">Approve</button>` +
@@ -315,7 +344,7 @@ export function proposalFromResponse(r: ProposeDevboxResponse, createdAt: string
     provider: r.provider,
     spec_json: {
       provider: r.provider, productId: "", location: "", cpus: r.cpus, ramGiB: r.ramGiB, diskGB: 0,
-      hourlyUsd: r.hourlyUsd, monthlyUsd: 0, bootEstMin: 0,
+      hourlyUsd: r.hourlyUsd, monthlyUsd: 0, bootEstMin: 0, limits: r.limits ?? null,
     },
     hourly_usd: r.hourlyUsd,
     est_hours: r.hourlyUsd > 0 ? r.estTotalUsd / r.hourlyUsd : 0,
@@ -330,12 +359,42 @@ export function proposalFromResponse(r: ProposeDevboxResponse, createdAt: string
   };
 }
 
-/** The form that asks for a burst devbox now. It sits outside the list the stream re-renders. */
+/**
+ * The form that asks for a burst devbox now. It sits outside the list the stream re-renders. The
+ * spec fields are empty with the defaults as placeholders: an empty one keeps the default.
+ */
 const PROPOSE_FORM =
   `<input type="text" name="repo" placeholder="owner/repo (optional)" aria-label="Repository to clone (optional)" autocomplete="off">` +
   `<input type="text" name="directory" placeholder="/path (optional)" aria-label="Target directory (optional)" autocomplete="off">` +
+  `<div class="dbx-specs" role="group" aria-label="Specs and price">` +
+  `<label>RAM ≥ <input type="number" name="min_ram_gib" min="1" step="1" inputmode="numeric" aria-label="Minimum RAM (GiB)"> GiB</label>` +
+  `<label>Threads ≥ <input type="number" name="min_cpus" min="1" step="1" inputmode="numeric" aria-label="Minimum CPU threads"></label>` +
+  `<label>Max $ <input type="number" name="max_hourly_usd" min="0" step="any" inputmode="decimal" aria-label="Maximum price (USD per hour)">/h</label>` +
+  `<span class="dbx-per-lifetime meta"></span>` +
+  `<span class="dbx-locs" role="group" aria-label="Locations"></span>` +
+  `<label><input type="checkbox" name="prefer_fast"> Fastest CPU under the ceiling</label>` +
+  `<label><input type="checkbox" name="save_default"> Save as my default</label>` +
+  `</div>` +
   `<button type="submit" class="btn sm primary">Propose burst devbox</button>` +
-  `<span class="dbx-propose-msg meta" role="status"></span>`;
+  `<span class="dbx-propose-msg meta" role="status"></span>` +
+  `<div class="dbx-nomatch" role="status" hidden></div>`;
+
+const KNOWN_LOCATIONS = ["fsn1", "nbg1", "hel1"];
+
+/** The closest listings to a quote nothing met, each with Use these specs. */
+function noMatchHTML(r: ProposeDevboxResponse): string {
+  const note = r.note || "No auction listing matches these specs right now";
+  const asked = r.limits ? ` (${askedText(r.limits)})` : "";
+  const closest = r.closest ?? [];
+  if (closest.length === 0) {
+    return `<p>${esc(note)}${esc(asked)}, and none comes close. Try a higher price or more locations.</p>`;
+  }
+  const items = closest.map((c: DevboxSpec) =>
+    `<li><b>${esc(`${c.ramGiB} GB · ${c.cpus} threads`)}</b> · ${esc(c.location)} · ${esc(price(c.hourlyUsd))}/h ` +
+    `<button type="button" class="btn sm dbx-use-specs" data-ram="${c.ramGiB}" data-cpus="${c.cpus}" ` +
+    `data-price="${c.hourlyUsd}" data-location="${esc(c.location)}">Use these specs</button></li>`);
+  return `<p>${esc(note)}${esc(asked)}. The closest listings:</p><ul>${items.join("")}</ul>`;
+}
 
 function monthHTML(p: DevboxesPayload): string {
   if (p.month_budget_usd <= 0) return p.month_spent_usd > 0 ? `This month: ${usd(p.month_spent_usd)}` : "";
@@ -359,6 +418,117 @@ export function mountDevboxes(section: HTMLElement, opts: DevboxesOptions = {}):
   }
   const proposeForm = form;
   let proposing = false;
+  let defaults: DevboxProposeDefaults | null = null;
+  const input = (name: string): HTMLInputElement | null => proposeForm.querySelector<HTMLInputElement>(`input[name="${name}"]`);
+  const noMatch = proposeForm.querySelector<HTMLElement>(".dbx-nomatch");
+  const locBox = proposeForm.querySelector<HTMLElement>(".dbx-locs");
+  // the location and fastest-CPU boxes follow the defaults until someone changes one
+  let locsTouched = false;
+  let fastTouched = false;
+
+  const perLifetime = (): void => {
+    const out = proposeForm.querySelector<HTMLElement>(".dbx-per-lifetime");
+    if (!out || !defaults) return;
+    const typed = Number((input("max_hourly_usd")?.value ?? "").trim());
+    const hourly = typed > 0 ? typed : defaults.defaults.maxHourlyUsd;
+    const hours = defaults.hard_lifetime_min / 60;
+    out.textContent = `${usd(hourly * hours)} per ${durationText(defaults.hard_lifetime_min * 60000).replace(/ 00m$/, "")}`;
+  };
+
+  const showDefaults = (d: DevboxProposeDefaults | null | undefined): void => {
+    if (!d?.defaults) return;
+    defaults = d;
+    const q = d.defaults;
+    const ram = input("min_ram_gib");
+    const cpus = input("min_cpus");
+    const max = input("max_hourly_usd");
+    if (ram) ram.placeholder = String(q.minRamGiB);
+    if (cpus) cpus.placeholder = String(q.minCpus);
+    if (max) {
+      max.placeholder = String(q.maxHourlyUsd);
+      max.max = String(d.max_hourly_limit_usd);
+      max.title = `At most ${price(d.max_hourly_limit_usd)}/h`;
+    }
+    const all = d.locations?.length ? d.locations : KNOWN_LOCATIONS;
+    if (locBox && locBox.dataset.locations !== all.join(",")) {
+      locBox.dataset.locations = all.join(",");
+      locBox.innerHTML = all.map((l) => `<label><input type="checkbox" name="location" value="${esc(l)}"> ${esc(l)}</label>`).join("");
+      locsTouched = false;
+    }
+    if (!locsTouched) {
+      for (const box of proposeForm.querySelectorAll<HTMLInputElement>('input[name="location"]')) box.checked = q.locations.includes(box.value);
+    }
+    const fast = input("prefer_fast");
+    if (fast && !fastTouched) fast.checked = q.preferFast;
+    perLifetime();
+  };
+
+  const checkedLocations = (): string[] =>
+    [...proposeForm.querySelectorAll<HTMLInputElement>('input[name="location"]')].filter((b) => b.checked).map((b) => b.value);
+
+  /** The quote the form asks for: each field that differs from the defaults, or an error. */
+  const readQuote = (): { quote: DevboxQuoteOverrides; full: DevboxQuoteOverrides } | string => {
+    const q: DevboxQuoteOverrides = {};
+    const d = defaults?.defaults;
+    const whole = (name: string, what: string): number | null | string => {
+      const v = (input(name)?.value ?? "").trim();
+      if (!v) return null;
+      const n = Number(v);
+      return Number.isInteger(n) && n > 0 ? n : `${what} must be a whole number above 0.`;
+    };
+    const ram = whole("min_ram_gib", "Minimum RAM");
+    if (typeof ram === "string") return ram;
+    if (ram !== null) q.minRamGiB = ram;
+    const cpus = whole("min_cpus", "Minimum CPU threads");
+    if (typeof cpus === "string") return cpus;
+    if (cpus !== null) q.minCpus = cpus;
+    const maxRaw = (input("max_hourly_usd")?.value ?? "").trim();
+    if (maxRaw) {
+      const n = Number(maxRaw);
+      const limit = defaults?.max_hourly_limit_usd ?? 0;
+      if (!(n > 0) || (limit > 0 && n > limit)) {
+        return limit > 0 ? `Maximum price must be above $0 and at most ${price(limit)}/h.` : "Maximum price must be above $0.";
+      }
+      q.maxHourlyUsd = n;
+    }
+    const locs = checkedLocations();
+    if (proposeForm.querySelector('input[name="location"]') && locs.length === 0) return "Pick at least one location.";
+    const sameLocs = d ? locs.length === d.locations.length && locs.every((l) => d.locations.includes(l)) : locs.length === 0;
+    if (!sameLocs) q.locations = locs;
+    const fast = input("prefer_fast")?.checked ?? false;
+    if (fast !== (d?.preferFast ?? false)) q.preferFast = fast;
+    const full: DevboxQuoteOverrides = {
+      minRamGiB: q.minRamGiB ?? d?.minRamGiB, minCpus: q.minCpus ?? d?.minCpus, maxHourlyUsd: q.maxHourlyUsd ?? d?.maxHourlyUsd,
+      locations: locs.length ? locs : d?.locations, preferFast: fast,
+    };
+    return { quote: q, full };
+  };
+
+  const onFormInput = (ev: Event): void => {
+    const el = ev.target as HTMLInputElement | null;
+    if (el?.name === "location") locsTouched = true;
+    if (el?.name === "prefer_fast") fastTouched = true;
+    if (el?.name === "max_hourly_usd") perLifetime();
+  };
+
+  const onUseSpecs = (ev: Event): void => {
+    const btn = (ev.target as HTMLElement | null)?.closest<HTMLButtonElement>("button.dbx-use-specs");
+    if (!btn) return;
+    const set = (name: string, v: string | undefined): void => {
+      const el = input(name);
+      if (el && v) el.value = v;
+    };
+    set("min_ram_gib", btn.dataset.ram);
+    set("min_cpus", btn.dataset.cpus);
+    set("max_hourly_usd", btn.dataset.price);
+    const where = proposeForm.querySelector<HTMLInputElement>(`input[name="location"][value="${CSS.escape(btn.dataset.location ?? "")}"]`);
+    if (where && !where.checked) {
+      where.checked = true;
+      locsTouched = true;
+    }
+    perLifetime();
+    proposeForm.querySelector<HTMLButtonElement>('button[type="submit"]')?.focus();
+  };
   // the last payload the stream sent, to re-render with a new proposal before its next event
   let last: DevboxesPayload | null = null;
 
@@ -504,12 +674,35 @@ export function mountDevboxes(section: HTMLElement, opts: DevboxesOptions = {}):
       say("Name a repository for that directory, or leave both empty.", true);
       return;
     }
+    const read = readQuote();
+    if (typeof read === "string") {
+      say(read, true);
+      return;
+    }
+    const save = input("save_default");
     proposing = true;
     if (btn) btn.disabled = true;
     proposeForm.setAttribute("aria-busy", "true");
-    say("Quoting a server… this can take a few seconds.", false);
+    if (noMatch) noMatch.hidden = true;
     try {
-      const r = await proposeDevbox(repo ? { repos: [directory ? { repo, directory } : { repo }] } : {});
+      if (save?.checked) {
+        say("Saving your default specs…", false);
+        showDefaults(await saveDevboxQuoteDefaults(read.full));
+        save.checked = false;
+      }
+      say("Quoting a server… this can take a few seconds.", false);
+      const req: ProposeDevboxRequest = repo ? { repos: [directory ? { repo, directory } : { repo }] } : {};
+      if (Object.keys(read.quote).length > 0) req.quote = read.quote;
+      const r = await proposeDevbox(req);
+      if (!r.proposalId && Array.isArray(r.matches) && r.matches.length === 0) {
+        // Nothing meets the specs right now: an answer, not an error.
+        say("", false);
+        if (noMatch) {
+          noMatch.innerHTML = noMatchHTML(r);
+          noMatch.hidden = false;
+        }
+        return;
+      }
       if (repoIn) repoIn.value = "";
       if (dirIn) dirIn.value = "";
       say(`Proposed ${r.cpus}c · ${r.ramGiB} GB at ${usd(r.hourlyUsd)}/h. Approve it below to provision it.`, false);
@@ -530,6 +723,9 @@ export function mountDevboxes(section: HTMLElement, opts: DevboxesOptions = {}):
   list.addEventListener("submit", onSubmit);
   list.addEventListener("click", onClick);
   proposeForm.addEventListener("submit", onPropose);
+  proposeForm.addEventListener("input", onFormInput);
+  proposeForm.addEventListener("change", onFormInput);
+  proposeForm.addEventListener("click", onUseSpecs);
 
   const render = (p: DevboxesPayload): void => {
     captureDrafts();
@@ -537,6 +733,7 @@ export function mountDevboxes(section: HTMLElement, opts: DevboxesOptions = {}):
     const proposals = Array.isArray(p.proposals) ? p.proposals : [];
     section.hidden = !p.configured && boxes.length === 0 && proposals.length === 0;
     proposeForm.hidden = !p.configured;
+    showDefaults(p.propose_defaults);
     if (month) {
       const frac = p.month_budget_usd > 0 ? p.month_spent_usd / p.month_budget_usd : 0;
       month.innerHTML = esc(monthHTML(p)) + (p.month_budget_usd > 0 ? bar(frac, frac >= 0.8 ? "full" : frac >= 0.5 ? "near" : "ok") : "");
@@ -576,6 +773,9 @@ export function mountDevboxes(section: HTMLElement, opts: DevboxesOptions = {}):
       list.removeEventListener("submit", onSubmit);
       list.removeEventListener("click", onClick);
       proposeForm.removeEventListener("submit", onPropose);
+      proposeForm.removeEventListener("input", onFormInput);
+      proposeForm.removeEventListener("change", onFormInput);
+      proposeForm.removeEventListener("click", onUseSpecs);
       stream?.close();
       stream = null;
     },

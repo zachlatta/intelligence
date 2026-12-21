@@ -43,7 +43,7 @@ func TestReadinessGateBlocksUntilProvidersGitAndReposPass(t *testing.T) {
 		SSHAuthorizedKeys: []string{fleetKey},
 		Now:               func() time.Time { return now },
 	}
-	spec, err := fp.Quote(ctx, 64, 6, false)
+	spec, err := fp.Quote(ctx, devbox.QuoteRequest{MinRAMGiB: 64, MinCPUs: 6})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -312,7 +312,7 @@ func TestReadinessGateCatchesModelCatalogDrift(t *testing.T) {
 		Providers: map[string]devbox.Provider{"hetzner_auction": fp},
 		Now:       func() time.Time { return now },
 	}
-	spec, err := fp.Quote(ctx, 64, 6, false)
+	spec, err := fp.Quote(ctx, devbox.QuoteRequest{MinRAMGiB: 64, MinCPUs: 6})
 	if err != nil {
 		t.Fatal(err)
 	}

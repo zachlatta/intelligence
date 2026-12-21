@@ -1,7 +1,9 @@
 """Headless check of the Propose burst devbox button on /hosts#devboxes (TestDevboxProposeBrowser).
 
-Arguments: base URL, cookie name, cookie value, output directory. It loads /hosts#devboxes, fills
-a repository, clicks Propose burst devbox and waits for the pending proposal's card with Approve
+Arguments: base URL, cookie name, cookie value, output directory. It loads /hosts#devboxes, checks
+the spec and price fields, asks for 512 GiB (more than any listing) and waits for the no-match note
+with the closest listings (saving devbox-propose-nomatch.png), clicks Use these specs, fills a
+repository, clicks Propose burst devbox and waits for the pending proposal's card with Approve
 and Deny. It saves devbox-propose.png of the Devboxes section, then clicks Propose again and waits
 for the conflict (one proposal at a time) to show inline. It never clicks Approve. Any script
 error fails it. Exit 77 skips.
@@ -59,6 +61,40 @@ with sync_playwright() as p:
     if page.locator(".dbx-proposal").count() != 0:
         print("FAIL: a proposal shows before Propose")
         sys.exit(1)
+    for name in ("min_ram_gib", "min_cpus", "max_hourly_usd", "prefer_fast", "save_default"):
+        if not form.locator(f'input[name="{name}"]').is_visible():
+            print(f"FAIL: the {name} field is not visible")
+            sys.exit(1)
+    if form.locator('input[name="location"]').count() != 3:
+        print("FAIL: want three location boxes")
+        sys.exit(1)
+    if form.locator('input[name="min_ram_gib"]').get_attribute("placeholder") != "64":
+        print("FAIL: RAM placeholder is not the default 64")
+        sys.exit(1)
+
+    # More RAM than any listing has: a note and the closest listings, not an error.
+    form.locator('input[name="min_ram_gib"]').fill("512")
+    form.locator('button[type="submit"]').click()
+    nomatch = form.locator(".dbx-nomatch")
+    nomatch.wait_for(state="visible", timeout=15000)
+    if "No auction listing matches these specs right now" not in nomatch.inner_text():
+        print(f"FAIL: no-match note says {nomatch.inner_text()!r}")
+        sys.exit(1)
+    if nomatch.locator("li").count() != 2 or page.locator(".dbx-propose-msg.is-err").count() != 0:
+        print("FAIL: want two closest listings and no error")
+        sys.exit(1)
+    if page.locator(".dbx-proposal").count() != 0:
+        print("FAIL: a no-match made a proposal")
+        sys.exit(1)
+    section = page.locator("#devboxes")
+    section.scroll_into_view_if_needed()
+    page.wait_for_timeout(300)
+    section.screenshot(path=os.path.join(out_dir, "devbox-propose-nomatch.png"))
+    nomatch.locator("li").nth(1).locator("button.dbx-use-specs").click()
+    if form.locator('input[name="min_ram_gib"]').input_value() != "128":
+        print("FAIL: Use these specs did not fill the RAM")
+        sys.exit(1)
+
     form.locator('input[name="repo"]').fill("acme/app")
     form.locator('button[type="submit"]').click()
     card = page.locator(".dbx-proposal")
@@ -70,11 +106,16 @@ with sync_playwright() as p:
     if "acme/app" not in card.inner_text():
         print("FAIL: the card does not name acme/app")
         sys.exit(1)
+    if "Asked for ≥128 GB" not in card.inner_text():
+        print(f"FAIL: the card does not show the specs asked for: {card.inner_text()!r}")
+        sys.exit(1)
+    if not nomatch.is_hidden():
+        print("FAIL: the no-match note stays after a proposal")
+        sys.exit(1)
     msg = form.locator(".dbx-propose-msg")
     if "Proposed" not in msg.inner_text():
         print(f"FAIL: status says {msg.inner_text()!r}")
         sys.exit(1)
-    section = page.locator("#devboxes")
     section.scroll_into_view_if_needed()
     page.wait_for_timeout(300)
     section.screenshot(path=os.path.join(out_dir, "devbox-propose.png"))

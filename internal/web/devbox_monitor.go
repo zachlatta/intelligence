@@ -31,6 +31,8 @@ type devboxesPayload struct {
 	// approves or denies one (POST /api/devbox/proposals/{id}/approve or /deny).
 	Proposals []devboxProposalView `json:"proposals"`
 	Boxes     []devboxView         `json:"boxes"`
+	// ProposeDefaults fills the propose form; nil when the server proposes no devboxes.
+	ProposeDefaults *devboxProposeDefaults `json:"propose_defaults,omitempty"`
 }
 
 // devboxProposalView is a devbox_proposal_status row; spec_json decodes to the quoted Spec.
@@ -142,7 +144,7 @@ FROM (
 	LIMIT 30
 ) x`
 
-func (a *app) devboxesPayload(ctx context.Context, p *pgxpool.Pool) (devboxesPayload, error) {
+func (a *app) devboxesPayload(ctx context.Context, p *pgxpool.Pool, accountID int64) (devboxesPayload, error) {
 	out := devboxesPayload{Configured: a.devboxRec != nil, Proposals: []devboxProposalView{}, Boxes: []devboxView{}}
 	var raw []byte
 	if err := p.QueryRow(ctx, devboxProposalsQuery).Scan(&raw); err != nil {
@@ -160,6 +162,13 @@ func (a *app) devboxesPayload(ctx context.Context, p *pgxpool.Pool) (devboxesPay
 	if a.devboxRec != nil {
 		out.MonthBudgetUSD = a.devboxRec.MonthlyBudget()
 	}
+	if a.devboxDet != nil {
+		d, err := a.devboxDet.ProposeDefaults(ctx, accountID)
+		if err != nil {
+			return out, err
+		}
+		out.ProposeDefaults = proposeDefaultsView(d)
+	}
 	monthStart := time.Now().UTC()
 	monthStart = time.Date(monthStart.Year(), monthStart.Month(), 1, 0, 0, 0, 0, time.UTC)
 	if err := p.QueryRow(ctx, `SELECT coalesce(sum(accrued_usd), 0)::double precision FROM devbox_instances
@@ -172,7 +181,7 @@ func (a *app) devboxesPayload(ctx context.Context, p *pgxpool.Pool) (devboxesPay
 // devboxesGet is GET /api/devboxes.
 func (a *app) devboxesGet(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		p, err := a.devboxesPayload(r.Context(), v.pool)
+		p, err := a.devboxesPayload(r.Context(), v.pool, v.acct.ID)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
@@ -229,7 +238,7 @@ func (a *app) devboxesStream(v viewer) http.HandlerFunc {
 		}
 		var last string
 		send := func() error {
-			p, err := a.devboxesPayload(ctx, v.pool)
+			p, err := a.devboxesPayload(ctx, v.pool, v.acct.ID)
 			if err != nil {
 				return err
 			}

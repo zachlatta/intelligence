@@ -479,6 +479,7 @@ export interface DevboxReadinessReport {
 
 export interface ProposeDevboxRequest {
   repos?: DevboxRepoSpec[];
+  quote?: DevboxQuoteOverrides | null;
 }
 
 export interface ProposeDevboxResponse {
@@ -494,6 +495,34 @@ export interface ProposeDevboxResponse {
   triggerReason: string;
   repos?: DevboxRepoSpec[];
   expiresAt: string;
+  limits: DevboxQuoteRequest;
+  matches: DevboxSpec[];
+  closest: DevboxSpec[];
+  note?: string;
+}
+
+export interface DevboxQuoteOverrides {
+  minRamGiB?: number | null;
+  minCpus?: number | null;
+  maxHourlyUsd?: number | null;
+  locations?: string[];
+  preferFast?: boolean | null;
+}
+
+export interface DevboxQuoteRequest {
+  minRamGiB: number;
+  minCpus: number;
+  maxHourlyUsd: number;
+  locations: string[];
+  preferFast: boolean;
+}
+
+export interface DevboxProposeDefaults {
+  defaults: DevboxQuoteRequest;
+  saved: boolean;
+  max_hourly_limit_usd: number;
+  locations: string[];
+  hard_lifetime_min: number;
 }
 
 export interface ApproveDevboxProposalRequest {
@@ -542,6 +571,7 @@ export interface DevboxesPayload {
   month_budget_usd: number;
   proposals: DevboxProposalView[];
   boxes: DevboxView[];
+  propose_defaults?: DevboxProposeDefaults | null;
 }
 
 export interface DevboxSpec {
@@ -554,6 +584,7 @@ export interface DevboxSpec {
   hourlyUsd: number;
   monthlyUsd: number;
   bootEstMin: number;
+  limits?: DevboxQuoteRequest | null;
 }
 
 export interface DevboxProposalView {

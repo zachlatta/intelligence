@@ -15,6 +15,7 @@ func (a *app) devboxRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/devbox/proposals", a.write(a.devboxPropose))
 	mux.HandleFunc("POST /api/devbox/proposals/{id}/approve", a.write(a.devboxProposalApprove))
 	mux.HandleFunc("POST /api/devbox/proposals/{id}/deny", a.write(a.devboxProposalDeny))
+	mux.HandleFunc("POST /api/devbox/quote-defaults", a.write(a.devboxQuoteDefaultsSave))
 	mux.HandleFunc("GET /api/devboxes", a.read(a.devboxesGet))
 	mux.HandleFunc("GET /api/devboxes/stream", a.read(a.devboxesStream))
 	mux.HandleFunc("POST /api/devboxes/{id}/repos", a.devboxAddRepoRoute)
@@ -116,15 +117,37 @@ func (a *app) devboxPropose(v viewer) http.HandlerFunc {
 			http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
 			return
 		}
-		p, err := a.devboxDet.ProposeWithOpts(r.Context(), v.acct.ID, v.acct.Username, devbox.ProposeOpts{
-			Repos: req.Repos,
-		})
+		opts := devbox.ProposeOpts{Repos: req.Repos}
+		if req.Quote != nil {
+			opts.Quote = *req.Quote
+		}
+		p, err := a.devboxDet.ProposeWithOpts(r.Context(), v.acct.ID, v.acct.Username, opts)
+		w.Header().Set("Content-Type", "application/json")
+		if nl := (*devbox.NoListingError)(nil); errors.As(err, &nl) {
+			// Nothing meets the specs right now: an answer, not a failure.
+			closest := nl.Closest
+			if closest == nil {
+				closest = []devbox.Spec{}
+			}
+			_ = json.NewEncoder(w).Encode(proposeDevboxResponse{
+				Limits: nl.Request, Matches: []devbox.Spec{}, Closest: closest,
+				Note: "No auction listing matches these specs right now",
+			})
+			return
+		}
 		if err != nil {
+			w.Header().Del("Content-Type")
 			devboxHTTPError(w, err)
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
+		var limits devbox.QuoteRequest
+		if p.Spec.Limits != nil {
+			limits = *p.Spec.Limits
+		}
 		_ = json.NewEncoder(w).Encode(proposeDevboxResponse{
+			Limits:          limits,
+			Matches:         []devbox.Spec{p.Spec},
+			Closest:         []devbox.Spec{},
 			ProposalID:      p.ID,
 			Provider:        p.Provider,
 			CPUs:            p.Spec.CPUs,
@@ -279,8 +302,47 @@ func (a *app) devboxVerify(accountID int64) http.HandlerFunc {
 	}
 }
 
+// devboxQuoteDefaultsSave saves the account's quote defaults (devbox_quote_defaults): each set
+// field replaces the server's default for its later proposals; an empty body clears them. It
+// answers with the propose form's defaults as they now are.
+func (a *app) devboxQuoteDefaultsSave(v viewer) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if a.devboxDet == nil {
+			http.Error(w, "devbox autoscaling is not configured on this server", http.StatusServiceUnavailable)
+			return
+		}
+		var req devbox.QuoteOverrides
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&req); err != nil {
+			http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		if err := a.devboxDet.SaveQuoteDefaults(r.Context(), v.acct.ID, v.acct.Username, req); err != nil {
+			devboxHTTPError(w, err)
+			return
+		}
+		d, err := a.devboxDet.ProposeDefaults(r.Context(), v.acct.ID)
+		if err != nil {
+			devboxHTTPError(w, err)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(proposeDefaultsView(d))
+	}
+}
+
+func proposeDefaultsView(d devbox.ProposeDefaults) *devboxProposeDefaults {
+	return &devboxProposeDefaults{Defaults: d.Defaults, Saved: d.Saved, MaxHourlyLimitUSD: d.MaxHourlyLimitUSD,
+		Locations: d.Locations, HardLifetimeMin: d.HardLifetimeMin}
+}
+
 func devboxHTTPError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, devbox.ErrAuctionUnreachable):
+		http.Error(w, err.Error()+"; try again in a minute", http.StatusBadGateway)
+	case errors.Is(err, devbox.ErrInvalidQuote):
+		http.Error(w, err.Error(), http.StatusBadRequest)
 	case errors.Is(err, devbox.ErrProposalNotFound),
 		errors.Is(err, devbox.ErrDevboxNotFound):
 		http.Error(w, err.Error(), http.StatusNotFound)

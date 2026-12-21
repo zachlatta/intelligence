@@ -94,6 +94,8 @@ type Proposal struct {
 // ProposeOpts carries optional caller-specified fields when proposing a devbox by hand.
 type ProposeOpts struct {
 	Repos []RepoSpec
+	// Quote overrides the account's saved quote defaults (and the env's) for this one proposal.
+	Quote QuoteOverrides
 }
 
 // ApprovalOpts carries optional human-edited guardrails and repositories submitted when approving a proposal.
@@ -335,6 +337,7 @@ func (d *Detector) detectAccount(ctx context.Context, prov Provider, accountID i
 type byHand struct {
 	by    string
 	repos []RepoSpec
+	quote QuoteOverrides // normalized
 }
 
 // Propose quotes and records a pending proposal now, for a person (by) who asked for one: the
@@ -358,8 +361,122 @@ func (d *Detector) ProposeWithOpts(ctx context.Context, accountID int64, by stri
 			return Proposal{}, err
 		}
 	}
-	p, _, err := d.propose(ctx, prov, accountID, d.now(), &byHand{by: by, repos: repos})
+	quote, err := opts.Quote.Normalize(prov.QuoteBounds())
+	if err != nil {
+		return Proposal{}, err
+	}
+	p, _, err := d.propose(ctx, prov, accountID, d.now(), &byHand{by: by, repos: repos, quote: quote})
 	return p, err
+}
+
+// quoteRequest is what a proposal's quote asks for, resolved against the provider's bounds: the
+// proposal's own overrides (by hand), else the account's saved defaults, else the env defaults
+// (the detector's RAM, raised to HeavyRAMGiB once queued runs reach HeavyQueueRuns, and its CPUs).
+func (d *Detector) quoteRequest(ctx context.Context, q queryRunner, b QuoteBounds, accountID int64, queued int, hand *byHand) (QuoteRequest, bool, error) {
+	ramGiB := d.minRAMGiB()
+	if queued >= d.heavyQueueRuns() && d.heavyRAMGiB() > ramGiB {
+		ramGiB = d.heavyRAMGiB()
+	}
+	req := QuoteRequest{MinRAMGiB: ramGiB, MinCPUs: d.minCPUs(), MaxHourlyUSD: b.MaxHourlyUSD, Locations: slices.Clone(b.Locations)}
+	saved, ok, err := loadQuoteDefaults(ctx, q, accountID)
+	if err != nil {
+		return QuoteRequest{}, false, err
+	}
+	if ok {
+		// A saved value out of today's bounds (the env limit fell since) is dropped, not refused.
+		for _, field := range saved.split() {
+			if n, err := field.Normalize(b); err == nil {
+				req = n.Apply(req)
+			}
+		}
+	}
+	if hand != nil {
+		req = hand.quote.Apply(req)
+	}
+	return req.Resolve(b), ok, nil
+}
+
+// ProposeDefaults are what a proposal by hand asks for when it sets nothing itself, and the
+// bounds it may ask within: the Hosts page's propose form shows them.
+type ProposeDefaults struct {
+	Defaults          QuoteRequest
+	Saved             bool // the account has saved defaults (devbox_quote_defaults)
+	MaxHourlyLimitUSD float64
+	Locations         []string
+	HardLifetimeMin   int
+}
+
+// ProposeDefaults returns the account's defaults for a proposal by hand now.
+func (d *Detector) ProposeDefaults(ctx context.Context, accountID int64) (ProposeDefaults, error) {
+	prov, err := d.provider()
+	if err != nil {
+		return ProposeDefaults{}, err
+	}
+	b := prov.QuoteBounds()
+	queued, err := d.queuedRuns(ctx, d.DB, accountID)
+	if err != nil {
+		return ProposeDefaults{}, err
+	}
+	req, saved, err := d.quoteRequest(ctx, d.DB, b, accountID, len(queued), &byHand{})
+	if err != nil {
+		return ProposeDefaults{}, err
+	}
+	return ProposeDefaults{Defaults: req, Saved: saved, MaxHourlyLimitUSD: b.MaxHourlyLimitUSD,
+		Locations: slices.Clone(b.Locations), HardLifetimeMin: d.hardLifetimeMin()}, nil
+}
+
+// SaveQuoteDefaults saves the account's quote defaults (devbox_quote_defaults), each set field in
+// place of the env's for every later proposal; saving none clears them. by names who saved them.
+func (d *Detector) SaveQuoteDefaults(ctx context.Context, accountID int64, by string, o QuoteOverrides) error {
+	prov, err := d.provider()
+	if err != nil {
+		return err
+	}
+	o, err = o.Normalize(prov.QuoteBounds())
+	if err != nil {
+		return err
+	}
+	if o.Empty() {
+		_, err = d.DB.Exec(ctx, `DELETE FROM devbox_quote_defaults WHERE account_id = $1`, accountID)
+	} else {
+		var locs []string
+		if len(o.Locations) > 0 {
+			locs = o.Locations
+		}
+		_, err = d.DB.Exec(ctx, `INSERT INTO devbox_quote_defaults
+			(account_id, min_ram_gib, min_cpus, max_hourly_usd, locations, prefer_fast, updated_at, updated_by)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+			ON CONFLICT (account_id) DO UPDATE SET min_ram_gib = $2, min_cpus = $3, max_hourly_usd = $4,
+				locations = $5, prefer_fast = $6, updated_at = $7, updated_by = $8`,
+			accountID, o.MinRAMGiB, o.MinCPUs, o.MaxHourlyUSD, locs, o.PreferFast, d.now(), by)
+	}
+	if err != nil {
+		return err
+	}
+	d.notifyProposalChanged(ctx, accountID)
+	return nil
+}
+
+func loadQuoteDefaults(ctx context.Context, q queryRunner, accountID int64) (QuoteOverrides, bool, error) {
+	var o QuoteOverrides
+	var locs []string
+	err := q.QueryRow(ctx, `SELECT min_ram_gib, min_cpus, max_hourly_usd, locations, prefer_fast
+		FROM devbox_quote_defaults WHERE account_id = $1`, accountID).
+		Scan(&o.MinRAMGiB, &o.MinCPUs, &o.MaxHourlyUSD, &locs, &o.PreferFast)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return QuoteOverrides{}, false, nil
+	}
+	if err != nil {
+		return QuoteOverrides{}, false, err
+	}
+	o.Locations = locs
+	return o, true, nil
+}
+
+// split is the overrides one field each, so one out of bounds drops alone.
+func (o QuoteOverrides) split() []QuoteOverrides {
+	return []QuoteOverrides{{MinRAMGiB: o.MinRAMGiB}, {MinCPUs: o.MinCPUs}, {MaxHourlyUSD: o.MaxHourlyUSD},
+		{Locations: o.Locations}, {PreferFast: o.PreferFast}}
 }
 
 // eligible is the check before a proposal: the queue threshold for the detector, the guards alone
@@ -382,18 +499,31 @@ func (d *Detector) propose(ctx context.Context, prov Provider, accountID int64, 
 		return Proposal{}, false, err
 	}
 
-	ramGiB := d.minRAMGiB()
-	if len(queued) >= d.heavyQueueRuns() && d.heavyRAMGiB() > ramGiB {
-		ramGiB = d.heavyRAMGiB()
-	}
-	spec, err := prov.Quote(ctx, ramGiB, d.minCPUs(), false)
+	bounds := prov.QuoteBounds()
+	quoteReq, _, err := d.quoteRequest(ctx, d.DB, bounds, accountID, len(queued), hand)
 	if err != nil {
-		return Proposal{}, false, fmt.Errorf("quote %s: %w", prov.Name(), err)
+		return Proposal{}, false, err
+	}
+	spec, err := prov.Quote(ctx, quoteReq)
+	if err != nil {
+		if errors.Is(err, ErrNoListing) {
+			return Proposal{}, false, fmt.Errorf("quote %s: %w", prov.Name(), err)
+		}
+		return Proposal{}, false, fmt.Errorf("%w (%s): %w", ErrAuctionUnreachable, prov.Name(), err)
 	}
 	if spec.Provider == "" {
 		spec.Provider = prov.Name()
 	}
+	if spec.Limits == nil {
+		spec.Limits = &quoteReq
+	}
+	hardMin := d.hardLifetimeMin()
 	spendCap := d.spendCapUSD()
+	// A ceiling above the default one needs a cap that lets the box live out its hard lifetime at
+	// the quoted price (never more than the ceiling's worth, nor the monthly budget).
+	if need := math.Ceil(min(spec.HourlyUSD, spec.Limits.MaxHourlyUSD)*float64(hardMin)/60*100-1e-6) / 100; need > spendCap {
+		spendCap = min(need, d.monthlyBudgetUSD())
+	}
 	if spec.HourlyUSD > spendCap {
 		if hand != nil {
 			return Proposal{}, false, fmt.Errorf("%w ($%.2f/h > $%.2f cap)", ErrBoxSpendCapExceeded, spec.HourlyUSD, spendCap)
@@ -402,7 +532,6 @@ func (d *Detector) propose(ctx context.Context, prov Provider, accountID int64, 
 	}
 
 	idleMin := d.idleTimeoutMin()
-	hardMin := d.hardLifetimeMin()
 	estHours := d.estWorkHours() + float64(idleMin)/60.0
 	if hardHours := float64(hardMin) / 60.0; estHours > hardHours {
 		estHours = hardHours

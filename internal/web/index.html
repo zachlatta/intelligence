@@ -113,6 +113,17 @@
   .dbx-propose-msg { flex-basis: 100%; font-size: 12.5px; }
   .dbx-propose-msg:empty { display: none; }
   .dbx-propose-msg.is-err { color: var(--red); }
+  .dbx-specs { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem .8rem; flex-basis: 100%; font-size: 12.5px; color: var(--muted); }
+  .dbx-specs label { display: inline-flex; align-items: center; gap: .3rem; white-space: nowrap; }
+  .dbx-propose .dbx-specs input[type="number"] { flex: 0 0 5.2rem; width: 5.2rem; }
+  .dbx-propose .dbx-specs input[type="checkbox"] { flex: none; width: auto; margin: 0; }
+  .dbx-locs { display: inline-flex; gap: .55rem; }
+  .dbx-nomatch { flex-basis: 100%; font-size: 12.5px; padding: .5rem .7rem; border: 1px solid var(--line); border-radius: var(--control-radius); background: var(--bg); }
+  .dbx-nomatch[hidden] { display: none; }
+  .dbx-nomatch p { margin: 0 0 .35rem; }
+  .dbx-nomatch ul { margin: 0; padding: 0; list-style: none; display: grid; gap: .3rem; }
+  .dbx-nomatch li { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; }
+  .dbx-asked { margin: .15rem 0 0; font-size: 12.5px; }
   .dbx-steps { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: .25rem; font-size: 12px; }
   .dbx-steps li { display: inline-flex; align-items: center; gap: .3rem; padding: .12rem .5rem .12rem .4rem; border-radius: 999px;
     border: 1px solid var(--line); color: var(--faint); background: var(--bg); }

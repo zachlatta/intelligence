@@ -113,7 +113,7 @@ func TestFakeProviderLifecycle(t *testing.T) {
 	fp := devbox.NewFakeProvider("hetzner_auction")
 	fp.Now = func() time.Time { return now }
 
-	spec, err := fp.Quote(ctx, 64, 6, false)
+	spec, err := fp.Quote(ctx, devbox.QuoteRequest{MinRAMGiB: 64, MinCPUs: 6})
 	if err != nil {
 		t.Fatalf("Quote: %v", err)
 	}
@@ -178,7 +178,7 @@ func TestIdleTeardownAndDraining(t *testing.T) {
 		Now:       func() time.Time { return now },
 	}
 
-	spec, err := fp.Quote(ctx, 64, 6, false)
+	spec, err := fp.Quote(ctx, devbox.QuoteRequest{MinRAMGiB: 64, MinCPUs: 6})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1033,7 +1033,7 @@ func TestProvisionPassesTheSpendCapAndHardExpiryToCreate(t *testing.T) {
 		Providers: map[string]devbox.Provider{"hetzner_auction": fp},
 		Now:       func() time.Time { return t0 },
 	}
-	spec, err := fp.Quote(ctx, 64, 6, false)
+	spec, err := fp.Quote(ctx, devbox.QuoteRequest{MinRAMGiB: 64, MinCPUs: 6})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1217,7 +1217,7 @@ func TestDevboxBrokerLeasesFollowTheBox(t *testing.T) {
 	fp := devbox.NewFakeProvider("hetzner_auction")
 	fp.Now = func() time.Time { return now }
 	rec := &devbox.Reconciler{DB: f.d.Owner, Providers: map[string]devbox.Provider{"hetzner_auction": fp}, Now: func() time.Time { return now }}
-	spec, err := fp.Quote(ctx, 64, 6, false)
+	spec, err := fp.Quote(ctx, devbox.QuoteRequest{MinRAMGiB: 64, MinCPUs: 6})
 	if err != nil {
 		t.Fatal(err)
 	}

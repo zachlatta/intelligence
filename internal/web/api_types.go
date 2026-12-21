@@ -108,6 +108,9 @@ type submitRunSecretsRequest struct {
 
 type proposeDevboxRequest struct {
 	Repos []devbox.RepoSpec `json:"repos,omitempty"`
+	// Quote is the specs and price ceiling for this proposal; each unset field takes the account's
+	// saved default, else the server's.
+	Quote *devbox.QuoteOverrides `json:"quote,omitempty"`
 }
 
 type proposeDevboxResponse struct {
@@ -123,6 +126,23 @@ type proposeDevboxResponse struct {
 	TriggerReason   string            `json:"triggerReason"`
 	Repos           []devbox.RepoSpec `json:"repos,omitempty"`
 	ExpiresAt       string            `json:"expiresAt"`
+	// Limits is what the quote asked for: the request with the defaults filled in.
+	Limits devbox.QuoteRequest `json:"limits"`
+	// Matches is the listing proposed, or empty when none met Limits: then no proposal was made
+	// (ProposalID is empty), Note says so and Closest has the nearest listings, cheapest first.
+	Matches []devbox.Spec `json:"matches"`
+	Closest []devbox.Spec `json:"closest"`
+	Note    string        `json:"note,omitempty"`
+}
+
+// devboxProposeDefaults is what the propose form shows: the specs and ceiling a proposal asks for
+// when it sets none (the account's saved defaults, else the server's) and the bounds on them.
+type devboxProposeDefaults struct {
+	Defaults          devbox.QuoteRequest `json:"defaults"`
+	Saved             bool                `json:"saved"`
+	MaxHourlyLimitUSD float64             `json:"max_hourly_limit_usd"`
+	Locations         []string            `json:"locations"`
+	HardLifetimeMin   int                 `json:"hard_lifetime_min"`
 }
 
 type approveDevboxProposalRequest struct {

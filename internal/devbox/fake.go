@@ -24,9 +24,17 @@ type FakeProvider struct {
 	wipeCounts   map[string]int
 	deleteCounts map[string]int
 	createReqs   []CreateReq
+	quoteReqs    []QuoteRequest
 
 	DefaultSpec Spec
 	Now         func() time.Time
+	// Bounds are the quote bounds (QuoteBounds); zero fields take the Robot provider's defaults.
+	Bounds QuoteBounds
+	// NoMatch makes Quote find nothing: a *NoListingError carrying Closest. MaxRAMGiB > 0 does
+	// the same for a request asking for more RAM than it.
+	NoMatch   bool
+	MaxRAMGiB int
+	Closest   []Spec
 
 	// Optional fault-injection hooks.
 	QuoteErr   error
@@ -121,22 +129,49 @@ func (f *FakeProvider) DeleteCount(providerID string) int {
 	return f.deleteCounts[providerID]
 }
 
-func (f *FakeProvider) Quote(_ context.Context, minRAMGiB, minCPUs int, _ bool) (Spec, error) {
+// QuoteBounds are Bounds, with the Robot provider's defaults for its zero fields.
+func (f *FakeProvider) QuoteBounds() QuoteBounds {
+	b := f.Bounds
+	b.MinRAMGiB = orDefault(b.MinRAMGiB, 32)
+	b.MaxHourlyUSD = orDefault(b.MaxHourlyUSD, DefaultBoxSpendCapUSD/DefaultHardLifetime.Hours())
+	b.MaxHourlyLimitUSD = max(orDefault(b.MaxHourlyLimitUSD, DefaultMaxHourlyLimitUSD), b.MaxHourlyUSD)
+	if len(b.Locations) == 0 {
+		b.Locations = []string{"fsn1", "nbg1", "hel1"}
+	}
+	return b
+}
+
+// Quote returns DefaultSpec grown to the request's RAM and threads (its price is never checked
+// against the ceiling), or a no-match when NoMatch is set. It records each request (QuoteReqs).
+func (f *FakeProvider) Quote(_ context.Context, q QuoteRequest) (Spec, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.events = append(f.events, FakeEvent{Op: "quote"})
+	f.quoteReqs = append(f.quoteReqs, q)
 	if f.QuoteErr != nil {
 		return Spec{}, f.QuoteErr
 	}
+	r := q.Resolve(f.QuoteBounds())
+	if f.NoMatch || (f.MaxRAMGiB > 0 && r.MinRAMGiB > f.MaxRAMGiB) {
+		return Spec{}, &NoListingError{Request: r, Closest: append([]Spec(nil), f.Closest...)}
+	}
 	spec := f.DefaultSpec
 	spec.Provider = f.name
-	if spec.RAMGiB < minRAMGiB {
-		spec.RAMGiB = minRAMGiB
+	if spec.RAMGiB < r.MinRAMGiB {
+		spec.RAMGiB = r.MinRAMGiB
 	}
-	if spec.CPUs < minCPUs {
-		spec.CPUs = minCPUs
+	if spec.CPUs < r.MinCPUs {
+		spec.CPUs = r.MinCPUs
 	}
+	spec.Limits = &r
 	return spec, nil
+}
+
+// QuoteReqs returns every request Quote received, in order.
+func (f *FakeProvider) QuoteReqs() []QuoteRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]QuoteRequest(nil), f.quoteReqs...)
 }
 
 // CreateReqs returns every request Create received, in order.

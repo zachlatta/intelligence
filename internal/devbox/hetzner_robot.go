@@ -74,12 +74,15 @@ type RobotProvider struct {
 	ActiveImage func(ctx context.Context) (key, sha256 string, ok bool, err error)
 	SSH         Executor // default SSHExecutor{}
 
-	Locations     []string // allowed datacenter locations; default fsn1, nbg1, hel1 (EU)
-	MinRAMGiB     int      // floor under every quote; default 32
-	MaxHourlyUSD  float64  // price ceiling; default DefaultBoxSpendCapUSD over DefaultHardLifetime
-	EURUSD        float64  // USD per EUR for Robot's euro prices; default 1.20 (conservative)
-	RaceTolerance float64  // a sold listing may be replaced by one up to this much dearer; default 0.10
-	TestOrders    bool     // send Robot's test=true: validate the order, buy nothing (ErrTestOrder)
+	Locations    []string // allowed datacenter locations; default fsn1, nbg1, hel1 (EU)
+	MinRAMGiB    int      // floor under every quote; default 32
+	MaxHourlyUSD float64  // price ceiling; default DefaultBoxSpendCapUSD over DefaultHardLifetime
+	// MaxHourlyLimitUSD is the highest ceiling a quote request may raise MaxHourlyUSD to; default
+	// DefaultMaxHourlyLimitUSD, and never below MaxHourlyUSD.
+	MaxHourlyLimitUSD float64
+	EURUSD            float64 // USD per EUR for Robot's euro prices; default 1.20 (conservative)
+	RaceTolerance     float64 // a sold listing may be replaced by one up to this much dearer; default 0.10
+	TestOrders        bool    // send Robot's test=true: validate the order, buy nothing (ErrTestOrder)
 	// SharedAccount: the Robot account also holds servers that are not devboxes, so only servers
 	// named as this install names its boxes (IsHostName with HostNamePrefix) count as ours.
 	// Default false: the devboxes account is dedicated, and an unnamed server (an order whose
@@ -193,6 +196,29 @@ func (p *RobotProvider) maxHourly() float64 {
 	return orDefault(p.MaxHourlyUSD, DefaultBoxSpendCapUSD/DefaultHardLifetime.Hours())
 }
 
+// DefaultMaxHourlyLimitUSD is the highest price ceiling a person may ask a quote for by default
+// (DEVBOXES_MAX_HOURLY_USD_LIMIT): above almost every auction listing, and 8 h of it is well
+// under the default monthly budget.
+const DefaultMaxHourlyLimitUSD = 1.00
+
+func (p *RobotProvider) maxHourlyLimit() float64 {
+	return max(orDefault(p.MaxHourlyLimitUSD, DefaultMaxHourlyLimitUSD), p.maxHourly())
+}
+
+func (p *RobotProvider) minRAMFloor() int { return orDefault(p.MinRAMGiB, 32) }
+
+// QuoteBounds are the provider's quote defaults and the bounds a request may change them within.
+func (p *RobotProvider) QuoteBounds() QuoteBounds {
+	return QuoteBounds{MinRAMGiB: p.minRAMFloor(), MaxHourlyUSD: p.maxHourly(), MaxHourlyLimitUSD: p.maxHourlyLimit(),
+		Locations: slices.Clone(p.locations())}
+}
+
+// resolve fills a request's zero fields with the provider's defaults and holds it to its bounds:
+// the RAM floor, the hard price limit and the allowed locations (in the provider's order).
+func (p *RobotProvider) resolve(q QuoteRequest) QuoteRequest {
+	return q.Resolve(p.QuoteBounds())
+}
+
 // listing is a market product with its USD prices and what the filters need.
 type listing struct {
 	product  RobotProduct
@@ -285,45 +311,105 @@ var cpuTable = []struct {
 	{"ryzen 9 7950x", 32}, {"epyc 7401p", 48}, {"epyc 7502p", 64},
 }
 
-func (p *RobotProvider) fits(l listing, minRAM, minThreads int) bool {
-	if l.product.MemoryGB < max(minRAM, orDefault(p.MinRAMGiB, 32)) {
-		return false
-	}
-	if minThreads > 0 && l.threads < minThreads {
-		return false
-	}
-	return l.hourly <= p.maxHourly()
+// bigEnough: the listing has the request's RAM and threads (q resolved).
+func bigEnough(l listing, q QuoteRequest) bool {
+	return l.product.MemoryGB >= q.MinRAMGiB && (q.MinCPUs <= 0 || l.threads >= q.MinCPUs)
 }
 
-// Quote returns the cheapest live auction listing that is hourly-billed NVMe in an allowed
-// location with at least minRAMGiB (and the provider's floor) and minCPUs threads, at or under
-// the price ceiling. preferFast picks the highest CPU benchmark under the ceiling instead.
-func (p *RobotProvider) Quote(ctx context.Context, minRAMGiB, minCPUs int, preferFast bool) (Spec, error) {
+// fits: the listing meets a resolved request's size, price ceiling and locations.
+func fits(l listing, q QuoteRequest) bool {
+	return bigEnough(l, q) && l.hourly <= q.MaxHourlyUSD && slices.Contains(q.Locations, l.location)
+}
+
+func byPrice(ls []listing) {
+	sort.SliceStable(ls, func(i, j int) bool {
+		if ls[i].hourly != ls[j].hourly {
+			return ls[i].hourly < ls[j].hourly
+		}
+		return ls[i].product.ID < ls[j].product.ID
+	})
+}
+
+// Quote returns the cheapest live auction listing that is hourly-billed NVMe in one of the
+// request's locations with at least its RAM (and the provider's floor) and threads, at or under
+// its price ceiling; q.PreferFast picks the highest CPU benchmark under the ceiling instead. Zero
+// fields take the provider's defaults. When nothing fits, the error is a *NoListingError with
+// the closest listings.
+func (p *RobotProvider) Quote(ctx context.Context, q QuoteRequest) (Spec, error) {
+	q = p.resolve(q)
 	products, err := p.Robot.MarketProducts(ctx)
 	if err != nil {
 		return Spec{}, err
 	}
-	var ok []listing
+	var all, ok []listing
 	for _, pr := range products {
-		if l, usable := p.usable(pr); usable && p.fits(l, minRAMGiB, minCPUs) {
+		l, usable := p.usable(pr)
+		if !usable {
+			continue
+		}
+		all = append(all, l)
+		if fits(l, q) {
 			ok = append(ok, l)
 		}
 	}
 	if len(ok) == 0 {
-		return Spec{}, fmt.Errorf("%w: NVMe, >= %d GiB RAM, >= %d threads, <= $%.4f/h in %s",
-			ErrNoListing, max(minRAMGiB, orDefault(p.MinRAMGiB, 32)), minCPUs, p.maxHourly(), strings.Join(p.locations(), ","))
+		return Spec{}, &NoListingError{Request: q, Closest: closest(all, q, p.QuoteBounds(), 3)}
 	}
-	sort.SliceStable(ok, func(i, j int) bool {
-		a, b := ok[i], ok[j]
-		if preferFast && a.product.CPUBenchmark != b.product.CPUBenchmark {
-			return a.product.CPUBenchmark > b.product.CPUBenchmark
+	byPrice(ok)
+	if q.PreferFast {
+		sort.SliceStable(ok, func(i, j int) bool { return ok[i].product.CPUBenchmark > ok[j].product.CPUBenchmark })
+	}
+	spec := ok[0].spec()
+	spec.Limits = &q
+	return spec, nil
+}
+
+// closest picks up to n listings near a request nothing met, cheapest first: in turn, the
+// cheapest big enough one over the ceiling (but under the hard limit), the biggest one under the
+// ceiling with less RAM (but at least the floor) or fewer threads, and the cheapest one that fits
+// in an allowed location not asked for. Each is one a request may ask for as it is.
+func closest(all []listing, q QuoteRequest, b QuoteBounds, n int) []Spec {
+	var over, smaller, elsewhere []listing
+	for _, l := range all {
+		in := slices.Contains(q.Locations, l.location)
+		switch {
+		case in && bigEnough(l, q) && l.hourly > q.MaxHourlyUSD && l.hourly <= b.MaxHourlyLimitUSD:
+			over = append(over, l)
+		case in && !bigEnough(l, q) && l.hourly <= q.MaxHourlyUSD && l.threads > 0 && l.product.MemoryGB >= b.MinRAMGiB:
+			smaller = append(smaller, l)
+		case !in && bigEnough(l, q) && l.hourly <= q.MaxHourlyUSD:
+			elsewhere = append(elsewhere, l)
 		}
-		if a.hourly != b.hourly {
-			return a.hourly < b.hourly
+	}
+	byPrice(over)
+	byPrice(elsewhere)
+	byPrice(smaller)
+	sort.SliceStable(smaller, func(i, j int) bool {
+		a, b := smaller[i], smaller[j]
+		if a.product.MemoryGB != b.product.MemoryGB {
+			return a.product.MemoryGB > b.product.MemoryGB
 		}
-		return a.product.ID < b.product.ID
+		return a.threads > b.threads
 	})
-	return ok[0].spec(), nil
+	var picked []listing
+	for i := 0; len(picked) < n; i++ {
+		added := false
+		for _, pool := range [][]listing{over, smaller, elsewhere} {
+			if i < len(pool) && len(picked) < n {
+				picked = append(picked, pool[i])
+				added = true
+			}
+		}
+		if !added {
+			break
+		}
+	}
+	byPrice(picked)
+	out := make([]Spec, len(picked))
+	for i, l := range picked {
+		out[i] = l.spec()
+	}
+	return out
 }
 
 // affordable applies the race guard: a listing is orderable for an approved spec if it still fits
@@ -332,7 +418,14 @@ func (p *RobotProvider) Quote(ctx context.Context, minRAMGiB, minCPUs int, prefe
 func (p *RobotProvider) affordable(l listing, req CreateReq) bool {
 	approved := req.Spec.HourlyUSD
 	tol := orDefault(p.RaceTolerance, 0.10)
-	if approved <= 0 || l.hourly > round4(approved*(1+tol)) || !p.fits(l, req.Spec.RAMGiB, req.Spec.CPUs) {
+	var lim QuoteRequest
+	if req.Spec.Limits != nil {
+		lim = *req.Spec.Limits
+		lim.Locations = slices.Clone(lim.Locations)
+	}
+	lim.MinRAMGiB = max(lim.MinRAMGiB, req.Spec.RAMGiB)
+	lim.MinCPUs = max(lim.MinCPUs, req.Spec.CPUs)
+	if approved <= 0 || l.hourly > round4(approved*(1+tol)) || !fits(l, p.resolve(lim)) {
 		return false
 	}
 	if req.SpendCapUSD > 0 && !req.HardExpiresAt.IsZero() {
@@ -1193,6 +1286,8 @@ func (p *RobotProvider) wipe(ctx context.Context, providerID string, n int) (Wip
 //	                                                 PDW's (DEVBOXES_PDW_URL, else PDW_URL), always direct
 //	DEVBOXES_EUR_USD                                 USD per EUR; default 1.20
 //	DEVBOXES_MAX_HOURLY_USD                          price ceiling; default $2.50 / 8 h
+//	DEVBOXES_MAX_HOURLY_USD_LIMIT                    the highest ceiling a person may ask a quote
+//	                                                 for on the Hosts page; default $1.00
 //	DEVBOXES_MIN_RAM_GIB                             default 32
 //	DEVBOXES_LOCATIONS                               default fsn1,nbg1,hel1
 //	DEVBOXES_ROBOT_TEST_ORDERS=1                     validate orders only
@@ -1301,6 +1396,12 @@ func RobotProviderFromEnv(getenv func(string) string, x Executor) (*RobotProvide
 	}
 	if p.MaxHourlyUSD, err = num("DEVBOXES_MAX_HOURLY_USD", DefaultBoxSpendCapUSD/DefaultHardLifetime.Hours()); err != nil {
 		return nil, err
+	}
+	if p.MaxHourlyLimitUSD, err = num("DEVBOXES_MAX_HOURLY_USD_LIMIT", DefaultMaxHourlyLimitUSD); err != nil {
+		return nil, err
+	}
+	if p.MaxHourlyLimitUSD < p.MaxHourlyUSD {
+		return nil, errors.New("DEVBOXES_MAX_HOURLY_USD_LIMIT must be at least DEVBOXES_MAX_HOURLY_USD")
 	}
 	ram, err := num("DEVBOXES_MIN_RAM_GIB", 32)
 	if err != nil {

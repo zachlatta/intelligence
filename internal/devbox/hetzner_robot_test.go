@@ -71,12 +71,18 @@ func TestRobotQuoteFiltersLiveMarket(t *testing.T) {
 	robot := newFakeRobot(t, box, standardListings()...)
 	p := newRobotProvider(t, robot, box)
 
-	spec, err := p.Quote(context.Background(), 48, 8, false)
+	spec, err := p.Quote(context.Background(), devbox.QuoteRequest{MinRAMGiB: 48, MinCPUs: 8})
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := devbox.Spec{Provider: "hetzner_auction", ProductID: "1000006", Location: "fsn1", CPUs: 12, RAMGiB: 64,
 		DiskGB: 1024, HourlyUSD: usd(0.18), MonthlyUSD: usd(0.18 * 730), BootEstMin: 15}
+	// The quote records the limits it met: the provider's defaults where the request left them.
+	if l := spec.Limits; l == nil || l.MinRAMGiB != 48 || l.MinCPUs != 8 || l.MaxHourlyUSD != 0.40 ||
+		!slices.Equal(l.Locations, []string{"fsn1", "nbg1", "hel1"}) || l.PreferFast {
+		t.Errorf("quote limits = %+v", spec.Limits)
+	}
+	spec.Limits = nil
 	if spec != want {
 		t.Errorf("quote = %+v\nwant    %+v", spec, want)
 	}
@@ -84,17 +90,17 @@ func TestRobotQuoteFiltersLiveMarket(t *testing.T) {
 		t.Errorf("quote over the ceiling")
 	}
 
-	fast, err := p.Quote(context.Background(), 48, 8, true)
+	fast, err := p.Quote(context.Background(), devbox.QuoteRequest{MinRAMGiB: 48, MinCPUs: 8, PreferFast: true})
 	if err != nil || fast.ProductID != "1000007" || fast.CPUs != 16 {
 		t.Errorf("fast quote = %+v, %v", fast, err)
 	}
 
 	// The 4-core Xeon is cheaper than the Ryzen but has too few threads for 13.
-	if s, err := p.Quote(context.Background(), 32, 13, false); err != nil || s.ProductID != "1000007" {
+	if s, err := p.Quote(context.Background(), devbox.QuoteRequest{MinRAMGiB: 32, MinCPUs: 13}); err != nil || s.ProductID != "1000007" {
 		t.Errorf("13-thread quote = %+v, %v", s, err)
 	}
 
-	if _, err := p.Quote(context.Background(), 256, 0, false); !errors.Is(err, devbox.ErrNoListing) {
+	if _, err := p.Quote(context.Background(), devbox.QuoteRequest{MinRAMGiB: 256, MinCPUs: 0}); !errors.Is(err, devbox.ErrNoListing) {
 		t.Errorf("256 GiB quote err = %v", err)
 	}
 	if got := robot.calls(); !slices.Equal(got, []string{"GET /order/server_market/product"}) {
@@ -111,7 +117,7 @@ func TestRobotCreateOrdersInstallsAndUnlocks(t *testing.T) {
 		return []devbox.OverlayFile{{Path: "home/zrl/.config/intelligence/host.env", Mode: 0o600, UID: 1000, GID: 1000,
 			Data: []byte("HOST_NAME=" + req.HostName + "\n")}}, nil
 	}
-	spec, err := p.Quote(context.Background(), 48, 8, false)
+	spec, err := p.Quote(context.Background(), devbox.QuoteRequest{MinRAMGiB: 48, MinCPUs: 8})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -211,7 +217,7 @@ func findReq(robot *fakeRobot, method, path string) robotReq {
 
 func approved(t *testing.T, p *devbox.RobotProvider) devbox.Spec {
 	t.Helper()
-	spec, err := p.Quote(context.Background(), 48, 8, false)
+	spec, err := p.Quote(context.Background(), devbox.QuoteRequest{MinRAMGiB: 48, MinCPUs: 8})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1046,7 +1052,7 @@ func TestRobotErrorsNeverCarryCredentials(t *testing.T) {
 	robot := newFakeRobot(t, box, standardListings()...)
 	p := newRobotProvider(t, robot, box)
 	p.Robot.Password = "wrong-password-not-real"
-	_, err := p.Quote(context.Background(), 32, 0, false)
+	_, err := p.Quote(context.Background(), devbox.QuoteRequest{MinRAMGiB: 32, MinCPUs: 0})
 	var re *devbox.RobotError
 	if !errors.As(err, &re) || re.Status != 401 {
 		t.Fatalf("err = %v", err)
@@ -1246,7 +1252,7 @@ func TestRobotCreateNamesAnUndeliveredOrder(t *testing.T) {
 	robot.with(func() { robot.readyAfter = math.MaxInt })
 	p := newRobotProvider(t, robot, box)
 	p.OrderTimeout = 50 * time.Millisecond
-	spec, err := p.Quote(context.Background(), 48, 8, false)
+	spec, err := p.Quote(context.Background(), devbox.QuoteRequest{MinRAMGiB: 48, MinCPUs: 8})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1299,7 +1305,7 @@ func TestRobotCreateInstallsTheCatalogsActiveImage(t *testing.T) {
 				}
 				return "devbox/devbox-ubuntu-26.04-20261204-0123456789ab.tar.zst", activeSHA, true, nil
 			}
-			spec, err := p.Quote(context.Background(), 48, 8, false)
+			spec, err := p.Quote(context.Background(), devbox.QuoteRequest{MinRAMGiB: 48, MinCPUs: 8})
 			if err != nil {
 				t.Fatal(err)
 			}

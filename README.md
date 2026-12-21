@@ -6007,11 +6007,25 @@ the account and enrollment routes, the host binaries and the streams (with a hos
 - `/api/bots/...` and `/api/bot-turns/...`: bots and their turns (Bots, above).
 - `GET /bots`, `GET /bots/{slug}`, `GET /bots/{slug}/pages/{name}` and `GET /api/bots/{id}/stream`:
   the bot pages and their live stream (Bots, Pages, above).
-- `POST /api/devbox/proposals` `{"repos"?}`: quotes a burst devbox now, by hand. It makes the
+- `POST /api/devbox/proposals` `{"repos"?, "quote"?: {"minRamGiB"?, "minCpus"?, "maxHourlyUsd"?,
+  "locations"?, "preferFast"?}}`: quotes a burst devbox now, by hand. It makes the
   detector's checks (a quote within the per-box spend cap, monthly budget headroom, the active-box
-  limit, no other pending proposal) but needs no queue pressure, with no Web Push. 200 `{"proposalId", "provider", "cpus", "ramGiB",
-  "hourlyUsd", "estTotalUsd", ...}`; 409 with the check that failed; 503 on a server without
-  devboxes.
+  limit, no other pending proposal) but needs no queue pressure, with no Web Push. `quote` overrides
+  the account's saved defaults and the env's (`DEVBOXES_MIN_RAM_GIB` and the detector's RAM and
+  CPUs, `DEVBOXES_MAX_HOURLY_USD`, `DEVBOXES_LOCATIONS`) for this proposal: whole numbers above 0, a
+  price above 0 and at most `DEVBOXES_MAX_HOURLY_USD_LIMIT` (default $1.00/h), known locations only
+  (400 otherwise). What the quote used is `limits` in the answer and `spec_json->'limits'` on the
+  proposal, and approval's race guard holds a sold listing's substitute to it; a ceiling above the
+  default raises the box's spend cap to cover its hard lifetime at the quoted price. 200
+  `{"proposalId", "provider", "cpus", "ramGiB", "hourlyUsd", "estTotalUsd", ..., "limits",
+  "matches", "closest"}`; when no listing matches, 200 with no proposal, `matches: []`, a `note`
+  and `closest` (up to 3 listings, cheapest first: the cheapest over the ceiling, the biggest with
+  less RAM or fewer threads, one that fits in another location); 502 when the auction cannot be
+  reached; 409 with the check that failed; 503 on a server without devboxes.
+- `POST /api/devbox/quote-defaults` `{"minRamGiB"?, "minCpus"?, "maxHourlyUsd"?, "locations"?,
+  "preferFast"?}`: saves the account's quote defaults (`devbox_quote_defaults`; `{}` clears them),
+  checked as above, and answers with the propose form's defaults (`propose_defaults` in
+  `GET /api/devboxes`).
 - `POST /api/devbox/proposals/{id}/approve` `{"idleTimeoutMin"?, "hardLifetimeMin"?,
   "spendCapUsd"?}` and `.../deny` `{}`: the human decides a proposal (browser session only; 404 for
   another account's, 409 once decided or expired). Approving records the box (`state:
@@ -6043,8 +6057,11 @@ the account and enrollment routes, the host binaries and the streams (with a hos
   ending. It sends only when the payload differs from the last.
 - `GET /hosts`: at the top, **Devboxes** (`/hosts#devboxes`), shown when the server provisions
   devboxes or the account had one in the last 24 hours: first a **Propose burst devbox** button
-  (shown when the server provisions devboxes), with an optional repository and directory to clone
-  (`POST /api/devbox/proposals`): it shows the new pending proposal at once, or why it could not
+  (shown when the server provisions devboxes), with an optional repository and directory to clone,
+  and the specs and price to quote (minimum RAM and threads, maximum $/h, locations, fastest CPU;
+  empty fields keep the defaults shown as placeholders; **Save as my default** saves them first)
+  (`POST /api/devbox/proposals`): it shows the new pending proposal at once, or, when no listing
+  matches, a note with the closest listings and **Use these specs** to fill the form, or why it could not
   (a proposal already pending, no budget left, autoscaling not configured), and provisions
   nothing; then each pending proposal, with its
   size, hourly price, estimated cost, spend cap, idle and lifetime limits, why it was proposed, the

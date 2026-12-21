@@ -6,6 +6,8 @@ import type {
   AddDevboxRepoResponse,
   ApproveDevboxProposalRequest,
   ApproveDevboxProposalResponse,
+  DevboxProposeDefaults,
+  DevboxQuoteOverrides,
   ProposeDevboxRequest,
   ProposeDevboxResponse,
   VerifyDevboxResponse,
@@ -37,6 +39,14 @@ export function verifyDevbox(idOrHost: string): Promise<VerifyDevboxResponse> {
  */
 export function proposeDevbox(req: ProposeDevboxRequest = {}): Promise<ProposeDevboxResponse> {
   return fetchJSON<ProposeDevboxResponse, ProposeDevboxRequest>("POST", "/api/devbox/proposals", req, OPTS);
+}
+
+/**
+ * Saves the account's burst devbox quote defaults: each set field replaces the server's default for
+ * every later proposal, and an empty request clears them. It answers with the defaults as they are.
+ */
+export function saveDevboxQuoteDefaults(req: DevboxQuoteOverrides): Promise<DevboxProposeDefaults> {
+  return fetchJSON<DevboxProposeDefaults, DevboxQuoteOverrides>("POST", "/api/devbox/quote-defaults", req, OPTS);
 }
 
 /** Approves a pending burst devbox proposal: the box is recorded and provisions on the server. */

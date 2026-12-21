@@ -71,6 +71,9 @@
   function proposeDevbox(req = {}) {
     return fetchJSON("POST", "/api/devbox/proposals", req, OPTS);
   }
+  function saveDevboxQuoteDefaults(req) {
+    return fetchJSON("POST", "/api/devbox/quote-defaults", req, OPTS);
+  }
   function approveDevboxProposal(proposalId, req = {}) {
     return fetchJSON("POST", `/api/devbox/proposals/${encodeURIComponent(proposalId)}/approve`, req, OPTS);
   }
@@ -184,6 +187,18 @@
   }
   function usd(v) {
     return `$${(Number.isFinite(v) ? v : 0).toFixed(2)}`;
+  }
+  function price(v) {
+    return `$${(Number.isFinite(v) ? v : 0).toFixed(4).replace(/0{1,2}$/, "")}`;
+  }
+  function askedText(q) {
+    return [
+      `≥${q.minRamGiB} GB`,
+      q.minCpus > 0 ? `≥${q.minCpus} threads` : "",
+      `≤${price(q.maxHourlyUsd)}/h`,
+      (q.locations ?? []).join(", "),
+      q.preferFast ? "fastest CPU" : ""
+    ].filter(Boolean).join(" · ");
   }
   function words(s) {
     return s.replace(/_/g, " ");
@@ -385,7 +400,7 @@
     const limits = `about ${usd(p.est_total_usd)}, capped at ${usd(p.spend_cap_usd)}; stops after ${p.idle_timeout_min}m idle, ${durationText(p.hard_lifetime_min * 60000)} at most`;
     const repos = (p.repos ?? []).map((r) => r.directory ? `${r.repo} (${r.directory})` : r.repo);
     const id = esc(p.id);
-    return `<article class="dbx dbx-proposal" data-proposal="${id}" data-state="proposed">` + `<div class="dbx-head"><span class="dbx-state" data-state="proposed">proposed</span><span class="dbx-name">Burst devbox</span>` + `<span class="meta">${esc(words(p.provider))}</span>` + (expires !== null ? live("dbx-age meta", expires, "until", "expires in {}") : "") + `</div>` + `<p class="dbx-now"><b>${esc(size)}</b> · ${esc(limits)}</p>` + (p.trigger_reason ? `<p class="dbx-reason">${esc(p.trigger_reason)}</p>` : "") + (repos.length ? `<p class="meta">Repositories: ${esc(repos.join(", "))}</p>` : "") + `<div class="dbx-actions"><button type="button" class="btn sm primary dbx-approve" data-proposal-id="${id}">Approve</button>` + `<button type="button" class="btn sm dbx-deny" data-proposal-id="${id}">Deny</button>` + `<span class="dbx-proposal-msg meta" role="status"></span></div>` + `</article>`;
+    return `<article class="dbx dbx-proposal" data-proposal="${id}" data-state="proposed">` + `<div class="dbx-head"><span class="dbx-state" data-state="proposed">proposed</span><span class="dbx-name">Burst devbox</span>` + `<span class="meta">${esc(words(p.provider))}</span>` + (expires !== null ? live("dbx-age meta", expires, "until", "expires in {}") : "") + `</div>` + `<p class="dbx-now"><b>${esc(size)}</b> · ${esc(limits)}</p>` + (spec?.limits ? `<p class="dbx-asked meta">Asked for ${esc(askedText(spec.limits))}</p>` : "") + (p.trigger_reason ? `<p class="dbx-reason">${esc(p.trigger_reason)}</p>` : "") + (repos.length ? `<p class="meta">Repositories: ${esc(repos.join(", "))}</p>` : "") + `<div class="dbx-actions"><button type="button" class="btn sm primary dbx-approve" data-proposal-id="${id}">Approve</button>` + `<button type="button" class="btn sm dbx-deny" data-proposal-id="${id}">Deny</button>` + `<span class="dbx-proposal-msg meta" role="status"></span></div>` + `</article>`;
   }
   function proposalFromResponse(r, createdAt) {
     return {
@@ -400,7 +415,8 @@
         diskGB: 0,
         hourlyUsd: r.hourlyUsd,
         monthlyUsd: 0,
-        bootEstMin: 0
+        bootEstMin: 0,
+        limits: r.limits ?? null
       },
       hourly_usd: r.hourlyUsd,
       est_hours: r.hourlyUsd > 0 ? r.estTotalUsd / r.hourlyUsd : 0,
@@ -414,7 +430,18 @@
       expires_at: r.expiresAt
     };
   }
-  var PROPOSE_FORM = `<input type="text" name="repo" placeholder="owner/repo (optional)" aria-label="Repository to clone (optional)" autocomplete="off">` + `<input type="text" name="directory" placeholder="/path (optional)" aria-label="Target directory (optional)" autocomplete="off">` + `<button type="submit" class="btn sm primary">Propose burst devbox</button>` + `<span class="dbx-propose-msg meta" role="status"></span>`;
+  var PROPOSE_FORM = `<input type="text" name="repo" placeholder="owner/repo (optional)" aria-label="Repository to clone (optional)" autocomplete="off">` + `<input type="text" name="directory" placeholder="/path (optional)" aria-label="Target directory (optional)" autocomplete="off">` + `<div class="dbx-specs" role="group" aria-label="Specs and price">` + `<label>RAM ≥ <input type="number" name="min_ram_gib" min="1" step="1" inputmode="numeric" aria-label="Minimum RAM (GiB)"> GiB</label>` + `<label>Threads ≥ <input type="number" name="min_cpus" min="1" step="1" inputmode="numeric" aria-label="Minimum CPU threads"></label>` + `<label>Max $ <input type="number" name="max_hourly_usd" min="0" step="any" inputmode="decimal" aria-label="Maximum price (USD per hour)">/h</label>` + `<span class="dbx-per-lifetime meta"></span>` + `<span class="dbx-locs" role="group" aria-label="Locations"></span>` + `<label><input type="checkbox" name="prefer_fast"> Fastest CPU under the ceiling</label>` + `<label><input type="checkbox" name="save_default"> Save as my default</label>` + `</div>` + `<button type="submit" class="btn sm primary">Propose burst devbox</button>` + `<span class="dbx-propose-msg meta" role="status"></span>` + `<div class="dbx-nomatch" role="status" hidden></div>`;
+  var KNOWN_LOCATIONS = ["fsn1", "nbg1", "hel1"];
+  function noMatchHTML(r) {
+    const note = r.note || "No auction listing matches these specs right now";
+    const asked = r.limits ? ` (${askedText(r.limits)})` : "";
+    const closest = r.closest ?? [];
+    if (closest.length === 0) {
+      return `<p>${esc(note)}${esc(asked)}, and none comes close. Try a higher price or more locations.</p>`;
+    }
+    const items = closest.map((c) => `<li><b>${esc(`${c.ramGiB} GB · ${c.cpus} threads`)}</b> · ${esc(c.location)} · ${esc(price(c.hourlyUsd))}/h ` + `<button type="button" class="btn sm dbx-use-specs" data-ram="${c.ramGiB}" data-cpus="${c.cpus}" ` + `data-price="${c.hourlyUsd}" data-location="${esc(c.location)}">Use these specs</button></li>`);
+    return `<p>${esc(note)}${esc(asked)}. The closest listings:</p><ul>${items.join("")}</ul>`;
+  }
   function monthHTML(p) {
     if (p.month_budget_usd <= 0)
       return p.month_spent_usd > 0 ? `This month: ${usd(p.month_spent_usd)}` : "";
@@ -438,6 +465,130 @@
     }
     const proposeForm = form;
     let proposing = false;
+    let defaults = null;
+    const input = (name) => proposeForm.querySelector(`input[name="${name}"]`);
+    const noMatch = proposeForm.querySelector(".dbx-nomatch");
+    const locBox = proposeForm.querySelector(".dbx-locs");
+    let locsTouched = false;
+    let fastTouched = false;
+    const perLifetime = () => {
+      const out = proposeForm.querySelector(".dbx-per-lifetime");
+      if (!out || !defaults)
+        return;
+      const typed = Number((input("max_hourly_usd")?.value ?? "").trim());
+      const hourly = typed > 0 ? typed : defaults.defaults.maxHourlyUsd;
+      const hours = defaults.hard_lifetime_min / 60;
+      out.textContent = `${usd(hourly * hours)} per ${durationText(defaults.hard_lifetime_min * 60000).replace(/ 00m$/, "")}`;
+    };
+    const showDefaults = (d) => {
+      if (!d?.defaults)
+        return;
+      defaults = d;
+      const q = d.defaults;
+      const ram = input("min_ram_gib");
+      const cpus = input("min_cpus");
+      const max = input("max_hourly_usd");
+      if (ram)
+        ram.placeholder = String(q.minRamGiB);
+      if (cpus)
+        cpus.placeholder = String(q.minCpus);
+      if (max) {
+        max.placeholder = String(q.maxHourlyUsd);
+        max.max = String(d.max_hourly_limit_usd);
+        max.title = `At most ${price(d.max_hourly_limit_usd)}/h`;
+      }
+      const all = d.locations?.length ? d.locations : KNOWN_LOCATIONS;
+      if (locBox && locBox.dataset.locations !== all.join(",")) {
+        locBox.dataset.locations = all.join(",");
+        locBox.innerHTML = all.map((l) => `<label><input type="checkbox" name="location" value="${esc(l)}"> ${esc(l)}</label>`).join("");
+        locsTouched = false;
+      }
+      if (!locsTouched) {
+        for (const box of proposeForm.querySelectorAll('input[name="location"]'))
+          box.checked = q.locations.includes(box.value);
+      }
+      const fast = input("prefer_fast");
+      if (fast && !fastTouched)
+        fast.checked = q.preferFast;
+      perLifetime();
+    };
+    const checkedLocations = () => [...proposeForm.querySelectorAll('input[name="location"]')].filter((b) => b.checked).map((b) => b.value);
+    const readQuote = () => {
+      const q = {};
+      const d = defaults?.defaults;
+      const whole = (name, what) => {
+        const v = (input(name)?.value ?? "").trim();
+        if (!v)
+          return null;
+        const n = Number(v);
+        return Number.isInteger(n) && n > 0 ? n : `${what} must be a whole number above 0.`;
+      };
+      const ram = whole("min_ram_gib", "Minimum RAM");
+      if (typeof ram === "string")
+        return ram;
+      if (ram !== null)
+        q.minRamGiB = ram;
+      const cpus = whole("min_cpus", "Minimum CPU threads");
+      if (typeof cpus === "string")
+        return cpus;
+      if (cpus !== null)
+        q.minCpus = cpus;
+      const maxRaw = (input("max_hourly_usd")?.value ?? "").trim();
+      if (maxRaw) {
+        const n = Number(maxRaw);
+        const limit = defaults?.max_hourly_limit_usd ?? 0;
+        if (!(n > 0) || limit > 0 && n > limit) {
+          return limit > 0 ? `Maximum price must be above $0 and at most ${price(limit)}/h.` : "Maximum price must be above $0.";
+        }
+        q.maxHourlyUsd = n;
+      }
+      const locs = checkedLocations();
+      if (proposeForm.querySelector('input[name="location"]') && locs.length === 0)
+        return "Pick at least one location.";
+      const sameLocs = d ? locs.length === d.locations.length && locs.every((l) => d.locations.includes(l)) : locs.length === 0;
+      if (!sameLocs)
+        q.locations = locs;
+      const fast = input("prefer_fast")?.checked ?? false;
+      if (fast !== (d?.preferFast ?? false))
+        q.preferFast = fast;
+      const full = {
+        minRamGiB: q.minRamGiB ?? d?.minRamGiB,
+        minCpus: q.minCpus ?? d?.minCpus,
+        maxHourlyUsd: q.maxHourlyUsd ?? d?.maxHourlyUsd,
+        locations: locs.length ? locs : d?.locations,
+        preferFast: fast
+      };
+      return { quote: q, full };
+    };
+    const onFormInput = (ev) => {
+      const el = ev.target;
+      if (el?.name === "location")
+        locsTouched = true;
+      if (el?.name === "prefer_fast")
+        fastTouched = true;
+      if (el?.name === "max_hourly_usd")
+        perLifetime();
+    };
+    const onUseSpecs = (ev) => {
+      const btn = ev.target?.closest("button.dbx-use-specs");
+      if (!btn)
+        return;
+      const set = (name, v) => {
+        const el = input(name);
+        if (el && v)
+          el.value = v;
+      };
+      set("min_ram_gib", btn.dataset.ram);
+      set("min_cpus", btn.dataset.cpus);
+      set("max_hourly_usd", btn.dataset.price);
+      const where = proposeForm.querySelector(`input[name="location"][value="${CSS.escape(btn.dataset.location ?? "")}"]`);
+      if (where && !where.checked) {
+        where.checked = true;
+        locsTouched = true;
+      }
+      perLifetime();
+      proposeForm.querySelector('button[type="submit"]')?.focus();
+    };
     let last = null;
     const repoDrafts = new Map;
     const decisionMsgs = new Map;
@@ -593,13 +744,37 @@
         say("Name a repository for that directory, or leave both empty.", true);
         return;
       }
+      const read = readQuote();
+      if (typeof read === "string") {
+        say(read, true);
+        return;
+      }
+      const save = input("save_default");
       proposing = true;
       if (btn)
         btn.disabled = true;
       proposeForm.setAttribute("aria-busy", "true");
-      say("Quoting a server… this can take a few seconds.", false);
+      if (noMatch)
+        noMatch.hidden = true;
       try {
-        const r = await proposeDevbox(repo ? { repos: [directory ? { repo, directory } : { repo }] } : {});
+        if (save?.checked) {
+          say("Saving your default specs…", false);
+          showDefaults(await saveDevboxQuoteDefaults(read.full));
+          save.checked = false;
+        }
+        say("Quoting a server… this can take a few seconds.", false);
+        const req = repo ? { repos: [directory ? { repo, directory } : { repo }] } : {};
+        if (Object.keys(read.quote).length > 0)
+          req.quote = read.quote;
+        const r = await proposeDevbox(req);
+        if (!r.proposalId && Array.isArray(r.matches) && r.matches.length === 0) {
+          say("", false);
+          if (noMatch) {
+            noMatch.innerHTML = noMatchHTML(r);
+            noMatch.hidden = false;
+          }
+          return;
+        }
         if (repoIn)
           repoIn.value = "";
         if (dirIn)
@@ -622,12 +797,16 @@
     list.addEventListener("submit", onSubmit);
     list.addEventListener("click", onClick);
     proposeForm.addEventListener("submit", onPropose);
+    proposeForm.addEventListener("input", onFormInput);
+    proposeForm.addEventListener("change", onFormInput);
+    proposeForm.addEventListener("click", onUseSpecs);
     const render = (p) => {
       captureDrafts();
       const boxes = Array.isArray(p.boxes) ? p.boxes : [];
       const proposals = Array.isArray(p.proposals) ? p.proposals : [];
       section.hidden = !p.configured && boxes.length === 0 && proposals.length === 0;
       proposeForm.hidden = !p.configured;
+      showDefaults(p.propose_defaults);
       if (month) {
         const frac = p.month_budget_usd > 0 ? p.month_spent_usd / p.month_budget_usd : 0;
         month.innerHTML = esc(monthHTML(p)) + (p.month_budget_usd > 0 ? bar(frac, frac >= 0.8 ? "full" : frac >= 0.5 ? "near" : "ok") : "");
@@ -666,6 +845,9 @@
         list.removeEventListener("submit", onSubmit);
         list.removeEventListener("click", onClick);
         proposeForm.removeEventListener("submit", onPropose);
+        proposeForm.removeEventListener("input", onFormInput);
+        proposeForm.removeEventListener("change", onFormInput);
+        proposeForm.removeEventListener("click", onUseSpecs);
         stream?.close();
         stream = null;
       }

@@ -26,6 +26,28 @@ type Spec struct {
 	HourlyUSD  float64 `json:"hourlyUsd"`
 	MonthlyUSD float64 `json:"monthlyUsd"`
 	BootEstMin int     `json:"bootEstMin"`
+	// Limits is what the quote had to meet (the request with the provider's defaults filled in), so a
+	// proposal shows and an approval's race guard checks the specs and ceiling actually asked for.
+	// Nil: the provider's defaults (a spec quoted before requests carried limits).
+	Limits *QuoteRequest `json:"limits,omitempty"`
+}
+
+// QuoteRequest is what a quote must meet. A zero field takes the provider's default: its RAM
+// floor, its price ceiling (DEVBOXES_MAX_HOURLY_USD) and its locations (DEVBOXES_LOCATIONS).
+type QuoteRequest struct {
+	MinRAMGiB    int      `json:"minRamGiB"`
+	MinCPUs      int      `json:"minCpus"`      // hardware threads
+	MaxHourlyUSD float64  `json:"maxHourlyUsd"` // the price ceiling, USD per hour
+	Locations    []string `json:"locations"`
+	PreferFast   bool     `json:"preferFast"` // the fastest CPU under the ceiling, not the cheapest listing
+}
+
+// QuoteBounds are a provider's quote defaults and the bounds a person may change them within.
+type QuoteBounds struct {
+	MinRAMGiB         int      // the RAM floor under every quote
+	MaxHourlyUSD      float64  // the default price ceiling
+	MaxHourlyLimitUSD float64  // the highest ceiling a person may ask for
+	Locations         []string // the locations a quote may use, in order
 }
 
 // Provisioning steps a Provider reports through CreateReq.OnStep, in order (devbox_instances.step).
@@ -118,7 +140,11 @@ type ProviderInstance struct {
 // Provider abstracts a cloud or bare-metal provider for on-demand devboxes.
 type Provider interface {
 	Name() string
-	Quote(ctx context.Context, minRAMGiB, minCPUs int, preferFast bool) (Spec, error)
+	// Quote returns the listing that best meets q: the cheapest, or the fastest CPU when
+	// q.PreferFast. When none does, the error is a *NoListingError (errors.Is ErrNoListing).
+	Quote(ctx context.Context, q QuoteRequest) (Spec, error)
+	// QuoteBounds are the defaults a zero QuoteRequest field takes and the bounds on the rest.
+	QuoteBounds() QuoteBounds
 	Create(ctx context.Context, req CreateReq) (InstanceRef, error)
 	Status(ctx context.Context, providerID string) (ProviderStatus, error)
 	// Wipe performs disk erasure and verification before cancellation. Must be idempotent.
