@@ -51,6 +51,10 @@ var botsTmpl = template.Must(template.New("bots").Funcs(localFuncs).Funcs(templa
 	},
 	// trusted is HTML the server rendered itself (localMarkdown: raw HTML escaped, unsafe links dropped)
 	"trusted": func(s string) template.HTML { return template.HTML(s) }, //nolint:gosec // only ever given localMarkdown output
+	"json": func(v any) string {
+		b, _ := json.Marshal(v)
+		return string(b)
+	},
 }).Parse(layoutHTML + botsHTML))
 
 var (
@@ -524,7 +528,8 @@ func readBotRoutines(ctx context.Context, p *pgxpool.Pool, botID string) ([]botR
 }
 
 // botPage is GET /bots/{slug} (?thread=): the bot's chat beside its inspector.
-func botPage(cfg Config, v viewer) http.HandlerFunc {
+func (a *app) botPage(v viewer) http.HandlerFunc {
+	cfg := a.cfg
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 		b, ok, err := loadBotRow(ctx, v.pool, r.PathValue("slug"))
@@ -553,7 +558,7 @@ func botPage(cfg Config, v viewer) http.HandlerFunc {
 			return
 		}
 		data := botPageData{Version: cfg.Version, Now: cfg.Now(), Bot: b, Thread: threads[i], Threads: threads, Dictation: dictationPath(cfg)}
-		if data.Messages, err = readBotMessages(ctx, v, data.Thread.ID, 0, botStreamTail); err != nil {
+		if data.Messages, err = a.readBotMessages(ctx, r, v, data.Thread.ID, 0, botStreamTail); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}

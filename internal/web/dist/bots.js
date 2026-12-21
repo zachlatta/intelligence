@@ -317,6 +317,285 @@ When to use this skill, and how.
     return `/api/bots/${encodeURIComponent(botId)}/stream?${q.toString()}`;
   }
 
+  // internal/web/ts/bots/mcp_host.ts
+  var MCP_APPS_PROTOCOL = "2026-01-26";
+  var MIN_FRAME_HEIGHT = 84;
+  var MAX_FRAME_HEIGHT = 1400;
+  function isObj(v) {
+    return typeof v === "object" && v !== null && !Array.isArray(v);
+  }
+  function isSafeAppFrameURL(raw) {
+    if (!raw || !raw.startsWith("/api/bots/mcp-app?"))
+      return false;
+    if (raw.startsWith("//") || raw.includes("\\") || /[\r\n]/.test(raw))
+      return false;
+    return true;
+  }
+  function isSafeOpenLinkURL(raw, baseOrigin = "") {
+    const s = raw.trim();
+    if (!s || /[\r\n\0]/.test(s))
+      return "";
+    if (s.startsWith("/")) {
+      if (s.startsWith("//") || s.startsWith("/\\"))
+        return "";
+      return s;
+    }
+    try {
+      const u = new URL(s);
+      if (u.protocol === "https:")
+        return u.href;
+      if (u.protocol === "http:" && baseOrigin && u.origin === baseOrigin)
+        return u.href;
+      return "";
+    } catch {
+      return "";
+    }
+  }
+  function currentHostTheme(doc = document, win = window) {
+    const dark = typeof win.matchMedia === "function" && win.matchMedia("(prefers-color-scheme: dark)").matches;
+    const theme = dark ? "dark" : "light";
+    const variables = {};
+    if (typeof win.getComputedStyle === "function" && doc.documentElement) {
+      const cs = win.getComputedStyle(doc.documentElement);
+      const read = (name) => cs.getPropertyValue(name).trim();
+      const map = [
+        ["--background", "--bg"],
+        ["--color-background-primary", "--bg"],
+        ["--foreground", "--fg"],
+        ["--color-text-primary", "--fg"],
+        ["--card", "--panel"],
+        ["--card-foreground", "--fg"],
+        ["--border", "--line"],
+        ["--color-border-primary", "--line"],
+        ["--muted-foreground", "--muted"],
+        ["--color-text-secondary", "--muted"],
+        ["--muted", "--bg-subtle"],
+        ["--color-background-secondary", "--bg-subtle"],
+        ["--primary", "--accent"],
+        ["--destructive", "--red"],
+        ["--success", "--green"],
+        ["--warning", "--orange"],
+        ["--info", "--accent"],
+        ["--radius", "--radius"]
+      ];
+      for (const [target, source] of map) {
+        const val = read(source);
+        if (val)
+          variables[target] = val;
+      }
+    }
+    return { theme, variables };
+  }
+  function mountMCPAppCard(card, opts = {}) {
+    const win = opts.window ?? window;
+    const doc = opts.document ?? document;
+    const runSQL = opts.querySQL ?? querySQL;
+    const openLink = opts.openLink ?? ((url) => {
+      win.open(url, "_blank", "noopener,noreferrer");
+    });
+    const wrap = doc.createElement("div");
+    wrap.className = "bot-mcp-card";
+    wrap.dataset.cardId = card.id;
+    if (card.resourceUri)
+      wrap.dataset.resourceUri = card.resourceUri;
+    const iframe = doc.createElement("iframe");
+    iframe.className = "mcp-app-frame";
+    iframe.setAttribute("sandbox", "allow-scripts allow-forms allow-same-origin");
+    iframe.setAttribute("loading", "lazy");
+    iframe.title = card.title || card.toolName || "MCP App card";
+    if (card.appUrl && isSafeAppFrameURL(card.appUrl)) {
+      iframe.src = card.appUrl;
+    }
+    wrap.append(iframe);
+    let destroyed = false;
+    const postToApp = (msg) => {
+      if (destroyed)
+        return;
+      const target = iframe.contentWindow;
+      if (!target)
+        return;
+      const targetOrigin = win.location?.origin && win.location.origin !== "null" ? win.location.origin : "*";
+      target.postMessage(msg, targetOrigin);
+    };
+    const replyResult = (id, result) => {
+      postToApp({ jsonrpc: "2.0", id, result });
+    };
+    const replyError = (id, code, message) => {
+      postToApp({ jsonrpc: "2.0", id, error: { code, message } });
+    };
+    const deliverToolResult = () => {
+      const sc = isObj(card.structuredContent) ? card.structuredContent : {};
+      postToApp({
+        jsonrpc: "2.0",
+        method: "ui/notifications/tool-result",
+        params: {
+          isError: false,
+          structuredContent: sc,
+          content: [{ type: "text", text: JSON.stringify(sc) }]
+        }
+      });
+    };
+    const onMessage = (ev) => {
+      if (destroyed)
+        return;
+      if (!iframe.contentWindow || ev.source !== iframe.contentWindow)
+        return;
+      const hostOrigin = win.location?.origin ?? "";
+      if (ev.origin && ev.origin !== "null" && hostOrigin && ev.origin !== hostOrigin)
+        return;
+      const msg = ev.data;
+      if (!isObj(msg) || msg.jsonrpc !== "2.0")
+        return;
+      const method = typeof msg.method === "string" ? msg.method : "";
+      if (!method)
+        return;
+      const id = msg.id;
+      const params = isObj(msg.params) ? msg.params : {};
+      switch (method) {
+        case "ui/initialize": {
+          const { theme, variables } = currentHostTheme(doc, win);
+          replyResult(id, {
+            protocolVersion: MCP_APPS_PROTOCOL,
+            hostInfo: { name: "intelligence-bot-chat", version: "1" },
+            hostCapabilities: { openLinks: {}, serverTools: {} },
+            hostContext: {
+              theme,
+              styles: { variables },
+              toolInfo: { tool: { name: card.toolName || "show_proposal" } }
+            }
+          });
+          return;
+        }
+        case "ui/notifications/initialized": {
+          deliverToolResult();
+          return;
+        }
+        case "ui/notifications/size-changed":
+        case "ui/size-changed": {
+          const h = Number(params.height);
+          if (Number.isFinite(h) && h > 0) {
+            iframe.style.height = `${Math.min(MAX_FRAME_HEIGHT, Math.max(MIN_FRAME_HEIGHT, Math.ceil(h)))}px`;
+          }
+          return;
+        }
+        case "ui/open-link": {
+          const safe = isSafeOpenLinkURL(typeof params.url === "string" ? params.url : "", hostOrigin);
+          if (!safe) {
+            if (id !== undefined)
+              replyError(id, -32602, "unsafe url");
+            return;
+          }
+          openLink(safe);
+          if (id !== undefined)
+            replyResult(id, {});
+          return;
+        }
+        case "tools/call": {
+          const name = typeof params.name === "string" ? params.name : "";
+          if (name !== "query") {
+            if (id !== undefined)
+              replyError(id, -32601, "only read-only query tool is allowed");
+            return;
+          }
+          const args = isObj(params.arguments) ? params.arguments : {};
+          const sql = typeof args.query === "string" ? args.query : "";
+          const limit = typeof args.limit === "number" && Number.isFinite(args.limit) ? args.limit : undefined;
+          runSQL(sql, { limit, redirectOnUnauthorized: true }).then((res) => {
+            if (id !== undefined) {
+              replyResult(id, {
+                isError: false,
+                structuredContent: res,
+                content: [{ type: "text", text: JSON.stringify(res) }]
+              });
+            }
+          }).catch((err) => {
+            const text = err instanceof Error ? err.message : String(err);
+            if (id !== undefined) {
+              replyResult(id, {
+                isError: true,
+                content: [{ type: "text", text }]
+              });
+            }
+          });
+          return;
+        }
+        default:
+          if (id !== undefined)
+            replyError(id, -32601, "method not found");
+      }
+    };
+    win.addEventListener("message", onMessage);
+    const mq = typeof win.matchMedia === "function" ? win.matchMedia("(prefers-color-scheme: dark)") : null;
+    const onThemeChange = () => {
+      const { theme, variables } = currentHostTheme(doc, win);
+      postToApp({
+        jsonrpc: "2.0",
+        method: "ui/notifications/host-context-changed",
+        params: { theme, styles: { variables } }
+      });
+    };
+    mq?.addEventListener?.("change", onThemeChange);
+    return {
+      element: wrap,
+      iframe,
+      destroy() {
+        if (destroyed)
+          return;
+        postToApp({ jsonrpc: "2.0", method: "ui/resource-teardown", params: {} });
+        destroyed = true;
+        win.removeEventListener("message", onMessage);
+        mq?.removeEventListener?.("change", onThemeChange);
+      }
+    };
+  }
+  function renderPageCard(card, onOpenPage, doc = document) {
+    const box = doc.createElement("div");
+    box.className = "bot-page-card";
+    box.dataset.cardId = card.id;
+    box.dataset.pageCard = card.pageName || card.pagePath || "";
+    box.setAttribute("role", "button");
+    box.tabIndex = 0;
+    const icon = doc.createElement("span");
+    icon.className = "page-icon";
+    icon.setAttribute("aria-hidden", "true");
+    icon.textContent = "\uD83D\uDCC4";
+    const info = doc.createElement("div");
+    info.className = "page-info";
+    const title = doc.createElement("div");
+    title.className = "page-title";
+    title.textContent = card.title || card.pageName || "Living page";
+    const path = doc.createElement("div");
+    path.className = "page-path";
+    path.textContent = card.pagePath || "";
+    info.append(title, path);
+    if (card.excerpt) {
+      const excerpt = doc.createElement("div");
+      excerpt.className = "page-excerpt";
+      excerpt.textContent = card.excerpt;
+      info.append(excerpt);
+    }
+    box.append(icon, info);
+    const safeURL = isSafeOpenLinkURL(card.url || "");
+    if (safeURL) {
+      const link = doc.createElement("a");
+      link.className = "page-link";
+      link.href = safeURL;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.textContent = "Open ↗";
+      link.addEventListener("click", (e) => e.stopPropagation());
+      box.append(link);
+    }
+    box.addEventListener("click", () => onOpenPage(card));
+    box.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        onOpenPage(card);
+      }
+    });
+    return box;
+  }
+
   // internal/web/ts/bots/chat.ts
   function author(m) {
     if (m.role === "user")
@@ -482,6 +761,120 @@ When to use this skill, and how.
     let bubble = null;
     let bubbleText = "";
     let posted = { turn: "", text: "" };
+    const mountedApps = new Map;
+    const drawer = document.getElementById("bot-page-drawer");
+    const drawerTitle = drawer?.querySelector("[data-drawer-title]") ?? null;
+    const drawerPath = drawer?.querySelector("[data-drawer-path]") ?? null;
+    const drawerLink = drawer?.querySelector("[data-drawer-link]") ?? null;
+    const drawerBody = drawer?.querySelector("[data-drawer-body]") ?? null;
+    const closeDrawer = () => {
+      if (drawer)
+        drawer.hidden = true;
+    };
+    drawer?.querySelector("[data-drawer-close]")?.addEventListener("click", closeDrawer);
+    drawer?.addEventListener("click", (e) => {
+      if (e.target === drawer)
+        closeDrawer();
+    });
+    const onKeyDown = (e) => {
+      if (e.key === "Escape" && drawer && !drawer.hidden)
+        closeDrawer();
+    };
+    document.addEventListener("keydown", onKeyDown);
+    const openPageDrawer = (card) => {
+      if (!drawer || !drawerBody) {
+        if (card.url)
+          go(card.url);
+        return;
+      }
+      if (drawerTitle)
+        drawerTitle.textContent = card.title || card.pageName || "Living Page";
+      if (drawerPath)
+        drawerPath.textContent = card.pagePath || "";
+      if (drawerLink) {
+        drawerLink.href = card.url || "#";
+        drawerLink.hidden = !card.url;
+      }
+      drawer.hidden = false;
+      const existing = card.pageName ? root.querySelector(`.living-page[data-page-name="${CSS.escape(card.pageName)}"]`) : null;
+      if (existing) {
+        const clone = existing.cloneNode(true);
+        clone.querySelector("p.meta:last-child")?.remove();
+        drawerBody.innerHTML = clone.innerHTML;
+        return;
+      }
+      drawerBody.textContent = "Loading…";
+      if (card.url) {
+        fetch(card.url, { credentials: "same-origin" }).then((r) => r.ok ? r.text() : Promise.reject(new Error(`HTTP ${r.status}`))).then((html) => {
+          const parsed = new DOMParser().parseFromString(html, "text/html");
+          const md = parsed.querySelector(".perm .md, main .md");
+          if (md) {
+            drawerBody.innerHTML = md.innerHTML;
+            return;
+          }
+          throw new Error("missing page content");
+        }).catch(async () => {
+          if (!card.pagePath) {
+            drawerBody.textContent = card.excerpt || "Could not load page.";
+            return;
+          }
+          try {
+            const rows = await querySQLRows(fileQuery(opts.botId, card.pagePath), { redirectOnUnauthorized: true });
+            const pre = document.createElement("pre");
+            pre.textContent = String(rows[0]?.[1] ?? card.excerpt ?? "");
+            drawerBody.replaceChildren(pre);
+          } catch {
+            drawerBody.textContent = card.excerpt || "Could not load page.";
+          }
+        });
+      }
+    };
+    const unmountCards = (msgEl) => {
+      const prev = mountedApps.get(msgEl);
+      if (prev) {
+        for (const app of prev)
+          app.destroy();
+        mountedApps.delete(msgEl);
+      }
+    };
+    const mountCards = (msgEl, cards) => {
+      unmountCards(msgEl);
+      let container = msgEl.querySelector(".bot-cards");
+      if (!cards.length) {
+        container?.remove();
+        return;
+      }
+      if (!container) {
+        container = document.createElement("div");
+        container.className = "bot-cards";
+        msgEl.append(container);
+      }
+      container.replaceChildren();
+      const apps = [];
+      for (const card of cards) {
+        if (card.kind === "mcp_app" && card.appUrl) {
+          const app = mountMCPAppCard(card);
+          apps.push(app);
+          container.append(app.element);
+        } else if (card.kind === "page") {
+          container.append(renderPageCard(card, openPageDrawer));
+        }
+      }
+      if (apps.length)
+        mountedApps.set(msgEl, apps);
+    };
+    if (log) {
+      for (const msgEl of log.querySelectorAll("[data-message-id]")) {
+        const slot = msgEl.querySelector(".bot-cards[data-cards]");
+        if (!slot?.dataset.cards)
+          continue;
+        try {
+          const parsed = JSON.parse(slot.dataset.cards);
+          if (Array.isArray(parsed))
+            mountCards(msgEl, parsed);
+        } catch {}
+      }
+    }
     const dropBubble = () => {
       bubble?.remove();
       bubble = null;
@@ -561,12 +954,21 @@ When to use this skill, and how.
         log?.insertBefore(el, bubble);
       else
         log?.append(el);
+      if (m.cards?.length)
+        mountCards(el, m.cards);
       follow();
       showAttachments(el, say);
       if (m.role === "bot") {
         unread = true;
         markRead();
       }
+    };
+    const updateCards = (ev) => {
+      const msgEl = log?.querySelector(`[data-message-id="${ev.messageId}"]`);
+      if (!msgEl)
+        return;
+      mountCards(msgEl, ev.cards ?? []);
+      follow();
     };
     const showBlocks = (b) => {
       if (!liveBlocks)
@@ -588,7 +990,7 @@ When to use this skill, and how.
       liveBlocks.scrollIntoView?.({ block: "nearest" });
     };
     const stream = openSSEStream(streamURL(opts.botId, opts.threadId, opts.after), {
-      events: ["bot", "turns", "message", "blocks", "activity", "ready"],
+      events: ["bot", "turns", "message", "cards", "blocks", "activity", "ready"],
       on: {
         bot: (s) => {
           state = s;
@@ -603,6 +1005,7 @@ When to use this skill, and how.
           showState();
         },
         message: addMessage,
+        cards: updateCards,
         blocks: showBlocks,
         activity: showActivity
       }
@@ -663,9 +1066,15 @@ When to use this skill, and how.
     });
     return {
       close: () => {
-        stream.close();
+        document.removeEventListener("keydown", onKeyDown);
         document.removeEventListener("visibilitychange", seenAgain);
         window.removeEventListener("focus", seenAgain);
+        for (const apps of mountedApps.values()) {
+          for (const app of apps)
+            app.destroy();
+        }
+        mountedApps.clear();
+        stream.close();
       },
       get state() {
         return state;

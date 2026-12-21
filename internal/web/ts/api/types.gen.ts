@@ -392,6 +392,20 @@ export interface BotStreamState {
   agentUrl: string;
 }
 
+export interface BotStreamCard {
+  id: string;
+  kind: string;
+  title: string;
+  resourceUri?: string;
+  toolName?: string;
+  appUrl?: string;
+  structuredContent?: Record<string, unknown> | undefined;
+  pagePath?: string;
+  pageName?: string;
+  excerpt?: string;
+  url?: string;
+}
+
 export interface BotStreamMessage {
   id: number;
   threadId: string;
@@ -401,7 +415,13 @@ export interface BotStreamMessage {
   body: string;
   html: string;
   turnId: string;
+  cards?: BotStreamCard[];
   createdAt: string;
+}
+
+export interface BotStreamMessageCards {
+  messageId: number;
+  cards: BotStreamCard[];
 }
 
 export interface BotStreamTurn {
@@ -619,6 +639,7 @@ export interface BotSSEEventMap {
   bot: BotStreamState;
   turns: BotStreamTurns;
   message: BotStreamMessage;
+  cards: BotStreamMessageCards;
   blocks: RunStreamBlocks;
   activity: BotStreamActivity;
   ready: BotStreamState;
@@ -628,6 +649,7 @@ export type BotSSEEvent =
   | { type: "bot"; data: BotStreamState; lastEventId: string }
   | { type: "turns"; data: BotStreamTurns; lastEventId: string }
   | { type: "message"; data: BotStreamMessage; lastEventId: string }
+  | { type: "cards"; data: BotStreamMessageCards; lastEventId: string }
   | { type: "blocks"; data: RunStreamBlocks; lastEventId: string }
   | { type: "activity"; data: BotStreamActivity; lastEventId: string }
   | { type: "ready"; data: BotStreamState; lastEventId: string };

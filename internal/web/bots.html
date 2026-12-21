@@ -93,6 +93,27 @@
   .readonly-note { font-size: 12.5px; color: var(--muted); border: 1px dashed var(--line-strong); border-radius: var(--control-radius); padding: .45rem .6rem; margin: 0 0 .7rem; }
   .bot-title { display: flex; gap: .8rem; align-items: center; }
   .perm { padding: 1.2rem 1.4rem; }
+  .bot-cards { display: flex; flex-direction: column; gap: .55rem; margin-top: .55rem; }
+  .bot-mcp-card { border-radius: var(--radius); overflow: hidden; }
+  .bot-mcp-card iframe.mcp-app-frame { display: block; width: 100%; border: 0; min-height: 84px; height: 180px; background: transparent; transition: height .12s ease-out; }
+  .bot-page-card { display: flex; align-items: flex-start; gap: .65rem; padding: .6rem .75rem; border: 1px solid var(--line);
+    border-radius: var(--radius); background: var(--bg-subtle); cursor: pointer; text-align: left; width: 100%; color: inherit; font: inherit; }
+  .bot-page-card:hover { border-color: var(--accent-line); background: var(--panel); }
+  .bot-page-card .page-icon { flex: none; font-size: 1.05rem; line-height: 1.3; }
+  .bot-page-card .page-info { flex: 1; min-width: 0; }
+  .bot-page-card .page-title { font-weight: 600; font-size: 13.5px; color: var(--fg); overflow-wrap: anywhere; }
+  .bot-page-card .page-path { font-family: var(--mono); font-size: 11.5px; color: var(--muted); }
+  .bot-page-card .page-excerpt { font-size: 12.5px; color: var(--fg-2); margin-top: .2rem; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+  .bot-page-card .page-link { flex: none; font-size: 12px; color: var(--link); text-decoration: none; white-space: nowrap; }
+  .bot-page-card .page-link:hover { text-decoration: underline; }
+  .page-drawer-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, .32); z-index: 60; display: flex; justify-content: flex-end; }
+  .page-drawer-backdrop[hidden] { display: none; }
+  .page-drawer { width: min(38rem, 94vw); height: 100%; background: var(--panel); border-left: 1px solid var(--line);
+    display: flex; flex-direction: column; box-shadow: -8px 0 28px rgba(0, 0, 0, .18); }
+  .page-drawer-head { display: flex; align-items: center; gap: .5rem; padding: .75rem 1rem; border-bottom: 1px solid var(--line); }
+  .page-drawer-head .grow { flex: 1; min-width: 0; }
+  .page-drawer-head h2 { margin: 0; font-size: 15px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .page-drawer-body { flex: 1; overflow-y: auto; padding: 1rem 1.2rem; }
 </style>
 <script src="/attachments.js" defer></script>
 <script src="/bots.js" defer></script>
@@ -214,6 +235,7 @@
 <article class="msg {{.Role}}{{if eq .OriginClass "routine"}} routine{{end}}" data-message-id="{{.ID}}">
   <header><span>{{if eq .Role "user"}}{{if eq .OriginClass "external_untrusted"}}agent{{else}}You{{end}}{{else if eq .Role "bot"}}{{if eq .OriginClass "routine"}}Bot · routine{{else}}Bot{{end}}{{else}}System{{end}}</span>{{at .CreatedAt "short"}}</header>
   <div class="md">{{trusted .HTML}}</div>
+  {{if .Cards}}<div class="bot-cards" data-cards="{{json .Cards}}"></div>{{end}}
 </article>
 {{end}}
 
@@ -393,6 +415,19 @@
 <p><a href="/bots/{{.Bot.Slug}}">← Back to the chat</a></p>
 <footer title="{{.Version}}">version {{short .Version}}</footer>
 </main>
+<div class="page-drawer-backdrop" id="bot-page-drawer" hidden>
+  <aside class="page-drawer" role="dialog" aria-modal="true" aria-labelledby="bot-page-drawer-title">
+    <div class="page-drawer-head">
+      <div class="grow">
+        <h2 id="bot-page-drawer-title" data-drawer-title>Living Page</h2>
+        <div class="meta mono" data-drawer-path></div>
+      </div>
+      <a class="btn sm" data-drawer-link href="#" target="_blank" rel="noopener">Open page</a>
+      <button type="button" class="btn sm ghost" data-drawer-close aria-label="Close">Close</button>
+    </div>
+    <div class="page-drawer-body md" data-drawer-body></div>
+  </aside>
+</div>
 </body>
 </html>
 {{end}}

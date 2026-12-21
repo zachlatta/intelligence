@@ -12,14 +12,17 @@ import type {
   BotReadResponse,
   BotSSEEventMap,
   BotStreamActivity,
+  BotStreamCard,
   BotStreamMessage,
+  BotStreamMessageCards,
   BotStreamState,
   BotStreamTurn,
   BotThread,
   BotThreadRequest,
   RunStreamBlocks,
 } from "../api/types.gen";
-import { attachmentDataQuery, cancelTarget, MessageLog, stateText, streamURL } from "./logic";
+import { attachmentDataQuery, cancelTarget, fileQuery, MessageLog, stateText, streamURL } from "./logic";
+import { mountMCPAppCard, renderPageCard, type MountedMCPApp } from "./mcp_host";
 
 export interface BotChat {
   close(): void;
@@ -216,6 +219,123 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
   let bubbleText = ""; // the reply text it shows
   // a turn whose reply was posted, and the text it was writing then: that text is not shown again
   let posted = { turn: "", text: "" };
+  const mountedApps = new Map<HTMLElement, MountedMCPApp[]>();
+
+  const drawer = document.getElementById("bot-page-drawer");
+  const drawerTitle = drawer?.querySelector<HTMLElement>("[data-drawer-title]") ?? null;
+  const drawerPath = drawer?.querySelector<HTMLElement>("[data-drawer-path]") ?? null;
+  const drawerLink = drawer?.querySelector<HTMLAnchorElement>("[data-drawer-link]") ?? null;
+  const drawerBody = drawer?.querySelector<HTMLElement>("[data-drawer-body]") ?? null;
+  const closeDrawer = (): void => {
+    if (drawer) drawer.hidden = true;
+  };
+  drawer?.querySelector("[data-drawer-close]")?.addEventListener("click", closeDrawer);
+  drawer?.addEventListener("click", (e) => {
+    if (e.target === drawer) closeDrawer();
+  });
+  const onKeyDown = (e: KeyboardEvent): void => {
+    if (e.key === "Escape" && drawer && !drawer.hidden) closeDrawer();
+  };
+  document.addEventListener("keydown", onKeyDown);
+
+  const openPageDrawer = (card: BotStreamCard): void => {
+    if (!drawer || !drawerBody) {
+      if (card.url) go(card.url);
+      return;
+    }
+    if (drawerTitle) drawerTitle.textContent = card.title || card.pageName || "Living Page";
+    if (drawerPath) drawerPath.textContent = card.pagePath || "";
+    if (drawerLink) {
+      drawerLink.href = card.url || "#";
+      drawerLink.hidden = !card.url;
+    }
+    drawer.hidden = false;
+    const existing = card.pageName
+      ? root.querySelector<HTMLElement>(`.living-page[data-page-name="${CSS.escape(card.pageName)}"]`)
+      : null;
+    if (existing) {
+      const clone = existing.cloneNode(true) as HTMLElement;
+      clone.querySelector("p.meta:last-child")?.remove();
+      drawerBody.innerHTML = clone.innerHTML;
+      return;
+    }
+    drawerBody.textContent = "Loading…";
+    if (card.url) {
+      void fetch(card.url, { credentials: "same-origin" })
+        .then((r) => (r.ok ? r.text() : Promise.reject(new Error(`HTTP ${r.status}`))))
+        .then((html) => {
+          const parsed = new DOMParser().parseFromString(html, "text/html");
+          const md = parsed.querySelector(".perm .md, main .md");
+          if (md) {
+            drawerBody.innerHTML = md.innerHTML;
+            return;
+          }
+          throw new Error("missing page content");
+        })
+        .catch(async () => {
+          if (!card.pagePath) {
+            drawerBody.textContent = card.excerpt || "Could not load page.";
+            return;
+          }
+          try {
+            const rows = await querySQLRows(fileQuery(opts.botId, card.pagePath), { redirectOnUnauthorized: true });
+            const pre = document.createElement("pre");
+            pre.textContent = String(rows[0]?.[1] ?? card.excerpt ?? "");
+            drawerBody.replaceChildren(pre);
+          } catch {
+            drawerBody.textContent = card.excerpt || "Could not load page.";
+          }
+        });
+    }
+  };
+
+  const unmountCards = (msgEl: HTMLElement): void => {
+    const prev = mountedApps.get(msgEl);
+    if (prev) {
+      for (const app of prev) app.destroy();
+      mountedApps.delete(msgEl);
+    }
+  };
+
+  const mountCards = (msgEl: HTMLElement, cards: BotStreamCard[]): void => {
+    unmountCards(msgEl);
+    let container = msgEl.querySelector<HTMLElement>(".bot-cards");
+    if (!cards.length) {
+      container?.remove();
+      return;
+    }
+    if (!container) {
+      container = document.createElement("div");
+      container.className = "bot-cards";
+      msgEl.append(container);
+    }
+    container.replaceChildren();
+    const apps: MountedMCPApp[] = [];
+    for (const card of cards) {
+      if (card.kind === "mcp_app" && card.appUrl) {
+        const app = mountMCPAppCard(card);
+        apps.push(app);
+        container.append(app.element);
+      } else if (card.kind === "page") {
+        container.append(renderPageCard(card, openPageDrawer));
+      }
+    }
+    if (apps.length) mountedApps.set(msgEl, apps);
+  };
+
+  // Hydrate server-rendered message cards on initial page load.
+  if (log) {
+    for (const msgEl of log.querySelectorAll<HTMLElement>("[data-message-id]")) {
+      const slot = msgEl.querySelector<HTMLElement>(".bot-cards[data-cards]");
+      if (!slot?.dataset.cards) continue;
+      try {
+        const parsed = JSON.parse(slot.dataset.cards) as BotStreamCard[];
+        if (Array.isArray(parsed)) mountCards(msgEl, parsed);
+      } catch {
+        // ignore malformed server data
+      }
+    }
+  }
 
   const dropBubble = (): void => {
     bubble?.remove();
@@ -287,12 +407,20 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
     }
     if (bubble && bubble.parentElement === log) log?.insertBefore(el, bubble);
     else log?.append(el);
+    if (m.cards?.length) mountCards(el, m.cards);
     follow();
     void showAttachments(el, say);
     if (m.role === "bot") {
       unread = true;
       markRead();
     }
+  };
+
+  const updateCards = (ev: BotStreamMessageCards): void => {
+    const msgEl = log?.querySelector<HTMLElement>(`[data-message-id="${ev.messageId}"]`);
+    if (!msgEl) return;
+    mountCards(msgEl, ev.cards ?? []);
+    follow();
   };
 
   const showBlocks = (b: RunStreamBlocks): void => {
@@ -314,7 +442,7 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
   };
 
   const stream: SSEStream<BotSSEEventMap> = openSSEStream<BotSSEEventMap>(streamURL(opts.botId, opts.threadId, opts.after), {
-    events: ["bot", "turns", "message", "blocks", "activity", "ready"],
+    events: ["bot", "turns", "message", "cards", "blocks", "activity", "ready"],
     on: {
       bot: (s) => {
         state = s;
@@ -329,6 +457,7 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
         showState();
       },
       message: addMessage,
+      cards: updateCards,
       blocks: showBlocks,
       activity: showActivity,
     },
@@ -397,9 +526,14 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
 
   return {
     close: () => {
-      stream.close();
+      document.removeEventListener("keydown", onKeyDown);
       document.removeEventListener("visibilitychange", seenAgain);
       window.removeEventListener("focus", seenAgain);
+      for (const apps of mountedApps.values()) {
+        for (const app of apps) app.destroy();
+      }
+      mountedApps.clear();
+      stream.close();
     },
     get state() {
       return state;

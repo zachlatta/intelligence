@@ -1,0 +1,153 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { installDom, type DomEnv } from "../testutil/dom.ts";
+import type { BotStreamCard, SQLResponse } from "../api/types.gen.ts";
+import { isSafeAppFrameURL, isSafeOpenLinkURL, mountMCPAppCard, renderPageCard, type MountedMCPApp } from "./mcp_host.ts";
+
+let env: DomEnv | undefined;
+let mounted: MountedMCPApp | undefined;
+
+afterEach(async () => {
+  mounted?.destroy();
+  mounted = undefined;
+  await env?.cleanup();
+  env = undefined;
+});
+
+function makeFakeFrame(win: Window, iframe: HTMLIFrameElement): { posted: unknown[]; send: (data: unknown, origin?: string) => void } {
+  const posted: unknown[] = [];
+  const fakeContentWindow = {
+    postMessage(msg: unknown) {
+      posted.push(msg);
+    },
+  } as unknown as Window;
+  Object.defineProperty(iframe, "contentWindow", { configurable: true, value: fakeContentWindow });
+  return {
+    posted,
+    send(data: unknown, origin = win.location.origin) {
+      win.dispatchEvent(new MessageEvent("message", { data, origin, source: fakeContentWindow }));
+    },
+  };
+}
+
+const sampleCard: BotStreamCard = {
+  id: "11111111-2222-4333-8444-555555555555",
+  kind: "mcp_app",
+  title: "Ship docs update",
+  resourceUri: "ui://intelligence/review",
+  toolName: "show_proposal",
+  appUrl: "/api/bots/mcp-app?uri=ui%3A%2F%2Fintelligence%2Freview",
+  structuredContent: {
+    id: "22222222-3333-4444-8555-666666666666",
+    status: "pending",
+    approvalURL: "https://intelligence.example.com/workflow-proposals/22222222-3333-4444-8555-666666666666",
+    embedURL: "https://intelligence.example.com/embed/workflow-proposals/22222222-3333-4444-8555-666666666666?token=fresh",
+  },
+};
+
+describe("mcp_host", () => {
+  test("validates frame and open-link URLs strictly", () => {
+    expect(isSafeAppFrameURL("/api/bots/mcp-app?uri=ui%3A%2F%2Fintelligence%2Freview")).toBe(true);
+    expect(isSafeAppFrameURL("https://evil.example.com/api/bots/mcp-app?uri=x")).toBe(false);
+    expect(isSafeAppFrameURL("//evil.example.com/api/bots/mcp-app?uri=x")).toBe(false);
+
+    expect(isSafeOpenLinkURL("/workflow-proposals/123", "http://localhost:8080")).toBe("/workflow-proposals/123");
+    expect(isSafeOpenLinkURL("https://intelligence.example.com/runs/1", "http://localhost:8080")).toBe("https://intelligence.example.com/runs/1");
+    expect(isSafeOpenLinkURL("http://localhost:8080/runs/1", "http://localhost:8080")).toBe("http://localhost:8080/runs/1");
+    expect(isSafeOpenLinkURL("http://evil.example.com/phish", "http://localhost:8080")).toBe("");
+    expect(isSafeOpenLinkURL("javascript:alert(1)", "https://intelligence.example.com")).toBe("");
+    expect(isSafeOpenLinkURL("data:text/html,<h1>x</h1>", "https://intelligence.example.com")).toBe("");
+    expect(isSafeOpenLinkURL("//evil.example.com/x", "https://intelligence.example.com")).toBe("");
+  });
+
+  test("handles ui/initialize, tool-result delivery, read-only tools/call, size-changed and safe ui/open-link", async () => {
+    env = installDom({ url: "https://intelligence.example.com/bots/chief" });
+    const win = env.window as unknown as Window;
+    const opened: string[] = [];
+    const queries: Array<{ sql: string; limit?: number }> = [];
+
+    mounted = mountMCPAppCard(sampleCard, {
+      window: win,
+      document: env.window.document as unknown as Document,
+      openLink: (u) => opened.push(u),
+      querySQL: async (sql, opts): Promise<SQLResponse> => {
+        queries.push({ sql, limit: opts?.limit });
+        return { columns: [{ name: "status", type: "text" }], rows: [["pending"]], rowCount: 1, truncated: false };
+      },
+    });
+    expect(mounted.iframe.getAttribute("sandbox")).toBe("allow-scripts allow-forms allow-same-origin");
+    expect(mounted.iframe.src).toContain("/api/bots/mcp-app?uri=ui%3A%2F%2Fintelligence%2Freview");
+
+    const frame = makeFakeFrame(win, mounted.iframe);
+
+    // 1. Handshake: ui/initialize
+    frame.send({ jsonrpc: "2.0", id: 1, method: "ui/initialize", params: { protocolVersion: "2026-01-26" } });
+    const initReply = frame.posted[0] as { id: number; result: { protocolVersion: string; hostContext: { toolInfo: { tool: { name: string } } } } };
+    expect(initReply.id).toBe(1);
+    expect(initReply.result.protocolVersion).toBe("2026-01-26");
+    expect(initReply.result.hostContext.toolInfo.tool.name).toBe("show_proposal");
+
+    // 2. ui/notifications/initialized triggers ui/notifications/tool-result with structuredContent
+    frame.send({ jsonrpc: "2.0", method: "ui/notifications/initialized", params: {} });
+    const toolResult = frame.posted[1] as { method: string; params: { structuredContent: { embedURL: string } } };
+    expect(toolResult.method).toBe("ui/notifications/tool-result");
+    expect(toolResult.params.structuredContent.embedURL).toContain("token=fresh");
+
+    // 3. Read-only tools/call (`query`) succeeds via /api/sql
+    frame.send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "query", arguments: { query: "SELECT 1", limit: 5 } } });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(queries).toEqual([{ sql: "SELECT 1", limit: 5 }]);
+    const queryReply = frame.posted[2] as { id: number; result: { isError: boolean; structuredContent: SQLResponse } };
+    expect(queryReply.id).toBe(2);
+    expect(queryReply.result.isError).toBe(false);
+    expect(queryReply.result.structuredContent.rows).toEqual([["pending"]]);
+
+    // 4. Write or non-query tools/call is strictly refused!
+    frame.send({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "propose_mutation", arguments: {} } });
+    const refusedReply = frame.posted[3] as { id: number; error: { code: number; message: string } };
+    expect(refusedReply.id).toBe(3);
+    expect(refusedReply.error.code).toBe(-32601);
+    expect(queries).toHaveLength(1);
+
+    // 5. ui/notifications/size-changed and ui/size-changed smoothly resize iframe height
+    frame.send({ jsonrpc: "2.0", method: "ui/notifications/size-changed", params: { height: 342.2 } });
+    expect(mounted.iframe.style.height).toBe("343px");
+    frame.send({ jsonrpc: "2.0", method: "ui/size-changed", params: { height: 5000 } });
+    expect(mounted.iframe.style.height).toBe("1400px");
+
+    // 6. ui/open-link opens safe URLs and rejects unsafe javascript: / cross-origin http:
+    frame.send({ jsonrpc: "2.0", id: 4, method: "ui/open-link", params: { url: "https://intelligence.example.com/workflow-proposals/1" } });
+    frame.send({ jsonrpc: "2.0", id: 5, method: "ui/open-link", params: { url: "javascript:alert(1)" } });
+    expect(opened).toEqual(["https://intelligence.example.com/workflow-proposals/1"]);
+    const badLinkReply = frame.posted[5] as { id: number; error: { code: number } };
+    expect(badLinkReply.id).toBe(5);
+    expect(badLinkReply.error.code).toBe(-32602);
+
+    // 7. Cross-origin message is ignored even if source matches
+    const countBefore = frame.posted.length;
+    frame.send({ jsonrpc: "2.0", id: 6, method: "ui/open-link", params: { url: "/safe" } }, "https://evil.example.com");
+    expect(frame.posted.length).toBe(countBefore);
+  });
+
+  test("renders clickable Living Page preview card", () => {
+    env = installDom({ url: "https://intelligence.example.com/bots/chief" });
+    const doc = env.window.document as unknown as Document;
+    let opened: BotStreamCard | null = null;
+    const card: BotStreamCard = {
+      id: "page-card-1",
+      kind: "page",
+      title: "Weekly Plan",
+      pagePath: "pages/weekly-plan.md",
+      pageName: "weekly-plan",
+      excerpt: "Focus on MCP Apps host and living pages.",
+      url: "/bots/chief/pages/weekly-plan",
+    };
+    const el = renderPageCard(card, (c) => (opened = c), doc);
+    expect(el.textContent).toContain("Weekly Plan");
+    expect(el.textContent).toContain("pages/weekly-plan.md");
+    expect(el.textContent).toContain("Focus on MCP Apps host");
+    const link = el.querySelector<HTMLAnchorElement>("a.page-link");
+    expect(link?.getAttribute("href")).toBe("/bots/chief/pages/weekly-plan");
+    el.click();
+    expect(opened).toEqual(card);
+  });
+});

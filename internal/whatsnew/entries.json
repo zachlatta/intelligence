@@ -1,5 +1,13 @@
 [
   {
+    "id": "bot-chat-mcp-apps",
+    "released": "2026-12-21",
+    "title": "Bots: inline MCP App review cards and Living Page previews in chat",
+    "summary": "A bot's chat now hosts MCP Apps (io.modelcontextprotocol/ui) and Living Page preview cards inline under its replies. Linking a pending workflow proposal, waiting sign-off, pending schedule or agent token request automatically attaches a live review card (with freshly signed inline review access when PUBLIC_URL is set, never stored in Postgres). Updating a pages/*.md file adds a clickable Living Page card that opens in a slide-over drawer. Bots can also attach cards explicitly with intelligence bot card.",
+    "media": "bot-chat-mcp-apps.png",
+    "mediaAlt": "The page of a bot named Chief on a local instance with throwaway data: inside Chief's reply bubble are an inline Living Page preview card for Weekly Plan (pages/weekly-plan.md) with an Open link and an inline MCP App review card for a pending Factory Task run proposal (Refresh the example onboarding guide on host-1 and github.com/example/docs) marked Waiting for your review, beside the inspector's Pages tab."
+  },
+  {
     "id": "bot-unread-badges-and-gate-tests",
     "released": "2026-12-21",
     "title": "Bots: unread badges, and Test gate for routines",

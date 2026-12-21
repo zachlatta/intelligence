@@ -217,6 +217,9 @@ func (s *Store) Reply(ctx context.Context, account int64, host, turnID, text str
 			VALUES ($1, $2, $3, 'bot', $4, $5, $6, $7, $8) RETURNING id`, account, t.BotID, t.ThreadID, a.Origin, a.Name, text, t.ID, now).Scan(&out.ID); err != nil {
 			return err
 		}
+		if err := bindAndAutoAttachReplyCardsTx(ctx, tx, account, *t, out.ID, text, now); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(ctx, `UPDATE bot_threads SET last_message_at = $2 WHERE id = $1`, t.ThreadID, now); err != nil {
 			return err
 		}
@@ -471,7 +474,18 @@ func (s *Store) HostWriteFile(ctx context.Context, account int64, host, turnID, 
 	_, err = s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
 		var err error
 		out, err = writeFile(ctx, tx, account, t.BotID, turnActor(*t), path, content, strings.TrimSpace(expectSHA256), now)
-		return err
+		if err != nil {
+			return err
+		}
+		if LivingPageName(path) != "" {
+			msgID, err := latestTurnBotMessageID(ctx, tx, t.ID)
+			if err != nil {
+				return err
+			}
+			_, err = attachPageCardTx(ctx, tx, account, *t, msgID, path, content, now)
+			return err
+		}
+		return nil
 	})
 	return out, err
 }

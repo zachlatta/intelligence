@@ -47,6 +47,7 @@ func (a *app) botRoutes(mux *http.ServeMux) {
 	// a turn's host, with its key: only for the turn it runs, only its own bot; a container
 	// turn's also with its container's run token (botTurnBound)
 	mux.HandleFunc("POST /api/bot-turns/{id}/reply", a.hostWrite(a.botTurnBound(a.botTurnReply)))
+	mux.HandleFunc("POST /api/bot-turns/{id}/cards", a.hostWrite(a.botTurnBound(a.botTurnCard)))
 	mux.HandleFunc("POST /api/bot-turns/{id}/quiet", a.hostWrite(a.botTurnBound(a.botTurnQuiet)))
 	mux.HandleFunc("POST /api/bot-turns/{id}/notify", a.hostWrite(a.botTurnBound(a.botTurnNotify)))
 	mux.HandleFunc("GET /api/bot-turns/{id}/files", a.hostRead(a.botTurnBound(a.botTurnFilesGet)))

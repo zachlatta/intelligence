@@ -865,6 +865,17 @@ func (e *Engine) collected(ctx context.Context, commandID string, c commandRow) 
 					return nil, err
 				default:
 					changed = true
+					if LivingPageName(p) != "" {
+						msgID, err := latestTurnBotMessageID(ctx, tx, t.ID)
+						if err != nil {
+							return nil, err
+						}
+						if msgID != nil {
+							if _, err := attachPageCardTx(ctx, tx, t.Account, t, msgID, p, f.Content, now); err != nil {
+								return nil, err
+							}
+						}
+					}
 				}
 			}
 			for _, p := range c.result.BotFiles.Deleted {
@@ -1072,8 +1083,12 @@ func takeFinalAnswer(ctx context.Context, tx pgx.Tx, account int64, t Turn, now 
 		text = strings.ToValidUTF8(text[:maxMessageBytes-len("\n[cut]")], "") + "\n[cut]"
 	}
 	a := turnActor(t)
-	if _, err := tx.Exec(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, turn_id, created_at)
-		VALUES ($1, $2, $3, 'bot', $4, $5, $6, $7, $8)`, account, t.BotID, t.ThreadID, a.Origin, a.Name, text, t.ID, now); err != nil {
+	var msgID int64
+	if err := tx.QueryRow(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, turn_id, created_at)
+		VALUES ($1, $2, $3, 'bot', $4, $5, $6, $7, $8) RETURNING id`, account, t.BotID, t.ThreadID, a.Origin, a.Name, text, t.ID, now).Scan(&msgID); err != nil {
+		return "", err
+	}
+	if err := bindAndAutoAttachReplyCardsTx(ctx, tx, account, t, msgID, text, now); err != nil {
 		return "", err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE bot_threads SET last_message_at = $2 WHERE id = $1`, t.ThreadID, now); err != nil {

@@ -48,15 +48,16 @@ type botStreamState struct {
 // botStreamMessage is "message": one of the thread's messages, oldest first, with its Markdown
 // rendered (raw HTML shown as text). Its event id resumes the stream after it.
 type botStreamMessage struct {
-	ID          int64     `json:"id"`
-	ThreadID    string    `json:"threadId"`
-	Role        string    `json:"role"` // user, bot or system
-	OriginClass string    `json:"originClass"`
-	Author      string    `json:"author"`
-	Body        string    `json:"body"`
-	HTML        string    `json:"html"`
-	TurnID      string    `json:"turnId"`
-	CreatedAt   time.Time `json:"createdAt" tstype:"string"`
+	ID          int64           `json:"id"`
+	ThreadID    string          `json:"threadId"`
+	Role        string          `json:"role"` // user, bot or system
+	OriginClass string          `json:"originClass"`
+	Author      string          `json:"author"`
+	Body        string          `json:"body"`
+	HTML        string          `json:"html"`
+	TurnID      string          `json:"turnId"`
+	Cards       []botStreamCard `json:"cards,omitempty"`
+	CreatedAt   time.Time       `json:"createdAt" tstype:"string"`
 }
 
 // botStreamTurn is one of the thread's turns, as "turns" lists them.
@@ -302,8 +303,8 @@ func botTurnLabel(status, activeTurn string, queued int64) string {
 }
 
 // readBotMessages is the thread's messages after id after, oldest first: all of them after a
-// positive id, else its newest limit.
-func readBotMessages(ctx context.Context, v viewer, thread string, after int64, limit int) ([]botStreamMessage, error) {
+// positive id, else its newest limit, with their attachments rendered and their cards hydrated.
+func (a *app) readBotMessages(ctx context.Context, r *http.Request, v viewer, thread string, after int64, limit int) ([]botStreamMessage, error) {
 	rows, err := v.pool.Query(ctx, `SELECT * FROM (
 			SELECT id, thread_id::text, role, origin_class, author, body, coalesce(turn_id::text, ''), created_at FROM bot_messages
 			WHERE thread_id = $1 AND id > $2 ORDER BY id DESC LIMIT $3) m ORDER BY id`, thread, after, limit)
@@ -322,7 +323,9 @@ func readBotMessages(ctx context.Context, v viewer, thread string, after int64, 
 		return nil, err
 	}
 	var ids []string
+	msgIDs := make([]int64, 0, len(msgs))
 	for _, m := range msgs {
+		msgIDs = append(msgIDs, m.ID)
 		for _, ref := range attachment.Reference.FindAllStringSubmatch(m.Body, -1) {
 			ids = append(ids, ref[1])
 		}
@@ -331,8 +334,15 @@ func readBotMessages(ctx context.Context, v viewer, thread string, after int64, 
 	if err != nil {
 		return nil, err
 	}
+	cardsByMsg, err := a.hydrateBotMessageCards(ctx, r, v, msgIDs)
+	if err != nil {
+		return nil, err
+	}
 	for i := range msgs {
 		msgs[i].HTML = botMessageHTML(msgs[i].Body, files)
+		if cards := cardsByMsg[msgs[i].ID]; len(cards) > 0 {
+			msgs[i].Cards = cards
+		}
 	}
 	return msgs, nil
 }
@@ -458,7 +468,7 @@ func (a *app) botPageStream(v viewer) http.HandlerFunc {
 		w.Header().Set("X-Accel-Buffering", "no")
 		w.WriteHeader(http.StatusOK)
 
-		s := &botPageStreamer{a: a, v: v, w: w, flusher: flusher, ctx: ctx, ref: ref, cursor: cursor, wake: make(chan struct{}, 1)}
+		s := &botPageStreamer{a: a, v: v, r: r, w: w, flusher: flusher, ctx: ctx, ref: ref, cursor: cursor, wake: make(chan struct{}, 1), cardKeys: map[int64]string{}}
 		defer s.unfollow()
 		if err := s.refresh(true); err != nil {
 			s.fail(err)
@@ -511,15 +521,17 @@ func (a *app) botPageStream(v viewer) http.HandlerFunc {
 type botPageStreamer struct {
 	a       *app
 	v       viewer
+	r       *http.Request
 	w       http.ResponseWriter
 	flusher http.Flusher
 	ctx     context.Context
 	ref     botRef
 	cursor  *streamCursor // eventID: the last message sent; agents: the followed agent's transcript
 
-	state botStreamState
-	sent  bool // state was sent
-	turns []botStreamTurn
+	state    botStreamState
+	sent     bool // state was sent
+	turns    []botStreamTurn
+	cardKeys map[int64]string // messageID -> fingerprint of card IDs already sent
 
 	// the running turn's agent it follows: its host's agents topic, and its transcript
 	host, agent string
@@ -564,20 +576,72 @@ func (s *botPageStreamer) refresh(first bool) error {
 	if s.cursor.eventID > 0 {
 		limit = 1000
 	}
-	msgs, err := readBotMessages(s.ctx, s.v, s.ref.Thread, s.cursor.eventID, limit)
+	msgs, err := s.a.readBotMessages(s.ctx, s.r, s.v, s.ref.Thread, s.cursor.eventID, limit)
 	if err != nil {
 		return err
 	}
 	for _, m := range msgs {
 		s.cursor.eventID = m.ID
+		s.cardKeys[m.ID] = cardFingerprint(m.Cards)
 		if err := s.send("message", s.cursor.encode(), m); err != nil {
 			return err
 		}
+	}
+	if err := s.refreshCards(first); err != nil {
+		return err
 	}
 	if err := s.follow(); err != nil {
 		return err
 	}
 	return s.flushBlocks()
+}
+
+func cardFingerprint(cards []botStreamCard) string {
+	if len(cards) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, c := range cards {
+		b.WriteString(c.ID)
+		b.WriteByte(':')
+		b.WriteString(c.Title)
+		b.WriteByte(';')
+	}
+	return b.String()
+}
+
+// refreshCards checks recent messages in this thread for cards added after the message was
+// streamed (for example after workspace collection attaches a Living Page card).
+func (s *botPageStreamer) refreshCards(first bool) error {
+	rows, err := s.v.pool.Query(s.ctx, `SELECT DISTINCT message_id FROM bot_message_cards
+		WHERE thread_id = $1 AND message_id IS NOT NULL AND message_id <= $2
+		ORDER BY message_id DESC LIMIT 20`, s.ref.Thread, s.cursor.eventID)
+	if err != nil {
+		return err
+	}
+	msgIDs, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+	if err != nil || len(msgIDs) == 0 {
+		return err
+	}
+	cardsByMsg, err := s.a.hydrateBotMessageCards(s.ctx, s.r, s.v, msgIDs)
+	if err != nil {
+		return err
+	}
+	for _, id := range msgIDs {
+		cards := cardsByMsg[id]
+		fp := cardFingerprint(cards)
+		if fp == "" || s.cardKeys[id] == fp {
+			continue
+		}
+		s.cardKeys[id] = fp
+		if first {
+			continue // initial load already rendered these cards on the page
+		}
+		if err := s.send("cards", "", botStreamMessageCards{MessageID: id, Cards: cards}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func sameBotTurn(a, b botStreamTurn) bool {
