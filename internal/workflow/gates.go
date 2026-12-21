@@ -290,8 +290,9 @@ func lastLines(s string, n int) string {
 // review is recorded): work-step agents (step_kind = 'step') may not review the work, while
 // gate-step agents (step_kind = 'gate') preserve first-step evidence and parent links without
 // creating a verdict or conflating them with builders. Already-recorded archived agents are not
-// re-recorded on later steps. A V2 run with a repository does not leave the step when the host
-// could not list them.
+// re-recorded on later steps. A V2 run with a repository fails closed when leaving a work step
+// without a validated agent list; on a gate step, a missing agent list skips recording instead of
+// blocking the move (e.g. stale base-check sending the run back).
 func recordStepAgents(ctx context.Context, tx pgx.Tx, r run) error {
 	if r.Runtime != RuntimeContainer || r.Step < 0 || r.Step >= len(r.Def.Steps) {
 		return nil
@@ -301,8 +302,8 @@ func recordStepAgents(ctx context.Context, tx pgx.Tx, r run) error {
 		return nil
 	}
 	rep := runnerReportFrom(ctx)
-	if r.Repo != "" && !rep.HasAgents && !serviceMoveFrom(ctx) {
-		// Without the complete validated list no builder or gate helper would be recorded, and a
+	if kind == KindStep && r.Repo != "" && !rep.HasAgents && !serviceMoveFrom(ctx) {
+		// Without the complete validated list no builder would be recorded, and a
 		// builder could then review its own work.
 		return conflict("Not moved: Intelligence could not read this V2 run's agents from its container (its Paseo daemon did not answer or its agent inventory was invalid), " +
 			"so it cannot record who worked on this step. Make this move with `intelligence workflow` inside the run's container " +

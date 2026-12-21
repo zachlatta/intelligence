@@ -391,3 +391,72 @@ func TestV2FreshReviewerPerGateAndParentChain(t *testing.T) {
 		t.Fatalf("V1 next out of gate status = %d, want 200", code)
 	}
 }
+
+// Regression test for M1: a stale base-check at a gate on a repo-backed V2 run (sent through the
+// real agent socket, which does not stamp base-check with the agent list) must return 200 and
+// send the run back to step 0 rather than failing with 409. Leaving a gate when the Paseo daemon
+// briefly fails to answer must also skip gate-step agent recording rather than refusing the move,
+// while leaving a work step still fails closed (409) when the agent list is unavailable.
+func TestV2StaleBaseCheckAtGateSendsRunBack(t *testing.T) {
+	t.Parallel()
+	g := newV2Rig(t)
+	ctx := t.Context()
+
+	d := v2Definition(workflow.Project{Mode: workflow.ProjectFixed, Directory: g.repo})
+	d.Steps = []workflow.Step{
+		{ID: "build", Kind: workflow.KindStep, Title: "Do the work", Instructions: "Do {{input}}."},
+		{ID: "meets", Kind: workflow.KindGate, Title: "Meets the request", Instructions: "Review it."},
+		{ID: "finish", Kind: workflow.KindStep, Title: "Finish it", Instructions: "Finish it."},
+	}
+	run := g.start(g.workflow("StaleGate", d), "Add a feature")
+	g.pass()
+	g.deliver()
+
+	var orch string
+	if err := g.d.Owner.QueryRow(ctx, `SELECT orchestrator_id FROM workflow_runs WHERE id = $1`, run).Scan(&orch); err != nil || orch == "" {
+		t.Fatalf("orchestrator %q (%v)", orch, err)
+	}
+	g.daemon.SetAgents(runAgent(orch, ""), runAgent("builder-1", orch))
+	if code, msg := g.sockMove(run, orch, `{"move":"next","summary":"built it"}`); code != http.StatusOK {
+		t.Fatalf("next into gate: %d %s", code, msg)
+	}
+	g.deliver()
+
+	// Stale base-check at the gate through the real agent socket returns 200 and moves back to step 0.
+	stale := map[string]any{
+		"move": "base-check",
+		"base": map[string]any{
+			"head":    strings.Repeat("a", 40),
+			"base":    strings.Repeat("b", 40),
+			"baseRef": "origin/main",
+			"behind":  1,
+			"renamed": []string{"a.go → b.go"},
+			"stale":   true,
+			"detail":  "stale: renamed a.go → b.go. Rebase it.",
+		},
+	}
+	b, _ := json.Marshal(stale)
+	code, msg := g.sockMove(run, "checker-1", string(b))
+	status, _, step := g.run(run)
+	if code != http.StatusOK || status != workflow.Running || step != 0 {
+		t.Fatalf("stale base-check at gate: %d %s (status=%s step=%d), want 200 running step 0", code, msg, status, step)
+	}
+
+	// Re-enter the gate, then simulate a brief Paseo daemon failure when leaving the gate via back:
+	// leaving a gate skips recording gate-step agents instead of refusing with 409.
+	if code, msg := g.sockMove(run, orch, `{"move":"next","summary":"rebased"}`); code != http.StatusOK {
+		t.Fatalf("next back into gate: %d %s", code, msg)
+	}
+	g.deliver()
+	g.daemon.FailRequest("fetch_agents_request", "transient daemon error")
+	if code, msg := g.sockMove(run, orch, `{"move":"back","step":"build","why":"needs tweak"}`); code != http.StatusOK {
+		t.Fatalf("back out of gate while daemon unavailable: %d %s, want 200", code, msg)
+	}
+	if _, _, step := g.run(run); step != 0 {
+		t.Fatalf("step after back from gate = %d, want 0", step)
+	}
+	// Leaving the work step while the daemon is unavailable still fails closed (409).
+	if code, msg := g.sockMove(run, orch, `{"move":"next","summary":"built again"}`); code != http.StatusConflict {
+		t.Fatalf("next out of work step while daemon unavailable: %d %s, want 409", code, msg)
+	}
+}
