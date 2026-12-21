@@ -33,7 +33,7 @@ Change, as an agent with an agent approval token (INTELLIGENCE_AGENT_TOKEN, --to
       [--bg-model-group <group> | --bg-provider <p> --bg-model <m> [--bg-thinking <t>]]
       [--emoji <emoji>] [--role <text>] [--primary=true|false] [--template blank|chief-of-staff|monitor]
       [--runtime paseo|container] [--host <host>] [--repo <path>] [--repo-url <host/owner/name>]
-      [--pdw-capabilities <c1,c2>] [--notify-policy all|important|urgent_only|none]   (needs create; primary/elevated PDW also needs bot_edit)
+      [--notify-policy all|important|urgent_only|none]                               (needs create; primary also needs bot_edit)
       A model group (its token, name or id: read model_groups) gives each turn the group's best eligible
       model as it starts; a fixed --provider/--model given too is its fallback. The background (routines)
       follows the foreground unless given its own.
@@ -41,7 +41,7 @@ Change, as an agent with an agent approval token (INTELLIGENCE_AGENT_TOKEN, --to
       [--status active|paused] [--model-group <group>] [--bg-model-group <group>]
       [--provider <p>] [--model <m>] [--thinking <t>] [--bg-provider <p>] [--bg-model <m>] [--bg-thinking <t>]
       [--runtime paseo|container] [--host <host>] [--repo <path>] [--repo-url <host/owner/name>]
-      [--pdw-capabilities <c1,c2>] [--notify-policy all|important|urgent_only|none]   (needs bot_edit)
+      [--notify-policy all|important|urgent_only|none]                               (needs bot_edit)
   intelligence bot delete <bot>                                                        (needs bot_delete)
   intelligence bot message <bot> --text <text>|@<file>|- [--thread <id>]              (needs launch or input)
   intelligence bot file put <bot> --path <path> --content <text>|@<file>|- [--expect <sha256>|new]   (create or bot_edit)
@@ -176,7 +176,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	bgProvider, bgModel, bgThinking := str("bg-provider"), str("bg-model"), str("bg-thinking")
 	modelGroup, bgModelGroup := str("model-group"), str("bg-model-group")
 	runtime, host, repo, repoURL, notifyPolicy := str("runtime"), str("host"), str("repo"), str("repo-url"), str("notify-policy")
-	pdwCaps, baseUpdatedAt := str("pdw-capabilities"), str("base-updated-at")
+	baseUpdatedAt := str("base-updated-at")
 	primary := fs.Bool("primary", false, "")
 	instructions, cron, tz, every, at, gate, overlap := str("instructions"), str("cron"), str("tz"), str("every"), str("at"), str("gate"), str("overlap")
 	modelClass, routineStatus := str("model-class"), str("status")
@@ -251,25 +251,12 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		return c.printJSON(c.do(http.MethodPost, p, "", body))
 	}
 
-	parsePDWCaps := func(raw string) []string {
-		out := []string{}
-		for _, part := range strings.Split(raw, ",") {
-			part = strings.TrimSpace(part)
-			if part != "" {
-				out = append(out, part)
-			}
-		}
-		return out
-	}
 	buildCreateSpec := func() map[string]any {
 		spec := map[string]any{"slug": *slug, "name": *name, "emoji": *emoji, "role": *role, "template": *tmpl, "provider": *provider, "model": *model,
 			"thinking": *thinking, "bgProvider": *bgProvider, "bgModel": *bgModel, "bgThinking": *bgThinking, "runtime": *runtime,
 			"host": *host, "repo": *repo, "repoUrl": *repoURL, "notifyPolicy": *notifyPolicy, "modelGroup": *modelGroup, "bgModelGroup": *bgModelGroup}
 		if visited["primary"] {
 			spec["primary"] = *primary
-		}
-		if visited["pdw-capabilities"] {
-			spec["pdwCapabilities"] = parsePDWCaps(*pdwCaps)
 		}
 		return spec
 	}
@@ -291,9 +278,6 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		}
 		if visited["primary"] {
 			patch["primary"] = *primary
-		}
-		if visited["pdw-capabilities"] {
-			patch["pdwCapabilities"] = parsePDWCaps(*pdwCaps)
 		}
 		return patch
 	}
@@ -332,7 +316,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		}
 		patch := buildUpdatePatch()
 		if len(patch) == 0 {
-			return usage(errors.New("update needs at least one field flag (such as --name, --model-group, --runtime, --primary, --status, --pdw-capabilities)"))
+			return usage(errors.New("update needs at least one field flag (such as --name, --model-group, --runtime, --primary, --status)"))
 		}
 		return withToken(http.MethodPut, "/api/bots/"+ref, patch)
 	case "delete":

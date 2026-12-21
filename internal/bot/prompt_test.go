@@ -145,3 +145,34 @@ func TestPromptPrimaryBotInjectsLiveRosterAndChiefOfStaffGuidance(t *testing.T) 
 		}
 	}
 }
+
+// Every bot gets the two-tier shared-vs-individual skill model and shared skill provenance rules
+// naming its bot slug and turn ID.
+func TestPromptSharedVsLocalSkillsAndProvenance(t *testing.T) {
+	t.Parallel()
+	const turnID = "66666666-7777-4888-9999-000000000000"
+	sys, _ := BuildPrompt(PromptInput{
+		Bot:  Bot{ID: "11111111-2222-4333-8444-555555555555", Slug: "alpha-bot", Name: "Alpha"},
+		Turn: Turn{ID: turnID, Kind: "message"},
+	})
+	for _, want := range []string{
+		"Shared skills",
+		"Individual skills",
+		"skills__skill_read",
+		"skills__skill_write",
+		"skills__skill_edit",
+		"skills__skill_delete",
+		"provenance",
+		"bot/alpha-bot",
+		turnID,
+	} {
+		if !strings.Contains(sys, want) {
+			t.Errorf("prompt lacks %q", want)
+		}
+	}
+	for _, forbidden := range []string{"Shared skills are read-only for you", "NEVER call skills__skill_write"} {
+		if strings.Contains(sys, forbidden) {
+			t.Errorf("prompt should not contain %q", forbidden)
+		}
+	}
+}

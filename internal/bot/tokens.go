@@ -72,20 +72,14 @@ func TokenScopeAllows(scope string) error {
 	return nil
 }
 
-// tokenMayChange refuses an agent's change to b's files or routines when b is the primary bot or
-// has PDW capabilities beyond the read-only default, unless the owner explicitly granted bot_edit
-// on the agent approval token.
+// tokenMayChange refuses an agent's change to b's files or routines when b is the primary bot,
+// unless the owner explicitly granted bot_edit on the agent approval token.
 func tokenMayChange(actor Actor, b Bot, actions []string) error {
 	if actor.TokenID == "" || slices.Contains(actions, "bot_edit") {
 		return nil
 	}
 	if b.Primary {
 		return forbidden("%s is the primary bot: only the owner or a token with bot_edit changes its files and routines", b.Slug)
-	}
-	for _, c := range b.PDWCapabilities {
-		if !slices.Contains(DefaultPDWCapabilities, c) {
-			return forbidden("%s has PDW capabilities beyond %s: only the owner or a token with bot_edit changes its files and routines", b.Slug, strings.Join(DefaultPDWCapabilities, ", "))
-		}
 	}
 	return nil
 }

@@ -35,7 +35,6 @@ func TestContainerLauncherStartsCollectsAndRefusesGates(t *testing.T) {
 	f.e.Container = ContainerLauncher{}
 	sp := spec("boxed")
 	sp.Runtime = RuntimeContainer
-	sp.PDWCapabilities = []string{"pdw_read", "skills_read"}
 	if _, err := f.s.Create(f.ctx, f.ann, owner, sp); err != nil {
 		t.Fatal(err)
 	}
@@ -65,12 +64,9 @@ func TestContainerLauncherStartsCollectsAndRefusesGates(t *testing.T) {
 
 	f.exec(`UPDATE hosts SET runtime = 'container' WHERE name = 'box-1'`)
 	f.pass()
-	turn, extra := f.turn(m.TurnID)
+	turn, _ := f.turn(m.TurnID)
 	if turn.Status != TurnStarting || turn.Host != "box-1" {
 		t.Fatalf("container turn = %+v", turn)
-	}
-	if caps, _ := extra["pdw_capabilities"].([]any); len(caps) != 2 {
-		t.Fatalf("the turn's capabilities = %v", extra["pdw_capabilities"])
 	}
 	starts := f.commands(hostclient.BotTurnStartKind)
 	a := startArgs(t, starts[len(starts)-1])

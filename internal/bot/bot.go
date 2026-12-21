@@ -30,7 +30,6 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
-	"github.com/zachlatta/intelligence/internal/secretbroker"
 	"github.com/zachlatta/intelligence/internal/webpush"
 )
 
@@ -62,15 +61,11 @@ const (
 // Templates are the starter presets a bot can be made from.
 var Templates = []string{TemplateBlank, TemplateChiefOfStaff, TemplateMonitor}
 
-// DefaultPDWCapabilities keep shared PDW data and skills read-only.
-var DefaultPDWCapabilities = []string{"pdw_read", "skills_read"}
-
 const (
 	maxNameRunes      = 200
 	maxEmojiRunes     = 16
 	maxRoleRunes      = 2000
 	maxTitleRunes     = 200
-	maxCapabilities   = 32
 	maxMessageBytes   = 256 << 10
 	maxInitialFiles   = 32
 	maxModelFieldLen  = 200
@@ -80,11 +75,10 @@ const (
 )
 
 var (
-	slugRe       = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,47}$`)
-	uuidRe       = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
-	providerRe   = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
-	capabilityRe = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
-	clockRe      = regexp.MustCompile(`^([01][0-9]|2[0-3]):[0-5][0-9]$`)
+	slugRe     = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,47}$`)
+	uuidRe     = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	providerRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
+	clockRe    = regexp.MustCompile(`^([01][0-9]|2[0-3]):[0-5][0-9]$`)
 )
 
 // Error is a refusal with the HTTP status it answers.
@@ -188,7 +182,6 @@ type Bot struct {
 	Host                  string          `json:"host"`
 	Repo                  string          `json:"repo"`
 	RepoURL               string          `json:"repoUrl"`
-	PDWCapabilities       []string        `json:"pdwCapabilities"`
 	NotifyPolicy          string          `json:"notifyPolicy"`
 	QuietHours            json.RawMessage `json:"quietHours"`
 	CreatedBy             string          `json:"createdBy"`
@@ -199,7 +192,7 @@ type Bot struct {
 }
 
 const botColumns = `b.id::text, b.account_id, b.slug, b.name, b.role, b.is_primary, b.template, b.status, b.provider, b.model,
-	b.thinking, b.bg_provider, b.bg_model, b.bg_thinking, b.runtime, b.host, b.repo, b.repo_url, b.pdw_capabilities,
+	b.thinking, b.bg_provider, b.bg_model, b.bg_thinking, b.runtime, b.host, b.repo, b.repo_url,
 	b.notify_policy, b.quiet_hours, b.created_by, b.created_by_agent_token_id::text, b.created_at, b.updated_at,
 	coalesce((SELECT th.id::text FROM bot_threads th WHERE th.bot_id = b.id AND th.is_default), ''), b.emoji,
 	coalesce(b.model_group_id::text, ''), coalesce((SELECT g.name FROM model_groups g WHERE g.id = b.model_group_id), ''),
@@ -207,18 +200,15 @@ const botColumns = `b.id::text, b.account_id, b.slug, b.name, b.role, b.is_prima
 
 func scanBot(row pgx.Row) (Bot, error) {
 	var b Bot
-	var caps, quiet []byte
+	var quiet []byte
 	err := row.Scan(&b.ID, &b.Account, &b.Slug, &b.Name, &b.Role, &b.Primary, &b.Template, &b.Status, &b.Provider, &b.Model,
-		&b.Thinking, &b.BGProvider, &b.BGModel, &b.BGThinking, &b.Runtime, &b.Host, &b.Repo, &b.RepoURL, &caps,
+		&b.Thinking, &b.BGProvider, &b.BGModel, &b.BGThinking, &b.Runtime, &b.Host, &b.Repo, &b.RepoURL,
 		&b.NotifyPolicy, &quiet, &b.CreatedBy, &b.CreatedByAgentTokenID, &b.CreatedAt, &b.UpdatedAt, &b.DefaultThreadID, &b.Emoji,
 		&b.ModelGroupID, &b.ModelGroup, &b.BGModelGroupID, &b.BGModelGroup)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return b, ErrNotFound
 	}
 	if err != nil {
-		return b, err
-	}
-	if err := json.Unmarshal(caps, &b.PDWCapabilities); err != nil {
 		return b, err
 	}
 	b.QuietHours = quiet
@@ -287,40 +277,38 @@ type Spec struct {
 	// ModelGroup is a model group (its token, name or id) the foreground turns take their model
 	// from; Provider/Model may then be empty, or stay as the fallback. BGModelGroup is the same
 	// for background turns. A background with neither a group nor a model follows the foreground.
-	ModelGroup      string            `json:"modelGroup"`
-	BGModelGroup    string            `json:"bgModelGroup"`
-	Runtime         string            `json:"runtime"`
-	Host            string            `json:"host"`
-	Repo            string            `json:"repo"`
-	RepoURL         string            `json:"repoUrl"`
-	PDWCapabilities []string          `json:"pdwCapabilities"`
-	NotifyPolicy    string            `json:"notifyPolicy"`
-	QuietHours      *QuietHours       `json:"quietHours"`
-	Files           map[string]string `json:"files" tstype:"Record<string, string>"` // initial files by path; they replace a template's
+	ModelGroup   string            `json:"modelGroup"`
+	BGModelGroup string            `json:"bgModelGroup"`
+	Runtime      string            `json:"runtime"`
+	Host         string            `json:"host"`
+	Repo         string            `json:"repo"`
+	RepoURL      string            `json:"repoUrl"`
+	NotifyPolicy string            `json:"notifyPolicy"`
+	QuietHours   *QuietHours       `json:"quietHours"`
+	Files        map[string]string `json:"files" tstype:"Record<string, string>"` // initial files by path; they replace a template's
 }
 
 // Patch changes a bot (PUT /api/bots/{id}): each field given replaces the bot's.
 type Patch struct {
-	Name            *string     `json:"name"`
-	Emoji           *string     `json:"emoji"`
-	Role            *string     `json:"role"`
-	Primary         *bool       `json:"primary"`
-	Status          *string     `json:"status"`
-	Provider        *string     `json:"provider"`
-	Model           *string     `json:"model"`
-	Thinking        *string     `json:"thinking"`
-	BGProvider      *string     `json:"bgProvider"`
-	BGModel         *string     `json:"bgModel"`
-	BGThinking      *string     `json:"bgThinking"`
-	ModelGroup      *string     `json:"modelGroup"`   // a group's token, name or id; "" for the fixed model
-	BGModelGroup    *string     `json:"bgModelGroup"` // the same for background turns
-	Runtime         *string     `json:"runtime"`
-	Host            *string     `json:"host"`
-	Repo            *string     `json:"repo"`
-	RepoURL         *string     `json:"repoUrl"`
-	PDWCapabilities *[]string   `json:"pdwCapabilities"`
-	NotifyPolicy    *string     `json:"notifyPolicy"`
-	QuietHours      *QuietHours `json:"quietHours"`
+	Name         *string     `json:"name"`
+	Emoji        *string     `json:"emoji"`
+	Role         *string     `json:"role"`
+	Primary      *bool       `json:"primary"`
+	Status       *string     `json:"status"`
+	Provider     *string     `json:"provider"`
+	Model        *string     `json:"model"`
+	Thinking     *string     `json:"thinking"`
+	BGProvider   *string     `json:"bgProvider"`
+	BGModel      *string     `json:"bgModel"`
+	BGThinking   *string     `json:"bgThinking"`
+	ModelGroup   *string     `json:"modelGroup"`   // a group's token, name or id; "" for the fixed model
+	BGModelGroup *string     `json:"bgModelGroup"` // the same for background turns
+	Runtime      *string     `json:"runtime"`
+	Host         *string     `json:"host"`
+	Repo         *string     `json:"repo"`
+	RepoURL      *string     `json:"repoUrl"`
+	NotifyPolicy *string     `json:"notifyPolicy"`
+	QuietHours   *QuietHours `json:"quietHours"`
 }
 
 // QuietHours hold back normal notices between Start and End (HH:MM, wrapping midnight when End
@@ -425,30 +413,6 @@ func resolveModelGroup(ctx context.Context, q querier, account int64, ref string
 	return id, name, err
 }
 
-func checkCapabilities(caps []string) ([]string, error) {
-	if caps == nil {
-		return slices.Clone(DefaultPDWCapabilities), nil
-	}
-	if len(caps) > maxCapabilities {
-		return nil, bad("at most %d PDW capabilities", maxCapabilities)
-	}
-	out := []string{}
-	for _, c := range caps {
-		c = strings.TrimSpace(c)
-		if !capabilityRe.MatchString(c) {
-			return nil, bad("PDW capability %q: lower-case letters, digits and _", c)
-		}
-		// Only the secret broker's capabilities: an unknown one would reach nothing, silently.
-		if !slices.Contains(secretbroker.PDWCapabilities, c) {
-			return nil, bad("PDW capability %q: one of %s", c, strings.Join(secretbroker.PDWCapabilities, ", "))
-		}
-		if !slices.Contains(out, c) {
-			out = append(out, c)
-		}
-	}
-	return out, nil
-}
-
 // normalize checks b's fields in place, as Create and Update store them.
 func normalize(b *Bot, quiet QuietHours) error {
 	var err error
@@ -508,9 +472,6 @@ func normalize(b *Bot, quiet QuietHours) error {
 	if _, err := oneLine("repoUrl", b.RepoURL, maxRepoLen, false); err != nil {
 		return err
 	}
-	if b.PDWCapabilities, err = checkCapabilities(b.PDWCapabilities); err != nil {
-		return err
-	}
 	if err := quiet.check(); err != nil {
 		return err
 	}
@@ -541,7 +502,7 @@ func (s *Store) Create(ctx context.Context, account int64, actor Actor, spec Spe
 	b := Bot{Account: account, Slug: slug, Name: spec.Name, Emoji: spec.Emoji, Role: spec.Role, Primary: spec.Primary, Template: tmpl, Status: StatusActive,
 		Provider: spec.Provider, Model: spec.Model, Thinking: spec.Thinking, BGProvider: spec.BGProvider, BGModel: spec.BGModel,
 		BGThinking: spec.BGThinking, Runtime: strings.TrimSpace(spec.Runtime), Host: spec.Host, Repo: spec.Repo, RepoURL: spec.RepoURL,
-		PDWCapabilities: spec.PDWCapabilities, NotifyPolicy: strings.TrimSpace(spec.NotifyPolicy)}
+		NotifyPolicy: strings.TrimSpace(spec.NotifyPolicy)}
 	if b.Runtime == "" {
 		b.Runtime = RuntimePaseo
 	}
@@ -594,16 +555,15 @@ func (s *Store) Create(ctx context.Context, account int64, actor Actor, spec Spe
 		if actor.TokenID != "" {
 			tokenRef = actor.TokenID
 		}
-		caps, _ := json.Marshal(b.PDWCapabilities)
 		var id string
 		err := tx.QueryRow(ctx, `INSERT INTO bots (account_id, slug, name, role, is_primary, template, status, provider, model, thinking,
-				bg_provider, bg_model, bg_thinking, runtime, host, repo, repo_url, pdw_capabilities, notify_policy, quiet_hours,
+				bg_provider, bg_model, bg_thinking, runtime, host, repo, repo_url, notify_policy, quiet_hours,
 				created_by, created_by_agent_token_id, created_at, updated_at, emoji, model_group_id, bg_model_group_id)
-			VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $22, $23,
-				nullif($24, '')::uuid, nullif($25, '')::uuid)
+			VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $21, $22,
+				nullif($23, '')::uuid, nullif($24, '')::uuid)
 			RETURNING id::text`,
 			account, b.Slug, b.Name, b.Role, b.Primary, b.Template, b.Provider, b.Model, b.Thinking, b.BGProvider, b.BGModel,
-			b.BGThinking, b.Runtime, b.Host, b.Repo, b.RepoURL, caps, b.NotifyPolicy, b.QuietHours, actor.Name, tokenRef, now, b.Emoji,
+			b.BGThinking, b.Runtime, b.Host, b.Repo, b.RepoURL, b.NotifyPolicy, b.QuietHours, actor.Name, tokenRef, now, b.Emoji,
 			b.ModelGroupID, b.BGModelGroupID).Scan(&id)
 		switch {
 		case isUnique(err, "bots_account_slug"):
@@ -620,11 +580,6 @@ func (s *Store) Create(ctx context.Context, account int64, actor Actor, spec Spe
 		if actor.TokenID != "" && !slices.Contains(actions, "bot_edit") {
 			if b.Primary {
 				return forbidden("only the owner or a token with bot_edit can make a primary bot; leave primary out")
-			}
-			for _, c := range b.PDWCapabilities {
-				if !slices.Contains(DefaultPDWCapabilities, c) {
-					return forbidden("an agent token without bot_edit can give a bot only the read-only PDW capabilities (%s); the owner widens them", strings.Join(DefaultPDWCapabilities, ", "))
-				}
 			}
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO bot_threads (account_id, bot_id, title, is_default, created_by, created_at)
@@ -680,12 +635,6 @@ func (s *Store) Update(ctx context.Context, account int64, actor Actor, ref stri
 		if p.Primary != nil {
 			b.Primary = *p.Primary
 		}
-		if p.PDWCapabilities != nil {
-			b.PDWCapabilities = *p.PDWCapabilities
-			if b.PDWCapabilities == nil {
-				b.PDWCapabilities = []string{}
-			}
-		}
 		if p.QuietHours != nil {
 			quiet = *p.QuietHours
 		}
@@ -708,14 +657,13 @@ func (s *Store) Update(ctx context.Context, account int64, actor Actor, ref stri
 				return err
 			}
 		}
-		caps, _ := json.Marshal(b.PDWCapabilities)
 		_, err = tx.Exec(ctx, `UPDATE bots SET name = $2, role = $3, is_primary = $4, status = $5, provider = $6, model = $7,
 				thinking = $8, bg_provider = $9, bg_model = $10, bg_thinking = $11, runtime = $12, host = $13, repo = $14,
-				repo_url = $15, pdw_capabilities = $16, notify_policy = $17, quiet_hours = $18, updated_at = $19, emoji = $20,
-				model_group_id = nullif($21, '')::uuid, bg_model_group_id = nullif($22, '')::uuid
+				repo_url = $15, notify_policy = $16, quiet_hours = $17, updated_at = $18, emoji = $19,
+				model_group_id = nullif($20, '')::uuid, bg_model_group_id = nullif($21, '')::uuid
 			WHERE id = $1`,
 			b.ID, b.Name, b.Role, b.Primary, b.Status, b.Provider, b.Model, b.Thinking, b.BGProvider, b.BGModel, b.BGThinking,
-			b.Runtime, b.Host, b.Repo, b.RepoURL, caps, b.NotifyPolicy, b.QuietHours, s.now(), b.Emoji, b.ModelGroupID, b.BGModelGroupID)
+			b.Runtime, b.Host, b.Repo, b.RepoURL, b.NotifyPolicy, b.QuietHours, s.now(), b.Emoji, b.ModelGroupID, b.BGModelGroupID)
 		if isUnique(err, "bots_account_primary") {
 			return conflict("this account already has a primary bot; make it not primary first")
 		}

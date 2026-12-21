@@ -57,7 +57,7 @@ func TestBotReadsAreSiloedAndCountUnread(t *testing.T) {
 		return out
 	}()
 	before := []string{"id", "account_id", "slug", "name", "role", "is_primary", "template", "status", "provider", "model", "thinking",
-		"bg_provider", "bg_model", "bg_thinking", "runtime", "host", "repo", "repo_url", "pdw_capabilities", "notify_policy", "quiet_hours",
+		"bg_provider", "bg_model", "bg_thinking", "runtime", "host", "repo", "repo_url", "notify_policy", "quiet_hours",
 		"created_by", "created_by_agent_token_id", "created_at", "updated_at", "deleted_at", "files", "threads", "last_message_at",
 		"queued_turns", "active_turn_id", "active_turn_status", "active_turn_host", "last_turn_finished_at", "active_routines",
 		"pending_routines", "emoji", "pages", "last_message_role", "last_message_preview", "active_turn_agent_id", "model_group_id",

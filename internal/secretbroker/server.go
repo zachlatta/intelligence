@@ -263,7 +263,6 @@ type pdwJSON struct {
 	ClientName   string    `json:"client_name"`
 	BaseURL      string    `json:"base_url"`
 	Access       string    `json:"access"`
-	Capabilities []string  `json:"capabilities,omitempty"`
 	CredentialID string    `json:"derived_credential_id"`
 	TokenID      string    `json:"token_id"`
 	ExpiresAt    time.Time `json:"expires_at"`
@@ -359,7 +358,7 @@ func Handler(b *Broker, version string) http.Handler {
 			return
 		}
 		writeJSON(w, http.StatusOK, pdwJSON{Token: t.Token.Reveal(), ClientName: t.ClientName, BaseURL: t.BaseURL, Access: t.Access,
-			Capabilities: t.Capabilities, CredentialID: t.CredentialID, TokenID: t.TokenID, ExpiresAt: t.ExpiresAt})
+			CredentialID: t.CredentialID, TokenID: t.TokenID, ExpiresAt: t.ExpiresAt})
 	})
 	mux.HandleFunc("POST /v1/ssh", func(w http.ResponseWriter, r *http.Request) {
 		var in SSHRequest
@@ -587,7 +586,7 @@ func (c *Client) PDW(ctx context.Context, req PDWRequest) (PDWToken, error) {
 		return PDWToken{}, err
 	}
 	return PDWToken{Token: Value{s: t.Token}, ClientName: t.ClientName, BaseURL: t.BaseURL, Access: t.Access,
-		Capabilities: t.Capabilities, CredentialID: t.CredentialID, TokenID: t.TokenID, ExpiresAt: t.ExpiresAt}, nil
+		CredentialID: t.CredentialID, TokenID: t.TokenID, ExpiresAt: t.ExpiresAt}, nil
 }
 
 // SSH is Broker.SSHSession over the socket, for the gateway's /ssh/ route: one session's key and

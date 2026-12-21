@@ -152,7 +152,6 @@
       host: v.host,
       repo: (v.repo ?? "").trim(),
       repoUrl: (v.repoUrl ?? "").trim(),
-      pdwCapabilities: v.pdwCapabilities,
       notifyPolicy: v.notifyPolicy || "important",
       quietHours: quietHours(v, browserTz),
       files: {}
@@ -177,7 +176,6 @@
       host: v.host,
       repo: (v.repo ?? "").trim(),
       repoUrl: (v.repoUrl ?? "").trim(),
-      pdwCapabilities: v.pdwCapabilities,
       notifyPolicy: v.notifyPolicy,
       quietHours: quietHours(v, browserTz)
     };
@@ -1821,7 +1819,6 @@ ${url}`);
       bgThinking: value(form, "bgThinking"),
       runtime: value(form, "runtime"),
       host: value(form, "host"),
-      pdwCapabilities: [...form.querySelectorAll("input[name=pdwCapabilities]:checked")].map((c) => c.value),
       notifyPolicy: value(form, "notifyPolicy"),
       quietStart: value(form, "quietStart"),
       quietEnd: value(form, "quietEnd"),

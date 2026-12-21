@@ -39,7 +39,7 @@ const form = (extra: Partial<BotFormValues> = {}): BotFormValues => ({
   name: "Example Chief", emoji: " 🧭 ", role: " Keeps the week. ", template: "chief-of-staff", primary: true,
   modelGroup: "", bgModelGroup: "",
   model: "claude/claude-opus-5-5", thinking: "", bgModel: "claude/claude-haiku-5-5", bgThinking: "low", runtime: "paseo",
-  host: "", pdwCapabilities: ["pdw_read", "skills_read"], notifyPolicy: "important", quietStart: "", quietEnd: "", quietTz: "", ...extra,
+  host: "", notifyPolicy: "important", quietStart: "", quietEnd: "", quietTz: "", ...extra,
 });
 
 // has: the fields of want that got has, compared as a whole (bun's toMatchObject is not in its typings here).
@@ -72,11 +72,11 @@ describe("logic", () => {
     expect(splitModel("bare")).toEqual({ provider: "", model: "bare" });
   });
 
-  test("botSpec is POST /api/bots's body, with the read-only PDW default kept", () => {
+  test("botSpec is POST /api/bots's body", () => {
     const s = botSpec(form(), "America/New_York");
     has(s, { slug: "example-chief", name: "Example Chief", emoji: "🧭", role: "Keeps the week.", primary: true,
       template: "chief-of-staff", provider: "claude", model: "claude-opus-5-5", bgProvider: "claude", bgModel: "claude-haiku-5-5",
-      bgThinking: "low", runtime: "paseo", pdwCapabilities: ["pdw_read", "skills_read"], quietHours: {} });
+      bgThinking: "low", runtime: "paseo", quietHours: {} });
     has(botSpec(form({ slug: "own", quietStart: "22:00", quietEnd: "07:00" }), "America/New_York"), {
       slug: "own", quietHours: { start: "22:00", end: "07:00", tz: "America/New_York" } });
   });

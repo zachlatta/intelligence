@@ -63,14 +63,11 @@ func containerSpec(ctx context.Context, tx pgx.Tx, b Bot, provider string, ttl t
 	if err != nil {
 		return nil, err
 	}
-	s := &hostclient.BotContainerSpec{Image: image, Repo: b.RepoURL, TTLSeconds: int64(ttl / time.Second)}
+	s := &hostclient.BotContainerSpec{Image: image, Repo: b.RepoURL, Routes: []string{"pdw"}, TTLSeconds: int64(ttl / time.Second)}
 	for _, p := range []string{b.Provider, b.BGProvider, provider} {
 		if p = strings.TrimSpace(p); p != "" && !slices.Contains(s.Providers, p) {
 			s.Providers = append(s.Providers, p)
 		}
-	}
-	if len(b.PDWCapabilities) > 0 {
-		s.Routes = []string{"pdw"}
 	}
 	return s, nil
 }

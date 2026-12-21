@@ -20,7 +20,6 @@ import (
 	"github.com/zachlatta/intelligence/internal/bot"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/schedule"
-	"github.com/zachlatta/intelligence/internal/secretbroker"
 )
 
 // The bot pages (README, Bots): the roster (/bots), a bot's chat and inspector (/bots/{slug}) and
@@ -147,19 +146,6 @@ var botPresets = []botPreset{
 		"Watches my hosts (disk, load, failed services, pending updates), fixes what is safe to fix and reports the rest."},
 }
 
-// pdwCapabilityChoices are the PDW capabilities the forms offer: every one of the secret broker's
-// (secretbroker.PDWCapabilities; a test holds them equal), the read-only default first and
-// skills_write, which no default includes, last.
-var pdwCapabilityChoices = []struct{ Key, Label string }{
-	{secretbroker.CapPDWRead, "Read PDW data (search, SQL, Intelligence's read tools)"},
-	{secretbroker.CapSkillsRead, "Read shared skills"},
-	{secretbroker.CapPDWProposeMutation, "Propose PDW changes (each goes through PDW's review)"},
-	{secretbroker.CapPDWNotify, "Send notifications"},
-	{secretbroker.CapPDWFeedPush, "Push to feeds"},
-	{secretbroker.CapZRLBotEmail, "Read and reply in the agents' mailbox"},
-	{secretbroker.CapSkillsWrite, "Write shared skills (opt-in: changes every agent's skills)"},
-}
-
 // botRow is one bot as bot_status shows it.
 type botRow struct {
 	ID, Slug, Name, Emoji, Role, Template, Status                   string
@@ -171,7 +157,6 @@ type botRow struct {
 	ActiveGoalID, ActiveGoalTitle, ActiveGoalStatus                 string
 	ActiveGoalRound, ActiveGoalMaxRounds                            int
 	Primary                                                         bool
-	PDWCapabilities                                                 []string
 	Quiet                                                           bot.QuietHours
 	Files, Pages, Threads, QueuedTurns, ActiveRoutines, UnreadCount int64
 	OpenGoals                                                       int64
@@ -182,7 +167,7 @@ type botRow struct {
 const botRowColumns = `id::text, slug, name, emoji, role, template, status, provider, model, thinking, bg_provider, bg_model, bg_thinking,
 	runtime, host, repo, repo_url, notify_policy, created_by, coalesce(active_turn_id::text, ''), coalesce(active_turn_status, ''),
 	coalesce(active_turn_host, ''), coalesce(active_turn_agent_id, ''), coalesce(last_message_role, ''), coalesce(last_message_preview, ''),
-	is_primary, pdw_capabilities, quiet_hours, files, pages, threads, queued_turns, active_routines,
+	is_primary, quiet_hours, files, pages, threads, queued_turns, active_routines,
 	created_at, updated_at, deleted_at, last_message_at, coalesce(model_group_id::text, ''), coalesce(model_group, ''),
 	coalesce(bg_model_group_id::text, ''), coalesce(bg_model_group, ''), unread_count,
 	coalesce(active_goal_id::text, ''), coalesce(active_goal_title, ''), coalesce(active_goal_status, ''),
@@ -190,17 +175,16 @@ const botRowColumns = `id::text, slug, name, emoji, role, template, status, prov
 
 func scanBotRow(r pgx.CollectableRow) (botRow, error) {
 	var b botRow
-	var caps, quiet []byte
+	var quiet []byte
 	err := r.Scan(&b.ID, &b.Slug, &b.Name, &b.Emoji, &b.Role, &b.Template, &b.Status, &b.Provider, &b.Model, &b.Thinking, &b.BGProvider,
 		&b.BGModel, &b.BGThinking, &b.Runtime, &b.Host, &b.Repo, &b.RepoURL, &b.NotifyPolicy, &b.CreatedBy, &b.ActiveTurnID,
-		&b.ActiveTurnStatus, &b.ActiveTurnHost, &b.ActiveTurnAgent, &b.LastMessageRole, &b.LastMessagePreview, &b.Primary, &caps, &quiet,
+		&b.ActiveTurnStatus, &b.ActiveTurnHost, &b.ActiveTurnAgent, &b.LastMessageRole, &b.LastMessagePreview, &b.Primary, &quiet,
 		&b.Files, &b.Pages, &b.Threads, &b.QueuedTurns, &b.ActiveRoutines, &b.CreatedAt, &b.UpdatedAt, &b.DeletedAt,
 		&b.LastMessageAt, &b.ModelGroupID, &b.ModelGroup, &b.BGModelGroupID, &b.BGModelGroup, &b.UnreadCount,
 		&b.ActiveGoalID, &b.ActiveGoalTitle, &b.ActiveGoalStatus, &b.ActiveGoalRound, &b.ActiveGoalMaxRounds, &b.OpenGoals)
 	if err != nil {
 		return b, err
 	}
-	_ = json.Unmarshal(caps, &b.PDWCapabilities)
 	_ = json.Unmarshal(quiet, &b.Quiet)
 	return b, nil
 }
@@ -346,11 +330,10 @@ func botChoices(ctx context.Context, p *pgxpool.Pool) (hosts []string, models []
 }
 
 type botFormData struct {
-	Hosts        []string
-	Models       []modelChoice
-	Groups       []groupChoice
-	Presets      []botPreset
-	Capabilities []struct{ Key, Label string }
+	Hosts   []string
+	Models  []modelChoice
+	Groups  []groupChoice
+	Presets []botPreset
 }
 
 func newBotFormData(ctx context.Context, p *pgxpool.Pool) (botFormData, error) {
@@ -359,7 +342,7 @@ func newBotFormData(ctx context.Context, p *pgxpool.Pool) (botFormData, error) {
 		return botFormData{}, err
 	}
 	groups, err := botModelGroups(ctx, p)
-	return botFormData{Hosts: hosts, Models: models, Groups: groups, Presets: botPresets, Capabilities: pdwCapabilityChoices}, err
+	return botFormData{Hosts: hosts, Models: models, Groups: groups, Presets: botPresets}, err
 }
 
 // loadBotRoster splits the account's bots (read through its own role) into active, paused and

@@ -157,9 +157,7 @@ func BuildPrompt(in PromptInput) (system, turn string) {
 
 - Your memory, skills and pages are yours alone: keep everything you learn in this bot's own files (edit them here, or
   ` + "`intelligence bot file write`" + `). Never write another bot's files.
-- Shared skills are read-only for you: use ` + "`pdw call skills__skill_search`" + ` and ` + "`pdw call skills__skill_read`" + ` to read them.
-  NEVER call skills__skill_write, skills__skill_edit or skills__skill_delete. Write a skill of your own under
-  ` + hostclient.BotSkillPath("<name>") + ` instead.
+` + skillRules(bt, in.Turn) + `
 - Read skills (start-here included) silently, for your own reference: never print, quote or dump a skill's text or its
   raw JSON in a reply.
 - Match your effort to the message: answer a quick ping, check-in or simple question directly, in one or two short
@@ -383,6 +381,19 @@ func lostRefs(body, clipped string) string {
 		}
 	}
 	return strings.TrimSuffix(b.String(), "\n")
+}
+
+// skillRules describes the two-tier shared-vs-individual skill model and requires provenance
+// naming the bot slug, turn ID and reason on every shared skill write, edit or delete.
+func skillRules(bt Bot, tr Turn) string {
+	turnRef := "<turn-id>"
+	if tr.ID != "" {
+		turnRef = tr.ID
+	}
+	return "- Two-tier skills:\n" +
+		"  - **Shared skills** (PDW skill library via `pdw call skills__skill_search`, `skills__skill_read`, `skills__skill_write`, `skills__skill_edit`, `skills__skill_delete`): fleet-wide knowledge that all bots and agents in the system should know.\n" +
+		"  - **Individual skills** (`" + hostclient.BotSkillPath("<name>") + "` in this bot's own files): procedures specific to this bot only.\n" +
+		"- Shared skill provenance: on every `skills__skill_write`, `skills__skill_edit`, or `skills__skill_delete`, pass `provenance` naming this bot (`bot/" + bt.Slug + "`), the current turn ID, and why — e.g. `bot/" + bt.Slug + " (turn " + turnRef + "): <concise reason>`."
 }
 
 // readingRuns says how a bot of runtime reads workflow runs. A V1 (paseo) turn runs on its host,

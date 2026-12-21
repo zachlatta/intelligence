@@ -52,15 +52,14 @@ func TestBotProposalsLifecycleMCPAndHostAPI(t *testing.T) {
 		"operation": "bot_create",
 		"summary":   "Create Scout bot for daily monitoring",
 		"bot": map[string]any{
-			"slug":            "scout",
-			"name":            "Scout",
-			"emoji":           "🔭",
-			"role":            "Watches builds",
-			"primary":         true,
-			"modelGroup":      mg.Token,
-			"runtime":         "paseo",
-			"pdwCapabilities": []string{"pdw_read", "skills_read", "skills_write"},
-			"files":           map[string]string{"NOTES.md": "Initial notes.\n"},
+			"slug":       "scout",
+			"name":       "Scout",
+			"emoji":      "🔭",
+			"role":       "Watches builds",
+			"primary":    true,
+			"modelGroup": mg.Token,
+			"runtime":    "paseo",
+			"files":      map[string]string{"NOTES.md": "Initial notes.\n"},
 		},
 	})
 	var createProp struct {
@@ -133,13 +132,12 @@ func TestBotProposalsLifecycleMCPAndHostAPI(t *testing.T) {
 		"baseUpdatedAt": chief.UpdatedAt.UTC().Format(time.RFC3339Nano),
 		"summary":       "Switch Chief to Frontier model group and container runtime",
 		"bot": map[string]any{
-			"name":            "Chief Updated",
-			"primary":         true,
-			"modelGroup":      mg.Token,
-			"runtime":         "container",
-			"pdwCapabilities": []string{"pdw_read", "skills_read", "skills_write"},
-			"files":           map[string]string{"KEEP.md": "after\n", "NEW.md": "hello\n"},
-			"deleteFiles":     []string{"OLD.md"},
+			"name":        "Chief Updated",
+			"primary":     true,
+			"modelGroup":  mg.Token,
+			"runtime":     "container",
+			"files":       map[string]string{"KEEP.md": "after\n", "NEW.md": "hello\n"},
+			"deleteFiles": []string{"OLD.md"},
 		},
 	}
 	ub, _ := json.Marshal(updateBody)
@@ -170,13 +168,12 @@ func TestBotProposalsLifecycleMCPAndHostAPI(t *testing.T) {
 	}
 
 	var name, runtime string
-	var caps []byte
-	if err := d.Owner.QueryRow(t.Context(), `SELECT name, runtime, is_primary, pdw_capabilities FROM bots WHERE id = $1`, chief.ID).
-		Scan(&name, &runtime, &isPrimary, &caps); err != nil {
+	if err := d.Owner.QueryRow(t.Context(), `SELECT name, runtime, is_primary FROM bots WHERE id = $1`, chief.ID).
+		Scan(&name, &runtime, &isPrimary); err != nil {
 		t.Fatal(err)
 	}
-	if name != "Chief Updated" || runtime != "container" || !isPrimary || !strings.Contains(string(caps), "skills_write") {
-		t.Fatalf("updated bot = %q %q primary=%v caps=%s", name, runtime, isPrimary, caps)
+	if name != "Chief Updated" || runtime != "container" || !isPrimary {
+		t.Fatalf("updated bot = %q %q primary=%v", name, runtime, isPrimary)
 	}
 	var keepContent, newContent string
 	if err := d.Owner.QueryRow(t.Context(), `SELECT content FROM bot_files WHERE bot_id = $1 AND path = 'KEEP.md'`, chief.ID).Scan(&keepContent); err != nil || keepContent != "after\n" {
@@ -326,7 +323,7 @@ func TestAgentTokenBotEditAndDelete(t *testing.T) {
 
 	// Owner creates a primary bot with elevated PDW capabilities and a routine.
 	rec := call(t, h, http.MethodPost, "/api/bots",
-		`{"slug":"chief","name":"Chief","primary":true,"provider":"claude","model":"claude-opus-5-5","bgProvider":"claude","bgModel":"claude-haiku-5-5","pdwCapabilities":["pdw_read","skills_read","skills_write"]}`,
+		`{"slug":"chief","name":"Chief","primary":true,"provider":"claude","model":"claude-opus-5-5","bgProvider":"claude","bgModel":"claude-haiku-5-5"}`,
 		sameOriginFetch)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("create primary bot = %d %s", rec.Code, rec.Body)

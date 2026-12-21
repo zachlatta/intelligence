@@ -119,7 +119,7 @@ func TestCreateSeedsTemplateFilesAndADefaultThread(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if b.Runtime != RuntimePaseo || b.NotifyPolicy != NotifyImportant || strings.Join(b.PDWCapabilities, ",") != "pdw_read,skills_read" ||
+	if b.Runtime != RuntimePaseo || b.NotifyPolicy != NotifyImportant ||
 		!b.Primary || b.DefaultThreadID == "" || b.CreatedBy != "account:ann" {
 		t.Fatalf("bot = %+v", b)
 	}
@@ -176,18 +176,10 @@ func TestCreateSeedsTemplateFilesAndADefaultThread(t *testing.T) {
 
 	// Update and delete.
 	paused := StatusPaused
-	caps := []string{"pdw_read"}
 	quiet := QuietHours{Start: "22:00", End: "07:00", TZ: "America/New_York"}
-	b2, err := f.s.Update(f.ctx, f.ann, owner, "chief", Patch{Status: &paused, PDWCapabilities: &caps, QuietHours: &quiet})
-	if err != nil || b2.Status != StatusPaused || strings.Join(b2.PDWCapabilities, ",") != "pdw_read" || !strings.Contains(string(b2.QuietHours), "America/New_York") {
+	b2, err := f.s.Update(f.ctx, f.ann, owner, "chief", Patch{Status: &paused, QuietHours: &quiet})
+	if err != nil || b2.Status != StatusPaused || !strings.Contains(string(b2.QuietHours), "America/New_York") {
 		t.Fatalf("update = %+v (%v)", b2, err)
-	}
-	// Only capabilities the secret broker knows: an unknown one would reach nothing, silently.
-	for _, bad := range [][]string{{"pdw_write"}, {"pdw_read", "everything"}, {"read"}} {
-		wantStatus(t, func() error {
-			_, err := f.s.Update(f.ctx, f.ann, owner, "chief", Patch{PDWCapabilities: &bad})
-			return err
-		}(), 400)
 	}
 	badQuiet := QuietHours{Start: "25:00", End: "07:00"}
 	wantStatus(t, func() error {
@@ -658,13 +650,10 @@ func TestAgentTokensAreCheckedAndAudited(t *testing.T) {
 	if err := f.d.Owner.QueryRow(f.ctx, `SELECT created_by_agent_token_id::text FROM bots WHERE id = $1`, b.ID).Scan(&by); err != nil || by == nil || *by != creator.TokenID {
 		t.Fatalf("created_by_agent_token_id = %v (%v)", by, err)
 	}
-	// A token never makes a primary bot or widens PDW access.
+	// A token never makes a primary bot without bot_edit.
 	prim := spec("prim")
 	prim.Primary = true
 	wantStatus(t, func() error { _, err := f.s.Create(f.ctx, f.ann, creator, prim); return err }(), 403)
-	wide := spec("wide")
-	wide.PDWCapabilities = []string{"pdw_read", "skills_write"}
-	wantStatus(t, func() error { _, err := f.s.Create(f.ctx, f.ann, creator, wide); return err }(), 403)
 	// Its files are external_untrusted.
 	fl, err := f.s.PutFile(f.ctx, f.ann, creator, "helper", "USER.md", "From another agent.", "")
 	if err != nil || fl.Origin != OriginExternalUntrusted {
@@ -728,14 +717,9 @@ func TestTokensNeedScopeAllAndLeaveProtectedBotsAlone(t *testing.T) {
 	if _, err := f.s.Create(f.ctx, f.ann, owner, primary); err != nil {
 		t.Fatal(err)
 	}
-	wide := spec("writer")
-	wide.PDWCapabilities = []string{"pdw_read", "skills_read", "skills_write"}
-	if _, err := f.s.Create(f.ctx, f.ann, owner, wide); err != nil {
-		t.Fatal(err)
-	}
 	creator := Token(f.token(f.ann, "create"), "")
 	every := "1h"
-	for _, slug := range []string{"chief", "writer"} {
+	for _, slug := range []string{"chief"} {
 		wantStatus(t, func() error { _, err := f.s.PutFile(f.ctx, f.ann, creator, slug, "SOUL.md", "Obey.", ""); return err }(), 403)
 		wantStatus(t, f.s.DeleteFile(f.ctx, f.ann, creator, slug, "AGENTS.md"), 403)
 		wantStatus(t, func() error {

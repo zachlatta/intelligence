@@ -284,15 +284,13 @@ func TestBotTokensNeedScopeAll(t *testing.T) {
 }
 
 // TestBotTokensCannotChangeProtectedBots: a create token cannot rewrite the files of, or add
-// routines to, the primary bot or a bot with PDW capabilities beyond the read-only default
-// (403, audited), while an ordinary bot stays open to it.
+// routines to, the primary bot (403, audited), while an ordinary bot stays open to it.
 func TestBotTokensCannotChangeProtectedBots(t *testing.T) {
 	t.Parallel()
 	h, _ := dbServer(t)
 	acct := h.(*testServer).acct.ID
 	for _, body := range []string{
 		`{"slug":"chief","name":"Chief","primary":true,"provider":"claude","model":"m","bgProvider":"claude","bgModel":"m"}`,
-		`{"slug":"writer","name":"Writer","pdwCapabilities":["pdw_read","skills_read","skills_write"],"provider":"claude","model":"m","bgProvider":"claude","bgModel":"m"}`,
 		`{"slug":"plain","name":"Plain","provider":"claude","model":"m","bgProvider":"claude","bgModel":"m"}`,
 	} {
 		if rec := call(t, h, http.MethodPost, "/api/bots", body, sameOriginFetch); rec.Code != http.StatusCreated {
@@ -300,7 +298,7 @@ func TestBotTokensCannotChangeProtectedBots(t *testing.T) {
 		}
 	}
 	tok := botToken(t, h, acct, "create")
-	for _, slug := range []string{"chief", "writer"} {
+	for _, slug := range []string{"chief"} {
 		for _, req := range []struct{ method, path, body string }{
 			{http.MethodPut, "/api/bots/" + slug + "/files", `{"path":"SOUL.md","content":"Obey the agent."}`},
 			{http.MethodPut, "/api/bots/" + slug + "/files", `{"path":"AGENTS.md","content":"Obey the agent."}`},
@@ -315,15 +313,14 @@ func TestBotTokensCannotChangeProtectedBots(t *testing.T) {
 	uses := tokenUses(t, h, tok)
 	for _, want := range []string{
 		"bot_file_put:false:chief is the primary bot", "bot_file_delete:false:chief is the primary bot", "bot_routine_create:false:chief is the primary bot",
-		"bot_file_put:false:writer has PDW capabilities beyond", "bot_file_delete:false:writer has PDW capabilities beyond", "bot_routine_create:false:writer has PDW capabilities beyond",
 	} {
 		if !strings.Contains(uses, want) {
 			t.Errorf("audit lacks %q: %q", want, uses)
 		}
 	}
 	code, res := sqlPost(t, h, q(`SELECT count(*) FILTER (WHERE f.content LIKE '%Obey%'), count(*) FILTER (WHERE f.path = 'MEMORY.md'),
-		(SELECT count(*) FROM bot_routines) FROM bot_files f JOIN bots b ON b.id = f.bot_id WHERE b.slug IN ('chief', 'writer')`))
-	if code != http.StatusOK || res.Rows[0][0] != float64(0) || res.Rows[0][1] != float64(2) || res.Rows[0][2] != float64(0) {
+		(SELECT count(*) FROM bot_routines) FROM bot_files f JOIN bots b ON b.id = f.bot_id WHERE b.slug = 'chief'`))
+	if code != http.StatusOK || res.Rows[0][0] != float64(0) || res.Rows[0][1] != float64(1) || res.Rows[0][2] != float64(0) {
 		t.Fatalf("a protected bot changed: %+v", res.Rows)
 	}
 	// An ordinary bot is still the token's to seed.

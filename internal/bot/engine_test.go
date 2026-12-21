@@ -147,8 +147,8 @@ func TestEngineRunsAChatTurnPostsItsAnswerAndSyncsItsWorkspace(t *testing.T) {
 	if a.BotID != b.ID || a.TurnID != m.TurnID || a.Provider != "claude" || a.Model != "claude-opus-5-5" || a.Thinking != "high" || a.ReuseAgentID != "" {
 		t.Fatalf("start args = %+v", a)
 	}
-	for _, want := range []string{"Chief", b.ID, m.TurnID, "What is on this week?", hostclient.BotSkillPath("triage"), "NEVER call skills__skill_write",
-		"skills__skill_search", "intelligence bot reply", "## MEMORY.md"} {
+	for _, want := range []string{"Chief", b.ID, m.TurnID, "What is on this week?", hostclient.BotSkillPath("triage"), "Shared skills",
+		"Individual skills", "provenance", "bot/chief", "skills__skill_search", "intelligence bot reply", "## MEMORY.md"} {
 		if !strings.Contains(a.Prompt, want) {
 			t.Errorf("prompt lacks %q", want)
 		}

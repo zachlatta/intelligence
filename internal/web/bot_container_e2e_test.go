@@ -170,8 +170,7 @@ func TestV2BotContainerTurnEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, slug := range []string{"alpha", "beta"} {
-		body := `{"slug":"` + slug + `","name":"` + slug + `","provider":"claude","model":"claude-opus-5-5","bgProvider":"claude","bgModel":"claude-haiku-5-5",
-			"runtime":"container","pdwCapabilities":["pdw_read","skills_read","pdw_propose_mutation","pdw_notify"]}`
+		body := `{"slug":"` + slug + `","name":"` + slug + `","provider":"claude","model":"claude-opus-5-5","bgProvider":"claude","bgModel":"claude-haiku-5-5","runtime":"container"}`
 		if rec := call(t, g.h, http.MethodPost, "/api/bots", body, sameOriginFetch); rec.Code != http.StatusCreated {
 			t.Fatalf("create %s: %d %s", slug, rec.Code, rec.Body)
 		}
@@ -236,22 +235,12 @@ func TestV2BotContainerTurnEndToEnd(t *testing.T) {
 		t.Fatalf("host key alone on a container turn: %d %s", rec.Code, rec.Body)
 	}
 
-	// PDW: exactly its capabilities.
+	// PDW: full write access to PDW's tools API (including shared skill writes, proposals, feeds and notifications).
 	for _, c := range [][2]string{{"sql", `{"query":"SELECT 1"}`}, {"search", `{"q":"week"}`}, {"skills__skill_read", startHereCall},
-		{"skills__knowledge_search", `{"q":"x"}`}, {"propose_mutation", `{}`}, {"notify", `{"text":"x"}`}} {
+		{"skills__knowledge_search", `{"q":"x"}`}, {"skills__skill_write", `{"name":"x"}`}, {"propose_mutation", `{}`}, {"notify", `{"text":"x"}`},
+		{"feed_push", `{}`}, {"connection_call", `{}`}} {
 		if code, body, _ := g.botPDW(container, c[0], c[1]); code != http.StatusOK {
 			t.Fatalf("alpha's %s: %d %s", c[0], code, body)
-		}
-	}
-	for _, tool := range []string{"skills__skill_write", "skills__skill_edit", "skills__skill_delete", "skills__skill_reindex",
-		"connection_call", "github__create_issue", "feed_push"} {
-		if code, body, typ := g.botPDW(container, tool, `{}`); code != http.StatusForbidden || typ != "intelligence_forbidden" {
-			t.Fatalf("alpha's %s: %d %s %s", tool, code, typ, body)
-		}
-	}
-	for _, call := range ch.pdw.answered() {
-		if strings.HasPrefix(call, "skills__skill_write") || strings.HasPrefix(call, "connection_call") {
-			t.Fatalf("a refused call reached PDW: %s", call)
 		}
 	}
 

@@ -1,5 +1,13 @@
 [
   {
+    "id": "bots-full-pdw-access",
+    "released": "2026-12-21",
+    "title": "Bots: full PDW access, simplified settings, and shared skill provenance",
+    "summary": "Every bot now gets full PDW access automatically (all PDW tools, while PDW's own review gate and auto-approval policies still govern mutations), and the per-bot PDW capabilities checkboxes are gone from New bot and Bot Settings (/bots). Bots now follow a two-tier skill model—shared PDW skills for fleet-wide knowledge vs. individual skills in each bot's own files—and record bot/<slug> and turn ID provenance on every shared skill update.",
+    "media": "bots-full-pdw-access.png",
+    "mediaAlt": "The expanded Advanced settings section of the New bot form on a local instance with throwaway data: Starter preset, Slug, Emoji, Model groups, Runtime and Host flow straight into Notifications, Quiet hours and Attached repository, with no PDW capabilities checkbox box."
+  },
+  {
     "id": "bot-goals",
     "released": "2026-12-21",
     "title": "Bots: autonomous multi-round Goals and /goal commands",

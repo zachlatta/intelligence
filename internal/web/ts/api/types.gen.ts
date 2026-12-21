@@ -205,7 +205,6 @@ export interface BotSpec {
   host: string;
   repo: string;
   repoUrl: string;
-  pdwCapabilities: string[];
   notifyPolicy: string;
   quietHours?: BotQuietHours | null;
   files: Record<string, string>;
@@ -229,7 +228,6 @@ export interface BotPatch {
   host?: string | null;
   repo?: string | null;
   repoUrl?: string | null;
-  pdwCapabilities?: string[] | null;
   notifyPolicy?: string | null;
   quietHours?: BotQuietHours | null;
 }
@@ -257,7 +255,6 @@ export interface Bot {
   host: string;
   repo: string;
   repoUrl: string;
-  pdwCapabilities: string[];
   notifyPolicy: string;
   quietHours: unknown;
   createdBy: string;

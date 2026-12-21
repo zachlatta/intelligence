@@ -660,17 +660,10 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 			}
 		}
 		baseJSON, _ := json.Marshal(base)
-		// The PDW capabilities it starts with: a container turn's PDW reach is these and the bot's
-		// current ones together (secret broker), so widening the bot waits for its next turn.
-		caps := b.PDWCapabilities
-		if caps == nil {
-			caps = []string{}
-		}
-		capsJSON, _ := json.Marshal(caps)
 		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET status = 'starting', host = $2, runtime = $3, provider = $4, model = $5, thinking = $6,
-				isolated_session = $7, start_command_id = $8, base_files = $9, transcript_seq = $10, started_at = $11, pdw_capabilities = $12,
-				model_group_id = $13, model_suggestion_id = $14
-			WHERE id = $1`, t.ID, d.Host, b.Runtime, args.Provider, args.Model, args.Thinking, args.IsolatedSession, d.CommandID, baseJSON, seq, now, capsJSON,
+				isolated_session = $7, start_command_id = $8, base_files = $9, transcript_seq = $10, started_at = $11,
+				model_group_id = $12, model_suggestion_id = $13
+			WHERE id = $1`, t.ID, d.Host, b.Runtime, args.Provider, args.Model, args.Thinking, args.IsolatedSession, d.CommandID, baseJSON, seq, now,
 			groupRef, suggestionRef); err != nil {
 			return nil, err
 		}

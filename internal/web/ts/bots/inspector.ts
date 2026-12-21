@@ -55,7 +55,6 @@ export function botFormValues(form: HTMLFormElement): BotFormValues {
     bgThinking: value(form, "bgThinking"),
     runtime: value(form, "runtime"),
     host: value(form, "host"),
-    pdwCapabilities: [...form.querySelectorAll<HTMLInputElement>("input[name=pdwCapabilities]:checked")].map((c) => c.value),
     notifyPolicy: value(form, "notifyPolicy"),
     quietStart: value(form, "quietStart"),
     quietEnd: value(form, "quietEnd"),

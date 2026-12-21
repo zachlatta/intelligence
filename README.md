@@ -230,7 +230,7 @@ The hierarchy is hosts > workspaces > agents:
   Agent sessions, below); `workflow_run_events.agent_token_id` names the token an event came from:
   Agent approval tokens, below.
 - `bots` (each bot: slug, name, role, primary, template, status, foreground and background
-  models, each a fixed provider/model or a model group (`model_group_id`, `bg_model_group_id`), runtime `paseo` or `container`, host, repository, `pdw_capabilities`, notify policy,
+  models, each a fixed provider/model or a model group (`model_group_id`, `bg_model_group_id`), runtime `paseo` or `container`, host, repository, notify policy,
   quiet hours, who made it), `bot_files` (each bot's own files, siloed per bot, with SHA-256 and
   provenance `origin_class`) and `bot_file_revisions` (append-only history of every write and
   delete), `bot_threads`, `bot_messages`, `bot_mcp_app_invocations` (standard MCP App tool
@@ -850,22 +850,11 @@ PDW's master secret and seals it in the broker: `intelligence secret-broker put-
   `<connection>__<tool>` and any tool not yet listed are refused (403, a `deny` event). Each name
   is exact; no prefix matches. The list lives in the broker alone: the gateway asks the broker on
   every `/pdw/` request and keeps no list of its own, so a change to it needs only the broker. It
-  answers `{token, client_name, base_url, access, capabilities, derived_credential_id, token_id,
+  answers `{token, client_name, base_url, access, derived_credential_id, token_id,
   expires_at}`: the gateway sends `Authorization: Bearer <client_name>:<token>` to `base_url`.
-- **PDW capabilities** (`secretbroker.PDWAllowsCapabilities`) are composable profiles for a
-  principal that must reach more than read but less than write: a bot (`bots.pdw_capabilities`,
-  Bots, below). Each names its tools exactly (no prefix, and a tool PDW adds later is refused until
-  listed): `pdw_read` (PDW's own read tools and Intelligence's `readme`, `schema_overview`,
-  `describe_table` and `query`), `skills_read` (`skills__skill_list`, `skill_search`, `skill_read`,
-  `skill_file`, `knowledge_search`, `skill_history`, `skill_stats`), `pdw_propose_mutation`
-  (`propose_mutation`, `withdraw_mutation`, still under PDW's review gate and its auto-approval
-  policies), `pdw_notify` (`notify`), `pdw_feed_push` (`feed_push`, `feed_update`), `zrl_bot_email`
-  (the agents' mailbox: its reads, `check_style`, `reply_to_message` and `create_reply_draft`; no
-  new mail, forward, filter, label or delete) and `skills_write` (`skills__skill_write`,
-  `skill_edit`, `skill_delete`, `skill_reindex`), which is in no default and reaches nothing unless
-  granted on its own. `GET /api/tools` takes any known capability; an unknown one reaches nothing;
-  anything no capability lists is 403 with a `deny` event. `read` and `write` keep what they always
-  reached.
+- **Bot turns** get full PDW `write` access (every tool on PDW's tools API, with no per-bot
+  capability allowlist), while PDW's own review gate and auto-approval policies still govern
+  mutations. `read` and `write` keep what they always reached.
 - **Minting.** Lazily, on the run's first call: scope `agent`, TTL the run credential's remaining
   life or 8 hours if sooner, idle 30 minutes, named `intelligence-run-<run>-<generation>`, labelled
   `run_id`, `workflow_id` and `host`, asserting `parent_principal: workflow:<id>` (when Zach has not
@@ -2344,7 +2333,7 @@ To propose bot lifecycle changes (`bot_create`, `bot_update`, `bot_delete`), use
 `bot_update` and `bot_delete` accept either `botId` or `botSlug` and an optional `baseUpdatedAt`
 RFC 3339 guard against `bots.updated_at`. `bot_update` takes a partial `bot` patch (name, emoji,
 role, primary, status, modelGroup, bgModelGroup, provider/model/thinking, runtime, host, repo,
-repoUrl, pdwCapabilities, notifyPolicy, quietHours, plus optional `files` upserts and `deleteFiles`).
+repoUrl, notifyPolicy, quietHours, plus optional `files` upserts and `deleteFiles`).
 Review pages and inline MCP App review cards show field-by-field diffs. Approving records
 `workflow_proposals.bot_id` and supports **Undo**: undoing a promotion to primary restores the
 previously demoted primary bot (if it is still live and no other bot has since become primary),
@@ -4092,9 +4081,9 @@ edit any bot (`bot_edit`), or archive bots (`bot_delete`)
 **What a token covers.** These decisions on workflow runs and proposals: approving a sign-off step,
 denying what a waiting run asked, replying to an ask, and sending a live run more input; with
 `launch`, starting runs of its selected workflows; with `create`, making new workflow definitions
-and non-primary bots (plus non-primary/default-PDW bot files and routines); with `bot_edit`,
-editing any bot's settings, model/model group, runtime, primary flag, PDW capabilities, files and
-routines (including primary and elevated-PDW bots); with `bot_delete`, archiving/deleting bots;
+and non-primary bots (plus non-primary bot files and routines); with `bot_edit`,
+editing any bot's settings, model/model group, runtime, primary flag, files and
+routines (including primary bots); with `bot_delete`, archiving/deleting bots;
 and with `proposal-approve`, `proposal-reject`, `proposal-edit`, `proposal-withdraw`, and
 `proposal-approve-privileged`, handling the full proposal lifecycle within the token's scope
 (`all`, `repo`, `workflow`, or `workflows`, matched on the proposal's `workflow_id` and `repo`;
@@ -4147,11 +4136,10 @@ launching a workflow an agent created always takes a grant that names it.
 **Bot management (`bot_edit`, `bot_delete`).** Both require `scope=all` (asked for or approved
 with a narrower scope such as `repo`, `workflow`, `workflows` or `run`, they are refused, 400;
 existing workflow-scoped tokens remain strictly blocked from touching bots). With `bot_edit`, a
-token may call `PUT /api/bots/{id}` (changing model/model group, runtime, primary, PDW capabilities,
+token may call `PUT /api/bots/{id}` (changing model/model group, runtime, primary,
 role, status, notify policy, quiet hours), `PUT`/`DELETE /api/bots/{id}/files`, and
-`POST`/`PUT`/`DELETE /api/bots/{id}/routines` — including on primary bots and bots with elevated
-PDW capabilities (whereas a token with only `create` is refused, 403, on primary or elevated-PDW
-bots). With `bot_delete`, a token may call `DELETE /api/bots/{id}` to archive a bot. A bot's own
+`POST`/`PUT`/`DELETE /api/bots/{id}/routines` — including on primary bots
+(whereas a token with only `create` is refused, 403, on primary bots). With `bot_delete`, a token may call `DELETE /api/bots/{id}` to archive a bot. A bot's own
 agent session refuses `create`, `bot_edit` and `bot_delete`. Every allowed and refused bot call is
 audited in `agent_approval_token_uses` with `bot_id` and `action` (`bot_update`, `bot_delete`,
 `bot_file_put`, `bot_file_delete`, `bot_routine_update`, `bot_routine_delete`, etc.).
@@ -4992,16 +4980,20 @@ fixed provider/model given as well is only the fallback for when nothing in the 
 without one, the fixed model is required. A background with neither a group nor a model follows
 the foreground. A group a live bot uses cannot be deleted (409). Then
 a `runtime` (`paseo`, V1, or `container`, V2), an optional `host`, `repo` (a checkout's absolute
-path) and `repo_url`, `pdw_capabilities` (default `["pdw_read","skills_read"]`, so shared PDW data
-and skills stay read-only; each one of the secret broker's PDW capabilities, Secret broker (V2),
-else 400), a `notify_policy` (`all`, `important` (default: normal and urgent),
+path) and `repo_url`, a `notify_policy` (`all`, `important` (default: normal and urgent),
 `urgent_only` or `none`) and `quiet_hours` (`{"start":"22:00","end":"07:00","tz":"<zone>"}`, which
-hold back all but urgent notices). Deleting a bot archives it: its unfinished turns are canceled,
-its routines end, and its files and history stay readable.
+hold back all but urgent notices). Every bot gets full PDW access (all PDW tools; PDW's own review
+gate and auto-approval policies still govern mutations), with no per-bot capability checkboxes.
+Deleting a bot archives it: its unfinished turns are canceled, its routines end, and its files and
+history stay readable.
 
 **Files.** Each bot has its own files in Postgres, and no other bot's: `SOUL.md`, `AGENTS.md`,
-`USER.md`, `MEMORY.md`, `memory/YYYY-MM-DD.md`, a `SKILL.md` for each of its own skills (one directory per skill under its
-skills directory, layered over the read-only shared ones), `pages/<slug>.md` and `state/*.json`. A path is relative, at most 512
+`USER.md`, `MEMORY.md`, `memory/YYYY-MM-DD.md`, a `SKILL.md` for each of its own individual skills
+(one directory per skill under its skills directory, for procedures specific to that bot),
+`pages/<slug>.md` and `state/*.json`. Fleet-wide knowledge lives in PDW's shared skill library
+(`skills__skill_read`, `skills__skill_write`, `skills__skill_edit`, `skills__skill_delete`), and
+bots are instructed to pass `provenance` naming the bot, turn ID and reason
+(`bot/<slug> (turn <turn-id>): <concise reason>`) on every shared skill change. A path is relative, at most 512
 bytes and 8 segments, with no `.` or `..` segment, leading `/`, backslash, NUL or other control
 character; content is UTF-8 of at most 256 KiB (413 past it). Every write is atomic with its
 `bot_file_revisions` row; `expectSha256` (or `new`) refuses a write over someone else's change
@@ -5181,8 +5173,8 @@ whose runtime is `container` runs each turn in a V2 run container of its own (Ru
 - **Placing.** The turn goes to the bot's `host` when set, else the account's first container host
   (`runtime` `container` or `both`, lifecycle `ready`, `host_availability` `available`; none: it
   stays queued) as `bot_turn_start` with `container`: the newest published runtime image (none:
-  the turn fails, 409), the bot's providers, and the gateway route `pdw` when it has a PDW
-  capability. The turn snapshots the bot's `pdw_capabilities` (`bot_turns.pdw_capabilities`).
+  the turn fails, 409), the bot's providers, and the gateway route `pdw` (full PDW write access;
+  PDW's own review gate still governs mutations).
   Container turns never reuse a warm agent, and a routine with a gate command is refused (501)
   until containers run gates.
 - **In the container.** The host starts the container (its network fence, gateway relay and run
@@ -5204,10 +5196,10 @@ whose runtime is `container` runs each turn in a V2 run container of its own (Ru
   (`X-Intelligence-Run-Token`, `X-Intelligence-Container`); every other socket route is 403. The
   server takes a container turn's routes only with that token, live, from the turn's host and
   bound to the turn and its container (403 otherwise; a host key alone is not enough).
-- **Its PDW.** The container's gateway token (`igt_`) reaches `/pdw/` with the turn's PDW
-  capabilities intersected with the bot's current ones (a narrowing applies at once, a widening
-  at the next turn), enforced by the broker (`PDWAllowsCapabilities`), and only while the turn is
-  `starting` or `running` and the bot is not archived. Its PDW child is
+- **Its PDW.** The container's gateway token (`igt_`) reaches `/pdw/` with full PDW `write` access
+  (all PDW tools; PDW's own review gate and auto-approval policies still govern mutations),
+  enforced by the broker (`PDWAllows`), and only while the turn is `starting` or `running` and the
+  bot is not archived. Its PDW child is
   `intelligence-run-bot-<turn>-0`, labelled `workflow_id` `bot-<bot id>`, and asserts principal
   `bot:<bot id>`; an issuer that refuses that principal mints the child without one.
 - **Its end.** The host watches the agent: idle twice in a row, it posts `POST
@@ -5229,14 +5221,13 @@ whose runtime is `container` runs each turn in a V2 run container of its own (Ru
   above): with `create`, `POST /api/bots`, `PUT` and `DELETE /api/bots/{id}/files` and `POST
   /api/bots/{id}/routines` and `.../test-gate` (a gate command of its own: as much as adding a
   routine with it); with `bot_edit`, `PUT /api/bots/{id}` (model/model group, runtime, primary,
-  PDW capabilities, role, status, notify policy), `PUT`/`DELETE /api/bots/{id}/files` (including on
-  primary or elevated-PDW bots) and `PUT`/`DELETE /api/bots/{id}/routines/{rid}`; with `bot_delete`,
+  role, status, notify policy), `PUT`/`DELETE /api/bots/{id}/files` (including on
+  primary bots) and `PUT`/`DELETE /api/bots/{id}/routines/{rid}`; with `bot_delete`,
   `DELETE /api/bots/{id}`; with `launch` or `input`, `POST /api/bots/{id}/messages`, `.../threads`,
   `.../routines/{rid}/run`, `.../routines/{rid}/test-gate` and `.../turns/{tid}/cancel`. Every bot action needs a token with scope
   `all`: a token scoped to a repository, a workflow, selected workflows or a run is refused (403),
-  so a grant for some runs never reaches a bot. Without `bot_edit`, a token cannot make a primary bot or give PDW
-  capabilities beyond the read-only default, and cannot change the files or add routines of the
-  primary bot or of a bot with PDW capabilities beyond that default (403); what it writes is
+  so a grant for some runs never reaches a bot. Without `bot_edit`, a token cannot make a primary
+  bot, and cannot change the files or add routines of the primary bot (403); what it writes is
   `external_untrusted`. Every use, allowed or refused, is in
   `agent_approval_token_uses` (`bot_id`, action `bot_create`, `bot_update`, `bot_delete`,
   `bot_file_put`, `bot_file_delete`, `bot_routine_create`, `bot_routine_update`, `bot_routine_delete`,
@@ -5245,7 +5236,7 @@ whose runtime is `container` runs each turn in a V2 run container of its own (Ru
   `bots.created_by_agent_token_id` and `bot_routines.created_by_agent_token_id` name the token.
 - Any agent (through MCP `propose_mutation` or host-key `POST /api/workflow-proposals` /
   `intelligence bot propose create|update|delete`) can propose creating, updating (including model
-  group, runtime, primary, PDW capabilities and files) or archiving a bot (`bot_create`,
+  group, runtime, primary and files) or archiving a bot (`bot_create`,
   `bot_update`, `bot_delete`) for human review on `/workflow-proposals/{id}` or inline in an MCP App
   review card, with optimistic concurrency (`baseUpdatedAt`) and Undo.
 - A turn's host, with its key, for the turn it runs (`starting` or `running`) and only that turn's
@@ -5260,7 +5251,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 
 | Route | Who | Does |
 | --- | --- | --- |
-| `POST /api/bots` | owner, token `create` | 201 the bot (`slug`, `name`, `role`, `primary`, `template`, `modelGroup`, `bgModelGroup`, `provider`, `model`, `thinking`, `bgProvider`, `bgModel`, `bgThinking`, `runtime`, `host`, `repo`, `repoUrl`, `pdwCapabilities`, `notifyPolicy`, `quietHours`, `files`) |
+| `POST /api/bots` | owner, token `create` | 201 the bot (`slug`, `name`, `role`, `primary`, `template`, `modelGroup`, `bgModelGroup`, `provider`, `model`, `thinking`, `bgProvider`, `bgModel`, `bgThinking`, `runtime`, `host`, `repo`, `repoUrl`, `notifyPolicy`, `quietHours`, `files`) |
 | `PUT /api/bots/{id}` | owner, token `bot_edit` | change any field (and `status` `active` or `paused`) |
 | `DELETE /api/bots/{id}` | owner, token `bot_delete` | archive the bot |
 | `POST /api/bots/{id}/threads` `{"title"}` | owner, token `launch`/`input` | 201 the thread |
@@ -5309,10 +5300,7 @@ the account's read-only role, writing only through the routes above:
   an emoji and a role; then the slug (from the name), host, foreground and background models
   (each a model group from `model_groups`, Frontier Models preselected for the foreground, and an
   optional fixed `provider/model` offered from `provider_models`, the fallback with a group; a
-  background left empty follows the foreground), runtime, PDW capabilities (each of the
-  secret broker's, labelled: read PDW data, read shared skills, propose PDW changes, send
-  notifications, push to feeds, the agents' mailbox, and last, opt-in, write shared skills; the
-  read-only `pdw_read` and `skills_read` checked), notifications and quiet hours. It sends `POST
+  background left empty follows the foreground), runtime, notifications and quiet hours. It sends `POST
   /api/bots`.
 - `/bots/{slug}` (`?thread=`; an archived bot by its id, read-only): the chat beside the roster
   (on a phone, the whole screen, with a back arrow to `/bots`). One slim header row names the bot,

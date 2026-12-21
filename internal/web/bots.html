@@ -524,9 +524,6 @@
       {{range .Form.Hosts}}<option value="{{.}}"{{if $.Bot}}{{if eq . $.Bot.Host}} selected{{end}}{{end}}>{{.}}</option>{{end}}
     </select></div>
 </div>
-<fieldset><legend>PDW capabilities <span class="meta">(shared skills stay read-only unless you allow writing)</span></legend>
-<div class="caps">{{range .Form.Capabilities}}<label class="check"><input type="checkbox" name="pdwCapabilities" value="{{.Key}}"{{if $.Bot}}{{if has $.Bot.PDWCapabilities .Key}} checked{{end}}{{else if or (eq .Key "pdw_read") (eq .Key "skills_read")}} checked{{end}}> {{.Label}}</label>{{end}}</div>
-</fieldset>
 <div class="fields">
   <div><label for="bot-notify">Notifications</label>
     <select id="bot-notify" name="notifyPolicy">
@@ -812,7 +809,7 @@
         </div>
 
         <div class="panel" data-panel="skills" hidden>
-          <p class="readonly-note">These are this bot's own skills (a <span class="mono">SKILL.md</span> each in its skills directory). Shared fleet skills are read-only to it, through PDW's skills tools{{if has .Bot.PDWCapabilities "skills_write"}} (this bot may write them: see settings){{end}}.</p>
+          <p class="readonly-note">These are this bot's own individual skills (a <span class="mono">SKILL.md</span> each in its skills directory). Fleet-wide skills live in PDW's shared skill library (updated with bot/slug and turn ID provenance).</p>
           {{if .Skills}}<ul class="file-list">{{range .Skills}}{{template "botfile" .}}{{end}}</ul>{{else}}<p class="meta">No skills of its own yet.</p>{{end}}
           <div class="inline-row"><input data-new-file="skills" placeholder="skill name" aria-label="New skill name" class="mono"><button class="btn sm" type="button" data-new-file-go="skills">New skill</button></div>
         </div>

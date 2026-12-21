@@ -80,18 +80,17 @@ func TestBotsSchemaIsSiloedAndSelfDocumented(t *testing.T) {
 			t.Errorf("slug %q accepted", slug)
 		}
 	}
-	var caps, quiet string
-	if err := d.Owner.QueryRow(ctx, `SELECT pdw_capabilities::text, quiet_hours::text FROM bots WHERE id = $1`, annBot).Scan(&caps, &quiet); err != nil {
+	var quiet string
+	if err := d.Owner.QueryRow(ctx, `SELECT quiet_hours::text FROM bots WHERE id = $1`, annBot).Scan(&quiet); err != nil {
 		t.Fatal(err)
 	}
-	if caps != `["pdw_read", "skills_read"]` || quiet != "{}" {
-		t.Errorf("defaults: capabilities %s, quiet hours %s", caps, quiet)
+	if quiet != "{}" {
+		t.Errorf("defaults: quiet hours %s", quiet)
 	}
 	for _, bad := range []string{
 		`UPDATE bots SET runtime = 'docker' WHERE id = $1`,
 		`UPDATE bots SET status = 'sleeping' WHERE id = $1`,
 		`UPDATE bots SET notify_policy = 'sometimes' WHERE id = $1`,
-		`UPDATE bots SET pdw_capabilities = '{}'::jsonb WHERE id = $1`,
 		`UPDATE bots SET deleted_at = now() WHERE id = $1`, // a deleted bot is archived
 	} {
 		if err := exec(bad, annBot); err == nil {

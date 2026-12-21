@@ -40,7 +40,6 @@ export interface BotFormValues {
   bgThinking: string;
   runtime: string;
   host: string;
-  pdwCapabilities: string[];
   notifyPolicy: string;
   quietStart: string;
   quietEnd: string;
@@ -77,7 +76,6 @@ export function botSpec(v: BotFormValues, browserTz = "UTC"): BotSpec {
     host: v.host,
     repo: (v.repo ?? "").trim(),
     repoUrl: (v.repoUrl ?? "").trim(),
-    pdwCapabilities: v.pdwCapabilities,
     notifyPolicy: v.notifyPolicy || "important",
     quietHours: quietHours(v, browserTz),
     files: {},
@@ -104,7 +102,6 @@ export function botPatch(v: BotFormValues, browserTz = "UTC"): BotPatch {
     host: v.host,
     repo: (v.repo ?? "").trim(),
     repoUrl: (v.repoUrl ?? "").trim(),
-    pdwCapabilities: v.pdwCapabilities,
     notifyPolicy: v.notifyPolicy,
     quietHours: quietHours(v, browserTz),
   };

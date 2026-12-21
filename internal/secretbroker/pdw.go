@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -340,13 +339,10 @@ type PDWRequest struct {
 
 // PDWToken is a run's PDW child token for the gateway to inject. Keep Token in memory only.
 type PDWToken struct {
-	Token      Value  `json:"-"`
-	ClientName string `json:"client_name"`
-	BaseURL    string `json:"base_url"` // PDW's origin
-	Access     string `json:"access"`   // read or write: the route must refuse what PDWAllows refuses
-	// Capabilities is a bot turn's capability profile (Access "capabilities"): the route must
-	// refuse what PDWAllowsCapabilities refuses. Nil for a workflow run.
-	Capabilities []string  `json:"capabilities,omitempty"`
+	Token        Value     `json:"-"`
+	ClientName   string    `json:"client_name"`
+	BaseURL      string    `json:"base_url"` // PDW's origin
+	Access       string    `json:"access"`   // read or write: the route must refuse what PDWAllows refuses
 	CredentialID string    `json:"derived_credential_id"`
 	TokenID      string    `json:"token_id"` // PDW's id for the child
 	ExpiresAt    time.Time `json:"expires_at"`
@@ -377,77 +373,6 @@ var pdwReadTools = []string{
 }
 
 var pdwToolRE = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
-
-// PDW capabilities (README, Secret broker (V2), PDW capabilities) are composable profiles of PDW
-// tools, for a principal that must reach less than write (every tool) but more than read: a bot
-// (bots.pdw_capabilities). Each capability names its tools exactly, like pdwReadTools: no prefix
-// reaches anything, and a tool PDW adds later is refused until a capability lists it. An unknown
-// capability reaches nothing. skills_write, the fleet-wide shared skill library's writes, is in
-// no default and reaches nothing unless it is granted on its own.
-const (
-	CapPDWRead            = "pdw_read"             // PDW's own read tools and Intelligence's read tools
-	CapSkillsRead         = "skills_read"          // the shared skill library's reads
-	CapPDWProposeMutation = "pdw_propose_mutation" // propose and withdraw a reviewed mutation
-	CapPDWNotify          = "pdw_notify"           // notify
-	CapPDWFeedPush        = "pdw_feed_push"        // feed_push, feed_update
-	CapZRLBotEmail        = "zrl_bot_email"        // the agents' mailbox: read it, reply in a thread
-	CapSkillsWrite        = "skills_write"         // the shared skill library's writes: never by default
-)
-
-// pdwCapabilityTools are each capability's tools, by their exact names in PDW's tools API.
-var pdwCapabilityTools = map[string][]string{
-	// PDW's own reads (pdwReadTools' first part) and Intelligence's read-only guide and query.
-	CapPDWRead: {"connections", "context", "describe_table", "feed_events", "feed_get", "feed_history", "feed_list",
-		"feed_stats", "get_object", "propose_mutation_help", "query", "readme", "run", "schema_overview", "search", "sql",
-		"intelligence__readme", "intelligence__schema_overview", "intelligence__describe_table", "intelligence__query"},
-	CapSkillsRead: {"skills__skill_list", "skills__skill_search", "skills__skill_read", "skills__skill_file",
-		"skills__knowledge_search", "skills__skill_history", "skills__skill_stats"},
-	// PDW's own proposals, which still go through its review gate and auto-approval policies.
-	CapPDWProposeMutation: {"propose_mutation", "withdraw_mutation"},
-	CapPDWNotify:          {"notify"},
-	CapPDWFeedPush:        {"feed_push", "feed_update"},
-	// Reads of the mailbox and replies in a thread: no new mail, forward, filter, label or delete.
-	CapZRLBotEmail: {"zrl_bot_email_control__get_mailbox_info", "zrl_bot_email_control__search_messages",
-		"zrl_bot_email_control__search_threads", "zrl_bot_email_control__get_message", "zrl_bot_email_control__get_thread",
-		"zrl_bot_email_control__get_attachment", "zrl_bot_email_control__list_labels", "zrl_bot_email_control__list_drafts",
-		"zrl_bot_email_control__get_draft", "zrl_bot_email_control__check_style", "zrl_bot_email_control__reply_to_message",
-		"zrl_bot_email_control__create_reply_draft"},
-	CapSkillsWrite: {"skills__skill_write", "skills__skill_edit", "skills__skill_delete", "skills__skill_reindex"},
-}
-
-// PDWCapabilities are the capabilities the broker knows, sorted.
-var PDWCapabilities = slices.Sorted(maps.Keys(pdwCapabilityTools))
-
-// ParsePDWCapabilities checks caps (trimmed): every one a known capability (PDWCapabilities). It
-// returns them deduplicated and sorted, never nil.
-func ParsePDWCapabilities(caps []string) ([]string, error) {
-	out := []string{}
-	for _, c := range caps {
-		c = strings.TrimSpace(c)
-		if _, ok := pdwCapabilityTools[c]; !ok {
-			return nil, fmt.Errorf("unknown PDW capability %q: one of %s", c, strings.Join(PDWCapabilities, ", "))
-		}
-		if !slices.Contains(out, c) {
-			out = append(out, c)
-		}
-	}
-	slices.Sort(out)
-	return out, nil
-}
-
-// IntersectPDWCapabilities is the capabilities in both a and b, sorted: a bot turn's are those it
-// started with that its bot still has, so narrowing a bot reaches a running turn and widening one
-// waits for its next.
-func IntersectPDWCapabilities(a, b []string) []string {
-	out := []string{}
-	for _, c := range a {
-		if slices.Contains(b, c) && !slices.Contains(out, c) {
-			out = append(out, c)
-		}
-	}
-	slices.Sort(out)
-	return out
-}
 
 // pdwToolsAPI is the tool a request on PDW's tools API names ("" for GET /api/tools), or a
 // refusal: the /pdw/ route reaches nothing else.
@@ -481,46 +406,17 @@ func PDWAllows(access, method, path string) error {
 	return nil
 }
 
-// PDWAllowsCapabilities is PDWAllows for a capability profile: PDW's tools API only, GET
-// /api/tools with any known capability, and POST /api/tools/<tool> only when one of caps lists
-// tool. Unknown capabilities count for nothing; no capability reaches nothing.
-func PDWAllowsCapabilities(caps []string, method, path string) error {
-	known := slices.ContainsFunc(caps, func(c string) bool { _, ok := pdwCapabilityTools[c]; return ok })
-	if !known {
-		return &DeniedError{Reason: "no PDW capability"}
-	}
-	tool, err := pdwToolsAPI(method, path)
-	if err != nil || tool == "" {
-		return err
-	}
-	for _, c := range caps {
-		if slices.Contains(pdwCapabilityTools[c], tool) {
-			return nil
-		}
-	}
-	need := ""
-	for c, tools := range pdwCapabilityTools {
-		if slices.Contains(tools, tool) {
-			need = "; it needs the " + c + " capability"
-		}
-	}
-	return &DeniedError{Reason: "PDW capabilities " + strings.Join(caps, ", ") + " do not reach " + tool + need}
-}
-
-// pdwPolicy is what a run may do with PDW: the account's pdw catalog entry, requested by the run
-// and granted to its workflow, repository or account (requested ∩ granted), with its access. For
-// a bot turn it is the bot's capability profile instead (caps, access "capabilities").
+// pdwPolicy is what a run or bot turn may do with PDW: the account's pdw catalog entry, requested
+// by the run and granted to its workflow, repository or account (requested ∩ granted), with its
+// access. Every live bot turn gets full PDW write access (PDW's own review gate and auto-approval
+// policies still govern mutations).
 type pdwPolicy struct {
 	name, access, workflowID string
-	botID                    string   // a bot turn's bot
-	caps                     []string // a bot turn's PDW capabilities; nil for a run
+	botID                    string // a bot turn's bot
 }
 
-// allows is PDWAllows or PDWAllowsCapabilities, as pol is a run's or a bot turn's.
+// allows checks whether pol's access (read or write) allows method and path on PDW's tools API.
 func (pol pdwPolicy) allows(method, path string) error {
-	if pol.botID != "" {
-		return PDWAllowsCapabilities(pol.caps, method, path)
-	}
 	return PDWAllows(pol.access, method, path)
 }
 
@@ -578,20 +474,17 @@ func (b *Broker) pdwPolicy(ctx context.Context, rt root) (pdwPolicy, error) {
 	return pol, nil
 }
 
-// botPDWPolicy is a container bot turn's PDW reach: the capabilities the turn started with that
-// its bot still has (IntersectPDWCapabilities), so the owner narrowing the bot reaches a running
-// turn at once and widening it waits for the next. The bot's pdw_capabilities, which only its
-// owner widens past the read-only default, are its grant: no secret_requests or secret_grants
-// row, and no per-run approval (a turn has no one to wait on). A turn that is not starting or
-// running, or a bot that is archived, reaches nothing.
+// botPDWPolicy is a container bot turn's PDW reach: every live bot turn gets full PDW write access
+// (all PDW tools, while PDW's own review gate and auto-approval policies still govern mutations),
+// with no secret_requests or secret_grants row and no per-run approval (a turn has no one to wait
+// on). A turn that is not starting or running, or a bot that is archived, reaches nothing.
 func (b *Broker) botPDWPolicy(ctx context.Context, rt root, pol pdwPolicy) (pdwPolicy, error) {
 	var status string
 	var archived bool
-	var turnCaps, botCaps []byte
-	err := b.DB.QueryRow(ctx, `SELECT t.bot_id::text, t.status, t.pdw_capabilities, b.pdw_capabilities, b.deleted_at IS NOT NULL
+	err := b.DB.QueryRow(ctx, `SELECT t.bot_id::text, t.status, b.deleted_at IS NOT NULL
 		FROM bot_turns t JOIN bots b ON b.id = t.bot_id
 		WHERE t.id = $1::uuid AND t.account_id = $2`, rt.Owner.BotTurnID, rt.AccountID).
-		Scan(&pol.botID, &status, &turnCaps, &botCaps, &archived)
+		Scan(&pol.botID, &status, &archived)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return pol, ErrUnauthorized
 	}
@@ -601,12 +494,7 @@ func (b *Broker) botPDWPolicy(ctx context.Context, rt root, pol pdwPolicy) (pdwP
 	if archived || (status != "starting" && status != "running") {
 		return pol, &DeniedError{Reason: "the bot turn has ended, or its bot is archived"}
 	}
-	var fromTurn, fromBot []string
-	if json.Unmarshal(turnCaps, &fromTurn) != nil || json.Unmarshal(botCaps, &fromBot) != nil {
-		return pol, &DeniedError{Reason: "the bot's PDW capabilities are unreadable"}
-	}
-	pol.access = "capabilities"
-	pol.caps = IntersectPDWCapabilities(fromTurn, fromBot)
+	pol.access = "write"
 	return pol, nil
 }
 
@@ -697,7 +585,7 @@ func (b *Broker) pdwChild(ctx context.Context, rt root, pol pdwPolicy, rejected 
 			return PDWToken{}, err
 		}
 	}
-	return PDWToken{Token: h.token, ClientName: h.clientName, BaseURL: e.base, Access: pol.access, Capabilities: pol.caps,
+	return PDWToken{Token: h.token, ClientName: h.clientName, BaseURL: e.base, Access: pol.access,
 		CredentialID: h.credID, TokenID: h.tokenID, ExpiresAt: h.expires}, nil
 }
 

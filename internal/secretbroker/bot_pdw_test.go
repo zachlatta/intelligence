@@ -3,39 +3,38 @@ package secretbroker
 import (
 	"errors"
 	"net/http"
-	"strings"
 	"testing"
 
 	"github.com/zachlatta/intelligence/internal/runcreds"
 )
 
-// botTurnFixture is a container bot of account 1 with capabilities caps and one running turn on
-// host-a, its run credential bound to container ib-1-g0, and a gateway token with the pdw route.
+// botTurnFixture is a container bot of account 1 with one running turn on host-a, its run
+// credential bound to container ib-1-g0, and a gateway token with the pdw route.
 type botTurnFixture struct {
 	pdwFixture
 	bot, turn, root, gw string
 }
 
-func setupBotTurn(t *testing.T, caps string) botTurnFixture {
+func setupBotTurn(t *testing.T) botTurnFixture {
 	t.Helper()
 	f := botTurnFixture{pdwFixture: setupPDW(t, "")}
-	f.bot, f.turn = f.botTurn(t, "helper", caps)
+	f.bot, f.turn = f.botTurn(t, "helper")
 	f.root, f.gw = f.botGateway(t, f.turn, "ib-1-g0")
 	return f
 }
 
-func (f botTurnFixture) botTurn(t *testing.T, slug, caps string) (string, string) {
+func (f botTurnFixture) botTurn(t *testing.T, slug string) (string, string) {
 	t.Helper()
 	var bot, thread, turn string
-	if err := f.d.Owner.QueryRow(ctx, `INSERT INTO bots (account_id, slug, name, provider, model, bg_provider, bg_model, runtime, pdw_capabilities)
-		VALUES (1, $1, $1, 'claude', 'm', 'claude', 'm', 'container', $2::jsonb) RETURNING id::text`, slug, caps).Scan(&bot); err != nil {
+	if err := f.d.Owner.QueryRow(ctx, `INSERT INTO bots (account_id, slug, name, provider, model, bg_provider, bg_model, runtime)
+		VALUES (1, $1, $1, 'claude', 'm', 'claude', 'm', 'container') RETURNING id::text`, slug).Scan(&bot); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.d.Owner.QueryRow(ctx, `INSERT INTO bot_threads (account_id, bot_id, is_default) VALUES (1, $1, true) RETURNING id::text`, bot).Scan(&thread); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.d.Owner.QueryRow(ctx, `INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, status, host, runtime, pdw_capabilities, started_at)
-		VALUES (1, $1, $2, 'message', 'running', 'host-a', 'container', $3::jsonb, now()) RETURNING id::text`, bot, thread, caps).Scan(&turn); err != nil {
+	if err := f.d.Owner.QueryRow(ctx, `INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, status, host, runtime, started_at)
+		VALUES (1, $1, $2, 'message', 'running', 'host-a', 'container', now()) RETURNING id::text`, bot, thread).Scan(&turn); err != nil {
 		t.Fatal(err)
 	}
 	return bot, turn
@@ -59,30 +58,30 @@ func toolCall(gw, tool string) PDWRequest {
 	return PDWRequest{GatewayToken: gw, Host: "host-a", Method: http.MethodPost, Path: "/api/tools/" + tool}
 }
 
-// A bot turn's PDW reach is exactly its capability profile: the shared skill library's writes are
-// refused (403, a deny event) though everything the profile lists goes through.
-func TestBotTurnPDWEnforcesItsCapabilities(t *testing.T) {
+// Every bot turn gets full PDW write access (PDW's tools API; PDW's own review gate still governs
+// mutations) and reaches nothing outside PDW's tools API or catalog secrets.
+func TestBotTurnPDWGrantsFullWriteAccess(t *testing.T) {
 	t.Parallel()
-	f := setupBotTurn(t, `["pdw_read", "skills_read", "pdw_propose_mutation", "pdw_notify"]`)
-	for _, tool := range []string{"sql", "search", "skills__skill_read", "skills__knowledge_search", "propose_mutation", "notify"} {
+	f := setupBotTurn(t)
+	if tok, err := f.b.PDWToken(ctx, PDWRequest{GatewayToken: f.gw, Host: "host-a", Method: http.MethodGet, Path: "/api/tools"}); err != nil || tok.Access != "write" {
+		t.Fatalf("GET /api/tools: %+v %v", tok, err)
+	}
+	for _, tool := range []string{"sql", "search", "skills__skill_read", "skills__skill_write", "skills__skill_edit",
+		"skills__skill_delete", "skills__skill_reindex", "propose_mutation", "notify", "feed_push", "connection_call", "any_future_tool"} {
 		tok, err := f.b.PDWToken(ctx, toolCall(f.gw, tool))
 		if err != nil {
 			t.Fatalf("%s: %v", tool, err)
 		}
-		if tok.Access != "capabilities" || strings.Join(tok.Capabilities, ",") != "pdw_notify,pdw_propose_mutation,pdw_read,skills_read" {
-			t.Fatalf("%s: token %+v", tool, tok)
+		if tok.Access != "write" {
+			t.Fatalf("%s: access = %q, want write", tool, tok.Access)
 		}
 	}
 	var denied *DeniedError
-	for _, tool := range []string{"skills__skill_write", "skills__skill_edit", "skills__skill_delete", "skills__skill_reindex",
-		"connection_call", "github__create_issue", "feed_push"} {
-		if _, err := f.b.PDWToken(ctx, toolCall(f.gw, tool)); !errors.As(err, &denied) {
-			t.Fatalf("%s allowed: %v", tool, err)
+	for _, bad := range [][2]string{{"GET", "/api/auth/tokens"}, {"POST", "/api/tokens/children"}, {"DELETE", "/api/tools/sql"},
+		{"POST", "/api/tools/../auth/tokens"}, {"POST", "/mcp"}} {
+		if _, err := f.b.PDWToken(ctx, PDWRequest{GatewayToken: f.gw, Host: "host-a", Method: bad[0], Path: bad[1]}); !errors.As(err, &denied) {
+			t.Fatalf("%s %s allowed: %v", bad[0], bad[1], err)
 		}
-	}
-	var n int
-	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM secret_events WHERE kind = 'deny' AND detail LIKE '%skills__skill_write%skills_write%'`).Scan(&n); err != nil || n != 1 {
-		t.Fatalf("skill_write deny events %d (%v)", n, err)
 	}
 	// Today's PDW refuses the bot:<id> spelling (400): the child is a plain agent token, its
 	// proposals reviewed, named and labelled for the bot's turn.
@@ -103,7 +102,7 @@ func TestBotTurnPDWEnforcesItsCapabilities(t *testing.T) {
 // A PDW that knows bot principals gets bot:<id>, so a mutation policy grant can name the bot.
 func TestBotTurnPDWAssertsTheBotPrincipal(t *testing.T) {
 	t.Parallel()
-	f := setupBotTurn(t, `["pdw_read", "pdw_propose_mutation"]`)
+	f := setupBotTurn(t)
 	f.pdw.set(func(p *fakePDW) { p.botPrincipals, p.allowed = true, append(p.allowed, "bot:"+f.bot) })
 	if _, err := f.b.PDWToken(ctx, toolCall(f.gw, "propose_mutation")); err != nil {
 		t.Fatal(err)
@@ -112,7 +111,7 @@ func TestBotTurnPDWAssertsTheBotPrincipal(t *testing.T) {
 		t.Fatalf("principal %q", m.ParentPrincipal)
 	}
 	// Another bot the issuer may not assert gets a plain child (403, then no principal).
-	other, turn := f.botTurn(t, "other", `["pdw_read"]`)
+	other, turn := f.botTurn(t, "other")
 	_, gw := f.botGateway(t, turn, "ib-2-g0")
 	if _, err := f.b.PDWToken(ctx, toolCall(gw, "sql")); err != nil {
 		t.Fatal(err)
@@ -122,26 +121,22 @@ func TestBotTurnPDWAssertsTheBotPrincipal(t *testing.T) {
 	}
 }
 
-// Narrowing a bot reaches its running turn at once; widening it waits for the next turn; a turn
-// that ended reaches nothing.
-func TestBotTurnPDWFollowsTheBotAndTheTurn(t *testing.T) {
+// A turn that ended or a bot that is archived reaches nothing.
+func TestBotTurnPDWRefusesEndedTurnAndArchivedBot(t *testing.T) {
 	t.Parallel()
-	f := setupBotTurn(t, `["pdw_read", "pdw_notify"]`)
-	if _, err := f.b.PDWToken(ctx, toolCall(f.gw, "notify")); err != nil {
+	f := setupBotTurn(t)
+	if _, err := f.b.PDWToken(ctx, toolCall(f.gw, "sql")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.d.Owner.Exec(ctx, `UPDATE bots SET pdw_capabilities = '["pdw_read", "skills_write"]' WHERE id = $1`, f.bot); err != nil {
+	if _, err := f.d.Owner.Exec(ctx, `UPDATE bots SET status = 'archived', deleted_at = now() WHERE id = $1`, f.bot); err != nil {
 		t.Fatal(err)
 	}
 	var denied *DeniedError
-	if _, err := f.b.PDWToken(ctx, toolCall(f.gw, "notify")); !errors.As(err, &denied) {
-		t.Fatalf("narrowed notify: %v", err)
+	if _, err := f.b.PDWToken(ctx, toolCall(f.gw, "sql")); !errors.As(err, &denied) {
+		t.Fatalf("archived bot: %v", err)
 	}
-	if _, err := f.b.PDWToken(ctx, toolCall(f.gw, "skills__skill_write")); !errors.As(err, &denied) {
-		t.Fatalf("widened mid-turn: %v", err)
-	}
-	if _, err := f.b.PDWToken(ctx, toolCall(f.gw, "sql")); err != nil {
-		t.Fatalf("still read: %v", err)
+	if _, err := f.d.Owner.Exec(ctx, `UPDATE bots SET status = 'active', deleted_at = NULL WHERE id = $1`, f.bot); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := f.d.Owner.Exec(ctx, `UPDATE bot_turns SET status = 'succeeded', finished_at = now() WHERE id = $1`, f.turn); err != nil {
 		t.Fatal(err)

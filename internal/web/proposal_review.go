@@ -146,7 +146,6 @@ func botProposalChanges(a, b *bot.BotSnapshot) []proposalChange {
 	add("Host", a.Host, b.Host)
 	add("Repository", a.Repo, b.Repo)
 	add("Repository URL", a.RepoURL, b.RepoURL)
-	add("PDW capabilities", strings.Join(a.PDWCapabilities, ", "), strings.Join(b.PDWCapabilities, ", "))
 	add("Notify policy", a.NotifyPolicy, b.NotifyPolicy)
 	quietStr := func(q *bot.QuietHours) string {
 		if q == nil || *q == (bot.QuietHours{}) {

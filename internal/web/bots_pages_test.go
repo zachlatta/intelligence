@@ -93,7 +93,7 @@ func TestBotsRosterListsTheAccountsBots(t *testing.T) {
 		`id="nav-sw-bots"`, `aria-label="1 unread message" data-unread>1</span>`,
 		`🧭`, `Chief`, `Two things: the example launch review`,
 		`bot-dot queued`, `data-bots-new`, `<option value="chief-of-staff"`, `src="/bots.js"`, `<time datetime=`, `data-inbox-time`,
-		`Paused`, `Helper`, `Archived`, `Gone bot`, `value="pdw_read" checked`, `value="skills_read" checked`,
+		`Paused`, `Helper`, `Archived`, `Gone bot`,
 		// the primary bot's hero spotlight, with its star; a calm search pill
 		`class="bot-hero"`, `href="/bots/chief" data-bot-hero`, `class="bot-star"`, `placeholder="Search"`,
 		// the What's New note stays off the chat app (the switcher keeps its dot)
@@ -161,7 +161,7 @@ func TestBotPageShowsChatAndInspector(t *testing.T) {
 		`id="bot-composer"`, `aria-label="New chat"`, `id="dictate"`,
 		`data-tab="pages"`, `data-tab="memory"`, `data-tab="skills"`, `data-tab="routines"`, `data-tab="settings"`,
 		`pages/weekly-plan.md`, `<h1>Weekly plan</h1>`, `href="/bots/chief/pages/weekly-plan"`,
-		`MEMORY.md`, `memory/2026-12-20.md`, triageSkill, `read-only`,
+		`MEMORY.md`, `memory/2026-12-20.md`, triageSkill, `skill library`, `provenance`,
 		`Morning sweep`, `test -s queue.txt`, `data-test-gate="`, `data-test-gate title=`, `>Test gate</button>`, `data-gate-result`, `gate skipped`, `Queue empty: nothing to do`, `gate failed`, `Run now`, `Pause`,
 		`SOUL.md`, `AGENTS.md`, `data-bot-settings`, `src="/bots.js"`, `src="/submitkeys.js"`,
 		`<input type="checkbox" name="isolatedSession" checked>`, // a new routine is isolated by default
