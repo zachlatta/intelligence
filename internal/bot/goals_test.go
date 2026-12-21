@@ -435,3 +435,92 @@ func TestGoalSelfCreateAndPrimaryDelegate(t *testing.T) {
 		t.Fatalf("delegated goal = (%s, %v)", dg.CreatedBy, dg.CreatedByBotID)
 	}
 }
+
+func TestGoalNotificationBehavior(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	b, err := f.s.Create(f.ctx, f.ann, Owner("ann"), Spec{
+		Slug: "notifier", Name: "Notifier", Provider: "claude", Model: "opus",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	countKind := func(kind string) int {
+		var n int
+		_ = f.d.Owner.QueryRow(f.ctx, `SELECT count(*) FROM notification_events WHERE account_id = $1 AND kind = $2`, f.ann, kind).Scan(&n)
+		return n
+	}
+
+	// 1. A kind='message' turn that self-creates a goal, checkpoints continue, and replies
+	// MUST still emit a bot_reply notification.
+	if _, err := f.s.PostMessage(f.ctx, f.ann, Owner("ann"), b.ID, "", "Please migrate the docs site"); err != nil {
+		t.Fatal(err)
+	}
+	var goalID string
+	tr1 := f.runGoalTurnToEnd(b.ID, func(turnID string) {
+		g, err := f.s.HostCreateGoal(f.ctx, f.ann, "host-1", turnID, CreateGoalInput{Objective: "Migrate docs site"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		goalID = g.ID
+		if _, err := f.s.CheckpointGoal(f.ctx, f.ann, "host-1", turnID, CheckpointInput{
+			GoalID:   g.ID,
+			Decision: GoalDecisionContinue,
+			Progress: "Started migration",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.s.Reply(f.ctx, f.ann, "host-1", turnID, "On it: I created a goal and started step 1."); err != nil {
+			t.Fatal(err)
+		}
+	}, "")
+	if tr1.Kind != "message" || !tr1.Replied {
+		t.Fatalf("tr1 = (%s, replied=%v), want (message, true)", tr1.Kind, tr1.Replied)
+	}
+	if got := countKind("bot_reply"); got != 1 {
+		t.Fatalf("bot_reply notifications after message turn with goal checkpoint = %d, want 1", got)
+	}
+
+	// 2. A non-quiet continue goal round that replies MUST emit a bot_alert notification.
+	f.clock.Add(4 * time.Second)
+	tr2 := f.runGoalTurnToEnd(b.ID, func(turnID string) {
+		if _, err := f.s.CheckpointGoal(f.ctx, f.ann, "host-1", turnID, CheckpointInput{
+			GoalID:   goalID,
+			Decision: GoalDecisionContinue,
+			Progress: "Finished section 1",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.s.Reply(f.ctx, f.ann, "host-1", turnID, "Quick update: section 1 is live."); err != nil {
+			t.Fatal(err)
+		}
+	}, "")
+	if tr2.Kind != "goal" || !tr2.Replied {
+		t.Fatalf("tr2 = (%s, replied=%v), want (goal, true)", tr2.Kind, tr2.Replied)
+	}
+	if got := countKind("bot_alert"); got != 1 {
+		t.Fatalf("bot_alert notifications after non-quiet goal reply = %d, want 1", got)
+	}
+
+	// 3. A quiet continue goal round sends 0 additional notifications.
+	f.clock.Add(4 * time.Second)
+	tr3 := f.runGoalTurnToEnd(b.ID, func(turnID string) {
+		if _, err := f.s.CheckpointGoal(f.ctx, f.ann, "host-1", turnID, CheckpointInput{
+			GoalID:   goalID,
+			Decision: GoalDecisionContinue,
+			Progress: "Working on section 2 silently",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.s.Quiet(f.ctx, f.ann, "host-1", turnID, "quiet intermediate"); err != nil {
+			t.Fatal(err)
+		}
+	}, "")
+	if tr3.Kind != "goal" || tr3.Replied {
+		t.Fatalf("tr3 = (%s, replied=%v), want (goal, false)", tr3.Kind, tr3.Replied)
+	}
+	if got := countKind("bot_alert"); got != 1 {
+		t.Fatalf("bot_alert notifications after quiet goal round = %d, want 1 (unchanged)", got)
+	}
+}

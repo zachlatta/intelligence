@@ -1244,7 +1244,7 @@ func (e *Engine) settleTurn(ctx context.Context, account int64, id string) error
 			}
 		}
 		var out []pending
-		goalHandled, goalPushes, goalKick, err := e.settleGoalTurnTx(ctx, tx, account, b, t, now)
+		goalNotified, goalPushes, goalKick, err := e.settleGoalTurnTx(ctx, tx, account, b, t, now)
 		if err != nil {
 			return nil, err
 		}
@@ -1252,7 +1252,7 @@ func (e *Engine) settleTurn(ctx context.Context, account int64, id string) error
 		if goalKick {
 			defer e.Kick()
 		}
-		if !goalHandled && t.Status == TurnSucceeded && t.Replied {
+		if !goalNotified && t.Status == TurnSucceeded && t.Replied {
 			var body string
 			err := tx.QueryRow(ctx, `SELECT body FROM bot_messages WHERE turn_id = $1 AND role = 'bot' ORDER BY id DESC LIMIT 1`, t.ID).Scan(&body)
 			if err != nil && !errors.Is(err, pgx.ErrNoRows) {

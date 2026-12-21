@@ -134,9 +134,11 @@ func postGoalNoticeMessageTx(ctx context.Context, tx pgx.Tx, account int64, g Go
 }
 
 // settleGoalTurnTx applies the goal state machine when a goal turn (or a turn that recorded a
-// goal checkpoint after self-creating a goal) finishes. handled is true when this turn belonged to
-// a goal, so settleTurn skips generic reply notifications on quiet intermediate rounds.
-func (e *Engine) settleGoalTurnTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, t Turn, now time.Time) (handled bool, pushes []pending, kick bool, err error) {
+// goal checkpoint after self-creating a goal) finishes. notified is true only when settleGoalTurnTx
+// already emitted its own goal alert (auto-pause, complete, or needs_input), so settleTurn skips
+// sending a duplicate generic reply notice in those cases while still notifying on ordinary chat
+// replies and non-quiet intermediate goal replies.
+func (e *Engine) settleGoalTurnTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, t Turn, now time.Time) (notified bool, pushes []pending, kick bool, err error) {
 	goalID := ""
 	if t.GoalID != nil && *t.GoalID != "" {
 		goalID = *t.GoalID
@@ -162,7 +164,7 @@ func (e *Engine) settleGoalTurnTx(ctx context.Context, tx pgx.Tx, account int64,
 	}
 	g, err := scanGoal(tx.QueryRow(ctx, `SELECT `+goalColumns+` FROM bot_goals WHERE id = $1::uuid FOR UPDATE`, goalID))
 	if errors.Is(err, ErrNotFound) {
-		return true, nil, false, nil
+		return false, nil, false, nil
 	}
 	if err != nil {
 		return false, nil, false, err
@@ -183,7 +185,7 @@ func (e *Engine) settleGoalTurnTx(ctx context.Context, tx pgx.Tx, account int64,
 	}
 	// If the owner paused or canceled the goal while the turn was running, respect that state.
 	if g.Status != GoalActive && g.Status != GoalAuditing {
-		return true, nil, false, nil
+		return false, nil, false, nil
 	}
 
 	phase := t.GoalPhase
@@ -230,7 +232,7 @@ func (e *Engine) settleGoalTurnTx(ctx context.Context, tx pgx.Tx, account int64,
 				return false, nil, false, err
 			}
 			e.wakeIn(goalFailedRetryGap)
-			return true, nil, true, publish(ctx, tx, account, g.BotID)
+			return false, nil, true, publish(ctx, tx, account, g.BotID)
 		}
 		// Succeeded without calling checkpoint: count round and stall.
 		g.RoundCount++
@@ -254,7 +256,7 @@ func (e *Engine) settleGoalTurnTx(ctx context.Context, tx pgx.Tx, account int64,
 			return false, nil, false, err
 		}
 		e.wakeIn(goalRoundGap)
-		return true, nil, true, publish(ctx, tx, account, g.BotID)
+		return false, nil, true, publish(ctx, tx, account, g.BotID)
 	}
 
 	// Explicit checkpoint transitions.
@@ -289,7 +291,7 @@ func (e *Engine) settleGoalTurnTx(ctx context.Context, tx pgx.Tx, account int64,
 			return false, nil, false, err
 		}
 		e.wakeIn(goalRoundGap)
-		return true, nil, true, publish(ctx, tx, account, g.BotID)
+		return false, nil, true, publish(ctx, tx, account, g.BotID)
 
 	case GoalDecisionAudit:
 		g.RoundCount++
@@ -304,7 +306,7 @@ func (e *Engine) settleGoalTurnTx(ctx context.Context, tx pgx.Tx, account int64,
 			return false, nil, false, err
 		}
 		e.wakeIn(goalAuditGap)
-		return true, nil, true, publish(ctx, tx, account, g.BotID)
+		return false, nil, true, publish(ctx, tx, account, g.BotID)
 
 	case GoalDecisionComplete:
 		// Mandatory self-audit gate: a work round claiming complete enters auditing first.
@@ -321,7 +323,7 @@ func (e *Engine) settleGoalTurnTx(ctx context.Context, tx pgx.Tx, account int64,
 				return false, nil, false, err
 			}
 			e.wakeIn(goalAuditGap)
-			return true, nil, true, publish(ctx, tx, account, g.BotID)
+			return false, nil, true, publish(ctx, tx, account, g.BotID)
 		}
 		// Audit passed: complete the goal!
 		g.RoundCount++
@@ -378,5 +380,5 @@ func (e *Engine) settleGoalTurnTx(ctx context.Context, tx pgx.Tx, account int64,
 		pushes = addPending(pushes, p)
 		return true, pushes, false, publish(ctx, tx, account, g.BotID)
 	}
-	return true, nil, false, nil
+	return false, nil, false, nil
 }
