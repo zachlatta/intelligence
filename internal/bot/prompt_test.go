@@ -124,7 +124,7 @@ func TestPromptPrimaryBotInjectsLiveRosterAndChiefOfStaffGuidance(t *testing.T) 
 		"primary front door",
 		"never scold",
 		"intelligence bot delegate --to <slug> --text",
-		"intelligence bot create",
+		"+ New bot",
 	} {
 		if !strings.Contains(primarySys, want) {
 			t.Errorf("primary bot prompt lacks %q", want)

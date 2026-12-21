@@ -929,32 +929,7 @@ func (s *Store) PostMessage(ctx context.Context, account int64, actor Actor, ref
 		if err != nil {
 			return err
 		}
-		now := s.now()
-		out = Message{BotID: b.ID, ThreadID: thread, Role: "user", Origin: actor.Origin, Author: actor.Name, Body: text, CreatedAt: now}
-		if err := tx.QueryRow(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
-			VALUES ($1, $2, $3, 'user', $4, $5, $6, $7) RETURNING id`, account, b.ID, thread, actor.Origin, actor.Name, text, now).Scan(&out.ID); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `UPDATE bot_threads SET last_message_at = $2 WHERE id = $1`, thread, now); err != nil {
-			return err
-		}
-		// A follow-up to a turn still working on the thread joins it (steerTx); else it joins the
-		// thread's queued turn, or queues one.
-		var steer string
-		if out.TurnID, steer, err = steerTx(ctx, tx, account, b, thread, out, ids, now); err != nil {
-			return err
-		}
-		if out.TurnID == "" {
-			if out.TurnID, err = queueMessageTurn(ctx, tx, account, b.ID, thread, out.ID, actor.Name, ids, now); err != nil {
-				return err
-			}
-		}
-		if steer != "" {
-			if _, err := tx.Exec(ctx, `UPDATE bot_messages SET steer_command_id = $2 WHERE id = $1`, out.ID, steer); err != nil {
-				return err
-			}
-		}
-		if _, err := tx.Exec(ctx, `UPDATE bot_messages SET turn_id = $2 WHERE id = $1`, out.ID, out.TurnID); err != nil {
+		if out, err = postUserMessage(ctx, tx, account, b, thread, actor.Origin, actor.Name, text, ids, s.now()); err != nil {
 			return err
 		}
 		if err := s.useToken(ctx, tx, account, actor, ActionBotMessage, b.ID); err != nil {
@@ -963,6 +938,39 @@ func (s *Store) PostMessage(ctx context.Context, account int64, actor Actor, ref
 		return publish(ctx, tx, account, b.ID)
 	})
 	return out, err
+}
+
+// postUserMessage writes a user message to the bot's thread and binds it to a turn: a follow-up
+// to a turn still working on the thread joins it (steerTx); else it joins the thread's queued
+// turn, or queues one. PostMessage and Delegate share it.
+func postUserMessage(ctx context.Context, tx pgx.Tx, account int64, b Bot, thread, origin, author, text string, ids []string, now time.Time) (Message, error) {
+	out := Message{BotID: b.ID, ThreadID: thread, Role: "user", Origin: origin, Author: author, Body: text, CreatedAt: now}
+	if err := tx.QueryRow(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
+		VALUES ($1, $2, $3, 'user', $4, $5, $6, $7) RETURNING id`, account, b.ID, thread, origin, author, text, now).Scan(&out.ID); err != nil {
+		return Message{}, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE bot_threads SET last_message_at = $2 WHERE id = $1`, thread, now); err != nil {
+		return Message{}, err
+	}
+	turn, steer, err := steerTx(ctx, tx, account, b, thread, out, ids, now)
+	if err != nil {
+		return Message{}, err
+	}
+	if turn == "" {
+		if turn, err = queueMessageTurn(ctx, tx, account, b.ID, thread, out.ID, author, ids, now); err != nil {
+			return Message{}, err
+		}
+	}
+	out.TurnID = turn
+	if steer != "" {
+		if _, err := tx.Exec(ctx, `UPDATE bot_messages SET steer_command_id = $2 WHERE id = $1`, out.ID, steer); err != nil {
+			return Message{}, err
+		}
+	}
+	if _, err := tx.Exec(ctx, `UPDATE bot_messages SET turn_id = $2 WHERE id = $1`, out.ID, out.TurnID); err != nil {
+		return Message{}, err
+	}
+	return out, nil
 }
 
 // MarkRead moves the account's read cursor on its bot ref (bot_reads) to the bot's newest message,

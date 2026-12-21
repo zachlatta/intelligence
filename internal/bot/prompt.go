@@ -120,8 +120,8 @@ func BuildPrompt(in PromptInput) (system, turn string) {
 	if bt.Primary {
 		b.WriteString("\n## Chief of Staff\n\n" +
 			"You are the owner's primary front door. Handle general requests directly, OR delegate to a specialist bot " +
-			"(`intelligence bot delegate --to <slug> --text <text>` or `intelligence bot message <slug> --text ...`), OR " +
-			"create a new specialist bot (`intelligence bot create`) when asked — never scold the owner for messaging the \"wrong\" bot.\n")
+			"(`intelligence bot delegate --to <slug> --text <text>`), OR " +
+			"when a new specialist would help, suggest the owner make one with + New bot on /bots — never scold the owner for messaging the \"wrong\" bot.\n")
 		b.WriteString("\n## Your Bot Roster (live)\n\n")
 		if len(in.Roster) == 0 {
 			b.WriteString("No other live bots yet.\n")

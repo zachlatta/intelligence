@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"strings"
 	"time"
@@ -537,7 +538,7 @@ func (s *Store) Delegate(ctx context.Context, account int64, host, turnID, targe
 			return err
 		}
 		if used >= delegateLimitPerRun {
-			return &Error{Status: 429, Msg: "a turn delegates at most 5 times"}
+			return &Error{Status: 429, Msg: fmt.Sprintf("a turn delegates at most %d times", delegateLimitPerRun)}
 		}
 		dst, err := loadBot(ctx, tx, account, targetRef, true)
 		if err != nil {
@@ -546,30 +547,7 @@ func (s *Store) Delegate(ctx context.Context, account int64, host, turnID, targe
 		if dst.ID == src.ID {
 			return bad("a bot cannot delegate to itself")
 		}
-		out = Message{BotID: dst.ID, ThreadID: dst.DefaultThreadID, Role: "user", Origin: OriginBot, Author: author, Body: text, CreatedAt: now}
-		if err := tx.QueryRow(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
-			VALUES ($1, $2, $3, 'user', 'bot', $4, $5, $6) RETURNING id`,
-			account, dst.ID, dst.DefaultThreadID, author, text, now).Scan(&out.ID); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `UPDATE bot_threads SET last_message_at = $2 WHERE id = $1`, dst.DefaultThreadID, now); err != nil {
-			return err
-		}
-		var steer string
-		if out.TurnID, steer, err = steerTx(ctx, tx, account, dst, dst.DefaultThreadID, out, nil, now); err != nil {
-			return err
-		}
-		if out.TurnID == "" {
-			if out.TurnID, err = queueMessageTurn(ctx, tx, account, dst.ID, dst.DefaultThreadID, out.ID, author, nil, now); err != nil {
-				return err
-			}
-		}
-		if steer != "" {
-			if _, err := tx.Exec(ctx, `UPDATE bot_messages SET steer_command_id = $2 WHERE id = $1`, out.ID, steer); err != nil {
-				return err
-			}
-		}
-		if _, err := tx.Exec(ctx, `UPDATE bot_messages SET turn_id = $2 WHERE id = $1`, out.ID, out.TurnID); err != nil {
+		if out, err = postUserMessage(ctx, tx, account, dst, dst.DefaultThreadID, OriginBot, author, text, nil, now); err != nil {
 			return err
 		}
 		return publish(ctx, tx, account, dst.ID)
