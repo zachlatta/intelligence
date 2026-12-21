@@ -151,12 +151,12 @@ browser login. Because `embedURL` is returned in the tool result, whoever holds 
 technically has the capability to approve or reject that proposal via `embedURL`; agents should
 still leave approval and rejection to the human rather than calling `embedURL` themselves. The
 same holds for `show_schedule`'s `embedURL`: whoever holds the MCP token can approve that schedule
-through it, so leave approving to the human. So for `show_agent_token`'s `embedURL`: like the
+through it, so leave approving to the human. The same holds for `show_agent_token`'s `embedURL`: like the
 other mutations' panels it decides inline without asking for the account password (a native form
 post naming the version shown, only keeping or narrowing what was asked), so whoever holds the MCP
 token can approve, narrow or deny that request through it. An agent must never approve a token
 for itself or for another agent: show the card and leave the decision to the human, or send them to
-`agentTokenURL` (`/agent-tokens#token-<id>`). `show_signoff`'s `embedURL` likewise only shows the ask: approving a
+`agentTokenURL` (`/agent-tokens#token-<id>`). `show_signoff`'s `embedURL` is different: it only shows the ask. Approving a
 sign-off or replying to it there takes the account password, so an agent holding the result can
 never sign off its own work; a decision applies only to the very ask the panel showed (a re-ask, even
 in the same words, needs a fresh look), and a run waiting on secrets is answered on its page

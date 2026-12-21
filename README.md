@@ -2423,9 +2423,11 @@ without cookies or a browser session. That means whoever holds the MCP token rec
 and therefore technically has the capability to approve or reject that proposal via `embedURL`
 without a browser login (agents are instructed to leave approval and rejection to the human rather
 than calling `embedURL` themselves); a schedule's `embedURL` likewise lets its holder approve that
-schedule, and nothing else. `show_agent_token`'s `embedURL` is the exception: it only shows the
-request, and deciding it also takes the account password, so holding it grants nothing (an agent
-must never approve a token for itself). `show_signoff`'s `embedURL` likewise only shows the ask:
+schedule, and nothing else. `show_agent_token`'s `embedURL` likewise lets its holder approve,
+narrow or deny that one agent token request, with no account password: only keeping or narrowing
+what was asked, only the version the panel showed, and never a request holding a permission the
+panel does not know (agents are instructed to leave the decision to the human and never to approve
+a token for themselves or another agent). `show_signoff`'s `embedURL` likewise only shows the ask:
 approving a sign-off or replying to it also takes the account password, so the agent that asked
 can never sign off its own work. Each presigned embed token is strictly scoped to one account
 and one proposal, schedule, agent token request or run (a run's for one ask) (never a general session, never
