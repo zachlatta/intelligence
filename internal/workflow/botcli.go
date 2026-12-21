@@ -247,6 +247,23 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		}
 		return withToken(http.MethodPost, "/api/bots/"+ref+"/messages", map[string]string{"text": msg, "threadId": *thread})
 	case "routine":
+		// newRoutine is a new routine's fields, from its flags (with a token or in a turn).
+		newRoutine := func() (map[string]any, error) {
+			ins, err := readText("--instructions", *instructions)
+			if err != nil {
+				return nil, err
+			}
+			spec := map[string]any{"name": *name, "instructions": ins, "isolatedSession": *isolated}
+			for k, v := range map[string]string{"cron": *cron, "tz": *tz, "every": *every, "at": *at, "gateCommand": *gate, "overlapPolicy": *overlap, "modelClass": *modelClass, "status": *routineStatus} {
+				if v != "" {
+					spec[k] = v
+				}
+			}
+			if *maxFailures >= 0 {
+				spec["maxConsecutiveFailures"] = *maxFailures
+			}
+			return spec, nil
+		}
 		turnMode := inContainer || *turn != "" ||
 			slices.Contains([]string{"ls", "list", "update", "pause", "resume", "rm", "delete"}, sub) ||
 			(sub == "create" && len(pos) == 0 && currentBotTurn(getenv) != "")
@@ -257,18 +274,9 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 			}
 			switch sub {
 			case "create":
-				ins, err := readText("--instructions", *instructions)
+				spec, err := newRoutine()
 				if err != nil {
 					return usage(err)
-				}
-				spec := map[string]any{"name": *name, "instructions": ins, "isolatedSession": *isolated}
-				for k, v := range map[string]string{"cron": *cron, "tz": *tz, "every": *every, "at": *at, "gateCommand": *gate, "overlapPolicy": *overlap, "modelClass": *modelClass, "status": *routineStatus} {
-					if v != "" {
-						spec[k] = v
-					}
-				}
-				if *maxFailures >= 0 {
-					spec["maxConsecutiveFailures"] = *maxFailures
 				}
 				return withToken(http.MethodPost, "/api/bots/"+ref+"/routines", spec)
 			case "run":
@@ -283,19 +291,11 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		case "ls", "list":
 			return withKey("/routines", map[string]any{"op": "list"})
 		case "create":
-			ins, err := readText("--instructions", *instructions)
+			req, err := newRoutine()
 			if err != nil {
 				return usage(err)
 			}
-			req := map[string]any{"op": "create", "name": *name, "instructions": ins, "isolatedSession": *isolated}
-			for k, v := range map[string]string{"cron": *cron, "tz": *tz, "every": *every, "at": *at, "gateCommand": *gate, "overlapPolicy": *overlap, "modelClass": *modelClass, "status": *routineStatus} {
-				if v != "" {
-					req[k] = v
-				}
-			}
-			if *maxFailures >= 0 {
-				req["maxConsecutiveFailures"] = *maxFailures
-			}
+			req["op"] = "create"
 			return withKey("/routines", req)
 		case "update":
 			if len(pos) != 1 || !botRefRe.MatchString(pos[0]) {

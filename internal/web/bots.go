@@ -517,30 +517,12 @@ func (a *app) botTurnFiles(w http.ResponseWriter, r *http.Request, account int64
 	}
 }
 
-// botRoutineOp is a turn's routine operation: op list, create, update or delete.
+// botRoutineOp is a turn's routine operation: op list, create, update or delete, with the
+// routine's id (update, delete) and its fields (create, update).
 type botRoutineOp struct {
-	Op                     string  `json:"op"`
-	ID                     string  `json:"id"`
-	Name                   *string `json:"name"`
-	Instructions           *string `json:"instructions"`
-	Cron                   *string `json:"cron"`
-	Every                  *string `json:"every"`
-	At                     *string `json:"at"`
-	TZ                     *string `json:"tz"`
-	GateCommand            *string `json:"gateCommand"`
-	IsolatedSession        *bool   `json:"isolatedSession"`
-	OverlapPolicy          *string `json:"overlapPolicy"`
-	ModelClass             *string `json:"modelClass"`
-	MaxConsecutiveFailures *int    `json:"maxConsecutiveFailures"`
-	Status                 *string `json:"status"`
-}
-
-func (op botRoutineOp) spec() bot.RoutineSpec {
-	return bot.RoutineSpec{
-		Name: op.Name, Instructions: op.Instructions, Cron: op.Cron, Every: op.Every, At: op.At, TZ: op.TZ,
-		GateCommand: op.GateCommand, IsolatedSession: op.IsolatedSession, OverlapPolicy: op.OverlapPolicy,
-		ModelClass: op.ModelClass, MaxConsecutiveFailures: op.MaxConsecutiveFailures, Status: op.Status,
-	}
+	Op string `json:"op"`
+	ID string `json:"id"`
+	bot.RoutineSpec
 }
 
 // botTurnRoutinesGet: GET /api/bot-turns/{id}/routines: lists the turn's own bot's routines.
@@ -572,14 +554,14 @@ func (a *app) botTurnRoutinesPost(acct accounts.Account, host string) http.Handl
 			}
 			botJSON(w, http.StatusOK, map[string]any{"routines": routines})
 		case "create":
-			rt, err := a.bots.HostCreateRoutine(ctx, acct.ID, host, turn, op.spec())
+			rt, err := a.bots.HostCreateRoutine(ctx, acct.ID, host, turn, op.RoutineSpec)
 			if err != nil {
 				botAnswer(w, err)
 				return
 			}
 			botJSON(w, http.StatusCreated, rt)
 		case "update":
-			rt, err := a.bots.HostUpdateRoutine(ctx, acct.ID, host, turn, op.ID, op.spec())
+			rt, err := a.bots.HostUpdateRoutine(ctx, acct.ID, host, turn, op.ID, op.RoutineSpec)
 			if err != nil {
 				botAnswer(w, err)
 				return

@@ -5067,7 +5067,7 @@ grants, across turns, with no token to keep:
   (`internal/bot/prompt.go`) tells every bot how to ask for, check and use it.
 
 For example, each live bot and its queue: `SELECT slug, status, queued_turns, active_turn_status,
-active_routines, pending_routines FROM bot_status WHERE deleted_at IS NULL ORDER BY slug`.
+active_routines FROM bot_status WHERE deleted_at IS NULL ORDER BY slug`.
 
 ### Activity estimates
 
