@@ -344,6 +344,46 @@ When to use this skill, and how.
     el.append(head, body);
     return el;
   }
+  function activityElement(a, el) {
+    if (!el) {
+      el = document.createElement("article");
+      el.className = "msg bot streaming";
+      const head = document.createElement("header");
+      const who = document.createElement("span");
+      who.textContent = "Bot · writing…";
+      head.append(who);
+      const body = document.createElement("div");
+      body.className = "md";
+      el.append(head, body);
+    }
+    el.dataset.liveTurn = a.turnId;
+    const body = el.querySelector(".md");
+    if (body) {
+      if (a.html)
+        body.innerHTML = a.html;
+      else
+        body.textContent = "Thinking…";
+    }
+    el.querySelector(".bot-tools")?.remove();
+    const last = a.tools[a.tools.length - 1];
+    if (last) {
+      const box = document.createElement("details");
+      box.className = "bot-tools";
+      const summary = document.createElement("summary");
+      summary.textContent = a.tools.length > 1 ? `${last.label} · ${a.tools.length} steps` : last.label;
+      const list = document.createElement("ul");
+      for (const t of a.tools) {
+        const li = document.createElement("li");
+        li.className = `tool-pill ${t.status || "running"}`;
+        li.title = t.tool;
+        li.textContent = t.label;
+        list.append(li);
+      }
+      box.append(summary, list);
+      el.append(box);
+    }
+    return el;
+  }
   async function readAttachments(ids) {
     const out = new Map;
     const q = attachmentDataQuery(ids);
@@ -439,6 +479,13 @@ When to use this skill, and how.
     let state = null;
     let turns = [];
     let liveAgent = "";
+    let bubble = null;
+    let bubbleText = "";
+    let posted = { turn: "", text: "" };
+    const dropBubble = () => {
+      bubble?.remove();
+      bubble = null;
+    };
     const follow = () => {
       if (log)
         log.scrollTop = log.scrollHeight;
@@ -468,13 +515,38 @@ When to use this skill, and how.
         liveBlocks.replaceChildren();
         liveAgent = "";
       }
+      if (state.label !== "Running")
+        dropBubble();
+    };
+    const showActivity = (a) => {
+      if (!a.turnId) {
+        dropBubble();
+        return;
+      }
+      if (a.turnId === posted.turn && a.text === posted.text)
+        return;
+      if (bubble && bubble.dataset.liveTurn !== a.turnId)
+        dropBubble();
+      bubbleText = a.text;
+      log?.querySelector("[data-empty-chat]")?.remove();
+      bubble = activityElement(a, bubble ?? undefined);
+      if (bubble.parentElement !== log || log?.lastElementChild !== bubble)
+        log?.append(bubble);
+      follow();
     };
     const addMessage = (m) => {
       if (m.threadId !== opts.threadId || !seen.add(m.id))
         return;
       log?.querySelector("[data-empty-chat]")?.remove();
       const el = messageElement(m);
-      log?.append(el);
+      if (bubble && m.role === "bot" && m.turnId === bubble.dataset.liveTurn) {
+        posted = { turn: m.turnId, text: bubbleText };
+        dropBubble();
+      }
+      if (bubble && bubble.parentElement === log)
+        log?.insertBefore(el, bubble);
+      else
+        log?.append(el);
       follow();
       showAttachments(el, say);
     };
@@ -498,7 +570,7 @@ When to use this skill, and how.
       liveBlocks.scrollIntoView?.({ block: "nearest" });
     };
     const stream = openSSEStream(streamURL(opts.botId, opts.threadId, opts.after), {
-      events: ["bot", "turns", "message", "blocks", "ready"],
+      events: ["bot", "turns", "message", "blocks", "activity", "ready"],
       on: {
         bot: (s) => {
           state = s;
@@ -513,7 +585,8 @@ When to use this skill, and how.
           showState();
         },
         message: addMessage,
-        blocks: showBlocks
+        blocks: showBlocks,
+        activity: showActivity
       }
     });
     const composer = root.querySelector("#bot-composer");

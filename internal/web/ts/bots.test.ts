@@ -235,6 +235,38 @@ describe("chat", () => {
     expect((document.querySelector("[data-cancel-turn]") as HTMLElement).hidden).toBe(true);
   });
 
+  test("a running turn's reply streams into a live bubble with its tool steps, and its posted reply replaces it", () => {
+    const tools = [
+      { seq: 2, tool: "Read", label: "Reading MEMORY.md", status: "completed" },
+      { seq: 3, tool: "Bash", label: "Searching PDW", status: "running" },
+    ];
+    es().emit("activity", { turnId: "t-1", agentId: "a-1", text: "", html: "", tools: tools.slice(0, 1) });
+    let live = document.querySelector('#bot-chat [data-live-turn="t-1"]') as HTMLElement;
+    expect(live.className).toBe("msg bot streaming");
+    expect(live.querySelector(".md")?.textContent).toBe("Thinking…");
+    es().emit("activity", { turnId: "t-1", agentId: "a-1", text: "Pong", html: "<p><strong>Pong</strong></p>", tools });
+    live = document.querySelector('#bot-chat [data-live-turn="t-1"]') as HTMLElement;
+    expect(document.querySelectorAll("#bot-chat [data-live-turn]").length).toBe(1);
+    expect(live.querySelector(".md strong")?.textContent).toBe("Pong");
+    expect(live.querySelector(".bot-tools summary")?.textContent).toBe("Searching PDW · 2 steps");
+    const pills = [...live.querySelectorAll(".bot-tools li")].map((li) => `${li.textContent}/${li.className}`);
+    expect(pills).toEqual(["Reading MEMORY.md/tool-pill completed", "Searching PDW/tool-pill running"]);
+    // a message posted meanwhile goes above the live bubble
+    es().emit("message", msg(6, "user", "<p>also this</p>"), "v1:6");
+    expect((document.querySelector("#bot-chat")?.lastElementChild as HTMLElement).dataset.liveTurn).toBe("t-1");
+    // the turn's reply arrives: it takes the bubble's place
+    es().emit("message", { ...msg(7, "bot", "<p>Pong</p>"), turnId: "t-1" }, "v1:7");
+    expect(document.querySelector("#bot-chat [data-live-turn]")).toBeNull();
+    // what it was writing when its reply was posted does not come back; what it writes next does
+    es().emit("activity", { turnId: "t-1", agentId: "a-1", text: "Pong", html: "<p><strong>Pong</strong></p>", tools });
+    expect(document.querySelector("#bot-chat [data-live-turn]")).toBeNull();
+    // an empty activity clears a bubble too
+    es().emit("activity", { turnId: "t-2", agentId: "a-1", text: "Hm", html: "<p>Hm</p>", tools: [] });
+    expect(document.querySelector('#bot-chat [data-live-turn="t-2"]')).not.toBeNull();
+    es().emit("activity", { turnId: "", agentId: "", text: "", html: "", tools: [] });
+    expect(document.querySelector("#bot-chat [data-live-turn]")).toBeNull();
+  });
+
   test("the composer posts to the API, and New thread and the switcher move to the thread", async () => {
     const box = document.querySelector("textarea") as HTMLTextAreaElement;
     box.value = "  What needs me?  ";

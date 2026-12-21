@@ -275,9 +275,11 @@ func lockRoutine(ctx context.Context, tx pgx.Tx, account int64, botID, id string
 		id, botID, account))
 }
 
-// buildNewRoutine validates spec for a new routine created by actor at now.
+// buildNewRoutine validates spec for a new routine created by actor at now. A routine runs in a
+// session of its own unless asked to share the bot's (spec.IsolatedSession false): its background
+// model and its work never take a chat's warm agent's place.
 func buildNewRoutine(actor Actor, spec RoutineSpec, now time.Time) (Routine, error) {
-	r := Routine{CreatedAt: now.Truncate(time.Second), CreatedBy: actor.Name, MaxConsecutiveFailures: 3}
+	r := Routine{CreatedAt: now.Truncate(time.Second), CreatedBy: actor.Name, MaxConsecutiveFailures: 3, IsolatedSession: true}
 	if spec.Name == nil || spec.Instructions == nil {
 		return Routine{}, bad("a routine needs a name and instructions")
 	}

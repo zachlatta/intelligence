@@ -1,6 +1,6 @@
 // The bot page's live chat: it follows GET /api/bots/{id}/stream (bots_stream.go) and shows each
-// new message (with the images and files it attaches), the bot's turn state, and the running
-// turn's agent's activity; its composer (with the shared file and image picker), New thread,
+// new message (with the images and files it attaches), the bot's turn state, the running turn's
+// reply as its agent writes it (a live bubble with its tool steps) and its agent's transcript; its composer (with the shared file and image picker), New thread,
 // thread switcher and Cancel turn write through /api/bots.
 
 import { fetchJSON, querySQLRows } from "../api/client";
@@ -9,6 +9,7 @@ import type {
   BotMessage,
   BotMessageRequest,
   BotSSEEventMap,
+  BotStreamActivity,
   BotStreamMessage,
   BotStreamState,
   BotStreamTurn,
@@ -58,6 +59,50 @@ export function messageElement(m: BotStreamMessage): HTMLElement {
   body.className = "md";
   body.innerHTML = m.html; // rendered by the server: raw HTML escaped, unsafe links dropped
   el.append(head, body);
+  return el;
+}
+
+/**
+ * activityElement fills (or makes) the live bubble of a running turn: the reply its agent is
+ * writing, as the server rendered it, and its latest tool steps as pills, behind a summary of the
+ * newest one.
+ */
+export function activityElement(a: BotStreamActivity, el?: HTMLElement): HTMLElement {
+  if (!el) {
+    el = document.createElement("article");
+    el.className = "msg bot streaming";
+    const head = document.createElement("header");
+    const who = document.createElement("span");
+    who.textContent = "Bot · writing…";
+    head.append(who);
+    const body = document.createElement("div");
+    body.className = "md";
+    el.append(head, body);
+  }
+  el.dataset.liveTurn = a.turnId;
+  const body = el.querySelector<HTMLElement>(".md");
+  if (body) {
+    if (a.html) body.innerHTML = a.html; // rendered by the server: raw HTML escaped, unsafe links dropped
+    else body.textContent = "Thinking…";
+  }
+  el.querySelector(".bot-tools")?.remove();
+  const last = a.tools[a.tools.length - 1];
+  if (last) {
+    const box = document.createElement("details");
+    box.className = "bot-tools";
+    const summary = document.createElement("summary");
+    summary.textContent = a.tools.length > 1 ? `${last.label} · ${a.tools.length} steps` : last.label;
+    const list = document.createElement("ul");
+    for (const t of a.tools) {
+      const li = document.createElement("li");
+      li.className = `tool-pill ${t.status || "running"}`;
+      li.title = t.tool;
+      li.textContent = t.label;
+      list.append(li);
+    }
+    box.append(summary, list);
+    el.append(box);
+  }
   return el;
 }
 
@@ -163,6 +208,15 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
   let state: BotStreamState | null = null;
   let turns: BotStreamTurn[] = [];
   let liveAgent = "";
+  let bubble: HTMLElement | null = null; // the running turn's live reply (activityElement)
+  let bubbleText = ""; // the reply text it shows
+  // a turn whose reply was posted, and the text it was writing then: that text is not shown again
+  let posted = { turn: "", text: "" };
+
+  const dropBubble = (): void => {
+    bubble?.remove();
+    bubble = null;
+  };
 
   const follow = (): void => {
     if (log) log.scrollTop = log.scrollHeight;
@@ -186,13 +240,33 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
       liveBlocks.replaceChildren();
       liveAgent = "";
     }
+    if (state.label !== "Running") dropBubble();
+  };
+
+  const showActivity = (a: BotStreamActivity): void => {
+    if (!a.turnId) {
+      dropBubble();
+      return;
+    }
+    if (a.turnId === posted.turn && a.text === posted.text) return;
+    if (bubble && bubble.dataset.liveTurn !== a.turnId) dropBubble();
+    bubbleText = a.text;
+    log?.querySelector("[data-empty-chat]")?.remove();
+    bubble = activityElement(a, bubble ?? undefined);
+    if (bubble.parentElement !== log || log?.lastElementChild !== bubble) log?.append(bubble);
+    follow();
   };
 
   const addMessage = (m: BotStreamMessage): void => {
     if (m.threadId !== opts.threadId || !seen.add(m.id)) return;
     log?.querySelector("[data-empty-chat]")?.remove();
     const el = messageElement(m);
-    log?.append(el);
+    if (bubble && m.role === "bot" && m.turnId === bubble.dataset.liveTurn) {
+      posted = { turn: m.turnId, text: bubbleText };
+      dropBubble(); // the posted reply takes its place
+    }
+    if (bubble && bubble.parentElement === log) log?.insertBefore(el, bubble);
+    else log?.append(el);
     follow();
     void showAttachments(el, say);
   };
@@ -216,7 +290,7 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
   };
 
   const stream: SSEStream<BotSSEEventMap> = openSSEStream<BotSSEEventMap>(streamURL(opts.botId, opts.threadId, opts.after), {
-    events: ["bot", "turns", "message", "blocks", "ready"],
+    events: ["bot", "turns", "message", "blocks", "activity", "ready"],
     on: {
       bot: (s) => {
         state = s;
@@ -232,6 +306,7 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
       },
       message: addMessage,
       blocks: showBlocks,
+      activity: showActivity,
     },
   });
 

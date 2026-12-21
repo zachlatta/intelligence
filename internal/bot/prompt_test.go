@@ -61,3 +61,40 @@ func TestPromptSaysHowThisBotReadsRuns(t *testing.T) {
 		t.Error("the container prompt tells the bot to use intelligence sql")
 	}
 }
+
+// A bot reads skills for itself, never into a reply, and keeps a quick message quick.
+func TestPromptKeepsSkillsOutOfRepliesAndQuickMessagesLight(t *testing.T) {
+	t.Parallel()
+	system, _ := BuildPrompt(PromptInput{
+		Bot:  Bot{ID: "11111111-2222-4333-8444-555555555555", Slug: "example-bot", Name: "Example Manager"},
+		Turn: Turn{ID: "66666666-7777-4888-9999-000000000000", Kind: "message"},
+	})
+	for _, want := range []string{"start-here", "never print, quote or dump", "raw JSON", "quick ping", "one or two short\n  sentences"} {
+		if !strings.Contains(system, want) {
+			t.Errorf("the bot prompt lacks %q", want)
+		}
+	}
+	if strings.Contains(strings.ToLower(system), "print its whole output") {
+		t.Error("the bot prompt tells it to print a skill")
+	}
+}
+
+// The recalled history keeps the newest messages that fit its budget, oldest first.
+func TestClipHistoryKeepsTheNewestWithinBudget(t *testing.T) {
+	t.Parallel()
+	var msgs []Message
+	for i := range 10 {
+		msgs = append(msgs, Message{ID: int64(i), Body: strings.Repeat("x", historyMessageCap+500)})
+	}
+	got := clipHistory(msgs)
+	if len(got) == 0 || len(got) == len(msgs) || got[len(got)-1].ID != 9 {
+		t.Fatalf("kept %d, last %d", len(got), got[len(got)-1].ID)
+	}
+	total := 0
+	for _, m := range got {
+		total += len(m.Body)
+	}
+	if total > historyBudget {
+		t.Fatalf("history is %d bytes", total)
+	}
+}

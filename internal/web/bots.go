@@ -393,6 +393,7 @@ func (a *app) botTurnReply(acct accounts.Account, host string) http.HandlerFunc 
 			botAnswer(w, err)
 			return
 		}
+		a.botEngine.Kick() // its turn settles once its agent idles, not at the next tick
 		botJSON(w, http.StatusCreated, m)
 	}
 }
@@ -411,6 +412,7 @@ func (a *app) botTurnQuiet(acct accounts.Account, host string) http.HandlerFunc 
 			botAnswer(w, err)
 			return
 		}
+		a.botEngine.Kick() // its turn settles once its agent idles, not at the next tick
 		botJSON(w, http.StatusOK, t)
 	}
 }
@@ -593,6 +595,7 @@ func (a *app) botTurnDone(acct accounts.Account, host string) http.HandlerFunc {
 			botAnswer(w, err)
 			return
 		}
+		a.botEngine.Kick() // its turn settles once its agent idles, not at the next tick
 		botJSON(w, http.StatusOK, t)
 	}
 }
@@ -611,6 +614,7 @@ func (a *app) botTurnFail(acct accounts.Account, host string) http.HandlerFunc {
 			botAnswer(w, err)
 			return
 		}
+		a.botEngine.Kick() // its turn settles once its agent idles, not at the next tick
 		botJSON(w, http.StatusOK, t)
 	}
 }

@@ -4796,7 +4796,14 @@ replace any of them.
 
 **Threads, messages and turns.** Every bot has a default thread, made with it. A posted message
 queues a `bot_turns` row (`queued`), unless its thread already has a message turn waiting to
-start, which reads every new message. A turn goes `queued`, `starting` (a host took it),
+start, which reads every new message. A follow-up to the thread's running chat turn (a `paseo`
+turn whose agent is `running`, that has neither replied nor ended itself, with no turn queued
+behind it, and the message attaches no file) joins that turn instead: it is steered into the
+turn's agent (`send_message`, `steer`, headed with the turn's id and asking for one answer to
+both), and `bot_messages.steer_command_id` records the command. Until the host delivers it
+(`steered_at`) the turn does not end, and for 10 seconds after (the host's report may lag); a
+steer that fails or expires, or lands after the turn ended, queues the message for a turn as any
+other. A turn goes `queued`, `starting` (a host took it),
 `running`, then `succeeded`, `failed` or `canceled`; a bot runs one turn at a time (a unique
 index). Every change sends `NOTIFY` on the bot's topics (`fleet.BotTopic`, `bot:<id>`, and
 `fleet.BotsTopic`, `bots:<account>`), so a stream or the engine wakes once it commits.
@@ -4818,7 +4825,8 @@ for the files, base64.
 
 **Routines** run instructions on a cadence: `cron` in an IANA `tz` (the parser workflow schedules
 use), `every` (at least 1m) or once `at`, with an optional `gateCommand` the turn runs first,
-`isolatedSession`, `overlapPolicy` `skip` (default) or `queue`, the model class (`background` by
+`isolatedSession` (default `true`: its own session, so it never takes a chat's warm agent; `false`
+shares the bot's), `overlapPolicy` `skip` (default) or `queue`, the model class (`background` by
 default) and `maxConsecutiveFailures` (default 3; the routine pauses itself after that many failed
 turns in a row; 0 never). `bot_routine_firings` keeps one row per scheduled slot (unique), fired or
 skipped and why, and each manual run. Routines start active at once without owner approval, whether
@@ -4828,8 +4836,11 @@ also update, pause, resume and delete its own routines). A routine whose turns (
 sends one `bot_routine_paused` notice; setting its status back to `active` resumes it.
 
 **Execution** (`internal/bot/engine.go`, `scheduler.go`; `bot.Engine`, run by the server's
-workers) makes a pass every 15 seconds, and at once when a message is posted, a routine is run by
-hand or one of its host commands finishes:
+workers) makes a pass every 15 seconds, and at once (a second at most) when a message is posted, a
+routine is run by hand, one of its host commands finishes, a running turn's agent runs
+`intelligence bot reply|quiet|done|fail`, or the host of a starting or running turn reports its
+agents (`fleet.AgentsTopic`, so an agent that goes idle ends its turn then); a pass that leaves a
+turn settling asks for the next as soon as it is due:
 
 - **Routines.** Due slots fire (`FOR UPDATE SKIP LOCKED`, once per slot, as before). A scheduled
   slot of a routine with a `gate_command` first queues `bot_gate_run` (firing `gating`): the host
@@ -4865,9 +4876,10 @@ hand or one of its host commands finishes:
   any path that is absolute, hidden, has `..` or passes through a symlink, and removes workspace
   files the bot no longer has; it writes the turn's id to `.turn`. The directory is a Paseo
   directory workspace: no Git repository. Unless the turn is isolated (`isolatedSession`), the
-  bot's warm agent (its last succeeded turn's, on the same host, provider and model) is unparked
-  if archived and gets the turn with steer; if it is gone or errored a new agent starts there with
-  the whole bot prompt and `INTELLIGENCE_BOT_ID`, `INTELLIGENCE_BOT_TURN_ID` and
+  warm agent (for a chat turn, its thread's last succeeded chat turn's, so a routine never evicts
+  it; for a routine sharing the bot's session, the bot's last succeeded turn's; on the same host,
+  provider and model) is unparked if archived and gets the turn with steer; if it is gone or
+  errored a new agent starts there with the whole bot prompt and `INTELLIGENCE_BOT_ID`, `INTELLIGENCE_BOT_TURN_ID` and
   `INTELLIGENCE_BOT_DIR` in its env. `intelligence bot reply|quiet|notify|file|done|fail` take the
   turn from `--turn`, else `$INTELLIGENCE_BOT_DIR/.turn`, else `$INTELLIGENCE_BOT_TURN_ID`.
 - **The prompt** (`internal/bot/prompt.go`) gives the bot's identity (name, slug, role, bot and
@@ -4876,9 +4888,16 @@ hand or one of its host commands finishes:
   and pages stay in its own files; shared skills only through `pdw call skills__skill_search` and
   `skills__skill_read`, never `skill_write`, `skill_edit` or `skill_delete`), the `intelligence
   bot` commands, then the turn: the thread's new messages, or the routine's instructions (and what
-  its gate said) with the `HEARTBEAT_OK` / `NO_REPLY` convention.
-- **Reconciling.** A running turn ends when its agent has been `idle` for 10 seconds after
-  answering (`transcript_entries` after the turn's `transcript_seq`, a reply or a quiet). Unless
+  its gate said) with the `HEARTBEAT_OK` / `NO_REPLY` convention. Its rules also say to read
+  skills (start-here included) silently, never quoting or dumping one into a reply, and to answer
+  a quick ping, check-in or simple question in a sentence or two, without a full sweep. A chat
+  turn's whole prompt (what a new agent gets: a first turn, a restart, a model switch, a host move
+  or a container turn) ends with `## Recent conversation history`: the thread's 16 messages before
+  the turn's new ones, oldest first, within 16 KiB (each cut to 4,000 characters); a warm agent
+  gets the turn alone, as it has them.
+- **Reconciling.** A running turn ends as soon as its agent is `idle` after it replied or kept
+  quiet itself, and when its agent has been `idle` for a second after answering otherwise
+  (`transcript_entries` after the turn's `transcript_seq`), so its last transcript entry arrives. Unless
   the bot already replied or kept quiet, its final `assistant_message` is posted to the thread as
   its reply (outcome `replied`), so no answer is dropped (a turn the agent ended with `intelligence
   bot done` has its final answer read the same way when it settles); a routine's `HEARTBEAT_OK`
@@ -5011,7 +5030,9 @@ the account's read-only role, writing only through the routes above:
 - `/bots/{slug}` (`?thread=`; an archived bot by its id, read-only): the chat beside an
   inspector. The chat shows the thread's last 100 messages, Markdown rendered (raw HTML shown as
   text) with local times, then follows `GET /api/bots/{id}/stream`: new messages, what the bot is
-  doing, and the running turn's agent's activity, with a link to its live transcript. A
+  doing, and the running turn's agent's activity, with a link to its live transcript. While a turn
+  runs, its reply appears at the foot of the chat as its agent writes it, in a live bubble with
+  its tool steps (the newest named, the rest behind it); the posted reply takes its place. A
   message's attachments show where its references were: an image as a preview that opens the full
   image, any other file as its name, which downloads it; the page reads their bytes through
   `/api/sql` (`attachments`), a file's only when it is downloaded. Its composer (⌘ Enter, the
@@ -5035,8 +5056,11 @@ the account's read-only role, writing only through the routes above:
   page's: `bot` (its state: `label`, queued turns, the active turn, its host, agent, agent status
   and transcript link), `turns` (the thread's newest 10), `message` (each message, oldest first,
   with its rendered `html`; its id resumes the stream), `blocks` (the running turn's agent's
-  transcript from the turn's first entry, as the run page renders it), then `ready`, then the same
-  as things change. It listens on `fleet.BotTopic`, the running agent's host's agents and its
+  transcript from the turn's first entry, as the run page renders it), `activity` (the running
+  turn's live reply: its agent's newest `assistant_message` since the turn began, `text` and
+  rendered `html`, and its latest 4 tool calls, each a short `label` such as `Reading MEMORY.md`,
+  `Running intelligence sql` or `Searching PDW`, with its `status`; an empty one once the turn
+  ends), then `ready`, then the same as things change. It listens on `fleet.BotTopic`, the running agent's host's agents and its
   transcript, subscribed before each read, and resumes from `Last-Event-ID`.
 
 **Agent sessions** (`internal/workflow/bot_agent_sessions.go`, `internal/web/bot_agent_sessions.go`).

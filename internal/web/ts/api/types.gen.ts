@@ -400,6 +400,21 @@ export interface BotStreamTurns {
   turns: BotStreamTurn[];
 }
 
+export interface BotStreamActivity {
+  turnId: string;
+  agentId: string;
+  text: string;
+  html: string;
+  tools: BotStreamTool[];
+}
+
+export interface BotStreamTool {
+  seq: number;
+  tool: string;
+  label: string;
+  status: string;
+}
+
 export interface DevboxRepoSpec {
   repo: string;
   directory?: string;
@@ -582,6 +597,7 @@ export interface BotSSEEventMap {
   turns: BotStreamTurns;
   message: BotStreamMessage;
   blocks: RunStreamBlocks;
+  activity: BotStreamActivity;
   ready: BotStreamState;
 }
 
@@ -590,6 +606,7 @@ export type BotSSEEvent =
   | { type: "turns"; data: BotStreamTurns; lastEventId: string }
   | { type: "message"; data: BotStreamMessage; lastEventId: string }
   | { type: "blocks"; data: RunStreamBlocks; lastEventId: string }
+  | { type: "activity"; data: BotStreamActivity; lastEventId: string }
   | { type: "ready"; data: BotStreamState; lastEventId: string };
 
 export interface RunSSEEventMap {

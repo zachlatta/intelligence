@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"regexp"
 	"slices"
 	"strings"
@@ -28,6 +29,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/zachlatta/intelligence/internal/fleet"
+	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/secretbroker"
 	"github.com/zachlatta/intelligence/internal/webpush"
 )
@@ -803,6 +805,70 @@ type Message struct {
 	CreatedAt time.Time `json:"createdAt" tstype:"string"`
 }
 
+// queueMessageTurn is the queued message turn of thread that message msg (by author, attaching
+// ids) joins: the thread's queued one while its files stay within the shared limits, else a new one.
+func queueMessageTurn(ctx context.Context, tx pgx.Tx, account int64, botID, thread string, msg int64, author string, ids []string, now time.Time) (string, error) {
+	var turn string
+	err := tx.QueryRow(ctx, `SELECT id::text FROM bot_turns WHERE thread_id = $1 AND kind = 'message' AND status = 'queued' ORDER BY created_at LIMIT 1`,
+		thread).Scan(&turn)
+	if err == nil {
+		// Its files go to the host with the queued turn's: past the limits, it gets a turn of its own.
+		join, jerr := joinsQueuedTurn(ctx, tx, account, turn, ids)
+		if jerr != nil || join {
+			return turn, jerr
+		}
+		err = pgx.ErrNoRows
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return "", err
+	}
+	err = tx.QueryRow(ctx, `INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, model_class, trigger_message_id, created_by, created_at)
+		VALUES ($1, $2, $3, 'message', 'foreground', $4, $5, $6) RETURNING id::text`, account, botID, thread, msg, author, now).Scan(&turn)
+	return turn, err
+}
+
+// steerTx steers message m into the thread's running chat turn when it can: a paseo turn whose
+// agent is working (running) and that has neither replied nor ended itself, with no turn queued
+// behind it and no file attached. It queues the send_message (steer) to the turn's host and
+// returns the turn and that command; "" when m is not steered. The engine follows the command
+// (Engine.steered): undelivered, m is queued for a turn after all.
+func steerTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, thread string, m Message, ids []string, now time.Time) (turn, command string, err error) {
+	if len(ids) > 0 {
+		return "", "", nil
+	}
+	var host, agent string
+	err = tx.QueryRow(ctx, `SELECT t.id::text, t.host, t.agent_id FROM bot_turns t JOIN agents a ON a.host = t.host AND a.id = t.agent_id
+		WHERE t.thread_id = $1 AND t.kind = 'message' AND t.status = 'running' AND t.runtime = 'paseo' AND t.agent_id <> ''
+		  AND NOT t.replied AND t.outcome = '' AND a.status = 'running'
+		  AND NOT EXISTS (SELECT 1 FROM bot_turns q WHERE q.thread_id = t.thread_id AND q.kind = 'message' AND q.status = 'queued')
+		ORDER BY t.created_at DESC LIMIT 1 FOR UPDATE OF t`, thread).Scan(&turn, &host, &agent)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", "", nil
+	}
+	if err != nil {
+		return "", "", err
+	}
+	who := "owner"
+	if m.Origin != OriginOwner {
+		who = m.Origin + " (" + m.Author + ")"
+	}
+	text := fmt.Sprintf("--- Follow-up in turn %s (bot %s) ---\n\n[%s, %s]\n%s\n\n"+
+		"This came in while you were working on this turn. Answer it together with the earlier messages, in one final "+
+		"answer (posted to the thread for you). If you already posted with `intelligence bot reply`, reply again for this.\n",
+		turn, b.Slug, who, m.CreatedAt.UTC().Format(time.RFC3339), m.Body)
+	var d Dispatch
+	err = pgx.BeginFunc(ctx, tx, func(sp pgx.Tx) error { // a savepoint: a refused command queues a turn instead
+		var err error
+		d, err = enqueue(ctx, sp, host, hostclient.SendMessageKind, hostclient.AgentArgs{AgentID: agent, Text: text, Behavior: hostclient.Steer}, steerTTL, now)
+		return err
+	})
+	if err != nil {
+		log.Printf("bot %s: follow-up not steered into turn %s: %v", b.ID, turn, err)
+		return "", "", nil
+	}
+	return turn, d.CommandID, nil
+}
+
 func checkBody(text string) (string, error) {
 	if strings.TrimSpace(text) == "" {
 		return "", bad("the message is empty")
@@ -819,7 +885,8 @@ func checkBody(text string) (string, error) {
 // PostMessage posts text to a thread of the account's bot ref names (its default thread when
 // threadID is empty) and queues a turn to answer it. A thread that already has a message turn
 // waiting to start gets no second one: that turn reads every new message, unless the files its
-// messages attach would then pass the shared limits (attachments.go).
+// messages attach would then pass the shared limits (attachments.go). A follow-up to the thread's
+// running turn, while its agent still works on it, is steered into that agent instead (steerTx).
 func (s *Store) PostMessage(ctx context.Context, account int64, actor Actor, ref, threadID, text string) (Message, error) {
 	text, err := checkBody(text)
 	if err != nil {
@@ -856,24 +923,21 @@ func (s *Store) PostMessage(ctx context.Context, account int64, actor Actor, ref
 		if _, err := tx.Exec(ctx, `UPDATE bot_threads SET last_message_at = $2 WHERE id = $1`, thread, now); err != nil {
 			return err
 		}
-		err = tx.QueryRow(ctx, `SELECT id::text FROM bot_turns WHERE thread_id = $1 AND kind = 'message' AND status = 'queued' ORDER BY created_at LIMIT 1`,
-			thread).Scan(&out.TurnID)
-		if err == nil {
-			// Its files go to the host with the queued turn's: past the limits, it gets a turn of its own.
-			join, jerr := joinsQueuedTurn(ctx, tx, account, out.TurnID, ids)
-			if jerr != nil {
-				return jerr
-			}
-			if !join {
-				out.TurnID, err = "", pgx.ErrNoRows
-			}
-		}
-		if errors.Is(err, pgx.ErrNoRows) {
-			err = tx.QueryRow(ctx, `INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, model_class, trigger_message_id, created_by, created_at)
-				VALUES ($1, $2, $3, 'message', 'foreground', $4, $5, $6) RETURNING id::text`, account, b.ID, thread, out.ID, actor.Name, now).Scan(&out.TurnID)
-		}
-		if err != nil {
+		// A follow-up to a turn still working on the thread joins it (steerTx); else it joins the
+		// thread's queued turn, or queues one.
+		var steer string
+		if out.TurnID, steer, err = steerTx(ctx, tx, account, b, thread, out, ids, now); err != nil {
 			return err
+		}
+		if out.TurnID == "" {
+			if out.TurnID, err = queueMessageTurn(ctx, tx, account, b.ID, thread, out.ID, actor.Name, ids, now); err != nil {
+				return err
+			}
+		}
+		if steer != "" {
+			if _, err := tx.Exec(ctx, `UPDATE bot_messages SET steer_command_id = $2 WHERE id = $1`, out.ID, steer); err != nil {
+				return err
+			}
 		}
 		if _, err := tx.Exec(ctx, `UPDATE bot_messages SET turn_id = $2 WHERE id = $1`, out.ID, out.TurnID); err != nil {
 			return err

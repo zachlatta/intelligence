@@ -1,5 +1,13 @@
 [
   {
+    "id": "bots-live-replies",
+    "released": "2026-12-21",
+    "title": "Bots: watch the reply appear as the bot writes it",
+    "summary": "On a bot's page, a running turn's reply now appears at the foot of the chat as the bot writes it, with its latest steps (Reading MEMORY.md, Searching PDW and so on) behind a short summary. The posted reply takes its place. Bots also answer sooner: a turn ends as soon as its agent finishes, not on the next 15-second tick. A follow-up sent while the bot is still working joins that turn, and a bot keeps your thread's recent conversation when it starts afresh.",
+    "media": "bots-live-replies.png",
+    "mediaAlt": "A bot's page on a local instance with throwaway data: the chat shows Ping and Pong, the owner's question about an example launch, and below it a dashed live bubble, Bot writing, with the reply so far (two numbered items, the second cut off mid-sentence) and a collapsed Searching PDW, 3 steps summary; under the chat a collapsed Working, steps so far, live transcript line."
+  },
+  {
     "id": "bots-on-model-groups",
     "released": "2026-12-21",
     "title": "Bots can run on a model group",

@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
 )
 
@@ -29,7 +30,9 @@ func (e *Engine) Kick() {
 	}
 }
 
-// Run runs a pass every interval (Tick when 0) and on each Kick, until ctx ends.
+// Run runs a pass every interval (Tick when 0), on each Kick, as soon as a pass asked for
+// (wakeIn: a turn settling), and, with Changes, when a host its turns run on reports its agents,
+// until ctx ends.
 func (e *Engine) Run(ctx context.Context, interval time.Duration) {
 	if interval <= 0 {
 		interval = Tick
@@ -39,27 +42,98 @@ func (e *Engine) Run(ctx context.Context, interval time.Duration) {
 	}
 	t := time.NewTicker(interval)
 	defer t.Stop()
+	follows := map[string]func(){}
+	defer func() {
+		for _, stop := range follows {
+			stop()
+		}
+	}()
 	for {
 		if err := e.Pass(ctx); err != nil && ctx.Err() == nil {
 			e.logf("bots: %v", err)
 		}
-		select {
-		case <-ctx.Done():
+		if err := e.followHosts(ctx, follows); err != nil && ctx.Err() == nil {
+			e.logf("bots: following hosts: %v", err)
+		}
+		if !e.wait(ctx, t.C) {
 			return
-		case <-t.C:
-		case <-e.kick:
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(minPassGap):
-			}
 		}
 	}
+}
+
+// wait waits for the next pass: the tick, a Kick (then minPassGap more, so a burst is one pass),
+// or the soonest a pass asked for. false: ctx ended.
+func (e *Engine) wait(ctx context.Context, tick <-chan time.Time) bool {
+	var soon <-chan time.Time
+	if d, ok := e.nextWake(); ok {
+		timer := time.NewTimer(max(d, minPassGap))
+		defer timer.Stop()
+		soon = timer.C
+	}
+	select {
+	case <-ctx.Done():
+		return false
+	case <-tick:
+	case <-soon:
+	case <-e.kick:
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(minPassGap):
+		}
+	}
+	return true
+}
+
+// followHosts keeps follows (host -> stop) to the agents topics of the hosts that run a starting
+// or running turn, each change waking Run (Kick): an agent that goes idle ends its turn at once.
+func (e *Engine) followHosts(ctx context.Context, follows map[string]func()) error {
+	if e.Changes == nil {
+		return nil
+	}
+	rows, err := e.Store.DB.Query(ctx, `SELECT DISTINCT host FROM bot_turns WHERE status IN ('starting', 'running') AND host <> '' LIMIT 500`)
+	if err != nil {
+		return err
+	}
+	hosts, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return err
+	}
+	want := map[string]bool{}
+	for _, h := range hosts {
+		want[h] = true
+		if follows[h] != nil {
+			continue
+		}
+		wake, stop := e.Changes.Subscribe(fleet.AgentsTopic(h))
+		done := make(chan struct{})
+		go func() {
+			for {
+				select {
+				case <-done:
+					return
+				case <-ctx.Done():
+					return
+				case <-wake:
+					e.Kick()
+				}
+			}
+		}()
+		follows[h] = func() { close(done); stop() }
+	}
+	for h, stop := range follows {
+		if !want[h] {
+			stop()
+			delete(follows, h)
+		}
+	}
+	return nil
 }
 
 // Pass is one round of the engine: fire due routines (gating those with a gate command), follow
 // missed or expired commands, start queued turns, reconcile running ones and settle finished ones.
 func (e *Engine) Pass(ctx context.Context) error {
+	e.resetWake()
 	var errs []error
 	if _, err := e.Store.FireDue(ctx); err != nil {
 		errs = append(errs, err)

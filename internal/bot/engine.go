@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -30,7 +32,10 @@ const (
 	startTTL         = 10 * time.Minute
 	collectTTL       = 10 * time.Minute
 	gateTTL          = 5 * time.Minute
-	defaultSettle    = 10 * time.Second // an agent stays idle this long before its turn is reconciled
+	defaultSettle    = time.Second      // an answered agent stays idle this long before its turn is reconciled (0 once it replied)
+	steerGrace       = 10 * time.Second // an agent that got a steered follow-up has this long to pick it up before its turn may end
+	steerTTL         = 2 * time.Minute  // a steered follow-up's send_message lives this long
+	idlePoll         = 2 * time.Second  // how soon a pass looks again at an idle agent whose answer has not arrived
 	defaultTimeout   = 2 * time.Hour    // a turn running longer fails
 	agentGoneGrace   = 5 * time.Minute  // a running turn whose agent is missing this long ends
 	silentIdleGrace  = 10 * time.Minute // an idle agent that never answered this long ends its turn
@@ -188,11 +193,49 @@ type Engine struct {
 	Paseo       TurnLauncher   // runtime paseo; NewEngine sets PaseoLauncher
 	Container   TurnLauncher   // runtime container (phase 4); nil refuses with ErrContainerV2
 	Models      ModelSuggester // chooses a model group's model for a turn; nil runs only fixed models
-	Settle      time.Duration  // default 10s
+	Settle      time.Duration  // default 1s (an explicit reply, quiet or done settles at once)
 	TurnTimeout time.Duration  // default 2h
 	Logf        func(format string, a ...any)
+	// Changes, when set, wakes Run when a host its turns run on reports (an agent went idle), not
+	// only at its tick.
+	Changes Subscriber
 
 	kick chan struct{}
+
+	wakeMu sync.Mutex
+	wakeAt time.Time // the soonest a pass asked for the next one (Store clock); zero: the tick
+}
+
+// Subscriber wakes a channel after each change to a topic (fleet.Changes).
+type Subscriber interface {
+	Subscribe(topic string) (wake <-chan struct{}, stop func())
+}
+
+// wakeIn asks for the next pass within d (Run honours the soonest such ask of a pass).
+func (e *Engine) wakeIn(d time.Duration) {
+	at := e.Store.now().Add(max(d, 0))
+	e.wakeMu.Lock()
+	defer e.wakeMu.Unlock()
+	if e.wakeAt.IsZero() || at.Before(e.wakeAt) {
+		e.wakeAt = at
+	}
+}
+
+// nextWake is how soon the last pass asked for the next one; ok false: not before the tick.
+func (e *Engine) nextWake() (time.Duration, bool) {
+	e.wakeMu.Lock()
+	at := e.wakeAt
+	e.wakeMu.Unlock()
+	if at.IsZero() {
+		return 0, false
+	}
+	return max(at.Sub(e.Store.now()), 0), true
+}
+
+func (e *Engine) resetWake() {
+	e.wakeMu.Lock()
+	e.wakeAt = time.Time{}
+	e.wakeMu.Unlock()
 }
 
 // NewEngine is an engine for s, which also becomes the gate of s's routines (FireDue).
@@ -454,6 +497,11 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 			if err != nil {
 				return nil, err
 			}
+			// A new agent knows nothing of the thread: its prompt carries the thread's recent
+			// conversation (a warm agent gets the turn prompt alone, and has it already).
+			if in.History, err = threadHistory(ctx, tx, t.ThreadID, in.Messages); err != nil {
+				return nil, err
+			}
 		}
 		if t.RoutineID != nil {
 			r, err := scanRoutine(tx.QueryRow(ctx, `SELECT `+routineColumns+` FROM bot_routines WHERE id = $1`, *t.RoutineID))
@@ -493,10 +541,21 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 			args.Files = append(args.Files, f.BotFile)
 			base[f.Path] = f.sum
 		}
+		// The warm agent a turn continues: a chat turn, its thread's last chat turn's (so a routine,
+		// on another model or not, never takes a thread's agent away from it); a routine sharing the
+		// bot's session, the bot's last turn's.
 		var prevAgent, prevHost, prevProvider, prevModel string
-		err = tx.QueryRow(ctx, `SELECT agent_id, host, provider, model FROM bot_turns
+		warm := `SELECT agent_id, host, provider, model FROM bot_turns
 			WHERE bot_id = $1 AND agent_id <> '' AND status = 'succeeded' AND NOT isolated_session AND runtime = $2
-			ORDER BY finished_at DESC LIMIT 1`, b.ID, b.Runtime).Scan(&prevAgent, &prevHost, &prevProvider, &prevModel)
+			ORDER BY finished_at DESC LIMIT 1`
+		warmArgs := []any{b.ID, b.Runtime}
+		if t.Kind == "message" {
+			warm = `SELECT agent_id, host, provider, model FROM bot_turns
+				WHERE bot_id = $1 AND thread_id = $3 AND kind = 'message' AND agent_id <> '' AND status = 'succeeded' AND NOT isolated_session AND runtime = $2
+				ORDER BY finished_at DESC LIMIT 1`
+			warmArgs = append(warmArgs, t.ThreadID)
+		}
+		err = tx.QueryRow(ctx, warm, warmArgs...).Scan(&prevAgent, &prevHost, &prevProvider, &prevModel)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return nil, err
 		}
@@ -607,6 +666,28 @@ func (e *Engine) pickGroupModel(ctx context.Context, tx pgx.Tx, account int64, b
 	return choice.SuggestionID, &Error{Status: 409, Msg: choice.Message}
 }
 
+// threadHistory is the thread's messages before the turn's new ones (msgs), oldest first: at most
+// historyMessages of them, within historyBudget (clipHistory).
+func threadHistory(ctx context.Context, tx pgx.Tx, thread string, msgs []Message) ([]Message, error) {
+	before := int64(math.MaxInt64)
+	for _, m := range msgs {
+		before = min(before, m.ID)
+	}
+	rows, err := tx.Query(ctx, `SELECT * FROM (SELECT id, role, origin_class, author, body, created_at FROM bot_messages
+			WHERE thread_id = $1 AND id < $2 ORDER BY id DESC LIMIT $3) m ORDER BY id`, thread, before, historyMessages)
+	if err != nil {
+		return nil, err
+	}
+	hist, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (Message, error) {
+		var m Message
+		return m, r.Scan(&m.ID, &m.Role, &m.Origin, &m.Author, &m.Body, &m.CreatedAt)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return clipHistory(hist), nil
+}
+
 // commandRow is what the engine reads of a host command.
 type commandRow struct {
 	kind, status, errText string
@@ -632,7 +713,7 @@ func (e *Engine) CommandUpdated(ctx context.Context, commandID string) error {
 		return err
 	}
 	switch c.kind {
-	case hostclient.BotTurnStartKind, hostclient.BotWorkspaceCollectKind, hostclient.BotGateRunKind:
+	case hostclient.BotTurnStartKind, hostclient.BotWorkspaceCollectKind, hostclient.BotGateRunKind, hostclient.SendMessageKind:
 	default:
 		return nil
 	}
@@ -648,6 +729,9 @@ func (e *Engine) CommandUpdated(ctx context.Context, commandID string) error {
 		c.errText = "expired with no result from the host"
 	}
 	_ = json.Unmarshal(result, &c.result)
+	if c.kind == hostclient.SendMessageKind {
+		return e.steered(ctx, commandID, c)
+	}
 	defer e.Kick()
 	switch c.kind {
 	case hostclient.BotTurnStartKind:
@@ -656,6 +740,54 @@ func (e *Engine) CommandUpdated(ctx context.Context, commandID string) error {
 		return e.collected(ctx, commandID, c)
 	}
 	return e.gated(ctx, commandID, c) // scheduler.go
+}
+
+// steered follows the send_message that steered a follow-up into its running turn (Store.PostMessage):
+// delivered to a turn still running, the message is the turn's (steered_at); not delivered, or
+// delivered once the turn had ended, it is queued for a turn as any message is. A send_message
+// that steered no message is no concern of the engine.
+func (e *Engine) steered(ctx context.Context, commandID string, c commandRow) error {
+	var queued bool
+	err := e.inTx(ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) {
+		queued = false
+		var id int64
+		var account int64
+		var botID, thread, author, turnStatus string
+		err := tx.QueryRow(ctx, `SELECT m.id, m.account_id, m.bot_id::text, m.thread_id::text, m.author, coalesce(t.status, '')
+			FROM bot_messages m LEFT JOIN bot_turns t ON t.id = m.turn_id
+			WHERE m.steer_command_id = $1 AND m.steered_at IS NULL FOR UPDATE OF m`, commandID).
+			Scan(&id, &account, &botID, &thread, &author, &turnStatus)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		if c.status == hostclient.CommandSucceeded && turnStatus == TurnRunning {
+			if _, err := tx.Exec(ctx, `UPDATE bot_messages SET steered_at = $2 WHERE id = $1`, id, now); err != nil {
+				return nil, err
+			}
+			// the agent's idle time before the follow-up is no reason to end the turn
+			if _, err := tx.Exec(ctx, `UPDATE bot_turns SET idle_since = NULL WHERE id = (SELECT turn_id FROM bot_messages WHERE id = $1)`, id); err != nil {
+				return nil, err
+			}
+			return nil, publish(ctx, tx, account, botID)
+		}
+		e.logf("bot %s: follow-up %d not steered into its turn (%s %s): queued", botID, id, c.status, c.errText)
+		turn, err := queueMessageTurn(ctx, tx, account, botID, thread, id, author, nil, now)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE bot_messages SET turn_id = $2, steer_command_id = NULL WHERE id = $1`, id, turn); err != nil {
+			return nil, err
+		}
+		queued = true
+		return nil, publish(ctx, tx, account, botID)
+	})
+	if err == nil && queued {
+		e.Kick()
+	}
+	return err
 }
 
 // turnStarted moves the turn bot_turn_start commandID started to running, with its agent, or
@@ -764,8 +896,8 @@ type running struct {
 	id, host, agentID, outcome, agentStatus, runtime string
 	account                                          int64
 	since                                            time.Time
-	idleSince                                        *time.Time
-	replied, agentKnown, answered                    bool
+	idleSince, steeredAt                             *time.Time
+	replied, agentKnown, answered, steerPending      bool
 }
 
 // reconcile ends running turns whose agents finished (idle, after answering, for Settle), errored
@@ -774,7 +906,9 @@ func (e *Engine) reconcile(ctx context.Context) error {
 	rows, err := e.Store.DB.Query(ctx, `SELECT t.id::text, t.account_id, t.host, t.agent_id, t.runtime, t.outcome, coalesce(a.status, ''), a.id IS NOT NULL,
 			coalesce(t.running_at, t.started_at, t.created_at), t.idle_since, t.replied,
 			EXISTS (SELECT 1 FROM transcript_entries x WHERE x.host = t.host AND x.agent_id = t.agent_id AND x.seq_start > t.transcript_seq
-				AND x.kind = 'assistant_message' AND x.text <> '')
+				AND x.kind = 'assistant_message' AND x.text <> ''),
+			EXISTS (SELECT 1 FROM bot_messages m WHERE m.turn_id = t.id AND m.steer_command_id IS NOT NULL AND m.steered_at IS NULL),
+			(SELECT max(m.steered_at) FROM bot_messages m WHERE m.turn_id = t.id)
 		FROM bot_turns t LEFT JOIN agents a ON a.host = t.host AND a.id = t.agent_id
 		WHERE t.status = 'running' ORDER BY t.created_at LIMIT 500`)
 	if err != nil {
@@ -782,7 +916,7 @@ func (e *Engine) reconcile(ctx context.Context) error {
 	}
 	list, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (running, error) {
 		var x running
-		return x, r.Scan(&x.id, &x.account, &x.host, &x.agentID, &x.runtime, &x.outcome, &x.agentStatus, &x.agentKnown, &x.since, &x.idleSince, &x.replied, &x.answered)
+		return x, r.Scan(&x.id, &x.account, &x.host, &x.agentID, &x.runtime, &x.outcome, &x.agentStatus, &x.agentKnown, &x.since, &x.idleSince, &x.replied, &x.answered, &x.steerPending, &x.steeredAt)
 	})
 	if err != nil {
 		return err
@@ -837,15 +971,33 @@ func (e *Engine) reconcileOne(ctx context.Context, x running, now time.Time) err
 			return err
 		}
 		return nil
+	case x.steerPending:
+		// a follow-up is on its way to the agent: the turn is not over until it has had it
+		return nil
+	case x.steeredAt != nil && now.Sub(*x.steeredAt) < steerGrace:
+		// it has a follow-up it may not have picked up yet (the host's report lags)
+		e.wakeIn(steerGrace - now.Sub(*x.steeredAt))
+		return nil
 	case !evidence:
 		if now.Sub(x.since) > silentIdleGrace {
 			return fail("its agent stopped without answering")
 		}
+		e.wakeIn(idlePoll) // its answer may be in a transcript still on its way
 		return nil
-	case x.idleSince == nil:
+	}
+	// It replied or kept quiet itself: it is over the moment its agent idles. Otherwise its final
+	// answer is read once its agent has been idle for Settle, so a last transcript entry arrives.
+	settle := e.settle()
+	if x.replied || x.outcome != "" {
+		settle = 0
+	}
+	switch {
+	case settle > 0 && x.idleSince == nil:
+		e.wakeIn(settle)
 		_, err := e.Store.DB.Exec(ctx, `UPDATE bot_turns SET idle_since = $2 WHERE id = $1 AND status = 'running'`, x.id, now)
 		return err
-	case now.Sub(*x.idleSince) < e.settle():
+	case settle > 0 && now.Sub(*x.idleSince) < settle:
+		e.wakeIn(settle - now.Sub(*x.idleSince))
 		return nil
 	}
 	return e.finalize(ctx, x.account, x.id)
@@ -985,6 +1137,7 @@ func (e *Engine) settleTurn(ctx context.Context, account int64, id string) error
 			// it ended itself (intelligence bot done) without replying: its final answer is read
 			// as finalize reads it, once the transcript has had Settle to arrive
 			if t.FinishedAt != nil && now.Sub(*t.FinishedAt) < e.settle() {
+				e.wakeIn(e.settle() - now.Sub(*t.FinishedAt))
 				return nil, nil
 			}
 			o, err := takeFinalAnswer(ctx, tx, account, t, now)
@@ -1093,7 +1246,8 @@ func (e *Engine) sweep(ctx context.Context) error {
 	rows, err := e.Store.DB.Query(ctx, `SELECT c.id::text FROM commands c WHERE c.id IN (
 			SELECT start_command_id FROM bot_turns WHERE status = 'starting' AND start_command_id IS NOT NULL
 			UNION ALL SELECT collect_command_id FROM bot_turns WHERE collect_command_id IS NOT NULL AND collected_at IS NULL
-			UNION ALL SELECT gate_command_id FROM bot_routine_firings WHERE status = 'gating' AND gate_command_id IS NOT NULL)
+			UNION ALL SELECT gate_command_id FROM bot_routine_firings WHERE status = 'gating' AND gate_command_id IS NOT NULL
+			UNION ALL SELECT steer_command_id FROM bot_messages WHERE steer_command_id IS NOT NULL AND steered_at IS NULL)
 		AND (c.status IN ('succeeded', 'failed', 'expired') OR c.expires_at <= $1) LIMIT 500`, e.Store.now())
 	if err != nil {
 		return err
