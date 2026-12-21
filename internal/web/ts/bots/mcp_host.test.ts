@@ -128,6 +128,110 @@ describe("mcp_host", () => {
     expect(frame.posted.length).toBe(countBefore);
   });
 
+  test("generic MCP App cards run in opaque origin (no allow-same-origin) and complete handshake over origin null", async () => {
+    env = installDom({ url: "https://intelligence.example.com/bots/chief" });
+    const win = env.window as unknown as Window;
+    const queries: string[] = [];
+    const genericCard: BotStreamCard = {
+      id: "aaaa1111-2222-4333-8444-555555555555",
+      kind: "mcp_app",
+      title: "PDW mutation",
+      resourceUri: "ui://pdw/mutation",
+      toolName: "pdw__propose_mutation",
+      appUrl: "/api/bots/mcp-app?card=aaaa1111-2222-4333-8444-555555555555",
+      structuredContent: { id: "mut-1", status: "pending" },
+    };
+
+    mounted = mountMCPAppCard(genericCard, {
+      window: win,
+      document: env.window.document as unknown as Document,
+      querySQL: async (sql): Promise<SQLResponse> => {
+        queries.push(sql);
+        return { columns: [{ name: "ok", type: "bool" }], rows: [[true]], rowCount: 1, truncated: false };
+      },
+    });
+    expect(mounted.iframe.getAttribute("sandbox")).toBe("allow-scripts allow-forms");
+    expect(mounted.iframe.getAttribute("sandbox")).not.toContain("allow-same-origin");
+
+    const posted: Array<{ msg: unknown; targetOrigin: string }> = [];
+    const fakeContentWindow = {
+      postMessage(msg: unknown, targetOrigin: string) {
+        posted.push({ msg, targetOrigin });
+      },
+    } as unknown as Window;
+    Object.defineProperty(mounted.iframe, "contentWindow", { configurable: true, value: fakeContentWindow });
+
+    const sendFromOpaque = (data: unknown): void => {
+      win.dispatchEvent(new MessageEvent("message", { data, origin: "null", source: fakeContentWindow }));
+    };
+
+    // Handshake, tool-result, size-changed, and read-only tools/call succeed over origin "null"
+    sendFromOpaque({ jsonrpc: "2.0", id: 1, method: "ui/initialize", params: { protocolVersion: "2026-01-26" } });
+    expect(posted[0]?.targetOrigin).toBe("*");
+    expect((posted[0]?.msg as { id: number; result: { protocolVersion: string } }).result.protocolVersion).toBe("2026-01-26");
+
+    sendFromOpaque({ jsonrpc: "2.0", method: "ui/notifications/initialized", params: {} });
+    expect((posted[1]?.msg as { method: string }).method).toBe("ui/notifications/tool-result");
+
+    sendFromOpaque({ jsonrpc: "2.0", method: "ui/size-changed", params: { height: 260 } });
+    expect(mounted.iframe.style.height).toBe("260px");
+
+    sendFromOpaque({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "query", arguments: { query: "SELECT true" } } });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(queries).toEqual(["SELECT true"]);
+
+    // Messages from a different source or a non-null origin are ignored.
+    const countBefore = posted.length;
+    win.dispatchEvent(new MessageEvent("message", { data: { jsonrpc: "2.0", id: 3, method: "ui/initialize" }, origin: "null", source: {} as Window }));
+    win.dispatchEvent(new MessageEvent("message", { data: { jsonrpc: "2.0", id: 4, method: "ui/initialize" }, origin: "https://intelligence.example.com", source: fakeContentWindow }));
+    expect(posted.length).toBe(countBefore);
+  });
+
+  test("handles ui/message by sending to the bot thread and rejects empty or failing messages cleanly", async () => {
+    env = installDom({ url: "https://intelligence.example.com/bots/chief" });
+    const win = env.window as unknown as Window;
+    const sentTexts: string[] = [];
+    let shouldFail = false;
+
+    mounted = mountMCPAppCard(sampleCard, {
+      window: win,
+      document: env.window.document as unknown as Document,
+      sendMessage: async (text) => {
+        if (shouldFail) throw new Error("bot paused");
+        sentTexts.push(text);
+      },
+    });
+    const frame = makeFakeFrame(win, mounted.iframe);
+
+    // Valid ui/message from mcp_app.ts chatBox
+    frame.send({
+      jsonrpc: "2.0",
+      id: 10,
+      method: "ui/message",
+      params: {
+        role: "user",
+        content: [{ type: "text", text: "Please shorten the brief\n\n(About Intelligence proposal 22222222.)" }],
+      },
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(sentTexts).toEqual(["Please shorten the brief\n\n(About Intelligence proposal 22222222.)"]);
+    expect(frame.posted[0]).toEqual({ jsonrpc: "2.0", id: 10, result: {} });
+
+    // Empty content is rejected with -32602 without calling sendMessage
+    frame.send({ jsonrpc: "2.0", id: 11, method: "ui/message", params: { role: "user", content: [{ type: "text", text: "   " }] } });
+    expect((frame.posted[1] as { id: number; error: { code: number } }).error.code).toBe(-32602);
+    expect(sentTexts).toHaveLength(1);
+
+    // Failed send returns JSON-RPC error cleanly
+    shouldFail = true;
+    frame.send({ jsonrpc: "2.0", id: 12, method: "ui/message", params: { role: "user", content: [{ type: "text", text: "Try again" }] } });
+    await new Promise((r) => setTimeout(r, 10));
+    const failReply = frame.posted[2] as { id: number; error: { code: number; message: string } };
+    expect(failReply.id).toBe(12);
+    expect(failReply.error.code).toBe(-32000);
+    expect(failReply.error.message).toBe("bot paused");
+  });
+
   test("renders clickable Living Page preview card", () => {
     env = installDom({ url: "https://intelligence.example.com/bots/chief" });
     const doc = env.window.document as unknown as Document;

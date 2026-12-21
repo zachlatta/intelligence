@@ -310,10 +310,18 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
       msgEl.append(container);
     }
     container.replaceChildren();
+    const sendCardMessage = async (text: string): Promise<void> => {
+      await fetchJSON<BotMessage, BotMessageRequest>(
+        "POST",
+        `/api/bots/${encodeURIComponent(opts.botId)}/messages`,
+        { text, threadId: opts.threadId },
+        { redirectOnUnauthorized: true },
+      );
+    };
     const apps: MountedMCPApp[] = [];
     for (const card of cards) {
       if (card.kind === "mcp_app" && card.appUrl) {
-        const app = mountMCPAppCard(card);
+        const app = mountMCPAppCard(card, { sendMessage: sendCardMessage });
         apps.push(app);
         container.append(app.element);
       } else if (card.kind === "page") {

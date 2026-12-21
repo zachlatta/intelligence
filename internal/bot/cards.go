@@ -342,6 +342,9 @@ func genericMCPAppSpec(in MCPAppCardInput, fallbackTitle string) (cardInsertSpec
 	if uri == "" || len(uri) > 500 || !mcpAppURIRe.MatchString(uri) {
 		return cardInsertSpec{}, bad("mcpApp.resourceUri must be a valid ui:// URI")
 	}
+	if uri == MCPReviewAppURI {
+		return cardInsertSpec{}, bad("use proposalId, signoffRunId, scheduleId or agentTokenId for %s cards", MCPReviewAppURI)
+	}
 	toolName := strings.TrimSpace(in.ToolName)
 	if len(toolName) > 200 {
 		return cardInsertSpec{}, bad("mcpApp.toolName is too long")

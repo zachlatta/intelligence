@@ -95,8 +95,33 @@ export function currentHostTheme(doc: Document = document, win: Window = window)
 export interface MCPAppHostOptions {
   querySQL?: (query: string, opts?: { limit?: number; redirectOnUnauthorized?: boolean }) => Promise<SQLResponse>;
   openLink?: (url: string) => void;
+  sendMessage?: (text: string) => Promise<void>;
   window?: Window;
   document?: Document;
+}
+
+const FIRST_PARTY_REVIEW_URI = "ui://intelligence/review";
+const FIRST_PARTY_REVIEW_APP_URL = "/api/bots/mcp-app?uri=" + encodeURIComponent(FIRST_PARTY_REVIEW_URI);
+
+function isFirstPartyReviewCard(card: BotStreamCard): boolean {
+  return card.resourceUri === FIRST_PARTY_REVIEW_URI && card.appUrl === FIRST_PARTY_REVIEW_APP_URL;
+}
+
+function extractUIMessageText(params: Obj): string {
+  const parts: string[] = [];
+  const content = params.content;
+  if (Array.isArray(content)) {
+    for (const item of content) {
+      if (isObj(item) && item.type === "text" && typeof item.text === "string" && item.text.trim()) {
+        parts.push(item.text.trim());
+      }
+    }
+  } else if (typeof content === "string" && content.trim()) {
+    parts.push(content.trim());
+  } else if (typeof params.text === "string" && params.text.trim()) {
+    parts.push(params.text.trim());
+  }
+  return parts.join("\n").trim();
 }
 
 export interface MountedMCPApp {
@@ -122,9 +147,13 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
   wrap.dataset.cardId = card.id;
   if (card.resourceUri) wrap.dataset.resourceUri = card.resourceUri;
 
+  const firstParty = isFirstPartyReviewCard(card);
   const iframe = doc.createElement("iframe");
   iframe.className = "mcp-app-frame";
-  iframe.setAttribute("sandbox", "allow-scripts allow-forms allow-same-origin");
+  // Only Intelligence's built-in ui://intelligence/review app gets allow-same-origin;
+  // generic/third-party MCP App cards run in an opaque origin (no allow-same-origin) so their
+  // script can never reach window.parent.document or parent.fetch under the owner's session.
+  iframe.setAttribute("sandbox", firstParty ? "allow-scripts allow-forms allow-same-origin" : "allow-scripts allow-forms");
   iframe.setAttribute("loading", "lazy");
   iframe.title = card.title || card.toolName || "MCP App card";
   if (card.appUrl && isSafeAppFrameURL(card.appUrl)) {
@@ -138,7 +167,9 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
     if (destroyed) return;
     const target = iframe.contentWindow;
     if (!target) return;
-    const targetOrigin = win.location?.origin && win.location.origin !== "null" ? win.location.origin : "*";
+    // Opaque-origin iframes have origin "null" and require targetOrigin "*";
+    // first-party review cards pin to the host's own origin.
+    const targetOrigin = firstParty && win.location?.origin && win.location.origin !== "null" ? win.location.origin : "*";
     target.postMessage(msg, targetOrigin);
   };
 
@@ -167,7 +198,12 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
     if (destroyed) return;
     if (!iframe.contentWindow || ev.source !== iframe.contentWindow) return;
     const hostOrigin = win.location?.origin ?? "";
-    if (ev.origin && ev.origin !== "null" && hostOrigin && ev.origin !== hostOrigin) return;
+    if (!firstParty) {
+      // Generic cards run in an opaque origin ("null").
+      if (ev.origin && ev.origin !== "null") return;
+    } else if (ev.origin && ev.origin !== "null" && hostOrigin && ev.origin !== hostOrigin) {
+      return;
+    }
 
     const msg: unknown = ev.data;
     if (!isObj(msg) || msg.jsonrpc !== "2.0") return;
@@ -211,6 +247,26 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
         }
         openLink(safe);
         if (id !== undefined) replyResult(id, {});
+        return;
+      }
+      case "ui/message": {
+        const text = extractUIMessageText(params);
+        if (!text) {
+          if (id !== undefined) replyError(id, -32602, "message text is required");
+          return;
+        }
+        if (!opts.sendMessage) {
+          if (id !== undefined) replyError(id, -32601, "chat messaging is unavailable");
+          return;
+        }
+        void opts.sendMessage(text)
+          .then(() => {
+            if (id !== undefined) replyResult(id, {});
+          })
+          .catch((err: unknown) => {
+            const message = err instanceof Error ? err.message : String(err);
+            if (id !== undefined) replyError(id, -32000, message || "could not send message");
+          });
         return;
       }
       case "tools/call": {

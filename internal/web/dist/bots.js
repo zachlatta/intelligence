@@ -386,6 +386,28 @@ When to use this skill, and how.
     }
     return { theme, variables };
   }
+  var FIRST_PARTY_REVIEW_URI = "ui://intelligence/review";
+  var FIRST_PARTY_REVIEW_APP_URL = "/api/bots/mcp-app?uri=" + encodeURIComponent(FIRST_PARTY_REVIEW_URI);
+  function isFirstPartyReviewCard(card) {
+    return card.resourceUri === FIRST_PARTY_REVIEW_URI && card.appUrl === FIRST_PARTY_REVIEW_APP_URL;
+  }
+  function extractUIMessageText(params) {
+    const parts = [];
+    const content = params.content;
+    if (Array.isArray(content)) {
+      for (const item of content) {
+        if (isObj(item) && item.type === "text" && typeof item.text === "string" && item.text.trim()) {
+          parts.push(item.text.trim());
+        }
+      }
+    } else if (typeof content === "string" && content.trim()) {
+      parts.push(content.trim());
+    } else if (typeof params.text === "string" && params.text.trim()) {
+      parts.push(params.text.trim());
+    }
+    return parts.join(`
+`).trim();
+  }
   function mountMCPAppCard(card, opts = {}) {
     const win = opts.window ?? window;
     const doc = opts.document ?? document;
@@ -398,9 +420,10 @@ When to use this skill, and how.
     wrap.dataset.cardId = card.id;
     if (card.resourceUri)
       wrap.dataset.resourceUri = card.resourceUri;
+    const firstParty = isFirstPartyReviewCard(card);
     const iframe = doc.createElement("iframe");
     iframe.className = "mcp-app-frame";
-    iframe.setAttribute("sandbox", "allow-scripts allow-forms allow-same-origin");
+    iframe.setAttribute("sandbox", firstParty ? "allow-scripts allow-forms allow-same-origin" : "allow-scripts allow-forms");
     iframe.setAttribute("loading", "lazy");
     iframe.title = card.title || card.toolName || "MCP App card";
     if (card.appUrl && isSafeAppFrameURL(card.appUrl)) {
@@ -414,7 +437,7 @@ When to use this skill, and how.
       const target = iframe.contentWindow;
       if (!target)
         return;
-      const targetOrigin = win.location?.origin && win.location.origin !== "null" ? win.location.origin : "*";
+      const targetOrigin = firstParty && win.location?.origin && win.location.origin !== "null" ? win.location.origin : "*";
       target.postMessage(msg, targetOrigin);
     };
     const replyResult = (id, result) => {
@@ -441,8 +464,12 @@ When to use this skill, and how.
       if (!iframe.contentWindow || ev.source !== iframe.contentWindow)
         return;
       const hostOrigin = win.location?.origin ?? "";
-      if (ev.origin && ev.origin !== "null" && hostOrigin && ev.origin !== hostOrigin)
+      if (!firstParty) {
+        if (ev.origin && ev.origin !== "null")
+          return;
+      } else if (ev.origin && ev.origin !== "null" && hostOrigin && ev.origin !== hostOrigin) {
         return;
+      }
       const msg = ev.data;
       if (!isObj(msg) || msg.jsonrpc !== "2.0")
         return;
@@ -488,6 +515,28 @@ When to use this skill, and how.
           openLink(safe);
           if (id !== undefined)
             replyResult(id, {});
+          return;
+        }
+        case "ui/message": {
+          const text = extractUIMessageText(params);
+          if (!text) {
+            if (id !== undefined)
+              replyError(id, -32602, "message text is required");
+            return;
+          }
+          if (!opts.sendMessage) {
+            if (id !== undefined)
+              replyError(id, -32601, "chat messaging is unavailable");
+            return;
+          }
+          opts.sendMessage(text).then(() => {
+            if (id !== undefined)
+              replyResult(id, {});
+          }).catch((err) => {
+            const message = err instanceof Error ? err.message : String(err);
+            if (id !== undefined)
+              replyError(id, -32000, message || "could not send message");
+          });
           return;
         }
         case "tools/call": {
@@ -850,10 +899,13 @@ When to use this skill, and how.
         msgEl.append(container);
       }
       container.replaceChildren();
+      const sendCardMessage = async (text) => {
+        await fetchJSON("POST", `/api/bots/${encodeURIComponent(opts.botId)}/messages`, { text, threadId: opts.threadId }, { redirectOnUnauthorized: true });
+      };
       const apps = [];
       for (const card of cards) {
         if (card.kind === "mcp_app" && card.appUrl) {
-          const app = mountMCPAppCard(card);
+          const app = mountMCPAppCard(card, { sendMessage: sendCardMessage });
           apps.push(app);
           container.append(app.element);
         } else if (card.kind === "page") {

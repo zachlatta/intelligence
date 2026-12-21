@@ -65,10 +65,13 @@ func (a *app) botMCPAppCSP(generic bool) string {
 		}
 	}
 	imgSrc := "data:"
+	sandbox := ""
 	if generic {
 		imgSrc = "data: https:"
+		// Opaque origin even on direct top-level navigation: no allow-same-origin.
+		sandbox = "sandbox allow-scripts allow-forms; "
 	}
-	return "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; " +
+	return sandbox + "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; " +
 		"img-src " + imgSrc + "; connect-src 'none'; base-uri 'none'; form-action 'none'; " +
 		"frame-src " + frameSrc + "; frame-ancestors 'self'"
 }
@@ -100,10 +103,10 @@ func (a *app) botMCPApp(v viewer) http.HandlerFunc {
 				http.Error(w, "invalid card id", http.StatusBadRequest)
 				return
 			}
-			var kind string
+			var kind, resURI string
 			var payload []byte
-			err := v.pool.QueryRow(r.Context(), `SELECT kind, payload FROM bot_message_cards WHERE id = $1::uuid`, cardID).Scan(&kind, &payload)
-			if errors.Is(err, pgx.ErrNoRows) || (err == nil && kind != bot.CardKindMCPApp) {
+			err := v.pool.QueryRow(r.Context(), `SELECT kind, resource_uri, payload FROM bot_message_cards WHERE id = $1::uuid`, cardID).Scan(&kind, &resURI, &payload)
+			if errors.Is(err, pgx.ErrNoRows) || (err == nil && (kind != bot.CardKindMCPApp || resURI == mcpReviewAppURI)) {
 				http.NotFound(w, r)
 				return
 			}

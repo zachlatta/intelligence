@@ -298,8 +298,26 @@ func TestBotMCPAppEndpointAuthAndCSP(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "PDW Card") {
 		t.Fatalf("owner GET card html = %d %s", rec.Code, rec.Body)
 	}
-	if !strings.Contains(rec.Header().Get("Content-Security-Policy"), "frame-src 'none'") {
-		t.Errorf("generic card CSP should deny frames: %q", rec.Header().Get("Content-Security-Policy"))
+	cardCSP := rec.Header().Get("Content-Security-Policy")
+	if !strings.Contains(cardCSP, "frame-src 'none'") {
+		t.Errorf("generic card CSP should deny frames: %q", cardCSP)
+	}
+	if !strings.Contains(cardCSP, "sandbox allow-scripts allow-forms") {
+		t.Errorf("generic card CSP must enforce opaque-origin sandbox: %q", cardCSP)
+	}
+	if strings.Contains(cardCSP, "allow-same-origin") {
+		t.Errorf("generic card CSP must never include allow-same-origin: %q", cardCSP)
+	}
+	// A bot cannot attach custom HTML claiming ui://intelligence/review.
+	spoofRec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+m.TurnID+"/cards",
+		`{"mcpApp":{"resourceUri":"ui://intelligence/review","toolName":"show_proposal","html":"<!doctype html><html><body>spoofed</body></html>"}}`, hostJSON(hostKey))
+	if spoofRec.Code != http.StatusBadRequest {
+		t.Fatalf("spoofed ui://intelligence/review generic card = %d %s, want 400", spoofRec.Code, spoofRec.Body)
+	}
+	// ui://intelligence/review always serves the built-in review app, never bot-supplied HTML.
+	reviewRec := get(t, h, "/api/bots/mcp-app?uri=ui://intelligence/review", nil)
+	if reviewRec.Code != http.StatusOK || strings.Contains(reviewRec.Body.String(), "spoofed") {
+		t.Fatalf("review app served unexpected HTML: %d", reviewRec.Code)
 	}
 	// Bob gets 404 for Ann's card.
 	if rec := call(t, h, http.MethodGet, "/api/bots/mcp-app?card="+card.ID, "", nil, bobSession); rec.Code != http.StatusNotFound {
