@@ -410,15 +410,35 @@ func TestV2GitCredentialSameGenerationRotationEndToEnd(t *testing.T) {
 		t.Fatalf("broker minted %d tokens while tok2 lease was current, want 2", len(mints))
 	}
 
-	// 5. Revoke the second root credential through the normal server API (simulating run/root
-	// revocation) and verify current refusal, both upstream revocations, and cleared sealed payloads.
-	var secondRootID string
-	if err := d.Owner.QueryRow(ctx, `SELECT id::text FROM run_credentials WHERE run_id = $1::uuid AND revoked_at IS NULL`, runID).Scan(&secondRootID); err != nil {
-		t.Fatalf("find active root: %v", err)
+	// 5. Revoke the second root credential through the normal server API
+	// (POST /api/v2/run-credentials/revoke) and verify current refusal, both upstream revocations,
+	// and cleared sealed payloads.
+	var hostState struct {
+		Root string `json:"root"`
 	}
-	// Revoke via run_credentials (same effect as POST /api/v2/run-credentials/revoke or run kill).
-	if _, err := d.Owner.Exec(ctx, `UPDATE run_credentials SET revoked_at = now(), revoke_reason = 'manual' WHERE id = $1::uuid`, secondRootID); err != nil {
+	rawState, err := os.ReadFile(filepath.Join(runDir, "run.json"))
+	if err != nil {
+		t.Fatalf("read host run.json: %v", err)
+	}
+	if err := json.Unmarshal(rawState, &hostState); err != nil || !strings.HasPrefix(hostState.Root, "irt_") {
+		t.Fatalf("parse host run.json root: %v", err)
+	}
+	revokeReq, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/api/v2/run-credentials/revoke",
+		strings.NewReader(`{"container_id":"`+res2.Container+`","reason":"manual"}`))
+	if err != nil {
 		t.Fatal(err)
+	}
+	revokeReq.Header.Set("Content-Type", "application/json")
+	revokeReq.Header.Set("Authorization", "Bearer "+key)
+	revokeReq.Header.Set(runTokenHeader, hostState.Root)
+	revokeResp, err := srv.Client().Do(revokeReq)
+	if err != nil {
+		t.Fatalf("POST /api/v2/run-credentials/revoke: %v", err)
+	}
+	revokeBody, _ := io.ReadAll(revokeResp.Body)
+	_ = revokeResp.Body.Close()
+	if revokeResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/v2/run-credentials/revoke: status=%d body=%s", revokeResp.StatusCode, revokeBody)
 	}
 	if _, err := broker.Sweep(ctx); err != nil {
 		t.Fatalf("broker sweep 2: %v", err)
