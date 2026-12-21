@@ -188,3 +188,28 @@ func TestQueuedMessagesKeepTheirTurnsFilesWithinTheLimits(t *testing.T) {
 		t.Fatal("a 9th file joined the queued turn")
 	}
 }
+
+// A long message's attachments outlive its clipping: every reference of the turn's messages is
+// in the turn prompt, so the queue delivers every file the chat shows as sent.
+func TestTurnPromptKeepsEveryAttachmentOfClippedMessages(t *testing.T) {
+	t.Parallel()
+	ref := func(n int) string { return fmt.Sprintf("[attachment:00000000-0000-4000-8000-%012d]", n) }
+	at := t0
+	long := strings.Repeat("words ", messageBudget/6+500) + "\n\nAttached images:\n" + ref(1)
+	for name, msgs := range map[string][]Message{
+		"one long message": {{ID: 1, Origin: OriginOwner, Body: long, CreatedAt: at}},
+		"a later message clipped to 200": {
+			{ID: 1, Origin: OriginOwner, Body: strings.Repeat("x", messageBudget-10), CreatedAt: at},
+			{ID: 2, Origin: OriginOwner, Body: strings.Repeat("y", 500) + "\n\nAttached files:\n" + ref(2) + "\n" + ref(3), CreatedAt: at},
+		},
+	} {
+		_, turn := BuildPrompt(PromptInput{Bot: Bot{Slug: "chief", Name: "Chief"}, Turn: Turn{ID: "t-1", Kind: "message"}, Messages: msgs})
+		var want []string
+		for _, m := range msgs {
+			want = append(want, attachmentIDs(m.Body)...)
+		}
+		if got := attachmentIDs(turn); strings.Join(got, ",") != strings.Join(want, ",") {
+			t.Errorf("%s: turn prompt references %v, want %v", name, got, want)
+		}
+	}
+}

@@ -4788,7 +4788,8 @@ that is not the owner's (403: another agent never sends the owner's files to a b
 joins its thread's queued turn only while all that turn's messages stay within those limits;
 past them it gets a turn of its own. When the turn starts, the command queue resolves the
 references in the turn's own part of the prompt (its messages or routine, never the bot's files)
-into the turn's `bot_turn_start` `attachments`, and the prompt names each file's path; the host
+into the turn's `bot_turn_start` `attachments`, and the prompt names each file's path (a message
+cut to the prompt's 16,000-character budget keeps every reference it lost, listed after the cut); the host
 writes the files under the bot's directory (`.factory-scratch/attachments/<uuid>.<ext>`, in
 `/work/bot` for a container turn) before the agent gets the turn. They are not bot files: the
 workspace sync never reads them back. The bot files the turn carries make room in the host frame
