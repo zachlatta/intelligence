@@ -20,8 +20,73 @@ func (b botRow) PreviewText() string { return botPreviewText(b.LastMessagePrevie
 // the plain text a reader sees in Bot Chat, which renders it with the same parser (md): emphasis,
 // code, links and images keep their words, block markers (#, -, 1., >) go, raw HTML stays as the
 // text it was written as (the template escapes it), and whitespace collapses to single spaces. It is
-// clamped to botPreviewRunes, with an ellipsis when cut.
+// clamped to botPreviewRunes, with an ellipsis when cut. A table row (a line of |-separated cells)
+// reads as its non-empty cells joined with " · ".
 func botPreviewText(s string) string {
+	var out string
+	if cells, ok := botTableCells(s); ok {
+		var parts []string
+		for _, c := range cells {
+			if t := botPlainText(c); t != "" {
+				parts = append(parts, t)
+			}
+		}
+		out = strings.Join(parts, " · ")
+	} else {
+		out = botPlainText(s)
+	}
+	if utf8.RuneCountInString(out) <= botPreviewRunes {
+		return out
+	}
+	return strings.TrimRight(string([]rune(out)[:botPreviewRunes]), " ") + "…"
+}
+
+// botTableCells splits a one-line Markdown table row into its cells: the line has a pipe outside
+// code spans and not escaped (\|), and either starts or ends with one or has two or more, so prose
+// with a lone "a | b" stays prose. Pipes inside code spans stay in their cell.
+func botTableCells(s string) ([]string, bool) {
+	s = strings.TrimSpace(s)
+	if strings.ContainsAny(s, "\n\r") {
+		return nil, false
+	}
+	var cells []string
+	start, codeRun := 0, 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			i++ // an escaped character, \| included, belongs to its cell
+		case '`':
+			j := i
+			for j < len(s) && s[j] == '`' {
+				j++
+			}
+			switch run := j - i; {
+			case codeRun == 0:
+				codeRun = run
+			case codeRun == run:
+				codeRun = 0
+			}
+			i = j - 1
+		case '|':
+			if codeRun == 0 {
+				cells = append(cells, s[start:i])
+				start = i + 1
+			}
+		}
+	}
+	if len(cells) == 0 {
+		return nil, false
+	}
+	cells = append(cells, s[start:])
+	lead, trail := strings.TrimSpace(cells[0]) == "", strings.TrimSpace(cells[len(cells)-1]) == ""
+	if !lead && !trail && len(cells) < 3 {
+		return nil, false
+	}
+	return cells, true
+}
+
+// botPlainText is the words of a line of Markdown (botPreviewText), whitespace collapsed.
+func botPlainText(s string) string {
 	src := []byte(s)
 	var b strings.Builder
 	var walk func(n ast.Node)
@@ -79,9 +144,5 @@ func botPreviewText(s string) string {
 	}
 	walk(md.Parser().Parse(text.NewReader(src)))
 
-	out := strings.Join(strings.Fields(b.String()), " ")
-	if utf8.RuneCountInString(out) <= botPreviewRunes {
-		return out
-	}
-	return strings.TrimRight(string([]rune(out)[:botPreviewRunes]), " ") + "…"
+	return strings.Join(strings.Fields(b.String()), " ")
 }

@@ -8,8 +8,9 @@ import (
 )
 
 // TestBotStatusPreviewIsTheFirstMeaningfulLine: bot_status.last_message_preview is the newest
-// message's first line with something to read, skipping blank lines, code fences and rules, so a
-// reply that opens with a fence previews its code, not a bare ```.
+// message's first line with something to read, skipping blank lines, code fences, rules, table
+// delimiter rows and lines of nothing but block markers (#, >, -, 1.), so a reply that opens with a
+// fence previews its code, not a bare ```.
 func TestBotStatusPreviewIsTheFirstMeaningfulLine(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
@@ -32,6 +33,14 @@ func TestBotStatusPreviewIsTheFirstMeaningfulLine(t *testing.T) {
 		{"---\n***\n# Heading", "# Heading"},
 		{"\r\n- item one\r\n", "- item one"},
 		{"```\n```", ""},
+		{"#\nThe real first sentence", "The real first sentence"},
+		{">\n> quoted reply text", "> quoted reply text"},
+		{"-\n* \n1.\n2)\n+\n> >\n> -\n> #\n## \nafter the markers", "after the markers"},
+		{"| Host | Status |\n|---|---|\n| a | up |", "| Host | Status |"},
+		{"|---|:---:|\n--- | ---\n| :-- | --: |\n| a | up |", "| a | up |"},
+		{"well-known - fine | ok", "well-known - fine | ok"},
+		{"|\n||\n| a |", "| a |"},
+		{"- - -\n-- not a table", "-- not a table"},
 		{long, long[:1000]},
 	} {
 		if _, err := d.Owner.Exec(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, body)

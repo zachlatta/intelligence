@@ -5270,7 +5270,9 @@ the account's read-only role, writing only through the routes above:
   characters, or its name's first letter, on a colour kept from its slug; a pulsing dot while it
   works), name, when its newest message came (`last_message_at`, as "Just now", "2m",
   "Yesterday" or a weekday, in the reader's own days), that message's first line
-  (`last_message_preview`; `Working…` while a turn runs) and, when it has replied since it was
+  with something to read (`last_message_preview`, which skips blank lines, code fences, rules,
+  table delimiter rows and bare block markers), shown as plain text without its Markdown, a table
+  row's cells joined with " · " (`Working…` while a turn runs) and, when it has replied since it was
   last opened, how many messages are unread (`bot_status.unread_count`); its models, runtime,
   routines and pages are in its chat's Workspace, not the list. A search pill filters it (at the
   foot of a phone's screen). The page switcher is a round button in the roster's corner, and the

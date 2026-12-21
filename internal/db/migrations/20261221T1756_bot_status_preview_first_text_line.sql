@@ -1,9 +1,10 @@
 -- bot_status.last_message_preview is the newest message's first line with something to read: blank
--- lines, code fence lines (``` or ~~~) and thematic breaks (---, ***, ___) are skipped, so a reply
--- that opens with a fence previews its first line of code, not a bare fence. It is up to 1,000
--- characters of that line, Markdown as written (the /bots roster shows it as plain text and clamps
--- it), so an inline link or code span is not cut short before the roster reads it. NULL when no
--- line has text. Its columns are unchanged.
+-- lines, code fence lines (``` or ~~~), thematic breaks (---, ***, ___), table delimiter rows and
+-- bare pipes (|---|:--:|, |) and lines of nothing but block markers (#, >, -, *, +, 1., 2), > -) are
+-- skipped, so a reply that opens with a fence previews its first line of code, not a bare fence. It
+-- is up to 1,000 characters of that line, Markdown as written (the /bots roster shows it as plain
+-- text and clamps it), so an inline link or code span is not cut short before the roster reads it.
+-- NULL when no line has text. Its columns are unchanged.
 
 CREATE OR REPLACE VIEW bot_status WITH (security_invoker = true) AS
 SELECT b.id,
@@ -65,11 +66,14 @@ LEFT JOIN LATERAL (
 ) a ON true
 LEFT JOIN LATERAL (
     SELECT x.role,
-           (SELECT left(btrim(l.line, E' \t\r'), 1000)
-            FROM regexp_split_to_table(x.body, E'\n') WITH ORDINALITY AS l(line, n)
-            WHERE btrim(l.line, E' \t\r') <> ''
-              AND btrim(l.line, E' \t\r') !~ '^(```|~~~)'
-              AND btrim(l.line, E' \t\r') !~ '^([-*_][ \t]*){3,}$'
+           (SELECT left(l.t, 1000)
+            FROM regexp_split_to_table(x.body, E'\n') WITH ORDINALITY AS r(line, n),
+                 LATERAL (SELECT btrim(r.line, E' \t\r') AS t, r.n) l
+            WHERE l.t <> ''
+              AND l.t !~ '^(```|~~~)'
+              AND l.t !~ '^([-*_][ \t]*){3,}$'
+              AND l.t !~ '^(([#>]+|[-*+]|[0-9]+[.)])[ \t]*)+$'
+              AND NOT (l.t ~ '\|' AND l.t ~ '^[-|: \t]+$')
             ORDER BY l.n LIMIT 1) AS preview
     FROM bot_messages x
     WHERE x.bot_id = b.id ORDER BY x.id DESC LIMIT 1
@@ -77,4 +81,4 @@ LEFT JOIN LATERAL (
 LEFT JOIN model_groups fg ON fg.id = b.model_group_id
 LEFT JOIN model_groups bg ON bg.id = b.bg_model_group_id;
 COMMENT ON VIEW bot_status IS 'Each bot (deleted ones too: deleted_at) with its counts of files, living pages, threads, queued turns and routines, its newest message (when, its role and its first line with text) and finished turn, its active turn (active_turn_id, _status, _host, _agent_id), the names and tokens of its model groups (model_group, bg_model_group; NULL for a fixed model), and unread_count: its replies (bot_messages with role bot) past the account''s read cursor (bot_reads)';
-COMMENT ON COLUMN bot_status.last_message_preview IS 'The newest message''s first line with text (blank lines, code fence lines and thematic breaks skipped), Markdown as written, up to 1,000 characters; NULL when it has none';
+COMMENT ON COLUMN bot_status.last_message_preview IS 'The newest message''s first line with text (blank lines, code fence lines, thematic breaks, table delimiter rows and lines of only block markers skipped), Markdown as written, up to 1,000 characters; NULL when it has none';

@@ -40,6 +40,16 @@ func TestBotPreviewTextIsPlain(t *testing.T) {
 		{"5 * 3 = 15", "5 * 3 = 15"},
 		{`\*not emphasis\*`, "*not emphasis*"},
 		{"Tom &amp; Jerry", "Tom & Jerry"},
+		{"#", ""},
+		{"> -", ""},
+		{"| Host | Status |", "Host · Status"},
+		{"| **Host** | `up` |", "Host · up"},
+		{"Host | Status | Notes", "Host · Status · Notes"},
+		{"| a |  | [b](https://example.com) |", "a · b"},
+		{`| a \| b | c |`, "a | b · c"},
+		{"| `a | b` | c |", "a | b · c"},
+		{"cats | dogs", "cats | dogs"},
+		{"use `a || b` here", "use a || b here"},
 	} {
 		if got := botPreviewText(c.in); got != c.want {
 			t.Errorf("botPreviewText(%q) = %q, want %q", c.in, got, c.want)
@@ -56,7 +66,8 @@ func TestBotPreviewTextIsPlain(t *testing.T) {
 }
 
 // TestBotsRosterPreviewsMarkdownAsPlainText: /bots shows each bot's newest message without its
-// Markdown, escapes HTML in it, and keeps "You: " before the owner's own messages.
+// Markdown (a table row's cells joined with " · "), escapes HTML in it, keeps "You: " before the
+// owner's own messages, and skips a first line of bare block markers rather than showing none.
 func TestBotsRosterPreviewsMarkdownAsPlainText(t *testing.T) {
 	t.Parallel()
 	h, _ := dbServer(t)
@@ -66,6 +77,9 @@ func TestBotsRosterPreviewsMarkdownAsPlainText(t *testing.T) {
 		`{"slug":"alpha","name":"Alpha","provider":"claude","model":"claude-opus-5-5","bgProvider":"claude","bgModel":"claude-haiku-5-5"}`,
 		`{"slug":"bravo","name":"Bravo","provider":"claude","model":"claude-opus-5-5","bgProvider":"claude","bgModel":"claude-haiku-5-5"}`,
 		`{"slug":"delta","name":"Delta","provider":"claude","model":"claude-opus-5-5","bgProvider":"claude","bgModel":"claude-haiku-5-5"}`,
+		`{"slug":"echo","name":"Echo","provider":"claude","model":"claude-opus-5-5","bgProvider":"claude","bgModel":"claude-haiku-5-5"}`,
+		`{"slug":"foxtrot","name":"Foxtrot","provider":"claude","model":"claude-opus-5-5","bgProvider":"claude","bgModel":"claude-haiku-5-5"}`,
+		`{"slug":"golf","name":"Golf","provider":"claude","model":"claude-opus-5-5","bgProvider":"claude","bgModel":"claude-haiku-5-5"}`,
 	} {
 		if rec := call(t, h, http.MethodPost, "/api/bots", body, sameOriginFetch); rec.Code != http.StatusCreated {
 			t.Fatalf("create = %d %s", rec.Code, rec.Body)
@@ -82,6 +96,9 @@ func TestBotsRosterPreviewsMarkdownAsPlainText(t *testing.T) {
 	say("alpha", "bot", "\n```go\nfmt.Println(\"hi\")\n```")
 	say("bravo", "bot", "# **Weekly** review: see [the plan](https://example.com/plan) and `make test`\n- next")
 	say("delta", "user", "> <img src=x onerror=alert(1)> **please** check")
+	say("echo", "bot", "#\nThe real first sentence")
+	say("foxtrot", "bot", ">\n> quoted reply text")
+	say("golf", "bot", "| **Host** | Status |\n|---|---|\n| a | up |")
 
 	page := get(t, h, "/bots", nil)
 	if page.Code != http.StatusOK {
@@ -97,13 +114,16 @@ func TestBotsRosterPreviewsMarkdownAsPlainText(t *testing.T) {
 		`fmt.Println(&#34;hi&#34;)`,
 		`Weekly review: see the plan and make test`,
 		`You: &lt;img src=x onerror=alert(1)&gt; please check`,
+		`The real first sentence`,
+		`quoted reply text`,
+		`Host · Status`,
 	} {
 		if _, ok := previews[want]; !ok {
 			t.Errorf("no preview %q in %v", want, previews)
 		}
 	}
 	for p := range previews {
-		for _, raw := range []string{"**", "`", "](", "# ", "```", "<img"} {
+		for _, raw := range []string{"**", "`", "](", "# ", "```", "<img", "|", "No messages yet"} {
 			if strings.Contains(p, raw) {
 				t.Errorf("preview %q shows raw %q", p, raw)
 			}
