@@ -3439,8 +3439,11 @@ their land steps are unchanged.
   with that range. A current runner's result with no receipt, or one that contradicts itself
   (`runner.LandEvidenceProblem`: a receipt naming another branch, no try, a finished result still
   in flight, a recheck both run and skipped, a passing check with a non-zero exit, a landed one with
-  a required check that did not pass or a recheck with no required check's outcome), is refused the
-  same way, by the host and the server. Optional checks may fail. A runner that pushed and then
+  a required check that did not pass or a recheck with no check's outcome), is refused the
+  same way, by the host and the server. Optional checks may fail, and a recheck may hold only
+  optional ones. The runner reads the candidate's change summary and deploy configuration before
+  its push (an unreadable summary stops the land as `not_run`, never zero files) and keeps them only
+  once the push is confirmed. A runner that pushed and then
   could not record its result records `uncertain` (or nothing), never `not_run`, which only a
   failure before any push records. Anything else that may have pushed is `uncertain`.
 - **The outcome** ends the request (`landed`, `conflict`, `checks_failed`, `public_failed`,

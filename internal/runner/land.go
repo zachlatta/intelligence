@@ -109,6 +109,7 @@ type LandOptions struct {
 	Sleep    func(time.Duration)
 
 	beforePush func(attempt int, landed string) // tests: main moving just before a push
+	afterPush  func()                           // tests: git reads failing once the push returned
 }
 
 // RunLand lands o.Sha from the checkout repo. The error is for a land that could not run at all
@@ -119,15 +120,6 @@ func RunLand(ctx context.Context, env []string, repo string, o LandOptions) (Lan
 	if err != nil || !res.Pushed {
 		// Nothing of this land's is on the branch: no range, files or deploy of its own.
 		res.Files, res.Renamed, res.Deploy = 0, nil, nil
-		return res, err
-	}
-	if files, renamed, serr := ChangeSummary(ctx, env, repo, res.Base, res.Landed); serr == nil {
-		res.Files, res.Renamed = files, renamed
-	}
-	// The pushed commit's own gates.yaml says whether its deploy is verified (verify.go): never the
-	// branch's tip, which may have moved on since.
-	if cfg, _, cerr := gatesConfigAt(ctx, env, repo, res.Landed); cerr == nil {
-		res.Deploy = cfg.Deploy
 	}
 	return res, err
 }
@@ -169,6 +161,7 @@ func runLand(ctx context.Context, env []string, repo string, o LandOptions) (Lan
 	for attempt := 1; attempt <= tries; attempt++ {
 		res.Attempts = attempt
 		res.Checks, res.Rechecked, res.RecheckSkipped, res.Range, res.Landed = nil, false, "", "", ""
+		res.Files, res.Renamed, res.Deploy = 0, nil, nil
 		if _, err := git(ctx, netEnv, repo, "fetch", "--quiet", "--no-tags", remote,
 			"+refs/heads/"+o.Branch+":refs/remotes/origin/"+o.Branch); err != nil {
 			return res, fmt.Errorf("fetching %s: %w", o.Branch, err)
@@ -295,12 +288,24 @@ func landOnce(ctx context.Context, env, netEnv []string, repo, remote string, o 
 	if o.beforePush != nil {
 		o.beforePush(attempt, landed)
 	}
+	// What the candidate changes and its own deploy configuration, read before the push, so nothing
+	// after a push depends on another read: an unreadable summary stops the land before any push,
+	// never passes for zero changes. They are the result's only once the push is confirmed.
+	files, renamed, err := ChangeSummary(ctx, env, repo, base, landed)
+	if err != nil {
+		return false, fmt.Errorf("reading what %s changes, before any push: %w", res.Range, err)
+	}
+	deploy := cfg.Deploy
 	out, err := gitOutput(ctx, netEnv, repo, "push", "--porcelain", remote, landed+":refs/heads/"+o.Branch)
+	if o.afterPush != nil {
+		o.afterPush()
+	}
 	flag, summary, reported := pushStatus(out, "refs/heads/"+o.Branch)
 	switch {
 	case reported && (flag == ' ' || flag == '*'):
 		// The remote reported the branch moved to landed: this land's push.
 		res.Outcome, res.Landed, res.Pushed = LandLanded, landed, true
+		res.Files, res.Renamed, res.Deploy = files, renamed, deploy
 		return true, nil
 	case reported && flag == '!' && (strings.Contains(summary, "[rejected]") || strings.Contains(summary, "non-fast-forward") ||
 		strings.Contains(summary, "fetch first")):

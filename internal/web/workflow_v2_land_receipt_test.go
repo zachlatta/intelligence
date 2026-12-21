@@ -353,7 +353,7 @@ func TestV2LandExpiredCommandIsUncertain(t *testing.T) {
 // recheck skips with only public checks, and an older host's complete land.
 func TestV2LandServerRefusesContradictoryEvidence(t *testing.T) {
 	t.Parallel()
-	g, runs := landRig(t, 4)
+	g, runs := landRig(t, 5)
 	a := runs[0]
 	sha := a.commit(t, "change a", map[string]string{"a.txt": "a\n"})
 	if code, out := g.sockMove(a.id, a.orch, `{"move":"next","summary":"built it"}`); code != http.StatusOK {
@@ -412,6 +412,11 @@ func TestV2LandServerRefusesContradictoryEvidence(t *testing.T) {
 			l := valid(c, sha)
 			l.Rechecked, l.RecheckSkipped = false, "the tree is the one whose checks passed"
 			l.Checks = []runner.GateOutcome{{Name: "public", Required: true, Result: runner.GatePass}}
+			return l
+		}},
+		{"optional-only recheck that failed", func(c fleet.Command, sha string) runner.LandResult {
+			l := valid(c, sha)
+			l.Checks = []runner.GateOutcome{{Name: "lint", Result: runner.GateFail, ExitCode: 1}}
 			return l
 		}},
 		{"older host's complete land", func(_ fleet.Command, sha string) runner.LandResult {

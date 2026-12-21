@@ -395,7 +395,7 @@ func checkLandResult(l LandResult) LandResult {
 // pushed. A land that ran tried at least once; only an uncertain one can still be in flight; a
 // land did not both recheck and skip the recheck; a passing check exited 0; and a landed one
 // rechecked with at least one required check, every one of which passed, or says why it did not
-// recheck. Optional checks may fail.
+// recheck. Optional checks may fail, and a recheck may hold only optional ones.
 func LandEvidenceProblem(l LandResult) string {
 	if l.InFlight && l.Outcome != LandUncertain {
 		return "a finished " + l.Outcome + " result says it may still be in flight"
@@ -423,18 +423,19 @@ func LandEvidenceProblem(l LandResult) string {
 	if !l.Rechecked && l.RecheckSkipped == "" {
 		return "no recheck, and no reason it skipped one"
 	}
-	required := 0
+	ran := 0
 	for _, c := range l.Checks {
-		if !c.Required {
-			continue
-		}
-		if c.Result != GatePass {
+		if c.Required && c.Result != GatePass {
 			return fmt.Sprintf("required check %q is %s", c.Name, c.Result)
 		}
-		required++
+		if c.Result != GateSkipped {
+			ran++
+		}
 	}
-	if l.Rechecked && required == 0 {
-		return "it rechecked with no required check's outcome"
+	// A recheck runs the repository's non-public checks, which may all be optional: it needs their
+	// outcomes, not a required one.
+	if l.Rechecked && ran == 0 {
+		return "it rechecked with no check's outcome"
 	}
 	return ""
 }

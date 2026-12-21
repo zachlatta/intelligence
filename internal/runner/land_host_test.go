@@ -427,15 +427,15 @@ func TestLandEvidenceProblems(t *testing.T) {
 		t.Fatalf("a valid land: %s", why)
 	}
 	for name, mutate := range map[string]func(*LandResult){
-		"receipt branch differs":       func(l *LandResult) { l.Receipt.Branch = "release" },
-		"rechecked with no checks":     func(l *LandResult) { l.Checks = nil },
-		"required check failed":        func(l *LandResult) { l.Checks[0].Result, l.Checks[0].ExitCode = GateFail, 1 },
-		"passing check exited 1":       func(l *LandResult) { l.Checks[0].ExitCode = 1 },
-		"rechecked and skipped":        func(l *LandResult) { l.RecheckSkipped = "the tree is attested" },
-		"no attempt":                   func(l *LandResult) { l.Attempts = 0 },
-		"finished but in flight":       func(l *LandResult) { l.InFlight = true },
-		"no recheck and no reason":     func(l *LandResult) { l.Rechecked, l.Checks = false, nil },
-		"only optional checks rechked": func(l *LandResult) { l.Checks[0].Required = false },
+		"receipt branch differs":         func(l *LandResult) { l.Receipt.Branch = "release" },
+		"rechecked with no checks":       func(l *LandResult) { l.Checks = nil },
+		"required check failed":          func(l *LandResult) { l.Checks[0].Result, l.Checks[0].ExitCode = GateFail, 1 },
+		"passing check exited 1":         func(l *LandResult) { l.Checks[0].ExitCode = 1 },
+		"rechecked and skipped":          func(l *LandResult) { l.RecheckSkipped = "the tree is attested" },
+		"no attempt":                     func(l *LandResult) { l.Attempts = 0 },
+		"finished but in flight":         func(l *LandResult) { l.InFlight = true },
+		"no recheck and no reason":       func(l *LandResult) { l.Rechecked, l.Checks = false, nil },
+		"rechecked, every check skipped": func(l *LandResult) { l.Checks[0].Required, l.Checks[0].Result = false, GateSkipped },
 	} {
 		l := validRedelivered()
 		mutate(&l)
@@ -451,7 +451,10 @@ func TestLandEvidenceProblems(t *testing.T) {
 	skipped := validRedelivered()
 	skipped.Rechecked, skipped.RecheckSkipped = false, "the tree is the one whose checks passed"
 	skipped.Checks = []GateOutcome{{Name: "public", Result: GatePass, Required: true}}
-	for name, l := range map[string]LandResult{"optional failure": optional, "recheck skipped, public check": skipped} {
+	optionalOnly := validRedelivered()
+	optionalOnly.Checks = []GateOutcome{{Name: "lint", Result: GateFail, ExitCode: 1}}
+	for name, l := range map[string]LandResult{"optional failure": optional, "recheck skipped, public check": skipped,
+		"optional-only recheck": optionalOnly} {
 		if why := LandEvidenceProblem(l); why != "" {
 			t.Errorf("%s: %s", name, why)
 		}

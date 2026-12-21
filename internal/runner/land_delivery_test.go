@@ -1,10 +1,12 @@
 package runner
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Landing after a duplicate delivery: everything here uses independent local Git fixtures only.
@@ -208,5 +210,76 @@ func TestRunLandCleansItsScratch(t *testing.T) {
 	}
 	if wt := gitT(t, g.clone, "worktree", "list", "--porcelain"); strings.Count(wt, "worktree ") != 1 {
 		t.Fatalf("worktrees left:\n%s", wt)
+	}
+}
+
+// hideRepo makes every git read in dir fail until the returned func puts it back.
+func hideRepo(t *testing.T, dir string) func() {
+	t.Helper()
+	if err := os.Rename(filepath.Join(dir, ".git"), filepath.Join(dir, ".git-hidden")); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		if err := os.Rename(filepath.Join(dir, ".git-hidden"), filepath.Join(dir, ".git")); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Once the push returned, the land needs no other git read: what the candidate changes and its own
+// deploy configuration were read before it, so reads failing after a confirmed push lose neither.
+func TestRunLandKeepsWhatItReadBeforeThePush(t *testing.T) {
+	t.Parallel()
+	g := newLandRig(t, landGatesDeploy)
+	sha := g.commit(g.clone, "add a", map[string]string{"a.txt": "a\n"})
+	g.moveMain("add b", map[string]string{"b.txt": "b\n"})
+	var restore func()
+	res := g.land(sha, sha, func(o *LandOptions) {
+		o.afterPush = func() { restore = hideRepo(t, g.clone) }
+	})
+	restore()
+	if res.Outcome != LandLanded || !res.Pushed || res.Landed != g.remoteMain() {
+		t.Fatalf("land: %+v", res)
+	}
+	if res.Files != 1 || res.Deploy == nil || res.Deploy.VersionURL != "https://deploy.example.com/version" {
+		t.Fatalf("lost what it read before the push: files %d, deploy %+v", res.Files, res.Deploy)
+	}
+}
+
+// The control: a summary that cannot be read before the push stops the land there: an error (not
+// run), nothing pushed, never a land of zero files.
+func TestRunLandUnreadableSummaryBeforeThePushIsNotRun(t *testing.T) {
+	t.Parallel()
+	g := newLandRig(t, landGatesDeploy)
+	sha := g.commit(g.clone, "add a", map[string]string{"a.txt": "a\n"})
+	before := g.moveMain("add b", map[string]string{"b.txt": "b\n"})
+	var restore func()
+	o := LandOptions{Sha: sha, Attested: sha, Branch: "main", Scratch: filepath.Join(t.TempDir(), "land"), Sleep: func(time.Duration) {},
+		beforePush: func(int, string) { restore = hideRepo(t, g.clone) }}
+	res, err := RunLand(context.Background(), g.env(), g.clone, o)
+	restore()
+	if err == nil || res.Pushed || res.Files != 0 || res.Deploy != nil || g.remoteMain() != before {
+		t.Fatalf("land: %+v %v (remote %s, was %s)", res, err, g.remoteMain(), before)
+	}
+}
+
+// A repository whose only check is optional and not public: a recheck after the base moved runs
+// that check alone, and whether it passes or fails the land is a land, which the host keeps.
+func TestRunLandOptionalOnlyRecheckIsALand(t *testing.T) {
+	t.Parallel()
+	for _, run := range []string{"'true'", "'false'"} {
+		g := newLandRig(t, "checks:\n  - {name: lint, run: "+run+", required: false}\n")
+		sha := g.commit(g.clone, "add a", map[string]string{"a.txt": "a\n"})
+		g.moveMain("add b", map[string]string{"b.txt": "b\n"})
+		res := g.land(sha, sha, nil)
+		if res.Outcome != LandLanded || !res.Pushed || !res.Rechecked || len(res.Checks) != 1 || res.Checks[0].Required {
+			t.Fatalf("%s: land %+v", run, res)
+		}
+		if why := LandEvidenceProblem(res); why != "" {
+			t.Fatalf("%s: %s", run, why)
+		}
+		if kept := checkLandResult(res); kept.Outcome != LandLanded || !kept.Pushed {
+			t.Fatalf("%s: the host reports %+v", run, kept)
+		}
 	}
 }
