@@ -324,6 +324,7 @@ textarea.listening, textarea.listening:focus { border-color: var(--red); box-sha
 .dictation.large .dbtn.dsend { background: var(--accent); border-color: var(--accent); color: #fff; }
 .dictation.large .dbtn.dcancel { color: var(--muted); }
 .dictation.large .dactions { display: inline-flex; align-items: center; gap: .35rem; margin-left: auto; }
+.dictation.large[hidden], .dictation.large .dbtn[hidden] { display: none; }
 
 .attachments { margin: .6rem 0; min-width: 0; }
 .attachment-actions { display: inline-flex; align-items: center; flex-wrap: wrap; gap: .5rem; }

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import { installDom, type DomEnv } from "./testutil/dom.ts";
 import { FakeEventSource } from "./testutil/eventsource.ts";
 import { mountBotChat, type BotChat } from "./bots/chat.ts";
@@ -622,5 +623,36 @@ describe("chat-first layout, roster search, starter pills and workspace drawer",
     (main.querySelector("[data-workspace-close]") as HTMLButtonElement).click();
     expect(drawer.hidden).toBe(true);
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  });
+
+  test("dictation.large stays hidden at load and wraps to its own full-width line when recording", () => {
+    const css = readFileSync("internal/web/ui.css", "utf8");
+    const html = readFileSync("internal/web/bots.html", "utf8");
+    // [hidden] overrides .dictation.large and .dictation.large .dbtn display rules (later in cascade).
+    const hiddenRule = css.lastIndexOf(".dictation.large[hidden], .dictation.large .dbtn[hidden] { display: none; }");
+    const largeRule = css.indexOf(".dictation.large {");
+    const btnRule = css.indexOf(".dictation.large .dbtn {");
+    expect(hiddenRule).toBeGreaterThan(largeRule);
+    expect(hiddenRule).toBeGreaterThan(btnRule);
+    // Composer wraps the voice bar onto its own full-width line so the textarea is never squeezed.
+    expect(html).toContain(".composer-input-row { display: flex; flex-wrap: wrap;");
+    expect(html).toContain(".composer-input-row > .dictation { flex: 1 0 100%; }");
+
+    // Verify computed style in DOM: hidden dictation bar and hidden retry button are display: none at load.
+    dom = installDom({
+      html: `<style>${css}</style><form id="bot-composer"><div class="composer-input-row">
+        <textarea id="bot-text"></textarea>
+        <div class="composer-actions" id="bot-composer-actions"><button type="button" id="dictate"></button><button type="submit">Send</button></div>
+        <div class="dictation large" hidden><button type="button" class="dbtn dretry" hidden>Retry</button></div>
+      </div></form>`,
+      url: "https://intelligence.test/bots/chief",
+    });
+    const bar = document.querySelector(".dictation.large") as HTMLElement;
+    const retry = document.querySelector(".dbtn.dretry") as HTMLElement;
+    expect(getComputedStyle(bar).display).toBe("none");
+    expect(getComputedStyle(retry).display).toBe("none");
+    bar.hidden = false;
+    expect(getComputedStyle(bar).display).toBe("flex");
+    expect(getComputedStyle(retry).display).toBe("none");
   });
 });
