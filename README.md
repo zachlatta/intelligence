@@ -349,7 +349,7 @@ The hierarchy is hosts > workspaces > agents:
 - The land service (V2; nothing in V1 writes or reads it): `repo_land_requests` (each V2 run's ask
   to land a commit: the lease's repository key, the step, the commit and the run's newest attested
   commit, its status `waiting`, `landing`, `landed`, `conflict`, `checks_failed`, `public_failed`,
-  `failed`, `uncertain` or `canceled`, its lease and `run_container_land` command, the tries, whether
+  `failed`, `equivalent`, `uncertain` or `canceled`, its lease and `run_container_land` command, the tries, whether
   it rechecked, the base and landed commits, the conflict text or failing checks' output, and whether
   it sent the run back to Build; and, since land receipts, whether this land pushed, the branch, the
   pushed range, the files, why it did not recheck, the checks' outcomes without their output, the
@@ -3431,7 +3431,12 @@ their land steps are unchanged.
   running nothing and minting no token; a start with no result (the host client stopped mid-land)
   is reported `uncertain` and in flight, and nothing runs again. A receipt bound to another command,
   commit or container, or unreadable, is uncertain too; a land granted for another container
-  generation or repository runs nothing. The receipt binds the result to the request, command, run,
+  generation or repository runs nothing. The server says which delivery a command is (`attempt`,
+  from `commands.attempts`): a redelivery to a host with no record of the run, another container
+  generation or repository, or no receipt of it is `uncertain`, never not run, and runs nothing and
+  mints no token. The server takes "nothing was pushed" (`failed`, `equivalent`) for a command it
+  sent more than once only as the host's replay of its first delivery's receipt, or for a command
+  it never sent. The receipt binds the result to the request, command, run,
   generation, repository, branch, commit and attestation, and keeps no credential or check output.
   The server takes a result as landed only when its receipt is this request's and command's, it
   pushed, its landed commit differs from its base and its range is `base..landed`, and it rechecked
@@ -3447,7 +3452,7 @@ their land steps are unchanged.
   could not record its result records `uncertain` (or nothing), never `not_run`, which only a
   failure before any push records. Anything else that may have pushed is `uncertain`.
 - **The outcome** ends the request (`landed`, `conflict`, `checks_failed`, `public_failed`,
-  `failed` or `uncertain`), releases the lease (an `uncertain` one whose earlier delivery may still be
+  `failed`, `equivalent` or `uncertain`), releases the lease (an `uncertain` one whose earlier delivery may still be
   running keeps it until it expires), records a `land_landed`, `land_refused` or `land_failed` event and
   gives the lease to the next request. Landed tells the orchestrator to carry on with the step, and
   tells the other live runs on the repository what landed (Sibling lands and stale branches, below).
@@ -3455,11 +3460,15 @@ their land steps are unchanged.
   public check (their output's tails) sends the run back to its build step (id `build`, else the
   first work step) with that text, and messages the orchestrator; the third time for the same
   reason the run stays and the orchestrator is told to ask Zach. `failed` (nothing was pushed: the
-  host could not land it, the branch kept moving, it already had the same changes) tells the
-  orchestrator to run `land` again. `uncertain` (a command expired or failed with no result once
+  host could not land it, the branch kept moving) tells the orchestrator to run `land` again.
+  `equivalent` (the base branch already has every change, from other commits: an earlier push of
+  this land, rebased, or another run's) tells it to check the base branch and reset its checkout to
+  it (`git reset --hard origin/<base>`), which leaves nothing to deliver, so the delivery check lets
+  the run carry on; or to ask Zach. `uncertain` (a command expired or failed with no result once
   sent, an incomplete or wrongly bound result) is never landed or retried on its own: the
-  orchestrator is told the push may or may not have happened, to check the base branch, and to ask
-  Zach if it cannot tell. Only a pushed land tells the other runs or starts a deploy verification;
+  orchestrator is told the push may or may not have happened and to find out with a new `land`,
+  which lands what the base branch lacks, finds the commit already there, or ends `equivalent`; and
+  to ask Zach if that does not match what the run did. Only a pushed land tells the other runs or starts a deploy verification;
   a no-op lands with neither.
 
 #### Deploy verification (V2)

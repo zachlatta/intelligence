@@ -278,7 +278,7 @@ func executeRunContainer(ctx context.Context, rc RunContainers, cmd Command, par
 	case RunContainerLandArgs:
 		var r runner.LandResult
 		r, err = rc.Land(ctx, runner.LandRequest{RunID: a.RunID, Sha: a.Sha, Attested: a.Attested, RequestID: a.RequestID,
-			CommandID: cmd.ID, Generation: a.Generation, Repo: a.Repo})
+			CommandID: cmd.ID, Generation: a.Generation, Repo: a.Repo, Redelivery: cmd.Attempt > 1})
 		if err != nil {
 			return CommandResult{}, err
 		}

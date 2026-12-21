@@ -463,3 +463,80 @@ func TestLandEvidenceProblems(t *testing.T) {
 		}
 	}
 }
+
+// A redelivery to a host that lost its state since the first delivery pushed: the run's record
+// gone, its container replaced by another generation, or only the private receipt gone. Each is
+// uncertain: never not run, never a second exec, never a new push token. A first delivery in the
+// same states is not run, and a redelivery with its receipt intact replays it.
+func TestLandRedeliveryAfterLostStateIsUncertain(t *testing.T) {
+	t.Parallel()
+	for _, lose := range []string{"run record", "generation", "receipt"} {
+		t.Run(lose, func(t *testing.T) {
+			h := newLandHost(t, "https://github.com/acme/app")
+			h.eng.exec = func(_ context.Context, _ []string, out string) (ExecResult, error) {
+				writeLand(t, out, pushedResult())
+				return ExecResult{}, nil
+			}
+			if first, err := h.m.Land(t.Context(), landReq(landCmd)); err != nil || first.Outcome != LandLanded {
+				t.Fatalf("first delivery: %+v %v", first, err)
+			}
+			h.restart(t)
+			switch lose {
+			case "run record":
+				if err := os.Remove(filepath.Join(h.dir, "run.json")); err != nil {
+					t.Fatal(err)
+				}
+			case "generation":
+				st := state0("https://github.com/acme/app")
+				st.Generation, st.Container = 4, "ir-x-g4"
+				b, _ := json.Marshal(st)
+				if err := os.WriteFile(filepath.Join(h.dir, "run.json"), b, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			case "receipt":
+				if err := os.Remove(filepath.Join(h.dir, "land", "7.json")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			q := landReq(landCmd)
+			q.Redelivery = true
+			res, err := h.m.Land(t.Context(), q)
+			if err != nil || res.Outcome != LandUncertain || res.Pushed || res.Receipt == nil || res.Receipt.Replayed {
+				t.Fatalf("redelivery: %+v %v", res, err)
+			}
+			if n := h.eng.execs.Load(); n != 1 {
+				t.Fatalf("%d execs, want the first delivery's only", n)
+			}
+			if n := h.tokens.Load(); n != 1 {
+				t.Fatalf("%d land tokens, want the first delivery's only", n)
+			}
+		})
+	}
+}
+
+// The controls: a first delivery to a host whose container is another generation is not run; a
+// redelivery whose receipt is intact replays the recorded land.
+func TestLandRedeliveryControls(t *testing.T) {
+	t.Parallel()
+	h := newLandHost(t, "https://github.com/acme/app")
+	h.eng.exec = func(_ context.Context, _ []string, out string) (ExecResult, error) {
+		writeLand(t, out, pushedResult())
+		return ExecResult{}, nil
+	}
+	q := landReq(landCmd)
+	g := 2
+	q.Generation = &g
+	if res, err := h.m.Land(t.Context(), q); err != nil || res.Outcome != LandNotRun {
+		t.Fatalf("first delivery, other generation: %+v %v", res, err)
+	}
+	if _, err := h.m.Land(t.Context(), landReq(landCmd)); err != nil {
+		t.Fatal(err)
+	}
+	h.restart(t)
+	again := landReq(landCmd)
+	again.Redelivery = true
+	res, err := h.m.Land(t.Context(), again)
+	if err != nil || res.Outcome != LandLanded || res.Receipt == nil || !res.Receipt.Replayed || h.eng.execs.Load() != 1 {
+		t.Fatalf("intact replay: %+v %v (execs %d)", res, err, h.eng.execs.Load())
+	}
+}

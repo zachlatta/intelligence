@@ -61,6 +61,11 @@ type LandRequest struct {
 	CommandID  string
 	Generation *int
 	Repo       string
+	// Redelivery: the server sent this command before (its delivery attempt is past the first). A
+	// host that has no receipt of it, no record of the run, or another container than the one it
+	// was granted for cannot tell whether the earlier delivery pushed: it reports the land
+	// uncertain, and never runs it or mints its token.
+	Redelivery bool
 }
 
 // Receipt states.
@@ -207,11 +212,24 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 		rb := b
 		return LandResult{Outcome: LandNotRun, Sha: q.Sha, Protocol: LandProtocol, Detail: why, Receipt: &rb}
 	}
+	// lost is a redelivery's answer when the host no longer has what the first delivery left: it
+	// may have pushed, and nothing here can say.
+	lost := func(why string, inFlight bool) LandResult {
+		rb := b
+		return LandResult{Outcome: LandUncertain, Sha: q.Sha, Protocol: LandProtocol, InFlight: inFlight, Receipt: &rb,
+			Detail: "this land was delivered before, and " + why + ": an earlier delivery may have pushed, and nothing ran again"}
+	}
 	r := m.get(q.RunID)
 	if r == nil {
+		if q.Redelivery {
+			return lost("the host has no record of the run any more", false), nil
+		}
 		return notRun("the run has no container on this host: nothing ran"), nil
 	}
 	if r.st.Repo == "" {
+		if q.Redelivery {
+			return lost("the run's record on this host has no repository", false), nil
+		}
 		return notRun(ErrNoCheckout.Error() + ": nothing ran"), nil
 	}
 	b.Container, b.Repo = r.st.Container, r.st.Repo
@@ -219,6 +237,10 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 		b.Generation = r.st.Generation
 	}
 	switch {
+	case q.Redelivery && q.Generation != nil && *q.Generation != r.st.Generation:
+		return lost(fmt.Sprintf("this host now runs the run's container generation %d, not %d", r.st.Generation, *q.Generation), false), nil
+	case q.Redelivery && q.Repo != "" && q.Repo != r.st.Repo:
+		return lost("this host's container is now of another repository", false), nil
 	case q.Generation != nil && *q.Generation != r.st.Generation:
 		return notRun(fmt.Sprintf("the land was granted for the run's container generation %d, and this host runs generation %d: nothing ran",
 			*q.Generation, r.st.Generation)), nil
@@ -227,6 +249,9 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 	}
 	dir := landReceiptDir(r)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
+		if q.Redelivery {
+			return lost("the host cannot reach its receipts ("+err.Error()+")", true), nil
+		}
 		return notRun("the host could not keep the land's receipt: " + err.Error()), nil
 	}
 	unlock, err := lockFile(ctx, filepath.Join(dir, strconv.FormatInt(q.RequestID, 10)+".lock"))
@@ -279,6 +304,13 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 			Detail: fmt.Sprintf("an earlier delivery of this land started on this host at %s and its outcome was never recorded: "+
 				"it may have pushed, and may still be running. Nothing ran again", rec.StartedAt.UTC().Format(time.RFC3339))}
 		return finish(rec.StartedAt, res), nil
+	}
+	if q.Redelivery {
+		// No receipt, yet the server sent it before: the first delivery's receipt is gone (or it
+		// never reached this host, which nothing here can tell apart). Record that, run nothing.
+		_ = os.Remove(filepath.Join(out, LandTokenName))
+		now := time.Now().UTC()
+		return finish(now, lost("this host has no receipt of it", true)), nil
 	}
 	started := time.Now().UTC()
 	if err := writeLandRecord(path, landRecord{Binding: b, State: landStarted, StartedAt: started}); err != nil {

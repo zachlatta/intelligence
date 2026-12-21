@@ -36,6 +36,9 @@ type Command struct {
 	CreatedAt      time.Time       `json:"createdAt,omitzero"`
 	ExpiresAt      time.Time       `json:"expiresAt,omitzero"`       // a host does not start a command after this
 	IdempotencyKey string          `json:"idempotencyKey,omitempty"` // stable across workflow start retries
+	// Attempt is which delivery of the command this is (1 the first; 0 from a server that does not
+	// say). A land delivered again never runs on a host that lost what the first left.
+	Attempt int `json:"attempt,omitempty"`
 }
 
 // CommandUpdate is a command's progress: running, then succeeded (with Result) or failed (with Error).

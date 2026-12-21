@@ -54,7 +54,8 @@ func (c Command) Finished() bool {
 }
 
 func (c Command) Wire() hostclient.Command {
-	return hostclient.Command{ID: c.ID, Kind: c.Kind, Args: c.Args, CreatedAt: c.CreatedAt, ExpiresAt: c.ExpiresAt, IdempotencyKey: c.IdempotencyKey}
+	return hostclient.Command{ID: c.ID, Kind: c.Kind, Args: c.Args, CreatedAt: c.CreatedAt, ExpiresAt: c.ExpiresAt, IdempotencyKey: c.IdempotencyKey,
+		Attempt: c.Attempts}
 }
 
 const commandColumns = `id::text, host, kind, args, status, result, error, attempts, created_at, expires_at, sent_at, started_at, finished_at, idempotency_key`

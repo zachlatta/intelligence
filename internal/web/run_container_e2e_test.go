@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -36,6 +37,8 @@ type fakeEngine struct {
 	dones map[string]chan struct{}
 	runs  map[string]string // container → run id
 	cpu   int64
+	// lands counts the `runner land` execs: a land delivered again must not run again.
+	lands atomic.Int32
 	// agentEnv is the environment each container's runner started its Paseo daemon, and so every
 	// agent, with: how an agent's pdw reaches PDW (through the runner's relay).
 	agentEnv map[string][]string // container → environment
@@ -183,6 +186,9 @@ func (f *fakeEngine) Exec(ctx context.Context, container, _, _ string, argv []st
 			return runner.ExecResult{}, err
 		}
 		return runner.ExecResult{ExitCode: code, Output: string(out)}, nil
+	}
+	if len(argv) > 2 && argv[2] == "land" {
+		f.lands.Add(1)
 	}
 	args := append([]string(nil), argv[2:]...)
 	for i, a := range args {

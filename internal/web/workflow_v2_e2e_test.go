@@ -41,6 +41,7 @@ type v2Rig struct {
 	w      *hostclient.Watcher
 	reg    *fleet.Registry
 	sched  *scheduler.Scheduler
+	cfg    runner.HostConfig // host-a's runner configuration: a restarted host client starts from it
 }
 
 func newV2Rig(t *testing.T) *v2Rig {
@@ -107,7 +108,7 @@ func newV2RigWith(t *testing.T, setup func(c *runner.HostConfig, bare string), o
 	t.Cleanup(m.Close)
 	return &v2Rig{t: t, d: d, h: h, key: key, repo: (&url.URL{Scheme: "file", Path: bare}).String(), daemon: daemon, state: state, copies: copies, tools: tools, eng: eng, m: m,
 		w: &hostclient.Watcher{RunContainers: m}, reg: fleet.New(d.Owner),
-		sched: &scheduler.Scheduler{DB: d.Owner, Launch: h.srv.wf.LaunchContainer, Logf: t.Logf}}
+		sched: &scheduler.Scheduler{DB: d.Owner, Launch: h.srv.wf.LaunchContainer, Logf: t.Logf}, cfg: cfg}
 }
 
 // workflow makes a V2 workflow of definition d and returns its id.

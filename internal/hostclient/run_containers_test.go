@@ -152,8 +152,15 @@ func TestRunContainerCommandsExecute(t *testing.T) {
 	}
 	_, err = w.Execute(t.Context(), Command{ID: "c8", Kind: RunContainerLandKind, Args: json.RawMessage(`{"runId":"` + rcRun + `","sha":"` + sha +
 		`","requestId":4,"generation":0,"repo":"https://github.com/acme/app"}`)})
-	if q := f.landReqs[1]; err != nil || q.CommandID != "c8" || q.Generation == nil || *q.Generation != 0 || q.Repo != "https://github.com/acme/app" {
+	if q := f.landReqs[1]; err != nil || q.CommandID != "c8" || q.Generation == nil || *q.Generation != 0 || q.Repo != "https://github.com/acme/app" ||
+		q.Redelivery {
 		t.Fatalf("bound land request %+v %v", q, err)
+	}
+	// The second delivery of a command says so.
+	_, err = w.Execute(t.Context(), Command{ID: "c8", Kind: RunContainerLandKind, Attempt: 2, Args: json.RawMessage(`{"runId":"` + rcRun + `","sha":"` + sha +
+		`","requestId":4,"generation":0}`)})
+	if q := f.landReqs[2]; err != nil || !q.Redelivery {
+		t.Fatalf("redelivered land request %+v %v", q, err)
 	}
 	if _, err := w.Execute(t.Context(), Command{ID: "c9", Kind: RunContainerLandKind, Args: json.RawMessage(`{"runId":"` + rcRun + `","sha":"` + sha +
 		`","requestId":5,"generation":-1}`)}); err == nil {

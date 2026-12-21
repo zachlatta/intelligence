@@ -66,6 +66,10 @@ const (
 	// the server cannot take as a land, or none at all from a host that received the command). It is
 	// never landed and never retried on its own.
 	landUncertain = "uncertain"
+	// landEquivalent: the base branch already has every change of the commit, from other commits
+	// (runner.LandEquivalent). Nothing was pushed, and landing again would only say so again: the
+	// run's checkout is reset to the base branch instead, which the delivery check accepts.
+	landEquivalent = "equivalent"
 )
 
 func onLandStep(r run) bool {
@@ -744,6 +748,12 @@ func (e *Engine) finishLand(ctx context.Context, c fleet.Command, res hostclient
 				"pushed nothing. Run intelligence workflow land --run %s again to retry it.", shortSha(q.Sha), strings.TrimSpace(detail), r.ID), nil)
 		case landUncertain:
 			return e.sendInput(ctx, tx, r, "message", "Land outcome unknown", uncertainMessage(r, q), nil)
+		case landEquivalent:
+			base := "main"
+			if l != nil && runner.ValidBranch(l.Branch) {
+				base = l.Branch
+			}
+			return e.sendInput(ctx, tx, r, "message", "Already on the base branch", equivalentMessage(r, q, base), nil)
 		}
 		return e.sendBackFromLand(ctx, tx, r, q)
 	})
@@ -900,6 +910,23 @@ type landVerdict struct {
 // (landed apart from its base, with that range). Anything else that may have pushed is uncertain:
 // never landed, and never "nothing was pushed".
 func judgeLand(c fleet.Command, q landRequest, args hostclient.RunContainerLandArgs, l *runner.LandResult) landVerdict {
+	v := judgeLandResult(c, q, args, l)
+	// A command the server sent more than once may have pushed on an earlier delivery. An answer
+	// that nothing was pushed holds only for a command never sent, or as the host's recorded answer
+	// to its first delivery (a replay of its receipt): any other is uncertain.
+	if c.Attempts > 1 && (v.status == landFailed || v.status == landEquivalent) {
+		sentNever := l == nil && c.SentAt.IsZero()
+		recorded := l != nil && l.Receipt != nil && l.Receipt.Replayed
+		if !sentNever && !recorded {
+			return landVerdict{status: landUncertain, detail: fmt.Sprintf("this land was delivered %d times, and the answer that nothing was "+
+				"pushed is not the host's record of its first delivery (%s): an earlier delivery may have pushed", c.Attempts,
+				strings.TrimSpace(v.detail))}
+		}
+	}
+	return v
+}
+
+func judgeLandResult(c fleet.Command, q landRequest, args hostclient.RunContainerLandArgs, l *runner.LandResult) landVerdict {
 	yes, no := true, false
 	unsure := func(why string) landVerdict { return landVerdict{status: landUncertain, detail: why} }
 	if l == nil {
@@ -985,7 +1012,9 @@ func judgeLand(c fleet.Command, q landRequest, args hostclient.RunContainerLandA
 		return landVerdict{status: runner.LandConflict, detail: l.Conflict, pushed: &no}
 	case runner.LandChecksFailed, runner.LandPublicFailed:
 		return landVerdict{status: l.Outcome, detail: failedChecksText(l), pushed: &no}
-	case runner.LandPushFailed, runner.LandEquivalent, runner.LandNotRun:
+	case runner.LandEquivalent:
+		return landVerdict{status: landEquivalent, detail: l.Detail, pushed: &no}
+	case runner.LandPushFailed, runner.LandNotRun:
 		return landVerdict{status: landFailed, detail: l.Detail, pushed: &no}
 	case runner.LandUncertain:
 		return landVerdict{status: landUncertain, detail: l.Detail, holdLease: l.InFlight}
@@ -996,9 +1025,22 @@ func judgeLand(c fleet.Command, q landRequest, args hostclient.RunContainerLandA
 // uncertainMessage tells r's orchestrator its land q may or may not have pushed.
 func uncertainMessage(r run, q landRequest) string {
 	return fmt.Sprintf("Landing %s may or may not have pushed: %s\n\nThe land service will not retry it on its own, and no deploy was "+
-		"verified for it. Check the base branch yourself (git fetch origin, then git log origin/<base branch>) for this change. If it is there "+
-		"and you can tell it is this run's, carry on with the rest of this step and check its deploy as the step says; if you cannot tell, ask "+
-		"Zach with intelligence workflow ask --run %s (blocked by: other) with what you found. Running intelligence workflow land --run %s "+
-		"again asks for a new land: it pushes only what the base branch lacks, and says so when it already has the change.",
+		"verified for it. The run cannot leave this step until a land accounts for its commits, so find out with a new land: run "+
+		"intelligence workflow land --run %s (it waits for the repository's land lease, and pushes only what the base branch lacks). "+
+		"Its message says where the work is: landed (the base branch has this commit, or it just pushed it), or already on the base branch "+
+		"as other commits (an earlier push of this land, rebased), with how to finish from there. Never push yourself. If what it says "+
+		"does not match what this run did, ask Zach with intelligence workflow ask --run %s (blocked by: other) with what you found.",
 		shortSha(q.Sha), strings.TrimSpace(q.Detail), r.ID, r.ID)
+}
+
+// equivalentMessage tells r's orchestrator the base branch already has every change of q's commit,
+// and how to finish: the checkout reset to the base branch has nothing left to deliver.
+func equivalentMessage(r run, q landRequest, base string) string {
+	return fmt.Sprintf("%s already has every change of %s, from other commits: this land pushed nothing, and landing it again would "+
+		"only find the same. That is what an earlier push of this run's land looks like (rebased, so its commits differ), or the same "+
+		"change from another run.\n\nCheck that origin/%s holds what this step should deliver (git fetch origin, then git log and git diff "+
+		"against origin/%s). If it does, make the checkout match it, so the run has nothing left to deliver: git fetch origin, then "+
+		"git reset --hard origin/%s. Then carry on with the rest of this step (check its deploy yourself: this land verified none), and "+
+		"intelligence workflow next --run %s. If it does not, ask Zach with intelligence workflow ask --run %s (blocked by: other) with what "+
+		"you found.\n\n%s", base, shortSha(q.Sha), base, base, base, r.ID, r.ID, strings.TrimSpace(q.Detail))
 }

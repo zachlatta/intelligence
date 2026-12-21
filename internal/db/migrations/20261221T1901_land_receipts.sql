@@ -10,7 +10,7 @@
 
 ALTER TABLE repo_land_requests DROP CONSTRAINT IF EXISTS repo_land_requests_status_check;
 ALTER TABLE repo_land_requests ADD CONSTRAINT repo_land_requests_status_check CHECK (status IN
-    ('waiting', 'landing', 'landed', 'conflict', 'checks_failed', 'public_failed', 'failed', 'canceled', 'uncertain'));
+    ('waiting', 'landing', 'landed', 'conflict', 'checks_failed', 'public_failed', 'failed', 'canceled', 'uncertain', 'equivalent'));
 
 ALTER TABLE repo_land_requests
     ADD COLUMN pushed          boolean,
@@ -23,7 +23,7 @@ ALTER TABLE repo_land_requests
     ADD COLUMN receipt         jsonb,
     ADD CONSTRAINT repo_land_requests_pushed_range CHECK (pushed IS NOT TRUE OR (status = 'landed' AND land_range = base_sha || '..' || landed_sha));
 
-COMMENT ON COLUMN repo_land_requests.status IS 'waiting (for the lease), landing (holds it), landed, conflict, checks_failed, public_failed (sent back to Build unless asked too often), failed (nothing was pushed: run land again), uncertain (the push may have happened and nothing proves it: check the base branch) or canceled (the run left its land step)';
+COMMENT ON COLUMN repo_land_requests.status IS 'waiting (for the lease), landing (holds it), landed, conflict, checks_failed, public_failed (sent back to Build unless asked too often), failed (nothing was pushed: run land again), equivalent (the base branch already has every change, from other commits: nothing was pushed; the run resets its checkout to the base branch), uncertain (the push may have happened and nothing proves it: check the base branch) or canceled (the run left its land step)';
 COMMENT ON COLUMN repo_land_requests.pushed IS 'true: the remote reported this land''s own push of landed_sha; false: this land pushed nothing (a landed one: the base branch already had the commit); NULL: not known (uncertain, or a request from before receipts)';
 COMMENT ON COLUMN repo_land_requests.branch IS 'the base branch the land ran on (NULL before receipts)';
 COMMENT ON COLUMN repo_land_requests.land_range IS 'base_sha..landed_sha: what the land pushed and its public checks read ('''' none; NULL before receipts)';
