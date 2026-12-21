@@ -5197,9 +5197,8 @@ turn settling asks for the next as soon as it is due:
   a one-line note stands in for it and it reaches the model once; it stays when the turn could not
   write it there, or when the bot has a file that stops the agent loading it, written there this
   turn or not: Claude Code's `CLAUDE.md` or `CLAUDE.local.md`, Codex's `AGENTS.override.md`), an
-  index of its own skills,
-  pages and recent memory, the rules (its memory, skills
-  and pages stay in its own files; shared skills only through `pdw call skills__skill_search` and
+  index of its own skills, pages and recent memory, the rules (its memory, skills and pages stay
+  in its own files; shared skills only through `pdw call skills__skill_search` and
   `skills__skill_read`, never `skill_write`, `skill_edit` or `skill_delete`), the `intelligence
   bot` commands, then the turn: the thread's new messages, or the routine's instructions (and what
   its gate said) with the `HEARTBEAT_OK` / `NO_REPLY` convention. Its rules also say to read

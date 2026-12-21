@@ -74,9 +74,9 @@ type BotFile struct {
 }
 
 // BotTurnStartArgs start a bot's turn: its Files are written into its directory (and its other
-// workspace files and instruction shadows there removed), then ReuseAgentID, the bot's warm agent, gets TurnPrompt, unless
-// the turn is isolated, the agent is gone or errored, or it runs another provider or model; else
-// a new agent starts there with Prompt (the whole bot prompt).
+// workspace files and instruction shadows there removed), then ReuseAgentID, the bot's warm
+// agent, gets TurnPrompt, unless the turn is isolated, the agent is gone or errored, or it runs
+// another provider or model; else a new agent starts there with Prompt (the whole bot prompt).
 type BotTurnStartArgs struct {
 	BotID           string            `json:"botId"`
 	TurnID          string            `json:"turnId"`
