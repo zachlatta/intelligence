@@ -591,6 +591,14 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 			args.Files = append(args.Files, f.BotFile)
 			base[f.Path] = f.sum
 		}
+		// Only the files written into the directory are the agent's to load: the whole prompt
+		// carries one that was left out.
+		in.InDirectory = map[string]bool{}
+		for p := range base {
+			in.InDirectory[p] = true
+		}
+		system, _ = BuildPrompt(in)
+		args.Prompt = system + "\n" + turn
 		// The warm agent a turn continues: a chat turn, its thread's last chat turn's (so a routine,
 		// on another model or not, never takes a thread's agent away from it); a routine sharing the
 		// bot's session, the bot's last turn's.

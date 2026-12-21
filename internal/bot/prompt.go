@@ -24,17 +24,42 @@ const (
 	gateDataBudget     = 4000
 )
 
-// runtimeLoadedFiles are the bot files each provider's agent loads by itself from its working
-// directory, the bot's directory on a host or in a container, as its project instructions:
-// Antigravity's workspace rules (the model sees AGENTS.md as a <RULE[...AGENTS.md]>), Claude Code's
-// project instructions (AGENTS.md where there is no CLAUDE.md, and a bot's directory has none: it
-// is not a bot file) and Codex's project docs. The prompt leaves them out: that copy is the one the
-// agent treats as its instructions, and it is cut far later than the prompt's (Antigravity at 24 KB,
-// Codex at 32 KiB). Any other provider gets them in the prompt.
-var runtimeLoadedFiles = map[string][]string{
-	"antigravity": {"AGENTS.md"},
-	"claude":      {"AGENTS.md"},
-	"codex":       {"AGENTS.md"},
+// runtimeLoadedFiles are the bot files each provider's agent loads by itself, as its project
+// instructions, from its working directory: the bot's directory, on a host or in a container. Each
+// is loaded unless one of its shadows is there too:
+//   - Antigravity loads AGENTS.md as a workspace rule (the model sees it as <RULE[...AGENTS.md]>).
+//     It loads a GEMINI.md there as a rule of its own, beside AGENTS.md, not instead of it.
+//   - Claude Code loads AGENTS.md only where there is no CLAUDE.md and no CLAUDE.local.md, both of
+//     which a bot's files may hold.
+//   - Codex loads AGENTS.override.md instead of AGENTS.md when there is one.
+//
+// The prompt leaves such a file out: the agent's copy is the one it treats as its instructions,
+// and is cut far later than the prompt's (Antigravity at 24 KB, Codex at 32 KiB). Any other
+// provider, or a shadowed file, gets it in the prompt.
+var runtimeLoadedFiles = map[string][]struct {
+	path    string
+	shadows []string
+}{
+	"antigravity": {{path: "AGENTS.md"}},
+	"claude":      {{path: "AGENTS.md", shadows: []string{"CLAUDE.md", "CLAUDE.local.md"}}},
+	"codex":       {{path: "AGENTS.md", shadows: []string{"AGENTS.override.md"}}},
+}
+
+// runtimeLoads says whether the turn's agent loads bot file path by itself from its directory.
+func (in PromptInput) runtimeLoads(path string) bool {
+	inDir := func(p string) bool {
+		if in.InDirectory != nil {
+			return in.InDirectory[p]
+		}
+		_, ok := in.Files[p]
+		return ok
+	}
+	for _, f := range runtimeLoadedFiles[in.Provider] {
+		if f.path == path {
+			return inDir(path) && !slices.ContainsFunc(f.shadows, inDir)
+		}
+	}
+	return false
 }
 
 // Quiet tokens: a routine turn whose final answer is one of these posts nothing.
@@ -61,17 +86,20 @@ type PromptInput struct {
 	Turn Turn
 	// Provider is the provider the turn's agent runs on: a bot file its agent loads by itself
 	// (runtimeLoadedFiles) is left out of the prompt, so it reaches the model once.
-	Provider   string
-	Files      map[string]string // the bot's files by path
-	Messages   []Message         // a chat (or resumed goal) turn's new messages, oldest first
-	History    []Message         // the thread's messages before them, oldest first (threadHistory)
-	Roster     []RosterEntry     // live account bots, populated when Bot.Primary is true
-	Routine    *Routine          // a routine turn's routine
-	GateSum    string            // what its gate said, when it woke the agent
-	GateData   json.RawMessage
-	OpenGoals  []Goal      // this bot's currently open goals (prevents duplicates)
-	Goal       *Goal       // active goal for a goal turn
-	GoalEvents []GoalEvent // recent events for Goal, newest first
+	Provider string
+	Files    map[string]string // the bot's files by path
+	// InDirectory are the bot files written into the agent's directory for the turn (nil: all of
+	// Files): only those can be loaded by the agent, or shadow one it loads.
+	InDirectory map[string]bool
+	Messages    []Message     // a chat (or resumed goal) turn's new messages, oldest first
+	History     []Message     // the thread's messages before them, oldest first (threadHistory)
+	Roster      []RosterEntry // live account bots, populated when Bot.Primary is true
+	Routine     *Routine      // a routine turn's routine
+	GateSum     string        // what its gate said, when it woke the agent
+	GateData    json.RawMessage
+	OpenGoals   []Goal      // this bot's currently open goals (prevents duplicates)
+	Goal        *Goal       // active goal for a goal turn
+	GoalEvents  []GoalEvent // recent events for Goal, newest first
 }
 
 // BuildPrompt is the turn's prompts: system, the whole bot prompt a new agent starts with (its
@@ -97,7 +125,7 @@ func BuildPrompt(in PromptInput) (system, turn string) {
 		if !ok || strings.TrimSpace(content) == "" {
 			continue
 		}
-		if slices.Contains(runtimeLoadedFiles[in.Provider], f.path) {
+		if in.runtimeLoads(f.path) {
 			fmt.Fprintf(&b, "\n## %s\n\nYour agent loaded it from your directory as its project instructions: it is not repeated here.\n", f.path)
 			continue
 		}

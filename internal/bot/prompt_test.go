@@ -1,6 +1,8 @@
 package bot
 
 import (
+	"maps"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -177,47 +179,104 @@ func TestPromptSharedVsLocalSkillsAndProvenance(t *testing.T) {
 	}
 }
 
-// runtimeInstructionFiles are the bot files each provider's agent loads by itself from its
-// working directory (the bot's directory, on a host or in a container) as project instructions:
-// Antigravity's workspace rules (AGENTS.md, shown to the model as a <RULE[...AGENTS.md]>), Claude
-// Code's project instructions (AGENTS.md where there is no CLAUDE.md, and a bot's directory never
-// has one) and Codex's project docs (AGENTS.md). A provider not listed loads none of them.
-var runtimeInstructionFiles = map[string][]string{
-	"antigravity": {"AGENTS.md"},
-	"claude":      {"AGENTS.md"},
-	"codex":       {"AGENTS.md"},
-	"example":     nil,
-	"":            nil,
+// runtimeLoads is what each provider's agent loads by itself, as project instructions, from its
+// working directory (the bot's directory, on a host or in a container), given the files there:
+//   - Antigravity: every GEMINI.md and AGENTS.md, each as its own <RULE[...]> (a probe with both
+//     saw both: GEMINI.md does not stand in for AGENTS.md);
+//   - Claude Code: CLAUDE.md and CLAUDE.local.md, and AGENTS.md only where there is neither (probes
+//     of Claude Code 2.1.345 with AGENTS.md alone, beside CLAUDE.md and beside CLAUDE.local.md);
+//   - Codex: AGENTS.override.md where there is one, else AGENTS.md.
+//
+// Any other provider loads none of them.
+func runtimeLoads(provider string, inDir map[string]bool) []string {
+	var out []string
+	has := func(p string) bool { return inDir[p] }
+	switch provider {
+	case "antigravity":
+		for _, p := range []string{"GEMINI.md", "AGENTS.md"} {
+			if has(p) {
+				out = append(out, p)
+			}
+		}
+	case "claude":
+		for _, p := range []string{"CLAUDE.md", "CLAUDE.local.md"} {
+			if has(p) {
+				out = append(out, p)
+			}
+		}
+		if !has("CLAUDE.md") && !has("CLAUDE.local.md") && has("AGENTS.md") {
+			out = append(out, "AGENTS.md")
+		}
+	case "codex":
+		if has("AGENTS.override.md") {
+			out = append(out, "AGENTS.override.md")
+		} else if has("AGENTS.md") {
+			out = append(out, "AGENTS.md")
+		}
+	}
+	return out
 }
 
 // Each of a bot's instruction files reaches the model exactly once per turn, on every provider
 // and runtime: in the composed prompt, unless the provider's agent already loads it from the
-// bot's directory as its instructions, which is the copy kept.
+// bot's directory as its instructions, which is the copy kept. A bot file that stops the agent
+// loading AGENTS.md (Claude's CLAUDE.md, Codex's AGENTS.override.md), or an AGENTS.md the turn
+// could not write into the directory, keeps AGENTS.md in the prompt.
 func TestPromptSendsEachBotInstructionFileOnce(t *testing.T) {
 	t.Parallel()
-	files := map[string]string{
+	identity := map[string]string{
 		"SOUL.md":   "Soul marker: speak plainly and keep promises.",
 		"AGENTS.md": "Agents marker: always check the queue before answering.\n\n## Example rules\n\n- one\n- two",
 		"USER.md":   "User marker: the owner prefers short answers.",
 		"MEMORY.md": "Memory marker: the weekly report goes out on Mondays.",
 	}
-	for provider, loaded := range runtimeInstructionFiles {
-		for _, runtime := range []string{RuntimePaseo, RuntimeContainer} {
-			system, turn := BuildPrompt(PromptInput{
-				Bot:      Bot{ID: "11111111-2222-4333-8444-555555555555", Slug: "example-bot", Name: "Example Bot", Runtime: runtime},
-				Turn:     Turn{ID: "66666666-7777-4888-9999-000000000000", Kind: "message"},
-				Provider: provider,
-				Files:    files,
-				Messages: []Message{{ID: 1, Role: "user", Body: "Hello"}},
-			})
-			// What the model sees on a new agent's turn: the prompt, plus what the runtime loads.
-			seen := system + "\n" + turn
-			for _, f := range loaded {
-				seen += "\n" + files[f]
-			}
-			for path, content := range files {
-				if n := strings.Count(seen, content); n != 1 {
-					t.Errorf("provider %q, runtime %s: %s reaches the model %d times, want once", provider, runtime, path, n)
+	cases := []struct {
+		name     string
+		extra    map[string]string // other bot files in the directory
+		notSent  []string          // bot files the turn did not write into the directory
+		agentsIn map[string]bool   // providers whose prompt must carry AGENTS.md
+	}{
+		{name: "identity files only", agentsIn: map[string]bool{"example": true, "": true}},
+		{name: "a CLAUDE.md", extra: map[string]string{"CLAUDE.md": "Claude file marker."},
+			agentsIn: map[string]bool{"claude": true, "example": true, "": true}},
+		{name: "a CLAUDE.local.md", extra: map[string]string{"CLAUDE.local.md": "Claude local marker."},
+			agentsIn: map[string]bool{"claude": true, "example": true, "": true}},
+		{name: "an AGENTS.override.md", extra: map[string]string{"AGENTS.override.md": "Override marker."},
+			agentsIn: map[string]bool{"codex": true, "example": true, "": true}},
+		{name: "a GEMINI.md", extra: map[string]string{"GEMINI.md": "Gemini file marker."},
+			agentsIn: map[string]bool{"example": true, "": true}},
+		{name: "AGENTS.md not written", notSent: []string{"AGENTS.md"},
+			agentsIn: map[string]bool{"antigravity": true, "claude": true, "codex": true, "example": true, "": true}},
+	}
+	for _, c := range cases {
+		files := maps.Clone(identity)
+		maps.Copy(files, c.extra)
+		inDir := map[string]bool{}
+		for p := range files {
+			inDir[p] = !slices.Contains(c.notSent, p)
+		}
+		for _, provider := range []string{"antigravity", "claude", "codex", "example", ""} {
+			for _, runtime := range []string{RuntimePaseo, RuntimeContainer} {
+				system, turn := BuildPrompt(PromptInput{
+					Bot:         Bot{ID: "11111111-2222-4333-8444-555555555555", Slug: "example-bot", Name: "Example Bot", Runtime: runtime},
+					Turn:        Turn{ID: "66666666-7777-4888-9999-000000000000", Kind: "message"},
+					Provider:    provider,
+					Files:       files,
+					InDirectory: inDir,
+					Messages:    []Message{{ID: 1, Role: "user", Body: "Hello"}},
+				})
+				// What the model sees on a new agent's turn: the prompt, plus what the runtime loads.
+				seen := system + "\n" + turn
+				for _, f := range runtimeLoads(provider, inDir) {
+					seen += "\n" + files[f]
+				}
+				for path, content := range identity {
+					if n := strings.Count(seen, content); n != 1 {
+						t.Errorf("%s, provider %q, runtime %s: %s reaches the model %d times, want once", c.name, provider, runtime, path, n)
+					}
+				}
+				if got := strings.Contains(system, identity["AGENTS.md"]); got != c.agentsIn[provider] {
+					t.Errorf("%s, provider %q, runtime %s: AGENTS.md in the prompt = %v, want %v", c.name, provider, runtime, got, c.agentsIn[provider])
 				}
 			}
 		}
