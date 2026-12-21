@@ -5625,6 +5625,11 @@ and CI run them via `make lint` (`LINT_TESTS`, without `-race`: they only read f
 Docker image build runs `go test -tags=lint -count=1 ./...`. `make test` skips `make lint`, the
 type check and gofmt + `go vet` when their inputs' bytes match a run that passed
 (`scripts/skip-unchanged`, keyed in the Git directory); `make test-full` and CI always run them.
+On hosts with at least eight CPUs, `make test-full` splits the web package into two
+processes under the same lease. They share the original parallel-test budget.
+Use `make test-full WEB_GROUPS=1` for a single process. For one group, use
+`make test-pkg PKG=./internal/web` with `GOFLAGS='-run=^Test[A-L]'` or
+`GOFLAGS='-skip=^Test[A-L]'`. The ordinary cached run stays in one process.
 Tests keep their scratch in `t.TempDir()`: one that writes under the repository's `.factory-scratch/`
 changes a directory other tests' cache entries recorded, so they would re-run every time.
 

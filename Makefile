@@ -63,8 +63,10 @@ fmt-vet:
 
 # Forced uncached full run (pre-land / CI): identical flags plus -count=1, and every check runs
 # (INTELLIGENCE_NO_SKIP: scripts/skip-unchanged never skips; CI never skips either).
+# Split the web race binary only for uncached runs on larger hosts.
+WEB_GROUPS := $(if $(filter 8 9 10 11 12,$(GO_TEST_PARALLEL)),2,1)
 test-full:
-	scripts/with-test-capacity env INTELLIGENCE_NO_SKIP=1 $(MAKE) -j$(TEST_JOBS) test-suite GO_TEST_FLAGS="$(GO_TEST_FLAGS) -count=1"
+	scripts/with-test-capacity env INTELLIGENCE_NO_SKIP=1 INTELLIGENCE_WEB_GROUPS=$(WEB_GROUPS) $(MAKE) -j$(TEST_JOBS) test-suite GO_TEST_FLAGS="$(GO_TEST_FLAGS) -count=1"
 
 # Repo-wide lint checks (hygiene scan, tracked/outgoing agent output, doc comments, server clock
 # formatting, dbtest template/parallel checks, GNU-only options in scripts tests run, CI running the
