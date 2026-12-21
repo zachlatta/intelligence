@@ -5675,6 +5675,11 @@ make run        # http://localhost:8080 (needs DATABASE_URL and READONLY_DATABAS
 
 With at least six CPUs available, the local race suite starts alongside the serial checks
 under one capacity lease, with one race package per two CPUs up to six packages. Both must pass. Use `TEST_JOBS=1` to run them sequentially.
+When Bun is present, both jobs share one `node_modules/.installed` prerequisite
+(`bun install --frozen-lockfile --ignore-scripts`), so `happy-dom` and TypeScript are installed once
+before either starts and a failed install stops the suite before either runs. Without Bun on a
+development host, type-checking and Bun browser tests remain optional; CI and the image build
+require them.
 The race suite starts long packages first and includes every package matched by `./...`.
 
 The V2 rehearsal (`TestV2Rehearsal` in `internal/web`) is skipped unless
@@ -5842,10 +5847,11 @@ when a script such as `WORKFLOW_MAP_SCRIPT` is set, still drive a real browser t
 
 `make typecheck` needs [Bun](https://bun.sh) to install the toolchain (`bun install
 --frozen-lockfile --ignore-scripts` into the git-ignored `node_modules/`); after that Node also
-runs it. `make test` runs it first wherever Bun or the installed toolchain is present and skips
-it otherwise. CI and the image build always run it: CI before `make test`, and the image build
-in a `typecheck` stage that the test stage needs, so a type error fails the build and nothing
-deploys.
+runs it. When Bun is present, `make test` and `make test-full` install `node_modules/.installed`
+once before either `test-race` or `test-checks` starts, and run `typecheck` wherever Bun or the
+installed toolchain is present (skipping it otherwise on development hosts). CI and the image build
+always run it: CI before `make test`, and the image build in a `typecheck` stage that the test stage
+needs, so a type error fails the build and nothing deploys.
 
 **Supply chain.** The repository is public, so the toolchain is pinned end to end:
 

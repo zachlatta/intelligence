@@ -25,7 +25,7 @@ GO_TEST_FLAGS := -race -trimpath -vet=off -ldflags='-s -w' -p $(GO_TEST_P) -para
 # Repo-wide walk checks live behind the lint build tag so editing a single package does not bust
 # unrelated packages in go test ./..., while make lint / make test / CI still run every check
 # (TestMakeLintRunsEveryLintTest fails when a lint-tagged test is missing here).
-LINT_TESTS := ^(TestLocalRaceSuiteStartsSlowPackagesFirst|TestRepositoryIsClean|TestRepositoryTracksNoAgentOutput|TestOutgoingCommitsAddNoAgentOutput|TestDockerTypecheckStageCopiesEveryTSConfig|TestBrowserTestsDoNotShellOutToNode|TestNoRestatingDocComments|TestNoServerFormattedClockTimes|TestNoTestWritesScratchInsideTheRepository|TestMakeLintRunsEveryLintTest|TestEveryDatabasePackageClonesATemplate|TestEveryDatabasePackageTestRunsInParallel|TestScriptsUnderTestUseNoGNUOnlyOptions|TestCIRunsTheDockerTestStage|TestDockerTestStagePostgresIsTunedLikeMakeTest|TestDockerTestStagePostgresAllocatesWithJemalloc|TestDockerTestStageMountsTheSource|TestDockerTypeCheckRunsBesideTheTests|TestDockerTestStageRunsTheSlowestPackagesFirst|TestDockerTestStageBuildsTheReleaseBinariesBesideTheTests|TestDockerReleaseBuildsLinuxAmd64Once|TestDockerTestsCompileLikeTheReleaseBinaries|TestDockerfilesPinBaseImagesByDigest|TestUnpinnedBaseImages|TestCIChecksBaseImageDriftWeekly)$$
+LINT_TESTS := ^(TestLocalRaceSuiteStartsSlowPackagesFirst|TestCleanCheckoutMakeTestInstallsBunDepsBeforeRaceAndChecks|TestRepositoryIsClean|TestRepositoryTracksNoAgentOutput|TestOutgoingCommitsAddNoAgentOutput|TestDockerTypecheckStageCopiesEveryTSConfig|TestBrowserTestsDoNotShellOutToNode|TestNoRestatingDocComments|TestNoServerFormattedClockTimes|TestNoTestWritesScratchInsideTheRepository|TestMakeLintRunsEveryLintTest|TestEveryDatabasePackageClonesATemplate|TestEveryDatabasePackageTestRunsInParallel|TestScriptsUnderTestUseNoGNUOnlyOptions|TestCIRunsTheDockerTestStage|TestDockerTestStagePostgresIsTunedLikeMakeTest|TestDockerTestStagePostgresAllocatesWithJemalloc|TestDockerTestStageMountsTheSource|TestDockerTypeCheckRunsBesideTheTests|TestDockerTestStageRunsTheSlowestPackagesFirst|TestDockerTestStageBuildsTheReleaseBinariesBesideTheTests|TestDockerReleaseBuildsLinuxAmd64Once|TestDockerTestsCompileLikeTheReleaseBinaries|TestDockerfilesPinBaseImagesByDigest|TestUnpinnedBaseImages|TestCIChecksBaseImageDriftWeekly)$$
 # The lint checks read files and run no concurrent code under test, so they skip -race (3-4x faster).
 LINT_FLAGS = $(filter-out -race,$(GO_TEST_FLAGS))
 
@@ -40,6 +40,12 @@ test:
 TEST_JOBS := $(shell if [ "$(NPROC)" -ge 6 ]; then echo 2; else echo 1; fi)
 # Start long packages first, as in the image build. Go deduplicates ./... .
 TEST_PACKAGES := ./internal/web ./internal/runner ./internal/db ./internal/dbtest ./internal/devbox ./deploy/devbox ./internal/preflight ./...
+BUN := $(shell command -v bun 2>/dev/null)
+# Share one frozen, script-free install prerequisite across test-race and test-checks when Bun is
+# present so neither job starts before happy-dom and TypeScript are installed, and -j2 never runs
+# duplicate or concurrent installs. Without Bun on dev hosts, both stay optional.
+WEB_DEPS := $(if $(BUN),node_modules/.installed)
+TYPECHECK_DEPS := $(if $(or $(BUN),$(wildcard node_modules/.installed)),node_modules/.installed)
 
 test-suite: test-race test-checks
 
@@ -47,7 +53,7 @@ test-checks: typecheck-if-available
 	scripts/skip-unchanged fmt-vet ':(glob)**/*.go' go.mod go.sum Makefile -- $(MAKE) --no-print-directory fmt-vet
 	$(MAKE) --no-print-directory lint
 
-test-race:
+test-race: $(WEB_DEPS)
 	@if [ -n "$$TEST_DATABASE_URL" ]; then \
 		$(GO_TEST_ENV) go test $(GO_TEST_FLAGS) $(TEST_PACKAGES); \
 	else \
@@ -124,16 +130,17 @@ hooks:
 # Type-check internal/web's browser scripts with TypeScript 7 (package.json pins it, bun.lock pins
 # its hashes). Errors not in internal/web/typecheck-baseline.json fail; so do fixed ones, until the
 # baseline shrinks with them (make typecheck-baseline). Runs under Bun, or Node once installed.
-JS_RUNTIME := $(shell command -v bun || command -v node)
+JS_RUNTIME := $(or $(BUN),$(shell command -v node 2>/dev/null))
 
 # Skipped when no TypeScript/JavaScript input changed since a passing run (scripts/skip-unchanged);
 # CI and make test-full always run it.
 TYPECHECK_INPUTS := ':(glob)internal/web/**/*.js' ':(glob)internal/web/**/*.ts' ':(glob)internal/web/**/*.mjs' \
 	':(glob)tsconfig*.json' internal/web/typecheck-baseline.json scripts/typecheck.mjs package.json bun.lock
+TYPECHECK_CMD := scripts/skip-unchanged typecheck $(TYPECHECK_INPUTS) --file node_modules/typescript/package.json -- $(JS_RUNTIME) scripts/typecheck.mjs
 
 typecheck: node_modules/.installed
 	@test -n "$(JS_RUNTIME)" || { echo "typecheck needs Bun (or Node): https://bun.sh"; exit 1; }
-	scripts/skip-unchanged typecheck $(TYPECHECK_INPUTS) --file node_modules/typescript/package.json -- $(JS_RUNTIME) scripts/typecheck.mjs
+	$(TYPECHECK_CMD)
 
 typecheck-baseline: node_modules/.installed
 	$(JS_RUNTIME) scripts/typecheck.mjs --update
@@ -162,9 +169,10 @@ node_modules/.installed: package.json bun.lock
 
 # make test type-checks too where Bun is installed or the toolchain already is; CI and the image
 # build always do (they run make typecheck themselves).
-typecheck-if-available:
-	@if command -v bun >/dev/null || [ -f node_modules/.installed ]; then \
-		$(MAKE) --no-print-directory typecheck; \
+typecheck-if-available: $(TYPECHECK_DEPS)
+	@if [ -n "$(BUN)" ] || [ -f node_modules/.installed ]; then \
+		test -n "$(JS_RUNTIME)" || { echo "typecheck needs Bun (or Node): https://bun.sh"; exit 1; }; \
+		$(TYPECHECK_CMD); \
 	else \
 		echo "typecheck skipped: no Bun on this host (CI and the image build run it)"; \
 	fi
