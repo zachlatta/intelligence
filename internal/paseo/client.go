@@ -367,13 +367,21 @@ type pageInfo struct {
 // Agents reads every unarchived agent and subscribes to their updates.
 func (c *Client) Agents(ctx context.Context) ([]Agent, error) { return c.agents(ctx, false) }
 
-// AgentsWithArchived is Agents with the archived agents the daemon still lists, so a sub-agent
-// that finished between two reads is not missed (a V2 run's agent sessions).
+// AgentsWithArchived reads every agent the daemon keeps, archived ones included, so a sub-agent
+// that finished between two reads is not missed (a V2 run's agent sessions). The daemon lists
+// archived agents only on a page whose own filter asks for them (filter.includeArchived), so
+// every page asks. It opens no subscription: a subscription takes its request's filter, and one
+// that included archived agents would push an archived agent as an update rather than a removal
+// to whatever reads Events.
 func (c *Client) AgentsWithArchived(ctx context.Context) ([]Agent, error) { return c.agents(ctx, true) }
 
 func (c *Client) agents(ctx context.Context, archived bool) ([]Agent, error) {
 	var out []Agent
-	err := c.fetchAll(ctx, "fetch_agents_request", "created_at", func(raw json.RawMessage) (pageInfo, error) {
+	q := fetchQuery{typ: "fetch_agents_request", sortKey: "created_at", subscribe: !archived}
+	if archived {
+		q.filter = map[string]any{"includeArchived": true}
+	}
+	err := c.fetchAll(ctx, q, func(raw json.RawMessage) (pageInfo, error) {
 		var p struct {
 			Entries  []struct{ Agent Agent } `json:"entries"`
 			PageInfo pageInfo                `json:"pageInfo"`
@@ -429,7 +437,7 @@ func (c *Client) AddProject(ctx context.Context, cwd string) (Project, error) {
 
 func (c *Client) Workspaces(ctx context.Context) ([]Workspace, error) {
 	var out []Workspace
-	err := c.fetchAll(ctx, "fetch_workspaces_request", "name", func(raw json.RawMessage) (pageInfo, error) {
+	err := c.fetchAll(ctx, fetchQuery{typ: "fetch_workspaces_request", sortKey: "name", subscribe: true}, func(raw json.RawMessage) (pageInfo, error) {
 		var p struct {
 			Entries  []Workspace `json:"entries"`
 			PageInfo pageInfo    `json:"pageInfo"`
@@ -443,18 +451,31 @@ func (c *Client) Workspaces(ctx context.Context) ([]Workspace, error) {
 	return out, err
 }
 
-// fetchAll reads every page in sortKey order (each fetch has its own keys: agents created_at,
-// workspaces name); only the first page opens a subscription.
-func (c *Client) fetchAll(ctx context.Context, typ, sortKey string, page func(json.RawMessage) (pageInfo, error)) error {
+// fetchQuery is one paged read: its request type, its sort key (each fetch has its own keys:
+// agents created_at, workspaces name), the filter every page sends (none when nil) and whether its
+// first page subscribes to updates.
+type fetchQuery struct {
+	typ, sortKey string
+	filter       map[string]any
+	subscribe    bool
+}
+
+// fetchAll reads every page of q in sort key order. Every page sends q's filter, as the daemon
+// filters each page by its own request; only the first page may open a subscription.
+func (c *Client) fetchAll(ctx context.Context, q fetchQuery, page func(json.RawMessage) (pageInfo, error)) error {
+	typ := q.typ
 	cursor := ""
 	for first := true; ; first = false {
-		req := map[string]any{"type": typ, "sort": []any{map[string]any{"key": sortKey, "direction": "asc"}}}
+		req := map[string]any{"type": typ, "sort": []any{map[string]any{"key": q.sortKey, "direction": "asc"}}}
 		p := map[string]any{"limit": pageLimit}
 		if cursor != "" {
 			p["cursor"] = cursor
 		}
 		req["page"] = p
-		if first {
+		if q.filter != nil {
+			req["filter"] = q.filter
+		}
+		if first && q.subscribe {
 			req["subscribe"] = map[string]any{}
 		}
 		var raw json.RawMessage

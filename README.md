@@ -1487,7 +1487,10 @@ each CLI behaves behind it.
   Every attempt of a
   request (a failover, a refreshed retry) and every WebSocket response keeps it. Every minute (the
   renewal loop's `Heartbeat`), at each checkpoint and before removal, the run's host reads the
-  agents of the run's own Paseo daemon, archived ones included, and sends the session each holds
+  agents of the run's own Paseo daemon, archived ones included (the daemon lists archived agents
+  only on a page whose own `fetch_agents_request` sets `filter.includeArchived`, so every page of
+  this read sets it; the read opens no update subscription, and the host's other agent reads ask
+  for unarchived agents only, as before), and sends the session each holds
   with its host key: `POST /api/v2/runs/{id}/container/agent-sessions {"container_id",
   "generation", "agents": [{"id", "parent", "provider", "session_id"}]}` (a report unchanged since
   the last one the server took is not sent). The run must be a container run placed on that host
@@ -1522,9 +1525,15 @@ each CLI behaves behind it.
     `gateway_requests`' own, by run or by login.
 
   Not covered: an agent that started and ended between two reads and was not kept archived by the
-  daemon, requests a CLI sends without a session id,
+  daemon, an agent the daemon's listing leaves out even with archived ones included (an internal
+  or background agent, one with no project placement, or a stored one whose provider the daemon
+  cannot load), agents past the report's 500, a report that failed (each is best-effort: the
+  next read sends it again while the container lasts, none after its removal), requests a CLI
+  sends without a session id,
   Antigravity (it sends no session id), V1 hosts' agents (no run agents are reported) and requests
-  made before this change. They are all `unknown`, never guessed.
+  made before this change. A host that predates `filter.includeArchived` on every page reported
+  no archived agent, so its runs' short-lived workers' calls stay `unknown`
+  (`session_not_reported`); nothing backfills them. They are all `unknown`, never guessed.
 
   **Upgrade order.** The server and the gateway deploy separately; deploy the server first (it adds
   the columns when it starts), then the gateway, then hosts. Any order keeps every request counted:

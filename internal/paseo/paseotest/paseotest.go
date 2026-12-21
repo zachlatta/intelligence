@@ -21,7 +21,8 @@ import (
 )
 
 // Daemon speaks the Paseo daemon's side of the protocol: hello, the three reads, paging,
-// subscriptions and pushed updates. Everything it was sent is recorded.
+// subscriptions and pushed updates. Everything it was sent is recorded. An agent listing honours
+// its page's archived filter, as the daemon does (listedAgents).
 type Daemon struct {
 	t     *testing.T
 	token string
@@ -433,7 +434,7 @@ func (f *Daemon) answer(c *websocket.Conn, msg map[string]any) {
 		f.write(c, session("get_providers_snapshot_response", map[string]any{"requestId": id, "entries": f.catalogLocked(),
 			"generatedAt": "2026-11-08T07:00:00.000Z"}))
 	case "fetch_agents_request":
-		entries, page := pageOf(f.agents, msg)
+		entries, page := pageOf(f.listedAgents(msg), msg)
 		for i := range entries {
 			entries[i] = map[string]any{"agent": entries[i], "project": map[string]any{}}
 		}
@@ -687,6 +688,31 @@ func (f *Daemon) pushLocked(typ string, payload map[string]any) {
 }
 
 // pageOf serves items in pages of the request's limit, with the next index as the cursor.
+// listedAgents is what a fetch_agents_request lists, as Paseo 0.21's daemon does: unarchived
+// agents only, unless that page's filter asks for archived ones (includeArchived, or archivedOnly
+// for archived ones alone). Each page is filtered by its own request, so a page that does not ask
+// lists none, whatever an earlier page asked. Agents archived with archive_agent_request follow
+// the rest, by id. Called with f.mu held.
+func (f *Daemon) listedAgents(msg map[string]any) []map[string]any {
+	filter, _ := msg["filter"].(map[string]any)
+	only := filter["archivedOnly"] == true
+	include := only || filter["includeArchived"] == true
+	out := []map[string]any{}
+	for _, a := range f.agents {
+		if archived := a["archivedAt"] != nil; archived && include || !archived && !only {
+			out = append(out, a)
+		}
+	}
+	if include {
+		for _, id := range slices.Sorted(maps.Keys(f.archivedAgents)) {
+			if a, ok := f.archivedAgents[id]; ok && a != nil && f.find(f.agents, id) < 0 {
+				out = append(out, a)
+			}
+		}
+	}
+	return out
+}
+
 func pageOf(items []map[string]any, msg map[string]any) ([]map[string]any, map[string]any) {
 	page, _ := msg["page"].(map[string]any)
 	limit := len(items)

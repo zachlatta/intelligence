@@ -133,6 +133,142 @@ func TestAgentsReadsEveryPageAndSubscribes(t *testing.T) {
 	}
 }
 
+// archivedAgent is a synthetic agent snapshot the daemon archived.
+func archivedAgent(id string) map[string]any {
+	a := paseotest.Agent(id, "w1", "closed")
+	a["archivedAt"] = "2026-11-08T12:00:00.000Z"
+	return a
+}
+
+// TestAgentsWithArchivedAsksEveryPageForArchivedAgents: the daemon lists archived agents only on a
+// page whose own filter asks for them, so the inclusive read asks on every page, and an archived
+// agent on a later page is read too.
+func TestAgentsWithArchivedAsksEveryPageForArchivedAgents(t *testing.T) {
+	t.Parallel()
+	f := paseotest.New(t, token)
+	var snaps []map[string]any
+	archived := map[string]bool{}
+	for i := range 450 {
+		id := fmt.Sprintf("a%03d", i)
+		if i == 7 || i == 230 || i == 440 { // one on each page
+			snaps = append(snaps, archivedAgent(id))
+			archived[id] = true
+		} else {
+			snaps = append(snaps, paseotest.Agent(id, "w1", "idle"))
+		}
+	}
+	f.SetAgents(snaps...)
+	c := dial(t, f)
+	agents, err := c.AgentsWithArchived(ctx5(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(agents) != 450 {
+		t.Fatalf("got %d agents, want all 450, archived ones included", len(agents))
+	}
+	for _, a := range agents {
+		if archived[a.ID] != !a.ArchivedAt.IsZero() {
+			t.Errorf("agent %s archivedAt %v", a.ID, a.ArchivedAt)
+		}
+	}
+	reqs := f.Requests("fetch_agents_request")
+	if len(reqs) != 3 {
+		t.Fatalf("%d requests, want 3 pages of 200", len(reqs))
+	}
+	for i, r := range reqs {
+		filter, _ := r["filter"].(map[string]any)
+		if filter["includeArchived"] != true || len(filter) != 1 {
+			t.Errorf("page %d filter = %v, want includeArchived alone", i+1, r["filter"])
+		}
+		// The read opens no subscription: a subscription takes its request's filter, and one that
+		// includes archived agents would send an archived agent as an update, not a removal.
+		if _, ok := r["subscribe"]; ok {
+			t.Errorf("page %d of the inclusive read subscribes to agent updates", i+1)
+		}
+	}
+}
+
+// TestAgentsWithArchivedKeepsAWorkerArchivedBetweenSamples: a short-lived worker that started
+// and was archived between two reads is still read by the second, with its session.
+func TestAgentsWithArchivedKeepsAWorkerArchivedBetweenSamples(t *testing.T) {
+	t.Parallel()
+	f := paseotest.New(t, token)
+	worker := paseotest.Agent("worker-1", "w1", "running")
+	worker["persistence"] = map[string]any{"sessionId": "11111111-1111-4111-8111-111111111111"}
+	f.SetAgents(paseotest.Agent("orch-1", "w1", "running"), worker)
+	c := dial(t, f)
+	ctx := ctx5(t)
+	if err := c.ArchiveAgent(ctx, "worker-1"); err != nil {
+		t.Fatal(err)
+	}
+	agents, err := c.AgentsWithArchived(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, a := range agents {
+		got = append(got, fmt.Sprintf("%s %s %v", a.ID, a.SessionID(), !a.ArchivedAt.IsZero()))
+	}
+	if strings.Join(got, ",") != "orch-1  false,worker-1 11111111-1111-4111-8111-111111111111 true" {
+		t.Errorf("agents = %q", got)
+	}
+}
+
+// TestAgentsListsOnlyUnarchivedAgents: ordinary discovery is unchanged. It asks for no archived
+// agents, keeps none the daemon sends anyway, and its first page subscribes as before.
+func TestAgentsListsOnlyUnarchivedAgents(t *testing.T) {
+	t.Parallel()
+	f := paseotest.New(t, token)
+	f.SetAgents(paseotest.Agent("a1", "w1", "idle"), archivedAgent("a2"))
+	c := dial(t, f)
+	agents, err := c.Agents(ctx5(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(agents) != 1 || agents[0].ID != "a1" {
+		t.Fatalf("agents = %+v", agents)
+	}
+	reqs := f.Requests("fetch_agents_request")
+	if _, ok := reqs[0]["filter"]; ok {
+		t.Errorf("ordinary discovery sent a filter: %v", reqs[0]["filter"])
+	}
+	if _, ok := reqs[0]["subscribe"]; !ok {
+		t.Errorf("ordinary discovery no longer subscribes")
+	}
+}
+
+// TestAgentsWithArchivedLeavesTheSubscriptionAlone: an inclusive read on a connection that
+// already watches agents opens no second subscription, and the watcher still gets an archived
+// agent as a removal.
+func TestAgentsWithArchivedLeavesTheSubscriptionAlone(t *testing.T) {
+	t.Parallel()
+	f := paseotest.New(t, token)
+	f.SetAgents(paseotest.Agent("a1", "w1", "idle"), paseotest.Agent("a2", "w1", "idle"))
+	c := dial(t, f)
+	ctx := ctx5(t)
+	if _, err := c.Agents(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.AgentsWithArchived(ctx); err != nil {
+		t.Fatal(err)
+	}
+	subscribed := 0
+	for _, r := range f.Requests("fetch_agents_request") {
+		if _, ok := r["subscribe"]; ok {
+			subscribed++
+		}
+	}
+	if subscribed != 1 {
+		t.Errorf("%d agent subscriptions, want the ordinary one alone", subscribed)
+	}
+	if err := c.ArchiveAgent(ctx, "a2"); err != nil {
+		t.Fatal(err)
+	}
+	if e := nextEvent(t, c); e.AgentRemoved != "a2" {
+		t.Errorf("update = %s, want a2's removal", describe(e))
+	}
+}
+
 func TestAgentFieldsAreReadAndPrivateOnesAreNot(t *testing.T) {
 	t.Parallel()
 	f := paseotest.New(t, token)
