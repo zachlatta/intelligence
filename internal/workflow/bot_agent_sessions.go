@@ -79,8 +79,8 @@ func (e *Engine) RequestBotAgentSession(ctx context.Context, account int64, host
 		if err != nil {
 			return err
 		}
-		if slices.Contains(shape.actions, AgentTokenCreate) {
-			return bad("a bot's agent session manages runs and proposals; it does not create workflows directly: leave create out")
+		if slices.Contains(shape.actions, AgentTokenCreate) || slices.Contains(shape.actions, AgentTokenBotEdit) || slices.Contains(shape.actions, AgentTokenBotDelete) {
+			return bad("a bot's agent session manages runs and proposals; it does not create workflows or edit or delete bots directly: leave create, bot_edit and bot_delete out")
 		}
 		out, err = scanAgentToken(tx.QueryRow(ctx, `INSERT INTO agent_approval_tokens
 			(account_id, requested_host, requested_agent_id, reason, requested_scope, requested_scope_value,
@@ -99,8 +99,8 @@ func (e *Engine) RequestBotAgentSession(ctx context.Context, account int64, host
 // no one keeps (so no bearer secret exists for it), and the bot's earlier live session is revoked.
 // An archived bot's session, or one granted create, is refused.
 func startBotAgentSessionTx(ctx context.Context, tx pgx.Tx, t AgentToken, now time.Time) (AgentToken, error) {
-	if slices.Contains(t.Actions, AgentTokenCreate) {
-		return t, bad("a bot's agent session does not create workflows: leave create out")
+	if slices.Contains(t.Actions, AgentTokenCreate) || slices.Contains(t.Actions, AgentTokenBotEdit) || slices.Contains(t.Actions, AgentTokenBotDelete) {
+		return t, bad("a bot's agent session does not create, edit or delete workflows or bots")
 	}
 	var live bool
 	err := tx.QueryRow(ctx, `SELECT deleted_at IS NULL FROM bots WHERE id = $1 AND account_id = $2 FOR SHARE`, t.BotID, t.Account).Scan(&live)

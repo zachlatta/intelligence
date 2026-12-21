@@ -54,7 +54,7 @@
   <div class="card-head"><h2>Waiting for you</h2>{{if .Pending}}<span class="badge orange">{{len .Pending}}</span>{{end}}<span class="meta grow">Change the scope, actions or lifetime before you approve, or deny. One repository is exactly one: a checkout path or host/owner/name.</span></div>
   <div class="card-body">{{if .Pending}}<ul class="tok-list">{{range .Pending}}
     <li class="tok pending" id="token-{{.ID}}" data-token="{{.ID}}">
-      <div class="tok-head"><span class="badge orange">Asked</span><b>{{scopeLabel .RequestedScope .RequestedScopeValue}}</b><span class="badge">{{join .RequestedActions ", "}}</span><span class="badge">{{ttlLabel .RequestedTTLSeconds}}</span>{{if .Requested "launch"}}<span class="badge orange">may start runs</span>{{end}}{{if .Requested "create"}}<span class="badge orange">may create workflows</span>{{end}}{{if .Requested "proposal-approve"}}<span class="badge red">may approve proposals</span>{{end}}{{if .Requested "proposal-approve-privileged"}}<span class="badge red">may approve privileged changes</span>{{end}}
+      <div class="tok-head"><span class="badge orange">Asked</span><b>{{scopeLabel .RequestedScope .RequestedScopeValue}}</b><span class="badge">{{join .RequestedActions ", "}}</span><span class="badge">{{ttlLabel .RequestedTTLSeconds}}</span>{{if .Requested "launch"}}<span class="badge orange">may start runs</span>{{end}}{{if .Requested "create"}}<span class="badge orange">may create workflows/bots</span>{{end}}{{if .Requested "bot_edit"}}<span class="badge orange">may edit bots</span>{{end}}{{if .Requested "bot_delete"}}<span class="badge orange">may delete bots</span>{{end}}{{if .Requested "proposal-approve"}}<span class="badge red">may approve proposals</span>{{end}}{{if .Requested "proposal-approve-privileged"}}<span class="badge red">may approve privileged changes</span>{{end}}
         <span class="meta">by {{if .BotSlug}}bot <b>{{.BotName}}</b> (<a class="mono" href="/bots/{{.BotSlug}}">{{.BotSlug}}</a>), its agent session: only its own turns use it, from your approval, with nothing to claim{{else}}{{if .RequestedAgentID}}agent <span class="mono">{{.RequestedAgentID}}</span> on {{end}}<span class="mono">{{.RequestedHost}}</span>{{end}} · {{at .CreatedAt "short"}} · request ends {{at .RequestExpiresAt "short"}}</span></div>
       {{if .Reason}}<div class="tok-reason">{{.Reason}}</div>{{end}}
       {{with .RequestedWorkflows}}<div class="meta">Asked for these workflows (and the repositories a launch of each could work in):</div><ul class="wf-list">{{range .}}<li>{{if .Name}}{{.Name}}{{else}}(unknown workflow){{end}} <span class="mono meta">{{.ID}}</span>{{if .Deleted}} <span class="badge red">deleted</span>{{end}} <span class="meta" data-project-reach>{{.Project}}</span>{{if .AnyRepository}} <span class="badge orange">any repository</span>{{end}}</li>{{end}}</ul>{{end}}
@@ -80,7 +80,7 @@
         </div></div>
         <div class="tok-row">
           <span class="meta">May</span>
-          {{$req := .RequestedActions}}{{$bot := .BotSlug}}{{range $a := $.NonProposalActions}}{{if not (and $bot (eq $a "create"))}}<label class="check"{{if eq $a "launch"}} title="Start runs of exactly the selected workflows (a workflow or selected workflows scope), with the agent's input and repository, without asking you each time."{{else if eq $a "create"}} title="Make a new workflow definition. It starts no run, has no automatic trigger, is never the default, and this token cannot launch it."{{end}}><input type="checkbox" name="actions" value="{{$a}}"{{range $req}}{{if eq . $a}} checked{{end}}{{end}}>{{if eq $a "launch"}}<span class="grant-power">launch runs</span>{{else if eq $a "create"}}<span class="grant-power">create workflows</span>{{else}}{{$a}}{{end}}</label>{{end}}{{end}}
+          {{$req := .RequestedActions}}{{$bot := .BotSlug}}{{range $a := $.NonProposalActions}}{{if not (and $bot (or (eq $a "create") (eq $a "bot_edit") (eq $a "bot_delete")))}}<label class="check"{{if eq $a "launch"}} title="Start runs of exactly the selected workflows (a workflow or selected workflows scope), with the agent's input and repository, without asking you each time."{{else if eq $a "create"}} title="Make a new workflow definition or non-primary bot. Workflows start no run, have no automatic trigger, are never the default, and this token cannot launch them."{{else if eq $a "bot_edit"}} title="Edit any bot's model/model group, runtime, primary flag, PDW capabilities, role, status, notify policy, files and routines (requires scope all)."{{else if eq $a "bot_delete"}} title="Archive/delete any bot (requires scope all)."{{end}}><input type="checkbox" name="actions" value="{{$a}}"{{range $req}}{{if eq . $a}} checked{{end}}{{end}}>{{if eq $a "launch"}}<span class="grant-power">launch runs</span>{{else if eq $a "create"}}<span class="grant-power">create workflows/bots</span>{{else if eq $a "bot_edit"}}<span class="grant-power">edit bots</span>{{else if eq $a "bot_delete"}}<span class="grant-power">delete bots</span>{{else}}{{$a}}{{end}}</label>{{end}}{{end}}
           <label class="meta" for="ttl-{{.ID}}">for</label>
           <select id="ttl-{{.ID}}" name="ttl">
             <option value="" selected>{{ttlLabel .RequestedTTLSeconds}} (as asked)</option>
@@ -115,7 +115,9 @@
         {{with .GrantedWorkflows}}<ul class="wf-list">{{range .}}<li>{{if .Name}}{{.Name}}{{else}}(unknown workflow){{end}} <a class="mono meta" href="/workflows/{{.ID}}">{{.ID}}</a>{{if .Deleted}} <span class="badge red">deleted</span>{{end}} <span class="meta" data-project-reach>{{.Project}}</span></li>{{end}}</ul>{{end}}</td>
       <td>{{with .RunActions}}{{join . ", "}} on runs{{end}}
         {{if .Granted "launch"}}<div><span class="grant-power">launch</span> {{if .GrantedWorkflows}}the workflows listed{{else}}this workflow{{end}}, {{if .LaunchRepos}}only in {{range $i, $r := .LaunchRepos}}{{if $i}}, {{end}}<span class="mono">{{$r}}</span>{{end}}{{if .RunActions}} <span class="meta">(launches only: {{join .RunActions ", "}} cover the scope's runs in any repository)</span>{{end}}{{else if .AnyGrantedOpen}}in each workflow's project as listed; <span class="refusal" data-open-launch>with no launch repositories set, the agent may name any repository the host reports for {{range $i, $w := .OpenGranted}}{{if $i}}, {{end}}{{$w}}{{end}}</span>{{else}}only in each workflow's project as listed{{end}}</div>{{end}}
-        {{if .Granted "create"}}<div><span class="grant-power">create</span> new workflows (no runs, no automatic triggers)</div>{{end}}
+        {{if .Granted "create"}}<div><span class="grant-power">create</span> new workflows and non-primary bots (no runs, no automatic triggers)</div>{{end}}
+        {{if .Granted "bot_edit"}}<div><span class="grant-power">bot_edit</span> edit any bot (settings, models, runtime, primary, PDW capabilities, files, routines)</div>{{end}}
+        {{if .Granted "bot_delete"}}<div><span class="grant-power">bot_delete</span> archive/delete bots</div>{{end}}
         {{$t := .}}{{with .ProposalActions}}<div><span class="{{if or ($t.Granted "proposal-approve") ($t.Granted "proposal-approve-privileged")}}grant-risk{{else}}grant-power{{end}}">proposals:</span> {{join . ", "}}</div>{{end}}</td>
       <td>{{if .BotSlug}}bot <b>{{.BotName}}</b> (<a class="mono" href="/bots/{{.BotSlug}}">{{.BotSlug}}</a>)<div class="meta">its agent session, used by its own turns</div>{{else}}{{if .RequestedAgentID}}<span class="mono">{{.RequestedAgentID}}</span> on {{end}}<span class="mono">{{.RequestedHost}}</span>{{if not .ClaimedAt}}<div class="meta">approved, not claimed yet</div>{{end}}{{end}}</td>
       <td class="nowrap">{{with .ExpiresAt}}{{at (deref .) "short"}}{{end}}</td>
@@ -128,7 +130,7 @@
 <section class="card" id="uses">
   <div class="card-head"><h2>What agents did with them</h2><span class="meta grow">The latest 50 uses, allowed or refused.</span></div>
   {{if .Uses}}<div class="table-wrap"><table>
-    <thead><tr><th>When</th><th>Token</th><th>Action</th><th>Run</th><th>Proposal</th><th>Workflow</th><th>Agent</th><th>Result</th></tr></thead>
+    <thead><tr><th>When</th><th>Token</th><th>Action</th><th>Run</th><th>Proposal</th><th>Workflow</th><th>Bot</th><th>Agent</th><th>Result</th></tr></thead>
     <tbody>{{range .Uses}}<tr>
       <td class="nowrap">{{at .At "short"}}</td>
       <td class="mono">{{short .TokenID}}</td>
@@ -136,6 +138,7 @@
       <td>{{if .RunID}}<a class="mono" href="/workflow-runs/{{.RunID}}">{{short .RunID}}</a>{{end}}</td>
       <td>{{if .ProposalID}}<a class="mono" href="/workflow-proposals/{{.ProposalID}}">{{short .ProposalID}}</a>{{end}}</td>
       <td>{{if .WorkflowID}}<a class="mono" href="/workflows/{{.WorkflowID}}">{{short .WorkflowID}}</a>{{end}}</td>
+      <td>{{if .BotSlug}}<a class="mono" href="/bots/{{.BotSlug}}">{{.BotSlug}}</a>{{else if .BotID}}<span class="mono">{{short .BotID}}</span>{{end}}</td>
       <td class="mono">{{.AgentID}}</td>
       <td>{{if .Allowed}}<span class="badge">done</span>{{else}}<span class="refusal">refused: {{.Refusal}}</span>{{end}}</td>
     </tr>{{end}}</tbody>

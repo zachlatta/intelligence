@@ -168,13 +168,14 @@ func (s *Store) PutFile(ctx context.Context, account int64, actor Actor, ref, pa
 		if err != nil {
 			return err
 		}
-		if err := tokenMayChange(actor, b); err != nil {
+		actions, err := s.useTokenWithActions(ctx, tx, account, actor, ActionBotFilePut, b.ID)
+		if err != nil {
+			return err
+		}
+		if err := tokenMayChange(actor, b, actions); err != nil {
 			return err
 		}
 		if out, err = writeFile(ctx, tx, account, b.ID, actor, path, content, strings.TrimSpace(expectSHA256), s.now()); err != nil {
-			return err
-		}
-		if err := s.useToken(ctx, tx, account, actor, ActionBotFilePut, b.ID); err != nil {
 			return err
 		}
 		return publish(ctx, tx, account, b.ID)
@@ -194,13 +195,14 @@ func (s *Store) DeleteFile(ctx context.Context, account int64, actor Actor, ref,
 		if err != nil {
 			return err
 		}
-		if err := tokenMayChange(actor, b); err != nil {
+		actions, err := s.useTokenWithActions(ctx, tx, account, actor, ActionBotFileDelete, b.ID)
+		if err != nil {
+			return err
+		}
+		if err := tokenMayChange(actor, b, actions); err != nil {
 			return err
 		}
 		if err := deleteFile(ctx, tx, account, b.ID, actor, path, s.now()); err != nil {
-			return err
-		}
-		if err := s.useToken(ctx, tx, account, actor, ActionBotFileDelete, b.ID); err != nil {
 			return err
 		}
 		return publish(ctx, tx, account, b.ID)

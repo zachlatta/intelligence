@@ -67,11 +67,15 @@ Postgres booleans are real booleans; JSON columns are `jsonb` (`->>` extracts te
 ## Propose a workflow change
 
 Call `propose_mutation_help` for the schema and a full workflow example. Read the current
-workflow and definition with `query` before preparing a replacement. `propose_mutation`
-queues a create, update, delete or run proposal and returns its id and approvalURL. Share that
-URL for browser review; opening it alone applies nothing. Updates/deletes require the
-current workflowId and baseVersion. There is no approval, undo or direct workflow-write
-tool. Choosing the default workflow and step-level patches are not supported.
+workflow and definition (or bot) with `query` before preparing a replacement. `propose_mutation`
+queues a workflow (`create`, `update`, `delete`, `run`) or bot (`bot_create`, `bot_update`,
+`bot_delete`) proposal and returns its id and approvalURL. Share that
+URL for browser review; opening it alone applies nothing. Workflow updates/deletes require the
+current workflowId and baseVersion. Bot updates/deletes require `botId` or `botSlug` (and accept an
+optional `baseUpdatedAt` RFC 3339 guard against `bots.updated_at`); `bot_update` takes a partial
+`bot` patch (including model groups, runtime, primary, PDW capabilities, and optional `files` /
+`deleteFiles`), displays a field-by-field diff, and supports Undo. There is no approval, undo or
+direct write tool. Choosing the default workflow and step-level patches are not supported.
 
 `withdraw_mutation` takes the proposal id and a required reason. A token can withdraw or
 replace only its own pending proposals; optional replacesId withdraws the old proposal

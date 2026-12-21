@@ -13,9 +13,13 @@ import (
 // What an agent approval token does to a bot, as agent_approval_token_uses.action records it.
 const (
 	ActionBotCreate        = "bot_create"
+	ActionBotUpdate        = "bot_update"
+	ActionBotDelete        = "bot_delete"
 	ActionBotFilePut       = "bot_file_put"
 	ActionBotFileDelete    = "bot_file_delete"
 	ActionBotRoutineCreate = "bot_routine_create"
+	ActionBotRoutineUpdate = "bot_routine_update"
+	ActionBotRoutineDelete = "bot_routine_delete"
 	ActionBotMessage       = "bot_message"
 	ActionBotThread        = "bot_thread"
 	ActionBotRoutineRun    = "bot_routine_run"
@@ -28,19 +32,24 @@ const (
 )
 
 // TokenGrants is which token actions (agent_approval_tokens.actions) allow each bot action: making
-// and changing a bot's definition, files and routines takes create; talking to it and running
-// its routines takes launch or input.
+// a bot takes create; editing a bot, its files or routines (including primary or elevated-PDW bots)
+// takes bot_edit; archiving a bot takes bot_delete; talking to it and running its routines takes
+// launch or input.
 var TokenGrants = map[string][]string{
 	ActionBotCreate:          {"create"},
-	ActionBotFilePut:         {"create"},
-	ActionBotFileDelete:      {"create"},
-	ActionBotRoutineCreate:   {"create"},
+	ActionBotUpdate:          {"bot_edit"},
+	ActionBotDelete:          {"bot_delete"},
+	ActionBotFilePut:         {"create", "bot_edit"},
+	ActionBotFileDelete:      {"create", "bot_edit"},
+	ActionBotRoutineCreate:   {"create", "bot_edit"},
+	ActionBotRoutineUpdate:   {"bot_edit"},
+	ActionBotRoutineDelete:   {"bot_edit"},
 	ActionBotMessage:         {"launch", "input"},
 	ActionBotThread:          {"launch", "input"},
 	ActionBotRoutineRun:      {"launch", "input"},
 	ActionBotTurnCancel:      {"launch", "input"},
 	ActionBotGateTest:        {"launch", "input"},
-	ActionBotGateTestCommand: {"create"},
+	ActionBotGateTestCommand: {"create", "bot_edit"},
 }
 
 // TokenAllows reports whether a token granted actions may do the bot action action.
@@ -64,29 +73,29 @@ func TokenScopeAllows(scope string) error {
 }
 
 // tokenMayChange refuses an agent's change to b's files or routines when b is the primary bot or
-// has PDW capabilities beyond the read-only default: what such a bot reads and runs is the
-// owner's to set.
-func tokenMayChange(actor Actor, b Bot) error {
-	if actor.TokenID == "" {
+// has PDW capabilities beyond the read-only default, unless the owner explicitly granted bot_edit
+// on the agent approval token.
+func tokenMayChange(actor Actor, b Bot, actions []string) error {
+	if actor.TokenID == "" || slices.Contains(actions, "bot_edit") {
 		return nil
 	}
 	if b.Primary {
-		return forbidden("%s is the primary bot: only the owner changes its files and routines", b.Slug)
+		return forbidden("%s is the primary bot: only the owner or a token with bot_edit changes its files and routines", b.Slug)
 	}
 	for _, c := range b.PDWCapabilities {
 		if !slices.Contains(DefaultPDWCapabilities, c) {
-			return forbidden("%s has PDW capabilities beyond %s: only the owner changes its files and routines", b.Slug, strings.Join(DefaultPDWCapabilities, ", "))
+			return forbidden("%s has PDW capabilities beyond %s: only the owner or a token with bot_edit changes its files and routines", b.Slug, strings.Join(DefaultPDWCapabilities, ", "))
 		}
 	}
 	return nil
 }
 
-// useToken, for an agent's actor, checks under the token's row lock that it is still live and
-// allows action, and records the use on botID in agent_approval_token_uses, in tx. For anyone
-// else it does nothing.
-func (s *Store) useToken(ctx context.Context, tx pgx.Tx, account int64, actor Actor, action, botID string) error {
+// useTokenWithActions, for an agent's actor, checks under the token's row lock that it is still
+// live and allows action, records the use on botID in agent_approval_token_uses in tx, and returns
+// the token's granted actions. For anyone else it does nothing.
+func (s *Store) useTokenWithActions(ctx context.Context, tx pgx.Tx, account int64, actor Actor, action, botID string) ([]string, error) {
 	if actor.TokenID == "" {
-		return nil
+		return nil, nil
 	}
 	var status, scope string
 	var actions []string
@@ -94,26 +103,34 @@ func (s *Store) useToken(ctx context.Context, tx pgx.Tx, account int64, actor Ac
 	err := tx.QueryRow(ctx, `SELECT status, coalesce(scope, ''), coalesce(actions, '{}'), claimed_at, revoked_at, expires_at FROM agent_approval_tokens
 		WHERE id = $1::uuid AND account_id = $2 FOR UPDATE`, actor.TokenID, account).Scan(&status, &scope, &actions, &claimed, &revoked, &expires)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return ErrTokenInvalid
+		return nil, ErrTokenInvalid
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	now := s.now()
 	if status != "approved" || claimed == nil || revoked != nil || expires == nil || !expires.After(now) {
-		return ErrTokenInvalid
+		return nil, ErrTokenInvalid
 	}
 	if err := TokenScopeAllows(scope); err != nil {
-		return err
+		return nil, err
 	}
 	if !TokenAllows(actions, action) {
-		return forbidden("this agent approval token does not allow %s: it needs %s", action, strings.Join(TokenGrants[action], " or "))
+		return nil, forbidden("this agent approval token does not allow %s: it needs %s", action, strings.Join(TokenGrants[action], " or "))
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO agent_approval_token_uses (token_id, account_id, bot_id, action, agent_id, at, allowed)
 		VALUES ($1, $2, $3, $4, $5, $6, true)`, actor.TokenID, account, botID, action, cleanAgentID(actor.AgentID), now); err != nil {
-		return err
+		return nil, err
 	}
-	_, err = tx.Exec(ctx, `UPDATE agent_approval_tokens SET use_count = use_count + 1, last_used_at = $2 WHERE id = $1`, actor.TokenID, now)
+	if _, err := tx.Exec(ctx, `UPDATE agent_approval_tokens SET use_count = use_count + 1, last_used_at = $2 WHERE id = $1`, actor.TokenID, now); err != nil {
+		return nil, err
+	}
+	return actions, nil
+}
+
+// useToken is useTokenWithActions when the caller does not need the token's full action list.
+func (s *Store) useToken(ctx context.Context, tx pgx.Tx, account int64, actor Actor, action, botID string) error {
+	_, err := s.useTokenWithActions(ctx, tx, account, actor, action, botID)
 	return err
 }
 

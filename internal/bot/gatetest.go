@@ -69,8 +69,6 @@ func (e *Engine) TestGate(ctx context.Context, account int64, actor Actor, ref, 
 			if command, err = savedGate(ctx, tx, account, b.ID, routineID); err != nil {
 				return err
 			}
-		} else if err := tokenMayChange(actor, b); err != nil {
-			return err
 		}
 		command = strings.TrimSpace(command)
 		switch {
@@ -79,8 +77,14 @@ func (e *Engine) TestGate(ctx context.Context, account int64, actor Actor, ref, 
 		case len(command) > maxGateBytes || !utf8Valid(command):
 			return bad("gate command is longer than %d bytes", maxGateBytes)
 		}
-		if err := e.Store.useToken(ctx, tx, account, actor, action, b.ID); err != nil {
+		actions, err := e.Store.useTokenWithActions(ctx, tx, account, actor, action, b.ID)
+		if err != nil {
 			return err
+		}
+		if routineID == "" {
+			if err := tokenMayChange(actor, b, actions); err != nil {
+				return err
+			}
 		}
 		prefer, err := gateHost(ctx, tx, b.ID)
 		if err != nil {

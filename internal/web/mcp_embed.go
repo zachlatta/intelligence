@@ -22,6 +22,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/zachlatta/intelligence/internal/accounts"
+	"github.com/zachlatta/intelligence/internal/bot"
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
@@ -324,6 +325,12 @@ func embedOperationLabel(op string) string {
 		return "Workflow change proposal"
 	case "delete":
 		return "Workflow deletion proposal"
+	case "bot_create":
+		return "New bot proposal"
+	case "bot_update":
+		return "Bot change proposal"
+	case "bot_delete":
+		return "Bot deletion proposal"
 	default:
 		return "Proposal"
 	}
@@ -395,19 +402,20 @@ func (a *app) embedProposalPage(w http.ResponseWriter, r *http.Request) {
 	default:
 		data.Username = v.acct.Username
 		var (
-			inputText                           string
+			inputText, botSlug, botName         string
 			beforeJSON, proposedJSON, slotsJSON []byte
 		)
 		qErr := v.pool.QueryRow(r.Context(), `SELECT p.operation, p.effective_status, coalesce(p.started_run_id::text, ''),
 				p.summary, p.input, p.host, p.repo,
-				coalesce(p.proposed_state->>'name', p.before_state->>'name', w.name, ''),
+				coalesce(nullif(p.bot_name, ''), p.proposed_state->>'name', p.before_state->>'name', w.name, ''),
+				p.bot_slug, p.bot_name,
 				p.before_state, p.proposed_state, p.secret_slots, p.revision
 			FROM workflow_proposal_status p
 			LEFT JOIN workflows w ON w.id = p.workflow_id
 			WHERE p.id = $1`, id).
 			Scan(&data.Operation, &data.Status, &data.StartedRunID,
 				&data.Summary, &inputText, &data.Host, &data.Repo,
-				&data.WorkflowName, &beforeJSON, &proposedJSON, &slotsJSON, &data.Revision)
+				&data.WorkflowName, &botSlug, &botName, &beforeJSON, &proposedJSON, &slotsJSON, &data.Revision)
 		switch {
 		case errors.Is(qErr, pgx.ErrNoRows):
 			data.State = "not-found"
@@ -434,6 +442,53 @@ func (a *app) embedProposalPage(w http.ResponseWriter, r *http.Request) {
 			data.SecretsConfigured = a.cfg.SecretBox != nil
 			if len(slotsJSON) > 0 {
 				_ = json.Unmarshal(slotsJSON, &data.SecretSlots)
+			}
+			if workflow.IsBotOperation(data.Operation) {
+				if botSlug != "" && data.WorkflowName != "" {
+					data.WorkflowName = data.WorkflowName + " (" + botSlug + ")"
+				} else if botSlug != "" {
+					data.WorkflowName = botSlug
+				}
+				var beforeBot, proposedBot *bot.BotSnapshot
+				if len(beforeJSON) > 0 && string(beforeJSON) != "null" {
+					var s bot.BotSnapshot
+					if json.Unmarshal(beforeJSON, &s) == nil {
+						beforeBot = &s
+					}
+				}
+				if len(proposedJSON) > 0 && string(proposedJSON) != "null" {
+					var s bot.BotSnapshot
+					if json.Unmarshal(proposedJSON, &s) == nil {
+						proposedBot = &s
+					}
+				}
+				switch data.Operation {
+				case "bot_update":
+					for _, ch := range botProposalChanges(beforeBot, proposedBot) {
+						data.ChangeLabels = append(data.ChangeLabels, ch.Label)
+					}
+				case "bot_create":
+					if proposedBot != nil {
+						var parts []string
+						if proposedBot.ModelGroup != "" {
+							parts = append(parts, "Model group: "+proposedBot.ModelGroup)
+						} else if proposedBot.Provider != "" && proposedBot.Model != "" {
+							parts = append(parts, "Model: "+proposedBot.Provider+"/"+proposedBot.Model)
+						}
+						if proposedBot.Runtime != "" {
+							parts = append(parts, "Runtime: "+proposedBot.Runtime)
+						}
+						if proposedBot.Primary {
+							parts = append(parts, "Primary bot")
+						}
+						data.CreateDetails = strings.Join(parts, " · ")
+					}
+				case "bot_delete":
+					if beforeBot != nil {
+						data.CreateDetails = "Archives bot " + beforeBot.Slug + " and ends its active turns and routines."
+					}
+				}
+				break
 			}
 			var beforeState, proposedState *workflow.WorkflowState
 			if len(beforeJSON) > 0 {

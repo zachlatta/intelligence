@@ -278,7 +278,13 @@ func agentTokenGrantSummary(t workflow.AgentToken, wfs []workflow.AgentTokenWork
 		parts = append(parts, "launch "+scope+" "+where)
 	}
 	if t.HasAction(workflow.AgentTokenCreate) {
-		parts = append(parts, "create new workflows (no runs, no automatic triggers; not launchable with this token)")
+		parts = append(parts, "create new workflows and non-primary bots (no runs, no automatic triggers; not launchable with this token)")
+	}
+	if t.HasAction(workflow.AgentTokenBotEdit) {
+		parts = append(parts, "edit any bot (settings, model/model group, runtime, primary, PDW capabilities, files, routines)")
+	}
+	if t.HasAction(workflow.AgentTokenBotDelete) {
+		parts = append(parts, "delete (archive) bots")
 	}
 	var propActs []string
 	for _, act := range t.Actions {
@@ -654,9 +660,9 @@ type agentTokenChoice struct {
 }
 
 type agentTokenUseView struct {
-	TokenID, RunID, WorkflowID, ProposalID, Action, AgentID, Refusal string
-	At                                                               time.Time
-	Allowed                                                          bool
+	TokenID, RunID, WorkflowID, ProposalID, BotID, BotSlug, Action, AgentID, Refusal string
+	At                                                                               time.Time
+	Allowed                                                                          bool
 }
 
 func agentTokensPage(cfg Config, v viewer) http.HandlerFunc {
@@ -757,15 +763,18 @@ func agentTokensPage(cfg Config, v viewer) http.HandlerFunc {
 		if len(past) > 30 {
 			past = past[:30]
 		}
-		urows, err := v.pool.Query(ctx, `SELECT token_id::text, coalesce(run_id::text, ''), coalesce(workflow_id::text, ''), coalesce(proposal_id::text, ''), action, agent_id, refusal, at, allowed
-			FROM agent_approval_token_uses ORDER BY at DESC, id DESC LIMIT 50`)
+		urows, err := v.pool.Query(ctx, `SELECT u.token_id::text, coalesce(u.run_id::text, ''), coalesce(u.workflow_id::text, ''), coalesce(u.proposal_id::text, ''),
+				coalesce(u.bot_id::text, ''), coalesce(b.slug, ''), u.action, u.agent_id, u.refusal, u.at, u.allowed
+			FROM agent_approval_token_uses u
+			LEFT JOIN bots b ON b.id = u.bot_id
+			ORDER BY u.at DESC, u.id DESC LIMIT 50`)
 		if err != nil {
 			fail(err)
 			return
 		}
 		uses, err := pgx.CollectRows(urows, func(row pgx.CollectableRow) (agentTokenUseView, error) {
 			var u agentTokenUseView
-			err := row.Scan(&u.TokenID, &u.RunID, &u.WorkflowID, &u.ProposalID, &u.Action, &u.AgentID, &u.Refusal, &u.At, &u.Allowed)
+			err := row.Scan(&u.TokenID, &u.RunID, &u.WorkflowID, &u.ProposalID, &u.BotID, &u.BotSlug, &u.Action, &u.AgentID, &u.Refusal, &u.At, &u.Allowed)
 			return u, err
 		})
 		if err != nil {
@@ -777,7 +786,7 @@ func agentTokensPage(cfg Config, v viewer) http.HandlerFunc {
 		if err := agentTokensTmpl.ExecuteTemplate(w, "agent-tokens", map[string]any{
 			"Version": cfg.Version, "Now": cfg.Now(), "Pending": pending, "Live": live, "Past": past, "Uses": uses,
 			"Workflows": workflows, "AllActions": workflow.AgentTokenActions,
-			"NonProposalActions": []string{workflow.AgentTokenApprove, workflow.AgentTokenDeny, workflow.AgentTokenInput, workflow.AgentTokenLaunch, workflow.AgentTokenCreate},
+			"NonProposalActions": []string{workflow.AgentTokenApprove, workflow.AgentTokenDeny, workflow.AgentTokenInput, workflow.AgentTokenLaunch, workflow.AgentTokenCreate, workflow.AgentTokenBotEdit, workflow.AgentTokenBotDelete},
 			"ProposalActions":    workflow.AgentTokenProposalActions,
 		}); err != nil {
 			fail(err)

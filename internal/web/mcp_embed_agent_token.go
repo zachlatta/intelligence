@@ -50,12 +50,14 @@ var agentTokenActionText = map[string]string{
 	workflow.AgentTokenDeny:                      "Deny what a waiting run asked (an ask or a sign-off)",
 	workflow.AgentTokenInput:                     "Reply to a run’s ask, or send a live run more input",
 	workflow.AgentTokenLaunch:                    "Launch a run of a selected workflow (Factory Task included) with its input, in its project",
-	workflow.AgentTokenCreate:                    "Create a new workflow (never starts a run, turns on a trigger or changes a default)",
+	workflow.AgentTokenCreate:                    "Create a new workflow or non-primary bot (never starts a run, turns on a trigger or changes a default)",
 	workflow.AgentTokenProposalApprove:           "Riskier: approve pending run proposals in scope on your behalf (never its own or edited proposals)",
 	workflow.AgentTokenProposalReject:            "Reject pending proposals in scope with a recorded reason",
 	workflow.AgentTokenProposalEdit:              "Edit a pending proposal’s summary, input, repo, or proposed state as a new revision (resets any prior approval)",
 	workflow.AgentTokenProposalWithdraw:          "Withdraw any pending proposal in scope (not only its own) with a recorded reason",
-	workflow.AgentTokenProposalApprovePrivileged: "High risk: also approve proposals that create or change workflows, schedules, secrets, or tokens",
+	workflow.AgentTokenProposalApprovePrivileged: "High risk: also approve proposals that create or change workflows, bots, schedules, secrets, or tokens",
+	workflow.AgentTokenBotEdit:                   "Edit any bot’s model/model group, runtime, primary flag, PDW capabilities, role, status, notify policy, files and routines (requires scope all)",
+	workflow.AgentTokenBotDelete:                 "Archive/delete any bot (requires scope all)",
 }
 
 // embedAgentTokenAction is one action; Default says whether the panel checks it as it opens:

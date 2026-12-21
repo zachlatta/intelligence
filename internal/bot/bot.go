@@ -587,16 +587,6 @@ func (s *Store) Create(ctx context.Context, account int64, actor Actor, spec Spe
 		}
 		seeds = append(seeds, seed{clean, spec.Files[p], actor.Origin, actor.Name})
 	}
-	if actor.TokenID != "" {
-		if b.Primary {
-			return Bot{}, forbidden("only the owner can make a primary bot; leave primary out")
-		}
-		for _, c := range b.PDWCapabilities {
-			if !slices.Contains(DefaultPDWCapabilities, c) {
-				return Bot{}, forbidden("an agent token can give a bot only the read-only PDW capabilities (%s); the owner widens them", strings.Join(DefaultPDWCapabilities, ", "))
-			}
-		}
-	}
 	now := s.now()
 	var out Bot
 	err = pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
@@ -623,6 +613,20 @@ func (s *Store) Create(ctx context.Context, account int64, actor Actor, spec Spe
 		case err != nil:
 			return err
 		}
+		actions, err := s.useTokenWithActions(ctx, tx, account, actor, ActionBotCreate, id)
+		if err != nil {
+			return err
+		}
+		if actor.TokenID != "" && !slices.Contains(actions, "bot_edit") {
+			if b.Primary {
+				return forbidden("only the owner or a token with bot_edit can make a primary bot; leave primary out")
+			}
+			for _, c := range b.PDWCapabilities {
+				if !slices.Contains(DefaultPDWCapabilities, c) {
+					return forbidden("an agent token without bot_edit can give a bot only the read-only PDW capabilities (%s); the owner widens them", strings.Join(DefaultPDWCapabilities, ", "))
+				}
+			}
+		}
 		if _, err := tx.Exec(ctx, `INSERT INTO bot_threads (account_id, bot_id, title, is_default, created_by, created_at)
 			VALUES ($1, $2, 'Main', true, $3, $4)`, account, id, actor.Name, now); err != nil {
 			return err
@@ -633,9 +637,6 @@ func (s *Store) Create(ctx context.Context, account int64, actor Actor, spec Spe
 			if _, err := writeFile(ctx, tx, account, id, a, f.path, f.content, "", now); err != nil {
 				return err
 			}
-		}
-		if err := s.useToken(ctx, tx, account, actor, ActionBotCreate, id); err != nil {
-			return err
 		}
 		if err := publish(ctx, tx, account, id); err != nil {
 			return err
@@ -703,17 +704,8 @@ func (s *Store) Update(ctx context.Context, account int64, actor Actor, ref stri
 		}
 		if b.Primary {
 			// Promoting this bot to primary cleanly demotes any previous primary bot in one transaction.
-			var prevID string
-			derr := tx.QueryRow(ctx, `UPDATE bots SET is_primary = false, updated_at = $2
-				WHERE account_id = $1 AND is_primary AND id <> $3 AND deleted_at IS NULL RETURNING id::text`,
-				account, s.now(), b.ID).Scan(&prevID)
-			if derr != nil && !errors.Is(derr, pgx.ErrNoRows) {
-				return derr
-			}
-			if prevID != "" {
-				if err := publish(ctx, tx, account, prevID); err != nil {
-					return err
-				}
+			if _, err := demoteOtherPrimary(ctx, tx, account, b.ID, s.now()); err != nil {
+				return err
 			}
 		}
 		caps, _ := json.Marshal(b.PDWCapabilities)
@@ -728,6 +720,9 @@ func (s *Store) Update(ctx context.Context, account int64, actor Actor, ref stri
 			return conflict("this account already has a primary bot; make it not primary first")
 		}
 		if err != nil {
+			return err
+		}
+		if err := s.useToken(ctx, tx, account, actor, ActionBotUpdate, b.ID); err != nil {
 			return err
 		}
 		if err := publish(ctx, tx, account, b.ID); err != nil {
@@ -747,30 +742,28 @@ func (s *Store) Delete(ctx context.Context, account int64, actor Actor, ref stri
 		if err != nil {
 			return err
 		}
-		now := s.now()
-		if _, err := tx.Exec(ctx, `UPDATE bots SET status = 'archived', is_primary = false, deleted_at = $2, updated_at = $2 WHERE id = $1`, b.ID, now); err != nil {
+		if err := s.useToken(ctx, tx, account, actor, ActionBotDelete, b.ID); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET status = 'canceled', outcome = 'canceled', canceled_by = $2, finished_at = $3
-			WHERE bot_id = $1 AND status IN ('queued', 'starting', 'running')`, b.ID, actor.Name, now); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `UPDATE bot_routines SET status = 'ended', status_reason = 'bot deleted', next_at = NULL, updated_at = $2
-			WHERE bot_id = $1 AND status <> 'ended'`, b.ID, now); err != nil {
-			return err
-		}
-		// Its agent session (README, Bots: Agent sessions) ends with it, and a request still
-		// waiting is denied, so approving it later never revives an archived bot's reach.
-		if _, err := tx.Exec(ctx, `UPDATE agent_approval_tokens SET revoked_at = $2, revoked_by = $3, revoke_reason = 'bot archived'
-			WHERE bot_id = $1 AND status = 'approved' AND revoked_at IS NULL`, b.ID, now, actor.Name); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `UPDATE agent_approval_tokens SET status = 'denied', decided_at = $2, decided_by = $3, decision_note = 'bot archived'
-			WHERE bot_id = $1 AND status = 'pending'`, b.ID, now, actor.Name); err != nil {
-			return err
-		}
-		return publish(ctx, tx, account, b.ID)
+		_, err = archiveBot(ctx, tx, account, b.ID, actor.Name, s.now())
+		return err
 	})
+}
+
+// demoteOtherPrimary makes the account's live primary bot other than keepID not primary, in tx,
+// and publishes the change; it answers that bot's id, or "" when there was none.
+func demoteOtherPrimary(ctx context.Context, tx pgx.Tx, account int64, keepID string, now time.Time) (string, error) {
+	var prevID string
+	err := tx.QueryRow(ctx, `UPDATE bots SET is_primary = false, updated_at = $2
+		WHERE account_id = $1 AND is_primary AND id <> $3 AND deleted_at IS NULL RETURNING id::text`,
+		account, now, keepID).Scan(&prevID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return prevID, publish(ctx, tx, account, prevID)
 }
 
 // Thread belongs to one bot; a message names it to stay out of the default thread.

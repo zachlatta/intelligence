@@ -354,13 +354,14 @@ func (s *Store) CreateRoutine(ctx context.Context, account int64, actor Actor, r
 		if err != nil {
 			return err
 		}
-		if err := tokenMayChange(actor, b); err != nil {
+		actions, err := s.useTokenWithActions(ctx, tx, account, actor, ActionBotRoutineCreate, b.ID)
+		if err != nil {
+			return err
+		}
+		if err := tokenMayChange(actor, b, actions); err != nil {
 			return err
 		}
 		if out, err = insertRoutine(ctx, tx, account, b.ID, actor, r); err != nil {
-			return err
-		}
-		if err := s.useToken(ctx, tx, account, actor, ActionBotRoutineCreate, b.ID); err != nil {
 			return err
 		}
 		return publish(ctx, tx, account, b.ID)
@@ -368,10 +369,10 @@ func (s *Store) CreateRoutine(ctx context.Context, account int64, actor Actor, r
 	return out, err
 }
 
-// UpdateRoutine changes the account's routine id of the bot ref names (the owner only). Its
-// failures in a row start over; an active one's next slot is counted again from now.
+// UpdateRoutine changes the account's routine id of the bot ref names (owner or token with
+// bot_edit). Its failures in a row start over; an active one's next slot is counted again from now.
 func (s *Store) UpdateRoutine(ctx context.Context, account int64, actor Actor, ref, id string, spec RoutineSpec) (Routine, error) {
-	return s.changeRoutine(ctx, account, ref, id, func(r *Routine, now time.Time) error {
+	return s.changeRoutine(ctx, account, actor, ref, id, func(r *Routine, now time.Time) error {
 		return applyRoutineUpdate(r, spec, now)
 	})
 }
@@ -458,7 +459,7 @@ func (s *Store) HostDeleteRoutine(ctx context.Context, account int64, host, turn
 	return err
 }
 
-func (s *Store) changeRoutine(ctx context.Context, account int64, ref, id string, fn func(r *Routine, now time.Time) error) (Routine, error) {
+func (s *Store) changeRoutine(ctx context.Context, account int64, actor Actor, ref, id string, fn func(r *Routine, now time.Time) error) (Routine, error) {
 	var out Routine
 	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
 		b, err := loadBot(ctx, tx, account, ref, false)
@@ -474,6 +475,9 @@ func (s *Store) changeRoutine(ctx context.Context, account int64, ref, id string
 			return err
 		}
 		if err := saveRoutine(ctx, tx, r, now); err != nil {
+			return err
+		}
+		if err := s.useToken(ctx, tx, account, actor, ActionBotRoutineUpdate, b.ID); err != nil {
 			return err
 		}
 		if err := publish(ctx, tx, account, b.ID); err != nil {
@@ -497,6 +501,9 @@ func (s *Store) DeleteRoutine(ctx context.Context, account int64, actor Actor, r
 			return err
 		}
 		if _, err := tx.Exec(ctx, `DELETE FROM bot_routines WHERE id = $1`, r.ID); err != nil {
+			return err
+		}
+		if err := s.useToken(ctx, tx, account, actor, ActionBotRoutineDelete, b.ID); err != nil {
 			return err
 		}
 		return publish(ctx, tx, account, b.ID)

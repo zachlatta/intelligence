@@ -1,5 +1,13 @@
 [
   {
+    "id": "bot-proposals-and-agent-tokens",
+    "released": "2026-12-21",
+    "title": "Bots: full lifecycle through proposals and agent approval tokens",
+    "summary": "Agents can now propose creating, editing (model/model group, runtime, primary, PDW capabilities, role, status, files) or archiving any bot through Proposals (bot_create, bot_update, bot_delete) via MCP propose_mutation or intelligence bot propose, with field-by-field diffs, inline MCP App review cards, stale detection and Undo. You can also pre-approve agent approval tokens with bot_edit and bot_delete (scope all) so agents can run intelligence bot update and delete directly, with every allowed and refused use audited.",
+    "media": "bot-proposals-and-agent-tokens.png",
+    "mediaAlt": "A pending bot_update proposal review page on a local instance with throwaway data: Review Scout (scout) proposing to switch Scout to the Frontier model group, container runtime and add skills_write, showing Approve change and Reject buttons and field-by-field inline diffs for Model group, Runtime, PDW capabilities and File NOTES.md."
+  },
+  {
     "id": "agent-token-proposal-lifecycle",
     "released": "2026-12-21",
     "title": "Agent tokens and bot sessions can approve, reject, edit, and withdraw proposals",

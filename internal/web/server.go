@@ -271,6 +271,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 		a.wf.Push = a.push
 	}
 	a.bots = &bot.Store{DB: cfg.DB, Now: cfg.Now}
+	a.wf.BotProposals = a.bots
 	if a.push != nil {
 		a.bots.Push = a.push
 	}

@@ -54,13 +54,19 @@ const (
 	AgentTokenProposalEdit              = "proposal-edit"
 	AgentTokenProposalWithdraw          = "proposal-withdraw"
 	AgentTokenProposalApprovePrivileged = "proposal-approve-privileged"
+	// AgentTokenBotEdit edits any bot's configuration (model/model group, runtime, primary,
+	// PDW capabilities, role, status, notify policy), files and routines (including primary or
+	// elevated-PDW bots). Requires scope all.
+	AgentTokenBotEdit = "bot_edit"
+	// AgentTokenBotDelete archives/deletes any bot. Requires scope all.
+	AgentTokenBotDelete = "bot_delete"
 )
 
 // AgentTokenActions are the actions a token can carry, in display order.
 var AgentTokenActions = []string{
 	AgentTokenApprove, AgentTokenDeny, AgentTokenInput, AgentTokenLaunch, AgentTokenCreate,
 	AgentTokenProposalApprove, AgentTokenProposalReject, AgentTokenProposalEdit, AgentTokenProposalWithdraw,
-	AgentTokenProposalApprovePrivileged,
+	AgentTokenProposalApprovePrivileged, AgentTokenBotEdit, AgentTokenBotDelete,
 }
 
 // AgentTokenRunActions are the actions that decide on an existing run.
@@ -319,6 +325,9 @@ func normalizeAgentTokenShape(ctx context.Context, q pgx.Tx, account int64, scop
 	launch := slices.Contains(out.actions, AgentTokenLaunch)
 	if launch && out.scope != AgentTokenScopeWorkflow && out.scope != AgentTokenScopeWorkflows {
 		return out, bad("launch needs the exact workflows it may start: a workflow or workflows scope, not %s", out.scope)
+	}
+	if (slices.Contains(out.actions, AgentTokenBotEdit) || slices.Contains(out.actions, AgentTokenBotDelete)) && out.scope != AgentTokenScopeAll {
+		return out, bad("bot_edit and bot_delete need scope all, not %s", out.scope)
 	}
 	if len(launchRepos) > 0 && !launch {
 		return out, bad("launch repositories need the launch action")

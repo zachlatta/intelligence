@@ -17,7 +17,9 @@ import (
 	"github.com/yuin/goldmark/ast"
 	"github.com/yuin/goldmark/text"
 	"github.com/yuin/goldmark/util"
+	"github.com/zachlatta/intelligence/internal/bot"
 	"github.com/zachlatta/intelligence/internal/workflow"
+	"slices"
 )
 
 type proposalChange struct {
@@ -107,29 +109,101 @@ func proposalChanges(a, b *workflow.WorkflowState) []proposalChange {
 	return out
 }
 
+func botProposalChanges(a, b *bot.BotSnapshot) []proposalChange {
+	out := []proposalChange{}
+	add := func(label, x, y string) {
+		if x != y {
+			out = append(out, proposalChange{label, x, y, proposalLineDiff(x, y)})
+		}
+	}
+	if a == nil {
+		a = &bot.BotSnapshot{}
+	}
+	if b == nil {
+		b = &bot.BotSnapshot{}
+	}
+	add("Bot slug", a.Slug, b.Slug)
+	add("Bot name", a.Name, b.Name)
+	add("Emoji", a.Emoji, b.Emoji)
+	add("Role", a.Role, b.Role)
+	if a.Primary != b.Primary {
+		add("Primary", strconv.FormatBool(a.Primary), strconv.FormatBool(b.Primary))
+	}
+	add("Template", a.Template, b.Template)
+	add("Status", a.Status, b.Status)
+	if a.Deleted != b.Deleted {
+		add("Deleted", strconv.FormatBool(a.Deleted), strconv.FormatBool(b.Deleted))
+	}
+	add("Model group", a.ModelGroup, b.ModelGroup)
+	add("Provider", a.Provider, b.Provider)
+	add("Model", a.Model, b.Model)
+	add("Thinking", a.Thinking, b.Thinking)
+	add("Background model group", a.BGModelGroup, b.BGModelGroup)
+	add("Background provider", a.BGProvider, b.BGProvider)
+	add("Background model", a.BGModel, b.BGModel)
+	add("Background thinking", a.BGThinking, b.BGThinking)
+	add("Runtime", a.Runtime, b.Runtime)
+	add("Host", a.Host, b.Host)
+	add("Repository", a.Repo, b.Repo)
+	add("Repository URL", a.RepoURL, b.RepoURL)
+	add("PDW capabilities", strings.Join(a.PDWCapabilities, ", "), strings.Join(b.PDWCapabilities, ", "))
+	add("Notify policy", a.NotifyPolicy, b.NotifyPolicy)
+	quietStr := func(q *bot.QuietHours) string {
+		if q == nil || *q == (bot.QuietHours{}) {
+			return ""
+		}
+		if q.TZ != "" {
+			return q.Start + "–" + q.End + " (" + q.TZ + ")"
+		}
+		return q.Start + "–" + q.End
+	}
+	add("Quiet hours", quietStr(a.QuietHours), quietStr(b.QuietHours))
+	paths := make([]string, 0, len(a.Files)+len(b.Files))
+	seen := map[string]bool{}
+	for p := range a.Files {
+		if !seen[p] {
+			seen[p] = true
+			paths = append(paths, p)
+		}
+	}
+	for p := range b.Files {
+		if !seen[p] {
+			seen[p] = true
+			paths = append(paths, p)
+		}
+	}
+	slices.Sort(paths)
+	for _, p := range paths {
+		add("File “"+p+"”", a.Files[p], b.Files[p])
+	}
+	return out
+}
+
 type proposalView struct {
-	ID, WorkflowID, Summary, Operation, Proposer, ProposedBy, RunID, Status, Reason, RejectReason, ReplacesID string
-	Created, Expiry                                                                                           time.Time
-	TokenCreated                                                                                              *time.Time
-	Decided, Undone                                                                                           *time.Time
-	BeforeState, AfterState, AppliedState, UndoState                                                          *workflow.WorkflowState
-	Input, StartedRunID                                                                                       string
-	RawBefore, RawAfter                                                                                       string
-	Target, Dictation                                                                                         string
-	Host, Repo                                                                                                string
-	BaseVersion, ResultVersion, Revision                                                                      int
-	DecidedBy, DecidedAgentTokenID, DecidedAgentID                                                            string
-	Pending, Applied, Reopenable                                                                              bool
-	SecretsConfigured                                                                                         bool
-	Embed                                                                                                     bool // framed by the workflow map (?embed=1)
-	SecretSlots                                                                                               []workflow.SecretRequest
-	Reopens                                                                                                   []proposalReopen
-	Events                                                                                                    []proposalEventView
-	Changes                                                                                                   []proposalChange
-	Comments                                                                                                  []proposalComment
-	Dependencies                                                                                              []dependencyItem
-	Dependents                                                                                                []dependencyItem
-	Prefill                                                                                                   *prefillView
+	ID, WorkflowID, BotID, BotSlug, BotName, Summary, Operation, Proposer, ProposedBy, RunID, Status, Reason, RejectReason, ReplacesID string
+	Created, Expiry                                                                                                                    time.Time
+	TokenCreated                                                                                                                       *time.Time
+	Decided, Undone                                                                                                                    *time.Time
+	BeforeState, AfterState, AppliedState, UndoState                                                                                   *workflow.WorkflowState
+	BeforeBot, AfterBot, AppliedBot, UndoBot                                                                                           *bot.BotSnapshot
+	IsBot                                                                                                                              bool
+	Input, StartedRunID                                                                                                                string
+	RawBefore, RawAfter                                                                                                                string
+	Target, Dictation                                                                                                                  string
+	Host, Repo                                                                                                                         string
+	BaseVersion, ResultVersion, Revision                                                                                               int
+	DecidedBy, DecidedAgentTokenID, DecidedAgentID                                                                                     string
+	Pending, Applied, Reopenable                                                                                                       bool
+	SecretsConfigured                                                                                                                  bool
+	Embed                                                                                                                              bool // framed by the workflow map (?embed=1)
+	SecretSlots                                                                                                                        []workflow.SecretRequest
+	Reopens                                                                                                                            []proposalReopen
+	Events                                                                                                                             []proposalEventView
+	Changes                                                                                                                            []proposalChange
+	Comments                                                                                                                           []proposalComment
+	Dependencies                                                                                                                       []dependencyItem
+	Dependents                                                                                                                         []dependencyItem
+	Prefill                                                                                                                            *prefillView
 }
 
 type proposalEventView struct {
@@ -193,16 +267,16 @@ func (p proposalView) Headline() string {
 	return "Proposed " + p.Operation
 }
 
-// OperationIcon is the hero's badge: a run starts something, the rest edit a workflow.
+// OperationIcon is the hero's badge: a run starts something, the rest edit a workflow or bot.
 func (p proposalView) OperationIcon() string {
 	switch p.Operation {
 	case "run":
 		return "▶"
-	case "create":
+	case "create", "bot_create":
 		return "+"
-	case "update":
+	case "update", "bot_update":
 		return "✎"
-	case "delete":
+	case "delete", "bot_delete":
 		return "−"
 	}
 	return "•"
@@ -222,14 +296,18 @@ type proposalDecision struct{ Title, Detail string }
 // Decision says, in a few words, where the proposal stands and what its buttons do.
 func (p proposalView) Decision() proposalDecision {
 	run := p.Operation == "run"
+	noun := "workflow"
+	if p.IsBot {
+		noun = "bot"
+	}
 	switch p.Status {
 	case "pending":
 		if run {
 			return proposalDecision{"Ready to approve", "Starts one run on approval. Nothing runs before then."}
 		}
-		return proposalDecision{"Ready to approve", "Applies this change on approval. Later workflow edits block it."}
+		return proposalDecision{"Ready to approve", "Applies this change on approval. Later " + noun + " edits block it."}
 	case "stale":
-		return proposalDecision{"Out of date", "The workflow changed after this was proposed. Propose again."}
+		return proposalDecision{"Out of date", "The " + noun + " changed after this was proposed. Propose again."}
 	case "rejected":
 		if p.Reopenable {
 			return proposalDecision{"Rejected", "Reopen returns it to review."}
@@ -239,13 +317,13 @@ func (p proposalView) Decision() proposalDecision {
 		if run {
 			return proposalDecision{"Approved", "Its run started. Cancel it from the run page."}
 		}
-		return proposalDecision{"Applied", "Undo restores the prior workflow state unless the workflow changed since."}
+		return proposalDecision{"Applied", "Undo restores the prior " + noun + " state unless the " + noun + " changed since."}
 	case "withdrawn":
 		return proposalDecision{"Withdrawn", "The proposer withdrew it."}
 	case "expired":
 		return proposalDecision{"Expired", "Ask for a fresh proposal."}
 	case "undone":
-		return proposalDecision{"Undone", "The prior workflow state is back."}
+		return proposalDecision{"Undone", "The prior " + noun + " state is back."}
 	}
 	return proposalDecision{p.Status, ""}
 }
@@ -280,7 +358,7 @@ func (c proposalComment) AnswerPending() bool {
 }
 
 func readProposalViews(ctx context.Context, v viewer, id, wid string) ([]proposalView, error) {
-	rows, err := v.pool.Query(ctx, `SELECT id::text,coalesce(workflow_id::text,''),summary,operation,proposer,proposed_by,run_id,effective_status,
+	rows, err := v.pool.Query(ctx, `SELECT id::text,coalesce(workflow_id::text,''),coalesce(bot_id::text,''),bot_slug,bot_name,summary,operation,proposer,proposed_by,run_id,effective_status,
  withdraw_reason,coalesce(reject_reason,''),coalesce(replaces_id::text,''),created_at,expires_at,decided_at,undone_at,before_state,proposed_state,after_state,undo_state,
  (SELECT t.created_at FROM mcp_tokens t WHERE 'mcp:' || t.id::text = proposer) AS token_created_at,input,coalesce(started_run_id::text,''),secret_slots,host,repo,
  revision,decided_by,coalesce(decided_agent_token_id::text,''),decided_agent_id
@@ -292,7 +370,7 @@ func readProposalViews(ctx context.Context, v viewer, id, wid string) ([]proposa
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (proposalView, error) {
 		var p proposalView
 		var before, after, applied, undo, slotsJSON []byte
-		err := row.Scan(&p.ID, &p.WorkflowID, &p.Summary, &p.Operation, &p.Proposer, &p.ProposedBy, &p.RunID, &p.Status, &p.Reason, &p.RejectReason, &p.ReplacesID, &p.Created, &p.Expiry, &p.Decided, &p.Undone, &before, &after, &applied, &undo, &p.TokenCreated, &p.Input, &p.StartedRunID, &slotsJSON, &p.Host, &p.Repo, &p.Revision, &p.DecidedBy, &p.DecidedAgentTokenID, &p.DecidedAgentID)
+		err := row.Scan(&p.ID, &p.WorkflowID, &p.BotID, &p.BotSlug, &p.BotName, &p.Summary, &p.Operation, &p.Proposer, &p.ProposedBy, &p.RunID, &p.Status, &p.Reason, &p.RejectReason, &p.ReplacesID, &p.Created, &p.Expiry, &p.Decided, &p.Undone, &before, &after, &applied, &undo, &p.TokenCreated, &p.Input, &p.StartedRunID, &slotsJSON, &p.Host, &p.Repo, &p.Revision, &p.DecidedBy, &p.DecidedAgentTokenID, &p.DecidedAgentID)
 		if err != nil {
 			return p, err
 		}
@@ -300,6 +378,30 @@ func readProposalViews(ctx context.Context, v viewer, id, wid string) ([]proposa
 			if err := json.Unmarshal(slotsJSON, &p.SecretSlots); err != nil {
 				return p, err
 			}
+		}
+		p.Pending = p.Status == "pending"
+		p.Reopenable = p.Status == "rejected" && time.Now().Before(p.Expiry)
+		p.Applied = p.Status == "applied" && p.Operation != "run"
+		if workflow.IsBotOperation(p.Operation) {
+			p.IsBot = true
+			for _, pair := range []struct {
+				data   []byte
+				target **bot.BotSnapshot
+			}{{before, &p.BeforeBot}, {after, &p.AfterBot}, {applied, &p.AppliedBot}, {undo, &p.UndoBot}} {
+				if len(pair.data) > 0 && string(pair.data) != "null" {
+					if err := json.Unmarshal(pair.data, pair.target); err != nil {
+						return p, err
+					}
+				}
+			}
+			p.RawBefore = prettyProposal(p.BeforeBot)
+			p.RawAfter = prettyProposal(p.AfterBot)
+			p.Target = p.BotName
+			if p.Target == "" {
+				p.Target = p.BotSlug
+			}
+			p.Changes = botProposalChanges(p.BeforeBot, p.AfterBot)
+			return p, nil
 		}
 		for _, pair := range []struct {
 			data   []byte
@@ -313,9 +415,6 @@ func readProposalViews(ctx context.Context, v viewer, id, wid string) ([]proposa
 		}
 		p.RawBefore = prettyProposal(p.BeforeState)
 		p.RawAfter = prettyProposal(p.AfterState)
-		p.Pending = p.Status == "pending"
-		p.Reopenable = p.Status == "rejected" && time.Now().Before(p.Expiry)
-		p.Applied = p.Status == "applied" && p.Operation != "run"
 		if p.BeforeState != nil {
 			p.Target = p.BeforeState.Name
 			p.BaseVersion = p.BeforeState.Version

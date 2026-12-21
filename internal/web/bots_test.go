@@ -99,8 +99,8 @@ func TestBotAPIOwnerTokensAndHostTurns(t *testing.T) {
 	if rec := call(t, anon(h), http.MethodPut, "/api/bots/helper/files", `{"path":"USER.md","content":"From an agent."}`, tokenJSON(creator)); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"originClass":"external_untrusted"`) {
 		t.Fatalf("token file put = %d %s", rec.Code, rec.Body)
 	}
-	if rec := call(t, anon(h), http.MethodPut, "/api/bots/helper", `{"role":"x"}`, tokenJSON(creator)); rec.Code != http.StatusUnauthorized {
-		t.Fatalf("token update (owner only) = %d", rec.Code)
+	if rec := call(t, anon(h), http.MethodPut, "/api/bots/helper", `{"role":"x"}`, tokenJSON(creator)); rec.Code != http.StatusForbidden {
+		t.Fatalf("create token update (needs bot_edit) = %d", rec.Code)
 	}
 	if rec := call(t, anon(h), http.MethodPost, "/api/bots/helper/messages", `{"text":"hi"}`, tokenJSON(creator)); rec.Code != http.StatusForbidden {
 		t.Fatalf("create token message = %d", rec.Code)
@@ -121,7 +121,7 @@ func TestBotAPIOwnerTokensAndHostTurns(t *testing.T) {
 		t.Fatalf("unknown token = %d", rec.Code)
 	}
 	code, res := sqlPost(t, h, q(`SELECT string_agg(u.action || ':' || u.allowed, ',' ORDER BY u.id) FROM agent_approval_token_uses u JOIN bots b ON b.id = u.bot_id WHERE b.slug = 'helper'`))
-	if code != http.StatusOK || res.Rows[0][0] != "bot_create:true,bot_file_put:true,bot_message:false,bot_routine_create:true,bot_routine_run:true" {
+	if code != http.StatusOK || res.Rows[0][0] != "bot_create:true,bot_file_put:true,bot_update:false,bot_message:false,bot_routine_create:true,bot_routine_run:true" {
 		t.Fatalf("audit = %d %+v", code, res.Rows)
 	}
 

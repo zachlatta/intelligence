@@ -244,12 +244,17 @@
   var PROPOSAL_DETAILS_SQL = `SELECT /* mcp-app:proposal-details */ p.id, p.operation, p.summary, p.input, p.host, p.repo,
        p.proposer, p.expires_at, p.effective_status, p.reject_reason, p.decided_at, p.started_run_id,
        r.status AS run_status,
-       coalesce(p.proposed_state->>'name', p.before_state->>'name', w.name) AS workflow_name,
+       p.bot_id, p.bot_slug, p.bot_name,
+       coalesce(nullif(p.bot_name, ''), p.proposed_state->>'name', p.before_state->>'name', w.name) AS workflow_name,
        p.proposed_state->'definition'->>'host' AS workflow_host,
-       CASE WHEN p.before_state IS NULL THEN NULL ELSE jsonb_build_object('name', p.before_state->'name',
-         'description', p.before_state->'description', 'definition', p.before_state->'definition') END AS before_doc,
-       CASE WHEN p.proposed_state IS NULL THEN NULL ELSE jsonb_build_object('name', p.proposed_state->'name',
-         'description', p.proposed_state->'description', 'definition', p.proposed_state->'definition') END AS proposed_doc
+       CASE WHEN p.before_state IS NULL THEN NULL
+            WHEN p.operation LIKE 'bot_%' THEN p.before_state - 'updatedAt'
+            ELSE jsonb_build_object('name', p.before_state->'name',
+              'description', p.before_state->'description', 'definition', p.before_state->'definition') END AS before_doc,
+       CASE WHEN p.proposed_state IS NULL THEN NULL
+            WHEN p.operation LIKE 'bot_%' THEN p.proposed_state - 'updatedAt'
+            ELSE jsonb_build_object('name', p.proposed_state->'name',
+              'description', p.proposed_state->'description', 'definition', p.proposed_state->'definition') END AS proposed_doc
 FROM workflow_proposal_status p
 LEFT JOIN workflows w ON w.id = p.workflow_id
 LEFT JOIN workflow_runs r ON r.id = p.started_run_id
@@ -355,12 +360,14 @@ WHERE t.id = '$ID' LIMIT 1`;
     deny: "Deny what a waiting run asked (an ask or a sign-off)",
     input: "Reply to a run’s ask, or send a live run more input",
     launch: "Launch a run of a selected workflow (Factory Task included) with its input, in its project",
-    create: "Create a new workflow (never starts a run, turns on a trigger or changes a default)",
+    create: "Create a new workflow or non-primary bot (never starts a run, turns on a trigger or changes a default)",
     "proposal-approve": "Riskier: approve pending run proposals in scope on your behalf (never its own or edited proposals)",
     "proposal-reject": "Reject pending proposals in scope with a recorded reason",
     "proposal-edit": "Edit a pending proposal’s summary, input, repo, or proposed state as a new revision (resets any prior approval)",
     "proposal-withdraw": "Withdraw any pending proposal in scope (not only its own) with a recorded reason",
-    "proposal-approve-privileged": "High risk: also approve proposals that create or change workflows, schedules, secrets, or tokens"
+    "proposal-approve-privileged": "High risk: also approve proposals that create or change workflows, bots, schedules, secrets, or tokens",
+    bot_edit: "Edit any bot’s model/model group, runtime, primary flag, PDW capabilities, role, status, notify policy, files and routines (requires scope all)",
+    bot_delete: "Archive/delete any bot (requires scope all)"
   };
   var AGENT_TOKEN_RUN_ACTIONS = ["approve", "deny", "input"];
   var AGENT_TOKEN_ENDED = new Set(["denied", "request_expired", "expired", "revoked"]);
@@ -868,7 +875,7 @@ WHERE t.id = '$ID' LIMIT 1`;
       case "expired":
         return ["Expired", "muted"];
       case "stale":
-        return ["Stale: the workflow changed", "muted"];
+        return [str(s.operation).startsWith("bot_") ? "Stale: the bot changed" : "Stale: the workflow changed", "muted"];
       case "undone":
         return ["Undone", "muted"];
     }
@@ -878,7 +885,10 @@ WHERE t.id = '$ID' LIMIT 1`;
     run: "Run proposal",
     create: "New workflow proposal",
     update: "Workflow change proposal",
-    delete: "Workflow deletion proposal"
+    delete: "Workflow deletion proposal",
+    bot_create: "New bot proposal",
+    bot_update: "Bot change proposal",
+    bot_delete: "Bot deletion proposal"
   };
   function el(tag, cls, text) {
     const node = document.createElement(tag);
@@ -1099,6 +1109,9 @@ WHERE t.id = '$ID' LIMIT 1`;
       const by = str(d.updated_by) && str(d.updated_by) !== str(d.created_by) ? str(d.created_by) + " · changed by " + str(d.updated_by) : str(d.created_by);
       field(meta, "From", by);
     } else {
+      if (op.startsWith("bot_")) {
+        field(meta, "Bot", str(d.bot_slug) || str(args.botSlug) || str(args.botId));
+      }
       field(meta, "Host", str(d.host) || str(args.host) || str(d.workflow_host));
       field(meta, "Repo", str(d.repo) || str(args.repo));
     }
@@ -1170,10 +1183,14 @@ WHERE t.id = '$ID' LIMIT 1`;
       block(card, "Summary", str(d.summary) || str(args.summary), "prose");
       if (op === "run")
         block(card, "Task brief", str(d.input) || str(args.input));
-      if (op === "update" && d.before_doc && d.proposed_doc) {
+      if ((op === "update" || op === "bot_update") && d.before_doc && d.proposed_doc) {
         block(card, "Change", lineDiff(pretty(d.before_doc), pretty(d.proposed_doc)), "diff");
       } else if (op === "create") {
         block(card, "New workflow", pretty(d.proposed_doc));
+      } else if (op === "bot_create") {
+        block(card, "New bot", pretty(d.proposed_doc));
+      } else if (op === "bot_delete" && d.before_doc) {
+        block(card, "Bot to archive", pretty(d.before_doc));
       }
     }
     if (str(s.reject_reason))

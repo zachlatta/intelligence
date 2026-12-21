@@ -1,6 +1,7 @@
 package workflow
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,20 @@ import (
 	"github.com/zachlatta/intelligence/internal/hostclient"
 )
 
+// IsBotOperation reports whether op is a bot lifecycle proposal operation.
+func IsBotOperation(op string) bool {
+	return op == "bot_create" || op == "bot_update" || op == "bot_delete"
+}
+
+// BotProposalHandler validates, applies, undoes and checks freshness of bot lifecycle proposals
+// (bot_create, bot_update, bot_delete) inside workflow_proposals transactions.
+type BotProposalHandler interface {
+	PrepareProposalTx(ctx context.Context, tx pgx.Tx, account int64, op, botRef, baseUpdatedAt string, rawBot json.RawMessage) (botID string, beforeJSON, proposedJSON []byte, err error)
+	ApplyProposalTx(ctx context.Context, tx pgx.Tx, account int64, actorName, op, botID string, beforeJSON, proposedJSON []byte) (appliedBotID string, afterJSON []byte, stale bool, err error)
+	UndoProposalTx(ctx context.Context, tx pgx.Tx, account int64, actorName, op, botID string, beforeJSON, afterJSON []byte) (undoJSON []byte, err error)
+	CheckProposalFreshTx(ctx context.Context, tx pgx.Tx, account int64, op, botID string, beforeJSON []byte) (bool, error)
+}
+
 type ProposalRequest struct {
 	Input       string         `json:"input,omitempty"`
 	Operation   string         `json:"operation"`
@@ -20,9 +35,14 @@ type ProposalRequest struct {
 	BaseVersion int            `json:"baseVersion,omitempty"`
 	Summary     string         `json:"summary"`
 	Workflow    *WorkflowState `json:"workflow,omitempty"`
-	ReplacesID  string         `json:"replacesId,omitempty"`
-	ProposedBy  string         `json:"proposedBy,omitempty"`
-	RunID       string         `json:"runId,omitempty"`
+	// Bot lifecycle proposal fields (bot_create, bot_update, bot_delete).
+	BotID         string          `json:"botId,omitempty"`
+	BotSlug       string          `json:"botSlug,omitempty"`
+	BaseUpdatedAt string          `json:"baseUpdatedAt,omitempty"`
+	Bot           json.RawMessage `json:"bot,omitempty"`
+	ReplacesID    string          `json:"replacesId,omitempty"`
+	ProposedBy    string          `json:"proposedBy,omitempty"`
+	RunID         string          `json:"runId,omitempty"`
 	// Host is the host a run proposal's run starts on, one of the account's ("": the workflow's).
 	Host string `json:"host,omitempty"`
 	// Repo is an optional explicit repository directory on the target host for a run proposal.
@@ -118,6 +138,8 @@ func (e *Engine) Propose(ctx context.Context, account int64, proposer string, r 
 	if strings.TrimSpace(r.Summary) == "" || len(r.Summary) > 2000 {
 		return "", bad("summary is required (up to 2000 characters)")
 	}
+	isBot := IsBotOperation(r.Operation)
+	hasBot := len(bytes.TrimSpace(r.Bot)) > 0 && string(bytes.TrimSpace(r.Bot)) != "null"
 	switch r.Operation {
 	case "create":
 		if r.WorkflowID != "" || r.BaseVersion != 0 {
@@ -134,8 +156,47 @@ func (e *Engine) Propose(ctx context.Context, account int64, proposer string, r 
 		if strings.TrimSpace(r.Input) == "" || len(r.Input) > 1<<20 {
 			return "", bad("run input must contain 1 to 1048576 bytes")
 		}
+	case "bot_create":
+		if r.BotID != "" || r.BotSlug != "" || r.BaseUpdatedAt != "" {
+			return "", bad("bot_create takes no botId, botSlug or baseUpdatedAt")
+		}
+		if !hasBot {
+			return "", bad("bot is required for bot_create")
+		}
+	case "bot_update":
+		if strings.TrimSpace(r.BotID) != "" && strings.TrimSpace(r.BotSlug) != "" {
+			return "", bad("give either botId or botSlug, not both")
+		}
+		if strings.TrimSpace(r.BotID) == "" && strings.TrimSpace(r.BotSlug) == "" {
+			return "", bad("botId or botSlug is required for bot_update")
+		}
+		if !hasBot {
+			return "", bad("bot is required for bot_update")
+		}
+	case "bot_delete":
+		if strings.TrimSpace(r.BotID) != "" && strings.TrimSpace(r.BotSlug) != "" {
+			return "", bad("give either botId or botSlug, not both")
+		}
+		if strings.TrimSpace(r.BotID) == "" && strings.TrimSpace(r.BotSlug) == "" {
+			return "", bad("botId or botSlug is required for bot_delete")
+		}
+		if hasBot {
+			return "", bad("bot_delete takes no bot")
+		}
 	default:
-		return "", bad("operation must be create, update, delete or run")
+		return "", bad("operation must be create, update, delete, run, bot_create, bot_update or bot_delete")
+	}
+	if isBot {
+		if r.WorkflowID != "" || r.BaseVersion != 0 || r.Workflow != nil {
+			return "", bad("%s takes no workflowId, baseVersion or workflow", r.Operation)
+		}
+		if e.BotProposals == nil {
+			return "", bad("bot proposals are not enabled on this server")
+		}
+	} else {
+		if r.BotID != "" || r.BotSlug != "" || r.BaseUpdatedAt != "" || hasBot {
+			return "", bad("botId, botSlug, baseUpdatedAt and bot are only supported for bot_create, bot_update and bot_delete proposals")
+		}
 	}
 	if r.Operation != "run" && r.Input != "" {
 		return "", bad("input is only supported for run proposals")
@@ -176,11 +237,13 @@ func (e *Engine) Propose(ctx context.Context, account int64, proposer string, r 
 			return "", bad("repo cannot contain a NUL character")
 		}
 	}
-	if r.Operation == "delete" || r.Operation == "run" {
+	switch {
+	case isBot: // e.BotProposals.PrepareProposalTx validates the bot payload in the transaction.
+	case r.Operation == "delete" || r.Operation == "run":
 		if r.Workflow != nil {
 			return "", bad("%s takes no workflow", r.Operation)
 		}
-	} else {
+	default:
 		if r.Workflow == nil {
 			return "", bad("workflow is required")
 		}
@@ -203,128 +266,142 @@ func (e *Engine) Propose(ctx context.Context, account int64, proposer string, r 
 		if err := lockWorkflowAccount(ctx, tx, account); err != nil {
 			return err
 		}
-		var before *WorkflowState
-		if r.Operation != "create" {
+		var b, p []byte
+		var botID string
+		var deps []resolvedDep
+		if isBot {
+			botRef := strings.TrimSpace(r.BotID)
+			if botRef == "" {
+				botRef = strings.TrimSpace(r.BotSlug)
+			}
 			var err error
-			before, err = workflowState(ctx, tx, account, r.WorkflowID)
+			botID, b, p, err = e.BotProposals.PrepareProposalTx(ctx, tx, account, r.Operation, botRef, strings.TrimSpace(r.BaseUpdatedAt), r.Bot)
 			if err != nil {
 				return err
 			}
-			if before.Deleted || (r.BaseVersion != 0 && before.Version != r.BaseVersion) {
-				return conflict("workflow changed; read its latest state and propose again")
-			}
-		}
-		if r.Workflow != nil {
-			if err := validateModelTokens(ctx, tx, account, r.Workflow.Definition); err != nil {
-				return err
-			}
-			if err := ownsDefinitionHost(ctx, tx, account, r.Workflow.Definition); err != nil {
-				return err
-			}
-			if err := uniqueEmailTrigger(ctx, tx, account, r.WorkflowID, r.Workflow.Definition); err != nil {
-				return err
-			}
-			if r.Operation == "update" {
-				if err := keepsInherited(ctx, tx, account, r.WorkflowID, r.Workflow.Definition); err != nil {
-					return err
-				}
-			}
-		}
-		// Store the exact target, including automatic revision/default changes.
-		switch r.Operation {
-		case "create":
-			r.Workflow.Version = 1
-		case "update":
-			r.Workflow.Version = before.Version + 1
-			r.Workflow.IsDefault = before.IsDefault && r.Workflow.Definition.Trigger == TriggerTask
-		case "delete":
-			copy := *before
-			r.Workflow = &copy
-			r.Workflow.Deleted, r.Workflow.IsDefault = true, false
-		case "run": // The reviewed workflow is unchanged; approval refuses drift from it.
-			if before.Definition.IsV2() {
-				// A V2 run is checked as it will start (startContainerRunTx): any container host
-				// of the pool, and its repository's URL rather than a host's directory.
-				if err := checkV2RunProposal(ctx, tx, account, before.Definition.normalized(), &r); err != nil {
-					return err
-				}
-				copy := *before
-				r.Workflow = &copy
-				break
-			}
-			if before.Definition.Host == "" {
-				return bad("workflow must name a host before proposing a run")
-			}
-			if err := ownsHost(ctx, tx, account, before.Definition.Host); err != nil {
-				return err
-			}
-			if r.Host == before.Definition.Host {
-				r.Host = "" // the workflow's own host is the default, not a choice
-			}
-			if r.Host == HostAuto {
-				// Placed when approved: the run's repository must be on some host of the account's.
-				norm := before.Definition.normalized()
-				required, _, err := placementRepos(norm, r.Input, r.Repo)
+		} else {
+			var before *WorkflowState
+			if r.Operation != "create" {
+				var err error
+				before, err = workflowState(ctx, tx, account, r.WorkflowID)
 				if err != nil {
 					return err
 				}
-				if len(r.DependsOn) == 0 {
-					for _, repo := range required {
-						has, err := RepoReportedFor(ctx, tx, account, HostAuto, repo)
+				if before.Deleted || (r.BaseVersion != 0 && before.Version != r.BaseVersion) {
+					return conflict("workflow changed; read its latest state and propose again")
+				}
+			}
+			if r.Workflow != nil {
+				if err := validateModelTokens(ctx, tx, account, r.Workflow.Definition); err != nil {
+					return err
+				}
+				if err := ownsDefinitionHost(ctx, tx, account, r.Workflow.Definition); err != nil {
+					return err
+				}
+				if err := uniqueEmailTrigger(ctx, tx, account, r.WorkflowID, r.Workflow.Definition); err != nil {
+					return err
+				}
+				if r.Operation == "update" {
+					if err := keepsInherited(ctx, tx, account, r.WorkflowID, r.Workflow.Definition); err != nil {
+						return err
+					}
+				}
+			}
+			// Store the exact target, including automatic revision/default changes.
+			switch r.Operation {
+			case "create":
+				r.Workflow.Version = 1
+			case "update":
+				r.Workflow.Version = before.Version + 1
+				r.Workflow.IsDefault = before.IsDefault && r.Workflow.Definition.Trigger == TriggerTask
+			case "delete":
+				copy := *before
+				r.Workflow = &copy
+				r.Workflow.Deleted, r.Workflow.IsDefault = true, false
+			case "run": // The reviewed workflow is unchanged; approval refuses drift from it.
+				if before.Definition.IsV2() {
+					// A V2 run is checked as it will start (startContainerRunTx): any container host
+					// of the pool, and its repository's URL rather than a host's directory.
+					if err := checkV2RunProposal(ctx, tx, account, before.Definition.normalized(), &r); err != nil {
+						return err
+					}
+					copy := *before
+					r.Workflow = &copy
+					break
+				}
+				if before.Definition.Host == "" {
+					return bad("workflow must name a host before proposing a run")
+				}
+				if err := ownsHost(ctx, tx, account, before.Definition.Host); err != nil {
+					return err
+				}
+				if r.Host == before.Definition.Host {
+					r.Host = "" // the workflow's own host is the default, not a choice
+				}
+				if r.Host == HostAuto {
+					// Placed when approved: the run's repository must be on some host of the account's.
+					norm := before.Definition.normalized()
+					required, _, err := placementRepos(norm, r.Input, r.Repo)
+					if err != nil {
+						return err
+					}
+					if len(r.DependsOn) == 0 {
+						for _, repo := range required {
+							has, err := RepoReportedFor(ctx, tx, account, HostAuto, repo)
+							if err != nil {
+								return err
+							}
+							if !has {
+								return bad("host auto: no host of this account's reports the repository %s", repo)
+							}
+						}
+					}
+				} else if r.Host != "" {
+					if err := ownsHost(ctx, tx, account, r.Host); err != nil {
+						return err
+					}
+					if len(r.DependsOn) == 0 {
+						if err := hasFixedDirectory(ctx, tx, before.Definition.normalized(), r.Host); err != nil {
+							return err
+						}
+					}
+				}
+				if r.Repo != "" {
+					norm := before.Definition.normalized()
+					if norm.Project.Mode == ProjectMap {
+						return bad("mapped project workflows do not accept an explicit repo")
+					}
+					if norm.Project.Mode == ProjectMatch && len(r.DependsOn) == 0 && r.Host != HostAuto {
+						targetHost := before.Definition.Host
+						if r.Host != "" {
+							targetHost = r.Host
+						}
+						has, err := repoReported(ctx, tx, targetHost, r.Repo)
 						if err != nil {
 							return err
 						}
 						if !has {
-							return bad("host auto: no host of this account's reports the repository %s", repo)
+							hint, err := ReportedReposHint(ctx, tx, targetHost, r.Repo)
+							if err != nil {
+								return err
+							}
+							return bad("host %s has not reported the repository %s%s", targetHost, r.Repo, hint)
 						}
 					}
 				}
-			} else if r.Host != "" {
-				if err := ownsHost(ctx, tx, account, r.Host); err != nil {
+				copy := *before
+				r.Workflow = &copy
+			}
+			if len(r.DependsOn) > 0 {
+				var err error
+				deps, err = resolveDependencies(ctx, tx, account, r.DependsOn, r.DependencyCondition)
+				if err != nil {
 					return err
 				}
-				if len(r.DependsOn) == 0 {
-					if err := hasFixedDirectory(ctx, tx, before.Definition.normalized(), r.Host); err != nil {
-						return err
-					}
-				}
 			}
-			if r.Repo != "" {
-				norm := before.Definition.normalized()
-				if norm.Project.Mode == ProjectMap {
-					return bad("mapped project workflows do not accept an explicit repo")
-				}
-				if norm.Project.Mode == ProjectMatch && len(r.DependsOn) == 0 && r.Host != HostAuto {
-					targetHost := before.Definition.Host
-					if r.Host != "" {
-						targetHost = r.Host
-					}
-					has, err := repoReported(ctx, tx, targetHost, r.Repo)
-					if err != nil {
-						return err
-					}
-					if !has {
-						hint, err := ReportedReposHint(ctx, tx, targetHost, r.Repo)
-						if err != nil {
-							return err
-						}
-						return bad("host %s has not reported the repository %s%s", targetHost, r.Repo, hint)
-					}
-				}
-			}
-			copy := *before
-			r.Workflow = &copy
+			b, _ = json.Marshal(before)
+			p, _ = json.Marshal(r.Workflow)
 		}
-		var deps []resolvedDep
-		if len(r.DependsOn) > 0 {
-			var err error
-			deps, err = resolveDependencies(ctx, tx, account, r.DependsOn, r.DependencyCondition)
-			if err != nil {
-				return err
-			}
-		}
-		b, _ := json.Marshal(before)
-		p, _ := json.Marshal(r.Workflow)
 		slotsJSON := []byte("[]")
 		if len(r.SecretSlots) > 0 {
 			slotsJSON, _ = json.Marshal(r.SecretSlots)
@@ -335,8 +412,8 @@ func (e *Engine) Propose(ctx context.Context, account int64, proposer string, r 
 			}
 		}
 		filedByAgent := proposalFilerAgentOf(ctx)
-		if err := tx.QueryRow(ctx, `INSERT INTO workflow_proposals(account_id,proposer,operation,workflow_id,summary,before_state,proposed_state,created_at,expires_at,proposed_by,run_id,replaces_id,input,host,repo,secret_slots,filed_by_agent_id)
-   VALUES($1,$2,$3,NULLIF($4,'')::uuid,$5,$6,$7,$8::timestamptz,$8::timestamptz+interval '7 days',$9,$10,NULLIF($11,'')::uuid,$12,$13,$14,$15,$16) RETURNING id::text`, account, proposer, r.Operation, r.WorkflowID, r.Summary, b, p, e.Now(), r.ProposedBy, r.RunID, r.ReplacesID, r.Input, r.Host, r.Repo, slotsJSON, filedByAgent).Scan(&id); err != nil {
+		if err := tx.QueryRow(ctx, `INSERT INTO workflow_proposals(account_id,proposer,operation,workflow_id,summary,before_state,proposed_state,created_at,expires_at,proposed_by,run_id,replaces_id,input,host,repo,secret_slots,filed_by_agent_id,bot_id)
+   VALUES($1,$2,$3,NULLIF($4,'')::uuid,$5,$6,$7,$8::timestamptz,$8::timestamptz+interval '7 days',$9,$10,NULLIF($11,'')::uuid,$12,$13,$14,$15,$16,NULLIF($17,'')::uuid) RETURNING id::text`, account, proposer, r.Operation, r.WorkflowID, r.Summary, b, p, e.Now(), r.ProposedBy, r.RunID, r.ReplacesID, r.Input, r.Host, r.Repo, slotsJSON, filedByAgent, botID).Scan(&id); err != nil {
 			return err
 		}
 		if len(deps) > 0 {
@@ -422,12 +499,12 @@ func (e *Engine) DecideWithSecrets(ctx context.Context, account int64, actorUser
 			return err
 		}
 		var status, operation, summary, input, host, repo string
-		var wid *string
+		var wid, bid *string
 		var before, proposed, after, secretSlotsJSON []byte
 		var expired bool
 		var rev int
-		err := tx.QueryRow(ctx, `SELECT status,workflow_id::text,before_state,proposed_state,after_state,expires_at <= $3,operation,summary,input,host,repo,secret_slots,revision
-   FROM workflow_proposals WHERE id=$1 AND account_id=$2 FOR UPDATE`, id, account, e.Now()).Scan(&status, &wid, &before, &proposed, &after, &expired, &operation, &summary, &input, &host, &repo, &secretSlotsJSON, &rev)
+		err := tx.QueryRow(ctx, `SELECT status,workflow_id::text,bot_id::text,before_state,proposed_state,after_state,expires_at <= $3,operation,summary,input,host,repo,secret_slots,revision
+   FROM workflow_proposals WHERE id=$1 AND account_id=$2 FOR UPDATE`, id, account, e.Now()).Scan(&status, &wid, &bid, &before, &proposed, &after, &expired, &operation, &summary, &input, &host, &repo, &secretSlotsJSON, &rev)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}
@@ -475,6 +552,51 @@ func (e *Engine) DecideWithSecrets(ctx context.Context, account int64, actorUser
 			if wantRev := expectedProposalRevisionOf(ctx); wantRev > 0 && rev != wantRev {
 				return conflict("proposal changed (now revision %d, you reviewed revision %d); reload and review it again", rev, wantRev)
 			}
+		}
+		if IsBotOperation(operation) {
+			if e.BotProposals == nil {
+				return bad("bot proposals are not enabled on this server")
+			}
+			botID := ""
+			if bid != nil {
+				botID = *bid
+			}
+			actorName := "account:owner"
+			if strings.TrimSpace(actorUsername) != "" {
+				actorName = "account:" + strings.TrimSpace(actorUsername)
+			}
+			decidedBy := ""
+			if actorUsername != "" {
+				decidedBy = "account:" + actorUsername
+			}
+			now := e.Now()
+			if action == "undo" {
+				undoState, err := e.BotProposals.UndoProposalTx(ctx, tx, account, actorName, operation, botID, before, after)
+				if err != nil {
+					return err
+				}
+				if _, err = tx.Exec(ctx, "UPDATE workflow_proposals SET status='undone',undo_state=$2,undone_at=$3 WHERE id=$1", id, undoState, now); err != nil {
+					return err
+				}
+				_, err = tx.Exec(ctx, `INSERT INTO workflow_proposal_events (proposal_id, account_id, kind, actor, on_behalf_of, at)
+					VALUES ($1, $2, 'undone', $3, false, $4)`, id, account, decidedBy, now)
+				return err
+			}
+			appliedBotID, afterState, stale, err := e.BotProposals.ApplyProposalTx(ctx, tx, account, actorName, operation, botID, before, proposed)
+			if err != nil {
+				return err
+			}
+			if stale {
+				refusal = conflict("proposal is stale; bot changed")
+				return set("stale")
+			}
+			if _, err = tx.Exec(ctx, `UPDATE workflow_proposals SET status='applied',bot_id=NULLIF($2,'')::uuid,after_state=$3,decided_at=$4,
+				approved_at=$4,approved_by=$5,decided_by=$5 WHERE id=$1`, id, appliedBotID, afterState, now, decidedBy); err != nil {
+				return err
+			}
+			_, err = tx.Exec(ctx, `INSERT INTO workflow_proposal_events (proposal_id, account_id, kind, actor, revision, on_behalf_of, at)
+				VALUES ($1, $2, 'approved', $3, $4, false, $5)`, id, account, decidedBy, rev, now)
+			return err
 		}
 		var current, base, target *WorkflowState
 		if wid != nil {

@@ -59,6 +59,9 @@ type Engine struct {
 	// SignoffClassifier is the independent half of a V2 run's risk sign-off policy (signoff.go); nil
 	// is signoff.ContentClassifier.
 	SignoffClassifier signoff.Classifier
+	// BotProposals validates, applies, undoes and checks freshness of bot lifecycle proposals
+	// (bot_create, bot_update, bot_delete). Implemented by *bot.Store and wired by the web server.
+	BotProposals BotProposalHandler
 }
 
 // afterCommit runs work, which follows a committed change, through Deferred, or inline with ctx.

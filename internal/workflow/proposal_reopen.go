@@ -25,12 +25,12 @@ func (e *Engine) reopenProposalTx(ctx context.Context, tx pgx.Tx, account int64,
 	if !uuidRe.MatchString(id) {
 		return ErrNotFound
 	}
-	var status string
-	var wid *string
+	var status, operation string
+	var wid, bid *string
 	var before []byte
 	var expired bool
 	var rejected *time.Time
-	err := tx.QueryRow(ctx, `SELECT status,workflow_id::text,before_state,expires_at<=$3,decided_at FROM workflow_proposals WHERE id=$1 AND account_id=$2 FOR UPDATE`, id, account, e.Now()).Scan(&status, &wid, &before, &expired, &rejected)
+	err := tx.QueryRow(ctx, `SELECT status,operation,workflow_id::text,bot_id::text,before_state,expires_at<=$3,decided_at FROM workflow_proposals WHERE id=$1 AND account_id=$2 FOR UPDATE`, id, account, e.Now()).Scan(&status, &operation, &wid, &bid, &before, &expired, &rejected)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrNotFound
 	}
@@ -40,22 +40,45 @@ func (e *Engine) reopenProposalTx(ctx context.Context, tx pgx.Tx, account int64,
 	if status != "rejected" || expired {
 		return conflict("reopening requires a rejected, unexpired proposal")
 	}
-	var current, base *WorkflowState
-	if wid != nil {
-		current, err = workflowState(ctx, tx, account, *wid)
+	if IsBotOperation(operation) {
+		if e.BotProposals == nil {
+			return bad("bot proposals are not enabled on this server")
+		}
+		botID := ""
+		if bid != nil {
+			botID = *bid
+		}
+		fresh, err := e.BotProposals.CheckProposalFreshTx(ctx, tx, account, operation, botID, before)
 		if err != nil {
 			return err
 		}
+		if !fresh {
+			return conflict("proposal is stale; bot changed")
+		}
+	} else {
+		var current, base *WorkflowState
+		if wid != nil {
+			current, err = workflowState(ctx, tx, account, *wid)
+			if err != nil {
+				return err
+			}
+		}
+		if err = json.Unmarshal(before, &base); err != nil {
+			return err
+		}
+		if !reflect.DeepEqual(current, base) {
+			return conflict("proposal is stale; workflow changed")
+		}
 	}
-	if err = json.Unmarshal(before, &base); err != nil {
+	now := e.Now()
+	if _, err = tx.Exec(ctx, `INSERT INTO workflow_proposal_reopens(proposal_id,actor,question_id,rejected_at,reopened_at) VALUES($1,$2,$3,$4,$5)`, id, actor, question, rejected, now); err != nil {
 		return err
 	}
-	if !reflect.DeepEqual(current, base) {
-		return conflict("proposal is stale; workflow changed")
-	}
-	if _, err = tx.Exec(ctx, `INSERT INTO workflow_proposal_reopens(proposal_id,actor,question_id,rejected_at,reopened_at) VALUES($1,$2,$3,$4,$5)`, id, actor, question, rejected, e.Now()); err != nil {
+	// Pending again: the rejection's decider no longer describes the proposal (its history keeps it).
+	if _, err = tx.Exec(ctx, `UPDATE workflow_proposals SET status='pending',decided_at=NULL,decided_by='',decided_agent_token_id=NULL,decided_agent_id='' WHERE id=$1`, id); err != nil {
 		return err
 	}
-	_, err = tx.Exec(ctx, `UPDATE workflow_proposals SET status='pending',decided_at=NULL WHERE id=$1`, id)
+	_, err = tx.Exec(ctx, `INSERT INTO workflow_proposal_events (proposal_id, account_id, kind, actor, on_behalf_of, at)
+		VALUES ($1, $2, 'reopened', $3, false, $4)`, id, account, actor, now)
 	return err
 }

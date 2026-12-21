@@ -736,14 +736,14 @@ func (e *Engine) ApproveProposalWithAgentToken(ctx context.Context, t AgentToken
 			return err
 		}
 		var status, op, proposer, proposedBy, filedByAgentID, summary, input, host, repo string
-		var wid *string
+		var wid, bid *string
 		var before, proposed []byte
 		var expired, hasSecretSlots bool
 		var rev int
-		err = tx.QueryRow(ctx, `SELECT status, operation, proposer, proposed_by, filed_by_agent_id, workflow_id::text, summary, input, host, repo,
+		err = tx.QueryRow(ctx, `SELECT status, operation, proposer, proposed_by, filed_by_agent_id, workflow_id::text, bot_id::text, summary, input, host, repo,
 			before_state, proposed_state, expires_at <= $3, revision, coalesce(jsonb_array_length(secret_slots), 0) > 0
 			FROM workflow_proposals WHERE id = $1 AND account_id = $2 FOR UPDATE`, proposalID, cur.Account, e.Now()).Scan(
-			&status, &op, &proposer, &proposedBy, &filedByAgentID, &wid, &summary, &input, &host, &repo,
+			&status, &op, &proposer, &proposedBy, &filedByAgentID, &wid, &bid, &summary, &input, &host, &repo,
 			&before, &proposed, &expired, &rev, &hasSecretSlots)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
@@ -778,7 +778,12 @@ func (e *Engine) ApproveProposalWithAgentToken(ctx context.Context, t AgentToken
 			return forbidden("this proposal declares secret slots: Zach approves it in Intelligence, where he can fill them")
 		}
 		if isPrivilegedProposal(op) && !cur.HasAction(AgentTokenProposalApprovePrivileged) {
-			return forbidden("approving a %s proposal (creating or changing a workflow, schedule, secret, or token) requires the separate %s permission", op, AgentTokenProposalApprovePrivileged)
+			return forbidden("approving a %s proposal (creating or changing a workflow, bot, schedule, secret, or token) requires the separate %s permission", op, AgentTokenProposalApprovePrivileged)
+		}
+		if IsBotOperation(op) && cur.BotID != "" {
+			// A bot's session never edits or deletes bots directly (bot_edit and bot_delete are
+			// refused for it), so it never approves a bot lifecycle change either.
+			return forbidden("a bot's agent session cannot approve a %s proposal: Zach, or an agent token granted %s, approves bot changes", op, AgentTokenProposalApprovePrivileged)
 		}
 		if status != "pending" {
 			return conflict("proposal is %s", status)
@@ -790,6 +795,10 @@ func (e *Engine) ApproveProposalWithAgentToken(ctx context.Context, t AgentToken
 		}
 		if wantRev := expectedProposalRevisionOf(ctx); wantRev > 0 && rev != wantRev {
 			return conflict("proposal changed (now revision %d, expected revision %d); review it again", rev, wantRev)
+		}
+
+		if IsBotOperation(op) {
+			return e.approveBotProposalWithAgentTokenTx(ctx, tx, cur, agentID, proposalID, op, bid, before, proposed, rev, &out, &refusal)
 		}
 
 		var current, base, target *WorkflowState
@@ -898,4 +907,52 @@ func (e *Engine) ApproveProposalWithAgentToken(ctx context.Context, t AgentToken
 		flushPushes()
 	})
 	return out, nil
+}
+
+// approveBotProposalWithAgentTokenTx applies pending bot lifecycle proposal proposalID (bot_create,
+// bot_update or bot_delete) for live token cur, whose permissions, scope and actor checks
+// ApproveProposalWithAgentToken has already made. A stale proposal is marked stale and refused
+// through refusal; an applied one records the token as its decider, on the owner's behalf.
+func (e *Engine) approveBotProposalWithAgentTokenTx(ctx context.Context, tx pgx.Tx, cur AgentToken, agentID, proposalID, op string, bid *string, before, proposed []byte, rev int, out *AgentTokenProposalResult, refusal *error) error {
+	if e.BotProposals == nil {
+		return bad("bot proposals are not enabled on this server")
+	}
+	botID := ""
+	if bid != nil {
+		botID = *bid
+	}
+	actor := agentTokenActorLabel(cur, agentID)
+	appliedBotID, afterState, stale, err := e.BotProposals.ApplyProposalTx(ctx, tx, cur.Account, actor, op, botID, before, proposed)
+	if err != nil {
+		return err
+	}
+	now := e.Now()
+	if stale {
+		*refusal = conflict("proposal is stale; bot changed")
+		_, err = tx.Exec(ctx, `UPDATE workflow_proposals SET status = 'stale', decided_at = $2 WHERE id = $1`, proposalID, now)
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE workflow_proposals
+		SET status = 'applied', bot_id = NULLIF($2, '')::uuid, after_state = $3, decided_at = $4,
+		    approved_at = $4, approved_by = $5, decided_by = $5, decided_agent_token_id = $6, decided_agent_id = $7
+		WHERE id = $1`, proposalID, appliedBotID, afterState, now, actor, cur.ID, agentID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO workflow_proposal_events
+		(proposal_id, account_id, kind, actor, actor_agent_id, agent_token_id, bot_id, bot_turn_id, revision, on_behalf_of, at)
+		VALUES ($1, $2, 'approved', $3, $4, $5, NULL, $6, $7, true, $8)`,
+		proposalID, cur.Account, actor, agentID, cur.ID, botTurnOf(ctx), rev, now); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE agent_approval_tokens SET use_count = use_count + 1, last_used_at = $2 WHERE id = $1`, cur.ID, now); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO agent_approval_token_uses
+		(token_id, account_id, proposal_id, bot_id, action, agent_id, at, allowed, bot_turn_id)
+		VALUES ($1, $2, $3, NULLIF($4, '')::uuid, $5, $6, $7, true, $8)`,
+		cur.ID, cur.Account, proposalID, appliedBotID, AgentTokenProposalApprove, agentID, now, botTurnOf(ctx)); err != nil {
+		return err
+	}
+	*out = AgentTokenProposalResult{ProposalID: proposalID, Status: "applied", Revision: rev}
+	return nil
 }

@@ -29,15 +29,15 @@ const maxBotRequest = 2 << 20
 
 func (a *app) botRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/bots", a.botCaller(bot.ActionBotCreate, a.createBot))
-	mux.HandleFunc("PUT /api/bots/{id}", a.write(a.botOwner(a.updateBot)))
-	mux.HandleFunc("DELETE /api/bots/{id}", a.write(a.botOwner(a.deleteBot)))
+	mux.HandleFunc("PUT /api/bots/{id}", a.botCaller(bot.ActionBotUpdate, a.updateBot))
+	mux.HandleFunc("DELETE /api/bots/{id}", a.botCaller(bot.ActionBotDelete, a.deleteBot))
 	mux.HandleFunc("POST /api/bots/{id}/threads", a.botCaller(bot.ActionBotThread, a.createBotThread))
 	mux.HandleFunc("POST /api/bots/{id}/messages", a.botCaller(bot.ActionBotMessage, a.postBotMessage))
 	mux.HandleFunc("PUT /api/bots/{id}/files", a.botCaller(bot.ActionBotFilePut, a.putBotFile))
 	mux.HandleFunc("DELETE /api/bots/{id}/files", a.botCaller(bot.ActionBotFileDelete, a.deleteBotFile))
 	mux.HandleFunc("POST /api/bots/{id}/routines", a.botCaller(bot.ActionBotRoutineCreate, a.createBotRoutine))
-	mux.HandleFunc("PUT /api/bots/{id}/routines/{rid}", a.write(a.botOwner(a.updateBotRoutine)))
-	mux.HandleFunc("DELETE /api/bots/{id}/routines/{rid}", a.write(a.botOwner(a.deleteBotRoutine)))
+	mux.HandleFunc("PUT /api/bots/{id}/routines/{rid}", a.botCaller(bot.ActionBotRoutineUpdate, a.updateBotRoutine))
+	mux.HandleFunc("DELETE /api/bots/{id}/routines/{rid}", a.botCaller(bot.ActionBotRoutineDelete, a.deleteBotRoutine))
 	mux.HandleFunc("POST /api/bots/{id}/routines/{rid}/run", a.botCaller(bot.ActionBotRoutineRun, a.runBotRoutine))
 	mux.HandleFunc("POST /api/bots/{id}/turns/{tid}/cancel", a.botCaller(bot.ActionBotTurnCancel, a.cancelBotTurn))
 	// a gate test runs a gate once and answers what it said: no firing, turn or failure count

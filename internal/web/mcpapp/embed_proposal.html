@@ -99,7 +99,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible { outline: 2px
   <p id="err" class="error" role="alert">{{.Error}}</p>
 {{else if .Pending}}
   <div class="row">
-    <p class="muted">Approving as <strong>{{.Username}}</strong> · {{if eq .Operation "run"}}Approving starts one run.{{else}}Approving applies this workflow change.{{end}}</p>
+    <p class="muted">Approving as <strong>{{.Username}}</strong> · {{if eq .Operation "run"}}Approving starts one run.{{else if or (eq .Operation "bot_create") (eq .Operation "bot_update") (eq .Operation "bot_delete")}}Approving applies this bot change.{{else}}Approving applies this workflow change.{{end}}</p>
   </div>
   <section class="substance" aria-label="Proposal details">
     <div class="substance-head">

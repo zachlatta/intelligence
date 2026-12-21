@@ -31,15 +31,26 @@ Change, as an agent with an agent approval token (INTELLIGENCE_AGENT_TOKEN, --to
   intelligence bot create --slug <slug> --name <name>
       (--model-group <group> | --provider <p> --model <m> [--thinking <t>])
       [--bg-model-group <group> | --bg-provider <p> --bg-model <m> [--bg-thinking <t>]]
-      [--role <text>] [--template blank|chief-of-staff|monitor]
+      [--emoji <emoji>] [--role <text>] [--primary=true|false] [--template blank|chief-of-staff|monitor]
       [--runtime paseo|container] [--host <host>] [--repo <path>] [--repo-url <host/owner/name>]
-      [--notify-policy all|important|urgent_only|none]                                 (needs create)
+      [--pdw-capabilities <c1,c2>] [--notify-policy all|important|urgent_only|none]   (needs create; primary/elevated PDW also needs bot_edit)
       A model group (its token, name or id: read model_groups) gives each turn the group's best eligible
       model as it starts; a fixed --provider/--model given too is its fallback. The background (routines)
       follows the foreground unless given its own.
+  intelligence bot update <bot> [--name <name>] [--emoji <emoji>] [--role <text>] [--primary=true|false]
+      [--status active|paused] [--model-group <group>] [--bg-model-group <group>]
+      [--provider <p>] [--model <m>] [--thinking <t>] [--bg-provider <p>] [--bg-model <m>] [--bg-thinking <t>]
+      [--runtime paseo|container] [--host <host>] [--repo <path>] [--repo-url <host/owner/name>]
+      [--pdw-capabilities <c1,c2>] [--notify-policy all|important|urgent_only|none]   (needs bot_edit)
+  intelligence bot delete <bot>                                                        (needs bot_delete)
   intelligence bot message <bot> --text <text>|@<file>|- [--thread <id>]              (needs launch or input)
-  intelligence bot file put <bot> --path <path> --content <text>|@<file>|- [--expect <sha256>|new]   (create)
-  intelligence bot file rm <bot> --path <path>                                         (needs create)
+  intelligence bot file put <bot> --path <path> --content <text>|@<file>|- [--expect <sha256>|new]   (create or bot_edit)
+  intelligence bot file rm <bot> --path <path>                                         (needs create or bot_edit)
+
+Propose bot changes for human review (this host's key, no agent token needed; prints id and approvalURL):
+  intelligence bot propose create --slug <slug> --name <name> --summary <text> [...]
+  intelligence bot propose update <bot> --summary <text> [--base-updated-at <RFC3339>] [...]
+  intelligence bot propose delete <bot> --summary <text> [--base-updated-at <RFC3339>]
   intelligence bot routine create <bot> --name <name> --instructions <text>|@<file>|-
       (--cron '<expr>' [--tz <zone>] | --every <duration> | --at <RFC 3339>)
       [--gate <command>] [--isolated[=false]] [--overlap skip|queue] [--model-class background|foreground]
@@ -129,7 +140,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		return 2
 	}
 	if len(args) == 0 {
-		return usage(errors.New("want ls, show, create, message, file, routine, reply, card, quiet, notify, done, fail, session or runs"))
+		return usage(errors.New("want ls, show, create, update, delete, propose, message, file, routine, reply, card, quiet, notify, done, fail, session or runs"))
 	}
 	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
 		fmt.Fprintln(stdout, BotCLIUsage)
@@ -145,7 +156,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	}
 	c := agentTokenClient{ctx: ctx, getenv: getenv, stdout: stdout, stderr: stderr, client: client, sleep: time.Sleep}
 	sub := ""
-	if (cmd == "file" || cmd == "routine" || cmd == "session" || cmd == "runs" || cmd == "proposals") && len(rest) > 0 {
+	if (cmd == "file" || cmd == "routine" || cmd == "session" || cmd == "runs" || cmd == "proposals" || cmd == "propose") && len(rest) > 0 {
 		sub, rest = rest[0], rest[1:]
 	}
 	fs := flag.NewFlagSet("intelligence bot "+cmd, flag.ContinueOnError)
@@ -156,11 +167,13 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	text, thread, summary, errText, to := str("text"), str("thread"), str("summary"), str("error"), str("to")
 	title, body, urgency := str("title"), str("body"), str("urgency")
 	path, content, expect, query, prefix := str("path"), str("content"), str("expect"), str("query"), str("prefix")
-	slug, name, role, tmpl := str("slug"), str("name"), str("role"), str("template")
+	slug, name, emoji, role, tmpl := str("slug"), str("name"), str("emoji"), str("role"), str("template")
 	provider, model, thinking := str("provider"), str("model"), str("thinking")
 	bgProvider, bgModel, bgThinking := str("bg-provider"), str("bg-model"), str("bg-thinking")
 	modelGroup, bgModelGroup := str("model-group"), str("bg-model-group")
 	runtime, host, repo, repoURL, notifyPolicy := str("runtime"), str("host"), str("repo"), str("repo-url"), str("notify-policy")
+	pdwCaps, baseUpdatedAt := str("pdw-capabilities"), str("base-updated-at")
+	primary := fs.Bool("primary", false, "")
 	instructions, cron, tz, every, at, gate, overlap := str("instructions"), str("cron"), str("tz"), str("every"), str("at"), str("gate"), str("overlap")
 	modelClass, routineStatus := str("model-class"), str("status")
 	scope, runRef, actions, reason, input, idem := str("scope"), str("run"), str("actions"), str("reason"), str("input"), str("idempotency-key")
@@ -227,6 +240,53 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		return c.printJSON(c.do(http.MethodPost, p, "", body))
 	}
 
+	parsePDWCaps := func(raw string) []string {
+		out := []string{}
+		for _, part := range strings.Split(raw, ",") {
+			part = strings.TrimSpace(part)
+			if part != "" {
+				out = append(out, part)
+			}
+		}
+		return out
+	}
+	buildCreateSpec := func() map[string]any {
+		spec := map[string]any{"slug": *slug, "name": *name, "emoji": *emoji, "role": *role, "template": *tmpl, "provider": *provider, "model": *model,
+			"thinking": *thinking, "bgProvider": *bgProvider, "bgModel": *bgModel, "bgThinking": *bgThinking, "runtime": *runtime,
+			"host": *host, "repo": *repo, "repoUrl": *repoURL, "notifyPolicy": *notifyPolicy, "modelGroup": *modelGroup, "bgModelGroup": *bgModelGroup}
+		if visited["primary"] {
+			spec["primary"] = *primary
+		}
+		if visited["pdw-capabilities"] {
+			spec["pdwCapabilities"] = parsePDWCaps(*pdwCaps)
+		}
+		return spec
+	}
+	buildUpdatePatch := func() map[string]any {
+		patch := map[string]any{}
+		for flagName, pair := range map[string]struct{ key, val string }{
+			"name": {"name", *name}, "emoji": {"emoji", *emoji}, "role": {"role", *role},
+			"status": {"status", *routineStatus}, "provider": {"provider", *provider},
+			"model": {"model", *model}, "thinking": {"thinking", *thinking},
+			"bg-provider": {"bgProvider", *bgProvider}, "bg-model": {"bgModel", *bgModel},
+			"bg-thinking": {"bgThinking", *bgThinking}, "model-group": {"modelGroup", *modelGroup},
+			"bg-model-group": {"bgModelGroup", *bgModelGroup}, "runtime": {"runtime", *runtime},
+			"host": {"host", *host}, "repo": {"repo", *repo}, "repo-url": {"repoUrl", *repoURL},
+			"notify-policy": {"notifyPolicy", *notifyPolicy},
+		} {
+			if visited[flagName] {
+				patch[pair.key] = pair.val
+			}
+		}
+		if visited["primary"] {
+			patch["primary"] = *primary
+		}
+		if visited["pdw-capabilities"] {
+			patch["pdwCapabilities"] = parsePDWCaps(*pdwCaps)
+		}
+		return patch
+	}
+
 	switch cmd {
 	case "ls", "list":
 		return c.botSQL(`SELECT slug, name, status, is_primary AS primary, coalesce(model_group, provider || '/' || model) AS model,
@@ -253,10 +313,62 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		return c.botSQL(`SELECT id, name, status, coalesce(cron, every_seconds::text || 's', run_at::text) AS cadence, tz, next_at, last_firing_status, last_turn_outcome
 			FROM bot_routine_status WHERE bot_id = (SELECT id FROM bot_status WHERE ` + cond + `) ORDER BY created_at`)
 	case "create":
-		spec := map[string]any{"slug": *slug, "name": *name, "role": *role, "template": *tmpl, "provider": *provider, "model": *model,
-			"thinking": *thinking, "bgProvider": *bgProvider, "bgModel": *bgModel, "bgThinking": *bgThinking, "runtime": *runtime,
-			"host": *host, "repo": *repo, "repoUrl": *repoURL, "notifyPolicy": *notifyPolicy, "modelGroup": *modelGroup, "bgModelGroup": *bgModelGroup}
-		return withToken(http.MethodPost, "/api/bots", spec)
+		return withToken(http.MethodPost, "/api/bots", buildCreateSpec())
+	case "update":
+		ref, err := bot()
+		if err != nil {
+			return usage(err)
+		}
+		patch := buildUpdatePatch()
+		if len(patch) == 0 {
+			return usage(errors.New("update needs at least one field flag (such as --name, --model-group, --runtime, --primary, --status, --pdw-capabilities)"))
+		}
+		return withToken(http.MethodPut, "/api/bots/"+ref, patch)
+	case "delete":
+		ref, err := bot()
+		if err != nil {
+			return usage(err)
+		}
+		return withToken(http.MethodDelete, "/api/bots/"+ref, nil)
+	case "propose":
+		sum, err := readText("--summary", *summary)
+		if err != nil || strings.TrimSpace(sum) == "" {
+			return usage(errors.Join(errors.New("propose needs --summary <text>|@<file>|-"), err))
+		}
+		req := map[string]any{"summary": sum}
+		switch sub {
+		case "create":
+			req["operation"] = "bot_create"
+			req["bot"] = buildCreateSpec()
+		case "update":
+			ref, err := bot()
+			if err != nil {
+				return usage(err)
+			}
+			patch := buildUpdatePatch()
+			if len(patch) == 0 {
+				return usage(errors.New("propose update needs at least one field flag"))
+			}
+			req["operation"] = "bot_update"
+			req["botId"] = ref
+			if *baseUpdatedAt != "" {
+				req["baseUpdatedAt"] = *baseUpdatedAt
+			}
+			req["bot"] = patch
+		case "delete":
+			ref, err := bot()
+			if err != nil {
+				return usage(err)
+			}
+			req["operation"] = "bot_delete"
+			req["botId"] = ref
+			if *baseUpdatedAt != "" {
+				req["baseUpdatedAt"] = *baseUpdatedAt
+			}
+		default:
+			return usage(fmt.Errorf("propose %q: want create, update or delete", sub))
+		}
+		return c.printJSON(c.do(http.MethodPost, "/api/workflow-proposals", "", req))
 	case "message":
 		ref, err := bot()
 		if err != nil {
