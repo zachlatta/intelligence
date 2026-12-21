@@ -26,7 +26,7 @@ class MainActivity : AppCompatActivity() {
         const val EXTRA_TARGET_URL = "target_url"
         const val EXTRA_SERVER_URL = "server_url"
         /** A notification button's tap: POST [EXTRA_ACTION_URL], then open the page it names. */
-        const val ACTION_NOTIFICATION_BUTTON = "com.zachlatta.intelligence.NOTIFICATION_BUTTON"
+        const val ACTION_NOTIFICATION_BUTTON = "${BuildConfig.APPLICATION_ID}.NOTIFICATION_BUTTON"
         const val EXTRA_ACTION_URL = "action_url"
         const val EXTRA_NOTIFICATION_ID = "notification_id"
         private const val REQ_INITIAL_PERMS = 4101
@@ -63,12 +63,23 @@ class MainActivity : AppCompatActivity() {
             onUrlChanged = { url ->
                 currentConversationId = UrlNormalizer.conversationIdFromUrl(url)
                 ActiveConversationTracker.setVisible(ACTIVITY_KEY, currentConversationId)
+                val server = prefs.serverUrl
+                if (UrlNormalizer.shouldRedirectHomeToBots(server, url, BuildConfig.BOTS_ONLY)) {
+                    val cookies = CookieManager.getInstance().getCookie(server).orEmpty()
+                    if (cookies.contains("intelligence_session=")) {
+                        configurator.loadUrl(defaultStartUrl(server))
+                    }
+                }
             },
         )
         configurator.configure(webView)
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
+                if (BuildConfig.BOTS_ONLY && UrlNormalizer.isBotsRootUrl(prefs.serverUrl, webView.url)) {
+                    finish()
+                    return
+                }
                 if (webView.canGoBack()) {
                     webView.goBack()
                 } else {
@@ -100,7 +111,7 @@ class MainActivity : AppCompatActivity() {
             configurator.loadUrl(safeTarget)
         } else if (server != loadedServerUrl) {
             loadedServerUrl = server
-            configurator.loadUrl(loadedServerUrl)
+            configurator.loadUrl(defaultStartUrl(loadedServerUrl))
         }
     }
 
@@ -114,7 +125,7 @@ class MainActivity : AppCompatActivity() {
         }
         if (loadedServerUrl != server) {
             loadedServerUrl = server
-            configurator.loadUrl(server)
+            configurator.loadUrl(defaultStartUrl(server))
         }
         NotificationStreamService.start(this)
     }
@@ -142,6 +153,9 @@ class MainActivity : AppCompatActivity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
     }
 
+    private fun defaultStartUrl(server: String): String =
+        UrlNormalizer.startUrl(server, BuildConfig.START_PATH)
+
     private fun loadInitialPage(intent: Intent?) {
         val server = prefs.serverUrl
         if (server.isBlank()) {
@@ -151,7 +165,7 @@ class MainActivity : AppCompatActivity() {
         loadedServerUrl = server
         if (!performNotificationButton(server, intent)) {
             val safeTarget = UrlNormalizer.validatedTargetUrl(server, intent?.getStringExtra(EXTRA_TARGET_URL))
-            configurator.loadUrl(safeTarget ?: server)
+            configurator.loadUrl(safeTarget ?: defaultStartUrl(server))
         }
         NotificationStreamService.start(this)
     }

@@ -125,7 +125,7 @@ class IntelligenceAppTest {
         assertEquals(a, ConversationNotifier.notificationIdFor("workflow-abc"))
         assertTrue(a >= 2000)
         assertTrue(a != ConversationNotifier.SERVICE_NOTIFICATION_ID)
-        assertTrue(a != ConversationNotifier.notificationIdFor("workflow-abc"))
+        assertTrue(a != ConversationNotifier.notificationIdFor("workflow-xyz"))
     }
 
     @Test
@@ -146,5 +146,117 @@ class IntelligenceAppTest {
         assertEquals("http://localhost:8080", UrlNormalizer.originOf("http://localhost:8080"))
         assertNull(UrlNormalizer.originOf(""))
         assertNull(UrlNormalizer.originOf("ftp://x"))
+    }
+
+    @Test
+    fun startUrlAppendsStartPathToNormalizedServer() {
+        assertEquals("https://intelligence.example.com", UrlNormalizer.startUrl("https://intelligence.example.com/", ""))
+        assertEquals("https://intelligence.example.com/bots", UrlNormalizer.startUrl("https://intelligence.example.com/", "/bots"))
+        assertEquals("https://intelligence.example.com/bots", UrlNormalizer.startUrl("intelligence.example.com", "/bots"))
+        assertEquals("https://intelligence.example.com:8443/bots", UrlNormalizer.startUrl("https://intelligence.example.com:8443/workflows", "/bots"))
+        assertEquals("https://intelligence.example.com/bots", UrlNormalizer.startUrl("https://intelligence.example.com", "bots"))
+    }
+
+    @Test
+    fun isBotsRootUrlMatchesOnlySameOriginBotsRoot() {
+        val server = "https://intelligence.example.com"
+
+        assertTrue(UrlNormalizer.isBotsRootUrl(server, "https://intelligence.example.com/bots"))
+        assertTrue(UrlNormalizer.isBotsRootUrl(server, "https://intelligence.example.com/bots/"))
+        assertTrue(UrlNormalizer.isBotsRootUrl(server, "https://intelligence.example.com/bots?tab=all"))
+        assertFalse(UrlNormalizer.isBotsRootUrl(server, "https://intelligence.example.com/bots/chief"))
+        assertFalse(UrlNormalizer.isBotsRootUrl(server, "https://intelligence.example.com/"))
+        assertFalse(UrlNormalizer.isBotsRootUrl(server, "https://intelligence.example.com/login"))
+        assertFalse(UrlNormalizer.isBotsRootUrl(server, "https://evil.example.com/bots"))
+        assertFalse(UrlNormalizer.isBotsRootUrl(server, null))
+    }
+
+    @Test
+    fun shouldRedirectHomeToBotsOnlyRedirectsSameOriginHomeInBotsMode() {
+        val server = "https://intelligence.example.com"
+
+        assertTrue(UrlNormalizer.shouldRedirectHomeToBots(server, "https://intelligence.example.com/", botsOnly = true))
+        assertTrue(UrlNormalizer.shouldRedirectHomeToBots(server, "https://intelligence.example.com", botsOnly = true))
+        assertFalse(UrlNormalizer.shouldRedirectHomeToBots(server, "https://intelligence.example.com/", botsOnly = false))
+        assertFalse(UrlNormalizer.shouldRedirectHomeToBots(server, "https://intelligence.example.com/login", botsOnly = true))
+        assertFalse(UrlNormalizer.shouldRedirectHomeToBots(server, "https://intelligence.example.com/bots", botsOnly = true))
+        assertFalse(UrlNormalizer.shouldRedirectHomeToBots(server, "https://intelligence.example.com/bots/chief", botsOnly = true))
+        assertFalse(UrlNormalizer.shouldRedirectHomeToBots(server, "https://intelligence.example.com/workflow-proposals/123", botsOnly = true))
+        assertFalse(UrlNormalizer.shouldRedirectHomeToBots(server, "https://intelligence.example.com/workflow-runs/abc", botsOnly = true))
+        assertFalse(UrlNormalizer.shouldRedirectHomeToBots(server, "https://intelligence.example.com/agent-tokens/xyz", botsOnly = true))
+        assertFalse(UrlNormalizer.shouldRedirectHomeToBots(server, "https://evil.example.com/", botsOnly = true))
+        assertFalse(UrlNormalizer.shouldRedirectHomeToBots(server, null, botsOnly = true))
+    }
+
+    @Test
+    fun conversationIdFromUrlHandlesWorkflowRunsAndBots() {
+        assertEquals(
+            "workflow-456",
+            UrlNormalizer.conversationIdFromUrl("https://intelligence.example.com/workflow-runs/456"),
+        )
+        assertEquals(
+            "bot-chief",
+            UrlNormalizer.conversationIdFromUrl("https://intelligence.example.com/bots/chief"),
+        )
+        assertEquals(
+            "bot-chief",
+            UrlNormalizer.conversationIdFromUrl("/bots/chief"),
+        )
+        assertEquals(
+            "bot-00000000-0000-0000-0000-000000000001",
+            UrlNormalizer.conversationIdFromUrl("https://intelligence.example.com/bots/00000000-0000-0000-0000-000000000001"),
+        )
+        assertNull(UrlNormalizer.conversationIdFromUrl("https://intelligence.example.com/bots"))
+        assertNull(UrlNormalizer.conversationIdFromUrl("https://intelligence.example.com/bots/"))
+        assertNull(UrlNormalizer.conversationIdFromUrl("https://intelligence.example.com/account"))
+    }
+
+    @Test
+    fun notificationFilterLimitsBotsFlavorToBotEvents() {
+        val workflowAsk = NotificationEvent(
+            id = 1, kind = "workflow_ask", conversationId = "workflow-abc",
+            conversationTitle = "Billing fix", title = "Billing fix needs you", body = "Which plan?",
+            url = "/workflow-runs/abc", tag = "workflow-abc",
+        )
+        val botAlert = NotificationEvent(
+            id = 2, kind = "bot_alert", conversationId = "bot-00000000-0000-0000-0000-000000000001",
+            conversationTitle = "Chief", title = "Chief: Morning brief", body = "All clear",
+            url = "/bots/chief", tag = "bot-00000000-0000-0000-0000-000000000001",
+        )
+        val botReply = NotificationEvent(
+            id = 3, kind = "bot_reply", conversationId = "bot-00000000-0000-0000-0000-000000000001",
+            conversationTitle = "Chief", title = "Chief", body = "Done",
+            url = "/bots/chief", tag = "bot-00000000-0000-0000-0000-000000000001",
+        )
+        val botsUrlOnly = NotificationEvent(
+            id = 4, kind = "custom", conversationId = "bot-custom",
+            conversationTitle = "Helper", title = "Helper", body = "Ping",
+            url = "/bots/helper", tag = "bot-custom",
+        )
+        val unrelatedPrefix = NotificationEvent(
+            id = 5, kind = "workflow_ask", conversationId = "other",
+            conversationTitle = "Other", title = "Other", body = "No",
+            url = "/bots-archive/1", tag = "other",
+        )
+
+        // Full app receives everything.
+        assertTrue(NotificationFilter.shouldNotify(botsOnly = false, workflowAsk))
+        assertTrue(NotificationFilter.shouldNotify(botsOnly = false, botAlert))
+        assertTrue(NotificationFilter.shouldNotify(botsOnly = false, botReply))
+        assertTrue(NotificationFilter.shouldNotify(botsOnly = false, botsUrlOnly))
+        assertTrue(NotificationFilter.shouldNotify(botsOnly = false, unrelatedPrefix))
+
+        // Bots-only flavor receives only bot notifications.
+        assertFalse(NotificationFilter.shouldNotify(botsOnly = true, workflowAsk))
+        assertTrue(NotificationFilter.shouldNotify(botsOnly = true, botAlert))
+        assertTrue(NotificationFilter.shouldNotify(botsOnly = true, botReply))
+        assertTrue(NotificationFilter.shouldNotify(botsOnly = true, botsUrlOnly))
+        assertFalse(NotificationFilter.shouldNotify(botsOnly = true, unrelatedPrefix))
+    }
+
+    @Test
+    fun intentActionsAreScopedToApplicationId() {
+        assertTrue(MainActivity.ACTION_NOTIFICATION_BUTTON.startsWith("${BuildConfig.APPLICATION_ID}."))
+        assertTrue(NotificationStreamService.ACTION_RECONNECT.startsWith("${BuildConfig.APPLICATION_ID}."))
     }
 }

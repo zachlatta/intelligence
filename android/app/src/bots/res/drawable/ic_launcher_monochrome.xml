@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Monochrome adaptive icon for Android themed icons (eyes cut out via evenOdd). -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,27.5 a3,3 0 1,0 0,6 a3,3 0 1,0 0,-6 z" />
+    <path
+        android:pathData="M54,33.5 L54,38.5"
+        android:strokeWidth="3.2"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M31,51 H29 A2.5,2.5 0 0,0 26.5,53.5 V58.5 A2.5,2.5 0 0,0 29,61 H31 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M77,51 H79 A2.5,2.5 0 0,1 81.5,53.5 V58.5 A2.5,2.5 0 0,1 79,61 H77 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M44,38 H64 A13,13 0 0,1 77,51 V61 A13,13 0 0,1 64,74 H44 A13,13 0 0,1 31,61 V51 A13,13 0 0,1 44,38 Z M45.2,50.5 A3,3 0 0,1 48.6,53.1 L49.1,57.1 A3,3 0 0,1 45.8,60.5 A3,3 0 0,1 42.4,57.9 L41.9,53.9 A3,3 0 0,1 45.2,50.5 Z M62.8,50.5 A3,3 0 0,1 66.1,53.9 L65.6,57.9 A3,3 0 0,1 62.2,60.5 A3,3 0 0,1 58.9,57.1 L59.4,53.1 A3,3 0 0,1 62.8,50.5 Z" />
+</vector>

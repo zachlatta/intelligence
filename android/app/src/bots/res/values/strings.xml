@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Bots</string>
+    <string name="settings_title">Bots Settings</string>
+    <string name="settings_shortcut">Settings</string>
+    <string name="channel_service_name">Background Connection</string>
+    <string name="channel_service_desc">Keeps Bots notifications connected in the background</string>
+    <string name="channel_conversations_name">Bot Notifications</string>
+    <string name="channel_conversations_desc">Notifications for bot replies and alerts</string>
+</resources>

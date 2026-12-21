@@ -60,6 +60,7 @@ class WebViewConfigurator(
     companion object {
         const val REQ_RECORD_AUDIO = 4102
         const val USER_AGENT_SUFFIX = " IntelligenceAndroid/1.0"
+        const val BOTS_USER_AGENT_SUFFIX = " IntelligenceBotsAndroid/1.0"
         private const val DOWNLOAD_LISTENER = "IntelligenceDownloads"
         private const val CANT_SAVE_RELOAD = "Couldn't save the file. Reload the page and try again."
         private val saveExecutor = Executors.newSingleThreadExecutor()
@@ -68,6 +69,7 @@ class WebViewConfigurator(
     @SuppressLint("SetJavaScriptEnabled")
     fun configure(webView: WebView) {
         this.webView = webView
+        webView.setBackgroundColor(ContextCompat.getColor(activity, R.color.intelligence_surface))
         val cm = CookieManager.getInstance()
         cm.setAcceptCookie(true)
         cm.setAcceptThirdPartyCookies(webView, false)
@@ -81,6 +83,9 @@ class WebViewConfigurator(
             mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
             if (!userAgentString.contains("IntelligenceAndroid/")) {
                 userAgentString = userAgentString + USER_AGENT_SUFFIX
+            }
+            if (BuildConfig.BOTS_ONLY && !userAgentString.contains("IntelligenceBotsAndroid/")) {
+                userAgentString = userAgentString + BOTS_USER_AGENT_SUFFIX
             }
         }
 

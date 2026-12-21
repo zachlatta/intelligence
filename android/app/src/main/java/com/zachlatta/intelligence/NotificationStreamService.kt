@@ -25,6 +25,21 @@ import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
 /**
+ * Decides which SSE notification events should be shown by the current app flavor.
+ */
+object NotificationFilter {
+    fun shouldNotify(botsOnly: Boolean, event: NotificationEvent): Boolean {
+        if (!botsOnly) return true
+        if (event.kind == "bot_alert" || event.kind == "bot_reply") return true
+        val url = event.url.trim()
+        return url == "/bots" ||
+            url.startsWith("/bots/") ||
+            url.startsWith("/bots?") ||
+            url.startsWith("/bots#")
+    }
+}
+
+/**
  * Foreground service maintaining a persistent authenticated SSE connection to
  * GET /api/notifications/stream on the configured Intelligence server.
  *
@@ -51,7 +66,13 @@ class NotificationStreamService : Service() {
     }
 
     companion object {
-        const val ACTION_RECONNECT = "com.zachlatta.intelligence.ACTION_RECONNECT"
+        const val ACTION_RECONNECT = "${BuildConfig.APPLICATION_ID}.ACTION_RECONNECT"
+
+        private val connectingStatus: String
+            get() = if (BuildConfig.BOTS_ONLY) "Connecting to Bots…" else "Connecting to Intelligence…"
+
+        private val connectedStatus: String
+            get() = if (BuildConfig.BOTS_ONLY) "Connected to Bots" else "Connected"
 
         fun start(context: Context, forceReconnect: Boolean = false) {
             val prefs = AppPrefs(context)
@@ -80,7 +101,7 @@ class NotificationStreamService : Service() {
         ServiceCompat.startForeground(
             this,
             ConversationNotifier.SERVICE_NOTIFICATION_ID,
-            notifier.buildServiceNotification("Connecting to Intelligence…"),
+            notifier.buildServiceNotification(connectingStatus),
             fgsType,
         )
     }
@@ -153,7 +174,7 @@ class NotificationStreamService : Service() {
                 reqBuilder.header("Last-Event-ID", lastId)
             }
 
-            updateStatus("Connecting…")
+            updateStatus(if (BuildConfig.BOTS_ONLY) connectingStatus else "Connecting…")
             var unauthorized = false
             try {
                 val call = httpClient.newCall(reqBuilder.build())
@@ -169,7 +190,7 @@ class NotificationStreamService : Service() {
                         }
                         else -> {
                             backoffMs = 2_000L
-                            updateStatus("Connected")
+                            updateStatus(connectedStatus)
                             val body = resp.body ?: return@use
                             val source = body.source()
                             val parser = SseParser()
@@ -181,7 +202,7 @@ class NotificationStreamService : Service() {
                                 }
                                 if (frame.event == "notification") {
                                     val ev = SseParser.parseNotificationEvent(frame.data)
-                                    if (ev != null) {
+                                    if (ev != null && NotificationFilter.shouldNotify(BuildConfig.BOTS_ONLY, ev)) {
                                         notifier.showConversationNotification(serverUrl, ev)
                                     }
                                 }

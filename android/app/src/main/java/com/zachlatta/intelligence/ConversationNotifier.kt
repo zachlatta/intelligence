@@ -102,8 +102,11 @@ class ConversationNotifier(private val context: Context) {
         }
 
         val conversationId = event.conversationId.take(64)
+        val urlConversationId = UrlNormalizer.conversationIdFromUrl(event.url)
         // The chat is already on screen: the web page shows the new message itself.
-        if (ActiveConversationTracker.isConversationVisible(conversationId)) {
+        if (ActiveConversationTracker.isConversationVisible(conversationId) ||
+            (urlConversationId != null && ActiveConversationTracker.isConversationVisible(urlConversationId))
+        ) {
             return
         }
 

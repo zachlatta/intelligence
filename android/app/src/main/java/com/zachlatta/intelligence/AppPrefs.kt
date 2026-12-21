@@ -95,6 +95,46 @@ object UrlNormalizer {
     }
 
     /**
+     * Normalizes [serverUrl] and appends [startPath] (e.g. "" -> "https://host",
+     * "/bots" -> "https://host/bots").
+     */
+    fun startUrl(serverUrl: String, startPath: String): String {
+        val base = normalizeServerUrl(serverUrl) ?: serverUrl.trim().trimEnd('/')
+        val path = startPath.trim()
+        if (path.isEmpty() || path == "/") return base
+        val normalizedPath = if (path.startsWith("/")) path else "/$path"
+        return "$base$normalizedPath"
+    }
+
+    /**
+     * Returns true when [url] is same-origin with [serverUrl] and its path is /bots or /bots/.
+     */
+    fun isBotsRootUrl(serverUrl: String, url: String?): Boolean {
+        if (!isSameOrigin(serverUrl, url)) return false
+        return try {
+            val path = URI(url!!.trim()).path.orEmpty()
+            path == "/bots" || path == "/bots/"
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * When [botsOnly] is true and [url] is same-origin with path "/" or "" (for example a
+     * post-login redirect to "/"), returns true so the app lands on <serverUrl>/bots.
+     * Leaves /login, /bots/..., /workflow-proposals/..., /workflow-runs/..., etc. alone.
+     */
+    fun shouldRedirectHomeToBots(serverUrl: String, url: String?, botsOnly: Boolean): Boolean {
+        if (!botsOnly || !isSameOrigin(serverUrl, url)) return false
+        return try {
+            val path = URI(url!!.trim()).path.orEmpty()
+            path.isEmpty() || path == "/"
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
      * Resolves a relative notification path (e.g. "/workflow-runs/<id>#reply") against serverUrl.
      */
     fun resolveTargetUrl(serverUrl: String, relativeOrPath: String): String {
@@ -108,15 +148,17 @@ object UrlNormalizer {
     }
 
     /**
-     * Extracts a conversation ID from a loaded WebView URL if it points at a workflow run.
+     * Extracts a conversation ID from a loaded WebView URL or relative path if it points at a
+     * workflow run (/workflow-runs/<id>) or a bot chat (/bots/<slug>).
      */
     fun conversationIdFromUrl(url: String?): String? {
         if (url.isNullOrBlank()) return null
         return try {
-            val path = URI(url).path ?: return null
+            val path = URI(url.trim()).path ?: return null
             val parts = path.trim('/').split('/')
             when {
                 parts.size >= 2 && parts[0] == "workflow-runs" && parts[1].isNotBlank() -> "workflow-${parts[1]}"
+                parts.size >= 2 && parts[0] == "bots" && parts[1].isNotBlank() -> "bot-${parts[1]}"
                 else -> null
             }
         } catch (_: Exception) {
@@ -136,7 +178,7 @@ class AppPrefs(context: Context) {
         }
 
     var suppressPhoneWebPush: Boolean
-        get() = prefs.getBoolean(KEY_SUPPRESS_WEB_PUSH, true)
+        get() = prefs.getBoolean(KEY_SUPPRESS_WEB_PUSH, !BuildConfig.BOTS_ONLY)
         set(value) {
             prefs.edit().putBoolean(KEY_SUPPRESS_WEB_PUSH, value).apply()
         }

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Matches the /bots light canvas (#ffffff) and dark icon/chrome mark (#0e0f11). -->
+    <color name="intelligence_surface">#FFFFFF</color>
+    <color name="intelligence_mark_bg">#0E0F11</color>
+</resources>

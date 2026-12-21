@@ -16,6 +16,26 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    buildFeatures {
+        buildConfig = true
+    }
+
+    flavorDimensions += "surface"
+    productFlavors {
+        create("full") {
+            dimension = "surface"
+            applicationId = "com.zachlatta.intelligence"
+            buildConfigField("String", "START_PATH", "\"\"")
+            buildConfigField("boolean", "BOTS_ONLY", "false")
+        }
+        create("bots") {
+            dimension = "surface"
+            applicationId = "com.zachlatta.intelligence.bots"
+            buildConfigField("String", "START_PATH", "\"/bots\"")
+            buildConfigField("boolean", "BOTS_ONLY", "true")
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
@@ -54,4 +74,10 @@ dependencies {
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
+}
+
+tasks.register("testDebugUnitTest") {
+    group = "verification"
+    description = "Run unit tests for all debug product flavors (full and bots)."
+    dependsOn("testFullDebugUnitTest", "testBotsDebugUnitTest")
 }
