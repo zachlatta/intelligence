@@ -1,0 +1,205 @@
+package web
+
+import (
+	"errors"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/zachlatta/intelligence/internal/accounts"
+	"github.com/zachlatta/intelligence/internal/bot"
+	"github.com/zachlatta/intelligence/internal/workflow"
+)
+
+// Bot agent sessions (README, Bots: Agent sessions; workflow/bot_agent_sessions.go). A bot's
+// running turn asks the owner for an agent session, reads where it stands and gives it up
+// (/api/bot-turns/{id}/agent-session), and, once the owner approves it on /agent-tokens, acts on
+// runs with it: approve, deny, reply and input (/api/bot-turns/{id}/runs/{run}/{action}) and
+// launch (/api/bot-turns/{id}/workflows/{workflow}/runs). The server finds the bot from the turn
+// and its session from the bot: the caller names neither, and no token is ever sent. The run
+// routes are the agent token routes' own handlers, with the bot as the agent (bot:<slug>) and
+// each use recorded with the turn.
+
+func (a *app) botAgentSessionRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /api/bot-turns/{id}/agent-session", a.hostRead(a.botTurnBound(a.botSessionGet)))
+	mux.HandleFunc("POST /api/bot-turns/{id}/agent-session", a.hostWrite(a.botTurnBound(a.botSessionPost)))
+	mux.HandleFunc("POST /api/bot-turns/{id}/runs/{run}/{action}", a.hostWrite(a.botTurnBound(a.botSessionRunAction)))
+	mux.HandleFunc("POST /api/bot-turns/{id}/workflows/{workflow}/runs", a.hostWrite(a.botTurnBound(a.botSessionLaunch)))
+}
+
+// botSessionRequest is POST /api/bot-turns/{id}/agent-session: op request (with the agent token
+// request's fields), status or revoke.
+type botSessionRequest struct {
+	Op string `json:"op"`
+	workflow.AgentTokenRequest
+}
+
+// sessionTurn is the turn host runs ({id}) and its bot, or false once it has answered.
+func (a *app) sessionTurn(w http.ResponseWriter, r *http.Request, account int64, host string) (bot.Turn, bot.Bot, bool) {
+	turn, err := a.bots.HostTurn(r.Context(), account, host, r.PathValue("id"))
+	if err != nil {
+		botAnswer(w, err)
+		return bot.Turn{}, bot.Bot{}, false
+	}
+	b, err := a.bots.Get(r.Context(), account, turn.BotID)
+	if err != nil {
+		botAnswer(w, err)
+		return bot.Turn{}, bot.Bot{}, false
+	}
+	return turn, b, true
+}
+
+// botSessionGet: GET /api/bot-turns/{id}/agent-session: where the bot's session stands.
+func (a *app) botSessionGet(acct accounts.Account, host string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if _, b, ok := a.sessionTurn(w, r, acct.ID, host); ok {
+			a.botSessionStatus(w, r, acct.ID, b)
+		}
+	}
+}
+
+// botSessionPost: POST /api/bot-turns/{id}/agent-session {"op": "request", "scope", "scopeValue"?,
+// "workflows"?, "actions", "launchRepos"?, "ttl"?, "reason"?}: 201 {"id", "status": "pending",
+// "approvalURL", "message"}; {"op": "status"}: as GET; {"op": "revoke"}: 200, the session (or the
+// waiting request) given up.
+func (a *app) botSessionPost(acct accounts.Account, host string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		var req botSessionRequest
+		if !decodeBot(w, r, &req) {
+			return
+		}
+		turn, b, ok := a.sessionTurn(w, r, acct.ID, host)
+		if !ok {
+			return
+		}
+		switch req.Op {
+		case "status":
+			a.botSessionStatus(w, r, acct.ID, b)
+		case "request":
+			t, err := a.wf.RequestBotAgentSession(r.Context(), acct.ID, host, b.ID, req.AgentTokenRequest)
+			if err != nil {
+				workflowResult(w, "", err)
+				return
+			}
+			approvalURL := requestOrigin(a.cfg, r) + "/agent-tokens#token-" + t.ID
+			botJSON(w, http.StatusCreated, map[string]any{
+				"id": t.ID, "status": "pending", "approvalURL": approvalURL, "requestExpiresAt": t.RequestExpiresAt,
+				"scope": t.RequestedScope, "scopeValue": t.RequestedScopeValue, "workflows": t.RequestedWorkflowIDs,
+				"actions": t.RequestedActions, "launchRepos": t.RequestedLaunchRepos, "ttlSeconds": t.RequestedTTLSeconds,
+				"message": "Asked the owner for an agent session " + t.ID + " for bot " + b.Slug + ". Send them this link to approve or deny it: " +
+					approvalURL + " (in an MCP Apps chat, the Intelligence MCP tool show_agent_token, id " + t.ID + ", shows it inline). " +
+					"Once approved, this bot's turns use it at once; there is nothing to claim.",
+			})
+		case "revoke":
+			if err := a.wf.EndBotAgentSession(r.Context(), acct.ID, b.ID, "turn:"+turn.ID); err != nil {
+				workflowResult(w, "", err)
+				return
+			}
+			botJSON(w, http.StatusOK, map[string]any{"revoked": true, "message": "Gave up bot " + b.Slug + "'s agent session."})
+		default:
+			workflowMessage(w, http.StatusBadRequest, "op is request, status or revoke")
+		}
+	}
+}
+
+// botSessionStatus answers where bot b's session stands: {"status": "none"} when it never asked;
+// else its live session when it has one (status active), or its newest request or session
+// (pending, revoked, expired, denied, request_expired): its id, what it allows (scope, actions,
+// workflows, launch repositories), when it expires and the approval URL; and a request still
+// waiting beside a live session (pendingRequest).
+func (a *app) botSessionStatus(w http.ResponseWriter, r *http.Request, account int64, b bot.Bot) {
+	ctx := r.Context()
+	latest, latestStatus, err := a.wf.LatestBotAgentSession(ctx, account, b.ID)
+	if errors.Is(err, workflow.ErrNotFound) {
+		botJSON(w, http.StatusOK, map[string]any{"status": "none", "message": "Bot " + b.Slug +
+			" has no agent session. Ask the owner for one: intelligence bot session request --actions approve,deny,input[,launch] ..."})
+		return
+	}
+	if err != nil {
+		workflowResult(w, "", err)
+		return
+	}
+	t, status := latest, latestStatus
+	live, err := a.wf.BotAgentSession(ctx, account, b.ID)
+	switch {
+	case err == nil:
+		t, status = live, "active"
+	case !errors.Is(err, workflow.ErrNoBotAgentSession):
+		workflowResult(w, "", err)
+		return
+	}
+	approvalURL := func(id string) string { return requestOrigin(a.cfg, r) + "/agent-tokens#token-" + id }
+	out := map[string]any{"id": t.ID, "status": status, "approvalURL": approvalURL(t.ID),
+		"requestedScope": t.RequestedScope, "requestedScopeValue": t.RequestedScopeValue, "requestedActions": t.RequestedActions}
+	msg := "Bot " + b.Slug + "'s agent session " + t.ID + " is " + status
+	if t.Status == "approved" {
+		wfs, err := a.wf.AgentTokenWorkflows(ctx, account, t.ID)
+		if err != nil {
+			workflowResult(w, "", err)
+			return
+		}
+		out["scope"], out["scopeValue"], out["actions"] = t.Scope, t.ScopeValue, t.Actions
+		out["workflows"], out["launchRepos"], out["expiresAt"] = grantedWorkflows(wfs), t.LaunchRepos, t.ExpiresAt
+		if status == "active" {
+			msg += ": " + agentTokenGrantSummary(t, wfs) + "; expires " + derefTime(t.ExpiresAt).UTC().Format(time.RFC3339)
+		}
+	}
+	if status == "pending" {
+		msg += ": waiting for the owner at " + approvalURL(t.ID)
+	}
+	if latest.ID != t.ID && latestStatus == "pending" {
+		out["pendingRequest"] = map[string]any{"id": latest.ID, "approvalURL": approvalURL(latest.ID)}
+		msg += "; a new request " + latest.ID + " waits for the owner at " + approvalURL(latest.ID)
+	}
+	out["message"] = msg
+	botJSON(w, http.StatusOK, out)
+}
+
+// actAsBot serves h (an agent token route's handler) for the turn host runs, with its bot's live
+// session, as the bot (bot:<slug>), each use recorded with the turn. pathID is the path value h
+// reads as {id} (the run or the workflow). No session: 401.
+func (a *app) actAsBot(acct accounts.Account, host, pathID string, h func(workflow.AgentToken) http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		turn, b, ok := a.sessionTurn(w, r, acct.ID, host)
+		if !ok {
+			return
+		}
+		t, err := a.wf.BotAgentSession(r.Context(), acct.ID, b.ID)
+		if errors.Is(err, workflow.ErrNoBotAgentSession) {
+			workflowMessage(w, http.StatusUnauthorized, err.Error())
+			return
+		}
+		if err != nil {
+			workflowResult(w, "", err)
+			return
+		}
+		r = r.WithContext(workflow.WithBotTurn(r.Context(), turn.ID))
+		r.SetPathValue("id", r.PathValue(pathID))
+		r.Header.Set(workflow.AgentHeader, workflow.BotSessionAgentID(b.Slug))
+		h(t)(w, r)
+	}
+}
+
+// botSessionRunAction: POST /api/bot-turns/{id}/runs/{run}/{action} {"text"}: approve, deny,
+// reply or input on run {run} (an id or a prefix of one) with the bot's session, as
+// /api/agent-token/runs/{id}/{action} does with a token.
+func (a *app) botSessionRunAction(acct accounts.Account, host string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		switch strings.ToLower(r.PathValue("action")) {
+		case workflow.AgentTokenApprove, workflow.AgentTokenDeny, "reply", workflow.AgentTokenInput:
+		default:
+			workflowMessage(w, http.StatusNotFound, "unknown action: want approve, deny, reply or input")
+			return
+		}
+		a.actAsBot(acct, host, "run", a.agentTokenRunAction)(w, r)
+	}
+}
+
+// botSessionLaunch: POST /api/bot-turns/{id}/workflows/{workflow}/runs {"input", "repo"?} with an
+// Idempotency-Key header: starts a run with the bot's session, as
+// /api/agent-token/workflows/{id}/runs does with a token.
+func (a *app) botSessionLaunch(acct accounts.Account, host string) http.HandlerFunc {
+	return a.actAsBot(acct, host, "workflow", a.agentTokenLaunch)
+}

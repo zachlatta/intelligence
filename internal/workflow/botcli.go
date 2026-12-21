@@ -49,7 +49,20 @@ the turn the bot's agent runs now: $INTELLIGENCE_BOT_DIR/.turn, else $INTELLIGEN
   intelligence bot file ls|read|write|rm|search --turn <id> [--path <path>] [--content <text>|@<file>|-]
       [--expect <sha256>|new] [--query <words>] [--prefix <dir/>]
   intelligence bot done --turn <id> [--summary <text>]
-  intelligence bot fail --turn <id> --error <text>`
+  intelligence bot fail --turn <id> --error <text>
+
+The bot's agent session, inside a turn (README, Bots: Agent sessions): ask the owner once, send them the
+approval link, and once they approve it every later turn of this bot manages runs within it. No token to keep:
+  intelligence bot session request --turn <id> --actions approve,deny,input[,launch]
+      (--scope all | --workflow <id>[,<id>...]... | --repo <path>|.|origin|<host/owner/name> | --run <id>)
+      [--launch-repo <repo>]... [--ttl 7d] [--reason <text>|@<file>|-]
+  intelligence bot session status|revoke --turn <id>
+  intelligence bot runs approve|deny|reply|input --turn <id> --run <id or prefix> [--text <text>|@<file>|-]
+  intelligence bot runs launch --turn <id> --workflow <id> --input <text>|@<file>|- [--repo <repo>]
+      [--idempotency-key <key>]`
+
+// botRunRefRe is a run a bot's session names: its id or a prefix of it (the server resolves it).
+var botRunRefRe = regexp.MustCompile(`^[0-9a-f][0-9a-f-]{0,35}$`)
 
 var botRefRe = regexp.MustCompile(`^([a-z0-9][a-z0-9-]{0,47}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$`)
 
@@ -90,7 +103,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		return 2
 	}
 	if len(args) == 0 {
-		return usage(errors.New("want ls, show, create, message, file, routine, reply, quiet, notify, done or fail"))
+		return usage(errors.New("want ls, show, create, message, file, routine, reply, quiet, notify, done, fail, session or runs"))
 	}
 	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
 		fmt.Fprintln(stdout, BotCLIUsage)
@@ -100,13 +113,13 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	// Inside a container bot's turn (README, Bots: V2 container turns) the agent socket carries its
 	// turn's commands, and nothing else: the host adds its key and the turn's run credential.
 	inContainer := agentSock(getenv) != ""
-	if inContainer && !slices.Contains([]string{"reply", "quiet", "notify", "file", "done", "fail"}, cmd) {
-		fmt.Fprintln(stderr, "inside a container, intelligence bot serves only its turn: reply, quiet, notify, file, done and fail")
+	if inContainer && !slices.Contains([]string{"reply", "quiet", "notify", "file", "done", "fail", "session", "runs"}, cmd) {
+		fmt.Fprintln(stderr, "inside a container, intelligence bot serves only its turn: reply, quiet, notify, file, done, fail, session and runs")
 		return 1
 	}
 	c := agentTokenClient{ctx: ctx, getenv: getenv, stdout: stdout, stderr: stderr, client: client, sleep: time.Sleep}
 	sub := ""
-	if (cmd == "file" || cmd == "routine") && len(rest) > 0 {
+	if (cmd == "file" || cmd == "routine" || cmd == "session" || cmd == "runs") && len(rest) > 0 {
 		sub, rest = rest[0], rest[1:]
 	}
 	fs := flag.NewFlagSet("intelligence bot "+cmd, flag.ContinueOnError)
@@ -122,6 +135,11 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	bgProvider, bgModel, bgThinking := str("bg-provider"), str("bg-model"), str("bg-thinking")
 	runtime, host, repo, repoURL, notifyPolicy := str("runtime"), str("host"), str("repo"), str("repo-url"), str("notify-policy")
 	instructions, cron, tz, every, at, gate, overlap := str("instructions"), str("cron"), str("tz"), str("every"), str("at"), str("gate"), str("overlap")
+	scope, runRef, actions, reason, input, idem := str("scope"), str("run"), str("actions"), str("reason"), str("input"), str("idempotency-key")
+	ttl := fs.String("ttl", "1h", "")
+	var wfs, launchRepos listFlag
+	fs.Var(&wfs, "workflow", "")
+	fs.Var(&launchRepos, "launch-repo", "")
 	isolated := fs.Bool("isolated", false, "")
 	maxFailures := fs.Int("max-failures", -1, "")
 	pos, err := botFlags(fs, rest)
@@ -310,6 +328,74 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		return withKey("/done", map[string]string{"summary": *summary})
 	case "fail":
 		return withKey("/fail", map[string]string{"error": *errText})
+	case "session":
+		if !slices.Contains([]string{"request", "status", "revoke"}, sub) {
+			return usage(fmt.Errorf("session %q: want request, status or revoke", sub))
+		}
+		p, err := turnPath("/agent-session")
+		if err != nil {
+			return usage(err)
+		}
+		if sub != "request" {
+			a := c.do(http.MethodPost, p, "", map[string]string{"op": sub})
+			if sub == "status" {
+				return c.printJSON(a)
+			}
+			return c.print(a)
+		}
+		if *actions == "" {
+			return usage(errors.New("session request needs --actions, some of approve, deny, input and launch"))
+		}
+		sc, value, workflows, err := agentTokenScopeOf(ctx, *scope, *repo, wfs, *runRef, getenv("PWD"))
+		if err != nil {
+			return usage(err)
+		}
+		why, err := readText("--reason", *reason)
+		if err != nil {
+			return usage(err)
+		}
+		return c.print(c.do(http.MethodPost, p, "", map[string]any{"op": "request", "scope": sc, "scopeValue": value,
+			"workflows": workflows, "actions": strings.Split(*actions, ","), "launchRepos": launchRepos.resolved(ctx, getenv("PWD")),
+			"ttl": *ttl, "reason": why}))
+	case "runs":
+		switch sub {
+		case AgentTokenApprove, AgentTokenDeny, "reply", AgentTokenInput:
+			ref := strings.ToLower(strings.TrimSpace(*runRef))
+			if !botRunRefRe.MatchString(ref) {
+				return usage(errors.New("--run is the run's id or a prefix of it"))
+			}
+			msg, err := readText("--text", *text)
+			if err != nil {
+				return usage(err)
+			}
+			if sub != AgentTokenApprove && sub != AgentTokenDeny && strings.TrimSpace(msg) == "" {
+				return usage(fmt.Errorf("runs %s needs --text <text>|@<file>|-", sub))
+			}
+			p, err := turnPath("/runs/" + ref + "/" + sub)
+			if err != nil {
+				return usage(err)
+			}
+			return c.print(c.do(http.MethodPost, p, "", map[string]string{"text": msg}))
+		case AgentTokenLaunch:
+			wf := strings.ToLower(strings.TrimSpace(strings.Join(wfs, ",")))
+			if !uuidRe.MatchString(wf) {
+				return usage(errors.New("runs launch needs --workflow <id>: the workflow's UUID"))
+			}
+			in, err := readText("--input", *input)
+			if err != nil || strings.TrimSpace(in) == "" {
+				return usage(errors.Join(errors.New("runs launch needs --input <text>|@<file>|-: what the run should do"), err))
+			}
+			key, err := idempotencyKeyOr(*idem)
+			if err != nil {
+				return usage(err)
+			}
+			p, err := turnPath("/workflows/" + wf + "/runs")
+			if err != nil {
+				return usage(err)
+			}
+			return c.print(c.retrying(p, "", key, map[string]string{"input": in, "repo": *repo}))
+		}
+		return usage(fmt.Errorf("runs %q: want approve, deny, reply, input or launch", sub))
 	}
 	return usage(fmt.Errorf("unknown command %q", cmd))
 }

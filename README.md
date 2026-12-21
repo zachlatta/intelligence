@@ -58,11 +58,13 @@ One binary, with these commands:
   their descriptions, `intelligence describe <name>` one relation's columns, and `intelligence
   readme` prints the SQL guide (the MCP readme, with these commands for its tools). Not inside a V2
   run's container: its agent socket serves only the run's own moves.
-- `intelligence bot ls|show|create|message|file|routine|reply|quiet|notify|done|fail`: bots
+- `intelligence bot ls|show|create|message|file|routine|reply|quiet|notify|done|fail|session|runs`: bots
   (Bots, below). `ls` and `show <slug|id>` read through `/api/sql` with the host's key; `create`,
   `message`, `file put|rm` and `routine create|run` act with an agent approval token; `reply`,
-  `quiet`, `notify`, `file ls|read|write|rm|search`, `done` and `fail` take `--turn <id>` and act,
-  with the host's key, only for the bot turn this host runs.
+  `quiet`, `notify`, `file ls|read|write|rm|search`, `done`, `fail`, `session request|status|revoke`
+  and `runs approve|deny|reply|input|launch` take `--turn <id>` and act, with the host's key, only
+  for the bot turn this host runs (`session` and `runs` with the bot's agent session: Bots, Agent
+  sessions, below).
 - `intelligence hosts intermittent <host> on|off`: marks one of the account's hosts as one that
   comes and goes, or not (Hosts that come and go, below). `intelligence hosts archive <host>` and
   `unarchive <host>` put an old host away and bring it back (Archived hosts, below). It reaches the server with the host's
@@ -218,8 +220,11 @@ The hierarchy is hosts > workspaces > agents:
   agent that asked, why, the scope, actions and lifetime asked for and granted, the decision, when
   it expires, was claimed or revoked, its use count; only SHA-256 hashes of the claim secret and the
   token), `agent_approval_token_uses` (every use on a run, allowed or refused and why) and the view
-  `agent_approval_token_status` (the same without hashes, with `effective_status` and `active`);
-  `workflow_run_events.agent_token_id` names the token an event came from: Agent approval tokens, below.
+  `agent_approval_token_status` (the same without hashes, with `effective_status` and `active`, and
+  a bot agent session's `bot_id`, `bot_slug` and `bot_name`); `agent_approval_tokens.bot_id` and
+  `agent_approval_token_uses.bot_turn_id` name a bot's session and the turn that used it (Bots,
+  Agent sessions, below); `workflow_run_events.agent_token_id` names the token an event came from:
+  Agent approval tokens, below.
 - `bots` (each bot: slug, name, role, primary, template, status, foreground and background
   models, runtime `paseo` or `container`, host, repository, `pdw_capabilities`, notify policy,
   quiet hours, who made it), `bot_files` (each bot's own files, siloed per bot, with SHA-256 and
@@ -1728,8 +1733,10 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   /api/v2/run-credentials/git-credential`, with the run credential and the container id added) and
   this run's own `/api/workflow-runs/{id}/(moves|suggestions|answers|answer-resolution|secrets/fetch)`,
   with the host key added host-side. A container bot turn's socket forwards only its own turn's
-  `/v2/bot-turns/{id}/(reply|quiet|notify|files|done|fail)`, with the run credential and the
-  container id added too (Bots, V2 container turns).
+  `/v2/bot-turns/{id}/(reply|quiet|notify|files|done|fail|agent-session)`, `.../runs/<run>/(approve|deny|reply|input)`
+  and `.../workflows/<id>/runs`, with the run credential and the container id added too, and of the
+  agent's headers only `Accept`, `X-Paseo-Agent-Id` and `Idempotency-Key` (Bots, V2 container turns
+  and Agent sessions).
 - **Liveness.** Every minute the host also samples the container's cgroup CPU for the stall
   watchdog (Run container liveness (V2), below).
 - **Credentials.** Every minute the host heartbeats the run credential, renews it (same container
@@ -3934,6 +3941,10 @@ token's selection. `workflows.created_by_agent_token_id` records the token. Crea
 are independent grants: a token with both still launches only the workflows Zach selected, so
 launching a workflow an agent created always takes a grant that names it.
 
+**A bot's own.** A bot asks from one of its turns for an agent session: a token of this kind that
+belongs to the bot, is live from Zach's approval with nothing to claim, and only the bot's own
+turns use (Bots, Agent sessions, below).
+
 **Upgrades never widen.** Tokens and requests from before `launch` and `create` keep exactly the
 scope and actions they had; approving a request as asked grants only the run decisions it asked
 for (a request for only launch or create is refused, 400, until Zach names them in `actions`).
@@ -4889,7 +4900,7 @@ whose runtime is `container` runs each turn in a V2 run container of its own (Ru
   kept for the turn), and reports its phases to `POST /api/v2/bot-turns/{id}/container`. The
   turn's end revokes it (`run_ended`). The secret broker refuses a bot turn's credential every
   route but PDW: no secrets, SSH or Git credential.
-- **Its routes.** The agent's `intelligence bot reply|quiet|notify|file|done|fail` go through the
+- **Its routes.** The agent's `intelligence bot reply|quiet|notify|file|done|fail|session|runs` go through the
   container's agent socket (`/v2/bot-turns/{id}/...`), which serves only its own turn's and
   forwards them to `/api/bot-turns/{id}/...` with the container's run token
   (`X-Intelligence-Run-Token`, `X-Intelligence-Container`); every other socket route is 403. The
@@ -4954,6 +4965,9 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `POST /api/bot-turns/{id}/notify` `{"title", "body", "urgency"}` | the turn's host | a `bot_alert` `notification_events` row (conversation `bot-<id>`, link `/bots/<slug>`) and a Web Push, unless the notify policy or quiet hours hold it back (`{"notified": false, "reason"}`); at most 5 a turn (429) |
 | `GET /api/bot-turns/{id}/files` (`?path=`, `?q=`, `?prefix=`), `POST` `{"op": "list"\|"read"\|"search"\|"write"\|"delete", ...}` | the turn's host | its own bot's files |
 | `POST /api/bot-turns/{id}/done` `{"summary"?}`, `.../fail` `{"error"}` | the turn's host | end the turn; a routine's failures count toward its pause |
+| `GET /api/bot-turns/{id}/agent-session`, `POST` `{"op": "request"\|"status"\|"revoke", ...}` | the turn's host | its bot's agent session: ask the owner for one (201 `{"id", "status": "pending", "approvalURL"}`; 409 while one waits), where it stands, give it up (Agent sessions, below) |
+| `POST /api/bot-turns/{id}/runs/{run}/{action}` `{"text"?}` | the turn's host | approve, deny, reply or input on a run (id or prefix) with its bot's live session (401 without one) |
+| `POST /api/bot-turns/{id}/workflows/{workflow}/runs` `{"input", "repo"?}` + `Idempotency-Key` | the turn's host | launch a run with its bot's live session (201, or 200 for a retry) |
 
 **Pages** (`internal/web/bots_pages.go`, `bots.html`, `ts/bots.ts` and `ts/bots/`), read through
 the account's read-only role, writing only through the routes above:
@@ -5001,6 +5015,45 @@ the account's read-only role, writing only through the routes above:
   transcript from the turn's first entry, as the run page renders it), then `ready`, then the same
   as things change. It listens on `fleet.BotTopic`, the running agent's host's agents and its
   transcript, subscribed before each read, and resumes from `Last-Event-ID`.
+
+**Agent sessions** (`internal/workflow/bot_agent_sessions.go`, `internal/web/bot_agent_sessions.go`).
+A bot manages workflow runs itself with an agent session: an agent approval token (Agent approval
+tokens, above) that belongs to the bot, not to an agent on a host, so its turns approve
+sign-offs, deny what runs asked, answer asks, send input and launch runs within what the owner
+grants, across turns, with no token to keep:
+
+- **Asking.** A running turn asks with `intelligence bot session request --actions
+  approve,deny,input[,launch] (--workflow <id>... | --scope all | --repo <r> | --run <id>) [--ttl 7d]
+  --reason <why>` (`POST /api/bot-turns/{id}/agent-session` `{"op": "request", ...}`, the agent
+  token request's fields). The server takes the bot from the turn, records the request with
+  `bot_id` and `requested_agent_id` `bot:<slug>`, and answers its approval link
+  (`/agent-tokens#token-<id>`), which the bot sends the owner. No claim secret is handed out. A bot
+  asks again only once its request is decided or ended (409 naming the one waiting), and never for
+  `create` (400): its session manages runs.
+- **Deciding.** The owner decides it as any agent's request: on **Agent tokens**, where it reads
+  "by bot <name> (<slug>)", or inline with `show_agent_token`, whose card says "Asked by bot ...".
+  Approving it makes it live at once (`claimed_at` set, its hash of a token no one keeps): no one
+  ever claims or sees it (a claim is 403), and no bearer token for it exists. Approving a bot's new
+  session revokes its earlier live one; approving with `create` is refused; an archived bot's is
+  refused (409).
+- **Using it.** Only the bot's own running turns use it: `intelligence bot runs
+  approve|deny|reply|input --run <id or prefix> [--text ...]` and `intelligence bot runs launch
+  --workflow <id> --input ... [--repo <r>]` (the bot-turn routes above, the agent token routes'
+  own handlers and checks: scope, actions, launch repositories, sign-off rules, rate limits,
+  `Idempotency-Key`). The server finds the bot from the turn and the session from the bot; the
+  caller names neither. The run page and the orchestrator name the agent as `bot:<slug>`, each use
+  is in `agent_approval_token_uses` with `bot_turn_id`, and a launched run's
+  `workflow_runs.agent_token_id` is the session. Without a live session the routes answer 401.
+  `intelligence bot session status` says what it allows and until when.
+- **Ending.** It ends when it expires, when the owner revokes it on Agent tokens, when the bot
+  gives it up (`intelligence bot session revoke`, which also withdraws a waiting request), or when
+  the bot is archived (its live session revoked and a waiting request denied in the same
+  transaction).
+- **Trust.** In a V2 container turn the routes take the container's run token, as the turn's
+  other routes do. In V1 a turn's routes take the host's key for a turn that host is running, so
+  another agent on that host, holding the same key and the turn's id, could use the bot's session
+  while the turn runs: the same trust as an agent approval token saved on that host. The bot prompt
+  (`internal/bot/prompt.go`) tells every bot how to ask for, check and use it.
 
 For example, each live bot and its queue: `SELECT slug, status, queued_turns, active_turn_status,
 active_routines, pending_routines FROM bot_status WHERE deleted_at IS NULL ORDER BY slug`.

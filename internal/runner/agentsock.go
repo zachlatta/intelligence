@@ -30,14 +30,18 @@ var runAgentRoute = regexp.MustCompile(`^/api/workflow-runs/([0-9a-f]{8}-[0-9a-f
 // botTurnSockRoute is a container bot's agent socket's one family of routes: its own turn's
 // commands (`intelligence bot` inside the container), forwarded to /api/bot-turns/{id}/<action>
 // with the turn's run credential and container, so the server binds each to that credential.
-var botTurnSockRoute = regexp.MustCompile(`^/v2/bot-turns/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/(reply|quiet|notify|files|done|fail)$`)
+// They include its agent session's (README, Bots: Agent sessions): asking for it, its status and
+// giving it up, deciding on a run (by id or prefix) and launching a workflow's run.
+var botTurnSockRoute = regexp.MustCompile(`^/v2/bot-turns/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/` +
+	`(reply|quiet|notify|files|done|fail|agent-session|runs/[0-9a-f-]{1,36}/(?:approve|deny|reply|input)|` +
+	`workflows/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/runs)$`)
 
 // maxMoveBody bounds a request to a run route through the socket.
 const maxMoveBody = 8 << 20
 
 // Headers the agent socket sets on a move that changes step or records a review, for the server's
 // gate checks (README, V2 workflow runs, Gate attestations). An agent cannot set them: the socket
-// forwards only Accept and X-Paseo-Agent-Id of what it sends.
+// forwards only Accept, X-Paseo-Agent-Id and Idempotency-Key of what it sends.
 const (
 	HeadHeader   = "X-Intelligence-Runner-Head"   // the run's checkout's HEAD
 	AgentsHeader = "X-Intelligence-Runner-Agents" // the run's agents, base64url JSON []RunAgent
@@ -194,7 +198,7 @@ func (p agentProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// A bot turn's container: its own turn's commands and nothing else.
 		m := botTurnSockRoute.FindStringSubmatch(r.URL.Path)
 		if m == nil || m[1] != runID {
-			sockMessage(w, http.StatusForbidden, "a bot's agent socket serves only its own turn's commands: /v2/bot-turns/<this turn>/(reply|quiet|notify|files|done|fail)")
+			sockMessage(w, http.StatusForbidden, "a bot's agent socket serves only its own turn's commands: /v2/bot-turns/<this turn>/(reply|quiet|notify|files|done|fail|agent-session|runs/<run>/<action>|workflows/<id>/runs)")
 			return
 		}
 		b, err := io.ReadAll(io.LimitReader(r.Body, maxMoveBody+1))
@@ -242,7 +246,8 @@ func (p agentProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		sockMessage(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	for _, h := range []string{"Accept", "X-Paseo-Agent-Id"} {
+	// Idempotency-Key keeps a bot's launch retried through the socket to one run.
+	for _, h := range []string{"Accept", "X-Paseo-Agent-Id", "Idempotency-Key"} {
 		if v := r.Header.Get(h); v != "" {
 			req.Header.Set(h, v)
 		}

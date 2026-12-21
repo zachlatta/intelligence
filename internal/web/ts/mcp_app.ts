@@ -395,13 +395,14 @@ WHERE t.id = '$ID' LIMIT 1`;
 // holds a value (a permission added later), or a scope or action it does not know, makes the card
 // refuse to frame the decision panel and send the owner to Intelligence instead.
 // TestAgentTokenKnownColumnsMatchTheSchema keeps this equal to the view's columns.
+// bot_id, bot_name and bot_slug name a bot's agent session (README, Bots: Agent sessions): "Asked by bot ...".
 const AGENT_TOKEN_FIELDS = new Set([
   "account_id", "actions", "active", "claimed_at", "created_at", "decided_at", "decided_by", "decided_via",
   "decision_note", "effective_status", "expires_at", "id", "last_used_at", "reason", "request_expires_at",
   "launch_repos", "requested_actions", "requested_agent_id", "requested_host", "requested_launch_repos",
   "requested_scope", "requested_scope_value", "requested_ttl_seconds", "requested_workflow_ids", "revoke_reason",
   "revoked_at", "revoked_by", "scope", "scope_value", "status", "token_prefix", "ttl_seconds", "use_count",
-  "workflow_ids",
+  "workflow_ids", "bot_id", "bot_name", "bot_slug",
 ]);
 const AGENT_TOKEN_SCOPES = new Set(["all", "repo", "workflow", "workflows", "run"]);
 const AGENT_TOKEN_ACTIONS: Record<string, string> = {
@@ -1074,7 +1075,11 @@ function render(): void {
     field(meta, "Repo", str(d.requested_repo));
   } else if (t?.kind === "agent_token") {
     const agent = str(d.requested_agent_id);
-    field(meta, "Asked by", str(d.requested_host) ? (agent ? "agent " + agent + " on " : "") + "host " + str(d.requested_host) : "");
+    if (str(d.bot_id)) {
+      field(meta, "Asked by", "bot " + (str(d.bot_name) || "(archived)") + " (" + (str(d.bot_slug) || str(d.bot_id)) + "), for its agent session: only its own turns use it, from approval");
+    } else {
+      field(meta, "Asked by", str(d.requested_host) ? (agent ? "agent " + agent + " on " : "") + "host " + str(d.requested_host) : "");
+    }
     if (str(d.requested_scope)) {
       field(meta, "Scope", agentTokenScopeText(str(d.requested_scope), str(d.requested_scope_value), str(d.requested_workflow_name) || str(d.requested_run_title)));
     }

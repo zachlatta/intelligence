@@ -378,42 +378,11 @@ func (c agentTokenClient) request(args []string, stdin io.Reader, usage func(err
 	if fs.NArg() > 0 {
 		return usage(fmt.Errorf("unexpected argument %q", fs.Arg(0)))
 	}
-	given := 0
-	for _, v := range []string{*repo, strings.Join(wfs, ","), *run} {
-		if v != "" {
-			given++
-		}
+	sc, value, workflows, err := agentTokenScopeOf(c.ctx, *scope, *repo, wfs, *run, c.getenv("PWD"))
+	if err != nil {
+		return usage(err)
 	}
-	if given > 1 {
-		return usage(errors.New("give only one of --repo, --workflow and --run"))
-	}
-	value := ""
-	var workflows []string
-	switch {
-	case *repo != "":
-		value = repoOf(c.ctx, *repo, c.getenv("PWD"))
-		if *scope == "" {
-			*scope = AgentTokenScopeRepo
-		}
-	case len(wfs) == 1 && *scope != AgentTokenScopeWorkflows:
-		value = wfs[0]
-		if *scope == "" {
-			*scope = AgentTokenScopeWorkflow
-		}
-	case len(wfs) > 0:
-		workflows = wfs
-		if *scope == "" {
-			*scope = AgentTokenScopeWorkflows
-		}
-	case *run != "":
-		value = *run
-		if *scope == "" {
-			*scope = AgentTokenScopeRun
-		}
-	}
-	if *scope == "" {
-		return usage(errors.New("request needs --scope (all for every run) or one of --repo, --workflow and --run"))
-	}
+	*scope = sc
 	if *actions == "" {
 		return usage(errors.New("request needs --actions, some of approve, deny and input"))
 	}
@@ -455,6 +424,49 @@ func (c agentTokenClient) request(args []string, stdin io.Reader, usage func(err
 		return 0
 	}
 	return c.claim(out.ID, *wait)
+}
+
+// agentTokenScopeOf is the scope a request's flags name: --scope as given, else inferred from the
+// one of --repo (its repository, repoOf from pwd), --workflow (one: workflow; several: workflows)
+// and --run given; with its value or workflow selection.
+func agentTokenScopeOf(ctx context.Context, scope, repo string, wfs []string, run, pwd string) (string, string, []string, error) {
+	given := 0
+	for _, v := range []string{repo, strings.Join(wfs, ","), run} {
+		if v != "" {
+			given++
+		}
+	}
+	if given > 1 {
+		return "", "", nil, errors.New("give only one of --repo, --workflow and --run")
+	}
+	value := ""
+	var workflows []string
+	switch {
+	case repo != "":
+		value = repoOf(ctx, repo, pwd)
+		if scope == "" {
+			scope = AgentTokenScopeRepo
+		}
+	case len(wfs) == 1 && scope != AgentTokenScopeWorkflows:
+		value = wfs[0]
+		if scope == "" {
+			scope = AgentTokenScopeWorkflow
+		}
+	case len(wfs) > 0:
+		workflows = wfs
+		if scope == "" {
+			scope = AgentTokenScopeWorkflows
+		}
+	case run != "":
+		value = run
+		if scope == "" {
+			scope = AgentTokenScopeRun
+		}
+	}
+	if scope == "" {
+		return "", "", nil, errors.New("request needs --scope (all for every run) or one of --repo, --workflow and --run")
+	}
+	return scope, value, workflows, nil
 }
 
 // repoOf is the repository --repo names: for ".", or a directory inside a checkout, the

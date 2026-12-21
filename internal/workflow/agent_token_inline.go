@@ -54,6 +54,8 @@ var agentTokenKnownColumns = map[string]bool{
 	"last_used_at": true, "use_count": true, "decided_via": true,
 	// a workflows scope's selection and launch's repositories (agent_token_grants.go)
 	"requested_workflow_ids": true, "workflow_ids": true, "requested_launch_repos": true, "launch_repos": true,
+	// a bot agent session's bot, shown as the requesting agent (bot:<slug>; bot_agent_sessions.go)
+	"bot_id": true,
 }
 
 // AgentTokenKnownColumns lists agentTokenKnownColumns, sorted (for the schema test).
@@ -385,13 +387,17 @@ func (e *Engine) DecideAgentTokenInline(ctx context.Context, account int64, id, 
 }
 
 func approveAgentTokenTx(ctx context.Context, tx pgx.Tx, account int64, id string, shape agentTokenShape, ttl int, now time.Time, by, note, via string) (AgentToken, error) {
-	return scanAgentToken(tx.QueryRow(ctx, `UPDATE agent_approval_tokens
+	t, err := scanAgentToken(tx.QueryRow(ctx, `UPDATE agent_approval_tokens
 		SET status = 'approved', scope = $3, scope_value = $4, actions = $5, ttl_seconds = $6,
 		    decided_at = $7, decided_by = $8, decision_note = $9, decided_via = $10,
 		    expires_at = $7::timestamptz + ($6::int * interval '1 second'),
 		    workflow_ids = $11::uuid[], launch_repos = $12
 		WHERE id = $1 AND account_id = $2 RETURNING `+agentTokenColumns,
 		id, account, shape.scope, shape.value, shape.actions, ttl, now, by, note, via, shape.workflows, shape.launchRepos))
+	if err != nil || t.BotID == "" {
+		return t, err
+	}
+	return startBotAgentSessionTx(ctx, tx, t, now)
 }
 
 // RecordAgentTokenInlineAttempt records one decision tried in the inline panel (README, Agent

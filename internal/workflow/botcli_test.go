@@ -96,6 +96,18 @@ func TestBotCLISendsEachCommandWithTheRightCredential(t *testing.T) {
 		{[]string{"file", "search", "--turn", testTurn, "zebra", "crossing"}, "", "POST", "/api/bot-turns/" + testTurn + "/files", "Bearer test-host-key", map[string]any{"op": "search", "query": "zebra crossing"}},
 		{[]string{"done", "--turn", testTurn, "--summary", "ok"}, "", "POST", "/api/bot-turns/" + testTurn + "/done", "Bearer test-host-key", nil},
 		{[]string{"fail", "--turn", testTurn, "--error", "broke"}, "", "POST", "/api/bot-turns/" + testTurn + "/fail", "Bearer test-host-key", map[string]any{"error": "broke"}},
+		// its agent session (README, Bots: Agent sessions), with the host's key, for the turn
+		{[]string{"session", "request", "--turn", testTurn, "--workflow", testWorkflow, "--actions", "approve,deny,input,launch", "--ttl", "7d", "--reason", "Manage the docs runs"},
+			"", "POST", "/api/bot-turns/" + testTurn + "/agent-session", "Bearer test-host-key",
+			map[string]any{"op": "request", "scope": "workflow", "scopeValue": testWorkflow, "ttl": "7d", "reason": "Manage the docs runs"}},
+		{[]string{"session", "request", "--turn", testTurn, "--scope", "all", "--actions", "approve"}, "", "POST", "/api/bot-turns/" + testTurn + "/agent-session", "Bearer test-host-key",
+			map[string]any{"op": "request", "scope": "all", "ttl": "1h"}},
+		{[]string{"session", "status", "--turn", testTurn}, "", "POST", "/api/bot-turns/" + testTurn + "/agent-session", "Bearer test-host-key", map[string]any{"op": "status"}},
+		{[]string{"session", "revoke", "--turn", testTurn}, "", "POST", "/api/bot-turns/" + testTurn + "/agent-session", "Bearer test-host-key", map[string]any{"op": "revoke"}},
+		{[]string{"runs", "approve", "--turn", testTurn, "--run", "0123abcd", "--text", "Approved."}, "", "POST", "/api/bot-turns/" + testTurn + "/runs/0123abcd/approve", "Bearer test-host-key", map[string]any{"text": "Approved."}},
+		{[]string{"runs", "input", "--turn", testTurn, "--run", "0123abcd", "--text", "-"}, "Also fix the README.", "POST", "/api/bot-turns/" + testTurn + "/runs/0123abcd/input", "Bearer test-host-key", map[string]any{"text": "Also fix the README."}},
+		{[]string{"runs", "launch", "--turn", testTurn, "--workflow", testWorkflow, "--input", "Fix the docs", "--repo", "/w/app", "--idempotency-key", "docs-1"},
+			"", "POST", "/api/bot-turns/" + testTurn + "/workflows/" + testWorkflow + "/runs", "Bearer test-host-key", map[string]any{"input": "Fix the docs", "repo": "/w/app"}},
 	}
 	for _, c := range cases {
 		before := len(calls())
@@ -138,7 +150,26 @@ func TestBotCLISendsEachCommandWithTheRightCredential(t *testing.T) {
 	if code, _, errOut := run("", "reply", "--turn", testTurn, "--text", ""); code != 2 {
 		t.Errorf("reply without text: exit %d (%s), want 2", code, errOut)
 	}
+	// A bad run, action or workflow never reaches the server.
+	before = len(calls())
+	for _, args := range [][]string{
+		{"runs", "approve", "--turn", testTurn, "--run", "../x"},
+		{"runs", "merge", "--turn", testTurn, "--run", "0123abcd"},
+		{"runs", "launch", "--turn", testTurn, "--workflow", "nope", "--input", "x"},
+		{"runs", "launch", "--turn", testTurn, "--workflow", testWorkflow},
+		{"session", "request", "--turn", testTurn},
+		{"session", "claim", "--turn", testTurn},
+	} {
+		if code, _, _ := run("", args...); code != 2 {
+			t.Errorf("%v: exit %d, want 2", args, code)
+		}
+	}
+	if len(calls()) != before {
+		t.Errorf("refused commands reached the server: %+v", calls()[before:])
+	}
 }
+
+const testWorkflow = "cccccccc-bbbb-4ccc-8ddd-eeeeeeeeeeee"
 
 func TestBotCLIFindsTheCurrentTurnInsideABotDirectory(t *testing.T) {
 	t.Parallel()
@@ -204,13 +235,15 @@ func TestBotCLIInsideABotContainerUsesTheAgentSocket(t *testing.T) {
 		var out, errBuf bytes.Buffer
 		return BotCLI(context.Background(), args, getenv, strings.NewReader(""), &out, &errBuf, nil)
 	}
-	for _, args := range [][]string{{"reply", "--text", "hi"}, {"quiet"}, {"file", "read", "--path", "MEMORY.md"}, {"done"}} {
+	for _, args := range [][]string{{"reply", "--text", "hi"}, {"quiet"}, {"file", "read", "--path", "MEMORY.md"}, {"session", "status"},
+		{"runs", "approve", "--run", "0123abcd"}, {"done"}} {
 		if code := run(args...); code != 0 {
 			t.Fatalf("%v: exit %d", args, code)
 		}
 	}
 	want := []string{"POST /v2/bot-turns/" + testTurn + "/reply", "POST /v2/bot-turns/" + testTurn + "/quiet",
-		"POST /v2/bot-turns/" + testTurn + "/files", "POST /v2/bot-turns/" + testTurn + "/done"}
+		"POST /v2/bot-turns/" + testTurn + "/files", "POST /v2/bot-turns/" + testTurn + "/agent-session",
+		"POST /v2/bot-turns/" + testTurn + "/runs/0123abcd/approve", "POST /v2/bot-turns/" + testTurn + "/done"}
 	mu.Lock()
 	defer mu.Unlock()
 	if strings.Join(paths, "\n") != strings.Join(want, "\n") {

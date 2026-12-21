@@ -138,6 +138,9 @@ type AgentToken struct {
 	// RequestedLaunchRepos and LaunchRepos are the repositories launches may start in.
 	RequestedLaunchRepos []string `json:"requestedLaunchRepos,omitempty"`
 	LaunchRepos          []string `json:"launchRepos,omitempty"`
+	// BotID is the bot whose agent session this is (README, Bots: Agent sessions): only its own
+	// turns use it, and it is never claimed. Empty for a token an agent on a host claims.
+	BotID string `json:"botId,omitempty"`
 }
 
 // HasAction reports whether the granted token carries action.
@@ -147,7 +150,7 @@ const agentTokenColumns = `id::text, account_id, status, requested_host, request
 	requested_scope_value, requested_actions, requested_ttl_seconds, created_at, request_expires_at,
 	coalesce(scope, ''), coalesce(scope_value, ''), coalesce(actions, '{}'), coalesce(ttl_seconds, 0), decided_at, decided_by,
 	expires_at, claimed_at, token_prefix, revoked_at, requested_workflow_ids::text[], workflow_ids::text[],
-	requested_launch_repos, launch_repos`
+	requested_launch_repos, launch_repos, coalesce(bot_id::text, '')`
 
 func scanAgentToken(row pgx.Row) (AgentToken, error) {
 	var t AgentToken
@@ -155,7 +158,7 @@ func scanAgentToken(row pgx.Row) (AgentToken, error) {
 		&t.RequestedScopeValue, &t.RequestedActions, &t.RequestedTTLSeconds, &t.CreatedAt, &t.RequestExpiresAt,
 		&t.Scope, &t.ScopeValue, &t.Actions, &t.TTLSeconds, &t.DecidedAt, &t.DecidedBy,
 		&t.ExpiresAt, &t.ClaimedAt, &t.TokenPrefix, &t.RevokedAt, &t.RequestedWorkflowIDs, &t.WorkflowIDs,
-		&t.RequestedLaunchRepos, &t.LaunchRepos)
+		&t.RequestedLaunchRepos, &t.LaunchRepos, &t.BotID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return t, ErrNotFound
 	}
@@ -382,19 +385,9 @@ func normalizeAgentTokenWorkflows(ctx context.Context, q pgx.Tx, account int64, 
 // only the secret's hash is kept.
 func (e *Engine) RequestAgentToken(ctx context.Context, account int64, host, agentID string, req AgentTokenRequest) (AgentToken, string, error) {
 	now := e.Now().UTC()
-	ttl, err := normalizeAgentTokenTTL(req.TTL, now)
+	ttl, reason, err := checkAgentTokenAsk(req, now)
 	if err != nil {
 		return AgentToken{}, "", err
-	}
-	reason := strings.TrimSpace(req.Reason)
-	if len(reason) > maxAgentTokenReasonLen {
-		return AgentToken{}, "", bad("reason must be at most %d characters", maxAgentTokenReasonLen)
-	}
-	if err := agenttext.Validate(reason); err != nil {
-		return AgentToken{}, "", bad("%s", err)
-	}
-	if strings.ContainsRune(reason, 0) {
-		return AgentToken{}, "", bad("reason cannot contain a NUL character")
 	}
 	agentID = strings.TrimSpace(agentID)
 	if len(agentID) > 200 || strings.ContainsAny(agentID, "\r\n\x00") {
@@ -424,6 +417,25 @@ func (e *Engine) RequestAgentToken(ctx context.Context, account int64, host, age
 		return AgentToken{}, "", err
 	}
 	return out, secret, nil
+}
+
+// checkAgentTokenAsk is a request's lifetime in seconds and its reason, trimmed, or why it is refused.
+func checkAgentTokenAsk(req AgentTokenRequest, now time.Time) (int, string, error) {
+	ttl, err := normalizeAgentTokenTTL(req.TTL, now)
+	if err != nil {
+		return 0, "", err
+	}
+	reason := strings.TrimSpace(req.Reason)
+	if len(reason) > maxAgentTokenReasonLen {
+		return 0, "", bad("reason must be at most %d characters", maxAgentTokenReasonLen)
+	}
+	if err := agenttext.Validate(reason); err != nil {
+		return 0, "", bad("%s", err)
+	}
+	if strings.ContainsRune(reason, 0) {
+		return 0, "", bad("reason cannot contain a NUL character")
+	}
+	return ttl, reason, nil
 }
 
 func (e *Engine) lockAgentToken(ctx context.Context, tx pgx.Tx, account int64, id string) (AgentToken, error) {
@@ -561,6 +573,9 @@ func (e *Engine) ClaimAgentToken(ctx context.Context, account int64, host, id, s
 		var claimHash string
 		if err := tx.QueryRow(ctx, `SELECT claim_hash FROM agent_approval_tokens WHERE id = $1`, t.ID).Scan(&claimHash); err != nil {
 			return err
+		}
+		if t.BotID != "" {
+			return forbidden("this is a bot's agent session: only the bot's own turns use it, and no one claims it")
 		}
 		if t.RequestedHost != host || subtle.ConstantTimeCompare([]byte(claimHash), []byte(hashSecret(strings.TrimSpace(secret)))) != 1 {
 			return forbidden("only the agent that asked for this token can claim it, with its claim secret")
@@ -845,8 +860,8 @@ func (e *Engine) ActWithAgentToken(ctx context.Context, t AgentToken, runID, act
 		if _, err := tx.Exec(ctx, `UPDATE agent_approval_tokens SET use_count = use_count + 1, last_used_at = $2 WHERE id = $1`, cur.ID, e.Now()); err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `INSERT INTO agent_approval_token_uses (token_id, account_id, run_id, workflow_id, action, agent_id, at, allowed)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, true)`, cur.ID, cur.Account, r.ID, r.WorkflowID, action, agentID, e.Now())
+		_, err = tx.Exec(ctx, `INSERT INTO agent_approval_token_uses (token_id, account_id, run_id, workflow_id, action, agent_id, at, allowed, bot_turn_id)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, true, $8)`, cur.ID, cur.Account, r.ID, r.WorkflowID, action, agentID, e.Now(), botTurnOf(ctx))
 		return err
 	})
 	if err != nil {
@@ -872,8 +887,8 @@ func (e *Engine) recordAgentTokenRefusal(ctx context.Context, t AgentToken, acti
 	if len(why) > 500 {
 		why = why[:500]
 	}
-	if _, lerr := e.p.Exec(ctx, `INSERT INTO agent_approval_token_uses (token_id, account_id, run_id, workflow_id, action, agent_id, at, allowed, refusal, idempotency_key)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, false, $8, $9)`, t.ID, t.Account, runRef, wfRef, action, agentID, e.Now(), why, idem); lerr != nil {
+	if _, lerr := e.p.Exec(ctx, `INSERT INTO agent_approval_token_uses (token_id, account_id, run_id, workflow_id, action, agent_id, at, allowed, refusal, idempotency_key, bot_turn_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, false, $8, $9, $10)`, t.ID, t.Account, runRef, wfRef, action, agentID, e.Now(), why, idem, botTurnOf(ctx)); lerr != nil {
 		return errors.Join(err, lerr)
 	}
 	return err

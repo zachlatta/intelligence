@@ -671,6 +671,16 @@ func (s *Store) Delete(ctx context.Context, account int64, actor Actor, ref stri
 			WHERE bot_id = $1 AND status <> 'ended'`, b.ID, now); err != nil {
 			return err
 		}
+		// Its agent session (README, Bots: Agent sessions) ends with it, and a request still
+		// waiting is denied, so approving it later never revives an archived bot's reach.
+		if _, err := tx.Exec(ctx, `UPDATE agent_approval_tokens SET revoked_at = $2, revoked_by = $3, revoke_reason = 'bot archived'
+			WHERE bot_id = $1 AND status = 'approved' AND revoked_at IS NULL`, b.ID, now, actor.Name); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE agent_approval_tokens SET status = 'denied', decided_at = $2, decided_by = $3, decision_note = 'bot archived'
+			WHERE bot_id = $1 AND status = 'pending'`, b.ID, now, actor.Name); err != nil {
+			return err
+		}
 		return publish(ctx, tx, account, b.ID)
 	})
 }

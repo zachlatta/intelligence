@@ -445,6 +445,8 @@ type agentTokenView struct {
 	CreatedAt, RequestExpiresAt                                          time.Time
 	DecidedAt, ExpiresAt, ClaimedAt, RevokedAt, LastUsedAt               *time.Time
 	DecidedBy, DecisionNote, TokenPrefix, RevokedBy, RevokeReason        string
+	// BotSlug and BotName name the bot whose agent session this is (README, Bots: Agent sessions).
+	BotSlug, BotName string
 	// Named are the workflows the token names (agent_approval_token_workflows), Choices what the
 	// approve form offers: the ones asked for first (checked), then the account's others.
 	Named   []workflow.AgentTokenWorkflow
@@ -531,7 +533,8 @@ func agentTokensPage(cfg Config, v viewer) http.HandlerFunc {
 				requested_scope, requested_scope_value, coalesce(scope, ''), coalesce(scope_value, ''),
 				requested_actions, coalesce(actions, '{}'), requested_ttl_seconds, coalesce(ttl_seconds, 0), use_count,
 				created_at, request_expires_at, decided_at, expires_at, claimed_at, revoked_at, last_used_at,
-				decided_by, decision_note, token_prefix, revoked_by, revoke_reason, requested_launch_repos, launch_repos
+				decided_by, decision_note, token_prefix, revoked_by, revoke_reason, requested_launch_repos, launch_repos,
+				bot_slug, bot_name
 			FROM agent_approval_token_status ORDER BY created_at DESC, id DESC LIMIT 200`)
 		if err != nil {
 			fail(err)
@@ -543,7 +546,8 @@ func agentTokensPage(cfg Config, v viewer) http.HandlerFunc {
 				&t.RequestedScope, &t.RequestedScopeValue, &t.Scope, &t.ScopeValue,
 				&t.RequestedActions, &t.Actions, &t.RequestedTTLSeconds, &t.TTLSeconds, &t.UseCount,
 				&t.CreatedAt, &t.RequestExpiresAt, &t.DecidedAt, &t.ExpiresAt, &t.ClaimedAt, &t.RevokedAt, &t.LastUsedAt,
-				&t.DecidedBy, &t.DecisionNote, &t.TokenPrefix, &t.RevokedBy, &t.RevokeReason, &t.RequestedLaunchRepos, &t.LaunchRepos)
+				&t.DecidedBy, &t.DecisionNote, &t.TokenPrefix, &t.RevokedBy, &t.RevokeReason, &t.RequestedLaunchRepos, &t.LaunchRepos,
+				&t.BotSlug, &t.BotName)
 			return t, err
 		})
 		if err != nil {

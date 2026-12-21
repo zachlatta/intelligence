@@ -344,7 +344,10 @@ WHERE t.id = '$ID' LIMIT 1`;
     "token_prefix",
     "ttl_seconds",
     "use_count",
-    "workflow_ids"
+    "workflow_ids",
+    "bot_id",
+    "bot_name",
+    "bot_slug"
   ]);
   var AGENT_TOKEN_SCOPES = new Set(["all", "repo", "workflow", "workflows", "run"]);
   var AGENT_TOKEN_ACTIONS = {
@@ -1066,7 +1069,11 @@ WHERE t.id = '$ID' LIMIT 1`;
       field(meta, "Repo", str(d.requested_repo));
     } else if (t?.kind === "agent_token") {
       const agent = str(d.requested_agent_id);
-      field(meta, "Asked by", str(d.requested_host) ? (agent ? "agent " + agent + " on " : "") + "host " + str(d.requested_host) : "");
+      if (str(d.bot_id)) {
+        field(meta, "Asked by", "bot " + (str(d.bot_name) || "(archived)") + " (" + (str(d.bot_slug) || str(d.bot_id)) + "), for its agent session: only its own turns use it, from approval");
+      } else {
+        field(meta, "Asked by", str(d.requested_host) ? (agent ? "agent " + agent + " on " : "") + "host " + str(d.requested_host) : "");
+      }
       if (str(d.requested_scope)) {
         field(meta, "Scope", agentTokenScopeText(str(d.requested_scope), str(d.requested_scope_value), str(d.requested_workflow_name) || str(d.requested_run_title)));
       }

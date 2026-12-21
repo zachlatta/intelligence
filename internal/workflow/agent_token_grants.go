@@ -302,8 +302,8 @@ func (e *Engine) LaunchWithAgentToken(ctx context.Context, t AgentToken, workflo
 		if _, err := tx.Exec(ctx, `UPDATE agent_approval_tokens SET use_count = use_count + 1, last_used_at = $2 WHERE id = $1`, cur.ID, e.Now()); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO agent_approval_token_uses (token_id, account_id, run_id, workflow_id, action, agent_id, at, allowed, idempotency_key, request_hash)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, true, $8, $9)`, cur.ID, cur.Account, runID, workflowID, AgentTokenLaunch, agentID, e.Now(), idem, hash); err != nil {
+		if _, err := tx.Exec(ctx, `INSERT INTO agent_approval_token_uses (token_id, account_id, run_id, workflow_id, action, agent_id, at, allowed, idempotency_key, request_hash, bot_turn_id)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, true, $8, $9, $10)`, cur.ID, cur.Account, runID, workflowID, AgentTokenLaunch, agentID, e.Now(), idem, hash, botTurnOf(ctx)); err != nil {
 			return err
 		}
 		out = AgentTokenResult{RunID: runID, WorkflowID: workflowID}

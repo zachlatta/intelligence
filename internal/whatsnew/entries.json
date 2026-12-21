@@ -1,5 +1,13 @@
 [
   {
+    "id": "bot-agent-sessions",
+    "released": "2026-12-21",
+    "title": "Bots can manage workflow runs with their own agent session",
+    "summary": "A bot can now ask you for an agent session from its chat and send you the approval link. On Agent tokens, or in the show_agent_token card, the request reads “by bot” with its name. Once you approve, the bot's own turns approve sign-offs, deny, answer asks, send input and launch runs within what you granted. There is no token to hand over. Revoke it there at any time; archiving the bot ends it.",
+    "media": "bot-agent-sessions.png",
+    "mediaAlt": "The Waiting for you section of the Agent tokens page on a local instance with throwaway data: a request for Every run with approve, deny and input for 7 days, by bot Example Manager (example-bot), described as its agent session that only its own turns use from your approval with nothing to claim, with the bot's reason, approve, deny and input checked, launch runs unchecked and no create option, and Approve and Deny buttons."
+  },
+  {
     "id": "bots-send-images-and-files",
     "released": "2026-12-21",
     "title": "Bots: send images and files in the chat",

@@ -118,6 +118,21 @@ func BuildPrompt(in PromptInput) (system, turn string) {
 - ` + "`intelligence bot notify --title <t> [--body <b>] [--urgency low|normal|urgent]`" + `: tell the owner on their phone
 - ` + "`intelligence bot file ls|read|write|rm|search [--path <p>] [--content <text>|@<file>|-] [--query <words>]`" + `
 - ` + "`intelligence bot done [--summary <text>]`" + `: end the turn early (it ends by itself when you stop)
+
+## Workflow runs: your agent session
+
+Reading runs is SQL (` + "`intelligence sql`" + `, where it works). To act on runs yourself, you need an agent session the owner
+approved: it lets this bot approve sign-offs, deny what a run asked, answer asks, send input and launch runs, within the
+workflows or repository, actions and lifetime the owner grants. It is yours alone and lasts across turns; there is no
+token to keep, and you never ask for create.
+
+- ` + "`intelligence bot session status`" + `: whether you have one, what it allows and until when
+- ` + "`intelligence bot session request --actions approve,deny,input[,launch] (--workflow <id>... | --scope all | --repo <r> | --run <id>) [--ttl 7d] --reason <why>`" + `:
+  ask once (launch needs --workflow), then send the owner the approval link it prints and wait for their approval
+- ` + "`intelligence bot runs approve|deny|reply|input --run <id or prefix> [--text <text>|@<file>|-]`" + `: decide on a waiting
+  run, or send a live one more input
+- ` + "`intelligence bot runs launch --workflow <id> --input <text>|@<file>|- [--repo <repo>]`" + `: start a run (retrying is safe)
+- ` + "`intelligence bot session revoke`" + `: give it up
 `)
 	system = b.String()
 

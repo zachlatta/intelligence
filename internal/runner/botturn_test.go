@@ -28,14 +28,14 @@ const (
 // the turn's run credential and container added host-side.
 func TestABotTurnContainerIsBoundToItsTurn(t *testing.T) {
 	t.Parallel()
-	type call struct{ path, root, container, key string }
+	type call struct{ path, root, container, key, idem string }
 	var mu sync.Mutex
 	var calls []call
 	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var in map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&in)
 		mu.Lock()
-		calls = append(calls, call{r.URL.Path, r.Header.Get(runTokenHeader), r.Header.Get(ContainerHeader), r.Header.Get("Authorization")})
+		calls = append(calls, call{r.URL.Path, r.Header.Get(runTokenHeader), r.Header.Get(ContainerHeader), r.Header.Get("Authorization"), r.Header.Get("Idempotency-Key")})
 		mu.Unlock()
 		switch p := r.URL.Path; {
 		case strings.HasSuffix(p, "/credentials"):
@@ -88,7 +88,13 @@ func TestABotTurnContainerIsBoundToItsTurn(t *testing.T) {
 		return d.DialContext(ctx, "unix", sock)
 	}}}
 	post := func(path string) int {
-		resp, err := client.Post("http://sock"+path, "application/json", strings.NewReader(`{"text":"hi"}`))
+		req, err := http.NewRequest(http.MethodPost, "http://sock"+path, strings.NewReader(`{"text":"hi"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Idempotency-Key", "launch-1")
+		resp, err := client.Do(req)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -104,9 +110,25 @@ func TestABotTurnContainerIsBoundToItsTurn(t *testing.T) {
 	if last.path != "/api/bot-turns/"+botTurnRun+"/reply" || last.root != "irt_"+res.Container || last.container != res.Container || last.key != "Bearer hk_test" {
 		t.Fatalf("forwarded %+v", last)
 	}
+	// Its agent session's routes (README, Bots: Agent sessions) go through too, a launch with its
+	// Idempotency-Key, so a retry never starts a second run.
+	for _, p := range []string{"/agent-session", "/runs/0123abcd/approve", "/runs/" + otherTurn + "/input",
+		"/workflows/" + otherTurn + "/runs"} {
+		if code := post("/v2/bot-turns/" + botTurnRun + p); code != http.StatusOK {
+			t.Fatalf("own turn's %s: %d", p, code)
+		}
+		mu.Lock()
+		last := calls[len(calls)-1]
+		mu.Unlock()
+		if last.path != "/api/bot-turns/"+botTurnRun+p || last.root != "irt_"+res.Container || last.container != res.Container || last.idem != "launch-1" {
+			t.Fatalf("forwarded %+v", last)
+		}
+	}
 	before := len(calls)
 	for _, p := range []string{"/v2/bot-turns/" + otherTurn + "/reply", "/v2/bot-turns/" + botTurnRun + "/finish",
-		"/api/workflow-runs/" + botTurnRun + "/moves", gitCredentialRoute, "/v2/bot-turns/" + botTurnRun + "/../" + otherTurn + "/reply"} {
+		"/api/workflow-runs/" + botTurnRun + "/moves", gitCredentialRoute, "/v2/bot-turns/" + botTurnRun + "/../" + otherTurn + "/reply",
+		"/v2/bot-turns/" + botTurnRun + "/runs/" + otherTurn + "/merge", "/v2/bot-turns/" + botTurnRun + "/workflows/x/runs",
+		"/v2/bot-turns/" + botTurnRun + "/agent-session/claim"} {
 		if code := post(p); code != http.StatusForbidden {
 			t.Errorf("%s: %d", p, code)
 		}

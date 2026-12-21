@@ -50,6 +50,7 @@ func (a *app) botRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/bot-turns/{id}/files", a.hostWrite(a.botTurnBound(a.botTurnFilesPost)))
 	mux.HandleFunc("POST /api/bot-turns/{id}/done", a.hostWrite(a.botTurnBound(a.botTurnDone)))
 	mux.HandleFunc("POST /api/bot-turns/{id}/fail", a.hostWrite(a.botTurnBound(a.botTurnFail)))
+	a.botAgentSessionRoutes(mux)
 }
 
 // botThreadRequest is POST /api/bots/{id}/threads.
