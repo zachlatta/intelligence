@@ -374,6 +374,7 @@ const PROPOSE_FORM =
   `<span class="dbx-locs" role="group" aria-label="Locations"></span>` +
   `<label><input type="checkbox" name="prefer_fast"> Fastest CPU under the ceiling</label>` +
   `<label><input type="checkbox" name="save_default"> Save as my default</label>` +
+  `<button type="button" class="btn sm dbx-reset-defaults" hidden>Reset to server defaults</button>` +
   `</div>` +
   `<button type="submit" class="btn sm primary">Propose burst devbox</button>` +
   `<span class="dbx-propose-msg meta" role="status"></span>` +
@@ -460,14 +461,20 @@ export function mountDevboxes(section: HTMLElement, opts: DevboxesOptions = {}):
     }
     const fast = input("prefer_fast");
     if (fast && !fastTouched) fast.checked = q.preferFast;
+    const reset = proposeForm.querySelector<HTMLButtonElement>("button.dbx-reset-defaults");
+    if (reset) reset.hidden = !d.saved;
     perLifetime();
   };
 
   const checkedLocations = (): string[] =>
     [...proposeForm.querySelectorAll<HTMLInputElement>('input[name="location"]')].filter((b) => b.checked).map((b) => b.value);
 
-  /** The quote the form asks for: each field that differs from the defaults, or an error. */
-  const readQuote = (): { quote: DevboxQuoteOverrides; full: DevboxQuoteOverrides } | string => {
+  /**
+   * The quote the form asks for (each field entered or changed from the defaults) and, to save as
+   * the default, those fields over the ones already saved; or an error. A field never entered is
+   * never saved, so the server's default (and the queue's RAM) still applies to it.
+   */
+  const readQuote = (): { quote: DevboxQuoteOverrides; save: DevboxQuoteOverrides } | string => {
     const q: DevboxQuoteOverrides = {};
     const d = defaults?.defaults;
     const whole = (name: string, what: string): number | null | string => {
@@ -497,11 +504,7 @@ export function mountDevboxes(section: HTMLElement, opts: DevboxesOptions = {}):
     if (!sameLocs) q.locations = locs;
     const fast = input("prefer_fast")?.checked ?? false;
     if (fast !== (d?.preferFast ?? false)) q.preferFast = fast;
-    const full: DevboxQuoteOverrides = {
-      minRamGiB: q.minRamGiB ?? d?.minRamGiB, minCpus: q.minCpus ?? d?.minCpus, maxHourlyUsd: q.maxHourlyUsd ?? d?.maxHourlyUsd,
-      locations: locs.length ? locs : d?.locations, preferFast: fast,
-    };
-    return { quote: q, full };
+    return { quote: q, save: { ...(defaults?.saved_fields ?? {}), ...q } };
   };
 
   const onFormInput = (ev: Event): void => {
@@ -511,7 +514,32 @@ export function mountDevboxes(section: HTMLElement, opts: DevboxesOptions = {}):
     if (el?.name === "max_hourly_usd") perLifetime();
   };
 
+  const resetDefaults = async (btn: HTMLButtonElement): Promise<void> => {
+    const msgEl = proposeForm.querySelector<HTMLElement>(".dbx-propose-msg");
+    const say = (msg: string, err: boolean): void => {
+      if (!msgEl) return;
+      msgEl.textContent = msg;
+      msgEl.classList.toggle("is-err", err);
+    };
+    btn.disabled = true;
+    try {
+      locsTouched = false;
+      fastTouched = false;
+      showDefaults(await saveDevboxQuoteDefaults({}));
+      say("Back to the server defaults.", false);
+    } catch (err) {
+      say(err instanceof Error ? err.message.trim() : String(err), true);
+    } finally {
+      btn.disabled = false;
+    }
+  };
+
   const onUseSpecs = (ev: Event): void => {
+    const reset = (ev.target as HTMLElement | null)?.closest<HTMLButtonElement>("button.dbx-reset-defaults");
+    if (reset) {
+      void resetDefaults(reset);
+      return;
+    }
     const btn = (ev.target as HTMLElement | null)?.closest<HTMLButtonElement>("button.dbx-use-specs");
     if (!btn) return;
     const set = (name: string, v: string | undefined): void => {
@@ -687,7 +715,7 @@ export function mountDevboxes(section: HTMLElement, opts: DevboxesOptions = {}):
     try {
       if (save?.checked) {
         say("Saving your default specs…", false);
-        showDefaults(await saveDevboxQuoteDefaults(read.full));
+        showDefaults(await saveDevboxQuoteDefaults(read.save));
         save.checked = false;
       }
       say("Quoting a server… this can take a few seconds.", false);

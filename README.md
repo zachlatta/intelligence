@@ -6025,7 +6025,10 @@ the account and enrollment routes, the host binaries and the streams (with a hos
 - `POST /api/devbox/quote-defaults` `{"minRamGiB"?, "minCpus"?, "maxHourlyUsd"?, "locations"?,
   "preferFast"?}`: saves the account's quote defaults (`devbox_quote_defaults`; `{}` clears them),
   checked as above, and answers with the propose form's defaults (`propose_defaults` in
-  `GET /api/devboxes`).
+  `GET /api/devboxes`). It replaces the saved row: an absent field is unset, so the server's default
+  (and, for RAM, the queue's 64 or 128 GiB) applies to it. `propose_defaults.saved_fields` lists the
+  saved fields alone, so the form saves what was entered over them, and its **Reset to server
+  defaults** sends `{}`.
 - `POST /api/devbox/proposals/{id}/approve` `{"idleTimeoutMin"?, "hardLifetimeMin"?,
   "spendCapUsd"?}` and `.../deny` `{}`: the human decides a proposal (browser session only; 404 for
   another account's, 409 once decided or expired). Approving records the box (`state:

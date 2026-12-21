@@ -333,7 +333,7 @@ func (a *app) devboxQuoteDefaultsSave(v viewer) http.HandlerFunc {
 }
 
 func proposeDefaultsView(d devbox.ProposeDefaults) *devboxProposeDefaults {
-	return &devboxProposeDefaults{Defaults: d.Defaults, Saved: d.Saved, MaxHourlyLimitUSD: d.MaxHourlyLimitUSD,
+	return &devboxProposeDefaults{Defaults: d.Defaults, Saved: d.Saved, SavedFields: d.SavedFields, MaxHourlyLimitUSD: d.MaxHourlyLimitUSD,
 		Locations: d.Locations, HardLifetimeMin: d.HardLifetimeMin}
 }
 

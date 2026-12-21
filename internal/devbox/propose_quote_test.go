@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/zachlatta/intelligence/internal/devbox"
 )
@@ -184,5 +185,61 @@ func TestProposeNoMatchAndUnreachable(t *testing.T) {
 	fake.QuoteErr = errors.New("robot is down")
 	if _, err := det.Propose(ctx, f.accountID, "zach"); !errors.Is(err, devbox.ErrAuctionUnreachable) || !strings.Contains(err.Error(), "robot is down") {
 		t.Fatalf("err = %v, want ErrAuctionUnreachable", err)
+	}
+}
+
+// Saving one field leaves the rest unset: the env defaults still reach the account, and the
+// detector's automatic proposals still scale RAM with the queue (64 GiB light, 128 GiB heavy).
+func TestSavedQuoteDefaultsKeepTheFallbacks(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	now := t0
+	fake := devbox.NewFakeProvider("hetzner_auction")
+	_, det := newTestDetector(f, fake, &fakePush{}, &now)
+	ctx := context.Background()
+
+	if err := det.SaveQuoteDefaults(ctx, f.accountID, "zach", devbox.QuoteOverrides{MaxHourlyUSD: ptr(0.40)}); err != nil {
+		t.Fatal(err)
+	}
+	var ram, cpus *int
+	var locs []string
+	var fast *bool
+	if err := f.d.Owner.QueryRow(ctx, `SELECT min_ram_gib, min_cpus, locations, prefer_fast FROM devbox_quote_defaults WHERE account_id = $1`,
+		f.accountID).Scan(&ram, &cpus, &locs, &fast); err != nil || ram != nil || cpus != nil || locs != nil || fast != nil {
+		t.Fatalf("unsaved fields = %v %v %v %v, %v; want all NULL", ram, cpus, locs, fast, err)
+	}
+	d, err := det.ProposeDefaults(ctx, f.accountID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !d.Saved || d.SavedFields.MaxHourlyUSD == nil || *d.SavedFields.MaxHourlyUSD != 0.40 || d.SavedFields.MinRAMGiB != nil ||
+		d.SavedFields.MinCPUs != nil || d.SavedFields.Locations != nil || d.SavedFields.PreferFast != nil {
+		t.Fatalf("saved fields = %+v", d.SavedFields)
+	}
+
+	// Light queue: the detector's 64 GiB, with the saved ceiling.
+	f.insertRun("seed-host", "queued", now.Add(-12*time.Minute))
+	props, err := det.Detect(ctx)
+	if err != nil || len(props) != 1 {
+		t.Fatalf("light Detect = %d, %v", len(props), err)
+	}
+	if l := props[0].Spec.Limits; l.MinRAMGiB != devbox.DefaultMinRAMGiB || l.MinCPUs != devbox.DefaultMinCPUs || l.MaxHourlyUSD != 0.40 ||
+		!slices.Equal(l.Locations, []string{"fsn1", "nbg1", "hel1"}) {
+		t.Fatalf("light limits = %+v", l)
+	}
+	if err := det.DenyProposal(ctx, f.accountID, props[0].ID, "zach"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Heavy queue (by hand, so the denial cooldown does not apply): 128 GiB.
+	for range devbox.DefaultHeavyQueueRuns {
+		f.insertRun("seed-host", "queued", now.Add(-12*time.Minute))
+	}
+	p, err := det.Propose(ctx, f.accountID, "zach")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l := p.Spec.Limits; l.MinRAMGiB != devbox.DefaultHeavyRAMGiB || l.MaxHourlyUSD != 0.40 {
+		t.Fatalf("heavy limits = %+v", l)
 	}
 }

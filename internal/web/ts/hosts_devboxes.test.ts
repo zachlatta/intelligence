@@ -428,7 +428,7 @@ describe("hosts/devboxes.ts", () => {
 
     const DEFAULTS = {
       defaults: { minRamGiB: 128, minCpus: 4, maxHourlyUsd: 0.3125, locations: ["fsn1", "nbg1", "hel1"], preferFast: false },
-      saved: false, max_hourly_limit_usd: 1, locations: ["fsn1", "nbg1", "hel1"], hard_lifetime_min: 480,
+      saved: false, saved_fields: {}, max_hourly_limit_usd: 1, locations: ["fsn1", "nbg1", "hel1"], hard_lifetime_min: 480,
     };
     const field = (name: string): HTMLInputElement => form().querySelector<HTMLInputElement>(`input[name="${name}"]`)!;
     const loc = (l: string): HTMLInputElement => form().querySelector<HTMLInputElement>(`input[name="location"][value="${l}"]`)!;
@@ -480,7 +480,7 @@ describe("hosts/devboxes.ts", () => {
       expect(text(".dbx-propose-msg")).toContain("location");
     });
 
-    test("Save as my default saves the form's specs, then proposes", async () => {
+    test("Save as my default saves only the fields entered, then proposes", async () => {
       // the save answers with the defaults as they now are, then the proposal
       reply = async () => new Response(JSON.stringify(calls.length === 1 ? { ...DEFAULTS, saved: true } : proposed), { status: 200 });
       stream().emit("devboxes", payload([], { propose_defaults: DEFAULTS }));
@@ -489,9 +489,46 @@ describe("hosts/devboxes.ts", () => {
       submit();
       await settle();
       expect(calls.map((c) => c.url)).toEqual(["/api/devbox/quote-defaults", "/api/devbox/proposals"]);
-      expect(JSON.parse(calls[0]!.body)).toEqual({ minRamGiB: 96, minCpus: 4, maxHourlyUsd: 0.3125, locations: ["fsn1", "nbg1", "hel1"], preferFast: false });
+      // nothing else is pinned: threads, price, locations and the queue's RAM keep the server's defaults
+      expect(JSON.parse(calls[0]!.body)).toEqual({ minRamGiB: 96 });
       expect(JSON.parse(calls[1]!.body)).toEqual({ quote: { minRamGiB: 96 } });
       expect(field("save_default").checked).toBe(false);
+    });
+
+    test("saving a second field keeps the first one saved", async () => {
+      const saved = {
+        ...DEFAULTS, saved: true, saved_fields: { maxHourlyUsd: 0.4 },
+        defaults: { ...DEFAULTS.defaults, maxHourlyUsd: 0.4 },
+      };
+      reply = async () => new Response(JSON.stringify(calls.length === 1 ? saved : proposed), { status: 200 });
+      stream().emit("devboxes", payload([], { propose_defaults: saved }));
+      field("min_cpus").value = "8";
+      field("save_default").checked = true;
+      submit();
+      await settle();
+      expect(JSON.parse(calls[0]!.body)).toEqual({ maxHourlyUsd: 0.4, minCpus: 8 });
+    });
+
+    test("Reset to server defaults clears the saved ones and shows the server's", async () => {
+      const saved = {
+        ...DEFAULTS, saved: true, saved_fields: { minRamGiB: 96, locations: ["fsn1"] },
+        defaults: { ...DEFAULTS.defaults, minRamGiB: 96, locations: ["fsn1"] },
+      };
+      reply = async () => new Response(JSON.stringify(DEFAULTS), { status: 200 });
+      stream().emit("devboxes", payload([], { propose_defaults: DEFAULTS }));
+      const reset = (): HTMLButtonElement => form().querySelector<HTMLButtonElement>("button.dbx-reset-defaults")!;
+      expect(reset().hidden).toBe(true);
+      stream().emit("devboxes", payload([], { propose_defaults: saved }));
+      expect(reset().hidden).toBe(false);
+      expect(field("min_ram_gib").placeholder).toBe("96");
+      expect(["fsn1", "nbg1", "hel1"].map((l) => loc(l).checked)).toEqual([true, false, false]);
+      reset().click();
+      await settle();
+      expect(calls).toEqual([{ url: "/api/devbox/quote-defaults", method: "POST", body: "{}" }]);
+      expect(field("min_ram_gib").placeholder).toBe("128");
+      expect(["fsn1", "nbg1", "hel1"].map((l) => loc(l).checked)).toEqual([true, true, true]);
+      expect(reset().hidden).toBe(true);
+      expect(text(".dbx-propose-msg")).toContain("server defaults");
     });
 
     test("nothing matching shows a note and the closest listings, not an error, and Use these specs fills the form", async () => {

@@ -520,6 +520,7 @@ export interface DevboxQuoteRequest {
 export interface DevboxProposeDefaults {
   defaults: DevboxQuoteRequest;
   saved: boolean;
+  saved_fields: DevboxQuoteOverrides;
   max_hourly_limit_usd: number;
   locations: string[];
   hard_lifetime_min: number;

@@ -372,7 +372,7 @@ func (d *Detector) ProposeWithOpts(ctx context.Context, accountID int64, by stri
 // quoteRequest is what a proposal's quote asks for, resolved against the provider's bounds: the
 // proposal's own overrides (by hand), else the account's saved defaults, else the env defaults
 // (the detector's RAM, raised to HeavyRAMGiB once queued runs reach HeavyQueueRuns, and its CPUs).
-func (d *Detector) quoteRequest(ctx context.Context, q queryRunner, b QuoteBounds, accountID int64, queued int, hand *byHand) (QuoteRequest, bool, error) {
+func (d *Detector) quoteRequest(ctx context.Context, q queryRunner, b QuoteBounds, accountID int64, queued int, hand *byHand) (QuoteRequest, QuoteOverrides, bool, error) {
 	ramGiB := d.minRAMGiB()
 	if queued >= d.heavyQueueRuns() && d.heavyRAMGiB() > ramGiB {
 		ramGiB = d.heavyRAMGiB()
@@ -380,7 +380,7 @@ func (d *Detector) quoteRequest(ctx context.Context, q queryRunner, b QuoteBound
 	req := QuoteRequest{MinRAMGiB: ramGiB, MinCPUs: d.minCPUs(), MaxHourlyUSD: b.MaxHourlyUSD, Locations: slices.Clone(b.Locations)}
 	saved, ok, err := loadQuoteDefaults(ctx, q, accountID)
 	if err != nil {
-		return QuoteRequest{}, false, err
+		return QuoteRequest{}, QuoteOverrides{}, false, err
 	}
 	if ok {
 		// A saved value out of today's bounds (the env limit fell since) is dropped, not refused.
@@ -393,14 +393,17 @@ func (d *Detector) quoteRequest(ctx context.Context, q queryRunner, b QuoteBound
 	if hand != nil {
 		req = hand.quote.Apply(req)
 	}
-	return req.Resolve(b), ok, nil
+	return req.Resolve(b), saved, ok, nil
 }
 
 // ProposeDefaults are what a proposal by hand asks for when it sets nothing itself, and the
 // bounds it may ask within: the Hosts page's propose form shows them.
 type ProposeDefaults struct {
-	Defaults          QuoteRequest
-	Saved             bool // the account has saved defaults (devbox_quote_defaults)
+	Defaults QuoteRequest
+	Saved    bool // the account has saved defaults (devbox_quote_defaults)
+	// SavedFields are the saved fields alone (unset: the server's default applies), so a form can
+	// save a change on top of them without pinning the rest.
+	SavedFields       QuoteOverrides
 	MaxHourlyLimitUSD float64
 	Locations         []string
 	HardLifetimeMin   int
@@ -417,11 +420,11 @@ func (d *Detector) ProposeDefaults(ctx context.Context, accountID int64) (Propos
 	if err != nil {
 		return ProposeDefaults{}, err
 	}
-	req, saved, err := d.quoteRequest(ctx, d.DB, b, accountID, len(queued), &byHand{})
+	req, fields, saved, err := d.quoteRequest(ctx, d.DB, b, accountID, len(queued), &byHand{})
 	if err != nil {
 		return ProposeDefaults{}, err
 	}
-	return ProposeDefaults{Defaults: req, Saved: saved, MaxHourlyLimitUSD: b.MaxHourlyLimitUSD,
+	return ProposeDefaults{Defaults: req, Saved: saved, SavedFields: fields, MaxHourlyLimitUSD: b.MaxHourlyLimitUSD,
 		Locations: slices.Clone(b.Locations), HardLifetimeMin: d.hardLifetimeMin()}, nil
 }
 
@@ -500,7 +503,7 @@ func (d *Detector) propose(ctx context.Context, prov Provider, accountID int64, 
 	}
 
 	bounds := prov.QuoteBounds()
-	quoteReq, _, err := d.quoteRequest(ctx, d.DB, bounds, accountID, len(queued), hand)
+	quoteReq, _, _, err := d.quoteRequest(ctx, d.DB, bounds, accountID, len(queued), hand)
 	if err != nil {
 		return Proposal{}, false, err
 	}

@@ -430,7 +430,7 @@
       expires_at: r.expiresAt
     };
   }
-  var PROPOSE_FORM = `<input type="text" name="repo" placeholder="owner/repo (optional)" aria-label="Repository to clone (optional)" autocomplete="off">` + `<input type="text" name="directory" placeholder="/path (optional)" aria-label="Target directory (optional)" autocomplete="off">` + `<div class="dbx-specs" role="group" aria-label="Specs and price">` + `<label>RAM ≥ <input type="number" name="min_ram_gib" min="1" step="1" inputmode="numeric" aria-label="Minimum RAM (GiB)"> GiB</label>` + `<label>Threads ≥ <input type="number" name="min_cpus" min="1" step="1" inputmode="numeric" aria-label="Minimum CPU threads"></label>` + `<label>Max $ <input type="number" name="max_hourly_usd" min="0" step="any" inputmode="decimal" aria-label="Maximum price (USD per hour)">/h</label>` + `<span class="dbx-per-lifetime meta"></span>` + `<span class="dbx-locs" role="group" aria-label="Locations"></span>` + `<label><input type="checkbox" name="prefer_fast"> Fastest CPU under the ceiling</label>` + `<label><input type="checkbox" name="save_default"> Save as my default</label>` + `</div>` + `<button type="submit" class="btn sm primary">Propose burst devbox</button>` + `<span class="dbx-propose-msg meta" role="status"></span>` + `<div class="dbx-nomatch" role="status" hidden></div>`;
+  var PROPOSE_FORM = `<input type="text" name="repo" placeholder="owner/repo (optional)" aria-label="Repository to clone (optional)" autocomplete="off">` + `<input type="text" name="directory" placeholder="/path (optional)" aria-label="Target directory (optional)" autocomplete="off">` + `<div class="dbx-specs" role="group" aria-label="Specs and price">` + `<label>RAM ≥ <input type="number" name="min_ram_gib" min="1" step="1" inputmode="numeric" aria-label="Minimum RAM (GiB)"> GiB</label>` + `<label>Threads ≥ <input type="number" name="min_cpus" min="1" step="1" inputmode="numeric" aria-label="Minimum CPU threads"></label>` + `<label>Max $ <input type="number" name="max_hourly_usd" min="0" step="any" inputmode="decimal" aria-label="Maximum price (USD per hour)">/h</label>` + `<span class="dbx-per-lifetime meta"></span>` + `<span class="dbx-locs" role="group" aria-label="Locations"></span>` + `<label><input type="checkbox" name="prefer_fast"> Fastest CPU under the ceiling</label>` + `<label><input type="checkbox" name="save_default"> Save as my default</label>` + `<button type="button" class="btn sm dbx-reset-defaults" hidden>Reset to server defaults</button>` + `</div>` + `<button type="submit" class="btn sm primary">Propose burst devbox</button>` + `<span class="dbx-propose-msg meta" role="status"></span>` + `<div class="dbx-nomatch" role="status" hidden></div>`;
   var KNOWN_LOCATIONS = ["fsn1", "nbg1", "hel1"];
   function noMatchHTML(r) {
     const note = r.note || "No auction listing matches these specs right now";
@@ -510,6 +510,9 @@
       const fast = input("prefer_fast");
       if (fast && !fastTouched)
         fast.checked = q.preferFast;
+      const reset = proposeForm.querySelector("button.dbx-reset-defaults");
+      if (reset)
+        reset.hidden = !d.saved;
       perLifetime();
     };
     const checkedLocations = () => [...proposeForm.querySelectorAll('input[name="location"]')].filter((b) => b.checked).map((b) => b.value);
@@ -551,14 +554,7 @@
       const fast = input("prefer_fast")?.checked ?? false;
       if (fast !== (d?.preferFast ?? false))
         q.preferFast = fast;
-      const full = {
-        minRamGiB: q.minRamGiB ?? d?.minRamGiB,
-        minCpus: q.minCpus ?? d?.minCpus,
-        maxHourlyUsd: q.maxHourlyUsd ?? d?.maxHourlyUsd,
-        locations: locs.length ? locs : d?.locations,
-        preferFast: fast
-      };
-      return { quote: q, full };
+      return { quote: q, save: { ...defaults?.saved_fields ?? {}, ...q } };
     };
     const onFormInput = (ev) => {
       const el = ev.target;
@@ -569,7 +565,32 @@
       if (el?.name === "max_hourly_usd")
         perLifetime();
     };
+    const resetDefaults = async (btn) => {
+      const msgEl = proposeForm.querySelector(".dbx-propose-msg");
+      const say = (msg, err) => {
+        if (!msgEl)
+          return;
+        msgEl.textContent = msg;
+        msgEl.classList.toggle("is-err", err);
+      };
+      btn.disabled = true;
+      try {
+        locsTouched = false;
+        fastTouched = false;
+        showDefaults(await saveDevboxQuoteDefaults({}));
+        say("Back to the server defaults.", false);
+      } catch (err) {
+        say(err instanceof Error ? err.message.trim() : String(err), true);
+      } finally {
+        btn.disabled = false;
+      }
+    };
     const onUseSpecs = (ev) => {
+      const reset = ev.target?.closest("button.dbx-reset-defaults");
+      if (reset) {
+        resetDefaults(reset);
+        return;
+      }
       const btn = ev.target?.closest("button.dbx-use-specs");
       if (!btn)
         return;
@@ -759,7 +780,7 @@
       try {
         if (save?.checked) {
           say("Saving your default specs…", false);
-          showDefaults(await saveDevboxQuoteDefaults(read.full));
+          showDefaults(await saveDevboxQuoteDefaults(read.save));
           save.checked = false;
         }
         say("Quoting a server… this can take a few seconds.", false);

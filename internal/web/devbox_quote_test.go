@@ -129,6 +129,12 @@ func TestDevboxProposeQuoteSpecs(t *testing.T) {
 		!slices.Equal(pd.Locations, []string{"fsn1", "nbg1", "hel1"}) || pd.HardLifetimeMin != 480 {
 		t.Fatalf("propose defaults = %+v", pd)
 	}
+	if sf := pd.SavedFields; sf.MinRAMGiB == nil || *sf.MinRAMGiB != 96 || sf.MinCPUs != nil || sf.PreferFast != nil {
+		t.Fatalf("saved fields = %+v, want RAM alone of the sizes, the rest unset", sf)
+	}
+	if !strings.Contains(w.Body.String(), `"saved_fields":{"minRamGiB":96,"maxHourlyUsd":0.4,"locations":["nbg1"]}`) {
+		t.Errorf("saved_fields on the wire: %s", w.Body.String())
+	}
 	before := len(fake.QuoteReqs())
 	if w := call(t, h, http.MethodPost, "/api/devbox/proposals", `{}`, sameOriginFetch); w.Code != http.StatusOK {
 		t.Fatalf("propose with saved defaults = %d %s", w.Code, w.Body.String())

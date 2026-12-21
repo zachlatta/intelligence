@@ -138,11 +138,13 @@ type proposeDevboxResponse struct {
 // devboxProposeDefaults is what the propose form shows: the specs and ceiling a proposal asks for
 // when it sets none (the account's saved defaults, else the server's) and the bounds on them.
 type devboxProposeDefaults struct {
-	Defaults          devbox.QuoteRequest `json:"defaults"`
-	Saved             bool                `json:"saved"`
-	MaxHourlyLimitUSD float64             `json:"max_hourly_limit_usd"`
-	Locations         []string            `json:"locations"`
-	HardLifetimeMin   int                 `json:"hard_lifetime_min"`
+	Defaults devbox.QuoteRequest `json:"defaults"`
+	Saved    bool                `json:"saved"`
+	// SavedFields are the account's saved fields alone; an absent one takes the server's default.
+	SavedFields       devbox.QuoteOverrides `json:"saved_fields"`
+	MaxHourlyLimitUSD float64               `json:"max_hourly_limit_usd"`
+	Locations         []string              `json:"locations"`
+	HardLifetimeMin   int                   `json:"hard_lifetime_min"`
 }
 
 type approveDevboxProposalRequest struct {
