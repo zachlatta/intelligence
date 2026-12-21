@@ -42,14 +42,14 @@ const (
 	maxPDWMCPBodyBytes = 2 << 20
 )
 
+// pdwConfiguredFor reports whether acct may reach the operator's PDW MCP server: PDW_URL,
+// PDW_KEY and PDW_ACCOUNT are all set and acct is PDW_ACCOUNT (as for voice memos). It fails
+// closed, so an unset PDW_ACCOUNT never shares the operator's PDW key with every account.
 func (a *app) pdwConfiguredFor(acct accounts.Account) bool {
-	if strings.TrimSpace(a.cfg.PDWURL) == "" || strings.TrimSpace(a.cfg.PDWKey) == "" {
+	if strings.TrimSpace(a.cfg.PDWURL) == "" || strings.TrimSpace(a.cfg.PDWKey) == "" || a.cfg.PDWAccount == "" {
 		return false
 	}
-	if a.cfg.PDWAccount != "" && acct.Username != a.cfg.PDWAccount {
-		return false
-	}
-	return true
+	return acct.Username == a.cfg.PDWAccount
 }
 
 // botMCPResourceCSP builds the strict Content-Security-Policy for GET /api/bots/mcp/resource.

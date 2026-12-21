@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/zachlatta/intelligence/internal/bot"
@@ -527,5 +528,30 @@ func TestBotChatMCPAppApprovalBrowser(t *testing.T) {
 		if err := d.Owner.QueryRow(t.Context(), `SELECT status FROM agent_approval_tokens WHERE id = $1`, tokID).Scan(&status); err != nil || status != "approved" {
 			t.Errorf("%s token %s status = %q %v, want approved", name, tokID, status, err)
 		}
+	}
+}
+
+// With PDW_URL and PDW_KEY set but no PDW_ACCOUNT, no account may reach the operator's PDW MCP
+// server through Bot Chat (voice memos refuse the same way), so the proxy fails closed.
+func TestBotMCPPDWProxyRequiresNamedPDWAccount(t *testing.T) {
+	t.Parallel()
+	var hits atomic.Int32
+	pdwSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.Error(w, "should not be called", http.StatusTeapot)
+	}))
+	defer pdwSrv.Close()
+	h, _ := dbServerWithPublicURL(t, "https://intelligence.example.com", func(c *Config) {
+		c.PDWURL = pdwSrv.URL
+		c.PDWKey = "pdw-test-key"
+	})
+	if rec := get(t, h, "/api/bots/mcp/resource?server=pdw&uri=ui://pdw/mutation", nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("GET pdw resource without PDW_ACCOUNT = %d, want 404", rec.Code)
+	}
+	if rec := call(t, h, http.MethodPost, "/api/bots/mcp/tools/call", `{"server":"pdw","name":"mutation_review_status","arguments":{}}`, sameOriginFetch); rec.Code != http.StatusNotFound {
+		t.Fatalf("POST pdw tools/call without PDW_ACCOUNT = %d, want 404", rec.Code)
+	}
+	if n := hits.Load(); n != 0 {
+		t.Fatalf("PDW MCP server called %d times, want 0", n)
 	}
 }
