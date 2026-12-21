@@ -408,7 +408,7 @@
         {{with .LastMessageAt}}<span class="bot-row-time">{{inboxAt $now .}}</span>{{end}}
       </span>
       <span class="bot-row-bottom">
-        {{if eq .Label "Running"}}<span class="bot-row-preview is-live">Working…</span>{{else if .LastMessagePreview}}<span class="bot-row-preview">{{if eq .LastMessageRole "user"}}You: {{end}}{{.LastMessagePreview}}</span>{{else if .Role}}<span class="bot-row-preview">{{.Role}}</span>{{else}}<span class="bot-row-preview">No messages yet</span>{{end}}
+        {{if eq .Label "Running"}}<span class="bot-row-preview is-live">Working…</span>{{else if .PreviewText}}<span class="bot-row-preview">{{if eq .LastMessageRole "user"}}You: {{end}}{{.PreviewText}}</span>{{else if .Role}}<span class="bot-row-preview">{{.Role}}</span>{{else}}<span class="bot-row-preview">No messages yet</span>{{end}}
         {{if and .UnreadCount (not .Archived)}}<span class="bot-unread" title="{{.UnreadCount}} new {{plural .UnreadCount "message" "messages"}} from {{.Name}} since you last opened it" aria-label="{{.UnreadCount}} unread {{plural .UnreadCount "message" "messages"}}" data-unread>{{.UnreadCount}}</span>{{end}}
       </span>
     </span>

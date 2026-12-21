@@ -91,7 +91,7 @@ func TestBotsRosterListsTheAccountsBots(t *testing.T) {
 	for _, want := range []string{
 		`<a data-shortcut="8" data-kbd="⌘8" href="/bots" id="bots-nav" aria-current="page">Bots<span id="bots-unread"></span></a>`,
 		`id="nav-sw-bots"`, `aria-label="1 unread message" data-unread>1</span>`,
-		`🧭`, `Chief`, `Two things: the **example launch** review`,
+		`🧭`, `Chief`, `Two things: the example launch review`,
 		`bot-dot queued`, `data-bots-new`, `<option value="chief-of-staff"`, `src="/bots.js"`, `<time datetime=`, `data-inbox-time`,
 		`Paused`, `Helper`, `Archived`, `Gone bot`, `value="pdw_read" checked`, `value="skills_read" checked`,
 		// the primary bot's hero spotlight, with its star; a calm search pill
