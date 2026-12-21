@@ -34,10 +34,6 @@ import (
 // {"repo", "token", "expires_at"}, or an error JSON ({"error"} or {"message"}).
 const Route = "/v2/git-credential"
 
-// CacheEnv is retained for compatibility; git-credential never reads or writes a local token
-// cache so every Git read checks current run authorization through the agent socket.
-const CacheEnv = "INTELLIGENCE_GIT_CREDENTIAL_CACHE"
-
 // Run is `intelligence git-credential get|store|erase`, with git's request on stdin. It returns
 // the exit code.
 func Run(ctx context.Context, args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer, now func() time.Time) int {

@@ -434,7 +434,7 @@ func TestRunContainerLifecycle(t *testing.T) {
 	sock := filepath.Join(runDir, "io", runner.AgentSockName)
 	var gout, gerr bytes.Buffer
 	code := gitcredential.Run(ctx, []string{"get"}, func(k string) string {
-		return map[string]string{"INTELLIGENCE_AGENT_SOCK": sock, gitcredential.CacheEnv: t.TempDir()}[k]
+		return map[string]string{"INTELLIGENCE_AGENT_SOCK": sock}[k]
 	}, strings.NewReader("protocol=https\nhost=github.com\npath=acme/other.git\n\n"), &gout, &gerr, nil)
 	if code != 1 || !strings.Contains(gerr.String(), "not granted") || !strings.Contains(gout.String(), "quit=1") {
 		t.Fatalf("git-credential: %d %q %q", code, gout.String(), gerr.String())

@@ -23,7 +23,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -589,5 +588,4 @@ func TestPrepareRetryAfterInterruptedBlobFetchAndReplacementSocket(t *testing.T)
 
 	// Inspect the entire work and home directories for any leftover credentials or cache files.
 	assertNoCredentialsInTree(t, workDir, []string{tok1, tok2, tok3, "ghs_", "irt_", "igt_"})
-	_ = strconv.Itoa(authInfoRefs + blobFetchPosts)
 }

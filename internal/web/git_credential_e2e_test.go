@@ -20,7 +20,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -313,10 +312,10 @@ func TestV2GitCredentialSameGenerationRotationEndToEnd(t *testing.T) {
 	gitCredGet := func(repoPath string) (int, string, string) {
 		var out, errb bytes.Buffer
 		env := map[string]string{
-			runner.EnvAgentSock:    sockPath,
-			"HOME":                 runHome,
-			"XDG_RUNTIME_DIR":      xdgDir,
-			gitcredential.CacheEnv: cacheDir,
+			runner.EnvAgentSock:                 sockPath,
+			"HOME":                              runHome,
+			"XDG_RUNTIME_DIR":                   xdgDir,
+			"INTELLIGENCE_GIT_CREDENTIAL_CACHE": cacheDir, // the helper's removed cache: ignored
 		}
 		code := gitcredential.Run(ctx, []string{"get"}, func(k string) string { return env[k] },
 			strings.NewReader("protocol=https\nhost=github.com\npath="+repoPath+"\n\n"), &out, &errb, time.Now)
@@ -499,6 +498,4 @@ func TestV2GitCredentialSameGenerationRotationEndToEnd(t *testing.T) {
 		checkTree(tree, []string{key, tok1, tok2, "ghs_", "irt_"})
 	}
 	checkTree(runDir, []string{key, tok1, tok2, "ghs_"})
-	_ = io.Discard
-	_ = strconv.Itoa(deletes)
 }

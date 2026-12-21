@@ -118,6 +118,10 @@ func (s *fakeSock) setExpiresAt(exp time.Time) {
 	s.expiresAt = exp
 }
 
+// legacyCacheEnv named the token cache the helper kept before it stopped caching; tests set it to
+// show a stale cache there is ignored.
+const legacyCacheEnv = "INTELLIGENCE_GIT_CREDENTIAL_CACHE"
+
 type clock struct{ t time.Time }
 
 func (c *clock) now() time.Time { return c.t }
@@ -131,7 +135,7 @@ func runEnv(t *testing.T, env map[string]string, now func() time.Time, input str
 
 func run(t *testing.T, sock, cache string, now func() time.Time, input string, args ...string) (int, string, string) {
 	t.Helper()
-	return runEnv(t, map[string]string{"INTELLIGENCE_AGENT_SOCK": sock, CacheEnv: cache}, now, input, args...)
+	return runEnv(t, map[string]string{"INTELLIGENCE_AGENT_SOCK": sock, legacyCacheEnv: cache}, now, input, args...)
 }
 
 func legacyCacheFile(dir, repo string) string {
@@ -184,10 +188,10 @@ func TestGetIgnoresAllThreeLegacyCacheLocationsAndPersistsNothing(t *testing.T) 
 		setupEnv func(t *testing.T, sock, root string) (env map[string]string, cacheDir string)
 	}{
 		{
-			name: "CacheEnv",
+			name: "legacyCacheEnv",
 			setupEnv: func(t *testing.T, sock, root string) (map[string]string, string) {
 				dir := filepath.Join(root, "explicit-cache")
-				return map[string]string{"INTELLIGENCE_AGENT_SOCK": sock, CacheEnv: dir}, dir
+				return map[string]string{"INTELLIGENCE_AGENT_SOCK": sock, legacyCacheEnv: dir}, dir
 			},
 		},
 		{
@@ -266,7 +270,7 @@ func TestGetHandlesMultipleReadsRotationAndRefusal(t *testing.T) {
 		"INTELLIGENCE_AGENT_SOCK": s.path,
 		"HOME":                    home,
 		"XDG_RUNTIME_DIR":         xdg,
-		CacheEnv:                  cache,
+		legacyCacheEnv:            cache,
 	}
 
 	// Broker reuses a valid scoped credential across multiple reads.
@@ -425,5 +429,18 @@ func TestGetEnforcesExpiryAgainstHelperClock(t *testing.T) {
 	if code == 0 || out != "quit=1\n" || !strings.Contains(errs, "expired") ||
 		strings.Contains(out, "ghs_nil_clock_expired") || strings.Contains(errs, "ghs_nil_clock_expired") {
 		t.Fatalf("nil clock expired: code=%d out=%q err=%q", code, out, errs)
+	}
+}
+
+func TestGetRefusesAnAnswerWithoutExpiry(t *testing.T) {
+	t.Parallel()
+	clk := &clock{t: time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)}
+	s := newFakeSock(t, clk.now)
+	for _, body := range []string{`{"token":"ghs_no_expiry"}`, `{"token":"ghs_zero_expiry","expires_at":"0001-01-01T00:00:00Z"}`} {
+		s.rawBody = body
+		code, out, errs := run(t, s.path, t.TempDir(), clk.now, getApp, "get")
+		if code == 0 || out != "quit=1\n" || !strings.Contains(errs, "has no token") || strings.Contains(out+errs, "ghs_") {
+			t.Fatalf("%s: code=%d out=%q err=%q", body, code, out, errs)
+		}
 	}
 }
