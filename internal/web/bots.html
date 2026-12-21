@@ -98,7 +98,6 @@
       <span class="badge" title="where its turns run">{{.RuntimeLabel}}</span>
       <span class="badge">{{.ActiveRoutines}} {{plural .ActiveRoutines "routine" "routines"}}</span>
       <span class="badge">{{.Pages}} {{plural .Pages "page" "pages"}}</span>
-      {{if .PendingRoutines}}<span class="badge orange">{{.PendingRoutines}} waiting for approval</span>{{end}}
     </div>
   </div>
   <div class="side">{{with .LastMessageAt}}{{agoAt $now .}}{{else}}no messages yet{{end}}</div>
@@ -198,14 +197,13 @@
 {{define "botroutine"}}{{/* . is a botRoutineRow */}}
 <div class="routine" data-routine="{{.ID}}">
   <h3>{{.Name}}
-    {{if eq .Status "active"}}<span class="badge green">active</span>{{else if eq .Status "pending_approval"}}<span class="badge blue">waiting for approval</span>{{else if eq .Status "auto_paused"}}<span class="badge red">paused after failures</span>{{else if eq .Status "paused"}}<span class="badge orange">paused</span>{{else}}<span class="badge">{{.Status}}</span>{{end}}
+    {{if eq .Status "active"}}<span class="badge green">active</span>{{else if eq .Status "auto_paused"}}<span class="badge red">paused after failures</span>{{else if eq .Status "paused"}}<span class="badge orange">paused</span>{{else}}<span class="badge">{{.Status}}</span>{{end}}
     <span class="badge">{{.ModelClass}} model</span>{{if .IsolatedSession}}<span class="badge">isolated</span>{{end}}</h3>
   <div class="meta">{{.Cadence}}{{if .Cron}} ({{.TZ}}){{end}}{{with .NextAt}} · next {{at . "short"}}{{end}} · {{.Fired}} fired, {{.Skipped}} skipped{{if .StatusReason}} · {{.StatusReason}}{{end}}</div>
   {{if .GateCommand}}<div class="meta">Gate (runs first, no model): <code>{{.GateCommand}}</code></div>{{end}}
   <pre>{{.Instructions}}</pre>
   <div class="acts">
-    {{if eq .Status "pending_approval"}}<button class="btn sm primary" type="button" data-routine-action="approve" data-routine-id="{{.ID}}">Approve</button>{{end}}
-    {{if ne .Status "pending_approval"}}<button class="btn sm" type="button" data-routine-action="run" data-routine-id="{{.ID}}">Run now</button>{{end}}
+    <button class="btn sm" type="button" data-routine-action="run" data-routine-id="{{.ID}}">Run now</button>
     {{if eq .Status "active"}}<button class="btn sm" type="button" data-routine-action="pause" data-routine-id="{{.ID}}">Pause</button>{{end}}
     {{if or (eq .Status "paused") (eq .Status "auto_paused")}}<button class="btn sm" type="button" data-routine-action="resume" data-routine-id="{{.ID}}">Resume</button>{{end}}
     <button class="btn sm" type="button" data-routine-edit="{{.ID}}" data-name="{{.Name}}" data-instructions="{{.Instructions}}" data-cron="{{.Cron}}" data-tz="{{.TZ}}"

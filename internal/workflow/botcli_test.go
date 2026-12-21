@@ -89,6 +89,17 @@ func TestBotCLISendsEachCommandWithTheRightCredential(t *testing.T) {
 		{[]string{"routine", "create", "chief", "--name", "Morning", "--instructions", "Brief me.", "--cron", "0 7 * * *", "--tz", "America/New_York", "--max-failures", "2"},
 			"", "POST", "/api/bots/chief/routines", "Bearer iapt_test", map[string]any{"cron": "0 7 * * *", "tz": "America/New_York", "maxConsecutiveFailures": float64(2)}},
 		{[]string{"routine", "run", "chief", testTurn}, "", "POST", "/api/bots/chief/routines/" + testTurn + "/run", "Bearer iapt_test", nil},
+		{[]string{"routine", "ls", "--turn", testTurn}, "", "POST", "/api/bot-turns/" + testTurn + "/routines", "Bearer test-host-key", map[string]any{"op": "list"}},
+		{[]string{"routine", "create", "--turn", testTurn, "--name", "Check", "--instructions", "Check queue.", "--every", "1h"},
+			"", "POST", "/api/bot-turns/" + testTurn + "/routines", "Bearer test-host-key", map[string]any{"op": "create", "name": "Check", "every": "1h"}},
+		{[]string{"routine", "update", "--turn", testTurn, testTurn, "--every", "2h"},
+			"", "POST", "/api/bot-turns/" + testTurn + "/routines", "Bearer test-host-key", map[string]any{"op": "update", "id": testTurn, "every": "2h"}},
+		{[]string{"routine", "pause", "--turn", testTurn, testTurn},
+			"", "POST", "/api/bot-turns/" + testTurn + "/routines", "Bearer test-host-key", map[string]any{"op": "update", "id": testTurn, "status": "paused"}},
+		{[]string{"routine", "resume", "--turn", testTurn, testTurn},
+			"", "POST", "/api/bot-turns/" + testTurn + "/routines", "Bearer test-host-key", map[string]any{"op": "update", "id": testTurn, "status": "active"}},
+		{[]string{"routine", "rm", "--turn", testTurn, testTurn},
+			"", "POST", "/api/bot-turns/" + testTurn + "/routines", "Bearer test-host-key", map[string]any{"op": "delete", "id": testTurn}},
 		{[]string{"reply", "--turn", testTurn, "--text", "Done."}, "", "POST", "/api/bot-turns/" + testTurn + "/reply", "Bearer test-host-key", map[string]any{"text": "Done."}},
 		{[]string{"quiet", "--turn", testTurn, "--summary", "Nothing new."}, "", "POST", "/api/bot-turns/" + testTurn + "/quiet", "Bearer test-host-key", map[string]any{"summary": "Nothing new."}},
 		{[]string{"notify", "--turn", testTurn, "--title", "Site down", "--body", "502s", "--urgency", "urgent"}, "", "POST", "/api/bot-turns/" + testTurn + "/notify", "Bearer test-host-key", map[string]any{"urgency": "urgent"}},
@@ -235,14 +246,16 @@ func TestBotCLIInsideABotContainerUsesTheAgentSocket(t *testing.T) {
 		var out, errBuf bytes.Buffer
 		return BotCLI(context.Background(), args, getenv, strings.NewReader(""), &out, &errBuf, nil)
 	}
-	for _, args := range [][]string{{"reply", "--text", "hi"}, {"quiet"}, {"file", "read", "--path", "MEMORY.md"}, {"session", "status"},
+	for _, args := range [][]string{{"reply", "--text", "hi"}, {"quiet"}, {"file", "read", "--path", "MEMORY.md"},
+		{"routine", "ls"}, {"routine", "pause", testTurn}, {"session", "status"},
 		{"runs", "approve", "--run", "0123abcd"}, {"done"}} {
 		if code := run(args...); code != 0 {
 			t.Fatalf("%v: exit %d", args, code)
 		}
 	}
 	want := []string{"POST /v2/bot-turns/" + testTurn + "/reply", "POST /v2/bot-turns/" + testTurn + "/quiet",
-		"POST /v2/bot-turns/" + testTurn + "/files", "POST /v2/bot-turns/" + testTurn + "/agent-session",
+		"POST /v2/bot-turns/" + testTurn + "/files", "POST /v2/bot-turns/" + testTurn + "/routines",
+		"POST /v2/bot-turns/" + testTurn + "/routines", "POST /v2/bot-turns/" + testTurn + "/agent-session",
 		"POST /v2/bot-turns/" + testTurn + "/runs/0123abcd/approve", "POST /v2/bot-turns/" + testTurn + "/done"}
 	mu.Lock()
 	defer mu.Unlock()

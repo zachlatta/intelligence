@@ -1,5 +1,13 @@
 [
   {
+    "id": "bot-routines-no-approval",
+    "released": "2026-12-21",
+    "title": "Bot routines start active right away, and bots can manage their own",
+    "summary": "Bot routines no longer wait for manual approval: routines created in the UI, through an agent approval token, or by a bot itself start active at once. During a turn, a bot can also list, create, update, pause, resume and delete its own routines with intelligence bot routine (on both V1 Paseo hosts and V2 containers).",
+    "media": "bot-routines-no-approval.png",
+    "mediaAlt": "The page of a bot named Chief on a local instance with throwaway data: the chat shows the owner asking Chief to set up a morning sweep and pause the evening check, and Chief confirming both; beside it the Routines tab shows Morning sweep active with Run now, Pause, Edit and Delete buttons (no Approve button) and Evening check paused with Run now, Resume, Edit and Delete buttons."
+  },
+  {
     "id": "bot-agent-sessions",
     "released": "2026-12-21",
     "title": "Bots can manage workflow runs with their own agent session",

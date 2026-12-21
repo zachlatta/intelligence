@@ -106,16 +106,13 @@ func TestBotAPIOwnerTokensAndHostTurns(t *testing.T) {
 		t.Fatalf("create token message = %d", rec.Code)
 	}
 	rec = call(t, anon(h), http.MethodPost, "/api/bots/helper/routines", `{"name":"Poll","instructions":"Poll.","every":"1h"}`, tokenJSON(creator))
-	if rec.Code != http.StatusCreated || !strings.Contains(rec.Body.String(), `"status":"pending_approval"`) {
+	if rec.Code != http.StatusCreated || !strings.Contains(rec.Body.String(), `"status":"active"`) {
 		t.Fatalf("token routine = %d %s", rec.Code, rec.Body)
 	}
 	var routine bot.Routine
 	decodeBotBody(t, rec.Body.Bytes(), &routine)
-	if rec := call(t, anon(h), http.MethodPost, "/api/bots/helper/routines/"+routine.ID+"/approve", `{}`, tokenJSON(creator)); rec.Code != http.StatusUnauthorized {
-		t.Fatalf("token approve = %d", rec.Code)
-	}
-	if rec := call(t, h, http.MethodPost, "/api/bots/helper/routines/"+routine.ID+"/approve", `{}`, sameOriginFetch); rec.Code != http.StatusOK {
-		t.Fatalf("owner approve = %d %s", rec.Code, rec.Body)
+	if routine.NextAt == nil {
+		t.Fatalf("token routine has no nextAt: %+v", routine)
 	}
 	if rec := call(t, anon(h), http.MethodPost, "/api/bots/helper/routines/"+routine.ID+"/run", `{}`, tokenJSON(talker)); rec.Code != http.StatusCreated {
 		t.Fatalf("token run = %d %s", rec.Code, rec.Body)
@@ -170,6 +167,25 @@ func TestBotAPIOwnerTokensAndHostTurns(t *testing.T) {
 	}
 	if rec := call(t, anon(h), http.MethodPost, turnURL+"/files", `{"op":"write","path":"memory/2026-12-21.md","content":"Asked about today."}`, hostJSON(key1)); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"originClass":"bot"`) {
 		t.Fatalf("turn write = %d %s", rec.Code, rec.Body)
+	}
+	// A turn manages its own bot's routines without owner approval, and never another bot's.
+	rec = call(t, anon(h), http.MethodPost, turnURL+"/routines", `{"op":"create","name":"Morning check","instructions":"Check the queue.","every":"1h"}`, hostJSON(key1))
+	if rec.Code != http.StatusCreated || !strings.Contains(rec.Body.String(), `"status":"active"`) {
+		t.Fatalf("turn routine create = %d %s", rec.Code, rec.Body)
+	}
+	var turnRoutine bot.Routine
+	decodeBotBody(t, rec.Body.Bytes(), &turnRoutine)
+	if rec := call(t, anon(h), http.MethodGet, turnURL+"/routines", "", map[string]string{"Authorization": "Bearer " + key1}); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), turnRoutine.ID) || strings.Contains(rec.Body.String(), routine.ID) {
+		t.Fatalf("turn routines get = %d %s", rec.Code, rec.Body)
+	}
+	if rec := call(t, anon(h), http.MethodPost, turnURL+"/routines", `{"op":"update","id":"`+turnRoutine.ID+`","status":"paused"}`, hostJSON(key1)); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"status":"paused"`) {
+		t.Fatalf("turn routine pause = %d %s", rec.Code, rec.Body)
+	}
+	if rec := call(t, anon(h), http.MethodPost, turnURL+"/routines", `{"op":"update","id":"`+routine.ID+`","status":"paused"}`, hostJSON(key1)); rec.Code != http.StatusNotFound {
+		t.Fatalf("turn updates another bot's routine = %d", rec.Code)
+	}
+	if rec := call(t, anon(h), http.MethodPost, turnURL+"/routines", `{"op":"delete","id":"`+turnRoutine.ID+`"}`, hostJSON(key1)); rec.Code != http.StatusOK {
+		t.Fatalf("turn routine delete = %d %s", rec.Code, rec.Body)
 	}
 	if rec := call(t, anon(h), http.MethodPost, turnURL+"/reply", `{"text":"Two things need you."}`, hostJSON(key1)); rec.Code != http.StatusCreated {
 		t.Fatalf("reply = %d %s", rec.Code, rec.Body)

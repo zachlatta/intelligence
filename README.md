@@ -61,7 +61,8 @@ One binary, with these commands:
 - `intelligence bot ls|show|create|message|file|routine|reply|quiet|notify|done|fail|session|runs`: bots
   (Bots, below). `ls` and `show <slug|id>` read through `/api/sql` with the host's key; `create`,
   `message`, `file put|rm` and `routine create|run` act with an agent approval token; `reply`,
-  `quiet`, `notify`, `file ls|read|write|rm|search`, `done`, `fail`, `session request|status|revoke`
+  `quiet`, `notify`, `file ls|read|write|rm|search`, `routine ls|create|update|pause|resume|rm`,
+  `done`, `fail`, `session request|status|revoke`
   and `runs approve|deny|reply|input|launch` take `--turn <id>` and act, with the host's key, only
   for the bot turn this host runs (`session` and `runs` with the bot's agent session: Bots, Agent
   sessions, below).
@@ -4811,8 +4812,9 @@ use), `every` (at least 1m) or once `at`, with an optional `gateCommand` the tur
 `isolatedSession`, `overlapPolicy` `skip` (default) or `queue`, the model class (`background` by
 default) and `maxConsecutiveFailures` (default 3; the routine pauses itself after that many failed
 turns in a row; 0 never). `bot_routine_firings` keeps one row per scheduled slot (unique), fired or
-skipped and why, and each manual run. A routine an agent makes waits for the owner's approval
-(`pending_approval`), since its gate command runs on a host. A routine whose turns (or gate) fail
+skipped and why, and each manual run. Routines start active at once without owner approval, whether
+created by the owner, through an agent approval token or by a bot itself during a turn (which can
+also update, pause, resume and delete its own routines). A routine whose turns (or gate) fail
 `maxConsecutiveFailures` times in a row pauses itself (`auto_paused`, with `status_reason`) and
 sends one `bot_routine_paused` notice; setting its status back to `active` resumes it.
 
@@ -4900,7 +4902,7 @@ whose runtime is `container` runs each turn in a V2 run container of its own (Ru
   kept for the turn), and reports its phases to `POST /api/v2/bot-turns/{id}/container`. The
   turn's end revokes it (`run_ended`). The secret broker refuses a bot turn's credential every
   route but PDW: no secrets, SSH or Git credential.
-- **Its routes.** The agent's `intelligence bot reply|quiet|notify|file|done|fail|session|runs` go through the
+- **Its routes.** The agent's `intelligence bot reply|quiet|notify|file|routine|done|fail|session|runs` go through the
   container's agent socket (`/v2/bot-turns/{id}/...`), which serves only its own turn's and
   forwards them to `/api/bot-turns/{id}/...` with the container's run token
   (`X-Intelligence-Run-Token`, `X-Intelligence-Container`); every other socket route is 403. The
@@ -4957,13 +4959,14 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `POST /api/bots/{id}/messages` `{"text", "threadId"?}` | owner, token `launch`/`input` | 201 the message with its `turnId`; the owner's text may carry `[attachment:<uuid>]` references (Attachments, above) |
 | `PUT /api/bots/{id}/files` `{"path", "content", "expectSha256"?}`, `DELETE` `{"path"}` | owner, token `create` | write (with a revision), delete |
 | `POST /api/bots/{id}/routines` | owner, token `create` | 201 the routine (`name`, `instructions`, `cron`+`tz` or `every` or `at`, `gateCommand`, `isolatedSession`, `overlapPolicy`, `modelClass`, `maxConsecutiveFailures`) |
-| `PUT`, `DELETE /api/bots/{id}/routines/{rid}`, `POST .../approve` | owner | change, remove, approve an agent's |
+| `PUT`, `DELETE /api/bots/{id}/routines/{rid}` | owner | change, remove |
 | `POST /api/bots/{id}/routines/{rid}/run` | owner, token `launch`/`input` | 201 `{"turnId"}` |
 | `POST /api/bots/{id}/turns/{tid}/cancel` | owner, token `launch`/`input` | cancel an unfinished turn |
 | `POST /api/bot-turns/{id}/reply` `{"text"}` | the turn's host | post the bot's reply to the turn's thread (`replied`, outcome `replied`) |
 | `POST /api/bot-turns/{id}/quiet` `{"summary"?}` | the turn's host | outcome `no_change`, nothing posted |
 | `POST /api/bot-turns/{id}/notify` `{"title", "body", "urgency"}` | the turn's host | a `bot_alert` `notification_events` row (conversation `bot-<id>`, link `/bots/<slug>`) and a Web Push, unless the notify policy or quiet hours hold it back (`{"notified": false, "reason"}`); at most 5 a turn (429) |
 | `GET /api/bot-turns/{id}/files` (`?path=`, `?q=`, `?prefix=`), `POST` `{"op": "list"\|"read"\|"search"\|"write"\|"delete", ...}` | the turn's host | its own bot's files |
+| `GET /api/bot-turns/{id}/routines`, `POST` `{"op": "list"\|"create"\|"update"\|"delete", ...}` | the turn's host | its own bot's routines (created active at once, no approval) |
 | `POST /api/bot-turns/{id}/done` `{"summary"?}`, `.../fail` `{"error"}` | the turn's host | end the turn; a routine's failures count toward its pause |
 | `GET /api/bot-turns/{id}/agent-session`, `POST` `{"op": "request"\|"status"\|"revoke", ...}` | the turn's host | its bot's agent session: ask the owner for one (201 `{"id", "status": "pending", "approvalURL"}`; 409 while one waits), where it stands, give it up (Agent sessions, below) |
 | `POST /api/bot-turns/{id}/runs/{run}/{action}` `{"text"?}` | the turn's host | approve, deny, reply or input on a run (id or prefix) with its bot's live session (401 without one) |
@@ -5000,7 +5003,7 @@ the account's read-only role, writing only through the routes above:
   `memory/*.md` and other files and searches them all (full text, through `/api/sql`);
   **Skills** lists the bot's own skills (a `SKILL.md` each in its skills directory; shared skills
   stay read-only to it);
-  **Routines** lists `bot_routine_status` with Run now, Pause, Resume, Approve, Edit, Delete and
+  **Routines** lists `bot_routine_status` with Run now, Pause, Resume, Edit, Delete and
   each routine's firing log (a gate that found nothing to do, `gate skipped · no model run`, apart
   from a started turn and its result, a failed gate and a skipped slot), and a form for a new one;
   **Soul & settings** opens `SOUL.md` and `AGENTS.md` and changes the bot's fields, pauses,

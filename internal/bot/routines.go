@@ -15,11 +15,10 @@ import (
 
 // Routine statuses.
 const (
-	RoutineActive          = "active"
-	RoutinePaused          = "paused"
-	RoutineAutoPaused      = "auto_paused"      // failed max_consecutive_failures times in a row; the owner resumes it
-	RoutinePendingApproval = "pending_approval" // made by an agent: fires only once the owner approves it
-	RoutineEnded           = "ended"
+	RoutineActive     = "active"
+	RoutinePaused     = "paused"
+	RoutineAutoPaused = "auto_paused" // failed max_consecutive_failures times in a row; the owner or bot resumes it
+	RoutineEnded      = "ended"
 )
 
 // Overlap policies: what a slot does while an earlier turn of its routine is unfinished.
@@ -276,10 +275,8 @@ func lockRoutine(ctx context.Context, tx pgx.Tx, account int64, botID, id string
 		id, botID, account))
 }
 
-// CreateRoutine adds a routine to the account's bot ref names. The owner's is active at once; an
-// agent's waits for the owner's approval (pending_approval), as it can run a gate command.
-func (s *Store) CreateRoutine(ctx context.Context, account int64, actor Actor, ref string, spec RoutineSpec) (Routine, error) {
-	now := s.now()
+// buildNewRoutine validates spec for a new routine created by actor at now.
+func buildNewRoutine(actor Actor, spec RoutineSpec, now time.Time) (Routine, error) {
 	r := Routine{CreatedAt: now.Truncate(time.Second), CreatedBy: actor.Name, MaxConsecutiveFailures: 3}
 	if spec.Name == nil || spec.Instructions == nil {
 		return Routine{}, bad("a routine needs a name and instructions")
@@ -291,17 +288,66 @@ func (s *Store) CreateRoutine(ctx context.Context, account int64, actor Actor, r
 		return Routine{}, err
 	}
 	r.Status = RoutineActive
-	if spec.Status != nil && *spec.Status == RoutinePaused {
-		r.Status = RoutinePaused
-	}
-	if actor.TokenID != "" {
-		r.Status = RoutinePendingApproval
+	if spec.Status != nil {
+		switch *spec.Status {
+		case RoutineActive, RoutinePaused:
+			r.Status = *spec.Status
+		default:
+			return Routine{}, bad("status is active or paused, not %q", *spec.Status)
+		}
 	}
 	if r.Status == RoutineActive {
 		activate(&r, now)
 	}
+	return r, nil
+}
+
+func insertRoutine(ctx context.Context, tx pgx.Tx, account int64, botID string, actor Actor, r Routine) (Routine, error) {
+	var tokenRef any
+	if actor.TokenID != "" {
+		tokenRef = actor.TokenID
+	}
+	if err := tx.QueryRow(ctx, `INSERT INTO bot_routines (account_id, bot_id, name, instructions, cron, every_seconds, run_at, tz, gate_command,
+			isolated_session, overlap_policy, model_class, max_consecutive_failures, status, next_at, created_by, created_by_agent_token_id,
+			created_at, updated_at)
+		VALUES ($1, $2, $3, $4, nullif($5, ''), $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $18) RETURNING id::text`,
+		account, botID, r.Name, r.Instructions, r.Cron, r.EverySeconds, r.RunAt, r.TZ, r.GateCommand, r.IsolatedSession, r.OverlapPolicy,
+		r.ModelClass, r.MaxConsecutiveFailures, r.Status, r.NextAt, actor.Name, tokenRef, r.CreatedAt).Scan(&r.ID); err != nil {
+		return Routine{}, err
+	}
+	return lockRoutine(ctx, tx, account, botID, r.ID)
+}
+
+func applyRoutineUpdate(r *Routine, spec RoutineSpec, now time.Time) error {
+	if err := spec.apply(r, now); err != nil {
+		return err
+	}
+	if spec.Status != nil {
+		switch *spec.Status {
+		case RoutineActive, RoutinePaused:
+			r.Status = *spec.Status
+		default:
+			return bad("status is active or paused, not %q", *spec.Status)
+		}
+	}
+	r.ConsecutiveFailures, r.StatusReason = 0, ""
+	r.NextAt = nil
+	if r.Status == RoutineActive || r.Status == RoutineEnded && spec.hasCadence() {
+		r.Status = RoutineActive
+		activate(r, now)
+	}
+	return nil
+}
+
+// CreateRoutine adds a routine to the account's bot ref names. It starts active at once (unless
+// spec.Status is paused), whether made by the owner or through an agent approval token.
+func (s *Store) CreateRoutine(ctx context.Context, account int64, actor Actor, ref string, spec RoutineSpec) (Routine, error) {
+	r, err := buildNewRoutine(actor, spec, s.now())
+	if err != nil {
+		return Routine{}, err
+	}
 	var out Routine
-	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+	err = pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
 		b, err := loadBot(ctx, tx, account, ref, true)
 		if err != nil {
 			return err
@@ -309,26 +355,13 @@ func (s *Store) CreateRoutine(ctx context.Context, account int64, actor Actor, r
 		if err := tokenMayChange(actor, b); err != nil {
 			return err
 		}
-		var tokenRef any
-		if actor.TokenID != "" {
-			tokenRef = actor.TokenID
-		}
-		if err := tx.QueryRow(ctx, `INSERT INTO bot_routines (account_id, bot_id, name, instructions, cron, every_seconds, run_at, tz, gate_command,
-				isolated_session, overlap_policy, model_class, max_consecutive_failures, status, next_at, created_by, created_by_agent_token_id,
-				created_at, updated_at)
-			VALUES ($1, $2, $3, $4, nullif($5, ''), $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $18) RETURNING id::text`,
-			account, b.ID, r.Name, r.Instructions, r.Cron, r.EverySeconds, r.RunAt, r.TZ, r.GateCommand, r.IsolatedSession, r.OverlapPolicy,
-			r.ModelClass, r.MaxConsecutiveFailures, r.Status, r.NextAt, actor.Name, tokenRef, r.CreatedAt).Scan(&r.ID); err != nil {
+		if out, err = insertRoutine(ctx, tx, account, b.ID, actor, r); err != nil {
 			return err
 		}
 		if err := s.useToken(ctx, tx, account, actor, ActionBotRoutineCreate, b.ID); err != nil {
 			return err
 		}
-		if err := publish(ctx, tx, account, b.ID); err != nil {
-			return err
-		}
-		out, err = lockRoutine(ctx, tx, account, b.ID, r.ID)
-		return err
+		return publish(ctx, tx, account, b.ID)
 	})
 	return out, err
 }
@@ -337,29 +370,7 @@ func (s *Store) CreateRoutine(ctx context.Context, account int64, actor Actor, r
 // failures in a row start over; an active one's next slot is counted again from now.
 func (s *Store) UpdateRoutine(ctx context.Context, account int64, actor Actor, ref, id string, spec RoutineSpec) (Routine, error) {
 	return s.changeRoutine(ctx, account, ref, id, func(r *Routine, now time.Time) error {
-		if err := spec.apply(r, now); err != nil {
-			return err
-		}
-		if spec.Status != nil {
-			switch *spec.Status {
-			case RoutineActive, RoutinePaused:
-				if r.Status == RoutinePendingApproval && *spec.Status == RoutineActive {
-					return conflict("approve the routine to make it active")
-				}
-				if r.Status != RoutinePendingApproval {
-					r.Status = *spec.Status
-				}
-			default:
-				return bad("status is active or paused, not %q", *spec.Status)
-			}
-		}
-		r.ConsecutiveFailures, r.StatusReason = 0, ""
-		r.NextAt = nil
-		if r.Status == RoutineActive || r.Status == RoutineEnded && spec.hasCadence() {
-			r.Status = RoutineActive
-			activate(r, now)
-		}
-		return nil
+		return applyRoutineUpdate(r, spec, now)
 	})
 }
 
@@ -372,37 +383,77 @@ func (spec RoutineSpec) hasCadence() bool {
 	return false
 }
 
-// ApproveRoutine lets a routine an agent made fire (the owner only).
-func (s *Store) ApproveRoutine(ctx context.Context, account int64, actor Actor, ref, id string) (Routine, error) {
+// HostRoutines lists the routines of the bot whose turn host is running.
+func (s *Store) HostRoutines(ctx context.Context, account int64, host, turnID string) ([]Routine, error) {
+	t, err := s.HostTurn(ctx, account, host, turnID)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.DB.Query(ctx, `SELECT `+routineColumns+` FROM bot_routines WHERE account_id = $1 AND bot_id = $2 ORDER BY created_at`, account, t.BotID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Routine{}
+	for rows.Next() {
+		r, err := scanRoutine(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// HostCreateRoutine adds a routine to the bot whose turn host is running; it starts active at once.
+func (s *Store) HostCreateRoutine(ctx context.Context, account int64, host, turnID string, spec RoutineSpec) (Routine, error) {
 	var out Routine
-	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
-		b, err := loadBot(ctx, tx, account, ref, false)
+	_, err := s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
+		if _, err := loadBot(ctx, tx, account, t.BotID, true); err != nil {
+			return err
+		}
+		actor := turnActor(*t)
+		r, err := buildNewRoutine(actor, spec, now)
 		if err != nil {
 			return err
 		}
-		r, err := lockRoutine(ctx, tx, account, b.ID, id)
-		if err != nil {
-			return err
-		}
-		if r.Status != RoutinePendingApproval {
-			return conflict("routine %s is %s, not waiting for approval", r.ID, r.Status)
-		}
-		now := s.now()
-		r.Status, r.StatusReason = RoutineActive, ""
-		activate(&r, now)
-		if err := saveRoutine(ctx, tx, r, now); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `UPDATE bot_routines SET approved_by = $2, approved_at = $3 WHERE id = $1`, r.ID, actor.Name, now); err != nil {
-			return err
-		}
-		if err := publish(ctx, tx, account, b.ID); err != nil {
-			return err
-		}
-		out, err = lockRoutine(ctx, tx, account, b.ID, r.ID)
+		out, err = insertRoutine(ctx, tx, account, t.BotID, actor, r)
 		return err
 	})
 	return out, err
+}
+
+// HostUpdateRoutine changes or pauses/resumes one routine of the bot whose turn host is running.
+func (s *Store) HostUpdateRoutine(ctx context.Context, account int64, host, turnID, id string, spec RoutineSpec) (Routine, error) {
+	var out Routine
+	_, err := s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
+		r, err := lockRoutine(ctx, tx, account, t.BotID, id)
+		if err != nil {
+			return err
+		}
+		if err := applyRoutineUpdate(&r, spec, now); err != nil {
+			return err
+		}
+		if err := saveRoutine(ctx, tx, r, now); err != nil {
+			return err
+		}
+		out, err = lockRoutine(ctx, tx, account, t.BotID, r.ID)
+		return err
+	})
+	return out, err
+}
+
+// HostDeleteRoutine deletes one routine of the bot whose turn host is running.
+func (s *Store) HostDeleteRoutine(ctx context.Context, account int64, host, turnID, id string) error {
+	_, err := s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
+		r, err := lockRoutine(ctx, tx, account, t.BotID, id)
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `DELETE FROM bot_routines WHERE id = $1`, r.ID)
+		return err
+	})
+	return err
 }
 
 func (s *Store) changeRoutine(ctx context.Context, account int64, ref, id string, fn func(r *Routine, now time.Time) error) (Routine, error) {
@@ -539,8 +590,7 @@ func fire(ctx context.Context, tx pgx.Tx, account int64, r Routine, kind string,
 	return turn, reason, nil
 }
 
-// RunRoutine fires the account's routine id of the bot ref names now, by hand: a routine waiting
-// for approval never runs.
+// RunRoutine fires the account's routine id of the bot ref names now, by hand.
 func (s *Store) RunRoutine(ctx context.Context, account int64, actor Actor, ref, id string) (string, error) {
 	var turn string
 	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
@@ -551,9 +601,6 @@ func (s *Store) RunRoutine(ctx context.Context, account int64, actor Actor, ref,
 		r, err := lockRoutine(ctx, tx, account, b.ID, id)
 		if err != nil {
 			return err
-		}
-		if r.Status == RoutinePendingApproval {
-			return conflict("routine %s waits for the owner's approval", r.ID)
 		}
 		var reason string
 		if turn, reason, err = fire(ctx, tx, account, r, "manual", nil, actor.Name, s.now(), nil); err != nil {
@@ -580,7 +627,7 @@ func (s *Store) FireDue(ctx context.Context) (int, error) {
 		done := 0
 		err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
 			rows, err := tx.Query(ctx, `SELECT `+routineColumns+`, account_id FROM bot_routines
-				WHERE status = 'active' AND next_at <= $1 ORDER BY next_at LIMIT $2 FOR UPDATE SKIP LOCKED`, now, fireBatch)
+				WHERE status = 'active' AND (next_at IS NULL OR next_at <= $1) ORDER BY next_at NULLS FIRST LIMIT $2 FOR UPDATE SKIP LOCKED`, now, fireBatch)
 			if err != nil {
 				return err
 			}
@@ -609,6 +656,16 @@ func (s *Store) FireDue(ctx context.Context) (int, error) {
 				if err != nil {
 					r.Status, r.StatusReason, r.NextAt = RoutinePaused, fmt.Sprintf("bad cadence: %v", err), nil
 					if err := saveRoutine(ctx, tx, r, now); err != nil {
+						return err
+					}
+					continue
+				}
+				if r.NextAt == nil {
+					activate(&r, now)
+					if err := saveRoutine(ctx, tx, r, now); err != nil {
+						return err
+					}
+					if err := publish(ctx, tx, d.account, r.BotID); err != nil {
 						return err
 					}
 					continue

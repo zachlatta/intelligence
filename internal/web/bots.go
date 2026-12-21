@@ -38,7 +38,6 @@ func (a *app) botRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/bots/{id}/routines", a.botCaller(bot.ActionBotRoutineCreate, a.createBotRoutine))
 	mux.HandleFunc("PUT /api/bots/{id}/routines/{rid}", a.write(a.botOwner(a.updateBotRoutine)))
 	mux.HandleFunc("DELETE /api/bots/{id}/routines/{rid}", a.write(a.botOwner(a.deleteBotRoutine)))
-	mux.HandleFunc("POST /api/bots/{id}/routines/{rid}/approve", a.write(a.botOwner(a.approveBotRoutine)))
 	mux.HandleFunc("POST /api/bots/{id}/routines/{rid}/run", a.botCaller(bot.ActionBotRoutineRun, a.runBotRoutine))
 	mux.HandleFunc("POST /api/bots/{id}/turns/{tid}/cancel", a.botCaller(bot.ActionBotTurnCancel, a.cancelBotTurn))
 	// a turn's host, with its key: only for the turn it runs, only its own bot; a container
@@ -48,6 +47,8 @@ func (a *app) botRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/bot-turns/{id}/notify", a.hostWrite(a.botTurnBound(a.botTurnNotify)))
 	mux.HandleFunc("GET /api/bot-turns/{id}/files", a.hostRead(a.botTurnBound(a.botTurnFilesGet)))
 	mux.HandleFunc("POST /api/bot-turns/{id}/files", a.hostWrite(a.botTurnBound(a.botTurnFilesPost)))
+	mux.HandleFunc("GET /api/bot-turns/{id}/routines", a.hostRead(a.botTurnBound(a.botTurnRoutinesGet)))
+	mux.HandleFunc("POST /api/bot-turns/{id}/routines", a.hostWrite(a.botTurnBound(a.botTurnRoutinesPost)))
 	mux.HandleFunc("POST /api/bot-turns/{id}/done", a.hostWrite(a.botTurnBound(a.botTurnDone)))
 	mux.HandleFunc("POST /api/bot-turns/{id}/fail", a.hostWrite(a.botTurnBound(a.botTurnFail)))
 	a.botAgentSessionRoutes(mux)
@@ -302,8 +303,7 @@ func (a *app) deleteBotFile(account int64, actor bot.Actor) http.HandlerFunc {
 	}
 }
 
-// createBotRoutine: POST /api/bots/{id}/routines (bot.RoutineSpec): 201 the routine; an agent's
-// waits for the owner's approval.
+// createBotRoutine: POST /api/bots/{id}/routines (bot.RoutineSpec): 201 the routine, active at once.
 func (a *app) createBotRoutine(account int64, actor bot.Actor) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var spec bot.RoutineSpec
@@ -343,22 +343,6 @@ func (a *app) deleteBotRoutine(account int64, actor bot.Actor) http.HandlerFunc 
 			return
 		}
 		botJSON(w, http.StatusOK, map[string]any{"deleted": true})
-	}
-}
-
-// approveBotRoutine: POST /api/bots/{id}/routines/{rid}/approve {}: an agent's routine fires.
-func (a *app) approveBotRoutine(account int64, actor bot.Actor) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		var req struct{}
-		if !decodeBot(w, r, &req) {
-			return
-		}
-		rt, err := a.bots.ApproveRoutine(r.Context(), account, actor, r.PathValue("id"), r.PathValue("rid"))
-		if err != nil {
-			botAnswer(w, err)
-			return
-		}
-		botJSON(w, http.StatusOK, rt)
 	}
 }
 
@@ -530,6 +514,86 @@ func (a *app) botTurnFiles(w http.ResponseWriter, r *http.Request, account int64
 		botJSON(w, http.StatusOK, map[string]any{"deleted": true, "path": op.Path})
 	default:
 		workflowMessage(w, http.StatusBadRequest, "op is list, read, search, write or delete")
+	}
+}
+
+// botRoutineOp is a turn's routine operation: op list, create, update or delete.
+type botRoutineOp struct {
+	Op                     string  `json:"op"`
+	ID                     string  `json:"id"`
+	Name                   *string `json:"name"`
+	Instructions           *string `json:"instructions"`
+	Cron                   *string `json:"cron"`
+	Every                  *string `json:"every"`
+	At                     *string `json:"at"`
+	TZ                     *string `json:"tz"`
+	GateCommand            *string `json:"gateCommand"`
+	IsolatedSession        *bool   `json:"isolatedSession"`
+	OverlapPolicy          *string `json:"overlapPolicy"`
+	ModelClass             *string `json:"modelClass"`
+	MaxConsecutiveFailures *int    `json:"maxConsecutiveFailures"`
+	Status                 *string `json:"status"`
+}
+
+func (op botRoutineOp) spec() bot.RoutineSpec {
+	return bot.RoutineSpec{
+		Name: op.Name, Instructions: op.Instructions, Cron: op.Cron, Every: op.Every, At: op.At, TZ: op.TZ,
+		GateCommand: op.GateCommand, IsolatedSession: op.IsolatedSession, OverlapPolicy: op.OverlapPolicy,
+		ModelClass: op.ModelClass, MaxConsecutiveFailures: op.MaxConsecutiveFailures, Status: op.Status,
+	}
+}
+
+// botTurnRoutinesGet: GET /api/bot-turns/{id}/routines: lists the turn's own bot's routines.
+func (a *app) botTurnRoutinesGet(acct accounts.Account, host string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		routines, err := a.bots.HostRoutines(r.Context(), acct.ID, host, r.PathValue("id"))
+		if err != nil {
+			botAnswer(w, err)
+			return
+		}
+		botJSON(w, http.StatusOK, map[string]any{"routines": routines})
+	}
+}
+
+// botTurnRoutinesPost: POST /api/bot-turns/{id}/routines {"op": "list"|"create"|"update"|"delete", ...}.
+func (a *app) botTurnRoutinesPost(acct accounts.Account, host string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var op botRoutineOp
+		if !decodeBot(w, r, &op) {
+			return
+		}
+		ctx, turn := r.Context(), r.PathValue("id")
+		switch op.Op {
+		case "list":
+			routines, err := a.bots.HostRoutines(ctx, acct.ID, host, turn)
+			if err != nil {
+				botAnswer(w, err)
+				return
+			}
+			botJSON(w, http.StatusOK, map[string]any{"routines": routines})
+		case "create":
+			rt, err := a.bots.HostCreateRoutine(ctx, acct.ID, host, turn, op.spec())
+			if err != nil {
+				botAnswer(w, err)
+				return
+			}
+			botJSON(w, http.StatusCreated, rt)
+		case "update":
+			rt, err := a.bots.HostUpdateRoutine(ctx, acct.ID, host, turn, op.ID, op.spec())
+			if err != nil {
+				botAnswer(w, err)
+				return
+			}
+			botJSON(w, http.StatusOK, rt)
+		case "delete":
+			if err := a.bots.HostDeleteRoutine(ctx, acct.ID, host, turn, op.ID); err != nil {
+				botAnswer(w, err)
+				return
+			}
+			botJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": op.ID})
+		default:
+			workflowMessage(w, http.StatusBadRequest, "op is list, create, update or delete")
+		}
 	}
 }
 

@@ -281,8 +281,6 @@ export function mountInspector(root: HTMLElement, botId: string, say: Say, reloa
         if (action === "run") {
           await fetchJSON<BotRunResponse>("POST", `${base}/routines/${id}/run`, {}, { redirectOnUnauthorized: true });
           say("Queued: its turn shows in the chat.");
-        } else if (action === "approve") {
-          await fetchJSON<BotRoutine>("POST", `${base}/routines/${id}/approve`, {}, { redirectOnUnauthorized: true });
         } else if (action === "pause" || action === "resume") {
           await fetchJSON<BotRoutine, BotRoutineSpec>("PUT", `${base}/routines/${id}`, { status: action === "pause" ? "paused" : "active" },
             { redirectOnUnauthorized: true });

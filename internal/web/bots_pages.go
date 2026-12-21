@@ -97,23 +97,23 @@ var pdwCapabilityChoices = []struct{ Key, Label string }{
 
 // botRow is one bot as bot_status shows it.
 type botRow struct {
-	ID, Slug, Name, Emoji, Role, Template, Status                       string
-	Provider, Model, Thinking, BGProvider, BGModel, BGThinking          string
-	Runtime, Host, Repo, RepoURL, NotifyPolicy, CreatedBy               string
-	ActiveTurnID, ActiveTurnStatus, ActiveTurnHost, ActiveTurnAgent     string
-	LastMessageRole, LastMessagePreview                                 string
-	Primary                                                             bool
-	PDWCapabilities                                                     []string
-	Quiet                                                               bot.QuietHours
-	Files, Pages, Threads, QueuedTurns, ActiveRoutines, PendingRoutines int64
-	CreatedAt, UpdatedAt                                                time.Time
-	DeletedAt, LastMessageAt                                            *time.Time
+	ID, Slug, Name, Emoji, Role, Template, Status                   string
+	Provider, Model, Thinking, BGProvider, BGModel, BGThinking      string
+	Runtime, Host, Repo, RepoURL, NotifyPolicy, CreatedBy           string
+	ActiveTurnID, ActiveTurnStatus, ActiveTurnHost, ActiveTurnAgent string
+	LastMessageRole, LastMessagePreview                             string
+	Primary                                                         bool
+	PDWCapabilities                                                 []string
+	Quiet                                                           bot.QuietHours
+	Files, Pages, Threads, QueuedTurns, ActiveRoutines              int64
+	CreatedAt, UpdatedAt                                            time.Time
+	DeletedAt, LastMessageAt                                        *time.Time
 }
 
 const botRowColumns = `id::text, slug, name, emoji, role, template, status, provider, model, thinking, bg_provider, bg_model, bg_thinking,
 	runtime, host, repo, repo_url, notify_policy, created_by, coalesce(active_turn_id::text, ''), coalesce(active_turn_status, ''),
 	coalesce(active_turn_host, ''), coalesce(active_turn_agent_id, ''), coalesce(last_message_role, ''), coalesce(last_message_preview, ''),
-	is_primary, pdw_capabilities, quiet_hours, files, pages, threads, queued_turns, active_routines, pending_routines,
+	is_primary, pdw_capabilities, quiet_hours, files, pages, threads, queued_turns, active_routines,
 	created_at, updated_at, deleted_at, last_message_at`
 
 func scanBotRow(r pgx.CollectableRow) (botRow, error) {
@@ -122,7 +122,7 @@ func scanBotRow(r pgx.CollectableRow) (botRow, error) {
 	err := r.Scan(&b.ID, &b.Slug, &b.Name, &b.Emoji, &b.Role, &b.Template, &b.Status, &b.Provider, &b.Model, &b.Thinking, &b.BGProvider,
 		&b.BGModel, &b.BGThinking, &b.Runtime, &b.Host, &b.Repo, &b.RepoURL, &b.NotifyPolicy, &b.CreatedBy, &b.ActiveTurnID,
 		&b.ActiveTurnStatus, &b.ActiveTurnHost, &b.ActiveTurnAgent, &b.LastMessageRole, &b.LastMessagePreview, &b.Primary, &caps, &quiet,
-		&b.Files, &b.Pages, &b.Threads, &b.QueuedTurns, &b.ActiveRoutines, &b.PendingRoutines, &b.CreatedAt, &b.UpdatedAt, &b.DeletedAt,
+		&b.Files, &b.Pages, &b.Threads, &b.QueuedTurns, &b.ActiveRoutines, &b.CreatedAt, &b.UpdatedAt, &b.DeletedAt,
 		&b.LastMessageAt)
 	if err != nil {
 		return b, err
@@ -306,7 +306,7 @@ type botRoutineRow struct {
 	ID, Name, Instructions, Cron, TZ, GateCommand, OverlapPolicy, ModelClass string
 	Status, StatusReason, CreatedBy, LastFiringStatus, LastTurnStatus        string
 	EverySeconds                                                             *int
-	RunAt, NextAt, LastFiredAt, ApprovedAt                                   *time.Time
+	RunAt, NextAt, LastFiredAt                                               *time.Time
 	IsolatedSession                                                          bool
 	MaxConsecutiveFailures, ConsecutiveFailures                              int
 	Fired, Skipped                                                           int64
@@ -432,9 +432,9 @@ func readBotFiles(ctx context.Context, p *pgxpool.Pool, botID string) ([]botFile
 func readBotRoutines(ctx context.Context, p *pgxpool.Pool, botID string) ([]botRoutineRow, error) {
 	rows, err := p.Query(ctx, `SELECT id::text, name, instructions, coalesce(cron, ''), tz, gate_command, overlap_policy, model_class, status,
 			status_reason, created_by, coalesce(last_firing_status, ''), coalesce(last_turn_status, ''), every_seconds, run_at, next_at,
-			last_fired_at, approved_at, isolated_session, max_consecutive_failures, consecutive_failures, fired, skipped
+			last_fired_at, isolated_session, max_consecutive_failures, consecutive_failures, fired, skipped
 		FROM bot_routine_status WHERE bot_id = $1
-		ORDER BY CASE status WHEN 'pending_approval' THEN 0 WHEN 'active' THEN 1 WHEN 'auto_paused' THEN 2 WHEN 'paused' THEN 3 ELSE 4 END, created_at`, botID)
+		ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'auto_paused' THEN 1 WHEN 'paused' THEN 2 ELSE 3 END, created_at`, botID)
 	if err != nil {
 		return nil, err
 	}
@@ -442,7 +442,7 @@ func readBotRoutines(ctx context.Context, p *pgxpool.Pool, botID string) ([]botR
 		var x botRoutineRow
 		return x, r.Scan(&x.ID, &x.Name, &x.Instructions, &x.Cron, &x.TZ, &x.GateCommand, &x.OverlapPolicy, &x.ModelClass, &x.Status,
 			&x.StatusReason, &x.CreatedBy, &x.LastFiringStatus, &x.LastTurnStatus, &x.EverySeconds, &x.RunAt, &x.NextAt, &x.LastFiredAt,
-			&x.ApprovedAt, &x.IsolatedSession, &x.MaxConsecutiveFailures, &x.ConsecutiveFailures, &x.Fired, &x.Skipped)
+			&x.IsolatedSession, &x.MaxConsecutiveFailures, &x.ConsecutiveFailures, &x.Fired, &x.Skipped)
 	})
 	if err != nil || len(routines) == 0 {
 		return routines, err

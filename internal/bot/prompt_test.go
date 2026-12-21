@@ -15,6 +15,7 @@ func TestPromptTellsTheBotAboutItsAgentSession(t *testing.T) {
 	})
 	for _, want := range []string{
 		"## Workflow runs: your agent session",
+		"intelligence bot routine ls|create|update|pause|resume|rm",
 		"intelligence bot session request",
 		"intelligence bot session status",
 		"intelligence bot runs approve|deny|reply|input",

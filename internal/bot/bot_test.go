@@ -546,6 +546,102 @@ func TestRoutinesFireOncePerSlotAndPauseAfterFailures(t *testing.T) {
 	if err := f.d.Owner.QueryRow(f.ctx, `SELECT status FROM bot_routines WHERE id = $1`, once.ID).Scan(&status); err != nil || status != RoutineEnded {
 		t.Fatalf("one-time status %s (%v)", status, err)
 	}
+
+	// An active routine with a NULL next_at (e.g. migrated from pending_approval) gets its next
+	// slot computed by FireDue without firing prematurely, then fires at that slot.
+	migrated, err := f.s.CreateRoutine(f.ctx, f.ann, owner, "chief", RoutineSpec{Name: str("Migrated"), Instructions: str("Check."), Every: str("1h")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.d.Owner.Exec(f.ctx, `UPDATE bot_routines SET next_at = NULL WHERE id = $1`, migrated.ID); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := f.s.FireDue(f.ctx); err != nil || n != 0 {
+		t.Fatalf("migrated routine fired %d (%v), want 0", n, err)
+	}
+	var nextAt *time.Time
+	if err := f.d.Owner.QueryRow(f.ctx, `SELECT next_at FROM bot_routines WHERE id = $1`, migrated.ID).Scan(&nextAt); err != nil || nextAt == nil {
+		t.Fatalf("migrated next_at = %v (%v)", nextAt, err)
+	}
+	f.clock.Add(time.Hour + time.Minute)
+	if n, err := f.s.FireDue(f.ctx); err != nil || n != 1 {
+		t.Fatalf("migrated routine fired %d at its slot (%v), want 1", n, err)
+	}
+}
+
+func TestBotTurnManagesOwnRoutinesWithoutApproval(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.bot(f.ann, "chief")
+	f.bot(f.ann, "other")
+	otherRoutine, err := f.s.CreateRoutine(f.ctx, f.ann, owner, "other", RoutineSpec{Name: str("Other"), Instructions: str("Other."), Every: str("1h")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg, err := f.s.PostMessage(f.ctx, f.ann, owner, "chief", "", "Set up a daily check.")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.StartTurn(f.ctx, f.ann, msg.TurnID, "host-1", "agent-1"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create starts active immediately with next_at set.
+	r, err := f.s.HostCreateRoutine(f.ctx, f.ann, "host-1", msg.TurnID, RoutineSpec{
+		Name: str("Daily check"), Instructions: str("Check status."), Every: str("2h"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Status != RoutineActive || r.NextAt == nil || r.CreatedBy != "turn:"+msg.TurnID {
+		t.Fatalf("host routine = %+v", r)
+	}
+
+	// List returns only this bot's routines.
+	list, err := f.s.HostRoutines(f.ctx, f.ann, "host-1", msg.TurnID)
+	if err != nil || len(list) != 1 || list[0].ID != r.ID {
+		t.Fatalf("host routines = %+v (%v)", list, err)
+	}
+
+	// Update and pause/resume work on its own routine, never another bot's.
+	paused := RoutinePaused
+	r, err = f.s.HostUpdateRoutine(f.ctx, f.ann, "host-1", msg.TurnID, r.ID, RoutineSpec{Instructions: str("Check carefully."), Status: &paused})
+	if err != nil || r.Status != RoutinePaused || r.Instructions != "Check carefully." || r.NextAt != nil {
+		t.Fatalf("pause = %+v (%v)", r, err)
+	}
+	active := RoutineActive
+	r, err = f.s.HostUpdateRoutine(f.ctx, f.ann, "host-1", msg.TurnID, r.ID, RoutineSpec{Status: &active})
+	if err != nil || r.Status != RoutineActive || r.NextAt == nil {
+		t.Fatalf("resume = %+v (%v)", r, err)
+	}
+	wantStatus(t, func() error {
+		_, err := f.s.HostUpdateRoutine(f.ctx, f.ann, "host-1", msg.TurnID, otherRoutine.ID, RoutineSpec{Status: &paused})
+		return err
+	}(), 404)
+	wantStatus(t, f.s.HostDeleteRoutine(f.ctx, f.ann, "host-1", msg.TurnID, otherRoutine.ID), 404)
+	// Another host cannot touch this turn's routines.
+	wantStatus(t, func() error {
+		_, err := f.s.HostRoutines(f.ctx, f.ann, "host-2", msg.TurnID)
+		return err
+	}(), 404)
+
+	// Delete removes its own routine.
+	if err := f.s.HostDeleteRoutine(f.ctx, f.ann, "host-1", msg.TurnID, r.ID); err != nil {
+		t.Fatal(err)
+	}
+	list, err = f.s.HostRoutines(f.ctx, f.ann, "host-1", msg.TurnID)
+	if err != nil || len(list) != 0 {
+		t.Fatalf("after delete = %+v (%v)", list, err)
+	}
+
+	// After the turn ends, routine calls are refused.
+	if _, err := f.s.Done(f.ctx, f.ann, "host-1", msg.TurnID, "done"); err != nil {
+		t.Fatal(err)
+	}
+	wantStatus(t, func() error {
+		_, err := f.s.HostCreateRoutine(f.ctx, f.ann, "host-1", msg.TurnID, RoutineSpec{Name: str("Late"), Instructions: str("Late."), Every: str("1h")})
+		return err
+	}(), 409)
 }
 
 func TestAgentTokensAreCheckedAndAudited(t *testing.T) {
@@ -574,14 +670,10 @@ func TestAgentTokensAreCheckedAndAudited(t *testing.T) {
 	if err != nil || fl.Origin != OriginExternalUntrusted {
 		t.Fatalf("token file %+v (%v)", fl, err)
 	}
-	// Its routines wait for approval and never run until approved.
+	// Its routines start active immediately and can run without owner approval.
 	r, err := f.s.CreateRoutine(f.ctx, f.ann, creator, "helper", RoutineSpec{Name: str("Poll"), Instructions: str("Poll."), Every: str("1h"), GateCommand: str("curl -sf https://example.com")})
-	if err != nil || r.Status != RoutinePendingApproval || r.NextAt != nil {
+	if err != nil || r.Status != RoutineActive || r.NextAt == nil {
 		t.Fatalf("token routine %+v (%v)", r, err)
-	}
-	wantStatus(t, func() error { _, err := f.s.RunRoutine(f.ctx, f.ann, talker, "helper", r.ID); return err }(), 409)
-	if _, err := f.s.ApproveRoutine(f.ctx, f.ann, owner, "helper", r.ID); err != nil {
-		t.Fatal(err)
 	}
 	if _, err := f.s.RunRoutine(f.ctx, f.ann, talker, "helper", r.ID); err != nil {
 		t.Fatal(err)

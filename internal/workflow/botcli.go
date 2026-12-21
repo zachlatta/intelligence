@@ -37,8 +37,8 @@ Change, as an agent with an agent approval token (INTELLIGENCE_AGENT_TOKEN, --to
   intelligence bot file rm <bot> --path <path>                                         (needs create)
   intelligence bot routine create <bot> --name <name> --instructions <text>|@<file>|-
       (--cron '<expr>' [--tz <zone>] | --every <duration> | --at <RFC 3339>)
-      [--gate <command>] [--isolated] [--overlap skip|queue] [--max-failures <n>]     (needs create;
-      waits for the owner's approval)
+      [--gate <command>] [--isolated] [--overlap skip|queue] [--model-class background|foreground]
+      [--max-failures <n>] [--status active|paused]                                    (needs create)
   intelligence bot routine run <bot> <routine id>                                      (needs launch or input)
 
 Inside a turn, with this host's key, for the turn this host runs and its own bot only (--turn defaults to
@@ -48,6 +48,16 @@ the turn the bot's agent runs now: $INTELLIGENCE_BOT_DIR/.turn, else $INTELLIGEN
   intelligence bot notify --turn <id> --title <title> [--body <text>] [--urgency low|normal|urgent]
   intelligence bot file ls|read|write|rm|search --turn <id> [--path <path>] [--content <text>|@<file>|-]
       [--expect <sha256>|new] [--query <words>] [--prefix <dir/>]
+  intelligence bot routine ls --turn <id>
+  intelligence bot routine create --turn <id> --name <name> --instructions <text>|@<file>|-
+      (--cron '<expr>' [--tz <zone>] | --every <duration> | --at <RFC 3339>)
+      [--gate <command>] [--isolated] [--overlap skip|queue] [--model-class background|foreground]
+      [--max-failures <n>] [--status active|paused]
+  intelligence bot routine update --turn <id> <routine id> [--name <name>] [--instructions <text>|@<file>|-]
+      [--cron '<expr>' | --every <duration> | --at <RFC 3339>] [--tz <zone>] [--gate <command>]
+      [--isolated] [--overlap skip|queue] [--model-class background|foreground] [--max-failures <n>]
+      [--status active|paused]
+  intelligence bot routine pause|resume|rm --turn <id> <routine id>
   intelligence bot done --turn <id> [--summary <text>]
   intelligence bot fail --turn <id> --error <text>
 
@@ -113,8 +123,8 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	// Inside a container bot's turn (README, Bots: V2 container turns) the agent socket carries its
 	// turn's commands, and nothing else: the host adds its key and the turn's run credential.
 	inContainer := agentSock(getenv) != ""
-	if inContainer && !slices.Contains([]string{"reply", "quiet", "notify", "file", "done", "fail", "session", "runs"}, cmd) {
-		fmt.Fprintln(stderr, "inside a container, intelligence bot serves only its turn: reply, quiet, notify, file, done, fail, session and runs")
+	if inContainer && !slices.Contains([]string{"reply", "quiet", "notify", "file", "routine", "done", "fail", "session", "runs"}, cmd) {
+		fmt.Fprintln(stderr, "inside a container, intelligence bot serves only its turn: reply, quiet, notify, file, routine, done, fail, session and runs")
 		return 1
 	}
 	c := agentTokenClient{ctx: ctx, getenv: getenv, stdout: stdout, stderr: stderr, client: client, sleep: time.Sleep}
@@ -135,6 +145,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	bgProvider, bgModel, bgThinking := str("bg-provider"), str("bg-model"), str("bg-thinking")
 	runtime, host, repo, repoURL, notifyPolicy := str("runtime"), str("host"), str("repo"), str("repo-url"), str("notify-policy")
 	instructions, cron, tz, every, at, gate, overlap := str("instructions"), str("cron"), str("tz"), str("every"), str("at"), str("gate"), str("overlap")
+	modelClass, routineStatus := str("model-class"), str("status")
 	scope, runRef, actions, reason, input, idem := str("scope"), str("run"), str("actions"), str("reason"), str("input"), str("idempotency-key")
 	ttl := fs.String("ttl", "1h", "")
 	var wfs, launchRepos listFlag
@@ -150,6 +161,8 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		}
 		return usage(err)
 	}
+	visited := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
 	stdinUsed := false
 	readText := func(flagName, raw string) (string, error) {
 		return readTextFlag(flagName, raw, stdin, &stdinUsed)
@@ -197,7 +210,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	switch cmd {
 	case "ls", "list":
 		return c.botSQL(`SELECT slug, name, status, is_primary AS primary, provider || '/' || model AS model, runtime, files, queued_turns,
-			coalesce(active_turn_status, '') AS active, active_routines, pending_routines, last_message_at
+			coalesce(active_turn_status, '') AS active, active_routines, last_message_at
 			FROM bot_status WHERE deleted_at IS NULL ORDER BY is_primary DESC, slug`)
 	case "show":
 		ref, err := bot()
@@ -234,33 +247,104 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		}
 		return withToken(http.MethodPost, "/api/bots/"+ref+"/messages", map[string]string{"text": msg, "threadId": *thread})
 	case "routine":
-		ref, err := bot()
-		if err != nil {
-			return usage(err)
+		turnMode := inContainer || *turn != "" ||
+			slices.Contains([]string{"ls", "list", "update", "pause", "resume", "rm", "delete"}, sub) ||
+			(sub == "create" && len(pos) == 0 && currentBotTurn(getenv) != "")
+		if !turnMode {
+			ref, err := bot()
+			if err != nil {
+				return usage(err)
+			}
+			switch sub {
+			case "create":
+				ins, err := readText("--instructions", *instructions)
+				if err != nil {
+					return usage(err)
+				}
+				spec := map[string]any{"name": *name, "instructions": ins, "isolatedSession": *isolated}
+				for k, v := range map[string]string{"cron": *cron, "tz": *tz, "every": *every, "at": *at, "gateCommand": *gate, "overlapPolicy": *overlap, "modelClass": *modelClass, "status": *routineStatus} {
+					if v != "" {
+						spec[k] = v
+					}
+				}
+				if *maxFailures >= 0 {
+					spec["maxConsecutiveFailures"] = *maxFailures
+				}
+				return withToken(http.MethodPost, "/api/bots/"+ref+"/routines", spec)
+			case "run":
+				if len(pos) != 2 || !botRefRe.MatchString(pos[1]) {
+					return usage(errors.New("routine run needs the bot and the routine's id"))
+				}
+				return withToken(http.MethodPost, "/api/bots/"+ref+"/routines/"+pos[1]+"/run", map[string]any{})
+			}
+			return usage(fmt.Errorf("routine %q: want create or run", sub))
 		}
 		switch sub {
+		case "ls", "list":
+			return withKey("/routines", map[string]any{"op": "list"})
 		case "create":
 			ins, err := readText("--instructions", *instructions)
 			if err != nil {
 				return usage(err)
 			}
-			spec := map[string]any{"name": *name, "instructions": ins, "isolatedSession": *isolated}
-			for k, v := range map[string]string{"cron": *cron, "tz": *tz, "every": *every, "at": *at, "gateCommand": *gate, "overlapPolicy": *overlap} {
+			req := map[string]any{"op": "create", "name": *name, "instructions": ins, "isolatedSession": *isolated}
+			for k, v := range map[string]string{"cron": *cron, "tz": *tz, "every": *every, "at": *at, "gateCommand": *gate, "overlapPolicy": *overlap, "modelClass": *modelClass, "status": *routineStatus} {
 				if v != "" {
-					spec[k] = v
+					req[k] = v
 				}
 			}
 			if *maxFailures >= 0 {
-				spec["maxConsecutiveFailures"] = *maxFailures
+				req["maxConsecutiveFailures"] = *maxFailures
 			}
-			return withToken(http.MethodPost, "/api/bots/"+ref+"/routines", spec)
-		case "run":
-			if len(pos) != 2 || !botRefRe.MatchString(pos[1]) {
-				return usage(errors.New("routine run needs the bot and the routine's id"))
+			return withKey("/routines", req)
+		case "update":
+			if len(pos) != 1 || !botRefRe.MatchString(pos[0]) {
+				return usage(errors.New("routine update needs the routine's id"))
 			}
-			return withToken(http.MethodPost, "/api/bots/"+ref+"/routines/"+pos[1]+"/run", map[string]any{})
+			req := map[string]any{"op": "update", "id": pos[0]}
+			if visited["name"] {
+				req["name"] = *name
+			}
+			if visited["instructions"] {
+				ins, err := readText("--instructions", *instructions)
+				if err != nil {
+					return usage(err)
+				}
+				req["instructions"] = ins
+			}
+			if visited["isolated"] {
+				req["isolatedSession"] = *isolated
+			}
+			for flagName, pair := range map[string]struct{ key, val string }{
+				"cron": {"cron", *cron}, "tz": {"tz", *tz}, "every": {"every", *every}, "at": {"at", *at},
+				"gate": {"gateCommand", *gate}, "overlap": {"overlapPolicy", *overlap},
+				"model-class": {"modelClass", *modelClass}, "status": {"status", *routineStatus},
+			} {
+				if visited[flagName] {
+					req[pair.key] = pair.val
+				}
+			}
+			if visited["max-failures"] {
+				req["maxConsecutiveFailures"] = *maxFailures
+			}
+			return withKey("/routines", req)
+		case "pause":
+			if len(pos) != 1 || !botRefRe.MatchString(pos[0]) {
+				return usage(errors.New("routine pause needs the routine's id"))
+			}
+			return withKey("/routines", map[string]any{"op": "update", "id": pos[0], "status": "paused"})
+		case "resume":
+			if len(pos) != 1 || !botRefRe.MatchString(pos[0]) {
+				return usage(errors.New("routine resume needs the routine's id"))
+			}
+			return withKey("/routines", map[string]any{"op": "update", "id": pos[0], "status": "active"})
+		case "rm", "delete":
+			if len(pos) != 1 || !botRefRe.MatchString(pos[0]) {
+				return usage(errors.New("routine rm needs the routine's id"))
+			}
+			return withKey("/routines", map[string]any{"op": "delete", "id": pos[0]})
 		}
-		return usage(fmt.Errorf("routine %q: want create or run", sub))
+		return usage(fmt.Errorf("routine %q: want ls, create, update, pause, resume or rm", sub))
 	case "file":
 		if *turn == "" && !inContainer {
 			ref, err := bot()

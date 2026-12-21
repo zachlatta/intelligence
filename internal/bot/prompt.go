@@ -117,6 +117,9 @@ func BuildPrompt(in PromptInput) (system, turn string) {
 - ` + "`intelligence bot quiet [--summary <text>]`" + `: a routine found nothing new: post nothing
 - ` + "`intelligence bot notify --title <t> [--body <b>] [--urgency low|normal|urgent]`" + `: tell the owner on their phone
 - ` + "`intelligence bot file ls|read|write|rm|search [--path <p>] [--content <text>|@<file>|-] [--query <words>]`" + `
+- ` + "`intelligence bot routine ls|create|update|pause|resume|rm`" + `: manage your own routines (active at once, no approval
+  needed; ` + "`create --name <n> --instructions <text>|@<file>|- (--cron '<expr>' [--tz <zone>] | --every <dur> | --at <RFC3339>)`" + `,
+  ` + "`update <id> ...`" + `, ` + "`pause|resume|rm <id>`" + `)
 - ` + "`intelligence bot done [--summary <text>]`" + `: end the turn early (it ends by itself when you stop)
 
 ## Workflow runs: your agent session

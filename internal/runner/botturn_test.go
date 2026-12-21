@@ -110,9 +110,9 @@ func TestABotTurnContainerIsBoundToItsTurn(t *testing.T) {
 	if last.path != "/api/bot-turns/"+botTurnRun+"/reply" || last.root != "irt_"+res.Container || last.container != res.Container || last.key != "Bearer hk_test" {
 		t.Fatalf("forwarded %+v", last)
 	}
-	// Its agent session's routes (README, Bots: Agent sessions) go through too, a launch with its
-	// Idempotency-Key, so a retry never starts a second run.
-	for _, p := range []string{"/agent-session", "/runs/0123abcd/approve", "/runs/" + otherTurn + "/input",
+	// Its routines and agent session's routes (README, Bots: Agent sessions) go through too, a
+	// launch with its Idempotency-Key, so a retry never starts a second run.
+	for _, p := range []string{"/routines", "/agent-session", "/runs/0123abcd/approve", "/runs/" + otherTurn + "/input",
 		"/workflows/" + otherTurn + "/runs"} {
 		if code := post("/v2/bot-turns/" + botTurnRun + p); code != http.StatusOK {
 			t.Fatalf("own turn's %s: %d", p, code)

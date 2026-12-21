@@ -55,7 +55,7 @@ narrow the query. When truncated, continue with a stable key cursor, not an unbo
 | Bots: identity, models, runtime, policy, counts and active turn | `bot_status` (`deleted_at IS NULL` for live bots), `bots` |
 | A bot's own files and their history (siloed per bot) | `bot_files` (filter `bot_id`; full-text: `to_tsvector('english', path \|\| ' ' \|\| content) @@ websearch_to_tsquery('english', ...)`), `bot_file_revisions` |
 | Bot threads, messages and turns | `bot_threads`, `bot_messages` (order by id), `bot_turns` (status, outcome, host) |
-| Bot routines, their firings, and which wait for approval | `bot_routine_status` (`status = 'pending_approval'`), `bot_routines`, `bot_routine_firings` |
+| Bot routines and their firings | `bot_routine_status`, `bot_routines`, `bot_routine_firings` |
 | What agents did to bots with agent approval tokens | `agent_approval_token_uses` (`bot_id`, actions `bot_*`) |
 
 Host and agent IDs form a composite key: join on both, never agent ID alone. Run `step`
