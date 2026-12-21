@@ -558,3 +558,32 @@ func TestProposalApproveRefusesStaleRevisionAfterEdit(t *testing.T) {
 		t.Fatalf("single approve current revision 2 = %d %s, want 200", rec.Code, rec.Body)
 	}
 }
+
+// TestBotSessionCannotApproveOwnTurnAgentProposal (M1 bot-filed regression): a bot turn's own
+// Paseo agent (agent-1) files a run proposal over the host API (sending X-Paseo-Agent-Id without
+// proposedBy), then the bot's session attempts to approve it. Must be refused (403).
+func TestBotSessionCannotApproveOwnTurnAgentProposal(t *testing.T) {
+	t.Parallel()
+	h, _ := dbServer(t)
+	sendReport(t, h, wfReport())
+	key := keyOf(t, h, "host-1")
+	wf := agentTokenSignoffWorkflow(t, h, "/w/app")
+	_, turn := startedBotTurn(t, h, "probe-bot")
+	grantBotSession(t, h, key, turn, `{"op":"request","scope":"all","actions":["proposal-approve"],"ttl":"1d","reason":"Approve proposals"}`)
+
+	body, _ := json.Marshal(map[string]any{"operation": "run", "workflowId": wf, "summary": "Mine", "input": "Do my task"})
+	hdr := map[string]string{"Authorization": "Bearer " + key, "Content-Type": "application/json", workflow.AgentHeader: "agent-1"}
+	rec := call(t, anon(h), http.MethodPost, "/api/workflow-proposals", string(body), hdr)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("propose = %d %s", rec.Code, rec.Body)
+	}
+	var out struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &out)
+
+	rec = call(t, anon(h), http.MethodPost, "/api/bot-turns/"+turn+"/proposals/"+out.ID+"/approve", `{}`, hdr)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("bot session approve of its own turn agent's proposal = %d %s, want 403", rec.Code, rec.Body)
+	}
+}
