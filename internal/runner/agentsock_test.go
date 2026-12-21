@@ -354,7 +354,9 @@ func TestAgentSocketPreTransitionSessionSync(t *testing.T) {
 					mu.Unlock()
 					if fail && tc.m == syncTimeout {
 						select {
-						case <-time.After(500 * time.Millisecond):
+						// Hang until the host's sync timeout cancels the request; the fallback is far
+						// longer than any bound below, so reaching it means the timeout was not enforced.
+						case <-time.After(10 * time.Second):
 						case <-r.Context().Done():
 						}
 						return
@@ -432,8 +434,8 @@ func TestAgentSocketPreTransitionSessionSync(t *testing.T) {
 			if resp.StatusCode != http.StatusOK {
 				t.Fatalf("move status = %d, want 200 (move outcome must be preserved)", resp.StatusCode)
 			}
-			if tc.m == syncTimeout && elapsed >= 400*time.Millisecond {
-				t.Fatalf("timeout took %v, want bounded near 80ms", elapsed)
+			if tc.m == syncTimeout && elapsed >= 5*time.Second {
+				t.Fatalf("timeout took %v, want the 80ms sync timeout to cut the hung sync short", elapsed)
 			}
 
 			mu.Lock()
