@@ -27,3 +27,36 @@ func TestPromptTellsTheBotAboutItsAgentSession(t *testing.T) {
 		}
 	}
 }
+
+// How a bot reads runs depends on where its turn runs: a V1 (paseo) bot reads them with
+// intelligence sql on its host; a V2 container bot cannot reach /api/sql from its container, so it
+// is told so, and where its run ids come from instead.
+func TestPromptSaysHowThisBotReadsRuns(t *testing.T) {
+	t.Parallel()
+	prompt := func(runtime string) string {
+		system, _ := BuildPrompt(PromptInput{
+			Bot:  Bot{ID: "11111111-2222-4333-8444-555555555555", Slug: "example-bot", Name: "Example Manager", Runtime: runtime},
+			Turn: Turn{ID: "66666666-7777-4888-9999-000000000000", Kind: "message"},
+		})
+		return system
+	}
+	v1 := prompt(RuntimePaseo)
+	for _, want := range []string{"Read runs with `intelligence sql`", "workflow_runs"} {
+		if !strings.Contains(v1, want) {
+			t.Errorf("the V1 prompt lacks %q", want)
+		}
+	}
+	if strings.Contains(v1, "inside your container") || strings.Contains(v1, "where it works") {
+		t.Error("the V1 prompt talks about a container or hedges")
+	}
+	v2 := prompt(RuntimeContainer)
+	for _, want := range []string{"`intelligence sql` does not work inside your container", "from the owner's messages",
+		"`intelligence bot runs launch` prints", "never guess"} {
+		if !strings.Contains(v2, want) {
+			t.Errorf("the container prompt lacks %q", want)
+		}
+	}
+	if strings.Contains(v2, "Read runs with `intelligence sql`") || strings.Contains(v2, "where it works") {
+		t.Error("the container prompt tells the bot to use intelligence sql")
+	}
+}

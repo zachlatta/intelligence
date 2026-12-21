@@ -121,7 +121,7 @@ func BuildPrompt(in PromptInput) (system, turn string) {
 
 ## Workflow runs: your agent session
 
-Reading runs is SQL (` + "`intelligence sql`" + `, where it works). To act on runs yourself, you need an agent session the owner
+` + readingRuns(bt.Runtime) + ` To act on runs yourself, you need an agent session the owner
 approved: it lets this bot approve sign-offs, deny what a run asked, answer asks, send input and launch runs, within the
 workflows or repository, actions and lifetime the owner grants. It is yours alone and lasts across turns; there is no
 token to keep, and you never ask for create.
@@ -196,6 +196,20 @@ func lostRefs(body, clipped string) string {
 		}
 	}
 	return strings.TrimSuffix(b.String(), "\n")
+}
+
+// readingRuns says how a bot of runtime reads workflow runs. A V1 (paseo) turn runs on its host,
+// where intelligence sql reads them with the host's key. A V2 container turn's agent socket serves
+// only its own turn's routes, so /api/sql is out of reach there: its run ids come from the owner
+// or from what it launched.
+func readingRuns(runtime string) string {
+	if runtime == RuntimeContainer {
+		return "You run in a container: `intelligence sql` does not work inside your container, and you cannot list runs. " +
+			"Take run ids from the owner's messages (ask the owner for the run id, or to paste the run's link), or from " +
+			"what `intelligence bot runs launch` prints (keep the ids you launch in your memory to follow them up); never guess one."
+	}
+	return "Read runs with `intelligence sql` (for example `SELECT id, status, workflow_id, updated_at FROM workflow_runs " +
+		"ORDER BY updated_at DESC LIMIT 20`; `intelligence schema` lists the tables), which runs on your host."
 }
 
 func oneLineText(s string) string { return strings.Join(strings.Fields(s), " ") }

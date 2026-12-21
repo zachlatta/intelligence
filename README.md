@@ -5045,6 +5045,14 @@ grants, across turns, with no token to keep:
   is in `agent_approval_token_uses` with `bot_turn_id`, and a launched run's
   `workflow_runs.agent_token_id` is the session. Without a live session the routes answer 401.
   `intelligence bot session status` says what it allows and until when.
+- **Reading runs.** Reads stay SQL, with no read endpoint for bots, so how a bot finds runs
+  depends on its runtime, and its prompt says which (`readingRuns` in `internal/bot/prompt.go`).
+  A V1 (`paseo`) bot's turn runs on its host and reads runs with `intelligence sql` (for example
+  `workflow_runs`). A V2 (`container`) bot cannot: `intelligence sql` does not work inside its
+  container, whose agent socket serves only its own turn's routes, so it cannot list runs. It takes
+  run ids from the owner's messages (asking for the id or the run's link) or from what
+  `intelligence bot runs launch` prints, keeps the ids it launched in its memory to follow them up,
+  and never guesses one.
 - **Ending.** It ends when it expires, when the owner revokes it on Agent tokens, when the bot
   gives it up (`intelligence bot session revoke`, which also withdraws a waiting request), or when
   the bot is archived (its live session revoked and a waiting request denied in the same
