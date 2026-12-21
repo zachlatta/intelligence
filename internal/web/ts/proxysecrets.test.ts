@@ -90,6 +90,15 @@ describe("proxy secret review text", () => {
     expect(html).toContain("What will change");
     expect(html).toContain("about 24 hours");
     expect(html).toContain("never enters a run");
+    // Ending the grant, re-evaluation and fallback are said apart, and prompt enforcement is not promised.
+    expect(html).not.toContain("at once");
+    expect(html).toContain("only this grant ends");
+    expect(html).toContain("decides each run's next request again");
+    expect(html).toContain("older gateway may reuse a delivery");
+    expect(html).toContain("cannot tell which releases are deployed");
+    expect(html).toContain("not one version");
+    expect(html).toContain("Runs already going");
+    expect(html).toContain("not asked again");
   });
 
   test("stricter broader grants carry in, fallbacks are named, and a replaced grant is said", () => {
@@ -123,14 +132,20 @@ describe("proxy secret review text", () => {
 
 const page = `<body><main id="proxy-secrets" data-broker="configured">
 <p id="ps-status"></p>
-<form id="ps-register"><input name="name" value="acme/BILLING_API"><input name="vault_item_id" value="${policy.vault_item_id}">
-<input name="field" value="password"><input name="host" value="api.billing.example.com"><input name="path_prefix" value="/v1/invoices">
-<input type="checkbox" name="methods" value="GET" checked><input name="header_name" value="Authorization">
-<select name="header_scheme"><option value="Bearer" selected>Bearer</option></select>
-<select name="sensitivity"><option value="high" selected>high</option></select><select name="approval"><option value="" selected></option></select>
-<input name="max_lease_minutes" value="60"><button type="submit" id="review">Review</button>
-<div id="ps-register-review" hidden></div></form>
+<div id="ps-register"><input data-field="name" value=""><input data-field="vault_item_id" value="">
+<input data-field="field" value="password"><input data-field="host" value=""><input data-field="path_prefix" value="">
+<input type="checkbox" data-field="methods" value="GET" checked><input data-field="header_name" value="Authorization">
+<select data-field="header_scheme"><option value="Bearer" selected>Bearer</option></select>
+<select data-field="sensitivity"><option value="high" selected>high</option></select><select data-field="approval"><option value="" selected></option></select>
+<input data-field="max_lease_minutes" value="60"><button type="button" id="ps-register-review-btn">Review</button>
+<div id="ps-register-review" hidden></div></div>
 <div id="ps-list"></div></main></body>`;
+
+function fill(doc: Document, values: Record<string, string>): void {
+  for (const [k, v] of Object.entries(values)) {
+    (doc.querySelector(`[data-field="${k}"]`) as unknown as HTMLInputElement).value = v;
+  }
+}
 
 interface Call {
   method: string;
@@ -139,6 +154,29 @@ interface Call {
 }
 
 describe("proxy secrets page", () => {
+  test("a draft is cleared when the page is hidden, and the panel has nothing a browser could submit", async () => {
+    const dom = installDom({ html: page });
+    try {
+      (globalThis as Record<string, unknown>).fetch = async () => ({ ok: true, status: 200, statusText: "", text: async () => '{"rows":[]}' });
+      const doc = dom.document;
+      mountProxySecrets(doc.getElementById("proxy-secrets") as unknown as HTMLElement, () => now);
+      await tick(5);
+      expect(doc.querySelector("#ps-register [name]")).toBeNull();
+      expect(doc.querySelector("form")).toBeNull();
+      fill(doc as unknown as Document, { vault_item_id: policy.vault_item_id, host: "api.billing.example.com" });
+      (doc.getElementById("ps-register-review-btn") as unknown as HTMLButtonElement).click();
+      await tick(5);
+      expect((doc.getElementById("ps-register-review") as unknown as HTMLElement).hidden).toBe(false);
+      dom.window.dispatchEvent(new dom.window.Event("pagehide"));
+      expect((doc.querySelector('[data-field="vault_item_id"]') as unknown as HTMLInputElement).value).toBe("");
+      expect((doc.querySelector('[data-field="host"]') as unknown as HTMLInputElement).value).toBe("");
+      expect((doc.querySelector('[data-field="field"]') as unknown as HTMLInputElement).value).toBe("password");
+      expect((doc.getElementById("ps-register-review") as unknown as HTMLElement).hidden).toBe(true);
+    } finally {
+      await dom.cleanup();
+    }
+  });
+
   test("register, grant and revoke each go through a review, then one JSON call", async () => {
     const dom = installDom({ html: page });
     try {
@@ -169,7 +207,8 @@ describe("proxy secrets page", () => {
       expect(doc.getElementById("ps-list")?.textContent).toContain("acme/BILLING_API");
 
       // Register: review first, nothing sent until confirmed; no value is ever sent.
-      (doc.getElementById("review") as unknown as HTMLButtonElement).click();
+      fill(doc as unknown as Document, { name: "acme/BILLING_API", vault_item_id: policy.vault_item_id, host: "api.billing.example.com", path_prefix: "/v1/invoices" });
+      (doc.getElementById("ps-register-review-btn") as unknown as HTMLButtonElement).click();
       await tick(5);
       expect(calls.filter((c) => c.url === "/api/proxy-secrets").length).toBe(0);
       expect(doc.getElementById("ps-register-review")?.textContent).toContain("Authorization: Bearer {{value}}");
@@ -182,7 +221,7 @@ describe("proxy secrets page", () => {
       );
 
       // Grant: the review shows what changes; the confirm carries the reviewed digest.
-      (doc.querySelector("form[data-grant] button[type=submit]") as unknown as HTMLButtonElement).click();
+      (doc.querySelector("[data-grant] [data-review-grant]") as unknown as HTMLButtonElement).click();
       await tick(5);
       expect(calls.filter((c) => c.url.endsWith("/grants")).length).toBe(0);
       expect(doc.querySelector(".ps-review")?.textContent).toContain("What will change");
@@ -197,7 +236,10 @@ describe("proxy secrets page", () => {
       // Revoke: the exact grant, after its own review.
       (doc.querySelector("[data-revoke]") as unknown as HTMLButtonElement).click();
       await tick(5);
-      expect(doc.querySelector("[data-confirm-revoke]")?.closest("li")?.textContent).toContain("Ends exactly this grant");
+      const revokeText = doc.querySelector("[data-confirm-revoke]")?.closest("li")?.textContent || "";
+      expect(revokeText).toContain("Ends exactly this grant");
+      expect(revokeText).toContain("decides each run's next request again");
+      expect(revokeText).toContain("older gateway");
       (doc.querySelector("[data-confirm-revoke]") as unknown as HTMLButtonElement).click();
       await tick(10);
       const r = calls.find((c) => c.method === "DELETE");

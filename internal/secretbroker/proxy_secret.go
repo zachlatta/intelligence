@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/agenttext"
 )
 
 // The owner's path for a static proxy secret (README "Secret broker", Proxy secrets from the
@@ -106,6 +108,13 @@ func (s ProxySecretSpec) catalogEntry() (CatalogEntry, error) {
 	}
 	slices.SortFunc(methods, func(a, b string) int { return slices.Index(proxyMethods, a) - slices.Index(proxyMethods, b) })
 	header := http.CanonicalHeaderKey(s.HeaderName)
+	// Every field shown as metadata is checked for what looks like a key, so a value pasted into
+	// the wrong box is refused, not stored and shown.
+	for _, f := range []struct{ name, v string }{{"name", s.Name}, {"field", s.Field}, {"host", s.Host}, {"path_prefix", s.PathPrefix}, {"header_name", s.HeaderName}} {
+		if looksLikeKey(f.v) {
+			return CatalogEntry{}, &InputError{Msg: f.name + " looks like a credential: the catalog keeps names and metadata, never a value"}
+		}
+	}
 	switch {
 	case !validName(s.Name):
 		return CatalogEntry{}, &InputError{Msg: "name: letters, digits and . _ / -, up to 128, like acme/BILLING_API"}
@@ -147,6 +156,28 @@ func (s ProxySecretSpec) catalogEntry() (CatalogEntry, error) {
 	}
 	return CatalogEntry{Name: s.Name, Engine: "static", VaultItemID: strings.ToLower(s.VaultItemID), Field: s.Field, Kind: "static_api_key",
 		DeliveryDefault: "proxy", ProxyRule: rule, Sensitivity: s.Sensitivity, Approval: s.Approval, MaxLeaseSeconds: s.MaxLeaseMinutes * 60}, nil
+}
+
+var (
+	// keyPrefixes start common API keys and private keys; keyToken is one run of letters and
+	// digits between separators.
+	keyPrefixRE = regexp.MustCompile(`(?i)(^|[^a-z0-9])(sk|pk|rk)[_-](live|test)[_-]|(^|[^a-z0-9])(ghp|gho|ghs|ghu|github[_]pat|glpat|xox[abpors])[_-]|AKIA[0-9A-Z]{12}|-----BEGIN|eyJ[A-Za-z0-9_-]{10,}`)
+	keyTokenRE  = regexp.MustCompile(`[A-Za-z0-9]+`)
+)
+
+// looksLikeKey is whether s holds what looks like a credential rather than metadata: one the
+// agent-text check refuses, a known key prefix, or a run of 20 or more letters and digits mixing
+// both (names, hosts and paths are words; keys are random).
+func looksLikeKey(s string) bool {
+	if agenttext.Validate(s) != nil || keyPrefixRE.MatchString(s) {
+		return true
+	}
+	for _, t := range keyTokenRE.FindAllString(s, -1) {
+		if len(t) >= 20 && strings.ContainsAny(t, "0123456789") && strings.Trim(t, "0123456789") != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // publicHost is whether h is one public DNS name: at least two labels, no address, port,

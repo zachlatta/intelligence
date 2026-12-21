@@ -10,6 +10,10 @@ import (
 
 // Every value here is made up: a synthetic item id, a throwaway database.
 
+// synthKey is a made-up string shaped like an API key (24 letters and digits, no separators),
+// built at run time so no key-shaped literal sits in the source.
+var synthKey = strings.Repeat("Ab3", 8)
+
 const proxyItem = "4f1c2b8e-1d2a-4c3b-9e8f-0a1b2c3d4e5f"
 
 func proxySpec() ProxySecretSpec {
@@ -125,6 +129,14 @@ func TestRegisterProxySecretRefusals(t *testing.T) {
 		{"short lease", func(s *ProxySecretSpec) { s.MaxLeaseMinutes = 1 }},
 		{"bad name", func(s *ProxySecretSpec) { s.Name = "../" + marker }},
 		{"credential in the name", func(s *ProxySecretSpec) { s.Name = "irt_" + strings.Repeat("a", 43) }},
+		// A synthetic key-shaped string in any visible metadata field is refused, whatever its prefix.
+		{"key in the name", func(s *ProxySecretSpec) { s.Name = "acme/" + synthKey }},
+		{"key in the field", func(s *ProxySecretSpec) { s.Field = synthKey }},
+		{"key in the host", func(s *ProxySecretSpec) { s.Host = strings.ToLower(synthKey) + ".example.com" }},
+		{"key in the path", func(s *ProxySecretSpec) { s.PathPrefix = "/v1/" + synthKey }},
+		{"key in the header", func(s *ProxySecretSpec) { s.HeaderName = "X-" + synthKey }},
+		{"prefixed key in the field", func(s *ProxySecretSpec) { s.Field = "sk_live_" + synthKey }},
+		{"pem in the field", func(s *ProxySecretSpec) { s.Field = "-----BEGIN" }},
 	} {
 		s := proxySpec()
 		tc.mut(&s)
@@ -134,7 +146,7 @@ func TestRegisterProxySecretRefusals(t *testing.T) {
 			t.Errorf("%s: %v, want an input error", tc.name, err)
 			continue
 		}
-		if strings.Contains(err.Error(), marker) || strings.Contains(err.Error(), "irt_") {
+		if strings.Contains(err.Error(), marker) || strings.Contains(err.Error(), "irt_") || strings.Contains(strings.ToLower(err.Error()), strings.ToLower(synthKey)) {
 			t.Errorf("%s: the refusal repeats the input: %v", tc.name, err)
 		}
 	}

@@ -12,6 +12,10 @@ import (
 
 const proxyTestItem = "4f1c2b8e-1d2a-4c3b-9e8f-0a1b2c3d4e5f"
 
+// proxyTestKey is a made-up key-shaped string (24 letters and digits), built at run time so no
+// key-shaped literal sits in the source.
+var proxyTestKey = strings.Repeat("Ab3", 8)
+
 const proxyTestSpec = `{"name":"acme/BILLING_API","vault_item_id":"` + proxyTestItem + `","host":"api.billing.example.com",` +
 	`"path_prefix":"/v1/invoices","methods":["GET"],"header_name":"Authorization","header_scheme":"Bearer"}`
 
@@ -42,7 +46,7 @@ func TestProxySecretOwnerRoutes(t *testing.T) {
 		if rec.Code != want {
 			t.Fatalf("%s %s: %d %s, want %d", method, path, rec.Code, rec.Body, want)
 		}
-		if strings.Contains(rec.Body.String(), "synthetic-marker") {
+		if strings.Contains(rec.Body.String(), "synthetic-marker") || strings.Contains(rec.Body.String(), proxyTestKey) || strings.Contains(rec.Body.String(), "sk_live") {
 			t.Fatalf("%s %s: the answer repeats the input: %s", method, path, rec.Body)
 		}
 		var out map[string]any
@@ -68,6 +72,10 @@ func TestProxySecretOwnerRoutes(t *testing.T) {
 		strings.Replace(proxyTestSpec, `"/v1/invoices"`, `"/"`, 1),
 		strings.Replace(proxyTestSpec, `"api.billing.example.com"`, `"synthetic-marker-4.internal"`, 1),
 		strings.Replace(proxyTestSpec, `"Bearer"`, `"synthetic-marker-5"`, 1),
+		// A synthetic key pasted into a visible metadata field.
+		strings.Replace(proxyTestSpec, `"/v1/invoices"`, `"/v1/`+proxyTestKey+`"`, 1),
+		strings.Replace(proxyTestSpec, `"name":"acme/BILLING_API"`, `"name":"acme/`+proxyTestKey+`"`, 1),
+		strings.Replace(proxyTestSpec, `"host":`, `"field":"sk_live_synthetic","host":`, 1),
 	} {
 		browser(http.MethodPost, "/api/proxy-secrets", body, http.StatusBadRequest)
 	}
@@ -167,6 +175,16 @@ func TestProxySecretsPage(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Errorf("page lacks %q", want)
 		}
+	}
+	// Without its script nothing on the page can be submitted: no form, no named field.
+	reg := body[strings.Index(body, `id="ps-register"`):strings.Index(body, `id="ps-register-review"`)]
+	if strings.Contains(body, "<form") || strings.Contains(reg, " name=") || strings.Contains(reg, `type="submit"`) ||
+		strings.Count(reg, `autocomplete="off"`) < strings.Count(reg, "data-field=") {
+		t.Fatalf("the register panel could be submitted natively:\n%s", reg)
+	}
+	// The page promises neither a running broker nor prompt enforcement it cannot see.
+	if !strings.Contains(body, "older gateway") || !strings.Contains(body, "cannot see which releases") {
+		t.Error("page does not say enforcement depends on the releases deployed")
 	}
 	if rec := call(t, anon(h), http.MethodGet, "/proxy-secrets", "", nil); rec.Code != http.StatusSeeOther && rec.Code != http.StatusFound {
 		t.Fatalf("signed out: %d", rec.Code)

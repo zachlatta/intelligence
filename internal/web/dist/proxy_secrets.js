@@ -140,6 +140,10 @@
     const repos = a.fixed_repo ? broader.filter((g) => g.principal_kind === "repo") : [];
     return repos.length ? repos : broader.filter((g) => g.principal_kind === "account_default");
   }
+  function enforcementText(leaseSeconds) {
+    const mins = Math.max(1, Math.round(leaseSeconds / 60));
+    return `How soon that takes effect depends on what is deployed: a secret broker and gateway that decide every request refuse the next one; an older gateway may reuse a delivery it already holds until its lease ends (up to ${mins} minutes). A request already sent finishes. This page cannot tell which releases are deployed.`;
+  }
   function afterText(a) {
     const fb = fallbackGrants(a);
     if (fb.length) {
@@ -190,16 +194,19 @@
     const notes = [
       `A workflow grant is not access to one run or one repository: it reaches ${esc(reachText(a))}.`,
       broader.length ? `Broader grants that also reach it, unchanged: ${broader.map((g) => esc(`${grantName(g)} (${broaderTerms(g, a)})`)).join("; ")}. While this grant lasts it decides for this workflow's runs.` : "No broader grant reaches it.",
-      `When it ends or you revoke it, ${esc(afterText(a))}.`,
-      "Revoking or expiring refuses the next request at once; it cannot take back a request already sent."
+      "The grant names the workflow, not one version of it: later edits change what it reaches without a new review (a new project changes the repositories its runs work in; taking the secret off its secrets list stops its runs asking).",
+      "Runs already going are covered from their next request, if they asked for this secret when they started. A per-run approval belongs to the run and this secret, not to a grant: a run you already approved under another grant is not asked again.",
+      `When this grant ends, at its expiry or when you revoke it, only this grant ends: the broker decides each run's next request again, and ${esc(afterText(a))}.`,
+      esc(enforcementText(e.max_lease_seconds))
     ];
     const warn = warnings(e, a, brokerConfigured);
     return `<p><b>What will change</b></p><ul class="ps-changes">${changes.map((c) => `<li>${c}</li>`).join("")}</ul>
 <p><b>What it means</b></p><ul class="ps-notes">${notes.map((n) => `<li>${n}</li>`).join("")}</ul>
 ${warn.length ? `<ul class="ps-warn">${warn.map((w) => `<li>${esc(w)}</li>`).join("")}</ul>` : ""}`;
   }
-  function revokeReviewHTML(a) {
-    return `<p>Ends exactly this grant of <b>${esc(a.catalog_name)}</b> to <b>${esc(a.workflow_name)}</b>${a.grant_expires_at ? ` (until ${esc(when(a.grant_expires_at))})` : ""}. After it, ${esc(afterText(a))}. A grant that replaced this one meanwhile is not touched.</p>`;
+  function revokeReviewHTML(a, leaseSeconds) {
+    return `<p>Ends exactly this grant of <b>${esc(a.catalog_name)}</b> to <b>${esc(a.workflow_name)}</b>${a.grant_expires_at ? ` (until ${esc(when(a.grant_expires_at))})` : ""}, and nothing else: a grant that replaced it meanwhile, and any account-wide or repository grant, stay as they are.</p>
+<p>The broker then decides each run's next request again: ${esc(afterText(a))}. ${esc(enforcementText(leaseSeconds))}</p>`;
   }
   function grantLine(g) {
     const who = g.principal_kind === "workflow" ? `workflow ${g.workflow_name || g.principal}` : g.principal_kind === "repo" ? `repository ${g.principal} (every run in it)` : "the whole account (every run)";
@@ -223,18 +230,18 @@ ${warn.length ? `<ul class="ps-warn">${warn.map((w) => `<li>${esc(w)}</li>`).joi
     }
     const max = new Date(now.getTime() + MAX_GRANT_DAYS * 24 * HOUR);
     const opts = v2.map((a) => `<option value="${esc(a.workflow_id)}">${esc(a.workflow_name)}${a.declared ? "" : " (does not declare it)"}</option>`).join("");
-    const form = v2.length ? `<form class="ps-grant" data-grant="${esc(e.catalog_id)}">
-<label>V2 workflow <select name="workflow">${opts}</select></label>
-<label>Until <input type="datetime-local" name="until" required value="${localInput(new Date(now.getTime() + 24 * HOUR))}" min="${localInput(now)}" max="${localInput(max)}"></label>
-<label>Approval <select name="approval"><option value="">${esc(approvalText(e.approval))} (the secret's)</option><option value="per_use">you approve every request</option></select></label>
-<button type="submit" class="btn sm">Review grant…</button>
+    const form = v2.length ? `<div class="ps-grant" role="group" aria-label="Grant to a workflow" data-grant="${esc(e.catalog_id)}">
+<label>V2 workflow <select data-field="workflow" autocomplete="off">${opts}</select></label>
+<label>Until <input type="datetime-local" data-field="until" autocomplete="off" required value="${localInput(new Date(now.getTime() + 24 * HOUR))}" min="${localInput(now)}" max="${localInput(max)}"></label>
+<label>Approval <select data-field="approval" autocomplete="off"><option value="">${esc(approvalText(e.approval))} (the secret's)</option><option value="per_use">you approve every request</option></select></label>
+<button type="button" class="btn sm" data-review-grant>Review grant…</button>
 <div class="ps-review" hidden></div>
-</form>` : `<p class="meta">No V2 workflow to grant it to yet.</p>`;
+</div>` : `<p class="meta">No V2 workflow to grant it to yet.</p>`;
     return `${policy}${grants}${mine}${form}`;
   }
-  function readSpec(form) {
-    const v = (n) => (form.elements.namedItem(n)?.value || "").trim();
-    const methods = Array.from(form.querySelectorAll("input[name=methods]:checked")).map((i) => i.value);
+  function readSpec(box) {
+    const v = (n) => (box.querySelector(`[data-field="${n}"]`)?.value || "").trim();
+    const methods = Array.from(box.querySelectorAll('input[data-field="methods"]:checked')).map((i) => i.value);
     return {
       name: v("name"),
       vault_item_id: v("vault_item_id"),
@@ -248,6 +255,16 @@ ${warn.length ? `<ul class="ps-warn">${warn.map((w) => `<li>${esc(w)}</li>`).joi
       approval: v("approval"),
       max_lease_minutes: Number(v("max_lease_minutes")) || 60
     };
+  }
+  function clearRegister(box) {
+    for (const el of Array.from(box.querySelectorAll("[data-field]"))) {
+      if (el instanceof HTMLInputElement && el.type === "checkbox")
+        el.checked = el.defaultChecked;
+      else if (el instanceof HTMLSelectElement)
+        el.selectedIndex = Math.max(0, Array.from(el.options).findIndex((o) => o.defaultSelected));
+      else
+        el.value = el.defaultValue;
+    }
   }
   async function load() {
     const [p, a] = await Promise.all([
@@ -290,8 +307,7 @@ ${warn.length ? `<ul class="ps-warn">${warn.map((w) => `<li>${esc(w)}</li>`).joi
         say(`Could not load proxy secrets: ${errText(err)}`, true);
       }
     };
-    reg?.addEventListener("submit", (ev) => {
-      ev.preventDefault();
+    reg?.querySelector("#ps-register-review-btn")?.addEventListener("click", () => {
       const spec = readSpec(reg);
       if (!spec.methods.length) {
         say("Choose at least one method.", true);
@@ -323,28 +339,26 @@ ${warn.length ? `<ul class="ps-warn">${warn.map((w) => `<li>${esc(w)}</li>`).joi
       try {
         const p = await fetchJSON("POST", "/api/proxy-secrets", spec);
         regReview.hidden = true;
-        reg?.reset();
+        if (reg)
+          clearRegister(reg);
         say(`Registered ${p.name}. It is granted to nothing yet.`);
         await reload();
       } catch (err) {
         say(`Not registered: ${errText(err)}`, true);
       }
     });
-    list?.addEventListener("submit", (ev) => {
-      const form = ev.target.closest("form[data-grant]");
-      if (!form)
-        return;
-      ev.preventDefault();
+    const reviewGrant = (form) => {
       const catalog = form.dataset.grant || "";
       const e = state.policies.find((p) => p.catalog_id === catalog);
-      const wf = form.elements.namedItem("workflow").value;
+      const field = (n) => form.querySelector(`[data-field="${n}"]`);
+      const wf = field("workflow")?.value || "";
       const a = state.access.find((x) => x.catalog_id === catalog && x.workflow_id === wf);
       const box = form.querySelector(".ps-review");
       if (!e || !a || !box)
         return;
-      const untilRaw = form.elements.namedItem("until").value;
+      const untilRaw = field("until")?.value || "";
       const until = new Date(untilRaw);
-      const f = { until, approval: form.elements.namedItem("approval").value };
+      const f = { until, approval: field("approval")?.value || "" };
       const blocked = grantBlocked(e, a);
       const t = now();
       let problem = blocked;
@@ -360,9 +374,9 @@ ${warn.length ? `<ul class="ps-warn">${warn.map((w) => `<li>${esc(w)}</li>`).joi
       reviewed.set(catalog, { access: a, form: f });
       box.innerHTML = `${grantReviewHTML(e, a, f, t, broker)}<div class="form-actions"><button type="button" class="btn primary sm" data-confirm-grant>Confirm grant</button> <button type="button" class="btn ghost sm" data-cancel-grant>Back</button></div>`;
       box.hidden = false;
-    });
+    };
     list?.addEventListener("input", (ev) => {
-      const form = ev.target.closest("form[data-grant]");
+      const form = ev.target.closest("[data-grant]");
       if (!form)
         return;
       reviewed.delete(form.dataset.grant || "");
@@ -374,6 +388,13 @@ ${warn.length ? `<ul class="ps-warn">${warn.map((w) => `<li>${esc(w)}</li>`).joi
       const t = ev.target;
       const card = t.closest("[data-entry]");
       const catalog = card?.dataset.entry || "";
+      const toReview = t.closest("[data-review-grant]");
+      if (toReview) {
+        const form = toReview.closest("[data-grant]");
+        if (form)
+          reviewGrant(form);
+        return;
+      }
       if (t.closest("[data-cancel-grant]")) {
         reviewed.delete(catalog);
         const box = t.closest(".ps-review");
@@ -408,7 +429,8 @@ ${warn.length ? `<ul class="ps-warn">${warn.map((w) => `<li>${esc(w)}</li>`).joi
         const li = revoke.closest("li");
         const box = document.createElement("div");
         box.className = "ps-review";
-        box.innerHTML = `${revokeReviewHTML(a)}<div class="form-actions"><button type="button" class="btn danger sm" data-confirm-revoke="${esc(a.grant_id)}">Confirm revoke</button> <button type="button" class="btn ghost sm" data-cancel-revoke>Back</button></div>`;
+        const lease = state.policies.find((p) => p.catalog_id === catalog)?.max_lease_seconds ?? 3600;
+        box.innerHTML = `${revokeReviewHTML(a, lease)}<div class="form-actions"><button type="button" class="btn danger sm" data-confirm-revoke="${esc(a.grant_id)}">Confirm revoke</button> <button type="button" class="btn ghost sm" data-cancel-revoke>Back</button></div>`;
         li?.querySelector(".ps-review")?.remove();
         li?.appendChild(box);
         return;
@@ -422,11 +444,26 @@ ${warn.length ? `<ul class="ps-warn">${warn.map((w) => `<li>${esc(w)}</li>`).joi
         const grant = confirm.dataset.confirmRevoke || "";
         try {
           await fetchJSON("DELETE", `/api/proxy-secrets/${encodeURIComponent(catalog)}/grants/${encodeURIComponent(grant)}`);
-          say("Revoked. The next request under it is refused.");
+          say("Revoked this grant. The broker decides each run's next request again: it follows any grant that still covers it, or is refused.");
         } catch (err) {
           say(`Not revoked: ${errText(err)}`, true);
         }
         await reload();
+      }
+    });
+    const forget = () => {
+      pendingSpec = null;
+      reviewed.clear();
+      if (reg)
+        clearRegister(reg);
+      if (regReview)
+        regReview.hidden = true;
+    };
+    window.addEventListener("pagehide", forget);
+    window.addEventListener("pageshow", (ev) => {
+      if (ev.persisted) {
+        forget();
+        reload();
       }
     });
     reload();

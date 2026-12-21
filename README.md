@@ -638,17 +638,34 @@ in Vaultwarden, without writing a request by hand:
 - **Revoke exactly** (`DELETE /api/proxy-secrets/{id}/grants/{grant}` → 200 with the workflow's
   row). Only that workflow grant of that entry, live or expired: one already replaced or revoked,
   a broader grant, or another account's is 404, so a stale page never ends what replaced the grant
-  it showed. As with any grant, the next request is refused at once; a request already sent
-  finishes.
+  it showed. Ending a grant (revoked or expired) ends only that grant: the broker decides each
+  run's next request again, which then follows any account-wide or repository grant that still
+  covers it, or is refused. The page says which, and that how soon it applies depends on the
+  releases deployed (below).
+- **What a grant does not settle.** It names the workflow, not a version: later edits change what
+  it reaches without a new review (another project, or the secret taken off its `secrets`). A run
+  already going is covered from its next request if it asked as it started. A `per_run` approval
+  belongs to the run and the entry, not to a grant, so a run already approved under another grant
+  is not asked again.
+- **No draft leaves the page.** The register panel is no form and its fields have no `name`, so
+  without the page's script (or before it loads) nothing can be submitted into a URL, a log or
+  history; autocomplete is off, and a draft or review is cleared when the page is hidden or
+  restored from the back-forward cache.
 
 These routes are a signed-in browser session's only (a host key, an API key, a signed link, a
 host client, an agent and a delegate get 401). They add no new kind of authority: what they write
 is an ordinary `secret_catalog` row and `secret_grants` row, which the broker decides on as above,
 and `/api/secret-catalog` and `/api/secret-grants` work for API clients as before. They never
 touch the pdw or github_app engines, SSH grants, run credentials or V1's temporary secrets.
-**Releases:** the server ships this alone; it needs no new broker or gateway, since a run's
-`/secrets/` request already goes through both. A grant made before the broker's Vaultwarden
-engine or the gateway's `/secrets/` route is deployed simply answers 503 (or 404) until they are.
+**Releases:** the server ships this on its own, and what it writes is read by the broker and
+gateway already deployed: nothing it adds needs a new broker or gateway to stay safe (a grant only
+narrows what an older release allowed through `/api/secret-grants`). Prompt enforcement of an ended
+grant does need a broker and gateway that decide every `/secrets/` request (Every delivery is
+decided now, above); an older gateway that caches a delivery may reuse it until its lease ends (an
+hour by default from this page). The server cannot see which releases are deployed, and a
+configured `BROKER_SOCKET` is not proof the broker runs or has its Vaultwarden engine, so the page
+promises neither. A grant made before the broker's Vaultwarden engine or the gateway's `/secrets/`
+route is deployed answers 503 (or 404) until they are.
 `TestOwnerProxySecretAllowAndDeny` (gateway) runs it end to end with a synthetic item and a fake
 upstream: refused before the grant and the run's approval, allowed within the rule with the value
 masked, refused for another method, path or workflow and after the exact revocation.
