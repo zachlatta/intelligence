@@ -136,7 +136,7 @@ func copyCodexArchived(home, dest, runID string, live map[string]bool, lim trans
 			}
 		}
 		if len(earlier) == 1 {
-			// The earlier copy stays unless this is it, or it grown.
+			// The earlier copy stays unless this is it, or it grown longer.
 			ok, err := extendsCopy(root, to, in, size)
 			if err != nil {
 				_ = in.Close()

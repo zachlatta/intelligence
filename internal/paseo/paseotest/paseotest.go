@@ -687,7 +687,6 @@ func (f *Daemon) pushLocked(typ string, payload map[string]any) {
 	}
 }
 
-// pageOf serves items in pages of the request's limit, with the next index as the cursor.
 // listedAgents is what a fetch_agents_request lists, as Paseo 0.21's daemon does: unarchived
 // agents only, unless that page's filter asks for archived ones (includeArchived, or archivedOnly
 // for archived ones alone). Each page is filtered by its own request, so a page that does not ask
@@ -713,6 +712,7 @@ func (f *Daemon) listedAgents(msg map[string]any) []map[string]any {
 	return out
 }
 
+// pageOf serves items in pages of the request's limit, with the next index as the cursor.
 func pageOf(items []map[string]any, msg map[string]any) ([]map[string]any, map[string]any) {
 	page, _ := msg["page"].(map[string]any)
 	limit := len(items)
