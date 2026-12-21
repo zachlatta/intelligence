@@ -1817,6 +1817,31 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   Codex sends the gateway) when its date and time are real (Gregorian leap years, hours 00-23,
   minutes and seconds 00-59), else empty: a suffix after the UUID, another prefix, an impossible
   or malformed date or time, or upper case stand for no session, and the row is still kept. A copy that fails is logged; the move or removal goes on.
+- **Archived Codex rollouts.** Codex archives a session by moving its rollout, under the same name,
+  from `.codex/sessions/YYYY/MM/DD/` to a flat `.codex/archived_sessions/` (unarchiving moves it
+  back to the day its name gives), so a worker whose session was archived before a copy would
+  leave none. The same copies take each archived rollout (`runner.copyCodexArchived`): only a file
+  directly in `archived_sessions` with an exact rollout name (real date and time, lower-case UUID),
+  regular with one link, every directory on the way (the home included) opened without following
+  a symlink, so no symlink, hard link, FIFO, nested file or other name is copied. It goes where the
+  run's copy of that rollout goes whether live or archived: `.codex/sessions/intelligence-run-<run>/`
+  in its name's day (or where an earlier copy of it already is), `0600` in `0700` directories,
+  reported as provider `codex` with the same session id, so a rollout archived between a checkpoint
+  and removal keeps one copy and one `run_agent_transcripts` row, brought up to date, and PDW reads
+  it where it reads a live one. Archived rollouts share the copy's limits (256 MiB each, 1 GiB in
+  all, after the live ones); one that does not fit is left out whole, never cut short. One whose
+  name a live rollout also has in this copy (the live one is copied), or with copies in more than
+  one day already, is left out rather than copied over another, and so is an empty one (no session,
+  earlier copy or not). An archived rollout replaces the
+  run's earlier copy of it only when it is that copy or that copy grown (every byte of it, then
+  more, compared before anything is written); one that is empty, shorter, or different anywhere in
+  what the copy holds, at the same length or longer, is left out and the earlier copy kept. Any
+  copy written this way (an Antigravity transcript too) that reads fewer bytes than the file had
+  when opened is not published, and the file it would have replaced stays. What is left out is
+  logged, as a count, never a session's name or content. Not covered: an archived rollout Codex
+  deleted; a live rollout's copy still follows the live file as before (one over a limit is left
+  out without a log line, and one that shrank replaces its copy); and runs whose containers were
+  removed before this change, whose archived rollouts are gone.
 - **Antigravity transcripts.** agy keeps each session in `.gemini/antigravity-cli/brain/<session
   UUID>/`, and its one authoritative stream is `.system_generated/logs/transcript_full.jsonl` there
   (`transcript.jsonl` beside it truncates; `chunks/` holds fragments). The same copies (each

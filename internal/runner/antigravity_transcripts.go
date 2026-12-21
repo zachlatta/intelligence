@@ -89,6 +89,16 @@ func openDirAt(dirfd int, name string) (int, error) {
 // way without following a symlink. It answers -1 with no error when one is missing or not a
 // directory.
 func openAntigravityBrain(home string) (int, error) {
+	fd, err := openHomeDir(home, antigravityBrain)
+	if err != nil {
+		return -1, fmt.Errorf("opening the Antigravity session directory: %w", err)
+	}
+	return fd, nil
+}
+
+// openHomeDir opens the directory way leads to under home, home and each directory on the way
+// without following a symlink. It answers -1 with no error when one is missing or not a directory.
+func openHomeDir(home string, way []string) (int, error) {
 	parent, err := unix.Open(filepath.Dir(home), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if refused(err) {
 		return -1, nil
@@ -97,14 +107,14 @@ func openAntigravityBrain(home string) (int, error) {
 		return -1, err
 	}
 	fd := parent
-	for _, name := range append([]string{filepath.Base(home)}, antigravityBrain...) {
+	for _, name := range append([]string{filepath.Base(home)}, way...) {
 		next, err := openDirAt(fd, name)
 		_ = unix.Close(fd)
 		if refused(err) {
 			return -1, nil
 		}
 		if err != nil {
-			return -1, fmt.Errorf("opening the Antigravity session directory: %w", err)
+			return -1, err
 		}
 		fd = next
 	}
@@ -153,16 +163,23 @@ func openAntigravityTranscript(brain int, id string) (*os.File, int64, error) {
 		}
 		fd = next
 	}
-	// O_NONBLOCK: a FIFO in the file's place opens at once (and is left out) rather than waiting.
-	file, err := openat(fd, antigravityTranscriptName, unix.O_RDONLY|unix.O_NONBLOCK)
+	f, size, err := openRegularAt(fd, antigravityTranscriptName)
 	_ = unix.Close(fd)
+	return f, size, err
+}
+
+// openRegularAt opens name in the directory dirfd, following no symlink, and answers its size: nil
+// with no error when it is missing, or not a regular file with a single link.
+func openRegularAt(dirfd int, name string) (*os.File, int64, error) {
+	// O_NONBLOCK: a FIFO in the file's place opens at once (and is left out) rather than waiting.
+	file, err := openat(dirfd, name, unix.O_RDONLY|unix.O_NONBLOCK)
 	if refused(err) {
 		return nil, 0, nil
 	}
 	if err != nil {
 		return nil, 0, err
 	}
-	f := os.NewFile(uintptr(file), antigravityTranscriptName)
+	f := os.NewFile(uintptr(file), name)
 	st, err := f.Stat()
 	if err != nil {
 		_ = f.Close()
@@ -223,7 +240,7 @@ func copyAntigravityTranscripts(home, dest, runID string, lim transcriptLimits) 
 			}
 		}
 		to := AntigravityTranscriptPath(runID, id)
-		n, sha, err := writeInRoot(root, to, in, size)
+		n, sha, err := writeInRoot(root, AntigravityTranscriptRoot, to, in, size)
 		_ = in.Close()
 		if err != nil {
 			errs = append(errs, fmt.Errorf("antigravity session %s: %w", id, err))
@@ -235,14 +252,15 @@ func copyAntigravityTranscripts(home, dest, runID string, lim transcriptLimits) 
 	return out, errors.Join(errs...)
 }
 
-// writeInRoot writes at most size bytes of in to name in root, through a temporary file renamed
-// into place, making name's directories under AntigravityTranscriptRoot the host user's alone.
-func writeInRoot(root *os.Root, name string, in io.Reader, size int64) (int64, string, error) {
+// writeInRoot writes size bytes of in to name in root, through a temporary file renamed into place,
+// making name's directories from top down the host user's alone (top is one of them). Fewer than
+// size bytes read is an error, and nothing is renamed: the file at name stays as it was.
+func writeInRoot(root *os.Root, top, name string, in io.Reader, size int64) (int64, string, error) {
 	dir := path.Dir(name)
 	if err := root.MkdirAll(dir, 0o700); err != nil {
 		return 0, "", err
 	}
-	for d := dir; d != path.Dir(AntigravityTranscriptRoot) && d != "."; d = path.Dir(d) {
+	for d := dir; d != path.Dir(top) && d != "."; d = path.Dir(d) {
 		if err := root.Chmod(d, 0o700); err != nil {
 			return 0, "", err
 		}
@@ -258,6 +276,10 @@ func writeInRoot(root *os.Root, name string, in io.Reader, size int64) (int64, s
 	h := sha256.New()
 	// A session still being written may grow while it is read: take what was there at Stat.
 	n, err := io.Copy(io.MultiWriter(out, h), io.LimitReader(in, size))
+	if err == nil && n != size {
+		// Cut short while it was read: never published, the file at name (if any) kept.
+		err = fmt.Errorf("read %d of its %d bytes: left out", n, size)
+	}
 	if err == nil {
 		err = out.Chmod(0o600)
 	}

@@ -15,8 +15,9 @@ import (
 
 // Agent transcripts (README, Run containers). A run's agents run in its container's own Paseo
 // daemon, with HOME in the run's work directory, so the session files their CLIs write (Claude
-// Code's ~/.claude/projects, Codex's ~/.codex/sessions, agy's full transcripts: see
-// antigravity_transcripts.go) are in the container's home, which the host removes with the
+// Code's ~/.claude/projects, Codex's ~/.codex/sessions and, once archived, ~/.codex/archived_sessions
+// (see codex_archived_transcripts.go), agy's full transcripts: see antigravity_transcripts.go) are
+// in the container's home, which the host removes with the
 // container. CopyTranscripts copies them into the host's own session directories,
 // where the host's agent session ingest reads every other agent's, under names that keep each run
 // apart. The host copies at each checkpoint and before it removes the container, and reports what
@@ -63,6 +64,11 @@ func transcriptDest(provider, dir, runID, rel string) string {
 // regular .jsonl files, so a symlink an agent left cannot take a host file out. A missing home or
 // provider directory copies nothing.
 func CopyTranscripts(home, dest, runID string) ([]TranscriptFile, error) {
+	return copyTranscriptsWith(home, dest, runID, defaultTranscriptLimits)
+}
+
+// copyTranscriptsWith is CopyTranscripts within lim: no file over lim.file, lim.copy in all.
+func copyTranscriptsWith(home, dest, runID string, lim transcriptLimits) ([]TranscriptFile, error) {
 	if !runIDRE.MatchString(runID) {
 		return nil, errors.New("copying transcripts needs the run's id")
 	}
@@ -77,6 +83,7 @@ func CopyTranscripts(home, dest, runID string) ([]TranscriptFile, error) {
 	var out []TranscriptFile
 	var total int64
 	var errs []error
+	live := map[string]bool{} // the names of the live Codex rollouts, which archived ones must not overwrite
 	for _, src := range transcriptSources {
 		err := fs.WalkDir(root.FS(), src.dir, func(p string, d fs.DirEntry, err error) error {
 			if err != nil {
@@ -89,9 +96,12 @@ func CopyTranscripts(home, dest, runID string) ([]TranscriptFile, error) {
 			if !d.Type().IsRegular() || !strings.HasSuffix(d.Name(), ".jsonl") {
 				return nil
 			}
+			if src.provider == "codex" {
+				live[d.Name()] = true
+			}
 			rel := strings.TrimPrefix(p, src.dir+"/")
 			to := transcriptDest(src.provider, src.dir, runID, rel)
-			f, err := copyTranscript(root, p, filepath.Join(dest, filepath.FromSlash(to)), maxTranscriptCopy-total)
+			f, err := copyTranscript(root, p, filepath.Join(dest, filepath.FromSlash(to)), lim.file, lim.copy-total)
 			if err != nil {
 				errs = append(errs, fmt.Errorf("%s: %w", p, err))
 				return nil
@@ -108,8 +118,13 @@ func CopyTranscripts(home, dest, runID string) ([]TranscriptFile, error) {
 			errs = append(errs, err)
 		}
 	}
-	lim := defaultTranscriptLimits
 	lim.copy -= total
+	arc, err := copyCodexArchived(home, dest, runID, live, lim)
+	out = append(out, arc...)
+	errs = append(errs, err)
+	for _, f := range arc {
+		lim.copy -= f.Bytes
+	}
 	agy, err := copyAntigravityTranscripts(home, dest, runID, lim)
 	out = append(out, agy...)
 	errs = append(errs, err)
@@ -117,8 +132,8 @@ func CopyTranscripts(home, dest, runID string) ([]TranscriptFile, error) {
 }
 
 // copyTranscript copies name (in root) to to, through a temporary file renamed into place. It
-// leaves out (Bytes -1) a file over maxTranscriptFile or room.
-func copyTranscript(root *os.Root, name, to string, room int64) (TranscriptFile, error) {
+// leaves out (Bytes -1) a file over maxFile or room.
+func copyTranscript(root *os.Root, name, to string, maxFile, room int64) (TranscriptFile, error) {
 	in, err := root.Open(name)
 	if err != nil {
 		return TranscriptFile{}, err
@@ -131,7 +146,7 @@ func copyTranscript(root *os.Root, name, to string, room int64) (TranscriptFile,
 	if !st.Mode().IsRegular() {
 		return TranscriptFile{Bytes: -1}, nil
 	}
-	if st.Size() > maxTranscriptFile || st.Size() > room {
+	if st.Size() > maxFile || st.Size() > room {
 		return TranscriptFile{Bytes: -1}, nil
 	}
 	if err := os.MkdirAll(filepath.Dir(to), 0o700); err != nil {
