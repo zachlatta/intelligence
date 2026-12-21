@@ -496,7 +496,8 @@ describe("mcp review app", () => {
     env!.window.dispatchEvent(new MessageEvent("message", {
       origin: ORIGIN, source: frame!.contentWindow as unknown as Window, data: { type: "intelligence:embed-ready" },
     }) as never);
-    expect(text()).toContain("Only you can decide, with your Intelligence password");
+    expect(text()).toContain("Only you can decide, in the panel below");
+    expect(text()).not.toContain("password");
 
     click("open");
     await settle();
@@ -593,7 +594,7 @@ describe("mcp review app", () => {
     expect(h.queries[0]).toContain("agent_approval_token_workflows");
     for (const want of ["Selected workflows", `Docs task (${WORKFLOW})`, "fixed: /w/docs", `Factory Task (${OTHER})`,
       "match: any repository host build-box reports", "Launch a run of a selected workflow", "Create a new workflow",
-      "Off unless the owner checks them", "Each workflow’s project, as listed", "the agent may launch Factory Task in any repository"]) {
+      "Asked for: approving as asked grants them; uncheck them to leave them out", "Each workflow’s project, as listed", "the agent may launch Factory Task in any repository"]) {
       expect(text()).toContain(want);
     }
     expect(document.querySelector("[data-open-launch]")).not.toBeNull();

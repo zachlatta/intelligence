@@ -15,13 +15,12 @@ import (
 
 // show_agent_token: the review card for an agent approval token request (README, Agent approval
 // tokens). Like show_schedule it writes nothing and, while the request waits on the owner, returns
-// a presigned embedURL for the card to frame. Unlike a proposal's or a schedule's, that link only
-// shows the request: deciding it takes the owner's account password, typed into Intelligence's
-// own framed panel, which no tool result, host key, MCP token or agent token carries.
+// a presigned embedURL for the card to frame, whose panel the owner approves, narrows or denies
+// inline, as a proposal's or a schedule's, without the account password.
 
 func agentTokenMCPTools() []mcpTool {
 	return []mcpTool{
-		{"show_agent_token", "Show an agent approval token request in this account, by id or unique prefix, for the human to review: when an agent asked for a token (intelligence agent-token request), or the human asks what needs their input, call this for each request waiting on them (agent_approval_token_status.effective_status = 'pending'). Returns id, status (effective_status), needsDecision, agentTokenURL (the signed-in Intelligence page) and, while it waits and PUBLIC_URL is configured, a presigned embedURL so the MCP App card frames the request inline: who asked, why, the exact targets, actions and lifetime, and Approve, narrow or Deny. It changes nothing, and its result cannot decide: the panel takes the owner's account password, which only the human types, in Intelligence's own frame. Never ask the human for their password in the chat.", map[string]any{"type": "object", "additionalProperties": false, "required": []string{"id"}, "properties": map[string]any{"id": map[string]any{"type": "string", "maxLength": 36, "description": "agent_approval_token_status.id, or a unique prefix of it"}}}, map[string]any{"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}, mcpUIToolMeta()},
+		{"show_agent_token", "Show an agent approval token request in this account, by id or unique prefix, for the human to review: when an agent asked for a token (intelligence agent-token request), or the human asks what needs their input, call this for each request waiting on them (agent_approval_token_status.effective_status = 'pending'). Returns id, status (effective_status), needsDecision, agentTokenURL (the signed-in Intelligence page) and, while it waits and PUBLIC_URL is configured, a presigned embedURL so the MCP App card frames the request inline: who asked, why, the exact targets, actions and lifetime, and Approve, narrow or Deny, with everything the agent asked (launch and create included) checked for the human to uncheck or narrow. It changes nothing itself. Like show_schedule's, the panel decides inline, so leave the decision to the human: never approve a token for yourself or another agent.", map[string]any{"type": "object", "additionalProperties": false, "required": []string{"id"}, "properties": map[string]any{"id": map[string]any{"type": "string", "maxLength": 36, "description": "agent_approval_token_status.id, or a unique prefix of it"}}}, map[string]any{"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}, mcpUIToolMeta()},
 	}
 }
 

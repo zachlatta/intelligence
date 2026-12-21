@@ -195,15 +195,12 @@ func TestAgentTokenLaunchGrant(t *testing.T) {
 	if !strings.Contains(page, "restricts <b>launches only</b>") {
 		t.Error("the review does not say the launch repositories restrict launches only, not run decisions")
 	}
-	// The form leaves launch unchecked though it was asked for, and approving as asked grants nothing.
-	if strings.Contains(page, `value="launch" checked`) {
-		t.Error("the approve form starts with launch checked")
+	// The form starts with launch checked, as it was asked for, and approving as asked grants it.
+	if !strings.Contains(page, `value="launch" checked`) {
+		t.Error("the approve form does not start with the launch asked for checked")
 	}
-	if rec := approveToken(t, h, req.ID, `{}`); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "never granted implicitly") {
-		t.Fatalf("approve as asked of a launch-only request = %d %s, want 400", rec.Code, rec.Body)
-	}
-	if rec := approveToken(t, h, req.ID, `{"actions":["launch"]}`); rec.Code != http.StatusOK {
-		t.Fatalf("approve = %d %s", rec.Code, rec.Body)
+	if rec := approveToken(t, h, req.ID, `{}`); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"actions":["launch"]`) {
+		t.Fatalf("approve as asked of a launch-only request = %d %s, want launch granted", rec.Code, rec.Body)
 	}
 	token := claimed(t, h, key, req)
 
@@ -392,7 +389,7 @@ func TestAgentTokenCreateGrant(t *testing.T) {
 }
 
 // TestAgentTokenNoExpansion: a token granted only run decisions (as every token before launch and
-// create existed) can neither launch nor create, and approving a request as asked never adds them.
+// create existed) can neither launch nor create: approving a request as asked grants only what it asked for.
 func TestAgentTokenNoExpansion(t *testing.T) {
 	t.Parallel()
 	h, d := dbServer(t)
@@ -475,11 +472,8 @@ func TestAgentTokenCLILaunchAndCreate(t *testing.T) {
 		t.Fatalf("request row: %+v", res)
 	}
 	id := res.Rows[0][0].(string)
-	if rec := approveToken(t, h, id, `{}`); rec.Code != http.StatusBadRequest {
-		t.Fatalf("approve as asked of a launch and create request = %d %s, want 400", rec.Code, rec.Body)
-	}
-	if rec := approveToken(t, h, id, `{"actions":["launch","create"]}`); rec.Code != http.StatusOK {
-		t.Fatalf("approve = %d %s", rec.Code, rec.Body)
+	if rec := approveToken(t, h, id, `{}`); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"actions":["launch","create"]`) {
+		t.Fatalf("approve as asked of a launch and create request = %d %s, want both granted", rec.Code, rec.Body)
 	}
 	if code, out, errOut := cli("claim", id); code != 0 {
 		t.Fatalf("claim: %d %q %q", code, out, errOut)
@@ -606,10 +600,10 @@ func issueAgentTokenGranting(t *testing.T, h http.Handler, key, body, grant stri
 	return req.ID, claimed(t, h, key, req)
 }
 
-// TestAgentTokenLaunchAndCreateAreNeverImplicit: approving a request as asked grants the run
-// decisions it asked for and never launch or create, which the form leaves unchecked; naming them
-// grants them.
-func TestAgentTokenLaunchAndCreateAreNeverImplicit(t *testing.T) {
+// TestAgentTokenApprovesWhatWasAskedLaunchAndCreateIncluded: the approve form starts with every
+// action the agent asked for checked, launch and create included, and approving as asked grants
+// them all; the owner can still uncheck them to narrow the grant.
+func TestAgentTokenApprovesWhatWasAskedLaunchAndCreateIncluded(t *testing.T) {
 	t.Parallel()
 	h, _ := dbServer(t)
 	sendReport(t, h, wfReport())
@@ -617,17 +611,27 @@ func TestAgentTokenLaunchAndCreateAreNeverImplicit(t *testing.T) {
 	wf := fixedWorkflow(t, h)
 	req := requestAgentToken(t, h, key, `{"scope":"workflow","scopeValue":"`+wf+`","actions":["approve","launch","create"]}`)
 	page := get(t, h, "/agent-tokens", nil).Body.String()
-	if !strings.Contains(page, `value="approve" checked`) || strings.Contains(page, `value="launch" checked`) || strings.Contains(page, `value="create" checked`) {
-		t.Error("the approve form should start with approve checked and launch and create unchecked")
+	for _, a := range []string{"approve", "launch", "create"} {
+		if !strings.Contains(page, `value="`+a+`" checked`) {
+			t.Errorf("the approve form should start with %s, which was asked for, checked", a)
+		}
+	}
+	for _, a := range []string{"deny", "input"} {
+		if strings.Contains(page, `value="`+a+`" checked`) {
+			t.Errorf("the approve form starts with %s checked, which was not asked for", a)
+		}
+	}
+	if strings.Contains(page, "stay unchecked") {
+		t.Error("the page still says launch and create stay unchecked")
 	}
 	rec := approveToken(t, h, req.ID, `{}`)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"actions":["approve"]`) {
-		t.Fatalf("approve as asked = %d %s, want approve only", rec.Code, rec.Body)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"actions":["approve","launch","create"]`) {
+		t.Fatalf("approve as asked = %d %s, want approve, launch and create", rec.Code, rec.Body)
 	}
 	other := requestAgentToken(t, h, key, `{"scope":"workflow","scopeValue":"`+wf+`","actions":["approve","launch","create"]}`)
-	rec = approveToken(t, h, other.ID, `{"actions":["approve","launch","create"]}`)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"actions":["approve","launch","create"]`) {
-		t.Fatalf("approve naming launch and create = %d %s", rec.Code, rec.Body)
+	rec = approveToken(t, h, other.ID, `{"actions":["approve"]}`)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"actions":["approve"]`) {
+		t.Fatalf("approve narrowed to approve = %d %s", rec.Code, rec.Body)
 	}
 }
 

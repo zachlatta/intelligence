@@ -76,7 +76,7 @@
         </div></div>
         <div class="tok-row">
           <span class="meta">May</span>
-          {{$req := .RequestedActions}}{{range $a := $.AllActions}}<label class="check"{{if eq $a "launch"}} title="Start runs of exactly the selected workflows (a workflow or selected workflows scope), with the agent's input and repository, without asking you each time."{{else if eq $a "create"}} title="Make a new workflow definition. It starts no run, has no automatic trigger, is never the default, and this token cannot launch it."{{end}}><input type="checkbox" name="actions" value="{{$a}}"{{if and (ne $a "launch") (ne $a "create")}}{{range $req}}{{if eq . $a}} checked{{end}}{{end}}{{end}}>{{if eq $a "launch"}}<span class="grant-power">launch runs</span>{{else if eq $a "create"}}<span class="grant-power">create workflows</span>{{else}}{{$a}}{{end}}</label>{{end}}
+          {{$req := .RequestedActions}}{{range $a := $.AllActions}}<label class="check"{{if eq $a "launch"}} title="Start runs of exactly the selected workflows (a workflow or selected workflows scope), with the agent's input and repository, without asking you each time."{{else if eq $a "create"}} title="Make a new workflow definition. It starts no run, has no automatic trigger, is never the default, and this token cannot launch it."{{end}}><input type="checkbox" name="actions" value="{{$a}}"{{range $req}}{{if eq . $a}} checked{{end}}{{end}}>{{if eq $a "launch"}}<span class="grant-power">launch runs</span>{{else if eq $a "create"}}<span class="grant-power">create workflows</span>{{else}}{{$a}}{{end}}</label>{{end}}
           <label class="meta" for="ttl-{{.ID}}">for</label>
           <select id="ttl-{{.ID}}" name="ttl">
             <option value="" selected>{{ttlLabel .RequestedTTLSeconds}} (as asked)</option>
@@ -85,7 +85,7 @@
         </div>
         <div class="tok-row"><label class="meta" for="repos-{{.ID}}">Launch only in</label><input type="text" id="repos-{{.ID}}" name="launchRepos" value="{{join .RequestedLaunchRepos ", "}}" placeholder="empty: each workflow's project above (any repository for a matched one); or /path/of/checkout, github.com/owner/name, …" title="With launch: the only repositories runs it launches may work in, comma-separated. Empty: each workflow's project as listed, which for a matched project is any repository the host reports. It does not narrow approve, deny or input."></div>
         <p class="meta" data-launch-repos-note>This restricts <b>launches only</b>: runs the token starts must work in one of these repositories. Approve, deny and input still cover every run of the scope above, whatever repository it works in; to limit those to one repository, choose the One repository scope instead.</p>
-        <p class="meta">Launch and create stay unchecked even when the agent asked for them: they are granted only if you check them. A workflow the token creates is never one it can launch: grant that with a new token naming it.</p>
+        <p class="meta">Everything the agent asked for starts checked, launch and create included: uncheck any you do not grant before you approve. A workflow the token creates is never one it can launch: grant that with a new token naming it.</p>
         <div class="tok-row"><input type="text" name="note" placeholder="Optional note" aria-label="Note"></div>
         <div class="tok-acts"><button type="submit" class="btn sm primary" data-approve-token="{{.ID}}">Approve</button><button type="button" class="btn sm ghost" data-deny-token="{{.ID}}">Deny</button></div>
       </form>

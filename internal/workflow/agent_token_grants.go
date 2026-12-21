@@ -15,7 +15,8 @@ import (
 )
 
 // The launch and create grants of agent approval tokens (README, Agent approval tokens). Each is
-// its own action, granted only when the human names it (approving as asked never grants it). launch
+// its own action, granted when the human approves a request asking for it (the review checks it
+// as asked; the human may uncheck it). launch
 // starts runs of exactly the workflows the token selects, through the normal run start (its
 // validation, host and repository checks, capacity queue and sign-off steps), in the repositories
 // the human approved, once per idempotency key. create makes one new workflow definition through

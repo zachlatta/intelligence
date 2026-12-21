@@ -126,12 +126,13 @@ func inlineAttempts(t *testing.T, h http.Handler, id string) []string {
 
 // TestMCPShowAgentTokenNeedsTheOwnerToDecide: an agent asks for a token; show_agent_token gives
 // the chat a card whose signed panel shows exactly what was asked (who, why, the workflow by name
-// and id, the actions, the lifetime from approval) without cookies. Holding the tool's result is
-// not enough to decide: with the presigned link and the version but without the owner's account
-// password, nothing changes, from any origin or credential. The owner narrows the actions and
-// lifetime, confirms with the password and approves; widening is refused; the decision is the
-// same one-time claim and audit as on /agent-tokens; a repeat is refused.
-func TestMCPShowAgentTokenNeedsTheOwnerToDecide(t *testing.T) {
+// and id, the actions, the lifetime from approval) without cookies, and decides it inline like
+// the other mutations' panels: by native form post with the presigned link, never asking for the
+// account password again. Bearer credentials, a missing link, named cross-site origins, fetches
+// and JSON bodies decide nothing. The owner narrows the actions and lifetime and approves;
+// widening is refused; the decision is the same one-time claim and audit as on /agent-tokens; a
+// repeat is refused.
+func TestMCPShowAgentTokenDecidesInlineWithoutThePassword(t *testing.T) {
 	t.Parallel()
 	h, d := dbServerWithPublicURL(t, "https://intel.example.test")
 	sendReport(t, h, wfReport())
@@ -170,7 +171,7 @@ func TestMCPShowAgentTokenNeedsTheOwnerToDecide(t *testing.T) {
 	for _, want := range []string{`data-state="ready"`, `data-kind="agent_token"`, `data-theme="dark"`, "agent-helper", "host-1",
 		"Approve the &lt;b&gt;docs&lt;/b&gt; sign-offs while Zach is away", "Task from Intelligence", wf,
 		"approve", "Approve a waiting run’s sign-off step", "input", "Reply to a run’s ask", "8 hours from approval",
-		`type="password"`, `name="password"`, `autocomplete="current-password"`,
+		`value="approve" checked`, `value="input" checked`,
 		`formaction="/embed/form/agent-tokens/` + req.ID + `/approve"`, `formaction="/embed/form/agent-tokens/` + req.ID + `/deny"`} {
 		if !strings.Contains(body, want) {
 			t.Errorf("agent token panel missing %q", want)
@@ -179,7 +180,8 @@ func TestMCPShowAgentTokenNeedsTheOwnerToDecide(t *testing.T) {
 	if version == "" {
 		t.Fatalf("agent token panel has no data-version: %s", body)
 	}
-	for _, unwanted := range []string{"<b>docs</b>", req.ClaimSecret, "iaptc_", `value="deny"`, `value="30d"`, `value="all"`} {
+	for _, unwanted := range []string{"<b>docs</b>", req.ClaimSecret, "iaptc_", `value="deny"`, `value="30d"`, `value="all"`,
+		`type="password"`, `name="password"`, "Too many wrong passwords"} {
 		if strings.Contains(body, unwanted) {
 			t.Errorf("agent token panel has %q (it may only keep or narrow what was asked)", unwanted)
 		}
@@ -192,29 +194,24 @@ func TestMCPShowAgentTokenNeedsTheOwnerToDecide(t *testing.T) {
 		}
 		return f
 	}
-	// What the MCP result alone gives (the link and the version), from any origin or credential,
-	// decides nothing.
+	// Bearer credentials, a missing link, named cross-site origins, fetches and JSON bodies decide
+	// nothing.
 	mainCookie := signInAs(t, h)
 	for name, tc := range map[string]struct {
 		form    url.Values
 		headers map[string]string
 		want    int
-		err     string
 	}{
-		"no password":       {form(nil), opaqueForm, http.StatusSeeOther, "bad_password"},
-		"wrong password":    {form(url.Values{"password": {"not the password"}}), opaqueForm, http.StatusSeeOther, "bad_password"},
-		"MCP token as pw":   {form(url.Values{"password": {token}}), opaqueForm, http.StatusSeeOther, "bad_password"},
-		"host key as pw":    {form(url.Values{"password": {key}}), opaqueForm, http.StatusSeeOther, "bad_password"},
-		"bearer MCP token":  {form(url.Values{"password": {testPassword}}), map[string]string{"Authorization": "Bearer " + token, "Content-Type": "application/x-www-form-urlencoded", "Origin": "null"}, http.StatusUnauthorized, ""},
-		"bearer host key":   {form(url.Values{"password": {testPassword}}), map[string]string{"Authorization": "Bearer " + key, "Content-Type": "application/x-www-form-urlencoded", "Origin": "null"}, http.StatusUnauthorized, ""},
-		"no link token":     {url.Values{"version": {version}, "password": {testPassword}}, opaqueForm, http.StatusUnauthorized, ""},
-		"named cross-site":  {form(url.Values{"password": {testPassword}}), map[string]string{"Content-Type": "application/x-www-form-urlencoded", "Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate"}, http.StatusForbidden, ""},
-		"fetch, not a form": {form(url.Values{"password": {testPassword}}), map[string]string{"Content-Type": "application/x-www-form-urlencoded", "Origin": "null", "Sec-Fetch-Mode": "cors"}, http.StatusForbidden, ""},
-		"JSON body":         {form(url.Values{"password": {testPassword}}), map[string]string{"Content-Type": "application/json", "Origin": "null"}, http.StatusForbidden, ""},
+		"bearer MCP token":  {form(nil), map[string]string{"Authorization": "Bearer " + token, "Content-Type": "application/x-www-form-urlencoded", "Origin": "null"}, http.StatusUnauthorized},
+		"bearer host key":   {form(nil), map[string]string{"Authorization": "Bearer " + key, "Content-Type": "application/x-www-form-urlencoded", "Origin": "null"}, http.StatusUnauthorized},
+		"no link token":     {url.Values{"version": {version}}, opaqueForm, http.StatusUnauthorized},
+		"forged link token": {url.Values{"version": {version}, "token": {tok + "x"}}, opaqueForm, http.StatusUnauthorized},
+		"named cross-site":  {form(nil), map[string]string{"Content-Type": "application/x-www-form-urlencoded", "Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate"}, http.StatusForbidden},
+		"fetch, not a form": {form(nil), map[string]string{"Content-Type": "application/x-www-form-urlencoded", "Origin": "null", "Sec-Fetch-Mode": "cors"}, http.StatusForbidden},
+		"JSON body":         {form(nil), map[string]string{"Content-Type": "application/json", "Origin": "null"}, http.StatusForbidden},
 	} {
-		code, q := decideInline(t, h, req.ID, "approve", tc.form, tc.headers)
-		if code != tc.want || (tc.err != "" && q.Get("err") != tc.err) {
-			t.Errorf("%s: %d %v, want %d err=%s", name, code, q, tc.want, tc.err)
+		if code, q := decideInline(t, h, req.ID, "approve", tc.form, tc.headers); code != tc.want {
+			t.Errorf("%s: %d %v, want %d", name, code, q, tc.want)
 		}
 	}
 	// No JSON or main-API route decides with the presigned link, and the MCP has no decision tool.
@@ -224,8 +221,8 @@ func TestMCPShowAgentTokenNeedsTheOwnerToDecide(t *testing.T) {
 		}
 	}
 	withMainCookie := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { r.AddCookie(mainCookie); anon(h).ServeHTTP(w, r) })
-	if r := call(t, withMainCookie, "POST", "/embed/form/agent-tokens/"+req.ID+"/approve", form(nil).Encode(), opaqueForm); r.Code == http.StatusSeeOther && strings.Contains(r.Header().Get("Location"), "decided=") {
-		t.Errorf("a main session cookie decided inline without the password: %s", r.Header().Get("Location"))
+	if r := call(t, withMainCookie, "POST", "/embed/form/agent-tokens/"+req.ID+"/approve", url.Values{"version": {version}}.Encode(), opaqueForm); r.Code == http.StatusSeeOther && strings.Contains(r.Header().Get("Location"), "decided=") {
+		t.Errorf("a main session cookie decided inline without the presigned link: %s", r.Header().Get("Location"))
 	}
 	for _, tool := range []string{"approve_agent_token", "decide_agent_token"} {
 		if strings.Contains(mcpRaw(t, h, token, "tools/list", nil), `"`+tool+`"`) {
@@ -239,14 +236,13 @@ func TestMCPShowAgentTokenNeedsTheOwnerToDecide(t *testing.T) {
 		t.Fatalf("claim after refused decisions = %d, want 202", code)
 	}
 
-	// Widening is refused, with the password.
+	// Widening is refused.
 	for name, extra := range map[string]url.Values{
 		"an action not asked": {"actions": {"approve", "deny"}},
 		"a longer lifetime":   {"ttl": {"30d"}},
 		"every run":           {"scope": {"all"}},
 		"another workflow":    {"scope": {"workflow"}, "scopeValue": {otherWorkflow(t, h)}},
 	} {
-		extra.Set("password", testPassword)
 		code, q := decideInline(t, h, req.ID, "approve", form(extra), opaqueForm)
 		if code != http.StatusSeeOther || q.Get("err") != "too_wide" {
 			t.Errorf("approve with %s = %d %v, want err=too_wide", name, code, q)
@@ -257,8 +253,8 @@ func TestMCPShowAgentTokenNeedsTheOwnerToDecide(t *testing.T) {
 		t.Errorf("panel does not say why it refused: %s", b)
 	}
 
-	// The owner narrows to input for one hour, confirms and approves.
-	code, q := decideInline(t, h, req.ID, "approve", form(url.Values{"password": {testPassword}, "actions": {"input"}, "ttl": {"1h"}, "note": {"Docs only"}, "theme": {"dark"}}), opaqueForm)
+	// The owner narrows to input for one hour and approves, with no password.
+	code, q := decideInline(t, h, req.ID, "approve", form(url.Values{"actions": {"input"}, "ttl": {"1h"}, "note": {"Docs only"}, "theme": {"dark"}}), opaqueForm)
 	if code != http.StatusSeeOther || q.Get("decided") != "approve" || q.Get("theme") != "dark" || q.Get("token") != tok {
 		t.Fatalf("approve = %d %v", code, q)
 	}
@@ -274,8 +270,8 @@ func TestMCPShowAgentTokenNeedsTheOwnerToDecide(t *testing.T) {
 	for _, a := range inlineAttempts(t, h, req.ID) {
 		counts[a]++
 	}
-	// Three wrong passwords; no password (twice) and four widenings refused; one approval.
-	if counts["approve:bad_password"] != 3 || counts["approve:refused"] != 6 || counts["approve:approved"] != 1 || len(counts) != 3 {
+	// Four widenings refused; one approval.
+	if counts["approve:refused"] != 4 || counts["approve:approved"] != 1 || len(counts) != 2 {
 		t.Errorf("inline attempts = %v", counts)
 	}
 
@@ -286,8 +282,8 @@ func TestMCPShowAgentTokenNeedsTheOwnerToDecide(t *testing.T) {
 			t.Errorf("panel after approval missing %q", want)
 		}
 	}
-	if strings.Contains(body, `name="password"`) {
-		t.Errorf("panel after approval still asks for the password")
+	if strings.Contains(body, `id="decide-form"`) {
+		t.Errorf("panel after approval still offers a decision")
 	}
 	after := showAgentToken(t, h, token, req.ID)
 	if after.Status != "approved" || after.NeedsDecision || after.EmbedURL != "" {
@@ -295,10 +291,10 @@ func TestMCPShowAgentTokenNeedsTheOwnerToDecide(t *testing.T) {
 	}
 
 	// A repeat is refused; the token comes only from the one-time claim, as before.
-	if code, q := decideInline(t, h, req.ID, "approve", form(url.Values{"password": {testPassword}}), opaqueForm); code != http.StatusSeeOther || q.Get("err") != "changed" {
+	if code, q := decideInline(t, h, req.ID, "approve", form(nil), opaqueForm); code != http.StatusSeeOther || q.Get("err") != "changed" {
 		t.Errorf("repeated approve = %d %v, want err=changed", code, q)
 	}
-	if code, q := decideInline(t, h, req.ID, "deny", form(url.Values{"password": {testPassword}}), opaqueForm); code != http.StatusSeeOther || q.Get("err") != "changed" {
+	if code, q := decideInline(t, h, req.ID, "deny", form(nil), opaqueForm); code != http.StatusSeeOther || q.Get("err") != "changed" {
 		t.Errorf("deny after approve = %d %v, want err=changed", code, q)
 	}
 	code, agentToken := claimAgentToken(t, h, key, req.ID, req.ClaimSecret)
@@ -357,7 +353,7 @@ func TestAgentTokenInlineDenyNarrowRunAndStale(t *testing.T) {
 	if !strings.Contains(body, "Every run") {
 		t.Errorf("panel misses the scope: %s", body)
 	}
-	code, q := decideInline(t, h, denied.ID, "deny", url.Values{"token": {extractEmbedToken(t, s.EmbedURL)}, "version": {v}, "password": {testPassword}, "note": {"Too broad"}}, opaqueForm)
+	code, q := decideInline(t, h, denied.ID, "deny", url.Values{"token": {extractEmbedToken(t, s.EmbedURL)}, "version": {v}, "note": {"Too broad"}}, opaqueForm)
 	if code != http.StatusSeeOther || q.Get("decided") != "deny" {
 		t.Fatalf("deny = %d %v", code, q)
 	}
@@ -378,7 +374,7 @@ func TestAgentTokenInlineDenyNarrowRunAndStale(t *testing.T) {
 	if r := call(t, h, http.MethodPost, "/api/agent-tokens/"+elsewhere.ID+"/approve", `{"actions":["deny"]}`, sameOriginFetch); r.Code != http.StatusOK {
 		t.Fatalf("browser approve = %d %s", r.Code, r.Body)
 	}
-	code, q = decideInline(t, h, elsewhere.ID, "approve", url.Values{"token": {extractEmbedToken(t, s.EmbedURL)}, "version": {v}, "password": {testPassword}}, opaqueForm)
+	code, q = decideInline(t, h, elsewhere.ID, "approve", url.Values{"token": {extractEmbedToken(t, s.EmbedURL)}, "version": {v}}, opaqueForm)
 	if code != http.StatusSeeOther || q.Get("err") != "changed" {
 		t.Fatalf("inline approve after a browser decision = %d %v", code, q)
 	}
@@ -394,7 +390,7 @@ func TestAgentTokenInlineDenyNarrowRunAndStale(t *testing.T) {
 	all := requestAgentToken(t, h, key, `{"scope":"all","actions":["approve","deny","input"],"ttl":"7d"}`)
 	s = showAgentToken(t, h, token, all.ID)
 	_, v = agentTokenPanel(t, h, s.EmbedURL)
-	code, q = decideInline(t, h, all.ID, "approve", url.Values{"token": {extractEmbedToken(t, s.EmbedURL)}, "version": {v}, "password": {testPassword},
+	code, q = decideInline(t, h, all.ID, "approve", url.Values{"token": {extractEmbedToken(t, s.EmbedURL)}, "version": {v},
 		"scope": {"run"}, "scopeValue": {run}, "actions": {"approve", "deny"}}, opaqueForm)
 	if code != http.StatusSeeOther || q.Get("decided") != "approve" {
 		t.Fatalf("narrow to a run = %d %v", code, q)
@@ -410,7 +406,7 @@ func TestAgentTokenInlineDenyNarrowRunAndStale(t *testing.T) {
 	if _, err := d.Owner.Exec(t.Context(), `UPDATE agent_approval_tokens SET request_expires_at = now() - interval '1 minute' WHERE id = $1`, late.ID); err != nil {
 		t.Fatal(err)
 	}
-	code, q = decideInline(t, h, late.ID, "approve", url.Values{"token": {extractEmbedToken(t, s.EmbedURL)}, "version": {v}, "password": {testPassword}}, opaqueForm)
+	code, q = decideInline(t, h, late.ID, "approve", url.Values{"token": {extractEmbedToken(t, s.EmbedURL)}, "version": {v}}, opaqueForm)
 	if code != http.StatusSeeOther || q.Get("decided") != "" {
 		t.Errorf("approve of an expired request = %d %v", code, q)
 	}
@@ -431,11 +427,10 @@ func TestAgentTokenInlineDenyNarrowRunAndStale(t *testing.T) {
 	}
 }
 
-// TestAgentTokenInlineRefusesOtherAccountsAndStopsGuessing: another account's MCP token cannot
-// show the request; a link signed for another account opens nothing and decides nothing, even
-// with that account's password; after five wrong passwords the account's inline panels refuse
-// every decision for a while, the right password included.
-func TestAgentTokenInlineRefusesOtherAccountsAndStopsGuessing(t *testing.T) {
+// TestAgentTokenInlineRefusesOtherAccounts: another account's MCP token cannot show the request;
+// a link signed for another account opens nothing and decides nothing; and wrong passwords typed
+// into the sign-off panel never lock the agent token panel, which asks for no password.
+func TestAgentTokenInlineRefusesOtherAccounts(t *testing.T) {
 	t.Parallel()
 	h, _ := dbServerWithPublicURL(t, "https://intel.example.test")
 	sendReport(t, h, wfReport())
@@ -460,7 +455,7 @@ func TestAgentTokenInlineRefusesOtherAccountsAndStopsGuessing(t *testing.T) {
 	if b, _ := agentTokenPanel(t, h, "https://intel.example.test/embed/agent-tokens/"+req.ID+"?token="+url.QueryEscape(forged)); !strings.Contains(b, `data-state="not-found"`) {
 		t.Errorf("another account's link opened the request: %s", b)
 	}
-	if code, q := decideInline(t, h, req.ID, "approve", url.Values{"token": {forged}, "version": {v}, "password": {testPassword}}, opaqueForm); code == http.StatusSeeOther && q.Get("decided") != "" {
+	if code, q := decideInline(t, h, req.ID, "approve", url.Values{"token": {forged}, "version": {v}}, opaqueForm); code == http.StatusSeeOther && q.Get("decided") != "" {
 		t.Errorf("another account's link decided: %v", q)
 	}
 	// A schedule's or proposal's signature opens no agent token panel.
@@ -471,26 +466,19 @@ func TestAgentTokenInlineRefusesOtherAccountsAndStopsGuessing(t *testing.T) {
 		t.Errorf("an agent token signature opened a schedule panel")
 	}
 
-	form := url.Values{"token": {tok}, "version": {v}}
+	if status, _, _, _, _, _, _ := agentTokenState(t, h, req.ID); status != "pending" {
+		t.Fatalf("another account's link decided: %s", status)
+	}
+	// Wrong passwords typed into the sign-off panel never lock the agent token panel, which asks
+	// for none: the account's own link still decides.
 	for range workflow.MaxAgentTokenInlinePasswordFailures {
-		form.Set("password", "guess")
-		if _, q := decideInline(t, h, req.ID, "approve", form, opaqueForm); q.Get("err") != "bad_password" {
-			t.Fatalf("guess = %v", q)
+		if _, err := ts.d.Owner.Exec(t.Context(), `INSERT INTO agent_token_inline_attempts (token_id, account_id, action, outcome, detail, at)
+			VALUES ($1, $2, 'approve', 'bad_password', '', now())`, req.ID, ts.acct.ID); err != nil {
+			t.Fatal(err)
 		}
 	}
-	form.Set("password", testPassword)
-	if _, q := decideInline(t, h, req.ID, "approve", form, opaqueForm); q.Get("err") != "locked" {
-		t.Fatalf("after %d wrong passwords = %v, want err=locked", workflow.MaxAgentTokenInlinePasswordFailures, q)
-	}
-	if status, _, _, _, _, _, _ := agentTokenState(t, h, req.ID); status != "pending" {
-		t.Fatalf("a locked panel decided: %s", status)
-	}
-	if b, _ := agentTokenPanel(t, h, s.EmbedURL+"&err=locked"); !strings.Contains(b, "Too many wrong passwords") {
-		t.Errorf("locked panel does not say why")
-	}
-	// The signed-in page still decides.
-	if r := call(t, h, http.MethodPost, "/api/agent-tokens/"+req.ID+"/deny", `{}`, sameOriginFetch); r.Code != http.StatusOK {
-		t.Errorf("browser deny while inline is locked = %d", r.Code)
+	if code, q := decideInline(t, h, req.ID, "approve", url.Values{"token": {tok}, "version": {v}}, opaqueForm); code != http.StatusSeeOther || q.Get("decided") != "approve" {
+		t.Fatalf("approve after earlier wrong passwords = %d %v", code, q)
 	}
 }
 
@@ -510,7 +498,7 @@ func TestAgentTokenInlineFailsClosedOnUnknownPermissions(t *testing.T) {
 	// Empty, the new column changes nothing that is shown.
 	s := showAgentToken(t, h, token, req.ID)
 	body, _ := agentTokenPanel(t, h, s.EmbedURL)
-	if strings.Contains(body, "cannot show") || !strings.Contains(body, `name="password"`) {
+	if strings.Contains(body, "cannot show") || !strings.Contains(body, `/approve"`) {
 		t.Fatalf("an empty unknown column blocked the panel: %s", body)
 	}
 	if _, err := d.Owner.Exec(t.Context(), `UPDATE agent_approval_tokens SET requested_launch_workflow_ids = ARRAY['99999999-8888-7777-6666-555555555555']::uuid[] WHERE id = $1`, req.ID); err != nil {
@@ -520,7 +508,7 @@ func TestAgentTokenInlineFailsClosedOnUnknownPermissions(t *testing.T) {
 	if !strings.Contains(body, "cannot show") || !strings.Contains(body, "requested_launch_workflow_ids") || strings.Contains(body, `/approve"`) {
 		t.Fatalf("panel with an unknown permission: %s", body)
 	}
-	form := url.Values{"token": {extractEmbedToken(t, s.EmbedURL)}, "version": {v}, "password": {testPassword}}
+	form := url.Values{"token": {extractEmbedToken(t, s.EmbedURL)}, "version": {v}}
 	if code, q := decideInline(t, h, req.ID, "approve", form, opaqueForm); code != http.StatusSeeOther || q.Get("err") != "unfamiliar" {
 		t.Fatalf("approve with an unknown permission = %d %v", code, q)
 	}
@@ -588,18 +576,30 @@ func mcpAppAgentTokenFields(t *testing.T) []string {
 }
 
 // An agent asked what needs the owner's input must find agent token requests and show each with
-// show_agent_token, and know that its link cannot decide.
+// show_agent_token, and know that only the human decides it, in the card, without a password.
 func TestMCPGuidesShowingAgentTokensThroughShowAgentToken(t *testing.T) {
 	t.Parallel()
 	guide := ownerInputGuide("https://intel.example.test")
-	for _, want := range []string{"show_agent_token", "agent_approval_token_status", "effective_status = 'pending'", "/agent-tokens#token-<id>", "password"} {
+	for _, want := range []string{"show_agent_token", "agent_approval_token_status", "effective_status = 'pending'", "/agent-tokens#token-<id>"} {
 		if !strings.Contains(guide, want) {
 			t.Errorf("owner-input guide missing %q", want)
 		}
 	}
-	for _, want := range []string{"show_agent_token", "account password"} {
+	for _, want := range []string{"show_agent_token"} {
 		if !strings.Contains(mcpInstructions, want) {
 			t.Errorf("MCP instructions missing %q", want)
+		}
+	}
+	for name, text := range map[string]string{"owner-input guide": guide, "MCP instructions": mcpInstructions, "MCP readme": mcpReadme} {
+		for _, line := range strings.Split(text, "\n") {
+			if strings.Contains(line, "agent token") && strings.Contains(line, "password") {
+				t.Errorf("%s still says agent token requests take a password: %s", name, line)
+			}
+		}
+	}
+	for _, tool := range agentTokenMCPTools() {
+		if strings.Contains(tool.Description, "password") {
+			t.Errorf("%s description still mentions a password: %s", tool.Name, tool.Description)
 		}
 	}
 	if !strings.Contains(mcpReadme, "`show_agent_token`") {
@@ -641,8 +641,8 @@ func TestMCPOwnerInputAgentTokensQueryRuns(t *testing.T) {
 // TestMCPAgentTokenBrowser runs testdata/mcp_agent_token_browser.py in headless Chromium against
 // synthetic requests: an MCP Apps host renders show_agent_token's card, which frames the panel
 // without login or cookies, both with allow-same-origin and in T3 Code's opaque-origin sandbox
-// behind a PDW-style tool-name prefix. Only the owner's password decides: the MCP result alone,
-// no password or a wrong one change nothing; the owner narrows and approves, and denies; a
+// behind a PDW-style tool-name prefix. The panel opens with every action asked checked and no
+// password field; a fetch of its form changes nothing; the owner narrows and approves, and denies; a
 // decision made on /agent-tokens, an ended request and a server without an embed origin show as
 // such. Skipped unless MCP_APP_BROWSER_OUT is set (What's New captures its screenshots).
 func TestMCPAgentTokenBrowser(t *testing.T) {

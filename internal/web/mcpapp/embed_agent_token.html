@@ -56,7 +56,7 @@
       <dt>For</dt><dd>{{.Asked.Lifetime}}</dd>
     </dl>
     {{template "agent-token-open-launch" .Asked}}
-    <p class="muted">A token never decides proposals, never changes an existing workflow, never issues secrets or approves tokens, never answers a run waiting on secrets, and never retries, cancels or moves a run. It starts runs only with <b>launch</b> and adds workflows only with <b>create</b>, and only if you check them.</p>
+    <p class="muted">A token never decides proposals, never changes an existing workflow, never issues secrets or approves tokens, never answers a run waiting on secrets, and never retries, cancels or moves a run. It starts runs only with <b>launch</b> and adds workflows only with <b>create</b>, and only while they stay checked.</p>
   </section>
   {{with .Granted}}
   <section class="substance grant" aria-label="What was granted">
@@ -88,7 +88,7 @@
       <label class="muted" for="ttl">for</label>
       <select id="ttl" name="ttl"><option value="" selected>{{.Asked.Lifetime}}</option>{{range .TTLChoices}}<option value="{{.Value}}">{{.Label}} from approval</option>{{end}}</select>
     </div>
-    {{if or .Asked.Launch .Asked.Create}}<p class="muted">Launch and create stay off unless you check them: approving as asked never grants them.</p>{{end}}
+    {{if or .Asked.Launch .Asked.Create}}<p class="muted">Everything the agent asked for is checked, <b>launch</b> and <b>create</b> included: uncheck any you do not grant.</p>{{end}}
     {{if eq .Asked.Scope "workflows"}}
     <input type="hidden" name="workflowsShown" value="1">
     <div class="narrow-row">
@@ -115,14 +115,10 @@
     {{end}}
     <div class="narrow-row"><input class="grow" type="text" name="note" maxlength="2000" placeholder="Optional note for the record" aria-label="Note"></div>
     <div class="confirm">
-      <div class="field">
-        <label for="password">Your Intelligence password, to confirm it is you ({{.Username}})</label>
-        <input id="password" type="password" name="password" autocomplete="current-password" required>
-      </div>
       {{if not .Unfamiliar}}<button type="submit" class="primary" data-action="approve" formaction="/embed/form/agent-tokens/{{.TokenID}}/approve">Approve</button>{{end}}
       <button type="submit" class="danger" data-action="deny" formaction="/embed/form/agent-tokens/{{.TokenID}}/deny">Deny</button>
     </div>
-    <p class="muted">Only you decide: the chat, the agent that asked and this card’s link cannot. Never paste your password into the chat.</p>
+    <p class="muted">Approving grants exactly what is checked above, for {{.Username}}’s account.</p>
   </form>
   {{end}}
 {{end}}

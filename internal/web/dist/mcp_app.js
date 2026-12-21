@@ -991,7 +991,7 @@ WHERE t.id = '$ID' LIMIT 1`;
       if (state.status && str(state.status.effective_status) !== "pending")
         return checked + "Revoke it or see what the agent did with it in Intelligence.";
       if (embedState === "ready")
-        return checked + "Only you can decide, with your Intelligence password in the panel below; this chat and the agent cannot.";
+        return checked + "Only you can decide, in the panel below: everything the agent asked is checked; uncheck any you do not grant.";
       return checked + "Decide it in Intelligence; this card cannot decide anything.";
     }
     if (state.target?.kind === "schedule") {
@@ -1125,7 +1125,7 @@ WHERE t.id = '$ID' LIMIT 1`;
       block(card, "What it may do", agentTokenActionsText(strings(d.requested_actions)), "prose");
       agentTokenGrantFields(card, d, str(d.requested_scope), strings(d.requested_actions), strings(d.requested_launch_repos), false);
       if (strings(d.requested_actions).some((a) => a === "launch" || a === "create")) {
-        field(card, "Launch, create", "Off unless the owner checks them: approving as asked never grants them");
+        field(card, "Launch, create", "Asked for: approving as asked grants them; uncheck them to leave them out");
       }
       if (str(d.status) === "approved") {
         const granted = el("section", "prefill");

@@ -198,14 +198,13 @@ describe("mcp_embed.ts", () => {
     expect(JSON.parse(String(calls[0]!.init?.body))).toEqual({ version: "1766145600123456" });
     expect(posted).toContainEqual({ type: "intelligence:embed-decided", scheduleId: SCHEDULE_ID, decision: "approve" });
   });
-  test("an agent token panel never fetches or reads its password: it submits natively once and reports a decision", async () => {
+  test("an agent token panel never fetches: it submits natively once and reports a decision", async () => {
     const id = "44444444-5555-4666-8777-888888888888";
     const html = (decided: string) => `<body>
       <div id="embed" class="panel" data-kind="agent_token" data-state="ready" data-agent-token-id="${id}" data-version="abc" data-status="pending" data-decided="${decided}">
         <form id="decide-form" method="POST" action="/embed/form/agent-tokens/${id}/deny">
           <input type="hidden" name="token" value="${EMBED_TOKEN}">
           <input type="hidden" name="theme" value="">
-          <input id="password" type="password" name="password" value="secret-typed-by-owner">
           <button type="submit" data-action="approve" formaction="/embed/form/agent-tokens/${id}/approve">Approve</button>
           <button type="submit" data-action="deny" formaction="/embed/form/agent-tokens/${id}/deny">Deny</button>
         </form>
@@ -231,7 +230,6 @@ describe("mcp_embed.ts", () => {
     expect(second.defaultPrevented).toBe(true);
     await tick();
     expect(fetched).toBe(0);
-    expect(JSON.stringify(posted)).not.toContain("secret-typed-by-owner");
     // A command over postMessage decides nothing.
     window.dispatchEvent(new MessageEvent("message", { source: window.parent, data: { type: "intelligence:embed-approve", password: "x" } }));
     await tick();

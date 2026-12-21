@@ -12,7 +12,6 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/zachlatta/intelligence/internal/accounts"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -21,17 +20,13 @@ import (
 // actions and lifetime) and decides it inside the chat.
 //
 // Its presigned link is signed as a proposal's or a schedule's is (scope "agent_token": one
-// account, one request, 24 hours, dies with a password change), but here the link only shows the
-// request. The link travels through the MCP result that the model, the host and any agent sharing
-// the session can read, and an agent must never be able to approve a token for itself, so every
-// decision also takes the account password, typed by the owner into this frame (Intelligence's own
-// origin, or an opaque one: either way the card around it cannot read it) and sent by a native
-// form post that no script reads. A decision names the version of the request the panel showed,
-// may only keep or narrow what was asked, and is refused for a request holding a permission this
-// panel does not know. Wrong passwords are counted in agent_token_inline_attempts, together with
-// the sign-off panel's (workflow.InlinePasswordFailures): past MaxAgentTokenInlinePasswordFailures in
-// AgentTokenInlineFailureWindow, the account's inline panels take no decision (the signed-in pages
-// still do).
+// account, one request, 24 hours, dies with a password change), and like theirs it decides inline
+// without asking for the account password again: the owner approves, narrows or denies it in the
+// chat as any other mutation. A decision is a native form post (same origin, or the opaque origin
+// of a nested sandbox; never a fetch, a JSON body, a bearer credential or a named cross-site
+// origin), names the version of the request the panel showed, may only keep or narrow what was
+// asked, and is refused for a request holding a permission this panel does not know. Every
+// decision tried is recorded in agent_token_inline_attempts.
 
 const embedScopeAgentToken = "agent_token"
 
@@ -58,8 +53,9 @@ var agentTokenActionText = map[string]string{
 	workflow.AgentTokenCreate:  "Create a new workflow (never starts a run, turns on a trigger or changes a default)",
 }
 
-// embedAgentTokenAction is one action; Default says whether the panel checks it as it opens
-// (the run decisions do; launch and create never do).
+// embedAgentTokenAction is one action; Default says whether the panel checks it as it opens:
+// every action asked for that the panel knows, launch and create included, so approving as it
+// opens grants what was asked, and the owner unchecks any to leave it out.
 type embedAgentTokenAction struct {
 	Name, Text string
 	Default    bool
@@ -168,7 +164,7 @@ func (a *app) embedAgentTokenGrantView(r *http.Request, v viewer, scope, value s
 			text = "A permission this panel does not know"
 		}
 		runAction := slices.Contains(workflow.AgentTokenRunActions, act)
-		g.Actions = append(g.Actions, embedAgentTokenAction{Name: act, Text: text, Default: runAction})
+		g.Actions = append(g.Actions, embedAgentTokenAction{Name: act, Text: text, Default: ok})
 		if runAction {
 			g.RunActions = append(g.RunActions, act)
 		}
@@ -355,10 +351,6 @@ func (a *app) embedAgentTokenChoices(r *http.Request, v viewer, t workflow.Agent
 
 func agentTokenEmbedError(code string) string {
 	switch code {
-	case "bad_password":
-		return "Enter your Intelligence password to decide: it was missing or wrong."
-	case "locked":
-		return "Too many wrong passwords. Wait 15 minutes, or decide it in Intelligence."
 	case "changed":
 		return "This request changed since you read it: it may have been decided elsewhere. Here it is as it is now."
 	case "too_wide":
@@ -372,11 +364,11 @@ func agentTokenEmbedError(code string) string {
 }
 
 // embedFormDecideAgentToken: POST /embed/form/agent-tokens/{id}/approve or /deny, a native form
-// post from the panel with the presigned token, the version shown, the owner's password and any
-// narrowing (scope, scopeValue, actions, workflows, launchRepos, ttl; each *Shown field says the
-// panel showed that choice, so an empty one is the owner's) and note, answered with a 303 back to
-// the panel.
-// There is deliberately no JSON route: no script handles the password.
+// post from the panel with the presigned token, the version shown and any narrowing (scope,
+// scopeValue, actions, workflows, launchRepos, ttl; each *Shown field says the panel showed that
+// choice, so an empty one is the owner's) and note, answered with a 303 back to the panel. Like
+// the other mutations' panels it never asks for the account password: the presigned link, the
+// native-form origin checks and the version shown are what it takes.
 func (a *app) embedFormDecideAgentToken(action string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -409,31 +401,6 @@ func (a *app) embedFormDecideAgentToken(action string) http.HandlerFunc {
 			if err := a.wf.RecordAgentTokenInlineAttempt(ctx, v.acct.ID, id, action, outcome, detail); err != nil {
 				log.Printf("agent token %s: record inline %s attempt: %v", id, action, err)
 			}
-		}
-		failures, err := a.wf.InlinePasswordFailures(ctx, v.acct.ID, a.cfg.Now().Add(-workflow.AgentTokenInlineFailureWindow))
-		if err != nil {
-			http.Error(w, "could not check the decision", http.StatusInternalServerError)
-			return
-		}
-		if failures >= workflow.MaxAgentTokenInlinePasswordFailures {
-			record("locked", "too many wrong passwords")
-			back("err", "locked")
-			return
-		}
-		password := r.PostForm.Get("password")
-		if password == "" {
-			record("refused", "no password")
-			back("err", "bad_password")
-			return
-		}
-		if _, err := a.store.Authenticate(ctx, v.acct.Username, password); err != nil {
-			if !errors.Is(err, accounts.ErrBadCredentials) {
-				http.Error(w, "could not check the password", http.StatusInternalServerError)
-				return
-			}
-			record("bad_password", "")
-			back("err", "bad_password")
-			return
 		}
 		decision := workflow.AgentTokenInlineDecision{
 			Version:       r.PostForm.Get("version"),

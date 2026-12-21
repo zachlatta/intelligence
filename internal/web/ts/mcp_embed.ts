@@ -3,10 +3,10 @@
 // App card.
 //
 // An agent token request's panel (/embed/agent-tokens/{id}, data-kind="agent_token") decides only by
-// its native form post, carrying the owner's password: this script never reads that form's fields
-// and never submits it, it only stops a second submission and tells the card a decision was made.
-// A run's sign-off panel (/embed/signoffs/{run}, data-kind="signoff") is the same: its Approve
-// sign-off and Reply forms each carry the owner's password, and this script never reads them.
+// its native form post (no password, like the other panels): this script never reads that form's
+// fields and never submits it, it only stops a second submission and tells the card a decision was
+// made. A run's sign-off panel (/embed/signoffs/{run}, data-kind="signoff") is the same: its
+// Approve sign-off and Reply forms each carry the owner's password, and this script never reads them.
 //
 // Security boundary: this script never accepts approve/reject commands over postMessage.
 // Only direct user clicks in this document call /embed/api/* (or submit /embed/form/* in

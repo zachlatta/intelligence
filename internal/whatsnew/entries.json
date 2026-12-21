@@ -1,5 +1,13 @@
 [
   {
+    "id": "agent-token-requests-approve-as-asked",
+    "released": "2026-12-21",
+    "title": "Agent token requests: everything asked starts checked, and no password in the chat",
+    "summary": "When an agent asks for a token, Agent tokens and its show_agent_token card in a chat now start with everything it asked for checked, launch runs and create workflows included, so an agent managing a scoped task can start its Factory Tasks once you approve. Uncheck or narrow anything before you approve. In the chat card you approve, narrow or deny inline like other changes, without typing your Intelligence password.",
+    "media": "agent-token-requests-approve-as-asked.png",
+    "mediaAlt": "The Waiting for you section of the Agent tokens page on a local instance with throwaway data: agent agent-docs-7 on host-1 asks for Selected workflows with approve, input, launch and create for 8 hours, marked may start runs and may create workflows, to manage a docs refresh task. The Factory Task workflow is checked, and approve, input, launch runs and create workflows are all checked while deny, which was not asked for, is not, with a Launch only in box set to github.com/example/docs, a note that everything the agent asked for starts checked and can be unchecked, and Approve and Deny buttons."
+  },
+  {
     "id": "bot-pdw-capabilities",
     "released": "2026-12-21",
     "title": "Bots: choose exactly what each bot may do in PDW",

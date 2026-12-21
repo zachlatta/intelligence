@@ -33,8 +33,8 @@ workflows, within the scope, actions and time he allows (README, Agent approval 
                                 commas) are one workflows scope, which Zach reviews as a list and
                                 may grant in part. launch starts runs of exactly those workflows;
                                 --launch-repo (repeatable) asks to launch only in those
-                                repositories. create makes new workflows. Neither is granted unless
-                                Zach checks it: approving as asked never grants them. --repo names
+                                repositories. create makes new workflows. Both start checked in
+                                Zach's review, as asked; he may uncheck them. --repo names
                                 exactly one repository: . is this checkout's path (what a V1 run's selected checkout matches), origin its remote
                                 as host/owner/name (what a V2 run's repository URL matches); a bare
                                 name such as widget, or alpha/widget without its host, is refused.

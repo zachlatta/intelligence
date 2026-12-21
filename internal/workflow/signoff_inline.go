@@ -290,10 +290,9 @@ func recordSignoffInlineAttemptTx(ctx context.Context, tx pgx.Tx, account int64,
 	return err
 }
 
-// InlinePasswordFailures is how many wrong passwords the account's inline panels (agent token
-// requests and sign-offs together) took since since: past MaxAgentTokenInlinePasswordFailures every
-// inline panel of the account refuses decisions for a while, so a guesser gets one budget, not one
-// per kind of panel.
+// InlinePasswordFailures is how many wrong passwords the account's inline panels took since since
+// (the sign-off panel's, and any the agent token panel recorded before it stopped asking for one):
+// past MaxAgentTokenInlinePasswordFailures the account's sign-off panels refuse decisions for a while.
 func (e *Engine) InlinePasswordFailures(ctx context.Context, account int64, since time.Time) (int, error) {
 	var n int
 	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {

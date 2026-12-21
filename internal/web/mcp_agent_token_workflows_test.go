@@ -34,12 +34,12 @@ func sortedJoin(ids ...string) string {
 }
 
 // TestAgentTokenInlineReviewOfAWorkflowSelection: the inline MCP panel shows a request over a
-// selection of workflows by name, id and project reach, with launch and create (asked for) shown
-// but unchecked, an unrestricted matched project called out, and the launch repository field
-// saying it restricts launches only. Approving the panel as it opens grants the run actions over
-// the whole selection and never launch or create; the owner may narrow the selection, check
-// launch and restrict its repositories; anything wider, or no action at all, is refused; and the
-// panel then shows the effective grant.
+// selection of workflows by name, id and project reach, with every action asked for (launch and
+// create included) shown and checked, an unrestricted matched project called out, and the launch
+// repository field saying it restricts launches only. Approving the panel as it opens grants
+// everything asked over the whole selection, launch and create included; the owner may uncheck
+// actions, narrow the selection and restrict launch repositories; anything wider, or no action at
+// all, is refused; and the panel then shows the effective grant.
 func TestAgentTokenInlineReviewOfAWorkflowSelection(t *testing.T) {
 	t.Parallel()
 	h, _ := dbServerWithPublicURL(t, "https://intel.example.test")
@@ -64,38 +64,49 @@ func TestAgentTokenInlineReviewOfAWorkflowSelection(t *testing.T) {
 		"Launch a run of a selected workflow", "Create a new workflow",
 		`name="workflows" value="` + fixed + `" checked`, `name="workflows" value="` + match + `" checked`,
 		`name="actions" value="approve" checked`, `name="actions" value="input" checked`,
-		`name="actions" value="launch">`, `name="actions" value="create">`} {
+		`name="actions" value="launch" checked`, `name="actions" value="create" checked`} {
 		if !strings.Contains(body, want) {
 			t.Errorf("panel lacks %q", want)
 		}
 	}
-	if regexp.MustCompile(`value="(launch|create)" checked`).MatchString(body) {
-		t.Errorf("panel checks launch or create by default")
+	if regexp.MustCompile(`value="(launch|create)">`).MatchString(body) {
+		t.Errorf("panel leaves launch or create, which were asked for, unchecked")
+	}
+	if strings.Contains(body, "stay off") || strings.Contains(body, "never grants") {
+		t.Errorf("panel still says launch and create stay off")
 	}
 	if strings.Contains(body, "cannot show") || strings.Contains(body, outside) {
 		t.Errorf("panel fails closed on, or offers more than, the request")
 	}
 	tok := extractEmbedToken(t, s.EmbedURL)
 	// What the panel posts when the owner approves it as it opens.
-	asOpened := url.Values{"token": {tok}, "version": {version}, "password": {testPassword},
-		"actionsShown": {"1"}, "actions": {"approve", "input"},
+	asOpened := url.Values{"token": {tok}, "version": {version},
+		"actionsShown": {"1"}, "actions": {"approve", "input", "launch", "create"},
 		"workflowsShown": {"1"}, "workflows": {fixed, mapped, match}, "launchReposShown": {"1"}, "launchRepos": {""}}
 	if code, q := decideInline(t, h, asked.ID, "approve", asOpened, opaqueForm); code != http.StatusSeeOther || q.Get("decided") != "approve" {
 		t.Fatalf("approve as opened = %d %v", code, q)
 	}
 	if status, scope, actions, wfs, repos := agentTokenGrantRow(t, h, asked.ID); status != "approved" || scope != "workflows" ||
-		actions != "approve,input" || wfs != sortedJoin(fixed, mapped, match) || repos != "" {
+		actions != "approve,input,launch,create" || wfs != sortedJoin(fixed, mapped, match) || repos != "" {
 		t.Errorf("approved as opened = %s %s %s [%s] [%s]", status, scope, actions, wfs, repos)
 	}
 	body, _ = agentTokenPanel(t, h, s.EmbedURL)
 	granted := body[strings.Index(body, `aria-label="What was granted"`):]
-	for _, want := range []string{"Selected workflows", fixed, mapped, match, "fixed: /w/app", "approve", "input"} {
+	for _, want := range []string{"Selected workflows", fixed, mapped, match, "fixed: /w/app", "approve", "input", "<b>launch</b>", "<b>create</b>"} {
 		if !strings.Contains(granted, want) {
 			t.Errorf("granted panel lacks %q", want)
 		}
 	}
-	if strings.Contains(granted, "<b>launch</b>") || strings.Contains(granted, "<b>create</b>") {
-		t.Errorf("granted panel shows launch or create: %s", granted)
+
+	// A post that never showed the actions (approve as asked) grants every action asked, too.
+	plain := requestAgentToken(t, h, key, `{"scope":"workflow","scopeValue":"`+fixed+`","actions":["approve","launch","create"]}`)
+	s = showAgentToken(t, h, token, plain.ID)
+	_, version = agentTokenPanel(t, h, s.EmbedURL)
+	if code, q := decideInline(t, h, plain.ID, "approve", url.Values{"token": {extractEmbedToken(t, s.EmbedURL)}, "version": {version}}, opaqueForm); code != http.StatusSeeOther || q.Get("decided") != "approve" {
+		t.Fatalf("approve as asked = %d %v", code, q)
+	}
+	if _, _, actions, _, _ := agentTokenGrantRow(t, h, plain.ID); actions != "approve,launch,create" {
+		t.Errorf("approved as asked = %s, want approve,launch,create", actions)
 	}
 
 	// Narrowed: two of the three, launch checked, restricted to one repository.
@@ -104,7 +115,7 @@ func TestAgentTokenInlineReviewOfAWorkflowSelection(t *testing.T) {
 	_, version = agentTokenPanel(t, h, s.EmbedURL)
 	tok = extractEmbedToken(t, s.EmbedURL)
 	form := func(extra url.Values) url.Values {
-		f := url.Values{"token": {tok}, "version": {version}, "password": {testPassword}, "actionsShown": {"1"}, "workflowsShown": {"1"}, "launchReposShown": {"1"}}
+		f := url.Values{"token": {tok}, "version": {version}, "actionsShown": {"1"}, "workflowsShown": {"1"}, "launchReposShown": {"1"}}
 		for k, v := range extra {
 			f[k] = v
 		}
@@ -148,10 +159,10 @@ func TestAgentTokenInlineReviewOfAWorkflowSelection(t *testing.T) {
 	only := requestAgentToken(t, h, key, `{"scope":"workflow","scopeValue":"`+fixed+`","actions":["launch"]}`)
 	s = showAgentToken(t, h, token, only.ID)
 	body, version = agentTokenPanel(t, h, s.EmbedURL)
-	if !strings.Contains(body, `name="actions" value="launch">`) || !strings.Contains(body, "fixed: /w/app") {
+	if !strings.Contains(body, `name="actions" value="launch" checked`) || !strings.Contains(body, "fixed: /w/app") {
 		t.Errorf("launch-only panel: %s", body)
 	}
-	if code, q := decideInline(t, h, only.ID, "approve", url.Values{"token": {extractEmbedToken(t, s.EmbedURL)}, "version": {version}, "password": {testPassword}, "actionsShown": {"1"}}, opaqueForm); code != http.StatusSeeOther || q.Get("err") != "refused" {
+	if code, q := decideInline(t, h, only.ID, "approve", url.Values{"token": {extractEmbedToken(t, s.EmbedURL)}, "version": {version}, "actionsShown": {"1"}}, opaqueForm); code != http.StatusSeeOther || q.Get("err") != "refused" {
 		t.Errorf("approve of a launch-only request with nothing checked = %d %v", code, q)
 	}
 	if status, _, _, _, _ := agentTokenGrantRow(t, h, only.ID); status != "pending" {

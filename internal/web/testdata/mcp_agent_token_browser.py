@@ -4,12 +4,12 @@ TestMCPAgentTokenBrowser serves Intelligence with PUBLIC_URL set to the test ser
 synthetic agent token requests a host key made. This script acts as an MCP Apps host (like T3
 Code, and like PDW, which prefixes every tool name with its connection):
 1. Same-origin sandbox: show_agent_token's card shows who asked, why, the targets, actions and
-   lifetime, and frames the panel without login or cookies. Approve without a password is blocked
-   by the form; a wrong password is refused and the card stays waiting. Whoever holds only the MCP
-   result (the agent) posts the panel's form over HTTP without the password: refused. The owner
-   narrows to input for one hour, types the password and approves: the card shows the grant.
+   lifetime, and frames the panel without login or cookies, with every action asked for checked
+   and no password field: it decides like the other mutations' panels. A fetch of the panel's form
+   (not a native form post) is refused. The owner narrows to input for one hour and approves: the
+   card shows the grant.
 2. T3 Code's opaque-origin sandbox behind a PDW-style tool-prefix shim (tools/call names arrive
-   as intelligence__query): the owner denies with the password; the card turns Denied.
+   as intelligence__query): the owner denies; the card turns Denied.
 3. A request decided on /agent-tokens while its card is open: Refresh shows it and drops the panel.
 4. A request that ended undecided: the card says so and frames nothing.
 5. No embed origin (no PUBLIC_URL): no panel; Open in Intelligence opens /agent-tokens#token-<id>.
@@ -214,32 +214,30 @@ def approve_narrowed(browser):
     page.wait_for_timeout(300)
     page.screenshot(path=os.path.join(out_dir, "agent-token-ready.png"), full_page=True)
 
-    # The agent holding the MCP result posts the panel's form without the password: refused.
+    # The panel asks for no password and starts with every action asked for checked.
+    check(inner.locator('input[name="password"]').count() == 0, "the panel asks for the password")
+    for action in ["approve", "input"]:
+        check(inner.locator(f'input[name="actions"][value="{action}"]').is_checked(), f"{action} is not checked as asked")
+
+    # A fetch (not the panel's native form post) is refused.
     embed = shown["structuredContent"]["embedURL"]
     link_token = urllib.parse.parse_qs(urllib.parse.urlparse(embed).query)["token"][0]
     with urllib.request.urlopen(embed) as resp:
         html = resp.read().decode()
     version = re.search(r'data-version="([0-9a-f]{32})"', html).group(1)
-    for fields in [{"token": link_token, "version": version}, {"token": link_token, "version": version, "password": token}]:
-        code, loc = form_post(f"/embed/form/agent-tokens/{approve_id}/approve", fields)
-        check(code == 303 and "err=bad_password" in loc, f"MCP-result-only approve = {code} {loc}")
-    check(status_of(approve_id)[0] == "pending", "an approval without the password changed the request")
+    req = urllib.request.Request(base + f"/embed/form/agent-tokens/{approve_id}/approve",
+                                 data=urllib.parse.urlencode({"token": link_token, "version": version}).encode(), method="POST",
+                                 headers={"Content-Type": "application/x-www-form-urlencoded", "Origin": "null", "Sec-Fetch-Mode": "cors"})
+    try:
+        urllib.request.urlopen(req)
+        check(False, "a fetch of the panel's form was accepted")
+    except urllib.error.HTTPError as e:
+        check(e.code == 403, f"fetch of the panel's form = {e.code}")
+    check(status_of(approve_id)[0] == "pending", "a refused fetch changed the request")
 
-    # Approve with no password: the form will not submit.
-    inner.get_by_role("button", name="Approve").click()
-    page.wait_for_timeout(500)
-    check(status_of(approve_id)[0] == "pending", "Approve without a password submitted")
-    # A wrong password is refused and the card stays waiting.
-    inner.locator('input[name="password"]').fill("not the password")
-    inner.get_by_role("button", name="Approve").click()
-    inner.get_by_text("missing or wrong").wait_for(timeout=10000)
-    check(status_of(approve_id)[0] == "pending", "a wrong password approved")
-    card.get_by_text("Waiting for your decision").first.wait_for(timeout=5000)
-
-    # Narrow to input for one hour, confirm and approve.
+    # Narrow to input for one hour and approve.
     inner.locator('input[name="actions"][value="approve"]').uncheck()
     inner.locator('select[name="ttl"]').select_option("1h")
-    inner.locator('input[name="password"]').fill(password)
     page.wait_for_timeout(200)
     page.screenshot(path=os.path.join(out_dir, "agent-token-narrowing.png"), full_page=True)
     inner.get_by_role("button", name="Approve").click()
@@ -248,7 +246,6 @@ def approve_narrowed(browser):
     check(card.locator("iframe.embed-frame").count() == 0, "the panel is still framed after the decision")
     text = card_text(page)
     check("1 hour" in text and "in a chat" in text, f"card after approval: {text}")
-    check(password not in text and password not in page.content(), "the password reached the card or host")
     no_cookies(ctx)
     page.wait_for_timeout(300)
     page.screenshot(path=os.path.join(out_dir, "agent-token-approved.png"), full_page=True)
@@ -264,7 +261,6 @@ def deny_nested_prefixed(browser):
     names = page.evaluate("window.toolNames")
     check(names and all(n == "intelligence__query" for n in names), f"tool names through the prefix: {names}")
     inner.locator('input[name="note"]').fill("Too broad")
-    inner.locator('input[name="password"]').fill(password)
     inner.get_by_role("button", name="Deny").click()
     card.get_by_text("Denied").first.wait_for(timeout=10000)
     card.get_by_text("Too broad").first.wait_for(timeout=5000)

@@ -213,7 +213,7 @@ func (a *app) mcpEmbedRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /embed/workflow-schedules/{id}", a.embedSchedulePage)
 	mux.HandleFunc("POST /embed/api/workflow-schedules/{id}/approve", a.embedApproveSchedule)
 	mux.HandleFunc("POST /embed/form/workflow-schedules/{id}/approve", a.embedFormApproveSchedule)
-	// An agent token request's panel decides only by native form, with the owner's password.
+	// An agent token request's panel decides only by native form post, like the other panels.
 	mux.HandleFunc("GET /embed/agent-tokens/{id}", a.embedAgentTokenPage)
 	for _, action := range []string{"approve", "deny"} {
 		mux.HandleFunc("POST /embed/form/agent-tokens/{id}/"+action, a.embedFormDecideAgentToken(action))

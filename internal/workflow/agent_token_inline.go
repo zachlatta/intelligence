@@ -16,9 +16,9 @@ import (
 )
 
 // Inline review of an agent approval token request (README, Agent approval tokens): the owner
-// decides a request in the MCP App card's framed panel, after confirming the account password
-// there (the web layer checks it; the presigned link the chat holds only shows the request). An
-// inline decision is stricter than the /agent-tokens page's: it decides only the version of the
+// decides a request in the MCP App card's framed panel, like the other mutations' inline panels,
+// without the account password (the web layer checks the presigned link and that the decision is
+// the panel's native form post). An inline decision is stricter than the /agent-tokens page's: it decides only the version of the
 // request the panel showed, it may keep or narrow what was asked but never widen it, and it
 // refuses a request with any permission this code does not know (fail closed), so a permission
 // added later is never approved by a panel that cannot show it.
@@ -281,7 +281,7 @@ func agentTokenLaunchReposWithin(asked, grant []string) bool {
 }
 
 // DecideAgentTokenInline approves or denies (action) account's pending request id from the inline
-// panel, by (the account, whose password the caller has checked). It refuses a request that is
+// panel, by (the account, whose presigned link the caller has checked). It refuses a request that is
 // not the version shown (ErrAgentTokenChanged), not pending, holding a permission this code does
 // not know, or a grant wider than what was asked.
 func (e *Engine) DecideAgentTokenInline(ctx context.Context, account int64, id, by, action string, d AgentTokenInlineDecision) (AgentToken, error) {
@@ -328,18 +328,12 @@ func (e *Engine) DecideAgentTokenInline(ctx context.Context, account int64, id, 
 		if d.Workflows != nil && scope == AgentTokenScopeWorkflows {
 			workflows = d.Workflows
 		}
-		var actions []string
-		for _, a := range t.RequestedActions {
-			if slices.Contains(AgentTokenRunActions, a) {
-				actions = append(actions, a)
-			}
-		}
+		// Approving as asked grants every action asked for, launch and create included.
+		actions := slices.Clone(t.RequestedActions)
 		if len(d.Actions) > 0 {
 			actions = d.Actions
 		} else if d.ActionsChosen {
 			return bad("check at least one action to approve, or deny the request")
-		} else if len(actions) == 0 {
-			return bad("the agent asked only for %s: grant it by checking it (launch and create are never granted implicitly)", strings.Join(t.RequestedActions, " and "))
 		}
 		repos := t.RequestedLaunchRepos
 		if d.LaunchRepos != nil {
@@ -401,7 +395,8 @@ func approveAgentTokenTx(ctx context.Context, tx pgx.Tx, account int64, id strin
 }
 
 // RecordAgentTokenInlineAttempt records one decision tried in the inline panel (README, Agent
-// approval tokens): outcome approved, denied, bad_password, locked or refused, with why.
+// approval tokens): outcome approved, denied or refused, with why (bad_password and locked are
+// from before the panel stopped asking for the password).
 func (e *Engine) RecordAgentTokenInlineAttempt(ctx context.Context, account int64, id, action, outcome, detail string) error {
 	if len(detail) > 500 {
 		detail = detail[:500]
@@ -412,9 +407,9 @@ func (e *Engine) RecordAgentTokenInlineAttempt(ctx context.Context, account int6
 	return err
 }
 
-// Wrong passwords the inline panels of one account (agent token requests and sign-offs together,
-// InlinePasswordFailures) take in AgentTokenInlineFailureWindow before they refuse every decision
-// (the signed-in pages still work).
+// Wrong passwords the account's sign-off panels (InlinePasswordFailures) take in
+// AgentTokenInlineFailureWindow before they refuse every sign-off decision (the signed-in pages
+// still work). The agent token panel asks for no password and never locks.
 const (
 	MaxAgentTokenInlinePasswordFailures = 5
 	AgentTokenInlineFailureWindow       = 15 * time.Minute

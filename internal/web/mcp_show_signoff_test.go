@@ -424,8 +424,9 @@ func TestMCPShowSignoffLeavesSecretsToTheRunPage(t *testing.T) {
 	}
 }
 
-// TestMCPSignoffInlineLockout: wrong passwords in any inline panel (agent token or sign-off) count
-// against one budget per account; past it, the sign-off panel refuses even the right password.
+// TestMCPSignoffInlineLockout: wrong passwords in the sign-off panel count against one budget per
+// account; past it, the sign-off panel refuses even the right password, while the agent token
+// panel, which asks for none, still decides.
 func TestMCPSignoffInlineLockout(t *testing.T) {
 	t.Parallel()
 	h, _ := dbServerWithPublicURL(t, "https://intel.example.test")
@@ -447,10 +448,7 @@ func TestMCPSignoffInlineLockout(t *testing.T) {
 	req := requestAgentToken(t, h, key, `{"scope":"all","actions":["approve"],"ttl":"1h"}`)
 	at := showAgentToken(t, h, token, req.ID)
 	_, atVersion := agentTokenPanel(t, h, at.EmbedURL)
-	for range 3 {
-		decideInline(t, h, req.ID, "deny", url.Values{"token": {extractEmbedToken(t, at.EmbedURL)}, "version": {atVersion}, "password": {"wrong"}}, opaqueForm)
-	}
-	for range workflow.MaxAgentTokenInlinePasswordFailures - 3 {
+	for range workflow.MaxAgentTokenInlinePasswordFailures {
 		f.Set("password", "wrong")
 		if code, q := decideSignoff(t, h, run, "approve", f, opaqueForm); code != http.StatusSeeOther || q.Get("err") != "bad_password" {
 			t.Fatalf("wrong password = %d %v", code, q)
@@ -460,8 +458,9 @@ func TestMCPSignoffInlineLockout(t *testing.T) {
 	if code, q := decideSignoff(t, h, run, "approve", f, opaqueForm); code != http.StatusSeeOther || q.Get("err") != "locked" {
 		t.Fatalf("right password after the budget = %d %v, want err=locked", code, q)
 	}
-	if code, q := decideInline(t, h, req.ID, "deny", url.Values{"token": {extractEmbedToken(t, at.EmbedURL)}, "version": {atVersion}, "password": {testPassword}}, opaqueForm); code != http.StatusSeeOther || q.Get("err") != "locked" {
-		t.Fatalf("agent token panel after the shared budget = %d %v, want err=locked", code, q)
+	// The agent token panel asks for no password, so the sign-off lockout never stops it.
+	if code, q := decideInline(t, h, req.ID, "deny", url.Values{"token": {extractEmbedToken(t, at.EmbedURL)}, "version": {atVersion}}, opaqueForm); code != http.StatusSeeOther || q.Get("decided") != "deny" {
+		t.Fatalf("agent token panel after the sign-off lockout = %d %v, want decided=deny", code, q)
 	}
 	if ev := signoffEvents(t, h, run); ev != "ask" {
 		t.Errorf("locked out, the run got %s", ev)

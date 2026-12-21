@@ -26,7 +26,7 @@ import (
 // this frame and sent by a native form post that no script reads, and each names the ask it showed
 // (workflow.SignoffAsk.Version, its event id): a re-ask, even in the same words, is refused until
 // the panel shows it. A run that also waits on secrets is left to its page, where they can be given.
-// Wrong passwords count with the agent token panel's (workflow.InlinePasswordFailures).
+// Wrong passwords are counted by workflow.InlinePasswordFailures.
 
 const embedScopeSignoff = "signoff"
 

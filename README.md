@@ -2348,17 +2348,19 @@ or a run's sign-off inline in the chat:
   pending and it knows every column, scope and action in it; anything else (a permission added
   later) and it says what it cannot show and sends the owner to Intelligence. The panel decides
   only by native form post, `POST /embed/form/agent-tokens/{id}/approve|deny` (fields `token`,
-  `version`, `password`, optional `scope`, `scopeValue`, `actions`, `workflows`, `launchRepos`,
+  `version`, optional `scope`, `scopeValue`, `actions`, `workflows`, `launchRepos`,
   `ttl`, `note`, `theme`, and `actionsShown`, `workflowsShown` and `launchReposShown`, which say
   the panel showed that choice so an empty one is the owner's: no action checked is refused, never
-  read as "as asked"), with the origin, content-type and `Authorization` rules of a proposal's form; there is no JSON route,
-  so no script ever handles the password, and the card around the frame cannot read it. The server
-  checks the account password (argon2id), then that `version` is the request as shown (a request
-  decided elsewhere, expired or repeated is refused as changed), that the grant only keeps or
-  narrows what was asked, and that the request holds no permission the panel does not know (deny
-  still works then). Every try is a row of `agent_token_inline_attempts` (`approved`, `denied`,
-  `bad_password`, `locked` or `refused` with why; never the password); after five wrong passwords
-  in 15 minutes the account's panels refuse every decision for a while (the page still works).
+  read as "as asked"), with the origin, content-type and `Authorization` rules of a proposal's form; there is no JSON route.
+  Like a proposal's or a schedule's panel it never asks for the account password: the server
+  checks the presigned link, then that `version` is the request as shown (a request decided
+  elsewhere, expired or repeated is refused as changed), that the grant only keeps or narrows what
+  was asked, and that the request holds no permission the panel does not know (deny still works
+  then). So, as with those panels, whoever holds the MCP result could decide the request through
+  `embedURL`; agents leave the decision to the owner and never approve a token for themselves. The
+  panel opens with every action asked for checked, `launch` and `create` included. Every try is a
+  row of `agent_token_inline_attempts` (`approved`, `denied` or `refused` with why; `bad_password`
+  and `locked` rows are from before the panel stopped asking for the password).
 - **Approving a schedule.** A workflow schedule an agent made or changed with a host key waits for
   approval (Workflow schedules, below). `show_schedule` (`id`, a schedule UUID or unique prefix in
   the token's account) returns `id`, `name`, `status`, `needsApproval` (`pending_approval`, or a
@@ -2405,9 +2407,9 @@ or a run's sign-off inline in the chat:
   answers as the run page does (`signoff_approved` for an approval; a reply never approves, and on a
   required or V2 sign-off the orchestrator is told so). The decision and its audit row in
   `signoff_inline_attempts` commit in one transaction; every refused try is a row too (`bad_password`,
-  `locked` or `refused` with why; never the password or the reply). Wrong passwords count with the
-  agent token panel's (`workflow.InlinePasswordFailures`): five in 15 minutes and every inline panel
-  of the account refuses decisions for a while. The owner-input runs query lists runs `waiting` or
+  `locked` or `refused` with why; never the password or the reply). Wrong passwords
+  (`workflow.InlinePasswordFailures`): five in 15 minutes and the account's sign-off panels refuse
+  decisions for a while. The owner-input runs query lists runs `waiting` or
   `parked_signoff`, with `needs` (`signoff` or `reply`), and sends agents to `show_signoff`. The card
   reads the run through `query` and stops framing the panel once the run no longer waits on its ask.
 - **Tool prefixes.** The card reads through the `query` tool as its host knows it: when the host's
@@ -3885,8 +3887,8 @@ An agent can ask Zach for a temporary token that lets it approve, deny or give i
 runs on its own, so a run need not wait on him for decisions he is happy to hand over: only for
 one repository, one workflow, a selection of workflows, one run or every run, only for the actions
 he allows, and only for as long as he allows (`internal/workflow/agent_tokens.go`). Two more
-actions, each granted only when Zach checks it himself (the form leaves them unchecked even when the
-agent asked, and approving as asked never grants them), let a token start runs
+actions, granted like the others when the agent asks for them (the review starts with them checked,
+and approving as asked grants them; Zach unchecks either to leave it out), let a token start runs
 of the workflows he selected (`launch`) or make new workflows (`create`)
 (`internal/workflow/agent_token_grants.go`).
 
@@ -3961,8 +3963,8 @@ selected its repository yet is covered by no repo scope.
    ends after 24 hours.
 2. **Decide.** **Agent tokens** (`/agent-tokens`, in the page switcher) lists each request with who
    asked and why. Zach can change its scope (every run, a repository, a workflow, selected workflows or a
-   run), uncheck workflows of a selection, change its actions (launch and create are marked and
-   explained), its launch repositories and its lifetime, then **Approve** or **Deny** (`POST
+   run), uncheck workflows of a selection, change its actions (every action asked for starts
+   checked; launch and create are marked and explained), its launch repositories and its lifetime, then **Approve** or **Deny** (`POST
    /api/agent-tokens/{id}/approve` with `{"scope"?, "scopeValue"?, "workflows"?, "actions"?,
    "launchRepos"?, "ttl"?, "note"?}`, each left out keeping what was asked, or `/deny`, signed-in
    browser only: a host key, MCP token or agent token gets 401). Live tokens are
@@ -3978,12 +3980,10 @@ selected its repository yet is covered by no repo scope.
    Apps hosts, below), where the owner may keep or narrow what was asked (fewer actions, a shorter
    lifetime, some of the selected workflows, launch repositories set or shortened, a scope inside
    the one asked: every run to a repository, workflow or run, a repository, workflow or selection
-   to one of its runs, a selection to one of its workflows) and approves or denies by typing the
-   account password. As on the page, the panel checks approve, deny and input as asked but never
-   launch or create: those are granted only when the owner checks them. The presigned link in the tool result only shows the request: unlike a proposal's or
-   schedule's, it decides nothing on its own, so the agent that asked, the host, an MCP token, a
-   host key or a result copied from the chat can never grant a token. The decision is the same
-   one-time claim and audit as on the page.
+   to one of its runs, a selection to one of its workflows) and approves or denies it there, with
+   no password, as with a proposal's or a schedule's panel. As on the page, the panel starts with
+   every action asked for checked, launch and create included, and the owner unchecks any not
+   granted. The decision is the same one-time claim and audit as on the page.
 3. **Claim.** `intelligence agent-token claim <id> [--wait 30m]` (or `request --wait`) polls `POST
    /api/agent-tokens/{id}/claim` with the claim secret and the same host's key: 202 while Zach has
    not decided, 403 when he denied it (or for another host or a wrong secret), 409 once claimed,

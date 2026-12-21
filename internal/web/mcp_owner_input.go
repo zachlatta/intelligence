@@ -79,9 +79,10 @@ func ownerInputGuide(origin string) string {
 		"only the version it shows. It writes nothing; never link\n" +
 		"`" + origin + "/embed/workflow-schedules/<id>` yourself.\n\n" +
 		"To show an agent token request in the chat, call `show_agent_token` with its `id`: the card shows who\n" +
-		"asked, why, the exact targets, actions and lifetime, and frames Approve, narrow and Deny. It writes\n" +
-		"nothing, and its link cannot decide: each decision takes the owner's account password, typed into\n" +
-		"Intelligence's own frame. Never ask for the password in the chat; without MCP Apps, send the owner to\n" +
+		"asked, why, the exact targets, actions and lifetime, and frames Approve, narrow and Deny, with\n" +
+		"everything asked checked. It writes nothing; like the other cards' panels it decides inline without\n" +
+		"a password, so leave the decision to the owner and never approve a token yourself; without MCP Apps,\n" +
+		"send the owner to\n" +
 		"`" + origin + "/agent-tokens#token-<id>`.\n\n" +
 		"To show a run waiting on its sign-off in the chat (`needs = 'signoff'`: an ordinary or required\n" +
 		"sign-off step's ask, or `parked_signoff`), call `show_signoff` with its `id`: the card shows the run,\n" +

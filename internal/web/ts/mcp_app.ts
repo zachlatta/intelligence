@@ -13,8 +13,8 @@
 // signed-in browser, and the card follows the outcome by polling.
 // For a show_agent_token result (an agent's request for an approval token) it shows who asked,
 // why, the exact targets, actions and lifetime, and frames /embed/agent-tokens/{id}, where only
-// the owner decides: each decision there takes the account password, typed into that frame, which
-// this card never sees. The card refuses to frame a request holding anything it does not know
+// the owner approves, narrows or denies it inline, as with a schedule, without the account
+// password: the panel opens with everything the agent asked checked. The card refuses to frame a request holding anything it does not know
 // (AGENT_TOKEN_FIELDS, AGENT_TOKEN_SCOPES, AGENT_TOKEN_ACTIONS): fail closed.
 // For a show_signoff result (a run waiting on the owner's sign-off: an ordinary or required V1
 // sign-off step's ask, or a V2 run parked for its sign-off) it shows the run, the step, the ask it
@@ -995,7 +995,7 @@ function footText(): string {
   if (state.target?.kind === "agent_token") {
     if (state.unfamiliar.length) return checked + "Decide it in Intelligence: this card cannot show all it asks for.";
     if (state.status && str(state.status.effective_status) !== "pending") return checked + "Revoke it or see what the agent did with it in Intelligence.";
-    if (embedState === "ready") return checked + "Only you can decide, with your Intelligence password in the panel below; this chat and the agent cannot.";
+    if (embedState === "ready") return checked + "Only you can decide, in the panel below: everything the agent asked is checked; uncheck any you do not grant.";
     return checked + "Decide it in Intelligence; this card cannot decide anything.";
   }
   if (state.target?.kind === "schedule") {
@@ -1127,7 +1127,7 @@ function render(): void {
     block(card, "What it may do", agentTokenActionsText(strings(d.requested_actions)), "prose");
     agentTokenGrantFields(card, d, str(d.requested_scope), strings(d.requested_actions), strings(d.requested_launch_repos), false);
     if (strings(d.requested_actions).some((a) => a === "launch" || a === "create")) {
-      field(card, "Launch, create", "Off unless the owner checks them: approving as asked never grants them");
+      field(card, "Launch, create", "Asked for: approving as asked grants them; uncheck them to leave them out");
     }
     if (str(d.status) === "approved") {
       const granted = el("section", "prefill");

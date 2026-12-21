@@ -43,10 +43,10 @@ const (
 	AgentTokenDeny    = "deny"    // deny what a waiting run asked (an ask or a sign-off)
 	AgentTokenInput   = "input"   // reply to an ask, or send a run more input
 	// AgentTokenLaunch starts runs of the token's selected workflows (a workflow or workflows
-	// scope only), within its approved repositories. Granted only when the human names it: never by approving as asked.
+	// scope only), within its approved repositories. Approving as asked grants it; the human may uncheck it.
 	AgentTokenLaunch = "launch"
 	// AgentTokenCreate makes a new workflow definition, which starts no run, has no automatic
-	// trigger, is never the default and joins no launch grant. Granted only when the human names it.
+	// trigger, is never the default and joins no launch grant. Approving as asked grants it.
 	AgentTokenCreate = "create"
 )
 
@@ -461,18 +461,11 @@ func (e *Engine) ApproveAgentToken(ctx context.Context, account int64, id, by st
 		if grant.Workflows != nil {
 			workflows = grant.Workflows
 		}
-		// launch and create are granted only when the approval names them: approving as asked
-		// keeps only the run decisions the agent asked for.
-		var actions []string
-		for _, a := range t.RequestedActions {
-			if slices.Contains(AgentTokenRunActions, a) {
-				actions = append(actions, a)
-			}
-		}
+		// Approving as asked grants every action the agent asked for, launch and create included;
+		// naming actions narrows (or changes) them.
+		actions := slices.Clone(t.RequestedActions)
 		if len(grant.Actions) > 0 {
 			actions = grant.Actions
-		} else if len(actions) == 0 {
-			return bad("the agent asked only for %s: grant it by naming it in actions (launch and create are never granted implicitly)", strings.Join(t.RequestedActions, " and "))
 		}
 		repos := t.RequestedLaunchRepos
 		if grant.LaunchRepos != nil {
