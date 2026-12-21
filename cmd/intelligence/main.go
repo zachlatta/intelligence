@@ -1126,6 +1126,7 @@ func serveGatewayRelay(ctx context.Context, c hostSettings, keys *hostclient.Key
 	relay := &hostclient.GatewayRelay{Gateway: g.URL, Proxy: g.Proxy, Token: tok.Token}
 	if botTokens != nil {
 		relay.BotToken = botTokens.Token
+		relay.OnBotTokenRejected = botTokens.Invalidate
 	}
 	ln, err := net.Listen("tcp", g.Relay)
 	if err != nil {

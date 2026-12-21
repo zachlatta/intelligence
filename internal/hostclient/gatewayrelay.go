@@ -285,6 +285,20 @@ func (b *BotGatewayTokens) SetTurn(botID, turnID string) {
 	b.entries[botID] = &botTurnTokenEntry{turnID: turnID}
 }
 
+// Invalidate drops a cached bot token after the gateway rejects it (401/407), so subsequent
+// requests fall back to the host token until SetTurn installs the next turn.
+func (b *BotGatewayTokens) Invalidate(botID, token string) {
+	if b == nil || !botUUIDRe.MatchString(botID) {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if cur := b.entries[botID]; cur != nil && (token == "" || cur.token == token) {
+		cur.token = ""
+		cur.turnID = ""
+	}
+}
+
 // Token returns a live igt_ for botID's active turn, minting or renewing it as needed. If no turn
 // is known in memory, it checks <BotsDir>/<botID>/.turn; if none is found, it returns
 // gatewayrelay.ErrNoBotTurn so the relay falls back to the host token.

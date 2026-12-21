@@ -104,10 +104,11 @@ func TestBotTurnAttributionBothRuntimes(t *testing.T) {
 
 	// 2. Paseo runtime: host loopback relay with BotGatewayTokens; same /bot/<botID>/anthropic URL
 	// serves Turn 1 (message) and then Turn 2 (routine) when the warm Paseo agent is reused.
-	hostSec, _, err := store.MintHostGateway(ctx, 1, "host-a", runcreds.GatewaySpec{Providers: []string{"claude"}, TTL: time.Hour})
+	hostSec, hostGW, err := store.MintHostGateway(ctx, 1, "host-a", runcreds.GatewaySpec{Providers: []string{"claude"}, TTL: time.Hour})
 	if err != nil {
 		t.Fatalf("mint host gateway: %v", err)
 	}
+	var lastBotTok string
 	botTokens := &hostclient.BotGatewayTokens{
 		Spec: hostclient.GatewayTokenSpec{Providers: []string{"claude"}},
 		Now:  f.clk.now,
@@ -116,13 +117,15 @@ func TestBotTurnAttributionBothRuntimes(t *testing.T) {
 			if err != nil {
 				return "", time.Time{}, err
 			}
-			return sec.Reveal(), g.ExpiresAt, nil
+			lastBotTok = sec.Reveal()
+			return lastBotTok, g.ExpiresAt, nil
 		},
 	}
 	relay := httptest.NewServer(&gatewayrelay.Relay{
-		Gateway:  gwURL,
-		Token:    func(context.Context) (string, error) { return hostSec.Reveal(), nil },
-		BotToken: botTokens.Token,
+		Gateway:            gwURL,
+		Token:              func(context.Context) (string, error) { return hostSec.Reveal(), nil },
+		BotToken:           botTokens.Token,
+		OnBotTokenRejected: botTokens.Invalidate,
 	})
 	defer relay.Close()
 
@@ -144,41 +147,49 @@ func TestBotTurnAttributionBothRuntimes(t *testing.T) {
 		t.Fatalf("paseo message turn via relay: %d", code)
 	}
 
-	// Simulate `intelligence bot done`: status becomes 'succeeded' while settled_at is still NULL.
-	// The agent's final post-done LLM call through the relay must still succeed (200) and stay
-	// attributed to paseoMsgTurn until the turn settles.
-	if _, err := f.d.Owner.Exec(ctx, `UPDATE bot_turns SET status = 'succeeded', finished_at = now() WHERE id = $1`, paseoMsgTurn); err != nil {
+	// Simulate `intelligence bot done` followed immediately by engine settling (`settled_at` set):
+	// the agent's final post-done LLM call through the relay must still succeed (200) and stay
+	// attributed to paseoMsgTurn until a newer turn mints a token or TTL expires.
+	if _, err := f.d.Owner.Exec(ctx, `UPDATE bot_turns SET status = 'succeeded', finished_at = now(), settled_at = now() WHERE id = $1`, paseoMsgTurn); err != nil {
 		t.Fatal(err)
 	}
 	if code := sendViaRelay(); code != http.StatusOK {
-		t.Fatalf("post-done paseo message turn call via relay: %d, want 200", code)
+		t.Fatalf("post-done/post-settle paseo message turn call via relay: %d, want 200", code)
 	}
 
-	// Once the turn settles (settled_at set), its Paseo gateway token is revoked immediately.
-	if _, err := f.d.Owner.Exec(ctx, `UPDATE bot_turns SET settled_at = now() WHERE id = $1`, paseoMsgTurn); err != nil {
-		t.Fatal(err)
-	}
-	var liveAfterSettle int
-	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM derived_credentials WHERE bot_turn_id = $1 AND revoked_at IS NULL`, paseoMsgTurn).Scan(&liveAfterSettle); err != nil || liveAfterSettle != 0 {
-		t.Fatalf("expected paseo turn 1 gateway token revoked on settle, got %d live (err=%v)", liveAfterSettle, err)
-	}
-
+	// Starting Turn 2 (routine) on the same bot mints a new Paseo token, which revokes Turn 1's token.
+	turn1Tok := lastBotTok
 	mustRow(&paseoRoutineTurn, `INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, routine_id, status, host, runtime, started_at)
 		VALUES (1, $1, $2, 'routine', $3, 'running', 'host-a', 'paseo', $4) RETURNING id::text`, botID, threadID, routineID, now.Add(time.Minute))
 	botTokens.SetTurn(botID, paseoRoutineTurn)
 	if code := sendViaRelay(); code != http.StatusOK {
 		t.Fatalf("paseo routine turn via relay: %d", code)
 	}
-	// Canceling a Paseo turn revokes its gateway token immediately (without waiting for settle).
+	eventually(t, "turn 1 token revoked in verifier", func() bool {
+		_, err := verifier.Verify(ctx, turn1Tok, "host-a")
+		return err == gatewayauth.ErrRevoked
+	})
+
+	// Canceling Turn 2 revokes its gateway token immediately, and a subsequent request through the
+	// relay while it still holds that revoked bot token falls back cleanly to the host token (200).
+	turn2Tok := lastBotTok
 	if _, err := f.d.Owner.Exec(ctx, `UPDATE bot_turns SET status = 'canceled', finished_at = now() WHERE id = $1`, paseoRoutineTurn); err != nil {
 		t.Fatal(err)
 	}
-	var liveAfterCancel int
-	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM derived_credentials WHERE bot_turn_id = $1 AND revoked_at IS NULL`, paseoRoutineTurn).Scan(&liveAfterCancel); err != nil || liveAfterCancel != 0 {
-		t.Fatalf("expected canceled paseo turn gateway token revoked at once, got %d live (err=%v)", liveAfterCancel, err)
+	eventually(t, "turn 2 token revoked in verifier", func() bool {
+		_, err := verifier.Verify(ctx, turn2Tok, "host-a")
+		return err == gatewayauth.ErrRevoked
+	})
+	if code := sendViaRelay(); code != http.StatusOK {
+		t.Fatalf("relay fallback after canceled bot token = %d, want 200", code)
 	}
+	eventually(t, "fallback request recorded under host token", func() bool {
+		var n int
+		_ = f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM gateway_requests WHERE credential_id = $1 AND bot_turn_id IS NULL`, hostGW.ID).Scan(&n)
+		return n == 1
+	})
 
-	// Wait for all 4 requests to flush to gateway_requests and verify attribution + bot_llm_usage.
+	// Wait for all 4 attributed bot requests to flush to gateway_requests and verify bot_llm_usage.
 	eventually(t, "4 attributed bot requests", func() bool {
 		var n int
 		_ = f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM gateway_requests WHERE bot_id = $1 AND bot_turn_id IS NOT NULL`, botID).Scan(&n)

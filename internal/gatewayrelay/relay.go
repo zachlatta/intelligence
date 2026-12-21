@@ -6,6 +6,7 @@ package gatewayrelay
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -21,6 +22,10 @@ import (
 	"sync"
 	"time"
 )
+
+// maxBotRetryBody is the largest request body buffered so a bot-token 401 can retry once with
+// the host token. Larger bodies stream directly (still invalidating the cached bot token on 401).
+const maxBotRetryBody = 32 << 20
 
 // ErrNoBotTurn is returned by Relay.BotToken when a bot has no active turn; the relay then falls
 // back to the host-scoped Token so requests outside a turn still succeed.
@@ -66,6 +71,10 @@ type Relay struct {
 	// BotToken, when set, returns the active turn's gateway token for a Paseo bot (/bot/<botID>/...
 	// or CONNECT Proxy-Authorization basic user bot-<botID>). ErrNoBotTurn falls back to Token.
 	BotToken func(ctx context.Context, botID string) (string, error)
+	// OnBotTokenRejected, when set, is called when the gateway refuses a bot token with 401 (or
+	// 407 on CONNECT), so the caller can drop its cached token before the relay retries once with
+	// the host-scoped Token.
+	OnBotTokenRejected func(botID, token string)
 	// Dial reaches Proxy; nil is a net.Dialer.
 	Dial func(ctx context.Context, network, addr string) (net.Conn, error)
 	// Transport carries forwarded requests; nil is one with no proxy and no compression of its own.
@@ -87,49 +96,28 @@ func (g *Relay) logf(format string, args ...any) {
 type relayTokenKey struct{}
 type relayPathKey struct{}
 
-func (g *Relay) tokenFor(ctx context.Context, botID string) (string, error) {
+func (g *Relay) tokenFor(ctx context.Context, botID string) (tok string, isBot bool, err error) {
 	if botID != "" && g.BotToken != nil {
-		tok, err := g.BotToken(ctx, botID)
+		tok, err = g.BotToken(ctx, botID)
 		if err == nil {
-			return tok, nil
+			return tok, true, nil
 		}
 		if !errors.Is(err, ErrNoBotTurn) {
-			return "", err
+			return "", false, err
 		}
 	}
-	return g.Token(ctx)
+	tok, err = g.Token(ctx)
+	return tok, false, err
 }
 
-func (g *Relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodConnect {
-		g.connect(w, r)
-		return
-	}
-	if r.URL.IsAbs() || !strings.HasPrefix(r.URL.Path, "/") {
-		http.Error(w, "the gateway relay only tunnels (CONNECT) and serves the gateway's provider routes", http.StatusMethodNotAllowed)
-		return
-	}
-	botID, restPath := "", ""
-	if g.BotToken != nil {
-		if id, rest := stripBotPath(r.URL.Path); id != "" {
-			botID, restPath = id, rest
-		}
-	}
-	tok, err := g.tokenFor(r.Context(), botID)
-	if err != nil {
-		g.logf("gateway relay: %s %s: %v", r.Method, r.URL.Path, err)
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Retry-After", "60")
-		w.WriteHeader(http.StatusServiceUnavailable)
-		_, _ = io.WriteString(w, `{"type":"error","error":{"type":"intelligence_gateway_unavailable","message":"this host has no gateway token right now"}}`)
-		return
-	}
+func (g *Relay) initProxy() {
 	g.once.Do(func() {
 		tr := g.Transport
 		if tr == nil {
 			tr = &http.Transport{Proxy: nil, DisableCompression: true, ForceAttemptHTTP2: true,
 				MaxIdleConnsPerHost: 32, IdleConnTimeout: 90 * time.Second, TLSHandshakeTimeout: 15 * time.Second}
 		}
+		g.Transport = tr
 		target := g.Gateway
 		g.proxy = &httputil.ReverseProxy{
 			Rewrite: func(pr *httputil.ProxyRequest) {
@@ -159,17 +147,146 @@ func (g *Relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			},
 		}
 	})
+}
+
+func (g *Relay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodConnect {
+		g.connect(w, r)
+		return
+	}
+	if r.URL.IsAbs() || !strings.HasPrefix(r.URL.Path, "/") {
+		http.Error(w, "the gateway relay only tunnels (CONNECT) and serves the gateway's provider routes", http.StatusMethodNotAllowed)
+		return
+	}
+	botID, restPath := "", ""
+	if g.BotToken != nil {
+		if id, rest := stripBotPath(r.URL.Path); id != "" {
+			botID, restPath = id, rest
+		}
+	}
+	tok, isBot, err := g.tokenFor(r.Context(), botID)
+	if err != nil {
+		g.logf("gateway relay: %s %s: %v", r.Method, r.URL.Path, err)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Retry-After", "60")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = io.WriteString(w, `{"type":"error","error":{"type":"intelligence_gateway_unavailable","message":"this host has no gateway token right now"}}`)
+		return
+	}
+	g.initProxy()
 	// The gateway may answer before it has the whole body (a stream's first event): an HTTP/1
 	// server would then drain the body it has not sent on yet, so the forward of it fails and the
 	// stream is cut off mid-answer. Keep the body flowing while the answer streams back.
 	if err := http.NewResponseController(w).EnableFullDuplex(); err != nil && !errors.Is(err, http.ErrNotSupported) {
 		g.logf("gateway relay: %s %s: %v", r.Method, r.URL.Path, err)
 	}
+	if isBot {
+		g.serveBotWithFallback(w, r, botID, restPath, tok)
+		return
+	}
 	ctx := context.WithValue(r.Context(), relayTokenKey{}, tok)
 	if restPath != "" {
 		ctx = context.WithValue(ctx, relayPathKey{}, restPath)
 	}
 	g.proxy.ServeHTTP(w, r.WithContext(ctx))
+}
+
+// serveBotWithFallback forwards a Paseo bot request using its turn-scoped token and, if the
+// gateway rejects that token with 401 (e.g. canceled or expired), invalidates the cached bot
+// token and retries once with the host-scoped Token so a warm agent never gets stuck on 401.
+func (g *Relay) serveBotWithFallback(w http.ResponseWriter, r *http.Request, botID, restPath, botTok string) {
+	var bodyBuf []byte
+	replayable := true
+	if r.Body != nil && r.Body != http.NoBody {
+		b, err := io.ReadAll(io.LimitReader(r.Body, maxBotRetryBody+1))
+		if err != nil {
+			g.logf("gateway relay: %s %s: %v", r.Method, r.URL.Path, err)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = io.WriteString(w, `{"type":"error","error":{"type":"intelligence_gateway_unavailable","message":"the gateway relay could not read the request body"}}`)
+			return
+		}
+		if len(b) > maxBotRetryBody {
+			replayable = false
+			r.Body = struct {
+				io.Reader
+				io.Closer
+			}{io.MultiReader(bytes.NewReader(b), r.Body), r.Body}
+		} else {
+			bodyBuf = b
+		}
+	}
+
+	outURL := *g.Gateway
+	outURL.Path = restPath
+	outURL.RawPath = ""
+	outURL.RawQuery = r.URL.RawQuery
+	var outBody io.Reader = http.NoBody
+	if replayable {
+		if len(bodyBuf) > 0 {
+			outBody = bytes.NewReader(bodyBuf)
+		}
+	} else {
+		outBody = r.Body
+	}
+	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, outURL.String(), outBody)
+	if err != nil {
+		w.WriteHeader(http.StatusBadGateway)
+		return
+	}
+	outReq.Host = g.Gateway.Host
+	outReq.Header = r.Header.Clone()
+	for _, h := range []string{"Authorization", "X-Api-Key", "Proxy-Authorization", "Cookie", "Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "Connection", "Keep-Alive", "Te", "Trailer", "Transfer-Encoding", "Upgrade"} {
+		outReq.Header.Del(h)
+	}
+	outReq.Header.Set("Authorization", "Bearer "+botTok)
+
+	resp, err := g.Transport.RoundTrip(outReq)
+	if err != nil {
+		if !errors.Is(err, context.Canceled) {
+			g.logf("gateway relay: %s %s: %v", r.Method, r.URL.Path, err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = io.WriteString(w, `{"type":"error","error":{"type":"intelligence_gateway_unavailable","message":"the gateway relay could not reach the gateway"}}`)
+		return
+	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		if g.OnBotTokenRejected != nil {
+			g.OnBotTokenRejected(botID, botTok)
+		}
+		if replayable {
+			if hostTok, herr := g.Token(r.Context()); herr == nil && hostTok != "" {
+				_ = resp.Body.Close()
+				retryReq := r.Clone(context.WithValue(context.WithValue(r.Context(), relayTokenKey{}, hostTok), relayPathKey{}, restPath))
+				retryReq.Body = io.NopCloser(bytes.NewReader(bodyBuf))
+				retryReq.ContentLength = int64(len(bodyBuf))
+				g.proxy.ServeHTTP(w, retryReq)
+				return
+			}
+		}
+	}
+	defer func() { _ = resp.Body.Close() }()
+	for k, vv := range resp.Header {
+		for _, v := range vv {
+			w.Header().Add(k, v)
+		}
+	}
+	w.WriteHeader(resp.StatusCode)
+	rc := http.NewResponseController(w)
+	buf := make([]byte, 32<<10)
+	for {
+		n, rerr := resp.Body.Read(buf)
+		if n > 0 {
+			if _, werr := w.Write(buf[:n]); werr != nil {
+				return
+			}
+			_ = rc.Flush()
+		}
+		if rerr != nil {
+			return
+		}
+	}
 }
 
 // connect tunnels one CONNECT through the gateway's CONNECT port.
@@ -179,7 +296,8 @@ func (g *Relay) connect(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "CONNECT needs host:port", http.StatusBadRequest)
 		return
 	}
-	tok, err := g.tokenFor(r.Context(), botIDFromProxyAuth(r.Header.Get("Proxy-Authorization")))
+	botID := botIDFromProxyAuth(r.Header.Get("Proxy-Authorization"))
+	tok, isBot, err := g.tokenFor(r.Context(), botID)
 	if err != nil {
 		g.logf("gateway relay: CONNECT %s: %v", target, err)
 		http.Error(w, "this host has no gateway token right now", http.StatusServiceUnavailable)
@@ -208,6 +326,26 @@ func (g *Relay) connect(w http.ResponseWriter, r *http.Request) {
 		g.logf("gateway relay: CONNECT %s: %v", target, err)
 		http.Error(w, "the gateway relay could not reach the gateway", http.StatusBadGateway)
 		return
+	}
+	if resp.StatusCode != http.StatusOK {
+		if isBot && resp.StatusCode == http.StatusProxyAuthRequired {
+			if g.OnBotTokenRejected != nil {
+				g.OnBotTokenRejected(botID, tok)
+			}
+			if hostTok, herr := g.Token(r.Context()); herr == nil && hostTok != "" {
+				_ = up.Close()
+				up, err = dial(r.Context(), "tcp", g.Proxy)
+				if err == nil {
+					_ = up.SetDeadline(time.Now().Add(30 * time.Second))
+					if _, ferr := fmt.Fprintf(up, "CONNECT %s HTTP/1.1\r\nHost: %s\r\nProxy-Authorization: Bearer %s\r\n\r\n", target, target, hostTok); ferr == nil {
+						upr = bufio.NewReader(up)
+						if retryResp, rerr := http.ReadResponse(upr, &http.Request{Method: http.MethodConnect}); rerr == nil {
+							resp = retryResp
+						}
+					}
+				}
+			}
+		}
 	}
 	if resp.StatusCode != http.StatusOK {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))

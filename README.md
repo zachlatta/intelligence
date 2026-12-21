@@ -489,10 +489,11 @@ runtime is refused, and only the routes below write them.
   hours: the V1 canary's gateway bearer. A Paseo bot turn's one
   (`POST /api/v2/bot-turns/{id}/gateway-tokens`, host key, bound to that host's live Paseo turn
   via `derived_credentials.bot_turn_id`, up to 24 hours) attributes the turn's gateway requests to
-  its `bot_id`, `bot_turn_id` and `routine_id`; it stays live across `status = 'succeeded'` until
-  `settled_at` so a Paseo agent's post-`done` LLM call succeeds and stays attributed, and revokes
-  immediately on `failed`, `canceled`, `settled_at`, or when a newer turn of the same bot mints a
-  token.
+  its `bot_id`, `bot_turn_id` and `routine_id`; it revokes immediately on `failed`, `canceled`, or
+  when a newer turn of the same bot mints a token, while a `succeeded` turn's token stays live
+  until a newer turn mints one or its TTL expires so post-`done` LLM calls succeed and stay
+  attributed. If the gateway ever refuses a cached bot token with 401 (for example after a turn is
+  canceled), the loopback relay clears the cached bot token and retries once with the host token.
 - **Client gateway tokens.** A long-lived, named host-scoped `igt_` for an interactive client such
   as T3 Code: `POST /api/gateway-tokens` `{"name", "host", "providers", "ttl_days", "cap_tokens",
   "budget_usd"}` (signed-in browser session only, never a host key), or **Account -> Client gateway
@@ -5251,10 +5252,11 @@ turn settling asks for the next as soon as it is due:
   `run-agents.json`). The relay strips `/bot/<botID>` before forwarding and swaps in a turn-scoped
   `igt_` minted with the host key at `POST /api/v2/bot-turns/{id}/gateway-tokens`
   (`derived_credentials.bot_turn_id`), updating the active turn on every `bot_turn_start` so warm
-  reused agents attribute each turn to its own `bot_id`, `bot_turn_id` and `routine_id`. The token
-  stays live through `status = 'succeeded'` until `settled_at` (so the agent's post-`done` LLM call
-  succeeds and stays attributed) and revokes immediately on `settled_at`, `failed`, `canceled`, or
-  when a newer turn of the same bot mints a token.
+  reused agents attribute each turn to its own `bot_id`, `bot_turn_id` and `routine_id`. A
+  `succeeded` turn's token stays live (even after `settled_at`) until a newer turn of the same bot
+  mints a token or its TTL expires, so the agent's post-`done` LLM call succeeds and stays
+  attributed; `failed` and `canceled` turns revoke immediately, and if the gateway ever returns 401
+  for a revoked bot token the relay clears it and retries once with the host token.
 
 **V2 container turns** (`bot.ContainerLauncher`, `internal/hostclient/bot_containers.go`). A bot
 whose runtime is `container` runs each turn in a V2 run container of its own (Run containers (V2):

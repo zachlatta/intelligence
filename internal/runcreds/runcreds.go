@@ -563,7 +563,9 @@ func (s *Store) MintHostGateway(ctx context.Context, accountID int64, host strin
 
 // MintBotTurnGateway issues an igt_ bound to a live Paseo bot turn placed on host, so gateway
 // requests from that turn carry its bot_id, bot_turn_id and routine_id through the same verified
-// token path as container turns. Ending the turn revokes the token automatically.
+// token path as container turns. It revokes any still-live Paseo gateway tokens from earlier turns
+// of the same bot; failed and canceled turns revoke immediately, while succeeded turns stay live
+// until a newer turn mints a token or TTL expires so post-done LLM calls succeed and stay attributed.
 func (s *Store) MintBotTurnGateway(ctx context.Context, accountID int64, host, turnID string, spec GatewaySpec) (Secret, Gateway, error) {
 	spec, err := spec.clean()
 	if err != nil {
