@@ -4780,6 +4780,20 @@ start, which reads every new message. A turn goes `queued`, `starting` (a host t
 index). Every change sends `NOTIFY` on the bot's topics (`fleet.BotTopic`, `bot:<id>`, and
 `fleet.BotsTopic`, `bots:<account>`), so a stream or the engine wakes once it commits.
 
+**Attachments.** The owner sends a bot images and files as every other prompt box does
+(Attachments, below): each is uploaded with `POST /api/attachments`, and the message's text keeps
+its `[attachment:<uuid>]` reference. Posting refuses a reference that is not one of the account's
+attachments (400), more than 8 files or 8 MiB in one message (400), and any reference in a message
+that is not the owner's (403: another agent never sends the owner's files to a bot). A message
+joins its thread's queued turn only while all that turn's messages stay within those limits;
+past them it gets a turn of its own. When the turn starts, the command queue resolves the
+references in the turn's own part of the prompt (its messages or routine, never the bot's files)
+into the turn's `bot_turn_start` `attachments`, and the prompt names each file's path; the host
+writes the files under the bot's directory (`.factory-scratch/attachments/<uuid>.<ext>`, in
+`/work/bot` for a container turn) before the agent gets the turn. They are not bot files: the
+workspace sync never reads them back. The bot files the turn carries make room in the host frame
+for the files, base64.
+
 **Routines** run instructions on a cadence: `cron` in an IANA `tz` (the parser workflow schedules
 use), `every` (at least 1m) or once `at`, with an optional `gateCommand` the turn runs first,
 `isolatedSession`, `overlapPolicy` `skip` (default) or `queue`, the model class (`background` by
@@ -4928,7 +4942,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `POST /api/bots` | owner, token `create` | 201 the bot (`slug`, `name`, `role`, `primary`, `template`, `provider`, `model`, `thinking`, `bgProvider`, `bgModel`, `bgThinking`, `runtime`, `host`, `repo`, `repoUrl`, `pdwCapabilities`, `notifyPolicy`, `quietHours`, `files`) |
 | `PUT /api/bots/{id}`, `DELETE /api/bots/{id}` | owner | change any field (and `status` `active` or `paused`); archive |
 | `POST /api/bots/{id}/threads` `{"title"}` | owner, token `launch`/`input` | 201 the thread |
-| `POST /api/bots/{id}/messages` `{"text", "threadId"?}` | owner, token `launch`/`input` | 201 the message with its `turnId` |
+| `POST /api/bots/{id}/messages` `{"text", "threadId"?}` | owner, token `launch`/`input` | 201 the message with its `turnId`; the owner's text may carry `[attachment:<uuid>]` references (Attachments, above) |
 | `PUT /api/bots/{id}/files` `{"path", "content", "expectSha256"?}`, `DELETE` `{"path"}` | owner, token `create` | write (with a revision), delete |
 | `POST /api/bots/{id}/routines` | owner, token `create` | 201 the routine (`name`, `instructions`, `cron`+`tz` or `every` or `at`, `gateCommand`, `isolatedSession`, `overlapPolicy`, `modelClass`, `maxConsecutiveFailures`) |
 | `PUT`, `DELETE /api/bots/{id}/routines/{rid}`, `POST .../approve` | owner | change, remove, approve an agent's |
@@ -4959,8 +4973,12 @@ the account's read-only role, writing only through the routes above:
 - `/bots/{slug}` (`?thread=`; an archived bot by its id, read-only): the chat beside an
   inspector. The chat shows the thread's last 100 messages, Markdown rendered (raw HTML shown as
   text) with local times, then follows `GET /api/bots/{id}/stream`: new messages, what the bot is
-  doing, and the running turn's agent's activity, with a link to its live transcript. Its
-  composer (⌘ Enter, and dictation where it is set up) posts to `.../messages`; New thread starts
+  doing, and the running turn's agent's activity, with a link to its live transcript. A
+  message's attachments show where its references were: an image as a preview that opens the full
+  image, any other file as its name, which downloads it; the page reads their bytes through
+  `/api/sql` (`attachments`), a file's only when it is downloaded. Its composer (⌘ Enter, the
+  shared file and image picker: **＋ Attach**, drop or paste, with or without words, and dictation
+  where it is set up) posts to `.../messages`; New thread starts
   a fresh conversation (the bot keeps its files, so its memory); a switcher moves between threads;
   Cancel turn cancels the running turn, else the oldest queued one. The inspector's tabs:
   **Pages** renders each `pages/*.md` with its permalink; **Memory** lists `MEMORY.md`, `USER.md`,
@@ -5009,7 +5027,8 @@ All activity fields are readable through `/api/sql`; status writes use the exist
 ### Attachments
 
 Workflow task submission (including the Run dialog), workflow run reply and additional-input boxes,
-new agent/workspace forms, and existing-session chat boxes share a file and image picker: click
+new agent/workspace forms, existing-session chat boxes and a bot's chat (Bots, above) share a file
+and image picker: click
 **＋ Attach**, drop files onto the box, or paste into the prompt. Thumbnails (for images) or file
 badges (for other files) can be removed before submission. Images and arbitrary files are supported,
 up to 8 files, 4 MiB per file, 8 MiB total (and 40 megapixels for PNG, JPEG and GIF images). Files
@@ -5017,8 +5036,8 @@ upload when the message or task is submitted.
 
 `POST /api/attachments` takes JSON `{"name":"screenshot.png","data":"<base64 file bytes>"}`
 and returns 201 with `{"id","reference"}`. Append the returned `[attachment:<uuid>]` reference to
-a workflow's input, a workflow run reply or additional input, an agent's prompt, or a `send_message`
-command's `text`. File bytes, media type, name and owner are stored in
+a workflow's input, a workflow run reply or additional input, an agent's prompt, a `send_message`
+command's `text`, or a bot message's `text`. File bytes, media type, name and owner are stored in
 `public.attachments`; all are readable through `/api/sql`, restricted to their account by RLS.
 The command queue resolves references only for the destination host's account and carries files
 in the authenticated host stream. Before starting an agent or delivering a message, the host writes
@@ -5963,8 +5982,8 @@ origin (another site's request is refused with 403), and those with a body must 
 - `POST /api/attachments` with `{"name", "data"}` (base64 file bytes, up to 4 MiB): stores one file
   in `attachments` and answers 201 with `{"id", "reference"}` (see Attachments, above).
 - `GET /attachments.js`: the file and image picker shared by the chat box, the new agent and
-  workspace forms, the workflows task box, the workflow run dialog and the workflow run reply and
-  additional-input boxes.
+  workspace forms, the workflows task box, the workflow run dialog, the workflow run reply and
+  additional-input boxes and a bot's chat.
 - `GET /submitkeys.js`: loaded by every page with its stylesheet. Cmd/Ctrl+Enter in any text box
   sends it: the default button of its form, or, for a box outside a form, the button named by the
   nearest `data-submit` ancestor. A disabled button sends nothing; plain Enter is unchanged.

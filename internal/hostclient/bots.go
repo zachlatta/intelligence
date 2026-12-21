@@ -23,6 +23,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/zachlatta/intelligence/internal/attachment"
 	"github.com/zachlatta/intelligence/internal/paseo"
 )
 
@@ -93,6 +94,10 @@ type BotTurnStartArgs struct {
 	// Container runs the turn in a V2 run container of its own (a container bot), not in the
 	// bot's directory on this host (bot_containers.go).
 	Container *BotContainerSpec `json:"container,omitempty"`
+	// Attachments are the files the turn's messages attach: the command queue resolves their
+	// [attachment:<id>] references (fleet), and the host writes each at its Path under the bot's
+	// directory before the agent gets the turn. They are never bot files.
+	Attachments []attachment.Image `json:"attachments,omitempty"`
 }
 
 // BotWorkspaceCollectArgs collect a bot's workspace files that differ from Base ({path: sha256},
@@ -224,6 +229,9 @@ func parseBot(kind string, decode func(any) error) (any, error) {
 		}
 		if len(a.Files) > botMaxFiles {
 			return nil, fmt.Errorf("bot_turn_start: at most %d files", botMaxFiles)
+		}
+		if len(a.Attachments) > attachment.MaxCount {
+			return nil, fmt.Errorf("bot_turn_start: at most %d attachments", attachment.MaxCount)
 		}
 		seen := map[string]bool{}
 		for _, f := range a.Files {
@@ -367,6 +375,9 @@ func (w *Watcher) startBotTurn(ctx context.Context, cmd Command, a BotTurnStartA
 		return CommandResult{}, err
 	}
 	if err := materializeBotFiles(dir, a.Files); err != nil {
+		return CommandResult{}, err
+	}
+	if err := materializeImages(dir, a.Attachments); err != nil {
 		return CommandResult{}, err
 	}
 	if err := writeBotFile(dir, botTurnFile, a.TurnID+"\n"); err != nil {

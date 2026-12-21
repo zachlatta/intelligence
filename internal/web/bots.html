@@ -44,6 +44,14 @@
   .live .thinking::after { content: "…"; animation: none; }
   .composer-row { display: flex; gap: .5rem; align-items: flex-end; padding: .6rem .9rem; border-top: 1px solid var(--line); flex-wrap: wrap; }
   .composer-row textarea { flex: 1 1 16rem; min-height: 3.2rem; resize: vertical; }
+  .composer-row .attachments { flex: 1 0 100%; margin: 0; }
+  .composer-row.dropping { outline: 2px dashed var(--accent-line); outline-offset: -4px; }
+  .bot-attachment { display: inline-flex; align-items: center; gap: .4rem; max-width: 100%; margin: .15rem 0; padding: .3rem .5rem;
+    border: 1px solid var(--line); border-radius: var(--control-radius); background: var(--bg-subtle); font-size: 12.5px; vertical-align: middle; }
+  .bot-attachment.missing { color: var(--muted); font-style: italic; }
+  .bot-attachment button.link { border: 0; background: none; padding: 0; color: var(--link); cursor: pointer; font: inherit; text-align: left; overflow-wrap: anywhere; }
+  .bot-attachment img { display: block; max-width: min(18rem, 100%); max-height: 14rem; border-radius: 4px; }
+  .bot-attachment.image { flex-direction: column; align-items: flex-start; padding: .3rem; }
   .tabs { display: flex; flex-wrap: wrap; gap: .25rem; padding: .5rem .6rem 0; border-bottom: 1px solid var(--line); }
   .tabs button { border: 0; background: none; padding: .45rem .7rem; font: inherit; font-size: 13px; color: var(--muted);
     border-bottom: 2px solid transparent; cursor: pointer; }
@@ -68,6 +76,7 @@
   .bot-title { display: flex; gap: .8rem; align-items: center; }
   .perm { padding: 1.2rem 1.4rem; }
 </style>
+<script src="/attachments.js" defer></script>
 <script src="/bots.js" defer></script>
 </head>
 {{end}}
@@ -240,9 +249,10 @@
   </div>
   <div class="live" id="bot-live" hidden><div class="meta"><span data-live-label>Working</span> · <a data-live-link href="#" target="_blank" rel="noopener">live transcript</a></div><div data-live-blocks></div></div>
   <form id="bot-composer" class="composer-row"{{if .Dictation}} data-dictation="{{.Dictation}}"{{end}}>
-    <textarea name="text" id="bot-text" placeholder="Message {{.Bot.Name}} (⌘ Enter sends)" required{{if .Bot.Archived}} disabled{{end}}></textarea>
+    <textarea name="text" id="bot-text" placeholder="Message {{.Bot.Name}} (⌘ Enter sends; drop or paste images and files)"{{if .Bot.Archived}} disabled{{end}}></textarea>
     {{if .Dictation}}{{template "dictationbutton"}}{{end}}
     <button class="btn primary" type="submit"{{if .Bot.Archived}} disabled{{end}}>Send</button>
+    {{if not .Bot.Archived}}<div class="attachments" id="bot-attachments"></div>{{end}}
   </form>
 </section>
 

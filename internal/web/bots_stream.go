@@ -1,17 +1,22 @@
 package web
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"html"
 	"log"
 	"net/http"
+	"regexp"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/zachlatta/intelligence/internal/attachment"
 	"github.com/zachlatta/intelligence/internal/bot"
 	"github.com/zachlatta/intelligence/internal/fleet"
 )
@@ -140,14 +145,78 @@ func readBotMessages(ctx context.Context, v viewer, thread string, after int64, 
 	if err != nil {
 		return nil, err
 	}
-	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (botStreamMessage, error) {
+	msgs, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (botStreamMessage, error) {
 		var m botStreamMessage
 		if err := r.Scan(&m.ID, &m.ThreadID, &m.Role, &m.OriginClass, &m.Author, &m.Body, &m.TurnID, &m.CreatedAt); err != nil {
 			return m, err
 		}
 		m.CreatedAt = m.CreatedAt.UTC()
-		m.HTML = string(localMarkdown(m.Body))
 		return m, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for _, m := range msgs {
+		for _, ref := range attachment.Reference.FindAllStringSubmatch(m.Body, -1) {
+			ids = append(ids, ref[1])
+		}
+	}
+	files, err := readBotAttachments(ctx, v, ids)
+	if err != nil {
+		return nil, err
+	}
+	for i := range msgs {
+		msgs[i].HTML = botMessageHTML(msgs[i].Body, files)
+	}
+	return msgs, nil
+}
+
+// tagOrAttachment matches an HTML tag or an attachment reference in text.
+var tagOrAttachment = regexp.MustCompile(`<[^>]*>|` + attachment.Reference.String())
+
+// botAttachment is a file a message attaches, as its chat shows it.
+type botAttachment struct{ Name, MediaType string }
+
+// readBotAttachments is the names and media types of the account's attachments ids, by id.
+func readBotAttachments(ctx context.Context, v viewer, ids []string) (map[string]botAttachment, error) {
+	out := map[string]botAttachment{}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	rows, err := v.pool.Query(ctx, `SELECT id::text, name, media_type FROM attachments WHERE id = ANY($1::uuid[])`, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var a botAttachment
+		if err := rows.Scan(&id, &a.Name, &a.MediaType); err != nil {
+			return nil, err
+		}
+		out[id] = a
+	}
+	return out, rows.Err()
+}
+
+// botMessageHTML is a message's body rendered (localMarkdown), with each [attachment:<id>]
+// reference shown as the file it names: bots.js puts an image's preview there and lets a file be
+// downloaded, reading its bytes through /api/sql.
+func botMessageHTML(body string, files map[string]botAttachment) string {
+	return tagOrAttachment.ReplaceAllStringFunc(string(localMarkdown(body)), func(ref string) string {
+		m := attachment.Reference.FindStringSubmatch(ref)
+		if strings.HasPrefix(ref, "<") || m == nil {
+			return ref // a tag: a reference in a link's address stays as it is
+		}
+		id := m[1]
+		a, ok := files[id]
+		if !ok {
+			return `<span class="bot-attachment missing" title="This file is not available">file unavailable</span>`
+		}
+		name := cmp.Or(attachment.SafeDisplayName(a.Name), "file")
+		return `<span class="bot-attachment" data-attachment-id="` + id + `" data-media-type="` + html.EscapeString(a.MediaType) +
+			`" data-name="` + html.EscapeString(name) + `">` + html.EscapeString(name) + `</span>`
 	})
 }
 

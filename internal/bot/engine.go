@@ -372,6 +372,12 @@ func (e *Engine) dispatch(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
+// sentFile is one of a bot's files, with its SHA-256, as a turn's start may send it.
+type sentFile struct {
+	hostclient.BotFile
+	sum string
+}
+
 // startTurn queues the start of the account's queued turn id on its bot's runtime.
 func (e *Engine) startTurn(ctx context.Context, account int64, id string) error {
 	return e.inTx(ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) {
@@ -396,25 +402,19 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 		in := PromptInput{Bot: b, Turn: t, Files: map[string]string{}, GateSum: gateSum, GateData: gateData}
 		args := hostclient.BotTurnStartArgs{BotID: b.ID, TurnID: t.ID, Title: "Bot " + b.Name,
 			Labels: map[string]string{"intelligence.bot-slug": b.Slug}}
-		base := map[string]string{}
 		rows, err := tx.Query(ctx, `SELECT path, content, sha256 FROM bot_files WHERE bot_id = $1 ORDER BY path`, b.ID)
 		if err != nil {
 			return nil, err
 		}
-		size := 0
+		var files []sentFile
 		for rows.Next() {
-			var p, content, sum string
-			if err := rows.Scan(&p, &content, &sum); err != nil {
+			var f sentFile
+			if err := rows.Scan(&f.Path, &f.Content, &f.sum); err != nil {
 				rows.Close()
 				return nil, err
 			}
-			in.Files[p] = content
-			if hostclient.BotFilePath(p) != nil || size+len(content) > maxSentFileBytes {
-				continue
-			}
-			size += len(content)
-			args.Files = append(args.Files, hostclient.BotFile{Path: p, Content: content})
-			base[p] = sum
+			in.Files[f.Path] = f.Content
+			files = append(files, f)
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
@@ -449,6 +449,24 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 		args.Mode = paseo.UnattendedMode(args.Provider)
 		system, turn := BuildPrompt(in)
 		args.Prompt, args.TurnPrompt = system+"\n"+turn, turn
+		// The files the turn attaches go to the host in the same frame, base64: the bot files
+		// sent make room for them (a reference that is not the account's is the queue's to refuse).
+		attached, err := attachmentBytes(ctx, tx, account, attachmentIDs(turn))
+		if be := (*Error)(nil); errors.As(err, &be) {
+			attached = 0
+		} else if err != nil {
+			return nil, err
+		}
+		base := map[string]string{}
+		size, budget := 0, maxSentFileBytes-(attached+2)/3*4
+		for _, f := range files {
+			if hostclient.BotFilePath(f.Path) != nil || size+len(f.Content) > budget {
+				continue
+			}
+			size += len(f.Content)
+			args.Files = append(args.Files, f.BotFile)
+			base[f.Path] = f.sum
+		}
 		var prevAgent, prevHost, prevProvider, prevModel string
 		err = tx.QueryRow(ctx, `SELECT agent_id, host, provider, model FROM bot_turns
 			WHERE bot_id = $1 AND agent_id <> '' AND status = 'succeeded' AND NOT isolated_session AND runtime = $2

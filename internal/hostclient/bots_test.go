@@ -1,14 +1,19 @@
 package hostclient
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"image"
+	"image/png"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/zachlatta/intelligence/internal/attachment"
 	"github.com/zachlatta/intelligence/internal/paseo/paseotest"
 )
 
@@ -328,5 +333,68 @@ func TestBotGateRunTimesOut(t *testing.T) {
 	}
 	if d := time.Since(start); d > 3*time.Second {
 		t.Fatalf("gate took %v to time out", d)
+	}
+}
+
+// A message's attachments (README, Bots: attachments) reach the bot's directory before its agent
+// starts, or before the warm agent is steered, at the paths its prompt names.
+func TestBotTurnStartDeliversAttachmentsIntoTheBotDirectory(t *testing.T) {
+	t.Parallel()
+	d := daemon(t)
+	w := botWatcher(t, d)
+	dir := filepath.Join(w.BotsDir, testBotID)
+	var data bytes.Buffer
+	if err := png.Encode(&data, image.NewRGBA(image.Rect(0, 0, 2, 2))); err != nil {
+		t.Fatal(err)
+	}
+	img := attachment.Image{ID: "00000000-0000-4000-8000-000000000001", Data: data.Bytes(), MediaType: "image/png", Name: "shot.png"}
+	doc := attachment.Image{ID: "00000000-0000-4000-8000-000000000002", Data: []byte("a,b\n1,2\n"), MediaType: "text/csv", Name: "numbers.csv"}
+	first, err := execute(t, w, BotTurnStartKind, botStartArgs(t, map[string]string{"MEMORY.md": "m"},
+		map[string]any{"attachments": []attachment.Image{img}, "turnPrompt": "See " + img.Path()}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, img.Path())); err != nil || !bytes.Equal(got, img.Data) {
+		t.Fatalf("delivered image: %v", err)
+	}
+	eventually(t, w, "the bot agent", func(s PaseoStatus) bool {
+		for _, a := range s.Agents {
+			if a.ID == first.AgentID {
+				return true
+			}
+		}
+		return false
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	res, err := w.Execute(ctx, Command{ID: "turn-2", Kind: BotTurnStartKind, Args: json.RawMessage(botStartArgs(t, map[string]string{"MEMORY.md": "m"},
+		map[string]any{"reuseAgentId": first.AgentID, "turnPrompt": "Read " + doc.Path(), "attachments": []attachment.Image{doc}}))})
+	if err != nil || !res.Reused {
+		t.Fatalf("warm turn = %+v (%v)", res, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, doc.Path())); err != nil || !bytes.Equal(got, doc.Data) {
+		t.Fatalf("delivered file to the warm agent: %v", err)
+	}
+	// The collect never takes them back as bot files.
+	r, err := collectBotWorkspace(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range r.Changed {
+		if strings.Contains(c.Path, "attachments") {
+			t.Fatalf("collected an attachment as a bot file: %s", c.Path)
+		}
+	}
+}
+
+func TestBotTurnStartRefusesTooManyAttachments(t *testing.T) {
+	t.Parallel()
+	var atts []attachment.Image
+	for i := range attachment.MaxCount + 1 {
+		atts = append(atts, attachment.Image{ID: fmt.Sprintf("00000000-0000-4000-8000-%012d", i), Data: []byte("x"), MediaType: "text/plain", Name: "x.txt"})
+	}
+	raw := botStartArgs(t, nil, map[string]any{"attachments": atts})
+	if _, err := ParseCommand(BotTurnStartKind, json.RawMessage(raw)); err == nil {
+		t.Fatal("a turn with too many attachments parsed")
 	}
 }

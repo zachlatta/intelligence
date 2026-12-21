@@ -154,6 +154,15 @@ export function sqlLiteral(s: string): string {
   return "'" + s.replace(/\0/g, "").replace(/'/g, "''") + "'";
 }
 
+const ATTACHMENT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/** attachmentDataQuery reads the bytes (base64) of the attachments ids, skipping any id that is not one; "" for none. */
+export function attachmentDataQuery(ids: string[]): string {
+  const ok = [...new Set(ids.filter((id) => ATTACHMENT_ID.test(id)))];
+  if (!ok.length) return "";
+  return `SELECT id::text, media_type, encode(data, 'base64') FROM attachments WHERE id IN (${ok.map(sqlLiteral).join(", ")})`;
+}
+
 /** fileQuery reads one of the bot's files with what a safe write needs (sha256). */
 export function fileQuery(botId: string, path: string): string {
   return `SELECT path, content, sha256, revision, origin_class, updated_by, updated_at FROM bot_files WHERE bot_id = ${sqlLiteral(botId)}::uuid AND path = ${sqlLiteral(path)}`;

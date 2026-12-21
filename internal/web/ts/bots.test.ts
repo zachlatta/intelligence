@@ -4,6 +4,7 @@ import { FakeEventSource } from "./testutil/eventsource.ts";
 import { mountBotChat, type BotChat } from "./bots/chat.ts";
 import { fillRoutineForm, selectTab } from "./bots/inspector.ts";
 import {
+  attachmentDataQuery,
   botPatch,
   botSpec,
   cancelTarget,
@@ -41,6 +42,14 @@ function has(got: object, want: Record<string, unknown>): void {
 }
 
 describe("logic", () => {
+  test("attachmentDataQuery reads only well-formed attachment ids' bytes", () => {
+    const a = "00000000-0000-4000-8000-000000000001";
+    const b = "00000000-0000-4000-8000-00000000000b";
+    expect(attachmentDataQuery([a, "x'); DROP TABLE bots; --", b, a])).toBe(
+      `SELECT id::text, media_type, encode(data, 'base64') FROM attachments WHERE id IN ('${a}', '${b}')`);
+    expect(attachmentDataQuery(["nope"])).toBe("");
+  });
+
   test("slugify makes a valid slug", () => {
     expect(slugify("Example Chief!")).toBe("example-chief");
     expect(slugify("  Café   Ops  ")).toBe("cafe-ops");
@@ -132,7 +141,7 @@ const PAGE = `<main data-page="bot" data-bot-id="b-1" data-bot-slug="chief" data
   <button data-new-thread>New thread</button><span id="bot-state">Idle</span><button data-cancel-turn hidden>Cancel turn</button>
   <div id="bot-chat"><article class="msg user" data-message-id="5"><div class="md"><p>hi</p></div></article></div>
   <div id="bot-live" hidden><span data-live-label></span><a data-live-link href="#">live</a><div data-live-blocks></div></div>
-  <form id="bot-composer"><textarea name="text"></textarea><button type="submit">Send</button></form>
+  <form id="bot-composer"><textarea name="text"></textarea><button type="submit">Send</button><div id="bot-attachments"></div></form>
   <div class="tabs"><button data-tab="pages" aria-selected="true"></button><button data-tab="memory" aria-selected="false"></button></div>
   <div data-panel="pages"></div><div data-panel="memory" hidden></div>
   <form data-routine-form><input name="id"><input name="name"><textarea name="instructions"></textarea>
@@ -233,6 +242,76 @@ describe("chat", () => {
     sel.value = "th-2";
     sel.dispatchEvent(new Event("change"));
     expect(went[1]).toBe("/bots/chief?thread=th-2");
+  });
+
+  test("the composer sends images and files, with or without words, through the shared picker", async () => {
+    chat.close(); // a fresh page, so the picker is set up before the chat mounts
+    await dom?.cleanup();
+    dom = installDom({ html: PAGE, url: "https://intelligence.test/bots/chief" });
+    FakeEventSource.sources = [];
+    (globalThis as Record<string, unknown>).EventSource = FakeEventSource;
+    let files = true;
+    let cleared = 0;
+    const panels: (HTMLElement | undefined)[] = [];
+    (globalThis as Record<string, unknown>).imageAttachments = (_t: HTMLElement, _z: HTMLElement, o: { panel?: HTMLElement }) => {
+      panels.push(o?.panel);
+      return {
+        hasImages: () => files, hasFiles: () => files, setDisabled() {},
+        clear() { cleared++; files = false; },
+        prompt: async (v: string) => (files ? (v ? v + "\n\n" : "") + "Attached images:\n[attachment:00000000-0000-4000-8000-000000000001]" : v),
+      };
+    };
+    const posted: unknown[] = [];
+    (globalThis as Record<string, unknown>).fetch = async (_url: string, init: RequestInit) => {
+      posted.push(JSON.parse(String(init.body)));
+      return new Response(JSON.stringify({ id: 1 }), { status: 201 });
+    };
+    const main = document.querySelector("main") as HTMLElement;
+    chat = mountBotChat(main, { botId: "b-1", slug: "chief", threadId: "th-1", after: 5 });
+    expect(panels).toEqual([document.getElementById("bot-attachments") as HTMLElement]);
+    (document.getElementById("bot-composer") as HTMLFormElement).requestSubmit();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(posted).toEqual([{ text: "Attached images:\n[attachment:00000000-0000-4000-8000-000000000001]", threadId: "th-1" }]);
+    expect(cleared).toBe(1);
+    // with nothing attached and no words, nothing is sent
+    (document.getElementById("bot-composer") as HTMLFormElement).requestSubmit();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(posted).toHaveLength(1);
+    delete (globalThis as Record<string, unknown>).imageAttachments;
+  });
+
+  test("a message's attached image shows as a preview and a file as a download, read through /api/sql", async () => {
+    const img = "00000000-0000-4000-8000-000000000001";
+    const doc = "00000000-0000-4000-8000-000000000002";
+    const queries: string[] = [];
+    (globalThis as Record<string, unknown>).fetch = async (url: string, init: RequestInit) => {
+      const q = (JSON.parse(String(init.body)) as { query: string }).query;
+      queries.push(url + " " + q);
+      const rows = [];
+      if (q.includes(img)) rows.push([img, "image/png", "iVBO\nRw0K"]);
+      if (q.includes(doc)) rows.push([doc, "text/csv", "YSxi"]);
+      return new Response(JSON.stringify({ columns: ["id", "media_type", "encode"], rows, rowCount: rows.length, truncated: false }), { status: 200 });
+    };
+    es().emit("message", msg(6, "user", `<p>See<br><span class="bot-attachment" data-attachment-id="${img}" data-media-type="image/png" data-name="board.png">board.png</span>` +
+      `<br><span class="bot-attachment" data-attachment-id="${doc}" data-media-type="text/csv" data-name="q4.csv">q4.csv</span></p>`), "v1:6");
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(queries).toHaveLength(1);
+    expect(queries[0]).toContain("/api/sql");
+    expect(queries[0]).toContain(img);
+    expect(queries[0]).not.toContain(doc); // a file's bytes are read only when it is downloaded
+    const preview = document.querySelector(`[data-attachment-id="${img}"] img`) as HTMLImageElement;
+    expect(preview?.alt).toBe("board.png");
+    expect(preview?.getAttribute("src")?.startsWith("blob:")).toBe(true);
+    const link = document.querySelector(`[data-attachment-id="${img}"] a`) as HTMLAnchorElement;
+    expect(link?.getAttribute("href")).toBe(preview.getAttribute("src"));
+    const dl = document.querySelector(`[data-attachment-id="${doc}"] button`) as HTMLButtonElement;
+    expect(dl?.textContent).toBe("q4.csv");
+    dl.click();
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(queries).toHaveLength(2);
+    expect(queries[1]).toContain(doc);
   });
 
   test("tabs and the routine form", () => {

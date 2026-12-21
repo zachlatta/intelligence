@@ -737,7 +737,8 @@ func checkBody(text string) (string, error) {
 
 // PostMessage posts text to a thread of the account's bot ref names (its default thread when
 // threadID is empty) and queues a turn to answer it. A thread that already has a message turn
-// waiting to start gets no second one: that turn reads every new message.
+// waiting to start gets no second one: that turn reads every new message, unless the files its
+// messages attach would then pass the shared limits (attachments.go).
 func (s *Store) PostMessage(ctx context.Context, account int64, actor Actor, ref, threadID, text string) (Message, error) {
 	text, err := checkBody(text)
 	if err != nil {
@@ -761,6 +762,10 @@ func (s *Store) PostMessage(ctx context.Context, account int64, actor Actor, ref
 				return err
 			}
 		}
+		ids, err := checkAttachments(ctx, tx, account, actor, text)
+		if err != nil {
+			return err
+		}
 		now := s.now()
 		out = Message{BotID: b.ID, ThreadID: thread, Role: "user", Origin: actor.Origin, Author: actor.Name, Body: text, CreatedAt: now}
 		if err := tx.QueryRow(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
@@ -772,6 +777,16 @@ func (s *Store) PostMessage(ctx context.Context, account int64, actor Actor, ref
 		}
 		err = tx.QueryRow(ctx, `SELECT id::text FROM bot_turns WHERE thread_id = $1 AND kind = 'message' AND status = 'queued' ORDER BY created_at LIMIT 1`,
 			thread).Scan(&out.TurnID)
+		if err == nil {
+			// Its files go to the host with the queued turn's: past the limits, it gets a turn of its own.
+			join, jerr := joinsQueuedTurn(ctx, tx, account, out.TurnID, ids)
+			if jerr != nil {
+				return jerr
+			}
+			if !join {
+				out.TurnID, err = "", pgx.ErrNoRows
+			}
+		}
 		if errors.Is(err, pgx.ErrNoRows) {
 			err = tx.QueryRow(ctx, `INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, model_class, trigger_message_id, created_by, created_at)
 				VALUES ($1, $2, $3, 'message', 'foreground', $4, $5, $6) RETURNING id::text`, account, b.ID, thread, out.ID, actor.Name, now).Scan(&out.TurnID)

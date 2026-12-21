@@ -210,6 +210,13 @@
   function sqlLiteral(s) {
     return "'" + s.replace(/\0/g, "").replace(/'/g, "''") + "'";
   }
+  var ATTACHMENT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+  function attachmentDataQuery(ids) {
+    const ok = [...new Set(ids.filter((id) => ATTACHMENT_ID.test(id)))];
+    if (!ok.length)
+      return "";
+    return `SELECT id::text, media_type, encode(data, 'base64') FROM attachments WHERE id IN (${ok.map(sqlLiteral).join(", ")})`;
+  }
   function fileQuery(botId, path) {
     return `SELECT path, content, sha256, revision, origin_class, updated_by, updated_at FROM bot_files WHERE bot_id = ${sqlLiteral(botId)}::uuid AND path = ${sqlLiteral(path)}`;
   }
@@ -333,6 +340,86 @@ When to use this skill, and how.
     el.append(head, body);
     return el;
   }
+  async function readAttachments(ids) {
+    const out = new Map;
+    const q = attachmentDataQuery(ids);
+    if (!q)
+      return out;
+    for (const row of await querySQLRows(q, { redirectOnUnauthorized: true })) {
+      const [id, media, b64] = row;
+      const bin = atob(String(b64).replace(/\s/g, ""));
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0;i < bin.length; i++)
+        bytes[i] = bin.charCodeAt(i);
+      out.set(id, new Blob([bytes], { type: media }));
+    }
+    return out;
+  }
+  var PREVIEW_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+  async function showAttachments(root, say = () => {}) {
+    const chips = [...root.querySelectorAll(".bot-attachment[data-attachment-id]:not([data-shown])")];
+    const images = [];
+    for (const chip of chips) {
+      chip.dataset.shown = "1";
+      const id = chip.dataset.attachmentId ?? "";
+      const name = chip.dataset.name || chip.textContent || "file";
+      if (PREVIEW_TYPES.includes(chip.dataset.mediaType ?? "")) {
+        images.push(chip);
+        continue;
+      }
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "link";
+      btn.textContent = name;
+      btn.title = `Download ${name}`;
+      btn.addEventListener("click", async () => {
+        try {
+          const blob = (await readAttachments([id])).get(id);
+          if (!blob)
+            throw new Error(`${name} is not available.`);
+          const a = document.createElement("a");
+          a.href = URL.createObjectURL(blob);
+          a.download = name;
+          document.body.append(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+        } catch (err) {
+          say(err instanceof Error ? err.message : String(err), true);
+        }
+      });
+      chip.replaceChildren(btn);
+    }
+    if (!images.length)
+      return;
+    let blobs;
+    try {
+      blobs = await readAttachments(images.map((c) => c.dataset.attachmentId ?? ""));
+    } catch {
+      return;
+    }
+    for (const chip of images) {
+      const blob = blobs.get(chip.dataset.attachmentId ?? "");
+      if (!blob)
+        continue;
+      const name = chip.dataset.name || chip.textContent || "image";
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.target = "_blank";
+      a.rel = "noopener";
+      a.title = `Open ${name}`;
+      const img = document.createElement("img");
+      img.src = url;
+      img.alt = name;
+      img.loading = "lazy";
+      a.append(img);
+      const caption = document.createElement("span");
+      caption.textContent = name;
+      chip.classList.add("image");
+      chip.replaceChildren(a, caption);
+    }
+  }
   function mountBotChat(root, opts) {
     const say = opts.say ?? (() => {});
     const go = opts.go ?? ((url) => location.href = url);
@@ -353,6 +440,8 @@ When to use this skill, and how.
         log.scrollTop = log.scrollHeight;
     };
     follow();
+    if (log)
+      showAttachments(log, say);
     const showState = () => {
       if (!state)
         return;
@@ -380,8 +469,10 @@ When to use this skill, and how.
       if (m.threadId !== opts.threadId || !seen.add(m.id))
         return;
       log?.querySelector("[data-empty-chat]")?.remove();
-      log?.append(messageElement(m));
+      const el = messageElement(m);
+      log?.append(el);
       follow();
+      showAttachments(el, say);
     };
     const showBlocks = (b) => {
       if (!liveBlocks)
@@ -422,24 +513,31 @@ When to use this skill, and how.
       }
     });
     const composer = root.querySelector("#bot-composer");
+    const composerBox = composer?.querySelector("textarea[name=text]") ?? null;
+    const panel = composer?.querySelector("#bot-attachments") ?? null;
+    const files = composer && composerBox && panel && globalThis.imageAttachments ? globalThis.imageAttachments(composerBox, composer, { panel }) : null;
     composer?.addEventListener("submit", async (e) => {
       e.preventDefault();
-      const box = composer.querySelector("textarea[name=text]");
+      const box = composerBox;
       const send = composer.querySelector("button[type=submit]");
-      const text = box?.value.trim() ?? "";
-      if (!text || !box)
+      const words = box?.value.trim() ?? "";
+      if (!box || !words && !files?.hasFiles())
         return;
       if (send)
         send.disabled = true;
+      files?.setDisabled(true);
       try {
+        const text = files?.hasFiles() ? await files.prompt(words) : words;
         await fetchJSON("POST", `/api/bots/${encodeURIComponent(opts.botId)}/messages`, { text, threadId: opts.threadId }, { redirectOnUnauthorized: true });
         box.value = "";
+        files?.clear();
         say("");
       } catch (err) {
         say(err instanceof Error ? err.message : String(err), true);
       } finally {
         if (send)
           send.disabled = false;
+        files?.setDisabled(false);
       }
     });
     root.querySelector("[data-new-thread]")?.addEventListener("click", async () => {

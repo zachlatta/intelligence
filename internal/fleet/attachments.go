@@ -21,7 +21,19 @@ func resolveImages(ctx context.Context, tx pgx.Tx, host, kind string, args json.
 	}
 	var text *string
 	var images *[]attachment.Image
+	var after func(before string)
 	switch a := parsed.(type) {
+	case hostclient.BotTurnStartArgs:
+		// Only the turn's own part (its messages or routine) is resolved, never the bot's files
+		// in the rest of a new agent's prompt; the new agent's prompt ends with that part.
+		parsed = &a
+		text = &a.TurnPrompt
+		images = &a.Attachments
+		after = func(before string) {
+			if head, ok := strings.CutSuffix(a.Prompt, before); ok {
+				a.Prompt = head + a.TurnPrompt
+			}
+		}
 	case hostclient.CreateAgentArgs:
 		parsed = &a
 		text = &a.Prompt
@@ -49,6 +61,7 @@ func resolveImages(ctx context.Context, tx pgx.Tx, host, kind string, args json.
 	if !attachment.Reference.MatchString(*text) {
 		return args, nil
 	}
+	before := *text
 	seen := map[string]bool{}
 	total := 0
 	for _, m := range attachment.Reference.FindAllStringSubmatch(*text, -1) {
@@ -77,6 +90,9 @@ func resolveImages(ctx context.Context, tx pgx.Tx, host, kind string, args json.
 			}
 		}
 		*text = strings.ReplaceAll(*text, m[0], label)
+	}
+	if after != nil {
+		after(before)
 	}
 	return json.Marshal(parsed)
 }

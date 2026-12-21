@@ -1,8 +1,9 @@
 // The bot page's live chat: it follows GET /api/bots/{id}/stream (bots_stream.go) and shows each
-// new message, the bot's turn state, and the running turn's agent's activity; its composer, New
-// thread, thread switcher and Cancel turn write through /api/bots.
+// new message (with the images and files it attaches), the bot's turn state, and the running
+// turn's agent's activity; its composer (with the shared file and image picker), New thread,
+// thread switcher and Cancel turn write through /api/bots.
 
-import { fetchJSON } from "../api/client";
+import { fetchJSON, querySQLRows } from "../api/client";
 import { openSSEStream, type SSEStream } from "../api/sse";
 import type {
   BotMessage,
@@ -15,7 +16,7 @@ import type {
   BotThreadRequest,
   RunStreamBlocks,
 } from "../api/types.gen";
-import { cancelTarget, MessageLog, stateText, streamURL } from "./logic";
+import { attachmentDataQuery, cancelTarget, MessageLog, stateText, streamURL } from "./logic";
 
 export interface BotChat {
   close(): void;
@@ -60,6 +61,90 @@ export function messageElement(m: BotStreamMessage): HTMLElement {
   return el;
 }
 
+/** readAttachments is the bytes of the attachments ids, by id, as Blobs (read through /api/sql). */
+async function readAttachments(ids: string[]): Promise<Map<string, Blob>> {
+  const out = new Map<string, Blob>();
+  const q = attachmentDataQuery(ids);
+  if (!q) return out;
+  for (const row of await querySQLRows(q, { redirectOnUnauthorized: true })) {
+    const [id, media, b64] = row as [string, string, string];
+    const bin = atob(String(b64).replace(/\s/g, ""));
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    out.set(id, new Blob([bytes], { type: media }));
+  }
+  return out;
+}
+
+const PREVIEW_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+
+/**
+ * showAttachments makes each attachment in root (a .bot-attachment the server rendered from an
+ * [attachment:<id>] reference) usable: an image gets its preview, linking to the full image; any
+ * other file a button that downloads it. A file's bytes are read only when it is downloaded.
+ */
+export async function showAttachments(root: ParentNode, say: (text: string, warn?: boolean) => void = () => {}): Promise<void> {
+  const chips = [...root.querySelectorAll<HTMLElement>(".bot-attachment[data-attachment-id]:not([data-shown])")];
+  const images: HTMLElement[] = [];
+  for (const chip of chips) {
+    chip.dataset.shown = "1";
+    const id = chip.dataset.attachmentId ?? "";
+    const name = chip.dataset.name || chip.textContent || "file";
+    if (PREVIEW_TYPES.includes(chip.dataset.mediaType ?? "")) {
+      images.push(chip);
+      continue;
+    }
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "link";
+    btn.textContent = name;
+    btn.title = `Download ${name}`;
+    btn.addEventListener("click", async () => {
+      try {
+        const blob = (await readAttachments([id])).get(id);
+        if (!blob) throw new Error(`${name} is not available.`);
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = name;
+        document.body.append(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(a.href), 60_000);
+      } catch (err) {
+        say(err instanceof Error ? err.message : String(err), true);
+      }
+    });
+    chip.replaceChildren(btn);
+  }
+  if (!images.length) return;
+  let blobs: Map<string, Blob>;
+  try {
+    blobs = await readAttachments(images.map((c) => c.dataset.attachmentId ?? ""));
+  } catch {
+    return; // the chips keep their names
+  }
+  for (const chip of images) {
+    const blob = blobs.get(chip.dataset.attachmentId ?? "");
+    if (!blob) continue;
+    const name = chip.dataset.name || chip.textContent || "image";
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.target = "_blank";
+    a.rel = "noopener";
+    a.title = `Open ${name}`;
+    const img = document.createElement("img");
+    img.src = url;
+    img.alt = name;
+    img.loading = "lazy";
+    a.append(img);
+    const caption = document.createElement("span");
+    caption.textContent = name;
+    chip.classList.add("image");
+    chip.replaceChildren(a, caption);
+  }
+}
+
 /** mountBotChat follows the bot's stream into root (the page's main element). */
 export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
   const say = opts.say ?? (() => {});
@@ -83,6 +168,7 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
     if (log) log.scrollTop = log.scrollHeight;
   };
   follow();
+  if (log) void showAttachments(log, say);
 
   const showState = (): void => {
     if (!state) return;
@@ -105,8 +191,10 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
   const addMessage = (m: BotStreamMessage): void => {
     if (m.threadId !== opts.threadId || !seen.add(m.id)) return;
     log?.querySelector("[data-empty-chat]")?.remove();
-    log?.append(messageElement(m));
+    const el = messageElement(m);
+    log?.append(el);
     follow();
+    void showAttachments(el, say);
   };
 
   const showBlocks = (b: RunStreamBlocks): void => {
@@ -148,22 +236,33 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
   });
 
   const composer = root.querySelector<HTMLFormElement>("#bot-composer");
+  const composerBox = composer?.querySelector<HTMLTextAreaElement>("textarea[name=text]") ?? null;
+  const panel = composer?.querySelector<HTMLElement>("#bot-attachments") ?? null;
+  // the shared file and image picker (attachments.ts): pick, drop or paste; uploads on send
+  const files = composer && composerBox && panel && globalThis.imageAttachments
+    ? globalThis.imageAttachments(composerBox, composer, { panel })
+    : null;
   composer?.addEventListener("submit", async (e) => {
     e.preventDefault();
-    const box = composer.querySelector<HTMLTextAreaElement>("textarea[name=text]");
+    const box = composerBox;
     const send = composer.querySelector<HTMLButtonElement>("button[type=submit]");
-    const text = box?.value.trim() ?? "";
-    if (!text || !box) return;
+    const words = box?.value.trim() ?? "";
+    if (!box || (!words && !files?.hasFiles())) return;
     if (send) send.disabled = true;
+    files?.setDisabled(true);
     try {
+      // uploads each file (POST /api/attachments) and adds its [attachment:<id>] reference
+      const text = files?.hasFiles() ? await files.prompt(words) : words;
       await fetchJSON<BotMessage, BotMessageRequest>("POST", `/api/bots/${encodeURIComponent(opts.botId)}/messages`,
         { text, threadId: opts.threadId }, { redirectOnUnauthorized: true });
       box.value = "";
+      files?.clear();
       say(""); // the stream brings the message, rendered, a moment later
     } catch (err) {
-      say(err instanceof Error ? err.message : String(err), true);
+      say(err instanceof Error ? err.message : String(err), true); // the files stay picked, to send again
     } finally {
       if (send) send.disabled = false;
+      files?.setDisabled(false);
     }
   });
 

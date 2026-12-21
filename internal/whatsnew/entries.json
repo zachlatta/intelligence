@@ -1,5 +1,13 @@
 [
   {
+    "id": "bots-send-images-and-files",
+    "released": "2026-12-21",
+    "title": "Bots: send images and files in the chat",
+    "summary": "A bot's chat now takes images and files: click + Attach, drop them on the composer or paste them in, with or without words (up to 8 files, 4 MiB each, 8 MiB in all). The bot gets each file in its own directory for that turn, and the chat shows an image's preview and a file's name, which downloads it.",
+    "media": "bots-send-images-and-files.png",
+    "mediaAlt": "The chat of a bot named Chief on a local instance with throwaway data: the owner's message asking about this week's chart, with an attached bar chart of example signups by week shown as a preview and an attached signups-by-week.csv shown as a download link, the bot's answer about the numbers, and below them the composer with its + Attach button and File limits."
+  },
+  {
     "id": "agent-token-requests-approve-as-asked",
     "released": "2026-12-21",
     "title": "Agent token requests: everything asked starts checked, and no password in the chat",
