@@ -111,7 +111,11 @@ func (e *Engine) askAhead(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 	if err := e.insertSecretRequests(ctx, tx, r, id, secrets); err != nil {
 		return "", err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET note = $2, updated_at = $3 WHERE id = $1`, r.ID, note, e.Now()); err != nil {
+	askBlocked := strings.ToLower(strings.TrimSpace(m.BlockedBy))
+	if askBlocked == "" && len(secrets) > 0 {
+		askBlocked = "credential"
+	}
+	if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET note = $2, ask_blocked_by = $3, escalated_to_owner = false, escalated_reason = '', updated_at = $4 WHERE id = $1`, r.ID, note, askBlocked, e.Now()); err != nil {
 		return "", err
 	}
 	asked := fmt.Sprintf("Asked Zach ahead of step %d (%s); the run keeps running. Keep going: carry on with this step and the gates in this same turn, "+
@@ -154,15 +158,21 @@ func (e *Engine) keepAheadAsk(ctx context.Context, tx pgx.Tx, runID, msg string)
 	if err := e.parkRun(ctx, tx, r); err != nil {
 		return msg, err
 	}
-	var summary string
-	if err := tx.QueryRow(ctx, "SELECT task_summary FROM workflow_runs WHERE id = $1", r.ID).Scan(&summary); err != nil {
+	target, err := e.runWaitTargetTx(ctx, tx, r)
+	if err != nil {
 		return msg, err
 	}
-	label := runPushLabel(summary, r.Title)
-	p := askPush(r.Account, r.ID, label, ahead.Note)
-	p.msg.SuppressAndroidBrowserIfSSE = e.recordRunNotification(ctx, tx, r.Account, r.ID, "workflow_ask", label, p.msg)
-	if e.Push != nil {
-		addPush(ctx, p)
+	if target.NeedsOwner {
+		var summary string
+		if err := tx.QueryRow(ctx, "SELECT task_summary FROM workflow_runs WHERE id = $1", r.ID).Scan(&summary); err != nil {
+			return msg, err
+		}
+		label := runPushLabel(summary, r.Title)
+		p := askPush(r.Account, r.ID, label, ahead.Note)
+		p.msg.SuppressAndroidBrowserIfSSE = e.recordRunNotification(ctx, tx, r.Account, r.ID, "workflow_ask", label, p.msg)
+		if e.Push != nil {
+			addPush(ctx, p)
+		}
 	}
 	title := ""
 	if r.Step >= 0 && r.Step < len(r.Def.Steps) {

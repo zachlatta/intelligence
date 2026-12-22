@@ -326,23 +326,53 @@ func (e *Engine) SendSignoffDigests(ctx context.Context) error {
 			return err
 		}
 		now := e.Now()
-		rows, err := tx.Query(ctx, `SELECT r.account_id, array_agg(r.id::text ORDER BY r.updated_at, r.id),
-				array_agg(CASE WHEN r.task_summary <> '' THEN r.task_summary ELSE r.title END ORDER BY r.updated_at, r.id)
+		rows, err := tx.Query(ctx, `SELECT r.account_id, r.id::text,
+				CASE WHEN r.task_summary <> '' THEN r.task_summary ELSE r.title END
 			FROM workflow_runs r
 			WHERE r.status = 'parked_signoff'
 			  AND NOT EXISTS (SELECT 1 FROM signoff_digests g WHERE g.account_id = r.account_id AND g.sent_at > $1)
-			GROUP BY r.account_id ORDER BY r.account_id`, now.Add(-SignoffDigestEvery))
+			ORDER BY r.account_id, r.updated_at, r.id`, now.Add(-SignoffDigestEvery))
 		if err != nil {
 			return err
 		}
-		out, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (digest, error) {
-			var g digest
-			return g, row.Scan(&g.account, &g.ids, &g.labels)
+		type cand struct {
+			account int64
+			id      string
+			label   string
+		}
+		cands, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (cand, error) {
+			var c cand
+			return c, row.Scan(&c.account, &c.id, &c.label)
 		})
 		if err != nil {
 			return err
 		}
-		for _, g := range out {
+		byAcct := map[int64]*digest{}
+		var acctOrder []int64
+		for _, c := range cands {
+			r, err := scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.id = $1", c.id))
+			if err != nil {
+				return err
+			}
+			target, err := e.runWaitTargetTx(ctx, tx, r)
+			if err != nil {
+				return err
+			}
+			if !target.NeedsOwner {
+				continue
+			}
+			g, ok := byAcct[c.account]
+			if !ok {
+				g = &digest{account: c.account}
+				byAcct[c.account] = g
+				acctOrder = append(acctOrder, c.account)
+			}
+			g.ids = append(g.ids, c.id)
+			g.labels = append(g.labels, c.label)
+		}
+		for _, acct := range acctOrder {
+			g := *byAcct[acct]
+			out = append(out, g)
 			if _, err := tx.Exec(ctx, `INSERT INTO signoff_digests (account_id, sent_at, run_ids) VALUES ($1, $2, $3::uuid[])`,
 				g.account, now, g.ids); err != nil {
 				return err

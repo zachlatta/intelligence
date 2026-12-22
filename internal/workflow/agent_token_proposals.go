@@ -735,16 +735,16 @@ func (e *Engine) ApproveProposalWithAgentToken(ctx context.Context, t AgentToken
 		if err := lockWorkflowAccount(ctx, tx, cur.Account); err != nil {
 			return err
 		}
-		var status, op, proposer, proposedBy, filedByAgentID, summary, input, host, repo string
+		var status, op, proposer, proposedBy, filedByAgentID, summary, input, host, repo, ownerBotID, ownerBotSlug string
 		var wid, bid *string
 		var before, proposed []byte
 		var expired, hasSecretSlots bool
 		var rev int
 		err = tx.QueryRow(ctx, `SELECT status, operation, proposer, proposed_by, filed_by_agent_id, workflow_id::text, bot_id::text, summary, input, host, repo,
-			before_state, proposed_state, expires_at <= $3, revision, coalesce(jsonb_array_length(secret_slots), 0) > 0
+			before_state, proposed_state, expires_at <= $3, revision, coalesce(jsonb_array_length(secret_slots), 0) > 0, coalesce(owner_bot_id::text, ''), owner_bot_slug
 			FROM workflow_proposals WHERE id = $1 AND account_id = $2 FOR UPDATE`, proposalID, cur.Account, e.Now()).Scan(
 			&status, &op, &proposer, &proposedBy, &filedByAgentID, &wid, &bid, &summary, &input, &host, &repo,
-			&before, &proposed, &expired, &rev, &hasSecretSlots)
+			&before, &proposed, &expired, &rev, &hasSecretSlots, &ownerBotID, &ownerBotSlug)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}
@@ -832,7 +832,13 @@ func (e *Engine) ApproveProposalWithAgentToken(ctx context.Context, t AgentToken
 			if len(deps) == 0 && verifyErr != nil {
 				return verifyErr
 			}
-			runCtx := withProposal(WithInitialSummary(ctx, normalizeProposalSummary(summary)), proposalID)
+			if ownerBotID == "" && ownerBotSlug == "" {
+				ownerBotID, ownerBotSlug, err = resolveBotOwnerTx(ctx, tx, cur.Account, cur.BotID, agentID, cur.RequestedAgentID)
+				if err != nil {
+					return err
+				}
+			}
+			runCtx := withOwnerBot(withProposal(WithInitialSummary(ctx, normalizeProposalSummary(summary)), proposalID), ownerBotID, ownerBotSlug)
 			run, err := e.startRunWithDepsAndSecretsTx(runCtx, tx, cur.Account, *wid, input, host, repo, time.Time{}, deps, nil)
 			if err != nil {
 				return err

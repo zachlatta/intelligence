@@ -412,8 +412,16 @@ func (e *Engine) Propose(ctx context.Context, account int64, proposer string, r 
 			}
 		}
 		filedByAgent := proposalFilerAgentOf(ctx)
-		if err := tx.QueryRow(ctx, `INSERT INTO workflow_proposals(account_id,proposer,operation,workflow_id,summary,before_state,proposed_state,created_at,expires_at,proposed_by,run_id,replaces_id,input,host,repo,secret_slots,filed_by_agent_id,bot_id)
-   VALUES($1,$2,$3,NULLIF($4,'')::uuid,$5,$6,$7,$8::timestamptz,$8::timestamptz+interval '7 days',$9,$10,NULLIF($11,'')::uuid,$12,$13,$14,$15,$16,NULLIF($17,'')::uuid) RETURNING id::text`, account, proposer, r.Operation, r.WorkflowID, r.Summary, b, p, e.Now(), r.ProposedBy, r.RunID, r.ReplacesID, r.Input, r.Host, r.Repo, slotsJSON, filedByAgent, botID).Scan(&id); err != nil {
+		var ownerBotID, ownerBotSlug string
+		if r.Operation == "run" {
+			var oerr error
+			ownerBotID, ownerBotSlug, oerr = resolveBotOwnerTx(ctx, tx, account, "", filedByAgent, r.ProposedBy, proposer)
+			if oerr != nil {
+				return oerr
+			}
+		}
+		if err := tx.QueryRow(ctx, `INSERT INTO workflow_proposals(account_id,proposer,operation,workflow_id,summary,before_state,proposed_state,created_at,expires_at,proposed_by,run_id,replaces_id,input,host,repo,secret_slots,filed_by_agent_id,bot_id,owner_bot_id,owner_bot_slug)
+   VALUES($1,$2,$3,NULLIF($4,'')::uuid,$5,$6,$7,$8::timestamptz,$8::timestamptz+interval '7 days',$9,$10,NULLIF($11,'')::uuid,$12,$13,$14,$15,$16,NULLIF($17,'')::uuid,NULLIF($18,'')::uuid,$19) RETURNING id::text`, account, proposer, r.Operation, r.WorkflowID, r.Summary, b, p, e.Now(), r.ProposedBy, r.RunID, r.ReplacesID, r.Input, r.Host, r.Repo, slotsJSON, filedByAgent, botID, ownerBotID, ownerBotSlug).Scan(&id); err != nil {
 			return err
 		}
 		if len(deps) > 0 {
@@ -498,13 +506,13 @@ func (e *Engine) DecideWithSecrets(ctx context.Context, account int64, actorUser
 		if err := lockWorkflowAccount(ctx, tx, account); err != nil {
 			return err
 		}
-		var status, operation, summary, input, host, repo string
+		var status, operation, summary, input, host, repo, ownerBotID, ownerBotSlug string
 		var wid, bid *string
 		var before, proposed, after, secretSlotsJSON []byte
 		var expired bool
 		var rev int
-		err := tx.QueryRow(ctx, `SELECT status,workflow_id::text,bot_id::text,before_state,proposed_state,after_state,expires_at <= $3,operation,summary,input,host,repo,secret_slots,revision
-   FROM workflow_proposals WHERE id=$1 AND account_id=$2 FOR UPDATE`, id, account, e.Now()).Scan(&status, &wid, &bid, &before, &proposed, &after, &expired, &operation, &summary, &input, &host, &repo, &secretSlotsJSON, &rev)
+		err := tx.QueryRow(ctx, `SELECT status,workflow_id::text,bot_id::text,before_state,proposed_state,after_state,expires_at <= $3,operation,summary,input,host,repo,secret_slots,revision,coalesce(owner_bot_id::text,''),owner_bot_slug
+   FROM workflow_proposals WHERE id=$1 AND account_id=$2 FOR UPDATE`, id, account, e.Now()).Scan(&status, &wid, &bid, &before, &proposed, &after, &expired, &operation, &summary, &input, &host, &repo, &secretSlotsJSON, &rev, &ownerBotID, &ownerBotSlug)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}
@@ -650,7 +658,7 @@ func (e *Engine) DecideWithSecrets(ctx context.Context, account int64, actorUser
 					Submissions: secrets,
 				}
 			}
-			runCtx := withProposal(WithInitialSummary(ctx, normalizeProposalSummary(summary)), id)
+			runCtx := withOwnerBot(withProposal(WithInitialSummary(ctx, normalizeProposalSummary(summary)), id), ownerBotID, ownerBotSlug)
 			run, err := e.startRunWithDepsAndSecretsTx(runCtx, tx, account, *wid, input, host, repo, time.Time{}, deps, launch)
 			if err != nil {
 				return err

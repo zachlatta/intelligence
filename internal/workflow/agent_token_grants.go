@@ -276,7 +276,11 @@ func (e *Engine) LaunchWithAgentToken(ctx context.Context, t AgentToken, workflo
 		if err != nil {
 			return err
 		}
-		runID, err := e.startRunWithDepsAndSecretsTx(ctx, tx, cur.Account, workflowID, input, "", repo, time.Time{}, nil, nil)
+		ownerBotID, ownerBotSlug, err := resolveBotOwnerTx(ctx, tx, cur.Account, cur.BotID, agentID, cur.RequestedAgentID)
+		if err != nil {
+			return err
+		}
+		runID, err := e.startRunWithDepsAndSecretsTx(withOwnerBot(ctx, ownerBotID, ownerBotSlug), tx, cur.Account, workflowID, input, "", repo, time.Time{}, nil, nil)
 		if err != nil {
 			return err
 		}

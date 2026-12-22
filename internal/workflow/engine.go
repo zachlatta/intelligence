@@ -1095,6 +1095,14 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 	if errors.Is(err, fleet.ErrUnknownHost) {
 		return "", bad("host %s has not reported yet", host)
 	}
+	if err == nil && id != "" {
+		if ownerBotID, ownerBotSlug := ownerBotFrom(ctx); ownerBotID != "" || ownerBotSlug != "" {
+			if _, uerr := tx.Exec(ctx, `UPDATE workflow_runs SET owner_bot_id = NULLIF($2, '')::uuid, owner_bot_slug = $3 WHERE id = $1`,
+				id, ownerBotID, ownerBotSlug); uerr != nil {
+				return "", uerr
+			}
+		}
+	}
 	return id, err
 }
 
@@ -1577,11 +1585,19 @@ func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (strin
 			// An ask ahead leaves the run running with its note set: Zach is told at once all the same.
 			if err := tx.QueryRow(ctx, "SELECT status, task_summary, note FROM workflow_runs WHERE id = $1", r.ID).Scan(&newStatus, &summary, &note); err == nil &&
 				(newStatus == Waiting || (m.ForStep != "" && newStatus == Running && note != "")) {
-				label := runPushLabel(summary, r.Title)
-				p := askPush(r.Account, r.ID, label, m.Note)
-				p.msg.SuppressAndroidBrowserIfSSE = e.recordRunNotification(ctx, tx, r.Account, r.ID, "workflow_ask", label, p.msg)
-				if e.Push != nil {
-					addPush(ctx, p)
+				cur := r
+				cur.Status = newStatus
+				target, terr := e.runWaitTargetTx(ctx, tx, cur)
+				if terr != nil {
+					return terr
+				}
+				if target.NeedsOwner {
+					label := runPushLabel(summary, r.Title)
+					p := askPush(r.Account, r.ID, label, m.Note)
+					p.msg.SuppressAndroidBrowserIfSSE = e.recordRunNotification(ctx, tx, r.Account, r.ID, "workflow_ask", label, p.msg)
+					if e.Push != nil {
+						addPush(ctx, p)
+					}
 				}
 			}
 		}
@@ -1670,7 +1686,11 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 		at := e.Now()
 		waiting := strings.TrimSpace(m.WaitingOn)
 		if r.Status == Waiting || r.Status == ParkedSignoff || (r.Step >= 0 && r.Step < len(r.Def.Steps) && r.Def.Steps[r.Step].Kind == KindSignoff) {
-			waiting = "Zach"
+			target, err := e.runWaitTargetTx(ctx, tx, r)
+			if err != nil {
+				return "", err
+			}
+			waiting = target.WaitingOn
 		} else if waiting == "" {
 			modelWait, err := hasOpenModelWait(ctx, tx, r.ID)
 			if err != nil {
@@ -2109,6 +2129,13 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 		if err := e.insertSecretRequests(ctx, tx, r, askEventID, secrets); err != nil {
 			return "", err
 		}
+		askBlocked := strings.ToLower(strings.TrimSpace(m.BlockedBy))
+		if askBlocked == "" && (len(secrets) > 0 || carriedSecrets > 0) {
+			askBlocked = "credential"
+		}
+		if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET ask_blocked_by = $2, escalated_to_owner = false, escalated_reason = '' WHERE id = $1`, r.ID, askBlocked); err != nil {
+			return "", err
+		}
 		asked := "Asked Zach. End your turn now: his reply comes as your next message."
 		if len(m.Secrets) > 0 && e.SecretBox == nil {
 			asked = "Asked Zach, but secret storage is not configured on this server (INTELLIGENCE_SECRETS_KEY), so he cannot give the secrets on the page; he can still reply. End your turn now: his reply comes as your next message."
@@ -2501,7 +2528,7 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 	if ahead.Open && (r.Status == WaitingQuota || r.Status == WaitingGateway) {
 		after = r.Status // an answer to the ask ahead does not end the wait on a model
 	}
-	if _, err = tx.Exec(ctx, "UPDATE workflow_runs SET status = $2, note = '', updated_at = $3 WHERE id = $1", r.ID, after, e.Now()); err != nil {
+	if _, err = tx.Exec(ctx, "UPDATE workflow_runs SET status = $2, note = '', ask_blocked_by = '', escalated_to_owner = false, escalated_reason = '', updated_at = $3 WHERE id = $1", r.ID, after, e.Now()); err != nil {
 		return err
 	}
 	r.Status = after
@@ -2574,7 +2601,7 @@ func (e *Engine) resumeWaiting(ctx context.Context, tx pgx.Tx, r run, prompt, ki
 		}
 		now := e.Now()
 		if _, err := tx.Exec(ctx, `UPDATE workflow_runs
-			SET status = $2, note = '', queue_reason = $3,
+			SET status = $2, note = '', ask_blocked_by = '', escalated_to_owner = false, escalated_reason = '', queue_reason = $3,
 			    resume_queued_at = $4, resume_prompt = $5, resume_event_id = $6,
 			    updated_at = $4
 			WHERE id = $1`, r.ID, Queued, why, now, prompt, replyEventID); err != nil {
@@ -2618,7 +2645,7 @@ func (e *Engine) resumeWaiting(ctx context.Context, tx pgx.Tx, r run, prompt, ki
 	}
 	now := e.Now()
 	if _, err = tx.Exec(ctx, `UPDATE workflow_runs
-		SET status = $2, note = '', park_command = NULL, resume_prompt = '', dequeued_at = $3,
+		SET status = $2, note = '', ask_blocked_by = '', escalated_to_owner = false, escalated_reason = '', park_command = NULL, resume_prompt = '', dequeued_at = $3,
 		    idle_since = NULL, idle_observation = '', updated_at = $3
 		WHERE id = $1`, r.ID, Running, now); err != nil {
 		return err

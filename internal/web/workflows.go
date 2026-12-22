@@ -702,6 +702,9 @@ type runRow struct {
 	// AgentTokenID and AgentTokenAgent: the agent approval token an agent launched the run with,
 	// and that agent's PASEO_AGENT_ID.
 	AgentTokenID, AgentTokenAgent string
+	// Bot owner and ask escalation state (workflow_runs.owner_bot_id, owner_bot_slug, ...).
+	OwnerBotID, OwnerBotSlug, AskBlockedBy, EscalatedReason, RepoURL string
+	EscalatedToOwner                                                 bool
 }
 
 func (r runRow) ResumeQueued() bool { return r.ResumeQueuedAt != nil }
@@ -723,7 +726,8 @@ const runRowSelect = `SELECT r.id::text, coalesce(nullif(r.task_summary, ''), r.
  coalesce((SELECT availability FROM host_status WHERE name=r.host),'offline'),
  r.resume_queued_at, r.reconnect_wait_due_at,
  coalesce(r.agent_token_id::text, ''),
- coalesce((SELECT u.agent_id FROM agent_approval_token_uses u WHERE u.token_id = r.agent_token_id AND u.run_id = r.id AND u.action = 'launch' AND u.allowed ORDER BY u.id LIMIT 1), '')
+ coalesce((SELECT u.agent_id FROM agent_approval_token_uses u WHERE u.token_id = r.agent_token_id AND u.run_id = r.id AND u.action = 'launch' AND u.allowed ORDER BY u.id LIMIT 1), ''),
+ coalesce(r.owner_bot_id::text, ''), r.owner_bot_slug, r.ask_blocked_by, r.escalated_to_owner, r.escalated_reason, coalesce(r.repo_url, '')
 	FROM workflow_runs r JOIN workflows w ON w.id = r.workflow_id JOIN workflow_versions v ON v.workflow_id = r.workflow_id AND v.version = r.version
  JOIN workflow_run_activity activity ON activity.run_id=r.id
 	LEFT JOIN workflow_run_queue q ON q.run_id = r.id LEFT JOIN workflow_run_answer_status st ON st.id = r.id
@@ -734,7 +738,7 @@ func scanRunRow(row pgx.CollectableRow) (runRow, error) {
 	var steps, answers []byte
 	err := row.Scan(&r.ID, &r.Title, &r.Input, &r.Status, &r.Host, &r.Repo, &r.Branch, &r.Workflow, &r.WorkflowID, &r.WorkspaceID, &r.WorkspaceTitle,
 		&r.Orchestrator, &r.ProjectAgent, &r.Note, &r.Error, &r.Step, &r.Version, &steps, &r.CreatedAt, &r.UpdatedAt, &r.FinishedAt, &r.WorkflowDeleted,
-		&r.StartRetries, &r.StartRetryAt, &r.HostOnline, &r.DaemonConnected, &r.RetryKeys, &r.QueueReason, &r.Position, &r.EstimatedMemory, &r.ProjectSelected, &r.QueuedAtCreation, &r.RequestedAt, &r.AnswerExpected, &r.AnsweredAt, &r.AnsweredVia, &r.Resolution, &r.SteeredTo, &r.ResolutionReason, &r.SteerLive, &r.FirstUncheckedAt, &answers, &r.CurrentActivity, &r.ActivityUpdatedAt, &r.ActivityETA, &r.ActivityETAEstimated, &r.ActivityWaitingOn, &r.RetriedFrom, &r.RetriedTo, &r.APIKeyID, &r.APIKeyName, &r.TaskSummary, &r.HostAvailability, &r.ResumeQueuedAt, &r.ReconnectWaitDueAt, &r.AgentTokenID, &r.AgentTokenAgent)
+		&r.StartRetries, &r.StartRetryAt, &r.HostOnline, &r.DaemonConnected, &r.RetryKeys, &r.QueueReason, &r.Position, &r.EstimatedMemory, &r.ProjectSelected, &r.QueuedAtCreation, &r.RequestedAt, &r.AnswerExpected, &r.AnsweredAt, &r.AnsweredVia, &r.Resolution, &r.SteeredTo, &r.ResolutionReason, &r.SteerLive, &r.FirstUncheckedAt, &answers, &r.CurrentActivity, &r.ActivityUpdatedAt, &r.ActivityETA, &r.ActivityETAEstimated, &r.ActivityWaitingOn, &r.RetriedFrom, &r.RetriedTo, &r.APIKeyID, &r.APIKeyName, &r.TaskSummary, &r.HostAvailability, &r.ResumeQueuedAt, &r.ReconnectWaitDueAt, &r.AgentTokenID, &r.AgentTokenAgent, &r.OwnerBotID, &r.OwnerBotSlug, &r.AskBlockedBy, &r.EscalatedToOwner, &r.EscalatedReason, &r.RepoURL)
 	if err == nil {
 		r.CurrentActivity = workflow.CleanActivity(r.CurrentActivity)
 		err = json.Unmarshal(steps, &r.Steps)
@@ -1260,19 +1264,31 @@ func workflowsPage(cfg Config, v viewer) http.HandlerFunc {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		// Attention banners must not depend on the list's filter, search or pagination.
+		// Bot-owned waiting runs currently handled by their bot are excluded from Needs you and
+		// from the Needs you tab count and list.
+		waitingRuns, botHandledWaiting, err := readWaitingRuns(ctx, v.pool, cfg.Now())
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
 		statuses := []string{}
 		var selected runStatusTab
 		for i := range tabs {
 			if tabs[i].Unanswered {
 				tabs[i].Count += unansweredCount
 			}
-			for _, c := range byStatus {
-				if tabs[i].Key == "all" {
-					tabs[i].Count += c.Count
-				} else {
-					for _, status := range tabs[i].Statuses {
-						if c.Status == status {
-							tabs[i].Count += c.Count
+			if tabs[i].Key == "waiting" {
+				tabs[i].Count += len(waitingRuns)
+			} else {
+				for _, c := range byStatus {
+					if tabs[i].Key == "all" {
+						tabs[i].Count += c.Count
+					} else {
+						for _, status := range tabs[i].Statuses {
+							if c.Status == status {
+								tabs[i].Count += c.Count
+							}
 						}
 					}
 				}
@@ -1282,18 +1298,16 @@ func workflowsPage(cfg Config, v viewer) http.HandlerFunc {
 				statuses = append(statuses, tabs[i].Statuses...)
 			}
 		}
-		list, err := readRunsPage(ctx, v.pool, r.URL.Query().Get("q"), r.URL.Query().Get("page"), selected.Unanswered, statuses...)
+		var excludeIDs []string
+		if selected.Key == "waiting" {
+			excludeIDs = botHandledWaiting
+		}
+		list, err := readRunsPage(ctx, v.pool, r.URL.Query().Get("q"), r.URL.Query().Get("page"), selected.Unanswered, excludeIDs, statuses...)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
 		list.Status = selected.Key
-		// Attention banners must not depend on the list's filter, search or pagination.
-		waitingRuns, err := readWaitingRuns(ctx, v.pool, cfg.Now())
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
 		unanswered, err := readUnansweredRuns(ctx, v.pool)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -1609,8 +1623,39 @@ func runPage(cfg Config, v viewer) http.HandlerFunc {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		var waitTarget workflow.RunWaitTarget
+		if run.Status == workflow.Waiting || run.Status == workflow.ParkedSignoff {
+			since := run.UpdatedAt
+			for _, ev := range events {
+				if ev.Kind == "ask" {
+					since = ev.At
+					break
+				}
+			}
+			isSignoff := run.Status == workflow.ParkedSignoff || (run.Step >= 0 && run.Step < len(run.Steps) && (run.Steps[run.Step].Kind == workflow.KindSignoff || run.Steps[run.Step].RequireHumanSignoff))
+			waitTarget, err = workflow.EvaluateRunWaitTarget(ctx, v.pool, workflow.RunWaitParams{
+				RunID:            run.ID,
+				WorkflowID:       run.WorkflowID,
+				Status:           run.Status,
+				Repo:             run.Repo,
+				RepoURL:          run.RepoURL,
+				IsSignoff:        isSignoff,
+				OwnerBotID:       run.OwnerBotID,
+				OwnerBotSlug:     run.OwnerBotSlug,
+				AskBlockedBy:     run.AskBlockedBy,
+				EscalatedToOwner: run.EscalatedToOwner,
+				HasPendingSecret: len(pendingSecrets) > 0,
+				WaitedSince:      since,
+			}, cfg.Now())
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+		} else {
+			waitTarget = workflow.RunWaitTarget{WaitingOn: "Zach", NeedsOwner: true}
+		}
 		slices.Reverse(emails) // oldest first, as a thread reads
-		renderWorkflows(w, "run", map[string]any{"RunV2": v2, "Version": cfg.Version, "Now": cfg.Now(), "Run": run, "Steps": stepViews(run, events, visits, cfg.Now()),
+		renderWorkflows(w, "run", map[string]any{"RunV2": v2, "Version": cfg.Version, "Now": cfg.Now(), "Run": run, "WaitTarget": waitTarget, "Steps": stepViews(run, events, visits, cfg.Now()),
 			"Agents": agents, "Before": before, "Events": events, "Emails": emails, "VoiceMemos": voiceMemos, "StartedBySchedule": startedBy, "ArchiveStatus": archiveStatus, "ArchiveError": archiveError, "Dictation": dictationPath(cfg),
 			"PendingSecrets": pendingSecrets, "Secrets": secrets, "SecretsConfigured": cfg.SecretBox != nil, "AskAhead": askAhead, "AskAheadNote": askAheadNote,
 			"DevboxTeardownAt": devboxTeardownAt, "DevboxTeardownIn": devboxTeardownIn,

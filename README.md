@@ -5646,6 +5646,16 @@ grants, across turns, with no token to keep:
   run ids from the owner's messages (asking for the id or the run's link) or from what
   `intelligence bot runs launch` prints, keeps the ids it launched in its memory to follow them up,
   and never guesses one.
+- **Bot-owned runs** (`internal/workflow/run_owner.go`). When a bot starts or proposes a run,
+  `workflow_runs.owner_bot_id` and `owner_bot_slug` record the bot (NULL/empty for runs owned by
+  Zach; existing runs are not backfilled). While a bot-owned run waits on an ask or sign-off,
+  `activity_waiting_on` names the bot's display name and the run stays out of Zach's Needs you
+  list, waiting-on-you counts, and ask or sign-off notifications, though Zach can still view and
+  answer it on the run page. Asks with `--blocked-by credential`, `money`, `destructive`, or
+  `security`, asks requesting secrets, and asks the bot explicitly escalates (`intelligence bot
+  runs escalate`) still go to Zach. As a safety fallback so no run is ever lost, a bot-owned run
+  returns to Zach's Needs you list (saying which bot has not answered) if it has waited more than
+  12 hours, or if its bot is deleted, paused, or has no active session that can answer the run.
 - **Ending.** It ends when it expires, when the owner revokes it on Agent tokens, when the bot
   gives it up (`intelligence bot session revoke`, which also withdraws a waiting request), or when
   the bot is archived (its live session revoked and a waiting request denied in the same

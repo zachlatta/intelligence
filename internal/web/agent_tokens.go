@@ -410,9 +410,9 @@ func (a *app) agentTokenRunAction(t workflow.AgentToken) http.HandlerFunc {
 		}
 		action := r.PathValue("action")
 		switch action {
-		case workflow.AgentTokenApprove, workflow.AgentTokenDeny, "reply", workflow.AgentTokenInput:
+		case workflow.AgentTokenApprove, workflow.AgentTokenDeny, "reply", workflow.AgentTokenInput, workflow.AgentTokenEscalate:
 		default:
-			workflowMessage(w, http.StatusNotFound, "unknown action: want approve, deny, reply or input")
+			workflowMessage(w, http.StatusNotFound, "unknown action: want approve, deny, reply, input or escalate")
 			return
 		}
 		if len(req.Text) > workflow.MaxAPITextBytes {
@@ -447,7 +447,7 @@ func (a *app) agentTokenRunAction(t workflow.AgentToken) http.HandlerFunc {
 		}
 		status := ""
 		_ = a.cfg.DB.QueryRow(r.Context(), "SELECT status FROM workflow_runs WHERE id = $1 AND account_id = $2", id, t.Account).Scan(&status)
-		done := map[string]string{"approve": "Approved the sign-off of", "deny": "Denied what was asked by", "reply": "Replied to", "input": "Sent input to"}[action]
+		done := map[string]string{"approve": "Approved the sign-off of", "deny": "Denied what was asked by", "reply": "Replied to", "input": "Sent input to", "escalate": "Escalated"}[action]
 		writeJSON(w, map[string]string{"message": done + " run " + id + " (" + status + ") with agent approval token " + short(t.ID) + ", on Zach's behalf.", "runId": id, "status": status})
 	}
 }

@@ -76,6 +76,10 @@ type waitingRun struct {
 	// teardown (hard_expires_at minus wipe budget), or nil if the run is not on an active devbox.
 	DevboxTeardownAt *time.Time
 	DevboxTeardownIn string
+	// FallbackNotice is non-empty when a bot-owned run fell back to Zach's Needs you list because
+	// its bot has not answered (>12h wait, bot deleted, bot paused, or no active session).
+	FallbackNotice  string
+	EscalatedReason string
 }
 
 // Bulk says whether the bulk reply panel lists the run.
@@ -114,16 +118,17 @@ func askFirstLine(s string) string {
 	return ""
 }
 
-// readWaitingRuns reads the runs waiting on a reply, oldest ask first, each with the start of its
-// note and the time since its latest ask (its last update when it has no ask event).
-func readWaitingRuns(ctx context.Context, p *pgxpool.Pool, now time.Time) ([]waitingRun, error) {
+// readWaitingRuns reads the runs waiting on Zach's reply, oldest ask first, each with the start
+// of its note and the time since its latest ask (its last update when it has no ask event).
+// Bot-owned runs that are currently handled by their bot are excluded and returned in botHandledIDs.
+func readWaitingRuns(ctx context.Context, p *pgxpool.Pool, now time.Time) ([]waitingRun, []string, error) {
 	rows, err := p.Query(ctx, runRowSelect+"WHERE r.status = ANY($1) ORDER BY r.created_at, r.id", []string{workflow.Waiting, workflow.ParkedSignoff})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	runs, err := pgx.CollectRows(rows, scanRunRow)
 	if err != nil || len(runs) == 0 {
-		return nil, err
+		return nil, nil, err
 	}
 	ids := make([]string, len(runs))
 	for i, r := range runs {
@@ -133,30 +138,30 @@ func readWaitingRuns(ctx context.Context, p *pgxpool.Pool, now time.Time) ([]wai
 	rows, err = p.Query(ctx, `SELECT run_id::text, max(at) FROM workflow_run_events
 		WHERE kind = 'ask' AND run_id = ANY($1::uuid[]) GROUP BY run_id`, ids)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var id string
 	var at time.Time
 	if _, err := pgx.ForEachRow(rows, []any{&id, &at}, func() error { asked[id] = at; return nil }); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	prefills := map[string]string{}
 	rows, err = p.Query(ctx, `SELECT DISTINCT ON (run_id) run_id::text, reply_text FROM workflow_prefills
 		WHERE active AND target_kind = 'ask' AND run_id = ANY($1::uuid[]) ORDER BY run_id, created_at DESC, id DESC`, ids)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var text string
 	if _, err := pgx.ForEachRow(rows, []any{&id, &text}, func() error { prefills[id] = text; return nil }); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	secrets := map[string]bool{}
 	rows, err = p.Query(ctx, `SELECT DISTINCT run_id::text FROM workflow_run_secrets WHERE status = 'pending' AND run_id = ANY($1::uuid[])`, ids)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if _, err := pgx.ForEachRow(rows, []any{&id}, func() error { secrets[id] = true; return nil }); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	hosts := make([]string, 0, len(runs))
 	seenHosts := map[string]bool{}
@@ -168,16 +173,46 @@ func readWaitingRuns(ctx context.Context, p *pgxpool.Pool, now time.Time) ([]wai
 	}
 	teardowns, err := readDevboxTeardowns(ctx, p, hosts)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	out := make([]waitingRun, len(runs))
-	for i, r := range runs {
+	var out []waitingRun
+	var botHandledIDs []string
+	for _, r := range runs {
 		since, ok := asked[r.ID]
 		if !ok {
 			since = r.UpdatedAt
 		}
-		w := waitingRun{runRow: r, Waited: waitedFor(now.Sub(since)), Question: noteExcerpt(r.Note, 280),
-			AskLine: noteExcerpt(askFirstLine(r.Note), 200), Prefill: prefills[r.ID]}
+		isSignoff := r.Status == workflow.ParkedSignoff || (r.Step >= 0 && r.Step < len(r.Steps) && (r.Steps[r.Step].Kind == workflow.KindSignoff || r.Steps[r.Step].RequireHumanSignoff))
+		target, err := workflow.EvaluateRunWaitTarget(ctx, p, workflow.RunWaitParams{
+			RunID:            r.ID,
+			WorkflowID:       r.WorkflowID,
+			Status:           r.Status,
+			Repo:             r.Repo,
+			RepoURL:          r.RepoURL,
+			IsSignoff:        isSignoff,
+			OwnerBotID:       r.OwnerBotID,
+			OwnerBotSlug:     r.OwnerBotSlug,
+			AskBlockedBy:     r.AskBlockedBy,
+			EscalatedToOwner: r.EscalatedToOwner,
+			HasPendingSecret: secrets[r.ID],
+			WaitedSince:      since,
+		}, now)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !target.NeedsOwner {
+			botHandledIDs = append(botHandledIDs, r.ID)
+			continue
+		}
+		w := waitingRun{
+			runRow:          r,
+			Waited:          waitedFor(now.Sub(since)),
+			Question:        noteExcerpt(r.Note, 280),
+			AskLine:         noteExcerpt(askFirstLine(r.Note), 200),
+			Prefill:         prefills[r.ID],
+			FallbackNotice:  target.FallbackNotice,
+			EscalatedReason: r.EscalatedReason,
+		}
 		if td, ok := teardowns[r.Host]; ok {
 			t := td
 			w.DevboxTeardownAt = &t
@@ -189,9 +224,9 @@ func readWaitingRuns(ctx context.Context, p *pgxpool.Pool, now time.Time) ([]wai
 		case secrets[r.ID]:
 			w.OwnPage = "asks for secrets"
 		}
-		out[i] = w
+		out = append(out, w)
 	}
-	return out, nil
+	return out, botHandledIDs, nil
 }
 
 // readDevboxTeardowns returns each active devbox's teardown start time (hard_expires_at minus its

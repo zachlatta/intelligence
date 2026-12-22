@@ -813,6 +813,9 @@ func (e *Engine) ActWithAgentToken(ctx context.Context, t AgentToken, runID, act
 	if len(agentID) > 200 || strings.ContainsAny(agentID, "\r\n\x00") {
 		agentID = ""
 	}
+	if action == AgentTokenEscalate {
+		return e.escalateWithAgentToken(ctx, t, runID, text, agentID)
+	}
 	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		cur, err := e.lockAgentToken(ctx, tx, t.Account, t.ID)
 		if err != nil {
