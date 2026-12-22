@@ -101,7 +101,7 @@ func TestNonOwnerTurnDoesNotNotifyOrCountUnread(t *testing.T) {
 }
 
 // TestOneTurnSendsAtMostOneNotice: a routine turn that calls Notify and also replies sends only
-// one notice (not two), and a second Notify call in the same turn is rejected with 429.
+// one notice (not two), and a second ordinary Notify call in the same turn is rejected with 429.
 func TestOneTurnSendsAtMostOneNotice(t *testing.T) {
 	t.Parallel()
 	f := newEngineFixture(t)
@@ -128,7 +128,7 @@ func TestOneTurnSendsAtMostOneNotice(t *testing.T) {
 	if err != nil || !n1.Notified {
 		t.Fatalf("first Notify: %+v (%v)", n1, err)
 	}
-	// Second Notify in the same turn is refused (at most 1 notice per turn).
+	// A second ordinary Notify in the same turn is refused (at most 1 ordinary notice per turn).
 	wantStatus(t, func() error {
 		_, err := f.s.Notify(f.ctx, f.ann, "host-1", turnID, Notice{Title: "Second ping", Body: "Again"})
 		return err

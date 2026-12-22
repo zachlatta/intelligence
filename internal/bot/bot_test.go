@@ -432,7 +432,7 @@ func TestNotifyFollowsPolicyAndQuietHours(t *testing.T) {
 		_, err := f.s.Notify(f.ctx, f.ann, "host-1", m.TurnID, Notice{Title: "x", Urgency: "panic"})
 		return err
 	}(), 400)
-	// A turn sends at most one notice.
+	// A turn sends at most one urgent notice.
 	wantStatus(t, func() error {
 		_, err := f.s.Notify(f.ctx, f.ann, "host-1", m.TurnID, Notice{Title: "too many", Urgency: UrgencyUrgent})
 		return err
