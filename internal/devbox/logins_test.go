@@ -830,6 +830,39 @@ func TestOtherAsksAndFailuresOnABoxStayThere(t *testing.T) {
 	}
 }
 
+// On a pre-approved run an ordinary decision stays the agent's to take, on a box as anywhere, while a
+// missing login still has its way home.
+func TestAPreApprovedRunOnABoxDecidesForItselfButGoesHomeForALogin(t *testing.T) {
+	t.Parallel()
+	f := newLogins(t)
+	f.allow("example/app")
+	run := f.running("/w/app")
+	f.exec(`INSERT INTO workflow_run_events (run_id, account_id, kind, text, at) VALUES ($1, $2, 'input', 'Zach pre-approves this run.', $3)`, run, f.accountID, f.now)
+	for _, note := range []string{"Which of the two layouts do you want?", "PDW is not logged in on this computer. Please log in and reply."} {
+		_, err := f.eng.MoveRun(t.Context(), loginsBox, run, workflow.Move{Move: "ask", Note: note})
+		if err == nil {
+			t.Fatalf("%q was asked on a pre-approved run", note)
+		}
+		for _, want := range []string{"Do not ask: take your recommendation", "and continue the step", "--blocked-by credential: the run then goes back to its own computer"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("%q: refusal lacks %q: %v", note, want, err)
+			}
+		}
+		if strings.Contains(err.Error(), "a decision or a sign-off, ask again") {
+			t.Errorf("%q: told to ask about an ordinary decision: %v", note, err)
+		}
+		if got := f.text(`SELECT status || burst_barred FROM workflow_runs WHERE id = $1`, run); got != workflow.Running {
+			t.Fatalf("after the refusal the run is %q, want still running", got)
+		}
+	}
+	if _, err := f.eng.MoveRun(t.Context(), loginsBox, run, workflow.Move{Move: "ask", Note: "PDW is not logged in.", BlockedBy: "credential"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.text(`SELECT burst_barred || ' ' || (status = 'waiting')::text FROM workflow_runs WHERE id = $1`, run); got != "returned false" {
+		t.Fatalf("barred, waiting = %q, want on its way home", got)
+	}
+}
+
 // An agent that starts on a box is told what the box lacks and how to say so; elsewhere it is not.
 func TestAnAgentOnABoxIsToldItHasNoLogins(t *testing.T) {
 	t.Parallel()

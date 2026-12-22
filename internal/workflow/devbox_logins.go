@@ -271,8 +271,9 @@ var loginWordsRe = regexp.MustCompile(`(?i)\b(?:log(?:ged|ging)?[ -]?(?:in|on|in
 // askOnDevbox refuses an ask on r that names nothing with --blocked-by while r is on a burst devbox
 // and has a host to go home to: before a person is asked, its agent says whether a login is what is
 // missing, which would send r home, rather than the server guessing from the note. A sign-off is a
-// question of its own, so it is asked as it is unless its note mentions logins at all.
-func askOnDevbox(ctx context.Context, tx pgx.Tx, r run, note string) error {
+// question of its own, so it is asked as it is unless its note mentions logins at all. On a
+// preApproved run an ordinary decision stays the agent's own (preApprovalRefusal).
+func askOnDevbox(ctx context.Context, tx pgx.Tx, r run, note string, preApproved bool) error {
 	if r.Runtime == RuntimeContainer {
 		return nil
 	}
@@ -286,8 +287,12 @@ func askOnDevbox(ctx context.Context, tx pgx.Tx, r run, note string) error {
 	if home, err := resolveHomeHost(ctx, tx, r); err != nil || home == "" {
 		return err
 	}
-	return bad("Not asked: this run is on a burst devbox, which has no PDW, vault or other login, and nobody is asked for one here. "+
-		"If a login, password, token or access is missing in any way, ask again with --blocked-by credential: the run then goes back to its own computer, which may have it, and carries on there. "+
+	const login = "This run is on a burst devbox, which has no PDW, vault or other login, and nobody is asked for one here. " +
+		"If a login, password, token or access is missing in any way, ask again with --blocked-by credential: the run then goes back to its own computer, which may have it, and carries on there."
+	if preApproved {
+		return bad("%s\n\n%s", preApprovalRefusal(), login)
+	}
+	return bad("Not asked. "+login+" "+
 		"If this is about anything else, a decision or a sign-off, ask again with what it is: --blocked-by %s (other with --why '<one line>').", otherReasons())
 }
 
