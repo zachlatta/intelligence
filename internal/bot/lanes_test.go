@@ -17,11 +17,28 @@ func (f *engineFixture) laneHosts() {
 	f.exec(`UPDATE hosts SET bot_lanes = true`)
 }
 
-// started is the bot_turn_start of turn id, or false when it has not started.
+// busyBot is a bot of account that runs three turns at once: a goal, a routine and a chat. A bot runs
+// one at a time until its owner says so.
+func (f *engineFixture) busyBot(account int64, slug string) Bot {
+	f.t.Helper()
+	f.bot(account, slug)
+	n := 3
+	b, err := f.s.Update(f.ctx, account, owner, slug, Patch{MaxTurns: &n})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return b
+}
+
+// started is the newest bot_turn_start of turn id, or false when it has not started (again).
 func (f *engineFixture) started(id string) (cmd, hostclient.BotTurnStartArgs, bool) {
 	f.t.Helper()
+	var newest string
+	if err := f.d.Owner.QueryRow(f.ctx, `SELECT coalesce(start_command_id::text, '') FROM bot_turns WHERE id = $1`, id).Scan(&newest); err != nil {
+		f.t.Fatal(err)
+	}
 	for _, c := range f.commands(hostclient.BotTurnStartKind) {
-		if a := startArgs(f.t, c); a.TurnID == id {
+		if a := startArgs(f.t, c); c.ID == newest {
 			return c, a, true
 		}
 	}
@@ -121,7 +138,7 @@ func TestAChatReplyFinishesWhileAGoalRoundRuns(t *testing.T) {
 	t.Parallel()
 	f := newEngineFixture(t)
 	f.laneHosts()
-	b := f.bot(f.ann, "chief")
+	b := f.busyBot(f.ann, "chief")
 	g, round := f.goalRound("chief", "Rewrite every guide", "agent-goal")
 	if g.ThreadID == b.DefaultThreadID {
 		t.Fatal("the goal has no thread of its own")
@@ -162,7 +179,7 @@ func TestAThreadRunsOneTurnAtATime(t *testing.T) {
 	t.Parallel()
 	f := newEngineFixture(t)
 	f.laneHosts()
-	f.bot(f.ann, "chief")
+	f.busyBot(f.ann, "chief")
 	g, round := f.goalRound("chief", "Rewrite every guide", "agent-goal")
 	reply := f.say("chief", g.ThreadID, "How far are you?")
 	f.pass()
@@ -184,7 +201,7 @@ func TestARoutineRunsDuringAChat(t *testing.T) {
 	t.Parallel()
 	f := newEngineFixture(t)
 	f.laneHosts()
-	b := f.bot(f.ann, "chief")
+	b := f.busyBot(f.ann, "chief")
 	chat := f.say("chief", "", "Think about this for a while.")
 	f.pass()
 	f.run(chat, "agent-chat")
@@ -220,7 +237,7 @@ func TestABotsTurnsAreCappedWithAPlaceForChat(t *testing.T) {
 	t.Parallel()
 	f := newEngineFixture(t)
 	f.laneHosts()
-	f.bot(f.ann, "chief")
+	f.busyBot(f.ann, "chief")
 	var routines []string
 	for i := range 3 {
 		r, err := f.s.CreateRoutine(f.ctx, f.ann, owner, "chief", RoutineSpec{Name: str(fmt.Sprintf("R%d", i)), Instructions: str("Go."), Every: str("1h")})
@@ -256,6 +273,39 @@ func TestABotsTurnsAreCappedWithAPlaceForChat(t *testing.T) {
 	}
 	if _, _, ok := f.started(routines[2]); ok {
 		t.Fatal("the third routine took the chat's place")
+	}
+}
+
+// A bot whose owner set no limit runs one turn at a time: a chat message queued while a goal's round
+// runs starts no second turn. Running more at once is opted into, per bot (maxTurns).
+func TestABotWithNoLimitSetRunsNoChatBesideAGoalRound(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	f.laneHosts()
+	f.bot(f.ann, "chief")
+	if n := f.count(`SELECT count(*) FROM bots WHERE max_turns IS NULL`); n != 1 {
+		t.Fatal("the bot has a limit of its own")
+	}
+	_, round := f.goalRound("chief", "Rewrite every guide", "agent-goal")
+	chat := f.say("chief", "", "What is on today?")
+	for range 3 {
+		f.pass()
+		f.clock.Add(time.Minute)
+		f.agent("agent-goal", "running", 0, "")
+	}
+	if _, _, ok := f.started(chat); ok {
+		t.Fatal("the chat started a second turn beside the goal's round")
+	}
+	if c, _ := f.turn(chat); c.Status != TurnQueued {
+		t.Fatalf("chat = %+v, want it queued", c)
+	}
+	if n := f.count(`SELECT count(*) FROM bot_turns WHERE status IN ('starting', 'running')`); n != 1 {
+		t.Fatalf("%d turns run at once, want 1", n)
+	}
+	f.end(round, nil)
+	f.pass()
+	if _, _, ok := f.started(chat); !ok {
+		t.Fatal("the chat never started")
 	}
 }
 
@@ -296,7 +346,7 @@ func TestMaxTurnsOneIsOneTurnInTheBotsFolder(t *testing.T) {
 func TestAnOlderHostRunsOneTurnAtATime(t *testing.T) {
 	t.Parallel()
 	f := newEngineFixture(t)
-	f.bot(f.ann, "chief")
+	f.busyBot(f.ann, "chief")
 	_, round := f.goalRound("chief", "Rewrite every guide", "agent-goal")
 	c, _, _ := f.started(round)
 	if strings.Contains(string(c.Args), "laneId") {
@@ -335,7 +385,7 @@ func TestABotWithARepositoryRunsOneTurnAtATime(t *testing.T) {
 	t.Parallel()
 	f := newEngineFixture(t)
 	f.laneHosts()
-	b := f.bot(f.ann, "chief")
+	b := f.busyBot(f.ann, "chief")
 	f.exec(`UPDATE bots SET repo = '/srv/example' WHERE id = $1`, b.ID)
 	_, round := f.goalRound("chief", "Fix the build", "agent-goal")
 	chat := f.say("chief", "", "Hi")
@@ -355,7 +405,7 @@ func TestTwoTurnsEditsToOneFileAreMerged(t *testing.T) {
 	t.Parallel()
 	f := newEngineFixture(t)
 	f.laneHosts()
-	f.bot(f.ann, "chief")
+	f.busyBot(f.ann, "chief")
 	note := "memory/2026-12-21.md"
 	put := func(p, c string) {
 		t.Helper()
@@ -459,7 +509,7 @@ func TestATurnsFileWriteMergesWithAnotherTurns(t *testing.T) {
 	t.Parallel()
 	f := newEngineFixture(t)
 	f.laneHosts()
-	f.bot(f.ann, "chief")
+	f.busyBot(f.ann, "chief")
 	if _, err := f.s.PutFile(f.ctx, f.ann, owner, "chief", "MEMORY.md", "one\ntwo\nthree\nfour\n", ""); err != nil {
 		t.Fatal(err)
 	}
@@ -498,7 +548,7 @@ func TestOnlyAGoalsRoundCheckpointsIt(t *testing.T) {
 	t.Parallel()
 	f := newEngineFixture(t)
 	f.laneHosts()
-	f.bot(f.ann, "chief")
+	f.busyBot(f.ann, "chief")
 	g, round := f.goalRound("chief", "Rewrite every guide", "agent-goal")
 	chat := f.say("chief", "", "Hi")
 	f.pass()
@@ -519,7 +569,7 @@ func TestARestartWithTwoTurnsRunningStartsNeitherTwice(t *testing.T) {
 	t.Parallel()
 	f := newEngineFixture(t)
 	f.laneHosts()
-	f.bot(f.ann, "chief")
+	f.busyBot(f.ann, "chief")
 	_, round := f.goalRound("chief", "Rewrite every guide", "agent-goal")
 	chat := f.say("chief", "", "Hi")
 	f.pass()
@@ -554,7 +604,7 @@ func TestAnOlderServerNeverSyncsTheWrongFolder(t *testing.T) {
 	t.Parallel()
 	f := newEngineFixture(t)
 	f.laneHosts()
-	f.bot(f.ann, "chief")
+	f.busyBot(f.ann, "chief")
 	_, round := f.goalRound("chief", "Rewrite every guide", "agent-goal")
 	if _, err := f.s.Done(f.ctx, f.ann, "host-1", round, ""); err != nil {
 		t.Fatal(err)
@@ -577,7 +627,7 @@ func TestAnOlderServerNeverSyncsTheWrongFolder(t *testing.T) {
 func TestTheDatabaseGivesEveryTurnItsLane(t *testing.T) {
 	t.Parallel()
 	f := newEngineFixture(t)
-	b := f.bot(f.ann, "chief")
+	b := f.busyBot(f.ann, "chief")
 	r, err := f.s.CreateRoutine(f.ctx, f.ann, owner, "chief", RoutineSpec{Name: str("R"), Instructions: str("Go."), Every: str("1h")})
 	if err != nil {
 		t.Fatal(err)
@@ -600,7 +650,7 @@ func TestAGoalTellsTheMainChatWithALink(t *testing.T) {
 	t.Parallel()
 	f := newEngineFixture(t)
 	f.laneHosts()
-	b := f.bot(f.ann, "chief")
+	b := f.busyBot(f.ann, "chief")
 	g, round := f.goalRound("chief", "Plan the offsite", "agent-goal")
 	notes := func() []string {
 		t.Helper()
@@ -666,7 +716,7 @@ func TestStoppingATurnStopsItsAgentOnly(t *testing.T) {
 	t.Parallel()
 	f := newEngineFixture(t)
 	f.laneHosts()
-	f.bot(f.ann, "chief")
+	f.busyBot(f.ann, "chief")
 	_, round := f.goalRound("chief", "Rewrite every guide", "agent-goal")
 	chat := f.say("chief", "", "Hi")
 	f.pass()
@@ -703,7 +753,7 @@ func TestARoutinesGateSeesTheBotsCurrentFiles(t *testing.T) {
 	t.Parallel()
 	f := newEngineFixture(t)
 	f.laneHosts()
-	f.bot(f.ann, "watch")
+	f.busyBot(f.ann, "watch")
 	r, err := f.s.CreateRoutine(f.ctx, f.ann, owner, "watch", RoutineSpec{Name: str("PRs"), Instructions: str("Check."), Every: str("1h"), GateCommand: str("./check")})
 	if err != nil {
 		t.Fatal(err)
@@ -738,7 +788,7 @@ func TestMaxTurnsOneDrainsABotWithTwoTurnsActive(t *testing.T) {
 	t.Parallel()
 	f := newEngineFixture(t)
 	f.laneHosts()
-	f.bot(f.ann, "chief")
+	f.busyBot(f.ann, "chief")
 	_, round := f.goalRound("chief", "Rewrite every guide", "agent-goal")
 	chat := f.say("chief", "", "Hi")
 	f.pass()
@@ -842,7 +892,7 @@ func TestTwoTurnsAdditionsNeverShareALine(t *testing.T) {
 				t.Parallel()
 				f := newEngineFixture(t)
 				f.laneHosts()
-				f.bot(f.ann, "chief")
+				f.busyBot(f.ann, "chief")
 				if _, err := f.s.PutFile(f.ctx, f.ann, owner, "chief", "MEMORY.md", start, ""); err != nil {
 					t.Fatal(err)
 				}
@@ -920,7 +970,7 @@ func TestATurnsFolderEditBuildsOnItsOwnSave(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
 			f := newEngineFixture(t)
-			f.bot(f.ann, "chief")
+			f.busyBot(f.ann, "chief")
 			put := func(content string) {
 				t.Helper()
 				if _, err := f.s.PutFile(f.ctx, f.ann, owner, "chief", c.path, content, ""); err != nil {
@@ -959,7 +1009,7 @@ func TestATurnDeletesWhatItSaved(t *testing.T) {
 	t.Parallel()
 	for _, owned := range []bool{false, true} {
 		f := newEngineFixture(t)
-		f.bot(f.ann, "chief")
+		f.busyBot(f.ann, "chief")
 		put := func(content string) {
 			t.Helper()
 			if _, err := f.s.PutFile(f.ctx, f.ann, owner, "chief", "pages/p.md", content, ""); err != nil {
@@ -993,7 +1043,7 @@ func TestATurnDeletesWhatItSaved(t *testing.T) {
 func TestATurnsUnclearEditsAreBothKept(t *testing.T) {
 	t.Parallel()
 	f := newEngineFixture(t)
-	f.bot(f.ann, "chief")
+	f.busyBot(f.ann, "chief")
 	if _, err := f.s.PutFile(f.ctx, f.ann, owner, "chief", "pages/p.md", "status: todo\nend\n", ""); err != nil {
 		t.Fatal(err)
 	}

@@ -5157,23 +5157,31 @@ both), and `bot_messages.steer_command_id` records the command. Until the host d
 (`steered_at`) the turn does not end, and for 10 seconds after (the host's report may lag); a
 steer that fails or expires, or lands after the turn ended, queues the message for a turn as any
 other. A turn goes `queued`, `starting` (a host took it),
-`running`, then `succeeded`, `failed` or `canceled`; a thread runs one turn at a time, and a bot's
-threads run beside each other (Lanes, below). Every change sends `NOTIFY` on the bot's topics (`fleet.BotTopic`, `bot:<id>`, and
+`running`, then `succeeded`, `failed` or `canceled`; a thread runs one turn at a time, and the
+threads of a bot that may run several at once run beside each other (Lanes, below). Every change sends `NOTIFY` on the bot's topics (`fleet.BotTopic`, `bot:<id>`, and
 `fleet.BotsTopic`, `bots:<account>`), so a stream or the engine wakes once it commits.
 
-**Lanes** (`internal/bot/lanes.go`). A bot chats while it works: its turns run one at a time in
+**Lanes** (`internal/bot/lanes.go`). A bot runs one turn at a time until its owner lets it run more
+(`bots.max_turns`, below). Then it chats while it works: its turns run one at a time in
 each lane, and lanes run at once. A thread's chat and goal turns are one lane, and each routine's
 turns are a lane of their own (`bot_turns.lane_id`), so neither a goal's long round in its own
 thread nor a routine holds up the main chat. The rules:
 
 - *One active turn per lane*: the unique index `bot_turns_one_active` on `(bot_id, lane_id)`. The
   server starts a turn once, under the bot's row lock, however many turns the bot runs.
-- *A cap*: at most `bots.max_turns` turns of a bot run at once (1 to 20; NULL is
-  `bot.DefaultMaxTurns`, 3: a goal, a routine and a chat, as an agent is a process of several
-  hundred MB and the smallest hosts have 16 GiB for every bot and workflow). One of the places is
-  always chat's: goal rounds and routines never take the last. Change it with `PUT /api/bots/{id}
-  {"maxTurns": 2}` or `intelligence bot update <bot> --max-turns 2` (`0`: the default); it holds
-  from the next turn on, with no restart. `1` is one turn at a time, each in the bot's main folder.
+- *A cap*: at most `bots.max_turns` turns of a bot run at once (1 to 20; NULL is the default,
+  `bot.DefaultMaxTurns`: 1, one turn at a time, each in the bot's main folder, chat first). More is
+  opted into, bot by bot; 3 is a goal, a routine and a chat (an agent is a process of several
+  hundred MB, and the smallest hosts have 16 GiB for every bot and workflow). With more than one,
+  one of the places is always chat's: goal rounds and routines never take the last. It holds
+  from the next turn on, with no restart.
+- *Raising it for one bot*. The owner: `PUT /api/bots/{id} {"maxTurns": 3}`, or with an agent token
+  that has `bot_edit`, `intelligence bot update <bot> --max-turns 3`. An agent proposes it for the
+  owner to approve, with the `propose_mutation` tool, `{"operation": "bot_update", "botSlug":
+  "<bot>", "summary": "Chat while it works", "bot": {"maxTurns": 3}}`, or with the command line,
+  `intelligence bot propose update <bot> --max-turns 3 --summary "Chat while it works"`; both
+  answer the `approvalURL`, whose page shows **Turns at once**. The same with `1` (or `0`, the
+  default), or **Undo** on the approved proposal, goes back.
 - *A folder each*: the main chat works in the bot's main folder on its host, every other lane in
   `threads/<lane id>` under it (On the host, below), and what they change is merged (Settling,
   below). Two turns never have one folder.
@@ -5190,9 +5198,10 @@ lanes) and runs one turn per bot at a time; a new host with an old server gets n
 the same. A turn at work through either upgrade, or a server restart, goes on and is never started
 twice. To go back:
 
-1. *With no deploy*: set `maxTurns` to 1 on each bot. Turns at work finish, nothing starts beside
-   them, and from then on the bot runs one turn at a time in its main folder. Setting it to `0`
-   undoes this. Goals keep their threads.
+1. *With no deploy*: set `maxTurns` to 1, or 0 for the default (which is 1), on each bot that was
+   given more (`SELECT slug, max_turns FROM bots WHERE max_turns > 1`). Turns at work finish, nothing
+   starts beside them, and from then on the bot runs one turn at a time in its main folder. Every
+   other bot runs so already. Goals keep their threads.
 2. *With the older server*, deployed over this database (keep the migration: it only adds, and
    the older server runs on it). Best after step 1, once `SELECT count(*) FROM bot_turns WHERE status
    IN ('starting', 'running') OR own_folder AND status IN ('succeeded', 'failed') AND
@@ -5336,7 +5345,8 @@ turn settling asks for the next as soon as it is due:
   /api/bots/{id}/turns/{tid}/retry` queues that same turn again; a goal's round is not retried
   (409): the goal goes on by its own rules, and its next round takes the message a round that
   never started had. A start that turns out to have worked after its turn was given up on is that
-  turn's agent after all, or is stopped if the bot runs another turn by then; one that worked after
+  turn's agent after all, or is stopped if its lane runs another turn by then (not for another lane's,
+  unless both work in the bot's main folder); one that worked after
   a retry had replaced it (`bot_turn_replaced_starts`) is stopped too, so one agent does the work. None of this counts
   toward a routine's `maxConsecutiveFailures`. A one-time routine is not used up by it: it stays
   `active` while its run waits, `ended` once that has an agent, or `paused` (saying its job was not
@@ -5350,7 +5360,9 @@ turn settling asks for the next as soon as it is due:
   the bots it named until they start themselves, so a bot that alone is broken is told of once
   (`bot_start_outages`). A bot it covered without naming that is still stuck 20 minutes after the
   outage passed gets an alert of its own, and a gate gets one until it runs again. An outage nothing
-  was seen of for two days is over.
+  was seen of for two days is over. For a bot that runs several turns at once, each lane's delay is
+  its own: a chat that starts neither puts off the alert of a routine that cannot start beside it nor
+  has it sent again. A turn that waits only for its lane or for a place is not delayed.
   A one-time job that starts over 5 minutes late is told so, and to check first that it is still
   wanted and not already done, else to do nothing but say it skipped it. For example, what waits or
   was given up on: `SELECT bot_id, kind, status, error, start_failures, start_retry_at FROM bot_turns
@@ -5414,7 +5426,10 @@ turn settling asks for the next as soon as it is due:
   JSON is merged by key and stays valid, any other text is merged by line. What cannot be merged (the
   same lines two ways, or a file deleted by one and edited by the other) is a conflict: the saved
   version stays, the turn's is kept as a bot file under `conflicts/`, `bot_file_conflicts` records
-  it, and the bot's next turn is told. A write with `intelligence bot file` that
+  it, and the bot's next turn is told. A `.json` file that is valid, which a gate may read at any
+  time, stays valid: of two values for one key the one saved first stays, broken JSON never replaces
+  valid, and valid JSON replaces what another turn left broken (`broken_json`; the version that gave
+  way is kept as above). A write with `intelligence bot file` that
   names no `--expect` is merged the same way, and refused (409, saying how to go on) when it
   cannot be. When the turn also edited its folder's copy of a file it saved so, the two are its one
   version (`ownEdit`): a copy made from the save replaces it; else they are put together line by

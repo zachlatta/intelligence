@@ -25,6 +25,7 @@ const (
 	conflictBothEdited         = "both_edited"
 	conflictEditedAfterDelete  = "edited_after_delete"
 	conflictDeletedAfterEdit   = "deleted_after_edit"
+	conflictBrokenJSON         = "broken_json"
 	conflictsDir               = "conflicts"
 	maxMergeEdits              = 2000 // line edits between two versions, past which they are not merged
 	maxConflictsTold           = 20
@@ -624,9 +625,15 @@ func (e *Engine) syncTurnEdit(ctx context.Context, tx pgx.Tx, t Turn, p, folder,
 	return e.syncEdit(ctx, tx, t, p, folder, start, now)
 }
 
+// brokenJSON: the file at p is JSON by its name, and content is not.
+func brokenJSON(p, content string) bool {
+	return strings.HasSuffix(p, ".json") && !json.Valid([]byte(content))
+}
+
 // syncEdit saves content, turn t's version of the file at p, which was baseSum ("": not there)
 // when t last knew it: as it is when nobody saved the file since, else merged; a conflict is stored
-// beside it. It reports whether any bot file changed.
+// beside it. Broken JSON never takes the place of valid, and always gives way to it: a gate may read
+// the file at any time. It reports whether any bot file changed.
 func (e *Engine) syncEdit(ctx context.Context, tx pgx.Tx, t Turn, p, content, baseSum string, now time.Time) (bool, error) {
 	saved, sum, exists, err := savedFile(ctx, tx, t.BotID, p)
 	if err != nil {
@@ -636,6 +643,14 @@ func (e *Engine) syncEdit(ctx context.Context, tx pgx.Tx, t Turn, p, content, ba
 	switch {
 	case exists && saved == content:
 		return false, nil
+	case exists && brokenJSON(p, content) && !brokenJSON(p, saved):
+		kind = conflictBrokenJSON
+	case exists && sum != baseSum && brokenJSON(p, saved) && !brokenJSON(p, content):
+		if err := e.keepAside(ctx, tx, t, p, saved, conflictBrokenJSON, now); err != nil {
+			return false, err
+		}
+		_, err := writeFile(ctx, tx, t.Account, t.BotID, turnActor(t), p, content, "", now)
+		return err == nil, err
 	case !exists && baseSum == "", exists && sum == baseSum:
 		_, err := writeFile(ctx, tx, t.Account, t.BotID, turnActor(t), p, content, "", now)
 		return err == nil, err
@@ -654,12 +669,18 @@ func (e *Engine) syncEdit(ctx context.Context, tx pgx.Tx, t Turn, p, content, ba
 			return err == nil, err
 		}
 	}
+	return true, e.keepAside(ctx, tx, t, p, content, kind, now)
+}
+
+// keepAside stores content, the version of the file at p that gave way when turn t ended, under
+// conflicts/, and records it.
+func (e *Engine) keepAside(ctx context.Context, tx pgx.Tx, t Turn, p, content, kind string, now time.Time) error {
 	at := conflictPath(t.ID, p)
 	if _, err := writeFile(ctx, tx, t.Account, t.BotID, turnActor(t), at, content, "", now); err != nil {
-		return false, err
+		return err
 	}
-	e.logf("bot %s turn %s: %s changed elsewhere during the turn (%s); the turn's version is at %s", t.BotID, t.ID, p, kind, at)
-	return true, recordConflict(ctx, tx, t, p, at, kind, now)
+	e.logf("bot %s turn %s: the turn's %s was not merged with the saved one (%s); the version that gave way is at %s", t.BotID, t.ID, p, kind, at)
+	return recordConflict(ctx, tx, t, p, at, kind, now)
 }
 
 // syncDelete deletes the file at p, which turn t deleted, unless someone else saved it since t last
@@ -733,19 +754,24 @@ func noteWritten(ctx context.Context, tx pgx.Tx, t Turn, p, sum string) error {
 // turnWrite is `intelligence bot file write`: turn t's content for the file at p. With expect it is
 // writeFile's; without, it is merged with what others saved there since t last knew the file. A
 // true conflict is refused: the turn still has its content, and can read the file and write again.
+// So is broken JSON over valid; valid JSON over broken is always taken.
 func turnWrite(ctx context.Context, tx pgx.Tx, t Turn, p, content, expect string, now time.Time) (File, error) {
 	baseSum, ok, err := turnBase(ctx, tx, t, p)
 	if err != nil {
 		return File{}, err
 	}
+	saved, sum, exists, err := savedFile(ctx, tx, t.BotID, p)
+	if err != nil {
+		return File{}, err
+	}
+	if exists && brokenJSON(p, content) && !brokenJSON(p, saved) {
+		return File{}, bad("this is not valid JSON, and %s is: it was not changed. Write it again as valid JSON", p)
+	}
 	actor, merged := turnActor(t), content
 	if expect == "" && ok {
-		saved, sum, exists, err := savedFile(ctx, tx, t.BotID, p)
-		if err != nil {
-			return File{}, err
-		}
 		switch {
 		case sum == baseSum: // nobody saved it since, or there is none and was none
+		case exists && brokenJSON(p, saved) && !brokenJSON(p, content):
 		case !exists:
 			return File{}, conflict("%s was deleted since this turn started: write it with --expect new to bring it back", p)
 		default:

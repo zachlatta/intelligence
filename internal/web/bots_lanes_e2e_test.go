@@ -61,6 +61,10 @@ func newLaneRig(t *testing.T) *laneRig {
 
 	r.wait("the host to say it keeps lanes", func() bool { return r.str(`SELECT bot_lanes FROM hosts WHERE name = 'host-1'`) == "true" })
 	r.post("/api/bots", `{"slug":"helper","name":"Helper","provider":"claude","model":"claude-opus-5-5","bgProvider":"claude","bgModel":"claude-haiku-5-5","host":"host-1"}`, &r.bot)
+	// Its owner lets it run three turns at once; a bot runs one until then.
+	if rec := call(t, h, http.MethodPut, "/api/bots/helper", `{"maxTurns":3}`, sameOriginFetch); rec.Code != http.StatusOK {
+		t.Fatalf("maxTurns = %d %s", rec.Code, rec.Body)
+	}
 	if rec := call(t, h, http.MethodPut, "/api/bots/helper/files", `{"path":"MEMORY.md","content":"# Memory\n\nfirst\n\nmiddle\n\nlast\n"}`, sameOriginFetch); rec.Code != http.StatusOK {
 		t.Fatalf("file = %d %s", rec.Code, rec.Body)
 	}

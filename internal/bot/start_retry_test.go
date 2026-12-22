@@ -525,7 +525,10 @@ func TestAGoalsOwnerMessageSurvivesARoundThatCannotStart(t *testing.T) {
 	}
 	f.exec(`UPDATE bot_goals SET status = 'needs_input' WHERE id = $1`, g.ID)
 	f.exec(`DELETE FROM bot_turns WHERE goal_id = $1`, g.ID)
-	m := f.post("chief", "Use the blue one.")
+	m, err := f.s.PostMessage(f.ctx, f.ann, owner, "chief", g.ThreadID, "Use the blue one.")
+	if err != nil {
+		t.Fatal(err)
+	}
 	f.pass()
 	f.nearlyUp(m.TurnID)
 	f.retryUntilFailed(m.TurnID)

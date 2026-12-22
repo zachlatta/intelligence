@@ -154,8 +154,7 @@ func requeueTurnTx(ctx context.Context, tx pgx.Tx, id, why string, at *time.Time
 	_, err := tx.Exec(ctx, `UPDATE bot_turns SET status = 'queued', outcome = '', error = $2, start_retry_at = $3, start_retry_until = $4,
 			start_failed = false, start_uncertain = false, finished_at = NULL, settled_at = NULL, started_at = NULL, running_at = NULL,
 			idle_since = NULL, host = '', runtime = '', provider = '', model = '', thinking = '', isolated_session = false,
-			start_command_id = NULL, workspace_id = '', container_id = '', base_files = '{}', written_files = '{}', own_folder = false,
-			transcript_seq = -1,
+			start_command_id = NULL, workspace_id = '', container_id = '', base_files = '{}', transcript_seq = -1,
 			model_group_id = NULL, model_suggestion_id = NULL
 		WHERE id = $1`, id, why, at, until)
 	return err

@@ -128,7 +128,7 @@ func BuildPrompt(in PromptInput) (system, turn string) {
 	b.WriteString("\nYou persist across turns. Your working directory is your own bot directory: your files are there, " +
 		"and edits you make to SOUL.md, AGENTS.md, USER.md, MEMORY.md, memory/*.md, " + hostclient.BotSkillPath("<name>") + ", pages/*.md and " +
 		"state/*.json are saved back to your files when the turn ends. Nothing else in it is kept.\n")
-	if bt.Runtime != RuntimeContainer {
+	if bt.Runtime != RuntimeContainer && !bt.oneAtATime() {
 		b.WriteString("\nYou can work in several threads at once: your main chat, each goal and each routine run side by side, each in a " +
 			"directory of its own with its own copy of your files. When a turn ends, its edits are merged with what the others saved. " +
 			"Work only in this turn's directory, never in another thread's. Where there is a `shared/` directory, it is your main " +
@@ -494,6 +494,8 @@ func writeConflicts(b *strings.Builder, conflicts []Conflict) {
 		switch c.Kind {
 		case conflictEditedAfterDelete:
 			fmt.Fprintf(b, "- %s was deleted while a turn edited it. It stays deleted; the edited version is %s\n", c.Path, c.StoredPath)
+		case conflictBrokenJSON:
+			fmt.Fprintf(b, "- %s was left as broken JSON by one of its two edits. It keeps the valid version; the broken one is %s\n", c.Path, c.StoredPath)
 		case conflictDeletedAfterEdit:
 			fmt.Fprintf(b, "- %s was edited while a turn deleted it. It was kept\n", c.Path)
 		default:

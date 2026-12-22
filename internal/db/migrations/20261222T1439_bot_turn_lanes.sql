@@ -29,6 +29,13 @@ BEGIN
     IF NEW.lane_id IS NULL THEN
         NEW.lane_id := CASE WHEN NEW.kind = 'routine' THEN coalesce(NEW.routine_id, NEW.thread_id) ELSE NEW.thread_id END;
     END IF;
+    -- a turn queued again has no folder until its next start gives it one: an older server, which
+    -- knows no lanes, starts it in the main folder
+    IF NEW.status = 'queued' THEN
+        NEW.own_folder := false;
+        NEW.lane_collect_command_id := NULL;
+        NEW.written_files := '{}';
+    END IF;
     -- collect_command_id is a sync of the bot's main folder, all an older server knows to ask for:
     -- its result is not this turn's work
     IF NEW.own_folder THEN
@@ -63,7 +70,7 @@ CREATE TABLE bot_file_conflicts (
     turn_id      uuid NOT NULL REFERENCES bot_turns(id) ON DELETE CASCADE,
     path         text NOT NULL CHECK (path <> ''),
     stored_path  text NOT NULL DEFAULT '',
-    kind         text NOT NULL CHECK (kind IN ('both_edited', 'edited_after_delete', 'deleted_after_edit')),
+    kind         text NOT NULL CHECK (kind IN ('both_edited', 'edited_after_delete', 'deleted_after_edit', 'broken_json')),
     created_at   timestamptz NOT NULL DEFAULT now(),
     told_turn_id uuid REFERENCES bot_turns(id) ON DELETE SET NULL
 );
@@ -71,10 +78,10 @@ CREATE TABLE bot_file_conflicts (
 CREATE INDEX bot_file_conflicts_bot ON bot_file_conflicts (bot_id, created_at DESC);
 CREATE INDEX bot_file_conflicts_account ON bot_file_conflicts (account_id, created_at DESC);
 
-COMMENT ON TABLE bot_file_conflicts IS 'Edits a bot''s turn made to one of its files that could not be merged with what another turn or the owner saved during the turn: the saved version stays at path, and the turn''s is kept as a bot file at stored_path.';
+COMMENT ON TABLE bot_file_conflicts IS 'Edits a bot''s turn made to one of its files that could not be merged with what another turn or the owner saved during the turn: the saved version stays at path, and the turn''s is kept as a bot file at stored_path (broken_json: the valid version stays, whichever it is).';
 COMMENT ON COLUMN bot_file_conflicts.turn_id IS 'The turn whose edit was not merged';
-COMMENT ON COLUMN bot_file_conflicts.stored_path IS 'Bot file holding the turn''s version (conflicts/...); empty for a deletion, which has none';
-COMMENT ON COLUMN bot_file_conflicts.kind IS 'both_edited (the same lines two ways), edited_after_delete (the turn edited a file deleted meanwhile; it stays deleted) or deleted_after_edit (the turn deleted a file edited meanwhile; it stays)';
+COMMENT ON COLUMN bot_file_conflicts.stored_path IS 'Bot file holding the version that is not at path (conflicts/...); empty for a deletion, which has none';
+COMMENT ON COLUMN bot_file_conflicts.kind IS 'both_edited (the same lines two ways), edited_after_delete (the turn edited a file deleted meanwhile; it stays deleted) deleted_after_edit (the turn deleted a file edited meanwhile; it stays) or broken_json (one of the two versions of a .json file was not valid JSON: the valid one stays, or takes its place, and stored_path has the other)';
 COMMENT ON COLUMN bot_file_conflicts.told_turn_id IS 'The later turn whose prompt told the bot; NULL until one has';
 
 ALTER TABLE bot_file_conflicts ENABLE ROW LEVEL SECURITY;

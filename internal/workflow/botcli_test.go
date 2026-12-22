@@ -100,6 +100,8 @@ func TestBotCLISendsEachCommandWithTheRightCredential(t *testing.T) {
 			"", "POST", "/api/workflow-proposals", "Bearer test-host-key", map[string]any{"operation": "bot_create", "summary": "Create scout"}},
 		{[]string{"propose", "update", "chief", "--model-group", "frontier_models_model", "--summary", "Switch model"},
 			"", "POST", "/api/workflow-proposals", "Bearer test-host-key", map[string]any{"operation": "bot_update", "botId": "chief", "summary": "Switch model"}},
+		{[]string{"propose", "update", "chief", "--max-turns", "3", "--summary", "Chat while it works"},
+			"", "POST", "/api/workflow-proposals", "Bearer test-host-key", map[string]any{"operation": "bot_update", "botId": "chief", "summary": "Chat while it works"}},
 		{[]string{"propose", "delete", "chief", "--summary", "Archive chief"},
 			"", "POST", "/api/workflow-proposals", "Bearer test-host-key", map[string]any{"operation": "bot_delete", "botId": "chief", "summary": "Archive chief"}},
 		{[]string{"message", "chief", "--text", "-"}, "What is on today?", "POST", "/api/bots/chief/messages", "Bearer iapt_test", map[string]any{"text": "What is on today?"}},
