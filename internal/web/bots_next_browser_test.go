@@ -252,7 +252,7 @@ func (demo *botsNextDemo) control(ctx context.Context, action string, v func(str
 	return "", fmt.Errorf("no such control")
 }
 
-// TestBotsNextBrowser runs testdata/bots_next_browser.py in headless Chromium against the new Bots
+// TestBotsNextBrowser runs testdata/bots_next_browser.py in headless Chromium against the Bots
 // app: each part on a server of its own, with throwaway bots. It is skipped, or required, as
 // TestBotChatMCPAppApprovalBrowser is (BOT_CHAT_MCP_APP_BROWSER=1).
 func TestBotsNextBrowser(t *testing.T) {
@@ -263,7 +263,7 @@ func TestBotsNextBrowser(t *testing.T) {
 	} else if skipped {
 		t.Skip(reason)
 	}
-	for _, part := range []string{"sending", "streaming", "switching", "scrolling", "phone", "workspace", "creating", "reconnecting", "details", "reading", "tabs", "starts", "threads", "reply", "contrast"} {
+	for _, part := range []string{"sending", "streaming", "switching", "scrolling", "phone", "workspace", "creating", "reconnecting", "details", "reading", "tabs", "starts", "threads", "reply", "contrast", "addresses"} {
 		t.Run(part, func(t *testing.T) {
 			t.Parallel()
 			demo := newBotsNextDemo(t)

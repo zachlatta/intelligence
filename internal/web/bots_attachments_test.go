@@ -28,9 +28,8 @@ func uploadFile(t *testing.T, h http.Handler, name string, data []byte) (string,
 	return out.ID, out.Reference
 }
 
-// TestBotChatSendsImagesAndFiles: the bot page's composer has the shared file and image picker,
-// a message's attachments show in the chat as a preview (an image) or a named file, never as
-// raw references, and a message cannot send a file that is not the account's.
+// TestBotChatSendsImagesAndFiles: a message's attachments reach the chat as a preview (an
+// image) or a named file, never as raw references, and a message cannot send a file that is not the account's.
 func TestBotChatSendsImagesAndFiles(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
@@ -51,18 +50,17 @@ func TestBotChatSendsImagesAndFiles(t *testing.T) {
 		t.Fatalf("unknown attachment = %d %s, want 400", rec.Code, rec.Body)
 	}
 
-	page := get(t, h, "/bots/chief", nil)
-	if page.Code != http.StatusOK {
-		t.Fatalf("/bots/chief = %d", page.Code)
-	}
-	body := page.Body.String()
+	_, r := openBotStream(t, serve(t, h), h.cookie, "/api/bots/chief/stream", "")
+	var log runStreamLog
+	log.read(t, r, func(f sseFrame) bool { return f.Event == "ready" })
+	msgs := log.of("message")
+	body := decodeFrame[botStreamMessage](t, msgs[len(msgs)-1]).HTML
 	for _, want := range []string{
-		`src="/attachments.js"`, `id="bot-attachments"`,
 		`data-attachment-id="` + imgID + `"`, `data-media-type="image/png"`, `whiteboard.png`,
 		`data-attachment-id="` + docID + `"`, `data-media-type="text/csv"`, `q4 &lt;plan&gt;.csv`,
 	} {
 		if !strings.Contains(body, want) {
-			t.Errorf("/bots/chief lacks %q", want)
+			t.Errorf("the message lacks %q: %s", want, body)
 		}
 	}
 	if strings.Contains(body, "[attachment:") || strings.Contains(body, "q4 <plan>") {

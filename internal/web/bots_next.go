@@ -24,11 +24,10 @@ import (
 	"github.com/zachlatta/intelligence/internal/fleet"
 )
 
-// The new Bots app (README, Bots: The new app): one React page at /bots-next, /bots-next/{slug}
-// and /bots-next/{slug}/pages/{name}, beside the classic pages at /bots (bots_pages.go). The server
-// sends the same shell for each address, with the roster in it; the app (ts/bots_next.tsx) routes
-// in the browser, stays live through GET /api/bots/stream and GET /api/bots/{id}/stream, reads the
-// rest as SQL and writes through /api/bots.
+// The Bots app (README, Bots: Pages): one React page at /bots, /bots/{slug} and
+// /bots/{slug}/pages/{name}. The server sends the same shell for each address, with the roster in
+// it; the app (ts/bots_next.tsx) routes in the browser, stays live through GET /api/bots/stream and
+// GET /api/bots/{id}/stream, reads the rest as SQL and writes through /api/bots.
 
 //go:embed bots_next.html
 var botsNextHTML string
@@ -94,7 +93,7 @@ func acceptsGzip(header string) bool {
 	return false
 }
 
-// botRosterRow is one bot as the new app's roster shows it.
+// botRosterRow is one bot as the app's roster shows it.
 type botRosterRow struct {
 	ID              string     `json:"id"`
 	Slug            string     `json:"slug"`
@@ -131,7 +130,7 @@ type botStreamBeat struct {
 }
 
 func readBotRoster(ctx context.Context, p *pgxpool.Pool) (botRoster, error) {
-	active, paused, archived, _, err := loadBotRoster(ctx, p)
+	active, paused, archived, err := loadBotRoster(ctx, p)
 	if err != nil {
 		return botRoster{}, err
 	}
@@ -246,9 +245,20 @@ type botsNextBoot struct {
 	PingMs    int64            `json:"pingMs"`    // how often the roster stream sends ping
 }
 
-// botsNextPage is GET /bots-next, /bots-next/{slug} (?thread=) and /bots-next/{slug}/pages/{name}:
-// the app's shell. A living page's address also carries that page, rendered here, which is where
-// the app takes every page's HTML from.
+// botsNextMoved is /bots-next and everything under it, where the app was before it became /bots: it
+// goes to the same address there, its query kept (the browser keeps what follows #). Not a permanent
+// redirect: a browser would remember that even were the address used again.
+func botsNextMoved(w http.ResponseWriter, r *http.Request) {
+	to := "/bots" + strings.TrimPrefix(r.URL.EscapedPath(), "/bots-next")
+	if r.URL.RawQuery != "" {
+		to += "?" + r.URL.RawQuery
+	}
+	http.Redirect(w, r, to, http.StatusFound)
+}
+
+// botsNextPage is GET /bots, /bots/{slug} (?thread=) and /bots/{slug}/pages/{name}: the app's
+// shell. A living page's address also carries that page, rendered here, which is where the app
+// takes every page's HTML from.
 func (a *app) botsNextPage(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
@@ -310,7 +320,7 @@ func (a *app) botsNextPage(v viewer) http.HandlerFunc {
 		data["Boot"] = template.JS(b) //nolint:gosec // json.Marshal output, inert in a type="application/json" script
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		if err := botsNextTmpl.ExecuteTemplate(w, "botsnext", data); err != nil {
-			fail(fmt.Errorf("bots-next: %w", err))
+			fail(fmt.Errorf("bots: %w", err))
 		}
 	}
 }
@@ -320,9 +330,9 @@ func readLivingPage(ctx context.Context, p *pgxpool.Pool, botID, name string) (f
 	if !botPageNameRe.MatchString(name) {
 		return f, false, nil
 	}
-	err = p.QueryRow(ctx, `SELECT path, origin_class, updated_by, content, size_bytes, revision, updated_at FROM bot_files
+	err = p.QueryRow(ctx, `SELECT path, origin_class, updated_by, content, revision, updated_at FROM bot_files
 		WHERE bot_id = $1 AND path = $2`, botID, "pages/"+name+".md").
-		Scan(&f.Path, &f.Origin, &f.UpdatedBy, &f.Content, &f.Size, &f.Revision, &f.UpdatedAt)
+		Scan(&f.Path, &f.Origin, &f.UpdatedBy, &f.Content, &f.Revision, &f.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return f, false, nil
 	}

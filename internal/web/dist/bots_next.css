@@ -633,9 +633,6 @@ body.bots-next-body {
 #bots-next .mt-4 {
   margin-top: calc(var(--spacing, 0.25rem) * 4);
 }
-#bots-next .mt-5 {
-  margin-top: calc(var(--spacing, 0.25rem) * 5);
-}
 #bots-next .mt-9 {
   margin-top: calc(var(--spacing, 0.25rem) * 9);
 }

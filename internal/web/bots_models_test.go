@@ -14,7 +14,7 @@ import (
 // TestBotOnAModelGroup: a bot made with a model group (POST /api/bots modelGroup) starts each
 // turn on the group's best eligible model for its host, from the same suggestion engine as
 // workflows, recorded as a suggestion the bot requested; SQL reads the group on the bot and the
-// suggestion on the turn; the pages show the group and offer it in the forms; and the group
+// suggestion on the turn; the roster names the group; and the group
 // cannot be deleted while a bot runs on it.
 func TestBotOnAModelGroup(t *testing.T) {
 	t.Parallel()
@@ -77,13 +77,9 @@ func TestBotOnAModelGroup(t *testing.T) {
 		t.Fatalf("sql row = %v", r)
 	}
 
-	// The pages name the group and offer it.
-	if page := get(t, h, "/bots", nil).Body.String(); !strings.Contains(page, `<option value="`+g.ID+`" selected>Frontier Models</option>`) {
-		t.Fatalf("roster lacks the group: %s", page)
-	}
-	page := get(t, h, "/bots/chief", nil).Body.String()
-	if !strings.Contains(page, `title="foreground model group">Frontier Models</span>`) || strings.Count(page, `<option value="`+g.ID+`" selected>`) != 2 {
-		t.Fatalf("bot page lacks the group: %s", page)
+	// The app names the group (its forms offer it: bots_next_browser.py, creating).
+	if c := bootOf(t, h, "/bots").Roster.Bots[0]; c.Model != "Frontier Models" || !c.ModelIsGroup {
+		t.Fatalf("roster lacks the group: %+v", c)
 	}
 
 	// The group cannot go while the bot uses it.

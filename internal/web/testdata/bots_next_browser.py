@@ -1,4 +1,4 @@
-"""Headless Chromium test of the new Bots app (/bots-next), one part per run (TestBotsNextBrowser).
+"""Headless Chromium test of the Bots app (/bots), one part per run (TestBotsNextBrowser).
 
 Arguments: base URL, session cookie name and value, and the part (a function below). The server's
 /__test/ routes (bots_next_browser_test.go) play the bots' host and a bad connection. Exit 77 skips
@@ -28,7 +28,7 @@ PIXELS = b"".join(b"\0" + bytes([40, 120, 200]) * 24 for _ in range(16))
 PNG = b"\x89PNG\r\n\x1a\n" + b"".join(struct.pack(">I", len(d)) + k + d + struct.pack(">I", zlib.crc32(k + d)) for k, d in [
     (b"IHDR", struct.pack(">IIBBBBB", 24, 16, 8, 2, 0, 0, 0)), (b"IDAT", zlib.compress(PIXELS)), (b"IEND", b"")])
 expect.set_options(timeout=10000)
-ROOT = "/bots-next"  # where the app is
+ROOT = "/bots"  # where the app is
 OUT = os.environ.get("BOTS_NEXT_OUT")  # a directory for screenshots of a run
 
 
@@ -400,8 +400,6 @@ def switching(browser):
     app.chat.get_by_role("button", name="Chief: threads").click()
     menu = app.page.locator("[data-thread-menu]")
     expect(menu.locator("a[aria-current=page]")).to_contain_text("Thread")
-    classic = menu.get_by_role("link", name="Open in classic Bots").get_attribute("href")
-    check(classic == "/bots/chief?" + side.split("?")[1], f"classic link {classic}")
     menu.get_by_role("link", name="Main").click()
     expect(app.row("Two things")).to_be_visible()
     app.chat.get_by_role("button", name="Chief: threads").click()
@@ -412,14 +410,14 @@ def switching(browser):
     reader.get_by_role("button", name="Back to Chief").click()
     expect(app.row("Two things")).to_be_visible()
 
-    # search, folds, the classic link, an archived bot, an address of nobody
+    # search, folds, an archived bot, an address of nobody
     search = app.page.get_by_role("searchbox", name="Search bots")
     search.fill("feeds")
     expect(app.page.locator("[data-roster] li")).to_have_count(1)
     search.fill("nobody-at-all")
     expect(app.page.get_by_text("No bot matches.")).to_be_visible()
     search.fill("")
-    expect(app.page.get_by_role("link", name="Back to classic Bots")).to_have_attribute("href", "/bots")
+    check(app.page.get_by_role("link", name=re.compile("classic", re.I)).count() == 0, "a link to another Bots app")
     app.page.get_by_text("Paused (1)").click()
     app.open("helper")
     expect(app.chat).to_contain_text("This bot is paused")
@@ -482,6 +480,8 @@ def scrolling(browser):
         text += f"\n\nLine {n} of the answer."
         control("rewrite", turn=turn, text=text)
     expect(app.row("Line 15 of the answer.")).to_have_count(1)
+    # a reply the reader has seen begin is not new as it grows
+    expect(app.page.locator("section[data-shown] [data-to-end]")).to_have_text("Latest")
     control("reply", turn=turn, text=text)
     control("finish", turn=turn, status="succeeded")
     control("say", thread=chief, text="And another message")
@@ -516,6 +516,15 @@ def scrolling(browser):
 
     button.click()
     eventually(lambda: app.scroller(left) <= 1, "back at the end")
+    expect(button).to_have_count(0)
+    # it goes as well once the reader scrolls there
+    app.chat.locator("[data-chat]").hover()
+    app.page.mouse.wheel(0, -900)
+    eventually(lambda: app.scroller(left) > 100, "scrolled up")
+    control("say", thread=chief, text="Said above the end")
+    expect(button).to_have_text("New messages")
+    app.page.mouse.wheel(0, 9000)
+    eventually(lambda: app.scroller(left) <= 1, "scrolled to the end")
     expect(button).to_have_count(0)
     # a draft of several lines makes the box taller: at the end, the chat goes on following
     app.box.click()
@@ -654,6 +663,7 @@ def phone(browser):
 
     # a voice note: sent or cancelled, the keyboard stays closed
     app.box.evaluate("el => el.blur()")
+    expect(app.chat.locator(".dictation")).to_be_hidden()
     for how in ["Send", "Cancel dictation"]:
         app.chat.get_by_role("button", name="Dictate").tap()
         expect(app.box).to_have_value("Said out loud")
@@ -798,10 +808,30 @@ def workspace(browser):
     form.get_by_role("button", name="Test gate").click()
     expect(form.locator("[data-gate-result]")).to_be_visible()
     check(json.loads(asked[-1][1]) == {"gateCommand": "test -s other.txt"} and "/routines/" not in asked[-1][0], f"asked {asked[-1]}")
+    result.update(wakeAgent=True, summary="2 new files", data={"files": [1, 2]}, stderr="")
+    form.get_by_role("button", name="Test gate").click()
+    for text in ["Wakes the agent", "2 new files", '{"files":[1,2]}']:
+        expect(form.locator("[data-gate-result]")).to_contain_text(text)
+    result.update(ok=False, wakeAgent=False, validJson=False, exitCode=2, error="gate exited 2", summary="", data=None, stdout="", stderr="sh: Syntax error")
+    form.get_by_role("button", name="Test gate").click()
+    for text in ["Fails: the routine would not run", "not valid JSON", "exit 2", "gate exited 2", "sh: Syntax error", "(empty)"]:
+        expect(form.locator("[data-gate-result]")).to_contain_text(text)
+    form.get_by_label("Gate command").fill(" ")
+    form.get_by_role("button", name="Test gate").click()
+    expect(toast).to_contain_text("Write a gate command to test first.")
+    check(len(asked) == 4, f"an empty gate was tested: {asked}")
+    form.get_by_label("Gate command").fill("test -s other.txt")
+    check(form.get_by_role("checkbox").is_checked(), "the routine is isolated, and its form does not say so")
+    form.get_by_role("checkbox").uncheck()
     form.get_by_text("every", exact=True).click()
     form.locator("input[name=every]").fill("90m")
     form.get_by_role("button", name="Save routine").click()
     expect(card).to_contain_text("every 1h30m")
+    card.get_by_role("button", name="Edit").click()
+    form = drawer.get_by_role("form", name="Edit Morning sweep")
+    check(not form.get_by_role("checkbox").is_checked(), "the routine is no longer isolated, and its form says it is")
+    check(form.locator("input[name=every]").input_value() == "1h30m", "the form does not show how often it runs")
+    form.get_by_role("button", name="Cancel").click()
     drawer.get_by_role("button", name="+ New routine").click()
     form = drawer.get_by_role("form", name="New routine")
     check(form.get_by_role("checkbox").is_checked(), "a new routine is not isolated by default")
@@ -841,7 +871,7 @@ def workspace(browser):
     expect(drawer).to_have_count(0)
     app.done()
 
-    # a living page's own address, in the new app
+    # a living page's own address
     app = App(browser, f"{ROOT}/chief/pages/weekly-plan")
     reader = app.page.locator("[data-reader=weekly-plan]")
     expect(reader).to_contain_text("Ours")
@@ -858,7 +888,13 @@ def creating(browser):
     app = App(browser, f"{ROOT}?new=1")
     form = app.page.get_by_role("dialog", name="New bot")
     check(form.get_by_label("Primary bot").count() == 0, "there is a primary already")
+    # a starting point fills in the emoji and the role
+    form.get_by_role("button", name="🧭 Chief of staff").click()
+    form.get_by_text("Advanced settings").click()
+    check(form.get_by_label("Emoji").input_value() == "🧭" and "my week" in form.get_by_label("What should this bot do?").input_value(), "the starting point filled in nothing")
+    form.get_by_text("Advanced settings").click()
     form.get_by_role("button", name="🤖 Blank").click()
+    check(form.get_by_label("What should this bot do?").input_value() == "", "Blank kept the other's role")
     form.get_by_label("Name", exact=True).fill("Example Gardener")
     form.get_by_label("What should this bot do?").fill("Waters the example plants.")
     form.get_by_text("Advanced settings").click()
@@ -1441,6 +1477,84 @@ def contrast(browser):
             app.page.screenshot(path=f"{OUT}/notice-{scheme}-{'phone' if screen else 'desktop'}.png")
         app.done()
     print({k: {"text": min(t for t, _ in v), "borders": min(b for _, b in v)} for k, v in worst.items()})
+
+
+def addresses(browser):
+    """Every address people and notifications already have opens what it names."""
+    chief = main_thread("chief")
+    side = api("POST", "/api/bots/chief/threads", {"title": "Side plan"})["id"]
+    control("say", thread=side, text="Said in the side thread")
+
+    def shows(app, to):
+        what, text = to
+        if what == "chat":
+            expect(app.row(text)).to_have_count(1)
+        elif what == "page":
+            expect(app.page.locator("[data-reader]")).to_contain_text("Weekly plan")
+        elif what == "tab":
+            expect(app.page.locator("[data-workspace]").get_by_role("tab", name=text)).to_have_attribute("aria-selected", "true")
+        elif what == "form":
+            expect(app.page.get_by_role("dialog", name="New bot")).to_be_visible()
+        else:
+            expect(app.page.locator("[data-roster]")).to_be_visible()
+
+    places = {
+        "": ("roster", ""), "?new=1": ("form", ""), "/chief": ("chat", "Two things"), f"/chief?thread={side}": ("chat", "Said in the side thread"),
+        f"/chief?thread={side.upper()}": ("chat", "Said in the side thread"), "/chief/pages/weekly-plan": ("page", ""),
+        "/chief#goals": ("tab", "Goals"), f"/chief?thread={chief}#routines": ("tab", "Routines"),
+    }
+    # an old link, and the same one from when the app was at /bots-next
+    for tail, to in places.items():
+        for start in ["/bots", "/bots-next"]:
+            app = App(browser, start + tail)
+            shows(app, to)
+            at = app.page.url[len(base):]
+            check(at.lower() == f"/bots{tail}".lower() or to[0] == "form" and at == "/bots", f"{start}{tail} went to {at}")
+            app.done()
+
+    # a notification, tapped: the real service worker, with an open app that has moved since it was loaded
+    app = App(browser, f"{ROOT}/chief")
+    app.box.fill("A draft for Chief")
+    app.open("scout")
+    expect(app.row("Please review")).to_be_visible()
+    app.page.evaluate("navigator.serviceWorker.ready.then(() => navigator.serviceWorker.controller || new Promise(done => navigator.serviceWorker.addEventListener('controllerchange', done))).then(() => true)")
+    worker = app.ctx.service_workers[0]
+    # a headless browser shows no notifications, and lets a window be focused only for a real tap
+    worker.evaluate("WindowClient.prototype.focus = function () { return Promise.resolve(this); }")
+
+    def tap(url):
+        worker.evaluate("""async url => {
+            const e = Object.assign(new ExtendableEvent('notificationclick'), { action: '', notification: { data: { url }, close() {} } });
+            let work;
+            e.waitUntil = p => { work = p; };
+            self.dispatchEvent(e);
+            await work;
+        }""", url)
+    tap("/bots/chief")
+    expect(app.row("Two things")).to_be_visible()
+    check(app.page.url == f"{base}/bots/chief" and app.box.input_value() == "A draft for Chief", f"at {app.page.url}, draft {app.box.input_value()!r}")
+    tap(f"/bots/chief?thread={side}")
+    expect(app.row("Said in the side thread")).to_be_visible()
+    check(app.page.evaluate("window.samePage === true"), "a tapped notification loaded the page again")
+    # from another page of Intelligence it is loaded there
+    app.page.goto(base + "/workflows")
+    tap("/bots/scout")
+    app.page.wait_for_url(base + "/bots/scout")
+    expect(app.row("Please review")).to_be_visible()
+
+    # other pages' menu goes to Bots, and counts what is unread in it
+    control("say", thread=chief, text="News from Chief")
+    app.page.goto(base + "/workflows")
+    expect(app.page.locator("#nav-sw-bots")).to_have_text("1")
+    app.page.locator(".nav-sw-btn").click()
+    app.page.locator("#bots-nav").click()
+    app.page.wait_for_url(base + "/bots")
+    app.page.evaluate("window.samePage = true")
+    expect(app.roster("chief").locator("[data-unread]")).to_have_text("1")
+    app.open("chief")
+    expect(app.row("News from Chief")).to_be_visible()
+    expect(app.roster("chief").locator("[data-unread]")).to_have_count(0)
+    app.done()
 
 
 with sync_playwright() as p:

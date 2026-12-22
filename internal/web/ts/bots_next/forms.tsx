@@ -1,5 +1,5 @@
-// The New bot form and a bot's settings: the same fields, sent as the classic forms send them
-// (bots/logic.ts botSpec and botPatch).
+// The New bot form and a bot's settings: the same fields, sent as ../bots/logic.ts
+// botSpec and botPatch make them.
 
 import { cloneElement, useId, useRef, useState, type FormEvent, type ReactElement, type ReactNode } from "react";
 import { fetchJSON } from "../api/client";

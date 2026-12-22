@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -71,208 +72,42 @@ func seedBotPages(t *testing.T, h http.Handler) bot.Bot {
 	return chief
 }
 
-// TestBotsRosterListsTheAccountsBots: /bots reads the account's bots through its own role: the
-// primary first with its badge, each with its emoji, status, models, runtime, counts and newest
-// message; paused and archived ones in their own folded sections; a New bot form that writes
-// through POST /api/bots; and Bots in the page switcher beside Workflows.
+// TestBotsRosterListsTheAccountsBots: the app starts from the account's bots, read through its own
+// role: the primary first, each with its emoji, state, newest message and unread count, then the
+// paused and archived ones; and the presets its New bot form offers.
 func TestBotsRosterListsTheAccountsBots(t *testing.T) {
-	t.Parallel()
-	h, _ := dbServer(t)
-	seedBotPages(t, h)
-
-	page := get(t, h, "/bots", nil)
-	if page.Code != http.StatusOK {
-		t.Fatalf("/bots = %d %s", page.Code, page.Body)
-	}
-	body := page.Body.String()
-	if i := strings.Index(body, "</main>"); i < 0 {
-		t.Fatalf("/bots did not render whole: %s", body[max(0, len(body)-600):])
-	}
-	for _, want := range []string{
-		`<a data-shortcut="8" data-kbd="⌘8" href="/bots" id="bots-nav" aria-current="page">Bots<span id="bots-unread"></span></a>`,
-		`id="nav-sw-bots"`, `aria-label="1 unread message" data-unread>1</span>`,
-		`🧭`, `Chief`, `Two things: the example launch review`,
-		`bot-dot queued`, `data-bots-new`, `<option value="chief-of-staff"`, `src="/bots.js"`, `<time datetime=`, `data-inbox-time`,
-		`Paused`, `Helper`, `Archived`, `Gone bot`,
-		// the primary bot's hero spotlight, with its star; a calm search pill
-		`class="bot-hero"`, `href="/bots/chief" data-bot-hero`, `class="bot-star"`, `placeholder="Search"`,
-		// the What's New note stays off the chat app (the switcher keeps its dot)
-		`data-quiet-whatsnew`,
-	} {
-		if !strings.Contains(body, want) {
-			t.Errorf("/bots lacks %q", want)
-		}
-	}
-	// the inbox is calm: no technical pills (model, runtime, routine and page counts) in its rows
-	roster := body[strings.Index(body, `aria-label="Bot roster"`):strings.Index(body, `id="bot-new-modal"`)]
-	for _, noisy := range []string{`claude-opus-5-5`, `V1 Paseo`, `V2 Container`, `1 page`, `1 routine`, `class="badge`, `unread</span>`} {
-		if strings.Contains(roster, noisy) {
-			t.Errorf("the roster shows the technical pill %q", noisy)
-		}
-	}
-	if strings.Index(body, ">Chief<") > strings.Index(body, ">Helper<") {
-		t.Error("the primary bot is not first")
-	}
-	if strings.Contains(body, `method="post"`) || strings.Contains(body, `action="/bots`) {
-		t.Error("the roster posts a form to a page route")
-	}
-	if strings.Count(body, "data-unread>") != 1 {
-		t.Errorf("unread badges = %d, want only chief's", strings.Count(body, "data-unread>"))
-	}
-	// read, its badge goes
-	if rec := call(t, h, http.MethodPost, "/api/bots/chief/read", `{}`, sameOriginFetch); rec.Code != http.StatusOK {
-		t.Fatalf("read = %d %s", rec.Code, rec.Body)
-	}
-	if body := get(t, h, "/bots", nil).Body.String(); strings.Contains(body, "data-unread>") {
-		t.Error("a read bot still shows unread")
-	}
-	if strings.Index(body, `href="/workflows"`) > strings.Index(body, `href="/bots"`) {
-		t.Error("Bots is not after Workflows in the page switcher")
-	}
-
-	// another account sees none of them
-	other := sessionFor(t, h.(*testServer).store, extraAccountFor(t, h, "other"))
-	rec := call(t, anon(h), http.MethodGet, "/bots", "", nil, other)
-	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), `href="/bots/chief"`) {
-		t.Fatalf("other account's roster = %d, shows chief: %v", rec.Code, strings.Contains(rec.Body.String(), `href="/bots/chief"`))
-	}
-	if rec := call(t, anon(h), http.MethodGet, "/bots", "", nil); rec.Code != http.StatusSeeOther {
-		t.Fatalf("signed out = %d", rec.Code)
-	}
-}
-
-// TestBotPageShowsChatAndInspector: /bots/{slug} renders the chat (Markdown, local times, the
-// composer that posts through the API) and the inspector's tabs: living pages rendered safely,
-// memory, skills (shared ones read-only), routines with their firing log, and soul & settings.
-func TestBotPageShowsChatAndInspector(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
 	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.AssemblyAIKey = "throwaway" })
 	chief := seedBotPages(t, h)
-
-	page := get(t, h, "/bots/chief", nil)
-	if page.Code != http.StatusOK {
-		t.Fatalf("/bots/chief = %d %s", page.Code, page.Body)
+	boot := bootOf(t, h, "/bots")
+	if got := slugsOf(boot.Roster); !slices.Equal(got, []string{"chief", "helper", "gone"}) {
+		t.Fatalf("roster = %v", got)
 	}
-	body := page.Body.String()
-	for _, want := range []string{
-		`data-bot-id="` + chief.ID + `"`, `data-thread-id="` + chief.DefaultThreadID + `"`,
-		`What needs me <strong>today</strong>?`, `<strong>example launch</strong>`, `<time datetime=`,
-		`id="bot-composer"`, `aria-label="New chat"`, `id="dictate"`,
-		`data-tab="pages"`, `data-tab="memory"`, `data-tab="skills"`, `data-tab="routines"`, `data-tab="settings"`,
-		`pages/weekly-plan.md`, `<h1>Weekly plan</h1>`, `href="/bots/chief/pages/weekly-plan"`,
-		`MEMORY.md`, `memory/2026-12-20.md`, triageSkill, `skill library`, `provenance`,
-		`Morning sweep`, `test -s queue.txt`, `data-test-gate="`, `data-test-gate title=`, `>Test gate</button>`, `data-gate-result`, `gate skipped`, `Queue empty: nothing to do`, `gate failed`, `Run now`, `Pause`,
-		`SOUL.md`, `AGENTS.md`, `data-bot-settings`, `src="/bots.js"`, `src="/submitkeys.js"`,
-		`<input type="checkbox" name="isolatedSession" checked>`, // a new routine is isolated by default
-	} {
-		if !strings.Contains(body, want) {
-			t.Errorf("/bots/chief lacks %q", want)
-		}
+	c, helper, gone := boot.Roster.Bots[0], boot.Roster.Bots[1], boot.Roster.Bots[2]
+	if c.Avatar != "🧭" || c.Name != "Chief" || !c.Primary || c.Label != "Queued" || c.Unread != 1 || c.LastMessageAt == nil || c.LastMessageRole != "bot" ||
+		!strings.HasPrefix(c.Preview, "Two things: the example launch review") || c.DefaultThreadID != chief.DefaultThreadID || c.Model != "claude/claude-opus-5-5" {
+		t.Errorf("chief = %+v", c)
 	}
-	if strings.Contains(body, "<script>alert(1)</script>") {
-		t.Error("a living page's raw HTML reached the page")
+	if helper.Status != "paused" || helper.Unread != 0 || !gone.Archived || gone.Avatar != "G" {
+		t.Errorf("helper = %+v, gone = %+v", helper, gone)
 	}
-	if strings.Contains(body, `method="post"`) {
-		t.Error("the bot page posts a form to a page route")
+	presets := map[string]botsNextPreset{}
+	for _, p := range boot.Presets {
+		presets[p.Key] = p
 	}
-
-	// its living page has a permalink of its own
-	perm := get(t, h, "/bots/chief/pages/weekly-plan", nil)
-	if perm.Code != http.StatusOK {
-		t.Fatalf("permalink = %d", perm.Code)
+	if p := presets["chief-of-staff"]; p.Template != bot.TemplateChiefOfStaff || p.Emoji != "🧭" || p.Role == "" {
+		t.Errorf("chief-of-staff preset = %+v", p)
 	}
-	for _, want := range []string{`<h1>Weekly plan</h1>`, `<strong>Ship</strong>`, `href="/bots/chief"`, `owner`, `<time datetime=`} {
-		if !strings.Contains(perm.Body.String(), want) {
-			t.Errorf("permalink lacks %q", want)
-		}
+	if presets["blank"].Label == "" || presets["home-monitor"].Label == "" || boot.Dictation == "" {
+		t.Errorf("boot = %+v", boot)
 	}
-	if strings.Contains(perm.Body.String(), "<script>alert(1)</script>") {
-		t.Error("permalink carries the page's raw HTML")
+	// read, it is no longer unread
+	if rec := call(t, h, http.MethodPost, "/api/bots/chief/read", `{}`, sameOriginFetch); rec.Code != http.StatusOK {
+		t.Fatalf("read = %d %s", rec.Code, rec.Body)
 	}
-
-	for path, want := range map[string]int{
-		"/bots/nobody":                  http.StatusNotFound,
-		"/bots/chief/pages/missing":     http.StatusNotFound,
-		"/bots/chief/pages/..%2fSOUL":   http.StatusNotFound,
-		"/bots/gone":                    http.StatusNotFound,
-		"/bots/chief?thread=not-a-uuid": http.StatusNotFound,
-	} {
-		if rec := get(t, h, path, nil); rec.Code != want {
-			t.Errorf("%s = %d, want %d", path, rec.Code, want)
-		}
-	}
-	other := sessionFor(t, h.store, extraAccountFor(t, h, "other"))
-	if rec := call(t, anon(h), http.MethodGet, "/bots/chief", "", nil, other); rec.Code != http.StatusNotFound {
-		t.Fatalf("another account's view of chief = %d", rec.Code)
-	}
-}
-
-// TestBotsChatFirstMobileLayoutAndNewBotModal verifies the redesigned 2-column desktop +
-// mobile-first chat layout, slide-over workspace drawer, Living Page pills, zero-friction
-// New bot modal with starter pills and collapsible Advanced settings, and Primary toggle in Settings.
-func TestBotsChatFirstMobileLayoutAndNewBotModal(t *testing.T) {
-	t.Parallel()
-	d := dbtest.New(t)
-	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.AssemblyAIKey = "throwaway" })
-	seedBotPages(t, h)
-
-	// /bots: sidebar search, starter pills, collapsible Advanced settings.
-	roster := get(t, h, "/bots", nil).Body.String()
-	for _, want := range []string{
-		`class="bots-app"`,
-		`data-roster-search`,
-		`What should this bot do?`,
-		`data-starter="chief-of-staff"`,
-		`data-starter="home-monitor"`,
-		`data-starter="blank"`,
-		`Advanced settings`,
-		`bot-new-modal`,
-	} {
-		if !strings.Contains(roster, want) {
-			t.Errorf("/bots lacks %q", want)
-		}
-	}
-
-	// /bots/chief: 2-column desktop sidebar with roster, mobile back link, Living Page pill,
-	// New chat button, slide-over Workspace drawer, Primary checkbox in Settings, and safe-area composer.
-	chat := get(t, h, "/bots/chief", nil).Body.String()
-	for _, want := range []string{
-		`class="bots-app"`,
-		`class="bots-sidebar"`,
-		`data-roster-search`,
-		`href="/bots"`,
-		`aria-label="Back to Bots"`,
-		`data-open-page="weekly-plan"`,
-		`aria-label="New chat"`,
-		`data-workspace-toggle`,
-		`data-workspace-tab="settings"`,
-		`id="bot-workspace-drawer"`,
-		`name="primary"`,
-		`id="bot-page-drawer"`,
-		`id="dictate"`,
-		`data-quiet-whatsnew`,
-		// T3-style slim header: the name opens a thread menu (threads, New chat, living pages)
-		`data-thread-menu`, `href="/bots/chief?thread=`, `data-thread-link`,
-		// one pill composer: + attach slot, a short placeholder, mic, a round send and a stop button
-		`class="composer-pill"`, `id="bot-attach-slot"`, `placeholder="Message Chief…"`, `data-short-placeholder="Ask anything"`,
-		`class="send-btn"`, `class="stop-btn" data-cancel-turn hidden`,
-		`<div class="msg-meta">`, // a plain div: the site's footer rule stays out of the thread
-	} {
-		if !strings.Contains(chat, want) {
-			t.Errorf("/bots/chief lacks %q", want)
-		}
-	}
-	for _, gone := range []string{
-		`<footer class="msg-meta">`,
-		`Enter sends, Shift+Enter`,                                  // a placeholder that clipped on phones
-		`class="page-pills"`,                                        // the second header row
-		`<span class="badge blue">Primary</span>`, `data-bot-label`, // pill stacks in the header
-		`<select id="bot-thread"`, `>Workspace</button>`, `class="btn sm" data-new-thread`, // bordered text buttons
-	} {
-		if strings.Contains(chat, gone) {
-			t.Errorf("/bots/chief still has %q", gone)
-		}
+	if n := bootOf(t, h, "/bots/chief").Roster.Bots[0].Unread; n != 0 {
+		t.Errorf("a read bot still has %d unread", n)
 	}
 }
 
@@ -293,40 +128,9 @@ func TestBotsRosterIsAnInbox(t *testing.T) {
 	if rec := call(t, h, http.MethodPost, "/api/bots/zulu/messages", `{"text":"Hello"}`, sameOriginFetch); rec.Code >= 300 {
 		t.Fatalf("message = %d %s", rec.Code, rec.Body)
 	}
-	body := get(t, h, "/bots", nil).Body.String()
-	zulu, mike, alpha := strings.Index(body, `data-bot="zulu"`), strings.Index(body, `data-bot="mike"`), strings.Index(body, `data-bot="alpha"`)
-	if zulu < 0 || !(zulu < mike && mike < alpha) {
-		t.Errorf("roster order: zulu %d, mike %d, alpha %d; want zulu (newest message), then mike (newest made), then alpha", zulu, mike, alpha)
-	}
-}
-
-// TestInboxTimeIsShortAndRelative: the roster's timestamps read like a messaging inbox.
-func TestInboxTimeIsShortAndRelative(t *testing.T) {
-	t.Parallel()
-	now := time.Date(2026, 12, 21, 15, 0, 0, 0, time.UTC) // a Monday
-	for _, c := range []struct {
-		at   time.Time
-		want string
-	}{
-		{now.Add(-20 * time.Second), "Just now"},
-		{now.Add(-2 * time.Minute), "2m"},
-		{now.Add(-3 * time.Hour), "3h"},
-		{time.Date(2026, 12, 20, 23, 0, 0, 0, time.UTC), "Yesterday"},
-		{time.Date(2026, 12, 19, 9, 0, 0, 0, time.UTC), "Saturday"},
-		{time.Date(2026, 12, 2, 9, 0, 0, 0, time.UTC), ""}, // inboxAt shows the date
-		{time.Date(2025, 12, 2, 9, 0, 0, 0, time.UTC), ""},
-		{now.Add(time.Minute), "Just now"}, // a clock a little ahead
-	} {
-		if got := inboxTime(now, c.at); got != c.want {
-			t.Errorf("inboxTime(%s) = %q, want %q", c.at, got, c.want)
-		}
-	}
-	if got := string(inboxAt(now, now.Add(-2*time.Minute))); !strings.Contains(got, `data-inbox-time`) || !strings.Contains(got, `>2m</time>`) {
-		t.Errorf("inboxAt = %s", got)
-	}
-	// longer ago, the date, which the browser writes in its own zone
-	if got := string(inboxAt(now, time.Date(2026, 12, 2, 9, 0, 0, 0, time.UTC))); !strings.Contains(got, `<time data-inbox-time datetime="2026-12-02T09:00:00Z" data-format="day"`) {
-		t.Errorf("inboxAt (older) = %s", got)
+	// zulu has the newest message, then mike is the newest made
+	if got := slugsOf(bootOf(t, h, "/bots").Roster); !slices.Equal(got, []string{"zulu", "mike", "alpha"}) {
+		t.Errorf("roster order: %v", got)
 	}
 }
 

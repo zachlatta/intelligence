@@ -5273,8 +5273,8 @@ containers and model groups:
   rounds without progress or without a checkpoint auto-pause (`stalled`), hitting `max_rounds`
   auto-pauses (`max_rounds_reached`), and replying in its thread when a goal is `needs_input`
   automatically resumes it and carries the reply into the next round. Live progress appears in the
-  slim Goal Strip beneath the chat header (only when a goal is `active`, `auditing` or
-  `needs_input`) and in the Workspace drawer's Goals tab.
+  slim Goal Strip beneath the chat header of the goal's thread (only when it is `active`, `auditing`
+  or `needs_input`) and in the Workspace drawer's Goals tab.
 
 **Execution** (`internal/bot/engine.go`, `scheduler.go`; `bot.Engine`, run by the server's
 workers) makes a pass every 15 seconds, and at once (a second at most) when a message is posted, a
@@ -5565,10 +5565,14 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `POST /api/bot-turns/{id}/runs/{run}/{action}` `{"text"?}` | the turn's host | approve, deny, reply, input or escalate (send its ask or sign-off to the owner, `text` saying why) on a run (id or prefix) with its bot's live session (401 without one) |
 | `POST /api/bot-turns/{id}/workflows/{workflow}/runs` `{"input", "repo"?}` + `Idempotency-Key` | the turn's host | launch a run with its bot's live session (201, or 200 for a retry) |
 
-**Pages** (`internal/web/bots_pages.go`, `bots.html`, `ts/bots.ts` and `ts/bots/`), read through
-the account's read-only role, writing only through the routes above:
+**Pages** (`internal/web/bots_next.go`, `bots_next.html`, `ts/bots_next.tsx`, `ts/bots_next/`,
+`ts/bots_next.css`): one React app at every address below, read through the account's read-only
+role and writing only through the routes above. The server sends one shell with the roster in it,
+and the app moves between its addresses without loading a page. `ts/bots/logic.ts` (request bodies,
+SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
 
-- `/bots`, Bots in the page switcher (⌘8): the roster from `bot_status`, read like a messaging
+- `/bots` (`?new=1`: with the New bot form), Bots in the page switcher (⌘8): the roster from
+  `bot_status`, read like a messaging
   inbox: the primary bot first (a gold ★ on its avatar; on a phone, a large avatar at the top of
   the inbox that opens its chat), then the active ones, the one with the newest message first;
   paused and archived ones fold below. Each row shows only its avatar (`bots.emoji`, at most 16
@@ -5579,8 +5583,9 @@ the account's read-only role, writing only through the routes above:
   table delimiter rows and bare block markers), shown as plain text without its Markdown, a table
   row's cells joined with " · " (`Working…` while a turn runs) and, when it has replied since it was
   last opened, how many messages are unread (`bot_status.unread_count`); its models, runtime,
-  routines and pages are in its chat's Workspace, not the list. A search pill filters it (at the
-  foot of a phone's screen). The page switcher is a round button in the roster's corner, and the
+  routines and pages are in its chat's Workspace, not the list. A search pill at the top
+  filters it, on a phone too. The list stays live while a chat is open. The page switcher is a round
+  button in the roster's corner, and the
   What's New note stays off the Bots pages (`data-quiet-whatsnew`; the switcher keeps its dot).
   The **Bots** menu item, and the page switcher
   beside the proposals count, show how many bots have unread messages, on every page. New bot opens a form: a preset (Blank, Chief of staff,
@@ -5590,26 +5595,33 @@ the account's read-only role, writing only through the routes above:
   optional fixed `provider/model` offered from `provider_models`, the fallback with a group; a
   background left empty follows the foreground), runtime, notifications and quiet hours. It sends `POST
   /api/bots`.
-- `/bots/{slug}` (`?thread=`; an archived bot by its id, read-only): the chat beside the roster
+- `/bots/{slug}` (`?thread=`, and a workspace tab's name after `#`, as in `#memory`; an archived bot
+  by its id, read-only): the chat beside the roster
   (on a phone, the whole screen, with a back arrow to `/bots`). One slim header row names the bot,
-  with a ▾ menu of its threads (each says when it works), New chat and its living pages, a quiet
-  second line (its model, or `Working…` while the thread shown has a turn at work) and three icons: New chat, Workspace and Settings. The chat shows the thread's last 100 messages, Markdown rendered (raw HTML shown as
+  with a ▾ menu of its threads (the 100 last active and the one shown;
+  each says Working or Queued while it is) and its living
+  pages, a quiet second line (its model, or `Working…` while the thread shown has a turn at work)
+  and three icons: New chat, Workspace and Settings. The chat shows the thread's last 100 messages, Markdown rendered (raw HTML shown as
   text) with local times, then follows `GET /api/bots/{id}/stream`: new messages, what the bot is
   doing, and the running turn's agent's activity, with a link to its live transcript. The bot's
   replies are prose straight on the page in a centered reading column (code blocks with a Copy
-  button, tables that scroll sideways), yours sit in a tinted bubble, and each has a quiet line
+  button in a row of its own on a touch screen; tables that keep their words whole and scroll
+  sideways inside themselves, with a shade at the edge that has more), yours sit in a tinted bubble,
+  and each has a quiet line
   under it with its time and, once its turn's agent is known, a Transcript link. While a turn
   runs, its reply appears at the foot of the chat as its agent writes it, its tool steps folded
-  into one line above it ("Searching PDW · 3 steps", open on a tap); the posted reply takes its
-  place. At the bottom, the chat follows what is new. Scrolled up, it stays where you are reading:
+  into one line above it ("Searching PDW · 3 steps", open on a tap), only its changed blocks
+  redrawn; the posted reply takes over its row. At the bottom, the chat follows what is new.
+  Scrolled up, it stays where you are reading:
   messages, live activity, cards, images and app frames that arrive, load or resize do not move it,
   and a **New messages** button above the composer appears when a message or a new reply arrives; it
   goes to the bottom, and goes away once you are there. After 2 minutes without a scroll, touch, key
-  or pointer move (`INACTIVE_MS` in `ts/bots/chat.ts`), the next new message (not live activity
+  or pointer move (`INACTIVE_MS` in `ts/bots_next/scroll.ts`), the next new message (not live activity
   alone) goes to the bottom. Sending a message always does.
   A message whose turn cannot start says so under it, in plain words, with when it is tried again or,
-  once it is not, a **Retry** button; a routine's run that could not start is a line of
-  its own (`ts/bots/starts.ts`). A
+  once it is not, a **Retry** button; a routine's or goal's run that could not start is a line of
+  its own, at its time (`startText` in `ts/bots_next/chatstate.ts`). A turn that failed later without
+  a reply says so too. A
   message's attachments show where its references were: an image as a preview that opens the full
   image, any other file as its name, which downloads it; the page reads their bytes through
   `/api/sql` (`attachments`), a file's only when it is downloaded. Standard MCP App invocations
@@ -5621,9 +5633,9 @@ the account's read-only role, writing only through the routes above:
   forward read-only `query` calls through `/api/sql` and `ui/message` thread replies; external /
   PDW MCP Apps run in an opaque-origin sandbox (`sandbox="allow-scripts allow-forms"`), forward
   `tools/call` strictly to app-visible read-only tools via `POST /api/bots/mcp/tools/call`, and
-  confirm before opening external links. Living Pages open from the header's ▾ menu in a reader
-  sheet (with Edit and Permalink), from the slide-over Workspace drawer, and at
-  `/bots/{slug}/pages/{name}` permalinks. Its composer is one rounded pill (Enter sends,
+  confirm before opening external links. Living pages open from the header's ▾ menu and
+  from the slide-over Workspace drawer, over the whole chat (with Edit and All pages), each at its
+  own address, `/bots/{slug}/pages/{name}`. Its composer is one rounded pill (Enter sends,
   Shift+Enter adds a new line, ⌘/Ctrl+Enter also sends; on touch-only devices Enter keeps its
   newline): a round **+** that attaches images or files (its label names the limits; drop or paste
   works too, with or without words, and picked files sit as chips inside the pill), the box, the
@@ -5632,9 +5644,12 @@ the account's read-only role, writing only through the routes above:
   turn of the thread shown, else its oldest queued one. New chat starts a fresh conversation (the bot keeps its files,
   so its memory). Opening the page, and each
   reply that arrives while it is in view and focused (else once it is), marks the bot read
-  (`POST /api/bots/{id}/read`). A bot's notices (`bot_reply`, `bot_alert`, `bot_routine_paused`)
-  link to `/bots/<slug>`, so tapping one opens its chat. The inspector's tabs:
-  **Pages** renders each `pages/*.md` with its permalink; **Memory** lists `MEMORY.md`, `USER.md`,
+  (`POST /api/bots/{id}/read`), but not while a living page covers it. A bot's notices (`bot_reply`, `bot_alert`, `bot_routine_paused`)
+  link to `/bots/<slug>`, so tapping one opens its chat: an open Bots window goes there itself,
+  keeping its drafts (`goneTo` in `sw.js`), and any other is loaded there. The Workspace's tabs,
+  each with how many it has:
+  **Goals** lists the bot's goals, the open ones first, each with its rounds, last progress and
+  actions, its title a link to its thread; **Pages** lists each `pages/*.md` as a link to it, with an Edit button; **Memory** lists `MEMORY.md`, `USER.md`,
   `memory/*.md` and other files and searches them all (full text, through `/api/sql`);
   **Skills** lists the bot's own skills (a `SKILL.md` each in its skills directory; shared skills
   stay read-only to it);
@@ -5643,19 +5658,12 @@ the account's read-only role, writing only through the routes above:
   from a started turn and its result, a failed gate with why and a skipped slot), **Test gate** on
   each routine with a gate, and a form for a new one whose **Test gate** runs the command being
   written; each shows the verdict, `validJson`, `wakeAgent`, the exit code, stdout and stderr;
-  **Soul & settings** opens `SOUL.md` and `AGENTS.md` and changes the bot's fields, pauses,
+  **Settings** opens `SOUL.md` and `AGENTS.md` and changes the bot's fields, pauses,
   resumes or archives it. Any file opens in an editor that reads it (and its revisions) through
   `/api/sql` and saves with the SHA-256 it read, so it never overwrites a turn's change (409).
 - `/bots/{slug}/pages/{name}`: one living page on its own, with when and by whom (owner, bot,
   routine, template, or an untrusted external agent) it was last written, and a link back.
-- `/bots-next`, `/bots-next/{slug}` (`?thread=`, and a workspace tab's name after `#`, as in
-  `#memory`) and `/bots-next/{slug}/pages/{name}`: **the new
-  app**, to try beside the pages above, which stay the default (notices and the menu item go to
-  them). Each links to the other, keeping the bot and thread. It does all that they do, through the
-  same routes, and is one React app (`bots_next.go`, `bots_next.html`, `ts/bots_next.tsx`,
-  `ts/bots_next/`, `ts/bots_next.css`): the server sends one shell with the roster in it, and the
-  app moves between its addresses without loading a page. It shares only `ts/bots/logic.ts` and
-  `ts/bots/mcp_host.ts` with the classic pages.
+- How the app keeps things:
   - Everything is kept by thread: messages, live turns, goals, the draft and the place scrolled to
     (the last two also over a reload, in the browser's storage). The last five chats stay on the
     page, hidden, so going back to one is instant and its MCP Apps keep running; one stream follows
@@ -5664,16 +5672,19 @@ the account's read-only role, writing only through the routes above:
     keeps its words with Retry, Edit and Discard, also over a reload; Retry sends the same id, so
     it is never posted twice (`ts/bots_next/outbox.ts`). Each tab keeps its own drafts and unsent
     messages; a tab that opens takes over what closed ones left (`ts/bots_next/tabs.ts`).
-  - A bot is marked read while its chat is in view, not while a living page covers it.
-  - A reply grows in place, only its changed blocks redrawn, and the posted one takes over its row.
-    A chat follows its end only while the reader is there; scrolled up, nothing moves what they are
-    reading, until they have done nothing for 2 minutes and a new message comes, as in the classic
-    chat (`ts/bots_next/scroll.ts`). A turn that failed without a reply says so in the chat.
   - It connects again by itself, at once when the page wakes or is back online, and says
     Reconnecting… only after four seconds.
   - Message and page HTML is only what the server rendered; a living page's comes in a `<template>`
     in its own address.
-- `GET /api/bots/stream`: Server-Sent Events of the whole roster, for the new app: `roster` (every
+- Its theme is darker and higher in contrast than the rest of Intelligence's, on the Bots pages
+  alone: `ts/bots_next.css` sets `ui.css`'s own variables on `html.bots-next`, near-black in dark
+  mode and white in light, with the phone's status bar (`theme-color`) to match.
+  `TestBotsContrast` reads both style sheets and fails when a text falls under its WCAG contrast
+  (main text 15:1, secondary 7:1, the faintest 4.5:1) or a control's border, focus ring or status
+  dot under 3:1, in either mode; the `contrast` part of `TestBotsNextBrowser` measures the drawn page.
+- `/bots-next` and everything under it, where the app was tried before it became `/bots`, redirects
+  to the same address at `/bots`, its query kept.
+- `GET /api/bots/stream`: Server-Sent Events of the whole roster: `roster` (every
   bot as a row of the list shows it, in its order) first and whenever any bot changes
   (`fleet.BotsTopic`), then `ready`, and a `ping` at each keepalive interval, so a page that slept
   can tell its connection died.
@@ -6428,7 +6439,7 @@ needs, so a type error fails the build and nothing deploys.
 
 - `package.json` has exact dependencies: `typescript`, `happy-dom`, `tailwindcss` and the React
   types to build and test with, and `react` and `react-dom`, the only npm code served to browsers
-  (inside `dist/bots_next.js`, on `/bots-next` alone).
+  (inside `dist/bots_next.js`, on the Bots pages alone).
 - `bun.lock` pins them, and TypeScript's platform binary packages, by version and sha512
   integrity hash. `--frozen-lockfile` fails instead of resolving anything new, and
   `--ignore-scripts` runs no package install scripts.
@@ -6569,7 +6580,7 @@ the account and enrollment routes, the host binaries and the streams (with a hos
 
 - `GET /`: redirects to `/workflows`.
 - `/api/bots/...` and `/api/bot-turns/...`: bots and their turns (Bots, above).
-- `GET /bots`, `GET /bots/{slug}`, `GET /bots/{slug}/pages/{name}`, the same under `/bots-next`,
+- `GET /bots`, `GET /bots/{slug}`, `GET /bots/{slug}/pages/{name}` (and `/bots-next`, which goes there),
   `GET /api/bots/{id}/stream` and `GET /api/bots/stream`: the bot pages and their live streams (Bots, Pages, above).
 - `POST /api/devbox/proposals` `{"repos"?, "quote"?: {"minRamGiB"?, "minCpus"?, "maxHourlyUsd"?,
   "locations"?, "preferFast"?}}`: quotes a burst devbox now, by hand. It makes the

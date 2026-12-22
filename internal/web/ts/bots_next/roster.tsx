@@ -65,7 +65,6 @@ export function Roster({ shown }: { shown: boolean }): ReactNode {
         {roster.length > 0 && query && !active.length && !paused.length && !archived.length && <p className="px-3 py-6 text-center text-muted">No bot matches.</p>}
         <Group name="Paused" bots={paused} open={query !== ""}>{list(paused)}</Group>
         <Group name="Archived" bots={archived} open={query !== ""}>{list(archived)}</Group>
-        <p className="mt-5 px-3 text-xs"><a className="tap inline-flex items-center text-muted hover:text-fg hover:underline" href="/bots">Back to classic Bots</a></p>
       </nav>
     </aside>
   );

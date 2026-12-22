@@ -1,5 +1,5 @@
-/* The new Bots app's style sheet. scripts/build-web.mjs compiles it with Tailwind to
-   dist/bots_next.css, which only /bots-next loads.
+/* The Bots app's style sheet. scripts/build-web.mjs compiles it with Tailwind to
+   dist/bots_next.css, which only /bots loads.
 
    Tailwind's reset is not imported, and its utilities are generated inside #bots-next, so neither
    reaches the shared top bar or another page. Inside it they also outrank ui.css's element rules,

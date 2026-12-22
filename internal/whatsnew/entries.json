@@ -1,5 +1,13 @@
 [
   {
+    "id": "bots-one-app",
+    "released": "2026-12-22",
+    "title": "The new Bots app is now Bots, darker and easier to read",
+    "summary": "/bots now opens the rebuilt, instant Bots app, and the old page is gone. Old links, notifications and /bots-next addresses all go to the right chat. It has a near-black background in dark mode and stronger text, borders and lines in both modes. It also says why a message could not start, with a Retry button. On a phone, wide tables keep words and prices whole and scroll sideways, and the Copy button no longer covers code. The thread menu says Working or Queued only for threads that are.",
+    "media": "bots-one-app.png",
+    "mediaAlt": "The Bots app at /bots on a local instance with throwaway data, in dark mode: on a near-black page, the list of bots beside a chat with Chief, whose answer has a table of three example plans and a block of code; under a newer message, the line Not answered: no computer was connected to run it, and a Retry button."
+  },
+  {
     "id": "bots-chat-while-working",
     "released": "2026-12-22",
     "title": "Bots: let a bot chat while a goal or routine runs",

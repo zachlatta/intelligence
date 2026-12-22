@@ -205,31 +205,8 @@ func TestBotMCPAppsHydrationEmbedURLNeverStoredAndCrossAccountRefused(t *testing
 		t.Fatal(err)
 	}
 
-	// 1. Initial render of /bots/chief includes hydrated MCP Apps with fresh presigned embedURLs, never bob's proposal or unsupported servers.
-	page := get(t, h, "/bots/chief", nil)
-	if page.Code != http.StatusOK {
-		t.Fatalf("GET /bots/chief = %d %s", page.Code, page.Body)
-	}
-	pageHTML := page.Body.String()
-	if strings.Contains(pageHTML, "/embed/workflow-proposals/"+bobProp) {
-		t.Fatalf("/bots/chief minted cross-account embedURL for proposal %s", bobProp)
-	}
-	if strings.Contains(pageHTML, "ui://figma/canvas") || strings.Contains(pageHTML, "server=figma") {
-		t.Fatalf("/bots/chief hydrated unsupported server figma into a dead iframe")
-	}
-	for _, want := range []string{
-		"/api/bots/mcp/resource?server=intelligence",
-		"/embed/workflow-proposals/" + annProp + "?token=",
-		"/embed/signoffs/" + annRun + "?ask=",
-		"/embed/workflow-schedules/" + annSched + "?token=",
-		"/embed/agent-tokens/" + annTok + "?token=",
-	} {
-		if !strings.Contains(pageHTML, want) {
-			t.Errorf("/bots/chief missing %q", want)
-		}
-	}
-
-	// 2. SSE stream GET /api/bots/{id}/stream emits hydrated MCP Apps on the message event.
+	// The chat's stream, GET /api/bots/{id}/stream, carries the reply's MCP Apps with fresh presigned
+	// embedURLs, never bob's proposal or an unsupported server.
 	srv := httptest.NewServer(h)
 	defer srv.Close()
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/api/bots/"+chief.ID+"/stream", nil)
@@ -275,14 +252,27 @@ func TestBotMCPAppsHydrationEmbedURLNeverStoredAndCrossAccountRefused(t *testing
 	if len(gotBotMsg.Cards) != 4 {
 		t.Fatalf("stream message cards = %d, want 4", len(gotBotMsg.Cards))
 	}
-	var sawEmbed bool
-	for _, c := range gotBotMsg.Cards {
-		if c.Server == bot.MCPServerIntelligence && strings.Contains(string(c.StructuredContent), "/embed/workflow-proposals/"+annProp+"?token=") {
-			sawEmbed = true
-		}
+	sent, err := json.Marshal(gotBotMsg.Cards)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !sawEmbed {
-		t.Fatalf("stream cards missing hydrated embedURL: %+v", gotBotMsg.Cards)
+	cards := string(sent)
+	if strings.Contains(cards, bobProp) {
+		t.Fatalf("the stream minted a cross-account embedURL for proposal %s", bobProp)
+	}
+	if strings.Contains(cards, "figma") {
+		t.Fatal("the stream hydrated the unsupported server figma, a dead iframe")
+	}
+	for _, want := range []string{
+		"/api/bots/mcp/resource?server=intelligence",
+		"/embed/workflow-proposals/" + annProp + "?token=",
+		"/embed/signoffs/" + annRun + "?ask=",
+		"/embed/workflow-schedules/" + annSched + "?token=",
+		"/embed/agent-tokens/" + annTok + "?token=",
+	} {
+		if !strings.Contains(cards, want) {
+			t.Errorf("the stream's cards lack %q: %s", want, cards)
+		}
 	}
 
 	// Bob cannot view ann's bot.

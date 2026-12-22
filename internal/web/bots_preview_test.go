@@ -65,9 +65,10 @@ func TestBotPreviewTextIsPlain(t *testing.T) {
 	}
 }
 
-// TestBotsRosterPreviewsMarkdownAsPlainText: /bots shows each bot's newest message without its
-// Markdown (a table row's cells joined with " · "), escapes HTML in it, keeps "You: " before the
-// owner's own messages, and skips a first line of bare block markers rather than showing none.
+// TestBotsRosterPreviewsMarkdownAsPlainText: the roster has each bot's newest message
+// without its Markdown (a table row's cells joined with " · ") as text, never as HTML, says whose it
+// is (the app puts "You: " before the owner's), and skips a first line of bare block markers rather
+// than having none.
 func TestBotsRosterPreviewsMarkdownAsPlainText(t *testing.T) {
 	t.Parallel()
 	h, _ := dbServer(t)
@@ -100,33 +101,26 @@ func TestBotsRosterPreviewsMarkdownAsPlainText(t *testing.T) {
 	say("foxtrot", "bot", ">\n> quoted reply text")
 	say("golf", "bot", "| **Host** | Status |\n|---|---|\n| a | up |")
 
-	page := get(t, h, "/bots", nil)
-	if page.Code != http.StatusOK {
-		t.Fatalf("/bots = %d %s", page.Code, page.Body)
-	}
-	body := page.Body.String()
 	previews := map[string]string{}
-	for _, part := range strings.Split(body, `<span class="bot-row-preview">`)[1:] {
-		p, _, _ := strings.Cut(part, "</span>")
-		previews[p] = p
+	for _, b := range bootOf(t, h, "/bots").Roster.Bots {
+		previews[b.Slug] = b.Preview
+		if want := map[bool]string{true: "user", false: "bot"}[b.Slug == "delta"]; b.LastMessageRole != want {
+			t.Errorf("%s: newest message is from %q, want %q", b.Slug, b.LastMessageRole, want)
+		}
 	}
-	for _, want := range []string{
-		`fmt.Println(&#34;hi&#34;)`,
-		`Weekly review: see the plan and make test`,
-		`You: &lt;img src=x onerror=alert(1)&gt; please check`,
-		`The real first sentence`,
-		`quoted reply text`,
-		`Host · Status`,
+	for slug, want := range map[string]string{
+		"alpha":   `fmt.Println("hi")`,
+		"bravo":   `Weekly review: see the plan and make test`,
+		"delta":   `<img src=x onerror=alert(1)> please check`,
+		"echo":    `The real first sentence`,
+		"foxtrot": `quoted reply text`,
+		"golf":    `Host · Status`,
 	} {
-		if _, ok := previews[want]; !ok {
-			t.Errorf("no preview %q in %v", want, previews)
+		if previews[slug] != want {
+			t.Errorf("%s: preview %q, want %q", slug, previews[slug], want)
 		}
 	}
-	for p := range previews {
-		for _, raw := range []string{"**", "`", "](", "# ", "```", "<img", "|", "No messages yet"} {
-			if strings.Contains(p, raw) {
-				t.Errorf("preview %q shows raw %q", p, raw)
-			}
-		}
+	if page := get(t, h, "/bots", nil).Body.String(); strings.Contains(page, "<img src=x") {
+		t.Error("a message's HTML reached the page")
 	}
 }

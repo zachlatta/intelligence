@@ -1,4 +1,4 @@
-// The new Bots app (/bots-next): React in the browser, everything else as the rest of Intelligence
+// The Bots app (/bots): React in the browser, everything else as the rest of Intelligence
 // has it. engine.ts holds what it knows and does; app.tsx is where the page starts.
 
 import { createRoot } from "react-dom/client";

@@ -284,7 +284,7 @@ func resolveBotThread(ctx context.Context, v viewer, ref, thread string) (botRef
 	}
 	err := v.pool.QueryRow(ctx, `SELECT b.id::text, b.slug, coalesce(th.id::text, '') FROM bots b
 		LEFT JOIN bot_threads th ON th.bot_id = b.id AND CASE WHEN $2 = '' THEN th.is_default ELSE th.id::text = $2 END
-		WHERE `+cond+` ORDER BY b.deleted_at NULLS FIRST LIMIT 1`, ref, thread).Scan(&b.ID, &b.Slug, &b.Thread)
+		WHERE `+cond+` ORDER BY b.deleted_at NULLS FIRST LIMIT 1`, ref, strings.ToLower(thread)).Scan(&b.ID, &b.Slug, &b.Thread)
 	if errors.Is(err, pgx.ErrNoRows) || err == nil && b.Thread == "" {
 		return b, false, nil
 	}
@@ -429,7 +429,7 @@ func readBotAttachments(ctx context.Context, v viewer, ids []string) (map[string
 }
 
 // botMessageHTML is a message's body rendered (localMarkdown), with each [attachment:<id>]
-// reference shown as the file it names: bots.js puts an image's preview there and lets a file be
+// reference shown as the file it names: the app puts an image's preview there and lets a file be
 // downloaded, reading its bytes through /api/sql.
 func botMessageHTML(body string, files map[string]botAttachment) string {
 	return tagOrAttachment.ReplaceAllStringFunc(string(localMarkdown(body)), func(ref string) string {

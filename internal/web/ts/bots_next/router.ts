@@ -1,11 +1,11 @@
 // The app's addresses, and moving between them without loading a page:
 //
-//   /bots-next                         the roster (?new=1: with the New bot form)
-//   /bots-next/{bot}                   a bot's main thread (?thread= another), {bot} its slug, or its
-//                                      id once archived; #goals, #pages, ... with its workspace open
-//   /bots-next/{bot}/pages/{name}      one of its living pages
+//   /bots                         the roster (?new=1: with the New bot form)
+//   /bots/{bot}                   a bot's main thread (?thread= another), {bot} its slug, or its
+//                                 id once archived; #goals, #pages, ... with its workspace open
+//   /bots/{bot}/pages/{name}      one of its living pages
 
-export const BASE = "/bots-next";
+export const BASE = "/bots";
 export const TABS = ["goals", "pages", "memory", "skills", "routines", "settings"] as const;
 export type Tab = (typeof TABS)[number];
 

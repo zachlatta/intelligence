@@ -70,7 +70,7 @@ func TestBotStreamGoalsCarryTheirThread(t *testing.T) {
 	if len(st.Goals) != 2 || threads["Main goal"] != chief.DefaultThreadID || threads["Side goal"] != side.ID {
 		t.Fatalf("goals = %+v", st.Goals)
 	}
-	if st.ActiveGoal == nil || st.ActiveGoal.Title != "Side goal" { // the thread's, for the classic page's strip
+	if st.ActiveGoal == nil || st.ActiveGoal.Title != "Side goal" { // the thread's own, before the bot's others
 		t.Fatalf("active goal = %+v", st.ActiveGoal)
 	}
 }
@@ -161,38 +161,88 @@ func TestBotRosterStream(t *testing.T) {
 	}
 }
 
-// The new app is one page at every one of its addresses, signed in only, with its script, style
-// sheet and first data; a bot, thread or page the account does not have is not found.
+// bootOf is what the app's page at path gives it to start from.
+func bootOf(t *testing.T, h http.Handler, path string) botsNextBoot {
+	t.Helper()
+	rec := get(t, h, path, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("%s = %d %s", path, rec.Code, rec.Body)
+	}
+	_, data, ok := strings.Cut(rec.Body.String(), `<script type="application/json" id="bots-next-data">`)
+	data, _, ended := strings.Cut(data, "</script>")
+	if !ok || !ended {
+		t.Fatalf("%s carries no first data: %s", path, rec.Body)
+	}
+	var boot botsNextBoot
+	decodeBotBody(t, []byte(data), &boot)
+	return boot
+}
+
+// slugsOf are the slugs of the roster's bots, in its order.
+func slugsOf(ros botRoster) []string {
+	out := []string{}
+	for _, b := range ros.Bots {
+		out = append(out, b.Slug)
+	}
+	return out
+}
+
+// /bots, a bot's address and a living page's all serve the one app, signed in only, with its script,
+// style sheet and first data; a bot, thread or page the account does not have is not found.
 func TestBotsNextPages(t *testing.T) {
 	t.Parallel()
 	h, _ := dbServer(t)
 	chief := seedBotPages(t, h)
-	for _, path := range []string{"/bots-next", "/bots-next/chief", "/bots-next/" + chief.ID, "/bots-next/chief?thread=" + chief.DefaultThreadID, "/bots-next/chief/pages/weekly-plan"} {
+	paths := []string{"/bots", "/bots?new=1", "/bots/chief", "/bots/" + chief.ID, "/bots/chief?thread=" + chief.DefaultThreadID,
+		"/bots/chief?thread=" + strings.ToUpper(chief.DefaultThreadID), "/bots/chief/pages/weekly-plan"}
+	for _, path := range paths {
 		rec := get(t, h, path, nil)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("%s = %d %s", path, rec.Code, rec.Body)
 		}
-		for _, want := range []string{`<div id="bots-next"`, `src="/bots_next.js"`, `href="/bots_next.css"`, `id="bots-next-data"`, `viewport-fit=cover`} {
-			if !strings.Contains(rec.Body.String(), want) {
+		body := rec.Body.String()
+		for _, want := range []string{
+			`<div id="bots-next"`, `src="/bots_next.js"`, `href="/bots_next.css"`, `id="bots-next-data"`, `viewport-fit=cover`,
+			// Bots in the page switcher, the page one is on; the What's New note stays off the chat app
+			`href="/bots" id="bots-nav" aria-current="page">Bots`, `id="nav-sw-bots"`, `data-quiet-whatsnew`,
+		} {
+			if !strings.Contains(body, want) {
 				t.Errorf("%s: no %s", path, want)
 			}
 		}
+		if strings.Index(body, `href="/workflows"`) > strings.Index(body, `href="/bots"`) {
+			t.Errorf("%s: Bots is not after Workflows in the page switcher", path)
+		}
+		// It writes through the API alone, and there is one Bots app: no page names another.
+		for _, no := range []string{`method="post"`, `action="/bots`, `/bots-next`, `/bots.js`} {
+			if strings.Contains(body, no) {
+				t.Errorf("%s has %s", path, no)
+			}
+		}
 	}
-	page := get(t, h, "/bots-next/chief/pages/weekly-plan", nil).Body.String()
-	if !strings.Contains(page, "<strong>Ship</strong>") || strings.Contains(page, "<script>alert(1)") {
+	for _, old := range []string{"Back to classic Bots", "Open in classic Bots", "/bots-next", "/bots-classic"} {
+		if strings.Contains(string(botsNextJS), old) {
+			t.Errorf("the app still says %q", old)
+		}
+	}
+	page := get(t, h, "/bots/chief/pages/weekly-plan", nil).Body.String()
+	if !strings.Contains(page, "<h1>Weekly plan</h1>") || !strings.Contains(page, "<strong>Ship</strong>") || strings.Contains(page, "<script>alert(1)") {
 		t.Errorf("living page is not rendered and safe: %s", page)
 	}
-	for _, path := range []string{"/bots-next/nobody", "/bots-next/chief/pages/none"} {
+	for _, path := range []string{"/bots/nobody", "/bots/gone", "/bots/chief/pages/missing", "/bots/chief/pages/..%2fSOUL", "/bots/chief?thread=not-a-uuid", "/bots.js", "/bots-classic"} {
 		if rec := get(t, h, path, nil); rec.Code != http.StatusNotFound {
 			t.Errorf("%s = %d, want 404", path, rec.Code)
 		}
 	}
-	if rec := call(t, anon(h), http.MethodGet, "/bots-next/chief?thread=x", "", nil); rec.Code != http.StatusSeeOther || !strings.Contains(rec.Header().Get("Location"), "bots-next") {
+	if rec := call(t, anon(h), http.MethodGet, "/bots/chief?thread=x", "", nil); rec.Code != http.StatusSeeOther || !strings.Contains(rec.Header().Get("Location"), "bots") {
 		t.Errorf("signed out = %d %s", rec.Code, rec.Header().Get("Location"))
 	}
 	other := sessionFor(t, h.(*testServer).store, extraAccountFor(t, h, "someone-else"))
-	if rec := call(t, anon(h), http.MethodGet, "/bots-next/chief", "", nil, other); rec.Code != http.StatusNotFound {
+	if rec := call(t, anon(h), http.MethodGet, "/bots/chief", "", nil, other); rec.Code != http.StatusNotFound {
 		t.Errorf("another account = %d", rec.Code)
+	}
+	if rec := call(t, anon(h), http.MethodGet, "/bots", "", nil, other); rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), `"slug":"chief"`) {
+		t.Errorf("another account's roster = %d %s", rec.Code, rec.Body)
 	}
 	for path, kind := range map[string]string{"/bots_next.js": "text/javascript", "/bots_next.css": "text/css"} {
 		plain := call(t, h, http.MethodGet, path, "", nil)
@@ -211,11 +261,29 @@ func TestBotsNextPages(t *testing.T) {
 	if strings.Contains(string(botsNextCSS), ":root") {
 		t.Error("bots_next.css has a :root rule")
 	}
-	// The classic app stays the default, and each links to the other.
-	if classic := get(t, h, "/bots/chief", nil).Body.String(); !strings.Contains(classic, `href="/bots-next/chief`) {
-		t.Error("the classic chat has no link to the new app")
+}
+
+// Where the app was before it became /bots goes to the same address there, with its query.
+func TestBotsNextMovedToBots(t *testing.T) {
+	t.Parallel()
+	h, _ := dbServer(t)
+	chief := seedBotPages(t, h)
+	for from, to := range map[string]string{
+		"/bots-next":                                "/bots",
+		"/bots-next/":                               "/bots/",
+		"/bots-next?new=1":                          "/bots?new=1",
+		"/bots-next/chief":                          "/bots/chief",
+		"/bots-next/chief?thread=th%2D1&x=a%20b":    "/bots/chief?thread=th%2D1&x=a%20b",
+		"/bots-next/chief/pages/weekly-plan":        "/bots/chief/pages/weekly-plan",
+		"/bots-next/chief/pages/a%2Fb":              "/bots/chief/pages/a%2Fb",
+		"/bots-next/" + chief.ID + "?thread=" + "x": "/bots/" + chief.ID + "?thread=x",
+	} {
+		rec := get(t, h, from, nil)
+		if rec.Code != http.StatusFound || rec.Header().Get("Location") != to {
+			t.Errorf("%s = %d %q, want %q", from, rec.Code, rec.Header().Get("Location"), to)
+		}
 	}
-	if classic := get(t, h, "/bots", nil).Body.String(); !strings.Contains(classic, `href="/bots-next"`) {
-		t.Error("the classic roster has no link to the new app")
+	if rec := call(t, anon(h), http.MethodGet, "/bots-next/chief", "", nil); rec.Code != http.StatusSeeOther || !strings.HasPrefix(rec.Header().Get("Location"), "/login") {
+		t.Errorf("signed out = %d %s", rec.Code, rec.Header().Get("Location"))
 	}
 }

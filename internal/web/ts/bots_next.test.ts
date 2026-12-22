@@ -12,10 +12,10 @@ import { BASE, parseRoute, routeURL, Router } from "./bots_next/router.ts";
 import { groups, preview } from "./bots_next/roster.tsx";
 import { INACTIVE_MS, Scroller } from "./bots_next/scroll.ts";
 import { Tab, type Locks } from "./bots_next/tabs.ts";
-import { followViewport } from "./bots_next/viewport.ts";
+import { followViewport, touchOnly } from "./bots_next/viewport.ts";
 import { cadenceText, everyText, firingLabel, groupFiles } from "./bots_next/workspace_data.ts";
 
-// The new Bots app's logic (ts/bots_next/). testdata/bots_next_browser.py tests the app itself.
+// The Bots app's logic (ts/bots_next/). testdata/bots_next_browser.py tests the app itself.
 
 const msg = (id: number, over: Partial<BotStreamMessage> = {}): BotStreamMessage =>
   ({ id, threadId: "th-1", role: "bot", originClass: "bot", html: `<p>${id}</p>`, turnId: "", createdAt: "2026-12-21T10:00:00Z", ...over }) as BotStreamMessage;
@@ -253,10 +253,10 @@ describe("the outbox", () => {
 
 describe("addresses", () => {
   test("a route and its address are each other's", () => {
-    for (const path of ["/bots-next", "/bots-next?new=1", "/bots-next/chief", "/bots-next/chief?thread=th-1#goals", "/bots-next/chief/pages/weekly-plan"]) {
+    for (const path of ["/bots", "/bots?new=1", "/bots/chief", "/bots/chief?thread=th-1#goals", "/bots/chief/pages/weekly-plan"]) {
       expect(routeURL(parseRoute(new URL(path, "https://example.com")))).toBe(path);
     }
-    expect(parseRoute(new URL("/bots-next/chief#nothing", "https://example.com")).tab).toBe("");
+    expect(parseRoute(new URL("/bots/chief#nothing", "https://example.com")).tab).toBe("");
   });
 });
 
@@ -344,7 +344,7 @@ test("the roster's rows and groups", () => {
   expect(groups([row({}), row({ name: "Scout", slug: "scout", role: "Watches feeds" })], "feeds scout").active.map((b) => b.name)).toEqual(["Scout"]);
 });
 
-test("the workspace's words are the classic page's", () => {
+test("the workspace's words for a file's origin, a firing and a cadence", () => {
   expect([5400, 1800, 45, 7200].map(everyText)).toEqual(["1h30m", "30m", "45s", "2h"]);
   const c = (cron: string): string => cadenceText({ cron, everySeconds: null, runAt: "" });
   expect(["0 7 * * *", "5 18 * * 1-5", "15 * * * *", "*/5 * * * *", "0 9 * * 1"].map(c)).toEqual(
@@ -361,7 +361,7 @@ test("the workspace's words are the classic page's", () => {
 describe("in a page", () => {
   let dom: DomEnv;
   beforeEach(() => {
-    dom = installDom({ url: "https://example.com/bots-next/chief" });
+    dom = installDom({ url: "https://example.com/bots/chief" });
   });
   afterEach(() => dom.cleanup());
 
@@ -380,10 +380,10 @@ describe("in a page", () => {
     const seen: string[] = [];
     const r = new Router((x) => seen.push(x.bot));
     r.back({ bot: "scout" }); // nothing before it in the app
-    expect(window.location.pathname).toBe("/bots-next/scout");
+    expect(window.location.pathname).toBe("/bots/scout");
     r.go({ bot: "chief", tab: "memory" });
     r.go({ bot: "chief", tab: "memory" });
-    expect(window.location.href).toBe("https://example.com/bots-next/chief#memory");
+    expect(window.location.href).toBe("https://example.com/bots/chief#memory");
     expect(seen).toEqual(["scout", "chief"]);
     expect(window.history.state).toEqual({ depth: 1 });
     r.close();
@@ -593,6 +593,15 @@ describe("in a page", () => {
     vv.dispatchEvent(new Event("resize"));
     expect(root.style.getPropertyValue("--app-height")).toBe("450px");
     stop();
+  });
+
+  test("Enter adds a line only where a finger is the only pointer", () => {
+    const only = (queries: Record<string, boolean>): boolean =>
+      touchOnly({ matchMedia: (q: string) => ({ matches: Boolean(queries[q]), media: q }) } as unknown as Window);
+    expect(only({ "(pointer: coarse)": true, "(any-pointer: fine)": false })).toBe(true); // a phone
+    expect(only({ "(pointer: coarse)": true, "(any-pointer: fine)": true })).toBe(false); // a tablet with a trackpad
+    expect(only({ "(pointer: fine)": true, "(any-pointer: fine)": true })).toBe(false); // a laptop
+    expect(touchOnly({} as Window)).toBe(false);
   });
 
   test("the engine shows a chat once it is all there, resumes after its last message, and sleeps well", async () => {

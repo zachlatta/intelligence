@@ -3,7 +3,6 @@ package web
 import (
 	"net/http"
 	"slices"
-	"strings"
 	"testing"
 
 	"github.com/zachlatta/intelligence/internal/dbtest"
@@ -53,23 +52,8 @@ func TestEachBotThreadShowsItsOwnActivity(t *testing.T) {
 		t.Errorf("the main chat's goal strip = %+v, want the bot's goal and its thread", main.ActiveGoal)
 	}
 
-	page := func(path string) string {
-		t.Helper()
-		rec := call(t, h, http.MethodGet, path, "", nil, h.cookie)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("GET %s = %d", path, rec.Code)
-		}
-		return rec.Body.String()
-	}
-	if body := page("/bots/chief"); !strings.Contains(body, `data-turn=""`) || !strings.Contains(body, `?thread=`+thread+`" data-thread-link data-working`) ||
-		!strings.Contains(body, `href="/bots/chief?thread=`+thread+`" data-goal-thread`) {
-		t.Error("the main chat's page: want it idle, the goal's thread marked working in the switcher, and the goal's card linking to it")
-	}
-	if body := page("/bots/chief?thread=" + thread); !strings.Contains(body, `data-turn="running"`) {
-		t.Error("the goal thread's page is not running")
-	}
-	if body := page("/bots"); !strings.Contains(body, `title="Working"`) {
-		t.Error("the roster does not show the bot working")
+	if c := bootOf(t, h, "/bots").Roster.Bots[0]; c.Slug != "chief" || c.Label != "Running" {
+		t.Errorf("the roster has %s %s, want chief Running", c.Slug, c.Label)
 	}
 
 	routine := row(`SELECT id::text FROM bot_routines WHERE bot_id = $1`, chief.ID)
@@ -96,7 +80,8 @@ func TestEachBotThreadShowsItsOwnActivity(t *testing.T) {
 	}
 }
 
-// A goal's thread stays reachable by its link however many newer threads the bot has.
+// A goal's thread stays reachable by its link however many newer threads the bot has. That the menu
+// lists it too: TestBotsThreadsQuery.
 func TestAnOldBotThreadStaysReachable(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
@@ -110,7 +95,7 @@ func TestAnOldBotThreadStaysReachable(t *testing.T) {
 	if err := d.Owner.QueryRow(t.Context(), `SELECT id::text FROM bot_threads WHERE title = 'Goal 130'`).Scan(&old); err != nil {
 		t.Fatal(err)
 	}
-	if rec := call(t, h, http.MethodGet, "/bots/chief?thread="+old, "", nil, h.cookie); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Goal 130") {
+	if rec := get(t, h, "/bots/chief?thread="+old, nil); rec.Code != http.StatusOK {
 		t.Errorf("GET an old thread = %d", rec.Code)
 	}
 }

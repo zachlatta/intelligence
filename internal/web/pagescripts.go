@@ -47,9 +47,6 @@ var workflowsRunJS []byte
 //go:embed dist/workflow_schedules.js
 var workflowSchedulesJS []byte
 
-//go:embed dist/bots.js
-var botsJS []byte
-
 var (
 	proposalsBadgeScript    = asset("proposalsbadge.js", "text/javascript; charset=utf-8", proposalsBadgeJS)
 	archiveScript           = asset("archive.js", "text/javascript; charset=utf-8", archiveJS)
@@ -65,7 +62,6 @@ var (
 	workflowsEditorScript   = asset("workflows_editor.js", "text/javascript; charset=utf-8", workflowsEditorJS)
 	workflowsRunScript      = asset("workflows_run.js", "text/javascript; charset=utf-8", workflowsRunJS)
 	workflowSchedulesScript = asset("workflow_schedules.js", "text/javascript; charset=utf-8", workflowSchedulesJS)
-	botsScript              = asset("bots.js", "text/javascript; charset=utf-8", botsJS)
 )
 
 func pageScriptRoutes(mux *http.ServeMux) {
@@ -83,5 +79,4 @@ func pageScriptRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /workflows_editor.js", workflowsEditorScript)
 	mux.HandleFunc("GET /workflows_run.js", workflowsRunScript)
 	mux.HandleFunc("GET /workflow_schedules.js", workflowSchedulesScript)
-	mux.HandleFunc("GET /bots.js", botsScript)
 }

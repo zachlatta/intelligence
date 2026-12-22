@@ -1,5 +1,5 @@
-// Pure helpers for the bot pages (bots.ts): request bodies from form values, the read-only SQL the
-// inspector sends to /api/sql, and the chat's bookkeeping. No DOM here, so bots.test.ts tests them.
+// Pure helpers for the Bots app (bots_next.tsx): request bodies from form values, the read-only SQL
+// its workspace sends to /api/sql, and the chat's words. No DOM here: logic.test.ts tests them.
 
 import type { BotPatch, BotQuietHours, BotRoutineSpec, BotSpec, BotStreamState, BotStreamTurn } from "../api/types.gen";
 
@@ -268,27 +268,12 @@ export function cancelTarget(state: Pick<BotStreamState, "activeTurnId">, turns:
   return queued.length ? (queued[queued.length - 1]?.id ?? "") : "";
 }
 
-/** stateText is the chat's one-line status. */
-export function stateText(s: Pick<BotStreamState, "label" | "agentStatus" | "queuedTurns">): string {
-  if (s.label === "Running") return s.agentStatus === "running" ? "Running · thinking…" : "Running";
-  if (s.label === "Queued") return s.queuedTurns > 1 ? `Queued (${s.queuedTurns})` : "Queued";
-  return s.label;
-}
-
-/** headerStatus is the chat header's quiet second line: "" when idle (the header shows the model), else what it is doing. */
-export function headerStatus(s: Pick<BotStreamState, "label" | "agentStatus" | "queuedTurns">): string {
-  if (s.label === "Idle") return "";
-  if (s.label === "Running") return "Working…";
-  return stateText(s);
-}
-
 const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 /**
  * inboxTime is how a messaging inbox says when then was, in the browser's days: "Just now", "2m",
  * "3h", "Yesterday", a weekday within the week, else the date (with its year when not this year).
- * The server says the same in UTC (bots_pages.go inboxTime) until the page loads.
  */
 export function inboxTime(then: Date, now: Date = new Date()): string {
   const ms = now.getTime() - then.getTime();
@@ -310,23 +295,6 @@ export function toolSummary(tools: { label: string; status: string }[]): string 
   if (tools.length === 1) return last.label;
   if (last.status === "running" || last.status === "") return `${last.label} · ${tools.length} steps`;
   return `Ran ${tools.length} steps · ${last.label}`;
-}
-
-/** MessageLog remembers the messages a chat shows, so a resumed stream never shows one twice. */
-export class MessageLog {
-  private readonly seen = new Set<number>();
-  constructor(ids: Iterable<number> = []) {
-    for (const id of ids) this.seen.add(id);
-  }
-  /** add says whether id is new (and remembers it). */
-  add(id: number): boolean {
-    if (this.seen.has(id)) return false;
-    this.seen.add(id);
-    return true;
-  }
-  get size(): number {
-    return this.seen.size;
-  }
 }
 
 /** streamURL is the bot's stream for a thread, after the newest message the page already shows. */

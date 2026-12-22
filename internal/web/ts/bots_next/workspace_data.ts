@@ -101,7 +101,7 @@ export function groupFiles(rows: unknown[][]): FileGroups {
   return g;
 }
 
-/** originLabel says where a file's content came from (bots_pages.go originLabel). */
+/** originLabel says where a file's content came from (as bots_pages.go originLabel). */
 export function originLabel(origin: string): string {
   return { external_untrusted: "external agent (untrusted)", system: "template" }[origin] ?? origin;
 }
@@ -149,7 +149,7 @@ FROM bot_routine_firings f LEFT JOIN bot_turns t ON t.id = f.turn_id
 WHERE f.routine_id = ${sqlLiteral(routineId)}::uuid ORDER BY f.at DESC, f.id DESC LIMIT 20`;
 }
 
-/** firingLabel tells a firing's kinds apart, with a badge colour (bots_pages.go botFiringRow.Label). */
+/** firingLabel tells a firing's kinds apart, with a badge colour. */
 export function firingLabel(status: string, turnStatus: string): [string, string] {
   switch (status) {
     case "gate_skipped":
@@ -206,7 +206,7 @@ bg_provider, bg_model, bg_thinking, runtime, host, notify_policy, coalesce(quiet
 coalesce(quiet_hours->>'tz', ''), repo, repo_url FROM bot_status WHERE id = ${sqlLiteral(botId)}::uuid`;
 }
 
-// What the bot forms offer (bots_pages.go botModelGroups, botChoices).
+// What the bot forms offer.
 export const GROUPS_QUERY = `SELECT id::text, name FROM model_groups WHERE deleted_at IS NULL ORDER BY token = 'frontier_models_model' DESC, lower(name), token`;
 export const HOSTS_QUERY = `SELECT name FROM host_status WHERE NOT archived ORDER BY name`;
 export const MODELS_QUERY = `SELECT DISTINCT ON (p.provider, p.id) p.provider || '/' || p.id, p.provider || ' · ' || coalesce(nullif(p.label, ''), p.id)

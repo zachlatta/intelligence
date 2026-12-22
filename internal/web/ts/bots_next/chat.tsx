@@ -185,8 +185,6 @@ function ThreadMenu({ bot, threadId }: { bot: BotRosterRow; threadId: string }):
             </Link>
           ))}
           <LivingPages bot={bot} onGo={close} />
-          <div className="mx-1 my-1 h-px bg-line" />
-          <a className={cx(POP_ITEM, "text-muted")} href={`/bots/${encodeURIComponent(ref)}?thread=${encodeURIComponent(threadId)}`}>Open in classic Bots</a>
         </div>
       )}
     </div>
