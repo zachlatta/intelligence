@@ -3,6 +3,7 @@ package workflow
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -249,17 +250,48 @@ func (e *Engine) offDevbox(ctx context.Context, tx pgx.Tx, r run) (left bool, ho
 	return true, "", nil
 }
 
-// credentialMove says whether m, made on run r, says a login is missing: an ask for a credential, or
-// a fail whose --blocked-by says so. A sign-off's note often mentions credentials, so there only
-// what m names counts, not its words; the words of a failure never do.
-func credentialMove(r run, m Move) bool {
-	named := strings.EqualFold(strings.TrimSpace(m.BlockedBy), "credential")
+// credentialMove says whether m says a login is missing: a fail whose --blocked-by says so, or any
+// ask the ask path would give a password field or record as a credential ask, on a sign-off step too.
+// So none of those waits on a box. A login asked for in other words is askOnDevbox's.
+func credentialMove(m Move) bool {
 	switch m.Move {
 	case "fail":
-		return named
+		return strings.EqualFold(strings.TrimSpace(m.BlockedBy), "credential")
 	case "ask":
-		signoff := r.Step >= 0 && r.Step < len(r.Def.Steps) && r.Def.Steps[r.Step].Kind == KindSignoff
-		return named || len(m.Secrets) > 0 || !signoff && AskNeedsCredentialSlot(m.BlockedBy, m.Note)
+		return len(m.Secrets) > 0 || AskNeedsCredentialSlot(m.BlockedBy, m.Note)
 	}
 	return false
+}
+
+// loginWordsRe is what makes a sign-off's ask on a burst devbox say whether it is about a login. A
+// needless match costs its agent one more command, so it is broad.
+var loginWordsRe = regexp.MustCompile(`(?i)\b(?:log(?:ged|ging)?[ -]?(?:in|on|into)|logins?|sign(?:ed|ing)?[ -]?(?:in|into)|(?:re-?)?auth(?:enticat\w*|oriz\w*)?|` +
+	`unauth\w*|40[13]|pdw|\w*vault\w*|credentials?|pass(?:word|phrase|code)s?|tokens?|secrets?|api[ -]?keys?|2fa|mfa|otp)\b`)
+
+// askOnDevbox refuses an ask on r that names nothing with --blocked-by while r is on a burst devbox
+// and has a host to go home to: before a person is asked, its agent says whether a login is what is
+// missing, which would send r home, rather than the server guessing from the note. A sign-off is a
+// question of its own, so it is asked as it is unless its note mentions logins at all.
+func askOnDevbox(ctx context.Context, tx pgx.Tx, r run, note string) error {
+	if r.Runtime == RuntimeContainer {
+		return nil
+	}
+	signoff := r.Step >= 0 && r.Step < len(r.Def.Steps) && r.Def.Steps[r.Step].Kind == KindSignoff
+	if signoff && !loginWordsRe.MatchString(note) {
+		return nil
+	}
+	if box, err := IsDevbox(ctx, tx, r.Host); err != nil || !box {
+		return err
+	}
+	if home, err := resolveHomeHost(ctx, tx, r); err != nil || home == "" {
+		return err
+	}
+	return bad("Not asked: this run is on a burst devbox, which has no PDW, vault or other login, and nobody is asked for one here. "+
+		"If a login, password, token or access is missing in any way, ask again with --blocked-by credential: the run then goes back to its own computer, which may have it, and carries on there. "+
+		"If this is about anything else, a decision or a sign-off, ask again with what it is: --blocked-by %s (other with --why '<one line>').", otherReasons())
+}
+
+// otherReasons are BlockedByReasons without credential.
+func otherReasons() string {
+	return strings.Join(slices.DeleteFunc(slices.Clone(BlockedByReasons), func(s string) bool { return s == "credential" }), "|")
 }

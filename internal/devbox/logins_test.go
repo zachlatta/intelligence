@@ -710,23 +710,123 @@ func TestARunMissingALoginOnABoxGoesHomeOnce(t *testing.T) {
 	}
 }
 
-// Only a login sends a run home: other asks and failures on a box are what they always were.
+// signoffStep makes the step running runs are at a sign-off.
+func (f *loginsFixture) signoffStep() {
+	f.t.Helper()
+	f.exec(`UPDATE workflow_versions SET definition = $2 WHERE workflow_id = $1`, f.workflow,
+		strings.Replace(fmt.Sprintf(loginsDef, "seed-host"), `"title":"Send","kind":"work"`, `"title":"Send","kind":"signoff"`, 1))
+}
+
+// However an agent on a box words it, and on a sign-off step too, nobody is asked for a login there:
+// an ask the server would record as a credential's goes home, and one it cannot tell is refused
+// until its agent says what it is about, which then sends it home.
+func TestNoAskForALoginWaitsOnABox(t *testing.T) {
+	t.Parallel()
+	for note, recognized := range map[string]bool{
+		"Please paste a PDW token so I can go on.":                        true,
+		"I need a PDW token.":                                             true,
+		"PDW is not logged in on this computer. Please log in and reply.": false,
+		"The vault is not set up here; I need vault access.":              false,
+		"vaultwarden-agent is missing. Can you sign in to the vault?":     false,
+		"I need you to log in to PDW.":                                    false,
+		"pdw returned 401 unauthorized. Please run `pdw login`.":          false,
+	} {
+		for _, kind := range []string{"work", "signoff"} {
+			t.Run(kind+"/"+note, func(t *testing.T) {
+				t.Parallel()
+				f := newLogins(t)
+				f.allow("example/app")
+				if kind == "signoff" {
+					f.signoffStep()
+				}
+				run := f.running("/w/app")
+				m := workflow.Move{Move: "ask", Note: note}
+				_, err := f.eng.MoveRun(t.Context(), loginsBox, run, m)
+				if !recognized {
+					if err == nil || !strings.Contains(err.Error(), "--blocked-by credential") {
+						t.Fatalf("ask = %v, want it refused, naming --blocked-by credential", err)
+					}
+					if got := f.text(`SELECT status || burst_barred FROM workflow_runs WHERE id = $1`, run); got != workflow.Running {
+						t.Fatalf("after the refusal the run is %q, want still running", got)
+					}
+					m.BlockedBy = "credential"
+					_, err = f.eng.MoveRun(t.Context(), loginsBox, run, m)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := f.text(`SELECT burst_barred || ' ' || (status = 'waiting')::text || ' ' || ask_blocked_by FROM workflow_runs WHERE id = $1`, run); got != "returned false " {
+					t.Fatalf("barred, waiting, asked for = %q, want on its way home with nobody asked", got)
+				}
+				if n := f.text(`SELECT count(*)::text FROM workflow_run_events WHERE run_id = $1 AND kind = 'ask'`, run); n != "0" {
+					t.Error("a person was asked while the run was on the box")
+				}
+			})
+		}
+	}
+}
+
+// An ask ahead for a later step's login goes home or is refused in the same way.
+func TestAnAskAheadForALoginDoesNotStayOnABox(t *testing.T) {
+	t.Parallel()
+	f := newLogins(t)
+	f.allow("example/app")
+	run := f.running("/w/app")
+	f.exec(`UPDATE workflow_runs SET step = 0 WHERE id = $1`, run)
+	m := workflow.Move{Move: "ask", Note: "Please log in to PDW before I send.", ForStep: "send"}
+	if _, err := f.eng.MoveRun(t.Context(), loginsBox, run, m); err == nil || !strings.Contains(err.Error(), "--blocked-by credential") {
+		t.Fatalf("ask ahead = %v, want it refused", err)
+	}
+	m.BlockedBy = "credential"
+	if _, err := f.eng.MoveRun(t.Context(), loginsBox, run, m); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.text(`SELECT burst_barred FROM workflow_runs WHERE id = $1`, run); got != "returned" {
+		t.Fatalf("barred = %q, want returned", got)
+	}
+}
+
+// Only a login sends a run home. An ordinary sign-off reaches the person exactly as written; another
+// question does once it says what it is about; and a failure's words alone are no signal.
 func TestOtherAsksAndFailuresOnABoxStayThere(t *testing.T) {
 	t.Parallel()
-	for want, m := range map[string]workflow.Move{
-		workflow.Waiting: {Move: "ask", Note: "Which of the two layouts do you want?"},
-		workflow.Failed:  {Move: "fail", Why: "I could not log in to the vault."}, // words alone are no signal
+	const layout = "Which of the two layouts do you want?"
+	for name, tc := range map[string]struct {
+		signoff bool
+		move    workflow.Move
+		status  string
+		note    string
+	}{
+		"ordinary sign-off":  {true, workflow.Move{Move: "ask", Note: "The new header is ready. OK to ship?"}, workflow.Waiting, "The new header is ready. OK to ship?"},
+		"layout at sign-off": {true, workflow.Move{Move: "ask", Note: layout}, workflow.Waiting, layout},
+		"sign-off about a login page": {true, workflow.Move{Move: "ask", Note: "The login page is ready. OK to ship?", BlockedBy: "other", Why: "sign-off"},
+			workflow.Waiting, "**Blocked by:** other: sign-off\n\nThe login page is ready. OK to ship?"},
+		"layout question": {false, workflow.Move{Move: "ask", Note: layout, BlockedBy: "other", Why: "a design choice"},
+			workflow.Waiting, "**Blocked by:** other: a design choice\n\n" + layout},
+		"failure": {false, workflow.Move{Move: "fail", Why: "I could not log in to the vault."}, workflow.Failed, ""},
 	} {
-		f := newLogins(t)
-		f.allow("example/app")
-		run := f.running("/w/app")
-		if _, err := f.eng.MoveRun(t.Context(), loginsBox, run, m); err != nil {
-			t.Fatal(err)
-		}
-		f.on(run, loginsBox, m.Move)
-		if s := f.status(run); s != want {
-			t.Errorf("after %s the run is %s, want %s", m.Move, s, want)
-		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newLogins(t)
+			f.allow("example/app")
+			if tc.signoff {
+				f.signoffStep()
+			}
+			run := f.running("/w/app")
+			if _, err := f.eng.MoveRun(t.Context(), loginsBox, run, tc.move); err != nil {
+				t.Fatal(err)
+			}
+			f.on(run, loginsBox, name)
+			if s := f.status(run); s != tc.status {
+				t.Errorf("the run is %s, want %s", s, tc.status)
+			}
+			if got := f.text(`SELECT note FROM workflow_runs WHERE id = $1`, run); got != tc.note {
+				t.Errorf("the person reads %q, want %q", got, tc.note)
+			}
+			if n := f.text(`SELECT count(*)::text FROM workflow_run_secrets WHERE run_id = $1`, run); n != "0" {
+				t.Error("the ask has a password field")
+			}
+		})
 	}
 }
 

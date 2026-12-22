@@ -30,6 +30,7 @@ const DevboxRule = "This run is on a burst devbox, a temporary computer with no 
 	"If a step needs one of them, never ask anyone for a login, and never paste, copy or set one up here. Commit your work, then run:\n\n" +
 	"  intelligence workflow fail --run {{run}} --blocked-by credential --why '<which login is missing, and what outside this repository you already did>'\n\n" +
 	"This does not fail the run: Intelligence pushes its branch and starts it again at this step on its own computer, where the logins are. It works once. " +
+	"An ask about anything else says what it is about, with --blocked-by (other needs --why '<one line>'); an ordinary sign-off needs none. " +
 	"Pass this rule to every worker."
 
 // returnFromDevbox handles move m when it says that r, on a burst devbox, misses a login: r will go
@@ -48,7 +49,7 @@ func (e *Engine) returnFromDevbox(ctx context.Context, tx pgx.Tx, r run, m Move)
 	if barred == "returned" {
 		return "", true, conflict("This run is going back to its own computer, where another agent takes it from here. Do nothing more for it: end your turn.")
 	}
-	if !credentialMove(r, m) {
+	if !credentialMove(m) {
 		return "", false, nil
 	}
 	home, err := resolveHomeHost(ctx, tx, r)

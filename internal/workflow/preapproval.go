@@ -133,6 +133,9 @@ func askBlockedBy(ctx context.Context, tx pgx.Tx, r run, m Move) (string, error)
 		}
 		return line + "\n\n" + m.Note, nil
 	}
+	if err := askOnDevbox(ctx, tx, r, m.Note); err != nil {
+		return "", err
+	}
 	if stepRequiresHumanSignoff(r) {
 		return m.Note, nil // only his browser approval moves this step on
 	}

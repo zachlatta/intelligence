@@ -3762,7 +3762,10 @@ first entry is Factory Task on Intelligence's own repository. The owner changes 
   with `--blocked-by credential`, neither waits for a person nor fails: its branch is pushed, and it is
   queued on its own host at the same step (a `devbox_return` event). Its new orchestrator is told that part of
   the step may be done already, and to check before repeating anything outside the repository (a
-  message, an order). After that it never goes to a box again, and asks as usual. An account with no
+  message, an order). Any ask that would get a password field counts, on a sign-off step too. Any other ask
+  there must say what it is about with `--blocked-by`, or it is refused before anyone is asked, so a
+  login asked for in other words is named first; a sign-off needs that only when its note mentions
+  logins. After that it never goes to a box again, and asks as usual. An account with no
   other host has nowhere to send it, so there the ask waits as usual.
 
 **Explicit repository.** A run or run proposal of a match-project workflow can name its repository:
