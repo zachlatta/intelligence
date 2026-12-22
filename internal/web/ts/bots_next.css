@@ -156,7 +156,7 @@ body.bots-next-body { position: fixed; inset: var(--app-top, 0px) 0 auto 0; heig
     img { max-width: 100%; border-radius: 10px; }
   }
   .on-raised.prose { --under: var(--bg-muted); code { background: var(--bg); } }
-  .code-copy { position: absolute; top: 6px; right: 6px; padding: .2rem .55rem; border: 1px solid var(--line); border-radius: 7px; background: var(--panel); color: var(--muted); font-size: 11.5px; opacity: 0; transition: opacity .12s; }
+  .code-copy { position: absolute; top: 6px; right: 6px; padding: .2rem .55rem; border: 1px solid var(--line-strong); border-radius: 7px; background: var(--panel); color: var(--muted); font-size: 11.5px; opacity: 0; transition: opacity .12s; }
   pre:hover > .code-copy, .code-copy:focus-visible, .code-copy.done { opacity: 1; }
   /* on touch, where it always shows, it has a row above the code, which stays put as the code scrolls */
   @media (hover: none), (pointer: coarse) {
@@ -169,8 +169,12 @@ body.bots-next-body { position: fixed; inset: var(--app-top, 0px) 0 auto 0; heig
   .bot-mcp-card { margin-top: .75rem; }
   .mcp-app-frame { display: block; width: 100%; height: 160px; border: 1px solid var(--line); border-radius: 14px; background: var(--panel); }
 
+  /* the box in it is plain, so the pill shows the focus */
+  .search-pill:focus-within { outline: 2px solid var(--accent); }
+
   /* Dictation's bar (dictation.js) takes the composer's button row. */
   .dictation.large { border: 0; padding: 2px 4px; flex: 1 0 100%; }
+  .dictation.large .dbtn:not(.dsend) { border-color: var(--line-strong); }
   .dictation.large .dbtn.dsend { color: var(--panel); }
   .composer-text { display: block; width: 100%; min-height: 0; max-height: 11rem; margin: 0; padding: 9px 6px; border: 0; background: none; box-shadow: none; resize: none; color: var(--fg); font-size: 16px; line-height: 1.4; }
   .composer-text:focus, .composer-text.listening, .composer-text.listening:focus { border: 0; box-shadow: none; outline: none; }

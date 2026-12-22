@@ -45,7 +45,7 @@ export function Roster({ shown }: { shown: boolean }): ReactNode {
       <div className="flex shrink-0 items-center gap-2 px-3">
         <h1 className="sr-only">Bots</h1>
         <span className="size-9 shrink-0 pointer-coarse:size-11" />{/* the page switcher's place (bots_next.css) */}
-        <label className="m-0 flex h-9 min-w-0 flex-1 items-center gap-2 rounded-full bg-raised px-3.5 font-normal text-muted pointer-coarse:h-11">
+        <label className="search-pill m-0 flex h-9 min-w-0 flex-1 items-center gap-2 rounded-full bg-raised px-3.5 font-normal text-muted pointer-coarse:h-11">
           <Icon name="search" size={16} />
           <input type="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search" aria-label="Search bots" autoComplete="off"
             className="h-full min-w-0 flex-1 border-0 bg-transparent p-0 text-[14.5px] text-fg shadow-none" />

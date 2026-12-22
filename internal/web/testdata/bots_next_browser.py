@@ -564,16 +564,17 @@ def scrolling(browser):
     app.done()
 
 
+def hear(ws):
+    """AssemblyAI's stream: it hears three words."""
+    ws.send(json.dumps({"type": "Begin"}))
+    ws.send(json.dumps({"type": "Turn", "turn_order": 0, "transcript": "Said out loud"}))
+    ws.on_message(lambda m: ws.send(json.dumps({"type": "Termination"})) if isinstance(m, str) and "Terminate" in m else None)
+
+
 def phone(browser):
     app = App(browser, viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True, device_scale_factor=2, permissions=["microphone"])
     chief = main_thread("chief")
-    said = []
-
-    def speech(ws):  # AssemblyAI's stream: it hears three words
-        ws.send(json.dumps({"type": "Begin"}))
-        ws.send(json.dumps({"type": "Turn", "turn_order": 0, "transcript": "Said out loud"}))
-        ws.on_message(lambda m: (said.append(m), ws.send(json.dumps({"type": "Termination"}))) if isinstance(m, str) and "Terminate" in m else None)
-    app.page.route_web_socket(re.compile("assemblyai"), speech)
+    app.page.route_web_socket(re.compile("assemblyai"), hear)
 
     # the roster is the whole screen; a tap opens a chat; back returns
     expect(app.page.locator("[data-roster]")).to_be_visible()
@@ -1283,11 +1284,31 @@ MEASURE = """() => {
     }
     for (const e of top.querySelectorAll('button, .btn, select, textarea, input:not([type=checkbox], [type=radio], [type=file])')) {
         const s = getComputedStyle(e), line = rgba(s.borderBottomColor);
-        if (!seen(e) || e.disabled || !parseFloat(s.borderTopWidth) || line[3] < .05 || e.matches('.code-copy')) continue;
+        line[3] *= chain(e).reduce((o, x) => o * getComputedStyle(x).opacity, 1);
+        if (!seen(e) || e.disabled || !parseFloat(s.borderTopWidth) || line[3] < .05) continue; // no border on top: a divider under it
         const bg = behind(e.parentElement); borders.push(row(over(line, bg), bg, e.getAttribute('aria-label') || e.textContent || e.name));
     }
     return { text, borders, page: rgba(getComputedStyle(document.body).backgroundColor).slice(0, 3), bar: [...document.querySelectorAll('meta[name=theme-color]')].find(m => matchMedia(m.media).matches)?.content };
 }"""
+
+
+# the ring the search box's pill has, and what it is on
+RING = """() => {
+    const box = document.querySelector('[data-roster] input[type=search]'), pill = box.closest('label'), s = getComputedStyle(pill);
+    return { focused: document.activeElement === box, ring: s.outlineStyle === 'none' ? 0 : parseFloat(s.outlineWidth), color: s.outlineColor,
+        fill: getComputedStyle(pill).backgroundColor, page: getComputedStyle(pill.closest('[data-roster]')).backgroundColor };
+}"""
+
+
+def luminance(css):
+    f = lambda v: v / 12.92 if v <= .04045 else ((v + .055) / 1.055) ** 2.4
+    r, g, b = (f(int(v) / 255) for v in re.match(r"rgb\((\d+), (\d+), (\d+)\)$", css).groups())
+    return .2126 * r + .7152 * g + .0722 * b
+
+
+def ratio(a, b):
+    a, b = sorted((luminance(a), luminance(b)))
+    return (b + .05) / (a + .05)
 
 
 def contrast(browser):
@@ -1301,7 +1322,8 @@ def contrast(browser):
     worst = {}
     for scheme in ["dark", "light"]:
         for screen in [{}, PHONE]:
-            app = App(browser, f"{ROOT}/scout", color_scheme=scheme, **screen)
+            app = App(browser, f"{ROOT}/scout", color_scheme=scheme, permissions=["microphone"], **screen)
+            app.page.route_web_socket(re.compile("assemblyai"), hear)
             where = f"{scheme} {'phone' if screen else 'desktop'}"
 
             def look(what):
@@ -1317,10 +1339,21 @@ def contrast(browser):
             check(max(got["page"]) <= 12 if scheme == "dark" else min(got["page"]) >= 240, f"{where}: the page is {got['page']}")
             hexed = "#" + "".join(f"{v:02x}" for v in got["page"])
             check(got["bar"] == hexed, f"{where}: the status bar is {got['bar']} and the page {hexed}")
+            bordered = lambda got: {b[3]: b[0] for b in got["borders"]}
             if not screen:
+                app.chat.locator(".prose pre").last.hover()
+                got = bordered(look("a code block pointed at"))
+                check("Copy code" in got, f"{where}: Copy was not measured: {got}")
+                copy = got["Copy code"]
                 app.page.locator(".nav-sw-btn").click()
                 look("the page switcher")
                 app.page.keyboard.press("Escape")
+            app.chat.get_by_role("button", name="Dictate").click()
+            expect(app.box).to_have_value("Said out loud")
+            got = bordered(look("dictation"))
+            check({"Cancel dictation", "Edit"} <= got.keys(), f"{where}: dictation's buttons were not measured: {got}")
+            print(where, {k: got[k] for k in ["Cancel dictation", "Edit"]}, {} if screen else {"Copy code": copy})
+            app.chat.get_by_role("button", name="Cancel dictation").click()
             app.chat.get_by_role("button", name="Scout: threads").click()
             look("the thread menu")
             app.page.keyboard.press("Escape")
@@ -1343,6 +1376,14 @@ def contrast(browser):
             app.page.evaluate("window.samePage = true")
             expect(app.page.locator("[data-roster]")).to_be_visible()
             look("the roster")
+            check(app.page.evaluate(RING)["ring"] == 0, f"{where}: the search box has a ring before it is focused")
+            app.page.get_by_role("searchbox", name="Search bots").focus()
+            got = app.page.evaluate(RING)
+            check(got["focused"] and got["ring"] >= 2, f"{where}: the focused search box has no ring: {got}")
+            low = min(ratio(got["color"], got["page"]), ratio(got["color"], got["fill"]))
+            check(low >= 3, f"{where}: the search box's ring is {low:.2f}:1: {got}")
+            print(where, f"search ring {low:.2f}")
+            look("the search box")
             app.page.get_by_role("button", name="New bot").first.click()
             look("New bot")
             app.done()

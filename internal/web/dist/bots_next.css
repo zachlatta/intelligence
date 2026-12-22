@@ -382,7 +382,7 @@ body.bots-next-body {
   top: 6px;
   right: 6px;
   padding: .2rem .55rem;
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-strong);
   border-radius: 7px;
   background: var(--panel);
   color: var(--muted);
@@ -447,10 +447,16 @@ body.bots-next-body {
   border-radius: 14px;
   background: var(--panel);
 }
+#bots-next .search-pill:focus-within {
+  outline: 2px solid var(--accent);
+}
 #bots-next .dictation.large {
   border: 0;
   padding: 2px 4px;
   flex: 1 0 100%;
+}
+#bots-next .dictation.large .dbtn:not(.dsend) {
+  border-color: var(--line-strong);
 }
 #bots-next .dictation.large .dbtn.dsend {
   color: var(--panel);
