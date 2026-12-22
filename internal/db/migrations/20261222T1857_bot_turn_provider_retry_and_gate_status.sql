@@ -2,12 +2,14 @@
 
 ALTER TABLE bot_turns
     ADD COLUMN retry_of_turn_id uuid REFERENCES bot_turns(id) ON DELETE SET NULL,
-    ADD COLUMN exclude_model    text NOT NULL DEFAULT '';
+    ADD COLUMN exclude_model    text NOT NULL DEFAULT '',
+    ADD COLUMN retry_alerted_at timestamptz;
 
 CREATE INDEX bot_turns_retry_of ON bot_turns (retry_of_turn_id) WHERE retry_of_turn_id IS NOT NULL;
 
 COMMENT ON COLUMN bot_turns.retry_of_turn_id IS 'bot_turns.id of the failed turn this turn retries after a provider or API error; NULL for a first try';
 COMMENT ON COLUMN bot_turns.exclude_model IS 'provider/model route avoided on this retry when the bot uses a model group; empty for none';
+COMMENT ON COLUMN bot_turns.retry_alerted_at IS 'When the owner was alerted that this retry turn failed; NULL until alerted';
 
 ALTER TABLE bot_routines
     ADD COLUMN consecutive_gate_errors integer NOT NULL DEFAULT 0,

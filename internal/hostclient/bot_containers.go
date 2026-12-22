@@ -152,7 +152,14 @@ func (w *Watcher) watchBotContainerTurn(turnID, agentID string, rc RunContainers
 			continue
 		}
 		switch ag.Status {
-		case "error", "closed":
+		case "error":
+			ans := ""
+			if tl, terr := c.Timeline(ctx, agentID, nil); terr == nil {
+				ans = lastAnswer(tl.Entries)
+			}
+			w.finishBotContainerTurn(ctx, bc, turnID, ans, "its agent error")
+			return
+		case "closed":
 			w.finishBotContainerTurn(ctx, bc, turnID, "", "its agent "+ag.Status)
 			return
 		case "idle":
@@ -192,7 +199,7 @@ func lastAnswer(entries []paseo.TimelineEntry) string {
 		switch it.Type {
 		case "user_message":
 			text = ""
-		case "assistant_message":
+		case "assistant_message", "error":
 			if strings.TrimSpace(it.Text) != "" {
 				text = it.Text
 			}

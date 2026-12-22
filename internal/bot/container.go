@@ -146,26 +146,33 @@ func (s *Store) BindContainer(ctx context.Context, account int64, host, id, cont
 // replied or kept quiet (a routine's HEARTBEAT_OK or NO_REPLY posts nothing), and it succeeds —
 // unless answer is a provider/API error, which fails the turn and retries it once.
 func (s *Store) FinishContainer(ctx context.Context, account int64, host, turnID, answer, errText string) (Turn, error) {
-	if strings.TrimSpace(errText) != "" {
-		return s.Fail(ctx, account, host, turnID, errText)
-	}
+	errText = strings.TrimSpace(errText)
 	answer = strings.TrimSpace(answer)
 	if len(answer) > maxMessageBytes {
 		answer = strings.ToValidUTF8(answer[:maxMessageBytes-len("\n[cut]")], "") + "\n[cut]"
+	}
+	if errText != "" && errText != "its agent error" {
+		return s.Fail(ctx, account, host, turnID, errText)
 	}
 	var providerErr bool
 	var pushes []pending
 	out, err := s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
 		providerErr = false
 		pushes = nil
-		if !needsAnswer(*t) || answer == "" {
-			return nil
-		}
 		if msg, ok := DetectProviderError(t.Provider, answer); ok {
 			providerErr = true
 			_, p, err := providerErrorFailedTx(ctx, tx, account, *t, msg, now)
 			pushes = addPending(pushes, p)
 			return err
+		}
+		if errText == "its agent error" {
+			providerErr = true
+			_, p, err := providerErrorFailedTx(ctx, tx, account, *t, errText, now)
+			pushes = addPending(pushes, p)
+			return err
+		}
+		if !needsAnswer(*t) || answer == "" {
+			return nil
 		}
 		if t.Kind != "message" && isQuiet(answer) {
 			_, err := tx.Exec(ctx, `UPDATE bot_turns SET outcome = 'no_change' WHERE id = $1`, t.ID)

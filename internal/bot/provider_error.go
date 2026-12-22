@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -18,8 +19,8 @@ import (
 const maxProviderErrorLen = 1000
 
 // Provider/API error patterns observed in recorded transcripts across antigravity, claude and codex.
-// Each matches only the provider/CLI's own error shape so replies that merely talk about errors are
-// never misclassified.
+// Each matches only the provider/CLI's own error shape (status code, reset phrasing, or known CLI
+// error sentence) so replies that merely talk about errors are never misclassified.
 var (
 	// Antigravity (agy) warning-prefixed provider/executor errors (standalone or appended at end).
 	antigravityWarnRe = regexp.MustCompile(
@@ -27,24 +28,39 @@ var (
 			`(NOT_FOUND|UNAVAILABLE|INTERNAL|RESOURCE_EXHAUSTED|DEADLINE_EXCEEDED|PERMISSION_DENIED|UNAUTHENTICATED|INVALID_ARGUMENT|FAILED_PRECONDITION|ABORTED|CANCELLED) \(code \d+\):` +
 			`|agent executor error:` +
 			`|failed to construct executor:` +
-			`|API error\b` +
+			`|API error(\s*\((attempt \d+|code \d+)\))?:` +
 			`|Our servers are experiencing high traffic right now\b` +
 			`)`,
 	)
 	// Paseo system-error wrapper emitted for provider/executor failures across providers.
 	systemErrorPrefix = "[System Error] "
 	// Claude CLI provider/API error shapes.
-	claudeAPIErrorRe     = regexp.MustCompile(`^API Error:`)
+	claudeAPIErrorRe = regexp.MustCompile(
+		`^API Error: (` +
+			`[45]\d\d\b` +
+			`|Connection lost\b` +
+			`|Your computer went to sleep\b` +
+			`|Request timed out\b` +
+			`|terminated\b` +
+			`|Stream\b` +
+			`|Unable to connect\b` +
+			`|Cannot read\b` +
+			`|Failed to\b` +
+			`|Could not\b` +
+			`|Network error\b` +
+			`|ECONN|ETIMEDOUT|ENOTFOUND|socket hang up|fetch failed` +
+			`)`,
+	)
 	claudeAuthFailedRe   = regexp.MustCompile(`^Failed to authenticate\b`)
 	claudeAuthFollowupRe = regexp.MustCompile(`OAuth|time limit|cannot be renewed|claude auth login|/login|API Error: 401|authentication_error`)
 	claudeLoginPromptRe  = regexp.MustCompile(`^(Invalid API key|Not logged in|OAuth token revoked)\b`)
-	claudeCreditLowRe    = regexp.MustCompile(`^Credit balance is too low\b`)
+	claudeCreditLowRe    = regexp.MustCompile(`^Credit balance is too low(\.?$|\s*[·—-]\s*|\s+to access\b)`)
 	claudePromptLongRe   = regexp.MustCompile(`^Prompt is too long(\.?$|:)`)
-	claudeHitLimitRe     = regexp.MustCompile(`^You've hit your limit\b`)
+	claudeHitLimitRe     = regexp.MustCompile(`(?i)^You've hit your limit(\.?$|[\s·—-]+(resets|please|try again|upgrade))`)
 	// Codex CLI provider/API error shapes.
 	codexStatusRe       = regexp.MustCompile(`^(stream error: )?unexpected status [45]\d\d\b`)
 	codexStreamDropRe   = regexp.MustCompile(`^stream disconnected before completion:`)
-	codexUsageLimitRe   = regexp.MustCompile(`^You've hit your usage limit\b`)
+	codexUsageLimitRe   = regexp.MustCompile(`(?i)^You've hit your usage limit(\.?$|\.\s*(try again|please try again|upgrade|to get more|resets)|.*(try again in|resets in|resets at|upgrade to ))`)
 	codexQuotaExceedRe  = regexp.MustCompile(`^You exceeded your current quota\b`)
 	codexTokenRefreshRe = regexp.MustCompile(`^Your access token could not be refreshed\b`)
 )
@@ -143,10 +159,35 @@ func clipProviderError(s string) string {
 	return clipText(s, 400)
 }
 
+// canRetryGoalTurnTx reports whether a goal turn is still eligible for a provider-error retry:
+// its goal must still be active or auditing, and the turn must not have already recorded a
+// checkpoint (which settleGoalTurnTx advances cleanly on its own).
+func canRetryGoalTurnTx(ctx context.Context, tx pgx.Tx, t Turn) (bool, error) {
+	if t.GoalID == nil || *t.GoalID == "" {
+		return true, nil
+	}
+	var goalStatus string
+	err := tx.QueryRow(ctx, `SELECT status FROM bot_goals WHERE id = $1::uuid`, *t.GoalID).Scan(&goalStatus)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if goalStatus != GoalActive && goalStatus != GoalAuditing {
+		return false, nil
+	}
+	var hasCheckpoint bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_goal_events WHERE turn_id = $1::uuid AND kind = 'checkpoint')`, t.ID).Scan(&hasCheckpoint); err != nil {
+		return false, err
+	}
+	return !hasCheckpoint, nil
+}
+
 // providerErrorFailedTx records turn t as failed with why (never posting a reply). On a first try
-// of an active bot it queues one retry turn, avoiding t's provider/model when the bot uses a model
-// group; on a retry (or when no retry can be queued) it counts the failure against any routine and
-// tells the owner once in plain words.
+// of an active bot (and active, uncheckpointed goal if it is a goal turn) it queues one retry turn,
+// avoiding t's provider/model when the bot uses a model group; on a retry (or when no retry can be
+// queued) it counts the failure against any routine and tells the owner once in plain words.
 func providerErrorFailedTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, why string, now time.Time) (retried bool, push *pending, err error) {
 	why = clipText(why, maxSummaryBytes/4)
 	if _, err := tx.Exec(ctx, `UPDATE bot_turns SET status = 'failed', outcome = 'failed', error = $2, finished_at = $3
@@ -158,7 +199,13 @@ func providerErrorFailedTx(ctx context.Context, tx pgx.Tx, account int64, t Turn
 		if err != nil && !errors.Is(err, ErrNotFound) {
 			return false, nil, err
 		}
+		goalOK := true
 		if err == nil && b.Status == StatusActive {
+			if goalOK, err = canRetryGoalTurnTx(ctx, tx, t); err != nil {
+				return false, nil, err
+			}
+		}
+		if err == nil && b.Status == StatusActive && goalOK {
 			var exclude string
 			if t.Provider != "" && t.Model != "" {
 				exclude = t.Provider + "/" + t.Model
@@ -190,35 +237,75 @@ func providerErrorFailedTx(ctx context.Context, tx pgx.Tx, account int64, t Turn
 	if err := publish(ctx, tx, account, t.BotID); err != nil {
 		return false, nil, err
 	}
-	var p *pending
-	if t.RoutineID != nil {
-		p, err = routineFailedTx(ctx, tx, *t.RoutineID, now)
-		if err != nil {
-			return false, nil, err
-		}
-	}
-	if p == nil {
-		p, err = providerErrorNoticeTx(ctx, tx, account, t, why, now)
-		if err != nil {
-			return false, nil, err
-		}
-	}
-	return false, p, nil
+	p, err := finishFailedRetryNoticeTx(ctx, tx, account, t, why, true, now)
+	return false, p, err
 }
 
-// providerErrorNoticeTx tells the owner once in plain words that a turn failed after retrying.
-func providerErrorNoticeTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, why string, now time.Time) (*pending, error) {
+// finishFailedRetryNoticeTx handles routine failure counting and owner notification when a turn
+// ends without spawning a retry. Goals leave alerting to settleGoalTurnTx so they alert once.
+func finishFailedRetryNoticeTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, why string, providerErr bool, now time.Time) (*pending, error) {
+	var p *pending
+	var err error
+	if t.RoutineID != nil {
+		if p, err = routineFailedTx(ctx, tx, *t.RoutineID, now); err != nil {
+			return nil, err
+		}
+	}
+	if t.Kind == "goal" || t.GoalID != nil {
+		// Goals alert once through settleGoalTurnTx when they pause.
+		if t.RetryOfTurnID != nil {
+			if _, err := tx.Exec(ctx, `UPDATE bot_turns SET retry_alerted_at = $2 WHERE id = $1`, t.ID, now); err != nil {
+				return nil, err
+			}
+		}
+		return p, nil
+	}
+	if p != nil {
+		if t.RetryOfTurnID != nil {
+			if _, err := tx.Exec(ctx, `UPDATE bot_turns SET retry_alerted_at = $2 WHERE id = $1`, t.ID, now); err != nil {
+				return nil, err
+			}
+		}
+		return p, nil
+	}
+	if t.RetryOfTurnID == nil {
+		return nil, nil
+	}
+	return tryRetryFailedAlertTx(ctx, tx, account, t, why, providerErr, UrgencyNormal, now)
+}
+
+// tryRetryFailedAlertTx tries to deliver the failed-retry owner notice at urgency, marking
+// retry_alerted_at only when the notice is actually recorded (or when the bot never notifies).
+func tryRetryFailedAlertTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, why string, providerErr bool, urgency string, now time.Time) (*pending, error) {
 	b, err := loadBotAny(ctx, tx, account, t.BotID)
 	if err != nil {
 		return nil, err
 	}
+	if !passes(b.NotifyPolicy, UrgencyUrgent) {
+		_, err := tx.Exec(ctx, `UPDATE bot_turns SET retry_alerted_at = $2 WHERE id = $1`, t.ID, now)
+		return nil, err
+	}
+	p, err := retryFailedNoticeTx(ctx, tx, b, t, why, providerErr, urgency, now)
+	if err != nil || p == nil {
+		return nil, err
+	}
+	_, err = tx.Exec(ctx, `UPDATE bot_turns SET retry_alerted_at = $2 WHERE id = $1`, t.ID, now)
+	return p, err
+}
+
+// retryFailedNoticeTx tells the owner once in plain words that a turn failed after retrying,
+// stating the true reason (only blaming the model provider when providerErr is true).
+func retryFailedNoticeTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, why string, providerErr bool, urgency string, now time.Time) (*pending, error) {
 	title := b.Name + " could not finish"
+	detail := clipText(why, 200)
 	var body string
 	switch t.Kind {
 	case "message":
-		body = fmt.Sprintf("Your message was not answered after retrying because the model provider returned an error: %s", clipText(why, 200))
-	case "goal":
-		body = fmt.Sprintf("A goal turn failed after retrying because the model provider returned an error: %s", clipText(why, 200))
+		if providerErr {
+			body = fmt.Sprintf("Your message was not answered after retrying because the model provider returned an error: %s", detail)
+		} else {
+			body = fmt.Sprintf("Your message was not answered after retrying: %s", detail)
+		}
 	default:
 		var name string
 		if t.RoutineID != nil {
@@ -228,10 +315,151 @@ func providerErrorNoticeTx(ctx context.Context, tx pgx.Tx, account int64, t Turn
 		}
 		if name != "" {
 			title = b.Name + ": " + name + " failed"
-			body = fmt.Sprintf("The routine %q failed on both tries because the model provider returned an error: %s", name, clipText(why, 200))
+			if providerErr {
+				body = fmt.Sprintf("The routine %q failed on both tries because the model provider returned an error: %s", name, detail)
+			} else {
+				body = fmt.Sprintf("The routine %q failed after retrying: %s", name, detail)
+			}
+		} else if providerErr {
+			body = fmt.Sprintf("A routine failed on both tries because the model provider returned an error: %s", detail)
 		} else {
-			body = fmt.Sprintf("A routine failed on both tries because the model provider returned an error: %s", clipText(why, 200))
+			body = fmt.Sprintf("A routine failed after retrying: %s", detail)
 		}
 	}
-	return noticeTx(ctx, tx, b, t.ThreadID, "bot_alert", title, body, UrgencyNormal, now)
+	return noticeTx(ctx, tx, b, t.ThreadID, "bot_alert", title, body, urgency, now)
+}
+
+// alertPendingFailures delivers failed-retry and repeated-gate-error alerts that were held back by
+// quiet hours once quiet hours end (or urgently once alertAfter has elapsed in all-day quiet hours).
+func (e *Engine) alertPendingFailures(ctx context.Context) error {
+	now := e.Store.now()
+	var errs []error
+
+	// 1. Failed retry turns not yet alerted.
+	trows, err := e.Store.DB.Query(ctx, `SELECT `+turnColumns+` FROM bot_turns
+		WHERE retry_of_turn_id IS NOT NULL AND status = 'failed' AND retry_alerted_at IS NULL
+		  AND finished_at > $1::timestamptz - interval '1 day'
+		ORDER BY finished_at LIMIT $2`, now, engineBatch)
+	if err != nil {
+		return err
+	}
+	var turns []Turn
+	for trows.Next() {
+		t, err := scanTurn(trows)
+		if err != nil {
+			trows.Close()
+			return err
+		}
+		turns = append(turns, t)
+	}
+	trows.Close()
+	if err := trows.Err(); err != nil {
+		return err
+	}
+	for _, item := range turns {
+		if err := e.inTx(ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) {
+			t, err := lockTurn(ctx, tx, item.Account, item.ID)
+			if err != nil || t.Status != TurnFailed || t.RetryOfTurnID == nil {
+				return nil, err
+			}
+			var alerted *time.Time
+			if err := tx.QueryRow(ctx, `SELECT retry_alerted_at FROM bot_turns WHERE id = $1`, t.ID).Scan(&alerted); err != nil || alerted != nil {
+				return nil, err
+			}
+			if t.Kind == "goal" || t.GoalID != nil {
+				_, err := tx.Exec(ctx, `UPDATE bot_turns SET retry_alerted_at = $2 WHERE id = $1`, t.ID, now)
+				return nil, err
+			}
+			_, isProv := DetectProviderError(t.Provider, t.Error)
+			urgency := UrgencyNormal
+			if t.FinishedAt != nil && now.Sub(*t.FinishedAt) >= alertAfter {
+				if allDay, err := botAllDayQuietTx(ctx, tx, t.Account, t.BotID, now); err == nil && allDay {
+					urgency = UrgencyUrgent
+				}
+			}
+			p, err := tryRetryFailedAlertTx(ctx, tx, t.Account, t, t.Error, isProv, urgency, now)
+			return addPending(nil, p), err
+		}); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	// 2. Routines with repeated gate errors not yet alerted.
+	rrows, err := e.Store.DB.Query(ctx, `SELECT r.id::text, r.account_id, r.bot_id::text, r.name, r.consecutive_gate_errors,
+			coalesce((SELECT f.reason FROM bot_routine_firings f WHERE f.routine_id = r.id AND f.status = 'gate_failed' ORDER BY f.at DESC, f.id DESC LIMIT 1), '')
+		FROM bot_routines r JOIN bots b ON b.id = r.bot_id
+		WHERE r.status = 'active' AND b.status = 'active' AND b.deleted_at IS NULL
+		  AND r.consecutive_gate_errors >= $1 AND r.gate_error_alerted_at IS NULL
+		ORDER BY r.updated_at LIMIT $2`, gateErrorAlertAfter, engineBatch)
+	if err != nil {
+		return errors.Join(append(errs, err)...)
+	}
+	type pendingGate struct {
+		id, botID, name, reason string
+		account                 int64
+		count                   int
+	}
+	gates, err := pgx.CollectRows(rrows, func(r pgx.CollectableRow) (pendingGate, error) {
+		var g pendingGate
+		return g, r.Scan(&g.id, &g.account, &g.botID, &g.name, &g.count, &g.reason)
+	})
+	if err != nil {
+		return errors.Join(append(errs, err)...)
+	}
+	for _, g := range gates {
+		if err := e.inTx(ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) {
+			var count int
+			var alerted *time.Time
+			var status string
+			var updatedAt time.Time
+			err := tx.QueryRow(ctx, `SELECT consecutive_gate_errors, gate_error_alerted_at, status, updated_at FROM bot_routines WHERE id = $1 FOR UPDATE`, g.id).
+				Scan(&count, &alerted, &status, &updatedAt)
+			if errors.Is(err, pgx.ErrNoRows) || err != nil || status != RoutineActive || count < gateErrorAlertAfter || alerted != nil {
+				return nil, err
+			}
+			urgency := UrgencyNormal
+			if now.Sub(updatedAt) >= alertAfter {
+				if allDay, err := botAllDayQuietTx(ctx, tx, g.account, g.botID, now); err == nil && allDay {
+					urgency = UrgencyUrgent
+				}
+			}
+			p, err := tryGateErrorAlertTx(ctx, tx, g.account, g.id, g.botID, g.name, count, g.reason, urgency, now)
+			return addPending(nil, p), err
+		}); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	return errors.Join(errs...)
+}
+
+// botAllDayQuietTx reports whether botID's quiet hours cover the entire day (both now and 12h later).
+func botAllDayQuietTx(ctx context.Context, tx pgx.Tx, account int64, botID string, now time.Time) (bool, error) {
+	b, err := loadBotAny(ctx, tx, account, botID)
+	if err != nil {
+		return false, err
+	}
+	var quiet QuietHours
+	_ = json.Unmarshal(b.QuietHours, &quiet)
+	return quiet.quiet(now) && quiet.quiet(now.Add(12*time.Hour)), nil
+}
+
+// tryGateErrorAlertTx tries to deliver a repeated-gate-error alert and sets gate_error_alerted_at
+// only when the notice is actually recorded (or when the bot never notifies).
+func tryGateErrorAlertTx(ctx context.Context, tx pgx.Tx, account int64, routineID, botID, rName string, gateErrors int, failure, urgency string, now time.Time) (*pending, error) {
+	b, err := loadBotAny(ctx, tx, account, botID)
+	if err != nil {
+		return nil, err
+	}
+	if !passes(b.NotifyPolicy, UrgencyUrgent) {
+		_, err := tx.Exec(ctx, `UPDATE bot_routines SET gate_error_alerted_at = $2 WHERE id = $1`, routineID, now)
+		return nil, err
+	}
+	p, err := noticeTx(ctx, tx, b, "", "bot_alert", b.Name+": routine gate failing",
+		fmt.Sprintf("The gate of %q failed %d times in a row: %s", rName, gateErrors, clipText(failure, 200)), urgency, now)
+	if err != nil || p == nil {
+		return nil, err
+	}
+	_, err = tx.Exec(ctx, `UPDATE bot_routines SET gate_error_alerted_at = $2 WHERE id = $1`, routineID, now)
+	return p, err
 }

@@ -141,7 +141,7 @@ func (e *Engine) Pass(ctx context.Context) error {
 	if _, err := e.Store.FireDue(ctx); err != nil {
 		errs = append(errs, err)
 	}
-	errs = append(errs, e.sweep(ctx), e.advanceGoals(ctx), e.dispatch(ctx), e.reconcile(ctx), e.settleFinished(ctx), e.alertDelayed(ctx))
+	errs = append(errs, e.sweep(ctx), e.advanceGoals(ctx), e.dispatch(ctx), e.reconcile(ctx), e.settleFinished(ctx), e.alertDelayed(ctx), e.alertPendingFailures(ctx))
 	return errors.Join(errs...)
 }
 
@@ -276,15 +276,7 @@ func (e *Engine) gated(ctx context.Context, commandID string, c commandRow) erro
 				return nil, err
 			}
 			if p == nil && gateErrors >= gateErrorAlertAfter && alertedAt == nil {
-				if _, err := tx.Exec(ctx, `UPDATE bot_routines SET gate_error_alerted_at = $2 WHERE id = $1`, routineID, now); err != nil {
-					return nil, err
-				}
-				b, err := loadBotAny(ctx, tx, account, botID)
-				if err != nil {
-					return nil, err
-				}
-				p, err = noticeTx(ctx, tx, b, "", "bot_alert", b.Name+": routine gate failing",
-					fmt.Sprintf("The gate of %q failed %d times in a row: %s", rName, gateErrors, clipText(failure, 200)), UrgencyNormal, now)
+				p, err = tryGateErrorAlertTx(ctx, tx, account, routineID, botID, rName, gateErrors, failure, UrgencyNormal, now)
 				if err != nil {
 					return nil, err
 				}

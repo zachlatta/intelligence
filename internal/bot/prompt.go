@@ -87,10 +87,20 @@ type RosterEntry struct {
 	ActiveRoutines   int64
 }
 
+// RetryContext tells a retry turn's agent about the failed earlier try so it checks what was
+// already done before taking any external or real-world action.
+type RetryContext struct {
+	TurnID  string
+	Error   string
+	Replied bool
+}
+
 // PromptInput is what a turn's prompt is made of.
 type PromptInput struct {
 	Bot  Bot
 	Turn Turn
+	// RetryOf is set when Turn is an automatic retry of an earlier turn that ended in a provider error.
+	RetryOf *RetryContext
 	// Provider is the provider the turn's agent runs on: a bot file its agent loads by itself
 	// (runtimeLoadedFiles) is left out of the prompt, so it reaches the model once.
 	Provider string
@@ -315,6 +325,7 @@ token to keep, and you never ask for create.
 	tr := in.Turn
 	fmt.Fprintf(&t, "--- Turn %s (bot %s, %s) ---\n", tr.ID, bt.Slug, tr.Kind)
 	t.WriteString(in.lateNote())
+	t.WriteString(in.retryNote())
 	switch {
 	case in.Goal != nil:
 		g := in.Goal
@@ -450,6 +461,22 @@ func (in PromptInput) lateNote() string {
 			formatDurationShort(d.Milliseconds()))
 	}
 	return ""
+}
+
+// retryNote tells a retry turn's agent that an earlier try failed mid-turn and may already have
+// acted or replied, so it checks state before repeating any external or real-world action.
+func (in PromptInput) retryNote() string {
+	if in.RetryOf == nil {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "\n## Retry context\nThis turn is an automatic retry of earlier turn %s, which failed with: %s\n",
+		in.RetryOf.TurnID, oneLineText(clipText(in.RetryOf.Error, 300)))
+	if in.RetryOf.Replied {
+		b.WriteString("The earlier try already posted a reply to this thread before failing.\n")
+	}
+	b.WriteString("The earlier try may have already taken actions before it failed. Check your thread history, files, and external state before taking any external or real-world action so you do not duplicate work.\n")
+	return b.String()
 }
 
 // historyMark says why a recalled message has no answer, if it has none.

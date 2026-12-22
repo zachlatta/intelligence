@@ -66,6 +66,10 @@ func TestDetectProviderErrorIgnoresNormalReplies(t *testing.T) {
 		{"quotes system error", "claude", "The test fixture checks `[System Error]` responses and confirms the parser handles them."},
 		{"talks about prompt too long", "claude", "Prompt is too long for a single SMS, so I trimmed it to two sentences and sent it."},
 		{"talks about rate limit", "codex", "We hit unexpected status 429 on the external calendar API and backed off for 30s."},
+		{"antigravity warning about api error rate", "antigravity", "⚠ API error rate on the booking site is 4%, up from 1% yesterday. I opened a ticket."},
+		{"claude narrative starting with api error", "claude", "API Error: the lock vendor returned 503 twice overnight. Both locks answer again now."},
+		{"claude narrative about refund limit", "claude", "You've hit your limit of 3 guest refunds this month, so I held this one for you."},
+		{"codex narrative about phone data usage limit", "codex", "You've hit your usage limit on the phone plan: 48 of 50 GB. Want me to top it up?"},
 		{"long message starting with warning", "antigravity", "⚠ Summary of today's checks:\n" + strings.Repeat("All systems normal and verified. ", 35)},
 		{"empty", "claude", "   "},
 		{"heartbeat ok", "antigravity", "HEARTBEAT_OK"},
@@ -184,6 +188,7 @@ func TestEngineProviderErrorDoubleFailureNotifiesOwnerOnce(t *testing.T) {
 	// Finish turn1's workspace collect, then retry turn runs and also ends in a provider error.
 	collects := f.commands(hostclient.BotWorkspaceCollectKind)
 	f.finish(collects[0].ID, hostclient.CommandSucceeded, hostclient.CommandResult{BotFiles: &hostclient.BotFilesResult{}}, "")
+	f.clock.Add(time.Second)
 	f.pass()
 	starts = f.commands(hostclient.BotTurnStartKind)
 	if len(starts) != 2 {
@@ -266,5 +271,273 @@ func TestEngineNormalReplyTalkingAboutErrorSucceeds(t *testing.T) {
 	var body string
 	if err := f.d.Owner.QueryRow(f.ctx, `SELECT body FROM bot_messages WHERE turn_id = $1 AND role = 'bot'`, m.TurnID).Scan(&body); err != nil || body != reply {
 		t.Fatalf("posted body = %q (%v); want %q", body, err, reply)
+	}
+}
+
+// M1: An agent that ends in Paseo's "error" status reads the provider error from its transcript,
+// records that real error (not "its agent error"), and retries once.
+func TestEngineAgentErrorStatusExtractsRealErrorAndRetries(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	fg := f.modelGroup(f.ann, "Primary Models", "primary_models_model")
+	models := &fakeModels{t: f.t, choices: map[string][]workflow.ModelChoice{
+		fg: {choice("antigravity", "model-a", "medium"), choice("claude", "model-b", "medium")},
+	}}
+	f.e.Models = models
+	b, err := f.s.Create(f.ctx, f.ann, owner, Spec{Slug: "watch", Name: "Watch", ModelGroup: "primary_models_model"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := f.s.PostMessage(f.ctx, f.ann, owner, b.Slug, "", "Check status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.pass()
+	starts := f.commands(hostclient.BotTurnStartKind)
+	f.finish(starts[0].ID, hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-1", AgentID: "agent-1"}, "")
+	f.agent("agent-1", "error", 1, "[System Error] API error (attempt 1): UNAVAILABLE (code 503): The service is currently unavailable.")
+	f.pass()
+
+	turn1, _ := f.turn(m.TurnID)
+	if turn1.Status != TurnFailed || !strings.Contains(turn1.Error, "UNAVAILABLE (code 503)") {
+		t.Fatalf("turn1 = %+v; want failed with real UNAVAILABLE (code 503) error", turn1)
+	}
+	collects := f.commands(hostclient.BotWorkspaceCollectKind)
+	f.finish(collects[0].ID, hostclient.CommandSucceeded, hostclient.CommandResult{BotFiles: &hostclient.BotFilesResult{}}, "")
+	f.clock.Add(time.Second)
+	f.pass()
+	starts = f.commands(hostclient.BotTurnStartKind)
+	if len(starts) != 2 {
+		t.Fatalf("starts = %d, want 2 (retry after agent error status)", len(starts))
+	}
+	a2 := startArgs(t, starts[1])
+	if a2.Provider != "claude" || a2.Model != "model-b" {
+		t.Fatalf("retry args = %+v; want claude/model-b", a2)
+	}
+}
+
+// M1 (container): FinishContainer with agent "error" status extracts the real provider error and retries once.
+func TestFinishContainerAgentErrorStatusExtractsRealErrorAndRetries(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	b := f.bot(f.ann, "boxed")
+	m, err := f.s.PostMessage(f.ctx, f.ann, owner, b.Slug, "", "Ping")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.d.Owner.Exec(f.ctx, `UPDATE bot_turns SET status = 'running', runtime = 'container', host = 'host-1', provider = 'antigravity', model = 'model-a', agent_id = 'agent-c1' WHERE id = $1`, m.TurnID); err != nil {
+		t.Fatal(err)
+	}
+	turn, err := f.s.FinishContainer(f.ctx, f.ann, "host-1", m.TurnID, "[System Error] API error (attempt 1): UNAVAILABLE (code 503): The service is currently unavailable.", "its agent error")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if turn.Status != TurnFailed || !strings.Contains(turn.Error, "UNAVAILABLE (code 503)") {
+		t.Fatalf("container turn = %+v; want failed with UNAVAILABLE (code 503)", turn)
+	}
+	if n := f.count(`SELECT count(*) FROM bot_turns WHERE retry_of_turn_id = $1 AND status = 'queued'`, m.TurnID); n != 1 {
+		t.Fatalf("queued retry turns = %d, want 1", n)
+	}
+}
+
+// M2 + M7: A turn that already replied and then hit a provider error still fails with the error,
+// retries once, and tells the retry agent that the earlier try failed and already replied.
+func TestEngineProviderErrorAfterReplyFailsAndRetriesWithContext(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	b := f.bot(f.ann, "helper")
+	m, err := f.s.PostMessage(f.ctx, f.ann, owner, b.Slug, "", "Check the reservation")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.pass()
+	starts := f.commands(hostclient.BotTurnStartKind)
+	f.finish(starts[0].ID, hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-1", AgentID: "agent-1"}, "")
+	if _, err := f.s.Reply(f.ctx, f.ann, "host-1", m.TurnID, "On it, checking now."); err != nil {
+		t.Fatal(err)
+	}
+	f.agent("agent-1", "idle", 1, "API Error: Connection lost mid-response. The response above may be incomplete.")
+	f.pass()
+
+	turn1, _ := f.turn(m.TurnID)
+	if turn1.Status != TurnFailed || !strings.Contains(turn1.Error, "Connection lost mid-response") {
+		t.Fatalf("turn1 = %+v; want failed with Connection lost mid-response", turn1)
+	}
+	collects := f.commands(hostclient.BotWorkspaceCollectKind)
+	f.finish(collects[0].ID, hostclient.CommandSucceeded, hostclient.CommandResult{BotFiles: &hostclient.BotFilesResult{}}, "")
+	f.clock.Add(time.Second)
+	f.pass()
+	starts = f.commands(hostclient.BotTurnStartKind)
+	if len(starts) != 2 {
+		t.Fatalf("starts = %d, want 2", len(starts))
+	}
+	a2 := startArgs(t, starts[1])
+	for _, want := range []string{m.TurnID, "Connection lost mid-response", "already posted a reply", "before taking any external"} {
+		if !strings.Contains(a2.TurnPrompt, want) {
+			t.Fatalf("retry TurnPrompt lacks %q:\n%s", want, a2.TurnPrompt)
+		}
+	}
+}
+
+// M3: A failed-retry alert that falls in quiet hours is not lost; it is delivered once quiet hours end.
+func TestProviderErrorAlertDeliveredAfterQuietHours(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	b := f.bot(f.ann, "helper")
+	// Engine fixture starts at noon UTC; set quiet hours 11:00-13:00 UTC.
+	if _, err := f.d.Owner.Exec(f.ctx, `UPDATE bots SET quiet_hours = '{"start":"11:00","end":"13:00","tz":"UTC"}'::jsonb WHERE id = $1`, b.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.PostMessage(f.ctx, f.ann, owner, b.Slug, "", "Ping"); err != nil {
+		t.Fatal(err)
+	}
+	f.pass()
+	starts := f.commands(hostclient.BotTurnStartKind)
+	f.finish(starts[0].ID, hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-1", AgentID: "agent-1"}, "")
+	f.agent("agent-1", "idle", 1, "API Error: Connection lost mid-response. The response above may be incomplete.")
+	f.pass()
+	f.clock.Add(15 * time.Second)
+	f.pass()
+	collects := f.commands(hostclient.BotWorkspaceCollectKind)
+	f.finish(collects[0].ID, hostclient.CommandSucceeded, hostclient.CommandResult{BotFiles: &hostclient.BotFilesResult{}}, "")
+	f.clock.Add(time.Second)
+	f.pass()
+	starts = f.commands(hostclient.BotTurnStartKind)
+	f.finish(starts[1].ID, hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-1", AgentID: "agent-2"}, "")
+	f.agent("agent-2", "idle", 1, "API Error: Connection lost mid-response. The response above may be incomplete.")
+	f.pass()
+	f.clock.Add(15 * time.Second)
+	f.pass()
+
+	// Still in quiet hours (10:00:30 UTC): 0 alerts so far.
+	if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1 AND kind = 'bot_alert'`, f.ann); n != 0 {
+		t.Fatalf("alerts during quiet hours = %d, want 0", n)
+	}
+	// Advance past quiet hours (11:05 UTC): alert is delivered once.
+	f.clock.Add(65 * time.Minute)
+	f.pass()
+	f.pass()
+	if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1 AND kind = 'bot_alert'`, f.ann); n != 1 {
+		t.Fatalf("alerts after quiet hours = %d, want 1", n)
+	}
+}
+
+// M4: A retry that fails via Store.Fail or a non-provider failure (timeout/closed) still alerts
+// the owner once with the true reason (never blaming the model provider).
+func TestRetryNonProviderFailureAlertsWithTrueReason(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	b := f.bot(f.ann, "helper")
+	if _, err := f.s.PostMessage(f.ctx, f.ann, owner, b.Slug, "", "Ping"); err != nil {
+		t.Fatal(err)
+	}
+	f.pass()
+	starts := f.commands(hostclient.BotTurnStartKind)
+	f.finish(starts[0].ID, hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-1", AgentID: "agent-1"}, "")
+	f.agent("agent-1", "idle", 1, "API Error: Connection lost mid-response. The response above may be incomplete.")
+	f.pass()
+	f.clock.Add(15 * time.Second)
+	f.pass()
+	collects := f.commands(hostclient.BotWorkspaceCollectKind)
+	f.finish(collects[0].ID, hostclient.CommandSucceeded, hostclient.CommandResult{BotFiles: &hostclient.BotFilesResult{}}, "")
+	f.clock.Add(time.Second)
+	f.pass()
+	starts = f.commands(hostclient.BotTurnStartKind)
+	retryID := startArgs(t, starts[1]).TurnID
+	f.finish(starts[1].ID, hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-1", AgentID: "agent-2"}, "")
+
+	// Retry fails via Store.Fail with a non-provider error.
+	if _, err := f.s.Fail(f.ctx, f.ann, "host-1", retryID, "its agent closed"); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	var body string
+	if err := f.d.Owner.QueryRow(f.ctx, `SELECT count(*), coalesce(max(body), '') FROM notification_events WHERE account_id = $1 AND kind = 'bot_alert'`, f.ann).
+		Scan(&count, &body); err != nil || count != 1 {
+		t.Fatalf("alerts = (%d, %q, %v); want 1", count, body, err)
+	}
+	if !strings.Contains(body, "its agent closed") || strings.Contains(strings.ToLower(body), "model provider") {
+		t.Fatalf("alert body = %q; want true reason without blaming model provider", body)
+	}
+}
+
+// M5: Goals use one unified retry policy — a provider-error retry does not double-count stalls,
+// never runs after the goal is paused, alerts once, and does not duplicate when a checkpoint exists.
+func TestGoalProviderErrorUnifiedRetryPauseAndCheckpoint(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	b := f.bot(f.ann, "worker")
+	g, err := f.s.CreateGoal(f.ctx, f.ann, owner, b.Slug, CreateGoalInput{Title: "Sync report", Objective: "Run report", StallLimit: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.pass()
+	starts := f.commands(hostclient.BotTurnStartKind)
+	if len(starts) != 1 {
+		t.Fatalf("starts = %d, want 1", len(starts))
+	}
+	f.finish(starts[0].ID, hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-1", AgentID: "agent-1"}, "")
+	f.agent("agent-1", "idle", 1, "API Error: Connection lost mid-response. The response above may be incomplete.")
+	f.pass()
+	f.clock.Add(15 * time.Second)
+	f.pass()
+
+	// After try 1 fails with a provider error, the goal is still active (stall_count not incremented yet) and try 2 is queued.
+	var gStatus string
+	var stalls int
+	if err := f.d.Owner.QueryRow(f.ctx, `SELECT status, stall_count FROM bot_goals WHERE id = $1`, g.ID).Scan(&gStatus, &stalls); err != nil {
+		t.Fatal(err)
+	}
+	if gStatus != GoalActive || stalls != 0 {
+		t.Fatalf("after try 1: goal status=%s stalls=%d; want active, 0", gStatus, stalls)
+	}
+	collects := f.commands(hostclient.BotWorkspaceCollectKind)
+	f.finish(collects[0].ID, hostclient.CommandSucceeded, hostclient.CommandResult{BotFiles: &hostclient.BotFilesResult{}}, "")
+	f.clock.Add(time.Second)
+	f.pass()
+	starts = f.commands(hostclient.BotTurnStartKind)
+	if len(starts) != 2 {
+		t.Fatalf("starts = %d, want 2", len(starts))
+	}
+	f.finish(starts[1].ID, hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-1", AgentID: "agent-2"}, "")
+	f.agent("agent-2", "idle", 1, "API Error: Connection lost mid-response. The response above may be incomplete.")
+	f.pass()
+	f.clock.Add(15 * time.Second)
+	f.pass()
+	collects = f.commands(hostclient.BotWorkspaceCollectKind)
+	f.finish(collects[len(collects)-1].ID, hostclient.CommandSucceeded, hostclient.CommandResult{BotFiles: &hostclient.BotFilesResult{}}, "")
+	f.clock.Add(5 * time.Minute)
+	f.pass()
+
+	// Goal paused after retry failed, exactly 1 alert total, and no 3rd turn ever started.
+	if err := f.d.Owner.QueryRow(f.ctx, `SELECT status FROM bot_goals WHERE id = $1`, g.ID).Scan(&gStatus); err != nil || gStatus != GoalPaused {
+		t.Fatalf("after try 2: goal status=%s (%v); want paused", gStatus, err)
+	}
+	if n := len(f.commands(hostclient.BotTurnStartKind)); n != 2 {
+		t.Fatalf("starts after goal pause = %d, want 2", n)
+	}
+	if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1 AND kind = 'bot_alert'`, f.ann); n != 1 {
+		t.Fatalf("goal alerts = %d, want 1", n)
+	}
+
+	// Second goal: checkpoint recorded before provider error -> must NOT queue a duplicate retry turn.
+	g2, err := f.s.CreateGoal(f.ctx, f.ann, owner, b.Slug, CreateGoalInput{Title: "Checkpoint test", Objective: "Step once"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.pass()
+	starts = f.commands(hostclient.BotTurnStartKind)
+	t3ID := startArgs(t, starts[len(starts)-1]).TurnID
+	f.finish(starts[len(starts)-1].ID, hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-1", AgentID: "agent-3"}, "")
+	if _, err := f.d.Owner.Exec(f.ctx, `INSERT INTO bot_goal_events (account_id, goal_id, bot_id, turn_id, round, kind, decision, made_progress, reason, summary, created_at)
+		VALUES ($1, $2, $3, $4, 1, 'checkpoint', 'continue', true, '', 'did step 1', $5)`, f.ann, g2.ID, b.ID, t3ID, f.clock.Now()); err != nil {
+		t.Fatal(err)
+	}
+	f.agent("agent-3", "idle", 1, "API Error: Connection lost mid-response. The response above may be incomplete.")
+	f.pass()
+	f.clock.Add(15 * time.Second)
+	f.pass()
+	if n := f.count(`SELECT count(*) FROM bot_turns WHERE retry_of_turn_id = $1`, t3ID); n != 0 {
+		t.Fatalf("checkpointed turn queued %d duplicate retry turns, want 0", n)
 	}
 }

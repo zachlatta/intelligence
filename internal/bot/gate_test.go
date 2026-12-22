@@ -327,3 +327,45 @@ func TestBotRoutineStatusGateMetricsAndRepeatedErrorAlert(t *testing.T) {
 		t.Fatalf("after recovery quiet gate = (%d, %d, %d, %q, %q)", gs, ge, cg, lastStatus, lastErr)
 	}
 }
+
+// M3: Repeated gate errors during quiet hours do not lose their alert; once quiet hours end,
+// the owner is alerted once and gate_error_alerted_at is set only then.
+func TestGateErrorAlertDeliveredAfterQuietHours(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	b := f.bot(f.ann, "watch")
+	// Engine fixture starts at noon UTC; quiet hours 11:00-14:00 UTC.
+	if _, err := f.d.Owner.Exec(f.ctx, `UPDATE bots SET quiet_hours = '{"start":"11:00","end":"14:00","tz":"UTC"}'::jsonb WHERE id = $1`, b.ID); err != nil {
+		t.Fatal(err)
+	}
+	r, err := f.s.CreateRoutine(f.ctx, f.ann, owner, "watch", RoutineSpec{Name: str("Queue watch"), Instructions: str("Check queue."),
+		Every: str("15m"), GateCommand: str("./check"), MaxConsecutiveFailures: new(0)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 4 {
+		f.clock.Add(16 * time.Minute)
+		f.pass()
+		gates := f.commands(hostclient.BotGateRunKind)
+		f.finish(gates[i].ID, hostclient.CommandSucceeded, hostclient.CommandResult{Gate: &hostclient.BotGateResult{ExitCode: 2, Error: "gate exited 2"}}, "")
+	}
+	// Still in quiet hours (11:04 UTC): 0 alerts and gate_error_alerted_at still NULL.
+	if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1 AND kind = 'bot_alert'`, f.ann); n != 0 {
+		t.Fatalf("alerts during quiet hours = %d, want 0", n)
+	}
+	var alerted *time.Time
+	if err := f.d.Owner.QueryRow(f.ctx, `SELECT gate_error_alerted_at FROM bot_routines WHERE id = $1`, r.ID).Scan(&alerted); err != nil || alerted != nil {
+		t.Fatalf("gate_error_alerted_at during quiet hours = %v (%v); want nil", alerted, err)
+	}
+	// Advance past quiet hours (12:10 UTC): alert is delivered once on pass, and not duplicated on another error.
+	f.clock.Add(70 * time.Minute)
+	f.pass()
+	if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1 AND kind = 'bot_alert'`, f.ann); n != 1 {
+		t.Fatalf("alerts after quiet hours = %d, want 1", n)
+	}
+	gates := f.commands(hostclient.BotGateRunKind)
+	f.finish(gates[len(gates)-1].ID, hostclient.CommandSucceeded, hostclient.CommandResult{Gate: &hostclient.BotGateResult{ExitCode: 2, Error: "gate exited 2"}}, "")
+	if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1 AND kind = 'bot_alert'`, f.ann); n != 1 {
+		t.Fatalf("alerts after extra error post-quiet = %d, want 1", n)
+	}
+}

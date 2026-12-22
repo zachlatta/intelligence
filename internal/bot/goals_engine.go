@@ -255,6 +255,15 @@ func (e *Engine) settleGoalTurnTx(ctx context.Context, tx pgx.Tx, account int64,
 	// Case 5: No explicit checkpoint called before turn ended.
 	if !hasCheckpoint {
 		if t.Status == TurnFailed {
+			var hasRetry bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_turns WHERE retry_of_turn_id = $1::uuid)`, t.ID).Scan(&hasRetry); err != nil {
+				return false, nil, false, err
+			}
+			if hasRetry {
+				// An automatic provider-error retry turn is already queued for this round; let it
+				// decide whether the round succeeds or stalls instead of double-counting or pausing.
+				return false, nil, false, nil
+			}
 			g.StallCount++
 			if g.StallCount >= g.StallLimit {
 				msg := fmt.Sprintf("Paused goal `%s` (**%s**) after %d failed/stalled rounds (%s). Use `/goal resume %s` to retry.",

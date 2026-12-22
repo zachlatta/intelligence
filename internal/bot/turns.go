@@ -301,14 +301,14 @@ func (s *Store) finish(ctx context.Context, account int64, host, turnID, status,
 			error = $5, finished_at = $6 WHERE id = $1`, t.ID, status, outcome, summary, errText, now); err != nil {
 			return err
 		}
-		if t.RoutineID == nil {
-			return nil
-		}
 		if status == TurnSucceeded {
+			if t.RoutineID == nil {
+				return nil
+			}
 			_, err := tx.Exec(ctx, `UPDATE bot_routines SET consecutive_failures = 0 WHERE id = $1`, *t.RoutineID)
 			return err
 		}
-		p, err := routineFailedTx(ctx, tx, *t.RoutineID, now)
+		p, err := finishFailedRetryNoticeTx(ctx, tx, account, *t, errText, false, now)
 		pushes = addPending(pushes, p)
 		return err
 	})

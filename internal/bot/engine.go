@@ -465,11 +465,10 @@ func routineFailedTx(ctx context.Context, tx pgx.Tx, id string, now time.Time) (
 
 // failTurnTx ends turn id as failed with why, counting it against its routine.
 func failTurnTx(ctx context.Context, tx pgx.Tx, account int64, id, why string, now time.Time) (*pending, error) {
-	var routine, retryOf *string
 	var botID string
 	err := tx.QueryRow(ctx, `UPDATE bot_turns SET status = 'failed', outcome = 'failed', error = $2, finished_at = $3
-		WHERE id = $1 AND status IN ('queued', 'starting', 'running') RETURNING routine_id::text, bot_id::text, retry_of_turn_id::text`,
-		id, clipText(why, maxSummaryBytes/4), now).Scan(&routine, &botID, &retryOf)
+		WHERE id = $1 AND status IN ('queued', 'starting', 'running') RETURNING bot_id::text`,
+		id, clipText(why, maxSummaryBytes/4), now).Scan(&botID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -479,21 +478,11 @@ func failTurnTx(ctx context.Context, tx pgx.Tx, account int64, id, why string, n
 	if err := publish(ctx, tx, account, botID); err != nil {
 		return nil, err
 	}
-	var p *pending
-	if routine != nil {
-		p, err = routineFailedTx(ctx, tx, *routine, now)
-		if err != nil {
-			return nil, err
-		}
+	t, err := lockTurn(ctx, tx, account, id)
+	if err != nil {
+		return nil, err
 	}
-	if p == nil && retryOf != nil {
-		t, err := lockTurn(ctx, tx, account, id)
-		if err != nil {
-			return nil, err
-		}
-		return providerErrorNoticeTx(ctx, tx, account, t, why, now)
-	}
-	return p, nil
+	return finishFailedRetryNoticeTx(ctx, tx, account, t, why, false, now)
 }
 
 // inTx runs fn in a transaction and sends the pushes it recorded once it commits.
@@ -630,12 +619,27 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 		if t.GoalID != nil {
 			g, err := scanGoal(tx.QueryRow(ctx, `SELECT `+goalColumns+` FROM bot_goals WHERE id = $1::uuid`, *t.GoalID))
 			if err == nil {
+				if g.Status != GoalActive && g.Status != GoalAuditing {
+					if _, err := tx.Exec(ctx, `UPDATE bot_turns SET status = 'canceled', outcome = 'canceled', finished_at = $2 WHERE id = $1`, t.ID, now); err != nil {
+						return nil, err
+					}
+					return nil, publish(ctx, tx, account, b.ID)
+				}
 				in.Goal = &g
 				in.GoalEvents, err = loadGoalEventsTx(ctx, tx, g.ID, 12)
 				if err != nil {
 					return nil, err
 				}
 			} else if !errors.Is(err, ErrNotFound) {
+				return nil, err
+			}
+		}
+		if t.RetryOfTurnID != nil {
+			var prevErr string
+			var prevReplied bool
+			if err := tx.QueryRow(ctx, `SELECT error, replied FROM bot_turns WHERE id = $1::uuid`, *t.RetryOfTurnID).Scan(&prevErr, &prevReplied); err == nil {
+				in.RetryOf = &RetryContext{TurnID: *t.RetryOfTurnID, Error: prevErr, Replied: prevReplied}
+			} else if !errors.Is(err, pgx.ErrNoRows) {
 				return nil, err
 			}
 		}
@@ -1163,7 +1167,9 @@ func (e *Engine) reconcileOne(ctx context.Context, x running, now time.Time) err
 			return e.finalize(ctx, x.account, x.id)
 		}
 		return fail("its agent is gone")
-	case x.agentStatus == "error" || x.agentStatus == "closed":
+	case x.agentStatus == "error":
+		return e.failAgentError(ctx, x.account, x.id)
+	case x.agentStatus == "closed":
 		return fail("its agent " + x.agentStatus)
 	case x.agentStatus != "idle":
 		if x.idleSince != nil {
@@ -1203,10 +1209,44 @@ func (e *Engine) reconcileOne(ctx context.Context, x running, now time.Time) err
 	return e.finalize(ctx, x.account, x.id)
 }
 
+// failAgentError ends a running turn whose agent transitioned to Paseo's "error" status: it reads
+// the provider error from the transcript when available (rather than losing it to "its agent error")
+// and runs the same one-time retry path as finalize.
+func (e *Engine) failAgentError(ctx context.Context, account int64, id string) error {
+	var kick bool
+	err := e.inTx(ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) {
+		kick = false
+		t, err := lockTurn(ctx, tx, account, id)
+		if err != nil || t.Status != TurnRunning {
+			return nil, err
+		}
+		why := "its agent error"
+		if t.AgentID != "" {
+			text, err := lastTurnAssistantMessage(ctx, tx, t)
+			if err != nil {
+				return nil, err
+			}
+			if msg, ok := DetectProviderError(t.Provider, text); ok {
+				why = msg
+			}
+		}
+		retried, p, err := providerErrorFailedTx(ctx, tx, account, t, why, now)
+		kick = retried
+		return addPending(nil, p), err
+	})
+	if err != nil {
+		return err
+	}
+	if kick {
+		e.Kick()
+	}
+	return e.settleTurn(ctx, account, id)
+}
+
 // finalize ends a running turn whose agent finished: its final answer, unless it already replied
 // or kept quiet, is posted to its thread (a routine's HEARTBEAT_OK or NO_REPLY posts nothing),
-// and it succeeds — unless that last message is a provider/API error, in which case the turn
-// fails (never posting it) and is retried once. settleTurn follows.
+// and it succeeds — unless the turn's last assistant message is a provider/API error (even if the
+// bot replied earlier in the turn), in which case the turn fails and is retried once.
 func (e *Engine) finalize(ctx context.Context, account int64, id string) error {
 	var kick bool
 	err := e.inTx(ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) {
@@ -1214,6 +1254,17 @@ func (e *Engine) finalize(ctx context.Context, account int64, id string) error {
 		t, err := lockTurn(ctx, tx, account, id)
 		if err != nil || t.Status != TurnRunning {
 			return nil, err
+		}
+		if t.AgentID != "" {
+			text, err := lastTurnAssistantMessage(ctx, tx, t)
+			if err != nil {
+				return nil, err
+			}
+			if provErr, ok := DetectProviderError(t.Provider, text); ok {
+				retried, p, err := providerErrorFailedTx(ctx, tx, account, t, provErr, now)
+				kick = retried
+				return addPending(nil, p), err
+			}
 		}
 		outcome := t.Outcome
 		if needsAnswer(t) {
@@ -1248,6 +1299,22 @@ func (e *Engine) finalize(ctx context.Context, account int64, id string) error {
 		e.Kick()
 	}
 	return e.settleTurn(ctx, account, id)
+}
+
+// lastTurnAssistantMessage reads the last non-empty assistant_message or error entry written by
+// t's agent after the turn began (transcript_seq).
+func lastTurnAssistantMessage(ctx context.Context, tx pgx.Tx, t Turn) (string, error) {
+	var seq int
+	if err := tx.QueryRow(ctx, `SELECT transcript_seq FROM bot_turns WHERE id = $1`, t.ID).Scan(&seq); err != nil {
+		return "", err
+	}
+	var text string
+	err := tx.QueryRow(ctx, `SELECT text FROM transcript_entries WHERE host = $1 AND agent_id = $2 AND seq_start > $3
+		AND kind IN ('assistant_message', 'error') AND text <> '' ORDER BY seq_start DESC LIMIT 1`, t.Host, t.AgentID, seq).Scan(&text)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	return strings.TrimSpace(text), err
 }
 
 // needsAnswer: t has neither replied nor kept quiet, so its agent's final answer is still to be read.
