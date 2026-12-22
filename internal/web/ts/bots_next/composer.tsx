@@ -13,7 +13,7 @@ const MAX_HEIGHT = 176;
 // Files picked in a thread whose pane has left the page.
 const waitingFiles = new Map<string, Picked[]>();
 
-export function Composer(props: { bot: BotRosterRow; threadId: string; shown: boolean; onSend: () => void }): ReactNode {
+export function Composer(props: { bot: BotRosterRow; threadId: string; shown: boolean; onSend: () => void; resizing: (fn: () => void) => void }): ReactNode {
   const { bot, threadId, shown } = props;
   const engine = useEngine();
   const box = useRef<HTMLTextAreaElement>(null);
@@ -33,8 +33,11 @@ export function Composer(props: { bot: BotRosterRow; threadId: string; shown: bo
   const fit = (): void => {
     const el = box.current;
     if (!el) return;
-    el.style.height = "auto";
-    el.style.height = el.value ? `${Math.min(el.scrollHeight, MAX_HEIGHT)}px` : "";
+    // measuring it makes it one line for a moment, which moves the chat above
+    props.resizing(() => {
+      el.style.height = "auto";
+      el.style.height = el.value ? `${Math.min(el.scrollHeight, MAX_HEIGHT)}px` : "";
+    });
   };
 
   const submit = (): void => {
@@ -75,11 +78,19 @@ export function Composer(props: { bot: BotRosterRow; threadId: string; shown: bo
       onInput();
       el.focus();
     };
+    // a closed tab's draft, taken over since this box was made
+    const onDraft = (e: Event): void => {
+      if ((e as CustomEvent<{ threadId: string }>).detail.threadId !== threadId || el.value) return;
+      el.value = engine.drafts.get(threadId);
+      onInput();
+    };
+    window.addEventListener("bots-next:draft", onDraft);
     el.addEventListener("input", onInput); // dictation.js's input events do not bubble to React's
     window.addEventListener("bots-next:edit", onEdit);
     return () => {
       el.removeEventListener("input", onInput);
       window.removeEventListener("bots-next:edit", onEdit);
+      window.removeEventListener("bots-next:draft", onDraft);
     };
   }, [engine, bot.id, threadId]);
 

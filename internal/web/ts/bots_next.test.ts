@@ -6,11 +6,12 @@ import { SKILLS_DIR } from "./bots/logic.ts";
 import { applyEvent, chatItems, emptyThread, lastMessageId, threadCancelTarget, threadGoals, threadStatus, type OutMessage, type ThreadState } from "./bots_next/chatstate.ts";
 import { Engine } from "./bots_next/engine.ts";
 import { patchHTML } from "./bots_next/html.ts";
-import { Drafts, ScrollPlaces, type KeyValue } from "./bots_next/memory.ts";
+import { Drafts, ScrollPlaces, type Draft, type KeyValue } from "./bots_next/memory.ts";
 import { Outbox, withFiles, type OutboxDeps } from "./bots_next/outbox.ts";
 import { parseRoute, routeURL, Router } from "./bots_next/router.ts";
 import { groups, preview } from "./bots_next/roster.tsx";
-import { Scroller } from "./bots_next/scroll.ts";
+import { INACTIVE_MS, Scroller } from "./bots_next/scroll.ts";
+import { Tab, type Locks } from "./bots_next/tabs.ts";
 import { followViewport } from "./bots_next/viewport.ts";
 import { cadenceText, everyText, firingLabel, groupFiles } from "./bots_next/workspace_data.ts";
 
@@ -29,8 +30,25 @@ function memory(): KeyValue & { data: Map<string, string> } {
   return {
     data,
     read: <T>(k: string) => (data.has(k) ? (JSON.parse(data.get(k) ?? "") as T) : null),
-    write: (k, v) => void data.set(k, JSON.stringify(v)),
+    write: (k, v) => void (v === null ? data.delete(k) : data.set(k, JSON.stringify(v))),
+    keys: (prefix) => [...data.keys()].filter((k) => k.startsWith(prefix)),
   };
+}
+
+/** browserLocks are one browser's: names held until what was asked to run under them is done. */
+function browserLocks(): Locks {
+  const held = new Set<string>();
+  return {
+    request: async (name: string, fn: () => Promise<unknown>) => {
+      held.add(name);
+      try {
+        return await fn();
+      } finally {
+        held.delete(name);
+      }
+    },
+    query: async () => ({ held: [...held].map((name) => ({ name })), pending: [] }),
+  } as unknown as Locks;
 }
 
 const settle = (): Promise<void> => new Promise((r) => setTimeout(r, 0));
@@ -105,8 +123,9 @@ describe("a thread's state", () => {
 describe("the outbox", () => {
   const make = (post: OutboxDeps["post"], storage = memory()) => {
     let n = 0;
-    const box = new Outbox({ storage, changed: () => {}, post, newId: () => `id-${++n}` });
-    return { box, storage };
+    const tab = new Tab(storage, storage, browserLocks());
+    const box = new Outbox({ stored: tab.entries<OutMessage>("out"), changed: () => {}, post, newId: () => `id-${++n}` });
+    return { box, storage, tab };
   };
 
   test("a retry sends the same id and words", async () => {
@@ -150,9 +169,10 @@ describe("the outbox", () => {
   });
 
   test("a reload keeps what was not sent, as failed; files not uploaded are asked for again", () => {
-    const { box, storage } = make(() => new Promise(() => {}));
+    const { box, storage, tab } = make(() => new Promise(() => {}));
     void box.send("b", "th-1", "words");
     void box.send("b", "th-2", "with a file", [{ name: "a.png", isImage: true, reference: "", upload: () => new Promise(() => {}) }]);
+    tab.hidden();
     const again = make(() => new Promise(() => {}), storage).box;
     expect(again.all().map((m) => [m.text, m.status, Boolean(m.lostFiles)])).toEqual([["words", "failed", false], ["with a file", "failed", true]]);
     again.keepBots(new Set(["other"]));
@@ -190,17 +210,72 @@ describe("addresses", () => {
 
 test("drafts and places are kept by thread, and dropped with their bot", () => {
   const store = memory();
-  const d = new Drafts(store);
+  const entries = new Tab(store, memory(), undefined).entries<Draft>("draft");
+  const d = new Drafts(entries);
   d.set("b1", "th-1", "one");
   d.set("b2", "th-2", "two");
-  expect(new Drafts(store).get("th-2")).toBe("two");
+  expect(new Drafts(entries).get("th-2")).toBe("two");
   d.keepBots(new Set(["b1"]));
-  expect([new Drafts(store).get("th-1"), new Drafts(store).get("th-2")]).toEqual(["one", ""]);
+  expect([new Drafts(entries).get("th-1"), new Drafts(entries).get("th-2")]).toEqual(["one", ""]);
   const p = new ScrollPlaces(store);
   p.set("th-1", { end: false, key: "m-1", top: -4 });
   p.save();
   expect(new ScrollPlaces(store).get("th-1")).toEqual({ end: false, key: "m-1", top: -4 });
   expect(new ScrollPlaces(store).get("th-9")).toEqual({ end: true });
+});
+
+describe("two tabs of one browser", () => {
+  const never = (): Promise<never> => new Promise(() => {});
+  const open = (local: KeyValue, locks: Locks, session = memory()) => {
+    const tab = new Tab(local, session, locks);
+    const box = new Outbox({ stored: tab.entries<OutMessage>("out"), changed: () => {}, post: never });
+    const drafts = new Drafts(tab.entries<Draft>("draft"));
+    const adopt = async (): Promise<void> => {
+      await tab.adopt<OutMessage>("out", (_, m) => (box.adopt(m), true));
+      await tab.adopt<Draft>("draft", (thread, x) => drafts.adopt(thread, x));
+    };
+    return { tab, box, drafts, adopt, session };
+  };
+
+  test("neither writes over the other's drafts and messages, and a reload finds a tab's own", () => {
+    const local = memory();
+    const locks = browserLocks();
+    const a = open(local, locks);
+    const b = open(local, locks);
+    void a.box.send("b1", "th-1", "from A");
+    a.drafts.set("b1", "th-1", "draft A");
+    void b.box.send("b1", "th-1", "from B");
+    b.drafts.set("b1", "th-1", "draft B");
+    b.drafts.set("b1", "th-1", ""); // sent
+    a.tab.hidden();
+    const again = open(local, locks, a.session);
+    expect(again.box.all().map((m) => m.text)).toEqual(["from A"]);
+    expect(again.drafts.get("th-1")).toBe("draft A");
+    // a duplicated tab has a copy of the first one's session storage, and is still its own tab
+    expect(open(local, locks, a.session).tab.id).not.toBe(again.tab.id);
+  });
+
+  test("what an open tab is sending is left alone; what a closed one left is taken over, once", async () => {
+    const local = memory();
+    const locks = browserLocks();
+    const a = open(local, locks);
+    void a.box.send("b1", "th-1", "on its way");
+    a.drafts.set("b1", "th-1", "draft A");
+    a.drafts.set("b1", "th-2", "other A");
+    const b = open(local, locks);
+    b.drafts.set("b1", "th-2", "own words");
+    await b.adopt();
+    expect(b.box.all()).toEqual([]);
+    expect(b.drafts.get("th-1")).toBe("");
+    a.tab.close();
+    await settle();
+    const c = open(local, locks);
+    await Promise.all([b.adopt(), c.adopt()]);
+    expect([...b.box.all(), ...c.box.all()].map((m) => [m.text, m.status, m.error])).toEqual([["on its way", "failed", "The page closed before it was sent."]]);
+    expect([b.drafts.get("th-1"), b.drafts.get("th-2")]).toEqual(["draft A", "own words"]);
+    expect(c.drafts.get("th-2")).toBe("other A"); // not lost to B's own words there
+    expect(c.drafts.get("th-1")).toBe("");
+  });
 });
 
 test("the roster's rows and groups", () => {
@@ -263,16 +338,17 @@ describe("in a page", () => {
   });
 
   // a box 100 px high with rows of the given heights, laid out by hand
-  function chat(heights: number[]): { box: HTMLElement; s: Scroller; ends: boolean[]; scroll: (top: number, tell?: boolean) => void; heights: number[] } {
+  function chat(heights: number[]): { box: HTMLElement; s: Scroller; ends: boolean[]; scroll: (top: number, tell?: boolean) => void; heights: number[]; view: { height: number } } {
     const box = document.createElement("div");
     const content = document.createElement("div");
     box.append(content);
     document.body.append(box);
     let top = 0;
+    const view = { height: 100 };
     const total = (): number => heights.reduce((a, b) => a + b, 0);
-    const clamp = (v: number): number => Math.min(Math.max(0, v), Math.max(0, total() - 100));
+    const clamp = (v: number): number => Math.min(Math.max(0, v), Math.max(0, total() - view.height));
     Object.defineProperties(box, {
-      clientHeight: { get: () => 100 }, scrollHeight: { get: total },
+      clientHeight: { get: () => view.height }, scrollHeight: { get: total },
       scrollTop: { get: () => (top = clamp(top)), set: (v: number) => (top = clamp(v)) },
     });
     box.getBoundingClientRect = () => ({ top: 0, height: 100 }) as DOMRect;
@@ -284,7 +360,7 @@ describe("in a page", () => {
     });
     const ends: boolean[] = [];
     const s = new Scroller(box, content, { end: (v) => ends.push(v) });
-    return { box, s, ends, heights, scroll: (v, tell = true) => {
+    return { box, s, ends, heights, view, scroll: (v, tell = true) => {
       box.scrollTop = v;
       if (tell) box.dispatchEvent(new Event("scroll"));
     } };
@@ -329,6 +405,105 @@ describe("in a page", () => {
     c.heights[0] = 440;
     c.s.settle();
     expect(c.box.scrollTop).toBe(210);
+  });
+
+  test("the end counts as reached once scrolled down to near it, and any move up lets go", () => {
+    const c = chat([200, 400]);
+    c.s.settle();
+    c.scroll(498);
+    expect(c.s.atEnd).toBe(true); // within a rounding of it
+    c.scroll(490);
+    expect(c.s.atEnd).toBe(false);
+    c.scroll(300);
+    c.scroll(404); // 96 px short
+    expect(c.s.atEnd).toBe(false);
+    c.scroll(405);
+    expect(c.s.atEnd).toBe(true);
+    c.scroll(300);
+    c.scroll(450, false); // near it, and not told of yet, when something comes
+    c.heights[1] = 440;
+    c.s.settle();
+    expect([c.s.atEnd, c.box.scrollTop]).toEqual([true, 540]);
+  });
+
+  test("a composer that grows is not the reader scrolling", () => {
+    const c = chat([200, 400]);
+    c.s.settle();
+    // measured, the composer is small for a moment: the chat is taller, and its scrollTop is cut
+    const grow = (): void => c.s.resizing(() => {
+      c.view.height = 140;
+      void c.box.scrollTop;
+      c.view.height = 80;
+    });
+    grow();
+    c.box.dispatchEvent(new Event("scroll"));
+    expect([c.s.atEnd, c.box.scrollTop]).toEqual([true, 520]);
+    c.scroll(490); // 30 px up
+    grow();
+    c.box.dispatchEvent(new Event("scroll"));
+    expect([c.s.atEnd, c.box.scrollTop]).toEqual([false, 490]);
+  });
+
+  describe("a reader who has gone away", () => {
+    const real = Date.now;
+    let now = 0;
+    beforeEach(() => {
+      now = 1_000_000;
+      Date.now = () => now;
+    });
+    afterEach(() => {
+      Date.now = real;
+    });
+    const up = (): ReturnType<typeof chat> => {
+      const c = chat([200, 200, 200]);
+      c.s.settle();
+      c.scroll(100);
+      return c;
+    };
+
+    test("is taken to the end by the next new message after 2 minutes, not by anything else", () => {
+      const c = up();
+      now += INACTIVE_MS - 1;
+      c.s.arrived();
+      expect(c.box.scrollTop).toBe(100);
+      now += 1;
+      c.heights[2] = 260; // a live reply growing, a card
+      c.s.settle();
+      expect(c.box.scrollTop).toBe(100);
+      c.s.arrived();
+      expect([c.box.scrollTop, c.s.atEnd]).toEqual([560, true]);
+      c.s.close();
+    });
+
+    for (const type of ["wheel", "touchstart", "touchmove", "pointerdown", "pointermove", "keydown", "input", "scroll"]) {
+      test(`is back with a ${type}`, () => {
+        const c = up();
+        now += INACTIVE_MS;
+        if (type === "scroll") c.scroll(120);
+        else document.body.dispatchEvent(new Event(type));
+        const at = c.box.scrollTop;
+        now += INACTIVE_MS - 1;
+        c.s.arrived();
+        expect(c.box.scrollTop).toBe(at);
+        now += 1;
+        c.s.arrived();
+        expect(c.s.atEnd).toBe(true);
+        c.s.close();
+      });
+    }
+
+    test("is not back because the page itself moved the chat", () => {
+      const c = up();
+      c.scroll(250);
+      now += INACTIVE_MS;
+      c.heights[0] = 260; // an image above loads
+      c.s.settle();
+      c.box.dispatchEvent(new Event("scroll"));
+      expect(c.box.scrollTop).toBe(310);
+      c.s.arrived();
+      expect(c.s.atEnd).toBe(true);
+      c.s.close();
+    });
   });
 
   test("a scroll the page has not been told of yet is not undone", () => {
@@ -400,6 +575,13 @@ describe("in a page", () => {
       window.dispatchEvent(new Event("focus"));
       expect(reads()).toBe(before + 1);
       expect(engine.botOf("nobody")).toBe(undefined);
+      // nor under a living page: once it closes
+      engine.router.go({ bot: "chief", page: "notes" });
+      live().emit("message", msg(8));
+      window.dispatchEvent(new Event("focus"));
+      expect(reads()).toBe(before + 1);
+      engine.router.go({ bot: "chief" });
+      expect(reads()).toBe(before + 2);
       await settle();
     } finally {
       engine.stop();

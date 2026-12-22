@@ -6,7 +6,7 @@
 import { fetchJSON } from "../api/client";
 import type { BotMessage, BotMessageRequest } from "../api/types.gen";
 import type { OutMessage } from "./chatstate";
-import type { KeyValue } from "./memory";
+import type { Entries } from "./tabs";
 
 /** SendFile is a picked file, and its [attachment:<id>] reference once uploaded. */
 export interface SendFile {
@@ -17,7 +17,7 @@ export interface SendFile {
 }
 
 export interface OutboxDeps {
-  storage: KeyValue;
+  stored: Entries<OutMessage>;
   changed: (list: readonly OutMessage[]) => void;
   /** posted: the server has it; the stream should bring it back soon. */
   posted?: (m: OutMessage) => void;
@@ -26,7 +26,6 @@ export interface OutboxDeps {
   now?: () => Date;
 }
 
-const KEY = "outbox";
 const POST_TIMEOUT_MS = 30_000;
 
 async function postMessage(botId: string, body: BotMessageRequest): Promise<BotMessage> {
@@ -52,19 +51,25 @@ function problem(err: unknown): string {
   return String(err);
 }
 
+/** interrupted is m once its page is gone: it may or may not have landed, and trying again is safe either way. */
+function interrupted(m: OutMessage): OutMessage {
+  return {
+    ...m,
+    status: "failed",
+    error: m.status === "failed" ? m.error : "The page closed before it was sent.",
+    lostFiles: m.lostFiles || (m.body === "" && m.files.length > 0),
+  };
+}
+
+const bySent = (a: OutMessage, b: OutMessage): number => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0);
+
 export class Outbox {
   private list: OutMessage[];
   private readonly files = new Map<string, SendFile[]>();
   private readonly queues = new Map<string, Promise<void>>();
 
   constructor(private readonly deps: OutboxDeps) {
-    // what a reload interrupted may or may not have landed: trying again is safe either way
-    this.list = (deps.storage.read<OutMessage[]>(KEY) ?? []).map((m) => ({
-      ...m,
-      status: "failed" as const,
-      error: m.status === "failed" ? m.error : "The page closed before it was sent.",
-      lostFiles: m.lostFiles || (m.body === "" && m.files.length > 0),
-    }));
+    this.list = deps.stored.own().map(([, m]) => interrupted(m)).sort(bySent);
   }
 
   all(): readonly OutMessage[] {
@@ -110,6 +115,11 @@ export class Outbox {
     if (this.get(clientId)) this.remove(clientId);
   }
 
+  /** adopt takes over a message that a closed tab did not send. */
+  adopt(m: OutMessage): void {
+    if (!this.get(m.clientId)) this.set([...this.list, interrupted(m)].sort(bySent));
+  }
+
   /** keepBots drops what is left of bots the signed-in account does not have. */
   keepBots(ids: Set<string>): void {
     const kept = this.list.filter((m) => ids.has(m.botId));
@@ -121,8 +131,11 @@ export class Outbox {
   }
 
   private set(list: OutMessage[]): void {
+    const was = new Set(this.list);
+    const ids = new Set(list.map((m) => m.clientId));
+    for (const m of was) if (!ids.has(m.clientId)) this.deps.stored.write(m.clientId, null);
+    for (const m of list) if (!was.has(m)) this.deps.stored.write(m.clientId, m.status === "sent" ? null : m);
     this.list = list;
-    this.deps.storage.write(KEY, list.filter((m) => m.status !== "sent"));
     this.deps.changed(list);
   }
 

@@ -14,11 +14,12 @@ import type {
 } from "../api/types.gen";
 import { sqlLiteral } from "../bots/logic";
 import { applyEvent, emptyThread, lastMessageId, threadCancelTarget, type OutMessage, type ThreadState } from "./chatstate";
-import { browserStore, Drafts, ScrollPlaces, type KeyValue } from "./memory";
+import { browserStore, Drafts, ScrollPlaces, type Draft, type KeyValue } from "./memory";
 import { Outbox, type SendFile } from "./outbox";
 import { Router, type Route } from "./router";
 import { Store } from "./store";
 import { openLive, type Live } from "./stream";
+import { Tab, type Locks } from "./tabs";
 
 export interface ThreadRow {
   id: string;
@@ -57,6 +58,7 @@ export interface EngineDeps {
   boot: BotsNextBoot;
   local?: KeyValue;
   session?: KeyValue;
+  locks?: Locks;
 }
 
 export class Engine {
@@ -67,6 +69,8 @@ export class Engine {
   readonly places: ScrollPlaces;
   readonly boot: BotsNextBoot;
 
+  private readonly tab: Tab;
+  private readonly bots: Set<string>; // the signed-in account's, when the page loaded
   private roster: Live | null = null;
   private chat: { threadId: string; live: Live; opening: ThreadState | null } | null = null;
   private resumeFrom = 0; // where the chat's stream resumes, when before its last message
@@ -80,16 +84,17 @@ export class Engine {
     this.boot = deps.boot;
     const local = deps.local ?? browserStore(() => localStorage);
     const session = deps.session ?? browserStore(() => sessionStorage);
-    this.drafts = new Drafts(local);
+    this.tab = new Tab(local, session, deps.locks);
+    this.drafts = new Drafts(this.tab.entries<Draft>("draft"));
     this.places = new ScrollPlaces(session);
     this.outbox = new Outbox({
-      storage: local,
+      stored: this.tab.entries<OutMessage>("out"),
       changed: (outbox) => this.store?.set({ outbox }),
       posted: (m) => this.expectEcho(m),
     });
-    const ids = new Set(deps.boot.roster.bots.map((b) => b.id));
-    this.outbox.keepBots(ids);
-    this.drafts.keepBots(ids);
+    this.bots = new Set(deps.boot.roster.bots.map((b) => b.id));
+    this.outbox.keepBots(this.bots);
+    this.drafts.keepBots(this.bots);
     this.router = new Router(() => this.routed());
     this.store = new Store<AppState>({
       route: this.router.route,
@@ -121,12 +126,32 @@ export class Engine {
     this.listen(window, "focus", () => this.markRead());
     this.listen(window, "online", () => this.reconnect());
     this.listen(window, "pageshow", (e) => {
-      if ((e as PageTransitionEvent).persisted) this.reconnect();
+      if (!(e as PageTransitionEvent).persisted) return;
+      this.tab.shown();
+      this.reconnect();
     });
-    this.listen(window, "pagehide", () => this.places.save());
+    this.listen(window, "pagehide", () => {
+      this.places.save();
+      this.tab.hidden();
+    });
     const watch = setInterval(() => this.awake(), this.boot.pingMs);
     this.cleanups.push(() => clearInterval(watch));
     this.routed();
+    void this.adopt().catch(() => {}); // it stays where it is, for the next tab
+  }
+
+  /** adopt takes over what tabs that are closed had not sent, and the drafts in them. */
+  private async adopt(): Promise<void> {
+    await this.tab.adopt<OutMessage>("out", (_, m) => {
+      if (this.bots.has(m.botId)) this.outbox.adopt(m);
+      return true;
+    });
+    await this.tab.adopt<Draft>("draft", (threadId, d) => {
+      if (!this.bots.has(d.botId)) return true;
+      const taken = this.drafts.adopt(threadId, d);
+      if (taken) window.dispatchEvent(new CustomEvent("bots-next:draft", { detail: { threadId } }));
+      return taken;
+    });
   }
 
   stop(): void {
@@ -137,6 +162,7 @@ export class Engine {
     this.chat?.live.close();
     this.chat = null;
     this.router.close();
+    this.tab.close();
   }
 
   private listen(on: EventTarget, name: string, fn: (e: Event) => void): void {
@@ -174,6 +200,7 @@ export class Engine {
       });
     }
     this.follow(bot.id, threadId);
+    this.markRead(); // a living page that covered the chat may have closed
   }
 
   /** follow keeps the shown thread's stream open, and only that one: the rest catch up when shown. */
@@ -195,7 +222,6 @@ export class Engine {
       failing: () => void this.checkSignedIn(),
     });
     this.chat = { threadId, live, opening: null };
-    this.markRead();
     void this.loadThreads(botId);
   }
 
@@ -275,10 +301,10 @@ export class Engine {
 
   // --- reading
 
-  /** markRead tells the server the shown bot is read, once the page is in view. */
+  /** markRead tells the server the shown bot is read, once its chat is in view: not under a living page. */
   private markRead(): void {
-    const { panes } = this.store.get();
-    const botId = this.chat ? (panes[panes.length - 1]?.botId ?? "") : "";
+    const { panes, route } = this.store.get();
+    const botId = this.chat && !route.page ? (panes[panes.length - 1]?.botId ?? "") : "";
     if (!this.unread.has(botId) || document.visibilityState !== "visible" || !document.hasFocus()) return;
     this.unread.delete(botId);
     fetchJSON<BotReadResponse>("POST", `/api/bots/${encodeURIComponent(botId)}/read`, {}).catch(() => {

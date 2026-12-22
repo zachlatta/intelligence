@@ -1,12 +1,16 @@
 // Scrolling a chat is the reader's: while they are at its end it follows what arrives, and once
 // they scroll up nothing moves what they are reading, whatever is added, removed or resized above
-// or below it. The browser's own scroll anchoring does part of this in some browsers and none of
+// or below it. Once they have done nothing for INACTIVE_MS, the next new message goes to the end.
+// The browser's own scroll anchoring does part of this in some browsers and none of
 // it in Safari, so it is off (overflow-anchor: none) and this does all of it, everywhere.
 
 import type { ScrollPlace } from "./memory";
 
-/** The end counts as reached within this many px, so a finger need not land on it exactly. */
-const END_PX = 24;
+/** After this long without a scroll, touch, key or pointer move, a new message goes to the end. */
+export const INACTIVE_MS = 2 * 60_000;
+/** Scrolled down to within this many px, the end counts as reached. */
+const END_PX = 96;
+const ACTIVITY = ["wheel", "touchstart", "touchmove", "pointerdown", "pointermove", "keydown", "input"];
 
 export interface ScrollerOptions {
   /** atEnd changed. */
@@ -22,10 +26,13 @@ export class Scroller {
   // within a tall item, the block being read and its top: what is above it there may grow as well
   private inner: { el: Element; top: number } | null = null;
   private lastTop = 0;
+  private lastHeight = 0;
+  private lastActive = Date.now();
   private readonly observer: ResizeObserver | null;
 
   constructor(private readonly box: HTMLElement, content: HTMLElement, private readonly opts: ScrollerOptions = {}) {
     box.addEventListener("scroll", this.onScroll, { passive: true });
+    for (const type of ACTIVITY) document.addEventListener(type, this.active, { capture: true, passive: true });
     this.observer = typeof ResizeObserver === "function" ? new ResizeObserver(() => this.settle()) : null;
     this.observer?.observe(box);
     this.observer?.observe(content);
@@ -48,6 +55,19 @@ export class Scroller {
     const off = this.topOf(el) - (inner ?? this.place).top;
     if (Math.abs(off) >= 1) this.moveTo(this.box.scrollTop + off);
     this.remember();
+  }
+
+  /** arrived is settle for a new message: a reader who has gone away finds it at the end. */
+  arrived(): void {
+    if (Date.now() - this.lastActive >= INACTIVE_MS) this.toEnd();
+    else this.settle();
+  }
+
+  /** resizing runs fn, which resizes what is around the box: how that moves the chat is not the reader's doing. */
+  resizing(fn: () => void): void {
+    this.catchUp();
+    fn();
+    this.moveTo(this.atEnd ? this.box.scrollHeight - this.box.clientHeight : this.lastTop);
   }
 
   toEnd(): void {
@@ -74,16 +94,24 @@ export class Scroller {
 
   close(): void {
     this.box.removeEventListener("scroll", this.onScroll);
+    for (const type of ACTIVITY) document.removeEventListener(type, this.active, { capture: true });
     this.observer?.disconnect();
   }
 
+  private readonly active = (): void => {
+    this.lastActive = Date.now();
+  };
+
   private readonly onScroll = (): void => {
     const top = this.box.scrollTop;
+    // moved, and not by a change of the page
+    if (top !== this.lastTop && this.box.scrollHeight === this.lastHeight) this.active();
     const left = this.box.scrollHeight - this.box.clientHeight - top;
     // any move up lets go of the end, however small: it means they are reading
     if (top < this.lastTop - 1 && left > 2) this.setEnd(false);
-    else if (left <= 2 || (left <= END_PX && top > this.lastTop)) this.setEnd(true);
+    else if (left <= 2 || (left < END_PX && top > this.lastTop)) this.setEnd(true);
     this.lastTop = top;
+    this.lastHeight = this.box.scrollHeight;
     this.remember();
     this.opts.moved?.();
   };
@@ -92,6 +120,7 @@ export class Scroller {
   private catchUp(): void {
     const by = this.box.scrollTop - this.lastTop;
     if (Math.abs(by) < 1) return;
+    if (this.box.scrollHeight === this.lastHeight) this.active();
     const left = this.box.scrollHeight - this.box.clientHeight - this.box.scrollTop;
     if (this.atEnd && by < 0 && left > 2 && this.lastTop <= this.box.scrollHeight - this.box.clientHeight) {
       this.lastTop = this.box.scrollTop;
@@ -100,6 +129,7 @@ export class Scroller {
       this.place.top -= by;
       if (this.inner) this.inner.top -= by;
       this.lastTop = this.box.scrollTop;
+      if (by > 0 && left < END_PX) this.setEnd(true);
     }
   }
 
@@ -107,6 +137,7 @@ export class Scroller {
     const to = Math.max(0, top);
     if (Math.abs(this.box.scrollTop - to) >= 1) this.box.scrollTop = to;
     this.lastTop = this.box.scrollTop;
+    this.lastHeight = this.box.scrollHeight;
   }
 
   private setEnd(v: boolean): void {

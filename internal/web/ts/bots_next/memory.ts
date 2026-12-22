@@ -1,7 +1,11 @@
 // What the app remembers in the browser between visits: drafts, unsent messages and where each
 // thread was scrolled to. All of it is a convenience: a browser that keeps nothing still works.
 
+import type { Entries } from "./tabs";
+
 export interface KeyValue {
+  /** keys are those that start with prefix. */
+  keys(prefix: string): string[];
   read<T>(key: string): T | null;
   write(key: string, value: unknown): void;
 }
@@ -11,6 +15,13 @@ const PREFIX = "bots-next:";
 /** browserStore keeps JSON under PREFIX in s (localStorage, sessionStorage). */
 export function browserStore(s: () => Storage): KeyValue {
   return {
+    keys(prefix) {
+      try {
+        return Object.keys(s()).filter((k) => k.startsWith(PREFIX + prefix)).map((k) => k.slice(PREFIX.length));
+      } catch {
+        return [];
+      }
+    },
     read<T>(key: string): T | null {
       try {
         const raw = s().getItem(PREFIX + key);
@@ -30,28 +41,36 @@ export function browserStore(s: () => Storage): KeyValue {
   };
 }
 
-/** Drafts are the words left in each thread's box. */
+export interface Draft {
+  botId: string;
+  text: string;
+}
+
+/** Drafts are the words left in each thread's box, in this tab. */
 export class Drafts {
-  private readonly byThread: Map<string, { botId: string; text: string }>;
-  constructor(private readonly store: KeyValue) {
-    this.byThread = new Map(store.read<[string, { botId: string; text: string }][]>("drafts") ?? []);
+  private readonly byThread: Map<string, Draft>;
+  constructor(private readonly stored: Entries<Draft>) {
+    this.byThread = new Map(stored.own());
   }
   get(threadId: string): string {
     return this.byThread.get(threadId)?.text ?? "";
   }
   set(botId: string, threadId: string, text: string): void {
     if (this.get(threadId) === text) return;
-    if (text === "") this.byThread.delete(threadId);
-    else this.byThread.set(threadId, { botId, text });
-    this.save();
+    const d = text === "" ? null : { botId, text };
+    if (d) this.byThread.set(threadId, d);
+    else this.byThread.delete(threadId);
+    this.stored.write(threadId, d);
+  }
+  /** adopt takes over a closed tab's draft, unless this tab has words of its own there. */
+  adopt(threadId: string, d: Draft): boolean {
+    if (this.get(threadId)) return false;
+    this.set(d.botId, threadId, d.text);
+    return true;
   }
   /** keepBots drops the drafts of bots the signed-in account does not have. */
   keepBots(ids: Set<string>): void {
-    for (const [thread, d] of this.byThread) if (!ids.has(d.botId)) this.byThread.delete(thread);
-    this.save();
-  }
-  private save(): void {
-    this.store.write("drafts", [...this.byThread]);
+    for (const [thread, d] of [...this.byThread]) if (!ids.has(d.botId)) this.set(d.botId, thread, "");
   }
 }
 

@@ -3,7 +3,7 @@
 
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { BotRosterRow, BotStreamGoal } from "../api/types.gen";
-import { chatItems, emptyThread, threadGoals, threadStatus } from "./chatstate";
+import { chatItems, emptyThread, lastMessageId, threadGoals, threadStatus } from "./chatstate";
 import { Composer } from "./composer";
 import { Engine, threadName } from "./engine";
 import { goalStats, goalStatus } from "./goals";
@@ -30,6 +30,7 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
   const [atEnd, setAtEnd] = useState(true);
   const [news, setNews] = useState(false);
   const newest = items[items.length - 1]?.key;
+  const lastMessage = lastMessageId(thread);
 
   useLayoutEffect(() => {
     if (!box.current || !content.current) return;
@@ -46,19 +47,25 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
 
   // the first time there is something to show, go where the reader was
   const restored = useRef(false);
+  const seenMessage = useRef(0);
   useLayoutEffect(() => {
+    const fresh = lastMessage > seenMessage.current;
+    seenMessage.current = lastMessage;
     if (!restored.current && thread.ready) {
       restored.current = true;
       scroller.current?.restore(engine.places.get(threadId));
+    } else if (fresh) {
+      scroller.current?.arrived();
     } else {
       scroller.current?.settle();
     }
-  }, [items, thread.ready, engine, threadId]);
+  }, [items, lastMessage, thread.ready, engine, threadId]);
   useEffect(() => {
     if (restored.current && scroller.current && !scroller.current.atEnd) setNews(true);
   }, [newest]);
 
   const toEnd = useCallback(() => scroller.current?.toEnd(), []);
+  const resizing = useCallback((fn: () => void) => (scroller.current ? scroller.current.resizing(fn) : fn()), []);
   const sendFromCard = useCallback((text: string) => engine.send(botId, threadId, text, []), [engine, botId, threadId]);
 
   if (!bot) return null;
@@ -85,7 +92,7 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
       </div>
       {!bot.archived && (
         <div className="shrink-0 px-2.5 pb-[calc(.6rem+env(safe-area-inset-bottom,0px))] pt-1.5 md:px-6 in-data-keyboard:pb-2">
-          <Composer bot={bot} threadId={threadId} shown={shown} onSend={toEnd} />
+          <Composer bot={bot} threadId={threadId} shown={shown} onSend={toEnd} resizing={resizing} />
         </div>
       )}
     </section>
@@ -103,7 +110,7 @@ function Header({ bot, threadId, status }: { bot: BotRosterRow; threadId: string
   const offline = useApp((s) => s.offline);
   return (
     <header className="flex min-h-[52px] shrink-0 items-center gap-1 border-0 border-b border-solid border-line px-1.5 pt-[env(safe-area-inset-top,0px)] md:pl-4">
-      <IconButton icon="back" label="Back to Bots" className="md:hidden" onClick={() => engine.router.back({})} />
+      <IconButton icon="back" label="Back to Bots" className="md:hidden" onClick={() => engine.router.go({})} />
       <div className="relative flex min-h-11 min-w-0 flex-1 flex-col justify-center">
         <ThreadMenu bot={bot} threadId={threadId} />
         <div className="pointer-events-none relative truncate text-xs text-muted" role="status" data-status>

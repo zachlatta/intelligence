@@ -508,6 +508,45 @@ def scrolling(browser):
     button.click()
     eventually(lambda: app.scroller(left) <= 1, "back at the end")
     expect(button).to_have_count(0)
+    # a draft of several lines makes the box taller: at the end, the chat goes on following
+    app.box.click()
+    for n in range(4):
+        app.page.keyboard.type(f"line {n}")
+        app.page.keyboard.press("Shift+Enter")
+        app.page.wait_for_timeout(60)
+        check(app.scroller(left) <= 1, f"line {n} of a draft left the chat {app.scroller(left)} px from its end")
+    expect(button).to_have_count(0)
+    control("say", thread=chief, text="Said over a long draft")
+    expect(app.row("Said over a long draft")).to_be_visible()
+    eventually(lambda: app.scroller(left) <= 1, "following over a long draft")
+    # and scrolled up, typing does not move what is read
+    app.chat.locator("[data-chat]").hover()
+    app.page.mouse.wheel(0, -700)
+    app.page.wait_for_timeout(200)
+    was = app.scroller(place)
+    app.box.focus()
+    for key in ["a", "Shift+Enter", "b", "Backspace", "Backspace"]:
+        app.page.keyboard.press(key)
+        app.page.wait_for_timeout(60)
+    now = app.scroller(place)
+    check(now[0] == was[0] and abs(now[1] - was[1]) <= 1, f"typing moved {was} to {now}")
+
+    # after 2 minutes without a move, the next message goes to the end; live activity does not
+    app.page.evaluate("() => { const real = Date.now; Date.now = () => real() + 125000; }")
+    app.page.wait_for_timeout(200)
+    check(app.scroller(left) > 100, "it moved with no new message")
+    control("say", thread=chief, text="Said after two minutes")
+    expect(app.row("Said after two minutes")).to_be_visible()
+    eventually(lambda: app.scroller(left) <= 1, "an inactive reader is taken to a new message")
+    app.box.fill("")
+    # a move counts: the next one leaves the reader alone
+    app.chat.locator("[data-chat]").hover()
+    app.page.mouse.wheel(0, -900)
+    app.page.wait_for_timeout(200)
+    control("say", thread=chief, text="Said to an active reader")
+    expect(app.row("Said to an active reader")).to_have_count(1)
+    check(app.scroller(left) > 100, "an active reader was moved")
+
     # sending goes to the end from anywhere
     app.page.mouse.wheel(0, -900)
     eventually(lambda: app.scroller(left) > 100, "scrolled up again")
@@ -551,6 +590,31 @@ def phone(browser):
     expect(app.row("Two things")).to_be_visible()
     check(not app.page.evaluate(small), f"small targets in a chat: {app.page.evaluate(small)}")
     check(app.page.evaluate(fits), "the page is wider than the screen")
+
+    # Back to Bots is the roster, however the chat was reached
+    roster, back = app.page.locator("[data-roster]"), app.chat.get_by_role("button", name="Back to Bots")
+
+    def home(after):
+        back.tap()
+        expect(roster).to_be_visible(timeout=3000)
+        check(app.page.url == base + "/bots-next", f"{after}, Back to Bots went to {app.page.url}")
+        roster.get_by_role("link", name="Chief, your primary bot").tap()
+        expect(app.row("Two things")).to_be_visible()
+    for _ in range(2):
+        at = app.page.url
+        app.chat.get_by_role("button", name="New chat").tap()
+        app.page.wait_for_function("at => location.href !== at", arg=at)
+    home("after two new chats")
+    menu = app.page.locator("[data-thread-menu]")
+    app.chat.get_by_role("button", name="Chief: threads").tap()
+    menu.get_by_role("link", name="Thread").first.tap()
+    app.chat.get_by_role("button", name="Chief: threads").tap()
+    menu.get_by_role("link", name="Main").tap()
+    home("after switching threads")
+    app.chat.get_by_role("button", name="Chief: threads").tap()
+    menu.get_by_role("link", name="weekly-plan").tap()
+    app.page.get_by_role("button", name="Back to Chief").tap()
+    home("after a living page")
 
     # Enter is a line where the keyboard is on the screen
     app.box.tap()
@@ -879,6 +943,96 @@ def details(browser):
     expect(app.page.get_by_role("heading", name="Make your first bot")).to_be_visible()
     app.done()
     check(chief, "no thread")
+
+
+def reading(browser):
+    scout, chief = main_thread("scout"), main_thread("chief")
+    unread = lambda: int(sql("SELECT unread_count FROM bot_status WHERE slug = 'scout'")[0][0])
+    control("file", bot="scout", path="pages/notes.md", content="# Notes")
+    control("say", thread=scout, text="Not seen yet")
+    before = unread()
+    check(before == 2, f"{before} unread to begin with")
+
+    # a living page's address, opened directly: its bot's chat is not on the screen, so not read
+    app = App(browser, "/bots-next/scout/pages/notes")
+    expect(app.page.locator("[data-reader=notes]")).to_contain_text("Notes")
+    app.page.wait_for_timeout(600)
+    check(unread() == before, f"opening a page marked {before - unread()} messages read")
+    app.page.get_by_role("button", name="Back to Scout").click()
+    expect(app.row("Not seen yet")).to_be_visible()
+    eventually(lambda: unread() == 0, "read once the chat shows")
+
+    # a message that comes while a page covers the chat waits until the page closes
+    app.chat.get_by_role("button", name="Scout: threads").click()
+    app.page.locator("[data-thread-menu]").get_by_role("link", name="notes").click()
+    expect(app.page.locator("[data-reader=notes]")).to_be_visible()
+    control("say", thread=scout, text="Said behind the page")
+    expect(app.roster("scout").locator("[data-unread]")).to_have_text("1")
+    app.page.wait_for_timeout(600)
+    check(unread() == 1, "a message behind a page was marked read")
+    app.page.get_by_role("button", name="Back to Scout").click()
+    expect(app.row("Said behind the page")).to_be_visible()
+    eventually(lambda: unread() == 0, "read once the page closes")
+    expect(app.roster("scout").locator("[data-unread]")).to_have_count(0)
+    app.done()
+
+
+def tabs(browser):
+    a = App(browser, "/bots-next/chief")
+
+    def second(path):  # another tab of the same browser
+        b = App.__new__(App)
+        b.ctx, b.page, b.errors = a.ctx, a.ctx.new_page(), []
+        b.page.on("pageerror", lambda e: b.errors.append(str(e)))
+        b.page.goto(base + path)
+        expect(b.rows.first).to_be_visible()
+        return b
+    expect(a.row("Two things")).to_have_count(1)
+    control("posts", refuse=1)
+    a.send("Failed in tab A")
+    expect(a.row("Failed in tab A").locator("[data-out=failed]")).to_be_visible()
+    a.box.fill("A draft in tab A")
+
+    # tab B writes in the same thread and in another: tab A's words are its own
+    b = second("/bots-next/chief")
+    expect(b.row("Failed in tab A")).to_have_count(0)
+    b.send("Sent from tab B")
+    expect(b.row("Sent from tab B")).to_have_attribute("data-kind", "message")
+    b.open("scout")
+    b.box.fill("A draft in tab B")
+    a.page.reload()
+    a.page.evaluate("window.samePage = true")
+    expect(a.row("Failed in tab A").locator("[data-out=failed]")).to_be_visible()
+    check(a.box.input_value() == "A draft in tab A", f"tab A's draft became {a.box.input_value()!r}")
+    b.page.reload()
+    expect(b.row("Please review")).to_be_visible()
+    check(b.box.input_value() == "A draft in tab B", f"tab B's draft became {b.box.input_value()!r}")
+
+    # what one tab is still sending is not another's failure
+    control("posts", slow=2500)
+    a.box.fill("")
+    a.send("Slowly from tab A")
+    expect(a.row("Slowly from tab A").locator("[data-out=sending]")).to_be_visible()
+    c = second("/bots-next/chief")
+    c.page.wait_for_timeout(400)
+    check(c.page.get_by_text("Not sent").count() == 0, "a new tab says another tab's message was not sent")
+    for app in (a, c):
+        expect(app.row("Slowly from tab A")).to_have_attribute("data-kind", "message")
+        expect(app.row("Slowly from tab A")).to_have_count(1)
+    control("posts")
+
+    # once its tab is closed, an unsent message waits for the next one opened
+    a.page.close()
+    c.page.close()  # HTTP/1.1, as here, has six connections for a browser's tabs: two streams each
+    d = second("/bots-next/chief")
+    failed = d.row("Failed in tab A")
+    expect(failed.locator("[data-out=failed]")).to_be_visible()
+    failed.get_by_role("button", name="Retry").click()
+    expect(failed).to_have_attribute("data-kind", "message")
+    n = sql("SELECT count(*) FROM bot_messages WHERE body = 'Failed in tab A'")[0][0]
+    check(int(n) == 1, f"posted {n} times")
+    check(not (a.errors + b.errors + c.errors + d.errors), f"page errors: {a.errors + b.errors + c.errors + d.errors}")
+    a.ctx.close()
 
 
 def reconnecting(browser):

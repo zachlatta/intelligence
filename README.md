@@ -5513,10 +5513,13 @@ the account's read-only role, writing only through the routes above:
     the thread shown, and a chat shown again resumes after its last message.
   - A message shows on Enter as Sending, and is posted with a `clientMessageId`. One that fails
     keeps its words with Retry, Edit and Discard, also over a reload; Retry sends the same id, so
-    it is never posted twice (`ts/bots_next/outbox.ts`).
+    it is never posted twice (`ts/bots_next/outbox.ts`). Each tab keeps its own drafts and unsent
+    messages; a tab that opens takes over what closed ones left (`ts/bots_next/tabs.ts`).
+  - A bot is marked read while its chat is in view, not while a living page covers it.
   - A reply grows in place, only its changed blocks redrawn, and the posted one takes over its row.
     A chat follows its end only while the reader is there; scrolled up, nothing moves what they are
-    reading (`ts/bots_next/scroll.ts`). A turn that failed without a reply says so in the chat.
+    reading, until they have done nothing for 2 minutes and a new message comes, as in the classic
+    chat (`ts/bots_next/scroll.ts`). A turn that failed without a reply says so in the chat.
   - It connects again by itself, at once when the page wakes or is back online, and says
     Reconnecting… only after four seconds.
   - Message and page HTML is only what the server rendered; a living page's comes in a `<template>`
