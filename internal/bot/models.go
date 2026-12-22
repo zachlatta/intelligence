@@ -25,7 +25,7 @@ func (m turnModel) fill(args *hostclient.BotTurnStartArgs) {
 // firstModel is a model a turn runs on, when it can, without asking the bot's group.
 type firstModel struct {
 	turnModel
-	ofGroup   bool   // it came from the group
+	ofGroup   bool   // it came from the group, whose quota reserve it leaves alone
 	backupFor string // bot_turns.backup_for
 }
 

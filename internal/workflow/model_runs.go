@@ -12,16 +12,17 @@ import (
 )
 
 // usedUpPct is how little of a quota window is left when it counts as used up. It is far below the
-// reserve a model group keeps (5%): the group chooses where new work goes, this says whether a
-// model already chosen can go on.
+// reserve a model group keeps (model_group_reserve_pct() in SQL), which ofGroup has ModelCannotRun
+// respect.
 const usedUpPct = 1
 
 // ModelCannotRun says why host cannot run an agent of provider and model for account now, or ""
 // when it can on any of its logins. It cannot when the provider is disabled, the host does not have
 // the model (HostsWithModel), or every login the host uses for the provider is signed out or has a
-// quota window that covers the model used up. What is not known counts for the model: a host
+// quota window that covers the model used up: under usedUpPct left, or for a model of a model group
+// (ofGroup) down at the reserve the group keeps for other work. What is not known counts for the model: a host
 // that reports no login in use, or a login with no meter, may run it.
-func ModelCannotRun(ctx context.Context, tx pgx.Tx, account int64, host, provider, model string) (string, error) {
+func ModelCannotRun(ctx context.Context, tx pgx.Tx, account int64, host, provider, model string, ofGroup bool) (string, error) {
 	route := provider + "/" + model
 	disabled, err := fleet.DisabledProviders(ctx, tx)
 	if err != nil {
@@ -46,7 +47,7 @@ func ModelCannotRun(ctx context.Context, tx pgx.Tx, account int64, host, provide
 	// through the gateway the account's enabled broker logins. A signed-out one is listed to be counted.
 	rows, err := tx.Query(ctx, `SELECT coalesce(p.account, b.login), coalesce(p.broken, false) OR coalesce(b.broken, false),
 			coalesce((SELECT array_agg(c.window_id) FROM usage_current c
-				WHERE c.provider = $3 AND c.account = coalesce(p.account, b.login) AND c.remaining_pct < $4
+				WHERE c.provider = $3 AND c.account = coalesce(p.account, b.login) AND (c.remaining_pct < $4 OR $5 AND c.remaining_pct <= model_group_reserve_pct())
 				  AND (c.resets_at IS NOT NULL OR NOT c.stale)), '{}') -- what is used up stays so until its reset
 		FROM (SELECT account, status = 'broken' AS broken FROM plan_host_auth
 			WHERE host = $2 AND provider = $3 AND (active OR status = 'broken')) p
@@ -55,7 +56,7 @@ func ModelCannotRun(ctx context.Context, tx pgx.Tx, account int64, host, provide
 			FROM broker_provider_logins WHERE account_id = $1 AND provider = $3 AND enabled
 			  AND EXISTS (SELECT 1 FROM usage_sources g WHERE g.host = $2 AND g.provider = $3 AND g.account = ''
 				AND g.gateway AND g.ok AND g.received_at > now() - interval '15 minutes')) b ON b.login = p.account`,
-		account, host, provider, usedUpPct)
+		account, host, provider, usedUpPct, ofGroup)
 	if err != nil {
 		return "", err
 	}
@@ -83,7 +84,7 @@ func ModelCannotRun(ctx context.Context, tx pgx.Tx, account int64, host, provide
 			return "", nil
 		}
 	}
-	return fmt.Sprintf("%s cannot run on %s: every login there is out of quota or signed out.", route, host), nil
+	return fmt.Sprintf("%s cannot run on %s: every login there is out of quota (or at its group's reserve) or signed out.", route, host), nil
 }
 
 // windowCovers says whether quota window id (usage_readings.window_id) limits model: a plain one

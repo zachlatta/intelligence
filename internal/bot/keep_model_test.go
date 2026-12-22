@@ -189,8 +189,18 @@ func TestAChatChoosesAgainOnlyWhenItsModelCannotRunOrItsSettingsChange(t *testin
 		change func(f *modelsFixture)
 		again  bool
 	}{
-		"under the group's reserve": {func(f *modelsFixture) { f.left("claude", "one", "7d", 3) }, false},
-		"out of quota":              {func(f *modelsFixture) { f.left("claude", "one", "7d", 0) }, true},
+		"over the group's reserve":           {func(f *modelsFixture) { f.left("claude", "one", "7d", 6) }, false},
+		"at the group's reserve":             {func(f *modelsFixture) { f.left("claude", "one", "7d", 5) }, true},
+		"at the reserve of a shorter window": {func(f *modelsFixture) { f.left("claude", "one", "5h", 4) }, true},
+		"at the reserve, second login over it": {func(f *modelsFixture) {
+			f.left("claude", "one", "7d", 4)
+			f.login("host-1", "claude", "two", 10)
+		}, false},
+		"both logins at the reserve": {func(f *modelsFixture) {
+			f.left("claude", "one", "7d", 4)
+			f.login("host-1", "claude", "two", 3)
+		}, true},
+		"out of quota": {func(f *modelsFixture) { f.left("claude", "one", "7d", 0) }, true},
 		"out of quota, second login has some": {func(f *modelsFixture) {
 			f.left("claude", "one", "7d", 0)
 			f.login("host-1", "claude", "two", 10)
@@ -585,4 +595,84 @@ func TestAPreferredModelRunsOnAnyGatewayLogin(t *testing.T) {
 	next("signed in again", opus, "")
 	f.exec(`UPDATE broker_provider_logins SET enabled = false WHERE login = 'two'`)
 	next("and disabled", gpt, opus)
+}
+
+// What a group keeps back for others is not a kept session's to use up: at the group's reserve the
+// bot asks the group once, and stays on what it gives, also when the first model has quota again.
+func TestAKeptGroupModelStopsAtTheGroupsReserve(t *testing.T) {
+	t.Parallel()
+	f := newModelsFixture(t)
+	f.create(Spec{Slug: "chief", Name: "Chief", ModelGroup: f.group})
+	f.chat("chief", "")
+	f.ended()
+	f.left("claude", "one", "7d", 4)
+	f.ranks(gpt)
+	f.want("at the reserve", f.chat("chief", ""), began{route: gpt})
+	agent := f.ended()
+	f.ranks(small)
+	for _, left := range []float64{4, 90} {
+		f.left("claude", "one", "7d", left)
+		f.want("after it", f.chat("chief", ""), began{route: gpt, reuse: agent})
+		f.startAgent(agent)
+		f.clock.Add(time.Minute)
+	}
+	if len(f.models.asked) != 2 {
+		t.Fatalf("the group was asked %d times, want twice: at the start, and at the reserve", len(f.models.asked))
+	}
+}
+
+// A preferred model is the bot's own choice: it runs into the group's reserve, down to 1%. The backup
+// the group gives keeps to the reserve.
+func TestAPreferredModelRunsBelowTheGroupsReserve(t *testing.T) {
+	t.Parallel()
+	f := newModelsFixture(t)
+	f.preferring("chief")
+	f.ranks(gpt)
+	reuse := ""
+	for _, left := range []float64{60, 4, 1} {
+		f.left("claude", "one", "7d", left)
+		f.want("preferred", f.chat("chief", ""), began{route: opus, thinking: "xhigh", reuse: reuse})
+		if reuse == "" {
+			reuse = f.ended()
+		} else {
+			f.startAgent(reuse)
+			f.clock.Add(time.Minute)
+		}
+	}
+	if len(f.models.asked) != 0 {
+		t.Fatalf("the backup group was asked: %+v", f.models.asked)
+	}
+	f.left("claude", "one", "7d", 0.5)
+	f.want("under 1%", f.chat("chief", ""), began{route: gpt, backupFor: opus})
+	f.ended()
+	f.left("codex", "one", "7d", 4)
+	f.ranks(small)
+	f.want("the backup at the reserve", f.chat("chief", ""), began{route: small, backupFor: opus})
+}
+
+// The group's candidates and a kept model read one reserve, model_group_reserve_pct().
+func TestOneReserveForAGroupAndTheModelsKeptFromIt(t *testing.T) {
+	t.Parallel()
+	f := newModelsFixture(t)
+	f.create(Spec{Slug: "chief", Name: "Chief", ModelGroup: f.group})
+	f.chat("chief", "")
+	f.ended()
+	f.ranks(gpt)
+	f.left("claude", "one", "7d", 15)
+	f.exec(`UPDATE model_group_members SET thinking = ''`)
+	reason := func() (s string) {
+		t.Helper()
+		if err := f.d.Owner.QueryRow(f.ctx, `SELECT reason FROM model_group_candidates WHERE host = 'host-1' AND provider = 'claude'`).Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	if got := reason(); got == "Quota reserve" {
+		t.Fatal("15% left is in the reserve already")
+	}
+	f.exec(`CREATE OR REPLACE FUNCTION model_group_reserve_pct() RETURNS double precision LANGUAGE sql IMMUTABLE AS 'SELECT 20::double precision'`)
+	if got := reason(); got != "Quota reserve" {
+		t.Fatalf("the group's candidate at a 20%% reserve: %q", got)
+	}
+	f.want("the kept model at the same reserve", f.chat("chief", ""), began{route: gpt})
 }

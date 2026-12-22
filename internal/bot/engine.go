@@ -832,7 +832,7 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 			}
 			for _, m := range first {
 				spec.FirstModels = append(spec.FirstModels, func(ctx context.Context, tx pgx.Tx, host string) error {
-					why, err := workflow.ModelCannotRun(ctx, tx, account, host, m.Provider, m.Model)
+					why, err := workflow.ModelCannotRun(ctx, tx, account, host, m.Provider, m.Model, m.ofGroup)
 					if err != nil {
 						return err
 					}
