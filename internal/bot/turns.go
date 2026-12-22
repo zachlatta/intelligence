@@ -55,6 +55,8 @@ type Turn struct {
 	Replied     bool       `json:"replied"`
 	NotifyCount int        `json:"notifyCount"`
 	Host        string     `json:"host"`
+	Provider    string     `json:"provider,omitempty"`
+	Model       string     `json:"model,omitempty"`
 	AgentID     string     `json:"agentId"`
 	Summary     string     `json:"summary"`
 	Error       string     `json:"error"`
@@ -68,17 +70,21 @@ type Turn struct {
 	StartRetryAt   *time.Time `json:"startRetryAt,omitempty"`
 	StartFailed    bool       `json:"startFailed,omitempty"`
 	StartUncertain bool       `json:"startUncertain,omitempty"`
+	// RetryOfTurnID is set on an automatic retry queued after a provider/API error; ExcludeModel is
+	// the failed provider/model route avoided when the bot uses a model group.
+	RetryOfTurnID *string `json:"retryOfTurnId,omitempty"`
+	ExcludeModel  string  `json:"excludeModel,omitempty"`
 }
 
 const turnColumns = `id::text, account_id, bot_id::text, thread_id::text, kind, model_class, routine_id::text, goal_id::text, goal_round, goal_phase, status, outcome, replied,
-	notify_count, host, agent_id, summary, error, created_at, started_at, finished_at,
-	start_failures, start_retry_at, start_failed, start_uncertain`
+	notify_count, host, provider, model, agent_id, summary, error, created_at, started_at, finished_at,
+	start_failures, start_retry_at, start_failed, start_uncertain, retry_of_turn_id::text, exclude_model`
 
 func scanTurn(row pgx.Row) (Turn, error) {
 	var t Turn
 	err := row.Scan(&t.ID, &t.Account, &t.BotID, &t.ThreadID, &t.Kind, &t.ModelClass, &t.RoutineID, &t.GoalID, &t.GoalRound, &t.GoalPhase, &t.Status, &t.Outcome, &t.Replied,
-		&t.NotifyCount, &t.Host, &t.AgentID, &t.Summary, &t.Error, &t.CreatedAt, &t.StartedAt, &t.FinishedAt,
-		&t.StartFailures, &t.StartRetryAt, &t.StartFailed, &t.StartUncertain)
+		&t.NotifyCount, &t.Host, &t.Provider, &t.Model, &t.AgentID, &t.Summary, &t.Error, &t.CreatedAt, &t.StartedAt, &t.FinishedAt,
+		&t.StartFailures, &t.StartRetryAt, &t.StartFailed, &t.StartUncertain, &t.RetryOfTurnID, &t.ExcludeModel)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return t, ErrNotFound
 	}

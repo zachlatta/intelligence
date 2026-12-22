@@ -224,9 +224,14 @@ func excerpt(s string, n int) string {
 	return "…" + string(r[len(r)-n:])
 }
 
+// gateErrorAlertAfter is how many consecutive gate errors (nonzero exit, timeout or invalid output)
+// trigger an owner alert when the routine has not auto-paused itself.
+const gateErrorAlertAfter = 3
+
 // gated follows a finished bot_gate_run (gateOutcome): a waking verdict queues the routine's turn
 // with what the gate said; a quiet one records gate_skipped (no model cost); a gate that failed is
-// gate_failed with why and counts toward the routine's pause, unless it never ran (gateRetryTx).
+// gate_failed with why and counts toward the routine's pause (and alerts after repeated errors),
+// unless it never ran (gateRetryTx).
 func (e *Engine) gated(ctx context.Context, commandID string, c commandRow) error {
 	return e.inTx(ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) {
 		var firing int64
@@ -251,15 +256,38 @@ func (e *Engine) gated(ctx context.Context, commandID string, c commandRow) erro
 				return nil, err
 			}
 			// A gate that never ran, or whose host never said what it found, is no failure of the routine's.
-			fail := routineFailedTx
 			if c.result.Gate == nil {
-				fail = func(ctx context.Context, tx pgx.Tx, id string, now time.Time) (*pending, error) {
-					return gateRetryTx(ctx, tx, account, id, now)
+				p, err := gateRetryTx(ctx, tx, account, routineID, now)
+				if err != nil {
+					return nil, err
 				}
+				return addPending(nil, p), publish(ctx, tx, account, botID)
 			}
-			p, err := fail(ctx, tx, routineID, now)
+			var gateErrors int
+			var alertedAt *time.Time
+			var rName string
+			if err := tx.QueryRow(ctx, `UPDATE bot_routines SET consecutive_gate_errors = consecutive_gate_errors + 1, updated_at = $2
+				WHERE id = $1 RETURNING consecutive_gate_errors, gate_error_alerted_at, name`, routineID, now).
+				Scan(&gateErrors, &alertedAt, &rName); err != nil {
+				return nil, err
+			}
+			p, err := routineFailedTx(ctx, tx, routineID, now)
 			if err != nil {
 				return nil, err
+			}
+			if p == nil && gateErrors >= gateErrorAlertAfter && alertedAt == nil {
+				if _, err := tx.Exec(ctx, `UPDATE bot_routines SET gate_error_alerted_at = $2 WHERE id = $1`, routineID, now); err != nil {
+					return nil, err
+				}
+				b, err := loadBotAny(ctx, tx, account, botID)
+				if err != nil {
+					return nil, err
+				}
+				p, err = noticeTx(ctx, tx, b, "", "bot_alert", b.Name+": routine gate failing",
+					fmt.Sprintf("The gate of %q failed %d times in a row: %s", rName, gateErrors, clipText(failure, 200)), UrgencyNormal, now)
+				if err != nil {
+					return nil, err
+				}
 			}
 			return addPending(nil, p), publish(ctx, tx, account, botID)
 		}
@@ -270,10 +298,13 @@ func (e *Engine) gated(ctx context.Context, commandID string, c commandRow) erro
 				firing, summary); err != nil {
 				return nil, err
 			}
-			if _, err := tx.Exec(ctx, `UPDATE bot_routines SET consecutive_failures = 0 WHERE id = $1`, routineID); err != nil {
+			if _, err := tx.Exec(ctx, `UPDATE bot_routines SET consecutive_failures = 0, consecutive_gate_errors = 0, gate_error_alerted_at = NULL WHERE id = $1`, routineID); err != nil {
 				return nil, err
 			}
 			return nil, publish(ctx, tx, account, botID)
+		}
+		if _, err := tx.Exec(ctx, `UPDATE bot_routines SET consecutive_gate_errors = 0, gate_error_alerted_at = NULL WHERE id = $1`, routineID); err != nil {
+			return nil, err
 		}
 		r, err := scanRoutine(tx.QueryRow(ctx, `SELECT `+routineColumns+` FROM bot_routines WHERE id = $1 FOR UPDATE`, routineID))
 		if err != nil {

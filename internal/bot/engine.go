@@ -465,11 +465,11 @@ func routineFailedTx(ctx context.Context, tx pgx.Tx, id string, now time.Time) (
 
 // failTurnTx ends turn id as failed with why, counting it against its routine.
 func failTurnTx(ctx context.Context, tx pgx.Tx, account int64, id, why string, now time.Time) (*pending, error) {
-	var routine *string
+	var routine, retryOf *string
 	var botID string
 	err := tx.QueryRow(ctx, `UPDATE bot_turns SET status = 'failed', outcome = 'failed', error = $2, finished_at = $3
-		WHERE id = $1 AND status IN ('queued', 'starting', 'running') RETURNING routine_id::text, bot_id::text`,
-		id, clipText(why, maxSummaryBytes/4), now).Scan(&routine, &botID)
+		WHERE id = $1 AND status IN ('queued', 'starting', 'running') RETURNING routine_id::text, bot_id::text, retry_of_turn_id::text`,
+		id, clipText(why, maxSummaryBytes/4), now).Scan(&routine, &botID, &retryOf)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -479,10 +479,21 @@ func failTurnTx(ctx context.Context, tx pgx.Tx, account int64, id, why string, n
 	if err := publish(ctx, tx, account, botID); err != nil {
 		return nil, err
 	}
-	if routine == nil {
-		return nil, nil
+	var p *pending
+	if routine != nil {
+		p, err = routineFailedTx(ctx, tx, *routine, now)
+		if err != nil {
+			return nil, err
+		}
 	}
-	return routineFailedTx(ctx, tx, *routine, now)
+	if p == nil && retryOf != nil {
+		t, err := lockTurn(ctx, tx, account, id)
+		if err != nil {
+			return nil, err
+		}
+		return providerErrorNoticeTx(ctx, tx, account, t, why, now)
+	}
+	return p, nil
 }
 
 // inTx runs fn in a transaction and sends the pushes it recorded once it commits.
@@ -697,7 +708,7 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 		}
 		system, _ = BuildPrompt(in)
 		args.Prompt = system + "\n" + turn
-		if !args.IsolatedSession && prevAgent != "" && prevProvider == args.Provider && prevModel == args.Model {
+		if !args.IsolatedSession && t.RetryOfTurnID == nil && prevAgent != "" && prevProvider == args.Provider && prevModel == args.Model {
 			args.ReuseAgentID = prevAgent
 		}
 		if prevHost == "" { // a lane's first turn goes where the bot's folder is
@@ -711,7 +722,7 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 			groupRef = group
 			spec.ModelGroup = groupName
 			spec.PickModel = func(ctx context.Context, tx pgx.Tx, host string, fallback bool) error {
-				id, err := e.pickGroupModel(ctx, tx, account, b, group, host, fallback, &args)
+				id, err := e.pickGroupModel(ctx, tx, account, b, group, host, t.ExcludeModel, fallback, &args)
 				if err != nil {
 					return err
 				}
@@ -722,9 +733,9 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 				in.Provider = args.Provider
 				system, _ := BuildPrompt(in)
 				args.Prompt = system + "\n" + turn
-				// The warm agent carries over only on the same model.
+				// The warm agent carries over only on the same model, and never on a provider-error retry.
 				args.ReuseAgentID = ""
-				if !args.IsolatedSession && prevAgent != "" && host == prevHost && prevProvider == args.Provider && prevModel == args.Model {
+				if !args.IsolatedSession && t.RetryOfTurnID == nil && prevAgent != "" && host == prevHost && prevProvider == args.Provider && prevModel == args.Model {
 					args.ReuseAgentID = prevAgent
 				}
 				return nil
@@ -774,10 +785,12 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 }
 
 // pickGroupModel fills args with model group group's best eligible provider, model and thinking
-// on host, asked of the suggestion engine for bot b, and returns the suggestion's id. When nothing
-// in the group is eligible (or the group is gone) it keeps b's fixed model in args, if it has
-// one and fallback is set, and otherwise refuses with why, for the caller to roll back.
-func (e *Engine) pickGroupModel(ctx context.Context, tx pgx.Tx, account int64, b Bot, group, host string, fallback bool, args *hostclient.BotTurnStartArgs) (string, error) {
+// on host, asked of the suggestion engine for bot b, and returns the suggestion's id. When
+// excludeModel is set (a provider-error retry), it first asks for another eligible model in the
+// group and falls back to the full group if none else is eligible. When nothing in the group is
+// eligible (or the group is gone) it keeps b's fixed model in args, if it has one and fallback is
+// set, and otherwise refuses with why, for the caller to roll back.
+func (e *Engine) pickGroupModel(ctx context.Context, tx pgx.Tx, account int64, b Bot, group, host, excludeModel string, fallback bool, args *hostclient.BotTurnStartArgs) (string, error) {
 	fallback = fallback && args.Provider != "" && args.Model != ""
 	if e.Models == nil {
 		if fallback {
@@ -785,18 +798,32 @@ func (e *Engine) pickGroupModel(ctx context.Context, tx pgx.Tx, account int64, b
 		}
 		return "", &Error{Status: 503, Msg: "this server has no model group suggestions, and the bot's model is a model group with no fixed model to fall back on"}
 	}
+	ask := func(exclude []string) (workflow.ModelChoice, error) {
+		var choice workflow.ModelChoice
+		err := pgx.BeginFunc(ctx, tx, func(sp pgx.Tx) error { // a savepoint: a refused group leaves tx usable for the fallback
+			var err error
+			choice, err = e.Models.SuggestGroupModelTx(ctx, sp, account, "bot:"+b.ID, workflow.ModelRequest{Group: group, Host: host, Exclude: exclude})
+			return err
+		})
+		var refused *workflow.Refusal
+		if errors.As(err, &refused) {
+			return workflow.ModelChoice{Message: refused.Msg}, nil
+		}
+		return choice, err
+	}
 	var choice workflow.ModelChoice
-	err := pgx.BeginFunc(ctx, tx, func(sp pgx.Tx) error { // a savepoint: a refused group leaves tx usable for the fallback
-		var err error
-		choice, err = e.Models.SuggestGroupModelTx(ctx, sp, account, "bot:"+b.ID, workflow.ModelRequest{Group: group, Host: host})
-		return err
-	})
-	var refused *workflow.Refusal
-	switch {
-	case errors.As(err, &refused):
-		choice = workflow.ModelChoice{Message: refused.Msg}
-	case err != nil:
-		return "", err
+	var err error
+	if excludeModel != "" {
+		choice, err = ask([]string{excludeModel})
+		if err != nil {
+			return "", err
+		}
+	}
+	if !choice.Eligible || choice.Provider == "" || choice.Model == "" {
+		choice, err = ask(nil)
+		if err != nil {
+			return "", err
+		}
 	}
 	if choice.Eligible && choice.Provider != "" && choice.Model != "" {
 		args.Provider, args.Model, args.Thinking = choice.Provider, choice.Model, choice.Thinking
@@ -1178,18 +1205,26 @@ func (e *Engine) reconcileOne(ctx context.Context, x running, now time.Time) err
 
 // finalize ends a running turn whose agent finished: its final answer, unless it already replied
 // or kept quiet, is posted to its thread (a routine's HEARTBEAT_OK or NO_REPLY posts nothing),
-// and it succeeds. settleTurn follows.
+// and it succeeds — unless that last message is a provider/API error, in which case the turn
+// fails (never posting it) and is retried once. settleTurn follows.
 func (e *Engine) finalize(ctx context.Context, account int64, id string) error {
+	var kick bool
 	err := e.inTx(ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) {
+		kick = false
 		t, err := lockTurn(ctx, tx, account, id)
 		if err != nil || t.Status != TurnRunning {
 			return nil, err
 		}
 		outcome := t.Outcome
 		if needsAnswer(t) {
-			o, err := takeFinalAnswer(ctx, tx, account, t, now)
+			o, provErr, err := takeFinalAnswer(ctx, tx, account, t, now)
 			if err != nil {
 				return nil, err
+			}
+			if provErr != "" {
+				retried, p, err := providerErrorFailedTx(ctx, tx, account, t, provErr, now)
+				kick = retried
+				return addPending(nil, p), err
 			}
 			outcome = cmp.Or(o, outcome)
 		}
@@ -1209,6 +1244,9 @@ func (e *Engine) finalize(ctx context.Context, account int64, id string) error {
 	if err != nil {
 		return err
 	}
+	if kick {
+		e.Kick()
+	}
 	return e.settleTurn(ctx, account, id)
 }
 
@@ -1218,25 +1256,29 @@ func needsAnswer(t Turn) bool {
 }
 
 // takeFinalAnswer reads the last assistant_message t's agent wrote after the turn began
-// (transcript_seq): a routine's HEARTBEAT_OK or NO_REPLY is outcome no_change and posts nothing;
-// any other text is posted to t's thread as the bot's reply (outcome replied). No answer: "".
-func takeFinalAnswer(ctx context.Context, tx pgx.Tx, account int64, t Turn, now time.Time) (string, error) {
+// (transcript_seq): a provider/API error returns ("", errMsg, nil) without posting; a routine's
+// HEARTBEAT_OK or NO_REPLY is outcome no_change and posts nothing; any other text is posted to t's
+// thread as the bot's reply (outcome replied). No answer: ("", "", nil).
+func takeFinalAnswer(ctx context.Context, tx pgx.Tx, account int64, t Turn, now time.Time) (outcome, providerErr string, err error) {
 	var seq int
 	if err := tx.QueryRow(ctx, `SELECT transcript_seq FROM bot_turns WHERE id = $1`, t.ID).Scan(&seq); err != nil {
-		return "", err
+		return "", "", err
 	}
 	var text string
-	err := tx.QueryRow(ctx, `SELECT text FROM transcript_entries WHERE host = $1 AND agent_id = $2 AND seq_start > $3
+	err = tx.QueryRow(ctx, `SELECT text FROM transcript_entries WHERE host = $1 AND agent_id = $2 AND seq_start > $3
 		AND kind = 'assistant_message' AND text <> '' ORDER BY seq_start DESC LIMIT 1`, t.Host, t.AgentID, seq).Scan(&text)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return "", err
+		return "", "", err
 	}
 	text = strings.TrimSpace(text)
+	if msg, ok := DetectProviderError(t.Provider, text); ok {
+		return "", msg, nil
+	}
 	switch {
 	case t.Kind != "message" && isQuiet(text):
-		return "no_change", nil
+		return "no_change", "", nil
 	case text == "":
-		return "", nil
+		return "", "", nil
 	}
 	if len(text) > maxMessageBytes {
 		text = strings.ToValidUTF8(text[:maxMessageBytes-len("\n[cut]")], "") + "\n[cut]"
@@ -1245,16 +1287,16 @@ func takeFinalAnswer(ctx context.Context, tx pgx.Tx, account int64, t Turn, now 
 	var msgID int64
 	if err := tx.QueryRow(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, turn_id, created_at)
 		VALUES ($1, $2, $3, 'bot', $4, $5, $6, $7, $8) RETURNING id`, account, t.BotID, t.ThreadID, a.Origin, a.Name, text, t.ID, now).Scan(&msgID); err != nil {
-		return "", err
+		return "", "", err
 	}
 	if _, err := captureTurnMCPAppsTx(ctx, tx, account, t, msgID, now); err != nil {
-		return "", err
+		return "", "", err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE bot_threads SET last_message_at = $2 WHERE id = $1`, t.ThreadID, now); err != nil {
-		return "", err
+		return "", "", err
 	}
 	_, err = tx.Exec(ctx, `UPDATE bot_turns SET replied = true WHERE id = $1`, t.ID)
-	return "replied", err
+	return "replied", "", err
 }
 
 // settleFinished settles every recently finished turn not yet settled (one a host ended with
@@ -1319,6 +1361,7 @@ func (e *Engine) settleTurn(ctx context.Context, account int64, id string) error
 		if t.Status != TurnSucceeded && t.Status != TurnFailed {
 			return nil, nil
 		}
+		var out []pending
 		if t.Status == TurnSucceeded && needsAnswer(t) {
 			// it ended itself (intelligence bot done) without replying: its final answer is read
 			// as finalize reads it, once the transcript has had Settle to arrive
@@ -1326,11 +1369,21 @@ func (e *Engine) settleTurn(ctx context.Context, account int64, id string) error
 				e.wakeIn(e.settle() - now.Sub(*t.FinishedAt))
 				return nil, nil
 			}
-			o, err := takeFinalAnswer(ctx, tx, account, t, now)
+			o, provErr, err := takeFinalAnswer(ctx, tx, account, t, now)
 			if err != nil {
 				return nil, err
 			}
-			if o != "" {
+			if provErr != "" {
+				retried, p, err := providerErrorFailedTx(ctx, tx, account, t, provErr, now)
+				if err != nil {
+					return nil, err
+				}
+				if retried {
+					defer e.Kick()
+				}
+				out = addPending(out, p)
+				t.Status, t.Outcome, t.Replied = TurnFailed, "failed", false
+			} else if o != "" {
 				if _, err := tx.Exec(ctx, `UPDATE bot_turns SET outcome = $2 WHERE id = $1`, t.ID, o); err != nil {
 					return nil, err
 				}
@@ -1365,7 +1418,6 @@ func (e *Engine) settleTurn(ctx context.Context, account int64, id string) error
 				return nil, err
 			}
 		}
-		var out []pending
 		goalNotified, goalPushes, goalKick, err := e.settleGoalTurnTx(ctx, tx, account, b, t, now)
 		if err != nil {
 			return nil, err

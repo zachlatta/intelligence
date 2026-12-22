@@ -143,7 +143,8 @@ func (s *Store) BindContainer(ctx context.Context, account int64, host, id, cont
 
 // FinishContainer ends the container turn host is running once its agent finished: errText fails
 // it; else answer, the agent's last message, is posted as the bot's reply unless the turn already
-// replied or kept quiet (a routine's HEARTBEAT_OK or NO_REPLY posts nothing), and it succeeds.
+// replied or kept quiet (a routine's HEARTBEAT_OK or NO_REPLY posts nothing), and it succeeds —
+// unless answer is a provider/API error, which fails the turn and retries it once.
 func (s *Store) FinishContainer(ctx context.Context, account int64, host, turnID, answer, errText string) (Turn, error) {
 	if strings.TrimSpace(errText) != "" {
 		return s.Fail(ctx, account, host, turnID, errText)
@@ -152,9 +153,19 @@ func (s *Store) FinishContainer(ctx context.Context, account int64, host, turnID
 	if len(answer) > maxMessageBytes {
 		answer = strings.ToValidUTF8(answer[:maxMessageBytes-len("\n[cut]")], "") + "\n[cut]"
 	}
-	_, err := s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
+	var providerErr bool
+	var pushes []pending
+	out, err := s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
+		providerErr = false
+		pushes = nil
 		if !needsAnswer(*t) || answer == "" {
 			return nil
+		}
+		if msg, ok := DetectProviderError(t.Provider, answer); ok {
+			providerErr = true
+			_, p, err := providerErrorFailedTx(ctx, tx, account, *t, msg, now)
+			pushes = addPending(pushes, p)
+			return err
 		}
 		if t.Kind != "message" && isQuiet(answer) {
 			_, err := tx.Exec(ctx, `UPDATE bot_turns SET outcome = 'no_change' WHERE id = $1`, t.ID)
@@ -173,6 +184,10 @@ func (s *Store) FinishContainer(ctx context.Context, account int64, host, turnID
 	})
 	if err != nil {
 		return Turn{}, err
+	}
+	if providerErr {
+		s.sendPushes(ctx, pushes)
+		return out, nil
 	}
 	t, err := s.Done(ctx, account, host, turnID, "")
 	if err != nil {

@@ -383,6 +383,9 @@ func updateRoutineTx(ctx context.Context, tx pgx.Tx, r *Routine, spec RoutineSpe
 	if err := applyRoutineUpdate(r, spec, now); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(ctx, `UPDATE bot_routines SET consecutive_gate_errors = 0, gate_error_alerted_at = NULL WHERE id = $1`, r.ID); err != nil {
+		return err
+	}
 	if _, err := gateAfreshTx(ctx, tx, r.ID); err != nil {
 		return err
 	}

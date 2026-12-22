@@ -1,0 +1,270 @@
+package bot
+
+import (
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/workflow"
+)
+
+func TestDetectProviderErrorShapes(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name, provider, text string
+	}{
+		// Antigravity shapes (from recorded transcripts, in shape only).
+		{"antigravity not found", "antigravity", "\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n"},
+		{"antigravity unavailable", "antigravity", "\n⚠ Our servers are experiencing high traffic right now, please try again in a minute. (UNAVAILABLE (code 503): No capacity available for model example-model on the server)\n"},
+		{"antigravity executor bad gateway", "antigravity", "\n⚠ agent executor error: generating and executing: request failed: Post \"https://api.example.com/v1:streamGenerateContent?alt=sse\": Bad Gateway\n"},
+		{"antigravity executor unknown model", "antigravity", "\n⚠ failed to construct executor: unknown model key MODEL_EXAMPLE_1: model not found\n"},
+		{"antigravity system auth failed", "antigravity", "[System Error] Antigravity authentication failed. Run `agy` and sign in, then retry."},
+		{"antigravity system token expired", "antigravity", `[System Error] agent executor error: generating and executing: request failed: Post "https://api.example.com/v1:streamGenerateContent?alt=sse": oauth2: token expired and refresh token is not set`},
+		{"antigravity system unavailable", "antigravity", "[System Error] API error (attempt 1): UNAVAILABLE (code 503): The service is currently unavailable."},
+		{"antigravity system quota", "antigravity", "[System Error] Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h30m0s."},
+		{"antigravity system stream interrupted", "antigravity", "[System Error] The stream was interrupted. Please continue the task you were working on."},
+		{"antigravity trailing warning", "antigravity", "Checking the queue now.\n\n⚠ Our servers are experiencing high traffic right now, please try again in a minute. (UNAVAILABLE (code 503): No capacity available for model example-model on the server)\n"},
+		// Claude shapes (from recorded transcripts, in shape only).
+		{"claude connection lost", "claude", "API Error: Connection lost mid-response. The response above may be incomplete."},
+		{"claude sleep mid-response", "claude", "API Error: Your computer went to sleep mid-response. The response above may be incomplete."},
+		{"claude overloaded 529", "claude", `API Error: 529 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`},
+		{"claude auth 401", "claude", `API Error: 401 {"type":"error","error":{"type":"authentication_error","message":"Invalid bearer token"}} · Please run /login`},
+		{"claude oauth expired", "claude", "Failed to authenticate: OAuth session expired and could not be refreshed"},
+		{"claude not logged in", "claude", "Not logged in · Please run /login"},
+		{"claude credit balance", "claude", "Credit balance is too low"},
+		{"claude prompt too long", "claude", "Prompt is too long"},
+		{"claude hit limit", "claude", "You've hit your limit · resets 5pm (UTC)"},
+		{"claude system error json", "claude", "[System Error] {\n  \"type\": \"error\",\n  \"error\": {\n    \"type\": \"invalid_request_error\",\n    \"code\": null,\n    \"message\": \"Invalid input\"\n  },\n  \"status\": 400\n}"},
+		// Codex shapes (from recorded transcripts, in shape only).
+		{"codex unexpected 429", "codex", "unexpected status 429 Too Many Requests: Rate limit reached"},
+		{"codex stream error 503", "codex", "stream error: unexpected status 503 Service Unavailable: upstream unavailable"},
+		{"codex stream disconnected", "codex", "stream disconnected before completion: connection reset by peer"},
+		{"codex token refresh", "codex", "Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again."},
+		{"codex usage limit", "codex", "You've hit your usage limit. Try again later."},
+		{"codex system error", "codex", "[System Error] unexpected status 500 Internal Server Error"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			msg, ok := DetectProviderError(c.provider, c.text)
+			if !ok || msg == "" {
+				t.Fatalf("DetectProviderError(%q, %q) = (%q, %v); want match", c.provider, c.text, msg, ok)
+			}
+		})
+	}
+}
+
+func TestDetectProviderErrorIgnoresNormalReplies(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name, provider, text string
+	}{
+		{"talks about 404", "antigravity", "I checked the webhook and got NOT_FOUND (code 404): Requested entity was not found, so I skipped that record."},
+		{"talks about api error", "claude", "Earlier the upstream service returned API Error: 503, but the retry succeeded and everything is green."},
+		{"warning emoji without provider error", "antigravity", "⚠ Alert: the greenhouse humidity sensor is offline."},
+		{"not logged in to website", "claude", "Not logged in to the forum yet, so I read its public page instead."},
+		{"quotes system error", "claude", "The test fixture checks `[System Error]` responses and confirms the parser handles them."},
+		{"talks about prompt too long", "claude", "Prompt is too long for a single SMS, so I trimmed it to two sentences and sent it."},
+		{"talks about rate limit", "codex", "We hit unexpected status 429 on the external calendar API and backed off for 30s."},
+		{"long message starting with warning", "antigravity", "⚠ Summary of today's checks:\n" + strings.Repeat("All systems normal and verified. ", 35)},
+		{"empty", "claude", "   "},
+		{"heartbeat ok", "antigravity", "HEARTBEAT_OK"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if msg, ok := DetectProviderError(c.provider, c.text); ok {
+				t.Fatalf("DetectProviderError(%q, %q) = (%q, true); want false", c.provider, c.text, msg)
+			}
+		})
+	}
+}
+
+func TestEngineProviderErrorRetriesOnAnotherGroupModel(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	fg := f.modelGroup(f.ann, "Primary Models", "primary_models_model")
+	models := &fakeModels{t: f.t, choices: map[string][]workflow.ModelChoice{
+		fg: {
+			choice("antigravity", "model-a", "medium"),
+			choice("claude", "model-b", "medium"),
+		},
+	}}
+	f.e.Models = models
+	b, err := f.s.Create(f.ctx, f.ann, owner, Spec{Slug: "watch", Name: "Watch", ModelGroup: "primary_models_model", BGModelGroup: "primary_models_model"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := f.s.CreateRoutine(f.ctx, f.ann, owner, b.Slug, RoutineSpec{Name: str("Daily check"), Instructions: str("Check status."), Every: str("1h")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.clock.Add(time.Hour + time.Minute)
+	f.pass()
+	starts := f.commands(hostclient.BotTurnStartKind)
+	if len(starts) != 1 {
+		t.Fatalf("starts = %d, want 1", len(starts))
+	}
+	turn1ID := startArgs(t, starts[0]).TurnID
+	f.finish(starts[0].ID, hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-1", AgentID: "agent-1"}, "")
+	f.agent("agent-1", "idle", 1, "\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n")
+	f.pass()
+	f.clock.Add(15 * time.Second)
+	f.pass()
+
+	// Original turn must be failed with the error, never posted as a reply.
+	turn1, _ := f.turn(turn1ID)
+	if turn1.Status != TurnFailed || turn1.Outcome != "failed" || turn1.Replied || !strings.Contains(turn1.Error, "NOT_FOUND (code 404)") {
+		t.Fatalf("turn1 = %+v; want failed with NOT_FOUND error and not replied", turn1)
+	}
+	if n := f.count(`SELECT count(*) FROM bot_messages WHERE bot_id = $1 AND role = 'bot'`, b.ID); n != 0 {
+		t.Fatalf("posted %d bot messages for provider error; want 0", n)
+	}
+
+	// Finish turn1's workspace collect so the lane is free for the retry turn.
+	collects := f.commands(hostclient.BotWorkspaceCollectKind)
+	if len(collects) != 1 {
+		t.Fatalf("collects after turn1 = %d, want 1", len(collects))
+	}
+	f.finish(collects[0].ID, hostclient.CommandSucceeded, hostclient.CommandResult{BotFiles: &hostclient.BotFilesResult{}}, "")
+
+	// A retry turn must be queued and dispatched on another eligible model from the group.
+	f.pass()
+	starts = f.commands(hostclient.BotTurnStartKind)
+	if len(starts) != 2 {
+		t.Fatalf("starts after retry = %d, want 2", len(starts))
+	}
+	if len(models.asked) < 2 || !slices.Contains(models.asked[1].Exclude, "antigravity/model-a") {
+		t.Fatalf("second model request = %+v; want Exclude containing antigravity/model-a", models.asked)
+	}
+	a2 := startArgs(t, starts[1])
+	if a2.Provider != "claude" || a2.Model != "model-b" || a2.ReuseAgentID != "" {
+		t.Fatalf("retry start args = %+v; want claude/model-b with fresh agent", a2)
+	}
+	var retryOf, excludeModel string
+	if err := f.d.Owner.QueryRow(f.ctx, `SELECT coalesce(retry_of_turn_id::text, ''), exclude_model FROM bot_turns WHERE id = $1`, a2.TurnID).
+		Scan(&retryOf, &excludeModel); err != nil || retryOf != turn1ID || excludeModel != "antigravity/model-a" {
+		t.Fatalf("retry turn metadata = (%q, %q, %v); want (%q, antigravity/model-a)", retryOf, excludeModel, err, turn1ID)
+	}
+
+	// Retry succeeds: reply is posted, routine firing points to the retry turn, no failure alert sent.
+	f.finish(starts[1].ID, hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-1", AgentID: "agent-2"}, "")
+	f.agent("agent-2", "idle", 1, "All clear.")
+	f.pass()
+	f.clock.Add(15 * time.Second)
+	f.pass()
+	turn2, _ := f.turn(a2.TurnID)
+	if turn2.Status != TurnSucceeded || !turn2.Replied {
+		t.Fatalf("turn2 = %+v; want succeeded and replied", turn2)
+	}
+	var firingTurn string
+	if err := f.d.Owner.QueryRow(f.ctx, `SELECT turn_id::text FROM bot_routine_firings WHERE routine_id = $1 ORDER BY id DESC LIMIT 1`, r.ID).
+		Scan(&firingTurn); err != nil || firingTurn != a2.TurnID {
+		t.Fatalf("firing turn_id = %q (%v); want %q", firingTurn, err, a2.TurnID)
+	}
+	if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1 AND title LIKE '%error%'`, f.ann); n != 0 {
+		t.Fatalf("unexpected error notification when retry succeeded: %d", n)
+	}
+}
+
+func TestEngineProviderErrorDoubleFailureNotifiesOwnerOnce(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	b := f.bot(f.ann, "helper")
+	m, err := f.s.PostMessage(f.ctx, f.ann, owner, b.Slug, "", "Check my calendar")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.pass()
+	starts := f.commands(hostclient.BotTurnStartKind)
+	f.finish(starts[0].ID, hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-1", AgentID: "agent-1"}, "")
+	f.agent("agent-1", "idle", 1, "API Error: Connection lost mid-response. The response above may be incomplete.")
+	f.pass()
+	f.clock.Add(15 * time.Second)
+	f.pass()
+
+	// Finish turn1's workspace collect, then retry turn runs and also ends in a provider error.
+	collects := f.commands(hostclient.BotWorkspaceCollectKind)
+	f.finish(collects[0].ID, hostclient.CommandSucceeded, hostclient.CommandResult{BotFiles: &hostclient.BotFilesResult{}}, "")
+	f.pass()
+	starts = f.commands(hostclient.BotTurnStartKind)
+	if len(starts) != 2 {
+		t.Fatalf("starts = %d, want 2", len(starts))
+	}
+	retryTurnID := startArgs(t, starts[1]).TurnID
+	f.finish(starts[1].ID, hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-1", AgentID: "agent-2"}, "")
+	f.agent("agent-2", "idle", 1, "API Error: 529 {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}")
+	f.pass()
+	f.clock.Add(15 * time.Second)
+	f.pass()
+	f.pass()
+
+	// Must not spawn a 3rd try; neither error is posted as a reply; owner is told once in plain words.
+	if n := len(f.commands(hostclient.BotTurnStartKind)); n != 2 {
+		t.Fatalf("starts after double failure = %d, want 2 (no 3rd try)", n)
+	}
+	if n := f.count(`SELECT count(*) FROM bot_messages WHERE bot_id = $1 AND role = 'bot'`, b.ID); n != 0 {
+		t.Fatalf("posted %d bot messages on double failure; want 0", n)
+	}
+	turn1, _ := f.turn(m.TurnID)
+	turn2, _ := f.turn(retryTurnID)
+	if turn1.Status != TurnFailed || turn2.Status != TurnFailed {
+		t.Fatalf("statuses = (%s, %s); want both failed", turn1.Status, turn2.Status)
+	}
+	var count int
+	var body string
+	if err := f.d.Owner.QueryRow(f.ctx, `SELECT count(*), coalesce(max(body), '') FROM notification_events WHERE account_id = $1 AND kind = 'bot_alert'`, f.ann).
+		Scan(&count, &body); err != nil || count != 1 || body == "" {
+		t.Fatalf("notifications = (%d, %q, %v); want 1 plain-word alert", count, body, err)
+	}
+}
+
+func TestFinishContainerProviderErrorFailsAndRetries(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	b := f.bot(f.ann, "boxed")
+	m, err := f.s.PostMessage(f.ctx, f.ann, owner, b.Slug, "", "Ping")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.d.Owner.Exec(f.ctx, `UPDATE bot_turns SET status = 'running', runtime = 'container', host = 'host-1', provider = 'antigravity', model = 'model-a', agent_id = 'agent-c1' WHERE id = $1`, m.TurnID); err != nil {
+		t.Fatal(err)
+	}
+	turn, err := f.s.FinishContainer(f.ctx, f.ann, "host-1", m.TurnID, "\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if turn.Status != TurnFailed || turn.Replied || !strings.Contains(turn.Error, "NOT_FOUND (code 404)") {
+		t.Fatalf("container turn = %+v; want failed with NOT_FOUND error and not replied", turn)
+	}
+	if n := f.count(`SELECT count(*) FROM bot_messages WHERE bot_id = $1 AND role = 'bot'`, b.ID); n != 0 {
+		t.Fatalf("posted %d bot messages for container provider error; want 0", n)
+	}
+	if n := f.count(`SELECT count(*) FROM bot_turns WHERE retry_of_turn_id = $1 AND status = 'queued'`, m.TurnID); n != 1 {
+		t.Fatalf("queued retry turns = %d, want 1", n)
+	}
+}
+
+func TestEngineNormalReplyTalkingAboutErrorSucceeds(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	b := f.bot(f.ann, "helper")
+	m, err := f.s.PostMessage(f.ctx, f.ann, owner, b.Slug, "", "What happened to the webhook?")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.pass()
+	starts := f.commands(hostclient.BotTurnStartKind)
+	f.finish(starts[0].ID, hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-1", AgentID: "agent-1"}, "")
+	reply := "The webhook returned NOT_FOUND (code 404): Requested entity was not found, so I skipped the deleted item."
+	f.agent("agent-1", "idle", 1, reply)
+	f.pass()
+	f.clock.Add(15 * time.Second)
+	f.pass()
+	turn, _ := f.turn(m.TurnID)
+	if turn.Status != TurnSucceeded || !turn.Replied {
+		t.Fatalf("turn = %+v; want succeeded and replied", turn)
+	}
+	var body string
+	if err := f.d.Owner.QueryRow(f.ctx, `SELECT body FROM bot_messages WHERE turn_id = $1 AND role = 'bot'`, m.TurnID).Scan(&body); err != nil || body != reply {
+		t.Fatalf("posted body = %q (%v); want %q", body, err, reply)
+	}
+}

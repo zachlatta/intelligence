@@ -256,3 +256,74 @@ func TestEngineGateTestTimesOut(t *testing.T) {
 		t.Fatalf("a container bot's gate test: %v", err)
 	}
 }
+
+// bot_routine_status exposes quiet gate counts, gate error counts, consecutive gate errors and the
+// newest gate run; repeated gate errors alert the owner even when max_consecutive_failures is 0,
+// and a clean gate run clears the streak.
+func TestBotRoutineStatusGateMetricsAndRepeatedErrorAlert(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	f.bot(f.ann, "watch")
+	r, err := f.s.CreateRoutine(f.ctx, f.ann, owner, "watch", RoutineSpec{Name: str("Queue watch"), Instructions: str("Check queue."),
+		Every: str("15m"), GateCommand: str("./check"), MaxConsecutiveFailures: new(0)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	readStatus := func() (gateSkipped, gateErrors, consec int, lastAt *time.Time, lastStatus, lastErr string) {
+		t.Helper()
+		if err := f.d.Owner.QueryRow(f.ctx, `SELECT gate_skipped, gate_errors, consecutive_gate_errors, last_gate_at, last_gate_status, last_gate_error
+			FROM bot_routine_status WHERE id = $1`, r.ID).Scan(&gateSkipped, &gateErrors, &consec, &lastAt, &lastStatus, &lastErr); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+
+	// Two quiet gate runs: counted in gate_skipped, last_gate_at set, no errors.
+	for i := range 2 {
+		f.clock.Add(16 * time.Minute)
+		f.pass()
+		gates := f.commands(hostclient.BotGateRunKind)
+		f.finish(gates[i].ID, hostclient.CommandSucceeded, hostclient.CommandResult{Gate: &hostclient.BotGateResult{ValidJSON: true, Summary: "quiet"}}, "")
+	}
+	gs, ge, cg, lastAt, lastStatus, lastErr := readStatus()
+	if gs != 2 || ge != 0 || cg != 0 || lastAt == nil || lastStatus != "gate_skipped" || lastErr != "" {
+		t.Fatalf("after 2 quiet gates = (%d, %d, %d, %v, %q, %q)", gs, ge, cg, lastAt, lastStatus, lastErr)
+	}
+
+	// Four broken gate runs (nonzero exit, timeout, invalid output, nonzero exit):
+	// counted as gate_errors, visible in last_gate_status/last_gate_error, and alert once at 3 in a row.
+	broken := []*hostclient.BotGateResult{
+		{ExitCode: 2, Error: "gate exited 2", Stderr: "syntax error"},
+		{ExitCode: -1, Error: "gate command timed out after 30s"},
+		{ExitCode: 0, Error: "gate's last line is not a JSON object", Stdout: "not json"},
+		{ExitCode: 1, Error: "gate exited 1"},
+	}
+	for i, res := range broken {
+		f.clock.Add(16 * time.Minute)
+		f.pass()
+		gates := f.commands(hostclient.BotGateRunKind)
+		f.finish(gates[2+i].ID, hostclient.CommandSucceeded, hostclient.CommandResult{Gate: res}, "")
+		gs, ge, cg, lastAt, lastStatus, lastErr = readStatus()
+		if gs != 2 || ge != i+1 || cg != i+1 || lastAt == nil || lastStatus != "gate_failed" || lastErr == "" {
+			t.Fatalf("after broken gate %d = (%d, %d, %d, %v, %q, %q)", i+1, gs, ge, cg, lastAt, lastStatus, lastErr)
+		}
+		alerts := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1 AND kind = 'bot_alert'`, f.ann)
+		wantAlerts := 0
+		if i+1 >= gateErrorAlertAfter {
+			wantAlerts = 1
+		}
+		if alerts != wantAlerts {
+			t.Fatalf("after broken gate %d: alerts = %d, want %d", i+1, alerts, wantAlerts)
+		}
+	}
+
+	// A clean quiet gate clears consecutive_gate_errors and last_gate_error.
+	f.clock.Add(16 * time.Minute)
+	f.pass()
+	gates := f.commands(hostclient.BotGateRunKind)
+	f.finish(gates[len(gates)-1].ID, hostclient.CommandSucceeded, hostclient.CommandResult{Gate: &hostclient.BotGateResult{ValidJSON: true, Summary: "quiet again"}}, "")
+	gs, ge, cg, _, lastStatus, lastErr = readStatus()
+	if gs != 3 || ge != 4 || cg != 0 || lastStatus != "gate_skipped" || lastErr != "" {
+		t.Fatalf("after recovery quiet gate = (%d, %d, %d, %q, %q)", gs, ge, cg, lastStatus, lastErr)
+	}
+}
