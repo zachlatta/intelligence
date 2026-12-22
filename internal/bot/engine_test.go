@@ -367,6 +367,8 @@ func TestEngineAutoPausesARoutineAfterFailuresAndSaysSo(t *testing.T) {
 		f.finish(starts[i].ID, hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-bot", AgentID: fmt.Sprintf("agent-%d", i)}, "")
 		f.agent(fmt.Sprintf("agent-%d", i), "error", 1, "")
 		f.pass()
+		f.clock.Add(2 * time.Second)
+		f.pass()
 		f.landCollects()
 	}
 	var status, reason string

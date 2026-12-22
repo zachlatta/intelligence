@@ -231,7 +231,7 @@ func (e *Engine) settleGoalTurnTx(ctx context.Context, tx pgx.Tx, account int64,
 
 	pauseGoal := func(reason, eventKind, noticeMsg string) error {
 		if _, err := tx.Exec(ctx, `UPDATE bot_goals
-			SET status = 'paused', round_count = $2, stall_count = $3, pause_reason = $4, next_round_after = NULL, updated_at = $5
+			SET status = 'paused', round_count = $2, stall_count = $3, pause_reason = $4, pause_alerted_at = NULL, next_round_after = NULL, updated_at = $5
 			WHERE id = $1::uuid`, g.ID, g.RoundCount, g.StallCount, reason, now); err != nil {
 			return err
 		}
@@ -244,7 +244,7 @@ func (e *Engine) settleGoalTurnTx(ctx context.Context, tx pgx.Tx, account int64,
 		if err := goalNoteTx(ctx, tx, b, g, "Paused", noticeMsg, now); err != nil {
 			return err
 		}
-		p, err := noticeTx(ctx, tx, b, g.ThreadID, "bot_alert", b.Name+": goal paused", noticeMsg, UrgencyNormal, now)
+		p, err := tryGoalPausedAlertTx(ctx, tx, account, g.ID, g.BotID, g.ThreadID, noticeMsg, UrgencyNormal, now)
 		if err != nil {
 			return err
 		}

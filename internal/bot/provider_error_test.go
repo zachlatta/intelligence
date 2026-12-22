@@ -70,6 +70,10 @@ func TestDetectProviderErrorIgnoresNormalReplies(t *testing.T) {
 		{"claude narrative starting with api error", "claude", "API Error: the lock vendor returned 503 twice overnight. Both locks answer again now."},
 		{"claude narrative about refund limit", "claude", "You've hit your limit of 3 guest refunds this month, so I held this one for you."},
 		{"codex narrative about phone data usage limit", "codex", "You've hit your usage limit on the phone plan: 48 of 50 GB. Want me to top it up?"},
+		{"antigravity warning api error prose", "antigravity", "⚠ API error: the lock vendor returned 503 twice overnight. Both locks answer again now."},
+		{"codex phone plan resets in prose", "codex", "You've hit your usage limit on the phone plan: 48 of 50 GB. It resets in 3 days."},
+		{"claude could not reach vendor prose", "claude", "API Error: Could not reach the lock vendor overnight, retrying in the morning."},
+		{"claude 503 from vendor prose", "claude", "API Error: 503 from the lock vendor twice overnight, both locks answer now."},
 		{"long message starting with warning", "antigravity", "⚠ Summary of today's checks:\n" + strings.Repeat("All systems normal and verified. ", 35)},
 		{"empty", "claude", "   "},
 		{"heartbeat ok", "antigravity", "HEARTBEAT_OK"},
@@ -358,6 +362,8 @@ func TestEngineProviderErrorAfterReplyFailsAndRetriesWithContext(t *testing.T) {
 	}
 	f.agent("agent-1", "idle", 1, "API Error: Connection lost mid-response. The response above may be incomplete.")
 	f.pass()
+	f.clock.Add(2 * time.Second)
+	f.pass()
 
 	turn1, _ := f.turn(m.TurnID)
 	if turn1.Status != TurnFailed || !strings.Contains(turn1.Error, "Connection lost mid-response") {
@@ -539,5 +545,131 @@ func TestGoalProviderErrorUnifiedRetryPauseAndCheckpoint(t *testing.T) {
 	f.pass()
 	if n := f.count(`SELECT count(*) FROM bot_turns WHERE retry_of_turn_id = $1`, t3ID); n != 0 {
 		t.Fatalf("checkpointed turn queued %d duplicate retry turns, want 0", n)
+	}
+}
+
+// M1 (Pass 2): When agent status "error" arrives before the transcript syncs, the engine waits a
+// bounded settle window so the real provider error is captured and retried.
+func TestEngineAgentErrorWaitsForDelayedTranscript(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	b := f.bot(f.ann, "watch")
+	m, err := f.s.PostMessage(f.ctx, f.ann, owner, b.Slug, "", "Check status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.pass()
+	starts := f.commands(hostclient.BotTurnStartKind)
+	f.finish(starts[0].ID, hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-1", AgentID: "agent-1"}, "")
+	// Status "error" arrives before transcript entry.
+	f.agent("agent-1", "error", 0, "")
+	f.pass()
+	// Still settling (not prematurely failed as "its agent error").
+	if t1, _ := f.turn(m.TurnID); t1.Status != TurnRunning {
+		t.Fatalf("turn1 status before settle = %s, want running", t1.Status)
+	}
+	// Transcript arrives within settle window.
+	f.clock.Add(500 * time.Millisecond)
+	f.agent("agent-1", "error", 1, "[System Error] API error (attempt 1): UNAVAILABLE (code 503): The service is currently unavailable.")
+	f.pass()
+	t1, _ := f.turn(m.TurnID)
+	if t1.Status != TurnFailed || !strings.Contains(t1.Error, "UNAVAILABLE (code 503)") {
+		t.Fatalf("turn1 = %+v; want failed with UNAVAILABLE (code 503)", t1)
+	}
+	if n := f.count(`SELECT count(*) FROM bot_turns WHERE retry_of_turn_id = $1 AND status = 'queued'`, m.TurnID); n != 1 {
+		t.Fatalf("queued retry turns = %d, want 1", n)
+	}
+}
+
+// M2 (Pass 2): When a bot replies and goes idle, a provider error arriving shortly after within
+// the settle window still fails the turn and queues a retry.
+func TestEngineReplyThenDelayedProviderError(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	b := f.bot(f.ann, "helper")
+	m, err := f.s.PostMessage(f.ctx, f.ann, owner, b.Slug, "", "Check status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.pass()
+	starts := f.commands(hostclient.BotTurnStartKind)
+	f.finish(starts[0].ID, hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-1", AgentID: "agent-1"}, "")
+	if _, err := f.s.Reply(f.ctx, f.ann, "host-1", m.TurnID, "On it, checking now."); err != nil {
+		t.Fatal(err)
+	}
+	// Agent goes idle before error transcript entry arrives.
+	f.agent("agent-1", "idle", 0, "")
+	f.pass()
+	if t1, _ := f.turn(m.TurnID); t1.Status != TurnRunning {
+		t.Fatalf("turn1 status before settle = %s, want running", t1.Status)
+	}
+	// Error arrives shortly after, then settle completes.
+	f.clock.Add(500 * time.Millisecond)
+	f.agent("agent-1", "idle", 1, "API Error: Connection lost mid-response. The response above may be incomplete.")
+	f.clock.Add(time.Second)
+	f.pass()
+	t1, _ := f.turn(m.TurnID)
+	if t1.Status != TurnFailed || !strings.Contains(t1.Error, "Connection lost mid-response") {
+		t.Fatalf("turn1 = %+v; want failed with Connection lost mid-response", t1)
+	}
+	if n := f.count(`SELECT count(*) FROM bot_turns WHERE retry_of_turn_id = $1 AND status = 'queued'`, m.TurnID); n != 1 {
+		t.Fatalf("queued retry turns = %d, want 1", n)
+	}
+}
+
+// M3 (Pass 2): A goal that pauses in quiet hours delivers its pause alert once quiet hours end,
+// and never stamps retry_alerted_at when no alert was recorded.
+func TestGoalPausedInQuietHoursAlertsAfterQuietHours(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	b := f.bot(f.ann, "worker")
+	// Engine fixture starts at noon UTC; quiet hours 11:00-13:00 UTC.
+	if _, err := f.d.Owner.Exec(f.ctx, `UPDATE bots SET quiet_hours = '{"start":"11:00","end":"13:00","tz":"UTC"}'::jsonb WHERE id = $1`, b.ID); err != nil {
+		t.Fatal(err)
+	}
+	g, err := f.s.CreateGoal(f.ctx, f.ann, owner, b.Slug, CreateGoalInput{Title: "Sync report", Objective: "Run report", StallLimit: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.pass()
+	starts := f.commands(hostclient.BotTurnStartKind)
+	f.finish(starts[0].ID, hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-1", AgentID: "agent-1"}, "")
+	f.agent("agent-1", "idle", 1, "API Error: Connection lost mid-response. The response above may be incomplete.")
+	f.pass()
+	f.clock.Add(2 * time.Second)
+	f.pass()
+	collects := f.commands(hostclient.BotWorkspaceCollectKind)
+	f.finish(collects[0].ID, hostclient.CommandSucceeded, hostclient.CommandResult{BotFiles: &hostclient.BotFilesResult{}}, "")
+	f.clock.Add(time.Second)
+	f.pass()
+	starts = f.commands(hostclient.BotTurnStartKind)
+	retryID := startArgs(t, starts[1]).TurnID
+	f.finish(starts[1].ID, hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-1", AgentID: "agent-2"}, "")
+	f.agent("agent-2", "idle", 1, "API Error: Connection lost mid-response. The response above may be incomplete.")
+	f.pass()
+	f.clock.Add(2 * time.Second)
+	f.pass()
+
+	var gStatus string
+	var pauseAlerted, retryAlerted *time.Time
+	if err := f.d.Owner.QueryRow(f.ctx, `SELECT status, pause_alerted_at FROM bot_goals WHERE id = $1`, g.ID).Scan(&gStatus, &pauseAlerted); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.d.Owner.QueryRow(f.ctx, `SELECT retry_alerted_at FROM bot_turns WHERE id = $1`, retryID).Scan(&retryAlerted); err != nil {
+		t.Fatal(err)
+	}
+	if gStatus != GoalPaused || pauseAlerted != nil || retryAlerted != nil {
+		t.Fatalf("during quiet hours: status=%s pauseAlerted=%v retryAlerted=%v; want paused, nil, nil", gStatus, pauseAlerted, retryAlerted)
+	}
+	if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1 AND kind = 'bot_alert'`, f.ann); n != 0 {
+		t.Fatalf("alerts during quiet hours = %d, want 0", n)
+	}
+
+	// Advance past quiet hours: 1 goal-paused alert is delivered, and not duplicated.
+	f.clock.Add(65 * time.Minute)
+	f.pass()
+	f.pass()
+	if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1 AND kind = 'bot_alert'`, f.ann); n != 1 {
+		t.Fatalf("alerts after quiet hours = %d, want 1", n)
 	}
 }

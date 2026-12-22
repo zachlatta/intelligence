@@ -275,7 +275,11 @@ func (e *Engine) gated(ctx context.Context, commandID string, c commandRow) erro
 			if err != nil {
 				return nil, err
 			}
-			if p == nil && gateErrors >= gateErrorAlertAfter && alertedAt == nil {
+			var rStatus string
+			if err := tx.QueryRow(ctx, `SELECT status FROM bot_routines WHERE id = $1`, routineID).Scan(&rStatus); err != nil {
+				return nil, err
+			}
+			if p == nil && rStatus == RoutineActive && gateErrors >= gateErrorAlertAfter && alertedAt == nil {
 				p, err = tryGateErrorAlertTx(ctx, tx, account, routineID, botID, rName, gateErrors, failure, UrgencyNormal, now)
 				if err != nil {
 					return nil, err

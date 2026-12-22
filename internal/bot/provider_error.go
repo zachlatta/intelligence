@@ -28,7 +28,7 @@ var (
 			`(NOT_FOUND|UNAVAILABLE|INTERNAL|RESOURCE_EXHAUSTED|DEADLINE_EXCEEDED|PERMISSION_DENIED|UNAUTHENTICATED|INVALID_ARGUMENT|FAILED_PRECONDITION|ABORTED|CANCELLED) \(code \d+\):` +
 			`|agent executor error:` +
 			`|failed to construct executor:` +
-			`|API error(\s*\((attempt \d+|code \d+)\))?:` +
+			`|API error \(attempt \d+\):` +
 			`|Our servers are experiencing high traffic right now\b` +
 			`)`,
 	)
@@ -37,17 +37,13 @@ var (
 	// Claude CLI provider/API error shapes.
 	claudeAPIErrorRe = regexp.MustCompile(
 		`^API Error: (` +
-			`[45]\d\d\b` +
-			`|Connection lost\b` +
-			`|Your computer went to sleep\b` +
+			`[45]\d\d\s*(\{|"type"|(Bad Request|Unauthorized|Forbidden|Not Found|Too Many Requests|Internal Server Error|Bad Gateway|Service Unavailable|Gateway Timeout|Overloaded)\b)` +
+			`|Connection (lost|error|refused|reset)\b` +
+			`|Your computer went to sleep mid-response\b` +
 			`|Request timed out\b` +
-			`|terminated\b` +
+			`|terminated\.?$` +
 			`|Stream\b` +
-			`|Unable to connect\b` +
-			`|Cannot read\b` +
-			`|Failed to\b` +
-			`|Could not\b` +
-			`|Network error\b` +
+			`|Unable to connect to API\b` +
 			`|ECONN|ETIMEDOUT|ENOTFOUND|socket hang up|fetch failed` +
 			`)`,
 	)
@@ -60,7 +56,7 @@ var (
 	// Codex CLI provider/API error shapes.
 	codexStatusRe       = regexp.MustCompile(`^(stream error: )?unexpected status [45]\d\d\b`)
 	codexStreamDropRe   = regexp.MustCompile(`^stream disconnected before completion:`)
-	codexUsageLimitRe   = regexp.MustCompile(`(?i)^You've hit your usage limit(\.?$|\.\s*(try again|please try again|upgrade|to get more|resets)|.*(try again in|resets in|resets at|upgrade to ))`)
+	codexUsageLimitRe   = regexp.MustCompile(`(?i)^You've hit your usage limit(\.?$|\.\s*(try again|please try again|upgrade|to get more|resets)|\s+(for (this|the) (plan|model|window|period)|·))`)
 	codexQuotaExceedRe  = regexp.MustCompile(`^You exceeded your current quota\b`)
 	codexTokenRefreshRe = regexp.MustCompile(`^Your access token could not be refreshed\b`)
 )
@@ -252,12 +248,8 @@ func finishFailedRetryNoticeTx(ctx context.Context, tx pgx.Tx, account int64, t 
 		}
 	}
 	if t.Kind == "goal" || t.GoalID != nil {
-		// Goals alert once through settleGoalTurnTx when they pause.
-		if t.RetryOfTurnID != nil {
-			if _, err := tx.Exec(ctx, `UPDATE bot_turns SET retry_alerted_at = $2 WHERE id = $1`, t.ID, now); err != nil {
-				return nil, err
-			}
-		}
+		// Goals alert once through settleGoalTurnTx / bot_goals.pause_alerted_at when they pause;
+		// never stamp retry_alerted_at when no alert was recorded.
 		return p, nil
 	}
 	if p != nil {
@@ -335,9 +327,10 @@ func (e *Engine) alertPendingFailures(ctx context.Context) error {
 	now := e.Store.now()
 	var errs []error
 
-	// 1. Failed retry turns not yet alerted.
+	// 1. Failed retry turns not yet alerted (goals alert through bot_goals.pause_alerted_at).
 	trows, err := e.Store.DB.Query(ctx, `SELECT `+turnColumns+` FROM bot_turns
 		WHERE retry_of_turn_id IS NOT NULL AND status = 'failed' AND retry_alerted_at IS NULL
+		  AND kind <> 'goal' AND goal_id IS NULL
 		  AND finished_at > $1::timestamptz - interval '1 day'
 		ORDER BY finished_at LIMIT $2`, now, engineBatch)
 	if err != nil {
@@ -430,7 +423,144 @@ func (e *Engine) alertPendingFailures(ctx context.Context) error {
 		}
 	}
 
+	// 3. Auto-paused routines whose pause notice was held back by quiet hours.
+	prows, err := e.Store.DB.Query(ctx, `SELECT r.id::text, r.account_id, r.bot_id::text, r.name, r.consecutive_failures, r.updated_at
+		FROM bot_routines r JOIN bots b ON b.id = r.bot_id
+		WHERE r.status = 'auto_paused' AND r.pause_alerted_at IS NULL
+		  AND r.updated_at > $1::timestamptz - interval '7 days'
+		  AND b.deleted_at IS NULL
+		ORDER BY r.updated_at LIMIT $2`, now, engineBatch)
+	if err != nil {
+		return errors.Join(append(errs, err)...)
+	}
+	type pendingPausedRoutine struct {
+		id, botID, name string
+		account         int64
+		failures        int
+		updatedAt       time.Time
+	}
+	pausedRoutines, err := pgx.CollectRows(prows, func(r pgx.CollectableRow) (pendingPausedRoutine, error) {
+		var x pendingPausedRoutine
+		return x, r.Scan(&x.id, &x.account, &x.botID, &x.name, &x.failures, &x.updatedAt)
+	})
+	if err != nil {
+		return errors.Join(append(errs, err)...)
+	}
+	for _, r := range pausedRoutines {
+		if err := e.inTx(ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) {
+			var status string
+			var alerted *time.Time
+			var failures int
+			var updatedAt time.Time
+			err := tx.QueryRow(ctx, `SELECT status, pause_alerted_at, consecutive_failures, updated_at FROM bot_routines WHERE id = $1 FOR UPDATE`, r.id).
+				Scan(&status, &alerted, &failures, &updatedAt)
+			if errors.Is(err, pgx.ErrNoRows) || err != nil || status != RoutineAutoPaused || alerted != nil {
+				return nil, err
+			}
+			urgency := UrgencyNormal
+			if now.Sub(updatedAt) >= alertAfter {
+				if allDay, err := botAllDayQuietTx(ctx, tx, r.account, r.botID, now); err == nil && allDay {
+					urgency = UrgencyUrgent
+				}
+			}
+			p, err := tryRoutinePausedAlertTx(ctx, tx, r.account, r.id, r.botID, r.name, failures, urgency, now)
+			return addPending(nil, p), err
+		}); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	// 4. Auto-paused goals whose pause notice was held back by quiet hours.
+	grows, err := e.Store.DB.Query(ctx, `SELECT g.id::text, g.account_id, g.bot_id::text, g.thread_id::text, g.title, g.updated_at,
+			coalesce((SELECT e.summary FROM bot_goal_events e WHERE e.goal_id = g.id AND e.kind IN ('stalled', 'paused') ORDER BY e.id DESC LIMIT 1), '')
+		FROM bot_goals g JOIN bots b ON b.id = g.bot_id
+		WHERE g.status = 'paused' AND g.pause_reason IN ('turn_failed', 'stalled', 'max_rounds_reached')
+		  AND g.pause_alerted_at IS NULL
+		  AND g.updated_at > $1::timestamptz - interval '7 days'
+		  AND b.deleted_at IS NULL
+		ORDER BY g.updated_at LIMIT $2`, now, engineBatch)
+	if err != nil {
+		return errors.Join(append(errs, err)...)
+	}
+	type pendingPausedGoal struct {
+		id, botID, threadID, title, summary string
+		account                             int64
+		updatedAt                           time.Time
+	}
+	pausedGoals, err := pgx.CollectRows(grows, func(r pgx.CollectableRow) (pendingPausedGoal, error) {
+		var x pendingPausedGoal
+		return x, r.Scan(&x.id, &x.account, &x.botID, &x.threadID, &x.title, &x.updatedAt, &x.summary)
+	})
+	if err != nil {
+		return errors.Join(append(errs, err)...)
+	}
+	for _, g := range pausedGoals {
+		if err := e.inTx(ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) {
+			var status string
+			var alerted *time.Time
+			var updatedAt time.Time
+			err := tx.QueryRow(ctx, `SELECT status, pause_alerted_at, updated_at FROM bot_goals WHERE id = $1::uuid FOR UPDATE`, g.id).
+				Scan(&status, &alerted, &updatedAt)
+			if errors.Is(err, pgx.ErrNoRows) || err != nil || status != GoalPaused || alerted != nil {
+				return nil, err
+			}
+			urgency := UrgencyNormal
+			if now.Sub(updatedAt) >= alertAfter {
+				if allDay, err := botAllDayQuietTx(ctx, tx, g.account, g.botID, now); err == nil && allDay {
+					urgency = UrgencyUrgent
+				}
+			}
+			msg := g.summary
+			if msg == "" {
+				msg = fmt.Sprintf("Paused goal %q after repeated failures.", g.title)
+			}
+			p, err := tryGoalPausedAlertTx(ctx, tx, g.account, g.id, g.botID, g.threadID, msg, urgency, now)
+			return addPending(nil, p), err
+		}); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
 	return errors.Join(errs...)
+}
+
+// tryRoutinePausedAlertTx tries to deliver a routine auto-pause alert and sets pause_alerted_at
+// only when the notice is actually recorded (or when the bot never notifies).
+func tryRoutinePausedAlertTx(ctx context.Context, tx pgx.Tx, account int64, routineID, botID, name string, failures int, urgency string, now time.Time) (*pending, error) {
+	b, err := loadBot(ctx, tx, account, botID, false)
+	if err != nil {
+		return nil, err
+	}
+	if !passes(b.NotifyPolicy, UrgencyUrgent) {
+		_, err := tx.Exec(ctx, `UPDATE bot_routines SET pause_alerted_at = $2 WHERE id = $1`, routineID, now)
+		return nil, err
+	}
+	p, err := noticeTx(ctx, tx, b, "", "bot_routine_paused", b.Name+": routine paused",
+		fmt.Sprintf("%q failed %d times in a row and paused itself. Fix it, then resume it.", name, failures), urgency, now)
+	if err != nil || p == nil {
+		return nil, err
+	}
+	_, err = tx.Exec(ctx, `UPDATE bot_routines SET pause_alerted_at = $2 WHERE id = $1`, routineID, now)
+	return p, err
+}
+
+// tryGoalPausedAlertTx tries to deliver a goal auto-pause alert and sets pause_alerted_at only
+// when the notice is actually recorded (or when the bot never notifies).
+func tryGoalPausedAlertTx(ctx context.Context, tx pgx.Tx, account int64, goalID, botID, threadID, noticeMsg, urgency string, now time.Time) (*pending, error) {
+	b, err := loadBotAny(ctx, tx, account, botID)
+	if err != nil {
+		return nil, err
+	}
+	if !passes(b.NotifyPolicy, UrgencyUrgent) {
+		_, err := tx.Exec(ctx, `UPDATE bot_goals SET pause_alerted_at = $2 WHERE id = $1::uuid`, goalID, now)
+		return nil, err
+	}
+	p, err := noticeTx(ctx, tx, b, threadID, "bot_alert", b.Name+": goal paused", noticeMsg, urgency, now)
+	if err != nil || p == nil {
+		return nil, err
+	}
+	_, err = tx.Exec(ctx, `UPDATE bot_goals SET pause_alerted_at = $2 WHERE id = $1::uuid`, goalID, now)
+	return p, err
 }
 
 // botAllDayQuietTx reports whether botID's quiet hours cover the entire day (both now and 12h later).

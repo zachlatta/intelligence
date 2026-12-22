@@ -369,3 +369,45 @@ func TestGateErrorAlertDeliveredAfterQuietHours(t *testing.T) {
 		t.Fatalf("alerts after extra error post-quiet = %d, want 1", n)
 	}
 }
+
+// M3 (Pass 2): A routine with default max_consecutive_failures (3) that auto-pauses on its 3rd
+// gate error during quiet hours delivers its pause alert once quiet hours end.
+func TestDefaultAutoPausedRoutineAlertsAfterQuietHours(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	b := f.bot(f.ann, "watch")
+	// Engine fixture starts at noon UTC; quiet hours 11:00-14:00 UTC.
+	if _, err := f.d.Owner.Exec(f.ctx, `UPDATE bots SET quiet_hours = '{"start":"11:00","end":"14:00","tz":"UTC"}'::jsonb WHERE id = $1`, b.ID); err != nil {
+		t.Fatal(err)
+	}
+	// Default max_consecutive_failures is 3.
+	r, err := f.s.CreateRoutine(f.ctx, f.ann, owner, "watch", RoutineSpec{Name: str("Default watch"), Instructions: str("Check."),
+		Every: str("15m"), GateCommand: str("./check")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3 {
+		f.clock.Add(16 * time.Minute)
+		f.pass()
+		gates := f.commands(hostclient.BotGateRunKind)
+		f.finish(gates[i].ID, hostclient.CommandSucceeded, hostclient.CommandResult{Gate: &hostclient.BotGateResult{ExitCode: 2, Error: "gate exited 2"}}, "")
+	}
+	var status string
+	var pauseAlerted *time.Time
+	if err := f.d.Owner.QueryRow(f.ctx, `SELECT status, pause_alerted_at FROM bot_routines WHERE id = $1`, r.ID).Scan(&status, &pauseAlerted); err != nil {
+		t.Fatal(err)
+	}
+	if status != RoutineAutoPaused || pauseAlerted != nil {
+		t.Fatalf("during quiet hours: status=%s pauseAlerted=%v; want auto_paused, nil", status, pauseAlerted)
+	}
+	if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1`, f.ann); n != 0 {
+		t.Fatalf("alerts during quiet hours = %d, want 0", n)
+	}
+	// Advance past quiet hours: pause alert is delivered once.
+	f.clock.Add(90 * time.Minute)
+	f.pass()
+	f.pass()
+	if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1 AND kind = 'bot_routine_paused'`, f.ann); n != 1 {
+		t.Fatalf("pause alerts after quiet hours = %d, want 1", n)
+	}
+}

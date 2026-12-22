@@ -445,6 +445,8 @@ func routineFailedTx(ctx context.Context, tx pgx.Tx, id string, now time.Time) (
 				THEN 'paused after ' || (r.consecutive_failures + 1) || ' failed turns in a row' ELSE r.status_reason END,
 			next_at = CASE WHEN r.status = 'active' AND r.max_consecutive_failures > 0 AND r.consecutive_failures + 1 >= r.max_consecutive_failures
 				THEN NULL ELSE r.next_at END,
+			pause_alerted_at = CASE WHEN r.status = 'active' AND r.max_consecutive_failures > 0 AND r.consecutive_failures + 1 >= r.max_consecutive_failures
+				THEN NULL ELSE r.pause_alerted_at END,
 			updated_at = $2
 		FROM old WHERE r.id = $1
 		RETURNING old.status, r.status, r.name, r.bot_id::text, r.account_id, r.consecutive_failures`, id, now).
@@ -455,12 +457,7 @@ func routineFailedTx(ctx context.Context, tx pgx.Tx, id string, now time.Time) (
 	if err != nil || before == after || after != RoutineAutoPaused {
 		return nil, err
 	}
-	b, err := loadBot(ctx, tx, account, botID, false)
-	if err != nil {
-		return nil, err
-	}
-	return noticeTx(ctx, tx, b, "", "bot_routine_paused", b.Name+": routine paused",
-		fmt.Sprintf("%q failed %d times in a row and paused itself. Fix it, then resume it.", name, failures), UrgencyNormal, now)
+	return tryRoutinePausedAlertTx(ctx, tx, account, id, botID, name, failures, UrgencyNormal, now)
 }
 
 // failTurnTx ends turn id as failed with why, counting it against its routine.
@@ -1168,7 +1165,7 @@ func (e *Engine) reconcileOne(ctx context.Context, x running, now time.Time) err
 		}
 		return fail("its agent is gone")
 	case x.agentStatus == "error":
-		return e.failAgentError(ctx, x.account, x.id)
+		return e.failAgentError(ctx, x.account, x.id, x.idleSince)
 	case x.agentStatus == "closed":
 		return fail("its agent " + x.agentStatus)
 	case x.agentStatus != "idle":
@@ -1191,12 +1188,9 @@ func (e *Engine) reconcileOne(ctx context.Context, x running, now time.Time) err
 		e.wakeIn(idlePoll) // its answer may be in a transcript still on its way
 		return nil
 	}
-	// It replied or kept quiet itself: it is over the moment its agent idles. Otherwise its final
-	// answer is read once its agent has been idle for Settle, so a last transcript entry arrives.
+	// Wait Settle after the agent goes idle (even if it already replied or went quiet) so a
+	// trailing transcript entry — including a provider error — has time to arrive before finalizing.
 	settle := e.settle()
-	if x.replied || x.outcome != "" {
-		settle = 0
-	}
 	switch {
 	case settle > 0 && x.idleSince == nil:
 		e.wakeIn(settle)
@@ -1211,11 +1205,12 @@ func (e *Engine) reconcileOne(ctx context.Context, x running, now time.Time) err
 
 // failAgentError ends a running turn whose agent transitioned to Paseo's "error" status: when its
 // transcript ends in a provider/API error, it records that real error and runs the one-time retry
-// path; otherwise it fails the turn with "its agent error" as before.
-func (e *Engine) failAgentError(ctx context.Context, account int64, id string) error {
-	var kick bool
+// path immediately; otherwise it waits up to Settle for the transcript to arrive before falling
+// back to "its agent error".
+func (e *Engine) failAgentError(ctx context.Context, account int64, id string, idleSince *time.Time) error {
+	var kick, settled bool
 	err := e.inTx(ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) {
-		kick = false
+		kick, settled = false, false
 		t, err := lockTurn(ctx, tx, account, id)
 		if err != nil || t.Status != TurnRunning {
 			return nil, err
@@ -1227,14 +1222,26 @@ func (e *Engine) failAgentError(ctx context.Context, account int64, id string) e
 			}
 			if msg, ok := DetectProviderError(t.Provider, text); ok {
 				retried, p, err := providerErrorFailedTx(ctx, tx, account, t, msg, now)
-				kick = retried
+				kick, settled = retried, true
 				return addPending(nil, p), err
 			}
 		}
+		if settle := e.settle(); settle > 0 {
+			if idleSince == nil {
+				e.wakeIn(settle)
+				_, err := tx.Exec(ctx, `UPDATE bot_turns SET idle_since = $2 WHERE id = $1 AND status = 'running'`, t.ID, now)
+				return nil, err
+			}
+			if now.Sub(*idleSince) < settle {
+				e.wakeIn(settle - now.Sub(*idleSince))
+				return nil, nil
+			}
+		}
+		settled = true
 		p, err := failTurnTx(ctx, tx, account, t.ID, "its agent error", now)
 		return addPending(nil, p), err
 	})
-	if err != nil {
+	if err != nil || !settled {
 		return err
 	}
 	if kick {

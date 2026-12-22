@@ -13,10 +13,17 @@ COMMENT ON COLUMN bot_turns.retry_alerted_at IS 'When the owner was alerted that
 
 ALTER TABLE bot_routines
     ADD COLUMN consecutive_gate_errors integer NOT NULL DEFAULT 0,
-    ADD COLUMN gate_error_alerted_at   timestamptz;
+    ADD COLUMN gate_error_alerted_at   timestamptz,
+    ADD COLUMN pause_alerted_at        timestamptz;
 
 COMMENT ON COLUMN bot_routines.consecutive_gate_errors IS 'Consecutive gate errors (nonzero exit, timeout or invalid output); reset when the gate runs cleanly';
 COMMENT ON COLUMN bot_routines.gate_error_alerted_at IS 'When the owner was alerted of the current streak of gate errors; NULL until alerted or once the gate runs cleanly';
+COMMENT ON COLUMN bot_routines.pause_alerted_at IS 'When the owner was alerted that this routine auto-paused; NULL until alerted or once resumed';
+
+ALTER TABLE bot_goals
+    ADD COLUMN pause_alerted_at timestamptz;
+
+COMMENT ON COLUMN bot_goals.pause_alerted_at IS 'When the owner was alerted that this goal auto-paused; NULL until alerted or once resumed';
 
 CREATE OR REPLACE VIEW bot_routine_status WITH (security_invoker = true) AS
 SELECT r.id,
