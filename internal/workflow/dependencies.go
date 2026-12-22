@@ -557,6 +557,19 @@ func (e *Engine) releaseDependentRunTx(ctx context.Context, tx pgx.Tx, r run, ov
 	if err != nil {
 		return err
 	}
+	// Any other run leaves a burst devbox it may not use before it can start there.
+	left, hold, err := e.offDevbox(ctx, tx, r)
+	if err != nil {
+		return err
+	}
+	if left {
+		if d.Project.Mode == ProjectMap && d.Project.TreeSource != nil {
+			return nil // its routes are read on the new host first: the next pass releases it
+		}
+		if r, err = scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.id = $1", r.ID)); err != nil {
+			return err
+		}
+	}
 	if err := ownsHost(ctx, tx, r.Account, r.Host); err != nil {
 		return failStart(err.Error())
 	}
@@ -660,6 +673,9 @@ func (e *Engine) releaseDependentRunTx(ctx context.Context, tx pgx.Tx, r run, ov
 	why, err := catalogReason(ctx, tx, r.Host, r.Def.normalized().modelNeeds(!selected))
 	if err != nil {
 		return err
+	}
+	if hold != "" {
+		why = hold
 	}
 	var admitReason string
 	switch {

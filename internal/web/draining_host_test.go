@@ -29,6 +29,7 @@ func TestDrainingHostRefusesNewRunsAndRetries(t *testing.T) {
 	}
 
 	wf := fixedWorkflow(t, h)
+	allowOnBoxes(t, d, wf, "host-1", "/w/app")
 	run := startRun(t, h, wf, "Do work on draining host")
 	if s := runField(t, h, run, "status"); s != "queued" {
 		t.Fatalf("a run for a draining host should queue, got status %v", s)
@@ -42,7 +43,9 @@ func TestDrainingHostRefusesNewRunsAndRetries(t *testing.T) {
 	immediate := workflow.Starting
 	immediate.Project = workflow.Project{Mode: workflow.ProjectFixed, Directory: "/w/app"}
 	immediate.Priority = workflow.PriorityImmediate
-	urgent := startRun(t, h, createWorkflow(t, h, immediate), "Urgent work")
+	urgentWF := createWorkflow(t, h, immediate)
+	allowOnBoxes(t, d, urgentWF, "host-1", "/w/app")
+	urgent := startRun(t, h, urgentWF, "Urgent work")
 	if s := runField(t, h, urgent, "status"); s != "queued" {
 		t.Fatalf("an immediate run for a draining host should queue too, got %v", s)
 	}

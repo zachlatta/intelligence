@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"slices"
 	"strings"
 	"time"
 
@@ -65,10 +64,12 @@ func (e *Engine) RetryRun(ctx context.Context, account int64, runID string) (str
 		if hostChosen { // a run's host never changes: its retry goes where it went
 			host = runHost
 		}
-		if host != "" {
-			if err := lockQueue(ctx, tx, host); err != nil {
-				return err
-			}
+		hosts, err := retryQueues(ctx, tx, account, []string{host})
+		if err != nil {
+			return err
+		}
+		if err := lockQueues(ctx, tx, hosts...); err != nil {
+			return err
 		}
 		r, err := e.lockRun(ctx, tx, account, runID)
 		if err != nil {
@@ -90,6 +91,19 @@ func (e *Engine) RetryRun(ctx context.Context, account int64, runID string) (str
 		flushPushes()
 	}
 	return newID, err
+}
+
+// retryQueues are the hosts whose queues a retry on one of hosts may join: those, and when one is a
+// burst devbox, any permanent host of the account's, where newRunHost may send the retry instead.
+func retryQueues(ctx context.Context, tx pgx.Tx, account int64, hosts []string) ([]string, error) {
+	rows, err := tx.Query(ctx, `SELECT h FROM unnest($2::text[]) h WHERE h <> ''
+		UNION SELECT k.host FROM host_keys k JOIN hosts p ON p.name = k.host
+		WHERE k.account_id = $1 AND NOT p.ephemeral AND p.archived_at IS NULL
+		  AND EXISTS (SELECT 1 FROM hosts b WHERE b.name = ANY($2::text[]) AND b.ephemeral)`, account, hosts)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
 }
 
 // retryRefusal says why a run may not be retried, or nil: only a failed run may be, and only once,
@@ -129,6 +143,15 @@ func (e *Engine) retryRunLocked(ctx context.Context, tx pgx.Tx, account int64, f
 	), r.orchestrator_provider, r.orchestrator_model, r.orchestrator_thinking
 	FROM workflow_runs r WHERE r.id = $1`, failed.ID).Scan(&failedSummary, &ov.Provider, &ov.Model, &ov.Thinking); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return "", err
+	}
+	// Someone who put the failed run on its burst devbox by name put its retry there too, unless the
+	// box turned out to lack a login; otherwise the retry goes there only if it may (newRunHost).
+	var accepted bool
+	if err := tx.QueryRow(ctx, "SELECT burst_accepted_at IS NOT NULL AND burst_barred <> 'returned' FROM workflow_runs WHERE id = $1", failed.ID).Scan(&accepted); err != nil {
+		return "", err
+	}
+	if accepted {
+		ctx = WithDevboxAccepted(ctx)
 	}
 	retryCtx := withRetryOf(WithInitialSummary(ctx, normalizeProposalSummary(failedSummary)), failed.ID)
 	if !ov.IsZero() {
@@ -189,11 +212,11 @@ func (e *Engine) retryFailedRunsForWorkflow(ctx context.Context, tx pgx.Tx, acco
 	if host != "" {
 		hosts = append(hosts, host)
 	}
-	slices.Sort(hosts)
-	for _, h := range slices.Compact(hosts) {
-		if err := lockQueue(ctx, tx, h); err != nil {
-			return err
-		}
+	if hosts, err = retryQueues(ctx, tx, account, hosts); err != nil {
+		return err
+	}
+	if err := lockQueues(ctx, tx, hosts...); err != nil {
+		return err
 	}
 	rows, err := tx.Query(ctx, `SELECT r.id::text
 		FROM workflow_runs r

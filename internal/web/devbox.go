@@ -16,6 +16,8 @@ func (a *app) devboxRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/devbox/proposals/{id}/approve", a.write(a.devboxProposalApprove))
 	mux.HandleFunc("POST /api/devbox/proposals/{id}/deny", a.write(a.devboxProposalDeny))
 	mux.HandleFunc("POST /api/devbox/quote-defaults", a.write(a.devboxQuoteDefaultsSave))
+	mux.HandleFunc("POST /api/devbox/allowed-work", a.write(a.devboxAllowWork))
+	mux.HandleFunc("DELETE /api/devbox/allowed-work/{workflow}/{owner}/{name}", a.write(a.devboxDisallowWork))
 	mux.HandleFunc("GET /api/devboxes", a.read(a.devboxesGet))
 	mux.HandleFunc("GET /api/devboxes/stream", a.read(a.devboxesStream))
 	mux.HandleFunc("POST /api/devboxes/{id}/repos", a.devboxAddRepoRoute)

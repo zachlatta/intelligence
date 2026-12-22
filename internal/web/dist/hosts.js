@@ -68,6 +68,13 @@
   function verifyDevbox(idOrHost) {
     return fetchJSON("POST", `/api/devboxes/${encodeURIComponent(idOrHost)}/verify`, {}, OPTS);
   }
+  async function allowDevboxWork(req) {
+    await fetchJSON("POST", "/api/devbox/allowed-work", req, OPTS);
+  }
+  async function disallowDevboxWork(workflowId, repository) {
+    const path = [workflowId, ...repository.split("/")].map(encodeURIComponent).join("/");
+    await fetchJSON("DELETE", `/api/devbox/allowed-work/${path}`, undefined, OPTS);
+  }
   function proposeDevbox(req = {}) {
     return fetchJSON("POST", "/api/devbox/proposals", req, OPTS);
   }
@@ -79,6 +86,47 @@
   }
   async function denyDevboxProposal(proposalId) {
     await fetchJSON("POST", `/api/devbox/proposals/${encodeURIComponent(proposalId)}/deny`, {}, OPTS);
+  }
+
+  // internal/web/ts/hosts/devbox_work.ts
+  function mountDevboxWork(section) {
+    const panel = section.querySelector("#devbox-work");
+    if (!panel)
+      return;
+    const error = panel.querySelector("[data-devbox-work-error]");
+    const change = async (button, save) => {
+      if (button?.disabled)
+        return;
+      if (button)
+        button.disabled = true;
+      if (error)
+        error.hidden = true;
+      try {
+        await save();
+        location.reload();
+      } catch (e) {
+        if (error) {
+          error.textContent = e instanceof Error ? e.message : String(e);
+          error.hidden = false;
+        }
+        if (button)
+          button.disabled = false;
+      }
+    };
+    panel.addEventListener("click", (e) => {
+      const target = e.target;
+      const button = target?.closest("button[data-devbox-disallow]");
+      if (!button)
+        return;
+      change(button, () => disallowDevboxWork(button.dataset.devboxDisallow ?? "", button.dataset.repository ?? ""));
+    });
+    const form = panel.querySelector("form[data-devbox-allow]");
+    form?.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const workflowId = form.querySelector("[name=workflow]")?.value ?? "";
+      const repository = (form.querySelector("[name=repository]")?.value ?? "").trim();
+      change(form.querySelector("button[type=submit]"), () => allowDevboxWork({ workflowId, repository }));
+    });
   }
 
   // internal/web/ts/api/sse.ts
@@ -879,6 +927,7 @@
   var devboxes = document.getElementById("devboxes");
   if (devboxes) {
     mountDevboxes(devboxes);
+    mountDevboxWork(devboxes);
     if (location.hash === "#devboxes") {
       const seen = new MutationObserver(() => {
         if (!devboxes.hidden) {

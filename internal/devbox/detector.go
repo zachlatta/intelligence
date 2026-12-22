@@ -703,18 +703,25 @@ func (d *Detector) checkGuards(ctx context.Context, q queryRunner, accountID int
 	return nil
 }
 
-// queuedRuns is the account's unlaunched queued paseo runs on primary hosts, oldest first: a V2
-// container run is not Paseo queue pressure.
+// queuedRuns is the account's unlaunched queued paseo runs on primary hosts that a burst devbox may
+// take (devbox_allows, over the directories the queue would ask about: workflow.runPlacementRepos),
+// oldest first: a run that will never move to a box is no reason for one, and neither is a V2
+// container run.
 func (d *Detector) queuedRuns(ctx context.Context, q queryRunner, accountID int64) ([]queuedCandidate, error) {
 	rows, err := q.Query(ctx, `SELECT r.id::text, r.host, coalesce(r.moved_at, r.created_at)
 		FROM workflow_runs r
 		JOIN hosts h ON h.name = r.host
+		JOIN workflow_versions v ON v.workflow_id = r.workflow_id AND v.version = r.version
 		WHERE r.account_id = $1
 		  AND r.status = 'queued' AND r.runtime = 'paseo'
 		  AND NOT r.start_retry_queued AND r.start_retry_at IS NULL
 		  AND r.launched_at IS NULL AND r.resume_queued_at IS NULL
 		  AND r.workspace_id = '' AND NOT r.started_by_hand
 		  AND NOT h.ephemeral
+		  AND devbox_allows(r.account_id, r.workflow_id, r.id, ARRAY(SELECT DISTINCT btrim(d) FROM unnest(ARRAY[
+			CASE WHEN v.definition->'project'->>'mode' = 'fixed' THEN v.definition->'project'->>'directory' END,
+			r.requested_repo, CASE WHEN r.project_selected THEN r.repo END,
+			v.definition->'project'->'treeSource'->>'directory']) d WHERE btrim(coalesce(d, '')) <> ''))
 		ORDER BY coalesce(r.moved_at, r.created_at) ASC, r.id ASC`, accountID)
 	if err != nil {
 		return nil, err
@@ -1154,9 +1161,9 @@ func queuedWorkRepos(ctx context.Context, tx queryRunner, accountID int64, runID
 		return NormalizeRepoSpecs(raw)
 	}
 
-	// Also include the account's pending run proposals, oldest first.
+	// Also include the account's pending run proposals, oldest first, that a box could take.
 	rows, err := tx.Query(ctx, `SELECT coalesce(nullif(p.host, ''), coalesce(v.definition->>'host', '')),
-		coalesce(p.repo, ''), coalesce(p.input, ''),
+		coalesce(p.repo, ''), coalesce(p.input, ''), p.workflow_id::text,
 		coalesce(CASE WHEN v.definition->'project'->>'mode' = 'fixed' THEN v.definition->'project'->>'directory' ELSE '' END, '')
 		FROM workflow_proposals p
 		LEFT JOIN workflows w ON w.id = p.workflow_id
@@ -1166,24 +1173,24 @@ func queuedWorkRepos(ctx context.Context, tx queryRunner, accountID int64, runID
 	if err != nil {
 		return nil, err
 	}
-	for rows.Next() {
-		var host, repo, input, fixedDir string
-		if err := rows.Scan(&host, &repo, &input, &fixedDir); err != nil {
-			rows.Close()
+	type proposed struct{ host, workflow, dir string }
+	pending, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (p proposed, err error) {
+		var repo, input, fixedDir string
+		err = row.Scan(&p.host, &repo, &input, &p.workflow, &fixedDir)
+		p.dir = strings.TrimSpace(cmp.Or(repo, fixedDir, extractInputRepoPrefix(input)))
+		return p, err
+	})
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range pending {
+		var ok bool
+		if err := tx.QueryRow(ctx, "SELECT devbox_allows($1, $2, NULL, ARRAY[$3])", accountID, p.workflow, p.dir).Scan(&ok); err != nil {
 			return nil, err
 		}
-		switch {
-		case repo != "":
-			addCandidate(host, repo)
-		case fixedDir != "":
-			addCandidate(host, fixedDir)
-		default:
-			addCandidate(host, extractInputRepoPrefix(input))
+		if ok {
+			addCandidate(p.host, p.dir)
 		}
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return nil, err
 	}
 	return NormalizeRepoSpecs(raw)
 }

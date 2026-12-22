@@ -1,11 +1,13 @@
 // Hosts page (/hosts): the live Devboxes section, sign-out, per-host admission overrides, and live
 // tree refresh.
 
+import { mountDevboxWork } from "./hosts/devbox_work";
 import { mountDevboxes } from "./hosts/devboxes";
 
 const devboxes = document.getElementById("devboxes");
 if (devboxes) {
   mountDevboxes(devboxes);
+  mountDevboxWork(devboxes);
   // The section is hidden until its first event, so a link to /hosts#devboxes (the hard-cap
   // warning, the ephemeral badge) scrolls to it once it shows.
   if (location.hash === "#devboxes") {

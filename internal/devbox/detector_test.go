@@ -37,11 +37,11 @@ func TestDetectorDoesNotProposeBelowThreshold(t *testing.T) {
 
 	// 1 run queued 9 min ago (< 10 min threshold) and 1 run queued 4 min ago (< 5 min threshold):
 	// count(>=5m) = 1 (< 2) and count(>=10m) = 0 (< 1).
-	f.insertRun("seed-host", "queued", now.Add(-9*time.Minute))
-	f.insertRun("seed-host", "queued", now.Add(-4*time.Minute))
+	f.queueForBox(now.Add(-9 * time.Minute))
+	f.queueForBox(now.Add(-4 * time.Minute))
 	// A running run and a launched run should never count toward queue pressure.
 	f.insertRun("seed-host", "running", now.Add(-20*time.Minute))
-	launchedID := f.insertRun("seed-host", "queued", now.Add(-20*time.Minute))
+	launchedID := f.queueForBox(now.Add(-20 * time.Minute))
 	f.exec(`UPDATE workflow_runs SET launched_at = $2 WHERE id = $1`, launchedID, now.Add(-15*time.Minute))
 
 	// A run queued on an ephemeral host should not trigger primary-host detection.
@@ -69,8 +69,8 @@ func TestDetectorProposesOnTwoRunsFiveMinAndPushes(t *testing.T) {
 	push := &fakePush{}
 	_, det := newTestDetector(f, fake, push, &now)
 
-	r1 := f.insertRun("seed-host", "queued", now.Add(-6*time.Minute))
-	r2 := f.insertRun("seed-host", "queued", now.Add(-5*time.Minute))
+	r1 := f.queueForBox(now.Add(-6 * time.Minute))
+	r2 := f.queueForBox(now.Add(-5 * time.Minute))
 
 	props, err := det.Detect(context.Background())
 	if err != nil {
@@ -123,7 +123,7 @@ func TestDetectorProposesOnOneRunTenMin(t *testing.T) {
 	push := &fakePush{}
 	_, det := newTestDetector(f, fake, push, &now)
 
-	f.insertRun("seed-host", "queued", now.Add(-10*time.Minute))
+	f.queueForBox(now.Add(-10 * time.Minute))
 
 	props, err := det.Detect(context.Background())
 	if err != nil {
@@ -145,7 +145,7 @@ func TestDetectorRespectsMaxActiveBoxesAndBudget(t *testing.T) {
 	push := &fakePush{}
 	rec, det := newTestDetector(f, fake, push, &now)
 
-	f.insertRun("seed-host", "queued", now.Add(-12*time.Minute))
+	f.queueForBox(now.Add(-12 * time.Minute))
 
 	// Provision 1 active box -> default MaxActiveBoxes=1 blocks proposing.
 	if _, err := rec.Provision(context.Background(), f.accountID, "devbox-active-1", fake.DefaultSpec, devbox.ProvisionOpts{}); err != nil {
@@ -191,7 +191,7 @@ func TestDetectorApproveAndDenyProposal(t *testing.T) {
 	push := &fakePush{}
 	_, det := newTestDetector(f, fake, push, &now)
 
-	f.insertRun("seed-host", "queued", now.Add(-15*time.Minute))
+	f.queueForBox(now.Add(-15 * time.Minute))
 	props, err := det.Detect(context.Background())
 	if err != nil || len(props) != 1 {
 		t.Fatalf("Detect: %v, len=%d", err, len(props))
@@ -280,7 +280,7 @@ func TestDetectorNamesTheBoxWithTheConfiguredPrefix(t *testing.T) {
 	_, det := newTestDetector(f, fake, &fakePush{}, &now)
 	det.HostNamePrefix = "zrl-devbox"
 
-	f.insertRun("seed-host", "queued", now.Add(-15*time.Minute))
+	f.queueForBox(now.Add(-15 * time.Minute))
 	props, err := det.Detect(context.Background())
 	if err != nil || len(props) != 1 {
 		t.Fatalf("Detect: %v, len=%d", err, len(props))
@@ -312,7 +312,7 @@ func TestDetectorHonorsDenialUntilCooldownOrNewRuns(t *testing.T) {
 	_, det := newTestDetector(f, fake, push, &now)
 	det.DenyCooldown = 30 * time.Minute
 
-	f.insertRun("seed-host", "queued", now.Add(-12*time.Minute))
+	f.queueForBox(now.Add(-12 * time.Minute))
 	props, err := det.Detect(context.Background())
 	if err != nil || len(props) != 1 {
 		t.Fatalf("initial Detect: err=%v len=%d", err, len(props))
@@ -332,7 +332,7 @@ func TestDetectorHonorsDenialUntilCooldownOrNewRuns(t *testing.T) {
 	}
 
 	// 2. A genuinely new queued run that itself meets the threshold (10m wait) DOES propose.
-	f.insertRun("seed-host", "queued", now.Add(-10*time.Minute))
+	f.queueForBox(now.Add(-10 * time.Minute))
 	props2, err := det.Detect(context.Background())
 	if err != nil || len(props2) != 1 {
 		t.Fatalf("Detect with new qualifying run: err=%v len=%d, want 1", err, len(props2))

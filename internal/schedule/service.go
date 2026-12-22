@@ -406,6 +406,11 @@ func (s *Service) check(ctx context.Context, q pgx.Tx, account int64, sc *Schedu
 		if !ok {
 			return bad("host %s is not one of this account's hosts", sc.Host)
 		}
+		if box, err := workflow.IsDevbox(ctx, q, sc.Host); err != nil {
+			return err
+		} else if box {
+			return bad("%v", workflow.ScheduleOnDevbox(sc.Host))
+		}
 	}
 	sc.Repo = strings.TrimSpace(sc.Repo)
 	sc.Provider, sc.Model, sc.Thinking = strings.TrimSpace(sc.Provider), strings.TrimSpace(sc.Model), strings.TrimSpace(sc.Thinking)

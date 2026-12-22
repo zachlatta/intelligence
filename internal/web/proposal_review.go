@@ -186,6 +186,7 @@ func botProposalChanges(a, b *bot.BotSnapshot) []proposalChange {
 }
 
 type proposalView struct {
+	HostWarning                                                                                                                        string // a pending run's host is a burst devbox: what to know before approving it
 	ID, WorkflowID, BotID, BotSlug, BotName, Summary, Operation, Proposer, ProposedBy, RunID, Status, Reason, RejectReason, ReplacesID string
 	Created, Expiry                                                                                                                    time.Time
 	TokenCreated                                                                                                                       *time.Time
@@ -367,7 +368,8 @@ func readProposalViews(ctx context.Context, v viewer, id, wid string) ([]proposa
 	rows, err := v.pool.Query(ctx, `SELECT id::text,coalesce(workflow_id::text,''),coalesce(bot_id::text,''),bot_slug,bot_name,summary,operation,proposer,proposed_by,run_id,effective_status,
  withdraw_reason,coalesce(reject_reason,''),coalesce(replaces_id::text,''),created_at,expires_at,decided_at,undone_at,before_state,proposed_state,after_state,undo_state,
  (SELECT t.created_at FROM mcp_tokens t WHERE 'mcp:' || t.id::text = proposer) AS token_created_at,input,coalesce(started_run_id::text,''),secret_slots,host,repo,
- revision,decided_by,coalesce(decided_agent_token_id::text,''),decided_agent_id
+ revision,decided_by,coalesce(decided_agent_token_id::text,''),decided_agent_id,
+ operation='run' AND EXISTS (SELECT 1 FROM hosts h WHERE h.name=host AND h.ephemeral)
  FROM workflow_proposal_status WHERE ($1='' OR id::text=$1) AND ($2='' OR workflow_id::text=$2)
  ORDER BY (effective_status='pending') DESC,created_at DESC,id LIMIT 200`, id, wid)
 	if err != nil {
@@ -376,7 +378,8 @@ func readProposalViews(ctx context.Context, v viewer, id, wid string) ([]proposa
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (proposalView, error) {
 		var p proposalView
 		var before, after, applied, undo, slotsJSON []byte
-		err := row.Scan(&p.ID, &p.WorkflowID, &p.BotID, &p.BotSlug, &p.BotName, &p.Summary, &p.Operation, &p.Proposer, &p.ProposedBy, &p.RunID, &p.Status, &p.Reason, &p.RejectReason, &p.ReplacesID, &p.Created, &p.Expiry, &p.Decided, &p.Undone, &before, &after, &applied, &undo, &p.TokenCreated, &p.Input, &p.StartedRunID, &slotsJSON, &p.Host, &p.Repo, &p.Revision, &p.DecidedBy, &p.DecidedAgentTokenID, &p.DecidedAgentID)
+		var onDevbox bool
+		err := row.Scan(&p.ID, &p.WorkflowID, &p.BotID, &p.BotSlug, &p.BotName, &p.Summary, &p.Operation, &p.Proposer, &p.ProposedBy, &p.RunID, &p.Status, &p.Reason, &p.RejectReason, &p.ReplacesID, &p.Created, &p.Expiry, &p.Decided, &p.Undone, &before, &after, &applied, &undo, &p.TokenCreated, &p.Input, &p.StartedRunID, &slotsJSON, &p.Host, &p.Repo, &p.Revision, &p.DecidedBy, &p.DecidedAgentTokenID, &p.DecidedAgentID, &onDevbox)
 		if err != nil {
 			return p, err
 		}
@@ -386,6 +389,9 @@ func readProposalViews(ctx context.Context, v viewer, id, wid string) ([]proposa
 			}
 		}
 		p.Pending = p.Status == "pending"
+		if p.Pending && onDevbox {
+			p.HostWarning = workflow.DevboxNoLogins(p.Host)
+		}
 		p.Reopenable = p.Status == "rejected" && time.Now().Before(p.Expiry)
 		p.Applied = p.Status == "applied" && p.Operation != "run"
 		if workflow.IsBotOperation(p.Operation) {

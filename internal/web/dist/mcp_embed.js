@@ -119,6 +119,8 @@
         });
         if (secrets.length > 0)
           payload.secrets = secrets;
+        if (approveForm?.querySelector("[name=acceptNoLogins]"))
+          payload.acceptNoLogins = true;
       } else {
         const reason = document.getElementById("reject-reason")?.value.trim() ?? "";
         if (reason)

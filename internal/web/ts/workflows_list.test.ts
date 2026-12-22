@@ -109,6 +109,55 @@ describe("workflows_list.ts", () => {
     expect(button.disabled).toBe(true);
   });
 
+  test("picking a burst devbox shows its warning, and submitting then accepts it", async () => {
+    origSetInterval = globalThis.setInterval;
+    globalThis.setInterval = (() => 0) as unknown as typeof setInterval;
+    dom = installDom({
+      html: `<body>
+        <p id="error" hidden></p>
+        <section id="task-dictation">
+          <textarea id="task"></textarea>
+          <select id="task-workflow"><option value="wf-1" data-host="host-1" selected>Task</option></select>
+          <select id="task-host"><option value="">Workflow’s host</option><option value="box-1" data-warning="box-1 has no PDW or vault login">box-1</option></select>
+          <p id="task-host-warning" hidden></p>
+          <p id="task-error" hidden></p>
+          <p id="task-status"></p>
+          <button id="submit-task" type="button">Submit task</button>
+        </section>
+        <script id="workflows-list-data" type="application/json">{"starting":{},"hosts":["host-1"]}</script>
+      </body>`,
+    });
+    const sent: Record<string, unknown>[] = [];
+    globalThis.fetch = (async (_url: string, init?: RequestInit) => {
+      sent.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+      return new Response("Try again", { status: 500 });
+    }) as typeof fetch;
+    loadTSModule("workflows_list.ts");
+    const text = dom.document.getElementById("task") as unknown as HTMLTextAreaElement;
+    const host = dom.document.getElementById("task-host") as unknown as HTMLSelectElement;
+    const warning = dom.document.getElementById("task-host-warning") as unknown as HTMLElement;
+    const button = dom.document.getElementById("submit-task") as unknown as HTMLButtonElement;
+    text.value = "task";
+    text.dispatchEvent(new Event("input"));
+    button.click();
+    await tick();
+    expect(warning.hidden).toBe(true);
+    expect("acceptNoLogins" in sent[0]!).toBe(false);
+
+    host.value = "box-1";
+    host.dispatchEvent(new Event("change"));
+    expect(warning.hidden).toBe(false);
+    expect(warning.textContent).toBe("box-1 has no PDW or vault login");
+    button.click();
+    await tick();
+    expect(sent[1]?.host).toBe("box-1");
+    expect(sent[1]?.acceptNoLogins).toBe(true);
+
+    host.value = "";
+    host.dispatchEvent(new Event("change"));
+    expect(warning.hidden).toBe(true);
+  });
+
   test("resume button works via delegated click after runs table refresh", async () => {
     origSetInterval = globalThis.setInterval;
     globalThis.setInterval = (() => 0) as unknown as typeof setInterval;

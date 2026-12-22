@@ -90,6 +90,13 @@
   .dbx + .dbx { border-top: 1px solid var(--line); }
   .dbx[data-state="deleted"], .dbx[data-state="failed"] { background: var(--bg-subtle); }
   .dbx p { margin: 0; }
+  .dbx-work { padding: .7rem 1.1rem; border-top: 1px solid var(--line); font-size: 13px; }
+  .dbx-work summary { cursor: pointer; font-weight: 500; }
+  .dbx-work ul { list-style: none; margin: .5rem 0; padding: 0; }
+  .dbx-work li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .3rem .6rem; padding: .25rem 0; }
+  .dbx-work form { display: flex; flex-wrap: wrap; gap: .45rem; }
+  .dbx-work select, .dbx-work input { font: inherit; padding: .28rem .5rem; border: 1px solid var(--line-strong); border-radius: var(--control-radius); background: var(--bg); color: var(--fg); flex: 1 1 11rem; width: auto; min-width: 0; }
+  .dbx-work .err { color: var(--red); }
   .dbx-head { display: flex; flex-wrap: wrap; align-items: center; gap: .3rem .65rem; }
   .dbx-name { font-weight: 600; font-size: 14.5px; color: var(--fg); overflow-wrap: anywhere; }
   .dbx-age, .dbx-reason { font-size: 12.5px; color: var(--muted); }
@@ -199,6 +206,18 @@
 <section class="devboxes card" id="devboxes" data-devboxes-configured="{{.Devboxes}}" hidden>
   <div class="card-head"><h2>Devboxes</h2><span class="dbx-month" data-dbx-month></span></div>
   <div class="dbx-list" data-dbx-list aria-live="polite"><p class="dbx-empty">Connecting…</p></div>
+  {{with .DevboxWork}}<details class="dbx-work" id="devbox-work">
+    <summary>Work allowed on devboxes <span class="meta">{{len .Allowed}} listed</span></summary>
+    <p class="meta">A devbox has no PDW or vault login. Only a workflow listed here, on that repository, is ever moved to one by itself. Scheduled runs and everything else wait for your own hosts.</p>
+    <ul>{{range .Allowed}}<li><span>{{.Workflow}} on <code>{{.Repository}}</code></span> <button class="btn sm" type="button" data-devbox-disallow="{{.WorkflowID}}" data-repository="{{.Repository}}" aria-label="Stop allowing {{.Workflow}} on {{.Repository}}">Remove</button></li>{{else}}<li class="meta">Nothing yet: no run goes to a devbox by itself.</li>{{end}}</ul>
+    <form data-devbox-allow>
+      <select name="workflow" aria-label="Workflow" required>{{range .Workflows}}<option value="{{.ID}}">{{.Name}}</option>{{end}}</select>
+      <input name="repository" list="devbox-work-repos" placeholder="owner/repository" aria-label="GitHub repository" autocomplete="off" autocapitalize="none" spellcheck="false" required>
+      <datalist id="devbox-work-repos">{{range .Repos}}<option value="{{.}}">{{end}}</datalist>
+      <button class="btn sm" type="submit">Allow</button>
+    </form>
+    <p class="err" role="alert" data-devbox-work-error hidden></p>
+  </details>{{end}}
 </section>
 <div id="tree">
 {{if or .Plans.Plans .Plans.Problems}}

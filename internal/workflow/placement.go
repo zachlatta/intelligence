@@ -117,7 +117,21 @@ func (e *Engine) lockReleaseQueues(ctx context.Context, tx pgx.Tx, id, host stri
 		return nil // a V2 run waits in its pool, not in a host's queue: the pool scheduler locks its own
 	}
 	if errors.Is(err, ErrNotFound) || err == nil && !r.HostAuto {
-		return lockQueue(ctx, tx, host)
+		hosts := []string{host}
+		if err == nil {
+			if box, err := IsDevbox(ctx, tx, host); err != nil {
+				return err
+			} else if box { // it may go home instead (offDevbox)
+				home, err := resolveHomeHost(ctx, tx, r)
+				if err != nil {
+					return err
+				}
+				if home != "" {
+					hosts = append(hosts, home)
+				}
+			}
+		}
+		return lockQueues(ctx, tx, hosts...)
 	}
 	if err != nil {
 		return err
@@ -151,7 +165,7 @@ func (e *Engine) placeReleasedAuto(ctx context.Context, tx pgx.Tx, r run) (run, 
 	if err != nil || len(repos) == 0 {
 		return r, err // a finder run needs no repository: any host does
 	}
-	hosts, err := e.eligibleHosts(ctx, tx, r.Account, repos)
+	hosts, err := e.eligibleHosts(ctx, tx, r.work(repos))
 	if err != nil {
 		return r, err
 	}
@@ -180,6 +194,9 @@ func (e *Engine) placeReleasedAuto(ctx context.Context, tx pgx.Tx, r run) (run, 
 		}
 	} else {
 		reporting, err := reportingHosts(ctx, tx, r.Account, repos)
+		if err == nil {
+			reporting, err = allowedHosts(ctx, tx, reporting, r.work(repos))
+		}
 		if err != nil || len(reporting) == 0 || slices.Contains(reporting, r.Host) {
 			return r, err
 		}
@@ -198,10 +215,12 @@ func (e *Engine) placeReleasedAuto(ctx context.Context, tx pgx.Tx, r run) (run, 
 	return scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.id = $1", r.ID))
 }
 
-// eligibleHosts are account's hosts, by name, that can take a placed run now: connected (a stream
-// seen in the last minute, as host_status.online), not draining or away (hostAway), and reporting
-// every one of repos.
-func (e *Engine) eligibleHosts(ctx context.Context, tx pgx.Tx, account int64, repos []string) ([]string, error) {
+// eligibleHosts are w's account's hosts, by name, that can take a placed run now: connected (a stream
+// seen in the last minute, as host_status.online), not draining or away (hostAway), reporting every
+// directory w works in, and no burst devbox unless w may go to one (devbox_logins.go). Every path
+// that places or moves a run by itself chooses among these.
+func (e *Engine) eligibleHosts(ctx context.Context, tx pgx.Tx, w devboxWork) ([]string, error) {
+	repos := w.dirs
 	if repos == nil {
 		repos = []string{}
 	}
@@ -209,7 +228,7 @@ func (e *Engine) eligibleHosts(ctx context.Context, tx pgx.Tx, account int64, re
 		WHERE k.account_id = $1 AND h.stream_id IS NOT NULL AND h.last_seen > $2
 		  AND NOT EXISTS (SELECT 1 FROM unnest($3::text[]) want(dir)
 			WHERE NOT EXISTS (SELECT 1 FROM host_repositories hr WHERE hr.host = k.host AND hr.directory = want.dir))
-		ORDER BY k.host`, account, e.Now().Add(-time.Minute), repos)
+		ORDER BY k.host`, w.account, e.Now().Add(-time.Minute), repos)
 	if err != nil {
 		return nil, err
 	}
@@ -227,14 +246,14 @@ func (e *Engine) eligibleHosts(ctx context.Context, tx pgx.Tx, account int64, re
 			out = append(out, h)
 		}
 	}
-	return out, nil
+	return allowedHosts(ctx, tx, out, w)
 }
 
 func noEligibleHost(repos []string) error {
 	if len(repos) == 0 {
-		return bad("host auto: no host of this account's is connected and available now")
+		return bad("host auto: no host of this account's that can take this run is connected and available now (a burst devbox takes only the work devbox_allowed_work lists)")
 	}
-	return bad("host auto: no connected, available host of this account's reports %s (host_repositories lists them)", strings.Join(repos, " and "))
+	return bad("host auto: no connected, available host of this account's that can take this run reports %s (host_repositories lists them; a burst devbox takes only the work devbox_allowed_work lists)", strings.Join(repos, " and "))
 }
 
 // lockQueues takes every host's queue lock in name order, so two transactions taking several
@@ -308,22 +327,14 @@ func (e *Engine) placeNewRun(ctx context.Context, tx pgx.Tx, account int64, d De
 	if optional != "" {
 		repos = []string{optional}
 	}
-	hosts, err := e.eligibleHosts(ctx, tx, account, repos)
+	hosts, err := e.eligibleHosts(ctx, tx, newWork(ctx, account, workflowID, repos))
 	if err != nil {
 		return "", err
 	}
 	if len(hosts) == 0 && optional != "" { // no host has the named repository: the finder picks one
 		repos = nil
-		if hosts, err = e.eligibleHosts(ctx, tx, account, nil); err != nil {
+		if hosts, err = e.eligibleHosts(ctx, tx, newWork(ctx, account, workflowID, nil)); err != nil {
 			return "", err
-		}
-	}
-	if len(repos) == 0 && explicitRepo == "" && len(hosts) > 0 && d.normalized().Project.Mode == ProjectMatch {
-		if hosts, err = finderHosts(ctx, tx, d.Host, optional, hosts); err != nil {
-			return "", err
-		}
-		if len(hosts) == 0 && !deps {
-			return "", bad("host auto: only burst devboxes are connected and available now, and none has every repository of %s's for the project finder to choose from; name one a box has with a leading \"Repo:\" line", d.Host)
 		}
 	}
 	if len(hosts) > 0 {
@@ -388,7 +399,8 @@ func movableReason(ctx context.Context, tx pgx.Tx, id string) (string, error) {
 
 // moveRunHost changes queued run r's host to to, in place: its queue place on r.Host is released
 // in the caller's transaction (which holds both hosts' queue locks and r's row), and it joins to's
-// queue in the place its age gives it. kind is move, auto or replace.
+// queue in the place its age gives it. kind is move, auto, replace, burst or home. A person's
+// acceptance of a burst devbox (burst_accepted_at) ends with the move.
 func (e *Engine) moveRunHost(ctx context.Context, tx pgx.Tx, r run, to, kind, reason string) error {
 	est, err := repositoryMemory(ctx, tx, r.Account, to, r.WorkflowID, r.Repo, r.ProjectSelected)
 	if err != nil {
@@ -397,7 +409,7 @@ func (e *Engine) moveRunHost(ctx context.Context, tx pgx.Tx, r run, to, kind, re
 	now := e.Now()
 	if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET host = $2, host_chosen = $3, estimated_memory_bytes = $4, moved_at = $5,
 		host_moves = host_moves + 1, replaced_at = CASE WHEN $6 THEN $5 ELSE replaced_at END, queue_reason = '', updated_at = $5,
-		estimated_memory_source = $7
+		estimated_memory_source = $7, burst_accepted_at = NULL
 		WHERE id = $1`, r.ID, to, to != r.Def.Host, est.Bytes, now, kind == "replace", est.Source); err != nil {
 		return err
 	}
@@ -410,7 +422,7 @@ func (e *Engine) moveRunHost(ctx context.Context, tx pgx.Tx, r run, to, kind, re
 }
 
 // MoveRunHost moves account's queued run to host to ("auto": to whichever eligible host has room,
-// and from then on wherever the queue finds room), in place: the same run, the same approval, its
+// and from then on wherever the queue finds room; a burst devbox by name only WithDevboxAccepted), in place: the same run, the same approval, its
 // place on its old host's queue released in the same transaction. A run that has started is never
 // moved. It returns what happened, in words.
 func (e *Engine) MoveRunHost(ctx context.Context, account int64, runID, to string) (string, error) {
@@ -444,11 +456,9 @@ func (e *Engine) MoveRunHost(ctx context.Context, account int64, runID, to strin
 			return err
 		}
 		var hosts []string
+		var toBox bool
 		if to == HostAuto {
-			if hosts, err = e.eligibleHosts(ctx, tx, account, repos); err != nil {
-				return err
-			}
-			if hosts, err = finderRunHosts(ctx, tx, r, repos, hosts); err != nil {
+			if hosts, err = e.eligibleHosts(ctx, tx, r.work(repos)); err != nil {
 				return err
 			}
 			if hosts, err = e.filterDevboxLifetime(ctx, tx, hosts, account, r.WorkflowID, e.Now()); err != nil {
@@ -457,6 +467,21 @@ func (e *Engine) MoveRunHost(ctx context.Context, account int64, runID, to strin
 		} else {
 			if err := ownsHost(ctx, tx, account, to); err != nil {
 				return err
+			}
+			if toBox, err = IsDevbox(ctx, tx, to); err != nil {
+				return err
+			}
+			if toBox {
+				var returned bool
+				if err := tx.QueryRow(ctx, "SELECT burst_barred = 'returned' FROM workflow_runs WHERE id = $1", r.ID).Scan(&returned); err != nil {
+					return err
+				}
+				if returned {
+					return conflict("this run already came back from a burst devbox, where a login it needs was missing: it stays on a permanent host")
+				}
+				if !devboxAccepted(ctx) {
+					return unwarned(to)
+				}
 			}
 			for _, repo := range repos {
 				has, err := repoReported(ctx, tx, to, repo)
@@ -490,7 +515,8 @@ func (e *Engine) MoveRunHost(ctx context.Context, account int64, runID, to strin
 			if !r.HostAuto {
 				return conflict("this run is already on %s", to)
 			}
-			if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET host_auto = false, updated_at = $2 WHERE id = $1", r.ID, e.Now()); err != nil {
+			if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET host_auto = false, updated_at = $2,
+				burst_accepted_at = CASE WHEN $3 THEN $2 ELSE burst_accepted_at END WHERE id = $1`, r.ID, e.Now(), toBox); err != nil {
 				return err
 			}
 			msg = fmt.Sprintf("kept on %s, which it no longer leaves for another host", to)
@@ -501,7 +527,11 @@ func (e *Engine) MoveRunHost(ctx context.Context, account int64, runID, to strin
 				return err
 			}
 			msg = fmt.Sprintf("moved from %s to %s", r.Host, to)
-			return e.moveRunHost(ctx, tx, r, to, "move", "moved by "+moverWords(ctx))
+			if err := e.moveRunHost(ctx, tx, r, to, "move", "moved by "+moverWords(ctx)); err != nil || !toBox {
+				return err
+			}
+			_, err := tx.Exec(ctx, "UPDATE workflow_runs SET burst_accepted_at = $2 WHERE id = $1", r.ID, e.Now())
+			return err
 		}
 		if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET host_auto = true, updated_at = $2 WHERE id = $1", r.ID, e.Now()); err != nil {
 			return err
@@ -543,38 +573,9 @@ func moverWords(ctx context.Context) string {
 	return "hand"
 }
 
-// finderRunHosts are those of hosts run r may be placed on, given the repositories it needs: all of
-// them, unless its project is still to be found (finderHosts).
-func finderRunHosts(ctx context.Context, tx pgx.Tx, r run, repos, hosts []string) ([]string, error) {
-	if len(repos) > 0 || r.ProjectSelected || r.Def.normalized().Project.Mode != ProjectMatch {
-		return hosts, nil
-	}
-	return finderHosts(ctx, tx, r.Host, extractRequestedRepoPrefix(r.Input), hosts)
-}
-
-// finderHosts are those of hosts a run whose project is still to be found may take instead of home.
-// Its finder picks among its host's repositories, and a burst devbox has only some of them: there
-// the run must name one the box has (hint, a leading "Repo:" line), or the box must have every one
-// home does, or the finder would settle for the wrong project.
-func finderHosts(ctx context.Context, tx pgx.Tx, home, hint string, hosts []string) ([]string, error) {
-	rows, err := tx.Query(ctx, `SELECT h.name FROM hosts h WHERE h.name = ANY($1::text[]) AND (NOT h.ephemeral
-		OR EXISTS (SELECT 1 FROM host_repositories hr WHERE hr.host = h.name AND hr.directory = $3)
-		OR NOT EXISTS (SELECT 1 FROM host_repositories mine WHERE mine.host = $2
-			AND NOT EXISTS (SELECT 1 FROM host_repositories hr WHERE hr.host = h.name AND hr.directory = mine.directory)))`,
-		hosts, home, hint)
-	if err != nil {
-		return nil, err
-	}
-	ok, err := pgx.CollectRows(rows, pgx.RowTo[string])
-	if err != nil {
-		return nil, err
-	}
-	return slices.DeleteFunc(hosts, func(h string) bool { return !slices.Contains(ok, h) }), nil
-}
-
 // replaceQueued re-places queued runs that have not started on another eligible host with room:
 // runs for host auto whenever theirs has none, runs on a non-ephemeral host immediately onto any
-// ready ephemeral burst host that reports the repository and has room, and runs on a named host
+// ready ephemeral burst host that they may use (devbox_logins.go), reports the repository and has room, and runs on a named host
 // once, after waiting there longer than Limits.ReplaceAfter. Running runs are never moved.
 func (e *Engine) replaceQueued(ctx context.Context) error {
 	wait := e.Limits.ReplaceAfter
@@ -647,14 +648,11 @@ func (e *Engine) replaceOne(ctx context.Context, tx pgx.Tx, id string) error {
 	if err != nil {
 		return err
 	}
-	hosts, err := e.eligibleHosts(ctx, tx, r.Account, repos)
+	hosts, err := e.eligibleHosts(ctx, tx, r.work(repos))
 	if err != nil {
 		return err
 	}
 	others := slices.DeleteFunc(slices.Clone(hosts), func(h string) bool { return h == r.Host })
-	if others, err = finderRunHosts(ctx, tx, r, repos, others); err != nil {
-		return err
-	}
 	needs := runModelNeeds(r)
 	if others, err = capableHosts(ctx, tx, others, needs); err != nil || len(others) == 0 {
 		return err

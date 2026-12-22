@@ -203,8 +203,9 @@ func (a *app) deleteWorkflow(v viewer) http.HandlerFunc {
 	}
 }
 
-// startRun: POST /api/workflow-runs {"workflowId", "input", "summary", "host", "repo", "dependsOn", "dependencyCondition", "secrets"}:
-// on host, one of the account's, or with none, on the host the workflow names.
+// startRun: POST /api/workflow-runs {"workflowId", "input", "summary", "host", "repo", "dependsOn", "dependencyCondition", "secrets",
+// "acceptNoLogins"}: on host, one of the account's, or with none, on the host the workflow names. A
+// burst devbox named as host answers 409 with a warning until acceptNoLogins says it was read.
 func (a *app) startRun(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -217,6 +218,7 @@ func (a *app) startRun(v viewer) http.HandlerFunc {
 			DependsOn           []string                          `json:"dependsOn,omitempty"`
 			DependencyCondition string                            `json:"dependencyCondition,omitempty"`
 			Secrets             []workflow.LaunchSecretSubmission `json:"secrets,omitempty"`
+			AcceptNoLogins      bool                              `json:"acceptNoLogins,omitempty"`
 		}
 		if !decodeJSON(w, r, &req) {
 			return
@@ -227,6 +229,9 @@ func (a *app) startRun(v viewer) http.HandlerFunc {
 			return
 		}
 		ctx := workflow.WithInitialSummary(r.Context(), summary)
+		if req.AcceptNoLogins {
+			ctx = workflow.WithDevboxAccepted(ctx)
+		}
 		id, err := a.wf.StartRunWithSecrets(ctx, v.acct.ID, v.acct.Username, req.WorkflowID, req.Input, strings.TrimSpace(req.Host), strings.TrimSpace(req.Repo), req.DependsOn, strings.TrimSpace(req.DependencyCondition), req.Secrets)
 		if err != nil {
 			workflowError(w, err)
@@ -472,19 +477,25 @@ func (a *app) startQueuedRun(v viewer) http.HandlerFunc {
 	}
 }
 
-// moveRunHost: POST /api/workflow-runs/{id}/host {"host"}: a queued run that has not started moves
+// moveRunHost: POST /api/workflow-runs/{id}/host {"host", "acceptNoLogins"}: a queued run that has not started moves
 // to another of the account's hosts, or to "auto" (wherever the queue finds room), in place: the
 // same run and approval, its old queue place released in the same transaction. It answers
-// {"message"}; a run that has started answers 409.
+// {"message"}; a run that has started answers 409, and so does a burst devbox by name, with what it
+// lacks, until acceptNoLogins says that was read.
 func (a *app) moveRunHost(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
-			Host string `json:"host"`
+			Host           string `json:"host"`
+			AcceptNoLogins bool   `json:"acceptNoLogins,omitempty"`
 		}
 		if !decodeJSON(w, r, &req) {
 			return
 		}
-		msg, err := a.wf.MoveRunHost(r.Context(), v.acct.ID, r.PathValue("id"), req.Host)
+		ctx := r.Context()
+		if req.AcceptNoLogins {
+			ctx = workflow.WithDevboxAccepted(ctx)
+		}
+		msg, err := a.wf.MoveRunHost(ctx, v.acct.ID, r.PathValue("id"), req.Host)
 		if err != nil {
 			workflowError(w, err)
 			return
@@ -1136,10 +1147,12 @@ type taskHost struct {
 	Name   string
 	Online bool
 	Status string
+	// Warning is what to know before picking it: a burst devbox has none of the account's logins.
+	Warning string
 }
 
 func readTaskHosts(ctx context.Context, p *pgxpool.Pool) ([]taskHost, error) {
-	rows, err := p.Query(ctx, `SELECT name, coalesce(available, false), coalesce(availability, 'offline')
+	rows, err := p.Query(ctx, `SELECT name, coalesce(available, false), coalesce(availability, 'offline'), ephemeral
 		FROM host_status
 		WHERE NOT archived
 		  AND coalesce(availability, 'offline') <> 'archived'
@@ -1150,7 +1163,11 @@ func readTaskHosts(ctx context.Context, p *pgxpool.Pool) ([]taskHost, error) {
 	}
 	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (taskHost, error) {
 		var h taskHost
-		err := row.Scan(&h.Name, &h.Online, &h.Status)
+		var box bool
+		err := row.Scan(&h.Name, &h.Online, &h.Status, &box)
+		if box {
+			h.Warning = workflow.DevboxNoLogins(h.Name)
+		}
 		return h, err
 	})
 }
@@ -1871,6 +1888,8 @@ func (e runEvent) Line() string {
 		return "Start failed; retry queued: " + e.Text
 	case "start_retry_sent":
 		return "Retry sent: " + e.Text
+	case "devbox_return":
+		return "Back to its own host: " + e.Text
 	case "moved":
 		// "moved from host-a to host-b: why", "set to host auto: …", "kept on host-a, …"
 		return "Host " + e.Text

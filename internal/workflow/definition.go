@@ -462,6 +462,7 @@ type Vars struct {
 	LaunchSecrets            string
 	ReplyThread              *ReplyThread // where the run's last step replies, if it came from a proposal another run answered
 	StartStep                int          // step index to resume at (0 for new runs, preserved step for rescheduled runs)
+	OnDevbox                 bool         // the run is on a burst devbox, which has none of the account's logins
 	ResumeContext            string       // optional handoff context when resuming a run moved off an expiring devbox
 }
 
@@ -562,6 +563,9 @@ func OrchestratorPrompt(name string, d Definition, v Vars) (string, error) {
 	fmt.Fprintf(&b, ".\n\nWhat started it:\n\n%s\n\n", strings.TrimSpace(v.Input))
 	if strings.TrimSpace(v.ResumeContext) != "" {
 		b.WriteString(strings.TrimSpace(v.ResumeContext) + "\n\n")
+	}
+	if v.OnDevbox {
+		b.WriteString(strings.ReplaceAll(DevboxRule, "{{run}}", v.Run) + "\n\n")
 	}
 	if strings.TrimSpace(v.Dependencies) != "" {
 		b.WriteString(strings.TrimSpace(v.Dependencies) + "\n\n")

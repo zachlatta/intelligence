@@ -329,6 +329,17 @@ const taskReady = (): void => {
 taskText?.addEventListener("input", taskReady);
 if (taskText) taskReady();
 
+// A burst devbox has none of the account's logins: say so as soon as it is picked. Submitting with
+// the warning on screen is what accepts it.
+const taskHostWarning = document.getElementById("task-host-warning");
+const showHostWarning = (): void => {
+  if (!taskHostWarning) return;
+  taskHostWarning.textContent = taskHost?.selectedOptions[0]?.dataset.warning ?? "";
+  taskHostWarning.hidden = !taskHostWarning.textContent;
+};
+taskHost?.addEventListener("change", showHostWarning);
+showHostWarning(); // a reload may keep the choice
+
 taskSubmit?.addEventListener("click", async () => {
   if (!taskText || !taskWorkflow || !taskHost || !taskBox || !taskStatus) return;
   const input = taskText.value.trim();
@@ -360,6 +371,7 @@ taskSubmit?.addEventListener("click", async () => {
       input: taskImages ? await taskImages.prompt(input) : input,
     };
     if (secrets.length > 0) payload.secrets = secrets;
+    if (taskHostWarning && !taskHostWarning.hidden) payload.acceptNoLogins = true;
     const r = await api<{ id: string }>("POST", "/api/workflow-runs", payload);
     clearSecretRows(taskSecretsList);
     if (r) location.href = "/workflow-runs/" + r.id;

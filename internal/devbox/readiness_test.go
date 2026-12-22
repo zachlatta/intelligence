@@ -207,6 +207,8 @@ func TestDetectorDefaultReposFromQueuedRunsAndApprovalOverride(t *testing.T) {
 		VALUES ($1, $2, 1, 'primary-1', 'Fix bug', 'Repo: /home/someone/dev/org/service', 'queued', '/home/someone/dev/org/service', $3, $3)`,
 		f.accountID, wfID, now.Add(-15*time.Minute))
 
+	f.allowOnBoxes("/home/someone/dev/org/service", "org/service")
+	f.exec(`UPDATE devbox_allowed_work SET workflow_id = $1`, wfID)
 	props, err := det.Detect(ctx)
 	if err != nil || len(props) != 1 {
 		t.Fatalf("Detect = %v, %v; want 1 proposal", len(props), err)
@@ -270,12 +272,14 @@ func TestDetectorDefaultReposResolvesGitHubOriginWhenLocalFolderOwnerDiffers(t *
 		f.accountID, wfID, now.Add(-15*time.Minute))
 
 	// Pending run proposals on /home/someone/dev/org-c/other-repo (HTTPS origin org-d) and
-	// /home/someone/dev/org-e/fallback-repo (no originUrl -> falls back to path guess org-e/fallback-repo).
+	// /home/someone/dev/org-e/fallback-repo (no originUrl -> not known to work on a box, so left out).
 	f.exec(`INSERT INTO workflow_proposals (account_id, workflow_id, operation, status, proposer, host, repo, input, summary, created_at, expires_at)
 		VALUES ($1, $2, 'run', 'pending', 'mcp', 'primary-1', '/home/someone/dev/org-c/other-repo', 'Task 2', 'Work on other-repo', $3, $4),
 		       ($1, $2, 'run', 'pending', 'mcp', 'primary-1', '/home/someone/dev/org-e/fallback-repo', 'Task 3', 'Work on fallback-repo', $5, $4)`,
 		f.accountID, wfID, now.Add(-5*time.Minute), now.Add(30*time.Minute), now.Add(-4*time.Minute))
 
+	f.exec(`INSERT INTO devbox_allowed_work (account_id, workflow_id, repository)
+		VALUES ($1, $2, 'org-b/my-repo'), ($1, $2, 'org-d/other-repo'), ($1, $2, 'org-e/fallback-repo')`, f.accountID, wfID)
 	props, err := det.Detect(ctx)
 	if err != nil || len(props) != 1 {
 		t.Fatalf("Detect = %d proposals, err=%v; want 1", len(props), err)
@@ -283,7 +287,6 @@ func TestDetectorDefaultReposResolvesGitHubOriginWhenLocalFolderOwnerDiffers(t *
 	want := []devbox.RepoSpec{
 		{Repo: "org-b/my-repo", Directory: "/home/someone/dev/org-a/my-repo"},
 		{Repo: "org-d/other-repo", Directory: "/home/someone/dev/org-c/other-repo"},
-		{Repo: "org-e/fallback-repo", Directory: "/home/someone/dev/org-e/fallback-repo"},
 	}
 	if len(props[0].Repos) != len(want) {
 		t.Fatalf("default repos = %+v, want %+v", props[0].Repos, want)

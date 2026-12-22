@@ -154,6 +154,8 @@ function init(): void {
         }
       });
       if (secrets.length > 0) payload.secrets = secrets;
+      // The card warns, above this button, that the run's host has none of the account's logins.
+      if (approveForm?.querySelector("[name=acceptNoLogins]")) payload.acceptNoLogins = true;
     } else {
       const reason = (document.getElementById("reject-reason") as HTMLInputElement | null)?.value.trim() ?? "";
       if (reason) payload.reason = reason;

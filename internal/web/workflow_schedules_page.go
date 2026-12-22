@@ -73,8 +73,8 @@ func readFirings(ctx context.Context, p *pgxpool.Pool, id string) ([]wsFiring, e
 
 type namedOption struct{ ID, Name string }
 
-// scheduleChoices are what a schedule form offers: the account's workflows, hosts and
-// repositories.
+// scheduleChoices are what a schedule form offers: the account's workflows, hosts (no
+// burst devbox: a schedule may not use one) and repositories.
 func scheduleChoices(ctx context.Context, p *pgxpool.Pool) (workflows []namedOption, hosts, repos []string, err error) {
 	rows, err := p.Query(ctx, "SELECT id::text, name FROM workflows WHERE deleted_at IS NULL ORDER BY lower(name), id")
 	if err != nil {
@@ -86,7 +86,7 @@ func scheduleChoices(ctx context.Context, p *pgxpool.Pool) (workflows []namedOpt
 	}); err != nil {
 		return nil, nil, nil, err
 	}
-	rows, err = p.Query(ctx, "SELECT name FROM host_status WHERE NOT archived ORDER BY name")
+	rows, err = p.Query(ctx, "SELECT name FROM host_status WHERE NOT archived AND NOT ephemeral ORDER BY name")
 	if err != nil {
 		return nil, nil, nil, err
 	}

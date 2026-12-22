@@ -328,6 +328,8 @@
         if (action === "approve" && Number.isInteger(proposalRevision) && proposalRevision > 0) {
           payload.revision = proposalRevision;
         }
+        if (button.dataset.acceptNoLogins !== undefined)
+          payload.acceptNoLogins = true;
         if (action === "approve" && box) {
           try {
             const secrets = collectLaunchSecrets();

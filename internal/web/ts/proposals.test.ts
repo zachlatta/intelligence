@@ -251,4 +251,21 @@ describe("proposals.ts", () => {
     await tick();
     expect(posts[1]).toEqual({ url: "/api/workflow-proposals/demo/reject", method: "POST", body: {} });
   });
+
+  test("approving a run on a burst devbox says the page's warning was read", async () => {
+    dom = installDom({
+      url: "https://example.com/workflow-proposals/demo",
+      html: `<body><main data-proposal-id="demo"><p id="error"></p>
+        <button data-action="approve" data-accept-no-logins>Approve</button><button data-action="reject">Reject</button></main></body>`,
+    });
+    const bodies: string[] = [];
+    globalThis.fetch = (async (_url: string, init?: RequestInit) => {
+      bodies.push(String(init?.body));
+      return new Response("Try again", { status: 500 });
+    }) as typeof fetch;
+    loadTSModule("proposals.ts");
+    document.querySelector<HTMLButtonElement>('[data-action="approve"]')!.click();
+    await tick();
+    expect(JSON.parse(bodies[0]!)).toEqual({ acceptNoLogins: true });
+  });
 });

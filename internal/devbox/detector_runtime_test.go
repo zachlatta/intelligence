@@ -29,13 +29,13 @@ func TestDetectorIgnoresContainerRuns(t *testing.T) {
 	}
 
 	// Alone, a container run queued 20 minutes would be enough (one run over 10 minutes).
-	container := f.insertRun("seed-host", "queued", now.Add(-20*time.Minute))
+	container := f.queueForBox(now.Add(-20 * time.Minute))
 	f.exec(`UPDATE workflow_runs SET runtime = 'container' WHERE id = $1`, container)
 	detect(0, "a container run alone")
 
 	// With a paseo run queued 6 minutes it would make two runs over 5 minutes; the paseo run alone
 	// is below both thresholds.
-	f.insertRun("seed-host", "queued", now.Add(-6*time.Minute))
+	f.queueForBox(now.Add(-6 * time.Minute))
 	detect(0, "a container run beside a paseo run")
 
 	// The control: the same run on paseo is counted.

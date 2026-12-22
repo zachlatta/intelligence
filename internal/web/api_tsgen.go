@@ -115,6 +115,7 @@ var apiTypeRegistry = []tsNamedType{
 	{tsName: "DevboxProposeDefaults", goType: reflect.TypeFor[devboxProposeDefaults]()},
 	{tsName: "ApproveDevboxProposalRequest", goType: reflect.TypeFor[approveDevboxProposalRequest]()},
 	{tsName: "ApproveDevboxProposalResponse", goType: reflect.TypeFor[approveDevboxProposalResponse]()},
+	{tsName: "AllowDevboxWorkRequest", goType: reflect.TypeFor[allowDevboxWorkRequest]()},
 	{tsName: "AddDevboxRepoRequest", goType: reflect.TypeFor[addDevboxRepoRequest]()},
 	{tsName: "AddDevboxRepoResponse", goType: reflect.TypeFor[addDevboxRepoResponse]()},
 	{tsName: "VerifyDevboxResponse", goType: reflect.TypeFor[verifyDevboxResponse]()},

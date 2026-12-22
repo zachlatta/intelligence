@@ -70,6 +70,21 @@ func (e *Engine) ContinueEmailTx(ctx context.Context, tx pgx.Tx, account int64, 
 	if current != r.Runtime {
 		return "", false, nil
 	}
+	// An agent on a burst devbox goes on there only with work the system may put on one; otherwise
+	// the follow-up starts fresh on the workflow's host.
+	box, err := IsDevbox(ctx, tx, r.Host)
+	if err != nil {
+		return "", false, err
+	}
+	if box {
+		repos, err := runPlacementRepos(ctx, tx, r)
+		if err != nil {
+			return "", false, err
+		}
+		if ok, err := devboxAllows(ctx, tx, r.work(repos)); err != nil || !ok {
+			return "", false, err
+		}
+	}
 	estimate, err := repositoryMemory(ctx, tx, account, r.Host, r.WorkflowID, r.Repo, true)
 	if err != nil {
 		return "", false, err
@@ -228,7 +243,7 @@ func (e *Engine) emailContinued(ctx context.Context, tx pgx.Tx, r run, c fleet.C
 // to previous, which finished too long ago, had no orchestrator to resume, or ran on another
 // runtime than the workflow's current version.
 func (e *Engine) EmailColdStartTx(ctx context.Context, tx pgx.Tx, account int64, run, previous string) error {
-	reason := fmt.Sprintf("New orchestrator: run %s finished over 24 hours ago or had none.", previous)
+	reason := fmt.Sprintf("New orchestrator: run %s finished over 24 hours ago, had none, or ran on a burst devbox this work may not use.", previous)
 	var prevRuntime, nextRuntime string
 	var prevVersion, nextVersion int
 	err := tx.QueryRow(ctx, `SELECT p.runtime, p.version, n.runtime, n.version FROM workflow_runs p, workflow_runs n

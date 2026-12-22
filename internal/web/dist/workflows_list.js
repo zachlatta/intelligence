@@ -441,6 +441,15 @@
   taskText?.addEventListener("input", taskReady);
   if (taskText)
     taskReady();
+  var taskHostWarning = document.getElementById("task-host-warning");
+  var showHostWarning = () => {
+    if (!taskHostWarning)
+      return;
+    taskHostWarning.textContent = taskHost?.selectedOptions[0]?.dataset.warning ?? "";
+    taskHostWarning.hidden = !taskHostWarning.textContent;
+  };
+  taskHost?.addEventListener("change", showHostWarning);
+  showHostWarning();
   taskSubmit?.addEventListener("click", async () => {
     if (!taskText || !taskWorkflow || !taskHost || !taskBox || !taskStatus)
       return;
@@ -477,6 +486,8 @@
       };
       if (secrets.length > 0)
         payload.secrets = secrets;
+      if (taskHostWarning && !taskHostWarning.hidden)
+        payload.acceptNoLogins = true;
       const r = await api("POST", "/api/workflow-runs", payload);
       clearSecretRows(taskSecretsList);
       if (r)

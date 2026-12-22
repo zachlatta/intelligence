@@ -1,5 +1,13 @@
 [
   {
+    "id": "devbox-allowed-work",
+    "released": "2026-12-22",
+    "title": "Runs that need your logins stay off devboxes",
+    "summary": "A burst devbox has no PDW or vault login, so runs now move to one by themselves only when you have listed their workflow and repository as needing none. See and change the list on Hosts, under Devboxes, in Work allowed on devboxes. Scheduled runs and everything not listed wait for your own hosts. You can still pick a devbox for a run by name: the page warns you first. If a run on a devbox turns out to need a login, it goes back to its own host once and carries on there, instead of failing or asking you.",
+    "media": "devbox-allowed-work.png",
+    "mediaAlt": "The Devboxes section of Hosts on a local instance with throwaway data: under one ready devbox, Work allowed on devboxes is open and lists Build a change on acme/website with a Remove button, above a form to allow another workflow and repository."
+  },
+  {
     "id": "bots-one-app",
     "released": "2026-12-22",
     "title": "The new Bots app is now Bots, darker and easier to read",

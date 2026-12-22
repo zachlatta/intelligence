@@ -47,6 +47,9 @@ type decideProposalRequest struct {
 	Reason   string                            `json:"reason,omitempty"`
 	Secrets  []workflow.LaunchSecretSubmission `json:"secrets,omitempty"`
 	Revision int                               `json:"revision,omitempty"`
+	// AcceptNoLogins (approve) says the reviewer read that the run's host, a burst devbox, has none
+	// of the account's logins. Without it such an approval answers 409 with that warning.
+	AcceptNoLogins bool `json:"acceptNoLogins,omitempty"`
 }
 
 type decideProposalResponse struct {
@@ -167,6 +170,13 @@ type approveDevboxProposalResponse struct {
 	IdleTimeoutMin     int     `json:"idleTimeoutMin"`
 	HardLifetimeMin    int     `json:"hardLifetimeMin"`
 	SpendCapUSD        float64 `json:"spendCapUsd"`
+}
+
+// allowDevboxWorkRequest is POST /api/devbox/allowed-work: the workflow needs no login on the
+// GitHub repository (owner/name), so its runs there may go to a burst devbox.
+type allowDevboxWorkRequest struct {
+	WorkflowID string `json:"workflowId"`
+	Repository string `json:"repository"`
 }
 
 type addDevboxRepoRequest struct {

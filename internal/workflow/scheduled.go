@@ -30,7 +30,7 @@ func (e *Engine) StartScheduledRunTx(ctx context.Context, tx pgx.Tx, account int
 		return "", bad("schedule %q is not a schedule id", sr.ScheduleID)
 	}
 	ctx = withExplicitTitle(ctx, strings.TrimSpace(sr.Title))
-	ctx = WithOrchestratorOverride(ctx, sr.Override)
+	ctx = WithOrchestratorOverride(withSchedule(ctx), sr.Override)
 	var deps []resolvedDep
 	if len(sr.DependsOn) > 0 {
 		if err := lockWorkflowAccount(ctx, tx, account); err != nil {

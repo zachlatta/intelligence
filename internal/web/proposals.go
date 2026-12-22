@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -32,8 +33,25 @@ func (a *app) proposeWorkflow(acct accounts.Account, host string) http.HandlerFu
 		w.Header().Set("Location", url)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(201)
-		_ = json.NewEncoder(w).Encode(map[string]string{"id": id, "approvalURL": url})
+		out := map[string]string{"id": id, "approvalURL": url}
+		if warning := a.proposalHostWarning(ctx, req); warning != "" {
+			out["warning"] = warning
+		}
+		_ = json.NewEncoder(w).Encode(out)
 	}
+}
+
+// proposalHostWarning is what the proposer of a run on a burst devbox is told ("" for any other):
+// the box has none of the account's logins. The reviewer sees the same before approving.
+func (a *app) proposalHostWarning(ctx context.Context, req workflow.ProposalRequest) string {
+	host := strings.TrimSpace(req.Host)
+	if req.Operation != "run" || host == "" || host == workflow.HostAuto {
+		return ""
+	}
+	if box, err := workflow.IsDevbox(ctx, a.cfg.DB, host); err != nil || !box {
+		return ""
+	}
+	return workflow.DevboxNoLogins(host)
 }
 
 func (a *app) withdrawProposal(acct accounts.Account, host string) http.HandlerFunc {
@@ -68,6 +86,9 @@ func (a *app) decideProposal(action string) func(viewer) http.HandlerFunc {
 			if action == "approve" && body.Revision > 0 {
 				ctx = workflow.WithExpectedProposalRevision(ctx, body.Revision)
 			}
+			if action == "approve" && body.AcceptNoLogins {
+				ctx = workflow.WithDevboxAccepted(ctx)
+			}
 			var err error
 			if action == "reopen" {
 				if len(body.Secrets) > 0 {
@@ -93,7 +114,8 @@ const maxBatchApprove = 10
 // approveProposalsBatch is POST /api/workflow-proposals/approve-batch {"ids": [...]}: a signed-in
 // human approves several pending proposals in one click. Each is approved as the single approve
 // does, in its own transaction, upstream proposals before their dependents; one that fails leaves
-// the rest. A proposal with secret slots is left for individual review.
+// the rest. A proposal with secret slots, or for a burst devbox (whose warning is on its own page),
+// is left for individual review.
 func (a *app) approveProposalsBatch(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")

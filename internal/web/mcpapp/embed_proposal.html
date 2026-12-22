@@ -138,11 +138,13 @@ button:focus-visible, input:focus-visible, textarea:focus-visible { outline: 2px
     {{end}}
   </div>
   {{end}}
+  {{with .HostWarning}}<p class="status-bad" id="host-warning">{{.}}</p>{{end}}
   <div class="actions">
     <form id="approve-form" class="action-form" method="POST" action="/embed/form/workflow-proposals/{{.ProposalID}}/approve">
       <input type="hidden" name="token" value="{{.Token}}">
       <input type="hidden" name="theme" value="{{.Theme}}">
       <input type="hidden" name="revision" value="{{.Revision}}">
+      {{if .HostWarning}}<input type="hidden" name="acceptNoLogins" value="true">{{end}}
       <button type="submit" class="primary" data-action="approve">Approve</button>
     </form>
     <form id="reject-form" class="action-form" method="POST" action="/embed/form/workflow-proposals/{{.ProposalID}}/reject">

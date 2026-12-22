@@ -95,6 +95,25 @@ func (f *fixture) insertRun(hostName, status string, at time.Time) string {
 	return id
 }
 
+// allowOnBoxes records that the fixture's workflow works in dir without any login, so its runs there
+// may use a burst devbox: dir's origin is slug on GitHub, as seed-host reports it.
+func (f *fixture) allowOnBoxes(dir, slug string) {
+	f.t.Helper()
+	f.exec(`UPDATE hosts SET projects = coalesce((SELECT jsonb_agg(p) FROM jsonb_array_elements(projects) p WHERE p->>'directory' <> $1), '[]')
+		|| jsonb_build_array(jsonb_build_object('directory', $1::text, 'name', 'app', 'kind', 'git', 'originUrl', 'https://github.com/' || $2::text))
+		WHERE name = 'seed-host'`, dir, slug)
+	f.exec(`INSERT INTO devbox_allowed_work (account_id, workflow_id, repository) VALUES ($1, $2, lower($3)) ON CONFLICT DO NOTHING`, f.accountID, f.workflow, slug)
+}
+
+// queueForBox inserts a run queued on seed-host since at that a burst devbox may take.
+func (f *fixture) queueForBox(at time.Time) string {
+	f.t.Helper()
+	f.allowOnBoxes("/w/app", "example/app")
+	id := f.insertRun("seed-host", workflow.Queued, at)
+	f.exec(`UPDATE workflow_runs SET repo = '/w/app', project_selected = true WHERE id = $1`, id)
+	return id
+}
+
 func (f *fixture) instanceRow(id string) (state, deleteReason, wipeMethod string, wipeVerifiedAt, deletedAt, idleSince *time.Time, accrued float64) {
 	f.t.Helper()
 	err := f.d.Owner.QueryRow(context.Background(), `SELECT state, delete_reason, wipe_method, wipe_verified_at, deleted_at, idle_since, accrued_usd
@@ -1634,6 +1653,7 @@ func TestPlacementRefusesShortRemainingLifetimeDevbox(t *testing.T) {
 	runID := f.insertRun("seed-host", workflow.Queued, now)
 	f.exec(`UPDATE workflow_runs SET repo = '/w/app', project_selected = true WHERE id = $1`, runID)
 
+	f.allowOnBoxes("/w/app", "example/app")
 	eng := workflow.NewEngine(f.d.Owner, func() time.Time { return now })
 	if err := eng.StartQueued(ctx); err != nil {
 		t.Fatal(err)
@@ -1758,6 +1778,7 @@ func TestPlacementUsesWorkflowP75AndPrefersNewerBox(t *testing.T) {
 	runID := f.insertRun("seed-host", workflow.Queued, now)
 	f.exec(`UPDATE workflow_runs SET repo = '/w/app', project_selected = true WHERE id = $1`, runID)
 
+	f.allowOnBoxes("/w/app", "example/app")
 	eng := workflow.NewEngine(f.d.Owner, func() time.Time { return now })
 	if err := eng.StartQueued(ctx); err != nil {
 		t.Fatal(err)

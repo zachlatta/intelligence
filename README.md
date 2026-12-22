@@ -382,6 +382,12 @@ The hierarchy is hosts > workspaces > agents:
   and burst-moved runs (the Devboxes section of `/hosts`). The same trigger announces each state
   change, step and hourly accrual on the account's devbox topic. `hosts.ephemeral` marks an
   ephemeral burst host and `hosts.draining` stops new runs and start retries from being admitted while active work finishes.
+- `devbox_allowed_work` (`workflow_id`, `repository` as `owner/name`, `created_by`): the work known to
+  need no login, which the system may put on a burst devbox. Nothing else goes to one by itself. The
+  function `devbox_allows(account, workflow, run, directories)` is the rule itself, and
+  `workflow_runs.burst_barred` (`scheduled`, or `returned` from a box for a missing login) and
+  `burst_accepted_at` (a person chose the box, warned) are what it remembers of a run (Burst
+  devboxes and logins, below).
 - `host_provider_refusals`: providers a host's Paseo daemon refused to start (`Provider 'x' is
   disabled`), which the workflow queue does not place or start runs needing there while the
   refusal stands (Host auto, below).
@@ -3729,8 +3735,35 @@ moving to its own host answers 409, unless it was `auto` (then it stays there fo
 that has started answers 409: running runs never move. Moving a run therefore never makes a
 second proposal or run. Every host change is a `moved` event and a row of
 `workflow_run_host_moves` (`from_host`, `to_host`, `kind`: `move` by hand, `auto` by the
-queue for a run on host auto, `replace` after a long wait, below, and `reason`);
+queue for a run on host auto, `replace` after a long wait, below, `burst` onto a ready devbox,
+`home` off a devbox it may not use, `reschedule` for a started run off a devbox, and `reason`);
 `workflow_runs.moved_at`, `host_moves` and `replaced_at` sum them up.
+
+**Burst devboxes and logins.** A burst devbox (`hosts.ephemeral`) has no PDW login, vault agent or
+other login of the account's. So the system puts a run on one only when its workflow is listed in
+`devbox_allowed_work` for the GitHub repository of every directory it works in, matched by the origin
+the account's hosts report. A scheduled run never qualifies, nor does one that retries or continues a
+scheduled run, or one whose project is not chosen yet; whatever is not listed waits for its own host. The
+first entry is Factory Task on Intelligence's own repository. The owner changes the list under **Work allowed on devboxes** on
+`/hosts#devboxes` (`POST /api/devbox/allowed-work`); nothing is guessed from a task's text.
+
+- One rule (the SQL function `devbox_allows`) decides every way in: host `auto` for a new run, a
+  released one and a move to `auto`; re-placing after a long wait and moving to a ready box; retries,
+  follow-ups, and runs a provider refusal sends elsewhere; and a workflow set to a box by name. It is
+  asked once more as a queued run starts: one that may not be on its box goes back to its own host's
+  queue (a `home` host move) instead.
+- Demand and clones follow it too: a box is proposed only for queued runs it could take, naming only their
+  repositories, and a ready box clones only for them. A clone gives a run no access.
+- A person may still put a run on a box by name. Launching (`POST /api/workflow-runs`), moving and
+  approving there answer 409 with what the box lacks until the request says `"acceptNoLogins": true`; the pages show the warning beside the choice and send it.
+  A proposal naming a box carries the warning in its answer (`"warning"`, which `intelligence workflow
+  propose` prints). A schedule may not name a box: refused when made, changed or fired.
+- **A missing login sends the run home, once.** A run on a box that asks for a credential, or fails
+  with `--blocked-by credential`, neither waits for a person nor fails: its branch is pushed, and it is
+  queued on its own host at the same step (a `devbox_return` event). Its new orchestrator is told that part of
+  the step may be done already, and to check before repeating anything outside the repository (a
+  message, an order). After that it never goes to a box again, and asks as usual. An account with no
+  other host has nowhere to send it, so there the ask waits as usual.
 
 **Explicit repository.** A run or run proposal of a match-project workflow can name its repository:
 `"repo"` (a directory the run's host reports in `host_repositories`) on `POST /api/workflow-runs`
@@ -6602,6 +6635,11 @@ the account and enrollment routes, the host binaries and the streams (with a hos
   and `closest` (up to 3 listings, cheapest first: the cheapest over the ceiling, the biggest with
   less RAM or fewer threads, one that fits in another location); 502 when the auction cannot be
   reached; 409 with the check that failed; 503 on a server without devboxes.
+- `POST /api/devbox/allowed-work` `{"workflowId", "repository"}` (a GitHub `owner/name`): that
+  workflow's runs there need no login, so they may go to a burst devbox. `DELETE
+  /api/devbox/allowed-work/{workflow id}/{owner}/{name}` takes it back: a run that has started on a box stays,
+  a queued one goes home. Both answer 204, for the signed-in owner only; read the list from
+  `devbox_allowed_work`.
 - `POST /api/devbox/quote-defaults` `{"minRamGiB"?, "minCpus"?, "maxHourlyUsd"?, "locations"?,
   "preferFast"?}`: saves the account's quote defaults (`devbox_quote_defaults`; `{}` clears them),
   checked as above, and answers with the propose form's defaults (`propose_defaults` in
@@ -7650,7 +7688,8 @@ Probe (in `/etc/intelligence/probe.env`, written by `deploy/install-probe`):
   shared account (`DEVBOXES_SHARED_ACCOUNT=1`) the orphan sweep touches only servers named with it,
   with one exception: an unnamed server that one of this install's own orders delivered after its
   box was given up on, until the sweep has cancelled it (`devbox_instances.order_adopted_at`).
-  `deploy/devbox/README.md` has the details. Placement never re-homes, auto-places or starts an
+  `deploy/devbox/README.md` has the details. Only work listed as needing no login goes to a
+  box by itself (Burst devboxes and logins, above). Placement never re-homes, auto-places or starts an
   unlaunched run on a devbox whose remaining lifetime (`hard_expires_at` minus its provider's wipe
   budget) is shorter than the workflow's typical run duration (the p75 of that workflow's succeeded
   runs over the last 30 days, with a 2-hour floor), preferring newer boxes with more time left. When

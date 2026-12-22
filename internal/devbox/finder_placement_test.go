@@ -32,6 +32,8 @@ func finderFixture(t *testing.T, now time.Time) *fixture {
 		VALUES ('devbox-f-1', $1, 1, 8, 5, 0.2, 68719476736, 60000000000)`, now.Add(-time.Minute))
 	f.exec(`INSERT INTO devbox_instances (account_id, host_name, provider, state, hourly_usd, created_at, ready_at, hard_expires_at)
 		VALUES ($1, 'devbox-f-1', 'hetzner_auction', 'ready', 0.18, $2, $2, $3)`, f.accountID, now, now.Add(8*time.Hour))
+	f.allowOnBoxes("/w/app", "example/app")
+	f.allowOnBoxes("/w/other", "example/other")
 	return f
 }
 
@@ -43,19 +45,20 @@ func (f *fixture) hostOf(id string) (h string) {
 	return h
 }
 
-// Starting a run on host auto, and setting a queued or waiting one to it, follow the queue's rule:
-// a run whose project is still to be found takes a burst box only if the box has its choices.
-func TestHostAutoKeepsAProjectFinderOffABoxWithoutItsChoices(t *testing.T) {
+// A run whose project is still to be found may turn out to need any login, so it never goes to a
+// burst box by itself, even one with every repository its workflow is allowed there. Only naming one
+// with a "Repo:" line chooses the project, for a new run.
+func TestHostAutoKeepsAProjectFinderOffABox(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name, input, boxHas, want string
+		name, input, boxHas, moved, started string
 	}{
-		{"no repository named", "fix the login page", "", "seed-host"},
-		{"a named repository no host has", "Repo: /w/none\nfix it", "", "seed-host"},
-		{"a named repository the box lacks", "Repo: /w/other\nfix it", "", "seed-host"},
-		{"a named repository the box has", "Repo: /w/app\nfix it", "", "devbox-f-1"},
-		{"a box with every choice", "fix the login page", finderBoth, "devbox-f-1"},
-		{"a box with every choice, and a repository no host has", "Repo: /w/none\nfix it", finderBoth, "devbox-f-1"},
+		{"no repository named", "fix the login page", "", "seed-host", "seed-host"},
+		{"a named repository no host has", "Repo: /w/none\nfix it", "", "seed-host", "seed-host"},
+		{"a named repository the box lacks", "Repo: /w/other\nfix it", "", "seed-host", "seed-host"},
+		{"a named repository the box has", "Repo: /w/app\nfix it", "", "seed-host", "devbox-f-1"},
+		{"a box with every choice", "fix the login page", finderBoth, "seed-host", "seed-host"},
+		{"a box with every choice, and a repository no host has", "Repo: /w/none\nfix it", finderBoth, "seed-host", "seed-host"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -71,8 +74,8 @@ func TestHostAutoKeepsAProjectFinderOffABoxWithoutItsChoices(t *testing.T) {
 			if _, err := eng.MoveRunHost(ctx, f.accountID, moved, workflow.HostAuto); err != nil {
 				t.Fatal(err)
 			}
-			if h := f.hostOf(moved); h != tc.want {
-				t.Errorf("MoveRunHost put the queued run on %s, want %s", h, tc.want)
+			if h := f.hostOf(moved); h != tc.moved {
+				t.Errorf("MoveRunHost put the queued run on %s, want %s", h, tc.moved)
 			}
 			f.exec(`UPDATE workflow_runs SET status = 'succeeded' WHERE id = $1`, moved)
 
@@ -80,16 +83,16 @@ func TestHostAutoKeepsAProjectFinderOffABoxWithoutItsChoices(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if h := f.hostOf(started); h != tc.want {
-				t.Errorf("StartRun put the run on %s, want %s", h, tc.want)
+			if h := f.hostOf(started); h != tc.started {
+				t.Errorf("StartRun put the run on %s, want %s", h, tc.started)
 			}
 		})
 	}
 }
 
-// With its own host away, a finder's run is not sent to a box that lacks its choices: a new one is
+// With its own host away, a finder's run is not sent to a box either: a new one is
 // refused with the reason, and one waiting on its dependencies stays where it is.
-func TestHostAutoWithOnlyABoxWithoutTheFindersChoices(t *testing.T) {
+func TestHostAutoWithOnlyABoxConnected(t *testing.T) {
 	t.Parallel()
 	ctx, now := context.Background(), t0
 	f := finderFixture(t, now)
@@ -98,8 +101,8 @@ func TestHostAutoWithOnlyABoxWithoutTheFindersChoices(t *testing.T) {
 
 	if id, err := eng.StartRun(ctx, f.accountID, f.workflow, "fix the login page", workflow.HostAuto); err == nil {
 		t.Errorf("StartRun put the run on %s", f.hostOf(id))
-	} else if !strings.Contains(err.Error(), "Repo:") {
-		t.Errorf("the refusal does not say how to use the box: %v", err)
+	} else if !strings.Contains(err.Error(), "devbox_allowed_work") {
+		t.Errorf("the refusal does not say why the box is no use: %v", err)
 	}
 	waiting := f.insertRun("seed-host", workflow.WaitingDependency, now)
 	if _, err := eng.MoveRunHost(ctx, f.accountID, waiting, workflow.HostAuto); err != nil {
@@ -110,42 +113,32 @@ func TestHostAutoWithOnlyABoxWithoutTheFindersChoices(t *testing.T) {
 	}
 }
 
-// A run whose project is still to be found picks from its host's repositories. A burst box has
-// only some of them, so such a run moves to one only when it names a repository the box has, or
-// the box has every one its own host does; otherwise it would work in the wrong project.
-func TestAProjectFinderMovesOnlyToABoxWithItsChoices(t *testing.T) {
+// The queue leaves such a run where it is too, until its project is chosen.
+func TestAProjectFinderNeverMovesToABox(t *testing.T) {
 	t.Parallel()
 	ctx, now := context.Background(), t0
 	f := finderFixture(t, now)
+	f.exec(`UPDATE hosts SET projects = $1::jsonb WHERE name = 'devbox-f-1'`, finderBoth)
 	run := func(input string) string {
 		id := f.insertRun("seed-host", workflow.Queued, now)
 		f.exec(`UPDATE workflow_runs SET input = $2 WHERE id = $1`, id, input)
 		return id
 	}
-	open, there, elsewhere := run("fix the login page"), run("Repo: /w/app\nfix it"), run("Repo: /w/other\nfix it")
+	open, named := run("fix the login page"), run("Repo: /w/app\nfix it")
 	eng := workflow.NewEngine(f.d.Owner, func() time.Time { return now })
 	if err := eng.StartQueued(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if h := f.hostOf(open); h != "seed-host" {
-		t.Errorf("a run with no repository named moved to %s, which has only one of its choices", h)
+	for _, id := range []string{open, named} {
+		if h := f.hostOf(id); h != "seed-host" {
+			t.Errorf("a run with no project chosen moved to %s", h)
+		}
 	}
-	if h := f.hostOf(elsewhere); h != "seed-host" {
-		t.Errorf("a run naming /w/other moved to %s, which lacks it", h)
-	}
-	if h := f.hostOf(there); h != "devbox-f-1" {
-		t.Errorf("a run naming /w/app stayed on %s", h)
-	}
-
-	// The box has room again, and no other run wants it.
-	f.exec(`UPDATE workflow_runs SET status = 'succeeded' WHERE id IN ($1, $2)`, there, elsewhere)
-	f.exec(`UPDATE hosts SET projects = $1::jsonb WHERE name = 'devbox-f-1'`, finderBoth)
+	f.exec(`UPDATE workflow_runs SET repo = '/w/app', project_selected = true WHERE id = $1`, named)
 	if err := eng.StartQueued(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if h := f.hostOf(open); h != "devbox-f-1" {
-		var why string
-		_ = f.d.Owner.QueryRow(ctx, `SELECT queue_reason FROM workflow_runs WHERE id = $1`, open).Scan(&why)
-		t.Errorf("a run stayed on %s though the box has every choice (%s)", h, why)
+	if h := f.hostOf(named); h != "devbox-f-1" {
+		t.Errorf("with its project chosen the run stayed on %s", h)
 	}
 }

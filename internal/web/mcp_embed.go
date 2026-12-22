@@ -341,6 +341,7 @@ type embedProposalPageData struct {
 	Status            string
 	StartedRunID      string
 	Pending           bool
+	HostWarning       string
 	SecretsConfigured bool
 	SecretSlots       []workflow.SecretRequest
 	Token             string
@@ -538,6 +539,7 @@ func (a *app) embedProposalPage(w http.ResponseWriter, r *http.Request) {
 			}
 			switch data.Operation {
 			case "run":
+				data.HostWarning = a.proposalHostWarning(r.Context(), workflow.ProposalRequest{Operation: data.Operation, Host: data.Host})
 				if data.Host == "" && beforeState != nil {
 					data.Host = beforeState.Definition.Host
 				}
@@ -617,6 +619,9 @@ func (a *app) embedDecideProposal(action string) http.HandlerFunc {
 		if action == "approve" && body.Revision > 0 {
 			ctx = workflow.WithExpectedProposalRevision(ctx, body.Revision)
 		}
+		if action == "approve" && body.AcceptNoLogins {
+			ctx = workflow.WithDevboxAccepted(ctx)
+		}
 		if err := a.wf.DecideWithSecrets(ctx, v.acct.ID, v.acct.Username, id, action, body.Reason, body.Secrets); err != nil {
 			workflowError(w, err)
 			return
@@ -683,6 +688,9 @@ func (a *app) embedFormDecideProposal(action string) http.HandlerFunc {
 					return
 				}
 				ctx = workflow.WithExpectedProposalRevision(ctx, rev)
+			}
+			if r.PostForm.Get("acceptNoLogins") == "true" {
+				ctx = workflow.WithDevboxAccepted(ctx)
 			}
 		}
 		if err := a.wf.DecideWithSecrets(ctx, v.acct.ID, v.acct.Username, id, action, reason, secrets); err != nil {

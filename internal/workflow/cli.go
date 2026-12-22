@@ -57,7 +57,9 @@ The agents of a workflow run move it with these, on the run's host:
                                        a login, access, a paid account); the run keeps running and waits on it only if it
                                        reaches that step unanswered
   done      --run <id> [--summary <text>|@<file>|-]  finish the run now
-  fail      --run <id> --why <text>|@<file>|-
+  fail      --run <id> --why <text>|@<file>|- [--blocked-by credential]
+                                       --blocked-by credential: a login is missing; on a burst devbox the run goes back,
+                                       once, to its own host and carries on there instead of failing
   cancel    --run <id> --why <text>|@<file>|-   the human asked to stop this run
   suggest   --run <id> <group_token> [--exclude <provider/model>]  record a fresh suggestion without moving
   suggest   <group> [--host <host>] [--exclude <provider/model,...>] [--json]
@@ -86,7 +88,8 @@ The agents of a workflow run move it with these, on the run's host:
                                        propose an account-level standing input that applies to matching runs created
                                        while it is active; takes effect only after the owner approves it in the browser
 
-  propose <file.json>|-                propose a workflow change or run; prints its approval URL
+  propose <file.json>|-                propose a workflow change or run; prints its approval URL, and a
+                                      warning when the run names a burst devbox, which has no PDW or vault login
   withdraw <id> --reason <text>|@<file>|-        withdraw your pending proposal with a reason
   answer-proposal --proposal <id> --question <id> --note <file>|- [--reopen]
                                       post a dispatched question's Markdown answer
@@ -187,6 +190,7 @@ func CLI(ctx context.Context, args []string, getenv func(string) string, stdin i
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	var out struct {
 		Message string `json:"message"`
+		Warning string `json:"warning"`
 	}
 	if json.Unmarshal(b, &out) != nil || out.Message == "" {
 		out.Message = strings.TrimSpace(string(b))
@@ -194,6 +198,9 @@ func CLI(ctx context.Context, args []string, getenv func(string) string, stdin i
 	if resp.StatusCode/100 != 2 {
 		fmt.Fprintf(stderr, "%s (%s)\n", out.Message, resp.Status)
 		return 1
+	}
+	if out.Warning != "" {
+		fmt.Fprintln(stderr, "Warning: "+out.Warning)
 	}
 	if rawOut {
 		fmt.Fprintln(stdout, strings.TrimSpace(string(b)))

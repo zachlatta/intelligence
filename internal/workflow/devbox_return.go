@@ -1,0 +1,132 @@
+package workflow
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/fleet"
+	"github.com/zachlatta/intelligence/internal/hostclient"
+)
+
+// The safety net under devbox_logins.go: work thought to need no login can still find one missing on
+// a burst devbox. Its agent says so (an ask for a credential, or fail --blocked-by credential), and
+// instead of asking a person or failing, the run goes back to its own host, once: its branch is
+// pushed, then EvacuateFromDevbox requeues it there at the same step. workflow_runs.burst_barred is
+// 'returned' from the moment the agent says so, which keeps the run off boxes from then on, and
+// while its host is still the box, marks a return ReconcileDevboxReturns has yet to finish.
+
+// devboxPushTTL is how long a returning run's box has to push its branch before it goes home anyway.
+const devboxPushTTL = 10 * time.Minute
+
+// DevboxRule tells an agent on a burst devbox what it lacks and how to say that it matters.
+const DevboxRule = "This run is on a burst devbox, a temporary computer with no PDW login, no vault and none of the account's other logins. " +
+	"If a step needs one of them, never ask anyone for a login, and never paste, copy or set one up here. Commit your work, then run:\n\n" +
+	"  intelligence workflow fail --run {{run}} --blocked-by credential --why '<which login is missing, and what outside this repository you already did>'\n\n" +
+	"This does not fail the run: Intelligence pushes its branch and starts it again at this step on its own computer, where the logins are. It works once. " +
+	"Pass this rule to every worker."
+
+// returnFromDevbox handles move m when it says that r, on a burst devbox, misses a login: r will go
+// home, nobody is asked, and it does not fail. handled is false for any other move or run.
+func (e *Engine) returnFromDevbox(ctx context.Context, tx pgx.Tx, r run, m Move) (msg string, handled bool, _ error) {
+	if r.Runtime == RuntimeContainer {
+		return "", false, nil
+	}
+	if box, err := IsDevbox(ctx, tx, r.Host); err != nil || !box {
+		return "", false, err
+	}
+	var barred string
+	if err := tx.QueryRow(ctx, "SELECT burst_barred FROM workflow_runs WHERE id = $1", r.ID).Scan(&barred); err != nil {
+		return "", false, err
+	}
+	if barred == "returned" {
+		return "", true, conflict("This run is going back to its own computer, where another agent takes it from here. Do nothing more for it: end your turn.")
+	}
+	if !credentialMove(r, m) {
+		return "", false, nil
+	}
+	home, err := resolveHomeHost(ctx, tx, r)
+	if err != nil || home == "" {
+		return "", false, err // nowhere to go: the usual ask or failure
+	}
+	said := strings.TrimSpace(m.Why)
+	if m.Move == "ask" {
+		said = strings.TrimSpace(m.Note)
+	}
+	if said == "" {
+		said = "A login is missing."
+	}
+	if err := e.event(ctx, tx, r, "devbox_return", ptr(r.Step), nil, said); err != nil {
+		return "", false, err
+	}
+	now := e.Now()
+	if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET burst_barred = 'returned', updated_at = $2 WHERE id = $1", r.ID, now); err != nil {
+		return "", false, err
+	}
+	if r.Branch != "" && r.Repo != "" {
+		args, err := json.Marshal(hostclient.DevboxPushBranchArgs{RunID: r.ID, WorkspaceID: r.WorkspaceID, Directory: r.Repo, Branch: r.Branch})
+		if err != nil {
+			return "", false, err
+		}
+		if _, err := fleet.EnqueueTx(ctx, tx, r.Host, hostclient.DevboxPushBranchKind, args, devboxPushTTL, now); err != nil {
+			return "", false, err
+		}
+	}
+	return fmt.Sprintf("Not asked, and not failed: %s has no logins, so this run goes back to %s, which may have what is missing. "+
+		"Intelligence pushes its branch and starts it there again at this step. Do nothing more for it: end your turn.", r.Host, home), true, nil
+}
+
+// reconcileDevboxReturnsBestEffort is ReconcileDevboxReturns after a commit: the queue's next pass
+// tries again what fails here.
+func (e *Engine) reconcileDevboxReturnsBestEffort(ctx context.Context) {
+	if err := e.ReconcileDevboxReturns(ctx); err != nil {
+		log.Printf("devbox returns: %v", err)
+	}
+}
+
+// ReconcileDevboxReturns sends home every run that said a login is missing on its burst devbox, once
+// the box has pushed its branch, failed to, or run out of time to. A return that fails is tried
+// again on the next queue pass.
+func (e *Engine) ReconcileDevboxReturns(ctx context.Context) error {
+	rows, err := e.p.Query(ctx, `SELECT r.id::text, r.account_id, coalesce(c.status, ''), coalesce(c.error, '')
+		FROM workflow_runs r JOIN hosts h ON h.name = r.host
+		LEFT JOIN LATERAL (SELECT c.status, c.error, c.expires_at FROM commands c
+			WHERE c.host = r.host AND c.kind = $1 AND c.args->>'runId' = r.id::text ORDER BY c.created_at DESC LIMIT 1) c ON true
+		WHERE r.burst_barred = 'returned' AND h.ephemeral AND r.status NOT IN ('succeeded', 'failed', 'canceled')
+		  AND (c.status IS NULL OR c.status NOT IN ('queued', 'sent', 'running') OR c.expires_at <= $2)
+		ORDER BY r.created_at, r.id`, hostclient.DevboxPushBranchKind, e.Now())
+	if err != nil {
+		return err
+	}
+	type returning struct {
+		id, push, pushErr string
+		account           int64
+	}
+	runs, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (v returning, err error) {
+		return v, row.Scan(&v.id, &v.account, &v.push, &v.pushErr)
+	})
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, r := range runs {
+		reason := "a login this run needs is missing on that burst devbox"
+		if r.push != "" && r.push != hostclient.CommandSucceeded {
+			reason += "; its branch could not be pushed from there"
+			if r.pushErr != "" {
+				reason += " (" + oneLine(r.pushErr) + ")"
+			}
+			reason += ", so its newest commits may be missing"
+		}
+		if err := e.EvacuateFromDevbox(ctx, r.account, r.id, reason); err != nil {
+			errs = append(errs, fmt.Errorf("return run %s from its devbox: %w", r.id, err))
+		}
+	}
+	return errors.Join(errs...)
+}

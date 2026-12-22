@@ -82,6 +82,22 @@ describe("mcp_embed.ts", () => {
     });
   });
 
+  test("approving a run on a burst devbox says its warning was read", async () => {
+    dom = installDom({
+      url: `https://intel.example.test/embed/workflow-proposals/${PROPOSAL_ID}?token=${EMBED_TOKEN}`,
+      html: pendingEmbedHTML().replace('<input type="hidden" name="theme" value="">', '<input type="hidden" name="acceptNoLogins" value="true">'),
+    });
+    let body = "";
+    globalThis.fetch = (async (_url: string, init?: RequestInit) => {
+      body = String(init?.body);
+      return new Response("Try again", { status: 500 });
+    }) as typeof fetch;
+    loadTSModule("mcp_embed.ts");
+    document.getElementById("approve-form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await tick();
+    expect(JSON.parse(body)).toEqual({ acceptNoLogins: true });
+  });
+
   test("single-click Reject submits immediately with optional reason and presigned token", async () => {
     dom = installDom({
       url: `https://intel.example.test/embed/workflow-proposals/${PROPOSAL_ID}?token=${EMBED_TOKEN}`,

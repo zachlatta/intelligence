@@ -108,6 +108,7 @@ func (e *Engine) EvacuateFromDevbox(ctx context.Context, account int64, runID, r
 			    queue_reason = '',
 			    estimated_memory_bytes = $5,
 			    estimated_memory_source = $6,
+			    burst_accepted_at = NULL,
 			    moved_at = $7,
 			    host_moves = host_moves + 1,
 			    updated_at = $7,
@@ -142,42 +143,23 @@ func (e *Engine) EvacuateFromDevbox(ctx context.Context, account int64, runID, r
 	return err
 }
 
-// resolveHomeHost picks the non-ephemeral home host for r:
-//  1. The workflow definition's configured host (when named, owned, non-ephemeral, and not r.Host).
-//  2. The most recent non-ephemeral host r moved from in workflow_run_host_moves.
+// resolveHomeHost picks the non-ephemeral home host for r (r.ID may be empty: a run not made yet):
+//  1. The most recent non-ephemeral host r moved from in workflow_run_host_moves.
+//  2. The workflow definition's configured host (when named, owned, non-ephemeral, and not r.Host).
 //  3. Any non-ephemeral, unarchived host of r.Account (preferring one reporting r.Repo, then connected).
 func resolveHomeHost(ctx context.Context, tx pgx.Tx, r run) (string, error) {
-	isValidHome := func(host string) (bool, error) {
-		if host == "" || host == HostAuto || host == r.Host {
-			return false, nil
-		}
-		var ok bool
-		err := tx.QueryRow(ctx, `SELECT EXISTS (
-			SELECT 1 FROM host_keys k
-			JOIN hosts h ON h.name = k.host
-			WHERE k.account_id = $1 AND k.host = $2 AND NOT h.ephemeral AND h.archived_at IS NULL
-		)`, r.Account, host).Scan(&ok)
-		return ok, err
+	var home string
+	err := tx.QueryRow(ctx, `SELECT c.host FROM (
+			SELECT m.from_host AS host, 1 AS rank, m.id FROM workflow_run_host_moves m WHERE m.run_id = NULLIF($1, '')::uuid
+			UNION ALL SELECT $4, 2, 0) c
+		JOIN host_keys k ON k.host = c.host AND k.account_id = $2
+		JOIN hosts h ON h.name = c.host
+		WHERE c.host <> $3 AND NOT h.ephemeral AND h.archived_at IS NULL
+		ORDER BY c.rank, c.id DESC LIMIT 1`, r.ID, r.Account, r.Host, r.Def.Host).Scan(&home)
+	if err == nil {
+		return home, nil
 	}
-
-	if ok, err := isValidHome(r.Def.Host); err != nil {
-		return "", err
-	} else if ok {
-		return r.Def.Host, nil
-	}
-
-	var prevHost string
-	err := tx.QueryRow(ctx, `SELECT m.from_host
-		FROM workflow_run_host_moves m
-		JOIN host_keys k ON k.host = m.from_host AND k.account_id = $2
-		JOIN hosts h ON h.name = m.from_host
-		WHERE m.run_id = $1 AND m.from_host <> $3 AND NOT h.ephemeral AND h.archived_at IS NULL
-		ORDER BY m.at DESC, m.id DESC
-		LIMIT 1`, r.ID, r.Account, r.Host).Scan(&prevHost)
-	if err == nil && prevHost != "" {
-		return prevHost, nil
-	}
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+	if !errors.Is(err, pgx.ErrNoRows) {
 		return "", err
 	}
 
@@ -224,9 +206,20 @@ func loadRescheduledResumeContext(ctx context.Context, tx pgx.Tx, r run, d Defin
 	if r.Step >= 0 && r.Step < len(d.Steps) {
 		fmt.Fprintf(&b, "- Resuming at step %d of %d: %s (id %s). Do not redo completed earlier steps.\n",
 			r.Step+1, len(d.Steps), d.Steps[r.Step].Title, d.Steps[r.Step].ID)
+		b.WriteString("- Part of this step may already be done, including actions outside this repository: a message or email sent, an order or payment placed, a form submitted, a push. " +
+			"Check what was done (sent mail, the service itself, this run's page and branch) before you act, and never repeat one.\n")
 	}
 	if r.Branch != "" {
 		fmt.Fprintf(&b, "- Worktree branch: %s. Inspect `git status` and `git log` to see work already committed on this branch.\n", r.Branch)
+	}
+
+	var missing string
+	if err := tx.QueryRow(ctx, `SELECT coalesce((SELECT text FROM workflow_run_events
+		WHERE run_id = $1 AND kind = 'devbox_return' ORDER BY id DESC LIMIT 1), '')`, r.ID).Scan(&missing); err != nil {
+		return "", err
+	}
+	if missing != "" {
+		fmt.Fprintf(&b, "\nWhat the agent there said it was missing (try it again here before you ask anyone):\n\n%s\n", missing)
 	}
 
 	if strings.TrimSpace(r.ResumePrompt) != "" {

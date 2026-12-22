@@ -62,6 +62,10 @@ func (e *Engine) retryStart(ctx context.Context, tx pgx.Tx, r run, c fleet.Comma
 	if at.Before(*due) {
 		return true, msg, nil
 	}
+	// Nothing has started: a run that may not use its burst devbox retries on its own host.
+	if left, hold, err := e.offDevbox(ctx, tx, r); err != nil || left || hold != "" {
+		return true, msg, err
+	}
 	overdue := !at.Before(due.Add(RetryWaitLimit))
 	ready, err := retryHostReady(ctx, tx, r.Host, at)
 	if overdue && errors.Is(err, pgx.ErrNoRows) {
@@ -248,7 +252,7 @@ func (e *Engine) replaceAwayRetry(ctx context.Context, tx pgx.Tx, r run, due, at
 	if err != nil || len(repos) == 0 {
 		return r, false, err // a finder run with no repository yet: leave it to its host
 	}
-	hosts, err := e.eligibleHosts(ctx, tx, r.Account, repos)
+	hosts, err := e.eligibleHosts(ctx, tx, r.work(repos))
 	if err != nil {
 		return r, false, err
 	}

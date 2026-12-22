@@ -469,6 +469,8 @@ func TestReadyBoxClonesTheRepositoriesOfQueuedRuns(t *testing.T) {
 		run := f.insertRun("seed-host", "queued", now)
 		f.exec(`UPDATE workflow_runs SET requested_repo = $2 WHERE id = $1`, run, dir)
 	}
+	f.allowOnBoxes("/home/someone/dev/org/have", "org/have")
+	f.allowOnBoxes("/home/someone/dev/alias/want", "org/want")
 	clones := func() (out []hostclient.DevboxEnsureRepoArgs) {
 		t.Helper()
 		rows, err := f.d.Owner.Query(ctx, `SELECT args FROM commands WHERE host = 'devbox-drain-1' AND kind = $1 ORDER BY created_at`, hostclient.DevboxEnsureRepoKind)
@@ -529,7 +531,7 @@ func TestDetectorFallsBackToTheUsualSizeWhenNoHeavyListing(t *testing.T) {
 	fp.MaxRAMGiB = 64
 	_, det := newTestDetector(f, fp, &fakePush{}, &now)
 	for range 6 {
-		f.insertRun("seed-host", "queued", now.Add(-20*time.Minute))
+		f.queueForBox(now.Add(-20 * time.Minute))
 	}
 	props, err := det.Detect(ctx)
 	if err != nil || len(props) != 1 || props[0].Spec.RAMGiB != 64 {
@@ -558,7 +560,7 @@ func TestDetectorKeepsASavedSizeWhenNothingMatches(t *testing.T) {
 		t.Fatal(err)
 	}
 	for range 6 {
-		f.insertRun("seed-host", "queued", now.Add(-20*time.Minute))
+		f.queueForBox(now.Add(-20 * time.Minute))
 	}
 	if props, err := det.Detect(ctx); !errors.Is(err, devbox.ErrNoListing) || len(props) != 0 {
 		t.Fatalf("proposals = %+v, err = %v", props, err)

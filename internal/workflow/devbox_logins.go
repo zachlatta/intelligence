@@ -1,0 +1,265 @@
+package workflow
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// A burst devbox has none of the account's logins: no PDW, no vault agent, nothing the account's
+// own computers were signed in to by hand. So the system puts a run on one only when its workflow
+// and repository are recorded as working without them (devbox_allowed_work), and never a scheduled
+// one. The rule itself is the SQL function devbox_allows, which every placement path asks (through
+// eligibleHosts, newRunHost and offDevbox here, and in internal/devbox's detector), so a run no one
+// recorded stays on its own host. A person can still pick a box by name, once warned.
+
+// DevboxNoLogins is what a person is told before putting a run on burst devbox host.
+func DevboxNoLogins(host string) string {
+	return fmt.Sprintf("%s is a burst devbox: it has no PDW or vault login, and no other login of this account's. A run that needs one cannot finish there.", host)
+}
+
+// unwarned refuses host, a burst devbox, named without WithDevboxAccepted.
+func unwarned(host string) error {
+	return conflict("%s To use it anyway, confirm that you read this (acceptNoLogins).", DevboxNoLogins(host))
+}
+
+type (
+	devboxAcceptedKey struct{}
+	scheduledKey      struct{}
+)
+
+// WithDevboxAccepted marks ctx as a person's choice of a burst devbox by name, made after reading
+// DevboxNoLogins.
+func WithDevboxAccepted(ctx context.Context) context.Context {
+	return context.WithValue(ctx, devboxAcceptedKey{}, true)
+}
+
+func devboxAccepted(ctx context.Context) bool {
+	ok, _ := ctx.Value(devboxAcceptedKey{}).(bool)
+	return ok
+}
+
+// withSchedule marks ctx as starting a schedule's run.
+func withSchedule(ctx context.Context) context.Context {
+	return context.WithValue(ctx, scheduledKey{}, true)
+}
+
+func scheduledStart(ctx context.Context) bool {
+	ok, _ := ctx.Value(scheduledKey{}).(bool)
+	return ok
+}
+
+// devboxWork is what the rule decides on: a workflow in the directories it works in, as run (""
+// for a new run, or the run a new one retries).
+type devboxWork struct {
+	account    int64
+	workflowID string
+	run        string
+	dirs       []string
+	scheduled  bool // a schedule is starting it: its run does not say so yet
+}
+
+// work is r in repos, the directories it needs (runPlacementRepos).
+func (r run) work(repos []string) devboxWork {
+	return devboxWork{account: r.Account, workflowID: r.WorkflowID, run: r.ID, dirs: repos}
+}
+
+// newWork is a new run of workflowID in repos, started by ctx's caller.
+func newWork(ctx context.Context, account int64, workflowID string, repos []string) devboxWork {
+	retryOf, _ := ctx.Value(retryOfKey{}).(string)
+	return devboxWork{account: account, workflowID: workflowID, run: retryOf, dirs: repos, scheduled: scheduledStart(ctx)}
+}
+
+type rowQuerier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+// IsDevbox says whether host is a burst devbox.
+func IsDevbox(ctx context.Context, q rowQuerier, host string) (bool, error) {
+	var box bool
+	err := q.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM hosts WHERE name = $1 AND ephemeral)", host).Scan(&box)
+	return box, err
+}
+
+// devboxAllows says whether the system may put w on a burst devbox (devbox_allows).
+func devboxAllows(ctx context.Context, tx pgx.Tx, w devboxWork) (bool, error) {
+	if w.scheduled || len(w.dirs) == 0 {
+		return false, nil
+	}
+	var ok bool
+	err := tx.QueryRow(ctx, "SELECT devbox_allows($1, $2, NULLIF($3, '')::uuid, $4::text[])", w.account, w.workflowID, w.run, w.dirs).Scan(&ok)
+	return ok, err
+}
+
+// allowedHosts are hosts without the burst devboxes, unless w may go to one.
+func allowedHosts(ctx context.Context, tx pgx.Tx, hosts []string, w devboxWork) ([]string, error) {
+	rows, err := tx.Query(ctx, "SELECT name FROM hosts WHERE name = ANY($1::text[]) AND ephemeral", hosts)
+	if err != nil {
+		return nil, err
+	}
+	boxes, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil || len(boxes) == 0 {
+		return hosts, err
+	}
+	if ok, err := devboxAllows(ctx, tx, w); err != nil || ok {
+		return hosts, err
+	}
+	return slices.DeleteFunc(slices.Clone(hosts), func(h string) bool { return slices.Contains(boxes, h) }), nil
+}
+
+// homeInstead is host, or when it is a burst devbox w may not use, the host of the account's to use
+// instead ("" when it has none).
+func homeInstead(ctx context.Context, tx pgx.Tx, host string, d Definition, w devboxWork) (string, error) {
+	if box, err := IsDevbox(ctx, tx, host); err != nil || !box {
+		return host, err
+	}
+	if ok, err := devboxAllows(ctx, tx, w); err != nil || ok {
+		return host, err
+	}
+	repo := ""
+	if len(w.dirs) > 0 {
+		repo = w.dirs[0]
+	}
+	return resolveHomeHost(ctx, tx, run{ID: w.run, Account: w.account, Host: host, Repo: repo, Def: d})
+}
+
+// newRunHost is the host a new run of d starts on, given host, which its caller named (chosen), its
+// workflow is set to, or host auto picked. Only a person who was told what a burst devbox lacks
+// (WithDevboxAccepted) starts a run there by naming it, and accepted says so; a schedule never does.
+// A workflow set to a box, or a run retried from one, uses it only for allowed work, and goes to a
+// permanent host otherwise.
+func (e *Engine) newRunHost(ctx context.Context, tx pgx.Tx, account int64, workflowID string, d Definition, host, chosen, input, explicitRepo string) (_ string, accepted bool, _ error) {
+	box, err := IsDevbox(ctx, tx, host)
+	if err != nil || !box {
+		return host, false, err
+	}
+	retryOf, _ := ctx.Value(retryOfKey{}).(string)
+	named := chosen == host && retryOf == ""
+	switch {
+	case scheduledStart(ctx) && named:
+		return "", false, ScheduleOnDevbox(host)
+	case devboxAccepted(ctx) && !scheduledStart(ctx):
+		return host, true, nil
+	case named:
+		return "", false, unwarned(host)
+	}
+	required, optional, err := placementRepos(d, input, explicitRepo)
+	if err != nil {
+		required, optional = nil, "" // routes read from Git later: unknown, so not allowed
+	}
+	if optional != "" {
+		if has, err := repoReported(ctx, tx, host, optional); err != nil {
+			return "", false, err
+		} else if has {
+			required = []string{optional}
+		}
+	}
+	home, err := homeInstead(ctx, tx, host, d, newWork(ctx, account, workflowID, required))
+	if err != nil {
+		return "", false, err
+	}
+	if home == "" {
+		return "", false, bad("%s This run may need a login, and this account has no other host for it.", DevboxNoLogins(host))
+	}
+	if home != host && d.Project.TreeSource != nil {
+		return "", false, bad("%s Set this workflow to a permanent host.", DevboxNoLogins(host))
+	}
+	return home, false, nil
+}
+
+// markDevboxStart records on new run id what the rule needs to remember: that a schedule started it,
+// or that a person put it on its burst devbox.
+func (e *Engine) markDevboxStart(ctx context.Context, tx pgx.Tx, id string, onDevbox bool) error {
+	if !onDevbox && !scheduledStart(ctx) {
+		return nil
+	}
+	_, err := tx.Exec(ctx, `UPDATE workflow_runs SET burst_barred = CASE WHEN $2 THEN 'scheduled' ELSE burst_barred END,
+		burst_accepted_at = CASE WHEN $3 THEN $4::timestamptz END WHERE id = $1`, id, scheduledStart(ctx), onDevbox, e.Now())
+	return err
+}
+
+// ScheduleOnDevbox refuses a schedule set to burst devbox host.
+func ScheduleOnDevbox(host string) error {
+	return bad("a schedule cannot use %s: it is a burst devbox, with no PDW or vault login, and it goes away. Leave the host out, or name a permanent one", host)
+}
+
+// offDevbox takes run r, on a burst devbox and not started, off it when it may not be there: not
+// chosen by a person and not allowed (it was moved before the rule, or its record was removed). It
+// goes back to its own host's queue, in the place its age gives it. left says it moved; hold is why
+// it must not start yet when it could not. The caller holds r.Host's queue lock and r's row lock (or
+// will not start r without it); the other host's lock is only tried, as lock order is by name.
+func (e *Engine) offDevbox(ctx context.Context, tx pgx.Tx, r run) (left bool, hold string, _ error) {
+	started := !r.nothingRan() || r.ResumeQueuedAt != nil || r.Status != WaitingDependency && r.Status != Queued && r.StartRetryAt == nil
+	if started || r.Runtime == RuntimeContainer {
+		return false, "", nil
+	}
+	if box, err := IsDevbox(ctx, tx, r.Host); err != nil || !box {
+		return false, "", err
+	}
+	var accepted bool
+	if err := tx.QueryRow(ctx, "SELECT burst_accepted_at IS NOT NULL FROM workflow_runs WHERE id = $1 FOR UPDATE", r.ID).Scan(&accepted); err != nil || accepted {
+		return false, "", err
+	}
+	repos, err := runPlacementRepos(ctx, tx, r)
+	if err != nil {
+		return false, "", err
+	}
+	if ok, err := devboxAllows(ctx, tx, r.work(repos)); err != nil || ok {
+		return false, "", err
+	}
+	if len(repos) > 0 && r.Repo == "" {
+		r.Repo = repos[0] // for the choice of home; moveRunHost leaves the run's own alone
+	}
+	home, err := resolveHomeHost(ctx, tx, r)
+	if err != nil {
+		return false, "", err
+	}
+	if home == "" {
+		return false, fmt.Sprintf("%s has no PDW or vault login, which this run may need, and this account has no other host for it", r.Host), nil
+	}
+	locked, err := tryLockQueue(ctx, tx, home)
+	if err != nil {
+		return false, "", err
+	}
+	if !locked {
+		return false, fmt.Sprintf("going back to %s: %s has no PDW or vault login, which this run may need", home, r.Host), nil
+	}
+	if r.WorkspaceID != "" {
+		// A failed start made it; no agent ever ran in it.
+		if err := e.archiveRun(ctx, tx, r); err != nil {
+			return false, "", err
+		}
+		if _, err := tx.Exec(ctx, "UPDATE workflow_runs SET workspace_id = '' WHERE id = $1", r.ID); err != nil {
+			return false, "", err
+		}
+	}
+	reason := fmt.Sprintf("%s is a burst devbox with no PDW or vault login, and this run is not known to work without one", r.Host)
+	if err := e.moveRunHost(ctx, tx, r, home, "home", reason); err != nil {
+		return false, "", err
+	}
+	if r.StartRetryAt != nil {
+		if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET start_retry_at = $2, start_retry_queued = false, reconnect_wait_due_at = NULL
+			WHERE id = $1`, r.ID, e.Now()); err != nil {
+			return false, "", err
+		}
+	}
+	return true, "", nil
+}
+
+// credentialMove says whether m, made on run r, says a login is missing: an ask for a credential, or
+// a fail whose --blocked-by says so. A sign-off's note often mentions credentials, so there only
+// what m names counts, not its words; the words of a failure never do.
+func credentialMove(r run, m Move) bool {
+	named := strings.EqualFold(strings.TrimSpace(m.BlockedBy), "credential")
+	switch m.Move {
+	case "fail":
+		return named
+	case "ask":
+		signoff := r.Step >= 0 && r.Step < len(r.Def.Steps) && r.Def.Steps[r.Step].Kind == KindSignoff
+		return named || len(m.Secrets) > 0 || !signoff && AskNeedsCredentialSlot(m.BlockedBy, m.Note)
+	}
+	return false
+}

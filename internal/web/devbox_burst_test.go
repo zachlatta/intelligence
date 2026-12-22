@@ -46,6 +46,7 @@ func TestDevboxProposalApproveDenyHumanOnlyAndCreate(t *testing.T) {
 	def.Project = workflow.Project{Mode: workflow.ProjectFixed, Directory: "/w/app"}
 	wf := createWorkflow(t, h, def)
 
+	allowOnBoxes(t, d, wf, "primary-1", "/w/app")
 	startRun(t, h, wf, "task 1")
 	startRun(t, h, wf, "task 2")
 
@@ -238,6 +239,7 @@ func TestBurstRehomingMovesUnlaunchedQueuedRunsOntoReadyDevbox(t *testing.T) {
 	f.load(t, "host-a", 97, 0.5)
 	f.load(t, "host-b", 97, 0.5)
 
+	allowOnBoxes(t, f.d, f.wf, "host-a", "/w/app")
 	run1 := startRun(t, f.h, f.wf, "burst candidate")
 	if s := runField(t, f.h, run1, "status"); s != "queued" {
 		t.Fatalf("run1 status = %v, want queued", s)
@@ -286,7 +288,8 @@ func TestBurstRehomingMovesUnlaunchedQueuedRunsOntoReadyDevbox(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.clock.Add(time.Minute)
-	f.load(t, "host-a", 97, 0.5) // keep host-a fresh & full
+	f.load(t, "host-a", 97, 0.5)                   // keep host-a fresh & full
+	allowOnBoxes(t, f.d, f.wf, "host-a", "/w/app") // the new report has no origin
 	rep := hostReport("devbox-ready-1", "/w/app")
 	if ack := burst.call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &rep}); ack.Error != "" {
 		t.Fatal(ack.Error)
@@ -314,6 +317,7 @@ func TestBurstRehomingMovesUnlaunchedQueuedRunsOntoReadyDevbox(t *testing.T) {
 	run2 := startRun(t, f.h, f.wf, "should stay queued while draining")
 	f.clock.Add(time.Minute)
 	f.load(t, "host-a", 97, 0.5)
+	allowOnBoxes(t, f.d, f.wf, "host-a", "/w/app") // the new report has no origin
 	hostMinute(t, burst, f.clock.Now().Add(-time.Minute), 5, 0.1)
 	if host, _ := runHost(t, f.h, run2); host != "host-a" {
 		t.Fatalf("run2 moved to draining devbox %s, want host-a", host)

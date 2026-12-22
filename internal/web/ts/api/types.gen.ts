@@ -75,6 +75,7 @@ export interface DecideProposalRequest {
   reason?: string;
   secrets?: WorkflowLaunchSecretSubmission[];
   revision?: number;
+  acceptNoLogins?: boolean;
 }
 
 export interface DecideProposalResponse {
@@ -654,6 +655,11 @@ export interface ApproveDevboxProposalResponse {
   idleTimeoutMin: number;
   hardLifetimeMin: number;
   spendCapUsd: number;
+}
+
+export interface AllowDevboxWorkRequest {
+  workflowId: string;
+  repository: string;
 }
 
 export interface AddDevboxRepoRequest {

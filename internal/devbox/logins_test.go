@@ -1,0 +1,747 @@
+package devbox_test
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/devbox"
+	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/workflow"
+)
+
+// A burst box has no PDW login, vault or other login of the account's. These tests check that no
+// run reaches one unless its workflow and repository are recorded as working without them
+// (devbox_allowed_work), whatever the way in.
+
+const (
+	loginsBox   = "devbox-l-1"
+	loginsRepos = `[{"directory":"/w/app","name":"app","kind":"git","originUrl":"git` + "@" + `github.com:Example/App.git"},
+		{"directory":"/w/data","name":"data","kind":"git","originUrl":"https://github.com/example/private-data"},
+		{"directory":"/w/local","name":"local","kind":"git"}]`
+	loginsDef = `{"trigger":"task","host":%q,"project":{"mode":"match","provider":"claude","model":"claude-sonnet-4-6"},
+		"orchestrator":{"provider":"claude","model":"claude-sonnet-4-6"},
+		"steps":[{"id":"build","title":"Build","kind":"work","prompt":"build it"},{"id":"send","title":"Send","kind":"work","prompt":"send it"}]}`
+)
+
+type loginsFixture struct {
+	*fixture
+	now time.Time
+	eng *workflow.Engine
+}
+
+// newLogins has a full seed-host and a ready box with room, the models and every repository
+// seed-host has (cloning grants nothing). No work is allowed on the box yet.
+func newLogins(t *testing.T) *loginsFixture {
+	t.Helper()
+	f := &loginsFixture{fixture: setup(t), now: t0}
+	f.eng = workflow.NewEngine(f.d.Owner, func() time.Time { return f.now })
+	f.exec(`UPDATE hosts SET stream_id = gen_random_uuid(), connected = true, last_seen = $1, projects = $2::jsonb, providers = $3::jsonb
+		WHERE name = 'seed-host'`, f.now, loginsRepos, finderProviders)
+	f.exec(`UPDATE workflow_versions SET definition = $2 WHERE workflow_id = $1`, f.workflow, fmt.Sprintf(loginsDef, "seed-host"))
+	f.exec(`INSERT INTO hosts (name, stream_id, connected, last_seen, ephemeral, projects, providers)
+		VALUES ($1, gen_random_uuid(), true, $2, true, $3::jsonb, $4::jsonb)`, loginsBox, f.now, loginsRepos, finderProviders)
+	f.exec(`INSERT INTO host_keys (host, account_id, key_hash, created_at) VALUES ($1, $2, 'hash-l-1', $3)`, loginsBox, f.accountID, f.now)
+	f.exec(`INSERT INTO devbox_instances (account_id, host_name, provider, state, hourly_usd, created_at, ready_at, hard_expires_at)
+		VALUES ($1, $2, 'hetzner_auction', 'ready', 0.18, $3, $3, $4)`, f.accountID, loginsBox, f.now, f.now.Add(8*time.Hour))
+	f.load("seed-host", 95)
+	f.load(loginsBox, 5)
+	return f
+}
+
+// load reports host as up now, with its CPU at cpu percent.
+func (f *loginsFixture) load(host string, cpu int) {
+	f.t.Helper()
+	avail := int64(60000000000)
+	if cpu > 50 {
+		avail = 1 << 30
+	}
+	f.exec(`UPDATE hosts SET last_seen = $2 WHERE name = $1`, host, f.now)
+	f.exec(`INSERT INTO host_minutes (host, minute, samples, cpus, cpu_avg_pct, load1, mem_total, mem_available_min)
+		VALUES ($1, $2, 1, 8, $3, 0.2, 68719476736, $4)
+		ON CONFLICT (host, minute) DO UPDATE SET cpu_avg_pct = EXCLUDED.cpu_avg_pct, mem_available_min = EXCLUDED.mem_available_min`,
+		host, f.now.Add(-time.Minute), cpu, avail)
+}
+
+// allow records that the fixture's workflow works on repo without any login.
+func (f *loginsFixture) allow(repo string) {
+	f.t.Helper()
+	f.exec(`INSERT INTO devbox_allowed_work (account_id, workflow_id, repository) VALUES ($1, $2, $3)`, f.accountID, f.workflow, repo)
+}
+
+// queued is a run waiting on host with dir chosen for it ("": its project is not chosen yet).
+func (f *loginsFixture) queued(host, dir string) string {
+	f.t.Helper()
+	id := f.insertRun(host, workflow.Queued, f.now)
+	if dir != "" {
+		f.exec(`UPDATE workflow_runs SET repo = $2, project_selected = true WHERE id = $1`, id, dir)
+	}
+	return id
+}
+
+// schedule marks run as started by a schedule.
+func (f *loginsFixture) schedule(run string) {
+	f.t.Helper()
+	f.exec(`WITH s AS (INSERT INTO workflow_schedules (account_id, workflow_id, name, input, every_seconds)
+			VALUES ($1, $2, 'Nightly', 'do work', 3600) RETURNING id)
+		UPDATE workflow_runs SET schedule_id = (SELECT id FROM s) WHERE id = $3`, f.accountID, f.workflow, run)
+}
+
+func (f *loginsFixture) pass() {
+	f.t.Helper()
+	if err := f.eng.StartQueued(context.Background()); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func (f *loginsFixture) text(sql string, args ...any) (s string) {
+	f.t.Helper()
+	if err := f.d.Owner.QueryRow(context.Background(), sql, args...).Scan(&s); err != nil {
+		f.t.Fatalf("%s: %v", sql, err)
+	}
+	return s
+}
+
+func (f *loginsFixture) status(run string) string {
+	f.t.Helper()
+	return f.text(`SELECT status FROM workflow_runs WHERE id = $1`, run)
+}
+
+func (f *loginsFixture) on(run, host, why string) {
+	f.t.Helper()
+	if h := f.hostOf(run); h != host {
+		f.t.Errorf("%s: run is on %s, want %s", why, h, host)
+	}
+}
+
+// moveKinds are the kinds of run's host moves, in order.
+func (f *loginsFixture) moveKinds(run string) string {
+	f.t.Helper()
+	return f.text(`SELECT coalesce(string_agg(kind, ' ' ORDER BY id), '') FROM workflow_run_host_moves WHERE run_id = $1`, run)
+}
+
+// The case that was found: a full computer, a ready box with room, the models and the repositories,
+// and six scheduled runs waiting, five on one private repository and one on another. Every one stays
+// queued on its own computer, and starts there once it has room.
+func TestScheduledRunsStayOffAReadyBox(t *testing.T) {
+	t.Parallel()
+	f := newLogins(t)
+	var runs []string
+	for i := range 6 {
+		dir := "/w/data"
+		if i == 5 {
+			dir = "/w/app"
+		}
+		id := f.queued("seed-host", dir)
+		f.schedule(id)
+		runs = append(runs, id)
+	}
+	for range 2 {
+		f.pass()
+	}
+	for i, id := range runs {
+		f.on(id, "seed-host", fmt.Sprintf("scheduled run %d", i+1))
+		if s := f.status(id); s != workflow.Queued {
+			t.Errorf("scheduled run %d is %s, want queued", i+1, s)
+		}
+		if k := f.moveKinds(id); k != "" {
+			t.Errorf("scheduled run %d moved: %s", i+1, k)
+		}
+	}
+	started := map[string]bool{}
+	for range 8 {
+		f.now = f.now.Add(time.Minute)
+		f.load("seed-host", 5)
+		f.load(loginsBox, 5)
+		f.pass()
+		for _, id := range runs {
+			if f.status(id) != workflow.Queued && !started[id] {
+				started[id] = true
+				f.on(id, "seed-host", "a started scheduled run")
+				f.exec(`UPDATE workflow_runs SET status = 'succeeded', finished_at = $2 WHERE id = $1`, id, f.now)
+			}
+		}
+	}
+	if len(started) != len(runs) {
+		t.Errorf("%d of %d scheduled runs started once their computer had room", len(started), len(runs))
+	}
+}
+
+// Everything not recorded as working without a login stays: an unknown workflow, an unknown
+// repository, one with no known origin, a project not chosen yet, and any scheduled run, even of
+// allowed work. The box has every repository cloned, which changes nothing.
+func TestOnlyRecordedWorkMovesToABox(t *testing.T) {
+	t.Parallel()
+	t.Run("nothing recorded", func(t *testing.T) {
+		t.Parallel()
+		f := newLogins(t)
+		runs := map[string]string{"unknown workflow and repository": f.queued("seed-host", "/w/app"), "unchosen project": f.queued("seed-host", ""),
+			"home directory": f.queued("seed-host", "")}
+		f.exec(`UPDATE workflow_runs SET project_selected = true WHERE id = $1`, runs["home directory"])
+		f.pass()
+		for why, id := range runs {
+			f.on(id, "seed-host", why)
+		}
+	})
+	t.Run("one workflow on one repository recorded", func(t *testing.T) {
+		t.Parallel()
+		f := newLogins(t)
+		f.allow("example/app")
+		var other string
+		if err := f.d.Owner.QueryRow(t.Context(), `INSERT INTO workflows (account_id, name, version, created_at, updated_at)
+			VALUES ($1, 'Other', 1, $2, $2) RETURNING id`, f.accountID, t0).Scan(&other); err != nil {
+			t.Fatal(err)
+		}
+		f.exec(`INSERT INTO workflow_versions (workflow_id, version, account_id, definition, created_at)
+			SELECT $1, 1, account_id, definition, created_at FROM workflow_versions WHERE workflow_id = $2`, other, f.workflow)
+		unknownWorkflow := f.queued("seed-host", "/w/app")
+		f.exec(`UPDATE workflow_runs SET workflow_id = $2 WHERE id = $1`, unknownWorkflow, other)
+		scheduled := f.queued("seed-host", "/w/app")
+		f.schedule(scheduled)
+		retried := f.queued("seed-host", "/w/app")
+		f.exec(`UPDATE workflow_runs SET retried_from_run_id = $2 WHERE id = $1`, retried, scheduled)
+		mixed := f.queued("seed-host", "/w/app")
+		f.exec(`UPDATE workflow_runs SET requested_repo = '/w/data' WHERE id = $1`, mixed)
+		stay := map[string]string{"unknown workflow": unknownWorkflow, "unknown repository": f.queued("seed-host", "/w/data"),
+			"repository with no origin": f.queued("seed-host", "/w/local"), "unchosen project": f.queued("seed-host", ""),
+			"scheduled run": scheduled, "retry of a scheduled run": retried, "allowed and other repository": mixed}
+		allowed := f.queued("seed-host", "/w/app")
+		f.pass()
+		for why, id := range stay {
+			f.on(id, "seed-host", why)
+			if s := f.status(id); s != workflow.Queued {
+				t.Errorf("%s is %s, want queued", why, s)
+			}
+		}
+		f.on(allowed, loginsBox, "allowed work")
+		if s := f.status(allowed); s == workflow.Queued {
+			t.Errorf("allowed work did not start on the box: %s", f.text(`SELECT queue_reason FROM workflow_runs WHERE id = $1`, allowed))
+		}
+	})
+}
+
+// Every way the system places or moves a run gives the same answer: allowed work (/w/app) goes to
+// the box, and work that may need a login (/w/data) never does.
+func TestEveryPlacementPathKeepsWorkThatNeedsLoginsOffABox(t *testing.T) {
+	t.Parallel()
+	upstream := func(f *loginsFixture) string {
+		id := f.insertRun("seed-host", workflow.Running, f.now)
+		return id
+	}
+	paths := []struct {
+		name string
+		// place sends a run for dir through the path and returns it.
+		place func(t *testing.T, f *loginsFixture, dir string) string
+		kind  string // the move an allowed run makes
+	}{
+		{"a new run on host auto", func(t *testing.T, f *loginsFixture, dir string) string {
+			id, err := f.eng.StartRun(t.Context(), f.accountID, f.workflow, "Repo: "+dir+"\nfix it", workflow.HostAuto)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return id
+		}, ""},
+		{"a new run on host auto that waits on another", func(t *testing.T, f *loginsFixture, dir string) string {
+			f.exec(`UPDATE hosts SET stream_id = NULL, connected = false WHERE name = 'seed-host'`)
+			id, err := f.eng.StartRunWithRepoAndDependencies(t.Context(), f.accountID, f.workflow, "fix it", workflow.HostAuto, dir,
+				[]string{upstream(f)}, workflow.DependencyOnAnyFinish)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return id
+		}, ""},
+		{"a run on host auto released from its dependencies", func(t *testing.T, f *loginsFixture, dir string) string {
+			up := upstream(f)
+			id, err := f.eng.StartRunWithRepoAndDependencies(t.Context(), f.accountID, f.workflow, "fix it", workflow.HostAuto, dir,
+				[]string{up}, workflow.DependencyOnAnyFinish)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.on(id, "seed-host", "waiting on its dependency")
+			f.exec(`UPDATE workflow_runs SET status = 'succeeded', finished_at = $2 WHERE id = $1`, up, f.now)
+			if err := f.eng.ReconcileDependencies(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			return id
+		}, "auto"},
+		{"released with no connected host but its repository on a box", func(t *testing.T, f *loginsFixture, dir string) string {
+			up := upstream(f)
+			id, err := f.eng.StartRunWithRepoAndDependencies(t.Context(), f.accountID, f.workflow, "fix it", workflow.HostAuto, dir,
+				[]string{up}, workflow.DependencyOnAnyFinish)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.exec(`UPDATE hosts SET stream_id = NULL, connected = false`)
+			f.exec(`UPDATE hosts SET projects = '[{"directory":"/w/none","name":"none","kind":"git"}]' WHERE name = 'seed-host'`)
+			f.exec(`UPDATE workflow_runs SET status = 'succeeded', finished_at = $2 WHERE id = $1`, up, f.now)
+			if err := f.eng.ReconcileDependencies(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			return id
+		}, "auto"},
+		{"a queued run moved to host auto", func(t *testing.T, f *loginsFixture, dir string) string {
+			id := f.queued("seed-host", dir)
+			if _, err := f.eng.MoveRunHost(t.Context(), f.accountID, id, workflow.HostAuto); err != nil {
+				t.Fatal(err)
+			}
+			return id
+		}, "auto"},
+		{"a queue pass over a run on host auto", func(t *testing.T, f *loginsFixture, dir string) string {
+			id := f.queued("seed-host", dir)
+			f.exec(`UPDATE workflow_runs SET host_auto = true WHERE id = $1`, id)
+			f.pass()
+			return id
+		}, "auto"},
+		{"a queue pass that bursts to a ready box", func(t *testing.T, f *loginsFixture, dir string) string {
+			id := f.queued("seed-host", dir)
+			f.pass()
+			return id
+		}, "burst"},
+		{"a queue pass over a run that waited too long", func(t *testing.T, f *loginsFixture, dir string) string {
+			f.exec(`UPDATE devbox_instances SET state = 'draining'`) // not a burst target
+			id := f.queued("seed-host", dir)
+			f.eng.Limits.ReplaceAfter = 30 * time.Minute
+			f.now = f.now.Add(31 * time.Minute)
+			f.load("seed-host", 95)
+			f.load(loginsBox, 5)
+			f.pass()
+			return id
+		}, "replace"},
+	}
+	for _, p := range paths {
+		t.Run(p.name, func(t *testing.T) {
+			t.Parallel()
+			t.Run("disallowed", func(t *testing.T) {
+				t.Parallel()
+				f := newLogins(t)
+				id := p.place(t, f, "/w/data")
+				f.on(id, "seed-host", "work that may need a login")
+				if k := f.moveKinds(id); k != "" {
+					t.Errorf("moved: %s", k)
+				}
+			})
+			t.Run("allowed", func(t *testing.T) {
+				t.Parallel()
+				f := newLogins(t)
+				f.allow("example/app")
+				id := p.place(t, f, "/w/app")
+				f.on(id, loginsBox, "allowed work")
+				if k := f.moveKinds(id); k != p.kind {
+					t.Errorf("moves = %q, want %q", k, p.kind)
+				}
+			})
+		})
+	}
+}
+
+// failStart fails run's start command on host with msg.
+func (f *loginsFixture) failStart(run, host, msg string) {
+	f.t.Helper()
+	cmd := f.text(`INSERT INTO commands (host, kind, args, status, error, created_at, expires_at, finished_at)
+		VALUES ($1, $2, '{}', 'failed', $3, $4, $5, $4) RETURNING id::text`, host, hostclient.CreateWorkspaceKind, msg, f.now, f.now.Add(time.Hour))
+	f.exec(`UPDATE workflow_runs SET status = 'starting', launched_at = $2, pending_command = $3, launch_command = $3 WHERE id = $1`, run, f.now, cmd)
+	if err := f.eng.CommandUpdated(context.Background(), cmd); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// A computer that refuses a run's provider does not hand the run to a box it may not use.
+func TestAProviderRefusalSendsOnlyAllowedWorkToABox(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, dir, host, status string }{
+		{"disallowed", "/w/data", "seed-host", workflow.Failed},
+		{"allowed", "/w/app", loginsBox, workflow.Queued},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newLogins(t)
+			if tc.name == "allowed" {
+				f.allow("example/app")
+			}
+			run := f.queued("seed-host", tc.dir)
+			f.exec(`UPDATE workflow_runs SET host_auto = true WHERE id = $1`, run)
+			f.failStart(run, "seed-host", "provider claude is not installed")
+			if s := f.status(run); s != tc.status {
+				t.Errorf("status = %s, want %s", s, tc.status)
+			}
+			f.pass()
+			f.on(run, tc.host, "after the refusal")
+		})
+	}
+}
+
+// A start retry waiting for a computer that went away is not sent to a box it may not use.
+func TestAnAwayRetryGoesToABoxOnlyWithAllowedWork(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, dir, host string }{{"disallowed", "/w/data", "seed-host"}, {"allowed", "/w/app", loginsBox}} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newLogins(t)
+			if tc.name == "allowed" {
+				f.allow("example/app")
+			}
+			f.exec(`UPDATE hosts SET start_retry_keys = true`)
+			run := f.queued("seed-host", tc.dir)
+			f.failStart(run, "seed-host", "workspace.create.request: paseo connection closed")
+			f.exec(`UPDATE hosts SET connected = false WHERE name = 'seed-host'`)
+			f.now = f.now.Add(workflow.StartReplaceGrace + 5*time.Minute)
+			f.load("seed-host", 5)
+			f.load(loginsBox, 5)
+			f.exec(`UPDATE hosts SET last_seen = now()`) // host_status.online reads the real clock
+			if err := f.eng.RetryStarts(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			f.on(run, tc.host, "a retry whose computer is away")
+		})
+	}
+}
+
+// The last check, before a queued run starts: one that sits on a box it may not use (moved there
+// before the rule, or its workflow's record was removed) goes back to its own computer.
+func TestAQueuedRunThatMayNotUseItsBoxGoesHomeInsteadOfStarting(t *testing.T) {
+	t.Parallel()
+	ways := map[string]func(t *testing.T, f *loginsFixture, run string){
+		"the queue": func(_ *testing.T, f *loginsFixture, _ string) { f.pass() },
+		"Start now": func(t *testing.T, f *loginsFixture, run string) {
+			if err := f.eng.StartNow(t.Context(), f.accountID, run); err != nil {
+				t.Fatal(err)
+			}
+		},
+	}
+	for name, start := range ways {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			for _, scheduled := range []bool{false, true} {
+				f := newLogins(t)
+				f.allow("example/app")
+				f.load("seed-host", 5)
+				dir := "/w/data"
+				if scheduled {
+					dir = "/w/app"
+				}
+				run, allowed := f.queued(loginsBox, dir), f.queued(loginsBox, "/w/app")
+				if scheduled {
+					f.schedule(run)
+				}
+				start(t, f, run)
+				f.on(run, "seed-host", fmt.Sprintf("a run (scheduled %v) that may not use its box", scheduled))
+				if n := f.text(`SELECT count(*)::text FROM commands c JOIN workflow_runs r ON r.launch_command = c.id WHERE r.id = $1 AND c.host = $2`, run, loginsBox); n != "0" {
+					t.Error("the run was launched on the box")
+				}
+				f.on(allowed, loginsBox, "allowed work")
+				if name == "the queue" && f.status(allowed) == workflow.Queued {
+					t.Error("allowed work did not start on the box")
+				}
+			}
+		})
+	}
+	t.Run("own computer away", func(t *testing.T) {
+		t.Parallel()
+		f := newLogins(t)
+		f.exec(`UPDATE hosts SET stream_id = NULL, connected = false WHERE name = 'seed-host'`)
+		run := f.queued(loginsBox, "/w/data")
+		f.pass()
+		f.on(run, "seed-host", "a run whose own computer is away")
+		if s := f.status(run); s != workflow.Queued {
+			t.Errorf("status = %s, want queued there until it is back", s)
+		}
+	})
+	t.Run("no other computer", func(t *testing.T) {
+		t.Parallel()
+		f := newLogins(t)
+		f.exec(`UPDATE hosts SET archived_at = $1 WHERE name = 'seed-host'`, f.now)
+		run := f.queued(loginsBox, "/w/data")
+		f.pass()
+		if s := f.status(run); s != workflow.Queued {
+			t.Errorf("status = %s: it started on the box", s)
+		}
+		if why := f.text(`SELECT queue_reason FROM workflow_runs WHERE id = $1`, run); !strings.Contains(why, "login") {
+			t.Errorf("queue_reason = %q, want it to say why it waits", why)
+		}
+	})
+}
+
+// A run released from its dependencies on a box it may not use goes home first.
+func TestAReleasedRunThatMayNotUseItsBoxGoesHome(t *testing.T) {
+	t.Parallel()
+	f := newLogins(t)
+	f.load("seed-host", 5)
+	up := f.insertRun("seed-host", workflow.Running, f.now)
+	run, err := f.eng.StartRunWithRepoAndDependencies(t.Context(), f.accountID, f.workflow, "fix it", "", "/w/data", []string{up}, workflow.DependencyOnAnyFinish)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.exec(`UPDATE workflow_runs SET host = $2, host_chosen = true WHERE id = $1`, run, loginsBox)
+	f.exec(`UPDATE workflow_runs SET status = 'succeeded', finished_at = $2 WHERE id = $1`, up, f.now)
+	if err := f.eng.ReconcileDependencies(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	f.on(run, "seed-host", "a released run")
+}
+
+// A workflow whose own host is a box: work that may not use it goes to a permanent computer.
+func TestAWorkflowSetToABoxUsesItOnlyForAllowedWork(t *testing.T) {
+	t.Parallel()
+	f := newLogins(t)
+	f.allow("example/app")
+	f.exec(`UPDATE workflow_versions SET definition = $2 WHERE workflow_id = $1`, f.workflow, fmt.Sprintf(loginsDef, loginsBox))
+	for dir, want := range map[string]string{"/w/app": loginsBox, "/w/data": "seed-host"} {
+		run, err := f.eng.StartRun(t.Context(), f.accountID, f.workflow, "Repo: "+dir+"\nfix it", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.on(run, want, "a new run for "+dir)
+	}
+	run, err := f.eng.StartRun(t.Context(), f.accountID, f.workflow, "fix it", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.on(run, "seed-host", "a new run with no project chosen")
+}
+
+// A retry of a failed run does not go back to the box unless its work is allowed there.
+func TestARetryReturnsToABoxOnlyWithAllowedWork(t *testing.T) {
+	t.Parallel()
+	for dir, want := range map[string]string{"/w/app": loginsBox, "/w/data": "seed-host"} {
+		f := newLogins(t)
+		f.allow("example/app")
+		failed := f.queued(loginsBox, dir)
+		f.exec(`UPDATE workflow_runs SET status = 'failed', host_chosen = true, requested_repo = $2, finished_at = $3 WHERE id = $1`, failed, dir, f.now)
+		run, err := f.eng.RetryRun(t.Context(), f.accountID, failed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.on(run, want, "the retry for "+dir)
+	}
+}
+
+// A follow-up email to a run that finished on a box continues there only for allowed work.
+func TestAnEmailFollowUpContinuesOnABoxOnlyWithAllowedWork(t *testing.T) {
+	t.Parallel()
+	for dir, want := range map[string]bool{"/w/app": true, "/w/data": false} {
+		f := newLogins(t)
+		f.allow("example/app")
+		prev := f.queued(loginsBox, dir)
+		f.exec(`UPDATE workflow_runs SET status = 'succeeded', orchestrator_id = 'orch-1', workspace_id = 'ws-1', finished_at = $2 WHERE id = $1`, prev, f.now)
+		err := pgx.BeginFunc(t.Context(), f.d.Owner, func(tx pgx.Tx) error {
+			_, ok, err := f.eng.ContinueEmailTx(t.Context(), tx, f.accountID, prev, "and another thing", f.now)
+			if ok != want {
+				t.Errorf("continued on the box for %s = %v, want %v", dir, ok, want)
+			}
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Queue pressure for a box, its size, and the repositories it is proposed with count only the runs
+// a box can take.
+func TestABoxIsProposedOnlyForWorkItCanTake(t *testing.T) {
+	t.Parallel()
+	f := newLogins(t)
+	f.exec(`DELETE FROM devbox_instances`)
+	fake := devbox.NewFakeProvider("hetzner_auction")
+	_, det := newTestDetector(f.fixture, fake, &fakePush{}, &f.now)
+	for range 5 {
+		f.schedule(f.queued("seed-host", "/w/data"))
+	}
+	f.queued("seed-host", "/w/data")
+	f.queued("seed-host", "")
+	f.exec(`INSERT INTO workflow_proposals (account_id, workflow_id, operation, repo, input, summary, proposer, proposed_by, status, expires_at, created_at, before_state, proposed_state)
+		VALUES ($1, $2, 'run', '/w/data', 'do work', 'Do work', 'seed-host', 'seed-host', 'pending', $3, $4, '{}', '{}')`, f.accountID, f.workflow, f.now.Add(24*time.Hour), f.now)
+	f.now = f.now.Add(time.Hour)
+	if props, err := det.Detect(t.Context()); err != nil || len(props) != 0 {
+		t.Fatalf("with only work a box may not take: %d proposals, %v", len(props), err)
+	}
+
+	f.allow("example/app")
+	allowed := f.queued("seed-host", "/w/app")
+	f.now = f.now.Add(11 * time.Minute)
+	props, err := det.Detect(t.Context())
+	if err != nil || len(props) != 1 {
+		t.Fatalf("with one allowed run: %d proposals, %v", len(props), err)
+	}
+	p := props[0]
+	if !slices.Equal(p.QueuedRunIDs, []string{allowed}) || !strings.HasPrefix(p.TriggerReason, "1 run queued") {
+		t.Errorf("proposed for %v (%s), want only %s", p.QueuedRunIDs, p.TriggerReason, allowed)
+	}
+	var repos []string
+	for _, r := range p.Repos {
+		repos = append(repos, strings.ToLower(r.Repo))
+	}
+	if !slices.Equal(repos, []string{"example/app"}) {
+		t.Errorf("proposed with repositories %v, want only example/app", repos)
+	}
+}
+
+// A ready box clones repositories only for runs it may take.
+func TestABoxClonesOnlyForWorkItCanTake(t *testing.T) {
+	t.Parallel()
+	f := newLogins(t)
+	f.exec(`UPDATE hosts SET projects = '[]' WHERE name = $1`, loginsBox)
+	f.queued("seed-host", "/w/data")
+	f.schedule(f.queued("seed-host", "/w/app"))
+	rec := &devbox.Reconciler{DB: f.d.Owner, Providers: map[string]devbox.Provider{"hetzner_auction": devbox.NewFakeProvider("hetzner_auction")},
+		Now: func() time.Time { return f.now }}
+	clones := func() string {
+		t.Helper()
+		if err := rec.Reconcile(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		return f.text(`SELECT coalesce(string_agg(lower(args->>'repo'), ' ' ORDER BY created_at), '') FROM commands WHERE host = $1 AND kind = $2`,
+			loginsBox, hostclient.DevboxEnsureRepoKind)
+	}
+	if got := clones(); got != "" {
+		t.Fatalf("cloned %s for work the box may not take", got)
+	}
+	f.allow("example/app")
+	f.queued("seed-host", "/w/app")
+	if got := clones(); got != "example/app" {
+		t.Fatalf("cloned %q, want example/app", got)
+	}
+}
+
+// running is run going on the box at its second step, with a worktree branch.
+func (f *loginsFixture) running(dir string) string {
+	f.t.Helper()
+	run := f.queued(loginsBox, dir)
+	f.exec(`UPDATE workflow_runs SET status = 'running', step = 1, orchestrator_id = 'orch-1', workspace_id = 'ws-1', branch = 'wf-work', launched_at = $2, host_chosen = true
+		WHERE id = $1`, run, f.now)
+	f.exec(`INSERT INTO workflow_run_host_moves (run_id, account_id, at, from_host, to_host, kind, reason) VALUES ($1, $2, $3, 'seed-host', $4, 'burst', 'ready box')`,
+		run, f.accountID, f.now, loginsBox)
+	return run
+}
+
+// The safety net: an agent on a box that finds a login missing, and asks for it or fails for it,
+// goes home once with its step and branch, and nobody is asked for a login while it is on the box.
+// On its own computer the usual rules apply again.
+func TestARunMissingALoginOnABoxGoesHomeOnce(t *testing.T) {
+	t.Parallel()
+	for name, m := range map[string]workflow.Move{
+		"ask naming a credential":  {Move: "ask", Note: "The service wants me to sign in.", BlockedBy: "credential"},
+		"ask with a secret field":  {Move: "ask", Note: "Please help.", Secrets: []workflow.SecretRequest{{Name: "Service token"}}},
+		"ask in words":             {Move: "ask", Note: "I need an access token for the service."},
+		"fail naming a credential": {Move: "fail", Why: "The data service has no login here.", BlockedBy: "credential"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newLogins(t)
+			f.allow("example/app")
+			run := f.running("/w/app")
+			msg, err := f.eng.MoveRun(t.Context(), loginsBox, run, m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(msg, "seed-host") || !strings.Contains(msg, "nd your turn") {
+				t.Errorf("the agent was told %q", msg)
+			}
+			if s := f.status(run); s == workflow.Waiting || s == workflow.Failed {
+				t.Fatalf("run is %s, want on its way home", s)
+			}
+			if n := f.text(`SELECT count(*)::text FROM workflow_run_secrets WHERE run_id = $1`, run); n != "0" {
+				t.Error("a secret was asked for while the run was on the box")
+			}
+			if n := f.text(`SELECT count(*)::text FROM workflow_run_events WHERE run_id = $1 AND kind = 'ask'`, run); n != "0" {
+				t.Error("a person was asked while the run was on the box")
+			}
+			// Its branch is pushed first, however long the box takes to say so.
+			f.pass()
+			f.on(run, loginsBox, "while its branch is being pushed")
+			push := f.text(`SELECT id::text FROM commands WHERE host = $1 AND kind = $2 AND args->>'runId' = $3`, loginsBox, hostclient.DevboxPushBranchKind, run)
+			f.exec(`UPDATE commands SET status = 'succeeded', finished_at = $2 WHERE id = $1`, push, f.now)
+			if err := f.eng.CommandUpdated(t.Context(), push); err != nil {
+				t.Fatal(err)
+			}
+			f.on(run, "seed-host", "after its branch was pushed")
+			if got := f.text(`SELECT status || ' ' || step || ' ' || branch FROM workflow_runs WHERE id = $1`, run); got != "queued 1 wf-work" {
+				t.Errorf("run = %q, want queued at its step with its branch", got)
+			}
+
+			// It stays home, though the box has room and its work is allowed there.
+			for range 2 {
+				f.pass()
+			}
+			f.on(run, "seed-host", "while queued at home")
+			if _, err := f.eng.MoveRunHost(t.Context(), f.accountID, run, workflow.HostAuto); err != nil {
+				t.Fatal(err)
+			}
+			f.on(run, "seed-host", "after a move to host auto")
+
+			f.now = f.now.Add(time.Minute)
+			f.load("seed-host", 5)
+			f.pass()
+			if s := f.status(run); s != workflow.StartingOrchestrator {
+				t.Fatalf("run is %s, want starting at home", s)
+			}
+			var ws hostclient.CreateWorkspaceArgs
+			if err := json.Unmarshal([]byte(f.text(`SELECT c.args::text FROM commands c JOIN workflow_runs r ON r.launch_command = c.id WHERE r.id = $1`, run)), &ws); err != nil {
+				t.Fatal(err)
+			}
+			if ws.Base != "origin/wf-work" {
+				t.Errorf("worktree base = %q, want its pushed branch", ws.Base)
+			}
+			for _, want := range []string{"already", "message", "order", "step 2 of 2"} {
+				if !strings.Contains(ws.Agent.Prompt, want) {
+					t.Errorf("the resumed agent is not told %q", want)
+				}
+			}
+
+			// At home an ask is an ordinary ask, and a failure an ordinary failure.
+			f.exec(`UPDATE workflow_runs SET status = 'running', orchestrator_id = 'orch-2', workspace_id = 'ws-2', pending_command = NULL WHERE id = $1`, run)
+			if _, err := f.eng.MoveRun(t.Context(), "seed-host", run, m); err != nil {
+				t.Fatal(err)
+			}
+			want := workflow.Waiting
+			if m.Move == "fail" {
+				want = workflow.Failed
+			}
+			if s := f.status(run); s != want {
+				t.Errorf("at home the run is %s, want %s", s, want)
+			}
+		})
+	}
+}
+
+// Only a login sends a run home: other asks and failures on a box are what they always were.
+func TestOtherAsksAndFailuresOnABoxStayThere(t *testing.T) {
+	t.Parallel()
+	for want, m := range map[string]workflow.Move{
+		workflow.Waiting: {Move: "ask", Note: "Which of the two layouts do you want?"},
+		workflow.Failed:  {Move: "fail", Why: "I could not log in to the vault."}, // words alone are no signal
+	} {
+		f := newLogins(t)
+		f.allow("example/app")
+		run := f.running("/w/app")
+		if _, err := f.eng.MoveRun(t.Context(), loginsBox, run, m); err != nil {
+			t.Fatal(err)
+		}
+		f.on(run, loginsBox, m.Move)
+		if s := f.status(run); s != want {
+			t.Errorf("after %s the run is %s, want %s", m.Move, s, want)
+		}
+	}
+}
+
+// An agent that starts on a box is told what the box lacks and how to say so; elsewhere it is not.
+func TestAnAgentOnABoxIsToldItHasNoLogins(t *testing.T) {
+	t.Parallel()
+	f := newLogins(t)
+	f.allow("example/app")
+	f.load("seed-host", 5)
+	for host, want := range map[string]bool{loginsBox: true, "seed-host": false} {
+		run := f.queued(host, "/w/app")
+		f.pass()
+		prompt := f.text(`SELECT c.args->'agent'->>'prompt' FROM commands c JOIN workflow_runs r ON r.launch_command = c.id WHERE r.id = $1`, run)
+		if got := strings.Contains(prompt, "fail --run "+run+" --blocked-by credential"); got != want {
+			t.Errorf("on %s the prompt teaches the way home = %v, want %v", host, got, want)
+		}
+	}
+}

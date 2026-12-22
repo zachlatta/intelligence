@@ -218,7 +218,7 @@ func TestSavedQuoteDefaultsKeepTheFallbacks(t *testing.T) {
 	}
 
 	// Light queue: the detector's 64 GiB, with the saved ceiling.
-	f.insertRun("seed-host", "queued", now.Add(-12*time.Minute))
+	f.queueForBox(now.Add(-12 * time.Minute))
 	props, err := det.Detect(ctx)
 	if err != nil || len(props) != 1 {
 		t.Fatalf("light Detect = %d, %v", len(props), err)
@@ -233,7 +233,7 @@ func TestSavedQuoteDefaultsKeepTheFallbacks(t *testing.T) {
 
 	// Heavy queue (by hand, so the denial cooldown does not apply): 128 GiB.
 	for range devbox.DefaultHeavyQueueRuns {
-		f.insertRun("seed-host", "queued", now.Add(-12*time.Minute))
+		f.queueForBox(now.Add(-12 * time.Minute))
 	}
 	p, err := det.Propose(ctx, f.accountID, "zach")
 	if err != nil {

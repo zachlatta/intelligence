@@ -4,6 +4,7 @@ import { fetchJSON } from "./client";
 import type {
   AddDevboxRepoRequest,
   AddDevboxRepoResponse,
+  AllowDevboxWorkRequest,
   ApproveDevboxProposalRequest,
   ApproveDevboxProposalResponse,
   DevboxProposeDefaults,
@@ -31,6 +32,17 @@ export function verifyDevbox(idOrHost: string): Promise<VerifyDevboxResponse> {
     {},
     OPTS,
   );
+}
+
+/** Lists a workflow on a repository as needing no login, so its runs may go to a box. */
+export async function allowDevboxWork(req: AllowDevboxWorkRequest): Promise<void> {
+  await fetchJSON<unknown, AllowDevboxWorkRequest>("POST", "/api/devbox/allowed-work", req, OPTS);
+}
+
+/** Takes a workflow and repository (owner/name) off that list: its runs stay on the account's own hosts. */
+export async function disallowDevboxWork(workflowId: string, repository: string): Promise<void> {
+  const path = [workflowId, ...repository.split("/")].map(encodeURIComponent).join("/");
+  await fetchJSON<unknown>("DELETE", `/api/devbox/allowed-work/${path}`, undefined, OPTS);
 }
 
 /**

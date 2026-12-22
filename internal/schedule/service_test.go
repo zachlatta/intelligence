@@ -556,3 +556,26 @@ func TestAHostCanStageAPausedScheduleForApproval(t *testing.T) {
 		t.Fatalf("resumed: %+v", s)
 	}
 }
+
+// A schedule may not name a burst devbox: refused when it is made or changed, and when a slot of one
+// already set to it comes due.
+func TestAScheduleMayNotUseABurstDevbox(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	id := f.create(browser, Spec{Every: "1h", Host: "host-2"})
+	if _, err := f.pool.Exec(f.ctx, `UPDATE hosts SET ephemeral = true WHERE name = 'host-2'`); err != nil {
+		t.Fatal(err)
+	}
+	spec := Spec{WorkflowID: f.workflow, Name: "Daily", Input: "Go.", Every: "1h", Host: "host-2"}
+	_, err := f.svc.Create(f.ctx, f.account, browser, spec)
+	wantStatus(t, err, 400)
+	if !strings.Contains(err.Error(), "a schedule cannot use host-2") || !strings.Contains(err.Error(), "no PDW or vault login") {
+		t.Fatalf("refusal: %v", err)
+	}
+	f.clock.Set(f.clock.Now().Add(time.Hour))
+	f.tick()
+	fs := f.firings(id)
+	if len(fs) != 1 || fs[0].outcome != "refused" || !strings.Contains(fs[0].reason, "a schedule cannot use host-2") || f.runs(id) != 0 {
+		t.Fatalf("firings %+v, %d runs", fs, f.runs(id))
+	}
+}

@@ -703,6 +703,11 @@ func homePage(cfg Config, v viewer) http.HandlerFunc {
 		if cfg.QueueLimits != nil {
 			limits = *cfg.QueueLimits
 		}
+		devboxWork, err := readDevboxWork(r.Context(), v.pool)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
 		lowDisk := map[string]string{}
 		for _, b := range list {
 			host := b.Report.Name
@@ -728,17 +733,18 @@ func homePage(cfg Config, v viewer) http.HandlerFunc {
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_ = indexTmpl.Execute(w, map[string]any{
-			"Version":   cfg.Version,
-			"Short":     short(cfg.Version),
-			"Devboxes":  cfg.DevboxReconciler != nil,
-			"Hosts":     list,
-			"Archived":  archived,
-			"Plans":     plans,
-			"Resources": res,
-			"LowDisk":   lowDisk,
-			"Limits":    limits,
-			"Now":       cfg.Now(),
-			"Username":  v.acct.Username,
+			"Version":    cfg.Version,
+			"Short":      short(cfg.Version),
+			"Devboxes":   cfg.DevboxReconciler != nil,
+			"DevboxWork": devboxWork,
+			"Hosts":      list,
+			"Archived":   archived,
+			"Plans":      plans,
+			"Resources":  res,
+			"LowDisk":    lowDisk,
+			"Limits":     limits,
+			"Now":        cfg.Now(),
+			"Username":   v.acct.Username,
 		})
 	}
 }

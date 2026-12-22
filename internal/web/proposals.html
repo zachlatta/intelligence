@@ -208,7 +208,8 @@ details.review-full[open] > summary { margin-bottom: .75rem; }
 {{with .RejectReason}}<p class="request"><strong>Rejection reason:</strong> {{.}}</p>{{end}}{{with .Reason}}<p class="request"><strong>Withdrawal reason:</strong> {{.}}</p>{{end}}{{if eq .Status "stale"}}<p class="request">The {{if .IsBot}}bot{{else}}workflow{{end}} changed after this was proposed. Read its latest state and propose again.</p>{{end}}</div>{{end}}
 </div></section>
 <div class="decision-dock" id="decision">{{with .Decision}}<div class="decision-copy"><strong>{{.Title}}</strong><span>{{.Detail}}</span></div>{{end}}
-<div class="decision-controls review-actions">{{if .Pending}}<button class="btn primary" data-action="approve">{{if eq .Operation "run"}}Approve run{{else}}Approve change{{end}}</button><button class="btn" data-action="reject">Reject</button>{{end}}{{if .Reopenable}}<button class="btn" data-action="reopen">Reopen</button>{{end}}{{if .Applied}}<button class="btn" data-action="undo">Undo change</button>{{end}}<a class="btn" href="#discussion">Ask a question</a></div>
+{{with .HostWarning}}<p class="banner" id="host-warning">{{.}}</p>{{end}}
+<div class="decision-controls review-actions">{{if .Pending}}<button class="btn primary" data-action="approve"{{if .HostWarning}} data-accept-no-logins{{end}}>{{if eq .Operation "run"}}Approve run{{else}}Approve change{{end}}</button><button class="btn" data-action="reject">Reject</button>{{end}}{{if .Reopenable}}<button class="btn" data-action="reopen">Reopen</button>{{end}}{{if .Applied}}<button class="btn" data-action="undo">Undo change</button>{{end}}<a class="btn" href="#discussion">Ask a question</a></div>
 <p id="error" role="alert"></p></div>
 {{if and .Pending (eq .Operation "run")}}
 <section class="secret-box" id="launch-secrets-box" data-secrets-configured="{{.SecretsConfigured}}">

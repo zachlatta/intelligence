@@ -585,3 +585,17 @@ func TestCLIWarnsOnEatenDollarSignatureWithoutRefusing(t *testing.T) {
 		}
 	}
 }
+
+// The proposer of a run on a burst devbox is warned on standard error; the answer stays JSON.
+func TestCLIProposePrintsTheServersWarning(t *testing.T) {
+	t.Parallel()
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+		json.NewEncoder(w).Encode(map[string]string{"id": "demo", "approvalURL": "https://example.com/review/demo", "warning": DevboxNoLogins("box-1")})
+	}))
+	defer s.Close()
+	code, out, errOut := runCLI(t, boxHome(t, s.URL), `{"operation":"run","host":"box-1"}`, "propose", "-")
+	if code != 0 || !json.Valid([]byte(out)) || !strings.Contains(errOut, "Warning: box-1 is a burst devbox: it has no PDW or vault login") {
+		t.Fatalf("propose: %d %q %q", code, out, errOut)
+	}
+}

@@ -323,6 +323,8 @@ document.getElementById("discussion")?.addEventListener("click", async (event) =
       if (action === "approve" && Number.isInteger(proposalRevision) && proposalRevision > 0) {
         payload.revision = proposalRevision;
       }
+      // The page warns, above this button, that the run's host has none of the account's logins.
+      if (button.dataset.acceptNoLogins !== undefined) payload.acceptNoLogins = true;
       if (action === "approve" && box) {
         try {
           const secrets = collectLaunchSecrets();

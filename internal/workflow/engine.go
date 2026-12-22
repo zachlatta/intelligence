@@ -832,6 +832,7 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 		return "", ErrNotFound
 	}
 	var id, host string
+	var onDevbox bool // a person put it on a burst devbox, warned
 	err := func() error {
 		var version int
 		var def []byte
@@ -877,11 +878,15 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 			if host, err = e.placeNewRun(ctx, tx, account, d, workflowID, input, explicitRepo, d.EffectivePriority(), len(deps) > 0); err != nil {
 				return err
 			}
-			hostChosen = host != d.Host
 		}
 		if err := ownsHost(ctx, tx, account, host); err != nil {
 			return err
 		}
+		// A burst devbox takes only a run that may go there (devbox_logins.go).
+		if host, onDevbox, err = e.newRunHost(ctx, tx, account, workflowID, d, host, chosen, input, explicitRepo); err != nil {
+			return err
+		}
+		hostChosen = host != d.Host
 		title := explicitTitleFrom(ctx)
 		if title == "" {
 			title = taskName(input)
@@ -941,6 +946,9 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 				return err
 			}
 			if err := linkOriginTx(ctx, tx, r); err != nil {
+				return err
+			}
+			if err := e.markDevboxStart(ctx, tx, r.ID, onDevbox); err != nil {
 				return err
 			}
 			ev, err := evaluateRunDependenciesTx(ctx, tx, id)
@@ -1079,6 +1087,9 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 			return err
 		}
 		if err := linkOriginTx(ctx, tx, r); err != nil {
+			return err
+		}
+		if err := e.markDevboxStart(ctx, tx, r.ID, onDevbox); err != nil {
 			return err
 		}
 		if selected {
@@ -1237,6 +1248,11 @@ func (e *Engine) orchestratorStartArgs(ctx context.Context, tx pgx.Tx, r run) (j
 		v.LaunchSecrets = sec
 	}
 	v.StartStep = start
+	if r.Runtime != RuntimeContainer {
+		if v.OnDevbox, err = IsDevbox(ctx, tx, r.Host); err != nil {
+			return nil, err
+		}
+	}
 	if d.Trigger == TriggerEmail || d.Trigger == TriggerVoiceMemo {
 		live, err := liveRuns(ctx, tx, r.Account, r.ID)
 		if err != nil {
@@ -1363,6 +1379,10 @@ func (e *Engine) CommandUpdated(ctx context.Context, commandID string) error {
 		if err := scheduler.RecordCleanupResult(ctx, e.p, c, res, e.Now()); err != nil {
 			return err
 		}
+	}
+	if c.Kind == hostclient.DevboxPushBranchKind {
+		e.reconcileDevboxReturnsBestEffort(ctx) // devbox_return.go: a run may wait for this push to go home
+		return nil
 	}
 	if c.Kind == hostclient.RunContainerGateKind {
 		return e.gateCommandUpdated(ctx, c, res) // gates.go: no run waits on it as its pending command
@@ -1625,6 +1645,9 @@ func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (strin
 	e.afterCommit(ctx, func(ctx context.Context) {
 		e.sendFailureAlertsBestEffort(ctx)
 		e.reconcileDependenciesBestEffort(ctx)
+		if m.Move == "ask" || m.Move == "fail" {
+			e.reconcileDevboxReturnsBestEffort(ctx)
+		}
 		flushPushes()
 	})
 	return msg, nil
@@ -1824,6 +1847,9 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 			return "", conflict("%s", cancelNeedsHumanAsk)
 		}
 		return "", conflict("Zach has not replied yet. End your turn: his reply comes as your next message.")
+	}
+	if msg, handled, err := e.returnFromDevbox(ctx, tx, r, m); err != nil || handled {
+		return msg, err // a login is missing on its burst devbox: it goes home, and no one is asked
 	}
 	if v2Signoff(r) {
 		switch m.Move {

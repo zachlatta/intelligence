@@ -1029,6 +1029,9 @@ func (e *Engine) StartQueued(ctx context.Context) error {
 	if err := e.replaceQueued(ctx); err != nil {
 		errs = append(errs, err)
 	}
+	if err := e.ReconcileDevboxReturns(ctx); err != nil {
+		errs = append(errs, err)
+	}
 	rows, err := e.p.Query(ctx, "SELECT DISTINCT host FROM workflow_run_queue")
 	if err != nil {
 		return errors.Join(append(errs, err)...)
@@ -1071,6 +1074,24 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 	queue, created, err := queuedRuns(ctx, tx, host)
 	if err != nil || len(queue) == 0 {
 		return false, err
+	}
+	// The last check before anything starts on a burst devbox: a run that may not use it goes home.
+	held := map[string]string{}
+	box, err := IsDevbox(ctx, tx, host)
+	if err != nil {
+		return false, err
+	}
+	for i := 0; box && i < len(queue); i++ {
+		left, hold, err := e.offDevbox(ctx, tx, queue[i])
+		if err != nil {
+			return false, err
+		}
+		if left {
+			return true, nil // progress: the next pass reads the queue again
+		}
+		if hold != "" {
+			held[queue[i].ID] = hold
+		}
 	}
 	// Refresh estimates on queued selected runs so a drop in recent memory usage unblocks them
 	// without waiting for them to be recreated.
@@ -1116,6 +1137,10 @@ func (e *Engine) startNext(ctx context.Context, tx pgx.Tx, host string) (bool, e
 	passed := 0
 	for i := range queue {
 		r := queue[i]
+		if hold := held[r.ID]; hold != "" {
+			reasons[r.ID] = hold
+			continue
+		}
 		k := candidate{ID: r.ID, Created: created[i], Memory: r.EstimatedMemory, Source: r.EstimatedMemorySource, Repo: r.Repo}
 		// Nothing starts a run on a host that cannot run its plan's models, not even by hand: it
 		// waits, saying which provider is missing (host auto: until the queue places it elsewhere).
@@ -1326,6 +1351,7 @@ func (e *Engine) StartNow(ctx context.Context, account int64, runID string) erro
 		return ErrNotFound
 	}
 	ctx, flushPushes := e.CollectPushes(ctx)
+	wentHome := false
 	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		var host string
 		err := tx.QueryRow(ctx, "SELECT host FROM workflow_runs WHERE id = $1 AND account_id = $2", runID, account).Scan(&host)
@@ -1345,6 +1371,17 @@ func (e *Engine) StartNow(ctx context.Context, account int64, runID string) erro
 		}
 		if r.Status != Queued && r.StartRetryAt == nil {
 			return conflict("this run is not queued (%s)", strings.ReplaceAll(r.Status, "_", " "))
+		}
+		left, hold, err := e.offDevbox(ctx, tx, r)
+		if err != nil {
+			return err
+		}
+		if hold != "" {
+			return conflict("%s", hold)
+		}
+		if left {
+			wentHome = true // started there below, under that host's queue lock
+			return nil
 		}
 		// Start now overrides normal queue load, not a host's absence or hard per-host
 		// headroom/concurrency guardrails.
@@ -1386,6 +1423,9 @@ func (e *Engine) StartNow(ctx context.Context, account int64, runID string) erro
 	if err == nil {
 		e.sendFailureAlertsBestEffort(ctx)
 		flushPushes()
+	}
+	if err == nil && wentHome {
+		return e.StartNow(ctx, account, runID)
 	}
 	return err
 }
