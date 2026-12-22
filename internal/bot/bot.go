@@ -769,7 +769,7 @@ type Message struct {
 	Author    string    `json:"author"`
 	Body      string    `json:"body"`
 	TurnID    string    `json:"turnId,omitempty"`
-	ClientID  string    `json:"clientMessageId,omitempty"` // the sending client's own id for it (PostMessageOnce)
+	ClientID  string    `json:"clientMessageId,omitempty"` // the sending client's own id for it (Post)
 	CreatedAt time.Time `json:"createdAt" tstype:"string"`
 
 	// turnStatus is why a recalled message has no answer (threadHistory): its turn failed, was
@@ -876,11 +876,6 @@ type NewMessage struct {
 	ClientID       string // the sending client's own id for it (Post)
 	GoalID         string // the goal of its thread whose question it answers
 	NotAnswer      bool   // it answers none, though one waits there
-}
-
-// PostMessageOnce is PostMessage for a client that may try again (Post).
-func (s *Store) PostMessageOnce(ctx context.Context, account int64, actor Actor, ref, threadID, text, clientID string) (out Message, created bool, err error) {
-	return s.Post(ctx, account, actor, ref, NewMessage{ThreadID: threadID, Text: text, ClientID: clientID})
 }
 
 // Post is PostMessage for a client that may try again, or that answers a goal. When the bot already

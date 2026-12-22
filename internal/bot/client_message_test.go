@@ -17,15 +17,15 @@ func (f *fixture) scalar(sql string, args ...any) int {
 
 // A message sent again with the client's own id for it (a retry whose first try landed, with its
 // answer lost) is the same message: one row, one turn, and the same answer.
-func TestPostMessageOncePerClientID(t *testing.T) {
+func TestPostOncePerClientID(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
 	b := f.bot(f.ann, "chief")
-	first, created, err := f.s.PostMessageOnce(f.ctx, f.ann, owner, "chief", "", "Plan the week", "c-1")
+	first, created, err := f.s.Post(f.ctx, f.ann, owner, "chief", NewMessage{Text: "Plan the week", ClientID: "c-1"})
 	if err != nil || !created || first.ClientID != "c-1" || first.TurnID == "" {
 		t.Fatalf("first = %+v, created %v, %v", first, created, err)
 	}
-	again, created, err := f.s.PostMessageOnce(f.ctx, f.ann, owner, "chief", b.DefaultThreadID, "Plan the week", "c-1")
+	again, created, err := f.s.Post(f.ctx, f.ann, owner, "chief", NewMessage{ThreadID: b.DefaultThreadID, Text: "Plan the week", ClientID: "c-1"})
 	if err != nil || created || again.ID != first.ID || again.TurnID != first.TurnID || again.Body != "Plan the week" || again.ClientID != "c-1" {
 		t.Fatalf("again = %+v, created %v, %v (first %+v)", again, created, err, first)
 	}
@@ -38,23 +38,23 @@ func TestPostMessageOncePerClientID(t *testing.T) {
 
 	// The id names one message: other words, or another thread, conflict.
 	var e *Error
-	if _, _, err := f.s.PostMessageOnce(f.ctx, f.ann, owner, "chief", "", "Something else", "c-1"); !errors.As(err, &e) || e.Status != 409 {
+	if _, _, err := f.s.Post(f.ctx, f.ann, owner, "chief", NewMessage{Text: "Something else", ClientID: "c-1"}); !errors.As(err, &e) || e.Status != 409 {
 		t.Fatalf("other words = %v, want 409", err)
 	}
 	th, err := f.s.CreateThread(f.ctx, f.ann, owner, "chief", "Side")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := f.s.PostMessageOnce(f.ctx, f.ann, owner, "chief", th.ID, "Plan the week", "c-1"); !errors.As(err, &e) || e.Status != 409 {
+	if _, _, err := f.s.Post(f.ctx, f.ann, owner, "chief", NewMessage{ThreadID: th.ID, Text: "Plan the week", ClientID: "c-1"}); !errors.As(err, &e) || e.Status != 409 {
 		t.Fatalf("other thread = %v, want 409", err)
 	}
-	if _, _, err := f.s.PostMessageOnce(f.ctx, f.ann, owner, "chief", "", "Plan the week", "not an id!"); !errors.As(err, &e) || e.Status != 400 {
+	if _, _, err := f.s.Post(f.ctx, f.ann, owner, "chief", NewMessage{Text: "Plan the week", ClientID: "not an id!"}); !errors.As(err, &e) || e.Status != 400 {
 		t.Fatalf("bad id = %v, want 400", err)
 	}
 
 	// It is the bot's own: another bot may see the same id, and messages without one never match.
 	f.bot(f.ann, "helper")
-	if _, created, err := f.s.PostMessageOnce(f.ctx, f.ann, owner, "helper", "", "Plan the week", "c-1"); err != nil || !created {
+	if _, created, err := f.s.Post(f.ctx, f.ann, owner, "helper", NewMessage{Text: "Plan the week", ClientID: "c-1"}); err != nil || !created {
 		t.Fatalf("another bot = %v, created %v", err, created)
 	}
 	for range 2 {
@@ -68,7 +68,7 @@ func TestPostMessageOncePerClientID(t *testing.T) {
 }
 
 // Two tries at once post one message.
-func TestPostMessageOnceConcurrently(t *testing.T) {
+func TestPostOnceConcurrently(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
 	b := f.bot(f.ann, "chief")
@@ -77,7 +77,7 @@ func TestPostMessageOnceConcurrently(t *testing.T) {
 	made := 0
 	for range 6 {
 		wg.Go(func() {
-			_, created, err := f.s.PostMessageOnce(f.ctx, f.ann, owner, "chief", "", "Plan the week", "same")
+			_, created, err := f.s.Post(f.ctx, f.ann, owner, "chief", NewMessage{Text: "Plan the week", ClientID: "same"})
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
@@ -100,11 +100,11 @@ func TestGoalCommandOncePerClientID(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
 	b := f.bot(f.ann, "chief")
-	first, created, err := f.s.PostMessageOnce(f.ctx, f.ann, owner, "chief", "", "/goal Tidy the example docs", "g-1")
+	first, created, err := f.s.Post(f.ctx, f.ann, owner, "chief", NewMessage{Text: "/goal Tidy the example docs", ClientID: "g-1"})
 	if err != nil || !created || first.ClientID != "g-1" {
 		t.Fatalf("first = %+v, created %v, %v", first, created, err)
 	}
-	again, created, err := f.s.PostMessageOnce(f.ctx, f.ann, owner, "chief", "", "/goal Tidy the example docs", "g-1")
+	again, created, err := f.s.Post(f.ctx, f.ann, owner, "chief", NewMessage{Text: "/goal Tidy the example docs", ClientID: "g-1"})
 	if err != nil || created || again.ID != first.ID {
 		t.Fatalf("again = %+v, created %v, %v", again, created, err)
 	}
