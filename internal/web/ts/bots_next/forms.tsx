@@ -1,7 +1,7 @@
 // The New bot form and a bot's settings: the same fields, sent as the classic forms send them
 // (bots/logic.ts botSpec and botPatch).
 
-import { useRef, useState, type FormEvent, type ReactNode } from "react";
+import { cloneElement, useId, useRef, useState, type FormEvent, type ReactElement, type ReactNode } from "react";
 import { fetchJSON } from "../api/client";
 import type { Bot, BotPatch, BotRosterRow, BotSpec } from "../api/types.gen";
 import { botPatch, botSpec, slugify, type BotFormValues } from "../bots/logic";
@@ -21,8 +21,10 @@ export function formValues(form: HTMLFormElement, template = ""): BotFormValues 
   };
 }
 
-export function Field({ label, hint, children }: { label: string; hint?: string; children: ReactNode }): ReactNode {
-  return <label className="m-0 block min-w-0 flex-1 basis-44"><span className="mb-1 block">{label}{hint && <span className="meta"> ({hint})</span>}</span>{children}</label>;
+/** Field is one control with its label. */
+export function Field({ label, hint, children }: { label: string; hint?: string; children: ReactElement<{ id?: string }> }): ReactNode {
+  const id = useId();
+  return <div className="min-w-0 flex-1 basis-44"><label htmlFor={id}>{label}{hint && <span className="meta"> ({hint})</span>}</label>{cloneElement(children, { id })}</div>;
 }
 
 export const FIELDS = "flex flex-wrap gap-3";

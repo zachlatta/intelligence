@@ -47,13 +47,13 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
   // the first time there is something to show, go where the reader was
   const restored = useRef(false);
   useLayoutEffect(() => {
-    if (!restored.current && items.length) {
+    if (!restored.current && thread.ready) {
       restored.current = true;
       scroller.current?.restore(engine.places.get(threadId));
     } else {
       scroller.current?.settle();
     }
-  }, [items, engine, threadId]);
+  }, [items, thread.ready, engine, threadId]);
   useEffect(() => {
     if (restored.current && scroller.current && !scroller.current.atEnd) setNews(true);
   }, [newest]);
@@ -148,7 +148,7 @@ function ThreadMenu({ bot, threadId }: { bot: BotRosterRow; threadId: string }):
   const close = (): void => setOpen(false);
   return (
     <div ref={root}>
-      <button ref={button} type="button" aria-expanded={open} aria-label={`${bot.name}: threads`} onClick={() => setOpen(!open)} className="flex max-w-full items-center gap-1.5 pointer-coarse:min-h-8">
+      <button ref={button} type="button" aria-expanded={open} aria-label={`${bot.name}: threads`} onClick={() => setOpen(!open)} className="flex max-w-full items-center gap-1.5 tap">
         <h1 className="truncate text-[17px] font-semibold leading-tight">{bot.name}</h1>
         {current && !current.main && <span className="truncate text-[13px] text-muted">{threadName(current)}</span>}
         <span className={cx("inline-flex text-muted transition-transform", open && "rotate-180")}><Icon name="chevron" size={15} /></span>

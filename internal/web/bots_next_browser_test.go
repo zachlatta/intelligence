@@ -1,0 +1,294 @@
+package web
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/zachlatta/intelligence/internal/bot"
+	"github.com/zachlatta/intelligence/internal/dbtest"
+	"github.com/zachlatta/intelligence/internal/fleet"
+	"github.com/zachlatta/intelligence/internal/hostclient"
+)
+
+// botsNextDemo is a server with a few throwaway bots, and what a browser driver needs to play the
+// bots' host and a bad connection (botsNextDemo.control, at /__test/).
+type botsNextDemo struct {
+	URL, CookieName, CookieValue string
+
+	h          http.Handler
+	ts         *testServer
+	d          dbtest.DB
+	srv        *httptest.Server
+	hostKey    string
+	transcript *runPageDemo
+
+	mu     sync.Mutex // the transcript, and one control call at a time
+	agents int
+	down   atomic.Bool
+	slow   atomic.Int64 // ms each posted message waits before it is handled
+	refuse atomic.Int64 // posted messages to answer 503, unhandled
+	lose   atomic.Int64 // posted messages to handle and then drop the connection of
+}
+
+const botsNextAgents = 12
+
+// newBotsNextDemo seeds seedBotPages' bots and Scout: Chief's main thread has 40 older messages and
+// Scout's an MCP App.
+func newBotsNextDemo(t *testing.T) *botsNextDemo {
+	t.Helper()
+	demo := &botsNextDemo{}
+	demo.srv = httptest.NewServer(demo)
+	t.Cleanup(func() {
+		demo.srv.CloseClientConnections()
+		demo.srv.Close()
+	})
+	demo.URL = demo.srv.URL
+	aai := fakeAssemblyAI(t, "throwaway", "temp-token")
+	h, d := dbServerWithPublicURL(t, demo.URL, func(c *Config) {
+		c.EmbedSigningKey = []byte("test-embed-signing-key-32-bytes!!")
+		c.AssemblyAIKey, c.AssemblyAITokenURL = "throwaway", aai.URL
+	})
+	ts := h.(*testServer)
+	ctx := t.Context()
+	chief := seedBotPages(t, h)
+	rec := call(t, h, http.MethodPost, "/api/bots", `{"slug":"scout","name":"Scout","emoji":"🔭","role":"Watches the example feeds.","provider":"claude","model":"claude-opus-5-5","bgProvider":"claude","bgModel":"claude-haiku-5-5"}`, sameOriginFetch)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("scout = %d %s", rec.Code, rec.Body)
+	}
+	var scout bot.Bot
+	decodeBotBody(t, rec.Body.Bytes(), &scout)
+	if _, err := d.Owner.Exec(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
+		SELECT $1, $2, $3, CASE WHEN n % 2 = 0 THEN 'bot' ELSE 'user' END, CASE WHEN n % 2 = 0 THEN 'bot' ELSE 'owner' END, 'seed',
+			CASE WHEN n % 2 = 0 THEN 'Answer ' || n || E'. The example launch has three parts.\n\n- Draft the notes\n- Check the dates\n- Tell the vendor\n\nNothing else is due today.' ELSE 'Question ' || n END,
+			now() + n * interval '1 second' - interval '2 hours'
+		FROM generate_series(1, 40) n`, ts.acct.ID, chief.ID, chief.DefaultThreadID); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, tokID := seedCardTestTargets(t, ts, ts.acct.ID)
+	if _, err := d.Owner.Exec(ctx, `WITH m AS (INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
+			VALUES ($1, $2, $3, 'bot', 'bot', 'seed', 'Please review this example token request.', now() - interval '1 hour') RETURNING *)
+		INSERT INTO bot_mcp_app_invocations (account_id, bot_id, thread_id, message_id, server, resource_uri, tool_name, tool_result)
+		SELECT account_id, bot_id, thread_id, id, 'intelligence', 'ui://intelligence/review', 'show_agent_token', $4::jsonb FROM m`,
+		ts.acct.ID, scout.ID, scout.DefaultThreadID, `{"id":"`+tokID+`","agentTokenURL":"`+demo.URL+`/agent-tokens#token-`+tokID+`"}`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Owner.Exec(ctx, `UPDATE bot_turns SET status = 'canceled', finished_at = now() WHERE bot_id = $1`, chief.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Owner.Exec(ctx, `INSERT INTO model_groups (account_id, name, token) VALUES ($1, 'Another group', 'another_model'), ($1, 'Frontier Models', 'frontier_models_model')`, ts.acct.ID); err != nil {
+		t.Fatal(err)
+	}
+	report := wfReport()
+	for i := 1; i <= botsNextAgents; i++ {
+		report.Paseo.Agents = append(report.Paseo.Agents, hostclient.Agent{ID: fmt.Sprintf("bot-agent-%d", i), WorkspaceID: "w-docs", Cwd: "/w/docs",
+			Title: "Bot", Provider: "claude", Model: "claude-opus-5-5", Status: "running", CreatedAt: time.Now()})
+	}
+	if ack := openStream(t, h, "host-1").call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &report}); ack.Error != "" {
+		t.Fatal(ack.Error)
+	}
+	demo.mu.Lock()
+	defer demo.mu.Unlock()
+	demo.CookieName, demo.CookieValue = ts.cookie.Name, ts.cookie.Value
+	demo.h, demo.ts, demo.d, demo.hostKey = h, ts, d, keyOf(t, h, "host-1")
+	demo.transcript = &runPageDemo{Host: "host-1", reg: fleet.New(d.Owner), seq: map[string]int{}}
+	return demo
+}
+
+// ServeHTTP is the app behind a connection the driver can break.
+func (demo *botsNextDemo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if action, ok := strings.CutPrefix(r.URL.Path, "/__test/"); ok {
+		demo.mu.Lock()
+		out, err := demo.control(r.Context(), action, r.FormValue)
+		demo.mu.Unlock()
+		if err != nil {
+			http.Error(w, action+": "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"out": out})
+		return
+	}
+	if demo.down.Load() {
+		panic(http.ErrAbortHandler)
+	}
+	if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/messages") {
+		select {
+		case <-time.After(time.Duration(demo.slow.Load()) * time.Millisecond):
+		case <-r.Context().Done():
+			return
+		}
+		if demo.refuse.Add(-1) >= 0 {
+			http.Error(w, "the example server is restarting", http.StatusServiceUnavailable)
+			return
+		}
+		if demo.lose.Add(-1) >= 0 {
+			anon(demo.h).ServeHTTP(httptest.NewRecorder(), r)
+			panic(http.ErrAbortHandler)
+		}
+	}
+	anon(demo.h).ServeHTTP(w, r)
+}
+
+// control does one thing a bot's host, or the connection, would; turns are named by their id.
+func (demo *botsNextDemo) control(ctx context.Context, action string, v func(string) string) (string, error) {
+	db := demo.d.Owner
+	number := func(name string) int64 {
+		n, _ := strconv.ParseInt(v(name), 10, 64)
+		return n
+	}
+	wake := func(botID string) error {
+		if _, err := db.Exec(ctx, fleet.NotifySQL, fleet.BotTopic(botID)); err != nil {
+			return err
+		}
+		_, err := db.Exec(ctx, fleet.NotifySQL, fleet.BotsTopic(demo.ts.acct.ID))
+		return err
+	}
+	switch action {
+	case "down":
+		demo.down.Store(true)
+		time.AfterFunc(50*time.Millisecond, demo.srv.CloseClientConnections) // after this answer
+		return "", nil
+	case "up":
+		demo.down.Store(false)
+		return "", nil
+	case "posts": // how the next posted messages fare
+		demo.slow.Store(number("slow"))
+		demo.refuse.Store(number("refuse"))
+		demo.lose.Store(number("lose"))
+		return "", nil
+	case "start": // the oldest queued turn of a thread starts, with an agent of its own
+		demo.agents++
+		if demo.agents > botsNextAgents {
+			return "", fmt.Errorf("out of agents")
+		}
+		var turn, botID string
+		if err := db.QueryRow(ctx, `UPDATE bot_turns SET status = 'running', host = 'host-1', agent_id = $2, transcript_seq = 0, started_at = now(), running_at = now()
+			WHERE id = (SELECT id FROM bot_turns WHERE thread_id = $1 AND status = 'queued' ORDER BY created_at LIMIT 1)
+			RETURNING id::text, bot_id::text`, v("thread"), fmt.Sprintf("bot-agent-%d", demo.agents)).Scan(&turn, &botID); err != nil {
+			return "", err
+		}
+		return turn, wake(botID)
+	case "write", "rewrite", "tool", "retool": // the turn's agent adds to its transcript, or changes what it last added
+		var agent, botID string
+		if err := db.QueryRow(ctx, `SELECT agent_id, bot_id::text FROM bot_turns WHERE id = $1`, v("turn")).Scan(&agent, &botID); err != nil {
+			return "", err
+		}
+		item := demoText("assistant_message", v("text"))
+		if strings.HasSuffix(action, "tool") {
+			item = demoTool("Bash", v("status"), map[string]any{"type": "shell", "command": v("text")})
+		}
+		var err error
+		if strings.HasPrefix(action, "re") {
+			err = demo.transcript.replace(ctx, agent, time.Now(), item)
+		} else {
+			err = demo.transcript.add(ctx, agent, time.Now(), item)
+		}
+		return "", err
+	case "reply": // the turn posts its reply, as intelligence bot reply does
+		body, _ := json.Marshal(map[string]string{"text": v("text")})
+		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/bot-turns/"+v("turn")+"/reply", strings.NewReader(string(body)))
+		for name, value := range hostJSON(demo.hostKey) {
+			req.Header.Set(name, value)
+		}
+		rec := httptest.NewRecorder()
+		anon(demo.h).ServeHTTP(rec, req)
+		if rec.Code != http.StatusCreated {
+			return "", fmt.Errorf("%d %s", rec.Code, rec.Body)
+		}
+		return "", nil
+	case "finish":
+		var botID string
+		if err := db.QueryRow(ctx, `UPDATE bot_turns SET status = $2, error = $3, finished_at = now() WHERE id = $1 RETURNING bot_id::text`,
+			v("turn"), v("status"), v("error")).Scan(&botID); err != nil {
+			return "", err
+		}
+		return "", wake(botID)
+	case "say": // a bot writes in a thread on its own
+		var botID string
+		if err := db.QueryRow(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
+			SELECT account_id, bot_id, id, 'bot', 'bot', 'turn:x', $2, now() FROM bot_threads WHERE id = $1 RETURNING bot_id::text`, v("thread"), v("text")).Scan(&botID); err != nil {
+			return "", err
+		}
+		if _, err := db.Exec(ctx, `UPDATE bot_threads SET last_message_at = now() WHERE id = $1`, v("thread")); err != nil {
+			return "", err
+		}
+		return "", wake(botID)
+	case "file": // the bot writes one of its files
+		var botID string
+		if err := db.QueryRow(ctx, `SELECT id::text FROM bots WHERE slug = $1 AND status <> 'archived'`, v("bot")).Scan(&botID); err != nil {
+			return "", err
+		}
+		body, _ := json.Marshal(map[string]string{"path": v("path"), "content": v("content")})
+		req := httptest.NewRequestWithContext(ctx, http.MethodPut, "/api/bots/"+botID+"/files", strings.NewReader(string(body)))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		req.AddCookie(demo.ts.cookie)
+		rec := httptest.NewRecorder()
+		anon(demo.h).ServeHTTP(rec, req)
+		if rec.Code >= 300 {
+			return "", fmt.Errorf("%d %s", rec.Code, rec.Body)
+		}
+		return "", nil
+	}
+	return "", fmt.Errorf("no such control")
+}
+
+// TestBotsNextBrowser runs testdata/bots_next_browser.py in headless Chromium against the new Bots
+// app: each part on a server of its own, with throwaway bots. It is skipped, or required, as
+// TestBotChatMCPAppApprovalBrowser is (BOT_CHAT_MCP_APP_BROWSER=1).
+func TestBotsNextBrowser(t *testing.T) {
+	t.Parallel()
+	runner := uvPlaywrightRunner{require: botChatMCPAppBrowserRequired(os.Getenv(botChatMCPAppBrowserEnv))}
+	if skipped, reason, err := runner.check(t.Context()); err != nil {
+		t.Fatal(err)
+	} else if skipped {
+		t.Skip(reason)
+	}
+	for _, part := range []string{"sending", "streaming", "switching", "scrolling", "phone", "workspace", "creating", "reconnecting"} {
+		t.Run(part, func(t *testing.T) {
+			t.Parallel()
+			demo := newBotsNextDemo(t)
+			skipped, out, err := runner.runDriver(t.Context(), filepath.Join("testdata", "bots_next_browser.py"),
+				demo.URL, demo.CookieName, demo.CookieValue, part)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if skipped {
+				t.Skip(out)
+			}
+			t.Log(strings.TrimSpace(out))
+		})
+	}
+}
+
+// TestBotsNextScript serves the same throwaway bots to BOTS_NEXT_SCRIPT (a Python browser driver),
+// for the What's New demo, measurements and reviews: BOTS_NEXT_SCRIPT=driver.py BOTS_NEXT_OUT=dir
+// go test -run TestBotsNextScript ./internal/web. The script gets the URL, the session cookie's
+// name and value, and the output directory.
+func TestBotsNextScript(t *testing.T) {
+	t.Parallel()
+	script := os.Getenv("BOTS_NEXT_SCRIPT")
+	if script == "" {
+		t.Skip("BOTS_NEXT_SCRIPT not set")
+	}
+	out := os.Getenv("BOTS_NEXT_OUT")
+	if out == "" {
+		out = t.TempDir()
+	}
+	demo := newBotsNextDemo(t)
+	_, log, err := uvPlaywrightRunner{require: true}.runDriver(t.Context(), script, demo.URL, demo.CookieName, demo.CookieValue, out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Log(log)
+}

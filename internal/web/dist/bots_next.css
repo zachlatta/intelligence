@@ -140,18 +140,6 @@ body.bots-next-body {
   touch-action: manipulation;
   -webkit-tap-highlight-color: transparent;
 }
-@media (pointer: coarse) {
-  #bots-next input:not([type=checkbox], [type=radio]), #bots-next  select, #bots-next  textarea {
-    font-size: 16px;
-    min-height: 44px;
-  }
-  #bots-next .btn, #bots-next  .tap {
-    min-height: 44px;
-  }
-  #bots-next label.check {
-    min-height: 44px;
-  }
-}
 #bots-next .tone-0 {
   --tone: linear-gradient(140deg, #6e56cf, #9b87f5);
 }
@@ -396,6 +384,22 @@ body.bots-next-body {
   white-space: nowrap;
   text-overflow: ellipsis;
 }
+@media (pointer: coarse) {
+  #bots-next input:not([type=checkbox], [type=radio]), #bots-next  select, #bots-next  textarea {
+    font-size: 16px;
+    min-height: 44px;
+  }
+  #bots-next .btn, #bots-next  .tap {
+    min-height: 44px;
+  }
+  #bots-next label.check {
+    min-height: 44px;
+  }
+  #bots-next .composer-text {
+    min-height: 44px;
+    padding-block: 11px;
+  }
+}
 #bots-next .invisible {
   visibility: hidden;
 }
@@ -526,9 +530,6 @@ body.bots-next-body {
 }
 #bots-next .mt-9 {
   margin-top: calc(var(--spacing, 0.25rem) * 9);
-}
-#bots-next .mb-1 {
-  margin-bottom: var(--spacing, 0.25rem);
 }
 #bots-next .mb-1\.5 {
   margin-bottom: calc(var(--spacing, 0.25rem) * 1.5);
@@ -701,6 +702,9 @@ body.bots-next-body {
 }
 #bots-next .min-w-5 {
   min-width: calc(var(--spacing, 0.25rem) * 5);
+}
+#bots-next .min-w-11 {
+  min-width: calc(var(--spacing, 0.25rem) * 11);
 }
 #bots-next .flex-1 {
   flex: 1;
@@ -1305,9 +1309,6 @@ body.bots-next-body {
   }
   #bots-next .pointer-coarse\:h-11 {
     height: calc(var(--spacing, 0.25rem) * 11);
-  }
-  #bots-next .pointer-coarse\:min-h-8 {
-    min-height: calc(var(--spacing, 0.25rem) * 8);
   }
 }
 @media (hover:none) {

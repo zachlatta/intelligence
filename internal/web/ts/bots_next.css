@@ -75,12 +75,6 @@ body.bots-next-body { position: fixed; inset: var(--app-top, 0px) 0 auto 0; heig
   label.check { margin: 0; }
   button, a, input, select, textarea, summary { touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
 
-  @media (pointer: coarse) {
-    input:not([type=checkbox], [type=radio]), select, textarea { font-size: 16px; min-height: 44px; } /* below 16px iOS zooms in */
-    .btn, .tap { min-height: 44px; }
-    label.check { min-height: 44px; }
-  }
-
   .tone-0 { --tone: linear-gradient(140deg, #6e56cf, #9b87f5); } .tone-1 { --tone: linear-gradient(140deg, #0b84e8, #5cb8f5); }
   .tone-2 { --tone: linear-gradient(140deg, #0f9a8a, #4fc7ae); } .tone-3 { --tone: linear-gradient(140deg, #d93b63, #f2809a); }
   .tone-4 { --tone: linear-gradient(140deg, #ee6a1a, #fdaa5e); } .tone-5 { --tone: linear-gradient(140deg, #2b9a62, #66c592); }
@@ -132,6 +126,13 @@ body.bots-next-body { position: fixed; inset: var(--app-top, 0px) 0 auto 0; heig
   .composer-text { width: 100%; min-height: 0; max-height: 11rem; margin: 0; padding: 9px 6px; border: 0; background: none; box-shadow: none; resize: none; color: var(--fg); font-size: 16px; line-height: 1.4; }
   .composer-text:focus, .composer-text.listening, .composer-text.listening:focus { border: 0; box-shadow: none; outline: none; }
   .composer-text::placeholder { color: var(--muted); white-space: nowrap; text-overflow: ellipsis; }
+
+  @media (pointer: coarse) {
+    input:not([type=checkbox], [type=radio]), select, textarea { font-size: 16px; min-height: 44px; } /* below 16px iOS zooms in */
+    .btn, .tap { min-height: 44px; }
+    label.check { min-height: 44px; }
+    .composer-text { min-height: 44px; padding-block: 11px; }
+  }
 
   @tailwind utilities;
 }

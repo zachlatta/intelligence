@@ -31,6 +31,7 @@ export class Scroller {
 
   /** settle puts the view back after the content or the box changed size: at the end, or as it was. */
   settle(): void {
+    this.catchUp();
     if (this.atEnd) {
       this.moveTo(this.box.scrollHeight - this.box.clientHeight);
       return;
@@ -57,8 +58,8 @@ export class Scroller {
       this.toEnd();
       return;
     }
-    this.place = { key: p.key, top: p.top };
     this.setEnd(false);
+    this.place = { key: p.key, top: p.top };
     this.settle();
   }
 
@@ -81,6 +82,20 @@ export class Scroller {
     this.remember();
     this.opts.moved?.();
   };
+
+  /** catchUp takes in a scroll the browser has made and not yet told of, so settle does not undo it. */
+  private catchUp(): void {
+    const by = this.box.scrollTop - this.lastTop;
+    if (Math.abs(by) < 1) return;
+    const left = this.box.scrollHeight - this.box.clientHeight - this.box.scrollTop;
+    if (this.atEnd && by < 0 && left > 2 && this.lastTop <= this.box.scrollHeight - this.box.clientHeight) {
+      this.lastTop = this.box.scrollTop;
+      this.setEnd(false);
+    } else if (!this.atEnd && this.place) {
+      this.place.top -= by;
+      this.lastTop = this.box.scrollTop;
+    }
+  }
 
   private moveTo(top: number): void {
     const to = Math.max(0, top);

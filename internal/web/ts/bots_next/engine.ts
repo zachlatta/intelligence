@@ -68,7 +68,7 @@ export class Engine {
   readonly boot: BotsNextBoot;
 
   private roster: Live | null = null;
-  private chat: { threadId: string; live: Live } | null = null;
+  private chat: { threadId: string; live: Live; opening: ThreadState | null } | null = null;
   private resumeFrom = 0; // where the chat's stream resumes, when before its last message
   private lastBeat = Date.now();
   private readonly unread = new Set<string>(); // bots to mark read once in view
@@ -194,7 +194,7 @@ export class Engine {
       connected: (up) => this.connected(up),
       failing: () => void this.checkSignedIn(),
     });
-    this.chat = { threadId, live };
+    this.chat = { threadId, live, opening: null };
     this.markRead();
     void this.loadThreads(botId);
   }
@@ -214,9 +214,12 @@ export class Engine {
 
   private received<K extends keyof BotSSEEventMap>(botId: string, threadId: string, name: K, data: BotSSEEventMap[K]): void {
     const { threads } = this.store.get();
-    const was = threads[threadId] ?? emptyThread();
+    const kept = threads[threadId] ?? emptyThread();
+    const was = this.chat?.opening ?? kept;
     const next = applyEvent(was, threadId, name, data);
-    if (next !== was) this.store.set({ threads: { ...threads, [threadId]: next } });
+    // a chat's first messages come one by one: they show together, once all are here
+    if (this.chat) this.chat.opening = next.ready ? null : next;
+    if (next.ready && next !== kept) this.store.set({ threads: { ...threads, [threadId]: next } });
     if (name === "message") {
       const m = data as BotSSEEventMap["message"];
       if (m.clientMessageId) this.outbox.arrived(m.clientMessageId);
