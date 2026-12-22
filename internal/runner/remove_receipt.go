@@ -342,6 +342,14 @@ func replayRemoveResult(rec removeRecord) RemoveResult {
 			res.CheckpointError = "no last checkpoint: the run's container was not running; " + checkoutKept
 		}
 	case cpOutcomeFailed:
+		if rec.Checkpoint != nil {
+			res.Checkpoint = &CheckpointResult{
+				CheckpointID: rec.Checkpoint.CheckpointID,
+				Head:         rec.Checkpoint.Head,
+				Files:        rec.Checkpoint.Files,
+				Delivery:     rec.Checkpoint.Delivery,
+			}
+		}
 		if rec.CheckoutKept {
 			res.CheckpointError = "the last checkpoint failed; " + checkoutKept
 		} else {
@@ -436,7 +444,7 @@ func (m *Manager) RemoveCommand(ctx context.Context, req RemoveRequest) (RemoveR
 				// No replacement is recorded: still run the idempotent sweep so an undelivered
 				// attempt never leaves an unrecorded container running or drops kept-checkout info,
 				// then report uncertainty since any prior completed removal's transcripts are unknown.
-				res, _, _, sweepErr := m.removeLocked(ctx, req.RunID, req.Collect)
+				res, _, _, sweepErr := m.removeLocked(ctx, req.RunID, req.Collect, false)
 				why := "redelivered removal has no local receipt and the container record is absent"
 				res.Uncertain = true
 				res.UncertainReason = why
@@ -477,10 +485,11 @@ func (m *Manager) RemoveCommand(ctx context.Context, req RemoveRequest) (RemoveR
 		m.cfg.Logf("runner: run %s: writing started removal receipt: %v", req.RunID, err)
 	}
 
-	// If an earlier attempt already saved the last checkpoint before cleanup failed, do not
-	// re-attempt collection against an already stopped container.
-	collectForAttempt := req.Collect && base.CheckpointOutcome != cpOutcomeSaved
-	res, kept, cpOutcome, err := m.removeLocked(ctx, req.RunID, collectForAttempt)
+	// Always pass req.Collect so a container that survived a failed removal (or left io/collect)
+	// still has newer work collected or its checkout kept; only fall back to a prior saved
+	// checkpoint when nothing newer existed to collect.
+	priorCheckpointSaved := base.CheckpointOutcome == cpOutcomeSaved && base.Checkpoint != nil
+	res, kept, cpOutcome, err := m.removeLocked(ctx, req.RunID, req.Collect, priorCheckpointSaved)
 	base, res = mergeRemoveOutcome(m.cfg.TranscriptDir, base, res, kept, cpOutcome)
 	if err != nil {
 		base.State = removeStateFailed
@@ -514,15 +523,6 @@ func mergeRemoveOutcome(transcriptDir string, base removeRecord, res RemoveResul
 		base.HasGeneration = true
 	}
 	switch {
-	case base.CheckpointOutcome == cpOutcomeSaved && base.Checkpoint != nil && res.Checkpoint == nil:
-		res.Checkpoint = &CheckpointResult{
-			CheckpointID: base.Checkpoint.CheckpointID,
-			Head:         base.Checkpoint.Head,
-			Files:        base.Checkpoint.Files,
-			Delivery:     base.Checkpoint.Delivery,
-		}
-		res.CheckpointError = ""
-		base.CheckoutKept = false
 	case cpOutcome == cpOutcomeSaved && res.Checkpoint != nil:
 		base.CheckpointOutcome = cpOutcomeSaved
 		base.CheckoutKept = false
@@ -532,6 +532,29 @@ func mergeRemoveOutcome(transcriptDir string, base removeRecord, res RemoveResul
 			Files:        res.Checkpoint.Files,
 			Delivery:     res.Checkpoint.Delivery,
 		}
+	case cpOutcome == cpOutcomeFailed:
+		// A real collection failure on retry must not be masked by an earlier checkpoint: keep
+		// CheckpointError and CheckoutKept while preserving the earlier saved checkpoint if any.
+		if base.Checkpoint != nil && res.Checkpoint == nil {
+			res.Checkpoint = &CheckpointResult{
+				CheckpointID: base.Checkpoint.CheckpointID,
+				Head:         base.Checkpoint.Head,
+				Files:        base.Checkpoint.Files,
+				Delivery:     base.Checkpoint.Delivery,
+			}
+		}
+		base.CheckpointOutcome = cpOutcomeFailed
+		base.CheckoutKept = kept
+	case (cpOutcome == cpOutcomeNone || cpOutcome == cpOutcomeSkippedNotRunning) &&
+		base.CheckpointOutcome == cpOutcomeSaved && base.Checkpoint != nil && res.Checkpoint == nil:
+		res.Checkpoint = &CheckpointResult{
+			CheckpointID: base.Checkpoint.CheckpointID,
+			Head:         base.Checkpoint.Head,
+			Files:        base.Checkpoint.Files,
+			Delivery:     base.Checkpoint.Delivery,
+		}
+		res.CheckpointError = ""
+		base.CheckoutKept = false
 	case cpOutcome != cpOutcomeNone:
 		base.CheckpointOutcome = cpOutcome
 		base.CheckoutKept = kept

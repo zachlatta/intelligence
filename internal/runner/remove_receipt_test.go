@@ -557,6 +557,106 @@ func TestRemoveCommandPrunesStaleTempAndOrphanLockFiles(t *testing.T) {
 	}
 }
 
+func TestRemoveCommandLiveContainerAfterFailedRemovalPreservesNewerWork(t *testing.T) {
+	t.Parallel()
+	for _, retryCollectFails := range []bool{false, true} {
+		name := "retry collection succeeds with newer head"
+		if retryCollectFails {
+			name = "retry collection fails and keeps checkout"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newFinalRig(t)
+			writeFile(t, filepath.Join(f.dir, "work/app/.git/HEAD"), "ref: refs/heads/main\n")
+			head := "a"
+			failCollect := false
+			f.eng.exec = func([]string) ExecResult {
+				if failCollect {
+					return ExecResult{ExitCode: 1, Output: "checkpoint failed on retry"}
+				}
+				b, _ := json.Marshal(Meta{Head: strings.Repeat(head, 40)})
+				writeFile(t, filepath.Join(f.dir, "io", CheckpointDir, MetaName), string(b))
+				return ExecResult{}
+			}
+			// Both Stop and RemoveRun fail on attempt 1 so the container survives after saving head A.
+			down := errors.New("context canceled")
+			f.eng.mu.Lock()
+			f.eng.stopErr, f.eng.removeErr = down, down
+			f.eng.mu.Unlock()
+
+			req := RemoveRequest{RunID: startRun, Collect: true, CommandID: removeCmd1}
+			res1, err := f.m.RemoveCommand(t.Context(), req)
+			if err == nil {
+				t.Fatal("expected attempt 1 cleanup failure")
+			}
+			if res1.Checkpoint == nil || res1.Checkpoint.Head != strings.Repeat("a", 40) {
+				t.Fatalf("attempt 1 checkpoint = %+v, want head A", res1.Checkpoint)
+			}
+			if f.eng.live() != 1 {
+				t.Fatalf("expected container still live after failed stop/remove, got %d", f.eng.live())
+			}
+
+			// Agents do more work while the container is still live; then host restarts and resumes.
+			head = "b"
+			laterWork := filepath.Join(f.dir, "work/app/later.txt")
+			writeFile(t, laterWork, "work after checkpoint A")
+			failCollect = retryCollectFails
+			f.eng.mu.Lock()
+			f.eng.stopErr, f.eng.removeErr = nil, nil
+			f.eng.mu.Unlock()
+			f.restart(t)
+			if err := f.m.Resume(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+
+			req.Redelivery = true
+			res2, err := f.m.RemoveCommand(t.Context(), req)
+			if err != nil {
+				t.Fatalf("retry RemoveCommand: %v", err)
+			}
+			if f.eng.live() != 0 {
+				t.Fatalf("container still live after retry: %d", f.eng.live())
+			}
+
+			if !retryCollectFails {
+				if res2.Checkpoint == nil || res2.Checkpoint.Head != strings.Repeat("b", 40) || res2.CheckpointError != "" {
+					t.Fatalf("retry did not save newer head B: cp=%+v err=%q", res2.Checkpoint, res2.CheckpointError)
+				}
+				gone(t, f.dir)
+				// Replay after restart returns newer head B.
+				f.restart(t)
+				res3, err := f.m.RemoveCommand(t.Context(), req)
+				if err != nil || !res3.Replayed || res3.Checkpoint == nil || res3.Checkpoint.Head != strings.Repeat("b", 40) || res3.CheckpointError != "" {
+					t.Fatalf("replay = %+v (%v)", res3, err)
+				}
+				return
+			}
+
+			// Retry collection failed: checkout and newer work must be kept, and CheckpointError
+			// must be reported alongside the earlier checkpoint A.
+			if _, err := os.Stat(laterWork); err != nil {
+				t.Fatalf("newer work was deleted on failed retry collection: %v", err)
+			}
+			if !isCheckout(filepath.Join(f.dir, "work/app")) {
+				t.Fatal("checkout was not kept on failed retry collection")
+			}
+			if !strings.Contains(res2.CheckpointError, checkoutKept) {
+				t.Fatalf("expected CheckpointError mentioning %q, got %q", checkoutKept, res2.CheckpointError)
+			}
+			if res2.Checkpoint == nil || res2.Checkpoint.Head != strings.Repeat("a", 40) {
+				t.Fatalf("expected earlier checkpoint A alongside CheckpointError, got %+v", res2.Checkpoint)
+			}
+			// Replay after restart also preserves CheckpointError and earlier checkpoint A.
+			f.restart(t)
+			res3, err := f.m.RemoveCommand(t.Context(), req)
+			if err != nil || !res3.Replayed || !strings.Contains(res3.CheckpointError, checkoutKept) ||
+				res3.Checkpoint == nil || res3.Checkpoint.Head != strings.Repeat("a", 40) {
+				t.Fatalf("replay after failed retry collection = %+v (%v)", res3, err)
+			}
+		})
+	}
+}
+
 func jsonPad12(n int) string {
 	b, _ := json.Marshal(n)
 	s := string(b)

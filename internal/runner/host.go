@@ -1113,11 +1113,11 @@ func (m *Manager) Remove(ctx context.Context, runID string, collect bool) (Remov
 		return RemoveResult{}, errors.New("a run container needs the run's id")
 	}
 	defer m.lockRun(runID)()
-	res, _, _, err := m.removeLocked(ctx, runID, collect)
+	res, _, _, err := m.removeLocked(ctx, runID, collect, false)
 	return res, err
 }
 
-func (m *Manager) removeLocked(ctx context.Context, runID string, collect bool) (RemoveResult, bool, string, error) {
+func (m *Manager) removeLocked(ctx context.Context, runID string, collect, priorCheckpointSaved bool) (RemoveResult, bool, string, error) {
 	r := m.record(runID)
 	gen := -1
 	if r != nil {
@@ -1134,7 +1134,7 @@ func (m *Manager) removeLocked(ctx context.Context, runID string, collect bool) 
 			res.Transcripts = m.copyTranscripts(runID, dir, true)
 			name := keptCheckoutName(dir)
 			switch {
-			case collect && hasKeptCheckout(dir, name):
+			case collect && !priorCheckpointSaved && hasKeptCheckout(dir, name):
 				// A checkout an earlier removal (or a failed start) kept, its record gone: the
 				// removal run again (its answer lost, the host client restarted) keeps it too.
 				res.CheckpointError = "no last checkpoint: the run has no container on this host; " + checkoutKept
@@ -1196,7 +1196,7 @@ func (m *Manager) removeLocked(ctx context.Context, runID string, collect bool) 
 	// this host, as a failed start leaves it, rather than going with the run's directory.
 	how := removeAll
 	kept := false
-	if collect && res.Checkpoint == nil && r.hasCheckout() {
+	if collect && res.Checkpoint == nil && r.hasCheckout() && (!priorCheckpointSaved || res.CheckpointError != "") {
 		how = removeKeepCheckout
 		kept = true
 		if res.CheckpointError == "" {
