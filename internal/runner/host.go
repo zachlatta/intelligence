@@ -1292,10 +1292,10 @@ const (
 )
 
 // teardown stops and removes r's container, revokes its credential and removes its network and
-// its directory (how says what of the directory stays). A removal's copies the agents' sessions
+// its directory (how says what of the directory stays). A removal copies the agents' sessions
 // just before the directory goes, once nothing in the container can write them (it stopped or was
-// removed), and after the credential and network, which so never wait for the copy; its receipts
-// are in the run's record (state.Transcripts). Each step runs whatever the earlier ones
+// removed), and after the credential's revocation and the network's removal, so neither waits for
+// the copy; its receipts are in the run's record (state.Transcripts). Each step runs whatever the earlier ones
 // did, and what failed is the error. Failed, the run's record stays, so its removal can run again.
 // A start a newer generation replaced on this host touches only its own container and credential:
 // the run's network, containers and directory are the newer one's.
