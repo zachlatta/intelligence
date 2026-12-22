@@ -120,6 +120,11 @@ export class Scroller {
   private catchUp(): void {
     const by = this.box.scrollTop - this.lastTop;
     if (Math.abs(by) < 1) return;
+    const end = this.box.scrollHeight - this.box.clientHeight;
+    if (this.lastTop > end + 1 && this.box.scrollTop >= end - 1) {
+      this.lastTop = this.box.scrollTop; // the content grew shorter than where they were: the browser moved it
+      return;
+    }
     if (this.box.scrollHeight === this.lastHeight) this.active();
     const left = this.box.scrollHeight - this.box.clientHeight - this.box.scrollTop;
     if (this.atEnd && by < 0 && left > 2 && this.lastTop <= this.box.scrollHeight - this.box.clientHeight) {

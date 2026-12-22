@@ -479,9 +479,9 @@ func readBotTurns(ctx context.Context, v viewer, thread string, limit int) ([]bo
 // the thread is its default one unless ?thread= names another of its threads. It sends:
 //
 //   - bot: what the bot does in the thread (botStreamState), first and whenever it changes;
-//   - turns: the thread's newest turns (botStreamTurns), first and whenever they change;
-//   - starts: its turns that could not start, being retried or given up on (botStreamStarts), first
-//     and whenever they change;
+//   - starts: the thread's turns that could not start, being retried or given up on
+//     (botStreamStarts), first and whenever they change;
+//   - turns: its newest turns (botStreamTurns), first and whenever they change;
 //   - message: each of the thread's messages (botStreamMessage), oldest first: its newest
 //     botStreamTail, or those after ?after_event_id= or Last-Event-ID;
 //   - blocks: the running turn's agent's transcript as rendered blocks (runStreamBlocks), from the
@@ -616,22 +616,13 @@ func (s *botPageStreamer) fail(err error) {
 
 func (s *botPageStreamer) agentsWake() <-chan struct{} { return s.agents }
 
-// refresh sends what changed: the bot's state, its thread's turns, its new messages, and the
+// refresh sends what changed: the bot's state, its thread's starts and turns, its new messages, and the
 // running agent's transcript (following a new one). first sends the state and turns regardless.
 func (s *botPageStreamer) refresh(first bool) error {
 	if err := s.sendState(); err != nil {
 		return err
 	}
-	turns, err := readBotTurns(s.ctx, s.v, s.ref.Thread, 10)
-	if err != nil {
-		return err
-	}
-	if first || !slices.EqualFunc(turns, s.turns, sameBotTurn) {
-		s.turns = turns
-		if err := s.send("turns", "", botStreamTurns{Turns: turns}); err != nil {
-			return err
-		}
-	}
+	// before the turns: a chat says of a failed turn that it failed, unless it knows it could not start
 	starts, err := readBotStarts(s.ctx, s.v, s.ref.Thread)
 	if err != nil {
 		return err
@@ -643,6 +634,16 @@ func (s *botPageStreamer) refresh(first bool) error {
 	if first || string(b) != s.starts {
 		s.starts = string(b)
 		if err := s.send("starts", "", botStreamStarts{Starts: starts}); err != nil {
+			return err
+		}
+	}
+	turns, err := readBotTurns(s.ctx, s.v, s.ref.Thread, 10)
+	if err != nil {
+		return err
+	}
+	if first || !slices.EqualFunc(turns, s.turns, sameBotTurn) {
+		s.turns = turns
+		if err := s.send("turns", "", botStreamTurns{Turns: turns}); err != nil {
 			return err
 		}
 	}

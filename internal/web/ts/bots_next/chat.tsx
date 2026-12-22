@@ -29,7 +29,7 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
   const scroller = useRef<Scroller | null>(null);
   const [atEnd, setAtEnd] = useState(true);
   const [news, setNews] = useState(false);
-  const newest = items[items.length - 1]?.key;
+  const newest = items.findLast((i) => i.kind !== "start")?.key;
   const lastMessage = lastMessageId(thread);
 
   useLayoutEffect(() => {
@@ -66,6 +66,7 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
 
   const toEnd = useCallback(() => scroller.current?.toEnd(), []);
   const resizing = useCallback((fn: () => void) => (scroller.current ? scroller.current.resizing(fn) : fn()), []);
+  const retry = useCallback((turnId: string) => engine.retryTurn(botId, turnId), [engine, botId]);
   const sendFromCard = useCallback((text: string) => engine.send(botId, threadId, text, []), [engine, botId, threadId]);
 
   if (!bot) return null;
@@ -79,7 +80,7 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
       <div className="relative min-h-0 flex-1">
         <div ref={box} className="chat-scroll absolute inset-0" data-chat tabIndex={-1}>
           <div ref={content} role="log" aria-live="polite" className="mx-auto flex min-h-full max-w-[46rem] flex-col gap-4 px-4 py-6 md:px-6">
-            {items.map((item) => <Row key={item.key} item={item} send={sendFromCard} />)}
+            {items.map((item) => <Row key={item.key} item={item} send={sendFromCard} retry={retry} />)}
             {!items.length && <p className="m-auto text-center text-[14.5px] text-muted">{gone ? "This thread is not here any more." : thread.ready ? "No messages in this thread yet. Say hello." : "Loading…"}</p>}
           </div>
         </div>
@@ -134,9 +135,17 @@ function ThreadMenu({ bot, threadId }: { bot: BotRosterRow; threadId: string }):
   const threads = useApp((s) => s.threadLists[bot.id]) ?? [];
   const current = threads.find((t) => t.id === threadId);
   const ref = Engine.refOf(bot);
+  // what the menu says changes when any of the bot's threads gets a message or a turn moves on
+  const stamp = useApp((s) => {
+    const t = s.threads[threadId];
+    const b = t?.bot;
+    return JSON.stringify([bot.label, bot.lastMessageAt, bot.goalStatus, b?.activeTurnId, b?.activeTurnStatus, b?.queuedTurns, b?.goals?.length, t?.turns.map((x) => x.status)]);
+  });
+  useEffect(() => {
+    if (open) void engine.loadThreads(bot.id);
+  }, [open, engine, bot.id, stamp]);
   useEffect(() => {
     if (!open) return;
-    void engine.loadThreads(bot.id);
     const outside = (e: Event): void => {
       if (!root.current?.contains(e.target as Node)) setOpen(false);
     };
@@ -151,7 +160,7 @@ function ThreadMenu({ bot, threadId }: { bot: BotRosterRow; threadId: string }):
       document.removeEventListener("pointerdown", outside);
       document.removeEventListener("keydown", escape);
     };
-  }, [open, engine, bot.id]);
+  }, [open]);
   const close = (): void => setOpen(false);
   return (
     <div ref={root}>

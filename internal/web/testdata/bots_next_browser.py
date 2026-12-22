@@ -6,6 +6,7 @@ when Playwright or Chromium is unavailable; a failed check exits 1.
 """
 import glob
 import json
+import os
 import re
 import struct
 import sys
@@ -27,6 +28,8 @@ PIXELS = b"".join(b"\0" + bytes([40, 120, 200]) * 24 for _ in range(16))
 PNG = b"\x89PNG\r\n\x1a\n" + b"".join(struct.pack(">I", len(d)) + k + d + struct.pack(">I", zlib.crc32(k + d)) for k, d in [
     (b"IHDR", struct.pack(">IIBBBBB", 24, 16, 8, 2, 0, 0, 0)), (b"IDAT", zlib.compress(PIXELS)), (b"IEND", b"")])
 expect.set_options(timeout=10000)
+ROOT = "/bots-next"  # where the app is
+OUT = os.environ.get("BOTS_NEXT_OUT")  # a directory for screenshots of a run
 
 
 def cached_chromium():
@@ -85,7 +88,7 @@ def eventually(fn, what, seconds=10):
 class App:
     """One browser page signed in, and the chat it shows."""
 
-    def __init__(self, browser, path="/bots-next", wait=True, **ctx):
+    def __init__(self, browser, path=ROOT, wait=True, **ctx):
         ctx = {"viewport": {"width": 1280, "height": 800}, **ctx}
         self.ctx = browser.new_context(**ctx)
         self.ctx.add_cookies([{"name": cookie_name, "value": cookie_value, "url": base}])
@@ -138,7 +141,7 @@ class App:
 
 
 def sending(browser):
-    app = App(browser, "/bots-next/chief")
+    app = App(browser, f"{ROOT}/chief")
     expect(app.row("Two things")).to_have_count(1)
 
     # it shows at once, however slow the server is, and is the same row once the server has it
@@ -242,7 +245,7 @@ def sending(browser):
 
 
 def streaming(browser):
-    app = App(browser, "/bots-next/chief", permissions=["clipboard-read", "clipboard-write"])
+    app = App(browser, f"{ROOT}/chief", permissions=["clipboard-read", "clipboard-write"])
     chief = main_thread("chief")
     app.send("How is the example launch?")
     expect(app.row("How is the example launch?")).to_have_attribute("data-kind", "message")
@@ -339,7 +342,7 @@ def switching(browser):
     expect(app.page.get_by_role("heading", name="Chief is ready")).to_be_visible()
     app.open("chief")
     expect(app.row("Two things")).to_have_count(1)
-    check(app.page.url == base + "/bots-next/chief" and app.page.title().startswith("Chief"), f"at {app.page.url}, {app.page.title()}")
+    check(app.page.url == base + ROOT + "/chief" and app.page.title().startswith("Chief"), f"at {app.page.url}, {app.page.title()}")
     app.box.fill("A draft for Chief")
     app.open("scout")
     expect(app.row("Please review this example token request.")).to_have_count(1)
@@ -405,7 +408,7 @@ def switching(browser):
     menu.get_by_role("link", name="weekly-plan").click()
     reader = app.page.locator("[data-reader]")
     expect(reader.locator("strong")).to_have_text("Ship")
-    check(app.page.url.endswith("/bots-next/chief/pages/weekly-plan"), f"the page is at {app.page.url}")
+    check(app.page.url.endswith(f"{ROOT}/chief/pages/weekly-plan"), f"the page is at {app.page.url}")
     reader.get_by_role("button", name="Back to Chief").click()
     expect(app.row("Two things")).to_be_visible()
 
@@ -436,14 +439,14 @@ def switching(browser):
     expect(deep.page.locator("#nav-menu")).to_be_visible()
     deep.done()
     for scheme, bg in [("light", 200), ("dark", 60)]:
-        app = App(browser, "/bots-next/chief", color_scheme=scheme)
+        app = App(browser, f"{ROOT}/chief", color_scheme=scheme)
         shade = app.page.evaluate("Number(getComputedStyle(document.querySelector('section[data-shown]')).backgroundColor.match(/\\d+/)[0])")
         check(shade > bg if scheme == "light" else shade < bg, f"{scheme}: background {shade}")
         app.done()
 
 
 def scrolling(browser):
-    app = App(browser, "/bots-next/chief")
+    app = App(browser, f"{ROOT}/chief")
     chief = main_thread("chief")
     expect(app.row("Two things")).to_be_visible()
     left = "b => Math.round(b.scrollHeight - b.clientHeight - b.scrollTop)"
@@ -589,13 +592,12 @@ def phone(browser):
         .filter(e => e.checkVisibility({ visibilityProperty: true, opacityProperty: false }) && !e.closest('.prose') && e.type !== 'checkbox' && e.type !== 'radio' && !e.closest('[inert]'))
         .map(e => [e.getAttribute('aria-label') || e.textContent.trim().slice(0, 40) || e.name, e.getBoundingClientRect()])
         .filter(([, r]) => r.width > 0 && (r.height < 43.5 || r.width < 40)).map(([n, r]) => `${n}: ${Math.round(r.width)}x${Math.round(r.height)}`)"""
-    fits = "() => document.documentElement.scrollWidth <= innerWidth && [...document.querySelectorAll('section[data-shown] [data-chat], [data-roster] nav')].every(e => e.scrollWidth <= e.clientWidth)"
     check(not app.page.evaluate(small), f"small targets in the roster: {app.page.evaluate(small)}")
-    app.page.goto(base + "/bots-next/chief")
+    app.page.goto(base + ROOT + "/chief")
     app.page.evaluate("window.samePage = true")
     expect(app.row("Two things")).to_be_visible()
     check(not app.page.evaluate(small), f"small targets in a chat: {app.page.evaluate(small)}")
-    check(app.page.evaluate(fits), "the page is wider than the screen")
+    check(app.page.evaluate(FITS), "the page is wider than the screen")
 
     # Back to Bots is the roster, however the chat was reached
     roster, back = app.page.locator("[data-roster]"), app.chat.get_by_role("button", name="Back to Bots")
@@ -603,7 +605,7 @@ def phone(browser):
     def home(after):
         back.tap()
         expect(roster).to_be_visible(timeout=3000)
-        check(app.page.url == base + "/bots-next", f"{after}, Back to Bots went to {app.page.url}")
+        check(app.page.url == base + ROOT, f"{after}, Back to Bots went to {app.page.url}")
         roster.get_by_role("link", name="Chief, your primary bot").tap()
         expect(app.row("Two things")).to_be_visible()
     for _ in range(2):
@@ -681,7 +683,7 @@ def phone(browser):
 
 
 def workspace(browser):
-    app = App(browser, "/bots-next/chief")
+    app = App(browser, f"{ROOT}/chief")
     app.page.on("dialog", lambda d: d.accept())
     app.chat.get_by_role("button", name="Workspace").click()
     drawer = app.page.locator("[data-workspace]")
@@ -824,7 +826,7 @@ def workspace(browser):
     app.done()
 
     # a living page's own address, in the new app
-    app = App(browser, "/bots-next/chief/pages/weekly-plan")
+    app = App(browser, f"{ROOT}/chief/pages/weekly-plan")
     reader = app.page.locator("[data-reader=weekly-plan]")
     expect(reader).to_contain_text("Ours")
     expect(reader).to_contain_text("rev 3")
@@ -837,7 +839,7 @@ def workspace(browser):
 
 
 def creating(browser):
-    app = App(browser, "/bots-next?new=1")
+    app = App(browser, f"{ROOT}?new=1")
     form = app.page.get_by_role("dialog", name="New bot")
     check(form.get_by_label("Primary bot").count() == 0, "there is a primary already")
     form.get_by_role("button", name="🤖 Blank").click()
@@ -855,7 +857,7 @@ def creating(browser):
     form.get_by_role("button", name="Create bot").click()
     expect(form).to_have_count(0)
     expect(app.chat.get_by_role("heading", name="Gardener")).to_be_visible()
-    check(app.page.url == base + "/bots-next/gardener", f"at {app.page.url}")
+    check(app.page.url == base + ROOT + "/gardener", f"at {app.page.url}")
     expect(app.roster("gardener")).to_contain_text("Waters the example plants.")
     # taken: the form stays and says so
     app.page.get_by_role("button", name="New bot").click()
@@ -888,7 +890,7 @@ def details(browser):
     api("POST", "/api/bots/chief/goals", {"title": "Pick a room", "objective": "Pick a room", "threadId": chief})
     control("sql", q="UPDATE bot_goals SET status = 'needs_input', blocked_reason = 'Which floor?'")
     api("POST", "/api/bots/scout/messages", {"text": "Waiting for its turn"})
-    app = App(browser, "/bots-next/scout")
+    app = App(browser, f"{ROOT}/scout")
     for text, who in [("From an agent", "agent"), ("From the chief", "Chief of Staff"), ("From a routine", "Routine")]:
         expect(app.row(text)).to_contain_text(who)
     expect(app.row("A system note")).to_have_attribute("data-role", "system")
@@ -962,7 +964,7 @@ def reading(browser):
     check(before == 2, f"{before} unread to begin with")
 
     # a living page's address, opened directly: its bot's chat is not on the screen, so not read
-    app = App(browser, "/bots-next/scout/pages/notes")
+    app = App(browser, f"{ROOT}/scout/pages/notes")
     expect(app.page.locator("[data-reader=notes]")).to_contain_text("Notes")
     app.page.wait_for_timeout(600)
     check(unread() == before, f"opening a page marked {before - unread()} messages read")
@@ -986,7 +988,7 @@ def reading(browser):
 
 
 def tabs(browser):
-    a = App(browser, "/bots-next/chief")
+    a = App(browser, f"{ROOT}/chief")
 
     def second(path):  # another tab of the same browser
         b = App.__new__(App)
@@ -1002,7 +1004,7 @@ def tabs(browser):
     a.box.fill("A draft in tab A")
 
     # tab B writes in the same thread and in another: tab A's words are its own
-    b = second("/bots-next/chief")
+    b = second(f"{ROOT}/chief")
     expect(b.row("Failed in tab A")).to_have_count(0)
     b.send("Sent from tab B")
     expect(b.row("Sent from tab B")).to_have_attribute("data-kind", "message")
@@ -1021,7 +1023,7 @@ def tabs(browser):
     a.box.fill("")
     a.send("Slowly from tab A")
     expect(a.row("Slowly from tab A").locator("[data-out=sending]")).to_be_visible()
-    c = second("/bots-next/chief")
+    c = second(f"{ROOT}/chief")
     c.page.wait_for_timeout(400)
     check(c.page.get_by_text("Not sent").count() == 0, "a new tab says another tab's message was not sent")
     for app in (a, c):
@@ -1032,7 +1034,7 @@ def tabs(browser):
     # once its tab is closed, an unsent message waits for the next one opened
     a.page.close()
     c.page.close()  # HTTP/1.1, as here, has six connections for a browser's tabs: two streams each
-    d = second("/bots-next/chief")
+    d = second(f"{ROOT}/chief")
     failed = d.row("Failed in tab A")
     expect(failed.locator("[data-out=failed]")).to_be_visible()
     failed.get_by_role("button", name="Retry").click()
@@ -1044,7 +1046,7 @@ def tabs(browser):
 
 
 def reconnecting(browser):
-    app = App(browser, "/bots-next/chief")
+    app = App(browser, f"{ROOT}/chief")
     chief, scout = main_thread("chief"), main_thread("scout")
     expect(app.row("Two things")).to_have_count(1)
     shown = "() => [...document.querySelectorAll('section[data-shown] article')].map(a => a.dataset.messageId)"
@@ -1080,6 +1082,291 @@ def reconnecting(browser):
     check(ids == want, f"shown {ids}, posted {want}")
     check(app.marked(app.row("Two things")), "reconnecting drew the chat again")
     app.done()
+
+
+PHONE = {"viewport": {"width": 390, "height": 844}, "is_mobile": True, "has_touch": True, "device_scale_factor": 2}
+# as wide as the screen, with nothing beside the chat or the roster to scroll to
+FITS = "() => document.documentElement.scrollWidth <= innerWidth && [...document.querySelectorAll('section[data-shown] [data-chat], [data-roster] nav')].every(e => e.scrollWidth <= e.clientWidth)"
+
+
+def fail_start(message, kind="message", **over):
+    """The turn of a posted message, or a new one of another kind, is given up on without a start."""
+    given = {"status": "'failed'", "outcome": "'failed'", "finished_at": "now()", "start_failed": "true", "start_failures": "5", "start_retry_at": "NULL",
+             "start_uncertain": "false", "error": "'could not start: No eligible model in main'", **over}
+    sets = ", ".join(f"{k} = {v}" for k, v in given.items())
+    control("sql", q=f"UPDATE bot_turns SET {sets} WHERE id = (SELECT turn_id FROM bot_messages WHERE body = '{message}')")
+    control("wake", thread=sql(f"SELECT thread_id::text FROM bot_messages WHERE body = '{message}'")[0][0])
+
+
+def starts(browser):
+    # the seeded messages, in the order they were written
+    control("sql", q="UPDATE bot_messages SET created_at = created_at - interval '3 hours' WHERE body LIKE 'Two things%' OR body LIKE 'What needs me%'")
+    for screen in [{}, PHONE]:
+        phone = bool(screen)
+        n = "phone" if phone else "desktop"
+        app = App(browser, f"{ROOT}/chief", **screen)
+        chief = main_thread("chief")
+        expect(app.row("Two things")).to_be_visible()
+
+        def post(text):
+            api("POST", "/api/bots/chief/messages", {"text": text})
+            expect(app.row(text)).to_have_attribute("data-kind", "message")
+
+        # one that is waiting to be tried again says when; given up on, it has a Retry, and says so once
+        post(f"Ask {n}")
+        mine = app.row(f"Ask {n}")
+        fail_start(f"Ask {n}", status="'queued'", outcome="''", finished_at="NULL", start_failed="false", start_retry_at="now() + interval '5 minutes'")
+        line = mine.locator("[data-start]")
+        expect(line).to_contain_text("Not answered yet: no model was available. Trying again at ")
+        expect(line.locator("time")).to_have_count(1)
+        check(line.get_attribute("title") == "could not start: No eligible model in main", "the line has no detail")
+        expect(line.get_by_role("button")).to_have_count(0)
+        fail_start(f"Ask {n}")
+        expect(line).to_contain_text("Not answered: no model was available.")
+        expect(app.chat.locator("[data-turn-failed]")).to_have_count(0)
+        retry = line.get_by_role("button", name="Retry")
+        size = retry.bounding_box()
+        check(not phone or size["height"] >= 43.5, f"Retry is {size['height']} px high on a phone")
+        check(app.page.evaluate(FITS), "the page is wider than the screen")
+
+        # a Retry that fails can be pressed again; one that works says it is being tried
+        app.page.route("**/retry", lambda r: r.fulfill(status=503, json={"error": "the example server is restarting"}))
+        retry.click()
+        expect(app.page.locator("[data-toast]")).to_contain_text("the example server is restarting")
+        expect(retry).to_be_enabled()
+        app.page.unroute("**/retry")
+        retry.click()
+        expect(line).to_contain_text("Trying again now.")
+        expect(retry).to_have_count(0)
+        turn = control("start", thread=chief)
+        expect(mine.locator("[data-start]")).to_have_count(0)
+        control("reply", turn=turn, text=f"Answer {n}")
+        control("finish", turn=turn, status="succeeded")
+        expect(app.row(f"Answer {n}")).to_have_count(1)
+
+        # one that may have started says to look first
+        post(f"Unsure {n}")
+        fail_start(f"Unsure {n}", start_uncertain="true")
+        expect(app.row(f"Unsure {n}").locator("[data-start]")).to_contain_text("It may have started, so it was not tried again by itself: check before you retry.")
+
+        # a routine's is a notice at its time, and moves nothing a reader who has scrolled up sees
+        app.scroller("b => { b.scrollTop = b.scrollHeight - b.clientHeight - 60; }")
+        app.page.wait_for_timeout(200)
+        place = "b => { const top = b.getBoundingClientRect().top; const el = [...b.querySelectorAll('article')].find(a => a.getBoundingClientRect().bottom > top + 1); return [el.dataset.key, Math.round(el.getBoundingClientRect().top - top)]; }"
+        was = app.scroller(place)
+        control("sql", q=f"""INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, routine_id, status, outcome, finished_at, start_failed, start_failures, error, created_at)
+            SELECT r.account_id, r.bot_id, '{chief}', 'routine', r.id, 'failed', 'failed', now(), true, 5, 'could not start: no connected host', (SELECT created_at + interval '1 ms' FROM bot_messages WHERE body = 'Question 9') FROM bot_routines r WHERE r.name = 'Morning sweep'""")
+        control("wake", thread=chief)
+        notice = app.chat.locator("article[data-kind=start]")
+        expect(notice).to_have_count(1)
+        expect(notice).to_contain_text("Morning sweep did not run: no computer was connected to run it.")
+        after = notice.evaluate("e => [e.previousElementSibling?.dataset.kind, e.nextElementSibling?.dataset.kind]")
+        check(after == ["message", "message"], f"the notice is between {after}")
+        check(notice.bounding_box()["y"] < 0, "the notice is not above what is read, so this tests nothing")
+        now = app.scroller(place)
+        check(now[0] == was[0] and abs(now[1] - was[1]) <= 1, f"the notice moved {was} to {now}")
+        control("sql", q="DELETE FROM bot_turns WHERE kind = 'routine'")
+        control("wake", thread=chief)
+        expect(notice).to_have_count(0)
+        now = app.scroller(place)
+        check(now[0] == was[0] and abs(now[1] - was[1]) <= 1, f"its going moved {was} to {now}")
+        app.done()
+
+
+def threads(browser):
+    chief = main_thread("chief")
+    side = {}
+    for title in ["Idle talk", "Asked before", "Busy talk"]:
+        side[title] = api("POST", "/api/bots/chief/threads", {"title": title})["id"]
+    api("POST", f"/api/bots/chief/messages", {"text": "An old question", "threadId": side["Asked before"]})
+    control("sql", q=f"UPDATE bot_turns SET status = 'canceled', finished_at = now() WHERE thread_id = '{side['Asked before']}'")
+    for screen in [{}, PHONE]:
+        app = App(browser, f"{ROOT}/chief", **screen)
+        expect(app.row("Two things")).to_be_visible()
+        app.chat.get_by_role("button", name="Chief: threads").click()
+        menu = app.page.locator("[data-thread-menu]")
+        row = lambda name: menu.get_by_role("link").filter(has_text=name)
+        for name in ["Main", *side]:
+            expect(row(name)).to_have_count(1)
+            check(not re.search("Queued|Working", row(name).inner_text()), f"idle, the menu says {row(name).inner_text()!r}")
+
+        # what changes while the menu is open shows in it
+        api("POST", "/api/bots/chief/messages", {"text": "Do this", "threadId": side["Busy talk"]})
+        expect(row("Busy talk")).to_contain_text("Queued")
+        turn = control("start", thread=side["Busy talk"])
+        expect(row("Busy talk")).to_contain_text("Working")
+        api("POST", "/api/bots/chief/messages", {"text": "And this", "threadId": side["Idle talk"]})
+        expect(row("Idle talk")).to_contain_text("Queued")
+        expect(row("Asked before")).not_to_contain_text("Queued")
+        control("reply", turn=turn, text="Done")
+        control("finish", turn=turn, status="succeeded")
+        expect(row("Busy talk")).not_to_contain_text("Working")
+        control("finish", turn=sql(f"SELECT id::text FROM bot_turns WHERE thread_id = '{side['Idle talk']}' AND status = 'queued'")[0][0], status="canceled")
+        expect(row("Idle talk")).not_to_contain_text("Queued")
+        check(app.page.evaluate(FITS), "the page is wider than the screen")
+        app.done()
+    check(chief, "no thread")
+
+
+TABLE = "| Option | Price each month | What it covers | Notes | Cancellation |\n| --- | --- | --- | --- | --- |\n| Starter | $1,200.00 | Support on weekdays | Renewal in the spring, with notice in writing | Thirty days |\n| Everything | $4,800.00 | Support every day | More than the example team needs | Whenever |"
+CODE = "```\nexample-tool compare --from starter --to standard --include-taxes --output comparison.md --verbose --no-color\nexample-tool open\n```"
+
+
+def reply(browser):
+    """What a bot writes: wide tables and long lines of code, on a phone and a wide screen."""
+    scout = main_thread("scout")
+    control("say", thread=scout, text=f"{TABLE}\n\n{CODE}\n\nA-very-long-word-" + "x" * 120)
+    # a word is whole when its letters are on one line
+    split = """t => { const out = [], r = document.createRange(), walk = document.createTreeWalker(t, 4);
+        while (walk.nextNode()) for (const m of walk.currentNode.data.matchAll(/\\S+/g)) {
+            r.setStart(walk.currentNode, m.index); r.setEnd(walk.currentNode, m.index + m[0].length);
+            if (new Set([...r.getClientRects()].map(b => Math.round(b.top))).size > 1) out.push(m[0]);
+        } return out; }"""
+    for screen in [{}, PHONE]:
+        phone = bool(screen)
+        app = App(browser, f"{ROOT}/scout", permissions=["clipboard-read", "clipboard-write"], **screen)
+        table = app.chat.locator(".prose table").first
+        expect(table).to_contain_text("$1,200.00")
+        check(not table.evaluate(split), f"split words: {table.evaluate(split)}")
+        check(app.page.evaluate(FITS), "the page is wider than the screen")
+        wide = table.evaluate("t => t.scrollWidth - t.clientWidth")
+        check(wide > 40 if phone else wide <= 0, f"the table scrolls {wide} px")
+        # its shaded edges say there is more to the side
+        check(table.evaluate("t => getComputedStyle(t).backgroundAttachment") == "local, local, scroll, scroll", "the table has no shaded edges")
+        table.evaluate("t => { t.scrollLeft = 9999; }")
+        check(not phone or table.evaluate("t => t.scrollLeft") > 40, "the table does not scroll")
+
+        pre, copy = app.chat.locator(".prose pre").first, app.chat.get_by_role("button", name="Copy code").first
+        if phone:
+            for left in [0, 200]:
+                pre.evaluate(f"p => {{ p.scrollLeft = {left}; }}")
+                a, b, box = copy.bounding_box(), pre.locator("code").bounding_box(), pre.bounding_box()
+                check(a["y"] + a["height"] <= b["y"] + .5, f"Copy ({a}) covers the code ({b})")
+                check(a["height"] >= 43.5 and a["width"] >= 43.5, f"Copy is {a['width']}x{a['height']}")
+                check(a["x"] >= box["x"] - .5 and a["x"] + a["width"] <= box["x"] + box["width"] + .5, f"Copy ({a}) is not in view in {box}")
+            copy.tap()
+        else:
+            pre.hover()
+            copy.click()
+        expect(copy).to_have_text("Copied")
+        got = app.page.evaluate("navigator.clipboard.readText()")
+        check(got.startswith("example-tool compare") and got.strip().endswith("example-tool open"), f"copied {got!r}")
+        app.done()
+
+
+# Every piece of text on the screen, and every control's border, with its contrast against what is
+# really drawn behind it: [ratio, colour, background, words].
+MEASURE = """() => {
+    const c = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
+    const rgba = (css) => { c.clearRect(0, 0, 1, 1); c.fillStyle = css; c.fillRect(0, 0, 1, 1); const d = c.getImageData(0, 0, 1, 1).data; return [d[0], d[1], d[2], d[3] / 255]; };
+    const over = (a, b) => [0, 1, 2].map(i => a[i] * a[3] + b[i] * (1 - a[3])).concat(1);
+    const light = ([r, g, b]) => { const f = v => (v /= 255) <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4; return .2126 * f(r) + .7152 * f(g) + .0722 * f(b); };
+    const ratio = (a, b) => { const [x, y] = [light(a), light(b)].sort((m, n) => n - m); return (x + .05) / (y + .05); };
+    const chain = (e) => { const out = []; for (; e; e = e.parentElement) out.push(e); return out; };
+    const behind = (e) => chain(e).reverse().reduce((at, x) => over(rgba(getComputedStyle(x).backgroundColor), at), [255, 255, 255, 1]);
+    const seen = (e) => e.checkVisibility({ visibilityProperty: true }) && !e.closest('.avatar, [inert], svg, iframe');
+    const row = (color, bg, words) => [+ratio(color, bg).toFixed(2), color.slice(0, 3).map(Math.round).join(' '), bg.slice(0, 3).map(Math.round).join(' '), words];
+    const top = document.querySelector('dialog[open]') ?? document.body;
+    const text = [], borders = [], walk = document.createTreeWalker(top, NodeFilter.SHOW_TEXT);
+    while (walk.nextNode()) {
+        const e = walk.currentNode.parentElement, words = walk.currentNode.data.trim();
+        if (!words || !seen(e) || e.closest('script, style, template, :disabled')) continue;
+        const r = document.createRange(); r.selectNodeContents(walk.currentNode);
+        const b = r.getBoundingClientRect(); if (b.width < 2 || b.height < 2) continue;
+        const dim = chain(e).reduce((o, x) => o * getComputedStyle(x).opacity, 1);
+        if (dim < .05) continue;
+        const bg = behind(e), color = rgba(getComputedStyle(e).color); color[3] *= dim;
+        text.push([...row(over(color, bg), bg, words.slice(0, 40)), !!e.closest('.prose') && !e.closest('th, blockquote, .code-copy, .bot-attachment')]);
+    }
+    for (const e of top.querySelectorAll('input:not([type=checkbox], [type=radio]), textarea')) if (seen(e) && e.placeholder) {
+        const bg = behind(e); text.push([...row(over(rgba(getComputedStyle(e, '::placeholder').color), bg), bg, e.placeholder), false]);
+    }
+    for (const e of top.querySelectorAll('button, .btn, select, textarea, input:not([type=checkbox], [type=radio], [type=file])')) {
+        const s = getComputedStyle(e), line = rgba(s.borderBottomColor);
+        if (!seen(e) || e.disabled || !parseFloat(s.borderTopWidth) || line[3] < .05 || e.matches('.code-copy')) continue;
+        const bg = behind(e.parentElement); borders.push(row(over(line, bg), bg, e.getAttribute('aria-label') || e.textContent || e.name));
+    }
+    return { text, borders, page: rgba(getComputedStyle(document.body).backgroundColor).slice(0, 3), bar: [...document.querySelectorAll('meta[name=theme-color]')].find(m => matchMedia(m.media).matches)?.content };
+}"""
+
+
+def contrast(browser):
+    chief, scout = main_thread("chief"), main_thread("scout")
+    api("POST", "/api/bots/chief/goals", {"title": "Pick a room", "objective": "Pick a room"})
+    control("sql", q="UPDATE bot_goals SET status = 'needs_input', blocked_reason = 'Which floor?'")
+    control("say", thread=scout, text=f"Hello **there** with `code` and [a link](https://example.com)\n\n> Quoted\n\n{TABLE}\n\n{CODE}")
+    api("POST", "/api/bots/scout/messages", {"text": "Asked of Scout"})
+    fail_start("Asked of Scout")
+    control("say", thread=chief, text="From Chief")
+    worst = {}
+    for scheme in ["dark", "light"]:
+        for screen in [{}, PHONE]:
+            app = App(browser, f"{ROOT}/scout", color_scheme=scheme, **screen)
+            where = f"{scheme} {'phone' if screen else 'desktop'}"
+
+            def look(what):
+                app.page.wait_for_timeout(200)
+                got = app.page.evaluate(MEASURE)
+                check(len(got["text"]) > 3, f"{where} {what}: only {len(got['text'])} texts seen")
+                low = [t for t in got["text"] if t[0] < (15 if t[4] else 4.5)] + [["border", *b] for b in got["borders"] if b[0] < 3]
+                check(not low, f"{where} {what}: too little contrast: {low[:12]}")
+                worst.setdefault(scheme, []).append((min(t[0] for t in got["text"]), min([b[0] for b in got["borders"]] or [21])))
+                return got
+            expect(app.row("Asked of Scout").locator("[data-start]")).to_be_visible()
+            got = look("a chat")
+            check(max(got["page"]) <= 12 if scheme == "dark" else min(got["page"]) >= 240, f"{where}: the page is {got['page']}")
+            hexed = "#" + "".join(f"{v:02x}" for v in got["page"])
+            check(got["bar"] == hexed, f"{where}: the status bar is {got['bar']} and the page {hexed}")
+            if not screen:
+                app.page.locator(".nav-sw-btn").click()
+                look("the page switcher")
+                app.page.keyboard.press("Escape")
+            app.chat.get_by_role("button", name="Scout: threads").click()
+            look("the thread menu")
+            app.page.keyboard.press("Escape")
+            app.page.goto(f"{base}{ROOT}/chief")
+            app.page.evaluate("window.samePage = true")
+            expect(app.chat.locator("[data-goal-strip]")).to_be_visible()
+            look("a goal that asks")
+            app.chat.get_by_role("button", name="Workspace").click()
+            drawer = app.page.locator("[data-workspace]")
+            for tab in ["Goals", "Pages", "Memory", "Skills", "Routines", "Settings"]:
+                drawer.get_by_role("tab", name=tab).click()
+                if tab == "Routines":
+                    drawer.get_by_text("Firing log").click()
+                look(tab)
+            app.page.goto(f"{base}{ROOT}/chief/pages/weekly-plan")
+            app.page.evaluate("window.samePage = true")
+            expect(app.page.locator("[data-reader] strong")).to_be_visible()
+            look("a living page")
+            app.page.goto(base + ROOT)
+            app.page.evaluate("window.samePage = true")
+            expect(app.page.locator("[data-roster]")).to_be_visible()
+            look("the roster")
+            app.page.get_by_role("button", name="New bot").first.click()
+            look("New bot")
+            app.done()
+    # the notice of a broken login, which is above every page
+    control("sql", q="INSERT INTO login_incidents (host, provider, login, reason, source, opened_at, last_seen_at) VALUES ('host-1', 'codex', 'sam@example.com', 'login_expired', 'transcript', now(), now())")
+    for scheme, screen in [("dark", PHONE), ("dark", {}), ("light", PHONE)]:
+        app = App(browser, ROOT, color_scheme=scheme, **screen)
+        notice = app.page.locator(".login-alert")
+        expect(notice).to_contain_text("sam@example.com")
+        app.page.wait_for_timeout(300)
+        a, b, c = (app.page.locator(x).bounding_box() for x in [".login-alerts", ".nav-sw-btn", "[data-roster] input"])
+        check(a["y"] + a["height"] <= b["y"] and abs((b["y"] + b["height"] / 2) - (c["y"] + c["height"] / 2)) < 2, f"the notice {a}, the page switcher {b} and the search box {c} are out of place")
+        got = app.page.evaluate(MEASURE)
+        low = [t for t in got["text"] if t[0] < 4.5] + [b for b in got["borders"] if b[0] < 3]
+        check(not low, f"the notice, {scheme}: too little contrast: {low}")
+        app.open("scout") if not screen else app.roster("scout").tap()
+        expect(app.row("From Chief")).to_have_count(0)
+        expect(app.row("Asked of Scout")).to_be_visible()
+        check(app.page.title() == "⚠ Login broken · Scout · Intelligence", f"the title is {app.page.title()!r}")
+        check(app.box.bounding_box()["y"] + app.box.bounding_box()["height"] <= app.page.viewport_size["height"], "the box is off the screen")
+        if OUT:
+            app.page.screenshot(path=f"{OUT}/notice-{scheme}-{'phone' if screen else 'desktop'}.png")
+        app.done()
+    print({k: {"text": min(t for t, _ in v), "borders": min(b for _, b in v)} for k, v in worst.items()})
 
 
 with sync_playwright() as p:

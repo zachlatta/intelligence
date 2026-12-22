@@ -16,6 +16,7 @@ interface Page {
   updatedAt: string;
   updatedBy: string;
   origin: string;
+  untrusted: boolean; // an external agent wrote it last
 }
 
 const seen = new Map<string, Page>(); // shown at once when opened again, then brought up to date
@@ -24,7 +25,7 @@ export function pageFrom(doc: Document): Page | null {
   const t = doc.querySelector<HTMLTemplateElement>("template#bots-next-page");
   if (!t) return null;
   const d = t.dataset;
-  return { html: t.innerHTML, path: d.path ?? "", revision: d.revision ?? "", updatedAt: d.updatedAt ?? "", updatedBy: d.updatedBy ?? "", origin: d.origin ?? "" };
+  return { html: t.innerHTML, path: d.path ?? "", revision: d.revision ?? "", updatedAt: d.updatedAt ?? "", updatedBy: d.updatedBy ?? "", origin: d.origin ?? "", untrusted: d.untrusted === "true" };
 }
 
 export function Reader({ bot, name }: { bot: BotRosterRow; name: string }): ReactNode {
@@ -67,7 +68,7 @@ export function Reader({ bot, name }: { bot: BotRosterRow; name: string }): Reac
       <header className="flex min-h-[52px] shrink-0 items-center gap-1.5 border-0 border-b border-solid border-line px-1.5 pt-[env(safe-area-inset-top,0px)] md:px-3">
         <IconButton icon="back" label={`Back to ${bot.name}`} onClick={() => engine.router.back({ bot: ref })} />
         <div className="min-w-0 flex-1"><h1 className="truncate text-[17px] font-semibold leading-tight">{name}</h1>
-          <p className="meta truncate">{page && <>updated <Time at={page.updatedAt} /> · rev {page.revision} · <span title={`who wrote it last: ${page.updatedBy}`}>by {page.origin}</span></>}</p></div>
+          <p className="meta truncate">{page && <>updated <Time at={page.updatedAt} /> · rev {page.revision} · <span className={page.untrusted ? "font-medium text-orange" : ""} title={`who wrote it last: ${page.updatedBy}`}>by {page.origin}</span></>}</p></div>
         {page && !bot.archived && <button type="button" className="btn sm" onClick={() => {
           opening.path = page.path;
           engine.router.go({ bot: ref, tab: "pages" });

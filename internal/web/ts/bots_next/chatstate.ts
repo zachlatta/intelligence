@@ -7,6 +7,7 @@ import type {
   BotStreamActivity,
   BotStreamGoal,
   BotStreamMessage,
+  BotStreamStart,
   BotStreamState,
   BotStreamTool,
   BotStreamTurn,
@@ -24,6 +25,7 @@ export interface ThreadState {
   ready: boolean;
   messages: BotStreamMessage[]; // by id, each once
   turns: BotStreamTurn[]; // this thread's newest, newest first
+  starts: BotStreamStart[]; // its turns that could not start, newest first
   bot: BotStreamState | null; // the bot's own state, whichever thread its turn is in
   live: Record<string, BotStreamActivity>; // by turn
   posted: Record<string, Posted>; // by turn
@@ -31,7 +33,7 @@ export interface ThreadState {
 }
 
 export function emptyThread(): ThreadState {
-  return { ready: false, messages: [], turns: [], bot: null, live: {}, posted: {}, transcript: { agentId: "", blocks: [] } };
+  return { ready: false, messages: [], turns: [], starts: [], bot: null, live: {}, posted: {}, transcript: { agentId: "", blocks: [] } };
 }
 
 const RUNNING = new Set(["starting", "running"]);
@@ -94,6 +96,8 @@ export function applyEvent<K extends keyof BotSSEEventMap>(t: ThreadState, threa
       const running = turns.some((x) => RUNNING.has(x.status));
       return { ...t, turns, transcript: running ? t.transcript : { agentId: "", blocks: [] } };
     }
+    case "starts":
+      return { ...t, starts: (data as BotSSEEventMap["starts"]).starts };
     case "message": {
       const m = data as BotSSEEventMap["message"];
       return m.threadId === threadId ? withMessage(t, m) : t;
@@ -157,15 +161,31 @@ export interface OutMessage {
 
 /** ChatItem is one row of a chat, with the key that keeps its place on the page. */
 export type ChatItem =
-  | { kind: "message"; key: string; message: BotStreamMessage; tools: BotStreamTool[]; agentUrl: string }
+  | { kind: "message"; key: string; message: BotStreamMessage; tools: BotStreamTool[]; agentUrl: string; start?: BotStreamStart }
   | { kind: "out"; key: string; out: OutMessage }
   | { kind: "live"; key: string; turn: BotStreamTurn; activity: BotStreamActivity | null }
-  | { kind: "failed"; key: string; turn: BotStreamTurn };
+  | { kind: "failed"; key: string; turn: BotStreamTurn }
+  | { kind: "start"; key: string; start: BotStreamStart };
+
+/** startText is what a chat says of a turn that could not start; at, when given, is a time to show between before and after. */
+export function startText(s: BotStreamStart): { before: string; at: string; after: string } {
+  const who = s.kind === "message" ? "" : s.kind === "goal" ? "This goal's next round" : s.routineName || "A scheduled run";
+  if (s.retrying) {
+    const before = `${who ? `${who} has not run yet` : "Not answered yet"}: ${s.reason}. Trying again `;
+    return s.retryAt ? { before: before + "at ", at: s.retryAt, after: "." } : { before: before + "now.", at: "", after: "" };
+  }
+  let before = `${who ? `${who} did not run` : "Not answered"}: ${s.reason}.`;
+  if (s.uncertain) before += " It may have started, so it was not tried again by itself: check before you retry.";
+  if (s.kind === "goal") before += " Resume the goal to go on.";
+  return { before, at: "", after: "" };
+}
 
 /**
  * chatItems lays the thread out: its messages; a note after a turn that failed without a reply;
- * what is still being sent; then each live turn's reply. A message keeps the key it was sent
- * under, and a turn's reply the key its live bubble had, so each is replaced in place.
+ * what is still being sent; then each live turn's reply. A turn that could not start is said with
+ * the last message it had, or, for a routine's or goal's that had none, in a row at its time. A
+ * message keeps the key it was sent under, and a turn's reply the key its live bubble had, so each
+ * is replaced in place.
  */
 export function chatItems(t: ThreadState, outbox: OutMessage[]): ChatItem[] {
   const items: ChatItem[] = [];
@@ -177,20 +197,34 @@ export function chatItems(t: ThreadState, outbox: OutMessage[]): ChatItem[] {
   };
   const arrived = new Set<string>();
   const lastOfTurn = new Map<string, number>();
+  const asked = new Map<string, number>(); // each turn's last message to the bot
   t.messages.forEach((m, i) => {
     if (m.clientMessageId) arrived.add(m.clientMessageId);
     if (m.turnId) lastOfTurn.set(m.turnId, i);
+    if (m.turnId && m.role === "user") asked.set(m.turnId, i);
   });
   const replied = new Set(t.messages.filter((m) => m.role !== "user" && m.turnId).map((m) => m.turnId));
+  const starts = new Map(t.starts.map((s) => [s.turnId, s]));
+  const notices = t.starts.filter((s) => s.kind !== "message" && !asked.has(s.turnId))
+    .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
+  const noticesBefore = (at: number): void => {
+    while (notices[0] && Date.parse(notices[0].createdAt) < at) {
+      const s = notices.shift() as BotStreamStart;
+      items.push({ kind: "start", key: `start-${s.turnId}`, start: s });
+    }
+  };
   t.messages.forEach((m, i) => {
+    noticesBefore(Date.parse(m.createdAt));
     const reply = m.role === "bot" && m.turnId !== "";
     const first = reply && !replies.has(m.turnId);
     const key = reply ? replyKey(m.turnId) : m.clientMessageId ? `c-${m.clientMessageId}` : `m-${m.id}`;
     if (reply) replies.set(m.turnId, (replies.get(m.turnId) ?? 0) + 1);
-    items.push({ kind: "message", key, message: m, tools: first ? (t.posted[m.turnId]?.tools ?? []) : [], agentUrl: m.role === "bot" ? (turns.get(m.turnId)?.agentUrl ?? "") : "" });
+    items.push({ kind: "message", key, message: m, tools: first ? (t.posted[m.turnId]?.tools ?? []) : [], agentUrl: m.role === "bot" ? (turns.get(m.turnId)?.agentUrl ?? "") : "",
+      ...(asked.get(m.turnId) === i && starts.has(m.turnId) && { start: starts.get(m.turnId) }) });
     const turn = turns.get(m.turnId);
-    if (turn?.status === "failed" && !replied.has(turn.id) && lastOfTurn.get(turn.id) === i) items.push({ kind: "failed", key: `failed-${turn.id}`, turn });
+    if (turn?.status === "failed" && !starts.has(turn.id) && !replied.has(turn.id) && lastOfTurn.get(turn.id) === i) items.push({ kind: "failed", key: `failed-${turn.id}`, turn });
   });
+  noticesBefore(Infinity);
   for (const o of outbox) if (!arrived.has(o.clientId)) items.push({ kind: "out", key: `c-${o.clientId}`, out: o });
   for (const turn of t.turns.filter((x) => RUNNING.has(x.status) || t.live[x.id]).reverse()) {
     const activity = t.live[turn.id] ?? null;

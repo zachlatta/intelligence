@@ -21,7 +21,9 @@ function Layout(): ReactNode {
   const threadId = bot ? route.thread || bot.defaultThreadId : "";
   const inChat = route.bot !== "";
   useEffect(() => {
-    document.title = `${route.page || bot?.name || "Bots"} · Intelligence`;
+    // logins.js and hostalerts.js put what needs attention first: it stays there
+    const alert = /^⚠ [^·]+ · /.exec(document.title)?.[0] ?? "";
+    document.title = `${alert}${route.page || bot?.name || "Bots"} · Intelligence`;
     document.body.dataset.view = inChat ? "chat" : "roster";
   }, [route.page, bot?.name, inChat]);
   // the panes keep one order on the page: moving a pane would load its MCP Apps again

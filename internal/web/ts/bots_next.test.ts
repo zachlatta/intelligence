@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { installDom, type DomEnv } from "./testutil/dom.ts";
 import { FakeEventSource } from "./testutil/eventsource.ts";
-import type { BotRosterRow, BotStreamGoal, BotStreamMessage, BotStreamState, BotStreamTurn } from "./api/types.gen.ts";
+import type { BotRosterRow, BotStreamGoal, BotStreamMessage, BotStreamStart, BotStreamState, BotStreamTurn } from "./api/types.gen.ts";
 import { SKILLS_DIR } from "./bots/logic.ts";
-import { applyEvent, chatItems, emptyThread, lastMessageId, threadCancelTarget, threadGoals, threadStatus, type OutMessage, type ThreadState } from "./bots_next/chatstate.ts";
+import { applyEvent, chatItems, emptyThread, lastMessageId, startText, threadCancelTarget, threadGoals, threadStatus, type OutMessage, type ThreadState } from "./bots_next/chatstate.ts";
 import { Engine } from "./bots_next/engine.ts";
 import { patchHTML } from "./bots_next/html.ts";
 import { Drafts, ScrollPlaces, type Draft, type KeyValue } from "./bots_next/memory.ts";
@@ -22,6 +22,10 @@ const msg = (id: number, over: Partial<BotStreamMessage> = {}): BotStreamMessage
 const turn = (id: string, status: string, over: Partial<BotStreamTurn> = {}): BotStreamTurn =>
   ({ id, status, agentId: `agent-${id}`, agentUrl: "", error: "", ...over }) as BotStreamTurn;
 const activity = (turnId: string, text: string) => ({ turnId, agentId: `agent-${turnId}`, text, html: `<p>${text}</p>`, tools: [] });
+const start = (turnId: string, over: Partial<BotStreamStart> = {}): BotStreamStart => ({
+  turnId, kind: "message", routineName: "", retrying: false, retryAt: null, reason: "no model was available",
+  detail: "could not start: No eligible model", uncertain: false, canRetry: true, createdAt: "2026-12-21T10:30:00Z", ...over,
+});
 const state = (goals: Partial<BotStreamGoal>[] = [], status = "active"): BotStreamState => ({ status, goals }) as unknown as BotStreamState;
 const keys = (t: ThreadState, out: OutMessage[] = []): string[] => chatItems(t, out).map((i) => `${i.kind}:${i.key}`);
 
@@ -110,6 +114,47 @@ describe("a thread's state", () => {
     expect(keys(t, [out])).toEqual(["message:c-x"]);
     t = applyEvent(t, "th-1", "turns", { turns: [turn("a", "failed")] });
     expect(keys(t)).toEqual(["message:c-x", "failed:failed-a"]);
+  });
+
+  test("a turn that could not start is said once, under the last message it had", () => {
+    let t = emptyThread();
+    for (const id of [1, 2]) t = applyEvent(t, "th-1", "message", msg(id, { role: "user", turnId: "a" }));
+    t = applyEvent(t, "th-1", "turns", { turns: [turn("a", "failed")] });
+    t = applyEvent(t, "th-1", "starts", { starts: [start("a")] });
+    expect(keys(t)).toEqual(["message:m-1", "message:m-2"]); // and no "This turn failed" beside it
+    expect(chatItems(t, []).map((i) => i.kind === "message" && i.start?.turnId)).toEqual([undefined, "a"]);
+    t = applyEvent(t, "th-1", "starts", { starts: [] }); // it started, then failed
+    expect(keys(t)).toEqual(["message:m-1", "message:m-2", "failed:failed-a"]);
+  });
+
+  test("a routine's or goal's turn that could not start is a notice at its time; a message's waits for its message", () => {
+    let t = applyEvent(emptyThread(), "th-1", "message", msg(1));
+    t = applyEvent(t, "th-1", "message", msg(2, { createdAt: "2026-12-21T11:00:00Z" }));
+    const starts = [
+      start("late", { kind: "goal", createdAt: "2026-12-21T12:00:00Z" }),
+      start("second", { kind: "heartbeat", createdAt: "2026-12-21T10:40:00Z" }),
+      start("first", { kind: "routine", routineName: "Reminder" }),
+      start("unseen"),
+    ];
+    t = applyEvent(t, "th-1", "starts", { starts });
+    expect(keys(t)).toEqual(["message:m-1", "start:start-first", "start:start-second", "message:m-2", "start:start-late"]);
+    // a goal's round that took a message is said under it
+    t = applyEvent(t, "th-1", "message", msg(3, { role: "user", turnId: "late", createdAt: "2026-12-21T12:30:00Z" }));
+    expect(keys(t)).toEqual(["message:m-1", "start:start-first", "start:start-second", "message:m-2", "message:m-3"]);
+  });
+
+  test("a start's line says why, whether it is tried again, and what to do", () => {
+    const said = (over: Partial<BotStreamStart>): string => {
+      const l = startText(start("a", over));
+      return l.before + (l.at ? `<${l.at}>` : "") + l.after;
+    };
+    expect(said({ retrying: true, canRetry: false, retryAt: "2026-12-21T10:35:00Z" })).toBe("Not answered yet: no model was available. Trying again at <2026-12-21T10:35:00Z>.");
+    expect(said({ retrying: true, canRetry: false })).toBe("Not answered yet: no model was available. Trying again now.");
+    expect(said({})).toBe("Not answered: no model was available.");
+    expect(said({ uncertain: true })).toBe("Not answered: no model was available. It may have started, so it was not tried again by itself: check before you retry.");
+    expect(said({ kind: "routine", routineName: "Reminder" })).toBe("Reminder did not run: no model was available.");
+    expect(said({ kind: "heartbeat", retrying: true })).toBe("A scheduled run has not run yet: no model was available. Trying again now.");
+    expect(said({ kind: "goal", canRetry: false })).toBe("This goal's next round did not run: no model was available. Resume the goal to go on.");
   });
 
   test("cards reach the message they belong to", () => {
@@ -390,6 +435,16 @@ describe("in a page", () => {
     expect(c.s.atEnd).toBe(true);
   });
 
+  test("scrolled up a little, what goes away above does not move what is read", () => {
+    const c = chat([60, 50, 100, 100]);
+    c.scroll(205);
+    c.scroll(200); // 10 px from the end, the last row 10 px down
+    c.heights[1] = 0; // more than those 10 px: the browser itself moves the box, to its new end
+    c.s.settle();
+    expect(c.box.scrollTop).toBe(150);
+    c.s.close();
+  });
+
   test("within a long message too, what is read stays put when something above it grows", () => {
     const c = chat([400, 200]);
     const row = c.box.querySelector("[data-key=k0]") as HTMLElement;
@@ -582,6 +637,11 @@ describe("in a page", () => {
       expect(reads()).toBe(before + 1);
       engine.router.go({ bot: "chief" });
       expect(reads()).toBe(before + 2);
+      // a turn that could not start, and its Retry
+      live().emit("starts", { starts: [start("a b")] });
+      expect(engine.store.get().threads["th-1"]?.starts.map((x) => x.turnId)).toEqual(["a b"]);
+      expect(await engine.retryTurn("b1", "a b")).toBe(true);
+      expect(posts[posts.length - 1]).toBe("/api/bots/b1/turns/a%20b/retry");
       await settle();
     } finally {
       engine.stop();

@@ -223,6 +223,12 @@ func (demo *botsNextDemo) control(ctx context.Context, action string, v func(str
 			return "", err
 		}
 		return "", wake(botID)
+	case "wake": // a thread's bot has news
+		var botID string
+		if err := db.QueryRow(ctx, `SELECT bot_id::text FROM bot_threads WHERE id = $1`, v("thread")).Scan(&botID); err != nil {
+			return "", err
+		}
+		return "", wake(botID)
 	case "sql": // anything else a part needs in place
 		_, err := db.Exec(ctx, v("q"))
 		return "", err
@@ -257,7 +263,7 @@ func TestBotsNextBrowser(t *testing.T) {
 	} else if skipped {
 		t.Skip(reason)
 	}
-	for _, part := range []string{"sending", "streaming", "switching", "scrolling", "phone", "workspace", "creating", "reconnecting", "details", "reading", "tabs"} {
+	for _, part := range []string{"sending", "streaming", "switching", "scrolling", "phone", "workspace", "creating", "reconnecting", "details", "reading", "tabs", "starts", "threads", "reply"} {
 		t.Run(part, func(t *testing.T) {
 			t.Parallel()
 			demo := newBotsNextDemo(t)

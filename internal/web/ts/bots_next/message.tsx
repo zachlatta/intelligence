@@ -2,11 +2,11 @@
 // under one key, as are a live reply and the reply it becomes, so each changes in place.
 
 import { memo, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import type { BotStreamCard, BotStreamMessage, BotStreamTool, BotStreamTurn } from "../api/types.gen";
+import type { BotStreamCard, BotStreamMessage, BotStreamStart, BotStreamTool, BotStreamTurn } from "../api/types.gen";
 import { toolSummary } from "../bots/logic";
 import { mountMCPAppCard } from "../bots/mcp_host";
 import { showFiles } from "./attachments";
-import type { ChatItem, OutMessage } from "./chatstate";
+import { startText, type ChatItem, type OutMessage } from "./chatstate";
 import { patchHTML } from "./html";
 import { cx, Icon, Time, useApp, useEngine } from "./ui";
 
@@ -45,7 +45,7 @@ function addCopyButtons(root: HTMLElement): void {
         }, 1500);
       });
     });
-    pre.append(b);
+    pre.prepend(b); // on touch it is a row of its own, above the code
   }
 }
 
@@ -96,13 +96,12 @@ function LiveTranscript({ turn }: { turn: BotStreamTurn }): ReactNode {
   });
   if (!turn.agentUrl) return null;
   return (
-    <div className="mt-2 pl-1" data-live-transcript>
+    <div className="mt-2 pl-1" data-live-steps>
       {blocks && blocks.length > 0 && (
         <div className="max-h-52 overflow-y-auto border-0 border-l border-solid border-line pl-3 text-[12.5px]">
           {blocks.map((b) => <Html key={b.seq} html={b.html} />)}
         </div>
       )}
-      <a className="mt-1 inline-block text-muted underline" href={turn.agentUrl} target="_blank" rel="noopener">Open the live transcript</a>
     </div>
   );
 }
@@ -115,7 +114,7 @@ function author(m: BotStreamMessage): string {
 function Meta({ m, agentUrl }: { m: BotStreamMessage; agentUrl: string }): ReactNode {
   const who = author(m);
   return (
-    <div className={cx("mt-1 flex min-h-[1.1rem] items-center gap-2 text-xs text-muted", !who && "opacity-0 transition-opacity group-hover/msg:opacity-100 group-focus-within/msg:opacity-100 [@media(hover:none)]:opacity-85",
+    <div className={cx("mt-1 flex min-h-[1.1rem] items-center gap-2 text-xs text-muted", !who && "opacity-0 transition-opacity group-hover/msg:opacity-100 group-focus-within/msg:opacity-100 [@media(hover:none)]:opacity-100",
       m.role === "user" && "justify-end")}>
       {who && <span className="font-medium">{who}</span>}
       <Time at={m.createdAt} />
@@ -133,7 +132,11 @@ function BotReply(props: { message: BotStreamMessage | null; turn: BotStreamTurn
       <Steps tools={props.tools} turn={turn} open={open} onToggle={setOpen} />
       {html ? <Html html={html} className="text-base" /> : <p className="breathe text-[15px] text-muted">Thinking…</p>}
       {message?.cards?.map((c) => c.appUrl && <McpApp key={c.id} card={c} send={props.send} />)}
-      {message ? <Meta m={message} agentUrl={props.agentUrl} /> : <div className="mt-1 min-h-[1.1rem]" />}
+      {message ? <Meta m={message} agentUrl={props.agentUrl} /> : (
+        <div className="mt-1 min-h-[1.1rem] text-xs">
+          {turn?.agentUrl && <a data-live-transcript className="text-muted hover:text-fg hover:underline" href={turn.agentUrl} target="_blank" rel="noopener">Open the live transcript</a>}
+        </div>
+      )}
     </>
   );
 }
@@ -159,7 +162,31 @@ function OutState({ out }: { out: OutMessage }): ReactNode {
   );
 }
 
-function UserMessage({ message, out }: { message: BotStreamMessage | null; out: OutMessage | null }): ReactNode {
+/** StartLine says why a turn could not start and whether it is being tried again, with a Retry once it is not. */
+function StartLine({ start, retry, className }: { start: BotStreamStart; retry: (turnId: string) => Promise<boolean>; className?: string }): ReactNode {
+  const { before, at, after } = startText(start);
+  return (
+    <div className={cx("text-[13px] leading-normal", start.retrying ? "text-muted" : "text-fg-2", className)} role="status" title={start.detail}
+      data-start={start.turnId} data-retrying={start.retrying || undefined}>
+      <span>{before}{at && <Time at={at} />}{after}</span>
+      {start.canRetry && <StartRetry retry={() => retry(start.turnId)} />}
+    </div>
+  );
+}
+
+function StartRetry({ retry }: { retry: () => Promise<boolean> }): ReactNode {
+  const [busy, setBusy] = useState(false); // until the stream says it is being tried again
+  const click = (): void => {
+    setBusy(true);
+    void retry().then((ok) => ok || setBusy(false));
+  };
+  return (
+    <button type="button" disabled={busy} onClick={click}
+      className="tap ml-2 rounded-full border border-solid border-line-strong px-3.5 py-1 font-semibold text-fg hover:bg-raised disabled:opacity-60">Retry</button>
+  );
+}
+
+function UserMessage({ message, out, start, retry }: { message: BotStreamMessage | null; out: OutMessage | null; start?: BotStreamStart; retry: (turnId: string) => Promise<boolean> }): ReactNode {
   const bubble = "rounded-[20px] bg-raised px-4 py-2.5 text-[15px] leading-normal";
   return (
     <>
@@ -169,31 +196,31 @@ function UserMessage({ message, out }: { message: BotStreamMessage | null; out: 
           {out?.files.map((f, i) => <div key={i} className="text-[12.5px] text-muted">{f}</div>)}
         </div>
       )}
+      {start && <StartLine start={start} retry={retry} className="mt-1.5 text-right" />}
       {message ? <Meta m={message} agentUrl="" /> : out && <OutState out={out} />}
     </>
   );
 }
 
-/** TurnFailed says a turn ended without a reply. onRetry shows its Retry, for when the API can run a turn again. */
-function TurnFailed({ turn, onRetry }: { turn: BotStreamTurn; onRetry?: () => void }): ReactNode {
+/** TurnFailed says a turn that did start ended without a reply. */
+function TurnFailed({ turn }: { turn: BotStreamTurn }): ReactNode {
   return (
     <div className="rounded-xl bg-red-bg px-4 py-2.5 text-[13.5px] text-red" role="status" data-turn-failed={turn.id}>
       <strong className="font-semibold">This turn failed.</strong> <span className="wrap-anywhere">{turn.error}</span>
-      <span className="ml-2 inline-flex gap-2">
-        {onRetry && <button type="button" className="tap font-medium underline" onClick={onRetry}>Retry</button>}
-        {turn.agentUrl && <a className="text-red underline" href={turn.agentUrl} target="_blank" rel="noopener">Transcript</a>}
-      </span>
+      {turn.agentUrl && <a className="ml-2 text-red underline" href={turn.agentUrl} target="_blank" rel="noopener">Transcript</a>}
     </div>
   );
 }
 
-export const Row = memo(function Row({ item, send }: { item: ChatItem; send: (text: string) => Promise<void> }): ReactNode {
-  const role = item.kind === "message" ? item.message.role : item.kind === "out" ? "user" : "bot";
+export const Row = memo(function Row({ item, send, retry }: { item: ChatItem; send: (text: string) => Promise<void>; retry: (turnId: string) => Promise<boolean> }): ReactNode {
+  const role = item.kind === "message" ? item.message.role : item.kind === "out" ? "user" : item.kind === "start" ? "system" : "bot";
   const id = item.kind === "message" ? item.message.id : undefined;
-  const turn = item.kind === "message" ? item.message.turnId : item.kind === "out" ? undefined : item.turn.id;
+  const turn = item.kind === "message" ? item.message.turnId : item.kind === "out" ? undefined : item.kind === "start" ? item.start.turnId : item.turn.id;
   let body: ReactNode;
   if (item.kind === "failed") body = <TurnFailed turn={item.turn} />;
-  else if (role === "user") body = <UserMessage message={item.kind === "message" ? item.message : null} out={item.kind === "out" ? item.out : null} />;
+  else if (item.kind === "start") body = <StartLine start={item.start} retry={retry} className="text-center" />;
+  else if (role === "user") body = <UserMessage message={item.kind === "message" ? item.message : null} out={item.kind === "out" ? item.out : null}
+    start={item.kind === "message" ? item.start : undefined} retry={retry} />;
   else if (role === "bot") {
     body = item.kind === "message"
       ? <BotReply message={item.message} turn={null} html={item.message.html} tools={item.tools} agentUrl={item.agentUrl} send={send} />
@@ -205,11 +232,12 @@ export const Row = memo(function Row({ item, send }: { item: ChatItem; send: (te
       {body}
     </article>
   );
-}, (a, b) => a.send === b.send && sameItem(a.item, b.item));
+}, (a, b) => a.send === b.send && a.retry === b.retry && sameItem(a.item, b.item));
 
 function sameItem(a: ChatItem, b: ChatItem): boolean {
-  if (a.kind === "message" && b.kind === "message") return a.message === b.message && a.agentUrl === b.agentUrl && (a.tools === b.tools || (!a.tools.length && !b.tools.length));
+  if (a.kind === "message" && b.kind === "message") return a.message === b.message && a.agentUrl === b.agentUrl && a.start === b.start && (a.tools === b.tools || (!a.tools.length && !b.tools.length));
   if (a.kind === "out" && b.kind === "out") return a.out === b.out;
+  if (a.kind === "start" && b.kind === "start") return a.start === b.start;
   if (a.kind === "live" && b.kind === "live") return a.activity === b.activity && a.turn.id === b.turn.id && a.turn.agentUrl === b.turn.agentUrl;
   return a.kind === "failed" && b.kind === "failed" && a.turn.error === b.turn.error && a.turn.agentUrl === b.turn.agentUrl;
 }

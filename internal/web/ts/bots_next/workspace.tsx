@@ -11,7 +11,7 @@ import { GoalsTab } from "./goals";
 import { TABS, type Tab } from "./router";
 import { RoutinesTab } from "./routines";
 import { cx, Dialog, IconButton, Link, Time, useApp, useEngine } from "./ui";
-import { filesQuery, groupFiles, opening, originLabel, pageName, refresh, useQuery, type FileRow } from "./workspace_data";
+import { filesQuery, groupFiles, opening, originLabel, pageName, refresh, routinesQuery, useQuery, type FileRow } from "./workspace_data";
 
 const NAMES: Record<Tab, string> = { goals: "Goals", pages: "Pages", memory: "Memory", skills: "Skills", routines: "Routines", settings: "Settings" };
 
@@ -55,6 +55,10 @@ export function Workspace({ bot, threadId, tab }: { bot: BotRosterRow; threadId:
     dirty.current = false;
     setFile({ path, content: content ?? "", isNew: content !== null });
   };
+  const files = useQuery(filesQuery(bot.id)).rows;
+  const routines = useQuery(routinesQuery(bot.id)).rows;
+  const { pages, skills } = groupFiles(files ?? []);
+  const counts: Partial<Record<Tab, number>> = { goals: bot.openGoals, pages: pages.length, skills: skills.length, routines: routines?.length };
   return (
     <Dialog label={`${bot.name} workspace`} onClose={close} className="ml-auto h-full max-h-full w-[min(44rem,100vw)] bg-panel text-fg shadow-md">
       <div className="flex h-full flex-col pt-[env(safe-area-inset-top,0px)]" data-workspace>
@@ -67,7 +71,7 @@ export function Workspace({ bot, threadId, tab }: { bot: BotRosterRow; threadId:
             <button key={t} type="button" role="tab" aria-selected={t === tab} ref={t === tab ? showTab : undefined}
               onClick={() => leaveEditor() && engine.router.go({ bot: ref, thread, tab: t }, "replace")}
               className={cx("tap min-w-11 shrink-0 border-0 border-b-2 border-solid px-2.5 py-2 text-[13.5px]", t === tab ? "border-accent font-semibold" : "border-transparent text-muted hover:text-fg")}>
-              {NAMES[t]}{t === "goals" && bot.openGoals > 0 && ` · ${bot.openGoals}`}
+              {NAMES[t]}{counts[t] ? ` · ${counts[t]}` : ""}
             </button>
           ))}
         </div>

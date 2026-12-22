@@ -78,7 +78,7 @@ function Group({ name, bots, open, children }: { name: string; bots: BotRosterRo
       <summary className="tap flex items-center gap-1 px-2.5 py-1 text-[12.5px] font-medium text-muted">
         <span className="inline-flex -rotate-90 transition-transform group-open/fold:rotate-0"><Icon name="chevron" size={14} /></span>{name} ({bots.length})
       </summary>
-      <div className="opacity-80">{children}</div>
+      {children}
     </details>
   );
 }

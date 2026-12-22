@@ -5,13 +5,14 @@ import { createRoot } from "react-dom/client";
 import type { BotsNextBoot } from "./api/types.gen";
 import { App } from "./bots_next/app";
 import { Engine } from "./bots_next/engine";
-import { followViewport } from "./bots_next/viewport";
+import { followTop, followViewport } from "./bots_next/viewport";
 
 const root = document.getElementById("bots-next");
 const data = document.getElementById("bots-next-data")?.textContent;
 if (root && data) {
   const engine = new Engine({ boot: JSON.parse(data) as BotsNextBoot });
   followViewport();
+  followTop(root);
   engine.start();
   createRoot(root).render(<App engine={engine} />);
 }

@@ -52,7 +52,7 @@ const TOAST_MS = 6000;
 /** A sent message should come back on the stream; past this, the stream is asked again from before it. */
 const ECHO_MS = 3000;
 
-const CHAT_EVENTS = ["bot", "turns", "message", "cards", "blocks", "activity", "ready"] as const;
+const CHAT_EVENTS = ["bot", "turns", "starts", "message", "cards", "blocks", "activity", "ready"] as const;
 
 export interface EngineDeps {
   boot: BotsNextBoot;
@@ -75,6 +75,8 @@ export class Engine {
   private chat: { threadId: string; live: Live; opening: ThreadState | null } | null = null;
   private resumeFrom = 0; // where the chat's stream resumes, when before its last message
   private lastBeat = Date.now();
+  private threadAsks = 0;
+  private readonly threadsShown: Record<string, number> = {}; // which ask each bot's list is the answer to
   private readonly unread = new Set<string>(); // bots to mark read once in view
   private offlineTimer: ReturnType<typeof setTimeout> | undefined;
   private toastTimer: ReturnType<typeof setTimeout> | undefined;
@@ -313,8 +315,11 @@ export class Engine {
   }
 
   async loadThreads(botId: string): Promise<void> {
+    const ask = ++this.threadAsks;
     try {
       const rows = await querySQLRows(threadsQuery(botId), { redirectOnUnauthorized: true });
+      if (ask < (this.threadsShown[botId] ?? 0)) return; // a later answer is already in
+      this.threadsShown[botId] = ask;
       this.store.set({ threadLists: { ...this.store.get().threadLists, [botId]: rows.map(threadRow) } });
     } catch {
       // the menu keeps what it had
@@ -360,6 +365,12 @@ export class Engine {
       { redirectOnUnauthorized: true }), "Turn canceled.");
   }
 
+  /** retryTurn puts a turn that could not start back in the queue; the stream then says so. */
+  retryTurn(botId: string, turnId: string): Promise<boolean> {
+    return this.attempt(() => fetchJSON("POST", `/api/bots/${encodeURIComponent(botId)}/turns/${encodeURIComponent(turnId)}/retry`, {},
+      { redirectOnUnauthorized: true }));
+  }
+
   goalAction(botId: string, goalId: string, op: "pause" | "resume" | "cancel"): Promise<boolean> {
     return this.attempt(() => fetchJSON("POST", `/api/bots/${encodeURIComponent(botId)}/goals/${encodeURIComponent(goalId)}/${op}`, {},
       { redirectOnUnauthorized: true }), op === "cancel" ? "Goal canceled." : `Goal ${op}d.`);
@@ -383,8 +394,8 @@ function newRow(b: Bot): BotRosterRow {
 /** threadsQuery lists a bot's threads, with what each one's turns and goals are doing. */
 export function threadsQuery(botId: string): string {
   return `SELECT th.id::text, th.title, th.is_default,
-coalesce((SELECT CASE WHEN bool_or(t.status IN ('starting', 'running')) THEN 'running' ELSE 'queued' END
-  FROM bot_turns t WHERE t.thread_id = th.id AND t.status IN ('queued', 'starting', 'running')), ''),
+(SELECT CASE WHEN bool_or(t.status IN ('starting', 'running')) THEN 'running' WHEN bool_or(t.status = 'queued') THEN 'queued' ELSE '' END
+  FROM bot_turns t WHERE t.thread_id = th.id AND t.status IN ('queued', 'starting', 'running')),
 coalesce((SELECT g.title FROM bot_goals g WHERE g.thread_id = th.id AND g.status IN ('active', 'auditing', 'needs_input') ORDER BY g.updated_at DESC LIMIT 1), '')
 FROM bot_threads th WHERE th.bot_id = ${sqlLiteral(botId)}::uuid AND th.archived_at IS NULL
 ORDER BY th.is_default DESC, coalesce(th.last_message_at, th.created_at) DESC LIMIT 100`;

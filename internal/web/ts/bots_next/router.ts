@@ -26,7 +26,7 @@ export function parseRoute(url: Pick<URL, "pathname" | "search" | "hash">): Rout
   const bot = parts[0] ?? "";
   return {
     bot,
-    thread: bot ? (q.get("thread") ?? "") : "",
+    thread: bot ? (q.get("thread") ?? "").toLowerCase() : "",
     page: parts[1] === "pages" ? (parts[2] ?? "") : "",
     tab: bot && (TABS as readonly string[]).includes(tab) ? (tab as Tab) : "",
     creating: !bot && q.get("new") === "1",
