@@ -287,8 +287,8 @@ func (s *Store) Mint(ctx context.Context, r MintRequest) (Secret, Credential, er
 				return ErrStaleGeneration
 			case r.Generation == lastGen && r.ContainerID != lastContainer:
 				return ErrStaleGeneration
-			case r.Generation == lastGen && !lastLive && !slices.Contains([]string{"idle", "ttl", "host_lost", "generation"}, lastReason):
-				// Killed (container exit, manual, anomaly): only a new generation gets a credential.
+			case r.Generation == lastGen && !lastLive && !slices.Contains([]string{"idle", "ttl", "generation"}, lastReason):
+				// Killed (container exit, host_lost, manual, anomaly): only a new generation gets a credential.
 				return ErrKilled
 			}
 			// Whatever is live for the run goes: a newer generation replaces it, the same

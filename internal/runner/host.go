@@ -65,8 +65,10 @@ type HostConfig struct {
 	TranscriptDir string
 	// RemoveReceiptTTL bounds how long completed removal receipts stay on disk; default 24 hours.
 	RemoveReceiptTTL time.Duration
-	Logf             func(format string, args ...any)
-	Now              func() time.Time
+	// RecoveredTTL bounds how long separately preserved abandoned checkouts stay on disk; default 14 days.
+	RecoveredTTL time.Duration
+	Logf         func(format string, args ...any)
+	Now          func() time.Time
 }
 
 // CreateSpec is one run container to create (the run_container_create command).
@@ -172,6 +174,14 @@ type RemoveResult struct {
 	// Uncertain reports that a redelivered removal could not verify or recover its prior outcome.
 	Uncertain       bool   `json:"uncertain,omitempty"`
 	UncertainReason string `json:"uncertainReason,omitempty"`
+	// AlreadyReplaced reports that a scoped removal found a newer generation already running on this host.
+	AlreadyReplaced bool `json:"alreadyReplaced,omitempty"`
+	// Recovery* describe uncheckpointed work preserved separately during an abandoned-guest cleanup.
+	RecoveryKept        bool   `json:"recoveryKept,omitempty"`
+	RecoveryDir         string `json:"recoveryDir,omitempty"`
+	RecoveryHead        string `json:"recoveryHead,omitempty"`
+	RecoveryUncommitted bool   `json:"recoveryUncommitted,omitempty"`
+	RecoveryDetail      string `json:"recoveryDetail,omitempty"`
 }
 
 // state is a run's host-side record, in <run dir>/run.json (0600, never mounted).
@@ -344,6 +354,22 @@ func (m *Manager) noteRemoved(runID string, gen int) {
 	if gen < 0 {
 		return
 	}
+	if m.removedThrough == nil {
+		m.removedThrough = map[string]int{}
+	}
+	if g, ok := m.removedThrough[runID]; !ok || gen > g {
+		m.removedThrough[runID] = gen
+	}
+}
+
+// noteRemovedExact records a scoped removal of generation gen without advancing past newer
+// generations already asked for on this host.
+func (m *Manager) noteRemovedExact(runID string, gen int) {
+	if gen < 0 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.removedThrough == nil {
 		m.removedThrough = map[string]int{}
 	}
@@ -1671,13 +1697,14 @@ func (m *Manager) syncAgentSessions(ctx context.Context, r *run, list []paseo.Ag
 // renewal and Paseo connections. A run whose container is gone is left for the server to remove.
 func (m *Manager) Resume(ctx context.Context) error {
 	pruneRemoveReceipts(m.removeReceiptsDir(), m.now().UTC(), m.removeReceiptTTL(), maxRemoveReceipts, "")
+	pruneRecoveredDirs(m.recoveredRootDir(), m.now().UTC(), m.recoveredTTL(), maxRecoveredDirs, "")
 	entries, err := os.ReadDir(m.cfg.StateDir)
 	if err != nil {
 		return err
 	}
 	var errs []error
 	for _, e := range entries {
-		if e.Name() == removeReceiptsDirName {
+		if e.Name() == removeReceiptsDirName || e.Name() == recoveredDirName {
 			continue
 		}
 		b, err := os.ReadFile(filepath.Join(m.cfg.StateDir, e.Name(), "run.json"))

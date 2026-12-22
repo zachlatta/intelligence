@@ -250,6 +250,15 @@ func (f *fakeEngine) RemoveRun(_ context.Context, runID string) error {
 	return nil
 }
 
+func (f *fakeEngine) RemoveContainer(_ context.Context, container string) error {
+	f.stop(container, true)
+	f.mu.Lock()
+	delete(f.specs, container)
+	delete(f.runs, container)
+	f.mu.Unlock()
+	return nil
+}
+
 func (f *fakeEngine) Running(_ context.Context, container string) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

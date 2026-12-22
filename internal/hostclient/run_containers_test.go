@@ -94,7 +94,15 @@ func TestRunContainerCommandsParse(t *testing.T) {
 		},
 		RunContainerExecKind:       {`{"runId":"` + rcRun + `","argv":[]}`, `{"argv":["ls"]}`},
 		RunContainerCheckpointKind: {`{"runId":"` + rcRun + `","reason":"whenever"}`, `{"runId":"` + rcRun + `","reason":"collect"}`},
-		RunContainerRemoveKind:     {`{}`},
+		RunContainerRemoveKind: {
+			`{}`,
+			`{"runId":"` + rcRun + `","abandoned":true}`,                                                                  // missing containerId & generation
+			`{"runId":"` + rcRun + `","containerId":"ir-0123abcd0000-g0"}`,                                                // missing generation
+			`{"runId":"` + rcRun + `","generation":0}`,                                                                    // missing containerId
+			`{"runId":"` + rcRun + `","containerId":"ir-0123abcd0000-g1","generation":0,"abandoned":true}`,                // containerId/generation mismatch
+			`{"runId":"` + rcRun + `","containerId":"ir-0123abcd0000-g0","generation":-1,"abandoned":true}`,               // negative generation
+			`{"runId":"` + rcRun + `","containerId":"ir-0123abcd0000-g0","generation":0,"abandoned":true,"collect":true}`, // abandoned + collect refused
+		},
 		RunContainerGateKind: {
 			`{"runId":"` + rcRun + `","sha":"HEAD","step":1}`, // a ref, not a commit's id
 			`{"runId":"` + rcRun + `","sha":"` + strings.Repeat("a", 40) + `","step":-1}`,

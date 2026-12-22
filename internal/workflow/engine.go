@@ -19,6 +19,7 @@ import (
 	"github.com/zachlatta/intelligence/internal/hostwatch"
 	"github.com/zachlatta/intelligence/internal/plans"
 	"github.com/zachlatta/intelligence/internal/runner"
+	"github.com/zachlatta/intelligence/internal/scheduler"
 	"github.com/zachlatta/intelligence/internal/secretbox"
 	"github.com/zachlatta/intelligence/internal/signoff"
 	"github.com/zachlatta/intelligence/internal/webpush"
@@ -1349,6 +1350,11 @@ func (e *Engine) CommandUpdated(ctx context.Context, commandID string) error {
 	}
 	if err := e.recordContainerTranscripts(ctx, c, res); err != nil { // container_runs.go
 		return err
+	}
+	if c.Kind == hostclient.RunContainerRemoveKind {
+		if err := scheduler.RecordCleanupResult(ctx, e.p, c, res, e.Now()); err != nil {
+			return err
+		}
 	}
 	if c.Kind == hostclient.RunContainerGateKind {
 		return e.gateCommandUpdated(ctx, c, res) // gates.go: no run waits on it as its pending command
@@ -2957,6 +2963,16 @@ func (e *Engine) CancelWithReason(ctx context.Context, account int64, runID, rea
 		if r.Runtime == RuntimeContainer && r.Host != "" {
 			if err := e.archiveRun(ctx, tx, r); err != nil {
 				return err
+			}
+		} else if r.Runtime == RuntimeContainer && r.Host == "" {
+			var lostHost string
+			if err := tx.QueryRow(ctx, `SELECT lost_host FROM run_placements WHERE run_id = $1`, r.ID).Scan(&lostHost); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				return err
+			}
+			if lostHost != "" {
+				if err := scheduler.ArmAbandonedCleanupTx(ctx, tx, r.Account, r.ID, lostHost, scheduler.CleanupReasonTerminalLoss, e.Now()); err != nil {
+					return err
+				}
 			}
 		}
 		if _, err := e.resolveModelWait(ctx, tx, r.ID, "canceled", nil); err != nil {

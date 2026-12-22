@@ -594,3 +594,19 @@ func TestRunSweepsExpiredRootsUnused(t *testing.T) {
 		t.Errorf("sweep logged %v", logged)
 	}
 }
+
+func TestHostLostCredentialCannotRenewSameGeneration(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	_, c := f.mint(t, Owner{RunID: f.run}, "c1", 0)
+	if _, err := f.d.Owner.Exec(ctx, `UPDATE run_credentials SET revoked_at = now(), revoke_reason = 'host_lost' WHERE id = $1`, c.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := f.s.Mint(ctx, MintRequest{AccountID: 1, Host: "host-a", Owner: Owner{RunID: f.run}, ContainerID: "c1", Generation: 0}); !errors.Is(err, ErrKilled) {
+		t.Fatalf("same-generation mint after host_lost = %v, want ErrKilled", err)
+	}
+	// A newer generation on the same host is still allowed (e.g. first pinned retry).
+	if _, c2, err := f.s.Mint(ctx, MintRequest{AccountID: 1, Host: "host-a", Owner: Owner{RunID: f.run}, ContainerID: "c2", Generation: 1}); err != nil || c2.Generation != 1 {
+		t.Fatalf("new-generation mint after host_lost = (%+v, %v), want gen 1", c2, err)
+	}
+}

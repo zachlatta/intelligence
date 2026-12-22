@@ -363,6 +363,9 @@ func (s *Scheduler) Pass(ctx context.Context) error {
 		}
 		errs = append(errs, launchErrs...)
 	}
+	if err := s.ReconcileCleanups(ctx); err != nil {
+		errs = append(errs, fmt.Errorf("abandoned cleanups: %w", err))
+	}
 	return errors.Join(errs...)
 }
 
@@ -436,6 +439,9 @@ func (s *Scheduler) reapLost(ctx context.Context, tx pgx.Tx) error {
 				return err
 			}
 			if _, err := tx.Exec(ctx, `UPDATE run_placements SET losses = losses + 1, lost_host = $2 WHERE run_id = $1`, g.run, g.host); err != nil {
+				return err
+			}
+			if err := ArmAbandonedCleanupTx(ctx, tx, g.account, g.run, g.host, CleanupReasonTerminalLoss, now); err != nil {
 				return err
 			}
 			if err := event(ctx, tx, g.run, g.account, now, why+": failed"); err != nil {
@@ -622,6 +628,14 @@ func (s *Scheduler) place(ctx context.Context, tx pgx.Tx, now time.Time, p Place
 			fmt.Sprintf("%s was lost", p.LostHost)); err != nil {
 			return err
 		}
+		if p.Host != p.LostHost {
+			if err := ArmAbandonedCleanupTx(ctx, tx, p.AccountID, p.RunID, p.LostHost, CleanupReasonMoved, now); err != nil {
+				return err
+			}
+		}
+	}
+	if err := supersedeHostCleanupsTx(ctx, tx, p.RunID, p.Host, now); err != nil {
+		return err
 	}
 	if err := decide(ctx, tx, now, p.AccountID, subject{run: p.RunID}, p.Pool, "placed", p.Host, reason, cands, w); err != nil {
 		return err

@@ -95,10 +95,15 @@ type RunContainerCheckpointArgs struct {
 }
 
 // RunContainerRemoveArgs removes the run's container, its credential, network and directory;
-// with Collect, after a last checkpoint.
+// with Collect, after a last checkpoint. When Abandoned is true (or ContainerID/Generation are
+// set), the removal is strictly scoped to that container and generation so a delayed or duplicate
+// cleanup never touches a replacement; legacy clients reject these unknown fields and fail closed.
 type RunContainerRemoveArgs struct {
-	RunID   string `json:"runId"`
-	Collect bool   `json:"collect,omitempty"`
+	RunID       string `json:"runId"`
+	Collect     bool   `json:"collect,omitempty"`
+	ContainerID string `json:"containerId,omitempty"`
+	Generation  *int   `json:"generation,omitempty"`
+	Abandoned   bool   `json:"abandoned,omitempty"`
 }
 
 // RunContainerGateArgs runs the run's checks at Sha, for gate Step.
@@ -198,6 +203,19 @@ func parseRunContainer(kind string, decode func(any) error) (any, error) {
 		if !runIDOK(a.RunID) {
 			return nil, errors.New("run_container_remove needs runId")
 		}
+		scoped := a.Abandoned || a.ContainerID != "" || a.Generation != nil
+		if scoped {
+			if a.ContainerID == "" || a.Generation == nil || *a.Generation < 0 {
+				return nil, errors.New("scoped run_container_remove needs both containerId and generation >= 0")
+			}
+			wantContainer, err := runner.ContainerName(a.RunID, *a.Generation)
+			if err != nil || a.ContainerID != wantContainer {
+				return nil, errors.New("scoped run_container_remove containerId does not match runId and generation")
+			}
+			if a.Abandoned && a.Collect {
+				return nil, errors.New("abandoned run_container_remove must not set collect")
+			}
+		}
 		return a, nil
 	case RunContainerGateKind:
 		var a RunContainerGateArgs
@@ -268,12 +286,15 @@ func executeRunContainer(ctx context.Context, rc RunContainers, cmd Command, par
 	case RunContainerRemoveArgs:
 		var r runner.RemoveResult
 		r, err = rc.RemoveCommand(ctx, runner.RemoveRequest{
-			RunID:      a.RunID,
-			Collect:    a.Collect,
-			CommandID:  cmd.ID,
-			Redelivery: cmd.Attempt > 1,
-			CreatedAt:  cmd.CreatedAt,
-			ExpiresAt:  cmd.ExpiresAt,
+			RunID:       a.RunID,
+			Collect:     a.Collect,
+			ContainerID: a.ContainerID,
+			Generation:  a.Generation,
+			Abandoned:   a.Abandoned,
+			CommandID:   cmd.ID,
+			Redelivery:  cmd.Attempt > 1,
+			CreatedAt:   cmd.CreatedAt,
+			ExpiresAt:   cmd.ExpiresAt,
 		})
 		out.Remove = &r
 	case RunContainerGateArgs:

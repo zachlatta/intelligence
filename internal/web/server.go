@@ -167,6 +167,7 @@ type app struct {
 	secretAdmin      *secretbroker.Admin // V2 secret broker policy: catalog, grants, approval decisions
 	devboxRec        *devbox.Reconciler
 	devboxDet        *devbox.Detector
+	sched            *scheduler.Scheduler
 	push             *webpush.Store // nil when VAPID is unset
 	sseKeepalive     time.Duration  // override for tests; default defaultSSEInterval
 	sseTerminalGrace time.Duration  // override for tests; default defaultSSETerminalGrace
@@ -333,6 +334,10 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	if cfg.QueueInterval == 0 {
 		cfg.QueueInterval = workflow.QueueEvery
 	}
+	a.sched = &scheduler.Scheduler{DB: cfg.DB, Now: cfg.Now}
+	if cfg.WorkflowContainerRuntime {
+		a.sched.Launch = a.wf.LaunchContainer
+	}
 	if workers {
 		// requests leave their queue passes and follow-up work to the background, so they answer
 		// as soon as their own change commits
@@ -342,11 +347,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 		go a.wf.RunQueue(cfg.Context, cfg.QueueInterval)
 		// V2 container runs: placed on their pool's hosts, and again when a host is lost. V1 runs
 		// and paseo hosts are the queue's.
-		sched := &scheduler.Scheduler{DB: cfg.DB, Now: cfg.Now}
-		if cfg.WorkflowContainerRuntime {
-			sched.Launch = a.wf.LaunchContainer
-		}
-		go sched.Run(cfg.Context, cfg.SchedulerInterval)
+		go a.sched.Run(cfg.Context, cfg.SchedulerInterval)
 		go a.schedules.Run(cfg.Context, cfg.WorkflowScheduleInterval) // workflow schedules: fires their due slots
 		go a.botEngine.Run(cfg.Context, cfg.BotInterval)              // bots: routines, turns and their reconciliation
 		go a.wf.RunStartRetries(cfg.Context)

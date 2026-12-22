@@ -89,6 +89,13 @@ func stream(a *app) http.HandlerFunc {
 			log.Printf("stream %s: %v", host, err)
 			return
 		}
+		if a.sched != nil && cfg.WorkflowContainerRuntime {
+			a.background(func(rctx context.Context) {
+				if err := a.sched.ReconcileCleanupsForHost(rctx, host); err != nil {
+					log.Printf("stream %s: reconcile cleanups: %v", host, err)
+				}
+			})
+		}
 		defer func() {
 			dctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()

@@ -123,6 +123,12 @@ type Engine interface {
 	Running(ctx context.Context, container string) (bool, error)
 }
 
+// ContainerRemover removes a single named container without touching other containers of the
+// same run. Scoped removals use it so a delayed cleanup can never remove a replacement.
+type ContainerRemover interface {
+	RemoveContainer(ctx context.Context, container string) error
+}
+
 // Docker is Engine on the docker CLI.
 type Docker struct {
 	Command string // default "docker"
@@ -196,6 +202,14 @@ func (d Docker) RemoveRun(ctx context.Context, runID string) error {
 		return nil
 	}
 	_, err = d.cmd(ctx, append([]string{"rm", "-f"}, ids...)...)
+	return err
+}
+
+func (d Docker) RemoveContainer(ctx context.Context, container string) error {
+	_, err := d.cmd(ctx, "rm", "-f", container)
+	if err != nil && strings.Contains(err.Error(), "No such container") {
+		return nil
+	}
 	return err
 }
 

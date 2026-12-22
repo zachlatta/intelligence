@@ -45,14 +45,17 @@ const (
 )
 
 // RemoveRequest binds a fleet run_container_remove delivery to its local receipt; when CommandID
-// is empty, RemoveCommand falls back to a direct, untracked Remove.
+// is empty, RemoveCommand falls back to a direct, untracked Remove (or scoped abandoned cleanup).
 type RemoveRequest struct {
-	RunID      string
-	Collect    bool
-	CommandID  string
-	Redelivery bool
-	CreatedAt  time.Time
-	ExpiresAt  time.Time
+	RunID       string
+	Collect     bool
+	ContainerID string
+	Generation  *int
+	Abandoned   bool
+	CommandID   string
+	Redelivery  bool
+	CreatedAt   time.Time
+	ExpiresAt   time.Time
 }
 
 // removeCheckpointReceipt keeps only the minimal checkpoint outcome metadata, never diffs.
@@ -73,23 +76,30 @@ func (c *removeCheckpointReceipt) result() *CheckpointResult {
 
 // removeRecord is the private host-side receipt for one run_container_remove command.
 type removeRecord struct {
-	Version           int                      `json:"version"`
-	Server            string                   `json:"server"`
-	CommandID         string                   `json:"commandId"`
-	RunID             string                   `json:"runId"`
-	Container         string                   `json:"container,omitempty"`
-	Generation        int                      `json:"generation,omitempty"`
-	HasGeneration     bool                     `json:"hasGeneration,omitempty"`
-	Collect           bool                     `json:"collect"`
-	State             string                   `json:"state"`
-	CreatedAt         time.Time                `json:"createdAt"`
-	ExpiresAt         time.Time                `json:"expiresAt"`
-	CheckoutKept      bool                     `json:"checkoutKept,omitempty"`
-	ContainerStopped  bool                     `json:"containerStopped,omitempty"`
-	CheckpointOutcome string                   `json:"checkpointOutcome,omitempty"`
-	Checkpoint        *removeCheckpointReceipt `json:"checkpoint,omitempty"`
-	Transcripts       []TranscriptFile         `json:"transcripts,omitempty"`
-	Digest            string                   `json:"digest"`
+	Version             int                      `json:"version"`
+	Server              string                   `json:"server"`
+	CommandID           string                   `json:"commandId"`
+	RunID               string                   `json:"runId"`
+	Container           string                   `json:"container,omitempty"`
+	Generation          int                      `json:"generation,omitempty"`
+	HasGeneration       bool                     `json:"hasGeneration,omitempty"`
+	Collect             bool                     `json:"collect"`
+	Abandoned           bool                     `json:"abandoned,omitempty"`
+	AlreadyReplaced     bool                     `json:"alreadyReplaced,omitempty"`
+	RecoveryKept        bool                     `json:"recoveryKept,omitempty"`
+	RecoveryDir         string                   `json:"recoveryDir,omitempty"`
+	RecoveryHead        string                   `json:"recoveryHead,omitempty"`
+	RecoveryUncommitted bool                     `json:"recoveryUncommitted,omitempty"`
+	RecoveryDetail      string                   `json:"recoveryDetail,omitempty"`
+	State               string                   `json:"state"`
+	CreatedAt           time.Time                `json:"createdAt"`
+	ExpiresAt           time.Time                `json:"expiresAt"`
+	CheckoutKept        bool                     `json:"checkoutKept,omitempty"`
+	ContainerStopped    bool                     `json:"containerStopped,omitempty"`
+	CheckpointOutcome   string                   `json:"checkpointOutcome,omitempty"`
+	Checkpoint          *removeCheckpointReceipt `json:"checkpoint,omitempty"`
+	Transcripts         []TranscriptFile         `json:"transcripts,omitempty"`
+	Digest              string                   `json:"digest"`
 }
 
 func canonicalServer(s string) string {
@@ -305,9 +315,15 @@ func pruneRemoveReceipts(dir string, now time.Time, ttl time.Duration, limit int
 
 func replayRemoveResult(rec removeRecord) RemoveResult {
 	res := RemoveResult{
-		Container:   rec.Container,
-		Transcripts: slices.Clone(rec.Transcripts),
-		Replayed:    true,
+		Container:           rec.Container,
+		Transcripts:         slices.Clone(rec.Transcripts),
+		Replayed:            true,
+		AlreadyReplaced:     rec.AlreadyReplaced,
+		RecoveryKept:        rec.RecoveryKept,
+		RecoveryDir:         rec.RecoveryDir,
+		RecoveryHead:        rec.RecoveryHead,
+		RecoveryUncommitted: rec.RecoveryUncommitted,
+		RecoveryDetail:      rec.RecoveryDetail,
 	}
 	if rec.HasGeneration {
 		g := rec.Generation
@@ -348,7 +364,25 @@ func (m *Manager) RemoveCommand(ctx context.Context, req RemoveRequest) (RemoveR
 	if !runIDRE.MatchString(req.RunID) {
 		return RemoveResult{}, errors.New("a run container needs the run's id")
 	}
+	scoped := req.Abandoned || req.ContainerID != "" || req.Generation != nil
+	if scoped {
+		if req.ContainerID == "" || req.Generation == nil || *req.Generation < 0 {
+			return RemoveResult{}, errors.New("scoped run_container_remove needs both containerId and generation >= 0")
+		}
+		wantContainer, err := ContainerName(req.RunID, *req.Generation)
+		if err != nil || req.ContainerID != wantContainer {
+			return RemoveResult{}, errors.New("scoped run_container_remove containerId does not match runId and generation")
+		}
+		if req.Abandoned && req.Collect {
+			return RemoveResult{}, errors.New("abandoned run_container_remove must not set collect")
+		}
+	}
 	if req.CommandID == "" {
+		if scoped {
+			defer m.lockRun(req.RunID)()
+			out, err := m.removeAbandonedLocked(ctx, req)
+			return out.res, err
+		}
 		return m.Remove(ctx, req.RunID, req.Collect)
 	}
 	if !runIDRE.MatchString(req.CommandID) {
@@ -376,22 +410,27 @@ func (m *Manager) RemoveCommand(ctx context.Context, req RemoveRequest) (RemoveR
 	rec, rerr := readRemoveRecord(recPath)
 	switch {
 	case rerr == nil:
+		scopeMismatch := rec.Abandoned != req.Abandoned ||
+			(scoped && (rec.Container != req.ContainerID || !rec.HasGeneration || rec.Generation != *req.Generation))
 		if !rec.ExpiresAt.IsZero() && now.After(rec.ExpiresAt) {
 			_ = os.Remove(recPath)
 			if req.Redelivery {
 				return uncertainRemove("local removal receipt expired")
 			}
 			// First delivery with a stale file of the same id: proceed below.
-		} else if rec.Server != server || rec.CommandID != req.CommandID || rec.RunID != req.RunID || rec.Collect != req.Collect {
+		} else if rec.Server != server || rec.CommandID != req.CommandID || rec.RunID != req.RunID || rec.Collect != req.Collect || scopeMismatch {
 			return uncertainRemove("local removal receipt does not match this command's server, run, or scope")
 		} else {
 			switch rec.State {
 			case removeStateCompleted:
 				return replayRemoveResult(rec), nil
 			case removeStateFailed:
-				// Attempt 1 failed cleanup: verify no replacement container took over before retrying.
-				if cur := m.record(req.RunID); cur != nil && (!rec.HasGeneration || cur.st.Generation != rec.Generation) {
-					return uncertainRemove("a newer container generation replaced the one this removal targeted")
+				// Attempt 1 failed cleanup: verify no replacement container took over before retrying
+				// (scoped removals handle a newer generation directly by reporting AlreadyReplaced).
+				if !scoped {
+					if cur := m.record(req.RunID); cur != nil && (!rec.HasGeneration || cur.st.Generation != rec.Generation) {
+						return uncertainRemove("a newer container generation replaced the one this removal targeted")
+					}
 				}
 				copied := rec
 				prior = &copied
@@ -400,7 +439,7 @@ func (m *Manager) RemoveCommand(ctx context.Context, req RemoveRequest) (RemoveR
 				if cur == nil {
 					return uncertainRemove("previous removal attempt did not finish recording its receipt and the container is absent")
 				}
-				if !rec.HasGeneration || cur.st.Generation != rec.Generation {
+				if !scoped && (!rec.HasGeneration || cur.st.Generation != rec.Generation) {
 					return uncertainRemove("a newer container generation replaced the one this removal targeted")
 				}
 				copied := rec
@@ -411,7 +450,7 @@ func (m *Manager) RemoveCommand(ctx context.Context, req RemoveRequest) (RemoveR
 		return uncertainRemove("local removal receipt is damaged or unreadable")
 	default:
 		// No receipt on disk.
-		if req.Redelivery {
+		if req.Redelivery && !scoped {
 			cur := m.record(req.RunID)
 			if cur == nil {
 				// No replacement is recorded: still run the idempotent sweep so an undelivered
@@ -436,9 +475,15 @@ func (m *Manager) RemoveCommand(ctx context.Context, req RemoveRequest) (RemoveR
 		CommandID: req.CommandID,
 		RunID:     req.RunID,
 		Collect:   req.Collect,
+		Abandoned: req.Abandoned,
 		State:     removeStateStarted,
 		CreatedAt: now,
 		ExpiresAt: m.removeReceiptExpiry(now, req.ExpiresAt),
+	}
+	if scoped {
+		base.Container = req.ContainerID
+		base.Generation = *req.Generation
+		base.HasGeneration = true
 	}
 	if prior != nil {
 		base.Container = prior.Container
@@ -448,6 +493,12 @@ func (m *Manager) RemoveCommand(ctx context.Context, req RemoveRequest) (RemoveR
 		base.ContainerStopped = prior.ContainerStopped
 		base.CheckpointOutcome = prior.CheckpointOutcome
 		base.Checkpoint = prior.Checkpoint
+		base.AlreadyReplaced = prior.AlreadyReplaced
+		base.RecoveryKept = prior.RecoveryKept
+		base.RecoveryDir = prior.RecoveryDir
+		base.RecoveryHead = prior.RecoveryHead
+		base.RecoveryUncommitted = prior.RecoveryUncommitted
+		base.RecoveryDetail = prior.RecoveryDetail
 		base.Transcripts = slices.Clone(prior.Transcripts)
 	}
 	if cur != nil && !base.HasGeneration {
@@ -459,12 +510,17 @@ func (m *Manager) RemoveCommand(ctx context.Context, req RemoveRequest) (RemoveR
 		m.cfg.Logf("runner: run %s: writing started removal receipt: %v", req.RunID, err)
 	}
 
-	// Always pass req.Collect so a container that survived a failed removal (or left io/collect)
-	// still has newer work collected or its checkout kept; only fall back to a prior saved
-	// checkpoint without keeping the checkout when the earlier attempt confirmed the container
-	// stopped and nothing newer existed to collect.
-	priorCheckpointSaved := base.CheckpointOutcome == cpOutcomeSaved && base.Checkpoint != nil && base.ContainerStopped
-	out, err := m.removeLocked(ctx, req.RunID, req.Collect, priorCheckpointSaved)
+	var out removeOutcome
+	if scoped {
+		out, err = m.removeAbandonedLocked(ctx, req)
+	} else {
+		// Always pass req.Collect so a container that survived a failed removal (or left io/collect)
+		// still has newer work collected or its checkout kept; only fall back to a prior saved
+		// checkpoint without keeping the checkout when the earlier attempt confirmed the container
+		// stopped and nothing newer existed to collect.
+		priorCheckpointSaved := base.CheckpointOutcome == cpOutcomeSaved && base.Checkpoint != nil && base.ContainerStopped
+		out, err = m.removeLocked(ctx, req.RunID, req.Collect, priorCheckpointSaved)
+	}
 	if out.stopped {
 		base.ContainerStopped = true
 	}
@@ -548,6 +604,24 @@ func mergeRemoveOutcome(transcriptDir string, base removeRecord, out removeOutco
 				merged = append(merged, f)
 			}
 		}
+	}
+	if res.AlreadyReplaced {
+		base.AlreadyReplaced = true
+	} else if base.AlreadyReplaced {
+		res.AlreadyReplaced = true
+	}
+	if res.RecoveryKept {
+		base.RecoveryKept = true
+		base.RecoveryDir = res.RecoveryDir
+		base.RecoveryHead = res.RecoveryHead
+		base.RecoveryUncommitted = res.RecoveryUncommitted
+		base.RecoveryDetail = res.RecoveryDetail
+	} else if base.RecoveryKept {
+		res.RecoveryKept = true
+		res.RecoveryDir = base.RecoveryDir
+		res.RecoveryHead = base.RecoveryHead
+		res.RecoveryUncommitted = base.RecoveryUncommitted
+		res.RecoveryDetail = base.RecoveryDetail
 	}
 	res.Transcripts = merged
 	base.Transcripts = merged

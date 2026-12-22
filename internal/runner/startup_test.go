@@ -199,6 +199,16 @@ func (e *startEngine) RemoveRun(_ context.Context, runID string) error {
 	return nil
 }
 
+func (e *startEngine) RemoveContainer(_ context.Context, container string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.removeErr != nil {
+		return e.removeErr
+	}
+	delete(e.running, container)
+	return nil
+}
+
 func (e *startEngine) Running(_ context.Context, container string) (bool, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
