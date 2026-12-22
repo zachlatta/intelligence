@@ -77,3 +77,43 @@ func TestBotMessageViews(t *testing.T) {
 		t.Errorf("unread past the first = %s, want 1|1", got)
 	}
 }
+
+// A message sent with a bot's token is from that bot, by the name it has now, whatever its agent is
+// titled; one of an agent without a bot is from the agent, by its title.
+func TestAMessageSentWithABotsTokenIsFromTheBot(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	ctx := t.Context()
+	one := func(q string, args ...any) (out string) {
+		t.Helper()
+		if err := d.Owner.QueryRow(ctx, q, args...).Scan(&out); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+		return out
+	}
+	twoAccounts(t, d)
+	bot := one(`INSERT INTO bots (account_id, slug, name, provider, model, bg_provider, bg_model) VALUES (1, 'scout', 'Scout', 'claude', 'opus', 'claude', 'haiku') RETURNING id::text`)
+	thread := one(`INSERT INTO bot_threads (account_id, bot_id, is_default) VALUES (1, $1, true) RETURNING id::text`, bot)
+	one(`INSERT INTO hosts (name, last_seen) VALUES ('host-1', now()) ON CONFLICT (name) DO UPDATE SET last_seen = now() RETURNING name`)
+	one(`INSERT INTO workspaces (host, id) VALUES ('host-1', 'wks') RETURNING id`)
+	one(`INSERT INTO agents (host, id, workspace_id, title, provider, status) VALUES ('host-1', 'agent-1', 'wks', 'Sort the example shelf', 'claude', 'idle') RETURNING id`)
+	message := func(botID any) string {
+		t.Helper()
+		token := one(`INSERT INTO agent_approval_tokens (account_id, requested_host, requested_agent_id, requested_scope, requested_actions, requested_ttl_seconds, claim_hash, request_expires_at, bot_id)
+			VALUES (1, 'host-1', 'agent-1', 'all', '{input}', 3600, gen_random_uuid()::text, now() + interval '1 hour', $1::uuid) RETURNING id::text`, botID)
+		return one(`INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body)
+			VALUES (1, $1, $2, 'user', 'external_untrusted', 'agent-token:' || $3::text, 'hi') RETURNING id::text`, bot, thread, token)
+	}
+	ofBot, ofAgent := message(bot), message(nil)
+	want := func(when, id, sender string) {
+		t.Helper()
+		if got := one(`SELECT sender FROM bot_message_senders WHERE message_id = $1::bigint`, id); got != sender {
+			t.Errorf("%s: from %q, want %q", when, got, sender)
+		}
+	}
+	want("a bot's token", ofBot, "Scout")
+	want("an agent without a bot", ofAgent, "Sort the example shelf")
+	one(`UPDATE bots SET name = 'Lookout' WHERE id = $1 RETURNING name`, bot)
+	want("the bot renamed", ofBot, "Lookout")
+	want("the agent, after that", ofAgent, "Sort the example shelf")
+}

@@ -10,18 +10,19 @@ import (
 	"github.com/zachlatta/intelligence/internal/dbtest"
 )
 
-const preferredModelMigration = "20261222T2317_bot_preferred_model_and_backup.sql"
+// firstPreferredModelMigration is the first of the migrations that came with preferred models.
+const firstPreferredModelMigration = "20261222T2316_model_group_reserve.sql"
 
 // Upgrading a database that already has the waiting goals, senders and unread messages in bot_status
 // adds prefer_model and bg_prefer_model at its end: no column is lost, moved or of another type. A
-// bot there keeps every setting, with its group first.
-func TestPreferredModelMigrationOnlyAppendsToBotStatus(t *testing.T) {
+// bot there keeps every setting, with its group first. bot_message_senders keeps its columns.
+func TestPreferredModelMigrationsOnlyAppendToBotStatus(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
 	if _, err := d.Owner.Exec(ctx, `DROP SCHEMA public CASCADE; CREATE SCHEMA public`); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.MigrateFrom(ctx, d.Owner, shippedMigrations(t, preferredModelMigration)); err != nil {
+	if err := db.MigrateFrom(ctx, d.Owner, shippedMigrations(t, firstPreferredModelMigration)); err != nil {
 		t.Fatalf("previous schema: %v", err)
 	}
 	if _, err := d.Owner.Exec(ctx, `INSERT INTO accounts (id, username, password_hash, role_name) VALUES (1, 'upgrade', 'x', 'upgrade_reader') ON CONFLICT (id) DO NOTHING;
@@ -32,10 +33,10 @@ func TestPreferredModelMigrationOnlyAppendsToBotStatus(t *testing.T) {
 		INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body) SELECT 1, bot_id, id, 'bot', 'bot', 'x', 'News' FROM bot_threads`); err != nil {
 		t.Fatal(err)
 	}
-	columns := func() []string {
+	columns := func(view string) []string {
 		t.Helper()
 		rows, err := d.Owner.Query(ctx, `SELECT attname || ' ' || format_type(atttypid, atttypmod) FROM pg_attribute
-			WHERE attrelid = 'bot_status'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum`)
+			WHERE attrelid = $1::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum`, view)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -53,15 +54,18 @@ func TestPreferredModelMigrationOnlyAppendsToBotStatus(t *testing.T) {
 		}
 		return out
 	}
-	before, row := columns(), rowsNow()
+	before, senders, row := columns("bot_status"), columns("bot_message_senders"), rowsNow()
 	if !slices.Contains(before, "waiting_goal_question text") || slices.Contains(before, "prefer_model boolean") {
 		t.Fatalf("the previous bot_status = %v", before)
 	}
 	if err := db.MigrateFrom(ctx, d.Owner, shippedMigrations(t, "")); err != nil {
 		t.Fatalf("upgrade: %v", err)
 	}
-	if got, want := columns(), append(before, "prefer_model boolean", "bg_prefer_model boolean"); !slices.Equal(got, want) {
+	if got, want := columns("bot_status"), append(before, "prefer_model boolean", "bg_prefer_model boolean"); !slices.Equal(got, want) {
 		t.Errorf("bot_status = %v\nwant %v", got, want)
+	}
+	if got := columns("bot_message_senders"); len(senders) == 0 || !slices.Equal(got, senders) {
+		t.Errorf("bot_message_senders = %v\nwant %v", got, senders)
 	}
 	if got := rowsNow(); got != row {
 		t.Errorf("the bot changed: %s\nwas %s", got, row)
