@@ -26,8 +26,22 @@ import (
 const gitCredentialRoute = "/v2/git-credential"
 
 // runAgentRoute is a server route an agent in the run's container may call through its socket, for
-// its own run only: moves, suggestions, answers and secret fetches.
-var runAgentRoute = regexp.MustCompile(`^/api/workflow-runs/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/(moves|suggestions|answers|answer-resolution|secrets/fetch)$`)
+// its own run only: moves, suggestions, answers, secret fetches and the end of the schedule that
+// started it (scheduleEndAction).
+var runAgentRoute = regexp.MustCompile(`^/api/workflow-runs/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/(moves|suggestions|answers|answer-resolution|secrets/fetch|schedule/end)$`)
+
+// scheduleEndAction is a run's request to end the schedule that started it. It alone of the run
+// routes goes with the run's credential and container, which the server binds it to.
+const scheduleEndAction = "schedule/end"
+
+// scheduleRoutes is where the CLI's general schedule commands go. The socket serves none of them;
+// a CLI from before `schedule end`, or a saved instruction, still tries them, so the refusal says
+// what to do.
+const scheduleRoutes = "/api/workflow-schedules"
+
+const scheduleRefusal = "Nothing changed: a V2 run cannot delete, pause or change a schedule. " +
+	"To end the schedule that started this run, if its owner allows that, run: intelligence schedule end <schedule id>. " +
+	"If this container's CLI does not know that command, it is from before it: say in your result that the schedule still runs, and that its owner can end it at /schedules."
 
 // botTurnSockRoute is a container bot's agent socket's one family of routes: its own turn's
 // commands (`intelligence bot` inside the container), forwarded to /api/bot-turns/{id}/<action>
@@ -355,6 +369,10 @@ func (p agentProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.serverHealth(w, r)
 		return
 	}
+	if p.r.st.BotID == "" && (r.URL.Path == scheduleRoutes || strings.HasPrefix(r.URL.Path, scheduleRoutes+"/")) {
+		sockMessage(w, http.StatusForbidden, scheduleRefusal)
+		return
+	}
 	if r.Method != http.MethodPost || r.URL.RawQuery != "" || r.URL.RawPath != "" || path.Clean(r.URL.Path) != r.URL.Path {
 		sockMessage(w, http.StatusForbidden, "the run's agent socket serves only its git-credential and workflow-run routes")
 		return
@@ -405,6 +423,9 @@ func (p agentProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		target, body = r.URL.Path, bytes.NewReader(b)
 		if m[2] == "moves" {
 			stamp = movesStamped(b)
+		}
+		if m[2] == scheduleEndAction {
+			withRoot, withContainer = true, true
 		}
 	}
 	key, err := p.m.cfg.Key()

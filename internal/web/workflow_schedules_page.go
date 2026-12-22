@@ -27,6 +27,7 @@ type wsRow struct {
 	EverySeconds                                                                    *int
 	RunAt, NextFireAt, LastFiredAt, ApprovedAt                                      *time.Time
 	FiredCount                                                                      int
+	RunsMayEnd                                                                      bool
 	Live, Started, Skipped, Missed, Refused                                         int64
 }
 
@@ -36,7 +37,7 @@ func (r wsRow) Cadence() string { return schedule.CadenceText(r.Cron, r.EverySec
 func readWorkflowSchedules(ctx context.Context, p *pgxpool.Pool) ([]wsRow, error) {
 	rows, err := p.Query(ctx, `SELECT id::text, name, status, workflow_id::text, workflow_name, cron, timezone, every_seconds, run_at,
 		host, repo, overlap, next_fire_at, last_fired_at, fired_count, coalesce(last_outcome, ''), coalesce(last_run_id::text, ''),
-		coalesce(last_run_status, ''), live_runs, started, skipped, missed, refused, created_by, source, end_reason, approved_at
+		coalesce(last_run_status, ''), live_runs, started, skipped, missed, refused, created_by, source, end_reason, approved_at, runs_may_end
 		FROM workflow_schedule_status
 		ORDER BY CASE WHEN status = 'pending_approval' OR approved_at IS NULL AND status = 'paused' THEN 0 ELSE CASE status WHEN 'active' THEN 1 WHEN 'paused' THEN 2 ELSE 3 END END, next_fire_at NULLS LAST, name`)
 	if err != nil {
@@ -46,7 +47,7 @@ func readWorkflowSchedules(ctx context.Context, p *pgxpool.Pool) ([]wsRow, error
 		var s wsRow
 		err := r.Scan(&s.ID, &s.Name, &s.Status, &s.WorkflowID, &s.WorkflowName, &s.Cron, &s.Timezone, &s.EverySeconds, &s.RunAt,
 			&s.Host, &s.Repo, &s.Overlap, &s.NextFireAt, &s.LastFiredAt, &s.FiredCount, &s.LastOutcome, &s.LastRunID,
-			&s.LastRunStatus, &s.Live, &s.Started, &s.Skipped, &s.Missed, &s.Refused, &s.CreatedBy, &s.Source, &s.EndReason, &s.ApprovedAt)
+			&s.LastRunStatus, &s.Live, &s.Started, &s.Skipped, &s.Missed, &s.Refused, &s.CreatedBy, &s.Source, &s.EndReason, &s.ApprovedAt, &s.RunsMayEnd)
 		return s, err
 	})
 }
@@ -68,6 +69,25 @@ func readFirings(ctx context.Context, p *pgxpool.Pool, id string) ([]wsFiring, e
 		var f wsFiring
 		err := r.Scan(&f.Slot, &f.At, &f.Kind, &f.Outcome, &f.Reason, &f.RunID, &f.RunStatus, &f.Actor)
 		return f, err
+	})
+}
+
+// wsEndRequest is one run's requests to end the schedule, with one outcome.
+type wsEndRequest struct {
+	At                     time.Time
+	Outcome, Reason, RunID string
+	Attempts               int
+}
+
+func readEndRequests(ctx context.Context, p *pgxpool.Pool, id string) ([]wsEndRequest, error) {
+	rows, err := p.Query(ctx, `SELECT last_at, outcome, reason, run_id::text, attempts FROM workflow_schedule_end_requests
+		WHERE schedule_id = $1 ORDER BY last_at DESC, id DESC LIMIT 20`, id)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (wsEndRequest, error) {
+		var e wsEndRequest
+		return e, r.Scan(&e.At, &e.Outcome, &e.Reason, &e.RunID, &e.Attempts)
 	})
 }
 
@@ -137,6 +157,11 @@ func workflowSchedulePage(cfg Config, v viewer) http.HandlerFunc {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		endRequests, err := readEndRequests(r.Context(), v.pool, s.ID)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
 		workflows, hosts, repos, err := scheduleChoices(r.Context(), v.pool)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -149,7 +174,7 @@ func workflowSchedulePage(cfg Config, v viewer) http.HandlerFunc {
 			}
 		}
 		renderSchedules(w, "wfschedule", map[string]any{"Version": cfg.Version, "Now": cfg.Now(), "S": s, "WorkflowName": workflowName,
-			"Firings": firings, "Workflows": workflows, "Hosts": hosts, "Repos": repos, "Dictation": dictationPath(cfg)})
+			"Firings": firings, "EndRequests": endRequests, "Workflows": workflows, "Hosts": hosts, "Repos": repos, "Dictation": dictationPath(cfg)})
 	}
 }
 

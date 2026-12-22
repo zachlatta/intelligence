@@ -28,8 +28,8 @@ func TestAgentSocketForwardsOnlyThisRunsRoutes(t *testing.T) {
 		root    = "irt_rootcredentialxxxxxxxxxxxx"
 	)
 	type hit struct {
-		path, auth, runToken, agent string
-		body                        map[string]string
+		path, auth, runToken, agent, container string
+		body                                   map[string]string
 	}
 	var mu sync.Mutex
 	var hits []hit
@@ -39,7 +39,7 @@ func TestAgentSocketForwardsOnlyThisRunsRoutes(t *testing.T) {
 		_ = json.Unmarshal(b, &body)
 		mu.Lock()
 		hits = append(hits, hit{path: r.URL.Path, auth: r.Header.Get("Authorization"), runToken: r.Header.Get(runTokenHeader),
-			agent: r.Header.Get("X-Paseo-Agent-Id"), body: body})
+			agent: r.Header.Get("X-Paseo-Agent-Id"), container: r.Header.Get(ContainerHeader), body: body})
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{"ok":true}`)
@@ -72,6 +72,11 @@ func TestAgentSocketForwardsOnlyThisRunsRoutes(t *testing.T) {
 		{http.MethodPost, "/api/workflow-runs/" + runID + "/moves?x=1"},
 		{http.MethodPost, "/api/workflow-runs/" + runID + "/../" + other + "/moves"},
 		{http.MethodPost, "/api/workflow-runs/" + runID + "/cancel"},
+		{http.MethodPost, "/api/workflow-runs/" + other + "/schedule/end"},
+		{http.MethodPost, "/api/workflow-runs/" + runID + "/schedule/delete"},
+		{http.MethodDelete, "/api/workflow-schedules/" + other},
+		{http.MethodPost, "/api/workflow-schedules/" + other + "/pause"},
+		{http.MethodPost, "/api/workflow-schedules"},
 		{http.MethodPost, "/api/hosts/agents"},
 		{http.MethodPost, "/api/v2/run-credentials/gateway-tokens"},
 	} {
@@ -102,6 +107,14 @@ func TestAgentSocketForwardsOnlyThisRunsRoutes(t *testing.T) {
 	if gc.path != "/api/v2/run-credentials/git-credential" || gc.auth != "Bearer "+hostKey || gc.runToken != root ||
 		gc.body["container_id"] != r.st.Container || gc.body["path"] != "acme/app.git" {
 		t.Fatalf("git-credential was forwarded as %+v", gc)
+	}
+	// The end of the run's schedule goes with the run's credential and container; a move does not.
+	if code := send(http.MethodPost, "/api/workflow-runs/"+runID+"/schedule/end", `{"scheduleId":"`+other+`"}`); code != http.StatusOK {
+		t.Fatalf("schedule end: %d", code)
+	}
+	if e := hits[2]; e.path != "/api/workflow-runs/"+runID+"/schedule/end" || e.auth != "Bearer "+hostKey || e.runToken != root ||
+		e.container != r.st.Container || mv.container != "" {
+		t.Fatalf("schedule end was forwarded as %+v", e)
 	}
 }
 

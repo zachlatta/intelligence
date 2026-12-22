@@ -2,6 +2,8 @@ package workflow
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"strings"
 	"time"
 
@@ -55,4 +57,33 @@ func (e *Engine) StartScheduledRunTx(ctx context.Context, tx pgx.Tx, account int
 // once), as the other start paths do after their transaction.
 func (e *Engine) AfterScheduledStarts(ctx context.Context) {
 	e.sendFailureAlertsBestEffort(ctx)
+}
+
+// WorkflowIsV2Tx reports whether a run of the account's workflow started in tx is a V2 run. It
+// holds the workflow's row (as the start does), so the start that follows reads the same version.
+// A workflow that is gone is not V2: the start refuses it.
+func (e *Engine) WorkflowIsV2Tx(ctx context.Context, tx pgx.Tx, account int64, workflowID string) (bool, error) {
+	var def []byte
+	err := tx.QueryRow(ctx, `SELECT v.definition FROM workflows w JOIN workflow_versions v ON v.workflow_id = w.id AND v.version = w.version
+		WHERE w.id = $1 AND w.account_id = $2 AND w.deleted_at IS NULL FOR SHARE OF w`, workflowID, account).Scan(&def)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var d Definition
+	if err := json.Unmarshal(def, &d); err != nil {
+		return false, err
+	}
+	return d.normalized().IsV2(), nil
+}
+
+// RecordScheduleEndTx adds to run's history that it ended the schedule that started it.
+func (e *Engine) RecordScheduleEndTx(ctx context.Context, tx pgx.Tx, account int64, runID, schedule, why string) error {
+	text := "Ended its schedule “" + schedule + "”"
+	if why != "" {
+		text += ": " + why
+	}
+	return e.event(ctx, tx, run{ID: runID, Account: account}, "schedule_ended", nil, nil, text)
 }

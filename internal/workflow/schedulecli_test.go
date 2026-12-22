@@ -144,6 +144,15 @@ func TestScheduleCLIActionsAndReads(t *testing.T) {
 			t.Errorf("update body %+v: want only every and input", cs[0].body)
 		}
 	}
+	for arg, want := range map[string]bool{"--runs-may-end": true, "--runs-may-end=false": false} {
+		if code, _, errText := run("update", id, arg); code != 0 {
+			t.Fatalf("update %s: exit %d: %s", arg, code, errText)
+		}
+		cs := calls()
+		if b := cs[len(cs)-1].body; len(b) != 1 || b["runsMayEnd"] != want {
+			t.Errorf("update %s sent %+v", arg, b)
+		}
+	}
 	if code, _, errText := run("resume", id); code != 1 || !strings.Contains(errText, "approval") {
 		t.Errorf("refused resume: exit %d %q", code, errText)
 	}

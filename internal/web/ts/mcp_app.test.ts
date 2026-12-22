@@ -965,11 +965,12 @@ describe("mcp review app", () => {
     });
 
     test("M5/M6/M7/M8/M9/M10/M11: schedule tz+overlap+single end date, embed fallback, bot self-update, no UUIDs in Read, too-large diff, decided subject, readError blocks Read/Approve", async () => {
-      // M5: schedule shows timezone, single end date, and non-default overlap
+      // M5: schedule shows timezone, single end date, runs_may_end, and non-default overlap
       let h = start(() => sqlResult({
         id: SCHEDULE, name: "Morning", workflow_name: "Digest", status: "pending_approval",
         cron: "0 8 * * *", timezone: "America/Los_Angeles", host: "host-1", overlap: "queue",
         expires_at: "2026-12-30T16:00:00Z", input: "Check", asker_name: "Zoë", version_us: "100",
+        runs_may_end: true,
       }), ORIGIN, {}, chatHost);
       await settle();
       h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: SCHEDULE, scheduleURL: `${ORIGIN}/schedules/${SCHEDULE}` } } });
@@ -979,7 +980,10 @@ describe("mcp review app", () => {
       expect(sVis.match(/until /g)?.length ?? 0).toBe(1);
       click("read");
       await settle();
-      expect(document.querySelector("[data-whole]")?.textContent).toContain("Queue behind running");
+      const whole = document.querySelector("[data-whole]")?.textContent ?? "";
+      expect(whole).toContain("Queue behind running");
+      expect(whole).toContain("its V2 runs may end it");
+      expect(document.querySelector(".card-details")?.textContent).toContain("its V2 runs may end it");
       host?.deliver({ jsonrpc: "2.0", id: 999, method: "ui/resource-teardown", params: {} });
       await env?.cleanup();
 

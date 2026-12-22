@@ -362,7 +362,7 @@ FROM workflow_prefills WHERE proposal_id = '$ID' AND target_kind = 'proposal' AN
 ORDER BY created_at DESC, id LIMIT 1`;
   var SCHEDULE_SQL = `SELECT /* mcp-app:schedule */ s.id, s.name, s.status, s.approved_at, w.name AS workflow_name,
        s.cron, s.timezone, s.every_seconds, s.run_at, s.host, s.repo, s.input, s.overlap, s.max_runs,
-       s.expires_at, s.next_fire_at, s.created_by, s.updated_by, s.source, s.end_reason,
+       s.expires_at, s.next_fire_at, s.created_by, s.updated_by, s.source, s.end_reason, s.runs_may_end,
        floor(extract(epoch from s.updated_at) * 1000000)::bigint::text AS version_us,
        coalesce(
          (SELECT o.name FROM bots o WHERE o.id = k.bot_id),
@@ -1481,6 +1481,8 @@ WHERE t.id = '$ID' LIMIT 1`;
       facts.push(["Computer", compactComputer(str(d.host)) + (str(d.repo) ? " · " + str(d.repo) : "")]);
       const limits = [str(d.max_runs) ? "at most " + str(d.max_runs) + " runs" : "", exp ? "until " + exp : ""].filter(Boolean).join(" · ");
       facts.push(["Limit", limits || "No end date"]);
+      if (d.runs_may_end === true)
+        facts.push(["Ending", "its V2 runs may end it"]);
       const overlap = str(d.overlap);
       if (overlap === "queue")
         facts.push(["Overlap", "Queue behind running"]);
@@ -1754,6 +1756,8 @@ WHERE t.id = '$ID' LIMIT 1`;
       renderPrefill(inner);
     } else if (t.kind === "schedule") {
       field(meta, "Schedule", t.id);
+      if (d.runs_may_end === true)
+        field(meta, "Ending", "its V2 runs may end it");
       if (str(d.overlap))
         field(meta, "Overlap", str(d.overlap));
       if (str(d.created_by))
@@ -2196,6 +2200,8 @@ WHERE t.id = '$ID' LIMIT 1`;
       field(meta, "Repo", str(d.repo));
       const limits = [str(d.max_runs) ? "at most " + str(d.max_runs) + " runs" : "", str(d.expires_at) ? "until " + new Date(str(d.expires_at)).toLocaleString() : ""];
       field(meta, "Limit", limits.filter(Boolean).join(" · "));
+      if (d.runs_may_end === true)
+        field(meta, "Ending", "its V2 runs may end it");
       const by = str(d.updated_by) && str(d.updated_by) !== str(d.created_by) ? str(d.created_by) + " · changed by " + str(d.updated_by) : str(d.created_by);
       field(meta, "From", by);
     } else {

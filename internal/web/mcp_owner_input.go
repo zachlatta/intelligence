@@ -30,7 +30,7 @@ ORDER BY r.updated_at DESC, r.id DESC LIMIT 50`
 // ownerInputSchedulesSQL lists the workflow schedules waiting for the owner's approval: made or
 // changed with a host key (pending_approval), or staged paused and never approved.
 const ownerInputSchedulesSQL = `SELECT s.id, s.name, s.status, s.workflow_name, s.cron, s.timezone, s.every_seconds, s.run_at,
-       s.host, s.created_by, s.source
+       s.host, s.created_by, s.source, s.runs_may_end
 FROM workflow_schedule_status s
 WHERE s.status = 'pending_approval' OR (s.status = 'paused' AND s.approved_at IS NULL)
 ORDER BY s.name, s.id LIMIT 50`

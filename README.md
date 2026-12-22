@@ -72,12 +72,14 @@ One binary, with these commands:
   comes and goes, or not (Hosts that come and go, below). `intelligence hosts archive <host>` and
   `unarchive <host>` put an old host away and bring it back (Archived hosts, below). It reaches the server with the host's
   key, so an agent on any enrolled host runs it unattended.
-- `intelligence schedule ls|show|create|update|pause|resume|run|delete`: workflow schedules
+- `intelligence schedule ls|show|create|update|pause|resume|run|delete|end`: workflow schedules
   (Workflow schedules, below). `create --workflow <id or name> --name <name> --input <text>|@<file>|-`
   with `--cron '<expr>' [--tz <zone>]`, `--every <duration>` or `--at <RFC 3339>`, and optionally
   `--host`, `--repo`, `--provider/--model/--thinking`, `--overlap`, `--catch-up`, `--max-runs`,
-  `--expires-at` or `--expires-in`. It reaches the server with the host's key: what it makes or
-  changes waits for approval in a browser; pause and delete take effect at once.
+  `--expires-at` or `--expires-in`, and `--runs-may-end`. It reaches the server with the host's key:
+  what it makes or changes waits for approval in a browser; pause and delete take effect at once.
+  `end <id> [--why <text>]` works only inside a V2 run, for the schedule that started it (Ending
+  from a run, below).
 - `intelligence sandbox exec -- <cli> [args]`: the Paseo provider-command wrapper hosts set up for the
   retired per-session Docker sandboxes still name; it readies the agent's broker login
   (`INTELLIGENCE_CREDENTIALS_DIR`), in gateway mode points an agent in a workflow run's workspace at
@@ -204,8 +206,11 @@ The hierarchy is hosts > workspaces > agents:
   policy, limits, status and next slot), `workflow_schedule_firings` (each slot it fired, skipped,
   missed or was refused, and the run it started; manual runs too) and the view
   `workflow_schedule_status` (each schedule with its workflow, newest firing, newest run and
-  counts). `workflow_runs.schedule_id` names the schedule that started a run. Workflow schedules,
-  below.
+  counts). `workflow_runs.schedule_id` names the schedule that started a run.
+  `workflow_schedules.revision` is the schedule's version and
+  `workflow_schedule_firings.schedule_revision` the one a slot fired;
+  `workflow_schedule_end_requests` has every V2 run's request to end its schedule, granted or
+  refused. Workflow schedules, below.
 - `workflows` (`variant_of`: the workflow a model variant follows, Model variants below), `workflow_versions` (every saved definition, including `apiTrigger`), `workflow_api_keys` (scoped API keys
   for API-triggered workflows: name, prefix, SHA-256 hash, creation, last-used and revocation
   times; account-isolated by RLS), `workflow_runs` (including `api_key_id`, `idempotency_key` and
@@ -2991,8 +2996,9 @@ per schedule) and starts each run as any workflow run starts, through the run qu
 host capacity and failed run alerts. So a schedule outlives a host, and runs on whichever host the
 workflow (or the schedule's `host`, `auto` for any connected host with the repository) names when
 its slot comes. A run records its schedule in `workflow_runs.schedule_id`, takes the schedule's
-name as its title, and its input ends with a line naming the schedule and the command that ends
-it, so the agent can stop it when its work is done.
+name as its title, and its input ends with a line naming the schedule and how to end it, so the
+agent can stop it when its work is done: a V1 run with `intelligence schedule delete`, a V2 run as
+Ending from a run (below) says.
 
 - **Cadence.** One of a five-field cron expression in an IANA time zone (`timezone`, UTC by
   default; names, ranges, steps and `@daily`-style macros; a slot in a spring-forward gap runs an
@@ -3021,10 +3027,55 @@ it, so the agent can stop it when its work is done.
 `"thinking"`, `"overlap"`, `"catchUp"`, `"maxRuns"`, `"expiresAt"`, `"source"`, `"paused"`) makes
 one: `201 {"id", "status", "nextFireAt"}`. `PUT /api/workflow-schedules/{id}` changes the fields it
 names (`"maxRuns": 0` and `"expiresAt": ""` clear them; a cadence field replaces the cadence; a new `"cron"` keeps the schedule's `"timezone"` unless it names one, `"timezone"` alone moves a cron schedule, and `"every"` or `"at"` clears it),
-`DELETE` deletes it (its runs stay), and `POST .../pause`, `.../resume`, `.../approve` (browser
+`"runsMayEnd"` lets its V2 runs end it, `DELETE` deletes it (its runs stay), and `POST .../pause`, `.../resume`, `.../approve` (browser
 only) and `.../run` (a run now, outside the cadence: `201 {"runId"}`) act on it. Each takes a
 signed-in browser session or a host's bearer key. `/schedules` lists them above the Paseo daemon
 schedules.
+
+#### Ending from a run
+
+A V1 run has its host's key, so it can pause or delete any schedule of the account. A V2 run has no
+host key, and its agent socket serves none of the schedule routes. It has one action instead:
+`intelligence schedule end <id> [--why <text>]` ends the schedule whose slot started it
+(`internal/schedule/end.go`). The schedule becomes `ended` (with the run and its reason in
+`end_reason`), no later slot starts a run, and the run, the schedule, its firings and its runs all
+stay. It cannot delete, make, change, pause, resume or run a schedule.
+
+- **Permission.** `runs_may_end` (**let a V2 run this schedule started end it** on the schedule's
+  form, `"runsMayEnd"`, `--runs-may-end`) is off unless set, and off for every schedule from before
+  it. It is part of the schedule the owner approves: set in a browser it holds at once; set with a
+  host key the whole schedule waits for approval, and the schedules list, its page and the inline
+  approval panel all show it.
+- **Binding.** `POST /api/workflow-runs/{id}/schedule/end` with `{"scheduleId", "why"}` takes the host
+  key with the run's own run credential and container, which only the host's agent socket adds. The
+  server then locks the schedule and the run and checks that the run is live on that host; that the
+  container, its generation and its credential are the run's current ones; that exactly one firing
+  names the run, by a slot (not run now); that the schedule named is that firing's; and that the
+  schedule is approved, allows it and is still the version that fired. Missing or ambiguous evidence
+  is a refusal.
+- **Versions.** A database trigger counts `workflow_schedules.revision`: every edit, approval, pause
+  and resume makes a new version; a firing and an end do not. So a run from before an edit, or from
+  before the owner allowed it, is refused (`schedule_changed`), and so is one that ended a schedule
+  the owner has since resumed. A firing from before versions were kept has none (`unknown_version`).
+- **Races and retries.** An end and a slot take the schedule's row in turn. A slot that fires first
+  keeps its run (the answer names it, and it goes on); after the end none fires. It is one
+  transaction, so a failure leaves the schedule firing and asking again is safe. A repeated request
+  changes nothing and says so, as does one for a schedule that had ended some other way.
+- **Record.** Every request of an authenticated run is in `workflow_schedule_end_requests` (`ended`,
+  `already_ended` or `refused`, with a code, the reason, the run's host, container generation and
+  credential id, and how often it asked) and on the schedule's page; the run's history says it ended
+  its schedule. A request that does not authenticate (401 or 403) leaves no row.
+- **What a V2 run is told.** Allowed: the `end` command, and that an instruction to delete or pause
+  the schedule means it. Not allowed, or started by hand: not to try, and to say so in its result.
+- **Saved instructions.** A schedule's own input may still say `intelligence schedule delete <id>`.
+  Inside a V2 run that command ends the schedule, under the same checks, and says that it did not
+  delete it; `pause` is refused and names `end`. On a V1 host both do what they always did.
+- **Older CLIs.** A container keeps the CLI it was started with. One from before `end` does not know
+  the command, and its `delete` still sends the general request: the socket refuses it (403), says
+  that nothing changed and what to do, and the command exits 1. An older host client or server
+  refuses `end` too. In each case the schedule goes on, and its owner ends it.
+- **Not supported.** A retry or follow-up of a scheduled run, a run started by hand and a bot's turn
+  end no schedule. To end one for good before its next slot, its owner pauses or deletes it.
 
 ### Diffs
 
@@ -3301,6 +3352,8 @@ a V2 container toggle in the Trigger panel. A V2 workflow's runs start only when
   with `intelligence workflow project <url>` (or `none`) through the agent socket. A URL restarts
   the run in the next container generation, which clones it; `none` starts the orchestrator in the
   finder's container's home.
+- **Its schedule.** A run a workflow schedule started may end that schedule, if its owner allows it, and
+  can do nothing else to any schedule (Workflow schedules, Ending from a run).
 - **Moves and the end.** Moves come through the container's agent socket as in V1. Each `next`,
   `back` and `skip` checkpoints the container, and the end of the run (succeeded, failed or
   canceled; an orchestrator's `fail` too, where V1 keeps the workspace) removes it after a last

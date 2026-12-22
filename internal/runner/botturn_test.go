@@ -126,7 +126,8 @@ func TestABotTurnContainerIsBoundToItsTurn(t *testing.T) {
 	}
 	before := len(calls)
 	for _, p := range []string{"/v2/bot-turns/" + otherTurn + "/reply", "/v2/bot-turns/" + otherTurn + "/goals", "/v2/bot-turns/" + botTurnRun + "/finish",
-		"/api/workflow-runs/" + botTurnRun + "/moves", gitCredentialRoute, "/v2/bot-turns/" + botTurnRun + "/../" + otherTurn + "/reply",
+		"/api/workflow-runs/" + botTurnRun + "/moves", "/api/workflow-runs/" + botTurnRun + "/schedule/end",
+		"/api/workflow-schedules/" + otherTurn + "/pause", gitCredentialRoute, "/v2/bot-turns/" + botTurnRun + "/../" + otherTurn + "/reply",
 		"/v2/bot-turns/" + botTurnRun + "/runs/" + otherTurn + "/merge", "/v2/bot-turns/" + botTurnRun + "/workflows/x/runs",
 		"/v2/bot-turns/" + botTurnRun + "/agent-session/claim"} {
 		if code := post(p); code != http.StatusForbidden {

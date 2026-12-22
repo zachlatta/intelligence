@@ -92,6 +92,9 @@
       thinking: field(form, "thinking"),
       overlap: field(form, "overlap") || "skip"
     };
+    const mayEnd = form.elements.namedItem("runsMayEnd");
+    if (mayEnd instanceof HTMLInputElement)
+      body.runsMayEnd = mayEnd.checked;
     const cadence = form.querySelector("[name=cadence]:checked")?.value ?? "cron";
     if (cadence === "every")
       body.every = field(form, "every");

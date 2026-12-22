@@ -1,5 +1,13 @@
 [
   {
+    "id": "schedule-end-by-run",
+    "released": "2026-12-23",
+    "title": "Schedules: a V2 run can end its own schedule",
+    "summary": "A run in a V2 container can now stop the schedule that started it once its work is done, if you allow it. Tick \"let a V2 run this schedule started end it\" on a schedule's page (/schedules); it is off until you do. The schedule then shows as ended with the run's reason, and keeps its history. The page also lists each run that asked to end it, refused ones included. Older instructions that say to delete the schedule end it instead. V1 runs work as before.",
+    "media": "schedule-end-by-run.png",
+    "mediaAlt": "A schedule's page on a local instance with throwaway data: the schedule Release watch is marked ended with the reason its run gave, its two firings are kept, and the table Asked to end it lists a run that ended it and an earlier run that was refused."
+  },
+  {
     "id": "bots-instant-live-status",
     "released": "2026-12-23",
     "title": "Bots: chats open at once, and the header says what your bot is doing",

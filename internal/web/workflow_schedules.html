@@ -27,7 +27,7 @@
   {{range .WorkflowSchedules}}
   <tr>
     <td><a class="sched-name" href="/schedules/{{.ID}}">{{.Name}}</a> {{template "wsstatus" .Status}}
-      <div class="meta sched-meta">{{.WorkflowName}} · {{template "wsplace" .}}{{if ne .Overlap "skip"}} · overlap {{.Overlap}}{{end}}</div>
+      <div class="meta sched-meta">{{.WorkflowName}} · {{template "wsplace" .}}{{if ne .Overlap "skip"}} · overlap {{.Overlap}}{{end}}{{if .RunsMayEnd}} · its V2 runs may end it{{end}}</div>
       {{if eq .Status "ended"}}<div class="meta">{{.EndReason}}</div>{{end}}</td>
     <td class="when-col" data-label="When">{{.Cadence}}{{if .Timezone}}<div class="meta">{{.Timezone}}</div>{{end}}</td>
     <td class="when-col" data-label="Next">{{with .NextFireAt}}{{until $.Now .}}<div class="meta">{{at . "weekday"}}</div>{{else}}<span class="meta">—</span>{{end}}</td>
@@ -102,6 +102,7 @@
     <div><label for="ws-expires">Until <span class="meta">(optional)</span></label>
       <input id="ws-expires" name="expiresAt" type="datetime-local" data-utc="{{with .S}}{{with .ExpiresAt}}{{rfc3339 .}}{{end}}{{end}}"></div>
   </div>
+  <label class="check"><input type="checkbox" id="ws-runsmayend" name="runsMayEnd"{{if .S}}{{if .S.RunsMayEnd}} checked{{end}}{{end}}> let a V2 run this schedule started end it, when its work is done</label>
   </fieldset>
 {{end}}
 
@@ -123,6 +124,7 @@
     <dt>Catch-up</dt><dd>a slot up to {{.S.CatchUpText}} late still runs</dd>
     {{with .S.MaxRuns}}<dt>Limit</dt><dd>{{$.S.FiredCount}} of {{.}} runs</dd>{{end}}
     {{with .S.ExpiresAt}}<dt>Until</dt><dd>{{at . "weekday"}}</dd>{{end}}
+    <dt>Ending</dt><dd>{{if .S.RunsMayEnd}}a V2 run it started may end this schedule{{else}}its V2 runs may not end it{{end}}</dd>
     {{if eq .S.Status "ended"}}<dt>Ended</dt><dd>{{.S.EndReason}}</dd>{{end}}
     <dt>Made</dt><dd>by {{.S.CreatedBy}} {{ago .Now .S.CreatedAt}}{{if .S.Source}} · from <span class="mono">{{.S.Source}}</span>{{end}}{{with .S.ApprovedAt}} · approved by {{$.S.ApprovedBy}} {{ago $.Now .}}{{end}}</dd>
     <dt>ID</dt><dd class="mono">{{.S.ID}}</dd>
@@ -145,6 +147,22 @@
   </tbody>
 </table></div>
 {{else}}<p class="empty-state">No slot has come yet.</p>{{end}}
+
+{{if .EndRequests}}
+<h2 class="section-title" id="end-requests">Asked to end it</h2>
+<div class="table-wrap"><table class="table">
+  <thead><tr><th>When</th><th>What happened</th><th>Run</th></tr></thead>
+  <tbody>
+  {{range .EndRequests}}
+  <tr>
+    <td>{{agoAt $.Now .At}}{{if gt .Attempts 1}}<div class="meta">asked {{.Attempts}} times</div>{{end}}</td>
+    <td>{{if eq .Outcome "refused"}}<span class="badge red">refused</span>{{else if eq .Outcome "ended"}}<span class="badge green">ended it</span>{{else}}<span class="badge">had already ended</span>{{end}}<div class="meta">{{localText .Reason}}</div></td>
+    <td><a href="/workflow-runs/{{.RunID}}">run</a></td>
+  </tr>
+  {{end}}
+  </tbody>
+</table></div>
+{{end}}
 
 <h2 class="section-title">Edit</h2>
 <form id="ws-edit" class="card form" data-ws-form="update" data-schedule="{{.S.ID}}"{{if .Dictation}} data-dictation="{{.Dictation}}"{{end}}>

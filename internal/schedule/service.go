@@ -60,7 +60,8 @@ const (
 type Error struct {
 	Status int
 	Msg    string
-	Stale  bool // ApproveSeen's refusal: the schedule changed since the approver read it
+	Stale  bool   // ApproveSeen's refusal: the schedule changed since the approver read it
+	Code   string // EndFromRun's refusal, as workflow_schedule_end_requests.code records it
 }
 
 func (e *Error) Error() string { return e.Msg }
@@ -107,8 +108,9 @@ type Spec struct {
 	CatchUp    string     `json:"catchUp,omitempty"`  // how late a slot may fire; default 1h
 	MaxRuns    *int       `json:"maxRuns,omitempty"`
 	ExpiresAt  *time.Time `json:"expiresAt,omitempty"`
-	Source     string     `json:"source,omitempty"` // where it came from, such as paseo:<host>:<id>
-	Paused     bool       `json:"paused,omitempty"` // make it paused
+	Source     string     `json:"source,omitempty"`     // where it came from, such as paseo:<host>:<id>
+	Paused     bool       `json:"paused,omitempty"`     // make it paused
+	RunsMayEnd bool       `json:"runsMayEnd,omitempty"` // its V2 runs may end it (EndFromRun)
 }
 
 // Patch changes a schedule (PUT /api/workflow-schedules/{id}): each field given replaces the
@@ -131,6 +133,7 @@ type Patch struct {
 	MaxRuns    *int       `json:"maxRuns,omitempty"`
 	ExpiresAt  *string    `json:"expiresAt,omitempty"`
 	Source     *string    `json:"source,omitempty"`
+	RunsMayEnd *bool      `json:"runsMayEnd,omitempty"`
 }
 
 // Schedule is a workflow_schedules row; exactly one of Cron, EverySeconds and RunAt is set.
@@ -167,19 +170,21 @@ type Schedule struct {
 	Source         string     `json:"source"`
 	CreatedAt      time.Time  `json:"createdAt"`
 	UpdatedAt      time.Time  `json:"updatedAt"`
+	RunsMayEnd     bool       `json:"runsMayEnd"`
+	Revision       int        `json:"revision"` // counted by the database (workflow_schedules_count_revision)
 }
 
 const scheduleColumns = `id::text, account_id, workflow_id::text, name, input, host, repo, orchestrator_provider, orchestrator_model,
 	orchestrator_thinking, cron, timezone, every_seconds, run_at, overlap, catch_up_seconds, max_runs, expires_at, status,
 	next_fire_at, fired_count, last_fired_at, paused_at, ended_at, end_reason, created_by, updated_by, approved_at,
-	approved_by, source, created_at, updated_at`
+	approved_by, source, created_at, updated_at, runs_may_end, revision`
 
 func scanSchedule(row pgx.Row) (Schedule, error) {
 	var s Schedule
 	err := row.Scan(&s.ID, &s.Account, &s.WorkflowID, &s.Name, &s.Input, &s.Host, &s.Repo, &s.Provider, &s.Model,
 		&s.Thinking, &s.Cron, &s.Timezone, &s.EverySeconds, &s.RunAt, &s.Overlap, &s.CatchUpSeconds, &s.MaxRuns, &s.ExpiresAt,
 		&s.Status, &s.NextFireAt, &s.FiredCount, &s.LastFiredAt, &s.PausedAt, &s.EndedAt, &s.EndReason, &s.CreatedBy,
-		&s.UpdatedBy, &s.ApprovedAt, &s.ApprovedBy, &s.Source, &s.CreatedAt, &s.UpdatedAt)
+		&s.UpdatedBy, &s.ApprovedAt, &s.ApprovedBy, &s.Source, &s.CreatedAt, &s.UpdatedAt, &s.RunsMayEnd, &s.Revision)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return s, ErrNotFound
 	}
@@ -497,6 +502,7 @@ func (s *Service) Create(ctx context.Context, account int64, actor Actor, spec S
 		Timezone: strings.TrimSpace(spec.Timezone), RunAt: spec.At, Overlap: strings.TrimSpace(spec.Overlap),
 		CatchUpSeconds: int(DefaultCatchUp / time.Second), MaxRuns: spec.MaxRuns, ExpiresAt: spec.ExpiresAt,
 		Source: strings.TrimSpace(spec.Source), CreatedBy: actor.label(), UpdatedBy: actor.label(), CreatedAt: now,
+		RunsMayEnd: spec.RunsMayEnd,
 	}
 	if strings.TrimSpace(spec.Every) != "" {
 		d, err := parseDuration("every", spec.Every, MinEvery, 0)
@@ -536,12 +542,12 @@ func (s *Service) Create(ctx context.Context, account int64, actor Actor, spec S
 		}
 		return tx.QueryRow(ctx, `INSERT INTO workflow_schedules (account_id, workflow_id, name, input, host, repo, orchestrator_provider,
 			orchestrator_model, orchestrator_thinking, cron, timezone, every_seconds, run_at, overlap, catch_up_seconds, max_runs, expires_at,
-			status, next_fire_at, paused_at, ended_at, end_reason, created_by, updated_by, approved_at, approved_by, source, created_at, updated_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $23, $24, $25, $26, $27, $27)
+			status, next_fire_at, paused_at, ended_at, end_reason, created_by, updated_by, approved_at, approved_by, source, created_at, updated_at, runs_may_end)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $23, $24, $25, $26, $27, $27, $28)
 			RETURNING id::text`,
 			account, sc.WorkflowID, sc.Name, sc.Input, sc.Host, sc.Repo, sc.Provider, sc.Model, sc.Thinking, sc.Cron, sc.Timezone,
 			sc.EverySeconds, sc.RunAt, sc.Overlap, sc.CatchUpSeconds, sc.MaxRuns, sc.ExpiresAt, sc.Status, sc.NextFireAt, sc.PausedAt,
-			sc.EndedAt, sc.EndReason, sc.CreatedBy, sc.ApprovedAt, sc.ApprovedBy, sc.Source, now).Scan(&id)
+			sc.EndedAt, sc.EndReason, sc.CreatedBy, sc.ApprovedAt, sc.ApprovedBy, sc.Source, now, sc.RunsMayEnd).Scan(&id)
 	})
 	return id, err
 }
@@ -559,12 +565,12 @@ func save(ctx context.Context, tx pgx.Tx, sc Schedule, now time.Time) error {
 		orchestrator_provider = $7, orchestrator_model = $8, orchestrator_thinking = $9, cron = $10, timezone = $11, every_seconds = $12,
 		run_at = $13, overlap = $14, catch_up_seconds = $15, max_runs = $16, expires_at = $17, status = $18, next_fire_at = $19,
 		paused_at = $20, ended_at = $21, end_reason = $22, updated_by = $23, approved_at = $24, approved_by = $25, source = $26,
-		fired_count = $27, last_fired_at = $28, updated_at = $29
+		fired_count = $27, last_fired_at = $28, updated_at = $29, runs_may_end = $30
 		WHERE id = $1`,
 		sc.ID, sc.WorkflowID, sc.Name, sc.Input, sc.Host, sc.Repo, sc.Provider, sc.Model, sc.Thinking, sc.Cron, sc.Timezone,
 		sc.EverySeconds, sc.RunAt, sc.Overlap, sc.CatchUpSeconds, sc.MaxRuns, sc.ExpiresAt, sc.Status, sc.NextFireAt,
 		sc.PausedAt, sc.EndedAt, sc.EndReason, sc.UpdatedBy, sc.ApprovedAt, sc.ApprovedBy, sc.Source, sc.FiredCount,
-		sc.LastFiredAt, now)
+		sc.LastFiredAt, now, sc.RunsMayEnd)
 	return err
 }
 
@@ -602,6 +608,9 @@ func (s *Service) Update(ctx context.Context, account int64, actor Actor, id str
 		set(&sc.Thinking, p.Thinking)
 		set(&sc.Overlap, p.Overlap)
 		set(&sc.Source, p.Source)
+		if p.RunsMayEnd != nil {
+			sc.RunsMayEnd = *p.RunsMayEnd
+		}
 		if p.Cron != nil || p.Every != nil || p.At != nil {
 			// A new cron keeps the zone the schedule had (a cron one's); only leaving cron clears it.
 			zone := sc.Timezone
@@ -810,17 +819,34 @@ func liveRuns(ctx context.Context, tx pgx.Tx, schedule string) ([]liveRun, error
 	})
 }
 
-// runInput is what a scheduled run is told: the schedule's input, then where it came from.
-func runInput(sc Schedule, slot time.Time) string {
+// runInput is what a scheduled run is told: the schedule's input, then where it came from and how
+// the schedule is ended. A V1 run has its host's key and deletes it. A V2 run has only EndFromRun,
+// if the owner allows it and a slot (not run now) started the run; the schedule's own input may
+// still say delete, from before, so a V2 run is told what that means there.
+func runInput(sc Schedule, slot time.Time, kind string, v2 bool) string {
 	zone := time.UTC
 	if sc.Timezone != "" {
 		if loc, err := time.LoadLocation(sc.Timezone); err == nil {
 			zone = loc
 		}
 	}
-	return strings.TrimRight(sc.Input, "\n") + fmt.Sprintf("\n\n---\nScheduled run of “%s” (Intelligence schedule %s), slot %s. "+
-		"It runs unattended on a schedule; to end the schedule, run: intelligence schedule delete %s",
-		sc.Name, sc.ID, slot.In(zone).Format(time.RFC3339), sc.ID)
+	text := strings.TrimRight(sc.Input, "\n") + fmt.Sprintf("\n\n---\nScheduled run of “%s” (Intelligence schedule %s), slot %s. ",
+		sc.Name, sc.ID, slot.In(zone).Format(time.RFC3339))
+	switch {
+	case !v2:
+		return text + "It runs unattended on a schedule; to end the schedule, run: intelligence schedule delete " + sc.ID
+	case kind != "scheduled":
+		return text + "It was started by hand (run now), so it cannot end, pause or delete the schedule. " +
+			"If anything above says to, do not try: say in your result that the schedule's owner can, at /schedules/" + sc.ID
+	case !sc.RunsMayEnd:
+		return text + "It runs unattended on a schedule. The schedule's owner has not allowed its runs to end it. " +
+			"If anything above says to end, pause or delete it, do not try: say in your result that it should end, " +
+			"and that the owner can end it, or allow its runs to, at /schedules/" + sc.ID
+	}
+	return text + "It runs unattended on a schedule; to end the schedule, run: intelligence schedule end " + sc.ID + " --why '<reason>'. " +
+		"That stops its later slots and keeps this run, the schedule and its history. This run cannot delete or pause a schedule: " +
+		"if anything above says to delete or pause this one when the work is done, run that end command instead. " +
+		"The schedule has ended only when the command says so; if it is refused or not known, say in your result that the schedule still runs."
 }
 
 // start starts sc's run in a savepoint of tx and records its firing. A refusal by the engine is
@@ -828,9 +854,12 @@ func runInput(sc Schedule, slot time.Time) string {
 func (s *Service) start(ctx context.Context, tx pgx.Tx, sc Schedule, slot, now time.Time, kind, actor string, deps []string, note string) (run string, refused error, err error) {
 	spCtx, commitPushes := s.Engine.CollectPushes(ctx)
 	err = pgx.BeginFunc(spCtx, tx, func(sp pgx.Tx) error {
-		var startErr error
+		v2, startErr := s.Engine.WorkflowIsV2Tx(spCtx, sp, sc.Account, sc.WorkflowID)
+		if startErr != nil {
+			return startErr
+		}
 		run, startErr = s.Engine.StartScheduledRunTx(spCtx, sp, sc.Account, workflow.ScheduledRun{
-			ScheduleID: sc.ID, WorkflowID: sc.WorkflowID, Title: sc.Name, Input: runInput(sc, slot), Host: sc.Host, Repo: sc.Repo,
+			ScheduleID: sc.ID, WorkflowID: sc.WorkflowID, Title: sc.Name, Input: runInput(sc, slot, kind, v2), Host: sc.Host, Repo: sc.Repo,
 			Override:  workflow.OrchestratorOverride{Provider: sc.Provider, Model: sc.Model, Thinking: sc.Thinking},
 			DependsOn: deps, RequestedAt: slot,
 		})
@@ -849,8 +878,8 @@ func (s *Service) start(ctx context.Context, tx pgx.Tx, sc Schedule, slot, now t
 		commitPushes()
 		runID = &run
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO workflow_schedule_firings (schedule_id, account_id, slot, kind, outcome, run_id, reason, actor, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`, sc.ID, sc.Account, slot, kind, outcome, runID, reason, actor, now)
+	_, err = tx.Exec(ctx, `INSERT INTO workflow_schedule_firings (schedule_id, account_id, slot, kind, outcome, run_id, reason, actor, created_at, schedule_revision)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`, sc.ID, sc.Account, slot, kind, outcome, runID, reason, actor, now, sc.Revision)
 	return run, refused, err
 }
 
