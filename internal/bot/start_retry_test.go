@@ -597,6 +597,23 @@ func TestHistoryMarksMessagesNobodyAnswered(t *testing.T) {
 	}
 }
 
+// What the owner canceled is not offered to the next agent as still wanting an answer.
+func TestHistorySaysToLeaveACanceledMessage(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	f.bot(f.ann, "chief")
+	m := f.post("chief", "Send the invitations")
+	if _, err := f.s.CancelTurn(f.ctx, f.ann, owner, "chief", m.TurnID); err != nil {
+		t.Fatal(err)
+	}
+	f.post("chief", "What is next?")
+	f.pass()
+	p := startArgs(t, f.commands(hostclient.BotTurnStartKind)[0]).Prompt
+	if !strings.Contains(p, "; its turn was canceled: leave it, unless asked for it again]\nSend the invitations") {
+		t.Fatalf("prompt = %q", p)
+	}
+}
+
 // containerBot is ann's container bot "boxed", with a container host and an image to run on.
 func (f *engineFixture) containerBot(t *testing.T) {
 	t.Helper()

@@ -69,7 +69,7 @@ COMMENT ON TABLE bot_start_outages IS
 COMMENT ON COLUMN bot_start_outages.told_at IS
     'When an alert named the bot; null: another bot''s alert covers it, or it has started since';
 COMMENT ON COLUMN bot_start_outages.passed_at IS
-    'When a turn of the account first started after that: the account''s outage is over. Null: it goes on';
+    'When a turn of the account first started, or a gate that had been failing ran, after that: the account''s outage is over. Null: it goes on';
 COMMENT ON COLUMN bot_start_outages.seen_at IS
     'When the bot was last found unable to start (kept to the hour); a row two days stale is removed';
 ALTER TABLE bot_start_outages ENABLE ROW LEVEL SECURITY;

@@ -5332,7 +5332,7 @@ turn settling asks for the next as soon as it is due:
   turn's whole prompt (what a new agent gets: a first turn, a restart, a model switch, a host move
   or a container turn) ends with `## Recent conversation history`: the thread's newest 16 messages other
   than the turn's own, oldest first, within 16 KiB (each cut to 4,000 characters), each one whose
-  turn failed or was canceled marked `NOT ANSWERED`; a warm agent
+  turn failed marked `NOT ANSWERED`, and one whose turn was canceled marked to be left; a warm agent
   gets the turn alone, as it has them. The turn itself names the messages that went unanswered since
   the thread's last succeeded turn, without their files.
 - **Reconciling.** A running turn ends as soon as its agent is `idle` after it replied or kept

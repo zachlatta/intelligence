@@ -1367,7 +1367,8 @@ func (e *Engine) sweep(ctx context.Context) error {
 			UNION ALL SELECT gate_command_id FROM bot_routine_firings WHERE status = 'gating' AND gate_command_id IS NOT NULL
 			UNION ALL SELECT steer_command_id FROM bot_messages WHERE steer_command_id IS NOT NULL AND steered_at IS NULL)
 		AND (c.status IN ('succeeded', 'failed', 'expired') OR c.expires_at <= $1)
-		OR c.status = 'succeeded' AND c.id IN (SELECT command_id FROM bot_turn_replaced_starts WHERE settled_at IS NULL) LIMIT 500`, e.Store.now())
+		UNION ALL SELECT c.id::text FROM bot_turn_replaced_starts r JOIN commands c ON c.id = r.command_id
+			WHERE r.settled_at IS NULL AND c.status = 'succeeded' LIMIT 500`, e.Store.now())
 	if err != nil {
 		return err
 	}

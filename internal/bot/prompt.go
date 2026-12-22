@@ -441,7 +441,7 @@ func historyMark(m Message) string {
 	case TurnFailed:
 		return "; NOT ANSWERED: its turn failed"
 	case TurnCanceled:
-		return "; NOT ANSWERED: its turn was canceled"
+		return "; its turn was canceled: leave it, unless asked for it again"
 	case TurnQueued:
 		return "; not answered yet: a turn of its own will, leave it"
 	}
