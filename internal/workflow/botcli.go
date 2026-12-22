@@ -35,8 +35,8 @@ Change, as an agent with an agent approval token (INTELLIGENCE_AGENT_TOKEN, --to
       [--emoji <emoji>] [--role <text>] [--primary=true|false] [--template blank|chief-of-staff|monitor]
       [--runtime paseo|container] [--host <host>] [--repo <path>] [--repo-url <host/owner/name>]
       [--notify-policy all|important|urgent_only|none]                               (needs create; primary also needs bot_edit)
-      A model group (its token, name or id: read model_groups) gives each turn the group's best eligible
-      model as it starts; a fixed --provider/--model given too is its fallback. With --prefer-model it is the
+      A model group (its token, name or id: read model_groups) gives each new session the group's best
+      eligible model, kept while it can run; a fixed --provider/--model given too is its fallback. With --prefer-model it is the
       other way round: the fixed model runs whenever it can and the group is its backup (--bg-prefer-model
       for the background). The background (routines) follows the foreground unless given its own.
   intelligence bot update <bot> [--name <name>] [--emoji <emoji>] [--role <text>] [--primary=true|false]

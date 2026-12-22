@@ -172,7 +172,8 @@ type Bot struct {
 	BGModel    string `json:"bgModel"`
 	BGThinking string `json:"bgThinking"`
 	// ModelGroupID is the model group (model_groups) its foreground turns take their model from,
-	// chosen as each turn starts; "" for the fixed Provider/Model, which is otherwise the fallback.
+	// chosen as a session starts and kept while it can run; "" for the fixed Provider/Model, which is
+	// otherwise the fallback.
 	ModelGroupID string `json:"modelGroupId"`
 	ModelGroup   string `json:"modelGroup"` // the group's name
 	// BGModelGroupID is ModelGroupID for background (routine) turns.

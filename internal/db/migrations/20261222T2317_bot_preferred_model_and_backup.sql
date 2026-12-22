@@ -15,6 +15,11 @@ ALTER TABLE bots
     ADD CONSTRAINT bots_prefer_model CHECK (NOT prefer_model OR (model_group_id IS NOT NULL AND provider <> '' AND model <> '')),
     ADD CONSTRAINT bots_bg_prefer_model CHECK (NOT bg_prefer_model OR (bg_model_group_id IS NOT NULL AND bg_provider <> '' AND bg_model <> ''));
 
+COMMENT ON COLUMN bots.provider IS 'Foreground model provider for chat turns (claude, codex, ...); with model_group_id, the fallback when the group has nothing eligible (the first choice with prefer_model), or empty';
+COMMENT ON COLUMN bots.model IS 'Foreground model for chat turns; with model_group_id, the fallback (the first choice with prefer_model) or empty';
+COMMENT ON COLUMN bots.bg_provider IS 'Background model provider for routines and heartbeats; with bg_model_group_id, the fallback (the first choice with bg_prefer_model) or empty';
+COMMENT ON COLUMN bots.bg_model IS 'Background model for routines and heartbeats; with bg_model_group_id, the fallback (the first choice with bg_prefer_model) or empty';
+COMMENT ON COLUMN bots.model_group_id IS 'model_groups.id its foreground (chat) turns take their provider, model and thinking from, chosen when a session starts and kept while it can run; NULL for the fixed provider/model';
 COMMENT ON COLUMN bots.prefer_model IS 'With both provider/model and model_group_id: true runs provider/model whenever it can and the group only as its backup; false asks the group first, provider/model being the fallback';
 COMMENT ON COLUMN bots.bg_prefer_model IS 'prefer_model for background (routine) turns: bg_provider/bg_model and bg_model_group_id';
 COMMENT ON COLUMN bots.model_changed_at IS 'When someone last changed the foreground model settings (provider, model, thinking, model_group_id or prefer_model); a session whose last turn began before then chooses its model again; NULL for not since this was recorded';
@@ -24,7 +29,7 @@ ALTER TABLE bot_turns
     ADD COLUMN backup_for text NOT NULL DEFAULT '';
 
 COMMENT ON COLUMN bot_turns.backup_for IS 'What this turn''s provider/model stood in for, when it ran on the bot''s backup: the preferred provider/model that could not run, or for a bot that asks its group first, the name of the group that had nothing eligible; empty otherwise';
-COMMENT ON COLUMN bot_turns.model_group_id IS 'The model group its provider/model/thinking came from; NULL for a fixed model';
+COMMENT ON COLUMN bot_turns.model_group_id IS 'The model group asked for its provider/model/thinking when it started (also when that had nothing eligible and the fixed model ran), or that the model it kept from its session came from; NULL for a fixed model run without asking';
 COMMENT ON COLUMN bot_turns.model_suggestion_id IS 'The workflow_model_suggestions row its model group answered with (its candidates and why); NULL for a fixed model, or one kept from its session''s last turn without asking the group again';
 
 CREATE OR REPLACE VIEW bot_status WITH (security_invoker = true) AS

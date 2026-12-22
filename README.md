@@ -5410,7 +5410,7 @@ turn settling asks for the next as soon as it is due:
   cannot start (below). A bot's own `host` is kept whatever it reports. A turn that waits
   for a host asks nothing. The warm agent carries over only while the chosen provider and model
   stay the same. `bot_turns` records the `runtime`, `provider`,
-  `model`, `thinking`, `model_group_id` (when the model is the group's), `model_suggestion_id` (when the group was asked), `start_command_id`,
+  `model`, `thinking`, `model_group_id` (when the group was asked, or the kept model came from it), `model_suggestion_id` (when the group was asked), `start_command_id`,
   `workspace_id` and whether it `reused_agent`.
 - **A turn that cannot start** (`internal/bot/start_retry.go`) is delayed, not lost, and its work is
   never done twice. When it is certain that no agent got the turn, it goes back to `queued` with
