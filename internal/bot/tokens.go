@@ -24,6 +24,7 @@ const (
 	ActionBotThread        = "bot_thread"
 	ActionBotRoutineRun    = "bot_routine_run"
 	ActionBotTurnCancel    = "bot_turn_cancel"
+	ActionBotTurnRetry     = "bot_turn_retry"
 	// ActionBotGateTest runs a routine's saved gate command once to see what it says (TestGate).
 	ActionBotGateTest = "bot_gate_test"
 	// ActionBotGateTestCommand runs a gate command of the caller's own once: as much as adding a
@@ -48,6 +49,7 @@ var TokenGrants = map[string][]string{
 	ActionBotThread:          {"launch", "input"},
 	ActionBotRoutineRun:      {"launch", "input"},
 	ActionBotTurnCancel:      {"launch", "input"},
+	ActionBotTurnRetry:       {"launch", "input"},
 	ActionBotGateTest:        {"launch", "input"},
 	ActionBotGateTestCommand: {"create", "bot_edit"},
 }

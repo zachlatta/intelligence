@@ -88,6 +88,7 @@ func (l ContainerLauncher) StartTurn(ctx context.Context, tx pgx.Tx, s StartSpec
 	if err != nil {
 		return Dispatch{}, err
 	}
+	spec.Generation = s.Failures
 	// Each turn has a container of its own: no warm agent carries over.
 	s.Args.ReuseAgentID, s.Args.Container = "", spec
 	return enqueue(ctx, tx, host, hostclient.BotTurnStartKind, s.Args, containerStartTTL, s.Now)

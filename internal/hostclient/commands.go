@@ -236,6 +236,7 @@ type CommandResult struct {
 	Readiness            *ReadinessReport    `json:"readiness,omitempty"`      // devbox_check_readiness: structured gate report
 	RunContainer         *RunContainerResult `json:"runContainer,omitempty"`   // run_container_*: what it did
 	Reused               bool                `json:"reused,omitempty"`         // bot_turn_start: it continued the bot's warm agent
+	NotStarted           bool                `json:"notStarted,omitempty"`     // bot_turn_start failed, and certainly no agent got the turn
 	BotFiles             *BotFilesResult     `json:"botFiles,omitempty"`       // bot_workspace_collect: what changed (bots.go)
 	Gate                 *BotGateResult      `json:"gate,omitempty"`           // bot_gate_run: the gate's verdict (bots.go)
 }
@@ -475,7 +476,7 @@ func checkCommandText(v any) error {
 func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, error) {
 	parsed, err := ParseCommand(cmd.Kind, cmd.Args)
 	if err != nil {
-		return CommandResult{}, err
+		return CommandResult{NotStarted: cmd.Kind == BotTurnStartKind}, err
 	}
 	if a, ok := parsed.(ReadGitFileArgs); ok {
 		content, err := ReadGitFile(ctx, a)
@@ -1100,7 +1101,11 @@ func (r *Runner) run(ctx context.Context, cmd Command) CommandUpdate {
 		now = r.Now
 	}
 	if !cmd.ExpiresAt.IsZero() && now().After(cmd.ExpiresAt) {
-		return CommandUpdate{ID: cmd.ID, Status: CommandFailed, Error: "expired before the host could start it"}
+		u := CommandUpdate{ID: cmd.ID, Status: CommandFailed, Error: "expired before the host could start it"}
+		if cmd.Kind == BotTurnStartKind {
+			u.Result = json.RawMessage(`{"notStarted":true}`)
+		}
+		return u
 	}
 	_ = r.Report(ctx, CommandUpdate{ID: cmd.ID, Status: CommandRunning}) // progress only: the result is what must arrive
 	timeout := r.Timeout

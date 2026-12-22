@@ -30,7 +30,7 @@ import {
   toolSummary,
   type BotFormValues,
 } from "./bots/logic.ts";
-import type { BotGateTest, BotStreamMessage, BotStreamState } from "./api/types.gen.ts";
+import type { BotGateTest, BotStreamMessage, BotStreamStart, BotStreamState } from "./api/types.gen.ts";
 
 // bots/logic.ts: the bot pages' request bodies, SQL and chat bookkeeping; bots/chat.ts: the live
 // chat fed by GET /api/bots/{id}/stream; bots/inspector.ts: tabs and the routine form.
@@ -312,6 +312,52 @@ describe("chat", () => {
     expect(links.length).toBe(1);
     expect(links[0]?.getAttribute("href")).toBe("/hosts/host-1/agents/a-0");
     expect(links[0]?.textContent).toBe("Transcript");
+  });
+
+  const start = (extra: Partial<BotStreamStart> = {}): BotStreamStart => ({
+    turnId: "t-1", kind: "message", routineName: "", retrying: false, retryAt: null, reason: "no model was available",
+    detail: "could not start: No eligible model", uncertain: false, canRetry: true, createdAt: "2026-12-20T12:00:00Z", ...extra,
+  });
+  const statuses = (): string[] => [...document.querySelectorAll(".msg-start")].map((e) => e.textContent?.replace(/\s+/g, " ").trim() ?? "");
+
+  test("a message whose turn cannot start says why under it, and whether it is being retried", () => {
+    es().emit("starts", { starts: [start({ retrying: true, canRetry: false, retryAt: "2026-12-20T12:05:00Z" })] });
+    expect(statuses()).toEqual([]); // its message is on its way
+    es().emit("message", { ...msg(6, "user", "<p>one</p>"), turnId: "t-1" }, "v1:6");
+    es().emit("message", { ...msg(7, "user", "<p>two</p>"), turnId: "t-1" }, "v1:7");
+    const line = document.querySelector('[data-message-id="7"] .msg-start') as HTMLElement; // once, under its last message
+    expect(statuses()).toHaveLength(1);
+    expect(line.textContent).toContain("Not answered yet: no model was available. Trying again at");
+    expect(line.title).toBe("could not start: No eligible model");
+    expect(line.querySelector("time")?.getAttribute("datetime")).toBe("2026-12-20T12:05:00Z");
+    expect(line.querySelector("button")).toBeNull();
+    es().emit("starts", { starts: [] }); // it started
+    expect(statuses()).toEqual([]);
+  });
+
+  test("a message given up on has a Retry button that retries its turn", async () => {
+    es().emit("message", { ...msg(6, "user", "<p>one</p>"), turnId: "t-1" }, "v1:6");
+    es().emit("starts", { starts: [start()] });
+    expect(statuses()).toEqual(["Not answered: no model was available. Retry"]);
+    (document.querySelector(".msg-start button") as HTMLButtonElement).click();
+    await new Promise((r) => setTimeout(r, 0));
+    const post = fetched.find((f) => f.url.endsWith("/retry"));
+    expect(post?.url).toBe("/api/bots/b-1/turns/t-1/retry");
+    expect(post?.init.method).toBe("POST");
+    es().emit("starts", { starts: [start({ retrying: true, canRetry: false })] });
+    expect(statuses()).toEqual(["Not answered yet: no model was available. Trying again now."]);
+    es().emit("starts", { starts: [start({ uncertain: true })] });
+    expect(statuses()[0]).toContain("It may have started, so it was not tried again by itself");
+  });
+
+  test("a routine's run that could not start is a notice of its own, among the messages by time", () => {
+    es().emit("message", { ...msg(6, "user", "<p>later</p>"), createdAt: "2026-12-20T13:00:00Z" }, "v1:6");
+    es().emit("starts", { starts: [start({ kind: "routine", routineName: "Reminder", createdAt: "2026-12-20T12:30:00Z" })] });
+    const notice = document.querySelector(".msg.system.start-notice") as HTMLElement;
+    expect(notice.textContent).toContain("Reminder did not run: no model was available.");
+    expect((notice.nextElementSibling as HTMLElement).dataset.messageId).toBe("6");
+    es().emit("starts", { starts: [] });
+    expect(document.querySelector(".start-notice")).toBeNull();
   });
 
   test("the round Send button dims while the box is empty, and Stop stands in for it while a turn runs", () => {

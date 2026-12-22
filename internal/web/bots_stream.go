@@ -465,6 +465,8 @@ func readBotTurns(ctx context.Context, v viewer, thread string, limit int) ([]bo
 //
 //   - bot: the bot's turn state (botStreamState), first and whenever it changes;
 //   - turns: the thread's newest turns (botStreamTurns), first and whenever they change;
+//   - starts: its turns that could not start, being retried or given up on (botStreamStarts), first
+//     and whenever they change;
 //   - message: each of the thread's messages (botStreamMessage), oldest first: its newest
 //     botStreamTail, or those after ?after_event_id= or Last-Event-ID;
 //   - blocks: the running turn's agent's transcript as rendered blocks (runStreamBlocks), from the
@@ -572,6 +574,7 @@ type botPageStreamer struct {
 	state    botStreamState
 	sent     bool // state was sent
 	turns    []botStreamTurn
+	starts   string           // the starts last sent, as JSON
 	cardKeys map[int64]string // messageID -> fingerprint of card IDs already sent
 	allCards bool             // ?cards=all: the first refresh sends the recent cards too
 
@@ -611,6 +614,20 @@ func (s *botPageStreamer) refresh(first bool) error {
 	if first || !slices.EqualFunc(turns, s.turns, sameBotTurn) {
 		s.turns = turns
 		if err := s.send("turns", "", botStreamTurns{Turns: turns}); err != nil {
+			return err
+		}
+	}
+	starts, err := readBotStarts(s.ctx, s.v, s.ref.Thread)
+	if err != nil {
+		return err
+	}
+	b, err := json.Marshal(starts)
+	if err != nil {
+		return err
+	}
+	if first || string(b) != s.starts {
+		s.starts = string(b)
+		if err := s.send("starts", "", botStreamStarts{Starts: starts}); err != nil {
 			return err
 		}
 	}

@@ -704,14 +704,14 @@ func (c *Client) request(ctx context.Context, msg map[string]any, out any) error
 	}
 	msg["requestId"] = id
 	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("%s: %w", msg["type"], err)
+		return notSent(fmt.Errorf("%s: %w", msg["type"], err))
 	}
 	ch := make(chan reply, 1)
 	c.mu.Lock()
 	if c.err != nil {
 		err := c.err
 		c.mu.Unlock()
-		return fmt.Errorf("paseo connection closed: %w", err)
+		return notSent(fmt.Errorf("paseo connection closed: %w", err))
 	}
 	c.pending[id] = ch
 	c.mu.Unlock()
@@ -804,7 +804,7 @@ func (c *Client) read() {
 				}
 			}
 		case "rpc_error":
-			c.answer(head.RequestID, reply{err: errors.New(head.Error)})
+			c.answer(head.RequestID, reply{err: refused(errors.New(head.Error))})
 		default:
 			if head.RequestID != "" {
 				c.answer(head.RequestID, reply{payload: m.Message.Payload})

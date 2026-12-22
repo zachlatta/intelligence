@@ -11,7 +11,7 @@ import (
 
 // A gate that fails in any way (a nonzero exit, a failed or expired command, no verdict, a verdict
 // from a host too old to say it was valid JSON) fails closed: the firing is gate_failed with why,
-// no turn is queued, and the routine counts it toward its pause.
+// no turn is queued, and the routine counts it toward its pause, unless the gate never ran at all.
 func TestEngineFailsGatesClosed(t *testing.T) {
 	t.Parallel()
 	for _, c := range []struct {
@@ -45,6 +45,7 @@ func TestEngineFailsGatesClosed(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			ran := c.gate != nil
 			for round := range 2 {
 				f.clock.Add(16 * time.Minute)
 				f.pass()
@@ -67,10 +68,13 @@ func TestEngineFailsGatesClosed(t *testing.T) {
 						t.Fatalf("round %d: reason %q lacks %q", round, reason, w)
 					}
 				}
-				var failures int
+				var failures, counted int
+				if ran {
+					counted = round + 1
+				}
 				var rstatus string
 				if err := f.d.Owner.QueryRow(f.ctx, `SELECT consecutive_failures, status FROM bot_routines WHERE id = $1`, r.ID).
-					Scan(&failures, &rstatus); err != nil || failures != round+1 {
+					Scan(&failures, &rstatus); err != nil || failures != counted {
 					t.Fatalf("round %d: consecutive_failures %d (%v)", round, failures, err)
 				}
 				f.pass()
@@ -79,7 +83,14 @@ func TestEngineFailsGatesClosed(t *testing.T) {
 				}
 			}
 			var rstatus, why string
-			if err := f.d.Owner.QueryRow(f.ctx, `SELECT status, status_reason FROM bot_routines WHERE id = $1`, r.ID).Scan(&rstatus, &why); err != nil ||
+			err = f.d.Owner.QueryRow(f.ctx, `SELECT status, status_reason FROM bot_routines WHERE id = $1`, r.ID).Scan(&rstatus, &why)
+			if !ran {
+				if err != nil || rstatus != RoutineActive {
+					t.Fatalf("a gate that never ran paused its routine: %s %q (%v)", rstatus, why, err)
+				}
+				return
+			}
+			if err != nil ||
 				rstatus != RoutineAutoPaused || !strings.Contains(why, "2 failed") {
 				t.Fatalf("routine %s %q (%v)", rstatus, why, err)
 			}

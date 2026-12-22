@@ -188,18 +188,18 @@ func TestEngineModelGroupWithNothingEligible(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.pass()
-	if turn, _ := f.turn(m.TurnID); turn.Status != TurnFailed || !strings.Contains(turn.Error, "Quota exhausted") {
+	if turn, _ := f.turn(m.TurnID); turn.Status != TurnQueued || turn.StartRetryAt == nil || !strings.Contains(turn.Error, "Quota exhausted") {
 		t.Fatalf("no-model turn = %+v", turn)
 	}
 
 	// An engine without the suggestion engine cannot run a group-only bot either.
 	f.e.Models = nil
-	m, err = f.s.PostMessage(f.ctx, f.ann, owner, "grouped", "", "Again")
+	m, err = f.s.PostMessage(f.ctx, f.ann, owner, "grouped", "", "Again") // tries the waiting turn now
 	if err != nil {
 		t.Fatal(err)
 	}
 	f.pass()
-	if turn, _ := f.turn(m.TurnID); turn.Status != TurnFailed || !strings.Contains(turn.Error, "model group") {
+	if turn, _ := f.turn(m.TurnID); turn.Status != TurnQueued || turn.StartRetryAt == nil || !strings.Contains(turn.Error, "model group") {
 		t.Fatalf("unwired turn = %+v", turn)
 	}
 }

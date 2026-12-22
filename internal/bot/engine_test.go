@@ -2,6 +2,7 @@ package bot
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -357,7 +358,10 @@ func TestEngineAutoPausesARoutineAfterFailuresAndSaysSo(t *testing.T) {
 		if len(starts) != i+1 {
 			t.Fatalf("round %d: starts = %d", i, len(starts))
 		}
-		f.finish(starts[i].ID, hostclient.CommandFailed, nil, "Unknown provider: claude")
+		f.finish(starts[i].ID, hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-bot", AgentID: fmt.Sprintf("agent-%d", i)}, "")
+		f.agent(fmt.Sprintf("agent-%d", i), "error", 1, "")
+		f.pass()
+		f.landCollects()
 	}
 	var status, reason string
 	var failures int
@@ -367,7 +371,7 @@ func TestEngineAutoPausesARoutineAfterFailuresAndSaysSo(t *testing.T) {
 	}
 	var turnErr string
 	if err := f.d.Owner.QueryRow(f.ctx, `SELECT error FROM bot_turns WHERE routine_id = $1 ORDER BY created_at LIMIT 1`, r.ID).Scan(&turnErr); err != nil ||
-		!strings.Contains(turnErr, "Unknown provider") {
+		!strings.Contains(turnErr, "its agent error") {
 		t.Fatalf("turn error %q (%v)", turnErr, err)
 	}
 	if n := f.count(`SELECT count(*) FROM notification_events WHERE kind = 'bot_routine_paused' AND account_id = $1`, f.ann); n != 1 {
@@ -388,7 +392,7 @@ func TestEngineAutoPausesARoutineAfterFailuresAndSaysSo(t *testing.T) {
 	f.clock.Add(time.Hour)
 	f.pass()
 	gates := f.commands(hostclient.BotGateRunKind)
-	f.finish(gates[0].ID, hostclient.CommandFailed, nil, "gate command timed out after 30s")
+	f.finish(gates[0].ID, hostclient.CommandSucceeded, hostclient.CommandResult{Gate: &hostclient.BotGateResult{ExitCode: -1, Error: "gate command timed out after 30s"}}, "")
 	if err := f.d.Owner.QueryRow(f.ctx, `SELECT status FROM bot_routines WHERE id = $1`, g.ID).Scan(&status); err != nil || status != RoutineAutoPaused {
 		t.Fatalf("gated routine %s (%v)", status, err)
 	}
@@ -472,10 +476,10 @@ func TestEngineRuntimesAndHosts(t *testing.T) {
 		t.Fatalf("bob's turn = %+v, want it on his own host", turn)
 	}
 
-	// A start that expires fails its turn.
+	// A start that no host took is tried again.
 	f.clock.Add(startTTL + time.Minute)
 	f.pass()
-	if turn, _ := f.s.GetTurn(f.ctx, f.bob, mb.TurnID); turn.Status != TurnFailed || !strings.Contains(turn.Error, "expired") {
+	if turn, _ := f.s.GetTurn(f.ctx, f.bob, mb.TurnID); turn.Status != TurnQueued || turn.StartFailures != 1 || !strings.Contains(turn.Error, "expired") {
 		t.Fatalf("expired start = %+v", turn)
 	}
 }

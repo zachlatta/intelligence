@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"math"
 	"strings"
 	"sync"
 	"time"
@@ -61,6 +60,7 @@ type Dispatch struct {
 // choice depends on the host); a launcher calls it, in tx, before it queues the start.
 type StartSpec struct {
 	Account   int64
+	Failures  int // the turn's earlier starts that failed: each start of a container has its own
 	Bot       Bot
 	Now       time.Time
 	ReuseHost string
@@ -411,10 +411,12 @@ const blocksNextTurn = `(a.status IN ('starting', 'running')
 	OR a.status IN ('succeeded', 'failed') AND (a.collect_command_id IS NOT NULL AND a.collected_at IS NULL
 		OR a.settled_at IS NULL AND a.agent_id <> '' AND a.finished_at > $now::timestamptz - interval '1 day'))`
 
-// dispatch starts the oldest queued turn of each active bot that nothing blocks (blocksNextTurn).
+// dispatch starts the oldest queued turn of each active bot that nothing blocks (blocksNextTurn). A
+// turn whose start failed is left out until its next try is due, so it holds up no other.
 func (e *Engine) dispatch(ctx context.Context) error {
 	rows, err := e.Store.DB.Query(ctx, `SELECT DISTINCT ON (t.bot_id) t.id::text, t.account_id FROM bot_turns t JOIN bots b ON b.id = t.bot_id
 		WHERE t.status = 'queued' AND b.status = 'active' AND b.deleted_at IS NULL
+		  AND (t.start_retry_at IS NULL OR t.start_retry_at <= $2)
 		  AND NOT EXISTS (SELECT 1 FROM bot_turns a WHERE a.bot_id = t.bot_id AND `+strings.ReplaceAll(blocksNextTurn, "$now", "$2")+`)
 		ORDER BY t.bot_id, t.created_at, t.id LIMIT $1`, engineBatch, e.Store.now())
 	if err != nil {
@@ -451,7 +453,9 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 	return e.inTx(ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) {
 		var botID, gateSum string
 		var gateData []byte
-		if err := tx.QueryRow(ctx, `SELECT bot_id::text, gate_summary, gate_data FROM bot_turns WHERE id = $1`, id).Scan(&botID, &gateSum, &gateData); err != nil {
+		var scheduled bool
+		if err := tx.QueryRow(ctx, `SELECT bot_id::text, gate_summary, gate_data, created_by = 'scheduler' FROM bot_turns WHERE id = $1`, id).
+			Scan(&botID, &gateSum, &gateData, &scheduled); err != nil {
 			return nil, err
 		}
 		b, err := loadBot(ctx, tx, account, botID, true) // serializes starts of one bot
@@ -459,7 +463,7 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 			return nil, err
 		}
 		t, err := lockTurn(ctx, tx, account, id)
-		if err != nil || t.Status != TurnQueued || b.Status != StatusActive {
+		if err != nil || t.Status != TurnQueued || b.Status != StatusActive || t.StartRetryAt != nil && t.StartRetryAt.After(now) {
 			return nil, err
 		}
 		var busy bool
@@ -467,7 +471,7 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 			b.ID, now).Scan(&busy); err != nil || busy {
 			return nil, err
 		}
-		in := PromptInput{Bot: b, Turn: t, Files: map[string]string{}, GateSum: gateSum, GateData: gateData}
+		in := PromptInput{Bot: b, Turn: t, Files: map[string]string{}, GateSum: gateSum, GateData: gateData, Scheduled: scheduled, Now: now}
 		if b.Primary {
 			rrows, err := tx.Query(ctx, `SELECT slug, name, role, status, is_primary, coalesce(active_turn_status, ''), active_routines
 				FROM bot_status WHERE account_id = $1 AND deleted_at IS NULL ORDER BY is_primary DESC, lower(name), slug`, account)
@@ -516,7 +520,7 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 			}
 			// A new agent knows nothing of the thread: its prompt carries the thread's recent
 			// conversation (a warm agent gets the turn prompt alone, and has it already).
-			if in.History, err = threadHistory(ctx, tx, t.ThreadID, in.Messages); err != nil {
+			if in.History, err = threadHistory(ctx, tx, t); err != nil {
 				return nil, err
 			}
 		}
@@ -570,6 +574,29 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 			}
 		}
 		args.Mode = paseo.UnattendedMode(args.Provider)
+		// The warm agent a turn continues: a chat turn, its thread's last chat turn's (so a routine,
+		// on another model or not, never takes a thread's agent away from it); a routine sharing the
+		// bot's session, the bot's last turn's.
+		var prevAgent, prevHost, prevProvider, prevModel string
+		warm := `SELECT agent_id, host, provider, model FROM bot_turns
+			WHERE bot_id = $1 AND agent_id <> '' AND status = 'succeeded' AND NOT isolated_session AND runtime = $2
+			ORDER BY finished_at DESC LIMIT 1`
+		warmArgs := []any{b.ID, b.Runtime}
+		if t.Kind == "message" || t.Kind == "goal" {
+			warm = `SELECT agent_id, host, provider, model FROM bot_turns
+				WHERE bot_id = $1 AND thread_id = $3 AND kind IN ('message', 'goal') AND agent_id <> '' AND status = 'succeeded' AND NOT isolated_session AND runtime = $2
+				ORDER BY finished_at DESC LIMIT 1`
+			warmArgs = append(warmArgs, t.ThreadID)
+		}
+		err = tx.QueryRow(ctx, warm, warmArgs...).Scan(&prevAgent, &prevHost, &prevProvider, &prevModel)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return nil, err
+		}
+		if t.Kind == "message" || t.Kind == "goal" {
+			if in.Missed, err = missedMessages(ctx, tx, t.ThreadID, prevAgent, in.History); err != nil {
+				return nil, err
+			}
+		}
 		in.Provider = args.Provider
 		system, turn := BuildPrompt(in)
 		args.Prompt, args.TurnPrompt = system+"\n"+turn, turn
@@ -599,28 +626,10 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 		}
 		system, _ = BuildPrompt(in)
 		args.Prompt = system + "\n" + turn
-		// The warm agent a turn continues: a chat turn, its thread's last chat turn's (so a routine,
-		// on another model or not, never takes a thread's agent away from it); a routine sharing the
-		// bot's session, the bot's last turn's.
-		var prevAgent, prevHost, prevProvider, prevModel string
-		warm := `SELECT agent_id, host, provider, model FROM bot_turns
-			WHERE bot_id = $1 AND agent_id <> '' AND status = 'succeeded' AND NOT isolated_session AND runtime = $2
-			ORDER BY finished_at DESC LIMIT 1`
-		warmArgs := []any{b.ID, b.Runtime}
-		if t.Kind == "message" || t.Kind == "goal" {
-			warm = `SELECT agent_id, host, provider, model FROM bot_turns
-				WHERE bot_id = $1 AND thread_id = $3 AND kind IN ('message', 'goal') AND agent_id <> '' AND status = 'succeeded' AND NOT isolated_session AND runtime = $2
-				ORDER BY finished_at DESC LIMIT 1`
-			warmArgs = append(warmArgs, t.ThreadID)
-		}
-		err = tx.QueryRow(ctx, warm, warmArgs...).Scan(&prevAgent, &prevHost, &prevProvider, &prevModel)
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			return nil, err
-		}
 		if !args.IsolatedSession && prevAgent != "" && prevProvider == args.Provider && prevModel == args.Model {
 			args.ReuseAgentID = prevAgent
 		}
-		spec := StartSpec{Account: account, Bot: b, Now: now, ReuseHost: prevHost, Args: &args}
+		spec := StartSpec{Account: account, Failures: t.StartFailures, Bot: b, Now: now, ReuseHost: prevHost, Args: &args}
 		var groupRef, suggestionRef any
 		if group != "" {
 			groupRef = group
@@ -655,12 +664,13 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 		case errors.Is(err, ErrNoHost):
 			return nil, nil // stays queued until a host connects
 		case errors.As(err, &be):
-			p, ferr := failTurnTx(ctx, tx, account, t.ID, "could not start: "+be.Msg, now)
+			// Nothing was queued. What this server lacks (501) no retry brings.
+			p, ferr := startFailedTx(ctx, tx, account, t.ID, startFailure{why: be.Msg, certain: true, permanent: be.Status == 501}, now)
 			return addPending(nil, p), ferr
 		case err != nil:
 			var bad *fleet.BadCommandError
 			if errors.As(err, &bad) {
-				p, ferr := failTurnTx(ctx, tx, account, t.ID, "could not start: "+bad.Error(), now)
+				p, ferr := startFailedTx(ctx, tx, account, t.ID, startFailure{why: bad.Error(), certain: true, permanent: true}, now)
 				return addPending(nil, p), ferr
 			}
 			return nil, err
@@ -675,7 +685,7 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 		baseJSON, _ := json.Marshal(base)
 		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET status = 'starting', host = $2, runtime = $3, provider = $4, model = $5, thinking = $6,
 				isolated_session = $7, start_command_id = $8, base_files = $9, transcript_seq = $10, started_at = $11,
-				model_group_id = $12, model_suggestion_id = $13
+				model_group_id = $12, model_suggestion_id = $13, start_retry_at = NULL, error = ''
 			WHERE id = $1`, t.ID, d.Host, b.Runtime, args.Provider, args.Model, args.Thinking, args.IsolatedSession, d.CommandID, baseJSON, seq, now,
 			groupRef, suggestionRef); err != nil {
 			return nil, err
@@ -721,26 +731,44 @@ func (e *Engine) pickGroupModel(ctx context.Context, tx pgx.Tx, account int64, b
 	return choice.SuggestionID, &Error{Status: 409, Msg: choice.Message}
 }
 
-// threadHistory is the thread's messages before the turn's new ones (msgs), oldest first: at most
-// historyMessages of them, within historyBudget (clipHistory).
-func threadHistory(ctx context.Context, tx pgx.Tx, thread string, msgs []Message) ([]Message, error) {
-	before := int64(math.MaxInt64)
-	for _, m := range msgs {
-		before = min(before, m.ID)
-	}
-	rows, err := tx.Query(ctx, `SELECT * FROM (SELECT id, role, origin_class, author, body, created_at FROM bot_messages
-			WHERE thread_id = $1 AND id < $2 ORDER BY id DESC LIMIT $3) m ORDER BY id`, thread, before, historyMessages)
+// threadHistory is the thread's messages other than turn's new ones, oldest first: at most
+// historyMessages of them, within historyBudget (clipHistory). A turn that waited to start has
+// later ones there too. Each user message whose turn did not answer it says what became of that
+// turn.
+func threadHistory(ctx context.Context, tx pgx.Tx, turn Turn) ([]Message, error) {
+	rows, err := tx.Query(ctx, `SELECT * FROM (SELECT m.id, m.role, m.origin_class, m.author, m.body, m.created_at,
+				CASE WHEN m.role = 'user' AND NOT t.replied AND t.status IN ('failed', 'canceled', 'queued') THEN t.status ELSE '' END, coalesce(t.agent_id, '')
+			FROM bot_messages m LEFT JOIN bot_turns t ON t.id = m.turn_id
+			WHERE m.thread_id = $1 AND m.turn_id IS DISTINCT FROM $2::uuid ORDER BY m.id DESC LIMIT $3) m ORDER BY id`, turn.ThreadID, turn.ID, historyMessages)
 	if err != nil {
 		return nil, err
 	}
 	hist, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (Message, error) {
 		var m Message
-		return m, r.Scan(&m.ID, &m.Role, &m.Origin, &m.Author, &m.Body, &m.CreatedAt)
+		return m, r.Scan(&m.ID, &m.Role, &m.Origin, &m.Author, &m.Body, &m.CreatedAt, &m.turnStatus, &m.turnAgent)
 	})
 	if err != nil {
 		return nil, err
 	}
 	return clipHistory(hist), nil
+}
+
+// missedMessages are those of history whose turn failed without answering them since the thread's
+// last succeeded turn, but for the ones agent (the thread's warm agent) had itself: a warm agent
+// gets the turn prompt alone, so it names them there.
+func missedMessages(ctx context.Context, tx pgx.Tx, thread, agent string, history []Message) ([]Message, error) {
+	var last int64
+	if err := tx.QueryRow(ctx, `SELECT coalesce((SELECT max(id) FROM bot_messages WHERE turn_id = (SELECT id FROM bot_turns
+		WHERE thread_id = $1 AND kind IN ('message', 'goal') AND status = 'succeeded' ORDER BY finished_at DESC LIMIT 1)), 0)`, thread).Scan(&last); err != nil {
+		return nil, err
+	}
+	var out []Message
+	for _, m := range history {
+		if m.ID > last && m.turnStatus == TurnFailed && (m.turnAgent == "" || m.turnAgent != agent) {
+			out = append(out, m)
+		}
+	}
+	return out, nil
 }
 
 // commandRow is what the engine reads of a host command.
@@ -845,31 +873,38 @@ func (e *Engine) steered(ctx context.Context, commandID string, c commandRow) er
 	return err
 }
 
-// turnStarted moves the turn bot_turn_start commandID started to running, with its agent, or
-// fails it.
+// turnStarted moves the turn bot_turn_start commandID started to running, with its agent, or has
+// its start tried again or failed (startFailedTx).
 func (e *Engine) turnStarted(ctx context.Context, commandID string, c commandRow) error {
 	return e.inTx(ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) {
-		var id, status, botID string
-		var account int64
-		err := tx.QueryRow(ctx, `SELECT id::text, status, account_id, bot_id::text FROM bot_turns WHERE start_command_id = $1 FOR UPDATE`, commandID).
-			Scan(&id, &status, &account, &botID)
-		if errors.Is(err, pgx.ErrNoRows) {
+		t, err := scanTurn(tx.QueryRow(ctx, `SELECT `+turnColumns+` FROM bot_turns WHERE start_command_id = $1 FOR UPDATE`, commandID))
+		if errors.Is(err, ErrNotFound) {
 			return nil, nil
 		}
-		if err != nil || (status != TurnStarting && status != TurnRunning) {
+		if err != nil {
 			return nil, err
 		}
-		if c.status != hostclient.CommandSucceeded || c.result.AgentID == "" {
-			why := cmp.Or(c.errText, "the host started no agent")
-			p, err := failTurnTx(ctx, tx, account, id, "could not start: "+why, now)
+		started := c.status == hostclient.CommandSucceeded && c.result.AgentID != ""
+		switch {
+		case t.Status == TurnFailed && started:
+			if err := e.lateStartTx(ctx, tx, t, c, now); err != nil {
+				return nil, err
+			}
+		case t.Status != TurnStarting && t.Status != TurnRunning:
+			return nil, nil
+		case started:
+			if err := turnRunsTx(ctx, tx, t.ID, c, now); err != nil {
+				return nil, err
+			}
+		default:
+			f, err := startFailureOf(ctx, tx, commandID, c, now)
+			if err != nil {
+				return nil, err
+			}
+			p, err := startFailedTx(ctx, tx, t.Account, t.ID, f, now)
 			return addPending(nil, p), err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET status = 'running', agent_id = $2, workspace_id = $3, reused_agent = $4,
-				transcript_seq = CASE WHEN $4 THEN transcript_seq ELSE -1 END, running_at = coalesce(running_at, $5)
-			WHERE id = $1`, id, cleanAgentID(c.result.AgentID), c.result.WorkspaceID, c.result.Reused, now); err != nil {
-			return nil, err
-		}
-		return nil, publish(ctx, tx, account, botID)
+		return nil, publish(ctx, tx, t.Account, t.BotID)
 	})
 }
 
@@ -1327,7 +1362,7 @@ func loadBotAny(ctx context.Context, q querier, account int64, id string) (Bot, 
 // that expired without one.
 func (e *Engine) sweep(ctx context.Context) error {
 	rows, err := e.Store.DB.Query(ctx, `SELECT c.id::text FROM commands c WHERE c.id IN (
-			SELECT start_command_id FROM bot_turns WHERE status = 'starting' AND start_command_id IS NOT NULL
+			SELECT start_command_id FROM bot_turns WHERE (status = 'starting' OR status = 'running' AND agent_id = '') AND start_command_id IS NOT NULL
 			UNION ALL SELECT collect_command_id FROM bot_turns WHERE collect_command_id IS NOT NULL AND collected_at IS NULL
 			UNION ALL SELECT gate_command_id FROM bot_routine_firings WHERE status = 'gating' AND gate_command_id IS NOT NULL
 			UNION ALL SELECT steer_command_id FROM bot_messages WHERE steer_command_id IS NOT NULL AND steered_at IS NULL)

@@ -1,5 +1,13 @@
 [
   {
+    "id": "bot-start-retries",
+    "released": "2026-12-22",
+    "title": "Bots: messages and jobs that cannot start are retried, not lost",
+    "summary": "When a bot cannot start (no model available, its computer offline), your message or scheduled job now waits and is tried again by itself for an hour, or a day for a one-time routine. The bot's chat (/bots) says under the message why it has no answer and when it is tried next, and shows a Retry button once it is not. Such failures no longer pause a routine or use up a one-time one, and a late one-time job first checks that it is still wanted.",
+    "media": "bot-start-retries.png",
+    "mediaAlt": "A bot's chat on a local instance with throwaway data: a message with the line Not answered: no model was available, and a Retry button; a notice that the routine Send the agenda did not run, with its own Retry button; and a newer message with the line Not answered yet: its computer did not answer in time, trying again at a time."
+  },
+  {
     "id": "bots-next",
     "released": "2026-12-21",
     "title": "Try the new Bots app",

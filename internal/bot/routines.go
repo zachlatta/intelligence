@@ -236,7 +236,7 @@ func (spec RoutineSpec) apply(r *Routine, now time.Time) error {
 	if err != nil {
 		return err
 	}
-	if _, ok := c.next(now); !ok {
+	if _, ok := c.next(now); !ok && (spec.Status == nil || *spec.Status != RoutinePaused) {
 		return bad("this cadence never fires again")
 	}
 	return nil
@@ -372,9 +372,21 @@ func (s *Store) CreateRoutine(ctx context.Context, account int64, actor Actor, r
 // UpdateRoutine changes the account's routine id of the bot ref names (owner or token with
 // bot_edit). Its failures in a row start over; an active one's next slot is counted again from now.
 func (s *Store) UpdateRoutine(ctx context.Context, account int64, actor Actor, ref, id string, spec RoutineSpec) (Routine, error) {
-	return s.changeRoutine(ctx, account, actor, ref, id, func(r *Routine, now time.Time) error {
-		return applyRoutineUpdate(r, spec, now)
+	return s.changeRoutine(ctx, account, actor, ref, id, func(tx pgx.Tx, r *Routine, now time.Time) error {
+		return updateRoutineTx(ctx, tx, r, spec, actor, now)
 	})
+}
+
+// updateRoutineTx applies spec to r. Its run that waits to be tried again goes when spec pauses the
+// routine or gives it other times.
+func updateRoutineTx(ctx context.Context, tx pgx.Tx, r *Routine, spec RoutineSpec, actor Actor, now time.Time) error {
+	if err := applyRoutineUpdate(r, spec, now); err != nil {
+		return err
+	}
+	if r.Status == RoutinePaused || spec.hasCadence() {
+		return dropWaitingRunsTx(ctx, tx, r.ID, actor.Name, now)
+	}
+	return nil
 }
 
 func (spec RoutineSpec) hasCadence() bool {
@@ -434,7 +446,7 @@ func (s *Store) HostUpdateRoutine(ctx context.Context, account int64, host, turn
 		if err != nil {
 			return err
 		}
-		if err := applyRoutineUpdate(&r, spec, now); err != nil {
+		if err := updateRoutineTx(ctx, tx, &r, spec, turnActor(*t), now); err != nil {
 			return err
 		}
 		if err := saveRoutine(ctx, tx, r, now); err != nil {
@@ -453,13 +465,16 @@ func (s *Store) HostDeleteRoutine(ctx context.Context, account int64, host, turn
 		if err != nil {
 			return err
 		}
+		if err := dropWaitingRunsTx(ctx, tx, r.ID, turnActor(*t).Name, now); err != nil {
+			return err
+		}
 		_, err = tx.Exec(ctx, `DELETE FROM bot_routines WHERE id = $1`, r.ID)
 		return err
 	})
 	return err
 }
 
-func (s *Store) changeRoutine(ctx context.Context, account int64, actor Actor, ref, id string, fn func(r *Routine, now time.Time) error) (Routine, error) {
+func (s *Store) changeRoutine(ctx context.Context, account int64, actor Actor, ref, id string, fn func(tx pgx.Tx, r *Routine, now time.Time) error) (Routine, error) {
 	var out Routine
 	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
 		b, err := loadBot(ctx, tx, account, ref, false)
@@ -471,7 +486,7 @@ func (s *Store) changeRoutine(ctx context.Context, account int64, actor Actor, r
 			return err
 		}
 		now := s.now()
-		if err := fn(&r, now); err != nil {
+		if err := fn(tx, &r, now); err != nil {
 			return err
 		}
 		if err := saveRoutine(ctx, tx, r, now); err != nil {
@@ -500,6 +515,9 @@ func (s *Store) DeleteRoutine(ctx context.Context, account int64, actor Actor, r
 		if err != nil {
 			return err
 		}
+		if err := dropWaitingRunsTx(ctx, tx, r.ID, actor.Name, s.now()); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(ctx, `DELETE FROM bot_routines WHERE id = $1`, r.ID); err != nil {
 			return err
 		}
@@ -509,6 +527,12 @@ func (s *Store) DeleteRoutine(ctx context.Context, account int64, actor Actor, r
 		return publish(ctx, tx, account, b.ID)
 	})
 }
+
+// gateRefused starts the reason of a firing whose gate no host could take.
+const gateRefused = "its gate could not run: "
+
+// gateWaits is the reason of a firing whose gate is running.
+const gateWaits = "waiting for its gate command"
 
 // GateFunc queues routine r's gate command in tx and returns its command's id (Engine.gate).
 type GateFunc func(ctx context.Context, tx pgx.Tx, account int64, r Routine, now time.Time) (string, error)
@@ -571,11 +595,11 @@ func fire(ctx context.Context, tx pgx.Tx, account int64, r Routine, kind string,
 		var refused *Error
 		switch {
 		case errors.As(err, &refused):
-			reason = "its gate could not run: " + refused.Msg
+			reason = gateRefused + refused.Msg
 		case err != nil:
 			return "", "", err
 		default:
-			status, gateCmd, reason = "gating", cmd, "waiting for its gate command"
+			status, gateCmd, reason = "gating", cmd, gateWaits
 		}
 	default:
 		if turn, reason, err = queueRoutineTurn(ctx, tx, account, r, by, now, "", nil); err != nil {
@@ -628,15 +652,20 @@ func (s *Store) RunRoutine(ctx context.Context, account int64, actor Actor, ref,
 
 // FireDue fires every account's active routines whose next slot has come, once per slot (a slot
 // missed while the server was down fires once, as the newest), and moves each to its next slot;
-// a one-time routine ends. It returns how many slots it fired or skipped.
+// a one-time routine ends (one whose run waits to be tried again stays as it is, and one whose
+// gate no host could take is tried again: gateRetryTx). It returns how many slots it fired or skipped.
 func (s *Store) FireDue(ctx context.Context) (int, error) {
 	now := s.now()
 	n := 0
 	for {
 		done := 0
+		var pushes []pending
 		err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
 			rows, err := tx.Query(ctx, `SELECT `+routineColumns+`, account_id FROM bot_routines
-				WHERE status = 'active' AND (next_at IS NULL OR next_at <= $1) ORDER BY next_at NULLS FIRST LIMIT $2 FOR UPDATE SKIP LOCKED`, now, fireBatch)
+				WHERE status = 'active' AND (next_at IS NULL OR next_at <= $1)
+				  AND NOT (next_at IS NULL AND run_at IS NOT NULL AND EXISTS (SELECT 1 FROM bot_turns t
+					WHERE t.routine_id = bot_routines.id AND t.status IN ('queued', 'starting', 'running')))
+				ORDER BY next_at NULLS FIRST LIMIT $2 FOR UPDATE SKIP LOCKED`, now, fireBatch)
 			if err != nil {
 				return err
 			}
@@ -689,12 +718,13 @@ func (s *Store) FireDue(ctx context.Context) (int, error) {
 					slot = nx
 				}
 				var seen bool
+				var turn, reason string
 				if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_routine_firings WHERE routine_id = $1 AND kind = 'scheduled' AND slot = $2)`,
 					r.ID, slot).Scan(&seen); err != nil {
 					return err
 				}
 				if !seen {
-					if _, _, err := fire(ctx, tx, d.account, r, "scheduled", &slot, "scheduler", now, s.Gate); err != nil {
+					if turn, reason, err = fire(ctx, tx, d.account, r, "scheduled", &slot, "scheduler", now, s.Gate); err != nil {
 						return err
 					}
 					n++
@@ -703,9 +733,19 @@ func (s *Store) FireDue(ctx context.Context) (int, error) {
 					r.NextAt = &nx
 				} else {
 					r.NextAt, r.Status, r.StatusReason = nil, RoutineEnded, "fired its one time"
+					if turn == "" && reason != "" && reason != gateWaits {
+						r.StatusReason = "its one time was skipped: " + reason
+					}
 				}
 				if err := saveRoutine(ctx, tx, r, now); err != nil {
 					return err
+				}
+				if strings.HasPrefix(reason, gateRefused) {
+					p, err := gateRetryTx(ctx, tx, d.account, r.ID, now)
+					if err != nil {
+						return err
+					}
+					pushes = addPending(pushes, p)
 				}
 				if err := publish(ctx, tx, d.account, r.BotID); err != nil {
 					return err
@@ -717,6 +757,7 @@ func (s *Store) FireDue(ctx context.Context) (int, error) {
 		if err != nil {
 			return n, err
 		}
+		s.sendPushes(ctx, pushes)
 		if done < fireBatch {
 			return n, nil
 		}

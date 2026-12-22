@@ -223,7 +223,7 @@ func excerpt(s string, n int) string {
 
 // gated follows a finished bot_gate_run (gateOutcome): a waking verdict queues the routine's turn
 // with what the gate said; a quiet one records gate_skipped (no model cost); a gate that failed is
-// gate_failed with why and counts toward the routine's pause.
+// gate_failed with why and counts toward the routine's pause, unless it never ran (gateRetryTx).
 func (e *Engine) gated(ctx context.Context, commandID string, c commandRow) error {
 	return e.inTx(ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) {
 		var firing int64
@@ -242,7 +242,14 @@ func (e *Engine) gated(ctx context.Context, commandID string, c commandRow) erro
 			if _, err := tx.Exec(ctx, `UPDATE bot_routine_firings SET status = 'gate_failed', reason = $2 WHERE id = $1`, firing, clipText(failure, 2000)); err != nil {
 				return nil, err
 			}
-			p, err := routineFailedTx(ctx, tx, routineID, now)
+			// A gate that never ran, or whose host never said what it found, is no failure of the routine's.
+			fail := routineFailedTx
+			if c.result.Gate == nil {
+				fail = func(ctx context.Context, tx pgx.Tx, id string, now time.Time) (*pending, error) {
+					return gateRetryTx(ctx, tx, account, id, now)
+				}
+			}
+			p, err := fail(ctx, tx, routineID, now)
 			if err != nil {
 				return nil, err
 			}

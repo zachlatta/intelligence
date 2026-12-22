@@ -17,6 +17,7 @@ import type {
   BotStreamCard,
   BotStreamMessage,
   BotStreamMessageCards,
+  BotStreamStart,
   BotStreamState,
   BotStreamTurn,
   BotThread,
@@ -25,6 +26,7 @@ import type {
 } from "../api/types.gen";
 import { attachmentDataQuery, cancelTarget, fileQuery, headerStatus, MessageLog, streamURL, toolSummary } from "./logic";
 import { renderGoalStrip } from "./goals";
+import { showStarts } from "./starts";
 import { mountMCPAppCard, type MountedMCPApp } from "./mcp_host";
 
 /** A reader who has not scrolled, touched, typed or moved the pointer for this long is inactive. */
@@ -276,6 +278,7 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
   );
   let state: BotStreamState | null = null;
   let turns: BotStreamTurn[] = [];
+  let starts: BotStreamStart[] = [];
   let liveAgent = "";
   let bubble: HTMLElement | null = null; // the running turn's live reply (activityElement)
   let bubbleText = ""; // the reply text it shows
@@ -567,6 +570,22 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
     changed(begins);
   };
 
+  // Turns that could not start: said under their messages, with Retry once given up on (starts.ts).
+  const drawStarts = (): void => {
+    if (!log) return;
+    showStarts(log, starts, async (turnId) => {
+      try {
+        await fetchJSON("POST", `/api/bots/${encodeURIComponent(opts.botId)}/turns/${encodeURIComponent(turnId)}/retry`, {},
+          { redirectOnUnauthorized: true });
+        say(""); // the stream says how it goes
+      } catch (err) {
+        say(err instanceof Error ? err.message : String(err), true);
+        drawStarts(); // its button works again
+      }
+    });
+    if (pinned) follow();
+  };
+
   const addMessage = (m: BotStreamMessage): void => {
     if (m.threadId !== opts.threadId || !seen.add(m.id)) return;
     look();
@@ -583,6 +602,7 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
     else log?.append(el);
     if (m.cards?.length) mountCards(el, m.cards);
     linkTranscripts();
+    if (starts.length) drawStarts();
     addCopyButtons(el);
     grew?.observe(el);
     changed(true);
@@ -637,7 +657,7 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
   };
 
   const stream: SSEStream<BotSSEEventMap> = openSSEStream<BotSSEEventMap>(streamURL(opts.botId, opts.threadId, opts.after), {
-    events: ["bot", "turns", "message", "cards", "blocks", "activity", "ready"],
+    events: ["bot", "turns", "starts", "message", "cards", "blocks", "activity", "ready"],
     on: {
       bot: (s) => {
         state = s;
@@ -657,6 +677,10 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
         turns = t.turns;
         showState();
         linkTranscripts();
+      },
+      starts: (s) => {
+        starts = s.starts;
+        drawStarts();
       },
       message: addMessage,
       cards: updateCards,

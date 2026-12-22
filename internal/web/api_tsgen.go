@@ -99,6 +99,8 @@ var apiTypeRegistry = []tsNamedType{
 	{tsName: "BotStreamMessageCards", goType: reflect.TypeFor[botStreamMessageCards]()},
 	{tsName: "BotStreamTurn", goType: reflect.TypeFor[botStreamTurn]()},
 	{tsName: "BotStreamTurns", goType: reflect.TypeFor[botStreamTurns]()},
+	{tsName: "BotStreamStart", goType: reflect.TypeFor[botStreamStart]()},
+	{tsName: "BotStreamStarts", goType: reflect.TypeFor[botStreamStarts]()},
 	{tsName: "BotStreamActivity", goType: reflect.TypeFor[botStreamActivity]()},
 	{tsName: "BotStreamTool", goType: reflect.TypeFor[botStreamTool]()},
 
@@ -133,6 +135,7 @@ var apiSSEStreams = []tsSSEStreamSpec{
 		variants: []tsSSEVariant{
 			{eventName: "bot", dataType: "BotStreamState"},
 			{eventName: "turns", dataType: "BotStreamTurns"},
+			{eventName: "starts", dataType: "BotStreamStarts"},
 			{eventName: "message", dataType: "BotStreamMessage"},
 			{eventName: "cards", dataType: "BotStreamMessageCards"},
 			{eventName: "blocks", dataType: "RunStreamBlocks"},

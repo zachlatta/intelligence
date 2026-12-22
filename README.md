@@ -5231,7 +5231,10 @@ turn settling asks for the next as soon as it is due:
   from a host too old to say it was valid JSON (`validJson`), never wakes the agent: the firing is
   `gate_failed`, its `reason` says why with the exit code and the tails of stderr and stdout, and it
   counts toward the routine's pause (`auto_paused` and one `bot_routine_paused` notice at
-  `maxConsecutiveFailures`). A manual run skips the gate.
+  `maxConsecutiveFailures`). A gate that never ran (no host took it, or the host could not run it
+  or never answered) is `gate_failed` too, but counts toward nothing: a recurring routine has its
+  next slot, and a one-time routine's gate is tried again for up to 24 hours. A manual run skips the
+  gate.
 - **Testing a gate** (`Engine.TestGate`, `internal/bot/gatetest.go`). `POST
   /api/bots/{id}/routines/{rid}/test-gate` runs a routine's saved gate, and `POST
   /api/bots/{id}/test-gate {"gateCommand"}` one being written, as `bot_gate_run` on the host a
@@ -5256,11 +5259,34 @@ turn settling asks for the next as soon as it is due:
   suggestion engine as workflows (`workflow.Engine.SuggestGroupModelTx`, in the start's
   transaction: ranked by available quota and charged to its pool, recorded in
   `workflow_model_suggestions` with `requested_by` `bot:<bot id>`). Nothing eligible (or the group
-  deleted): the fixed model if the bot has one, else the turn fails saying why. A turn that waits
+  deleted): the fixed model if the bot has one, else the turn cannot start (below). A turn that waits
   for a host asks nothing. The warm agent carries over only while the chosen provider and model
   stay the same. `bot_turns` records the `runtime`, `provider`,
   `model`, `thinking`, `model_group_id` and `model_suggestion_id` (for a group), `start_command_id`,
   `workspace_id` and whether it `reused_agent`.
+- **A turn that cannot start** (`internal/bot/start_retry.go`) is delayed, not lost, and its work is
+  never done twice. When it is certain that no agent got the turn, it goes back to `queued` with
+  `start_failures` counted, why in `error`, and `start_retry_at`: after 15 seconds, then doubling to
+  5 minutes, for an hour (a one-time routine's scheduled run: 24 hours, to 15 minutes apart). It is
+  certain when the server refused the start (no eligible model, say), when the command expired
+  before any host was sent it, or when the host, sent it once, answers `notStarted`: it failed before
+  asking Paseo for an agent, or Paseo refused and keeps no agent with the command's label. The bot's
+  other turns run meanwhile, and a new message in the thread joins the waiting turn and has it tried
+  at once. When the time is up, or a retry cannot help (a start too large to send, a runtime this
+  server lacks), or it is not certain (a start sent with no answer, or an older host's failure), the
+  turn is `failed` with `start_failed` (and `start_uncertain`), and the owner gets a `bot_alert`: for
+  a message, a one-time routine, or a recurring routine's first run in a row to fail so. `POST
+  /api/bots/{id}/turns/{tid}/retry` queues that same turn again; a goal's round is not retried
+  (409): the goal goes on by its own rules, and its next round takes the message a round that
+  never started had. A start that turns out to have worked after its turn was given up on is that
+  turn's agent after all, or is stopped if the bot runs another turn by then. None of this counts
+  toward a routine's `maxConsecutiveFailures`. A one-time routine is not used up by it: it stays
+  `active` while its run waits, `ended` once that has an agent, or `paused` (saying its job was not
+  done) when it is given up on; pausing, rescheduling or deleting a routine cancels its waiting run.
+  A one-time job that starts over 5 minutes late is told so, and to check first that it is still
+  wanted and not already done, else to do nothing but say it skipped it. For example, what waits or
+  was given up on: `SELECT bot_id, kind, status, error, start_failures, start_retry_at FROM bot_turns
+  WHERE start_failed OR status = 'queued' AND start_failures > 0 ORDER BY created_at DESC`.
 - **On the host.** `bot_turn_start` writes the bot's files into its own directory,
   `~/.local/share/intelligence/bots/<bot id>` (mode 0700; `hostclient.Watcher.BotsDir`), refusing
   any path that is absolute, hidden, has `..` or passes through a symlink, and removes workspace
@@ -5270,8 +5296,9 @@ turn settling asks for the next as soon as it is due:
   directory workspace: no Git repository. Unless the turn is isolated (`isolatedSession`), the
   warm agent (for a chat turn, its thread's last succeeded chat turn's, so a routine never evicts
   it; for a routine sharing the bot's session, the bot's last succeeded turn's; on the same host,
-  provider and model) is unparked if archived and gets the turn with steer; if it is gone or
-  errored a new agent starts there with the whole bot prompt and `INTELLIGENCE_BOT_ID`, `INTELLIGENCE_BOT_TURN_ID` and
+  provider and model) is unparked if archived and gets the turn with steer (a send whose outcome is
+  unknown fails the turn: a second agent would do its work twice); if it is gone, errored or refuses
+  it a new agent starts there with the whole bot prompt and `INTELLIGENCE_BOT_ID`, `INTELLIGENCE_BOT_TURN_ID` and
   `INTELLIGENCE_BOT_DIR` in its env. `intelligence bot reply|card|quiet|notify|file|done|fail` take the
   turn from `--turn`, else `$INTELLIGENCE_BOT_DIR/.turn`, else `$INTELLIGENCE_BOT_TURN_ID`.
 - **The prompt** (`internal/bot/prompt.go`) gives the bot's identity (name, slug, role, bot and
@@ -5289,17 +5316,19 @@ turn settling asks for the next as soon as it is due:
   skills (start-here included) silently, never quoting or dumping one into a reply, and to answer
   a quick ping, check-in or simple question in a sentence or two, without a full sweep. A chat
   turn's whole prompt (what a new agent gets: a first turn, a restart, a model switch, a host move
-  or a container turn) ends with `## Recent conversation history`: the thread's 16 messages before
-  the turn's new ones, oldest first, within 16 KiB (each cut to 4,000 characters); a warm agent
-  gets the turn alone, as it has them.
+  or a container turn) ends with `## Recent conversation history`: the thread's newest 16 messages other
+  than the turn's own, oldest first, within 16 KiB (each cut to 4,000 characters), each one whose
+  turn failed or was canceled marked `NOT ANSWERED`; a warm agent
+  gets the turn alone, as it has them. The turn itself names the messages that went unanswered since
+  the thread's last succeeded turn, without their files.
 - **Reconciling.** A running turn ends as soon as its agent is `idle` after it replied or kept
   quiet itself, and when its agent has been `idle` for a second after answering otherwise
   (`transcript_entries` after the turn's `transcript_seq`), so its last transcript entry arrives. Unless
   the bot already replied or kept quiet, its final `assistant_message` is posted to the thread as
   its reply (outcome `replied`), so no answer is dropped (a turn the agent ended with `intelligence
   bot done` has its final answer read the same way when it settles); a routine's `HEARTBEAT_OK`
-  or `NO_REPLY` (alone, or as the first or last word) posts nothing (`no_change`). It fails when its start
-  command fails or expires, its agent errors, goes missing for 5 minutes or stops for 10 without
+  or `NO_REPLY` (alone, or as the first or last word) posts nothing (`no_change`). It fails when its
+  agent errors, goes missing for 5 minutes or stops for 10 without
   answering, or it runs for 2 hours (its agent is canceled); a routine's failure counts toward its
   pause.
 - **Settling.** Each finished turn queues `bot_workspace_collect`, which returns the bot's
@@ -5329,7 +5358,8 @@ whose runtime is `container` runs each turn in a V2 run container of its own (Ru
 - **Placing.** The turn goes to the bot's `host` when set, else the account's first container host
   (`runtime` `container` or `both`, lifecycle `ready`, `host_availability` `available`; none: it
   stays queued) as `bot_turn_start` with `container`: the newest published runtime image (none:
-  the turn fails, 409), the bot's providers, and the gateway route `pdw` (full PDW write access;
+  the turn cannot start, and is retried), a `generation` (how many starts of the turn failed before
+  this one, so each has a container and credential of its own), the bot's providers, and the gateway route `pdw` (full PDW write access;
   PDW's own review gate still governs mutations).
   Container turns never reuse a warm agent, and a routine with a gate command is refused (501)
   until containers run gates.
@@ -5380,14 +5410,14 @@ whose runtime is `container` runs each turn in a V2 run container of its own (Ru
   role, status, notify policy), `PUT`/`DELETE /api/bots/{id}/files` (including on
   primary bots) and `PUT`/`DELETE /api/bots/{id}/routines/{rid}`; with `bot_delete`,
   `DELETE /api/bots/{id}`; with `launch` or `input`, `POST /api/bots/{id}/messages`, `.../threads`,
-  `.../routines/{rid}/run`, `.../routines/{rid}/test-gate` and `.../turns/{tid}/cancel`. Every bot action needs a token with scope
+  `.../routines/{rid}/run`, `.../routines/{rid}/test-gate`, `.../turns/{tid}/cancel` and `.../turns/{tid}/retry`. Every bot action needs a token with scope
   `all`: a token scoped to a repository, a workflow, selected workflows or a run is refused (403),
   so a grant for some runs never reaches a bot. Without `bot_edit`, a token cannot make a primary
   bot, and cannot change the files or add routines of the primary bot (403); what it writes is
   `external_untrusted`. Every use, allowed or refused, is in
   `agent_approval_token_uses` (`bot_id`, action `bot_create`, `bot_update`, `bot_delete`,
   `bot_file_put`, `bot_file_delete`, `bot_routine_create`, `bot_routine_update`, `bot_routine_delete`,
-  `bot_message`, `bot_thread`, `bot_routine_run`, `bot_turn_cancel`,
+  `bot_message`, `bot_thread`, `bot_routine_run`, `bot_turn_cancel`, `bot_turn_retry`,
   `bot_gate_test` or `bot_gate_test_command`);
   `bots.created_by_agent_token_id` and `bot_routines.created_by_agent_token_id` name the token.
 - Any agent (through MCP `propose_mutation` or host-key `POST /api/workflow-proposals` /
@@ -5420,6 +5450,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `POST /api/bots/{id}/test-gate` `{"gateCommand"}` | owner, token `create` or `bot_edit` | 200 the gate test of a command not yet saved |
 | `POST /api/bots/{id}/read` `{}` | owner | 200 `{"lastReadMessageId"}`: the bot is read up to its newest message (`bot_reads`, never moving back) |
 | `POST /api/bots/{id}/turns/{tid}/cancel` | owner, token `launch`/`input` | cancel an unfinished turn |
+| `POST /api/bots/{id}/turns/{tid}/retry` | owner, token `launch`/`input` | queue a turn that could not start again (409 for any other) |
 | `POST /api/bot-turns/{id}/reply` `{"text"}` | the turn's host | post the bot's reply to the turn's thread (`replied`, outcome `replied`) |
 | `POST /api/bot-turns/{id}/delegate` `{"to", "text"}` | the turn's host (primary bot only) | 201 delegate a task from the primary bot's active turn to another live bot (`origin_class = 'bot'`, depth-1 guarded, at most 5 per turn) |
 | `GET /api/bots/mcp/resource` (`?server=&uri=`) | owner | standard MCP `resources/read` proxy for Bot Chat MCP Apps (`ui://intelligence/review` in-process, or `ui://...` from PDW MCP under an opaque-origin CSP `sandbox allow-scripts allow-forms; img-src data:`) |
@@ -5474,7 +5505,10 @@ the account's read-only role, writing only through the routes above:
   and a **New messages** button above the composer appears when a message or a new reply arrives; it
   goes to the bottom, and goes away once you are there. After 2 minutes without a scroll, touch, key
   or pointer move (`INACTIVE_MS` in `ts/bots/chat.ts`), the next new message (not live activity
-  alone) goes to the bottom. Sending a message always does. A
+  alone) goes to the bottom. Sending a message always does.
+  A message whose turn cannot start says so under it, in plain words, with when it is tried again or,
+  once it is not, a **Retry** button; a routine's run that could not start is a line of
+  its own (`ts/bots/starts.ts`). A
   message's attachments show where its references were: an image as a preview that opens the full
   image, any other file as its name, which downloads it; the page reads their bytes through
   `/api/sql` (`attachments`), a file's only when it is downloaded. Standard MCP App invocations
@@ -5545,7 +5579,9 @@ the account's read-only role, writing only through the routes above:
 - `GET /api/bots/{id}/stream` (`?thread=`, `?after_event_id=`, `?cards=all`: also the cards of
   messages before it, for a page that resumes): Server-Sent Events, as the run
   page's: `bot` (its state: `label`, queued turns, the active turn, its host, agent, agent status
-  and transcript link, and its live `goals`, each with its `threadId`), `turns` (the thread's newest 10), `message` (each message, oldest first,
+  and transcript link, and its live `goals`, each with its `threadId`), `turns` (the thread's newest 10),
+  `starts` (its turns that could not start and have not since: why,
+  whether each is being retried and when, and whether the retry route takes it), `message` (each message, oldest first,
   with its rendered `html` and hydrated `cards`; its id resumes the stream), `cards` (updated
   inline cards for an already-streamed message, such as a Living Page card attached after workspace
   collection), `blocks` (the running turn's agent's

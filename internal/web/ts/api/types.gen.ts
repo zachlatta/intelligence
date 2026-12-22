@@ -533,6 +533,23 @@ export interface BotStreamTurns {
   turns: BotStreamTurn[];
 }
 
+export interface BotStreamStart {
+  turnId: string;
+  kind: string;
+  routineName: string;
+  retrying: boolean;
+  retryAt?: string | null;
+  reason: string;
+  detail: string;
+  uncertain: boolean;
+  canRetry: boolean;
+  createdAt: string;
+}
+
+export interface BotStreamStarts {
+  starts: BotStreamStart[];
+}
+
 export interface BotStreamActivity {
   turnId: string;
   agentId: string;
@@ -760,6 +777,7 @@ export interface DevboxRunView {
 export interface BotSSEEventMap {
   bot: BotStreamState;
   turns: BotStreamTurns;
+  starts: BotStreamStarts;
   message: BotStreamMessage;
   cards: BotStreamMessageCards;
   blocks: RunStreamBlocks;
@@ -770,6 +788,7 @@ export interface BotSSEEventMap {
 export type BotSSEEvent =
   | { type: "bot"; data: BotStreamState; lastEventId: string }
   | { type: "turns"; data: BotStreamTurns; lastEventId: string }
+  | { type: "starts"; data: BotStreamStarts; lastEventId: string }
   | { type: "message"; data: BotStreamMessage; lastEventId: string }
   | { type: "cards"; data: BotStreamMessageCards; lastEventId: string }
   | { type: "blocks"; data: RunStreamBlocks; lastEventId: string }

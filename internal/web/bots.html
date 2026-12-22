@@ -262,6 +262,13 @@
   .msg-meta a { color: var(--b-muted); text-decoration: none; }
   .msg-meta a:hover { color: var(--b-fg); text-decoration: underline; }
   .msg-who { color: var(--b-muted); font-weight: 500; }
+  .msg-start { margin-top: .4rem; font-size: 13px; line-height: 1.45; color: var(--b-muted); }
+  .msg.user > .msg-start { text-align: right; }
+  .msg-start.failed { color: var(--b-fg-2); }
+  .start-retry { margin-left: .35rem; padding: .3rem .8rem; border: 1px solid var(--b-hair-strong); border-radius: 999px; background: none; color: var(--b-fg); font: inherit; font-weight: 600; cursor: pointer; }
+  .start-retry:hover { background: var(--b-surface); }
+  .start-retry:disabled { opacity: .5; cursor: default; }
+  @media (pointer: coarse) { .start-retry { min-height: 44px; padding: .3rem 1.1rem; } }
   @keyframes bot-pulse { 50% { opacity: .3; } }
   @keyframes bot-breathe { 50% { opacity: .55; } }
   @media (prefers-reduced-motion: reduce) { .bot-dot.running, main[data-turn="running"] .chat-state, .msg .md.thinking, .bot-tools.running .tool-icon, .tool-step.running::before { animation: none; } }

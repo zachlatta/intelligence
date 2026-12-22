@@ -40,6 +40,7 @@ func (a *app) botRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /api/bots/{id}/routines/{rid}", a.botCaller(bot.ActionBotRoutineDelete, a.deleteBotRoutine))
 	mux.HandleFunc("POST /api/bots/{id}/routines/{rid}/run", a.botCaller(bot.ActionBotRoutineRun, a.runBotRoutine))
 	mux.HandleFunc("POST /api/bots/{id}/turns/{tid}/cancel", a.botCaller(bot.ActionBotTurnCancel, a.cancelBotTurn))
+	mux.HandleFunc("POST /api/bots/{id}/turns/{tid}/retry", a.botCaller(bot.ActionBotTurnRetry, a.retryBotTurn))
 	// a gate test runs a gate once and answers what it said: no firing, turn or failure count
 	mux.HandleFunc("POST /api/bots/{id}/routines/{rid}/test-gate", a.botCaller(bot.ActionBotGateTest, a.testBotGate))
 	mux.HandleFunc("POST /api/bots/{id}/test-gate", a.botCaller(bot.ActionBotGateTestCommand, a.testBotGate))
@@ -445,6 +446,24 @@ func (a *app) cancelBotTurn(account int64, actor bot.Actor) http.HandlerFunc {
 			botAnswer(w, err)
 			return
 		}
+		botJSON(w, http.StatusOK, t)
+	}
+}
+
+// retryBotTurn: POST /api/bots/{id}/turns/{tid}/retry {}: 200 the turn, queued again; 409 unless it
+// is one that could not start.
+func (a *app) retryBotTurn(account int64, actor bot.Actor) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req struct{}
+		if !decodeBot(w, r, &req) {
+			return
+		}
+		t, err := a.bots.RetryTurn(r.Context(), account, actor, r.PathValue("id"), r.PathValue("tid"))
+		if err != nil {
+			botAnswer(w, err)
+			return
+		}
+		a.botEngine.Kick()
 		botJSON(w, http.StatusOK, t)
 	}
 }

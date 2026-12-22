@@ -33,6 +33,9 @@ type BotContainerSpec struct {
 	Providers  []string `json:"providers,omitempty"`
 	Routes     []string `json:"routes,omitempty"`
 	TTLSeconds int64    `json:"ttlSeconds,omitempty"`
+	// Generation counts the turn's earlier starts that failed: each start has a container and a run
+	// credential of its own, since a removed container's credential is never minted again.
+	Generation int `json:"generation,omitempty"`
 }
 
 // BotContainers is what a host with its runner on (runner.Manager) adds for container bots.
@@ -66,7 +69,7 @@ func (w *Watcher) startBotContainerTurn(ctx context.Context, cmd Command, a BotT
 		return CommandResult{}, err
 	}
 	s := a.Container
-	spec := runner.CreateSpec{RunID: a.TurnID, BotID: a.BotID, Image: s.Image, Repo: s.Repo, Branch: "bot-" + a.TurnID[:8],
+	spec := runner.CreateSpec{RunID: a.TurnID, Generation: s.Generation, BotID: a.BotID, Image: s.Image, Repo: s.Repo, Branch: "bot-" + a.TurnID[:8],
 		CPUs: s.CPUs, MemoryMB: s.MemoryMB, Providers: s.Providers, Routes: s.Routes, NoRestore: true,
 		TTL: time.Duration(s.TTLSeconds) * time.Second}
 	if _, err := rc.Create(ctx, spec); err != nil {
@@ -115,11 +118,8 @@ func (w *Watcher) startInBotContainer(ctx context.Context, cmd Command, a BotTur
 	env := map[string]string{botIDEnv: a.BotID, botTurnIDEnv: a.TurnID, botDirEnv: runner.BotWorkDir}
 	ag := CreateAgentArgs{WorkspaceID: ws.ID, Cwd: runner.BotWorkDir, Provider: a.Provider, Model: a.Model, Thinking: a.Thinking, Mode: a.Mode,
 		Title: a.Title, Prompt: a.Prompt, Labels: labels}
-	res, err := createAgent(ctx, c, nil, env, ag, key, key+":agent", key+":agent:retry:"+cmd.ID)
+	res, err := createBotAgent(ctx, c, nil, env, ag, key, key+":agent", key+":agent:retry:"+cmd.ID)
 	res.WorkspaceID = cmp.Or(res.WorkspaceID, ws.ID)
-	if err == nil && res.AgentID == "" {
-		err = errors.New("the bot turn's Paseo daemon started no agent")
-	}
 	if err != nil {
 		return res, fmt.Errorf("bot agent: %w", err)
 	}

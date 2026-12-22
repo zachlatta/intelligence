@@ -49,11 +49,13 @@ func (e *Engine) advanceGoals(ctx context.Context) error {
 		}
 	}
 
-	// 2. Schedule next round for active/auditing goals whose bot has no queued/active/unsettled turn.
+	// 2. Schedule next round for active/auditing goals whose bot has no queued/active/unsettled turn
+	// (another's turn that waits to be tried again holds no goal up).
 	grows, err := e.Store.DB.Query(ctx, `SELECT g.id::text, g.account_id, g.bot_id::text, g.next_round_after
 		FROM bot_goals g JOIN bots b ON b.id = g.bot_id
 		WHERE g.status IN ('active', 'auditing') AND b.status = 'active' AND b.deleted_at IS NULL
-		  AND NOT EXISTS (SELECT 1 FROM bot_turns t WHERE t.bot_id = g.bot_id AND t.status = 'queued')
+		  AND NOT EXISTS (SELECT 1 FROM bot_turns t WHERE t.bot_id = g.bot_id AND t.status = 'queued'
+		      AND (t.start_retry_at IS NULL OR t.start_retry_at <= $2 OR t.goal_id = g.id))
 		  AND NOT EXISTS (SELECT 1 FROM bot_turns a WHERE a.bot_id = g.bot_id AND `+strings.ReplaceAll(blocksNextTurn, "$now", "$2")+`)
 		LIMIT $1`, engineBatch, now)
 	if err != nil {
@@ -94,9 +96,10 @@ func (e *Engine) advanceGoals(ctx context.Context) error {
 				return nil, nil
 			}
 			var busy bool
-			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_turns t WHERE t.bot_id = $1::uuid AND t.status = 'queued')
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_turns t WHERE t.bot_id = $1::uuid AND t.status = 'queued'
+					AND (t.start_retry_at IS NULL OR t.start_retry_at <= $2 OR t.goal_id = $3::uuid))
 				OR EXISTS (SELECT 1 FROM bot_turns a WHERE a.bot_id = $1::uuid AND `+strings.ReplaceAll(blocksNextTurn, "$now", "$2")+`)`,
-				b.ID, now).Scan(&busy); err != nil || busy {
+				b.ID, now, g.ID).Scan(&busy); err != nil || busy {
 				return nil, err
 			}
 			if _, err := enqueueGoalTurnTx(ctx, tx, c.account, g, "goal-engine", now); err != nil {

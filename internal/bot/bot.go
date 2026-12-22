@@ -760,6 +760,10 @@ type Message struct {
 	TurnID    string    `json:"turnId,omitempty"`
 	ClientID  string    `json:"clientMessageId,omitempty"` // the sending client's own id for it (PostMessageOnce)
 	CreatedAt time.Time `json:"createdAt" tstype:"string"`
+
+	// turnStatus is why a recalled message has no answer (threadHistory): its turn failed, was
+	// canceled or is still queued; "" otherwise. turnAgent is the agent that turn had, if any.
+	turnStatus, turnAgent string
 }
 
 // queueMessageTurn is the queued message turn of thread that message msg (by author, attaching
@@ -771,8 +775,14 @@ func queueMessageTurn(ctx context.Context, tx pgx.Tx, account int64, botID, thre
 	if err == nil {
 		// Its files go to the host with the queued turn's: past the limits, it gets a turn of its own.
 		join, jerr := joinsQueuedTurn(ctx, tx, account, turn, ids)
-		if jerr != nil || join {
-			return turn, jerr
+		if jerr != nil {
+			return "", jerr
+		}
+		if join {
+			// The owner is here now: a turn whose start failed is tried again at once, for a while more.
+			_, err := tx.Exec(ctx, `UPDATE bot_turns SET start_retry_at = NULL, start_retry_until = greatest(start_retry_until, $2)
+				WHERE id = $1 AND start_failures > 0`, turn, now.Add(startRetryFor))
+			return turn, err
 		}
 		err = pgx.ErrNoRows
 	}

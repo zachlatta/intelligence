@@ -61,15 +61,24 @@ type Turn struct {
 	CreatedAt   time.Time  `json:"createdAt"`
 	StartedAt   *time.Time `json:"startedAt,omitempty"`
 	FinishedAt  *time.Time `json:"finishedAt,omitempty"`
+	// StartFailures counts the starts that failed before an agent got the turn; a queued turn with
+	// any is tried again at StartRetryAt (nil: as soon as its bot is free). StartFailed: it was given
+	// up on, and RetryTurn tries it again; StartUncertain: its agent may have started all the same.
+	StartFailures  int        `json:"startFailures,omitempty"`
+	StartRetryAt   *time.Time `json:"startRetryAt,omitempty"`
+	StartFailed    bool       `json:"startFailed,omitempty"`
+	StartUncertain bool       `json:"startUncertain,omitempty"`
 }
 
 const turnColumns = `id::text, account_id, bot_id::text, thread_id::text, kind, model_class, routine_id::text, goal_id::text, goal_round, goal_phase, status, outcome, replied,
-	notify_count, host, agent_id, summary, error, created_at, started_at, finished_at`
+	notify_count, host, agent_id, summary, error, created_at, started_at, finished_at,
+	start_failures, start_retry_at, start_failed, start_uncertain`
 
 func scanTurn(row pgx.Row) (Turn, error) {
 	var t Turn
 	err := row.Scan(&t.ID, &t.Account, &t.BotID, &t.ThreadID, &t.Kind, &t.ModelClass, &t.RoutineID, &t.GoalID, &t.GoalRound, &t.GoalPhase, &t.Status, &t.Outcome, &t.Replied,
-		&t.NotifyCount, &t.Host, &t.AgentID, &t.Summary, &t.Error, &t.CreatedAt, &t.StartedAt, &t.FinishedAt)
+		&t.NotifyCount, &t.Host, &t.AgentID, &t.Summary, &t.Error, &t.CreatedAt, &t.StartedAt, &t.FinishedAt,
+		&t.StartFailures, &t.StartRetryAt, &t.StartFailed, &t.StartUncertain)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return t, ErrNotFound
 	}
@@ -315,38 +324,16 @@ func (s *Store) Fail(ctx context.Context, account int64, host, turnID, why strin
 
 // CancelTurn cancels the account's unfinished turn turnID of the bot ref names.
 func (s *Store) CancelTurn(ctx context.Context, account int64, actor Actor, ref, turnID string) (Turn, error) {
-	var out Turn
-	err := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
-		b, err := loadBot(ctx, tx, account, ref, false)
-		if err != nil {
-			return err
-		}
-		t, err := lockTurn(ctx, tx, account, turnID)
-		if err != nil {
-			return err
-		}
-		if t.BotID != b.ID {
-			return ErrNotFound
-		}
+	return s.changeBotTurn(ctx, account, actor, ActionBotTurnCancel, ref, turnID, func(tx pgx.Tx, _ Bot, t Turn, now time.Time) error {
 		switch t.Status {
 		case TurnQueued, TurnStarting, TurnRunning:
 		default:
 			return conflict("turn %s already %s", t.ID, t.Status)
 		}
-		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET status = 'canceled', outcome = 'canceled', canceled_by = $2, finished_at = $3 WHERE id = $1`,
-			t.ID, actor.Name, s.now()); err != nil {
-			return err
-		}
-		if err := s.useToken(ctx, tx, account, actor, ActionBotTurnCancel, b.ID); err != nil {
-			return err
-		}
-		if err := publish(ctx, tx, account, b.ID); err != nil {
-			return err
-		}
-		out, err = scanTurn(tx.QueryRow(ctx, `SELECT `+turnColumns+` FROM bot_turns WHERE id = $1`, t.ID))
+		_, err := tx.Exec(ctx, `UPDATE bot_turns SET status = 'canceled', outcome = 'canceled', canceled_by = $2, finished_at = $3, start_retry_at = NULL WHERE id = $1`,
+			t.ID, actor.Name, now)
 		return err
 	})
-	return out, err
 }
 
 // Notice is what a turn asks to tell the owner.

@@ -282,6 +282,11 @@ func enqueueGoalTurnTx(ctx context.Context, tx pgx.Tx, account int64, g Goal, ac
 	if err != nil {
 		return "", err
 	}
+	// What the owner said to a round that certainly never started is this one's to take.
+	if _, err := tx.Exec(ctx, `UPDATE bot_messages SET turn_id = $2::uuid WHERE role = 'user' AND turn_id IN (
+		SELECT id FROM bot_turns WHERE goal_id = $1::uuid AND status = 'failed' AND start_failed AND NOT start_uncertain)`, g.ID, turnID); err != nil {
+		return "", err
+	}
 	if err := insertGoalEventTx(ctx, tx, account, g.ID, g.BotID, turnID, round, "round_started", "", true, "", fmt.Sprintf("Round %d (%s) queued", round, phase), now); err != nil {
 		return "", err
 	}

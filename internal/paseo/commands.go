@@ -183,10 +183,10 @@ func gatewayRelayPath(p string) bool {
 
 func (c *Client) CreateAgent(ctx context.Context, a CreateAgent) (Agent, error) {
 	if a.Cwd == "" || a.Provider == "" {
-		return Agent{}, errors.New("create agent: a directory and a provider are needed")
+		return Agent{}, notSent(errors.New("create agent: a directory and a provider are needed"))
 	}
 	if err := CheckEnv(a.Env); err != nil {
-		return Agent{}, err
+		return Agent{}, notSent(err)
 	}
 	cfg := map[string]any{"provider": a.Provider, "cwd": a.Cwd}
 	for k, v := range map[string]string{"model": a.Model, "thinkingOptionId": a.Thinking, "modeId": a.Mode, "title": a.Title} {
@@ -313,7 +313,7 @@ func (c *Client) SendMessage(ctx context.Context, agentID, text, messageID, turn
 	case Steer, Interrupt:
 		req["activeTurnBehavior"] = turn
 	default:
-		return fmt.Errorf("send message: unknown turn behavior %q", turn)
+		return notSent(fmt.Errorf("send message: unknown turn behavior %q", turn))
 	}
 	return c.command(ctx, req, nil)
 }
@@ -340,9 +340,9 @@ func (c *Client) command(ctx context.Context, msg map[string]any, out any) error
 	}
 	switch {
 	case p.Error != nil && *p.Error != "":
-		return fmt.Errorf("%s: %s", typ, *p.Error)
+		return refused(fmt.Errorf("%s: %s", typ, *p.Error))
 	case p.Accepted != nil && !*p.Accepted, p.OK != nil && !*p.OK:
-		return fmt.Errorf("%s: refused by the daemon", typ)
+		return refused(fmt.Errorf("%s: refused by the daemon", typ))
 	}
 	if out == nil {
 		return nil

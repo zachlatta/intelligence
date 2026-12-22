@@ -24,6 +24,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/zachlatta/intelligence/internal/attachment"
+	"github.com/zachlatta/intelligence/internal/devboxsecrets"
 	"github.com/zachlatta/intelligence/internal/paseo"
 )
 
@@ -441,12 +442,46 @@ func (w *Watcher) executeBot(ctx context.Context, cmd Command, parsed any) (Comm
 		r, err := collectBotWorkspace(dir, a.Base)
 		return CommandResult{BotFiles: &r}, err
 	case BotTurnStartArgs:
+		start := w.startBotTurn
 		if a.Container != nil {
-			return w.startBotContainerTurn(ctx, cmd, a)
+			start = w.startBotContainerTurn
 		}
-		return w.startBotTurn(ctx, cmd, a)
+		res, err := start(ctx, cmd, a)
+		var maybe *mayHaveStartedError
+		res.NotStarted = err != nil && !errors.As(err, &maybe)
+		return res, err
 	}
 	return CommandResult{}, fmt.Errorf("unknown command kind %q", cmd.Kind)
+}
+
+// mayHaveStartedError is a bot_turn_start's failure after an agent may have been given the turn.
+// Only two requests give one a turn: sending to the warm agent and creating a new one
+// (createBotAgent). A failure without this error comes before either, or the daemon refused.
+type mayHaveStartedError struct{ error }
+
+func (e *mayHaveStartedError) Unwrap() error { return e.error }
+
+// createBotAgent is createAgent for a bot's turn. A failure is a mayHaveStartedError unless the
+// request never left this host, or the daemon refused it and keeps no agent (archived ones
+// included) with the command's label.
+func createBotAgent(ctx context.Context, c *paseo.Client, creds *devboxsecrets.Dir, env map[string]string, a CreateAgentArgs, cmdID, key, freshKey string) (CommandResult, error) {
+	if _, err := LoginEnv(creds, a.Provider, a.Login); err != nil {
+		return CommandResult{}, err
+	}
+	res, err := createAgent(ctx, c, creds, env, a, cmdID, key, freshKey)
+	if err == nil && res.AgentID == "" {
+		err = errors.New("the Paseo daemon started no agent")
+	}
+	if err == nil || paseo.NotSent(err) {
+		return res, err
+	}
+	if paseo.Refused(err) {
+		agents, lerr := c.AgentsWithArchived(ctx)
+		if lerr == nil && !slices.ContainsFunc(agents, func(ag paseo.Agent) bool { return ag.Labels["intelligence.command"] == cmdID }) {
+			return res, err
+		}
+	}
+	return res, &mayHaveStartedError{err}
 }
 
 // startBotTurn writes the bot's files into its directory, then continues its warm agent or starts one.
@@ -481,8 +516,9 @@ func (w *Watcher) startBotTurn(ctx context.Context, cmd Command, a BotTurnStartA
 		turnPrompt = a.Prompt
 	}
 	if a.ReuseAgentID != "" && !a.IsolatedSession {
-		if r, ok := w.continueBotAgent(ctx, c, cmd, a, dir, model, turnPrompt); ok {
-			return r, nil
+		r, ok, err := w.continueBotAgent(ctx, c, cmd, a, dir, model, turnPrompt)
+		if ok || err != nil {
+			return r, err
 		}
 	}
 	wsID := ""
@@ -513,7 +549,7 @@ func (w *Watcher) startBotTurn(ctx context.Context, cmd Command, a BotTurnStartA
 	}
 	ag := CreateAgentArgs{WorkspaceID: wsID, Cwd: dir, Provider: a.Provider, Model: model, Thinking: thinking, Mode: a.Mode,
 		Title: a.Title, Prompt: a.Prompt, Labels: labels}
-	res, err := createAgent(ctx, c, w.Credentials, env, ag, key, key+":agent", key+":agent:retry:"+cmd.ID)
+	res, err := createBotAgent(ctx, c, w.Credentials, env, ag, key, key+":agent", key+":agent:retry:"+cmd.ID)
 	res.WorkspaceID = cmp.Or(res.WorkspaceID, wsID)
 	if err != nil {
 		return res, fmt.Errorf("bot agent: %w", err)
@@ -522,22 +558,23 @@ func (w *Watcher) startBotTurn(ctx context.Context, cmd Command, a BotTurnStartA
 }
 
 // continueBotAgent steers the turn into the bot's warm agent when it is still the bot's (in its
-// directory, on the same provider and model, not errored), unparking it first if archived.
-func (w *Watcher) continueBotAgent(ctx context.Context, c *paseo.Client, cmd Command, a BotTurnStartArgs, dir, model, text string) (CommandResult, bool) {
+// directory, on the same provider and model, not errored), unparking it first if archived. It
+// errors only when the agent may have got the turn: a new agent would then run it a second time.
+func (w *Watcher) continueBotAgent(ctx context.Context, c *paseo.Client, cmd Command, a BotTurnStartArgs, dir, model, text string) (CommandResult, bool, error) {
 	ag, err := c.InspectAgent(ctx, a.ReuseAgentID)
 	if err != nil || ag == nil {
-		return CommandResult{}, false
+		return CommandResult{}, false, nil
 	}
 	switch {
 	case ag.Cwd != "" && filepath.Clean(ag.Cwd) != dir,
 		ag.Provider != a.Provider,
 		a.Model != "" && ag.Model != a.Model && ag.Model != model && ag.ModelName() != a.Model && ag.ModelName() != model,
 		ag.Status == "error" || ag.Status == "closed":
-		return CommandResult{}, false
+		return CommandResult{}, false, nil
 	}
 	if !ag.ArchivedAt.IsZero() {
 		if err := c.RefreshAgent(ctx, ag.ID); err != nil {
-			return CommandResult{}, false
+			return CommandResult{}, false, nil
 		}
 		w.mu.Lock()
 		if w.agents != nil {
@@ -547,9 +584,12 @@ func (w *Watcher) continueBotAgent(ctx context.Context, c *paseo.Client, cmd Com
 		w.mu.Unlock()
 	}
 	if err := c.SendMessage(ctx, ag.ID, text, cmd.ID, paseo.Steer); err != nil {
-		return CommandResult{}, false
+		if paseo.NotSent(err) || paseo.Refused(err) {
+			return CommandResult{}, false, nil
+		}
+		return CommandResult{}, false, &mayHaveStartedError{fmt.Errorf("sending the turn to the bot's agent: %w", err)}
 	}
-	return CommandResult{WorkspaceID: ag.WorkspaceID, AgentID: ag.ID, Reused: true}, true
+	return CommandResult{WorkspaceID: ag.WorkspaceID, AgentID: ag.ID, Reused: true}, true, nil
 }
 
 // safeBotPath is rel under dir, refusing any symlink or non-directory on the way, and making the

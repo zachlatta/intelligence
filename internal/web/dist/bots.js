@@ -722,6 +722,72 @@ When to use this skill, and how.
     return { refresh };
   }
 
+  // internal/web/ts/bots/starts.ts
+  function startLine(s, retry) {
+    const el = document.createElement("div");
+    el.className = `msg-start ${s.retrying ? "retrying" : "failed"}`;
+    el.setAttribute("role", "status");
+    el.title = s.detail;
+    const who = s.kind === "message" ? "" : s.kind === "goal" ? "This goal's next round" : s.routineName || "A scheduled run";
+    const text = document.createElement("span");
+    el.append(text);
+    if (s.retrying) {
+      text.textContent = `${who ? `${who} has not run yet` : "Not answered yet"}: ${s.reason}. Trying again `;
+      if (s.retryAt) {
+        const time = document.createElement("time");
+        time.dateTime = s.retryAt;
+        time.dataset.format = "short";
+        time.textContent = s.retryAt;
+        text.append("at ", time, ".");
+      } else {
+        text.append("now.");
+      }
+      return el;
+    }
+    text.textContent = `${who ? `${who} did not run` : "Not answered"}: ${s.reason}.`;
+    if (s.uncertain)
+      text.append(" It may have started, so it was not tried again by itself: check before you retry.");
+    if (s.kind === "goal")
+      text.append(" Resume the goal to go on.");
+    if (s.canRetry) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "start-retry";
+      btn.textContent = "Retry";
+      btn.addEventListener("click", () => {
+        btn.disabled = true;
+        retry(s.turnId);
+      });
+      el.append(" ", btn);
+    }
+    return el;
+  }
+  function showStarts(log, starts, retry) {
+    for (const el of log.querySelectorAll(".msg-start, .start-notice"))
+      el.remove();
+    for (const s of starts) {
+      const line = startLine(s, retry);
+      const asked = [...log.querySelectorAll(`.msg.user[data-turn-id="${CSS.escape(s.turnId)}"]`)].pop();
+      if (asked) {
+        asked.querySelector(".msg-meta")?.before(line);
+      } else if (s.kind !== "message") {
+        const notice = document.createElement("article");
+        notice.className = "msg system start-notice";
+        notice.append(line);
+        const at = Date.parse(s.createdAt);
+        const later = [...log.querySelectorAll("[data-message-id]")].find((m) => {
+          const t = m.querySelector(".msg-meta time")?.dateTime ?? "";
+          return Date.parse(t) > at;
+        });
+        if (later)
+          later.before(notice);
+        else
+          log.append(notice);
+      }
+    }
+    globalThis.localTime?.scan(log);
+  }
+
   // internal/web/ts/bots/mcp_host.ts
   var MCP_APPS_PROTOCOL = "2026-01-26";
   var MIN_FRAME_HEIGHT = 84;
@@ -1261,6 +1327,7 @@ ${url}`);
     const seen = new MessageLog([...root.querySelectorAll("#bot-chat [data-message-id]")].map((el) => Number(el.dataset.messageId)));
     let state = null;
     let turns = [];
+    let starts = [];
     let liveAgent = "";
     let bubble = null;
     let bubbleText = "";
@@ -1549,6 +1616,21 @@ ${url}`);
         log?.append(bubble);
       changed(begins);
     };
+    const drawStarts = () => {
+      if (!log)
+        return;
+      showStarts(log, starts, async (turnId) => {
+        try {
+          await fetchJSON("POST", `/api/bots/${encodeURIComponent(opts.botId)}/turns/${encodeURIComponent(turnId)}/retry`, {}, { redirectOnUnauthorized: true });
+          say("");
+        } catch (err) {
+          say(err instanceof Error ? err.message : String(err), true);
+          drawStarts();
+        }
+      });
+      if (pinned)
+        follow();
+    };
     const addMessage = (m) => {
       if (m.threadId !== opts.threadId || !seen.add(m.id))
         return;
@@ -1572,6 +1654,8 @@ ${url}`);
       if (m.cards?.length)
         mountCards(el, m.cards);
       linkTranscripts();
+      if (starts.length)
+        drawStarts();
       addCopyButtons(el);
       grew?.observe(el);
       changed(true);
@@ -1626,7 +1710,7 @@ ${url}`);
       liveBlocks.scrollIntoView?.({ block: "nearest" });
     };
     const stream = openSSEStream(streamURL(opts.botId, opts.threadId, opts.after), {
-      events: ["bot", "turns", "message", "cards", "blocks", "activity", "ready"],
+      events: ["bot", "turns", "starts", "message", "cards", "blocks", "activity", "ready"],
       on: {
         bot: (s) => {
           state = s;
@@ -1645,6 +1729,10 @@ ${url}`);
           turns = t.turns;
           showState();
           linkTranscripts();
+        },
+        starts: (s) => {
+          starts = s.starts;
+          drawStarts();
         },
         message: addMessage,
         cards: updateCards,
