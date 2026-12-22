@@ -660,7 +660,11 @@ describe("chat scrolling", () => {
 
   const height = (el: Element): number => Number((el as HTMLElement).dataset.h ?? 300);
   const total = (): number => [...log.children].reduce((sum, el) => sum + height(el), 0);
-  const bottom = (): number => total() - CLIENT;
+  // the log loses what the composer's box grows by, past its one line (38px)
+  const composerGrown = (): number =>
+    Math.max(0, (parseFloat((document.querySelector("#bot-composer textarea") as HTMLElement).style.height) || 38) - 38);
+  const client = (): number => CLIENT - composerGrown();
+  const bottom = (): number => total() - client();
 
   beforeEach(() => {
     dom = installDom({ html: PAGE, url: "https://intelligence.test/bots/chief" });
@@ -680,7 +684,7 @@ describe("chat scrolling", () => {
     jump = document.querySelector("[data-jump-new]") as HTMLButtonElement;
     let top = 0;
     Object.defineProperty(log, "scrollHeight", { configurable: true, get: total });
-    Object.defineProperty(log, "clientHeight", { configurable: true, get: () => CLIENT });
+    Object.defineProperty(log, "clientHeight", { configurable: true, get: client });
     Object.defineProperty(log, "scrollTop", {
       configurable: true,
       get: () => (top = Math.max(0, Math.min(top, bottom()))),
@@ -843,6 +847,40 @@ describe("chat scrolling", () => {
     expect(log.scrollTop).toBe(bottom());
     activity("Writing");
     expect(log.scrollTop).toBe(bottom());
+  });
+
+  // typeLines types a draft of n lines. Measuring the box shrinks it for a moment, so the log is
+  // taller and the browser may lower its scrollTop, and says so with a scroll event later.
+  const typeLines = (n: number): void => {
+    const box = document.querySelector("#bot-composer textarea") as HTMLTextAreaElement;
+    // reading a height lays the page out, which clamps the log's scrollTop
+    Object.defineProperty(box, "scrollHeight", { configurable: true, get: () => (void log.scrollTop, 16 + 22 * box.value.split("\n").length) });
+    box.value = Array.from({ length: n }, () => "line").join("\n");
+    box.dispatchEvent(new Event("input", { bubbles: true }));
+    resized();
+    log.dispatchEvent(new Event("scroll"));
+  };
+
+  test("typing a draft of several lines at the bottom keeps following", () => {
+    for (const lines of [1, 2, 3, 3, 4]) typeLines(lines);
+    expect(composerGrown()).toBe(66);
+    expect(log.scrollTop).toBe(bottom());
+    emit("message", msg(6, "bot", "<p>new</p>"));
+    activity("Writing");
+    expect(log.scrollTop).toBe(bottom());
+    expect(jump.hidden).toBe(true);
+  });
+
+  test("typing a draft of several lines while scrolled up keeps the reader's place, however near the bottom", () => {
+    typeLines(4);
+    const at = bottom() - 30;
+    scrollTo(at);
+    for (const lines of [4, 4, 5, 4]) typeLines(lines);
+    expect(log.scrollTop).toBe(at);
+    emit("message", msg(6, "bot", "<p>new</p>"));
+    activity("Writing");
+    expect(log.scrollTop).toBe(at);
+    expect(jump.hidden).toBe(false);
   });
 
   test("a turn that ends keeps its reply on the page until the posted one takes its place", () => {

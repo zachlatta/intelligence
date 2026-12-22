@@ -680,12 +680,12 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
   const autoGrow = (): void => {
     if (!composerBox) return;
     markEmpty();
-    if (composerBox.value === "") {
-      composerBox.style.height = "";
-      return;
-    }
-    composerBox.style.height = "auto";
-    composerBox.style.height = Math.min(composerBox.scrollHeight, 176) + "px";
+    look();
+    composerBox.style.height = composerBox.value === "" ? "" : "auto";
+    if (composerBox.value !== "") composerBox.style.height = Math.min(composerBox.scrollHeight, 176) + "px";
+    // measured at its smallest, the box makes the log taller, which can lower its scrollTop: put it back
+    if (log && !pinned) log.scrollTop = seenTop;
+    changed();
   };
   composerBox?.addEventListener("input", autoGrow);
   // a short placeholder that never clips: "Message Chief…", or "Ask anything" on a phone

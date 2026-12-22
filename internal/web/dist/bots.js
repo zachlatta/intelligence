@@ -1666,12 +1666,13 @@ ${url}`);
       if (!composerBox)
         return;
       markEmpty();
-      if (composerBox.value === "") {
-        composerBox.style.height = "";
-        return;
-      }
-      composerBox.style.height = "auto";
-      composerBox.style.height = Math.min(composerBox.scrollHeight, 176) + "px";
+      look();
+      composerBox.style.height = composerBox.value === "" ? "" : "auto";
+      if (composerBox.value !== "")
+        composerBox.style.height = Math.min(composerBox.scrollHeight, 176) + "px";
+      if (log && !pinned)
+        log.scrollTop = seenTop;
+      changed();
     };
     composerBox?.addEventListener("input", autoGrow);
     const longPlaceholder = composerBox?.placeholder ?? "";
