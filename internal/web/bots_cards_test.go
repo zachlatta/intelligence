@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 
 	"github.com/zachlatta/intelligence/internal/bot"
@@ -505,9 +506,9 @@ func (r uvPlaywrightRunner) check(ctx context.Context) (skipped bool, reason str
 	return false, "", nil
 }
 
-// exec runs script under uv offline with Playwright. Exit 77 skips unless require is set;
+// runDriver runs script under uv offline with Playwright. Exit 77 skips unless require is set;
 // any other non-zero exit always fails so broken approvals or drivers are never hidden.
-func (r uvPlaywrightRunner) exec(ctx context.Context, script string, args ...string) (skipped bool, output string, err error) {
+func (r uvPlaywrightRunner) runDriver(ctx context.Context, script string, args ...string) (skipped bool, output string, err error) {
 	uvPath, err := r.bin()
 	if err != nil {
 		if r.require {
@@ -538,7 +539,7 @@ func (r uvPlaywrightRunner) run(ctx context.Context, script string, args ...stri
 	if skipped, reason, err := r.check(ctx); err != nil || skipped {
 		return skipped, reason, err
 	}
-	return r.exec(ctx, script, args...)
+	return r.runDriver(ctx, script, args...)
 }
 
 // TestBotChatMCPAppApprovalBrowser runs testdata/bot_chat_mcp_app_browser.py in headless Chromium
@@ -615,7 +616,7 @@ func TestBotChatMCPAppApprovalBrowser(t *testing.T) {
 	tokSame := seedBotWithAgentToken("chief-same")
 	tokCross := seedBotWithAgentToken("chief-cross")
 
-	skipped, out, err := runner.exec(t.Context(),
+	skipped, out, err := runner.runDriver(t.Context(),
 		filepath.Join("testdata", "bot_chat_mcp_app_browser.py"), baseIP, baseHost, "someone", testPassword)
 	if err != nil {
 		t.Fatal(err)
@@ -736,7 +737,13 @@ fi
 echo "driver exit %d" >&2
 exit %d
 `, logFile, driverExit, driverExit, driverExit)
-		if err := os.WriteFile(uvBin, []byte(script), 0o755); err != nil {
+		// Hold ForkLock while the stub is open for writing so a process another parallel test
+		// forks meanwhile cannot inherit the descriptor and make running it fail with
+		// "text file busy" (as in deploy/devbox/unlock_test.go's copyExe).
+		syscall.ForkLock.RLock()
+		err := os.WriteFile(uvBin, []byte(script), 0o755)
+		syscall.ForkLock.RUnlock()
+		if err != nil {
 			t.Fatal(err)
 		}
 		return uvBin, logFile
