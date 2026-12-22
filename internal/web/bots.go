@@ -78,7 +78,8 @@ type botMessageRequest struct {
 	Text            string `json:"text"`
 	ThreadID        string `json:"threadId"`
 	ClientMessageID string `json:"clientMessageId,omitempty"`
-	GoalID          string `json:"goalId,omitempty"` // the goal of that thread whose question it answers
+	GoalID          string `json:"goalId,omitempty"`    // the goal of that thread whose question it answers
+	NotAnswer       bool   `json:"notAnswer,omitempty"` // it answers none, though a goal waits in that thread
 }
 
 // botFileRequest is PUT /api/bots/{id}/files: expectSha256 is the content's SHA-256 the writer
@@ -280,7 +281,7 @@ func (a *app) createBotThread(account int64, actor bot.Actor) http.HandlerFunc {
 	}
 }
 
-// postBotMessage: POST /api/bots/{id}/messages {"text", "threadId"?, "goalId"?}: 201 the message, with
+// postBotMessage: POST /api/bots/{id}/messages {"text", "threadId"?, "goalId"? or "notAnswer"?}: 201 the message, with
 // the turn queued to answer it.
 func (a *app) postBotMessage(account int64, actor bot.Actor) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -289,7 +290,7 @@ func (a *app) postBotMessage(account int64, actor bot.Actor) http.HandlerFunc {
 			return
 		}
 		m, created, err := a.bots.Post(r.Context(), account, actor, r.PathValue("id"), bot.NewMessage{
-			ThreadID: req.ThreadID, Text: req.Text, ClientID: req.ClientMessageID, GoalID: req.GoalID,
+			ThreadID: req.ThreadID, Text: req.Text, ClientID: req.ClientMessageID, GoalID: req.GoalID, NotAnswer: req.NotAnswer,
 		})
 		if err != nil {
 			botAnswer(w, err)

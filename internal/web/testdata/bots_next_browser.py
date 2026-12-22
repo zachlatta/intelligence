@@ -1211,6 +1211,105 @@ def waiting(browser):
     check(scout, "no thread")
 
 
+def questions(browser):
+    """Answer stays in view and the question can be read, however long it is and however many goals wait; × answers nothing."""
+    words = "I compared the parks and need one choice from you before I book. " * 200
+    see = """el => { const r = el.getBoundingClientRect(), at = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+        return r.height > 0 && r.top >= 0 && r.bottom <= innerHeight && [[r.x + 9, r.y + r.height / 2], [r.right - 9, r.y + r.height / 2], [r.x + r.width / 2, r.y + 2], [r.x + r.width / 2, r.bottom - 2]].every(([x, y]) => el.contains(document.elementFromPoint(x, y))) && el.contains(at); }"""
+    control("sql", q="UPDATE bot_goals SET status = 'canceled'")
+    api("POST", "/api/bots/scout/read")
+    for n, screen in enumerate([TALL, {}]):
+        first, side = add_goal("scout", f"Plan picnic {n}", "needs_input", "x")
+        app = App(browser, f"{ROOT}/scout", **screen)
+        strip = lambda goal: app.chat.locator(f"[data-goal-strip='{goal}']")
+        answer = lambda goal: strip(goal).locator("[data-answer]")
+        for size in [60, 300, 600, 1000, 8000]:
+            text = words[:size - 5] + " END."
+            control("sql", q=f"UPDATE bot_goals SET blocked_reason = '{text}' WHERE id = '{first}'")
+            control("wake", thread=side)
+            q = strip(first).locator("[data-question]")
+            expect(q).to_have_text(re.sub(r"\s+", " ", text))
+            app.page.wait_for_timeout(100)
+            check(answer(first).evaluate(see), f"{size} characters: Answer is not in view")
+            whole = "e => e.scrollHeight <= e.clientHeight + 1"
+            more = strip(first).get_by_role("button", name="Show the whole question")
+            if size == 60:
+                check(q.evaluate(whole), "a short question is cut")
+            expect(more).to_have_count(0 if q.evaluate(whole) else 1)
+            if size < 600:
+                continue
+            expect(strip(first).get_by_text("Show all")).to_be_visible()
+            if OUT and size == 600:
+                app.page.screenshot(path=f"{OUT}/question-{'phone' if screen else 'desktop'}.png")
+            more.click()
+            check(answer(first).evaluate(see), f"{size} characters, opened: Answer is not in view")
+            expect(app.box).to_be_visible()
+            check(app.box.evaluate(see), f"{size} characters, opened: the box is not in view")
+            q.evaluate("e => { e.scrollTop = e.scrollHeight }")
+            end = q.evaluate("""e => { const t = e.firstChild, r = document.createRange(); r.setStart(t, t.length - 4); r.setEnd(t, t.length);
+                const a = r.getBoundingClientRect(), b = e.getBoundingClientRect(); return a.bottom <= b.bottom + 1 && a.top >= b.top - 1; }""")
+            check(end, f"{size} characters, opened: its last words cannot be reached")
+            if OUT and size == 600:
+                app.page.screenshot(path=f"{OUT}/question-open-{'phone' if screen else 'desktop'}.png")
+            strip(first).get_by_role("button", name="Show less").click()
+
+        # two that wait, both long, both in view with their Answer, and the chat keeps its room
+        control("sql", q=f"UPDATE bot_goals SET blocked_reason = '{words[:600]}' WHERE id = '{first}'")
+        second, other = add_goal("scout", f"Order cake {n}", "needs_input", words[:600])
+        control("wake", thread=side)
+        expect(strip(second)).to_have_count(1)
+        app.page.wait_for_timeout(100)
+        for goal in [first, second]:
+            check(answer(goal).evaluate(see), "two goals wait: an Answer is not in view")
+            expect(strip(goal).get_by_text("Show all")).to_be_visible()
+        tall = app.chat.locator("[data-goal-strips]").evaluate("e => e.getBoundingClientRect().height")
+        check(tall <= 200, f"two goals take {tall} px")
+        if OUT:
+            app.page.screenshot(path=f"{OUT}/questions-two-{'phone' if screen else 'desktop'}.png")
+        # more than two: the others are a tap away
+        third, _ = add_goal("scout", f"Pick music {n}", "needs_input", words[:600])
+        control("wake", thread=side)
+        more = app.chat.locator("[data-more-goals]")
+        expect(more).to_have_text("2 more goals need your answer")
+        more.click()
+        for goal in [first, second, third]:
+            answer(goal).scroll_into_view_if_needed()
+            check(answer(goal).evaluate(see), "three goals wait: an Answer cannot be reached")
+        check(app.page.evaluate(FITS), "the page is wider than the screen")
+        control("sql", q=f"UPDATE bot_goals SET status = 'canceled' WHERE id IN ('{second}', '{third}')")
+        control("wake", thread=side)
+        expect(more).to_have_count(0)
+
+        # Answer, then ×: what is sent is an ordinary message, and the goal goes on waiting
+        asked = lambda: sql(f"SELECT status, blocked_reason <> '' FROM bot_goals WHERE id = '{first}'")[0]
+        line = app.chat.locator("[data-answering]")
+        answer(first).click()
+        expect(app.chat).to_have_attribute("data-pane", side)
+        expect(line).to_contain_text(f"Plan picnic {n}")
+        line.get_by_role("button", name="Do not answer this goal").click()
+        expect(line).to_have_count(0)
+        for text in ["Unrelated: what is the weather?", "And tomorrow?"]:
+            app.box.fill(text)
+            app.chat.get_by_role("button", name="Send").click()
+            expect(app.row(text)).to_have_attribute("data-kind", "message")
+            check(asked() == ["needs_input", True], f"after {text!r} the goal is {asked()}")
+            check(sql(f"SELECT goal_id IS NULL FROM bot_messages WHERE thread_id = '{side}' AND body = '{text}'") == [[True]], f"{text!r} is saved as the answer")
+        expect(line).to_have_count(0)
+        expect(app.row("goes on with your answer")).to_have_count(0)
+        expect(answer(first)).to_be_visible()
+        # opened anew, the box says that what is sent answers the goal, and it does
+        app.page.reload()
+        app.page.evaluate("window.samePage = true")
+        expect(line).to_contain_text(f"Plan picnic {n}")
+        app.box.fill("Sunday")
+        app.chat.get_by_role("button", name="Send").click()
+        eventually(lambda: asked()[0] != "needs_input", "the goal is answered")
+        expect(line).to_have_count(0)
+        control("sql", q=f"UPDATE bot_turns SET status = 'canceled', finished_at = now() WHERE thread_id = '{side}'")
+        control("sql", q=f"UPDATE bot_goals SET status = 'canceled' WHERE id = '{first}'")
+        app.done()
+
+
 LONG = "**Book the Lakeside room.**\n\n" + "It seats forty people and has a kitchen. " * 80
 LONG = LONG[:2999] + "."
 # where the first message with these words starts, in parts of the screen's height, and how far the chat is from its end

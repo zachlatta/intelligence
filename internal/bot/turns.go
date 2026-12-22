@@ -627,7 +627,7 @@ func (s *Store) DelegateWithOptions(ctx context.Context, account int64, host, tu
 			res = DelegateResult{Message: msg, Goal: &g}
 			return publish(ctx, tx, account, dst.ID)
 		}
-		msg, err := postUserMessage(ctx, tx, account, dst, dst.DefaultThreadID, OriginBot, author, text, "", nil, now)
+		msg, err := postUserMessage(ctx, tx, account, dst, dst.DefaultThreadID, OriginBot, author, text, "", false, nil, now)
 		if err != nil {
 			return err
 		}

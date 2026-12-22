@@ -168,6 +168,11 @@ export function threadGoals(t: ThreadState, threadId: string, main = false): Bot
   return [...goals.filter((g) => g.status === "needs_input"), ...goals.filter((g) => g.status !== "needs_input")];
 }
 
+/** waitingHere are the goals that wait for an answer in this thread, the last to ask first. */
+export function waitingHere(t: ThreadState | undefined, threadId: string): BotStreamGoal[] {
+  return (t?.bot?.goals ?? []).filter((g) => g.threadId === threadId && g.status === "needs_input");
+}
+
 /**
  * threadCancelTarget is the turn Stop ends: the thread's active one (of two at once, the chat's or
  * goal's before a routine's), else its oldest queued one, else none.
@@ -201,6 +206,7 @@ export interface OutMessage {
   serverId: number;
   lostFiles?: boolean; // reloaded before its files were uploaded
   goalId?: string; // the goal it answers
+  notAnswer?: boolean; // it answers none, though one waits in its thread
 }
 
 /** ChatItem is one row of a chat, with the key that keeps its place on the page. */

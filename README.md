@@ -5318,11 +5318,16 @@ containers and model groups:
   auto-pauses (`max_rounds_reached`), and replying in its thread when a goal is `needs_input`
   automatically resumes it and carries the reply into the next round (`answerGoalTx`): at once, or,
   while another goal of the bot runs, first in line after that one, which a note in the thread
-  says. A message with a `goalId` answers that goal; without one, the goal of the thread that asked last. Live progress appears in the
+  says. A message with a `goalId` answers that goal; without one, the goal of the thread that asked last, unless it says `notAnswer`: then it is an
+  ordinary message and the goal goes on waiting. Live progress appears in the
   slim Goal Strip beneath the chat header of the goal's thread (only when it is `active`, `auditing`
   or `needs_input`) and in the Workspace drawer's Goals tab. A goal that waits shows its question
   there in plain text, first, with an **Answer** button in place of Resume, and in the main chat and
-  the bot list as well: Answer opens the goal's thread with the box ready for the answer.
+  the bot list as well: Answer opens the goal's thread with the box ready for the answer. A long
+  question shows its first lines and **Show all**; of more than two goals the first shows, and a
+  line that opens the rest. Whenever what you send in a thread answers a goal, the box says
+  **Answering:** and which; its × makes what you send there ordinary messages, until the goal asks
+  something else or you tap Answer.
 
 **Execution** (`internal/bot/engine.go`, `scheduler.go`; `bot.Engine`, run by the server's
 workers) makes a pass every 15 seconds, and at once (a second at most) when a message is posted, a
@@ -5622,7 +5627,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `PUT /api/bots/{id}` | owner, token `bot_edit` | change any field (and `status` `active` or `paused`, and `maxTurns`, how many turns run at once) |
 | `DELETE /api/bots/{id}` | owner, token `bot_delete` | archive the bot |
 | `POST /api/bots/{id}/threads` `{"title"}` | owner, token `launch`/`input` | 201 the thread |
-| `POST /api/bots/{id}/messages` `{"text", "threadId"?, "clientMessageId"?, "goalId"?}` | owner, token `launch`/`input` | 201 the message with its `turnId`; sent again with the same `clientMessageId` (a page's own id for it), 200 with the message already posted, and 409 when its text or thread differ; `goalId` names the goal of that thread it answers (404 for any other); the owner's text may carry `[attachment:<uuid>]` references (Attachments, above) |
+| `POST /api/bots/{id}/messages` `{"text", "threadId"?, "clientMessageId"?, "goalId"?, "notAnswer"?}` | owner, token `launch`/`input` | 201 the message with its `turnId`; sent again with the same `clientMessageId` (a page's own id for it), 200 with the message already posted, and 409 when its text or thread differ; `goalId` names the goal of that thread it answers (404 for any other), and `notAnswer` that it answers none, though one waits there; the owner's text may carry `[attachment:<uuid>]` references (Attachments, above) |
 | `PUT /api/bots/{id}/files` `{"path", "content", "expectSha256"?}`, `DELETE` `{"path"}` | owner, token `create` or `bot_edit` | write (with a revision), delete |
 | `POST /api/bots/{id}/routines` | owner, token `create` or `bot_edit` | 201 the routine (`name`, `instructions`, `cron`+`tz` or `every` or `at`, `gateCommand`, `isolatedSession`, `overlapPolicy`, `modelClass`, `maxConsecutiveFailures`) |
 | `PUT`, `DELETE /api/bots/{id}/routines/{rid}` | owner, token `bot_edit` | change, remove |

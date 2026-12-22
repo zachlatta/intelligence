@@ -347,6 +347,7 @@ export interface BotMessageRequest {
   threadId: string;
   clientMessageId?: string;
   goalId?: string;
+  notAnswer?: boolean;
 }
 
 export interface BotFileRequest {

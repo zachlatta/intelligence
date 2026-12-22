@@ -4,7 +4,7 @@ import { FakeEventSource } from "./testutil/eventsource.ts";
 import type { BotRosterRow, BotStreamGoal, BotStreamMessage, BotStreamStart, BotStreamState, BotStreamTurn } from "./api/types.gen.ts";
 import { SKILLS_DIR } from "./bots/logic.ts";
 import { applyEvent, chatItems, emptyThread, hasOlder, lastMessageId, openAt, startText, threadCancelTarget, threadGoals, threadStatus, withOlder, type OutMessage, type ThreadState } from "./bots_next/chatstate.ts";
-import { Engine } from "./bots_next/engine.ts";
+import { answerTo, Engine } from "./bots_next/engine.ts";
 import { patchHTML } from "./bots_next/html.ts";
 import { Drafts, ScrollPlaces, type Draft, type KeyValue } from "./bots_next/memory.ts";
 import { Outbox, withFiles, type OutboxDeps } from "./bots_next/outbox.ts";
@@ -236,7 +236,7 @@ describe("the outbox", () => {
       if (fail) throw new Error("no");
       return { id: 7 };
     });
-    await box.send("bot-1", "th-1", "Sunday", [], "g").catch(() => {});
+    await box.send("bot-1", "th-1", "Sunday", [], { goalId: "g" }).catch(() => {});
     fail = false;
     box.retry("id-1");
     await box.send("bot-1", "th-1", "Something else");
@@ -874,13 +874,34 @@ describe("in a page", () => {
       expect(at()).toEqual([7, false]);
     });
 
+    test("the box says which goal a message answers, and none once the reader declines", () => {
+      begin();
+      const asking = (question: string): BotStreamState => state([{ id: "g1", threadId: "th-chief", status: "needs_input", title: "Plan", question }, { id: "g2", threadId: "th-9", status: "needs_input", title: "Other", question: "?" }]);
+      const to = (): string => answerTo(engine.store.get(), "th-chief")?.id ?? "";
+      const sent = (): unknown[] => engine.store.get().outbox.map((o) => o.goalId ?? (o.notAnswer ? "not" : ""));
+      const say = (text: string): void => void engine.send("chief", "th-chief", text, []).catch(() => {});
+      last().emit("ready", state());
+      say("Before anything asks");
+      last().emit("bot", asking("Which day?"));
+      expect(to()).toBe("g1"); // as the server takes it
+      engine.decline("th-chief");
+      expect(to()).toBe("");
+      say("What is the weather?");
+      say("And tomorrow?");
+      last().emit("bot", asking("Which park?")); // another question
+      expect(to()).toBe("g1");
+      engine.decline("th-chief");
+      engine.answering("th-chief", { id: "g1", threadId: "th-chief", title: "Plan" });
+      say("Maple Park");
+      expect(sent()).toEqual(["", "not", "not", "g1"]);
+      expect(to()).toBe(""); // on its way: the next one is not another answer
+    });
+
     test("an answer opens the goal's thread, and an edit of one that failed answers it still", () => {
       begin();
       const chief = engine.botOf("chief") as BotRosterRow;
       engine.answer(chief, { id: "g", threadId: "th-9", title: "Plan" });
       expect([engine.router.route.thread, engine.store.get().answering["th-9"]?.id]).toEqual(["th-9", "g"]);
-      engine.answering("th-9", null);
-      expect(engine.store.get().answering).toEqual({});
       expect(engine.goal("chief", "g")).toBe(undefined);
     });
   });

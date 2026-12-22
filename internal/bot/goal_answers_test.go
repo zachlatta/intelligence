@@ -125,6 +125,38 @@ func TestAnAnswerNamesItsGoal(t *testing.T) {
 	}
 }
 
+// The owner can write in the thread of a goal that waits without answering it: the message gets a turn
+// of its own, and the goal goes on waiting with its question.
+func TestAMessageCanLeaveAGoalWaiting(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	b := f.bot(f.ann, "scout")
+	g := f.askingGoal(b, "Plan the picnic", "", "Saturday or Sunday?")
+	m, _, err := f.s.Post(f.ctx, f.ann, owner, b.ID, NewMessage{Text: "What is the weather?", ThreadID: g.ThreadID, NotAnswer: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := f.goal(b, g.ID, GoalNeedsInput); got.BlockedReason != "Saturday or Sunday?" {
+		t.Fatalf("the question is now %q", got.BlockedReason)
+	}
+	var answers bool
+	if err := f.d.Owner.QueryRow(f.ctx, `SELECT goal_id IS NOT NULL FROM bot_messages WHERE id = $1`, m.ID).Scan(&answers); err != nil || answers {
+		t.Fatalf("the message is saved as an answer: %v (%v)", answers, err)
+	}
+	if turn, err := f.s.GetTurn(f.ctx, f.ann, m.TurnID); err != nil || turn.Kind != "message" || turn.GoalID != nil {
+		t.Fatalf("its turn = %+v (%v)", turn, err)
+	}
+	_, _, err = f.s.Post(f.ctx, f.ann, owner, b.ID, NewMessage{Text: "x", ThreadID: g.ThreadID, GoalID: g.ID, NotAnswer: true})
+	wantStatus(t, err, 400)
+	// and it can still be answered
+	if _, err := f.s.PostMessage(f.ctx, f.ann, owner, b.ID, g.ThreadID, "Sunday"); err != nil {
+		t.Fatal(err)
+	}
+	if got, _, err := f.s.GetGoal(f.ctx, f.ann, b.ID, g.ID); err != nil || got.Status == GoalNeedsInput {
+		t.Fatalf("an answered goal still waits: %+v (%v)", got, err)
+	}
+}
+
 // A goal that asked in its last round has rounds left once it is answered.
 func TestAnAnsweredGoalHasRoundsToGoOn(t *testing.T) {
 	t.Parallel()

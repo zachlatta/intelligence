@@ -74,6 +74,15 @@ html.bots-next {
    --app-height), so the composer is always above it and the page itself never scrolls. */
 html.bots-next { overflow: hidden; overscroll-behavior: none; }
 body.bots-next-body { position: fixed; inset: var(--app-top, 0px) 0 auto 0; height: var(--app-height, 100dvh); display: flex; flex-direction: column; overflow: hidden; }
+/* A whole question, and the goals past the first, leave room for the composer over a keyboard. An edge with more past it is shaded. */
+.goal-question, .goal-more { max-height: calc(var(--app-height, 100dvh) * .35); scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
+.goal-question {
+  background:
+    linear-gradient(to bottom, var(--orange-bg) 40%, transparent) 0 0 / 100% 2rem no-repeat local,
+    linear-gradient(to top, var(--orange-bg) 40%, transparent) 0 100% / 100% 2rem no-repeat local,
+    linear-gradient(to bottom, color-mix(in srgb, var(--fg) 25%, transparent), transparent) 0 0 / 100% .6rem no-repeat scroll,
+    linear-gradient(to top, color-mix(in srgb, var(--fg) 25%, transparent), transparent) 0 100% / 100% .6rem no-repeat scroll;
+}
 #bots-next { position: relative; flex: 1; min-height: 0; color: var(--fg); font-family: var(--font); }
 
 /* The page switcher is a round button in the roster's corner, and a regular bar in an installed window's title bar. */

@@ -71,6 +71,17 @@ body.bots-next-body {
   flex-direction: column;
   overflow: hidden;
 }
+.goal-question, .goal-more {
+  max-height: calc(var(--app-height, 100dvh) * .35);
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
+}
+.goal-question {
+  background: linear-gradient(to bottom, var(--orange-bg) 40%, transparent) 0 0 / 100% 2rem no-repeat local, linear-gradient(to top, var(--orange-bg) 40%, transparent) 0 100% / 100% 2rem no-repeat local, linear-gradient(to bottom, var(--fg), transparent) 0 0 / 100% .6rem no-repeat scroll, linear-gradient(to top, var(--fg), transparent) 0 100% / 100% .6rem no-repeat scroll;
+  @supports (color: color-mix(in lab, red, red)) {
+    background: linear-gradient(to bottom, var(--orange-bg) 40%, transparent) 0 0 / 100% 2rem no-repeat local, linear-gradient(to top, var(--orange-bg) 40%, transparent) 0 100% / 100% 2rem no-repeat local, linear-gradient(to bottom, color-mix(in srgb, var(--fg) 25%, transparent), transparent) 0 0 / 100% .6rem no-repeat scroll, linear-gradient(to top, color-mix(in srgb, var(--fg) 25%, transparent), transparent) 0 100% / 100% .6rem no-repeat scroll;
+  }
+}
 #bots-next {
   position: relative;
   flex: 1;
@@ -612,9 +623,6 @@ body.bots-next-body {
 #bots-next .my-1 {
   margin-block: var(--spacing, 0.25rem);
 }
-#bots-next .mt-0\.5 {
-  margin-top: calc(var(--spacing, 0.25rem) * 0.5);
-}
 #bots-next .mt-1 {
   margin-top: var(--spacing, 0.25rem);
 }
@@ -669,11 +677,29 @@ body.bots-next-body {
 #bots-next .ml-auto {
   margin-left: auto;
 }
+#bots-next .line-clamp-1 {
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 1;
+}
+#bots-next .line-clamp-2 {
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
 #bots-next .line-clamp-3 {
   overflow: hidden;
   display: -webkit-box;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 3;
+}
+#bots-next .line-clamp-4 {
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
 }
 #bots-next .block {
   display: block;
@@ -752,9 +778,6 @@ body.bots-next-body {
 }
 #bots-next .max-h-60 {
   max-height: calc(var(--spacing, 0.25rem) * 60);
-}
-#bots-next .max-h-\[18dvh\] {
-  max-height: 18dvh;
 }
 #bots-next .max-h-\[92dvh\] {
   max-height: 92dvh;
@@ -1102,9 +1125,6 @@ body.bots-next-body {
 #bots-next .px-4 {
   padding-inline: calc(var(--spacing, 0.25rem) * 4);
 }
-#bots-next .py-0\.5 {
-  padding-block: calc(var(--spacing, 0.25rem) * 0.5);
-}
 #bots-next .py-1 {
   padding-block: var(--spacing, 0.25rem);
 }
@@ -1119,6 +1139,9 @@ body.bots-next-body {
 }
 #bots-next .py-6 {
   padding-block: calc(var(--spacing, 0.25rem) * 6);
+}
+#bots-next .pt-0\.5 {
+  padding-top: calc(var(--spacing, 0.25rem) * 0.5);
 }
 #bots-next .pt-1\.5 {
   padding-top: calc(var(--spacing, 0.25rem) * 1.5);
@@ -1479,6 +1502,12 @@ body.bots-next-body {
   }
   #bots-next .md\:px-6 {
     padding-inline: calc(var(--spacing, 0.25rem) * 6);
+  }
+  #bots-next .md\:pt-1\.5 {
+    padding-top: calc(var(--spacing, 0.25rem) * 1.5);
+  }
+  #bots-next .md\:pb-2 {
+    padding-bottom: calc(var(--spacing, 0.25rem) * 2);
   }
   #bots-next .md\:pl-4 {
     padding-left: calc(var(--spacing, 0.25rem) * 4);

@@ -15,7 +15,7 @@ import type {
 } from "../api/types.gen";
 import { sqlLiteral } from "../bots/logic";
 import { openSSEStream } from "../api/sse";
-import { applyEvent, emptyThread, hasOlder, lastMessageId, openAt, threadCancelTarget, withOlder, type OutMessage, type ThreadState } from "./chatstate";
+import { applyEvent, emptyThread, hasOlder, lastMessageId, openAt, threadCancelTarget, waitingHere, withOlder, type OutMessage, type ThreadState } from "./chatstate";
 import { browserStore, Drafts, ScrollPlaces, type Draft, type KeyValue } from "./memory";
 import { Outbox, type SendFile } from "./outbox";
 import { BASE, parseRoute, Router, type Route } from "./router";
@@ -51,7 +51,8 @@ export interface AppState {
   threadLists: Record<string, ThreadRow[]>; // by bot
   panes: { botId: string; threadId: string }[]; // chats kept on the page, the one shown last
   outbox: readonly OutMessage[];
-  answering: Record<string, GoalRef>; // the goal each thread's box answers
+  answering: Record<string, GoalRef>; // the goal picked for each thread's box to answer (answerTo)
+  declined: Record<string, string>; // by thread, what was asked there (asks) when the reader chose not to answer
   offline: boolean; // the connection has been gone long enough to say so
   toast: Toast | null;
 }
@@ -75,6 +76,24 @@ export interface EngineDeps {
   local?: KeyValue;
   session?: KeyValue;
   locks?: Locks;
+}
+
+/** asks is what a thread's waiting goals ask: another question makes it another string. */
+function asks(t: ThreadState | undefined, threadId: string): string {
+  return JSON.stringify(waitingHere(t, threadId).map((g) => [g.id, g.question]));
+}
+
+/**
+ * answerTo is the goal that a message sent in the thread now answers: the one picked, else the last
+ * that asked there, else none, also once the reader has declined to answer what is asked.
+ */
+export function answerTo(s: AppState, threadId: string): GoalRef | null {
+  const t = s.threads[threadId];
+  const sent = new Set(s.outbox.filter((m) => m.threadId === threadId && m.status !== "failed").map((m) => m.goalId));
+  const waits = waitingHere(t, threadId).filter((g) => !sent.has(g.id));
+  const picked = s.answering[threadId];
+  if (picked && !sent.has(picked.id) && (!t?.ready || waits.some((g) => g.id === picked.id))) return picked;
+  return s.declined[threadId] === asks(t, threadId) ? null : (waits[0] ?? null);
 }
 
 /** Chat is the shown thread's stream. */
@@ -136,6 +155,7 @@ export class Engine {
       panes: [],
       outbox: this.outbox.all(),
       answering: {},
+      declined: {},
       offline: false,
       toast: null,
     });
@@ -504,9 +524,13 @@ export class Engine {
     }
   }
 
-  /** send posts a message; with a goal, as the answer to its question. */
-  send(botId: string, threadId: string, text: string, files: SendFile[], goalId = ""): Promise<void> {
-    return this.outbox.send(botId, threadId, text, files, goalId);
+  /** send posts a message: as the answer to the goal answerTo says, which the box shows. */
+  send(botId: string, threadId: string, text: string, files: SendFile[]): Promise<void> {
+    const s = this.store.get();
+    const goal = answerTo(s, threadId);
+    const { [threadId]: _, ...answering } = s.answering;
+    this.store.set({ answering });
+    return this.outbox.send(botId, threadId, text, files, goal ? { goalId: goal.id } : threadId in s.declined ? { notAnswer: true } : {});
   }
 
   /** answer opens a waiting goal's thread, whose box then answers it. */
@@ -522,10 +546,18 @@ export class Engine {
     return row?.id === goalId ? row : Object.values(threads).flatMap((t) => t.bot?.goals ?? []).find((g) => g.id === goalId && g.status === "needs_input");
   }
 
-  /** answering is the goal the thread's box answers from now on; null: none. */
-  answering(threadId: string, g: GoalRef | null): void {
-    const { [threadId]: _, ...rest } = this.store.get().answering;
-    this.store.set({ answering: g ? { ...rest, [threadId]: g } : rest });
+  /** answering picks the goal the thread's box answers. */
+  answering(threadId: string, g: GoalRef): void {
+    const { answering, declined } = this.store.get();
+    const { [threadId]: _, ...rest } = declined;
+    this.store.set({ answering: { ...answering, [threadId]: g }, declined: rest });
+  }
+
+  /** decline makes what is sent in the thread ordinary messages, until another question is asked there or Answer is tapped. */
+  decline(threadId: string): void {
+    const { answering, declined, threads } = this.store.get();
+    const { [threadId]: _, ...rest } = answering;
+    this.store.set({ answering: rest, declined: { ...declined, [threadId]: asks(threads[threadId], threadId) } });
   }
 
   async newThread(b: BotRosterRow): Promise<void> {

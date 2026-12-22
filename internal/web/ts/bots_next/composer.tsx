@@ -6,6 +6,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "re
 import type { BotRosterRow } from "../api/types.gen";
 import { addFiles, clipboardFiles, dropPick, LIMITS, type Picked } from "./attachments";
 import { threadCancelTarget } from "./chatstate";
+import { answerTo } from "./engine";
 import { cx, Icon, IconButton, useApp, useEngine } from "./ui";
 import { touchOnly } from "./viewport";
 
@@ -29,9 +30,7 @@ export function Composer(props: { bot: BotRosterRow; threadId: string; shown: bo
     return t !== undefined && threadCancelTarget(t) !== "";
   });
   const nothing = empty && !files.length;
-  const answering = useApp((s) => s.answering[threadId]);
-  // it may have been answered elsewhere
-  const waits = useApp((s) => s.threads[threadId]?.bot?.goals?.some((g) => g.id === answering?.id && g.status === "needs_input") ?? !s.threads[threadId]?.ready);
+  const answering = useApp((s) => answerTo(s, threadId));
 
   const fit = (): void => {
     const el = box.current;
@@ -47,8 +46,7 @@ export function Composer(props: { bot: BotRosterRow; threadId: string; shown: bo
     const el = box.current;
     const text = el?.value.trim() ?? "";
     if (!el || (!text && !files.length)) return;
-    engine.send(bot.id, threadId, text, files, answering?.id).catch(() => {}); // the message itself says so
-    engine.answering(threadId, null);
+    engine.send(bot.id, threadId, text, files).catch(() => {}); // the message itself says so
     el.value = "";
     el.dispatchEvent(new Event("input"));
     setFiles([]);
@@ -158,11 +156,11 @@ export function Composer(props: { bot: BotRosterRow; threadId: string; shown: bo
         add(e.dataTransfer.files);
       }}>
       <div className={cx("flex flex-col rounded-[26px] border border-solid bg-panel p-1 shadow-md focus-within:border-muted", dropping ? "border-dashed border-muted" : "border-line-strong")}>
-        {answering && waits && (
+        {answering && (
           <div data-answering={answering.id} className="flex items-center gap-1 pl-3.5 text-[12.5px] text-muted">
             <span className="min-w-0 flex-1 truncate"><span className="font-semibold text-orange">Answering:</span> {answering.title}</span>
-            <button type="button" aria-label="Do not answer this goal" className="tap size-7 shrink-0 text-center text-base hover:text-fg pointer-coarse:size-11"
-              onClick={() => engine.answering(threadId, null)}>×</button>
+            <button type="button" aria-label="Do not answer this goal" title="Send an ordinary message: the goal goes on waiting" className="tap size-7 shrink-0 text-center text-base hover:text-fg pointer-coarse:size-11"
+              onClick={() => engine.decline(threadId)}>×</button>
           </div>
         )}
         {files.length > 0 && (
@@ -189,7 +187,7 @@ export function Composer(props: { bot: BotRosterRow; threadId: string; shown: bo
               e.target.value = "";
             }} />
           <div className="min-w-0 flex-1">
-            <textarea ref={box} rows={1} name="text" className="composer-text" aria-label={`Message ${bot.name}`} placeholder={answering && waits ? "Your answer…" : `Message ${bot.name}…`}
+            <textarea ref={box} rows={1} name="text" className="composer-text" aria-label={`Message ${bot.name}`} placeholder={answering ? "Your answer…" : `Message ${bot.name}…`}
               title="Enter sends · Shift+Enter adds a line · drop or paste files"
               onPaste={(e) => {
                 const pasted = clipboardFiles(e.clipboardData);

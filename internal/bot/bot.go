@@ -875,6 +875,7 @@ type NewMessage struct {
 	ThreadID, Text string
 	ClientID       string // the sending client's own id for it (Post)
 	GoalID         string // the goal of its thread whose question it answers
+	NotAnswer      bool   // it answers none, though one waits there
 }
 
 // PostMessageOnce is PostMessage for a client that may try again (Post).
@@ -885,7 +886,8 @@ func (s *Store) PostMessageOnce(ctx context.Context, account int64, actor Actor,
 // Post is PostMessage for a client that may try again, or that answers a goal. When the bot already
 // has a message with the client's id, it answers with that one (created is false) and posts, queues
 // and steers nothing; the same id with other words or in another thread is a conflict. An answer goes
-// to the goal it names while that waits for one, and is an ordinary message once it does not.
+// to the goal it names while that waits for one, and is an ordinary message once it does not. One that
+// names none goes to the goal of its thread that asked last, unless it is NotAnswer.
 func (s *Store) Post(ctx context.Context, account int64, actor Actor, ref string, in NewMessage) (out Message, created bool, err error) {
 	threadID, clientID := in.ThreadID, in.ClientID
 	text, err := checkBody(in.Text)
@@ -926,6 +928,9 @@ func (s *Store) Post(ctx context.Context, account int64, actor Actor, ref string
 			}
 		}
 		goalID := strings.TrimSpace(in.GoalID)
+		if goalID != "" && in.NotAnswer {
+			return bad("give goalId or notAnswer, not both")
+		}
 		if goalID != "" {
 			if !uuidRe.MatchString(goalID) {
 				return ErrNotFound
@@ -953,7 +958,7 @@ func (s *Store) Post(ctx context.Context, account int64, actor Actor, ref string
 				return nameClientMessage(ctx, tx, &out, clientID)
 			}
 		}
-		if out, err = postUserMessage(ctx, tx, account, b, thread, actor.Origin, actor.Name, text, goalID, ids, s.now()); err != nil {
+		if out, err = postUserMessage(ctx, tx, account, b, thread, actor.Origin, actor.Name, text, goalID, in.NotAnswer, ids, s.now()); err != nil {
 			return err
 		}
 		if err := nameClientMessage(ctx, tx, &out, clientID); err != nil {
@@ -997,8 +1002,8 @@ func nameClientMessage(ctx context.Context, tx pgx.Tx, m *Message, clientID stri
 // postUserMessage writes a user message to the bot's thread and binds it to a turn: a follow-up
 // to a turn still working on the thread joins it (steerTx); else it joins the thread's queued
 // turn, or queues one. The owner's answer to a goal that waits for one there (goalID, or with none
-// given the goal that asked last) goes to that goal instead. PostMessage and Delegate share it.
-func postUserMessage(ctx context.Context, tx pgx.Tx, account int64, b Bot, thread, origin, author, text, goalID string, ids []string, now time.Time) (Message, error) {
+// given the goal that asked last) goes to that goal instead, unless it is notAnswer. PostMessage and Delegate share it.
+func postUserMessage(ctx context.Context, tx pgx.Tx, account int64, b Bot, thread, origin, author, text, goalID string, notAnswer bool, ids []string, now time.Time) (Message, error) {
 	out := Message{BotID: b.ID, ThreadID: thread, Role: "user", Origin: origin, Author: author, Body: text, CreatedAt: now}
 	if err := tx.QueryRow(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
 		VALUES ($1, $2, $3, 'user', $4, $5, $6, $7) RETURNING id`, account, b.ID, thread, origin, author, text, now).Scan(&out.ID); err != nil {
@@ -1007,7 +1012,7 @@ func postUserMessage(ctx context.Context, tx pgx.Tx, account int64, b Bot, threa
 	if _, err := tx.Exec(ctx, `UPDATE bot_threads SET last_message_at = $2 WHERE id = $1`, thread, now); err != nil {
 		return Message{}, err
 	}
-	if origin == OriginOwner {
+	if origin == OriginOwner && !notAnswer {
 		g, err := scanGoal(tx.QueryRow(ctx, `SELECT `+goalColumns+` FROM bot_goals
 			WHERE account_id = $1 AND bot_id = $2::uuid AND thread_id = $3::uuid AND status = 'needs_input' AND ($4 = '' OR id::text = lower($4))
 			ORDER BY updated_at DESC, id LIMIT 1 FOR UPDATE`, account, b.ID, thread, goalID))

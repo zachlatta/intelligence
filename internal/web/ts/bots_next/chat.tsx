@@ -103,9 +103,7 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
       className={cx("absolute inset-0 flex min-w-0 flex-col bg-bg", !shown && "invisible")}>
       <Header bot={bot} threadId={threadId} status={thread.ready ? threadStatus(thread) : ""} />
       {goals.length > 0 && (
-        <div className="max-h-[18dvh] shrink-0 overflow-y-auto overscroll-contain" data-goal-strips>
-          {goals.map((g) => <GoalStrip key={g.id} bot={bot} goal={g} threadId={threadId} />)}
-        </div>
+        <GoalStrips bot={bot} goals={goals} threadId={threadId} />
       )}
       {bot.archived ? <Banner>This bot is archived: its history stays readable, and it takes no more turns.</Banner>
         : bot.status === "paused" && <Banner>This bot is paused: messages wait until you resume it in Settings.</Banner>}
@@ -263,22 +261,87 @@ function LivingPages({ bot, onGo }: { bot: BotRosterRow; onGo: () => void }): Re
   );
 }
 
-function GoalStrip({ bot, goal, threadId }: { bot: BotRosterRow; goal: BotStreamGoal; threadId: string }): ReactNode {
+/** GoalStrips are the chat's goals under its header. Of more than two the first shows, and a line that opens the rest. */
+function GoalStrips({ bot, goals, threadId }: { bot: BotRosterRow; goals: BotStreamGoal[]; threadId: string }): ReactNode {
+  const [open, setOpen] = useState(false);
+  const fold = goals.length > 2;
+  const rest = goals.slice(1);
+  const asking = rest.filter((g) => g.status === "needs_input").length;
+  const more = asking ? `${asking} more ${asking === 1 ? "goal needs" : "goals need"} your answer` : `${rest.length} more goals`;
+  const strip = (g: BotStreamGoal, lines: number): ReactNode => <GoalStrip key={g.id} bot={bot} goal={g} threadId={threadId} lines={lines} />;
+  return (
+    <div className="shrink-0" data-goal-strips>
+      {goals[0] && strip(goals[0], goals.length > 1 ? 2 : 4)}
+      {fold && (
+        <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} data-more-goals
+          className={cx("tap flex w-full items-center justify-center gap-1 border-0 border-b border-solid border-line px-4 py-1.5 text-[13px] font-semibold", asking ? "bg-orange-bg text-orange" : "bg-subtle text-fg-2")}>
+          {more}<span className={cx("inline-flex transition-transform", open && "rotate-180")}><Icon name="chevron" size={15} /></span>
+        </button>
+      )}
+      {fold ? open && <div className="goal-more overflow-y-auto overscroll-contain">{rest.map((g) => strip(g, 2))}</div> : rest.map((g) => strip(g, 1))}
+    </div>
+  );
+}
+
+/** Question is what a goal asks: its first lines, and all of it on a tap when there is more. */
+function Question({ text, lines }: { text: string; lines: number }): ReactNode {
+  const ref = useRef<HTMLDivElement>(null);
+  const [open, setOpen] = useState(false);
+  const [cut, setCut] = useState(false);
+  useEffect(() => setOpen(false), [text]);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el || open) return;
+    const look = (): void => setCut(el.scrollHeight > el.clientHeight + 1);
+    look();
+    if (typeof ResizeObserver !== "function") return;
+    const seen = new ResizeObserver(look);
+    seen.observe(el);
+    return () => seen.disconnect();
+  }, [text, lines, open]);
+  const words = "min-w-0 whitespace-pre-line text-[14.5px] font-medium leading-snug wrap-anywhere";
+  const toggle = (label: string): ReactNode => (
+    <span className="inline-flex shrink-0 items-center gap-0.5 text-[13px] font-semibold text-orange">{label}<span className={cx("inline-flex", open && "rotate-180")}><Icon name="chevron" size={14} /></span></span>
+  );
+  if (open) {
+    return (
+      <>
+        <div data-question tabIndex={0} role="region" aria-label="The whole question" className={cx(words, "goal-question overflow-y-auto overscroll-contain")}>{text}</div>
+        <button type="button" aria-expanded onClick={() => setOpen(false)} className="tap flex w-full items-center justify-end">{toggle("Show less")}</button>
+      </>
+    );
+  }
+  return (
+    <div className={cx("relative flex items-center gap-2.5", cut && "tap")}>
+      <div ref={ref} data-question className={cx(words, "flex-1", { 1: "line-clamp-1", 2: "line-clamp-2", 4: "line-clamp-4" }[lines])}>{text}</div>
+      {cut && (
+        <>
+          {toggle("Show all")}
+          {/* the whole of the question opens it */}
+          <button type="button" aria-expanded={false} aria-label="Show the whole question" onClick={() => setOpen(true)} className="absolute inset-0" />
+        </>
+      )}
+    </div>
+  );
+}
+
+function GoalStrip({ bot, goal, threadId, lines }: { bot: BotRosterRow; goal: BotStreamGoal; threadId: string; lines: number }): ReactNode {
   const engine = useEngine();
   const goals = (): void => engine.router.go({ bot: Engine.refOf(bot), thread: threadId === bot.defaultThreadId ? "" : threadId, tab: "goals" });
   const strip = "flex shrink-0 items-center gap-2.5 border-0 border-b border-solid border-line px-4 py-1.5";
   if (goal.status === "needs_input") {
     return (
-      <div data-goal-strip={goal.id} className={cx(strip, "bg-orange-bg")}>
-        <button type="button" aria-label={`Goal: ${goal.title}. ${goal.question} Open goals`} className="tap min-w-0 flex-1 py-0.5 text-left" onClick={goals}>
-          <span className="flex items-center gap-2 text-[12.5px]">
+      <div data-goal-strip={goal.id} className="border-0 border-b border-solid border-line bg-orange-bg px-4 pb-1 pt-0.5 md:pb-2 md:pt-1.5">
+        {/* Answer is beside the title, so it stays in view however long the question is */}
+        <div className="flex items-center gap-2.5">
+          <button type="button" aria-label={`Goal: ${goal.title}. Open goals`} className="tap flex min-w-0 flex-1 items-center gap-2 text-left text-[12.5px]" onClick={goals}>
             <span className="size-2 shrink-0 rounded-full bg-orange" />
             <span className="shrink-0 font-semibold text-orange">{goalStatus(goal.status)}</span>
             <span className="truncate text-fg-2">{goal.title}</span>
-          </span>
-          <span data-question className="mt-0.5 block whitespace-pre-line text-[14.5px] font-medium leading-snug wrap-anywhere">{goal.question}</span>
-        </button>
-        {!bot.archived && <AnswerButton bot={bot} goal={goal} />}
+          </button>
+          {!bot.archived && <AnswerButton bot={bot} goal={goal} />}
+        </div>
+        <Question text={goal.question} lines={lines} />
       </div>
     );
   }
