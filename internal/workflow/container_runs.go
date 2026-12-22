@@ -419,6 +419,8 @@ func transientContainerStartFailure(c fleet.Command, repo string) (string, bool)
 	if c.Status == hostclient.CommandExpired {
 		return "timed out", true
 	}
+	// Before the deny-list: the exact match admits nothing else, and the checkout's name in it (a
+	// repository called quota-timeout, say) must not read as another cause.
 	if canonicalRepo(repo) != "" && isInterruptedRefListing(c.Error, repo) {
 		return "GitHub ref listing interrupted", true
 	}
