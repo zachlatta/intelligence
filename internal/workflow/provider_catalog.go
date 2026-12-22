@@ -161,6 +161,9 @@ func (e *Engine) providerRefused(ctx context.Context, tx pgx.Tx, r run, provider
 		return true, "", err
 	}
 	others := slices.DeleteFunc(hosts, func(h string) bool { return h == r.Host })
+	if others, err = finderRunHosts(ctx, tx, r, repos, others); err != nil {
+		return true, "", err
+	}
 	if others, err = capableHosts(ctx, tx, others, runModelNeeds(r)); err != nil {
 		return true, "", err
 	}

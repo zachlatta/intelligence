@@ -339,3 +339,33 @@ func TestNamedHostRunWaitsForTheHostsCatalog(t *testing.T) {
 		t.Fatalf("host-a got %s, want the run's workspace", c.Kind)
 	}
 }
+
+// A burst devbox without the repositories an auto run's project finder chooses from is nowhere
+// else either: the queue would never move the run there, so it fails with the reason.
+func TestProviderDisabledStartErrorDoesNotQueueAFinderForABoxWithoutItsChoices(t *testing.T) {
+	t.Parallel()
+	f := newCatalogFleet(t, map[string][]hostclient.Provider{"host-a": withAntigravity, "host-b": withAntigravity})
+	def := workflow.Starting
+	def.Host = "host-a"
+	def.Project = workflow.Project{Mode: workflow.ProjectMatch, Provider: "antigravity", Model: "gemini-4-neon-medium", Instructions: "Pick the repository."}
+	wf := createWorkflow(t, f.h, def)
+	f.load(t, "host-a", 1, 0.05)
+	f.load(t, "host-b", 1, 0.05)
+	for _, sql := range []string{
+		`UPDATE hosts SET ephemeral = true WHERE name = 'host-b'`,
+		`UPDATE hosts SET projects = projects || '[{"directory":"/w/other","name":"other","kind":"git"}]'::jsonb WHERE name = 'host-a'`,
+	} {
+		if _, err := f.d.Owner.Exec(t.Context(), sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+	code, run := startRunOn(t, f.h, wf, "Fix the login page", "auto")
+	if code != http.StatusCreated {
+		t.Fatalf("POST host auto = %d %s", code, run)
+	}
+	a := f.streams["host-a"]
+	failCommand(t, a, a.command(), providerDisabled)
+	if s := runField(t, f.h, run, "status"); s != "failed" {
+		t.Fatalf("run = %v (%v), want failed: no other host has its choices", s, runField(t, f.h, run, "queue_reason"))
+	}
+}

@@ -318,6 +318,14 @@ func (e *Engine) placeNewRun(ctx context.Context, tx pgx.Tx, account int64, d De
 			return "", err
 		}
 	}
+	if len(repos) == 0 && explicitRepo == "" && len(hosts) > 0 && d.normalized().Project.Mode == ProjectMatch {
+		if hosts, err = finderHosts(ctx, tx, d.Host, optional, hosts); err != nil {
+			return "", err
+		}
+		if len(hosts) == 0 && !deps {
+			return "", bad("host auto: only burst devboxes are connected and available now, and none has every repository of %s's for the project finder to choose from; name one a box has with a leading \"Repo:\" line", d.Host)
+		}
+	}
 	if len(hosts) > 0 {
 		if hosts, err = e.filterDevboxLifetime(ctx, tx, hosts, account, workflowID, e.Now()); err != nil {
 			return "", err
@@ -440,6 +448,9 @@ func (e *Engine) MoveRunHost(ctx context.Context, account int64, runID, to strin
 			if hosts, err = e.eligibleHosts(ctx, tx, account, repos); err != nil {
 				return err
 			}
+			if hosts, err = finderRunHosts(ctx, tx, r, repos, hosts); err != nil {
+				return err
+			}
 			if hosts, err = e.filterDevboxLifetime(ctx, tx, hosts, account, r.WorkflowID, e.Now()); err != nil {
 				return err
 			}
@@ -532,15 +543,24 @@ func moverWords(ctx context.Context) string {
 	return "hand"
 }
 
-// finderHosts are those of hosts a run whose project is still to be found may move to from home.
+// finderRunHosts are those of hosts run r may be placed on, given the repositories it needs: all of
+// them, unless its project is still to be found (finderHosts).
+func finderRunHosts(ctx context.Context, tx pgx.Tx, r run, repos, hosts []string) ([]string, error) {
+	if len(repos) > 0 || r.ProjectSelected || r.Def.normalized().Project.Mode != ProjectMatch {
+		return hosts, nil
+	}
+	return finderHosts(ctx, tx, r.Host, extractRequestedRepoPrefix(r.Input), hosts)
+}
+
+// finderHosts are those of hosts a run whose project is still to be found may take instead of home.
 // Its finder picks among its host's repositories, and a burst devbox has only some of them: there
 // the run must name one the box has (hint, a leading "Repo:" line), or the box must have every one
 // home does, or the finder would settle for the wrong project.
 func finderHosts(ctx context.Context, tx pgx.Tx, home, hint string, hosts []string) ([]string, error) {
 	rows, err := tx.Query(ctx, `SELECT h.name FROM hosts h WHERE h.name = ANY($1::text[]) AND (NOT h.ephemeral
 		OR EXISTS (SELECT 1 FROM host_repositories hr WHERE hr.host = h.name AND hr.directory = $3)
-		OR ($3 = '' AND NOT EXISTS (SELECT 1 FROM host_repositories mine WHERE mine.host = $2
-			AND NOT EXISTS (SELECT 1 FROM host_repositories hr WHERE hr.host = h.name AND hr.directory = mine.directory))))`,
+		OR NOT EXISTS (SELECT 1 FROM host_repositories mine WHERE mine.host = $2
+			AND NOT EXISTS (SELECT 1 FROM host_repositories hr WHERE hr.host = h.name AND hr.directory = mine.directory)))`,
 		hosts, home, hint)
 	if err != nil {
 		return nil, err
@@ -632,10 +652,8 @@ func (e *Engine) replaceOne(ctx context.Context, tx pgx.Tx, id string) error {
 		return err
 	}
 	others := slices.DeleteFunc(slices.Clone(hosts), func(h string) bool { return h == r.Host })
-	if len(repos) == 0 && r.Def.Project.Mode == ProjectMatch && !r.ProjectSelected {
-		if others, err = finderHosts(ctx, tx, r.Host, extractRequestedRepoPrefix(r.Input), others); err != nil {
-			return err
-		}
+	if others, err = finderRunHosts(ctx, tx, r, repos, others); err != nil {
+		return err
 	}
 	needs := runModelNeeds(r)
 	if others, err = capableHosts(ctx, tx, others, needs); err != nil || len(others) == 0 {
