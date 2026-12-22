@@ -20,7 +20,7 @@ var loginsJS []byte
 
 var loginsScript = asset("logins.js", "text/javascript; charset=utf-8", loginsJS)
 
-// hostalerts.js shows a red note on every page for each host with active runs that stopped
+// hostalerts.js shows a red note on every page for each host that stopped
 // reporting (host_silence_current, kept by internal/hostwatch). It only reads.
 //
 //go:embed dist/hostalerts.js

@@ -44,7 +44,7 @@ function note(a: HostSilence): HTMLDivElement {
   head.append(link, " stopped reporting");
   what.append(head);
   what.append(" " + span(Date.now() - Date.parse(a.last_seen)) + " ago (last heard " + when(a.last_seen) + "). ");
-  what.append(a.active_runs === 1 ? "1 run is waiting on it. " : a.active_runs + " runs are waiting on it. ");
+  what.append(a.active_runs === 1 ? "1 run is waiting on it. " : (a.active_runs || "No") + " runs are waiting on it. ");
   if (a.oom_kills > 0) {
     what.append("Last recorded: " + a.oom_kills + (a.oom_kills === 1 ? " OOM kill" : " OOM kills") +
       (a.last_oom_at ? " up to " + when(a.last_oom_at) : "") + (a.oom_comms ? " (" + a.oom_comms + ")" : "") + ". ");

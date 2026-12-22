@@ -44,8 +44,8 @@ type Message struct {
 	Actions []Action `json:"actions,omitempty"`
 	// SuppressAndroidBrowserIfSSE suppresses delivery to Android browser Web Push subscriptions
 	// when an Android native SSE client is actively connected with suppression enabled.
-	// Only notifications also emitted to notification_events set this to true; other alerts
-	// (such as hostwatch alerts or account Web Push tests) leave it false.
+	// Only notifications also emitted to notification_events may set it. Hostwatch alerts are
+	// emitted there too but leave it false: a duplicate is better than a missed alert.
 	SuppressAndroidBrowserIfSSE bool `json:"-"`
 }
 

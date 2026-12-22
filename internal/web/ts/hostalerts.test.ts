@@ -93,6 +93,15 @@ describe("hostalerts.ts", () => {
     expect(text).toContain("The phone notification failed: PDW notify HTTP 502");
   });
 
+  test("says no runs wait on an idle host", async () => {
+    const idle = await runHostAlerts([
+      ["box-3", "2026-11-19T12:07:00Z", "2026-11-19T12:17:30Z", 0, 0, null, "", true, null, ""],
+    ]);
+
+    expect(idle.notes).toHaveLength(1);
+    expect(idle.notes[0]?.text ?? "").toContain("No runs are waiting on it.");
+  });
+
   test("leaves title untouched and renders no banners when no hosts are silent", async () => {
     const empty = await runHostAlerts([]);
     expect(empty).toEqual({
