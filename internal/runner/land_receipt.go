@@ -184,6 +184,11 @@ func writeLandRecord(path string, rec landRecord) error {
 	if err != nil {
 		return err
 	}
+	return writeReceiptFile(path, b)
+}
+
+// writeReceiptFile writes b to path (0600), durably, through a temporary file renamed into place.
+func writeReceiptFile(path string, b []byte) error {
 	tmp := path + ".tmp"
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {

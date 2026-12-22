@@ -199,7 +199,7 @@ type state struct {
 	// again after it failed: the agents' home may be gone by then.
 	Transcripts []TranscriptFile `json:"transcripts,omitempty"`
 	// CreatedAt is when this container generation was created on this host.
-	CreatedAt time.Time `json:"created_at,omitempty"`
+	CreatedAt time.Time `json:"created_at,omitzero"`
 }
 
 // owner is the server path of the run (or bot turn) the container belongs to.
@@ -1113,11 +1113,22 @@ func (m *Manager) Remove(ctx context.Context, runID string, collect bool) (Remov
 		return RemoveResult{}, errors.New("a run container needs the run's id")
 	}
 	defer m.lockRun(runID)()
-	res, _, _, _, err := m.removeLocked(ctx, runID, collect, false)
-	return res, err
+	out, err := m.removeLocked(ctx, runID, collect, false)
+	return out.res, err
 }
 
-func (m *Manager) removeLocked(ctx context.Context, runID string, collect, priorCheckpointSaved bool) (RemoveResult, bool, string, bool, error) {
+// removeOutcome is a removal's result with what its receipt records beyond it.
+type removeOutcome struct {
+	res        RemoveResult
+	kept       bool   // the run's checkout stayed on this host
+	checkpoint string // cpOutcome*
+	stopped    bool   // the container is confirmed stopped or removed
+}
+
+// removeLocked is Remove with the run's lock held. priorCheckpointSaved says an earlier attempt
+// saved the last checkpoint and the container has been stopped since: with nothing newer to
+// collect, the checkout need not be kept.
+func (m *Manager) removeLocked(ctx context.Context, runID string, collect, priorCheckpointSaved bool) (removeOutcome, error) {
 	r := m.record(runID)
 	gen := -1
 	if r != nil {
@@ -1151,7 +1162,7 @@ func (m *Manager) removeLocked(ctx context.Context, runID string, collect, prior
 				_ = os.RemoveAll(dir)
 			}
 		}
-		return res, kept, cpOutcome, rmErr == nil, err
+		return removeOutcome{res, kept, cpOutcome, rmErr == nil}, err
 	}
 	r.removed.Store(true) // a start still waiting for this container stops (Create)
 	g := r.st.Generation
@@ -1225,10 +1236,10 @@ func (m *Manager) removeLocked(ctx context.Context, runID string, collect, prior
 			Detail: err.Error()}); rerr != nil {
 			m.cfg.Logf("runner: run %s: reporting %s: %v", runID, PhaseFailed, rerr)
 		}
-		return res, kept, cpOutcome, stopped, err
+		return removeOutcome{res, kept, cpOutcome, stopped}, err
 	}
 	report(PhaseRemoved, res.CheckpointError)
-	return res, kept, cpOutcome, stopped, nil
+	return removeOutcome{res, kept, cpOutcome, stopped}, nil
 }
 
 // checkoutKept says, in a removal's result and report, that the run's checkout stayed on the host.
@@ -1331,6 +1342,7 @@ func (m *Manager) teardown(ctx context.Context, r *run, reason string, how teard
 	return err
 }
 
+// teardownWithStatus is teardown, also saying whether the container is confirmed stopped or removed.
 func (m *Manager) teardownWithStatus(ctx context.Context, r *run, reason string, how teardownHow) (bool, error) {
 	m.detachRun(r)
 	r.mu.Lock()
