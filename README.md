@@ -1937,10 +1937,33 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   restarted host client too. A failed start, and a start a newer generation replaced, copy nothing:
   the run's home stays for its removal. Delivery stays best effort, and never holds up or fails a
   removal. It does not cover what a CLI had not written when the stop's 30 seconds ended and it was
-  killed; a session over the limits (its earlier copy, if any, stays, with that copy's receipt); a
-  last copy that fails (a full disk, say), which is logged, the home going all the same; and the
-  receipts of a removal that finished but whose answer was lost and whose directory is gone, though
-  the copies themselves stay on the host.
+  killed; a session over the limits (its earlier copy, if any, stays, with that copy's receipt); or
+  a last copy that fails (a full disk, say), which is logged, the home going all the same.
+- **Terminal removal receipt recovery.** A host can receive the same `run_container_remove` command
+  again when its stream drops before the server acknowledges the result. Within the same host
+  process, `hostclient.Runner` resends its cached result. Across an ordinary host process restart,
+  `runner.Manager.RemoveCommand` keeps a private, digest-checked removal receipt under
+  `<HOST_RUNNER_STATE_DIR>/remove-receipts/` (`0700` directory, `0600` files, outside every run
+  directory and guest mount), bounded (256 receipts) and expiring (24 hours or shortly after the
+  command's expiry). Each receipt binds the server URL, command id, run id, container id and
+  generation, and `collect` scope, and stores only the minimal checkout/checkpoint outcome and
+  transcript metadata (`provider`, `sessionId`, `path`, `bytes`, `sha256`) — never session
+  contents, diffs, raw errors, bearer material, or run credentials. On redelivery after a restart:
+  a valid completed receipt replays the recorded outcome (`replayed: true`) with no duplicate
+  cleanup and no effect on any replacement container; a recorded cleanup failure retries cleanup
+  for the same generation; and when recovery is impossible (missing, damaged, expired, or
+  mismatched receipt with an absent container or a newer replacement generation), the host reports
+  uncertainty (`failed` with `uncertain: true`) rather than empty success. On the server,
+  `fleet.Registry.UpdateCommand` commits the command result and its valid `run_agent_transcripts`
+  rows atomically in one transaction (a rejected receipt write rolls back so the command stays
+  retryable; only succeeded commands record receipts). Repeated replies for the same command are
+  no-ops and keep `copied_at` unchanged; older checkpoint replies (delayed first replies or
+  duplicates) never overwrite a newer checkpoint or a committed removal receipt (whether the run's
+  `archive_command` or a retired generation's removal on a move or host loss), while preserving
+  earlier evidence for other paths and enforcing account and host isolation. Recovery boundaries:
+  if the host loses or corrupts its local receipt directory, or the receipt expires before
+  redelivery after the container directory is gone, the host cannot reconstruct lost transcripts
+  and reports uncertainty (the copies themselves remain in `HOST_RUNNER_TRANSCRIPTS_DIR`).
 - **Archived Codex rollouts.** Codex archives a session by moving its rollout, under the same name,
   from `.codex/sessions/YYYY/MM/DD/` to a flat `.codex/archived_sessions/` (unarchiving moves it
   back to the day its name gives), so a worker whose session was archived before a copy would

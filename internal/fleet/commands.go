@@ -273,42 +273,65 @@ func (r *Registry) UpdateCommand(ctx context.Context, host string, u hostclient.
 			result = u.Result
 		}
 		sql = `UPDATE commands SET status = $4, result = $5, error = $6, finished_at = $3
-			WHERE host = $1 AND id = $2 AND status NOT IN ('succeeded', 'failed')`
+			WHERE host = $1 AND id = $2 AND status NOT IN ('succeeded', 'failed')
+			RETURNING kind, args, created_at`
 		args = append(args, u.Status, result, u.Error)
 	default:
 		return fmt.Errorf("a host cannot set a command %q", u.Status)
 	}
 	var changed bool
 	err := pgx.BeginFunc(ctx, r.p, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, sql, args...)
-		if err != nil || tag.RowsAffected() == 0 {
-			return err
+		var kind string
+		var cmdArgs []byte
+		var createdAt time.Time
+		if u.Status == hostclient.CommandRunning {
+			tag, err := tx.Exec(ctx, sql, args...)
+			if err != nil || tag.RowsAffected() == 0 {
+				return err
+			}
+		} else {
+			err := tx.QueryRow(ctx, sql, args...).Scan(&kind, &cmdArgs, &createdAt)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
 		}
 		changed = true
-		// When park_agents succeeds, propagate any sub-agents it archived into queued send_message
-		// commands waiting on it via afterCommand so replies landing mid-park unpark them too.
 		if u.Status == hostclient.CommandSucceeded && len(u.Result) > 0 {
 			var res hostclient.CommandResult
-			if json.Unmarshal(u.Result, &res) == nil && res.ParkedAgents != nil && len(*res.ParkedAgents) > 0 {
-				if _, err := tx.Exec(ctx, `UPDATE commands
-					SET args = jsonb_set(args, '{unparkAgents}', merged.ids)
-					FROM (
-						SELECT c.id AS cmd_id, jsonb_agg(DISTINCT a.agent_id ORDER BY a.agent_id) AS ids
-						FROM commands c
-						CROSS JOIN LATERAL (
-							SELECT jsonb_array_elements_text(coalesce(c.args->'unparkAgents', '[]'::jsonb)) AS agent_id
-							UNION
-							SELECT unnest($3::text[]) AS agent_id
-						) a
-						WHERE c.host = $1 AND c.kind = 'send_message' AND c.status = 'queued'
-						  AND c.args->>'afterCommand' = $2
-						  AND a.agent_id <> '' AND a.agent_id <> coalesce(c.args->>'agentId', '')
-						GROUP BY c.id
-					) merged
-					WHERE commands.id = merged.cmd_id
-					  AND EXISTS (SELECT 1 FROM commands p WHERE p.id = $2::uuid AND p.kind = 'park_agents')`,
-					host, u.ID, *res.ParkedAgents); err != nil {
-					return err
+			if json.Unmarshal(u.Result, &res) == nil {
+				if kind == hostclient.RunContainerCheckpointKind || kind == hostclient.RunContainerRemoveKind {
+					if err := RecordContainerTranscriptsTx(ctx, tx, Command{
+						ID: u.ID, Host: host, Kind: kind, Args: cmdArgs, Status: u.Status, CreatedAt: createdAt.UTC(),
+					}, res, at); err != nil {
+						return err
+					}
+				}
+				// When park_agents succeeds, propagate any sub-agents it archived into queued send_message
+				// commands waiting on it via afterCommand so replies landing mid-park unpark them too.
+				if res.ParkedAgents != nil && len(*res.ParkedAgents) > 0 {
+					if _, err := tx.Exec(ctx, `UPDATE commands
+						SET args = jsonb_set(args, '{unparkAgents}', merged.ids)
+						FROM (
+							SELECT c.id AS cmd_id, jsonb_agg(DISTINCT a.agent_id ORDER BY a.agent_id) AS ids
+							FROM commands c
+							CROSS JOIN LATERAL (
+								SELECT jsonb_array_elements_text(coalesce(c.args->'unparkAgents', '[]'::jsonb)) AS agent_id
+								UNION
+								SELECT unnest($3::text[]) AS agent_id
+							) a
+							WHERE c.host = $1 AND c.kind = 'send_message' AND c.status = 'queued'
+							  AND c.args->>'afterCommand' = $2
+							  AND a.agent_id <> '' AND a.agent_id <> coalesce(c.args->>'agentId', '')
+							GROUP BY c.id
+						) merged
+						WHERE commands.id = merged.cmd_id
+						  AND EXISTS (SELECT 1 FROM commands p WHERE p.id = $2::uuid AND p.kind = 'park_agents')`,
+						host, u.ID, *res.ParkedAgents); err != nil {
+						return err
+					}
 				}
 			}
 		}
@@ -318,7 +341,7 @@ func (r *Registry) UpdateCommand(ctx context.Context, host string, u hostclient.
 				return err
 			}
 		}
-		_, err = tx.Exec(ctx, notifySQL, CommandTopic(u.ID))
+		_, err := tx.Exec(ctx, notifySQL, CommandTopic(u.ID))
 		return err
 	})
 	if err != nil || changed {

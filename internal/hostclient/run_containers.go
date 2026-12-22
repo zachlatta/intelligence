@@ -41,6 +41,7 @@ type RunContainers interface {
 	Exec(ctx context.Context, runID string, argv []string) (runner.ExecResult, error)
 	Checkpoint(ctx context.Context, runID, reason string, step *int) (runner.CheckpointResult, error)
 	Remove(ctx context.Context, runID string, collect bool) (runner.RemoveResult, error)
+	RemoveCommand(ctx context.Context, req runner.RemoveRequest) (runner.RemoveResult, error)
 	// Gate runs the run's declared checks at sha.
 	Gate(ctx context.Context, runID, sha string, reviewed []string) (runner.GateResult, error)
 	// Land lands q.Sha, rechecking unless its rebased tree is q.Attested's, at most once per
@@ -266,7 +267,14 @@ func executeRunContainer(ctx context.Context, rc RunContainers, cmd Command, par
 		out.Checkpoint = &r
 	case RunContainerRemoveArgs:
 		var r runner.RemoveResult
-		r, err = rc.Remove(ctx, a.RunID, a.Collect)
+		r, err = rc.RemoveCommand(ctx, runner.RemoveRequest{
+			RunID:      a.RunID,
+			Collect:    a.Collect,
+			CommandID:  cmd.ID,
+			Redelivery: cmd.Attempt > 1,
+			CreatedAt:  cmd.CreatedAt,
+			ExpiresAt:  cmd.ExpiresAt,
+		})
 		out.Remove = &r
 	case RunContainerGateArgs:
 		var r runner.GateResult

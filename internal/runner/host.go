@@ -63,8 +63,10 @@ type HostConfig struct {
 	// each checkpoint and at removal), for the host's agent session ingest: the host user's
 	// home, so they land among its own ~/.claude/projects and ~/.codex/sessions. "" copies none.
 	TranscriptDir string
-	Logf          func(format string, args ...any)
-	Now           func() time.Time
+	// RemoveReceiptTTL bounds how long completed removal receipts stay on disk; default 24 hours.
+	RemoveReceiptTTL time.Duration
+	Logf             func(format string, args ...any)
+	Now              func() time.Time
 }
 
 // CreateSpec is one run container to create (the run_container_create command).
@@ -158,12 +160,18 @@ func deliveryOf(meta Meta) *Delivery {
 // RemoveResult says whether the last checkpoint was kept: removal goes on when it fails.
 type RemoveResult struct {
 	Container  string            `json:"container"`
+	Generation *int              `json:"generation,omitempty"`
 	Checkpoint *CheckpointResult `json:"checkpoint,omitempty"`
 	// CheckpointError is why the last checkpoint failed; the container was removed anyway.
 	CheckpointError string `json:"checkpointError,omitempty"`
 	// Transcripts are the agents' session files copied out of the container's home, as the host
 	// holds them: with a removal that succeeded, what they held once the container had stopped.
 	Transcripts []TranscriptFile `json:"transcripts,omitempty"`
+	// Replayed reports that this outcome was replayed from a local removal receipt on redelivery.
+	Replayed bool `json:"replayed,omitempty"`
+	// Uncertain reports that a redelivered removal could not verify or recover its prior outcome.
+	Uncertain       bool   `json:"uncertain,omitempty"`
+	UncertainReason string `json:"uncertainReason,omitempty"`
 }
 
 // state is a run's host-side record, in <run dir>/run.json (0600, never mounted).
@@ -190,6 +198,8 @@ type state struct {
 	// Transcripts are what the run's removal has copied so far, for the receipts of the one run
 	// again after it failed: the agents' home may be gone by then.
 	Transcripts []TranscriptFile `json:"transcripts,omitempty"`
+	// CreatedAt is when this container generation was created on this host.
+	CreatedAt time.Time `json:"created_at,omitempty"`
 }
 
 // owner is the server path of the run (or bot turn) the container belongs to.
@@ -503,7 +513,7 @@ func (m *Manager) Create(ctx context.Context, spec CreateSpec) (CreateResult, er
 	}
 	st := state{RunID: spec.RunID, Container: name, Generation: spec.Generation, Image: spec.Image, Repo: spec.Repo,
 		Branch: spec.Branch, Base: spec.Base, Providers: spec.Providers, Routes: spec.Routes, CapTokens: spec.CapTokens, Paseo: !spec.NoPaseo,
-		BotID: spec.BotID}
+		BotID: spec.BotID, CreatedAt: m.now().UTC()}
 	reportWith := func(ctx context.Context, phase, detail, head, restored string) {
 		if err := m.api.report(ctx, st.owner(), phaseReport{ContainerID: name, Generation: spec.Generation, Image: spec.Image,
 			Phase: phase, Detail: detail, Head: head, Restored: restored}); err != nil {
@@ -1103,6 +1113,11 @@ func (m *Manager) Remove(ctx context.Context, runID string, collect bool) (Remov
 		return RemoveResult{}, errors.New("a run container needs the run's id")
 	}
 	defer m.lockRun(runID)()
+	res, _, _, err := m.removeLocked(ctx, runID, collect)
+	return res, err
+}
+
+func (m *Manager) removeLocked(ctx context.Context, runID string, collect bool) (RemoveResult, bool, string, error) {
 	r := m.record(runID)
 	gen := -1
 	if r != nil {
@@ -1113,6 +1128,8 @@ func (m *Manager) Remove(ctx context.Context, runID string, collect bool) (Remov
 		// Nothing recorded: still make sure no container or network of the run is left.
 		err := errors.Join(m.cfg.Engine.RemoveRun(ctx, runID), m.cfg.Network.Remove(ctx, runID))
 		var res RemoveResult
+		var kept bool
+		var cpOutcome string
 		if dir, derr := m.runDir(runID); derr == nil {
 			res.Transcripts = m.copyTranscripts(runID, dir, true)
 			name := keptCheckoutName(dir)
@@ -1121,6 +1138,8 @@ func (m *Manager) Remove(ctx context.Context, runID string, collect bool) (Remov
 				// A checkout an earlier removal (or a failed start) kept, its record gone: the
 				// removal run again (its answer lost, the host client restarted) keeps it too.
 				res.CheckpointError = "no last checkpoint: the run has no container on this host; " + checkoutKept
+				kept = true
+				cpOutcome = cpOutcomeSkippedNotRunning
 				err = errors.Join(err, keepOnlyCheckout(dir, name))
 			case err != nil:
 				// Not removed: the agents' home stays, with no credential, for the removal run again.
@@ -1131,10 +1150,11 @@ func (m *Manager) Remove(ctx context.Context, runID string, collect bool) (Remov
 				_ = os.RemoveAll(dir)
 			}
 		}
-		return res, err
+		return res, kept, cpOutcome, err
 	}
 	r.removed.Store(true) // a start still waiting for this container stops (Create)
-	res := RemoveResult{Container: r.st.Container}
+	g := r.st.Generation
+	res := RemoveResult{Container: r.st.Container, Generation: &g}
 	// The agents' sessions, once more before the daemon goes (best effort).
 	if err := m.reportAgentSessions(ctx, r); err != nil {
 		m.cfg.Logf("runner: run %s: reporting its agents' sessions: %v", runID, err)
@@ -1144,6 +1164,7 @@ func (m *Manager) Remove(ctx context.Context, runID string, collect bool) (Remov
 			m.cfg.Logf("runner: run %s: reporting %s: %v", runID, phase, err)
 		}
 	}
+	cpOutcome := cpOutcomeNone
 	if collect && r.st.Repo != "" {
 		// An ended run's credential was revoked when it ended: the server answers the collecting
 		// report with the removal command it takes the last checkpoint with instead.
@@ -1164,18 +1185,23 @@ func (m *Manager) Remove(ctx context.Context, runID string, collect bool) (Remov
 		}
 		if err != nil {
 			res.CheckpointError = err.Error()
+			cpOutcome = cpOutcomeFailed
 			m.cfg.Logf("runner: run %s: the last checkpoint failed: %v", runID, err)
 		} else if cp.Head != "" {
 			res.Checkpoint = &cp
+			cpOutcome = cpOutcomeSaved
 		}
 	}
 	// Work the last checkpoint could not keep (no container to take it in, or it failed) stays on
 	// this host, as a failed start leaves it, rather than going with the run's directory.
 	how := removeAll
+	kept := false
 	if collect && res.Checkpoint == nil && r.hasCheckout() {
 		how = removeKeepCheckout
+		kept = true
 		if res.CheckpointError == "" {
 			res.CheckpointError = "no last checkpoint: the run's container was not running; " + checkoutKept
+			cpOutcome = cpOutcomeSkippedNotRunning
 		} else {
 			res.CheckpointError += "; " + checkoutKept
 		}
@@ -1198,10 +1224,10 @@ func (m *Manager) Remove(ctx context.Context, runID string, collect bool) (Remov
 			Detail: err.Error()}); rerr != nil {
 			m.cfg.Logf("runner: run %s: reporting %s: %v", runID, PhaseFailed, rerr)
 		}
-		return res, err
+		return res, kept, cpOutcome, err
 	}
 	report(PhaseRemoved, res.CheckpointError)
-	return res, nil
+	return res, kept, cpOutcome, nil
 }
 
 // checkoutKept says, in a removal's result and report, that the run's checkout stayed on the host.
@@ -1626,12 +1652,16 @@ func (m *Manager) syncAgentSessions(ctx context.Context, r *run, list []paseo.Ag
 // Resume picks up the run containers a restarted host client left running: their agent sockets,
 // renewal and Paseo connections. A run whose container is gone is left for the server to remove.
 func (m *Manager) Resume(ctx context.Context) error {
+	pruneRemoveReceipts(m.removeReceiptsDir(), m.now().UTC(), maxRemoveReceipts, "")
 	entries, err := os.ReadDir(m.cfg.StateDir)
 	if err != nil {
 		return err
 	}
 	var errs []error
 	for _, e := range entries {
+		if e.Name() == removeReceiptsDirName {
+			continue
+		}
 		b, err := os.ReadFile(filepath.Join(m.cfg.StateDir, e.Name(), "run.json"))
 		if err != nil {
 			continue

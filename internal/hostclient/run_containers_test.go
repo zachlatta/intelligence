@@ -15,15 +15,16 @@ import (
 const rcRun = "0123abcd-0000-4000-8000-000000000001"
 
 type fakeRunContainers struct {
-	created  []runner.CreateSpec
-	execs    [][]string
-	cps      []string
-	removed  []bool
-	gates    []string
-	lands    []string
-	landReqs []runner.LandRequest
-	verifies []string
-	failNext error
+	created    []runner.CreateSpec
+	execs      [][]string
+	cps        []string
+	removed    []bool
+	removeReqs []runner.RemoveRequest
+	gates      []string
+	lands      []string
+	landReqs   []runner.LandRequest
+	verifies   []string
+	failNext   error
 }
 
 func (f *fakeRunContainers) Land(_ context.Context, q runner.LandRequest) (runner.LandResult, error) {
@@ -60,6 +61,11 @@ func (f *fakeRunContainers) Checkpoint(_ context.Context, _ string, reason strin
 func (f *fakeRunContainers) Remove(_ context.Context, _ string, collect bool) (runner.RemoveResult, error) {
 	f.removed = append(f.removed, collect)
 	return runner.RemoveResult{Container: "ir-x-g0"}, nil
+}
+
+func (f *fakeRunContainers) RemoveCommand(ctx context.Context, req runner.RemoveRequest) (runner.RemoveResult, error) {
+	f.removeReqs = append(f.removeReqs, req)
+	return f.Remove(ctx, req.RunID, req.Collect)
 }
 
 func TestRunContainerCommandsParse(t *testing.T) {

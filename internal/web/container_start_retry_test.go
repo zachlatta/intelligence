@@ -54,6 +54,17 @@ func (s *scriptedRunContainers) Remove(ctx context.Context, runID string, collec
 	return s.RunContainers.Remove(ctx, runID, collect)
 }
 
+func (s *scriptedRunContainers) RemoveCommand(ctx context.Context, req runner.RemoveRequest) (runner.RemoveResult, error) {
+	s.mu.Lock()
+	if req.Collect {
+		s.events = append(s.events, "remove:collect=true")
+	} else {
+		s.events = append(s.events, "remove:collect=false")
+	}
+	s.mu.Unlock()
+	return s.RunContainers.RemoveCommand(ctx, req)
+}
+
 func v2GitHubDefinition() workflow.Definition {
 	d := v2Definition(workflow.Project{Mode: workflow.ProjectFixed, Directory: "https://github.com/acme/app"})
 	d.Trigger = workflow.TriggerVoiceMemo // sets answer_expected = true so failure alerts would be recorded
