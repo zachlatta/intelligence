@@ -47,21 +47,21 @@ export function Icon({ name, size = 19 }: { name: keyof typeof PATHS; size?: num
   );
 }
 
-export function IconButton(props: { icon: keyof typeof PATHS; label: string; onClick: () => void; className?: string; expanded?: boolean; title?: string }): ReactNode {
+export function IconButton(props: { icon: keyof typeof PATHS; label: string; onClick: () => void; className?: string; title?: string }): ReactNode {
   return (
-    <button type="button" aria-label={props.label} title={props.title ?? props.label} aria-expanded={props.expanded} onClick={props.onClick}
+    <button type="button" aria-label={props.label} title={props.title ?? props.label} onClick={props.onClick}
       className={cx("inline-flex size-9 shrink-0 items-center justify-center rounded-full text-fg-2 hover:bg-raised hover:text-fg pointer-coarse:size-11", props.className)}>
       <Icon name={props.icon} />
     </button>
   );
 }
 
-export function Avatar({ bot, size = "md" }: { bot: BotRosterRow; size?: "sm" | "md" | "lg" }): ReactNode {
-  const dims = { sm: "size-8 text-base", md: "size-[42px] text-xl", lg: "size-[72px] text-[34px]" }[size];
+export function Avatar({ bot, size = "md" }: { bot: BotRosterRow; size?: "md" | "lg" }): ReactNode {
+  const dims = { md: "size-[42px] text-xl", lg: "size-[72px] text-[34px]" }[size];
   return (
     <span className="relative inline-flex shrink-0" aria-hidden="true">
       <span className={cx("avatar inline-flex items-center justify-center rounded-full font-semibold leading-none text-white", `tone-${bot.tone}`, dims)}>{bot.avatar}</span>
-      {bot.primary && size !== "sm" && (
+      {bot.primary && (
         <span title="Primary bot" className="absolute -bottom-0.5 -right-0.5 inline-flex size-[17px] items-center justify-center rounded-full bg-orange text-[10px] leading-none text-panel ring-2 ring-subtle">★</span>
       )}
       {bot.label === "Running" && <span title="Working" className="breathe absolute right-0 top-0 size-2.5 rounded-full bg-green ring-2 ring-subtle" />}

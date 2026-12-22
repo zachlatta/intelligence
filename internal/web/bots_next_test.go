@@ -207,6 +207,10 @@ func TestBotsNextPages(t *testing.T) {
 			t.Errorf("%s revalidated = %d", path, rec.Code)
 		}
 	}
+	// Its style sheet sets nothing on the page's root: ui.css's variables there are the top bar's too.
+	if strings.Contains(string(botsNextCSS), ":root") {
+		t.Error("bots_next.css has a :root rule")
+	}
 	// The classic app stays the default, and each links to the other.
 	if classic := get(t, h, "/bots/chief", nil).Body.String(); !strings.Contains(classic, `href="/bots-next/chief`) {
 		t.Error("the classic chat has no link to the new app")

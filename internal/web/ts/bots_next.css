@@ -7,7 +7,7 @@
 @layer theme, base;
 @import "tailwindcss/theme.css" theme(reference);
 
-@theme inline {
+@theme inline reference {
   --color-*: initial;
   --color-transparent: transparent;
   --color-current: currentColor;

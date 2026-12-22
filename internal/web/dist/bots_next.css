@@ -1,9 +1,6 @@
 /*! tailwindcss v4.3.5 | MIT License | https://tailwindcss.com */
 @layer properties;
 @layer theme, base;
-:root, :host {
-  --shadow-md: var(--shadow-md);
-}
 html.bots-next {
   overflow: hidden;
   overscroll-behavior: none;
@@ -593,10 +590,6 @@ body.bots-next-body {
 #bots-next .size-7 {
   width: calc(var(--spacing, 0.25rem) * 7);
   height: calc(var(--spacing, 0.25rem) * 7);
-}
-#bots-next .size-8 {
-  width: calc(var(--spacing, 0.25rem) * 8);
-  height: calc(var(--spacing, 0.25rem) * 8);
 }
 #bots-next .size-9 {
   width: calc(var(--spacing, 0.25rem) * 9);

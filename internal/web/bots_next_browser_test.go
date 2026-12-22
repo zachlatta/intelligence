@@ -48,12 +48,13 @@ const botsNextAgents = 12
 func newBotsNextDemo(t *testing.T) *botsNextDemo {
 	t.Helper()
 	demo := &botsNextDemo{}
-	demo.srv = httptest.NewServer(demo)
+	// Its address is known from the start, and it serves once the demo is complete.
+	demo.srv = httptest.NewUnstartedServer(demo)
 	t.Cleanup(func() {
 		demo.srv.CloseClientConnections()
 		demo.srv.Close()
 	})
-	demo.URL = demo.srv.URL
+	demo.URL = "http://" + demo.srv.Listener.Addr().String()
 	aai := fakeAssemblyAI(t, "throwaway", "temp-token")
 	h, d := dbServerWithPublicURL(t, demo.URL, func(c *Config) {
 		c.EmbedSigningKey = []byte("test-embed-signing-key-32-bytes!!")
@@ -97,11 +98,10 @@ func newBotsNextDemo(t *testing.T) *botsNextDemo {
 	if ack := openStream(t, h, "host-1").call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &report}); ack.Error != "" {
 		t.Fatal(ack.Error)
 	}
-	demo.mu.Lock()
-	defer demo.mu.Unlock()
 	demo.CookieName, demo.CookieValue = ts.cookie.Name, ts.cookie.Value
 	demo.h, demo.ts, demo.d, demo.hostKey = h, ts, d, keyOf(t, h, "host-1")
 	demo.transcript = &runPageDemo{Host: "host-1", reg: fleet.New(d.Owner), seq: map[string]int{}}
+	demo.srv.Start()
 	return demo
 }
 
