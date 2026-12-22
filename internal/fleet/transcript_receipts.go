@@ -77,6 +77,13 @@ func RecordContainerTranscriptsTx(ctx context.Context, tx pgx.Tx, c Command, res
 	if len(valid) == 0 {
 		return nil
 	}
+	// Serialize transcript receipt writes per (run_id, host) before the upsert statement takes its
+	// READ COMMITTED snapshot, so an overlapping older checkpoint waiting behind a removal sees
+	// the removal's committed commands.status = 'succeeded' and never overwrites the final row.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('run_agent_transcripts:' || $1 || ':' || $2, 0))`,
+		args.RunID, c.Host); err != nil {
+		return err
+	}
 	// Lock rows in deterministic path order so concurrent overlapping deliveries never deadlock.
 	slices.SortFunc(valid, func(a, b runner.TranscriptFile) int {
 		return strings.Compare(a.Path, b.Path)

@@ -500,3 +500,109 @@ func TestConcurrentOverlappingTranscriptDeliveries(t *testing.T) {
 		}
 	}
 }
+
+func TestForcedOverlapOlderCheckpointNeverOverwritesCommittedRemoval(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		archive bool
+		seeded  bool
+	}{
+		{name: "archive/no earlier row", archive: true, seeded: false},
+		{name: "archive/earlier row", archive: true, seeded: true},
+		{name: "retired generation/no earlier row", archive: false, seeded: false},
+		{name: "retired generation/earlier row", archive: false, seeded: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			g := newTranscriptRig(t, "host-1", "host-2")
+			old := claudeFile(g.run, "sess-overlap", "{\"n\":1}\n")
+			final := claudeFile(g.run, "sess-overlap", "{\"n\":1}\n{\"n\":2}\n")
+
+			cpArgs, _ := json.Marshal(hostclient.RunContainerCheckpointArgs{RunID: g.run, Reason: "next"})
+			remArgs, _ := json.Marshal(hostclient.RunContainerRemoveArgs{RunID: g.run, Collect: true})
+
+			cp0, err := g.r.Enqueue(ctx, "host-1", hostclient.RunContainerCheckpointKind, cpArgs, time.Hour, t1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cp, err := g.r.Enqueue(ctx, "host-1", hostclient.RunContainerCheckpointKind, cpArgs, time.Hour, t1.Add(time.Second))
+			if err != nil {
+				t.Fatal(err)
+			}
+			rem, err := g.r.Enqueue(ctx, "host-1", hostclient.RunContainerRemoveKind, remArgs, time.Hour, t1.Add(2*time.Second))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.archive {
+				if _, err := g.d.Owner.Exec(ctx, `UPDATE workflow_runs SET archive_command = $2 WHERE id = $1`, g.run, rem.ID); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				// Retired generation on host-1 after moving the run to host-2 (archive_command is elsewhere).
+				rem2, err := g.r.Enqueue(ctx, "host-2", hostclient.RunContainerRemoveKind, remArgs, time.Hour, t1.Add(2500*time.Millisecond))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := g.d.Owner.Exec(ctx, `UPDATE workflow_runs SET host = 'host-2', archive_command = $2 WHERE id = $1`, g.run, rem2.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := g.r.Claim(ctx, "host-1", ClaimOptions{}, t1.Add(3*time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			if tc.seeded {
+				if err := g.r.UpdateCommand(ctx, "host-1", hostclient.CommandUpdate{
+					ID: cp0.ID, Status: hostclient.CommandSucceeded, Result: checkpointResultJSON(old),
+				}, t1.Add(3*time.Second)); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Hold the removal's transaction just before commit, exactly as UpdateCommand executes it.
+			tx, err := g.d.Owner.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tx.Rollback(ctx) }()
+			tRem := t1.Add(4 * time.Second)
+			if _, err := tx.Exec(ctx, `UPDATE commands SET status = 'succeeded', result = $2, finished_at = $3 WHERE id = $1`,
+				rem.ID, []byte(removeResultJSON(0, final)), tRem); err != nil {
+				t.Fatal(err)
+			}
+			var res hostclient.CommandResult
+			_ = json.Unmarshal(removeResultJSON(0, final), &res)
+			c := rem
+			c.Status = hostclient.CommandSucceeded
+			if err := RecordContainerTranscriptsTx(ctx, tx, c, res, tRem); err != nil {
+				t.Fatal(err)
+			}
+
+			// Start the overlapping older checkpoint UpdateCommand while the removal holds its lock.
+			done := make(chan error, 1)
+			go func() {
+				done <- g.r.UpdateCommand(ctx, "host-1", hostclient.CommandUpdate{
+					ID: cp.ID, Status: hostclient.CommandSucceeded, Result: checkpointResultJSON(old),
+				}, t1.Add(5*time.Second))
+			}()
+			select {
+			case err := <-done:
+				t.Fatalf("older checkpoint did not wait behind removal transaction: %v", err)
+			case <-time.After(150 * time.Millisecond):
+			}
+
+			if err := tx.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+
+			got, ok := g.row(t, "host-1", final.Path)
+			if !ok || got.commandID != rem.ID || got.sha256 != final.SHA256 || got.bytes != final.Bytes || !got.copiedAt.Equal(tRem) {
+				t.Fatalf("overlapping older checkpoint overwrote final receipt: got %+v, want cmd=%s sha=%s copiedAt=%v",
+					got, rem.ID, final.SHA256, tRem)
+			}
+		})
+	}
+}

@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -215,7 +216,23 @@ func writeRemoveRecord(p string, rec removeRecord) error {
 	return nil
 }
 
-func pruneRemoveReceipts(dir string, now time.Time, limit int, keepID string) {
+func removeUnlockedFile(p string) {
+	f, err := os.OpenFile(p, os.O_RDWR, 0)
+	if err != nil {
+		return
+	}
+	defer func() { _ = f.Close() }()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return
+	}
+	_ = os.Remove(p)
+	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+}
+
+func pruneRemoveReceipts(dir string, now time.Time, ttl time.Duration, limit int, keepID string) {
+	if ttl <= 0 {
+		ttl = defaultRemoveReceiptTTL
+	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
@@ -224,6 +241,10 @@ func pruneRemoveReceipts(dir string, now time.Time, limit int, keepID string) {
 		id        string
 		path      string
 		createdAt time.Time
+	}
+	keptJSON := map[string]bool{}
+	if keepID != "" {
+		keptJSON[keepID] = true
 	}
 	var live []item
 	for _, e := range entries {
@@ -239,35 +260,60 @@ func pruneRemoveReceipts(dir string, now time.Time, limit int, keepID string) {
 		rec, err := readRemoveRecord(p)
 		if err != nil {
 			// Leave unreadable files only if they might belong to an active redelivery; prune if old by mtime.
-			if info, serr := e.Info(); serr == nil && now.Sub(info.ModTime()) > defaultRemoveReceiptTTL {
+			if info, serr := e.Info(); serr == nil && !now.Before(info.ModTime().Add(ttl)) {
 				_ = os.Remove(p)
-				_ = os.Remove(filepath.Join(dir, id+".lock"))
+				removeUnlockedFile(filepath.Join(dir, id+".lock"))
+			} else {
+				keptJSON[id] = true
 			}
 			continue
 		}
 		if !rec.ExpiresAt.IsZero() && now.After(rec.ExpiresAt) {
 			_ = os.Remove(p)
-			_ = os.Remove(filepath.Join(dir, id+".lock"))
+			removeUnlockedFile(filepath.Join(dir, id+".lock"))
 			continue
 		}
+		keptJSON[id] = true
 		live = append(live, item{id: id, path: p, createdAt: rec.CreatedAt})
 	}
 	maxOther := limit
 	if keepID != "" && maxOther > 0 {
 		maxOther--
 	}
-	if len(live) <= maxOther {
-		return
-	}
-	slices.SortFunc(live, func(a, b item) int {
-		if c := a.createdAt.Compare(b.createdAt); c != 0 {
-			return c
+	if len(live) > maxOther {
+		slices.SortFunc(live, func(a, b item) int {
+			if c := a.createdAt.Compare(b.createdAt); c != 0 {
+				return c
+			}
+			return strings.Compare(a.id, b.id)
+		})
+		for _, it := range live[:len(live)-maxOther] {
+			_ = os.Remove(it.path)
+			removeUnlockedFile(filepath.Join(dir, it.id+".lock"))
+			delete(keptJSON, it.id)
 		}
-		return strings.Compare(a.id, b.id)
-	})
-	for _, it := range live[:len(live)-maxOther] {
-		_ = os.Remove(it.path)
-		_ = os.Remove(filepath.Join(dir, it.id+".lock"))
+	}
+	// Prune stale temporary files and orphaned lock files by age, never removing a held lock.
+	for _, e := range entries {
+		name := e.Name()
+		p := filepath.Join(dir, name)
+		switch {
+		case strings.HasSuffix(name, ".tmp"):
+			if keepID != "" && name == keepID+".json.tmp" {
+				continue
+			}
+			if info, serr := e.Info(); serr == nil && !now.Before(info.ModTime().Add(ttl)) {
+				_ = os.Remove(p)
+			}
+		case strings.HasSuffix(name, ".lock"):
+			id := strings.TrimSuffix(name, ".lock")
+			if keptJSON[id] {
+				continue
+			}
+			if info, serr := e.Info(); serr == nil && !now.Before(info.ModTime().Add(ttl)) {
+				removeUnlockedFile(p)
+			}
+		}
 	}
 }
 
@@ -340,9 +386,12 @@ func (m *Manager) RemoveCommand(ctx context.Context, req RemoveRequest) (RemoveR
 	defer unlock()
 
 	now := m.now().UTC()
+	ttl := m.removeReceiptTTL()
+	defer pruneRemoveReceipts(dir, now, ttl, maxRemoveReceipts, req.CommandID)
 	server := canonicalServer(m.cfg.Server)
 	recPath := filepath.Join(dir, req.CommandID+".json")
 
+	var prior *removeRecord
 	rec, rerr := readRemoveRecord(recPath)
 	switch {
 	case rerr == nil:
@@ -359,18 +408,22 @@ func (m *Manager) RemoveCommand(ctx context.Context, req RemoveRequest) (RemoveR
 			case removeStateCompleted:
 				return replayRemoveResult(rec), nil
 			case removeStateFailed:
-				// Attempt 1 failed cleanup: verify no replacement generation took over before retrying.
-				if cur := m.record(req.RunID); cur != nil && rec.HasGeneration && cur.st.Generation != rec.Generation {
+				// Attempt 1 failed cleanup: verify no replacement container took over before retrying.
+				if cur := m.record(req.RunID); cur != nil && (!rec.HasGeneration || cur.st.Generation != rec.Generation) {
 					return uncertainRemove("a newer container generation replaced the one this removal targeted")
 				}
+				copied := rec
+				prior = &copied
 			case removeStateStarted:
 				cur := m.record(req.RunID)
 				if cur == nil {
 					return uncertainRemove("previous removal attempt did not finish recording its receipt and the container is absent")
 				}
-				if rec.HasGeneration && cur.st.Generation != rec.Generation {
+				if !rec.HasGeneration || cur.st.Generation != rec.Generation {
 					return uncertainRemove("a newer container generation replaced the one this removal targeted")
 				}
+				copied := rec
+				prior = &copied
 			}
 		}
 	case !errors.Is(rerr, os.ErrNotExist):
@@ -380,7 +433,14 @@ func (m *Manager) RemoveCommand(ctx context.Context, req RemoveRequest) (RemoveR
 		if req.Redelivery {
 			cur := m.record(req.RunID)
 			if cur == nil {
-				return uncertainRemove("redelivered removal has no local receipt and the container is absent")
+				// No replacement is recorded: still run the idempotent sweep so an undelivered
+				// attempt never leaves an unrecorded container running or drops kept-checkout info,
+				// then report uncertainty since any prior completed removal's transcripts are unknown.
+				res, _, _, sweepErr := m.removeLocked(ctx, req.RunID, req.Collect)
+				why := "redelivered removal has no local receipt and the container record is absent"
+				res.Uncertain = true
+				res.UncertainReason = why
+				return res, errors.Join(fmt.Errorf("removal outcome uncertain: %s", why), sweepErr)
 			}
 			if !cur.st.CreatedAt.IsZero() && !req.CreatedAt.IsZero() && cur.st.CreatedAt.After(req.CreatedAt) {
 				return uncertainRemove("redelivered removal has no local receipt and a newer container is present")
@@ -399,7 +459,16 @@ func (m *Manager) RemoveCommand(ctx context.Context, req RemoveRequest) (RemoveR
 		CreatedAt: now,
 		ExpiresAt: m.removeReceiptExpiry(now, req.ExpiresAt),
 	}
-	if cur != nil {
+	if prior != nil {
+		base.Container = prior.Container
+		base.Generation = prior.Generation
+		base.HasGeneration = prior.HasGeneration
+		base.CheckoutKept = prior.CheckoutKept
+		base.CheckpointOutcome = prior.CheckpointOutcome
+		base.Checkpoint = prior.Checkpoint
+		base.Transcripts = slices.Clone(prior.Transcripts)
+	}
+	if cur != nil && !base.HasGeneration {
 		base.Container = cur.st.Container
 		base.Generation = cur.st.Generation
 		base.HasGeneration = true
@@ -408,36 +477,82 @@ func (m *Manager) RemoveCommand(ctx context.Context, req RemoveRequest) (RemoveR
 		m.cfg.Logf("runner: run %s: writing started removal receipt: %v", req.RunID, err)
 	}
 
-	res, kept, cpOutcome, err := m.removeLocked(ctx, req.RunID, req.Collect)
+	// If an earlier attempt already saved the last checkpoint before cleanup failed, do not
+	// re-attempt collection against an already stopped container.
+	collectForAttempt := req.Collect && base.CheckpointOutcome != cpOutcomeSaved
+	res, kept, cpOutcome, err := m.removeLocked(ctx, req.RunID, collectForAttempt)
+	base, res = mergeRemoveOutcome(m.cfg.TranscriptDir, base, res, kept, cpOutcome)
 	if err != nil {
 		base.State = removeStateFailed
 		if werr := writeRemoveRecord(recPath, base); werr != nil {
 			m.cfg.Logf("runner: run %s: writing failed removal receipt: %v", req.RunID, werr)
 		}
-		pruneRemoveReceipts(dir, now, maxRemoveReceipts, req.CommandID)
 		return res, err
 	}
 
 	base.State = removeStateCompleted
-	base.Container = res.Container
-	if res.Generation != nil {
+	if werr := writeRemoveRecord(recPath, base); werr != nil {
+		m.cfg.Logf("runner: run %s: writing completed removal receipt: %v", req.RunID, werr)
+	}
+	return res, nil
+}
+
+// mergeRemoveOutcome merges preserved outcome metadata from an earlier failed attempt (base) with
+// the current attempt's outcome (res), returning both updated so neither loses container identity,
+// a saved checkpoint, checkout retention, or copied transcript receipts.
+func mergeRemoveOutcome(transcriptDir string, base removeRecord, res RemoveResult, kept bool, cpOutcome string) (removeRecord, RemoveResult) {
+	if res.Container == "" && base.Container != "" {
+		res.Container = base.Container
+	} else if res.Container != "" {
+		base.Container = res.Container
+	}
+	if res.Generation == nil && base.HasGeneration {
+		g := base.Generation
+		res.Generation = &g
+	} else if res.Generation != nil {
 		base.Generation = *res.Generation
 		base.HasGeneration = true
 	}
-	base.CheckoutKept = kept
-	base.CheckpointOutcome = cpOutcome
-	if cpOutcome == cpOutcomeSaved && res.Checkpoint != nil {
+	switch {
+	case base.CheckpointOutcome == cpOutcomeSaved && base.Checkpoint != nil && res.Checkpoint == nil:
+		res.Checkpoint = &CheckpointResult{
+			CheckpointID: base.Checkpoint.CheckpointID,
+			Head:         base.Checkpoint.Head,
+			Files:        base.Checkpoint.Files,
+			Delivery:     base.Checkpoint.Delivery,
+		}
+		res.CheckpointError = ""
+		base.CheckoutKept = false
+	case cpOutcome == cpOutcomeSaved && res.Checkpoint != nil:
+		base.CheckpointOutcome = cpOutcomeSaved
+		base.CheckoutKept = false
 		base.Checkpoint = &removeCheckpointReceipt{
 			CheckpointID: res.Checkpoint.CheckpointID,
 			Head:         res.Checkpoint.Head,
 			Files:        res.Checkpoint.Files,
 			Delivery:     res.Checkpoint.Delivery,
 		}
+	case cpOutcome != cpOutcomeNone:
+		base.CheckpointOutcome = cpOutcome
+		base.CheckoutKept = kept
 	}
-	base.Transcripts = res.Transcripts
-	if werr := writeRemoveRecord(recPath, base); werr != nil {
-		m.cfg.Logf("runner: run %s: writing completed removal receipt: %v", req.RunID, werr)
+	var merged []TranscriptFile
+	if transcriptDir != "" {
+		merged = mergeTranscripts(transcriptDir, base.Transcripts, res.Transcripts)
+	} else {
+		merged = slices.Clone(res.Transcripts)
+		seen := map[string]bool{}
+		for _, f := range merged {
+			seen[f.Path] = true
+		}
+		for _, f := range base.Transcripts {
+			if !seen[f.Path] {
+				seen[f.Path] = true
+				merged = append(merged, f)
+			}
+		}
 	}
-	pruneRemoveReceipts(dir, now, maxRemoveReceipts, req.CommandID)
-	return res, nil
+	res.Transcripts = merged
+	base.Transcripts = merged
+	return base, res
 }

@@ -1652,7 +1652,7 @@ func (m *Manager) syncAgentSessions(ctx context.Context, r *run, list []paseo.Ag
 // Resume picks up the run containers a restarted host client left running: their agent sockets,
 // renewal and Paseo connections. A run whose container is gone is left for the server to remove.
 func (m *Manager) Resume(ctx context.Context) error {
-	pruneRemoveReceipts(m.removeReceiptsDir(), m.now().UTC(), maxRemoveReceipts, "")
+	pruneRemoveReceipts(m.removeReceiptsDir(), m.now().UTC(), m.removeReceiptTTL(), maxRemoveReceipts, "")
 	entries, err := os.ReadDir(m.cfg.StateDir)
 	if err != nil {
 		return err

@@ -141,16 +141,22 @@ func TestRemoveCommandDistinguishesCleanupFailureRetryFromCompletedWork(t *testi
 	t.Parallel()
 	f := newFinalRig(t)
 	f.checkpoints(t)
+	writeFile(t, filepath.Join(f.dir, "work/app/.git/HEAD"), "ref: refs/heads/main\n")
 	f.eng.stopping = f.flush(t)
 	f.failNetwork(errors.New("the network fence is busy"))
 	want := copies(line1+line2, line1+line2, line1+line2, line3)
 
 	req := RemoveRequest{RunID: startRun, Collect: true, CommandID: removeCmd1}
-	if _, err := f.m.RemoveCommand(t.Context(), req); err == nil {
+	res1, err := f.m.RemoveCommand(t.Context(), req)
+	if err == nil {
 		t.Fatal("expected cleanup failure")
 	}
+	if res1.Checkpoint == nil || res1.Checkpoint.Head != strings.Repeat("a", 40) {
+		t.Fatalf("first attempt checkpoint = %+v", res1.Checkpoint)
+	}
 
-	// Restart host client after network recovers; redelivery must actually retry cleanup and succeed.
+	// Restart host client after network recovers; redelivery must retry cleanup and preserve the
+	// saved checkpoint, container identity, generation, and transcript outcome.
 	f.eng.stopping = nil
 	f.failNetwork(nil)
 	f.restart(t)
@@ -162,15 +168,25 @@ func TestRemoveCommandDistinguishesCleanupFailureRetryFromCompletedWork(t *testi
 	if res.Replayed || res.Uncertain {
 		t.Fatalf("retry after failure should execute cleanup, got %+v", res)
 	}
+	if res.Container != containerOf(0) || res.Generation == nil || *res.Generation != 0 {
+		t.Fatalf("retry container/generation = %q / %v, want %q / 0", res.Container, res.Generation, containerOf(0))
+	}
+	if res.Checkpoint == nil || res.Checkpoint.Head != strings.Repeat("a", 40) || res.CheckpointError != "" {
+		t.Fatalf("retry lost saved checkpoint outcome: cp=%+v err=%q", res.Checkpoint, res.CheckpointError)
+	}
 	f.check(t, "retried removal", res.Transcripts, want)
 	gone(t, f.dir)
 
-	// A subsequent redelivery after completion replays without duplicate cleanup.
+	// A subsequent redelivery after completion replays the exact outcome without duplicate cleanup.
 	_, nwBefore := f.nw.counts()
 	f.restart(t)
 	res2, err := f.m.RemoveCommand(t.Context(), req)
 	if err != nil || !res2.Replayed {
 		t.Fatalf("replay after retry: %+v (%v)", res2, err)
+	}
+	if res2.Container != containerOf(0) || res2.Generation == nil || *res2.Generation != 0 ||
+		res2.Checkpoint == nil || res2.Checkpoint.Head != strings.Repeat("a", 40) || res2.CheckpointError != "" {
+		t.Fatalf("replay after retry = %+v", res2)
 	}
 	f.check(t, "replay after retry", res2.Transcripts, want)
 	if _, nwAfter := f.nw.counts(); nwAfter != nwBefore {
@@ -248,8 +264,10 @@ func TestRemoveCommandReportsUncertaintyWhenRecoveryImpossible(t *testing.T) {
 			if err == nil || !res.Uncertain || res.UncertainReason == "" {
 				t.Fatalf("expected uncertainty, got res=%+v err=%v", res, err)
 			}
-			if _, nwAfter := f.nw.counts(); nwAfter != nwBefore {
-				t.Fatalf("cleanup ran during uncertain redelivery: %d -> %d", nwBefore, nwAfter)
+			if tc.name != "missing receipt" {
+				if _, nwAfter := f.nw.counts(); nwAfter != nwBefore {
+					t.Fatalf("cleanup ran during uncertain redelivery: %d -> %d", nwBefore, nwAfter)
+				}
 			}
 		})
 	}
@@ -370,7 +388,7 @@ func TestRemoveCommandReceiptStoreIsBoundedAndHandlesConcurrentOverlap(t *testin
 			t.Fatal(err)
 		}
 	}
-	pruneRemoveReceipts(dir, now, maxRemoveReceipts, "")
+	pruneRemoveReceipts(dir, now, defaultRemoveReceiptTTL, maxRemoveReceipts, "")
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -383,6 +401,159 @@ func TestRemoveCommandReceiptStoreIsBoundedAndHandlesConcurrentOverlap(t *testin
 	}
 	if jsonCount > maxRemoveReceipts {
 		t.Fatalf("receipt count = %d, want <= %d", jsonCount, maxRemoveReceipts)
+	}
+}
+
+func TestRemoveCommandUnrecordedReceiptDoesNotDestroyReplacement(t *testing.T) {
+	t.Parallel()
+	for _, state := range []string{removeStateFailed, removeStateStarted} {
+		t.Run(state, func(t *testing.T) {
+			t.Parallel()
+			f := newFinalRig(t)
+			now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+			f.cfg.Now = func() time.Time { return now }
+			if _, err := f.m.Remove(t.Context(), startRun, false); err != nil {
+				t.Fatal(err)
+			}
+			f.restart(t)
+
+			req := RemoveRequest{RunID: startRun, CommandID: removeCmd1, CreatedAt: now}
+			if state == removeStateFailed {
+				// First attempt sees no container record and fails cleanup -> receipt has HasGeneration=false.
+				f.failNetwork(errors.New("busy"))
+				if _, err := f.m.RemoveCommand(t.Context(), req); err == nil {
+					t.Fatal("expected cleanup failure")
+				}
+				f.failNetwork(nil)
+			} else {
+				// Simulate a crash mid-removal when no container record existed (HasGeneration=false).
+				recPath := filepath.Join(f.cfg.StateDir, removeReceiptsDirName, removeCmd1+".json")
+				if err := writeRemoveRecord(recPath, removeRecord{
+					Version:   removeReceiptVersion,
+					Server:    canonicalServer(f.cfg.Server),
+					CommandID: removeCmd1,
+					RunID:     startRun,
+					Collect:   false,
+					State:     removeStateStarted,
+					CreatedAt: now,
+					ExpiresAt: now.Add(24 * time.Hour),
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// A replacement generation 1 starts on this host.
+			now = now.Add(time.Minute)
+			f.eng.up[1] = true
+			if _, err := f.m.Create(t.Context(), startSpec(1)); err != nil {
+				t.Fatalf("create replacement g1: %v", err)
+			}
+			f.restart(t)
+
+			// Redelivery of the old command must report uncertainty and leave gen 1 live and untouched.
+			req.Redelivery = true
+			res, err := f.m.RemoveCommand(t.Context(), req)
+			if err == nil || !res.Uncertain {
+				t.Fatalf("expected uncertainty, got res=%+v err=%v", res, err)
+			}
+			if f.eng.live() != 1 {
+				t.Fatalf("replacement container g1 was removed: live=%d", f.eng.live())
+			}
+			if cur := f.m.record(startRun); cur == nil || cur.st.Generation != 1 {
+				t.Fatalf("replacement record was affected: %+v", cur)
+			}
+		})
+	}
+}
+
+func TestRemoveCommandUndeliveredNoRecordSweepsAndReportsUncertainty(t *testing.T) {
+	t.Parallel()
+	f := newFinalRig(t)
+	writeFile(t, filepath.Join(f.dir, "work/app/.git/HEAD"), "ref: refs/heads/main\n")
+	if err := os.Remove(filepath.Join(f.dir, "run.json")); err != nil {
+		t.Fatal(err)
+	}
+	f.restart(t)
+
+	// Redelivery with no receipt and no container record must still sweep the unrecorded live
+	// container, preserve kept-checkout info, and report uncertainty.
+	res, err := f.m.RemoveCommand(t.Context(), RemoveRequest{
+		RunID:      startRun,
+		Collect:    true,
+		CommandID:  removeCmd1,
+		Redelivery: true,
+		CreatedAt:  time.Now().UTC(),
+	})
+	if err == nil || !res.Uncertain || res.UncertainReason == "" {
+		t.Fatalf("expected uncertainty, got res=%+v err=%v", res, err)
+	}
+	if f.eng.live() != 0 {
+		t.Fatalf("unrecorded live container was left running: live=%d", f.eng.live())
+	}
+	if !strings.Contains(res.CheckpointError, checkoutKept) || !isCheckout(filepath.Join(f.dir, "work/app")) {
+		t.Fatalf("kept checkout not preserved: cpErr=%q", res.CheckpointError)
+	}
+}
+
+func TestRemoveCommandPrunesStaleTempAndOrphanLockFiles(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	ttl := 24 * time.Hour
+	oldTime := now.Add(-25 * time.Hour)
+	freshTime := now.Add(-time.Hour)
+
+	touch := func(name string, mt time.Time) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(p, mt, mt); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	staleTmp := touch("stale.json.tmp", oldTime)
+	freshTmp := touch("fresh.json.tmp", freshTime)
+	staleOrphanLock := touch("orphan-old.lock", oldTime)
+	freshOrphanLock := touch("orphan-fresh.lock", freshTime)
+	heldOrphanLock := touch("orphan-held.lock", oldTime)
+
+	// Live receipt and its lock (even if lock mtime is old) must stay.
+	liveID := removeCmd1
+	if err := writeRemoveRecord(filepath.Join(dir, liveID+".json"), removeRecord{
+		Version:   removeReceiptVersion,
+		Server:    "https://intel.example.test",
+		CommandID: liveID,
+		RunID:     startRun,
+		Collect:   true,
+		State:     removeStateCompleted,
+		CreatedAt: freshTime,
+		ExpiresAt: now.Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	liveLock := touch(liveID+".lock", oldTime)
+
+	// Hold an exclusive flock on heldOrphanLock so pruning must not remove it.
+	unlock, err := lockFile(t.Context(), heldOrphanLock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+
+	pruneRemoveReceipts(dir, now, ttl, maxRemoveReceipts, "")
+
+	for _, gonePath := range []string{staleTmp, staleOrphanLock} {
+		if _, err := os.Stat(gonePath); !os.IsNotExist(err) {
+			t.Fatalf("expected %s to be pruned, stat err=%v", filepath.Base(gonePath), err)
+		}
+	}
+	for _, keptPath := range []string{freshTmp, freshOrphanLock, heldOrphanLock, liveLock} {
+		if _, err := os.Stat(keptPath); err != nil {
+			t.Fatalf("expected %s to be kept, stat err=%v", filepath.Base(keptPath), err)
+		}
 	}
 }
 
