@@ -29,6 +29,8 @@ RUN bun scripts/typecheck.mjs && bun scripts/build-web.mjs --check && bun test i
 # That Postgres is tuned as scripts/with-test-postgres tunes make test's: its data on tmpfs and
 # durability off, since it is thrown away with the stage (production's Postgres is not this one).
 # It allocates with jemalloc: under musl's malloc it spent about a third more CPU on the suite.
+# Its dynamic shared memory is in the data directory, as there: a build's /dev/shm is 64 MiB, which
+# two parallel queries at once fill ("could not resize shared memory segment").
 # The suite's databases peak at about 4.7 GiB there (measured 2026-12-06), hence the 8 GiB cap.
 # -count=1 runs every test on every build; only compiling reuses the Go build cache, which outlives
 # the build (a BuildKit cache mount), so a deploy compiles only what its commit changed.
@@ -56,7 +58,8 @@ RUN --mount=type=bind,from=go,source=/usr/local/go,target=/usr/local/go \
       -c listen_addresses=127.0.0.1 -c max_connections=2000 \
       -c fsync=off -c synchronous_commit=off -c full_page_writes=off \
       -c wal_level=minimal -c max_wal_senders=0 -c checkpoint_timeout=1h -c max_wal_size=2GB \
-      -c autovacuum=off -c jit=off -c shared_buffers=256MB -c scram_iterations=1'"; \
+      -c autovacuum=off -c jit=off -c shared_buffers=256MB -c scram_iterations=1 \
+      -c dynamic_shared_memory_type=mmap'"; \
     ldflags="-s -w -X main.buildCommit=${SOURCE_COMMIT}"; mkdir -p /out/host; pids=""; \
     for p in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do \
       GOOS=${p%/*} GOARCH=${p#*/} nice -n 19 go build -trimpath -ldflags="$ldflags" -o /out/host/intelligence-${p%/*}-${p#*/} ./cmd/intelligence & pids="$pids $!"; \
