@@ -129,14 +129,45 @@ class IntelligenceAppTest {
     }
 
     @Test
-    fun conversationNotificationTitlePrefersConversationTitle() {
+    fun conversationNotificationTitlePrefersEventTitle() {
         val ev = NotificationEvent(
             id = 1, kind = "workflow_ask", conversationId = "workflow-abc",
             conversationTitle = "Billing fix", title = "Billing fix needs you", body = "Which plan?",
             url = "/workflow-runs/abc", tag = "",
         )
-        assertEquals("Billing fix", ConversationNotifier.titleFor(ev))
-        assertEquals("Billing fix needs you", ConversationNotifier.titleFor(ev.copy(conversationTitle = " ")))
+        assertEquals("Billing fix needs you", ConversationNotifier.titleFor(ev))
+        assertEquals("Billing fix", ConversationNotifier.titleFor(ev.copy(title = " ")))
+    }
+
+    @Test
+    fun urgentNoticesUseSeparateChannelAndNotificationId() {
+        val normal = NotificationEvent(
+            id = 10, kind = "bot_reply", conversationId = "bot-1",
+            conversationTitle = "Chief", title = "Chief", body = "Done",
+            url = "/bots/chief", tag = "bot-1", urgency = "normal",
+        )
+        val urgent = normal.copy(id = 11, kind = "bot_alert", title = "Chief: Server down", urgency = "urgent")
+
+        assertFalse(ConversationNotifier.isUrgent(normal))
+        assertTrue(ConversationNotifier.isUrgent(urgent))
+        assertEquals(ConversationNotifier.CHANNEL_CONVERSATIONS, ConversationNotifier.channelFor(normal))
+        assertEquals(ConversationNotifier.CHANNEL_URGENT, ConversationNotifier.channelFor(urgent))
+        assertTrue(
+            ConversationNotifier.notificationIdFor("bot-1", urgent = true) !=
+                ConversationNotifier.notificationIdFor("bot-1", urgent = false),
+        )
+
+        val parsedUrgent = SseParser.parseNotificationEvent(
+            """{"id":12,"kind":"bot_alert","conversationId":"bot-1","conversationTitle":"Chief","title":"Chief: Alert","body":"Need you","url":"/bots/chief","urgency":"urgent"}""",
+        )
+        assertNotNull(parsedUrgent)
+        assertEquals("urgent", parsedUrgent!!.urgency)
+
+        val parsedDefault = SseParser.parseNotificationEvent(
+            """{"id":13,"kind":"bot_reply","conversationId":"bot-1","conversationTitle":"Chief","title":"Chief","body":"Hi","url":"/bots/chief"}""",
+        )
+        assertNotNull(parsedDefault)
+        assertEquals("normal", parsedDefault!!.urgency)
     }
 
     @Test
@@ -212,11 +243,16 @@ class IntelligenceAppTest {
     }
 
     @Test
-    fun notificationFilterLimitsBotsFlavorToBotEvents() {
+    fun notificationFilterAllowsBotsAndOwnerWorkflowEvents() {
         val workflowAsk = NotificationEvent(
             id = 1, kind = "workflow_ask", conversationId = "workflow-abc",
             conversationTitle = "Billing fix", title = "Billing fix needs you", body = "Which plan?",
             url = "/workflow-runs/abc", tag = "workflow-abc",
+        )
+        val workflowFailed = NotificationEvent(
+            id = 6, kind = "workflow_failed", conversationId = "workflow-def",
+            conversationTitle = "Deploy fix", title = "Workflow run failed: Deploy fix", body = "Build failed.",
+            url = "/workflow-runs/def", tag = "run-failed-def",
         )
         val botAlert = NotificationEvent(
             id = 2, kind = "bot_alert", conversationId = "bot-00000000-0000-0000-0000-000000000001",
@@ -233,25 +269,27 @@ class IntelligenceAppTest {
             conversationTitle = "Helper", title = "Helper", body = "Ping",
             url = "/bots/helper", tag = "bot-custom",
         )
-        val unrelatedPrefix = NotificationEvent(
-            id = 5, kind = "workflow_ask", conversationId = "other",
-            conversationTitle = "Other", title = "Other", body = "No",
-            url = "/bots-archive/1", tag = "other",
+        val unrelated = NotificationEvent(
+            id = 5, kind = "gateway_budget", conversationId = "budget-1",
+            conversationTitle = "Budget", title = "Budget alert", body = "Over cap",
+            url = "/bots-archive/1", tag = "budget-1",
         )
 
         // Full app receives everything.
         assertTrue(NotificationFilter.shouldNotify(botsOnly = false, workflowAsk))
+        assertTrue(NotificationFilter.shouldNotify(botsOnly = false, workflowFailed))
         assertTrue(NotificationFilter.shouldNotify(botsOnly = false, botAlert))
         assertTrue(NotificationFilter.shouldNotify(botsOnly = false, botReply))
         assertTrue(NotificationFilter.shouldNotify(botsOnly = false, botsUrlOnly))
-        assertTrue(NotificationFilter.shouldNotify(botsOnly = false, unrelatedPrefix))
+        assertTrue(NotificationFilter.shouldNotify(botsOnly = false, unrelated))
 
-        // Bots-only flavor receives only bot notifications.
-        assertFalse(NotificationFilter.shouldNotify(botsOnly = true, workflowAsk))
+        // Bots flavor receives bot notifications plus owner workflow asks and failures.
+        assertTrue(NotificationFilter.shouldNotify(botsOnly = true, workflowAsk))
+        assertTrue(NotificationFilter.shouldNotify(botsOnly = true, workflowFailed))
         assertTrue(NotificationFilter.shouldNotify(botsOnly = true, botAlert))
         assertTrue(NotificationFilter.shouldNotify(botsOnly = true, botReply))
         assertTrue(NotificationFilter.shouldNotify(botsOnly = true, botsUrlOnly))
-        assertFalse(NotificationFilter.shouldNotify(botsOnly = true, unrelatedPrefix))
+        assertFalse(NotificationFilter.shouldNotify(botsOnly = true, unrelated))
     }
 
     @Test

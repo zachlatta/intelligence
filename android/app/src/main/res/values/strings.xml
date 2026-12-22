@@ -13,4 +13,6 @@
     <string name="channel_service_desc">Keeps Intelligence notifications connected in the background</string>
     <string name="channel_conversations_name">Workflow Asks</string>
     <string name="channel_conversations_desc">Notifications for workflow asks</string>
+    <string name="channel_urgent_name">Urgent Alerts</string>
+    <string name="channel_urgent_desc">Urgent notices that need your attention right away</string>
 </resources>

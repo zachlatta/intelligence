@@ -404,6 +404,25 @@ func (s *Store) sendPushes(ctx context.Context, ps []pending) {
 	}
 }
 
+// noticeTitle formats a plain-text notice title with the bot's name first.
+func noticeTitle(botName, title string) string {
+	botName = webpush.PlainTitle(botName)
+	title = webpush.PlainTitle(title)
+	if botName == "" {
+		return title
+	}
+	if title == "" || strings.EqualFold(title, botName) {
+		return botName
+	}
+	if len(title) > len(botName) && strings.EqualFold(title[:len(botName)], botName) {
+		switch title[len(botName)] {
+		case ':', ' ', '-', '\t':
+			return title
+		}
+	}
+	return botName + ": " + title
+}
+
 // noticeTx records a notice of kind for bot b in tx (a notification_events row), unless its
 // notify policy or quiet hours hold it back, and returns the push to send after commit. It links
 // to thread, or to the bot's page for its main chat.
@@ -413,10 +432,11 @@ func noticeTx(ctx context.Context, tx pgx.Tx, b Bot, thread, kind, title, body, 
 	if !passes(b.NotifyPolicy, urgency) || urgency != UrgencyUrgent && quiet.quiet(now) {
 		return nil, nil
 	}
-	title, body = clipText(title, maxNoticeTitle), clipText(body, maxNoticeBodyRune)
+	title = clipText(noticeTitle(b.Name, title), maxNoticeTitle)
+	body = clipText(webpush.PlainText(body), maxNoticeBodyRune)
 	url := threadURL(b, thread)
 	if _, err := webpush.RecordEvent(ctx, tx, b.Account, webpush.NotificationEvent{Kind: kind, ConversationID: "bot-" + b.ID,
-		ConversationTitle: b.Name, Title: title, Body: body, URL: url, Tag: "bot-" + b.ID, CreatedAt: now}); err != nil {
+		ConversationTitle: b.Name, Title: title, Body: body, URL: url, Tag: "bot-" + b.ID, Urgency: urgency, CreatedAt: now}); err != nil {
 		return nil, err
 	}
 	return &pending{account: b.Account, msg: webpush.Message{Title: title, Body: body, URL: url, Tag: "bot-" + b.ID,
@@ -1498,28 +1518,44 @@ func (e *Engine) settleTurn(ctx context.Context, account int64, id string) error
 		}
 		out = append(out, goalPushes...)
 		kick = kick || goalKick
-		if !goalNotified && t.Status == TurnSucceeded && t.Replied {
-			var body string
-			err := tx.QueryRow(ctx, `SELECT body FROM bot_messages WHERE turn_id = $1 AND role = 'bot' ORDER BY id DESC LIMIT 1`, t.ID).Scan(&body)
-			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-				return nil, err
-			}
-			kind, title := "bot_reply", b.Name
-			if t.Kind != "message" {
-				kind = "bot_alert"
-				var name string
-				if t.RoutineID != nil {
-					_ = tx.QueryRow(ctx, `SELECT name FROM bot_routines WHERE id = $1`, *t.RoutineID).Scan(&name)
+		if !goalNotified && t.NotifyCount == 0 && t.Status == TurnSucceeded && t.Replied {
+			shouldNotify := true
+			if t.Kind == "message" {
+				var hasOwner bool
+				if err := tx.QueryRow(ctx, `SELECT EXISTS (
+					SELECT 1 FROM bot_messages u
+					JOIN bot_turns bt ON bt.id = $1::uuid
+					WHERE (u.turn_id = bt.id OR u.id = bt.trigger_message_id)
+					  AND u.role = 'user'
+					  AND u.origin_class = 'owner'
+				)`, t.ID).Scan(&hasOwner); err != nil {
+					return nil, err
 				}
-				if name != "" {
-					title = b.Name + ": " + name
+				shouldNotify = hasOwner
+			}
+			if shouldNotify {
+				var body string
+				err := tx.QueryRow(ctx, `SELECT body FROM bot_messages WHERE turn_id = $1 AND role = 'bot' ORDER BY id DESC LIMIT 1`, t.ID).Scan(&body)
+				if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+					return nil, err
 				}
+				kind, title := "bot_reply", b.Name
+				if t.Kind != "message" {
+					kind = "bot_alert"
+					var name string
+					if t.RoutineID != nil {
+						_ = tx.QueryRow(ctx, `SELECT name FROM bot_routines WHERE id = $1`, *t.RoutineID).Scan(&name)
+					}
+					if name != "" {
+						title = b.Name + ": " + name
+					}
+				}
+				p, err := noticeTx(ctx, tx, b, t.ThreadID, kind, title, body, UrgencyNormal, now)
+				if err != nil {
+					return nil, err
+				}
+				out = addPending(out, p)
 			}
-			p, err := noticeTx(ctx, tx, b, t.ThreadID, kind, title, body, UrgencyNormal, now)
-			if err != nil {
-				return nil, err
-			}
-			out = addPending(out, p)
 		}
 		_, err = tx.Exec(ctx, `UPDATE bot_turns SET settled_at = $2 WHERE id = $1`, t.ID, now)
 		return out, err

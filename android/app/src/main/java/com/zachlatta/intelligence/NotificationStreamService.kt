@@ -28,9 +28,17 @@ import java.util.concurrent.TimeUnit
  * Decides which SSE notification events should be shown by the current app flavor.
  */
 object NotificationFilter {
+    private val botsFlavorKinds = setOf(
+        "bot_alert",
+        "bot_reply",
+        "bot_routine_paused",
+        "workflow_ask",
+        "workflow_failed",
+    )
+
     fun shouldNotify(botsOnly: Boolean, event: NotificationEvent): Boolean {
         if (!botsOnly) return true
-        if (event.kind == "bot_alert" || event.kind == "bot_reply") return true
+        if (event.kind in botsFlavorKinds) return true
         val url = event.url.trim()
         return url == "/bots" ||
             url.startsWith("/bots/") ||

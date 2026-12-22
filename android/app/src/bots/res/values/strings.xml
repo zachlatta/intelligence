@@ -4,5 +4,7 @@
     <string name="settings_title">Bots Settings</string>
     <string name="channel_service_desc">Keeps Bots notifications connected in the background</string>
     <string name="channel_conversations_name">Bot Notifications</string>
-    <string name="channel_conversations_desc">Notifications for bot replies and alerts</string>
+    <string name="channel_conversations_desc">Notifications for bot replies, alerts, and runs needing you</string>
+    <string name="channel_urgent_name">Urgent Alerts</string>
+    <string name="channel_urgent_desc">Urgent notices that need your attention right away</string>
 </resources>

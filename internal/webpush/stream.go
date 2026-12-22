@@ -26,9 +26,20 @@ type NotificationEvent struct {
 	Body              string `json:"body"`
 	URL               string `json:"url"`
 	Tag               string `json:"tag,omitempty"`
+	// Urgency is "low", "normal", or "urgent" (default "normal").
+	Urgency string `json:"urgency,omitempty"`
 	// Actions are the notice's buttons (notification_events.actions), as on a Web Push Message.
 	Actions   []Action  `json:"actions,omitempty"`
 	CreatedAt time.Time `json:"createdAt"`
+}
+
+func normalizeUrgency(u string) string {
+	switch strings.ToLower(strings.TrimSpace(u)) {
+	case "low", "normal", "urgent":
+		return strings.ToLower(strings.TrimSpace(u))
+	default:
+		return "normal"
+	}
 }
 
 // RowQuerier is satisfied by both *pgxpool.Pool and pgx.Tx.
@@ -54,11 +65,11 @@ func RecordEvent(ctx context.Context, q RowQuerier, accountID int64, ev Notifica
 	var ignored string
 	err := q.QueryRow(ctx, `WITH ins AS (
 		INSERT INTO notification_events
-			(account_id, kind, conversation_id, conversation_title, title, body, url, tag, created_at, actions)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $11)
+			(account_id, kind, conversation_id, conversation_title, title, body, url, tag, urgency, created_at, actions)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $12)
 		RETURNING id
 	)
-	SELECT ins.id, pg_notify('fleet', $10)::text FROM ins`,
+	SELECT ins.id, pg_notify('fleet', $11)::text FROM ins`,
 		accountID,
 		strings.TrimSpace(ev.Kind),
 		strings.TrimSpace(ev.ConversationID),
@@ -67,6 +78,7 @@ func RecordEvent(ctx context.Context, q RowQuerier, accountID int64, ev Notifica
 		strings.TrimSpace(ev.Body),
 		strings.TrimSpace(ev.URL),
 		strings.TrimSpace(ev.Tag),
+		normalizeUrgency(ev.Urgency),
 		createdAt,
 		fleet.NotificationsTopic(accountID),
 		actions,

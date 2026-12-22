@@ -394,7 +394,7 @@ func passes(policy, urgency string) bool {
 
 // Notify tells the account's owner what the turn host is running asks: a notification_events
 // row (kind bot_alert, conversation bot-<bot id>, link /bots/<slug>) and a Web Push, unless the
-// bot's notify policy or quiet hours hold it back. A turn sends at most five.
+// bot's notify policy or quiet hours hold it back. A turn sends at most one notice.
 func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, n Notice) (Notified, error) {
 	title, err := oneLine("title", n.Title, maxNoticeTitle, true)
 	if err != nil {
@@ -415,9 +415,10 @@ func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, 
 	}
 	var out Notified
 	var b Bot
+	var formattedTitle, formattedBody string
 	_, err = s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
 		if t.NotifyCount >= notifyLimitPerRun {
-			return &Error{Status: 429, Msg: "a turn sends at most 5 notices"}
+			return &Error{Status: 429, Msg: "a turn sends at most 1 notice"}
 		}
 		var err error
 		if b, err = loadBot(ctx, tx, account, t.BotID, false); err != nil {
@@ -433,9 +434,12 @@ func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, 
 			out.Reason = "held back: quiet hours"
 			return nil
 		}
+		formattedTitle = clipText(noticeTitle(b.Name, title), maxNoticeTitle)
+		formattedBody = clipText(webpush.PlainText(body), maxNoticeBodyRune)
 		id, err := webpush.RecordEvent(ctx, tx, account, webpush.NotificationEvent{
 			Kind: "bot_alert", ConversationID: "bot-" + b.ID, ConversationTitle: b.Name,
-			Title: title, Body: body, URL: "/bots/" + b.Slug, Tag: "bot-" + b.ID, CreatedAt: now,
+			Title: formattedTitle, Body: formattedBody, URL: "/bots/" + b.Slug, Tag: "bot-" + b.ID,
+			Urgency: urgency, CreatedAt: now,
 		})
 		if err != nil {
 			return err
@@ -447,7 +451,7 @@ func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, 
 	if err != nil || !out.Notified || s.Push == nil {
 		return out, err
 	}
-	if _, _, perr := s.Push.SendAccount(ctx, account, webpush.Message{Title: title, Body: body, URL: "/bots/" + b.Slug,
+	if _, _, perr := s.Push.SendAccount(ctx, account, webpush.Message{Title: formattedTitle, Body: formattedBody, URL: "/bots/" + b.Slug,
 		Tag: "bot-" + b.ID, SuppressAndroidBrowserIfSSE: true}); perr != nil {
 		log.Printf("bot %s: push: %v", b.ID, perr)
 	}

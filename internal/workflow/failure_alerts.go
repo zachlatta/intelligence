@@ -22,9 +22,15 @@ const maxFailureAlertAttempts = 10
 
 // recordFailureAlert records one pending phone alert for a failed answer-expected run
 // and queues a Web Push notification for the owning account when Web Push is enabled.
+// Bot-owned runs that were not escalated to the owner do not notify the owner.
 func (e *Engine) recordFailureAlert(ctx context.Context, tx pgx.Tx, r run, errMsg string) error {
-	var summary string
-	_ = tx.QueryRow(ctx, "SELECT task_summary FROM workflow_runs WHERE id = $1", r.ID).Scan(&summary)
+	var summary, ownerBotID, ownerBotSlug string
+	var escalated bool
+	_ = tx.QueryRow(ctx, `SELECT task_summary, coalesce(owner_bot_id::text, ''), owner_bot_slug, escalated_to_owner
+		FROM workflow_runs WHERE id = $1`, r.ID).Scan(&summary, &ownerBotID, &ownerBotSlug, &escalated)
+	if (ownerBotID != "" || ownerBotSlug != "") && !escalated {
+		return nil
+	}
 	label := runPushLabel(summary, r.Title)
 	p := failPush(r.Account, r.ID, label, errMsg)
 	if r.nothingRan() {

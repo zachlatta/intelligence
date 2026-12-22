@@ -121,8 +121,7 @@ func runPushLabel(summary, title string) string {
 }
 
 func cleanPushNote(note string) string {
-	fields := strings.Fields(note)
-	return strings.Join(fields, " ")
+	return webpush.PlainTitle(note)
 }
 
 func askPush(accountID int64, runID, label, note string) pendingPush {

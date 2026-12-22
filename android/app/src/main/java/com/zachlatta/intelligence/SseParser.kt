@@ -18,6 +18,7 @@ data class NotificationEvent(
     val body: String,
     val url: String,
     val tag: String,
+    val urgency: String = "normal",
     /** The notice's buttons (Retry on a run where nothing ran); empty for most events. */
     val actions: List<NotificationAction> = emptyList(),
 )
@@ -112,6 +113,7 @@ class SseParser {
                     body = body.ifEmpty { "New update" },
                     url = url,
                     tag = obj.optString("tag", convId).trim(),
+                    urgency = obj.optString("urgency", "normal").trim().lowercase().ifEmpty { "normal" },
                     actions = parseActions(obj.optJSONArray("actions")),
                 )
             } catch (_: Exception) {

@@ -724,3 +724,47 @@ func TestBotOwnedRunSweepKeepsReportedWait(t *testing.T) {
 		t.Errorf("running run's wait status = %+v, want reviewer, false and no fallback", r)
 	}
 }
+
+// TestBotOwnedRunFailureDoesNotNotifyOwner: a failed run owned by a bot (and not escalated to the
+// owner) does not record workflow_failed in notification_events or push to the owner; an
+// owner-owned failed run does.
+func TestBotOwnedRunFailureDoesNotNotifyOwner(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	host := sendReport(t, h, wfReport())
+	key1 := keyOf(t, h, "host-1")
+	wf := agentTokenSignoffWorkflow(t, h, "/w/app")
+	_, turn, _ := setupBotWithSession(t, h, key1, "fail-bot", "Fail Bot", wf, []string{"approve", "deny", "input", "launch"}, "7d")
+
+	// 1. Bot-owned run fails -> no workflow_failed notification for the owner.
+	botRun := launchBotRun(t, h, key1, turn, wf, "Synthetic bot-owned failing task", "idem-bot-fail")
+	succeed(t, host, host.command(), `{"workspaceId":"w-orch-1","agentId":"orch-1"}`)
+	if code, msg := move(t, h, key1, botRun, map[string]string{"move": "fail", "why": "synthetic test failure"}); code != http.StatusOK {
+		t.Fatalf("fail bot-owned run = %d %s", code, msg)
+	}
+	var botNotifs int
+	if err := d.Owner.QueryRow(t.Context(),
+		`SELECT count(*) FROM notification_events WHERE kind = 'workflow_failed' AND conversation_id = $1`,
+		"workflow-"+botRun).Scan(&botNotifs); err != nil {
+		t.Fatal(err)
+	}
+	if botNotifs != 0 {
+		t.Fatalf("workflow_failed notifications for bot-owned run = %d, want 0", botNotifs)
+	}
+
+	// 2. Owner-owned run fails -> workflow_failed notification IS recorded for the owner.
+	ownerRun := startRun(t, h, wf, "Synthetic owner failing task")
+	succeed(t, host, host.command(), `{"workspaceId":"w-orch-2","agentId":"orch-2"}`)
+	if code, msg := move(t, h, key1, ownerRun, map[string]string{"move": "fail", "why": "synthetic owner failure"}); code != http.StatusOK {
+		t.Fatalf("fail owner-owned run = %d %s", code, msg)
+	}
+	var ownerNotifs int
+	if err := d.Owner.QueryRow(t.Context(),
+		`SELECT count(*) FROM notification_events WHERE kind = 'workflow_failed' AND conversation_id = $1`,
+		"workflow-"+ownerRun).Scan(&ownerNotifs); err != nil {
+		t.Fatal(err)
+	}
+	if ownerNotifs != 1 {
+		t.Fatalf("workflow_failed notifications for owner-owned run = %d, want 1", ownerNotifs)
+	}
+}

@@ -71,7 +71,7 @@ const (
 	maxModelFieldLen  = 200
 	maxRepoLen        = 1000
 	maxHostLen        = 200
-	notifyLimitPerRun = 5
+	notifyLimitPerRun = 1
 )
 
 var (

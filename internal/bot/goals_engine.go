@@ -244,11 +244,13 @@ func (e *Engine) settleGoalTurnTx(ctx context.Context, tx pgx.Tx, account int64,
 		if err := goalNoteTx(ctx, tx, b, g, "Paused", noticeMsg, now); err != nil {
 			return err
 		}
-		p, err := tryGoalPausedAlertTx(ctx, tx, account, g.ID, g.BotID, g.ThreadID, noticeMsg, UrgencyNormal, now)
-		if err != nil {
-			return err
+		if t.NotifyCount == 0 {
+			p, err := tryGoalPausedAlertTx(ctx, tx, account, g.ID, g.BotID, g.ThreadID, noticeMsg, UrgencyNormal, now)
+			if err != nil {
+				return err
+			}
+			pushes = addPending(pushes, p)
 		}
-		pushes = addPending(pushes, p)
 		return publish(ctx, tx, account, g.BotID)
 	}
 
@@ -407,11 +409,13 @@ func (e *Engine) settleGoalTurnTx(ctx context.Context, tx pgx.Tx, account int64,
 		if err := goalNoteTx(ctx, tx, b, g, "Finished", cpSummary, now); err != nil {
 			return false, nil, false, err
 		}
-		p, err := noticeTx(ctx, tx, b, g.ThreadID, "bot_alert", b.Name+": goal completed", fmt.Sprintf("%s — %s", g.Title, oneLineText(clipText(cpSummary, 240))), UrgencyNormal, now)
-		if err != nil {
-			return false, nil, false, err
+		if t.NotifyCount == 0 {
+			p, err := noticeTx(ctx, tx, b, g.ThreadID, "bot_alert", b.Name+": goal completed", fmt.Sprintf("%s — %s", g.Title, oneLineText(clipText(cpSummary, 240))), UrgencyNormal, now)
+			if err != nil {
+				return false, nil, false, err
+			}
+			pushes = addPending(pushes, p)
 		}
-		pushes = addPending(pushes, p)
 		promoted, err := promoteNextGoalTx(ctx, tx, account, g.BotID, now)
 		if err != nil {
 			return false, nil, false, err
@@ -438,11 +442,13 @@ func (e *Engine) settleGoalTurnTx(ctx context.Context, tx pgx.Tx, account int64,
 		if err := goalNoteTx(ctx, tx, b, g, "Needs your input on", blocked, now); err != nil {
 			return false, nil, false, err
 		}
-		p, err := noticeTx(ctx, tx, b, g.ThreadID, "bot_alert", b.Name+": needs your input", fmt.Sprintf("%s — %s", g.Title, oneLineText(clipText(blocked, 240))), UrgencyNormal, now)
-		if err != nil {
-			return false, nil, false, err
+		if t.NotifyCount == 0 {
+			p, err := noticeTx(ctx, tx, b, g.ThreadID, "bot_alert", b.Name+": needs your input", fmt.Sprintf("%s — %s", g.Title, oneLineText(clipText(blocked, 240))), UrgencyNormal, now)
+			if err != nil {
+				return false, nil, false, err
+			}
+			pushes = addPending(pushes, p)
 		}
-		pushes = addPending(pushes, p)
 		return true, pushes, false, publish(ctx, tx, account, g.BotID)
 	}
 	return false, nil, false, nil
