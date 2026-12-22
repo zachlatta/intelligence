@@ -383,6 +383,9 @@ func updateRoutineTx(ctx context.Context, tx pgx.Tx, r *Routine, spec RoutineSpe
 	if err := applyRoutineUpdate(r, spec, now); err != nil {
 		return err
 	}
+	if err := gateRanTx(ctx, tx, r.ID, r.BotID, now); err != nil { // its gate starts afresh
+		return err
+	}
 	if r.Status == RoutinePaused || spec.hasCadence() {
 		return dropWaitingRunsTx(ctx, tx, r.ID, actor.Name, now)
 	}
@@ -534,6 +537,9 @@ const gateRefused = "its gate could not run: "
 // gateWaits is the reason of a firing whose gate is running.
 const gateWaits = "waiting for its gate command"
 
+// botIs starts the reason of a firing whose bot is not active.
+const botIs = "the bot is "
+
 // GateFunc queues routine r's gate command in tx and returns its command's id (Engine.gate).
 type GateFunc func(ctx context.Context, tx pgx.Tx, account int64, r Routine, now time.Time) (string, error)
 
@@ -547,7 +553,7 @@ func routineBlocked(ctx context.Context, tx pgx.Tx, r Routine, gating bool) (str
 		return "", "", err
 	}
 	if botStatus != StatusActive {
-		return thread, "the bot is " + botStatus, nil
+		return thread, botIs + botStatus, nil
 	}
 	if r.OverlapPolicy != OverlapSkip {
 		return thread, "", nil
@@ -589,6 +595,11 @@ func fire(ctx context.Context, tx pgx.Tx, account int64, r Routine, kind string,
 	status, turn := "skipped", ""
 	var gateCmd any
 	switch {
+	case strings.HasPrefix(reason, botIs):
+		// a paused bot's gate is not failing: it does not run
+		if err := gateRanTx(ctx, tx, r.ID, r.BotID, now); err != nil {
+			return "", "", err
+		}
 	case reason != "":
 	case gate != nil && r.GateCommand != "" && kind == "scheduled":
 		cmd, err := gate(ctx, tx, account, r, now)

@@ -1,0 +1,364 @@
+package bot
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/zachlatta/intelligence/internal/hostclient"
+)
+
+// allDay puts bot slug in quiet hours all day: a notice that is not urgent is dropped.
+func (f *engineFixture) allDay(slug string) {
+	f.t.Helper()
+	f.exec(`UPDATE bots SET quiet_hours = '{"start": "00:00", "end": "23:59", "tz": "UTC"}' WHERE slug = $1`, slug)
+}
+
+// failFor has every start and gate refused for d, passing each minute.
+func (f *engineFixture) failFor(d time.Duration) {
+	f.t.Helper()
+	for end := f.clock.Now().Add(d); f.clock.Now().Before(end); {
+		f.refuseAll()
+		f.clock.Add(time.Minute)
+		f.pass()
+	}
+	f.refuseAll()
+}
+
+func (f *engineFixture) refuseAll() {
+	f.t.Helper()
+	for f.count(`SELECT count(*) FROM bot_turns WHERE status = 'starting'`) > 0 {
+		f.refuse(noEnv)
+	}
+	for f.count(`SELECT count(*) FROM bot_routine_firings WHERE status = 'gating'`) > 0 {
+		var id string
+		if err := f.d.Owner.QueryRow(f.ctx, `SELECT gate_command_id::text FROM bot_routine_firings WHERE status = 'gating' LIMIT 1`).Scan(&id); err != nil {
+			f.t.Fatal(err)
+		}
+		f.finish(id, hostclient.CommandFailed, nil, "not connected")
+	}
+}
+
+// startAgent has the start under way succeed, and its turn end, so its bot is free again.
+func (f *engineFixture) startAgent(agent string) {
+	f.t.Helper()
+	f.finish(f.liveStart(), hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-bot", AgentID: agent}, "")
+	f.exec(`UPDATE bot_turns SET status = 'succeeded', outcome = 'done', finished_at = $1, settled_at = $1 WHERE status = 'running'`, f.clock.Now())
+}
+
+func (f *engineFixture) alerts(n int, when string) {
+	f.t.Helper()
+	if got := f.count(`SELECT count(*) FROM notification_events WHERE kind = 'bot_alert'`); got != n || len(f.push.msgs) != n {
+		f.t.Fatalf("%s: %d alerts, %d pushes, want %d: %+v", when, got, len(f.push.msgs), n, f.push.msgs)
+	}
+}
+
+// Each of what can hold a message or a one-time job up alerts the owner after 10 minutes, in quiet
+// hours too, and once.
+func TestWhatCannotStartFor10MinutesAlertsTheOwnerUrgently(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		slug  string
+		setup func(f *engineFixture)
+		off   bool // no host is connected
+		says  string
+	}{
+		"a message's start fails": {setup: func(f *engineFixture) { f.post("chief", "Hello?"); f.pass() }, says: "open the chat"},
+		"a one-time routine's start fails": {setup: func(f *engineFixture) {
+			f.oneTime("chief")
+			f.clock.Add(time.Hour)
+			f.pass()
+		}, says: "open the chat"},
+		"no host is connected": {off: true, setup: func(f *engineFixture) { f.post("chief", "Hello?"); f.pass() }, says: "open the chat"},
+		"a one-time routine's gate cannot run": {setup: func(f *engineFixture) {
+			f.gated("chief", RoutineSpec{At: str(f.clock.Now().Add(time.Hour).Format(time.RFC3339))})
+		}, says: `gate of "Gated"`},
+		"no host is connected for its gate": {off: true, setup: func(f *engineFixture) {
+			f.gated("chief", RoutineSpec{At: str(f.clock.Now().Add(time.Hour).Format(time.RFC3339))})
+		}, says: `gate of "Gated"`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newEngineFixture(t)
+			f.bot(f.ann, "chief")
+			f.allDay("chief")
+			if c.off {
+				f.exec(`UPDATE hosts SET connected = false`)
+			}
+			c.setup(f)
+			f.failFor(9 * time.Minute)
+			f.alerts(0, "after 9 minutes")
+			f.failFor(2 * time.Minute)
+			f.alerts(1, "after 11 minutes")
+			if b := f.push.msgs[0].Body; !strings.Contains(b, c.says) || !strings.Contains(b, "10 minutes") {
+				t.Fatalf("alert = %q", b)
+			}
+			f.failFor(3 * time.Hour)
+			f.alerts(1, "after 3 hours")
+		})
+	}
+}
+
+// gated makes a routine with a gate and moves to its first slot.
+func (f *engineFixture) gated(slug string, sp RoutineSpec) Routine {
+	f.t.Helper()
+	sp.Name, sp.Instructions, sp.GateCommand = str("Gated"), str("x"), str("true")
+	r, err := f.s.CreateRoutine(f.ctx, f.ann, owner, slug, sp)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.clock.Add(r.NextAt.Sub(f.clock.Now()))
+	f.pass()
+	return r
+}
+
+func TestAnUndeliveredStartCountsFromWhenItWasQueued(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	f.bot(f.ann, "chief")
+	f.allDay("chief")
+	f.post("chief", "Hello?")
+	f.pass()
+	f.clock.Add(startTTL + time.Second)
+	f.pass()
+	f.alerts(1, "a start no host took for 10 minutes")
+}
+
+// A turn given up on while a quiet hour drops the notice of it still alerts, once.
+func TestATurnGivenUpOnInQuietHoursAlerts(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	f.bot(f.ann, "chief")
+	f.allDay("chief")
+	f.post("chief", "Pay the invoice.")
+	f.pass()
+	id := f.liveStart()
+	f.exec(`UPDATE commands SET sent_at = $2, attempts = 1 WHERE id = $1`, id, f.clock.Now())
+	f.finish(id, hostclient.CommandFailed, nil, "deadline exceeded")
+	f.alerts(0, "at once")
+	f.clock.Add(11 * time.Minute)
+	f.pass()
+	f.clock.Add(time.Hour)
+	f.pass()
+	f.alerts(1, "later")
+}
+
+// One alert covers an outage's bots, messages and routines; a clean start ends it, and the next
+// outage alerts again.
+func TestDelayedStartsAlertOncePerOutage(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	f.bot(f.ann, "chief")
+	f.bot(f.ann, "other")
+	f.bot(f.ann, "third")
+	f.bot(f.bob, "theirs")
+	f.host(f.bob, "host-2")
+	f.post("chief", "One.")
+	f.oneTime("chief")
+	f.pass()
+	f.failFor(5 * time.Minute)
+	f.post("other", "Two.")
+	f.pass()
+	f.failFor(2 * time.Hour)
+	f.alerts(1, "one outage, two bots, three jobs")
+	// a restarted server remembers
+	e := NewEngine(f.s)
+	e.Logf = t.Logf
+	f.e = e
+	f.failFor(20 * time.Minute)
+	f.alerts(1, "after a restart")
+
+	// It is over: what waited starts, none of it alerting on its way.
+	for range 40 {
+		f.clock.Add(time.Minute)
+		f.pass()
+		for f.count(`SELECT count(*) FROM bot_turns WHERE status = 'starting'`) > 0 {
+			f.startAgent("agent-1")
+		}
+	}
+	if n := f.count(`SELECT count(*) FROM bot_turns WHERE status = 'queued'`); n != 0 {
+		t.Fatalf("%d turns still wait", n)
+	}
+	f.alerts(1, "once it is over")
+
+	f.post("chief", "Three.")
+	f.pass()
+	f.failFor(11 * time.Minute)
+	f.alerts(2, "the next outage")
+}
+
+// When an outage passes, a bot its alert covered has a while to start before it is told of.
+func TestABotStillStuckAfterAnOutageAlerts(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	f.bot(f.ann, "chief")
+	f.bot(f.ann, "other")
+	f.post("chief", "One.")
+	f.pass()
+	f.failFor(5 * time.Minute)
+	f.post("other", "Two.")
+	f.pass()
+	f.failFor(20 * time.Minute)
+	f.alerts(1, "the outage")
+	f.exec(`UPDATE bot_turns SET start_retry_at = NULL WHERE bot_id = (SELECT id FROM bots WHERE slug = 'chief')`)
+	f.exec(`UPDATE bot_turns SET start_retry_at = $1 WHERE bot_id = (SELECT id FROM bots WHERE slug = 'other')`, f.clock.Now().Add(5*time.Minute))
+	f.pass()
+	f.startAgent("agent-1")
+	f.failFor(15 * time.Minute)
+	f.alerts(1, "just after it")
+	f.failFor(10 * time.Minute)
+	f.alerts(2, "still stuck")
+	if f.push.msgs[1].URL != "/bots/other" {
+		t.Fatalf("alert = %+v", f.push.msgs[1])
+	}
+}
+
+// A bot that alone cannot start alerts once, however often the others start; another bot's own
+// trouble meanwhile is another outage.
+func TestABotThatAloneCannotStartAlertsOnce(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	f.bot(f.ann, "broken")
+	f.bot(f.ann, "well")
+	f.bot(f.ann, "late")
+	f.exec(`UPDATE bots SET host = 'gone' WHERE slug = 'broken'`) // refused: not an enrolled host
+	f.post("broken", "One.")
+	for i := range 90 {
+		if i%20 == 0 {
+			f.post("well", "Hello.")
+		}
+		f.pass()
+		for f.count(`SELECT count(*) FROM bot_turns WHERE status = 'starting'`) > 0 {
+			f.startAgent("agent-1")
+		}
+		f.clock.Add(time.Minute)
+	}
+	f.alerts(1, "one broken bot")
+	f.post("late", "Two.")
+	f.pass()
+	f.failFor(11 * time.Minute)
+	f.alerts(2, "another bot's trouble")
+}
+
+// A recurring routine through a long outage stays active, retries its gate, tells the owner once
+// and says why on its page.
+func TestARecurringRoutineSurvivesALongOutage(t *testing.T) {
+	t.Parallel()
+	for name, gate := range map[string]bool{"its gate cannot run": true, "its starts fail": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newEngineFixture(t)
+			f.bot(f.ann, "watch")
+			f.allDay("watch")
+			sp := RoutineSpec{Every: str("24h"), MaxConsecutiveFailures: new(1)}
+			var r Routine
+			if gate {
+				r = f.gated("watch", sp)
+			} else {
+				sp.Name, sp.Instructions = str("Daily"), str("x")
+				var err error
+				if r, err = f.s.CreateRoutine(f.ctx, f.ann, owner, "watch", sp); err != nil {
+					t.Fatal(err)
+				}
+				f.clock.Add(24 * time.Hour)
+				f.pass()
+			}
+			for end := f.clock.Now().Add(5 * 24 * time.Hour); f.clock.Now().Before(end); {
+				f.refuseAll()
+				f.clock.Add(time.Hour)
+				f.pass()
+			}
+			f.refuseAll()
+			got := f.routine(r.ID)
+			if got.Status != RoutineActive || got.ConsecutiveFailures != 0 || got.NextAt == nil {
+				t.Fatalf("routine = %+v", got)
+			}
+			f.alerts(1, "in 5 days")
+			if !gate {
+				return
+			}
+			if !strings.Contains(got.StatusReason, "gate could not run") {
+				t.Fatalf("reason = %q", got.StatusReason)
+			}
+			if n := f.count(`SELECT count(*) FROM bot_routine_firings WHERE routine_id = $1 AND status = 'gate_failed'`, r.ID); n < 100 { // 24 a day
+				t.Fatalf("tries of the gate = %d", n)
+			}
+			// back: the lost slot runs at its next try, and the routine keeps its times
+			f.clock.Add(16 * time.Minute)
+			f.pass()
+			gates := f.commands(hostclient.BotGateRunKind)
+			f.finish(gates[len(gates)-1].ID, hostclient.CommandSucceeded, hostclient.CommandResult{
+				Gate: &hostclient.BotGateResult{WakeAgent: true, ValidJSON: true}}, "")
+			got = f.routine(r.ID)
+			if got.StatusReason != "" || got.NextAt.Sub(r.CreatedAt)%(24*time.Hour) != 0 ||
+				f.count(`SELECT count(*) FROM bot_turns WHERE routine_id = $1`, r.ID) != 1 {
+				t.Fatalf("back: %+v", got)
+			}
+		})
+	}
+}
+
+// The owner retries a start of unknown result, and then it turns out to have worked: only the
+// retry's agent goes on.
+func TestAReplacedStartThatWorkedAfterAllIsStopped(t *testing.T) {
+	t.Parallel()
+	for name, retryRuns := range map[string]bool{"the retry waits": false, "the retry runs": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newEngineFixture(t)
+			f.bot(f.ann, "chief")
+			m := f.post("chief", "Pay the invoice.")
+			f.pass()
+			first := f.liveStart()
+			f.exec(`UPDATE commands SET status = 'sent', sent_at = $2, attempts = 1 WHERE id = $1`, first, f.clock.Now())
+			f.clock.Add(startTTL + time.Second)
+			f.pass()
+			if turn, _ := f.turn(m.TurnID); !turn.StartUncertain {
+				t.Fatalf("turn = %+v", turn)
+			}
+			if _, err := f.s.RetryTurn(f.ctx, f.ann, owner, "chief", m.TurnID); err != nil {
+				t.Fatal(err)
+			}
+			if retryRuns {
+				f.pass()
+				f.finish(f.liveStart(), hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-bot", AgentID: "agent-2"}, "")
+				// its result was missed: the next pass finds it
+				f.exec(`UPDATE commands SET status = 'succeeded', result = '{"agentId": "agent-1"}' WHERE id = $1`, first)
+				f.pass()
+			} else {
+				f.finish(first, hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-bot", AgentID: "agent-1"}, "")
+				f.pass()
+				f.finish(f.liveStart(), hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-bot", AgentID: "agent-2"}, "")
+			}
+			f.pass()
+			c := f.commands(hostclient.CancelAgentKind)
+			if len(c) != 1 || !strings.Contains(string(c[0].Args), "agent-1") {
+				t.Fatalf("cancels = %+v", c)
+			}
+			if turn, _ := f.turn(m.TurnID); turn.Status != TurnRunning || turn.AgentID != "agent-2" {
+				t.Fatalf("turn = %+v", turn)
+			}
+		})
+	}
+}
+
+// A retry that continues the same warm agent as the start it replaced must not have it stopped.
+func TestAReplacedStartOnTheRetrysOwnAgentIsLeftAlone(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	f.bot(f.ann, "chief")
+	m := f.post("chief", "Hello.")
+	f.pass()
+	first := f.liveStart()
+	f.exec(`UPDATE commands SET sent_at = $2, attempts = 1 WHERE id = $1`, first, f.clock.Now())
+	f.finish(first, hostclient.CommandExpired, nil, "")
+	if _, err := f.s.RetryTurn(f.ctx, f.ann, owner, "chief", m.TurnID); err != nil {
+		t.Fatal(err)
+	}
+	f.pass()
+	f.exec(`UPDATE commands SET args = args || '{"reuseAgentId": "warm-1"}' WHERE id = $1`, f.liveStart())
+	f.finish(first, hostclient.CommandSucceeded, hostclient.CommandResult{AgentID: "warm-1"}, "")
+	if c := f.commands(hostclient.CancelAgentKind); len(c) != 0 {
+		t.Fatalf("cancels = %+v", c)
+	}
+}

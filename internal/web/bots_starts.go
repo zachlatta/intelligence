@@ -39,7 +39,7 @@ func readBotStarts(ctx context.Context, v viewer, thread string) ([]botStreamSta
 	rows, err := v.pool.Query(ctx, `SELECT t.id::text, t.kind, coalesce(r.name, ''), t.status <> 'failed', t.start_retry_at, t.error, t.start_uncertain,
 			t.status = 'failed' AND (t.kind = 'message' OR t.kind <> 'goal' AND r.id IS NOT NULL), t.created_at
 		FROM bot_turns t LEFT JOIN bot_routines r ON r.id = t.routine_id
-		WHERE t.thread_id = $1 AND t.start_failures > 0 AND (t.status IN ('queued', 'starting') OR t.status = 'failed' AND t.start_failed)
+		WHERE t.thread_id = $1 AND (t.start_failures > 0 OR t.start_delayed_since IS NOT NULL) AND (t.status IN ('queued', 'starting') OR t.status = 'failed' AND t.start_failed)
 		  AND (t.routine_id IS NULL OR r.run_at IS NOT NULL OR NOT EXISTS (
 			SELECT 1 FROM bot_turns n WHERE n.routine_id = t.routine_id AND n.created_at > t.created_at))
 		  AND (t.kind <> 'goal' OR t.status <> 'failed' OR EXISTS (SELECT 1 FROM bot_messages m WHERE m.turn_id = t.id AND m.role = 'user'))
@@ -74,6 +74,10 @@ func botStartReason(detail string) string {
 		return false
 	}
 	switch {
+	case d == "":
+		return "it could not start"
+	case has("no connected host"):
+		return "no computer was connected to run it"
 	case has("no eligible model", "model group", "unknown provider", "model or thinking unavailable"):
 		return "no model was available"
 	case has("expired", "timed out", "deadline exceeded", "not connected", "connection closed"):

@@ -61,7 +61,7 @@ func TestBotStreamSendsTurnsThatCouldNotStart(t *testing.T) {
 		t.Fatalf("retry: %d %s", w.Code, w.Body)
 	}
 	got := decodeFrame[botStreamStarts](t, log.read(t, r, func(f sseFrame) bool { return f.Event == "starts" })).Starts
-	if len(got) != 1 || !got[0].Retrying || got[0].RetryAt != nil {
+	if len(got) != 1 || !got[0].Retrying || got[0].RetryAt != nil || got[0].Reason != s.Reason {
 		t.Fatalf("after the retry = %+v", got)
 	}
 }
@@ -73,7 +73,8 @@ func TestBotStartReasons(t *testing.T) {
 		"could not start: expired before the host was connected to receive it":       "its computer did not answer in time",
 		"could not start: the bot's host h1 is not an enrolled host of this account": "it is set up to run somewhere that is not available",
 		"could not start: bot agent: agent env X would carry a credential":           "its computer could not start the agent",
-		"": "its computer could not start the agent",
+		"could not start: no connected host of this account can run the bot's turn":  "no computer was connected to run it",
+		"": "it could not start", // nothing is known: no computer is blamed
 	} {
 		if got := botStartReason(detail); got != want {
 			t.Errorf("botStartReason(%q) = %q, want %q", detail, got, want)

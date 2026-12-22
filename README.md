@@ -240,7 +240,8 @@ The hierarchy is hosts > workspaces > agents:
   provenance `origin_class`) and `bot_file_revisions` (append-only history of every write and
   delete), `bot_threads`, `bot_messages` (`client_message_id`: the sending page's own id for a message, once per bot), `bot_mcp_app_invocations` (standard MCP App tool
   invocations captured from bot turns; never holds presigned `embedURL`s), `bot_turns` (serialized execution turns),
-  `bot_routines` and `bot_routine_firings`, `bot_reads` (each bot's read cursor: the newest
+  `bot_turn_replaced_starts` and `bot_start_outages` (starts a retry replaced, and which bots cannot
+  start now), `bot_routines` and `bot_routine_firings`, `bot_reads` (each bot's read cursor: the newest
   `bot_messages.id` the account has read), with the views `bot_status` (its `unread_count`: the
   bot's replies past that cursor) and `bot_routine_status`; `agent_approval_token_uses.bot_id` names the bot an agent token touched: Bots, below.
 - `gmail_connections` (the account's Gmail mailbox: its address, the account holder's own
@@ -5232,9 +5233,10 @@ turn settling asks for the next as soon as it is due:
   `gate_failed`, its `reason` says why with the exit code and the tails of stderr and stdout, and it
   counts toward the routine's pause (`auto_paused` and one `bot_routine_paused` notice at
   `maxConsecutiveFailures`). A gate that never ran (no host took it, or the host could not run it
-  or never answered) is `gate_failed` too, but counts toward nothing: a recurring routine has its
-  next slot, and a one-time routine's gate is tried again for up to 24 hours. A manual run skips the
-  gate.
+  or never answered) is `gate_failed` too, but counts toward nothing, so the routine stays active: the
+  gate is tried again, up to 15 minutes apart, for 24 hours from its slot (a recurring routine's until
+  its next slot at most), `status_reason` says so, and the owner is alerted after 10 minutes (a turn
+  that cannot start, below). A manual run skips the gate.
 - **Testing a gate** (`Engine.TestGate`, `internal/bot/gatetest.go`). `POST
   /api/bots/{id}/routines/{rid}/test-gate` runs a routine's saved gate, and `POST
   /api/bots/{id}/test-gate {"gateCommand"}` one being written, as `bot_gate_run` on the host a
@@ -5266,8 +5268,9 @@ turn settling asks for the next as soon as it is due:
   `workspace_id` and whether it `reused_agent`.
 - **A turn that cannot start** (`internal/bot/start_retry.go`) is delayed, not lost, and its work is
   never done twice. When it is certain that no agent got the turn, it goes back to `queued` with
-  `start_failures` counted, why in `error`, and `start_retry_at`: after 15 seconds, then doubling to
-  5 minutes, for an hour (a one-time routine's scheduled run: 24 hours, to 15 minutes apart). It is
+  `start_failures` counted, why in `error` (kept until it runs), and `start_retry_at`: after 15
+  seconds, then doubling to 5 minutes (a one-time routine's scheduled run: to 15 once it has failed
+  for an hour), for 24 hours. It is
   certain when the server refused the start (no eligible model, say), when the command expired
   before any host was sent it, or when the host, sent it once, answers `notStarted`: it failed before
   asking Paseo for an agent, or Paseo refused and keeps no agent with the command's label. The bot's
@@ -5279,10 +5282,20 @@ turn settling asks for the next as soon as it is due:
   /api/bots/{id}/turns/{tid}/retry` queues that same turn again; a goal's round is not retried
   (409): the goal goes on by its own rules, and its next round takes the message a round that
   never started had. A start that turns out to have worked after its turn was given up on is that
-  turn's agent after all, or is stopped if the bot runs another turn by then. None of this counts
+  turn's agent after all, or is stopped if the bot runs another turn by then; one that worked after
+  a retry had replaced it (`bot_turn_replaced_starts`) is stopped too, so one agent does the work. None of this counts
   toward a routine's `maxConsecutiveFailures`. A one-time routine is not used up by it: it stays
   `active` while its run waits, `ended` once that has an agent, or `paused` (saying its job was not
   done) when it is given up on; pausing, rescheduling or deleting a routine cancels its waiting run.
+  Once a turn, or a routine's gate, has been unable to start or run for 10 minutes (its start fails, no
+  host is connected, no host can run the gate: `bot_turns.start_delayed_since`,
+  `bot_routines.gate_failing_since`), the owner gets an urgent `bot_alert`, which quiet hours do not
+  hold back (`internal/bot/start_alert.go`). It is sent once per outage and account, naming the bots
+  delayed by then: it covers others that follow until a turn of the account starts (`passed_at`), and
+  the bots it named until they start themselves, so a bot that alone is broken is told of once
+  (`bot_start_outages`). A bot it covered without naming that is still stuck 20 minutes after the
+  outage passed gets an alert of its own, and a gate gets one until it runs again. An outage nothing
+  was seen of for two days is over.
   A one-time job that starts over 5 minutes late is told so, and to check first that it is still
   wanted and not already done, else to do nothing but say it skipped it. For example, what waits or
   was given up on: `SELECT bot_id, kind, status, error, start_failures, start_retry_at FROM bot_turns

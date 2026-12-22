@@ -662,7 +662,7 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 		var be *Error
 		switch {
 		case errors.Is(err, ErrNoHost):
-			return nil, nil // stays queued until a host connects
+			return nil, noHostTx(ctx, tx, account, t, now) // stays queued until a host connects
 		case errors.As(err, &be):
 			// Nothing was queued. What this server lacks (501) no retry brings.
 			p, ferr := startFailedTx(ctx, tx, account, t.ID, startFailure{why: be.Msg, certain: true, permanent: be.Status == 501}, now)
@@ -685,7 +685,7 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 		baseJSON, _ := json.Marshal(base)
 		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET status = 'starting', host = $2, runtime = $3, provider = $4, model = $5, thinking = $6,
 				isolated_session = $7, start_command_id = $8, base_files = $9, transcript_seq = $10, started_at = $11,
-				model_group_id = $12, model_suggestion_id = $13, start_retry_at = NULL, error = ''
+				model_group_id = $12, model_suggestion_id = $13, start_retry_at = NULL
 			WHERE id = $1`, t.ID, d.Host, b.Runtime, args.Provider, args.Model, args.Thinking, args.IsolatedSession, d.CommandID, baseJSON, seq, now,
 			groupRef, suggestionRef); err != nil {
 			return nil, err
@@ -879,7 +879,7 @@ func (e *Engine) turnStarted(ctx context.Context, commandID string, c commandRow
 	return e.inTx(ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) {
 		t, err := scanTurn(tx.QueryRow(ctx, `SELECT `+turnColumns+` FROM bot_turns WHERE start_command_id = $1 FOR UPDATE`, commandID))
 		if errors.Is(err, ErrNotFound) {
-			return nil, nil
+			return nil, e.strayStartTx(ctx, tx, commandID, c, now)
 		}
 		if err != nil {
 			return nil, err
@@ -1366,7 +1366,8 @@ func (e *Engine) sweep(ctx context.Context) error {
 			UNION ALL SELECT collect_command_id FROM bot_turns WHERE collect_command_id IS NOT NULL AND collected_at IS NULL
 			UNION ALL SELECT gate_command_id FROM bot_routine_firings WHERE status = 'gating' AND gate_command_id IS NOT NULL
 			UNION ALL SELECT steer_command_id FROM bot_messages WHERE steer_command_id IS NOT NULL AND steered_at IS NULL)
-		AND (c.status IN ('succeeded', 'failed', 'expired') OR c.expires_at <= $1) LIMIT 500`, e.Store.now())
+		AND (c.status IN ('succeeded', 'failed', 'expired') OR c.expires_at <= $1)
+		OR c.status = 'succeeded' AND c.id IN (SELECT command_id FROM bot_turn_replaced_starts WHERE settled_at IS NULL) LIMIT 500`, e.Store.now())
 	if err != nil {
 		return err
 	}

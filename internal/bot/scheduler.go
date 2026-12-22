@@ -134,14 +134,14 @@ func (e *Engine) followHosts(ctx context.Context, follows map[string]func()) err
 
 // Pass is one round of the engine: fire due routines (gating those with a gate command), follow
 // missed or expired commands, promote and schedule autonomous goals, start queued turns, reconcile
-// running ones and settle finished ones.
+// running ones, settle finished ones and alert the owner of what has been unable to start for long.
 func (e *Engine) Pass(ctx context.Context) error {
 	e.resetWake()
 	var errs []error
 	if _, err := e.Store.FireDue(ctx); err != nil {
 		errs = append(errs, err)
 	}
-	errs = append(errs, e.sweep(ctx), e.advanceGoals(ctx), e.dispatch(ctx), e.reconcile(ctx), e.settleFinished(ctx))
+	errs = append(errs, e.sweep(ctx), e.advanceGoals(ctx), e.dispatch(ctx), e.reconcile(ctx), e.settleFinished(ctx), e.alertDelayed(ctx))
 	return errors.Join(errs...)
 }
 
@@ -236,6 +236,11 @@ func (e *Engine) gated(ctx context.Context, commandID string, c commandRow) erro
 		}
 		if err != nil {
 			return nil, err
+		}
+		if c.result.Gate != nil {
+			if err := gateRanTx(ctx, tx, routineID, botID, now); err != nil {
+				return nil, err
+			}
 		}
 		wake, failure := gateOutcome(c)
 		if failure != "" {

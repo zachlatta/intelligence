@@ -13,10 +13,21 @@ const noEnv = "bot agent: the agent's env is refused"
 // refuse has the host say that the newest start failed with nothing started.
 func (f *engineFixture) refuse(why string) {
 	f.t.Helper()
-	starts := f.commands(hostclient.BotTurnStartKind)
-	c := starts[len(starts)-1]
-	f.exec(`UPDATE commands SET sent_at = $2, attempts = 1 WHERE id = $1`, c.ID, f.clock.Now())
-	f.finish(c.ID, hostclient.CommandFailed, hostclient.CommandResult{WorkspaceID: "wks-bot", NotStarted: true}, why)
+	id := f.liveStart()
+	f.exec(`UPDATE commands SET sent_at = $2, attempts = 1 WHERE id = $1`, id, f.clock.Now())
+	f.finish(id, hostclient.CommandFailed, hostclient.CommandResult{WorkspaceID: "wks-bot", NotStarted: true}, why)
+}
+
+// liveStart is the start command of the turn that is starting. The clock stands still between a
+// refused start and its retry, so their creation times cannot tell them apart.
+func (f *engineFixture) liveStart() string {
+	f.t.Helper()
+	var id string
+	if err := f.d.Owner.QueryRow(f.ctx, `SELECT start_command_id::text FROM bot_turns WHERE status IN ('starting', 'running')
+		AND start_command_id IS NOT NULL ORDER BY started_at DESC LIMIT 1`).Scan(&id); err != nil {
+		f.t.Fatal(err)
+	}
+	return id
 }
 
 func (f *engineFixture) starts() int { return len(f.commands(hostclient.BotTurnStartKind)) }
@@ -44,6 +55,12 @@ func (f *engineFixture) retryUntilFailed(id string) (time.Duration, int) {
 	}
 	f.t.Fatal("the engine never gave up")
 	return 0, 0
+}
+
+// nearlyUp leaves turn id half an hour of its day of retries.
+func (f *engineFixture) nearlyUp(id string) {
+	f.t.Helper()
+	f.exec(`UPDATE bot_turns SET start_retry_until = $2 WHERE id = $1`, id, f.clock.Now().Add(30*time.Minute))
 }
 
 func (f *engineFixture) post(slug, text string) Message {
@@ -124,14 +141,15 @@ func TestStartRetriesAreLimitedThenTheOwnerIsToldAndMayRetry(t *testing.T) {
 	m := f.post("chief", "Book it.")
 	f.pass()
 	took, n := f.retryUntilFailed(m.TurnID)
-	if took < time.Hour || took > time.Hour+10*time.Minute || n < 5 || n > 25 {
+	if took < 24*time.Hour || took > 24*time.Hour+10*time.Minute || n < 200 || n > 320 {
 		t.Fatalf("gave up after %s and %d starts", took, n)
 	}
 	turn, _ := f.turn(m.TurnID)
 	if !turn.StartFailed || turn.StartUncertain || turn.StartRetryAt != nil || turn.FinishedAt == nil || !strings.HasPrefix(turn.Error, "could not start: ") {
 		t.Fatalf("given up = %+v", turn)
 	}
-	if k := f.count(`SELECT count(*) FROM notification_events WHERE kind = 'bot_alert' AND url = '/bots/chief'`); k != 1 || len(f.push.msgs) != 1 {
+	// one alert that it is delayed, one that it was given up on
+	if k := f.count(`SELECT count(*) FROM notification_events WHERE kind = 'bot_alert' AND url = '/bots/chief'`); k != 2 || len(f.push.msgs) != 2 {
 		t.Fatalf("notices = %d, pushes = %d", k, len(f.push.msgs))
 	}
 	f.clock.Add(time.Hour)
@@ -148,7 +166,7 @@ func TestStartRetriesAreLimitedThenTheOwnerIsToldAndMayRetry(t *testing.T) {
 		t.Fatalf("another account's turn: %v", err)
 	}
 	turn, err := f.s.RetryTurn(f.ctx, f.ann, owner, "chief", m.TurnID)
-	if err != nil || turn.Status != TurnQueued || turn.StartFailed || turn.FinishedAt != nil || turn.Outcome != "" {
+	if err != nil || turn.Status != TurnQueued || turn.StartFailed || turn.FinishedAt != nil || turn.Outcome != "" || !strings.Contains(turn.Error, noEnv) {
 		t.Fatalf("retry = %+v (%v)", turn, err)
 	}
 	if _, err := f.s.RetryTurn(f.ctx, f.ann, owner, "chief", m.TurnID); Status(err) != 409 {
@@ -157,6 +175,9 @@ func TestStartRetriesAreLimitedThenTheOwnerIsToldAndMayRetry(t *testing.T) {
 	f.pass()
 	if f.starts() != n+1 {
 		t.Fatalf("starts = %d after the retry, want %d", f.starts(), n+1)
+	}
+	if turn, _ = f.turn(m.TurnID); turn.Status != TurnStarting || !strings.Contains(turn.Error, noEnv) {
+		t.Fatalf("why it had failed is lost before it runs: %+v", turn)
 	}
 	f.refuse(noEnv) // and it is retried by itself for a while again
 	if turn, _ = f.turn(m.TurnID); turn.Status != TurnQueued || turn.StartRetryAt == nil {
@@ -365,7 +386,7 @@ func TestAOneTimeRoutineThatNeverStartsPausesAndCanBeRetried(t *testing.T) {
 	if r = f.routine(r.ID); r.Status != RoutinePaused || !strings.Contains(r.StatusReason, "not done") {
 		t.Fatalf("routine = %+v", r)
 	}
-	if len(f.push.msgs) != 1 || !strings.Contains(f.push.msgs[0].Body, "Reminder") {
+	if len(f.push.msgs) != 2 || !strings.Contains(f.push.msgs[1].Body, "Reminder") {
 		t.Fatalf("pushes = %+v", f.push.msgs)
 	}
 	if _, err := f.s.RetryTurn(f.ctx, f.ann, owner, "chief", id); err != nil {
@@ -375,8 +396,7 @@ func TestAOneTimeRoutineThatNeverStartsPausesAndCanBeRetried(t *testing.T) {
 		t.Fatalf("retried: %+v", r)
 	}
 	f.pass()
-	starts := f.commands(hostclient.BotTurnStartKind)
-	f.finish(starts[len(starts)-1].ID, hostclient.CommandSucceeded, hostclient.CommandResult{AgentID: "agent-1"}, "")
+	f.finish(f.liveStart(), hostclient.CommandSucceeded, hostclient.CommandResult{AgentID: "agent-1"}, "")
 	if r = f.routine(r.ID); r.Status != RoutineEnded {
 		t.Fatalf("ran: %+v", r)
 	}
@@ -432,13 +452,14 @@ func TestStartFailuresAreNotARecurringRoutinesOwn(t *testing.T) {
 	for range 2 {
 		f.clock.Add(f.routine(r.ID).NextAt.Sub(f.clock.Now()))
 		f.pass()
+		f.nearlyUp(f.routineTurn(r.ID))
 		f.retryUntilFailed(f.routineTurn(r.ID))
 		if got := f.routine(r.ID); got.Status != RoutineActive || got.ConsecutiveFailures != 0 || got.NextAt == nil {
 			t.Fatalf("routine = %+v", got)
 		}
 	}
-	// the owner hears of the first run in a row that could not start, not of each
-	if n := f.count(`SELECT count(*) FROM notification_events`); n != 1 {
+	// the owner hears that it is delayed, once, and of the first run in a row given up on
+	if n := f.count(`SELECT count(*) FROM notification_events`); n != 2 {
 		t.Fatalf("notices = %d", n)
 	}
 }
@@ -481,7 +502,7 @@ func TestAOneTimeRoutinesGateIsTriedAgainForADay(t *testing.T) {
 	f.exec(`UPDATE hosts SET connected = true`)
 	seen := 0
 	for f.clock.Now().Before(r.RunAt.Add(26 * time.Hour)) {
-		f.clock.Add(4 * time.Minute)
+		f.clock.Add(16 * time.Minute)
 		f.pass()
 		if g := f.commands(hostclient.BotGateRunKind); len(g) > seen {
 			seen = len(g)
@@ -489,7 +510,7 @@ func TestAOneTimeRoutinesGateIsTriedAgainForADay(t *testing.T) {
 		}
 	}
 	got := f.routine(r.ID)
-	if seen < 10 || got.Status != RoutinePaused || !strings.Contains(got.StatusReason, "not done") || len(f.push.msgs) != 1 {
+	if seen < 10 || got.Status != RoutinePaused || !strings.Contains(got.StatusReason, "not done") || len(f.push.msgs) != 2 {
 		t.Fatalf("after %d gates, %d pushes: %+v", seen, len(f.push.msgs), got)
 	}
 }
@@ -506,6 +527,7 @@ func TestAGoalsOwnerMessageSurvivesARoundThatCannotStart(t *testing.T) {
 	f.exec(`DELETE FROM bot_turns WHERE goal_id = $1`, g.ID)
 	m := f.post("chief", "Use the blue one.")
 	f.pass()
+	f.nearlyUp(m.TurnID)
 	f.retryUntilFailed(m.TurnID)
 	if _, err := f.s.RetryTurn(f.ctx, f.ann, owner, "chief", m.TurnID); Status(err) != 409 {
 		t.Fatalf("retry of a goal round: %v", err)

@@ -1,0 +1,193 @@
+package bot
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// The delayed-start alert (README, Bots: a turn that cannot start): what has been unable to start
+// for alertAfter is told to the owner, urgently, since a notice held back by quiet hours is dropped,
+// and once per outage (bot_start_outages), not once per message or routine.
+
+const (
+	alertAfter = 10 * time.Minute
+	// recoverGrace is how long what was already waiting when an outage passed has to start: longer
+	// than the longest gap between tries.
+	recoverGrace = oneTimeRetryGap + 5*time.Minute
+	outageStale  = 48 * time.Hour // an outage nothing was seen of for this long is over
+	alertNames   = 5              // the other bots an alert names
+)
+
+// noHostTx notes that turn t waits because no host can take it: since when, and why.
+func noHostTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, now time.Time) error {
+	tag, err := tx.Exec(ctx, `UPDATE bot_turns SET start_delayed_since = $2, error = CASE WHEN error = '' THEN $3 ELSE error END
+		WHERE id = $1 AND start_delayed_since IS NULL`, t.ID, now, couldNotStart+ErrNoHost.Msg)
+	if err != nil || tag.RowsAffected() == 0 {
+		return err
+	}
+	if err := oneTimeWaitsTx(ctx, tx, t.RoutineID, couldNotStart+ErrNoHost.Msg+"; it is being retried", now); err != nil {
+		return err
+	}
+	return publish(ctx, tx, account, t.BotID)
+}
+
+// outagePassedTx: the bot of turn id started it, so the account's outage is over, and the bot's next
+// one is a new one. What else of the bot's waits counts its delay from its next failure.
+func outagePassedTx(ctx context.Context, tx pgx.Tx, id string, now time.Time) error {
+	if _, err := tx.Exec(ctx, `UPDATE bot_turns SET start_delayed_since = NULL
+		WHERE start_delayed_since IS NOT NULL AND bot_id = (SELECT bot_id FROM bot_turns WHERE id = $1)`, id); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, `UPDATE bot_start_outages o SET
+			told_at = CASE WHEN o.bot_id = t.bot_id THEN NULL ELSE o.told_at END,
+			passed_at = CASE WHEN o.bot_id = t.bot_id THEN $2 ELSE coalesce(o.passed_at, $2) END
+		FROM bot_turns t WHERE t.id = $1 AND o.account_id = t.account_id AND (o.bot_id = t.bot_id OR o.passed_at IS NULL)`, id, now)
+	return err
+}
+
+// delayedSQL is what has been unable to start since before $1 (as of $2), and the owner may not
+// know: turns that wait or were given up on untold, and gates no host could run. A start its host
+// has not taken yet waits too. A goal's round counts while it holds a message.
+const delayedSQL = `SELECT d.account_id, d.bot_id, d.since, d.gate FROM (
+		SELECT t.account_id, t.bot_id, coalesce(t.start_delayed_since, t.started_at) AS since, '' AS gate FROM bot_turns t
+		 WHERE (t.status = 'queued' AND t.start_delayed_since <= $1
+		     OR t.status = 'failed' AND t.start_failed AND t.start_delayed_since <= $1 AND t.finished_at > $2::timestamptz - interval '1 day'
+		     OR t.status = 'starting' AND coalesce(t.start_delayed_since, t.started_at) <= $1
+		        AND EXISTS (SELECT 1 FROM commands c WHERE c.id = t.start_command_id AND c.status = 'queued' AND c.sent_at IS NULL))
+		   AND (t.kind <> 'goal' OR EXISTS (SELECT 1 FROM bot_messages m WHERE m.turn_id = t.id AND m.role = 'user'))
+		UNION ALL
+		SELECT r.account_id, r.bot_id, r.gate_failing_since, r.name FROM bot_routines r
+		 WHERE r.status IN ('active', 'ended') AND r.gate_failing_since <= $1 AND r.gate_alerted_at IS NULL) d
+	JOIN bots b ON b.id = d.bot_id AND b.status = 'active' AND b.deleted_at IS NULL`
+
+// alertDelayed alerts the owner of each account with something delayed (delayedSQL) that no alert
+// of the outage covers yet.
+func (e *Engine) alertDelayed(ctx context.Context) error {
+	now := e.Store.now()
+	if _, err := e.Store.DB.Exec(ctx, `DELETE FROM bot_start_outages WHERE seen_at < $1`, now.Add(-outageStale)); err != nil {
+		return err
+	}
+	rows, err := e.Store.DB.Query(ctx, `SELECT DISTINCT account_id FROM (`+delayedSQL+`) x`, now.Add(-alertAfter), now)
+	if err != nil {
+		return err
+	}
+	accounts, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, a := range accounts {
+		errs = append(errs, e.inTx(ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) { return alertAccountTx(ctx, tx, a, now) }))
+	}
+	return errors.Join(errs...)
+}
+
+// delayedBot is a bot with something delayed: since when, and the gate it is, if it is one.
+type delayedBot struct {
+	id, gate string
+	since    time.Time
+}
+
+func alertAccountTx(ctx context.Context, tx pgx.Tx, account int64, now time.Time) ([]pending, error) {
+	// one alert at a time: a second replica finds this one's
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM accounts WHERE id = $1 FOR NO KEY UPDATE`, account); err != nil {
+		return nil, err
+	}
+	// Each bot's newest delay decides: one that began after an outage passed is of another.
+	rows, err := tx.Query(ctx, `SELECT x.bot_id::text, x.since, x.gate, o.bot_id IS NOT NULL, o.told_at IS NOT NULL, o.passed_at,
+			EXISTS (SELECT 1 FROM bot_start_outages a WHERE a.account_id = $3 AND a.told_at IS NOT NULL AND a.passed_at IS NULL)
+		FROM (SELECT DISTINCT ON (bot_id) * FROM (`+delayedSQL+`) d WHERE account_id = $3 ORDER BY bot_id, since DESC) x
+		LEFT JOIN bot_start_outages o ON o.bot_id = x.bot_id ORDER BY x.since, x.bot_id`, now.Add(-alertAfter), now, account)
+	if err != nil {
+		return nil, err
+	}
+	var tell []delayedBot
+	var seen []string
+	var open bool
+	for rows.Next() {
+		var d delayedBot
+		var known, told bool
+		var passed *time.Time
+		if err := rows.Scan(&d.id, &d.since, &d.gate, &known, &told, &passed, &open); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		seen = append(seen, d.id)
+		if !told && (!known || passed == nil || d.since.After(*passed) || !now.Before(passed.Add(recoverGrace))) {
+			tell = append(tell, d)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE bot_start_outages SET seen_at = $2 WHERE bot_id = ANY($1::uuid[]) AND seen_at < $2::timestamptz - interval '1 hour'`, seen, now); err != nil {
+		return nil, err
+	}
+	if len(tell) == 0 {
+		return nil, nil
+	}
+	ids := make([]string, len(tell))
+	for i, d := range tell {
+		ids[i] = d.id
+	}
+	mark := func(told, passed any) error {
+		_, err := tx.Exec(ctx, `INSERT INTO bot_start_outages (bot_id, account_id, told_at, passed_at, seen_at)
+			SELECT id, $2, $3, $4, $5 FROM unnest($1::uuid[]) id
+			ON CONFLICT (bot_id) DO UPDATE SET told_at = excluded.told_at, passed_at = excluded.passed_at, seen_at = excluded.seen_at`,
+			ids, account, told, passed, now)
+		return err
+	}
+	if open { // the outage's alert covers them
+		return nil, mark(nil, nil)
+	}
+	bots := make([]Bot, len(tell))
+	for i, d := range tell {
+		if bots[i], err = loadBotAny(ctx, tx, account, d.id); err != nil {
+			return nil, err
+		}
+	}
+	if _, err := tx.Exec(ctx, `UPDATE bot_routines SET gate_alerted_at = $2 WHERE bot_id = ANY($1::uuid[]) AND gate_failing_since <= $3`,
+		ids, now, now.Add(-alertAfter)); err != nil {
+		return nil, err
+	}
+	// The first bot whose notify policy lets it speaks for them all.
+	for i, b := range bots {
+		title, body := delayedNotice(b, tell[i], slices.Delete(slices.Clone(bots), i, i+1))
+		p, err := noticeTx(ctx, tx, b, "bot_alert", title, body, UrgencyUrgent, now)
+		if err != nil {
+			return nil, err
+		}
+		if p != nil {
+			return addPending(nil, p), mark(now, nil)
+		}
+	}
+	return nil, mark(now, now) // none may notify: they hold back no other bot's alert
+}
+
+// delayedNotice is the alert of bot b, delayed as d, and of the others.
+func delayedNotice(b Bot, d delayedBot, others []Bot) (title, body string) {
+	title = b.Name + " cannot start"
+	body = "It has been unable to start for over 10 minutes. What it was asked is kept: open the chat to see why, and whether it is being retried."
+	if d.gate != "" {
+		title = b.Name + ": routine cannot run"
+		body = fmt.Sprintf("The gate of %q has been unable to run for over 10 minutes, so the routine has not run. It is being retried.", d.gate)
+	}
+	if len(others) == 0 {
+		return title, body
+	}
+	var names []string
+	for _, o := range others[:min(len(others), alertNames)] {
+		names = append(names, o.Name)
+	}
+	if n := len(others) - alertNames; n > 0 {
+		names = append(names, fmt.Sprintf("%d more", n))
+	}
+	return title, body + " The same goes for: " + strings.Join(names, ", ") + "."
+}

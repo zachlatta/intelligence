@@ -19,12 +19,12 @@ import (
 
 // How long a turn's start is retried, and how far apart.
 const (
-	startRetryFor     = time.Hour        // from its first failure
-	oneTimeRetryFor   = 24 * time.Hour   // a one-time routine's own run: there is no next slot
+	startRetryFor     = 24 * time.Hour   // from its first failure
 	startRetryFirst   = 15 * time.Second // the first gap; it doubles
 	startRetryGap     = 5 * time.Minute  // the longest gap
-	oneTimeRetryGap   = 15 * time.Minute // the longest gap past the first hour
-	lateAfter         = 5 * time.Minute  // a turn this far behind its time is told so
+	oneTimeRetryGap   = 15 * time.Minute // a one-time routine's, or a gate's, once it has failed for slowAfter
+	slowAfter         = time.Hour
+	lateAfter         = 5 * time.Minute // a turn this far behind its time is told so
 	couldNotStart     = "could not start: "
 	oneTimeNotDone    = "its run could not start, so its job was not done: retry it in the chat, or use Run now"
 	oneTimeGateFailed = "its gate could not run, so its job was not done: use Run now"
@@ -41,7 +41,7 @@ type startFailure struct {
 // gaps double up to a limit.
 func retryGap(waited time.Duration, oneTime bool) time.Duration {
 	limit := startRetryGap
-	if oneTime && waited >= startRetryFor {
+	if oneTime && waited >= slowAfter {
 		limit = oneTimeRetryGap
 	}
 	return min(max(waited, startRetryFirst), limit)
@@ -66,21 +66,20 @@ func startFailedTx(ctx context.Context, tx pgx.Tx, account int64, id string, f s
 		FROM bot_turns t LEFT JOIN bot_routines r ON r.id = t.routine_id WHERE t.id = $1`, t.ID).Scan(&until, &oneTime); err != nil {
 		return nil, err
 	}
-	window := startRetryFor
-	if oneTime {
-		window = oneTimeRetryFor
+	if _, err := tx.Exec(ctx, `UPDATE bot_turns SET start_delayed_since = coalesce(start_delayed_since, started_at, $2) WHERE id = $1`, t.ID, now); err != nil {
+		return nil, err
 	}
 	if until == nil {
-		u := now.Add(window)
+		u := now.Add(startRetryFor)
 		until = &u
 	}
 	acted := t.AgentID != "" || t.Replied || t.NotifyCount > 0 || t.Outcome != ""
 	if f.certain && !f.permanent && !acted && now.Before(*until) {
-		at := now.Add(retryGap(window-until.Sub(now), oneTime))
+		at := now.Add(retryGap(startRetryFor-until.Sub(now), oneTime))
 		if at.After(*until) {
 			at = *until
 		}
-		if err := requeueTurnTx(ctx, tx, t.ID, why, &at, *until); err != nil {
+		if err := requeueTurnTx(ctx, tx, t.ID, why, &at, *until, now); err != nil {
 			return nil, err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET start_failures = start_failures + 1 WHERE id = $1`, t.ID); err != nil {
@@ -105,7 +104,12 @@ func startFailedTx(ctx context.Context, tx pgx.Tx, account int64, id string, f s
 	if err := publish(ctx, tx, account, t.BotID); err != nil {
 		return nil, err
 	}
-	return startFailedNoticeTx(ctx, tx, account, t, now)
+	p, err := startFailedNoticeTx(ctx, tx, account, t, now)
+	if err != nil || p == nil {
+		return nil, err // not told (in quiet hours, say): alertDelayed tells it within 10 minutes
+	}
+	_, err = tx.Exec(ctx, `UPDATE bot_turns SET start_delayed_since = NULL WHERE id = $1`, t.ID)
+	return p, err
 }
 
 // startFailedNoticeTx tells the owner of a turn given up on: a message's, a one-time routine's, or
@@ -140,8 +144,14 @@ func startFailedNoticeTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, 
 }
 
 // requeueTurnTx puts turn id back in the queue as if it had never started, to be tried at at (nil:
-// as soon as its bot is free), with nothing left of its last start but the count of them.
-func requeueTurnTx(ctx context.Context, tx pgx.Tx, id, why string, at *time.Time, until time.Time) error {
+// as soon as its bot is free), with nothing left of its last start but the count of them, why it
+// failed, and its command, in case that started an agent after all (strayStartTx).
+func requeueTurnTx(ctx context.Context, tx pgx.Tx, id, why string, at *time.Time, until, now time.Time) error {
+	if _, err := tx.Exec(ctx, `INSERT INTO bot_turn_replaced_starts (command_id, account_id, turn_id, replaced_at)
+		SELECT start_command_id, account_id, id, $2 FROM bot_turns WHERE id = $1 AND start_command_id IS NOT NULL
+		ON CONFLICT DO NOTHING`, id, now); err != nil {
+		return err
+	}
 	_, err := tx.Exec(ctx, `UPDATE bot_turns SET status = 'queued', outcome = '', error = $2, start_retry_at = $3, start_retry_until = $4,
 			start_failed = false, start_uncertain = false, finished_at = NULL, settled_at = NULL, started_at = NULL, running_at = NULL,
 			idle_since = NULL, host = '', runtime = '', provider = '', model = '', thinking = '', isolated_session = false,
@@ -174,23 +184,37 @@ func oneTimeRanTx(ctx context.Context, tx pgx.Tx, turn string, now time.Time) er
 // bot) paused, rescheduled or deleted the routine, so they are not wanted.
 func dropWaitingRunsTx(ctx context.Context, tx pgx.Tx, id, by string, now time.Time) error {
 	_, err := tx.Exec(ctx, `UPDATE bot_turns SET status = 'canceled', outcome = 'canceled', canceled_by = $2, finished_at = $3, start_retry_at = NULL
-		WHERE routine_id = $1 AND status = 'queued' AND start_failures > 0`, id, by, now)
+		WHERE routine_id = $1 AND status = 'queued' AND (start_failures > 0 OR start_delayed_since IS NOT NULL)`, id, by, now)
 	return err
 }
 
-// gateRetryTx follows a gate of routine id that could not run at all. A recurring routine has its
-// next slot. A one-time routine's is tried again, further and further apart, until oneTimeRetryFor
-// past its time; then the routine is paused and the owner told.
+// gateRetryTx follows a gate of routine id that could not run at all: it is tried again, further and
+// further apart, for startRetryFor from its slot, a recurring routine's until its next slot at most.
+// A recurring routine then waits for that slot, still active; a one-time one is paused and the owner
+// told. alertDelayed tells the owner of either once it has gone on for 10 minutes.
 func gateRetryTx(ctx context.Context, tx pgx.Tx, account int64, id string, now time.Time) (*pending, error) {
 	r, err := scanRoutine(tx.QueryRow(ctx, `SELECT `+routineColumns+` FROM bot_routines WHERE id = $1 FOR UPDATE`, id))
 	if errors.Is(err, ErrNotFound) {
 		return nil, nil
 	}
-	if err != nil || r.RunAt == nil || r.Status != RoutineEnded {
-		return nil, err // recurring, or changed since by the owner
+	recurring := r.RunAt == nil
+	if err != nil || recurring && r.Status != RoutineActive || !recurring && r.Status != RoutineEnded {
+		return nil, err // changed since by the owner
+	}
+	if _, err := tx.Exec(ctx, `UPDATE bot_routines SET gate_failing_since = coalesce(gate_failing_since, last_fired_at, $2) WHERE id = $1`, r.ID, now); err != nil {
+		return nil, err
+	}
+	if recurring {
+		r.StatusReason = "its gate could not run; it is tried again at its next slot"
+		if slot, ok := lastSlot(r, now); ok && r.NextAt != nil {
+			if at := now.Add(max(retryGap(now.Sub(slot), true), time.Minute)); at.Before(*r.NextAt) {
+				r.StatusReason, r.NextAt = "its gate could not run; it is being retried", &at
+			}
+		}
+		return nil, saveRoutine(ctx, tx, r, now)
 	}
 	waited := now.Sub(*r.RunAt)
-	if waited < oneTimeRetryFor {
+	if waited < startRetryFor {
 		at := now.Add(max(retryGap(waited, true), time.Minute))
 		r.Status, r.StatusReason, r.NextAt = RoutineActive, "its gate could not run; it is being retried", &at
 		return nil, saveRoutine(ctx, tx, r, now)
@@ -205,6 +229,36 @@ func gateRetryTx(ctx context.Context, tx pgx.Tx, account int64, id string, now t
 	}
 	return noticeTx(ctx, tx, b, "bot_alert", b.Name+" could not start",
 		fmt.Sprintf("The routine %q did not run: its gate could not run. Run it from the bot's page if you still want it.", r.Name), UrgencyNormal, now)
+}
+
+// lastSlot is the newest slot of recurring routine r in the startRetryFor before now, if any.
+func lastSlot(r Routine, now time.Time) (time.Time, bool) {
+	c, err := cadenceOf(r)
+	if err != nil {
+		return time.Time{}, false
+	}
+	var last time.Time
+	for s, ok := c.next(now.Add(-startRetryFor)); ok && !s.After(now); s, ok = c.next(s) {
+		last = s
+	}
+	return last, !last.IsZero()
+}
+
+// gateRanTx: a host ran the gate of routine id, so it is not failing to run any more.
+func gateRanTx(ctx context.Context, tx pgx.Tx, id, botID string, now time.Time) error {
+	tag, err := tx.Exec(ctx, `UPDATE bot_routines SET gate_failing_since = NULL, gate_alerted_at = NULL,
+			status_reason = CASE WHEN run_at IS NULL AND status = 'active' THEN '' ELSE status_reason END
+		WHERE id = $1 AND gate_failing_since IS NOT NULL`, id)
+	if err != nil || tag.RowsAffected() == 0 {
+		return err
+	}
+	// A bot whose turns still cannot start is not over its outage; one that was only its gates' is.
+	var waits bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_turns WHERE bot_id = $1 AND start_delayed_since IS NOT NULL)`, botID).Scan(&waits); err != nil || waits {
+		return err
+	}
+	_, err = tx.Exec(ctx, `UPDATE bot_start_outages SET told_at = NULL, passed_at = $2 WHERE bot_id = $1`, botID, now)
+	return err
 }
 
 // startFailureOf is what a finished bot_turn_start with no agent says. It is certain that nothing
@@ -255,7 +309,7 @@ func (e *Engine) lateStartTx(ctx context.Context, tx pgx.Tx, t Turn, c commandRo
 	}
 	agent := cleanAgentID(c.result.AgentID)
 	if busy || t.Kind == "goal" {
-		if _, err := enqueue(ctx, tx, host, hostclient.CancelAgentKind, hostclient.AgentArgs{AgentID: agent}, startTTL, now); err != nil {
+		if err := stopAgentTx(ctx, tx, host, agent, now); err != nil {
 			return err
 		}
 		// Nothing of the start is left to come: a retry is free to start another.
@@ -268,15 +322,67 @@ func (e *Engine) lateStartTx(ctx context.Context, tx pgx.Tx, t Turn, c commandRo
 	return turnRunsTx(ctx, tx, t.ID, c, now)
 }
 
-// turnRunsTx records turn id's agent, from its start's result.
+// strayStartTx follows a start that succeeded after a retry had replaced it: the retry does the
+// turn's work, so what this one started is stopped.
+func (e *Engine) strayStartTx(ctx context.Context, tx pgx.Tx, commandID string, c commandRow, now time.Time) error {
+	if c.status != hostclient.CommandSucceeded {
+		return nil
+	}
+	var account int64
+	var turn, bot, status, turnHost, host string
+	var container bool
+	err := tx.QueryRow(ctx, `SELECT r.account_id, t.id::text, t.bot_id::text, t.status, t.host, c.host, coalesce(c.args->'container', 'null'::jsonb) <> 'null'::jsonb
+		FROM bot_turn_replaced_starts r JOIN bot_turns t ON t.id = r.turn_id JOIN commands c ON c.id = r.command_id
+		WHERE r.command_id = $1 AND r.settled_at IS NULL FOR UPDATE OF r`, commandID).
+		Scan(&account, &turn, &bot, &status, &turnHost, &host, &container)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	e.logf("bot %s turn %s: start %s worked after a retry had replaced it: stopping agent %s", bot, turn, commandID, c.result.AgentID)
+	switch {
+	case c.result.AgentID == "":
+	case !container:
+		err = stopAgentTx(ctx, tx, host, cleanAgentID(c.result.AgentID), now)
+	case host != turnHost:
+		// On the turn's own host the retry's container replaces this one.
+		_, err = e.launcher(RuntimeContainer).CollectWorkspace(ctx, tx, CollectSpec{Account: account, Host: host, Now: now,
+			Args: hostclient.BotWorkspaceCollectArgs{BotID: bot, TurnID: turn, Discard: true}})
+	}
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `UPDATE bot_turn_replaced_starts SET settled_at = $2 WHERE command_id = $1`, commandID, now)
+	return err
+}
+
+// stopAgentTx stops agent on host, unless an unfinished turn runs on it: a retry, or a later turn,
+// may continue the same warm agent.
+func stopAgentTx(ctx context.Context, tx pgx.Tx, host, agent string, now time.Time) error {
+	var used bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_turns t LEFT JOIN commands c ON c.id = t.start_command_id
+		WHERE t.host = $1 AND t.status IN ('starting', 'running')
+		  AND (t.agent_id = $2 OR t.agent_id = '' AND c.args->>'reuseAgentId' = $2))`, host, agent).Scan(&used); err != nil || used {
+		return err
+	}
+	_, err := enqueue(ctx, tx, host, hostclient.CancelAgentKind, hostclient.AgentArgs{AgentID: agent}, startTTL, now)
+	return err
+}
+
+// turnRunsTx records turn id's agent, from its start's result, and that its bot starts again.
 func turnRunsTx(ctx context.Context, tx pgx.Tx, id string, c commandRow, now time.Time) error {
 	if _, err := tx.Exec(ctx, `UPDATE bot_turns SET status = 'running', agent_id = $2, workspace_id = $3, reused_agent = $4,
 			transcript_seq = CASE WHEN $4 THEN transcript_seq ELSE -1 END, running_at = coalesce(running_at, $5),
-			error = '', start_retry_at = NULL, start_failed = false, start_uncertain = false
+			error = '', start_retry_at = NULL, start_failed = false, start_uncertain = false, start_delayed_since = NULL
 		WHERE id = $1`, id, cleanAgentID(c.result.AgentID), c.result.WorkspaceID, c.result.Reused, now); err != nil {
 		return err
 	}
-	return oneTimeRanTx(ctx, tx, id, now)
+	if err := oneTimeRanTx(ctx, tx, id, now); err != nil {
+		return err
+	}
+	return outagePassedTx(ctx, tx, id, now)
 }
 
 // RetryTurn has the account's turn turnID of the bot ref names, which could not start, tried again
@@ -301,7 +407,6 @@ func (s *Store) RetryTurn(ctx context.Context, account int64, actor Actor, ref, 
 		if started {
 			return conflict("turn %s did start: its host said so late", t.ID)
 		}
-		window := startRetryFor
 		if t.Kind != "message" {
 			if t.RoutineID == nil {
 				return conflict("the routine of this run was deleted")
@@ -316,11 +421,12 @@ func (s *Store) RetryTurn(ctx context.Context, account int64, actor Actor, ref, 
 				}
 				return err
 			}
-			if r.RunAt != nil {
-				window = oneTimeRetryFor
-			}
 		}
-		if err := requeueTurnTx(ctx, tx, t.ID, "", nil, now.Add(window)); err != nil {
+		// Why it failed stays until it runs: the chat shows it meanwhile.
+		if err := requeueTurnTx(ctx, tx, t.ID, t.Error, nil, now.Add(startRetryFor), now); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET start_delayed_since = NULL WHERE id = $1`, t.ID); err != nil {
 			return err
 		}
 		return oneTimeWaitsTx(ctx, tx, t.RoutineID, "its run is being retried", now)
