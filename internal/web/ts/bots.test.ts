@@ -837,6 +837,20 @@ describe("chat scrolling", () => {
     expect(log.scrollTop).toBe(530);
   });
 
+  test("scrolled up, a line about a turn that could not start moves nothing the reader has in view", () => {
+    emit("message", { ...msg(6, "user", "<p>new</p>"), createdAt: "2099-01-01T00:00:00Z" });
+    (log.lastElementChild as HTMLElement).dataset.h = "900";
+    scrollTo(0);
+    scrollTo(650); // reading the last message, 50px into it
+    const starts = [{ turnId: "t-9", kind: "routine", routineName: "Reminder", retrying: false, retryAt: null, reason: "no model was available",
+      detail: "", uncertain: false, canRetry: true, createdAt: "2098-01-01T00:00:00Z" }];
+    emit("starts", { starts }); // a notice of its own, 300px, above that message
+    expect(log.querySelector(".start-notice")?.nextElementSibling).toBe(document.querySelector('[data-message-id="6"]'));
+    expect(log.scrollTop).toBe(950);
+    emit("starts", { starts: [] });
+    expect(log.scrollTop).toBe(650);
+  });
+
   test("a button says there are new messages while scrolled up, and goes to them", () => {
     expect(readFileSync("internal/web/bots.html", "utf8")).toContain("data-jump-new hidden>New messages");
     scrollTo(0);

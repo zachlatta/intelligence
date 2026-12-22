@@ -573,6 +573,7 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
   // Turns that could not start: said under their messages, with Retry once given up on (starts.ts).
   const drawStarts = (): void => {
     if (!log) return;
+    look();
     showStarts(log, starts, async (turnId) => {
       try {
         await fetchJSON("POST", `/api/bots/${encodeURIComponent(opts.botId)}/turns/${encodeURIComponent(turnId)}/retry`, {},
@@ -583,7 +584,8 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
         drawStarts(); // its button works again
       }
     });
-    if (pinned) follow();
+    look(); // scrolled up, keeps in place what is below a line that came or went
+    changed();
   };
 
   const addMessage = (m: BotStreamMessage): void => {

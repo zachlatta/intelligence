@@ -1619,6 +1619,7 @@ ${url}`);
     const drawStarts = () => {
       if (!log)
         return;
+      look();
       showStarts(log, starts, async (turnId) => {
         try {
           await fetchJSON("POST", `/api/bots/${encodeURIComponent(opts.botId)}/turns/${encodeURIComponent(turnId)}/retry`, {}, { redirectOnUnauthorized: true });
@@ -1628,8 +1629,8 @@ ${url}`);
           drawStarts();
         }
       });
-      if (pinned)
-        follow();
+      look();
+      changed();
     };
     const addMessage = (m) => {
       if (m.threadId !== opts.threadId || !seen.add(m.id))
