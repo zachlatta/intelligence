@@ -7516,7 +7516,9 @@ Probe (in `/etc/intelligence/probe.env`, written by `deploy/install-probe`):
   Codex's and agy's `installation_id`, written into the box before its first boot), not a new
   machine per box. Boxes are named `<prefix>-YYYYMMDD-<6 hex>`;
   `DEVBOXES_NAME_PREFIX` sets the prefix (default `devbox`, for example `zrl-devbox`), and in a
-  shared account (`DEVBOXES_SHARED_ACCOUNT=1`) the orphan sweep touches only servers named with it.
+  shared account (`DEVBOXES_SHARED_ACCOUNT=1`) the orphan sweep touches only servers named with it,
+  with one exception: an unnamed server that one of this install's own orders delivered after its
+  box was given up on, until the sweep has cancelled it (`devbox_instances.order_adopted_at`).
   `deploy/devbox/README.md` has the details. Placement never re-homes, auto-places or starts an
   unlaunched run on a devbox whose remaining lifetime (`hard_expires_at` minus its provider's wipe
   budget) is shorter than the workflow's typical run duration (the p75 of that workflow's succeeded

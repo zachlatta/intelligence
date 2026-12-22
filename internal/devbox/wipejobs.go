@@ -321,6 +321,12 @@ func (r *Reconciler) runOrphanJob(ctx, base context.Context, prov Provider, o or
 		log.Printf("devbox orphan delete %s/%s: %v", o.provName, o.providerID, derr)
 		return
 	}
+	if o.hasRow {
+		// Its number may be another customer's next (lateDelivery).
+		if _, err := r.DB.Exec(fctx, `UPDATE devbox_instances SET order_adopted_at = NULL WHERE id = $1`, o.rowID); err != nil {
+			log.Printf("devbox orphan forget %s: %v", o.rowID, err)
+		}
+	}
 	if o.hasRow && o.state != "deleted" {
 		_, err := retryLocked(fctx, func() (bool, error) {
 			var done bool

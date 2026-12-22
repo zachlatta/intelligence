@@ -358,7 +358,7 @@ server refuses to start with any other value.
   delivery for `OrderDeadline` (`OrderTimeout`, default the Create budget less
   `RobotPostDeliveryReserve`, 30 min): Robot usually delivers in 3 to 7 minutes but has taken over
   15. An order still undelivered then fails the box, and the orphan sweep cancels the server if
-  Robot delivers it later (for 48 hours, by the order recorded on the row, so on a shared account too). The whole Create is bounded to finish before the 45 minute provisioning
+  Robot delivers it later (for 48 hours, looked up by the order recorded on the row, so on a shared account too). The whole Create is bounded to finish before the 45 minute provisioning
   timeout (`CreateTimeout`, default 42 min).
   Any failure after the order cancels the server; the orphan sweep is the backstop. A box that is
   not ready in 45 minutes keeps in `last_error` the step it was at and its last error.
@@ -412,7 +412,11 @@ server refuses to start with any other value.
   dedicated devboxes account every one is managed, so an order that crashed before it was named is
   swept too (`DEVBOXES_SHARED_ACCOUNT=1`: only servers named `<prefix>-YYYYMMDD-<6 hex>` with this
   install's `DEVBOXES_NAME_PREFIX`, so other people's servers, other prefixes and hand-named
-  servers are never touched).
+  servers are never touched. The one exception is an unnamed server that an order recorded on one of
+  this install's rows delivered after its box was given up on: the sweep looks such orders up for 48
+  hours, marks the row (`order_adopted_at`), cancels the server and clears the mark. A server number
+  alone is never enough, since Robot reuses a cancelled server's. So an unnamed server whose own
+  cancellation failed is left alone there: the box's `last_error` names it, to cancel by hand).
 - **Rescue host keys** for a freshly armed Rescue: Robot's docs show every `/boot/{n}/rescue`
   response with `"host_key": []`, and a live activation (2026-12-02) returned none. When activation
   reports none, the provider polls `GET /boot/{n}/rescue` until the activation is consumed (`active`

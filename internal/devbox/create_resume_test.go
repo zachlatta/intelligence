@@ -327,6 +327,59 @@ func TestOrphanSweepCancelsALateOrderOnASharedAccount(t *testing.T) {
 	if robot.cancelled(42) {
 		t.Error("cancelled another person's server")
 	}
+
+	// The number is sold again: its new owner's server is not ours.
+	robot.with(func() {
+		robot.reqs = nil
+		robot.servers[2300101] = &fakeServer{Number: 2300101, IP: "203.0.113.43", Status: "ready"}
+	})
+	if err := rec.SweepOrphansNow(ctx); err != nil {
+		t.Fatal(err)
+	}
+	rec.WaitJobs()
+	if robot.cancelled(2300101) || findReq(robot, "POST", "/boot/2300101/rescue").Path != "" {
+		t.Error("wiped or cancelled the reused number's new server")
+	}
+}
+
+// Robot reuses a cancelled server's number. On a shared account, an unnamed server with the number
+// of a box we gave up on is someone else's, unless the box's order delivered it after that.
+func TestOrphanSweepLeavesAReusedNumberOnASharedAccount(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, set string }{
+		{"wiped and cancelled", `state = 'deleted', deleted_at = now() - interval '1 hour', wipe_verified_at = now() - interval '1 hour', wipe_method = 'nvme_crypto'`},
+		{"failed, its server cancelled by Create", `state = 'failed', last_error = 'install failed'`},
+		{"cancelled as a late delivery, the mark left behind", `state = 'deleted', deleted_at = now() - interval '2 hours', order_adopted_at = now() - interval '2 hours'`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := setup(t)
+			box := newFakeBox(t)
+			robot := newFakeRobot(t, box, standardListings()...)
+			p := newRobotProvider(t, robot, box)
+			p.Now = nil
+			p.SharedAccount = true
+			rec := &devbox.Reconciler{DB: f.d.Owner, Providers: map[string]devbox.Provider{"hetzner_auction": p}}
+			id := f.interrupted("devbox-done-1", "connect", "B1", "42")
+			f.exec(`UPDATE devbox_instances SET create_lease_until = NULL, `+tc.set+` WHERE id = $1`, id)
+			sweep := func() {
+				t.Helper()
+				if err := rec.SweepOrphansNow(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				rec.WaitJobs()
+			}
+			sweep() // the number is nobody's
+			robot.with(func() {
+				robot.reqs = nil
+				robot.servers[42] = &fakeServer{Number: 42, IP: "203.0.113.42", Status: "ready"}
+			})
+			sweep()
+			if robot.cancelled(42) || findReq(robot, "POST", "/boot/42/rescue").Path != "" {
+				t.Error("wiped or cancelled another person's server")
+			}
+		})
+	}
 }
 
 // The fleet's hand-added Claude models reach a new box's Paseo, so its catalog matches the hosts

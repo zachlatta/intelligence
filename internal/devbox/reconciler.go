@@ -1251,10 +1251,13 @@ func (r *Reconciler) sweepOrphans(ctx context.Context, now time.Time) error {
 			log.Printf("devbox orphan sweep %s: %v", provName, err)
 			continue
 		}
+		if err := r.forgetGoneDeliveries(ctx, provName, active, now); err != nil {
+			return err
+		}
 		for _, pi := range active {
 			if !pi.Managed {
 				// On a shared account only a server's name shows it is ours, and one delivered after
-				// its box was given up on was never named: its order, recorded on the row, shows it.
+				// its box was given up on was never named: adoptLateOrders marked its row.
 				ours, err := r.lateDelivery(ctx, provName, pi, now)
 				if err != nil {
 					return err
@@ -1277,7 +1280,8 @@ func (r *Reconciler) sweepOrphans(ctx context.Context, now time.Time) error {
 			)
 			err := r.DB.QueryRow(ctx, `SELECT id, account_id, host_name, state, hard_expires_at, wipe_verified_at
 				FROM devbox_instances
-				WHERE provider = $1 AND provider_instance_id = $2`,
+				WHERE provider = $1 AND provider_instance_id = $2
+				ORDER BY created_at DESC LIMIT 1`, // a provider reuses ids: the newest box has it now
 				provName, pi.ProviderInstanceID).
 				Scan(&rowID, &accountID, &hostName, &state, &hardExpiresAt, &wipeAt)
 
@@ -1337,8 +1341,12 @@ func (r *Reconciler) sweepOrphans(ctx context.Context, now time.Time) error {
 }
 
 // lateOrderWindow is how long after a box was given up on its order may still deliver a server the
-// sweep takes for ours. It is short, since a cancelled server's number can be sold again.
+// sweep takes for ours.
 const lateOrderWindow = 48 * time.Hour
+
+// lateDeliveryGone is how long after a late delivery was found a server the provider no longer
+// lists is taken for cancelled, not for one it has yet to list.
+const lateDeliveryGone = time.Hour
 
 // OrderResolver is a Provider whose orders deliver later: OrderServer is the server an order
 // delivered, and false while there is none.
@@ -1347,7 +1355,7 @@ type OrderResolver interface {
 }
 
 // adoptLateOrders records the server of each order that was delivered after its box had been given
-// up on, so the sweep finds the row and cancels the server.
+// up on, and marks the row (order_adopted_at), so the sweep finds it and cancels the server.
 func (r *Reconciler) adoptLateOrders(ctx context.Context, provName string, prov Provider, now time.Time) error {
 	resolver, ok := prov.(OrderResolver)
 	if !ok {
@@ -1371,8 +1379,8 @@ func (r *Reconciler) adoptLateOrders(ctx context.Context, provName string, prov 
 	for _, l := range list {
 		ref, delivered, err := resolver.OrderServer(ctx, l.order)
 		if err == nil && delivered {
-			_, err = r.DB.Exec(ctx, `UPDATE devbox_instances SET provider_instance_id = $2, provider_ip = $3
-				WHERE id = $1 AND provider_instance_id = ''`, l.id, ref.ProviderInstanceID, ref.IP)
+			_, err = r.DB.Exec(ctx, `UPDATE devbox_instances SET provider_instance_id = $2, provider_ip = $3, order_adopted_at = $4
+				WHERE id = $1 AND provider_instance_id = ''`, l.id, ref.ProviderInstanceID, ref.IP, now)
 		}
 		if err != nil {
 			errs = append(errs, fmt.Errorf("order %s: %w", l.order, err))
@@ -1381,13 +1389,27 @@ func (r *Reconciler) adoptLateOrders(ctx context.Context, provName string, prov 
 	return errors.Join(errs...)
 }
 
-// lateDelivery: pi is an unnamed server that an order recorded on a given-up box delivered.
+// forgetGoneDeliveries unmarks late deliveries that are no longer among active: cancelled, by us or
+// by hand, so another customer may be given the number.
+func (r *Reconciler) forgetGoneDeliveries(ctx context.Context, provName string, active []ProviderInstance, now time.Time) error {
+	ids := make([]string, 0, len(active))
+	for _, pi := range active {
+		ids = append(ids, pi.ProviderInstanceID)
+	}
+	_, err := r.DB.Exec(ctx, `UPDATE devbox_instances SET order_adopted_at = NULL
+		WHERE provider = $1 AND order_adopted_at <= $2 AND provider_instance_id <> ALL($3::text[])`, provName, now.Add(-lateDeliveryGone), ids)
+	return err
+}
+
+// lateDelivery: pi is an unnamed server that its order delivered after its box was given up on, and
+// that has not been cancelled since. The number alone does not show it: Robot reuses a cancelled
+// server's, so an earlier box of ours may have had one that is now someone else's.
 func (r *Reconciler) lateDelivery(ctx context.Context, provName string, pi ProviderInstance, now time.Time) (ours bool, err error) {
 	if pi.HostName != "" {
 		return false, nil
 	}
 	err = r.DB.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM devbox_instances
-		WHERE provider = $1 AND provider_instance_id = $2 AND provider_order_id <> '' AND state IN ('failed', 'deleted') AND created_at > $3)`,
+		WHERE provider = $1 AND provider_instance_id = $2 AND order_adopted_at IS NOT NULL AND state IN ('failed', 'deleted') AND created_at > $3)`,
 		provName, pi.ProviderInstanceID, now.Add(-lateOrderWindow)).Scan(&ours)
 	return ours, err
 }
