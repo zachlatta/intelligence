@@ -11,6 +11,7 @@ import (
 // the turn's header line, so both are exact, byte for byte, whatever else the prompt says. If this
 // fails, put the lines back: changing them here breaks the match for every turn from then on.
 func TestPromptIntroAndTurnHeaderLinesAreFixed(t *testing.T) {
+	t.Parallel()
 	const intro = "# You are Robo Helper, a persistent Intelligence bot\n\n" +
 		"- Name: Robo Helper\n- Slug: robo-helper\n- Bot id: 11111111-2222-3333-4444-555555555555\n"
 	persist := "\nYou persist across turns. Your working directory is your own bot directory: your files are there, " +
