@@ -1,6 +1,7 @@
+{{define "themecolor"}}{{/* a phone's status bar: a page of another colour defines its own */}}<meta name="theme-color" content="#faf9f8" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#1f1e1e" media="(prefers-color-scheme: dark)">{{end}}
 {{define "css"}}<link rel="manifest" href="/manifest.webmanifest">
-<meta name="theme-color" content="#faf9f8" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#1f1e1e" media="(prefers-color-scheme: dark)">
+{{template "themecolor"}}
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Intelligence">
 <link rel="icon" href="/icon.svg" type="image/svg+xml">

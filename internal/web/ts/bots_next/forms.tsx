@@ -105,7 +105,7 @@ export function NewBot({ onClose }: { onClose: () => void }): ReactNode {
     }
   };
   return (
-    <Dialog label="New bot" onClose={onClose} className="m-auto max-h-[92dvh] w-[min(40rem,100vw)] overflow-y-auto rounded-2xl bg-panel text-fg shadow-md max-md:mb-0 max-md:w-full max-md:rounded-b-none">
+    <Dialog label="New bot" onClose={onClose} className="m-auto max-h-[92dvh] w-[min(40rem,100vw)] overflow-y-auto rounded-2xl border border-solid border-line bg-panel text-fg shadow-md max-md:mb-0 max-md:w-full max-md:rounded-b-none">
       <form ref={form} onSubmit={(e) => void create(e)} className="flex flex-col gap-4 p-5 pb-[calc(1.25rem+env(safe-area-inset-bottom,0px))]">
         <div className="flex items-center justify-between"><h2 className="text-lg font-semibold">New bot</h2><IconButton icon="close" label="Close" onClick={onClose} /></div>
         <Field label="Name"><input name="name" required maxLength={200} placeholder={preset?.key === "blank" ? "Chief" : preset?.label} value={name} onChange={(e) => setName(e.target.value)} data-autofocus /></Field>

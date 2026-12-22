@@ -39,7 +39,8 @@ var botsNextJS []byte
 //go:embed dist/bots_next.css
 var botsNextCSS []byte
 
-var botsNextTmpl = template.Must(template.New("botsnext").Funcs(localFuncs).Parse(layoutHTML + botsNextHTML))
+// parsed after the layout, whose themecolor it replaces
+var botsNextTmpl = template.Must(template.Must(template.New("botsnext").Funcs(localFuncs).Parse(layoutHTML)).Parse(botsNextHTML))
 
 var (
 	botsNextScript = zippedAsset("bots_next.js", "text/javascript; charset=utf-8", botsNextJS)

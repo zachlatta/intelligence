@@ -187,7 +187,7 @@ function StartRetry({ retry }: { retry: () => Promise<boolean> }): ReactNode {
 }
 
 function UserMessage({ message, out, start, retry }: { message: BotStreamMessage | null; out: OutMessage | null; start?: BotStreamStart; retry: (turnId: string) => Promise<boolean> }): ReactNode {
-  const bubble = "rounded-[20px] bg-raised px-4 py-2.5 text-[15px] leading-normal";
+  const bubble = "on-raised rounded-[20px] bg-raised px-4 py-2.5 text-[15px] leading-normal";
   return (
     <>
       {message ? <Html html={message.html} className={bubble} /> : (

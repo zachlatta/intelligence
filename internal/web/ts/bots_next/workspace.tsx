@@ -60,7 +60,7 @@ export function Workspace({ bot, threadId, tab }: { bot: BotRosterRow; threadId:
   const { pages, skills } = groupFiles(files ?? []);
   const counts: Partial<Record<Tab, number>> = { goals: bot.openGoals, pages: pages.length, skills: skills.length, routines: routines?.length };
   return (
-    <Dialog label={`${bot.name} workspace`} onClose={close} className="ml-auto h-full max-h-full w-[min(44rem,100vw)] bg-panel text-fg shadow-md">
+    <Dialog label={`${bot.name} workspace`} onClose={close} className="ml-auto h-full max-h-full w-[min(44rem,100vw)] border-0 md:border-l border-solid border-line bg-panel text-fg shadow-md">
       <div className="flex h-full flex-col pt-[env(safe-area-inset-top,0px)]" data-workspace>
         <header className="flex shrink-0 items-center gap-2 px-4 pt-2.5">
           <div className="min-w-0 flex-1"><h2 className="truncate text-base font-semibold">{bot.name}</h2><p className="meta truncate">{bot.model}{bot.host && ` · ${bot.host}`}</p></div>

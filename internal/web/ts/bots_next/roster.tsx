@@ -41,7 +41,7 @@ export function Roster({ shown }: { shown: boolean }): ReactNode {
   );
   return (
     <aside aria-label="Bot roster" data-roster
-      className={cx("absolute inset-0 z-10 flex flex-col border-0 border-r border-solid border-line bg-subtle pt-[calc(10px+env(safe-area-inset-top,0px))] md:static md:w-[18.5rem] md:shrink-0", !shown && "max-md:invisible")}>
+      className={cx("absolute inset-0 z-10 flex flex-col border-0 border-solid border-line bg-bg pt-[calc(10px+env(safe-area-inset-top,0px))] md:static md:border-r md:bg-subtle md:w-[18.5rem] md:shrink-0", !shown && "max-md:invisible")}>
       <div className="flex shrink-0 items-center gap-2 px-3">
         <h1 className="sr-only">Bots</h1>
         <span className="size-9 shrink-0 pointer-coarse:size-11" />{/* the page switcher's place (bots_next.css) */}
