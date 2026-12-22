@@ -395,16 +395,18 @@ func retryFailedNoticeTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, why stri
 	return noticeTx(ctx, tx, b, t.ThreadID, "bot_alert", title, body, urgency, now)
 }
 
-// alertPendingFailures delivers failed-retry and repeated-gate-error alerts that were held back by
+// alertPendingFailures delivers failed-turn, repeated-gate-error and pause alerts that were held back by
 // quiet hours once quiet hours end (or urgently once alertAfter has elapsed in all-day quiet hours).
 func (e *Engine) alertPendingFailures(ctx context.Context) error {
 	now := e.Store.now()
 	var errs []error
 
-	// 1. Failed retry turns and unanswered owner message/goal failures not yet alerted.
+	// 1. Failed retry turns and unanswered owner message/goal failures not yet alerted. A goal's turn
+	// waits until it is settled: settleGoalTurnTx alerts of it first, or pauses the goal.
 	trows, err := e.Store.DB.Query(ctx, `SELECT `+turnColumns+` FROM bot_turns
 		WHERE status = 'failed' AND retry_alerted_at IS NULL
 		  AND finished_at > $1::timestamptz - interval '1 day'
+		  AND (settled_at IS NOT NULL OR kind <> 'goal' AND goal_id IS NULL)
 		  AND (
 		    retry_of_turn_id IS NOT NULL
 		    OR (NOT start_failed

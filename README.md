@@ -5482,7 +5482,9 @@ turn settling asks for the next as soon as it is due:
   done before acting. A paused bot's turn is not retried, nor a goal's that has checkpointed or whose
   goal has stopped. A retried failure counts toward neither a routine's pause nor a goal's stalls; when
   the retry fails too, it counts and the owner gets one `bot_alert` with the reason
-  (`retry_alerted_at`), unless the routine or goal paused and said so. This alert, a failing gate's
+  (`retry_alerted_at`), unless the routine or goal paused and said so, or a try had already answered
+  the owner (its reply is the notice then). A chat or goal turn that fails with no retry alerts the
+  same way when it leaves a message from the owner unanswered. This alert, a failing gate's
   (`gate_error_alerted_at`) and a routine's or goal's own pause (`pause_alerted_at`), when quiet hours
   hold them back, are sent once those end, or after 10 minutes if they never do.
 - **Settling.** Each finished turn queues `bot_workspace_collect`, which returns the bot's

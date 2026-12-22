@@ -14,6 +14,7 @@ ALTER TABLE bot_turns
 
 COMMENT ON COLUMN bot_turns.asked_owner IS 'Whether the turn explicitly asked or escalated to the owner (e.g. bot notify even when held back by notify_policy or quiet_hours, or a goal needing owner input/completion/pause)';
 COMMENT ON COLUMN bot_turns.start_alerted IS 'Whether a start-failure notice (10-minute delayed-start alert or final start-failed alert) already notified the owner for this start attempt (cleared on RetryTurn; separate from notify_count)';
+COMMENT ON COLUMN bot_turns.retry_alerted_at IS 'When the owner was alerted that this turn failed (a retry, or a turn that left the owner''s message unanswered), or when it was settled that no alert is due; NULL until then';
 COMMENT ON COLUMN bot_turns.urgent_notified IS 'Whether this turn has already sent an urgent notice (at most one ordinary and one urgent notice per turn)';
 
 -- unread_count asks this of every reply past the read cursor.

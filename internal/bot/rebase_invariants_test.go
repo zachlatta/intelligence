@@ -929,3 +929,40 @@ func TestRB2T3GoalAndNonRetryFailuresDeliverAfterQuietHours(t *testing.T) {
 		}
 	})
 }
+
+// TestGoalFailureWaitsForSettlingBeforePendingAlert: a goal turn that fails between a pass's
+// settling and its pending alerts is left for settleGoalTurnTx, so the owner hears of it once (the
+// pause), not twice.
+func TestGoalFailureWaitsForSettlingBeforePendingAlert(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	f.bot(f.ann, "chief")
+	g, err := f.s.CreateGoal(f.ctx, f.ann, owner, "chief", CreateGoalInput{Title: "Ship", Objective: "Ship it."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.exec(`UPDATE bot_goals SET status = 'needs_input', stall_limit = 1 WHERE id = $1`, g.ID)
+	f.exec(`DELETE FROM bot_turns WHERE goal_id = $1`, g.ID)
+	m, err := f.s.PostMessage(f.ctx, f.ann, owner, "chief", g.ThreadID, "Go with option A.")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.pass()
+	f.finish(f.liveStart(), hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-bot", AgentID: "ag-1"}, "")
+	if _, err := f.s.Fail(f.ctx, f.ann, "host-1", m.TurnID, "tool crashed"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.e.alertPendingFailures(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1`, f.ann); n != 0 {
+		t.Fatalf("notices before the turn settled = %d, want 0", n)
+	}
+	for range 3 {
+		f.clock.Add(20 * time.Second)
+		f.pass()
+	}
+	if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1`, f.ann); n != 1 {
+		t.Fatalf("notices = %d, want 1 (the goal's pause)", n)
+	}
+}
