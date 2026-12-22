@@ -383,7 +383,10 @@ func updateRoutineTx(ctx context.Context, tx pgx.Tx, r *Routine, spec RoutineSpe
 	if err := applyRoutineUpdate(r, spec, now); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE bot_routines SET consecutive_gate_errors = 0, gate_error_alerted_at = NULL, pause_alerted_at = NULL WHERE id = $1`, r.ID); err != nil {
+	// One left auto-paused keeps pause_alerted_at: a change to it is no new pause to tell of.
+	if _, err := tx.Exec(ctx, `UPDATE bot_routines SET consecutive_gate_errors = 0, gate_error_alerted_at = NULL,
+			pause_alerted_at = CASE WHEN $2 THEN pause_alerted_at END
+		WHERE id = $1`, r.ID, r.Status == RoutineAutoPaused); err != nil {
 		return err
 	}
 	if _, err := gateAfreshTx(ctx, tx, r.ID); err != nil {

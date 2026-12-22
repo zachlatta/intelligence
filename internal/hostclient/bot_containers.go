@@ -157,7 +157,7 @@ func (w *Watcher) watchBotContainerTurn(turnID, agentID string, rc RunContainers
 			if tl, terr := c.Timeline(ctx, agentID, nil); terr == nil {
 				ans = lastAnswer(tl.Entries)
 			}
-			w.finishBotContainerTurn(ctx, bc, turnID, ans, "its agent error")
+			w.finishBotContainerTurn(ctx, bc, turnID, ans, BotAgentErrored)
 			return
 		case "closed":
 			w.finishBotContainerTurn(ctx, bc, turnID, "", "its agent "+ag.Status)

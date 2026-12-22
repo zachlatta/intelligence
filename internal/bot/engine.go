@@ -1206,7 +1206,7 @@ func (e *Engine) reconcileOne(ctx context.Context, x running, now time.Time) err
 // failAgentError ends a running turn whose agent transitioned to Paseo's "error" status: when its
 // transcript ends in a provider/API error, it records that real error and runs the one-time retry
 // path immediately; otherwise it waits up to Settle for the transcript to arrive before falling
-// back to "its agent error".
+// back to hostclient.BotAgentErrored.
 func (e *Engine) failAgentError(ctx context.Context, account int64, id string, idleSince *time.Time) error {
 	var kick, settled bool
 	err := e.inTx(ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) {
@@ -1238,7 +1238,7 @@ func (e *Engine) failAgentError(ctx context.Context, account int64, id string, i
 			}
 		}
 		settled = true
-		p, err := failTurnTx(ctx, tx, account, t.ID, "its agent error", now)
+		p, err := failTurnTx(ctx, tx, account, t.ID, hostclient.BotAgentErrored, now)
 		return addPending(nil, p), err
 	})
 	if err != nil || !settled {
@@ -1406,7 +1406,9 @@ func (e *Engine) settleFinished(ctx context.Context) error {
 // owner of its reply (bot_reply for a chat turn, bot_alert for a routine's), as the bot's notify
 // policy and quiet hours allow.
 func (e *Engine) settleTurn(ctx context.Context, account int64, id string) error {
-	return e.inTx(ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) {
+	var kick bool // once committed, so the pass it asks for sees the turn queued here
+	err := e.inTx(ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) {
+		kick = false
 		t, err := lockTurn(ctx, tx, account, id)
 		if err != nil {
 			return nil, err
@@ -1452,9 +1454,7 @@ func (e *Engine) settleTurn(ctx context.Context, account int64, id string) error
 				if err != nil {
 					return nil, err
 				}
-				if retried {
-					defer e.Kick()
-				}
+				kick = retried
 				out = addPending(out, p)
 				t.Status, t.Outcome, t.Replied = TurnFailed, "failed", false
 			} else if o != "" {
@@ -1497,9 +1497,7 @@ func (e *Engine) settleTurn(ctx context.Context, account int64, id string) error
 			return nil, err
 		}
 		out = append(out, goalPushes...)
-		if goalKick {
-			defer e.Kick()
-		}
+		kick = kick || goalKick
 		if !goalNotified && t.Status == TurnSucceeded && t.Replied {
 			var body string
 			err := tx.QueryRow(ctx, `SELECT body FROM bot_messages WHERE turn_id = $1 AND role = 'bot' ORDER BY id DESC LIMIT 1`, t.ID).Scan(&body)
@@ -1526,6 +1524,10 @@ func (e *Engine) settleTurn(ctx context.Context, account int64, id string) error
 		_, err = tx.Exec(ctx, `UPDATE bot_turns SET settled_at = $2 WHERE id = $1`, t.ID, now)
 		return out, err
 	})
+	if err == nil && kick {
+		e.Kick()
+	}
+	return err
 }
 
 // queueCollect queues the sync of finished turn t's workspace: its lane's own folder, or with no

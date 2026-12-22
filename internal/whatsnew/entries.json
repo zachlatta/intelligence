@@ -1,5 +1,13 @@
 [
   {
+    "id": "bot-provider-retries",
+    "released": "2026-12-22",
+    "title": "Bots try again when their model's provider fails",
+    "summary": "When a bot's turn ends in its provider's error (an outage, a usage limit, a dropped connection), the error is no longer sent as its answer. The bot tries once more by itself, on another model if it uses a model group. If that fails too, its chat (/bots) says why under your message and you get one alert. You also get one alert when a routine's gate fails three times in a row, and an alert held back by quiet hours now comes when they end.",
+    "media": "bot-provider-retries.png",
+    "mediaAlt": "A bot's chat on a local instance with throwaway data: one message with its answer, and under a newer one, Draft the invitation, please, the line This turn failed. API Error: 529 Overloaded, with a link to its transcript."
+  },
+  {
     "id": "devbox-allowed-work",
     "released": "2026-12-22",
     "title": "Runs that need your logins stay off devboxes",

@@ -5336,7 +5336,10 @@ turn settling asks for the next as soon as it is due:
   from a host too old to say it was valid JSON (`validJson`), never wakes the agent: the firing is
   `gate_failed`, its `reason` says why with the exit code and the tails of stderr and stdout, and it
   counts toward the routine's pause (`auto_paused` and one `bot_routine_paused` notice at
-  `maxConsecutiveFailures`). A gate that never ran (no host took it, or the host could not run it
+  `maxConsecutiveFailures`); at the third in a row (`bot_routines.consecutive_gate_errors`) of a
+  routine that has not paused, the owner gets one `bot_alert` until the gate runs cleanly again.
+  `bot_routine_status` counts a gate's quiet runs (`gate_skipped`) and errors (`gate_errors`), with its
+  newest run in `last_gate_at`, `last_gate_status` and `last_gate_error`. A gate that never ran (no host took it, or the host could not run it
   or never answered) is `gate_failed` too, but counts toward nothing, so the routine stays active: the
   gate is tried again, up to 15 minutes apart, for 24 hours from its slot (a recurring routine's until
   its next slot at most), `status_reason` says so, and the owner is alerted after 10 minutes (a turn
@@ -5456,9 +5459,9 @@ turn settling asks for the next as soon as it is due:
   turn failed marked `NOT ANSWERED`, and one whose turn was canceled marked to be left; a warm agent
   gets the turn alone, as it has them. The turn itself names the messages that went unanswered since
   the thread's last succeeded turn, without their files.
-- **Reconciling.** A running turn ends as soon as its agent is `idle` after it replied or kept
-  quiet itself, and when its agent has been `idle` for a second after answering otherwise
-  (`transcript_entries` after the turn's `transcript_seq`), so its last transcript entry arrives. Unless
+- **Reconciling.** A running turn ends when its agent has been `idle` for a second after it replied,
+  kept quiet or answered otherwise (`transcript_entries` after the turn's `transcript_seq`), so its
+  last transcript entry, which may be a provider's error, arrives. Unless
   the bot already replied or kept quiet, its final `assistant_message` is posted to the thread as
   its reply (outcome `replied`), so no answer is dropped (a turn the agent ended with `intelligence
   bot done` has its final answer read the same way when it settles); a routine's `HEARTBEAT_OK`
@@ -5466,6 +5469,19 @@ turn settling asks for the next as soon as it is due:
   agent errors, goes missing for 5 minutes or stops for 10 without
   answering, or it runs for 2 hours (its agent is canceled); a routine's failure counts toward its
   pause.
+- **A turn that ends in a provider's error** (`internal/bot/provider_error.go`): when the agent's
+  last message is the provider's or its CLI's own error (an API error, a usage limit, a refused login;
+  `DetectProviderError`, which leaves alone a reply that only talks about one), it is never posted as
+  the bot's reply, even after an earlier reply. The turn is `failed` with that `error`, and is retried
+  once, at once, by a new turn (`bot_turns.retry_of_turn_id`) that takes over its messages or routine
+  firing, in a new agent, on another model of the bot's model group when one is eligible
+  (`exclude_model` is the one that failed). Its prompt says what failed and to check what was already
+  done before acting. A paused bot's turn is not retried, nor a goal's that has checkpointed or whose
+  goal has stopped. A retried failure counts toward neither a routine's pause nor a goal's stalls; when
+  the retry fails too, it counts and the owner gets one `bot_alert` with the reason
+  (`retry_alerted_at`), unless the routine or goal paused and said so. This alert, a failing gate's
+  (`gate_error_alerted_at`) and a routine's or goal's own pause (`pause_alerted_at`), when quiet hours
+  hold them back, are sent once those end, or after 10 minutes if they never do.
 - **Settling.** Each finished turn queues `bot_workspace_collect`, which returns the bot's
   workspace files (`SOUL.md`, `AGENTS.md`, `USER.md`, `MEMORY.md`, `memory/*.md`,
   each skill's `SKILL.md` in its skills directory, `pages/*.md`, `state/*.json`; each at most 256 KiB of UTF-8, no hidden,
@@ -5540,7 +5556,8 @@ whose runtime is `container` runs each turn in a V2 run container of its own (Ru
 - **Its end.** The host watches the agent: idle twice in a row, it posts `POST
   /api/bot-turns/{id}/finish {"answer"}`, the agent's last message (posted as the reply unless the
   turn already replied or kept quiet, as Reconciling does); an errored or closed agent posts
-  `{"error"}` and fails the turn. The reconciler leaves running container turns to this (and to
+  `{"error"}` (an errored one with its last message as `answer`) and fails the turn; an answer that is
+  a provider's error fails it and retries it once, as above. The reconciler leaves running container turns to this (and to
   the 2-hour timeout). Settling's `bot_workspace_collect` (with `container`) reads `/work/bot`
   back as Settling does, then removes the container.
 - **Canceled.** A container turn canceled (or whose bot is archived) after a host took it has its

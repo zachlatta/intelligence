@@ -151,7 +151,7 @@ func (s *Store) FinishContainer(ctx context.Context, account int64, host, turnID
 	if len(answer) > maxMessageBytes {
 		answer = strings.ToValidUTF8(answer[:maxMessageBytes-len("\n[cut]")], "") + "\n[cut]"
 	}
-	if errText != "" && errText != "its agent error" {
+	if errText != "" && errText != hostclient.BotAgentErrored {
 		return s.Fail(ctx, account, host, turnID, errText)
 	}
 	var providerErr bool

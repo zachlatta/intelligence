@@ -43,6 +43,10 @@ const (
 	BotGateRunKind = "bot_gate_run"
 )
 
+// BotAgentErrored is the error of a bot turn whose agent ended in Paseo's "error" status. The server
+// looks in the agent's last message for the provider's own error before it settles for this one.
+const BotAgentErrored = "its agent error"
+
 // Bot workspace limits.
 const (
 	BotFileMaxBytes      = 256 << 10 // a workspace file the host collects, as bot_files holds

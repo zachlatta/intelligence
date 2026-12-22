@@ -535,8 +535,11 @@ func tryRoutinePausedAlertTx(ctx context.Context, tx pgx.Tx, account int64, rout
 		_, err := tx.Exec(ctx, `UPDATE bot_routines SET pause_alerted_at = $2 WHERE id = $1`, routineID, now)
 		return nil, err
 	}
-	p, err := noticeTx(ctx, tx, b, "", "bot_routine_paused", b.Name+": routine paused",
-		fmt.Sprintf("%q failed %d times in a row and paused itself. Fix it, then resume it.", name, failures), urgency, now)
+	body := fmt.Sprintf("%q failed %d times in a row and paused itself. Fix it, then resume it.", name, failures)
+	if failures == 0 { // changed since, which starts its count over
+		body = fmt.Sprintf("%q kept failing and paused itself. Fix it, then resume it.", name)
+	}
+	p, err := noticeTx(ctx, tx, b, "", "bot_routine_paused", b.Name+": routine paused", body, urgency, now)
 	if err != nil || p == nil {
 		return nil, err
 	}

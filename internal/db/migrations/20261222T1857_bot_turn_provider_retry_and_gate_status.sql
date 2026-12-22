@@ -23,7 +23,11 @@ COMMENT ON COLUMN bot_routines.pause_alerted_at IS 'When the owner was alerted t
 ALTER TABLE bot_goals
     ADD COLUMN pause_alerted_at timestamptz;
 
-COMMENT ON COLUMN bot_goals.pause_alerted_at IS 'When the owner was alerted that this goal auto-paused; NULL until alerted or once resumed';
+COMMENT ON COLUMN bot_goals.pause_alerted_at IS 'When the owner was alerted that this goal last auto-paused; NULL until alerted';
+
+-- What paused itself before this was told of then, so it is not told of again.
+UPDATE bot_routines SET pause_alerted_at = updated_at WHERE status = 'auto_paused';
+UPDATE bot_goals SET pause_alerted_at = updated_at WHERE status = 'paused' AND pause_reason IN ('turn_failed', 'stalled', 'max_rounds_reached');
 
 CREATE OR REPLACE VIEW bot_routine_status WITH (security_invoker = true) AS
 SELECT r.id,

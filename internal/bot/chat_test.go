@@ -46,7 +46,7 @@ func (f *engineFixture) landCollects() {
 
 // A turn whose agent replied with intelligence bot reply settles after the 1s settle window
 // (so a trailing provider error has time to arrive), then succeeds and queues its workspace sync.
-func TestEngineEndsARepliedTurnAtOnceWhenItsAgentIdles(t *testing.T) {
+func TestEngineEndsARepliedTurnOnceItsIdleAgentSettles(t *testing.T) {
 	t.Parallel()
 	f := newEngineFixture(t)
 	f.bot(f.ann, "chief")

@@ -411,3 +411,33 @@ func TestDefaultAutoPausedRoutineAlertsAfterQuietHours(t *testing.T) {
 		t.Fatalf("pause alerts after quiet hours = %d, want 1", n)
 	}
 }
+
+// Changing a routine that paused itself, without resuming it, is no new pause: the owner is not
+// told of it a second time.
+func TestEditingAnAutoPausedRoutineDoesNotAlertAgain(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	f.bot(f.ann, "watch")
+	r, err := f.s.CreateRoutine(f.ctx, f.ann, owner, "watch", RoutineSpec{Name: str("Gated"), Instructions: str("x"), Every: str("1h"),
+		GateCommand: str("false"), MaxConsecutiveFailures: new(1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.clock.Add(time.Hour)
+	f.pass()
+	f.finish(f.commands(hostclient.BotGateRunKind)[0].ID, hostclient.CommandSucceeded,
+		hostclient.CommandResult{Gate: &hostclient.BotGateResult{ExitCode: 2, Error: "gate exited 2"}}, "")
+	paused := func(when string) {
+		t.Helper()
+		if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1 AND kind = 'bot_routine_paused'`, f.ann); n != 1 {
+			t.Fatalf("pause notices %s = %d, want 1", when, n)
+		}
+	}
+	paused("once it paused")
+	r, err = f.s.UpdateRoutine(f.ctx, f.ann, owner, "watch", r.ID, RoutineSpec{Instructions: str("y")})
+	if err != nil || r.Status != RoutineAutoPaused {
+		t.Fatalf("edited routine %s (%v)", r.Status, err)
+	}
+	f.pass()
+	paused("after an edit")
+}
