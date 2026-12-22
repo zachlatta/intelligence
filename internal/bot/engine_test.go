@@ -32,9 +32,15 @@ func (f *engineFixture) exec(sql string, args ...any) {
 	}
 }
 
+// testCatalog is the provider catalog a fixture's host reports: the models the tests' bots run on.
+const testCatalog = `[
+	{"name": "claude", "available": true, "models": [{"id": "claude-opus-5-5"}, {"id": "claude-haiku-5-5"}, {"id": "claude-sonnet-5-5"}, {"id": "opus"}, {"id": "example-model"}]},
+	{"name": "example-provider", "available": true, "models": [{"id": "example-model"}]}]`
+
 func (f *engineFixture) host(account int64, name string) {
 	f.t.Helper()
-	f.exec(`INSERT INTO hosts (name, last_seen, connected) VALUES ($1, $2, true) ON CONFLICT (name) DO UPDATE SET last_seen = $2, connected = true`, name, f.clock.Now())
+	f.exec(`INSERT INTO hosts (name, last_seen, connected, providers) VALUES ($1, $2, true, $3)
+		ON CONFLICT (name) DO UPDATE SET last_seen = $2, connected = true, providers = $3`, name, f.clock.Now(), json.RawMessage(testCatalog))
 	f.exec(`INSERT INTO host_keys (host, account_id, key_hash, created_at) VALUES ($1, $2, $1 || '-h', now())`, name, account)
 }
 

@@ -17,6 +17,7 @@ import (
 type fakeModels struct {
 	t       *testing.T
 	choices map[string][]workflow.ModelChoice // by group id
+	hosts   map[string]workflow.ModelChoice   // by host: its answer for any group, over choices
 	asked   []workflow.ModelRequest
 	by      []string
 }
@@ -24,13 +25,16 @@ type fakeModels struct {
 func (m *fakeModels) SuggestGroupModelTx(ctx context.Context, tx pgx.Tx, account int64, requestedBy string, req workflow.ModelRequest) (workflow.ModelChoice, error) {
 	m.asked = append(m.asked, req)
 	m.by = append(m.by, requestedBy)
-	queue := m.choices[req.Group]
-	if len(queue) == 0 {
-		m.t.Fatalf("no choice queued for group %s", req.Group)
-	}
-	c := queue[0]
-	if len(queue) > 1 {
-		m.choices[req.Group] = queue[1:]
+	c, ok := m.hosts[req.Host]
+	if !ok {
+		queue := m.choices[req.Group]
+		if len(queue) == 0 {
+			m.t.Fatalf("no choice queued for group %s on %s", req.Group, req.Host)
+		}
+		c = queue[0]
+		if len(queue) > 1 {
+			m.choices[req.Group] = queue[1:]
+		}
 	}
 	c.GroupID = req.Group
 	var provider any

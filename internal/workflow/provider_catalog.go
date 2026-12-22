@@ -91,6 +91,12 @@ func catalogReason(ctx context.Context, tx pgx.Tx, host string, needs []modelNee
 	return "", nil
 }
 
+// HostsWithModel are those of hosts (in order) that can start an agent of provider and model, by the
+// rule runs are placed by (catalogReason).
+func HostsWithModel(ctx context.Context, tx pgx.Tx, hosts []string, provider, model string) ([]string, error) {
+	return capableHosts(ctx, tx, hosts, []modelNeed{{Provider: provider, Model: model}})
+}
+
 // refusalStands is the SQL condition (over f, a host_provider_refusals row, and h, its host) that
 // the refusal still holds: the host's Paseo daemon has not restarted and reports f's provider as
 // it did when it refused it.

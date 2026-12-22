@@ -5315,18 +5315,23 @@ turn settling asks for the next as soon as it is due:
   waits until the last one is settled and its workspace sync has landed, so it never rewrites the
   lane's folder before what the last agent wrote there is read back. Its
   runtime's `TurnLauncher` starts it: `paseo` (V1) queues `bot_turn_start` on the bot's `host`,
-  else the host of its lane's warm agent (for a lane's first turn, of the bot's last succeeded turn) while connected, else the account's first connected,
-  non-archived, non-draining, non-ephemeral host (no host: it stays queued); `container` runs it
-  in a run container (V2 container turns, below) while the server has the V2 runtime on
+  else on an always-on host of the account (connected, not archived, draining, ephemeral or
+  `intermittent`) that can run its model: the host of its lane's warm agent first (for a lane's
+  first turn, of the bot's last succeeded turn), then by name. No such host connected: it stays
+  queued; some connected, but none that can run the model: the turn cannot start (below), saying so.
+  A gate, which runs no model, goes to the first always-on host. `container` runs it in a run container (V2 container turns, below) while the server has the V2 runtime on
   (`WORKFLOW_CONTAINER_RUNTIME`), and fails it with `container runtime for bots is wired in V2`
   while it is off. A chat turn
   runs on the foreground model, a routine's on its model class (background by default:
-  `bg_provider`, `bg_model`, `bg_thinking`). When that model is a model group, the launcher first
-  picks the host, then asks the group for its best eligible model on that host with the same
+  `bg_provider`, `bg_model`, `bg_thinking`). A fixed model needs a host whose `provider_models` list it
+  and whose daemon has not refused its provider, as a workflow run's does. When the model is a model
+  group, the launcher asks the group for its best eligible model on each host in turn, up to the first
+  that has one (hosts passed over record no suggestion), with the same
   suggestion engine as workflows (`workflow.Engine.SuggestGroupModelTx`, in the start's
   transaction: ranked by available quota and charged to its pool, recorded in
   `workflow_model_suggestions` with `requested_by` `bot:<bot id>`). Nothing eligible (or the group
-  deleted): the fixed model if the bot has one, else the turn cannot start (below). A turn that waits
+  deleted) on any of them: the fixed model if the bot has one, on a host that has it, else the turn
+  cannot start (below). A bot's own `host` is kept whatever it reports. A turn that waits
   for a host asks nothing. The warm agent carries over only while the chosen provider and model
   stay the same. `bot_turns` records the `runtime`, `provider`,
   `model`, `thinking`, `model_group_id` and `model_suggestion_id` (for a group), `start_command_id`,
