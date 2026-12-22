@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { installDom, loadTSModule, type DomEnv } from "./testutil/dom.ts";
 import { FakeEventSource } from "./testutil/eventsource.ts";
-import { addCopyButtons, mountBotChat, type BotChat } from "./bots/chat.ts";
+import { addCopyButtons, INACTIVE_MS, mountBotChat, type BotChat } from "./bots/chat.ts";
 import { fillRoutineForm, mountInspector, newRoutineForm, selectTab } from "./bots/inspector.ts";
 import { gateTestView, mountGateTests } from "./bots/gatetest.ts";
 import { mountRoster } from "./bots/roster.ts";
@@ -186,6 +186,7 @@ const PAGE = `<main data-page="bot" data-bot-id="b-1" data-bot-slug="chief" data
   <button type="button" data-new-thread aria-label="New chat"></button><span id="bot-state"></span>
   <div id="bot-chat"><article class="msg user" data-message-id="5"><div class="md"><p>hi</p></div></article>
     <article class="msg bot" data-message-id="4" data-turn-id="t-0"><div class="md"><p>earlier</p></div><div class="msg-meta"></div></article></div>
+  <button type="button" data-jump-new hidden>New messages</button>
   <div id="bot-live" hidden><span data-live-label></span><a data-live-link href="#">live</a><div data-live-blocks></div></div>
   <form id="bot-composer" data-empty><div id="bot-attachments"></div><span id="bot-attach-slot"></span><textarea name="text"></textarea>
     <button type="submit" class="send-btn">Send</button><button type="button" class="stop-btn" data-cancel-turn hidden>Stop</button></form>
@@ -641,6 +642,222 @@ describe("chat", () => {
     expect((f.elements.namedItem("id") as HTMLInputElement).value).toBe("");
     fillRoutineForm(f, { routineEdit: "r-3", name: "Own", every: "1h0m0s", isolated: "true" });
     expect(iso()).toBe(true);
+  });
+});
+
+// happy-dom lays nothing out: here each child of the chat log is 300px tall (or its data-h), in a
+// log 400px high, so what the chat does to the reader's place can be read.
+describe("chat scrolling", () => {
+  const CLIENT = 400;
+  const MAX_START = 200; // the page's two messages: 600px of them, 400 in view
+  let dom: DomEnv | undefined;
+  let chat: BotChat;
+  let log: HTMLElement;
+  let jump: HTMLButtonElement;
+  let now: number;
+  let resized: () => void;
+  let observed: Element[];
+
+  const height = (el: Element): number => Number((el as HTMLElement).dataset.h ?? 300);
+  const total = (): number => [...log.children].reduce((sum, el) => sum + height(el), 0);
+  const bottom = (): number => total() - CLIENT;
+
+  beforeEach(() => {
+    dom = installDom({ html: PAGE, url: "https://intelligence.test/bots/chief" });
+    FakeEventSource.sources = [];
+    const g = globalThis as Record<string, unknown>;
+    g.EventSource = FakeEventSource;
+    g.fetch = async () => new Response(JSON.stringify({ id: 9 }), { status: 201 });
+    observed = [];
+    g.ResizeObserver = class {
+      constructor(fn: () => void) { resized = fn; }
+      observe(el: Element): void { observed.push(el); }
+      disconnect(): void {}
+    };
+    now = 1_000_000;
+    Date.now = () => now;
+    log = document.getElementById("bot-chat") as HTMLElement;
+    jump = document.querySelector("[data-jump-new]") as HTMLButtonElement;
+    let top = 0;
+    Object.defineProperty(log, "scrollHeight", { configurable: true, get: total });
+    Object.defineProperty(log, "clientHeight", { configurable: true, get: () => CLIENT });
+    Object.defineProperty(log, "scrollTop", {
+      configurable: true,
+      get: () => (top = Math.max(0, Math.min(top, bottom()))),
+      set: (v: number) => { top = Math.max(0, Math.min(v, bottom())); },
+    });
+    const proto = (dom.window as unknown as { HTMLElement: { prototype: HTMLElement } }).HTMLElement.prototype;
+    proto.getBoundingClientRect = function (this: HTMLElement): DOMRect {
+      const i = [...log.children].indexOf(this);
+      if (i < 0) return { top: 0, bottom: 0 } as DOMRect;
+      const y = [...log.children].slice(0, i).reduce((sum, el) => sum + height(el), 0) - log.scrollTop;
+      return { top: y, bottom: y + height(this) } as DOMRect;
+    };
+    chat = mountBotChat(document.querySelector("main") as HTMLElement, { botId: "b-1", slug: "chief", threadId: "th-1", after: 5 });
+  });
+
+  afterEach(async () => {
+    chat.close();
+    await dom?.cleanup();
+    dom = undefined;
+  });
+
+  const emit = (ev: string, data: unknown): void => (FakeEventSource.sources[0] as FakeEventSource).emit(ev, data);
+  const activity = (text: string, turnId = "t-1"): void =>
+    emit("activity", { turnId, agentId: "a-1", text, html: text && `<p>${text}</p>`, tools: [] });
+  const scrollTo = (y: number): void => {
+    log.scrollTop = y;
+    log.dispatchEvent(new Event("scroll"));
+  };
+
+  test("at the bottom, it follows messages, live activity, cards and what grows", () => {
+    expect(log.scrollTop).toBe(MAX_START);
+    emit("message", msg(6, "bot", "<p>new</p>"));
+    expect(log.scrollTop).toBe(500);
+    activity("Writing");
+    expect(log.scrollTop).toBe(800);
+    (log.lastElementChild as HTMLElement).dataset.h = "700"; // an update that makes the reply longer
+    activity("Writing more");
+    expect(log.scrollTop).toBe(1200);
+    emit("cards", { messageId: 6, cards: [] });
+    expect(log.scrollTop).toBe(1200);
+    (document.querySelector('[data-message-id="6"]') as HTMLElement).dataset.h = "500"; // its image loads
+    expect(observed).toContain(document.querySelector('[data-message-id="6"]') as Element);
+    resized();
+    expect(log.scrollTop).toBe(bottom());
+    expect(jump.hidden).toBe(true);
+  });
+
+  test("it follows a message much taller than the threshold, as it was at the bottom before it came", () => {
+    log.dispatchEvent(new Event("scroll")); // our own scroll's event, late: the page has grown since
+    (log.lastElementChild as HTMLElement).dataset.h = "900";
+    log.dispatchEvent(new Event("scroll"));
+    emit("message", msg(6, "bot", "<p>new</p>"));
+    expect(log.scrollTop).toBe(bottom());
+  });
+
+  test("near the bottom counts as at the bottom once the reader scrolls down to it", () => {
+    scrollTo(0);
+    scrollTo(MAX_START - 90);
+    emit("message", msg(6, "bot", "<p>new</p>"));
+    expect(log.scrollTop).toBe(bottom());
+  });
+
+  test("scrolled up, nothing that arrives or grows moves the reader", () => {
+    scrollTo(20);
+    activity("Writing");
+    expect(log.scrollTop).toBe(20);
+    activity("Writing more");
+    emit("message", msg(6, "bot", "<p>new</p>"));
+    emit("cards", { messageId: 6, cards: [] });
+    (log.lastElementChild as HTMLElement).dataset.h = "900";
+    resized();
+    expect(log.scrollTop).toBe(20);
+  });
+
+  test("a scroll up counts at once, before its event comes and however small", () => {
+    log.scrollTop = MAX_START - 40; // no scroll event yet
+    activity("Writing");
+    expect(log.scrollTop).toBe(MAX_START - 40);
+  });
+
+  test("scrolled up, what loads above keeps the message being read in its place", () => {
+    emit("message", msg(6, "bot", "<p>new</p>"));
+    scrollTo(350); // reading the second message, 50px into it
+    (log.firstElementChild as HTMLElement).dataset.h = "480"; // an image above it loads
+    resized();
+    expect(log.scrollTop).toBe(530);
+  });
+
+  test("a button says there are new messages while scrolled up, and goes to them", () => {
+    expect(readFileSync("internal/web/bots.html", "utf8")).toContain("data-jump-new hidden>New messages");
+    scrollTo(0);
+    expect(jump.hidden).toBe(true);
+    emit("message", msg(6, "bot", "<p>new</p>"));
+    expect(jump.hidden).toBe(false);
+    jump.click();
+    expect(log.scrollTop).toBe(bottom());
+    expect(jump.hidden).toBe(true);
+    emit("message", msg(7, "bot", "<p>newer</p>"));
+    expect(log.scrollTop).toBe(bottom()); // and it follows again
+    expect(jump.hidden).toBe(true);
+  });
+
+  test("the button goes away once the reader scrolls to the bottom", () => {
+    scrollTo(0);
+    activity("Writing"); // a reply that begins is new too
+    expect(jump.hidden).toBe(false);
+    scrollTo(100);
+    expect(jump.hidden).toBe(false);
+    scrollTo(bottom());
+    expect(jump.hidden).toBe(true);
+  });
+
+  test("a reply the reader has seen begin is not new as it grows", () => {
+    activity("Writing");
+    scrollTo(0);
+    activity("Writing more");
+    expect(jump.hidden).toBe(true);
+  });
+
+  test("after 2 minutes without a move, the next new message goes to the bottom; live activity does not", () => {
+    expect(INACTIVE_MS).toBe(120_000);
+    scrollTo(0);
+    now += INACTIVE_MS;
+    activity("Writing");
+    activity("Writing more");
+    expect(log.scrollTop).toBe(0);
+    emit("cards", { messageId: 4, cards: [] });
+    expect(log.scrollTop).toBe(0);
+    emit("message", msg(6, "bot", "<p>new</p>"));
+    expect(log.scrollTop).toBe(bottom());
+    expect(jump.hidden).toBe(true);
+  });
+
+  test("scrolling, touching, typing and moving the pointer each keep the reader's place", () => {
+    scrollTo(0);
+    let id = 6;
+    for (const type of ["wheel", "touchstart", "touchmove", "pointerdown", "pointermove", "keydown", "input", "scroll"]) {
+      now += INACTIVE_MS - 1;
+      if (type === "scroll") scrollTo(30);
+      else document.getElementById("bot-composer")?.dispatchEvent(new Event(type, { bubbles: true }));
+      const at = log.scrollTop;
+      now += INACTIVE_MS - 1;
+      emit("message", msg(id++, "bot", "<p>new</p>"));
+      expect(`${type} ${log.scrollTop}`).toBe(`${type} ${at}`);
+    }
+    now += 1;
+    emit("message", msg(id, "bot", "<p>new</p>"));
+    expect(log.scrollTop).toBe(bottom());
+  });
+
+  test("sending your own message goes to the bottom, and its reply is followed", async () => {
+    emit("message", msg(6, "bot", "<p>new</p>"));
+    scrollTo(0);
+    (document.querySelector("textarea") as HTMLTextAreaElement).value = "And this";
+    (document.getElementById("bot-composer") as HTMLFormElement).requestSubmit();
+    expect(log.scrollTop).toBe(bottom());
+    expect(jump.hidden).toBe(true);
+    await new Promise((r) => setTimeout(r, 0));
+    emit("message", msg(7, "user", "<p>And this</p>"));
+    expect(log.scrollTop).toBe(bottom());
+    activity("Writing");
+    expect(log.scrollTop).toBe(bottom());
+  });
+
+  test("a turn that ends keeps its reply on the page until the posted one takes its place", () => {
+    emit("bot", state({ label: "Running", activeTurnId: "t-1", agentId: "a-1" }));
+    activity("Long reply");
+    (log.lastElementChild as HTMLElement).dataset.h = "2000";
+    scrollTo(700); // reading the start of it
+    emit("bot", state()); // the stream says the turn ended, then sends its reply
+    expect(log.scrollTop).toBe(700);
+    emit("message", { ...msg(6, "bot", "<p>Long reply</p>"), turnId: "t-1" });
+    expect(document.querySelector("[data-live-turn]")).toBeNull();
+    // a page that reconnects after the turn ended drops what is left of it
+    activity("Other", "t-2");
+    emit("ready", state());
+    expect(document.querySelector("[data-live-turn]")).toBeNull();
   });
 });
 

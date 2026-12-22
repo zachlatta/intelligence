@@ -213,6 +213,13 @@
 
   /* The thread: a centered 46rem reading column, borderless. */
   .chat-log { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 1.5rem max(1.5rem, calc((100% - 46rem) / 2)) 1.5rem; display: flex; flex-direction: column; gap: 1.6rem; }
+  .chat-log { overflow-anchor: none; } /* bots/chat.ts keeps the reader's place, in every browser */
+  /* A line of no height above the composer, so its button floats over the thread's foot. */
+  .jump-row { position: relative; z-index: 2; flex: none; height: 0; }
+  .jump-new { position: absolute; bottom: .5rem; left: 50%; transform: translateX(-50%); min-height: 36px; padding: .4rem .95rem; border: 1px solid var(--b-hair-strong); border-radius: 999px;
+    background: var(--b-elev); color: var(--b-fg); box-shadow: var(--b-pop); font: inherit; font-size: 13.5px; font-weight: 500; white-space: nowrap; cursor: pointer; }
+  .jump-new:hover { background: var(--b-surface); }
+  .jump-new[hidden] { display: none; }
   .chat-empty { margin: auto; color: var(--b-muted); font-size: 14.5px; text-align: center; }
   .msg { position: relative; min-width: 0; max-width: 100%; margin: 0; padding: 0; border: 0; background: none; }
   .msg.bot { align-self: stretch; }
@@ -693,6 +700,8 @@
     <div class="chat-log" id="bot-chat" aria-live="polite">
       {{range .Messages}}{{template "botmessage" .}}{{else}}<p class="chat-empty" data-empty-chat>No messages in this thread yet. Say hello.</p>{{end}}
     </div>
+
+    <div class="jump-row"><button type="button" class="jump-new" data-jump-new hidden>New messages ↓</button></div>
 
     <div class="live" id="bot-live" hidden><details class="bot-tools running"><summary><svg class="tool-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 17l6-6-6-6M12 19h8"/></svg><span class="tool-sum"><span data-live-label>Working</span> · live transcript</span><svg class="chev" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></summary><div data-live-blocks></div><a class="live-link" data-live-link href="#" target="_blank" rel="noopener">Open the live transcript</a></details></div>
 

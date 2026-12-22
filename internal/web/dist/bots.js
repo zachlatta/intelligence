@@ -1049,6 +1049,9 @@ ${url}`);
   }
 
   // internal/web/ts/bots/chat.ts
+  var INACTIVE_MS = 2 * 60000;
+  var NEAR_END = 96;
+  var ACTIVITY = ["wheel", "touchstart", "touchmove", "pointerdown", "pointermove", "keydown", "input"];
   function author(m) {
     if (m.role === "user") {
       if (m.originClass === "external_untrusted")
@@ -1263,18 +1266,87 @@ ${url}`);
     let bubbleText = "";
     let posted = { turn: "", text: "" };
     const mountedApps = new Map;
-    const follow = () => {
-      if (log)
-        log.scrollTop = log.scrollHeight;
-    };
+    const jump = root.querySelector("[data-jump-new]");
     let pinned = true;
-    log?.addEventListener("scroll", () => {
-      pinned = log.scrollHeight - log.scrollTop - log.clientHeight < 96;
-    });
-    const grew = typeof ResizeObserver === "function" ? new ResizeObserver(() => {
+    let lastActive = Date.now();
+    let seenTop = 0;
+    let seenHeight = 0;
+    let anchors = [];
+    const active = () => void (lastActive = Date.now());
+    for (const type of ACTIVITY)
+      document.addEventListener(type, active, { capture: true, passive: true });
+    const follow = () => {
+      if (!log)
+        return;
+      pinned = true;
+      anchors = [];
+      log.scrollTop = log.scrollHeight;
+      seenTop = log.scrollTop;
+      seenHeight = log.scrollHeight;
+      if (jump)
+        jump.hidden = true;
+    };
+    const findAnchors = (box) => {
+      anchors = [];
+      const view = box.getBoundingClientRect().top;
+      const at = (el) => el.getBoundingClientRect().top - view + box.scrollTop;
+      let after;
+      for (let parent = box;parent; ) {
+        const kids = [...parent.children];
+        const i = kids.findIndex((k) => k.getBoundingClientRect().bottom > view);
+        const el = kids[i];
+        if (!el)
+          break;
+        after = kids[i + 1] ?? after;
+        anchors.push({ el, at: at(el) });
+        parent = el.getBoundingClientRect().top < view ? el : undefined;
+      }
+      if (after && anchors.at(-1)?.el.matches("img, iframe"))
+        anchors.push({ el: after, at: at(after) });
+    };
+    const look = () => {
+      if (!log)
+        return;
+      const top = log.scrollTop;
+      const gap = log.scrollHeight - top - log.clientHeight;
+      if (top !== seenTop && log.scrollHeight === seenHeight)
+        active();
+      if (gap < 2)
+        pinned = true;
+      else if (top < seenTop)
+        pinned = false;
+      else if (top > seenTop && gap < NEAR_END)
+        pinned = true;
+      if (pinned) {
+        if (jump)
+          jump.hidden = true;
+      } else {
+        const held = anchors.findLast((a) => a.el.isConnected);
+        const moved = held ? held.el.getBoundingClientRect().top - log.getBoundingClientRect().top + top - held.at : 0;
+        if (Math.abs(moved) >= 1)
+          log.scrollTop = top + moved;
+        findAnchors(log);
+      }
+      seenTop = log.scrollTop;
+      seenHeight = log.scrollHeight;
+    };
+    const changed = (isNew = false) => {
       if (pinned)
         follow();
+      else if (isNew && jump)
+        jump.hidden = false;
+      if (log)
+        seenHeight = log.scrollHeight;
+    };
+    log?.addEventListener("scroll", look);
+    jump?.addEventListener("click", follow);
+    const grew = typeof ResizeObserver === "function" ? new ResizeObserver(() => {
+      look();
+      changed();
     }) : null;
+    if (log)
+      for (const el of [log, ...log.children])
+        grew?.observe(el);
     const drawer = document.getElementById("bot-page-drawer");
     const drawerTitle = drawer?.querySelector("[data-drawer-title]") ?? null;
     const drawerPath = drawer?.querySelector("[data-drawer-path]") ?? null;
@@ -1376,7 +1448,6 @@ ${url}`);
         msgEl.append(container);
       }
       container.replaceChildren();
-      grew?.observe(container);
       const sendCardMessage = async (text) => {
         await fetchJSON("POST", `/api/bots/${encodeURIComponent(opts.botId)}/messages`, { text, threadId: opts.threadId }, { redirectOnUnauthorized: true });
       };
@@ -1457,8 +1528,6 @@ ${url}`);
         liveBlocks.replaceChildren();
         liveAgent = "";
       }
-      if (state.label !== "Running")
-        dropBubble();
     };
     const showActivity = (a) => {
       if (!a.turnId) {
@@ -1467,23 +1536,33 @@ ${url}`);
       }
       if (a.turnId === posted.turn && a.text === posted.text)
         return;
+      look();
       if (bubble && bubble.dataset.liveTurn !== a.turnId)
         dropBubble();
       bubbleText = a.text;
       log?.querySelector("[data-empty-chat]")?.remove();
+      const begins = !bubble;
       bubble = activityElement(a, bubble ?? undefined);
-      grew?.observe(bubble);
+      if (begins)
+        grew?.observe(bubble);
       if (bubble.parentElement !== log || log?.lastElementChild !== bubble)
         log?.append(bubble);
-      follow();
+      changed(begins);
     };
     const addMessage = (m) => {
       if (m.threadId !== opts.threadId || !seen.add(m.id))
         return;
+      look();
+      if (Date.now() - lastActive >= INACTIVE_MS)
+        pinned = true;
       log?.querySelector("[data-empty-chat]")?.remove();
       const el = messageElement(m);
       if (bubble && m.role === "bot" && m.turnId === bubble.dataset.liveTurn) {
         posted = { turn: m.turnId, text: bubbleText };
+        const prose = bubble.querySelector(".md");
+        for (const a of anchors)
+          if (a.el === prose)
+            a.el = el.querySelector(".md") ?? el;
         dropBubble();
       }
       if (bubble && bubble.parentElement === log)
@@ -1494,7 +1573,8 @@ ${url}`);
         mountCards(el, m.cards);
       linkTranscripts();
       addCopyButtons(el);
-      follow();
+      grew?.observe(el);
+      changed(true);
       showAttachments(el, say);
       if (m.role === "bot") {
         unread = true;
@@ -1522,8 +1602,9 @@ ${url}`);
       const msgEl = log?.querySelector(`[data-message-id="${ev.messageId}"]`);
       if (!msgEl)
         return;
+      look();
       mountCards(msgEl, ev.cards ?? []);
-      follow();
+      changed();
     };
     const showBlocks = (b) => {
       if (!liveBlocks)
@@ -1556,6 +1637,8 @@ ${url}`);
         ready: (s) => {
           state = s;
           showState();
+          if (s.label !== "Running")
+            dropBubble();
           renderGoalStrip(root, s);
         },
         turns: (t) => {
@@ -1636,6 +1719,7 @@ ${url}`);
       if (send)
         send.disabled = true;
       files?.setDisabled(true);
+      follow();
       try {
         const text = files?.hasFiles() ? await files.prompt(words) : words;
         await fetchJSON("POST", `/api/bots/${encodeURIComponent(opts.botId)}/messages`, { text, threadId: opts.threadId }, { redirectOnUnauthorized: true });
@@ -1689,6 +1773,8 @@ ${url}`);
     });
     return {
       close: () => {
+        for (const type of ACTIVITY)
+          document.removeEventListener(type, active, { capture: true });
         document.removeEventListener("keydown", onKeyDown);
         document.removeEventListener("click", closeMenuOutside);
         document.removeEventListener("keydown", closeMenuOnEscape);

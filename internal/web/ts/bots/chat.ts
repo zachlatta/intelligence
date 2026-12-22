@@ -4,6 +4,7 @@
 // transcript; its pill composer (with the shared file and image picker), New chat and Stop write
 // through /api/bots; the header's thread menu links each thread. Opening it, and each reply that arrives
 // while it is in view, marks the bot read (POST /api/bots/{id}/read), clearing its unread badges.
+// It follows what is new only while the reader is at the bottom (or inactive).
 
 import { fetchJSON, querySQLRows } from "../api/client";
 import { openSSEStream, type SSEStream } from "../api/sse";
@@ -25,6 +26,12 @@ import type {
 import { attachmentDataQuery, cancelTarget, fileQuery, headerStatus, MessageLog, streamURL, toolSummary } from "./logic";
 import { renderGoalStrip } from "./goals";
 import { mountMCPAppCard, type MountedMCPApp } from "./mcp_host";
+
+/** A reader who has not scrolled, touched, typed or moved the pointer for this long is inactive. */
+export const INACTIVE_MS = 2 * 60_000;
+// How close to the end (px) scrolling down counts as at the bottom.
+const NEAR_END = 96;
+const ACTIVITY = ["wheel", "touchstart", "touchmove", "pointerdown", "pointermove", "keydown", "input"];
 
 export interface BotChat {
   close(): void;
@@ -276,18 +283,81 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
   let posted = { turn: "", text: "" };
   const mountedApps = new Map<HTMLElement, MountedMCPApp[]>();
 
-  const follow = (): void => {
-    if (log) log.scrollTop = log.scrollHeight;
-  };
-  // While the reader is at the bottom, the thread stays there as what it shows grows (an MCP App
-  // sizing itself, a reply being written); scrolled up to read, it stays put.
+  // While the reader is at the bottom (pinned), the thread stays there as it grows. Scrolled up to
+  // read, what they read stays where it is, and the button says when something new came.
+  const jump = root.querySelector<HTMLButtonElement>("[data-jump-new]");
   let pinned = true;
-  log?.addEventListener("scroll", () => {
-    pinned = log.scrollHeight - log.scrollTop - log.clientHeight < 96;
-  });
-  const grew = typeof ResizeObserver === "function" ? new ResizeObserver(() => {
+  let lastActive = Date.now();
+  let seenTop = 0; // the log's scrollTop and scrollHeight when last looked at
+  let seenHeight = 0;
+  // What a scrolled-up reader has at the top of the view, outermost first, and where in the log it
+  // was: the page keeps it there itself, as Safari has no scroll anchoring.
+  let anchors: { el: Element; at: number }[] = [];
+
+  const active = (): void => void (lastActive = Date.now());
+  for (const type of ACTIVITY) document.addEventListener(type, active, { capture: true, passive: true });
+
+  const follow = (): void => {
+    if (!log) return;
+    pinned = true;
+    anchors = [];
+    log.scrollTop = log.scrollHeight;
+    seenTop = log.scrollTop;
+    seenHeight = log.scrollHeight;
+    if (jump) jump.hidden = true;
+  };
+  const findAnchors = (box: HTMLElement): void => {
+    anchors = [];
+    const view = box.getBoundingClientRect().top;
+    const at = (el: Element): number => el.getBoundingClientRect().top - view + box.scrollTop;
+    let after: Element | undefined;
+    for (let parent: Element | undefined = box; parent; ) {
+      const kids: Element[] = [...parent.children];
+      const i = kids.findIndex((k) => k.getBoundingClientRect().bottom > view);
+      const el: Element | undefined = kids[i];
+      if (!el) break;
+      after = kids[i + 1] ?? after;
+      anchors.push({ el, at: at(el) });
+      parent = el.getBoundingClientRect().top < view ? el : undefined; // cut by the edge: look inside
+    }
+    // an image or app frame cut by the edge grows downward: hold what follows it
+    if (after && anchors.at(-1)?.el.matches("img, iframe")) anchors.push({ el: after, at: at(after) });
+  };
+  // look notes what the reader did since the last look. Call it before changing the page: scroll
+  // events come late, and once the page has grown, its bottom is somewhere else.
+  const look = (): void => {
+    if (!log) return;
+    const top = log.scrollTop;
+    const gap = log.scrollHeight - top - log.clientHeight;
+    if (top !== seenTop && log.scrollHeight === seenHeight) active(); // moved, and not by a change of the page
+    if (gap < 2) pinned = true;
+    else if (top < seenTop) pinned = false;
+    else if (top > seenTop && gap < NEAR_END) pinned = true;
+    if (pinned) {
+      if (jump) jump.hidden = true;
+    } else {
+      const held = anchors.findLast((a) => a.el.isConnected);
+      const moved = held ? held.el.getBoundingClientRect().top - log.getBoundingClientRect().top + top - held.at : 0;
+      if (Math.abs(moved) >= 1) log.scrollTop = top + moved;
+      findAnchors(log);
+    }
+    seenTop = log.scrollTop;
+    seenHeight = log.scrollHeight;
+  };
+  // changed goes where the reader should be after a change; isNew: it brought something to read.
+  const changed = (isNew = false): void => {
     if (pinned) follow();
+    else if (isNew && jump) jump.hidden = false;
+    if (log) seenHeight = log.scrollHeight;
+  };
+  log?.addEventListener("scroll", look);
+  jump?.addEventListener("click", follow);
+  // The log and its messages: images and app frames load and resize, and the composer grows.
+  const grew = typeof ResizeObserver === "function" ? new ResizeObserver(() => {
+    look();
+    changed();
   }) : null;
+  if (log) for (const el of [log, ...log.children]) grew?.observe(el);
 
   const drawer = document.getElementById("bot-page-drawer");
   const drawerTitle = drawer?.querySelector<HTMLElement>("[data-drawer-title]") ?? null;
@@ -389,7 +459,6 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
       msgEl.append(container);
     }
     container.replaceChildren();
-    grew?.observe(container);
     const sendCardMessage = async (text: string): Promise<void> => {
       await fetchJSON<BotMessage, BotMessageRequest>(
         "POST",
@@ -479,7 +548,6 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
       liveBlocks.replaceChildren();
       liveAgent = "";
     }
-    if (state.label !== "Running") dropBubble();
   };
 
   const showActivity = (a: BotStreamActivity): void => {
@@ -488,21 +556,27 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
       return;
     }
     if (a.turnId === posted.turn && a.text === posted.text) return;
+    look();
     if (bubble && bubble.dataset.liveTurn !== a.turnId) dropBubble();
     bubbleText = a.text;
     log?.querySelector("[data-empty-chat]")?.remove();
+    const begins = !bubble;
     bubble = activityElement(a, bubble ?? undefined);
-    grew?.observe(bubble);
+    if (begins) grew?.observe(bubble);
     if (bubble.parentElement !== log || log?.lastElementChild !== bubble) log?.append(bubble);
-    follow();
+    changed(begins);
   };
 
   const addMessage = (m: BotStreamMessage): void => {
     if (m.threadId !== opts.threadId || !seen.add(m.id)) return;
+    look();
+    if (Date.now() - lastActive >= INACTIVE_MS) pinned = true;
     log?.querySelector("[data-empty-chat]")?.remove();
     const el = messageElement(m);
     if (bubble && m.role === "bot" && m.turnId === bubble.dataset.liveTurn) {
       posted = { turn: m.turnId, text: bubbleText };
+      const prose = bubble.querySelector(".md");
+      for (const a of anchors) if (a.el === prose) a.el = el.querySelector(".md") ?? el; // read on in the posted reply
       dropBubble(); // the posted reply takes its place
     }
     if (bubble && bubble.parentElement === log) log?.insertBefore(el, bubble);
@@ -510,7 +584,8 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
     if (m.cards?.length) mountCards(el, m.cards);
     linkTranscripts();
     addCopyButtons(el);
-    follow();
+    grew?.observe(el);
+    changed(true);
     void showAttachments(el, say);
     if (m.role === "bot") {
       unread = true;
@@ -538,8 +613,9 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
   const updateCards = (ev: BotStreamMessageCards): void => {
     const msgEl = log?.querySelector<HTMLElement>(`[data-message-id="${ev.messageId}"]`);
     if (!msgEl) return;
+    look();
     mountCards(msgEl, ev.cards ?? []);
-    follow();
+    changed();
   };
 
   const showBlocks = (b: RunStreamBlocks): void => {
@@ -572,6 +648,9 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
       ready: (s) => {
         state = s;
         showState();
+        // A turn that ends while the page follows it has its reply posted, then its activity
+        // cleared; dropping it sooner would move the reader. This is one that ended unseen.
+        if (s.label !== "Running") dropBubble();
         renderGoalStrip(root, s);
       },
       turns: (t) => {
@@ -651,6 +730,7 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
     if (!box || (!words && !files?.hasFiles())) return;
     if (send) send.disabled = true;
     files?.setDisabled(true);
+    follow();
     try {
       // uploads each file (POST /api/attachments) and adds its [attachment:<id>] reference
       const text = files?.hasFiles() ? await files.prompt(words) : words;
@@ -711,6 +791,7 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
 
   return {
     close: () => {
+      for (const type of ACTIVITY) document.removeEventListener(type, active, { capture: true });
       document.removeEventListener("keydown", onKeyDown);
       document.removeEventListener("click", closeMenuOutside);
       document.removeEventListener("keydown", closeMenuOnEscape);

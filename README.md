@@ -5430,7 +5430,12 @@ the account's read-only role, writing only through the routes above:
   under it with its time and, once its turn's agent is known, a Transcript link. While a turn
   runs, its reply appears at the foot of the chat as its agent writes it, its tool steps folded
   into one line above it ("Searching PDW · 3 steps", open on a tap); the posted reply takes its
-  place. A
+  place. At the bottom, the chat follows what is new. Scrolled up, it stays where you are reading:
+  messages, live activity, cards, images and app frames that arrive, load or resize do not move it,
+  and a **New messages** button above the composer appears when a message or a new reply arrives; it
+  goes to the bottom, and goes away once you are there. After 2 minutes without a scroll, touch, key
+  or pointer move (`INACTIVE_MS` in `ts/bots/chat.ts`), the next new message (not live activity
+  alone) goes to the bottom. Sending a message always does. A
   message's attachments show where its references were: an image as a preview that opens the full
   image, any other file as its name, which downloads it; the page reads their bytes through
   `/api/sql` (`attachments`), a file's only when it is downloaded. Standard MCP App invocations
