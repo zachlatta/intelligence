@@ -1,0 +1,95 @@
+// The app's addresses, and moving between them without loading a page:
+//
+//   /bots-next                         the roster (?new=1: with the New bot form)
+//   /bots-next/{bot}                   a bot's main thread (?thread= another), {bot} its slug, or its
+//                                      id once archived; #goals, #pages, ... with its workspace open
+//   /bots-next/{bot}/pages/{name}      one of its living pages
+
+export const BASE = "/bots-next";
+export const TABS = ["goals", "pages", "memory", "skills", "routines", "settings"] as const;
+export type Tab = (typeof TABS)[number];
+
+export interface Route {
+  bot: string; // "" on the roster
+  thread: string; // "" for the bot's main thread
+  page: string; // a living page's name
+  tab: Tab | "";
+  creating: boolean;
+}
+
+export const ROSTER: Route = { bot: "", thread: "", page: "", tab: "", creating: false };
+
+export function parseRoute(url: Pick<URL, "pathname" | "search" | "hash">): Route {
+  const parts = url.pathname.slice(BASE.length).split("/").filter(Boolean).map(decode);
+  const q = new URLSearchParams(url.search);
+  const tab = url.hash.replace(/^#/, "");
+  const bot = parts[0] ?? "";
+  return {
+    bot,
+    thread: bot ? (q.get("thread") ?? "") : "",
+    page: parts[1] === "pages" ? (parts[2] ?? "") : "",
+    tab: bot && (TABS as readonly string[]).includes(tab) ? (tab as Tab) : "",
+    creating: !bot && q.get("new") === "1",
+  };
+}
+
+function decode(s: string): string {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s;
+  }
+}
+
+export function routeURL(r: Partial<Route>): string {
+  let path = BASE;
+  if (r.bot) path += `/${encodeURIComponent(r.bot)}`;
+  if (r.bot && r.page) path += `/pages/${encodeURIComponent(r.page)}`;
+  const q = r.thread ? `?thread=${encodeURIComponent(r.thread)}` : r.creating && !r.bot ? "?new=1" : "";
+  return path + q + (r.bot && r.tab ? `#${r.tab}` : "");
+}
+
+export function sameRoute(a: Route, b: Route): boolean {
+  return a.bot === b.bot && a.thread === b.thread && a.page === b.page && a.tab === b.tab && a.creating === b.creating;
+}
+
+/** Router keeps the current route in step with the browser's history. */
+export class Router {
+  route: Route;
+  private readonly onPop: () => void;
+
+  constructor(private readonly changed: (r: Route) => void, private readonly win: Window = window) {
+    this.route = parseRoute(win.location);
+    this.onPop = () => {
+      this.route = parseRoute(this.win.location);
+      this.changed(this.route);
+    };
+    win.addEventListener("popstate", this.onPop);
+  }
+
+  /** depth is how many steps back stay inside the app. */
+  private get depth(): number {
+    const s = this.win.history.state as { depth?: number } | null;
+    return s?.depth ?? 0;
+  }
+
+  go(to: Partial<Route>, how: "push" | "replace" = "push"): void {
+    const next = { ...ROSTER, ...to };
+    if (sameRoute(next, this.route)) return;
+    const url = routeURL(next);
+    if (how === "push") this.win.history.pushState({ depth: this.depth + 1 }, "", url);
+    else this.win.history.replaceState({ depth: this.depth }, "", url);
+    this.route = next;
+    this.changed(next);
+  }
+
+  /** back leaves what was opened on top of to: a step back when that is where it came from, else to itself. */
+  back(to: Partial<Route>): void {
+    if (this.depth > 0) this.win.history.back();
+    else this.go(to, "replace");
+  }
+
+  close(): void {
+    this.win.removeEventListener("popstate", this.onPop);
+  }
+}

@@ -1,7 +1,7 @@
 {
   "name": "intelligence-web",
   "private": true,
-  "description": "Type-check, bundle, and test tooling for internal/web browser scripts. No runtime dependencies.",
+  "description": "Type-check, bundle, and test tooling for internal/web browser scripts, and the libraries the Bots app (/bots-next) is built from. React and React DOM are the only packages served to browsers.",
   "scripts": {
     "typecheck": "bun scripts/typecheck.mjs",
     "build": "bun scripts/build-web.mjs",
@@ -9,7 +9,14 @@
     "test": "bun test internal/web/ts"
   },
   "devDependencies": {
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
     "happy-dom": "21.0.4",
+    "tailwindcss": "4.3.5",
     "typescript": "7.0.2"
+  },
+  "dependencies": {
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
   }
 }

@@ -179,6 +179,7 @@
   .pill-btn.solid:hover { background: var(--b-accent); color: var(--b-on-accent); opacity: .9; }
   .bots-version { margin-top: 2.25rem; padding: 0; border: 0; font-size: 11.5px; color: var(--b-faint); }
 
+  .bots-try-new { margin: .75rem 1rem; font-size: 13px; }
   /* A chat: one slim header row, the thread, the composer. */
   .bots-main { display: flex; flex-direction: column; min-width: 0; min-height: 0; height: 100%; background: var(--b-canvas); }
   .chat-head { display: flex; align-items: center; gap: .25rem; min-height: 52px; padding: 0 .6rem 0 .9rem; border-bottom: 1px solid var(--b-hair); background: var(--b-canvas); flex: none; }
@@ -492,6 +493,7 @@
     {{if .Active}}<ul class="bot-list" data-roster-list>{{range .Active}}{{template "botrosteritem" (dict "B" . "Now" $.Now "CurrentID" $.CurrentID)}}{{end}}</ul>
     {{else}}<p class="bots-sidebar-empty">No bots yet. Tap <strong>+</strong> to make one.</p>{{end}}
     {{if .Paused}}<details class="bot-group"><summary>Paused ({{len .Paused}})</summary><ul class="bot-list">{{range .Paused}}{{template "botrosteritem" (dict "B" . "Now" $.Now "CurrentID" $.CurrentID)}}{{end}}</ul></details>{{end}}
+    <p class="meta bots-try-new"><a href="{{if .CurrentID}}/bots-next/{{.CurrentID}}{{else}}/bots-next{{end}}">Try the new Bots</a></p>
     {{if .Archived}}<details class="bot-group"><summary>Archived ({{len .Archived}})</summary><ul class="bot-list">{{range .Archived}}{{template "botrosteritem" (dict "B" . "Now" $.Now "CurrentID" $.CurrentID)}}{{end}}</ul></details>{{end}}
   </div>
 </aside>
@@ -669,6 +671,7 @@
             {{if not .Bot.Archived}}<button type="button" class="pop-item" data-new-thread>{{template "boticon" "compose"}}New chat</button><div class="pop-sep"></div>{{end}}
             <div class="pop-label">Threads</div>
             {{range .Threads}}<a class="pop-item" href="/bots/{{$.Bot.Slug}}?thread={{.ID}}" data-thread-link{{if eq .ID $.Thread.ID}} aria-current="true"{{end}}>{{template "boticon" "thread"}}{{.Name}}</a>{{end}}
+            <div class="pop-sep"></div><a class="pop-item" href="/bots-next/{{if .Bot.Archived}}{{.Bot.ID}}{{else}}{{.Bot.Slug}}{{end}}?thread={{.Thread.ID}}">{{template "boticon" "panel"}}Open in the new app</a>
             {{if .Pages}}<div class="pop-sep"></div><div class="pop-label">Living pages</div>
             {{range .Pages}}<button type="button" class="pop-item" data-open-page="{{.PageName}}" data-page-path="{{.Path}}" data-page-url="/bots/{{$.Bot.Slug}}/pages/{{.PageName}}">{{template "boticon" "page"}}{{.PageName}}</button>{{end}}{{end}}
           </div>

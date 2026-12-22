@@ -758,6 +758,7 @@ type Message struct {
 	Author    string    `json:"author"`
 	Body      string    `json:"body"`
 	TurnID    string    `json:"turnId,omitempty"`
+	ClientID  string    `json:"clientMessageId,omitempty"` // the sending client's own id for it (PostMessageOnce)
 	CreatedAt time.Time `json:"createdAt" tstype:"string"`
 }
 
@@ -844,11 +845,22 @@ func checkBody(text string) (string, error) {
 // messages attach would then pass the shared limits (attachments.go). A follow-up to the thread's
 // running turn, while its agent still works on it, is steered into that agent instead (steerTx).
 func (s *Store) PostMessage(ctx context.Context, account int64, actor Actor, ref, threadID, text string) (Message, error) {
-	text, err := checkBody(text)
+	m, _, err := s.PostMessageOnce(ctx, account, actor, ref, threadID, text, "")
+	return m, err
+}
+
+// PostMessageOnce is PostMessage for a client that may try again: clientID is its own id for the
+// message ("": none). When the bot already has a message with that id, it answers with that one
+// (created is false) and posts, queues and steers nothing; the same id with other words or in
+// another thread is a conflict.
+func (s *Store) PostMessageOnce(ctx context.Context, account int64, actor Actor, ref, threadID, text, clientID string) (out Message, created bool, err error) {
+	text, err = checkBody(text)
 	if err != nil {
-		return Message{}, err
+		return Message{}, false, err
 	}
-	var out Message
+	if clientID != "" && !clientMessageIDRe.MatchString(clientID) {
+		return Message{}, false, bad("clientMessageId is 1 to 64 letters, digits, - or _")
+	}
 	err = pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
 		b, err := loadBot(ctx, tx, account, ref, true)
 		if err != nil {
@@ -866,6 +878,20 @@ func (s *Store) PostMessage(ctx context.Context, account int64, actor Actor, ref
 				return err
 			}
 		}
+		// The bot's row is locked, so another try with this id has either landed or not begun.
+		if clientID != "" {
+			sent, err := clientMessage(ctx, tx, b.ID, clientID)
+			switch {
+			case err == nil && (sent.Body != text || sent.ThreadID != thread):
+				return conflict("another message was already sent with this clientMessageId")
+			case err == nil:
+				out = sent
+				return s.useToken(ctx, tx, account, actor, ActionBotMessage, b.ID)
+			case !errors.Is(err, ErrNotFound):
+				return err
+			}
+		}
+		created = true
 		ids, err := checkAttachments(ctx, tx, account, actor, text)
 		if err != nil {
 			return err
@@ -873,10 +899,16 @@ func (s *Store) PostMessage(ctx context.Context, account int64, actor Actor, ref
 		if actor.Origin == OriginOwner {
 			if msg, handled, err := s.handleGoalSlashCommand(ctx, tx, account, b, thread, actor, text, s.now()); handled {
 				out = msg
-				return err
+				if err != nil {
+					return err
+				}
+				return nameClientMessage(ctx, tx, &out, clientID)
 			}
 		}
 		if out, err = postUserMessage(ctx, tx, account, b, thread, actor.Origin, actor.Name, text, ids, s.now()); err != nil {
+			return err
+		}
+		if err := nameClientMessage(ctx, tx, &out, clientID); err != nil {
 			return err
 		}
 		if err := s.useToken(ctx, tx, account, actor, ActionBotMessage, b.ID); err != nil {
@@ -884,7 +916,34 @@ func (s *Store) PostMessage(ctx context.Context, account int64, actor Actor, ref
 		}
 		return publish(ctx, tx, account, b.ID)
 	})
-	return out, err
+	if err != nil {
+		return Message{}, false, err
+	}
+	return out, created, nil
+}
+
+var clientMessageIDRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+
+// clientMessage is the bot's message its sender named clientID, or ErrNotFound.
+func clientMessage(ctx context.Context, tx pgx.Tx, botID, clientID string) (Message, error) {
+	m := Message{BotID: botID, ClientID: clientID}
+	err := tx.QueryRow(ctx, `SELECT id, thread_id::text, role, origin_class, author, body, coalesce(turn_id::text, ''), created_at
+		FROM bot_messages WHERE bot_id = $1 AND client_message_id = $2`, botID, clientID).
+		Scan(&m.ID, &m.ThreadID, &m.Role, &m.Origin, &m.Author, &m.Body, &m.TurnID, &m.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return m, ErrNotFound
+	}
+	return m, err
+}
+
+// nameClientMessage records clientID, when there is one, as the sender's id for m.
+func nameClientMessage(ctx context.Context, tx pgx.Tx, m *Message, clientID string) error {
+	if clientID == "" {
+		return nil
+	}
+	m.ClientID = clientID
+	_, err := tx.Exec(ctx, `UPDATE bot_messages SET client_message_id = $2 WHERE id = $1`, m.ID, clientID)
+	return err
 }
 
 // postUserMessage writes a user message to the bot's thread and binds it to a turn: a follow-up

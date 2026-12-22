@@ -1,0 +1,186 @@
+// The New bot form and a bot's settings: the same fields, sent as the classic forms send them
+// (bots/logic.ts botSpec and botPatch).
+
+import { useRef, useState, type FormEvent, type ReactNode } from "react";
+import { fetchJSON } from "../api/client";
+import type { Bot, BotPatch, BotRosterRow, BotSpec } from "../api/types.gen";
+import { botPatch, botSpec, slugify, type BotFormValues } from "../bots/logic";
+import { cx, Dialog, IconButton, useApp, useEngine } from "./ui";
+import { GROUPS_QUERY, HOSTS_QUERY, MODELS_QUERY, refresh, settingsQuery, useQuery } from "./workspace_data";
+
+export const browserTz = (): string => Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+
+export function formValues(form: HTMLFormElement, template = ""): BotFormValues {
+  const d = new FormData(form);
+  const v = (name: string): string => String(d.get(name) ?? "");
+  return {
+    name: v("name"), emoji: v("emoji"), slug: v("slug"), role: v("role"), template, primary: d.has("primary"), modelGroup: v("modelGroup"),
+    bgModelGroup: v("bgModelGroup"), model: v("model"), thinking: v("thinking"), bgModel: v("bgModel"), bgThinking: v("bgThinking"),
+    runtime: v("runtime"), host: v("host"), notifyPolicy: v("notifyPolicy"), quietStart: v("quietStart"), quietEnd: v("quietEnd"),
+    quietTz: v("quietTz"), repo: v("repo"), repoUrl: v("repoUrl"),
+  };
+}
+
+export function Field({ label, hint, children }: { label: string; hint?: string; children: ReactNode }): ReactNode {
+  return <label className="m-0 block min-w-0 flex-1 basis-44"><span className="mb-1 block">{label}{hint && <span className="meta"> ({hint})</span>}</span>{children}</label>;
+}
+
+export const FIELDS = "flex flex-wrap gap-3";
+
+type Defaults = Partial<BotFormValues>;
+
+/** ModelFields are what both forms say about how a bot runs. */
+function ModelFields({ now }: { now: Defaults }): ReactNode {
+  const groups = useQuery(GROUPS_QUERY).rows;
+  const hosts = useQuery(HOSTS_QUERY).rows;
+  const models = useQuery(MODELS_QUERY).rows;
+  if (!groups || !hosts || !models) return <p className="meta">Loading…</p>; // the choices first: a select cannot start on one it does not have
+  const options = groups.map((g) => <option key={String(g[0])} value={String(g[0])}>{String(g[1])}</option>);
+  return (
+    <>
+      <div className={FIELDS}>
+        <Field label="Foreground model group" hint="chat"><select name="modelGroup" defaultValue={now.modelGroup ?? String(groups[0]?.[0] ?? "")}><option value="">none: the fixed model</option>{options}</select></Field>
+        <Field label="Fixed model" hint="provider/model; with a group, its fallback"><input name="model" className="mono" list="bots-next-models" placeholder="claude/claude-opus-5-6" defaultValue={now.model} /></Field>
+        <Field label="Thinking"><input name="thinking" defaultValue={now.thinking} /></Field>
+      </div>
+      <div className={FIELDS}>
+        <Field label="Background model group" hint="routines"><select name="bgModelGroup" defaultValue={now.bgModelGroup ?? ""}><option value="">none: fixed, else as foreground</option>{options}</select></Field>
+        <Field label="Fixed background model"><input name="bgModel" className="mono" list="bots-next-models" placeholder="empty: as foreground" defaultValue={now.bgModel} /></Field>
+        <Field label="Background thinking"><input name="bgThinking" defaultValue={now.bgThinking} /></Field>
+      </div>
+      <datalist id="bots-next-models">{models.map((m) => <option key={String(m[0])} value={String(m[0])}>{String(m[1])}</option>)}</datalist>
+      <div className={FIELDS}>
+        <Field label="Runtime"><select name="runtime" defaultValue={now.runtime ?? "paseo"}><option value="paseo">V1 Paseo (an agent on an enrolled host)</option><option value="container">V2 Container</option></select></Field>
+        <Field label="Host"><select name="host" defaultValue={now.host ?? ""}><option value="">any connected host</option>{hosts.map((h) => <option key={String(h[0])}>{String(h[0])}</option>)}
+          {now.host && !hosts.some((h) => h[0] === now.host) && <option>{now.host}</option>}</select></Field>
+      </div>
+      <div className={FIELDS}>
+        <Field label="Notifications"><select name="notifyPolicy" defaultValue={now.notifyPolicy ?? "important"}><option value="important">important (normal and urgent)</option><option value="all">all</option><option value="urgent_only">urgent only</option><option value="none">none</option></select></Field>
+        <Field label="Quiet from"><input name="quietStart" type="time" defaultValue={now.quietStart} /></Field>
+        <Field label="Quiet until"><input name="quietEnd" type="time" defaultValue={now.quietEnd} /></Field>
+        <Field label="Quiet time zone"><input name="quietTz" placeholder={browserTz()} defaultValue={now.quietTz} /></Field>
+      </div>
+      <div className={FIELDS}>
+        <Field label="Attached repository" hint="checkout path; optional"><input name="repo" className="mono" defaultValue={now.repo} /></Field>
+        <Field label="Repository URL" hint="github.com/owner/name"><input name="repoUrl" className="mono" defaultValue={now.repoUrl} /></Field>
+      </div>
+    </>
+  );
+}
+
+const STARTERS: [string, string][] = [["chief-of-staff", "🧭 Chief of Staff"], ["home-monitor", "🏠 Monitor"], ["blank", "🤖 Blank"]];
+
+export function NewBot({ onClose }: { onClose: () => void }): ReactNode {
+  const engine = useEngine();
+  const hasPrimary = useApp((s) => s.roster.some((b) => b.primary && !b.archived));
+  const presets = engine.boot.presets;
+  const [preset, setPreset] = useState(presets[0]);
+  const [name, setName] = useState("");
+  const [slug, setSlug] = useState<string | null>(null); // null until edited: made from the name
+  const [emoji, setEmoji] = useState(presets[0]?.emoji ?? "");
+  const [role, setRole] = useState(presets[0]?.role ?? "");
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState("");
+  const form = useRef<HTMLFormElement>(null);
+  const choose = (key: string): void => {
+    const next = presets.find((p) => p.key === key);
+    if (!next) return;
+    if (role === "" || role === preset?.role) setRole(next.role); // keep what was written
+    setEmoji(next.emoji);
+    setPreset(next);
+  };
+  const create = async (e: FormEvent): Promise<void> => {
+    e.preventDefault();
+    if (!form.current || busy) return;
+    setBusy(true);
+    setProblem("");
+    try {
+      const b = await fetchJSON<Bot, BotSpec>("POST", "/api/bots", botSpec(formValues(form.current, preset?.template), browserTz()), { redirectOnUnauthorized: true });
+      await engine.created(b);
+    } catch (err) {
+      setProblem(err instanceof Error ? err.message : String(err));
+      setBusy(false);
+    }
+  };
+  return (
+    <Dialog label="New bot" onClose={onClose} className="m-auto max-h-[92dvh] w-[min(40rem,100vw)] overflow-y-auto rounded-2xl bg-panel text-fg shadow-md max-md:mb-0 max-md:w-full max-md:rounded-b-none">
+      <form ref={form} onSubmit={(e) => void create(e)} className="flex flex-col gap-4 p-5 pb-[calc(1.25rem+env(safe-area-inset-bottom,0px))]">
+        <div className="flex items-center justify-between"><h2 className="text-lg font-semibold">New bot</h2><IconButton icon="close" label="Close" onClick={onClose} /></div>
+        <Field label="Name"><input name="name" required maxLength={200} placeholder={preset?.key === "blank" ? "Chief" : preset?.label} value={name} onChange={(e) => setName(e.target.value)} autoFocus /></Field>
+        <div>
+          <label htmlFor="new-bot-role">What should this bot do?</label>
+          <div role="group" aria-label="Starter templates" className="mb-2 flex flex-wrap gap-1.5">
+            {STARTERS.map(([key, label]) => (
+              <button key={key} type="button" aria-pressed={preset?.key === key} onClick={() => choose(key)}
+                className={cx("tap rounded-full border border-solid px-3 py-1 text-[13px]", preset?.key === key ? "border-accent bg-raised font-medium" : "border-line-strong")}>{label}</button>
+            ))}
+          </div>
+          <textarea id="new-bot-role" name="role" rows={3} maxLength={2000} className="min-h-0" placeholder="Describe what it tracks, helps with, or watches in plain language…" value={role} onChange={(e) => setRole(e.target.value)} />
+        </div>
+        {!hasPrimary && <label className="check"><input type="checkbox" name="primary" /> Primary bot (your Chief of Staff; pinned first and knows your live bot roster)</label>}
+        <details>
+          <summary className="tap py-1 font-medium text-fg-2">Advanced settings</summary>
+          <div className="mt-3 flex flex-col gap-4">
+            <Field label="Starter preset"><select value={preset?.key} onChange={(e) => choose(e.target.value)}>{presets.map((p) => <option key={p.key} value={p.key}>{p.label}</option>)}</select></Field>
+            <div className={FIELDS}>
+              <Field label="Slug" hint="its address"><input name="slug" className="mono" pattern="[a-z0-9][a-z0-9\-]{0,47}" placeholder="auto-generated" value={slug ?? (name ? slugify(name) : "")} onChange={(e) => setSlug(e.target.value || null)} /></Field>
+              <Field label="Emoji"><input name="emoji" maxLength={16} value={emoji} onChange={(e) => setEmoji(e.target.value)} /></Field>
+            </div>
+            <ModelFields now={{}} />
+          </div>
+        </details>
+        {problem && <p role="alert" className="text-red">{problem}</p>}
+        <div className="flex justify-end gap-2"><button type="button" className="btn" onClick={onClose}>Cancel</button><button type="submit" className="btn primary" disabled={busy}>{busy ? "Creating…" : "Create bot"}</button></div>
+      </form>
+    </Dialog>
+  );
+}
+
+const both = (a: unknown, b: unknown): string => (a || b ? `${String(a)}/${String(b)}` : "");
+
+export function Settings({ bot }: { bot: BotRosterRow }): ReactNode {
+  const { rows, error } = useQuery(settingsQuery(bot.id));
+  const r = rows?.[0];
+  if (!r) return <p className={error ? "text-red" : "meta"}>{error || "Loading…"}</p>;
+  const s = r.map((x) => (x == null ? "" : String(x)));
+  const at = (i: number): string => s[i] ?? "";
+  const now: Defaults = {
+    name: at(0), emoji: at(1), role: at(2), primary: r[3] === true, modelGroup: at(4), bgModelGroup: at(5), model: both(at(6), at(7)), thinking: at(8),
+    bgModel: both(at(9), at(10)), bgThinking: at(11), runtime: at(12), host: at(13), notifyPolicy: at(14), quietStart: at(15), quietEnd: at(16),
+    quietTz: at(17), repo: at(18), repoUrl: at(19),
+  };
+  return <SettingsForm bot={bot} now={now} />;
+}
+
+function SettingsForm({ bot, now }: { bot: BotRosterRow; now: Defaults }): ReactNode {
+  const engine = useEngine();
+  const base = `/api/bots/${encodeURIComponent(bot.id)}`;
+  const put = (patch: BotPatch, done: string): Promise<boolean> =>
+    engine.attempt(() => fetchJSON<Bot, BotPatch>("PUT", base, patch, { redirectOnUnauthorized: true }), done);
+  const save = async (e: FormEvent<HTMLFormElement>): Promise<void> => {
+    e.preventDefault();
+    if (await put(botPatch(formValues(e.currentTarget), browserTz()), "Saved.")) await refresh();
+  };
+  const archive = async (): Promise<void> => {
+    if (!confirm(`Archive ${bot.name}? Its history stays readable.`)) return;
+    if (await engine.attempt(() => fetchJSON("DELETE", base, undefined, { redirectOnUnauthorized: true }), `${bot.name} is archived.`)) engine.router.go({}, "replace");
+  };
+  return (
+    <form onSubmit={(e) => void save(e)} className="flex flex-col gap-4" aria-label="Bot settings">
+      <div className={FIELDS}>
+        <Field label="Name"><input name="name" required defaultValue={now.name} /></Field>
+        <Field label="Emoji"><input name="emoji" maxLength={16} defaultValue={now.emoji} /></Field>
+      </div>
+      <Field label="Role"><textarea name="role" rows={3} maxLength={2000} className="min-h-0" defaultValue={now.role} /></Field>
+      <label className="check"><input type="checkbox" name="primary" defaultChecked={now.primary} /> Primary bot (Chief of Staff; pinned first and knows your live bot roster)</label>
+      <ModelFields now={now} />
+      <div className="flex flex-wrap gap-2">
+        <button className="btn primary" type="submit" disabled={bot.archived}>Save settings</button>
+        {!bot.archived && (bot.status === "paused"
+          ? <button className="btn" type="button" onClick={() => void put({ status: "active" }, "Resumed.")}>Resume bot</button>
+          : <button className="btn" type="button" onClick={() => void put({ status: "paused" }, "Paused.")}>Pause bot</button>)}
+        {!bot.archived && <button className="btn ghost" type="button" onClick={() => void archive()}>Archive</button>}
+      </div>
+    </form>
+  );
+}

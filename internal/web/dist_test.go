@@ -10,7 +10,7 @@ import (
 )
 
 // TestWebDistMatchesTS checks that every TypeScript entry in internal/web/ts has a committed
-// IIFE bundle in internal/web/dist with the same base name, no orphaned dist bundles remain, and
+// IIFE bundle in internal/web/dist with the same base name (a React app in ts/*.tsx, a style sheet too), no orphaned dist bundles remain, and
 // (where Bun is installed, and always in CI) the committed dist/ bytes match `bun scripts/build-web.mjs --check`.
 func TestWebDistMatchesTS(t *testing.T) {
 	t.Parallel()
@@ -41,14 +41,32 @@ func TestWebDistMatchesTS(t *testing.T) {
 		}
 	}
 
-	distFiles, err := filepath.Glob(filepath.Join("dist", "*.js"))
+	// each React app (ts/<app>.tsx) is a bundle and a style sheet
+	apps, err := filepath.Glob(filepath.Join("ts", "*.tsx"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range apps {
+		if strings.HasSuffix(p, ".test.tsx") {
+			continue
+		}
+		app := strings.TrimSuffix(filepath.Base(p), ".tsx")
+		for _, base := range []string{app + ".js", app + ".css"} {
+			wantDist[base] = true
+			if info, err := os.Stat(filepath.Join("dist", base)); err != nil || info.Size() == 0 {
+				t.Errorf("missing or empty internal/web/dist/%s for %s: %v", base, p, err)
+			}
+		}
+	}
+
+	distFiles, err := filepath.Glob(filepath.Join("dist", "*.*"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, p := range distFiles {
 		base := filepath.Base(p)
 		if !wantDist[base] {
-			t.Errorf("orphaned bundle internal/web/dist/%s has no matching internal/web/ts/*.ts source", base)
+			t.Errorf("orphaned bundle internal/web/dist/%s has no matching internal/web/ts/*.ts or *.tsx source", base)
 		}
 	}
 

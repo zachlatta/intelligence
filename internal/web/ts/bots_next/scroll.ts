@@ -1,0 +1,119 @@
+// Scrolling a chat is the reader's: while they are at its end it follows what arrives, and once
+// they scroll up nothing moves what they are reading, whatever is added, removed or resized above
+// or below it. The browser's own scroll anchoring does part of this in some browsers and none of
+// it in Safari, so it is off (overflow-anchor: none) and this does all of it, everywhere.
+
+import type { ScrollPlace } from "./memory";
+
+/** The end counts as reached within this many px, so a finger need not land on it exactly. */
+const END_PX = 24;
+
+export interface ScrollerOptions {
+  /** atEnd changed. */
+  end?: (atEnd: boolean) => void;
+  /** moved: the reader scrolled, or was put somewhere. */
+  moved?: () => void;
+}
+
+/** Scroller keeps one chat's place. Its items are box's [data-key] descendants, in order. */
+export class Scroller {
+  atEnd = true;
+  private place: { key: string; top: number } | null = null;
+  private lastTop = 0;
+  private readonly observer: ResizeObserver | null;
+
+  constructor(private readonly box: HTMLElement, content: HTMLElement, private readonly opts: ScrollerOptions = {}) {
+    box.addEventListener("scroll", this.onScroll, { passive: true });
+    this.observer = typeof ResizeObserver === "function" ? new ResizeObserver(() => this.settle()) : null;
+    this.observer?.observe(box);
+    this.observer?.observe(content);
+  }
+
+  /** settle puts the view back after the content or the box changed size: at the end, or as it was. */
+  settle(): void {
+    if (this.atEnd) {
+      this.moveTo(this.box.scrollHeight - this.box.clientHeight);
+      return;
+    }
+    if (!this.place) return;
+    const el = this.item(this.place.key);
+    if (!el) {
+      this.remember(); // what they read is gone: hold on to what is there now
+      return;
+    }
+    const off = this.topOf(el) - this.place.top;
+    if (Math.abs(off) >= 1) this.moveTo(this.box.scrollTop + off);
+  }
+
+  toEnd(): void {
+    this.setEnd(true);
+    this.settle();
+    this.opts.moved?.();
+  }
+
+  /** restore goes to a place saved before (current); it is the end if its item is no longer there. */
+  restore(p: ScrollPlace): void {
+    if (p.end || !this.item(p.key)) {
+      this.toEnd();
+      return;
+    }
+    this.place = { key: p.key, top: p.top };
+    this.setEnd(false);
+    this.settle();
+  }
+
+  current(): ScrollPlace {
+    return this.atEnd || !this.place ? { end: true } : { end: false, ...this.place };
+  }
+
+  close(): void {
+    this.box.removeEventListener("scroll", this.onScroll);
+    this.observer?.disconnect();
+  }
+
+  private readonly onScroll = (): void => {
+    const top = this.box.scrollTop;
+    const left = this.box.scrollHeight - this.box.clientHeight - top;
+    // any move up lets go of the end, however small: it means they are reading
+    if (top < this.lastTop - 1 && left > 2) this.setEnd(false);
+    else if (left <= 2 || (left <= END_PX && top > this.lastTop)) this.setEnd(true);
+    this.lastTop = top;
+    this.remember();
+    this.opts.moved?.();
+  };
+
+  private moveTo(top: number): void {
+    const to = Math.max(0, top);
+    if (Math.abs(this.box.scrollTop - to) >= 1) this.box.scrollTop = to;
+    this.lastTop = this.box.scrollTop;
+  }
+
+  private setEnd(v: boolean): void {
+    if (this.atEnd === v) return;
+    this.atEnd = v;
+    if (!v) this.remember();
+    this.opts.end?.(v);
+  }
+
+  /** remember notes the first item that reaches into view, and where its top is. */
+  private remember(): void {
+    if (this.atEnd) return;
+    for (const el of this.box.querySelectorAll<HTMLElement>("[data-key]")) {
+      const r = el.getBoundingClientRect();
+      const top = r.top - this.box.getBoundingClientRect().top;
+      if (top + r.height > 1) {
+        this.place = { key: el.dataset.key ?? "", top };
+        return;
+      }
+    }
+  }
+
+  private item(key: string): HTMLElement | null {
+    for (const el of this.box.querySelectorAll<HTMLElement>("[data-key]")) if (el.dataset.key === key) return el;
+    return null;
+  }
+
+  private topOf(el: HTMLElement): number {
+    return el.getBoundingClientRect().top - this.box.getBoundingClientRect().top;
+  }
+}

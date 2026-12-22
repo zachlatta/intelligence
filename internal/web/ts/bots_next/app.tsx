@@ -1,0 +1,59 @@
+// The app's layout: the roster beside (on a phone, instead of) the chat, and what opens over them.
+
+import { useEffect, type ReactNode } from "react";
+import { ChatPane } from "./chat";
+import { Engine } from "./engine";
+import { NewBot } from "./forms";
+import { Reader } from "./reader";
+import { Roster, Welcome } from "./roster";
+import { cx, EngineContext, Link, useApp, useEngine } from "./ui";
+import { Workspace } from "./workspace";
+
+export function App({ engine }: { engine: Engine }): ReactNode {
+  return <EngineContext value={engine}><Layout /></EngineContext>;
+}
+
+function Layout(): ReactNode {
+  const engine = useEngine();
+  const route = useApp((s) => s.route);
+  const panes = useApp((s) => s.panes);
+  const bot = useApp((s) => engine.botOf(s.route.bot, s.roster));
+  const threadId = bot ? route.thread || bot.defaultThreadId : "";
+  const inChat = route.bot !== "";
+  useEffect(() => {
+    document.title = `${route.page || bot?.name || "Bots"} · Intelligence`;
+    document.body.dataset.view = inChat ? "chat" : "roster";
+  }, [route.page, bot?.name, inChat]);
+  // the panes keep one order on the page: moving a pane would load its MCP Apps again
+  const ordered = [...panes].sort((a, b) => (a.threadId < b.threadId ? -1 : 1));
+  return (
+    <div className="flex h-full">
+      <Roster shown={!inChat} />
+      <main className={cx("absolute inset-0 min-w-0 flex-1 md:relative", !inChat && "max-md:invisible")}>
+        {ordered.map((p) => <ChatPane key={p.threadId} botId={p.botId} threadId={p.threadId} shown={p.threadId === threadId && !route.page} />)}
+        {!inChat && <Welcome />}
+        {inChat && !bot && <NotFound />}
+        {bot && route.page && <Reader key={`${bot.id}/${route.page}`} bot={bot} name={route.page} />}
+      </main>
+      {bot && route.tab && !route.page && <Workspace key={bot.id} bot={bot} threadId={threadId} tab={route.tab} />}
+      {route.creating && <NewBot onClose={() => engine.router.back({})} />}
+      <Toast />
+    </div>
+  );
+}
+
+function NotFound(): ReactNode {
+  return <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-bg"><p className="text-muted">There is no such bot.</p><Link to={{}} className="btn">Back to Bots</Link></div>;
+}
+
+function Toast(): ReactNode {
+  const engine = useEngine();
+  const toast = useApp((s) => s.toast);
+  if (!toast) return null;
+  return (
+    <div popover="manual" ref={(el) => el?.showPopover?.()} role={toast.warn ? "alert" : "status"} data-toast onClick={() => engine.say("")}
+      className={cx("fixed inset-x-0 bottom-auto top-[calc(4rem+env(safe-area-inset-top,0px))] m-auto w-fit max-w-[min(30rem,90vw)] rounded-xl border border-solid border-line-strong bg-panel px-4 py-2.5 text-[13.5px] shadow-md", toast.warn ? "text-red" : "text-fg")}>
+      {toast.text}
+    </div>
+  );
+}

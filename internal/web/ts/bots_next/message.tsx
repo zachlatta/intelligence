@@ -1,0 +1,215 @@
+// One row of a chat. A sent message and the same message back from the server are one component
+// under one key, as are a live reply and the reply it becomes, so each changes in place.
+
+import { memo, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import type { BotStreamCard, BotStreamMessage, BotStreamTool, BotStreamTurn } from "../api/types.gen";
+import { toolSummary } from "../bots/logic";
+import { mountMCPAppCard } from "../bots/mcp_host";
+import { showFiles } from "./attachments";
+import type { ChatItem, OutMessage } from "./chatstate";
+import { patchHTML } from "./html";
+import { cx, Icon, Time, useApp, useEngine } from "./ui";
+
+/** Html shows HTML the server rendered, changing only the blocks that changed. */
+export function Html({ html, className }: { html: string; className?: string }): ReactNode {
+  const ref = useRef<HTMLDivElement>(null);
+  const engine = useEngine();
+  useLayoutEffect(() => {
+    if (!ref.current) return;
+    const added = patchHTML(ref.current, html);
+    for (const n of added) if (n instanceof HTMLElement) addCopyButtons(n);
+    void showFiles(added, (text, warn) => engine.say(text, warn));
+  }, [html, engine]);
+  return <div ref={ref} className={cx("prose", className)} />;
+}
+
+function addCopyButtons(root: HTMLElement): void {
+  const blocks = [...root.querySelectorAll<HTMLElement>("pre")];
+  if (root.matches("pre")) blocks.push(root);
+  for (const pre of blocks) {
+    const code = pre.textContent ?? "";
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "code-copy";
+    b.textContent = "Copy";
+    b.setAttribute("aria-label", "Copy code");
+    b.addEventListener("click", () => {
+      navigator.clipboard.writeText(code).then(
+        () => (b.textContent = "Copied"),
+        () => (b.textContent = "Copy failed"),
+      ).finally(() => {
+        b.classList.add("done");
+        setTimeout(() => {
+          b.textContent = "Copy";
+          b.classList.remove("done");
+        }, 1500);
+      });
+    });
+    pre.append(b);
+  }
+}
+
+/** McpApp is one MCP App card: mounted once, so its frame is never loaded again while it shows. */
+const McpApp = memo(function McpApp({ card, send }: { card: BotStreamCard; send: (text: string) => Promise<void> }): ReactNode {
+  const ref = useRef<HTMLDivElement>(null);
+  const sendRef = useRef(send);
+  sendRef.current = send;
+  const cardRef = useRef(card);
+  useLayoutEffect(() => {
+    const app = mountMCPAppCard(cardRef.current, { sendMessage: (text) => sendRef.current(text) });
+    ref.current?.append(app.element);
+    return () => {
+      app.destroy();
+      app.element.remove();
+    };
+  }, []);
+  return <div ref={ref} />;
+}, (a, b) => a.card.id === b.card.id);
+
+function Steps({ tools, turn, open, onToggle }: { tools: BotStreamTool[]; turn: BotStreamTurn | null; open: boolean; onToggle: (open: boolean) => void }): ReactNode {
+  const text = toolSummary(tools);
+  if (!text) return null;
+  const last = tools[tools.length - 1];
+  const busy = turn !== null && (last?.status === "running" || last?.status === "");
+  return (
+    <details className="group/steps mb-2 text-[13px] text-muted" open={open} onToggle={(e) => onToggle(e.currentTarget.open)} data-tools>
+      <summary className="tap -ml-2 inline-flex max-w-full items-center gap-2 rounded-lg px-2 py-1 hover:bg-raised">
+        <span className={cx("inline-flex", busy && "breathe")}><Icon name="tool" size={14} /></span>
+        <span className="truncate">{text}</span>
+        <span className="inline-flex transition-transform group-open/steps:rotate-180"><Icon name="chevron" size={14} /></span>
+      </summary>
+      <ul className="ml-1 mt-1 grid gap-1 border-0 border-l border-solid border-line pl-3">
+        {tools.map((t) => (
+          <li key={t.seq} title={t.tool} className={cx("text-[12.5px] wrap-anywhere", t.status === "failed" && "text-red", (t.status === "running" || !t.status) && "text-fg-2")}>{t.label}</li>
+        ))}
+      </ul>
+      {open && turn && <LiveTranscript turn={turn} />}
+    </details>
+  );
+}
+
+/** LiveTranscript is the running turn's agent's own transcript, as its page shows it. */
+function LiveTranscript({ turn }: { turn: BotStreamTurn }): ReactNode {
+  const blocks = useApp((s) => {
+    const t = Object.values(s.threads).find((x) => x.transcript.agentId !== "" && x.transcript.agentId === turn.agentId);
+    return t?.transcript.blocks;
+  });
+  if (!turn.agentUrl) return null;
+  return (
+    <div className="mt-2 pl-1" data-live-transcript>
+      {blocks && blocks.length > 0 && (
+        <div className="max-h-52 overflow-y-auto border-0 border-l border-solid border-line pl-3 text-[12.5px]">
+          {blocks.map((b) => <Html key={b.seq} html={b.html} />)}
+        </div>
+      )}
+      <a className="mt-1 inline-block text-muted underline" href={turn.agentUrl} target="_blank" rel="noopener">Open the live transcript</a>
+    </div>
+  );
+}
+
+function author(m: BotStreamMessage): string {
+  if (m.role === "user") return { external_untrusted: "agent", bot: "Chief of Staff" }[m.originClass] ?? "";
+  return m.role === "bot" && m.originClass === "routine" ? "Routine" : "";
+}
+
+function Meta({ m, agentUrl }: { m: BotStreamMessage; agentUrl: string }): ReactNode {
+  const who = author(m);
+  return (
+    <div className={cx("mt-1 flex min-h-[1.1rem] items-center gap-2 text-xs text-muted", !who && "opacity-0 transition-opacity group-hover/msg:opacity-100 group-focus-within/msg:opacity-100 [@media(hover:none)]:opacity-85",
+      m.role === "user" && "justify-end")}>
+      {who && <span className="font-medium">{who}</span>}
+      <Time at={m.createdAt} />
+      {agentUrl && <a data-transcript className="text-muted hover:text-fg hover:underline" href={agentUrl} target="_blank" rel="noopener">Transcript</a>}
+    </div>
+  );
+}
+
+/** BotReply is a bot's reply, live (turn) or posted (message). */
+function BotReply(props: { message: BotStreamMessage | null; turn: BotStreamTurn | null; html: string; tools: BotStreamTool[]; agentUrl: string; send: (text: string) => Promise<void> }): ReactNode {
+  const [open, setOpen] = useState(false); // steps the reader opened stay open as they change
+  const { message, turn, html } = props;
+  return (
+    <>
+      <Steps tools={props.tools} turn={turn} open={open} onToggle={setOpen} />
+      {html ? <Html html={html} className="text-base" /> : <p className="breathe text-[15px] text-muted">Thinking…</p>}
+      {message?.cards?.map((c) => c.appUrl && <McpApp key={c.id} card={c} send={props.send} />)}
+      {message ? <Meta m={message} agentUrl={props.agentUrl} /> : <div className="mt-1 min-h-[1.1rem]" />}
+    </>
+  );
+}
+
+function OutState({ out }: { out: OutMessage }): ReactNode {
+  const engine = useEngine();
+  if (out.status !== "failed") {
+    const text = { uploading: "Uploading…", sending: "Sending…", sent: "Sent" }[out.status];
+    return <div className="mt-1 min-h-[1.1rem] text-right text-xs text-muted" data-out={out.status}>{text}</div>;
+  }
+  const act = "tap rounded-md px-1.5 font-medium text-fg underline underline-offset-2";
+  const edit = (): void => {
+    const words = engine.outbox.discard(out.clientId);
+    window.dispatchEvent(new CustomEvent("bots-next:edit", { detail: { threadId: out.threadId, text: words } }));
+  };
+  return (
+    <div className="mt-1 flex flex-wrap items-center justify-end gap-x-1 text-xs text-red" role="alert" data-out="failed">
+      <span>Not sent. {out.error}{out.lostFiles && " Attach its files again."}</span>
+      {!out.lostFiles && <button type="button" className={act} onClick={() => engine.outbox.retry(out.clientId)}>Retry</button>}
+      <button type="button" className={act} onClick={edit}>Edit</button>
+      <button type="button" className={act} onClick={() => engine.outbox.discard(out.clientId)}>Discard</button>
+    </div>
+  );
+}
+
+function UserMessage({ message, out }: { message: BotStreamMessage | null; out: OutMessage | null }): ReactNode {
+  const bubble = "rounded-[20px] bg-raised px-4 py-2.5 text-[15px] leading-normal";
+  return (
+    <>
+      {message ? <Html html={message.html} className={bubble} /> : (
+        <div className={cx("prose whitespace-pre-wrap", bubble)}>
+          {out?.text}
+          {out?.files.map((f, i) => <div key={i} className="text-[12.5px] text-muted">{f}</div>)}
+        </div>
+      )}
+      {message ? <Meta m={message} agentUrl="" /> : out && <OutState out={out} />}
+    </>
+  );
+}
+
+/** TurnFailed says a turn ended without a reply. onRetry shows its Retry, for when the API can run a turn again. */
+function TurnFailed({ turn, onRetry }: { turn: BotStreamTurn; onRetry?: () => void }): ReactNode {
+  return (
+    <div className="rounded-xl bg-red-bg px-4 py-2.5 text-[13.5px] text-red" role="status" data-turn-failed={turn.id}>
+      <strong className="font-semibold">This turn failed.</strong> <span className="wrap-anywhere">{turn.error}</span>
+      <span className="ml-2 inline-flex gap-2">
+        {onRetry && <button type="button" className="tap font-medium underline" onClick={onRetry}>Retry</button>}
+        {turn.agentUrl && <a className="text-red underline" href={turn.agentUrl} target="_blank" rel="noopener">Transcript</a>}
+      </span>
+    </div>
+  );
+}
+
+export const Row = memo(function Row({ item, send }: { item: ChatItem; send: (text: string) => Promise<void> }): ReactNode {
+  const role = item.kind === "message" ? item.message.role : item.kind === "out" ? "user" : "bot";
+  const id = item.kind === "message" ? item.message.id : undefined;
+  const turn = item.kind === "message" ? item.message.turnId : item.kind === "out" ? undefined : item.turn.id;
+  let body: ReactNode;
+  if (item.kind === "failed") body = <TurnFailed turn={item.turn} />;
+  else if (role === "user") body = <UserMessage message={item.kind === "message" ? item.message : null} out={item.kind === "out" ? item.out : null} />;
+  else if (role === "bot") {
+    body = item.kind === "message"
+      ? <BotReply message={item.message} turn={null} html={item.message.html} tools={item.tools} agentUrl={item.agentUrl} send={send} />
+      : item.kind === "live" && <BotReply message={null} turn={item.turn} html={item.activity?.html ?? ""} tools={item.activity?.tools ?? []} agentUrl="" send={send} />;
+  } else if (item.kind === "message") body = <Html html={item.message.html} className="text-center text-[13px] text-muted" />;
+  return (
+    <article data-key={item.key} data-role={role} data-kind={item.kind} data-message-id={id} data-turn-id={turn || undefined}
+      className={cx("group/msg relative min-w-0 max-w-full", role === "user" ? "max-w-[85%] self-end md:max-w-[72%]" : role === "bot" ? "self-stretch" : "max-w-[34rem] self-center")}>
+      {body}
+    </article>
+  );
+}, (a, b) => a.send === b.send && sameItem(a.item, b.item));
+
+function sameItem(a: ChatItem, b: ChatItem): boolean {
+  if (a.kind === "message" && b.kind === "message") return a.message === b.message && a.agentUrl === b.agentUrl && (a.tools === b.tools || (!a.tools.length && !b.tools.length));
+  if (a.kind === "out" && b.kind === "out") return a.out === b.out;
+  if (a.kind === "live" && b.kind === "live") return a.activity === b.activity && a.turn.id === b.turn.id && a.turn.agentUrl === b.turn.agentUrl;
+  return a.kind === "failed" && b.kind === "failed" && a.turn.error === b.turn.error && a.turn.agentUrl === b.turn.agentUrl;
+}

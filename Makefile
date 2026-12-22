@@ -135,7 +135,7 @@ JS_RUNTIME := $(or $(BUN),$(shell command -v node 2>/dev/null))
 
 # Skipped when no TypeScript/JavaScript input changed since a passing run (scripts/skip-unchanged);
 # CI and make test-full always run it.
-TYPECHECK_INPUTS := ':(glob)internal/web/**/*.js' ':(glob)internal/web/**/*.ts' ':(glob)internal/web/**/*.mjs' \
+TYPECHECK_INPUTS := ':(glob)internal/web/**/*.js' ':(glob)internal/web/**/*.ts' ':(glob)internal/web/**/*.tsx' ':(glob)internal/web/**/*.mjs' \
 	':(glob)tsconfig*.json' internal/web/typecheck-baseline.json scripts/typecheck.mjs package.json bun.lock
 TYPECHECK_CMD := scripts/skip-unchanged typecheck $(TYPECHECK_INPUTS) --file node_modules/typescript/package.json -- $(JS_RUNTIME) scripts/typecheck.mjs
 

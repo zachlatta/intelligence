@@ -86,6 +86,11 @@ var apiTypeRegistry = []tsNamedType{
 	{tsName: "BotGateTestRequest", goType: reflect.TypeFor[botGateTestRequest]()},
 	{tsName: "BotGateTest", goType: reflect.TypeFor[bot.GateTest]()},
 	{tsName: "BotReadResponse", goType: reflect.TypeFor[botReadResponse]()},
+	{tsName: "BotRosterRow", goType: reflect.TypeFor[botRosterRow]()},
+	{tsName: "BotStreamBeat", goType: reflect.TypeFor[botStreamBeat]()},
+	{tsName: "BotRoster", goType: reflect.TypeFor[botRoster]()},
+	{tsName: "BotsNextPreset", goType: reflect.TypeFor[botsNextPreset]()},
+	{tsName: "BotsNextBoot", goType: reflect.TypeFor[botsNextBoot]()},
 	{tsName: "BotStreamState", goType: reflect.TypeFor[botStreamState]()},
 	{tsName: "BotStreamGoal", goType: reflect.TypeFor[botStreamGoal]()},
 	{tsName: "BotGoal", goType: reflect.TypeFor[bot.Goal]()},
@@ -133,6 +138,15 @@ var apiSSEStreams = []tsSSEStreamSpec{
 			{eventName: "blocks", dataType: "RunStreamBlocks"},
 			{eventName: "activity", dataType: "BotStreamActivity"},
 			{eventName: "ready", dataType: "BotStreamState"},
+		},
+	},
+	{
+		unionName: "BotRosterSSEEvent",
+		mapName:   "BotRosterSSEEventMap",
+		variants: []tsSSEVariant{
+			{eventName: "roster", dataType: "BotRoster"},
+			{eventName: "ready", dataType: "BotStreamBeat"},
+			{eventName: "ping", dataType: "BotStreamBeat"},
 		},
 	},
 	{

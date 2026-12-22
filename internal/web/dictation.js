@@ -16,6 +16,8 @@
 //   active()  optional: whether keyboard shortcuts should act on this box (e.g. an open dialog)
 //   insertOnly optional: always put the words in at the cursor and never send, even into an empty
 //             box (a form that saves only on its own button, like a schedule's edit form)
+// It answers { stop, destroy }, for a page whose boxes come and go: stop() ends a session that is
+// listening and keeps its words in the box, and destroy() also removes the bar and every listener.
 //   large     optional: a composer-wide action bar instead of the small row: Cancel (X) on
 //             the left, an elapsed mm:ss timer and a microphone level meter in the middle, Edit
 //             (pencil) and Send (arrow) on the right. It always offers Edit and Send, even over a
@@ -300,7 +302,7 @@ window.dictation = ({ text, tokenPath, mic, row, label, send = () => {}, warn, a
     if (session) finish(session, a === 'send' && session.mode === 'append' ? 'done' : a);
   });
   // capture, so these win over the page's own keys while dictating
-  document.addEventListener('keydown', e => {
+  const onKey = e => {
     if (!active()) return;
     if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'd') {
       e.preventDefault(); e.stopImmediatePropagation(); toggle(); return;
@@ -308,5 +310,17 @@ window.dictation = ({ text, tokenPath, mic, row, label, send = () => {}, warn, a
     if ((!session && !failed) || e.isComposing) return;
     if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); if (session) finish(session, 'cancel'); else closeFailed(); }
     else if (e.key === 'Enter') { e.preventDefault(); e.stopImmediatePropagation(); toggle(); }
-  }, true);
+  };
+  document.addEventListener('keydown', onKey, true);
+  const stop = () => { if (session) finish(session, 'edit'); else if (failed) closeFailed(); };
+  return {
+    stop,
+    destroy() {
+      stop();
+      stopTicker();
+      document.removeEventListener('keydown', onKey, true);
+      mic.removeEventListener('click', toggle);
+      bar.remove();
+    },
+  };
 };

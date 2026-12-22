@@ -1,0 +1,140 @@
+/* The new Bots app's style sheet. scripts/build-web.mjs compiles it with Tailwind to
+   dist/bots_next.css, which only /bots-next loads.
+
+   Tailwind's reset is not imported, and its utilities are generated inside #bots-next, so neither
+   reaches the shared top bar or another page. Inside it they also outrank ui.css's element rules,
+   whose controls (.btn, inputs, .badge) the app reuses. Colours and type are ui.css's variables. */
+@layer theme, base;
+@import "tailwindcss/theme.css" theme(reference);
+
+@theme inline {
+  --color-*: initial;
+  --color-transparent: transparent;
+  --color-current: currentColor;
+  --color-white: #fff;
+  --color-bg: var(--bg);
+  --color-subtle: var(--bg-subtle);
+  --color-raised: var(--bg-muted);
+  --color-panel: var(--panel);
+  --color-line: var(--line);
+  --color-line-strong: var(--line-strong);
+  --color-fg: var(--fg);
+  --color-fg-2: var(--fg-2);
+  --color-muted: var(--muted);
+  --color-faint: var(--faint);
+  --color-accent: var(--accent);
+  --color-on-accent: var(--panel);
+  --color-link: var(--link);
+  --color-green: var(--green);
+  --color-green-bg: var(--green-bg);
+  --color-orange: var(--orange);
+  --color-orange-bg: var(--orange-bg);
+  --color-red: var(--red);
+  --color-red-bg: var(--red-bg);
+  --font-sans: var(--font);
+  --font-mono: var(--mono);
+  --shadow-*: initial;
+  --shadow-sm: var(--shadow);
+  --shadow-md: var(--shadow-md);
+}
+
+/* The page: exactly the part of the screen the keyboard leaves (viewport.ts keeps --app-top and
+   --app-height), so the composer is always above it and the page itself never scrolls. */
+html.bots-next { overflow: hidden; overscroll-behavior: none; }
+body.bots-next-body { position: fixed; inset: var(--app-top, 0px) 0 auto 0; height: var(--app-height, 100dvh); display: flex; flex-direction: column; overflow: hidden; }
+#bots-next { position: relative; flex: 1; min-height: 0; color: var(--fg); font-family: var(--font); }
+
+/* The page switcher is a round button in the roster's corner, and a regular bar in an installed window's title bar. */
+@media not (display-mode: window-controls-overlay) {
+  .bots-next-body > .topbar { position: absolute; top: env(safe-area-inset-top, 0px); left: 0; z-index: 45; min-height: 0; background: none; border: 0; backdrop-filter: none; -webkit-backdrop-filter: none; }
+  .bots-next-body > .topbar .topbar-inner { min-height: 0; max-width: none; margin: 0; padding: 10px 0 0 12px; }
+  .bots-next-body .nav-sw-btn { position: relative; width: 36px; height: 36px; padding: 0; justify-content: center; border: 0; border-radius: 50%; background: var(--bg-muted); }
+  .bots-next-body .nav-sw-label, .bots-next-body .nav-sw-caret { display: none; }
+  .bots-next-body .nav-sw-badge { position: absolute; top: -3px; right: -5px; }
+  .bots-next-body .nav-sw-badge.bots { top: auto; bottom: -3px; }
+  .bots-next-body .nav-sw-dot { position: absolute; top: 1px; left: 1px; }
+  @media (pointer: coarse) { .bots-next-body .nav-sw-btn { width: 44px; height: 44px; } }
+  @media (max-width: 767.98px) { .bots-next-body[data-view="chat"] > .topbar { display: none; } }
+}
+
+#bots-next {
+  /* The little of a reset the app needs. */
+  [hidden] { display: none !important; }
+  button { font: inherit; color: inherit; letter-spacing: inherit; }
+  button:not(.btn, .dbtn) { margin: 0; padding: 0; border: 0; background: none; cursor: pointer; text-align: inherit; }
+  button:disabled { cursor: default; }
+  h1, h2, h3, p, ul, figure { margin: 0; }
+  ul { padding: 0; list-style: none; }
+  svg { flex: none; }
+  summary { cursor: pointer; list-style: none; }
+  summary::-webkit-details-marker { display: none; }
+  a:hover { text-decoration: none; }
+  dialog { color: inherit; border: 0; padding: 0; margin: 0; max-width: none; max-height: none; }
+  dialog::backdrop { background: rgba(0, 0, 0, .35); }
+  label { margin: 0 0 .3rem; }
+  label.check { margin: 0; }
+  button, a, input, select, textarea, summary { touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
+
+  @media (pointer: coarse) {
+    input:not([type=checkbox], [type=radio]), select, textarea { font-size: 16px; min-height: 44px; } /* below 16px iOS zooms in */
+    .btn, .tap { min-height: 44px; }
+    label.check { min-height: 44px; }
+  }
+
+  .tone-0 { --tone: linear-gradient(140deg, #6e56cf, #9b87f5); } .tone-1 { --tone: linear-gradient(140deg, #0b84e8, #5cb8f5); }
+  .tone-2 { --tone: linear-gradient(140deg, #0f9a8a, #4fc7ae); } .tone-3 { --tone: linear-gradient(140deg, #d93b63, #f2809a); }
+  .tone-4 { --tone: linear-gradient(140deg, #ee6a1a, #fdaa5e); } .tone-5 { --tone: linear-gradient(140deg, #2b9a62, #66c592); }
+  .tone-6 { --tone: linear-gradient(140deg, #c43c94, #e27fc7); } .tone-7 { --tone: linear-gradient(140deg, #3d5fd9, #8aa2ff); }
+  .avatar { background: var(--tone, var(--muted)); }
+
+  .breathe { animation: bots-next-breathe 1.8s ease-in-out infinite; }
+
+  /* A chat scrolls only as scroll.ts says. */
+  .chat-scroll { overflow-y: auto; overflow-x: hidden; overflow-anchor: none; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
+
+  /* Message and page HTML, rendered by the server. */
+  .prose { min-width: 0; overflow-wrap: anywhere; line-height: 1.6;
+    > :first-child { margin-top: 0; }
+    > :last-child { margin-bottom: 0; }
+    p, ul, ol { margin: .75em 0; }
+    ul, ol { padding-left: 1.4em; }
+    ul { list-style: disc; } ol { list-style: decimal; }
+    li { margin: .3em 0; }
+    li > p { margin: .3em 0; }
+    li:has(> input[type=checkbox]) { list-style: none; }
+    input[type=checkbox] { display: inline-block; width: 1em; height: 1em; min-height: 0; margin: 0 .4em 0 -1.4em; vertical-align: -.1em; }
+    h1, h2, h3, h4 { margin: 1.4em 0 .5em; font-weight: 650; line-height: 1.3; }
+    h1 { font-size: 1.3em; } h2 { font-size: 1.18em; } h3, h4 { font-size: 1.05em; }
+    a { color: var(--fg); text-decoration: underline; text-decoration-color: var(--line-strong); text-underline-offset: 3px; }
+    a:hover { text-decoration-color: currentColor; }
+    code { padding: .12em .38em; border-radius: 6px; background: var(--bg-muted); font-size: .86em; }
+    pre { position: relative; margin: 1em 0; padding: .85rem 1rem; border: 1px solid var(--line); border-radius: 12px; background: var(--bg-subtle); overflow-x: auto; font-size: 13.5px; line-height: 1.55; }
+    pre code { padding: 0; background: none; font-size: inherit; }
+    table { display: block; width: max-content; max-width: 100%; overflow-x: auto; margin: 1em 0; border-collapse: collapse; font-size: 14px; }
+    th, td { padding: .45rem .75rem; border: 0; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+    th { background: none; color: var(--muted); font-weight: 600; font-size: 12.5px; }
+    blockquote { margin: 1em 0; padding-left: .9rem; border-left: 2px solid var(--line-strong); color: var(--fg-2); }
+    hr { border: 0; border-top: 1px solid var(--line); margin: 1.5em 0; }
+    img { max-width: 100%; border-radius: 10px; }
+  }
+  .code-copy { position: absolute; top: 6px; right: 6px; padding: .2rem .55rem; border: 1px solid var(--line); border-radius: 7px; background: var(--panel); color: var(--muted); font-size: 11.5px; opacity: 0; transition: opacity .12s; }
+  pre:hover > .code-copy, .code-copy:focus-visible, .code-copy.done { opacity: 1; }
+  @media (hover: none) { .code-copy { opacity: 1; min-height: 32px; } }
+  .bot-attachment { display: inline-flex; flex-direction: column; gap: .25rem; max-width: 100%; margin: .15rem 0; font-size: 12.5px; color: var(--muted); }
+  .bot-attachment img { display: block; max-height: 18rem; max-width: min(100%, 22rem); object-fit: contain; }
+  .bot-attachment button { color: var(--link); text-decoration: underline; text-underline-offset: 3px; }
+  .bot-mcp-card { margin-top: .75rem; }
+  .mcp-app-frame { display: block; width: 100%; height: 160px; border: 1px solid var(--line); border-radius: 14px; background: var(--panel); }
+
+  /* Dictation's bar (dictation.js) takes the composer's button row. */
+  .dictation.large { border: 0; padding: 2px 4px; flex: 1 0 100%; }
+  .dictation.large .dbtn.dsend { color: var(--panel); }
+  .composer-text { width: 100%; min-height: 0; max-height: 11rem; margin: 0; padding: 9px 6px; border: 0; background: none; box-shadow: none; resize: none; color: var(--fg); font-size: 16px; line-height: 1.4; }
+  .composer-text:focus, .composer-text.listening, .composer-text.listening:focus { border: 0; box-shadow: none; outline: none; }
+  .composer-text::placeholder { color: var(--muted); white-space: nowrap; text-overflow: ellipsis; }
+
+  @tailwind utilities;
+}
+
+@keyframes bots-next-breathe { 50% { opacity: .5; } }
+@media (prefers-reduced-motion: reduce) { #bots-next .breathe { animation: none; } }

@@ -281,6 +281,7 @@ export interface BotMessage {
   author: string;
   body: string;
   turnId?: string;
+  clientMessageId?: string;
   createdAt: string;
 }
 
@@ -341,6 +342,7 @@ export interface BotThreadRequest {
 export interface BotMessageRequest {
   text: string;
   threadId: string;
+  clientMessageId?: string;
 }
 
 export interface BotFileRequest {
@@ -376,6 +378,54 @@ export interface BotReadResponse {
   lastReadMessageId: number;
 }
 
+export interface BotRosterRow {
+  id: string;
+  slug: string;
+  name: string;
+  avatar: string;
+  tone: number;
+  role: string;
+  status: string;
+  archived: boolean;
+  primary: boolean;
+  label: string;
+  unread: number;
+  preview: string;
+  lastMessageRole: string;
+  lastMessageAt?: string | null;
+  goalTitle: string;
+  goalStatus: string;
+  openGoals: number;
+  model: string;
+  modelIsGroup: boolean;
+  host: string;
+  defaultThreadId: string;
+}
+
+export interface BotStreamBeat {
+  at: number;
+}
+
+export interface BotRoster {
+  bots: BotRosterRow[];
+}
+
+export interface BotsNextPreset {
+  key: string;
+  label: string;
+  template: string;
+  emoji: string;
+  role: string;
+}
+
+export interface BotsNextBoot {
+  version: string;
+  roster: BotRoster;
+  presets: BotsNextPreset[];
+  dictation: string;
+  pingMs: number;
+}
+
 export interface BotStreamState {
   botId: string;
   slug: string;
@@ -390,11 +440,13 @@ export interface BotStreamState {
   agentStatus: string;
   agentUrl: string;
   activeGoal?: BotStreamGoal | null;
+  goals?: BotStreamGoal[];
   openGoals: number;
 }
 
 export interface BotStreamGoal {
   id: string;
+  threadId: string;
   title: string;
   status: string;
   roundCount: number;
@@ -452,6 +504,7 @@ export interface BotStreamMessage {
   body: string;
   html: string;
   turnId: string;
+  clientMessageId?: string;
   cards?: BotStreamCard[];
   createdAt: string;
 }
@@ -722,6 +775,17 @@ export type BotSSEEvent =
   | { type: "blocks"; data: RunStreamBlocks; lastEventId: string }
   | { type: "activity"; data: BotStreamActivity; lastEventId: string }
   | { type: "ready"; data: BotStreamState; lastEventId: string };
+
+export interface BotRosterSSEEventMap {
+  roster: BotRoster;
+  ready: BotStreamBeat;
+  ping: BotStreamBeat;
+}
+
+export type BotRosterSSEEvent =
+  | { type: "roster"; data: BotRoster; lastEventId: string }
+  | { type: "ready"; data: BotStreamBeat; lastEventId: string }
+  | { type: "ping"; data: BotStreamBeat; lastEventId: string };
 
 export interface RunSSEEventMap {
   run: RunStreamRun;

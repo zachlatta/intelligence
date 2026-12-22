@@ -71,9 +71,12 @@ type botThreadRequest struct {
 }
 
 // botMessageRequest is POST /api/bots/{id}/messages; an empty threadId is the default thread.
+// clientMessageId is the sender's own id for the message: sending it again answers with the
+// message already posted.
 type botMessageRequest struct {
-	Text     string `json:"text"`
-	ThreadID string `json:"threadId"`
+	Text            string `json:"text"`
+	ThreadID        string `json:"threadId"`
+	ClientMessageID string `json:"clientMessageId,omitempty"`
 }
 
 // botFileRequest is PUT /api/bots/{id}/files: expectSha256 is the content's SHA-256 the writer
@@ -277,9 +280,13 @@ func (a *app) postBotMessage(account int64, actor bot.Actor) http.HandlerFunc {
 		if !decodeBot(w, r, &req) {
 			return
 		}
-		m, err := a.bots.PostMessage(r.Context(), account, actor, r.PathValue("id"), req.ThreadID, req.Text)
+		m, created, err := a.bots.PostMessageOnce(r.Context(), account, actor, r.PathValue("id"), req.ThreadID, req.Text, req.ClientMessageID)
 		if err != nil {
 			botAnswer(w, err)
+			return
+		}
+		if !created { // a retry of a message it already has
+			botJSON(w, http.StatusOK, m)
 			return
 		}
 		a.botEngine.Kick() // start its turn now, not at the next tick

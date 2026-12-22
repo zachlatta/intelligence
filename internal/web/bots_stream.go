@@ -32,6 +32,7 @@ const botStreamTail = 100
 // botStreamState so the chat's Goal Strip updates live over SSE.
 type botStreamGoal struct {
 	ID            string `json:"id"`
+	ThreadID      string `json:"threadId"` // the thread its rounds run in
 	Title         string `json:"title"`
 	Status        string `json:"status"`
 	RoundCount    int    `json:"roundCount"`
@@ -45,35 +46,38 @@ type botStreamGoal struct {
 // botStreamState is "bot": the bot's turn state, first and whenever it changes. Label is what the
 // page says it is doing: Idle, Queued or Running (Paused while the bot is paused and idle).
 type botStreamState struct {
-	BotID            string         `json:"botId"`
-	Slug             string         `json:"slug"`
-	ThreadID         string         `json:"threadId"`
-	Status           string         `json:"status"` // the bot's: active, paused or archived
-	Label            string         `json:"label"`
-	QueuedTurns      int            `json:"queuedTurns"`
-	ActiveTurnID     string         `json:"activeTurnId"`
-	ActiveTurnStatus string         `json:"activeTurnStatus"`
-	Host             string         `json:"host"`        // the active turn's host
-	AgentID          string         `json:"agentId"`     // the active turn's agent, once known
-	AgentStatus      string         `json:"agentStatus"` // that agent's Paseo status (running: it is working)
-	AgentURL         string         `json:"agentUrl"`    // its live transcript page
-	ActiveGoal       *botStreamGoal `json:"activeGoal,omitempty"`
-	OpenGoals        int            `json:"openGoals"`
+	BotID            string          `json:"botId"`
+	Slug             string          `json:"slug"`
+	ThreadID         string          `json:"threadId"`
+	Status           string          `json:"status"` // the bot's: active, paused or archived
+	Label            string          `json:"label"`
+	QueuedTurns      int             `json:"queuedTurns"`
+	ActiveTurnID     string          `json:"activeTurnId"`
+	ActiveTurnStatus string          `json:"activeTurnStatus"`
+	Host             string          `json:"host"`        // the active turn's host
+	AgentID          string          `json:"agentId"`     // the active turn's agent, once known
+	AgentStatus      string          `json:"agentStatus"` // that agent's Paseo status (running: it is working)
+	AgentURL         string          `json:"agentUrl"`    // its live transcript page
+	ActiveGoal       *botStreamGoal  `json:"activeGoal,omitempty"`
+	Goals            []botStreamGoal `json:"goals,omitempty"` // every live goal, each with its thread; activeGoal is the first
+	OpenGoals        int             `json:"openGoals"`
 }
 
 // botStreamMessage is "message": one of the thread's messages, oldest first, with its Markdown
 // rendered (raw HTML shown as text). Its event id resumes the stream after it.
 type botStreamMessage struct {
-	ID          int64           `json:"id"`
-	ThreadID    string          `json:"threadId"`
-	Role        string          `json:"role"` // user, bot or system
-	OriginClass string          `json:"originClass"`
-	Author      string          `json:"author"`
-	Body        string          `json:"body"`
-	HTML        string          `json:"html"`
-	TurnID      string          `json:"turnId"`
-	Cards       []botStreamCard `json:"cards,omitempty"`
-	CreatedAt   time.Time       `json:"createdAt" tstype:"string"`
+	ID          int64  `json:"id"`
+	ThreadID    string `json:"threadId"`
+	Role        string `json:"role"` // user, bot or system
+	OriginClass string `json:"originClass"`
+	Author      string `json:"author"`
+	Body        string `json:"body"`
+	HTML        string `json:"html"`
+	TurnID      string `json:"turnId"`
+	// ClientMessageID is the sending client's own id for it, so a page matches the message it sent.
+	ClientMessageID string          `json:"clientMessageId,omitempty"`
+	Cards           []botStreamCard `json:"cards,omitempty"`
+	CreatedAt       time.Time       `json:"createdAt" tstype:"string"`
 }
 
 // botStreamTurn is one of the thread's turns, as "turns" lists them.
@@ -301,15 +305,21 @@ func readBotStreamState(ctx context.Context, v viewer, ref botRef) (botStreamSta
 	if st.Host != "" && st.AgentID != "" {
 		st.AgentURL = "/hosts/" + st.Host + "/agents/" + st.AgentID
 	}
-	var g botStreamGoal
-	gerr := v.pool.QueryRow(ctx, `SELECT id::text, title, status, round_count, max_rounds, elapsed_ms, tokens_used, last_progress, blocked_reason
+	rows, err := v.pool.Query(ctx, `SELECT id::text, thread_id::text, title, status, round_count, max_rounds, elapsed_ms, tokens_used, last_progress, blocked_reason
 		FROM bot_goals WHERE bot_id = $1::uuid AND status IN ('active', 'auditing', 'needs_input')
-		ORDER BY CASE WHEN status IN ('active', 'auditing') THEN 0 ELSE 1 END, updated_at DESC LIMIT 1`, ref.ID).
-		Scan(&g.ID, &g.Title, &g.Status, &g.RoundCount, &g.MaxRounds, &g.ElapsedMs, &g.TokensUsed, &g.LastProgress, &g.BlockedReason)
-	if gerr == nil {
-		st.ActiveGoal = &g
-	} else if !errors.Is(gerr, pgx.ErrNoRows) {
-		return st, gerr
+		ORDER BY CASE WHEN status IN ('active', 'auditing') THEN 0 ELSE 1 END, updated_at DESC LIMIT 50`, ref.ID)
+	if err != nil {
+		return st, err
+	}
+	st.Goals, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (botStreamGoal, error) {
+		var g botStreamGoal
+		return g, r.Scan(&g.ID, &g.ThreadID, &g.Title, &g.Status, &g.RoundCount, &g.MaxRounds, &g.ElapsedMs, &g.TokensUsed, &g.LastProgress, &g.BlockedReason)
+	})
+	if err != nil {
+		return st, err
+	}
+	if len(st.Goals) > 0 {
+		st.ActiveGoal = &st.Goals[0]
 	}
 	return st, nil
 }
@@ -334,14 +344,14 @@ func botTurnLabel(status, activeTurn string, queued int64) string {
 // positive id, else its newest limit, with their attachments rendered and their cards hydrated.
 func (a *app) readBotMessages(ctx context.Context, r *http.Request, v viewer, thread string, after int64, limit int) ([]botStreamMessage, error) {
 	rows, err := v.pool.Query(ctx, `SELECT * FROM (
-			SELECT id, thread_id::text, role, origin_class, author, body, coalesce(turn_id::text, ''), created_at FROM bot_messages
+			SELECT id, thread_id::text, role, origin_class, author, body, coalesce(turn_id::text, ''), coalesce(client_message_id, ''), created_at FROM bot_messages
 			WHERE thread_id = $1 AND id > $2 ORDER BY id DESC LIMIT $3) m ORDER BY id`, thread, after, limit)
 	if err != nil {
 		return nil, err
 	}
 	msgs, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (botStreamMessage, error) {
 		var m botStreamMessage
-		if err := r.Scan(&m.ID, &m.ThreadID, &m.Role, &m.OriginClass, &m.Author, &m.Body, &m.TurnID, &m.CreatedAt); err != nil {
+		if err := r.Scan(&m.ID, &m.ThreadID, &m.Role, &m.OriginClass, &m.Author, &m.Body, &m.TurnID, &m.ClientMessageID, &m.CreatedAt); err != nil {
 			return m, err
 		}
 		m.CreatedAt = m.CreatedAt.UTC()
@@ -461,6 +471,8 @@ func readBotTurns(ctx context.Context, v viewer, thread string, limit int) ([]bo
 //     turn's first entry (at most its last runStreamTail), then its tail whenever it changes;
 //   - activity: the running turn's live reply and latest tool calls (botStreamActivity) whenever
 //     they change, and an empty one when the turn ends;
+//   - cards: a message's MCP App cards captured after it was sent (botStreamMessageCards); with
+//     ?cards=all, also those of recent messages it does not resend, for a page that was away;
 //   - ready, once the above have been sent; then the same events as things change.
 //
 // Every event that moves the stream on carries an id; a client that reconnects with it as
@@ -496,7 +508,8 @@ func (a *app) botPageStream(v viewer) http.HandlerFunc {
 		w.Header().Set("X-Accel-Buffering", "no")
 		w.WriteHeader(http.StatusOK)
 
-		s := &botPageStreamer{a: a, v: v, r: r, w: w, flusher: flusher, ctx: ctx, ref: ref, cursor: cursor, wake: make(chan struct{}, 1), cardKeys: map[int64]string{}}
+		s := &botPageStreamer{a: a, v: v, r: r, w: w, flusher: flusher, ctx: ctx, ref: ref, cursor: cursor, wake: make(chan struct{}, 1), cardKeys: map[int64]string{},
+			allCards: r.URL.Query().Get("cards") == "all"}
 		defer s.unfollow()
 		if err := s.refresh(true); err != nil {
 			s.fail(err)
@@ -560,6 +573,7 @@ type botPageStreamer struct {
 	sent     bool // state was sent
 	turns    []botStreamTurn
 	cardKeys map[int64]string // messageID -> fingerprint of card IDs already sent
+	allCards bool             // ?cards=all: the first refresh sends the recent cards too
 
 	// the running turn's agent it follows: its host's agents topic, and its transcript
 	host, agent string
@@ -662,7 +676,7 @@ func (s *botPageStreamer) refreshCards(first bool) error {
 			continue
 		}
 		s.cardKeys[id] = fp
-		if first {
+		if first && !s.allCards {
 			continue // initial load already rendered these cards on the page
 		}
 		if err := s.send("cards", "", botStreamMessageCards{MessageID: id, Cards: cards}); err != nil {
@@ -684,13 +698,7 @@ func sameBotStreamState(a, b botStreamState) bool {
 		a.AgentStatus != b.AgentStatus || a.AgentURL != b.AgentURL || a.OpenGoals != b.OpenGoals {
 		return false
 	}
-	if a.ActiveGoal == nil && b.ActiveGoal == nil {
-		return true
-	}
-	if a.ActiveGoal == nil || b.ActiveGoal == nil {
-		return false
-	}
-	return *a.ActiveGoal == *b.ActiveGoal
+	return slices.Equal(a.Goals, b.Goals) // activeGoal is their first
 }
 
 // sendState sends the bot's state when it changed (or was never sent).

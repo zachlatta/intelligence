@@ -1,0 +1,162 @@
+// Files in messages: an [attachment:<id>] reference arrives as a .bot-attachment the server made
+// (bots_stream.go botMessageHTML). An image shows its preview, opening the whole image; any other
+// file is a button that downloads it, reading its bytes only then. And the files picked to send.
+
+import { querySQLRows, uploadAttachment } from "../api/client";
+import { attachmentDataQuery } from "../bots/logic";
+import type { SendFile } from "./outbox";
+
+export const IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+const MAX_FILES = 8;
+const MAX_FILE = 4 * 1024 * 1024;
+const MAX_TOTAL = 8 * 1024 * 1024;
+export const LIMITS = "up to 8 files, 4 MiB each, 8 MiB total";
+
+type Say = (text: string, warn?: boolean) => void;
+
+// Image previews by attachment id, kept for the visit so a chat shown again does not blink.
+const previews = new Map<string, string>();
+
+async function readFiles(ids: string[]): Promise<Map<string, Blob>> {
+  const out = new Map<string, Blob>();
+  const q = attachmentDataQuery(ids);
+  if (!q) return out;
+  for (const [id, media, b64] of (await querySQLRows(q, { redirectOnUnauthorized: true })) as [string, string, string][]) {
+    const bytes = Uint8Array.from(atob(b64.replace(/\s/g, "")), (c) => c.charCodeAt(0));
+    out.set(id, new Blob([bytes], { type: media }));
+  }
+  return out;
+}
+
+function showImage(chip: HTMLElement, name: string, url: string): void {
+  const a = document.createElement("a");
+  a.href = url;
+  a.target = "_blank";
+  a.rel = "noopener";
+  a.title = `Open ${name}`;
+  const img = document.createElement("img");
+  img.src = url;
+  img.alt = name;
+  a.append(img);
+  const caption = document.createElement("span");
+  caption.textContent = name;
+  chip.replaceChildren(a, caption);
+}
+
+/** showFiles makes the attachments within nodes usable. */
+export async function showFiles(nodes: Iterable<Node>, say: Say): Promise<void> {
+  const waiting: [string, HTMLElement, string][] = [];
+  for (const node of nodes) {
+    if (!(node instanceof HTMLElement)) continue;
+    const chips = [...node.querySelectorAll<HTMLElement>("[data-attachment-id]")];
+    if (node.matches("[data-attachment-id]")) chips.unshift(node);
+    for (const chip of chips) {
+      const id = chip.dataset.attachmentId ?? "";
+      const name = chip.dataset.name || "file";
+      if (IMAGE_TYPES.includes(chip.dataset.mediaType ?? "")) {
+        const known = previews.get(id);
+        if (known) showImage(chip, name, known);
+        else waiting.push([id, chip, name]);
+        continue;
+      }
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = name;
+      b.title = `Download ${name}`;
+      b.addEventListener("click", () => void download(id, name, say));
+      chip.replaceChildren(b);
+    }
+  }
+  if (!waiting.length) return;
+  try {
+    const blobs = await readFiles(waiting.map(([id]) => id));
+    for (const [id, chip, name] of waiting) {
+      const blob = blobs.get(id);
+      if (!blob) continue;
+      const url = previews.get(id) ?? URL.createObjectURL(blob);
+      previews.set(id, url);
+      showImage(chip, name, url);
+    }
+  } catch {
+    // the names stay
+  }
+}
+
+async function download(id: string, name: string, say: Say): Promise<void> {
+  try {
+    const blob = (await readFiles([id])).get(id);
+    if (!blob) throw new Error(`${name} is not available.`);
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = name;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 60_000);
+  } catch (err) {
+    say(err instanceof Error ? err.message : String(err), true);
+  }
+}
+
+/** Picked is a file waiting in a composer. */
+export interface Picked extends SendFile {
+  key: string;
+  size: number;
+  preview: string; // an object URL for an image, else ""
+}
+
+let picks = 0;
+
+function pick(file: File): Picked {
+  const isImage = IMAGE_TYPES.includes(file.type);
+  const preview = isImage ? URL.createObjectURL(file) : "";
+  const name = file.name.trim() || (isImage ? `pasted-image.${file.type.slice(6).replace("jpeg", "jpg")}` : "pasted-file");
+  return {
+    key: `f${++picks}`,
+    name,
+    size: file.size,
+    isImage,
+    preview,
+    reference: "",
+    async upload() {
+      const { reference } = await uploadAttachment({ name, data: await base64(file) }, { redirectOnUnauthorized: true });
+      const id = /[0-9a-f]{8}-[0-9a-f-]{27}/.exec(reference)?.[0];
+      if (id && preview) previews.set(id, preview); // its message shows the same picture at once
+      return reference;
+    },
+  };
+}
+
+function base64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error(`Could not read ${file.name}.`));
+    reader.onload = () => resolve(String(reader.result).split(",")[1] ?? "");
+    reader.readAsDataURL(file);
+  });
+}
+
+/** addFiles is have with what fits of incoming, and whether something did not. */
+export function addFiles(have: Picked[], incoming: Iterable<File>): { files: Picked[]; refused: boolean } {
+  const files = have.slice();
+  let total = files.reduce((n, f) => n + f.size, 0);
+  let refused = false;
+  for (const f of incoming) {
+    if (!f.size || f.size > MAX_FILE || files.length >= MAX_FILES || total + f.size > MAX_TOTAL) {
+      refused = true;
+      continue;
+    }
+    total += f.size;
+    files.push(pick(f));
+  }
+  return { files, refused };
+}
+
+export function dropPick(f: Picked): void {
+  if (f.preview) URL.revokeObjectURL(f.preview);
+}
+
+/** clipboardFiles are the files a paste holds, if any. */
+export function clipboardFiles(d: DataTransfer | null): File[] {
+  if (!d) return [];
+  if (d.files.length) return [...d.files];
+  return [...d.items].filter((i) => i.kind === "file").map((i) => i.getAsFile()).filter((f) => f !== null);
+}

@@ -5,10 +5,12 @@
     "noUncheckedIndexedAccess": true,
     "noImplicitOverride": true,
     "moduleDetection": "force",
-    "allowImportingTsExtensions": true
+    "allowImportingTsExtensions": true,
+    "jsx": "react-jsx"
   },
   "include": [
     "internal/web/ts/**/*.ts",
+    "internal/web/ts/**/*.tsx",
     "internal/web/types/*.d.ts"
   ],
   "exclude": []

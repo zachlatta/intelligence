@@ -1,0 +1,125 @@
+// Small shared pieces: the engine's context, icons, avatars, times, links and dialogs.
+
+import { createContext, useContext, useEffect, useRef, type MouseEvent, type ReactNode } from "react";
+import type { BotRosterRow } from "../api/types.gen";
+import { inboxTime } from "../bots/logic";
+import { Engine, type AppState } from "./engine";
+import { routeURL, type Route } from "./router";
+import { useStore } from "./store";
+
+export const EngineContext = createContext<Engine | null>(null);
+
+export function useEngine(): Engine {
+  const e = useContext(EngineContext);
+  if (!e) throw new Error("no engine");
+  return e;
+}
+
+export function useApp<R>(pick: (s: AppState) => R): R {
+  return useStore(useEngine().store, pick);
+}
+
+export const cx = (...names: (string | false | undefined)[]): string => names.filter(Boolean).join(" ");
+
+const PATHS = {
+  back: "M19 12H5M11 18l-6-6 6-6",
+  chevron: "m6 9 6 6 6-6",
+  close: "M18 6 6 18M6 6l12 12",
+  compose: "M12 20h9M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z",
+  down: "M12 5v14M5 12l7 7 7-7",
+  gear: "M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-2.82 1.18V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 7.18 19.73l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 3.17 14H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.27 7.18l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 10 3.17V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 2.82 1.18l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 20.91 10H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z",
+  mic: "M12 3a3 3 0 0 0-3 3v5a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3M5 11a7 7 0 0 0 14 0M12 18v3",
+  page: "M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8ZM14 3v5h5M9 13h6M9 17h4",
+  panel: "M6 4h12a3 3 0 0 1 3 3v10a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3V7a3 3 0 0 1 3-3M15 4v16",
+  plus: "M12 5v14M5 12h14",
+  search: "M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14m9 16-3.5-3.5",
+  send: "M12 19V5M5 12l7-7 7 7",
+  thread: "M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12Z",
+  tool: "M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18l3 3 6.3-6.3a4 4 0 0 0 5.4-5.4l-2.6 2.6-2.4-.6-.6-2.4z",
+};
+
+export function Icon({ name, size = 19 }: { name: keyof typeof PATHS; size?: number }): ReactNode {
+  return (
+    <svg viewBox="0 0 24 24" width={size} height={size} fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d={PATHS[name]} />
+    </svg>
+  );
+}
+
+export function IconButton(props: { icon: keyof typeof PATHS; label: string; onClick: () => void; className?: string; expanded?: boolean; title?: string }): ReactNode {
+  return (
+    <button type="button" aria-label={props.label} title={props.title ?? props.label} aria-expanded={props.expanded} onClick={props.onClick}
+      className={cx("inline-flex size-9 shrink-0 items-center justify-center rounded-full text-fg-2 hover:bg-raised hover:text-fg pointer-coarse:size-11", props.className)}>
+      <Icon name={props.icon} />
+    </button>
+  );
+}
+
+export function Avatar({ bot, size = "md" }: { bot: BotRosterRow; size?: "sm" | "md" | "lg" }): ReactNode {
+  const dims = { sm: "size-8 text-base", md: "size-[42px] text-xl", lg: "size-[72px] text-[34px]" }[size];
+  return (
+    <span className="relative inline-flex shrink-0" aria-hidden="true">
+      <span className={cx("avatar inline-flex items-center justify-center rounded-full font-semibold leading-none text-white", `tone-${bot.tone}`, dims)}>{bot.avatar}</span>
+      {bot.primary && size !== "sm" && (
+        <span title="Primary bot" className="absolute -bottom-0.5 -right-0.5 inline-flex size-[17px] items-center justify-center rounded-full bg-orange text-[10px] leading-none text-panel ring-2 ring-subtle">★</span>
+      )}
+      {bot.label === "Running" && <span title="Working" className="breathe absolute right-0 top-0 size-2.5 rounded-full bg-green ring-2 ring-subtle" />}
+      {bot.label === "Queued" && <span title="Queued" className="absolute right-0 top-0 size-2.5 rounded-full bg-faint ring-2 ring-subtle" />}
+    </span>
+  );
+}
+
+const formats = {
+  short: new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }),
+  full: new Intl.DateTimeFormat(undefined, { year: "numeric", month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit", timeZoneName: "short" }),
+};
+
+/** Time is an instant in the reader's zone. data-localized tells the page's localtime.js it is done. */
+export function Time({ at, inbox = false, className }: { at: string; inbox?: boolean; className?: string }): ReactNode {
+  const d = new Date(at);
+  if (Number.isNaN(d.getTime())) return null;
+  return (
+    <time dateTime={at} data-localized={at} title={formats.full.format(d)} className={className}>
+      {inbox ? inboxTime(d) : formats.short.format(d)}
+    </time>
+  );
+}
+
+/** Link goes to a route without loading a page; a click meant for a new tab still opens one. */
+export function Link(props: { to: Partial<Route>; children: ReactNode; className?: string; current?: boolean; label?: string; onGo?: () => void }): ReactNode {
+  const engine = useEngine();
+  const go = (e: MouseEvent): void => {
+    if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    e.preventDefault();
+    engine.router.go(props.to);
+    props.onGo?.();
+  };
+  return (
+    <a href={routeURL(props.to)} onClick={go} className={props.className} aria-current={props.current ? "page" : undefined} aria-label={props.label}>
+      {props.children}
+    </a>
+  );
+}
+
+/** Dialog is a modal over the app: the browser keeps focus in it, and Escape or a click beside it closes it. */
+export function Dialog(props: { label: string; onClose: () => void; className: string; children: ReactNode }): ReactNode {
+  const ref = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const el = ref.current;
+    el?.showModal();
+    return () => el?.close();
+  }, []);
+  return (
+    <dialog ref={ref} aria-label={props.label} className={props.className}
+      onCancel={(e) => {
+        if (e.target !== ref.current) return; // a file picker's cancel bubbles too
+        e.preventDefault();
+        props.onClose();
+      }}
+      onMouseDown={(e) => {
+        if (e.target === ref.current) props.onClose();
+      }}>
+      {props.children}
+    </dialog>
+  );
+}

@@ -1,0 +1,19 @@
+{{define "botsnext"}}<!doctype html>
+<html lang="en" class="bots-next">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<title>{{.Title}} · Intelligence</title>
+{{template "css"}}
+<link rel="stylesheet" href="/bots_next.css">
+{{if .Dictation}}<script src="/dictation.js" defer></script>
+{{end}}<script src="/bots_next.js" defer></script>
+</head>
+<body class="bots-next-body" data-quiet-whatsnew>
+{{template "top" "/bots"}}
+<div id="bots-next"></div>
+<script type="application/json" id="bots-next-data">{{.Boot}}</script>
+{{with .File}}<template id="bots-next-page" data-bot="{{$.BotID}}" data-name="{{$.Name}}" data-path="{{.Path}}" data-revision="{{.Revision}}" data-updated-at="{{.UpdatedAt.UTC.Format "2006-01-02T15:04:05Z07:00"}}" data-updated-by="{{.UpdatedBy}}" data-origin="{{.OriginLabel}}">{{.HTML}}</template>
+{{end}}</body>
+</html>
+{{end}}

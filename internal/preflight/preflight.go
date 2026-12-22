@@ -579,11 +579,11 @@ func visible(p string) bool {
 			return false
 		}
 	}
-	if strings.HasSuffix(p, ".test.ts") || strings.HasSuffix(p, ".d.ts") {
+	if strings.HasSuffix(p, ".test.ts") || strings.HasSuffix(p, ".test.tsx") || strings.HasSuffix(p, ".d.ts") {
 		return false
 	}
 	switch path.Ext(p) {
-	case ".html", ".css", ".js", ".ts", ".webmanifest", ".png", ".svg", ".ico", ".gif", ".jpg", ".webp":
+	case ".html", ".css", ".js", ".ts", ".tsx", ".webmanifest", ".png", ".svg", ".ico", ".gif", ".jpg", ".webp":
 		return true
 	}
 	return false

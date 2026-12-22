@@ -1,0 +1,136 @@
+// The roster: every bot, live, in the order people expect of an inbox. The left column on a wide
+// screen, the whole screen on a phone.
+
+import { useEffect, useMemo, useState, type ReactNode } from "react";
+import type { BotRosterRow } from "../api/types.gen";
+import { matchesRosterFilter } from "../bots/logic";
+import { Engine } from "./engine";
+import { Avatar, cx, Icon, IconButton, Link, Time, useApp, useEngine } from "./ui";
+
+/** preview is a row's second line, and how it reads. */
+export function preview(b: BotRosterRow): { text: string; tone: "live" | "ask" | "" } {
+  if (b.goalStatus === "needs_input") return { text: `Needs input · ${b.goalTitle}`, tone: "ask" };
+  if (b.goalTitle && (b.label === "Running" || b.goalStatus === "active" || b.goalStatus === "auditing")) return { text: `Goal: ${b.goalTitle}`, tone: "live" };
+  if (b.label === "Running") return { text: "Working…", tone: "live" };
+  if (b.preview) return { text: (b.lastMessageRole === "user" ? "You: " : "") + b.preview, tone: "" };
+  return { text: b.role || "No messages yet", tone: "" };
+}
+
+/** groups splits the roster, which the server ordered, as its sections. */
+export function groups(roster: BotRosterRow[], query: string): { active: BotRosterRow[]; paused: BotRosterRow[]; archived: BotRosterRow[] } {
+  const found = roster.filter((b) => matchesRosterFilter(`${b.name} ${b.slug} ${b.role}`, query));
+  return {
+    active: found.filter((b) => !b.archived && b.status !== "paused"),
+    paused: found.filter((b) => !b.archived && b.status === "paused"),
+    archived: found.filter((b) => b.archived),
+  };
+}
+
+export function Roster({ shown }: { shown: boolean }): ReactNode {
+  const engine = useEngine();
+  const roster = useApp((s) => s.roster);
+  const current = useApp((s) => s.route.bot);
+  const [query, setQuery] = useState("");
+  useMinute();
+  const { active, paused, archived } = useMemo(() => groups(roster, query), [roster, query]);
+  const primary = active.find((b) => b.primary);
+  const list = (bots: BotRosterRow[]): ReactNode => (
+    <ul className="flex flex-col gap-0.5">
+      {bots.map((b) => <RosterRow key={b.id} bot={b} current={current !== "" && engine.botOf(current, roster)?.id === b.id} />)}
+    </ul>
+  );
+  return (
+    <aside aria-label="Bot roster" data-roster
+      className={cx("absolute inset-0 z-10 flex flex-col border-0 border-r border-solid border-line bg-subtle pt-[calc(10px+env(safe-area-inset-top,0px))] md:static md:w-[18.5rem] md:shrink-0", !shown && "max-md:invisible")}>
+      <div className="flex shrink-0 items-center gap-2 px-3">
+        <h1 className="sr-only">Bots</h1>
+        <span className="size-9 shrink-0 pointer-coarse:size-11" />{/* the page switcher's place (bots_next.css) */}
+        <label className="m-0 flex h-9 min-w-0 flex-1 items-center gap-2 rounded-full bg-raised px-3.5 font-normal text-muted pointer-coarse:h-11">
+          <Icon name="search" size={16} />
+          <input type="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search" aria-label="Search bots" autoComplete="off"
+            className="h-full min-w-0 flex-1 border-0 bg-transparent p-0 text-[14.5px] text-fg shadow-none" />
+        </label>
+        <IconButton icon="plus" label="New bot" className="bg-raised" onClick={() => engine.router.go({ creating: true })} />
+      </div>
+      <nav aria-label="Bots" className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-2 pb-[calc(1.25rem+env(safe-area-inset-bottom,0px))] pt-2.5">
+        {primary && !query && (
+          <Link to={{ bot: primary.slug }} label={`${primary.name}, your primary bot`} className="flex flex-col items-center gap-1.5 py-4 text-fg md:hidden">
+            <Avatar bot={primary} size="lg" />
+            <span className="text-[17px] font-semibold">{primary.name}</span>
+            {(primary.label === "Running" || primary.unread > 0) && <span className="text-[13px] text-muted">{primary.label === "Running" ? "Working…" : `${primary.unread} new`}</span>}
+          </Link>
+        )}
+        {list(active)}
+        {!roster.length && <p className="px-3 py-6 text-center text-muted">No bots yet. Tap <strong>+</strong> to make one.</p>}
+        {roster.length > 0 && query && !active.length && !paused.length && !archived.length && <p className="px-3 py-6 text-center text-muted">No bot matches.</p>}
+        <Group name="Paused" bots={paused} open={query !== ""}>{list(paused)}</Group>
+        <Group name="Archived" bots={archived} open={query !== ""}>{list(archived)}</Group>
+        <p className="mt-5 px-3 text-xs"><a className="tap inline-flex items-center text-muted hover:text-fg hover:underline" href="/bots">Back to classic Bots</a></p>
+      </nav>
+    </aside>
+  );
+}
+
+function Group({ name, bots, open, children }: { name: string; bots: BotRosterRow[]; open: boolean; children: ReactNode }): ReactNode {
+  if (!bots.length) return null;
+  return (
+    <details className="group/fold mt-4" open={open || undefined}>
+      <summary className="tap flex items-center gap-1 px-2.5 py-1 text-[12.5px] font-medium text-muted">
+        <span className="inline-flex -rotate-90 transition-transform group-open/fold:rotate-0"><Icon name="chevron" size={14} /></span>{name} ({bots.length})
+      </summary>
+      <div className="opacity-80">{children}</div>
+    </details>
+  );
+}
+
+function RosterRow({ bot, current }: { bot: BotRosterRow; current: boolean }): ReactNode {
+  const line = preview(bot);
+  const unread = bot.archived ? 0 : bot.unread;
+  return (
+    <li data-bot={bot.slug}>
+      <Link to={{ bot: Engine.refOf(bot) }} current={current} className={cx("flex min-w-0 items-center gap-3 rounded-[14px] px-2.5 py-2.5 text-fg hover:text-fg", current ? "bg-raised" : "hover:bg-raised/60")}>
+        <Avatar bot={bot} />
+        <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <span className="flex items-center gap-2">
+            <span className="min-w-0 flex-1 truncate text-[15.5px] font-semibold">{bot.name}</span>
+            {bot.lastMessageAt && <Time inbox at={bot.lastMessageAt} className={cx("shrink-0 text-[12.5px]", unread ? "text-fg" : "text-muted")} />}
+          </span>
+          <span className="flex items-center gap-2">
+            <span data-preview className={cx("min-w-0 flex-1 truncate text-[13.5px]", line.tone === "live" ? "text-green" : line.tone === "ask" ? "font-semibold text-orange" : unread ? "text-fg-2" : "text-muted")}>{line.text}</span>
+            {unread > 0 && <span data-unread aria-label={`${unread} unread ${unread === 1 ? "message" : "messages"}`} className="inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full bg-accent px-1.5 text-[11.5px] font-bold tabular-nums text-on-accent">{unread}</span>}
+          </span>
+        </span>
+      </Link>
+    </li>
+  );
+}
+
+/** useMinute renders again each minute, so "2m" does not stay "2m". */
+function useMinute(): void {
+  const [, tick] = useState(0);
+  useEffect(() => {
+    const t = setInterval(() => tick((n) => n + 1), 60_000);
+    return () => clearInterval(t);
+  }, []);
+}
+
+/** Welcome fills a wide screen until a bot is picked. */
+export function Welcome(): ReactNode {
+  const engine = useEngine();
+  const first = useApp((s) => s.roster.find((b) => !b.archived && b.status !== "paused"));
+  const version = engine.boot.version;
+  const pill = "tap inline-flex h-[38px] items-center rounded-full border border-solid px-4 text-[14px] font-medium";
+  return (
+    <section aria-label="Bots overview" className="absolute inset-0 flex flex-col items-center justify-center overflow-y-auto bg-bg p-8 text-center max-md:hidden">
+      {first && <Avatar bot={first} size="lg" />}
+      <h2 className="mb-1.5 mt-3.5 text-xl font-semibold">{!first ? "Make your first bot" : first.primary ? `${first.name} is ready` : "Pick a bot to chat"}</h2>
+      <p className="mb-5 max-w-96 text-[14.5px] text-muted">{first ? "Each bot keeps its own memory, living pages and routines. Open one from the list, or make a new teammate."
+        : "A bot is a teammate with its own memory, living pages and routines. Describe it in a sentence."}</p>
+      <div className="flex flex-wrap justify-center gap-2">
+        {first && <Link to={{ bot: first.slug }} className={cx(pill, "border-accent bg-accent text-on-accent hover:text-on-accent")}>Open {first.name}</Link>}
+        <button type="button" className={cx(pill, "border-line-strong hover:bg-raised")} onClick={() => engine.router.go({ creating: true })}>New bot</button>
+      </div>
+      <p className="mt-9 text-[11.5px] text-faint" title={version}>version {version.slice(0, 7)}</p>
+    </section>
+  );
+}
