@@ -28,7 +28,8 @@ type recoveryMeta struct {
 	ContainerID string    `json:"containerId"`
 	Generation  int       `json:"generation"`
 	Repo        string    `json:"repo,omitempty"`
-	Checkout    string    `json:"checkout"`
+	Checkout    string    `json:"checkout,omitempty"`
+	Entries     []string  `json:"entries,omitempty"`
 	Head        string    `json:"head,omitempty"`
 	Uncommitted bool      `json:"uncommitted,omitempty"`
 	RecoveredAt time.Time `json:"recoveredAt"`
@@ -68,24 +69,26 @@ func (m *Manager) recordStrict(runID string) (*run, error) {
 func (m *Manager) removeContainerScoped(ctx context.Context, container string) error {
 	cr, ok := m.cfg.Engine.(ContainerRemover)
 	if !ok {
-		return errors.New("container engine does not support container-scoped removal")
+		return errNoContainerRemover
 	}
 	return cr.RemoveContainer(ctx, container)
 }
 
+var errNoContainerRemover = errors.New("container engine does not support container-scoped removal")
+
 // removeAbandonedLocked stops and retires one abandoned guest strictly bound to req.ContainerID
 // and *req.Generation. It never calls unscoped RemoveRun, never reports live phase/sessions or
 // uploads to the run's active checkpoint history, never touches a newer replacement generation,
-// fails closed on ambiguous local state, copies final transcripts, and preserves uncheckpointed
-// checkout work in a separate bounded recovery directory outside the run's active directory.
+// fails closed on ambiguous local state, copies final transcripts, and preserves all non-credential
+// work under work/ in a separate bounded recovery directory outside the run's active directory.
 func (m *Manager) removeAbandonedLocked(ctx context.Context, req RemoveRequest) (removeOutcome, error) {
 	if req.ContainerID == "" || req.Generation == nil || *req.Generation < 0 {
-		return removeOutcome{}, errors.New("abandoned cleanup requires containerId and generation")
+		return removeOutcome{res: RemoveResult{FailureKind: RemoveFailureAmbiguous}}, errors.New("abandoned cleanup requires containerId and generation")
 	}
 	targetGen := *req.Generation
 	wantContainer, err := ContainerName(req.RunID, targetGen)
 	if err != nil || req.ContainerID != wantContainer {
-		return removeOutcome{}, errors.New("abandoned cleanup containerId does not match runId and generation")
+		return removeOutcome{res: RemoveResult{FailureKind: RemoveFailureAmbiguous}}, errors.New("abandoned cleanup containerId does not match runId and generation")
 	}
 	targetContainer := req.ContainerID
 	genCopy := targetGen
@@ -93,6 +96,7 @@ func (m *Manager) removeAbandonedLocked(ctx context.Context, req RemoveRequest) 
 
 	cur, loadErr := m.recordStrict(req.RunID)
 	if loadErr != nil && !errors.Is(loadErr, os.ErrNotExist) {
+		res.FailureKind = RemoveFailureAmbiguous
 		return removeOutcome{res: res}, fmt.Errorf("ambiguous local state for run %s: %w", req.RunID, loadErr)
 	}
 
@@ -102,7 +106,8 @@ func (m *Manager) removeAbandonedLocked(ctx context.Context, req RemoveRequest) 
 	if cur != nil && cur.st.Generation > targetGen {
 		running, rerr := m.cfg.Engine.Running(ctx, targetContainer)
 		if rerr != nil {
-			return removeOutcome{res: res}, fmt.Errorf("ambiguous state checking replaced container %s: %w", targetContainer, rerr)
+			res.FailureKind = RemoveFailureTransient
+			return removeOutcome{res: res}, fmt.Errorf("checking replaced container %s: %w", targetContainer, rerr)
 		}
 		var errs []error
 		if running {
@@ -110,12 +115,18 @@ func (m *Manager) removeAbandonedLocked(ctx context.Context, req RemoveRequest) 
 				errs = append(errs, fmt.Errorf("stopping %s: %w", targetContainer, err))
 			}
 			if err := m.removeContainerScoped(ctx, targetContainer); err != nil {
+				if errors.Is(err, errNoContainerRemover) {
+					res.FailureKind = RemoveFailureAmbiguous
+				}
 				errs = append(errs, fmt.Errorf("removing %s: %w", targetContainer, err))
 			}
 		} else {
 			_ = m.removeContainerScoped(ctx, targetContainer)
 		}
 		if len(errs) > 0 {
+			if res.FailureKind == RemoveFailureNone {
+				res.FailureKind = RemoveFailureTransient
+			}
 			return removeOutcome{res: res, stopped: false}, errors.Join(errs...)
 		}
 		res.AlreadyReplaced = true
@@ -124,20 +135,24 @@ func (m *Manager) removeAbandonedLocked(ctx context.Context, req RemoveRequest) 
 
 	// Case 2: Ambiguous local record (older generation or mismatched container id). Fail closed.
 	if cur != nil && (cur.st.Generation < targetGen || cur.st.Container != targetContainer) {
+		res.FailureKind = RemoveFailureAmbiguous
 		return removeOutcome{res: res}, fmt.Errorf("ambiguous local state: host has container %s (generation %d), cleanup targeted %s (generation %d)",
 			cur.st.Container, cur.st.Generation, targetContainer, targetGen)
 	}
 
-	// Case 3: No run.json on disk for this run.
+	// Case 3: No run.json on disk for this run (already cleaned up, crashed after removing
+	// run.json, or orphaned container). Always check for previously preserved recovery work.
 	if cur == nil {
 		running, rerr := m.cfg.Engine.Running(ctx, targetContainer)
 		if rerr != nil {
-			return removeOutcome{res: res}, fmt.Errorf("ambiguous state checking container %s: %w", targetContainer, rerr)
+			res.FailureKind = RemoveFailureTransient
+			return removeOutcome{res: res}, fmt.Errorf("checking container %s: %w", targetContainer, rerr)
 		}
 		if req.Redelivery && !running {
 			why := "redelivered abandoned cleanup has no local receipt and the target container is absent"
 			res.Uncertain = true
 			res.UncertainReason = why
+			res.FailureKind = RemoveFailureTransient
 			return removeOutcome{res: res}, fmt.Errorf("removal outcome uncertain: %s", why)
 		}
 		var errs []error
@@ -150,6 +165,9 @@ func (m *Manager) removeAbandonedLocked(ctx context.Context, req RemoveRequest) 
 			}
 		}
 		if err := m.removeContainerScoped(ctx, targetContainer); err != nil {
+			if errors.Is(err, errNoContainerRemover) {
+				res.FailureKind = RemoveFailureAmbiguous
+			}
 			errs = append(errs, fmt.Errorf("removing %s: %w", targetContainer, err))
 		} else {
 			stopped = true
@@ -159,22 +177,36 @@ func (m *Manager) removeAbandonedLocked(ctx context.Context, req RemoveRequest) 
 			if err := m.cfg.Network.Remove(ctx, req.RunID); err != nil {
 				errs = append(errs, fmt.Errorf("removing its network: %w", err))
 			}
-			if dir, derr := m.runDir(req.RunID); derr == nil {
-				if _, serr := os.Stat(dir); serr == nil {
-					res.Transcripts = m.copyTranscripts(req.RunID, dir, true)
-					if len(errs) == 0 {
-						recInfo, perr := m.preserveAbandonedCheckout(dir, "", "", req.RunID, targetContainer, targetGen)
-						if perr != nil {
-							errs = append(errs, fmt.Errorf("preserving uncheckpointed work: %w", perr))
-						} else {
-							applyRecoveryInfo(&res, recInfo)
-							if rerr := removeRunDir(dir); rerr != nil {
-								errs = append(errs, fmt.Errorf("removing its directory: %w", rerr))
-							}
+			dir, derr := m.runDir(req.RunID)
+			dirExists := derr == nil
+			if dirExists {
+				if _, serr := os.Stat(dir); serr != nil {
+					dirExists = false
+				}
+			}
+			if dirExists {
+				res.Transcripts = m.copyTranscripts(req.RunID, dir, true)
+				if len(errs) == 0 {
+					recInfo, perr := m.preserveAbandonedWork(dir, "", "", req.RunID, targetContainer, targetGen)
+					if perr != nil {
+						errs = append(errs, fmt.Errorf("preserving uncheckpointed work: %w", perr))
+					} else {
+						applyRecoveryInfo(&res, recInfo)
+						if rerr := removeRunDir(dir); rerr != nil {
+							errs = append(errs, fmt.Errorf("removing its directory: %w", rerr))
 						}
 					}
 				}
+			} else if len(errs) == 0 {
+				// Run directory is already gone (e.g. retry under a new command after an earlier
+				// attempt preserved work and removed runDir): still surface existing recovery!
+				if recInfo, lerr := m.lookupOrRepairRecovered(req.RunID, targetContainer, targetGen, "", ""); lerr == nil {
+					applyRecoveryInfo(&res, recInfo)
+				}
 			}
+		}
+		if len(errs) > 0 && res.FailureKind == RemoveFailureNone {
+			res.FailureKind = RemoveFailureTransient
 		}
 		return removeOutcome{res: res, stopped: stopped}, errors.Join(errs...)
 	}
@@ -198,6 +230,9 @@ func (m *Manager) removeAbandonedLocked(ctx context.Context, req RemoveRequest) 
 		errs = append(errs, fmt.Errorf("stopping %s: %w", targetContainer, err))
 	}
 	if err := m.removeContainerScoped(ctx, targetContainer); err != nil {
+		if errors.Is(err, errNoContainerRemover) {
+			res.FailureKind = RemoveFailureAmbiguous
+		}
 		errs = append(errs, fmt.Errorf("removing %s: %w", targetContainer, err))
 	} else {
 		stopped = true
@@ -224,7 +259,7 @@ func (m *Manager) removeAbandonedLocked(ctx context.Context, req RemoveRequest) 
 
 	if !replaced && len(errs) == 0 {
 		_, repoName, _ := CloneURL(cur.st.Repo)
-		recInfo, perr := m.preserveAbandonedCheckout(cur.dir, cur.st.Repo, repoName, req.RunID, targetContainer, targetGen)
+		recInfo, perr := m.preserveAbandonedWork(cur.dir, cur.st.Repo, repoName, req.RunID, targetContainer, targetGen)
 		if perr != nil {
 			errs = append(errs, fmt.Errorf("preserving uncheckpointed work: %w", perr))
 		} else {
@@ -235,6 +270,9 @@ func (m *Manager) removeAbandonedLocked(ctx context.Context, req RemoveRequest) 
 		}
 	}
 	if len(errs) > 0 {
+		if res.FailureKind == RemoveFailureNone {
+			res.FailureKind = RemoveFailureTransient
+		}
 		m.saveReceipts(cur)
 	}
 	return removeOutcome{res: res, stopped: stopped}, errors.Join(errs...)
@@ -248,26 +286,69 @@ func applyRecoveryInfo(res *RemoveResult, info recoveryInfo) {
 	res.RecoveryDetail = info.detail
 }
 
-// preserveAbandonedCheckout moves any surviving checkout out of runDir/work into a separate,
-// bounded recovery directory (<StateDir>/recovered/<run12>-g<gen>/) with no credentials or
-// active run state, so uncheckpointed work is preserved separately from the run's live state.
-func (m *Manager) preserveAbandonedCheckout(runDir, repoURL, repoName, runID, containerID string, gen int) (recoveryInfo, error) {
+// isRuntimeWorkSkip reports entries under work/ that are agent runtime or temp directories rather
+// than user/agent work to preserve (home transcripts are already copied out separately).
+func isRuntimeWorkSkip(name string) bool {
+	return name == "home" || name == GoTmpDir || strings.HasSuffix(name, ".clone")
+}
+
+// preserveAbandonedWork moves ALL non-credential work entries under runDir/work/ (primary
+// checkout, second clones, linked worktrees, loose files, directories) into a separate, bounded
+// recovery directory (<StateDir>/recovered/<run12>-g<gen>/) outside the run's active directory.
+// It is crash-safe: if a previous attempt moved work and crashed before writing recovery.json,
+// lookupOrRepairRecovered reconstructs recovery.json from the preserved contents.
+func (m *Manager) preserveAbandonedWork(runDir, repoURL, repoName, runID, containerID string, gen int) (recoveryInfo, error) {
+	n, err := netfw.NamesFor(runID)
+	if err != nil {
+		return recoveryInfo{}, err
+	}
+	entryName := fmt.Sprintf("%s-g%d", n.Short, gen)
+	dstRoot := filepath.Join(m.recoveredRootDir(), entryName)
+
 	workDir := filepath.Join(runDir, "work")
-	checkoutName := repoName
-	if checkoutName != "" {
-		if !isCheckout(filepath.Join(workDir, checkoutName)) {
-			checkoutName = ""
+	entries, err := os.ReadDir(workDir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return recoveryInfo{}, err
+	}
+	var toMove []string
+	for _, e := range entries {
+		if isRuntimeWorkSkip(e.Name()) {
+			continue
 		}
-	} else {
-		if entries, err := os.ReadDir(workDir); err == nil {
-			for _, e := range entries {
-				if e.IsDir() && isCheckout(filepath.Join(workDir, e.Name())) {
-					checkoutName = e.Name()
-					break
-				}
+		toMove = append(toMove, e.Name())
+	}
+
+	if len(toMove) > 0 {
+		if err := os.MkdirAll(dstRoot, 0o700); err != nil {
+			return recoveryInfo{}, err
+		}
+		for _, name := range toMove {
+			src := filepath.Join(workDir, name)
+			dst := filepath.Join(dstRoot, name)
+			if _, serr := os.Stat(dst); serr == nil {
+				// Already preserved by an earlier partial attempt; do not overwrite.
+				continue
+			}
+			if err := os.Rename(src, dst); err != nil {
+				return recoveryInfo{}, err
 			}
 		}
 	}
+
+	info, err := m.lookupOrRepairRecovered(runID, containerID, gen, repoURL, repoName)
+	if err != nil {
+		return recoveryInfo{}, err
+	}
+	if info.kept {
+		pruneRecoveredDirs(m.recoveredRootDir(), m.now().UTC(), m.recoveredTTL(), maxRecoveredDirs, entryName)
+	}
+	return info, nil
+}
+
+// lookupOrRepairRecovered reads existing recovery metadata for (runID, gen), or reconstructs and
+// atomically persists recovery.json if work was moved into <StateDir>/recovered/<run12>-g<gen>/
+// before a crash.
+func (m *Manager) lookupOrRepairRecovered(runID, containerID string, gen int, repoURL, repoName string) (recoveryInfo, error) {
 	n, err := netfw.NamesFor(runID)
 	if err != nil {
 		return recoveryInfo{}, err
@@ -276,44 +357,65 @@ func (m *Manager) preserveAbandonedCheckout(runDir, repoURL, repoName, runID, co
 	relDir := filepath.ToSlash(filepath.Join(recoveredDirName, entryName))
 	dstRoot := filepath.Join(m.recoveredRootDir(), entryName)
 
-	// If a prior partial attempt already moved the checkout into dstRoot, reuse it.
-	if checkoutName == "" {
-		if b, rerr := os.ReadFile(filepath.Join(dstRoot, recoveryMetaName)); rerr == nil {
-			var meta recoveryMeta
-			if json.Unmarshal(b, &meta) == nil && meta.RunID == runID && meta.Generation == gen && meta.Checkout != "" &&
-				isCheckout(filepath.Join(dstRoot, meta.Checkout)) {
-				return recoveryInfo{
-					kept:        true,
-					dir:         relDir,
-					head:        meta.Head,
-					uncommitted: meta.Uncommitted,
-					detail:      formatRecoveryDetail(relDir, meta.Head, meta.Uncommitted),
-				}, nil
-			}
-		}
+	dirEntries, err := os.ReadDir(dstRoot)
+	if errors.Is(err, os.ErrNotExist) {
 		return recoveryInfo{}, nil
 	}
-
-	if err := os.MkdirAll(dstRoot, 0o700); err != nil {
+	if err != nil {
 		return recoveryInfo{}, err
 	}
-	srcCheckout := filepath.Join(workDir, checkoutName)
-	dstCheckout := filepath.Join(dstRoot, checkoutName)
-	if !isCheckout(dstCheckout) {
-		_ = os.RemoveAll(dstCheckout)
-		if err := os.Rename(srcCheckout, dstCheckout); err != nil {
-			return recoveryInfo{}, err
+	var preserved []string
+	for _, e := range dirEntries {
+		if e.Name() == recoveryMetaName || strings.HasSuffix(e.Name(), ".tmp") {
+			continue
+		}
+		preserved = append(preserved, e.Name())
+	}
+	if len(preserved) == 0 {
+		return recoveryInfo{}, nil
+	}
+	slices.Sort(preserved)
+
+	// Determine the primary git checkout inside dstRoot, if any.
+	checkoutName := ""
+	if repoName != "" && isCheckout(filepath.Join(dstRoot, repoName)) {
+		checkoutName = repoName
+	}
+	if checkoutName == "" {
+		for _, name := range preserved {
+			if isCheckout(filepath.Join(dstRoot, name)) {
+				checkoutName = name
+				break
+			}
 		}
 	}
 
-	head, uncommitted := inspectCheckoutState(dstCheckout)
+	var head string
+	uncommitted := false
+	if checkoutName != "" {
+		head, uncommitted = inspectCheckoutState(filepath.Join(dstRoot, checkoutName))
+	}
+	// Extra entries beside the primary checkout (second clones, worktrees, loose files) always
+	// count as uncheckpointed work.
+	if len(preserved) > 1 || checkoutName == "" {
+		uncommitted = true
+	}
+
 	now := m.now().UTC()
+	var existing recoveryMeta
+	if b, rerr := os.ReadFile(filepath.Join(dstRoot, recoveryMetaName)); rerr == nil && json.Unmarshal(b, &existing) == nil && !existing.RecoveredAt.IsZero() {
+		now = existing.RecoveredAt
+		if repoURL == "" {
+			repoURL = existing.Repo
+		}
+	}
 	meta := recoveryMeta{
 		RunID:       runID,
 		ContainerID: containerID,
 		Generation:  gen,
 		Repo:        repoURL,
 		Checkout:    checkoutName,
+		Entries:     preserved,
 		Head:        head,
 		Uncommitted: uncommitted,
 		RecoveredAt: now,
@@ -325,8 +427,6 @@ func (m *Manager) preserveAbandonedCheckout(runDir, repoURL, repoName, runID, co
 	if err := writeFileAtomic(filepath.Join(dstRoot, recoveryMetaName), b, 0o600); err != nil {
 		return recoveryInfo{}, err
 	}
-	pruneRecoveredDirs(m.recoveredRootDir(), now, m.recoveredTTL(), maxRecoveredDirs, entryName)
-
 	return recoveryInfo{
 		kept:        true,
 		dir:         relDir,

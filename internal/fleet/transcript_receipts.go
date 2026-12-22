@@ -21,12 +21,24 @@ var (
 )
 
 // RecordContainerTranscriptsTx upserts valid agent session file receipts from a succeeded
-// run_container_checkpoint or run_container_remove command into run_agent_transcripts inside tx.
-// Repeated replies for the same command and older replies after a newer checkpoint or a committed
-// removal (including a retired generation's removal on a move or host loss) never overwrite the
-// recorded row or change its copied_at.
+// run_container_checkpoint or run_container_remove command (or a failed scoped abandoned
+// run_container_remove that preserved partial transcript evidence) into run_agent_transcripts
+// inside tx. Repeated replies for the same command and older replies after a newer checkpoint or
+// a committed removal (including a retired generation's removal on a move or host loss) never
+// overwrite the recorded row or change its copied_at.
 func RecordContainerTranscriptsTx(ctx context.Context, tx pgx.Tx, c Command, res hostclient.CommandResult, at time.Time) error {
-	if c.Status != hostclient.CommandSucceeded || res.RunContainer == nil {
+	if res.RunContainer == nil {
+		return nil
+	}
+	var args struct {
+		RunID     string `json:"runId"`
+		Abandoned bool   `json:"abandoned"`
+	}
+	if err := json.Unmarshal(c.Args, &args); err != nil || !lowerUUIDRe.MatchString(args.RunID) {
+		return nil
+	}
+	allowFailed := c.Status == hostclient.CommandFailed && c.Kind == hostclient.RunContainerRemoveKind && args.Abandoned
+	if c.Status != hostclient.CommandSucceeded && !allowFailed {
 		return nil
 	}
 	var files []runner.TranscriptFile
@@ -40,12 +52,6 @@ func RecordContainerTranscriptsTx(ctx context.Context, tx pgx.Tx, c Command, res
 		files = res.RunContainer.Remove.Transcripts
 	}
 	if len(files) == 0 {
-		return nil
-	}
-	var args struct {
-		RunID string `json:"runId"`
-	}
-	if err := json.Unmarshal(c.Args, &args); err != nil || !lowerUUIDRe.MatchString(args.RunID) {
 		return nil
 	}
 	seen := map[string]bool{}

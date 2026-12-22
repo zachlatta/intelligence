@@ -79,12 +79,28 @@ func (r *Registry) record(ctx context.Context, rep hostclient.Report, at time.Ti
 	}
 	return pgx.BeginFunc(ctx, r.p, func(tx pgx.Tx) error {
 		if stream != "" {
-			tag, err := tx.Exec(ctx, "UPDATE hosts SET start_retry_keys = $3 WHERE name = $1 AND stream_id = $2", rep.Name, stream, rep.StartRetryKeys)
+			tag, err := tx.Exec(ctx, "UPDATE hosts SET start_retry_keys = $3, scoped_remove = $4 WHERE name = $1 AND stream_id = $2",
+				rep.Name, stream, rep.StartRetryKeys, rep.ScopedRemove)
 			if err != nil {
 				return err
 			}
 			if tag.RowsAffected() == 0 {
 				return errors.New("host stream was replaced")
+			}
+			if rep.ScopedRemove {
+				if _, err := tx.Exec(ctx, `UPDATE run_container_cleanups
+					SET status = 'pending',
+						command_id = NULL,
+						attempts = CASE WHEN status = 'failed' THEN 0 ELSE attempts END,
+						next_attempt_at = $2,
+						updated_at = $2,
+						completed_at = NULL
+					WHERE host = $1
+					  AND ((status = 'pending' AND next_attempt_at > $2)
+					    OR (status = 'failed' AND last_error ILIKE '%unknown field%'))`,
+					rep.Name, at); err != nil {
+					return err
+				}
 			}
 		}
 		_, err := tx.Exec(ctx, `INSERT INTO hosts (name, client_version, collected_at, last_seen, connected, paseo_error,

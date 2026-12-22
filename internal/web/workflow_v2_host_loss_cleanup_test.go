@@ -3,12 +3,14 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -588,9 +590,13 @@ func TestV2HostLossProlongedAbsenceAndHostProcessRestart(t *testing.T) {
 func TestV2HostLossLegacyClientExpiredRetriesAndCancelWhileQueued(t *testing.T) {
 	t.Parallel()
 
-	t.Run("legacy client rejects unknown scoped fields and server marks failed without infinite retries", func(t *testing.T) {
+	t.Run("legacy client fails closed then updated client completes cleanup", func(t *testing.T) {
 		t.Parallel()
 		g := newV2Rig(t)
+		now := time.Now().UTC()
+		g.sched.Now = func() time.Time { return now }
+		g.h.srv.wf.Now = func() time.Time { return now }
+
 		def := v2Definition(workflow.Project{Mode: workflow.ProjectFixed, Directory: g.repo})
 		def.Host = "host-a"
 		wf := g.workflow("Legacy client", def)
@@ -599,16 +605,21 @@ func TestV2HostLossLegacyClientExpiredRetriesAndCancelWhileQueued(t *testing.T) 
 		g.deliver()
 
 		// Cancel while queued after first loss -> arms terminal_loss cleanup for gen 0.
-		loseHost(t, g, "host-a", 6*time.Minute)
+		if _, err := g.d.Owner.Exec(t.Context(), `UPDATE hosts SET stream_id = NULL, last_seen = $1 WHERE name = 'host-a'`, now.Add(-6*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
 		g.pass()
 		if err := g.h.srv.wf.Cancel(t.Context(), g.h.acct.ID, run); err != nil {
 			t.Fatalf("Cancel queued run after host loss: %v", err)
 		}
 
-		reconnectHost(t, g, "host-a")
+		now = time.Now().UTC().Add(time.Minute)
+		if _, err := g.d.Owner.Exec(t.Context(), `UPDATE hosts SET stream_id = gen_random_uuid(), last_seen = $1 WHERE name = 'host-a'`, now); err != nil {
+			t.Fatal(err)
+		}
 		g.pass()
 
-		cmds, err := g.reg.Claim(t.Context(), "host-a", fleet.ClaimOptions{}, time.Now())
+		cmds, err := g.reg.Claim(t.Context(), "host-a", fleet.ClaimOptions{}, now)
 		if err != nil || len(cmds) != 1 || cmds[0].Kind != hostclient.RunContainerRemoveKind {
 			t.Fatalf("claimed = %+v (%v), want 1 scoped run_container_remove", cmds, err)
 		}
@@ -628,27 +639,46 @@ func TestV2HostLossLegacyClientExpiredRetriesAndCancelWhileQueued(t *testing.T) 
 			ID:     cmds[0].ID,
 			Status: hostclient.CommandFailed,
 			Error:  "run_container_remove args: " + legacyErr.Error(),
-		}, time.Now()); err != nil {
+		}, now); err != nil {
 			t.Fatal(err)
 		}
 		if err := g.h.srv.wf.CommandUpdated(t.Context(), cmds[0].ID); err != nil {
 			t.Fatal(err)
 		}
 
-		// Server must mark cleanup failed immediately (no retry loop) and keep error observable.
+		// Row stays pending with backoff (not immediately spammed on the same tick).
 		var st, lastErr string
 		var attempts int
 		if err := g.d.Owner.QueryRow(t.Context(), `SELECT status, attempts, last_error FROM run_container_cleanups WHERE run_id = $1`, run).
 			Scan(&st, &attempts, &lastErr); err != nil {
 			t.Fatal(err)
 		}
-		if st != "failed" || attempts != 1 || !strings.Contains(lastErr, "unknown field") {
-			t.Fatalf("legacy refusal cleanup = (status=%q, attempts=%d, err=%q)", st, attempts, lastErr)
+		if st != "pending" || attempts != 1 || !strings.Contains(lastErr, "unknown field") {
+			t.Fatalf("after legacy refusal: status=%q attempts=%d err=%q, want pending/1/unknown field", st, attempts, lastErr)
 		}
-		// Another scheduler pass must NOT re-enqueue.
 		g.pass()
-		if more, err := g.reg.Claim(t.Context(), "host-a", fleet.ClaimOptions{}, time.Now()); err != nil || len(more) != 0 {
-			t.Fatalf("after legacy refusal, extra commands = %+v (%v), want 0", more, err)
+		if more, err := g.reg.Claim(t.Context(), "host-a", fleet.ClaimOptions{}, now); err != nil || len(more) != 0 {
+			t.Fatalf("immediate pass during backoff enqueued %+v (%v), want 0", more, err)
+		}
+
+		// Host self-updates and reconnects (advance past backoff): updated client executes scoped cleanup!
+		now = now.Add(time.Hour)
+		if _, err := g.d.Owner.Exec(t.Context(), `UPDATE hosts SET stream_id = gen_random_uuid(), last_seen = $1 WHERE name = 'host-a'`, now); err != nil {
+			t.Fatal(err)
+		}
+		g.pass()
+		deliverHost(t, g, "host-a", g.w)
+
+		c0, _ := runner.ContainerName(run, 0)
+		if up, _ := g.eng.Running(t.Context(), c0); up {
+			t.Fatalf("abandoned container %s still running after client update", c0)
+		}
+		if err := g.d.Owner.QueryRow(t.Context(), `SELECT status, attempts FROM run_container_cleanups WHERE run_id = $1`, run).
+			Scan(&st, &attempts); err != nil {
+			t.Fatal(err)
+		}
+		if st != "succeeded" || attempts != 2 {
+			t.Fatalf("after client update: status=%q attempts=%d, want (succeeded, 2)", st, attempts)
 		}
 	})
 
@@ -657,6 +687,7 @@ func TestV2HostLossLegacyClientExpiredRetriesAndCancelWhileQueued(t *testing.T) 
 		g := newV2Rig(t)
 		now := time.Now().UTC()
 		g.sched.Now = func() time.Time { return now }
+		g.h.srv.wf.Now = func() time.Time { return now }
 
 		def := v2Definition(workflow.Project{Mode: workflow.ProjectFixed, Directory: g.repo})
 		def.Host = "host-a"
@@ -720,7 +751,11 @@ func TestV2HostLossLateReportsAndAccountIsolation(t *testing.T) {
 	deliverHost(t, g, "host-b", hostB.w)
 
 	gen0, _ := runner.ContainerName(run, 0)
-	// Late reports from host-a must all be refused (409) and never overwrite host-b's state.
+	var digest string
+	if err := g.d.Owner.QueryRow(t.Context(), `SELECT digest FROM runtime_images LIMIT 1`).Scan(&digest); err != nil {
+		t.Fatal(err)
+	}
+	// Late reports from host-a must all be refused (403/409) and never overwrite host-b's state.
 	authA := map[string]string{"Authorization": "Bearer " + g.key}
 	for _, tc := range []struct {
 		path string
@@ -729,7 +764,7 @@ func TestV2HostLossLateReportsAndAccountIsolation(t *testing.T) {
 		{"/api/v2/runs/" + run + "/container", `{"container_id":"` + gen0 + `","generation":0,"phase":"ready"}`},
 		{"/api/v2/runs/" + run + "/container/usage", `{"container_id":"` + gen0 + `","generation":0,"running":true,"cpu_usage_usec":1000}`},
 		{"/api/v2/runs/" + run + "/container/agent-sessions", `{"container_id":"` + gen0 + `","generation":0,"agents":[{"id":"a1","provider":"claude","session_id":"` + termSessMain + `"}]}`},
-		{"/api/v2/runs/" + run + "/credentials", `{"container_id":"` + gen0 + `","generation":0}`},
+		{"/api/v2/runs/" + run + "/credentials", `{"container_id":"` + gen0 + `","generation":0,"image_digest":"` + digest + `"}`},
 	} {
 		rec := call(t, anon(g.h), http.MethodPost, tc.path, tc.body, authA)
 		if rec.Code != http.StatusForbidden && rec.Code != http.StatusConflict {
@@ -827,5 +862,395 @@ func TestV2HostLossPDWChildRetirementAndDefaultStartup(t *testing.T) {
 	}
 	if running, _ := g.eng.Running(ctx, gen0); running {
 		t.Fatalf("gen 0 %s still running after gen 1 started on host-a", gen0)
+	}
+}
+
+func TestV2HostLossLateCreateAnswersDoNotRestartTerminalOrErrorQueued(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		terminal bool
+		succeed  bool
+	}{
+		{"terminal_fail", true, false},
+		{"terminal_ok", true, true},
+		{"queued_fail", false, false},
+		{"queued_ok", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			g := newV2Rig(t)
+			def := v2Definition(workflow.Project{Mode: workflow.ProjectFixed, Directory: g.repo})
+			def.Host = "host-a"
+			run := g.start(g.workflow("late-create-"+tc.name, def), "late create")
+			g.pass()
+			if tc.terminal {
+				g.deliver()
+				loseHost(t, g, "host-a", 6*time.Minute)
+				g.pass()
+				reconnectHost(t, g, "host-a")
+				g.pass() // places gen 1 on host-a, leaving run_container_create pending
+			}
+			cmds, err := g.reg.Claim(t.Context(), "host-a", fleet.ClaimOptions{}, time.Now())
+			if err != nil || len(cmds) != 1 || cmds[0].Kind != hostclient.RunContainerCreateKind {
+				t.Fatalf("claimed = %+v (%v), want 1 run_container_create", cmds, err)
+			}
+			loseHost(t, g, "host-a", 6*time.Minute)
+			g.pass()
+			before, _, _ := g.run(run)
+			wantStatus := workflow.Queued
+			if tc.terminal {
+				wantStatus = workflow.Failed
+			}
+			if before != wantStatus {
+				t.Fatalf("status after loss = %q, want %q", before, wantStatus)
+			}
+
+			var cmdCountBefore int
+			if err := g.d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM commands`).Scan(&cmdCountBefore); err != nil {
+				t.Fatal(err)
+			}
+
+			u := hostclient.CommandUpdate{ID: cmds[0].ID, Status: hostclient.CommandFailed, Error: "the run credential: context deadline exceeded"}
+			if tc.succeed {
+				u = hostclient.CommandUpdate{ID: cmds[0].ID, Status: hostclient.CommandSucceeded, Result: []byte(`{}`)}
+			}
+			reconnectHost(t, g, "host-a")
+			if err := g.reg.UpdateCommand(t.Context(), "host-a", u, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			if err := g.h.srv.wf.CommandUpdated(t.Context(), cmds[0].ID); err != nil {
+				t.Fatalf("CommandUpdated on late create answer returned error: %v", err)
+			}
+
+			after, _, _ := g.run(run)
+			if after != wantStatus {
+				t.Fatalf("status after late create answer = %q, want %q", after, wantStatus)
+			}
+			var cmdCountAfter int
+			if err := g.d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM commands`).Scan(&cmdCountAfter); err != nil {
+				t.Fatal(err)
+			}
+			if cmdCountAfter != cmdCountBefore {
+				t.Fatalf("late create answer enqueued %d new commands, want 0", cmdCountAfter-cmdCountBefore)
+			}
+		})
+	}
+}
+
+func TestV2HostLossMintedGenNeverStartedCleansLiveGen0(t *testing.T) {
+	t.Parallel()
+	g := newV2Rig(t)
+	def := v2Definition(workflow.Project{Mode: workflow.ProjectFixed, Directory: g.repo})
+	def.Host = "host-a"
+	run := g.start(g.workflow("minted-gen-never-started", def), "minted gen")
+	g.pass()
+	g.deliver()
+
+	// First loss, then placed back on host-a for gen 1.
+	loseHost(t, g, "host-a", 6*time.Minute)
+	g.pass()
+	reconnectHost(t, g, "host-a")
+	g.pass()
+
+	// Host-a mints gen 1's credential, then loses connectivity before gen 1 container starts.
+	c1, _ := runner.ContainerName(run, 1)
+	var digest string
+	if err := g.d.Owner.QueryRow(t.Context(), `SELECT digest FROM runtime_images LIMIT 1`).Scan(&digest); err != nil {
+		t.Fatal(err)
+	}
+	rec := call(t, anon(g.h), http.MethodPost, "/api/v2/runs/"+run+"/credentials",
+		`{"container_id":"`+c1+`","generation":1,"image_digest":"`+digest+`"}`,
+		map[string]string{"Authorization": "Bearer " + g.key})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("mint gen 1 = %d %s, want 201", rec.Code, rec.Body)
+	}
+
+	// Second loss -> terminal failure; expire the queued create command.
+	loseHost(t, g, "host-a", 6*time.Minute)
+	g.pass()
+	if _, err := g.d.Owner.Exec(t.Context(), `UPDATE commands SET expires_at = now() - interval '1 minute' WHERE status = 'queued'`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Host-a reconnects: both gen 0 (live) and gen 1 (never started) must be reconciled sequentially.
+	reconnectHost(t, g, "host-a")
+	for range 3 {
+		g.pass()
+		g.deliver()
+	}
+
+	c0, _ := runner.ContainerName(run, 0)
+	if up, _ := g.eng.Running(t.Context(), c0); up {
+		t.Fatalf("live gen 0 container %s is still running after terminal loss cleanup", c0)
+	}
+	var succeeded int
+	if err := g.d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM run_container_cleanups WHERE run_id = $1 AND status = 'succeeded'`, run).Scan(&succeeded); err != nil {
+		t.Fatal(err)
+	}
+	if succeeded != 2 {
+		t.Fatalf("succeeded cleanups = %d, want 2 (gen 0 and gen 1)", succeeded)
+	}
+}
+
+func TestV2HostLossLateSuccessAfterExpiryPreservesRecovery(t *testing.T) {
+	t.Parallel()
+	g := newV2Rig(t)
+	def := v2Definition(workflow.Project{Mode: workflow.ProjectFixed, Directory: g.repo})
+	def.Host = "host-a"
+	run := g.start(g.workflow("late-success-after-expiry", def), "late success")
+	g.pass()
+	g.deliver()
+
+	if err := os.WriteFile(filepath.Join(runCheckoutDir(g.state, run), "draft.txt"), []byte("kept-work\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loseHost(t, g, "host-a", 6*time.Minute)
+	g.pass()
+	if err := g.h.srv.wf.Cancel(t.Context(), g.h.acct.ID, run); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC().Add(time.Minute)
+	g.sched.Now = func() time.Time { return now }
+	if _, err := g.d.Owner.Exec(t.Context(), `UPDATE hosts SET stream_id = gen_random_uuid(), last_seen = $1 WHERE name = 'host-a'`, now); err != nil {
+		t.Fatal(err)
+	}
+	g.pass()
+
+	cmds, err := g.reg.Claim(t.Context(), "host-a", fleet.ClaimOptions{}, now)
+	if err != nil || len(cmds) != 1 {
+		t.Fatalf("claimed = %+v (%v)", cmds, err)
+	}
+	res, err := g.w.Execute(t.Context(), cmds[0].Wire())
+	if err != nil || res.RunContainer == nil || res.RunContainer.Remove == nil || !res.RunContainer.Remove.RecoveryKept {
+		t.Fatalf("host cleanup = (%+v, %v), want RecoveryKept=true", res, err)
+	}
+
+	// Answer is delayed past command expiry.
+	now = now.Add(20 * time.Minute)
+	if _, err := g.d.Owner.Exec(t.Context(), `UPDATE hosts SET stream_id = gen_random_uuid(), last_seen = $1 WHERE name = 'host-a'`, now); err != nil {
+		t.Fatal(err)
+	}
+	g.pass() // expires command and clears command_id back to pending
+
+	// Late success arrives for the expired command!
+	b, _ := json.Marshal(res)
+	if err := g.reg.UpdateCommand(t.Context(), "host-a", hostclient.CommandUpdate{
+		ID: cmds[0].ID, Status: hostclient.CommandSucceeded, Result: b,
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.h.srv.wf.CommandUpdated(t.Context(), cmds[0].ID); err != nil {
+		t.Fatal(err)
+	}
+
+	var st, recDir string
+	var kept bool
+	if err := g.d.Owner.QueryRow(t.Context(), `SELECT status, recovery_kept, recovery_dir FROM run_container_cleanups WHERE run_id = $1`, run).
+		Scan(&st, &kept, &recDir); err != nil {
+		t.Fatal(err)
+	}
+	if st != "succeeded" || !kept || recDir == "" {
+		t.Fatalf("after late success: status=%q kept=%v dir=%q, want (succeeded, true, non-empty)", st, kept, recDir)
+	}
+}
+
+type failingRemoveNetwork struct{ runner.Network }
+
+func (failingRemoveNetwork) Remove(context.Context, string) error { return errors.New("netfw busy") }
+
+func TestV2HostLossPermanentPartialFailureRecordsFinalTranscriptReceipts(t *testing.T) {
+	t.Parallel()
+	g := newV2Rig(t)
+	def := v2Definition(workflow.Project{Mode: workflow.ProjectFixed, Directory: g.repo})
+	def.Host = "host-a"
+	run := g.start(g.workflow("partial-failure-receipts", def), "partial failure")
+	g.pass()
+	g.deliver()
+
+	rel := writeTermClaude(t, g.state, run, termSessMain, termLine1)
+	mustSockMove(t, g.state, run, "", `{"move":"next","note":"cp"}`)
+	g.deliver()
+	writeTermClaude(t, g.state, run, termSessMain, termLine1+termLine2)
+
+	loseHost(t, g, "host-a", 6*time.Minute)
+	g.pass()
+	if err := g.h.srv.wf.Cancel(t.Context(), g.h.acct.ID, run); err != nil {
+		t.Fatal(err)
+	}
+
+	// Replace network with one that always fails Remove so all cleanup attempts fail partially.
+	cfg := g.cfg
+	cfg.Network = failingRemoveNetwork{cfg.Network}
+	g.m.Close()
+	m, err := runner.NewManager(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(m.Close)
+	w := &hostclient.Watcher{RunContainers: m}
+
+	now := time.Now().UTC().Add(time.Minute)
+	g.sched.Now = func() time.Time { return now }
+	for range scheduler.DefaultCleanupMaxAttempts + 1 {
+		if _, err := g.d.Owner.Exec(t.Context(), `UPDATE hosts SET stream_id = gen_random_uuid(), last_seen = $1 WHERE name = 'host-a'`, now); err != nil {
+			t.Fatal(err)
+		}
+		g.pass()
+		deliverHost(t, g, "host-a", w)
+		now = now.Add(20 * time.Minute)
+	}
+
+	var st string
+	var attempts int
+	if err := g.d.Owner.QueryRow(t.Context(), `SELECT status, attempts FROM run_container_cleanups WHERE run_id = $1`, run).Scan(&st, &attempts); err != nil {
+		t.Fatal(err)
+	}
+	if st != "failed" || attempts != scheduler.DefaultCleanupMaxAttempts {
+		t.Fatalf("partial failure cleanup = (status=%q, attempts=%d), want (failed, %d)", st, attempts, scheduler.DefaultCleanupMaxAttempts)
+	}
+	wantBody := termLine1 + termLine2
+	if b, err := os.ReadFile(filepath.Join(g.copies, filepath.FromSlash(rel))); err != nil || string(b) != wantBody {
+		t.Fatalf("host transcript copy = %q (%v), want %d bytes", b, err, len(wantBody))
+	}
+	row, ok := queryTermTranscript(t, g, run, "host-a", rel)
+	if !ok || row.bytes != int64(len(wantBody)) || row.sha256 != termSHA(wantBody) {
+		t.Fatalf("server transcript receipt after permanent partial failure = (%+v, %v), want %d bytes", row, ok, len(wantBody))
+	}
+}
+
+type flakyRunningEngine struct {
+	*fakeEngine
+	mu         sync.Mutex
+	runningErr error
+}
+
+func (e *flakyRunningEngine) Running(ctx context.Context, container string) (bool, error) {
+	e.mu.Lock()
+	err := e.runningErr
+	e.mu.Unlock()
+	if err != nil {
+		return false, err
+	}
+	return e.fakeEngine.Running(ctx, container)
+}
+
+func TestV2HostLossTransientEngineErrorRetriesAndRecovers(t *testing.T) {
+	t.Parallel()
+	g := newV2Rig(t)
+	def := v2Definition(workflow.Project{Mode: workflow.ProjectFixed, Directory: g.repo})
+	def.Host = "host-a"
+	run := g.start(g.workflow("transient-engine", def), "transient engine")
+	g.pass()
+	g.deliver()
+
+	loseHost(t, g, "host-a", 6*time.Minute)
+	g.pass()
+	if err := g.h.srv.wf.Cancel(t.Context(), g.h.acct.ID, run); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate host restart while Docker daemon is temporarily unreachable (and run.json absent).
+	short := strings.ReplaceAll(run, "-", "")[:12]
+	if err := os.Remove(filepath.Join(g.state, short, "run.json")); err != nil {
+		t.Fatal(err)
+	}
+	flaky := &flakyRunningEngine{fakeEngine: g.eng, runningErr: errors.New("Cannot connect to the Docker daemon")}
+	cfg := g.cfg
+	cfg.Engine = flaky
+	g.m.Close()
+	m, err := runner.NewManager(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(m.Close)
+	w := &hostclient.Watcher{RunContainers: m}
+
+	now := time.Now().UTC().Add(time.Minute)
+	g.sched.Now = func() time.Time { return now }
+	if _, err := g.d.Owner.Exec(t.Context(), `UPDATE hosts SET stream_id = gen_random_uuid(), last_seen = $1 WHERE name = 'host-a'`, now); err != nil {
+		t.Fatal(err)
+	}
+	g.pass()
+	deliverHost(t, g, "host-a", w)
+
+	var st string
+	var attempts int
+	if err := g.d.Owner.QueryRow(t.Context(), `SELECT status, attempts FROM run_container_cleanups WHERE run_id = $1`, run).Scan(&st, &attempts); err != nil {
+		t.Fatal(err)
+	}
+	if st != "pending" || attempts != 1 {
+		t.Fatalf("after transient Docker error: status=%q attempts=%d, want (pending, 1)", st, attempts)
+	}
+
+	// Docker recovers -> next attempt succeeds and stops the container!
+	flaky.mu.Lock()
+	flaky.runningErr = nil
+	flaky.mu.Unlock()
+	now = now.Add(2 * time.Minute)
+	if _, err := g.d.Owner.Exec(t.Context(), `UPDATE hosts SET stream_id = gen_random_uuid(), last_seen = $1 WHERE name = 'host-a'`, now); err != nil {
+		t.Fatal(err)
+	}
+	g.pass()
+	deliverHost(t, g, "host-a", w)
+
+	c0, _ := runner.ContainerName(run, 0)
+	if up, _ := g.eng.Running(t.Context(), c0); up {
+		t.Fatalf("container %s still running after Docker recovered", c0)
+	}
+	if err := g.d.Owner.QueryRow(t.Context(), `SELECT status, attempts FROM run_container_cleanups WHERE run_id = $1`, run).Scan(&st, &attempts); err != nil {
+		t.Fatal(err)
+	}
+	if st != "succeeded" || attempts != 2 {
+		t.Fatalf("after Docker recovery: status=%q attempts=%d, want (succeeded, 2)", st, attempts)
+	}
+}
+
+func TestV2HostLossDrainingArchivedAndRetiredHosts(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name       string
+		sql        string
+		wantStatus string
+		wantUp     bool
+	}{
+		{"draining_online", `UPDATE hosts SET draining = true WHERE name = 'host-a'`, "succeeded", false},
+		{"archived_online", `UPDATE hosts SET archived_at = now() WHERE name = 'host-a'`, "succeeded", false},
+		{"retired", `UPDATE hosts SET lifecycle = 'retired' WHERE name = 'host-a'`, "failed", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			g := newV2Rig(t)
+			def := v2Definition(workflow.Project{Mode: workflow.ProjectFixed, Directory: g.repo})
+			def.Host = "host-a"
+			run := g.start(g.workflow("host-state-"+tc.name, def), "host state")
+			g.pass()
+			g.deliver()
+
+			loseHost(t, g, "host-a", 6*time.Minute)
+			g.pass()
+			if err := g.h.srv.wf.Cancel(t.Context(), g.h.acct.ID, run); err != nil {
+				t.Fatal(err)
+			}
+
+			reconnectHost(t, g, "host-a")
+			if _, err := g.d.Owner.Exec(t.Context(), tc.sql); err != nil {
+				t.Fatal(err)
+			}
+			g.pass()
+			g.deliver()
+
+			c0, _ := runner.ContainerName(run, 0)
+			up, _ := g.eng.Running(t.Context(), c0)
+			var st, lastErr string
+			if err := g.d.Owner.QueryRow(t.Context(), `SELECT status, last_error FROM run_container_cleanups WHERE run_id = $1`, run).Scan(&st, &lastErr); err != nil {
+				t.Fatal(err)
+			}
+			if st != tc.wantStatus || up != tc.wantUp {
+				t.Fatalf("%s: status=%q (want %q) running=%v (want %v) err=%q", tc.name, st, tc.wantStatus, up, tc.wantUp, lastErr)
+			}
+		})
 	}
 }

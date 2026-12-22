@@ -15,7 +15,8 @@ type Report struct {
 	CollectedAt    time.Time     `json:"collectedAt"` // when the host read it
 	Version        string        `json:"version"`     // the client binary's commit
 	Paseo          PaseoStatus   `json:"paseo"`
-	StartRetryKeys bool          `json:"startRetryKeys"` // understands stable creation keys on retry deliveries
+	StartRetryKeys bool          `json:"startRetryKeys"`         // understands stable creation keys on retry deliveries
+	ScopedRemove   bool          `json:"scopedRemove,omitempty"` // understands container-scoped abandoned run_container_remove
 	Identity       *HostIdentity `json:"identity,omitempty"`
 }
 

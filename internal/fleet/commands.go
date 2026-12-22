@@ -299,7 +299,7 @@ func (r *Registry) UpdateCommand(ctx context.Context, host string, u hostclient.
 			}
 		}
 		changed = true
-		if u.Status == hostclient.CommandSucceeded && len(u.Result) > 0 {
+		if (u.Status == hostclient.CommandSucceeded || (u.Status == hostclient.CommandFailed && kind == hostclient.RunContainerRemoveKind)) && len(u.Result) > 0 {
 			var res hostclient.CommandResult
 			if json.Unmarshal(u.Result, &res) == nil {
 				if kind == hostclient.RunContainerCheckpointKind || kind == hostclient.RunContainerRemoveKind {
@@ -311,7 +311,7 @@ func (r *Registry) UpdateCommand(ctx context.Context, host string, u hostclient.
 				}
 				// When park_agents succeeds, propagate any sub-agents it archived into queued send_message
 				// commands waiting on it via afterCommand so replies landing mid-park unpark them too.
-				if res.ParkedAgents != nil && len(*res.ParkedAgents) > 0 {
+				if u.Status == hostclient.CommandSucceeded && res.ParkedAgents != nil && len(*res.ParkedAgents) > 0 {
 					if _, err := tx.Exec(ctx, `UPDATE commands
 						SET args = jsonb_set(args, '{unparkAgents}', merged.ids)
 						FROM (

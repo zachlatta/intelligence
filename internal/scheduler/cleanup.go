@@ -35,9 +35,9 @@ const (
 
 var cleanupSHARe = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
 
-// ArmAbandonedCleanupTx records a durable, strictly scoped cleanup for the abandoned guest that
-// runID last ran on host. If no container identity (run_containers or run_credentials) was ever
-// recorded for (runID, host), nothing is armed.
+// ArmAbandonedCleanupTx records durable, strictly scoped cleanups for every container generation
+// of runID that may still survive on host (from run_containers and run_credentials). If no
+// container identity was ever recorded for (runID, host), nothing is armed.
 func ArmAbandonedCleanupTx(ctx context.Context, tx pgx.Tx, accountID int64, runID, host, reason string, at time.Time) error {
 	if host == "" || runID == "" {
 		return nil
@@ -45,35 +45,54 @@ func ArmAbandonedCleanupTx(ctx context.Context, tx pgx.Tx, accountID int64, runI
 	if reason != CleanupReasonMoved && reason != CleanupReasonTerminalLoss {
 		return fmt.Errorf("invalid cleanup reason %q", reason)
 	}
-	var containerID string
-	var generation int
-	err := tx.QueryRow(ctx, `SELECT container_id, generation FROM (
-			SELECT container_id, generation, 1 AS prio, updated_at AS ts
+	// Any generation strictly below the highest generation already confirmed in run_containers on
+	// this host was already removed by Create before Create reported creating; arm every
+	// generation at or above that floor so a minted-but-unstarted newer generation never masks a
+	// live older guest.
+	rows, err := tx.Query(ctx, `WITH confirmed AS (
+			SELECT coalesce(max(generation), 0) AS min_gen
+			FROM run_containers
+			WHERE run_id = $1::uuid AND host = $2
+		)
+		SELECT DISTINCT t.container_id, t.generation FROM (
+			SELECT container_id, generation
 			FROM run_containers
 			WHERE run_id = $1::uuid AND host = $2 AND phase <> 'removed'
-			UNION ALL
-			SELECT container_id, generation, 2 AS prio, created_at AS ts
+			UNION
+			SELECT container_id, generation
 			FROM run_credentials
 			WHERE run_id = $1::uuid AND host = $2
-		) t
-		ORDER BY generation DESC, prio ASC, ts DESC
-		LIMIT 1`, runID, host).Scan(&containerID, &generation)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil
-	}
+		) t, confirmed
+		WHERE t.generation >= confirmed.min_gen
+		ORDER BY t.generation ASC`, runID, host)
 	if err != nil {
 		return err
 	}
-	wantContainer, err := runner.ContainerName(runID, generation)
-	if err != nil || containerID != wantContainer {
-		return nil
+	type target struct {
+		containerID string
+		generation  int
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO run_container_cleanups
-		(account_id, run_id, host, container_id, generation, reason, status, max_attempts, created_at, updated_at, next_attempt_at)
-		VALUES ($1, $2::uuid, $3, $4, $5, $6, 'pending', $7, $8, $8, $8)
-		ON CONFLICT (run_id, host, container_id, generation) DO NOTHING`,
-		accountID, runID, host, containerID, generation, reason, DefaultCleanupMaxAttempts, at)
-	return err
+	targets, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (target, error) {
+		var t target
+		return t, row.Scan(&t.containerID, &t.generation)
+	})
+	if err != nil {
+		return err
+	}
+	for _, t := range targets {
+		wantContainer, err := runner.ContainerName(runID, t.generation)
+		if err != nil || t.containerID != wantContainer {
+			continue
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO run_container_cleanups
+			(account_id, run_id, host, container_id, generation, reason, status, max_attempts, created_at, updated_at, next_attempt_at)
+			VALUES ($1, $2::uuid, $3, $4, $5, $6, 'pending', $7, $8, $8, $8)
+			ON CONFLICT (run_id, host, container_id, generation) DO NOTHING`,
+			accountID, runID, host, t.containerID, t.generation, reason, DefaultCleanupMaxAttempts, at); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // supersedeHostCleanupsTx marks any pending abandoned-guest cleanups for (runID, host) as
@@ -90,8 +109,9 @@ func supersedeHostCleanupsTx(ctx context.Context, tx pgx.Tx, runID, host string,
 	return err
 }
 
-// RecordCleanupResult updates a queued run_container_cleanups row from a finished
-// run_container_remove command. It is idempotent and a no-op for non-cleanup commands.
+// RecordCleanupResult updates a run_container_cleanups row from a finished run_container_remove
+// command, including late success replies from earlier expired attempts. It is idempotent and a
+// no-op for non-cleanup commands.
 func RecordCleanupResult(ctx context.Context, db *pgxpool.Pool, c fleet.Command, res hostclient.CommandResult, at time.Time) error {
 	if c.Kind != hostclient.RunContainerRemoveKind || !c.Finished() {
 		return nil
@@ -103,16 +123,33 @@ func RecordCleanupResult(ctx context.Context, db *pgxpool.Pool, c fleet.Command,
 
 func recordCleanupResultTx(ctx context.Context, tx pgx.Tx, c fleet.Command, res hostclient.CommandResult, at time.Time) error {
 	var (
-		id, runID, host, containerID string
-		accountID                    int64
-		generation, attempts, maxAtt int
+		id, runID, host, containerID, prevStatus string
+		accountID                                int64
+		generation, attempts, maxAtt             int
 	)
-	err := tx.QueryRow(ctx, `SELECT id::text, account_id, run_id::text, host, container_id, generation, attempts, max_attempts
+	err := tx.QueryRow(ctx, `SELECT id::text, account_id, run_id::text, host, container_id, generation, status, attempts, max_attempts
 		FROM run_container_cleanups
 		WHERE command_id = $1::uuid AND status = 'queued'
-		FOR UPDATE`, c.ID).Scan(&id, &accountID, &runID, &host, &containerID, &generation, &attempts, &maxAtt)
+		FOR UPDATE`, c.ID).Scan(&id, &accountID, &runID, &host, &containerID, &generation, &prevStatus, &attempts, &maxAtt)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil
+		// Accept late succeeded replies from earlier expired attempts (including after the row
+		// moved back to pending, failed, or was already succeeded without recovery metadata).
+		if c.Status != hostclient.CommandSucceeded {
+			return nil
+		}
+		var a hostclient.RunContainerRemoveArgs
+		if json.Unmarshal(c.Args, &a) != nil || !a.Abandoned || a.RunID == "" || a.ContainerID == "" || a.Generation == nil {
+			return nil
+		}
+		err = tx.QueryRow(ctx, `SELECT id::text, account_id, run_id::text, host, container_id, generation, status, attempts, max_attempts
+			FROM run_container_cleanups
+			WHERE run_id = $1::uuid AND host = $2 AND container_id = $3 AND generation = $4
+			  AND status IN ('pending', 'queued', 'failed', 'succeeded')
+			FOR UPDATE`, a.RunID, c.Host, a.ContainerID, *a.Generation).
+			Scan(&id, &accountID, &runID, &host, &containerID, &generation, &prevStatus, &attempts, &maxAtt)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
 	}
 	if err != nil {
 		return err
@@ -127,8 +164,11 @@ func recordCleanupResultTx(ctx context.Context, tx pgx.Tx, c fleet.Command, res 
 	switch c.Status {
 	case hostclient.CommandSucceeded:
 		if rem != nil && rem.AlreadyReplaced {
+			if prevStatus == "succeeded" {
+				return nil
+			}
 			if _, err := tx.Exec(ctx, `UPDATE run_container_cleanups
-				SET status = 'superseded', last_error = '', updated_at = $2, completed_at = $2
+				SET status = 'superseded', last_error = '', updated_at = $2, completed_at = coalesce(completed_at, $2)
 				WHERE id = $1::uuid`, id, at); err != nil {
 				return err
 			}
@@ -142,10 +182,13 @@ func recordCleanupResultTx(ctx context.Context, tx pgx.Tx, c fleet.Command, res 
 				recovery_uncommitted = CASE WHEN $2 THEN $5 ELSE recovery_uncommitted END,
 				recovery_detail = CASE WHEN $6 <> '' THEN $6 ELSE recovery_detail END,
 				transcript_count = GREATEST(transcript_count, $7),
-				updated_at = $8, completed_at = $8
+				updated_at = $8, completed_at = coalesce(completed_at, $8)
 			WHERE id = $1::uuid`,
 			id, recKept, recDir, recHead, recUncommitted, recDetail, txCount, at); err != nil {
 			return err
+		}
+		if prevStatus == "succeeded" {
+			return nil
 		}
 		// Only mark run_containers removed if the run is terminal AND run_containers still points
 		// to this exact (host, container_id, generation) — never overwrite a replacement guest.
@@ -195,7 +238,7 @@ func recordCleanupResultTx(ctx context.Context, tx pgx.Tx, c fleet.Command, res 
 		if len(errMsg) > 1000 {
 			errMsg = errMsg[:1000]
 		}
-		terminal := isNonRetryableCleanupError(errMsg) || attempts >= maxAtt
+		terminal := isNonRetryableCleanupError(rem, errMsg) || attempts >= maxAtt
 		if terminal {
 			if _, err := tx.Exec(ctx, `UPDATE run_container_cleanups
 				SET status = 'failed', last_error = $2,
@@ -264,13 +307,23 @@ func isTerminalRunStatus(status string) bool {
 	return status == "succeeded" || status == "failed" || status == "canceled"
 }
 
-func isNonRetryableCleanupError(errMsg string) bool {
+// isNonRetryableCleanupError prefers the host's typed FailureKind so temporary engine errors are
+// always retried while real identity ambiguity fails closed. Legacy client refusals ("unknown
+// field") remain retryable with bounded backoff so self-updating hosts complete cleanup once
+// upgraded.
+func isNonRetryableCleanupError(rem *runner.RemoveResult, errMsg string) bool {
+	if rem != nil {
+		switch rem.FailureKind {
+		case runner.RemoveFailureAmbiguous:
+			return true
+		case runner.RemoveFailureTransient:
+			return false
+		}
+	}
 	lower := strings.ToLower(errMsg)
 	for _, needle := range []string{
-		"unknown field",
-		"unknown command kind",
-		"ambiguous",
-		"does not match",
+		"ambiguous local state",
+		"containerid does not match",
 		"container engine does not support container-scoped removal",
 	} {
 		if strings.Contains(lower, needle) {
@@ -293,7 +346,7 @@ func cleanupRetryDelay(attempts int) time.Duration {
 }
 
 // ReconcileCleanups settles finished or expired abandoned-guest cleanup commands and dispatches
-// scoped cleanup commands for pending abandoned guests whose hosts are currently available.
+// scoped cleanup commands for pending abandoned guests whose hosts hold a live stream.
 func (s *Scheduler) ReconcileCleanups(ctx context.Context) error {
 	return s.reconcileCleanups(ctx, "")
 }
@@ -316,8 +369,22 @@ func (s *Scheduler) reconcileCleanups(ctx context.Context, onlyHost string) erro
 		errs = append(errs, err)
 	}
 
-	// 2. Dispatch pending cleanups whose target host is currently available and still owned by the
-	//    same account.
+	// 2. Explicitly fail pending cleanups for permanently retired hosts so incomplete cleanup is
+	//    observable rather than stuck pending forever.
+	if _, err := s.DB.Exec(ctx, `UPDATE run_container_cleanups cl
+		SET status = 'failed', last_error = 'host is retired', updated_at = $1, completed_at = $1
+		FROM hosts h
+		WHERE h.name = cl.host
+		  AND cl.status = 'pending'
+		  AND ($2 = '' OR cl.host = $2)
+		  AND h.lifecycle = 'retired'`, now, onlyHost); err != nil {
+		errs = append(errs, err)
+	}
+
+	// 3. Dispatch pending cleanups whose target host holds a live stream and still belongs to the
+	//    same account. Draining and archived hosts still receive cleanup when connected so
+	//    abandoned guests are retired; retired hosts are excluded above. Dispatch lowest
+	//    generation first, one in-flight cleanup per (run_id, host) at a time.
 	rows, err := s.DB.Query(ctx, `SELECT cl.id::text
 		FROM run_container_cleanups cl
 		JOIN hosts h ON h.name = cl.host
@@ -325,10 +392,13 @@ func (s *Scheduler) reconcileCleanups(ctx context.Context, onlyHost string) erro
 		WHERE cl.status = 'pending'
 		  AND cl.next_attempt_at <= $1
 		  AND ($2 = '' OR cl.host = $2)
-		  AND h.archived_at IS NULL
 		  AND h.lifecycle <> 'retired'
-		  AND host_availability(h, $1) = 'available'
-		ORDER BY cl.created_at, cl.id
+		  AND h.stream_id IS NOT NULL AND h.last_seen > $1 - interval '1 minute'
+		  AND NOT EXISTS (
+			SELECT 1 FROM run_container_cleanups q
+			WHERE q.run_id = cl.run_id AND q.host = cl.host AND q.status = 'queued'
+		  )
+		ORDER BY cl.generation ASC, cl.created_at, cl.id
 		LIMIT $3`, now, onlyHost, cleanupBatchLimit)
 	if err != nil {
 		return errors.Join(append(errs, err)...)
@@ -424,7 +494,7 @@ func (s *Scheduler) dispatchCleanupTx(ctx context.Context, tx pgx.Tx, id string,
 	}
 
 	// Verify account ownership of both run and host and lock the run row to prevent racing with
-	// placement back onto the same host.
+	// placement back onto the same host or another generation's cleanup on the same host.
 	var runStatus, runHost, runtime string
 	err = tx.QueryRow(ctx, `SELECT r.status, r.host, r.runtime
 		FROM workflow_runs r
@@ -447,6 +517,17 @@ func (s *Scheduler) dispatchCleanupTx(ctx context.Context, tx pgx.Tx, id string,
 		return err
 	}
 
+	var inFlight bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (
+			SELECT 1 FROM run_container_cleanups
+			WHERE run_id = $1::uuid AND host = $2 AND status = 'queued'
+		)`, runID, host).Scan(&inFlight); err != nil {
+		return err
+	}
+	if inFlight {
+		return nil
+	}
+
 	// Safety check: only dispatch after a verified move (placed on a different host) or terminal
 	// loss. Never stop an active guest on the same host at the target generation.
 	if !isTerminalRunStatus(runStatus) {
@@ -464,7 +545,7 @@ func (s *Scheduler) dispatchCleanupTx(ctx context.Context, tx pgx.Tx, id string,
 				return err
 			}
 			_, err = tx.Exec(ctx, `UPDATE run_container_cleanups
-				SET status = 'failed', last_error = 'ambiguous state: run is currently active on this host at the target generation',
+				SET status = 'failed', last_error = 'ambiguous local state: run is currently active on this host at the target generation',
 					updated_at = $2, completed_at = $2
 				WHERE id = $1::uuid`, id, now)
 			return err

@@ -1764,9 +1764,19 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
 - **Host commands.** `run_container_create {runId, generation, image (pinned by digest), repo,
   branch, base, cpus, memoryMb, pidsLimit, providers, routes, capTokens, noPaseo, noRestore,
   ttlSeconds}`, `run_container_exec {runId, argv}`, `run_container_checkpoint {runId, reason, step}`
-  and `run_container_remove {runId, collect}`. The engine queues a checkpoint at every `next`,
-  `back` and `skip` of a container run (for the step it leaves), and when the run ends (succeeded,
-  failed or canceled) a `run_container_remove` with `collect` in place of V1's workspace archive.
+  and `run_container_remove {runId, collect, containerId, generation, abandoned}`. The engine
+  queues a checkpoint at every `next`, `back` and `skip` of a container run (for the step it
+  leaves), and when the run ends (succeeded, failed or canceled) a `run_container_remove` with
+  `collect` in place of V1's workspace archive. When a container host is lost and its run moves to
+  another host or ends terminally, the scheduler records each potentially surviving generation in
+  `run_container_cleanups` (readable via `/api/sql`, RLS-scoped per account) without touching the
+  first pinned retry or its surviving checkout. When the lost host reconnects (including while
+  draining or after a restart or prolonged absence), the scheduler dispatches a strictly scoped
+  `run_container_remove` (`containerId`, `generation`, `abandoned: true`) that legacy clients
+  reject (fail closed) and updated hosts execute without touching newer replacements: stopping only
+  that container, retiring its network, relays and credential state, copying final transcripts, and
+  preserving all non-credential work under `work/` separately in
+  `<StateDir>/recovered/<run12>-g<generation>/` (bounded by count and age).
 - **Create.** The host (`runner.Manager`) removes any older container of the run, makes the run's
   network (`netfw`), mints a run credential bound to the container `ir-<run12>-g<generation>`
   (`POST /api/v2/runs/{id}/credentials`), derives a gateway token from it, and, when the run has

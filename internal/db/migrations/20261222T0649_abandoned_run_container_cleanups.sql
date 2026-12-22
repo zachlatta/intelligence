@@ -62,6 +62,9 @@ COMMENT ON COLUMN run_container_cleanups.updated_at IS 'when the cleanup row las
 COMMENT ON COLUMN run_container_cleanups.next_attempt_at IS 'earliest time the next cleanup attempt may be dispatched';
 COMMENT ON COLUMN run_container_cleanups.completed_at IS 'when the cleanup reached a terminal state (succeeded, failed, or superseded)';
 
+ALTER TABLE hosts ADD COLUMN scoped_remove boolean NOT NULL DEFAULT false;
+COMMENT ON COLUMN hosts.scoped_remove IS 'true once the host''s current stream reports support for container-scoped abandoned run_container_remove';
+
 ALTER TABLE run_container_cleanups ENABLE ROW LEVEL SECURITY;
 CREATE POLICY own_rows ON run_container_cleanups FOR SELECT
     USING (account_id = (SELECT current_account_id()));

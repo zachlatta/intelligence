@@ -547,9 +547,15 @@ func (e *Engine) retryContainerCreate(ctx context.Context, tx pgx.Tx, r run, rea
 }
 
 // containerCommandUpdated follows a V2 run's command that finished: its container is ready (or
-// not), its finder started, or its orchestrator started.
+// not), its finder started, or its orchestrator started. Late answers for an ended run, a run
+// back in the queue, or a run now placed on another host are ignored after clearing any stale
+// pending_command pointer so a lost host can never restart a terminal or moved run.
 func (e *Engine) containerCommandUpdated(ctx context.Context, tx pgx.Tx, r run, c fleet.Command, res hostclient.CommandResult) error {
 	at := e.Now()
+	if r.Status == Succeeded || r.Status == Failed || r.Status == Canceled || r.Status == Queued || r.Host == "" || r.Host != c.Host {
+		_, err := tx.Exec(ctx, `UPDATE workflow_runs SET pending_command = NULL WHERE id = $1 AND pending_command = $2`, r.ID, c.ID)
+		return err
+	}
 	if c.Status != hostclient.CommandSucceeded {
 		if c.Kind == hostclient.RunContainerCreateKind && r.StartRetries < containerStartRetryLimit {
 			if reason, ok := transientContainerStartFailure(c, r.Repo); ok {
@@ -791,7 +797,10 @@ func (e *Engine) setContainerWait(ctx context.Context, tx pgx.Tx, r run, status 
 // CopyTranscripts). UpdateCommand records them atomically when the result arrives; calling this
 // again from CommandUpdated is idempotent and reconciles any succeeded command recorded without it.
 func (e *Engine) recordContainerTranscripts(ctx context.Context, c fleet.Command, res hostclient.CommandResult) error {
-	if c.Status != hostclient.CommandSucceeded || res.RunContainer == nil {
+	if res.RunContainer == nil {
+		return nil
+	}
+	if c.Status != hostclient.CommandSucceeded && !(c.Status == hostclient.CommandFailed && c.Kind == hostclient.RunContainerRemoveKind) {
 		return nil
 	}
 	if c.Kind != hostclient.RunContainerCheckpointKind && c.Kind != hostclient.RunContainerRemoveKind {

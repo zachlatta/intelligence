@@ -1,10 +1,12 @@
 package runner
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -285,5 +287,195 @@ func TestPruneRecoveredDirsBoundsCountAndAge(t *testing.T) {
 		if n == "expired-old" || n == "live-0" || n == "live-1" {
 			t.Fatalf("expected %s to be pruned, remaining=%v", n, names)
 		}
+	}
+}
+
+func initGitCheckout(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "-C", dir, "init", "-q").CombinedOutput(); err != nil {
+		t.Fatalf("git init %s: %v %s", dir, err, out)
+	}
+}
+
+func TestAbandonedScopedCleanupRetryWithNewCommandAndCrashBetweenMoveAndMeta(t *testing.T) {
+	t.Parallel()
+
+	t.Run("retry under a new command ID still surfaces preserved recovery", func(t *testing.T) {
+		t.Parallel()
+		f := newFinalRig(t)
+		_, name, _ := CloneURL(startSpec(0).Repo)
+		co := filepath.Join(f.dir, "work", name)
+		initGitCheckout(t, co)
+		writeFile(t, filepath.Join(co, "draft.txt"), "uncheckpointed\n")
+
+		g0 := 0
+		c0, _ := ContainerName(startRun, 0)
+		r1, err := f.m.RemoveCommand(t.Context(), RemoveRequest{
+			RunID: startRun, ContainerID: c0, Generation: &g0, Abandoned: true, CommandID: removeCmd1,
+		})
+		if err != nil || !r1.RecoveryKept || r1.RecoveryDir == "" {
+			t.Fatalf("first cleanup = (%+v, %v), want RecoveryKept=true", r1, err)
+		}
+		// Retry under a brand-new command ID after runDir is already gone.
+		r2, err := f.m.RemoveCommand(t.Context(), RemoveRequest{
+			RunID: startRun, ContainerID: c0, Generation: &g0, Abandoned: true, CommandID: removeCmd2,
+		})
+		if err != nil || !r2.RecoveryKept || r2.RecoveryDir != r1.RecoveryDir {
+			t.Fatalf("retry under new command = (%+v, %v), want RecoveryKept=true dir=%q", r2, err, r1.RecoveryDir)
+		}
+	})
+
+	t.Run("crash between moving work and writing recovery.json repairs metadata on retry", func(t *testing.T) {
+		t.Parallel()
+		f := newFinalRig(t)
+		_, name, _ := CloneURL(startSpec(0).Repo)
+		co := filepath.Join(f.dir, "work", name)
+		initGitCheckout(t, co)
+		writeFile(t, filepath.Join(co, "draft.txt"), "uncheckpointed\n")
+
+		// Simulate crash right after moving checkout into recovered/<run12>-g0/ before recovery.json is written.
+		dst := filepath.Join(f.cfg.StateDir, recoveredDirName, filepath.Base(f.dir)+"-g0")
+		if err := os.MkdirAll(dst, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(co, filepath.Join(dst, name)); err != nil {
+			t.Fatal(err)
+		}
+		f.restart(t)
+
+		g0 := 0
+		c0, _ := ContainerName(startRun, 0)
+		r, err := f.m.RemoveCommand(t.Context(), RemoveRequest{
+			RunID: startRun, ContainerID: c0, Generation: &g0, Abandoned: true, CommandID: removeCmd2,
+		})
+		if err != nil || !r.RecoveryKept || r.RecoveryDir == "" {
+			t.Fatalf("after crash between move and meta = (%+v, %v), want RecoveryKept=true", r, err)
+		}
+		if _, err := os.Stat(filepath.Join(dst, recoveryMetaName)); err != nil {
+			t.Fatalf("recovery.json not reconstructed: %v", err)
+		}
+		if b, err := os.ReadFile(filepath.Join(dst, name, "draft.txt")); err != nil || string(b) != "uncheckpointed\n" {
+			t.Fatalf("preserved draft.txt = %q (%v)", b, err)
+		}
+	})
+}
+
+func TestAbandonedScopedCleanupPreservesAllWorkOutsideCheckout(t *testing.T) {
+	t.Parallel()
+
+	t.Run("preserves primary checkout, second clone, linked worktree, and loose files", func(t *testing.T) {
+		t.Parallel()
+		f := newFinalRig(t)
+		_, name, _ := CloneURL(startSpec(0).Repo)
+		co := filepath.Join(f.dir, "work", name)
+		initGitCheckout(t, co)
+		writeFile(t, filepath.Join(co, "primary.txt"), "primary\n")
+		writeFile(t, filepath.Join(f.dir, "work", "second-clone", "notes.md"), "work beside checkout\n")
+		writeFile(t, filepath.Join(f.dir, "work", "linked-wt", "wt.txt"), "worktree file\n")
+		writeFile(t, filepath.Join(f.dir, "work", "loose.txt"), "loose work\n")
+
+		g0 := 0
+		c0, _ := ContainerName(startRun, 0)
+		r, err := f.m.RemoveCommand(t.Context(), RemoveRequest{
+			RunID: startRun, ContainerID: c0, Generation: &g0, Abandoned: true, CommandID: removeCmd1,
+		})
+		if err != nil || !r.RecoveryKept || !r.RecoveryUncommitted {
+			t.Fatalf("cleanup = (%+v, %v), want RecoveryKept=true RecoveryUncommitted=true", r, err)
+		}
+		recRoot := filepath.Join(f.cfg.StateDir, filepath.FromSlash(r.RecoveryDir))
+		for _, check := range []struct {
+			rel, want string
+		}{
+			{filepath.Join(name, "primary.txt"), "primary\n"},
+			{filepath.Join("second-clone", "notes.md"), "work beside checkout\n"},
+			{filepath.Join("linked-wt", "wt.txt"), "worktree file\n"},
+			{"loose.txt", "loose work\n"},
+		} {
+			if b, err := os.ReadFile(filepath.Join(recRoot, check.rel)); err != nil || string(b) != check.want {
+				t.Fatalf("recovered %s = %q (%v), want %q", check.rel, b, err, check.want)
+			}
+		}
+		// Credentials and runtime dirs must NOT be in recovered/.
+		for _, forbidden := range []string{"run.json", "io", "home"} {
+			if _, err := os.Stat(filepath.Join(recRoot, forbidden)); !os.IsNotExist(err) {
+				t.Fatalf("recovered dir unexpectedly contains %s", forbidden)
+			}
+		}
+	})
+
+	t.Run("preserves loose work even when there is no valid git checkout", func(t *testing.T) {
+		t.Parallel()
+		f := newFinalRig(t)
+		writeFile(t, filepath.Join(f.dir, "work", "scratch-notes.txt"), "no git repo here\n")
+
+		g0 := 0
+		c0, _ := ContainerName(startRun, 0)
+		r, err := f.m.RemoveCommand(t.Context(), RemoveRequest{
+			RunID: startRun, ContainerID: c0, Generation: &g0, Abandoned: true, CommandID: removeCmd1,
+		})
+		if err != nil || !r.RecoveryKept || r.RecoveryDir == "" {
+			t.Fatalf("no-checkout cleanup = (%+v, %v), want RecoveryKept=true", r, err)
+		}
+		recFile := filepath.Join(f.cfg.StateDir, filepath.FromSlash(r.RecoveryDir), "scratch-notes.txt")
+		if b, err := os.ReadFile(recFile); err != nil || string(b) != "no git repo here\n" {
+			t.Fatalf("recovered loose file = %q (%v)", b, err)
+		}
+	})
+}
+
+type flakyAbandonedRunningEngine struct {
+	*startEngine
+	mu         sync.Mutex
+	runningErr error
+}
+
+func (e *flakyAbandonedRunningEngine) Running(ctx context.Context, container string) (bool, error) {
+	e.mu.Lock()
+	err := e.runningErr
+	e.mu.Unlock()
+	if err != nil {
+		return false, err
+	}
+	return e.startEngine.Running(ctx, container)
+}
+
+func TestAbandonedScopedCleanupTransientEngineErrorIsRetryable(t *testing.T) {
+	t.Parallel()
+	f := newFinalRig(t)
+	fe := &flakyAbandonedRunningEngine{startEngine: f.eng, runningErr: errors.New("Cannot connect to the Docker daemon")}
+	f.cfg.Engine = fe
+	f.restart(t)
+	// Remove run.json to exercise Case 3 Engine.Running check.
+	if err := os.Remove(filepath.Join(f.dir, "run.json")); err != nil {
+		t.Fatal(err)
+	}
+
+	g0 := 0
+	c0, _ := ContainerName(startRun, 0)
+	res1, err := f.m.RemoveCommand(t.Context(), RemoveRequest{
+		RunID: startRun, ContainerID: c0, Generation: &g0, Abandoned: true, CommandID: removeCmd1,
+	})
+	if err == nil {
+		t.Fatal("expected error when Docker daemon is unavailable")
+	}
+	if res1.FailureKind != RemoveFailureTransient {
+		t.Fatalf("FailureKind = %q, want %q", res1.FailureKind, RemoveFailureTransient)
+	}
+	if strings.Contains(strings.ToLower(err.Error()), "ambiguous") {
+		t.Fatalf("transient engine error must not be labeled ambiguous: %v", err)
+	}
+
+	// Docker comes back up -> retry succeeds!
+	fe.mu.Lock()
+	fe.runningErr = nil
+	fe.mu.Unlock()
+	res2, err := f.m.RemoveCommand(t.Context(), RemoveRequest{
+		RunID: startRun, ContainerID: c0, Generation: &g0, Abandoned: true, CommandID: removeCmd1, Redelivery: true,
+	})
+	if err != nil {
+		t.Fatalf("retry after Docker recovery failed: %v (res=%+v)", err, res2)
 	}
 }

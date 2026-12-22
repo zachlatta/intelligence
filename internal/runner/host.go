@@ -159,6 +159,14 @@ func deliveryOf(meta Meta) *Delivery {
 	return d
 }
 
+// Typed failure classifications for scoped abandoned-guest removal so the server distinguishes
+// transient engine/network failures (retryable) from real local identity ambiguity (fail closed).
+const (
+	RemoveFailureNone      = ""
+	RemoveFailureTransient = "transient"
+	RemoveFailureAmbiguous = "ambiguous"
+)
+
 // RemoveResult says whether the last checkpoint was kept: removal goes on when it fails.
 type RemoveResult struct {
 	Container  string            `json:"container"`
@@ -176,6 +184,8 @@ type RemoveResult struct {
 	UncertainReason string `json:"uncertainReason,omitempty"`
 	// AlreadyReplaced reports that a scoped removal found a newer generation already running on this host.
 	AlreadyReplaced bool `json:"alreadyReplaced,omitempty"`
+	// FailureKind classifies a failed scoped removal (RemoveFailureTransient or RemoveFailureAmbiguous).
+	FailureKind string `json:"failureKind,omitempty"`
 	// Recovery* describe uncheckpointed work preserved separately during an abandoned-guest cleanup.
 	RecoveryKept        bool   `json:"recoveryKept,omitempty"`
 	RecoveryDir         string `json:"recoveryDir,omitempty"`

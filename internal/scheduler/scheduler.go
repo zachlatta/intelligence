@@ -434,7 +434,7 @@ func (s *Scheduler) reapLost(ctx context.Context, tx pgx.Tx) error {
 			if g.losses == 0 {
 				why = fmt.Sprintf("host %s was lost (no stream for %s)", g.host, s.lostAfter())
 			}
-			if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET status = 'failed', error = $2, finished_at = $3, updated_at = $3 WHERE id = $1`,
+			if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET status = 'failed', error = $2, pending_command = NULL, finished_at = $3, updated_at = $3 WHERE id = $1`,
 				g.run, why, now); err != nil {
 				return err
 			}
@@ -458,7 +458,7 @@ func (s *Scheduler) reapLost(ctx context.Context, tx pgx.Tx) error {
 			queued_at = $3, queue_reason = '' WHERE run_id = $1`, g.run, g.host, now); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET status = 'queued', host = '', queue_reason = $2, updated_at = $3 WHERE id = $1`,
+		if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET status = 'queued', host = '', pending_command = NULL, queue_reason = $2, updated_at = $3 WHERE id = $1`,
 			g.run, why, now); err != nil {
 			return err
 		}
