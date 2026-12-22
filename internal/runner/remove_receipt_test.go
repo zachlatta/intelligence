@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -652,6 +653,83 @@ func TestRemoveCommandLiveContainerAfterFailedRemovalPreservesNewerWork(t *testi
 			if err != nil || !res3.Replayed || !strings.Contains(res3.CheckpointError, checkoutKept) ||
 				res3.Checkpoint == nil || res3.Checkpoint.Head != strings.Repeat("a", 40) {
 				t.Fatalf("replay after failed retry collection = %+v (%v)", res3, err)
+			}
+		})
+	}
+}
+
+type failingRunningEngine struct{ *startEngine }
+
+func (failingRunningEngine) Running(context.Context, string) (bool, error) {
+	return false, errors.New("docker inspect: timeout")
+}
+
+func TestRemoveCommandSurvivingContainerUncollectableAtRetryKeepsCheckout(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"container died without collect", "running inspect fails"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			f := newFinalRig(t)
+			writeFile(t, filepath.Join(f.dir, "work/app/.git/HEAD"), "ref: refs/heads/main\n")
+			f.eng.exec = func([]string) ExecResult {
+				b, _ := json.Marshal(Meta{Head: strings.Repeat("a", 40)})
+				writeFile(t, filepath.Join(f.dir, "io", CheckpointDir, MetaName), string(b))
+				return ExecResult{}
+			}
+			// Both Stop and RemoveRun fail on attempt 1 so the container survives after saving head A.
+			down := errors.New("cannot connect to the Docker daemon")
+			f.eng.mu.Lock()
+			f.eng.stopErr, f.eng.removeErr = down, down
+			f.eng.mu.Unlock()
+
+			req := RemoveRequest{RunID: startRun, Collect: true, CommandID: removeCmd1}
+			res1, err := f.m.RemoveCommand(t.Context(), req)
+			if err == nil || res1.Checkpoint == nil || res1.Checkpoint.Head != strings.Repeat("a", 40) || f.eng.live() != 1 {
+				t.Fatalf("attempt 1 = %+v err=%v live=%d", res1, err, f.eng.live())
+			}
+
+			// Agents write newer work while the container is still live; before retry it either
+			// dies without io/collect or Engine.Running returns an error.
+			laterWork := filepath.Join(f.dir, "work/app/later.txt")
+			writeFile(t, laterWork, "work after checkpoint A")
+			f.eng.mu.Lock()
+			f.eng.stopErr, f.eng.removeErr = nil, nil
+			if mode == "container died without collect" {
+				clear(f.eng.running)
+			}
+			f.eng.mu.Unlock()
+			if mode == "running inspect fails" {
+				f.cfg.Engine = failingRunningEngine{f.eng}
+			}
+			f.restart(t)
+			if err := f.m.Resume(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+
+			req.Redelivery = true
+			res2, err := f.m.RemoveCommand(t.Context(), req)
+			if err != nil {
+				t.Fatalf("retry RemoveCommand: %v", err)
+			}
+			if _, err := os.Stat(laterWork); err != nil {
+				t.Fatalf("newer work was deleted on retry: %v", err)
+			}
+			if !isCheckout(filepath.Join(f.dir, "work/app")) {
+				t.Fatal("checkout was not kept on disk")
+			}
+			if !strings.Contains(res2.CheckpointError, checkoutKept) {
+				t.Fatalf("expected CheckpointError mentioning %q, got %q", checkoutKept, res2.CheckpointError)
+			}
+			if res2.Checkpoint == nil || res2.Checkpoint.Head != strings.Repeat("a", 40) {
+				t.Fatalf("expected earlier checkpoint A preserved alongside CheckpointError, got %+v", res2.Checkpoint)
+			}
+
+			// Replay after restart preserves both CheckpointError and checkpoint A.
+			f.restart(t)
+			res3, err := f.m.RemoveCommand(t.Context(), req)
+			if err != nil || !res3.Replayed || !strings.Contains(res3.CheckpointError, checkoutKept) ||
+				res3.Checkpoint == nil || res3.Checkpoint.Head != strings.Repeat("a", 40) {
+				t.Fatalf("replay = %+v (%v)", res3, err)
 			}
 		})
 	}

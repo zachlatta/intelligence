@@ -1113,11 +1113,11 @@ func (m *Manager) Remove(ctx context.Context, runID string, collect bool) (Remov
 		return RemoveResult{}, errors.New("a run container needs the run's id")
 	}
 	defer m.lockRun(runID)()
-	res, _, _, err := m.removeLocked(ctx, runID, collect, false)
+	res, _, _, _, err := m.removeLocked(ctx, runID, collect, false)
 	return res, err
 }
 
-func (m *Manager) removeLocked(ctx context.Context, runID string, collect, priorCheckpointSaved bool) (RemoveResult, bool, string, error) {
+func (m *Manager) removeLocked(ctx context.Context, runID string, collect, priorCheckpointSaved bool) (RemoveResult, bool, string, bool, error) {
 	r := m.record(runID)
 	gen := -1
 	if r != nil {
@@ -1126,7 +1126,8 @@ func (m *Manager) removeLocked(ctx context.Context, runID string, collect, prior
 	m.noteRemoved(runID, gen)
 	if r == nil {
 		// Nothing recorded: still make sure no container or network of the run is left.
-		err := errors.Join(m.cfg.Engine.RemoveRun(ctx, runID), m.cfg.Network.Remove(ctx, runID))
+		rmErr := m.cfg.Engine.RemoveRun(ctx, runID)
+		err := errors.Join(rmErr, m.cfg.Network.Remove(ctx, runID))
 		var res RemoveResult
 		var kept bool
 		var cpOutcome string
@@ -1150,7 +1151,7 @@ func (m *Manager) removeLocked(ctx context.Context, runID string, collect, prior
 				_ = os.RemoveAll(dir)
 			}
 		}
-		return res, kept, cpOutcome, err
+		return res, kept, cpOutcome, rmErr == nil, err
 	}
 	r.removed.Store(true) // a start still waiting for this container stops (Create)
 	g := r.st.Generation
@@ -1211,7 +1212,7 @@ func (m *Manager) removeLocked(ctx context.Context, runID string, collect, prior
 	r.mu.Lock()
 	m.collectTranscripts(r)
 	r.mu.Unlock()
-	err := m.teardown(ctx, r, "container_exit", how)
+	stopped, err := m.teardownWithStatus(ctx, r, "container_exit", how)
 	r.mu.Lock()
 	res.Transcripts = r.st.Transcripts
 	r.mu.Unlock()
@@ -1224,10 +1225,10 @@ func (m *Manager) removeLocked(ctx context.Context, runID string, collect, prior
 			Detail: err.Error()}); rerr != nil {
 			m.cfg.Logf("runner: run %s: reporting %s: %v", runID, PhaseFailed, rerr)
 		}
-		return res, kept, cpOutcome, err
+		return res, kept, cpOutcome, stopped, err
 	}
 	report(PhaseRemoved, res.CheckpointError)
-	return res, kept, cpOutcome, nil
+	return res, kept, cpOutcome, stopped, nil
 }
 
 // checkoutKept says, in a removal's result and report, that the run's checkout stayed on the host.
@@ -1326,6 +1327,11 @@ const (
 // A start a newer generation replaced on this host touches only its own container and credential:
 // the run's network, containers and directory are the newer one's.
 func (m *Manager) teardown(ctx context.Context, r *run, reason string, how teardownHow) error {
+	_, err := m.teardownWithStatus(ctx, r, reason, how)
+	return err
+}
+
+func (m *Manager) teardownWithStatus(ctx context.Context, r *run, reason string, how teardownHow) (bool, error) {
 	m.detachRun(r)
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -1358,7 +1364,7 @@ func (m *Manager) teardown(ctx context.Context, r *run, reason string, how teard
 		}
 	}
 	if replaced {
-		return errors.Join(errs...)
+		return stopped, errors.Join(errs...)
 	}
 	if how != failedStart {
 		if stopped {
@@ -1396,7 +1402,7 @@ func (m *Manager) teardown(ctx context.Context, r *run, reason string, how teard
 	if err != nil {
 		m.cfg.Logf("runner: run %s: tearing down %s: %v", r.st.RunID, r.st.Container, err)
 	}
-	return err
+	return stopped, err
 }
 
 // detachRun is detach for r alone: it leaves a newer run in r's place, but always stops what r
