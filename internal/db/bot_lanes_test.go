@@ -50,7 +50,7 @@ func TestBotLanesMigrationUpgradesALiveBotAndCanBeReverted(t *testing.T) {
 	}
 
 	must(`DROP SCHEMA public CASCADE; CREATE SCHEMA public`)
-	if err := db.MigrateFrom(ctx, d.Owner, shippedMigrations(t, "20261222T1439_bot_turn_lanes.sql")); err != nil {
+	if err := db.MigrateFrom(ctx, d.Owner, shippedMigrations(t, "20261222T1453_bot_turn_lanes.sql")); err != nil {
 		t.Fatalf("previous schema: %v", err)
 	}
 	before := columns()
