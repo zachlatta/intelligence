@@ -286,6 +286,7 @@ func (a *app) botsNextPage(v viewer) http.HandlerFunc {
 					return
 				}
 				data["Title"], data["BotID"], data["Name"], data["File"] = name, b.ID, name, f
+				data["UpdatedAt"] = f.UpdatedAt.UTC().Format(time.RFC3339)
 			}
 		}
 		roster, err := readBotRoster(ctx, v.pool)
