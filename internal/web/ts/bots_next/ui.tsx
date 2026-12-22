@@ -6,6 +6,7 @@ import { inboxTime } from "../bots/logic";
 import { Engine, type AppState } from "./engine";
 import { routeURL, type Route } from "./router";
 import { useStore } from "./store";
+import { touchOnly } from "./viewport";
 
 export const EngineContext = createContext<Engine | null>(null);
 
@@ -107,10 +108,12 @@ export function Dialog(props: { label: string; onClose: () => void; className: s
   useEffect(() => {
     const el = ref.current;
     el?.showModal();
+    // not the first button, which showModal picks; and a phone's keyboard stays closed
+    ((touchOnly() ? null : el?.querySelector<HTMLElement>("[data-autofocus]")) ?? el)?.focus();
     return () => el?.close();
   }, []);
   return (
-    <dialog ref={ref} aria-label={props.label} className={props.className}
+    <dialog ref={ref} tabIndex={-1} aria-label={props.label} className={props.className}
       onCancel={(e) => {
         if (e.target !== ref.current) return; // a file picker's cancel bubbles too
         e.preventDefault();

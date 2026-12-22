@@ -36,7 +36,7 @@ export function Roster({ shown }: { shown: boolean }): ReactNode {
   const primary = active.find((b) => b.primary);
   const list = (bots: BotRosterRow[]): ReactNode => (
     <ul className="flex flex-col gap-0.5">
-      {bots.map((b) => <RosterRow key={b.id} bot={b} current={current !== "" && engine.botOf(current, roster)?.id === b.id} />)}
+      {bots.map((b) => <RosterRow key={b.id} bot={b} hero={b === primary && !query} current={current !== "" && engine.botOf(current, roster)?.id === b.id} />)}
     </ul>
   );
   return (
@@ -83,11 +83,11 @@ function Group({ name, bots, open, children }: { name: string; bots: BotRosterRo
   );
 }
 
-function RosterRow({ bot, current }: { bot: BotRosterRow; current: boolean }): ReactNode {
+function RosterRow({ bot, current, hero }: { bot: BotRosterRow; current: boolean; hero: boolean }): ReactNode {
   const line = preview(bot);
   const unread = bot.archived ? 0 : bot.unread;
   return (
-    <li data-bot={bot.slug}>
+    <li data-bot={bot.slug} className={cx(hero && "max-md:hidden")}>
       <Link to={{ bot: Engine.refOf(bot) }} current={current} className={cx("flex min-w-0 items-center gap-3 rounded-[14px] px-2.5 py-2.5 text-fg hover:text-fg", current ? "bg-raised" : "hover:bg-raised/60")}>
         <Avatar bot={bot} />
         <span className="flex min-w-0 flex-1 flex-col gap-0.5">

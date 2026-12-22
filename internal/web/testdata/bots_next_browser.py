@@ -759,6 +759,8 @@ def workspace(browser):
     control("file", bot="chief", path="pages/weekly-plan.md", content="# Weekly plan\n\nNewer")
     control("say", thread=main_thread("chief"), text="I changed the plan")
     expect(reader).to_contain_text("Newer")
+    reader.get_by_role("button", name="Edit").click()
+    expect(app.page.get_by_role("textbox", name="File content")).to_have_value(re.compile("Newer"))
     app.done()
 
 
@@ -790,6 +792,13 @@ def creating(browser):
     expect(form.get_by_role("alert")).to_be_visible()
     app.page.keyboard.press("Escape")
     expect(form).to_have_count(0)
+    # the primary box shows only while there is no primary
+    api("PUT", "/api/bots/chief", {"primary": False})
+    app.page.reload()
+    app.page.evaluate("window.samePage = true")
+    app.page.get_by_role("button", name="New bot").first.click()
+    expect(form.get_by_label("Primary bot")).to_be_visible()
+    app.page.keyboard.press("Escape")
     # archive it: out of the way, still readable
     app.page.on("dialog", lambda d: d.accept())
     app.open("gardener")

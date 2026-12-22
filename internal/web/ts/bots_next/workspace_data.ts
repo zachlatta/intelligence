@@ -52,6 +52,9 @@ export function useQuery(query: string): Answer {
   return useSyncExternalStore(subscribe, () => answers.get(query) ?? EMPTY);
 }
 
+/** opening is a file the workspace shows in its editor when it next opens. */
+export const opening = { path: "" };
+
 const PAGE_NAME = "^pages/[A-Za-z0-9][A-Za-z0-9._-]{0,199}[.]md$";
 
 export function livingPagesQuery(botId: string): string {

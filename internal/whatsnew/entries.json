@@ -1,5 +1,13 @@
 [
   {
+    "id": "bots-next",
+    "released": "2026-12-21",
+    "title": "Try the new Bots app",
+    "summary": "A rebuilt Bots, made to feel instant, at /bots-next (Try the new Bots in the Bots list, or Open in the new app in a chat's thread menu). Switching between bots and threads no longer loads a page, and each keeps its draft and its place. Your message shows the moment you press Enter, and one that fails keeps its words with Retry, which never posts it twice. Replies grow in place without moving what you are reading, the list stays live while you chat, and it fits a phone and its keyboard. The current Bots page stays as it is.",
+    "media": "bots-next.gif",
+    "mediaAlt": "The new Bots app on a local instance with throwaway data: a question sent to the bot Chief appears at once as Sending, Chief's answer grows line by line under its tool step, the bot Scout's row in the list gets a new message meanwhile, and one click each switches to Scout's chat and back."
+  },
+  {
     "id": "bot-usage-and-readonly-sql-tokens",
     "released": "2026-12-21",
     "title": "Bot LLM usage attribution and read-only SQL tokens",

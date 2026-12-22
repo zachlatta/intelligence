@@ -83,20 +83,18 @@ body.bots-next-body {
 #bots-next [hidden] {
   display: none !important;
 }
-#bots-next button {
-  font: inherit;
-  color: inherit;
-  letter-spacing: inherit;
-}
-#bots-next button:not(.btn, .dbtn) {
+#bots-next :where(button:not(.btn, .dbtn)) {
   margin: 0;
   padding: 0;
   border: 0;
   background: none;
-  cursor: pointer;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
   text-align: inherit;
+  cursor: pointer;
 }
-#bots-next button:disabled {
+#bots-next :where(button:disabled) {
   cursor: default;
 }
 #bots-next h1, #bots-next  h2, #bots-next  h3, #bots-next  p, #bots-next  ul, #bots-next  figure {
@@ -111,15 +109,18 @@ body.bots-next-body {
 }
 #bots-next summary {
   cursor: pointer;
+}
+#bots-next summary:has(> span > svg) {
   list-style: none;
 }
-#bots-next summary::-webkit-details-marker {
+#bots-next summary:has(> span > svg)::-webkit-details-marker {
   display: none;
 }
 #bots-next a:hover {
   text-decoration: none;
 }
 #bots-next dialog {
+  outline: none;
   color: inherit;
   border: 0;
   padding: 0;
@@ -361,6 +362,7 @@ body.bots-next-body {
   color: var(--panel);
 }
 #bots-next .composer-text {
+  display: block;
   width: 100%;
   min-height: 0;
   max-height: 11rem;
@@ -392,6 +394,9 @@ body.bots-next-body {
   #bots-next .btn, #bots-next  .tap {
     min-height: 44px;
   }
+  #bots-next summary.tap:not(:has(svg)) {
+    padding-block: 12px;
+  }
   #bots-next label.check {
     min-height: 44px;
   }
@@ -399,6 +404,9 @@ body.bots-next-body {
     min-height: 44px;
     padding-block: 11px;
   }
+}
+#bots-next .pointer-events-none {
+  pointer-events: none;
 }
 #bots-next .invisible {
   visibility: hidden;
@@ -646,6 +654,9 @@ body.bots-next-body {
 #bots-next .min-h-0 {
   min-height: 0px;
 }
+#bots-next .min-h-11 {
+  min-height: calc(var(--spacing, 0.25rem) * 11);
+}
 #bots-next .min-h-64 {
   min-height: calc(var(--spacing, 0.25rem) * 64);
 }
@@ -711,9 +722,6 @@ body.bots-next-body {
 }
 #bots-next .shrink-0 {
   flex-shrink: 0;
-}
-#bots-next .basis-44 {
-  flex-basis: calc(var(--spacing, 0.25rem) * 44);
 }
 #bots-next .-translate-x-1\/2 {
   --tw-translate-x: calc(calc(1 / 2 * 100%) * -1);
@@ -781,9 +789,6 @@ body.bots-next-body {
 }
 #bots-next .gap-5 {
   gap: calc(var(--spacing, 0.25rem) * 5);
-}
-#bots-next .gap-6 {
-  gap: calc(var(--spacing, 0.25rem) * 6);
 }
 #bots-next .gap-x-1 {
   column-gap: var(--spacing, 0.25rem);
@@ -1207,6 +1212,12 @@ body.bots-next-body {
   transition-timing-function: var(--tw-ease, var(--default-transition-timing-function, cubic-bezier(0.4, 0, 0.2, 1)));
   transition-duration: var(--tw-duration, var(--default-transition-duration, 150ms));
 }
+:is(#bots-next .\*\:flex-1 > *) {
+  flex: 1;
+}
+:is(#bots-next .\*\:basis-44 > *) {
+  flex-basis: calc(var(--spacing, 0.25rem) * 44);
+}
 :is(:where(.group\/fold):is([open], :popover-open, :open) :is(#bots-next .group-open\/fold\:rotate-0)) {
   rotate: 0deg;
 }
@@ -1220,6 +1231,12 @@ body.bots-next-body {
   :is(:where(.group\/msg):hover :is(#bots-next .group-hover\/msg\:opacity-100)) {
     opacity: 100%;
   }
+}
+:is(#bots-next .\*\:first\:flex-1 > *):first-child {
+  flex: 1;
+}
+:is(#bots-next .\*\:first\:basis-44 > *):first-child {
+  flex-basis: calc(var(--spacing, 0.25rem) * 44);
 }
 #bots-next .focus-within\:border-muted:focus-within {
   border-color: var(--muted);

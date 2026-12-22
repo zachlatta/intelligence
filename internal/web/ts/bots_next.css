@@ -60,16 +60,17 @@ body.bots-next-body { position: fixed; inset: var(--app-top, 0px) 0 auto 0; heig
 #bots-next {
   /* The little of a reset the app needs. */
   [hidden] { display: none !important; }
-  button { font: inherit; color: inherit; letter-spacing: inherit; }
-  button:not(.btn, .dbtn) { margin: 0; padding: 0; border: 0; background: none; cursor: pointer; text-align: inherit; }
-  button:disabled { cursor: default; }
+  /* :where: the utilities outrank it */
+  :where(button:not(.btn, .dbtn)) { margin: 0; padding: 0; border: 0; background: none; color: inherit; font: inherit; letter-spacing: inherit; text-align: inherit; cursor: pointer; }
+  :where(button:disabled) { cursor: default; }
   h1, h2, h3, p, ul, figure { margin: 0; }
   ul { padding: 0; list-style: none; }
   svg { flex: none; }
-  summary { cursor: pointer; list-style: none; }
-  summary::-webkit-details-marker { display: none; }
+  summary { cursor: pointer; }
+  summary:has(> span > svg) { list-style: none; }
+  summary:has(> span > svg)::-webkit-details-marker { display: none; }
   a:hover { text-decoration: none; }
-  dialog { color: inherit; border: 0; padding: 0; margin: 0; max-width: none; max-height: none; }
+  dialog { outline: none; color: inherit; border: 0; padding: 0; margin: 0; max-width: none; max-height: none; }
   dialog::backdrop { background: rgba(0, 0, 0, .35); }
   label { margin: 0 0 .3rem; }
   label.check { margin: 0; }
@@ -123,13 +124,14 @@ body.bots-next-body { position: fixed; inset: var(--app-top, 0px) 0 auto 0; heig
   /* Dictation's bar (dictation.js) takes the composer's button row. */
   .dictation.large { border: 0; padding: 2px 4px; flex: 1 0 100%; }
   .dictation.large .dbtn.dsend { color: var(--panel); }
-  .composer-text { width: 100%; min-height: 0; max-height: 11rem; margin: 0; padding: 9px 6px; border: 0; background: none; box-shadow: none; resize: none; color: var(--fg); font-size: 16px; line-height: 1.4; }
+  .composer-text { display: block; width: 100%; min-height: 0; max-height: 11rem; margin: 0; padding: 9px 6px; border: 0; background: none; box-shadow: none; resize: none; color: var(--fg); font-size: 16px; line-height: 1.4; }
   .composer-text:focus, .composer-text.listening, .composer-text.listening:focus { border: 0; box-shadow: none; outline: none; }
   .composer-text::placeholder { color: var(--muted); white-space: nowrap; text-overflow: ellipsis; }
 
   @media (pointer: coarse) {
     input:not([type=checkbox], [type=radio]), select, textarea { font-size: 16px; min-height: 44px; } /* below 16px iOS zooms in */
     .btn, .tap { min-height: 44px; }
+    summary.tap:not(:has(svg)) { padding-block: 12px; }
     label.check { min-height: 44px; }
     .composer-text { min-height: 44px; padding-block: 11px; }
   }

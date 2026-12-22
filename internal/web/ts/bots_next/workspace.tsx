@@ -11,9 +11,11 @@ import { GoalsTab } from "./goals";
 import { TABS, type Tab } from "./router";
 import { RoutinesTab } from "./routines";
 import { cx, Dialog, IconButton, Link, Time, useApp, useEngine } from "./ui";
-import { filesQuery, groupFiles, originLabel, pageName, refresh, useQuery, type FileRow } from "./workspace_data";
+import { filesQuery, groupFiles, opening, originLabel, pageName, refresh, useQuery, type FileRow } from "./workspace_data";
 
 const NAMES: Record<Tab, string> = { goals: "Goals", pages: "Pages", memory: "Memory", skills: "Skills", routines: "Routines", settings: "Settings" };
+
+const showTab = (el: HTMLElement | null): void => el?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
 
 interface OpenFile {
   path: string;
@@ -25,7 +27,10 @@ export function Workspace({ bot, threadId, tab }: { bot: BotRosterRow; threadId:
   const engine = useEngine();
   const ref = Engine.refOf(bot);
   const thread = threadId === bot.defaultThreadId ? "" : threadId;
-  const [file, setFile] = useState<OpenFile | null>(null);
+  const [file, setFile] = useState<OpenFile | null>(() => (opening.path ? { path: opening.path, content: "", isNew: false } : null));
+  useEffect(() => {
+    opening.path = "";
+  }, []);
   const dirty = useRef(false);
   const leaveEditor = (): boolean => {
     if (dirty.current && !confirm("Leave without saving your changes?")) return false;
@@ -59,7 +64,7 @@ export function Workspace({ bot, threadId, tab }: { bot: BotRosterRow; threadId:
         </header>
         <div role="tablist" aria-label="Workspace" className="flex shrink-0 overflow-x-auto border-0 border-b border-solid border-line px-2">
           {TABS.map((t) => (
-            <button key={t} type="button" role="tab" aria-selected={t === tab}
+            <button key={t} type="button" role="tab" aria-selected={t === tab} ref={t === tab ? showTab : undefined}
               onClick={() => leaveEditor() && engine.router.go({ bot: ref, thread, tab: t }, "replace")}
               className={cx("tap min-w-11 shrink-0 border-0 border-b-2 border-solid px-2.5 py-2 text-[13.5px]", t === tab ? "border-accent font-semibold" : "border-transparent text-muted hover:text-fg")}>
               {NAMES[t]}{t === "goals" && bot.openGoals > 0 && ` · ${bot.openGoals}`}

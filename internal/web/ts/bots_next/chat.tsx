@@ -71,7 +71,7 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
         : bot.status === "paused" && <Banner>This bot is paused: messages wait until you resume it in Settings.</Banner>}
       <div className="relative min-h-0 flex-1">
         <div ref={box} className="chat-scroll absolute inset-0" data-chat tabIndex={-1}>
-          <div ref={content} role="log" aria-live="polite" className="mx-auto flex min-h-full max-w-[46rem] flex-col gap-6 px-4 py-6 md:px-6">
+          <div ref={content} role="log" aria-live="polite" className="mx-auto flex min-h-full max-w-[46rem] flex-col gap-4 px-4 py-6 md:px-6">
             {items.map((item) => <Row key={item.key} item={item} send={sendFromCard} />)}
             {!items.length && <p className="m-auto text-center text-[14.5px] text-muted">{gone ? "This thread is not here any more." : thread.ready ? "No messages in this thread yet. Say hello." : "Loading…"}</p>}
           </div>
@@ -104,9 +104,9 @@ function Header({ bot, threadId, status }: { bot: BotRosterRow; threadId: string
   return (
     <header className="flex min-h-[52px] shrink-0 items-center gap-1 border-0 border-b border-solid border-line px-1.5 pt-[env(safe-area-inset-top,0px)] md:pl-4">
       <IconButton icon="back" label="Back to Bots" className="md:hidden" onClick={() => engine.router.back({})} />
-      <div className="relative min-w-0 flex-1">
+      <div className="relative flex min-h-11 min-w-0 flex-1 flex-col justify-center">
         <ThreadMenu bot={bot} threadId={threadId} />
-        <div className="truncate text-xs text-muted" role="status" data-status>
+        <div className="pointer-events-none relative truncate text-xs text-muted" role="status" data-status>
           {offline ? "Reconnecting…" : status ? <span className={cx(status === "Working…" && "breathe text-fg-2")}>{status}</span> : <span className={cx(!bot.modelIsGroup && "font-mono text-[11px]")}>{bot.model}</span>}
         </div>
       </div>
@@ -148,11 +148,13 @@ function ThreadMenu({ bot, threadId }: { bot: BotRosterRow; threadId: string }):
   const close = (): void => setOpen(false);
   return (
     <div ref={root}>
-      <button ref={button} type="button" aria-expanded={open} aria-label={`${bot.name}: threads`} onClick={() => setOpen(!open)} className="flex max-w-full items-center gap-1.5 tap">
+      {/* the whole of the name and its state opens the menu */}
+      <button ref={button} type="button" aria-expanded={open} aria-label={`${bot.name}: threads`} onClick={() => setOpen(!open)} className="absolute inset-0 rounded-lg" />
+      <div className="pointer-events-none relative flex max-w-full items-center gap-1.5">
         <h1 className="truncate text-[17px] font-semibold leading-tight">{bot.name}</h1>
         {current && !current.main && <span className="truncate text-[13px] text-muted">{threadName(current)}</span>}
         <span className={cx("inline-flex text-muted transition-transform", open && "rotate-180")}><Icon name="chevron" size={15} /></span>
-      </button>
+      </div>
       {open && (
         <div className="absolute -left-1 top-[calc(100%+6px)] z-20 max-h-[min(28rem,70dvh)] w-72 max-w-[calc(100vw-1.5rem)] overflow-y-auto rounded-2xl border border-solid border-line-strong bg-panel p-1.5 shadow-md" data-thread-menu>
           <div className="px-2.5 pb-1 pt-1.5 text-[11.5px] font-medium text-muted">Threads</div>

@@ -155,7 +155,7 @@ function RoutineForm({ base, routine: r, onDone }: { base: string; routine: Rout
       {cadence === "cron" && <div className={FIELDS}><Field label="Cron"><input name="cron" className="mono" placeholder="0 7 * * *" defaultValue={r?.cron} /></Field><Field label="Time zone"><input name="tz" placeholder={browserTz()} defaultValue={r?.cron ? r.tz : ""} /></Field></div>}
       {cadence === "every" && <Field label="Every" hint="at least 1m"><input name="every" className="mono" placeholder="1h" defaultValue={r?.everySeconds != null ? everyText(r.everySeconds) : ""} /></Field>}
       {cadence === "at" && <Field label="At"><input name="at" type="datetime-local" defaultValue={r?.runAt ? localInputValue(r.runAt) : ""} /></Field>}
-      <div className="flex flex-wrap items-end gap-2">
+      <div className="flex flex-wrap items-end gap-2 *:first:flex-1 *:first:basis-44">
         <Field label="Gate command" hint={'optional: runs first at no model cost; its last line must be {"wakeAgent": true|false}, at exit 0, or the slot fails'}><input name="gateCommand" className="mono" defaultValue={r?.gate} /></Field>
         <button type="button" className="btn" disabled={gate.busy} title="Run this command once on the bot's host now: no model, no turn, nothing saved" onClick={testGate}>{gate.busy ? "Testing…" : "Test gate"}</button>
       </div>

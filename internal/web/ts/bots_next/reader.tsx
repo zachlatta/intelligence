@@ -7,6 +7,7 @@ import { Engine } from "./engine";
 import { Html } from "./message";
 import { routeURL } from "./router";
 import { IconButton, Link, Time, useApp, useEngine } from "./ui";
+import { opening } from "./workspace_data";
 
 interface Page {
   html: string;
@@ -67,6 +68,10 @@ export function Reader({ bot, name }: { bot: BotRosterRow; name: string }): Reac
         <IconButton icon="back" label={`Back to ${bot.name}`} onClick={() => engine.router.back({ bot: ref })} />
         <div className="min-w-0 flex-1"><h1 className="truncate text-[17px] font-semibold leading-tight">{name}</h1>
           <p className="meta truncate">{page && <>updated <Time at={page.updatedAt} /> · rev {page.revision} · <span title={`who wrote it last: ${page.updatedBy}`}>by {page.origin}</span></>}</p></div>
+        {page && !bot.archived && <button type="button" className="btn sm" onClick={() => {
+          opening.path = page.path;
+          engine.router.go({ bot: ref, tab: "pages" });
+        }}>Edit</button>}
         <Link to={{ bot: ref, tab: "pages" }} className="btn sm">All pages</Link>
       </header>
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">

@@ -297,9 +297,18 @@ func TestWhatsNewPassesWithEntryTrailerOrInvisibleChange(t *testing.T) {
 		r.write("internal/web/server.go", "package web\n\nvar x = 1\n")
 		r.write("internal/web/index_test.go", "package web\n")
 		r.write("internal/web/ts/nav.test.ts", "export {};\n")
+		r.write("internal/web/ts/app.test.tsx", "export {};\n")
 		r.commit("refactor")
 		wantOK(t, run(t, r.opts()), CheckWhatsNew)
 	})
+}
+
+// A React component is part of what people see.
+func TestWhatsNewFlagsChangedComponent(t *testing.T) {
+	r := newRepo(t)
+	r.write("internal/web/ts/app.tsx", "export {};\n")
+	r.commit("a new component")
+	wantProblem(t, run(t, r.opts()), CheckWhatsNew, "internal/web/ts/app.tsx", "no new What's New entry")
 }
 
 // A page's images and icons are part of what people see, like its templates and scripts.

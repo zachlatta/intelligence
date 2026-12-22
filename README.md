@@ -238,7 +238,7 @@ The hierarchy is hosts > workspaces > agents:
   models, each a fixed provider/model or a model group (`model_group_id`, `bg_model_group_id`), runtime `paseo` or `container`, host, repository, notify policy,
   quiet hours, who made it), `bot_files` (each bot's own files, siloed per bot, with SHA-256 and
   provenance `origin_class`) and `bot_file_revisions` (append-only history of every write and
-  delete), `bot_threads`, `bot_messages`, `bot_mcp_app_invocations` (standard MCP App tool
+  delete), `bot_threads`, `bot_messages` (`client_message_id`: the sending page's own id for a message, once per bot), `bot_mcp_app_invocations` (standard MCP App tool
   invocations captured from bot turns; never holds presigned `embedURL`s), `bot_turns` (serialized execution turns),
   `bot_routines` and `bot_routine_firings`, `bot_reads` (each bot's read cursor: the newest
   `bot_messages.id` the account has read), with the views `bot_status` (its `unread_count`: the
@@ -5397,7 +5397,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `PUT /api/bots/{id}` | owner, token `bot_edit` | change any field (and `status` `active` or `paused`) |
 | `DELETE /api/bots/{id}` | owner, token `bot_delete` | archive the bot |
 | `POST /api/bots/{id}/threads` `{"title"}` | owner, token `launch`/`input` | 201 the thread |
-| `POST /api/bots/{id}/messages` `{"text", "threadId"?}` | owner, token `launch`/`input` | 201 the message with its `turnId`; the owner's text may carry `[attachment:<uuid>]` references (Attachments, above) |
+| `POST /api/bots/{id}/messages` `{"text", "threadId"?, "clientMessageId"?}` | owner, token `launch`/`input` | 201 the message with its `turnId`; sent again with the same `clientMessageId` (a page's own id for it), 200 with the message already posted, and 409 when its text or thread differ; the owner's text may carry `[attachment:<uuid>]` references (Attachments, above) |
 | `PUT /api/bots/{id}/files` `{"path", "content", "expectSha256"?}`, `DELETE` `{"path"}` | owner, token `create` or `bot_edit` | write (with a revision), delete |
 | `POST /api/bots/{id}/routines` | owner, token `create` or `bot_edit` | 201 the routine (`name`, `instructions`, `cron`+`tz` or `every` or `at`, `gateCommand`, `isolatedSession`, `overlapPolicy`, `modelClass`, `maxConsecutiveFailures`) |
 | `PUT`, `DELETE /api/bots/{id}/routines/{rid}` | owner, token `bot_edit` | change, remove |
@@ -5499,9 +5499,36 @@ the account's read-only role, writing only through the routes above:
   `/api/sql` and saves with the SHA-256 it read, so it never overwrites a turn's change (409).
 - `/bots/{slug}/pages/{name}`: one living page on its own, with when and by whom (owner, bot,
   routine, template, or an untrusted external agent) it was last written, and a link back.
-- `GET /api/bots/{id}/stream` (`?thread=`, `?after_event_id=`): Server-Sent Events, as the run
+- `/bots-next`, `/bots-next/{slug}` (`?thread=`, and a workspace tab's name after `#`, as in
+  `#memory`) and `/bots-next/{slug}/pages/{name}`: **the new
+  app**, to try beside the pages above, which stay the default (notices and the menu item go to
+  them). Each links to the other, keeping the bot and thread. It does all that they do, through the
+  same routes, and is one React app (`bots_next.go`, `bots_next.html`, `ts/bots_next.tsx`,
+  `ts/bots_next/`, `ts/bots_next.css`): the server sends one shell with the roster in it, and the
+  app moves between its addresses without loading a page. It shares only `ts/bots/logic.ts` and
+  `ts/bots/mcp_host.ts` with the classic pages.
+  - Everything is kept by thread: messages, live turns, goals, the draft and the place scrolled to
+    (the last two also over a reload, in the browser's storage). The last five chats stay on the
+    page, hidden, so going back to one is instant and its MCP Apps keep running; one stream follows
+    the thread shown, and a chat shown again resumes after its last message.
+  - A message shows on Enter as Sending, and is posted with a `clientMessageId`. One that fails
+    keeps its words with Retry, Edit and Discard, also over a reload; Retry sends the same id, so
+    it is never posted twice (`ts/bots_next/outbox.ts`).
+  - A reply grows in place, only its changed blocks redrawn, and the posted one takes over its row.
+    A chat follows its end only while the reader is there; scrolled up, nothing moves what they are
+    reading (`ts/bots_next/scroll.ts`). A turn that failed without a reply says so in the chat.
+  - It connects again by itself, at once when the page wakes or is back online, and says
+    Reconnecting… only after four seconds.
+  - Message and page HTML is only what the server rendered; a living page's comes in a `<template>`
+    in its own address.
+- `GET /api/bots/stream`: Server-Sent Events of the whole roster, for the new app: `roster` (every
+  bot as a row of the list shows it, in its order) first and whenever any bot changes
+  (`fleet.BotsTopic`), then `ready`, and a `ping` at each keepalive interval, so a page that slept
+  can tell its connection died.
+- `GET /api/bots/{id}/stream` (`?thread=`, `?after_event_id=`, `?cards=all`: also the cards of
+  messages before it, for a page that resumes): Server-Sent Events, as the run
   page's: `bot` (its state: `label`, queued turns, the active turn, its host, agent, agent status
-  and transcript link), `turns` (the thread's newest 10), `message` (each message, oldest first,
+  and transcript link, and its live `goals`, each with its `threadId`), `turns` (the thread's newest 10), `message` (each message, oldest first,
   with its rendered `html` and hydrated `cards`; its id resumes the stream), `cards` (updated
   inline cards for an already-streamed message, such as a Living Page card attached after workspace
   collection), `blocks` (the running turn's agent's
@@ -6159,7 +6186,8 @@ a test.
 ```sh
 make typecheck            # TypeScript 7 checks internal/web/ts/*.ts (strict) and remaining internal/web/*.js
 make typecheck-baseline   # shrink the baseline after fixing baselined errors
-make build-web            # bundle internal/web/ts/*.ts -> internal/web/dist/*.js (unminified IIFE)
+make build-web            # bundle internal/web/ts/*.ts -> internal/web/dist/*.js (unminified IIFE),
+                          # and the React app ts/bots_next.tsx and .css -> dist/bots_next.js, .css (minified)
 make check-web-dist       # fail if committed internal/web/dist/ differs from a fresh build
 make test-web             # run browser script behaviour tests under Bun + happy-dom
 ```
@@ -6169,7 +6197,11 @@ The migrated browser scripts (`attachments`, `hostalerts`, `localtime`, `logins`
 `internal/web/ts/lib/` and `internal/web/ts/workflow_dag/`) live in `internal/web/ts/` and are bundled with Bun
 (`scripts/build-web.mjs`, `--target=browser --format=iife`, minification off so source-text tests
 keep passing) into committed `internal/web/dist/*.js` files with the same served names. The
-remaining scripts in `internal/web/*.js` are still plain JavaScript served as written. Committed
+remaining scripts in `internal/web/*.js` are still plain JavaScript served as written. A `ts/<app>.tsx`
+is a React app (today `bots_next`): it is bundled with React's production build and minified, and its
+`ts/<app>.css` is compiled by Tailwind (its JavaScript `compile()`, no second build tool) with the
+class names its `.tsx` files use. Tailwind's reset is left out and every utility is nested under the
+app's own root element, so its styles reach nothing else. Committed
 `dist/` bundles keep `go build`, `go run` and the Docker `build` stage working with no Bun;
 `TestWebDistMatchesTS`, CI (`make check-web-dist`) and the Docker `typecheck` stage fail if `dist/`
 drifts from `ts/`. The bundles are built with one Bun, `PINNED_BUN` in `scripts/build-web.mjs`
@@ -6179,7 +6211,7 @@ so on it `build-web.mjs` refuses with exit 3 and says which to install, rather t
 calling stale bundles whose sources did not change; `TestWebDistMatchesTS` then skips, except in CI
 or with `INTELLIGENCE_REQUIRE_BUN` set.
 
-TypeScript 7 (`tsc`, the native Go compiler) checks `internal/web/ts/**/*.ts` under
+TypeScript 7 (`tsc`, the native Go compiler) checks `internal/web/ts/**/*.ts` and `.tsx` under
 `tsconfig.strict.json` (`strict`, `noUncheckedIndexedAccess`, `noImplicitOverride`,
 `moduleDetection: "force"`, no baseline: any error fails `make typecheck`). For the remaining plain
 JS files, `tsconfig.json` covers the page scripts with the DOM library and `tsconfig.sw.json`
@@ -6213,9 +6245,10 @@ needs, so a type error fails the build and nothing deploys.
 
 **Supply chain.** The repository is public, so the toolchain is pinned end to end:
 
-- `package.json` has exact dev dependencies (`typescript` `7.0.2`, `happy-dom` `21.0.4`) and no
-  runtime dependencies; nothing from npm is served to browsers or built into the Go binary.
-- `bun.lock` pins TypeScript, its platform binary packages, and `happy-dom` by version and sha512
+- `package.json` has exact dependencies: `typescript`, `happy-dom`, `tailwindcss` and the React
+  types to build and test with, and `react` and `react-dom`, the only npm code served to browsers
+  (inside `dist/bots_next.js`, on `/bots-next` alone).
+- `bun.lock` pins them, and TypeScript's platform binary packages, by version and sha512
   integrity hash. `--frozen-lockfile` fails instead of resolving anything new, and
   `--ignore-scripts` runs no package install scripts.
 - The image build uses `oven/bun:1.4.5-alpine` pinned by digest. CI installs Bun `1.4.5` with
@@ -6355,8 +6388,8 @@ the account and enrollment routes, the host binaries and the streams (with a hos
 
 - `GET /`: redirects to `/workflows`.
 - `/api/bots/...` and `/api/bot-turns/...`: bots and their turns (Bots, above).
-- `GET /bots`, `GET /bots/{slug}`, `GET /bots/{slug}/pages/{name}` and `GET /api/bots/{id}/stream`:
-  the bot pages and their live stream (Bots, Pages, above).
+- `GET /bots`, `GET /bots/{slug}`, `GET /bots/{slug}/pages/{name}`, the same under `/bots-next`,
+  `GET /api/bots/{id}/stream` and `GET /api/bots/stream`: the bot pages and their live streams (Bots, Pages, above).
 - `POST /api/devbox/proposals` `{"repos"?, "quote"?: {"minRamGiB"?, "minCpus"?, "maxHourlyUsd"?,
   "locations"?, "preferFast"?}}`: quotes a burst devbox now, by hand. It makes the
   detector's checks (a quote within the per-box spend cap, monthly budget headroom, the active-box

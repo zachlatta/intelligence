@@ -67,6 +67,13 @@ function withMessage(t: ThreadState, m: BotStreamMessage): ThreadState {
   return next;
 }
 
+/** withoutEnded drops what turns that ended while the stream was away had been writing. */
+function withoutEnded(t: ThreadState): ThreadState {
+  let live = t.live;
+  for (const x of t.turns) if (ENDED.has(x.status)) live = without(live, x.id);
+  return live === t.live ? t : { ...t, live };
+}
+
 function without<T>(o: Record<string, T>, key: string): Record<string, T> {
   if (!(key in o)) return o;
   const { [key]: _, ...rest } = o;
@@ -79,13 +86,13 @@ export function applyEvent<K extends keyof BotSSEEventMap>(t: ThreadState, threa
     case "bot":
       return { ...t, bot: data as BotSSEEventMap["bot"] };
     case "ready":
-      return { ...t, bot: data as BotSSEEventMap["ready"], ready: true };
+      return { ...withoutEnded(t), bot: data as BotSSEEventMap["ready"], ready: true };
     case "turns": {
       const turns = (data as BotSSEEventMap["turns"]).turns;
-      let live = t.live;
-      for (const x of turns) if (ENDED.has(x.status)) live = without(live, x.id);
+      // a turn's end arrives just before its reply: its live bubble waits for that, or for the
+      // empty activity that follows, so the reply takes its place without a gap
       const running = turns.some((x) => RUNNING.has(x.status));
-      return { ...t, turns, live, transcript: running ? t.transcript : { agentId: "", blocks: [] } };
+      return { ...t, turns, transcript: running ? t.transcript : { agentId: "", blocks: [] } };
     }
     case "message": {
       const m = data as BotSSEEventMap["message"];
@@ -185,7 +192,7 @@ export function chatItems(t: ThreadState, outbox: OutMessage[]): ChatItem[] {
     if (turn?.status === "failed" && !replied.has(turn.id) && lastOfTurn.get(turn.id) === i) items.push({ kind: "failed", key: `failed-${turn.id}`, turn });
   });
   for (const o of outbox) if (!arrived.has(o.clientId)) items.push({ kind: "out", key: `c-${o.clientId}`, out: o });
-  for (const turn of runningTurns(t)) {
+  for (const turn of t.turns.filter((x) => RUNNING.has(x.status) || t.live[x.id]).reverse()) {
     const activity = t.live[turn.id] ?? null;
     if (!activity && t.posted[turn.id]) continue; // it has replied, and is only finishing
     items.push({ kind: "live", key: replyKey(turn.id), turn, activity });
