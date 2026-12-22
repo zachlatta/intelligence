@@ -5291,7 +5291,8 @@ turn settling asks for the next as soon as it is due:
   host is connected, no host can run the gate: `bot_turns.start_delayed_since`,
   `bot_routines.gate_failing_since`), the owner gets an urgent `bot_alert`, which quiet hours do not
   hold back (`internal/bot/start_alert.go`). It is sent once per outage and account, naming the bots
-  delayed by then: it covers others that follow until a turn of the account starts (`passed_at`), and
+  delayed by then: it covers others that follow until a turn of the account starts, or a gate that had been
+  failing runs (`passed_at`; editing or pausing a routine ends nothing), and
   the bots it named until they start themselves, so a bot that alone is broken is told of once
   (`bot_start_outages`). A bot it covered without naming that is still stuck 20 minutes after the
   outage passed gets an alert of its own, and a gate gets one until it runs again. An outage nothing

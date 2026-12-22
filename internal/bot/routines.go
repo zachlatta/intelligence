@@ -383,7 +383,7 @@ func updateRoutineTx(ctx context.Context, tx pgx.Tx, r *Routine, spec RoutineSpe
 	if err := applyRoutineUpdate(r, spec, now); err != nil {
 		return err
 	}
-	if err := gateRanTx(ctx, tx, r.ID, r.BotID, now); err != nil { // its gate starts afresh
+	if _, err := gateAfreshTx(ctx, tx, r.ID); err != nil {
 		return err
 	}
 	if r.Status == RoutinePaused || spec.hasCadence() {
@@ -597,7 +597,7 @@ func fire(ctx context.Context, tx pgx.Tx, account int64, r Routine, kind string,
 	switch {
 	case strings.HasPrefix(reason, botIs):
 		// a paused bot's gate is not failing: it does not run
-		if err := gateRanTx(ctx, tx, r.ID, r.BotID, now); err != nil {
+		if _, err := gateAfreshTx(ctx, tx, r.ID); err != nil {
 			return "", "", err
 		}
 	case reason != "":

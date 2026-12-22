@@ -244,21 +244,32 @@ func lastSlot(r Routine, now time.Time) (time.Time, bool) {
 	return last, !last.IsZero()
 }
 
-// gateRanTx: a host ran the gate of routine id, so it is not failing to run any more.
+// gateRanTx: a host ran the gate of routine id. If it had been failing to, or its bot was told of, the
+// account's outage is over, as when a turn starts (outagePassedTx).
 func gateRanTx(ctx context.Context, tx pgx.Tx, id, botID string, now time.Time) error {
+	failing, err := gateAfreshTx(ctx, tx, id)
+	if err != nil {
+		return err
+	}
+	// A bot whose turns still cannot start is not over its own outage (no model, say).
+	var waits, held bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_turns WHERE bot_id = $1 AND start_delayed_since IS NOT NULL),
+		EXISTS (SELECT 1 FROM bot_start_outages WHERE bot_id = $1 AND (told_at IS NOT NULL OR passed_at IS NULL))`, botID).Scan(&waits, &held); err != nil {
+		return err
+	}
+	if !failing && (waits || !held) {
+		return nil
+	}
+	return passOutageTx(ctx, tx, botID, !waits, now)
+}
+
+// gateAfreshTx forgets that the gate of routine id has been failing to run, and says whether it had
+// been. On its own (the routine was changed, or its bot is paused) it ends no outage: no host ran it.
+func gateAfreshTx(ctx context.Context, tx pgx.Tx, id string) (bool, error) {
 	tag, err := tx.Exec(ctx, `UPDATE bot_routines SET gate_failing_since = NULL, gate_alerted_at = NULL,
 			status_reason = CASE WHEN run_at IS NULL AND status = 'active' THEN '' ELSE status_reason END
 		WHERE id = $1 AND gate_failing_since IS NOT NULL`, id)
-	if err != nil || tag.RowsAffected() == 0 {
-		return err
-	}
-	// A bot whose turns still cannot start is not over its outage; one that was only its gates' is.
-	var waits bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_turns WHERE bot_id = $1 AND start_delayed_since IS NOT NULL)`, botID).Scan(&waits); err != nil || waits {
-		return err
-	}
-	_, err = tx.Exec(ctx, `UPDATE bot_start_outages SET told_at = NULL, passed_at = $2 WHERE bot_id = $1`, botID, now)
-	return err
+	return tag.RowsAffected() > 0, err
 }
 
 // startFailureOf is what a finished bot_turn_start with no agent says. It is certain that nothing

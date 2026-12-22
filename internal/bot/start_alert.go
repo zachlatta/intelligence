@@ -44,16 +44,27 @@ func outagePassedTx(ctx context.Context, tx pgx.Tx, id string, now time.Time) er
 		WHERE start_delayed_since IS NOT NULL AND bot_id = (SELECT bot_id FROM bot_turns WHERE id = $1)`, id); err != nil {
 		return err
 	}
+	var bot string
+	if err := tx.QueryRow(ctx, `SELECT bot_id::text FROM bot_turns WHERE id = $1`, id).Scan(&bot); err != nil {
+		return err
+	}
+	return passOutageTx(ctx, tx, bot, true, now)
+}
+
+// passOutageTx ends the outage of the account of bot. What its alert covered has recoverGrace to
+// start. The bots it named stay told until they start themselves: bot has, with itself.
+func passOutageTx(ctx context.Context, tx pgx.Tx, bot string, itself bool, now time.Time) error {
 	_, err := tx.Exec(ctx, `UPDATE bot_start_outages o SET
-			told_at = CASE WHEN o.bot_id = t.bot_id THEN NULL ELSE o.told_at END,
-			passed_at = CASE WHEN o.bot_id = t.bot_id THEN $2 ELSE coalesce(o.passed_at, $2) END
-		FROM bot_turns t WHERE t.id = $1 AND o.account_id = t.account_id AND (o.bot_id = t.bot_id OR o.passed_at IS NULL)`, id, now)
+			told_at = CASE WHEN o.bot_id = b.id AND $2 THEN NULL ELSE o.told_at END,
+			passed_at = CASE WHEN o.bot_id = b.id AND $2 THEN $3 ELSE coalesce(o.passed_at, $3) END
+		FROM bots b WHERE b.id = $1 AND o.account_id = b.account_id AND (o.bot_id = b.id OR o.passed_at IS NULL)`, bot, itself, now)
 	return err
 }
 
 // delayedSQL is what has been unable to start since before $1 (as of $2), and the owner may not
 // know: turns that wait or were given up on untold, and gates no host could run. A start its host
-// has not taken yet waits too. A goal's round counts while it holds a message.
+// has not taken yet waits too, but not a gate whose next try is only its next slot, far off: whether
+// a host can run it is not known until then. A goal's round counts while it holds a message.
 const delayedSQL = `SELECT d.account_id, d.bot_id, d.since, d.gate FROM (
 		SELECT t.account_id, t.bot_id, coalesce(t.start_delayed_since, t.started_at) AS since, '' AS gate FROM bot_turns t
 		 WHERE (t.status = 'queued' AND t.start_delayed_since <= $1
@@ -63,14 +74,18 @@ const delayedSQL = `SELECT d.account_id, d.bot_id, d.since, d.gate FROM (
 		   AND (t.kind <> 'goal' OR EXISTS (SELECT 1 FROM bot_messages m WHERE m.turn_id = t.id AND m.role = 'user'))
 		UNION ALL
 		SELECT r.account_id, r.bot_id, r.gate_failing_since, r.name FROM bot_routines r
-		 WHERE r.status IN ('active', 'ended') AND r.gate_failing_since <= $1 AND r.gate_alerted_at IS NULL) d
+		 WHERE r.status IN ('active', 'ended') AND r.gate_failing_since <= $1 AND r.gate_alerted_at IS NULL
+		   AND (r.next_at IS NULL OR r.next_at <= $2::timestamptz + interval '20 minutes'
+		     OR EXISTS (SELECT 1 FROM bot_routine_firings f WHERE f.routine_id = r.id AND f.status = 'gating'))) d
 	JOIN bots b ON b.id = d.bot_id AND b.status = 'active' AND b.deleted_at IS NULL`
 
 // alertDelayed alerts the owner of each account with something delayed (delayedSQL) that no alert
 // of the outage covers yet.
 func (e *Engine) alertDelayed(ctx context.Context) error {
 	now := e.Store.now()
-	if _, err := e.Store.DB.Exec(ctx, `DELETE FROM bot_start_outages WHERE seen_at < $1`, now.Add(-outageStale)); err != nil {
+	// An outage that goes on is kept whole: the bot its alert named may be paused, and the others not.
+	if _, err := e.Store.DB.Exec(ctx, `DELETE FROM bot_start_outages o WHERE seen_at < $1 AND (passed_at IS NOT NULL OR NOT EXISTS (
+		SELECT 1 FROM bot_start_outages a WHERE a.account_id = o.account_id AND a.passed_at IS NULL AND a.seen_at >= $1))`, now.Add(-outageStale)); err != nil {
 		return err
 	}
 	rows, err := e.Store.DB.Query(ctx, `SELECT DISTINCT account_id FROM (`+delayedSQL+`) x`, now.Add(-alertAfter), now)

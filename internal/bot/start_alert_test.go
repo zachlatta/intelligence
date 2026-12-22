@@ -362,3 +362,151 @@ func TestAReplacedStartOnTheRetrysOwnAgentIsLeftAlone(t *testing.T) {
 		t.Fatalf("cancels = %+v", c)
 	}
 }
+
+// daily makes slug's gated routine, first due in a day.
+func (f *engineFixture) daily(slug string) Routine {
+	f.t.Helper()
+	r, err := f.s.CreateRoutine(f.ctx, f.ann, owner, slug, RoutineSpec{Name: str("Daily " + slug), Instructions: str("x"),
+		GateCommand: str("true"), Every: str("24h")})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return r
+}
+
+// runGates has every gate under way run, and wake its agent or not, and every start succeed.
+func (f *engineFixture) runGates(wake bool) {
+	f.t.Helper()
+	for f.count(`SELECT count(*) FROM bot_routine_firings WHERE status = 'gating'`) > 0 {
+		var id string
+		if err := f.d.Owner.QueryRow(f.ctx, `SELECT gate_command_id::text FROM bot_routine_firings WHERE status = 'gating' LIMIT 1`).Scan(&id); err != nil {
+			f.t.Fatal(err)
+		}
+		f.finish(id, hostclient.CommandSucceeded, hostclient.CommandResult{Gate: &hostclient.BotGateResult{WakeAgent: wake, ValidJSON: true}}, "")
+	}
+	for f.count(`SELECT count(*) FROM bot_turns WHERE status = 'starting'`) > 0 {
+		f.startAgent("agent-1")
+	}
+}
+
+// staggered has three bots whose daily gates came due 37 minutes apart with no host connected, for
+// four hours and extra: one alert.
+func (f *engineFixture) staggered(extra time.Duration) (first Routine) {
+	f.t.Helper()
+	for i, slug := range []string{"one", "two", "three"} {
+		f.bot(f.ann, slug)
+		if r := f.daily(slug); i == 0 {
+			first = r
+		}
+		f.clock.Add(37 * time.Minute)
+	}
+	f.clock.Add(first.NextAt.Sub(f.clock.Now()) - time.Minute)
+	f.pass()
+	f.exec(`UPDATE hosts SET connected = false`)
+	f.failFor(4*time.Hour + extra)
+	f.alerts(1, "during the outage")
+	return first
+}
+
+// Gates that run again one after another end the outage as a clean start does: none of the bots
+// its alert covered is told of on the way, and the next outage alerts.
+func TestStaggeredGatesRecoverWithoutAnotherAlert(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		extra time.Duration
+		wake  bool
+	}{"quiet gates": {0, false}, "quiet gates, later": {5 * time.Minute, false}, "quiet gates, later still": {10 * time.Minute, false}, "waking gates": {5 * time.Minute, true}} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newEngineFixture(t)
+			f.staggered(c.extra)
+			f.exec(`UPDATE hosts SET connected = true`)
+			for range 45 {
+				f.clock.Add(time.Minute)
+				f.pass()
+				f.runGates(c.wake)
+				f.pass()
+			}
+			f.alerts(1, "after the host came back")
+			if n := f.count(`SELECT count(*) FROM bot_routines WHERE gate_failing_since IS NOT NULL`); n != 0 {
+				t.Fatalf("%d gates still fail", n)
+			}
+			f.exec(`UPDATE hosts SET connected = false`)
+			f.post("two", "Hello?")
+			f.pass()
+			f.failFor(11 * time.Minute)
+			f.alerts(2, "the next outage")
+		})
+	}
+}
+
+// Pausing or editing the routine the alert named, or pausing its bot, ends no outage, however long
+// that goes on.
+func TestChangingARoutineDuringAnOutageDoesNotAlertAgain(t *testing.T) {
+	t.Parallel()
+	for name, change := range map[string]func(f *engineFixture, r Routine) error{
+		"pause": func(f *engineFixture, r Routine) error {
+			_, err := f.s.UpdateRoutine(f.ctx, f.ann, owner, "one", r.ID, RoutineSpec{Status: str(RoutinePaused)})
+			return err
+		},
+		"edit": func(f *engineFixture, r Routine) error {
+			_, err := f.s.UpdateRoutine(f.ctx, f.ann, owner, "one", r.ID, RoutineSpec{Instructions: str("y")})
+			return err
+		},
+		"delete": func(f *engineFixture, r Routine) error { return f.s.DeleteRoutine(f.ctx, f.ann, owner, "one", r.ID) },
+		"pause the bot": func(f *engineFixture, _ Routine) error {
+			f.exec(`UPDATE bots SET status = 'paused' WHERE slug = 'one'`)
+			return nil
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newEngineFixture(t)
+			r := f.staggered(0)
+			if err := change(f, r); err != nil {
+				t.Fatal(err)
+			}
+			f.pass()
+			f.failFor(30 * time.Minute)
+			f.alerts(1, "just after")
+			for range 60 {
+				f.clock.Add(time.Hour)
+				f.pass()
+			}
+			f.alerts(1, "days later, the host still off")
+		})
+	}
+}
+
+// A gate whose retries are over waits for its next slot, days off: once the host is back, it is not
+// reported as failing still.
+func TestAGateWaitingForAFarSlotDoesNotAlertAfterTheOutage(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	f.bot(f.ann, "chief")
+	f.bot(f.ann, "weekly")
+	f.exec(`UPDATE hosts SET connected = false`)
+	f.post("chief", "Hello?")
+	r, err := f.s.CreateRoutine(f.ctx, f.ann, owner, "weekly", RoutineSpec{Name: str("Weekly"), Instructions: str("x"), GateCommand: str("true"), Every: str("168h")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.exec(`UPDATE bot_routines SET next_at = $1 WHERE id = $2`, f.clock.Now().Add(time.Hour), r.ID)
+	f.exec(`UPDATE bot_routines SET created_at = $1 WHERE id = $2`, f.clock.Now().Add(time.Hour-7*24*time.Hour), r.ID)
+	for range 27 * 4 {
+		f.clock.Add(15 * time.Minute)
+		f.pass()
+	}
+	f.alerts(1, "the outage")
+	if got := f.routine(r.ID); got.NextAt.Sub(f.clock.Now()) < 5*24*time.Hour {
+		t.Fatalf("still retried: %+v", got)
+	}
+	f.exec(`UPDATE hosts SET connected = true`)
+	f.pass()
+	f.startAgent("agent-1")
+	for range 8 {
+		f.clock.Add(15 * time.Minute)
+		f.pass()
+	}
+	f.alerts(1, "after it")
+}
