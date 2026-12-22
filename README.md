@@ -2247,6 +2247,8 @@ It takes no new work: a run for it waits in the queue saying why (`queue_reason`
 also at immediate priority, **Start now** answers 409, a start retry does not go to it, and `host auto`
 never picks it. It raises no silent-host or daemon alert,
 and an alert left open from before it was archived leaves the red banner (`host_silence_current`).
+Its own logins, broken or expiring, leave `login_alerts` too, until it is unarchived; so do those of a
+burst devbox that is retired, being torn down, deleted or failed.
 
 Archiving is a choice, not something the host reports: an archived host that comes back online
 keeps reporting (so its history is whole if it is unarchived) but stays archived until someone
