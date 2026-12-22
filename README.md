@@ -6476,7 +6476,7 @@ the account and enrollment routes, the host binaries and the streams (with a hos
   "preferFast"?}`: saves the account's quote defaults (`devbox_quote_defaults`; `{}` clears them),
   checked as above, and answers with the propose form's defaults (`propose_defaults` in
   `GET /api/devboxes`). It replaces the saved row: an absent field is unset, so the server's default
-  (and, for RAM, the queue's 64 or 128 GiB) applies to it. `propose_defaults.saved_fields` lists the
+  (and, for RAM, the queue's 64 GiB, or 128 with six runs queued if a listing has it) applies to it. `propose_defaults.saved_fields` lists the
   saved fields alone, so the form saves what was entered over them, and its **Reset to server
   defaults** sends `{}`.
 - `POST /api/devbox/proposals/{id}/approve` `{"idleTimeoutMin"?, "hardLifetimeMin"?,
@@ -6486,7 +6486,8 @@ the account and enrollment routes, the host binaries and the streams (with a hos
   auction box) run on the server, so closing the page does not cancel them. An auction box has 45
   minutes to become ready: Create waits up to 30 for Robot to deliver the server, which usually
   takes 3 to 7 but has taken over 15, and keeps the rest for the install, unlock and readiness
-  checks. An order still undelivered then fails the box; if Robot delivers it later, the orphan
+  checks. A server restart (every deploy) does not lose a box being provisioned: the next server
+  resumes it on the same order and server (`create_lease_until`, `create_resumes`). An order still undelivered then fails the box; if Robot delivers it later, the orphan
   sweep wipes and cancels it. `devbox_proposal_status` shows
   how it goes (`devbox_state`, `devbox_error`). A Create that fails marks the box `failed` and removes its ephemeral
   `hosts` and `host_keys` rows.

@@ -293,15 +293,25 @@ none active), `DEVBOXES_IMAGE_PUBLISHERS`, `DEVBOXES_IMAGE_KEEP`, `DEVBOXES_SERV
   fetch and push. The model checks catch catalog drift rather than hide it: `gemini-4-neon` must be
   listed under exactly that ID with its thinking levels (the flat `gemini-4-neon-high` of Paseo
   before 0.17 does not count), the box's Paseo must be at least `MinDevboxPaseoVersion` (0.17.0),
-  and every (provider, model, thinking) an enabled model group member names for `claude` or
-  `antigravity` that a permanent host of the account online now offers must be on the box too, the
-  same test hire eligibility applies; `last_error` names each missing pair. Set
+  and every enabled model group the permanent hosts online now serve must have at least one of its
+  members (provider, model, thinking) on the box, the same test hire eligibility applies. A single
+  `claude` or `antigravity` model missing from a group that still has another does not hold the box
+  back, since the queue sends it no run that needs the model: the `providers` check's detail names
+  it. Claude models are not left to the image: Paseo's built-in list is fixed per release, and a
+  permanent host may have newer models added by hand to its Paseo config, so provisioning writes
+  every Claude model the account's permanent hosts offered in the last day into the box's
+  `~/.paseo/config.json` (`additionalModels`). Claude Code passes a model id it does not know
+  straight through, so this does not wait for a newer Claude Code in the image. Set
   `DEVBOXES_GITHUB_TOKEN` (delivered to RAM tmpfs via `/api/broker/leases/sync` only for active
   ephemeral devboxes), plus optional `DEVBOXES_GIT_USER_NAME` and
   `DEVBOXES_GIT_USER_EMAIL`. Repositories can be chosen at proposal/approval time (defaulting to
   queued runs and pending run proposals) or added on a running box via `POST /api/devboxes/{id}/repos`,
   `/hosts#devboxes`, or `intelligence hosts add-repo <host> <repo> [--dir <path>]` (and re-checked
-  with `intelligence hosts verify <host>`).
+  with `intelligence hosts verify <host>`). A `ready` box is also asked to clone the repositories of
+  the account's runs still queued on other hosts (up to four a tick, each retried after 5 minutes),
+  since a run moves only to a box that has its repository. These extras are not added to the box's
+  `repos`, so one that fails does not make it unready. A run whose project is still to be found
+  moves only to a box that has the repository its `Repo:` line names, or every one its own host has.
 - **PDW.** With `DEVBOXES_PDW_ADMIN_TOKEN` set on the server, each box gets its own agent-scope,
   idle-expiring PDW token in its lease sync, written RAM-only and linked from
   `~/.config/pdw/config.json`, rotated by the server and revoked at teardown (`internal/pdwtokens`;
@@ -348,9 +358,21 @@ server refuses to start with any other value.
   delivery for `OrderDeadline` (`OrderTimeout`, default the Create budget less
   `RobotPostDeliveryReserve`, 30 min): Robot usually delivers in 3 to 7 minutes but has taken over
   15. An order still undelivered then fails the box, and the orphan sweep cancels the server if
-  Robot delivers it later. The whole Create is bounded to finish before the 45 minute provisioning
+  Robot delivers it later (for 48 hours, by the order recorded on the row, so on a shared account too). The whole Create is bounded to finish before the 45 minute provisioning
   timeout (`CreateTimeout`, default 42 min).
-  Any failure after the order cancels the server; the orphan sweep is the backstop. `DEVBOXES_ROBOT_TEST_ORDERS=1` sends `test=true`
+  Any failure after the order cancels the server; the orphan sweep is the backstop. A box that is
+  not ready in 45 minutes keeps in `last_error` the step it was at and its last error.
+- **A server restart resumes Create.** Every deploy replaces the process that runs it, so that
+  process holds a lease on the row (`create_lease_until`, renewed every 10 s for a minute, by the
+  database's clock). At shutdown it hands the box over: Create stops, the server is kept and the
+  lease ends; if the process dies instead, the lease runs out. The next reconcile claims the row
+  (`create_token`, `create_resumes`) and goes on: it waits for the order already placed
+  (`provider_order_id`, recorded as soon as Robot takes it), or boots a fresh Rescue on the server
+  and installs it again, since the LUKS passphrase and the first host key died with the process. It
+  never orders twice: a process that died between sending an order and recording it leaves a
+  `failed` box that says to check Robot's orders. The 45 minutes count from the approval, resumes
+  included.
+- `DEVBOXES_ROBOT_TEST_ORDERS=1` sends `test=true`
   and stops there (`ErrTestOrder`).
 - **Wipe** first asks the box itself to destroy its LUKS header (`LiveHeaderWipe`, wired to
   `Reconciler.HostHeaderWipe`): it queues `devbox_header_wipe` for the box's host, which the host

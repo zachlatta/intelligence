@@ -693,7 +693,11 @@ func serve(ctx context.Context) error {
 		return err
 	}
 	log.Printf("intelligence %s listening on %s; read-only SQL contract holds", v, srv.Addr)
-	return serveUntil(ctx, srv, ln, 10*time.Second)
+	err = serveUntil(ctx, srv, ln, 10*time.Second)
+	if c.DevboxReconciler != nil && ctx.Err() != nil && !c.DevboxReconciler.Drain(5*time.Second) {
+		log.Print("devbox: some provisioning did not hand over in time; the next server resumes it once its lease runs out")
+	}
+	return err
 }
 
 // serveUntil serves srv on ln until ctx ends (SIGTERM), then shuts it down within timeout. The

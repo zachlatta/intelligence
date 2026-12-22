@@ -197,7 +197,7 @@ func (f *FakeProvider) Create(ctx context.Context, req CreateReq) (InstanceRef, 
 		return InstanceRef{}, err
 	}
 	f.nextID++
-	id := fmt.Sprintf("%s-%d", f.name, f.nextID)
+	id := cmp.Or(req.Resume.ProviderInstanceID, fmt.Sprintf("%s-%d", f.name, f.nextID))
 	// RFC 5737 documentation IP range (public-repo hygiene safe).
 	ip := fmt.Sprintf("192.0.2.%d", (f.nextID%250)+1)
 	f.instances[id] = ProviderInstance{

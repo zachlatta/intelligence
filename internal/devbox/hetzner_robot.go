@@ -3,6 +3,7 @@ package devbox
 import (
 	"archive/tar"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -460,7 +461,11 @@ func (p *RobotProvider) order(ctx context.Context, req CreateReq, key func() (st
 		if err != nil {
 			return RobotTransaction{}, false, err
 		}
-		tx, err := p.Robot.OrderMarket(ctx, l.product.ID, []string{keyFP}, p.TestOrders)
+		// Once sent, an order may be taken: a shutdown must not lose Robot's answer.
+		if err := ctx.Err(); err != nil {
+			return RobotTransaction{}, false, err
+		}
+		tx, err := p.Robot.OrderMarket(context.WithoutCancel(ctx), l.product.ID, []string{keyFP}, p.TestOrders)
 		if err != nil {
 			if productGone(err) {
 				p.logf("devbox: auction listing %d gone at order time: %v", l.product.ID, err)
@@ -562,6 +567,8 @@ type delivered struct {
 	number   int
 	ip       string
 	hostKeys []string
+	// interrupted: a Create that is gone held the Rescue's key, so only a fresh Rescue lets us in.
+	interrupted bool
 }
 
 // waitReady polls the order until Robot delivers its server, for at most OrderDeadline. An
@@ -599,7 +606,9 @@ func (p *RobotProvider) waitReady(ctx context.Context, txID string) (delivered, 
 // its ready order reports; without them, or if that Rescue does not answer with them, it is a
 // fresh Rescue (rescue).
 func (p *RobotProvider) deliveredRescue(ctx context.Context, d delivered, signer ssh.Signer, keyFP string) (SSHTarget, error) {
-	if len(d.hostKeys) > 0 {
+	if d.interrupted {
+		p.logf("devbox: server %d: resuming; booting a fresh Rescue", d.number)
+	} else if len(d.hostKeys) > 0 {
 		t := SSHTarget{Addr: sshAddr(d.ip), User: "root", Signer: signer, HostKeys: d.hostKeys}
 		err := p.waitSSH(ctx, t, "true")
 		if err == nil {
@@ -782,7 +791,9 @@ type installOutput struct {
 // LUKS2 from Rescue, reboots it and unlocks it once over its initramfs dropbear. The LUKS
 // passphrase is 32 random bytes that live only in this call and are zeroed before it returns. On
 // any failure after the order, the server is cancelled (crypto-erased: its key is gone) and the
-// error names it; the orphan sweep is the backstop if that cancellation fails too.
+// error names it; the orphan sweep is the backstop if that cancellation fails too. Handed over
+// (ErrHandover), it keeps the server. Resuming (req.Resume), it waits for the order already placed
+// or takes the server it delivered, and installs it from a fresh Rescue.
 func (p *RobotProvider) Create(ctx context.Context, req CreateReq) (InstanceRef, error) {
 	img, err := p.image(ctx)
 	if err != nil {
@@ -810,19 +821,12 @@ func (p *RobotProvider) Create(ctx context.Context, req CreateReq) (InstanceRef,
 		return fp, nil
 	}
 
-	req.step(ctx, StepOrder, fmt.Sprintf("ordering a %d GiB auction server near $%.4f/h", req.Spec.RAMGiB, req.Spec.HourlyUSD))
-	tx, l, err := p.order(ctx, req, key)
+	d, err := p.obtain(ctx, req, key)
 	if err != nil {
+		if handedOver(ctx) && !errors.Is(err, ErrHandover) && errors.Is(err, context.Canceled) {
+			err = fmt.Errorf("%w: %w", ErrHandover, err)
+		}
 		return InstanceRef{}, err
-	}
-	if p.TestOrders {
-		return InstanceRef{}, fmt.Errorf("%w (listing %d, $%.4f/h)", ErrTestOrder, l.product.ID, l.hourly)
-	}
-	p.logf("devbox: ordered auction listing %d ($%.4f/h) for %s: %s", l.product.ID, l.hourly, req.HostName, tx.ID)
-	req.step(ctx, StepRobotReady, fmt.Sprintf("ordered listing %d ($%.4f/h); waiting for Robot to deliver it", l.product.ID, l.hourly))
-	d, err := p.waitReady(ctx, tx.ID)
-	if err != nil {
-		return InstanceRef{}, fmt.Errorf("devbox order %s: %w", tx.ID, err)
 	}
 	number := d.number
 	ref := InstanceRef{ProviderInstanceID: strconv.Itoa(number), IP: d.ip}
@@ -832,12 +836,18 @@ func (p *RobotProvider) Create(ctx context.Context, req CreateReq) (InstanceRef,
 		}
 	}
 	if err == nil {
+		_, err = key() // a resumed Create has placed no order, so has no key yet
+	}
+	if err == nil {
 		var sshHostKey, sshFP string
 		sshHostKey, sshFP, err = p.provision(ctx, req, img, d, signer, keyFP)
 		ref.SSHHostKey = sshHostKey
 		ref.SSHFingerprint = sshFP
 	}
 	if err != nil {
+		if errors.Is(err, ErrHandover) || handedOver(ctx) {
+			return InstanceRef{}, fmt.Errorf("devbox server %d (kept): %w: %w", number, ErrHandover, err)
+		}
 		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 		defer cancel()
 		if cerr := p.Robot.CancelNow(cctx, number); cerr != nil && !robotNotFound(cerr) {
@@ -846,6 +856,85 @@ func (p *RobotProvider) Create(ctx context.Context, req CreateReq) (InstanceRef,
 		return InstanceRef{}, fmt.Errorf("devbox server %d (cancelled): %w", number, err)
 	}
 	return ref, nil
+}
+
+// obtain is the server Create installs: a new order's, once delivered, or when resuming the one
+// already ordered or delivered.
+func (p *RobotProvider) obtain(ctx context.Context, req CreateReq, key func() (string, error)) (delivered, error) {
+	if id := req.Resume.ProviderInstanceID; id != "" {
+		n, err := serverNumber(id)
+		if err != nil {
+			return delivered{}, err
+		}
+		st, err := p.Status(ctx, id)
+		if err != nil && ctx.Err() != nil {
+			return delivered{}, err
+		}
+		if err != nil { // go on with the address recorded: installing shows whether it is there
+			p.logf("devbox: server %d: reading its status before resuming: %v", n, err)
+		}
+		if st.State == "deleted" || st.State == "not_found" {
+			return delivered{}, fmt.Errorf("devbox server %d was cancelled while its provisioning was interrupted", n)
+		}
+		return delivered{number: n, ip: cmp.Or(st.IP, req.Resume.IP), interrupted: true}, nil
+	}
+	orderID := req.Resume.OrderID
+	if orderID == "" {
+		req.step(ctx, StepOrder, fmt.Sprintf("ordering a %d GiB auction server near $%.4f/h", req.Spec.RAMGiB, req.Spec.HourlyUSD))
+		tx, l, err := p.order(ctx, req, key)
+		if err != nil {
+			return delivered{}, err
+		}
+		if p.TestOrders {
+			return delivered{}, fmt.Errorf("%w (listing %d, $%.4f/h)", ErrTestOrder, l.product.ID, l.hourly)
+		}
+		orderID = tx.ID
+		p.logf("devbox: ordered auction listing %d ($%.4f/h) for %s: %s", l.product.ID, l.hourly, req.HostName, orderID)
+		if err := p.orderPlaced(ctx, req, orderID); err != nil {
+			return delivered{}, err
+		}
+		req.step(ctx, StepRobotReady, fmt.Sprintf("ordered listing %d ($%.4f/h); waiting for Robot to deliver it", l.product.ID, l.hourly))
+	} else {
+		req.step(ctx, StepRobotReady, "resumed after a server restart; waiting for Robot to deliver order "+orderID)
+	}
+	d, err := p.waitReady(ctx, orderID)
+	if err != nil {
+		return delivered{}, fmt.Errorf("devbox order %s: %w", orderID, err)
+	}
+	d.interrupted = req.Resume.OrderID != ""
+	return d, nil
+}
+
+// orderPlaced records a placed order through OnOrderPlaced, even while ctx is ending: an order
+// nobody recorded can be neither resumed nor cancelled.
+func (p *RobotProvider) orderPlaced(ctx context.Context, req CreateReq, orderID string) (err error) {
+	if req.OnOrderPlaced == nil {
+		return nil
+	}
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	for range 3 {
+		if err = req.OnOrderPlaced(rctx, orderID); err == nil {
+			return nil
+		}
+		if sleepCtx(rctx, p.poll()/15) != nil {
+			break
+		}
+	}
+	// Not a context error, whatever stopped it: an order was placed, so this is no clean handover.
+	return fmt.Errorf("robot took order %s but recording it failed (cancel its server by hand if it is delivered): %v", orderID, err)
+}
+
+// OrderServer is the server an order delivered; false while there is none.
+func (p *RobotProvider) OrderServer(ctx context.Context, orderID string) (InstanceRef, bool, error) {
+	tx, err := p.Robot.MarketTransaction(ctx, orderID)
+	if robotNotFound(err) {
+		return InstanceRef{}, false, nil
+	}
+	if err != nil || tx.Status != "ready" || tx.ServerNumber == nil {
+		return InstanceRef{}, false, err
+	}
+	return InstanceRef{ProviderInstanceID: strconv.Itoa(*tx.ServerNumber), IP: tx.ServerIP}, true, nil
 }
 
 var dnsLabel = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)

@@ -354,9 +354,13 @@ func (r *Reconciler) verifyOne(ctx context.Context, v verifyRow, now time.Time) 
 		if err != nil {
 			return err
 		}
+		lostGroups, err := r.unservedModelGroups(ctx, v.accountID, v.hostName, hostclient.DefaultDevboxProviders, now)
+		if err != nil {
+			return err
+		}
 		rep = applyServerReadinessChecks(rep, serverReadiness{
 			connected: connected, paseoVersion: paseoVersion, providersRaw: providersRaw,
-			wantRepos: v.repos, reportedDirs: reportedDirs, drift: drift,
+			wantRepos: v.repos, reportedDirs: reportedDirs, drift: drift, lostGroups: lostGroups,
 		}, now)
 		return r.recordReadiness(ctx, v.id, rep, cmd.ID, true, now)
 	}
@@ -588,8 +592,9 @@ func (r *Reconciler) latestDevboxCommand(ctx context.Context, hostName, kind str
 // account offers, but hostName does not. Only permanent hosts that could take a hire now count:
 // online (a stream, connected to Paseo, seen in the last minute, as verifyOne asks of the box),
 // since hosts.providers keeps an offline host's last catalog and eligibility refuses it anyway.
-// It is the same test eligibility applies ("Model or thinking unavailable"), so a box with drift
-// would refuse hires the rest of the fleet takes.
+// It is the same test eligibility applies ("Model or thinking unavailable"): the box refuses hires
+// that name such a pair, and the queue sends it no run that needs one. The box is still useful for
+// the rest, so drift is noted on its report; only an unserved group blocks it (unservedModelGroups).
 // Each pair reads "provider model (thinking)", or "provider model" without a thinking level.
 func (r *Reconciler) modelCatalogDrift(ctx context.Context, accountID int64, hostName string, providers []string, now time.Time) ([]string, error) {
 	rows, err := r.DB.Query(ctx, `WITH wanted AS (
@@ -630,6 +635,31 @@ func (r *Reconciler) modelCatalogDrift(ctx context.Context, accountID int64, hos
 	return out, rows.Err()
 }
 
+// unservedModelGroups names the account's enabled model groups that the permanent hosts online now
+// serve and hostName does not: it offers none of the group's enabled members, so every hire from
+// the group would fail there. Only a group with a member of one of providers, which every box must
+// have, counts.
+func (r *Reconciler) unservedModelGroups(ctx context.Context, accountID int64, hostName string, providers []string, now time.Time) ([]string, error) {
+	rows, err := r.DB.Query(ctx, `WITH offered AS (
+			SELECT DISTINCT m.group_id, p.host = $2 AS here, m.provider = ANY($4) AS required
+			FROM model_group_members m
+			JOIN provider_models p ON p.provider = m.provider AND p.id = m.model
+			  AND ((cardinality(p.thinking) = 0 AND m.thinking = '') OR m.thinking = ANY(p.thinking))
+			JOIN hosts h ON h.name = p.host
+			JOIN host_keys k ON k.host = h.name
+			WHERE m.account_id = $1 AND m.enabled AND k.account_id = $1
+			  AND (h.name = $2 OR (NOT h.ephemeral AND h.archived_at IS NULL
+			       AND h.stream_id IS NOT NULL AND h.connected AND h.last_seen > $3)))
+		SELECT g.name FROM model_groups g
+		WHERE g.account_id = $1 AND EXISTS (SELECT 1 FROM offered o WHERE o.group_id = g.id AND NOT o.here AND o.required)
+		  AND NOT EXISTS (SELECT 1 FROM offered o WHERE o.group_id = g.id AND o.here)
+		ORDER BY g.name`, accountID, hostName, now.Add(-time.Minute), providers)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
+}
+
 // serverReadiness is what Intelligence's own database says about a box, for
 // applyServerReadinessChecks.
 type serverReadiness struct {
@@ -639,6 +669,7 @@ type serverReadiness struct {
 	wantRepos    []RepoSpec
 	reportedDirs []string
 	drift        []string // modelCatalogDrift
+	lostGroups   []string // unservedModelGroups
 }
 
 // applyServerReadinessChecks cross-checks the host's ReadinessReport against what Intelligence's
@@ -701,7 +732,18 @@ func applyServerReadinessChecks(rep hostclient.ReadinessReport, s serverReadines
 		}
 	}
 	if len(s.drift) > 0 {
-		setErr("providers", "model catalog drift: offered on the fleet's permanent hosts but not here: "+strings.Join(s.drift, ", "))
+		note := "model catalog drift: offered on the fleet's permanent hosts but not here: " + strings.Join(s.drift, ", ")
+		for i := range rep.Checks {
+			if c := &rep.Checks[i]; c.Name == "providers" {
+				if c.Detail != "" {
+					c.Detail += "; "
+				}
+				c.Detail += note
+			}
+		}
+	}
+	for _, g := range s.lostGroups {
+		setErr("providers", "no model of model group "+g+" is offered here, though the fleet's permanent hosts offer one")
 	}
 
 	// Verify host_repositories in Postgres reports every requested repo (and at least one repo).

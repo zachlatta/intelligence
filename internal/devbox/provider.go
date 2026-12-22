@@ -5,6 +5,8 @@ package devbox
 import (
 	"context"
 	"time"
+
+	"github.com/zachlatta/intelligence/internal/hostclient"
 )
 
 // Wipe method values persisted in devbox_instances.wipe_method before server deletion.
@@ -76,6 +78,13 @@ type CreateReq struct {
 	// SpendCapUSD is the box's spend cap: a provider that substitutes a sold listing never picks
 	// one whose price up to HardExpiresAt would exceed it. 0: no cap check.
 	SpendCapUSD float64
+	// Resume is set when a Create for this box was interrupted (its server process restarted): go on
+	// with the order or server it names, and never place another order. The LUKS passphrase died with
+	// the process, so a server that was already installed is installed again.
+	Resume Resume
+	// OnOrderPlaced, if set, is called as soon as the provider has taken the order, before the wait
+	// for its delivery, so an interrupted Create can be resumed and a late delivery recognized.
+	OnOrderPlaced func(ctx context.Context, orderID string) error
 	// OnOrdered, if set, is called once the provider knows the server's id and address, before
 	// it installs anything (minutes, for a Robot box), so the caller can record it and the orphan
 	// sweep never mistakes the box for a leak. An error stops Create, which then cancels the server.
@@ -94,6 +103,9 @@ type CreateReq struct {
 	// SSHAuthorizedKeys are validated OpenSSH public keys (fleet hosts + configured keys) to write
 	// into the devbox user's ~/.ssh/authorized_keys during provisioning.
 	SSHAuthorizedKeys []string
+	// ClaudeModels are the Claude models the account's permanent hosts offer, for the box's Paseo to
+	// offer too (Enrollment).
+	ClaudeModels []hostclient.Model
 	// OnInstalled, if set, is called as soon as devbox-install prints the box's OpenSSH host key
 	// and SHA256 fingerprint, before reboot/unlock, so Intelligence records and distributes it to
 	// fleet hosts' known_hosts right away.
@@ -145,6 +157,9 @@ type Provider interface {
 	Quote(ctx context.Context, q QuoteRequest) (Spec, error)
 	// QuoteBounds are the defaults a zero QuoteRequest field takes and the bounds on the rest.
 	QuoteBounds() QuoteBounds
+	// Create orders and installs the box. A failure cancels its server, unless ctx was cancelled
+	// with ErrHandover (or a callback returned it): then the server is kept for the Create that
+	// resumes, and the error wraps ErrHandover.
 	Create(ctx context.Context, req CreateReq) (InstanceRef, error)
 	Status(ctx context.Context, providerID string) (ProviderStatus, error)
 	// Wipe performs disk erasure and verification before cancellation. Must be idempotent.

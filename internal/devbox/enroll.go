@@ -1,6 +1,7 @@
 package devbox
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -123,7 +124,8 @@ ExecStartPost=-/bin/sh -c '[ -s %[1]s ] || exit 0; /usr/bin/tailscale up --auth-
 	files = append(files, OverlayFile{Path: userHome + ".gitconfig", Mode: 0o644, UID: uid, GID: gid, Data: []byte(gitCfg.String())})
 
 	// Configure ~/.paseo/config.json: disable unused providers and pass the US agent proxy to
-	// provider probes (claude, codex, antigravity) when AgentProxy is configured.
+	// provider probes (claude, codex, antigravity) when AgentProxy is configured. Claude also offers
+	// the models the permanent hosts do (CreateReq.ClaudeModels).
 	paseoProviders := map[string]any{
 		"copilot":  map[string]any{"enabled": false},
 		"muse":     map[string]any{"enabled": false},
@@ -136,6 +138,14 @@ ExecStartPost=-/bin/sh -c '[ -s %[1]s ] || exit 0; /usr/bin/tailscale up --auth-
 				paseoProviders[prov] = map[string]any{"env": proxyEnv}
 			}
 		}
+	}
+	if models := paseoModels(req.ClaudeModels); len(models) > 0 {
+		claude, ok := paseoProviders["claude"].(map[string]any)
+		if !ok {
+			claude = map[string]any{}
+			paseoProviders["claude"] = claude
+		}
+		claude["additionalModels"] = models
 	}
 	if paseoCfg, err := json.MarshalIndent(map[string]any{"agents": map[string]any{"providers": paseoProviders}}, "", "  "); err == nil {
 		files = append(files, OverlayFile{Path: userHome + ".paseo/config.json", Mode: 0o600, UID: uid, GID: gid, Data: append(paseoCfg, '\n')})
@@ -172,6 +182,31 @@ ExecStartPost=-/bin/sh -c '[ -s %[1]s ] || exit 0; /usr/bin/tailscale up --auth-
 				Data: []byte(ids.AntigravityInstallationID)})
 	}
 	return files, nil
+}
+
+// paseoModels are models as Paseo's config takes them (agents.providers.<name>.additionalModels):
+// each is added to the provider's own list, or replaces its entry there.
+func paseoModels(models []hostclient.Model) []map[string]any {
+	var out []map[string]any
+	for _, m := range models {
+		p := map[string]any{"id": m.ID, "label": cmp.Or(m.Label, m.ID)}
+		if m.Description != "" {
+			p["description"] = m.Description
+		}
+		var levels []map[string]any
+		for _, th := range m.Thinking {
+			l := map[string]any{"id": th, "label": th}
+			if th == m.DefaultThinking {
+				l["isDefault"] = true
+			}
+			levels = append(levels, l)
+		}
+		if len(levels) > 0 {
+			p["thinkingOptions"] = levels
+		}
+		out = append(out, p)
+	}
+	return out
 }
 
 // DefaultHeaderWipeWait is how long HostHeaderWipe waits for the box's host client.

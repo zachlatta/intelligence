@@ -2,10 +2,6 @@ package devbox
 
 import (
 	"context"
-	"crypto/rand"
-	"crypto/sha256"
-	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -126,6 +122,8 @@ type Reconciler struct {
 	// minutes), else DefaultWipeTimeout (120 s). Hard-cap teardowns start one budget early.
 	WipeTimeout time.Duration
 	OrphanEvery time.Duration // default OrphanEvery (10 min)
+	// LeaseRenewEvery is how often a running Create renews its lease; default createLeaseRenew (10 s).
+	LeaseRenewEvery time.Duration
 	// HeaderWipeWait bounds HostHeaderWipe: how long the box's host client has to run
 	// devbox_header_wipe; default DefaultHeaderWipeWait (2 min).
 	HeaderWipeWait time.Duration
@@ -296,33 +294,13 @@ func (r *Reconciler) StartProvision(ctx context.Context, accountID int64, hostNa
 	if err != nil {
 		return Instance{}, err
 	}
-	base := r.jobBase(ctx)
-	r.provisions.Add(1)
-	go func() {
-		defer r.provisions.Done()
-		out, err := r.create(base, inst, job)
-		if err != nil && base.Err() == nil {
-			log.Printf("devbox: provisioning %s (%s): %v", inst.HostName, inst.ID, err)
-		}
-		if done != nil {
-			done(out, err)
-		}
-	}()
+	r.background(r.jobBase(ctx), inst, job, done)
 	return inst, nil
 }
 
 // WaitProvisions is for tests: a background Create outlives its request, so nothing else knows
 // when it has finished writing its outcome.
 func (r *Reconciler) WaitProvisions() { r.provisions.Wait() }
-
-// createJob is what Create needs beyond the instance row: the provider and the box's host key.
-type createJob struct {
-	prov      Provider
-	spec      Spec
-	hostKey   string
-	spendCap  float64
-	hardUntil time.Time
-}
 
 // reserve checks the budget and spend cap, mints the box's host key and records its hosts,
 // host_keys and devbox_instances rows (state provisioning), all before any order.
@@ -355,13 +333,14 @@ func (r *Reconciler) reserve(ctx context.Context, accountID int64, hostName stri
 
 	// Mint the ephemeral host's key: its hash goes in host_keys (teardown revokes it), and the key
 	// itself only to the provider, which installs it on the box so the host client signs in with it.
-	var keyBytes [32]byte
-	if _, err := rand.Read(keyBytes[:]); err != nil {
+	hostKey, keyHash, err := newHostKey()
+	if err != nil {
 		return Instance{}, createJob{}, err
 	}
-	hostKey := "ibk_" + base64.RawURLEncoding.EncodeToString(keyBytes[:])
-	clear(keyBytes[:])
-	keyHash := sha256.Sum256([]byte(hostKey))
+	specJSON, err := json.Marshal(spec)
+	if err != nil {
+		return Instance{}, createJob{}, err
+	}
 
 	normRepos, err := NormalizeRepoSpecs(opts.Repos)
 	if err != nil {
@@ -373,6 +352,7 @@ func (r *Reconciler) reserve(ctx context.Context, accountID int64, hostName stri
 	}
 
 	var inst Instance
+	var token string
 	err = pgx.BeginFunc(ctx, r.DB, func(tx pgx.Tx) error {
 		// Re-check monthly budget under advisory lock to serialize concurrent provisions.
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, LockKey); err != nil {
@@ -399,7 +379,7 @@ func (r *Reconciler) reserve(ctx context.Context, accountID int64, hostName stri
 		if _, err := tx.Exec(ctx, `INSERT INTO host_keys (host, account_id, key_hash, created_at)
 			VALUES ($1, $2, $3, $4)
 			ON CONFLICT (host) DO UPDATE SET account_id = EXCLUDED.account_id, key_hash = EXCLUDED.key_hash`,
-			hostName, accountID, hex.EncodeToString(keyHash[:]), now); err != nil {
+			hostName, accountID, keyHash, now); err != nil {
 			return err
 		}
 		var propID any
@@ -408,109 +388,19 @@ func (r *Reconciler) reserve(ctx context.Context, accountID int64, hostName stri
 		}
 		return tx.QueryRow(ctx, `INSERT INTO devbox_instances
 			(account_id, proposal_id, host_name, provider, hourly_usd, monthly_usd, state, created_at,
-			 idle_timeout_min, hard_expires_at, spend_cap_usd, accrued_usd, repos)
-			VALUES ($1, $2, $3, $4, $5, $6, 'provisioning', $7, $8, $9, $10, $11, $12)
-			RETURNING id, account_id, host_name, provider, hourly_usd, monthly_usd, state, created_at, hard_expires_at, spend_cap_usd`,
+			 idle_timeout_min, hard_expires_at, spend_cap_usd, accrued_usd, repos, spec_json, create_token, create_lease_until)
+			VALUES ($1, $2, $3, $4, $5, $6, 'provisioning', $7, $8, $9, $10, $11, $12, $13, gen_random_uuid(), now() + $14::interval)
+			RETURNING id, account_id, host_name, provider, hourly_usd, monthly_usd, state, created_at, hard_expires_at, spend_cap_usd, create_token::text`,
 			accountID, propID, hostName, spec.Provider, spec.HourlyUSD, spec.MonthlyUSD, now,
-			int(idle/time.Minute), hardExpires, spendCap, initialAccrued, reposJSON).
+			int(idle/time.Minute), hardExpires, spendCap, initialAccrued, reposJSON, specJSON, createLease).
 			Scan(&inst.ID, &inst.AccountID, &inst.HostName, &inst.Provider, &inst.HourlyUSD, &inst.MonthlyUSD,
-				&inst.State, &inst.CreatedAt, &inst.HardExpiresAt, &inst.SpendCapUSD)
+				&inst.State, &inst.CreatedAt, &inst.HardExpiresAt, &inst.SpendCapUSD, &token)
 	})
 	if err != nil {
 		return Instance{}, createJob{}, err
 	}
 
-	return inst, createJob{prov: prov, spec: spec, hostKey: hostKey, spendCap: spendCap, hardUntil: hardExpires}, nil
-}
-
-// create orders the box from its provider. If Create fails, the instance is marked failed and its
-// ephemeral hosts and host_keys rows go: no box will ever sign in with that key.
-func (r *Reconciler) create(ctx context.Context, inst Instance, job createJob) (Instance, error) {
-	spec, prov, hostName, hostKey, hardExpires, spendCap := job.spec, job.prov, inst.HostName, job.hostKey, job.hardUntil, job.spendCap
-	// Create must finish before the reconciler's provisioning timeout tears the row down (a real
-	// duration: r.Now may be a test clock).
-	cctx, cancel := context.WithTimeout(ctx, ProvisionTimeout(spec.Provider)-ProvisionMargin)
-	defer cancel()
-	// every box of the account presents the same synthetic device to the providers
-	ids, err := r.DeviceIDs(cctx, inst.AccountID)
-	if err != nil {
-		err = fmt.Errorf("the account's devbox device ids: %w", err)
-	}
-	var authKeys []string
-	if err == nil {
-		authKeys, err = r.fleetAuthorizedKeys(cctx, inst.AccountID)
-		if err != nil {
-			err = fmt.Errorf("fleet ssh authorized keys: %w", err)
-		}
-	}
-	var ref InstanceRef
-	if err == nil {
-		ref, err = r.createAt(cctx, prov, inst, CreateReq{
-			DevboxID:          inst.ID,
-			HostName:          hostName,
-			Spec:              spec,
-			HardExpiresAt:     hardExpires,
-			SpendCapUSD:       spendCap,
-			HostKey:           hostKey,
-			DeviceIDs:         ids,
-			SSHAuthorizedKeys: authKeys,
-		})
-	}
-	if err != nil {
-		// Recorded even when ctx ended (that may be why Create failed).
-		fctx, fcancel := freshCtx(ctx)
-		defer fcancel()
-		if ferr := r.failProvision(fctx, inst, err); ferr != nil {
-			return Instance{}, fmt.Errorf("%w (recording the failure: %v)", err, ferr)
-		}
-		return Instance{}, err
-	}
-	if _, err := r.DB.Exec(ctx, `UPDATE devbox_instances
-		SET provider_instance_id = $2,
-		    provider_ip = $3,
-		    ssh_host_key = CASE WHEN $4 <> '' THEN $4 ELSE ssh_host_key END,
-		    ssh_fingerprint = CASE WHEN $5 <> '' THEN $5 ELSE ssh_fingerprint END,
-		    ssh_authorized_keys_synced_at = CASE WHEN $6 THEN coalesce(ssh_authorized_keys_synced_at, $7) ELSE ssh_authorized_keys_synced_at END
-		WHERE id = $1`,
-		inst.ID, ref.ProviderInstanceID, ref.IP, ref.SSHHostKey, ref.SSHFingerprint, len(authKeys) > 0, r.now()); err != nil {
-		return Instance{}, err
-	}
-	inst.ProviderInstanceID = ref.ProviderInstanceID
-	inst.ProviderIP = ref.IP
-	return inst, nil
-}
-
-// createAt asks prov to create the box req describes, recording its steps and, once ordered, its
-// server on inst's row.
-func (r *Reconciler) createAt(ctx context.Context, prov Provider, inst Instance, req CreateReq) (InstanceRef, error) {
-	req.OnStep = func(ctx context.Context, step, detail string) {
-		if err := r.recordStep(ctx, inst.ID, step, detail); err != nil && ctx.Err() == nil {
-			log.Printf("devbox: recording step %s of %s: %v", step, inst.HostName, err)
-		}
-	}
-	req.OnOrdered = func(ctx context.Context, ref InstanceRef) error {
-		tag, err := r.DB.Exec(ctx, `UPDATE devbox_instances SET provider_instance_id = $2, provider_ip = $3, state = 'bootstrapping'
-			WHERE id = $1 AND state IN ('provisioning', 'bootstrapping')`, inst.ID, ref.ProviderInstanceID, ref.IP)
-		if err != nil {
-			return err
-		}
-		if tag.RowsAffected() != 1 {
-			return fmt.Errorf("devbox %s is no longer provisioning", inst.ID)
-		}
-		return nil
-	}
-	req.OnInstalled = func(ctx context.Context, sshHostKey, sshFingerprint string) {
-		if sshHostKey == "" {
-			return
-		}
-		if _, err := r.DB.Exec(ctx, `UPDATE devbox_instances
-			SET ssh_host_key = $2, ssh_fingerprint = $3
-			WHERE id = $1 AND state IN ('provisioning', 'bootstrapping', 'verifying', 'ready')`,
-			inst.ID, sshHostKey, sshFingerprint); err != nil && ctx.Err() == nil {
-			log.Printf("devbox: recording ssh host key of %s: %v", inst.HostName, err)
-		}
-	}
-	return prov.Create(ctx, req)
+	return inst, createJob{prov: prov, spec: spec, hostKey: hostKey, spendCap: spendCap, hardUntil: hardExpires, token: token}, nil
 }
 
 // recordStep sets the box's provisioning step and adds it to its history, in one statement, while
@@ -531,12 +421,13 @@ func (r *Reconciler) recordStep(ctx context.Context, id, step, detail string) er
 
 // failProvision marks a box whose Create failed as failed and removes its ephemeral hosts and
 // host_keys rows (reserve made them for the box to sign in with). A box the reconciler already
-// took over (its provisioning timeout started a teardown) is left to that teardown.
-func (r *Reconciler) failProvision(ctx context.Context, inst Instance, cause error) error {
+// took over (its provisioning timeout started a teardown) is left to that teardown, and one whose
+// Create moved to another process (another token) to that process.
+func (r *Reconciler) failProvision(ctx context.Context, inst Instance, token string, cause error) error {
 	return pgx.BeginFunc(ctx, r.DB, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, `UPDATE devbox_instances
-			SET state = 'failed', delete_reason = 'provision_failed', last_error = $2
-			WHERE id = $1 AND state IN ('provisioning', 'bootstrapping')`, inst.ID, cause.Error())
+			SET state = 'failed', delete_reason = 'provision_failed', last_error = $2, create_lease_until = NULL
+			WHERE id = $1 AND create_token = $3 AND state IN ('provisioning', 'bootstrapping')`, inst.ID, cause.Error(), token)
 		if err != nil || tag.RowsAffected() == 0 {
 			return err
 		}
@@ -676,6 +567,17 @@ func (r *Reconciler) Reconcile(ctx context.Context) error {
 		return err
 	}
 
+	// Boxes whose Create a restart interrupted: go on with them. Neither this nor the clones below
+	// may keep the teardowns, which stop the billing, from running.
+	if err := r.resumeInterrupted(ctx); err != nil && ctx.Err() == nil {
+		log.Printf("devbox reconciler: %v", err)
+	}
+
+	// Give ready boxes the repositories of the runs still queued elsewhere.
+	if err := r.cloneQueuedRepos(ctx, now); err != nil && ctx.Err() == nil {
+		log.Printf("devbox reconciler: repositories of queued runs: %v", err)
+	}
+
 	// Phase 2: restart-safe teardown (wiping -> deleting -> deleted), each wipe in its own job.
 	if err := r.processTeardowns(ctx, now); err != nil {
 		return err
@@ -784,7 +686,7 @@ func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.T
 				continue
 			}
 			if now.Sub(inst.createdAt) >= ProvisionTimeout(inst.provider) {
-				if err := startTeardownTx(ctx, tx, inst.id, inst.hostName, "provision_failed", now); err != nil {
+				if err := timeOutTx(ctx, tx, inst.id, inst.hostName, inst.provider, now); err != nil {
 					return nil, nil, nil, err
 				}
 			}
@@ -819,7 +721,7 @@ func (r *Reconciler) reconcileStateTx(ctx context.Context, tx pgx.Tx, now time.T
 				continue
 			}
 			if inst.readyAt == nil && now.Sub(inst.createdAt) >= ProvisionTimeout(inst.provider) {
-				if err := startTeardownTx(ctx, tx, inst.id, inst.hostName, "provision_failed", now); err != nil {
+				if err := timeOutTx(ctx, tx, inst.id, inst.hostName, inst.provider, now); err != nil {
 					return nil, nil, nil, err
 				}
 			}
@@ -1143,6 +1045,24 @@ func startTeardownTx(ctx context.Context, tx pgx.Tx, id, hostName, reason string
 	return err
 }
 
+// timeOutTx starts the teardown of a box that never became ready in time, recording where it was
+// and the last thing that went wrong.
+func timeOutTx(ctx context.Context, tx pgx.Tx, id, hostName, provider string, now time.Time) error {
+	if _, err := tx.Exec(ctx, `UPDATE devbox_instances SET last_error = left(
+			format('not ready after %s min: still at %s', $2::int, CASE WHEN step = '' THEN state ELSE 'step ' || step END)
+			|| CASE WHEN last_error <> '' THEN ' (' || last_error || ')' ELSE '' END, 1000)
+		WHERE id = $1`, id, int(ProvisionTimeout(provider)/time.Minute)); err != nil {
+		return err
+	}
+	return startTeardownTx(ctx, tx, id, hostName, "provision_failed", now)
+}
+
+// clearedError is last_error once a teardown step succeeds: empty, except that a box that never
+// became ready keeps saying why (its history's last error from before the teardown).
+const clearedError = `CASE WHEN delete_reason = 'provision_failed' THEN coalesce((SELECT e.error FROM devbox_instance_events e
+	WHERE e.instance_id = devbox_instances.id AND e.error <> '' AND e.state IN ('provisioning', 'bootstrapping', 'verifying')
+	ORDER BY e.id DESC LIMIT 1), '') ELSE '' END`
+
 func (r *Reconciler) checkMonthlyBudgetAlertsTx(ctx context.Context, tx pgx.Tx, now time.Time) ([]pushItem, error) {
 	ceiling := r.monthlyBudget()
 	if ceiling <= 0 {
@@ -1217,7 +1137,7 @@ func (r *Reconciler) recordWipe(ctx context.Context, id, method string, verified
 			return err
 		}
 		tag, err := tx.Exec(ctx, `UPDATE devbox_instances
-			SET state = 'deleting', wipe_method = $2, wipe_verified_at = $3, last_error = ''
+			SET state = 'deleting', wipe_method = $2, wipe_verified_at = $3, last_error = `+clearedError+`
 			WHERE id = $1 AND state = 'wiping'`, id, method, verifiedAt)
 		if err != nil {
 			return err
@@ -1264,7 +1184,7 @@ func (r *Reconciler) markDeleted(ctx context.Context, id, hostName string, now t
 			return err
 		}
 		tag, err := tx.Exec(ctx, `UPDATE devbox_instances
-			SET state = 'deleted', deleted_at = $2, last_error = ''
+			SET state = 'deleted', deleted_at = $2, last_error = `+clearedError+`
 			WHERE id = $1 AND state <> 'deleted'`, id, now)
 		if err != nil {
 			return err
@@ -1323,6 +1243,9 @@ func (r *Reconciler) sweepOrphans(ctx context.Context, now time.Time) error {
 		if prov == nil {
 			continue
 		}
+		if err := r.adoptLateOrders(ctx, provName, prov, now); err != nil {
+			log.Printf("devbox orphan sweep %s: %v", provName, err)
+		}
 		active, err := prov.ListActive(ctx)
 		if err != nil {
 			log.Printf("devbox orphan sweep %s: %v", provName, err)
@@ -1330,7 +1253,15 @@ func (r *Reconciler) sweepOrphans(ctx context.Context, now time.Time) error {
 		}
 		for _, pi := range active {
 			if !pi.Managed {
-				continue
+				// On a shared account only a server's name shows it is ours, and one delivered after
+				// its box was given up on was never named: its order, recorded on the row, shows it.
+				ours, err := r.lateDelivery(ctx, provName, pi, now)
+				if err != nil {
+					return err
+				}
+				if !ours {
+					continue
+				}
 			}
 			key := jobKey(provName, pi.ProviderInstanceID)
 			if r.runningJob(key) != nil {
@@ -1403,6 +1334,62 @@ func (r *Reconciler) sweepOrphans(ctx context.Context, now time.Time) error {
 	}
 	r.awaitJobs(ctx, started)
 	return nil
+}
+
+// lateOrderWindow is how long after a box was given up on its order may still deliver a server the
+// sweep takes for ours. It is short, since a cancelled server's number can be sold again.
+const lateOrderWindow = 48 * time.Hour
+
+// OrderResolver is a Provider whose orders deliver later: OrderServer is the server an order
+// delivered, and false while there is none.
+type OrderResolver interface {
+	OrderServer(ctx context.Context, orderID string) (InstanceRef, bool, error)
+}
+
+// adoptLateOrders records the server of each order that was delivered after its box had been given
+// up on, so the sweep finds the row and cancels the server.
+func (r *Reconciler) adoptLateOrders(ctx context.Context, provName string, prov Provider, now time.Time) error {
+	resolver, ok := prov.(OrderResolver)
+	if !ok {
+		return nil
+	}
+	rows, err := r.DB.Query(ctx, `SELECT id::text, provider_order_id FROM devbox_instances
+		WHERE provider = $1 AND provider_order_id <> '' AND provider_instance_id = '' AND state IN ('failed', 'deleted') AND created_at > $2
+		ORDER BY created_at`, provName, now.Add(-lateOrderWindow))
+	if err != nil {
+		return err
+	}
+	type late struct{ id, order string }
+	list, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (late, error) {
+		var l late
+		return l, row.Scan(&l.id, &l.order)
+	})
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, l := range list {
+		ref, delivered, err := resolver.OrderServer(ctx, l.order)
+		if err == nil && delivered {
+			_, err = r.DB.Exec(ctx, `UPDATE devbox_instances SET provider_instance_id = $2, provider_ip = $3
+				WHERE id = $1 AND provider_instance_id = ''`, l.id, ref.ProviderInstanceID, ref.IP)
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("order %s: %w", l.order, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// lateDelivery: pi is an unnamed server that an order recorded on a given-up box delivered.
+func (r *Reconciler) lateDelivery(ctx context.Context, provName string, pi ProviderInstance, now time.Time) (ours bool, err error) {
+	if pi.HostName != "" {
+		return false, nil
+	}
+	err = r.DB.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM devbox_instances
+		WHERE provider = $1 AND provider_instance_id = $2 AND provider_order_id <> '' AND state IN ('failed', 'deleted') AND created_at > $3)`,
+		provName, pi.ProviderInstanceID, now.Add(-lateOrderWindow)).Scan(&ours)
+	return ours, err
 }
 
 func (r *Reconciler) sendPushes(ctx context.Context, pushes []pushItem) {

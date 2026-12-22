@@ -342,6 +342,10 @@ func TestReadinessGateCatchesModelCatalogDrift(t *testing.T) {
 		        (4, 'antigravity', 'gemini-9-imaginary', '', true),
 		        (5, 'claude', 'claude-opus-5-5', 'high', true)) AS v(p, prov, model, th, en)
 		WHERE token = 'frontier_drift_model'`)
+	// This group's only model is missing on the box, so the box could do none of its work.
+	f.exec(`INSERT INTO model_groups (account_id, name, token) VALUES ($1, 'Neon only', 'neon_only_model')`, f.accountID)
+	f.exec(`INSERT INTO model_group_members (account_id, group_id, position, provider, model, thinking, login, long_window, enabled)
+		SELECT account_id, id, 1, 'antigravity', 'gemini-4-neon', 'medium', 'default', 'w', true FROM model_groups WHERE token = 'neon_only_model'`)
 
 	// An offline permanent host's last catalog offers gemini-5-stale; hires cannot go there, so a
 	// box without it is not drifted. One host offline because its stream is gone, one connected but
@@ -396,12 +400,12 @@ func TestReadinessGateCatchesModelCatalogDrift(t *testing.T) {
 	if state != "verifying" {
 		t.Fatalf("state = %q, want verifying on a drifted catalog (last_error %q)", state, lastErr)
 	}
-	for _, want := range []string{"paseo 0.15.4", "0.17.0", "antigravity gemini-4-neon (high)"} {
+	for _, want := range []string{"paseo 0.15.4", "0.17.0", "model group Neon only"} {
 		if !strings.Contains(lastErr, want) {
 			t.Errorf("last_error %q missing %q", lastErr, want)
 		}
 	}
-	for _, notWant := range []string{"gemini-4-neon-medium", "gemini-9-imaginary", "(low)", "claude-opus-5-5", "gemini-5-stale"} {
+	for _, notWant := range []string{"gemini-4-neon-medium", "gemini-9-imaginary", "(low)", "claude-opus-5-5", "gemini-5-stale", "Frontier"} {
 		if strings.Contains(lastErr, notWant) {
 			t.Errorf("last_error %q names %q, which is not drift", lastErr, notWant)
 		}
@@ -418,5 +422,50 @@ func TestReadinessGateCatchesModelCatalogDrift(t *testing.T) {
 	}
 	if state != "ready" || lastErr != "" {
 		t.Fatalf("after matching catalog: state=%q last_error=%q, want ready", state, lastErr)
+	}
+}
+
+// One model the fleet has and the box lacks does not make the box useless: its queue skips runs
+// that need it. The box turns ready and its report names the model.
+func TestReadinessOnlyNotesAModelItsGroupsCanDoWithout(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	rec := &devbox.Reconciler{DB: f.d.Owner, Providers: map[string]devbox.Provider{"hetzner_auction": devbox.NewFakeProvider("hetzner_auction")},
+		Now: func() time.Time { return now }}
+	id := f.interrupted("devbox-partial-1", "verify", "", "srv-1")
+	f.exec(`UPDATE devbox_instances SET state = 'verifying', create_lease_until = NULL WHERE id = $1`, id)
+	const neon = `{"name":"antigravity","available":true,"models":[{"id":"gemini-4-neon","thinking":["high"]}]}`
+	f.exec(`UPDATE hosts SET stream_id = gen_random_uuid(), connected = true, last_seen = $1, paseo_version = '0.18.2',
+		providers = '[{"name":"claude","available":true,"models":[{"id":"claude-old"},{"id":"claude-new"}]},`+neon+`]'::jsonb WHERE name = 'seed-host'`, now)
+	f.exec(`UPDATE hosts SET stream_id = gen_random_uuid(), connected = true, last_seen = $1, paseo_version = '0.18.2',
+		providers = '[{"name":"claude","available":true,"models":[{"id":"claude-old"}]},`+neon+`]'::jsonb,
+		projects = '[{"id":"p1","name":"app","kind":"git","directory":"/home/someone/dev/org/app"}]'::jsonb WHERE name = 'devbox-partial-1'`, now)
+	f.exec(`INSERT INTO usage_accounts (provider, account, first_seen, last_seen) VALUES ('claude', 'default', now(), now()) ON CONFLICT DO NOTHING`)
+	f.exec(`INSERT INTO model_groups (account_id, name, token) VALUES ($1, 'Any claude', 'any_claude_model')`, f.accountID)
+	f.exec(`INSERT INTO model_group_members (account_id, group_id, position, provider, model, thinking, login, long_window, enabled)
+		SELECT account_id, id, p, 'claude', m, '', 'default', 'w', true FROM model_groups, (VALUES (1, 'claude-new'), (2, 'claude-old')) AS v(p, m)
+		WHERE token = 'any_claude_model'`)
+	// Codex is not a provider every box must have: a group of it alone holds no box back.
+	f.exec(`UPDATE hosts SET providers = providers || '[{"name":"codex","available":true,"models":[{"id":"gpt-x"}]}]'::jsonb WHERE name = 'seed-host'`)
+	f.exec(`INSERT INTO usage_accounts (provider, account, first_seen, last_seen) VALUES ('codex', 'default', now(), now()) ON CONFLICT DO NOTHING`)
+	f.exec(`INSERT INTO model_groups (account_id, name, token) VALUES ($1, 'Codex only', 'codex_only_model')`, f.accountID)
+	f.exec(`INSERT INTO model_group_members (account_id, group_id, position, provider, model, thinking, login, long_window, enabled)
+		SELECT account_id, id, 1, 'codex', 'gpt-x', '', 'default', 'w', true FROM model_groups WHERE token = 'codex_only_model'`)
+	raw, _ := json.Marshal(hostclient.CommandResult{Readiness: &hostclient.ReadinessReport{OK: true, CheckedAt: now,
+		Checks: []hostclient.ReadinessCheck{{Name: "providers", OK: true}, {Name: "repositories", OK: true}}}})
+	f.exec(`INSERT INTO commands (host, kind, args, status, result, created_at, expires_at, finished_at)
+		VALUES ('devbox-partial-1', $1, '{}', 'succeeded', $2, $3, $3::timestamptz + interval '5 minutes', $3)`, hostclient.DevboxCheckReadinessKind, raw, now)
+	if err := rec.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var state, detail string
+	if err := f.d.Owner.QueryRow(ctx, `SELECT state, coalesce((SELECT c->>'detail' FROM jsonb_array_elements(readiness_json->'checks') c WHERE c->>'name' = 'providers'), '')
+		FROM devbox_instances WHERE id = $1`, id).Scan(&state, &detail); err != nil {
+		t.Fatal(err)
+	}
+	if state != "ready" || !strings.Contains(detail, "claude claude-new") {
+		t.Errorf("state = %s, providers detail = %q (box %+v)", state, detail, f.box(id))
 	}
 }

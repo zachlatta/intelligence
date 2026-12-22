@@ -508,6 +508,19 @@ func (d *Detector) propose(ctx context.Context, prov Provider, accountID int64, 
 		return Proposal{}, false, err
 	}
 	spec, err := prov.Quote(ctx, quoteReq)
+	if errors.Is(err, ErrNoListing) && len(queued) >= d.heavyQueueRuns() {
+		// The bigger box is the detector's own wish for a long queue: with none for sale, the usual
+		// size drains it slower, but no box drains nothing. A size a person asked for stands, since
+		// the shorter queue then asks for the same.
+		usual, _, _, qerr := d.quoteRequest(ctx, d.DB, bounds, accountID, 0, hand)
+		if qerr != nil {
+			return Proposal{}, false, qerr
+		}
+		if usual.MinRAMGiB < quoteReq.MinRAMGiB {
+			quoteReq = usual
+			spec, err = prov.Quote(ctx, quoteReq)
+		}
+	}
 	if err != nil {
 		if errors.Is(err, ErrNoListing) {
 			return Proposal{}, false, fmt.Errorf("quote %s: %w", prov.Name(), err)
@@ -1039,6 +1052,11 @@ func providerLabel(name string) string {
 // owner/name slug from the source host's reported origin_url in host_repositories (handling
 // HTTPS and SSH remotes) and falls back to path-based inference only when no origin_url is known.
 func defaultProposalReposTx(ctx context.Context, tx pgx.Tx, accountID int64, runIDs []string, now time.Time) ([]RepoSpec, error) {
+	return queuedWorkRepos(ctx, tx, accountID, runIDs, true, now)
+}
+
+// queuedWorkRepos is defaultProposalReposTx, with the pending run proposals only when asked.
+func queuedWorkRepos(ctx context.Context, tx queryRunner, accountID int64, runIDs []string, proposals bool, now time.Time) ([]RepoSpec, error) {
 	byHostDir := map[string]string{}
 	byDir := map[string]string{}
 	originRows, err := tx.Query(ctx, `SELECT hr.host, hr.directory, hr.origin_url
@@ -1130,6 +1148,10 @@ func defaultProposalReposTx(ctx context.Context, tx pgx.Tx, accountID int64, run
 		if err := rows.Err(); err != nil {
 			return nil, err
 		}
+	}
+
+	if !proposals {
+		return NormalizeRepoSpecs(raw)
 	}
 
 	// Also include the account's pending run proposals, oldest first.
