@@ -11,7 +11,6 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/webpush"
 )
 
@@ -352,8 +351,7 @@ func stopAgent(ctx context.Context, tx pgx.Tx, t Turn, now time.Time) error {
 		return err
 	}
 	if err := pgx.BeginFunc(ctx, tx, func(sp pgx.Tx) error { // a savepoint: a refusal leaves the turn canceled all the same
-		_, err := enqueue(ctx, sp, t.Host, hostclient.CancelAgentKind, hostclient.AgentArgs{AgentID: t.AgentID}, startTTL, now)
-		return err
+		return stopAgentTx(ctx, sp, t.Host, t.AgentID, now)
 	}); err != nil {
 		log.Printf("bot %s turn %s: its agent was not stopped: %v", t.BotID, t.ID, err)
 	}
