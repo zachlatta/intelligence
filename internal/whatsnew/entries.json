@@ -3,7 +3,7 @@
     "id": "bots-chat-while-working",
     "released": "2026-12-22",
     "title": "Bots: let a bot chat while a goal or routine runs",
-    "summary": "A bot can now answer you while it works. Each goal runs in a thread of its own, and once you let a bot run more than one turn at a time its threads and routines run beside the chat: open the menu under the bot's name (/bots) to see which are working. A bot runs one at a time until then: intelligence bot update <bot> --max-turns 3, or ask an agent to propose it. The main chat gets a short linked note when a goal starts, needs input or finishes; reply in the goal's thread to answer it. Edits two turns make to one file are merged, and both versions kept when they clash. A bot with a repository still runs one at a time.",
+    "summary": "A bot can now answer you while it works. Each goal runs in a thread of its own, and once you let a bot run more than one turn at a time its threads and routines run beside the chat: open the menu under the bot's name (/bots) to see which are working. A bot runs one at a time until then: intelligence bot update <bot> --max-turns 3, or ask an agent to propose it. The main chat gets a short linked note when a goal starts, needs input or finishes; reply in the goal's thread to answer it. Clashing edits to one file are both kept. A bot with a repository still runs one at a time.",
     "media": "bots-chat-while-working.png",
     "mediaAlt": "A bot's chat on a local instance with throwaway data: the menu under Helper's name lists its threads, with Plan the spring workshop marked Working, while in the main chat Helper has answered 'While you work on that: what is on today?' during round 3 of 12 of that goal."
   },
