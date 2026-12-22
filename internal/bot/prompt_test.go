@@ -103,16 +103,19 @@ func TestPromptRequiresFactoryTasksForExecution(t *testing.T) {
 			"Every brief:",
 			"owner's words",
 			"proof of done",
+			"verify that proof yourself before reporting done",
 			"approvals still apply",
 		} {
 			if !strings.Contains(system, want) {
 				t.Errorf("runtime %s: prompt lacks %q", runtime, want)
 			}
 		}
-		quickIdx := strings.Index(system, "Match your effort to the message")
-		factoryIdx := strings.Index(system, "Factory Tasks for execution")
+		quickIdx := strings.Index(system, "- Match your effort to the message")
+		factoryIdx := strings.Index(system, "\n- Factory Tasks for execution")
 		if quickIdx < 0 || factoryIdx < 0 || factoryIdx <= quickIdx {
 			t.Errorf("runtime %s: want Factory Tasks rule right after quick-message rule (quickIdx=%d, factoryIdx=%d)", runtime, quickIdx, factoryIdx)
+		} else if between := system[quickIdx:factoryIdx]; strings.Contains(between, "\n- ") {
+			t.Errorf("runtime %s: unexpected bullet between quick-message and Factory Tasks rules: %q", runtime, between)
 		}
 	}
 }

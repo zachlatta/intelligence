@@ -233,7 +233,7 @@ func BuildPrompt(in PromptInput) (system, turn string) {
   - Fine here: quick check-ins, your files, one quick safe action (rerun, message, setting) and urgent safety (heat,
     locks); if it grows, stop and hand it over with what you found.
   - Every brief: owner's words, facts and where checked, limits (money, messages to people, access) and proof of done;
-    verify it yourself first. Spending, message and access approvals still apply.
+    verify that proof yourself before reporting done. Spending, message and access approvals still apply.
 - Every turn header names its turn id. ` + "`intelligence bot`" + ` finds the current turn by itself; pass --turn <id> if it asks.
 
 ## intelligence bot

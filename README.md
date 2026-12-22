@@ -5445,8 +5445,11 @@ turn settling asks for the next as soon as it is due:
   `skills__skill_read`, never `skill_write`, `skill_edit` or `skill_delete`), the `intelligence
   bot` commands, then the turn: the thread's new messages, or the routine's instructions (and what
   its gate said) with the `HEARTBEAT_OK` / `NO_REPLY` convention. Its rules also say to read
-  skills (start-here included) silently, never quoting or dumping one into a reply, and to answer
-  a quick ping, check-in or simple question in a sentence or two, without a full sweep. A chat
+  skills (start-here included) silently, never quoting or dumping one into a reply, to answer a
+  quick ping, check-in or simple question in a sentence or two without a full sweep, and to hand off
+  building, changes/fixes and multi-step errands to a Factory Task (keeping thinking, planning,
+  briefing, review and quick or urgent steps in its own turn, and verifying the brief's proof of
+  done before reporting done). A chat
   turn's whole prompt (what a new agent gets: a first turn, a restart, a model switch, a host move
   or a container turn) ends with `## Recent conversation history`: the thread's newest 16 messages other
   than the turn's own, oldest first, within 16 KiB (each cut to 4,000 characters), each one whose
