@@ -2,8 +2,10 @@ package web
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -447,10 +449,111 @@ func TestBotMCPResourceAndToolsCallProxy(t *testing.T) {
 	}
 }
 
+const botChatMCPAppBrowserEnv = "BOT_CHAT_MCP_APP_BROWSER"
+
+func botChatMCPAppBrowserRequired(val string) bool {
+	switch strings.ToLower(strings.TrimSpace(val)) {
+	case "", "0", "false", "no", "off":
+		return false
+	default:
+		return true
+	}
+}
+
+type uvPlaywrightRunner struct {
+	uvBin   string
+	env     []string
+	require bool
+}
+
+func (r uvPlaywrightRunner) bin() (string, error) {
+	uvBin := r.uvBin
+	if uvBin == "" {
+		uvBin = "uv"
+	}
+	return exec.LookPath(uvBin)
+}
+
+func (r uvPlaywrightRunner) cmdEnv() []string {
+	if r.env != nil {
+		return r.env
+	}
+	return os.Environ()
+}
+
+// check verifies uv and an offline-cached Playwright package are available without
+// downloading anything from PyPI or fetching Python.
+func (r uvPlaywrightRunner) check(ctx context.Context) (skipped bool, reason string, err error) {
+	uvPath, err := r.bin()
+	if err != nil {
+		if r.require {
+			return false, "", fmt.Errorf("uv not available (%s set): %w", botChatMCPAppBrowserEnv, err)
+		}
+		return true, "uv not available", nil
+	}
+	probe := exec.CommandContext(ctx, uvPath, "run", "--offline", "--no-python-downloads", "--with", "playwright", "python", "-c", "import playwright")
+	probe.Env = r.cmdEnv()
+	out, err := probe.CombinedOutput()
+	if err != nil {
+		msg := strings.TrimSpace(string(out))
+		if r.require {
+			return false, msg, fmt.Errorf("playwright not cached offline for uv (%s set; provision with 'uv run --with playwright playwright install chromium'): %w\n%s",
+				botChatMCPAppBrowserEnv, err, msg)
+		}
+		return true, fmt.Sprintf("playwright not cached offline for uv: %s", msg), nil
+	}
+	return false, "", nil
+}
+
+// exec runs script under uv offline with Playwright. Exit 77 skips unless require is set;
+// any other non-zero exit always fails so broken approvals or drivers are never hidden.
+func (r uvPlaywrightRunner) exec(ctx context.Context, script string, args ...string) (skipped bool, output string, err error) {
+	uvPath, err := r.bin()
+	if err != nil {
+		if r.require {
+			return false, "", fmt.Errorf("uv not available (%s set): %w", botChatMCPAppBrowserEnv, err)
+		}
+		return true, "uv not available", nil
+	}
+	cmdArgs := append([]string{"run", "--offline", "--no-python-downloads", "--with", "playwright", "python", script}, args...)
+	cmd := exec.CommandContext(ctx, uvPath, cmdArgs...)
+	cmd.Env = r.cmdEnv()
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 77 {
+			msg := strings.TrimSpace(string(out))
+			if r.require {
+				return false, string(out), fmt.Errorf("playwright/chromium unavailable (%s set; provision with 'uv run --with playwright playwright install chromium'): %s",
+					botChatMCPAppBrowserEnv, msg)
+			}
+			return true, fmt.Sprintf("playwright/chromium unavailable: %s", msg), nil
+		}
+		return false, string(out), fmt.Errorf("bot chat MCP app browser test failed: %w\n%s", err, out)
+	}
+	return false, string(out), nil
+}
+
+func (r uvPlaywrightRunner) run(ctx context.Context, script string, args ...string) (skipped bool, output string, err error) {
+	if skipped, reason, err := r.check(ctx); err != nil || skipped {
+		return skipped, reason, err
+	}
+	return r.exec(ctx, script, args...)
+}
+
+// TestBotChatMCPAppApprovalBrowser runs testdata/bot_chat_mcp_app_browser.py in headless Chromium
+// against a local test server to verify same-origin and cross-origin inline MCP App approval in
+// Bot Chat. It always runs uv offline so clean or disconnected environments skip without
+// downloading dependencies. Set BOT_CHAT_MCP_APP_BROWSER=1 to require it to run and fail if uv,
+// cached Playwright, or Chromium is missing (provision once with
+// "uv run --with playwright playwright install chromium").
 func TestBotChatMCPAppApprovalBrowser(t *testing.T) {
 	t.Parallel()
-	if _, err := exec.LookPath("uv"); err != nil {
-		t.Skip("uv not available")
+	runner := uvPlaywrightRunner{require: botChatMCPAppBrowserRequired(os.Getenv(botChatMCPAppBrowserEnv))}
+	if skipped, reason, err := runner.check(t.Context()); err != nil {
+		t.Fatal(err)
+	} else if skipped {
+		t.Skip(reason)
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -512,23 +615,182 @@ func TestBotChatMCPAppApprovalBrowser(t *testing.T) {
 	tokSame := seedBotWithAgentToken("chief-same")
 	tokCross := seedBotWithAgentToken("chief-cross")
 
-	cmd := exec.CommandContext(t.Context(), "uv", "run", "--with", "playwright", "python",
+	skipped, out, err := runner.exec(t.Context(),
 		filepath.Join("testdata", "bot_chat_mcp_app_browser.py"), baseIP, baseHost, "someone", testPassword)
-	cmd.Env = os.Environ()
-	out, err := cmd.CombinedOutput()
 	if err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) && exitErr.ExitCode() == 77 {
-			t.Skipf("playwright/chromium unavailable: %s", strings.TrimSpace(string(out)))
-		}
-		t.Fatalf("bot chat MCP app browser test failed: %v\n%s", err, out)
+		t.Fatal(err)
 	}
+	if skipped {
+		t.Skip(out)
+	}
+	t.Logf("bot chat MCP app browser approval passed (same-origin and cross-origin): %s", strings.TrimSpace(out))
 	for name, tokID := range map[string]string{"same-origin": tokSame, "cross-origin": tokCross} {
 		var status string
 		if err := d.Owner.QueryRow(t.Context(), `SELECT status FROM agent_approval_tokens WHERE id = $1`, tokID).Scan(&status); err != nil || status != "approved" {
 			t.Errorf("%s token %s status = %q %v, want approved", name, tokID, status, err)
 		}
 	}
+}
+
+func TestBotChatMCPAppBrowserRunner(t *testing.T) {
+	t.Parallel()
+
+	t.Run("env_flag_parsing", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			in   string
+			want bool
+		}{
+			{"", false},
+			{"  ", false},
+			{"0", false},
+			{"false", false},
+			{"FALSE", false},
+			{"no", false},
+			{"off", false},
+			{"1", true},
+			{"true", true},
+			{"yes", true},
+		} {
+			if got := botChatMCPAppBrowserRequired(tc.in); got != tc.want {
+				t.Errorf("botChatMCPAppBrowserRequired(%q) = %v, want %v", tc.in, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("clean_home_uv_missing_playwright", func(t *testing.T) {
+		t.Parallel()
+		if _, err := exec.LookPath("uv"); err != nil {
+			t.Skip("uv not available")
+		}
+		tmp := t.TempDir()
+		env := []string{
+			"PATH=" + os.Getenv("PATH"),
+			"HOME=" + filepath.Join(tmp, "home"),
+			"XDG_CACHE_HOME=" + filepath.Join(tmp, "xdg-cache"),
+			"UV_CACHE_DIR=" + filepath.Join(tmp, "uv-cache"),
+			"PLAYWRIGHT_BROWSERS_PATH=" + filepath.Join(tmp, "ms-playwright"),
+		}
+
+		// Ordinary run: skips cleanly without downloading when Playwright is not cached offline.
+		skipped, out, err := (uvPlaywrightRunner{env: env}).run(t.Context(), filepath.Join("testdata", "bot_chat_mcp_app_browser.py"))
+		if err != nil {
+			t.Fatalf("optional clean-home run returned error: %v (out=%q)", err, out)
+		}
+		if !skipped {
+			t.Fatalf("optional clean-home run skipped = false, want true (out=%q)", out)
+		}
+
+		// Explicitly requested run: fails meaningfully instead of skipping silently.
+		skipped, out, err = (uvPlaywrightRunner{env: env, require: true}).run(t.Context(), filepath.Join("testdata", "bot_chat_mcp_app_browser.py"))
+		if skipped {
+			t.Fatalf("required clean-home run skipped = true, want false (out=%q)", out)
+		}
+		if err == nil {
+			t.Fatalf("required clean-home run err = nil, want non-nil")
+		}
+	})
+
+	t.Run("missing_uv", func(t *testing.T) {
+		t.Parallel()
+		missing := filepath.Join(t.TempDir(), "no-such-uv")
+		skipped, _, err := (uvPlaywrightRunner{uvBin: missing}).run(t.Context(), "driver.py")
+		if err != nil || !skipped {
+			t.Fatalf("optional missing uv: skipped=%v err=%v, want skipped=true err=nil", skipped, err)
+		}
+		skipped, _, err = (uvPlaywrightRunner{uvBin: missing, require: true}).run(t.Context(), "driver.py")
+		if skipped || err == nil {
+			t.Fatalf("required missing uv: skipped=%v err=%v, want skipped=false err!=nil", skipped, err)
+		}
+	})
+
+	writeStubUV := func(t *testing.T, driverExit int) (string, string) {
+		t.Helper()
+		dir := t.TempDir()
+		logFile := filepath.Join(dir, "uv.log")
+		uvBin := filepath.Join(dir, "uv")
+		script := fmt.Sprintf(`#!/bin/sh
+set -eu
+printf '%%s\n' "$*" >> %q
+has_offline=0
+has_no_py=0
+is_probe=0
+for arg in "$@"; do
+  case "$arg" in
+    --offline) has_offline=1 ;;
+    --no-python-downloads) has_no_py=1 ;;
+    "import playwright") is_probe=1 ;;
+  esac
+done
+if [ "$has_offline" -ne 1 ] || [ "$has_no_py" -ne 1 ]; then
+  echo "missing offline flags: $*" >&2
+  exit 99
+fi
+if [ "$is_probe" -eq 1 ]; then
+  exit 0
+fi
+if [ %d -eq 0 ]; then
+  echo "ok"
+  exit 0
+fi
+echo "driver exit %d" >&2
+exit %d
+`, logFile, driverExit, driverExit, driverExit)
+		if err := os.WriteFile(uvBin, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return uvBin, logFile
+	}
+
+	t.Run("working_browser_path", func(t *testing.T) {
+		t.Parallel()
+		uvBin, logFile := writeStubUV(t, 0)
+		skipped, out, err := (uvPlaywrightRunner{uvBin: uvBin, require: true}).run(
+			t.Context(), filepath.Join("testdata", "bot_chat_mcp_app_browser.py"),
+			"http://127.0.0.1:12345", "http://localhost:12345", "someone", "test-pass",
+		)
+		if err != nil || skipped {
+			t.Fatalf("working browser path: skipped=%v err=%v out=%q", skipped, err, out)
+		}
+		if strings.TrimSpace(out) != "ok" {
+			t.Fatalf("working browser path output = %q, want ok", out)
+		}
+		logged, err := os.ReadFile(logFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines := strings.Split(strings.TrimSpace(string(logged)), "\n")
+		if len(lines) != 2 {
+			t.Fatalf("expected probe + driver invocations (2 lines), got %d:\n%s", len(lines), logged)
+		}
+		if !strings.Contains(lines[1], "bot_chat_mcp_app_browser.py") || !strings.Contains(lines[1], "http://localhost:12345") {
+			t.Fatalf("driver invocation missing expected args: %q", lines[1])
+		}
+	})
+
+	t.Run("chromium_unavailable_exit_77", func(t *testing.T) {
+		t.Parallel()
+		uvBin, _ := writeStubUV(t, 77)
+		skipped, _, err := (uvPlaywrightRunner{uvBin: uvBin}).run(t.Context(), "driver.py")
+		if err != nil || !skipped {
+			t.Fatalf("optional exit 77: skipped=%v err=%v, want skipped=true err=nil", skipped, err)
+		}
+		skipped, _, err = (uvPlaywrightRunner{uvBin: uvBin, require: true}).run(t.Context(), "driver.py")
+		if skipped || err == nil {
+			t.Fatalf("required exit 77: skipped=%v err=%v, want skipped=false err!=nil", skipped, err)
+		}
+	})
+
+	t.Run("broken_driver_or_approval_fails_even_when_optional", func(t *testing.T) {
+		t.Parallel()
+		uvBin, _ := writeStubUV(t, 1)
+		for _, require := range []bool{false, true} {
+			skipped, _, err := (uvPlaywrightRunner{uvBin: uvBin, require: require}).run(t.Context(), "driver.py")
+			if skipped || err == nil {
+				t.Fatalf("require=%v exit 1: skipped=%v err=%v, want skipped=false err!=nil", require, skipped, err)
+			}
+		}
+	})
 }
 
 // With PDW_URL and PDW_KEY set but no PDW_ACCOUNT, no account may reach the operator's PDW MCP

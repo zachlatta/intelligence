@@ -2631,7 +2631,7 @@ no network access of its own. Tests:
 `TestMCPShowAgentToken*`, `TestAgentTokenInline*`, `TestAgentTokenKnownColumnsMatchTheSchema`,
 `TestMCPShowSignoff*`, `TestMCPSignoff*`, `TestMCPOwnerInputListsParkedSignoffs`,
 `ts/mcp_app.test.ts`, `ts/mcp_embed.test.ts`,
-`TestMCPAppBrowser`, `TestMCPEmbedApprovalBrowser`, `TestMCPAgentTokenBrowser` and `TestMCPSignoffBrowser` (390 and 760 px; set `MCP_APP_BROWSER_OUT`) in headless
+`TestMCPAppBrowser`, `TestMCPEmbedApprovalBrowser`, `TestMCPAgentTokenBrowser`, `TestMCPSignoffBrowser` (390 and 760 px; set `MCP_APP_BROWSER_OUT`) and `TestBotChatMCPAppApprovalBrowser` (runs offline when `uv` has Playwright and Chromium cached; set `BOT_CHAT_MCP_APP_BROWSER=1` to require it to run and fail when unprovisioned) in headless
 Chromium.
 
 ### Accounts and host keys
