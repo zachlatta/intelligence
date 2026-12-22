@@ -1,6 +1,7 @@
 package workflow
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/zachlatta/intelligence/internal/fleet"
@@ -146,6 +147,69 @@ func TestTransientContainerStartFailure(t *testing.T) {
 			}
 			if tc.wantOK && reason != tc.wantReason {
 				t.Fatalf("reason = %q, want %q", reason, tc.wantReason)
+			}
+		})
+	}
+}
+
+// interruptedRefListingError is a run container's create error when GitHub answers a clone's ref
+// listing request with 404 after it accepted the connection, as git words it.
+const interruptedRefListingError = "the run container failed: git clone: exit status 128: Cloning into '/work/example-repo.clone'...\n" +
+	"error: RPC failed; HTTP 404 curl 22 The requested URL returned error: 404\n" +
+	"fatal: expected flush after ref listing"
+
+func TestInterruptedRefListingIsTransientOnlyExactly(t *testing.T) {
+	t.Parallel()
+	const (
+		ghRepo = "https://github.com/octocat/example-repo"
+		prefix = "the run container failed: git clone: exit status 128: "
+		into   = "Cloning into '/work/example-repo.clone'...\n"
+		rpc    = "error: RPC failed; HTTP 404 curl 22 The requested URL returned error: 404"
+		flush  = "fatal: expected flush after ref listing"
+		reason = "GitHub ref listing interrupted"
+	)
+	failed := func(msg string) fleet.Command { return fleet.Command{Status: hostclient.CommandFailed, Error: msg} }
+	for _, tc := range []struct {
+		name, err, repo string
+		want            bool
+	}{
+		{"git's whole output", interruptedRefListingError, ghRepo, true},
+		{"without the progress line", prefix + rpc + "\n" + flush, ghRepo, true},
+		{"a .git clone URL", interruptedRefListingError, ghRepo + ".git", true},
+		{"a repository named like another failure", strings.ReplaceAll(interruptedRefListingError, "example-repo", "quota-timeout"),
+			"https://github.com/octocat/quota-timeout", true},
+
+		{"no repository", interruptedRefListingError, "", false},
+		{"a repository elsewhere", interruptedRefListingError, "https://git.example.com/octocat/example-repo", false},
+		{"a file repository", interruptedRefListingError, "file:///srv/example-repo", false},
+		{"another repository's checkout", strings.ReplaceAll(interruptedRefListingError, "example-repo", "other-repo"), ghRepo, false},
+
+		{"a plain 404", prefix + into + "fatal: unable to access 'https://github.com/octocat/example-repo/': The requested URL returned error: 404", ghRepo, false},
+		{"repository not found", prefix + into + "remote: Repository not found.\nfatal: repository 'https://github.com/octocat/example-repo/' not found", ghRepo, false},
+		{"only the 404", prefix + into + rpc, ghRepo, false},
+		{"only the flush", prefix + into + flush, ghRepo, false},
+		{"cut in the last line", strings.TrimSuffix(interruptedRefListingError, " listing"), ghRepo, false},
+		{"cut at the start", "…" + rpc + "\n" + flush, ghRepo, false},
+		{"the lines the other way round", prefix + into + flush + "\n" + rpc, ghRepo, false},
+		{"another status", strings.ReplaceAll(interruptedRefListingError, "404", "403"), ghRepo, false},
+		{"another git exit status", strings.Replace(interruptedRefListingError, "status 128", "status 1", 1), ghRepo, false},
+		{"a fetch", strings.Replace(interruptedRefListingError, "git clone:", "git fetch:", 1), ghRepo, false},
+		{"a checkout", strings.Replace(interruptedRefListingError, "git clone:", "git checkout:", 1), ghRepo, false},
+		{"another failure that quotes it", "fetching the run's checkpoint: " + interruptedRefListingError, ghRepo, false},
+
+		{"with repository not found", prefix + into + "remote: Repository not found.\n" + rpc + "\n" + flush, ghRepo, false},
+		{"with a permission failure", prefix + into + "remote: Write access to repository not granted.\n" + rpc + "\n" + flush, ghRepo, false},
+		{"with a permission failure after it", interruptedRefListingError + "\nremote: Permission denied to this repository.", ghRepo, false},
+		{"with a refused credential", prefix + into + "intelligence git-credential: the policy refuses this repository\n" + rpc + "\n" + flush, ghRepo, false},
+		{"with a failed cleanup", interruptedRefListingError + " (and its cleanup failed: removing the container: daemon error)", ghRepo, false},
+		{"with a quota failure", interruptedRefListingError + "\nquota exceeded", ghRepo, false},
+		{"with an image failure", interruptedRefListingError + "\nmanifest unknown", ghRepo, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, ok := transientContainerStartFailure(failed(tc.err), tc.repo)
+			if ok != tc.want || (ok && got != reason) {
+				t.Fatalf("transientContainerStartFailure(%q, %q) = %q, %v, want %v", tc.err, tc.repo, got, ok, tc.want)
 			}
 		})
 	}

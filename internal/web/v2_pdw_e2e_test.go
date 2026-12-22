@@ -128,6 +128,13 @@ type pdwChain struct {
 // broker, which the server asks at admission (SecretRequests, as BROKER_SOCKET sets it).
 func newPDWRig(t *testing.T) (*v2Rig, *pdwChain) {
 	t.Helper()
+	return newPDWRigWith(t, nil, nil)
+}
+
+// newPDWRigWith is newPDWRig with the host's runner configured by host and, when github is set, the
+// broker minting its containers' git credentials from that GitHub App.
+func newPDWRigWith(t *testing.T, host func(*runner.HostConfig), github *secretbroker.GitHubApp) (*v2Rig, *pdwChain) {
+	t.Helper()
 	var routes atomic.Pointer[gateway.SecretRoutes]
 	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if s := routes.Load(); s != nil {
@@ -143,8 +150,17 @@ func newPDWRig(t *testing.T) (*v2Rig, *pdwChain) {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	sock := filepath.Join(dir, "b.sock")
-	g := newV2RigWith(t, func(c *runner.HostConfig, _ string) { c.GatewayURL = gw.URL },
-		func(c *Config) { c.SecretRequests = secretbroker.NewClient(sock) })
+	g := newV2RigWith(t, func(c *runner.HostConfig, _ string) {
+		c.GatewayURL = gw.URL
+		if host != nil {
+			host(c)
+		}
+	}, func(c *Config) {
+		c.SecretRequests = secretbroker.NewClient(sock)
+		if github != nil {
+			c.GitCredentials = secretbroker.NewClient(sock)
+		}
+	})
 
 	key := make([]byte, 32)
 	for i := range key {
@@ -158,7 +174,7 @@ func newPDWRig(t *testing.T) (*v2Rig, *pdwChain) {
 	g.eng.gateway = true
 	g.eng.mu.Unlock()
 	ch := &pdwChain{pdw: newFakePDWUpstream(t), admin: &secretbroker.Admin{DB: g.d.Owner}, sock: sock}
-	ch.broker = &secretbroker.Broker{DB: dbtest.SecretBroker(t, g.d), Box: box,
+	ch.broker = &secretbroker.Broker{DB: dbtest.SecretBroker(t, g.d), Box: box, GitHub: github,
 		PDW: secretbroker.NewPDWEngine(secretbroker.PDWConfig{URL: ch.pdw.srv.URL})}
 	ln, err := secretbroker.Listen(sock)
 	if err != nil {

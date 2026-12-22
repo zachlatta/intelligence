@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"os"
@@ -12,9 +13,13 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/db"
 	"github.com/zachlatta/intelligence/internal/dbtest"
+	"github.com/zachlatta/intelligence/internal/gitcredential"
 )
 
 func TestMain(m *testing.M) {
+	if op := os.Getenv(gitCredentialShimEnv); op != "" { // git in a run container, through installGitCredentialShim
+		os.Exit(gitcredential.Run(context.Background(), []string{op}, os.Getenv, os.Stdin, os.Stdout, os.Stderr, time.Now))
+	}
 	if os.Getenv("INTELLIGENCE_WEB_GROUPS") == "2" {
 		flag.Parse()
 		parallel, err := strconv.Atoi(flag.Lookup("test.parallel").Value.String())

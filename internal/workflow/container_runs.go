@@ -419,6 +419,9 @@ func transientContainerStartFailure(c fleet.Command, repo string) (string, bool)
 	if c.Status == hostclient.CommandExpired {
 		return "timed out", true
 	}
+	if canonicalRepo(repo) != "" && isInterruptedRefListing(c.Error, repo) {
+		return "GitHub ref listing interrupted", true
+	}
 	errLower := strings.ToLower(strings.TrimSpace(c.Error))
 	if errLower == "" {
 		return "", false
@@ -467,6 +470,26 @@ func transientContainerStartFailure(c fleet.Command, repo string) (string, bool)
 		return "git authentication failed", true
 	}
 	return "", false
+}
+
+// interruptedRefListingRE is the whole error of a run container whose git clone reached the
+// repository, then had its ref listing request (protocol v2's ls-refs) answered 404. The checkout
+// directory's name is captured.
+var interruptedRefListingRE = regexp.MustCompile(`\Athe run container failed: git clone: exit status 128: ` +
+	`(?:Cloning into '[\w./-]*/([\w.-]+)\.clone'\.\.\.\n)?` +
+	`error: RPC failed; HTTP 404 curl 22 The requested URL returned error: 404\n` +
+	`fatal: expected flush after ref listing\z`)
+
+// isInterruptedRefListing reports whether msg is exactly that error for a clone of repo. A 404
+// alone usually means the repository is missing or not allowed, so anything more, less or
+// different (another git command or status, a remote's message, a failed cleanup) is not it.
+func isInterruptedRefListing(msg, repo string) bool {
+	m := interruptedRefListingRE.FindStringSubmatch(msg)
+	if m == nil {
+		return false
+	}
+	_, name, err := runner.CloneURL(repo)
+	return err == nil && (m[1] == "" || m[1] == name)
 }
 
 func isGitCloneOrFetchAuthError(errLower string) bool {

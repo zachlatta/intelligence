@@ -51,6 +51,8 @@ type fakeEngine struct {
 	// _PROXY), so it serves its relay in front of a real gateway (newPDWRig); off, they stay out
 	// of its environment and the relay never starts.
 	gateway bool
+	// environ is added to every container's environment (a test's PATH or CA file).
+	environ []string
 }
 
 func (f *fakeEngine) hostEnv(s runner.ContainerSpec) map[string]string {
@@ -126,6 +128,7 @@ func (f *fakeEngine) Run(_ context.Context, s runner.ContainerSpec) error {
 	c.Environ = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1")
 	f.mu.Lock()
 	gw := f.gateway
+	c.Environ = append(c.Environ, f.environ...)
 	f.mu.Unlock()
 	if gw {
 		for _, k := range []string{"INTELLIGENCE_GATEWAY_URL", "INTELLIGENCE_GATEWAY_PROXY"} {
