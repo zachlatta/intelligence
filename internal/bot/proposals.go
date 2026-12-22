@@ -35,6 +35,8 @@ type BotSnapshot struct {
 	ModelGroup     string            `json:"modelGroup,omitempty"`
 	BGModelGroupID string            `json:"bgModelGroupId,omitempty"`
 	BGModelGroup   string            `json:"bgModelGroup,omitempty"`
+	PreferModel    bool              `json:"preferModel,omitempty"`
+	BGPreferModel  bool              `json:"bgPreferModel,omitempty"`
 	Runtime        string            `json:"runtime"`
 	Host           string            `json:"host,omitempty"`
 	Repo           string            `json:"repo,omitempty"`
@@ -65,7 +67,7 @@ func (p ProposalPatch) empty() bool {
 	return p.Name == nil && p.Emoji == nil && p.Role == nil && p.Primary == nil && p.Status == nil &&
 		p.Provider == nil && p.Model == nil && p.Thinking == nil &&
 		p.BGProvider == nil && p.BGModel == nil && p.BGThinking == nil &&
-		p.ModelGroup == nil && p.BGModelGroup == nil &&
+		p.ModelGroup == nil && p.BGModelGroup == nil && p.PreferModel == nil && p.BGPreferModel == nil &&
 		p.Runtime == nil && p.Host == nil && p.Repo == nil && p.RepoURL == nil &&
 		p.NotifyPolicy == nil && p.QuietHours == nil && p.MaxTurns == nil &&
 		len(p.Files) == 0 && len(p.DeleteFiles) == 0
@@ -121,6 +123,8 @@ func snapshotFromBot(b Bot, deleted bool, files map[string]string) BotSnapshot {
 		ModelGroup:     b.ModelGroup,
 		BGModelGroupID: b.BGModelGroupID,
 		BGModelGroup:   b.BGModelGroup,
+		PreferModel:    b.PreferModel,
+		BGPreferModel:  b.BGPreferModel,
 		Runtime:        b.Runtime,
 		Host:           b.Host,
 		Repo:           b.Repo,
@@ -178,7 +182,7 @@ func loadBotAnyTx(ctx context.Context, tx pgx.Tx, account int64, botID string) (
 		&b.ID, &b.Account, &b.Slug, &b.Name, &b.Role, &b.Primary, &b.Template, &b.Status, &b.Provider, &b.Model,
 		&b.Thinking, &b.BGProvider, &b.BGModel, &b.BGThinking, &b.Runtime, &b.Host, &b.Repo, &b.RepoURL,
 		&b.NotifyPolicy, &quiet, &b.CreatedBy, &b.CreatedByAgentTokenID, &b.CreatedAt, &b.UpdatedAt, &b.DefaultThreadID, &b.Emoji,
-		&b.ModelGroupID, &b.ModelGroup, &b.BGModelGroupID, &b.BGModelGroup, &b.MaxTurns, &deleted)
+		&b.ModelGroupID, &b.ModelGroup, &b.BGModelGroupID, &b.BGModelGroup, &b.MaxTurns, &b.PreferModel, &b.BGPreferModel, &deleted)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Bot{}, false, ErrNotFound
 	}
@@ -266,7 +270,7 @@ func (s *Store) PrepareProposalTx(ctx context.Context, tx pgx.Tx, account int64,
 		b := Bot{Account: account, Slug: slug, Name: spec.Name, Emoji: spec.Emoji, Role: spec.Role, Primary: spec.Primary, Template: tmpl, Status: StatusActive,
 			Provider: spec.Provider, Model: spec.Model, Thinking: spec.Thinking, BGProvider: spec.BGProvider, BGModel: spec.BGModel,
 			BGThinking: spec.BGThinking, Runtime: strings.TrimSpace(spec.Runtime), Host: spec.Host, Repo: spec.Repo, RepoURL: spec.RepoURL,
-			NotifyPolicy: strings.TrimSpace(spec.NotifyPolicy)}
+			NotifyPolicy: strings.TrimSpace(spec.NotifyPolicy), PreferModel: spec.PreferModel, BGPreferModel: spec.BGPreferModel}
 		if b.Runtime == "" {
 			b.Runtime = RuntimePaseo
 		}
@@ -412,6 +416,7 @@ func (s *Store) PrepareProposalTx(ctx context.Context, tx pgx.Tx, account int64,
 				return "", nil, nil, toWorkflowErr(err)
 			}
 		}
+		p.prefer(&next)
 		if err := normalize(&next, quiet); err != nil {
 			return "", nil, nil, toWorkflowErr(err)
 		}
@@ -506,16 +511,11 @@ func saveSnapshot(ctx context.Context, tx pgx.Tx, id string, s BotSnapshot, now 
 		quiet = *s.QuietHours
 	}
 	quietJSON, _ := json.Marshal(quiet)
-	_, err := tx.Exec(ctx, `UPDATE bots SET name = $2, role = $3, is_primary = $4, status = $5, provider = $6, model = $7,
-			thinking = $8, bg_provider = $9, bg_model = $10, bg_thinking = $11, runtime = $12, host = $13, repo = $14,
-			repo_url = $15, notify_policy = $16, quiet_hours = $17, updated_at = $18, emoji = $19,
-			model_group_id = nullif($20, '')::uuid, bg_model_group_id = nullif($21, '')::uuid, max_turns = nullif($22, 0)
-		WHERE id = $1`,
-		id, s.Name, s.Role, s.Primary, s.Status, s.Provider, s.Model,
-		s.Thinking, s.BGProvider, s.BGModel, s.BGThinking, s.Runtime,
-		s.Host, s.Repo, s.RepoURL, s.NotifyPolicy, quietJSON, now,
-		s.Emoji, s.ModelGroupID, s.BGModelGroupID, s.MaxTurns)
-	return err
+	return saveSettings(ctx, tx, Bot{ID: id, Name: s.Name, Role: s.Role, Primary: s.Primary, Status: s.Status, Provider: s.Provider,
+		Model: s.Model, Thinking: s.Thinking, BGProvider: s.BGProvider, BGModel: s.BGModel, BGThinking: s.BGThinking, Runtime: s.Runtime,
+		Host: s.Host, Repo: s.Repo, RepoURL: s.RepoURL, NotifyPolicy: s.NotifyPolicy, QuietHours: quietJSON, Emoji: s.Emoji,
+		ModelGroupID: s.ModelGroupID, BGModelGroupID: s.BGModelGroupID, MaxTurns: s.MaxTurns,
+		PreferModel: s.PreferModel, BGPreferModel: s.BGPreferModel}, now)
 }
 
 // ApplyProposalTx applies an approved bot_create, bot_update or bot_delete proposal atomically.
@@ -540,14 +540,14 @@ func (s *Store) ApplyProposalTx(ctx context.Context, tx pgx.Tx, account int64, a
 		var id string
 		err := tx.QueryRow(ctx, `INSERT INTO bots (account_id, slug, name, role, is_primary, template, status, provider, model, thinking,
 				bg_provider, bg_model, bg_thinking, runtime, host, repo, repo_url, notify_policy, quiet_hours,
-				created_by, created_at, updated_at, emoji, model_group_id, bg_model_group_id)
+				created_by, created_at, updated_at, emoji, model_group_id, bg_model_group_id, prefer_model, bg_prefer_model)
 			VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $20, $21,
-				nullif($22, '')::uuid, nullif($23, '')::uuid)
+				nullif($22, '')::uuid, nullif($23, '')::uuid, $24, $25)
 			RETURNING id::text`,
 			account, proposed.Slug, proposed.Name, proposed.Role, proposed.Primary, tmpl,
 			proposed.Provider, proposed.Model, proposed.Thinking, proposed.BGProvider, proposed.BGModel, proposed.BGThinking,
 			proposed.Runtime, proposed.Host, proposed.Repo, proposed.RepoURL, proposed.NotifyPolicy, quietJSON,
-			actorName, now, proposed.Emoji, proposed.ModelGroupID, proposed.BGModelGroupID).Scan(&id)
+			actorName, now, proposed.Emoji, proposed.ModelGroupID, proposed.BGModelGroupID, proposed.PreferModel, proposed.BGPreferModel).Scan(&id)
 		switch {
 		case isUnique(err, "bots_account_slug"):
 			return "", nil, false, toWorkflowErr(conflict("this account already has a bot named %s", proposed.Slug))

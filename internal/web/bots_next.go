@@ -167,7 +167,7 @@ func readBotRoster(ctx context.Context, p *pgxpool.Pool) (botRoster, error) {
 				Archived: b.Archived(), Primary: b.Primary, Label: b.Label(), Unread: b.UnreadCount, Preview: b.PreviewText(),
 				LastMessageRole: b.LastMessageRole, GoalTitle: b.ActiveGoalTitle, GoalStatus: b.ActiveGoalStatus, OpenGoals: b.OpenGoals,
 				FromOwner: b.LastMessageFromOwner, Sender: b.LastMessageSender, WaitingGoals: b.WaitingGoals,
-				Model: b.ModelLabel(), ModelIsGroup: b.ModelGroup != "", Host: b.Host, DefaultThreadID: threads[b.ID],
+				Model: b.ModelLabel(), ModelIsGroup: b.GroupFirst(), Host: b.Host, DefaultThreadID: threads[b.ID],
 			}
 			if b.LastMessageAt != nil {
 				at := b.LastMessageAt.UTC()

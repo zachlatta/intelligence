@@ -50,6 +50,7 @@ type botRow struct {
 	WaitingGoalID, WaitingGoalTitle     string
 	WaitingGoalThread, WaitingQuestion  string
 	Primary, LastMessageFromOwner       bool
+	PreferModel                         bool
 	QueuedTurns, UnreadCount, OpenGoals int64
 	WaitingGoals                        int64
 	DeletedAt, LastMessageAt            *time.Time
@@ -59,7 +60,7 @@ const botRowColumns = `id::text, slug, name, emoji, role, status, provider, mode
 	coalesce(active_turn_status, ''), coalesce(last_message_role, ''), coalesce(last_message_preview, ''),
 	coalesce(active_goal_title, ''), coalesce(active_goal_status, ''), is_primary, queued_turns, unread_count, open_goals,
 	deleted_at, last_message_at, coalesce(last_message_from_owner, false), coalesce(last_message_sender, ''), waiting_goals,
-	coalesce(waiting_goal_id::text, ''), coalesce(waiting_goal_title, ''), coalesce(waiting_goal_thread_id::text, ''), coalesce(waiting_goal_question, '')`
+	coalesce(waiting_goal_id::text, ''), coalesce(waiting_goal_title, ''), coalesce(waiting_goal_thread_id::text, ''), coalesce(waiting_goal_question, ''), prefer_model`
 
 func scanBotRow(r pgx.CollectableRow) (botRow, error) {
 	var b botRow
@@ -67,7 +68,7 @@ func scanBotRow(r pgx.CollectableRow) (botRow, error) {
 		&b.ActiveTurnStatus, &b.LastMessageRole, &b.LastMessagePreview,
 		&b.ActiveGoalTitle, &b.ActiveGoalStatus, &b.Primary, &b.QueuedTurns, &b.UnreadCount, &b.OpenGoals,
 		&b.DeletedAt, &b.LastMessageAt, &b.LastMessageFromOwner, &b.LastMessageSender, &b.WaitingGoals,
-		&b.WaitingGoalID, &b.WaitingGoalTitle, &b.WaitingGoalThread, &b.WaitingQuestion)
+		&b.WaitingGoalID, &b.WaitingGoalTitle, &b.WaitingGoalThread, &b.WaitingQuestion, &b.PreferModel)
 	return b, err
 }
 
@@ -95,15 +96,17 @@ func (b botRow) Tone() int {
 	return int(h.Sum32() % botTones)
 }
 
-// ModelLabel is how the pages name its foreground model: its model group, or provider/model.
-func (b botRow) ModelLabel() string { return modelLabel(b.ModelGroup, b.Provider, b.Model) }
-
-func modelLabel(group, provider, model string) string {
-	if group != "" {
-		return group
+// ModelLabel is how the pages name its foreground model: the model group it asks first, or
+// provider/model.
+func (b botRow) ModelLabel() string {
+	if b.GroupFirst() {
+		return b.ModelGroup
 	}
-	return provider + "/" + model
+	return b.Provider + "/" + b.Model
 }
+
+// GroupFirst: its chat asks a model group first, not only as the backup of its fixed model.
+func (b botRow) GroupFirst() bool { return b.ModelGroup != "" && !b.PreferModel }
 
 // Archived: deleted, kept for its history.
 func (b botRow) Archived() bool { return b.DeletedAt != nil }

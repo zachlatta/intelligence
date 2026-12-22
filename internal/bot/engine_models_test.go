@@ -52,7 +52,8 @@ func choice(provider, model, thinking string) workflow.ModelChoice {
 }
 
 // TestEngineResolvesModelGroupsAtDispatch: a bot whose model is a model group gets the group's
-// best eligible provider/model/thinking for the host its turn starts on, each turn anew; the
+// best eligible provider/model/thinking for the host its turn starts on (each turn anew here, as the
+// test's group has no members: keep_model_test.go has the turns that keep their model); the
 // turn records the group and the suggestion; its warm agent carries over only while the
 // choice stays the same; a background turn asks its background group; and no host means no
 // suggestion is spent.

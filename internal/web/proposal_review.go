@@ -134,11 +134,23 @@ func botProposalChanges(a, b *bot.BotSnapshot) []proposalChange {
 	if a.Deleted != b.Deleted {
 		add("Deleted", strconv.FormatBool(a.Deleted), strconv.FormatBool(b.Deleted))
 	}
+	useFirst := func(prefer bool) string {
+		if prefer {
+			return "the fixed model, the group as its backup"
+		}
+		return "the model group"
+	}
 	add("Model group", a.ModelGroup, b.ModelGroup)
+	if a.PreferModel != b.PreferModel {
+		add("Use first", useFirst(a.PreferModel), useFirst(b.PreferModel))
+	}
 	add("Provider", a.Provider, b.Provider)
 	add("Model", a.Model, b.Model)
 	add("Thinking", a.Thinking, b.Thinking)
 	add("Background model group", a.BGModelGroup, b.BGModelGroup)
+	if a.BGPreferModel != b.BGPreferModel {
+		add("Background use first", useFirst(a.BGPreferModel), useFirst(b.BGPreferModel))
+	}
 	add("Background provider", a.BGProvider, b.BGProvider)
 	add("Background model", a.BGModel, b.BGModel)
 	add("Background thinking", a.BGThinking, b.BGThinking)

@@ -81,7 +81,7 @@ func (l ContainerLauncher) StartTurn(ctx context.Context, tx pgx.Tx, s StartSpec
 	if ttl <= 0 {
 		ttl = 3 * time.Hour
 	}
-	if err := s.pickModel(ctx, tx, host, true); err != nil {
+	if err := s.modelOn(ctx, tx, host); err != nil {
 		return Dispatch{}, err
 	}
 	spec, err := containerSpec(ctx, tx, s.Bot, s.Args.Provider, ttl)

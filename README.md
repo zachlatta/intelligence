@@ -235,7 +235,7 @@ The hierarchy is hosts > workspaces > agents:
   Agent sessions, below); `workflow_run_events.agent_token_id` names the token an event came from:
   Agent approval tokens, below.
 - `bots` (each bot: slug, name, role, primary, template, status, foreground and background
-  models, each a fixed provider/model or a model group (`model_group_id`, `bg_model_group_id`), runtime `paseo` or `container`, host, repository, notify policy,
+  models, each a fixed provider/model or a model group (`model_group_id`, `bg_model_group_id`), which goes first when both are set (`prefer_model`, `bg_prefer_model`), runtime `paseo` or `container`, host, repository, notify policy,
   quiet hours, who made it), `bot_files` (each bot's own files, siloed per bot, with SHA-256 and
   provenance `origin_class`) and `bot_file_revisions` (append-only history of every write and
   delete), `bot_threads`, `bot_messages` (`client_message_id`: the sending page's own id for a message, once per bot; `goal_id`: the goal whose question it answers), `bot_mcp_app_invocations` (standard MCP App tool
@@ -2427,7 +2427,7 @@ To propose bot lifecycle changes (`bot_create`, `bot_update`, `bot_delete`), use
 
 `bot_update` and `bot_delete` accept either `botId` or `botSlug` and an optional `baseUpdatedAt`
 RFC 3339 guard against `bots.updated_at`. `bot_update` takes a partial `bot` patch (name, emoji,
-role, primary, status, modelGroup, bgModelGroup, provider/model/thinking, runtime, host, repo,
+role, primary, status, modelGroup, bgModelGroup, preferModel, bgPreferModel, provider/model/thinking, runtime, host, repo,
 repoUrl, notifyPolicy, quietHours, maxTurns, plus optional `files` upserts and `deleteFiles`).
 Review pages and inline MCP App review cards show field-by-field diffs. Approving records
 `workflow_proposals.bot_id` and supports **Undo**: undoing a promotion to primary restores the
@@ -4853,8 +4853,8 @@ rankings and history through SQL (`model_groups`, `model_group_members`, `model_
   is eligible the answer is still 200, with `eligible: false` and a `message` naming up to three
   candidates' reasons; an unknown group or host is 400.
 - MCP: the `suggest_model` tool, with the same `group`, `host` and `exclude` arguments.
-- Bots: a bot whose model is a model group asks it once per turn, for the host the turn starts on
-  (Bots, Execution, below).
+- Bots: a turn of a bot that uses a model group asks it for the host the turn starts on, unless the
+  turn keeps its session's model or runs the bot's preferred one (Bots, Execution, below).
 
 Each is recorded in `workflow_model_suggestions` with no `run_id` or `step`, the ranked `host` and
 `requested_by` (`host:<name>`, `session`, `mcp:<token id>` or `bot:<bot id>`; a run's own are `run`), and holds
@@ -5161,10 +5161,13 @@ and role, at most one `is_primary` bot per account (its chief of staff), explici
 (`provider`, `model`, `thinking`) and background (`bg_provider`, `bg_model`, `bg_thinking`) models,
 each of which can instead be a model group (Model groups, below):
 `model_group_id` and `bg_model_group_id` name one of the account's `model_groups` (the API takes
-`modelGroup` and `bgModelGroup` as its token, name or id; `""` clears it). With a group, each turn
-takes the group's best eligible provider, model and thinking as it starts (Execution, below), and a
-fixed provider/model given as well is only the fallback for when nothing in the group is eligible;
-without one, the fixed model is required. A background with neither a group nor a model follows
+`modelGroup` and `bgModelGroup` as its token, name or id; `""` clears it). With a group, a new
+session takes the group's best eligible provider, model and thinking as it starts and keeps them
+(Execution, below), and a fixed provider/model given as well is only the fallback for when nothing in
+the group is eligible; without a group, the fixed model is required. `prefer_model` and
+`bg_prefer_model` (`preferModel`, `bgPreferModel`; false unless set) turn that round: the fixed model
+is the bot's preferred one, run whenever it can, and the group is its backup. Each needs both a fixed
+model and a group (400), and goes back to false when the group is cleared. A background with neither a group nor a model follows
 the foreground. A group a live bot uses cannot be deleted (409). Then
 a `runtime` (`paseo`, V1, or `container`, V2), an optional `host`, `repo` (a checkout's absolute
 path) and `repo_url`, a `notify_policy` (`all`, `important` (default: normal and urgent),
@@ -5380,9 +5383,26 @@ turn settling asks for the next as soon as it is due:
   while it is off. A chat turn
   runs on the foreground model, a routine's on its model class (background by default:
   `bg_provider`, `bg_model`, `bg_thinking`). A fixed model needs a host whose `provider_models` list it
-  and whose daemon has not refused its provider, as a workflow run's does. When the model is a model
-  group, the launcher asks the group for its best eligible model on each host in turn, up to the first
-  that has one (hosts passed over record no suggestion), with the same
+  and whose daemon has not refused its provider, as a workflow run's does. A bot with a model group
+  picks its model (`internal/bot/models.go`) from the first of these that can run on one of those
+  hosts, each tried on every host, in the same order, before the next:
+  1. its preferred model, with `prefer_model` (`bg_prefer_model`);
+  2. the model its session is on, when the turn carries one on: a chat's or goal's earlier turn in the
+     thread, or an earlier run of a routine that is not isolated. A bot whose model settings for that
+     class changed since that turn (`bots.model_changed_at`, `bg_model_changed_at`), or whose group no
+     longer has that model enabled, chooses again. For a bot with a preferred model, this keeps the
+     backup it is on until the preferred one can run again;
+  3. the group's best eligible model;
+  4. the fixed model, as the last resort.
+
+  The first two are passed over only when they cannot run (`workflow.ModelCannotRun`): the provider is
+  disabled or the host does not have the model, or every login in use there is signed out or has under
+  1% left of a window that covers it, until that window resets. That is not the group's own stricter
+  test, which holds back a reserve; a login or quota nothing is known of can run. A retry after a
+  provider's error skips the model that failed at every step but the last. `bot_turns.backup_for` is
+  the preferred `provider/model` a turn stood in for (for a group-first bot on its fixed model, the
+  group's name), empty otherwise. The group is asked, on each host in turn up to the first that has an
+  eligible model (hosts passed over record no suggestion), with the same
   suggestion engine as workflows (`workflow.Engine.SuggestGroupModelTx`, in the start's
   transaction: ranked by available quota and charged to its pool, recorded in
   `workflow_model_suggestions` with `requested_by` `bot:<bot id>`). Nothing eligible (or the group
@@ -5390,7 +5410,7 @@ turn settling asks for the next as soon as it is due:
   cannot start (below). A bot's own `host` is kept whatever it reports. A turn that waits
   for a host asks nothing. The warm agent carries over only while the chosen provider and model
   stay the same. `bot_turns` records the `runtime`, `provider`,
-  `model`, `thinking`, `model_group_id` and `model_suggestion_id` (for a group), `start_command_id`,
+  `model`, `thinking`, `model_group_id` (when the model is the group's), `model_suggestion_id` (when the group was asked), `start_command_id`,
   `workspace_id` and whether it `reused_agent`.
 - **A turn that cannot start** (`internal/bot/start_retry.go`) is delayed, not lost, and its work is
   never done twice. When it is certain that no agent got the turn, it goes back to `queued` with
@@ -5623,7 +5643,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 
 | Route | Who | Does |
 | --- | --- | --- |
-| `POST /api/bots` | owner, token `create` | 201 the bot (`slug`, `name`, `role`, `primary`, `template`, `modelGroup`, `bgModelGroup`, `provider`, `model`, `thinking`, `bgProvider`, `bgModel`, `bgThinking`, `runtime`, `host`, `repo`, `repoUrl`, `notifyPolicy`, `quietHours`, `files`) |
+| `POST /api/bots` | owner, token `create` | 201 the bot (`slug`, `name`, `role`, `primary`, `template`, `modelGroup`, `bgModelGroup`, `preferModel`, `bgPreferModel`, `provider`, `model`, `thinking`, `bgProvider`, `bgModel`, `bgThinking`, `runtime`, `host`, `repo`, `repoUrl`, `notifyPolicy`, `quietHours`, `files`) |
 | `PUT /api/bots/{id}` | owner, token `bot_edit` | change any field (and `status` `active` or `paused`, and `maxTurns`, how many turns run at once) |
 | `DELETE /api/bots/{id}` | owner, token `bot_delete` | archive the bot |
 | `POST /api/bots/{id}/threads` `{"title"}` | owner, token `launch`/`input` | 201 the thread |
@@ -5679,8 +5699,8 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   Personal Engineering Manager, Home Monitor, Host / Ops Assistant) fills in a stored template,
   an emoji and a role; then the slug (from the name), host, foreground and background models
   (each a model group from `model_groups`, Frontier Models preselected for the foreground, and an
-  optional fixed `provider/model` offered from `provider_models`, the fallback with a group; a
-  background left empty follows the foreground), runtime, notifications and quiet hours. It sends `POST
+  optional fixed `provider/model` offered from `provider_models`; with both, **Use first** says which
+  runs first and which is the backup; a background left empty follows the foreground), runtime, notifications and quiet hours. It sends `POST
   /api/bots`.
 - `/bots/{slug}` (`?thread=`, and a workspace tab's name after `#`, as in `#memory`; an archived bot
   by its id, read-only): the chat beside the roster
@@ -5696,7 +5716,8 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   sideways inside themselves, with a shade at the edge that has more), yours sit in a tinted bubble
   on the right, what another bot or an agent wrote to the bot is on the left under its sender's name,
   and each has a quiet line
-  under it with its time and, once its turn's agent is known, a Transcript link. While a turn
+  under it with its time and, once its turn's agent is known, a Transcript link. A reply from a backup
+  model has one more ("Answered by the backup model X: Y could not run."). While a turn
   runs, its reply appears at the foot of the chat as its agent writes it, its tool steps folded
   into one line above it ("Searching PDW · 3 steps", open on a tap), only its changed blocks
   redrawn; the posted reply takes over its row. A chat with

@@ -127,6 +127,9 @@ function BotReply(props: { message: BotStreamMessage | null; turn: BotStreamTurn
       <Steps tools={props.tools} turn={turn} open={open} onToggle={setOpen} />
       {html ? <Html html={html} className="text-base" /> : <p className="breathe text-[15px] text-muted">Thinking…</p>}
       {message?.cards?.map((c) => c.appUrl && <McpApp key={c.id} card={c} send={props.send} />)}
+      {message?.backupModel && (
+        <p className="mt-1.5 text-xs text-muted wrap-anywhere" data-backup>Answered by the backup model {message.backupModel}: {message.backupFor} could not run.</p>
+      )}
       {message ? <Meta m={message} agentUrl={props.agentUrl} /> : (
         <div className="mt-1 min-h-[1.1rem] text-xs">
           {turn?.agentUrl && <a data-live-transcript className="text-muted hover:text-fg hover:underline" href={turn.agentUrl} target="_blank" rel="noopener">Open the live transcript</a>}

@@ -504,7 +504,9 @@ func (a *app) embedProposalPage(w http.ResponseWriter, r *http.Request) {
 				case "bot_create":
 					if proposedBot != nil {
 						var parts []string
-						if proposedBot.ModelGroup != "" {
+						if proposedBot.PreferModel {
+							parts = append(parts, "Model: "+proposedBot.Provider+"/"+proposedBot.Model, "Backup model group: "+proposedBot.ModelGroup)
+						} else if proposedBot.ModelGroup != "" {
 							parts = append(parts, "Model group: "+proposedBot.ModelGroup)
 						} else if proposedBot.Provider != "" && proposedBot.Model != "" {
 							parts = append(parts, "Model: "+proposedBot.Provider+"/"+proposedBot.Model)

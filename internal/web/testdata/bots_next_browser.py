@@ -864,6 +864,16 @@ def workspace(browser):
     expect(toast).to_contain_text("Saved.")
     expect(app.roster("chief")).to_contain_text("Chief Example")
     check(sql("SELECT quiet_hours->>'start' FROM bots WHERE slug = 'chief'")[0][0] == "22:00", "quiet hours were not saved")
+    # its own model first, a group as the backup, and what the fields say once opened again
+    first = form.get_by_label(re.compile("^Use first \\("))
+    check(first.input_value() == "group", "a bot prefers its model unasked")
+    form.get_by_label(re.compile("^Foreground model group")).select_option(label="Frontier Models")
+    first.select_option("model")
+    form.get_by_role("button", name="Save settings").click()
+    eventually(lambda: sql("SELECT prefer_model, bg_prefer_model FROM bots WHERE slug = 'chief'")[0] == [True, False], "the preference was not saved")
+    tab("Memory")
+    tab("Settings")
+    expect(first).to_have_value("model")
     form.get_by_role("button", name="Pause bot").click()
     expect(form.get_by_role("button", name="Resume bot")).to_be_visible()
     form.get_by_role("button", name="Resume bot").click()
@@ -1649,6 +1659,15 @@ CODE = "```\nexample-tool compare --from starter --to standard --include-taxes -
 def reply(browser):
     """What a bot writes: wide tables and long lines of code, on a phone and a wide screen."""
     scout = main_thread("scout")
+    # a reply from the backup model says so, in one line; the one before it does not
+    control("sql", q="""WITH t AS (INSERT INTO bot_turns (account_id, bot_id, thread_id, lane_id, kind, created_by, created_at, finished_at, status, host, provider, model, backup_for)
+        SELECT account_id, bot_id, id, id, 'message', 'test', now(), now(), 'succeeded', 'host-1', 'codex', 'gpt-example', 'claude/claude-opus-5-5' FROM bot_threads WHERE id = '%s' RETURNING *)
+        INSERT INTO bot_messages (account_id, bot_id, thread_id, turn_id, role, origin_class, author, body, created_at)
+        SELECT account_id, bot_id, thread_id, id, 'bot', 'bot', 'scout', 'From the backup', now() FROM t""" % scout)
+    app = App(browser, f"{ROOT}/scout")
+    expect(app.row("From the backup").locator("[data-backup]")).to_have_text("Answered by the backup model codex/gpt-example: claude/claude-opus-5-5 could not run.")
+    expect(app.chat.locator("[data-backup]")).to_have_count(1)
+    app.done()
     control("say", thread=scout, text=f"{TABLE}\n\n{CODE}\n\nA-very-long-word-" + "x" * 120)
     # a word is whole when its letters are on one line
     split = """t => { const out = [], r = document.createRange(), walk = document.createTreeWalker(t, 4);

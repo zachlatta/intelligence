@@ -15,7 +15,7 @@ export function formValues(form: HTMLFormElement, template = ""): BotFormValues 
   const v = (name: string): string => String(d.get(name) ?? "");
   return {
     name: v("name"), emoji: v("emoji"), slug: v("slug"), role: v("role"), template, primary: d.has("primary"), modelGroup: v("modelGroup"),
-    bgModelGroup: v("bgModelGroup"), model: v("model"), thinking: v("thinking"), bgModel: v("bgModel"), bgThinking: v("bgThinking"),
+    bgModelGroup: v("bgModelGroup"), preferModel: v("useFirst") === "model", bgPreferModel: v("bgUseFirst") === "model", model: v("model"), thinking: v("thinking"), bgModel: v("bgModel"), bgThinking: v("bgThinking"),
     runtime: v("runtime"), host: v("host"), notifyPolicy: v("notifyPolicy"), quietStart: v("quietStart"), quietEnd: v("quietEnd"),
     quietTz: v("quietTz"), repo: v("repo"), repoUrl: v("repoUrl"),
   };
@@ -31,6 +31,15 @@ export const FIELDS = "flex flex-wrap items-end gap-3 *:flex-1 *:basis-44";
 
 type Defaults = Partial<BotFormValues>;
 
+/** UseFirst is which of a group and a fixed model runs first, when a bot has both. */
+function UseFirst({ name, label, model }: { name: string; label: string; model?: boolean }): ReactNode {
+  return (
+    <Field label={label} hint="the other is its backup"><select name={name} defaultValue={model ? "model" : "group"}>
+      <option value="group">the model group</option><option value="model">the fixed model</option>
+    </select></Field>
+  );
+}
+
 /** ModelFields are what both forms say about how a bot runs. */
 function ModelFields({ now }: { now: Defaults }): ReactNode {
   const groups = useQuery(GROUPS_QUERY).rows;
@@ -42,12 +51,14 @@ function ModelFields({ now }: { now: Defaults }): ReactNode {
     <>
       <div className={FIELDS}>
         <Field label="Foreground model group" hint="chat"><select name="modelGroup" defaultValue={now.modelGroup ?? String(groups[0]?.[0] ?? "")}><option value="">none: the fixed model</option>{options}</select></Field>
-        <Field label="Fixed model" hint="provider/model; with a group, its fallback"><input name="model" className="mono" list="bots-next-models" placeholder="claude/claude-opus-5-6" defaultValue={now.model} /></Field>
+        <Field label="Fixed model" hint="provider/model; optional with a group"><input name="model" className="mono" list="bots-next-models" placeholder="claude/claude-opus-5-6" defaultValue={now.model} /></Field>
+        <UseFirst name="useFirst" label="Use first" model={now.preferModel} />
         <Field label="Thinking"><input name="thinking" defaultValue={now.thinking} /></Field>
       </div>
       <div className={FIELDS}>
         <Field label="Background model group" hint="routines"><select name="bgModelGroup" defaultValue={now.bgModelGroup ?? ""}><option value="">none: fixed, else as foreground</option>{options}</select></Field>
         <Field label="Fixed background model"><input name="bgModel" className="mono" list="bots-next-models" placeholder="empty: as foreground" defaultValue={now.bgModel} /></Field>
+        <UseFirst name="bgUseFirst" label="Use first, background" model={now.bgPreferModel} />
         <Field label="Background thinking"><input name="bgThinking" defaultValue={now.bgThinking} /></Field>
       </div>
       <datalist id="bots-next-models">{models.map((m) => <option key={String(m[0])} value={String(m[0])}>{String(m[1])}</option>)}</datalist>
@@ -149,7 +160,7 @@ export function Settings({ bot }: { bot: BotRosterRow }): ReactNode {
   const now: Defaults = {
     name: at(0), emoji: at(1), role: at(2), primary: r[3] === true, modelGroup: at(4), bgModelGroup: at(5), model: both(at(6), at(7)), thinking: at(8),
     bgModel: both(at(9), at(10)), bgThinking: at(11), runtime: at(12), host: at(13), notifyPolicy: at(14), quietStart: at(15), quietEnd: at(16),
-    quietTz: at(17), repo: at(18), repoUrl: at(19),
+    quietTz: at(17), repo: at(18), repoUrl: at(19), preferModel: r[20] === true, bgPreferModel: r[21] === true,
   };
   return <SettingsForm bot={bot} now={now} />;
 }

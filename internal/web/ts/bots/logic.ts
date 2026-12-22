@@ -34,7 +34,9 @@ export interface BotFormValues {
   primary?: boolean;
   modelGroup: string; // a model group's id; "" for the fixed model alone
   bgModelGroup: string;
-  model: string; // provider/model; with a group, its fallback (may be empty)
+  preferModel: boolean; // with a group, the fixed model goes first and the group is its backup
+  bgPreferModel: boolean;
+  model: string; // provider/model; may be empty with a group, whose fallback it is unless preferred
   thinking: string;
   bgModel: string;
   bgThinking: string;
@@ -66,6 +68,8 @@ export function botSpec(v: BotFormValues, browserTz = "UTC"): BotSpec {
     template: v.template || "blank",
     modelGroup: v.modelGroup,
     bgModelGroup: v.bgModelGroup,
+    preferModel: v.preferModel && !!v.modelGroup,
+    bgPreferModel: v.bgPreferModel && !!v.bgModelGroup,
     provider: fg.provider,
     model: fg.model,
     thinking: v.thinking.trim(),
@@ -92,6 +96,8 @@ export function botPatch(v: BotFormValues, browserTz = "UTC"): BotPatch {
     role: v.role.trim(),
     modelGroup: v.modelGroup,
     bgModelGroup: v.bgModelGroup,
+    preferModel: v.preferModel && !!v.modelGroup,
+    bgPreferModel: v.bgPreferModel && !!v.bgModelGroup,
     provider: fg.provider,
     model: fg.model,
     thinking: v.thinking.trim(),

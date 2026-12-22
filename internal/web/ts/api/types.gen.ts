@@ -202,6 +202,8 @@ export interface BotSpec {
   bgThinking: string;
   modelGroup: string;
   bgModelGroup: string;
+  preferModel: boolean;
+  bgPreferModel: boolean;
   runtime: string;
   host: string;
   repo: string;
@@ -225,6 +227,8 @@ export interface BotPatch {
   bgThinking?: string | null;
   modelGroup?: string | null;
   bgModelGroup?: string | null;
+  preferModel?: boolean | null;
+  bgPreferModel?: boolean | null;
   runtime?: string | null;
   host?: string | null;
   repo?: string | null;
@@ -253,6 +257,8 @@ export interface Bot {
   modelGroup: string;
   bgModelGroupId: string;
   bgModelGroup: string;
+  preferModel: boolean;
+  bgPreferModel: boolean;
   runtime: string;
   host: string;
   repo: string;
@@ -524,6 +530,8 @@ export interface BotStreamMessage {
   body: string;
   html: string;
   turnId: string;
+  backupModel?: string;
+  backupFor?: string;
   clientMessageId?: string;
   cards?: BotStreamCard[];
   createdAt: string;

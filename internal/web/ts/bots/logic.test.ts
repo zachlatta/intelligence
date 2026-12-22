@@ -25,7 +25,7 @@ import {
 
 const form = (extra: Partial<BotFormValues> = {}): BotFormValues => ({
   name: "Example Chief", emoji: " 🧭 ", role: " Keeps the week. ", template: "chief-of-staff", primary: true,
-  modelGroup: "", bgModelGroup: "",
+  modelGroup: "", bgModelGroup: "", preferModel: false, bgPreferModel: false,
   model: "claude/claude-opus-5-5", thinking: "", bgModel: "claude/claude-haiku-5-5", bgThinking: "low", runtime: "paseo",
   host: "", notifyPolicy: "important", quietStart: "", quietEnd: "", quietTz: "", ...extra,
 });
@@ -81,6 +81,15 @@ describe("logic", () => {
       bgProvider: "", bgModel: "" });
     has(botPatch(form({ modelGroup: g, bgModelGroup: g })), { modelGroup: g, bgModelGroup: g, provider: "claude", model: "claude-opus-5-5" });
     has(botPatch(form()), { modelGroup: "", bgModelGroup: "" });
+  });
+
+  test("the fixed model goes first only with a group to back it up", () => {
+    const g = "00000000-0000-4000-8000-000000000001";
+    for (const body of [botSpec, botPatch]) {
+      has(body(form({ modelGroup: g, preferModel: true })), { preferModel: true, bgPreferModel: false });
+      has(body(form({ bgModelGroup: g, bgPreferModel: true })), { preferModel: false, bgPreferModel: true });
+      has(body(form({ preferModel: true, bgPreferModel: true })), { preferModel: false, bgPreferModel: false });
+    }
   });
 
   test("routineSpec sends exactly one cadence", () => {

@@ -87,6 +87,10 @@ type botStreamMessage struct {
 	Body        string `json:"body"`
 	HTML        string `json:"html"`
 	TurnID      string `json:"turnId"`
+	// BackupModel is the provider/model that wrote a reply in place of BackupFor, the bot's own model
+	// (or model group), which could not run (bot_turns.backup_for); both empty otherwise.
+	BackupModel string `json:"backupModel,omitempty"`
+	BackupFor   string `json:"backupFor,omitempty"`
 	// ClientMessageID is the sending client's own id for it, so a page matches the message it sent.
 	ClientMessageID string          `json:"clientMessageId,omitempty"`
 	Cards           []botStreamCard `json:"cards,omitempty"`
@@ -389,15 +393,16 @@ func readBotHistory(ctx context.Context, v viewer, ref botRef) (h botStreamHisto
 // such bound), oldest first, with their attachments rendered and their cards hydrated.
 func (a *app) readBotMessages(ctx context.Context, r *http.Request, v viewer, thread string, after, before int64, limit int) ([]botStreamMessage, error) {
 	rows, err := v.pool.Query(ctx, `SELECT m.id, m.thread_id::text, m.role, m.origin_class, m.author, m.body, coalesce(m.turn_id::text, ''), coalesce(m.client_message_id, ''), m.created_at,
-			s.from_owner, s.sender
+			s.from_owner, s.sender, CASE WHEN t.backup_for <> '' THEN t.provider || '/' || t.model ELSE '' END, coalesce(t.backup_for, '')
 		FROM (SELECT * FROM bot_messages WHERE thread_id = $1 AND id > $2 AND ($3::bigint = 0 OR id < $3) ORDER BY id DESC LIMIT $4) m
-		JOIN bot_message_senders s ON s.message_id = m.id ORDER BY m.id`, thread, after, before, limit)
+		JOIN bot_message_senders s ON s.message_id = m.id
+		LEFT JOIN bot_turns t ON t.id = m.turn_id AND m.role = 'bot' ORDER BY m.id`, thread, after, before, limit)
 	if err != nil {
 		return nil, err
 	}
 	msgs, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (botStreamMessage, error) {
 		var m botStreamMessage
-		if err := r.Scan(&m.ID, &m.ThreadID, &m.Role, &m.OriginClass, &m.Author, &m.Body, &m.TurnID, &m.ClientMessageID, &m.CreatedAt, &m.FromOwner, &m.Sender); err != nil {
+		if err := r.Scan(&m.ID, &m.ThreadID, &m.Role, &m.OriginClass, &m.Author, &m.Body, &m.TurnID, &m.ClientMessageID, &m.CreatedAt, &m.FromOwner, &m.Sender, &m.BackupModel, &m.BackupFor); err != nil {
 			return m, err
 		}
 		m.CreatedAt = m.CreatedAt.UTC()

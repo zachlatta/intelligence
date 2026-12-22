@@ -1,5 +1,13 @@
 [
   {
+    "id": "bot-preferred-model",
+    "released": "2026-12-22",
+    "title": "Bots keep their model, and can have a backup",
+    "summary": "A bot's chat, goal or shared routine now stays on the model it is on, instead of choosing again at each message. It chooses again for a new thread, when that model cannot run, or when you change the bot's model settings. A bot can also prefer one model, with a model group only as its backup: in its settings (/bots), choose a group and a fixed model, then the fixed model under Use first. It goes back to its own model as soon as that can run again, and the chat says so when a reply came from the backup.",
+    "media": "bot-preferred-model.png",
+    "mediaAlt": "A bot's chat on a local instance with throwaway data: Helper, on claude/claude-opus-5-6, has answered two messages, and under the second answer is the line Answered by the backup model codex/gpt-example: claude/claude-opus-5-6 could not run."
+  },
+  {
     "id": "bots-answer-and-unread",
     "released": "2026-12-22",
     "title": "Bots: answer a waiting goal, start at what is new, and reach old messages",

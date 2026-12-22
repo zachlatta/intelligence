@@ -73,8 +73,8 @@ queues a workflow (`create`, `update`, `delete`, `run`) or bot (`bot_create`, `b
 URL for browser review; opening it alone applies nothing. Workflow updates/deletes require the
 current workflowId and baseVersion. Bot updates/deletes require `botId` or `botSlug` (and accept an
 optional `baseUpdatedAt` RFC 3339 guard against `bots.updated_at`); `bot_update` takes a partial
-`bot` patch (including model groups, runtime, primary, and optional `files` /
-`deleteFiles`), displays a field-by-field diff, and supports Undo. There is no approval, undo or
+`bot` patch (including model groups, `preferModel` to run the fixed model first and the group only
+as its backup, runtime, primary, and optional `files` / `deleteFiles`), displays a field-by-field diff, and supports Undo. There is no approval, undo or
 direct write tool. Choosing the default workflow and step-level patches are not supported.
 
 `withdraw_mutation` takes the proposal id and a required reason. A token can withdraw or

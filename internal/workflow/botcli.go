@@ -31,15 +31,18 @@ Change, as an agent with an agent approval token (INTELLIGENCE_AGENT_TOKEN, --to
   intelligence bot create --slug <slug> --name <name>
       (--model-group <group> | --provider <p> --model <m> [--thinking <t>])
       [--bg-model-group <group> | --bg-provider <p> --bg-model <m> [--bg-thinking <t>]]
+      [--prefer-model] [--bg-prefer-model]
       [--emoji <emoji>] [--role <text>] [--primary=true|false] [--template blank|chief-of-staff|monitor]
       [--runtime paseo|container] [--host <host>] [--repo <path>] [--repo-url <host/owner/name>]
       [--notify-policy all|important|urgent_only|none]                               (needs create; primary also needs bot_edit)
       A model group (its token, name or id: read model_groups) gives each turn the group's best eligible
-      model as it starts; a fixed --provider/--model given too is its fallback. The background (routines)
-      follows the foreground unless given its own.
+      model as it starts; a fixed --provider/--model given too is its fallback. With --prefer-model it is the
+      other way round: the fixed model runs whenever it can and the group is its backup (--bg-prefer-model
+      for the background). The background (routines) follows the foreground unless given its own.
   intelligence bot update <bot> [--name <name>] [--emoji <emoji>] [--role <text>] [--primary=true|false]
       [--status active|paused] [--model-group <group>] [--bg-model-group <group>]
       [--provider <p>] [--model <m>] [--thinking <t>] [--bg-provider <p>] [--bg-model <m>] [--bg-thinking <t>]
+      [--prefer-model[=false]] [--bg-prefer-model[=false]]
       [--runtime paseo|container] [--host <host>] [--repo <path>] [--repo-url <host/owner/name>]
       [--notify-policy all|important|urgent_only|none] [--max-turns <n>]             (needs bot_edit)
       --max-turns lets it run that many turns at once (1 to 20), one place always kept for chat, so it chats
@@ -188,6 +191,17 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	runtime, host, repo, repoURL, notifyPolicy := str("runtime"), str("host"), str("repo"), str("repo-url"), str("notify-policy")
 	baseUpdatedAt := str("base-updated-at")
 	primary := fs.Bool("primary", false, "")
+	preferModel, bgPreferModel := fs.Bool("prefer-model", false, ""), fs.Bool("bg-prefer-model", false, "")
+	setBools := func(to map[string]any, visited map[string]bool) {
+		for flagName, f := range map[string]struct {
+			key string
+			val *bool
+		}{"primary": {"primary", primary}, "prefer-model": {"preferModel", preferModel}, "bg-prefer-model": {"bgPreferModel", bgPreferModel}} {
+			if visited[flagName] {
+				to[f.key] = *f.val
+			}
+		}
+	}
 	instructions, cron, tz, every, at, gate, overlap := str("instructions"), str("cron"), str("tz"), str("every"), str("at"), str("gate"), str("overlap")
 	modelClass, routineStatus := str("model-class"), str("status")
 	scope, runRef, actions, reason, input, idem := str("scope"), str("run"), str("actions"), str("reason"), str("input"), str("idempotency-key")
@@ -266,9 +280,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		spec := map[string]any{"slug": *slug, "name": *name, "emoji": *emoji, "role": *role, "template": *tmpl, "provider": *provider, "model": *model,
 			"thinking": *thinking, "bgProvider": *bgProvider, "bgModel": *bgModel, "bgThinking": *bgThinking, "runtime": *runtime,
 			"host": *host, "repo": *repo, "repoUrl": *repoURL, "notifyPolicy": *notifyPolicy, "modelGroup": *modelGroup, "bgModelGroup": *bgModelGroup}
-		if visited["primary"] {
-			spec["primary"] = *primary
-		}
+		setBools(spec, visited)
 		return spec
 	}
 	buildUpdatePatch := func() map[string]any {
@@ -287,9 +299,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 				patch[pair.key] = pair.val
 			}
 		}
-		if visited["primary"] {
-			patch["primary"] = *primary
-		}
+		setBools(patch, visited)
 		if visited["max-turns"] {
 			patch["maxTurns"] = *maxTurns
 		}
@@ -298,8 +308,8 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 
 	switch cmd {
 	case "ls", "list":
-		return c.botSQL(`SELECT slug, name, status, is_primary AS primary, coalesce(model_group, provider || '/' || model) AS model,
-			coalesce(bg_model_group, bg_provider || '/' || bg_model) AS bg_model, runtime, files, queued_turns,
+		return c.botSQL(`SELECT slug, name, status, is_primary AS primary, CASE WHEN prefer_model THEN provider || '/' || model ELSE coalesce(model_group, provider || '/' || model) END AS model,
+			CASE WHEN bg_prefer_model THEN bg_provider || '/' || bg_model ELSE coalesce(bg_model_group, bg_provider || '/' || bg_model) END AS bg_model, runtime, files, queued_turns,
 			coalesce(active_turn_status, '') AS active, active_routines, last_message_at
 			FROM bot_status WHERE deleted_at IS NULL ORDER BY is_primary DESC, slug`)
 	case "show":

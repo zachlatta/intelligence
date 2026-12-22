@@ -178,11 +178,16 @@ type Bot struct {
 	// BGModelGroupID is ModelGroupID for background (routine) turns.
 	BGModelGroupID string `json:"bgModelGroupId"`
 	BGModelGroup   string `json:"bgModelGroup"`
-	Runtime        string `json:"runtime"`
-	Host           string `json:"host"`
-	Repo           string `json:"repo"`
-	RepoURL        string `json:"repoUrl"`
-	NotifyPolicy   string `json:"notifyPolicy"`
+	// PreferModel, with both a model group and a fixed Provider/Model, runs the fixed one whenever it
+	// can and the group only as its backup; false asks the group first. BGPreferModel is the same for
+	// background turns.
+	PreferModel   bool   `json:"preferModel"`
+	BGPreferModel bool   `json:"bgPreferModel"`
+	Runtime       string `json:"runtime"`
+	Host          string `json:"host"`
+	Repo          string `json:"repo"`
+	RepoURL       string `json:"repoUrl"`
+	NotifyPolicy  string `json:"notifyPolicy"`
 	// MaxTurns is how many of its turns run at once, one place always chat's; 0 for
 	// DefaultMaxTurns. 1 is one turn at a time, each in the bot's main folder.
 	MaxTurns              int             `json:"maxTurns"`
@@ -200,7 +205,7 @@ const botColumns = `b.id::text, b.account_id, b.slug, b.name, b.role, b.is_prima
 	coalesce((SELECT th.id::text FROM bot_threads th WHERE th.bot_id = b.id AND th.is_default), ''), b.emoji,
 	coalesce(b.model_group_id::text, ''), coalesce((SELECT g.name FROM model_groups g WHERE g.id = b.model_group_id), ''),
 	coalesce(b.bg_model_group_id::text, ''), coalesce((SELECT g.name FROM model_groups g WHERE g.id = b.bg_model_group_id), ''),
-	coalesce(b.max_turns, 0)`
+	coalesce(b.max_turns, 0), b.prefer_model, b.bg_prefer_model`
 
 func scanBot(row pgx.Row) (Bot, error) {
 	var b Bot
@@ -208,7 +213,7 @@ func scanBot(row pgx.Row) (Bot, error) {
 	err := row.Scan(&b.ID, &b.Account, &b.Slug, &b.Name, &b.Role, &b.Primary, &b.Template, &b.Status, &b.Provider, &b.Model,
 		&b.Thinking, &b.BGProvider, &b.BGModel, &b.BGThinking, &b.Runtime, &b.Host, &b.Repo, &b.RepoURL,
 		&b.NotifyPolicy, &quiet, &b.CreatedBy, &b.CreatedByAgentTokenID, &b.CreatedAt, &b.UpdatedAt, &b.DefaultThreadID, &b.Emoji,
-		&b.ModelGroupID, &b.ModelGroup, &b.BGModelGroupID, &b.BGModelGroup, &b.MaxTurns)
+		&b.ModelGroupID, &b.ModelGroup, &b.BGModelGroupID, &b.BGModelGroup, &b.MaxTurns, &b.PreferModel, &b.BGPreferModel)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return b, ErrNotFound
 	}
@@ -279,41 +284,62 @@ type Spec struct {
 	BGModel    string `json:"bgModel"`
 	BGThinking string `json:"bgThinking"`
 	// ModelGroup is a model group (its token, name or id) the foreground turns take their model
-	// from; Provider/Model may then be empty, or stay as the fallback. BGModelGroup is the same
-	// for background turns. A background with neither a group nor a model follows the foreground.
-	ModelGroup   string            `json:"modelGroup"`
-	BGModelGroup string            `json:"bgModelGroup"`
-	Runtime      string            `json:"runtime"`
-	Host         string            `json:"host"`
-	Repo         string            `json:"repo"`
-	RepoURL      string            `json:"repoUrl"`
-	NotifyPolicy string            `json:"notifyPolicy"`
-	QuietHours   *QuietHours       `json:"quietHours"`
-	Files        map[string]string `json:"files" tstype:"Record<string, string>"` // initial files by path; they replace a template's
+	// from; Provider/Model may then be empty, or stay as the fallback. With PreferModel it is the
+	// other way round: Provider/Model run whenever they can, and the group is the backup.
+	// BGModelGroup and BGPreferModel are the same for background turns. A background with neither a
+	// group nor a model follows the foreground.
+	ModelGroup    string            `json:"modelGroup"`
+	BGModelGroup  string            `json:"bgModelGroup"`
+	PreferModel   bool              `json:"preferModel"`
+	BGPreferModel bool              `json:"bgPreferModel"`
+	Runtime       string            `json:"runtime"`
+	Host          string            `json:"host"`
+	Repo          string            `json:"repo"`
+	RepoURL       string            `json:"repoUrl"`
+	NotifyPolicy  string            `json:"notifyPolicy"`
+	QuietHours    *QuietHours       `json:"quietHours"`
+	Files         map[string]string `json:"files" tstype:"Record<string, string>"` // initial files by path; they replace a template's
 }
 
 // Patch changes a bot (PUT /api/bots/{id}): each field given replaces the bot's.
 type Patch struct {
-	Name         *string     `json:"name"`
-	Emoji        *string     `json:"emoji"`
-	Role         *string     `json:"role"`
-	Primary      *bool       `json:"primary"`
-	Status       *string     `json:"status"`
-	Provider     *string     `json:"provider"`
-	Model        *string     `json:"model"`
-	Thinking     *string     `json:"thinking"`
-	BGProvider   *string     `json:"bgProvider"`
-	BGModel      *string     `json:"bgModel"`
-	BGThinking   *string     `json:"bgThinking"`
-	ModelGroup   *string     `json:"modelGroup"`   // a group's token, name or id; "" for the fixed model
-	BGModelGroup *string     `json:"bgModelGroup"` // the same for background turns
-	Runtime      *string     `json:"runtime"`
-	Host         *string     `json:"host"`
-	Repo         *string     `json:"repo"`
-	RepoURL      *string     `json:"repoUrl"`
-	NotifyPolicy *string     `json:"notifyPolicy"`
-	MaxTurns     *int        `json:"maxTurns"` // 0 for the default
-	QuietHours   *QuietHours `json:"quietHours"`
+	Name          *string     `json:"name"`
+	Emoji         *string     `json:"emoji"`
+	Role          *string     `json:"role"`
+	Primary       *bool       `json:"primary"`
+	Status        *string     `json:"status"`
+	Provider      *string     `json:"provider"`
+	Model         *string     `json:"model"`
+	Thinking      *string     `json:"thinking"`
+	BGProvider    *string     `json:"bgProvider"`
+	BGModel       *string     `json:"bgModel"`
+	BGThinking    *string     `json:"bgThinking"`
+	ModelGroup    *string     `json:"modelGroup"`   // a group's token, name or id; "" for the fixed model
+	BGModelGroup  *string     `json:"bgModelGroup"` // the same for background turns
+	PreferModel   *bool       `json:"preferModel"`  // the fixed model first, the group its backup; without a group, false
+	BGPreferModel *bool       `json:"bgPreferModel"`
+	Runtime       *string     `json:"runtime"`
+	Host          *string     `json:"host"`
+	Repo          *string     `json:"repo"`
+	RepoURL       *string     `json:"repoUrl"`
+	NotifyPolicy  *string     `json:"notifyPolicy"`
+	MaxTurns      *int        `json:"maxTurns"` // 0 for the default
+	QuietHours    *QuietHours `json:"quietHours"`
+}
+
+// prefer applies p's PreferModel and BGPreferModel to b, whose groups are already set: a bot that
+// loses its group has nothing to back its fixed model up, so its preference goes too.
+func (p Patch) prefer(b *Bot) {
+	if p.PreferModel != nil {
+		b.PreferModel = *p.PreferModel
+	} else if b.ModelGroupID == "" {
+		b.PreferModel = false
+	}
+	if p.BGPreferModel != nil {
+		b.BGPreferModel = *p.BGPreferModel
+	} else if b.BGModelGroupID == "" {
+		b.BGPreferModel = false
+	}
 }
 
 // QuietHours hold back normal notices between Start and End (HH:MM, wrapping midnight when End
@@ -439,7 +465,7 @@ func normalize(b *Bot, quiet QuietHours) error {
 	}
 	// A background with neither a group nor a model follows the foreground.
 	if b.BGModelGroupID == "" && b.BGProvider == "" && b.BGModel == "" {
-		b.BGModelGroupID, b.BGModelGroup, b.BGProvider, b.BGModel = b.ModelGroupID, b.ModelGroup, b.Provider, b.Model
+		b.BGModelGroupID, b.BGModelGroup, b.BGProvider, b.BGModel, b.BGPreferModel = b.ModelGroupID, b.ModelGroup, b.Provider, b.Model, b.PreferModel
 		if b.BGThinking == "" {
 			b.BGThinking = b.Thinking
 		}
@@ -449,6 +475,12 @@ func normalize(b *Bot, quiet QuietHours) error {
 	}
 	if err := checkModel("background ", b.BGProvider, b.BGModel, b.BGThinking, b.BGModelGroupID != ""); err != nil {
 		return err
+	}
+	if b.PreferModel && (b.ModelGroupID == "" || b.Provider == "") {
+		return bad("preferModel needs both a provider/model and the model group that is its backup")
+	}
+	if b.BGPreferModel && (b.BGModelGroupID == "" || b.BGProvider == "") {
+		return bad("bgPreferModel needs both a background provider/model and the background model group that is its backup")
 	}
 	switch b.Runtime {
 	case RuntimePaseo, RuntimeContainer:
@@ -510,7 +542,7 @@ func (s *Store) Create(ctx context.Context, account int64, actor Actor, spec Spe
 	b := Bot{Account: account, Slug: slug, Name: spec.Name, Emoji: spec.Emoji, Role: spec.Role, Primary: spec.Primary, Template: tmpl, Status: StatusActive,
 		Provider: spec.Provider, Model: spec.Model, Thinking: spec.Thinking, BGProvider: spec.BGProvider, BGModel: spec.BGModel,
 		BGThinking: spec.BGThinking, Runtime: strings.TrimSpace(spec.Runtime), Host: spec.Host, Repo: spec.Repo, RepoURL: spec.RepoURL,
-		NotifyPolicy: strings.TrimSpace(spec.NotifyPolicy)}
+		NotifyPolicy: strings.TrimSpace(spec.NotifyPolicy), PreferModel: spec.PreferModel, BGPreferModel: spec.BGPreferModel}
 	if b.Runtime == "" {
 		b.Runtime = RuntimePaseo
 	}
@@ -566,13 +598,13 @@ func (s *Store) Create(ctx context.Context, account int64, actor Actor, spec Spe
 		var id string
 		err := tx.QueryRow(ctx, `INSERT INTO bots (account_id, slug, name, role, is_primary, template, status, provider, model, thinking,
 				bg_provider, bg_model, bg_thinking, runtime, host, repo, repo_url, notify_policy, quiet_hours,
-				created_by, created_by_agent_token_id, created_at, updated_at, emoji, model_group_id, bg_model_group_id)
+				created_by, created_by_agent_token_id, created_at, updated_at, emoji, model_group_id, bg_model_group_id, prefer_model, bg_prefer_model)
 			VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $21, $22,
-				nullif($23, '')::uuid, nullif($24, '')::uuid)
+				nullif($23, '')::uuid, nullif($24, '')::uuid, $25, $26)
 			RETURNING id::text`,
 			account, b.Slug, b.Name, b.Role, b.Primary, b.Template, b.Provider, b.Model, b.Thinking, b.BGProvider, b.BGModel,
 			b.BGThinking, b.Runtime, b.Host, b.Repo, b.RepoURL, b.NotifyPolicy, b.QuietHours, actor.Name, tokenRef, now, b.Emoji,
-			b.ModelGroupID, b.BGModelGroupID).Scan(&id)
+			b.ModelGroupID, b.BGModelGroupID, b.PreferModel, b.BGPreferModel).Scan(&id)
 		switch {
 		case isUnique(err, "bots_account_slug"):
 			return conflict("this account already has a bot named %s", b.Slug)
@@ -608,6 +640,25 @@ func (s *Store) Create(ctx context.Context, account int64, actor Actor, spec Spe
 		return err
 	})
 	return out, err
+}
+
+// saveSettings writes b's settings (not its slug, template or files) in tx. A change to the
+// foreground or background model settings is marked, so sessions choose their model again.
+func saveSettings(ctx context.Context, tx pgx.Tx, b Bot, now time.Time) error {
+	_, err := tx.Exec(ctx, `UPDATE bots SET name = $2, role = $3, is_primary = $4, status = $5, provider = $6, model = $7,
+			thinking = $8, bg_provider = $9, bg_model = $10, bg_thinking = $11, runtime = $12, host = $13, repo = $14,
+			repo_url = $15, notify_policy = $16, quiet_hours = $17, updated_at = $18, emoji = $19,
+			model_group_id = nullif($20, '')::uuid, bg_model_group_id = nullif($21, '')::uuid, max_turns = nullif($22, 0),
+			prefer_model = $23, bg_prefer_model = $24,
+			model_changed_at = CASE WHEN (provider, model, thinking, coalesce(model_group_id::text, ''), prefer_model)
+				IS DISTINCT FROM ($6, $7, $8, $20, $23) THEN $18 ELSE model_changed_at END,
+			bg_model_changed_at = CASE WHEN (bg_provider, bg_model, bg_thinking, coalesce(bg_model_group_id::text, ''), bg_prefer_model)
+				IS DISTINCT FROM ($9, $10, $11, $21, $24) THEN $18 ELSE bg_model_changed_at END
+		WHERE id = $1`,
+		b.ID, b.Name, b.Role, b.Primary, b.Status, b.Provider, b.Model, b.Thinking, b.BGProvider, b.BGModel, b.BGThinking,
+		b.Runtime, b.Host, b.Repo, b.RepoURL, b.NotifyPolicy, b.QuietHours, now, b.Emoji, b.ModelGroupID, b.BGModelGroupID, b.MaxTurns,
+		b.PreferModel, b.BGPreferModel)
+	return err
 }
 
 // Update applies p to the account's bot ref names (owner only: a browser).
@@ -659,6 +710,7 @@ func (s *Store) Update(ctx context.Context, account int64, actor Actor, ref stri
 				return err
 			}
 		}
+		p.prefer(&b)
 		if err := normalize(&b, quiet); err != nil {
 			return err
 		}
@@ -668,13 +720,7 @@ func (s *Store) Update(ctx context.Context, account int64, actor Actor, ref stri
 				return err
 			}
 		}
-		_, err = tx.Exec(ctx, `UPDATE bots SET name = $2, role = $3, is_primary = $4, status = $5, provider = $6, model = $7,
-				thinking = $8, bg_provider = $9, bg_model = $10, bg_thinking = $11, runtime = $12, host = $13, repo = $14,
-				repo_url = $15, notify_policy = $16, quiet_hours = $17, updated_at = $18, emoji = $19,
-				model_group_id = nullif($20, '')::uuid, bg_model_group_id = nullif($21, '')::uuid, max_turns = nullif($22, 0)
-			WHERE id = $1`,
-			b.ID, b.Name, b.Role, b.Primary, b.Status, b.Provider, b.Model, b.Thinking, b.BGProvider, b.BGModel, b.BGThinking,
-			b.Runtime, b.Host, b.Repo, b.RepoURL, b.NotifyPolicy, b.QuietHours, s.now(), b.Emoji, b.ModelGroupID, b.BGModelGroupID, b.MaxTurns)
+		err = saveSettings(ctx, tx, b, s.now())
 		if isUnique(err, "bots_account_primary") {
 			return conflict("this account already has a primary bot; make it not primary first")
 		}
