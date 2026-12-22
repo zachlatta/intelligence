@@ -83,6 +83,40 @@ func TestPromptKeepsSkillsOutOfRepliesAndQuickMessagesLight(t *testing.T) {
 	}
 }
 
+// Every bot (both paseo and container runtimes) gets the standing Factory Tasks execution rule
+// under ## Rules, right beside the quick-message rule.
+func TestPromptRequiresFactoryTasksForExecution(t *testing.T) {
+	t.Parallel()
+	for _, runtime := range []string{RuntimePaseo, RuntimeContainer} {
+		system, _ := BuildPrompt(PromptInput{
+			Bot:  Bot{ID: "11111111-2222-4333-8444-555555555555", Slug: "example-bot", Name: "Example Manager", Runtime: runtime},
+			Turn: Turn{ID: "66666666-7777-4888-9999-000000000000", Kind: "message"},
+		})
+		t.Logf("runtime=%s system_bytes=%d system_lines=%d", runtime, len(system), strings.Count(system, "\n"))
+		for _, want := range []string{
+			"Match your effort to the message",
+			"quick ping",
+			"Factory Tasks for execution",
+			"multi-step errands",
+			"Fine here:",
+			"if it grows, stop and hand it over",
+			"Every brief:",
+			"owner's words",
+			"proof of done",
+			"approvals still apply",
+		} {
+			if !strings.Contains(system, want) {
+				t.Errorf("runtime %s: prompt lacks %q", runtime, want)
+			}
+		}
+		quickIdx := strings.Index(system, "Match your effort to the message")
+		factoryIdx := strings.Index(system, "Factory Tasks for execution")
+		if quickIdx < 0 || factoryIdx < 0 || factoryIdx <= quickIdx {
+			t.Errorf("runtime %s: want Factory Tasks rule right after quick-message rule (quickIdx=%d, factoryIdx=%d)", runtime, quickIdx, factoryIdx)
+		}
+	}
+}
+
 // The recalled history keeps the newest messages that fit its budget, oldest first.
 func TestClipHistoryKeepsTheNewestWithinBudget(t *testing.T) {
 	t.Parallel()

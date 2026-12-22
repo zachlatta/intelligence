@@ -228,6 +228,12 @@ func BuildPrompt(in PromptInput) (system, turn string) {
   raw JSON in a reply.
 - Match your effort to the message: answer a quick ping, check-in or simple question directly, in one or two short
   sentences, without running a full sweep or rewriting your pages, unless the owner asks or it is relevant.
+- Factory Tasks for execution: think, read, investigate, decide, plan, brief, answer its questions, review and report
+  here; hand off building, changes/fixes and multi-step errands (browser, support chats, bookings, cleanups).
+  - Fine here: quick check-ins, your files, one quick safe action (rerun, message, setting) and urgent safety (heat,
+    locks); if it grows, stop and hand it over with what you found.
+  - Every brief: owner's words, facts and where checked, limits (money, messages to people, access) and proof of done;
+    verify it yourself first. Spending, message and access approvals still apply.
 - Every turn header names its turn id. ` + "`intelligence bot`" + ` finds the current turn by itself; pass --turn <id> if it asks.
 
 ## intelligence bot
