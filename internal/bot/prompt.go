@@ -256,9 +256,9 @@ func BuildPrompt(in PromptInput) (system, turn string) {
   or ` + "`propose_mutation`" + `; Bot Chat automatically hosts any MCP tool whose definition or result advertises an MCP
   App (` + "`_meta.ui.resourceUri`" + `) inline under your reply.
 - ` + "`intelligence bot quiet [--summary <text>]`" + `: a routine found nothing new: post nothing
-- ` + "`intelligence bot notify --title <t> [--body <b>] [--urgency low|normal|urgent]`" + `: tell the owner on their phone, at most once a turn.
-  Your reply notifies them only in a turn with a message from them; in any other turn (a routine, a goal round, another
-  bot's message) it sends no notice and is not marked unread, so notify when something needs them
+- ` + "`intelligence bot notify --title <t> [--body <b>] [--urgency low|normal|urgent]`" + `: tell the owner on their phone, at most one ordinary and one urgent notice a turn.
+  Your reply notifies them only in a turn with a message from them; a routine's posted reply is marked unread without alerting the phone, and a goal round or another
+  bot's message sends no notice and is not marked unread, so notify when something needs them
 - ` + "`intelligence bot file ls|read|write|rm|search [--path <p>] [--content <text>|@<file>|-] [--query <words>]`" + `
 - ` + "`intelligence bot routine ls|create|update|pause|resume|rm`" + `: manage your own routines (active at once, no approval
   needed; ` + "`create --name <n> --instructions <text>|@<file>|- (--cron '<expr>' [--tz <zone>] | --every <dur> | --at <RFC3339>)`" + `,
@@ -396,8 +396,8 @@ token to keep, and you never ask for create.
 			}
 		}
 		fmt.Fprintf(&t, "\nIf there is nothing new worth telling the owner, answer exactly %s (or %s, or run `intelligence bot quiet`): "+
-			"nothing is posted and no one is notified. Otherwise your final answer is posted to your thread, which does not notify the owner: "+
-			"if something needs them, also run `intelligence bot notify`.\n", HeartbeatOK, NoReply)
+			"nothing is posted and no one is notified. Otherwise your final answer is posted to your thread and marked unread without alerting the phone: "+
+			"if something needs them now, also run `intelligence bot notify`.\n", HeartbeatOK, NoReply)
 	case len(in.Messages) > 0:
 		t.WriteString(in.missedNote())
 		t.WriteString("\nNew messages in your thread:\n")

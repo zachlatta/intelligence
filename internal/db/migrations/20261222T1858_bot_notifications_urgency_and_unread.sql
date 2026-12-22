@@ -9,10 +9,12 @@ COMMENT ON COLUMN notification_events.urgency IS 'Notice urgency: low, normal or
 
 ALTER TABLE bot_turns
     ADD COLUMN asked_owner boolean NOT NULL DEFAULT false,
-    ADD COLUMN start_alerted boolean NOT NULL DEFAULT false;
+    ADD COLUMN start_alerted boolean NOT NULL DEFAULT false,
+    ADD COLUMN urgent_notified boolean NOT NULL DEFAULT false;
 
 COMMENT ON COLUMN bot_turns.asked_owner IS 'Whether the turn explicitly asked or escalated to the owner (e.g. bot notify even when held back by notify_policy or quiet_hours, or a goal needing owner input/completion/pause)';
 COMMENT ON COLUMN bot_turns.start_alerted IS 'Whether a start-failure notice (10-minute delayed-start alert or final start-failed alert) already notified the owner for this start attempt (cleared on RetryTurn; separate from notify_count)';
+COMMENT ON COLUMN bot_turns.urgent_notified IS 'Whether this turn has already sent an urgent notice (at most one ordinary and one urgent notice per turn)';
 
 -- unread_count asks this of every reply past the read cursor.
 CREATE INDEX bot_messages_owner_turn ON bot_messages (turn_id) WHERE role = 'user' AND origin_class = 'owner';
@@ -71,7 +73,8 @@ SELECT b.id,
           AND (x.turn_id IS NULL
                OR EXISTS (SELECT 1 FROM bot_turns t
                           WHERE t.id = x.turn_id
-                            AND (t.asked_owner
+                            AND (t.kind = 'routine'
+                                 OR t.asked_owner
                                  OR t.notify_count > 0
                                  OR EXISTS (SELECT 1 FROM bot_messages u
                                             WHERE u.turn_id = t.id AND u.role = 'user' AND u.origin_class = 'owner')
@@ -119,4 +122,4 @@ LEFT JOIN LATERAL (
 ) g ON true;
 
 COMMENT ON VIEW bot_status IS 'Each bot (deleted ones too: deleted_at) with its counts of files, living pages, threads, queued turns, routines and open goals, its newest message (when, its role and its first line with text) and finished turn, how many of its turns run now (active_turns) and one of them (active_turn_id, _status, _host, _agent_id: the main chat''s when it runs; bot_thread_status has each thread''s), its active/auditing/needs_input goal summary, the names and tokens of its model groups (model_group, bg_model_group; NULL for a fixed model), and unread_count: its replies for the owner past the account''s read cursor (bot_reads)';
-COMMENT ON COLUMN bot_status.unread_count IS 'The bot''s messages (role bot) newer than bot_reads.last_read_message_id (0 when never read), counting only turns with an owner message or an explicit owner ask (bot notify, even if held back, or a goal needing owner attention)';
+COMMENT ON COLUMN bot_status.unread_count IS 'The bot''s messages (role bot) newer than bot_reads.last_read_message_id (0 when never read), counting turns with an owner message, posted routine replies, or an explicit owner ask (bot notify, even if held back, or a goal needing owner attention)';

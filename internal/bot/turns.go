@@ -394,7 +394,8 @@ func passes(policy, urgency string) bool {
 
 // Notify tells the account's owner what the turn host is running asks: a notification_events
 // row (kind bot_alert, conversation bot-<bot id>, link /bots/<slug>) and a Web Push, unless the
-// bot's notify policy or quiet hours hold it back. A turn sends at most one notice.
+// bot's notify policy or quiet hours hold it back. A turn sends at most one ordinary notice and
+// one urgent notice (never refusing urgent because an ordinary notice was already sent).
 func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, n Notice) (Notified, error) {
 	title, err := oneLine("title", n.Title, maxNoticeTitle, true)
 	if err != nil {
@@ -417,8 +418,18 @@ func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, 
 	var b Bot
 	var formattedTitle, formattedBody string
 	_, err = s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
-		if t.NotifyCount >= notifyLimitPerRun {
-			return &Error{Status: 429, Msg: "a turn sends at most 1 notice"}
+		var urgentNotified bool
+		if err := tx.QueryRow(ctx, `SELECT urgent_notified FROM bot_turns WHERE id = $1`, t.ID).Scan(&urgentNotified); err != nil {
+			return err
+		}
+		isUrgent := urgency == UrgencyUrgent
+		switch {
+		case isUrgent && urgentNotified:
+			return &Error{Status: 429, Msg: "a turn sends at most 1 urgent notice"}
+		case !isUrgent && t.NotifyCount >= notifyLimitPerRun && urgentNotified:
+			return &Error{Status: 429, Msg: "a turn already sent an urgent notice"}
+		case !isUrgent && t.NotifyCount >= notifyLimitPerRun:
+			return &Error{Status: 429, Msg: "a turn sends at most 1 ordinary notice (an urgent notice is still allowed)"}
 		}
 		// Record that this turn asked the owner even if policy or quiet hours hold the push back,
 		// so the bot's reply stays visible in unread_count.
@@ -450,7 +461,11 @@ func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, 
 			return err
 		}
 		out = Notified{Notified: true, EventID: id}
-		_, err = tx.Exec(ctx, `UPDATE bot_turns SET notify_count = notify_count + 1, outcome = CASE WHEN outcome = '' THEN 'notified' ELSE outcome END WHERE id = $1`, t.ID)
+		_, err = tx.Exec(ctx, `UPDATE bot_turns
+			SET notify_count = notify_count + 1,
+			    urgent_notified = urgent_notified OR $2,
+			    outcome = CASE WHEN outcome = '' THEN 'notified' ELSE outcome END
+			WHERE id = $1`, t.ID, isUrgent)
 		return err
 	})
 	if err != nil || !out.Notified || s.Push == nil {

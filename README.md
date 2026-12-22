@@ -244,8 +244,9 @@ The hierarchy is hosts > workspaces > agents:
   `bot_turn_replaced_starts` and `bot_start_outages` (starts a retry replaced, and which bots cannot
   start now), `bot_routines` and `bot_routine_firings`, `bot_reads` (each bot's read cursor: the newest
   `bot_messages.id` the account has read), with the views `bot_status` (its `unread_count`: the
-  bot's replies for the owner past that cursor — turns with an owner message or an explicit owner
-  ask via `intelligence bot notify` or a goal needing owner attention), `bot_thread_status` (each thread's own live activity) and `bot_routine_status`; `agent_approval_token_uses.bot_id` names the bot an agent token touched: Bots, below.
+  bot's replies for the owner past that cursor — turns with an owner message, posted routine
+  replies, or an explicit owner ask via `intelligence bot notify` or a goal needing owner
+  attention), `bot_thread_status` (each thread's own live activity) and `bot_routine_status`; `agent_approval_token_uses.bot_id` names the bot an agent token touched: Bots, below.
 - `gmail_connections` (the account's Gmail mailbox: its address, the account holder's own
   addresses, how far it is read, and its Google token, sealed with `CONNECTIONS_KEY`, so reading it
   gives nothing) and `emails` (every email it received, and what it did and why): Email triggers,
@@ -5504,10 +5505,11 @@ turn settling asks for the next as soon as it is due:
   line, where the folder's wins only on lines it changed itself, a line both added is there once,
   and what cannot be told apart is a conflict as above. A turn with a message from the owner that
   replied notifies the owner (`bot_reply`, plain text, bot name first; conversation `bot-<id>`,
-  link `/bots/<slug>`), as `notify_policy` and `quiet_hours` allow; turns with no owner message
-  (delegated chats, routines, intermediate goal rounds) send no reply notice and do not count as
-  unread unless the bot calls `intelligence bot notify` (even if held back by policy or quiet
-  hours) or a goal pauses, completes, or needs owner input. One turn sends at most one notice.
+  link `/bots/<slug>`), as `notify_policy` and `quiet_hours` allow; a routine's posted reply is
+  marked unread without alerting the phone, and turns with no owner message (delegated chats,
+  intermediate goal rounds) send no reply notice and do not count as unread unless the bot calls
+  `intelligence bot notify` (even if held back by policy or quiet hours) or a goal pauses,
+  completes, or needs owner input. A turn sends at most one ordinary notice and one urgent notice.
 - **Gateway attribution on Paseo.** In gateway mode (`HOST_GATEWAY_URL`), a Paseo bot's agent
   reaches the host's loopback relay through a path of its lane (`/bot/<id>/anthropic`, and
   `/bot/<id>/openai/backend-api/codex` via the provider wrapper note's `botWorkspaces` map in
@@ -5627,7 +5629,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `GET /api/bots/mcp/resource` (`?server=&uri=`) | owner | standard MCP `resources/read` proxy for Bot Chat MCP Apps (`ui://intelligence/review` in-process, or `ui://...` from PDW MCP under an opaque-origin CSP `sandbox allow-scripts allow-forms; img-src data:`) |
 | `POST /api/bots/mcp/tools/call` | owner | standard MCP Apps Host `tools/call` proxy for app-visible read-only tools (`query` for Intelligence via read-only `/api/sql`, or PDW tools verified as `readOnlyHint` + `visibility: ["app"]`) |
 | `POST /api/bot-turns/{id}/quiet` `{"summary"?}` | the turn's host | outcome `no_change`, nothing posted |
-| `POST /api/bot-turns/{id}/notify` `{"title", "body", "urgency"}` | the turn's host | a plain-text `bot_alert` `notification_events` row (conversation `bot-<id>`, link `/bots/<slug>`, bot name first in title, `urgency` carried for channel routing) and a Web Push, unless the notify policy or quiet hours hold it back (`{"notified": false, "reason"}`); at most 1 a turn (429) |
+| `POST /api/bot-turns/{id}/notify` `{"title", "body", "urgency"}` | the turn's host | a plain-text `bot_alert` `notification_events` row (conversation `bot-<id>`, link `/bots/<slug>`, bot name first in title, `urgency` carried for channel routing) and a Web Push, unless the notify policy or quiet hours hold it back (`{"notified": false, "reason"}`); at most 1 ordinary and 1 urgent a turn (429) |
 | `GET /api/bot-turns/{id}/files` (`?path=`, `?q=`, `?prefix=`), `POST` `{"op": "list"\|"read"\|"search"\|"write"\|"delete", ...}` | the turn's host | its own bot's files |
 | `GET /api/bot-turns/{id}/routines`, `POST` `{"op": "list"\|"create"\|"update"\|"delete", ...}` | the turn's host | its own bot's routines (created active at once, no approval) |
 | `POST /api/bot-turns/{id}/done` `{"summary"?}`, `.../fail` `{"error"}` | the turn's host | end the turn; a routine's failures count toward its pause |

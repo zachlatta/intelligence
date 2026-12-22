@@ -245,10 +245,10 @@ func TestNotifyThenFailRoutinePauseSendsAtMostOneNotice(t *testing.T) {
 	}
 }
 
-// TestRoutineAndGoalRepliesWithoutOwnerDoNotNotifyOrCountUnread (M3): routine replies without an
-// owner message or bot notify send 0 notices and 0 unread; a goal needing owner input DOES notify
-// and count as unread.
-func TestRoutineAndGoalRepliesWithoutOwnerDoNotNotifyOrCountUnread(t *testing.T) {
+// TestRoutineReplyUnreadWithoutPhoneAlertAndGoalNeedsInput (S1, M3): a routine's posted reply
+// without bot notify sends 0 phone notices but counts as unread (unread_count = 1); a goal needing
+// owner input notifies and counts as unread.
+func TestRoutineReplyUnreadWithoutPhoneAlertAndGoalNeedsInput(t *testing.T) {
 	t.Parallel()
 	f := newEngineFixture(t)
 	b := f.bot(f.ann, "chief")
@@ -278,10 +278,10 @@ func TestRoutineAndGoalRepliesWithoutOwnerDoNotNotifyOrCountUnread(t *testing.T)
 	}
 	f.pass()
 	if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1`, f.ann); n != 0 {
-		t.Fatalf("routine reply without owner or notify sent %d notices, want 0", n)
+		t.Fatalf("routine reply without notify sent %d notices, want 0", n)
 	}
-	if got := f.unread(b.ID); got != 0 {
-		t.Fatalf("routine reply without owner or notify unread_count = %d, want 0", got)
+	if got := f.unread(b.ID); got != 1 {
+		t.Fatalf("routine reply without notify unread_count = %d, want 1", got)
 	}
 
 	// Goal round that checkpoints needs_input notifies the owner and counts as unread.
@@ -491,6 +491,87 @@ func TestRetriedAndLateStartTurnsKeepNoticesAndRetries(t *testing.T) {
 		f.pass()
 		if n := f.count(`SELECT count(*) FROM notification_events WHERE kind = 'bot_reply'`); n != 1 {
 			t.Fatalf("bot_reply notices after late-start revival = %d, want 1", n)
+		}
+	})
+}
+
+// TestNotifyPerTurnOrdinaryAndUrgentSlots (S2): a turn allows at most one ordinary notice and one
+// urgent notice, never refusing urgent because an ordinary notice was already sent.
+func TestNotifyPerTurnOrdinaryAndUrgentSlots(t *testing.T) {
+	t.Parallel()
+
+	startTurn := func(t *testing.T) (*engineFixture, string) {
+		t.Helper()
+		f := newEngineFixture(t)
+		f.bot(f.ann, "chief")
+		m, err := f.s.PostMessage(f.ctx, f.ann, owner, "chief", "", "Check status.")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.s.StartTurn(f.ctx, f.ann, m.TurnID, "host-1", "ag-1"); err != nil {
+			t.Fatal(err)
+		}
+		return f, m.TurnID
+	}
+
+	t.Run("ordinary then urgent both sent and reply notice skipped", func(t *testing.T) {
+		f, turnID := startTurn(t)
+		n1, err := f.s.Notify(f.ctx, f.ann, "host-1", turnID, Notice{Title: "Heads up", Body: "Checking.", Urgency: UrgencyNormal})
+		if err != nil || !n1.Notified {
+			t.Fatalf("first ordinary Notify: %+v (%v)", n1, err)
+		}
+		n2, err := f.s.Notify(f.ctx, f.ann, "host-1", turnID, Notice{Title: "Outage", Body: "Down now.", Urgency: UrgencyUrgent})
+		if err != nil || !n2.Notified {
+			t.Fatalf("urgent Notify after ordinary: %+v (%v)", n2, err)
+		}
+		if _, err := f.s.Reply(f.ctx, f.ann, "host-1", turnID, "Summary posted."); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.s.Done(f.ctx, f.ann, "host-1", turnID, ""); err != nil {
+			t.Fatal(err)
+		}
+		f.pass()
+		if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1`, f.ann); n != 2 {
+			t.Fatalf("total notices = %d, want 2 (1 ordinary + 1 urgent, no generic reply)", n)
+		}
+		if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1 AND kind = 'bot_reply'`, f.ann); n != 0 {
+			t.Fatalf("bot_reply notices = %d, want 0", n)
+		}
+	})
+
+	t.Run("urgent then urgent refused 429 without claiming urgent allowed", func(t *testing.T) {
+		f, turnID := startTurn(t)
+		if n, err := f.s.Notify(f.ctx, f.ann, "host-1", turnID, Notice{Title: "First urgent", Urgency: UrgencyUrgent}); err != nil || !n.Notified {
+			t.Fatalf("first urgent: %+v (%v)", n, err)
+		}
+		_, err := f.s.Notify(f.ctx, f.ann, "host-1", turnID, Notice{Title: "Second urgent", Urgency: UrgencyUrgent})
+		wantStatus(t, err, 429)
+		if strings.Contains(strings.ToLower(err.Error()), "still allowed") {
+			t.Fatalf("urgent->urgent error %q should not claim urgent is still allowed", err.Error())
+		}
+	})
+
+	t.Run("ordinary then ordinary refused 429 noting urgent still allowed", func(t *testing.T) {
+		f, turnID := startTurn(t)
+		if n, err := f.s.Notify(f.ctx, f.ann, "host-1", turnID, Notice{Title: "First normal", Urgency: UrgencyNormal}); err != nil || !n.Notified {
+			t.Fatalf("first normal: %+v (%v)", n, err)
+		}
+		_, err := f.s.Notify(f.ctx, f.ann, "host-1", turnID, Notice{Title: "Second normal", Urgency: UrgencyLow})
+		wantStatus(t, err, 429)
+		if !strings.Contains(strings.ToLower(err.Error()), "urgent") || !strings.Contains(strings.ToLower(err.Error()), "still allowed") {
+			t.Fatalf("ordinary->ordinary error %q should state an urgent notice is still allowed", err.Error())
+		}
+	})
+
+	t.Run("urgent then ordinary refused 429 without claiming urgent allowed", func(t *testing.T) {
+		f, turnID := startTurn(t)
+		if n, err := f.s.Notify(f.ctx, f.ann, "host-1", turnID, Notice{Title: "First urgent", Urgency: UrgencyUrgent}); err != nil || !n.Notified {
+			t.Fatalf("first urgent: %+v (%v)", n, err)
+		}
+		_, err := f.s.Notify(f.ctx, f.ann, "host-1", turnID, Notice{Title: "Follow-up normal", Urgency: UrgencyNormal})
+		wantStatus(t, err, 429)
+		if strings.Contains(strings.ToLower(err.Error()), "still allowed") {
+			t.Fatalf("urgent->ordinary error %q should not claim urgent is still allowed", err.Error())
 		}
 	})
 }

@@ -94,9 +94,9 @@ func TestPromptSaysWhichRepliesReachTheOwner(t *testing.T) {
 	_, goal := BuildPrompt(PromptInput{Bot: bt, Turn: Turn{ID: id, Kind: "goal"},
 		Goal: &Goal{ID: "77777777-8888-4999-8aaa-000000000000", Title: "Ship it"}})
 	for name, c := range map[string]struct{ prompt, want string }{
-		"notify limit": {system, "at most once a turn"},
+		"notify limit": {system, "at most one ordinary and one urgent notice a turn"},
 		"reply rule":   {system, "Your reply notifies them only in a turn with a message from them"},
-		"routine":      {routine, "does not notify the owner"},
+		"routine":      {routine, "marked unread without alerting the phone"},
 		"goal":         {goal, "does not notify the owner"},
 	} {
 		if !strings.Contains(c.prompt, c.want) {
