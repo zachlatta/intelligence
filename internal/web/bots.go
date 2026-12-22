@@ -242,6 +242,9 @@ func (a *app) updateBot(account int64, actor bot.Actor) http.HandlerFunc {
 			botAnswer(w, err)
 			return
 		}
+		if a.wf != nil {
+			_ = a.wf.RefreshBotWaitingRuns(r.Context(), account, b.ID)
+		}
 		botJSON(w, http.StatusOK, b)
 	}
 }
@@ -252,6 +255,9 @@ func (a *app) deleteBot(account int64, actor bot.Actor) http.HandlerFunc {
 		if err := a.bots.Delete(r.Context(), account, actor, r.PathValue("id")); err != nil {
 			botAnswer(w, err)
 			return
+		}
+		if a.wf != nil {
+			_ = a.wf.RefreshBotWaitingRuns(r.Context(), account, r.PathValue("id"))
 		}
 		botJSON(w, http.StatusOK, map[string]any{"deleted": true})
 	}

@@ -185,6 +185,6 @@ func (e *Engine) EndBotAgentSession(ctx context.Context, account int64, botID, b
 		if revoked.RowsAffected()+withdrawn.RowsAffected() == 0 {
 			return conflict("this bot has no live agent session or waiting request to give up")
 		}
-		return nil
+		return e.refreshBotWaitingRunsTx(ctx, tx, account, botID)
 	})
 }

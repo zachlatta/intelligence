@@ -3,6 +3,7 @@ import { installDom, tick } from "./testutil/dom.ts";
 import {
   EDGES_SQL,
   NODES_SQL,
+  STATE_META,
   buildGraph,
   components,
   edgePath,
@@ -148,6 +149,18 @@ describe("workflow_dag model", () => {
     expect(stateLabel(g.nodes.get("run:s")!)).toBe("Needs you · sign-off");
     expect(primaryAction(g.nodes.get("run:s")!)).toEqual({ label: "Review & sign off", href: "/workflow-runs/s#reply", primary: true });
     expect(primaryAction(g.nodes.get("proposal:p")!).href).toBe("/workflow-proposals/p");
+  });
+
+  test("waiting_bot is labeled Waiting on bot and not counted as Needs you", () => {
+    const g = buildGraph([
+      node("b", "waiting_bot", { status: "waiting", title: "Bot-handled run" }),
+      node("z", "ask", { status: "waiting", title: "Human run" }),
+    ], []);
+    const b = g.nodes.get("run:b")!;
+    expect(stateLabel(b)).toBe("Waiting on bot");
+    expect(STATE_META[b.state].legend).not.toBe("Needs you");
+    const needsYou = [...g.nodes.values()].filter((n) => !n.ghost && STATE_META[n.state].legend === "Needs you").length;
+    expect(needsYou).toBe(1);
   });
 });
 

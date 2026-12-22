@@ -499,7 +499,7 @@ func (e *Engine) RunStallWatchdog(ctx context.Context) {
 	defer tick.Stop()
 	runStallWatchdog(ctx, tick.C, func(ctx context.Context) error {
 		return errors.Join(e.ReconcileStalls(ctx), e.ReconcileContainerStalls(ctx), e.ReconcileContainerWaits(ctx),
-			e.ReconcileSignoffReviews(ctx), e.SendSignoffDigests(ctx), e.ReconcileLand(ctx))
+			e.ReconcileSignoffReviews(ctx), e.ReconcileBotWaitFallbacks(ctx), e.SendSignoffDigests(ctx), e.ReconcileLand(ctx))
 	})
 }
 

@@ -705,6 +705,9 @@ type runRow struct {
 	// Bot owner and ask escalation state (workflow_runs.owner_bot_id, owner_bot_slug, ...).
 	OwnerBotID, OwnerBotSlug, AskBlockedBy, EscalatedReason, RepoURL string
 	EscalatedToOwner                                                 bool
+	// Effective wait state from workflow_run_wait_status (updated with cfg.Now() on runPage).
+	WaitNeedsOwner bool
+	WaitTargetName string
 }
 
 func (r runRow) ResumeQueued() bool { return r.ResumeQueuedAt != nil }
@@ -727,9 +730,11 @@ const runRowSelect = `SELECT r.id::text, coalesce(nullif(r.task_summary, ''), r.
  r.resume_queued_at, r.reconnect_wait_due_at,
  coalesce(r.agent_token_id::text, ''),
  coalesce((SELECT u.agent_id FROM agent_approval_token_uses u WHERE u.token_id = r.agent_token_id AND u.run_id = r.id AND u.action = 'launch' AND u.allowed ORDER BY u.id LIMIT 1), ''),
- coalesce(r.owner_bot_id::text, ''), r.owner_bot_slug, r.ask_blocked_by, r.escalated_to_owner, r.escalated_reason, coalesce(r.repo_url, '')
+ coalesce(r.owner_bot_id::text, ''), r.owner_bot_slug, r.ask_blocked_by, r.escalated_to_owner, r.escalated_reason, coalesce(r.repo_url, ''),
+ ws.needs_owner, ws.waiting_on
 	FROM workflow_runs r JOIN workflows w ON w.id = r.workflow_id JOIN workflow_versions v ON v.workflow_id = r.workflow_id AND v.version = r.version
  JOIN workflow_run_activity activity ON activity.run_id=r.id
+ JOIN workflow_run_wait_status ws ON ws.run_id=r.id
 	LEFT JOIN workflow_run_queue q ON q.run_id = r.id LEFT JOIN workflow_run_answer_status st ON st.id = r.id
 	LEFT JOIN workflow_api_keys ak ON ak.id = r.api_key_id `
 
@@ -738,7 +743,7 @@ func scanRunRow(row pgx.CollectableRow) (runRow, error) {
 	var steps, answers []byte
 	err := row.Scan(&r.ID, &r.Title, &r.Input, &r.Status, &r.Host, &r.Repo, &r.Branch, &r.Workflow, &r.WorkflowID, &r.WorkspaceID, &r.WorkspaceTitle,
 		&r.Orchestrator, &r.ProjectAgent, &r.Note, &r.Error, &r.Step, &r.Version, &steps, &r.CreatedAt, &r.UpdatedAt, &r.FinishedAt, &r.WorkflowDeleted,
-		&r.StartRetries, &r.StartRetryAt, &r.HostOnline, &r.DaemonConnected, &r.RetryKeys, &r.QueueReason, &r.Position, &r.EstimatedMemory, &r.ProjectSelected, &r.QueuedAtCreation, &r.RequestedAt, &r.AnswerExpected, &r.AnsweredAt, &r.AnsweredVia, &r.Resolution, &r.SteeredTo, &r.ResolutionReason, &r.SteerLive, &r.FirstUncheckedAt, &answers, &r.CurrentActivity, &r.ActivityUpdatedAt, &r.ActivityETA, &r.ActivityETAEstimated, &r.ActivityWaitingOn, &r.RetriedFrom, &r.RetriedTo, &r.APIKeyID, &r.APIKeyName, &r.TaskSummary, &r.HostAvailability, &r.ResumeQueuedAt, &r.ReconnectWaitDueAt, &r.AgentTokenID, &r.AgentTokenAgent, &r.OwnerBotID, &r.OwnerBotSlug, &r.AskBlockedBy, &r.EscalatedToOwner, &r.EscalatedReason, &r.RepoURL)
+		&r.StartRetries, &r.StartRetryAt, &r.HostOnline, &r.DaemonConnected, &r.RetryKeys, &r.QueueReason, &r.Position, &r.EstimatedMemory, &r.ProjectSelected, &r.QueuedAtCreation, &r.RequestedAt, &r.AnswerExpected, &r.AnsweredAt, &r.AnsweredVia, &r.Resolution, &r.SteeredTo, &r.ResolutionReason, &r.SteerLive, &r.FirstUncheckedAt, &answers, &r.CurrentActivity, &r.ActivityUpdatedAt, &r.ActivityETA, &r.ActivityETAEstimated, &r.ActivityWaitingOn, &r.RetriedFrom, &r.RetriedTo, &r.APIKeyID, &r.APIKeyName, &r.TaskSummary, &r.HostAvailability, &r.ResumeQueuedAt, &r.ReconnectWaitDueAt, &r.AgentTokenID, &r.AgentTokenAgent, &r.OwnerBotID, &r.OwnerBotSlug, &r.AskBlockedBy, &r.EscalatedToOwner, &r.EscalatedReason, &r.RepoURL, &r.WaitNeedsOwner, &r.WaitTargetName)
 	if err == nil {
 		r.CurrentActivity = workflow.CleanActivity(r.CurrentActivity)
 		err = json.Unmarshal(steps, &r.Steps)
@@ -834,8 +839,14 @@ func (r runRow) StatusLabel() string {
 	case workflow.Stalled:
 		return "Stalled"
 	case workflow.Waiting:
+		if !r.WaitNeedsOwner && r.WaitTargetName != "" {
+			return "waiting on " + r.WaitTargetName
+		}
 		return "needs you"
 	case workflow.ParkedSignoff:
+		if !r.WaitNeedsOwner && r.WaitTargetName != "" {
+			return "waiting on " + r.WaitTargetName + "'s sign-off"
+		}
 		return "needs your sign-off"
 	}
 	return r.Status
@@ -1016,7 +1027,11 @@ func stepViews(r runRow, events []runEvent, visits []stepVisit, now time.Time) [
 			v.State, v.Label = "stalled", "stalled"
 		}
 		if r.Status == workflow.Waiting || r.Status == workflow.ParkedSignoff {
-			v.State, v.Label = "asking", "asking you"
+			if !r.WaitNeedsOwner && r.WaitTargetName != "" {
+				v.State, v.Label = "asking", "waiting on "+r.WaitTargetName
+			} else {
+				v.State, v.Label = "asking", "asking you"
+			}
 		}
 	}
 	for _, sv := range visits {
@@ -1651,6 +1666,8 @@ func runPage(cfg Config, v viewer) http.HandlerFunc {
 				http.Error(w, err.Error(), http.StatusInternalServerError)
 				return
 			}
+			run.WaitNeedsOwner = waitTarget.NeedsOwner
+			run.WaitTargetName = waitTarget.WaitingOn
 		} else {
 			waitTarget = workflow.RunWaitTarget{WaitingOn: "Zach", NeedsOwner: true}
 		}

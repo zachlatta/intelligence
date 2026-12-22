@@ -385,3 +385,85 @@ func (e *Engine) escalateWithAgentToken(ctx context.Context, t AgentToken, runID
 	flushPushes()
 	return nil
 }
+
+// ReconcileBotWaitFallbacks refreshes workflow_runs.activity_waiting_on for live bot-owned runs
+// whose effective wait target changed (for example after 12 hours, or when a bot is deleted,
+// paused, or loses its active session).
+func (e *Engine) ReconcileBotWaitFallbacks(ctx context.Context) error {
+	rows, err := e.p.Query(ctx, `SELECT id::text FROM workflow_runs
+		WHERE (owner_bot_id IS NOT NULL OR owner_bot_slug <> '')
+		  AND status IN ('waiting', 'parked_signoff', 'running', 'stalled')`)
+	if err != nil {
+		return err
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil || len(ids) == 0 {
+		return err
+	}
+	return pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+		return e.refreshRunWaitingOnIDsTx(ctx, tx, ids)
+	})
+}
+
+// RefreshBotWaitingRuns updates workflow_runs.activity_waiting_on for live runs owned by botID
+// (or matching slug/id) after a bot state change (pause, resume, delete) or session change.
+func (e *Engine) RefreshBotWaitingRuns(ctx context.Context, account int64, botRef string) error {
+	botRef = strings.TrimSpace(botRef)
+	if botRef == "" {
+		return nil
+	}
+	return pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+		var rows pgx.Rows
+		var err error
+		if uuidRe.MatchString(botRef) {
+			rows, err = tx.Query(ctx, `SELECT id::text FROM workflow_runs
+				WHERE account_id = $1 AND owner_bot_id = $2::uuid
+				  AND status IN ('waiting', 'parked_signoff', 'running', 'stalled')`, account, botRef)
+		} else {
+			rows, err = tx.Query(ctx, `SELECT id::text FROM workflow_runs
+				WHERE account_id = $1 AND owner_bot_slug = $2
+				  AND status IN ('waiting', 'parked_signoff', 'running', 'stalled')`, account, botRef)
+		}
+		if err != nil {
+			return err
+		}
+		ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil || len(ids) == 0 {
+			return err
+		}
+		return e.refreshRunWaitingOnIDsTx(ctx, tx, ids)
+	})
+}
+
+func (e *Engine) refreshBotWaitingRunsTx(ctx context.Context, tx pgx.Tx, account int64, botID string) error {
+	if !uuidRe.MatchString(botID) {
+		return nil
+	}
+	rows, err := tx.Query(ctx, `SELECT id::text FROM workflow_runs
+		WHERE account_id = $1 AND owner_bot_id = $2::uuid
+		  AND status IN ('waiting', 'parked_signoff', 'running', 'stalled')`, account, botID)
+	if err != nil {
+		return err
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil || len(ids) == 0 {
+		return err
+	}
+	return e.refreshRunWaitingOnIDsTx(ctx, tx, ids)
+}
+
+func (e *Engine) refreshRunWaitingOnIDsTx(ctx context.Context, tx pgx.Tx, ids []string) error {
+	for _, id := range ids {
+		r, err := scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.id = $1 FOR UPDATE OF r", id))
+		if errors.Is(err, ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if err := e.refreshActivity(ctx, tx, r); err != nil {
+			return err
+		}
+	}
+	return nil
+}

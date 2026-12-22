@@ -391,8 +391,18 @@ func TestBotOwnedRunSafetyFallbacks(t *testing.T) {
 			t.Fatalf("Needs you tab count before 12h = %d, want 0", n)
 		}
 
-		// Over 12 hours: back in Needs you, naming the bot.
+		// Over 12 hours: backdate the ask event and updated_at so both Postgres now() and the Go
+		// clock agree >12h have elapsed, run the periodic fallback sweep, and verify Needs you + SQL.
 		advance(20 * time.Minute)
+		if _, err := d.Owner.Exec(t.Context(), `UPDATE workflow_run_events SET at = now() - interval '13 hours' WHERE run_id = $1 AND kind = 'ask'`, runID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.Owner.Exec(t.Context(), `UPDATE workflow_runs SET updated_at = now() - interval '13 hours' WHERE id = $1`, runID); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.srv.wf.ReconcileBotWaitFallbacks(t.Context()); err != nil {
+			t.Fatal(err)
+		}
 		page = get(t, h, "/workflows", nil).Body.String()
 		needs := extractNeedsYouSection(t, page)
 		if !strings.Contains(needs, runID) {
@@ -404,11 +414,12 @@ func TestBotOwnedRunSafetyFallbacks(t *testing.T) {
 		if n := extractNeedsYouTabCount(t, page); n != 1 {
 			t.Errorf("Needs you tab count after >12h = %d, want 1", n)
 		}
+		assertSQLFallbackState(t, h, d, runID, "Timeout Bot")
 	})
 
 	t.Run("bot_deleted", func(t *testing.T) {
 		t.Parallel()
-		h, _ := dbServer(t)
+		h, d := dbServer(t)
 		host := sendReport(t, h, wfReport())
 		key1 := keyOf(t, h, "host-1")
 		wf := agentTokenSignoffWorkflow(t, h, "/w/app")
@@ -438,11 +449,12 @@ func TestBotOwnedRunSafetyFallbacks(t *testing.T) {
 		if n := extractNeedsYouTabCount(t, page); n != 1 {
 			t.Errorf("Needs you tab count after bot deleted = %d, want 1", n)
 		}
+		assertSQLFallbackState(t, h, d, runID, "Deleted Bot")
 	})
 
 	t.Run("bot_paused", func(t *testing.T) {
 		t.Parallel()
-		h, _ := dbServer(t)
+		h, d := dbServer(t)
 		host := sendReport(t, h, wfReport())
 		key1 := keyOf(t, h, "host-1")
 		wf := agentTokenSignoffWorkflow(t, h, "/w/app")
@@ -472,11 +484,12 @@ func TestBotOwnedRunSafetyFallbacks(t *testing.T) {
 		if n := extractNeedsYouTabCount(t, page); n != 1 {
 			t.Errorf("Needs you tab count after bot paused = %d, want 1", n)
 		}
+		assertSQLFallbackState(t, h, d, runID, "Paused Bot")
 	})
 
 	t.Run("no_active_session_revoked", func(t *testing.T) {
 		t.Parallel()
-		h, _ := dbServer(t)
+		h, d := dbServer(t)
 		host := sendReport(t, h, wfReport())
 		key1 := keyOf(t, h, "host-1")
 		wf := agentTokenSignoffWorkflow(t, h, "/w/app")
@@ -506,11 +519,12 @@ func TestBotOwnedRunSafetyFallbacks(t *testing.T) {
 		if n := extractNeedsYouTabCount(t, page); n != 1 {
 			t.Errorf("Needs you tab count after session revoked = %d, want 1", n)
 		}
+		assertSQLFallbackState(t, h, d, runID, "NoSession Bot")
 	})
 
 	t.Run("session_cannot_answer_signoff", func(t *testing.T) {
 		t.Parallel()
-		h, _ := dbServer(t)
+		h, d := dbServer(t)
 		host := sendReport(t, h, wfReport())
 		key1 := keyOf(t, h, "host-1")
 		wf := agentTokenSignoffWorkflow(t, h, "/w/app")
@@ -537,7 +551,141 @@ func TestBotOwnedRunSafetyFallbacks(t *testing.T) {
 		if n := extractNeedsYouTabCount(t, page); n != 1 {
 			t.Errorf("Needs you tab count = %d, want 1", n)
 		}
+		assertSQLFallbackState(t, h, d, runID, "LaunchOnly Bot")
 	})
+}
+
+func assertSQLFallbackState(t *testing.T, h http.Handler, d dbtest.DB, runID, botName string) {
+	t.Helper()
+	code, res := sqlPost(t, h, q(`SELECT needs_owner, waiting_on, fallback_notice FROM workflow_run_wait_status WHERE run_id = `+sqlString(runID)))
+	if code != http.StatusOK || len(res.Rows) != 1 {
+		t.Fatalf("workflow_run_wait_status = %d %+v", code, res.Rows)
+	}
+	if res.Rows[0][0] != true || res.Rows[0][1] != "Zach" {
+		t.Errorf("workflow_run_wait_status = %+v, want needs_owner=true waiting_on=Zach", res.Rows[0])
+	}
+	notice, _ := res.Rows[0][2].(string)
+	if !strings.Contains(notice, botName) || !strings.Contains(strings.ToLower(notice), "has not answered") {
+		t.Errorf("workflow_run_wait_status.fallback_notice = %q, want %q + has not answered", notice, botName)
+	}
+	code, act := sqlPost(t, h, q(`SELECT activity_waiting_on FROM workflow_run_activity WHERE run_id = `+sqlString(runID)))
+	if code != http.StatusOK || len(act.Rows) != 1 || act.Rows[0][0] != "Zach" {
+		t.Errorf("workflow_run_activity.activity_waiting_on = %d %+v, want Zach", code, act.Rows)
+	}
+	if got := readActivityWaitingOn(t, d, runID); got != "Zach" {
+		t.Errorf("workflow_runs.activity_waiting_on = %q, want Zach", got)
+	}
+}
+
+// TestBotOwnedRunAskAheadOwnerOnlyPreservedOnPlainAsk (M1): when a plain ask replaces an open
+// ask-ahead that had --blocked-by money/destructive/security, the owner-only reason is preserved
+// so the run still routes to Zach and appears in Needs you.
+func TestBotOwnedRunAskAheadOwnerOnlyPreservedOnPlainAsk(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	host := sendReport(t, h, wfReport())
+	key1 := keyOf(t, h, "host-1")
+	wf := agentTokenSignoffWorkflow(t, h, "/w/app")
+	_, turn, _ := setupBotWithSession(t, h, key1, "ahead-bot", "Ahead Bot", wf, []string{"approve", "deny", "input", "launch"}, "7d")
+
+	runID := launchBotRun(t, h, key1, turn, wf, "Synthetic ask-ahead task", "idem-ahead")
+	succeed(t, host, host.command(), `{"workspaceId":"w-orch","agentId":"orch-1"}`)
+
+	// Step 0 asks ahead for step 2 (land) with --blocked-by money.
+	if code, msg := move(t, h, key1, runID, map[string]string{
+		"move":      "ask",
+		"forStep":   "land",
+		"blockedBy": "money",
+		"note":      "Approve $25 spend for synthetic staging?",
+	}); code != http.StatusOK {
+		t.Fatalf("ask ahead = %d %s", code, msg)
+	}
+	// Then a plain ask on step 0 carries the open ask-ahead into its note.
+	if code, msg := move(t, h, key1, runID, map[string]string{
+		"move": "ask",
+		"note": "Which synthetic region should we test?",
+	}); code != http.StatusOK {
+		t.Fatalf("plain ask = %d %s", code, msg)
+	}
+	succeed(t, host, host.command(), `{}`)
+
+	code, res := sqlPost(t, h, q(`SELECT ask_blocked_by, activity_waiting_on FROM workflow_runs WHERE id = `+sqlString(runID)))
+	if code != http.StatusOK || len(res.Rows) != 1 || res.Rows[0][0] != "money" || res.Rows[0][1] != "Zach" {
+		t.Fatalf("workflow_runs = %d %+v, want ask_blocked_by=money activity_waiting_on=Zach", code, res.Rows)
+	}
+	page := get(t, h, "/workflows", nil).Body.String()
+	if !strings.Contains(extractNeedsYouSection(t, page), runID) {
+		t.Errorf("carried money ask missing from Needs you")
+	}
+	if n := countRunAskNotifications(t, d, runID); n < 1 {
+		t.Errorf("workflow_ask notifications = %d, want >= 1", n)
+	}
+}
+
+// TestBotOwnedRunOtherSurfaces (M2): workflow_graph_nodes, ownerInputRunsSQL ("What needs my
+// input" guide), and status/step labels on /workflows and /workflow-runs/{id} all use the same
+// owner decision (including fallbacks).
+func TestBotOwnedRunOtherSurfaces(t *testing.T) {
+	t.Parallel()
+	h, _ := dbServer(t)
+	host := sendReport(t, h, wfReport())
+	key1 := keyOf(t, h, "host-1")
+	wf := agentTokenSignoffWorkflow(t, h, "/w/app")
+	_, turn, _ := setupBotWithSession(t, h, key1, "surface-bot", "Surface Bot", wf, []string{"approve", "deny", "input", "launch"}, "7d")
+
+	runID := launchBotRun(t, h, key1, turn, wf, "Synthetic surfaces task", "idem-surfaces")
+	succeed(t, host, host.command(), `{"workspaceId":"w-orch","agentId":"orch-1"}`)
+	if code, msg := move(t, h, key1, runID, map[string]string{"move": "ask", "note": "Need bot reply?"}); code != http.StatusOK {
+		t.Fatalf("ask = %d %s", code, msg)
+	}
+	succeed(t, host, host.command(), `{}`)
+
+	// 1. Workflow map SQL view: state is waiting_bot (not ask/signoff).
+	nodes := graphRows(t, h, `SELECT id::text AS id, state FROM workflow_graph_nodes WHERE id = `+sqlString(runID))
+	if len(nodes) != 1 || nodes[0]["state"] != "waiting_bot" {
+		t.Fatalf("workflow_graph_nodes while bot-handled = %+v, want state=waiting_bot", nodes)
+	}
+
+	// 2. "What needs my input" guide query excludes bot-handled run.
+	ownerRuns := graphRows(t, h, ownerInputRunsSQL)
+	for _, row := range ownerRuns {
+		if row["id"] == runID {
+			t.Fatalf("ownerInputRunsSQL included bot-handled run: %+v", row)
+		}
+	}
+
+	// 3. Status label and step label on run page do NOT say "needs you" or "asking you".
+	runPage := get(t, h, "/workflow-runs/"+runID, nil).Body.String()
+	if strings.Contains(runPage, `>needs you<`) || strings.Contains(runPage, `>asking you<`) {
+		t.Errorf("bot-handled run page still shows 'needs you' or 'asking you'")
+	}
+	if !strings.Contains(runPage, "waiting on Surface Bot") {
+		t.Errorf("bot-handled run page does not show 'waiting on Surface Bot'")
+	}
+
+	// Pause the bot -> fallback triggers across all three surfaces!
+	if rec := call(t, h, http.MethodPut, "/api/bots/surface-bot", `{"status":"paused"}`, sameOriginFetch); rec.Code != http.StatusOK {
+		t.Fatalf("pause bot = %d %s", rec.Code, rec.Body)
+	}
+
+	nodes = graphRows(t, h, `SELECT id::text AS id, state FROM workflow_graph_nodes WHERE id = `+sqlString(runID))
+	if len(nodes) != 1 || nodes[0]["state"] != "ask" {
+		t.Fatalf("workflow_graph_nodes after fallback = %+v, want state=ask", nodes)
+	}
+	ownerRuns = graphRows(t, h, ownerInputRunsSQL)
+	found := false
+	for _, row := range ownerRuns {
+		if row["id"] == runID {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("ownerInputRunsSQL missing run after fallback: %+v", ownerRuns)
+	}
+	runPage = get(t, h, "/workflow-runs/"+runID, nil).Body.String()
+	if !strings.Contains(runPage, `>needs you<`) || !strings.Contains(runPage, `>asking you<`) {
+		t.Errorf("fallback run page missing 'needs you' or 'asking you'")
+	}
 }
 
 var _ = workflow.Waiting

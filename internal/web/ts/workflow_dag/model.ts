@@ -9,6 +9,7 @@ export type DagState =
   | "ask"
   | "signoff"
   | "secret"
+  | "waiting_bot"
   | "stalled"
   | "waiting_dependency"
   | "dependency_blocked"
@@ -81,7 +82,7 @@ const num = (v: unknown, d = 0): number => {
 };
 
 const LIVE_STATES = new Set<DagState>([
-  "running", "starting", "queued", "ask", "signoff", "secret", "stalled", "waiting_dependency", "dependency_blocked", "proposal",
+  "running", "starting", "queued", "ask", "signoff", "secret", "waiting_bot", "stalled", "waiting_dependency", "dependency_blocked", "proposal",
 ]);
 
 /** ghostState is how a settled upstream reads: done when it succeeded, failed when it did not. */
@@ -210,6 +211,7 @@ export const STATE_META: Record<DagState, StateMeta> = {
   ask: { label: "Needs you", tone: "warn", rank: 0, legend: "Needs you" },
   signoff: { label: "Needs you · sign-off", tone: "warn", rank: 0, legend: "Needs you" },
   secret: { label: "Needs you · secret", tone: "warn", rank: 0, legend: "Needs you" },
+  waiting_bot: { label: "Waiting on bot", tone: "queue", rank: 6, legend: "Waiting on bot" },
   stalled: { label: "Stalled", tone: "error", rank: 1, legend: "Stalled" },
   dependency_blocked: { label: "Blocked on dependency", tone: "error", rank: 2, legend: "Blocked" },
   proposal: { label: "Pending approval", tone: "proposal", rank: 3, legend: "Proposal" },

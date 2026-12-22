@@ -581,9 +581,14 @@ func (e *Engine) RevokeAgentToken(ctx context.Context, account int64, id, by, re
 		if t.RevokedAt != nil {
 			return conflict("this agent approval token is already revoked")
 		}
-		_, err = tx.Exec(ctx, `UPDATE agent_approval_tokens SET revoked_at = $3, revoked_by = $4, revoke_reason = $5
-			WHERE id = $1 AND account_id = $2`, t.ID, account, now, by, reason)
-		return err
+		if _, err = tx.Exec(ctx, `UPDATE agent_approval_tokens SET revoked_at = $3, revoked_by = $4, revoke_reason = $5
+			WHERE id = $1 AND account_id = $2`, t.ID, account, now, by, reason); err != nil {
+			return err
+		}
+		if t.BotID != "" {
+			return e.refreshBotWaitingRunsTx(ctx, tx, account, t.BotID)
+		}
+		return nil
 	})
 }
 

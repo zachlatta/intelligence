@@ -496,3 +496,62 @@ func TestCheckSkipsWhenAdvisoryLockHeldAndHandlesCancel(t *testing.T) {
 	defer rcancel()
 	(&hostwatch.Watcher{DB: closed}).Run(rctx)
 }
+
+// TestSilentHostAlertExcludesBotHandledWaitingRuns (M2): a waiting run currently handled by its
+// bot owner is not counted as "waiting on you" in host silence alerts, while a bot-owned run
+// that fell back to Zach (e.g. paused bot) IS counted as "waiting on you".
+func TestSilentHostAlertExcludesBotHandledWaitingRuns(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	f.exec(`DELETE FROM workflow_runs WHERE host = 'box-busy'`)
+	var acctID int64
+	if err := f.d.Owner.QueryRow(context.Background(), `SELECT account_id FROM host_keys WHERE host = 'box-busy'`).Scan(&acctID); err != nil {
+		t.Fatal(err)
+	}
+	var botID string
+	if err := f.d.Owner.QueryRow(context.Background(), `INSERT INTO bots (account_id, slug, name, status, provider, model, bg_provider, bg_model)
+		VALUES ($1, 'watch-bot', 'Watch Bot', 'active', 'claude', 'm', 'claude', 'm') RETURNING id::text`, acctID).Scan(&botID); err != nil {
+		t.Fatal(err)
+	}
+	f.exec(`INSERT INTO agent_approval_tokens (account_id, requested_host, requested_agent_id, reason, requested_scope, requested_scope_value,
+		requested_actions, requested_ttl_seconds, claim_hash, created_at, request_expires_at, status, scope, scope_value, actions,
+		ttl_seconds, decided_at, claimed_at, expires_at, token_hash, bot_id)
+		VALUES ($1, 'box-busy', 'bot:watch-bot', 'manage', 'workflow', $2, ARRAY['input','approve'], 86400, 'h', now(), now() + interval '1h',
+		'approved', 'workflow', $2, ARRAY['input','approve'], 86400, now(), now(), now() + interval '24h', 'th', $3::uuid)`, acctID, f.flow, botID)
+	f.exec(`INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status, created_at, updated_at, owner_bot_id, owner_bot_slug)
+		VALUES ($1, $2, 1, 'box-busy', 'Bot wait', 'do it', 'waiting', now() - interval '10m', now() - interval '5m', $3::uuid, 'watch-bot')`, acctID, f.flow, botID)
+	f.exec(`INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status, created_at, updated_at)
+		VALUES ($1, $2, 1, 'box-busy', 'Running', 'do it', 'running', now() - interval '10m', now() - interval '5m')`, acctID, f.flow)
+
+	now := t0.Add(16 * time.Minute)
+	rec := &recorder{}
+	w := f.watcher(rec, &now)
+	if err := w.Check(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	notices := rec.notices()
+	if len(notices) != 1 {
+		t.Fatalf("got %d notices, want 1", len(notices))
+	}
+	if strings.Contains(notices[0].Body, "waiting on you") {
+		t.Errorf("bot-handled waiting run counted as 'waiting on you': %q", notices[0].Body)
+	}
+	if !strings.Contains(notices[0].Body, "1 waiting on bot") {
+		t.Errorf("expected '1 waiting on bot' in body: %q", notices[0].Body)
+	}
+
+	// Now pause the bot and silence box-idle with a run owned by that paused bot -> counts as "1 waiting on you".
+	f.exec(`UPDATE bots SET status = 'paused' WHERE id = $1::uuid`, botID)
+	f.exec(`INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status, created_at, updated_at, owner_bot_id, owner_bot_slug)
+		VALUES ($1, $2, 1, 'box-idle', 'Fallback wait', 'do it', 'waiting', now() - interval '10m', now() - interval '5m', $3::uuid, 'watch-bot')`, acctID, f.flow, botID)
+	if err := w.Check(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	notices = rec.notices()
+	if len(notices) != 2 {
+		t.Fatalf("got %d notices after fallback host, want 2", len(notices))
+	}
+	if !strings.Contains(notices[1].Body, "1 waiting on you") {
+		t.Errorf("fallback bot-owned run not counted as '1 waiting on you': %q", notices[1].Body)
+	}
+}

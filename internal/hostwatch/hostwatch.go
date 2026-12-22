@@ -206,10 +206,12 @@ func (w *Watcher) openAlerts(ctx context.Context, tx pgx.Tx, now time.Time, afte
 		       EXISTS (SELECT 1 FROM host_keys k JOIN accounts acc ON acc.id = k.account_id WHERE k.host = h.name AND acc.username = $3::text AND $3::text <> '')
 		FROM due h
 		CROSS JOIN LATERAL (SELECT count(*)::int AS active,
-		         count(*) FILTER (WHERE status IN ('finding_project','starting','running','stalled'))::int AS running,
-		         count(*) FILTER (WHERE status = 'waiting')::int AS waiting,
-		         count(*) FILTER (WHERE status = 'queued')::int AS queued
-		       FROM workflow_runs WHERE host = h.name AND status IN `+activeStatuses+`) r
+		         count(*) FILTER (WHERE r.status IN ('finding_project','starting','running','stalled'))::int AS running,
+		         count(*) FILTER (WHERE r.status IN ('waiting','parked_signoff') AND COALESCE(ws.needs_owner, true))::int AS waiting,
+		         count(*) FILTER (WHERE r.status = 'queued')::int AS queued
+		       FROM workflow_runs r
+		       LEFT JOIN workflow_run_wait_status ws ON ws.run_id = r.id
+		       WHERE r.host = h.name AND r.status IN `+activeStatuses+`) r
 		LEFT JOIN LATERAL (SELECT count(*)::int AS kills, max(at) AS last_at,
 		         string_agg(DISTINCT nullif(comm, ''), ', ') AS comms
 		       FROM oom_kills WHERE host = h.name

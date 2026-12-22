@@ -20,10 +20,11 @@ ORDER BY p.created_at DESC, p.id DESC LIMIT 50`
 // step each waits in, read from the run's own workflow version, and what it needs: signoff or reply.
 const ownerInputRunsSQL = `SELECT r.id, coalesce(nullif(r.task_summary, ''), r.title) AS title, r.status,
        CASE WHEN r.status = 'parked_signoff' OR v.definition->'steps'->r.step->>'kind' = 'signoff' THEN 'signoff' ELSE 'reply' END AS needs,
-       r.step, v.definition->'steps'->r.step->>'title' AS step_title, r.note, r.updated_at
+       r.step, v.definition->'steps'->r.step->>'title' AS step_title, r.note, r.updated_at, ws.fallback_notice
 FROM workflow_runs r
 JOIN workflow_versions v ON v.workflow_id = r.workflow_id AND v.version = r.version
-WHERE r.status IN ('waiting', 'parked_signoff')
+JOIN workflow_run_wait_status ws ON ws.run_id = r.id
+WHERE r.status IN ('waiting', 'parked_signoff') AND ws.needs_owner
 ORDER BY r.updated_at DESC, r.id DESC LIMIT 50`
 
 // ownerInputSchedulesSQL lists the workflow schedules waiting for the owner's approval: made or

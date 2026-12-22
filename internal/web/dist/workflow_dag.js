@@ -138,6 +138,7 @@
     "ask",
     "signoff",
     "secret",
+    "waiting_bot",
     "stalled",
     "waiting_dependency",
     "dependency_blocked",
@@ -289,6 +290,7 @@
     ask: { label: "Needs you", tone: "warn", rank: 0, legend: "Needs you" },
     signoff: { label: "Needs you · sign-off", tone: "warn", rank: 0, legend: "Needs you" },
     secret: { label: "Needs you · secret", tone: "warn", rank: 0, legend: "Needs you" },
+    waiting_bot: { label: "Waiting on bot", tone: "queue", rank: 6, legend: "Waiting on bot" },
     stalled: { label: "Stalled", tone: "error", rank: 1, legend: "Stalled" },
     dependency_blocked: { label: "Blocked on dependency", tone: "error", rank: 2, legend: "Blocked" },
     proposal: { label: "Pending approval", tone: "proposal", rank: 3, legend: "Proposal" },
@@ -579,7 +581,7 @@
       return { label: "Read & reply", href: nodeHref(n) + "#reply", primary: true };
     return { label: "Open run", href: nodeHref(n), primary: true };
   }
-  var TONE_LEGEND_ORDER = ["Needs you", "Stalled", "Blocked", "Proposal", "Running", "Queued", "Waiting on dep"];
+  var TONE_LEGEND_ORDER = ["Needs you", "Stalled", "Blocked", "Proposal", "Running", "Queued", "Waiting on bot", "Waiting on dep"];
   function mountDag(container, opts = {}) {
     const fetchSQL = opts.fetchSQL || defaultFetchSQL;
     const uid = String(++mounts);

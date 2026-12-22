@@ -133,7 +133,7 @@ export function primaryAction(n: DagNode): DagAction {
   return { label: "Open run", href: nodeHref(n), primary: true };
 }
 
-const TONE_LEGEND_ORDER = ["Needs you", "Stalled", "Blocked", "Proposal", "Running", "Queued", "Waiting on dep"];
+const TONE_LEGEND_ORDER = ["Needs you", "Stalled", "Blocked", "Proposal", "Running", "Queued", "Waiting on bot", "Waiting on dep"];
 
 export function mountDag(container: HTMLElement, opts: DagOptions = {}): DagController {
   const fetchSQL = opts.fetchSQL || defaultFetchSQL;

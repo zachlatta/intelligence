@@ -2133,6 +2133,15 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 		if askBlocked == "" && (len(secrets) > 0 || carriedSecrets > 0) {
 			askBlocked = "credential"
 		}
+		if ahead.Open && !OwnerOnlyBlockedBy(askBlocked) {
+			var prevBlocked string
+			if err := tx.QueryRow(ctx, `SELECT ask_blocked_by FROM workflow_runs WHERE id = $1`, r.ID).Scan(&prevBlocked); err != nil {
+				return "", err
+			}
+			if OwnerOnlyBlockedBy(prevBlocked) {
+				askBlocked = strings.ToLower(strings.TrimSpace(prevBlocked))
+			}
+		}
 		if _, err := tx.Exec(ctx, `UPDATE workflow_runs SET ask_blocked_by = $2, escalated_to_owner = false, escalated_reason = '' WHERE id = $1`, r.ID, askBlocked); err != nil {
 			return "", err
 		}
