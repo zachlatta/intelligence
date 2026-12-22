@@ -395,7 +395,7 @@ func createGoalTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, in Creat
 			return Goal{}, err
 		}
 	}
-	if thread == "" { // a thread of its own, so it holds up no chat
+	if thread == "" { // a thread of its own: it holds up no chat of a bot that runs several turns at once
 		if thread, err = openGoalThreadTx(ctx, tx, b, title, objective, criteria, createdBy, actorName, in.opened, now); err != nil {
 			return Goal{}, err
 		}
@@ -1048,8 +1048,8 @@ func (s *Store) handleGoalSlashCommand(ctx context.Context, tx pgx.Tx, account i
 			reply = fmt.Sprintf("Queued goal `%s` — **%s** (will start automatically after the active goal finishes). It works in [its own thread](%s).",
 				g.ID[:8], g.Title, threadURL(b, g.ThreadID))
 		} else {
-			reply = fmt.Sprintf("Started goal `%s` — **%s** (max %d rounds). Starting Round 1 in [its own thread](%s); you can keep chatting here.",
-				g.ID[:8], g.Title, g.MaxRounds, threadURL(b, g.ThreadID))
+			reply = fmt.Sprintf("Started goal `%s` — **%s** (max %d rounds). Starting Round 1 in [its own thread](%s)%s",
+				g.ID[:8], g.Title, g.MaxRounds, threadURL(b, g.ThreadID), chatDuringGoal(b))
 		}
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)

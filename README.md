@@ -5260,8 +5260,10 @@ containers and model groups:
   with `intelligence bot delegate --to <slug> --text ... --as-goal [--title ...] [--criteria ...]`.
 - **A thread of its own.** A goal gets a new thread, named after it, unless one is named when it is
   made (`threadId`): its rounds, progress and questions are there, and a reply there answers it.
-  The main chat gets one short line with a link when a goal starts, needs input, pauses or finishes, and
-  stays free to chat. A goal made before this keeps the thread it had. A bot works on one goal at a
+  The main chat gets one short line with a link when a goal starts, needs input, pauses or finishes.
+  It stays free to chat only for a bot that may run more than one turn at a time (`maxTurns` above 1,
+  and on the `paseo` runtime no repository: Lanes, above); for any other, the default, a message
+  there waits for the round at work, and the answer to `/goal` says so. A goal made before this keeps the thread it had. A bot works on one goal at a
   time; the others wait their turn.
 - **Checkpoints, mandatory self-audit and safety rails.** Each goal round runs as a `kind='goal'`
   turn (reusing the thread's warm session) and checkpoints via `intelligence bot goal checkpoint

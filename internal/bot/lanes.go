@@ -45,7 +45,23 @@ func (b Bot) turnsAtOnce() int {
 // oneAtATime: b's turns share one folder and never overlap. With a repository attached, its Paseo
 // turns would edit one checkout (a container turn has a clone of its own).
 func (b Bot) oneAtATime() bool {
-	return b.turnsAtOnce() == 1 || b.Runtime == RuntimePaseo && (b.Repo != "" || b.RepoURL != "")
+	return b.turnsAtOnce() == 1 || b.sharesCheckout()
+}
+
+func (b Bot) sharesCheckout() bool {
+	return b.Runtime == RuntimePaseo && (b.Repo != "" || b.RepoURL != "")
+}
+
+// chatDuringGoal ends the line that says b started a goal: whether its other threads answer
+// meanwhile, and if they could, how.
+func chatDuringGoal(b Bot) string {
+	switch {
+	case !b.oneAtATime():
+		return "; you can keep chatting here."
+	case b.sharesCheckout():
+		return ". Messages here wait for the round at work, as this bot's turns share one checkout."
+	}
+	return ". Messages here wait for the round at work; to chat meanwhile, let it run more turns at once: `intelligence bot update " + b.Slug + " --max-turns 3`."
 }
 
 // uncollectedLane is the condition on a finished turn (alias a, or "") whose own folder still holds
