@@ -19,6 +19,8 @@ export interface ScrollerOptions {
 export class Scroller {
   atEnd = true;
   private place: { key: string; top: number } | null = null;
+  // within a tall item, the block being read and its top: what is above it there may grow as well
+  private inner: { el: Element; top: number } | null = null;
   private lastTop = 0;
   private readonly observer: ResizeObserver | null;
 
@@ -37,13 +39,15 @@ export class Scroller {
       return;
     }
     if (!this.place) return;
-    const el = this.item(this.place.key);
+    const inner = this.inner?.el.isConnected ? this.inner : null;
+    const el = inner?.el ?? this.item(this.place.key);
     if (!el) {
       this.remember(); // what they read is gone: hold on to what is there now
       return;
     }
-    const off = this.topOf(el) - this.place.top;
+    const off = this.topOf(el) - (inner ?? this.place).top;
     if (Math.abs(off) >= 1) this.moveTo(this.box.scrollTop + off);
+    this.remember();
   }
 
   toEnd(): void {
@@ -60,6 +64,7 @@ export class Scroller {
     }
     this.setEnd(false);
     this.place = { key: p.key, top: p.top };
+    this.inner = null;
     this.settle();
   }
 
@@ -93,6 +98,7 @@ export class Scroller {
       this.setEnd(false);
     } else if (!this.atEnd && this.place) {
       this.place.top -= by;
+      if (this.inner) this.inner.top -= by;
       this.lastTop = this.box.scrollTop;
     }
   }
@@ -113,13 +119,19 @@ export class Scroller {
   /** remember notes the first item that reaches into view, and where its top is. */
   private remember(): void {
     if (this.atEnd) return;
-    for (const el of this.box.querySelectorAll<HTMLElement>("[data-key]")) {
+    const view = this.box.getBoundingClientRect().top;
+    const reaches = (el: Element): boolean => {
       const r = el.getBoundingClientRect();
-      const top = r.top - this.box.getBoundingClientRect().top;
-      if (top + r.height > 1) {
-        this.place = { key: el.dataset.key ?? "", top };
-        return;
-      }
+      return r.top + r.height - view > 1;
+    };
+    const item = [...this.box.querySelectorAll<HTMLElement>("[data-key]")].find(reaches);
+    if (!item) return;
+    this.place = { key: item.dataset.key ?? "", top: this.topOf(item) };
+    this.inner = null;
+    // cut by the top edge: look inside for the block there
+    for (let el: Element | undefined = item; el && this.topOf(el) < 0; ) {
+      el = [...el.children].find(reaches);
+      if (el) this.inner = { el, top: this.topOf(el) };
     }
   }
 
@@ -128,7 +140,7 @@ export class Scroller {
     return null;
   }
 
-  private topOf(el: HTMLElement): number {
+  private topOf(el: Element): number {
     return el.getBoundingClientRect().top - this.box.getBoundingClientRect().top;
   }
 }

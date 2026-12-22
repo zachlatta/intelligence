@@ -267,6 +267,7 @@ describe("in a page", () => {
     const box = document.createElement("div");
     const content = document.createElement("div");
     box.append(content);
+    document.body.append(box);
     let top = 0;
     const total = (): number => heights.reduce((a, b) => a + b, 0);
     const clamp = (v: number): number => Math.min(Math.max(0, v), Math.max(0, total() - 100));
@@ -311,6 +312,23 @@ describe("in a page", () => {
     expect(c.box.scrollTop).toBe(640);
     c.s.restore({ end: false, key: "gone", top: 0 });
     expect(c.s.atEnd).toBe(true);
+  });
+
+  test("within a long message too, what is read stays put when something above it grows", () => {
+    const c = chat([400, 200]);
+    const row = c.box.querySelector("[data-key=k0]") as HTMLElement;
+    let above = 50; // an image in the message, still loading
+    for (const at of [() => 0, () => above, () => above + 100]) {
+      const block = document.createElement("p");
+      block.getBoundingClientRect = () => ({ top: row.getBoundingClientRect().top + at(), height: 100 }) as DOMRect;
+      row.append(block);
+    }
+    c.s.settle();
+    c.scroll(170);
+    above = 90;
+    c.heights[0] = 440;
+    c.s.settle();
+    expect(c.box.scrollTop).toBe(210);
   });
 
   test("a scroll the page has not been told of yet is not undone", () => {

@@ -723,6 +723,9 @@ body.bots-next-body {
 #bots-next .shrink-0 {
   flex-shrink: 0;
 }
+#bots-next .grow {
+  flex-grow: 1;
+}
 #bots-next .-translate-x-1\/2 {
   --tw-translate-x: calc(calc(1 / 2 * 100%) * -1);
   translate: var(--tw-translate-x) var(--tw-translate-y);
