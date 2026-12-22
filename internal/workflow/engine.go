@@ -1685,7 +1685,7 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 		}
 		at := e.Now()
 		waiting := strings.TrimSpace(m.WaitingOn)
-		if r.Status == Waiting || r.Status == ParkedSignoff || (r.Step >= 0 && r.Step < len(r.Def.Steps) && r.Def.Steps[r.Step].Kind == KindSignoff) {
+		if waitsOnPerson(r) {
 			target, err := e.runWaitTargetTx(ctx, tx, r)
 			if err != nil {
 				return "", err

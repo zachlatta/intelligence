@@ -12,7 +12,6 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/bot"
 	"github.com/zachlatta/intelligence/internal/dbtest"
-	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 // setupBotWithSession creates a bot (slug, name), starts a turn on host-1, requests and approves
@@ -688,4 +687,40 @@ func TestBotOwnedRunOtherSurfaces(t *testing.T) {
 	}
 }
 
-var _ = workflow.Waiting
+// TestBotOwnedRunSweepKeepsReportedWait: refreshing who bot-owned runs wait on (the periodic sweep,
+// a bot's pause) leaves alone what a running run's orchestrator reported it waits on, which the
+// stall watchdog and the wake of claim waiters read; and a run that waits on no one has no notice
+// that its bot has not answered.
+func TestBotOwnedRunSweepKeepsReportedWait(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	host := sendReport(t, h, wfReport())
+	key1 := keyOf(t, h, "host-1")
+	wf := agentTokenSignoffWorkflow(t, h, "/w/app")
+	_, turn, _ := setupBotWithSession(t, h, key1, "sweep-bot", "Sweep Bot", wf, []string{"approve", "deny", "input", "launch"}, "7d")
+	runID := launchBotRun(t, h, key1, turn, wf, "Synthetic sweep task", "idem-sweep")
+	succeed(t, host, host.command(), `{"workspaceId":"w-orch","agentId":"orch-1"}`)
+	if code, msg := move(t, h, key1, runID, map[string]string{"move": "status", "now": "Waiting for review.", "waitingOn": "reviewer"}); code != http.StatusOK {
+		t.Fatalf("status = %d %s", code, msg)
+	}
+
+	if err := h.(*testServer).srv.wf.ReconcileBotWaitFallbacks(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := readActivityWaitingOn(t, d, runID); got != "reviewer" {
+		t.Errorf("activity_waiting_on after the sweep = %q, want reviewer", got)
+	}
+	if rec := call(t, h, http.MethodPut, "/api/bots/sweep-bot", `{"status":"paused"}`, sameOriginFetch); rec.Code != http.StatusOK {
+		t.Fatalf("pause bot = %d %s", rec.Code, rec.Body)
+	}
+	if got := readActivityWaitingOn(t, d, runID); got != "reviewer" {
+		t.Errorf("activity_waiting_on after the bot's pause = %q, want reviewer", got)
+	}
+	code, res := sqlPost(t, h, q(`SELECT waiting_on, needs_owner, fallback_reason, fallback_notice FROM workflow_run_wait_status WHERE run_id = `+sqlString(runID)))
+	if code != http.StatusOK || len(res.Rows) != 1 {
+		t.Fatalf("workflow_run_wait_status = %d %+v", code, res.Rows)
+	}
+	if r := res.Rows[0]; r[0] != "reviewer" || r[1] != false || r[2] != "" || r[3] != "" {
+		t.Errorf("running run's wait status = %+v, want reviewer, false and no fallback", r)
+	}
+}

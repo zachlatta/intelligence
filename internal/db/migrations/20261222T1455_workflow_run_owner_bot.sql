@@ -97,8 +97,8 @@ SELECT run_id,
        bot_name,
        waited_since,
        escalated,
-       fallback_reason,
-       CASE fallback_reason
+       CASE WHEN is_waiting THEN fallback_reason ELSE '' END AS fallback_reason,
+       CASE CASE WHEN is_waiting THEN fallback_reason ELSE '' END
            WHEN 'deleted' THEN bot_name || ' has not answered (bot is deleted)'
            WHEN 'paused' THEN bot_name || ' has not answered (bot is paused)'
            WHEN 'no_session' THEN bot_name || ' has not answered (no active session that can answer this run)'
@@ -107,7 +107,7 @@ SELECT run_id,
        END AS fallback_notice,
        (is_waiting AND (NOT has_bot_owner OR escalated OR fallback_reason <> '')) AS needs_owner,
        CASE
-           WHEN is_waiting OR (status IN ('running', 'stalled') AND is_signoff) THEN
+           WHEN is_waiting OR (status IN ('running', 'stalled') AND is_signoff AND activity_waiting_on <> 'model quota') THEN
                CASE
                    WHEN NOT has_bot_owner OR escalated OR fallback_reason <> '' THEN 'Zach'
                    ELSE bot_name

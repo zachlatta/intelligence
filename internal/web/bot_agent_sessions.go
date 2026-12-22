@@ -14,7 +14,7 @@ import (
 // Bot agent sessions (README, Bots: Agent sessions; workflow/bot_agent_sessions.go). A bot's
 // running turn asks the owner for an agent session, reads where it stands and gives it up
 // (/api/bot-turns/{id}/agent-session), and, once the owner approves it on /agent-tokens, acts on
-// runs with it: approve, deny, reply and input (/api/bot-turns/{id}/runs/{run}/{action}) and
+// runs with it: approve, deny, reply, input and escalate (/api/bot-turns/{id}/runs/{run}/{action}) and
 // launch (/api/bot-turns/{id}/workflows/{workflow}/runs). The server finds the bot from the turn
 // and its session from the bot: the caller names neither, and no token is ever sent. The run
 // routes are the agent token routes' own handlers, with the bot as the agent (bot:<slug>) and
@@ -184,7 +184,7 @@ func (a *app) actAsBot(acct accounts.Account, host, pathID string, h func(workfl
 }
 
 // botSessionRunAction: POST /api/bot-turns/{id}/runs/{run}/{action} {"text"}: approve, deny,
-// reply or input on run {run} (an id or a prefix of one) with the bot's session, as
+// reply, input or escalate on run {run} (an id or a prefix of one) with the bot's session, as
 // /api/agent-token/runs/{id}/{action} does with a token.
 func (a *app) botSessionRunAction(acct accounts.Account, host string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {

@@ -3,6 +3,7 @@ package workflow
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -103,7 +104,6 @@ type RunWaitParams struct {
 	AccountID        int64 // 0 when querying through an account's RLS reader pool
 	RunID            string
 	WorkflowID       string
-	Status           string
 	Repo             string
 	RepoURL          string
 	IsSignoff        bool
@@ -293,7 +293,6 @@ func (e *Engine) runWaitTargetTx(ctx context.Context, tx pgx.Tx, r run) (RunWait
 		AccountID:        r.Account,
 		RunID:            r.ID,
 		WorkflowID:       r.WorkflowID,
-		Status:           r.Status,
 		Repo:             r.Repo,
 		RepoURL:          repoURL,
 		IsSignoff:        isSignoff,
@@ -386,84 +385,87 @@ func (e *Engine) escalateWithAgentToken(ctx context.Context, t AgentToken, runID
 	return nil
 }
 
+// waitsOnPerson reports whether r, live, waits on Zach or its owning bot: it is on an ask, parked
+// for sign-off or at a sign-off step.
+func waitsOnPerson(r run) bool {
+	return r.Status == Waiting || r.Status == ParkedSignoff ||
+		(r.Step >= 0 && r.Step < len(r.Def.Steps) && r.Def.Steps[r.Step].Kind == KindSignoff)
+}
+
+// botOwnedLive selects the bot-owned runs whose wait target may change without a move of theirs.
+const botOwnedLive = `SELECT id::text FROM workflow_runs
+	WHERE (owner_bot_id IS NOT NULL OR owner_bot_slug <> '')
+	  AND status IN ('waiting', 'parked_signoff', 'running', 'stalled')`
+
 // ReconcileBotWaitFallbacks refreshes workflow_runs.activity_waiting_on for live bot-owned runs
 // whose effective wait target changed (for example after 12 hours, or when a bot is deleted,
 // paused, or loses its active session).
 func (e *Engine) ReconcileBotWaitFallbacks(ctx context.Context) error {
-	rows, err := e.p.Query(ctx, `SELECT id::text FROM workflow_runs
-		WHERE (owner_bot_id IS NOT NULL OR owner_bot_slug <> '')
-		  AND status IN ('waiting', 'parked_signoff', 'running', 'stalled')`)
-	if err != nil {
-		return err
-	}
-	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
-	if err != nil || len(ids) == 0 {
-		return err
-	}
-	return pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
-		return e.refreshRunWaitingOnIDsTx(ctx, tx, ids)
-	})
+	return e.refreshRunsWaitingOn(ctx, botOwnedLive+" ORDER BY id")
 }
 
-// RefreshBotWaitingRuns updates workflow_runs.activity_waiting_on for live runs owned by botID
-// (or matching slug/id) after a bot state change (pause, resume, delete) or session change.
+// RefreshBotWaitingRuns updates workflow_runs.activity_waiting_on for live runs owned by the bot
+// botRef names (its id or slug) after a bot state change (pause, resume, delete).
 func (e *Engine) RefreshBotWaitingRuns(ctx context.Context, account int64, botRef string) error {
-	botRef = strings.TrimSpace(botRef)
-	if botRef == "" {
-		return nil
-	}
-	return pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
-		var rows pgx.Rows
-		var err error
-		if uuidRe.MatchString(botRef) {
-			rows, err = tx.Query(ctx, `SELECT id::text FROM workflow_runs
-				WHERE account_id = $1 AND owner_bot_id = $2::uuid
-				  AND status IN ('waiting', 'parked_signoff', 'running', 'stalled')`, account, botRef)
-		} else {
-			rows, err = tx.Query(ctx, `SELECT id::text FROM workflow_runs
-				WHERE account_id = $1 AND owner_bot_slug = $2
-				  AND status IN ('waiting', 'parked_signoff', 'running', 'stalled')`, account, botRef)
-		}
-		if err != nil {
-			return err
-		}
-		ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
-		if err != nil || len(ids) == 0 {
-			return err
-		}
-		return e.refreshRunWaitingOnIDsTx(ctx, tx, ids)
-	})
+	return e.refreshRunsWaitingOn(ctx, botOwnedLive+` AND account_id = $1 AND (owner_bot_id::text = $2 OR owner_bot_slug = $2) ORDER BY id`,
+		account, strings.TrimSpace(botRef))
 }
 
-func (e *Engine) refreshBotWaitingRunsTx(ctx context.Context, tx pgx.Tx, account int64, botID string) error {
-	if !uuidRe.MatchString(botID) {
-		return nil
-	}
-	rows, err := tx.Query(ctx, `SELECT id::text FROM workflow_runs
-		WHERE account_id = $1 AND owner_bot_id = $2::uuid
-		  AND status IN ('waiting', 'parked_signoff', 'running', 'stalled')`, account, botID)
+// refreshRunsWaitingOn refreshes each run query selects in a transaction of its own, so one that
+// fails holds up no other.
+func (e *Engine) refreshRunsWaitingOn(ctx context.Context, query string, args ...any) error {
+	rows, err := e.p.Query(ctx, query, args...)
 	if err != nil {
 		return err
 	}
 	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
-	if err != nil || len(ids) == 0 {
+	if err != nil {
 		return err
 	}
-	return e.refreshRunWaitingOnIDsTx(ctx, tx, ids)
+	var failures []error
+	for _, id := range ids {
+		if err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error { return e.refreshWaitingOnTx(ctx, tx, id) }); err != nil {
+			failures = append(failures, fmt.Errorf("run %s: %w", id, err))
+		}
+	}
+	return errors.Join(failures...)
 }
 
-func (e *Engine) refreshRunWaitingOnIDsTx(ctx context.Context, tx pgx.Tx, ids []string) error {
+// refreshBotWaitingRunsTx is RefreshBotWaitingRuns inside tx, which ends the bot's session.
+func (e *Engine) refreshBotWaitingRunsTx(ctx context.Context, tx pgx.Tx, account int64, botID string) error {
+	rows, err := tx.Query(ctx, botOwnedLive+` AND account_id = $1 AND owner_bot_id::text = $2 ORDER BY id`, account, botID)
+	if err != nil {
+		return err
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return err
+	}
 	for _, id := range ids {
-		r, err := scanRun(tx.QueryRow(ctx, runSelect+"WHERE r.id = $1 FOR UPDATE OF r", id))
-		if errors.Is(err, ErrNotFound) {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		if err := e.refreshActivity(ctx, tx, r); err != nil {
+		if err := e.refreshWaitingOnTx(ctx, tx, id); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// refreshWaitingOnTx records who run id waits on now, if it waits on a person. It leaves any other
+// wait alone: what a running run's orchestrator reported, or model quota. A run locked by a move is
+// skipped (the move records its own wait, and the next sweep catches the rest), so refreshing
+// several runs in one transaction cannot deadlock.
+func (e *Engine) refreshWaitingOnTx(ctx context.Context, tx pgx.Tx, id string) error {
+	r, err := scanRun(tx.QueryRow(ctx, runSelect+`WHERE r.id = $1 AND r.status IN ('waiting', 'parked_signoff', 'running', 'stalled') FOR UPDATE OF r SKIP LOCKED`, id))
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
+	if err != nil || !waitsOnPerson(r) {
+		return err
+	}
+	target, err := e.runWaitTargetTx(ctx, tx, r)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `UPDATE workflow_runs SET activity_waiting_on = $2
+		WHERE id = $1 AND activity_waiting_on NOT IN ($2, $3)`, r.ID, target.WaitingOn, ModelQuotaWaitingOn)
+	return err
 }

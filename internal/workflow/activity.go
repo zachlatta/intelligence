@@ -158,7 +158,7 @@ func (e *Engine) refreshActivity(ctx context.Context, tx pgx.Tx, r run) error {
 	}
 	live := r.Status == Running || r.Status == Waiting || r.Status == ParkedSignoff || r.Status == Stalled
 	waiting := ""
-	if live && (r.Status == Waiting || r.Status == ParkedSignoff || (r.Step >= 0 && r.Step < len(r.Def.Steps) && r.Def.Steps[r.Step].Kind == KindSignoff)) {
+	if live && waitsOnPerson(r) {
 		target, err := e.runWaitTargetTx(ctx, tx, r)
 		if err != nil {
 			return err

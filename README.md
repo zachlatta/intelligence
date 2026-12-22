@@ -65,7 +65,7 @@ One binary, with these commands:
   `message`, `file put|rm` and `routine create|run|test-gate` act with an agent approval token; `reply`,
   `quiet`, `notify`, `file ls|read|write|rm|search`, `routine ls|create|update|pause|resume|rm`,
   `done`, `fail`, `session request|status|revoke`,
-  `runs approve|deny|reply|input|launch` and `proposals approve|reject|edit|withdraw` take `--turn <id>` and act, with the host's key, only
+  `runs approve|deny|reply|input|escalate|launch` and `proposals approve|reject|edit|withdraw` take `--turn <id>` and act, with the host's key, only
   for the bot turn this host runs (`session`, `runs` and `proposals` with the bot's agent session: Bots, Agent
   sessions, below).
 - `intelligence hosts intermittent <host> on|off`: marks one of the account's hosts as one that
@@ -1848,7 +1848,7 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   /api/v2/run-credentials/git-credential`, with the run credential and the container id added) and
   this run's own `/api/workflow-runs/{id}/(moves|suggestions|answers|answer-resolution|secrets/fetch)`,
   with the host key added host-side. A container bot turn's socket forwards only its own turn's
-  `/v2/bot-turns/{id}/(reply|quiet|notify|files|done|fail|agent-session)`, `.../runs/<run>/(approve|deny|reply|input)`
+  `/v2/bot-turns/{id}/(reply|quiet|notify|files|done|fail|agent-session)`, `.../runs/<run>/(approve|deny|reply|input|escalate)`
   and `.../workflows/<id>/runs`, with the run credential and the container id added too, and of the
   agent's headers only `Accept`, `X-Paseo-Agent-Id` and `Idempotency-Key` (Bots, V2 container turns
   and Agent sessions).
@@ -3776,7 +3776,8 @@ The **workflow map** draws all of it at once: every unfinished run (`waiting_dep
 `dependency_blocked`, `queued`, `finding_project`, `starting`, `running`, `waiting`, `stalled`) and
 pending run proposal as a node, and every dependency edge into one. Two views hold it:
 `workflow_graph_nodes` (`kind` `run` or `proposal`, `id`, `status`, a display `state` — `running`,
-`starting`, `queued`, `ask`, `signoff`, `secret`, `stalled`, `waiting_dependency`,
+`starting`, `queued`, `ask`, `signoff`, `secret`, `waiting_bot` (waiting on the bot that owns it,
+not on Zach: Bot-owned runs), `stalled`, `waiting_dependency`,
 `dependency_blocked` or `proposal` — title, workflow, host, repository, step, step count and title,
 `ask_kind`, queue reason and position, activity, the start of its note and error, and its
 summary) and
@@ -5477,7 +5478,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `GET /api/bot-turns/{id}/routines`, `POST` `{"op": "list"\|"create"\|"update"\|"delete", ...}` | the turn's host | its own bot's routines (created active at once, no approval) |
 | `POST /api/bot-turns/{id}/done` `{"summary"?}`, `.../fail` `{"error"}` | the turn's host | end the turn; a routine's failures count toward its pause |
 | `GET /api/bot-turns/{id}/agent-session`, `POST` `{"op": "request"\|"status"\|"revoke", ...}` | the turn's host | its bot's agent session: ask the owner for one (201 `{"id", "status": "pending", "approvalURL"}`; 409 while one waits), where it stands, give it up (Agent sessions, below) |
-| `POST /api/bot-turns/{id}/runs/{run}/{action}` `{"text"?}` | the turn's host | approve, deny, reply or input on a run (id or prefix) with its bot's live session (401 without one) |
+| `POST /api/bot-turns/{id}/runs/{run}/{action}` `{"text"?}` | the turn's host | approve, deny, reply, input or escalate (send its ask or sign-off to the owner, `text` saying why) on a run (id or prefix) with its bot's live session (401 without one) |
 | `POST /api/bot-turns/{id}/workflows/{workflow}/runs` `{"input", "repo"?}` + `Idempotency-Key` | the turn's host | launch a run with its bot's live session (201, or 200 for a retry) |
 
 **Pages** (`internal/web/bots_pages.go`, `bots.html`, `ts/bots.ts` and `ts/bots/`), read through
@@ -5629,7 +5630,7 @@ grants, across turns, with no token to keep:
   session revokes its earlier live one; approving with `create` is refused; an archived bot's is
   refused (409).
 - **Using it.** Only the bot's own running turns use it: `intelligence bot runs
-  approve|deny|reply|input --run <id or prefix> [--text ...]` and `intelligence bot runs launch
+  approve|deny|reply|input|escalate --run <id or prefix> [--text ...]` and `intelligence bot runs launch
   --workflow <id> --input ... [--repo <r>]`, plus `intelligence bot proposals
   approve|reject|edit|withdraw --proposal <id or prefix> [--why ...]` (the bot-turn routes above, the agent token routes'
   own handlers and checks: scope, actions, launch repositories, sign-off rules, proposal self-approval
@@ -5656,6 +5657,9 @@ grants, across turns, with no token to keep:
   runs escalate`) still go to Zach. As a safety fallback so no run is ever lost, a bot-owned run
   returns to Zach's Needs you list (saying which bot has not answered) if it has waited more than
   12 hours, or if its bot is deleted, paused, or has no active session that can answer the run.
+  The `workflow_run_wait_status` view says for every run who it waits on now (`waiting_on`), whether
+  that is Zach (`needs_owner`), and why a bot's run came back to them (`fallback_reason`,
+  `fallback_notice`); the stall watchdog's sweep keeps the stored `activity_waiting_on` in step.
 - **Ending.** It ends when it expires, when the owner revokes it on Agent tokens, when the bot
   gives it up (`intelligence bot session revoke`, which also withdraws a waiting request), or when
   the bot is archived (its live session revoked and a waiting request denied in the same
@@ -5682,7 +5686,7 @@ table and run page. `workflow_runs.activity_eta_estimated` distinguishes them fr
 
 Use `status --now 'Waiting for review' --waiting-on reviewer` for an external wait.
 `activity_waiting_on` records who holds it up, and replaces the ETA on both pages. Sign-off
-steps and runs waiting for a reply show “waiting on Zach”. Step changes and replies recompute server estimates; agent-provided ETAs survive transitions.
+steps and runs waiting for a reply show “waiting on Zach”, or the bot that owns the run (Bot-owned runs). Step changes and replies recompute server estimates; agent-provided ETAs survive transitions.
 The `workflow_run_activity` view is the display projection used by the pages and SQL clients:
 it hides completion times during waits and invalidates expired server estimates. Stored ETAs
 remain readable in `workflow_runs`, including agent ETAs held through a human wait.
@@ -6070,7 +6074,8 @@ ping on its stream) for 10 minutes, counted from no earlier than the server's ow
 that was down itself does not alert on every host. A silent host gets one row in
 `host_silence_alerts`: when it was last heard from, the active runs it holds up by kind (`queued`,
 `finding_project`, `starting`, `running`, `waiting`, `parked_signoff` or `stalled`; there may be
-none), the bots pinned to it (`pinned_bots`, from `bots.host`), and the OOM kills
+none; `waiting_runs` counts those waiting on Zach, sign-offs included, and `bot_waiting_runs` those
+waiting on the bot that owns them), the bots pinned to it (`pinned_bots`, from `bots.host`), and the OOM kills
 its probe last recorded (`oom_kills`: those in the hour up to its latest, however old, since a
 wedged host's probe often cannot upload until it is back). Hosts that go away on purpose never
 alert: one that comes and goes (`hosts.intermittent`, above), an archived one (`hosts.archived_at`,

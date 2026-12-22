@@ -186,7 +186,6 @@ func readWaitingRuns(ctx context.Context, p *pgxpool.Pool, now time.Time) ([]wai
 		target, err := workflow.EvaluateRunWaitTarget(ctx, p, workflow.RunWaitParams{
 			RunID:            r.ID,
 			WorkflowID:       r.WorkflowID,
-			Status:           r.Status,
 			Repo:             r.Repo,
 			RepoURL:          r.RepoURL,
 			IsSignoff:        isSignoff,

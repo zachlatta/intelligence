@@ -279,8 +279,9 @@ token to keep, and you never ask for create.
 - ` + "`intelligence bot session status`" + `: whether you have one, what it allows and until when
 - ` + "`intelligence bot session request --actions approve,deny,input[,launch] (--workflow <id>... | --scope all | --repo <r> | --run <id>) [--ttl 7d] --reason <why>`" + `:
   ask once (launch needs --workflow), then send the owner the approval link it prints and wait for their approval
-- ` + "`intelligence bot runs approve|deny|reply|input --run <id or prefix> [--text <text>|@<file>|-]`" + `: decide on a waiting
-  run, or send a live one more input
+- ` + "`intelligence bot runs approve|deny|reply|input|escalate --run <id or prefix> [--text <text>|@<file>|-]`" + `: decide on a waiting
+  run, or send a live one more input. Runs you start or propose wait on you, not the owner: answer them, and escalate
+  (with why) one that only the owner can decide
 - ` + "`intelligence bot runs launch --workflow <id> --input <text>|@<file>|- [--repo <repo>]`" + `: start a run (retrying is safe)
 - ` + "`intelligence bot proposals approve|reject|edit|withdraw --proposal <id or prefix> [--why <text>|@<file>|-]`" + `: manage
   pending proposals in scope (within the proposal permissions the owner granted; never approves your own or edited proposals)

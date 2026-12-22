@@ -22,7 +22,7 @@ func TestPromptTellsTheBotAboutItsAgentSession(t *testing.T) {
 		"intelligence bot routine ls|create|update|pause|resume|rm",
 		"intelligence bot session request",
 		"intelligence bot session status",
-		"intelligence bot runs approve|deny|reply|input",
+		"intelligence bot runs approve|deny|reply|input|escalate",
 		"intelligence bot runs launch",
 		"approval link",
 		"never ask for create",

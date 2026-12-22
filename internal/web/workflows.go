@@ -1651,7 +1651,6 @@ func runPage(cfg Config, v viewer) http.HandlerFunc {
 			waitTarget, err = workflow.EvaluateRunWaitTarget(ctx, v.pool, workflow.RunWaitParams{
 				RunID:            run.ID,
 				WorkflowID:       run.WorkflowID,
-				Status:           run.Status,
 				Repo:             run.Repo,
 				RepoURL:          run.RepoURL,
 				IsSignoff:        isSignoff,

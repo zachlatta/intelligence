@@ -1,5 +1,13 @@
 [
   {
+    "id": "bot-owned-runs",
+    "released": "2026-12-22",
+    "title": "Runs a bot starts wait on the bot, not on you",
+    "summary": "When a bot starts or proposes a workflow run, its questions and sign-offs now go to that bot. Workflows (/workflows) shows the run as waiting on the bot by name, and it stays out of Needs you and your notifications; you can still open it and answer. It comes to you when it needs a credential, money, or a destructive or security decision, when the bot escalates it, or when the bot has not answered: after 12 hours, or at once if the bot is paused, deleted or has no session that can answer.",
+    "media": "bot-owned-runs.png",
+    "mediaAlt": "The Workflows page on a local instance with throwaway data: Needs you has one card, Draft the release notes, saying Release Bot has not answered (bot is paused), and the workflow map counts one run that needs you and one waiting on a bot."
+  },
+  {
     "id": "bot-start-retries",
     "released": "2026-12-22",
     "title": "Bots: messages and jobs that cannot start are retried, not lost",
