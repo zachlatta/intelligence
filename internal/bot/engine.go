@@ -47,6 +47,13 @@ const (
 // ErrNoHost: no host of the account can run the bot's turn now; it stays queued.
 var ErrNoHost = &Error{Status: 503, Msg: "no connected host of this account can run the bot's turn"}
 
+// How the errors of a turn that no always-on connected host can run begin, before the fixed model or
+// the model group's name; the chat tells them apart by these (web.botStartReason).
+const (
+	NoHostForModel = "no always-on connected host can run the bot's model "
+	NoHostForGroup = NoHostForModel + "group "
+)
+
 // ErrContainerV2: the container runtime does not run bots yet.
 var ErrContainerV2 = &Error{Status: 501, Msg: "container runtime for bots is wired in V2"}
 
@@ -200,14 +207,14 @@ func (p PaseoLauncher) placeTurn(ctx context.Context, tx pgx.Tx, s StartSpec) (s
 			return capable[0], s.pickModel(ctx, tx, capable[0], true)
 		}
 	}
-	msg := "no always-on connected host can run the bot's "
-	switch model := "model " + s.Args.Provider + "/" + s.Args.Model; {
+	var msg string
+	switch model := s.Args.Provider + "/" + s.Args.Model; {
 	case s.PickModel == nil:
-		msg += model + ": choose another model for the bot, or connect a host that has it"
+		msg = NoHostForModel + model + ": choose another model for the bot, or connect a host that has it"
 	case fixed:
-		msg += fmt.Sprintf("model group %q or its fixed %s: %s", s.ModelGroup, model, strings.Join(whys, " "))
+		msg = NoHostForGroup + fmt.Sprintf("%q or its fixed model %s: %s", s.ModelGroup, model, strings.Join(whys, " "))
 	default:
-		msg += fmt.Sprintf("model group %q: %s", s.ModelGroup, strings.Join(whys, " "))
+		msg = NoHostForGroup + fmt.Sprintf("%q: %s", s.ModelGroup, strings.Join(whys, " "))
 	}
 	return "", &Error{Status: 409, Msg: msg}
 }

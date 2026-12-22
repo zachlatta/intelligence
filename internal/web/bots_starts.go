@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/bot"
 )
 
 // botStartsShown is how many of a thread's turns that could not start its chat shows, newest first.
@@ -76,6 +78,10 @@ func botStartReason(detail string) string {
 	switch {
 	case d == "":
 		return "it could not start"
+	case has(strings.ToLower(bot.NoHostForGroup)): // before NoHostForModel, which it begins with
+		return "no always-on connected computer can run its model group"
+	case has(strings.ToLower(bot.NoHostForModel)):
+		return "no always-on connected computer can run its model"
 	case has("no connected host"):
 		return "no computer was connected to run it"
 	case has("no eligible model", "model group", "unknown provider", "model or thinking unavailable"):
