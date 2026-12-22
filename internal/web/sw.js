@@ -45,6 +45,20 @@ function pushActions(raw) {
     .map((a) => ({ action: a.action, title: a.title, url: a.url }));
 }
 
+// goneTo asks an open Bots window (ts/bots_next/engine.ts) to go to a Bots path itself, which keeps
+// what is on it, and says whether it did. A window's url may be where it was loaded, not where it
+// has gone to since, so it cannot be asked of the browser.
+function goneTo(client, path) {
+  const isBots = (p) => /^\/bots(\/|$)/.test(p);
+  if (!isBots(path.split(/[?#]/)[0]) || !isBots(new URL(client.url).pathname) || !client.postMessage) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const channel = new MessageChannel();
+    channel.port1.onmessage = () => resolve(true);
+    setTimeout(() => resolve(false), 1000);
+    client.postMessage({ type: "open", path }, [channel.port2]);
+  });
+}
+
 // openPath focuses an open Intelligence window on path, or opens one.
 function openPath(raw) {
   const path = typeof raw === "string" && raw.startsWith("/") && !raw.startsWith("//") ? raw : "/";
@@ -52,12 +66,14 @@ function openPath(raw) {
   return self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((list) => {
     for (const client of list) {
       if (client.url.startsWith(self.location.origin) && "focus" in client) {
-        return client.focus().then((focused) => {
-          if (focused && "navigate" in focused && focused.url !== target) {
-            return focused.navigate(target);
-          }
-          return focused;
-        });
+        return client.focus().then((focused) =>
+          goneTo(focused || client, path).then((there) => {
+            if (!there && focused && "navigate" in focused && focused.url !== target) {
+              return focused.navigate(target);
+            }
+            return focused;
+          })
+        );
       }
     }
     if (self.clients.openWindow) {

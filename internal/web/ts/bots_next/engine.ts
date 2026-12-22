@@ -16,7 +16,7 @@ import { sqlLiteral } from "../bots/logic";
 import { applyEvent, emptyThread, lastMessageId, threadCancelTarget, type OutMessage, type ThreadState } from "./chatstate";
 import { browserStore, Drafts, ScrollPlaces, type Draft, type KeyValue } from "./memory";
 import { Outbox, type SendFile } from "./outbox";
-import { Router, type Route } from "./router";
+import { BASE, parseRoute, Router, type Route } from "./router";
 import { Store } from "./store";
 import { openLive, type Live } from "./stream";
 import { Tab, type Locks } from "./tabs";
@@ -136,10 +136,23 @@ export class Engine {
       this.places.save();
       this.tab.hidden();
     });
+    if (navigator.serviceWorker) this.listen(navigator.serviceWorker, "message", (e) => this.asked(e as MessageEvent));
     const watch = setInterval(() => this.awake(), this.boot.pingMs);
     this.cleanups.push(() => clearInterval(watch));
     this.routed();
     void this.adopt().catch(() => {}); // it stays where it is, for the next tab
+  }
+
+  /** asked goes where sw.js says a tapped notification leads, and answers once there; it cannot to a bot it does not know. */
+  private asked(e: MessageEvent): void {
+    const d = e.data as { type?: string; path?: string } | null;
+    if (d?.type !== "open" || !d.path) return;
+    const url = new URL(d.path, location.origin);
+    if (url.origin !== location.origin || (url.pathname !== BASE && !url.pathname.startsWith(`${BASE}/`))) return;
+    const to = parseRoute(url);
+    if (to.bot && !this.botOf(to.bot)) return;
+    this.router.go(to);
+    e.ports[0]?.postMessage(true);
   }
 
   /** adopt takes over what tabs that are closed had not sent, and the drafts in them. */

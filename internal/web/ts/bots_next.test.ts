@@ -8,7 +8,7 @@ import { Engine } from "./bots_next/engine.ts";
 import { patchHTML } from "./bots_next/html.ts";
 import { Drafts, ScrollPlaces, type Draft, type KeyValue } from "./bots_next/memory.ts";
 import { Outbox, withFiles, type OutboxDeps } from "./bots_next/outbox.ts";
-import { parseRoute, routeURL, Router } from "./bots_next/router.ts";
+import { BASE, parseRoute, routeURL, Router } from "./bots_next/router.ts";
 import { groups, preview } from "./bots_next/roster.tsx";
 import { INACTIVE_MS, Scroller } from "./bots_next/scroll.ts";
 import { Tab, type Locks } from "./bots_next/tabs.ts";
@@ -595,6 +595,8 @@ describe("in a page", () => {
     const realFetch = globalThis.fetch;
     const posts: string[] = [];
     let focused = true;
+    const worker = document.createElement("i"); // any event target of this window's
+    Object.defineProperty(navigator, "serviceWorker", { value: worker, configurable: true });
     document.hasFocus = () => focused;
     globalThis.fetch = (async (url: string) => (posts.push(String(url)), new Response(JSON.stringify({ columns: [], rows: [] }), { headers: { "Content-Type": "application/json" } }))) as unknown as typeof fetch;
     const row = { id: "b1", slug: "chief", name: "Chief", archived: false, defaultThreadId: "th-1" } as BotRosterRow;
@@ -642,6 +644,15 @@ describe("in a page", () => {
       expect(engine.store.get().threads["th-1"]?.starts.map((x) => x.turnId)).toEqual(["a b"]);
       expect(await engine.retryTurn("b1", "a b")).toBe(true);
       expect(posts[posts.length - 1]).toBe("/api/bots/b1/turns/a%20b/retry");
+      // sw.js asks it to go where a tapped notification leads; it answers once there
+      const answered: string[] = [];
+      const ask = (path: string): void => {
+        worker.dispatchEvent(Object.assign(new Event("message"), { data: { type: "open", path }, ports: [{ postMessage: () => answered.push(path) }] }));
+      };
+      ask(`${BASE}/chief?thread=th-2`);
+      expect([engine.router.route.bot, engine.router.route.thread]).toEqual(["chief", "th-2"]);
+      for (const path of [`${BASE}/a-new-bot`, "/hosts", "https://example.org/bots"]) ask(path); // not here: the page is loaded
+      expect(answered).toEqual([`${BASE}/chief?thread=th-2`]);
       await settle();
     } finally {
       engine.stop();

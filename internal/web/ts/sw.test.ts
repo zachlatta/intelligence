@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 
 type Listener = (event: any) => void;
 
-function loadWorker(opts: { preload?: boolean; fetch?: (req: unknown) => Promise<unknown> } = {}) {
+function loadWorker(opts: { windows?: unknown[]; opened?: string[]; preload?: boolean; fetch?: (req: unknown) => Promise<unknown> } = {}) {
   const listeners: Record<string, Listener> = {};
   const enabled: boolean[] = [];
   const self: any = {
@@ -17,7 +17,12 @@ function loadWorker(opts: { preload?: boolean; fetch?: (req: unknown) => Promise
       listeners[type] = fn;
     },
     skipWaiting: () => {},
-    clients: { claim: () => Promise.resolve() },
+    location: { origin: "https://intelligence.test" },
+    clients: {
+      claim: () => Promise.resolve(),
+      matchAll: () => Promise.resolve(opts.windows ?? []),
+      openWindow: (url: string) => { opts.opened?.push(url); return Promise.resolve(); },
+    },
     registration: opts.preload === false ? {} : {
       navigationPreload: { enable: () => { enabled.push(true); return Promise.resolve(); } },
     },
@@ -98,5 +103,52 @@ describe("service worker navigations", () => {
     let answered = false;
     w.on("fetch")({ request: { mode: "cors" }, respondWith: () => { answered = true; } });
     expect(answered).toBe(false);
+  });
+});
+
+describe("a tapped notification", () => {
+  const origin = "https://intelligence.test";
+  // an open window: answers says whether its page goes to the path itself, as the Bots app does
+  const open = (url: string, answers: boolean) => {
+    const w = {
+      url: origin + url, asked: [] as string[], navigated: [] as string[],
+      focus: () => Promise.resolve(w),
+      navigate: (to: string) => { w.navigated.push(to.slice(origin.length)); return Promise.resolve(w); },
+      postMessage: (m: { type: string; path: string }, [port]: [MessagePort]) => {
+        w.asked.push(m.path);
+        if (answers) port.postMessage(true);
+      },
+    };
+    return w;
+  };
+  const tap = async (windows: ReturnType<typeof open>[], url: string): Promise<string[]> => {
+    const opened: string[] = [];
+    const w = loadWorker({ windows, opened });
+    const waits: Promise<unknown>[] = [];
+    w.on("notificationclick")({ action: "", notification: { data: { url }, close: () => {} }, waitUntil: (p: Promise<unknown>) => waits.push(p) });
+    await Promise.all(waits);
+    return opened;
+  };
+
+  test("in the Bots app goes to its bot there, even the one the page was loaded on", async () => {
+    const w = open("/bots/chief", true); // where it was loaded; it may show another bot by now
+    await tap([w], "/bots/chief");
+    expect([w.asked, w.navigated]).toEqual([["/bots/chief"], []]);
+  });
+
+  test("loads the page where the app does not answer, or another page is open", async () => {
+    const silent = open("/bots/chief", false);
+    await tap([silent], "/bots/scout");
+    expect(silent.navigated).toEqual(["/bots/scout"]);
+    const hosts = open("/hosts", false);
+    await tap([hosts], "/bots/scout");
+    expect([hosts.asked, hosts.navigated]).toEqual([[], ["/bots/scout"]]);
+    const bots = open("/bots/chief", true);
+    await tap([bots], "/workflow-runs/7");
+    expect([bots.asked, bots.navigated]).toEqual([[], ["/workflow-runs/7"]]);
+  });
+
+  test("opens a window when none is open", async () => {
+    expect(await tap([], "/bots/chief")).toEqual([`${origin}/bots/chief`]);
   });
 });

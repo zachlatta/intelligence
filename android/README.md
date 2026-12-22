@@ -7,7 +7,7 @@ Minimal native Kotlin Android wrapper for Intelligence: a full-screen, edge-to-e
 Two `surface` product flavors can be installed side-by-side on the same device:
 
 - **`full`** (`com.zachlatta.intelligence`, app name **Intelligence**): opens the full Intelligence app (`/`), notifies on all events (workflow asks, bot replies/alerts, etc.), and defaults to suppressing Android browser Web Push while connected.
-- **`bots`** (`com.zachlatta.intelligence.bots`, app name **Bots**): dedicated full-screen app for `/bots` with its own launcher icon, canvas-matched light/dark launch surface (`#FFFFFF` / `#0E0F11`), bots-only SSE notifications (`bot_alert`, `bot_reply`, or `/bots` URLs), and browser Web Push suppression off by default so workflow asks still reach the browser or main app.
+- **`bots`** (`com.zachlatta.intelligence.bots`, app name **Bots**): dedicated full-screen app for `/bots` with its own launcher icon, canvas-matched light/dark launch surface (`#FFFFFF` / `#070809`), bots-only SSE notifications (`bot_alert`, `bot_reply`, or `/bots` URLs), and browser Web Push suppression off by default so workflow asks still reach the browser or main app.
 
 ## How it works
 

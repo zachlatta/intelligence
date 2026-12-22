@@ -45,6 +45,8 @@ class WebViewConfigurator(
     private val activity: AppCompatActivity,
     private val serverUrlProvider: () -> String,
     private val onUrlChanged: (String) -> Unit = {},
+    /** Each address the page goes to, those it goes to without loading (one bot to another) included. */
+    private val onAddress: (String) -> Unit = {},
 ) {
     private var pendingAudioRequest: PermissionRequest? = null
     private var pendingFileCallback: ValueCallback<Array<Uri>>? = null
@@ -170,6 +172,13 @@ class WebViewConfigurator(
                     true
                 } catch (_: Exception) {
                     false
+                }
+            }
+
+            override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
+                super.doUpdateVisitedHistory(view, url, isReload)
+                if (!url.isNullOrBlank()) {
+                    onAddress(url)
                 }
             }
 

@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Matches the /bots dark canvas (#0e0f11) for seamless cold launch and system bars. -->
-    <color name="intelligence_surface">#0E0F11</color>
+    <!-- Matches the /bots dark canvas (#070809) for seamless cold launch and system bars. -->
+    <color name="intelligence_surface">#070809</color>
     <color name="intelligence_mark_bg">#0E0F11</color>
 </resources>

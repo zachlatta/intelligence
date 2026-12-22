@@ -60,6 +60,10 @@ class MainActivity : AppCompatActivity() {
         configurator = WebViewConfigurator(
             activity = this,
             serverUrlProvider = { prefs.serverUrl },
+            onAddress = { url ->
+                currentConversationId = UrlNormalizer.conversationIdFromUrl(url)
+                ActiveConversationTracker.setVisible(ACTIVITY_KEY, currentConversationId)
+            },
             onUrlChanged = { url ->
                 currentConversationId = UrlNormalizer.conversationIdFromUrl(url)
                 ActiveConversationTracker.setVisible(ACTIVITY_KEY, currentConversationId)
