@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -592,4 +593,187 @@ func TestAbandonedScopedCleanupEdgeFilenames(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAbandonedScopedCleanupDoesNotHangOnGuestFIFOs(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, co string)
+	}{
+		{
+			name: "FIFO at .git/HEAD",
+			setup: func(t *testing.T, co string) {
+				if err := os.Remove(filepath.Join(co, ".git", "HEAD")); err != nil {
+					t.Fatal(err)
+				}
+				if err := syscall.Mkfifo(filepath.Join(co, ".git", "HEAD"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "FIFO at loose ref",
+			setup: func(t *testing.T, co string) {
+				writeFile(t, filepath.Join(co, ".git", "HEAD"), "ref: refs/heads/main\n")
+				refPath := filepath.Join(co, ".git", "refs", "heads", "main")
+				if err := os.MkdirAll(filepath.Dir(refPath), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				_ = os.Remove(refPath)
+				if err := syscall.Mkfifo(refPath, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "FIFO at .git/packed-refs",
+			setup: func(t *testing.T, co string) {
+				writeFile(t, filepath.Join(co, ".git", "HEAD"), "ref: refs/heads/missing\n")
+				packed := filepath.Join(co, ".git", "packed-refs")
+				_ = os.Remove(packed)
+				if err := syscall.Mkfifo(packed, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newFinalRig(t)
+			_, name, _ := CloneURL(startSpec(0).Repo)
+			co := filepath.Join(f.dir, "work", name)
+			initGitCheckout(t, co)
+			tc.setup(t, co)
+
+			done := make(chan struct{})
+			var r RemoveResult
+			var err error
+			go func() {
+				defer close(done)
+				g0 := 0
+				c0, _ := ContainerName(startRun, 0)
+				r, err = f.m.RemoveCommand(t.Context(), RemoveRequest{
+					RunID: startRun, ContainerID: c0, Generation: &g0, Abandoned: true, CommandID: removeCmd1,
+				})
+			}()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%s: RemoveCommand hung on guest FIFO", tc.name)
+			}
+			if err != nil || !r.RecoveryKept {
+				t.Fatalf("%s: RemoveCommand = (%+v, %v), want RecoveryKept=true without error", tc.name, r, err)
+			}
+			if r.RecoveryHead != "" {
+				t.Fatalf("%s: RecoveryHead = %q, want empty", tc.name, r.RecoveryHead)
+			}
+		})
+	}
+}
+
+func TestAbandonedScopedCleanupRefusesSymlinkAndTraversalReads(t *testing.T) {
+	t.Parallel()
+	externalSHA := strings.Repeat("c", 40)
+
+	makeExternalRepo := func(t *testing.T) string {
+		t.Helper()
+		ext := filepath.Join(t.TempDir(), "host-repo")
+		initGitCheckout(t, ext)
+		writeFile(t, filepath.Join(ext, ".git", "HEAD"), externalSHA+"\n")
+		return ext
+	}
+
+	t.Run("symlinked checkout directory", func(t *testing.T) {
+		t.Parallel()
+		f := newFinalRig(t)
+		ext := makeExternalRepo(t)
+		_, name, _ := CloneURL(startSpec(0).Repo)
+		if err := os.Symlink(ext, filepath.Join(f.dir, "work", name)); err != nil {
+			t.Fatal(err)
+		}
+		g0 := 0
+		c0, _ := ContainerName(startRun, 0)
+		r, err := f.m.RemoveCommand(t.Context(), RemoveRequest{
+			RunID: startRun, ContainerID: c0, Generation: &g0, Abandoned: true, CommandID: removeCmd1,
+		})
+		if err != nil {
+			t.Fatalf("RemoveCommand: %v", err)
+		}
+		if r.RecoveryHead != "" {
+			t.Fatalf("symlinked checkout leaked external HEAD %q", r.RecoveryHead)
+		}
+	})
+
+	t.Run("symlinked .git directory", func(t *testing.T) {
+		t.Parallel()
+		f := newFinalRig(t)
+		ext := makeExternalRepo(t)
+		_, name, _ := CloneURL(startSpec(0).Repo)
+		co := filepath.Join(f.dir, "work", name)
+		if err := os.MkdirAll(co, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(ext, ".git"), filepath.Join(co, ".git")); err != nil {
+			t.Fatal(err)
+		}
+		g0 := 0
+		c0, _ := ContainerName(startRun, 0)
+		r, err := f.m.RemoveCommand(t.Context(), RemoveRequest{
+			RunID: startRun, ContainerID: c0, Generation: &g0, Abandoned: true, CommandID: removeCmd1,
+		})
+		if err != nil {
+			t.Fatalf("RemoveCommand: %v", err)
+		}
+		if r.RecoveryHead != "" {
+			t.Fatalf("symlinked .git leaked external HEAD %q", r.RecoveryHead)
+		}
+	})
+
+	t.Run("symlinked .git/HEAD", func(t *testing.T) {
+		t.Parallel()
+		f := newFinalRig(t)
+		ext := makeExternalRepo(t)
+		_, name, _ := CloneURL(startSpec(0).Repo)
+		co := filepath.Join(f.dir, "work", name)
+		initGitCheckout(t, co)
+		if err := os.Remove(filepath.Join(co, ".git", "HEAD")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(ext, ".git", "HEAD"), filepath.Join(co, ".git", "HEAD")); err != nil {
+			t.Fatal(err)
+		}
+		g0 := 0
+		c0, _ := ContainerName(startRun, 0)
+		r, err := f.m.RemoveCommand(t.Context(), RemoveRequest{
+			RunID: startRun, ContainerID: c0, Generation: &g0, Abandoned: true, CommandID: removeCmd1,
+		})
+		if err != nil {
+			t.Fatalf("RemoveCommand: %v", err)
+		}
+		if r.RecoveryHead != "" {
+			t.Fatalf("symlinked .git/HEAD leaked external HEAD %q", r.RecoveryHead)
+		}
+	})
+
+	t.Run("dot-dot ref traversal", func(t *testing.T) {
+		t.Parallel()
+		f := newFinalRig(t)
+		_, name, _ := CloneURL(startSpec(0).Repo)
+		co := filepath.Join(f.dir, "work", name)
+		initGitCheckout(t, co)
+		writeFile(t, filepath.Join(f.dir, "work", "outside-sha"), externalSHA+"\n")
+		writeFile(t, filepath.Join(co, ".git", "HEAD"), "ref: refs/../../outside-sha\n")
+		g0 := 0
+		c0, _ := ContainerName(startRun, 0)
+		r, err := f.m.RemoveCommand(t.Context(), RemoveRequest{
+			RunID: startRun, ContainerID: c0, Generation: &g0, Abandoned: true, CommandID: removeCmd1,
+		})
+		if err != nil {
+			t.Fatalf("RemoveCommand: %v", err)
+		}
+		if r.RecoveryHead != "" {
+			t.Fatalf("dot-dot ref traversal leaked HEAD %q", r.RecoveryHead)
+		}
+	})
 }

@@ -15,6 +15,8 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/zachlatta/intelligence/internal/runner/netfw"
 )
 
@@ -413,15 +415,15 @@ func (m *Manager) lookupOrRepairRecovered(runID, containerID string, gen int, re
 	}
 	slices.Sort(preserved)
 
-	// Determine the primary git checkout inside workBase, if any, and read HEAD in pure Go
-	// without executing git on guest-controlled .git/config.
+	// Determine the primary git checkout inside workBase (refusing symlinks on the checkout
+	// directory or .git) and read HEAD in pure Go without executing git or blocking on FIFOs.
 	checkoutName := ""
-	if repoName != "" && isCheckout(filepath.Join(workBase, repoName)) {
+	if repoName != "" && isSafeLocalCheckout(workBase, repoName) {
 		checkoutName = repoName
 	}
 	if checkoutName == "" {
 		for _, name := range preserved {
-			if isCheckout(filepath.Join(workBase, name)) {
+			if isSafeLocalCheckout(workBase, name) {
 				checkoutName = name
 				break
 			}
@@ -430,7 +432,7 @@ func (m *Manager) lookupOrRepairRecovered(runID, containerID string, gen int, re
 
 	var head string
 	if checkoutName != "" {
-		head = readGitHeadSafe(filepath.Join(workBase, checkoutName))
+		head = readGitHeadSafe(workBase, checkoutName)
 	}
 	// Report uncommitted conservatively without executing git status against guest config.
 	uncommitted := true
@@ -482,17 +484,44 @@ func formatRecoveryDetail(relDir, head string, uncommitted bool) string {
 	return strings.Join(parts, ", ")
 }
 
-// readGitHeadSafe reads HEAD's commit SHA from checkoutDir/.git in pure Go using os.OpenRoot,
-// never running git or any guest-configured hook/fsmonitor/filter on the host, and refusing
-// symlinks or paths that escape checkoutDir.
-func readGitHeadSafe(checkoutDir string) string {
-	root, err := os.OpenRoot(checkoutDir)
+// isSafeLocalCheckout reports whether name under workBase is a real (non-symlink) directory
+// containing a real (non-symlink) .git directory.
+func isSafeLocalCheckout(workBase, name string) bool {
+	if name == "" || strings.ContainsAny(name, "/\\") || name == "." || name == ".." {
+		return false
+	}
+	root, err := os.OpenRoot(workBase)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = root.Close() }()
+	fi, err := root.Lstat(name)
+	if err != nil || !fi.IsDir() {
+		return false
+	}
+	gi, err := root.Lstat(name + "/.git")
+	if err != nil {
+		return false
+	}
+	return gi.IsDir()
+}
+
+// readGitHeadSafe reads HEAD's commit SHA from <workBase>/<checkoutName>/.git in pure Go using
+// os.OpenRoot at workBase, never running git or any guest-configured hook/fsmonitor/filter on the
+// host, refusing symlinks on the checkout directory, .git, or ref files, and using O_NONBLOCK +
+// IsRegular so guest-created FIFOs can never block cleanup.
+func readGitHeadSafe(workBase, checkoutName string) string {
+	if !isSafeLocalCheckout(workBase, checkoutName) {
+		return ""
+	}
+	root, err := os.OpenRoot(workBase)
 	if err != nil {
 		return ""
 	}
 	defer func() { _ = root.Close() }()
 
-	headRaw, err := readRootBounded(root, ".git/HEAD", maxGitRefReadBytes)
+	gitPrefix := checkoutName + "/.git/"
+	headRaw, err := readRootRegularBounded(root, gitPrefix+"HEAD", maxGitRefReadBytes)
 	if err != nil {
 		return ""
 	}
@@ -507,14 +536,14 @@ func readGitHeadSafe(checkoutDir string) string {
 	if !isSafeGitRef(ref) {
 		return ""
 	}
-	if refRaw, err := readRootBounded(root, ".git/"+ref, maxGitRefReadBytes); err == nil {
+	if refRaw, err := readRootRegularBounded(root, gitPrefix+ref, maxGitRefReadBytes); err == nil {
 		sha := strings.TrimSpace(refRaw)
 		if shaRE.MatchString(sha) {
 			return sha
 		}
 	}
-	// Fall back to .git/packed-refs (bounded).
-	f, err := root.Open(".git/packed-refs")
+	// Fall back to .git/packed-refs (regular file only, O_NONBLOCK, bounded).
+	f, err := openRootRegular(root, gitPrefix+"packed-refs")
 	if err != nil {
 		return ""
 	}
@@ -541,8 +570,21 @@ func isSafeGitRef(ref string) bool {
 	return cleaned == ref && !strings.HasPrefix(cleaned, "/") && !strings.Contains(cleaned, "..")
 }
 
-func readRootBounded(root *os.Root, rel string, limit int64) (string, error) {
-	f, err := root.Open(rel)
+func openRootRegular(root *os.Root, rel string) (*os.File, error) {
+	f, err := root.OpenFile(rel, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, errors.New("not a regular file")
+	}
+	return f, nil
+}
+
+func readRootRegularBounded(root *os.Root, rel string, limit int64) (string, error) {
+	f, err := openRootRegular(root, rel)
 	if err != nil {
 		return "", err
 	}
