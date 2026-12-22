@@ -4,6 +4,8 @@ import (
 	_ "embed"
 	"html/template"
 	"net/http"
+	"regexp"
+	"strconv"
 
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
@@ -17,9 +19,43 @@ const commandProgressSQL = `SELECT c.status, c.error, coalesce(c.result ->> 'wor
 	EXISTS (SELECT 1 FROM agents a WHERE a.host = c.host AND a.id = c.result ->> 'agentId') AS reported
 	FROM commands c WHERE c.id = '$ID'`
 
-// newAgent is what the spawn forms start with: the fleet's default agent (Opus 5.5, medium
-// thinking, no permission prompts, since nobody watches its terminal).
-var newAgent = struct{ Provider, Model, Thinking, Mode string }{"claude", "claude-opus-5-5", "medium", "bypassPermissions"}
+// spawnAgent is an agent the spawn forms start with.
+type spawnAgent struct{ Provider, Model, Thinking, Mode string }
+
+// newAgent is the fleet's default agent: Opus, medium thinking, no permission prompts, since
+// nobody watches its terminal. Its model is the fallback when the host lists no newer Opus.
+var newAgent = spawnAgent{"claude", "claude-opus-5-5", "medium", "bypassPermissions"}
+
+// opusIDRe is a Claude Opus release's Paseo id with its major and minor version, such as
+// claude-opus-5-6; variants ([1m]) and bare majors (claude-opus-5) do not match.
+var opusIDRe = regexp.MustCompile(`^claude-opus-(\d+)-(\d+)$`)
+
+// defaultAgent is newAgent on the newest Opus the host's Paseo lists for claude, so a new Opus
+// release becomes the default once the host can run it, and a host that cannot keeps newAgent's.
+func defaultAgent(b fleet.Host) spawnAgent {
+	agent := newAgent
+	best := [2]int{-1, -1}
+	for _, p := range b.Report.Paseo.Providers {
+		if p.Name != agent.Provider {
+			continue
+		}
+		for _, m := range p.Models {
+			sub := opusIDRe.FindStringSubmatch(m.ID)
+			if sub == nil {
+				continue
+			}
+			major, err1 := strconv.Atoi(sub[1])
+			minor, err2 := strconv.Atoi(sub[2])
+			if err1 != nil || err2 != nil {
+				continue
+			}
+			if major > best[0] || (major == best[0] && minor > best[1]) {
+				best, agent.Model = [2]int{major, minor}, m.ID
+			}
+		}
+	}
+	return agent
+}
 
 var thinkingLevels = []string{"low", "medium", "high", "xhigh", "max"}
 
@@ -74,7 +110,7 @@ func providerCatalog(b fleet.Host) map[string]hostclient.Provider {
 
 func spawnData(cfg Config, b fleet.Host) map[string]any {
 	host := b.Report.Name
-	return map[string]any{"Version": cfg.Version, "Host": host, "Providers": availableProviders(b), "Catalog": providerCatalog(b), "Agent": newAgent,
+	return map[string]any{"Version": cfg.Version, "Host": host, "Providers": availableProviders(b), "Catalog": providerCatalog(b), "Agent": defaultAgent(b),
 		"Thinking": thinkingLevels, "Commands": "/api/hosts/" + host + "/commands", "ProgressSQL": commandProgressSQL,
 		"Dictation": dictationPath(cfg)}
 }

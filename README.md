@@ -6395,8 +6395,8 @@ the account and enrollment routes, the host binaries and the streams (with a hos
   prompt takes dictation, which only puts words in: the edit is saved with Save.
 - `GET /hosts/{host}/schedules/new`: the form that makes a schedule: a name, the prompt, cron (with
   the browser's time zone) or every, the directory (the host's repositories and its schedules'
-  directories), the agent (Opus 5.5, medium thinking, `bypassPermissions` by default), a new git
-  worktree each run or the directory, archive on finish, a run limit, an end, and run once now.
+  directories), the agent (the newest Opus the host lists, medium thinking, `bypassPermissions` by
+  default), a new git worktree each run or the directory, archive on finish, a run limit, an end, and run once now.
   The prompt takes dictation as the new agent form does.
   Each of these pages sends its commands to the commands API and follows them through `/api/sql`.
 - `GET /usage?days=7` (1 to 365): every login with a chart of each window's used % over the days,
@@ -6418,8 +6418,9 @@ the account and enrollment routes, the host binaries and the streams (with a hos
   default a new git worktree of one of the host's repositories (its workspaces' `project_root`s), or
   of a directory typed in. The home page links to both. Each asks what the agent should do, an
   optional title, and the provider (those the host reports available), model, thinking and mode,
-  which start as Opus 5.5, medium thinking, `bypassPermissions`. Model and mode are picked from the
-  provider's catalog, with "other…" for a name it does not list, and thinking offers the chosen
+  which start as the newest Opus the host's Paseo lists for `claude` (such as `claude-opus-5-6`;
+  Opus 5.5 when it lists none newer), medium thinking, `bypassPermissions`. Model and mode are
+  picked from the provider's catalog, with "other…" for a name it does not list, and thinking offers the chosen
   model's levels; a provider whose daemon lists no catalog takes free text. The schedule forms do the
   same. The page sends a command to the
   commands API, follows it through `/api/sql`, then opens the new agent's transcript; a failure
