@@ -168,8 +168,7 @@ func threadURL(b Bot, thread string) string {
 // settleGoalTurnTx applies the goal state machine when a goal turn (or a turn that recorded a
 // goal checkpoint after self-creating a goal) finishes. notified is true only when settleGoalTurnTx
 // already emitted its own goal alert (auto-pause, complete, or needs_input), so settleTurn skips
-// sending a duplicate generic reply notice in those cases while still notifying on ordinary chat
-// replies and non-quiet intermediate goal replies.
+// a duplicate reply notice in those cases while still notifying of replies to the owner.
 func (e *Engine) settleGoalTurnTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, t Turn, now time.Time) (notified bool, pushes []pending, kick bool, err error) {
 	goalID := ""
 	if t.GoalID != nil && *t.GoalID != "" {
@@ -229,6 +228,16 @@ func (e *Engine) settleGoalTurnTx(ctx context.Context, tx pgx.Tx, account int64,
 		}
 	}
 
+	// alertOwner tells the owner of something the goal needs them for: the turn's messages count as
+	// unread even when its notice is held back or the turn already sent one.
+	alertOwner := func(title, body string) error {
+		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET asked_owner = true WHERE id = $1`, t.ID); err != nil {
+			return err
+		}
+		p, err := turnNoticeTx(ctx, tx, b, t.ID, g.ThreadID, "bot_alert", title, body, now)
+		pushes = addPending(pushes, p)
+		return err
+	}
 	pauseGoal := func(reason, eventKind, noticeMsg string) error {
 		if _, err := tx.Exec(ctx, `UPDATE bot_goals
 			SET status = 'paused', round_count = $2, stall_count = $3, pause_reason = $4, pause_alerted_at = NULL, next_round_after = NULL, updated_at = $5
@@ -247,7 +256,11 @@ func (e *Engine) settleGoalTurnTx(ctx context.Context, tx pgx.Tx, account int64,
 		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET asked_owner = true WHERE id = $1`, t.ID); err != nil {
 			return err
 		}
-		if t.NotifyCount == 0 {
+		if t.NotifyCount > 0 {
+			if _, err := tx.Exec(ctx, `UPDATE bot_goals SET pause_alerted_at = $2 WHERE id = $1::uuid`, g.ID, now); err != nil {
+				return err
+			}
+		} else {
 			p, err := tryGoalPausedAlertTx(ctx, tx, account, g.ID, g.BotID, g.ThreadID, noticeMsg, UrgencyNormal, now)
 			if err != nil {
 				return err
@@ -417,20 +430,8 @@ func (e *Engine) settleGoalTurnTx(ctx context.Context, tx pgx.Tx, account int64,
 		if err := goalNoteTx(ctx, tx, b, g, "Finished", cpSummary, now); err != nil {
 			return false, nil, false, err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET asked_owner = true WHERE id = $1`, t.ID); err != nil {
+		if err := alertOwner(b.Name+": goal completed", fmt.Sprintf("%s — %s", g.Title, oneLineText(clipText(cpSummary, 240)))); err != nil {
 			return false, nil, false, err
-		}
-		if t.NotifyCount == 0 {
-			p, err := noticeTx(ctx, tx, b, g.ThreadID, "bot_alert", b.Name+": goal completed", fmt.Sprintf("%s — %s", g.Title, oneLineText(clipText(cpSummary, 240))), UrgencyNormal, now)
-			if err != nil {
-				return false, nil, false, err
-			}
-			if p != nil {
-				if _, err := tx.Exec(ctx, `UPDATE bot_turns SET notify_count = notify_count + 1 WHERE id = $1`, t.ID); err != nil {
-					return false, nil, false, err
-				}
-			}
-			pushes = addPending(pushes, p)
 		}
 		promoted, err := promoteNextGoalTx(ctx, tx, account, g.BotID, now)
 		if err != nil {
@@ -458,20 +459,8 @@ func (e *Engine) settleGoalTurnTx(ctx context.Context, tx pgx.Tx, account int64,
 		if err := goalNoteTx(ctx, tx, b, g, "Needs your input on", blocked, now); err != nil {
 			return false, nil, false, err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET asked_owner = true WHERE id = $1`, t.ID); err != nil {
+		if err := alertOwner(b.Name+": needs your input", fmt.Sprintf("%s — %s", g.Title, oneLineText(clipText(blocked, 240)))); err != nil {
 			return false, nil, false, err
-		}
-		if t.NotifyCount == 0 {
-			p, err := noticeTx(ctx, tx, b, g.ThreadID, "bot_alert", b.Name+": needs your input", fmt.Sprintf("%s — %s", g.Title, oneLineText(clipText(blocked, 240))), UrgencyNormal, now)
-			if err != nil {
-				return false, nil, false, err
-			}
-			if p != nil {
-				if _, err := tx.Exec(ctx, `UPDATE bot_turns SET notify_count = notify_count + 1 WHERE id = $1`, t.ID); err != nil {
-					return false, nil, false, err
-				}
-			}
-			pushes = addPending(pushes, p)
 		}
 		return true, pushes, false, publish(ctx, tx, account, g.BotID)
 	}

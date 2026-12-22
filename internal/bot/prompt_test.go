@@ -83,6 +83,28 @@ func TestPromptKeepsSkillsOutOfRepliesAndQuickMessagesLight(t *testing.T) {
 	}
 }
 
+// Only a turn with a message from the owner tells them of its reply, so the prompt says that any
+// other turn (a routine, a goal round, another bot's message) must notify when it needs them.
+func TestPromptSaysWhichRepliesReachTheOwner(t *testing.T) {
+	t.Parallel()
+	bt := Bot{ID: "11111111-2222-4333-8444-555555555555", Slug: "example-bot", Name: "Example Manager"}
+	const id = "66666666-7777-4888-9999-000000000000"
+	system, routine := BuildPrompt(PromptInput{Bot: bt, Turn: Turn{ID: id, Kind: "routine"},
+		Routine: &Routine{Name: "Morning check", Instructions: "Check systems."}})
+	_, goal := BuildPrompt(PromptInput{Bot: bt, Turn: Turn{ID: id, Kind: "goal"},
+		Goal: &Goal{ID: "77777777-8888-4999-8aaa-000000000000", Title: "Ship it"}})
+	for name, c := range map[string]struct{ prompt, want string }{
+		"notify limit": {system, "at most once a turn"},
+		"reply rule":   {system, "Your reply notifies them only in a turn with a message from them"},
+		"routine":      {routine, "does not notify the owner"},
+		"goal":         {goal, "does not notify the owner"},
+	} {
+		if !strings.Contains(c.prompt, c.want) {
+			t.Errorf("the %s prompt lacks %q", name, c.want)
+		}
+	}
+}
+
 // Every bot (both paseo and container runtimes) gets the standing Factory Tasks execution rule
 // under ## Rules, right beside the quick-message rule.
 func TestPromptRequiresFactoryTasksForExecution(t *testing.T) {

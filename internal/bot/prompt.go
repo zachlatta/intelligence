@@ -256,7 +256,9 @@ func BuildPrompt(in PromptInput) (system, turn string) {
   or ` + "`propose_mutation`" + `; Bot Chat automatically hosts any MCP tool whose definition or result advertises an MCP
   App (` + "`_meta.ui.resourceUri`" + `) inline under your reply.
 - ` + "`intelligence bot quiet [--summary <text>]`" + `: a routine found nothing new: post nothing
-- ` + "`intelligence bot notify --title <t> [--body <b>] [--urgency low|normal|urgent]`" + `: tell the owner on their phone
+- ` + "`intelligence bot notify --title <t> [--body <b>] [--urgency low|normal|urgent]`" + `: tell the owner on their phone, at most once a turn.
+  Your reply notifies them only in a turn with a message from them; in any other turn (a routine, a goal round, another
+  bot's message) it sends no notice and is not marked unread, so notify when something needs them
 - ` + "`intelligence bot file ls|read|write|rm|search [--path <p>] [--content <text>|@<file>|-] [--query <words>]`" + `
 - ` + "`intelligence bot routine ls|create|update|pause|resume|rm`" + `: manage your own routines (active at once, no approval
   needed; ` + "`create --name <n> --instructions <text>|@<file>|- (--cron '<expr>' [--tz <zone>] | --every <dur> | --at <RFC3339>)`" + `,
@@ -378,7 +380,8 @@ token to keep, and you never ask for create.
 		}
 		if tr.GoalPhase != GoalPhaseAudit {
 			fmt.Fprintf(&t, "\n**Required before ending this round:** Call `intelligence bot goal checkpoint --id %s --decision continue|needs_input|audit|complete --progress \"<what you did and what's next>\"`.\n"+
-				"On intermediate rounds (`continue` or `audit`), call `intelligence bot quiet` (or reply `%s`) unless you have an important update for the owner.\n", g.ID, NoReply)
+				"On intermediate rounds (`continue` or `audit`), call `intelligence bot quiet` (or reply `%s`) unless you have an important update for the owner. "+
+				"A reply on its own does not notify the owner: if they need to see it now, also run `intelligence bot notify`.\n", g.ID, NoReply)
 		}
 	case in.Routine != nil:
 		fmt.Fprintf(&t, "\nRoutine %q fired. Its instructions:\n\n%s\n", in.Routine.Name, in.Routine.Instructions)
@@ -393,7 +396,8 @@ token to keep, and you never ask for create.
 			}
 		}
 		fmt.Fprintf(&t, "\nIf there is nothing new worth telling the owner, answer exactly %s (or %s, or run `intelligence bot quiet`): "+
-			"nothing is posted and no one is notified. Otherwise your final answer is posted to your thread.\n", HeartbeatOK, NoReply)
+			"nothing is posted and no one is notified. Otherwise your final answer is posted to your thread, which does not notify the owner: "+
+			"if something needs them, also run `intelligence bot notify`.\n", HeartbeatOK, NoReply)
 	case len(in.Messages) > 0:
 		t.WriteString(in.missedNote())
 		t.WriteString("\nNew messages in your thread:\n")

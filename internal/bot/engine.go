@@ -451,8 +451,27 @@ func clipText(s string, n int) string {
 	return string([]rune(s)[:n-1]) + "…"
 }
 
+// turnNoticeTx is noticeTx for a notice of turn turnID, which sends at most notifyLimitPerRun: it
+// counts this one, or sends nothing once the turn has sent its own.
+func turnNoticeTx(ctx context.Context, tx pgx.Tx, b Bot, turnID, thread, kind, title, body string, now time.Time) (*pending, error) {
+	var sent int
+	if err := tx.QueryRow(ctx, `SELECT notify_count FROM bot_turns WHERE id = $1`, turnID).Scan(&sent); err != nil {
+		return nil, err
+	}
+	if sent >= notifyLimitPerRun {
+		return nil, nil
+	}
+	p, err := noticeTx(ctx, tx, b, thread, kind, title, body, UrgencyNormal, now)
+	if err != nil || p == nil {
+		return nil, err
+	}
+	_, err = tx.Exec(ctx, `UPDATE bot_turns SET notify_count = notify_count + 1 WHERE id = $1`, turnID)
+	return p, err
+}
+
 // routineFailedTx counts a failed turn (or gate) of routine id; at its limit the routine pauses
-// itself (auto_paused) and the owner hears of it once, unless turnID already sent a notice.
+// itself (auto_paused) and the owner hears of it once, unless turnID (empty for a gate) already
+// sent a notice.
 func routineFailedTx(ctx context.Context, tx pgx.Tx, id, turnID string, now time.Time) (*pending, error) {
 	var before, after, name, botID string
 	var account int64
@@ -1444,8 +1463,8 @@ func (e *Engine) settleFinished(ctx context.Context) error {
 }
 
 // settleTurn queues the sync of a finished turn's workspace back into bot_files and tells the
-// owner of its reply (bot_reply for a chat turn, bot_alert for a routine's), as the bot's notify
-// policy and quiet hours allow.
+// owner of its reply when they had a message in the turn (bot_reply for a chat turn, bot_alert for
+// another) and it sent no notice yet, as the bot's notify policy and quiet hours allow.
 func (e *Engine) settleTurn(ctx context.Context, account int64, id string) error {
 	var kick bool // once committed, so the pass it asks for sees the turn queued here
 	err := e.inTx(ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) {
@@ -1541,13 +1560,11 @@ func (e *Engine) settleTurn(ctx context.Context, account int64, id string) error
 		kick = kick || goalKick
 		if !goalNotified && t.NotifyCount == 0 && t.Status == TurnSucceeded && t.Replied {
 			var hasOwner bool
-			if err := tx.QueryRow(ctx, `SELECT EXISTS (
-				SELECT 1 FROM bot_messages u
-				JOIN bot_turns bt ON bt.id = $1::uuid
-				WHERE (u.turn_id = bt.id OR u.id = bt.trigger_message_id)
-				  AND u.role = 'user'
-				  AND u.origin_class = 'owner'
-			)`, t.ID).Scan(&hasOwner); err != nil {
+			// as bot_status.unread_count counts it
+			if err := tx.QueryRow(ctx, `SELECT
+				EXISTS (SELECT 1 FROM bot_messages WHERE turn_id = $1 AND role = 'user' AND origin_class = 'owner')
+				OR EXISTS (SELECT 1 FROM bot_messages u JOIN bot_turns t ON t.trigger_message_id = u.id
+					WHERE t.id = $1 AND u.role = 'user' AND u.origin_class = 'owner')`, t.ID).Scan(&hasOwner); err != nil {
 				return nil, err
 			}
 			if hasOwner {
@@ -1567,14 +1584,9 @@ func (e *Engine) settleTurn(ctx context.Context, account int64, id string) error
 						title = b.Name + ": " + name
 					}
 				}
-				p, err := noticeTx(ctx, tx, b, t.ThreadID, kind, title, body, UrgencyNormal, now)
+				p, err := turnNoticeTx(ctx, tx, b, t.ID, t.ThreadID, kind, title, body, now)
 				if err != nil {
 					return nil, err
-				}
-				if p != nil {
-					if _, err := tx.Exec(ctx, `UPDATE bot_turns SET notify_count = notify_count + 1 WHERE id = $1`, t.ID); err != nil {
-						return nil, err
-					}
 				}
 				out = addPending(out, p)
 			}

@@ -1,5 +1,5 @@
 -- Notification urgency for channel routing on Android, and bot_status.unread_count excluding
--- bot-to-bot / agent-to-bot chat turns that had no owner message and did not call bot notify.
+-- the replies of turns that had no owner message and did not ask the owner anything.
 
 ALTER TABLE notification_events
     ADD COLUMN urgency text NOT NULL DEFAULT 'normal'
@@ -13,6 +13,9 @@ ALTER TABLE bot_turns
 
 COMMENT ON COLUMN bot_turns.asked_owner IS 'Whether the turn explicitly asked or escalated to the owner (e.g. bot notify even when held back by notify_policy or quiet_hours, or a goal needing owner input/completion/pause)';
 COMMENT ON COLUMN bot_turns.start_alerted IS 'Whether a start-failure notice (10-minute delayed-start alert or final start-failed alert) already notified the owner for this start attempt (cleared on RetryTurn; separate from notify_count)';
+
+-- unread_count asks this of every reply past the read cursor.
+CREATE INDEX bot_messages_owner_turn ON bot_messages (turn_id) WHERE role = 'user' AND origin_class = 'owner';
 
 CREATE OR REPLACE VIEW bot_status WITH (security_invoker = true) AS
 SELECT b.id,
@@ -71,9 +74,9 @@ SELECT b.id,
                             AND (t.asked_owner
                                  OR t.notify_count > 0
                                  OR EXISTS (SELECT 1 FROM bot_messages u
-                                            WHERE (u.turn_id = t.id OR u.id = t.trigger_message_id)
-                                              AND u.role = 'user'
-                                              AND u.origin_class = 'owner'))))) AS unread_count,
+                                            WHERE u.turn_id = t.id AND u.role = 'user' AND u.origin_class = 'owner')
+                                 OR EXISTS (SELECT 1 FROM bot_messages u
+                                            WHERE u.id = t.trigger_message_id AND u.role = 'user' AND u.origin_class = 'owner'))))) AS unread_count,
        g.id AS active_goal_id,
        g.title AS active_goal_title,
        g.status AS active_goal_status,
