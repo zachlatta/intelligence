@@ -5391,7 +5391,8 @@ turn settling asks for the next as soon as it is due:
   other turns run meanwhile, and a new message in the thread joins the waiting turn and has it tried
   at once. When the time is up, or a retry cannot help (a start too large to send, a runtime this
   server lacks), or it is not certain (a start sent with no answer, or an older host's failure), the
-  turn is `failed` with `start_failed` (and `start_uncertain`), and the owner gets a `bot_alert`: for
+  turn is `failed` with `start_failed` (and `start_uncertain`), and the owner gets a `bot_alert`
+  (unless the 10-minute delayed-start alert already went out for this start attempt): for
   a message, a one-time routine, or a recurring routine's first run in a row to fail so. `POST
   /api/bots/{id}/turns/{tid}/retry` queues that same turn again; a goal's round is not retried
   (409): the goal goes on by its own rules, and its next round takes the message a round that

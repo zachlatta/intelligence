@@ -153,7 +153,7 @@ func startFailedNoticeTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, 
 	if err != nil || p == nil {
 		return p, err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE bot_turns SET notify_count = notify_count + 1 WHERE id = $1`, t.ID); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE bot_turns SET start_alerted = true WHERE id = $1`, t.ID); err != nil {
 		return nil, err
 	}
 	return p, nil
@@ -456,7 +456,7 @@ func (s *Store) RetryTurn(ctx context.Context, account int64, actor Actor, ref, 
 		if err := requeueTurnTx(ctx, tx, t.ID, t.Error, nil, now.Add(startRetryFor), now); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET start_delayed_since = NULL WHERE id = $1`, t.ID); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET start_delayed_since = NULL, start_alerted = false WHERE id = $1`, t.ID); err != nil {
 			return err
 		}
 		return oneTimeWaitsTx(ctx, tx, t.RoutineID, "its run is being retried", now)

@@ -12,7 +12,7 @@ ALTER TABLE bot_turns
     ADD COLUMN start_alerted boolean NOT NULL DEFAULT false;
 
 COMMENT ON COLUMN bot_turns.asked_owner IS 'Whether the turn explicitly asked or escalated to the owner (e.g. bot notify even when held back by notify_policy or quiet_hours, or a goal needing owner input/completion/pause)';
-COMMENT ON COLUMN bot_turns.start_alerted IS 'Whether the 10-minute delayed-start outage alert already notified the owner for this turn (prevents a duplicate notice if start retries later give up)';
+COMMENT ON COLUMN bot_turns.start_alerted IS 'Whether a start-failure notice (10-minute delayed-start alert or final start-failed alert) already notified the owner for this start attempt (cleared on RetryTurn; separate from notify_count)';
 
 CREATE OR REPLACE VIEW bot_status WITH (security_invoker = true) AS
 SELECT b.id,

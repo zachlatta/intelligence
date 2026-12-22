@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/hostclient"
 )
 
 // TestNonOwnerTurnDoesNotNotifyOrCountUnread: a message turn with no message from the owner
@@ -380,4 +382,115 @@ func TestHeldBackNotifyStillCountsAsUnread(t *testing.T) {
 			}
 		})
 	}
+}
+
+// failThenRetry runs an uncertain start failure (sending 1 start-failed notice), then retries the
+// turn via RetryTurn and kicks the engine.
+func (f *engineFixture) failThenRetry() string {
+	f.t.Helper()
+	f.bot(f.ann, "chief")
+	m := f.post("chief", "Pay the invoice.")
+	f.pass()
+	id := f.commands(hostclient.BotTurnStartKind)[0].ID
+	f.exec(`UPDATE commands SET sent_at = $2, attempts = 1 WHERE id = $1`, id, f.clock.Now())
+	f.finish(id, hostclient.CommandFailed, nil, "deadline exceeded")
+	if n := f.count(`SELECT count(*) FROM notification_events`); n != 1 {
+		f.t.Fatalf("start failure notices = %d, want 1", n)
+	}
+	f.clock.Add(time.Minute)
+	if _, err := f.s.RetryTurn(f.ctx, f.ann, owner, "chief", m.TurnID); err != nil {
+		f.t.Fatal(err)
+	}
+	f.pass()
+	return m.TurnID
+}
+
+// TestRetriedAndLateStartTurnsKeepNoticesAndRetries (N1): start-failure notices do not consume
+// notify_count, and RetryTurn resets start_alerted so retried and late-start-revived turns still
+// send bot_reply, allow bot notify, retry temporary start refusals, and alert if a retry fails.
+func TestRetriedAndLateStartTurnsKeepNoticesAndRetries(t *testing.T) {
+	t.Parallel()
+
+	t.Run("retried turn reply sends bot_reply", func(t *testing.T) {
+		f := newEngineFixture(t)
+		id := f.failThenRetry()
+		c := f.commands(hostclient.BotTurnStartKind)
+		f.finish(c[len(c)-1].ID, hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-bot", AgentID: "agent-1"}, "")
+		if _, err := f.s.Reply(f.ctx, f.ann, "host-1", id, "Paid."); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.s.Done(f.ctx, f.ann, "host-1", id, ""); err != nil {
+			t.Fatal(err)
+		}
+		f.pass()
+		if n := f.count(`SELECT count(*) FROM notification_events WHERE kind = 'bot_reply'`); n != 1 {
+			t.Fatalf("bot_reply notices after Retry = %d, want 1", n)
+		}
+	})
+
+	t.Run("retried turn may call bot notify", func(t *testing.T) {
+		f := newEngineFixture(t)
+		id := f.failThenRetry()
+		c := f.commands(hostclient.BotTurnStartKind)
+		f.finish(c[len(c)-1].ID, hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-bot", AgentID: "agent-1"}, "")
+		n, err := f.s.Notify(f.ctx, f.ann, "host-1", id, Notice{Title: "Approve?"})
+		if err != nil || !n.Notified {
+			t.Fatalf("bot notify after Retry = %+v (%v), want notified", n, err)
+		}
+	})
+
+	t.Run("retried turn still retries temporary start refusal", func(t *testing.T) {
+		f := newEngineFixture(t)
+		id := f.failThenRetry()
+		f.refuse(noEnv)
+		turn, _ := f.turn(id)
+		if turn.Status != TurnQueued || turn.StartRetryAt == nil {
+			t.Fatalf("after temporary refusal on Retry: status=%s uncertain=%v retryAt=%v, want queued for retry",
+				turn.Status, turn.StartUncertain, turn.StartRetryAt)
+		}
+	})
+
+	t.Run("failure after Retry of 10-minute-alerted turn notifies again", func(t *testing.T) {
+		f := newEngineFixture(t)
+		f.bot(f.ann, "chief")
+		m := f.post("chief", "Book it.")
+		f.pass()
+		f.retryUntilFailed(m.TurnID)
+		before := f.count(`SELECT count(*) FROM notification_events`)
+		f.clock.Add(time.Hour)
+		if _, err := f.s.RetryTurn(f.ctx, f.ann, owner, "chief", m.TurnID); err != nil {
+			t.Fatal(err)
+		}
+		f.pass()
+		c := f.commands(hostclient.BotTurnStartKind)
+		cmdID := c[len(c)-1].ID
+		f.exec(`UPDATE commands SET sent_at = $2, attempts = 1 WHERE id = $1`, cmdID, f.clock.Now())
+		f.finish(cmdID, hostclient.CommandFailed, nil, "deadline exceeded")
+		if after := f.count(`SELECT count(*) FROM notification_events`); after != before+1 {
+			t.Fatalf("notices after Retry failure = %d (before %d), want %d", after, before, before+1)
+		}
+	})
+
+	t.Run("late-start revival still sends bot_reply and allows bot notify", func(t *testing.T) {
+		f := newEngineFixture(t)
+		f.bot(f.ann, "chief")
+		m := f.post("chief", "Pay the invoice.")
+		f.pass()
+		cmdID := f.commands(hostclient.BotTurnStartKind)[0].ID
+		f.exec(`UPDATE commands SET status = 'sent', sent_at = $2, attempts = 1 WHERE id = $1`, cmdID, f.clock.Now())
+		f.clock.Add(startTTL + time.Second)
+		f.pass()
+		// Start failed with notice; now the host reports late that the agent started after all.
+		f.finish(cmdID, hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-bot", AgentID: "agent-1"}, "")
+		if _, err := f.s.Reply(f.ctx, f.ann, "host-1", m.TurnID, "Paid."); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.s.Done(f.ctx, f.ann, "host-1", m.TurnID, ""); err != nil {
+			t.Fatal(err)
+		}
+		f.pass()
+		if n := f.count(`SELECT count(*) FROM notification_events WHERE kind = 'bot_reply'`); n != 1 {
+			t.Fatalf("bot_reply notices after late-start revival = %d, want 1", n)
+		}
+	})
 }
