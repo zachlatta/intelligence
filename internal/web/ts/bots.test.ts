@@ -657,6 +657,10 @@ describe("chat scrolling", () => {
   let now: number;
   let resized: () => void;
   let observed: Element[];
+  let origDateNow: typeof Date.now;
+  let origResizeObserver: PropertyDescriptor | undefined;
+  let rectProto: Record<string, unknown> | undefined;
+  let origRectDesc: PropertyDescriptor | undefined;
 
   const height = (el: Element): number => Number((el as HTMLElement).dataset.h ?? 300);
   const total = (): number => [...log.children].reduce((sum, el) => sum + height(el), 0);
@@ -673,12 +677,14 @@ describe("chat scrolling", () => {
     g.EventSource = FakeEventSource;
     g.fetch = async () => new Response(JSON.stringify({ id: 9 }), { status: 201 });
     observed = [];
+    origResizeObserver = Object.getOwnPropertyDescriptor(g, "ResizeObserver");
     g.ResizeObserver = class {
       constructor(fn: () => void) { resized = fn; }
       observe(el: Element): void { observed.push(el); }
       disconnect(): void {}
     };
     now = 1_000_000;
+    origDateNow = Date.now;
     Date.now = () => now;
     log = document.getElementById("bot-chat") as HTMLElement;
     jump = document.querySelector("[data-jump-new]") as HTMLButtonElement;
@@ -691,6 +697,8 @@ describe("chat scrolling", () => {
       set: (v: number) => { top = Math.max(0, Math.min(v, bottom())); },
     });
     const proto = (dom.window as unknown as { HTMLElement: { prototype: HTMLElement } }).HTMLElement.prototype;
+    rectProto = proto as unknown as Record<string, unknown>;
+    origRectDesc = Object.getOwnPropertyDescriptor(proto, "getBoundingClientRect");
     proto.getBoundingClientRect = function (this: HTMLElement): DOMRect {
       const i = [...log.children].indexOf(this);
       if (i < 0) return { top: 0, bottom: 0 } as DOMRect;
@@ -702,6 +710,16 @@ describe("chat scrolling", () => {
 
   afterEach(async () => {
     chat.close();
+    if (rectProto) {
+      if (origRectDesc) Object.defineProperty(rectProto, "getBoundingClientRect", origRectDesc);
+      else delete rectProto.getBoundingClientRect;
+      rectProto = undefined;
+      origRectDesc = undefined;
+    }
+    Date.now = origDateNow;
+    const g = globalThis as Record<string, unknown>;
+    if (origResizeObserver) Object.defineProperty(g, "ResizeObserver", origResizeObserver);
+    else delete g.ResizeObserver;
     await dom?.cleanup();
     dom = undefined;
   });
