@@ -132,10 +132,13 @@ func (s *stubServer) revokedTokens() []string {
 // in up, which come up ready.
 type startEngine struct {
 	// stopping, when set, runs as a container's stop begins (a slow stop).
-	stopping  func(container string)
+	stopping func(container string)
+	// exec, when set, answers what runs in a container (none answers).
+	exec      func(argv []string) ExecResult
 	mu        sync.Mutex
 	up        map[int]bool
 	running   map[string]bool
+	stopErr   error
 	removeErr error
 }
 
@@ -158,14 +161,20 @@ func (e *startEngine) Run(_ context.Context, s ContainerSpec) error {
 	return os.WriteFile(filepath.Join(io, StatusName), b, 0o600)
 }
 
-func (e *startEngine) Exec(context.Context, string, string, string, []string) (ExecResult, error) {
+func (e *startEngine) Exec(_ context.Context, _, _, _ string, argv []string) (ExecResult, error) {
+	if e.exec != nil {
+		return e.exec(argv), nil
+	}
 	return ExecResult{ExitCode: 1, Output: "No such container"}, nil
 }
 
 func (e *startEngine) Stop(_ context.Context, container string, _ time.Duration) error {
 	e.mu.Lock()
-	hook := e.stopping
+	hook, err := e.stopping, e.stopErr
 	e.mu.Unlock()
+	if err != nil {
+		return err
+	}
 	if hook != nil {
 		hook(container)
 	}

@@ -50,6 +50,9 @@ const maxAntigravitySessions = 1024
 type transcriptLimits struct {
 	file, copy int64
 	sessions   int
+	// keepLonger keeps the run's earlier copy of a session whose file is now shorter: a removal's
+	// copies, since a container's stop can cut a file short.
+	keepLonger bool
 }
 
 var defaultTranscriptLimits = transcriptLimits{file: maxTranscriptFile, copy: maxTranscriptCopy, sessions: maxAntigravitySessions}
@@ -219,6 +222,7 @@ func copyAntigravityTranscripts(home, dest, runID string, lim transcriptLimits) 
 	}()
 	var out []TranscriptFile
 	var errs []error
+	var shorter int
 	room := lim.copy
 	for _, id := range ids {
 		in, size, err := openAntigravityTranscript(int(brain.Fd()), id)
@@ -240,6 +244,11 @@ func copyAntigravityTranscripts(home, dest, runID string, lim transcriptLimits) 
 			}
 		}
 		to := AntigravityTranscriptPath(runID, id)
+		if old, err := root.Lstat(to); err == nil && lim.keepLonger && old.Mode().IsRegular() && old.Size() > size {
+			_ = in.Close()
+			shorter++
+			continue
+		}
 		n, sha, err := writeInRoot(root, AntigravityTranscriptRoot, to, in, size)
 		_ = in.Close()
 		if err != nil {
@@ -248,6 +257,9 @@ func copyAntigravityTranscripts(home, dest, runID string, lim transcriptLimits) 
 		}
 		room -= n
 		out = append(out, TranscriptFile{Provider: "antigravity", SessionID: id, Path: to, Bytes: n, SHA256: sha})
+	}
+	if shorter > 0 {
+		errs = append(errs, fmt.Errorf("%d Antigravity transcript(s) left out: shorter than the run's earlier copy, which is kept", shorter))
 	}
 	return out, errors.Join(errs...)
 }

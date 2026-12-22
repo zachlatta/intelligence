@@ -1864,8 +1864,9 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   which checks each object's size). `.../checkpoints/latest` gives the newest complete one with
   presigned GETs. They are never pushed to origin.
 - **Remove.** With `collect`, a last checkpoint (if it fails the removal goes on and says why), then
-  the agents' transcripts (below), `docker stop` (30 s), the container's removal, the credential's
-  revocation, the network and the run's directory. Every end of a run queues it, `done`, `cancel`
+  a first copy of the agents' transcripts (below), `docker stop` (30 s), the container's removal, the
+  credential's revocation, the network, the last copy of the transcripts, now that nothing can write
+  them, and the run's directory. Every end of a run queues it, `done`, `cancel`
   and `fail` alike, as the run's `archive_command`. The run's credentials are revoked the moment it
   ends, so the last checkpoint goes up on the removal instead: the host reports `collecting`, the
   server answers with `collect_command`, the removal's id, while the run has ended, that command is
@@ -1885,7 +1886,9 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   stands down when it arrives (revoking it) rather than recreating what the removal took away; a
   newer generation asked for after the removal starts as ever.
   A removal whose cleanup fails (the container, the credential or the network) fails, reports
-  `failed` rather than `removed`, and keeps the run's record, so it can be run again. A run's
+  `failed` rather than `removed`, and keeps the run's record, with the receipts of the transcripts it
+  copied, so it can be run again (with no record to go by, it keeps the work directory, and no
+  credential, until a removal succeeds). A run's
   agents can leave directories without their owner's write permission (the go command makes its
   module cache's 0555), which a host that is not root cannot empty. A removal that takes the whole
   run directory, its container stopped and removed, removes it itself (`runner.removeRunDir`), only
@@ -1905,7 +1908,7 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
 - **Agent transcripts.** The run's agents write their CLI sessions in the container's `HOME`
   (`/work/home`: Claude Code's `.claude/projects`, Codex's `.codex/sessions`, agy's
   `.gemini/antigravity-cli/brain`, below), which goes with the
-  container. After each checkpoint and before removal the host copies them
+  container. After each checkpoint and at removal the host copies them
   (`runner.CopyTranscripts`) into its own session directories, `HOST_RUNNER_TRANSCRIPTS_DIR` (the
   host user's home by default), as `.claude/projects/intelligence-run-<run>-<project>/...` and
   `.codex/sessions/intelligence-run-<run>/...`, where the host's agent session ingest (PDW) reads
@@ -1921,6 +1924,22 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   Codex sends the gateway) when its date and time are real (Gregorian leap years, hours 00-23,
   minutes and seconds 00-59), else empty: a suffix after the UUID, another prefix, an impossible
   or malformed date or time, or upper case stand for no session, and the row is still kept. A copy that fails is logged; the move or removal goes on.
+- **The last transcripts.** The agents' CLIs still write as their container stops: its SIGTERM has
+  the runner stop Paseo, and they flush, archive or even start a session. So a removal copies twice,
+  before the stop (what there is, should the stop lose it) and after it, just before the run's
+  directory goes; a kept checkout's removal does too. The credential's revocation and the network's
+  removal come before the last copy and never wait for it. The removal's receipts (`transcripts`)
+  are the last copy's, and the first copy's for a session the last one lacks (deleted, or left out)
+  while the host's file still has that size and SHA-256. Both copies keep the host's earlier copy of
+  a session whose file is now shorter, and log how many (a checkpoint's copy follows the file). A
+  removal that fails part way keeps its receipts in the run's record for the one run again, by a
+  restarted host client too. A failed start, and a start a newer generation replaced, copy nothing:
+  the run's home stays for its removal. Delivery stays best effort, and never holds up or fails a
+  removal. It does not cover what a CLI had not written when the stop's 30 seconds ended and it was
+  killed; a session over the limits (its earlier copy, if any, stays, with that copy's receipt); a
+  last copy that fails (a full disk, say), which is logged, the home going all the same; and the
+  receipts of a removal that finished but whose answer was lost and whose directory is gone, though
+  the copies themselves stay on the host.
 - **Archived Codex rollouts.** Codex archives a session by moving its rollout, under the same name,
   from `.codex/sessions/YYYY/MM/DD/` to a flat `.codex/archived_sessions/` (unarchiving moves it
   back to the day its name gives), so a worker whose session was archived before a copy would
@@ -1944,12 +1963,12 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   when opened is not published, and the file it would have replaced stays. What is left out is
   logged, as a count, never a session's name or content. Not covered: an archived rollout Codex
   deleted; a live rollout's copy still follows the live file as before (one over a limit is left
-  out without a log line, and one that shrank replaces its copy); and runs whose containers were
+  out without a log line, and at a checkpoint one that shrank replaces its copy); and runs whose containers were
   removed before this change, whose archived rollouts are gone.
 - **Antigravity transcripts.** agy keeps each session in `.gemini/antigravity-cli/brain/<session
   UUID>/`, and its one authoritative stream is `.system_generated/logs/transcript_full.jsonl` there
   (`transcript.jsonl` beside it truncates; `chunks/` holds fragments). The same copies (each
-  checkpoint and before removal, same limits, the same `transcripts` report) take only that file
+  checkpoint and at removal, same limits, the same `transcripts` report) take only that file
   (`runner.copyAntigravityTranscripts`), for each session directory named exactly by a lower-case
   UUID (at most 1024 a copy, the first by id). Every directory on the way, the container's home
   included, is opened without following a symlink, and the file must be regular with one link, so

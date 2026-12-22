@@ -10,7 +10,10 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
+
+	"golang.org/x/sys/unix"
 )
 
 // Agent transcripts (README, Run containers). A run's agents run in its container's own Paseo
@@ -20,8 +23,9 @@ import (
 // in the container's home, which the host removes with the
 // container. CopyTranscripts copies them into the host's own session directories,
 // where the host's agent session ingest reads every other agent's, under names that keep each run
-// apart. The host copies at each checkpoint and before it removes the container, and reports what
-// it copied to the server, which keeps it in run_agent_transcripts.
+// apart. The host copies at each checkpoint, before it stops the container for its removal, and
+// once more when it has stopped (its agents write their last as it does), before the home goes. It
+// reports what it copied to the server, which keeps it in run_agent_transcripts.
 
 // TranscriptFile is one agent session file copied out of a run's container.
 type TranscriptFile struct {
@@ -83,6 +87,7 @@ func copyTranscriptsWith(home, dest, runID string, lim transcriptLimits) ([]Tran
 	var out []TranscriptFile
 	var total int64
 	var errs []error
+	var shorter int
 	live := map[string]bool{} // the names of the live Codex rollouts, which archived ones must not overwrite
 	for _, src := range transcriptSources {
 		err := fs.WalkDir(root.FS(), src.dir, func(p string, d fs.DirEntry, err error) error {
@@ -101,7 +106,11 @@ func copyTranscriptsWith(home, dest, runID string, lim transcriptLimits) ([]Tran
 			}
 			rel := strings.TrimPrefix(p, src.dir+"/")
 			to := transcriptDest(src.provider, src.dir, runID, rel)
-			f, err := copyTranscript(root, p, filepath.Join(dest, filepath.FromSlash(to)), lim.file, lim.copy-total)
+			f, err := copyTranscript(root, p, filepath.Join(dest, filepath.FromSlash(to)), lim.file, lim.copy-total, lim.keepLonger)
+			if errors.Is(err, errShorter) {
+				shorter++
+				return nil
+			}
 			if err != nil {
 				errs = append(errs, fmt.Errorf("%s: %w", p, err))
 				return nil
@@ -118,6 +127,9 @@ func copyTranscriptsWith(home, dest, runID string, lim transcriptLimits) ([]Tran
 			errs = append(errs, err)
 		}
 	}
+	if shorter > 0 {
+		errs = append(errs, fmt.Errorf("%d transcript(s) left out: shorter than the run's earlier copy, which is kept", shorter))
+	}
 	lim.copy -= total
 	arc, err := copyCodexArchived(home, dest, runID, live, lim)
 	out = append(out, arc...)
@@ -131,9 +143,13 @@ func copyTranscriptsWith(home, dest, runID string, lim transcriptLimits) ([]Tran
 	return out, errors.Join(errs...)
 }
 
+// errShorter is a session file shorter than the run's earlier copy of it, which is kept.
+var errShorter = errors.New("shorter than the run's earlier copy")
+
 // copyTranscript copies name (in root) to to, through a temporary file renamed into place. It
-// leaves out (Bytes -1) a file over maxFile or room.
-func copyTranscript(root *os.Root, name, to string, maxFile, room int64) (TranscriptFile, error) {
+// leaves out (Bytes -1) a file over maxFile or room, and, with keepLonger, one shorter than the
+// copy at to (errShorter) or cut short while it was read.
+func copyTranscript(root *os.Root, name, to string, maxFile, room int64, keepLonger bool) (TranscriptFile, error) {
 	in, err := root.Open(name)
 	if err != nil {
 		return TranscriptFile{}, err
@@ -149,6 +165,9 @@ func copyTranscript(root *os.Root, name, to string, maxFile, room int64) (Transc
 	if st.Size() > maxFile || st.Size() > room {
 		return TranscriptFile{Bytes: -1}, nil
 	}
+	if old, err := os.Lstat(to); err == nil && keepLonger && old.Mode().IsRegular() && old.Size() > st.Size() {
+		return TranscriptFile{}, errShorter
+	}
 	if err := os.MkdirAll(filepath.Dir(to), 0o700); err != nil {
 		return TranscriptFile{}, err
 	}
@@ -160,6 +179,9 @@ func copyTranscript(root *os.Root, name, to string, maxFile, room int64) (Transc
 	h := sha256.New()
 	// A session still being written may grow while it is read: take what was there at Stat.
 	n, err := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(in, st.Size()))
+	if err == nil && keepLonger && n != st.Size() {
+		err = fmt.Errorf("read %d of its %d bytes: left out", n, st.Size())
+	}
 	if cerr := tmp.Close(); err == nil {
 		err = cerr
 	}
@@ -170,4 +192,42 @@ func copyTranscript(root *os.Root, name, to string, maxFile, room int64) (Transc
 		return TranscriptFile{}, err
 	}
 	return TranscriptFile{Bytes: n, SHA256: hex.EncodeToString(h.Sum(nil))}, nil
+}
+
+// mergeTranscripts is what a removal reports after another copy: copied, and those of earlier
+// whose path copied lacks (the session was gone or left out by then) while the host's copy is
+// still the one the receipt describes.
+func mergeTranscripts(dest string, earlier, copied []TranscriptFile) []TranscriptFile {
+	have := map[string]bool{}
+	for _, f := range copied {
+		have[f.Path] = true
+	}
+	out := slices.Clone(copied)
+	for _, f := range earlier {
+		if !have[f.Path] && holdsTranscript(dest, f) {
+			have[f.Path] = true
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+// holdsTranscript says whether dest's file at f.Path is a regular one of f's size and SHA-256.
+func holdsTranscript(dest string, f TranscriptFile) bool {
+	root, err := os.OpenRoot(dest)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = root.Close() }()
+	in, err := root.OpenFile(f.Path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = in.Close() }()
+	if st, err := in.Stat(); err != nil || !st.Mode().IsRegular() || st.Size() != f.Bytes {
+		return false
+	}
+	h := sha256.New()
+	n, err := io.Copy(h, io.LimitReader(in, f.Bytes))
+	return err == nil && n == f.Bytes && hex.EncodeToString(h.Sum(nil)) == f.SHA256
 }

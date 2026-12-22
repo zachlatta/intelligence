@@ -60,7 +60,7 @@ type HostConfig struct {
 	StopGrace          time.Duration // SIGTERM to SIGKILL at removal; default 30 seconds
 	SessionSyncTimeout time.Duration // pre-transition session metadata sync cap; default 3 seconds
 	// TranscriptDir is where the agents' session files are copied out of each run's container (at
-	// each checkpoint and before removal), for the host's agent session ingest: the host user's
+	// each checkpoint and at removal), for the host's agent session ingest: the host user's
 	// home, so they land among its own ~/.claude/projects and ~/.codex/sessions. "" copies none.
 	TranscriptDir string
 	Logf          func(format string, args ...any)
@@ -161,7 +161,8 @@ type RemoveResult struct {
 	Checkpoint *CheckpointResult `json:"checkpoint,omitempty"`
 	// CheckpointError is why the last checkpoint failed; the container was removed anyway.
 	CheckpointError string `json:"checkpointError,omitempty"`
-	// Transcripts are the agents' session files copied out of the container before it went.
+	// Transcripts are the agents' session files copied out of the container's home, as the host
+	// holds them: with a removal that succeeded, what they held once the container had stopped.
 	Transcripts []TranscriptFile `json:"transcripts,omitempty"`
 }
 
@@ -186,6 +187,9 @@ type state struct {
 	// Failed marks the record a failed start leaves (its container, network and credential gone,
 	// a checkout it found kept): no command but the run's removal acts on it.
 	Failed bool `json:"failed,omitempty"`
+	// Transcripts are what the run's removal has copied so far, for the receipts of the one run
+	// again after it failed: the agents' home may be gone by then.
+	Transcripts []TranscriptFile `json:"transcripts,omitempty"`
 }
 
 // owner is the server path of the run (or bot turn) the container belongs to.
@@ -939,7 +943,7 @@ func (m *Manager) checkpoint(ctx context.Context, runID, reason string, step *in
 	}
 	if r.st.Repo == "" {
 		// No checkout: nothing to keep, but its agents' sessions.
-		return CheckpointResult{Transcripts: m.copyTranscripts(runID, r.dir)}, nil
+		return CheckpointResult{Transcripts: m.copyTranscripts(runID, r.dir, false)}, nil
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -956,7 +960,7 @@ func (m *Manager) checkpoint(ctx context.Context, runID, reason string, step *in
 	if err != nil {
 		return cp, err
 	}
-	cp.Transcripts = m.copyTranscripts(runID, r.dir)
+	cp.Transcripts = m.copyTranscripts(runID, r.dir, false)
 	return cp, nil
 }
 
@@ -1093,6 +1097,7 @@ func lastLines(s string, n int) string {
 // and does not stop the removal); then SIGTERM, which has the runner stop Paseo and write io/collect
 // (uploaded when collect found the container gone); the container's removal; the revocation of
 // its run credential, which revokes its gateway tokens; the run network; and the run's directory.
+// The agents' sessions are copied out before the SIGTERM and again before the directory goes.
 func (m *Manager) Remove(ctx context.Context, runID string, collect bool) (RemoveResult, error) {
 	if !runIDRE.MatchString(runID) {
 		return RemoveResult{}, errors.New("a run container needs the run's id")
@@ -1109,13 +1114,20 @@ func (m *Manager) Remove(ctx context.Context, runID string, collect bool) (Remov
 		err := errors.Join(m.cfg.Engine.RemoveRun(ctx, runID), m.cfg.Network.Remove(ctx, runID))
 		var res RemoveResult
 		if dir, derr := m.runDir(runID); derr == nil {
-			res.Transcripts = m.copyTranscripts(runID, dir)
-			if name := keptCheckoutName(dir); collect && hasKeptCheckout(dir, name) {
+			res.Transcripts = m.copyTranscripts(runID, dir, true)
+			name := keptCheckoutName(dir)
+			switch {
+			case collect && hasKeptCheckout(dir, name):
 				// A checkout an earlier removal (or a failed start) kept, its record gone: the
 				// removal run again (its answer lost, the host client restarted) keeps it too.
 				res.CheckpointError = "no last checkpoint: the run has no container on this host; " + checkoutKept
 				err = errors.Join(err, keepOnlyCheckout(dir, name))
-			} else {
+			case err != nil:
+				// Not removed: the agents' home stays, with no credential, for the removal run again.
+				if kerr := keepOnlyCheckout(dir, ""); !errors.Is(kerr, os.ErrNotExist) {
+					err = errors.Join(err, kerr)
+				}
+			default:
 				_ = os.RemoveAll(dir)
 			}
 		}
@@ -1168,9 +1180,16 @@ func (m *Manager) Remove(ctx context.Context, runID string, collect bool) (Remov
 			res.CheckpointError += "; " + checkoutKept
 		}
 	}
-	// The container's home goes with it: its agents' sessions are copied out first.
-	res.Transcripts = m.copyTranscripts(runID, r.dir)
-	if err := m.teardown(ctx, r, "container_exit", how); err != nil {
+	// The agents' sessions as they are now, should the stop lose or cut short one; the teardown
+	// copies them again once the container has stopped.
+	r.mu.Lock()
+	m.collectTranscripts(r)
+	r.mu.Unlock()
+	err := m.teardown(ctx, r, "container_exit", how)
+	r.mu.Lock()
+	res.Transcripts = r.st.Transcripts
+	r.mu.Unlock()
+	if err != nil {
 		// Not removed: the record stays, so the removal can be run again.
 		err = fmt.Errorf("removing the run's container: %w", err)
 		cctx, cancel := m.cleanupContext(ctx)
@@ -1273,7 +1292,10 @@ const (
 )
 
 // teardown stops and removes r's container, revokes its credential and removes its network and
-// its directory (how says what of the directory stays). Each step runs whatever the earlier ones
+// its directory (how says what of the directory stays). A removal's copies the agents' sessions
+// just before the directory goes, once nothing in the container can write them (it stopped or was
+// removed), and after the credential and network, which so never wait for the copy; its receipts
+// are in the run's record (state.Transcripts). Each step runs whatever the earlier ones
 // did, and what failed is the error. Failed, the run's record stays, so its removal can run again.
 // A start a newer generation replaced on this host touches only its own container and credential:
 // the run's network, containers and directory are the newer one's.
@@ -1283,12 +1305,16 @@ func (m *Manager) teardown(ctx context.Context, r *run, reason string, how teard
 	defer r.mu.Unlock()
 	_, replaced := m.superseded(r)
 	var errs []error
+	stopped := true
 	if err := m.cfg.Engine.Stop(ctx, r.st.Container, m.cfg.StopGrace); err != nil {
+		stopped = false
 		errs = append(errs, fmt.Errorf("stopping %s: %w", r.st.Container, err))
 	}
 	if !replaced {
 		if err := m.cfg.Engine.RemoveRun(ctx, r.st.RunID); err != nil {
 			errs = append(errs, fmt.Errorf("removing its containers: %w", err))
+		} else {
+			stopped = true
 		}
 	}
 	if r.st.Root != "" {
@@ -1308,6 +1334,13 @@ func (m *Manager) teardown(ctx context.Context, r *run, reason string, how teard
 	if replaced {
 		return errors.Join(errs...)
 	}
+	if how != failedStart {
+		if stopped {
+			m.collectTranscripts(r)
+		}
+		m.saveReceipts(r)
+	}
+	cleaned := len(errs) == 0
 	switch {
 	case how == failedStart:
 		if err := os.RemoveAll(filepath.Join(r.dir, "io")); err != nil {
@@ -1329,6 +1362,9 @@ func (m *Manager) teardown(ctx context.Context, r *run, reason string, how teard
 		if err := removeRunDir(r.dir); err != nil {
 			errs = append(errs, fmt.Errorf("removing its directory: %w", err))
 		}
+	}
+	if how != failedStart && cleaned && len(errs) > 0 {
+		m.saveReceipts(r) // the record may have gone with part of the directory
 	}
 	err := errors.Join(errs...)
 	if err != nil {
@@ -1635,14 +1671,32 @@ func (m *Manager) Close() {
 	}
 }
 
+// collectTranscripts copies the agents' sessions for r's removal and brings its receipts
+// (state.Transcripts) up to date. The caller holds r.mu.
+func (m *Manager) collectTranscripts(r *run) {
+	copied := m.copyTranscripts(r.st.RunID, r.dir, true)
+	r.st.Transcripts = mergeTranscripts(m.cfg.TranscriptDir, r.st.Transcripts, copied)
+}
+
+// saveReceipts records r with its removal's receipts, for the removal run again if this one does
+// not finish. A failure is logged: the removal goes on.
+func (m *Manager) saveReceipts(r *run) {
+	if err := m.save(r); err != nil {
+		m.cfg.Logf("runner: run %s: recording its removal's transcripts: %v", r.st.RunID, err)
+	}
+}
+
 // copyTranscripts copies the agents' session files out of the run's container home (in its work
 // directory, dir/work/home) to the host's transcript directory, and returns what it copied. A
-// failure is logged, never fatal: the move or removal goes on.
-func (m *Manager) copyTranscripts(runID, dir string) []TranscriptFile {
+// removal's copy keeps the host's earlier copy of a session whose file is now shorter. A failure is
+// logged, never fatal: the move or removal goes on.
+func (m *Manager) copyTranscripts(runID, dir string, removal bool) []TranscriptFile {
 	if m.cfg.TranscriptDir == "" {
 		return nil
 	}
-	files, err := CopyTranscripts(filepath.Join(dir, "work", "home"), m.cfg.TranscriptDir, runID)
+	lim := defaultTranscriptLimits
+	lim.keepLonger = removal
+	files, err := copyTranscriptsWith(filepath.Join(dir, "work", "home"), m.cfg.TranscriptDir, runID, lim)
 	if err != nil {
 		m.cfg.Logf("runner: run %s: copying its agents' transcripts: %v", runID, err)
 	}
