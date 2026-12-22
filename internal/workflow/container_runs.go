@@ -552,7 +552,7 @@ func (e *Engine) retryContainerCreate(ctx context.Context, tx pgx.Tx, r run, rea
 // pending_command pointer so a lost host can never restart a terminal or moved run.
 func (e *Engine) containerCommandUpdated(ctx context.Context, tx pgx.Tx, r run, c fleet.Command, res hostclient.CommandResult) error {
 	at := e.Now()
-	if r.Status == Succeeded || r.Status == Failed || r.Status == Canceled || r.Status == Queued || r.Host == "" || r.Host != c.Host {
+	if r.Status == Succeeded || r.Status == Failed || r.Status == Canceled || r.Status == Queued || r.Host != c.Host {
 		_, err := tx.Exec(ctx, `UPDATE workflow_runs SET pending_command = NULL WHERE id = $1 AND pending_command = $2`, r.ID, c.ID)
 		return err
 	}
@@ -795,7 +795,7 @@ func (e *Engine) setContainerWait(ctx context.Context, tx pgx.Tx, r run, status 
 // recordContainerTranscripts keeps, in run_agent_transcripts, the agents' session files a V2 run's
 // host copied out of its container with a checkpoint or the container's removal (runner
 // CopyTranscripts). UpdateCommand records them atomically when the result arrives; calling this
-// again from CommandUpdated is idempotent and reconciles any succeeded command recorded without it.
+// again from CommandUpdated is idempotent and reconciles any command recorded without it.
 func (e *Engine) recordContainerTranscripts(ctx context.Context, c fleet.Command, res hostclient.CommandResult) error {
 	if res.RunContainer == nil {
 		return nil

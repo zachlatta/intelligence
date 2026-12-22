@@ -84,23 +84,15 @@ func (m *Manager) removeContainerScoped(ctx context.Context, container string) e
 var errNoContainerRemover = errors.New("container engine does not support container-scoped removal")
 
 // removeAbandonedLocked stops and retires one abandoned guest strictly bound to req.ContainerID
-// and *req.Generation. It never calls unscoped RemoveRun, never executes git or any guest-chosen
-// command on the host, never reports live phase/sessions or uploads to the run's active checkpoint
-// history, never touches a newer replacement generation, fails closed on ambiguous local state,
-// copies final transcripts, and preserves all non-credential work under work/ in a separate
-// bounded recovery directory outside the run's active directory.
+// and *req.Generation, which RemoveCommand has checked name the same container. It never calls
+// unscoped RemoveRun, never executes git or any guest-chosen command on the host, never reports
+// live phase/sessions or uploads to the run's active checkpoint history, never touches a newer
+// replacement generation, fails closed on ambiguous local state, copies final transcripts, and
+// preserves all non-credential work under work/ in a separate bounded recovery directory outside
+// the run's active directory.
 func (m *Manager) removeAbandonedLocked(ctx context.Context, req RemoveRequest) (removeOutcome, error) {
-	if req.ContainerID == "" || req.Generation == nil || *req.Generation < 0 {
-		return removeOutcome{res: RemoveResult{FailureKind: RemoveFailureAmbiguous}}, errors.New("abandoned cleanup requires containerId and generation")
-	}
-	targetGen := *req.Generation
-	wantContainer, err := ContainerName(req.RunID, targetGen)
-	if err != nil || req.ContainerID != wantContainer {
-		return removeOutcome{res: RemoveResult{FailureKind: RemoveFailureAmbiguous}}, errors.New("abandoned cleanup containerId does not match runId and generation")
-	}
-	targetContainer := req.ContainerID
-	genCopy := targetGen
-	res := RemoveResult{Container: targetContainer, Generation: &genCopy}
+	targetGen, targetContainer := *req.Generation, req.ContainerID
+	res := RemoveResult{Container: targetContainer, Generation: &targetGen}
 
 	cur, loadErr := m.recordStrict(req.RunID)
 	if loadErr != nil && !errors.Is(loadErr, os.ErrNotExist) {
@@ -295,9 +287,8 @@ func applyRecoveryInfo(res *RemoveResult, info recoveryInfo) {
 }
 
 // isRuntimeWorkSkip reports entries under work/ that are agent runtime or clone-staging temp
-// directories rather than user/agent work to preserve. A repo checkout named "<x>.clone" or a
-// guest directory ending in ".clone" is never skipped; only "<repoName>.clone" when it is not a
-// git checkout (Prepare's incomplete clone staging dir) is skipped.
+// directories rather than user/agent work to preserve. Of names ending in ".clone", only
+// "<repoName>.clone" that is not a git checkout (Prepare's incomplete clone) is skipped.
 func isRuntimeWorkSkip(workDir, name, repoName string) bool {
 	if name == "home" || name == GoTmpDir {
 		return true
@@ -364,8 +355,7 @@ func (m *Manager) preserveAbandonedWork(runDir, repoURL, repoName, runID, contai
 
 // lookupOrRepairRecovered reads existing recovery metadata for (runID, gen), or reconstructs and
 // atomically persists recovery.json if work was moved into <StateDir>/recovered/<run12>-g<gen>/
-// before a crash. Guest files live under <dstRoot>/work/ (with fallback detection of legacy
-// top-level entries at <dstRoot>/ so pre-existing crashed moves still repair cleanly).
+// before a crash.
 func (m *Manager) lookupOrRepairRecovered(runID, containerID string, gen int, repoURL, repoName string) (recoveryInfo, error) {
 	n, err := netfw.NamesFor(runID)
 	if err != nil {
@@ -385,7 +375,6 @@ func (m *Manager) lookupOrRepairRecovered(runID, containerID string, gen int, re
 	// Preserved guest work under <dstRoot>/work/: count EVERY entry (including *.tmp and guest
 	// recovery.json) without filtering.
 	var preserved []string
-	workBase := dstWork
 	if workEntries, err := os.ReadDir(dstWork); err == nil {
 		for _, e := range workEntries {
 			preserved = append(preserved, e.Name())
@@ -393,37 +382,20 @@ func (m *Manager) lookupOrRepairRecovered(runID, containerID string, gen int, re
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return recoveryInfo{}, err
 	}
-	// Back-compat: if work was moved directly under <dstRoot>/ (e.g. before a crash on an older
-	// layout), detect those non-metadata entries too.
-	if len(preserved) == 0 {
-		rootEntries, err := os.ReadDir(dstRoot)
-		if err != nil {
-			return recoveryInfo{}, err
-		}
-		for _, e := range rootEntries {
-			if e.Name() == recoveryMetaName || e.Name() == recoveryMetaName+".tmp" || e.Name() == recoveredWorkSubdir {
-				continue
-			}
-			preserved = append(preserved, e.Name())
-		}
-		if len(preserved) > 0 {
-			workBase = dstRoot
-		}
-	}
 	if len(preserved) == 0 {
 		return recoveryInfo{}, nil
 	}
 	slices.Sort(preserved)
 
-	// Determine the primary git checkout inside workBase (refusing symlinks on the checkout
+	// Determine the primary git checkout inside dstWork (refusing symlinks on the checkout
 	// directory or .git) and read HEAD in pure Go without executing git or blocking on FIFOs.
 	checkoutName := ""
-	if repoName != "" && isSafeLocalCheckout(workBase, repoName) {
+	if repoName != "" && isSafeLocalCheckout(dstWork, repoName) {
 		checkoutName = repoName
 	}
 	if checkoutName == "" {
 		for _, name := range preserved {
-			if isSafeLocalCheckout(workBase, name) {
+			if isSafeLocalCheckout(dstWork, name) {
 				checkoutName = name
 				break
 			}
@@ -432,7 +404,7 @@ func (m *Manager) lookupOrRepairRecovered(runID, containerID string, gen int, re
 
 	var head string
 	if checkoutName != "" {
-		head = readGitHeadSafe(workBase, checkoutName)
+		head = readGitHeadSafe(dstWork, checkoutName)
 	}
 	// Report uncommitted conservatively without executing git status against guest config.
 	uncommitted := true
@@ -508,8 +480,9 @@ func isSafeLocalCheckout(workBase, name string) bool {
 
 // readGitHeadSafe reads HEAD's commit SHA from <workBase>/<checkoutName>/.git in pure Go using
 // os.OpenRoot at workBase, never running git or any guest-configured hook/fsmonitor/filter on the
-// host, refusing symlinks on the checkout directory, .git, or ref files, and using O_NONBLOCK +
-// IsRegular so guest-created FIFOs can never block cleanup.
+// host. The checkout directory, .git and the files read must not be symlinks themselves, and no
+// symlink on the way to a ref can lead outside workBase (os.Root follows those that stay inside).
+// O_NONBLOCK + IsRegular keep guest-created FIFOs from blocking cleanup.
 func readGitHeadSafe(workBase, checkoutName string) string {
 	if !isSafeLocalCheckout(workBase, checkoutName) {
 		return ""

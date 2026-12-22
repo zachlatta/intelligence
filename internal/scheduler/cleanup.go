@@ -160,6 +160,19 @@ func recordCleanupResultTx(ctx context.Context, tx pgx.Tx, c fleet.Command, res 
 		rem = res.RunContainer.Remove
 	}
 	recKept, recDir, recHead, recUncommitted, recDetail, txCount := sanitizeCleanupEvidence(rem)
+	if recKept || txCount > 0 {
+		// Whatever the outcome, keep what this attempt preserved; a later one never erases it.
+		if _, err := tx.Exec(ctx, `UPDATE run_container_cleanups
+			SET recovery_kept = recovery_kept OR $2,
+				recovery_dir = CASE WHEN $3 <> '' THEN $3 ELSE recovery_dir END,
+				recovery_head = CASE WHEN $4 <> '' THEN $4 ELSE recovery_head END,
+				recovery_uncommitted = CASE WHEN $2 THEN $5 ELSE recovery_uncommitted END,
+				recovery_detail = CASE WHEN $6 <> '' THEN $6 ELSE recovery_detail END,
+				transcript_count = GREATEST(transcript_count, $7)
+			WHERE id = $1::uuid`, id, recKept, recDir, recHead, recUncommitted, recDetail, txCount); err != nil {
+			return err
+		}
+	}
 
 	switch c.Status {
 	case hostclient.CommandSucceeded:
@@ -175,16 +188,8 @@ func recordCleanupResultTx(ctx context.Context, tx pgx.Tx, c fleet.Command, res 
 			return nil
 		}
 		if _, err := tx.Exec(ctx, `UPDATE run_container_cleanups
-			SET status = 'succeeded', last_error = '',
-				recovery_kept = CASE WHEN $2 THEN true ELSE recovery_kept END,
-				recovery_dir = CASE WHEN $3 <> '' THEN $3 ELSE recovery_dir END,
-				recovery_head = CASE WHEN $4 <> '' THEN $4 ELSE recovery_head END,
-				recovery_uncommitted = CASE WHEN $2 THEN $5 ELSE recovery_uncommitted END,
-				recovery_detail = CASE WHEN $6 <> '' THEN $6 ELSE recovery_detail END,
-				transcript_count = GREATEST(transcript_count, $7),
-				updated_at = $8, completed_at = coalesce(completed_at, $8)
-			WHERE id = $1::uuid`,
-			id, recKept, recDir, recHead, recUncommitted, recDetail, txCount, at); err != nil {
+			SET status = 'succeeded', last_error = '', updated_at = $2, completed_at = coalesce(completed_at, $2)
+			WHERE id = $1::uuid`, id, at); err != nil {
 			return err
 		}
 		if prevStatus == "succeeded" {
@@ -235,22 +240,12 @@ func recordCleanupResultTx(ctx context.Context, tx pgx.Tx, c fleet.Command, res 
 		if errMsg == "" {
 			errMsg = "cleanup command " + c.Status
 		}
-		if len(errMsg) > 1000 {
-			errMsg = errMsg[:1000]
-		}
+		errMsg = clip(errMsg, 1000)
 		terminal := isNonRetryableCleanupError(rem, errMsg) || attempts >= maxAtt
 		if terminal {
 			if _, err := tx.Exec(ctx, `UPDATE run_container_cleanups
-				SET status = 'failed', last_error = $2,
-					recovery_kept = CASE WHEN $3 THEN true ELSE recovery_kept END,
-					recovery_dir = CASE WHEN $4 <> '' THEN $4 ELSE recovery_dir END,
-					recovery_head = CASE WHEN $5 <> '' THEN $5 ELSE recovery_head END,
-					recovery_uncommitted = CASE WHEN $3 THEN $6 ELSE recovery_uncommitted END,
-					recovery_detail = CASE WHEN $7 <> '' THEN $7 ELSE recovery_detail END,
-					transcript_count = GREATEST(transcript_count, $8),
-					updated_at = $9, completed_at = $9
-				WHERE id = $1::uuid`,
-				id, errMsg, recKept, recDir, recHead, recUncommitted, recDetail, txCount, at); err != nil {
+				SET status = 'failed', last_error = $2, updated_at = $3, completed_at = $3
+				WHERE id = $1::uuid`, id, errMsg, at); err != nil {
 				return err
 			}
 			var step int
@@ -265,16 +260,8 @@ func recordCleanupResultTx(ctx context.Context, tx pgx.Tx, c fleet.Command, res 
 		}
 		delay := cleanupRetryDelay(attempts)
 		_, err := tx.Exec(ctx, `UPDATE run_container_cleanups
-			SET status = 'pending', command_id = NULL, last_error = $2,
-				recovery_kept = CASE WHEN $3 THEN true ELSE recovery_kept END,
-				recovery_dir = CASE WHEN $4 <> '' THEN $4 ELSE recovery_dir END,
-				recovery_head = CASE WHEN $5 <> '' THEN $5 ELSE recovery_head END,
-				recovery_uncommitted = CASE WHEN $3 THEN $6 ELSE recovery_uncommitted END,
-				recovery_detail = CASE WHEN $7 <> '' THEN $7 ELSE recovery_detail END,
-				transcript_count = GREATEST(transcript_count, $8),
-				updated_at = $9, next_attempt_at = $10
-			WHERE id = $1::uuid`,
-			id, errMsg, recKept, recDir, recHead, recUncommitted, recDetail, txCount, at, at.Add(delay))
+			SET status = 'pending', command_id = NULL, last_error = $2, updated_at = $3, next_attempt_at = $4
+			WHERE id = $1::uuid`, id, errMsg, at, at.Add(delay))
 		return err
 	}
 	return nil
@@ -295,12 +282,17 @@ func sanitizeCleanupEvidence(rem *runner.RemoveResult) (kept bool, dir, head str
 			head = rem.RecoveryHead
 		}
 		uncommitted = rem.RecoveryUncommitted
-		detail = strings.TrimSpace(rem.RecoveryDetail)
-		if len(detail) > 500 {
-			detail = detail[:500]
-		}
+		detail = clip(strings.TrimSpace(rem.RecoveryDetail), 500)
 	}
 	return kept, dir, head, uncommitted, detail, txCount
+}
+
+// clip is at most the first n bytes of s, cut at a whole character: Postgres refuses invalid UTF-8.
+func clip(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return strings.ToValidUTF8(s[:n], "")
 }
 
 func isTerminalRunStatus(status string) bool {
@@ -552,11 +544,10 @@ func (s *Scheduler) dispatchCleanupTx(ctx context.Context, tx pgx.Tx, id string,
 		}
 	}
 
-	gen := generation
 	args, err := json.Marshal(hostclient.RunContainerRemoveArgs{
 		RunID:       runID,
 		ContainerID: containerID,
-		Generation:  &gen,
+		Generation:  &generation,
 		Abandoned:   true,
 	})
 	if err != nil {

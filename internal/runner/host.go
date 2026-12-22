@@ -361,25 +361,22 @@ func (m *Manager) noteRemoved(runID string, gen int) {
 	if g, ok := m.asked[runID]; ok && g > gen {
 		gen = g
 	}
-	if gen < 0 {
-		return
-	}
-	if m.removedThrough == nil {
-		m.removedThrough = map[string]int{}
-	}
-	if g, ok := m.removedThrough[runID]; !ok || gen > g {
-		m.removedThrough[runID] = gen
-	}
+	m.noteRemovedThroughLocked(runID, gen)
 }
 
 // noteRemovedExact records a scoped removal of generation gen without advancing past newer
 // generations already asked for on this host.
 func (m *Manager) noteRemovedExact(runID string, gen int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.noteRemovedThroughLocked(runID, gen)
+}
+
+// noteRemovedThroughLocked raises runID's removed generation to gen (-1 for none), with m.mu held.
+func (m *Manager) noteRemovedThroughLocked(runID string, gen int) {
 	if gen < 0 {
 		return
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.removedThrough == nil {
 		m.removedThrough = map[string]int{}
 	}

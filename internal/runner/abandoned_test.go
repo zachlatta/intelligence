@@ -337,12 +337,13 @@ func TestAbandonedScopedCleanupRetryWithNewCommandAndCrashBetweenMoveAndMeta(t *
 		initGitCheckout(t, co)
 		writeFile(t, filepath.Join(co, "draft.txt"), "uncheckpointed\n")
 
-		// Simulate crash right after moving checkout into recovered/<run12>-g0/ before recovery.json is written.
+		// Simulate crash right after moving checkout into recovered/<run12>-g0/work/ before recovery.json is written.
 		dst := filepath.Join(f.cfg.StateDir, recoveredDirName, filepath.Base(f.dir)+"-g0")
-		if err := os.MkdirAll(dst, 0o700); err != nil {
+		dstWork := filepath.Join(dst, recoveredWorkSubdir)
+		if err := os.MkdirAll(dstWork, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Rename(co, filepath.Join(dst, name)); err != nil {
+		if err := os.Rename(co, filepath.Join(dstWork, name)); err != nil {
 			t.Fatal(err)
 		}
 		f.restart(t)
@@ -358,7 +359,7 @@ func TestAbandonedScopedCleanupRetryWithNewCommandAndCrashBetweenMoveAndMeta(t *
 		if _, err := os.Stat(filepath.Join(dst, recoveryMetaName)); err != nil {
 			t.Fatalf("recovery.json not reconstructed: %v", err)
 		}
-		if b, err := os.ReadFile(filepath.Join(dst, name, "draft.txt")); err != nil || string(b) != "uncheckpointed\n" {
+		if b, err := os.ReadFile(filepath.Join(dstWork, name, "draft.txt")); err != nil || string(b) != "uncheckpointed\n" {
 			t.Fatalf("preserved draft.txt = %q (%v)", b, err)
 		}
 	})

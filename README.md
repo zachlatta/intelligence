@@ -1776,7 +1776,7 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   reject (fail closed) and updated hosts execute without touching newer replacements: stopping only
   that container, retiring its network, relays and credential state, copying final transcripts, and
   preserving all non-credential work under `work/` separately in
-  `<StateDir>/recovered/<run12>-g<generation>/` (bounded by count and age).
+  `<HOST_RUNNER_STATE_DIR>/recovered/<run12>-g<generation>/work/` (the newest 64, for 14 days).
 - **Create.** The host (`runner.Manager`) removes any older container of the run, makes the run's
   network (`netfw`), mints a run credential bound to the container `ir-<run12>-g<generation>`
   (`POST /api/v2/runs/{id}/credentials`), derives a gateway token from it, and, when the run has
@@ -1966,7 +1966,8 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   uncertainty (`failed` with `uncertain: true`) rather than empty success. On the server,
   `fleet.Registry.UpdateCommand` commits the command result and its valid `run_agent_transcripts`
   rows atomically in one transaction (a rejected receipt write rolls back so the command stays
-  retryable; only succeeded commands record receipts). Repeated replies for the same command are
+  retryable; only succeeded commands, and failed `abandoned` removals that copied some, record
+  receipts). Repeated replies for the same command are
   no-ops and keep `copied_at` unchanged; older checkpoint replies (delayed first replies or
   duplicates) never overwrite a newer checkpoint or a committed removal receipt (whether the run's
   `archive_command` or a retired generation's removal on a move or host loss), while preserving
@@ -2034,7 +2035,9 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   directory's name, with the run kept apart.
 - **State.** `run_containers` (each run's current container: host, container, generation, image,
   phase, head, the checkpoint it restored), `run_container_events` (every phase reported, `POST
-  /api/v2/runs/{id}/container`, refused from an older generation), `run_artifacts` (each
+  /api/v2/runs/{id}/container`, refused from an older generation), `run_container_cleanups` (each
+  container left on a lost host: its cleanup's status, attempts, last error and the work it
+  preserved), `run_artifacts` (each
   checkpoint file's object key, size, sha256, head, branch, base and expiry, 14 days) and
   `run_agent_transcripts` (above). A host client that restarts picks its running run containers up
   again from `run.json` in each run's directory.
@@ -3122,7 +3125,8 @@ retired, archived, or silent 5 minutes whatever its lifecycle, so a draining hos
 its run credentials revoked (`host_lost`), a `host_lost` event, and waits in its pool again, ahead
 of the others, to go on from its current step on another host: once. That placement is a
 `reschedule` in `workflow_run_host_moves`. A run that loses a second host fails. An intermittent
-host that is away keeps its runs.
+host that is away keeps its runs. What a lost host still runs of a run that moved or ended is
+cleaned up when the host is back (`run_container_cleanups`; Run containers, Host commands).
 
 ### V2 workflow runs
 

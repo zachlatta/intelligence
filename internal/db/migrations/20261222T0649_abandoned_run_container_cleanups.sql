@@ -51,10 +51,10 @@ COMMENT ON COLUMN run_container_cleanups.attempts IS 'how many scoped cleanup co
 COMMENT ON COLUMN run_container_cleanups.max_attempts IS 'maximum scoped cleanup attempts before marking incomplete cleanup failed';
 COMMENT ON COLUMN run_container_cleanups.command_id IS 'the latest scoped run_container_remove command dispatched for this cleanup';
 COMMENT ON COLUMN run_container_cleanups.last_error IS 'the last failure or refusal reason, empty once succeeded or superseded';
-COMMENT ON COLUMN run_container_cleanups.recovery_kept IS 'whether uncheckpointed checkout work was preserved separately on the host';
+COMMENT ON COLUMN run_container_cleanups.recovery_kept IS 'whether uncheckpointed work was preserved separately on the host';
 COMMENT ON COLUMN run_container_cleanups.recovery_dir IS 'relative recovery directory under the host runner state directory where uncheckpointed work was preserved';
 COMMENT ON COLUMN run_container_cleanups.recovery_head IS 'git HEAD commit of the preserved checkout, if readable';
-COMMENT ON COLUMN run_container_cleanups.recovery_uncommitted IS 'whether the preserved checkout had uncommitted or untracked changes';
+COMMENT ON COLUMN run_container_cleanups.recovery_uncommitted IS 'whether the preserved work may hold uncommitted changes: true for any preserved work, as the host never runs git in it to tell';
 COMMENT ON COLUMN run_container_cleanups.recovery_detail IS 'short summary of the preserved recovery state';
 COMMENT ON COLUMN run_container_cleanups.transcript_count IS 'number of agent session transcript files reported copied by the cleanup';
 COMMENT ON COLUMN run_container_cleanups.created_at IS 'when the abandoned cleanup was armed';
