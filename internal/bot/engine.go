@@ -1188,9 +1188,13 @@ func (e *Engine) reconcileOne(ctx context.Context, x running, now time.Time) err
 		e.wakeIn(idlePoll) // its answer may be in a transcript still on its way
 		return nil
 	}
-	// Wait Settle after the agent goes idle (even if it already replied or went quiet) so a
-	// trailing transcript entry — including a provider error — has time to arrive before finalizing.
+	// Wait Settle after the agent goes idle so a trailing transcript entry — including a provider
+	// error — has time to arrive before finalizing. A turn that already replied/kept quiet and
+	// already has a transcript entry settles at once.
 	settle := e.settle()
+	if (x.replied || x.outcome != "") && x.answered {
+		settle = 0
+	}
 	switch {
 	case settle > 0 && x.idleSince == nil:
 		e.wakeIn(settle)
