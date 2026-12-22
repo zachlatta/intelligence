@@ -79,7 +79,10 @@ SELECT b.id,
                                  OR EXISTS (SELECT 1 FROM bot_messages u
                                             WHERE u.turn_id = t.id AND u.role = 'user' AND u.origin_class = 'owner')
                                  OR EXISTS (SELECT 1 FROM bot_messages u
-                                            WHERE u.id = t.trigger_message_id AND u.role = 'user' AND u.origin_class = 'owner'))))) AS unread_count,
+                                            WHERE u.id = t.trigger_message_id AND u.role = 'user' AND u.origin_class = 'owner')
+                                 OR EXISTS (SELECT 1 FROM bot_turns r
+                                            JOIN bot_messages u ON u.turn_id = r.id
+                                            WHERE r.retry_of_turn_id = t.id AND u.role = 'user' AND u.origin_class = 'owner'))))) AS unread_count,
        g.id AS active_goal_id,
        g.title AS active_goal_title,
        g.status AS active_goal_status,

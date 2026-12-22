@@ -1462,6 +1462,22 @@ func (e *Engine) settleFinished(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
+// turnHasOwnerMessageTx reports whether turnID (or its retry/original counterpart when a
+// provider-error retry took over user messages) has a message from the owner.
+func turnHasOwnerMessageTx(ctx context.Context, tx pgx.Tx, turnID string) (bool, error) {
+	var hasOwner bool
+	err := tx.QueryRow(ctx, `SELECT
+		EXISTS (SELECT 1 FROM bot_messages WHERE turn_id = $1::uuid AND role = 'user' AND origin_class = 'owner')
+		OR EXISTS (SELECT 1 FROM bot_messages u JOIN bot_turns t ON t.trigger_message_id = u.id
+			WHERE t.id = $1::uuid AND u.role = 'user' AND u.origin_class = 'owner')
+		OR EXISTS (SELECT 1 FROM bot_turns t JOIN bot_turns p ON p.id = t.retry_of_turn_id
+			JOIN bot_messages u ON u.id = p.trigger_message_id
+			WHERE t.id = $1::uuid AND u.role = 'user' AND u.origin_class = 'owner')
+		OR EXISTS (SELECT 1 FROM bot_turns r JOIN bot_messages u ON u.turn_id = r.id
+			WHERE r.retry_of_turn_id = $1::uuid AND u.role = 'user' AND u.origin_class = 'owner')`, turnID).Scan(&hasOwner)
+	return hasOwner, err
+}
+
 // settleTurn queues the sync of a finished turn's workspace back into bot_files and tells the
 // owner of its reply when they had a message in the turn (bot_reply for a chat turn, bot_alert for
 // another) and it sent no notice yet, as the bot's notify policy and quiet hours allow.
@@ -1558,37 +1574,51 @@ func (e *Engine) settleTurn(ctx context.Context, account int64, id string) error
 		}
 		out = append(out, goalPushes...)
 		kick = kick || goalKick
-		if !goalNotified && t.NotifyCount == 0 && t.Status == TurnSucceeded && t.Replied {
-			var hasOwner bool
-			// as bot_status.unread_count counts it
-			if err := tx.QueryRow(ctx, `SELECT
-				EXISTS (SELECT 1 FROM bot_messages WHERE turn_id = $1 AND role = 'user' AND origin_class = 'owner')
-				OR EXISTS (SELECT 1 FROM bot_messages u JOIN bot_turns t ON t.trigger_message_id = u.id
-					WHERE t.id = $1 AND u.role = 'user' AND u.origin_class = 'owner')`, t.ID).Scan(&hasOwner); err != nil {
-				return nil, err
+		if !goalNotified && t.NotifyCount == 0 && t.Status == TurnSucceeded {
+			replyTurnID := ""
+			if t.Replied {
+				replyTurnID = t.ID
 			}
-			if hasOwner {
-				var body string
-				err := tx.QueryRow(ctx, `SELECT body FROM bot_messages WHERE turn_id = $1 AND role = 'bot' ORDER BY id DESC LIMIT 1`, t.ID).Scan(&body)
-				if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			prevNotified := false
+			if t.RetryOfTurnID != nil {
+				var prevReplied bool
+				var prevCount int
+				if err := tx.QueryRow(ctx, `SELECT replied, notify_count FROM bot_turns WHERE id = $1::uuid`, *t.RetryOfTurnID).Scan(&prevReplied, &prevCount); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 					return nil, err
 				}
-				kind, title := "bot_reply", b.Name
-				if t.Kind != "message" {
-					kind = "bot_alert"
-					var name string
-					if t.RoutineID != nil {
-						_ = tx.QueryRow(ctx, `SELECT name FROM bot_routines WHERE id = $1`, *t.RoutineID).Scan(&name)
-					}
-					if name != "" {
-						title = b.Name + ": " + name
-					}
+				prevNotified = prevCount > 0
+				if replyTurnID == "" && prevReplied {
+					replyTurnID = *t.RetryOfTurnID
 				}
-				p, err := turnNoticeTx(ctx, tx, b, t.ID, t.ThreadID, kind, title, body, now)
+			}
+			if replyTurnID != "" && !prevNotified {
+				hasOwner, err := turnHasOwnerMessageTx(ctx, tx, t.ID)
 				if err != nil {
 					return nil, err
 				}
-				out = addPending(out, p)
+				if hasOwner {
+					var body string
+					err := tx.QueryRow(ctx, `SELECT body FROM bot_messages WHERE turn_id = $1 AND role = 'bot' ORDER BY id DESC LIMIT 1`, replyTurnID).Scan(&body)
+					if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+						return nil, err
+					}
+					kind, title := "bot_reply", b.Name
+					if t.Kind != "message" {
+						kind = "bot_alert"
+						var name string
+						if t.RoutineID != nil {
+							_ = tx.QueryRow(ctx, `SELECT name FROM bot_routines WHERE id = $1`, *t.RoutineID).Scan(&name)
+						}
+						if name != "" {
+							title = b.Name + ": " + name
+						}
+					}
+					p, err := turnNoticeTx(ctx, tx, b, t.ID, t.ThreadID, kind, title, body, now)
+					if err != nil {
+						return nil, err
+					}
+					out = addPending(out, p)
+				}
 			}
 		}
 		_, err = tx.Exec(ctx, `UPDATE bot_turns SET settled_at = $2 WHERE id = $1`, t.ID, now)

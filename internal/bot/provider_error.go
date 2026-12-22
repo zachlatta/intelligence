@@ -263,6 +263,30 @@ func finishFailedRetryNoticeTx(ctx context.Context, tx pgx.Tx, account int64, t 
 	if t.RetryOfTurnID == nil {
 		return nil, nil
 	}
+	// If this turn already sent a notice (for example, a routine that called bot notify), skip the
+	// generic failed-retry alert and stamp retry_alerted_at so alertPendingFailures does not send a
+	// second notice later — EXCEPT when an owner's message ended with no answer (R1), which always
+	// alerts the phone even if an ordinary notice went out earlier in the turn.
+	if t.NotifyCount > 0 {
+		unansweredOwnerMsg := false
+		if t.Kind == "message" && !t.Replied {
+			hasOwner, err := turnHasOwnerMessageTx(ctx, tx, t.ID)
+			if err != nil {
+				return nil, err
+			}
+			var prevReplied bool
+			if err := tx.QueryRow(ctx, `SELECT replied FROM bot_turns WHERE id = $1::uuid`, *t.RetryOfTurnID).Scan(&prevReplied); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				return nil, err
+			}
+			unansweredOwnerMsg = hasOwner && !prevReplied
+		}
+		if !unansweredOwnerMsg {
+			if _, err := tx.Exec(ctx, `UPDATE bot_turns SET retry_alerted_at = $2 WHERE id = $1`, t.ID, now); err != nil {
+				return nil, err
+			}
+			return nil, nil
+		}
+	}
 	return tryRetryFailedAlertTx(ctx, tx, account, t, why, providerErr, UrgencyNormal, now)
 }
 
