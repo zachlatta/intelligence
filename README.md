@@ -371,7 +371,9 @@ The hierarchy is hosts > workspaces > agents:
 - `devbox_proposals`, `devbox_instances` (each ephemeral burst devbox's lifecycle state, timers,
   accrued spend, `wiping_started_at`, `wipe_method` and `wipe_verified_at` recorded before deletion,
   and `step`/`step_at`: the provisioning step under way, `order`, `robot_ready`, `rescue`, `install`,
-  `reboot`, `unlock` or `connect`), `devbox_instance_events` (each box's history: one row per
+  `reboot`, `unlock` or `connect`; and what a restarted server resumes provisioning from:
+  `spec_json`, `provider_order_id` and the lease `create_token`/`create_lease_until`, with
+  `create_resumes` counting the resumes), `devbox_instance_events` (each box's history: one row per
   provisioning step with its detail, and per state change or new error, which a trigger on
   `devbox_instances` records whatever made the change) and `devbox_budget_alerts` (one-shot
   50%/80%/100% monthly Web Push budget alerts): account-isolated by RLS (`internal/devbox`). The
@@ -6476,9 +6478,9 @@ the account and enrollment routes, the host binaries and the streams (with a hos
   "preferFast"?}`: saves the account's quote defaults (`devbox_quote_defaults`; `{}` clears them),
   checked as above, and answers with the propose form's defaults (`propose_defaults` in
   `GET /api/devboxes`). It replaces the saved row: an absent field is unset, so the server's default
-  (and, for RAM, the queue's 64 GiB, or 128 with six runs queued if a listing has it) applies to it. `propose_defaults.saved_fields` lists the
-  saved fields alone, so the form saves what was entered over them, and its **Reset to server
-  defaults** sends `{}`.
+  (and, for RAM, the queue's 64 GiB, or 128 with six runs queued if a listing has it) applies to
+  it. `propose_defaults.saved_fields` lists the saved fields alone, so the form saves what was
+  entered over them, and its **Reset to server defaults** sends `{}`.
 - `POST /api/devbox/proposals/{id}/approve` `{"idleTimeoutMin"?, "hardLifetimeMin"?,
   "spendCapUsd"?}` and `.../deny` `{}`: the human decides a proposal (browser session only; 404 for
   another account's, 409 once decided or expired). Approving records the box (`state:
@@ -6486,9 +6488,10 @@ the account and enrollment routes, the host binaries and the streams (with a hos
   auction box) run on the server, so closing the page does not cancel them. An auction box has 45
   minutes to become ready: Create waits up to 30 for Robot to deliver the server, which usually
   takes 3 to 7 but has taken over 15, and keeps the rest for the install, unlock and readiness
-  checks. A server restart (every deploy) does not lose a box being provisioned: the next server
-  resumes it on the same order and server (`create_lease_until`, `create_resumes`). An order still undelivered then fails the box; if Robot delivers it later, the orphan
-  sweep wipes and cancels it. `devbox_proposal_status` shows
+  checks. An order still undelivered then fails the box; if Robot delivers it later, the orphan
+  sweep wipes and cancels it. A server restart (every deploy) does not lose a box being
+  provisioned: the next server resumes it on the same order and server (`create_lease_until`,
+  `create_resumes`). `devbox_proposal_status` shows
   how it goes (`devbox_state`, `devbox_error`). A Create that fails marks the box `failed` and removes its ephemeral
   `hosts` and `host_keys` rows.
 - `POST /api/runtime-images` (the build's manifest.json): host key only, from a permanent host
@@ -7447,8 +7450,8 @@ Probe (in `/etc/intelligence/probe.env`, written by `deploy/install-probe`):
   beside them at idle priority, reuse the Go build cache of earlier builds (cold again after the
   builder cache is pruned; a `go.mod` change downloads the modules again). On SIGTERM the server ends its
   long-lived streams (browsers' event streams, hosts' WebSocket streams; `internal/streams`) and
-  waits only for ordinary requests, so the old container stops in about a second and hosts and
-  pages reconnect to the new one. The app has no public domain: its port is bound to loopback on the machine it
+  waits only for ordinary requests, and up to 5 seconds for a devbox being provisioned to be handed
+  over, so the old container stops in about a second and hosts and pages reconnect to the new one. The app has no public domain: its port is bound to loopback on the machine it
   runs on, and `tailscale serve` publishes it over HTTPS to the tailnet only. That machine's details
   are kept outside this repo.
 - Agent API gateway: `intelligence gateway` runs from the same image as a separate Coolify

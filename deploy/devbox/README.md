@@ -358,8 +358,9 @@ server refuses to start with any other value.
   delivery for `OrderDeadline` (`OrderTimeout`, default the Create budget less
   `RobotPostDeliveryReserve`, 30 min): Robot usually delivers in 3 to 7 minutes but has taken over
   15. An order still undelivered then fails the box, and the orphan sweep cancels the server if
-  Robot delivers it later (for 48 hours, looked up by the order recorded on the row, so on a shared account too). The whole Create is bounded to finish before the 45 minute provisioning
-  timeout (`CreateTimeout`, default 42 min).
+  Robot delivers it later (for 48 hours, looked up by the order recorded on the row, so on a shared
+  account too). The whole Create is bounded to finish before the 45 minute provisioning timeout
+  (`CreateTimeout`, default 42 min).
   Any failure after the order cancels the server; the orphan sweep is the backstop. A box that is
   not ready in 45 minutes keeps in `last_error` the step it was at and its last error.
 - **A server restart resumes Create.** Every deploy replaces the process that runs it, so that
@@ -372,8 +373,7 @@ server refuses to start with any other value.
   never orders twice: a process that died between sending an order and recording it leaves a
   `failed` box that says to check Robot's orders. The 45 minutes count from the approval, resumes
   included.
-- `DEVBOXES_ROBOT_TEST_ORDERS=1` sends `test=true`
-  and stops there (`ErrTestOrder`).
+- `DEVBOXES_ROBOT_TEST_ORDERS=1` sends `test=true` with the order and stops there (`ErrTestOrder`).
 - **Wipe** first asks the box itself to destroy its LUKS header (`LiveHeaderWipe`, wired to
   `Reconciler.HostHeaderWipe`): it queues `devbox_header_wipe` for the box's host, which the host
   client (only with `HOST_DEVBOX_WIPE=on`) runs as `sudo -n devbox-wipe header --live`, and waits up
