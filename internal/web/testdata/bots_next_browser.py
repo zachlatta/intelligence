@@ -808,6 +808,79 @@ def creating(browser):
     app.done()
 
 
+def details(browser):
+    chief, scout = main_thread("chief"), main_thread("scout")
+    # who wrote what; a goal that asks; a turn that waits
+    for role, origin, text in [("user", "external_untrusted", "From an agent"), ("user", "bot", "From the chief"), ("bot", "routine", "From a routine"), ("system", "system", "A system note")]:
+        control("sql", q=f"INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body) SELECT account_id, bot_id, id, '{role}', '{origin}', 'seed', '{text}' FROM bot_threads WHERE id = '{scout}'")
+    api("POST", "/api/bots/chief/goals", {"title": "Pick a room", "objective": "Pick a room"})
+    control("sql", q="UPDATE bot_goals SET status = 'needs_input', blocked_reason = 'Which floor?'")
+    api("POST", "/api/bots/scout/messages", {"text": "Waiting for its turn"})
+    app = App(browser, "/bots-next/scout")
+    for text, who in [("From an agent", "agent"), ("From the chief", "Chief of Staff"), ("From a routine", "Routine")]:
+        expect(app.row(text)).to_contain_text(who)
+    expect(app.row("A system note")).to_have_attribute("data-role", "system")
+    expect(app.roster("scout").get_by_title("Queued")).to_be_visible()
+    expect(app.roster("chief").locator("[data-preview]")).to_have_text("Needs input · Pick a room")
+    app.open("chief")
+    strip = app.chat.locator("[data-goal-strip]")
+    expect(strip).to_contain_text("Needs input")
+    expect(strip).to_contain_text("Which floor?")
+    strip.get_by_role("button", name=re.compile("Open goals")).click()
+    drawer = app.page.locator("[data-workspace]")
+    expect(drawer.get_by_role("tab", name="Goals")).to_have_attribute("aria-selected", "true")
+
+    # new files of each kind; a routine that runs once
+    text = drawer.get_by_role("textbox", name="File content")
+    for tab, kind, path in [("Memory", "New note", "memory/trip.md"), ("Skills", "New skill", "SKILL.md")]:
+        drawer.get_by_role("tab", name=tab).click()
+        drawer.get_by_role("textbox", name=f"{kind} name").fill("trip")
+        drawer.get_by_role("button", name=kind).click()
+        text.fill("# Trip")
+        drawer.get_by_role("button", name="Save").click()
+        expect(drawer.get_by_role("tabpanel").locator("li").filter(has_text=path).first).to_be_visible()
+    drawer.get_by_role("tab", name="Routines").click()
+    drawer.get_by_role("button", name="+ New routine").click()
+    form = drawer.get_by_role("form", name="New routine")
+    form.get_by_label("Name").fill("One time")
+    form.get_by_label("Instructions").fill("Check once.")
+    form.get_by_text("once", exact=True).click()
+    form.locator("input[name=at]").fill("2036-01-02T09:30")
+    form.locator("select[name=overlapPolicy]").select_option("queue")
+    form.locator("select[name=modelClass]").select_option("foreground")
+    form.locator("input[name=maxConsecutiveFailures]").fill("5")
+    form.get_by_role("button", name="Save routine").click()
+    card = drawer.locator("[data-routine]").filter(has_text="One time")
+    expect(card).to_contain_text("once at Jan 2")
+    row = sql("SELECT overlap_policy, model_class, max_consecutive_failures FROM bot_routines WHERE name = 'One time'")[0]
+    check([str(x) for x in row] == ["queue", "foreground", "5"], f"the routine was saved as {row}")
+    app.page.keyboard.press("Escape")
+
+    # the box grows to a limit; an input method's Enter and a held Enter do not send
+    small = app.box.evaluate("e => e.offsetHeight")
+    app.box.fill("\n".join("line" for _ in range(40)))
+    tall = app.box.evaluate("e => [e.offsetHeight, e.scrollHeight]")
+    check(small < tall[0] <= 176 < tall[1], f"the box went from {small} to {tall}")
+    app.box.fill("Being composed")
+    app.box.evaluate("""e => { for (const o of [{ isComposing: true }, { repeat: true }])
+        e.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, ...o })); }""")
+    app.page.wait_for_timeout(100)
+    check(app.box.input_value() == "Being composed" and app.row("Being composed").count() == 0, "an Enter that is not one sent the message")
+    # files alone
+    app.box.fill("")
+    app.chat.locator("input[type=file]").set_input_files([{"name": "alone.png", "mimeType": "image/png", "buffer": PNG}])
+    app.chat.get_by_role("button", name="Send").click()
+    expect(app.chat.locator(".bot-attachment img[alt='alone.png']")).to_be_visible()
+    app.done()
+
+    # no bots at all
+    control("sql", q="UPDATE bots SET status = 'archived', deleted_at = now(), is_primary = false")
+    app = App(browser)
+    expect(app.page.get_by_role("heading", name="Make your first bot")).to_be_visible()
+    app.done()
+    check(chief, "no thread")
+
+
 def reconnecting(browser):
     app = App(browser, "/bots-next/chief")
     chief, scout = main_thread("chief"), main_thread("scout")
@@ -861,7 +934,7 @@ with sync_playwright() as p:
     except Exception:
         for ctx in chromium.contexts:
             for page in ctx.pages:
-                print("AT", page.url, page.evaluate("[...document.querySelectorAll('section[data-shown], dialog[open], [data-toast]')].map(e => e.innerText).join(' | ').slice(-300).replace(/\\n+/g, ' / ')"))
+                print("AT", page.url, page.evaluate("[...document.querySelectorAll('main section, dialog[open], [data-toast]')].map(e => e.innerText).join(' | ').slice(-300).replace(/\\n+/g, ' / ')"))
         raise
     print(f"ok {part} in {time.time() - began:.1f}s")
     chromium.close()

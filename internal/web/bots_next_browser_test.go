@@ -223,9 +223,12 @@ func (demo *botsNextDemo) control(ctx context.Context, action string, v func(str
 			return "", err
 		}
 		return "", wake(botID)
+	case "sql": // anything else a part needs in place
+		_, err := db.Exec(ctx, v("q"))
+		return "", err
 	case "file": // the bot writes one of its files
 		var botID string
-		if err := db.QueryRow(ctx, `SELECT id::text FROM bots WHERE slug = $1 AND status <> 'archived'`, v("bot")).Scan(&botID); err != nil {
+		if err := db.QueryRow(ctx, `SELECT id::text FROM bots WHERE slug = $1 AND deleted_at IS NULL`, v("bot")).Scan(&botID); err != nil {
 			return "", err
 		}
 		body, _ := json.Marshal(map[string]string{"path": v("path"), "content": v("content")})
@@ -254,7 +257,7 @@ func TestBotsNextBrowser(t *testing.T) {
 	} else if skipped {
 		t.Skip(reason)
 	}
-	for _, part := range []string{"sending", "streaming", "switching", "scrolling", "phone", "workspace", "creating", "reconnecting"} {
+	for _, part := range []string{"sending", "streaming", "switching", "scrolling", "phone", "workspace", "creating", "reconnecting", "details"} {
 		t.Run(part, func(t *testing.T) {
 			t.Parallel()
 			demo := newBotsNextDemo(t)
