@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/webpush"
 )
 
@@ -108,8 +109,8 @@ func (s *Store) NextTurn(ctx context.Context, account int64, botID string) (Turn
 }
 
 // StartTurn moves the account's queued turn id to starting on host (the execution engine's
-// claim): only host's key acts for it from then on. A bot runs one turn at a time, and only while
-// active.
+// claim): only host's key acts for it from then on. A bot runs one turn at a time in each lane (a
+// thread, or a routine), and only while active.
 func (s *Store) StartTurn(ctx context.Context, account int64, id, host, agentID string) (Turn, error) {
 	host = strings.TrimSpace(host)
 	if host == "" {
@@ -125,7 +126,7 @@ func (s *Store) StartTurn(ctx context.Context, account int64, id, host, agentID 
 		}
 		_, err := tx.Exec(ctx, `UPDATE bot_turns SET status = 'starting', host = $2, agent_id = $3, started_at = $4 WHERE id = $1`, t.ID, host, cleanAgentID(agentID), now)
 		if isUnique(err, "bot_turns_one_active") {
-			return conflict("the bot is already running a turn")
+			return conflict("the bot is already running a turn of this thread or routine")
 		}
 		return err
 	})
@@ -330,10 +331,33 @@ func (s *Store) CancelTurn(ctx context.Context, account int64, actor Actor, ref,
 		default:
 			return conflict("turn %s already %s", t.ID, t.Status)
 		}
-		_, err := tx.Exec(ctx, `UPDATE bot_turns SET status = 'canceled', outcome = 'canceled', canceled_by = $2, finished_at = $3, start_retry_at = NULL WHERE id = $1`,
-			t.ID, actor.Name, now)
-		return err
+		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET status = 'canceled', outcome = 'canceled', canceled_by = $2, finished_at = $3, start_retry_at = NULL WHERE id = $1`,
+			t.ID, actor.Name, now); err != nil {
+			return err
+		}
+		return stopAgent(ctx, tx, t, now)
 	})
+}
+
+// stopAgent asks canceled turn t's host to stop its Paseo agent, which would else work on in the
+// folder the lane's next turn gets. One still starting has none yet: turnStarted stops it. A
+// container turn's goes with its container.
+func stopAgent(ctx context.Context, tx pgx.Tx, t Turn, now time.Time) error {
+	if t.Host == "" || t.AgentID == "" {
+		return nil
+	}
+	var known bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_turns t JOIN agents a ON a.host = t.host AND a.id = t.agent_id
+		WHERE t.id = $1 AND t.runtime = 'paseo')`, t.ID).Scan(&known); err != nil || !known {
+		return err
+	}
+	if err := pgx.BeginFunc(ctx, tx, func(sp pgx.Tx) error { // a savepoint: a refusal leaves the turn canceled all the same
+		_, err := enqueue(ctx, sp, t.Host, hostclient.CancelAgentKind, hostclient.AgentArgs{AgentID: t.AgentID}, startTTL, now)
+		return err
+	}); err != nil {
+		log.Printf("bot %s turn %s: its agent was not stopped: %v", t.BotID, t.ID, err)
+	}
+	return nil
 }
 
 // Notice is what a turn asks to tell the owner.
@@ -453,7 +477,8 @@ func (s *Store) HostSearchFiles(ctx context.Context, account int64, host, turnID
 	return s.searchFiles(ctx, account, t.BotID, query, limit)
 }
 
-// HostWriteFile writes a file of the bot whose turn host is running, as the turn.
+// HostWriteFile writes a file of the bot whose turn host is running, as the turn. With no
+// expectSHA256 it is merged with what others saved there since the turn started (turnWrite).
 func (s *Store) HostWriteFile(ctx context.Context, account int64, host, turnID, path, content, expectSHA256 string) (File, error) {
 	path, err := CleanPath(path)
 	if err != nil {
@@ -463,9 +488,10 @@ func (s *Store) HostWriteFile(ctx context.Context, account int64, host, turnID, 
 		return File{}, err
 	}
 	var out File
+	expect := strings.TrimSpace(expectSHA256)
 	_, err = s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
 		var err error
-		out, err = writeFile(ctx, tx, account, t.BotID, turnActor(*t), path, content, strings.TrimSpace(expectSHA256), now)
+		out, err = turnWrite(ctx, tx, *t, path, content, expect, now)
 		return err
 	})
 	return out, err
@@ -478,7 +504,7 @@ func (s *Store) HostDeleteFile(ctx context.Context, account int64, host, turnID,
 		return err
 	}
 	_, err = s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
-		return deleteFile(ctx, tx, account, t.BotID, turnActor(*t), path, now)
+		return turnDelete(ctx, tx, *t, path, now)
 	})
 	return err
 }
@@ -552,21 +578,22 @@ func (s *Store) DelegateWithOptions(ctx context.Context, account int64, host, tu
 				Objective:      text,
 				Criteria:       opts.Criteria,
 				MaxRounds:      opts.MaxRounds,
-				ThreadID:       dst.DefaultThreadID,
 				CreatedBy:      GoalCreatedByDelegate,
 				CreatedByBotID: src.ID,
 				SourceTurnID:   t.ID,
+				opened:         true,
 			}, author, now)
 			if err != nil {
 				return err
 			}
-			msg := Message{BotID: dst.ID, ThreadID: dst.DefaultThreadID, Role: "user", Origin: OriginBot, Author: author, Body: text, CreatedAt: now}
+			// the request opens the goal's thread
+			msg := Message{BotID: dst.ID, ThreadID: g.ThreadID, Role: "user", Origin: OriginBot, Author: author, Body: text, CreatedAt: now}
 			if err := tx.QueryRow(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
 				VALUES ($1, $2, $3, 'user', $4, $5, $6, $7) RETURNING id`,
-				account, dst.ID, dst.DefaultThreadID, OriginBot, author, text, now).Scan(&msg.ID); err != nil {
+				account, dst.ID, g.ThreadID, OriginBot, author, text, now).Scan(&msg.ID); err != nil {
 				return err
 			}
-			if _, err := tx.Exec(ctx, `UPDATE bot_threads SET last_message_at = $2 WHERE id = $1`, dst.DefaultThreadID, now); err != nil {
+			if _, err := tx.Exec(ctx, `UPDATE bot_threads SET last_message_at = $2 WHERE id = $1`, g.ThreadID, now); err != nil {
 				return err
 			}
 			res = DelegateResult{Message: msg, Goal: &g}

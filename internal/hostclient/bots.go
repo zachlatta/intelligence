@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log"
 	"maps"
 	"os"
 	"os/exec"
@@ -29,8 +30,8 @@ import (
 )
 
 // Bots (README, Bots): each bot's turns run in a directory of its own on the host,
-// <BotsDir>/<bot id> (~/.local/share/intelligence/bots/<bot id>, mode 0700), as a Paseo directory
-// workspace: no Git repository. The server sends the bot's files with each turn; the host writes
+// <BotsDir>/<bot id> (~/.local/share/intelligence/bots/<bot id>, mode 0700), or a lane's folder
+// under it (botlanes.go), as a Paseo directory workspace: no Git repository. The server sends the bot's files with each turn; the host writes
 // them there, continues the bot's warm agent or starts one, and later returns what the agent
 // changed so it lands in bot_files. A routine's gate command runs there too, with no agent.
 const (
@@ -79,8 +80,12 @@ type BotFile struct {
 // agent, gets TurnPrompt, unless the turn is isolated, the agent is gone or errored, or it runs
 // another provider or model; else a new agent starts there with Prompt (the whole bot prompt).
 type BotTurnStartArgs struct {
-	BotID           string            `json:"botId"`
-	TurnID          string            `json:"turnId"`
+	BotID  string `json:"botId"`
+	TurnID string `json:"turnId"`
+	// LaneID, a thread's or a routine's id, runs the turn in that lane's own folder, beside the
+	// bot's other turns; empty: in the bot's main folder. A host that does not report BotLanes
+	// refuses the field, so the server never sends it one.
+	LaneID          string            `json:"laneId,omitempty"`
 	Files           []BotFile         `json:"files,omitempty"`
 	Provider        string            `json:"provider"`
 	Model           string            `json:"model,omitempty"`
@@ -106,6 +111,7 @@ type BotTurnStartArgs struct {
 type BotWorkspaceCollectArgs struct {
 	BotID  string            `json:"botId"`
 	TurnID string            `json:"turnId"`
+	LaneID string            `json:"laneId,omitempty"` // the turn's (BotTurnStartArgs.LaneID)
 	Base   map[string]string `json:"base,omitempty"`
 	// Container: the turn ran in its own container: read its /work/bot, then remove it.
 	Container bool `json:"container,omitempty"`
@@ -117,6 +123,14 @@ type BotWorkspaceCollectArgs struct {
 type BotGateRunArgs struct {
 	BotID   string `json:"botId"`
 	Command string `json:"command"`
+	// LaneID is the routine's: the gate runs in its lane's folder (BotTurnStartArgs.LaneID).
+	LaneID string `json:"laneId,omitempty"`
+	// Files are the bot's files now, written there first when no turn is at work in the folder:
+	// other threads and the owner change them between the routine's turns. AfterTurn is the lane's
+	// last turn on this host as the server knew it: once a newer one has the folder, they are stale
+	// and not written.
+	Files     []BotFile `json:"files,omitempty"`
+	AfterTurn string    `json:"afterTurn,omitempty"`
 }
 
 // BotFileChange is a workspace file that changed during a turn, with its kind (soul, agents,
@@ -300,7 +314,7 @@ func parseBot(kind string, decode func(any) error) (any, error) {
 		if err := decode(&a); err != nil {
 			return nil, err
 		}
-		if err := checkBotID(kind, a.BotID); err != nil {
+		if err := errors.Join(checkBotID(kind, a.BotID), checkBotLane(kind, a.LaneID)); err != nil {
 			return nil, err
 		}
 		if !botUUIDRe.MatchString(a.TurnID) {
@@ -334,7 +348,7 @@ func parseBot(kind string, decode func(any) error) (any, error) {
 		if err := decode(&a); err != nil {
 			return nil, err
 		}
-		if err := checkBotID(kind, a.BotID); err != nil {
+		if err := errors.Join(checkBotID(kind, a.BotID), checkBotLane(kind, a.LaneID)); err != nil {
 			return nil, err
 		}
 		if a.Container && !botUUIDRe.MatchString(a.TurnID) {
@@ -354,11 +368,19 @@ func parseBot(kind string, decode func(any) error) (any, error) {
 		if err := decode(&a); err != nil {
 			return nil, err
 		}
-		if err := checkBotID(kind, a.BotID); err != nil {
+		if err := errors.Join(checkBotID(kind, a.BotID), checkBotLane(kind, a.LaneID)); err != nil {
 			return nil, err
 		}
 		if strings.TrimSpace(a.Command) == "" || len(a.Command) > 4096 || strings.ContainsRune(a.Command, 0) {
 			return nil, errors.New("bot_gate_run needs a command of at most 4096 bytes")
+		}
+		if len(a.Files) > botMaxFiles || len(a.Files) > 0 && a.LaneID == "" {
+			return nil, fmt.Errorf("bot_gate_run: at most %d files, and only for a lane's folder", botMaxFiles)
+		}
+		for _, f := range a.Files {
+			if err := BotFilePath(f.Path); err != nil {
+				return nil, fmt.Errorf("bot_gate_run: %w", err)
+			}
 		}
 		return a, nil
 	}
@@ -381,42 +403,18 @@ func (w *Watcher) botsDir() (string, error) {
 	return filepath.Join(home, defaultBotsDirSuffix), nil
 }
 
-// botDir is the bot's own directory, made (0700) if missing. It must be a real directory, never
-// a symlink, so nothing written there lands elsewhere.
-func (w *Watcher) botDir(botID string) (string, error) {
-	root, err := w.botsDir()
-	if err != nil {
-		return "", err
-	}
-	if err := os.MkdirAll(root, 0o700); err != nil {
-		return "", err
-	}
-	dir := filepath.Join(root, botID)
-	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
-		return "", err
-	}
-	st, err := os.Lstat(dir)
-	if err != nil {
-		return "", err
-	}
-	if st.Mode()&fs.ModeSymlink != 0 || !st.IsDir() {
-		return "", fmt.Errorf("bot directory %s is a symlink or not a directory", dir)
-	}
-	if st.Mode().Perm() != 0o700 {
-		if err := os.Chmod(dir, 0o700); err != nil {
-			return "", err
-		}
-	}
-	return dir, nil
-}
-
 // executeBot runs a bot command kind: gate and collect need no Paseo daemon.
 func (w *Watcher) executeBot(ctx context.Context, cmd Command, parsed any) (CommandResult, error) {
 	switch a := parsed.(type) {
 	case BotGateRunArgs:
-		dir, err := w.botDir(a.BotID)
+		dir, err := w.botDir(botLane{a.BotID, a.LaneID})
 		if err != nil {
 			return CommandResult{}, err
+		}
+		if len(a.Files) > 0 {
+			if err := w.refreshBotDir(dir, a); err != nil {
+				return CommandResult{}, err
+			}
 		}
 		g := w.runBotGate(ctx, dir, a)
 		return CommandResult{Gate: &g}, nil
@@ -424,20 +422,12 @@ func (w *Watcher) executeBot(ctx context.Context, cmd Command, parsed any) (Comm
 		if a.Container {
 			return w.collectBotContainer(ctx, a)
 		}
-		root, err := w.botsDir()
+		dir, err := w.existingBotDir(botLane{a.BotID, a.LaneID})
 		if err != nil {
 			return CommandResult{}, err
 		}
-		dir := filepath.Join(root, a.BotID)
-		st, err := os.Lstat(dir)
-		if errors.Is(err, fs.ErrNotExist) {
+		if dir == "" {
 			return CommandResult{BotFiles: &BotFilesResult{Changed: []BotFileChange{}}}, nil
-		}
-		if err != nil {
-			return CommandResult{}, err
-		}
-		if st.Mode()&fs.ModeSymlink != 0 || !st.IsDir() {
-			return CommandResult{}, fmt.Errorf("bot directory %s is a symlink or not a directory", dir)
 		}
 		r, err := collectBotWorkspace(dir, a.Base)
 		return CommandResult{BotFiles: &r}, err
@@ -484,23 +474,15 @@ func createBotAgent(ctx context.Context, c *paseo.Client, creds *devboxsecrets.D
 	return res, &mayHaveStartedError{err}
 }
 
-// startBotTurn writes the bot's files into its directory, then continues its warm agent or starts one.
+// startBotTurn writes the bot's files into the turn's folder (its lane's, else the bot's), then continues its warm agent or starts one.
 func (w *Watcher) startBotTurn(ctx context.Context, cmd Command, a BotTurnStartArgs) (CommandResult, error) {
-	dir, err := w.botDir(a.BotID)
+	lane := botLane{a.BotID, a.LaneID}
+	dir, err := w.prepareBotDir(lane, a)
 	if err != nil {
 		return CommandResult{}, err
 	}
-	if err := materializeBotFiles(dir, a.Files); err != nil {
-		return CommandResult{}, err
-	}
-	if err := materializeImages(dir, a.Attachments); err != nil {
-		return CommandResult{}, err
-	}
-	if err := writeBotFile(dir, botTurnFile, a.TurnID+"\n"); err != nil {
-		return CommandResult{}, err
-	}
 	if w.BotGateway != nil {
-		w.BotGateway.SetTurn(a.BotID, a.TurnID)
+		w.BotGateway.SetTurn(lane.key(), a.TurnID)
 	}
 	c := w.waitClient(ctx, cmd)
 	if c == nil {
@@ -541,11 +523,14 @@ func (w *Watcher) startBotTurn(ctx context.Context, cmd Command, a BotTurnStartA
 		return CommandResult{WorkspaceID: wsID}, err
 	}
 	labels := map[string]string{botLabel: a.BotID, botTurnLabel: a.TurnID}
+	if a.LaneID != "" {
+		labels[botLaneLabel] = a.LaneID
+	}
 	maps.Copy(labels, a.Labels)
 	env := map[string]string{botIDEnv: a.BotID, botTurnIDEnv: a.TurnID, botDirEnv: dir}
 	maps.Copy(env, w.AgentEnv)
 	if w.GatewayRelayAddr != "" && env["ANTHROPIC_BASE_URL"] != "" {
-		env["ANTHROPIC_BASE_URL"] = "http://" + w.GatewayRelayAddr + "/bot/" + a.BotID + "/anthropic"
+		env["ANTHROPIC_BASE_URL"] = "http://" + w.GatewayRelayAddr + "/bot/" + lane.key() + "/anthropic"
 	}
 	ag := CreateAgentArgs{WorkspaceID: wsID, Cwd: dir, Provider: a.Provider, Model: model, Thinking: thinking, Mode: a.Mode,
 		Title: a.Title, Prompt: a.Prompt, Labels: labels}
@@ -553,6 +538,9 @@ func (w *Watcher) startBotTurn(ctx context.Context, cmd Command, a BotTurnStartA
 	res.WorkspaceID = cmp.Or(res.WorkspaceID, wsID)
 	if err != nil {
 		return res, fmt.Errorf("bot agent: %w", err)
+	}
+	if err := noteAgentTurn(dir, res.AgentID, a.TurnID); err != nil {
+		log.Printf("bot %s: note agent %s's turn: %v", a.BotID, res.AgentID, err) // .turn still names it
 	}
 	return res, nil
 }
@@ -582,6 +570,10 @@ func (w *Watcher) continueBotAgent(ctx context.Context, c *paseo.Client, cmd Com
 			w.agents[ag.ID] = *ag
 		}
 		w.mu.Unlock()
+	}
+	// before the message: the agent may run a command for the turn as soon as it has it
+	if err := noteAgentTurn(dir, ag.ID, a.TurnID); err != nil {
+		return CommandResult{}, false, nil
 	}
 	if err := c.SendMessage(ctx, ag.ID, text, cmd.ID, paseo.Steer); err != nil {
 		if paseo.NotSent(err) || paseo.Refused(err) {

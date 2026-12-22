@@ -64,6 +64,7 @@ type Watcher struct {
 	// ~/.local/share/intelligence/bots.
 	BotsDir        string
 	botGateTimeout time.Duration // a gate command's limit; default 30s (tests shorten it)
+	botDirLocks    sync.Map      // bot folder -> *sync.Mutex (lockBotDir)
 
 	visOnce    sync.Once
 	visibility *visibilityCache

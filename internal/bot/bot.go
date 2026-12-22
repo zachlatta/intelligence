@@ -176,13 +176,16 @@ type Bot struct {
 	ModelGroupID string `json:"modelGroupId"`
 	ModelGroup   string `json:"modelGroup"` // the group's name
 	// BGModelGroupID is ModelGroupID for background (routine) turns.
-	BGModelGroupID        string          `json:"bgModelGroupId"`
-	BGModelGroup          string          `json:"bgModelGroup"`
-	Runtime               string          `json:"runtime"`
-	Host                  string          `json:"host"`
-	Repo                  string          `json:"repo"`
-	RepoURL               string          `json:"repoUrl"`
-	NotifyPolicy          string          `json:"notifyPolicy"`
+	BGModelGroupID string `json:"bgModelGroupId"`
+	BGModelGroup   string `json:"bgModelGroup"`
+	Runtime        string `json:"runtime"`
+	Host           string `json:"host"`
+	Repo           string `json:"repo"`
+	RepoURL        string `json:"repoUrl"`
+	NotifyPolicy   string `json:"notifyPolicy"`
+	// MaxTurns is how many of its turns run at once, one place always chat's; 0 for
+	// DefaultMaxTurns. 1 is one turn at a time, each in the bot's main folder.
+	MaxTurns              int             `json:"maxTurns"`
 	QuietHours            json.RawMessage `json:"quietHours"`
 	CreatedBy             string          `json:"createdBy"`
 	CreatedByAgentTokenID *string         `json:"createdByAgentTokenId,omitempty"`
@@ -196,7 +199,8 @@ const botColumns = `b.id::text, b.account_id, b.slug, b.name, b.role, b.is_prima
 	b.notify_policy, b.quiet_hours, b.created_by, b.created_by_agent_token_id::text, b.created_at, b.updated_at,
 	coalesce((SELECT th.id::text FROM bot_threads th WHERE th.bot_id = b.id AND th.is_default), ''), b.emoji,
 	coalesce(b.model_group_id::text, ''), coalesce((SELECT g.name FROM model_groups g WHERE g.id = b.model_group_id), ''),
-	coalesce(b.bg_model_group_id::text, ''), coalesce((SELECT g.name FROM model_groups g WHERE g.id = b.bg_model_group_id), '')`
+	coalesce(b.bg_model_group_id::text, ''), coalesce((SELECT g.name FROM model_groups g WHERE g.id = b.bg_model_group_id), ''),
+	coalesce(b.max_turns, 0)`
 
 func scanBot(row pgx.Row) (Bot, error) {
 	var b Bot
@@ -204,7 +208,7 @@ func scanBot(row pgx.Row) (Bot, error) {
 	err := row.Scan(&b.ID, &b.Account, &b.Slug, &b.Name, &b.Role, &b.Primary, &b.Template, &b.Status, &b.Provider, &b.Model,
 		&b.Thinking, &b.BGProvider, &b.BGModel, &b.BGThinking, &b.Runtime, &b.Host, &b.Repo, &b.RepoURL,
 		&b.NotifyPolicy, &quiet, &b.CreatedBy, &b.CreatedByAgentTokenID, &b.CreatedAt, &b.UpdatedAt, &b.DefaultThreadID, &b.Emoji,
-		&b.ModelGroupID, &b.ModelGroup, &b.BGModelGroupID, &b.BGModelGroup)
+		&b.ModelGroupID, &b.ModelGroup, &b.BGModelGroupID, &b.BGModelGroup, &b.MaxTurns)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return b, ErrNotFound
 	}
@@ -308,6 +312,7 @@ type Patch struct {
 	Repo         *string     `json:"repo"`
 	RepoURL      *string     `json:"repoUrl"`
 	NotifyPolicy *string     `json:"notifyPolicy"`
+	MaxTurns     *int        `json:"maxTurns"` // 0 for the default
 	QuietHours   *QuietHours `json:"quietHours"`
 }
 
@@ -459,6 +464,9 @@ func normalize(b *Bot, quiet QuietHours) error {
 	case NotifyAll, NotifyImportant, NotifyUrgentOnly, NotifyNone:
 	default:
 		return bad("notify policy is all, important, urgent_only or none, not %q", b.NotifyPolicy)
+	}
+	if b.MaxTurns < 0 || b.MaxTurns > maxMaxTurns {
+		return bad("maxTurns is 1 to %d turns at once, or 0 for the default (%d)", maxMaxTurns, DefaultMaxTurns)
 	}
 	if _, err := oneLine("host", b.Host, maxHostLen, false); err != nil {
 		return err
@@ -635,6 +643,9 @@ func (s *Store) Update(ctx context.Context, account int64, actor Actor, ref stri
 		if p.Primary != nil {
 			b.Primary = *p.Primary
 		}
+		if p.MaxTurns != nil {
+			b.MaxTurns = *p.MaxTurns
+		}
 		if p.QuietHours != nil {
 			quiet = *p.QuietHours
 		}
@@ -660,10 +671,10 @@ func (s *Store) Update(ctx context.Context, account int64, actor Actor, ref stri
 		_, err = tx.Exec(ctx, `UPDATE bots SET name = $2, role = $3, is_primary = $4, status = $5, provider = $6, model = $7,
 				thinking = $8, bg_provider = $9, bg_model = $10, bg_thinking = $11, runtime = $12, host = $13, repo = $14,
 				repo_url = $15, notify_policy = $16, quiet_hours = $17, updated_at = $18, emoji = $19,
-				model_group_id = nullif($20, '')::uuid, bg_model_group_id = nullif($21, '')::uuid
+				model_group_id = nullif($20, '')::uuid, bg_model_group_id = nullif($21, '')::uuid, max_turns = nullif($22, 0)
 			WHERE id = $1`,
 			b.ID, b.Name, b.Role, b.Primary, b.Status, b.Provider, b.Model, b.Thinking, b.BGProvider, b.BGModel, b.BGThinking,
-			b.Runtime, b.Host, b.Repo, b.RepoURL, b.NotifyPolicy, b.QuietHours, s.now(), b.Emoji, b.ModelGroupID, b.BGModelGroupID)
+			b.Runtime, b.Host, b.Repo, b.RepoURL, b.NotifyPolicy, b.QuietHours, s.now(), b.Emoji, b.ModelGroupID, b.BGModelGroupID, b.MaxTurns)
 		if isUnique(err, "bots_account_primary") {
 			return conflict("this account already has a primary bot; make it not primary first")
 		}

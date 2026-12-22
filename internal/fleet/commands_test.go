@@ -138,3 +138,64 @@ func TestCommandsExpire(t *testing.T) {
 		t.Errorf("late result: %+v", c)
 	}
 }
+
+// A command for a lane's folder goes only to a stream whose host has said it keeps them: an older
+// host's strict decoder would refuse it and fail the turn. It is sent again after a lost stream, as
+// any command, once the new one has said so too.
+func TestLaneCommandsWaitForAHostThatKeepsLanes(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	r := New(d.Owner)
+	const s1, s2 = "11111111-0000-4000-8000-000000000001", "11111111-0000-4000-8000-000000000002"
+	attach := func(stream string, lanes bool) ClaimOptions {
+		t.Helper()
+		if err := r.Attach(ctx, "host-1", stream, t1); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.RecordStream(ctx, hostclient.Report{Name: "host-1", CollectedAt: t1, StartRetryKeys: true, BotLanes: lanes}, t1, stream); err != nil {
+			t.Fatal(err)
+		}
+		return ClaimOptions{StreamID: stream, Replay: true, RetryReady: true, ReplayRetries: true}
+	}
+	claim := func(o ClaimOptions) int {
+		t.Helper()
+		got, err := r.Claim(ctx, "host-1", o, t1.Add(time.Second))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(got)
+	}
+	old := attach(s1, false)
+	const bot, turn, lane = "11111111-2222-4333-8444-555555555555", "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", "22222222-2222-4333-8444-555555555555"
+	c, err := r.Enqueue(ctx, "host-1", hostclient.BotWorkspaceCollectKind, json.RawMessage(`{"botId":"`+bot+`","turnId":"`+turn+`","laneId":"`+lane+`"}`), time.Hour, t1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := claim(old); n != 0 {
+		t.Fatal("an older host was sent a lane's command")
+	}
+	now := attach(s2, true)
+	if n := claim(old); n != 0 {
+		t.Error("a replaced stream was sent it")
+	}
+	if n := claim(ClaimOptions{StreamID: s2, Replay: true}); n != 0 {
+		t.Error("sent before the stream reported")
+	}
+	if n := claim(now); n != 1 {
+		t.Fatalf("claimed %d, want the command", n)
+	}
+	now.Replay, now.ReplayRetries = false, false
+	if n := claim(now); n != 0 {
+		t.Error("sent twice on one stream")
+	}
+	if n := claim(attach(s1, true)); n != 1 {
+		t.Error("not sent again after a lost stream")
+	}
+	var lanes bool
+	if err := d.Owner.QueryRow(ctx, `SELECT bot_lanes FROM hosts WHERE name = 'host-1'`).Scan(&lanes); err != nil || !lanes {
+		t.Errorf("bot_lanes = %v (%v)", lanes, err)
+	}
+	if got, err := r.Command(ctx, c.ID); err != nil || got.Attempts != 2 {
+		t.Errorf("command = %+v (%v)", got, err)
+	}
+}

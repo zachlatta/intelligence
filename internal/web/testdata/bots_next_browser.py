@@ -302,10 +302,16 @@ def streaming(browser):
     expect(app.chat.get_by_role("button", name="Copy code").last).to_have_text("Copied")
     check(app.page.evaluate("navigator.clipboard.readText()").strip() == "make example", "Copy copied something else")
 
-    # /goal answers in the chat, and its strip is only in the thread it works in
+    # /goal answers in the chat, and works in a thread of its own: its strip is only there
     expect(app.page.locator("[data-goal-strip]")).to_have_count(0)
     app.send("/goal Tidy the example docs")
     strip = app.chat.locator("[data-goal-strip]")
+    expect(app.row("Started goal")).to_have_count(1)
+    expect(strip).to_have_count(0)
+    goal = eventually(lambda: sql("SELECT thread_id::text FROM bot_goals WHERE title = 'Tidy the example docs'"), "the goal")[0][0]
+    check(goal != chief, "the goal works in the main chat")
+    app.chat.get_by_role("button", name="Chief: threads").click()
+    app.page.locator("[data-thread-menu]").get_by_role("link", name="Tidy the example docs").click()
     expect(strip).to_contain_text("Tidy the example docs")
     app.chat.get_by_role("button", name="New chat").click()
     expect(app.chat.get_by_text("No messages in this thread yet")).to_be_visible()
@@ -315,13 +321,13 @@ def streaming(browser):
     expect(app.row("Meanwhile")).to_have_attribute("data-kind", "message")
 
     # one thread's work is not another's: its reply and state show only there
-    turn = control("start", thread=chief)
-    control("write", turn=turn, text="Main thread words")
+    turn = control("start", thread=goal)
+    control("write", turn=turn, text="Goal thread words")
     expect(app.roster("chief").locator("[data-preview]")).to_contain_text("Goal: Tidy the example docs")
     expect(app.chat.locator("[data-status]")).to_have_text("Queued")
-    expect(app.row("Main thread words")).to_have_count(0)
+    expect(app.row("Goal thread words")).to_have_count(0)
     app.page.go_back()
-    expect(app.row("Main thread words")).to_have_count(1)
+    expect(app.row("Goal thread words")).to_have_count(1)
     expect(app.chat.locator("[data-status]")).to_have_text("Working…")
     strip.get_by_role("button", name="Pause").click()
     expect(strip).to_have_count(0)
@@ -732,6 +738,8 @@ def workspace(browser):
     drawer.get_by_role("button", name="Start goal").click()
     goal = drawer.locator("[data-goal]").filter(has_text="Tidy docs")
     expect(goal).to_contain_text("Working")
+    thread = sql("SELECT thread_id::text FROM bot_goals WHERE title = 'Tidy docs'")[0][0]
+    check(thread != main_thread("chief"), "the goal works in the main chat, not in a thread of its own")
     goal.get_by_text("Activity timeline").click()
     expect(goal.locator("li").first).to_be_visible()
     goal.get_by_role("button", name="Pause").click()
@@ -877,7 +885,7 @@ def details(browser):
     # who wrote what; a goal that asks; a turn that waits
     for role, origin, text in [("user", "external_untrusted", "From an agent"), ("user", "bot", "From the chief"), ("bot", "routine", "From a routine"), ("system", "system", "A system note")]:
         control("sql", q=f"INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body) SELECT account_id, bot_id, id, '{role}', '{origin}', 'seed', '{text}' FROM bot_threads WHERE id = '{scout}'")
-    api("POST", "/api/bots/chief/goals", {"title": "Pick a room", "objective": "Pick a room"})
+    api("POST", "/api/bots/chief/goals", {"title": "Pick a room", "objective": "Pick a room", "threadId": chief})
     control("sql", q="UPDATE bot_goals SET status = 'needs_input', blocked_reason = 'Which floor?'")
     api("POST", "/api/bots/scout/messages", {"text": "Waiting for its turn"})
     app = App(browser, "/bots-next/scout")

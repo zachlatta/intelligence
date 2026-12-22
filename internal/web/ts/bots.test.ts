@@ -5,6 +5,7 @@ import { FakeEventSource } from "./testutil/eventsource.ts";
 import { addCopyButtons, INACTIVE_MS, mountBotChat, type BotChat } from "./bots/chat.ts";
 import { fillRoutineForm, mountInspector, newRoutineForm, selectTab } from "./bots/inspector.ts";
 import { gateTestView, mountGateTests } from "./bots/gatetest.ts";
+import { mountGoals } from "./bots/goals.ts";
 import { mountRoster } from "./bots/roster.ts";
 import {
   attachmentDataQuery,
@@ -207,7 +208,7 @@ const msg = (id: number, role: string, html: string, thread = "th-1"): BotStream
 });
 const state = (extra: Partial<BotStreamState> = {}): BotStreamState => ({
   botId: "b-1", slug: "chief", threadId: "th-1", status: "active", label: "Idle", queuedTurns: 0, activeTurnId: "",
-  activeTurnStatus: "", host: "", agentId: "", agentStatus: "", agentUrl: "", openGoals: 0, ...extra,
+  activeTurnStatus: "", host: "", agentId: "", agentStatus: "", agentUrl: "", openGoals: 0, workingThreads: [], ...extra,
 });
 
 describe("chat", () => {
@@ -287,6 +288,44 @@ describe("chat", () => {
     expect(document.getElementById("bot-composer")?.hasAttribute("data-busy")).toBe(false);
     expect(document.getElementById("bot-state")?.textContent).toBe("");
     expect((document.querySelector("main") as HTMLElement).dataset.turn).toBe("");
+  });
+
+  test("the thread switcher marks the threads at work", () => {
+    const main = document.querySelector("main") as HTMLElement;
+    for (const id of ["th-8", "th-9"]) {
+      const a = document.createElement("a");
+      a.dataset.threadLink = "";
+      a.href = `/bots/chief?thread=${id}`;
+      main.append(a);
+    }
+    const working = (): string[] => [...document.querySelectorAll<HTMLAnchorElement>("[data-thread-link][data-working]")]
+      .map((a) => new URL(a.href).searchParams.get("thread") ?? "");
+    es().emit("bot", state({ workingThreads: ["th-9"] }));
+    expect(working()).toEqual(["th-9"]);
+    es().emit("bot", state({ workingThreads: [] }));
+    expect(working()).toEqual([]);
+  });
+
+  test("a new goal names no thread, so it gets its own, and its card links there", async () => {
+    const main = document.querySelector("main") as HTMLElement;
+    main.dataset.botSlug = "chief";
+    const form = document.createElement("form");
+    form.dataset.goalForm = "";
+    form.innerHTML = '<textarea name="objective">Plan the launch</textarea><input name="title"><textarea name="criteria"></textarea>';
+    const list = document.createElement("div");
+    list.id = "bot-goals-list";
+    main.append(form, list);
+    const sent: unknown[] = [];
+    (globalThis as Record<string, unknown>).fetch = async (url: string, init: RequestInit) => {
+      if (String(url).includes("/goals")) sent.push(JSON.parse(String(init.body)));
+      const goal = ["g-1", "b-1", "th-goal", "Plan the launch", "Plan it", "", "active", "owner", 1, 10, 0, 3, false, 0, 0, "", "", "", ""];
+      return new Response(JSON.stringify({ columns: [], rows: [goal] }), { status: 200, headers: { "Content-Type": "application/json" } });
+    };
+    mountGoals(main, "b-1", () => {});
+    form.dispatchEvent(new Event("submit", { cancelable: true }));
+    for (let i = 0; i < 20 && !list.querySelector("a"); i++) await new Promise((r) => setTimeout(r, 5));
+    expect(sent).toEqual([{ objective: "Plan the launch", title: "", criteria: "" }]);
+    expect(list.querySelector("[data-goal-thread]")?.getAttribute("href")).toBe("/bots/chief?thread=th-goal");
   });
 
   test("a code block gets one quiet Copy button that copies its code", async () => {

@@ -129,9 +129,9 @@ func TestBotTurnAttributionBothRuntimes(t *testing.T) {
 	})
 	defer relay.Close()
 
-	sendViaRelay := func() int {
+	sendAs := func(id string) int {
 		t.Helper()
-		r, _ := http.NewRequest("POST", relay.URL+"/bot/"+botID+"/anthropic/v1/messages", strings.NewReader(`{"stream":true}`))
+		r, _ := http.NewRequest("POST", relay.URL+"/bot/"+id+"/anthropic/v1/messages", strings.NewReader(`{"stream":true}`))
 		r.Header.Set("Authorization", "Bearer "+hostclient.GatewayRelayPlaceholder)
 		res, err := rawClient.Do(r)
 		if err != nil {
@@ -141,6 +141,7 @@ func TestBotTurnAttributionBothRuntimes(t *testing.T) {
 		_ = res.Body.Close()
 		return res.StatusCode
 	}
+	sendViaRelay := func() int { t.Helper(); return sendAs(botID) }
 
 	botTokens.SetTurn(botID, paseoMsgTurn)
 	if code := sendViaRelay(); code != http.StatusOK {
@@ -220,4 +221,27 @@ func TestBotTurnAttributionBothRuntimes(t *testing.T) {
 				want.turnID, gotBot, gotRuntime, gotKind, gotRoutine, reqs, want.wantReqs, inTok, outTok)
 		}
 	}
+
+	// 3. Two Paseo turns at once: the main chat's on the bot's route and a thread's on its lane's.
+	// Interleaved, each request is its own turn's, and neither turn's token ends the other's.
+	var laneThread, chatTurn, laneTurn string
+	mustRow(&laneThread, `INSERT INTO bot_threads (account_id, bot_id) VALUES (1, $1) RETURNING id::text`, botID)
+	mustRow(&chatTurn, `INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, status, host, runtime, started_at)
+		VALUES (1, $1, $2, 'message', 'running', 'host-a', 'paseo', $3) RETURNING id::text`, botID, threadID, now.Add(2*time.Minute))
+	mustRow(&laneTurn, `INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, status, host, runtime, own_folder, started_at)
+		VALUES (1, $1, $2, 'goal', 'running', 'host-a', 'paseo', true, $3) RETURNING id::text`, botID, laneThread, now.Add(2*time.Minute))
+	botTokens.SetTurn(botID, chatTurn)
+	botTokens.SetTurn(laneThread, laneTurn)
+	for range 3 {
+		for _, id := range []string{botID, laneThread} {
+			if code := sendAs(id); code != http.StatusOK {
+				t.Fatalf("turns at once, route %s: %d", id, code)
+			}
+		}
+	}
+	eventually(t, "3 requests of each turn", func() bool {
+		var a, b int
+		_ = f.d.Owner.QueryRow(ctx, `SELECT count(*) FILTER (WHERE bot_turn_id = $1), count(*) FILTER (WHERE bot_turn_id = $2) FROM gateway_requests`, chatTurn, laneTurn).Scan(&a, &b)
+		return a == 3 && b == 3
+	})
 }

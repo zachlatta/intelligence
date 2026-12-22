@@ -21,6 +21,7 @@ const DOM_GLOBAL_KEYS = [
   "HTMLDivElement",
   "HTMLDialogElement",
   "HTMLDetailsElement",
+  "FormData",
   "Element",
   "Node",
   "Event",

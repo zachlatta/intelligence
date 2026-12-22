@@ -136,6 +136,7 @@ func TestBotProposalsLifecycleMCPAndHostAPI(t *testing.T) {
 			"primary":     true,
 			"modelGroup":  mg.Token,
 			"runtime":     "container",
+			"maxTurns":    1,
 			"files":       map[string]string{"KEEP.md": "after\n", "NEW.md": "hello\n"},
 			"deleteFiles": []string{"OLD.md"},
 		},
@@ -152,7 +153,7 @@ func TestBotProposalsLifecycleMCPAndHostAPI(t *testing.T) {
 
 	// Review page shows field-by-field diff including changed files.
 	rec = call(t, h, http.MethodGet, "/workflow-proposals/"+updProp.ID, "", nil)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Model group") || !strings.Contains(rec.Body.String(), "File “KEEP.md”") {
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Model group") || !strings.Contains(rec.Body.String(), "Turns at once") || !strings.Contains(rec.Body.String(), "File “KEEP.md”") {
 		t.Fatalf("update review page = %d", rec.Code)
 	}
 
@@ -171,6 +172,16 @@ func TestBotProposalsLifecycleMCPAndHostAPI(t *testing.T) {
 	if err := d.Owner.QueryRow(t.Context(), `SELECT name, runtime, is_primary FROM bots WHERE id = $1`, chief.ID).
 		Scan(&name, &runtime, &isPrimary); err != nil {
 		t.Fatal(err)
+	}
+	maxTurns := func() (n int) {
+		t.Helper()
+		if err := d.Owner.QueryRow(t.Context(), `SELECT coalesce(max_turns, 0) FROM bots WHERE id = $1`, chief.ID).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if n := maxTurns(); n != 1 {
+		t.Errorf("max_turns = %d after the update, want 1", n)
 	}
 	if name != "Chief Updated" || runtime != "container" || !isPrimary {
 		t.Fatalf("updated bot = %q %q primary=%v", name, runtime, isPrimary)
@@ -193,6 +204,9 @@ func TestBotProposalsLifecycleMCPAndHostAPI(t *testing.T) {
 	}
 	if err := d.Owner.QueryRow(t.Context(), `SELECT name, runtime, is_primary FROM bots WHERE id = $1`, chief.ID).Scan(&name, &runtime, &isPrimary); err != nil {
 		t.Fatal(err)
+	}
+	if n := maxTurns(); n != 0 {
+		t.Errorf("max_turns = %d after the undo, want the default", n)
 	}
 	if name != "Chief" || runtime != "paseo" || isPrimary {
 		t.Fatalf("undone bot = %q %q primary=%v", name, runtime, isPrimary)

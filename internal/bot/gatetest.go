@@ -90,8 +90,12 @@ func (e *Engine) TestGate(ctx context.Context, account int64, actor Actor, ref, 
 		if err != nil {
 			return err
 		}
+		args, err := e.gateArgs(ctx, tx, b, strings.TrimSpace(routineID), command, e.Store.now())
+		if err != nil {
+			return err
+		}
 		d, err = e.launcher(b.Runtime).RunGate(ctx, tx, GateSpec{Account: account, Bot: b, Now: e.Store.now(), PreferHost: prefer,
-			TTL: gateTestTTL, Args: hostclient.BotGateRunArgs{BotID: b.ID, Command: command}})
+			TTL: gateTestTTL, Args: args})
 		return err
 	})
 	if err != nil {

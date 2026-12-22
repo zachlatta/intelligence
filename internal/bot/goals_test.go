@@ -280,7 +280,7 @@ func TestGoalNeedsInputAutoResumesOnOwnerReply(t *testing.T) {
 	}
 
 	// Owner sends a normal reply in the same thread -> auto-resumes goal and queues a goal turn!
-	msg, err := f.s.PostMessage(f.ctx, f.ann, Owner("ann"), b.ID, "", "Keep it under $150 per person.")
+	msg, err := f.s.PostMessage(f.ctx, f.ann, Owner("ann"), b.ID, g.ThreadID, "Keep it under $150 per person.")
 	if err != nil {
 		t.Fatal(err)
 	}

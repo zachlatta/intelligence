@@ -22,8 +22,8 @@ import (
 )
 
 // The execution engine (README, Bots: execution) runs queued turns. Each pass it fires due
-// routines (gating those with a gate command), starts the oldest queued turn of every active bot
-// with no turn starting or running, follows the host commands it queued, reconciles running turns
+// routines (gating those with a gate command), starts the oldest queued turn of every free lane of
+// every active bot (lanes.go), follows the host commands it queued, reconciles running turns
 // against their agents and transcripts, and settles finished ones (workspace sync, reply notice).
 
 // Engine limits.
@@ -66,6 +66,9 @@ type StartSpec struct {
 	ReuseHost string
 	Args      *hostclient.BotTurnStartArgs
 	PickModel func(ctx context.Context, tx pgx.Tx, host string) error
+	// MainFolderBusy: another turn has the bot's main folder. A launcher that cannot give the turn
+	// the folder of its own Args.LaneID asks for clears LaneID and, then, refuses it (errFolderBusy).
+	MainFolderBusy bool
 }
 
 // pickModel runs s.PickModel for host, if any.
@@ -156,6 +159,18 @@ func (p PaseoLauncher) StartTurn(ctx context.Context, tx pgx.Tx, s StartSpec) (D
 	if host != s.ReuseHost {
 		s.Args.ReuseAgentID = ""
 	}
+	if s.Args.LaneID != "" {
+		lanes, err := hostKeepsLanes(ctx, tx, host)
+		if err != nil {
+			return Dispatch{}, err
+		}
+		if !lanes { // an older host refuses laneId, and has the bot's main folder only
+			s.Args.LaneID = ""
+			if s.MainFolderBusy {
+				return Dispatch{}, errFolderBusy
+			}
+		}
+	}
 	if err := s.pickModel(ctx, tx, host); err != nil {
 		return Dispatch{}, err
 	}
@@ -170,6 +185,18 @@ func (p PaseoLauncher) RunGate(ctx context.Context, tx pgx.Tx, s GateSpec) (Disp
 	host, err := p.pickHost(ctx, tx, s.Account, s.Bot.Host, s.PreferHost, s.Now)
 	if err != nil {
 		return Dispatch{}, err
+	}
+	if s.Args.LaneID != "" {
+		lanes, err := hostKeepsLanes(ctx, tx, host)
+		if err != nil {
+			return Dispatch{}, err
+		}
+		if !lanes {
+			s.Args.LaneID, s.Args.Files = "", nil
+		} else if err := tx.QueryRow(ctx, `SELECT coalesce((SELECT id::text FROM bot_turns WHERE lane_id = $1 AND host = $2 AND own_folder
+			ORDER BY started_at DESC LIMIT 1), '')`, s.Args.LaneID, host).Scan(&s.Args.AfterTurn); err != nil {
+			return Dispatch{}, err
+		}
 	}
 	return enqueue(ctx, tx, host, hostclient.BotGateRunKind, s.Args, cmp.Or(s.TTL, gateTTL), s.Now)
 }
@@ -188,7 +215,7 @@ func (unwiredContainer) RunGate(context.Context, pgx.Tx, GateSpec) (Dispatch, er
 }
 
 // Engine runs bots' turns. Every write it makes is in one transaction with what announces it, so a
-// second server replica racing it changes nothing twice (row locks and the one-active-turn index).
+// second server replica racing it changes nothing twice (row locks and the one-turn-per-lane index).
 type Engine struct {
 	Store       *Store
 	Paseo       TurnLauncher   // runtime paseo; NewEngine sets PaseoLauncher
@@ -301,15 +328,16 @@ func (s *Store) sendPushes(ctx context.Context, ps []pending) {
 }
 
 // noticeTx records a notice of kind for bot b in tx (a notification_events row), unless its
-// notify policy or quiet hours hold it back, and returns the push to send after commit.
-func noticeTx(ctx context.Context, tx pgx.Tx, b Bot, kind, title, body, urgency string, now time.Time) (*pending, error) {
+// notify policy or quiet hours hold it back, and returns the push to send after commit. It links
+// to thread, or to the bot's page for its main chat.
+func noticeTx(ctx context.Context, tx pgx.Tx, b Bot, thread, kind, title, body, urgency string, now time.Time) (*pending, error) {
 	var quiet QuietHours
 	_ = json.Unmarshal(b.QuietHours, &quiet)
 	if !passes(b.NotifyPolicy, urgency) || urgency != UrgencyUrgent && quiet.quiet(now) {
 		return nil, nil
 	}
 	title, body = clipText(title, maxNoticeTitle), clipText(body, maxNoticeBodyRune)
-	url := "/bots/" + b.Slug
+	url := threadURL(b, thread)
 	if _, err := webpush.RecordEvent(ctx, tx, b.Account, webpush.NotificationEvent{Kind: kind, ConversationID: "bot-" + b.ID,
 		ConversationTitle: b.Name, Title: title, Body: body, URL: url, Tag: "bot-" + b.ID, CreatedAt: now}); err != nil {
 		return nil, err
@@ -354,7 +382,7 @@ func routineFailedTx(ctx context.Context, tx pgx.Tx, id string, now time.Time) (
 	if err != nil {
 		return nil, err
 	}
-	return noticeTx(ctx, tx, b, "bot_routine_paused", b.Name+": routine paused",
+	return noticeTx(ctx, tx, b, "", "bot_routine_paused", b.Name+": routine paused",
 		fmt.Sprintf("%q failed %d times in a row and paused itself. Fix it, then resume it.", name, failures), UrgencyNormal, now)
 }
 
@@ -401,47 +429,6 @@ func addPending(ps []pending, p *pending) []pending {
 	return ps
 }
 
-// blocksNextTurn is the condition on a bot's turn a (as of $now) that keeps its next turn queued:
-// a is starting or running, or a finished turn whose workspace is not back yet, its
-// bot_workspace_collect queued but not landed or a is not settled (settleTurn queues the
-// collect). bot_turn_start rewrites the bot's directory, so starting before the collect has read
-// it would lose what a's agent wrote there. settleFinished settles only the last day's turns, so
-// an older unsettled one blocks nothing.
-const blocksNextTurn = `(a.status IN ('starting', 'running')
-	OR a.status IN ('succeeded', 'failed') AND (a.collect_command_id IS NOT NULL AND a.collected_at IS NULL
-		OR a.settled_at IS NULL AND a.agent_id <> '' AND a.finished_at > $now::timestamptz - interval '1 day'))`
-
-// dispatch starts the oldest queued turn of each active bot that nothing blocks (blocksNextTurn). A
-// turn whose start failed is left out until its next try is due, so it holds up no other.
-func (e *Engine) dispatch(ctx context.Context) error {
-	rows, err := e.Store.DB.Query(ctx, `SELECT DISTINCT ON (t.bot_id) t.id::text, t.account_id FROM bot_turns t JOIN bots b ON b.id = t.bot_id
-		WHERE t.status = 'queued' AND b.status = 'active' AND b.deleted_at IS NULL
-		  AND (t.start_retry_at IS NULL OR t.start_retry_at <= $2)
-		  AND NOT EXISTS (SELECT 1 FROM bot_turns a WHERE a.bot_id = t.bot_id AND `+strings.ReplaceAll(blocksNextTurn, "$now", "$2")+`)
-		ORDER BY t.bot_id, t.created_at, t.id LIMIT $1`, engineBatch, e.Store.now())
-	if err != nil {
-		return err
-	}
-	type cand struct {
-		id      string
-		account int64
-	}
-	list, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (cand, error) {
-		var c cand
-		return c, r.Scan(&c.id, &c.account)
-	})
-	if err != nil {
-		return err
-	}
-	var errs []error
-	for _, c := range list {
-		if err := e.startTurn(ctx, c.account, c.id); err != nil {
-			errs = append(errs, fmt.Errorf("start bot turn %s: %w", c.id, err))
-		}
-	}
-	return errors.Join(errs...)
-}
-
 // sentFile is one of a bot's files, with its SHA-256, as a turn's start may send it.
 type sentFile struct {
 	hostclient.BotFile
@@ -451,14 +438,14 @@ type sentFile struct {
 // startTurn queues the start of the account's queued turn id on its bot's runtime.
 func (e *Engine) startTurn(ctx context.Context, account int64, id string) error {
 	return e.inTx(ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) {
-		var botID, gateSum string
+		var botID, lane, gateSum string
 		var gateData []byte
 		var scheduled bool
-		if err := tx.QueryRow(ctx, `SELECT bot_id::text, gate_summary, gate_data, created_by = 'scheduler' FROM bot_turns WHERE id = $1`, id).
-			Scan(&botID, &gateSum, &gateData, &scheduled); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT bot_id::text, lane_id::text, gate_summary, gate_data, created_by = 'scheduler' FROM bot_turns WHERE id = $1`, id).
+			Scan(&botID, &lane, &gateSum, &gateData, &scheduled); err != nil {
 			return nil, err
 		}
-		b, err := loadBot(ctx, tx, account, botID, true) // serializes starts of one bot
+		b, err := loadBot(ctx, tx, account, botID, true) // serializes starts of one bot: the checks below hold until this commits
 		if err != nil {
 			return nil, err
 		}
@@ -466,12 +453,20 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 		if err != nil || t.Status != TurnQueued || b.Status != StatusActive || t.StartRetryAt != nil && t.StartRetryAt.After(now) {
 			return nil, err
 		}
-		var busy bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_turns a WHERE a.bot_id = $1 AND `+strings.ReplaceAll(blocksNextTurn, "$now", "$2")+`)`,
-			b.ID, now).Scan(&busy); err != nil || busy {
+		wait, mainBusy, err := e.mustWait(ctx, tx, b, t, lane, now)
+		if err != nil || wait {
 			return nil, err
 		}
+		// Its own folder, unless it is the main chat's (which keeps the bot's), a container's, or the
+		// bot runs one turn at a time.
+		ownFolder := b.Runtime == RuntimePaseo && lane != b.DefaultThreadID && !b.oneAtATime()
+		if !ownFolder && b.Runtime == RuntimePaseo && mainBusy {
+			return nil, waitsItsTurnTx(ctx, tx, t.ID)
+		}
 		in := PromptInput{Bot: b, Turn: t, Files: map[string]string{}, GateSum: gateSum, GateData: gateData, Scheduled: scheduled, Now: now}
+		if in.Others, err = otherTurns(ctx, tx, b.ID, t.ID); err != nil {
+			return nil, err
+		}
 		if b.Primary {
 			rrows, err := tx.Query(ctx, `SELECT slug, name, role, status, is_primary, coalesce(active_turn_status, ''), active_routines
 				FROM bot_status WHERE account_id = $1 AND deleted_at IS NULL ORDER BY is_primary DESC, lower(name), slug`, account)
@@ -565,6 +560,9 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 				return nil, err
 			}
 		}
+		if in.Conflicts, err = tellConflicts(ctx, tx, b.ID, t.ID); err != nil {
+			return nil, err
+		}
 		group := b.ModelGroupID
 		args.Provider, args.Model, args.Thinking = b.Provider, b.Model, b.Thinking
 		if t.ModelClass == "background" {
@@ -575,20 +573,13 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 		}
 		args.Mode = paseo.UnattendedMode(args.Provider)
 		// The warm agent a turn continues: a chat turn, its thread's last chat turn's (so a routine,
-		// on another model or not, never takes a thread's agent away from it); a routine sharing the
-		// bot's session, the bot's last turn's.
+		// on another model or not, never takes a thread's agent away from it); a routine that is not
+		// isolated, its own last turn's. No lane takes another's: both may be at work at once.
 		var prevAgent, prevHost, prevProvider, prevModel string
 		warm := `SELECT agent_id, host, provider, model FROM bot_turns
-			WHERE bot_id = $1 AND agent_id <> '' AND status = 'succeeded' AND NOT isolated_session AND runtime = $2
+			WHERE bot_id = $1 AND lane_id = $3 AND agent_id <> '' AND status = 'succeeded' AND NOT isolated_session AND runtime = $2
 			ORDER BY finished_at DESC LIMIT 1`
-		warmArgs := []any{b.ID, b.Runtime}
-		if t.Kind == "message" || t.Kind == "goal" {
-			warm = `SELECT agent_id, host, provider, model FROM bot_turns
-				WHERE bot_id = $1 AND thread_id = $3 AND kind IN ('message', 'goal') AND agent_id <> '' AND status = 'succeeded' AND NOT isolated_session AND runtime = $2
-				ORDER BY finished_at DESC LIMIT 1`
-			warmArgs = append(warmArgs, t.ThreadID)
-		}
-		err = tx.QueryRow(ctx, warm, warmArgs...).Scan(&prevAgent, &prevHost, &prevProvider, &prevModel)
+		err = tx.QueryRow(ctx, warm, b.ID, b.Runtime, lane).Scan(&prevAgent, &prevHost, &prevProvider, &prevModel)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return nil, err
 		}
@@ -600,6 +591,9 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 		in.Provider = args.Provider
 		system, turn := BuildPrompt(in)
 		args.Prompt, args.TurnPrompt = system+"\n"+turn, turn
+		if ownFolder {
+			args.LaneID = lane
+		}
 		// The files the turn attaches go to the host in the same frame, base64: the bot files
 		// sent make room for them (a reference that is not the account's is the queue's to refuse).
 		attached, err := attachmentBytes(ctx, tx, account, attachmentIDs(turn))
@@ -629,7 +623,12 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 		if !args.IsolatedSession && prevAgent != "" && prevProvider == args.Provider && prevModel == args.Model {
 			args.ReuseAgentID = prevAgent
 		}
-		spec := StartSpec{Account: account, Failures: t.StartFailures, Bot: b, Now: now, ReuseHost: prevHost, Args: &args}
+		if prevHost == "" { // a lane's first turn goes where the bot's folder is
+			if prevHost, err = gateHost(ctx, tx, b.ID); err != nil {
+				return nil, err
+			}
+		}
+		spec := StartSpec{Account: account, Failures: t.StartFailures, Bot: b, Now: now, ReuseHost: prevHost, Args: &args, MainFolderBusy: mainBusy}
 		var groupRef, suggestionRef any
 		if group != "" {
 			groupRef = group
@@ -661,6 +660,8 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 		})
 		var be *Error
 		switch {
+		case errors.Is(err, errFolderBusy):
+			return nil, waitsItsTurnTx(ctx, tx, t.ID)
 		case errors.Is(err, ErrNoHost):
 			return nil, noHostTx(ctx, tx, account, t, now) // stays queued until a host connects
 		case errors.As(err, &be):
@@ -685,9 +686,9 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 		baseJSON, _ := json.Marshal(base)
 		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET status = 'starting', host = $2, runtime = $3, provider = $4, model = $5, thinking = $6,
 				isolated_session = $7, start_command_id = $8, base_files = $9, transcript_seq = $10, started_at = $11,
-				model_group_id = $12, model_suggestion_id = $13, start_retry_at = NULL
+				model_group_id = $12, model_suggestion_id = $13, own_folder = $14, start_retry_at = NULL
 			WHERE id = $1`, t.ID, d.Host, b.Runtime, args.Provider, args.Model, args.Thinking, args.IsolatedSession, d.CommandID, baseJSON, seq, now,
-			groupRef, suggestionRef); err != nil {
+			groupRef, suggestionRef, args.LaneID != ""); err != nil {
 			return nil, err
 		}
 		return nil, publish(ctx, tx, account, b.ID)
@@ -822,7 +823,7 @@ func (e *Engine) CommandUpdated(ctx context.Context, commandID string) error {
 	case hostclient.BotWorkspaceCollectKind:
 		return e.collected(ctx, commandID, c)
 	}
-	return e.gated(ctx, commandID, c) // scheduler.go
+	return errors.Join(e.gated(ctx, commandID, c), e.dropGateFiles(ctx, commandID)) // scheduler.go
 }
 
 // steered follows the send_message that steered a follow-up into its running turn (Store.PostMessage):
@@ -890,6 +891,8 @@ func (e *Engine) turnStarted(ctx context.Context, commandID string, c commandRow
 			if err := e.lateStartTx(ctx, tx, t, c, now); err != nil {
 				return nil, err
 			}
+		case t.Status == TurnCanceled && started:
+			return nil, stopLateAgent(ctx, tx, t.ID, cleanAgentID(c.result.AgentID), now)
 		case t.Status != TurnStarting && t.Status != TurnRunning:
 			return nil, nil
 		case started:
@@ -908,11 +911,24 @@ func (e *Engine) turnStarted(ctx context.Context, commandID string, c commandRow
 	})
 }
 
+// stopLateAgent stops the agent a host started for turn id after it was canceled.
+func stopLateAgent(ctx context.Context, tx pgx.Tx, id, agent string, now time.Time) error {
+	var host string
+	if err := tx.QueryRow(ctx, `UPDATE bot_turns SET agent_id = $2 WHERE id = $1 AND runtime = 'paseo' AND agent_id = '' RETURNING host`, id, agent).Scan(&host); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) { // a container's, or stopped already
+			return nil
+		}
+		return err
+	}
+	return stopAgentTx(ctx, tx, host, agent, now)
+}
+
 // collected writes the files a turn's agent changed in its workspace into bot_files, as the turn.
-// A file someone else changed in the meantime keeps their change (the turn's is logged and dropped).
+// A file someone else changed in the meantime is merged, or kept as a conflict (merge.go).
 func (e *Engine) collected(ctx context.Context, commandID string, c commandRow) error {
 	return e.inTx(ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) {
-		t, err := scanTurn(tx.QueryRow(ctx, `SELECT `+turnColumns+` FROM bot_turns WHERE collect_command_id = $1 AND collected_at IS NULL FOR UPDATE`, commandID))
+		t, err := scanTurn(tx.QueryRow(ctx, `SELECT `+turnColumns+` FROM bot_turns
+			WHERE (collect_command_id = $1 OR lane_collect_command_id = $1) AND collected_at IS NULL FOR UPDATE`, commandID))
 		if errors.Is(err, ErrNotFound) {
 			return nil, nil
 		}
@@ -922,13 +938,16 @@ func (e *Engine) collected(ctx context.Context, commandID string, c commandRow) 
 		if t.Status == TurnCanceled {
 			// a canceled turn's container was removed unread (removeCanceledContainer)
 		} else if c.status == hostclient.CommandSucceeded && c.result.BotFiles != nil {
-			var baseJSON []byte
-			if err := tx.QueryRow(ctx, `SELECT base_files FROM bot_turns WHERE id = $1`, t.ID).Scan(&baseJSON); err != nil {
+			if err := lockBot(ctx, tx, t.BotID); err != nil {
 				return nil, err
 			}
-			base := map[string]string{}
+			var baseJSON, wroteJSON []byte
+			if err := tx.QueryRow(ctx, `SELECT base_files, written_files FROM bot_turns WHERE id = $1`, t.ID).Scan(&baseJSON, &wroteJSON); err != nil {
+				return nil, err
+			}
+			base, wrote := map[string]string{}, map[string]string{} // wrote: with intelligence bot file
 			_ = json.Unmarshal(baseJSON, &base)
-			actor := turnActor(t)
+			_ = json.Unmarshal(wroteJSON, &wrote)
 			changed := false
 			for _, f := range c.result.BotFiles.Changed {
 				p, err := CleanPath(f.Path)
@@ -936,37 +955,22 @@ func (e *Engine) collected(ctx context.Context, commandID string, c commandRow) 
 					e.logf("bot %s turn %s: workspace file %q refused", t.BotID, t.ID, f.Path)
 					continue
 				}
-				expect := base[p]
-				if expect == "" {
-					expect = "new"
-				}
-				// a savepoint: a refused write leaves the rest of the sync standing
-				err = pgx.BeginFunc(ctx, tx, func(sp pgx.Tx) error {
-					_, err := writeFile(ctx, sp, t.Account, t.BotID, actor, p, f.Content, expect, now)
-					return err
-				})
-				switch {
-				case Status(err) == 409:
-					e.logf("bot %s turn %s: %s changed elsewhere during the turn; kept that change", t.BotID, t.ID, p)
-				case err != nil:
-					return nil, err
-				default:
-					changed = true
-				}
-			}
-			for _, p := range c.result.BotFiles.Deleted {
-				var cur string
-				err := tx.QueryRow(ctx, `SELECT sha256 FROM bot_files WHERE bot_id = $1 AND path = $2`, t.BotID, p).Scan(&cur)
-				if errors.Is(err, pgx.ErrNoRows) || err == nil && cur != base[p] {
-					continue
-				}
+				saved, err := e.syncTurnEdit(ctx, tx, t, p, f.Content, base[p], wrote, now)
 				if err != nil {
 					return nil, err
 				}
-				if err := deleteFile(ctx, tx, t.Account, t.BotID, actor, p, now); err != nil {
+				changed = changed || saved
+			}
+			for _, p := range c.result.BotFiles.Deleted {
+				knew := base[p]
+				if sum, ok := wrote[p]; ok {
+					knew = sum
+				}
+				gone, err := e.syncDelete(ctx, tx, t, p, knew, now)
+				if err != nil {
 					return nil, err
 				}
-				changed = true
+				changed = changed || gone
 			}
 			if changed {
 				if err := publish(ctx, tx, t.Account, t.BotID); err != nil {
@@ -1180,6 +1184,7 @@ func (e *Engine) settleFinished(ctx context.Context) error {
 	rows, err := e.Store.DB.Query(ctx, `SELECT id::text, account_id FROM bot_turns
 		WHERE settled_at IS NULL AND finished_at > $1::timestamptz - interval '1 day'
 		  AND (status IN ('succeeded', 'failed') OR status = 'canceled' AND runtime = 'container' AND host <> '')
+		  OR `+uncollectedLane("", "$1")+` AND lane_collect_command_id IS NULL
 		ORDER BY finished_at LIMIT $2`, e.Store.now(), engineBatch)
 	if err != nil {
 		return err
@@ -1211,14 +1216,22 @@ func (e *Engine) settleTurn(ctx context.Context, account int64, id string) error
 		if err != nil {
 			return nil, err
 		}
-		var runtime, collect string
+		var runtime, collect, lane string
+		var ownFolder bool
 		var settled *time.Time
 		var baseJSON []byte
-		if err := tx.QueryRow(ctx, `SELECT runtime, coalesce(collect_command_id::text, ''), settled_at, base_files FROM bot_turns WHERE id = $1`, t.ID).
-			Scan(&runtime, &collect, &settled, &baseJSON); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT runtime, coalesce(collect_command_id::text, lane_collect_command_id::text, ''), lane_id::text, own_folder, settled_at, base_files
+			FROM bot_turns WHERE id = $1`, t.ID).Scan(&runtime, &collect, &lane, &ownFolder, &settled, &baseJSON); err != nil {
 			return nil, err
 		}
+		if !ownFolder {
+			lane = ""
+		}
 		if settled != nil {
+			if ownFolder && collect == "" && (t.Status == TurnSucceeded || t.Status == TurnFailed) {
+				// an older server settled it, and could not sync its folder
+				return nil, e.queueCollect(ctx, tx, t, runtime, lane, baseJSON, now)
+			}
 			return nil, nil
 		}
 		if t.Status == TurnCanceled && runtime == RuntimeContainer && t.Host != "" {
@@ -1269,18 +1282,7 @@ func (e *Engine) settleTurn(ctx context.Context, account int64, id string) error
 			return nil, err
 		}
 		if collect == "" && t.Host != "" && t.AgentID != "" {
-			base := map[string]string{}
-			_ = json.Unmarshal(baseJSON, &base)
-			var d Dispatch
-			err := pgx.BeginFunc(ctx, tx, func(sp pgx.Tx) error {
-				var err error
-				d, err = e.launcher(runtime).CollectWorkspace(ctx, sp, CollectSpec{Account: account, Host: t.Host, Now: now,
-					Args: hostclient.BotWorkspaceCollectArgs{BotID: t.BotID, TurnID: t.ID, Base: base}})
-				return err
-			})
-			if err != nil {
-				e.logf("bot %s turn %s: workspace sync not queued: %v", t.BotID, t.ID, err)
-			} else if _, err := tx.Exec(ctx, `UPDATE bot_turns SET collect_command_id = $2 WHERE id = $1`, t.ID, d.CommandID); err != nil {
+			if err := e.queueCollect(ctx, tx, t, runtime, lane, baseJSON, now); err != nil {
 				return nil, err
 			}
 		}
@@ -1310,7 +1312,7 @@ func (e *Engine) settleTurn(ctx context.Context, account int64, id string) error
 					title = b.Name + ": " + name
 				}
 			}
-			p, err := noticeTx(ctx, tx, b, kind, title, body, UrgencyNormal, now)
+			p, err := noticeTx(ctx, tx, b, t.ThreadID, kind, title, body, UrgencyNormal, now)
 			if err != nil {
 				return nil, err
 			}
@@ -1319,6 +1321,34 @@ func (e *Engine) settleTurn(ctx context.Context, account int64, id string) error
 		_, err = tx.Exec(ctx, `UPDATE bot_turns SET settled_at = $2 WHERE id = $1`, t.ID, now)
 		return out, err
 	})
+}
+
+// queueCollect queues the sync of finished turn t's workspace: its lane's own folder, or with no
+// lane the bot's main one (or its container). One that cannot be queued is given up.
+func (e *Engine) queueCollect(ctx context.Context, tx pgx.Tx, t Turn, runtime, lane string, baseJSON []byte, now time.Time) error {
+	base := map[string]string{}
+	_ = json.Unmarshal(baseJSON, &base)
+	var d Dispatch
+	err := pgx.BeginFunc(ctx, tx, func(sp pgx.Tx) error {
+		var err error
+		d, err = e.launcher(runtime).CollectWorkspace(ctx, sp, CollectSpec{Account: t.Account, Host: t.Host, Now: now,
+			Args: hostclient.BotWorkspaceCollectArgs{BotID: t.BotID, TurnID: t.ID, LaneID: lane, Base: base}})
+		return err
+	})
+	switch {
+	case err != nil:
+		e.logf("bot %s turn %s: workspace sync not queued: %v", t.BotID, t.ID, err)
+		if lane != "" { // it holds its lane until collected
+			_, err = tx.Exec(ctx, `UPDATE bot_turns SET collected_at = $2 WHERE id = $1`, t.ID, now)
+			return err
+		}
+		return nil
+	case lane != "":
+		_, err = tx.Exec(ctx, `UPDATE bot_turns SET lane_collect_command_id = $2 WHERE id = $1`, t.ID, d.CommandID)
+	default:
+		_, err = tx.Exec(ctx, `UPDATE bot_turns SET collect_command_id = $2 WHERE id = $1`, t.ID, d.CommandID)
+	}
+	return err
 }
 
 // removeCanceledContainer settles a canceled container turn that a host took: it queues the
@@ -1364,6 +1394,7 @@ func (e *Engine) sweep(ctx context.Context) error {
 	rows, err := e.Store.DB.Query(ctx, `SELECT c.id::text FROM commands c WHERE c.id IN (
 			SELECT start_command_id FROM bot_turns WHERE (status = 'starting' OR status = 'running' AND agent_id = '') AND start_command_id IS NOT NULL
 			UNION ALL SELECT collect_command_id FROM bot_turns WHERE collect_command_id IS NOT NULL AND collected_at IS NULL
+			UNION ALL SELECT lane_collect_command_id FROM bot_turns WHERE lane_collect_command_id IS NOT NULL AND collected_at IS NULL
 			UNION ALL SELECT gate_command_id FROM bot_routine_firings WHERE status = 'gating' AND gate_command_id IS NOT NULL
 			UNION ALL SELECT steer_command_id FROM bot_messages WHERE steer_command_id IS NOT NULL AND steered_at IS NULL)
 		AND (c.status IN ('succeeded', 'failed', 'expired') OR c.expires_at <= $1)

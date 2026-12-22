@@ -240,9 +240,10 @@ type botTurnTokenEntry struct {
 	failed  time.Time
 }
 
-// BotGatewayTokens keeps the active Paseo bot turn's gateway token per bot in memory so the host's
-// loopback GatewayRelay can inject the current turn's igt_ even when a warm Paseo agent is reused
-// across turns.
+// BotGatewayTokens keeps each active Paseo bot turn's gateway token in memory so the host's loopback
+// GatewayRelay can inject the current turn's igt_ even when a warm Paseo agent is reused across
+// turns. It keeps one per bot folder (botLane.key): a lane's under the lane's id, the main folder's
+// under the bot's, so turns running at once never send each other's. botID below is that id.
 type BotGatewayTokens struct {
 	Spec    GatewayTokenSpec
 	Mint    func(ctx context.Context, turnID string, spec GatewayTokenSpec) (token string, expires time.Time, err error)
@@ -300,7 +301,7 @@ func (b *BotGatewayTokens) Invalidate(botID, token string) {
 }
 
 // Token returns a live igt_ for botID's active turn, minting or renewing it as needed. If no turn
-// is known in memory, it checks <BotsDir>/<botID>/.turn; if none is found, it returns
+// is known in memory, it checks the folder's .turn; if none is found, it returns
 // gatewayrelay.ErrNoBotTurn so the relay falls back to the host token.
 func (b *BotGatewayTokens) Token(ctx context.Context, botID string) (string, error) {
 	if b == nil || !botUUIDRe.MatchString(botID) {
@@ -313,10 +314,16 @@ func (b *BotGatewayTokens) Token(ctx context.Context, botID string) (string, err
 	}
 	e := b.entries[botID]
 	if e == nil && b.BotsDir != "" {
-		if raw, err := os.ReadFile(filepath.Join(b.BotsDir, botID, botTurnFile)); err == nil {
-			if tid := strings.TrimSpace(string(raw)); botUUIDRe.MatchString(tid) {
+		files := []string{filepath.Join(b.BotsDir, botID, botTurnFile)}
+		if lanes, err := filepath.Glob(filepath.Join(b.BotsDir, "*", botLanesDir, botID, botTurnFile)); err == nil {
+			files = append(files, lanes...)
+		}
+		for _, f := range files {
+			raw, err := os.ReadFile(f)
+			if tid := strings.TrimSpace(string(raw)); err == nil && botUUIDRe.MatchString(tid) {
 				e = &botTurnTokenEntry{turnID: tid}
 				b.entries[botID] = e
+				break
 			}
 		}
 	}

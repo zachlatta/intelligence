@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -140,7 +139,7 @@ func startFailedNoticeTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, 
 	if err != nil {
 		return nil, err
 	}
-	return noticeTx(ctx, tx, b, "bot_alert", b.Name+" could not start", body, UrgencyNormal, now)
+	return noticeTx(ctx, tx, b, t.ThreadID, "bot_alert", b.Name+" could not start", body, UrgencyNormal, now)
 }
 
 // requeueTurnTx puts turn id back in the queue as if it had never started, to be tried at at (nil:
@@ -155,7 +154,8 @@ func requeueTurnTx(ctx context.Context, tx pgx.Tx, id, why string, at *time.Time
 	_, err := tx.Exec(ctx, `UPDATE bot_turns SET status = 'queued', outcome = '', error = $2, start_retry_at = $3, start_retry_until = $4,
 			start_failed = false, start_uncertain = false, finished_at = NULL, settled_at = NULL, started_at = NULL, running_at = NULL,
 			idle_since = NULL, host = '', runtime = '', provider = '', model = '', thinking = '', isolated_session = false,
-			start_command_id = NULL, workspace_id = '', container_id = '', base_files = '{}', transcript_seq = -1,
+			start_command_id = NULL, workspace_id = '', container_id = '', base_files = '{}', written_files = '{}', own_folder = false,
+			transcript_seq = -1,
 			model_group_id = NULL, model_suggestion_id = NULL
 		WHERE id = $1`, id, why, at, until)
 	return err
@@ -227,7 +227,7 @@ func gateRetryTx(ctx context.Context, tx pgx.Tx, account int64, id string, now t
 	if err != nil {
 		return nil, err
 	}
-	return noticeTx(ctx, tx, b, "bot_alert", b.Name+" could not start",
+	return noticeTx(ctx, tx, b, "", "bot_alert", b.Name+" could not start",
 		fmt.Sprintf("The routine %q did not run: its gate could not run. Run it from the bot's page if you still want it.", r.Name), UrgencyNormal, now)
 }
 
@@ -253,7 +253,7 @@ func gateRanTx(ctx context.Context, tx pgx.Tx, id, botID string, now time.Time) 
 	}
 	// A bot whose turns still cannot start is not over its own outage (no model, say).
 	var waits, held bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_turns WHERE bot_id = $1 AND start_delayed_since IS NOT NULL),
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_turns WHERE bot_id = $1 AND start_delayed_since IS NOT NULL AND status IN ('queued', 'starting')),
 		EXISTS (SELECT 1 FROM bot_start_outages WHERE bot_id = $1 AND (told_at IS NOT NULL OR passed_at IS NULL))`, botID).Scan(&waits, &held); err != nil {
 		return err
 	}
@@ -305,13 +305,16 @@ func startFailureOf(ctx context.Context, tx pgx.Tx, commandID string, c commandR
 }
 
 // lateStartTx follows a start that succeeded after its turn had been given up on: the turn runs
-// after all, unless its bot runs another by now (or it was a goal's round, which has a next one,
-// or a container's, already removed); then its agent is stopped, and the turn stays failed.
+// after all, unless its lane runs another by now (or it was a goal's round, which has a next one,
+// or a container's, already removed); then its agent is stopped, and the turn stays failed. A turn
+// of another lane is no reason to stop it, unless both work in the bot's main folder: a bot that
+// runs one turn at a time has only that.
 func (e *Engine) lateStartTx(ctx context.Context, tx pgx.Tx, t Turn, c commandRow, now time.Time) error {
 	var host, runtime string
 	var uncertain, busy bool
 	if err := tx.QueryRow(ctx, `SELECT t.host, t.runtime, t.start_failed AND t.start_uncertain,
-			EXISTS (SELECT 1 FROM bot_turns a WHERE a.bot_id = t.bot_id AND a.id <> t.id AND `+strings.ReplaceAll(blocksNextTurn, "$now", "$2")+`)
+			EXISTS (SELECT 1 FROM bot_turns a WHERE a.bot_id = t.bot_id AND a.id <> t.id
+				AND (a.lane_id = t.lane_id OR NOT a.own_folder AND NOT t.own_folder) AND `+blocksNextTurn("$2")+`)
 		FROM bot_turns t WHERE t.id = $1`, t.ID, now).Scan(&host, &runtime, &uncertain, &busy); err != nil {
 		return err
 	}

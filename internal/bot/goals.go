@@ -118,6 +118,9 @@ type CreateGoalInput struct {
 	SourceTurnID    string `json:"-"`
 	SourceRoutineID string `json:"-"`
 	Start           *bool  `json:"start,omitempty"`
+
+	opened  bool // the caller posts the thread's opening message
+	replied bool // the caller tells the main chat it started
 }
 
 // UpdateGoalInput edits mutable goal fields.
@@ -320,7 +323,37 @@ func promoteNextGoalTx(ctx context.Context, tx pgx.Tx, account int64, botID stri
 	if err := insertGoalEventTx(ctx, tx, account, g.ID, botID, "", g.RoundCount, "promoted", "", true, "", "Promoted from queue to active", now); err != nil {
 		return nil, err
 	}
+	b, err := loadBotAny(ctx, tx, account, botID)
+	if err != nil {
+		return nil, err
+	}
+	if err := goalNoteTx(ctx, tx, b, g, "Started", "", now); err != nil {
+		return nil, err
+	}
 	return &g, nil
+}
+
+// openGoalThreadTx makes a goal's thread, titled as it is, and unless the caller posts it (opened),
+// writes the objective there as what it was asked.
+func openGoalThreadTx(ctx context.Context, tx pgx.Tx, b Bot, title, objective, criteria, createdBy, actorName string, opened bool, now time.Time) (string, error) {
+	var thread string
+	if err := tx.QueryRow(ctx, `INSERT INTO bot_threads (account_id, bot_id, title, created_by, created_at, last_message_at)
+		VALUES ($1, $2, $3, $4, $5, $5) RETURNING id::text`, b.Account, b.ID, title, actorName, now).Scan(&thread); err != nil || opened {
+		return thread, err
+	}
+	origin := OriginBot
+	switch createdBy {
+	case GoalCreatedByOwner:
+		origin = OriginOwner
+	case GoalCreatedByRoutine:
+		origin = OriginRoutine
+	}
+	if criteria != "" {
+		objective += "\n\nFinished when: " + criteria
+	}
+	_, err := tx.Exec(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
+		VALUES ($1, $2, $3, 'user', $4, $5, $6, $7)`, b.Account, b.ID, thread, origin, actorName, objective, now)
+	return thread, err
 }
 
 // createGoalTx creates a goal inside tx. Caller must hold a lock on bot b.
@@ -350,7 +383,7 @@ func createGoalTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, in Creat
 	default:
 		return Goal{}, bad("createdBy must be owner, bot, routine or delegate")
 	}
-	thread := b.DefaultThreadID
+	thread := ""
 	if strings.TrimSpace(in.ThreadID) != "" {
 		if !uuidRe.MatchString(strings.TrimSpace(in.ThreadID)) {
 			return Goal{}, ErrNotFound
@@ -359,6 +392,11 @@ func createGoalTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, in Creat
 			strings.TrimSpace(in.ThreadID), b.ID, account).Scan(&thread); errors.Is(err, pgx.ErrNoRows) {
 			return Goal{}, ErrNotFound
 		} else if err != nil {
+			return Goal{}, err
+		}
+	}
+	if thread == "" { // a thread of its own, so it holds up no chat
+		if thread, err = openGoalThreadTx(ctx, tx, b, title, objective, criteria, createdBy, actorName, in.opened, now); err != nil {
 			return Goal{}, err
 		}
 	}
@@ -406,6 +444,11 @@ func createGoalTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, in Creat
 	}
 	if err := insertGoalEventTx(ctx, tx, account, g.ID, b.ID, in.SourceTurnID, 0, "created", "", true, "", fmt.Sprintf("Created (%s): %s", createdBy, title), now); err != nil {
 		return Goal{}, err
+	}
+	if status == GoalActive && !in.replied {
+		if err := goalNoteTx(ctx, tx, b, g, "Started", "", now); err != nil {
+			return Goal{}, err
+		}
 	}
 	// Enqueue round 1 immediately when starting outside an already-running turn of this bot.
 	if status == GoalActive && nextAfter == nil && b.Status == StatusActive {
@@ -801,9 +844,6 @@ func (s *Store) HostCreateGoal(ctx context.Context, account int64, host, turnID 
 		if t.RoutineID != nil {
 			in.SourceRoutineID = *t.RoutineID
 		}
-		if strings.TrimSpace(in.ThreadID) == "" {
-			in.ThreadID = t.ThreadID
-		}
 		out, err = createGoalTx(ctx, tx, account, b, in, "turn:"+t.ID, now)
 		return err
 	})
@@ -894,6 +934,9 @@ func (s *Store) CheckpointGoal(ctx context.Context, account int64, host, turnID 
 		if g.Status != GoalActive && g.Status != GoalAuditing {
 			return conflict("goal %s is %s and cannot be checkpointed", g.ID[:8], g.Status)
 		}
+		if err := mayCheckpoint(ctx, tx, *t, g); err != nil {
+			return err
+		}
 		criteria := g.Criteria
 		if in.Criteria != nil {
 			if criteria, err = checkGoalText("criteria", *in.Criteria, false); err != nil {
@@ -917,6 +960,26 @@ func (s *Store) CheckpointGoal(ctx context.Context, account int64, host, turnID 
 		return publish(ctx, tx, account, t.BotID)
 	})
 	return out, err
+}
+
+// mayCheckpoint refuses turn t a checkpoint of goal g that is another turn's to make: a goal's
+// round checkpoints its own goal only, and while a goal's round is at work no other turn does.
+func mayCheckpoint(ctx context.Context, tx pgx.Tx, t Turn, g Goal) error {
+	if t.GoalID != nil {
+		if *t.GoalID != g.ID {
+			return conflict("this turn is a round of goal %s, not of %s", (*t.GoalID)[:8], g.ID[:8])
+		}
+		return nil
+	}
+	var working bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_turns WHERE goal_id = $1::uuid AND id <> $2::uuid AND status IN ('starting', 'running'))`,
+		g.ID, t.ID).Scan(&working); err != nil {
+		return err
+	}
+	if working {
+		return conflict("a round of goal %s is at work in its own thread: only that round checkpoints it", g.ID[:8])
+	}
+	return nil
 }
 
 // handleGoalSlashCommand handles `/goal ...` messages in PostMessage without queuing an LLM turn
@@ -976,15 +1039,17 @@ func (s *Store) handleGoalSlashCommand(ctx context.Context, tx pgx.Tx, account i
 	default:
 		g, err := createGoalTx(ctx, tx, account, b, CreateGoalInput{
 			Objective: rest,
-			ThreadID:  thread,
 			CreatedBy: GoalCreatedByOwner,
+			replied:   thread == b.DefaultThreadID,
 		}, actor.Name, now)
 		if err != nil {
 			reply = "Could not create goal: " + err.Error()
 		} else if g.Status == GoalQueued {
-			reply = fmt.Sprintf("Queued goal `%s` — **%s** (will start automatically after the active goal finishes).", g.ID[:8], g.Title)
+			reply = fmt.Sprintf("Queued goal `%s` — **%s** (will start automatically after the active goal finishes). It works in [its own thread](%s).",
+				g.ID[:8], g.Title, threadURL(b, g.ThreadID))
 		} else {
-			reply = fmt.Sprintf("Started goal `%s` — **%s** (max %d rounds). Starting Round 1.", g.ID[:8], g.Title, g.MaxRounds)
+			reply = fmt.Sprintf("Started goal `%s` — **%s** (max %d rounds). Starting Round 1 in [its own thread](%s); you can keep chatting here.",
+				g.ID[:8], g.Title, g.MaxRounds, threadURL(b, g.ThreadID))
 		}
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)

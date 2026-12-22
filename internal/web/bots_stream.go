@@ -28,8 +28,8 @@ import (
 // botStreamTail is how many of a thread's newest messages a fresh bot stream starts from.
 const botStreamTail = 100
 
-// botStreamGoal is the bot's current active, auditing or needs_input goal, carried in
-// botStreamState so the chat's Goal Strip updates live over SSE.
+// botStreamGoal is the thread's current active, auditing or needs_input goal (in the main chat, the
+// bot's), carried in botStreamState so the chat's Goal Strip updates live over SSE.
 type botStreamGoal struct {
 	ID            string `json:"id"`
 	ThreadID      string `json:"threadId"` // the thread its rounds run in
@@ -43,8 +43,10 @@ type botStreamGoal struct {
 	BlockedReason string `json:"blockedReason"`
 }
 
-// botStreamState is "bot": the bot's turn state, first and whenever it changes. Label is what the
-// page says it is doing: Idle, Queued or Running (Paused while the bot is paused and idle).
+// botStreamState is "bot": what the bot is doing in the stream's thread, first and whenever it
+// changes: its active turn there (a chat or goal turn, else a routine's that posts there), which Stop
+// cancels, and the turns that wait. Label says it in a word: Idle, Queued or Running (Paused while
+// the bot is paused and idle). WorkingThreads are all the bot's threads with a turn at work.
 type botStreamState struct {
 	BotID            string          `json:"botId"`
 	Slug             string          `json:"slug"`
@@ -59,8 +61,9 @@ type botStreamState struct {
 	AgentStatus      string          `json:"agentStatus"` // that agent's Paseo status (running: it is working)
 	AgentURL         string          `json:"agentUrl"`    // its live transcript page
 	ActiveGoal       *botStreamGoal  `json:"activeGoal,omitempty"`
-	Goals            []botStreamGoal `json:"goals,omitempty"` // every live goal, each with its thread; activeGoal is the first
+	Goals            []botStreamGoal `json:"goals,omitempty"` // every live goal, each with its thread; activeGoal is the first of this thread, or in the main chat of all
 	OpenGoals        int             `json:"openGoals"`
+	WorkingThreads   []string        `json:"workingThreads"`
 }
 
 // botStreamMessage is "message": one of the thread's messages, oldest first, with its Markdown
@@ -288,14 +291,23 @@ func resolveBotThread(ctx context.Context, v viewer, ref, thread string) (botRef
 	return b, err == nil, err
 }
 
+// readBotStreamState reads what the bot is doing in ref's thread (botStreamState).
 func readBotStreamState(ctx context.Context, v viewer, ref botRef) (botStreamState, error) {
 	st := botStreamState{BotID: ref.ID, Slug: ref.Slug, ThreadID: ref.Thread}
 	var queued, openGoals int64
-	err := v.pool.QueryRow(ctx, `SELECT s.status, s.queued_turns, coalesce(s.active_turn_id::text, ''), coalesce(s.active_turn_status, ''),
-			coalesce(s.active_turn_host, ''), coalesce(s.active_turn_agent_id, ''),
-			coalesce((SELECT a.status FROM agents a WHERE a.host = s.active_turn_host AND a.id = s.active_turn_agent_id), ''),
-			s.open_goals
-		FROM bot_status s WHERE s.id = $1`, ref.ID).Scan(&st.Status, &queued, &st.ActiveTurnID, &st.ActiveTurnStatus, &st.Host, &st.AgentID, &st.AgentStatus, &openGoals)
+	var mainChat bool
+	// its chat or goal turn first (lane_id is the thread's), else the oldest routine that posts here
+	err := v.pool.QueryRow(ctx, `SELECT b.status, (SELECT count(*) FROM bot_turns q WHERE q.bot_id = b.id AND q.thread_id = $2::uuid AND q.status = 'queued'),
+			coalesce(t.id::text, ''), coalesce(t.status, ''), coalesce(t.host, ''), coalesce(t.agent_id, ''),
+			coalesce((SELECT a.status FROM agents a WHERE a.host = t.host AND a.id = t.agent_id), ''),
+			(SELECT count(*) FROM bot_goals g WHERE g.bot_id = b.id AND g.status IN ('queued', 'active', 'auditing', 'needs_input', 'paused')),
+			ARRAY(SELECT DISTINCT w.thread_id::text FROM bot_turns w WHERE w.bot_id = b.id AND w.status IN ('starting', 'running') ORDER BY 1),
+			EXISTS (SELECT 1 FROM bot_threads th WHERE th.id = $2::uuid AND th.is_default)
+		FROM bots b LEFT JOIN LATERAL (
+			SELECT x.id, x.status, x.host, x.agent_id FROM bot_turns x WHERE x.bot_id = b.id AND x.thread_id = $2::uuid AND x.status IN ('starting', 'running')
+			ORDER BY x.lane_id = x.thread_id DESC, x.created_at, x.id LIMIT 1) t ON true
+		WHERE b.id = $1`, ref.ID, ref.Thread).Scan(&st.Status, &queued, &st.ActiveTurnID, &st.ActiveTurnStatus, &st.Host, &st.AgentID, &st.AgentStatus, &openGoals,
+		&st.WorkingThreads, &mainChat)
 	if err != nil {
 		return st, err
 	}
@@ -318,8 +330,11 @@ func readBotStreamState(ctx context.Context, v viewer, ref botRef) (botStreamSta
 	if err != nil {
 		return st, err
 	}
-	if len(st.Goals) > 0 {
-		st.ActiveGoal = &st.Goals[0]
+	for i := range st.Goals {
+		if mainChat || st.Goals[i].ThreadID == ref.Thread {
+			st.ActiveGoal = &st.Goals[i]
+			break
+		}
 	}
 	return st, nil
 }
@@ -463,7 +478,7 @@ func readBotTurns(ctx context.Context, v viewer, thread string, limit int) ([]bo
 // chat live, read through the signed-in account's read-only role. {id} is the bot's id or slug;
 // the thread is its default one unless ?thread= names another of its threads. It sends:
 //
-//   - bot: the bot's turn state (botStreamState), first and whenever it changes;
+//   - bot: what the bot does in the thread (botStreamState), first and whenever it changes;
 //   - turns: the thread's newest turns (botStreamTurns), first and whenever they change;
 //   - starts: its turns that could not start, being retried or given up on (botStreamStarts), first
 //     and whenever they change;
@@ -712,10 +727,11 @@ func sameBotStreamState(a, b botStreamState) bool {
 	if a.BotID != b.BotID || a.Slug != b.Slug || a.ThreadID != b.ThreadID || a.Status != b.Status ||
 		a.Label != b.Label || a.QueuedTurns != b.QueuedTurns || a.ActiveTurnID != b.ActiveTurnID ||
 		a.ActiveTurnStatus != b.ActiveTurnStatus || a.Host != b.Host || a.AgentID != b.AgentID ||
-		a.AgentStatus != b.AgentStatus || a.AgentURL != b.AgentURL || a.OpenGoals != b.OpenGoals {
+		a.AgentStatus != b.AgentStatus || a.AgentURL != b.AgentURL || a.OpenGoals != b.OpenGoals ||
+		!slices.Equal(a.WorkingThreads, b.WorkingThreads) {
 		return false
 	}
-	return slices.Equal(a.Goals, b.Goals) // activeGoal is their first
+	return slices.Equal(a.Goals, b.Goals) // activeGoal is one of them, by the thread
 }
 
 // sendState sends the bot's state when it changed (or was never sent).

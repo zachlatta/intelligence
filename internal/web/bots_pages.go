@@ -402,6 +402,7 @@ type botThreadRow struct {
 	Default       bool
 	CreatedAt     time.Time
 	LastMessageAt *time.Time
+	Working       bool // one of its turns is starting or running
 }
 
 // Name is its title, "Main" for an untitled default thread, else "Thread" and its id's first
@@ -547,7 +548,7 @@ type botPageData struct {
 	Other         []botFileRow
 	Routines      []botRoutineRow
 	Goals         []bot.Goal
-	ActiveGoal    *botStreamGoal
+	State         botStreamState // what the bot is doing in Thread
 	OpenGoalCount int
 	Form          botFormData
 	Dictation     string
@@ -571,15 +572,19 @@ func loadBotRow(ctx context.Context, p *pgxpool.Pool, ref string) (botRow, bool,
 	return rows[0], true, nil
 }
 
-func readBotThreads(ctx context.Context, p *pgxpool.Pool, botID string) ([]botThreadRow, error) {
-	rows, err := p.Query(ctx, `SELECT id::text, title, is_default, created_at, last_message_at FROM bot_threads
-		WHERE bot_id = $1 AND archived_at IS NULL ORDER BY is_default DESC, coalesce(last_message_at, created_at) DESC LIMIT 100`, botID)
+// readBotThreads are the bot's threads for the switcher: the main chat, then the 99 last active, and
+// the one asked for however old, as a goal's link may name it.
+func readBotThreads(ctx context.Context, p *pgxpool.Pool, botID, want string) ([]botThreadRow, error) {
+	rows, err := p.Query(ctx, `SELECT id::text, title, is_default, created_at, last_message_at, active_turn_id IS NOT NULL OR running_routines > 0
+		FROM bot_thread_status WHERE bot_id = $1 AND archived_at IS NULL AND (id::text = lower($2) OR id IN (
+			SELECT id FROM bot_threads WHERE bot_id = $1 AND archived_at IS NULL ORDER BY is_default DESC, coalesce(last_message_at, created_at) DESC LIMIT 100))
+		ORDER BY is_default DESC, coalesce(last_message_at, created_at) DESC`, botID, want)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (botThreadRow, error) {
 		var t botThreadRow
-		return t, r.Scan(&t.ID, &t.Title, &t.Default, &t.CreatedAt, &t.LastMessageAt)
+		return t, r.Scan(&t.ID, &t.Title, &t.Default, &t.CreatedAt, &t.LastMessageAt, &t.Working)
 	})
 }
 
@@ -695,12 +700,12 @@ func (a *app) botPage(v viewer) http.HandlerFunc {
 			http.NotFound(w, r)
 			return
 		}
-		threads, err := readBotThreads(ctx, v.pool, b.ID)
+		want := r.URL.Query().Get("thread")
+		threads, err := readBotThreads(ctx, v.pool, b.ID, want)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		want := r.URL.Query().Get("thread")
 		i := slices.IndexFunc(threads, func(t botThreadRow) bool {
 			if want == "" {
 				return t.Default
@@ -713,6 +718,10 @@ func (a *app) botPage(v viewer) http.HandlerFunc {
 		}
 		data := botPageData{Version: cfg.Version, Now: cfg.Now(), Bot: b, Thread: threads[i], Threads: threads, Dictation: dictationPath(cfg)}
 		if data.Active, data.Paused, data.Archived, data.HasPrimary, err = loadBotRoster(ctx, v.pool); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if data.State, err = readBotStreamState(ctx, v, botRef{ID: b.ID, Slug: b.Slug, Thread: data.Thread.ID}); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
@@ -754,15 +763,6 @@ func (a *app) botPage(v viewer) http.HandlerFunc {
 			switch g.Status {
 			case bot.GoalQueued, bot.GoalActive, bot.GoalAuditing, bot.GoalNeedsInput, bot.GoalPaused:
 				data.OpenGoalCount++
-			}
-			if data.ActiveGoal == nil && (g.Status == bot.GoalActive || g.Status == bot.GoalAuditing || g.Status == bot.GoalNeedsInput) {
-				sg := botStreamGoal{
-					ID: g.ID, Title: g.Title, Status: g.Status,
-					RoundCount: g.RoundCount, MaxRounds: g.MaxRounds,
-					ElapsedMs: g.ElapsedMs, TokensUsed: g.TokensUsed,
-					LastProgress: g.LastProgress, BlockedReason: g.BlockedReason,
-				}
-				data.ActiveGoal = &sg
 			}
 		}
 		if data.Form, err = newBotFormData(ctx, v.pool); err != nil {

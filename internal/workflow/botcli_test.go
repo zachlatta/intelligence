@@ -92,6 +92,8 @@ func TestBotCLISendsEachCommandWithTheRightCredential(t *testing.T) {
 			"", "POST", "/api/bots", "Bearer iapt_test", map[string]any{"slug": "scout", "modelGroup": "frontier_models_model", "bgModelGroup": "Claude Opus 5.5", "provider": ""}},
 		{[]string{"update", "chief", "--name", "Chief 2", "--model-group", "frontier_models_model", "--runtime", "container", "--primary=true"},
 			"", "PUT", "/api/bots/chief", "Bearer iapt_test", map[string]any{"name": "Chief 2", "modelGroup": "frontier_models_model", "runtime": "container", "primary": true}},
+		{[]string{"update", "chief", "--max-turns", "1"},
+			"", "PUT", "/api/bots/chief", "Bearer iapt_test", map[string]any{"maxTurns": 1.0}},
 		{[]string{"delete", "chief"},
 			"", "DELETE", "/api/bots/chief", "Bearer iapt_test", nil},
 		{[]string{"propose", "create", "--slug", "scout", "--name", "Scout", "--model-group", "frontier_models_model", "--summary", "Create scout"},
@@ -337,5 +339,65 @@ func TestBotCLIInsideABotContainerUsesTheAgentSocket(t *testing.T) {
 	}
 	if len(paths) != len(want) {
 		t.Fatalf("refused commands reached the socket: %v", paths)
+	}
+}
+
+// Two turns of one bot use the CLI at once: each agent's commands go to its own turn, by its folder,
+// and one left from the folder's earlier turn never acts as the turn there now.
+func TestBotCLIOfTwoTurnsAtOnce(t *testing.T) {
+	t.Parallel()
+	calls, base, srv := botCLIServer(t)
+	main := t.TempDir()
+	lane := filepath.Join(main, "threads", "22222222-2222-4333-8444-555555555555")
+	const laneTurn, earlier = "bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee", "dddddddd-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	for p, c := range map[string]string{filepath.Join(main, ".turn"): testTurn, filepath.Join(lane, ".turn"): laneTurn, filepath.Join(main, ".turns", "agent-left"): earlier,
+		filepath.Join(main, ".turns", "agent-main"): testTurn, filepath.Join(lane, ".turns", "agent-lane"): laneTurn} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(c+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	agents := []struct{ agent, dir, turn string }{{"agent-main", main, testTurn}, {"agent-lane", lane, laneTurn}, {"agent-left", main, earlier},
+		{"agent-sub", lane, laneTurn}, {"../.turn", lane, laneTurn}}
+	verbs := [][]string{{"reply", "--text", "x"}, {"quiet"},
+		{"goal", "checkpoint", "--id", testWorkflow, "--decision", "continue", "--progress", "x"}, {"done"}}
+	var wg sync.WaitGroup
+	for _, a := range agents {
+		wg.Go(func() {
+			getenv := func(k string) string {
+				switch k {
+				case "INTELLIGENCE_BOT_DIR":
+					return a.dir
+				case "PASEO_AGENT_ID":
+					return a.agent
+				case "INTELLIGENCE_BOT_TURN_ID":
+					return "eeeeeeee-bbbb-4ccc-8ddd-eeeeeeeeeeee" // the turn that started a warm agent
+				}
+				return base(k)
+			}
+			if got := currentBotTurn(getenv); got != a.turn {
+				t.Errorf("%s in %s acts as %s, want %s", a.agent, a.dir, got, a.turn)
+			}
+			for _, v := range verbs {
+				var out, errBuf bytes.Buffer
+				if code := BotCLI(context.Background(), v, getenv, strings.NewReader(""), &out, &errBuf, srv.Client()); code != 0 {
+					t.Errorf("%s %v: exit %d: %s", a.agent, v, code, errBuf.String())
+				}
+			}
+		})
+	}
+	wg.Wait()
+	got := map[string]int{}
+	for _, c := range calls() {
+		for _, id := range []string{testTurn, laneTurn, earlier} {
+			if strings.HasPrefix(c.path, "/api/bot-turns/"+id+"/") {
+				got[id]++
+			}
+		}
+	}
+	if n := len(verbs); got[testTurn] != n || got[laneTurn] != 3*n || got[earlier] != n {
+		t.Errorf("commands per turn = %v", got)
 	}
 }

@@ -198,6 +198,8 @@
     font: inherit; font-size: 14px; text-align: left; text-decoration: none; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .pop-item:hover { background: var(--b-hover); color: var(--b-fg); text-decoration: none; }
   .pop-item[aria-current] { font-weight: 600; }
+  .thread-working { display: none; margin-left: auto; color: var(--b-accent); font-size: 12px; font-weight: 500; }
+  .pop-item[data-working] .thread-working { display: inline; }
   .pop-item[aria-current]::after { content: "✓"; margin-left: auto; color: var(--b-muted); font-weight: 400; }
   .pop-item svg { width: 16px; height: 16px; flex: none; color: var(--b-muted); }
   .pop-label { padding: .55rem .6rem .25rem; font-size: 11.5px; font-weight: 500; color: var(--b-muted); }
@@ -665,7 +667,7 @@
 {{define "bot"}}{{template "botshead" .Bot.Name}}
 <body class="bots-body bots-chat" data-quiet-whatsnew>
 {{template "top" "/bots"}}
-<main class="bots-app" data-page="bot" data-bot-id="{{.Bot.ID}}" data-bot-slug="{{.Bot.Slug}}" data-thread-id="{{.Thread.ID}}" data-after="{{.AfterID}}" data-turn="{{if eq .Bot.Label "Running"}}running{{else if eq .Bot.Label "Queued"}}queued{{end}}"{{if .Bot.Archived}} data-archived{{end}}>
+<main class="bots-app" data-page="bot" data-bot-id="{{.Bot.ID}}" data-bot-slug="{{.Bot.Slug}}" data-thread-id="{{.Thread.ID}}" data-after="{{.AfterID}}" data-turn="{{if eq .State.Label "Running"}}running{{else if eq .State.Label "Queued"}}queued{{end}}"{{if .Bot.Archived}} data-archived{{end}}>
   {{template "botssidebar" (dict "Active" .Active "Paused" .Paused "Archived" .Archived "Now" .Now "CurrentID" .Bot.ID "OnRoster" false "OpenNew" false)}}
 
   <section class="bots-main" aria-label="Chat">
@@ -677,13 +679,13 @@
           <div class="thread-pop">
             {{if not .Bot.Archived}}<button type="button" class="pop-item" data-new-thread>{{template "boticon" "compose"}}New chat</button><div class="pop-sep"></div>{{end}}
             <div class="pop-label">Threads</div>
-            {{range .Threads}}<a class="pop-item" href="/bots/{{$.Bot.Slug}}?thread={{.ID}}" data-thread-link{{if eq .ID $.Thread.ID}} aria-current="true"{{end}}>{{template "boticon" "thread"}}{{.Name}}</a>{{end}}
+            {{range .Threads}}<a class="pop-item" href="/bots/{{$.Bot.Slug}}?thread={{.ID}}" data-thread-link{{if .Working}} data-working{{end}}{{if eq .ID $.Thread.ID}} aria-current="true"{{end}}>{{template "boticon" "thread"}}{{.Name}}<span class="thread-working">Working</span></a>{{end}}
             <div class="pop-sep"></div><a class="pop-item" href="/bots-next/{{if .Bot.Archived}}{{.Bot.ID}}{{else}}{{.Bot.Slug}}{{end}}?thread={{.Thread.ID}}">{{template "boticon" "panel"}}Open in the new app</a>
             {{if .Pages}}<div class="pop-sep"></div><div class="pop-label">Living pages</div>
             {{range .Pages}}<button type="button" class="pop-item" data-open-page="{{.PageName}}" data-page-path="{{.Path}}" data-page-url="/bots/{{$.Bot.Slug}}/pages/{{.PageName}}">{{template "boticon" "page"}}{{.PageName}}</button>{{end}}{{end}}
           </div>
         </details>
-        <div class="chat-sub"><span class="chat-state" id="bot-state" role="status">{{if eq .Bot.Label "Running"}}Working…{{else if ne .Bot.Label "Idle"}}{{.Bot.Label}}{{end}}</span><span class="chat-model{{if not .Bot.ModelGroup}} mono{{end}}" title="foreground model{{if .Bot.ModelGroup}} group{{end}}">{{.Bot.ModelLabel}}</span></div>
+        <div class="chat-sub"><span class="chat-state" id="bot-state" role="status">{{if eq .State.Label "Running"}}Working…{{else if ne .State.Label "Idle"}}{{.State.Label}}{{end}}</span><span class="chat-model{{if not .Bot.ModelGroup}} mono{{end}}" title="foreground model{{if .Bot.ModelGroup}} group{{end}}">{{.Bot.ModelLabel}}</span></div>
       </div>
       <div class="chat-head-acts">
         {{if not .Bot.Archived}}<button type="button" class="icon-btn" data-new-thread aria-label="New chat" title="New chat: a fresh conversation; the bot keeps its memory">{{template "boticon" "compose"}}</button>{{end}}
@@ -692,16 +694,16 @@
       </div>
     </header>
 
-    <div id="bot-goal-strip" class="goal-strip{{if .ActiveGoal}}{{if eq .ActiveGoal.Status "needs_input"}} is-needs-input{{end}}{{end}}"{{if not .ActiveGoal}} hidden{{end}}{{with .ActiveGoal}} data-goal-id="{{.ID}}" data-goal-status="{{.Status}}"{{end}}>
+    <div id="bot-goal-strip" class="goal-strip{{if .State.ActiveGoal}}{{if eq .State.ActiveGoal.Status "needs_input"}} is-needs-input{{end}}{{end}}"{{if not .State.ActiveGoal}} hidden{{end}}{{with .State.ActiveGoal}} data-goal-id="{{.ID}}" data-goal-status="{{.Status}}"{{end}}>
       <button type="button" class="goal-strip-main" data-workspace-tab="goals" aria-label="Open Goals workspace tab">
-        <span class="goal-dot{{with .ActiveGoal}} {{.Status}}{{end}}" data-goal-strip-dot aria-hidden="true"></span>
+        <span class="goal-dot{{with .State.ActiveGoal}} {{.Status}}{{end}}" data-goal-strip-dot aria-hidden="true"></span>
         <span class="goal-strip-text">
-          <span class="goal-strip-status" data-goal-strip-status>{{with .ActiveGoal}}{{goalStatusLabel .Status}}{{end}}</span>
-          <span class="goal-strip-title" data-goal-strip-title>{{with .ActiveGoal}}{{.Title}}{{end}}</span>
-          <span class="goal-strip-meta" data-goal-strip-meta>{{with .ActiveGoal}}{{if eq .Status "needs_input"}}{{.BlockedReason}}{{else}}Round {{.RoundCount}}/{{.MaxRounds}} · {{goalDur .ElapsedMs}}{{if .TokensUsed}} · {{goalTok .TokensUsed}} tok{{end}}{{end}}{{end}}</span>
+          <span class="goal-strip-status" data-goal-strip-status>{{with .State.ActiveGoal}}{{goalStatusLabel .Status}}{{end}}</span>
+          <span class="goal-strip-title" data-goal-strip-title>{{with .State.ActiveGoal}}{{.Title}}{{end}}</span>
+          <span class="goal-strip-meta" data-goal-strip-meta>{{with .State.ActiveGoal}}{{if eq .Status "needs_input"}}{{.BlockedReason}}{{else}}Round {{.RoundCount}}/{{.MaxRounds}} · {{goalDur .ElapsedMs}}{{if .TokensUsed}} · {{goalTok .TokensUsed}} tok{{end}}{{end}}{{end}}</span>
         </span>
       </button>
-      <button type="button" class="goal-strip-btn" data-goal-strip-action>{{with .ActiveGoal}}{{if eq .Status "needs_input"}}Resume{{else}}Pause{{end}}{{else}}Pause{{end}}</button>
+      <button type="button" class="goal-strip-btn" data-goal-strip-action>{{with .State.ActiveGoal}}{{if eq .Status "needs_input"}}Resume{{else}}Pause{{end}}{{else}}Pause{{end}}</button>
     </div>
 
     {{if .Bot.Archived}}<div class="chat-banner">This bot is archived: its history stays readable, and it takes no more turns.</div>{{else if eq .Bot.Status "paused"}}<div class="chat-banner">This bot is paused: messages wait until you resume it (Settings).</div>{{end}}
@@ -768,7 +770,7 @@
             {{$hasOpen := false}}
             {{range .Goals}}{{if isOpenGoal .Status}}{{$hasOpen = true}}
             <article class="goal-card" data-goal-card="{{.ID}}">
-              <div class="goal-card-head"><h3 class="goal-card-title">{{.Title}}</h3><span class="meta mono">{{slice .ID 0 8}}</span></div>
+              <div class="goal-card-head"><h3 class="goal-card-title"><a href="/bots/{{$.Bot.Slug}}?thread={{.ThreadID}}" data-goal-thread title="Open the goal's thread">{{.Title}}</a></h3><span class="meta mono">{{slice .ID 0 8}}</span></div>
               <div class="goal-badges">
                 <span class="goal-badge {{.Status}}">{{goalStatusLabel .Status}}</span>
                 <span class="goal-badge">{{goalCreator .CreatedBy}}</span>
@@ -793,7 +795,7 @@
               <summary>Completed &amp; canceled</summary>
               {{range .Goals}}{{if not (isOpenGoal .Status)}}
               <article class="goal-card" data-goal-card="{{.ID}}">
-                <div class="goal-card-head"><h3 class="goal-card-title">{{.Title}}</h3><span class="meta mono">{{slice .ID 0 8}}</span></div>
+                <div class="goal-card-head"><h3 class="goal-card-title"><a href="/bots/{{$.Bot.Slug}}?thread={{.ThreadID}}" data-goal-thread title="Open the goal's thread">{{.Title}}</a></h3><span class="meta mono">{{slice .ID 0 8}}</span></div>
                 <div class="goal-badges">
                   <span class="goal-badge {{.Status}}">{{goalStatusLabel .Status}}</span>
                   <span class="goal-badge">{{goalCreator .CreatedBy}}</span>

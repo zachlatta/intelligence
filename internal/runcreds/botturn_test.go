@@ -120,3 +120,60 @@ func TestMintRefusesBotTurnsItShouldNot(t *testing.T) {
 		t.Fatalf("older generation: %v", err)
 	}
 }
+
+// Two turns of one bot running at once each keep a gateway token of their own, naming that turn. A
+// finished turn's token goes, as before, when any later mint for the bot comes.
+func TestBotTurnGatewayTokensOfTurnsRunningAtOnce(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	bot, chat := botTurn(t, f.d, 1, "helper", "host-a", "running", "paseo")
+	addTurn := func() string {
+		t.Helper()
+		var thread, turn string
+		if err := f.d.Owner.QueryRow(ctx, `INSERT INTO bot_threads (account_id, bot_id) VALUES (1, $1) RETURNING id::text`, bot).Scan(&thread); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.d.Owner.QueryRow(ctx, `INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, status, host, runtime, own_folder, started_at)
+			VALUES (1, $1, $2, 'goal', 'running', 'host-a', 'paseo', true, now()) RETURNING id::text`, bot, thread).Scan(&turn); err != nil {
+			t.Fatal(err)
+		}
+		return turn
+	}
+	goal := addTurn()
+	mint := func(turn string) string {
+		t.Helper()
+		_, g, err := f.s.MintBotTurnGateway(ctx, 1, "host-a", turn, GatewaySpec{Providers: []string{"claude"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return g.ID
+	}
+	live := func(id string) (turn string, ok bool) {
+		t.Helper()
+		if err := f.d.Owner.QueryRow(ctx, `SELECT bot_turn_id::text, revoked_at IS NULL FROM derived_credentials WHERE id = $1`, id).Scan(&turn, &ok); err != nil {
+			t.Fatal(err)
+		}
+		return turn, ok
+	}
+	chatTok, goalTok := mint(chat), mint(goal)
+	for id, want := range map[string]string{chatTok: chat, goalTok: goal} {
+		if turn, ok := live(id); !ok || turn != want {
+			t.Errorf("with both running, token of turn %s: names %s, live %v", want, turn, ok)
+		}
+	}
+	if _, err := f.d.Owner.Exec(ctx, `UPDATE bot_turns SET status = 'succeeded', finished_at = now() WHERE id = $1`, chat); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := live(chatTok); !ok {
+		t.Error("the finished turn's last calls lost their token")
+	}
+	next := mint(addTurn())
+	if _, ok := live(chatTok); ok {
+		t.Error("a finished turn's token outlived the bot's next mint")
+	}
+	for _, id := range []string{goalTok, next} {
+		if _, ok := live(id); !ok {
+			t.Error("a running turn's token was revoked by another turn's")
+		}
+	}
+}

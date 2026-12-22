@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // The delayed-start alert (README, Bots: a turn that cannot start): what has been unable to start
@@ -37,18 +38,50 @@ func noHostTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, now time.Ti
 	return publish(ctx, tx, account, t.BotID)
 }
 
-// outagePassedTx: the bot of turn id started it, so the account's outage is over, and the bot's next
-// one is a new one. What else of the bot's waits counts its delay from its next failure.
+// waitTheirTurn forgets the delay of the queued turns that wait for others of their bot to end (their
+// lane's, or for a place): they are not, or no longer, ones that cannot start. bot "" is every bot's.
+func waitTheirTurn(ctx context.Context, q interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+}, bot string, now time.Time) error {
+	_, err := q.Exec(ctx, `UPDATE bot_turns t SET start_delayed_since = NULL FROM bots b
+		WHERE b.id = t.bot_id AND t.status = 'queued' AND t.start_delayed_since IS NOT NULL AND ($1 = '' OR t.bot_id::text = $1)
+		  AND (EXISTS (SELECT 1 FROM bot_turns a WHERE a.bot_id = t.bot_id AND `+blocksNextTurn("$2")+`
+				AND (a.lane_id = t.lane_id OR coalesce(b.max_turns, $3::int) = 1 OR b.runtime = 'paseo' AND (b.repo <> '' OR b.repo_url <> '')))
+			OR (SELECT count(*) FROM bot_turns r WHERE r.bot_id = t.bot_id AND r.status IN ('starting', 'running')) >= `+placesFor("t.kind", "coalesce(b.max_turns, $3::int)")+`)`,
+		bot, now, DefaultMaxTurns)
+	return err
+}
+
+// waitsItsTurnTx is waitTheirTurn of turn id, which waits for the bot's main folder.
+func waitsItsTurnTx(ctx context.Context, tx pgx.Tx, id string) error {
+	_, err := tx.Exec(ctx, `UPDATE bot_turns SET start_delayed_since = NULL WHERE id = $1 AND start_delayed_since IS NOT NULL`, id)
+	return err
+}
+
+// outagePassedTx: the bot of turn id started it, so the account's outage is over. What else of its
+// lane waits, or waits for a place the bot has not left, counts its delay from its next failure. What
+// could start beside it and still cannot (its model has run out, say) goes on being delayed, and
+// while it does the bot, once told of, stays told of. Once nothing of the bot is delayed, its next
+// outage is a new one. What was given up on in the last is forgotten if the owner was told of it.
 func outagePassedTx(ctx context.Context, tx pgx.Tx, id string, now time.Time) error {
-	if _, err := tx.Exec(ctx, `UPDATE bot_turns SET start_delayed_since = NULL
-		WHERE start_delayed_since IS NOT NULL AND bot_id = (SELECT bot_id FROM bot_turns WHERE id = $1)`, id); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE bot_turns w SET start_delayed_since = NULL FROM bot_turns t
+		WHERE t.id = $1 AND w.bot_id = t.bot_id AND w.start_delayed_since IS NOT NULL
+		  AND (w.lane_id = t.lane_id OR w.status = 'failed' AND EXISTS (SELECT 1 FROM bot_start_outages o WHERE o.bot_id = t.bot_id AND o.told_at IS NOT NULL))`, id); err != nil {
 		return err
 	}
 	var bot string
 	if err := tx.QueryRow(ctx, `SELECT bot_id::text FROM bot_turns WHERE id = $1`, id).Scan(&bot); err != nil {
 		return err
 	}
-	return passOutageTx(ctx, tx, bot, true, now)
+	if err := waitTheirTurn(ctx, tx, bot, now); err != nil {
+		return err
+	}
+	var waits bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_turns WHERE bot_id = $1 AND start_delayed_since IS NOT NULL AND status IN ('queued', 'starting'))`,
+		bot).Scan(&waits); err != nil {
+		return err
+	}
+	return passOutageTx(ctx, tx, bot, !waits, now)
 }
 
 // passOutageTx ends the outage of the account of bot. What its alert covered has recoverGrace to
@@ -65,15 +98,15 @@ func passOutageTx(ctx context.Context, tx pgx.Tx, bot string, itself bool, now t
 // know: turns that wait or were given up on untold, and gates no host could run. A start its host
 // has not taken yet waits too, but not a gate whose next try is only its next slot, far off: whether
 // a host can run it is not known until then. A goal's round counts while it holds a message.
-const delayedSQL = `SELECT d.account_id, d.bot_id, d.since, d.gate FROM (
-		SELECT t.account_id, t.bot_id, coalesce(t.start_delayed_since, t.started_at) AS since, '' AS gate FROM bot_turns t
+const delayedSQL = `SELECT d.account_id, d.bot_id, d.since, d.gate, d.thread FROM (
+		SELECT t.account_id, t.bot_id, coalesce(t.start_delayed_since, t.started_at) AS since, '' AS gate, t.thread_id::text AS thread FROM bot_turns t
 		 WHERE (t.status = 'queued' AND t.start_delayed_since <= $1
 		     OR t.status = 'failed' AND t.start_failed AND t.start_delayed_since <= $1 AND t.finished_at > $2::timestamptz - interval '1 day'
 		     OR t.status = 'starting' AND coalesce(t.start_delayed_since, t.started_at) <= $1
 		        AND EXISTS (SELECT 1 FROM commands c WHERE c.id = t.start_command_id AND c.status = 'queued' AND c.sent_at IS NULL))
 		   AND (t.kind <> 'goal' OR EXISTS (SELECT 1 FROM bot_messages m WHERE m.turn_id = t.id AND m.role = 'user'))
 		UNION ALL
-		SELECT r.account_id, r.bot_id, r.gate_failing_since, r.name FROM bot_routines r
+		SELECT r.account_id, r.bot_id, r.gate_failing_since, r.name, '' FROM bot_routines r
 		 WHERE r.status IN ('active', 'ended') AND r.gate_failing_since <= $1 AND r.gate_alerted_at IS NULL
 		   AND (r.next_at IS NULL OR r.next_at <= $2::timestamptz + interval '20 minutes'
 		     OR EXISTS (SELECT 1 FROM bot_routine_firings f WHERE f.routine_id = r.id AND f.status = 'gating'))) d
@@ -86,6 +119,9 @@ func (e *Engine) alertDelayed(ctx context.Context) error {
 	// An outage that goes on is kept whole: the bot its alert named may be paused, and the others not.
 	if _, err := e.Store.DB.Exec(ctx, `DELETE FROM bot_start_outages o WHERE seen_at < $1 AND (passed_at IS NOT NULL OR NOT EXISTS (
 		SELECT 1 FROM bot_start_outages a WHERE a.account_id = o.account_id AND a.passed_at IS NULL AND a.seen_at >= $1))`, now.Add(-outageStale)); err != nil {
+		return err
+	}
+	if err := waitTheirTurn(ctx, e.Store.DB, "", now); err != nil {
 		return err
 	}
 	rows, err := e.Store.DB.Query(ctx, `SELECT DISTINCT account_id FROM (`+delayedSQL+`) x`, now.Add(-alertAfter), now)
@@ -103,10 +139,11 @@ func (e *Engine) alertDelayed(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// delayedBot is a bot with something delayed: since when, and the gate it is, if it is one.
+// delayedBot is a bot with something delayed: since when, the gate it is, if it is one, and the
+// thread the turn it else is posts to, whose chat says why.
 type delayedBot struct {
-	id, gate string
-	since    time.Time
+	id, gate, thread string
+	since            time.Time
 }
 
 func alertAccountTx(ctx context.Context, tx pgx.Tx, account int64, now time.Time) ([]pending, error) {
@@ -115,7 +152,7 @@ func alertAccountTx(ctx context.Context, tx pgx.Tx, account int64, now time.Time
 		return nil, err
 	}
 	// Each bot's newest delay decides: one that began after an outage passed is of another.
-	rows, err := tx.Query(ctx, `SELECT x.bot_id::text, x.since, x.gate, o.bot_id IS NOT NULL, o.told_at IS NOT NULL, o.passed_at,
+	rows, err := tx.Query(ctx, `SELECT x.bot_id::text, x.since, x.gate, x.thread, o.bot_id IS NOT NULL, o.told_at IS NOT NULL, o.passed_at,
 			EXISTS (SELECT 1 FROM bot_start_outages a WHERE a.account_id = $3 AND a.told_at IS NOT NULL AND a.passed_at IS NULL)
 		FROM (SELECT DISTINCT ON (bot_id) * FROM (`+delayedSQL+`) d WHERE account_id = $3 ORDER BY bot_id, since DESC) x
 		LEFT JOIN bot_start_outages o ON o.bot_id = x.bot_id ORDER BY x.since, x.bot_id`, now.Add(-alertAfter), now, account)
@@ -129,7 +166,7 @@ func alertAccountTx(ctx context.Context, tx pgx.Tx, account int64, now time.Time
 		var d delayedBot
 		var known, told bool
 		var passed *time.Time
-		if err := rows.Scan(&d.id, &d.since, &d.gate, &known, &told, &passed, &open); err != nil {
+		if err := rows.Scan(&d.id, &d.since, &d.gate, &d.thread, &known, &told, &passed, &open); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -175,7 +212,7 @@ func alertAccountTx(ctx context.Context, tx pgx.Tx, account int64, now time.Time
 	// The first bot whose notify policy lets it speaks for them all.
 	for i, b := range bots {
 		title, body := delayedNotice(b, tell[i], slices.Delete(slices.Clone(bots), i, i+1))
-		p, err := noticeTx(ctx, tx, b, "bot_alert", title, body, UrgencyUrgent, now)
+		p, err := noticeTx(ctx, tx, b, tell[i].thread, "bot_alert", title, body, UrgencyUrgent, now)
 		if err != nil {
 			return nil, err
 		}

@@ -1,0 +1,372 @@
+package hostclient
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/zachlatta/intelligence/internal/paseo"
+	"github.com/zachlatta/intelligence/internal/paseo/paseotest"
+)
+
+const (
+	testLane      = "22222222-2222-4333-8444-555555555555"
+	testOtherLane = "33333333-2222-4333-8444-555555555555"
+	testLaneTurn  = "bbbbbbbb-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	testLaneTurn2 = "cccccccc-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+)
+
+// gatewayBotWatcher is a connected watcher of a host in gateway mode, whose turn tokens name their turn.
+func gatewayBotWatcher(t *testing.T, d *paseotest.Daemon) *Watcher {
+	t.Helper()
+	env, err := GatewayAgentEnv("127.0.0.1:13128", "https://intelligence.example.com", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(t.TempDir(), "bots")
+	w := &Watcher{
+		Dial: func(ctx context.Context) (*paseo.Client, error) {
+			return paseo.Dial(ctx, paseo.Target{URL: d.URL(), Token: tok, ClientID: "test"})
+		},
+		RetryEvery: 50 * time.Millisecond, TurnPoll: 20 * time.Millisecond,
+		BotsDir: dir, AgentEnv: env, GatewayRelayAddr: "127.0.0.1:13128", BotGateway: turnTokens(dir),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go w.Run(ctx)
+	eventually(t, w, "connected", func(s PaseoStatus) bool { return s.Connected })
+	return w
+}
+
+func turnTokens(dir string) *BotGatewayTokens {
+	return &BotGatewayTokens{BotsDir: dir, Mint: func(_ context.Context, turn string, _ GatewayTokenSpec) (string, time.Time, error) {
+		return "igt_" + turn, time.Now().Add(time.Hour), nil
+	}}
+}
+
+// startTurn runs a bot_turn_start as a command of its own.
+func startTurn(t *testing.T, w *Watcher, args string) (CommandResult, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return w.Execute(ctx, Command{ID: "start-" + sha256Hex(args), Kind: BotTurnStartKind, Args: json.RawMessage(args)})
+}
+
+func readBot(t *testing.T, elem ...string) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(elem...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func writeBot(t *testing.T, content string, elem ...string) {
+	t.Helper()
+	p := filepath.Join(elem...)
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func bad(t *testing.T, kind, args string) {
+	t.Helper()
+	if _, err := ParseCommand(kind, json.RawMessage(args)); err == nil {
+		t.Errorf("%s %s parsed", kind, args)
+	}
+}
+
+// Two turns of one bot run at once, each in its own folder with its own files, turn, agent and relay
+// route, which the real Paseo client's env check accepts, and each gets its own turn's gateway token.
+func TestTwoTurnsOfABotAreKeptApartOnTheHost(t *testing.T) {
+	t.Parallel()
+	d := daemon(t)
+	w := gatewayBotWatcher(t, d)
+	main := filepath.Join(w.BotsDir, testBotID)
+	lane := filepath.Join(main, "threads", testLane)
+
+	if _, err := startTurn(t, w, botStartArgs(t, map[string]string{"MEMORY.md": "main\n"}, nil)); err != nil {
+		t.Fatal(err)
+	}
+	res, err := startTurn(t, w, botStartArgs(t, map[string]string{"MEMORY.md": "lane\n", "memory/2026-12-22.md": "- day\n"},
+		map[string]any{"turnId": testLaneTurn, "laneId": testLane}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct{ dir, memory, turn, relay string }{{main, "main\n", testTurnID, testBotID}, {lane, "lane\n", testLaneTurn, testLane}} {
+		if st, err := os.Lstat(c.dir); err != nil || !st.IsDir() || st.Mode().Perm() != 0o700 {
+			t.Errorf("%s: %v (%v)", c.dir, st, err)
+		}
+		if got := readBot(t, c.dir, "MEMORY.md"); got != c.memory {
+			t.Errorf("%s MEMORY.md = %q", c.dir, got)
+		}
+		if got := readBot(t, c.dir, ".turn"); got != c.turn+"\n" {
+			t.Errorf("%s .turn = %q", c.dir, got)
+		}
+		if tok, err := w.BotGateway.Token(context.Background(), c.relay); err != nil || tok != "igt_"+c.turn {
+			t.Errorf("relay route %s has token %q (%v), want its turn's", c.relay, tok, err)
+		}
+	}
+	ag := d.Requests("agent.create.request")
+	if len(ag) != 2 {
+		t.Fatalf("agent creates = %d", len(ag))
+	}
+	env := map[string]string{}
+	for k, v := range ag[1]["env"].(map[string]any) {
+		env[k] = v.(string)
+	}
+	if err := paseo.CheckEnv(env); err != nil {
+		t.Errorf("Paseo refuses the turn's env: %v", err)
+	}
+	for k, want := range map[string]string{"ANTHROPIC_BASE_URL": "http://127.0.0.1:13128/bot/" + testLane + "/anthropic",
+		"INTELLIGENCE_BOT_ID": testBotID, "INTELLIGENCE_BOT_TURN_ID": testLaneTurn, "INTELLIGENCE_BOT_DIR": lane} {
+		if env[k] != want {
+			t.Errorf("%s = %q, want %q", k, env[k], want)
+		}
+	}
+	labels := ag[1]["labels"].(map[string]any)
+	if labels["intelligence.bot"] != testBotID || labels["intelligence.bot-turn"] != testLaneTurn || labels["intelligence.bot-lane"] != testLane {
+		t.Errorf("labels = %v", labels)
+	}
+	if cwd := ag[1]["config"].(map[string]any)["cwd"]; cwd != lane {
+		t.Errorf("cwd = %v", cwd)
+	}
+	// What the provider wrapper routes: the lane's agents by the lane, never by the bot.
+	eventually(t, w, "both agents", func(PaseoStatus) bool { return len(w.BotWorkspaces()) == 2 })
+	if got := w.BotWorkspaces()[res.WorkspaceID]; got != testLane {
+		t.Errorf("the wrapper's route for the lane's workspace = %q, want the lane", got)
+	}
+	// The lane's edit syncs from its folder, and the main chat's folder is not looked at.
+	writeBot(t, "lane, edited\n", lane, "MEMORY.md")
+	args, _ := json.Marshal(BotWorkspaceCollectArgs{BotID: testBotID, TurnID: testLaneTurn, LaneID: testLane,
+		Base: map[string]string{"MEMORY.md": sha256Hex("lane\n"), "memory/2026-12-22.md": sha256Hex("- day\n")}})
+	got, err := execute(t, w, BotWorkspaceCollectKind, string(args))
+	if err != nil || len(got.BotFiles.Changed) != 1 || got.BotFiles.Changed[0].Content != "lane, edited\n" || len(got.BotFiles.Deleted) != 0 {
+		t.Fatalf("collect = %+v (%v)", got.BotFiles, err)
+	}
+	// After the host client restarts, each route still finds its own turn, and an unknown one none.
+	fresh := turnTokens(w.BotsDir)
+	for id, turn := range map[string]string{testBotID: testTurnID, testLane: testLaneTurn} {
+		if tok, err := fresh.Token(context.Background(), id); err != nil || tok != "igt_"+turn {
+			t.Errorf("after a restart, %s: %q (%v)", id, tok, err)
+		}
+	}
+	if tok, err := fresh.Token(context.Background(), testOtherLane); err == nil {
+		t.Errorf("an unknown lane got %q", tok)
+	}
+}
+
+// What the server sends a host that reports no lanes has no new field, so its strict decoder takes
+// it; and with laneId it is refused before anything runs, never run in the wrong folder.
+func TestAnOlderHostTakesTheMainFoldersTurnAndRefusesALanes(t *testing.T) {
+	t.Parallel()
+	type oldStart struct { // BotTurnStartArgs before lanes
+		BotID           string            `json:"botId"`
+		TurnID          string            `json:"turnId"`
+		Files           []BotFile         `json:"files,omitempty"`
+		Provider        string            `json:"provider"`
+		Model           string            `json:"model,omitempty"`
+		Thinking        string            `json:"thinking,omitempty"`
+		Mode            string            `json:"mode,omitempty"`
+		Title           string            `json:"title,omitempty"`
+		Prompt          string            `json:"prompt"`
+		TurnPrompt      string            `json:"turnPrompt,omitempty"`
+		ReuseAgentID    string            `json:"reuseAgentId,omitempty"`
+		IsolatedSession bool              `json:"isolatedSession,omitempty"`
+		Labels          map[string]string `json:"labels,omitempty"`
+	}
+	type oldCollect struct {
+		BotID  string            `json:"botId"`
+		TurnID string            `json:"turnId"`
+		Base   map[string]string `json:"base,omitempty"`
+	}
+	type oldGate struct {
+		BotID   string `json:"botId"`
+		Command string `json:"command"`
+	}
+	decode := func(args, into any) error {
+		b, err := json.Marshal(args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dec := json.NewDecoder(bytes.NewReader(b))
+		dec.DisallowUnknownFields()
+		return dec.Decode(into)
+	}
+	start := BotTurnStartArgs{BotID: testBotID, TurnID: testTurnID, Provider: "claude", Prompt: "go", Files: []BotFile{{Path: "MEMORY.md"}}}
+	collect := BotWorkspaceCollectArgs{BotID: testBotID, TurnID: testTurnID, Base: map[string]string{"MEMORY.md": ""}}
+	gate := BotGateRunArgs{BotID: testBotID, Command: "true"}
+	for name, err := range map[string]error{"start": decode(start, &oldStart{}), "collect": decode(collect, &oldCollect{}), "gate": decode(gate, &oldGate{})} {
+		if err != nil {
+			t.Errorf("an older host refuses a main folder's %s: %v", name, err)
+		}
+	}
+	start.LaneID, collect.LaneID, gate.LaneID = testLane, testLane, testLane
+	for name, err := range map[string]error{"start": decode(start, &oldStart{}), "collect": decode(collect, &oldCollect{}), "gate": decode(gate, &oldGate{})} {
+		if err == nil {
+			t.Errorf("an older host ran a lane's %s in the main folder", name)
+		}
+	}
+}
+
+func TestParseBotLanes(t *testing.T) {
+	t.Parallel()
+	for _, lane := range []string{"../x", "threads", strings.ToUpper(testBotID[:8]) + "X"} {
+		bad(t, BotTurnStartKind, `{"botId":"`+testBotID+`","turnId":"`+testTurnID+`","provider":"claude","prompt":"go","laneId":"`+lane+`"}`)
+		bad(t, BotWorkspaceCollectKind, `{"botId":"`+testBotID+`","turnId":"`+testTurnID+`","laneId":"`+lane+`"}`)
+		bad(t, BotGateRunKind, `{"botId":"`+testBotID+`","command":"true","laneId":"`+lane+`"}`)
+	}
+	bad(t, BotGateRunKind, `{"botId":"`+testBotID+`","command":"true","files":[{"path":"MEMORY.md","content":""}]}`) // never over the main folder
+	bad(t, BotGateRunKind, `{"botId":"`+testBotID+`","command":"true","laneId":"`+testLane+`","files":[{"path":"../x","content":""}]}`)
+}
+
+// A lane's folder reaches the bot's own scratch (a skill's scripts, a clone, a gate's script) by the
+// paths it has in the main folder, never the other's bot files, .turn or instructions.
+func TestALaneSeesTheBotsScratch(t *testing.T) {
+	t.Parallel()
+	w := botWatcher(t, daemon(t))
+	main := filepath.Join(w.BotsDir, testBotID)
+	lane := filepath.Join(main, "threads", testLane)
+	for p, c := range map[string]string{"check.sh": "echo ok", "data/list.txt": "data", BotSkillsDir + "/triage/run.py": "run", BotSkillPath("triage"): "main's",
+		"MEMORY.md": "main's", "memory/2026-12-01.md": "main's", "CLAUDE.md": "main's", ".turn": testTurnID, "conflicts/a.md": "stale"} {
+		writeBot(t, c, main, p)
+	}
+	start := func(turn string, files map[string]string) {
+		t.Helper()
+		if _, err := startTurn(t, w, botStartArgs(t, files, map[string]any{"turnId": turn, "laneId": testLane})); err != nil {
+			t.Fatal(err)
+		}
+	}
+	start(testLaneTurn, map[string]string{BotSkillPath("triage"): "Triage."})
+	for p, want := range map[string]string{"check.sh": "echo ok", "data/list.txt": "data", BotSkillsDir + "/triage/run.py": "run", BotSkillPath("triage"): "Triage.",
+		"shared/check.sh": "echo ok", ".turn": testLaneTurn + "\n"} {
+		if got := readBot(t, lane, p); got != want {
+			t.Errorf("%s = %q, want %q", p, got, want)
+		}
+	}
+	for _, p := range []string{"MEMORY.md", "memory/2026-12-01.md", "CLAUDE.md", "threads"} {
+		if _, err := os.Lstat(filepath.Join(lane, p)); !os.IsNotExist(err) {
+			t.Errorf("the lane has the main folder's %s (%v)", p, err)
+		}
+	}
+	// A bot file at a linked path replaces the link, and never writes through it.
+	start(testLaneTurn2, map[string]string{"conflicts/a.md": "new", "shared/notes.md": "mine", "check.sh": "echo new"})
+	for p, want := range map[string]string{"conflicts/a.md": "new", "shared/notes.md": "mine", "check.sh": "echo new"} {
+		if got := readBot(t, lane, p); got != want {
+			t.Errorf("%s = %q, want %q", p, got, want)
+		}
+	}
+	if a, b := readBot(t, main, "conflicts/a.md"), readBot(t, main, "check.sh"); a != "stale" || b != "echo ok" {
+		t.Errorf("wrote through to the main folder: %q %q", a, b)
+	}
+	// Nothing the lane links counts as its work.
+	args, _ := json.Marshal(BotWorkspaceCollectArgs{BotID: testBotID, TurnID: testLaneTurn2, LaneID: testLane})
+	res, err := execute(t, w, BotWorkspaceCollectKind, string(args))
+	if err != nil || len(res.BotFiles.Changed)+len(res.BotFiles.Skipped)+len(res.BotFiles.Deleted) != 0 {
+		t.Errorf("collect = %+v (%v)", res.BotFiles, err)
+	}
+}
+
+func TestALanesFolderIsNeverASymlink(t *testing.T) {
+	t.Parallel()
+	d := daemon(t)
+	w := botWatcher(t, d)
+	main, outside := filepath.Join(w.BotsDir, testBotID), t.TempDir()
+	if err := os.MkdirAll(main, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(main, "threads")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := startTurn(t, w, botStartArgs(t, map[string]string{"MEMORY.md": "x"}, map[string]any{"laneId": testLane})); err == nil {
+		t.Error("a turn started through a symlinked threads directory")
+	}
+	args, _ := json.Marshal(BotWorkspaceCollectArgs{BotID: testBotID, TurnID: testTurnID, LaneID: testLane})
+	if _, err := execute(t, w, BotWorkspaceCollectKind, string(args)); err == nil {
+		t.Error("collected through a symlinked threads directory")
+	}
+	if es, _ := os.ReadDir(outside); len(es) != 0 || len(d.Requests("agent.create.request")) != 0 {
+		t.Errorf("reached outside: %v", es)
+	}
+}
+
+// A routine's gate runs in its lane's folder with the bot's files as they are now, and keeps what
+// earlier gates wrote there until the file changes on the server.
+func TestAGateRefreshesItsLanesFiles(t *testing.T) {
+	t.Parallel()
+	w := botWatcher(t, daemon(t))
+	lane := filepath.Join(w.BotsDir, testBotID, "threads", testLane)
+	gate := func(after, command string, files ...BotFile) {
+		t.Helper()
+		args, _ := json.Marshal(BotGateRunArgs{BotID: testBotID, LaneID: testLane, AfterTurn: after, Files: files, Command: command + `; echo '{"wakeAgent":false}'`})
+		res, err := execute(t, w, BotGateRunKind, string(args))
+		if err != nil || !res.Gate.OK() {
+			t.Fatalf("gate = %+v (%v)", res.Gate, err)
+		}
+	}
+	mem, seen := BotFile{Path: "MEMORY.md", Content: "one"}, BotFile{Path: "state/seen.json", Content: `{"n":0}`}
+	gate("", `test "$(cat MEMORY.md)" = one && echo '{"n":1}' > state/seen.json`, mem, seen)
+	mem.Content = "two"
+	gate("", `true`, mem, seen)
+	if a, b := readBot(t, lane, "MEMORY.md"), readBot(t, lane, "state/seen.json"); a != "two" || strings.TrimSpace(b) != `{"n":1}` {
+		t.Errorf("MEMORY.md %q, state %q: want the owner's edit and the gate's own state", a, b)
+	}
+	seen.Content = `{"n":5}`
+	gate("", `true`, seen) // edited on the server, and MEMORY.md deleted
+	if b := readBot(t, lane, "state/seen.json"); b != seen.Content {
+		t.Errorf("state = %q, want the server's newer one", b)
+	}
+	if _, err := os.Stat(filepath.Join(lane, "MEMORY.md")); !os.IsNotExist(err) {
+		t.Errorf("a deleted file stayed (%v)", err)
+	}
+	// A turn the server did not know of when it queued the gate has the folder: it keeps its files.
+	if _, err := startTurn(t, w, botStartArgs(t, map[string]string{"MEMORY.md": "turn's"}, map[string]any{"turnId": testLaneTurn, "laneId": testLane})); err != nil {
+		t.Fatal(err)
+	}
+	gate("", `true`, BotFile{Path: "MEMORY.md", Content: "stale"})
+	if got := readBot(t, lane, "MEMORY.md"); got != "turn's" {
+		t.Errorf("a stale gate wrote over a turn's file: %q", got)
+	}
+	gate(testLaneTurn, `true`, BotFile{Path: "MEMORY.md", Content: "after"})
+	if got := readBot(t, lane, "MEMORY.md"); got != "after" {
+		t.Errorf("after the turn: %q", got)
+	}
+}
+
+// An agent left from the folder's earlier turn finds its own turn, not the one there now.
+func TestTheFolderRemembersEachAgentsTurn(t *testing.T) {
+	t.Parallel()
+	d := daemon(t)
+	w := botWatcher(t, d)
+	dir := filepath.Join(w.BotsDir, testBotID)
+	first, err := startTurn(t, w, botStartArgs(t, nil, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := filepath.Join(dir, ".turns", "agent-long-gone")
+	writeBot(t, testLaneTurn2, old)
+	past := time.Now().Add(-30 * 24 * time.Hour)
+	if err := os.Chtimes(old, past, past); err != nil {
+		t.Fatal(err)
+	}
+	second, err := startTurn(t, w, botStartArgs(t, nil, map[string]any{"turnId": testLaneTurn, "isolatedSession": true}))
+	if err != nil || second.AgentID == first.AgentID {
+		t.Fatalf("second = %+v (%v)", second, err)
+	}
+	for agent, turn := range map[string]string{first.AgentID: testTurnID, second.AgentID: testLaneTurn} {
+		if got := strings.TrimSpace(readBot(t, dir, ".turns", agent)); got != turn {
+			t.Errorf("agent %s has turn %q, want %q", agent, got, turn)
+		}
+	}
+	if _, err := os.Stat(old); !os.IsNotExist(err) {
+		t.Errorf("an old agent's note stayed (%v)", err)
+	}
+}

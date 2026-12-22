@@ -50,6 +50,7 @@ type Daemon struct {
 	created            map[string]map[string]any // what each creation idempotency key made
 	createdRequest     map[string]string         // each creation key's request, to refuse a different one
 	refuseCreateAgent  func(msg map[string]any) string
+	moves              int // MoveAgent calls
 	nextID             int
 
 	schedules   []map[string]any  // schedules.go
@@ -159,6 +160,21 @@ func (f *Daemon) AgentStatus(id string) string {
 		return s
 	}
 	return ""
+}
+
+// MoveAgent gives agent id a status and a newer updatedAt and tells every connection, as the daemon
+// does when an agent works or stops.
+func (f *Daemon) MoveAgent(id, status string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	i := f.find(f.agents, id)
+	if i < 0 {
+		return
+	}
+	f.moves++
+	f.agents[i]["status"] = status
+	f.agents[i]["updatedAt"] = time.Date(2026, 11, 8, 11, 0, f.moves, 0, time.UTC).Format(time.RFC3339)
+	f.pushLocked("agent_update", map[string]any{"kind": "upsert", "agent": f.agents[i]})
 }
 
 // FailStatus makes daemon.get_status answer rpc_error with msg ("" answers normally).

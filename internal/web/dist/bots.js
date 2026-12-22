@@ -518,7 +518,7 @@ When to use this skill, and how.
     if (btn)
       btn.textContent = g.status === "needs_input" ? "Resume" : "Pause";
   }
-  function buildGoalCard(g, open) {
+  function buildGoalCard(g, open, slug) {
     const art = document.createElement("article");
     art.className = "goal-card";
     art.dataset.goalCard = g.id;
@@ -526,7 +526,12 @@ When to use this skill, and how.
     head.className = "goal-card-head";
     const h3 = document.createElement("h3");
     h3.className = "goal-card-title";
-    h3.textContent = g.title;
+    const link = document.createElement("a");
+    link.href = `/bots/${encodeURIComponent(slug)}?thread=${encodeURIComponent(g.threadId)}`;
+    link.dataset.goalThread = "";
+    link.title = "Open the goal's thread";
+    link.textContent = g.title;
+    h3.append(link);
     const shortId = document.createElement("span");
     shortId.className = "meta mono";
     shortId.textContent = g.id.slice(0, 8);
@@ -598,6 +603,7 @@ When to use this skill, and how.
   }
   function mountGoals(root, botId, say) {
     const base = `/api/bots/${encodeURIComponent(botId)}/goals`;
+    const slug = root.dataset.botSlug ?? botId;
     const listEl = root.querySelector("#bot-goals-list");
     const strip = root.querySelector("#bot-goal-strip");
     const runAction = async (goalId, op) => {
@@ -625,7 +631,7 @@ When to use this skill, and how.
           listEl.append(p);
         } else {
           for (const g of open)
-            listEl.append(buildGoalCard(g, true));
+            listEl.append(buildGoalCard(g, true, slug));
         }
         if (history2.length > 0) {
           const det = document.createElement("details");
@@ -634,7 +640,7 @@ When to use this skill, and how.
           sum.textContent = `Completed & canceled (${history2.length})`;
           det.append(sum);
           for (const g of history2)
-            det.append(buildGoalCard(g, false));
+            det.append(buildGoalCard(g, false, slug));
           listEl.append(det);
         }
       } catch (err) {
@@ -657,14 +663,13 @@ When to use this skill, and how.
         return;
       const title = String(fd.get("title") ?? "").trim();
       const criteria = String(fd.get("criteria") ?? "").trim();
-      const threadId = root.dataset.threadId ?? "";
       try {
-        await fetchJSON("POST", base, { objective, title, criteria, threadId });
+        await fetchJSON("POST", base, { objective, title, criteria });
         form.reset();
         const details = form.closest("details");
         if (details)
           details.open = false;
-        say("Goal created.");
+        say("Goal created: it works in a thread of its own.");
         await refresh();
       } catch (err) {
         say(err instanceof Error ? err.message : String(err), true);
@@ -1577,6 +1582,9 @@ ${url}`);
     const showState = () => {
       if (!state)
         return;
+      for (const a of root.querySelectorAll("[data-thread-link]")) {
+        a.toggleAttribute("data-working", state.workingThreads.includes(new URL(a.href, location.href).searchParams.get("thread") ?? ""));
+      }
       if (stateEl)
         stateEl.textContent = headerStatus(state);
       root.dataset.turn = state.label === "Running" ? "running" : state.label === "Queued" ? "queued" : "";

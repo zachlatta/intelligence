@@ -51,7 +51,7 @@ function goalRow(r: unknown[]): GoalRow {
   };
 }
 
-export function GoalsTab({ bot, threadId }: { bot: BotRosterRow; threadId: string }): ReactNode {
+export function GoalsTab({ bot }: { bot: BotRosterRow }): ReactNode {
   const engine = useEngine();
   const { rows, error } = useQuery(goalsQuery(bot.id));
   const [making, setMaking] = useState(false);
@@ -64,7 +64,7 @@ export function GoalsTab({ bot, threadId }: { bot: BotRosterRow; threadId: strin
     const field = (name: string): string => String(d.get(name) ?? "").trim();
     if (!field("objective")) return;
     const ok = await engine.attempt(() => fetchJSON<BotGoal>("POST", `/api/bots/${encodeURIComponent(bot.id)}/goals`,
-      { objective: field("objective"), title: field("title"), criteria: field("criteria"), threadId }, { redirectOnUnauthorized: true }), "Goal created.");
+      { objective: field("objective"), title: field("title"), criteria: field("criteria") }, { redirectOnUnauthorized: true }), "Goal created.");
     if (!ok) return;
     setMaking(false);
     await refresh();

@@ -156,11 +156,14 @@ func (e *Engine) gate(ctx context.Context, tx pgx.Tx, account int64, r Routine, 
 	if err != nil {
 		return "", err
 	}
+	args, err := e.gateArgs(ctx, tx, b, r.ID, r.GateCommand, now)
+	if err != nil {
+		return "", err
+	}
 	var d Dispatch
 	err = pgx.BeginFunc(ctx, tx, func(sp pgx.Tx) error {
 		var err error
-		d, err = e.launcher(b.Runtime).RunGate(ctx, sp, GateSpec{Account: account, Bot: b, Now: now, PreferHost: prefer,
-			Args: hostclient.BotGateRunArgs{BotID: b.ID, Command: r.GateCommand}})
+		d, err = e.launcher(b.Runtime).RunGate(ctx, sp, GateSpec{Account: account, Bot: b, Now: now, PreferHost: prefer, Args: args})
 		return err
 	})
 	return d.CommandID, err

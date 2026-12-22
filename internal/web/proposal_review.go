@@ -147,6 +147,13 @@ func botProposalChanges(a, b *bot.BotSnapshot) []proposalChange {
 	add("Repository", a.Repo, b.Repo)
 	add("Repository URL", a.RepoURL, b.RepoURL)
 	add("Notify policy", a.NotifyPolicy, b.NotifyPolicy)
+	turnsStr := func(n int) string {
+		if n == 0 {
+			return ""
+		}
+		return strconv.Itoa(n)
+	}
+	add("Turns at once", turnsStr(a.MaxTurns), turnsStr(b.MaxTurns))
 	quietStr := func(q *bot.QuietHours) string {
 		if q == nil || *q == (bot.QuietHours{}) {
 			return ""

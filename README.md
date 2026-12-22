@@ -239,11 +239,12 @@ The hierarchy is hosts > workspaces > agents:
   quiet hours, who made it), `bot_files` (each bot's own files, siloed per bot, with SHA-256 and
   provenance `origin_class`) and `bot_file_revisions` (append-only history of every write and
   delete), `bot_threads`, `bot_messages` (`client_message_id`: the sending page's own id for a message, once per bot), `bot_mcp_app_invocations` (standard MCP App tool
-  invocations captured from bot turns; never holds presigned `embedURL`s), `bot_turns` (serialized execution turns),
+  invocations captured from bot turns; never holds presigned `embedURL`s), `bot_turns` (execution turns, one at a time per lane),
+  `bot_file_conflicts` (a turn's file edits that could not be merged),
   `bot_turn_replaced_starts` and `bot_start_outages` (starts a retry replaced, and which bots cannot
   start now), `bot_routines` and `bot_routine_firings`, `bot_reads` (each bot's read cursor: the newest
   `bot_messages.id` the account has read), with the views `bot_status` (its `unread_count`: the
-  bot's replies past that cursor) and `bot_routine_status`; `agent_approval_token_uses.bot_id` names the bot an agent token touched: Bots, below.
+  bot's replies past that cursor), `bot_thread_status` (each thread's own live activity) and `bot_routine_status`; `agent_approval_token_uses.bot_id` names the bot an agent token touched: Bots, below.
 - `gmail_connections` (the account's Gmail mailbox: its address, the account holder's own
   addresses, how far it is read, and its Google token, sealed with `CONNECTIONS_KEY`, so reading it
   gives nothing) and `emails` (every email it received, and what it did and why): Email triggers,
@@ -2417,7 +2418,7 @@ To propose bot lifecycle changes (`bot_create`, `bot_update`, `bot_delete`), use
 `bot_update` and `bot_delete` accept either `botId` or `botSlug` and an optional `baseUpdatedAt`
 RFC 3339 guard against `bots.updated_at`. `bot_update` takes a partial `bot` patch (name, emoji,
 role, primary, status, modelGroup, bgModelGroup, provider/model/thinking, runtime, host, repo,
-repoUrl, notifyPolicy, quietHours, plus optional `files` upserts and `deleteFiles`).
+repoUrl, notifyPolicy, quietHours, maxTurns, plus optional `files` upserts and `deleteFiles`).
 Review pages and inline MCP App review cards show field-by-field diffs. Approving records
 `workflow_proposals.bot_id` and supports **Undo**: undoing a promotion to primary restores the
 previously demoted primary bot (if it is still live and no other bot has since become primary),
@@ -5123,8 +5124,8 @@ without one, the fixed model is required. A background with neither a group nor 
 the foreground. A group a live bot uses cannot be deleted (409). Then
 a `runtime` (`paseo`, V1, or `container`, V2), an optional `host`, `repo` (a checkout's absolute
 path) and `repo_url`, a `notify_policy` (`all`, `important` (default: normal and urgent),
-`urgent_only` or `none`) and `quiet_hours` (`{"start":"22:00","end":"07:00","tz":"<zone>"}`, which
-hold back all but urgent notices). Every bot gets full PDW access (all PDW tools; PDW's own review
+`urgent_only` or `none`), `quiet_hours` (`{"start":"22:00","end":"07:00","tz":"<zone>"}`, which
+hold back all but urgent notices) and `max_turns`, how many of its turns run at once (Lanes, below). Every bot gets full PDW access (all PDW tools; PDW's own review
 gate and auto-approval policies still govern mutations), with no per-bot capability checkboxes.
 Deleting a bot archives it: its unfinished turns are canceled, its routines end, and its files and
 history stay readable.
@@ -5156,9 +5157,53 @@ both), and `bot_messages.steer_command_id` records the command. Until the host d
 (`steered_at`) the turn does not end, and for 10 seconds after (the host's report may lag); a
 steer that fails or expires, or lands after the turn ended, queues the message for a turn as any
 other. A turn goes `queued`, `starting` (a host took it),
-`running`, then `succeeded`, `failed` or `canceled`; a bot runs one turn at a time (a unique
-index). Every change sends `NOTIFY` on the bot's topics (`fleet.BotTopic`, `bot:<id>`, and
+`running`, then `succeeded`, `failed` or `canceled`; a thread runs one turn at a time, and a bot's
+threads run beside each other (Lanes, below). Every change sends `NOTIFY` on the bot's topics (`fleet.BotTopic`, `bot:<id>`, and
 `fleet.BotsTopic`, `bots:<account>`), so a stream or the engine wakes once it commits.
+
+**Lanes** (`internal/bot/lanes.go`). A bot chats while it works: its turns run one at a time in
+each lane, and lanes run at once. A thread's chat and goal turns are one lane, and each routine's
+turns are a lane of their own (`bot_turns.lane_id`), so neither a goal's long round in its own
+thread nor a routine holds up the main chat. The rules:
+
+- *One active turn per lane*: the unique index `bot_turns_one_active` on `(bot_id, lane_id)`. The
+  server starts a turn once, under the bot's row lock, however many turns the bot runs.
+- *A cap*: at most `bots.max_turns` turns of a bot run at once (1 to 20; NULL is
+  `bot.DefaultMaxTurns`, 3: a goal, a routine and a chat, as an agent is a process of several
+  hundred MB and the smallest hosts have 16 GiB for every bot and workflow). One of the places is
+  always chat's: goal rounds and routines never take the last. Change it with `PUT /api/bots/{id}
+  {"maxTurns": 2}` or `intelligence bot update <bot> --max-turns 2` (`0`: the default); it holds
+  from the next turn on, with no restart. `1` is one turn at a time, each in the bot's main folder.
+- *A folder each*: the main chat works in the bot's main folder on its host, every other lane in
+  `threads/<lane id>` under it (On the host, below), and what they change is merged (Settling,
+  below). Two turns never have one folder.
+- *One at a time all the same* for a bot with a `repo` or `repo_url` on the `paseo` runtime, whose
+  turns would edit one checkout, and on a host whose client is older than lanes (`hosts.bot_lanes`
+  false), where every turn has the main folder.
+
+`bot_thread_status` has each thread with its own live activity (its turn, what waits behind it, the
+routines posting to it and its goal), and `bot_status.active_turns` counts a bot's turns at work.
+
+*Deploying and going back.* The server goes first, then the hosts, which update themselves from it.
+In between, an old host is sent nothing it cannot read (`laneId` goes only to a host that reports
+lanes) and runs one turn per bot at a time; a new host with an old server gets no `laneId` and does
+the same. A turn at work through either upgrade, or a server restart, goes on and is never started
+twice. To go back:
+
+1. *With no deploy*: set `maxTurns` to 1 on each bot. Turns at work finish, nothing starts beside
+   them, and from then on the bot runs one turn at a time in its main folder. Setting it to `0`
+   undoes this. Goals keep their threads.
+2. *With the older server*, deployed over this database (keep the migration: it only adds, and
+   the older server runs on it). Best after step 1, once `SELECT count(*) FROM bot_turns WHERE status
+   IN ('starting', 'running') OR own_folder AND status IN ('succeeded', 'failed') AND
+   collected_at IS NULL AND finished_at > now() - interval '7 days'` is 0. Without step 1 the
+   turns at work still end with their replies and none starts twice, but the older server does not
+   fetch what they changed in a thread's own folder: the files stay on the host, and a server with
+   lanes fetches and merges them if it is back within 7 days.
+3. *The old index is not needed*: the older server checks for itself that a bot runs one turn at a
+   time. If you put it back anyway (`CREATE UNIQUE INDEX ... ON bot_turns (bot_id) WHERE status IN
+   ('starting', 'running')`), it fails with a unique violation, changing nothing, while a bot has two
+   turns active; wait for step 1 first. Drop it before a server with lanes returns.
 
 **Attachments.** The owner sends a bot images and files as every other prompt box does
 (Attachments, below): each is uploaded with `POST /api/attachments`, and the message's text keeps
@@ -5177,8 +5222,8 @@ for the files, base64.
 
 **Routines** run instructions on a cadence: `cron` in an IANA `tz` (the parser workflow schedules
 use), `every` (at least 1m) or once `at`, with an optional `gateCommand` the turn runs first,
-`isolatedSession` (default `true`: its own session, so it never takes a chat's warm agent; `false`
-shares the bot's: `intelligence bot routine create ... --isolated=false`, or unchecking **isolated
+`isolatedSession` (default `true`: its own session, a new agent each time; `false`
+continues the routine's own last agent, never a chat's: `intelligence bot routine create ... --isolated=false`, or unchecking **isolated
 session**, checked for a new routine, in the Routines tab's form; the CLI sends it only when
 `--isolated` is given), `overlapPolicy` `skip` (default) or `queue`, the model class (`background` by
 default) and `maxConsecutiveFailures` (default 3; the routine pauses itself after that many failed
@@ -5204,13 +5249,18 @@ containers and model groups:
   issues surfaced by routines into their own tracked goals (`intelligence bot goal create`) with
   verifiable finish criteria, and the Primary bot can delegate a tracked goal to a specialist bot
   with `intelligence bot delegate --to <slug> --text ... --as-goal [--title ...] [--criteria ...]`.
+- **A thread of its own.** A goal gets a new thread, named after it, unless one is named when it is
+  made (`threadId`): its rounds, progress and questions are there, and a reply there answers it.
+  The main chat gets one short line with a link when a goal starts, needs input, pauses or finishes, and
+  stays free to chat. A goal made before this keeps the thread it had. A bot works on one goal at a
+  time; the others wait their turn.
 - **Checkpoints, mandatory self-audit and safety rails.** Each goal round runs as a `kind='goal'`
   turn (reusing the thread's warm session) and checkpoints via `intelligence bot goal checkpoint
   --id <id> --decision continue|needs_input|audit|complete --progress "..."`. Claiming `complete`
   from a work round enters a mandatory `auditing` round that skeptically verifies every criterion
   against real state before completion (or loops back to `active` if gaps remain). Consecutive
   rounds without progress or without a checkpoint auto-pause (`stalled`), hitting `max_rounds`
-  auto-pauses (`max_rounds_reached`), and replying in chat when a goal is `needs_input`
+  auto-pauses (`max_rounds_reached`), and replying in its thread when a goal is `needs_input`
   automatically resumes it and carries the reply into the next round. Live progress appears in the
   slim Goal Strip beneath the chat header (only when a goal is `active`, `auditing` or
   `needs_input`) and in the Workspace drawer's Goals tab.
@@ -5224,7 +5274,7 @@ turn settling asks for the next as soon as it is due:
 
 - **Routines.** Due slots fire (`FOR UPDATE SKIP LOCKED`, once per slot, as before). A scheduled
   slot of a routine with a `gate_command` first queues `bot_gate_run` (firing `gating`): the host
-  runs it with `sh -c` in the bot's directory, for at most 30 seconds and 1 MiB of output, at no
+  runs it with `sh -c` in the folder of the routine's lane, for at most 30 seconds and 1 MiB of output, at no
   model cost. It fails closed: only exit 0 with a last non-empty stdout line that is a JSON object
   with a boolean `wakeAgent` (and optionally a string `summary` and any JSON `data`) is a verdict
   (`hostclient.ParseBotGate`). `{"wakeAgent": false, "summary": "..."}` records the firing
@@ -5249,11 +5299,12 @@ turn settling asks for the next as soon as it is due:
   turn, no failure count. A host that does not answer in time gives `ok: false` with why; a
   container bot's gate is refused (501). `intelligence bot routine test-gate <bot> <routine id>`
   (or `--gate <command>`) prints the answer and exits 1 unless `ok`.
-- **Turns.** A bot runs at most one turn at a time (`starting` or `running`), the oldest queued
-  first; the next also waits until the last one is settled and its workspace sync has landed, so
-  it never rewrites the bot's directory before what the last agent wrote there is read back. Its
+- **Turns.** A lane runs at most one turn at a time (`starting` or `running`), the oldest queued
+  first and chat before other work, while the bot has a place for it (Lanes, above); the next also
+  waits until the last one is settled and its workspace sync has landed, so it never rewrites the
+  lane's folder before what the last agent wrote there is read back. Its
   runtime's `TurnLauncher` starts it: `paseo` (V1) queues `bot_turn_start` on the bot's `host`,
-  else the host of its warm agent while connected, else the account's first connected,
+  else the host of its lane's warm agent (for a lane's first turn, of the bot's last succeeded turn) while connected, else the account's first connected,
   non-archived, non-draining, non-ephemeral host (no host: it stays queued); `container` runs it
   in a run container (V2 container turns, below) while the server has the V2 runtime on
   (`WORKFLOW_CONTAINER_RUNTIME`), and fails it with `container runtime for bots is wired in V2`
@@ -5305,19 +5356,24 @@ turn settling asks for the next as soon as it is due:
   was given up on: `SELECT bot_id, kind, status, error, start_failures, start_retry_at FROM bot_turns
   WHERE start_failed OR status = 'queued' AND start_failures > 0 ORDER BY created_at DESC`.
 - **On the host.** `bot_turn_start` writes the bot's files into its own directory,
-  `~/.local/share/intelligence/bots/<bot id>` (mode 0700; `hostclient.Watcher.BotsDir`), refusing
+  `~/.local/share/intelligence/bots/<bot id>` (mode 0700; `hostclient.Watcher.BotsDir`), or with a
+  `laneId` into `threads/<lane id>` under it (`internal/hostclient/botlanes.go`), refusing
   any path that is absolute, hidden, has `..` or passes through a symlink, and removes workspace
   files the bot no longer has and any `CLAUDE.md`, `CLAUDE.local.md` or `AGENTS.override.md` the
   turn did not send (left from an earlier turn or written by the agent, one would stop its agent
-  loading `AGENTS.md`); it writes the turn's id to `.turn`. The directory is a Paseo
+  loading `AGENTS.md`); it writes the turn's id to `.turn`, and to `.turns/<agent id>` for the agent
+  that serves it. What the bot keeps in its main folder that is not a bot file (a skill's scripts,
+  data) is linked into a lane's folder at the same path, and the main folder itself at `shared`.
+  Each folder is a Paseo
   directory workspace: no Git repository. Unless the turn is isolated (`isolatedSession`), the
   warm agent (for a chat turn, its thread's last succeeded chat turn's, so a routine never evicts
-  it; for a routine sharing the bot's session, the bot's last succeeded turn's; on the same host,
-  provider and model) is unparked if archived and gets the turn with steer (a send whose outcome is
+  it; for a routine that is not isolated, that routine's own last succeeded turn's, never a thread's
+  or another routine's; on the same host, provider and model) is unparked if archived and gets the turn with steer (a send whose outcome is
   unknown fails the turn: a second agent would do its work twice); if it is gone, errored or refuses
   it a new agent starts there with the whole bot prompt and `INTELLIGENCE_BOT_ID`, `INTELLIGENCE_BOT_TURN_ID` and
   `INTELLIGENCE_BOT_DIR` in its env. `intelligence bot reply|card|quiet|notify|file|done|fail` take the
-  turn from `--turn`, else `$INTELLIGENCE_BOT_DIR/.turn`, else `$INTELLIGENCE_BOT_TURN_ID`.
+  turn from `--turn`, else `$INTELLIGENCE_BOT_DIR/.turns/$PASEO_AGENT_ID`, else
+  `$INTELLIGENCE_BOT_DIR/.turn`, else `$INTELLIGENCE_BOT_TURN_ID`, so an agent never acts as another's turn.
 - **The prompt** (`internal/bot/prompt.go`) gives the bot's identity (name, slug, role, bot and
   turn ids), `SOUL.md`, `AGENTS.md` and `USER.md` (4,000 characters each) and `MEMORY.md`
   (12,000) (but not `AGENTS.md` when the turn's provider, a model group's choice included, loads it
@@ -5353,18 +5409,29 @@ turn settling asks for the next as soon as it is due:
   each skill's `SKILL.md` in its skills directory, `pages/*.md`, `state/*.json`; each at most 256 KiB of UTF-8, no hidden,
   symlinked or binary file) that differ from the checksums it started with (`base_files`); they
   are written to `bot_files` as the turn (`origin_class` `bot` or `routine`, with revisions), and a
-  file deleted there is deleted. A file someone else changed during the turn keeps their change. A
+  file deleted there is deleted. A file another turn or the owner saved meanwhile is merged
+  against the turn's starting copy (`internal/bot/merge.go`): a daily note keeps the lines of both,
+  JSON is merged by key and stays valid, any other text is merged by line. What cannot be merged (the
+  same lines two ways, or a file deleted by one and edited by the other) is a conflict: the saved
+  version stays, the turn's is kept as a bot file under `conflicts/`, `bot_file_conflicts` records
+  it, and the bot's next turn is told. A write with `intelligence bot file` that
+  names no `--expect` is merged the same way, and refused (409, saying how to go on) when it
+  cannot be. When the turn also edited its folder's copy of a file it saved so, the two are its one
+  version (`ownEdit`): a copy made from the save replaces it; else they are put together line by
+  line, where the folder's wins only on lines it changed itself, a line both added is there once,
+  and what cannot be told apart is a conflict as above. A
   turn that replied notifies the owner (`bot_reply` for a chat turn, `bot_alert` for a routine;
   conversation `bot-<id>`, link `/bots/<slug>`), as `notify_policy` and `quiet_hours` allow.
 - **Gateway attribution on Paseo.** In gateway mode (`HOST_GATEWAY_URL`), a Paseo bot's agent
-  reaches the host's loopback relay through a per-bot path (`/bot/<botID>/anthropic`, and
-  `/bot/<botID>/openai/backend-api/codex` via the provider wrapper note's `botWorkspaces` map in
-  `run-agents.json`). The relay strips `/bot/<botID>` before forwarding and swaps in a turn-scoped
+  reaches the host's loopback relay through a path of its lane (`/bot/<id>/anthropic`, and
+  `/bot/<id>/openai/backend-api/codex` via the provider wrapper note's `botWorkspaces` map in
+  `run-agents.json`; the id is the lane's, or the bot's in its main folder), so turns at work at once
+  never share a token. The relay strips `/bot/<id>` before forwarding and swaps in a turn-scoped
   `igt_` minted with the host key at `POST /api/v2/bot-turns/{id}/gateway-tokens`
   (`derived_credentials.bot_turn_id`), updating the active turn on every `bot_turn_start` so warm
   reused agents attribute each turn to its own `bot_id`, `bot_turn_id` and `routine_id`. A
   `succeeded` turn's token stays live (even after `settled_at`) until a newer turn of the same bot
-  mints a token or its TTL expires, so the agent's post-`done` LLM call succeeds and stays
+  mints a token (which revokes only finished turns' ones) or its TTL expires, so the agent's post-`done` LLM call succeeds and stays
   attributed; `failed` and `canceled` turns revoke immediately, and if the gateway ever returns 401
   for a revoked bot token the relay clears it and retries once with the host token.
 
@@ -5455,7 +5522,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | Route | Who | Does |
 | --- | --- | --- |
 | `POST /api/bots` | owner, token `create` | 201 the bot (`slug`, `name`, `role`, `primary`, `template`, `modelGroup`, `bgModelGroup`, `provider`, `model`, `thinking`, `bgProvider`, `bgModel`, `bgThinking`, `runtime`, `host`, `repo`, `repoUrl`, `notifyPolicy`, `quietHours`, `files`) |
-| `PUT /api/bots/{id}` | owner, token `bot_edit` | change any field (and `status` `active` or `paused`) |
+| `PUT /api/bots/{id}` | owner, token `bot_edit` | change any field (and `status` `active` or `paused`, and `maxTurns`, how many turns run at once) |
 | `DELETE /api/bots/{id}` | owner, token `bot_delete` | archive the bot |
 | `POST /api/bots/{id}/threads` `{"title"}` | owner, token `launch`/`input` | 201 the thread |
 | `POST /api/bots/{id}/messages` `{"text", "threadId"?, "clientMessageId"?}` | owner, token `launch`/`input` | 201 the message with its `turnId`; sent again with the same `clientMessageId` (a page's own id for it), 200 with the message already posted, and 409 when its text or thread differ; the owner's text may carry `[attachment:<uuid>]` references (Attachments, above) |
@@ -5488,8 +5555,8 @@ the account's read-only role, writing only through the routes above:
   inbox: the primary bot first (a gold ★ on its avatar; on a phone, a large avatar at the top of
   the inbox that opens its chat), then the active ones, the one with the newest message first;
   paused and archived ones fold below. Each row shows only its avatar (`bots.emoji`, at most 16
-  characters, or its name's first letter, on a colour kept from its slug; a pulsing dot while it
-  works), name, when its newest message came (`last_message_at`, as "Just now", "2m",
+  characters, or its name's first letter, on a colour kept from its slug; a pulsing dot while any of its
+  threads works), name, when its newest message came (`last_message_at`, as "Just now", "2m",
   "Yesterday" or a weekday, in the reader's own days), that message's first line
   with something to read (`last_message_preview`, which skips blank lines, code fences, rules,
   table delimiter rows and bare block markers), shown as plain text without its Markdown, a table
@@ -5508,8 +5575,8 @@ the account's read-only role, writing only through the routes above:
   /api/bots`.
 - `/bots/{slug}` (`?thread=`; an archived bot by its id, read-only): the chat beside the roster
   (on a phone, the whole screen, with a back arrow to `/bots`). One slim header row names the bot,
-  with a ▾ menu of its threads, New chat and its living pages, a quiet second line (its model, or
-  `Working…` while a turn runs) and three icons: New chat, Workspace and Settings. The chat shows the thread's last 100 messages, Markdown rendered (raw HTML shown as
+  with a ▾ menu of its threads (each says when it works), New chat and its living pages, a quiet
+  second line (its model, or `Working…` while the thread shown has a turn at work) and three icons: New chat, Workspace and Settings. The chat shows the thread's last 100 messages, Markdown rendered (raw HTML shown as
   text) with local times, then follows `GET /api/bots/{id}/stream`: new messages, what the bot is
   doing, and the running turn's agent's activity, with a link to its live transcript. The bot's
   replies are prose straight on the page in a centered reading column (code blocks with a Copy
@@ -5545,7 +5612,7 @@ the account's read-only role, writing only through the routes above:
   works too, with or without words, and picked files sit as chips inside the pill), the box, the
   microphone where dictation is set up, and a round Send; it posts to `.../messages`. While a turn
   can be cancelled and the box is empty, Send becomes a round Stop, which cancels the running
-  turn, else the oldest queued one. New chat starts a fresh conversation (the bot keeps its files,
+  turn of the thread shown, else its oldest queued one. New chat starts a fresh conversation (the bot keeps its files,
   so its memory). Opening the page, and each
   reply that arrives while it is in view and focused (else once it is), marks the bot read
   (`POST /api/bots/{id}/read`). A bot's notices (`bot_reply`, `bot_alert`, `bot_routine_paused`)
@@ -5595,8 +5662,9 @@ the account's read-only role, writing only through the routes above:
   can tell its connection died.
 - `GET /api/bots/{id}/stream` (`?thread=`, `?after_event_id=`, `?cards=all`: also the cards of
   messages before it, for a page that resumes): Server-Sent Events, as the run
-  page's: `bot` (its state: `label`, queued turns, the active turn, its host, agent, agent status
-  and transcript link, and its live `goals`, each with its `threadId`), `turns` (the thread's newest 10),
+  page's: `bot` (the thread's state: `label`, queued turns, its active turn, that turn's host, agent, agent
+  status and transcript link; the bot's live `goals`, each with its `threadId`; and `workingThreads`, every
+  thread of the bot with a turn at work), `turns` (the thread's newest 10),
   `starts` (its turns that could not start and have not since: why,
   whether each is being retried and when, and whether the retry route takes it), `message` (each message, oldest first,
   with its rendered `html` and hydrated `cards`; its id resumes the stream), `cards` (updated

@@ -183,7 +183,7 @@ export function renderGoalStrip(root: HTMLElement, state: BotStreamState): void 
   if (btn) btn.textContent = g.status === "needs_input" ? "Resume" : "Pause";
 }
 
-function buildGoalCard(g: GoalView, open: boolean): HTMLElement {
+function buildGoalCard(g: GoalView, open: boolean, slug: string): HTMLElement {
   const art = document.createElement("article");
   art.className = "goal-card";
   art.dataset.goalCard = g.id;
@@ -192,7 +192,12 @@ function buildGoalCard(g: GoalView, open: boolean): HTMLElement {
   head.className = "goal-card-head";
   const h3 = document.createElement("h3");
   h3.className = "goal-card-title";
-  h3.textContent = g.title;
+  const link = document.createElement("a");
+  link.href = `/bots/${encodeURIComponent(slug)}?thread=${encodeURIComponent(g.threadId)}`;
+  link.dataset.goalThread = "";
+  link.title = "Open the goal's thread";
+  link.textContent = g.title;
+  h3.append(link);
   const shortId = document.createElement("span");
   shortId.className = "meta mono";
   shortId.textContent = g.id.slice(0, 8);
@@ -267,6 +272,7 @@ function buildGoalCard(g: GoalView, open: boolean): HTMLElement {
 /** mountGoals wires the Goal Strip actions and Workspace Drawer Goals tab. */
 export function mountGoals(root: HTMLElement, botId: string, say: Say): { refresh(): Promise<void> } {
   const base = `/api/bots/${encodeURIComponent(botId)}/goals`;
+  const slug = root.dataset.botSlug ?? botId;
   const listEl = root.querySelector<HTMLElement>("#bot-goals-list");
   const strip = root.querySelector<HTMLElement>("#bot-goal-strip");
 
@@ -294,7 +300,7 @@ export function mountGoals(root: HTMLElement, botId: string, say: Say): { refres
         p.textContent = "No open goals yet. Type /goal <objective> in chat or use + New goal above.";
         listEl.append(p);
       } else {
-        for (const g of open) listEl.append(buildGoalCard(g, true));
+        for (const g of open) listEl.append(buildGoalCard(g, true, slug));
       }
       if (history.length > 0) {
         const det = document.createElement("details");
@@ -302,7 +308,7 @@ export function mountGoals(root: HTMLElement, botId: string, say: Say): { refres
         const sum = document.createElement("summary");
         sum.textContent = `Completed & canceled (${history.length})`;
         det.append(sum);
-        for (const g of history) det.append(buildGoalCard(g, false));
+        for (const g of history) det.append(buildGoalCard(g, false, slug));
         listEl.append(det);
       }
     } catch (err) {
@@ -327,13 +333,12 @@ export function mountGoals(root: HTMLElement, botId: string, say: Say): { refres
     if (!objective) return;
     const title = String(fd.get("title") ?? "").trim();
     const criteria = String(fd.get("criteria") ?? "").trim();
-    const threadId = root.dataset.threadId ?? "";
     try {
-      await fetchJSON<BotGoal>("POST", base, { objective, title, criteria, threadId });
+      await fetchJSON<BotGoal>("POST", base, { objective, title, criteria });
       form.reset();
       const details = form.closest("details");
       if (details) details.open = false;
-      say("Goal created.");
+      say("Goal created: it works in a thread of its own.");
       await refresh();
     } catch (err) {
       say(err instanceof Error ? err.message : String(err), true);

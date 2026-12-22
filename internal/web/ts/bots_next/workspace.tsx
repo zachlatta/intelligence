@@ -73,7 +73,7 @@ export function Workspace({ bot, threadId, tab }: { bot: BotRosterRow; threadId:
         </div>
         <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-4 pb-[calc(1rem+env(safe-area-inset-bottom,0px))]" role="tabpanel">
           {file ? <Editor key={file.path} bot={bot} file={file} setDirty={(v) => (dirty.current = v)} onClose={leaveEditor} />
-            : tab === "goals" ? <GoalsTab bot={bot} threadId={threadId} />
+            : tab === "goals" ? <GoalsTab bot={bot} />
               : tab === "routines" ? <RoutinesTab bot={bot} />
                 : <Files bot={bot} tab={tab} open={openFile} />}
         </div>

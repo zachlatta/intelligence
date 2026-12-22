@@ -17,6 +17,7 @@ type Report struct {
 	Paseo          PaseoStatus   `json:"paseo"`
 	StartRetryKeys bool          `json:"startRetryKeys"`         // understands stable creation keys on retry deliveries
 	ScopedRemove   bool          `json:"scopedRemove,omitempty"` // understands container-scoped abandoned run_container_remove
+	BotLanes       bool          `json:"botLanes"`               // gives each bot thread and routine a folder of its own (laneId)
 	Identity       *HostIdentity `json:"identity,omitempty"`
 }
 

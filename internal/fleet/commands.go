@@ -210,12 +210,13 @@ func (r *Registry) expireCommands(ctx context.Context, at time.Time, scope strin
 type ClaimOptions struct {
 	StreamID      string
 	Replay        bool // resend ordinary unfinished commands on connect
-	RetryReady    bool // the stream has acknowledged its report of retry key support
-	ReplayRetries bool // resend unfinished retries on the first claim after that report
+	RetryReady    bool // the stream has acknowledged its report of what the host supports (retry keys, bot lanes)
+	ReplayRetries bool // resend unfinished commands that need it on the first claim after that report
 }
 
 // Claim marks eligible commands sent and returns them oldest first. Overdue
-// commands expire, and retry deliveries require support on the current stream.
+// commands expire. A retry delivery, and a command for a bot lane's own folder (laneId), requires
+// support reported on the current stream: an older host refuses the one's key and the other's field.
 func (r *Registry) Claim(ctx context.Context, host string, options ClaimOptions, at time.Time) ([]Command, error) {
 	if err := r.expireCommands(ctx, at, "host = $2", host); err != nil {
 		return nil, err
@@ -224,7 +225,9 @@ func (r *Registry) Claim(ctx context.Context, host string, options ClaimOptions,
 		sent_at = coalesce(sent_at, $2), attempts = attempts + 1
 		WHERE id IN (SELECT id FROM commands WHERE host = $1 AND expires_at > $2
 			AND (status = 'queued' OR (status IN ('sent', 'running')
-				AND CASE WHEN idempotency_key = '' THEN $3::boolean ELSE $6::boolean END))
+				AND CASE WHEN idempotency_key = '' AND NOT args ? 'laneId' THEN $3::boolean ELSE $6::boolean END))
+			AND (NOT args ? 'laneId' OR ($5 AND EXISTS (
+				SELECT 1 FROM hosts WHERE name = $1 AND stream_id = NULLIF($4, '')::uuid AND start_retry_keys AND bot_lanes)))
 			AND (idempotency_key = '' OR ($5 AND EXISTS (
 				SELECT 1 FROM hosts WHERE name = $1 AND stream_id = NULLIF($4, '')::uuid AND start_retry_keys)))
 			AND (args->>'afterCommand' IS NULL OR EXISTS (

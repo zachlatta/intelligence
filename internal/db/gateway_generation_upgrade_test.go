@@ -11,9 +11,9 @@ import (
 
 const generationMigration = "20261221T1548_gateway_request_generation_kind.sql"
 
-// shippedMigrations is the shipped migrations, less generationMigration and every one after it when
-// before is true (the previous schema), else all of them.
-func shippedMigrations(t *testing.T, before bool) fstest.MapFS {
+// shippedMigrations is the shipped migrations, less the one named before and every one after it (the
+// schema previous to it); all of them when before is "".
+func shippedMigrations(t *testing.T, before string) fstest.MapFS {
 	t.Helper()
 	dir := db.MigrationDir()
 	names, err := db.ShippedMigrations()
@@ -21,12 +21,10 @@ func shippedMigrations(t *testing.T, before bool) fstest.MapFS {
 		t.Fatal(err)
 	}
 	out := fstest.MapFS{}
-	found := false
+	found := before == ""
 	for _, n := range names {
-		if n == generationMigration {
+		if n == before {
 			found = true
-		}
-		if before && found {
 			break
 		}
 		b, err := fs.ReadFile(dir, n)
@@ -36,7 +34,7 @@ func shippedMigrations(t *testing.T, before bool) fstest.MapFS {
 		out[n] = &fstest.MapFile{Data: b}
 	}
 	if !found {
-		t.Fatalf("%s is not shipped", generationMigration)
+		t.Fatalf("%s is not shipped", before)
 	}
 	return out
 }
@@ -52,7 +50,7 @@ func TestGenerationMigrationUpgradesThePreviousSchemaWithoutBackfill(t *testing.
 	if _, err := d.Owner.Exec(ctx, `DROP SCHEMA public CASCADE; CREATE SCHEMA public`); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.MigrateFrom(ctx, d.Owner, shippedMigrations(t, true)); err != nil {
+	if err := db.MigrateFrom(ctx, d.Owner, shippedMigrations(t, generationMigration)); err != nil {
 		t.Fatalf("previous schema: %v", err)
 	}
 	var has bool
@@ -100,7 +98,7 @@ func TestGenerationMigrationUpgradesThePreviousSchemaWithoutBackfill(t *testing.
 	}
 	n0, tok0 := totals()
 
-	if err := db.MigrateFrom(ctx, d.Owner, shippedMigrations(t, false)); err != nil {
+	if err := db.MigrateFrom(ctx, d.Owner, shippedMigrations(t, "")); err != nil {
 		t.Fatalf("upgrade: %v", err)
 	}
 	var unrecorded, sessions int64

@@ -22,8 +22,8 @@ func TestBotsSchemaIsSiloedAndSelfDocumented(t *testing.T) {
 	}
 	_, annPool, bobPool := twoAccounts(t, d)
 
-	tables := []string{"bots", "bot_files", "bot_file_revisions", "bot_threads", "bot_messages", "bot_turns", "bot_routines", "bot_routine_firings"}
-	for _, tbl := range append(tables, "bot_status", "bot_routine_status") {
+	tables := []string{"bots", "bot_files", "bot_file_revisions", "bot_threads", "bot_messages", "bot_turns", "bot_routines", "bot_routine_firings", "bot_file_conflicts"}
+	for _, tbl := range append(tables, "bot_status", "bot_routine_status", "bot_thread_status") {
 		var comment *string
 		if err := d.Owner.QueryRow(ctx, `SELECT obj_description(('public.' || $1)::regclass, 'pg_class')`, tbl).Scan(&comment); err != nil {
 			t.Fatalf("%s: %v", tbl, err)
@@ -38,7 +38,7 @@ func TestBotsSchemaIsSiloedAndSelfDocumented(t *testing.T) {
 			t.Errorf("%s: row-level security %v (%v)", tbl, rls, err)
 		}
 	}
-	for _, v := range []string{"bot_status", "bot_routine_status"} {
+	for _, v := range []string{"bot_status", "bot_routine_status", "bot_thread_status"} {
 		var opts []string
 		if err := d.Owner.QueryRow(ctx, `SELECT coalesce(reloptions, '{}') FROM pg_class WHERE oid = ('public.' || $1)::regclass`, v).Scan(&opts); err != nil {
 			t.Fatal(err)
@@ -184,7 +184,7 @@ func TestBotsSchemaIsSiloedAndSelfDocumented(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := turn("starting", "h"); err == nil {
-		t.Error("a second active turn for one bot was accepted")
+		t.Error("a second active turn in one thread was accepted")
 	}
 	if err := exec(`INSERT INTO bot_turns (account_id, bot_id, thread_id, kind) VALUES (1, $1, $2, 'nap')`, annBot, thread); err == nil {
 		t.Error("an unknown turn kind was accepted")

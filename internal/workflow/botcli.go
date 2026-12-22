@@ -41,7 +41,9 @@ Change, as an agent with an agent approval token (INTELLIGENCE_AGENT_TOKEN, --to
       [--status active|paused] [--model-group <group>] [--bg-model-group <group>]
       [--provider <p>] [--model <m>] [--thinking <t>] [--bg-provider <p>] [--bg-model <m>] [--bg-thinking <t>]
       [--runtime paseo|container] [--host <host>] [--repo <path>] [--repo-url <host/owner/name>]
-      [--notify-policy all|important|urgent_only|none]                               (needs bot_edit)
+      [--notify-policy all|important|urgent_only|none] [--max-turns <n>]             (needs bot_edit)
+      --max-turns lets it run that many turns at once (1 to 20), one place always kept for chat, so it chats
+      while a goal or routine runs. The default is 1, one turn at a time; 0 goes back to it.
   intelligence bot delete <bot>                                                        (needs bot_delete)
   intelligence bot message <bot> --text <text>|@<file>|- [--thread <id>]              (needs launch or input)
   intelligence bot file put <bot> --path <path> --content <text>|@<file>|- [--expect <sha256>|new]   (create or bot_edit)
@@ -50,6 +52,7 @@ Change, as an agent with an agent approval token (INTELLIGENCE_AGENT_TOKEN, --to
 Propose bot changes for human review (this host's key, no agent token needed; prints id and approvalURL):
   intelligence bot propose create --slug <slug> --name <name> --summary <text> [...]
   intelligence bot propose update <bot> --summary <text> [--base-updated-at <RFC3339>] [...]
+      e.g. to let one bot run three turns at once: intelligence bot propose update <bot> --max-turns 3 --summary "Chat while it works"
   intelligence bot propose delete <bot> --summary <text> [--base-updated-at <RFC3339>]
   intelligence bot routine create <bot> --name <name> --instructions <text>|@<file>|-
       (--cron '<expr>' [--tz <zone>] | --every <duration> | --at <RFC 3339>)
@@ -63,7 +66,7 @@ Propose bot changes for human review (this host's key, no agent token needed; pr
       summary, data, stdout, stderr, error, durationMs); exits 1 unless ok. No model, firing or turn.
 
 Inside a turn, with this host's key, for the turn this host runs and its own bot only (--turn defaults to
-the turn the bot's agent runs now: $INTELLIGENCE_BOT_DIR/.turn, else $INTELLIGENCE_BOT_TURN_ID):
+the turn the bot's agent runs now: $INTELLIGENCE_BOT_DIR/.turns/$PASEO_AGENT_ID, else .turn there, else $INTELLIGENCE_BOT_TURN_ID):
   intelligence bot reply --turn <id> --text <text>|@<file>|-
   intelligence bot delegate --turn <id> --to <slug|id> --text <text>|@<file>|- [--as-goal] [--title <t>] [--criteria <c>] [--max-rounds <n>]   (primary bot only; depth 1)
   intelligence bot goal ls [--bot <slug>] [--status open|all]
@@ -123,14 +126,21 @@ func botFlags(fs *flag.FlagSet, args []string) ([]string, error) {
 	}
 }
 
-// currentBotTurn is the turn a bot's agent runs now, for a command without --turn: the bot
-// directory's .turn (the host rewrites it each turn, so a warm agent's is current), else
-// INTELLIGENCE_BOT_TURN_ID (the env of the turn that started the agent).
+// currentBotTurn is the turn a bot's agent runs now, for a command without --turn: what the host
+// noted for this agent in the bot directory's .turns (so one left from an earlier turn never acts as
+// the turn there now), else the directory's .turn (the host rewrites both each turn, so a warm
+// agent's is current), else INTELLIGENCE_BOT_TURN_ID (the env of the turn that started the agent).
 func currentBotTurn(getenv func(string) string) string {
 	if dir := strings.TrimSpace(getenv("INTELLIGENCE_BOT_DIR")); dir != "" {
-		if b, err := os.ReadFile(filepath.Join(dir, ".turn")); err == nil {
-			if id := strings.TrimSpace(string(b)); id != "" {
-				return id
+		names := []string{".turn"}
+		if agent := strings.TrimSpace(getenv("PASEO_AGENT_ID")); agent != "" && !strings.HasPrefix(agent, ".") && !strings.ContainsAny(agent, `/\`) {
+			names = []string{filepath.Join(".turns", agent), ".turn"}
+		}
+		for _, name := range names {
+			if b, err := os.ReadFile(filepath.Join(dir, name)); err == nil {
+				if id := strings.TrimSpace(string(b)); id != "" {
+					return id
+				}
 			}
 		}
 	}
@@ -194,6 +204,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	goalIDFlag, objective, criteria, decision, progress := str("id"), str("objective"), str("criteria"), str("decision"), str("progress")
 	maxRounds := fs.Int("max-rounds", 0, "")
 	stallLimit := fs.Int("stall-limit", 0, "")
+	maxTurns := fs.Int("max-turns", 0, "")
 	madeProgress := fs.Bool("made-progress", true, "")
 	asGoal := fs.Bool("as-goal", false, "")
 	preempt := fs.Bool("preempt", false, "")
@@ -278,6 +289,9 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		}
 		if visited["primary"] {
 			patch["primary"] = *primary
+		}
+		if visited["max-turns"] {
+			patch["maxTurns"] = *maxTurns
 		}
 		return patch
 	}

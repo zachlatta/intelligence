@@ -229,6 +229,7 @@ export interface BotPatch {
   repo?: string | null;
   repoUrl?: string | null;
   notifyPolicy?: string | null;
+  maxTurns?: number | null;
   quietHours?: BotQuietHours | null;
 }
 
@@ -256,6 +257,7 @@ export interface Bot {
   repo: string;
   repoUrl: string;
   notifyPolicy: string;
+  maxTurns: number;
   quietHours: unknown;
   createdBy: string;
   createdByAgentTokenId?: string | null;
@@ -442,6 +444,7 @@ export interface BotStreamState {
   activeGoal?: BotStreamGoal | null;
   goals?: BotStreamGoal[];
   openGoals: number;
+  workingThreads: string[];
 }
 
 export interface BotStreamGoal {

@@ -538,6 +538,9 @@ export function mountBotChat(root: HTMLElement, opts: BotChatOptions): BotChat {
   const composer = root.querySelector<HTMLFormElement>("#bot-composer");
   const showState = (): void => {
     if (!state) return;
+    for (const a of root.querySelectorAll<HTMLAnchorElement>("[data-thread-link]")) {
+      a.toggleAttribute("data-working", state.workingThreads.includes(new URL(a.href, location.href).searchParams.get("thread") ?? ""));
+    }
     if (stateEl) stateEl.textContent = headerStatus(state);
     root.dataset.turn = state.label === "Running" ? "running" : state.label === "Queued" ? "queued" : "";
     const cancellable = cancelTarget(state, turns) !== "";

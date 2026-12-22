@@ -53,7 +53,7 @@ func TestBotStreamGoalsCarryTheirThread(t *testing.T) {
 	rec := call(t, h, http.MethodPost, "/api/bots/chief/threads", `{"title":"Side"}`, sameOriginFetch)
 	var side bot.Thread
 	decodeBotBody(t, rec.Body.Bytes(), &side)
-	if rec := call(t, h, http.MethodPost, "/api/bots/chief/goals", `{"title":"Main goal","objective":"Tidy the example docs"}`, sameOriginFetch); rec.Code != http.StatusCreated {
+	if rec := call(t, h, http.MethodPost, "/api/bots/chief/goals", `{"title":"Main goal","objective":"Tidy the example docs","threadId":"`+chief.DefaultThreadID+`"}`, sameOriginFetch); rec.Code != http.StatusCreated {
 		t.Fatalf("goal = %d %s", rec.Code, rec.Body)
 	}
 	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO bot_goals (account_id, bot_id, thread_id, title, objective, status, created_by)
@@ -70,7 +70,7 @@ func TestBotStreamGoalsCarryTheirThread(t *testing.T) {
 	if len(st.Goals) != 2 || threads["Main goal"] != chief.DefaultThreadID || threads["Side goal"] != side.ID {
 		t.Fatalf("goals = %+v", st.Goals)
 	}
-	if st.ActiveGoal == nil || st.ActiveGoal.Title != "Main goal" {
+	if st.ActiveGoal == nil || st.ActiveGoal.Title != "Side goal" { // the thread's, for the classic page's strip
 		t.Fatalf("active goal = %+v", st.ActiveGoal)
 	}
 }

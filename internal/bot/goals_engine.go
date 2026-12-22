@@ -12,8 +12,9 @@ import (
 )
 
 // advanceGoals promotes the oldest queued goal for any active bot with no running goal, and
-// enqueues the next goal turn for any active/auditing goal whose bot is idle and whose
-// next_round_after has passed (calling wakeIn when one is due soon).
+// enqueues the next goal turn for any active/auditing goal whose thread is idle and whose
+// next_round_after has passed (calling wakeIn when one is due soon). A goal the bot made itself
+// waits for the turn that made it, which may still be at work on it.
 func (e *Engine) advanceGoals(ctx context.Context) error {
 	now := e.Store.now()
 	// 1. Promote oldest queued goal for active bots without an active/auditing goal.
@@ -39,6 +40,9 @@ func (e *Engine) advanceGoals(ctx context.Context) error {
 	var errs []error
 	for _, ref := range toPromote {
 		if err := e.inTx(ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) {
+			if err := lockBot(ctx, tx, ref.botID); err != nil {
+				return nil, err
+			}
 			g, err := promoteNextGoalTx(ctx, tx, ref.account, ref.botID, now)
 			if err != nil || g == nil {
 				return nil, err
@@ -49,14 +53,12 @@ func (e *Engine) advanceGoals(ctx context.Context) error {
 		}
 	}
 
-	// 2. Schedule next round for active/auditing goals whose bot has no queued/active/unsettled turn
+	// 2. Schedule next round for active/auditing goals whose thread has no queued/active/unsettled turn
 	// (another's turn that waits to be tried again holds no goal up).
 	grows, err := e.Store.DB.Query(ctx, `SELECT g.id::text, g.account_id, g.bot_id::text, g.next_round_after
 		FROM bot_goals g JOIN bots b ON b.id = g.bot_id
 		WHERE g.status IN ('active', 'auditing') AND b.status = 'active' AND b.deleted_at IS NULL
-		  AND NOT EXISTS (SELECT 1 FROM bot_turns t WHERE t.bot_id = g.bot_id AND t.status = 'queued'
-		      AND (t.start_retry_at IS NULL OR t.start_retry_at <= $2 OR t.goal_id = g.id))
-		  AND NOT EXISTS (SELECT 1 FROM bot_turns a WHERE a.bot_id = g.bot_id AND `+strings.ReplaceAll(blocksNextTurn, "$now", "$2")+`)
+		  AND NOT `+goalBusy("$2")+`
 		LIMIT $1`, engineBatch, now)
 	if err != nil {
 		return errors.Join(append(errs, err)...)
@@ -96,10 +98,7 @@ func (e *Engine) advanceGoals(ctx context.Context) error {
 				return nil, nil
 			}
 			var busy bool
-			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_turns t WHERE t.bot_id = $1::uuid AND t.status = 'queued'
-					AND (t.start_retry_at IS NULL OR t.start_retry_at <= $2 OR t.goal_id = $3::uuid))
-				OR EXISTS (SELECT 1 FROM bot_turns a WHERE a.bot_id = $1::uuid AND `+strings.ReplaceAll(blocksNextTurn, "$now", "$2")+`)`,
-				b.ID, now, g.ID).Scan(&busy); err != nil || busy {
+			if err := tx.QueryRow(ctx, `SELECT `+goalBusy("$2")+` FROM bot_goals g WHERE g.id = $1::uuid`, g.ID, now).Scan(&busy); err != nil || busy {
 				return nil, err
 			}
 			if _, err := enqueueGoalTurnTx(ctx, tx, c.account, g, "goal-engine", now); err != nil {
@@ -134,6 +133,36 @@ func postGoalNoticeMessageTx(ctx context.Context, tx pgx.Tx, account int64, g Go
 	}
 	_, err := tx.Exec(ctx, `UPDATE bot_threads SET last_message_at = $2 WHERE id = $1::uuid`, g.ThreadID, now)
 	return err
+}
+
+// goalNoteTx tells the bot's main chat, in one line that links to goal g's thread, what became of
+// it: what ("Started", "Finished", ...) and detail. A goal working in the main chat needs none.
+func goalNoteTx(ctx context.Context, tx pgx.Tx, b Bot, g Goal, what, detail string, now time.Time) error {
+	if g.ThreadID == b.DefaultThreadID {
+		return nil
+	}
+	body := fmt.Sprintf("%s goal [%s](%s)", what, linkText(g.Title), threadURL(b, g.ThreadID))
+	if detail = oneLineText(detail); detail != "" {
+		body += ": " + clipText(detail, maxGoalNoteRunes)
+	}
+	g.ThreadID = b.DefaultThreadID
+	return postGoalNoticeMessageTx(ctx, tx, b.Account, g, "", body, now)
+}
+
+// maxGoalNoteRunes keeps a goal's note in the main chat short: its thread has the whole.
+const maxGoalNoteRunes = 240
+
+// linkText is s as the text of a Markdown link.
+func linkText(s string) string {
+	return strings.NewReplacer(`\`, `\\`, `[`, `\[`, `]`, `\]`, "`", "\\`", `*`, `\*`, `_`, `\_`, `<`, `\<`).Replace(oneLineText(s))
+}
+
+// threadURL is where bot b's thread is read: its page for the main chat (or no thread).
+func threadURL(b Bot, thread string) string {
+	if thread == "" || thread == b.DefaultThreadID {
+		return "/bots/" + b.Slug
+	}
+	return "/bots/" + b.Slug + "?thread=" + thread
 }
 
 // settleGoalTurnTx applies the goal state machine when a goal turn (or a turn that recorded a
@@ -212,7 +241,10 @@ func (e *Engine) settleGoalTurnTx(ctx context.Context, tx pgx.Tx, account int64,
 		if err := postGoalNoticeMessageTx(ctx, tx, account, g, t.ID, noticeMsg, now); err != nil {
 			return err
 		}
-		p, err := noticeTx(ctx, tx, b, "bot_alert", b.Name+": goal paused", noticeMsg, UrgencyNormal, now)
+		if err := goalNoteTx(ctx, tx, b, g, "Paused", noticeMsg, now); err != nil {
+			return err
+		}
+		p, err := noticeTx(ctx, tx, b, g.ThreadID, "bot_alert", b.Name+": goal paused", noticeMsg, UrgencyNormal, now)
 		if err != nil {
 			return err
 		}
@@ -363,7 +395,10 @@ func (e *Engine) settleGoalTurnTx(ctx context.Context, tx pgx.Tx, account int64,
 				return false, nil, false, err
 			}
 		}
-		p, err := noticeTx(ctx, tx, b, "bot_alert", b.Name+": goal completed", fmt.Sprintf("%s — %s", g.Title, oneLineText(clipText(cpSummary, 240))), UrgencyNormal, now)
+		if err := goalNoteTx(ctx, tx, b, g, "Finished", cpSummary, now); err != nil {
+			return false, nil, false, err
+		}
+		p, err := noticeTx(ctx, tx, b, g.ThreadID, "bot_alert", b.Name+": goal completed", fmt.Sprintf("%s — %s", g.Title, oneLineText(clipText(cpSummary, 240))), UrgencyNormal, now)
 		if err != nil {
 			return false, nil, false, err
 		}
@@ -391,7 +426,10 @@ func (e *Engine) settleGoalTurnTx(ctx context.Context, tx pgx.Tx, account int64,
 				return false, nil, false, err
 			}
 		}
-		p, err := noticeTx(ctx, tx, b, "bot_alert", b.Name+": needs your input", fmt.Sprintf("%s — %s", g.Title, oneLineText(clipText(blocked, 240))), UrgencyNormal, now)
+		if err := goalNoteTx(ctx, tx, b, g, "Needs your input on", blocked, now); err != nil {
+			return false, nil, false, err
+		}
+		p, err := noticeTx(ctx, tx, b, g.ThreadID, "bot_alert", b.Name+": needs your input", fmt.Sprintf("%s — %s", g.Title, oneLineText(clipText(blocked, 240))), UrgencyNormal, now)
 		if err != nil {
 			return false, nil, false, err
 		}
