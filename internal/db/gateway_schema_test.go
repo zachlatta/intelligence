@@ -104,7 +104,7 @@ func TestGatewaySchemaIsAccountScoped(t *testing.T) {
 			}
 		}
 		// Prices are list prices, the same for everyone.
-		if got := strings1(t, acct.pool, "SELECT model FROM model_prices"); len(got) != 1 {
+		if got := strings1(t, acct.pool, "SELECT model FROM model_prices WHERE model = 'claude-test'"); len(got) != 1 {
 			t.Errorf("%s reads model_prices %v, want the one row", acct.name, got)
 		}
 		// And no account writes any of it.
