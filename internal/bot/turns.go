@@ -420,6 +420,11 @@ func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, 
 		if t.NotifyCount >= notifyLimitPerRun {
 			return &Error{Status: 429, Msg: "a turn sends at most 1 notice"}
 		}
+		// Record that this turn asked the owner even if policy or quiet hours hold the push back,
+		// so the bot's reply stays visible in unread_count.
+		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET asked_owner = true WHERE id = $1`, t.ID); err != nil {
+			return err
+		}
 		var err error
 		if b, err = loadBot(ctx, tx, account, t.BotID, false); err != nil {
 			return err

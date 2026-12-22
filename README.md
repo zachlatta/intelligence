@@ -244,7 +244,8 @@ The hierarchy is hosts > workspaces > agents:
   `bot_turn_replaced_starts` and `bot_start_outages` (starts a retry replaced, and which bots cannot
   start now), `bot_routines` and `bot_routine_firings`, `bot_reads` (each bot's read cursor: the newest
   `bot_messages.id` the account has read), with the views `bot_status` (its `unread_count`: the
-  bot's replies past that cursor), `bot_thread_status` (each thread's own live activity) and `bot_routine_status`; `agent_approval_token_uses.bot_id` names the bot an agent token touched: Bots, below.
+  bot's replies for the owner past that cursor — turns with an owner message or an explicit owner
+  ask via `intelligence bot notify` or a goal needing owner attention), `bot_thread_status` (each thread's own live activity) and `bot_routine_status`; `agent_approval_token_uses.bot_id` names the bot an agent token touched: Bots, below.
 - `gmail_connections` (the account's Gmail mailbox: its address, the account holder's own
   addresses, how far it is read, and its Google token, sealed with `CONNECTIONS_KEY`, so reading it
   gives nothing) and `emails` (every email it received, and what it did and why): Email triggers,
@@ -5500,9 +5501,12 @@ turn settling asks for the next as soon as it is due:
   cannot be. When the turn also edited its folder's copy of a file it saved so, the two are its one
   version (`ownEdit`): a copy made from the save replaces it; else they are put together line by
   line, where the folder's wins only on lines it changed itself, a line both added is there once,
-  and what cannot be told apart is a conflict as above. A
-  turn that replied notifies the owner (`bot_reply` for a chat turn, `bot_alert` for a routine;
-  conversation `bot-<id>`, link `/bots/<slug>`), as `notify_policy` and `quiet_hours` allow.
+  and what cannot be told apart is a conflict as above. A turn with a message from the owner that
+  replied notifies the owner (`bot_reply`, plain text, bot name first; conversation `bot-<id>`,
+  link `/bots/<slug>`), as `notify_policy` and `quiet_hours` allow; turns with no owner message
+  (delegated chats, routines, intermediate goal rounds) send no reply notice and do not count as
+  unread unless the bot calls `intelligence bot notify` (even if held back by policy or quiet
+  hours) or a goal pauses, completes, or needs owner input. One turn sends at most one notice.
 - **Gateway attribution on Paseo.** In gateway mode (`HOST_GATEWAY_URL`), a Paseo bot's agent
   reaches the host's loopback relay through a path of its lane (`/bot/<id>/anthropic`, and
   `/bot/<id>/openai/backend-api/codex` via the provider wrapper note's `botWorkspaces` map in

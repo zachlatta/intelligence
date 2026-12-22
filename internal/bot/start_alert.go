@@ -217,6 +217,10 @@ func alertAccountTx(ctx context.Context, tx pgx.Tx, account int64, now time.Time
 			return nil, err
 		}
 		if p != nil {
+			if _, err := tx.Exec(ctx, `UPDATE bot_turns SET start_alerted = true
+				WHERE bot_id = ANY($1::uuid[]) AND status IN ('queued', 'starting') AND start_delayed_since IS NOT NULL`, ids); err != nil {
+				return nil, err
+			}
 			return addPending(nil, p), mark(now, nil)
 		}
 	}

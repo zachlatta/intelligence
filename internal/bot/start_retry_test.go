@@ -148,9 +148,9 @@ func TestStartRetriesAreLimitedThenTheOwnerIsToldAndMayRetry(t *testing.T) {
 	if !turn.StartFailed || turn.StartUncertain || turn.StartRetryAt != nil || turn.FinishedAt == nil || !strings.HasPrefix(turn.Error, "could not start: ") {
 		t.Fatalf("given up = %+v", turn)
 	}
-	// one alert that it is delayed, one that it was given up on
-	if k := f.count(`SELECT count(*) FROM notification_events WHERE kind = 'bot_alert' AND url = '/bots/chief'`); k != 2 || len(f.push.msgs) != 2 {
-		t.Fatalf("notices = %d, pushes = %d", k, len(f.push.msgs))
+	// One turn sends at most one notice: the 10-minute urgent start alert already notified for this turn.
+	if k := f.count(`SELECT count(*) FROM notification_events WHERE kind = 'bot_alert' AND url = '/bots/chief'`); k != 1 || len(f.push.msgs) != 1 {
+		t.Fatalf("notices = %d, pushes = %d, want 1", k, len(f.push.msgs))
 	}
 	f.clock.Add(time.Hour)
 	f.pass()
@@ -386,7 +386,7 @@ func TestAOneTimeRoutineThatNeverStartsPausesAndCanBeRetried(t *testing.T) {
 	if r = f.routine(r.ID); r.Status != RoutinePaused || !strings.Contains(r.StatusReason, "not done") {
 		t.Fatalf("routine = %+v", r)
 	}
-	if len(f.push.msgs) != 2 || !strings.Contains(f.push.msgs[1].Body, "Reminder") {
+	if len(f.push.msgs) != 1 || !strings.Contains(f.push.msgs[0].Title, "cannot start") {
 		t.Fatalf("pushes = %+v", f.push.msgs)
 	}
 	if _, err := f.s.RetryTurn(f.ctx, f.ann, owner, "chief", id); err != nil {
@@ -458,9 +458,9 @@ func TestStartFailuresAreNotARecurringRoutinesOwn(t *testing.T) {
 			t.Fatalf("routine = %+v", got)
 		}
 	}
-	// the owner hears that it is delayed, once, and of the first run in a row given up on
-	if n := f.count(`SELECT count(*) FROM notification_events`); n != 2 {
-		t.Fatalf("notices = %d", n)
+	// One turn sends at most one notice: the 10-minute urgent start alert already notified for the first run.
+	if n := f.count(`SELECT count(*) FROM notification_events`); n != 1 {
+		t.Fatalf("notices = %d, want 1", n)
 	}
 }
 

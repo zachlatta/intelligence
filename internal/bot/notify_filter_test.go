@@ -3,6 +3,9 @@ package bot
 import (
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // TestNonOwnerTurnDoesNotNotifyOrCountUnread: a message turn with no message from the owner
@@ -183,5 +186,198 @@ func TestOwnerReplyNoticeIsPlainTextWithBotNameFirst(t *testing.T) {
 	}
 	if got := f.unread(b.ID); got != 1 {
 		t.Fatalf("owner reply unread_count = %d, want 1", got)
+	}
+}
+
+// TestNotifyThenFailRoutinePauseSendsAtMostOneNotice (M2): a routine turn that already called
+// Notify and then fails (via Store.Fail or failTurnTx) pausing the routine sends only 1 notice.
+func TestNotifyThenFailRoutinePauseSendsAtMostOneNotice(t *testing.T) {
+	t.Parallel()
+	for _, viaFailTurnTx := range []bool{false, true} {
+		name := "Store.Fail"
+		if viaFailTurnTx {
+			name = "failTurnTx"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := newEngineFixture(t)
+			b := f.bot(f.ann, "chief")
+			r, err := f.s.CreateRoutine(f.ctx, f.ann, owner, "chief", RoutineSpec{
+				Name:                   str("Health check"),
+				Instructions:           str("Check."),
+				Cron:                   str("0 9 * * *"),
+				TZ:                     str("UTC"),
+				MaxConsecutiveFailures: new(1),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var turnID string
+			if err := f.d.Owner.QueryRow(f.ctx, `INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, model_class, routine_id, created_by, created_at)
+				VALUES ($1, $2, $3, 'routine', 'background', $4, 'routine', $5) RETURNING id::text`,
+				f.ann, b.ID, b.DefaultThreadID, r.ID, f.clock.Now()).Scan(&turnID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.s.StartTurn(f.ctx, f.ann, turnID, "host-1", "ag-r"); err != nil {
+				t.Fatal(err)
+			}
+			if n, err := f.s.Notify(f.ctx, f.ann, "host-1", turnID, Notice{Title: "Need decision"}); err != nil || !n.Notified {
+				t.Fatalf("Notify: %+v (%v)", n, err)
+			}
+			if viaFailTurnTx {
+				if err := f.e.inTx(f.ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) {
+					p, err := failTurnTx(f.ctx, tx, f.ann, turnID, "timed out", now)
+					return addPending(nil, p), err
+				}); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if _, err := f.s.Fail(f.ctx, f.ann, "host-1", turnID, "blocked"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.pass()
+			if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1`, f.ann); n != 1 {
+				t.Fatalf("%s: one turn sent %d notices, want 1", name, n)
+			}
+		})
+	}
+}
+
+// TestRoutineAndGoalRepliesWithoutOwnerDoNotNotifyOrCountUnread (M3): routine replies without an
+// owner message or bot notify send 0 notices and 0 unread; a goal needing owner input DOES notify
+// and count as unread.
+func TestRoutineAndGoalRepliesWithoutOwnerDoNotNotifyOrCountUnread(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	b := f.bot(f.ann, "chief")
+	r, err := f.s.CreateRoutine(f.ctx, f.ann, owner, "chief", RoutineSpec{
+		Name:         str("Morning check"),
+		Instructions: str("Check."),
+		Cron:         str("0 9 * * *"),
+		TZ:           str("UTC"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var turnID string
+	if err := f.d.Owner.QueryRow(f.ctx, `INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, model_class, routine_id, created_by, created_at)
+		VALUES ($1, $2, $3, 'routine', 'background', $4, 'routine', $5) RETURNING id::text`,
+		f.ann, b.ID, b.DefaultThreadID, r.ID, f.clock.Now()).Scan(&turnID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.StartTurn(f.ctx, f.ann, turnID, "host-1", "ag-r"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.Reply(f.ctx, f.ann, "host-1", turnID, "All systems nominal."); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.Done(f.ctx, f.ann, "host-1", turnID, ""); err != nil {
+		t.Fatal(err)
+	}
+	f.pass()
+	if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1`, f.ann); n != 0 {
+		t.Fatalf("routine reply without owner or notify sent %d notices, want 0", n)
+	}
+	if got := f.unread(b.ID); got != 0 {
+		t.Fatalf("routine reply without owner or notify unread_count = %d, want 0", got)
+	}
+
+	// Goal round that checkpoints needs_input notifies the owner and counts as unread.
+	gb := f.bot(f.ann, "goalbot")
+	g, err := f.s.CreateGoal(f.ctx, f.ann, owner, "goalbot", CreateGoalInput{Objective: "Ship release"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.MarkRead(f.ctx, f.ann, "goalbot"); err != nil {
+		t.Fatal(err)
+	}
+	f.runGoalTurnToEnd(gb.ID, func(gt string) {
+		if _, err := f.s.CheckpointGoal(f.ctx, f.ann, "host-1", gt, CheckpointInput{
+			GoalID:   g.ID,
+			Decision: GoalDecisionNeedsInput,
+			Reason:   "Which region should go first?",
+			Progress: "Ready to roll out",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.s.Reply(f.ctx, f.ann, "host-1", gt, "Which region should go first?"); err != nil {
+			t.Fatal(err)
+		}
+	}, "")
+	if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1 AND kind = 'bot_alert'`, f.ann); n != 1 {
+		t.Fatalf("goal needs_input sent %d bot_alert notices, want 1", n)
+	}
+	if got := f.unread(gb.ID); got < 1 {
+		t.Fatalf("goal needs_input unread_count = %d, want >= 1", got)
+	}
+}
+
+// TestHeldBackNotifyStillCountsAsUnread (M4): when Notify is held back by notify_policy or
+// quiet_hours, the turn's reply still counts as unread so the ask is not lost.
+func TestHeldBackNotifyStillCountsAsUnread(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name  string
+		setup func(f *engineFixture, slug string)
+	}{
+		{
+			name: "urgent_only policy",
+			setup: func(f *engineFixture, slug string) {
+				pol := NotifyUrgentOnly
+				if _, err := f.s.Update(f.ctx, f.ann, owner, slug, Patch{NotifyPolicy: &pol}); err != nil {
+					f.t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "quiet hours",
+			setup: func(f *engineFixture, slug string) {
+				qh := &QuietHours{Start: "11:00", End: "13:00", TZ: "UTC"}
+				if _, err := f.s.Update(f.ctx, f.ann, owner, slug, Patch{QuietHours: qh}); err != nil {
+					f.t.Fatal(err)
+				}
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newEngineFixture(t)
+			chief := f.bot(f.ann, "chief")
+			f.exec(`UPDATE bots SET is_primary = true WHERE id = $1`, chief.ID)
+			helper := f.bot(f.ann, "helper")
+			tc.setup(f, "helper")
+
+			m, err := f.s.PostMessage(f.ctx, f.ann, owner, "chief", "", "Ask helper.")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.s.StartTurn(f.ctx, f.ann, m.TurnID, "host-1", "ag-c"); err != nil {
+				t.Fatal(err)
+			}
+			d, err := f.s.Delegate(f.ctx, f.ann, "host-1", m.TurnID, "helper", "Check quota.")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.s.StartTurn(f.ctx, f.ann, d.TurnID, "host-1", "ag-h"); err != nil {
+				t.Fatal(err)
+			}
+			n, err := f.s.Notify(f.ctx, f.ann, "host-1", d.TurnID, Notice{Title: "Approve?", Body: "Need decision."})
+			if err != nil || n.Notified {
+				t.Fatalf("expected Notify held back, got %+v (%v)", n, err)
+			}
+			if _, err := f.s.Reply(f.ctx, f.ann, "host-1", d.TurnID, "Need your approval."); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.s.Done(f.ctx, f.ann, "host-1", d.TurnID, ""); err != nil {
+				t.Fatal(err)
+			}
+			f.pass()
+			if cnt := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1 AND conversation_id = $2`, f.ann, "bot-"+helper.ID); cnt != 0 {
+				t.Fatalf("held-back Notify sent %d notices, want 0", cnt)
+			}
+			if got := f.unread(helper.ID); got != 1 {
+				t.Fatalf("held-back Notify (%s) unread_count = %d, want 1", tc.name, got)
+			}
+		})
 	}
 }

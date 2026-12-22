@@ -93,7 +93,7 @@ func (e *Engine) recordRunNotification(ctx context.Context, tx pgx.Tx, accountID
 }
 
 func (e *Engine) recordRunNotificationIn(ctx context.Context, tx pgx.Tx, accountID int64, runID, kind, label string, msg webpush.Message) (bool, error) {
-	convTitle := strings.TrimSpace(label)
+	convTitle := webpush.PlainTitle(label)
 	if convTitle == "" {
 		convTitle = "Workflow run"
 	}
@@ -125,6 +125,7 @@ func cleanPushNote(note string) string {
 }
 
 func askPush(accountID int64, runID, label, note string) pendingPush {
+	label = webpush.PlainTitle(label)
 	title := "Needs your reply"
 	if label != "" {
 		title += ": " + label
@@ -141,6 +142,7 @@ func askPush(accountID int64, runID, label, note string) pendingPush {
 }
 
 func failPush(accountID int64, runID, label, errMsg string) pendingPush {
+	label = webpush.PlainTitle(label)
 	title := "Workflow run failed"
 	if label != "" {
 		title += ": " + label
@@ -149,7 +151,7 @@ func failPush(accountID int64, runID, label, errMsg string) pendingPush {
 		accountID: accountID,
 		msg: webpush.Message{
 			Title: clipRunes(title, 60),
-			Body:  clipRunes(plainFailureError(errMsg), 200),
+			Body:  clipRunes(webpush.PlainTitle(plainFailureError(errMsg)), 200),
 			URL:   "/workflow-runs/" + runID,
 			Tag:   "run-failed-" + runID,
 		},
@@ -160,6 +162,7 @@ func failPush(accountID int64, runID, label, errMsg string) pendingPush {
 // words that nothing ran, gives the cause without the host's CPU or memory figures, and offers a
 // Retry button that starts the run again (POST /api/workflow-runs/{id}/retry) in one tap.
 func nothingRanPush(accountID int64, runID, label, errMsg string) pendingPush {
+	label = webpush.PlainTitle(label)
 	title := "Nothing ran"
 	if label != "" {
 		title += ": " + label
@@ -168,7 +171,7 @@ func nothingRanPush(accountID int64, runID, label, errMsg string) pendingPush {
 		accountID: accountID,
 		msg: webpush.Message{
 			Title: clipRunes(title, 60),
-			Body:  clipRunes(nothingRanText(errMsg)+" Tap Retry to start it again.", 200),
+			Body:  clipRunes(webpush.PlainTitle(nothingRanText(errMsg))+" Tap Retry to start it again.", 200),
 			URL:   "/workflow-runs/" + runID,
 			Tag:   "run-failed-" + runID,
 			Actions: []webpush.Action{{Action: "retry", Title: "Retry",

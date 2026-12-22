@@ -243,7 +243,7 @@ func finishFailedRetryNoticeTx(ctx context.Context, tx pgx.Tx, account int64, t 
 	var p *pending
 	var err error
 	if t.RoutineID != nil {
-		if p, err = routineFailedTx(ctx, tx, *t.RoutineID, now); err != nil {
+		if p, err = routineFailedTx(ctx, tx, *t.RoutineID, t.ID, now); err != nil {
 			return nil, err
 		}
 	}

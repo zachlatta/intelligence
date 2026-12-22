@@ -482,7 +482,8 @@ func TestGoalNotificationBehavior(t *testing.T) {
 		t.Fatalf("bot_reply notifications after message turn with goal checkpoint = %d, want 1", got)
 	}
 
-	// 2. A non-quiet continue goal round that replies MUST emit a bot_alert notification.
+	// 2. A non-quiet continue goal round with no owner message and no bot notify sends 0 notices
+	// and does not count as unread.
 	f.clock.Add(4 * time.Second)
 	tr2 := f.runGoalTurnToEnd(b.ID, func(turnID string) {
 		if _, err := f.s.CheckpointGoal(f.ctx, f.ann, "host-1", turnID, CheckpointInput{
@@ -499,8 +500,8 @@ func TestGoalNotificationBehavior(t *testing.T) {
 	if tr2.Kind != "goal" || !tr2.Replied {
 		t.Fatalf("tr2 = (%s, replied=%v), want (goal, true)", tr2.Kind, tr2.Replied)
 	}
-	if got := countKind("bot_alert"); got != 1 {
-		t.Fatalf("bot_alert notifications after non-quiet goal reply = %d, want 1", got)
+	if got := countKind("bot_alert"); got != 0 {
+		t.Fatalf("bot_alert notifications after non-quiet goal reply with no owner message = %d, want 0", got)
 	}
 
 	// 3. A quiet continue goal round sends 0 additional notifications.
@@ -520,7 +521,7 @@ func TestGoalNotificationBehavior(t *testing.T) {
 	if tr3.Kind != "goal" || tr3.Replied {
 		t.Fatalf("tr3 = (%s, replied=%v), want (goal, false)", tr3.Kind, tr3.Replied)
 	}
-	if got := countKind("bot_alert"); got != 1 {
-		t.Fatalf("bot_alert notifications after quiet goal round = %d, want 1 (unchanged)", got)
+	if got := countKind("bot_alert"); got != 0 {
+		t.Fatalf("bot_alert notifications after quiet goal round = %d, want 0", got)
 	}
 }

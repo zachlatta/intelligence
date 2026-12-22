@@ -135,11 +135,28 @@ func startFailedNoticeTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, 
 		}
 		body = fmt.Sprintf("The routine %q did not run: the bot could not start. Open the chat to retry it.", name)
 	}
+	if t.NotifyCount > 0 {
+		return nil, nil
+	}
+	var startAlerted bool
+	if err := tx.QueryRow(ctx, `SELECT start_alerted FROM bot_turns WHERE id = $1`, t.ID).Scan(&startAlerted); err != nil {
+		return nil, err
+	}
+	if startAlerted {
+		return nil, nil
+	}
 	b, err := loadBotAny(ctx, tx, account, t.BotID)
 	if err != nil {
 		return nil, err
 	}
-	return noticeTx(ctx, tx, b, t.ThreadID, "bot_alert", b.Name+" could not start", body, UrgencyNormal, now)
+	p, err := noticeTx(ctx, tx, b, t.ThreadID, "bot_alert", b.Name+" could not start", body, UrgencyNormal, now)
+	if err != nil || p == nil {
+		return p, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE bot_turns SET notify_count = notify_count + 1 WHERE id = $1`, t.ID); err != nil {
+		return nil, err
+	}
+	return p, nil
 }
 
 // requeueTurnTx puts turn id back in the queue as if it had never started, to be tried at at (nil:
