@@ -79,15 +79,22 @@ func (r *Registry) record(ctx context.Context, rep hostclient.Report, at time.Ti
 	}
 	return pgx.BeginFunc(ctx, r.p, func(tx pgx.Tx) error {
 		if stream != "" {
-			tag, err := tx.Exec(ctx, "UPDATE hosts SET start_retry_keys = $3, scoped_remove = $4 WHERE name = $1 AND stream_id = $2",
-				rep.Name, stream, rep.StartRetryKeys, rep.ScopedRemove)
+			var prevScopedRemove bool
+			err := tx.QueryRow(ctx, "SELECT scoped_remove FROM hosts WHERE name = $1 AND stream_id = $2 FOR UPDATE",
+				rep.Name, stream).Scan(&prevScopedRemove)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return errors.New("host stream was replaced")
+			}
 			if err != nil {
 				return err
 			}
-			if tag.RowsAffected() == 0 {
-				return errors.New("host stream was replaced")
+			if _, err := tx.Exec(ctx, "UPDATE hosts SET start_retry_keys = $3, scoped_remove = $4 WHERE name = $1 AND stream_id = $2",
+				rep.Name, stream, rep.StartRetryKeys, rep.ScopedRemove); err != nil {
+				return err
 			}
-			if rep.ScopedRemove {
+			// Only wake legacy-refused cleanups when ScopedRemove transitions to true on this
+			// stream; periodic host reports must never cancel transient retry backoff.
+			if rep.ScopedRemove && !prevScopedRemove {
 				if _, err := tx.Exec(ctx, `UPDATE run_container_cleanups
 					SET status = 'pending',
 						command_id = NULL,
@@ -96,8 +103,8 @@ func (r *Registry) record(ctx context.Context, rep hostclient.Report, at time.Ti
 						updated_at = $2,
 						completed_at = NULL
 					WHERE host = $1
-					  AND ((status = 'pending' AND next_attempt_at > $2)
-					    OR (status = 'failed' AND last_error ILIKE '%unknown field%'))`,
+					  AND last_error ILIKE '%unknown field%'
+					  AND ((status = 'pending' AND next_attempt_at > $2) OR status = 'failed')`,
 					rep.Name, at); err != nil {
 					return err
 				}

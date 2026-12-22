@@ -112,7 +112,10 @@ func RecordContainerTranscriptsTx(ctx context.Context, tx pgx.Tx, c Command, res
 			  AND NOT EXISTS (
 				SELECT 1 FROM commands prev
 				WHERE prev.id::text = run_agent_transcripts.command_id
-				  AND prev.status = 'succeeded'
+				  AND (
+					prev.status = 'succeeded'
+					OR (prev.status = 'failed' AND prev.kind = 'run_container_remove' AND prev.args->>'abandoned' = 'true')
+				  )
 				  AND (
 					prev.created_at > $10
 					OR (prev.created_at = $10 AND prev.kind = 'run_container_remove' AND $11 <> 'run_container_remove')

@@ -1,13 +1,15 @@
 package runner
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
-	"os/exec"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -17,10 +19,13 @@ import (
 )
 
 const (
-	recoveredDirName    = "recovered"
-	recoveryMetaName    = "recovery.json"
-	maxRecoveredDirs    = 64
-	defaultRecoveredTTL = 14 * 24 * time.Hour
+	recoveredDirName     = "recovered"
+	recoveredWorkSubdir  = "work"
+	recoveryMetaName     = "recovery.json"
+	maxRecoveredDirs     = 64
+	defaultRecoveredTTL  = 14 * 24 * time.Hour
+	maxGitRefReadBytes   = 4 << 10
+	maxPackedRefsReadLim = 4 << 20
 )
 
 type recoveryMeta struct {
@@ -77,10 +82,11 @@ func (m *Manager) removeContainerScoped(ctx context.Context, container string) e
 var errNoContainerRemover = errors.New("container engine does not support container-scoped removal")
 
 // removeAbandonedLocked stops and retires one abandoned guest strictly bound to req.ContainerID
-// and *req.Generation. It never calls unscoped RemoveRun, never reports live phase/sessions or
-// uploads to the run's active checkpoint history, never touches a newer replacement generation,
-// fails closed on ambiguous local state, copies final transcripts, and preserves all non-credential
-// work under work/ in a separate bounded recovery directory outside the run's active directory.
+// and *req.Generation. It never calls unscoped RemoveRun, never executes git or any guest-chosen
+// command on the host, never reports live phase/sessions or uploads to the run's active checkpoint
+// history, never touches a newer replacement generation, fails closed on ambiguous local state,
+// copies final transcripts, and preserves all non-credential work under work/ in a separate
+// bounded recovery directory outside the run's active directory.
 func (m *Manager) removeAbandonedLocked(ctx context.Context, req RemoveRequest) (removeOutcome, error) {
 	if req.ContainerID == "" || req.Generation == nil || *req.Generation < 0 {
 		return removeOutcome{res: RemoveResult{FailureKind: RemoveFailureAmbiguous}}, errors.New("abandoned cleanup requires containerId and generation")
@@ -199,7 +205,7 @@ func (m *Manager) removeAbandonedLocked(ctx context.Context, req RemoveRequest) 
 				}
 			} else if len(errs) == 0 {
 				// Run directory is already gone (e.g. retry under a new command after an earlier
-				// attempt preserved work and removed runDir): still surface existing recovery!
+				// attempt preserved work and removed runDir): still surface existing recovery.
 				if recInfo, lerr := m.lookupOrRepairRecovered(req.RunID, targetContainer, targetGen, "", ""); lerr == nil {
 					applyRecoveryInfo(&res, recInfo)
 				}
@@ -286,17 +292,25 @@ func applyRecoveryInfo(res *RemoveResult, info recoveryInfo) {
 	res.RecoveryDetail = info.detail
 }
 
-// isRuntimeWorkSkip reports entries under work/ that are agent runtime or temp directories rather
-// than user/agent work to preserve (home transcripts are already copied out separately).
-func isRuntimeWorkSkip(name string) bool {
-	return name == "home" || name == GoTmpDir || strings.HasSuffix(name, ".clone")
+// isRuntimeWorkSkip reports entries under work/ that are agent runtime or clone-staging temp
+// directories rather than user/agent work to preserve. A repo checkout named "<x>.clone" or a
+// guest directory ending in ".clone" is never skipped; only "<repoName>.clone" when it is not a
+// git checkout (Prepare's incomplete clone staging dir) is skipped.
+func isRuntimeWorkSkip(workDir, name, repoName string) bool {
+	if name == "home" || name == GoTmpDir {
+		return true
+	}
+	if repoName != "" && name == repoName+".clone" && !isCheckout(filepath.Join(workDir, name)) {
+		return true
+	}
+	return false
 }
 
 // preserveAbandonedWork moves ALL non-credential work entries under runDir/work/ (primary
-// checkout, second clones, linked worktrees, loose files, directories) into a separate, bounded
-// recovery directory (<StateDir>/recovered/<run12>-g<gen>/) outside the run's active directory.
-// It is crash-safe: if a previous attempt moved work and crashed before writing recovery.json,
-// lookupOrRepairRecovered reconstructs recovery.json from the preserved contents.
+// checkout, second clones, linked worktrees, loose files including *.tmp or guest recovery.json)
+// into <StateDir>/recovered/<run12>-g<gen>/work/, keeping cleanup metadata separately in
+// <StateDir>/recovered/<run12>-g<gen>/recovery.json so no guest filename can collide with or be
+// overwritten by cleanup metadata.
 func (m *Manager) preserveAbandonedWork(runDir, repoURL, repoName, runID, containerID string, gen int) (recoveryInfo, error) {
 	n, err := netfw.NamesFor(runID)
 	if err != nil {
@@ -304,6 +318,7 @@ func (m *Manager) preserveAbandonedWork(runDir, repoURL, repoName, runID, contai
 	}
 	entryName := fmt.Sprintf("%s-g%d", n.Short, gen)
 	dstRoot := filepath.Join(m.recoveredRootDir(), entryName)
+	dstWork := filepath.Join(dstRoot, recoveredWorkSubdir)
 
 	workDir := filepath.Join(runDir, "work")
 	entries, err := os.ReadDir(workDir)
@@ -312,19 +327,19 @@ func (m *Manager) preserveAbandonedWork(runDir, repoURL, repoName, runID, contai
 	}
 	var toMove []string
 	for _, e := range entries {
-		if isRuntimeWorkSkip(e.Name()) {
+		if isRuntimeWorkSkip(workDir, e.Name(), repoName) {
 			continue
 		}
 		toMove = append(toMove, e.Name())
 	}
 
 	if len(toMove) > 0 {
-		if err := os.MkdirAll(dstRoot, 0o700); err != nil {
+		if err := os.MkdirAll(dstWork, 0o700); err != nil {
 			return recoveryInfo{}, err
 		}
 		for _, name := range toMove {
 			src := filepath.Join(workDir, name)
-			dst := filepath.Join(dstRoot, name)
+			dst := filepath.Join(dstWork, name)
 			if _, serr := os.Stat(dst); serr == nil {
 				// Already preserved by an earlier partial attempt; do not overwrite.
 				continue
@@ -347,7 +362,8 @@ func (m *Manager) preserveAbandonedWork(runDir, repoURL, repoName, runID, contai
 
 // lookupOrRepairRecovered reads existing recovery metadata for (runID, gen), or reconstructs and
 // atomically persists recovery.json if work was moved into <StateDir>/recovered/<run12>-g<gen>/
-// before a crash.
+// before a crash. Guest files live under <dstRoot>/work/ (with fallback detection of legacy
+// top-level entries at <dstRoot>/ so pre-existing crashed moves still repair cleanly).
 func (m *Manager) lookupOrRepairRecovered(runID, containerID string, gen int, repoURL, repoName string) (recoveryInfo, error) {
 	n, err := netfw.NamesFor(runID)
 	if err != nil {
@@ -356,34 +372,56 @@ func (m *Manager) lookupOrRepairRecovered(runID, containerID string, gen int, re
 	entryName := fmt.Sprintf("%s-g%d", n.Short, gen)
 	relDir := filepath.ToSlash(filepath.Join(recoveredDirName, entryName))
 	dstRoot := filepath.Join(m.recoveredRootDir(), entryName)
+	dstWork := filepath.Join(dstRoot, recoveredWorkSubdir)
 
-	dirEntries, err := os.ReadDir(dstRoot)
-	if errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(dstRoot); errors.Is(err, os.ErrNotExist) {
 		return recoveryInfo{}, nil
-	}
-	if err != nil {
+	} else if err != nil {
 		return recoveryInfo{}, err
 	}
+
+	// Preserved guest work under <dstRoot>/work/: count EVERY entry (including *.tmp and guest
+	// recovery.json) without filtering.
 	var preserved []string
-	for _, e := range dirEntries {
-		if e.Name() == recoveryMetaName || strings.HasSuffix(e.Name(), ".tmp") {
-			continue
+	workBase := dstWork
+	if workEntries, err := os.ReadDir(dstWork); err == nil {
+		for _, e := range workEntries {
+			preserved = append(preserved, e.Name())
 		}
-		preserved = append(preserved, e.Name())
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return recoveryInfo{}, err
+	}
+	// Back-compat: if work was moved directly under <dstRoot>/ (e.g. before a crash on an older
+	// layout), detect those non-metadata entries too.
+	if len(preserved) == 0 {
+		rootEntries, err := os.ReadDir(dstRoot)
+		if err != nil {
+			return recoveryInfo{}, err
+		}
+		for _, e := range rootEntries {
+			if e.Name() == recoveryMetaName || e.Name() == recoveryMetaName+".tmp" || e.Name() == recoveredWorkSubdir {
+				continue
+			}
+			preserved = append(preserved, e.Name())
+		}
+		if len(preserved) > 0 {
+			workBase = dstRoot
+		}
 	}
 	if len(preserved) == 0 {
 		return recoveryInfo{}, nil
 	}
 	slices.Sort(preserved)
 
-	// Determine the primary git checkout inside dstRoot, if any.
+	// Determine the primary git checkout inside workBase, if any, and read HEAD in pure Go
+	// without executing git on guest-controlled .git/config.
 	checkoutName := ""
-	if repoName != "" && isCheckout(filepath.Join(dstRoot, repoName)) {
+	if repoName != "" && isCheckout(filepath.Join(workBase, repoName)) {
 		checkoutName = repoName
 	}
 	if checkoutName == "" {
 		for _, name := range preserved {
-			if isCheckout(filepath.Join(dstRoot, name)) {
+			if isCheckout(filepath.Join(workBase, name)) {
 				checkoutName = name
 				break
 			}
@@ -391,15 +429,11 @@ func (m *Manager) lookupOrRepairRecovered(runID, containerID string, gen int, re
 	}
 
 	var head string
-	uncommitted := false
 	if checkoutName != "" {
-		head, uncommitted = inspectCheckoutState(filepath.Join(dstRoot, checkoutName))
+		head = readGitHeadSafe(filepath.Join(workBase, checkoutName))
 	}
-	// Extra entries beside the primary checkout (second clones, worktrees, loose files) always
-	// count as uncheckpointed work.
-	if len(preserved) > 1 || checkoutName == "" {
-		uncommitted = true
-	}
+	// Report uncommitted conservatively without executing git status against guest config.
+	uncommitted := true
 
 	now := m.now().UTC()
 	var existing recoveryMeta
@@ -443,24 +477,81 @@ func formatRecoveryDetail(relDir, head string, uncommitted bool) string {
 		parts = append(parts, "head "+head[:12])
 	}
 	if uncommitted {
-		parts = append(parts, "with uncommitted changes")
+		parts = append(parts, "with uncheckpointed work")
 	}
 	return strings.Join(parts, ", ")
 }
 
-func inspectCheckoutState(checkoutDir string) (head string, uncommitted bool) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if out, err := exec.CommandContext(ctx, "git", "-C", checkoutDir, "rev-parse", "HEAD").Output(); err == nil {
-		s := strings.TrimSpace(string(out))
-		if shaRE.MatchString(s) {
-			head = s
+// readGitHeadSafe reads HEAD's commit SHA from checkoutDir/.git in pure Go using os.OpenRoot,
+// never running git or any guest-configured hook/fsmonitor/filter on the host, and refusing
+// symlinks or paths that escape checkoutDir.
+func readGitHeadSafe(checkoutDir string) string {
+	root, err := os.OpenRoot(checkoutDir)
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = root.Close() }()
+
+	headRaw, err := readRootBounded(root, ".git/HEAD", maxGitRefReadBytes)
+	if err != nil {
+		return ""
+	}
+	head := strings.TrimSpace(headRaw)
+	if shaRE.MatchString(head) {
+		return head
+	}
+	if !strings.HasPrefix(head, "ref:") {
+		return ""
+	}
+	ref := strings.TrimSpace(strings.TrimPrefix(head, "ref:"))
+	if !isSafeGitRef(ref) {
+		return ""
+	}
+	if refRaw, err := readRootBounded(root, ".git/"+ref, maxGitRefReadBytes); err == nil {
+		sha := strings.TrimSpace(refRaw)
+		if shaRE.MatchString(sha) {
+			return sha
 		}
 	}
-	if out, err := exec.CommandContext(ctx, "git", "-C", checkoutDir, "status", "--porcelain").Output(); err == nil {
-		uncommitted = len(strings.TrimSpace(string(out))) > 0
+	// Fall back to .git/packed-refs (bounded).
+	f, err := root.Open(".git/packed-refs")
+	if err != nil {
+		return ""
 	}
-	return head, uncommitted
+	defer func() { _ = f.Close() }()
+	sc := bufio.NewScanner(io.LimitReader(f, maxPackedRefsReadLim))
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "^") {
+			continue
+		}
+		sha, name, ok := strings.Cut(line, " ")
+		if ok && strings.TrimSpace(name) == ref && shaRE.MatchString(sha) {
+			return sha
+		}
+	}
+	return ""
+}
+
+func isSafeGitRef(ref string) bool {
+	if !strings.HasPrefix(ref, "refs/") || strings.ContainsAny(ref, "\x00\r\n\t ") {
+		return false
+	}
+	cleaned := path.Clean(ref)
+	return cleaned == ref && !strings.HasPrefix(cleaned, "/") && !strings.Contains(cleaned, "..")
+}
+
+func readRootBounded(root *os.Root, rel string, limit int64) (string, error) {
+	f, err := root.Open(rel)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	b, err := io.ReadAll(io.LimitReader(f, limit))
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
 }
 
 // pruneRecoveredDirs enforces bounded retention (by TTL and count) on <StateDir>/recovered/.

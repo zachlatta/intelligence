@@ -282,7 +282,7 @@ func TestV2HostLossCleanupAutoMoveAndTerminalLoss(t *testing.T) {
 		if cleanupStatus != "succeeded" || !recoveryKept || recoveryDir == "" {
 			t.Fatalf("cleanup = (%q, kept=%v, dir=%q), want (succeeded, true, non-empty)", cleanupStatus, recoveryKept, recoveryDir)
 		}
-		recoveredFile := filepath.Join(g.state, filepath.FromSlash(recoveryDir), "app", "uncheckpointed.txt")
+		recoveredFile := filepath.Join(g.state, filepath.FromSlash(recoveryDir), "work", "app", "uncheckpointed.txt")
 		if b, err := os.ReadFile(recoveredFile); err != nil || string(b) != "saved-after-checkpoint\n" {
 			t.Fatalf("preserved uncheckpointed file %s = %q (%v), want saved-after-checkpoint", recoveredFile, b, err)
 		}
@@ -411,7 +411,7 @@ func TestV2HostLossCleanupAutoMoveAndTerminalLoss(t *testing.T) {
 		if cleanupStatus != "succeeded" || !recoveryKept || recoveryDir == "" {
 			t.Fatalf("cleanup = (%q, kept=%v, dir=%q), want (succeeded, true, non-empty)", cleanupStatus, recoveryKept, recoveryDir)
 		}
-		recoveredFile := filepath.Join(g.state, filepath.FromSlash(recoveryDir), "app", "gen1-uncheckpointed.txt")
+		recoveredFile := filepath.Join(g.state, filepath.FromSlash(recoveryDir), "work", "app", "gen1-uncheckpointed.txt")
 		if b, err := os.ReadFile(recoveredFile); err != nil || string(b) != "gen1-extra\n" {
 			t.Fatalf("preserved file %s = %q (%v), want gen1-extra", recoveredFile, b, err)
 		}
@@ -582,7 +582,7 @@ func TestV2HostLossProlongedAbsenceAndHostProcessRestart(t *testing.T) {
 	if st != "succeeded" || recoveryDir == "" {
 		t.Fatalf("after 48h reconnect: status=%q recoveryDir=%q", st, recoveryDir)
 	}
-	if b, err := os.ReadFile(filepath.Join(g.state, filepath.FromSlash(recoveryDir), "app", "late-draft.txt")); err != nil || string(b) != "after-48h\n" {
+	if b, err := os.ReadFile(filepath.Join(g.state, filepath.FromSlash(recoveryDir), "work", "app", "late-draft.txt")); err != nil || string(b) != "after-48h\n" {
 		t.Fatalf("preserved late-draft.txt = %q (%v)", b, err)
 	}
 }
@@ -767,8 +767,8 @@ func TestV2HostLossLateReportsAndAccountIsolation(t *testing.T) {
 		{"/api/v2/runs/" + run + "/credentials", `{"container_id":"` + gen0 + `","generation":0,"image_digest":"` + digest + `"}`},
 	} {
 		rec := call(t, anon(g.h), http.MethodPost, tc.path, tc.body, authA)
-		if rec.Code != http.StatusForbidden && rec.Code != http.StatusConflict {
-			t.Fatalf("late %s from lost host-a = %d %s, want 403 or 409", tc.path, rec.Code, rec.Body)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("late %s from lost host-a = %d %s, want 403", tc.path, rec.Code, rec.Body)
 		}
 	}
 
@@ -1253,4 +1253,231 @@ func TestV2HostLossDrainingArchivedAndRetiredHosts(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestV2HostLossLateCheckpointCannotOverwriteFailedCleanupReceipt(t *testing.T) {
+	t.Parallel()
+	g := newV2Rig(t)
+	def := v2Definition(workflow.Project{Mode: workflow.ProjectFixed, Directory: g.repo})
+	def.Host = "host-a"
+	run := g.start(g.workflow("late-cp-after-failed-cleanup", def), "late cp")
+	g.pass()
+	g.deliver()
+
+	// Step boundary checkpoint: execute on host-a, but hold back its reply until after cleanup fails.
+	rel := writeTermClaude(t, g.state, run, termSessMain, termLine1)
+	mustSockMove(t, g.state, run, "", `{"move":"next","note":"cp"}`)
+	cmds, err := g.reg.Claim(t.Context(), "host-a", fleet.ClaimOptions{}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var heldCP *hostclient.CommandUpdate
+	for _, c := range cmds {
+		if c.Kind != hostclient.RunContainerCheckpointKind {
+			continue
+		}
+		res, err := g.w.Execute(t.Context(), c.Wire())
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := json.Marshal(res)
+		u := hostclient.CommandUpdate{ID: c.ID, Status: hostclient.CommandSucceeded, Result: b}
+		heldCP = &u
+	}
+	if heldCP == nil {
+		t.Fatalf("no checkpoint command claimed: %+v", cmds)
+	}
+
+	// Append more transcript bytes, lose host-a, cancel, and exhaust cleanup retries with failing network.
+	writeTermClaude(t, g.state, run, termSessMain, termLine1+termLine2)
+	loseHost(t, g, "host-a", 6*time.Minute)
+	g.pass()
+	if err := g.h.srv.wf.Cancel(t.Context(), g.h.acct.ID, run); err != nil {
+		t.Fatal(err)
+	}
+	cfg := g.cfg
+	cfg.Network = failingRemoveNetwork{cfg.Network}
+	g.m.Close()
+	m, err := runner.NewManager(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(m.Close)
+	w := &hostclient.Watcher{RunContainers: m}
+
+	now := time.Now().UTC().Add(time.Minute)
+	g.sched.Now = func() time.Time { return now }
+	for range scheduler.DefaultCleanupMaxAttempts + 1 {
+		if _, err := g.d.Owner.Exec(t.Context(), `UPDATE hosts SET stream_id = gen_random_uuid(), last_seen = $1 WHERE name = 'host-a'`, now); err != nil {
+			t.Fatal(err)
+		}
+		g.pass()
+		deliverHost(t, g, "host-a", w)
+		now = now.Add(20 * time.Minute)
+	}
+
+	wantBytes := int64(len(termLine1 + termLine2))
+	before, ok := queryTermTranscript(t, g, run, "host-a", rel)
+	if !ok || before.bytes != wantBytes {
+		t.Fatalf("receipt before late checkpoint = (%+v, %v), want %d bytes", before, ok, wantBytes)
+	}
+
+	// Deliver the older held checkpoint reply: it must NOT overwrite the failed cleanup's final receipt!
+	if err := g.reg.UpdateCommand(t.Context(), "host-a", *heldCP, now); err != nil {
+		t.Fatal(err)
+	}
+	after, ok := queryTermTranscript(t, g, run, "host-a", rel)
+	if !ok || after.bytes != wantBytes || after.sha256 != before.sha256 {
+		t.Fatalf("late checkpoint overwrote failed cleanup receipt: before=%+v after=%+v", before, after)
+	}
+}
+
+func TestV2HostLossScopedRemoveCapabilityAndBackoffPreservedAcrossReports(t *testing.T) {
+	t.Parallel()
+
+	reportHost := func(t *testing.T, g *v2Rig, now time.Time, scoped bool) {
+		t.Helper()
+		var stream string
+		if err := g.d.Owner.QueryRow(t.Context(), `SELECT stream_id::text FROM hosts WHERE name = 'host-a'`).Scan(&stream); err != nil {
+			t.Fatal(err)
+		}
+		if err := g.reg.RecordStream(t.Context(), hostclient.Report{
+			Name: "host-a", CollectedAt: now, ScopedRemove: scoped,
+		}, now, stream); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("exhausted legacy client revived when host reports ScopedRemove capability", func(t *testing.T) {
+		t.Parallel()
+		g := newV2Rig(t)
+		def := v2Definition(workflow.Project{Mode: workflow.ProjectFixed, Directory: g.repo})
+		def.Host = "host-a"
+		run := g.start(g.workflow("legacy-capability-revive", def), "legacy revive")
+		g.pass()
+		g.deliver()
+
+		loseHost(t, g, "host-a", 6*time.Minute)
+		g.pass()
+		if err := g.h.srv.wf.Cancel(t.Context(), g.h.acct.ID, run); err != nil {
+			t.Fatal(err)
+		}
+
+		now := time.Now().UTC().Add(time.Minute)
+		g.sched.Now = func() time.Time { return now }
+		g.h.srv.wf.Now = func() time.Time { return now }
+		for range scheduler.DefaultCleanupMaxAttempts + 1 {
+			if _, err := g.d.Owner.Exec(t.Context(), `UPDATE hosts SET stream_id = gen_random_uuid(), last_seen = $1 WHERE name = 'host-a'`, now); err != nil {
+				t.Fatal(err)
+			}
+			g.pass()
+			cmds, err := g.reg.Claim(t.Context(), "host-a", fleet.ClaimOptions{}, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, c := range cmds {
+				if err := g.reg.UpdateCommand(t.Context(), "host-a", hostclient.CommandUpdate{
+					ID: c.ID, Status: hostclient.CommandFailed,
+					Error: `run_container_remove args: json: unknown field "containerId"`,
+				}, now); err != nil {
+					t.Fatal(err)
+				}
+				if err := g.h.srv.wf.CommandUpdated(t.Context(), c.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			now = now.Add(20 * time.Minute)
+		}
+		var st string
+		if err := g.d.Owner.QueryRow(t.Context(), `SELECT status FROM run_container_cleanups WHERE run_id = $1`, run).Scan(&st); err != nil {
+			t.Fatal(err)
+		}
+		if st != "failed" {
+			t.Fatalf("after exhausting legacy retries: status = %q, want failed", st)
+		}
+
+		// Host updates and reports ScopedRemove=true -> revives cleanup and stops the abandoned guest!
+		if _, err := g.d.Owner.Exec(t.Context(), `UPDATE hosts SET stream_id = gen_random_uuid(), last_seen = $1, scoped_remove = false WHERE name = 'host-a'`, now); err != nil {
+			t.Fatal(err)
+		}
+		reportHost(t, g, now, true)
+		g.pass()
+		deliverHost(t, g, "host-a", g.w)
+
+		if err := g.d.Owner.QueryRow(t.Context(), `SELECT status FROM run_container_cleanups WHERE run_id = $1`, run).Scan(&st); err != nil {
+			t.Fatal(err)
+		}
+		if st != "succeeded" {
+			t.Fatalf("after ScopedRemove capability report: status = %q, want succeeded", st)
+		}
+		c0, _ := runner.ContainerName(run, 0)
+		if up, _ := g.eng.Running(t.Context(), c0); up {
+			t.Fatalf("container %s still running after capability-triggered cleanup", c0)
+		}
+	})
+
+	t.Run("periodic host reports do not cancel transient retry backoff", func(t *testing.T) {
+		t.Parallel()
+		g := newV2Rig(t)
+		def := v2Definition(workflow.Project{Mode: workflow.ProjectFixed, Directory: g.repo})
+		def.Host = "host-a"
+		run := g.start(g.workflow("backoff-survives-reports", def), "backoff reports")
+		g.pass()
+		g.deliver()
+
+		loseHost(t, g, "host-a", 6*time.Minute)
+		g.pass()
+		if err := g.h.srv.wf.Cancel(t.Context(), g.h.acct.ID, run); err != nil {
+			t.Fatal(err)
+		}
+
+		start := time.Now().UTC().Add(time.Minute)
+		now := start
+		g.sched.Now = func() time.Time { return now }
+		g.h.srv.wf.Now = func() time.Time { return now }
+		transient, _ := json.Marshal(hostclient.CommandResult{
+			RunContainer: &hostclient.RunContainerResult{
+				Remove: &runner.RemoveResult{FailureKind: runner.RemoveFailureTransient},
+			},
+		})
+		var elapsed time.Duration
+		for i := range 30 {
+			now = start.Add(time.Duration(i) * 15 * time.Second)
+			if _, err := g.d.Owner.Exec(t.Context(), `UPDATE hosts SET stream_id = gen_random_uuid(), last_seen = $1 WHERE name = 'host-a'`, now); err != nil {
+				t.Fatal(err)
+			}
+			if i%2 == 0 {
+				reportHost(t, g, now, true)
+			}
+			g.pass()
+			cmds, err := g.reg.Claim(t.Context(), "host-a", fleet.ClaimOptions{}, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, c := range cmds {
+				if err := g.reg.UpdateCommand(t.Context(), "host-a", hostclient.CommandUpdate{
+					ID: c.ID, Status: hostclient.CommandFailed,
+					Error:  "Cannot connect to the Docker daemon",
+					Result: transient,
+				}, now); err != nil {
+					t.Fatal(err)
+				}
+				if err := g.h.srv.wf.CommandUpdated(t.Context(), c.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var st string
+			if err := g.d.Owner.QueryRow(t.Context(), `SELECT status FROM run_container_cleanups WHERE run_id = $1`, run).Scan(&st); err != nil {
+				t.Fatal(err)
+			}
+			if st == "failed" {
+				elapsed = now.Sub(start)
+				break
+			}
+		}
+		// 5 attempts with 15s + 30s + 60s + 120s = 225s (3m45s) minimum backoff window.
+		if elapsed < 3*time.Minute {
+			t.Fatalf("transient retries exhausted in %s (< 3m): periodic host reports canceled backoff", elapsed)
+		}
+	})
 }

@@ -386,6 +386,7 @@ func TestAbandonedScopedCleanupPreservesAllWorkOutsideCheckout(t *testing.T) {
 			t.Fatalf("cleanup = (%+v, %v), want RecoveryKept=true RecoveryUncommitted=true", r, err)
 		}
 		recRoot := filepath.Join(f.cfg.StateDir, filepath.FromSlash(r.RecoveryDir))
+		recWork := filepath.Join(recRoot, recoveredWorkSubdir)
 		for _, check := range []struct {
 			rel, want string
 		}{
@@ -394,14 +395,14 @@ func TestAbandonedScopedCleanupPreservesAllWorkOutsideCheckout(t *testing.T) {
 			{filepath.Join("linked-wt", "wt.txt"), "worktree file\n"},
 			{"loose.txt", "loose work\n"},
 		} {
-			if b, err := os.ReadFile(filepath.Join(recRoot, check.rel)); err != nil || string(b) != check.want {
+			if b, err := os.ReadFile(filepath.Join(recWork, check.rel)); err != nil || string(b) != check.want {
 				t.Fatalf("recovered %s = %q (%v), want %q", check.rel, b, err, check.want)
 			}
 		}
-		// Credentials and runtime dirs must NOT be in recovered/.
+		// Credentials and runtime dirs must NOT be in recovered/work/.
 		for _, forbidden := range []string{"run.json", "io", "home"} {
-			if _, err := os.Stat(filepath.Join(recRoot, forbidden)); !os.IsNotExist(err) {
-				t.Fatalf("recovered dir unexpectedly contains %s", forbidden)
+			if _, err := os.Stat(filepath.Join(recWork, forbidden)); !os.IsNotExist(err) {
+				t.Fatalf("recovered work dir unexpectedly contains %s", forbidden)
 			}
 		}
 	})
@@ -419,7 +420,7 @@ func TestAbandonedScopedCleanupPreservesAllWorkOutsideCheckout(t *testing.T) {
 		if err != nil || !r.RecoveryKept || r.RecoveryDir == "" {
 			t.Fatalf("no-checkout cleanup = (%+v, %v), want RecoveryKept=true", r, err)
 		}
-		recFile := filepath.Join(f.cfg.StateDir, filepath.FromSlash(r.RecoveryDir), "scratch-notes.txt")
+		recFile := filepath.Join(f.cfg.StateDir, filepath.FromSlash(r.RecoveryDir), recoveredWorkSubdir, "scratch-notes.txt")
 		if b, err := os.ReadFile(recFile); err != nil || string(b) != "no git repo here\n" {
 			t.Fatalf("recovered loose file = %q (%v)", b, err)
 		}
@@ -477,5 +478,118 @@ func TestAbandonedScopedCleanupTransientEngineErrorIsRetryable(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("retry after Docker recovery failed: %v (res=%+v)", err, res2)
+	}
+}
+
+func TestAbandonedScopedCleanupNeverExecutesGuestGitConfig(t *testing.T) {
+	t.Parallel()
+	f := newFinalRig(t)
+	_, name, _ := CloneURL(startSpec(0).Repo)
+	co := filepath.Join(f.dir, "work", name)
+	initGitCheckout(t, co)
+	writeFile(t, filepath.Join(co, "draft.txt"), "uncheckpointed\n")
+	// Write a valid commit ref so we also verify pure-Go HEAD reading works without running git.
+	wantSHA := strings.Repeat("a", 40)
+	writeFile(t, filepath.Join(co, ".git", "HEAD"), "ref: refs/heads/main\n")
+	writeFile(t, filepath.Join(co, ".git", "refs", "heads", "main"), wantSHA+"\n")
+
+	outside := t.TempDir()
+	marker := filepath.Join(outside, "ran-on-host")
+	hook := filepath.Join(co, "mon.sh")
+	writeFile(t, hook, "#!/bin/sh\ntouch '"+marker+"'\n")
+	if err := os.Chmod(hook, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "-C", co, "config", "core.fsmonitor", "./mon.sh").CombinedOutput(); err != nil {
+		t.Fatalf("git config core.fsmonitor: %v %s", err, out)
+	}
+	if out, err := exec.Command("git", "-C", co, "config", "filter.evil.clean", "./mon.sh").CombinedOutput(); err != nil {
+		t.Fatalf("git config filter.evil.clean: %v %s", err, out)
+	}
+
+	g0 := 0
+	c0, _ := ContainerName(startRun, 0)
+	r, err := f.m.RemoveCommand(t.Context(), RemoveRequest{
+		RunID: startRun, ContainerID: c0, Generation: &g0, Abandoned: true, CommandID: removeCmd1,
+	})
+	if err != nil || !r.RecoveryKept {
+		t.Fatalf("cleanup = (%+v, %v), want RecoveryKept=true", r, err)
+	}
+	if r.RecoveryHead != wantSHA {
+		t.Fatalf("RecoveryHead = %q, want %q", r.RecoveryHead, wantSHA)
+	}
+	if _, serr := os.Stat(marker); !os.IsNotExist(serr) {
+		t.Fatalf("guest-configured git command executed on the host (marker %s exists)", marker)
+	}
+}
+
+func TestAbandonedScopedCleanupEdgeFilenames(t *testing.T) {
+	t.Parallel()
+
+	t.Run("repo checkout named app.clone is preserved", func(t *testing.T) {
+		t.Parallel()
+		f := newFinalRig(t)
+		writeFile(t, filepath.Join(f.dir, "work", "app.clone", ".git", "HEAD"), strings.Repeat("b", 40)+"\n")
+		writeFile(t, filepath.Join(f.dir, "work", "app.clone", "draft.txt"), "APP CLONE WORK\n")
+		g0 := 0
+		c0, _ := ContainerName(startRun, 0)
+		r, err := f.m.RemoveCommand(t.Context(), RemoveRequest{
+			RunID: startRun, ContainerID: c0, Generation: &g0, Abandoned: true, CommandID: removeCmd1,
+		})
+		if err != nil || !r.RecoveryKept {
+			t.Fatalf("app.clone cleanup = (%+v, %v), want RecoveryKept=true", r, err)
+		}
+		got := filepath.Join(f.cfg.StateDir, filepath.FromSlash(r.RecoveryDir), recoveredWorkSubdir, "app.clone", "draft.txt")
+		if b, err := os.ReadFile(got); err != nil || string(b) != "APP CLONE WORK\n" {
+			t.Fatalf("app.clone draft = %q (%v)", b, err)
+		}
+	})
+
+	t.Run("guest recovery.json beside checkout is preserved without colliding with metadata", func(t *testing.T) {
+		t.Parallel()
+		f := newFinalRig(t)
+		_, name, _ := CloneURL(startSpec(0).Repo)
+		initGitCheckout(t, filepath.Join(f.dir, "work", name))
+		writeFile(t, filepath.Join(f.dir, "work", "recovery.json"), "GUEST RECOVERY FILE\n")
+		g0 := 0
+		c0, _ := ContainerName(startRun, 0)
+		r, err := f.m.RemoveCommand(t.Context(), RemoveRequest{
+			RunID: startRun, ContainerID: c0, Generation: &g0, Abandoned: true, CommandID: removeCmd1,
+		})
+		if err != nil || !r.RecoveryKept {
+			t.Fatalf("cleanup = (%+v, %v), want RecoveryKept=true", r, err)
+		}
+		guestFile := filepath.Join(f.cfg.StateDir, filepath.FromSlash(r.RecoveryDir), recoveredWorkSubdir, "recovery.json")
+		if b, err := os.ReadFile(guestFile); err != nil || string(b) != "GUEST RECOVERY FILE\n" {
+			t.Fatalf("guest recovery.json = %q (%v)", b, err)
+		}
+		metaFile := filepath.Join(f.cfg.StateDir, filepath.FromSlash(r.RecoveryDir), recoveryMetaName)
+		if b, err := os.ReadFile(metaFile); err != nil || !strings.Contains(string(b), startRun) {
+			t.Fatalf("metadata recovery.json = %q (%v)", b, err)
+		}
+	})
+
+	for _, tc := range []struct{ name, rel string }{
+		{"only tmp file", "notes.tmp"},
+		{"only guest recovery.json", "recovery.json"},
+		{"guest dot-clone directory", "mine.clone/notes.md"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newFinalRig(t)
+			writeFile(t, filepath.Join(f.dir, "work", filepath.FromSlash(tc.rel)), "EDGE WORK\n")
+			g0 := 0
+			c0, _ := ContainerName(startRun, 0)
+			r, err := f.m.RemoveCommand(t.Context(), RemoveRequest{
+				RunID: startRun, ContainerID: c0, Generation: &g0, Abandoned: true, CommandID: removeCmd1,
+			})
+			if err != nil || !r.RecoveryKept || r.RecoveryDir == "" {
+				t.Fatalf("%s cleanup = (%+v, %v), want RecoveryKept=true", tc.name, r, err)
+			}
+			got := filepath.Join(f.cfg.StateDir, filepath.FromSlash(r.RecoveryDir), recoveredWorkSubdir, filepath.FromSlash(tc.rel))
+			if b, err := os.ReadFile(got); err != nil || string(b) != "EDGE WORK\n" {
+				t.Fatalf("%s recovered file = %q (%v)", tc.name, b, err)
+			}
+		})
 	}
 }
