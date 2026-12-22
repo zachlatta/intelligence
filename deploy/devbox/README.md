@@ -308,15 +308,17 @@ none active), `DEVBOXES_IMAGE_PUBLISHERS`, `DEVBOXES_IMAGE_KEEP`, `DEVBOXES_SERV
   queued runs and pending run proposals) or added on a running box via `POST /api/devboxes/{id}/repos`,
   `/hosts#devboxes`, or `intelligence hosts add-repo <host> <repo> [--dir <path>]` (and re-checked
   with `intelligence hosts verify <host>`). A `ready` box is also asked to clone the repositories of
-  the account's runs still queued on other hosts (up to four a tick, each retried after 5 minutes),
-  since a run moves only to a box that has its repository. These extras are not added to the box's
-  `repos`, so one that fails does not make it unready. A run whose project is still to be found
-  moves only to a box that has the repository its `Repo:` line names, or every one its own host has.
+  the account's runs still queued on other hosts that may go to a box (up to four a tick, each
+  retried after 5 minutes), since a run moves only to a box that has its repository. These extras are
+  not added to the box's `repos`, so one that fails does not make it unready. Only work listed in
+  `devbox_allowed_work` goes to a box by itself, and never a run whose project is still to be found
+  (the README's Burst devboxes and logins).
 - **PDW.** With `DEVBOXES_PDW_ADMIN_TOKEN` set on the server, each box gets its own agent-scope,
   idle-expiring PDW token in its lease sync, written RAM-only and linked from
   `~/.config/pdw/config.json`, rotated by the server and revoked at teardown (`internal/pdwtokens`;
   the README's Subscription broker). Its agents reach PDW (`DEVBOXES_PDW_URL`, else `PDW_URL`)
-  directly: the agent proxy refuses any host that is not a provider's.
+  directly: the agent proxy refuses any host that is not a provider's. Placement does not count on
+  this token: work that needs PDW still stays off boxes.
 - **SSH trust material.** `devbox-install` reports the box's Ed25519 host public key and SHA256
   fingerprint, which Intelligence stores on `devbox_instances` and distributes to enrolled fleet
   hosts over their stream (written to `~/.config/intelligence/devbox_known_hosts` and a managed
@@ -396,7 +398,8 @@ server refuses to start with any other value.
   teardown starts on a box with started V1 runs, the reconciler evacuates them instead of canceling
   outright: it keeps the box in `draining` (holding broker lease revocation and disk wiping) while a
   `devbox_push_branch` command commits any uncommitted work and pushes each run's branch to `origin`
-  within the wipe budget. Once the push succeeds, the run is re-queued on its workflow's home host,
+  within the wipe budget. Once the push succeeds, the run is re-queued on its home host (the
+  permanent host it last came from, else its workflow's),
   preserving its step, worktree branch and any pending reply (the home host fetches `origin/<branch>`,
   recording a `worktree_base_fallback` event if missing, and starts the new orchestrator at the saved
   step with handoff context) with a `moved` event, and then leases are revoked and wiping proceeds.

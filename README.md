@@ -2449,7 +2449,8 @@ transaction as the single approve does, upstream proposals before the ones in th
 depend on them, so one refusal leaves the rest. A proposal that declares secret slots is not
 approved there (its slots are filled on its own approval). It answers `200 {"results": [{"id",
 "status", "message"}]}`, one per ID in the order tried, where `status` is `approved`, `conflict`
-(no longer pending: already decided, expired or stale), `not_found`, `needs_individual` or `error`.
+(no longer pending: already decided, expired or stale; or its run names a burst devbox, whose
+warning is read on its own page), `not_found`, `needs_individual` or `error`.
 No read endpoints are needed: `workflow_proposals` contains the proposer, snapshots, decision,
 expiry and undo record; `workflow_proposal_status` adds `effective_status`, which shows expiry
 and drift immediately. Both are account-isolated and readable through `/api/sql`.
@@ -3743,9 +3744,10 @@ queue for a run on host auto, `replace` after a long wait, below, `burst` onto a
 other login of the account's. So the system puts a run on one only when its workflow is listed in
 `devbox_allowed_work` for the GitHub repository of every directory it works in, matched by the origin
 the account's hosts report. A scheduled run never qualifies, nor does one that retries or continues a
-scheduled run, or one whose project is not chosen yet; whatever is not listed waits for its own host. The
-first entry is Factory Task on Intelligence's own repository. The owner changes the list under **Work allowed on devboxes** on
-`/hosts#devboxes` (`POST /api/devbox/allowed-work`); nothing is guessed from a task's text.
+scheduled run, or one whose project is not chosen yet; whatever is not listed waits for its own
+host. The first entry is Factory Task on Intelligence's own repository. The owner changes the list
+under **Work allowed on devboxes** on `/hosts#devboxes` (`POST /api/devbox/allowed-work`); nothing is
+guessed from a task's text.
 
 - One rule (the SQL function `devbox_allows`) decides every way in: host `auto` for a new run, a
   released one and a move to `auto`; re-placing after a long wait and moving to a ready box; retries,
@@ -3755,7 +3757,9 @@ first entry is Factory Task on Intelligence's own repository. The owner changes 
 - Demand and clones follow it too: a box is proposed only for queued runs it could take, naming only their
   repositories, and a ready box clones only for them. A clone gives a run no access.
 - A person may still put a run on a box by name. Launching (`POST /api/workflow-runs`), moving and
-  approving there answer 409 with what the box lacks until the request says `"acceptNoLogins": true`; the pages show the warning beside the choice and send it.
+  approving there answer 409 with what the box lacks until the request says `"acceptNoLogins": true`;
+  the pages show the warning beside the choice and send it. An agent token cannot accept it, so only
+  the owner approves such a run.
   A proposal naming a box carries the warning in its answer (`"warning"`, which `intelligence workflow
   propose` prints). A schedule may not name a box: refused when made, changed or fired.
 - **A missing login sends the run home, once.** A run on a box that asks for a credential, or fails
@@ -7699,7 +7703,8 @@ Probe (in `/etc/intelligence/probe.env`, written by `deploy/install-probe`):
   a devbox hits its hard-lifetime or spend cap with started V1 runs, the reconciler does not cancel
   them outright: it holds broker lease revocation and disk wiping while a `devbox_push_branch`
   command commits any uncommitted work and pushes each run's work branch to `origin` within the
-  wipe budget. Once the push succeeds, the run is re-queued on its workflow's home host keeping its
+  wipe budget. Once the push succeeds, the run is re-queued on its home host (the permanent
+  host it last came from, else its workflow's) keeping its
   step, worktree branch and any pending reply (the home host fetches `origin/<branch>`, recording a
   `worktree_base_fallback` event if missing, and starts the new orchestrator at the saved step with
   handoff context) with a `moved` event; if the push fails or times out within the wipe budget, the

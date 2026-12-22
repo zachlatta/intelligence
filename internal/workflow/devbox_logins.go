@@ -24,7 +24,7 @@ func DevboxNoLogins(host string) string {
 
 // unwarned refuses host, a burst devbox, named without WithDevboxAccepted.
 func unwarned(host string) error {
-	return conflict("%s To use it anyway, confirm that you read this (acceptNoLogins).", DevboxNoLogins(host))
+	return conflict("%s Only the account's owner can use it anyway, by confirming that they read this (acceptNoLogins).", DevboxNoLogins(host))
 }
 
 type (

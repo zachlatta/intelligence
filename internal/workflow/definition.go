@@ -463,7 +463,7 @@ type Vars struct {
 	ReplyThread              *ReplyThread // where the run's last step replies, if it came from a proposal another run answered
 	StartStep                int          // step index to resume at (0 for new runs, preserved step for rescheduled runs)
 	OnDevbox                 bool         // the run is on a burst devbox, which has none of the account's logins
-	ResumeContext            string       // optional handoff context when resuming a run moved off an expiring devbox
+	ResumeContext            string       // optional handoff context when resuming a run moved off a devbox
 }
 
 func (v Vars) fill(s string) string {

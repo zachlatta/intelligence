@@ -1062,7 +1062,8 @@ func defaultProposalReposTx(ctx context.Context, tx pgx.Tx, accountID int64, run
 	return queuedWorkRepos(ctx, tx, accountID, runIDs, true, now)
 }
 
-// queuedWorkRepos is defaultProposalReposTx, with the pending run proposals only when asked.
+// queuedWorkRepos is defaultProposalReposTx, with the pending run proposals only when asked. runIDs
+// are queuedRuns', so each has its repository chosen.
 func queuedWorkRepos(ctx context.Context, tx queryRunner, accountID int64, runIDs []string, proposals bool, now time.Time) ([]RepoSpec, error) {
 	byHostDir := map[string]string{}
 	byDir := map[string]string{}
@@ -1125,7 +1126,7 @@ func queuedWorkRepos(ctx context.Context, tx queryRunner, accountID int64, runID
 	}
 
 	if len(runIDs) > 0 {
-		rows, err := tx.Query(ctx, `SELECT coalesce(r.host, ''), coalesce(r.requested_repo, ''), coalesce(r.repo, ''), coalesce(r.input, ''),
+		rows, err := tx.Query(ctx, `SELECT coalesce(r.host, ''), coalesce(r.requested_repo, ''), coalesce(r.repo, ''),
 			coalesce(CASE WHEN v.definition->'project'->>'mode' = 'fixed' THEN v.definition->'project'->>'directory' ELSE '' END, '')
 			FROM workflow_runs r
 			LEFT JOIN workflow_versions v ON v.workflow_id = r.workflow_id AND v.version = r.version
@@ -1135,21 +1136,12 @@ func queuedWorkRepos(ctx context.Context, tx queryRunner, accountID int64, runID
 			return nil, err
 		}
 		for rows.Next() {
-			var host, reqRepo, repo, input, fixedDir string
-			if err := rows.Scan(&host, &reqRepo, &repo, &input, &fixedDir); err != nil {
+			var host, reqRepo, repo, fixedDir string
+			if err := rows.Scan(&host, &reqRepo, &repo, &fixedDir); err != nil {
 				rows.Close()
 				return nil, err
 			}
-			switch {
-			case reqRepo != "":
-				addCandidate(host, reqRepo)
-			case repo != "":
-				addCandidate(host, repo)
-			case fixedDir != "":
-				addCandidate(host, fixedDir)
-			default:
-				addCandidate(host, extractInputRepoPrefix(input))
-			}
+			addCandidate(host, cmp.Or(reqRepo, repo, fixedDir))
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {

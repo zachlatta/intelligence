@@ -64,7 +64,8 @@ type approveProposalsBatchRequest struct {
 }
 
 // approveProposalsBatchResult is one proposal's outcome: "approved", "conflict" (no longer
-// pending: already decided, expired or stale), "not_found", "needs_individual" (it declares
+// pending: already decided, expired or stale; or its run names a burst devbox, whose warning is read
+// on its own page), "not_found", "needs_individual" (it declares
 // secret slots, filled one proposal at a time) or "error".
 type approveProposalsBatchResult struct {
 	ID      string `json:"id"`

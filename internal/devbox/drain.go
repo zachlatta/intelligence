@@ -22,7 +22,7 @@ const (
 )
 
 // cloneQueuedRepos has every ready box clone the repositories of the account's runs still queued on
-// other hosts. A run moves only to a box that reports its repository (workflow.replaceQueued), and
+// other hosts that a box may take (Detector.queuedRuns). Such a run moves only to a box that reports its repository (workflow.replaceQueued), and
 // a box's own list was fixed when it was proposed, so without this a box drains only the queue of
 // the minute it was proposed in. The clones are extras: they are not added to the box's repos, so
 // one that fails never makes the box unready.

@@ -422,9 +422,9 @@ func (e *Engine) moveRunHost(ctx context.Context, tx pgx.Tx, r run, to, kind, re
 }
 
 // MoveRunHost moves account's queued run to host to ("auto": to whichever eligible host has room,
-// and from then on wherever the queue finds room; a burst devbox by name only WithDevboxAccepted), in place: the same run, the same approval, its
-// place on its old host's queue released in the same transaction. A run that has started is never
-// moved. It returns what happened, in words.
+// and from then on wherever the queue finds room; a burst devbox by name only WithDevboxAccepted),
+// in place: the same run, the same approval, its place on its old host's queue released in the same
+// transaction. A run that has started is never moved. It returns what happened, in words.
 func (e *Engine) MoveRunHost(ctx context.Context, account int64, runID, to string) (string, error) {
 	to = strings.TrimSpace(to)
 	if !uuidRe.MatchString(runID) {
@@ -575,8 +575,9 @@ func moverWords(ctx context.Context) string {
 
 // replaceQueued re-places queued runs that have not started on another eligible host with room:
 // runs for host auto whenever theirs has none, runs on a non-ephemeral host immediately onto any
-// ready ephemeral burst host that they may use (devbox_logins.go), reports the repository and has room, and runs on a named host
-// once, after waiting there longer than Limits.ReplaceAfter. Running runs are never moved.
+// ready ephemeral burst host that they may use (devbox_logins.go), reports the repository and has
+// room, and runs on a named host once, after waiting there longer than Limits.ReplaceAfter. Running
+// runs are never moved.
 func (e *Engine) replaceQueued(ctx context.Context) error {
 	wait := e.Limits.ReplaceAfter
 	now := e.Now()

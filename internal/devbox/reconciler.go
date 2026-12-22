@@ -73,7 +73,7 @@ type RunCanceler interface {
 	CancelWithReason(ctx context.Context, account int64, runID, reason string) error
 }
 
-// RunEvacuator moves a started V1 workflow run off an expiring devbox back to its workflow's
+// RunEvacuator moves a started V1 workflow run off an expiring devbox back to its
 // home host, keeping its step and worktree branch (satisfied by *workflow.Engine).
 type RunEvacuator interface {
 	EvacuateFromDevbox(ctx context.Context, account int64, runID, reason string) error

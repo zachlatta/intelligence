@@ -14,9 +14,9 @@ import (
 	"github.com/zachlatta/intelligence/internal/hostclient"
 )
 
-// EvacuateFromDevbox moves a started V1 (paseo) run off an expiring devbox back to its workflow's
-// home host, asking the run's orchestrator to push its work branch before teardown and re-queuing
-// the run on its home host while preserving its step and worktree branch. Returns an error if no
+// EvacuateFromDevbox moves a started V1 (paseo) run off a devbox that is expiring, or lacks a login
+// the run needs (devbox_return.go), back to its home host (resolveHomeHost): re-queued there with
+// its step and worktree branch, which the caller has had the box push. Returns an error if no
 // non-ephemeral home host is available or if the run is not a V1 run, so the caller can fall back
 // to canceling the run.
 func (e *Engine) EvacuateFromDevbox(ctx context.Context, account int64, runID, reason string) error {
@@ -65,8 +65,8 @@ func (e *Engine) EvacuateFromDevbox(ctx context.Context, account int64, runID, r
 		}
 
 		now := e.Now()
-		// Cancel any active agent on the expiring devbox cleanly (branch push has already been
-		// confirmed by the reconciler's devbox_push_branch command before evacuation).
+		// Cancel any active agent on the devbox cleanly (the caller's devbox_push_branch command has
+		// ended before evacuation).
 		for _, agent := range []string{r.Orchestrator, r.ProjectAgent} {
 			if agent != "" {
 				args, _ := json.Marshal(hostclient.AgentArgs{AgentID: agent})
