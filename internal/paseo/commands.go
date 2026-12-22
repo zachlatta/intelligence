@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/netip"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 )
@@ -141,7 +142,8 @@ func CheckEnv(env map[string]string) error {
 
 // gatewayRelayCredential reports whether k=v is the gateway relay's placeholder credential: the
 // exact GatewayRelayPlaceholder as ANTHROPIC_AUTH_TOKEN, beside an ANTHROPIC_BASE_URL that is the
-// relay's /anthropic route on a loopback address and port, as hostclient.GatewayAgentEnv sets it.
+// relay's /anthropic route on a loopback address and port, as hostclient.GatewayAgentEnv sets it
+// (or a bot's /bot/<botID>/anthropic route, as a bot turn's agent gets it).
 func gatewayRelayCredential(env map[string]string, k, v string) bool {
 	if !strings.EqualFold(k, "ANTHROPIC_AUTH_TOKEN") || v != GatewayRelayPlaceholder {
 		return false
@@ -159,15 +161,24 @@ func gatewayRelayCredential(env map[string]string, k, v string) bool {
 	return found
 }
 
-// gatewayRelayBaseURL reports whether base is http://<loopback address>:<port>/anthropic.
+// gatewayRelayBaseURL reports whether base is http://<loopback address>:<port>/anthropic, or
+// the relay's route for one bot, http://<loopback address>:<port>/bot/<botID>/anthropic, with
+// botID a lower-case UUID as the relay takes it (gatewayrelay's botPathRe).
 func gatewayRelayBaseURL(base string) bool {
 	u, err := url.Parse(base)
-	if err != nil || u.Scheme != "http" || u.User != nil || u.Path != "/anthropic" || u.RawPath != "" ||
+	if err != nil || u.Scheme != "http" || u.User != nil || !gatewayRelayPath(u.Path) || u.RawPath != "" ||
 		u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" {
 		return false
 	}
 	ap, err := netip.ParseAddrPort(u.Host)
 	return err == nil && ap.Addr().IsLoopback() && ap.Port() != 0
+}
+
+var relayBotPathRe = regexp.MustCompile(`^/bot/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/anthropic$`)
+
+// gatewayRelayPath reports whether p is the relay's /anthropic route, plain or a bot's.
+func gatewayRelayPath(p string) bool {
+	return p == "/anthropic" || relayBotPathRe.MatchString(p)
 }
 
 func (c *Client) CreateAgent(ctx context.Context, a CreateAgent) (Agent, error) {

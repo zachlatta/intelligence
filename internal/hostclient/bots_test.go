@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/zachlatta/intelligence/internal/attachment"
+	"github.com/zachlatta/intelligence/internal/paseo"
 	"github.com/zachlatta/intelligence/internal/paseo/paseotest"
 )
 
@@ -139,6 +140,51 @@ func TestBotTurnStartMaterializesAnIsolatedDirectoryAndStartsAnAgent(t *testing.
 	labels := ag[0]["labels"].(map[string]any)
 	if labels["intelligence.bot"] != testBotID || labels["intelligence.bot-turn"] != testTurnID {
 		t.Fatalf("labels = %v", labels)
+	}
+}
+
+// On a host in gateway mode, a bot turn's agent reaches the loopback relay through its bot's
+// route (so its traffic is attributed to the turn) with the relay's placeholder as its credential,
+// which Paseo must accept as it does on the relay's plain /anthropic route.
+func TestBotTurnStartInGatewayModePointsTheAgentAtItsBotsRelayRoute(t *testing.T) {
+	t.Parallel()
+	d := daemon(t)
+	env, err := GatewayAgentEnv("127.0.0.1:13128", "https://intelligence.example.com", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := &Watcher{
+		Dial: func(ctx context.Context) (*paseo.Client, error) {
+			return paseo.Dial(ctx, paseo.Target{URL: d.URL(), Token: tok, ClientID: "test"})
+		},
+		RetryEvery: 50 * time.Millisecond, TurnPoll: 20 * time.Millisecond,
+		BotsDir: filepath.Join(t.TempDir(), "bots"), AgentEnv: env, GatewayRelayAddr: "127.0.0.1:13128",
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go w.Run(ctx)
+	eventually(t, w, "connected", func(s PaseoStatus) bool { return s.Connected })
+
+	res, err := execute(t, w, BotTurnStartKind, botStartArgs(t, map[string]string{"MEMORY.md": "# Memory\n"}, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.AgentID == "" {
+		t.Fatalf("result = %+v", res)
+	}
+	ag := d.Requests("agent.create.request")
+	if len(ag) != 1 {
+		t.Fatalf("agent creates = %d", len(ag))
+	}
+	got, _ := ag[0]["env"].(map[string]any)
+	if want := "http://127.0.0.1:13128/bot/" + testBotID + "/anthropic"; got["ANTHROPIC_BASE_URL"] != want {
+		t.Errorf("ANTHROPIC_BASE_URL = %v, want %s", got["ANTHROPIC_BASE_URL"], want)
+	}
+	if got["ANTHROPIC_AUTH_TOKEN"] != GatewayRelayPlaceholder {
+		t.Errorf("ANTHROPIC_AUTH_TOKEN = %v, want the relay placeholder", got["ANTHROPIC_AUTH_TOKEN"])
+	}
+	if env["ANTHROPIC_BASE_URL"] != "http://127.0.0.1:13128/anthropic" {
+		t.Errorf("AgentEnv was changed: %v", env)
 	}
 }
 

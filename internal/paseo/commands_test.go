@@ -252,7 +252,9 @@ func TestCheckEnvAllowsTheGatewayRelayPlaceholderOnly(t *testing.T) {
 		}
 		return env
 	}
-	for _, base := range []string{"http://127.0.0.1:13128/anthropic", "http://127.0.0.2:9/anthropic", "http://[::1]:13128/anthropic"} {
+	for _, base := range []string{"http://127.0.0.1:13128/anthropic", "http://127.0.0.2:9/anthropic", "http://[::1]:13128/anthropic",
+		// a bot turn's agent reaches the relay through its bot's route, which attributes the traffic
+		"http://127.0.0.1:13128/bot/11111111-2222-4333-8444-555555555555/anthropic"} {
 		if err := CheckEnv(relay(base, GatewayRelayPlaceholder)); err != nil {
 			t.Errorf("placeholder with ANTHROPIC_BASE_URL %q: %v", base, err)
 		}
@@ -270,7 +272,17 @@ func TestCheckEnvAllowsTheGatewayRelayPlaceholderOnly(t *testing.T) {
 		"http://192.0.2.1:13128/anthropic", "http://0.0.0.0:13128/anthropic", "https://api.anthropic.com", "http://127.0.0.1/anthropic",
 		"http://127.0.0.1:0/anthropic", "http://127.0.0.1:13128", "http://127.0.0.1:13128/", "http://127.0.0.1:13128/anthropic/v1",
 		"http://u:p@127.0.0.1:13128/anthropic", "http://127.0.0.1:13128/anthropic?x=1", "http://127.0.0.1:13128/anthropic#f",
-		"http://127.0.0.1.example.com:13128/anthropic", "127.0.0.1:13128/anthropic"} {
+		"http://127.0.0.1.example.com:13128/anthropic", "127.0.0.1:13128/anthropic",
+		"http://127.0.0.1:13128/bot//anthropic", "http://127.0.0.1:13128/bot/x/anthropic", "http://127.0.0.1:13128/bot/anthropic",
+		"http://127.0.0.1:13128/bot/11111111-2222-4333-8444-55555555555/anthropic",
+		"http://127.0.0.1:13128/bot/11111111-2222-4333-8444-555555555555/anthropic/v1",
+		"http://127.0.0.1:13128/bot/11111111-2222-4333-8444-555555555555/x/anthropic",
+		"http://127.0.0.1:13128/bot/11111111-2222-4333-8444-555555555555",
+		"http://127.0.0.1:13128/bot/11111111-2222-4333-8444-555555555555/",
+		"http://127.0.0.1:13128/bot/11111111-2222-4333-8444-55555555555A/anthropic",
+		"http://127.0.0.1:13128/bot/11111111-2222-4333-8444-555555555555/../anthropic",
+		"http://127.0.0.1:13128/bot/11111111%2D2222-4333-8444-555555555555/anthropic",
+		"http://192.0.2.1:13128/bot/11111111-2222-4333-8444-555555555555/anthropic"} {
 		if err := CheckEnv(relay(base, GatewayRelayPlaceholder)); err == nil {
 			t.Errorf("placeholder with ANTHROPIC_BASE_URL %q allowed; want only the loopback relay", base)
 		}
