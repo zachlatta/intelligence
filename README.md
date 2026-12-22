@@ -6053,39 +6053,51 @@ Signing in still happens on the host (an OAuth link to open and a code to paste)
 
 ### Silent hosts
 
-When a host stops reporting while workflow runs depend on it, Intelligence says so, once.
+When a host stops reporting, Intelligence says so, once.
 `internal/hostwatch` checks every minute (one server instance at a time, under a Postgres advisory
 lock). A host is silent when the server has not heard from it (`hosts.last_seen`: a report or a
 ping on its stream) for 10 minutes, counted from no earlier than the server's own start, so a server
-that was down itself does not alert on every host. A silent host with active runs (`queued`,
-`finding_project`, `starting`, `running`, `waiting` or `stalled`) gets one row in
-`host_silence_alerts`: when it was last heard from, the runs it holds up by kind, and the OOM kills
+that was down itself does not alert on every host. A silent host gets one row in
+`host_silence_alerts`: when it was last heard from, the active runs it holds up by kind (`queued`,
+`finding_project`, `starting`, `running`, `waiting`, `parked_signoff` or `stalled`; there may be
+none), the bots pinned to it (`pinned_bots`, from `bots.host`), and the OOM kills
 its probe last recorded (`oom_kills`: those in the hour up to its latest, however old, since a
-wedged host's probe often cannot upload until it is back). A host with no active runs never
-alerts, nor does one that comes and goes (`hosts.intermittent`, above): its sleep is expected;
-nor does an archived host (`hosts.archived_at`, Archived hosts above).
+wedged host's probe often cannot upload until it is back). Hosts that go away on purpose never
+alert: one that comes and goes (`hosts.intermittent`, above), an archived one (`hosts.archived_at`,
+Archived hosts above), an ephemeral devbox (`hosts.ephemeral`) and a draining host
+(`hosts.draining`). Nor does a host with no active runs that was last heard from over 24 hours ago
+(`hostwatch.GoneAfter`): it is long gone, not newly silent.
 There is one open row per host (a unique index), so the alert never repeats while the host stays
 down, on any instance or after a restart. When the host is heard from again the row
 gets `recovered_at`.
 
 A host can also keep reporting while its Paseo daemon is disconnected, so it is not silent, yet no
 run can start or move there. Its reports record since when (`hosts.disconnected_since`, the first
-report saying the daemon is not connected; NULL once connected). A host with active runs whose
-daemon has been disconnected for the same 10 minutes, while it still reports, gets a row of kind
+report saying the daemon is not connected; NULL once connected). A host (by the same rules, and
+not a container-only one, which has no daemon) whose daemon has been disconnected for the same 10 minutes, while it still reports, gets a row of kind
 `daemon` (`host_silence_alerts.kind`; silent ones are `silent`), whose `last_seen` is when the daemon
-disconnected, with the same phone notification and Web Push ("'s Paseo daemon is disconnected",
+disconnected, with the same feed row, phone notification and Web Push ("'s Paseo daemon is disconnected",
 tag `host-daemon-<host>`) and one more when it reconnects (`recovered_at` is when the check saw
 it connected). One open row per host and kind. A silent host's alert covers its daemon too, and the
 red note below shows silent hosts only. Start retries of runs that have started no agent wait for
 such a host to reconnect, up to `workflow.ReconnectWaitLimit` (see start retries, above).
 
-- **On the phone.** With `PDW_NOTIFY_KEY` set, each alert on a host of `PDW_INTELLIGENCE_ACCOUNT`'s
+- **In the notification feed.** The transaction that opens or closes an alert also writes one
+  `notification_events` row for the host's account (kind `host_alert`, then `host_recovered`), which
+  the Android app shows from its own connection to Intelligence. It is exactly one row each
+  (`alert_event_id`, `recovery_event_id`), committed before PDW or Web Push is called, so it arrives
+  when PDW is down with the host. It links to `/bots`: the bots-only Android app drops any notice
+  that is not a bot's and does not link there.
+- **Through PDW.** With `PDW_NOTIFY_KEY` set, each alert on a host of `PDW_INTELLIGENCE_ACCOUNT`'s
   sends one push through PDW's `notify` tool (`POST <PDW_URL>/api/tools/notify`,
   time-sensitive, thread `intelligence-hosts`): the host, how long it has been silent, the runs it
-  holds up and the OOM kills. Recovery sends one more ("is reporting again", with how long it was
-  away), only if the alert went out. A send that fails, or that PDW reports reached no device, keeps its error (`alert_error`,
-  `recovery_error`) and is retried each minute, up to 10 times. The text sent is kept
-  (`alert_text`, `recovery_text`). No email.
+  holds up, its bots and the OOM kills. Recovery sends one more ("is reporting again", with how long
+  it was away). A send that fails, or that PDW reports reached no device, keeps its error
+  (`alert_error`, `recovery_error`) and is retried (`next_attempt_at`) after 1 minute, then 2, 4, 8,
+  16 and every 30, until PDW takes it, the host recovers or it is archived. When the host recovers
+  before PDW took the alert, PDW gets one message covering both (`alert_sent_at` stays NULL),
+  tried for up to 24 hours after the recovery. The text sent is kept (`alert_text`,
+  `recovery_text`). No email. A phone with both the Android app and PDW's notifications shows both.
 - **In the interface.** Every page loads `hostalerts.js`, which reads `host_silence_current` (each
   open alert, with the host's live silence and active runs) through `/api/sql` and shows a red note
   under the top bar for each, with whether the phone notification went out. It goes when the host
@@ -6695,7 +6707,7 @@ origin (another site's request is refused with 403), and those with a body must 
 - `GET /logins.js`: loaded by every page with its stylesheet: the note under the top bar for each
   broken or soon-ending login (`login_alerts`), and the Plans page's interrupted agents.
 - `GET /hostalerts.js`: loaded by every page with its stylesheet: the red note under the top bar
-  for each host with active runs that stopped reporting (`host_silence_current`; Silent hosts).
+  for each host that stopped reporting (`host_silence_current`; Silent hosts).
 - `GET /pageload.js`: loaded by every page with its stylesheet. On a signed-in page, after its load
   event, it reads the page's navigation timing (`performance.getEntriesByType('navigation')`) and
   posts it once to `POST /api/page-loads` (`fetch` with `keepalive`), with the page's path but not
@@ -7228,10 +7240,10 @@ Set all three server variables to enable polling:
 Unset all three to disable polling. Removing configuration preserves cursors and receipts.
 
 `PDW_NOTIFY_KEY` is optional: a PDW access token whose scope reaches its tools API (an agent
-token), for the phone notification when a host of `PDW_INTELLIGENCE_ACCOUNT`'s with active runs
+token), for the phone notification when a host of `PDW_INTELLIGENCE_ACCOUNT`'s
 stops reporting (Silent hosts, above), and when one of its email or voice memo runs fails (Failed
 run alerts, above). It needs `PDW_URL` and `PDW_INTELLIGENCE_ACCOUNT`. Unset, silent hosts show
-only as a banner and failed runs only on their pages. `NOTIFY_TIME_ZONE` (default `America/New_York`) is the zone the
+only in the notification feed and as a banner, and failed runs only on their pages. `NOTIFY_TIME_ZONE` (default `America/New_York`) is the zone the
 notification gives times in.
 
 `VOICE_MEMO_POLL_INTERVAL` is optional: a Go duration, default `1s`, minimum `1s`.

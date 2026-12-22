@@ -25,12 +25,12 @@ func TestDisconnectedDaemonWithRunsAlertsOnceAndRecoversOnce(t *testing.T) {
 	// at now, box-busy reports: still up, its daemon disconnected since t0
 	report := func() {
 		t.Helper()
-		f.exec(`UPDATE hosts SET last_seen = $1 WHERE name IN ('box-busy', 'box-idle')`, now)
+		f.exec(`UPDATE hosts SET last_seen = $1 WHERE name = 'box-busy'`, now)
 		if err := w.Check(ctx); err != nil {
 			t.Fatal(err)
 		}
 	}
-	f.exec(`UPDATE hosts SET connected = false, disconnected_since = $1 WHERE name IN ('box-busy', 'box-idle')`, t0)
+	f.exec(`UPDATE hosts SET connected = false, disconnected_since = $1 WHERE name = 'box-busy'`, t0)
 
 	for _, d := range []time.Duration{time.Minute, 9 * time.Minute} {
 		now = t0.Add(d)
@@ -55,7 +55,7 @@ func TestDisconnectedDaemonWithRunsAlertsOnceAndRecoversOnce(t *testing.T) {
 			t.Errorf("body %q lacks %q", a.Body, want)
 		}
 	}
-	// it stays disconnected: no repeat; box-idle (no runs) never alerts
+	// it stays disconnected: no repeat
 	for _, d := range []time.Duration{20 * time.Minute, 50 * time.Minute} {
 		now = t0.Add(d)
 		report()

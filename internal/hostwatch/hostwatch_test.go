@@ -60,7 +60,9 @@ func setup(t *testing.T) *fixture {
 	if err := d.Owner.QueryRow(ctx, `SELECT a.username FROM accounts a JOIN host_keys k ON k.account_id = a.id WHERE k.host = 'box-busy'`).Scan(&f.user); err != nil {
 		t.Fatal(err)
 	}
-	// box-idle belongs to the same account, so only its lack of runs keeps it quiet
+	// box-idle belongs to the same account, holds no runs and keeps reporting (idle_test.go has the idle
+	// hosts that go silent)
+	f.exec(`UPDATE hosts SET last_seen = $1 WHERE name = 'box-idle'`, t0.Add(30*24*time.Hour))
 	f.exec(`UPDATE host_keys SET account_id = (SELECT account_id FROM host_keys WHERE host = 'box-busy') WHERE host = 'box-idle'`)
 	if err := d.Owner.QueryRow(ctx, `INSERT INTO workflows (account_id, name, version, created_at, updated_at)
 		SELECT account_id, 'Task', 1, now(), now() FROM host_keys WHERE host = 'box-busy' RETURNING id`).Scan(&f.flow); err != nil {
@@ -135,7 +137,7 @@ func TestSilentHostWithRunsAlertsOnceAndRecoversOnce(t *testing.T) {
 		t.Errorf("body %q names an OOM kill from hours before", a.Body)
 	}
 
-	// it stays down: no repeat, however long, and box-idle (silent too, no runs) never alerts
+	// it stays down: no repeat, however long, and box-idle (still reporting) never alerts
 	for _, d := range []time.Duration{11 * time.Minute, 30 * time.Minute, 3 * time.Hour} {
 		now = t0.Add(d)
 		check()
@@ -145,7 +147,7 @@ func TestSilentHostWithRunsAlertsOnceAndRecoversOnce(t *testing.T) {
 	}
 	var open int
 	if err := f.d.Owner.QueryRow(ctx, `SELECT count(*) FROM host_silence_alerts WHERE host = 'box-idle'`).Scan(&open); err != nil || open != 0 {
-		t.Fatalf("idle host alerts: %d %v", open, err)
+		t.Fatalf("a reporting host alerts: %d %v", open, err)
 	}
 
 	// a second server instance (or a restart) sees the alert in Postgres and does not repeat it
@@ -439,7 +441,7 @@ func TestAnArchivedHostDoesNotAlert(t *testing.T) {
 	t.Parallel()
 	f := setup(t)
 	f.exec(`INSERT INTO host_silence_alerts (host, last_seen, opened_at, active_runs, notify) VALUES ('box-idle', $1, $1, 1, false)`, t0)
-	f.exec(`UPDATE hosts SET archived_at = $1 WHERE name IN ('box-busy', 'box-idle')`, t0)
+	f.exec(`UPDATE hosts SET archived_at = $1, last_seen = $1 WHERE name IN ('box-busy', 'box-idle')`, t0)
 	rec := &recorder{}
 	now := t0.Add(3 * time.Hour)
 	if err := f.watcher(rec, &now).Check(context.Background()); err != nil {

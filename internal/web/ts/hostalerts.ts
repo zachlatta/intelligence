@@ -1,5 +1,5 @@
 // Silent hosts: every page loads this with its stylesheet. It reads host_silence_current through the
-// read-only SQL API: each host with active workflow runs that has not reported for 10 minutes
+// read-only SQL API: each host that has not reported for 10 minutes
 // (internal/hostwatch). Each shows as a red note under the top bar: which host, for how long, how
 // many runs wait on it, the last OOM kills its probe recorded, and whether the phone
 // notification went out. The note goes when the host reports again.

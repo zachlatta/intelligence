@@ -150,12 +150,12 @@ func TestAndroidStreamClientSuppressesAndroidWebPushOnly(t *testing.T) {
 		t.Fatalf("UpsertStreamClient: %v", err)
 	}
 
-	// Non-streamed alert (e.g. hostwatch / account Web Push test): SuppressAndroidBrowserIfSSE=false
+	// Alert that would rather repeat than be missed (hostwatch): SuppressAndroidBrowserIfSSE=false
 	// MUST still deliver to Android Chrome Web Push even while the Android SSE client is connected.
 	plainMsg := webpush.Message{Title: "Host silent", Body: "build-box stopped reporting", URL: "/resources", Tag: "host-silent"}
 	sent, _, err := store.SendAccount(ctx, a1.ID, plainMsg)
 	if err != nil || sent != 3 {
-		t.Fatalf("SendAccount non-streamed alert while Android SSE active: sent=%d err=%v, want 3", sent, err)
+		t.Fatalf("SendAccount unsuppressed alert while Android SSE active: sent=%d err=%v, want 3", sent, err)
 	}
 	mu.Lock()
 	hitPaths = nil
