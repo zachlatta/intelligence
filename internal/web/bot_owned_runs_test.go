@@ -352,7 +352,7 @@ func TestBotOwnedRunSafetyFallbacks(t *testing.T) {
 	t.Run("waited_more_than_12_hours", func(t *testing.T) {
 		t.Parallel()
 		var mu sync.Mutex
-		now := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+		now := time.Now().UTC() // real: the rows below are backdated from Postgres now()
 		clock := func() time.Time {
 			mu.Lock()
 			defer mu.Unlock()
