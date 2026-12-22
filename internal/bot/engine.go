@@ -32,7 +32,7 @@ const (
 	startTTL         = 10 * time.Minute
 	collectTTL       = 10 * time.Minute
 	gateTTL          = 5 * time.Minute
-	defaultSettle    = time.Second      // an answered agent stays idle this long before its turn is reconciled (0 once it replied)
+	defaultSettle    = time.Second      // an agent stays idle this long before its turn is reconciled, so a trailing transcript entry arrives
 	steerGrace       = 10 * time.Second // an agent that got a steered follow-up has this long to pick it up before its turn may end
 	steerTTL         = 2 * time.Minute  // a steered follow-up's send_message lives this long
 	idlePoll         = 2 * time.Second  // how soon a pass looks again at an idle agent whose answer has not arrived
@@ -298,7 +298,7 @@ type Engine struct {
 	Paseo       TurnLauncher   // runtime paseo; NewEngine sets PaseoLauncher
 	Container   TurnLauncher   // runtime container (phase 4); nil refuses with ErrContainerV2
 	Models      ModelSuggester // chooses a model group's model for a turn; nil runs only fixed models
-	Settle      time.Duration  // default 1s (an explicit reply, quiet or done settles at once)
+	Settle      time.Duration  // default 1s (gives a trailing transcript entry time to arrive before finalizing)
 	TurnTimeout time.Duration  // default 2h
 	Logf        func(format string, a ...any)
 	// Changes, when set, wakes Run when a host its turns run on reports (an agent went idle), not
@@ -1188,13 +1188,9 @@ func (e *Engine) reconcileOne(ctx context.Context, x running, now time.Time) err
 		e.wakeIn(idlePoll) // its answer may be in a transcript still on its way
 		return nil
 	}
-	// Wait Settle after the agent goes idle so a trailing transcript entry — including a provider
-	// error — has time to arrive before finalizing. A turn that already replied/kept quiet and
-	// already has a transcript entry settles at once.
+	// Wait Settle after the agent goes idle (even if it already replied or went quiet) so a
+	// trailing transcript entry — including a provider error — has time to arrive before finalizing.
 	settle := e.settle()
-	if (x.replied || x.outcome != "") && x.answered {
-		settle = 0
-	}
 	switch {
 	case settle > 0 && x.idleSince == nil:
 		e.wakeIn(settle)

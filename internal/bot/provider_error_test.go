@@ -673,3 +673,42 @@ func TestGoalPausedInQuietHoursAlertsAfterQuietHours(t *testing.T) {
 		t.Fatalf("alerts after quiet hours = %d, want 1", n)
 	}
 }
+
+// M2 (Pass 3): Even when the agent wrote assistant text before replying (making answered=true),
+// the engine still waits the 1s settle window so a provider error arriving shortly after idle
+// fails the turn and queues a retry.
+func TestEngineTextBeforeReplyThenDelayedProviderError(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	b := f.bot(f.ann, "helper")
+	m, err := f.s.PostMessage(f.ctx, f.ann, owner, b.Slug, "", "Check status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.pass()
+	starts := f.commands(hostclient.BotTurnStartKind)
+	f.finish(starts[0].ID, hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-1", AgentID: "agent-1"}, "")
+	// Assistant text written before replying.
+	f.agent("agent-1", "running", 1, "Let me check that for you.")
+	if _, err := f.s.Reply(f.ctx, f.ann, "host-1", m.TurnID, "On it, checking now."); err != nil {
+		t.Fatal(err)
+	}
+	// Agent goes idle before the trailing error entry syncs.
+	f.agent("agent-1", "idle", 0, "")
+	f.pass()
+	if t1, _ := f.turn(m.TurnID); t1.Status != TurnRunning {
+		t.Fatalf("turn1 status before settle = %s, want running", t1.Status)
+	}
+	// Error arrives 500ms later, then settle completes.
+	f.clock.Add(500 * time.Millisecond)
+	f.agent("agent-1", "idle", 2, "API Error: Connection lost mid-response. The response above may be incomplete.")
+	f.clock.Add(time.Second)
+	f.pass()
+	t1, _ := f.turn(m.TurnID)
+	if t1.Status != TurnFailed || !strings.Contains(t1.Error, "Connection lost mid-response") {
+		t.Fatalf("turn1 = %+v; want failed with Connection lost mid-response", t1)
+	}
+	if n := f.count(`SELECT count(*) FROM bot_turns WHERE retry_of_turn_id = $1 AND status = 'queued'`, m.TurnID); n != 1 {
+		t.Fatalf("queued retry turns = %d, want 1", n)
+	}
+}

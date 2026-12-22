@@ -44,8 +44,8 @@ func (f *engineFixture) landCollects() {
 	}
 }
 
-// A turn whose agent replied with intelligence bot reply ends the moment its agent is idle: no
-// settle wait, and its workspace sync is queued in the same pass.
+// A turn whose agent replied with intelligence bot reply settles after the 1s settle window
+// (so a trailing provider error has time to arrive), then succeeds and queues its workspace sync.
 func TestEngineEndsARepliedTurnAtOnceWhenItsAgentIdles(t *testing.T) {
 	t.Parallel()
 	f := newEngineFixture(t)
@@ -56,8 +56,13 @@ func TestEngineEndsARepliedTurnAtOnceWhenItsAgentIdles(t *testing.T) {
 	}
 	f.agent("agent-1", "idle", 1, "Pong.")
 	f.pass()
+	if turn, _ := f.turn(m.TurnID); turn.Status != TurnRunning {
+		t.Fatalf("ended before settle window: %+v", turn)
+	}
+	f.clock.Add(time.Second)
+	f.pass()
 	if turn, _ := f.turn(m.TurnID); turn.Status != TurnSucceeded || turn.Outcome != "replied" {
-		t.Fatalf("a replied turn waited to settle: %+v", turn)
+		t.Fatalf("a replied turn did not finish after settle: %+v", turn)
 	}
 	if n := len(f.commands(hostclient.BotWorkspaceCollectKind)); n != 1 {
 		t.Fatalf("workspace syncs = %d", n)
@@ -146,11 +151,22 @@ func TestEngineRunWakesWhenARunningTurnsHostReports(t *testing.T) {
 	f.agent("agent-1", "idle", 1, "Pong.")
 	changes.wake("agents:host-1")
 	for {
+		var idleSet bool
+		if err := f.d.Owner.QueryRow(f.ctx, `SELECT idle_since IS NOT NULL FROM bot_turns WHERE id = $1`, m.TurnID).Scan(&idleSet); err == nil && idleSet {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the engine did not wake on the host's report")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	f.clock.Add(time.Second)
+	for {
 		if turn, _ := f.turn(m.TurnID); turn.Status == TurnSucceeded {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("the turn did not end on the host's report")
+			t.Fatal("the turn did not end after settle")
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
