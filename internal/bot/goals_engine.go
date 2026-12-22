@@ -316,7 +316,7 @@ func (e *Engine) settleGoalTurnTx(ctx context.Context, tx pgx.Tx, account int64,
 				return false, nil, false, err
 			}
 			e.wakeIn(goalFailedRetryGap)
-			if t.RetryOfTurnID != nil {
+			if !t.StartFailed {
 				unansweredOwner, err := hasUnansweredOwnerMessageTx(ctx, tx, t)
 				if err != nil {
 					return false, nil, false, err

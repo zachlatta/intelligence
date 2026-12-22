@@ -271,7 +271,7 @@ func (e *Engine) gated(ctx context.Context, commandID string, c commandRow) erro
 				Scan(&gateErrors, &alertedAt, &rName); err != nil {
 				return nil, err
 			}
-			p, err := routineFailedTx(ctx, tx, routineID, "", now)
+			_, p, err := routineFailedTx(ctx, tx, routineID, "", now)
 			if err != nil {
 				return nil, err
 			}

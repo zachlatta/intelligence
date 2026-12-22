@@ -471,12 +471,12 @@ func turnNoticeTx(ctx context.Context, tx pgx.Tx, b Bot, turnID, thread, kind, t
 
 // routineFailedTx counts a failed turn (or gate) of routine id; at its limit the routine pauses
 // itself (auto_paused) and the owner hears of it once, unless turnID (empty for a gate) already
-// sent a notice.
-func routineFailedTx(ctx context.Context, tx pgx.Tx, id, turnID string, now time.Time) (*pending, error) {
+// sent a notice. pausedNow is true only when this call transitioned the routine to auto_paused.
+func routineFailedTx(ctx context.Context, tx pgx.Tx, id, turnID string, now time.Time) (pausedNow bool, p *pending, err error) {
 	var before, after, name, botID string
 	var account int64
 	var failures int
-	err := tx.QueryRow(ctx, `WITH old AS (SELECT status FROM bot_routines WHERE id = $1 FOR UPDATE)
+	err = tx.QueryRow(ctx, `WITH old AS (SELECT status FROM bot_routines WHERE id = $1 FOR UPDATE)
 		UPDATE bot_routines r SET consecutive_failures = r.consecutive_failures + 1,
 			status = CASE WHEN r.status = 'active' AND r.max_consecutive_failures > 0 AND r.consecutive_failures + 1 >= r.max_consecutive_failures
 				THEN 'auto_paused' ELSE r.status END,
@@ -491,33 +491,33 @@ func routineFailedTx(ctx context.Context, tx pgx.Tx, id, turnID string, now time
 		RETURNING old.status, r.status, r.name, r.bot_id::text, r.account_id, r.consecutive_failures`, id, now).
 		Scan(&before, &after, &name, &botID, &account, &failures)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, nil
+		return false, nil, nil
 	}
 	if err != nil || before == after || after != RoutineAutoPaused {
-		return nil, err
+		return false, nil, err
 	}
 	if turnID != "" {
 		var sent int
 		if err := tx.QueryRow(ctx, `SELECT notify_count FROM bot_turns WHERE id = $1`, turnID).Scan(&sent); err != nil {
-			return nil, err
+			return true, nil, err
 		}
 		if sent > 0 {
 			if _, err := tx.Exec(ctx, `UPDATE bot_routines SET pause_alerted_at = $2 WHERE id = $1`, id, now); err != nil {
-				return nil, err
+				return true, nil, err
 			}
-			return nil, nil
+			return true, nil, nil
 		}
 	}
-	p, err := tryRoutinePausedAlertTx(ctx, tx, account, id, botID, name, failures, UrgencyNormal, now)
+	p, err = tryRoutinePausedAlertTx(ctx, tx, account, id, botID, name, failures, UrgencyNormal, now)
 	if err != nil || p == nil {
-		return p, err
+		return true, p, err
 	}
 	if turnID != "" {
 		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET notify_count = notify_count + 1 WHERE id = $1`, turnID); err != nil {
-			return nil, err
+			return true, nil, err
 		}
 	}
-	return p, nil
+	return true, p, nil
 }
 
 // failTurnTx ends turn id as failed with why, counting it against its routine.

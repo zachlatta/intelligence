@@ -136,10 +136,8 @@ func startFailedNoticeTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, 
 		body = fmt.Sprintf("The routine %q did not run: the bot could not start. Open the chat to retry it.", name)
 	}
 	if t.NotifyCount > 0 {
-		if t.RetryOfTurnID != nil {
-			if _, err := tx.Exec(ctx, `UPDATE bot_turns SET retry_alerted_at = $2 WHERE id = $1`, t.ID, now); err != nil {
-				return nil, err
-			}
+		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET retry_alerted_at = $2 WHERE id = $1`, t.ID, now); err != nil {
+			return nil, err
 		}
 		return nil, nil
 	}
@@ -148,10 +146,8 @@ func startFailedNoticeTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, 
 		return nil, err
 	}
 	if startAlerted {
-		if t.RetryOfTurnID != nil {
-			if _, err := tx.Exec(ctx, `UPDATE bot_turns SET retry_alerted_at = $2 WHERE id = $1`, t.ID, now); err != nil {
-				return nil, err
-			}
+		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET retry_alerted_at = $2 WHERE id = $1`, t.ID, now); err != nil {
+			return nil, err
 		}
 		return nil, nil
 	}
@@ -163,10 +159,7 @@ func startFailedNoticeTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, 
 	if err != nil || p == nil {
 		return p, err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE bot_turns
-		SET start_alerted = true,
-		    retry_alerted_at = CASE WHEN retry_of_turn_id IS NOT NULL THEN $2 ELSE retry_alerted_at END
-		WHERE id = $1`, t.ID, now); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE bot_turns SET start_alerted = true, retry_alerted_at = $2 WHERE id = $1`, t.ID, now); err != nil {
 		return nil, err
 	}
 	return p, nil
@@ -469,7 +462,7 @@ func (s *Store) RetryTurn(ctx context.Context, account int64, actor Actor, ref, 
 		if err := requeueTurnTx(ctx, tx, t.ID, t.Error, nil, now.Add(startRetryFor), now); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET start_delayed_since = NULL, start_alerted = false WHERE id = $1`, t.ID); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET start_delayed_since = NULL, start_alerted = false, retry_alerted_at = NULL WHERE id = $1`, t.ID); err != nil {
 			return err
 		}
 		return oneTimeWaitsTx(ctx, tx, t.RoutineID, "its run is being retried", now)

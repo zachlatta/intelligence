@@ -243,23 +243,20 @@ func finishFailedRetryNoticeTx(ctx context.Context, tx pgx.Tx, account int64, t 
 	var p *pending
 	var err error
 	if t.RoutineID != nil {
-		if p, err = routineFailedTx(ctx, tx, *t.RoutineID, t.ID, now); err != nil {
+		var pausedNow bool
+		if pausedNow, p, err = routineFailedTx(ctx, tx, *t.RoutineID, t.ID, now); err != nil {
 			return nil, err
 		}
-		if t.RetryOfTurnID != nil {
-			var paused bool
-			if err := tx.QueryRow(ctx, `SELECT status = 'auto_paused' FROM bot_routines WHERE id = $1`, *t.RoutineID).Scan(&paused); err != nil && !errors.Is(err, pgx.ErrNoRows) {
-				return nil, err
-			}
-			// When a routine auto-pauses on this failed retry, its pause alert (sent now or after
-			// quiet hours) covers the failure; stamp retry_alerted_at so alertPendingFailures does
-			// not send a second notice once quiet hours end.
-			if paused {
+		// Only when THIS failure transitioned the routine to auto_paused does the pause alert
+		// (sent now or after quiet hours) cover the failure; a manual run of an already
+		// auto_paused routine still alerts on failure.
+		if pausedNow {
+			if t.RetryOfTurnID != nil {
 				if _, err := tx.Exec(ctx, `UPDATE bot_turns SET retry_alerted_at = $2 WHERE id = $1`, t.ID, now); err != nil {
 					return nil, err
 				}
-				return p, nil
 			}
+			return p, nil
 		}
 	}
 	if t.Kind == "goal" || t.GoalID != nil {
@@ -274,23 +271,35 @@ func finishFailedRetryNoticeTx(ctx context.Context, tx pgx.Tx, account int64, t 
 		}
 		return p, nil
 	}
-	if t.RetryOfTurnID == nil {
-		return nil, nil
-	}
 	unansweredOwnerMsg, err := hasUnansweredOwnerMessageTx(ctx, tx, t)
 	if err != nil {
 		return nil, err
 	}
-	// If the first try already answered the owner's message and no newer owner message arrived
-	// after that reply, show the first try's reply (at most once) instead of claiming the message
-	// went unanswered, and stamp retry_alerted_at so alertPendingFailures does not send a failure.
+	// Non-retry failure (timeout, agent gone/closed/error, bot fail): alert only when an owner's
+	// message went unanswered (T2). Routines and bot-to-bot chats stay silent on first-try failure.
+	if t.RetryOfTurnID == nil {
+		if t.Kind != "message" || !unansweredOwnerMsg {
+			return nil, nil
+		}
+		return tryRetryFailedAlertTx(ctx, tx, account, t, why, providerErr, UrgencyNormal, now)
+	}
+	// If either try already answered the owner's message and no newer owner message arrived after
+	// that reply, show the newest reply (at most once) instead of claiming the message went
+	// unanswered (RB4/T1), and stamp retry_alerted_at so alertPendingFailures does not send a
+	// failure notice later.
 	if t.Kind == "message" && !unansweredOwnerMsg {
 		var prevReplied bool
 		var prevNotifyCount int
 		if err := tx.QueryRow(ctx, `SELECT replied, notify_count FROM bot_turns WHERE id = $1::uuid`, *t.RetryOfTurnID).Scan(&prevReplied, &prevNotifyCount); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return nil, err
 		}
-		if prevReplied {
+		replyTurnID := ""
+		if t.Replied {
+			replyTurnID = t.ID
+		} else if prevReplied {
+			replyTurnID = *t.RetryOfTurnID
+		}
+		if replyTurnID != "" {
 			hasOwner, err := turnHasOwnerMessageTx(ctx, tx, t.ID)
 			if err != nil {
 				return nil, err
@@ -306,7 +315,7 @@ func finishFailedRetryNoticeTx(ctx context.Context, tx pgx.Tx, account int64, t 
 				return nil, err
 			}
 			var body string
-			if err := tx.QueryRow(ctx, `SELECT body FROM bot_messages WHERE turn_id = $1 AND role = 'bot' ORDER BY id DESC LIMIT 1`, *t.RetryOfTurnID).Scan(&body); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			if err := tx.QueryRow(ctx, `SELECT body FROM bot_messages WHERE turn_id = $1 AND role = 'bot' ORDER BY id DESC LIMIT 1`, replyTurnID).Scan(&body); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 				return nil, err
 			}
 			return turnNoticeTx(ctx, tx, b, t.ID, t.ThreadID, "bot_reply", b.Name, body, now)
@@ -352,7 +361,13 @@ func retryFailedNoticeTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, why stri
 	var body string
 	switch t.Kind {
 	case "message", "goal":
-		if providerErr {
+		if t.RetryOfTurnID == nil {
+			if providerErr {
+				body = fmt.Sprintf("Your message was not answered because the model provider returned an error: %s", detail)
+			} else {
+				body = fmt.Sprintf("Your message was not answered: %s", detail)
+			}
+		} else if providerErr {
 			body = fmt.Sprintf("Your message was not answered after retrying because the model provider returned an error: %s", detail)
 		} else {
 			body = fmt.Sprintf("Your message was not answered after retrying: %s", detail)
@@ -386,11 +401,16 @@ func (e *Engine) alertPendingFailures(ctx context.Context) error {
 	now := e.Store.now()
 	var errs []error
 
-	// 1. Failed retry turns not yet alerted (goals alert through bot_goals.pause_alerted_at).
+	// 1. Failed retry turns and unanswered owner message/goal failures not yet alerted.
 	trows, err := e.Store.DB.Query(ctx, `SELECT `+turnColumns+` FROM bot_turns
-		WHERE retry_of_turn_id IS NOT NULL AND status = 'failed' AND retry_alerted_at IS NULL
-		  AND kind <> 'goal' AND goal_id IS NULL
+		WHERE status = 'failed' AND retry_alerted_at IS NULL
 		  AND finished_at > $1::timestamptz - interval '1 day'
+		  AND (
+		    retry_of_turn_id IS NOT NULL
+		    OR (NOT start_failed
+		        AND kind IN ('message', 'goal')
+		        AND NOT EXISTS (SELECT 1 FROM bot_turns r WHERE r.retry_of_turn_id = bot_turns.id))
+		  )
 		ORDER BY finished_at LIMIT $2`, now, engineBatch)
 	if err != nil {
 		return err
@@ -411,7 +431,7 @@ func (e *Engine) alertPendingFailures(ctx context.Context) error {
 	for _, item := range turns {
 		if err := e.inTx(ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) {
 			t, err := lockTurn(ctx, tx, item.Account, item.ID)
-			if err != nil || t.Status != TurnFailed || t.RetryOfTurnID == nil {
+			if err != nil || t.Status != TurnFailed {
 				return nil, err
 			}
 			var alerted *time.Time
@@ -419,8 +439,30 @@ func (e *Engine) alertPendingFailures(ctx context.Context) error {
 				return nil, err
 			}
 			if t.Kind == "goal" || t.GoalID != nil {
-				_, err := tx.Exec(ctx, `UPDATE bot_turns SET retry_alerted_at = $2 WHERE id = $1`, t.ID, now)
-				return nil, err
+				// Paused goals alert through bot_goals.pause_alerted_at (section 4 below).
+				if t.GoalID != nil {
+					var gStatus string
+					if err := tx.QueryRow(ctx, `SELECT status FROM bot_goals WHERE id = $1::uuid`, *t.GoalID).Scan(&gStatus); err == nil && gStatus == GoalPaused {
+						return nil, nil
+					}
+				}
+				unanswered, err := hasUnansweredOwnerMessageTx(ctx, tx, t)
+				if err != nil {
+					return nil, err
+				}
+				if !unanswered {
+					_, err := tx.Exec(ctx, `UPDATE bot_turns SET retry_alerted_at = $2 WHERE id = $1`, t.ID, now)
+					return nil, err
+				}
+			} else if t.RetryOfTurnID == nil {
+				unanswered, err := hasUnansweredOwnerMessageTx(ctx, tx, t)
+				if err != nil {
+					return nil, err
+				}
+				if !unanswered {
+					_, err := tx.Exec(ctx, `UPDATE bot_turns SET retry_alerted_at = $2 WHERE id = $1`, t.ID, now)
+					return nil, err
+				}
 			}
 			_, isProv := DetectProviderError(t.Provider, t.Error)
 			urgency := UrgencyNormal
