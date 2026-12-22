@@ -53,16 +53,16 @@ export function sameRoute(a: Route, b: Route): boolean {
   return a.bot === b.bot && a.thread === b.thread && a.page === b.page && a.tab === b.tab && a.creating === b.creating;
 }
 
-/** Router keeps the current route in step with the browser's history. */
+/** Router keeps the current route in step with the browser's history; popped: the browser went back (or forward) to it. */
 export class Router {
   route: Route;
   private readonly onPop: () => void;
 
-  constructor(private readonly changed: (r: Route) => void, private readonly win: Window = window) {
+  constructor(private readonly changed: (r: Route, popped: boolean) => void, private readonly win: Window = window) {
     this.route = parseRoute(win.location);
     this.onPop = () => {
       this.route = parseRoute(this.win.location);
-      this.changed(this.route);
+      this.changed(this.route, true);
     };
     win.addEventListener("popstate", this.onPop);
   }
@@ -80,7 +80,7 @@ export class Router {
     if (how === "push") this.win.history.pushState({ depth: this.depth + 1 }, "", url);
     else this.win.history.replaceState({ depth: this.depth }, "", url);
     this.route = next;
-    this.changed(next);
+    this.changed(next, false);
   }
 
   /** back leaves what was opened on top of to: a step back when that is where it came from, else to itself. */

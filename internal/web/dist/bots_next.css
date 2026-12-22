@@ -612,6 +612,9 @@ body.bots-next-body {
 #bots-next .my-1 {
   margin-block: var(--spacing, 0.25rem);
 }
+#bots-next .mt-0\.5 {
+  margin-top: calc(var(--spacing, 0.25rem) * 0.5);
+}
 #bots-next .mt-1 {
   margin-top: var(--spacing, 0.25rem);
 }
@@ -636,6 +639,15 @@ body.bots-next-body {
 #bots-next .mt-9 {
   margin-top: calc(var(--spacing, 0.25rem) * 9);
 }
+#bots-next .mr-2\.5 {
+  margin-right: calc(var(--spacing, 0.25rem) * 2.5);
+}
+#bots-next .-mb-1 {
+  margin-bottom: calc(var(--spacing, 0.25rem) * -1);
+}
+#bots-next .mb-1 {
+  margin-bottom: var(--spacing, 0.25rem);
+}
 #bots-next .mb-1\.5 {
   margin-bottom: calc(var(--spacing, 0.25rem) * 1.5);
 }
@@ -656,6 +668,12 @@ body.bots-next-body {
 }
 #bots-next .ml-auto {
   margin-left: auto;
+}
+#bots-next .line-clamp-3 {
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
 }
 #bots-next .block {
   display: block;
@@ -714,6 +732,9 @@ body.bots-next-body {
 #bots-next .h-9 {
   height: calc(var(--spacing, 0.25rem) * 9);
 }
+#bots-next .h-11 {
+  height: calc(var(--spacing, 0.25rem) * 11);
+}
 #bots-next .h-\[38px\] {
   height: 38px;
 }
@@ -731,6 +752,9 @@ body.bots-next-body {
 }
 #bots-next .max-h-60 {
   max-height: calc(var(--spacing, 0.25rem) * 60);
+}
+#bots-next .max-h-\[18dvh\] {
+  max-height: 18dvh;
 }
 #bots-next .max-h-\[92dvh\] {
   max-height: 92dvh;
@@ -1003,6 +1027,9 @@ body.bots-next-body {
 #bots-next .bg-line {
   background-color: var(--line);
 }
+#bots-next .bg-line-strong {
+  background-color: var(--line-strong);
+}
 #bots-next .bg-on-accent {
   background-color: var(--panel);
 }
@@ -1075,6 +1102,9 @@ body.bots-next-body {
 #bots-next .px-4 {
   padding-inline: calc(var(--spacing, 0.25rem) * 4);
 }
+#bots-next .py-0\.5 {
+  padding-block: calc(var(--spacing, 0.25rem) * 0.5);
+}
 #bots-next .py-1 {
   padding-block: var(--spacing, 0.25rem);
 }
@@ -1087,9 +1117,6 @@ body.bots-next-body {
 #bots-next .py-2\.5 {
   padding-block: calc(var(--spacing, 0.25rem) * 2.5);
 }
-#bots-next .py-4 {
-  padding-block: calc(var(--spacing, 0.25rem) * 4);
-}
 #bots-next .py-6 {
   padding-block: calc(var(--spacing, 0.25rem) * 6);
 }
@@ -1099,6 +1126,9 @@ body.bots-next-body {
 #bots-next .pt-2\.5 {
   padding-top: calc(var(--spacing, 0.25rem) * 2.5);
 }
+#bots-next .pt-4 {
+  padding-top: calc(var(--spacing, 0.25rem) * 4);
+}
 #bots-next .pt-\[calc\(10px\+env\(safe-area-inset-top\,0px\)\)\] {
   padding-top: calc(10px + env(safe-area-inset-top,0px));
 }
@@ -1107,6 +1137,9 @@ body.bots-next-body {
 }
 #bots-next .pb-1 {
   padding-bottom: var(--spacing, 0.25rem);
+}
+#bots-next .pb-4 {
+  padding-bottom: calc(var(--spacing, 0.25rem) * 4);
 }
 #bots-next .pb-\[calc\(\.6rem\+env\(safe-area-inset-bottom\,0px\)\)\] {
   padding-bottom: calc(.6rem + env(safe-area-inset-bottom,0px));
@@ -1125,6 +1158,9 @@ body.bots-next-body {
 }
 #bots-next .pl-3 {
   padding-left: calc(var(--spacing, 0.25rem) * 3);
+}
+#bots-next .pl-3\.5 {
+  padding-left: calc(var(--spacing, 0.25rem) * 3.5);
 }
 #bots-next .text-center {
   text-align: center;
@@ -1166,6 +1202,9 @@ body.bots-next-body {
 #bots-next .text-\[12\.5px\] {
   font-size: 12.5px;
 }
+#bots-next .text-\[12px\] {
+  font-size: 12px;
+}
 #bots-next .text-\[13\.5px\] {
   font-size: 13.5px;
 }
@@ -1190,6 +1229,10 @@ body.bots-next-body {
 #bots-next .text-\[34px\] {
   font-size: 34px;
 }
+#bots-next .leading-4 {
+  --tw-leading: calc(var(--spacing, 0.25rem) * 4);
+  line-height: calc(var(--spacing, 0.25rem) * 4);
+}
 #bots-next .leading-none {
   --tw-leading: 1;
   line-height: 1;
@@ -1197,6 +1240,10 @@ body.bots-next-body {
 #bots-next .leading-normal {
   --tw-leading: var(--leading-normal, 1.5);
   line-height: var(--leading-normal, 1.5);
+}
+#bots-next .leading-snug {
+  --tw-leading: var(--leading-snug, 1.375);
+  line-height: var(--leading-snug, 1.375);
 }
 #bots-next .leading-tight {
   --tw-leading: var(--leading-tight, 1.25);
@@ -1220,6 +1267,9 @@ body.bots-next-body {
 }
 #bots-next .wrap-anywhere {
   overflow-wrap: anywhere;
+}
+#bots-next .whitespace-pre-line {
+  white-space: pre-line;
 }
 #bots-next .whitespace-pre-wrap {
   white-space: pre-wrap;
@@ -1383,6 +1433,12 @@ body.bots-next-body {
   #bots-next .md\:static {
     position: static;
   }
+  #bots-next .md\:mb-2\.5 {
+    margin-bottom: calc(var(--spacing, 0.25rem) * 2.5);
+  }
+  #bots-next .md\:ml-16 {
+    margin-left: calc(var(--spacing, 0.25rem) * 16);
+  }
   #bots-next .md\:hidden {
     display: none;
   }
@@ -1397,6 +1453,15 @@ body.bots-next-body {
   }
   #bots-next .md\:shrink-0 {
     flex-shrink: 0;
+  }
+  #bots-next .md\:flex-col {
+    flex-direction: column;
+  }
+  #bots-next .md\:items-stretch {
+    align-items: stretch;
+  }
+  #bots-next .md\:self-start {
+    align-self: flex-start;
   }
   #bots-next .md\:border-r {
     border-right-style: var(--tw-border-style);

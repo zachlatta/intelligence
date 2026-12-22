@@ -866,16 +866,29 @@ func checkBody(text string) (string, error) {
 // messages attach would then pass the shared limits (attachments.go). A follow-up to the thread's
 // running turn, while its agent still works on it, is steered into that agent instead (steerTx).
 func (s *Store) PostMessage(ctx context.Context, account int64, actor Actor, ref, threadID, text string) (Message, error) {
-	m, _, err := s.PostMessageOnce(ctx, account, actor, ref, threadID, text, "")
+	m, _, err := s.Post(ctx, account, actor, ref, NewMessage{ThreadID: threadID, Text: text})
 	return m, err
 }
 
-// PostMessageOnce is PostMessage for a client that may try again: clientID is its own id for the
-// message ("": none). When the bot already has a message with that id, it answers with that one
-// (created is false) and posts, queues and steers nothing; the same id with other words or in
-// another thread is a conflict.
+// NewMessage is a message to a bot. ClientID and GoalID may be empty.
+type NewMessage struct {
+	ThreadID, Text string
+	ClientID       string // the sending client's own id for it (Post)
+	GoalID         string // the goal of its thread whose question it answers
+}
+
+// PostMessageOnce is PostMessage for a client that may try again (Post).
 func (s *Store) PostMessageOnce(ctx context.Context, account int64, actor Actor, ref, threadID, text, clientID string) (out Message, created bool, err error) {
-	text, err = checkBody(text)
+	return s.Post(ctx, account, actor, ref, NewMessage{ThreadID: threadID, Text: text, ClientID: clientID})
+}
+
+// Post is PostMessage for a client that may try again, or that answers a goal. When the bot already
+// has a message with the client's id, it answers with that one (created is false) and posts, queues
+// and steers nothing; the same id with other words or in another thread is a conflict. An answer goes
+// to the goal it names while that waits for one, and is an ordinary message once it does not.
+func (s *Store) Post(ctx context.Context, account int64, actor Actor, ref string, in NewMessage) (out Message, created bool, err error) {
+	threadID, clientID := in.ThreadID, in.ClientID
+	text, err := checkBody(in.Text)
 	if err != nil {
 		return Message{}, false, err
 	}
@@ -912,6 +925,20 @@ func (s *Store) PostMessageOnce(ctx context.Context, account int64, actor Actor,
 				return err
 			}
 		}
+		goalID := strings.TrimSpace(in.GoalID)
+		if goalID != "" {
+			if !uuidRe.MatchString(goalID) {
+				return ErrNotFound
+			}
+			var found bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_goals WHERE id = $1::uuid AND bot_id = $2::uuid AND thread_id = $3::uuid)`,
+				goalID, b.ID, thread).Scan(&found); err != nil {
+				return err
+			}
+			if !found {
+				return ErrNotFound
+			}
+		}
 		created = true
 		ids, err := checkAttachments(ctx, tx, account, actor, text)
 		if err != nil {
@@ -926,7 +953,7 @@ func (s *Store) PostMessageOnce(ctx context.Context, account int64, actor Actor,
 				return nameClientMessage(ctx, tx, &out, clientID)
 			}
 		}
-		if out, err = postUserMessage(ctx, tx, account, b, thread, actor.Origin, actor.Name, text, ids, s.now()); err != nil {
+		if out, err = postUserMessage(ctx, tx, account, b, thread, actor.Origin, actor.Name, text, goalID, ids, s.now()); err != nil {
 			return err
 		}
 		if err := nameClientMessage(ctx, tx, &out, clientID); err != nil {
@@ -969,8 +996,9 @@ func nameClientMessage(ctx context.Context, tx pgx.Tx, m *Message, clientID stri
 
 // postUserMessage writes a user message to the bot's thread and binds it to a turn: a follow-up
 // to a turn still working on the thread joins it (steerTx); else it joins the thread's queued
-// turn, or queues one. PostMessage and Delegate share it.
-func postUserMessage(ctx context.Context, tx pgx.Tx, account int64, b Bot, thread, origin, author, text string, ids []string, now time.Time) (Message, error) {
+// turn, or queues one. The owner's answer to a goal that waits for one there (goalID, or with none
+// given the goal that asked last) goes to that goal instead. PostMessage and Delegate share it.
+func postUserMessage(ctx context.Context, tx pgx.Tx, account int64, b Bot, thread, origin, author, text, goalID string, ids []string, now time.Time) (Message, error) {
 	out := Message{BotID: b.ID, ThreadID: thread, Role: "user", Origin: origin, Author: author, Body: text, CreatedAt: now}
 	if err := tx.QueryRow(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
 		VALUES ($1, $2, $3, 'user', $4, $5, $6, $7) RETURNING id`, account, b.ID, thread, origin, author, text, now).Scan(&out.ID); err != nil {
@@ -979,41 +1007,16 @@ func postUserMessage(ctx context.Context, tx pgx.Tx, account int64, b Bot, threa
 	if _, err := tx.Exec(ctx, `UPDATE bot_threads SET last_message_at = $2 WHERE id = $1`, thread, now); err != nil {
 		return Message{}, err
 	}
-	// Auto-resume a goal waiting for owner input in this thread when the owner sends a reply.
 	if origin == OriginOwner {
-		if g, gerr := scanGoal(tx.QueryRow(ctx, `SELECT `+goalColumns+` FROM bot_goals
-			WHERE account_id = $1 AND bot_id = $2::uuid AND thread_id = $3::uuid AND status = 'needs_input'
-			ORDER BY updated_at DESC LIMIT 1 FOR UPDATE`, account, b.ID, thread)); gerr == nil {
-			var hasRunning bool
-			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_goals WHERE bot_id = $1::uuid AND status IN ('active', 'auditing'))`, b.ID).Scan(&hasRunning); err != nil {
-				return Message{}, err
-			}
-			if !hasRunning {
-				if _, err := tx.Exec(ctx, `UPDATE bot_goals SET status = 'active', stall_count = 0, blocked_reason = '', pause_reason = '',
-					next_round_after = NULL, updated_at = $2 WHERE id = $1::uuid`, g.ID, now); err != nil {
-					return Message{}, err
-				}
-				if err := insertGoalEventTx(ctx, tx, account, g.ID, b.ID, "", g.RoundCount, "resumed", "", true, "", "owner replied", now); err != nil {
-					return Message{}, err
-				}
-				round := g.RoundCount + 1
-				var turnID string
-				if err := tx.QueryRow(ctx, `INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, model_class, trigger_message_id, goal_id, goal_round, goal_phase, created_by, created_at)
-					VALUES ($1, $2::uuid, $3::uuid, 'goal', 'foreground', $4, $5::uuid, $6, 'work', $7, $8) RETURNING id::text`,
-					account, b.ID, thread, out.ID, g.ID, round, author, now).Scan(&turnID); err != nil {
-					return Message{}, err
-				}
-				if err := insertGoalEventTx(ctx, tx, account, g.ID, b.ID, turnID, round, "round_started", "", true, "", fmt.Sprintf("Round %d (work) queued after owner reply", round), now); err != nil {
-					return Message{}, err
-				}
-				out.TurnID = turnID
-				if _, err := tx.Exec(ctx, `UPDATE bot_messages SET turn_id = $2 WHERE id = $1`, out.ID, out.TurnID); err != nil {
-					return Message{}, err
-				}
-				return out, nil
-			}
-		} else if !errors.Is(gerr, ErrNotFound) {
-			return Message{}, gerr
+		g, err := scanGoal(tx.QueryRow(ctx, `SELECT `+goalColumns+` FROM bot_goals
+			WHERE account_id = $1 AND bot_id = $2::uuid AND thread_id = $3::uuid AND status = 'needs_input' AND ($4 = '' OR id::text = lower($4))
+			ORDER BY updated_at DESC, id LIMIT 1 FOR UPDATE`, account, b.ID, thread, goalID))
+		if err == nil {
+			err = answerGoalTx(ctx, tx, account, b, g, &out, now)
+			return out, err
+		}
+		if !errors.Is(err, ErrNotFound) {
+			return Message{}, err
 		}
 	}
 	turn, steer, err := steerTx(ctx, tx, account, b, thread, out, ids, now)

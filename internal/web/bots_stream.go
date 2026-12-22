@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -28,8 +29,14 @@ import (
 // botStreamTail is how many of a thread's newest messages a fresh bot stream starts from.
 const botStreamTail = 100
 
-// botStreamGoal is the thread's current active, auditing or needs_input goal (in the main chat, the
-// bot's), carried in botStreamState so the chat's Goal Strip updates live over SSE.
+// botStreamPage is how many older messages ?before_event_id= answers with.
+const botStreamPage = 50
+
+// botStreamCatchUp is how many messages at most are sent after a given one.
+const botStreamCatchUp = 1000
+
+// botStreamGoal is one of the bot's active, auditing or needs_input goals, carried in botStreamState
+// so the chat's Goal Strips update live over SSE.
 type botStreamGoal struct {
 	ID            string `json:"id"`
 	ThreadID      string `json:"threadId"` // the thread its rounds run in
@@ -41,6 +48,7 @@ type botStreamGoal struct {
 	TokensUsed    int64  `json:"tokensUsed"`
 	LastProgress  string `json:"lastProgress"`
 	BlockedReason string `json:"blockedReason"`
+	Question      string `json:"question"` // of a goal that waits for the owner: what it asks, as plain text
 }
 
 // botStreamState is "bot": what the bot is doing in the stream's thread, first and whenever it
@@ -61,7 +69,7 @@ type botStreamState struct {
 	AgentStatus      string          `json:"agentStatus"` // that agent's Paseo status (running: it is working)
 	AgentURL         string          `json:"agentUrl"`    // its live transcript page
 	ActiveGoal       *botStreamGoal  `json:"activeGoal,omitempty"`
-	Goals            []botStreamGoal `json:"goals,omitempty"` // every live goal, each with its thread; activeGoal is the first of this thread, or in the main chat of all
+	Goals            []botStreamGoal `json:"goals,omitempty"` // every live goal, each with its thread, those that wait for the owner first; activeGoal is the first of this thread, or in the main chat of all
 	OpenGoals        int             `json:"openGoals"`
 	WorkingThreads   []string        `json:"workingThreads"`
 }
@@ -74,6 +82,8 @@ type botStreamMessage struct {
 	Role        string `json:"role"` // user, bot or system
 	OriginClass string `json:"originClass"`
 	Author      string `json:"author"`
+	FromOwner   bool   `json:"fromOwner"` // the owner's own words
+	Sender      string `json:"sender"`    // else who wrote it, by name
 	Body        string `json:"body"`
 	HTML        string `json:"html"`
 	TurnID      string `json:"turnId"`
@@ -81,6 +91,13 @@ type botStreamMessage struct {
 	ClientMessageID string          `json:"clientMessageId,omitempty"`
 	Cards           []botStreamCard `json:"cards,omitempty"`
 	CreatedAt       time.Time       `json:"createdAt" tstype:"string"`
+}
+
+// botStreamHistory is "history": where the thread's messages begin, so a page knows whether there are
+// older ones than it has, and the first the owner has not read (0: none).
+type botStreamHistory struct {
+	FirstID  int64 `json:"firstId"`
+	UnreadID int64 `json:"unreadId"`
 }
 
 // botStreamTurn is one of the thread's turns, as "turns" lists them.
@@ -319,13 +336,19 @@ func readBotStreamState(ctx context.Context, v viewer, ref botRef) (botStreamSta
 	}
 	rows, err := v.pool.Query(ctx, `SELECT id::text, thread_id::text, title, status, round_count, max_rounds, elapsed_ms, tokens_used, last_progress, blocked_reason
 		FROM bot_goals WHERE bot_id = $1::uuid AND status IN ('active', 'auditing', 'needs_input')
-		ORDER BY CASE WHEN status IN ('active', 'auditing') THEN 0 ELSE 1 END, updated_at DESC LIMIT 50`, ref.ID)
+		ORDER BY CASE WHEN status = 'needs_input' THEN 0 ELSE 1 END, updated_at DESC, id LIMIT 50`, ref.ID)
 	if err != nil {
 		return st, err
 	}
 	st.Goals, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (botStreamGoal, error) {
 		var g botStreamGoal
-		return g, r.Scan(&g.ID, &g.ThreadID, &g.Title, &g.Status, &g.RoundCount, &g.MaxRounds, &g.ElapsedMs, &g.TokensUsed, &g.LastProgress, &g.BlockedReason)
+		if err := r.Scan(&g.ID, &g.ThreadID, &g.Title, &g.Status, &g.RoundCount, &g.MaxRounds, &g.ElapsedMs, &g.TokensUsed, &g.LastProgress, &g.BlockedReason); err != nil {
+			return g, err
+		}
+		if g.Status == bot.GoalNeedsInput {
+			g.Question = botQuestionText(g.BlockedReason)
+		}
+		return g, nil
 	})
 	if err != nil {
 		return st, err
@@ -355,18 +378,26 @@ func botTurnLabel(status, activeTurn string, queued int64) string {
 	return "Idle"
 }
 
-// readBotMessages is the thread's messages after id after, oldest first: all of them after a
-// positive id, else its newest limit, with their attachments rendered and their cards hydrated.
-func (a *app) readBotMessages(ctx context.Context, r *http.Request, v viewer, thread string, after int64, limit int) ([]botStreamMessage, error) {
-	rows, err := v.pool.Query(ctx, `SELECT * FROM (
-			SELECT id, thread_id::text, role, origin_class, author, body, coalesce(turn_id::text, ''), coalesce(client_message_id, ''), created_at FROM bot_messages
-			WHERE thread_id = $1 AND id > $2 ORDER BY id DESC LIMIT $3) m ORDER BY id`, thread, after, limit)
+// readBotHistory is where the thread's messages, and its unread ones, begin.
+func readBotHistory(ctx context.Context, v viewer, ref botRef) (h botStreamHistory, err error) {
+	err = v.pool.QueryRow(ctx, `SELECT coalesce((SELECT id FROM bot_messages WHERE thread_id = $2::uuid ORDER BY id LIMIT 1), 0),
+		coalesce((SELECT min(message_id) FROM bot_unread_messages WHERE bot_id = $1::uuid AND thread_id = $2::uuid), 0)`, ref.ID, ref.Thread).Scan(&h.FirstID, &h.UnreadID)
+	return h, err
+}
+
+// readBotMessages is the thread's newest limit messages after id after and before id before (0: no
+// such bound), oldest first, with their attachments rendered and their cards hydrated.
+func (a *app) readBotMessages(ctx context.Context, r *http.Request, v viewer, thread string, after, before int64, limit int) ([]botStreamMessage, error) {
+	rows, err := v.pool.Query(ctx, `SELECT m.id, m.thread_id::text, m.role, m.origin_class, m.author, m.body, coalesce(m.turn_id::text, ''), coalesce(m.client_message_id, ''), m.created_at,
+			s.from_owner, s.sender
+		FROM (SELECT * FROM bot_messages WHERE thread_id = $1 AND id > $2 AND ($3::bigint = 0 OR id < $3) ORDER BY id DESC LIMIT $4) m
+		JOIN bot_message_senders s ON s.message_id = m.id ORDER BY m.id`, thread, after, before, limit)
 	if err != nil {
 		return nil, err
 	}
 	msgs, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (botStreamMessage, error) {
 		var m botStreamMessage
-		if err := r.Scan(&m.ID, &m.ThreadID, &m.Role, &m.OriginClass, &m.Author, &m.Body, &m.TurnID, &m.ClientMessageID, &m.CreatedAt); err != nil {
+		if err := r.Scan(&m.ID, &m.ThreadID, &m.Role, &m.OriginClass, &m.Author, &m.Body, &m.TurnID, &m.ClientMessageID, &m.CreatedAt, &m.FromOwner, &m.Sender); err != nil {
 			return m, err
 		}
 		m.CreatedAt = m.CreatedAt.UTC()
@@ -482,6 +513,8 @@ func readBotTurns(ctx context.Context, v viewer, thread string, limit int) ([]bo
 //   - starts: the thread's turns that could not start, being retried or given up on
 //     (botStreamStarts), first and whenever they change;
 //   - turns: its newest turns (botStreamTurns), first and whenever they change;
+//   - history: where the thread's messages and its unread ones begin (botStreamHistory), before the
+//     messages and whenever it changes;
 //   - message: each of the thread's messages (botStreamMessage), oldest first: its newest
 //     botStreamTail, or those after ?after_event_id= or Last-Event-ID;
 //   - blocks: the running turn's agent's transcript as rendered blocks (runStreamBlocks), from the
@@ -494,6 +527,10 @@ func readBotTurns(ctx context.Context, v viewer, thread string, limit int) ([]bo
 //
 // Every event that moves the stream on carries an id; a client that reconnects with it as
 // Last-Event-ID is sent only what came after.
+//
+// ?before_event_id=<message id> is the way back instead: history, then the botStreamPage messages
+// before that one (with ?after_event_id=, all those after it, at most botStreamCatchUp), then ready,
+// and the stream ends.
 func (a *app) botPageStream(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		cursor, err := parseStreamCursor(r)
@@ -514,6 +551,15 @@ func (a *app) botPageStream(v viewer) http.HandlerFunc {
 		}
 		if !found {
 			http.NotFound(w, r)
+			return
+		}
+		if raw := r.URL.Query().Get("before_event_id"); raw != "" {
+			before, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil || before <= 0 {
+				http.Error(w, "before_event_id must be a positive integer", http.StatusBadRequest)
+				return
+			}
+			a.botOlderMessages(w, r, flusher, v, ref, cursor.eventID, before)
 			return
 		}
 		// Subscribe before the first reads, so no change between a read and the wait is missed.
@@ -575,6 +621,37 @@ func (a *app) botPageStream(v viewer) http.HandlerFunc {
 	}
 }
 
+// botOlderMessages answers botPageStream's ?before_event_id=.
+func (a *app) botOlderMessages(w http.ResponseWriter, r *http.Request, flusher http.Flusher, v viewer, ref botRef, after, before int64) {
+	limit := botStreamPage
+	if after > 0 {
+		limit = botStreamCatchUp
+	}
+	msgs, err := a.readBotMessages(r.Context(), r, v, ref.Thread, after, before, limit)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	hist, err := readBotHistory(r.Context(), v, ref)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	if writeSSE(w, flusher, "history", "", hist) != nil {
+		return
+	}
+	for _, m := range msgs {
+		if writeSSE(w, flusher, "message", "", m) != nil {
+			return
+		}
+	}
+	_ = writeSSE(w, flusher, "ready", "", botStreamBeat{At: a.cfg.Now().UnixMilli()}) // the client sees a cut answer by its absence
+}
+
 // botPageStreamer is one open bot stream: what it has sent, and the running agent it follows.
 type botPageStreamer struct {
 	a       *app
@@ -589,6 +666,7 @@ type botPageStreamer struct {
 	state    botStreamState
 	sent     bool // state was sent
 	turns    []botStreamTurn
+	history  botStreamHistory
 	starts   string           // the starts last sent, as JSON
 	cardKeys map[int64]string // messageID -> fingerprint of card IDs already sent
 	allCards bool             // ?cards=all: the first refresh sends the recent cards too
@@ -649,11 +727,22 @@ func (s *botPageStreamer) refresh(first bool) error {
 	}
 	limit := botStreamTail
 	if s.cursor.eventID > 0 {
-		limit = 1000
+		limit = botStreamCatchUp
 	}
-	msgs, err := s.a.readBotMessages(s.ctx, s.r, s.v, s.ref.Thread, s.cursor.eventID, limit)
+	msgs, err := s.a.readBotMessages(s.ctx, s.r, s.v, s.ref.Thread, s.cursor.eventID, 0, limit)
 	if err != nil {
 		return err
+	}
+	// after the messages were read, so an unread one among them is known, but sent before them
+	hist, err := readBotHistory(s.ctx, s.v, s.ref)
+	if err != nil {
+		return err
+	}
+	if first || hist != s.history {
+		s.history = hist
+		if err := s.send("history", "", hist); err != nil {
+			return err
+		}
 	}
 	for _, m := range msgs {
 		s.cursor.eventID = m.ID

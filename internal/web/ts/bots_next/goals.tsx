@@ -1,17 +1,17 @@
-// The workspace's Goals tab: start one, and see, pause, resume or cancel what is open.
+// The workspace's Goals tab: start one, and see, answer, pause, resume or cancel what is open.
 
 import { useState, type FormEvent, type ReactNode } from "react";
 import { fetchJSON } from "../api/client";
 import type { BotGoal, BotRosterRow } from "../api/types.gen";
 import { goalEventsQuery, goalsQuery } from "../bots/logic";
 import { Engine } from "./engine";
-import { cx, Link, useEngine } from "./ui";
+import { AnswerButton, cx, Link, useEngine } from "./ui";
 import { refresh, useQuery } from "./workspace_data";
 
 const OPEN = new Set(["queued", "active", "auditing", "needs_input", "paused"]);
 
 export function goalStatus(st: string): string {
-  return { active: "Working", auditing: "Auditing", needs_input: "Needs input", queued: "Queued", paused: "Paused", completed: "Completed", canceled: "Canceled" }[st] ?? st;
+  return { active: "Working", auditing: "Auditing", needs_input: "Needs your answer", queued: "Queued", paused: "Paused", completed: "Completed", canceled: "Canceled" }[st] ?? st;
 }
 
 function creator(c: string): string {
@@ -115,10 +115,11 @@ function GoalCard({ bot, goal: g, open }: { bot: BotRosterRow; goal: GoalRow; op
         <>
           <Part name="Objective" text={g.objective} />
           <Part name="Verifiable criteria" text={g.criteria} />
-          {g.blockedReason ? <Part name="Needs input" text={g.blockedReason} /> : <Part name="Latest progress" text={g.lastProgress} />}
+          {g.blockedReason ? <Part name="Its question" text={g.blockedReason} /> : <Part name="Latest progress" text={g.lastProgress} />}
           <div className="mt-3 flex flex-wrap gap-2">
             {can("active", "auditing", "queued") && <button type="button" className="btn sm" onClick={() => void act("pause")}>Pause</button>}
-            {can("paused", "needs_input", "queued") && <button type="button" className="btn sm" onClick={() => void act("resume")}>Resume</button>}
+            {can("needs_input") && !bot.archived && <AnswerButton bot={bot} goal={g} />}
+            {can("paused", "queued") && <button type="button" className="btn sm" onClick={() => void act("resume")}>Resume</button>}
             <button type="button" className="btn sm" onClick={() => void act("cancel")}>Cancel</button>
           </div>
         </>

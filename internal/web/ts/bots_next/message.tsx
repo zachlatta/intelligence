@@ -106,16 +106,11 @@ function LiveTranscript({ turn }: { turn: BotStreamTurn }): ReactNode {
   );
 }
 
-function author(m: BotStreamMessage): string {
-  if (m.role === "user") return { external_untrusted: "agent", bot: "Chief of Staff" }[m.originClass] ?? "";
-  return m.role === "bot" && m.originClass === "routine" ? "Routine" : "";
-}
-
 function Meta({ m, agentUrl }: { m: BotStreamMessage; agentUrl: string }): ReactNode {
-  const who = author(m);
+  const who = m.role === "bot" && m.originClass === "routine" ? "Routine" : "";
   return (
     <div className={cx("mt-1 flex min-h-[1.1rem] items-center gap-2 text-xs text-muted", !who && "opacity-0 transition-opacity group-hover/msg:opacity-100 group-focus-within/msg:opacity-100 [@media(hover:none)]:opacity-100",
-      m.role === "user" && "justify-end")}>
+      m.fromOwner && "justify-end")}>
       {who && <span className="font-medium">{who}</span>}
       <Time at={m.createdAt} />
       {agentUrl && <a data-transcript className="text-muted hover:text-fg hover:underline" href={agentUrl} target="_blank" rel="noopener">Transcript</a>}
@@ -150,6 +145,8 @@ function OutState({ out }: { out: OutMessage }): ReactNode {
   const act = "tap rounded-md px-1.5 font-medium text-fg underline underline-offset-2";
   const edit = (): void => {
     const words = engine.outbox.discard(out.clientId);
+    const goal = out.goalId && engine.goal(out.botId, out.goalId);
+    if (goal) engine.answering(out.threadId, goal);
     window.dispatchEvent(new CustomEvent("bots-next:edit", { detail: { threadId: out.threadId, text: words } }));
   };
   return (
@@ -186,6 +183,19 @@ function StartRetry({ retry }: { retry: () => Promise<boolean> }): ReactNode {
   );
 }
 
+/** OtherMessage is what another bot or an agent wrote to this one: on the other side from the owner's words, under its name. */
+function OtherMessage({ message, start, retry }: { message: BotStreamMessage; start?: BotStreamStart; retry: (turnId: string) => Promise<boolean> }): ReactNode {
+  return (
+    <>
+      <div className="mb-1 text-[13px] font-semibold text-fg-2 wrap-anywhere" data-sender>{message.sender}</div>
+      <Html html={message.html} className="rounded-[20px] border border-solid border-line-strong px-4 py-2.5 text-[15px] leading-normal" />
+      {start && <StartLine start={start} retry={retry} className="mt-1.5" />}
+      <Meta m={message} agentUrl="" />
+    </>
+  );
+}
+
+/** UserMessage is the owner's own message, sent or being sent. */
 function UserMessage({ message, out, start, retry }: { message: BotStreamMessage | null; out: OutMessage | null; start?: BotStreamStart; retry: (turnId: string) => Promise<boolean> }): ReactNode {
   const bubble = "on-raised rounded-[20px] bg-raised px-4 py-2.5 text-[15px] leading-normal";
   return (
@@ -216,9 +226,11 @@ export const Row = memo(function Row({ item, send, retry }: { item: ChatItem; se
   const role = item.kind === "message" ? item.message.role : item.kind === "out" ? "user" : item.kind === "start" ? "system" : "bot";
   const id = item.kind === "message" ? item.message.id : undefined;
   const turn = item.kind === "message" ? item.message.turnId : item.kind === "out" ? undefined : item.kind === "start" ? item.start.turnId : item.turn.id;
+  const other = item.kind === "message" && role === "user" && !item.message.fromOwner;
   let body: ReactNode;
   if (item.kind === "failed") body = <TurnFailed turn={item.turn} />;
   else if (item.kind === "start") body = <StartLine start={item.start} retry={retry} className="text-center" />;
+  else if (other) body = <OtherMessage message={item.message} start={item.start} retry={retry} />;
   else if (role === "user") body = <UserMessage message={item.kind === "message" ? item.message : null} out={item.kind === "out" ? item.out : null}
     start={item.kind === "message" ? item.start : undefined} retry={retry} />;
   else if (role === "bot") {
@@ -227,8 +239,8 @@ export const Row = memo(function Row({ item, send, retry }: { item: ChatItem; se
       : item.kind === "live" && <BotReply message={null} turn={item.turn} html={item.activity?.html ?? ""} tools={item.activity?.tools ?? []} agentUrl="" send={send} />;
   } else if (item.kind === "message") body = <Html html={item.message.html} className="text-center text-[13px] text-muted" />;
   return (
-    <article data-key={item.key} data-role={role} data-kind={item.kind} data-message-id={id} data-turn-id={turn || undefined}
-      className={cx("group/msg relative min-w-0 max-w-full", role === "user" ? "max-w-[85%] self-end md:max-w-[72%]" : role === "bot" ? "self-stretch" : "max-w-[34rem] self-center")}>
+    <article data-key={item.key} data-role={role} data-kind={item.kind} data-message-id={id} data-from={other ? "other" : undefined} data-turn-id={turn || undefined}
+      className={cx("group/msg relative min-w-0 max-w-full", role === "user" ? cx("max-w-[85%] md:max-w-[72%]", other ? "self-start" : "self-end") : role === "bot" ? "self-stretch" : "max-w-[34rem] self-center")}>
       {body}
     </article>
   );

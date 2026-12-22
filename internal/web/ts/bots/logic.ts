@@ -192,7 +192,7 @@ export function goalsQuery(botId: string): string {
 round_count, max_rounds, stall_count, stall_limit, audit_done, tokens_used, elapsed_ms,
 last_progress, blocked_reason, pause_reason, audit_summary, created_at, updated_at, completed_at
 FROM bot_goals WHERE bot_id = ${sqlLiteral(botId)}::uuid
-ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'auditing' THEN 1 WHEN 'needs_input' THEN 2 WHEN 'queued' THEN 3 WHEN 'paused' THEN 4 ELSE 5 END,
+ORDER BY CASE status WHEN 'needs_input' THEN 0 WHEN 'active' THEN 1 WHEN 'auditing' THEN 2 WHEN 'queued' THEN 3 WHEN 'paused' THEN 4 ELSE 5 END,
 CASE WHEN status = 'queued' THEN extract(epoch FROM created_at) ELSE -extract(epoch FROM updated_at) END
 LIMIT 50`;
 }

@@ -5,14 +5,15 @@ import { useEffect, useMemo, useState, type ReactNode } from "react";
 import type { BotRosterRow } from "../api/types.gen";
 import { matchesRosterFilter } from "../bots/logic";
 import { Engine } from "./engine";
-import { Avatar, cx, Icon, IconButton, Link, Time, useApp, useEngine } from "./ui";
+import { AnswerButton, Avatar, cx, Icon, IconButton, Link, Time, useApp, useEngine } from "./ui";
 
 /** preview is a row's second line, and how it reads. */
 export function preview(b: BotRosterRow): { text: string; tone: "live" | "ask" | "" } {
-  if (b.goalStatus === "needs_input") return { text: `Needs input · ${b.goalTitle}`, tone: "ask" };
+  // a goal that runs meanwhile does not hide one that waits
+  if (b.waiting) return { text: `${b.waitingGoals > 1 ? `${b.waitingGoals} questions · ` : ""}${b.waiting.question}`, tone: "ask" };
   if (b.goalTitle && (b.label === "Running" || b.goalStatus === "active" || b.goalStatus === "auditing")) return { text: `Goal: ${b.goalTitle}`, tone: "live" };
   if (b.label === "Running") return { text: "Working…", tone: "live" };
-  if (b.preview) return { text: (b.lastMessageRole === "user" ? "You: " : "") + b.preview, tone: "" };
+  if (b.preview) return { text: (b.fromOwner ? "You: " : b.lastMessageRole === "user" ? `${b.sender}: ` : "") + b.preview, tone: "" };
   return { text: b.role || "No messages yet", tone: "" };
 }
 
@@ -54,11 +55,15 @@ export function Roster({ shown }: { shown: boolean }): ReactNode {
       </div>
       <nav aria-label="Bots" className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-2 pb-[calc(1.25rem+env(safe-area-inset-bottom,0px))] pt-2.5">
         {primary && !query && (
-          <Link to={{ bot: primary.slug }} label={`${primary.name}, your primary bot`} className="flex flex-col items-center gap-1.5 py-4 text-fg md:hidden">
-            <Avatar bot={primary} size="lg" />
-            <span className="text-[17px] font-semibold">{primary.name}</span>
-            {(primary.label === "Running" || primary.unread > 0) && <span className="text-[13px] text-muted">{primary.label === "Running" ? "Working…" : `${primary.unread} new`}</span>}
-          </Link>
+          <div data-hero className="flex flex-col items-center pb-4 pt-4 md:hidden">
+            <Link to={{ bot: primary.slug }} label={`${primary.name}, your primary bot. ${preview(primary).text}${primary.unread ? `. ${primary.unread} unread` : ""}`}
+              className="flex w-full min-w-0 flex-col items-center gap-1.5 px-4 text-fg">
+              <Avatar bot={primary} size="lg" />
+              <span className="text-[17px] font-semibold">{primary.name}</span>
+              <span className="flex max-w-full items-center gap-2"><SecondLine bot={primary} /></span>
+            </Link>
+            {primary.waiting && <AnswerButton bot={primary} goal={primary.waiting} className="mt-2.5" />}
+          </div>
         )}
         {list(active)}
         {!roster.length && <p className="px-3 py-6 text-center text-muted">No bots yet. Tap <strong>+</strong> to make one.</p>}
@@ -82,24 +87,35 @@ function Group({ name, bots, open, children }: { name: string; bots: BotRosterRo
   );
 }
 
-function RosterRow({ bot, current, hero }: { bot: BotRosterRow; current: boolean; hero: boolean }): ReactNode {
+/** SecondLine is what a bot's row says under its name: what it asks, does or last heard, and how much is unread. */
+function SecondLine({ bot }: { bot: BotRosterRow }): ReactNode {
   const line = preview(bot);
   const unread = bot.archived ? 0 : bot.unread;
   return (
-    <li data-bot={bot.slug} className={cx(hero && "max-md:hidden")}>
-      <Link to={{ bot: Engine.refOf(bot) }} current={current} className={cx("flex min-w-0 items-center gap-3 rounded-[14px] px-2.5 py-2.5 text-fg hover:text-fg", current ? "bg-raised" : "hover:bg-raised/60")}>
+    <>
+      <span data-preview className={cx("min-w-0 flex-1 text-[13.5px]", line.tone === "ask" ? "line-clamp-3 wrap-anywhere" : "truncate",
+        line.tone === "live" ? "text-green" : line.tone === "ask" ? "font-semibold text-orange" : unread ? "text-fg-2" : "text-muted")}>{line.text}</span>
+      {unread > 0 && <span data-unread aria-label={`${unread} unread ${unread === 1 ? "message" : "messages"}`} className="inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full bg-accent px-1.5 text-[11.5px] font-bold tabular-nums text-on-accent">{unread}</span>}
+    </>
+  );
+}
+
+function RosterRow({ bot, current, hero }: { bot: BotRosterRow; current: boolean; hero: boolean }): ReactNode {
+  const unread = bot.archived ? 0 : bot.unread;
+  const asks = bot.archived ? null : bot.waiting;
+  return (
+    <li data-bot={bot.slug} className={cx("flex items-center rounded-[14px]", asks !== null && "md:flex-col md:items-stretch", current ? "bg-raised" : "hover:bg-raised/60", hero && "max-md:hidden")}>
+      <Link to={{ bot: Engine.refOf(bot) }} current={current} className="flex min-w-0 flex-1 items-center gap-3 rounded-[14px] px-2.5 py-2.5 text-fg hover:text-fg">
         <Avatar bot={bot} />
         <span className="flex min-w-0 flex-1 flex-col gap-0.5">
           <span className="flex items-center gap-2">
             <span className="min-w-0 flex-1 truncate text-[15.5px] font-semibold">{bot.name}</span>
             {bot.lastMessageAt && <Time inbox at={bot.lastMessageAt} className={cx("shrink-0 text-[12.5px]", unread ? "text-fg" : "text-muted")} />}
           </span>
-          <span className="flex items-center gap-2">
-            <span data-preview className={cx("min-w-0 flex-1 truncate text-[13.5px]", line.tone === "live" ? "text-green" : line.tone === "ask" ? "font-semibold text-orange" : unread ? "text-fg-2" : "text-muted")}>{line.text}</span>
-            {unread > 0 && <span data-unread aria-label={`${unread} unread ${unread === 1 ? "message" : "messages"}`} className="inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full bg-accent px-1.5 text-[11.5px] font-bold tabular-nums text-on-accent">{unread}</span>}
-          </span>
+          <span className="flex items-center gap-2"><SecondLine bot={bot} /></span>
         </span>
       </Link>
+      {asks && <AnswerButton bot={bot} goal={asks} className="mr-2.5 md:mb-2.5 md:ml-16 md:self-start" />}
     </li>
   );
 }

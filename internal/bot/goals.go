@@ -285,9 +285,11 @@ func enqueueGoalTurnTx(ctx context.Context, tx pgx.Tx, account int64, g Goal, ac
 	if err != nil {
 		return "", err
 	}
-	// What the owner said to a round that certainly never started is this one's to take.
+	// What the owner said to a round that certainly never started, and the answer the goal waited its
+	// turn with (answerGoalTx), are this one's to take.
 	if _, err := tx.Exec(ctx, `UPDATE bot_messages SET turn_id = $2::uuid WHERE role = 'user' AND turn_id IN (
-		SELECT id FROM bot_turns WHERE goal_id = $1::uuid AND status = 'failed' AND start_failed AND NOT start_uncertain)`, g.ID, turnID); err != nil {
+		SELECT id FROM bot_turns WHERE goal_id = $1::uuid AND status = 'failed' AND start_failed AND NOT start_uncertain)
+		OR goal_id = $1::uuid AND turn_id IS NULL`, g.ID, turnID); err != nil {
 		return "", err
 	}
 	if err := insertGoalEventTx(ctx, tx, account, g.ID, g.BotID, turnID, round, "round_started", "", true, "", fmt.Sprintf("Round %d (%s) queued", round, phase), now); err != nil {
@@ -296,7 +298,52 @@ func enqueueGoalTurnTx(ctx context.Context, tx pgx.Tx, account int64, g Goal, ac
 	return turnID, nil
 }
 
-// promoteNextGoalTx promotes the oldest queued goal of botID to active if no active/auditing goal exists.
+// answerGoalTx gives goal g, which waits for the owner, their message m, and the goal goes on with
+// it: at once in a round of its own, or, while another goal of the bot runs, first in line after that
+// one, in the round enqueueGoalTurnTx makes then.
+func answerGoalTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, g Goal, m *Message, now time.Time) error {
+	if _, err := tx.Exec(ctx, `UPDATE bot_messages SET goal_id = $2::uuid WHERE id = $1`, m.ID, g.ID); err != nil {
+		return err
+	}
+	running, err := scanGoal(tx.QueryRow(ctx, `SELECT `+goalColumns+` FROM bot_goals WHERE bot_id = $1::uuid AND status IN ('active', 'auditing')
+		ORDER BY updated_at DESC LIMIT 1`, b.ID))
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return err
+	}
+	waits := err == nil
+	status, summary := GoalActive, "owner replied"
+	if waits {
+		status, summary = GoalQueued, "owner replied; waits for goal "+running.ID[:8]
+	}
+	maxRounds := g.MaxRounds
+	if g.RoundCount >= maxRounds && maxRounds < MaxGoalMaxRounds { // as resumeGoalTx: it can go on
+		maxRounds = min(g.RoundCount+4, MaxGoalMaxRounds)
+	}
+	if _, err := tx.Exec(ctx, `UPDATE bot_goals SET status = $2, stall_count = 0, blocked_reason = '', pause_reason = '', max_rounds = $3,
+		next_round_after = NULL, updated_at = $4 WHERE id = $1::uuid`, g.ID, status, maxRounds, now); err != nil {
+		return err
+	}
+	if err := insertGoalEventTx(ctx, tx, account, g.ID, b.ID, "", g.RoundCount, "resumed", "", true, "", summary, now); err != nil {
+		return err
+	}
+	if waits {
+		return postGoalNoticeMessageTx(ctx, tx, account, g, "", fmt.Sprintf("Got it. This goal goes on with your answer as soon as **%s** is done.", linkText(running.Title)), now.Add(time.Millisecond))
+	}
+	round := g.RoundCount + 1
+	if err := tx.QueryRow(ctx, `INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, model_class, trigger_message_id, goal_id, goal_round, goal_phase, created_by, created_at)
+		VALUES ($1, $2::uuid, $3::uuid, 'goal', 'foreground', $4, $5::uuid, $6, 'work', $7, $8) RETURNING id::text`,
+		account, b.ID, g.ThreadID, m.ID, g.ID, round, m.Author, now).Scan(&m.TurnID); err != nil {
+		return err
+	}
+	if err := insertGoalEventTx(ctx, tx, account, g.ID, b.ID, m.TurnID, round, "round_started", "", true, "", fmt.Sprintf("Round %d (work) queued after owner reply", round), now); err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `UPDATE bot_messages SET turn_id = $2 WHERE id = $1`, m.ID, m.TurnID)
+	return err
+}
+
+// promoteNextGoalTx promotes the oldest queued goal of botID to active if no active/auditing goal
+// exists, one that waits with the owner's answer first.
 func promoteNextGoalTx(ctx context.Context, tx pgx.Tx, account int64, botID string, now time.Time) (*Goal, error) {
 	var hasRunning bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_goals WHERE bot_id = $1::uuid AND status IN ('active', 'auditing'))`, botID).Scan(&hasRunning); err != nil {
@@ -305,9 +352,9 @@ func promoteNextGoalTx(ctx context.Context, tx pgx.Tx, account int64, botID stri
 	if hasRunning {
 		return nil, nil
 	}
-	g, err := scanGoal(tx.QueryRow(ctx, `SELECT `+goalColumns+` FROM bot_goals
+	g, err := scanGoal(tx.QueryRow(ctx, `SELECT `+goalColumns+` FROM bot_goals g
 		WHERE account_id = $1 AND bot_id = $2::uuid AND status = 'queued'
-		ORDER BY created_at, id LIMIT 1 FOR UPDATE`, account, botID))
+		ORDER BY EXISTS (SELECT 1 FROM bot_messages m WHERE m.goal_id = g.id AND m.turn_id IS NULL) DESC, created_at, id LIMIT 1 FOR UPDATE`, account, botID))
 	if errors.Is(err, ErrNotFound) {
 		return nil, nil
 	}
@@ -327,7 +374,11 @@ func promoteNextGoalTx(ctx context.Context, tx pgx.Tx, account int64, botID stri
 	if err != nil {
 		return nil, err
 	}
-	if err := goalNoteTx(ctx, tx, b, g, "Started", "", now); err != nil {
+	what := "Started"
+	if g.RoundCount > 0 {
+		what = "Resumed"
+	}
+	if err := goalNoteTx(ctx, tx, b, g, what, "", now); err != nil {
 		return nil, err
 	}
 	return &g, nil

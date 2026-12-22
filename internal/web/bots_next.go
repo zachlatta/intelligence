@@ -109,13 +109,26 @@ type botRosterRow struct {
 	Preview         string     `json:"preview"` // its newest message as plain text
 	LastMessageRole string     `json:"lastMessageRole"`
 	LastMessageAt   *time.Time `json:"lastMessageAt" tstype:"string | null"`
+	FromOwner       bool       `json:"fromOwner"` // whether the owner wrote its newest message
+	Sender          string     `json:"sender"`    // else who did, by name
 	GoalTitle       string     `json:"goalTitle"` // its live goal (active, auditing or needs_input)
 	GoalStatus      string     `json:"goalStatus"`
 	OpenGoals       int64      `json:"openGoals"`
-	Model           string     `json:"model"`
-	ModelIsGroup    bool       `json:"modelIsGroup"`
-	Host            string     `json:"host"`
-	DefaultThreadID string     `json:"defaultThreadId"`
+	// The goal that waits for the owner's answer (the last to ask), and how many do; nil when none.
+	Waiting         *botWaitingGoal `json:"waiting" tstype:"BotWaitingGoal | null"`
+	WaitingGoals    int64           `json:"waitingGoals"`
+	Model           string          `json:"model"`
+	ModelIsGroup    bool            `json:"modelIsGroup"`
+	Host            string          `json:"host"`
+	DefaultThreadID string          `json:"defaultThreadId"`
+}
+
+// botWaitingGoal is a goal that waits for the owner's answer, in its thread.
+type botWaitingGoal struct {
+	ID       string `json:"id"`
+	ThreadID string `json:"threadId"`
+	Title    string `json:"title"`
+	Question string `json:"question"` // as plain text
 }
 
 // botRoster is "roster": every bot of the account, first and whenever any of them changes: the
@@ -153,11 +166,15 @@ func readBotRoster(ctx context.Context, p *pgxpool.Pool) (botRoster, error) {
 				ID: b.ID, Slug: b.Slug, Name: b.Name, Avatar: b.Avatar(), Tone: b.Tone(), Role: b.Role, Status: b.Status,
 				Archived: b.Archived(), Primary: b.Primary, Label: b.Label(), Unread: b.UnreadCount, Preview: b.PreviewText(),
 				LastMessageRole: b.LastMessageRole, GoalTitle: b.ActiveGoalTitle, GoalStatus: b.ActiveGoalStatus, OpenGoals: b.OpenGoals,
+				FromOwner: b.LastMessageFromOwner, Sender: b.LastMessageSender, WaitingGoals: b.WaitingGoals,
 				Model: b.ModelLabel(), ModelIsGroup: b.ModelGroup != "", Host: b.Host, DefaultThreadID: threads[b.ID],
 			}
 			if b.LastMessageAt != nil {
 				at := b.LastMessageAt.UTC()
 				row.LastMessageAt = &at
+			}
+			if b.WaitingGoalID != "" {
+				row.Waiting = &botWaitingGoal{ID: b.WaitingGoalID, ThreadID: b.WaitingGoalThread, Title: b.WaitingGoalTitle, Question: botQuestionText(b.WaitingQuestion)}
 			}
 			out.Bots = append(out.Bots, row)
 		}

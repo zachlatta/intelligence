@@ -238,7 +238,7 @@ The hierarchy is hosts > workspaces > agents:
   models, each a fixed provider/model or a model group (`model_group_id`, `bg_model_group_id`), runtime `paseo` or `container`, host, repository, notify policy,
   quiet hours, who made it), `bot_files` (each bot's own files, siloed per bot, with SHA-256 and
   provenance `origin_class`) and `bot_file_revisions` (append-only history of every write and
-  delete), `bot_threads`, `bot_messages` (`client_message_id`: the sending page's own id for a message, once per bot), `bot_mcp_app_invocations` (standard MCP App tool
+  delete), `bot_threads`, `bot_messages` (`client_message_id`: the sending page's own id for a message, once per bot; `goal_id`: the goal whose question it answers), `bot_mcp_app_invocations` (standard MCP App tool
   invocations captured from bot turns; never holds presigned `embedURL`s), `bot_turns` (execution turns, one at a time per lane),
   `bot_file_conflicts` (a turn's file edits that could not be merged),
   `bot_turn_replaced_starts` and `bot_start_outages` (starts a retry replaced, and which bots cannot
@@ -246,7 +246,9 @@ The hierarchy is hosts > workspaces > agents:
   `bot_messages.id` the account has read), with the views `bot_status` (its `unread_count`: the
   bot's replies for the owner past that cursor — turns with an owner message, posted routine
   replies, or an explicit owner ask via `intelligence bot notify` or a goal needing owner
-  attention), `bot_thread_status` (each thread's own live activity) and `bot_routine_status`; `agent_approval_token_uses.bot_id` names the bot an agent token touched: Bots, below.
+  attention; its `waiting_goal*` columns: the goal that waits for the owner's answer, also while
+  another runs), `bot_unread_messages` (those unread replies, one by one), `bot_message_senders` (who
+  wrote each message: the owner, or a bot's or agent's name), `bot_thread_status` (each thread's own live activity) and `bot_routine_status`; `agent_approval_token_uses.bot_id` names the bot an agent token touched: Bots, below.
 - `gmail_connections` (the account's Gmail mailbox: its address, the account holder's own
   addresses, how far it is read, and its Google token, sealed with `CONNECTIONS_KEY`, so reading it
   gives nothing) and `emails` (every email it received, and what it did and why): Email triggers,
@@ -5314,9 +5316,13 @@ containers and model groups:
   against real state before completion (or loops back to `active` if gaps remain). Consecutive
   rounds without progress or without a checkpoint auto-pause (`stalled`), hitting `max_rounds`
   auto-pauses (`max_rounds_reached`), and replying in its thread when a goal is `needs_input`
-  automatically resumes it and carries the reply into the next round. Live progress appears in the
+  automatically resumes it and carries the reply into the next round (`answerGoalTx`): at once, or,
+  while another goal of the bot runs, first in line after that one, which a note in the thread
+  says. A message with a `goalId` answers that goal; without one, the goal of the thread that asked last. Live progress appears in the
   slim Goal Strip beneath the chat header of the goal's thread (only when it is `active`, `auditing`
-  or `needs_input`) and in the Workspace drawer's Goals tab.
+  or `needs_input`) and in the Workspace drawer's Goals tab. A goal that waits shows its question
+  there in plain text, first, with an **Answer** button in place of Resume, and in the main chat and
+  the bot list as well: Answer opens the goal's thread with the box ready for the answer.
 
 **Execution** (`internal/bot/engine.go`, `scheduler.go`; `bot.Engine`, run by the server's
 workers) makes a pass every 15 seconds, and at once (a second at most) when a message is posted, a
@@ -5616,7 +5622,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `PUT /api/bots/{id}` | owner, token `bot_edit` | change any field (and `status` `active` or `paused`, and `maxTurns`, how many turns run at once) |
 | `DELETE /api/bots/{id}` | owner, token `bot_delete` | archive the bot |
 | `POST /api/bots/{id}/threads` `{"title"}` | owner, token `launch`/`input` | 201 the thread |
-| `POST /api/bots/{id}/messages` `{"text", "threadId"?, "clientMessageId"?}` | owner, token `launch`/`input` | 201 the message with its `turnId`; sent again with the same `clientMessageId` (a page's own id for it), 200 with the message already posted, and 409 when its text or thread differ; the owner's text may carry `[attachment:<uuid>]` references (Attachments, above) |
+| `POST /api/bots/{id}/messages` `{"text", "threadId"?, "clientMessageId"?, "goalId"?}` | owner, token `launch`/`input` | 201 the message with its `turnId`; sent again with the same `clientMessageId` (a page's own id for it), 200 with the message already posted, and 409 when its text or thread differ; `goalId` names the goal of that thread it answers (404 for any other); the owner's text may carry `[attachment:<uuid>]` references (Attachments, above) |
 | `PUT /api/bots/{id}/files` `{"path", "content", "expectSha256"?}`, `DELETE` `{"path"}` | owner, token `create` or `bot_edit` | write (with a revision), delete |
 | `POST /api/bots/{id}/routines` | owner, token `create` or `bot_edit` | 201 the routine (`name`, `instructions`, `cron`+`tz` or `every` or `at`, `gateCommand`, `isolatedSession`, `overlapPolicy`, `modelClass`, `maxConsecutiveFailures`) |
 | `PUT`, `DELETE /api/bots/{id}/routines/{rid}` | owner, token `bot_edit` | change, remove |
@@ -5648,14 +5654,16 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
 - `/bots` (`?new=1`: with the New bot form), Bots in the page switcher (⌘8): the roster from
   `bot_status`, read like a messaging
   inbox: the primary bot first (a gold ★ on its avatar; on a phone, a large avatar at the top of
-  the inbox that opens its chat), then the active ones, the one with the newest message first;
+  the inbox that opens its chat, with the same second line as any row), then the active ones, the one with the newest message first;
   paused and archived ones fold below. Each row shows only its avatar (`bots.emoji`, at most 16
   characters, or its name's first letter, on a colour kept from its slug; a pulsing dot while any of its
   threads works), name, when its newest message came (`last_message_at`, as "Just now", "2m",
   "Yesterday" or a weekday, in the reader's own days), that message's first line
   with something to read (`last_message_preview`, which skips blank lines, code fences, rules,
   table delimiter rows and bare block markers), shown as plain text without its Markdown, a table
-  row's cells joined with " · " (`Working…` while a turn runs) and, when it has replied since it was
+  row's cells joined with " · ", after `You:` when it is yours or its sender's name when another bot
+  or an agent wrote it (`Working…` while a turn runs, and what a goal asks, with **Answer**, for as
+  long as one waits for you, whatever else runs) and, when it has replied since it was
   last opened, how many messages are unread (`bot_status.unread_count`); its models, runtime,
   routines and pages are in its chat's Workspace, not the list. A search pill at the top
   filters it, on a phone too. The list stays live while a chat is open. The page switcher is a round
@@ -5675,17 +5683,23 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   with a ▾ menu of its threads (the 100 last active and the one shown;
   each says Working or Queued while it is) and its living
   pages, a quiet second line (its model, or `Working…` while the thread shown has a turn at work)
-  and three icons: New chat, Workspace and Settings. The chat shows the thread's last 100 messages, Markdown rendered (raw HTML shown as
+  and three icons: New chat, Workspace and Settings. The chat starts with the thread's last 100 messages, and scrolling up loads the ones before them, page by page to the first, without moving what you read; Markdown rendered (raw HTML shown as
   text) with local times, then follows `GET /api/bots/{id}/stream`: new messages, what the bot is
   doing, and the running turn's agent's activity, with a link to its live transcript. The bot's
   replies are prose straight on the page in a centered reading column (code blocks with a Copy
   button in a row of its own on a touch screen; tables that keep their words whole and scroll
-  sideways inside themselves, with a shade at the edge that has more), yours sit in a tinted bubble,
+  sideways inside themselves, with a shade at the edge that has more), yours sit in a tinted bubble
+  on the right, what another bot or an agent wrote to the bot is on the left under its sender's name,
   and each has a quiet line
   under it with its time and, once its turn's agent is known, a Transcript link. While a turn
   runs, its reply appears at the foot of the chat as its agent writes it, its tool steps folded
   into one line above it ("Searching PDW · 3 steps", open on a tap), only its changed blocks
-  redrawn; the posted reply takes over its row. At the bottom, the chat follows what is new.
+  redrawn; the posted reply takes over its row. A chat with
+  unread messages opens with the first of them near the top of the screen, under a small **New**
+  line, whether from the list, a notification or a cold start, and when the page comes back from the
+  background at the chat's end; when less than a screen follows it, the chat opens at its end with
+  that message in view. With nothing unread it opens at its end, or where you left it; the browser's
+  Back always keeps your place. At the bottom, the chat follows what is new.
   Scrolled up, it stays where you are reading:
   messages, live activity, cards, images and app frames that arrive, load or resize do not move it,
   and a **New messages** button above the composer appears when a message or a new reply arrives; it
@@ -5742,6 +5756,7 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
     (the last two also over a reload, in the browser's storage). The last five chats stay on the
     page, hidden, so going back to one is instant and its MCP Apps keep running; one stream follows
     the thread shown, and a chat shown again resumes after its last message.
+    A bot is marked read only once the stream has said what was unread.
   - A message shows on Enter as Sending, and is posted with a `clientMessageId`. One that fails
     keeps its words with Retry, Edit and Discard, also over a reload; Retry sends the same id, so
     it is never posted twice (`ts/bots_next/outbox.ts`). Each tab keeps its own drafts and unsent
@@ -5762,14 +5777,15 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   bot as a row of the list shows it, in its order) first and whenever any bot changes
   (`fleet.BotsTopic`), then `ready`, and a `ping` at each keepalive interval, so a page that slept
   can tell its connection died.
-- `GET /api/bots/{id}/stream` (`?thread=`, `?after_event_id=`, `?cards=all`: also the cards of
+- `GET /api/bots/{id}/stream` (`?thread=`, `?after_event_id=`, `?before_event_id=`, `?cards=all`: also the cards of
   messages before it, for a page that resumes): Server-Sent Events, as the run
   page's: `bot` (the thread's state: `label`, queued turns, its active turn, that turn's host, agent, agent
-  status and transcript link; the bot's live `goals`, each with its `threadId`; and `workingThreads`, every
+  status and transcript link; the bot's live `goals`, each with its `threadId` and, when it waits, its `question`, those first; and `workingThreads`, every
   thread of the bot with a turn at work), `turns` (the thread's newest 10),
   `starts` (its turns that could not start and have not since: why,
-  whether each is being retried and when, and whether the retry route takes it), `message` (each message, oldest first,
-  with its rendered `html` and hydrated `cards`; its id resumes the stream), `cards` (updated
+  whether each is being retried and when, and whether the retry route takes it), `history` (`firstId`, the thread's very first message, and `unreadId`, its
+  first unread one or 0), `message` (each message, oldest first,
+  with its rendered `html`, `fromOwner` or its `sender`, and hydrated `cards`; its id resumes the stream), `cards` (updated
   inline cards for an already-streamed message, such as a Living Page card attached after workspace
   collection), `blocks` (the running turn's agent's
   transcript from the turn's first entry, as the run page renders it), `activity` (the running
@@ -5778,6 +5794,8 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   `Running intelligence sql` or `Searching PDW`, with its `status`; an empty one once the turn
   ends), then `ready`, then the same as things change. It listens on `fleet.BotTopic`, the running agent's host's agents and its
   transcript, subscribed before each read, and resumes from `Last-Event-ID`.
+  `?before_event_id=<message id>` answers with `history`, the 50 messages before that one (with
+  `?after_event_id=`, all after it, at most 1,000) and `ready`, and ends.
 
 **Agent sessions** (`internal/workflow/bot_agent_sessions.go`, `internal/web/bot_agent_sessions.go`).
 A bot manages workflow runs itself with an agent session: an agent approval token (Agent approval

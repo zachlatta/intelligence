@@ -76,8 +76,8 @@ export class Outbox {
     return this.list;
   }
 
-  /** send shows and posts text with files; it resolves once the server has it, and rejects if that fails. */
-  send(botId: string, threadId: string, text: string, files: SendFile[] = []): Promise<void> {
+  /** send shows and posts text with files, as the answer to goalId if given; it resolves once the server has it, and rejects if that fails. */
+  send(botId: string, threadId: string, text: string, files: SendFile[] = [], goalId = ""): Promise<void> {
     const m: OutMessage = {
       clientId: (this.deps.newId ?? (() => crypto.randomUUID()))(),
       botId,
@@ -89,6 +89,7 @@ export class Outbox {
       error: "",
       createdAt: (this.deps.now ?? (() => new Date()))().toISOString(),
       serverId: 0,
+      ...(goalId && { goalId }),
     };
     this.files.set(m.clientId, files);
     this.set([...this.list, m]);
@@ -166,7 +167,7 @@ export class Outbox {
         body = withFiles(m.text, files);
         this.patch(clientId, { body, status: "sending" });
       }
-      const got = await (this.deps.post ?? postMessage)(m.botId, { text: body, threadId: m.threadId, clientMessageId: clientId });
+      const got = await (this.deps.post ?? postMessage)(m.botId, { text: body, threadId: m.threadId, clientMessageId: clientId, ...(m.goalId && { goalId: m.goalId }) });
       if (!this.get(clientId)) return;
       this.patch(clientId, { status: "sent", serverId: got.id });
       const sent = this.get(clientId);

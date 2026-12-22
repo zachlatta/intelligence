@@ -1,6 +1,7 @@
 package web
 
 import (
+	"cmp"
 	"strings"
 	"unicode/utf8"
 
@@ -39,6 +40,19 @@ func botPreviewText(s string) string {
 		return out
 	}
 	return strings.TrimRight(string([]rune(out)[:botPreviewRunes]), " ") + "…"
+}
+
+// botQuestionText is what a goal asks its owner (bot_goals.blocked_reason, Markdown) as plain text,
+// each line of it on its own.
+func botQuestionText(s string) string {
+	var out []string
+	for line := range strings.Lines(s) {
+		t := botPlainText(line)
+		if t != "" {
+			out = append(out, t)
+		}
+	}
+	return cmp.Or(strings.Join(out, "\n"), "This goal needs your answer to go on.")
 }
 
 // botTableCells splits a one-line Markdown table row into its cells: the line has a pipe outside

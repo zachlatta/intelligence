@@ -8,12 +8,14 @@ import type {
   BotRosterRow,
   BotRosterSSEEventMap,
   BotSSEEventMap,
+  BotStreamMessage,
   BotsNextBoot,
   BotThread,
   BotThreadRequest,
 } from "../api/types.gen";
 import { sqlLiteral } from "../bots/logic";
-import { applyEvent, emptyThread, lastMessageId, threadCancelTarget, type OutMessage, type ThreadState } from "./chatstate";
+import { openSSEStream } from "../api/sse";
+import { applyEvent, emptyThread, hasOlder, lastMessageId, openAt, threadCancelTarget, withOlder, type OutMessage, type ThreadState } from "./chatstate";
 import { browserStore, Drafts, ScrollPlaces, type Draft, type KeyValue } from "./memory";
 import { Outbox, type SendFile } from "./outbox";
 import { BASE, parseRoute, Router, type Route } from "./router";
@@ -26,7 +28,15 @@ export interface ThreadRow {
   title: string;
   main: boolean;
   status: string; // running, queued or "": what its turns are doing
-  goal: string; // its live goal's title
+  goal: string; // its live goal, one that waits for an answer first
+  asks: boolean; // that one waits
+}
+
+/** GoalRef names a goal that waits for an answer. */
+export interface GoalRef {
+  id: string;
+  threadId: string;
+  title: string;
 }
 
 export interface Toast {
@@ -41,6 +51,7 @@ export interface AppState {
   threadLists: Record<string, ThreadRow[]>; // by bot
   panes: { botId: string; threadId: string }[]; // chats kept on the page, the one shown last
   outbox: readonly OutMessage[];
+  answering: Record<string, GoalRef>; // the goal each thread's box answers
   offline: boolean; // the connection has been gone long enough to say so
   toast: Toast | null;
 }
@@ -52,13 +63,30 @@ const TOAST_MS = 6000;
 /** A sent message should come back on the stream; past this, the stream is asked again from before it. */
 const ECHO_MS = 3000;
 
-const CHAT_EVENTS = ["bot", "turns", "starts", "message", "cards", "blocks", "activity", "ready"] as const;
+/** This long after the page is shown again, what a new connection brings still came while it was away. */
+const WOKEN_MS = 30_000;
+/** An older page that has not come by then failed. */
+const OLDER_MS = 20_000;
+
+const CHAT_EVENTS = ["bot", "turns", "starts", "history", "message", "cards", "blocks", "activity", "ready"] as const;
 
 export interface EngineDeps {
   boot: BotsNextBoot;
   local?: KeyValue;
   session?: KeyValue;
   locks?: Locks;
+}
+
+/** Chat is the shown thread's stream. */
+interface Chat {
+  botId: string;
+  threadId: string;
+  live: Live;
+  opening: ThreadState | null; // not shown yet: its first messages are still coming
+  held: boolean; // opening is all here but for the older messages it opens at
+  catching: boolean; // the connection has not said ready yet
+  entry: "link" | "back" | ""; // how the reader came, until it is ready
+  awayId: number; // the first message that came while the page was away
 }
 
 export class Engine {
@@ -72,7 +100,9 @@ export class Engine {
   private readonly tab: Tab;
   private readonly bots: Set<string>; // the signed-in account's, when the page loaded
   private roster: Live | null = null;
-  private chat: { threadId: string; live: Live; opening: ThreadState | null } | null = null;
+  private chat: Chat | null = null;
+  private awayUntil = 0;
+  private readonly paging = new Map<string, Promise<void>>(); // older messages being loaded, by thread
   private resumeFrom = 0; // where the chat's stream resumes, when before its last message
   private lastBeat = Date.now();
   private threadAsks = 0;
@@ -97,7 +127,7 @@ export class Engine {
     this.bots = new Set(deps.boot.roster.bots.map((b) => b.id));
     this.outbox.keepBots(this.bots);
     this.drafts.keepBots(this.bots);
-    this.router = new Router(() => this.routed());
+    this.router = new Router((_, popped) => this.routed(popped));
     this.store = new Store<AppState>({
       route: this.router.route,
       roster: deps.boot.roster.bots,
@@ -105,6 +135,7 @@ export class Engine {
       threadLists: {},
       panes: [],
       outbox: this.outbox.all(),
+      answering: {},
       offline: false,
       toast: null,
     });
@@ -150,8 +181,19 @@ export class Engine {
     const url = new URL(d.path, location.origin);
     if (url.origin !== location.origin || (url.pathname !== BASE && !url.pathname.startsWith(`${BASE}/`))) return;
     const to = parseRoute(url);
-    if (to.bot && !this.botOf(to.bot)) return;
+    const bot = this.botOf(to.bot);
+    if (to.bot && !bot) return;
+    const here = this.chat;
     this.router.go(to);
+    // the chat was open already: it still goes to what is new
+    if (here && here === this.chat && bot && here.threadId === (to.thread || bot.defaultThreadId)) {
+      const t = this.threadOf(here.threadId);
+      if (here.awayId) this.publish(here.threadId, openAt(t, here.awayId, true));
+      else if (!here.entry) {
+        here.entry = "link";
+        if (!here.catching) here.live.reopen();
+      }
+    }
     e.ports[0]?.postMessage(true);
   }
 
@@ -197,7 +239,7 @@ export class Engine {
     return b.archived ? b.id : b.slug;
   }
 
-  private routed(): void {
+  private routed(popped = false): void {
     const route = this.router.route;
     const bot = this.botOf(route.bot);
     if (this.store.get().route !== route) this.store.set({ route });
@@ -214,12 +256,12 @@ export class Engine {
         threads: s.threads[threadId] ? s.threads : { ...s.threads, [threadId]: emptyThread() },
       });
     }
-    this.follow(bot.id, threadId);
+    this.follow(bot.id, threadId, popped ? "back" : "link");
     this.markRead(); // a living page that covered the chat may have closed
   }
 
   /** follow keeps the shown thread's stream open, and only that one: the rest catch up when shown. */
-  private follow(botId: string, threadId: string): void {
+  private follow(botId: string, threadId: string, entry: Chat["entry"] = ""): void {
     if ((this.chat?.threadId ?? "") === threadId) return;
     this.chat?.live.close();
     this.chat = null;
@@ -227,7 +269,9 @@ export class Engine {
     this.places.save();
     if (!threadId) return;
     this.unread.add(botId);
-    const live = openLive<BotSSEEventMap>({
+    const chat: Chat = { botId, threadId, live: { reopen: () => {}, close: () => {} }, opening: null, held: false, catching: true, entry, awayId: 0 };
+    this.chat = chat;
+    chat.live = openLive<BotSSEEventMap>({
       url: () => this.streamURL(botId, threadId),
       events: CHAT_EVENTS,
       on: Object.fromEntries(
@@ -236,7 +280,6 @@ export class Engine {
       connected: (up) => this.connected(up),
       failing: () => void this.checkSignedIn(),
     });
-    this.chat = { threadId, live, opening: null };
     void this.loadThreads(botId, threadId);
   }
 
@@ -245,6 +288,7 @@ export class Engine {
     const last = lastMessageId(t);
     const after = this.resumeFrom > 0 ? Math.min(this.resumeFrom, last) : last;
     this.resumeFrom = 0;
+    if (this.chat) this.chat.catching = true;
     const q = new URLSearchParams({ thread: threadId });
     if (after > 0) {
       q.set("after_event_id", String(after));
@@ -254,13 +298,33 @@ export class Engine {
   }
 
   private received<K extends keyof BotSSEEventMap>(botId: string, threadId: string, name: K, data: BotSSEEventMap[K]): void {
-    const { threads } = this.store.get();
-    const kept = threads[threadId] ?? emptyThread();
-    const was = this.chat?.opening ?? kept;
-    const next = applyEvent(was, threadId, name, data);
-    // a chat's first messages come one by one: they show together, once all are here
-    if (this.chat) this.chat.opening = next.ready ? null : next;
-    if (next.ready && next !== kept) this.store.set({ threads: { ...threads, [threadId]: next } });
+    const chat = this.chat;
+    if (!chat) return;
+    const was = this.threadOf(threadId);
+    let next = applyEvent(was, threadId, name, data);
+    if (name === "ready") {
+      chat.catching = false;
+      const reach = this.openingAt(chat, next);
+      if (reach && reach < (next.messages[0]?.id ?? 0) && hasOlder(next)) {
+        // it opens at a message older than these: with it, unless it shows already
+        chat.held = !was.ready;
+        const entry = chat.entry;
+        this.publish(threadId, next);
+        void this.loadOlder(botId, threadId, reach).then(() => {
+          if (this.chat !== chat) return;
+          chat.held = false;
+          chat.entry = entry;
+          this.publish(threadId, this.opened(chat, this.threadOf(threadId)));
+          this.markRead();
+        });
+        return;
+      }
+      next = this.opened(chat, next);
+    } else if (name === "message" && was.ready && next !== was && (chat.entry || this.away(chat)) && next.messages.some((m) => m.id === next.unreadId)) {
+      next = this.opened(chat, next, true);
+    }
+    this.publish(threadId, next);
+    if (name === "ready") this.markRead();
     if (name === "message") {
       const m = data as BotSSEEventMap["message"];
       if (m.clientMessageId) this.outbox.arrived(m.clientMessageId);
@@ -269,6 +333,79 @@ export class Engine {
         this.markRead();
       }
     }
+  }
+
+  /** threadOf is the thread as it is now, also while its first messages are still coming. */
+  private threadOf(threadId: string): ThreadState {
+    return (this.chat?.threadId === threadId ? this.chat.opening : null) ?? this.store.get().threads[threadId] ?? emptyThread();
+  }
+
+  /** publish shows the thread as t. A chat's first messages come one by one: they show together, once all are here. */
+  private publish(threadId: string, t: ThreadState): void {
+    if (this.chat?.threadId === threadId) {
+      const wait = this.chat.held || !t.ready;
+      this.chat.opening = wait ? t : null;
+      if (wait) return;
+    }
+    const { threads } = this.store.get();
+    if (threads[threadId] !== t) this.store.set({ threads: { ...threads, [threadId]: t } });
+  }
+
+  /** away: what comes now came while the reader was not looking. */
+  private away(chat: Chat): boolean {
+    return document.visibilityState !== "visible" || this.store.get().route.page !== "" || (chat.catching && Date.now() < this.awayUntil);
+  }
+
+  /** openingAt is the message the chat opens at: the first unread one, else where the reader was; 0 for its end. */
+  private openingAt(chat: Chat, t: ThreadState): number {
+    const place = this.places.get(chat.threadId);
+    const was = place.end ? 0 : (place.id ?? 0);
+    if (!chat.entry) return this.woken() ? t.unreadId : 0;
+    return t.unreadId && (chat.entry === "link" || place.end) ? t.unreadId : was;
+  }
+
+  private woken(): boolean {
+    return Date.now() < this.awayUntil;
+  }
+
+  /**
+   * opened puts the "New" line above the first unread message, and goes there: when the reader
+   * opened the chat, or was at its end when the page went away. Going back, or away from the middle
+   * of the chat, keeps their place; a chat being read is left alone.
+   */
+  private opened(chat: Chat, t: ThreadState, away = this.woken()): ThreadState {
+    const { entry } = chat;
+    if (!chat.catching) chat.entry = "";
+    if (!entry && !away) return t;
+    if (!t.unreadId) return entry && t.open.id ? openAt(t, 0, false) : t;
+    if (!entry) {
+      if (t.open.id === t.unreadId) return t;
+      chat.awayId = t.unreadId;
+    }
+    return openAt(t, t.unreadId, entry === "link" || this.places.get(chat.threadId).end);
+  }
+
+  /** loadOlder loads the messages before the oldest here, back to message through if given. */
+  loadOlder(botId: string, threadId: string, through = 0): Promise<void> {
+    const going = this.paging.get(threadId);
+    if (going) return through ? going.then(() => this.loadOlder(botId, threadId, through)) : going;
+    const t = this.threadOf(threadId);
+    const before = t.messages[0]?.id ?? 0;
+    if (!hasOlder(t) || before <= through || (through && t.older === "failed")) return Promise.resolve();
+    this.publish(threadId, { ...t, older: "loading" });
+    let more = false;
+    const run = olderPage(botId, threadId, before, through).then(
+      ({ messages, firstId }) => {
+        more = through > 0 && messages.length > 0;
+        this.publish(threadId, { ...withOlder(this.threadOf(threadId), before, messages, messages.length || through ? firstId : before), older: "" });
+      },
+      () => {
+        this.publish(threadId, { ...this.threadOf(threadId), older: "failed" });
+        void this.checkSignedIn();
+      },
+    ).finally(() => this.paging.delete(threadId));
+    this.paging.set(threadId, run);
+    return run.then(() => (more ? this.loadOlder(botId, threadId, through) : undefined));
   }
 
   // --- staying connected
@@ -288,8 +425,11 @@ export class Engine {
   private awake(): void {
     if (document.visibilityState !== "visible") {
       this.places.save();
+      if (this.chat && this.awayUntil !== Infinity) this.chat.awayId = 0;
+      this.awayUntil = Infinity;
       return;
     }
+    if (this.awayUntil === Infinity) this.awayUntil = Date.now() + WOKEN_MS;
     if (Date.now() - this.lastBeat > this.boot.pingMs * 2) this.reconnect();
     this.markRead();
   }
@@ -316,8 +456,12 @@ export class Engine {
 
   // --- reading
 
-  /** markRead tells the server the shown bot is read, once its chat is in view: not under a living page. */
+  /**
+   * markRead tells the server the shown bot is read, once its chat is in view: not under a living
+   * page, and not before the stream has said what was unread.
+   */
   private markRead(): void {
+    if (this.chat?.catching || this.chat?.held) return;
     const { panes, route } = this.store.get();
     const botId = this.chat && !route.page ? (panes[panes.length - 1]?.botId ?? "") : "";
     if (!this.unread.has(botId) || document.visibilityState !== "visible" || !document.hasFocus()) return;
@@ -360,8 +504,28 @@ export class Engine {
     }
   }
 
-  send(botId: string, threadId: string, text: string, files: SendFile[]): Promise<void> {
-    return this.outbox.send(botId, threadId, text, files);
+  /** send posts a message; with a goal, as the answer to its question. */
+  send(botId: string, threadId: string, text: string, files: SendFile[], goalId = ""): Promise<void> {
+    return this.outbox.send(botId, threadId, text, files, goalId);
+  }
+
+  /** answer opens a waiting goal's thread, whose box then answers it. */
+  answer(b: BotRosterRow, g: GoalRef): void {
+    this.answering(g.threadId, { id: g.id, threadId: g.threadId, title: g.title });
+    this.router.go({ bot: Engine.refOf(b), thread: g.threadId === b.defaultThreadId ? "" : g.threadId });
+  }
+
+  /** goal is one of the bot's goals that waits, as its chats know it. */
+  goal(botId: string, goalId: string): GoalRef | undefined {
+    const { roster, threads } = this.store.get();
+    const row = roster.find((b) => b.id === botId)?.waiting;
+    return row?.id === goalId ? row : Object.values(threads).flatMap((t) => t.bot?.goals ?? []).find((g) => g.id === goalId && g.status === "needs_input");
+  }
+
+  /** answering is the goal the thread's box answers from now on; null: none. */
+  answering(threadId: string, g: GoalRef | null): void {
+    const { [threadId]: _, ...rest } = this.store.get().answering;
+    this.store.set({ answering: g ? { ...rest, [threadId]: g } : rest });
   }
 
   async newThread(b: BotRosterRow): Promise<void> {
@@ -397,10 +561,37 @@ export class Engine {
   }
 }
 
+/** olderPage is the page of a thread's messages before one (or all from message through on), on a stream that ends. */
+function olderPage(botId: string, threadId: string, before: number, through: number): Promise<{ messages: BotStreamMessage[]; firstId: number }> {
+  return new Promise((resolve, reject) => {
+    const messages: BotStreamMessage[] = [];
+    let firstId = 0;
+    const q = new URLSearchParams({ thread: threadId, before_event_id: String(before) });
+    if (through > 1) q.set("after_event_id", String(through - 1));
+    const done = (fn: () => void): void => {
+      clearTimeout(timer);
+      stream.close();
+      fn();
+    };
+    const failed = (): void => done(() => reject(new Error("Older messages did not load.")));
+    const timer = setTimeout(failed, OLDER_MS);
+    const stream = openSSEStream<BotSSEEventMap>(`/api/bots/${encodeURIComponent(botId)}/stream?${q.toString()}`, {
+      events: ["history", "message", "ready"],
+      on: {
+        history: (h) => (firstId = h.firstId),
+        message: (m) => messages.push(m),
+        ready: () => done(() => resolve({ messages, firstId })),
+      },
+      onError: failed,
+    });
+  });
+}
+
 function newRow(b: Bot): BotRosterRow {
   return {
     id: b.id, slug: b.slug, name: b.name, avatar: b.emoji || b.name.slice(0, 1).toUpperCase(), tone: 0, role: b.role, status: "active",
     archived: false, primary: b.primary, label: "Idle", unread: 0, preview: "", lastMessageRole: "", lastMessageAt: null,
+    fromOwner: false, sender: "", waiting: null, waitingGoals: 0,
     goalTitle: "", goalStatus: "", openGoals: 0, model: "", modelIsGroup: false, host: "", defaultThreadId: b.defaultThreadId,
   };
 }
@@ -413,14 +604,16 @@ export function threadsQuery(botId: string, shown: string): string {
   return `SELECT th.id::text, th.title, th.is_default,
 (SELECT CASE WHEN bool_or(t.status IN ('starting', 'running')) THEN 'running' WHEN bool_or(t.status = 'queued') THEN 'queued' ELSE '' END
   FROM bot_turns t WHERE t.thread_id = th.id AND t.status IN ('queued', 'starting', 'running')),
-coalesce((SELECT g.title FROM bot_goals g WHERE g.thread_id = th.id AND g.status IN ('active', 'auditing', 'needs_input') ORDER BY g.updated_at DESC LIMIT 1), '')
+coalesce((SELECT g.title FROM bot_goals g WHERE g.thread_id = th.id AND g.status IN ('active', 'auditing', 'needs_input') ORDER BY g.status = 'needs_input' DESC, g.updated_at DESC LIMIT 1), ''),
+EXISTS (SELECT 1 FROM bot_goals g WHERE g.thread_id = th.id AND g.status = 'needs_input')
 FROM bot_threads th WHERE th.bot_id = ${sqlLiteral(botId)}::uuid AND th.archived_at IS NULL AND (th.id::text = ${sqlLiteral(shown)} OR th.id IN (
   SELECT id FROM bot_threads WHERE bot_id = ${sqlLiteral(botId)}::uuid AND archived_at IS NULL ORDER BY is_default DESC, coalesce(last_message_at, created_at) DESC LIMIT 100))
 ORDER BY th.is_default DESC, coalesce(th.last_message_at, th.created_at) DESC`;
 }
 
 function threadRow(r: unknown[]): ThreadRow {
-  return { id: String(r[0]), title: String(r[1] ?? ""), main: r[2] === true || r[2] === "true" || r[2] === "t", status: String(r[3] ?? ""), goal: String(r[4] ?? "") };
+  const yes = (v: unknown): boolean => v === true || v === "true" || v === "t";
+  return { id: String(r[0]), title: String(r[1] ?? ""), main: yes(r[2]), status: String(r[3] ?? ""), goal: String(r[4] ?? ""), asks: yes(r[5]) };
 }
 
 /** threadName is a thread's title, "Main" for the untitled main one, else "Thread" and its id's start. */

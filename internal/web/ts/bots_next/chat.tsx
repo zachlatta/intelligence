@@ -1,18 +1,20 @@
 // One thread's chat: its header, its goals, the messages and the composer. The last few chats stay
 // on the page, hidden, so going back to one is instant and its MCP Apps keep running.
 
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { BotRosterRow, BotStreamGoal } from "../api/types.gen";
-import { chatItems, emptyThread, lastMessageId, threadGoals, threadStatus } from "./chatstate";
+import { chatItems, emptyThread, hasOlder, lastMessageId, threadGoals, threadStatus } from "./chatstate";
 import { Composer } from "./composer";
 import { Engine, threadName } from "./engine";
 import { goalStats, goalStatus } from "./goals";
 import { Row } from "./message";
 import { Scroller } from "./scroll";
-import { cx, Icon, IconButton, Link, useApp, useEngine } from "./ui";
+import { AnswerButton, cx, Icon, IconButton, Link, useApp, useEngine } from "./ui";
 import { livingPagesQuery, useQuery } from "./workspace_data";
 
 const NO_THREAD = emptyThread();
+/** Older messages load once the reader is this many screens from the top. */
+const OLDER_SCREENS = 2;
 
 export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { botId: string; threadId: string; shown: boolean }): ReactNode {
   const engine = useEngine();
@@ -31,6 +33,17 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
   const [news, setNews] = useState(false);
   const newest = items.findLast((i) => i.kind !== "start")?.key;
   const lastMessage = lastMessageId(thread);
+  const more = hasOlder(thread);
+  const { open, older } = thread;
+  const newAt = open.id ? items.find((i) => i.kind === "message" && i.message.id >= open.id)?.key : undefined;
+
+  const loadOlder = useCallback(() => {
+    const b = box.current;
+    if (b && b.clientHeight > 0 && b.scrollTop < b.clientHeight * OLDER_SCREENS) void engine.loadOlder(botId, threadId);
+  }, [engine, botId, threadId]);
+  const wantsOlder = shown && more && older === "";
+  const nearTop = useRef<(() => void) | null>(null);
+  nearTop.current = wantsOlder ? loadOlder : null;
 
   useLayoutEffect(() => {
     if (!box.current || !content.current) return;
@@ -39,29 +52,43 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
         setAtEnd(v);
         if (v) setNews(false);
       },
-      moved: () => engine.places.set(threadId, s.current()),
+      moved: () => {
+        engine.places.set(threadId, s.current());
+        nearTop.current?.();
+      },
     });
     scroller.current = s;
     return () => s.close();
   }, [engine, threadId]);
 
-  // the first time there is something to show, go where the reader was
+  // the first time there is something to show, go to what is new, or where the reader was
   const restored = useRef(false);
   const seenMessage = useRef(0);
+  const opened = useRef(0);
   useLayoutEffect(() => {
     const fresh = lastMessage > seenMessage.current;
     seenMessage.current = lastMessage;
-    if (!restored.current && thread.ready) {
-      restored.current = true;
+    const first = !restored.current && thread.ready;
+    const marked = open.n !== opened.current;
+    opened.current = open.n;
+    if (first) restored.current = true;
+    if (marked && open.id && open.jump) {
+      scroller.current?.openAt(open.id);
+    } else if (first) {
       scroller.current?.restore(engine.places.get(threadId));
     } else if (fresh) {
-      scroller.current?.arrived();
+      scroller.current?.arrived(marked ? open.id : 0);
     } else {
       scroller.current?.settle();
     }
-  }, [items, lastMessage, thread.ready, engine, threadId]);
+  }, [items, lastMessage, thread.ready, open, more, older, engine, threadId]);
   useEffect(() => {
-    if (restored.current && scroller.current && !scroller.current.atEnd) setNews(true);
+    if (wantsOlder) loadOlder(); // short enough to be near its top already
+  }, [wantsOlder, items, loadOlder]);
+  const showed = useRef(false);
+  useEffect(() => {
+    if (showed.current && scroller.current && !scroller.current.atEnd) setNews(true); // not for what it opened with
+    showed.current = restored.current;
   }, [newest]);
 
   const toEnd = useCallback(() => scroller.current?.toEnd(), []);
@@ -70,17 +97,28 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
   const sendFromCard = useCallback((text: string) => engine.send(botId, threadId, text, []), [engine, botId, threadId]);
 
   if (!bot) return null;
+  const goals = threadGoals(thread, threadId, threadId === bot.defaultThreadId);
   return (
     <section aria-label={`Chat with ${bot.name}`} data-pane={threadId} data-shown={shown || undefined} inert={!shown}
       className={cx("absolute inset-0 flex min-w-0 flex-col bg-bg", !shown && "invisible")}>
       <Header bot={bot} threadId={threadId} status={thread.ready ? threadStatus(thread) : ""} />
-      {threadGoals(thread, threadId).map((g) => <GoalStrip key={g.id} bot={bot} goal={g} threadId={threadId} />)}
+      {goals.length > 0 && (
+        <div className="max-h-[18dvh] shrink-0 overflow-y-auto overscroll-contain" data-goal-strips>
+          {goals.map((g) => <GoalStrip key={g.id} bot={bot} goal={g} threadId={threadId} />)}
+        </div>
+      )}
       {bot.archived ? <Banner>This bot is archived: its history stays readable, and it takes no more turns.</Banner>
         : bot.status === "paused" && <Banner>This bot is paused: messages wait until you resume it in Settings.</Banner>}
       <div className="relative min-h-0 flex-1">
         <div ref={box} className="chat-scroll absolute inset-0" data-chat tabIndex={-1}>
           <div ref={content} role="log" aria-live="polite" className="mx-auto flex min-h-full max-w-[46rem] flex-col gap-4 px-4 py-6 md:px-6">
-            {items.map((item) => <Row key={item.key} item={item} send={sendFromCard} retry={retry} />)}
+            {more && thread.ready && <Older failed={older === "failed"} retry={() => void engine.loadOlder(botId, threadId)} />}
+            {items.map((item) => (
+              <Fragment key={item.key}>
+                {item.key === newAt && <NewLine />}
+                <Row item={item} send={sendFromCard} retry={retry} />
+              </Fragment>
+            ))}
             {!items.length && <p className="m-auto text-center text-[14.5px] text-muted">{gone ? "This thread is not here any more." : thread.ready ? "No messages in this thread yet. Say hello." : "Loading…"}</p>}
           </div>
         </div>
@@ -99,6 +137,24 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
     </section>
   );
 });
+
+/** NewLine is above the first message that was unread when the chat was opened. */
+function NewLine(): ReactNode {
+  return (
+    <div role="separator" aria-label="New messages" data-new-line className="-mb-1 flex items-center gap-3 text-[12px] font-semibold leading-4 text-orange">
+      <span className="h-px flex-1 bg-line-strong" />New<span className="h-px flex-1 bg-line-strong" />
+    </div>
+  );
+}
+
+/** Older holds the place, and the height, of the messages before these while they load. */
+function Older({ failed, retry }: { failed: boolean; retry: () => void }): ReactNode {
+  return (
+    <div data-older={failed ? "failed" : "loading"} role="status" className="flex h-11 shrink-0 items-center justify-center gap-2 text-[13px] text-muted">
+      {failed ? <>Older messages did not load.<button type="button" onClick={retry} className="tap rounded-full border border-solid border-line-strong px-3.5 py-1 font-semibold text-fg hover:bg-raised">Retry</button></> : "Loading older messages…"}
+    </div>
+  );
+}
 
 function Banner({ children }: { children: ReactNode }): ReactNode {
   return <p className="shrink-0 border-0 border-b border-solid border-line px-4 py-2 text-center text-[13px] text-muted">{children}</p>;
@@ -139,7 +195,7 @@ function ThreadMenu({ bot, threadId }: { bot: BotRosterRow; threadId: string }):
   const stamp = useApp((s) => {
     const t = s.threads[threadId];
     const b = t?.bot;
-    return JSON.stringify([bot.label, bot.lastMessageAt, bot.goalStatus, b?.activeTurnId, b?.activeTurnStatus, b?.queuedTurns, b?.workingThreads, b?.goals?.length, t?.turns.map((x) => x.status)]);
+    return JSON.stringify([bot.label, bot.lastMessageAt, bot.goalStatus, b?.activeTurnId, b?.activeTurnStatus, b?.queuedTurns, b?.workingThreads, b?.goals?.map((g) => g.id + g.status), t?.turns.map((x) => x.status)]);
   });
   useEffect(() => {
     if (open) void engine.loadThreads(bot.id, threadId);
@@ -179,7 +235,7 @@ function ThreadMenu({ bot, threadId }: { bot: BotRosterRow; threadId: string }):
               <span className="inline-flex text-muted"><Icon name="thread" size={16} /></span>
               <span className="min-w-0 flex-1">
                 <span className="block truncate">{threadName(t)}</span>
-                {t.goal && <span className="block truncate text-xs font-normal text-muted">Goal: {t.goal}</span>}
+                {t.goal && <span className="block truncate text-xs font-normal text-muted">{t.asks ? <span className="text-orange">Needs your answer: </span> : "Goal: "}{t.goal}</span>}
               </span>
               {t.status && <span className={cx("text-xs font-normal", t.status === "running" ? "text-green" : "text-muted")}>{t.status === "running" ? "Working" : "Queued"}</span>}
             </Link>
@@ -209,18 +265,33 @@ function LivingPages({ bot, onGo }: { bot: BotRosterRow; onGo: () => void }): Re
 
 function GoalStrip({ bot, goal, threadId }: { bot: BotRosterRow; goal: BotStreamGoal; threadId: string }): ReactNode {
   const engine = useEngine();
-  const asks = goal.status === "needs_input";
+  const goals = (): void => engine.router.go({ bot: Engine.refOf(bot), thread: threadId === bot.defaultThreadId ? "" : threadId, tab: "goals" });
+  const strip = "flex shrink-0 items-center gap-2.5 border-0 border-b border-solid border-line px-4 py-1.5";
+  if (goal.status === "needs_input") {
+    return (
+      <div data-goal-strip={goal.id} className={cx(strip, "bg-orange-bg")}>
+        <button type="button" aria-label={`Goal: ${goal.title}. ${goal.question} Open goals`} className="tap min-w-0 flex-1 py-0.5 text-left" onClick={goals}>
+          <span className="flex items-center gap-2 text-[12.5px]">
+            <span className="size-2 shrink-0 rounded-full bg-orange" />
+            <span className="shrink-0 font-semibold text-orange">{goalStatus(goal.status)}</span>
+            <span className="truncate text-fg-2">{goal.title}</span>
+          </span>
+          <span data-question className="mt-0.5 block whitespace-pre-line text-[14.5px] font-medium leading-snug wrap-anywhere">{goal.question}</span>
+        </button>
+        {!bot.archived && <AnswerButton bot={bot} goal={goal} />}
+      </div>
+    );
+  }
   return (
-    <div data-goal-strip={goal.id} className={cx("flex shrink-0 items-center gap-2.5 border-0 border-b border-solid border-line px-4 py-1.5", asks ? "bg-orange-bg" : "bg-subtle")}>
-      <button type="button" aria-label={`Goal: ${goal.title}. Open goals`} className="tap flex min-w-0 flex-1 items-center gap-2 text-[13px]"
-        onClick={() => engine.router.go({ bot: Engine.refOf(bot), thread: threadId === bot.defaultThreadId ? "" : threadId, tab: "goals" })}>
-        <span className={cx("size-2 shrink-0 rounded-full", asks ? "bg-orange" : "breathe bg-green")} />
-        <span className={cx("shrink-0 font-semibold", asks && "text-orange")}>{goalStatus(goal.status)}</span>
+    <div data-goal-strip={goal.id} className={cx(strip, "bg-subtle")}>
+      <button type="button" aria-label={`Goal: ${goal.title}. Open goals`} className="tap flex min-w-0 flex-1 items-center gap-2 text-[13px]" onClick={goals}>
+        <span className="breathe size-2 shrink-0 rounded-full bg-green" />
+        <span className="shrink-0 font-semibold">{goalStatus(goal.status)}</span>
         <span className="truncate font-medium">{goal.title}</span>
-        <span className="hidden truncate text-xs text-muted md:inline">{asks && goal.blockedReason ? goal.blockedReason : goalStats(goal)}</span>
+        <span className="hidden truncate text-xs text-muted md:inline">{goalStats(goal)}</span>
       </button>
       <button type="button" className="tap shrink-0 rounded-full border border-solid border-line-strong bg-panel px-3 py-1 text-xs font-medium"
-        onClick={() => void engine.goalAction(bot.id, goal.id, asks ? "resume" : "pause")}>{asks ? "Resume" : "Pause"}</button>
+        onClick={() => void engine.goalAction(bot.id, goal.id, "pause")}>Pause</button>
     </div>
   );
 }

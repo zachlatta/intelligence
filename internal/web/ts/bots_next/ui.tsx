@@ -2,8 +2,9 @@
 
 import { createContext, useContext, useEffect, useRef, type MouseEvent, type ReactNode } from "react";
 import type { BotRosterRow } from "../api/types.gen";
+import { flushSync } from "react-dom";
 import { inboxTime } from "../bots/logic";
-import { Engine, type AppState } from "./engine";
+import { Engine, type AppState, type GoalRef } from "./engine";
 import { routeURL, type Route } from "./router";
 import { useStore } from "./store";
 import { touchOnly } from "./viewport";
@@ -99,6 +100,20 @@ export function Link(props: { to: Partial<Route>; children: ReactNode; className
     <a href={routeURL(props.to)} onClick={go} className={props.className} aria-current={props.current ? "page" : undefined} aria-label={props.label}>
       {props.children}
     </a>
+  );
+}
+
+/** AnswerButton opens the thread of a goal that waits, its box ready to answer. */
+export function AnswerButton({ bot, goal, className }: { bot: BotRosterRow; goal: GoalRef; className?: string }): ReactNode {
+  const engine = useEngine();
+  const answer = (): void => {
+    // within the tap itself: a phone opens its keyboard only for a box focused there
+    flushSync(() => engine.answer(bot, goal));
+    window.dispatchEvent(new CustomEvent("bots-next:answer", { detail: { threadId: goal.threadId } }));
+  };
+  return (
+    <button type="button" data-answer={goal.id} aria-label={`Answer: ${goal.title}`} onClick={answer}
+      className={cx("tap shrink-0 rounded-full border border-solid border-accent bg-accent px-3.5 py-1 text-[13px] font-semibold text-on-accent", className)}>Answer</button>
   );
 }
 

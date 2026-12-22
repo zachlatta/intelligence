@@ -3,6 +3,7 @@ package web
 import (
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -72,6 +73,115 @@ func TestBotStreamGoalsCarryTheirThread(t *testing.T) {
 	}
 	if st.ActiveGoal == nil || st.ActiveGoal.Title != "Side goal" { // the thread's own, before the bot's others
 		t.Fatalf("active goal = %+v", st.ActiveGoal)
+	}
+}
+
+// A goal that waits for the owner shows its question, in the chat and in the roster, also while
+// another goal of the bot runs, and an answer names it.
+func TestBotWaitingGoalShowsBesideARunningOne(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	chief := seedBotPages(t, h)
+	if rec := call(t, h, http.MethodPost, "/api/bots/chief/goals", `{"title":"Sort the photos","objective":"Sort"}`, sameOriginFetch); rec.Code != http.StatusCreated {
+		t.Fatalf("goal = %d %s", rec.Code, rec.Body)
+	}
+	var id string
+	if err := d.Owner.QueryRow(t.Context(), `INSERT INTO bot_goals (account_id, bot_id, thread_id, title, objective, status, blocked_reason, created_by, updated_at)
+		SELECT account_id, bot_id, $2, 'Plan the picnic', 'Plan it', 'needs_input', E'Which **day** suits you?\n\n- Saturday\n- Sunday', created_by, now() - interval '1 day' FROM bot_goals WHERE bot_id = $1
+		RETURNING id::text`, chief.ID, chief.DefaultThreadID).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	question := "Which day suits you?\nSaturday\nSunday"
+	_, r := openBotStream(t, serve(t, h), h.(*testServer).cookie, "/api/bots/chief/stream", "")
+	var log runStreamLog
+	st := decodeFrame[botStreamState](t, log.read(t, r, func(f sseFrame) bool { return f.Event == "bot" }))
+	if st.ActiveGoal == nil || st.ActiveGoal.ID != id || st.ActiveGoal.Question != question || len(st.Goals) != 2 || st.Goals[1].Question != "" {
+		t.Fatalf("goals = %+v, active %+v", st.Goals, st.ActiveGoal)
+	}
+	row := func() botRosterRow {
+		for _, b := range bootOf(t, h, "/bots").Roster.Bots {
+			if b.Slug == "chief" {
+				return b
+			}
+		}
+		t.Fatal("no chief")
+		return botRosterRow{}
+	}
+	want := botWaitingGoal{ID: id, ThreadID: chief.DefaultThreadID, Title: "Plan the picnic", Question: question}
+	if b := row(); b.Waiting == nil || *b.Waiting != want || b.WaitingGoals != 1 || b.GoalTitle != "Sort the photos" {
+		t.Fatalf("roster = %+v, waiting %+v", b, b.Waiting)
+	}
+	if rec := call(t, h, http.MethodPost, "/api/bots/chief/messages", `{"text":"Sunday","goalId":"00000000-0000-4000-8000-000000000000"}`, sameOriginFetch); rec.Code != http.StatusNotFound {
+		t.Fatalf("an answer to no goal = %d %s", rec.Code, rec.Body)
+	}
+	if rec := call(t, h, http.MethodPost, "/api/bots/chief/messages", `{"text":"Sunday","goalId":"`+id+`"}`, sameOriginFetch); rec.Code != http.StatusCreated {
+		t.Fatalf("answer = %d %s", rec.Code, rec.Body)
+	}
+	if b := row(); b.Waiting != nil || b.WaitingGoals != 0 {
+		t.Fatalf("still waiting: %+v", b.Waiting)
+	}
+}
+
+// The stream says who wrote each message and where the history and the unread messages begin, and
+// pages back to the first one.
+func TestBotStreamSendersAndHistory(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	chief := seedBotPages(t, h)
+	if _, err := d.Owner.Exec(t.Context(), `DELETE FROM bot_messages WHERE bot_id = $1`, chief.ID); err != nil {
+		t.Fatal(err)
+	}
+	var first, last int64
+	if err := d.Owner.QueryRow(t.Context(), `WITH m AS (INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body)
+		SELECT account_id, id, $2, 'user', CASE WHEN n % 2 = 0 THEN 'owner' ELSE 'bot' END, CASE WHEN n % 2 = 0 THEN 'account:ann' ELSE 'bot:chief:turn:x' END, 'Entry ' || n
+		FROM bots, generate_series(1, 220) n WHERE id = $1 ORDER BY n RETURNING id) SELECT min(id), max(id) FROM m`, chief.ID, chief.DefaultThreadID).Scan(&first, &last); err != nil {
+		t.Fatal(err)
+	}
+	var unread int64
+	if err := d.Owner.QueryRow(t.Context(), `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body)
+		SELECT account_id, id, $2, 'bot', 'bot', 'x', 'News' FROM bots WHERE id = $1 RETURNING id`, chief.ID, chief.DefaultThreadID).Scan(&unread); err != nil {
+		t.Fatal(err)
+	}
+	srv, cookie := serve(t, h), h.(*testServer).cookie
+	page := func(query string) (hist botStreamHistory, msgs []botStreamMessage) {
+		_, r := openBotStream(t, srv, cookie, "/api/bots/chief/stream"+query, "")
+		var log runStreamLog
+		log.read(t, r, func(f sseFrame) bool { return f.Event == "ready" })
+		for _, f := range log.of("message") {
+			msgs = append(msgs, decodeFrame[botStreamMessage](t, f))
+		}
+		return decodeFrame[botStreamHistory](t, log.of("history")[0]), msgs
+	}
+	hist, msgs := page("")
+	if hist != (botStreamHistory{FirstID: first, UnreadID: unread}) || len(msgs) != botStreamTail {
+		t.Fatalf("history = %+v with %d messages, want first %d, unread %d", hist, len(msgs), first, unread)
+	}
+	if m := msgs[len(msgs)-1]; m.FromOwner || m.Sender != "Chief" {
+		t.Errorf("a bot's message = %+v", m)
+	}
+	if m := msgs[len(msgs)-2]; !m.FromOwner || m.Sender != "" {
+		t.Errorf("the owner's message = %+v", m)
+	}
+	if m := msgs[len(msgs)-3]; m.FromOwner || m.Sender != "Chief" {
+		t.Errorf("another bot's message = %+v", m)
+	}
+	seen := len(msgs)
+	for msgs[0].ID > first {
+		before := msgs[0].ID
+		if hist, msgs = page("?before_event_id=" + strconv.FormatInt(before, 10)); len(msgs) == 0 || hist.FirstID != first || msgs[len(msgs)-1].ID != before-1 {
+			t.Fatalf("the page before %d = %d messages, %+v", before, len(msgs), hist)
+		}
+		seen += len(msgs)
+	}
+	if seen != 221 || msgs[0].Body != "Entry 1" {
+		t.Errorf("paged back over %d messages to %q", seen, msgs[0].Body)
+	}
+	// as far back as a message a page wants to open at, in one go
+	if _, msgs = page("?before_event_id=" + strconv.FormatInt(last-100, 10) + "&after_event_id=" + strconv.FormatInt(first+4, 10)); msgs[0].ID != first+5 || msgs[len(msgs)-1].ID != last-101 {
+		t.Errorf("back to a message = %d to %d", msgs[0].ID, msgs[len(msgs)-1].ID)
+	}
+	if rec := get(t, h, "/api/bots/chief/stream?before_event_id=x", nil); rec.Code != http.StatusBadRequest {
+		t.Errorf("a bad before_event_id = %d", rec.Code)
 	}
 }
 

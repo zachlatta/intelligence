@@ -10,6 +10,10 @@ import type { ScrollPlace } from "./memory";
 export const INACTIVE_MS = 2 * 60_000;
 /** Scrolled down to within this many px, the end counts as reached. */
 const END_PX = 96;
+/** Where openAt puts a message: this far below the top, under the "New" line. */
+const OPEN_TOP = 56;
+/** What loads in a chat just opened (images, cards) does not move that message for this long. */
+const AIM_MS = 5000;
 const ACTIVITY = ["wheel", "touchstart", "touchmove", "pointerdown", "pointermove", "keydown", "input"];
 
 export interface ScrollerOptions {
@@ -25,6 +29,7 @@ export class Scroller {
   private place: { key: string; top: number } | null = null;
   // within a tall item, the block being read and its top: what is above it there may grow as well
   private inner: { el: Element; top: number } | null = null;
+  private aim: { key: string; until: number } | null = null; // openAt's message, until the reader moves
   private lastTop = 0;
   private lastHeight = 0;
   private lastActive = Date.now();
@@ -41,6 +46,7 @@ export class Scroller {
   /** settle puts the view back after the content or the box changed size: at the end, or as it was. */
   settle(): void {
     this.catchUp();
+    if (this.aimed()) return;
     if (this.atEnd) {
       this.moveTo(this.box.scrollHeight - this.box.clientHeight);
       return;
@@ -57,10 +63,33 @@ export class Scroller {
     this.remember();
   }
 
-  /** arrived is settle for a new message: a reader who has gone away finds it at the end. */
-  arrived(): void {
-    if (Date.now() - this.lastActive >= INACTIVE_MS) this.toEnd();
-    else this.settle();
+  /** arrived is settle for a new message: a reader who has gone away finds it at the end, or where unread, its first new one, starts. */
+  arrived(unread = 0): void {
+    if (Date.now() - this.lastActive < INACTIVE_MS) this.settle();
+    else if (unread) this.openAt(unread);
+    else this.toEnd();
+  }
+
+  /** openAt shows the chat from message id on, or, when less than a screen follows it, to the end. */
+  openAt(id: number): void {
+    const el = this.message(id);
+    if (!el) {
+      this.toEnd();
+      return;
+    }
+    this.aim = { key: el.dataset.key ?? "", until: Date.now() + AIM_MS };
+    this.settle();
+    this.opts.moved?.();
+  }
+
+  private aimed(): boolean {
+    if (this.aim && Date.now() > this.aim.until) this.aim = null;
+    const el = this.aim && this.item(this.aim.key);
+    if (!el) return false;
+    this.moveTo(this.box.scrollTop + this.topOf(el) - OPEN_TOP);
+    this.setEnd(this.box.scrollHeight - this.box.clientHeight - this.box.scrollTop <= 2);
+    this.remember();
+    return true;
   }
 
   /** resizing runs fn, which resizes what is around the box: how that moves the chat is not the reader's doing. */
@@ -71,6 +100,7 @@ export class Scroller {
   }
 
   toEnd(): void {
+    this.aim = null;
     this.setEnd(true);
     this.settle();
     this.opts.moved?.();
@@ -78,18 +108,22 @@ export class Scroller {
 
   /** restore goes to a place saved before (current); it is the end if its item is no longer there. */
   restore(p: ScrollPlace): void {
-    if (p.end || !this.item(p.key)) {
+    const el = p.end ? null : (this.item(p.key) ?? (p.id ? this.message(p.id, true) : null));
+    if (p.end || !el) {
       this.toEnd();
       return;
     }
+    this.aim = null;
     this.setEnd(false);
-    this.place = { key: p.key, top: p.top };
+    this.place = { key: el.dataset.key ?? "", top: p.top };
     this.inner = null;
     this.settle();
   }
 
   current(): ScrollPlace {
-    return this.atEnd || !this.place ? { end: true } : { end: false, ...this.place };
+    if (this.atEnd || !this.place) return { end: true };
+    const id = Number(this.item(this.place.key)?.dataset.messageId);
+    return { end: false, ...this.place, ...(id && { id }) };
   }
 
   close(): void {
@@ -98,8 +132,9 @@ export class Scroller {
     this.observer?.disconnect();
   }
 
-  private readonly active = (): void => {
+  private readonly active = (e?: Event): void => {
     this.lastActive = Date.now();
+    if (e?.type !== "pointermove") this.aim = null;
   };
 
   private readonly onScroll = (): void => {
@@ -160,7 +195,15 @@ export class Scroller {
       const r = el.getBoundingClientRect();
       return r.top + r.height - view > 1;
     };
-    const item = [...this.box.querySelectorAll<HTMLElement>("[data-key]")].find(reaches);
+    // they are in order: halve the ones it may be until one is left
+    const items = this.box.querySelectorAll<HTMLElement>("[data-key]");
+    let from = 0;
+    for (let to = items.length; from < to; ) {
+      const mid = (from + to) >> 1;
+      if (reaches(items[mid] as HTMLElement)) to = mid;
+      else from = mid + 1;
+    }
+    const item = items[from];
     if (!item) return;
     this.place = { key: item.dataset.key ?? "", top: this.topOf(item) };
     this.inner = null;
@@ -173,6 +216,15 @@ export class Scroller {
 
   private item(key: string): HTMLElement | null {
     for (const el of this.box.querySelectorAll<HTMLElement>("[data-key]")) if (el.dataset.key === key) return el;
+    return null;
+  }
+
+  /** message is the item of message id, or, unless exact, the first after it. */
+  private message(id: number, exact = false): HTMLElement | null {
+    for (const el of this.box.querySelectorAll<HTMLElement>("[data-key][data-message-id]")) {
+      const at = Number(el.dataset.messageId);
+      if (at === id || (at > id && !exact)) return el;
+    }
     return null;
   }
 

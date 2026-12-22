@@ -30,10 +30,23 @@ export interface ThreadState {
   live: Record<string, BotStreamActivity>; // by turn
   posted: Record<string, Posted>; // by turn
   transcript: { agentId: string; blocks: RunStreamBlock[] };
+  firstId: number; // the thread's very first message: older ones than messages[0] exist when it is before that
+  unreadId: number; // the first message not read yet, as the server last said; 0: none
+  older: "" | "loading" | "failed"; // the messages before messages[0]
+  pagedBefore: number; // messages before this id came with loadOlder; 0: none did
+  open: OpenAt;
+}
+
+/** OpenAt is where the chat was opened: id is the message the "New" line is above (0: no line); each new n with jump goes there. */
+export interface OpenAt {
+  id: number;
+  jump: boolean;
+  n: number;
 }
 
 export function emptyThread(): ThreadState {
-  return { ready: false, messages: [], turns: [], starts: [], bot: null, live: {}, posted: {}, transcript: { agentId: "", blocks: [] } };
+  return { ready: false, messages: [], turns: [], starts: [], bot: null, live: {}, posted: {}, transcript: { agentId: "", blocks: [] },
+    firstId: 0, unreadId: 0, older: "", pagedBefore: 0, open: { id: 0, jump: false, n: 0 } };
 }
 
 const RUNNING = new Set(["starting", "running"]);
@@ -51,6 +64,24 @@ export function queuedTurns(t: ThreadState): BotStreamTurn[] {
 /** lastMessageId is where the thread's stream resumes after. */
 export function lastMessageId(t: ThreadState): number {
   return t.messages[t.messages.length - 1]?.id ?? 0;
+}
+
+/** hasOlder: the thread has messages before the ones here. */
+export function hasOlder(t: ThreadState): boolean {
+  const first = t.messages[0]?.id ?? 0;
+  return first > 0 && t.firstId > 0 && t.firstId < first;
+}
+
+/** withOlder puts messages, the ones right before id before, on top of what is here. */
+export function withOlder(t: ThreadState, before: number, messages: BotStreamMessage[], firstId: number): ThreadState {
+  if (t.messages[0]?.id !== before) return t;
+  const older = messages.filter((m) => m.id < before);
+  return { ...t, messages: [...older, ...t.messages], firstId, pagedBefore: t.pagedBefore || before, older: "" };
+}
+
+/** openAt marks message id as the first new one, and goes to it if jump. */
+export function openAt(t: ThreadState, id: number, jump: boolean): ThreadState {
+  return { ...t, open: { id, jump, n: t.open.n + 1 } };
 }
 
 function withMessage(t: ThreadState, m: BotStreamMessage): ThreadState {
@@ -88,7 +119,7 @@ export function applyEvent<K extends keyof BotSSEEventMap>(t: ThreadState, threa
     case "bot":
       return { ...t, bot: data as BotSSEEventMap["bot"] };
     case "ready":
-      return { ...withoutEnded(t), bot: data as BotSSEEventMap["ready"], ready: true };
+      return { ...withoutEnded(t), bot: data as BotSSEEventMap["ready"], ready: true, older: t.older === "failed" ? "" : t.older };
     case "turns": {
       const turns = (data as BotSSEEventMap["turns"]).turns;
       // a turn's end arrives just before its reply: its live bubble waits for that, or for the
@@ -98,6 +129,10 @@ export function applyEvent<K extends keyof BotSSEEventMap>(t: ThreadState, threa
     }
     case "starts":
       return { ...t, starts: (data as BotSSEEventMap["starts"]).starts };
+    case "history": {
+      const { firstId, unreadId } = data as BotSSEEventMap["history"];
+      return { ...t, firstId, unreadId };
+    }
     case "message": {
       const m = data as BotSSEEventMap["message"];
       return m.threadId === threadId ? withMessage(t, m) : t;
@@ -124,9 +159,13 @@ export function applyEvent<K extends keyof BotSSEEventMap>(t: ThreadState, threa
   return t;
 }
 
-/** threadGoals are the bot's live goals that work in this thread. */
-export function threadGoals(t: ThreadState, threadId: string): BotStreamGoal[] {
-  return (t.bot?.goals ?? []).filter((g) => g.threadId === threadId);
+/**
+ * threadGoals are the bot's live goals that work in this thread, those that wait for an answer first.
+ * The main chat also has the ones that wait in other threads: that is where their owner looks.
+ */
+export function threadGoals(t: ThreadState, threadId: string, main = false): BotStreamGoal[] {
+  const goals = (t.bot?.goals ?? []).filter((g) => g.threadId === threadId || (main && g.status === "needs_input"));
+  return [...goals.filter((g) => g.status === "needs_input"), ...goals.filter((g) => g.status !== "needs_input")];
 }
 
 /**
@@ -161,6 +200,7 @@ export interface OutMessage {
   createdAt: string;
   serverId: number;
   lostFiles?: boolean; // reloaded before its files were uploaded
+  goalId?: string; // the goal it answers
 }
 
 /** ChatItem is one row of a chat, with the key that keeps its place on the page. */
@@ -189,7 +229,8 @@ export function startText(s: BotStreamStart): { before: string; at: string; afte
  * what is still being sent; then each live turn's reply. A turn that could not start is said with
  * the last message it had, or, for a routine's or goal's that had none, in a row at its time. A
  * message keeps the key it was sent under, and a turn's reply the key its live bubble had, so each
- * is replaced in place.
+ * is replaced in place. Older messages loaded on top (withOlder) go by their own ids, so they
+ * change no key below them.
  */
 export function chatItems(t: ThreadState, outbox: OutMessage[]): ChatItem[] {
   const items: ChatItem[] = [];
@@ -211,6 +252,9 @@ export function chatItems(t: ThreadState, outbox: OutMessage[]): ChatItem[] {
   const starts = new Map(t.starts.map((s) => [s.turnId, s]));
   const notices = t.starts.filter((s) => s.kind !== "message" && !asked.has(s.turnId))
     .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
+  // one from before what is here comes with the messages around it
+  const from = hasOlder(t) ? Date.parse(t.messages[0]?.createdAt ?? "") : 0;
+  while (notices[0] && Date.parse(notices[0].createdAt) < from) notices.shift();
   const noticesBefore = (at: number): void => {
     while (notices[0] && Date.parse(notices[0].createdAt) < at) {
       const s = notices.shift() as BotStreamStart;
@@ -219,7 +263,7 @@ export function chatItems(t: ThreadState, outbox: OutMessage[]): ChatItem[] {
   };
   t.messages.forEach((m, i) => {
     noticesBefore(Date.parse(m.createdAt));
-    const reply = m.role === "bot" && m.turnId !== "";
+    const reply = m.role === "bot" && m.turnId !== "" && m.id >= t.pagedBefore;
     const first = reply && !replies.has(m.turnId);
     const key = reply ? replyKey(m.turnId) : m.clientMessageId ? `c-${m.clientMessageId}` : `m-${m.id}`;
     if (reply) replies.set(m.turnId, (replies.get(m.turnId) ?? 0) + 1);

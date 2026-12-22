@@ -3,7 +3,7 @@ import { installDom, type DomEnv } from "./testutil/dom.ts";
 import { FakeEventSource } from "./testutil/eventsource.ts";
 import type { BotRosterRow, BotStreamGoal, BotStreamMessage, BotStreamStart, BotStreamState, BotStreamTurn } from "./api/types.gen.ts";
 import { SKILLS_DIR } from "./bots/logic.ts";
-import { applyEvent, chatItems, emptyThread, lastMessageId, startText, threadCancelTarget, threadGoals, threadStatus, type OutMessage, type ThreadState } from "./bots_next/chatstate.ts";
+import { applyEvent, chatItems, emptyThread, hasOlder, lastMessageId, openAt, startText, threadCancelTarget, threadGoals, threadStatus, withOlder, type OutMessage, type ThreadState } from "./bots_next/chatstate.ts";
 import { Engine } from "./bots_next/engine.ts";
 import { patchHTML } from "./bots_next/html.ts";
 import { Drafts, ScrollPlaces, type Draft, type KeyValue } from "./bots_next/memory.ts";
@@ -100,6 +100,10 @@ describe("a thread's state", () => {
   test("goals and the state shown are the thread's own", () => {
     const t = applyEvent(emptyThread(), "th-1", "bot", state([{ id: "g1", threadId: "th-1" }, { id: "g2", threadId: "th-2" }, { id: "g3", threadId: "th-1" }]));
     expect(threadGoals(t, "th-1").map((g) => g.id)).toEqual(["g1", "g3"]);
+    // one that waits for an answer is first, and the main chat has every one of them
+    const asking = applyEvent(t, "th-1", "bot", state([{ id: "g1", threadId: "th-1", status: "active" }, { id: "g2", threadId: "th-2", status: "needs_input" }, { id: "g3", threadId: "th-1", status: "needs_input" }, { id: "g4", threadId: "th-2", status: "active" }]));
+    expect(threadGoals(asking, "th-1").map((g) => g.id)).toEqual(["g3", "g1"]);
+    expect(threadGoals(asking, "th-1", true).map((g) => g.id)).toEqual(["g2", "g3", "g1"]);
     expect(threadStatus(t)).toBe("");
     const queued = applyEvent(t, "th-1", "turns", { turns: [turn("b", "queued"), turn("a", "queued")] });
     expect(threadStatus(queued)).toBe("Queued (2)");
@@ -164,6 +168,27 @@ describe("a thread's state", () => {
     expect(said({ kind: "goal", canRetry: false })).toBe("This goal's next round did not run: no model was available. Resume the goal to go on.");
   });
 
+  test("older messages go on top, and no row below them changes its key", () => {
+    let t = applyEvent(emptyThread(), "th-1", "history", { firstId: 1, unreadId: 6 });
+    expect(hasOlder(t)).toBe(false); // nothing to load before
+    for (const m of [msg(5, { turnId: "a" }), msg(6, { turnId: "a" })]) t = applyEvent(t, "th-1", "message", m);
+    expect([hasOlder(t), t.unreadId]).toEqual([true, 6]);
+    t = applyEvent(t, "th-1", "starts", { starts: [start("r", { kind: "routine", createdAt: "2026-12-21T09:00:00Z" })] });
+    const was = keys(t);
+    expect(was).toEqual(["message:turn-a", "message:turn-a-n1"]); // the notice is from before what is here
+    const page = [msg(3, { turnId: "a", createdAt: "2026-12-21T08:00:00Z" }), msg(4, { role: "user", clientMessageId: "x", createdAt: "2026-12-21T08:30:00Z" })];
+    expect(withOlder(t, 9, page, 1)).toBe(t); // an answer to another question
+    t = withOlder({ ...t, older: "loading" }, 5, page, 1);
+    expect(keys(t)).toEqual(["message:m-3", "message:c-x", "start:start-r", ...was]);
+    expect([hasOlder(t), t.older]).toEqual([true, ""]);
+    t = withOlder(t, 3, [msg(1, { turnId: "a", createdAt: "2026-12-21T07:00:00Z" })], 1);
+    expect(keys(t).slice(0, 2)).toEqual(["message:m-1", "message:m-3"]);
+    expect(hasOlder(t)).toBe(false);
+    // a new connection tries again what did not load
+    expect(applyEvent({ ...t, older: "failed" }, "th-1", "ready", state()).older).toBe("");
+    expect(openAt(t, 6, true).open).toEqual({ id: 6, jump: true, n: 1 });
+  });
+
   test("cards reach the message they belong to", () => {
     const t = applyEvent(emptyThread(), "th-1", "message", msg(1));
     const cards = [{ id: "card-1" }] as NonNullable<BotStreamMessage["cards"]>;
@@ -201,6 +226,21 @@ describe("the outbox", () => {
     expect(posts).toHaveLength(2);
     box.arrived("id-1");
     expect(box.all()).toEqual([]);
+  });
+
+  test("an answer carries its goal, also when it is tried again", async () => {
+    const goals: unknown[] = [];
+    let fail = true;
+    const { box } = make(async (_bot, body) => {
+      goals.push(body.goalId);
+      if (fail) throw new Error("no");
+      return { id: 7 };
+    });
+    await box.send("bot-1", "th-1", "Sunday", [], "g").catch(() => {});
+    fail = false;
+    box.retry("id-1");
+    await box.send("bot-1", "th-1", "Something else");
+    expect(goals).toEqual(["g", "g", undefined]);
   });
 
   test("one thread's messages go in order; another thread does not wait", async () => {
@@ -333,10 +373,15 @@ describe("two tabs of one browser", () => {
 test("the roster's rows and groups", () => {
   const row = (over: Partial<BotRosterRow>): BotRosterRow =>
     ({ name: "Chief", slug: "chief", role: "Plans", status: "active", archived: false, label: "Idle", preview: "", lastMessageRole: "", goalTitle: "", goalStatus: "", ...over }) as BotRosterRow;
-  expect(preview(row({ goalTitle: "Tidy", goalStatus: "needs_input", label: "Running" }))).toEqual({ text: "Needs input · Tidy", tone: "ask" });
+  // a goal that waits shows what it asks, also while another runs
+  const waiting = { id: "g", threadId: "t", title: "Plan", question: "Which day?" };
+  expect(preview(row({ goalTitle: "Tidy", goalStatus: "active", label: "Running", waiting, waitingGoals: 1 }))).toEqual({ text: "Which day?", tone: "ask" });
+  expect(preview(row({ waiting, waitingGoals: 2 })).text).toBe("2 questions · Which day?");
   expect(preview(row({ goalTitle: "Tidy", goalStatus: "active" })).text).toBe("Goal: Tidy");
   expect(preview(row({ label: "Running", preview: "x" })).text).toBe("Working…");
-  expect(preview(row({ preview: "Hi", lastMessageRole: "user" })).text).toBe("You: Hi");
+  expect(preview(row({ preview: "Hi", lastMessageRole: "user", fromOwner: true })).text).toBe("You: Hi");
+  expect(preview(row({ preview: "Hi", lastMessageRole: "user", sender: "Scout" })).text).toBe("Scout: Hi");
+  expect(preview(row({ preview: "Hi", lastMessageRole: "bot", sender: "Chief" })).text).toBe("Hi");
   expect(preview(row({})).text).toBe("Plans");
   expect(preview(row({ role: "" })).text).toBe("No messages yet");
   const g = groups([row({}), row({ name: "Helper", status: "paused" }), row({ name: "Gone", archived: true, status: "archived" })], "");
@@ -440,6 +485,28 @@ describe("in a page", () => {
     expect(c.box.scrollTop).toBe(640);
     c.s.restore({ end: false, key: "gone", top: 0 });
     expect(c.s.atEnd).toBe(true);
+  });
+
+  test("opened at a message, it stays there while things load, until the reader moves", () => {
+    const c = chat([400, 300, 30]);
+    c.box.querySelectorAll<HTMLElement>("[data-key]").forEach((el, i) => (el.dataset.messageId = String(10 + i * 10)));
+    c.s.openAt(15); // gone: the first after it
+    expect([c.box.scrollTop, c.s.atEnd]).toEqual([344, false]);
+    c.heights[0] = 500; // an image above loads
+    c.s.settle();
+    expect(c.box.scrollTop).toBe(444);
+    document.body.dispatchEvent(new Event("wheel"));
+    c.scroll(470);
+    c.s.settle();
+    expect(c.box.scrollTop).toBe(470);
+    expect(c.s.current()).toEqual({ end: false, key: "k0", top: -470, id: 10 });
+    // a short one at the end is in view there, and the chat follows
+    c.s.openAt(30);
+    expect([c.box.scrollTop, c.s.atEnd]).toEqual([730, true]);
+    // a place is found by its message when its row's key is another
+    c.s.restore({ end: false, key: "turn-x", top: 5, id: 20 });
+    expect(c.box.scrollTop).toBe(495);
+    c.s.close();
   });
 
   test("scrolled up a little, what goes away above does not move what is read", () => {
@@ -639,6 +706,7 @@ describe("in a page", () => {
       expect(engine.botOf("chief")?.id).toBe("b1");
       // read once in view and focused, and not before
       const reads = (): number => posts.filter((u) => u === "/api/bots/b1/read").length;
+      live().emit("ready", state());
       focused = false;
       const before = reads();
       live().emit("message", msg(7));
@@ -666,6 +734,7 @@ describe("in a page", () => {
         worker.dispatchEvent(Object.assign(new Event("message"), { data: { type: "open", path }, ports: [{ postMessage: () => answered.push(path) }] }));
       };
       ask(`${BASE}/chief?thread=th-2`);
+      live().emit("ready", state());
       expect([engine.router.route.bot, engine.router.route.thread]).toEqual(["chief", "th-2"]);
       for (const path of [`${BASE}/a-new-bot`, "/hosts", "https://example.org/bots"]) ask(path); // not here: the page is loaded
       expect(answered).toEqual([`${BASE}/chief?thread=th-2`]);
@@ -675,5 +744,144 @@ describe("in a page", () => {
       globalThis.EventSource = real;
       globalThis.fetch = realFetch;
     }
+  });
+
+  describe("a chat opened", () => {
+    const realES = globalThis.EventSource;
+    const realFetch = globalThis.fetch;
+    let engine: Engine;
+    let session: KeyValue;
+    let posts: string[];
+    let visible: string;
+    beforeEach(() => {
+      FakeEventSource.sources.length = 0;
+      globalThis.EventSource = FakeEventSource as unknown as typeof EventSource;
+      posts = [];
+      visible = "visible";
+      session = memory();
+      document.hasFocus = () => true;
+      Object.defineProperty(document, "visibilityState", { get: () => visible, configurable: true });
+      globalThis.fetch = (async (url: string) => (posts.push(String(url)), new Response(JSON.stringify({ columns: [], rows: [] }), { headers: { "Content-Type": "application/json" } }))) as unknown as typeof fetch;
+    });
+    afterEach(() => {
+      engine.stop();
+      globalThis.EventSource = realES;
+      globalThis.fetch = realFetch;
+    });
+    const begin = (): void => {
+      const bots = ["chief", "scout"].map((slug) => ({ id: slug, slug, name: slug, archived: false, defaultThreadId: `th-${slug}` }) as BotRosterRow);
+      engine = new Engine({ boot: { version: "v", roster: { bots }, presets: [], dictation: "", pingMs: 60_000 }, local: memory(), session });
+      engine.start();
+    };
+    const last = (): FakeEventSource => FakeEventSource.sources.filter((x) => x.url.includes("/stream?")).at(-1) as FakeEventSource;
+    const m = (id: number): BotStreamMessage => msg(id, { threadId: "th-chief" });
+    const thread = (): ThreadState => engine.store.get().threads["th-chief"] as ThreadState;
+    const at = (): [number, boolean] => [thread().open.id, thread().open.jump];
+    const reads = (): number => posts.filter((u) => u.endsWith("/read")).length;
+    const come = (es: FakeEventSource, ids: number[], unreadId: number): void => {
+      es.emit("history", { firstId: 1, unreadId });
+      for (const id of ids) es.emit("message", m(id));
+      es.emit("ready", state());
+    };
+    const show = (v: string): void => {
+      visible = v;
+      document.dispatchEvent(new Event("visibilitychange"));
+    };
+
+    test("goes to its first unread message, and is read only once it is known which that is", () => {
+      begin();
+      last().emit("history", { firstId: 1, unreadId: 2 });
+      expect(reads()).toBe(0);
+      come(last(), [1, 2, 3], 2);
+      expect(at()).toEqual([2, true]);
+      expect(reads()).toBe(1);
+      // what comes while it is read moves nothing
+      const { n } = thread().open;
+      last().emit("history", { firstId: 1, unreadId: 4 });
+      last().emit("message", m(4));
+      expect(thread().open.n).toBe(n);
+      expect(reads()).toBe(2);
+      // opened again with nothing unread: no line
+      engine.router.go({ bot: "scout" });
+      engine.router.go({ bot: "chief" });
+      come(last(), [], 0);
+      expect(at()).toEqual([0, false]);
+    });
+
+    test("with the browser's back keeps the reader's place, under the line all the same", () => {
+      begin();
+      come(last(), [1, 2], 0);
+      engine.places.set("th-chief", { end: false, key: "m-1", top: 0, id: 1 });
+      engine.router.go({ bot: "scout" });
+      window.history.replaceState(null, "", `${BASE}/chief`);
+      window.dispatchEvent(new Event("popstate"));
+      come(last(), [3], 3);
+      expect(at()).toEqual([3, false]);
+    });
+
+    test("loads back to where it opens before it shows, then page by page to the first", async () => {
+      session.write("scroll", [["th-chief", { end: false, key: "turn-x", top: 0, id: 30 }]]);
+      begin();
+      const live = last();
+      come(live, [80, 81], 0);
+      expect(thread().ready).toBe(false);
+      const page = last();
+      expect(page.url).toBe("/api/bots/chief/stream?thread=th-chief&before_event_id=80&after_event_id=29");
+      come(page, [30, 79], 0);
+      await settle();
+      expect(thread().messages.map((x) => x.id)).toEqual([30, 79, 80, 81]);
+      expect([thread().ready, thread().open.id]).toEqual([true, 0]);
+      void engine.loadOlder("chief", "th-chief");
+      void engine.loadOlder("chief", "th-chief");
+      expect(last().url).toBe("/api/bots/chief/stream?thread=th-chief&before_event_id=30");
+      const asked = FakeEventSource.sources.length;
+      expect(thread().older).toBe("loading");
+      last().onerror?.();
+      await settle();
+      expect(thread().older).toBe("failed");
+      expect(FakeEventSource.sources).toHaveLength(asked);
+      void engine.loadOlder("chief", "th-chief");
+      come(last(), [1, 2], 0);
+      await settle();
+      expect(thread().messages.map((x) => x.id)).toEqual([1, 2, 30, 79, 80, 81]);
+      const n = FakeEventSource.sources.length;
+      await engine.loadOlder("chief", "th-chief"); // that was all
+      expect(FakeEventSource.sources).toHaveLength(n);
+    });
+
+    test("back from sleep at its end goes to what came meanwhile; a lost connection alone moves nothing", () => {
+      begin();
+      come(last(), [1, 2], 0);
+      engine.reconnect();
+      come(last(), [3], 3);
+      expect(thread().open.id).toBe(0);
+      show("hidden");
+      show("visible");
+      engine.reconnect();
+      come(last(), [4, 5], 4);
+      expect(at()).toEqual([4, true]);
+      // hidden, with the connection alive
+      show("hidden");
+      last().emit("history", { firstId: 1, unreadId: 6 });
+      last().emit("message", m(6));
+      expect(at()).toEqual([6, true]);
+      // from the middle of the chat they stay where they were
+      engine.places.set("th-chief", { end: false, key: "m-1", top: 0, id: 1 });
+      show("visible");
+      show("hidden");
+      last().emit("history", { firstId: 1, unreadId: 7 });
+      last().emit("message", m(7));
+      expect(at()).toEqual([7, false]);
+    });
+
+    test("an answer opens the goal's thread, and an edit of one that failed answers it still", () => {
+      begin();
+      const chief = engine.botOf("chief") as BotRosterRow;
+      engine.answer(chief, { id: "g", threadId: "th-9", title: "Plan" });
+      expect([engine.router.route.thread, engine.store.get().answering["th-9"]?.id]).toEqual(["th-9", "g"]);
+      engine.answering("th-9", null);
+      expect(engine.store.get().answering).toEqual({});
+      expect(engine.goal("chief", "g")).toBe(undefined);
+    });
   });
 });

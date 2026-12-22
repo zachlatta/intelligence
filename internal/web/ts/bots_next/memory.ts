@@ -74,8 +74,8 @@ export class Drafts {
   }
 }
 
-/** ScrollPlace is where a thread's reader was: at its end, or with the item key at top px. */
-export type ScrollPlace = { end: true } | { end: false; key: string; top: number };
+/** ScrollPlace is where a thread's reader was: at its end, or with the item key at top px (id: its message, if it is one). */
+export type ScrollPlace = { end: true } | { end: false; key: string; top: number; id?: number };
 
 export class ScrollPlaces {
   private readonly byThread: Map<string, ScrollPlace>;

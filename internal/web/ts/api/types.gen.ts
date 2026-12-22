@@ -346,6 +346,7 @@ export interface BotMessageRequest {
   text: string;
   threadId: string;
   clientMessageId?: string;
+  goalId?: string;
 }
 
 export interface BotFileRequest {
@@ -396,13 +397,24 @@ export interface BotRosterRow {
   preview: string;
   lastMessageRole: string;
   lastMessageAt?: string | null;
+  fromOwner: boolean;
+  sender: string;
   goalTitle: string;
   goalStatus: string;
   openGoals: number;
+  waiting?: BotWaitingGoal | null;
+  waitingGoals: number;
   model: string;
   modelIsGroup: boolean;
   host: string;
   defaultThreadId: string;
+}
+
+export interface BotWaitingGoal {
+  id: string;
+  threadId: string;
+  title: string;
+  question: string;
 }
 
 export interface BotStreamBeat {
@@ -459,6 +471,7 @@ export interface BotStreamGoal {
   tokensUsed: number;
   lastProgress: string;
   blockedReason: string;
+  question: string;
 }
 
 export interface BotGoal {
@@ -505,6 +518,8 @@ export interface BotStreamMessage {
   role: string;
   originClass: string;
   author: string;
+  fromOwner: boolean;
+  sender: string;
   body: string;
   html: string;
   turnId: string;
@@ -516,6 +531,11 @@ export interface BotStreamMessage {
 export interface BotStreamMessageCards {
   messageId: number;
   cards: BotStreamCard[];
+}
+
+export interface BotStreamHistory {
+  firstId: number;
+  unreadId: number;
 }
 
 export interface BotStreamTurn {
@@ -787,6 +807,7 @@ export interface BotSSEEventMap {
   bot: BotStreamState;
   turns: BotStreamTurns;
   starts: BotStreamStarts;
+  history: BotStreamHistory;
   message: BotStreamMessage;
   cards: BotStreamMessageCards;
   blocks: RunStreamBlocks;
@@ -798,6 +819,7 @@ export type BotSSEEvent =
   | { type: "bot"; data: BotStreamState; lastEventId: string }
   | { type: "turns"; data: BotStreamTurns; lastEventId: string }
   | { type: "starts"; data: BotStreamStarts; lastEventId: string }
+  | { type: "history"; data: BotStreamHistory; lastEventId: string }
   | { type: "message"; data: BotStreamMessage; lastEventId: string }
   | { type: "cards"; data: BotStreamMessageCards; lastEventId: string }
   | { type: "blocks"; data: RunStreamBlocks; lastEventId: string }

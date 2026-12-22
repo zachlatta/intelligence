@@ -1,5 +1,13 @@
 [
   {
+    "id": "bots-answer-and-unread",
+    "released": "2026-12-22",
+    "title": "Bots: answer a waiting goal, start at what is new, and reach old messages",
+    "summary": "In Bots (/bots), a goal that needs you shows its question in the chat and in the bot list, with an Answer button; your answer goes to that goal and it carries on, or takes its turn first when another goal is running. A chat with unread messages opens where the first one starts, under a New line, instead of at the end. Messages from another bot or an agent are on the left with the sender's name, so only your own are in your bubble. Scroll up to load older messages, back to the first one.",
+    "media": "bots-answer-and-unread.png",
+    "mediaAlt": "The Bots app on a local instance with throwaway data: in the list, Scout's row asks Which day should I book the shelter with an Answer button, and Maple's shows Chief: Please add name tags. In Scout's chat the same question and Answer are at the top, above a small New line and the start of a long answer."
+  },
+  {
     "id": "bot-provider-retries",
     "released": "2026-12-22",
     "title": "Bots try again when their model's provider fails",

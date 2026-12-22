@@ -29,6 +29,9 @@ export function Composer(props: { bot: BotRosterRow; threadId: string; shown: bo
     return t !== undefined && threadCancelTarget(t) !== "";
   });
   const nothing = empty && !files.length;
+  const answering = useApp((s) => s.answering[threadId]);
+  // it may have been answered elsewhere
+  const waits = useApp((s) => s.threads[threadId]?.bot?.goals?.some((g) => g.id === answering?.id && g.status === "needs_input") ?? !s.threads[threadId]?.ready);
 
   const fit = (): void => {
     const el = box.current;
@@ -44,7 +47,8 @@ export function Composer(props: { bot: BotRosterRow; threadId: string; shown: bo
     const el = box.current;
     const text = el?.value.trim() ?? "";
     if (!el || (!text && !files.length)) return;
-    engine.send(bot.id, threadId, text, files).catch(() => {}); // the message itself says so
+    engine.send(bot.id, threadId, text, files, answering?.id).catch(() => {}); // the message itself says so
+    engine.answering(threadId, null);
     el.value = "";
     el.dispatchEvent(new Event("input"));
     setFiles([]);
@@ -84,6 +88,10 @@ export function Composer(props: { bot: BotRosterRow; threadId: string; shown: bo
       el.value = engine.drafts.get(threadId);
       onInput();
     };
+    const onAnswer = (e: Event): void => {
+      if ((e as CustomEvent<{ threadId: string }>).detail.threadId === threadId) el.focus({ preventScroll: true });
+    };
+    window.addEventListener("bots-next:answer", onAnswer);
     window.addEventListener("bots-next:draft", onDraft);
     el.addEventListener("input", onInput); // dictation.js's input events do not bubble to React's
     window.addEventListener("bots-next:edit", onEdit);
@@ -91,6 +99,7 @@ export function Composer(props: { bot: BotRosterRow; threadId: string; shown: bo
       el.removeEventListener("input", onInput);
       window.removeEventListener("bots-next:edit", onEdit);
       window.removeEventListener("bots-next:draft", onDraft);
+      window.removeEventListener("bots-next:answer", onAnswer);
     };
   }, [engine, bot.id, threadId]);
 
@@ -149,6 +158,13 @@ export function Composer(props: { bot: BotRosterRow; threadId: string; shown: bo
         add(e.dataTransfer.files);
       }}>
       <div className={cx("flex flex-col rounded-[26px] border border-solid bg-panel p-1 shadow-md focus-within:border-muted", dropping ? "border-dashed border-muted" : "border-line-strong")}>
+        {answering && waits && (
+          <div data-answering={answering.id} className="flex items-center gap-1 pl-3.5 text-[12.5px] text-muted">
+            <span className="min-w-0 flex-1 truncate"><span className="font-semibold text-orange">Answering:</span> {answering.title}</span>
+            <button type="button" aria-label="Do not answer this goal" className="tap size-7 shrink-0 text-center text-base hover:text-fg pointer-coarse:size-11"
+              onClick={() => engine.answering(threadId, null)}>×</button>
+          </div>
+        )}
         {files.length > 0 && (
           <ul className="flex flex-wrap gap-1.5 p-1" aria-label="Attached files">
             {files.map((f) => (
@@ -173,7 +189,7 @@ export function Composer(props: { bot: BotRosterRow; threadId: string; shown: bo
               e.target.value = "";
             }} />
           <div className="min-w-0 flex-1">
-            <textarea ref={box} rows={1} name="text" className="composer-text" aria-label={`Message ${bot.name}`} placeholder={`Message ${bot.name}…`}
+            <textarea ref={box} rows={1} name="text" className="composer-text" aria-label={`Message ${bot.name}`} placeholder={answering && waits ? "Your answer…" : `Message ${bot.name}…`}
               title="Enter sends · Shift+Enter adds a line · drop or paste files"
               onPaste={(e) => {
                 const pasted = clipboardFiles(e.clipboardData);
