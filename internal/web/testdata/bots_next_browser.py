@@ -1449,6 +1449,10 @@ def older(browser):
     control("sql", q=f"DELETE FROM bot_messages WHERE thread_id = '{chief}'")
     control("sql", q=f"""INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body) SELECT account_id, bot_id, id, CASE WHEN n % 2 = 0 THEN 'bot' ELSE 'user' END,
         CASE WHEN n % 2 = 0 THEN 'bot' ELSE 'owner' END, 'seed', 'Entry ' || n || E'.\n\n- One\n- Two\n- Three' FROM bot_threads, generate_series(1, 250) n WHERE id = '{chief}' ORDER BY n""")
+    # an old reply came from the backup model
+    control("sql", q=f"""WITH t AS (INSERT INTO bot_turns (account_id, bot_id, thread_id, lane_id, kind, created_by, created_at, finished_at, status, host, provider, model, backup_for)
+        SELECT account_id, bot_id, id, id, 'message', 'test', now(), now(), 'succeeded', 'host-1', 'codex', 'gpt-example', 'claude/claude-opus-5-5' FROM bot_threads WHERE id = '{chief}' RETURNING id)
+        UPDATE bot_messages SET turn_id = t.id FROM t WHERE thread_id = '{chief}' AND body LIKE 'Entry 2.%'""")
     api("POST", "/api/bots/chief/read")
     ids = [str(r[0]) for r in sql(f"SELECT id FROM bot_messages WHERE thread_id = '{chief}' ORDER BY id")]
     shown = "() => [...document.querySelectorAll('section[data-shown] article')].map(a => a.dataset.messageId)"
@@ -1465,6 +1469,7 @@ def older(browser):
         expect(app.row("Entry 250.")).to_be_visible()
         app.page.wait_for_timeout(300)
         check(len(app.page.evaluate(shown)) == 100, "opening loaded more than it shows")
+        expect(app.chat.locator("[data-backup]")).to_have_count(0)
         app.page.evaluate(watch)
 
         def up(until):
@@ -1487,6 +1492,7 @@ def older(browser):
         check(app.page.evaluate(shown)[:250] == ids, "messages are missing, twice there or out of order")
         expect(app.chat.locator("[data-older]")).to_have_count(0)
         expect(app.row("Entry 1.").first).to_be_visible()
+        expect(app.row("Entry 2.").locator("[data-backup]")).to_have_text("Answered by the backup model codex/gpt-example: claude/claude-opus-5-5 could not run.")
         moved = app.page.evaluate("window.moved")
         check(moved <= 1, f"what was read moved {moved} px")
 

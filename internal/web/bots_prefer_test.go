@@ -14,7 +14,7 @@ import (
 // TestBotPrefersAModelWithAGroupAsBackup: a bot can be set, through its settings and through a
 // proposal, to run its own model first with a model group as the backup. SQL reads the choice, the
 // proposal's review shows it, the roster names the model rather than the group, and a reply from
-// the backup says so in the chat's stream.
+// the backup says so in the chat's stream, and when it is loaded by scrolling back.
 func TestBotPrefersAModelWithAGroupAsBackup(t *testing.T) {
 	t.Parallel()
 	h, d := dbServer(t)
@@ -110,15 +110,17 @@ func TestBotPrefersAModelWithAGroupAsBackup(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	_, r := openBotStream(t, srv, h.(*testServer).cookie, "/api/bots/chief/stream", "")
-	var log runStreamLog
-	log.read(t, r, func(f sseFrame) bool { return f.Event == "ready" })
-	got := map[string][2]string{}
-	for _, f := range log.of("message") {
-		m := decodeFrame[botStreamMessage](t, f)
-		got[m.Body] = [2]string{m.BackupModel, m.BackupFor}
-	}
-	if len(got) != 2 || got["From terra"] != [2]string{} || got["From sol"] != [2]string{"codex/sol", "codex/terra"} {
-		t.Fatalf("messages' backups = %v", got)
+	for _, query := range []string{"", "?before_event_id=9999999"} {
+		_, r := openBotStream(t, srv, h.(*testServer).cookie, "/api/bots/chief/stream"+query, "")
+		var log runStreamLog
+		log.read(t, r, func(f sseFrame) bool { return f.Event == "ready" })
+		got := map[string][2]string{}
+		for _, f := range log.of("message") {
+			m := decodeFrame[botStreamMessage](t, f)
+			got[m.Body] = [2]string{m.BackupModel, m.BackupFor}
+		}
+		if len(got) != 2 || got["From terra"] != [2]string{} || got["From sol"] != [2]string{"codex/sol", "codex/terra"} {
+			t.Fatalf("stream%s: messages' backups = %v", query, got)
+		}
 	}
 }
