@@ -155,9 +155,11 @@ func (s *Store) FinishContainer(ctx context.Context, account int64, host, turnID
 		return s.Fail(ctx, account, host, turnID, errText)
 	}
 	var providerErr bool
+	var nonProviderFail bool
 	var pushes []pending
 	out, err := s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
 		providerErr = false
+		nonProviderFail = false
 		pushes = nil
 		if msg, ok := DetectProviderError(t.Provider, answer); ok {
 			providerErr = true
@@ -165,11 +167,9 @@ func (s *Store) FinishContainer(ctx context.Context, account int64, host, turnID
 			pushes = addPending(pushes, p)
 			return err
 		}
-		if errText == "its agent error" {
-			providerErr = true
-			_, p, err := providerErrorFailedTx(ctx, tx, account, *t, errText, now)
-			pushes = addPending(pushes, p)
-			return err
+		if errText != "" {
+			nonProviderFail = true
+			return nil
 		}
 		if !needsAnswer(*t) || answer == "" {
 			return nil
@@ -195,6 +195,9 @@ func (s *Store) FinishContainer(ctx context.Context, account int64, host, turnID
 	if providerErr {
 		s.sendPushes(ctx, pushes)
 		return out, nil
+	}
+	if nonProviderFail {
+		return s.Fail(ctx, account, host, turnID, errText)
 	}
 	t, err := s.Done(ctx, account, host, turnID, "")
 	if err != nil {

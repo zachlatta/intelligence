@@ -1209,9 +1209,9 @@ func (e *Engine) reconcileOne(ctx context.Context, x running, now time.Time) err
 	return e.finalize(ctx, x.account, x.id)
 }
 
-// failAgentError ends a running turn whose agent transitioned to Paseo's "error" status: it reads
-// the provider error from the transcript when available (rather than losing it to "its agent error")
-// and runs the same one-time retry path as finalize.
+// failAgentError ends a running turn whose agent transitioned to Paseo's "error" status: when its
+// transcript ends in a provider/API error, it records that real error and runs the one-time retry
+// path; otherwise it fails the turn with "its agent error" as before.
 func (e *Engine) failAgentError(ctx context.Context, account int64, id string) error {
 	var kick bool
 	err := e.inTx(ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) {
@@ -1220,18 +1220,18 @@ func (e *Engine) failAgentError(ctx context.Context, account int64, id string) e
 		if err != nil || t.Status != TurnRunning {
 			return nil, err
 		}
-		why := "its agent error"
 		if t.AgentID != "" {
 			text, err := lastTurnAssistantMessage(ctx, tx, t)
 			if err != nil {
 				return nil, err
 			}
 			if msg, ok := DetectProviderError(t.Provider, text); ok {
-				why = msg
+				retried, p, err := providerErrorFailedTx(ctx, tx, account, t, msg, now)
+				kick = retried
+				return addPending(nil, p), err
 			}
 		}
-		retried, p, err := providerErrorFailedTx(ctx, tx, account, t, why, now)
-		kick = retried
+		p, err := failTurnTx(ctx, tx, account, t.ID, "its agent error", now)
 		return addPending(nil, p), err
 	})
 	if err != nil {
