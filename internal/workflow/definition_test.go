@@ -182,7 +182,7 @@ func TestStartingWorkflowRecommendsSubscribedPlans(t *testing.T) {
 		t.Error("starting guidance recommends an unsubscribed provider")
 	}
 	p := mustOrchestratorPrompt(t, "task", Starting, Vars{Run: "r"})
-	for _, want := range []string{"claude/claude-opus-5-5", "codex"} {
+	for _, want := range []string{"claude/claude-opus-5-6", "codex"} {
 		if !strings.Contains(p, want) {
 			t.Errorf("frontier guidance missing %q", want)
 		}
@@ -498,7 +498,7 @@ func TestWorkflowAgentsStartInTheModeThatNeverAsks(t *testing.T) {
 
 func TestTheOrchestratorStartsSubAgentsInTheModeThatNeverAsks(t *testing.T) {
 	t.Parallel()
-	if !strings.Contains(OrchestratorInstructions, "--provider claude/claude-opus-5-5 --mode "+agentMode("claude")) {
+	if !strings.Contains(OrchestratorInstructions, "--provider claude/claude-opus-5-6 --mode "+agentMode("claude")) {
 		t.Errorf("the example sub-agent has no mode:\n%s", OrchestratorInstructions)
 	}
 	// A definition saved before the modes were in its instructions still gets them: the prompt says them.

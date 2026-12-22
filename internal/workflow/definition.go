@@ -695,17 +695,17 @@ const OrchestratorInstructions = `You run a workflow. You never do the work your
 
 Start a sub-agent in this workspace with the paseo CLI, for example:
 
-  paseo run --no-wait --title "<what it does>" --provider claude/claude-opus-5-5 --mode bypassPermissions "<its task, with all the context it needs>"
+  paseo run --no-wait --title "<what it does>" --provider claude/claude-opus-5-6 --mode bypassPermissions "<its task, with all the context it needs>"
 
 Then paseo wait <id> until it is done, and paseo logs <id> to read what it did. paseo send <id> "<message>" gives a sub-agent more work and keeps its context: use it when work comes back to a sub-agent that did it. A checker must be a fresh sub-agent that did none of the work. Archive sub-agents you are done with (paseo archive <id>).
 
-Use frontier models, and spread the work across the plans: claude/claude-opus-5-5 and codex.`
+Use frontier models, and spread the work across the plans: claude/claude-opus-5-6 and codex.`
 
 // Starting is the workflow an account starts with (its Host set to one of the account's): a task from the Workflows page, its project
 // found, the work, three gates, Zach's sign-off for broader changes, a public repository check, and landing.
 var Starting = Definition{
 	Trigger: TriggerTask,
-	Project: Project{Mode: ProjectMatch, Provider: "claude", Model: "claude-opus-5-5", Thinking: "medium",
+	Project: Project{Mode: ProjectMatch, Provider: "claude", Model: "claude-opus-5-6", Thinking: "medium",
 		Instructions: "Pick the repository this task belongs in. Inspect each candidate's fresh origin default branch (README, tree, and recent commits), not a stale local checkout."},
 	Orchestrator: Orchestrator{Provider: "antigravity", Model: "gemini-4-neon-medium", Instructions: OrchestratorInstructions},
 	Steps: []Step{

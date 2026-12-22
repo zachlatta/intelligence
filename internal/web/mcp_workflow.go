@@ -47,7 +47,7 @@ func workflowMCPTools() []mcpTool {
 			map[string]any{"type": "object", "additionalProperties": false, "required": []string{"group"}, "properties": map[string]any{
 				"group":   str("Model group token, name or id", 200),
 				"host":    str("Optional: rank this host's candidates (one of the account's hosts); empty picks the best on any host", 100),
-				"exclude": map[string]any{"type": "array", "maxItems": 50, "items": map[string]any{"type": "string", "maxLength": 200}, "description": "Optional provider/model routes to skip, such as claude/claude-opus-5-5"},
+				"exclude": map[string]any{"type": "array", "maxItems": 50, "items": map[string]any{"type": "string", "maxLength": 200}, "description": "Optional provider/model routes to skip, such as claude/claude-opus-5-6"},
 			}}, write, nil},
 	}
 }

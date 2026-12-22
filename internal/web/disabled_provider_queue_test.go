@@ -147,7 +147,8 @@ func TestDisabledProviderDoesNotBlockHostQueue(t *testing.T) {
 						def.Project = workflow.Starting.Project
 						def.Project.Provider = provider
 						if provider == "antigravity" {
-							def.Project.Thinking = ""
+							// Antigravity serves Opus 5.5, not the starting finder's Opus 5.6.
+							def.Project.Model, def.Project.Thinking = "claude-opus-5-5", ""
 						}
 						def.Orchestrator.Provider, def.Orchestrator.Model, def.Orchestrator.Thinking = "claude", "claude-opus-5-5", "medium"
 					} else {

@@ -498,7 +498,7 @@
       {{range $i, $g := .Form.Groups}}<option value="{{$g.ID}}"{{if $.Bot}}{{if eq $g.ID $.Bot.ModelGroupID}} selected{{end}}{{else if eq $i 0}} selected{{end}}>{{$g.Name}}</option>{{end}}
     </select></div>
   <div><label for="bot-model">Fixed model <span class="meta">(provider/model; with a group, its fallback)</span></label>
-    <input id="bot-model" name="model" class="mono" list="bot-models" placeholder="claude/claude-opus-5-5" value="{{with .Bot}}{{.FixedModel}}{{end}}"></div>
+    <input id="bot-model" name="model" class="mono" list="bot-models" placeholder="claude/claude-opus-5-6" value="{{with .Bot}}{{.FixedModel}}{{end}}"></div>
   <div><label for="bot-thinking">Thinking</label><input id="bot-thinking" name="thinking" value="{{with .Bot}}{{.Thinking}}{{end}}"></div>
 </div>
 <div class="fields">

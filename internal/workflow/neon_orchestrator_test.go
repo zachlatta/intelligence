@@ -18,9 +18,9 @@ func TestTheStartingOrchestratorRunsOnNeonMedium(t *testing.T) {
 	if o.Instructions != OrchestratorInstructions {
 		t.Errorf("starting orchestrator instructions changed")
 	}
-	// The project picker is out of scope and stays on Opus 5.5.
-	if p := Starting.Project; p.Provider != "claude" || p.Model != "claude-opus-5-5" || p.Thinking != "medium" {
-		t.Errorf("starting project finder = %s/%s/%s, want claude/claude-opus-5-5/medium", p.Provider, p.Model, p.Thinking)
+	// The project picker is out of scope and is on Opus 5.6.
+	if p := Starting.Project; p.Provider != "claude" || p.Model != "claude-opus-5-6" || p.Thinking != "medium" {
+		t.Errorf("starting project finder = %s/%s/%s, want claude/claude-opus-5-6/medium", p.Provider, p.Model, p.Thinking)
 	}
 }
 

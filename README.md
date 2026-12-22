@@ -4759,7 +4759,7 @@ Intelligence opens at most one host-level alert (`model_quota_alerts`, deduplica
 host) and sends one phone notification listing the waiting runs, through the same PDW notifier as silent hosts (`PDW_NOTIFY_KEY`, for
 `PDW_INTELLIGENCE_ACCOUNT`'s hosts).
 
-The starting workflow spreads frontier work across the subscribed Claude Opus 5.5 and Codex plans.
+The starting workflow spreads frontier work across the subscribed Claude Opus 5.6 and Codex plans.
 Paseo discovers Antigravity models from the host's `agy models` output and forwards the selected
 ID to `agy --model`. Gemini 4 Neon and Hydrogen expose `-low`, `-medium`, `-high` and `-xhigh` IDs.
 Paseo encodes effort in those IDs and leaves the separate thinking field empty. The three

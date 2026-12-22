@@ -12,11 +12,11 @@ import (
 )
 
 // claudeOnly is a host catalog without the starting workflow's orchestrator (antigravity).
-var claudeOnly = []hostclient.Provider{{Name: "claude", Available: true, Models: []hostclient.Model{{ID: "claude-opus-5-5"}}}}
+var claudeOnly = []hostclient.Provider{{Name: "claude", Available: true, Models: []hostclient.Model{{ID: "claude-opus-5-6"}}}}
 
 // withAntigravity is a host catalog that has the starting workflow's orchestrator model.
 var withAntigravity = []hostclient.Provider{
-	{Name: "claude", Available: true, Models: []hostclient.Model{{ID: "claude-opus-5-5"}}},
+	{Name: "claude", Available: true, Models: []hostclient.Model{{ID: "claude-opus-5-6"}}},
 	{Name: "antigravity", Available: true, Models: []hostclient.Model{{ID: "gemini-4-neon-medium"}}},
 }
 

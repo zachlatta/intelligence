@@ -49,7 +49,7 @@ func workflowCatalog() []hostclient.Provider {
 		return out
 	}
 	return []hostclient.Provider{
-		{Name: "claude", Available: true, Models: models("claude-opus-5-5", "opus", "claude-sonnet-5-5", "claude-sonnet-4-6", "claude-opus-4-6")},
+		{Name: "claude", Available: true, Models: models("claude-opus-5-6", "claude-opus-5-5", "opus", "claude-sonnet-5-5", "claude-sonnet-4-6", "claude-opus-4-6")},
 		{Name: "antigravity", Available: true, Models: models("gemini-4-neon-medium", "gemini-4-neon-xhigh", "claude-opus-5-5-medium", "claude-opus-5-5")},
 		{Name: "codex", Available: true, Models: models("gpt-6.2-sol", "gpt-5.4")},
 		{Name: "copilot"},
