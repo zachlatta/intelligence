@@ -239,6 +239,10 @@ func (e *Engine) settleGoalTurnTx(ctx context.Context, tx pgx.Tx, account int64,
 		return err
 	}
 	pauseGoal := func(reason, eventKind, noticeMsg string) error {
+		unansweredOwner, err := hasUnansweredOwnerMessageTx(ctx, tx, t)
+		if err != nil {
+			return err
+		}
 		if _, err := tx.Exec(ctx, `UPDATE bot_goals
 			SET status = 'paused', round_count = $2, stall_count = $3, pause_reason = $4, pause_alerted_at = NULL, next_round_after = NULL, updated_at = $5
 			WHERE id = $1::uuid`, g.ID, g.RoundCount, g.StallCount, reason, now); err != nil {
@@ -256,9 +260,14 @@ func (e *Engine) settleGoalTurnTx(ctx context.Context, tx pgx.Tx, account int64,
 		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET asked_owner = true WHERE id = $1`, t.ID); err != nil {
 			return err
 		}
-		if t.NotifyCount > 0 {
+		if t.NotifyCount > 0 && !unansweredOwner {
 			if _, err := tx.Exec(ctx, `UPDATE bot_goals SET pause_alerted_at = $2 WHERE id = $1::uuid`, g.ID, now); err != nil {
 				return err
+			}
+			if t.RetryOfTurnID != nil {
+				if _, err := tx.Exec(ctx, `UPDATE bot_turns SET retry_alerted_at = $2 WHERE id = $1`, t.ID, now); err != nil {
+					return err
+				}
 			}
 		} else {
 			p, err := tryGoalPausedAlertTx(ctx, tx, account, g.ID, g.BotID, g.ThreadID, noticeMsg, UrgencyNormal, now)
@@ -268,6 +277,11 @@ func (e *Engine) settleGoalTurnTx(ctx context.Context, tx pgx.Tx, account int64,
 			if p != nil {
 				if _, err := tx.Exec(ctx, `UPDATE bot_turns SET notify_count = notify_count + 1 WHERE id = $1`, t.ID); err != nil {
 					return err
+				}
+				if t.RetryOfTurnID != nil {
+					if _, err := tx.Exec(ctx, `UPDATE bot_turns SET retry_alerted_at = $2 WHERE id = $1`, t.ID, now); err != nil {
+						return err
+					}
 				}
 			}
 			pushes = addPending(pushes, p)
@@ -302,6 +316,21 @@ func (e *Engine) settleGoalTurnTx(ctx context.Context, tx pgx.Tx, account int64,
 				return false, nil, false, err
 			}
 			e.wakeIn(goalFailedRetryGap)
+			if t.RetryOfTurnID != nil {
+				unansweredOwner, err := hasUnansweredOwnerMessageTx(ctx, tx, t)
+				if err != nil {
+					return false, nil, false, err
+				}
+				if unansweredOwner {
+					_, isProv := DetectProviderError(t.Provider, t.Error)
+					p, err := tryRetryFailedAlertTx(ctx, tx, account, t, cmp.Or(t.Error, "turn failed"), isProv, UrgencyNormal, now)
+					if err != nil {
+						return false, nil, false, err
+					}
+					pushes = addPending(pushes, p)
+					return p != nil, pushes, true, publish(ctx, tx, account, g.BotID)
+				}
+			}
 			return false, nil, true, publish(ctx, tx, account, g.BotID)
 		}
 		// Succeeded without calling checkpoint: count round and stall.

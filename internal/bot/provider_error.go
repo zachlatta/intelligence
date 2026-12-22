@@ -246,10 +246,24 @@ func finishFailedRetryNoticeTx(ctx context.Context, tx pgx.Tx, account int64, t 
 		if p, err = routineFailedTx(ctx, tx, *t.RoutineID, t.ID, now); err != nil {
 			return nil, err
 		}
+		if t.RetryOfTurnID != nil {
+			var paused bool
+			if err := tx.QueryRow(ctx, `SELECT status = 'auto_paused' FROM bot_routines WHERE id = $1`, *t.RoutineID).Scan(&paused); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				return nil, err
+			}
+			// When a routine auto-pauses on this failed retry, its pause alert (sent now or after
+			// quiet hours) covers the failure; stamp retry_alerted_at so alertPendingFailures does
+			// not send a second notice once quiet hours end.
+			if paused {
+				if _, err := tx.Exec(ctx, `UPDATE bot_turns SET retry_alerted_at = $2 WHERE id = $1`, t.ID, now); err != nil {
+					return nil, err
+				}
+				return p, nil
+			}
+		}
 	}
 	if t.Kind == "goal" || t.GoalID != nil {
-		// Goals alert once through settleGoalTurnTx / bot_goals.pause_alerted_at when they pause;
-		// never stamp retry_alerted_at when no alert was recorded.
+		// Goals alert once through settleGoalTurnTx (and bot_goals.pause_alerted_at when paused).
 		return p, nil
 	}
 	if p != nil {
@@ -263,29 +277,50 @@ func finishFailedRetryNoticeTx(ctx context.Context, tx pgx.Tx, account int64, t 
 	if t.RetryOfTurnID == nil {
 		return nil, nil
 	}
-	// If this turn already sent a notice (for example, a routine that called bot notify), skip the
-	// generic failed-retry alert and stamp retry_alerted_at so alertPendingFailures does not send a
-	// second notice later — EXCEPT when an owner's message ended with no answer (R1), which always
-	// alerts the phone even if an ordinary notice went out earlier in the turn.
-	if t.NotifyCount > 0 {
-		unansweredOwnerMsg := false
-		if t.Kind == "message" && !t.Replied {
+	unansweredOwnerMsg, err := hasUnansweredOwnerMessageTx(ctx, tx, t)
+	if err != nil {
+		return nil, err
+	}
+	// If the first try already answered the owner's message and no newer owner message arrived
+	// after that reply, show the first try's reply (at most once) instead of claiming the message
+	// went unanswered, and stamp retry_alerted_at so alertPendingFailures does not send a failure.
+	if t.Kind == "message" && !unansweredOwnerMsg {
+		var prevReplied bool
+		var prevNotifyCount int
+		if err := tx.QueryRow(ctx, `SELECT replied, notify_count FROM bot_turns WHERE id = $1::uuid`, *t.RetryOfTurnID).Scan(&prevReplied, &prevNotifyCount); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return nil, err
+		}
+		if prevReplied {
 			hasOwner, err := turnHasOwnerMessageTx(ctx, tx, t.ID)
 			if err != nil {
 				return nil, err
 			}
-			var prevReplied bool
-			if err := tx.QueryRow(ctx, `SELECT replied FROM bot_turns WHERE id = $1::uuid`, *t.RetryOfTurnID).Scan(&prevReplied); err != nil && !errors.Is(err, pgx.ErrNoRows) {
-				return nil, err
-			}
-			unansweredOwnerMsg = hasOwner && !prevReplied
-		}
-		if !unansweredOwnerMsg {
 			if _, err := tx.Exec(ctx, `UPDATE bot_turns SET retry_alerted_at = $2 WHERE id = $1`, t.ID, now); err != nil {
 				return nil, err
 			}
-			return nil, nil
+			if !hasOwner || t.NotifyCount > 0 || prevNotifyCount > 0 {
+				return nil, nil
+			}
+			b, err := loadBotAny(ctx, tx, account, t.BotID)
+			if err != nil {
+				return nil, err
+			}
+			var body string
+			if err := tx.QueryRow(ctx, `SELECT body FROM bot_messages WHERE turn_id = $1 AND role = 'bot' ORDER BY id DESC LIMIT 1`, *t.RetryOfTurnID).Scan(&body); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				return nil, err
+			}
+			return turnNoticeTx(ctx, tx, b, t.ID, t.ThreadID, "bot_reply", b.Name, body, now)
 		}
+	}
+	// If this turn already sent a notice (for example, a routine that called bot notify), skip the
+	// generic failed-retry alert and stamp retry_alerted_at so alertPendingFailures does not send a
+	// second notice later — EXCEPT when an owner's message ended with no answer (R1/RB3), which
+	// always alerts the phone even if an ordinary notice went out earlier in the turn.
+	if t.NotifyCount > 0 && !unansweredOwnerMsg {
+		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET retry_alerted_at = $2 WHERE id = $1`, t.ID, now); err != nil {
+			return nil, err
+		}
+		return nil, nil
 	}
 	return tryRetryFailedAlertTx(ctx, tx, account, t, why, providerErr, UrgencyNormal, now)
 }
@@ -305,7 +340,7 @@ func tryRetryFailedAlertTx(ctx context.Context, tx pgx.Tx, account int64, t Turn
 	if err != nil || p == nil {
 		return nil, err
 	}
-	_, err = tx.Exec(ctx, `UPDATE bot_turns SET retry_alerted_at = $2 WHERE id = $1`, t.ID, now)
+	_, err = tx.Exec(ctx, `UPDATE bot_turns SET retry_alerted_at = $2, start_alerted = true, start_delayed_since = NULL WHERE id = $1`, t.ID, now)
 	return p, err
 }
 
@@ -316,7 +351,7 @@ func retryFailedNoticeTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, why stri
 	detail := clipText(why, 200)
 	var body string
 	switch t.Kind {
-	case "message":
+	case "message", "goal":
 		if providerErr {
 			body = fmt.Sprintf("Your message was not answered after retrying because the model provider returned an error: %s", detail)
 		} else {

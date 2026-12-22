@@ -1478,6 +1478,34 @@ func turnHasOwnerMessageTx(ctx context.Context, tx pgx.Tx, turnID string) (bool,
 	return hasOwner, err
 }
 
+// hasUnansweredOwnerMessageTx reports whether turn t (including any owner message that joined a
+// retry after the first try replied) has an owner message newer than the latest bot reply on t or
+// its first try.
+func hasUnansweredOwnerMessageTx(ctx context.Context, tx pgx.Tx, t Turn) (bool, error) {
+	var prevID *string
+	if t.RetryOfTurnID != nil && *t.RetryOfTurnID != "" {
+		prevID = t.RetryOfTurnID
+	}
+	var lastReplyID int64
+	if err := tx.QueryRow(ctx, `SELECT coalesce(max(id), 0) FROM bot_messages
+		WHERE role = 'bot' AND (turn_id = $1::uuid OR ($2::uuid IS NOT NULL AND turn_id = $2::uuid))`,
+		t.ID, prevID).Scan(&lastReplyID); err != nil {
+		return false, err
+	}
+	var unanswered bool
+	err := tx.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM bot_messages u
+		WHERE u.id > $3
+		  AND u.role = 'user'
+		  AND u.origin_class = 'owner'
+		  AND (u.turn_id = $1::uuid
+		       OR ($2::uuid IS NOT NULL AND u.turn_id = $2::uuid)
+		       OR EXISTS (SELECT 1 FROM bot_turns bt WHERE bt.id = $1::uuid AND bt.trigger_message_id = u.id)
+		       OR ($2::uuid IS NOT NULL AND EXISTS (SELECT 1 FROM bot_turns bt WHERE bt.id = $2::uuid AND bt.trigger_message_id = u.id)))
+	)`, t.ID, prevID, lastReplyID).Scan(&unanswered)
+	return unanswered, err
+}
+
 // settleTurn queues the sync of a finished turn's workspace back into bot_files and tells the
 // owner of its reply when they had a message in the turn (bot_reply for a chat turn, bot_alert for
 // another) and it sent no notice yet, as the bot's notify policy and quiet hours allow.

@@ -136,6 +136,11 @@ func startFailedNoticeTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, 
 		body = fmt.Sprintf("The routine %q did not run: the bot could not start. Open the chat to retry it.", name)
 	}
 	if t.NotifyCount > 0 {
+		if t.RetryOfTurnID != nil {
+			if _, err := tx.Exec(ctx, `UPDATE bot_turns SET retry_alerted_at = $2 WHERE id = $1`, t.ID, now); err != nil {
+				return nil, err
+			}
+		}
 		return nil, nil
 	}
 	var startAlerted bool
@@ -143,6 +148,11 @@ func startFailedNoticeTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, 
 		return nil, err
 	}
 	if startAlerted {
+		if t.RetryOfTurnID != nil {
+			if _, err := tx.Exec(ctx, `UPDATE bot_turns SET retry_alerted_at = $2 WHERE id = $1`, t.ID, now); err != nil {
+				return nil, err
+			}
+		}
 		return nil, nil
 	}
 	b, err := loadBotAny(ctx, tx, account, t.BotID)
@@ -153,7 +163,10 @@ func startFailedNoticeTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, 
 	if err != nil || p == nil {
 		return p, err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE bot_turns SET start_alerted = true WHERE id = $1`, t.ID); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE bot_turns
+		SET start_alerted = true,
+		    retry_alerted_at = CASE WHEN retry_of_turn_id IS NOT NULL THEN $2 ELSE retry_alerted_at END
+		WHERE id = $1`, t.ID, now); err != nil {
 		return nil, err
 	}
 	return p, nil

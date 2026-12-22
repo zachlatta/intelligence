@@ -217,8 +217,12 @@ func alertAccountTx(ctx context.Context, tx pgx.Tx, account int64, now time.Time
 			return nil, err
 		}
 		if p != nil {
-			if _, err := tx.Exec(ctx, `UPDATE bot_turns SET start_alerted = true
-				WHERE bot_id = ANY($1::uuid[]) AND status IN ('queued', 'starting') AND start_delayed_since IS NOT NULL`, ids); err != nil {
+			if _, err := tx.Exec(ctx, `UPDATE bot_turns
+				SET start_alerted = true,
+				    retry_alerted_at = CASE WHEN retry_of_turn_id IS NOT NULL AND status = 'failed' THEN $2 ELSE retry_alerted_at END
+				WHERE bot_id = ANY($1::uuid[])
+				  AND (status IN ('queued', 'starting') OR (status = 'failed' AND start_failed))
+				  AND start_delayed_since IS NOT NULL`, ids, now); err != nil {
 				return nil, err
 			}
 			return addPending(nil, p), mark(now, nil)

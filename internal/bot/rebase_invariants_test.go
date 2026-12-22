@@ -423,3 +423,255 @@ func TestR5RetryTurnTakeoverPreservesOwnerCheckAndUnreadForBothTurns(t *testing.
 		t.Fatalf("unread_count after retry took over user messages = %d, want 1", got)
 	}
 }
+
+// runProviderRetry fails a running first try with a provider error, collects its workspace, and
+// returns its queued retry turn ID after Pass dispatches it.
+func (f *engineFixture) runProviderRetry(turn, agent string) string {
+	f.t.Helper()
+	f.agent(agent, "idle", 1, "API Error: 503 Service Unavailable")
+	f.clock.Add(2 * time.Second)
+	f.pass()
+	f.clock.Add(2 * time.Second)
+	f.pass()
+	var id string
+	if err := f.d.Owner.QueryRow(f.ctx, `SELECT id::text FROM bot_turns WHERE retry_of_turn_id = $1::uuid`, turn).Scan(&id); err != nil {
+		f.t.Fatal(err)
+	}
+	for _, c := range f.commands(hostclient.BotWorkspaceCollectKind) {
+		f.finish(c.ID, hostclient.CommandSucceeded, hostclient.CommandResult{}, "")
+	}
+	f.pass()
+	return id
+}
+
+// TestRB1RetryCannotStartAlertsOnce (RB1): when a provider-error retry cannot start (either
+// uncertain immediate failure or 10-minute alert then giving up), retry_alerted_at is stamped so
+// alertPendingFailures never sends a second notice on subsequent passes.
+func TestRB1RetryCannotStartAlertsOnce(t *testing.T) {
+	t.Parallel()
+
+	t.Run("uncertain start failure on retry alerts once", func(t *testing.T) {
+		f := newEngineFixture(t)
+		f.bot(f.ann, "chief")
+		m := f.post("chief", "Ship it")
+		f.pass()
+		f.finish(f.liveStart(), hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-bot", AgentID: "ag-1"}, "")
+		_ = f.runProviderRetry(m.TurnID, "ag-1")
+		f.finish(f.liveStart(), hostclient.CommandFailed, hostclient.CommandResult{WorkspaceID: "wks-bot"}, "agent died")
+		for range 4 {
+			f.clock.Add(20 * time.Second)
+			f.pass()
+		}
+		if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1`, f.ann); n != 1 {
+			t.Fatalf("notices = %d, want 1", n)
+		}
+	})
+
+	t.Run("10-minute start alert then giving up on retry alerts once", func(t *testing.T) {
+		f := newEngineFixture(t)
+		f.bot(f.ann, "chief")
+		m := f.post("chief", "Ship it")
+		f.pass()
+		f.finish(f.liveStart(), hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-bot", AgentID: "ag-1"}, "")
+		retry := f.runProviderRetry(m.TurnID, "ag-1")
+		f.nearlyUp(retry)
+		f.retryUntilFailed(retry)
+		for range 4 {
+			f.clock.Add(20 * time.Second)
+			f.pass()
+		}
+		if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1`, f.ann); n != 1 {
+			t.Fatalf("notices = %d, want 1", n)
+		}
+	})
+}
+
+// TestRB2GoalOwnerMessageUnansweredAlerts (RB2): when an owner answers a goal waiting for input
+// and both tries fail, the owner gets an alert both below the stall limit and at the stall limit
+// (even after an ordinary bot notify), with one failure/pause alert (no duplicate).
+func TestRB2GoalOwnerMessageUnansweredAlerts(t *testing.T) {
+	t.Parallel()
+	for _, limit := range []int{3, 1} {
+		for _, withNotify := range []bool{false, true} {
+			name := "below_limit"
+			if limit == 1 {
+				name = "at_stall_limit"
+			}
+			if withNotify {
+				name += "_after_ordinary_notify"
+			}
+			t.Run(name, func(t *testing.T) {
+				f := newEngineFixture(t)
+				f.bot(f.ann, "chief")
+				g, err := f.s.CreateGoal(f.ctx, f.ann, owner, "chief", CreateGoalInput{Title: "Ship", Objective: "Ship it."})
+				if err != nil {
+					t.Fatal(err)
+				}
+				f.exec(`UPDATE bot_goals SET status = 'needs_input', stall_limit = $2 WHERE id = $1`, g.ID, limit)
+				f.exec(`DELETE FROM bot_turns WHERE goal_id = $1`, g.ID)
+				m, err := f.s.PostMessage(f.ctx, f.ann, owner, "chief", g.ThreadID, "Use the blue one.")
+				if err != nil {
+					t.Fatal(err)
+				}
+				f.pass()
+				f.finish(f.liveStart(), hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-bot", AgentID: "ag-1"}, "")
+				retry := f.runProviderRetry(m.TurnID, "ag-1")
+				f.finish(f.liveStart(), hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-bot", AgentID: "ag-2"}, "")
+				if withNotify {
+					if n, err := f.s.Notify(f.ctx, f.ann, "host-1", retry, Notice{Title: "Working"}); err != nil || !n.Notified {
+						t.Fatalf("Notify: %+v (%v)", n, err)
+					}
+				}
+				if _, err := f.s.Fail(f.ctx, f.ann, "host-1", retry, "API Error: 503 Service Unavailable"); err != nil {
+					t.Fatal(err)
+				}
+				for range 3 {
+					f.clock.Add(20 * time.Second)
+					f.pass()
+				}
+				want := 1
+				if withNotify {
+					want = 2 // 1 ordinary notify + 1 failure/pause alert
+				}
+				if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1`, f.ann); n != want {
+					t.Fatalf("%s: notices = %d, want %d", name, n, want)
+				}
+			})
+		}
+	}
+}
+
+// TestRB3NewOwnerMessageJoiningRetryAlertsAfterOrdinaryNotify (RB3): if a first try replied and
+// hit a provider error, and a NEW owner message joined the queued retry, that new message is
+// unanswered and MUST alert if the retry fails even after an ordinary bot notify.
+func TestRB3NewOwnerMessageJoiningRetryAlertsAfterOrdinaryNotify(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	f.bot(f.ann, "chief")
+	m := f.post("chief", "Status?")
+	f.pass()
+	f.finish(f.liveStart(), hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-bot", AgentID: "ag-1"}, "")
+	if _, err := f.s.Reply(f.ctx, f.ann, "host-1", m.TurnID, "All good."); err != nil {
+		t.Fatal(err)
+	}
+	f.agent("ag-1", "idle", 1, "API Error: 503 Service Unavailable")
+	f.clock.Add(2 * time.Second)
+	f.pass()
+	f.clock.Add(2 * time.Second)
+	f.pass()
+	m2 := f.post("chief", "And the latency?")
+	var retry string
+	if err := f.d.Owner.QueryRow(f.ctx, `SELECT id::text FROM bot_turns WHERE retry_of_turn_id = $1::uuid`, m.TurnID).Scan(&retry); err != nil {
+		t.Fatal(err)
+	}
+	if m2.TurnID != retry {
+		t.Fatalf("second owner message turn = %s, want retry %s", m2.TurnID, retry)
+	}
+	for _, c := range f.commands(hostclient.BotWorkspaceCollectKind) {
+		f.finish(c.ID, hostclient.CommandSucceeded, hostclient.CommandResult{}, "")
+	}
+	f.pass()
+	f.finish(f.liveStart(), hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-bot", AgentID: "ag-2"}, "")
+	if n, err := f.s.Notify(f.ctx, f.ann, "host-1", retry, Notice{Title: "Checking"}); err != nil || !n.Notified {
+		t.Fatalf("Notify: %+v (%v)", n, err)
+	}
+	if _, err := f.s.Fail(f.ctx, f.ann, "host-1", retry, "API Error: 503 Service Unavailable"); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		f.clock.Add(20 * time.Second)
+		f.pass()
+	}
+	if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1`, f.ann); n != 2 {
+		t.Fatalf("notices = %d, want 2 (1 ordinary notify + 1 unanswered failure alert)", n)
+	}
+}
+
+// TestRB4FirstTryRepliedAndRetryFailsShowsReplyNotUnanswered (RB4): when the first try already
+// posted a reply to the owner and the retry fails (with no newer owner message), the owner gets
+// one bot_reply notice with the first try's reply instead of "not answered after retrying".
+func TestRB4FirstTryRepliedAndRetryFailsShowsReplyNotUnanswered(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	b := f.bot(f.ann, "chief")
+	m := f.post("chief", "Status?")
+	f.pass()
+	f.finish(f.liveStart(), hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-bot", AgentID: "ag-1"}, "")
+	if _, err := f.s.Reply(f.ctx, f.ann, "host-1", m.TurnID, "All checks passed."); err != nil {
+		t.Fatal(err)
+	}
+	retry := f.runProviderRetry(m.TurnID, "ag-1")
+	f.finish(f.liveStart(), hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-bot", AgentID: "ag-2"}, "")
+	if _, err := f.s.Fail(f.ctx, f.ann, "host-1", retry, "API Error: 503 Service Unavailable"); err != nil {
+		t.Fatal(err)
+	}
+	for range 4 {
+		f.clock.Add(20 * time.Second)
+		f.pass()
+	}
+	if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1`, f.ann); n != 1 {
+		t.Fatalf("notices = %d, want 1", n)
+	}
+	var kind, body string
+	if err := f.d.Owner.QueryRow(f.ctx, `SELECT kind, body FROM notification_events WHERE account_id = $1`, f.ann).Scan(&kind, &body); err != nil {
+		t.Fatal(err)
+	}
+	if kind != "bot_reply" || !strings.Contains(body, "All checks passed.") {
+		t.Fatalf("notice = (%q, %q), want bot_reply with first try's reply", kind, body)
+	}
+	if got := f.unread(b.ID); got != 1 {
+		t.Fatalf("unread = %d, want 1", got)
+	}
+}
+
+// TestRB5RoutinePauseInQuietHoursAlertsOnceAfterwards (RB5): when a routine retry fails and
+// auto-pauses the routine during quiet hours, alertPendingFailures sends only the 1 pause alert
+// once quiet hours end (not both retry-failed and routine-paused).
+func TestRB5RoutinePauseInQuietHoursAlertsOnceAfterwards(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	b := f.bot(f.ann, "chief")
+	f.exec(`UPDATE bots SET quiet_hours = '{"start":"11:00","end":"13:00","tz":"UTC"}'::jsonb WHERE id = $1`, b.ID)
+	r, err := f.s.CreateRoutine(f.ctx, f.ann, owner, "chief", RoutineSpec{
+		Name:                   str("Sync"),
+		Instructions:           str("Sync."),
+		Cron:                   str("0 9 * * *"),
+		TZ:                     str("UTC"),
+		MaxConsecutiveFailures: new(1),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var t1, t2 string
+	if err := f.d.Owner.QueryRow(f.ctx, `INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, model_class, routine_id, status, outcome, created_by, created_at, finished_at)
+		VALUES ($1, $2, $3, 'routine', 'background', $4, 'failed', 'failed', 'routine', $5, $5) RETURNING id::text`,
+		f.ann, b.ID, b.DefaultThreadID, r.ID, f.clock.Now()).Scan(&t1); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.d.Owner.QueryRow(f.ctx, `INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, model_class, routine_id, retry_of_turn_id, created_by, created_at)
+		VALUES ($1, $2, $3, 'routine', 'background', $4, $5::uuid, 'routine', $6) RETURNING id::text`,
+		f.ann, b.ID, b.DefaultThreadID, r.ID, t1, f.clock.Now()).Scan(&t2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.StartTurn(f.ctx, f.ann, t2, "host-1", "ag-q"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.Fail(f.ctx, f.ann, "host-1", t2, "provider timeout"); err != nil {
+		t.Fatal(err)
+	}
+	if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1`, f.ann); n != 0 {
+		t.Fatalf("notices during quiet hours = %d, want 0", n)
+	}
+	f.clock.Add(65 * time.Minute)
+	f.pass()
+	if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1`, f.ann); n != 1 {
+		t.Fatalf("notices after quiet hours = %d, want 1", n)
+	}
+	var kind string
+	if err := f.d.Owner.QueryRow(f.ctx, `SELECT kind FROM notification_events WHERE account_id = $1`, f.ann).Scan(&kind); err != nil {
+		t.Fatal(err)
+	}
+	if kind != "bot_routine_paused" {
+		t.Fatalf("kind = %q, want bot_routine_paused", kind)
+	}
+}
