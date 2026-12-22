@@ -4,7 +4,8 @@ import { useState, type FormEvent, type ReactNode } from "react";
 import { fetchJSON } from "../api/client";
 import type { BotGoal, BotRosterRow } from "../api/types.gen";
 import { goalEventsQuery, goalsQuery } from "../bots/logic";
-import { cx, useEngine } from "./ui";
+import { Engine } from "./engine";
+import { cx, Link, useEngine } from "./ui";
 import { refresh, useQuery } from "./workspace_data";
 
 const OPEN = new Set(["queued", "active", "auditing", "needs_input", "paused"]);
@@ -64,7 +65,7 @@ export function GoalsTab({ bot }: { bot: BotRosterRow }): ReactNode {
     const field = (name: string): string => String(d.get(name) ?? "").trim();
     if (!field("objective")) return;
     const ok = await engine.attempt(() => fetchJSON<BotGoal>("POST", `/api/bots/${encodeURIComponent(bot.id)}/goals`,
-      { objective: field("objective"), title: field("title"), criteria: field("criteria") }, { redirectOnUnauthorized: true }), "Goal created.");
+      { objective: field("objective"), title: field("title"), criteria: field("criteria") }, { redirectOnUnauthorized: true }), "Goal created: it works in a thread of its own.");
     if (!ok) return;
     setMaking(false);
     await refresh();
@@ -102,7 +103,9 @@ function GoalCard({ bot, goal: g, open }: { bot: BotRosterRow; goal: GoalRow; op
   const can = (...st: string[]): boolean => st.includes(g.status);
   return (
     <article data-goal={g.id} className="rounded-xl border border-solid border-line p-3.5">
-      <div className="flex items-start justify-between gap-2"><h3 className="text-[14.5px] font-semibold wrap-anywhere">{g.title}</h3><span className="meta mono">{g.id.slice(0, 8)}</span></div>
+      <div className="flex items-start justify-between gap-2"><h3 className="min-w-0 text-[14.5px] font-semibold wrap-anywhere">
+        <Link to={{ bot: Engine.refOf(bot), thread: g.threadId === bot.defaultThreadId ? "" : g.threadId }} className="tap inline-flex items-center text-link hover:underline">{g.title}</Link>
+      </h3><span className="meta mono">{g.id.slice(0, 8)}</span></div>
       <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
         <span className={cx("badge", can("needs_input") ? "orange" : can("active", "auditing", "completed") && "green")}>{goalStatus(g.status)}</span>
         <span className="badge">{creator(g.createdBy)}</span>

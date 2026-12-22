@@ -104,6 +104,13 @@ describe("a thread's state", () => {
     const queued = applyEvent(t, "th-1", "turns", { turns: [turn("b", "queued"), turn("a", "queued")] });
     expect(threadStatus(queued)).toBe("Queued (2)");
     expect(threadCancelTarget(queued)).toBe("a");
+    // two at once, a chat turn and a routine's: Stop ends the one the server says is the thread's
+    let both = applyEvent(queued, "th-1", "turns", { turns: [turn("routine", "running"), turn("chat", "running"), turn("old", "succeeded")] });
+    expect(threadCancelTarget(both)).toBe("chat");
+    both = applyEvent(both, "th-1", "bot", { ...state(), activeTurnId: "routine" });
+    expect(threadCancelTarget(both)).toBe("routine");
+    both = applyEvent(both, "th-1", "bot", { ...state(), activeTurnId: "old" });
+    expect(threadCancelTarget(both)).toBe("chat");
     expect(threadStatus(applyEvent(emptyThread(), "th-1", "bot", state([], "paused")))).toBe("Paused");
   });
 

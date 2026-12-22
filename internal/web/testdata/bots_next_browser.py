@@ -741,6 +741,7 @@ def workspace(browser):
     drawer.get_by_role("button", name="Start goal").click()
     goal = drawer.locator("[data-goal]").filter(has_text="Tidy docs")
     expect(goal).to_contain_text("Working")
+    expect(toast).to_have_text("Goal created: it works in a thread of its own.")
     thread = sql("SELECT thread_id::text FROM bot_goals WHERE title = 'Tidy docs'")[0][0]
     check(thread != main_thread("chief"), "the goal works in the main chat, not in a thread of its own")
     goal.get_by_text("Activity timeline").click()
@@ -751,6 +752,20 @@ def workspace(browser):
     expect(goal).to_contain_text("Working")
     goal.get_by_role("button", name="Cancel").click()
     expect(drawer.get_by_text("Completed & canceled (1)")).to_be_visible()
+    # a goal's title, open or not, leads to its thread
+    api("POST", "/api/bots/chief/goals", {"title": "Plan the launch", "objective": "Plan it"})
+    launch = sql("SELECT thread_id::text FROM bot_goals WHERE title = 'Plan the launch'")[0][0]
+    drawer.get_by_text("Completed & canceled (1)").click()
+    for title, its in [("Tidy docs", thread), ("Plan the launch", launch)]:
+        link = drawer.locator("[data-goal]").get_by_role("link", name=title, exact=True)
+        expect(link).to_have_attribute("href", f"{ROOT}/chief?thread={its}")
+    link.click()
+    expect(drawer).to_have_count(0)
+    app.page.wait_for_url(f"**{ROOT}/chief?thread={launch}")
+    expect(app.chat.get_by_role("heading", name="Chief").locator("..")).to_contain_text("Plan the launch")
+    expect(app.row("Plan it")).to_be_visible()
+    app.page.go_back()
+    expect(drawer).to_be_visible()
 
     # routines: what one says, its log, a gate test, an edit, a new one
     tab("Routines")
@@ -1199,13 +1214,31 @@ def threads(browser):
         api("POST", "/api/bots/chief/messages", {"text": "And this", "threadId": side["Idle talk"]})
         expect(row("Idle talk")).to_contain_text("Queued")
         expect(row("Asked before")).not_to_contain_text("Queued")
+        control("start", thread=side["Idle talk"])  # while the other still works
+        expect(row("Idle talk")).to_contain_text("Working")
+        expect(row("Busy talk")).to_contain_text("Working")
         control("reply", turn=turn, text="Done")
         control("finish", turn=turn, status="succeeded")
         expect(row("Busy talk")).not_to_contain_text("Working")
-        control("finish", turn=sql(f"SELECT id::text FROM bot_turns WHERE thread_id = '{side['Idle talk']}' AND status = 'queued'")[0][0], status="canceled")
-        expect(row("Idle talk")).not_to_contain_text("Queued")
+        control("finish", turn=sql(f"SELECT id::text FROM bot_turns WHERE thread_id = '{side['Idle talk']}' AND status = 'running'")[0][0], status="canceled")
+        expect(row("Idle talk")).not_to_contain_text("Working")
         check(app.page.evaluate(FITS), "the page is wider than the screen")
         app.done()
+
+    # a thread older than the 100 the menu lists is in it while it is the one shown
+    control("sql", q=f"INSERT INTO bot_threads (account_id, bot_id, title, created_at) SELECT account_id, id, 'Talk ' || n, now() - n * interval '1 hour' FROM bots, generate_series(1, 130) n WHERE slug = 'chief'")
+    old = sql("SELECT id::text FROM bot_threads WHERE title = 'Talk 130'")[0][0]
+    app = App(browser, f"{ROOT}/chief?thread={old}")
+    expect(app.chat.get_by_text("No messages in this thread yet")).to_be_visible()
+    app.chat.get_by_role("button", name="Chief: threads").click()
+    menu = app.page.locator("[data-thread-menu]")
+    expect(menu.get_by_role("link", name="Talk 130")).to_have_attribute("aria-current", "page")
+    expect(app.chat.get_by_role("heading", name="Chief").locator("..")).to_contain_text("Talk 130")
+    menu.get_by_role("link").filter(has_text="Main").click()
+    expect(app.row("Two things")).to_be_visible()
+    app.chat.get_by_role("button", name="Chief: threads").click()
+    expect(menu.get_by_role("link", name="Talk 130")).to_have_count(0)
+    app.done()
     check(chief, "no thread")
 
 
@@ -1313,7 +1346,7 @@ def ratio(a, b):
 
 def contrast(browser):
     chief, scout = main_thread("chief"), main_thread("scout")
-    api("POST", "/api/bots/chief/goals", {"title": "Pick a room", "objective": "Pick a room"})
+    api("POST", "/api/bots/chief/goals", {"title": "Pick a room", "objective": "Pick a room", "threadId": main_thread("chief")})
     control("sql", q="UPDATE bot_goals SET status = 'needs_input', blocked_reason = 'Which floor?'")
     control("say", thread=scout, text=f"Hello **there** with `code` and [a link](https://example.com)\n\n> Quoted\n\n{TABLE}\n\n{CODE}")
     api("POST", "/api/bots/scout/messages", {"text": "Asked of Scout"})

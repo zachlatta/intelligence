@@ -26,7 +26,7 @@ export interface ThreadState {
   messages: BotStreamMessage[]; // by id, each once
   turns: BotStreamTurn[]; // this thread's newest, newest first
   starts: BotStreamStart[]; // its turns that could not start, newest first
-  bot: BotStreamState | null; // the bot's own state, whichever thread its turn is in
+  bot: BotStreamState | null; // what the bot is doing in this thread, and which of its threads are at work
   live: Record<string, BotStreamActivity>; // by turn
   posted: Record<string, Posted>; // by turn
   transcript: { agentId: string; blocks: RunStreamBlock[] };
@@ -129,9 +129,13 @@ export function threadGoals(t: ThreadState, threadId: string): BotStreamGoal[] {
   return (t.bot?.goals ?? []).filter((g) => g.threadId === threadId);
 }
 
-/** cancelTarget is the turn Stop ends: this thread's running one, else its oldest queued one, else none. */
+/**
+ * threadCancelTarget is the turn Stop ends: the thread's active one (of two at once, the chat's or
+ * goal's before a routine's), else its oldest queued one, else none.
+ */
 export function threadCancelTarget(t: ThreadState): string {
-  return runningTurns(t)[0]?.id ?? queuedTurns(t)[0]?.id ?? "";
+  const running = runningTurns(t);
+  return (running.find((x) => x.id === t.bot?.activeTurnId) ?? running[0] ?? queuedTurns(t)[0])?.id ?? "";
 }
 
 /** threadStatus is the chat header's word for what this thread is doing; "" when idle. */

@@ -139,11 +139,11 @@ function ThreadMenu({ bot, threadId }: { bot: BotRosterRow; threadId: string }):
   const stamp = useApp((s) => {
     const t = s.threads[threadId];
     const b = t?.bot;
-    return JSON.stringify([bot.label, bot.lastMessageAt, bot.goalStatus, b?.activeTurnId, b?.activeTurnStatus, b?.queuedTurns, b?.goals?.length, t?.turns.map((x) => x.status)]);
+    return JSON.stringify([bot.label, bot.lastMessageAt, bot.goalStatus, b?.activeTurnId, b?.activeTurnStatus, b?.queuedTurns, b?.workingThreads, b?.goals?.length, t?.turns.map((x) => x.status)]);
   });
   useEffect(() => {
-    if (open) void engine.loadThreads(bot.id);
-  }, [open, engine, bot.id, stamp]);
+    if (open) void engine.loadThreads(bot.id, threadId);
+  }, [open, engine, bot.id, threadId, stamp]);
   useEffect(() => {
     if (!open) return;
     const outside = (e: Event): void => {

@@ -237,7 +237,7 @@ export class Engine {
       failing: () => void this.checkSignedIn(),
     });
     this.chat = { threadId, live, opening: null };
-    void this.loadThreads(botId);
+    void this.loadThreads(botId, threadId);
   }
 
   private streamURL(botId: string, threadId: string): string {
@@ -327,10 +327,11 @@ export class Engine {
     });
   }
 
-  async loadThreads(botId: string): Promise<void> {
+  /** loadThreads asks for the bot's threads again; shown is the one its chat shows, listed however old. */
+  async loadThreads(botId: string, shown: string): Promise<void> {
     const ask = ++this.threadAsks;
     try {
-      const rows = await querySQLRows(threadsQuery(botId), { redirectOnUnauthorized: true });
+      const rows = await querySQLRows(threadsQuery(botId, shown), { redirectOnUnauthorized: true });
       if (ask < (this.threadsShown[botId] ?? 0)) return; // a later answer is already in
       this.threadsShown[botId] = ask;
       this.store.set({ threadLists: { ...this.store.get().threadLists, [botId]: rows.map(threadRow) } });
@@ -404,14 +405,18 @@ function newRow(b: Bot): BotRosterRow {
   };
 }
 
-/** threadsQuery lists a bot's threads, with what each one's turns and goals are doing. */
-export function threadsQuery(botId: string): string {
+/**
+ * threadsQuery lists a bot's threads, with what each one's turns and goals are doing: the main one,
+ * the 99 last active, and the one shown however old, as a goal's link may name it.
+ */
+export function threadsQuery(botId: string, shown: string): string {
   return `SELECT th.id::text, th.title, th.is_default,
 (SELECT CASE WHEN bool_or(t.status IN ('starting', 'running')) THEN 'running' WHEN bool_or(t.status = 'queued') THEN 'queued' ELSE '' END
   FROM bot_turns t WHERE t.thread_id = th.id AND t.status IN ('queued', 'starting', 'running')),
 coalesce((SELECT g.title FROM bot_goals g WHERE g.thread_id = th.id AND g.status IN ('active', 'auditing', 'needs_input') ORDER BY g.updated_at DESC LIMIT 1), '')
-FROM bot_threads th WHERE th.bot_id = ${sqlLiteral(botId)}::uuid AND th.archived_at IS NULL
-ORDER BY th.is_default DESC, coalesce(th.last_message_at, th.created_at) DESC LIMIT 100`;
+FROM bot_threads th WHERE th.bot_id = ${sqlLiteral(botId)}::uuid AND th.archived_at IS NULL AND (th.id::text = ${sqlLiteral(shown)} OR th.id IN (
+  SELECT id FROM bot_threads WHERE bot_id = ${sqlLiteral(botId)}::uuid AND archived_at IS NULL ORDER BY is_default DESC, coalesce(last_message_at, created_at) DESC LIMIT 100))
+ORDER BY th.is_default DESC, coalesce(th.last_message_at, th.created_at) DESC`;
 }
 
 function threadRow(r: unknown[]): ThreadRow {
