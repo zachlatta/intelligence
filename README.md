@@ -326,7 +326,8 @@ The hierarchy is hosts > workspaces > agents:
   server noticed and when the gateway beat again), `gateway_run_activity` (each gateway process's
   requests in flight for each V2 run and when the run last started or finished one or moved tunnel
   bytes, every 30 seconds; Run container liveness (V2), below) and `model_prices` (list API prices per million tokens from a date, the same for every
-  account). `derived_credentials` also keeps a gateway token's `cap_tokens`, `cap_source`
+  account; migrations fill it, and a new model or a changed price is a new row in a new migration,
+  with its `effective_from` and the official pricing page as `source`). `derived_credentials` also keeps a gateway token's `cap_tokens`, `cap_source`
   (`requested`, `workflow_median` or `default`; empty with no cap) and `cap_exceeded_at`, and a
   client gateway token's `client_name`, and `workflow_runs.status`
   may be `waiting_budget`, `waiting_gateway` or `waiting_quota` (V2 runs only; V2 workflow runs). Views: `run_llm_usage` (per run, provider and model),

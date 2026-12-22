@@ -60,14 +60,14 @@ func TestModelPricesSeededAndUsedByUsageViews(t *testing.T) {
 		}
 	}
 
-	// Both accounts read the global prices table, and neither can write.
+	// Prices are the same for every account (TestGatewaySchemaIsAccountScoped checks none can write them).
 	var bobCount int
 	if err := bob.QueryRow(ctx, `SELECT count(*) FROM model_prices`).Scan(&bobCount); err != nil || bobCount < len(want) {
 		t.Fatalf("bob read %d model_prices rows (err=%v), want >= %d", bobCount, err, len(want))
 	}
 
-	// Verify bot_llm_usage computes est_cost_usd for priced models on historical and current dates,
-	// and leaves unpriced/empty-model requests NULL.
+	// bot_llm_usage prices requests made before the migration was written, and leaves a request with
+	// an unpriced or empty model NULL.
 	var botID, threadID, turnID string
 	mustRow := func(dst *string, q string, args ...any) {
 		t.Helper()
@@ -110,12 +110,14 @@ func TestModelPricesSeededAndUsedByUsageViews(t *testing.T) {
 			if got != nil {
 				t.Errorf("%s/%s est_cost_usd = %v, want NULL", r.provider, r.model, *got)
 			}
-		} else if got == nil || math.Abs(*got-*r.wantCost) > 1e-6 {
-			t.Errorf("%s/%s est_cost_usd = %v, want %v", r.provider, r.model, got, *r.wantCost)
+		} else if got == nil {
+			t.Errorf("%s/%s est_cost_usd is NULL, want %v", r.provider, r.model, *r.wantCost)
+		} else if math.Abs(*got-*r.wantCost) > 1e-6 {
+			t.Errorf("%s/%s est_cost_usd = %v, want %v", r.provider, r.model, *got, *r.wantCost)
 		}
 	}
 
-	// Migration SQL must be idempotent if re-executed.
+	// Running the migration's SQL again adds no rows.
 	files, err := filepath.Glob("migrations/*_seed_model_prices.sql")
 	if err != nil || len(files) != 1 {
 		t.Fatalf("expected one seed_model_prices migration, got %v (err=%v)", files, err)
@@ -125,7 +127,11 @@ func TestModelPricesSeededAndUsedByUsageViews(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := d.Owner.Exec(ctx, string(sqlBytes)); err != nil {
-		t.Fatalf("re-running %s must be idempotent: %v", files[0], err)
+		t.Fatalf("re-running %s: %v", files[0], err)
+	}
+	var again int
+	if err := bob.QueryRow(ctx, `SELECT count(*) FROM model_prices`).Scan(&again); err != nil || again != bobCount {
+		t.Errorf("after re-running %s: %d model_prices rows (err=%v), want %d", files[0], again, err, bobCount)
 	}
 }
 

@@ -2,8 +2,9 @@
 -- run_llm_usage, workflow_llm_usage, bot_llm_usage, and login_llm_usage_hourly.
 --
 -- effective_from is set to the start of December 2026 UTC so existing gateway_requests rows are priced.
--- Only models with published official list API prices are included; models without a published
--- API price and requests with an empty model remain unpriced (est_cost_usd IS NULL).
+-- It covers models used through the gateway that have a published list API price, not every model a
+-- provider sells. Any other model, and a request with an empty model, stays unpriced (est_cost_usd
+-- IS NULL). A new model or a changed price is a new row in a new migration.
 --
 -- Tier notes:
 -- - Claude 5.5/5.6 cache_write_usd_per_mtok uses the standard 5-minute cache write rate.
