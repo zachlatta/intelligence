@@ -532,6 +532,26 @@ func moverWords(ctx context.Context) string {
 	return "hand"
 }
 
+// finderHosts are those of hosts a run whose project is still to be found may move to from home.
+// Its finder picks among its host's repositories, and a burst devbox has only some of them: there
+// the run must name one the box has (hint, a leading "Repo:" line), or the box must have every one
+// home does, or the finder would settle for the wrong project.
+func finderHosts(ctx context.Context, tx pgx.Tx, home, hint string, hosts []string) ([]string, error) {
+	rows, err := tx.Query(ctx, `SELECT h.name FROM hosts h WHERE h.name = ANY($1::text[]) AND (NOT h.ephemeral
+		OR EXISTS (SELECT 1 FROM host_repositories hr WHERE hr.host = h.name AND hr.directory = $3)
+		OR ($3 = '' AND NOT EXISTS (SELECT 1 FROM host_repositories mine WHERE mine.host = $2
+			AND NOT EXISTS (SELECT 1 FROM host_repositories hr WHERE hr.host = h.name AND hr.directory = mine.directory))))`,
+		hosts, home, hint)
+	if err != nil {
+		return nil, err
+	}
+	ok, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(hosts, func(h string) bool { return !slices.Contains(ok, h) }), nil
+}
+
 // replaceQueued re-places queued runs that have not started on another eligible host with room:
 // runs for host auto whenever theirs has none, runs on a non-ephemeral host immediately onto any
 // ready ephemeral burst host that reports the repository and has room, and runs on a named host
@@ -612,6 +632,11 @@ func (e *Engine) replaceOne(ctx context.Context, tx pgx.Tx, id string) error {
 		return err
 	}
 	others := slices.DeleteFunc(slices.Clone(hosts), func(h string) bool { return h == r.Host })
+	if len(repos) == 0 && r.Def.Project.Mode == ProjectMatch && !r.ProjectSelected {
+		if others, err = finderHosts(ctx, tx, r.Host, extractRequestedRepoPrefix(r.Input), others); err != nil {
+			return err
+		}
+	}
 	needs := runModelNeeds(r)
 	if others, err = capableHosts(ctx, tx, others, needs); err != nil || len(others) == 0 {
 		return err
