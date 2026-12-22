@@ -555,3 +555,58 @@ func TestSilentHostAlertExcludesBotHandledWaitingRuns(t *testing.T) {
 		t.Errorf("fallback bot-owned run not counted as '1 waiting on you': %q", notices[1].Body)
 	}
 }
+
+// TestSilentHostAlertCountsParkedSignoffByOwner (M2-R1): parked_signoff runs owned by Zach are
+// counted as "waiting on you" (not "waiting on bot"), while parked_signoff runs handled by an
+// active bot are counted as "waiting on bot" (not "waiting on you").
+func TestSilentHostAlertCountsParkedSignoffByOwner(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	f.exec(`DELETE FROM workflow_runs WHERE host IN ('box-busy', 'box-idle')`)
+	var acctID int64
+	if err := f.d.Owner.QueryRow(context.Background(), `SELECT account_id FROM host_keys WHERE host = 'box-busy'`).Scan(&acctID); err != nil {
+		t.Fatal(err)
+	}
+	var botID string
+	if err := f.d.Owner.QueryRow(context.Background(), `INSERT INTO bots (account_id, slug, name, status, provider, model, bg_provider, bg_model)
+		VALUES ($1, 'signoff-bot', 'Signoff Bot', 'active', 'claude', 'm', 'claude', 'm') RETURNING id::text`, acctID).Scan(&botID); err != nil {
+		t.Fatal(err)
+	}
+	f.exec(`INSERT INTO agent_approval_tokens (account_id, requested_host, requested_agent_id, reason, requested_scope, requested_scope_value,
+		requested_actions, requested_ttl_seconds, claim_hash, created_at, request_expires_at, status, scope, scope_value, actions,
+		ttl_seconds, decided_at, claimed_at, expires_at, token_hash, bot_id)
+		VALUES ($1, 'box-idle', 'bot:signoff-bot', 'manage', 'workflow', $2, ARRAY['input','approve'], 86400, 'h-so', now(), now() + interval '1h',
+		'approved', 'workflow', $2, ARRAY['input','approve'], 86400, now(), now(), now() + interval '24h', 'th-so', $3::uuid)`, acctID, f.flow, botID)
+
+	// 1. box-busy has a parked_signoff run owned by Zach -> must count as "1 waiting on you", NOT "waiting on bot".
+	f.exec(`INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status, created_at, updated_at)
+		VALUES ($1, $2, 1, 'box-busy', 'Human signoff', 'do it', 'parked_signoff', now() - interval '10m', now() - interval '5m')`, acctID, f.flow)
+	// 2. box-idle has a parked_signoff run handled by Signoff Bot -> must count as "1 waiting on bot", NOT "waiting on you".
+	f.exec(`INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status, created_at, updated_at, owner_bot_id, owner_bot_slug)
+		VALUES ($1, $2, 1, 'box-idle', 'Bot signoff', 'do it', 'parked_signoff', now() - interval '10m', now() - interval '5m', $3::uuid, 'signoff-bot')`, acctID, f.flow, botID)
+
+	now := t0.Add(16 * time.Minute)
+	rec := &recorder{}
+	w := f.watcher(rec, &now)
+	if err := w.Check(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	notices := rec.notices()
+	if len(notices) != 2 {
+		t.Fatalf("got %d notices, want 2: %+v", len(notices), notices)
+	}
+	byHost := map[string]string{}
+	for _, n := range notices {
+		if strings.HasPrefix(n.Title, "box-busy") {
+			byHost["box-busy"] = n.Body
+		} else if strings.HasPrefix(n.Title, "box-idle") {
+			byHost["box-idle"] = n.Body
+		}
+	}
+	if !strings.Contains(byHost["box-busy"], "1 waiting on you") || strings.Contains(byHost["box-busy"], "waiting on bot") {
+		t.Errorf("Zach-owned parked_signoff alert = %q, want '1 waiting on you' and no 'waiting on bot'", byHost["box-busy"])
+	}
+	if !strings.Contains(byHost["box-idle"], "1 waiting on bot") || strings.Contains(byHost["box-idle"], "waiting on you") {
+		t.Errorf("Bot-handled parked_signoff alert = %q, want '1 waiting on bot' and no 'waiting on you'", byHost["box-idle"])
+	}
+}

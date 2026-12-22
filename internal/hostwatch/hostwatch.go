@@ -154,12 +154,12 @@ func (w *Watcher) Check(ctx context.Context) error {
 
 // alertColumns are what scanAlert reads, of host_silence_alerts a and host_keys k.
 const alertColumns = `a.id, coalesce(k.account_id, 0), a.kind, a.host, a.last_seen, a.opened_at, a.active_runs, a.running_runs, a.waiting_runs,
-	a.queued_runs, a.oom_kills, a.last_oom_at, a.oom_comms, a.pinned_bots, a.recovered_at, a.alert_sent_at IS NOT NULL`
+	a.bot_waiting_runs, a.queued_runs, a.oom_kills, a.last_oom_at, a.oom_comms, a.pinned_bots, a.recovered_at, a.alert_sent_at IS NOT NULL`
 
 func scanAlert(r pgx.CollectableRow) (alert, error) {
 	var a alert
 	err := r.Scan(&a.id, &a.account, &a.kind, &a.host, &a.lastSeen, &a.opened, &a.active, &a.running, &a.waiting,
-		&a.queued, &a.oom, &a.lastOOM, &a.comms, &a.bots, &a.recovered, &a.alertSent)
+		&a.botWaiting, &a.queued, &a.oom, &a.lastOOM, &a.comms, &a.bots, &a.recovered, &a.alertSent)
 	return a, err
 }
 
@@ -200,14 +200,15 @@ func (w *Watcher) openAlerts(ctx context.Context, tx pgx.Tx, now time.Time, afte
 		  AND greatest(h.last_seen, $4::timestamptz) >= $1::timestamptz - make_interval(secs => $2::float8)
 	), a AS (
 		INSERT INTO host_silence_alerts (host, kind, last_seen, opened_at, active_runs, running_runs, waiting_runs,
-			queued_runs, oom_kills, last_oom_at, oom_comms, pinned_bots, notify)
-		SELECT h.name, h.kind, h.since, $1::timestamptz, r.active, r.running, r.waiting, r.queued, coalesce(o.kills, 0), o.last_at, coalesce(o.comms, ''),
+			bot_waiting_runs, queued_runs, oom_kills, last_oom_at, oom_comms, pinned_bots, notify)
+		SELECT h.name, h.kind, h.since, $1::timestamptz, r.active, r.running, r.waiting, r.bot_waiting, r.queued, coalesce(o.kills, 0), o.last_at, coalesce(o.comms, ''),
 		       coalesce(b.names, ''),
 		       EXISTS (SELECT 1 FROM host_keys k JOIN accounts acc ON acc.id = k.account_id WHERE k.host = h.name AND acc.username = $3::text AND $3::text <> '')
 		FROM due h
 		CROSS JOIN LATERAL (SELECT count(*)::int AS active,
 		         count(*) FILTER (WHERE r.status IN ('finding_project','starting','running','stalled'))::int AS running,
 		         count(*) FILTER (WHERE r.status IN ('waiting','parked_signoff') AND COALESCE(ws.needs_owner, true))::int AS waiting,
+		         count(*) FILTER (WHERE r.status IN ('waiting','parked_signoff') AND NOT COALESCE(ws.needs_owner, true))::int AS bot_waiting,
 		         count(*) FILTER (WHERE r.status = 'queued')::int AS queued
 		       FROM workflow_runs r
 		       LEFT JOIN workflow_run_wait_status ws ON ws.run_id = r.id
@@ -276,16 +277,16 @@ func (w *Watcher) push(ctx context.Context, changed []alert, now time.Time) {
 }
 
 type alert struct {
-	id, account                           int64
-	kind                                  string // silent, or daemon: still reporting, its Paseo daemon disconnected since lastSeen
-	host                                  string
-	lastSeen, opened                      time.Time
-	active, running, waiting, queued, oom int
-	lastOOM                               *time.Time
-	comms                                 string
-	bots                                  string // those pinned to the host, "; " between them
-	recovered                             *time.Time
-	alertSent                             bool // PDW took the alert
+	id, account                                       int64
+	kind                                              string // silent, or daemon: still reporting, its Paseo daemon disconnected since lastSeen
+	host                                              string
+	lastSeen, opened                                  time.Time
+	active, running, waiting, botWaiting, queued, oom int
+	lastOOM                                           *time.Time
+	comms                                             string
+	bots                                              string // those pinned to the host, "; " between them
+	recovered                                         *time.Time
+	alertSent                                         bool // PDW took the alert
 }
 
 // send gives PDW each notice due, oldest try first. It holds no transaction while PDW is called:
@@ -379,8 +380,7 @@ func (a alert) affected() string {
 		for _, p := range []struct {
 			n    int
 			what string
-		}{{a.running, "running"}, {a.waiting, "waiting on you"}, {a.queued, "queued"},
-			{a.active - a.running - a.waiting - a.queued, "parked for sign-off"}} {
+		}{{a.running, "running"}, {a.waiting, "waiting on you"}, {a.botWaiting, "waiting on bot"}, {a.queued, "queued"}} {
 			if p.n > 0 {
 				parts = append(parts, fmt.Sprintf("%d %s", p.n, p.what))
 			}

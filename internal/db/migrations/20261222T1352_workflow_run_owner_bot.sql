@@ -234,3 +234,8 @@ SELECT kind,
              LEFT JOIN workflows w ON w.id = p.workflow_id
              LEFT JOIN workflow_versions v ON v.workflow_id = w.id AND v.version = w.version
           WHERE p.operation = 'run'::text AND p.effective_status = 'pending'::text AND p.started_run_id IS NULL) n;
+
+ALTER TABLE host_silence_alerts
+    ADD COLUMN bot_waiting_runs integer NOT NULL DEFAULT 0;
+
+COMMENT ON COLUMN host_silence_alerts.bot_waiting_runs IS 'Count of affected waiting or parked_signoff runs currently handled by their owning bot (not waiting on the account owner)';
