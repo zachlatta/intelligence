@@ -542,6 +542,7 @@ func TestSilentHostAlertExcludesBotHandledWaitingRuns(t *testing.T) {
 
 	// Now pause the bot and silence box-idle with a run owned by that paused bot -> counts as "1 waiting on you".
 	f.exec(`UPDATE bots SET status = 'paused' WHERE id = $1::uuid`, botID)
+	f.exec(`UPDATE hosts SET last_seen = $1 WHERE name = 'box-idle'`, t0)
 	f.exec(`INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status, created_at, updated_at, owner_bot_id, owner_bot_slug)
 		VALUES ($1, $2, 1, 'box-idle', 'Fallback wait', 'do it', 'waiting', now() - interval '10m', now() - interval '5m', $3::uuid, 'watch-bot')`, acctID, f.flow, botID)
 	if err := w.Check(context.Background()); err != nil {
@@ -582,6 +583,7 @@ func TestSilentHostAlertCountsParkedSignoffByOwner(t *testing.T) {
 	f.exec(`INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status, created_at, updated_at)
 		VALUES ($1, $2, 1, 'box-busy', 'Human signoff', 'do it', 'parked_signoff', now() - interval '10m', now() - interval '5m')`, acctID, f.flow)
 	// 2. box-idle has a parked_signoff run handled by Signoff Bot -> must count as "1 waiting on bot", NOT "waiting on you".
+	f.exec(`UPDATE hosts SET last_seen = $1 WHERE name = 'box-idle'`, t0)
 	f.exec(`INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status, created_at, updated_at, owner_bot_id, owner_bot_slug)
 		VALUES ($1, $2, 1, 'box-idle', 'Bot signoff', 'do it', 'parked_signoff', now() - interval '10m', now() - interval '5m', $3::uuid, 'signoff-bot')`, acctID, f.flow, botID)
 
