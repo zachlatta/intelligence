@@ -1085,5 +1085,39 @@ describe("in a page", () => {
       expect([engine.router.route.thread, engine.store.get().answering["th-9"]?.id]).toEqual(["th-9", "g"]);
       expect(engine.goal("chief", "g")).toBe(undefined);
     });
+
+    test("declining before the thread's stream is ready still declines what was waiting there", () => {
+      begin();
+      const chief = engine.botOf("chief") as BotRosterRow;
+      const asking = (question: string): BotStreamState => state([{ id: "g1", threadId: "th-9", status: "needs_input", title: "Plan", question }]);
+      const to = (): string => answerTo(engine.store.get(), "th-9")?.id ?? "";
+      engine.answer(chief, { id: "g1", threadId: "th-9", title: "Plan" });
+      expect(to()).toBe("g1");
+      // Reader taps × before th-9's stream has sent ready.
+      engine.decline("th-9");
+      expect(to()).toBe("");
+      // Stream arrives with the waiting goal: it stays declined.
+      last().emit("ready", asking("Which day?"));
+      expect(to()).toBe("");
+      void engine.send("chief", "th-9", "Unrelated", []).catch(() => {});
+      expect(engine.store.get().outbox.map((o) => o.goalId ?? (o.notAnswer ? "not" : ""))).toEqual(["not"]);
+      // A later new question still asks for an answer.
+      last().emit("bot", asking("Which park?"));
+      expect(to()).toBe("g1");
+    });
+
+    test("markRead sends the newest message id the page has seen", () => {
+      const bodies: { url: string; body: unknown }[] = [];
+      globalThis.fetch = (async (url: string, init?: RequestInit) => {
+        bodies.push({ url: String(url), body: init?.body ? JSON.parse(String(init.body)) : null });
+        return new Response(JSON.stringify({ columns: [], rows: [] }), { headers: { "Content-Type": "application/json" } });
+      }) as unknown as typeof fetch;
+      begin();
+      last().emit("history", { firstId: 1, unreadId: 5, latestId: 9 });
+      last().emit("message", m(5));
+      last().emit("ready", state());
+      const readCall = bodies.find((b) => b.url === "/api/bots/chief/read");
+      expect(readCall?.body).toEqual({ lastReadMessageId: 9 });
+    });
   });
 });

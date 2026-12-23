@@ -111,7 +111,8 @@ export function answerTo(s: AppState, threadId: string): GoalRef | null {
   const waits = waitingHere(t, threadId).filter((g) => !sent.has(g.id));
   const picked = s.answering[threadId];
   if (picked && !sent.has(picked.id) && (!t?.ready || waits.some((g) => g.id === picked.id))) return picked;
-  return s.declined[threadId] === asks(t, threadId) ? null : (waits[0] ?? null);
+  const d = s.declined[threadId];
+  return d === "" || d === asks(t, threadId) ? null : (waits[0] ?? null);
 }
 
 /** Chat is the shown thread's stream. */
@@ -399,6 +400,9 @@ export class Engine {
     let next = applyEvent(was, threadId, name, data);
     if (name === "ready") {
       chat.catching = false;
+      if (this.store.get().declined[threadId] === "") {
+        this.store.set({ declined: { ...this.store.get().declined, [threadId]: asks(next, threadId) } });
+      }
       const reach = this.openingAt(chat, next);
       if (reach && reach < (next.messages[0]?.id ?? 0) && hasOlder(next)) {
         // it opens at a message older than these: with it, unless it shows already
@@ -626,12 +630,16 @@ export class Engine {
    * page, and not before the stream has said what was unread.
    */
   private markRead(): void {
-    if (this.chat?.catching || this.chat?.held) return;
+    const chat = this.chat;
+    if (!chat || chat.catching || chat.held) return;
     const { panes, route } = this.store.get();
-    const botId = this.chat && !route.page ? (panes[panes.length - 1]?.botId ?? "") : "";
+    const botId = !route.page ? (panes[panes.length - 1]?.botId ?? "") : "";
     if (!this.unread.has(botId) || document.visibilityState !== "visible" || !document.hasFocus()) return;
+    const t = this.threadOf(chat.threadId);
+    const upTo = Math.max(t.latestId, lastMessageId(t));
     this.unread.delete(botId);
-    fetchJSON<BotReadResponse>("POST", `/api/bots/${encodeURIComponent(botId)}/read`, {}).catch(() => {
+    if (!upTo) return;
+    fetchJSON<BotReadResponse>("POST", `/api/bots/${encodeURIComponent(botId)}/read`, { lastReadMessageId: upTo }).catch(() => {
       this.unread.add(botId); // again when next in view
     });
   }
@@ -702,7 +710,9 @@ export class Engine {
   decline(threadId: string): void {
     const { answering, declined, threads } = this.store.get();
     const { [threadId]: _, ...rest } = answering;
-    this.store.set({ answering: rest, declined: { ...declined, [threadId]: asks(threads[threadId], threadId) } });
+    const t = threads[threadId];
+    const pending = !t?.ready || (this.chat?.threadId === threadId && this.chat.catching);
+    this.store.set({ answering: rest, declined: { ...declined, [threadId]: pending ? "" : asks(t, threadId) } });
   }
 
   async newThread(b: BotRosterRow): Promise<void> {

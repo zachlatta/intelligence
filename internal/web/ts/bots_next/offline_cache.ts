@@ -77,6 +77,7 @@ export function sanitizeThread(t: ThreadState): ThreadState {
     posted: {},
     firstId: messages[0]?.id ?? 0,
     unreadId: 0,
+    latestId: messages[messages.length - 1]?.id ?? 0,
     older: "",
     pagedBefore: 0,
     open: { id: 0, jump: false, n: 0 },

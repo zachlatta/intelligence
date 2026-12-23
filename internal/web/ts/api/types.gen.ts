@@ -570,6 +570,7 @@ export interface BotStreamMessageCards {
 export interface BotStreamHistory {
   firstId: number;
   unreadId: number;
+  latestId?: number;
 }
 
 export interface BotStreamTurn {

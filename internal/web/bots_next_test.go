@@ -155,8 +155,8 @@ func TestBotStreamSendersAndHistory(t *testing.T) {
 		return decodeFrame[botStreamHistory](t, log.of("history")[0]), msgs
 	}
 	hist, msgs := page("")
-	if hist != (botStreamHistory{FirstID: first, UnreadID: unread}) || len(msgs) != botStreamTail {
-		t.Fatalf("history = %+v with %d messages, want first %d, unread %d", hist, len(msgs), first, unread)
+	if hist.FirstID != first || hist.UnreadID != unread || hist.LatestID != msgs[len(msgs)-1].ID || len(msgs) != botStreamTail {
+		t.Fatalf("history = %+v with %d messages, want first %d, unread %d, latest %d", hist, len(msgs), first, unread, msgs[len(msgs)-1].ID)
 	}
 	if m := msgs[len(msgs)-1]; m.FromOwner || m.Sender != "Chief" {
 		t.Errorf("a bot's message = %+v", m)

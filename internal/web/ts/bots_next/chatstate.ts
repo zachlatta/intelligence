@@ -30,6 +30,7 @@ export interface ThreadState {
   posted: Record<string, Posted>; // by turn
   firstId: number; // the thread's very first message: older ones than messages[0] exist when it is before that
   unreadId: number; // the first message not read yet, as the server last said; 0: none
+  latestId: number; // the bot's newest message id as last seen on history; 0: none
   older: "" | "loading" | "failed"; // the messages before messages[0]
   pagedBefore: number; // messages before this id came with loadOlder; 0: none did
   open: OpenAt;
@@ -45,7 +46,7 @@ export interface OpenAt {
 
 export function emptyThread(): ThreadState {
   return { ready: false, messages: [], turns: [], starts: [], bot: null, live: {}, posted: {},
-    firstId: 0, unreadId: 0, older: "", pagedBefore: 0, open: { id: 0, jump: false, n: 0 } };
+    firstId: 0, unreadId: 0, latestId: 0, older: "", pagedBefore: 0, open: { id: 0, jump: false, n: 0 } };
 }
 
 const RUNNING = new Set(["starting", "running"]);
@@ -146,8 +147,8 @@ export function applyEvent<K extends keyof BotSSEEventMap>(t: ThreadState, threa
     case "starts":
       return { ...t, starts: (data as BotSSEEventMap["starts"]).starts };
     case "history": {
-      const { firstId, unreadId } = data as BotSSEEventMap["history"];
-      return { ...t, firstId, unreadId };
+      const { firstId, unreadId, latestId } = data as BotSSEEventMap["history"];
+      return { ...t, firstId, unreadId, latestId: Math.max(t.latestId, latestId ?? 0) };
     }
     case "message": {
       const m = data as BotSSEEventMap["message"];

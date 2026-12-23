@@ -105,10 +105,11 @@ type botStreamMessage struct {
 }
 
 // botStreamHistory is "history": where the thread's messages begin, so a page knows whether there are
-// older ones than it has, and the first the owner has not read (0: none).
+// older ones than it has, the first the owner has not read (0: none), and the bot's newest message id.
 type botStreamHistory struct {
 	FirstID  int64 `json:"firstId"`
 	UnreadID int64 `json:"unreadId"`
+	LatestID int64 `json:"latestId,omitempty"`
 }
 
 // botStreamTurn is one of the thread's turns, as "turns" lists them.
@@ -350,10 +351,11 @@ func botTurnLabel(status, activeTurn string, queued int64) string {
 	return "Idle"
 }
 
-// readBotHistory is where the thread's messages, and its unread ones, begin.
+// readBotHistory is where the thread's messages, and its unread ones, begin, and the bot's newest message.
 func readBotHistory(ctx context.Context, v viewer, ref botRef) (h botStreamHistory, err error) {
 	err = v.pool.QueryRow(ctx, `SELECT coalesce((SELECT id FROM bot_messages WHERE thread_id = $2::uuid ORDER BY id LIMIT 1), 0),
-		coalesce((SELECT min(message_id) FROM bot_unread_messages WHERE bot_id = $1::uuid AND thread_id = $2::uuid), 0)`, ref.ID, ref.Thread).Scan(&h.FirstID, &h.UnreadID)
+		coalesce((SELECT min(message_id) FROM bot_unread_messages WHERE bot_id = $1::uuid AND thread_id = $2::uuid), 0),
+		coalesce((SELECT max(id) FROM bot_messages WHERE bot_id = $1::uuid), 0)`, ref.ID, ref.Thread).Scan(&h.FirstID, &h.UnreadID, &h.LatestID)
 	return h, err
 }
 

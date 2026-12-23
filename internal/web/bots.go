@@ -103,6 +103,12 @@ type botGateTestRequest struct {
 	GateCommand string `json:"gateCommand"`
 }
 
+// botReadRequest is POST /api/bots/{id}/read: lastReadMessageId bounds how far the cursor advances
+// so an in-flight request never marks a newer message read; 0 marks up to the bot's newest message.
+type botReadRequest struct {
+	LastReadMessageID int64 `json:"lastReadMessageId,omitempty"`
+}
+
 // botReadResponse is POST /api/bots/{id}/read's answer: the read cursor, the newest message read.
 type botReadResponse struct {
 	LastReadMessageID int64 `json:"lastReadMessageId"`
@@ -429,15 +435,15 @@ func (a *app) testBotGate(account int64, actor bot.Actor) http.HandlerFunc {
 	}
 }
 
-// markBotRead: POST /api/bots/{id}/read {}: the owner has read the bot up to its newest message;
-// 200 {"lastReadMessageId"}.
+// markBotRead: POST /api/bots/{id}/read {"lastReadMessageId"?}: the owner has read the bot up to
+// lastReadMessageId (or its newest message when omitted/0); 200 {"lastReadMessageId"}.
 func (a *app) markBotRead(account int64, _ bot.Actor) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		var req struct{}
+		var req botReadRequest
 		if !decodeBot(w, r, &req) {
 			return
 		}
-		last, err := a.bots.MarkRead(r.Context(), account, r.PathValue("id"))
+		last, err := a.bots.MarkReadUpTo(r.Context(), account, r.PathValue("id"), req.LastReadMessageID)
 		if err != nil {
 			botAnswer(w, err)
 			return

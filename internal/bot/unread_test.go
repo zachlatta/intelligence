@@ -70,3 +70,41 @@ func TestBotUnreadCounts(t *testing.T) {
 	_, err = f.s.MarkRead(f.ctx, f.bob, "chief")
 	wantStatus(t, err, 404)
 }
+
+// MarkReadUpTo moves the cursor at most to upTo so an in-flight read request never marks a newer
+// message read that arrived after the client switched away.
+func TestBotMarkReadUpTo(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	b := f.bot(f.ann, "chief")
+	m1 := f.say(b, "bot", "first")
+	m2 := f.say(b, "bot", "second")
+	if n := f.unread(b.ID); n != 2 {
+		t.Fatalf("unread = %d, want 2", n)
+	}
+	// Client only saw m1 before m2 arrived on the server.
+	cur, err := f.s.MarkReadUpTo(f.ctx, f.ann, "chief", m1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cur != m1 {
+		t.Fatalf("cursor = %d, want %d", cur, m1)
+	}
+	if n := f.unread(b.ID); n != 1 {
+		t.Fatalf("unread after MarkReadUpTo(m1) = %d, want 1 (m2 must stay unread)", n)
+	}
+	// Clamps to newest if upTo is larger than any message.
+	cur, err = f.s.MarkReadUpTo(f.ctx, f.ann, "chief", m2+500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cur != m2 {
+		t.Fatalf("cursor = %d, want %d (clamped to newest)", cur, m2)
+	}
+	if n := f.unread(b.ID); n != 0 {
+		t.Fatalf("unread = %d, want 0", n)
+	}
+	// Negative upTo is refused.
+	_, err = f.s.MarkReadUpTo(f.ctx, f.ann, "chief", -1)
+	wantStatus(t, err, 400)
+}
