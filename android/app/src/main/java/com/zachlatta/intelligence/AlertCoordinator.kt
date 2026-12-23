@@ -34,17 +34,19 @@ interface NotificationSink {
         title: String,
         lines: List<String>,
         targetUrl: String,
-        eventIds: Set<Long>,
     )
 
     /**
      * Stops the insistent alarm sound/vibration for [notificationId] while keeping the notice
-     * visible silently in the shade.
+     * visible silently in the shade. Does nothing when that notice is not sounding.
      */
     fun silenceAlarm(notificationId: Int)
 
     /** Cancels [notificationId] completely (also stops any active alarm sound/vibration). */
     fun cancel(notificationId: Int)
+
+    /** The user removed [notificationId] from the shade: ends what the app itself still does for it. */
+    fun dismissed(notificationId: Int)
 }
 
 /**
@@ -78,10 +80,22 @@ class AlertCoordinator(
 ) {
     private val lateBatch = mutableListOf<PendingNotice>()
 
+    /** When each conversation was last read on any device. The server sends these on every connect. */
+    private val readElsewhereAt = mutableMapOf<String, Long>()
+
     @Synchronized
     fun onNotificationEvent(event: NotificationEvent) {
         val level = QuietWindow.classify(event)
         val now = nowProvider()
+        val isLate = event.createdAtMs > 0L &&
+            (now.toEpochMilli() - event.createdAtMs) >= QuietWindow.LATE_DELIVERY_THRESHOLD_MS
+
+        // Sent while the phone was offline and read on another device since: nothing left to show.
+        if (level != AlertLevel.EMERGENCY && isLate &&
+            event.createdAtMs <= (readElsewhereAt[event.conversationId] ?: 0L)
+        ) {
+            return
+        }
         val zone = zoneProvider()
         val (quietStart, quietEnd) = quietHoursProvider()
 
@@ -124,8 +138,6 @@ class AlertCoordinator(
                 }
 
                 // Daytime urgent: check for late delivery (after offline).
-                val isLate = event.createdAtMs > 0L &&
-                    (now.toEpochMilli() - event.createdAtMs) >= QuietWindow.LATE_DELIVERY_THRESHOLD_MS
                 if (isLate) {
                     val pending = toPending(event, now, awaitingMorning = false)
                     store.upsert(pending)
@@ -229,7 +241,6 @@ class AlertCoordinator(
                 title = "${batch.size} urgent notices while offline",
                 lines = lines,
                 targetUrl = summaryTargetUrl(),
-                eventIds = batch.map { it.eventId }.filter { it > 0L }.toSet(),
             )
             scheduler.scheduleSilenceTimeout(id, now.plusMillis(QuietWindow.ALARM_DURATION_MS))
         }
@@ -291,7 +302,6 @@ class AlertCoordinator(
                 title = "${cleared.size} unread urgent notices from overnight",
                 lines = lines,
                 targetUrl = summaryTargetUrl(),
-                eventIds = cleared.map { it.eventId }.filter { it > 0L }.toSet(),
             )
             scheduler.scheduleSilenceTimeout(id, now.plusMillis(QuietWindow.ALARM_DURATION_MS))
         }
@@ -316,20 +326,24 @@ class AlertCoordinator(
             lateBatch.removeAll { it.eventId in eventIds }
         }
         if (!conversationId.isNullOrBlank()) {
-            val removed = store.removeByConversation(conversationId, includeEmergency = true)
-            store.recordDismissed(removed.map { it.eventId })
-            lateBatch.removeAll { it.conversationId == conversationId }
+            clearConversation(conversationId)
             cancelAllIdsForConversation(conversationId)
         }
+        silenceSummaries()
         if (store.awaitingMorningNotices().isEmpty()) {
             scheduler.cancelMorningWake()
         }
     }
 
+    /**
+     * Called when the user swipes [notificationId] away. Only what that notification showed counts as
+     * dismissed: another notice of the same bot, such as an urgent one waiting for morning, stays.
+     */
     @Synchronized
     fun onNotificationSwiped(conversationId: String?, notificationId: Int, eventIds: Set<Long> = emptySet()) {
         if (notificationId >= 0) {
             scheduler.cancelSilenceTimeout(notificationId)
+            sink.dismissed(notificationId)
         }
         if (eventIds.isNotEmpty()) {
             store.recordDismissed(eventIds)
@@ -337,23 +351,25 @@ class AlertCoordinator(
             lateBatch.removeAll { it.eventId in eventIds }
         }
         if (!conversationId.isNullOrBlank()) {
-            val removed = store.removeByConversation(conversationId, includeEmergency = true)
+            val removed = store.removeByNotificationId(conversationId, notificationId)
             store.recordDismissed(removed.map { it.eventId })
-            lateBatch.removeAll { it.conversationId == conversationId }
+        }
+        if (notificationId == ConversationNotifier.notificationIdFor(conversationId.orEmpty(), AlertLevel.URGENT)) {
+            silenceSummaries()
         }
         if (store.awaitingMorningNotices().isEmpty()) {
             scheduler.cancelMorningWake()
         }
     }
 
+    /**
+     * Called when the app shows a chat or run. [conversationId] comes from the page's URL, which has
+     * a bot's slug where the server's conversation ids have its id, so notices match by URL too.
+     */
     @Synchronized
     fun onConversationVisible(conversationId: String) {
         if (conversationId.isBlank()) return
-        val removed = store.removeByConversation(conversationId, includeEmergency = true)
-        if (removed.isNotEmpty()) {
-            store.recordDismissed(removed.map { it.eventId })
-        }
-        lateBatch.removeAll { it.conversationId == conversationId }
+        if (clearConversation(conversationId)) silenceSummaries()
         cancelAllIdsForConversation(conversationId)
         if (store.awaitingMorningNotices().isEmpty()) {
             scheduler.cancelMorningWake()
@@ -363,23 +379,28 @@ class AlertCoordinator(
     /**
      * Called when the server tells the phone that [conversationId] was read on another device at
      * [readAtMs] (server clock). Clears any pending notices for that conversation created at or
-     * before [readAtMs] and cancels the 8 AM alarm if none remain.
+     * before [readAtMs] and cancels the 8 AM alarm if none remain. Emergency notices stay until they
+     * are opened or swiped away on the phone: a chat left open on a screen reads each message as it
+     * arrives, also when no one is looking.
      */
     @Synchronized
     fun onConversationReadElsewhere(conversationId: String, readAtMs: Long) {
         if (conversationId.isBlank()) return
+        readElsewhereAt[conversationId] = maxOf(readAtMs, readElsewhereAt[conversationId] ?: 0L)
         val removed = store.removeByConversation(
             conversationId = conversationId,
             upToCreatedAtMs = readAtMs,
-            includeEmergency = true,
+            includeEmergency = false,
         )
         lateBatch.removeAll { it.conversationId == conversationId && it.effectiveTimeMs() <= readAtMs }
         if (removed.isNotEmpty()) {
             store.recordDismissed(removed.map { it.eventId })
-            val stillHas = store.allPending().any { it.conversationId == conversationId }
-            if (!stillHas) {
-                cancelAllIdsForConversation(conversationId)
+            val left = store.allPending().filter { it.conversationId == conversationId }
+                .map { QuietWindow.classify(it.toEvent()) }
+            for (level in AlertLevel.entries - AlertLevel.EMERGENCY - left.toSet()) {
+                cancelId(ConversationNotifier.notificationIdFor(conversationId, level))
             }
+            silenceSummaries()
         }
         if (store.awaitingMorningNotices().isEmpty()) {
             scheduler.cancelMorningWake()
@@ -470,11 +491,30 @@ class AlertCoordinator(
         }
     }
 
+    /** Drops and cancels every notice of [conversationId]; reports whether there were any. */
+    private fun clearConversation(conversationId: String): Boolean {
+        val removed = store.removeByConversation(conversationId, includeEmergency = true)
+        store.recordDismissed(removed.map { it.eventId })
+        lateBatch.removeAll { it.isOf(conversationId) }
+        removed.map { it.conversationId }.distinct().forEach { cancelAllIdsForConversation(it) }
+        return removed.isNotEmpty()
+    }
+
     private fun cancelAllIdsForConversation(conversationId: String) {
         for (level in AlertLevel.entries) {
-            val id = ConversationNotifier.notificationIdFor(conversationId, level)
-            scheduler.cancelSilenceTimeout(id)
-            sink.cancel(id)
+            cancelId(ConversationNotifier.notificationIdFor(conversationId, level))
+        }
+    }
+
+    private fun cancelId(notificationId: Int) {
+        scheduler.cancelSilenceTimeout(notificationId)
+        sink.cancel(notificationId)
+    }
+
+    /** Someone is looking at one of the notices, so the sound for all of them together stops too. */
+    private fun silenceSummaries() {
+        for (id in SUMMARY_IDS) {
+            onSilenceTimeout(id)
         }
     }
 
@@ -495,4 +535,11 @@ class AlertCoordinator(
             awaitingMorningAlarm = awaitingMorning,
             actions = event.actions,
         )
+
+    private companion object {
+        val SUMMARY_IDS = listOf(
+            ConversationNotifier.MORNING_URGENT_NOTIFICATION_ID,
+            ConversationNotifier.LATE_URGENT_NOTIFICATION_ID,
+        )
+    }
 }

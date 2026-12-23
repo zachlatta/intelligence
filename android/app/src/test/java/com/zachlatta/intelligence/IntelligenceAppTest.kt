@@ -310,6 +310,17 @@ class IntelligenceAppTest {
     }
 
     @Test
+    fun morningWakeStartsTheServiceFirstAndStillSoundsWhenAndroidRefusesIt() {
+        val steps = mutableListOf<String>()
+        UrgentAlarmReceiver.morningWake({ steps += "service" }, { steps += "sound" }, { steps += "refused" })
+        assertEquals(listOf("service", "sound"), steps)
+
+        steps.clear()
+        UrgentAlarmReceiver.morningWake({ throw IllegalStateException("not allowed") }, { steps += "sound" }, { steps += "refused" })
+        assertEquals(listOf("refused", "sound"), steps)
+    }
+
+    @Test
     fun intentActionsAreScopedToApplicationId() {
         assertTrue(MainActivity.ACTION_NOTIFICATION_BUTTON.startsWith("${BuildConfig.APPLICATION_ID}."))
         assertTrue(NotificationStreamService.ACTION_RECONNECT.startsWith("${BuildConfig.APPLICATION_ID}."))

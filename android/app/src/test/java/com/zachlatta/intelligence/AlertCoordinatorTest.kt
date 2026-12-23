@@ -44,6 +44,7 @@ class AlertCoordinatorTest {
         val posts = mutableListOf<Posted>()
         val silenced = mutableListOf<Int>()
         val cancelled = mutableListOf<Int>()
+        val swipedAway = mutableListOf<Int>()
 
         override fun postNormal(notificationId: Int, channelId: String, event: NotificationEvent, silent: Boolean) {
             posts.add(Posted("normal", notificationId, channelId, event.title, event.body, silent))
@@ -65,7 +66,6 @@ class AlertCoordinatorTest {
             title: String,
             lines: List<String>,
             targetUrl: String,
-            eventIds: Set<Long>,
         ) {
             posts.add(Posted("summary_alarm", notificationId, channelId, title, lines.joinToString("\n"), false))
         }
@@ -76,6 +76,10 @@ class AlertCoordinatorTest {
 
         override fun cancel(notificationId: Int) {
             cancelled.add(notificationId)
+        }
+
+        override fun dismissed(notificationId: Int) {
+            swipedAway.add(notificationId)
         }
 
         fun alarmPosts(): List<Posted> = posts.filter { it.kind == "alarm" || it.kind == "summary_alarm" }
@@ -452,5 +456,148 @@ class AlertCoordinatorTest {
         h.coordinator.onNotificationEvent(h.urgentEvent(80))
         assertEquals(0, h.sink.alarmPosts().size)
         assertEquals(ZonedDateTime.of(2026, 12, 24, 6, 0, 0, 0, h.zone).toInstant(), h.scheduler.morningWakeAt)
+    }
+
+    /** An event as the server sends it: the conversation id has the bot's id, the URL its slug. */
+    private fun Harness.serverEvent(id: Long, bot: String, urgency: String = "urgent", level: String = "", title: String = "$bot: notice $id", createdAtMs: Long = now.toEpochMilli()) =
+        NotificationEvent(
+            id = id, kind = "bot_alert", conversationId = "bot-id-of-$bot", conversationTitle = bot,
+            title = title, body = "Body $id", url = "/bots/$bot?thread=t1", tag = "bot-id-of-$bot",
+            urgency = urgency, alertLevel = level, createdAtMs = createdAtMs,
+        )
+
+    private fun night() = Harness(initialLocal = LocalDateTime.of(2026, 12, 24, 2, 0))
+
+    @Test
+    fun swipingAnotherNoticeOfTheSameBotKeepsTheWaitingUrgentOne() {
+        val h = night()
+        h.coordinator.onNotificationEvent(h.serverEvent(1, "scout"))
+        h.coordinator.onNotificationEvent(h.serverEvent(2, "scout", urgency = "normal"))
+        val normalId = ConversationNotifier.notificationIdFor("bot-id-of-scout", AlertLevel.NORMAL)
+        h.coordinator.onNotificationSwiped("bot-id-of-scout", normalId, setOf(2))
+
+        assertNotNull("the urgent notice is still unread, so 8 AM stays scheduled", h.scheduler.morningWakeAt)
+        h.setLocal(2026, 12, 24, 8, 0)
+        h.coordinator.onMorningAlarmFired()
+        assertEquals(1, h.sink.alarmPosts().size)
+        assertEquals(listOf(1L), h.store.allPending().map { it.eventId })
+    }
+
+    @Test
+    fun openingTheChatInTheAppCountsAsOpeningItsNotices() {
+        val h = night()
+        h.coordinator.onNotificationEvent(h.serverEvent(1, "scout"))
+        h.coordinator.onNotificationEvent(h.serverEvent(2, "maple"))
+        // The app knows the chat on screen only by its URL, which has the bot's slug.
+        h.coordinator.onConversationVisible(UrlNormalizer.conversationIdFromUrl("https://example.test/bots/scout")!!)
+
+        assertEquals(listOf(2L), h.store.allPending().map { it.eventId })
+        assertTrue(ConversationNotifier.notificationIdFor("bot-id-of-scout", AlertLevel.URGENT) in h.sink.cancelled)
+        h.coordinator.onConversationVisible("bot-maple")
+        assertNull(h.scheduler.morningWakeAt)
+    }
+
+    @Test
+    fun anEmergencyKeepsSoundingWhenAnOpenChatMarksItRead() {
+        val h = night()
+        h.visibleConversations.add("bot-scout")
+        h.coordinator.onNotificationEvent(h.serverEvent(1, "scout", level = "emergency"))
+        val id = ConversationNotifier.notificationIdFor("bot-id-of-scout", AlertLevel.EMERGENCY)
+        assertEquals(listOf(id), h.sink.alarmPosts().map { it.id })
+        // A chat open on any screen reads the message at once; no one may be looking.
+        h.coordinator.onConversationReadElsewhere("bot-id-of-scout", h.now.toEpochMilli() + 300)
+
+        assertFalse("the alarm goes on", id in h.sink.cancelled)
+        assertNotNull(h.scheduler.silenceTimers[id])
+        assertEquals(listOf(1L), h.store.allPending().map { it.eventId })
+        // Opening it on the phone stops it.
+        h.coordinator.onNotificationOpened("bot-id-of-scout", id, setOf(1))
+        assertTrue(id in h.sink.cancelled)
+        assertTrue(h.store.allPending().isEmpty())
+    }
+
+    @Test
+    fun openingOrSwipingOneOfSeveralStopsTheSoundForAll() {
+        for (how in listOf("opened", "swiped", "chat")) {
+            val h = night()
+            h.coordinator.onNotificationEvent(h.serverEvent(1, "scout"))
+            h.coordinator.onNotificationEvent(h.serverEvent(2, "maple"))
+            h.setLocal(2026, 12, 24, 8, 0)
+            h.coordinator.onMorningAlarmFired()
+            val summary = ConversationNotifier.MORNING_URGENT_NOTIFICATION_ID
+            assertNotNull(h.scheduler.silenceTimers[summary])
+
+            val id = ConversationNotifier.notificationIdFor("bot-id-of-scout", AlertLevel.URGENT)
+            when (how) {
+                "opened" -> h.coordinator.onNotificationOpened("bot-id-of-scout", id, setOf(1))
+                "swiped" -> h.coordinator.onNotificationSwiped("bot-id-of-scout", id, setOf(1))
+                else -> h.coordinator.onConversationVisible("bot-scout")
+            }
+            assertTrue(how, summary in h.sink.silenced)
+            assertNull(how, h.scheduler.silenceTimers[summary])
+        }
+    }
+
+    @Test
+    fun swipingTheSummaryKeepsTheNoticesItListsForTheNextUpdate() {
+        val h = night()
+        h.coordinator.onNotificationEvent(h.serverEvent(1, "scout"))
+        h.coordinator.onNotificationEvent(h.serverEvent(2, "maple"))
+        h.setLocal(2026, 12, 24, 8, 0)
+        h.coordinator.onMorningAlarmFired()
+        h.coordinator.onNotificationSwiped("", ConversationNotifier.MORNING_URGENT_NOTIFICATION_ID, emptySet())
+
+        // Both are still in the shade, so an update shows both again, and neither sounds again.
+        h.sink.posts.clear()
+        h.coordinator = h.newCoordinator()
+        h.coordinator.onBootOrAppUpdate()
+        assertEquals(2, h.sink.posts.size)
+        assertEquals(0, h.sink.alarmPosts().size)
+    }
+
+    @Test
+    fun oneAlarmSoundsUntilTheLastSoundingNoticeIsDealtWith() {
+        val log = mutableListOf<String>()
+        val r = RingingNotices({ log.add("start") }, { log.add("stop") })
+        r.remove(7) // nothing sounds
+        r.add(1)
+        r.add(1)
+        r.add(2) // an urgent notice during an emergency
+        r.remove(2)
+        assertEquals(listOf("start"), log)
+        r.remove(1)
+        r.remove(1)
+        assertEquals(listOf("start", "stop"), log)
+        r.add(3)
+        assertEquals(listOf("start", "stop", "start"), log)
+    }
+
+    @Test
+    fun swipingASoundingNoticeEndsItsTimerAndVibration() {
+        val h = Harness()
+        h.coordinator.onNotificationEvent(h.serverEvent(1, "scout"))
+        val id = h.sink.alarmPosts().single().id
+        h.coordinator.onNotificationSwiped("bot-id-of-scout", id, setOf(1))
+        assertEquals(listOf(id), h.sink.swipedAway)
+        assertNull(h.scheduler.silenceTimers[id])
+    }
+
+    @Test
+    fun aNoticeReadElsewhereWhileThePhoneWasOfflineDoesNotSound() {
+        val h = Harness(initialLocal = LocalDateTime.of(2026, 12, 24, 15, 0))
+        val sent = h.now.minusSeconds(1800).toEpochMilli()
+        // On reconnecting, the server first says what was read, then sends what the phone missed.
+        h.coordinator.onConversationReadElsewhere("bot-id-of-scout", sent + 60_000)
+        h.coordinator.onNotificationEvent(h.serverEvent(1, "scout", createdAtMs = sent))
+        h.coordinator.onNotificationEvent(h.serverEvent(2, "scout", urgency = "normal", createdAtMs = sent))
+        h.coordinator.flushLateBatch()
+        assertTrue(h.sink.posts.isEmpty())
+        assertTrue(h.store.allPending().isEmpty())
+
+        // One sent after that read is unread, and an emergency always sounds.
+        h.coordinator.onNotificationEvent(h.serverEvent(3, "scout", createdAtMs = sent + 120_000))
+        h.coordinator.flushLateBatch()
+        h.coordinator.onNotificationEvent(h.serverEvent(4, "scout", level = "emergency", createdAtMs = sent))
+        assertEquals(2, h.sink.alarmPosts().size)
     }
 }

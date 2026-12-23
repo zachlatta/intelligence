@@ -5860,7 +5860,8 @@ turn settling asks for the next as soon as it is due:
   bot's `notify_policy` and `quiet_hours`. `urgent` skips the bot's quiet hours; on Android (v4 /
   1.3+) it sounds like an alarm (alarm audio stream, 25 s) by day and arrives silently during the
   phone's local quiet hours (default 11 PM–8 AM, configurable in app Settings), sounding once at
-  8 AM if still unread. `emergency` (`--urgency emergency`) is one level above urgent and sounds
+  8 AM if still unread. Do Not Disturb still silences both levels when it blocks alarms.
+  `emergency` (`--urgency emergency`) is one level above urgent and sounds
   even at night and even when the chat is on screen; it is only for real emergencies (a guest cannot
   get in; heat failing with guests or a pet inside, or pipes about to freeze; fire, flood, a
   break-in or someone in danger; never a failed bot, a login or a deploy). Every bot has

@@ -62,9 +62,7 @@ class AndroidAlarmScheduler(private val context: Context) : AlarmScheduler {
 
     override fun scheduleMorningWake(triggerAt: Instant) {
         val am = context.getSystemService(AlarmManager::class.java) ?: return
-        val pi = morningWakeIntent()
-        val triggerMs = triggerAt.toEpochMilli()
-        scheduleExact(am, triggerMs, pi, useAlarmClock = true)
+        scheduleExact(am, triggerAt.toEpochMilli(), morningWakeIntent())
     }
 
     override fun cancelMorningWake() {
@@ -84,7 +82,7 @@ class AndroidAlarmScheduler(private val context: Context) : AlarmScheduler {
         mainHandler.postDelayed(runnable, delayMs)
 
         val am = context.getSystemService(AlarmManager::class.java) ?: return
-        scheduleExact(am, triggerAt.toEpochMilli(), silenceTimeoutIntent(notificationId), useAlarmClock = false)
+        scheduleExact(am, triggerAt.toEpochMilli(), silenceTimeoutIntent(notificationId))
     }
 
     override fun cancelSilenceTimeout(notificationId: Int) {
@@ -103,23 +101,16 @@ class AndroidAlarmScheduler(private val context: Context) : AlarmScheduler {
         mainHandler.postDelayed(r, delayMs)
     }
 
-    private fun scheduleExact(am: AlarmManager, triggerMs: Long, pi: PendingIntent, useAlarmClock: Boolean) {
+    /**
+     * An exact alarm that also fires while the phone sleeps. Never setAlarmClock: that makes it the
+     * phone's "next alarm", with an icon in the status bar, and a Do Not Disturb schedule that may end
+     * at the next alarm would then end because of it.
+     */
+    private fun scheduleExact(am: AlarmManager, triggerMs: Long, pi: PendingIntent) {
         try {
             val canExact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || am.canScheduleExactAlarms()
             if (canExact) {
-                if (useAlarmClock) {
-                    val showIntent = PendingIntent.getActivity(
-                        context,
-                        REQ_ALARM_CLOCK_SHOW,
-                        Intent(context, MainActivity::class.java).apply {
-                            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-                        },
-                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-                    )
-                    am.setAlarmClock(AlarmManager.AlarmClockInfo(triggerMs, showIntent), pi)
-                } else {
-                    am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerMs, pi)
-                }
+                am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerMs, pi)
                 return
             }
         } catch (e: SecurityException) {
@@ -152,7 +143,6 @@ class AndroidAlarmScheduler(private val context: Context) : AlarmScheduler {
     companion object {
         private const val TAG = "AndroidAlarmScheduler"
         private const val REQ_MORNING_WAKE = 9101
-        private const val REQ_ALARM_CLOCK_SHOW = 9102
         private const val REQ_SILENCE_BASE = 10_000
     }
 }

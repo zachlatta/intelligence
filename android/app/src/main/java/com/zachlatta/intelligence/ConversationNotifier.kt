@@ -1,6 +1,7 @@
 package com.zachlatta.intelligence
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -8,8 +9,6 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.media.AudioAttributes
-import android.media.RingtoneManager
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -39,8 +38,12 @@ class ConversationNotifier(private val context: Context) : NotificationSink {
 
         private const val ACTIVE_ALARMS_PREFS = "intelligence_active_alarms"
 
-        private val URGENT_VIBRATION_PATTERN = longArrayOf(0, 600, 400, 600, 400, 600)
-        private val EMERGENCY_VIBRATION_PATTERN = longArrayOf(0, 800, 300, 800, 300, 800)
+        /**
+         * Every notice is in this one group, under a silent summary of the app's own. Otherwise Android
+         * makes a group once a few wait, whose summary sounds by itself when notices are shown again.
+         */
+        private const val GROUP_NOTICES = "intelligence_notices"
+        const val GROUP_SUMMARY_ID = 1002
 
         /** One notification per (conversation, level), kept well clear of [SERVICE_NOTIFICATION_ID]. */
         fun notificationIdFor(conversationId: String, level: AlertLevel = AlertLevel.NORMAL): Int {
@@ -101,22 +104,15 @@ class ConversationNotifier(private val context: Context) : NotificationSink {
         }
         nm.createNotificationChannel(convChannel)
 
-        val alarmSound = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
-            ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-        val alarmAttrs = AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_ALARM)
-            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-            .build()
-
+        // The alarm channels have no sound or vibration of their own: AlarmRinger plays both.
         val urgentAlarmChannel = NotificationChannel(
             CHANNEL_URGENT_ALARM,
             context.getString(R.string.channel_urgent_alarm_name),
             NotificationManager.IMPORTANCE_HIGH,
         ).apply {
             description = context.getString(R.string.channel_urgent_alarm_desc)
-            setSound(alarmSound, alarmAttrs)
-            enableVibration(true)
-            vibrationPattern = URGENT_VIBRATION_PATTERN
+            setSound(null, null)
+            enableVibration(false)
             enableLights(true)
             lockscreenVisibility = Notification.VISIBILITY_PUBLIC
         }
@@ -140,9 +136,8 @@ class ConversationNotifier(private val context: Context) : NotificationSink {
             NotificationManager.IMPORTANCE_HIGH,
         ).apply {
             description = context.getString(R.string.channel_emergency_alarm_desc)
-            setSound(alarmSound, alarmAttrs)
-            enableVibration(true)
-            vibrationPattern = EMERGENCY_VIBRATION_PATTERN
+            setSound(null, null)
+            enableVibration(false)
             enableLights(true)
             lockscreenVisibility = Notification.VISIBILITY_PUBLIC
         }
@@ -206,7 +201,7 @@ class ConversationNotifier(private val context: Context) : NotificationSink {
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setSilent(silent)
         addActions(builder, serverUrl, event, notificationId)
-        NotificationManagerCompat.from(context).notify(notificationId, builder.build())
+        show(notificationId, builder)
     }
 
     override fun postSilentUrgent(
@@ -233,7 +228,7 @@ class ConversationNotifier(private val context: Context) : NotificationSink {
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
         addActions(builder, serverUrl, event, notificationId)
-        NotificationManagerCompat.from(context).notify(notificationId, builder.build())
+        show(notificationId, builder)
     }
 
     override fun postAlarm(
@@ -266,11 +261,8 @@ class ConversationNotifier(private val context: Context) : NotificationSink {
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setPriority(NotificationCompat.PRIORITY_MAX)
         addActions(builder, serverUrl, event, notificationId)
-        val notification = builder.build().apply {
-            // Loop the alarm channel's tone + vibration until opened, swiped, or silenced after 25 s.
-            flags = flags or Notification.FLAG_INSISTENT
-        }
-        NotificationManagerCompat.from(context).notify(notificationId, notification)
+        show(notificationId, builder)
+        ring(notificationId, safeChannel)
     }
 
     override fun postSummaryAlarm(
@@ -279,18 +271,19 @@ class ConversationNotifier(private val context: Context) : NotificationSink {
         title: String,
         lines: List<String>,
         targetUrl: String,
-        eventIds: Set<Long>,
     ) {
         if (!canPostNotifications()) return
         ensureChannels()
         val serverUrl = AppPrefs(context).serverUrl
-        val idArray = eventIds.toLongArray()
+        // It lists notices that stay in the shade on their own, so it carries none of their ids:
+        // swiping the list away does not dismiss them.
+        val noIds = longArrayOf()
         val body = lines.joinToString("\n")
         val safeChannel = when (channelId) {
             CHANNEL_EMERGENCY_ALARM, CHANNEL_URGENT_ALARM -> channelId
             else -> CHANNEL_URGENT_ALARM
         }
-        saveAlarmSnapshot(notificationId, "", title, body, targetUrl, idArray, emptyList())
+        saveAlarmSnapshot(notificationId, "", title, body, targetUrl, noIds, emptyList())
 
         val inbox = NotificationCompat.InboxStyle().setBigContentTitle(title)
         for (line in lines.take(7)) {
@@ -302,22 +295,18 @@ class ConversationNotifier(private val context: Context) : NotificationSink {
             .setContentTitle(title)
             .setContentText(lines.firstOrNull().orEmpty())
             .setStyle(inbox)
-            .setContentIntent(openPendingIntent(serverUrl, targetUrl, "", notificationId, idArray))
-            .setDeleteIntent(dismissPendingIntent("", notificationId, idArray))
+            .setContentIntent(openPendingIntent(serverUrl, targetUrl, "", notificationId, noIds))
+            .setDeleteIntent(dismissPendingIntent("", notificationId, noIds))
             .setAutoCancel(true)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setPriority(NotificationCompat.PRIORITY_MAX)
-        val notification = builder.build().apply {
-            flags = flags or Notification.FLAG_INSISTENT
-        }
-        NotificationManagerCompat.from(context).notify(notificationId, notification)
+        show(notificationId, builder)
+        ring(notificationId, safeChannel)
     }
 
     override fun silenceAlarm(notificationId: Int) {
-        val nm = NotificationManagerCompat.from(context)
-        // Cancel first to guarantee Android stops FLAG_INSISTENT sound and vibration immediately.
-        nm.cancel(notificationId)
-        val snap = takeAlarmSnapshot(notificationId) ?: return
+        AlarmRinger.stop(notificationId)
+        val snap = takeAlarmSnapshot(notificationId) ?: return // it is not sounding
         if (!canPostNotifications()) return
         ensureChannels()
         val serverUrl = AppPrefs(context).serverUrl
@@ -336,12 +325,61 @@ class ConversationNotifier(private val context: Context) : NotificationSink {
         snap.actions.take(3).forEachIndexed { i, action ->
             builder.addAction(actionButton(serverUrl, snap.url, action, notificationId, i))
         }
-        nm.notify(notificationId, builder.build())
+        show(notificationId, builder)
     }
 
     override fun cancel(notificationId: Int) {
-        clearAlarmSnapshot(notificationId)
+        dismissed(notificationId)
         NotificationManagerCompat.from(context).cancel(notificationId)
+    }
+
+    override fun dismissed(notificationId: Int) {
+        AlarmRinger.stop(notificationId)
+        clearAlarmSnapshot(notificationId)
+        dropSummaryAfter(notificationId)
+    }
+
+    /** Sounds for [notificationId], unless its channel or the app's notifications are turned off. */
+    private fun ring(notificationId: Int, channelId: String) {
+        val nm = context.getSystemService(NotificationManager::class.java) ?: return
+        val channel = nm.getNotificationChannel(channelId) ?: return
+        if (channel.importance == NotificationManager.IMPORTANCE_NONE || !nm.areNotificationsEnabled()) return
+        AlarmRinger.start(context, notificationId)
+    }
+
+    /** Posts a notice in the app's group, with the group's silent summary. */
+    @SuppressLint("MissingPermission") // every caller has checked canPostNotifications
+    private fun show(notificationId: Int, builder: NotificationCompat.Builder) {
+        val nm = NotificationManagerCompat.from(context)
+        val open = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val summary = NotificationCompat.Builder(context, CHANNEL_CONVERSATIONS)
+            .setSmallIcon(R.drawable.ic_intelligence_notif)
+            .setContentTitle(context.getString(R.string.app_name))
+            .setGroup(GROUP_NOTICES)
+            .setGroupSummary(true)
+            .setSilent(true)
+            .setContentIntent(
+                PendingIntent.getActivity(
+                    context,
+                    GROUP_SUMMARY_ID,
+                    open,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                ),
+            )
+        nm.notify(GROUP_SUMMARY_ID, summary.build())
+        builder.setGroup(GROUP_NOTICES).setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_CHILDREN)
+        nm.notify(notificationId, builder.build())
+    }
+
+    /** Removes the group's summary once [goneId] was the last notice in it. */
+    private fun dropSummaryAfter(goneId: Int) {
+        val nm = context.getSystemService(NotificationManager::class.java) ?: return
+        val left = nm.activeNotifications.any {
+            it.notification.group == GROUP_NOTICES && it.id != GROUP_SUMMARY_ID && it.id != goneId
+        }
+        if (!left) nm.cancel(GROUP_SUMMARY_ID)
     }
 
     private fun canPostNotifications(): Boolean =

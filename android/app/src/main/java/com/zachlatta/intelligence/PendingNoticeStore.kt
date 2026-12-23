@@ -62,6 +62,9 @@ data class PendingNotice(
     )
 
     fun effectiveTimeMs(): Long = if (createdAtMs > 0L) createdAtMs else receivedAtMs
+
+    /** Whether [id] names this notice's conversation: the server's id, or the one its URL gives. */
+    fun isOf(id: String): Boolean = conversationId == id || UrlNormalizer.conversationIdFromUrl(url) == id
 }
 
 /**
@@ -115,7 +118,7 @@ class PendingNoticeStore(private val kv: KeyValueStore) {
         val removed = mutableListOf<PendingNotice>()
         val kept = mutableListOf<PendingNotice>()
         for (n in list) {
-            val matchesConv = n.conversationId == conversationId
+            val matchesConv = n.isOf(conversationId)
             val isEmergency = QuietWindow.classify(n.toEvent()) == AlertLevel.EMERGENCY
             val withinTime = upToCreatedAtMs == null || n.effectiveTimeMs() <= upToCreatedAtMs
             if (matchesConv && withinTime && (includeEmergency || !isEmergency)) {
@@ -131,13 +134,24 @@ class PendingNoticeStore(private val kv: KeyValueStore) {
         return removed
     }
 
+    /** Removes what the notification [notificationId] of [conversationId] stood for: one level's notices. */
+    @Synchronized
+    fun removeByNotificationId(conversationId: String, notificationId: Int): List<PendingNotice> =
+        removeWhere {
+            it.conversationId == conversationId &&
+                ConversationNotifier.notificationIdFor(it.conversationId, QuietWindow.classify(it.toEvent())) == notificationId
+        }
+
     @Synchronized
     fun removeByEventIds(ids: Set<Long>): List<PendingNotice> {
         if (ids.isEmpty()) return emptyList()
-        val list = readNotices()
-        val removed = list.filter { it.eventId in ids }
+        return removeWhere { it.eventId in ids }
+    }
+
+    private fun removeWhere(gone: (PendingNotice) -> Boolean): List<PendingNotice> {
+        val (removed, kept) = readNotices().partition(gone)
         if (removed.isNotEmpty()) {
-            writeNotices(list.filterNot { it.eventId in ids })
+            writeNotices(kept)
             clearFingerprintsFor(removed)
         }
         return removed
