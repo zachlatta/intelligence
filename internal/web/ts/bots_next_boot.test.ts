@@ -31,7 +31,7 @@ describe("a page's data", () => {
     expect([partly.complete, partly.boot.needs.items]).toEqual([false, [need]]);
   });
 
-  test("of an older version costs no draft or unsent message", () => {
+  test("of an older version costs no draft or unsent message", async () => {
     const dom = installDom({ url: "https://intelligence.test/bots", html: "<body></body>" });
     (globalThis as Record<string, unknown>).EventSource = FakeEventSource;
     try {
@@ -46,7 +46,7 @@ describe("a page's data", () => {
       expect(engine.drafts.get("t9")).toBe("half a thought");
       engine.stop();
     } finally {
-      void dom.cleanup();
+      await dom.cleanup();
     }
   });
 });
