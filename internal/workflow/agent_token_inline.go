@@ -384,7 +384,7 @@ func (e *Engine) DecideAgentTokenInline(ctx context.Context, account int64, id, 
 		return err
 	})
 	if err == nil {
-		e.afterCommit(ctx, e.tellAskersBestEffort)
+		e.afterCommit(ctx, e.TellAskersBestEffort)
 	}
 	return out, err
 }

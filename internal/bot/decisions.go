@@ -26,7 +26,6 @@ func (s *Store) TellDecisionTx(ctx context.Context, tx pgx.Tx, account int64, bo
 		return err
 	}
 	now := s.now()
-	thread := b.DefaultThreadID
 	if turnID != "" {
 		g, err := scanGoal(tx.QueryRow(ctx, `SELECT `+goalColumns+` FROM bot_goals
 			WHERE id = (SELECT goal_id FROM bot_turns WHERE id = $1::uuid AND bot_id = $2::uuid) AND status = 'needs_input' FOR UPDATE`, turnID, b.ID))
@@ -36,16 +35,8 @@ func (s *Store) TellDecisionTx(ctx context.Context, tx pgx.Tx, account int64, bo
 		case !errors.Is(err, ErrNotFound):
 			return err
 		}
-		err = tx.QueryRow(ctx, `SELECT h.id::text FROM bot_turns t JOIN bot_threads h ON h.id = t.thread_id
-			WHERE t.id = $1::uuid AND t.bot_id = $2::uuid AND h.archived_at IS NULL`, turnID, b.ID).Scan(&thread)
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			return err
-		}
 	}
-	if _, err := postUserMessage(ctx, tx, account, b, thread, OriginSystem, decisionAuthor, text, "", true, nil, now); err != nil {
-		return err
-	}
-	return publish(ctx, tx, account, b.ID)
+	return tellBotTx(ctx, tx, account, b, turnID, text, now)
 }
 
 // TellAdviceTx delivers primary-bot advice on an open request to the asking bot's thread (the
@@ -59,10 +50,15 @@ func (s *Store) TellAdviceTx(ctx context.Context, tx pgx.Tx, account int64, botI
 	if err != nil {
 		return err
 	}
-	now := s.now()
+	return tellBotTx(ctx, tx, account, b, turnID, text, s.now())
+}
+
+// tellBotTx posts text, Intelligence's own words, in the thread of b's turn turnID, or b's main chat
+// when that is gone or not known.
+func tellBotTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, turnID, text string, now time.Time) error {
 	thread := b.DefaultThreadID
 	if turnID != "" {
-		err = tx.QueryRow(ctx, `SELECT h.id::text FROM bot_turns t JOIN bot_threads h ON h.id = t.thread_id
+		err := tx.QueryRow(ctx, `SELECT h.id::text FROM bot_turns t JOIN bot_threads h ON h.id = t.thread_id
 			WHERE t.id = $1::uuid AND t.bot_id = $2::uuid AND h.archived_at IS NULL`, turnID, b.ID).Scan(&thread)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return err

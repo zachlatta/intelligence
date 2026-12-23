@@ -300,12 +300,9 @@ FROM workflow_proposal_status p
 LEFT JOIN workflow_proposals wp ON wp.id = p.id
 LEFT JOIN LATERAL asking_bot(wp.account_id, wp.owner_bot_id, CASE WHEN wp.proposer LIKE 'host:%' THEN substr(wp.proposer, 6) END, wp.filed_by_agent_id, wp.proposed_by, wp.created_at) k ON true
 LEFT JOIN LATERAL (
-  SELECT b.name AS bot_name, pf.recommendation, pf.note,
-         coalesce(p.operation IN ('bot_update', 'bot_delete') AND p.bot_id = pf.bot_id, false) AS about_self
-  FROM workflow_prefill_entries pf
-  JOIN bots b ON b.id = pf.bot_id AND b.deleted_at IS NULL AND b.is_primary
-  WHERE pf.status = 'pending' AND pf.target_kind = 'proposal' AND pf.proposal_id = p.id AND pf.revision = p.revision
-    AND p.effective_status = 'pending'
+  SELECT pf.bot_name, pf.recommendation, pf.note, pf.about_self
+  FROM workflow_prefills pf
+  WHERE pf.active AND pf.source = 'primary_bot' AND pf.target_kind = 'proposal' AND pf.proposal_id = p.id
   ORDER BY pf.created_at DESC, pf.id DESC LIMIT 1
 ) adv ON true
 LEFT JOIN workflows w ON w.id = p.workflow_id
@@ -320,12 +317,9 @@ WHERE p.id = '$ID' LIMIT 1`;
        md5(coalesce(p.summary, '') || E'\x1F' || coalesce(p.input, '') || E'\x1F' || coalesce(p.host, '') || E'\x1F' || coalesce(p.repo, '') || E'\x1F' || coalesce(p.proposed_state::text, '')) AS content_hash
 FROM workflow_proposal_status p
 LEFT JOIN LATERAL (
-  SELECT b.name AS bot_name, pf.recommendation, pf.note,
-         coalesce(p.operation IN ('bot_update', 'bot_delete') AND p.bot_id = pf.bot_id, false) AS about_self
-  FROM workflow_prefill_entries pf
-  JOIN bots b ON b.id = pf.bot_id AND b.deleted_at IS NULL AND b.is_primary
-  WHERE pf.status = 'pending' AND pf.target_kind = 'proposal' AND pf.proposal_id = p.id AND pf.revision = p.revision
-    AND p.effective_status = 'pending'
+  SELECT pf.bot_name, pf.recommendation, pf.note, pf.about_self
+  FROM workflow_prefills pf
+  WHERE pf.active AND pf.source = 'primary_bot' AND pf.target_kind = 'proposal' AND pf.proposal_id = p.id
   ORDER BY pf.created_at DESC, pf.id DESC LIMIT 1
 ) adv ON true
 LEFT JOIN workflow_runs r ON r.id = p.started_run_id
@@ -400,11 +394,9 @@ WHERE s.id = '$ID' LIMIT 1`;
 FROM agent_approval_token_status t
 LEFT JOIN LATERAL asking_bot(t.account_id, t.bot_id, t.requested_host, t.requested_agent_id, t.requested_agent_id, t.created_at) k ON true
 LEFT JOIN LATERAL (
-  SELECT b.name AS bot_name, pf.recommendation, pf.note
-  FROM workflow_prefill_entries pf
-  JOIN bots b ON b.id = pf.bot_id AND b.deleted_at IS NULL AND b.is_primary
-  WHERE pf.status = 'pending' AND pf.target_kind = 'permission' AND pf.token_id = t.id AND pf.revision = 0
-    AND t.effective_status = 'pending'
+  SELECT pf.bot_name, pf.recommendation, pf.note
+  FROM workflow_prefills pf
+  WHERE pf.active AND pf.source = 'primary_bot' AND pf.target_kind = 'permission' AND pf.token_id = t.id
   ORDER BY pf.created_at DESC, pf.id DESC LIMIT 1
 ) adv ON true
 WHERE t.id = '$ID' LIMIT 1`;

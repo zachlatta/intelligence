@@ -1863,7 +1863,7 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   /api/v2/run-credentials/git-credential`, with the run credential and the container id added) and
   this run's own `/api/workflow-runs/{id}/(moves|suggestions|answers|answer-resolution|secrets/fetch)`,
   with the host key added host-side. A container bot turn's socket forwards only its own turn's
-  `/v2/bot-turns/{id}/(reply|quiet|notify|files|done|fail|agent-session)`, `.../runs/<run>/(approve|deny|reply|input|escalate|cancel)`
+  `/v2/bot-turns/{id}/(reply|advise|quiet|notify|files|done|fail|agent-session)`, `.../runs/<run>/(approve|deny|reply|input|escalate|cancel)`
   and `.../workflows/<id>/runs`, with the run credential and the container id added too, and of the
   agent's headers only `Accept`, `X-Paseo-Agent-Id` and `Idempotency-Key` (Bots, V2 container turns
   and Agent sessions).
@@ -5726,6 +5726,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `POST /api/bots/{id}/turns/{tid}/dismiss` `{}` | owner | 200 the turn: its message, which the bot failed to answer, no longer needs the owner (`dismissed_at`); 409 for any other turn |
 | `POST /api/bot-turns/{id}/reply` `{"text"}` | the turn's host | post the bot's reply to the turn's thread (`replied`, outcome `replied`) |
 | `POST /api/bot-turns/{id}/delegate` `{"to", "text"}` | the turn's host (primary bot only) | 201 delegate a task from the primary bot's active turn to another live bot (`origin_class = 'bot'`, depth-1 guarded, at most 5 per turn) |
+| `POST /api/bot-turns/{id}/advise` `{"id", "revision", "verdict", "reason"}` or `{"id", "revision", "withdraw": true}` | the turn's host (primary bot only) | 200 the primary bot's one-line advice on an open proposal or permission (`workflow_prefills`, `source = 'primary_bot'`), recorded, replaced or withdrawn; 403 on its own request, 409 when it is closed or at another revision |
 | `GET /api/bots/mcp/resource` (`?server=&uri=`) | owner | standard MCP `resources/read` proxy for Bot Chat MCP Apps (`ui://intelligence/review` in-process, or `ui://...` from PDW MCP under an opaque-origin CSP `sandbox allow-scripts allow-forms; img-src data:`) |
 | `POST /api/bots/mcp/tools/call` | owner | standard MCP Apps Host `tools/call` proxy for app-visible read-only tools (`query` for Intelligence via read-only `/api/sql`, or PDW tools verified as `readOnlyHint` + `visibility: ["app"]`) |
 | `POST /api/bot-turns/{id}/quiet` `{"summary"?}` | the turn's host | outcome `no_change`, nothing posted |
@@ -5790,7 +5791,9 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   | `run` | a workflow run that waits for the owner's answer (`workflow_run_wait_status.needs_owner`) | **Answer**, which opens the row in place with the whole question and a box for the reply, sent with the ask it answers (`askEventId`); for a sign-off or a secret, **Open**: the run's page |
   | `failed` | a chat turn that failed with the owner's message unanswered, until they write to that bot again in any thread (an answer to a goal that has to wait counts too) | **Retry** (**Resume and retry** while the bot is paused), or **Never mind** (`bot_turns.dismissed_at`), which takes it off on every device |
 
-  A row says who asks, what, on at most two lines, and how long it has waited. `needs_you.action` is
+  A row says who asks, what, on at most two lines, how long it has waited, and the primary bot's
+  one-line advice when it gave any (`needs_you.advice_*`; `from_primary_bot` marks its own requests,
+  which get none). Advice changes no button. `needs_you.action` is
   `review` where something needs a closer look: a proposal with secret slots, on a burst devbox or
   that changes a workflow or bot, and a wider or longer permission. Their row has no Approve, only
   the way to their page. Nothing else is approved unseen either. `decide` (one tap) is only for an ask

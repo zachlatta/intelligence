@@ -732,7 +732,7 @@ func (e *Engine) DecideWithSecrets(ctx context.Context, account int64, actorUser
 		e.sendDependencyAlertsBestEffort(ctx)
 		e.reconcileDependenciesBestEffort(ctx)
 		flushPushes()
-		e.tellAskersBestEffort(ctx)
+		e.TellAskersBestEffort(ctx)
 	})
 	return refusal
 }

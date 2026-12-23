@@ -77,7 +77,7 @@ const untoldFrom = ` FROM (` + untoldAsks + `) x (proposal, id, account, approve
 // TellAskers tells whoever asked for a proposal or an agent approval token of the decision,
 // once each: a bot in the thread it asked from (the goal that waits there goes on with it), any other
 // agent in its own chat, if it is still there. RunStallWatchdog calls it each minute, and a decision
-// in Intelligence at once.
+// in Intelligence at once. It also tells them of the primary bot's "not now" advice (tellNotNowAdvice).
 func (e *Engine) TellAskers(ctx context.Context) error {
 	rows, err := e.p.Query(ctx, `SELECT x.id, x.proposal`+untoldFrom+` ORDER BY x.decided LIMIT $2`, e.Now().Add(-agentClaimGrace), tellAskersMost)
 	if err != nil {
@@ -103,11 +103,13 @@ func (e *Engine) TellAskers(ctx context.Context) error {
 	return errors.Join(failures...)
 }
 
-func (e *Engine) tellAskersBestEffort(ctx context.Context) {
+// TellAskersBestEffort is TellAskers at once, after a decision or advice: what fails is logged, and
+// the next minute's pass tries again.
+func (e *Engine) TellAskersBestEffort(ctx context.Context) {
 	bounded, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	if err := e.TellAskers(bounded); err != nil && ctx.Err() == nil {
-		log.Printf("telling askers of decisions: %v", err)
+		log.Printf("telling askers of decisions and advice: %v", err)
 	}
 }
 
@@ -148,7 +150,7 @@ func (e *Engine) tellAskerTx(ctx context.Context, tx pgx.Tx, id string, proposal
 		}
 		err = e.BotProposals.TellDecisionTx(ctx, tx, a.account, a.bot, a.turn, a.text())
 	case a.agent != "" && a.host != "" && !(a.approved && a.claimed):
-		err = e.tellAgentTx(ctx, tx, a)
+		err = e.tellAgentTx(ctx, tx, a.account, a.host, a.agent, a.id, a.text())
 	}
 	if err != nil {
 		return err
@@ -157,25 +159,25 @@ func (e *Engine) tellAskerTx(ctx context.Context, tx pgx.Tx, id string, proposal
 	return err
 }
 
-// tellAgentTx sends the decision to the agent that asked, unless it is gone. A host that cannot take
-// it is no reason to try for ever: the decision still shows where the agent asked.
-func (e *Engine) tellAgentTx(ctx context.Context, tx pgx.Tx, a decidedAsk) error {
+// tellAgentTx sends text, about request ref, to the agent that asked, unless it is gone. A host that
+// cannot take it is no reason to try for ever: what it says still shows where the agent asked.
+func (e *Engine) tellAgentTx(ctx context.Context, tx pgx.Tx, account int64, host, agent, ref, text string) error {
 	var there bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM agents g WHERE g.host = $1 AND g.id = $2
-		AND g.host IN (SELECT k.host FROM host_keys k WHERE k.account_id = $3))`, a.host, a.agent, a.account).Scan(&there); err != nil || !there {
+		AND g.host IN (SELECT k.host FROM host_keys k WHERE k.account_id = $3))`, host, agent, account).Scan(&there); err != nil || !there {
 		return err
 	}
-	args, err := json.Marshal(hostclient.AgentArgs{AgentID: a.agent, Text: a.text(), Behavior: hostclient.Steer})
+	args, err := json.Marshal(hostclient.AgentArgs{AgentID: agent, Text: text, Behavior: hostclient.Steer})
 	if err != nil {
 		return err
 	}
 	err = pgx.BeginFunc(ctx, tx, func(sp pgx.Tx) error {
-		_, err := fleet.EnqueueTx(ctx, sp, a.host, hostclient.SendMessageKind, args, tellAgentFor, e.Now())
+		_, err := fleet.EnqueueTx(ctx, sp, host, hostclient.SendMessageKind, args, tellAgentFor, e.Now())
 		return err
 	})
 	var refused *fleet.BadCommandError
 	if errors.As(err, &refused) || errors.Is(err, fleet.ErrUnknownHost) {
-		log.Printf("agent %s on %s not told of the decision on %s: %v", a.agent, a.host, a.id, err)
+		log.Printf("agent %s on %s not told of the decision or advice on %s: %v", agent, host, ref, err)
 		return nil
 	}
 	return err
@@ -223,7 +225,6 @@ func (a decidedAsk) text() string {
 }
 
 type untoldNotNowAdvice struct {
-	entryID     string
 	proposal    bool
 	reqID       string
 	account     int64
@@ -300,7 +301,6 @@ func (e *Engine) tellNotNowAdviceTx(ctx context.Context, tx pgx.Tx, entryID stri
 	}
 
 	var a untoldNotNowAdvice
-	a.entryID = entryID
 	var advisorBotID string
 	var botID, turnID *string
 	err = tx.QueryRow(ctx, `SELECT pf.target_kind = 'proposal',
@@ -351,33 +351,11 @@ func (e *Engine) tellNotNowAdviceTx(ctx context.Context, tx pgx.Tx, entryID stri
 		}
 		err = e.BotProposals.TellAdviceTx(ctx, tx, a.account, a.bot, a.turn, a.text())
 	case a.bot == "" && a.agent != "" && a.host != "":
-		err = e.tellAgentTextTx(ctx, tx, a.account, a.host, a.agent, a.reqID, a.text())
+		err = e.tellAgentTx(ctx, tx, a.account, a.host, a.agent, a.reqID, a.text())
 	}
 	if err != nil {
 		return err
 	}
 	_, err = tx.Exec(ctx, `UPDATE workflow_prefill_entries SET asker_told_at = $2 WHERE id = $1::uuid`, entryID, now)
-	return err
-}
-
-func (e *Engine) tellAgentTextTx(ctx context.Context, tx pgx.Tx, account int64, host, agent, refID, text string) error {
-	var there bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM agents g WHERE g.host = $1 AND g.id = $2
-		AND g.host IN (SELECT k.host FROM host_keys k WHERE k.account_id = $3))`, host, agent, account).Scan(&there); err != nil || !there {
-		return err
-	}
-	args, err := json.Marshal(hostclient.AgentArgs{AgentID: agent, Text: text, Behavior: hostclient.Steer})
-	if err != nil {
-		return err
-	}
-	err = pgx.BeginFunc(ctx, tx, func(sp pgx.Tx) error {
-		_, err := fleet.EnqueueTx(ctx, sp, host, hostclient.SendMessageKind, args, tellAgentFor, e.Now())
-		return err
-	})
-	var refused *fleet.BadCommandError
-	if errors.As(err, &refused) || errors.Is(err, fleet.ErrUnknownHost) {
-		log.Printf("agent %s on %s not told of advice on %s: %v", agent, host, refID, err)
-		return nil
-	}
 	return err
 }

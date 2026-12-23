@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/zachlatta/intelligence/internal/bot"
+	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -553,5 +554,30 @@ func TestWakePrimaryBotRetriesAfterFailedWakeAndSkipsWithdrawn(t *testing.T) {
 	}
 	if n := adviceWakeCount(); n != 3 {
 		t.Fatalf("wake count after cap = %d, want 3", n)
+	}
+}
+
+// An agent that is no bot hears "not now" advice in its own chat, once.
+func TestNotNowAdviceReachesAnAskingAgent(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	sendReport(t, h, wfReport())
+	key := keyOf(t, h, "host-1")
+	wf := fixedWorkflow(t, h)
+	chief, chiefTurn := startedBotTurn(t, h, "chief")
+	needsExec(t, d, `UPDATE bots SET name = 'Chief of Staff', is_primary = true WHERE id = $1`, chief.ID)
+	agent := needsValue[string](t, d, `SELECT id FROM agents WHERE host = 'host-1' ORDER BY id LIMIT 1`)
+	prop := needsProposal(t, h, key, wf, "Print the signs", nil, map[string]string{workflow.AgentHeader: agent})
+
+	if rec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+chiefTurn+"/advise",
+		`{"id":"`+prop+`","revision":1,"verdict":"not_now","reason":"The paper is not here yet."}`, hostJSON(key)); rec.Code != http.StatusOK {
+		t.Fatalf("advise = %d %s", rec.Code, rec.Body)
+	}
+	if err := h.(*testServer).srv.wf.TellAskers(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	sent := needsValue[[]string](t, d, `SELECT coalesce(array_agg(args->>'text'), '{}') FROM commands WHERE kind = $1 AND args->>'agentId' = $2`, hostclient.SendMessageKind, agent)
+	if len(sent) != 1 || !strings.Contains(sent[0], "The paper is not here yet.") || !strings.Contains(sent[0], "not Zach's decision") {
+		t.Fatalf("the agent was told %q", sent)
 	}
 }

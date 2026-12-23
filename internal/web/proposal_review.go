@@ -395,14 +395,15 @@ func readProposalViews(ctx context.Context, v viewer, id, wid string) ([]proposa
  p.revision,p.decided_by,coalesce(p.decided_agent_token_id::text,''),p.decided_agent_id,
  p.operation='run' AND EXISTS (SELECT 1 FROM hosts h WHERE h.name=p.host AND h.ephemeral),
  coalesce(adv.bot_name, ''), coalesce(adv.recommendation, ''), coalesce(adv.note, ''), coalesce(adv.about_self, false),
- coalesce((SELECT b.is_primary FROM bots b WHERE b.id = k.bot_id AND b.deleted_at IS NULL), false)
+ p.effective_status='pending' AND EXISTS (SELECT 1 FROM workflow_proposals wp
+   CROSS JOIN LATERAL asking_bot(wp.account_id, wp.owner_bot_id, CASE WHEN wp.proposer LIKE 'host:%' THEN substr(wp.proposer, 6) END, wp.filed_by_agent_id, wp.proposed_by, wp.created_at) k
+   JOIN bots b ON b.id = k.bot_id AND b.is_primary AND b.deleted_at IS NULL
+   WHERE wp.id = p.id)
  FROM workflow_proposal_status p
- LEFT JOIN workflow_proposals wp ON wp.id = p.id
- LEFT JOIN LATERAL asking_bot(wp.account_id, wp.owner_bot_id, CASE WHEN wp.proposer LIKE 'host:%' THEN substr(wp.proposer, 6) END, wp.filed_by_agent_id, wp.proposed_by, wp.created_at) k ON true
  LEFT JOIN LATERAL (
    SELECT pf.bot_name, pf.recommendation, pf.note, pf.about_self
    FROM workflow_prefills pf
-   WHERE pf.active AND pf.source = 'primary_bot' AND pf.target_kind = 'proposal' AND pf.proposal_id = p.id AND pf.revision = p.revision
+   WHERE p.effective_status='pending' AND pf.active AND pf.source = 'primary_bot' AND pf.target_kind = 'proposal' AND pf.proposal_id = p.id AND pf.revision = p.revision
    ORDER BY pf.created_at DESC, pf.id DESC LIMIT 1
  ) adv ON true
  WHERE ($1='' OR p.id::text=$1) AND ($2='' OR p.workflow_id::text=$2)

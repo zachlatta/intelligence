@@ -110,7 +110,7 @@ to one run per hour, all tokens together; past that the tool returns a rate-limi
 `workflow_prefill` with `{"target":"<proposal or run id or prefix>", ...}` leaves a suggestion for
 the human, shown with a Dismiss button on the proposal's review page or on the run page under its
 ask. On a pending run proposal it takes `summary`, `input` (the full brief), `repo`, `host`,
-`recommend` (`approve` or `deny`) and `note`; the review page fills an edit form with them, and the
+`recommend` (`approve`, `deny`, `not_now` or `look_first`) and `note`; the review page fills an edit form with them, and the
 human applies, changes or dismisses them, then approves separately. A definition proposal takes
 only `recommend` and `note`. On a run waiting on an ask, `input` is the drafted reply (it fills
 the reply box), `recommend` is `approve`, `send_back`, `answer` or `deny`, and `note` says why.

@@ -558,7 +558,7 @@ func (a *app) botTurnAdvise(acct accounts.Account, host string) http.HandlerFunc
 			return
 		}
 		if adv.Verdict == bot.AdviceNotNow && a.wf != nil {
-			_ = a.wf.TellAskers(r.Context())
+			a.wf.TellAskersBestEffort(r.Context())
 		}
 		botJSON(w, http.StatusOK, adv)
 	}

@@ -528,7 +528,7 @@ func (e *Engine) ApproveAgentToken(ctx context.Context, account int64, id, by st
 		return err
 	})
 	if err == nil {
-		e.afterCommit(ctx, e.tellAskersBestEffort)
+		e.afterCommit(ctx, e.TellAskersBestEffort)
 	}
 	return out, err
 }
@@ -565,7 +565,7 @@ func (e *Engine) DenyAgentToken(ctx context.Context, account int64, id, by, note
 		return err
 	})
 	if err == nil {
-		e.afterCommit(ctx, e.tellAskersBestEffort)
+		e.afterCommit(ctx, e.TellAskersBestEffort)
 	}
 	return err
 }

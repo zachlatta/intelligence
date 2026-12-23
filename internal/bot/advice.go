@@ -8,6 +8,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 // Advice verdicts the primary bot may give on an open request.
@@ -16,8 +18,7 @@ const (
 	AdviceNotNow    = "not_now"
 	AdviceLookFirst = "look_first"
 
-	MaxAdviceReason   = 120
-	adviceThreadTitle = "Request advice"
+	MaxAdviceReason = 120
 )
 
 // Advice is the primary bot's one-line opinion on an open proposal or permission request,
@@ -287,11 +288,11 @@ func (s *Store) WakeAdviceTx(ctx context.Context, tx pgx.Tx, account int64, botI
 	var threadID string
 	err = tx.QueryRow(ctx, `SELECT id::text FROM bot_threads
 		WHERE account_id = $1 AND bot_id = $2::uuid AND title = $3 AND archived_at IS NULL
-		ORDER BY created_at ASC, id ASC LIMIT 1`, account, b.ID, adviceThreadTitle).Scan(&threadID)
+		ORDER BY created_at ASC, id ASC LIMIT 1`, account, b.ID, workflow.AdviceThreadTitle).Scan(&threadID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		if err := tx.QueryRow(ctx, `INSERT INTO bot_threads (account_id, bot_id, title, is_default, created_by, created_at)
 			VALUES ($1, $2::uuid, $3, false, $4, $5) RETURNING id::text`,
-			account, b.ID, adviceThreadTitle, decisionAuthor, now).Scan(&threadID); err != nil {
+			account, b.ID, workflow.AdviceThreadTitle, decisionAuthor, now).Scan(&threadID); err != nil {
 			return err
 		}
 	} else if err != nil {

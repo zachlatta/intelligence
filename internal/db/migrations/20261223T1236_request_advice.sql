@@ -11,9 +11,9 @@
 --    request changes the primary bot itself.
 -- 3. Triggers supersede pending primary-bot advice whenever a proposal is edited to a new revision
 --    or leaves pending status, or when a permission request leaves pending status.
--- 4. workflow_proposals.advisor_woken_revision and agent_approval_tokens.advisor_woken_at track
---    which open requests the primary bot has already been woken to advise on, coalescing bursts
---    into one wake and re-waking on new revisions.
+-- 4. advisor_woken_at and advisor_wake_attempts on workflow_proposals (with advisor_woken_revision)
+--    and agent_approval_tokens track which open requests the primary bot has been woken to advise
+--    on, coalescing bursts into one wake, retrying a wake that gave none, and re-waking on new revisions.
 -- 5. needs_you adds the current primary-bot advice columns (including advice_about_self) and
 --    from_primary_bot at the end.
 
@@ -58,7 +58,7 @@ CREATE INDEX workflow_prefill_entries_untold_not_now
     ON workflow_prefill_entries (created_at)
     WHERE status = 'pending' AND bot_id IS NOT NULL AND recommendation = 'not_now' AND asker_told_at IS NULL;
 
--- Fix pre-existing bare current_account_id() in policy if needed, or keep own_rows using scalar subquery.
+-- The policy called current_account_id() for every row; in a scalar subquery it runs once a query.
 DROP POLICY IF EXISTS own_rows ON workflow_prefill_entries;
 CREATE POLICY own_rows ON workflow_prefill_entries FOR SELECT
     USING (account_id = (SELECT current_account_id()));

@@ -17,8 +17,8 @@ const (
 	adviceWakeMaxAttempts = 3
 	// adviceWakeRetryBackoff is how long after a wake that ended without advising before retrying.
 	adviceWakeRetryBackoff = 5 * time.Minute
-	// adviceThreadTitle matches internal/bot's dedicated advice thread title.
-	adviceThreadTitle = "Request advice"
+	// AdviceThreadTitle names the primary bot's thread that the wakes go to.
+	AdviceThreadTitle = "Request advice"
 )
 
 type pendingAdviceItem struct {
@@ -29,7 +29,7 @@ type pendingAdviceItem struct {
 	summary  string
 }
 
-// WakePrimaryBotForAdvice finds accounts with an active primary bot and open proposals or
+// WakePrimaryBotForAdvice finds, for each account's active primary bot, open proposals and
 // permission requests (not filed by the primary bot itself) that have neither current advice nor
 // a deliberate withdrawal for their current revision, and either have not been woken yet for this
 // revision or whose previous wake ended without advising after adviceWakeRetryBackoff (up to
@@ -40,58 +40,7 @@ func (e *Engine) WakePrimaryBotForAdvice(ctx context.Context) error {
 	if e.BotProposals == nil {
 		return nil
 	}
-	now := e.Now()
-	retryBefore := now.Add(-adviceWakeRetryBackoff)
-	rows, err := e.p.Query(ctx, `SELECT DISTINCT b.account_id, b.id::text
-		FROM bots b
-		WHERE b.is_primary AND b.deleted_at IS NULL AND b.status = 'active'
-		  AND (
-		      EXISTS (
-		          SELECT 1
-		          FROM workflow_proposals p
-		          JOIN workflow_proposal_status e ON e.id = p.id
-		          LEFT JOIN LATERAL asking_bot(p.account_id, p.owner_bot_id,
-		              CASE WHEN p.proposer LIKE 'host:%' THEN substr(p.proposer, 6) END,
-		              p.filed_by_agent_id, p.proposed_by, p.created_at) k ON true
-		          WHERE p.account_id = b.account_id
-		            AND p.status = 'pending'
-		            AND e.effective_status = 'pending'
-		            AND (p.advisor_woken_revision < p.revision
-		                 OR (p.advisor_wake_attempts < $2
-		                     AND (p.advisor_woken_at IS NULL OR p.advisor_woken_at <= $3)
-		                     AND NOT EXISTS (
-		                         SELECT 1 FROM bot_turns bt JOIN bot_threads th ON th.id = bt.thread_id
-		                         WHERE bt.bot_id = b.id AND th.title = $4 AND th.archived_at IS NULL
-		                           AND bt.status IN ('queued', 'starting', 'running'))))
-		            AND k.bot_id IS DISTINCT FROM b.id
-		            AND NOT EXISTS (SELECT 1 FROM workflow_prefills a
-		                            WHERE a.active AND a.source = 'primary_bot' AND a.target_kind = 'proposal' AND a.proposal_id = p.id AND a.revision = p.revision)
-		            AND NOT EXISTS (SELECT 1 FROM workflow_prefill_entries w
-		                            WHERE w.target_kind = 'proposal' AND w.proposal_id = p.id AND w.revision = p.revision
-		                              AND w.bot_id = b.id AND w.status = 'withdrawn')
-		      )
-		      OR EXISTS (
-		          SELECT 1
-		          FROM agent_approval_tokens t
-		          LEFT JOIN LATERAL asking_bot(t.account_id, t.bot_id, t.requested_host, t.requested_agent_id, t.requested_agent_id, t.created_at) k ON true
-		          WHERE t.account_id = b.account_id
-		            AND t.status = 'pending'
-		            AND t.request_expires_at > $1
-		            AND (t.advisor_woken_at IS NULL
-		                 OR (t.advisor_wake_attempts < $2
-		                     AND t.advisor_woken_at <= $3
-		                     AND NOT EXISTS (
-		                         SELECT 1 FROM bot_turns bt JOIN bot_threads th ON th.id = bt.thread_id
-		                         WHERE bt.bot_id = b.id AND th.title = $4 AND th.archived_at IS NULL
-		                           AND bt.status IN ('queued', 'starting', 'running'))))
-		            AND k.bot_id IS DISTINCT FROM b.id
-		            AND NOT EXISTS (SELECT 1 FROM workflow_prefills a
-		                            WHERE a.active AND a.source = 'primary_bot' AND a.target_kind = 'permission' AND a.token_id = t.id AND a.revision = 0)
-		            AND NOT EXISTS (SELECT 1 FROM workflow_prefill_entries w
-		                            WHERE w.target_kind = 'permission' AND w.token_id = t.id AND w.revision = 0
-		                              AND w.bot_id = b.id AND w.status = 'withdrawn')
-		      )
-		  )`, now, adviceWakeMaxAttempts, retryBefore, adviceThreadTitle)
+	rows, err := e.p.Query(ctx, `SELECT account_id, id::text FROM bots WHERE is_primary AND deleted_at IS NULL AND status = 'active'`)
 	if err != nil {
 		return err
 	}
@@ -125,7 +74,7 @@ func (e *Engine) wakePrimaryBotForAdviceTx(ctx context.Context, tx pgx.Tx, accou
 		SELECT 1 FROM bot_turns bt JOIN bot_threads th ON th.id = bt.thread_id
 		WHERE bt.bot_id = $1::uuid AND th.title = $2 AND th.archived_at IS NULL
 		  AND bt.status IN ('queued', 'starting', 'running')
-	)`, botID, adviceThreadTitle).Scan(&busy); err != nil {
+	)`, botID, AdviceThreadTitle).Scan(&busy); err != nil {
 		return err
 	}
 
