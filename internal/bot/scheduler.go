@@ -134,14 +134,16 @@ func (e *Engine) followHosts(ctx context.Context, follows map[string]func()) err
 
 // Pass is one round of the engine: fire due routines (gating those with a gate command), follow
 // missed or expired commands, promote and schedule autonomous goals, start queued turns, reconcile
-// running ones, settle finished ones and alert the owner of what has been unable to start for long.
+// running ones, settle finished ones and alert the owner of what has been unable to start for long. With
+// OwnerMain it also carries what one side of a bot is to know of the other (main_words.go, owner_posts.go, returns.go).
 func (e *Engine) Pass(ctx context.Context) error {
 	e.resetWake()
 	var errs []error
 	if _, err := e.Store.FireDue(ctx); err != nil {
 		errs = append(errs, err)
 	}
-	errs = append(errs, e.sweep(ctx), e.advanceGoals(ctx), e.dispatch(ctx), e.reconcile(ctx), e.settleFinished(ctx), e.alertDelayed(ctx), e.alertPendingFailures(ctx))
+	errs = append(errs, e.sweep(ctx), e.advanceGoals(ctx), e.tellRunOutcomes(ctx), e.dispatch(ctx), e.tellRunning(ctx), e.reconcile(ctx), e.settleFinished(ctx),
+		e.tendPosts(ctx), e.alertDelayed(ctx), e.tellStalled(ctx), e.alertPendingFailures(ctx))
 	return errors.Join(errs...)
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 	_ "time/tzdata" // routines name IANA zones, whatever the image has
@@ -50,6 +51,7 @@ type Routine struct {
 	ModelClass             string     `json:"modelClass"`
 	MaxConsecutiveFailures int        `json:"maxConsecutiveFailures"`
 	ConsecutiveFailures    int        `json:"consecutiveFailures"`
+	PostsToMain            bool       `json:"postsToMain"` // its posts go to the main chat of a bot with OwnerMain, not its background thread
 	Status                 string     `json:"status"`
 	StatusReason           string     `json:"statusReason"`
 	NextAt                 *time.Time `json:"nextAt,omitempty" tstype:"string"`
@@ -59,13 +61,13 @@ type Routine struct {
 
 const routineColumns = `id::text, bot_id::text, name, instructions, coalesce(cron, ''), every_seconds, run_at, tz, gate_command,
 	isolated_session, overlap_policy, model_class, max_consecutive_failures, consecutive_failures, status, status_reason, next_at,
-	created_by, created_at`
+	created_by, created_at, posts_to_main`
 
 func scanRoutine(row pgx.Row) (Routine, error) {
 	var r Routine
 	err := row.Scan(&r.ID, &r.BotID, &r.Name, &r.Instructions, &r.Cron, &r.EverySeconds, &r.RunAt, &r.TZ, &r.GateCommand,
 		&r.IsolatedSession, &r.OverlapPolicy, &r.ModelClass, &r.MaxConsecutiveFailures, &r.ConsecutiveFailures, &r.Status,
-		&r.StatusReason, &r.NextAt, &r.CreatedBy, &r.CreatedAt)
+		&r.StatusReason, &r.NextAt, &r.CreatedBy, &r.CreatedAt, &r.PostsToMain)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return r, ErrNotFound
 	}
@@ -86,7 +88,8 @@ type RoutineSpec struct {
 	OverlapPolicy          *string `json:"overlapPolicy"`
 	ModelClass             *string `json:"modelClass"`
 	MaxConsecutiveFailures *int    `json:"maxConsecutiveFailures"`
-	Status                 *string `json:"status"` // active or paused, for a change
+	PostsToMain            *bool   `json:"postsToMain"` // the owner's to give, or that of a token with bot_edit
+	Status                 *string `json:"status"`      // active or paused, for a change
 }
 
 // cadence is when a routine's slots are.
@@ -232,6 +235,9 @@ func (spec RoutineSpec) apply(r *Routine, now time.Time) error {
 	if r.MaxConsecutiveFailures < 0 || r.MaxConsecutiveFailures > 100 {
 		return bad("max consecutive failures is 0 (never pause) to 100")
 	}
+	if spec.PostsToMain != nil {
+		r.PostsToMain = *spec.PostsToMain
+	}
 	c, err := cadenceOf(*r)
 	if err != nil {
 		return err
@@ -260,9 +266,9 @@ func activate(r *Routine, now time.Time) {
 func saveRoutine(ctx context.Context, tx pgx.Tx, r Routine, now time.Time) error {
 	_, err := tx.Exec(ctx, `UPDATE bot_routines SET name = $2, instructions = $3, cron = nullif($4, ''), every_seconds = $5, run_at = $6, tz = $7,
 			gate_command = $8, isolated_session = $9, overlap_policy = $10, model_class = $11, max_consecutive_failures = $12,
-			consecutive_failures = $13, status = $14, status_reason = $15, next_at = $16, updated_at = $17
+			consecutive_failures = $13, status = $14, status_reason = $15, next_at = $16, updated_at = $17, posts_to_main = $18
 		WHERE id = $1`, r.ID, r.Name, r.Instructions, r.Cron, r.EverySeconds, r.RunAt, r.TZ, r.GateCommand, r.IsolatedSession,
-		r.OverlapPolicy, r.ModelClass, r.MaxConsecutiveFailures, r.ConsecutiveFailures, r.Status, r.StatusReason, r.NextAt, now)
+		r.OverlapPolicy, r.ModelClass, r.MaxConsecutiveFailures, r.ConsecutiveFailures, r.Status, r.StatusReason, r.NextAt, now, r.PostsToMain)
 	return err
 }
 
@@ -311,10 +317,10 @@ func insertRoutine(ctx context.Context, tx pgx.Tx, account int64, botID string, 
 	}
 	if err := tx.QueryRow(ctx, `INSERT INTO bot_routines (account_id, bot_id, name, instructions, cron, every_seconds, run_at, tz, gate_command,
 			isolated_session, overlap_policy, model_class, max_consecutive_failures, status, next_at, created_by, created_by_agent_token_id,
-			created_at, updated_at)
-		VALUES ($1, $2, $3, $4, nullif($5, ''), $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $18) RETURNING id::text`,
+			created_at, updated_at, posts_to_main)
+		VALUES ($1, $2, $3, $4, nullif($5, ''), $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $18, $19) RETURNING id::text`,
 		account, botID, r.Name, r.Instructions, r.Cron, r.EverySeconds, r.RunAt, r.TZ, r.GateCommand, r.IsolatedSession, r.OverlapPolicy,
-		r.ModelClass, r.MaxConsecutiveFailures, r.Status, r.NextAt, actor.Name, tokenRef, r.CreatedAt).Scan(&r.ID); err != nil {
+		r.ModelClass, r.MaxConsecutiveFailures, r.Status, r.NextAt, actor.Name, tokenRef, r.CreatedAt, r.PostsToMain).Scan(&r.ID); err != nil {
 		return Routine{}, err
 	}
 	return lockRoutine(ctx, tx, account, botID, r.ID)
@@ -357,6 +363,9 @@ func (s *Store) CreateRoutine(ctx context.Context, account int64, actor Actor, r
 		actions, err := s.useTokenWithActions(ctx, tx, account, actor, ActionBotRoutineCreate, b.ID)
 		if err != nil {
 			return err
+		}
+		if spec.PostsToMain != nil && actor.TokenID != "" && !slices.Contains(actions, "bot_edit") {
+			return forbidden("only the owner or a token with bot_edit chooses which routines post to the main chat")
 		}
 		if err := tokenMayChange(actor, b, actions); err != nil {
 			return err
@@ -436,21 +445,40 @@ func (s *Store) HostCreateRoutine(ctx context.Context, account int64, host, turn
 		if _, err := loadBot(ctx, tx, account, t.BotID, true); err != nil {
 			return err
 		}
+		if err := mayPostToMain(spec); err != nil {
+			return err
+		}
 		actor := turnActor(*t)
 		r, err := buildNewRoutine(actor, spec, now)
 		if err != nil {
 			return err
 		}
-		out, err = insertRoutine(ctx, tx, account, t.BotID, actor, r)
+		if out, err = insertRoutine(ctx, tx, account, t.BotID, actor, r); err != nil || out.RunAt == nil || t.AskedMessageID == 0 {
+			return err
+		}
+		// what it does later is still what the owner asked for
+		_, err = tx.Exec(ctx, `UPDATE bot_routines SET asked_message_id = $2 WHERE id = $1`, out.ID, t.AskedMessageID)
 		return err
 	})
 	return out, err
+}
+
+// mayPostToMain refuses a bot's own turn the choice of what reaches its main chat: the owner says which
+// routines they want to read there.
+func mayPostToMain(spec RoutineSpec) error {
+	if spec.PostsToMain != nil {
+		return forbidden("only the owner chooses which routines post to the main chat: they do on the routine's page")
+	}
+	return nil
 }
 
 // HostUpdateRoutine changes or pauses/resumes one routine of the bot whose turn host is running.
 func (s *Store) HostUpdateRoutine(ctx context.Context, account int64, host, turnID, id string, spec RoutineSpec) (Routine, error) {
 	var out Routine
 	_, err := s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
+		if err := mayPostToMain(spec); err != nil {
+			return err
+		}
 		r, err := lockRoutine(ctx, tx, account, t.BotID, id)
 		if err != nil {
 			return err
@@ -549,13 +577,14 @@ const botIs = "the bot is "
 // GateFunc queues routine r's gate command in tx and returns its command's id (Engine.gate).
 type GateFunc func(ctx context.Context, tx pgx.Tx, account int64, r Routine, now time.Time) (string, error)
 
-// routineBlocked is the bot's default thread, and why r's turn cannot be queued now ("" when it
+// routineBlocked is the thread r's turns post to, and why r's turn cannot be queued now ("" when it
 // can): its bot is not active, or (overlap skip) an earlier turn of it is unfinished or, with
 // gating, its gate is still running.
 func routineBlocked(ctx context.Context, tx pgx.Tx, r Routine, gating bool) (string, string, error) {
 	var botStatus, thread string
-	if err := tx.QueryRow(ctx, `SELECT b.status, coalesce((SELECT id::text FROM bot_threads WHERE bot_id = b.id AND is_default), '')
-		FROM bots b WHERE b.id = $1 AND b.deleted_at IS NULL`, r.BotID).Scan(&botStatus, &thread); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT b.status, coalesce((SELECT h.id::text FROM bot_threads h WHERE h.bot_id = b.id
+			AND (h.is_default OR h.is_background AND b.owner_main AND NOT $2) ORDER BY h.is_background DESC LIMIT 1), '')
+		FROM bots b WHERE b.id = $1 AND b.deleted_at IS NULL`, r.BotID, r.PostsToMain).Scan(&botStatus, &thread); err != nil {
 		return "", "", err
 	}
 	if botStatus != StatusActive {
@@ -575,16 +604,17 @@ func routineBlocked(ctx context.Context, tx pgx.Tx, r Routine, gating bool) (str
 	return thread, "", nil
 }
 
-// queueRoutineTurn queues r's turn on its bot's default thread, with what its gate said, unless
-// routineBlocked says why not. It returns the turn, or "" and why.
+// queueRoutineTurn queues r's turn, with what its gate said, unless routineBlocked says why not: in the
+// bot's main chat, or its background thread with OwnerMain, unless r posts to the main chat. One made for
+// something the owner asked for reports to them. It returns the turn, or "" and why.
 func queueRoutineTurn(ctx context.Context, tx pgx.Tx, account int64, r Routine, by string, now time.Time, gateSummary string, gateData any) (string, string, error) {
 	thread, reason, err := routineBlocked(ctx, tx, r, false)
 	if err != nil || reason != "" {
 		return "", reason, err
 	}
 	var turn string
-	err = tx.QueryRow(ctx, `INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, model_class, routine_id, created_by, created_at, gate_summary, gate_data)
-		VALUES ($1, $2, $3, 'routine', $4, $5, $6, $7, $8, $9) RETURNING id::text`, account, r.BotID, thread, r.ModelClass, r.ID, by, now,
+	err = tx.QueryRow(ctx, `INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, model_class, routine_id, created_by, created_at, gate_summary, gate_data, reports)
+		VALUES ($1, $2, $3, 'routine', $4, $5, $6, $7, $8, $9, (SELECT asked_message_id IS NOT NULL FROM bot_routines WHERE id = $5)) RETURNING id::text`, account, r.BotID, thread, r.ModelClass, r.ID, by, now,
 		gateSummary, gateData).Scan(&turn)
 	return turn, "", err
 }
@@ -695,7 +725,7 @@ func (s *Store) FireDue(ctx context.Context) (int, error) {
 				var d due
 				err := rows.Scan(&d.r.ID, &d.r.BotID, &d.r.Name, &d.r.Instructions, &d.r.Cron, &d.r.EverySeconds, &d.r.RunAt, &d.r.TZ,
 					&d.r.GateCommand, &d.r.IsolatedSession, &d.r.OverlapPolicy, &d.r.ModelClass, &d.r.MaxConsecutiveFailures,
-					&d.r.ConsecutiveFailures, &d.r.Status, &d.r.StatusReason, &d.r.NextAt, &d.r.CreatedBy, &d.r.CreatedAt, &d.account)
+					&d.r.ConsecutiveFailures, &d.r.Status, &d.r.StatusReason, &d.r.NextAt, &d.r.CreatedBy, &d.r.CreatedAt, &d.r.PostsToMain, &d.account)
 				if err != nil {
 					rows.Close()
 					return err

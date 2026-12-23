@@ -13,8 +13,8 @@ import (
 const decisionAuthor = "intelligence"
 
 // TellDecisionTx has the account's bot botID go on with text, which tells it what was decided of
-// something it asked for in turn turnID ("" when that is not known): in the turn's thread, or the bot's
-// main chat when that is gone. The turn's goal, when it waits for the owner, goes on with it, as with an
+// something it asked for in turn turnID ("" when that is not known): in the turn's thread, or where
+// messages of Intelligence go when that is gone. The turn's goal, when it waits for the owner, goes on with it, as with an
 // answer of theirs. Otherwise a turn that works in the thread hears it, or a new one is queued. A
 // deleted bot is told nothing.
 func (s *Store) TellDecisionTx(ctx context.Context, tx pgx.Tx, account int64, botID, turnID, text string) error {
@@ -40,7 +40,7 @@ func (s *Store) TellDecisionTx(ctx context.Context, tx pgx.Tx, account int64, bo
 }
 
 // TellAdviceTx delivers primary-bot advice on an open request to the asking bot's thread (the
-// turn's thread when still unarchived, else the bot's main chat), without answering or resuming
+// turn's thread when still unarchived, else where messages of Intelligence go), without answering or resuming
 // any goal waiting on the owner and without recording an owner reply. A deleted bot is told nothing.
 func (s *Store) TellAdviceTx(ctx context.Context, tx pgx.Tx, account int64, botID, turnID, text string) error {
 	b, err := loadBot(ctx, tx, account, botID, true)
@@ -53,10 +53,10 @@ func (s *Store) TellAdviceTx(ctx context.Context, tx pgx.Tx, account int64, botI
 	return tellBotTx(ctx, tx, account, b, turnID, text, s.now())
 }
 
-// tellBotTx posts text, Intelligence's own words, in the thread of b's turn turnID, or b's main chat
-// when that is gone or not known.
+// tellBotTx posts text, Intelligence's own words, in the thread of b's turn turnID, or where messages
+// of Intelligence go (threadFor) when that is gone or not known.
 func tellBotTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, turnID, text string, now time.Time) error {
-	thread := b.DefaultThreadID
+	thread := b.threadFor(OriginSystem)
 	if turnID != "" {
 		err := tx.QueryRow(ctx, `SELECT h.id::text FROM bot_turns t JOIN bot_threads h ON h.id = t.thread_id
 			WHERE t.id = $1::uuid AND t.bot_id = $2::uuid AND h.archived_at IS NULL`, turnID, b.ID).Scan(&thread)
@@ -64,7 +64,8 @@ func tellBotTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, turnID, tex
 			return err
 		}
 	}
-	if _, err := postUserMessage(ctx, tx, account, b, thread, OriginSystem, decisionAuthor, text, "", true, nil, now); err != nil {
+	m := Message{ThreadID: thread, Origin: OriginSystem, Author: decisionAuthor, Body: text}
+	if _, err := postUserMessage(ctx, tx, account, b, m, "", true, nil, now); err != nil {
 		return err
 	}
 	return publish(ctx, tx, account, b.ID)

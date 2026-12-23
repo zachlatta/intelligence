@@ -46,6 +46,7 @@ func (a *app) botRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/bots/{id}/routines/{rid}/test-gate", a.botCaller(bot.ActionBotGateTest, a.testBotGate))
 	mux.HandleFunc("POST /api/bots/{id}/test-gate", a.botCaller(bot.ActionBotGateTestCommand, a.testBotGate))
 	mux.HandleFunc("POST /api/bots/{id}/read", a.write(a.botOwner(a.markBotRead)))
+	mux.HandleFunc("POST /api/bots/{id}/posts/{post}/dismiss", a.write(a.botOwner(a.dismissBotPost)))
 	mux.HandleFunc("POST /api/bots/{id}/goals", a.botCaller(bot.ActionBotMessage, a.createBotGoal))
 	mux.HandleFunc("PATCH /api/bots/{id}/goals/{goalId}", a.botCaller(bot.ActionBotMessage, a.updateBotGoal))
 	mux.HandleFunc("POST /api/bots/{id}/goals/{goalId}/pause", a.botCaller(bot.ActionBotMessage, a.pauseBotGoal))
@@ -73,7 +74,8 @@ type botThreadRequest struct {
 	Title string `json:"title"`
 }
 
-// botMessageRequest is POST /api/bots/{id}/messages; an empty threadId is the default thread.
+// botMessageRequest is POST /api/bots/{id}/messages; with an empty threadId the sender decides: the
+// owner's go to the default thread, and with bots.owner_main all others' to the background one.
 // clientMessageId is the sender's own id for the message: sending it again answers with the
 // message already posted. timeZone is the IANA zone the owner's page is in.
 type botMessageRequest struct {
@@ -81,7 +83,10 @@ type botMessageRequest struct {
 	ThreadID        string `json:"threadId"`
 	ClientMessageID string `json:"clientMessageId,omitempty"`
 	GoalID          string `json:"goalId,omitempty"`    // the goal of that thread whose question it answers
-	NotAnswer       bool   `json:"notAnswer,omitempty"` // it answers none, though a goal waits in that thread
+	NotAnswer       bool   `json:"notAnswer,omitempty"` // it answers none, though a goal waits in that thread or a decision is open
+	PostID          string `json:"postId,omitempty"`    // the owner's: the post in the main chat it answers (bot_owner_posts), else the open decision
+	NoAnswer        bool   `json:"noAnswer,omitempty"`  // an agent's: it wants no answer sent back
+	Urgent          bool   `json:"urgent,omitempty"`    // an agent's: it cannot wait behind the bot's other background work
 	TimeZone        string `json:"timeZone,omitempty"`
 }
 
@@ -300,6 +305,7 @@ func (a *app) postBotMessage(account int64, actor bot.Actor) http.HandlerFunc {
 		}
 		m, created, err := a.bots.Post(r.Context(), account, actor, r.PathValue("id"), bot.NewMessage{
 			ThreadID: req.ThreadID, Text: req.Text, ClientID: req.ClientMessageID, GoalID: req.GoalID, NotAnswer: req.NotAnswer, TimeZone: req.TimeZone,
+			PostID: req.PostID, NoAnswer: req.NoAnswer, Urgent: req.Urgent,
 		})
 		if err != nil {
 			botAnswer(w, err)
@@ -510,6 +516,23 @@ func (a *app) dismissBotTurn(account int64, actor bot.Actor) http.HandlerFunc {
 	}
 }
 
+// dismissBotPost: POST /api/bots/{id}/posts/{post}/dismiss {}: 204; the owner will not answer the post,
+// so the bot's next decision need not wait for it. 409 when it was answered or withdrawn.
+func (a *app) dismissBotPost(account int64, actor bot.Actor) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req struct{}
+		if !decodeBot(w, r, &req) {
+			return
+		}
+		if err := a.bots.DismissPost(r.Context(), account, actor, r.PathValue("id"), r.PathValue("post")); err != nil {
+			botAnswer(w, err)
+			return
+		}
+		a.botEngine.Kick() // the next decision that waits, now
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
 // botTurnReply: POST /api/bot-turns/{id}/reply {"text"}: 201 the bot's message.
 func (a *app) botTurnReply(acct accounts.Account, host string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -564,7 +587,7 @@ func (a *app) botTurnAdvise(acct accounts.Account, host string) http.HandlerFunc
 	}
 }
 
-// botTurnDelegate: POST /api/bot-turns/{id}/delegate {"to", "text", "asGoal"?, "title"?, "criteria"?, "maxRounds"?}:
+// botTurnDelegate: POST /api/bot-turns/{id}/delegate {"to", "text", "asGoal"?, "title"?, "criteria"?, "maxRounds"?, "noAnswer"?, "urgent"?}:
 // 201 the delegated message (or {"message", "goal"} when asGoal is true).
 // Primary bot only, depth-1 guarded and rate-limited.
 func (a *app) botTurnDelegate(acct accounts.Account, host string) http.HandlerFunc {
@@ -576,6 +599,8 @@ func (a *app) botTurnDelegate(acct accounts.Account, host string) http.HandlerFu
 			Title     string `json:"title"`
 			Criteria  string `json:"criteria"`
 			MaxRounds int    `json:"maxRounds"`
+			NoAnswer  bool   `json:"noAnswer"` // send no answer back to the bot that asks
+			Urgent    bool   `json:"urgent"`   // before the target's other background work
 		}
 		if !decodeBot(w, r, &req) {
 			return
@@ -585,6 +610,8 @@ func (a *app) botTurnDelegate(acct accounts.Account, host string) http.HandlerFu
 			Title:     req.Title,
 			Criteria:  req.Criteria,
 			MaxRounds: req.MaxRounds,
+			NoAnswer:  req.NoAnswer,
+			Urgent:    req.Urgent,
 		})
 		if err != nil {
 			botAnswer(w, err)
@@ -618,12 +645,23 @@ func (a *app) botTurnQuiet(acct accounts.Account, host string) http.HandlerFunc 
 	}
 }
 
-// botTurnNotify: POST /api/bot-turns/{id}/notify {"title", "body", "urgency"}: 200
-// {"notified", "eventId"?, "reason"?}.
+// botTurnNotify: POST /api/bot-turns/{id}/notify {"title", "body", "urgency", "reason"?, "about"?, "asked"?}:
+// 200 {"notified", "eventId"?, "reason"?, "postId"?, "postStatus"?}. With bots.owner_main it is a post in the
+// main chat too, from a turn that works elsewhere, and needs its reason. {"withdraw": <post id>} alone takes
+// a post back that needs no answer any more.
 func (a *app) botTurnNotify(acct accounts.Account, host string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req bot.Notice
 		if !decodeBot(w, r, &req) {
+			return
+		}
+		if req.Withdraw != "" {
+			if err := a.bots.WithdrawPost(r.Context(), acct.ID, host, r.PathValue("id"), req.Withdraw); err != nil {
+				botAnswer(w, err)
+				return
+			}
+			a.botEngine.Kick() // the next decision that waits, now
+			botJSON(w, http.StatusOK, bot.Notified{PostID: req.Withdraw, Post: bot.PostWithdrawn})
 			return
 		}
 		n, err := a.bots.Notify(r.Context(), acct.ID, host, r.PathValue("id"), req)

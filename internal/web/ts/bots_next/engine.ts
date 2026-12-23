@@ -9,6 +9,7 @@ import type {
   BotRosterSSEEventMap,
   BotSSEEventMap,
   BotStreamMessage,
+  BotStreamPost,
   BotsNextBoot,
   BotThread,
   BotThreadRequest,
@@ -19,7 +20,7 @@ import { sqlLiteral } from "../bots/logic";
 import { openSSEStream } from "../api/sse";
 import { followBotsBadge } from "../lib/navbadges";
 import { clearOfflineData, subscribeOfflineClear } from "../lib/offline_clear";
-import { applyEvent, emptyThread, hasNewer, hasOlder, lastMessageId, openAt, openEnd, threadCancelTarget, waitingHere, withNewer, withOlder, withWindow, type OutMessage, type ThreadState } from "./chatstate";
+import { applyEvent, emptyThread, hasNewer, hasOlder, lastMessageId, openAt, openDecision, openEnd, openPosts, threadCancelTarget, waitingHere, withNewer, withOlder, withWindow, type OutMessage, type ThreadState } from "./chatstate";
 import { uploadBlob } from "./attachments";
 import { completeBoot } from "./boot";
 import { Haptics } from "./haptics";
@@ -37,16 +38,18 @@ export interface ThreadRow {
   id: string;
   title: string;
   main: boolean;
+  background: boolean; // where a bot whose main chat is only the owner's does the rest of its work
   status: string; // running, queued or "": what its turns are doing
   goal: string; // its live goal, one that waits for an answer first
   asks: boolean; // that one waits
 }
 
-/** GoalRef names a goal that waits for an answer. */
+/** GoalRef names a goal that waits for an answer, or a post in the main chat (post) that can have one. */
 export interface GoalRef {
   id: string;
   threadId: string;
   title: string;
+  post?: boolean;
 }
 
 export interface Toast {
@@ -100,21 +103,33 @@ export interface EngineDeps {
   stale?: boolean; // the page is of an older version: boot has defaults for what it lacked (boot.ts)
 }
 
-/** asks is what a thread's waiting goals ask: another question makes it another string. */
+const postRefs = new WeakMap<BotStreamPost, GoalRef>();
+
+/** postRef names a post, in its thread: the same object each time, as components compare what they read. */
+function postRef(p: BotStreamPost, threadId: string): GoalRef {
+  let ref = postRefs.get(p);
+  if (!ref) postRefs.set(p, (ref = { id: p.id, threadId, title: p.title, post: true }));
+  return ref;
+}
+
+/** asks is what a thread's waiting goals and open decision ask: another question makes it another string. */
 function asks(t: ThreadState | undefined, threadId: string): string {
-  return JSON.stringify(waitingHere(t, threadId).map((g) => [g.id, g.question]));
+  const post = openDecision(t);
+  return JSON.stringify([...waitingHere(t, threadId).map((g) => [g.id, g.question]), ...(post ? [[post.id, post.title]] : [])]);
 }
 
 /**
  * answerTo is the goal that a message sent in the thread now answers: the one picked, else the last
- * that asked there, else none, also once the reader has declined to answer what is asked.
+ * that asked there, else the main chat's open decision, else none, also once the reader has declined to
+ * answer what is asked. A post is answered in the same way.
  */
 export function answerTo(s: AppState, threadId: string): GoalRef | null {
   const t = s.threads[threadId];
-  const sent = new Set(s.outbox.filter((m) => m.threadId === threadId && m.status !== "failed").map((m) => m.goalId));
-  const waits = waitingHere(t, threadId).filter((g) => !sent.has(g.id));
+  const sent = new Set(s.outbox.filter((m) => m.threadId === threadId && m.status !== "failed").map((m) => m.postId ?? m.goalId));
+  const post = openDecision(t);
+  const waits: GoalRef[] = [...waitingHere(t, threadId), ...(post ? [postRef(post, threadId)] : [])].filter((g) => !sent.has(g.id));
   const picked = s.answering[threadId];
-  if (picked && !sent.has(picked.id) && (!t?.ready || waits.some((g) => g.id === picked.id))) return picked;
+  if (picked && !sent.has(picked.id) && (!t?.ready || waits.some((g) => g.id === picked.id) || (picked.post && openPosts(t).some((p) => p.id === picked.id)))) return picked;
   const d = s.declined[threadId];
   return d === "" || d === asks(t, threadId) ? null : (waits[0] ?? null);
 }
@@ -862,12 +877,12 @@ export class Engine {
     const goal = answerTo(s, threadId);
     const { [threadId]: _, ...answering } = s.answering;
     this.store.set({ answering });
-    return this.outbox.send(botId, threadId, text, files, goal ? { goalId: goal.id } : threadId in s.declined ? { notAnswer: true } : {}, opts);
+    return this.outbox.send(botId, threadId, text, files, goal?.post ? { postId: goal.id } : goal ? { goalId: goal.id } : threadId in s.declined ? { notAnswer: true } : {}, opts);
   }
 
-  /** answer opens a waiting goal's thread, whose box then answers it. */
+  /** answer opens the thread of a waiting goal, or of a post, whose box then answers it. */
   answer(b: BotRosterRow, g: GoalRef): void {
-    this.answering(g.threadId, { id: g.id, threadId: g.threadId, title: g.title });
+    this.answering(g.threadId, { id: g.id, threadId: g.threadId, title: g.title, ...(g.post && { post: true }) });
     this.router.go({ bot: Engine.refOf(b), thread: g.threadId === b.defaultThreadId ? "" : g.threadId });
   }
 
@@ -876,6 +891,18 @@ export class Engine {
     const { roster, threads } = this.store.get();
     const row = roster.find((b) => b.id === botId)?.waiting;
     return row?.id === goalId ? row : Object.values(threads).flatMap((t) => t.bot?.goals ?? []).find((g) => g.id === goalId && g.status === "needs_input");
+  }
+
+  /** post is one of a main chat's posts that can be answered. */
+  post(threadId: string, postId: string): GoalRef | undefined {
+    const p = openPosts(this.store.get().threads[threadId]).find((x) => x.id === postId);
+    return p && postRef(p, threadId);
+  }
+
+  /** dismissPost closes a decision the reader will not answer: the bot's next one need not wait for it. */
+  dismissPost(botId: string, postId: string): Promise<boolean> {
+    return this.attempt(() => fetchJSON("POST", `/api/bots/${encodeURIComponent(botId)}/posts/${encodeURIComponent(postId)}/dismiss`, {},
+      { redirectOnUnauthorized: true }));
   }
 
   /** answering picks the goal the thread's box answers. */
@@ -1070,22 +1097,22 @@ function newRow(b: Bot): BotRosterRow {
 
 /**
  * threadsQuery lists a bot's threads, with what each one's turns and goals are doing: the main one,
- * the 99 last active, and the one shown however old, as a goal's link may name it.
+ * the background one, the 98 last active, and the one shown however old, as a goal's link may name it.
  */
 export function threadsQuery(botId: string, shown: string): string {
   return `SELECT th.id::text, th.title, th.is_default,
 (SELECT CASE WHEN bool_or(t.status IN ('starting', 'running')) THEN 'running' WHEN bool_or(t.status = 'queued') THEN 'queued' ELSE '' END
   FROM bot_turns t WHERE t.thread_id = th.id AND t.status IN ('queued', 'starting', 'running')),
 coalesce((SELECT g.title FROM bot_goals g WHERE g.thread_id = th.id AND g.status IN ('active', 'auditing', 'needs_input') ORDER BY g.status = 'needs_input' DESC, g.updated_at DESC LIMIT 1), ''),
-EXISTS (SELECT 1 FROM bot_goals g WHERE g.thread_id = th.id AND g.status = 'needs_input')
+EXISTS (SELECT 1 FROM bot_goals g WHERE g.thread_id = th.id AND g.status = 'needs_input'), th.is_background
 FROM bot_threads th WHERE th.bot_id = ${sqlLiteral(botId)}::uuid AND th.archived_at IS NULL AND (th.id::text = ${sqlLiteral(shown)} OR th.id IN (
-  SELECT id FROM bot_threads WHERE bot_id = ${sqlLiteral(botId)}::uuid AND archived_at IS NULL ORDER BY is_default DESC, coalesce(last_message_at, created_at) DESC LIMIT 100))
-ORDER BY th.is_default DESC, coalesce(th.last_message_at, th.created_at) DESC`;
+  SELECT id FROM bot_threads WHERE bot_id = ${sqlLiteral(botId)}::uuid AND archived_at IS NULL ORDER BY is_default DESC, is_background DESC, coalesce(last_message_at, created_at) DESC LIMIT 100))
+ORDER BY th.is_default DESC, th.is_background DESC, coalesce(th.last_message_at, th.created_at) DESC`;
 }
 
 function threadRow(r: unknown[]): ThreadRow {
   const yes = (v: unknown): boolean => v === true || v === "true" || v === "t";
-  return { id: String(r[0]), title: String(r[1] ?? ""), main: yes(r[2]), status: String(r[3] ?? ""), goal: String(r[4] ?? ""), asks: yes(r[5]) };
+  return { id: String(r[0]), title: String(r[1] ?? ""), main: yes(r[2]), status: String(r[3] ?? ""), goal: String(r[4] ?? ""), asks: yes(r[5]), background: yes(r[6]) };
 }
 
 /** threadName is a thread's title, "Main" for the untitled main one, else "Thread" and its id's start. */

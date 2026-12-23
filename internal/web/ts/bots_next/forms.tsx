@@ -14,7 +14,7 @@ export function formValues(form: HTMLFormElement, template = ""): BotFormValues 
   const d = new FormData(form);
   const v = (name: string): string => String(d.get(name) ?? "");
   return {
-    name: v("name"), emoji: v("emoji"), slug: v("slug"), role: v("role"), template, primary: d.has("primary"), modelGroup: v("modelGroup"),
+    name: v("name"), emoji: v("emoji"), slug: v("slug"), role: v("role"), template, primary: d.has("primary"), ownerMain: d.has("ownerMain"), modelGroup: v("modelGroup"),
     bgModelGroup: v("bgModelGroup"), preferModel: v("useFirst") === "model", bgPreferModel: v("bgUseFirst") === "model", model: v("model"), thinking: v("thinking"), bgModel: v("bgModel"), bgThinking: v("bgThinking"),
     runtime: v("runtime"), host: v("host"), notifyPolicy: v("notifyPolicy"), quietStart: v("quietStart"), quietEnd: v("quietEnd"),
     quietTz: v("quietTz"), repo: v("repo"), repoUrl: v("repoUrl"),
@@ -169,7 +169,7 @@ export function Settings({ bot }: { bot: BotRosterRow }): ReactNode {
   const now: Defaults = {
     name: at(0), emoji: at(1), role: at(2), primary: r[3] === true, modelGroup: at(4), bgModelGroup: at(5), model: both(at(6), at(7)), thinking: at(8),
     bgModel: both(at(9), at(10)), bgThinking: at(11), runtime: at(12), host: at(13), notifyPolicy: at(14), quietStart: at(15), quietEnd: at(16),
-    quietTz: at(17), repo: at(18), repoUrl: at(19), preferModel: r[20] === true, bgPreferModel: r[21] === true,
+    quietTz: at(17), repo: at(18), repoUrl: at(19), preferModel: r[20] === true, bgPreferModel: r[21] === true, ownerMain: r[22] === true,
   };
   return <SettingsForm bot={bot} now={now} />;
 }
@@ -195,6 +195,7 @@ function SettingsForm({ bot, now }: { bot: BotRosterRow; now: Defaults }): React
       </div>
       <Field label="Role"><textarea name="role" rows={3} maxLength={2000} className="min-h-0" defaultValue={now.role} /></Field>
       <label className="check"><input type="checkbox" name="primary" defaultChecked={now.primary} onChange={() => engine.haptics.play("tick")} /> Primary bot (Chief of Staff; pinned first and knows your live bot roster)</label>
+      <label className="check"><input type="checkbox" name="ownerMain" defaultChecked={now.ownerMain} onChange={() => engine.haptics.play("tick")} /> Only you and the bot in the main chat (it does its other work in the background, and posts here when it needs you)</label>
       <ModelFields now={now} />
       <div className="flex flex-wrap gap-2">
         <button className="btn primary" type="submit" disabled={bot.archived}>Save settings</button>

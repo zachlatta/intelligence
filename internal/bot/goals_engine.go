@@ -135,17 +135,17 @@ func postGoalNoticeMessageTx(ctx context.Context, tx pgx.Tx, account int64, g Go
 	return err
 }
 
-// goalNoteTx tells the bot's main chat, in one line that links to goal g's thread, what became of
-// it: what ("Started", "Finished", ...) and detail. A goal working in the main chat needs none.
+// goalNoteTx tells the bot's main chat, or with OwnerMain its background thread, in one line that links to
+// goal g's thread, what became of it: what ("Started", "Finished", ...) and detail. A goal working there needs none.
 func goalNoteTx(ctx context.Context, tx pgx.Tx, b Bot, g Goal, what, detail string, now time.Time) error {
-	if g.ThreadID == b.DefaultThreadID {
+	if g.ThreadID == b.DefaultThreadID || g.ThreadID == b.workThread() {
 		return nil
 	}
 	body := fmt.Sprintf("%s goal [%s](%s)", what, linkText(g.Title), threadURL(b, g.ThreadID))
 	if detail = oneLineText(detail); detail != "" {
 		body += ": " + clipText(detail, maxGoalNoteRunes)
 	}
-	g.ThreadID = b.DefaultThreadID
+	g.ThreadID = b.workThread()
 	return postGoalNoticeMessageTx(ctx, tx, b.Account, g, "", body, now)
 }
 
@@ -471,7 +471,13 @@ func (e *Engine) settleGoalTurnTx(ctx context.Context, tx pgx.Tx, account int64,
 		if err := goalNoteTx(ctx, tx, b, g, "Finished", cpSummary, now); err != nil {
 			return false, nil, false, err
 		}
-		if err := alertOwner(b.Name+": goal completed", fmt.Sprintf("%s — %s", g.Title, oneLineText(clipText(cpSummary, 240)))); err != nil {
+		told, p, err := goalOutcomeTx(ctx, tx, b, t, g, cpSummary, now)
+		if err != nil {
+			return false, nil, false, err
+		}
+		if told {
+			pushes = addPending(pushes, p)
+		} else if err := alertOwner(b.Name+": goal completed", fmt.Sprintf("%s — %s", g.Title, oneLineText(clipText(cpSummary, 240)))); err != nil {
 			return false, nil, false, err
 		}
 		promoted, err := promoteNextGoalTx(ctx, tx, account, g.BotID, now)
@@ -496,6 +502,13 @@ func (e *Engine) settleGoalTurnTx(ctx context.Context, tx pgx.Tx, account int64,
 			if err := postGoalNoticeMessageTx(ctx, tx, account, g, t.ID, msg, now); err != nil {
 				return false, nil, false, err
 			}
+		}
+		if b.OwnerMain && g.ThreadID != b.DefaultThreadID {
+			p, err := goalAsksTx(ctx, tx, b, t, g, blocked, now)
+			if err != nil {
+				return false, nil, false, err
+			}
+			return true, addPending(pushes, p), false, publish(ctx, tx, account, g.BotID)
 		}
 		if err := goalNoteTx(ctx, tx, b, g, "Needs your input on", blocked, now); err != nil {
 			return false, nil, false, err

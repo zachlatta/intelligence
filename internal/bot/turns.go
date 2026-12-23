@@ -74,17 +74,23 @@ type Turn struct {
 	// the failed provider/model route avoided when the bot uses a model group.
 	RetryOfTurnID *string `json:"retryOfTurnId,omitempty"`
 	ExcludeModel  string  `json:"excludeModel,omitempty"`
+	// FromOwner: it has a message of the owner's. AskedMessageID is the owner's message it answers or
+	// works for (0: none), and Reports that it hears the outcome of that (sides.go).
+	FromOwner      bool  `json:"fromOwner,omitempty"`
+	AskedMessageID int64 `json:"askedMessageId,omitempty"`
+	Reports        bool  `json:"reports,omitempty"`
 }
 
 const turnColumns = `id::text, account_id, bot_id::text, thread_id::text, kind, model_class, routine_id::text, goal_id::text, goal_round, goal_phase, status, outcome, replied,
 	notify_count, host, provider, model, agent_id, summary, error, created_at, started_at, finished_at,
-	start_failures, start_retry_at, start_failed, start_uncertain, retry_of_turn_id::text, exclude_model`
+	start_failures, start_retry_at, start_failed, start_uncertain, retry_of_turn_id::text, exclude_model,
+	from_owner, coalesce(asked_message_id, 0), reports`
 
 func scanTurn(row pgx.Row) (Turn, error) {
 	var t Turn
 	err := row.Scan(&t.ID, &t.Account, &t.BotID, &t.ThreadID, &t.Kind, &t.ModelClass, &t.RoutineID, &t.GoalID, &t.GoalRound, &t.GoalPhase, &t.Status, &t.Outcome, &t.Replied,
 		&t.NotifyCount, &t.Host, &t.Provider, &t.Model, &t.AgentID, &t.Summary, &t.Error, &t.CreatedAt, &t.StartedAt, &t.FinishedAt,
-		&t.StartFailures, &t.StartRetryAt, &t.StartFailed, &t.StartUncertain, &t.RetryOfTurnID, &t.ExcludeModel)
+		&t.StartFailures, &t.StartRetryAt, &t.StartFailed, &t.StartUncertain, &t.RetryOfTurnID, &t.ExcludeModel, &t.FromOwner, &t.AskedMessageID, &t.Reports)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return t, ErrNotFound
 	}
@@ -369,6 +375,12 @@ type Notice struct {
 	Title   string `json:"title"`
 	Body    string `json:"body"`
 	Urgency string `json:"urgency"`
+
+	// With OwnerMain it is a post in the main chat too, from a turn that works elsewhere (turnPostTx).
+	Reason   string  `json:"reason"`   // decision, asked or urgent: why it needs the owner
+	About    []int64 `json:"about"`    // the messages it is about; the turn's newest when none
+	Asked    int64   `json:"asked"`    // the owner's message it is the outcome of; the turn's own when 0
+	Withdraw string  `json:"withdraw"` // a post of the bot's it needs answered no more (WithdrawPost), and nothing else
 }
 
 // Notified is what became of a notice: delivered (a notification_events row, and a Web Push)
@@ -377,6 +389,8 @@ type Notified struct {
 	Notified bool   `json:"notified"`
 	EventID  int64  `json:"eventId,omitempty"`
 	Reason   string `json:"reason,omitempty"`
+	PostID   string `json:"postId,omitempty"`     // the post in the main chat (bot_owner_posts)
+	Post     string `json:"postStatus,omitempty"` // posted, or waiting: a decision behind an open one
 }
 
 // passes: all lets everything through, important drops low, urgent_only keeps urgent, none nothing.
@@ -395,7 +409,9 @@ func passes(policy, urgency string) bool {
 // Notify tells the account's owner what the turn host is running asks: a notification_events
 // row (kind bot_alert, conversation bot-<bot id>, link /bots/<slug>) and a Web Push, unless the
 // bot's notify policy or quiet hours hold it back. A turn sends at most one ordinary notice and
-// one urgent notice (never refusing urgent because an ordinary notice was already sent).
+// one urgent notice (never refusing urgent because an ordinary notice was already sent). From a turn
+// beside the main chat of a bot with OwnerMain it is a post there too, which says why it needs the owner
+// (Notice.Reason), and the notice links to the post. A decision that waits behind an open one is told of when posted.
 func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, n Notice) (Notified, error) {
 	title, err := oneLine("title", n.Title, maxNoticeTitle, true)
 	if err != nil {
@@ -405,7 +421,18 @@ func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, 
 	if len([]rune(body)) > maxNoticeBodyRune || !utf8Valid(body) {
 		return Notified{}, bad("the body is longer than %d characters", maxNoticeBodyRune)
 	}
-	urgency := strings.TrimSpace(n.Urgency)
+	urgency, reason := strings.TrimSpace(n.Urgency), strings.TrimSpace(n.Reason)
+	switch reason {
+	case "", ReasonDecision, ReasonAsked, ReasonUrgent:
+	default:
+		return Notified{}, bad("give %s, not %q", reasonsHelp, reason)
+	}
+	if reason == "" && urgency == UrgencyUrgent {
+		reason = ReasonUrgent
+	}
+	if reason == ReasonUrgent && urgency == "" {
+		urgency = UrgencyUrgent
+	}
 	if urgency == "" {
 		urgency = UrgencyNormal
 	}
@@ -440,6 +467,25 @@ func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, 
 		if b, err = loadBot(ctx, tx, account, t.BotID, false); err != nil {
 			return err
 		}
+		thread, msgID := t.ThreadID, int64(0)
+		if b.OwnerMain && t.ThreadID != b.DefaultThreadID {
+			p, err := turnPostTx(ctx, tx, b, *t, Notice{Title: title, Body: body, Urgency: urgency, Reason: reason, About: n.About, Asked: n.Asked}, now)
+			if err != nil {
+				return err
+			}
+			out.PostID, out.Post = p.ID, p.Status
+			thread, msgID = b.DefaultThreadID, p.Message
+			if err := publish(ctx, tx, account, b.ID); err != nil {
+				return err
+			}
+			if p.Status == PostWaiting {
+				out.Reason = "an earlier decision is still open: this one is posted, and told, once that is answered"
+				return nil
+			}
+		}
+		if msgID == 0 {
+			msgID = turnMessageIDTx(ctx, tx, t.ID)
+		}
 		var quiet QuietHours
 		_ = json.Unmarshal(b.QuietHours, &quiet)
 		switch {
@@ -452,7 +498,7 @@ func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, 
 		}
 		formattedTitle = clipText(noticeTitle(b.Name, title), maxNoticeTitle)
 		formattedBody = clipText(webpush.PlainText(body), maxNoticeBodyRune)
-		noticeURL = messageURL(b, t.ThreadID, turnMessageIDTx(ctx, tx, t.ID))
+		noticeURL = messageURL(b, thread, msgID)
 		id, err := webpush.RecordEvent(ctx, tx, account, webpush.NotificationEvent{
 			Kind: "bot_alert", ConversationID: "bot-" + b.ID, ConversationTitle: b.Name,
 			Title: formattedTitle, Body: formattedBody, URL: noticeURL, Tag: "bot-" + b.ID,
@@ -461,7 +507,7 @@ func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, 
 		if err != nil {
 			return err
 		}
-		out = Notified{Notified: true, EventID: id}
+		out.Notified, out.EventID = true, id
 		_, err = tx.Exec(ctx, `UPDATE bot_turns
 			SET notify_count = notify_count + 1,
 			    urgent_notified = urgent_notified OR $2,
@@ -544,6 +590,8 @@ type DelegateOptions struct {
 	Title     string
 	Criteria  string
 	MaxRounds int
+	NoAnswer  bool // it wants no answer sent back
+	Urgent    bool // it cannot wait behind the bot's other background work
 }
 
 // DelegateResult is what DelegateWithOptions returns: the posted message and, when AsGoal is true,
@@ -553,8 +601,8 @@ type DelegateResult struct {
 	Goal    *Goal   `json:"goal,omitempty"`
 }
 
-// Delegate posts text from an active turn of the account's primary bot to another live bot's
-// default thread (origin_class = 'bot'), queuing or steering a turn on the target bot.
+// Delegate posts text from an active turn of the account's primary bot to another live bot, in its
+// background thread or main chat (threadFor; origin_class = 'bot'), queuing or steering a turn on the target bot.
 func (s *Store) Delegate(ctx context.Context, account int64, host, turnID, targetRef, text string) (Message, error) {
 	res, err := s.DelegateWithOptions(ctx, account, host, turnID, targetRef, text, DelegateOptions{})
 	return res.Message, err
@@ -610,25 +658,23 @@ func (s *Store) DelegateWithOptions(ctx context.Context, account int64, host, tu
 				CreatedBy:      GoalCreatedByDelegate,
 				CreatedByBotID: src.ID,
 				SourceTurnID:   t.ID,
+				asked:          t.AskedMessageID,
 				opened:         true,
 			}, author, now)
 			if err != nil {
 				return err
 			}
 			// the request opens the goal's thread
-			msg := Message{BotID: dst.ID, ThreadID: g.ThreadID, Role: "user", Origin: OriginBot, Author: author, Body: text, CreatedAt: now}
-			if err := tx.QueryRow(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
-				VALUES ($1, $2, $3, 'user', $4, $5, $6, $7) RETURNING id`,
-				account, dst.ID, g.ThreadID, OriginBot, author, text, now).Scan(&msg.ID); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(ctx, `UPDATE bot_threads SET last_message_at = $2 WHERE id = $1`, g.ThreadID, now); err != nil {
+			msg := Message{BotID: dst.ID, ThreadID: g.ThreadID, Role: "user", Origin: OriginBot, Author: author, Body: text, CreatedAt: now,
+				askedID: t.AskedMessageID, fromTurn: t.ID, noAnswer: opts.NoAnswer}
+			if err := insertUserMessageTx(ctx, tx, account, &msg); err != nil {
 				return err
 			}
 			res = DelegateResult{Message: msg, Goal: &g}
 			return publish(ctx, tx, account, dst.ID)
 		}
-		msg, err := postUserMessage(ctx, tx, account, dst, dst.DefaultThreadID, OriginBot, author, text, "", false, nil, now)
+		msg, err := postUserMessage(ctx, tx, account, dst, Message{ThreadID: dst.threadFor(OriginBot), Origin: OriginBot, Author: author, Body: text,
+			askedID: t.AskedMessageID, fromTurn: t.ID, noAnswer: opts.NoAnswer, urgent: opts.Urgent}, "", false, nil, now)
 		if err != nil {
 			return err
 		}

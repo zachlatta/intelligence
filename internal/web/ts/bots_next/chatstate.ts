@@ -7,6 +7,7 @@ import type {
   BotStreamActivity,
   BotStreamGoal,
   BotStreamMessage,
+  BotStreamPost,
   BotStreamStart,
   BotStreamState,
   BotStreamStep,
@@ -182,7 +183,7 @@ export function applyEvent<K extends keyof BotSSEEventMap>(t: ThreadState, threa
       return { ...t, starts: (data as BotSSEEventMap["starts"]).starts };
     case "history": {
       const { firstId, lastId, unreadId, latestId } = data as BotSSEEventMap["history"];
-      return { ...t, firstId, lastId: Math.max(t.lastId, lastId ?? 0), unreadId, latestId: Math.max(t.latestId, latestId ?? 0) };
+      return { ...t, firstId, lastId: Math.max(t.lastId, lastId ?? 0), unreadId, latestId: latestId || t.latestId };
     }
     case "message": {
       const m = data as BotSSEEventMap["message"];
@@ -209,16 +210,27 @@ export function applyEvent<K extends keyof BotSSEEventMap>(t: ThreadState, threa
 
 /**
  * threadGoals are the bot's live goals that work in this thread, those that wait for an answer first.
- * The main chat also has the ones that wait in other threads: that is where their owner looks.
+ * The main chat also has the ones that wait in other threads: that is where their owner looks. One whose
+ * question is a post there is not said twice.
  */
 export function threadGoals(t: ThreadState, threadId: string, main = false): BotStreamGoal[] {
-  const goals = (t.bot?.goals ?? []).filter((g) => g.threadId === threadId || (main && g.status === "needs_input"));
+  const goals = (t.bot?.goals ?? []).filter((g) => g.threadId === threadId || (main && g.status === "needs_input" && !g.posted));
   return [...goals.filter((g) => g.status === "needs_input"), ...goals.filter((g) => g.status !== "needs_input")];
 }
 
 /** waitingHere are the goals that wait for an answer in this thread, the last to ask first. */
 export function waitingHere(t: ThreadState | undefined, threadId: string): BotStreamGoal[] {
   return (t?.bot?.goals ?? []).filter((g) => g.threadId === threadId && g.status === "needs_input");
+}
+
+/** openPosts are the posts of the main chat that can be answered. */
+export function openPosts(t: ThreadState | undefined): BotStreamPost[] {
+  return (t?.bot?.posts ?? []).filter((p) => p.status === "posted");
+}
+
+/** openDecision is the one that an ordinary message in the main chat answers. */
+export function openDecision(t: ThreadState | undefined): BotStreamPost | undefined {
+  return t?.bot?.ownerMain ? openPosts(t).find((p) => p.reason === "decision") : undefined;
 }
 
 /**
@@ -256,12 +268,13 @@ export interface OutMessage {
   expired?: boolean; // waited over 12 hours: ask before sending
   notSaved?: boolean; // browser storage is full even after dropping the offline cache
   goalId?: string; // the goal it answers
+  postId?: string; // the post in the main chat it answers
   notAnswer?: boolean; // it answers none, though one waits in its thread
 }
 
 /** ChatItem is one row of a chat, with the key that keeps its place on the page. */
 export type ChatItem =
-  | { kind: "message"; key: string; message: BotStreamMessage; steps: BotStreamStep[]; agentUrl: string; startedAt?: string; start?: BotStreamStart; next?: boolean }
+  | { kind: "message"; key: string; message: BotStreamMessage; steps: BotStreamStep[]; agentUrl: string; startedAt?: string; start?: BotStreamStart; next?: boolean; post?: BotStreamPost }
   | { kind: "out"; key: string; out: OutMessage }
   | { kind: "live"; key: string; turn: BotStreamTurn; activity: BotStreamActivity | null; to: string }
   | { kind: "failed"; key: string; turn: BotStreamTurn }
@@ -412,6 +425,7 @@ export function chatItems(t: ThreadState, outbox: OutMessage[]): ChatItem[] {
   }
   const replied = new Set(t.messages.filter((m) => m.role !== "user" && m.turnId).map((m) => m.turnId));
   const starts = new Map(t.starts.map((s) => [s.turnId, s]));
+  const posts = new Map((t.bot?.posts ?? []).map((p) => [p.id, p])); // as they are now
   const working = t.turns.some((x) => RUNNING.has(x.status));
   const notices = t.starts.filter((s) => s.kind !== "message" && !asked.has(s.turnId))
     .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
@@ -431,8 +445,9 @@ export function chatItems(t: ThreadState, outbox: OutMessage[]): ChatItem[] {
     if (reply) replies.set(m.turnId, (replies.get(m.turnId) ?? 0) + 1);
     const turn = turns.get(m.turnId);
     const start = asked.get(m.turnId) === m.id ? starts.get(m.turnId) : undefined;
+    const post = m.post && (posts.get(m.post.id) ?? m.post);
     items.push({ kind: "message", key, message: m, steps: first ? (t.posted[m.turnId]?.steps ?? []) : [], agentUrl: m.role === "bot" ? (turn?.agentUrl ?? "") : "",
-      ...(first && turn?.startedAt && { startedAt: turn.startedAt }), ...(start && { start }), ...(!t.windowed && m.role === "user" && working && turn?.status === "queued" && !start && { next: true }) });
+      ...(first && turn?.startedAt && { startedAt: turn.startedAt }), ...(start && { start }), ...(post && { post }), ...(!t.windowed && m.role === "user" && working && turn?.status === "queued" && !start && { next: true }) });
     if (turn?.status === "failed" && !starts.has(turn.id) && !replied.has(turn.id) && lastOfTurn.get(turn.id) === m.id) items.push({ kind: "failed", key: `failed-${turn.id}`, turn });
   };
   for (const m of read) {

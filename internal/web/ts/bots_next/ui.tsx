@@ -103,8 +103,27 @@ export function Link(props: { to: Partial<Route>; children: ReactNode; className
   );
 }
 
+/** Chat is the chat a row of it is in. */
+export interface Chat {
+  bot: BotRosterRow;
+  threadId: string;
+}
+
+/** MessageLink goes to one of the bot's messages, in its thread, also when it is on the page already. */
+export function MessageLink({ chat, to, children, className }: { chat: Chat; to: { id: number; threadId: string }; children: ReactNode; className?: string }): ReactNode {
+  const engine = useEngine();
+  const { bot } = chat;
+  const at = useApp((s) => s.route);
+  const route = { bot: Engine.refOf(bot), thread: to.threadId === bot.defaultThreadId ? "" : to.threadId, message: to.id };
+  return (
+    <Link to={route} onGo={() => {
+      if (at.bot === route.bot && at.thread === route.thread && at.message === to.id) engine.jumpToMessage(bot.id, to.threadId, to.id);
+    }} className={className}>{children}</Link>
+  );
+}
+
 /** AnswerButton opens the thread of a goal that waits, its box ready to answer. */
-export function AnswerButton({ bot, goal, className }: { bot: BotRosterRow; goal: GoalRef; className?: string }): ReactNode {
+export function AnswerButton({ bot, goal, className, label = "Answer", quiet = false }: { bot: BotRosterRow; goal: GoalRef; className?: string; label?: string; quiet?: boolean }): ReactNode {
   const engine = useEngine();
   const answer = (): void => {
     // within the tap itself: a phone opens its keyboard only for a box focused there
@@ -112,8 +131,8 @@ export function AnswerButton({ bot, goal, className }: { bot: BotRosterRow; goal
     window.dispatchEvent(new CustomEvent("bots-next:answer", { detail: { threadId: goal.threadId } }));
   };
   return (
-    <button type="button" data-answer={goal.id} aria-label={`Answer: ${goal.title}`} onClick={answer}
-      className={cx("tap shrink-0 rounded-full border border-solid border-accent bg-accent px-3.5 py-1 text-[13px] font-semibold text-on-accent", className)}>Answer</button>
+    <button type="button" data-answer={goal.id} aria-label={`${label}: ${goal.title}`} onClick={answer}
+      className={cx("tap shrink-0 rounded-full border border-solid px-3.5 py-1 text-[13px] font-semibold", quiet ? "border-line-strong text-fg hover:bg-raised" : "border-accent bg-accent text-on-accent", className)}>{label}</button>
   );
 }
 

@@ -298,7 +298,8 @@ func (s *Store) WakeAdviceTx(ctx context.Context, tx pgx.Tx, account int64, botI
 	} else if err != nil {
 		return err
 	}
-	if _, err := postUserMessage(ctx, tx, account, b, threadID, OriginSystem, decisionAuthor, text, "", true, nil, now); err != nil {
+	m := Message{ThreadID: threadID, Origin: OriginSystem, Author: decisionAuthor, Body: text}
+	if _, err := postUserMessage(ctx, tx, account, b, m, "", true, nil, now); err != nil {
 		return err
 	}
 	return publish(ctx, tx, account, b.ID)

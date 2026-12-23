@@ -242,6 +242,7 @@ export interface BotPatch {
   repoUrl?: string | null;
   notifyPolicy?: string | null;
   maxTurns?: number | null;
+  ownerMain?: boolean | null;
   quietHours?: BotQuietHours | null;
 }
 
@@ -272,6 +273,8 @@ export interface Bot {
   repoUrl: string;
   notifyPolicy: string;
   maxTurns: number;
+  ownerMain: boolean;
+  backgroundThreadId?: string;
   quietHours: unknown;
   createdBy: string;
   createdByAgentTokenId?: string | null;
@@ -326,6 +329,7 @@ export interface BotRoutineSpec {
   overlapPolicy?: string | null;
   modelClass?: string | null;
   maxConsecutiveFailures?: number | null;
+  postsToMain?: boolean | null;
   status?: string | null;
 }
 
@@ -344,6 +348,7 @@ export interface BotRoutine {
   modelClass: string;
   maxConsecutiveFailures: number;
   consecutiveFailures: number;
+  postsToMain: boolean;
   status: string;
   statusReason: string;
   nextAt?: string;
@@ -361,6 +366,9 @@ export interface BotMessageRequest {
   clientMessageId?: string;
   goalId?: string;
   notAnswer?: boolean;
+  postId?: string;
+  noAnswer?: boolean;
+  urgent?: boolean;
   timeZone?: string;
 }
 
@@ -499,6 +507,33 @@ export interface BotStreamState {
   goals?: BotStreamGoal[];
   openGoals: number;
   workingThreads: string[];
+  ownerMain?: boolean;
+  background?: BotStreamBackground | null;
+  posts?: BotStreamPost[];
+}
+
+export interface BotStreamPost {
+  id: string;
+  messageId: number;
+  reason: string;
+  status: string;
+  title: string;
+  about: BotStreamRef[];
+  asked?: BotStreamRef | null;
+  answerId?: number;
+}
+
+export interface BotStreamRef {
+  id: number;
+  threadId: string;
+  text: string;
+}
+
+export interface BotStreamBackground {
+  threadId: string;
+  working: number;
+  queued: number;
+  doing: string;
 }
 
 export interface BotStreamGoal {
@@ -513,6 +548,7 @@ export interface BotStreamGoal {
   lastProgress: string;
   blockedReason: string;
   question: string;
+  posted?: boolean;
 }
 
 export interface BotGoal {
@@ -569,6 +605,8 @@ export interface BotStreamMessage {
   clientMessageId?: string;
   betweenBots?: boolean;
   about?: string;
+  post?: BotStreamPost | null;
+  copyOf?: BotStreamRef | null;
   waitedUntil?: string | null;
   cards?: BotStreamCard[];
   createdAt: string;

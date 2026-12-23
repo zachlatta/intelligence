@@ -2,7 +2,7 @@
 // on the page, hidden, so going back to one is instant and its MCP Apps keep running.
 
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import type { BotRosterRow, BotStreamGoal } from "../api/types.gen";
+import type { BotRosterRow, BotStreamBackground, BotStreamGoal } from "../api/types.gen";
 import { chatItems, isOpen, type FoldItem, emptyThread, hasNewer, hasOlder, lastMessageId, threadGoals, threadStatus } from "./chatstate";
 import { Composer } from "./composer";
 import { Engine, threadName } from "./engine";
@@ -199,11 +199,14 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
   }, [engine]);
   const paused = bot?.status === "paused";
   const retry = useCallback((turnId: string) => engine.retryTurn(botId, turnId, paused), [engine, botId, paused]);
+  const chat = useMemo(() => bot && { bot, threadId }, [bot, threadId]);
   const retryLabel = bot?.archived ? "" : paused ? "Resume and retry" : "Retry";
   const sendFromCard = useCallback((text: string) => engine.send(botId, threadId, text, []), [engine, botId, threadId]);
 
-  if (!bot) return null;
-  const goals = threadGoals(thread, threadId, threadId === bot.defaultThreadId);
+  if (!bot || !chat) return null;
+  const main = threadId === bot.defaultThreadId;
+  const goals = threadGoals(thread, threadId, main);
+  const background = thread.bot?.ownerMain && !offlineSnapshot ? thread.bot.background : undefined;
   return (
     <section aria-label={`Chat with ${bot.name}`} data-pane={threadId} data-shown={shown || undefined} inert={!shown}
       className={cx("absolute inset-0 flex min-w-0 flex-col bg-bg", !shown && "invisible")}>
@@ -212,6 +215,12 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
       {!offlineSnapshot && goals.length > 0 && (
         <GoalStrips bot={bot} goals={goals} threadId={threadId} />
       )}
+      {background && (main ? background.working + background.queued > 0 && <BackgroundLine bot={bot} background={background} />
+        : threadId === background.threadId && (
+          <Link to={{ bot: Engine.refOf(bot) }} className={ASIDE}>
+            <span className="min-w-0 flex-1 truncate">Its work for others and on its own</span><span className="shrink-0 font-medium text-fg-2">Main chat</span>
+          </Link>
+        ))}
       {bot.archived ? <Banner>This bot is archived: its history stays readable, and it takes no more turns.</Banner>
         : bot.status === "paused" && <Banner>This bot is paused: messages wait until you resume it in Settings.</Banner>}
       <div className="relative min-h-0 flex-1">
@@ -221,12 +230,12 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
             {items.map((item) => (
               <Fragment key={item.key}>
                 {item.key === newAt && <NewLine />}
-                {item.kind !== "fold" ? <Row item={item} highlighted={item.kind === "message" && highlighted === item.message.id} send={sendFromCard} retry={retry} retryLabel={retryLabel} /> : (
+                {item.kind !== "fold" ? <Row chat={chat} item={item} highlighted={item.kind === "message" && highlighted === item.message.id} send={sendFromCard} retry={retry} retryLabel={retryLabel} /> : (
                   <>
                     <FoldRow item={item} open={isOpen(item, unfolded)} toggle={toggle} />
                     {isOpen(item, unfolded) && (
                       <>
-                        {item.items.map((i) => i.kind !== "fold" && <Row key={i.key} item={i} highlighted={i.kind === "message" && highlighted === i.message.id} send={sendFromCard} retry={retry} retryLabel={retryLabel} />)}
+                        {item.items.map((i) => i.kind !== "fold" && <Row key={i.key} chat={chat} item={i} highlighted={i.kind === "message" && highlighted === i.message.id} send={sendFromCard} retry={retry} retryLabel={retryLabel} />)}
                         <button type="button" onClick={() => toggle(item)} data-fold-close
                           className="tap flex items-center justify-center gap-1.5 self-center rounded-full px-3.5 py-1 text-[13px] font-medium text-fg-2 hover:bg-raised">
                           <span className="inline-flex rotate-180"><Icon name="chevron" size={14} /></span>Fold {item.count === 1 ? "it" : `these ${item.count} messages`}
@@ -288,6 +297,23 @@ function Newer({ failed, retry }: { failed: boolean; retry: () => void }): React
 
 function Banner({ children, ...rest }: { children: ReactNode; "data-offline-banner"?: boolean }): ReactNode {
   return <p {...rest} className="shrink-0 border-0 border-b border-solid border-line px-4 py-2 text-center text-[13px] text-muted">{children}</p>;
+}
+
+const ASIDE = "tap flex shrink-0 items-center gap-2 border-0 border-b border-solid border-line px-4 py-1.5 text-[13px] text-muted no-underline hover:bg-subtle hover:text-muted";
+
+/** BackgroundLine says quietly that the bot works on something else than this chat, and opens where. */
+function BackgroundLine({ bot, background: b }: { bot: BotRosterRow; background: BotStreamBackground }): ReactNode {
+  const more = b.working > 1 ? ` and ${b.working - 1} more` : "";
+  return (
+    <Link to={{ bot: Engine.refOf(bot), thread: b.threadId }} className={ASIDE}>
+      <span data-background-line className="flex min-w-0 flex-1 items-center gap-2">
+        <span className={cx("size-2 shrink-0 rounded-full", b.working ? "breathe bg-green" : "bg-faint")} />
+        <span className="shrink-0">{b.working ? "Working in the background" : "Work waits in the background"}</span>
+        {b.working > 0 && (b.doing || more) && <span className="min-w-0 truncate text-faint">{b.doing || "Messages"}{more}</span>}
+      </span>
+      <span className="inline-flex shrink-0 -rotate-90"><Icon name="chevron" size={14} /></span>
+    </Link>
+  );
 }
 
 function Header({ bot, threadId, status }: { bot: BotRosterRow; threadId: string; status: string }): ReactNode {

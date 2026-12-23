@@ -135,6 +135,7 @@ type PromptInput struct {
 	OwnerZone    *time.Location // where the owner last wrote from (timeNote); nil: not known
 	HomeZone     *time.Location // the zone of the owner's home and its guests, given beside it when it differs
 	Others       []OtherTurn    // the bot's turns running beside this one
+	Other        otherSide      // with OwnerMain: which side it is on, and what it is told of the other
 	Conflicts    []Conflict     // edits of earlier turns that were not merged, told once
 }
 
@@ -368,8 +369,12 @@ approved (yours alone, across turns); never ask for create.
 		if len(in.Messages) > 0 {
 			t.WriteString("\nNew owner message(s) for this goal:\n")
 			for _, m := range in.Messages {
+				t.WriteString(boundNote(m))
 				fmt.Fprintf(&t, "\n[%s, %s]\n%s\n", saidBy(m), m.CreatedAt.UTC().Format(time.RFC3339), clip(m.Body, messageBudget, "this message"))
 			}
+		}
+		if in.Other.Side == sideBackground {
+			t.WriteString("(Your messages in this thread stay in it. A finished goal the owner asked for is posted to them by itself, with your `complete` progress as the summary.)\n")
 		}
 		if tr.GoalPhase != GoalPhaseAudit {
 			fmt.Fprintf(&t, "\n**Required before ending this round:** Call `intelligence bot goal checkpoint --id %s --decision continue|needs_input|audit|complete --progress \"<what you did and what's next>\"`.\n"+
@@ -388,6 +393,11 @@ approved (yours alone, across turns); never ask for create.
 				fmt.Fprintf(&t, "Gate data: %s\n", clip(string(in.GateData), gateDataBudget, "gate data"))
 			}
 		}
+		if in.Other.Side == sideBackground {
+			fmt.Fprintf(&t, "\nIf there is nothing new, answer exactly %s (or %s, or run `intelligence bot quiet`): nothing is posted. "+
+				"Otherwise your final answer is kept in your background thread.\n", HeartbeatOK, NoReply)
+			break
+		}
 		fmt.Fprintf(&t, "\nIf there is nothing new worth telling the owner, answer exactly %s (or %s, or run `intelligence bot quiet`): "+
 			"nothing is posted and no one is notified. Otherwise your final answer is posted to your thread and marked unread without alerting the phone: "+
 			"if something needs them now, also run `intelligence bot notify`.\n", HeartbeatOK, NoReply)
@@ -405,12 +415,14 @@ approved (yours alone, across turns); never ask for create.
 				}
 			}
 			used += len(body)
+			t.WriteString(boundNote(m))
 			fmt.Fprintf(&t, "\n[%s, %s]\n%s\n", saidBy(m), m.CreatedAt.UTC().Format(time.RFC3339), body)
 		}
 		t.WriteString("\nAnswer them. Your final answer is posted to the thread as your reply.\n")
 	default:
 		t.WriteString("\nThis is a heartbeat: check on your work. If there is nothing to tell the owner, answer exactly " + HeartbeatOK + ".\n")
 	}
+	t.WriteString(in.sideNote())
 	writeOthers(&t, in.Others)
 	writeConflicts(&t, in.Conflicts)
 	if slices.ContainsFunc(in.Messages, func(m Message) bool { return m.Origin == OriginExternalUntrusted }) {
@@ -419,9 +431,20 @@ approved (yours alone, across turns); never ask for create.
 	return system, t.String()
 }
 
+// boundNote goes before a message that brings an answer, saying of what.
+func boundNote(m Message) string {
+	switch {
+	case m.copyOf != 0:
+		return fmt.Sprintf("\nThe owner's answer in your main chat to your post %q, in their own words:\n", oneLiner(m.passedOn, 120))
+	case m.answerTo != 0:
+		return fmt.Sprintf("\nThe answer to what you sent that bot (message %d). It wants no answer from you:\n", m.answerTo)
+	}
+	return ""
+}
+
 // saidBy names who a message to a bot is from: its owner, or its origin and author.
 func saidBy(m Message) string {
-	if m.Origin == OriginOwner {
+	if m.Origin == OriginOwner || m.copyOf != 0 {
 		return "owner"
 	}
 	return m.Origin + " (" + m.Author + ")"

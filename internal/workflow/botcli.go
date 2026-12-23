@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -44,11 +45,16 @@ Change, as an agent with an agent approval token (INTELLIGENCE_AGENT_TOKEN, --to
       [--provider <p>] [--model <m>] [--thinking <t>] [--bg-provider <p>] [--bg-model <m>] [--bg-thinking <t>]
       [--prefer-model[=false]] [--bg-prefer-model[=false]]
       [--runtime paseo|container] [--host <host>] [--repo <path>] [--repo-url <host/owner/name>]
-      [--notify-policy all|important|urgent_only|none] [--max-turns <n>]             (needs bot_edit)
+      [--notify-policy all|important|urgent_only|none] [--max-turns <n>] [--owner-main[=false]]   (needs bot_edit)
       --max-turns lets it run that many turns at once (1 to 20), one place always kept for chat, so it chats
       while a goal or routine runs. The default is 1, one turn at a time; 0 goes back to it.
+      --owner-main makes its main chat only the owner and the bot: messages from other bots and agents, goals
+      and routines go to its one background thread, and reach the owner only as posts with a reason (notify).
+      --owner-main=false turns it off again; nothing is lost.
   intelligence bot delete <bot>                                                        (needs bot_delete)
-  intelligence bot message <bot> --text <text>|@<file>|- [--thread <id>]              (needs launch or input)
+  intelligence bot message <bot> --text <text>|@<file>|- [--thread <id>] [--urgent] [--no-answer]   (needs launch or input)
+      From one bot to another, the answer comes back to the thread that asked by itself, once: --no-answer
+      asks for none. --urgent goes before the bot's other background work.
   intelligence bot file put <bot> --path <path> --content <text>|@<file>|- [--expect <sha256>|new]   (create or bot_edit)
   intelligence bot file rm <bot> --path <path>                                         (needs create or bot_edit)
 
@@ -61,7 +67,9 @@ make the first line of --summary say in plain words what changes for the owner, 
   intelligence bot routine create <bot> --name <name> --instructions <text>|@<file>|-
       (--cron '<expr>' [--tz <zone>] | --every <duration> | --at <RFC 3339>)
       [--gate <command>] [--isolated[=false]] [--overlap skip|queue] [--model-class background|foreground]
-      [--max-failures <n>] [--status active|paused]                                    (needs create)
+      [--max-failures <n>] [--status active|paused] [--posts-to-main]    (needs create; --posts-to-main also bot_edit)
+      With the bot's --owner-main, a routine's posts go to its background; --posts-to-main sends them to the main
+      chat, for the owner to read.
       A routine runs in a session of its own unless --isolated=false shares the bot's chat session.
   intelligence bot routine run <bot> <routine id>                                      (needs launch or input)
   intelligence bot routine test-gate <bot> <routine id>                                (needs launch or input)
@@ -73,7 +81,8 @@ Inside a turn, with this host's key, for the turn this host runs and its own bot
 the turn the bot's agent runs now: $INTELLIGENCE_BOT_DIR/.turns/$PASEO_AGENT_ID, else .turn there, else $INTELLIGENCE_BOT_TURN_ID):
   intelligence bot reply --turn <id> --text <text>|@<file>|-
   intelligence bot advise --turn <id> --id <request-id> [--revision <n>] (--verdict approve|not_now|look_first --reason <text>|@<file>|- | --withdraw)   (primary bot only; not on its own requests; reason <= 120 chars)
-  intelligence bot delegate --turn <id> --to <slug|id> --text <text>|@<file>|- [--as-goal] [--title <t>] [--criteria <c>] [--max-rounds <n>]   (primary bot only; depth 1)
+  intelligence bot delegate --turn <id> --to <slug|id> --text <text>|@<file>|- [--as-goal] [--title <t>] [--criteria <c>] [--max-rounds <n>]
+      [--urgent] [--no-answer]   (primary bot only; depth 1; its answer comes back by itself, once, unless --no-answer)
   intelligence bot goal ls [--bot <slug>] [--status open|all]
   intelligence bot goal show <id-or-prefix> [--bot <slug>]
   intelligence bot goal create [--bot <slug>] --objective <text>|@<file>|- [--title <t>] [--criteria <c>] [--max-rounds <n>] [--stall-limit <n>]
@@ -81,6 +90,13 @@ the turn the bot's agent runs now: $INTELLIGENCE_BOT_DIR/.turns/$PASEO_AGENT_ID,
   intelligence bot goal pause|resume|cancel <id-or-prefix> [--bot <slug>] [--reason <text>]
   intelligence bot quiet --turn <id> [--summary <text>]
   intelligence bot notify --turn <id> --title <title> [--body <text>] [--urgency low|normal|urgent]
+      [--reason decision|asked|urgent] [--about <message id>[,...]] [--asked <message id>]
+      The one way to bring background work to the owner. With --owner-main it is a post in the main chat and a
+      notification, and needs its reason: decision (only the owner can decide it), asked (the outcome of
+      something they asked for: --asked names their message, unless the turn knows it) or urgent (harm or a missed
+      deadline if they do not see it today). It links to the messages --about names, else to this turn's.
+      Their answer comes back to this thread. One decision is open at a time; the next waits.
+  intelligence bot notify --turn <id> --withdraw <post id>     (the owner is needed for it no more)
   intelligence bot file ls|read|write|rm|search --turn <id> [--path <path>] [--content <text>|@<file>|-]
       [--expect <sha256>|new] [--query <words>] [--prefix <dir/>]
   intelligence bot routine ls --turn <id>
@@ -193,12 +209,16 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	runtime, host, repo, repoURL, notifyPolicy := str("runtime"), str("host"), str("repo"), str("repo-url"), str("notify-policy")
 	baseUpdatedAt := str("base-updated-at")
 	primary := fs.Bool("primary", false, "")
+	ownerMain, postsToMain := fs.Bool("owner-main", false, ""), fs.Bool("posts-to-main", false, "")
+	noAnswer, urgent := fs.Bool("no-answer", false, ""), fs.Bool("urgent", false, "")
+	about, asked := str("about"), fs.Int64("asked", 0, "")
 	preferModel, bgPreferModel := fs.Bool("prefer-model", false, ""), fs.Bool("bg-prefer-model", false, "")
 	setBools := func(to map[string]any, visited map[string]bool) {
 		for flagName, f := range map[string]struct {
 			key string
 			val *bool
-		}{"primary": {"primary", primary}, "prefer-model": {"preferModel", preferModel}, "bg-prefer-model": {"bgPreferModel", bgPreferModel}} {
+		}{"primary": {"primary", primary}, "prefer-model": {"preferModel", preferModel}, "bg-prefer-model": {"bgPreferModel", bgPreferModel},
+			"owner-main": {"ownerMain", ownerMain}} {
 			if visited[flagName] {
 				to[f.key] = *f.val
 			}
@@ -209,7 +229,12 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	scope, runRef, actions, reason, input, idem := str("scope"), str("run"), str("actions"), str("reason"), str("input"), str("idempotency-key")
 	verdict := str("verdict")
 	revision := fs.Int("revision", 0, "")
-	withdraw := fs.Bool("withdraw", false, "")
+	withdraw, withdrawPost := new(bool), new(string) // of advice it is all there is to say; notify names the post
+	if cmd == "advise" {
+		fs.BoolVar(withdraw, "withdraw", false, "")
+	} else {
+		fs.StringVar(withdrawPost, "withdraw", "", "")
+	}
 	proposalID := str("proposal")
 	why, proposedState := str("why"), str("proposed-state")
 	clearRepo := fs.Bool("clear-repo", false, "")
@@ -311,6 +336,17 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		return patch
 	}
 
+	// withSending adds how a message to another bot is sent.
+	withSending := func(req map[string]any) map[string]any {
+		if *noAnswer {
+			req["noAnswer"] = true
+		}
+		if *urgent {
+			req["urgent"] = true
+		}
+		return req
+	}
+
 	switch cmd {
 	case "ls", "list":
 		return c.botSQL(`SELECT slug, name, status, is_primary AS primary, CASE WHEN prefer_model THEN provider || '/' || model ELSE coalesce(model_group, provider || '/' || model) END AS model,
@@ -402,7 +438,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		if err != nil || strings.TrimSpace(msg) == "" {
 			return usage(errors.Join(errors.New("message needs --text <text>|@<file>|-"), err))
 		}
-		return withToken(http.MethodPost, "/api/bots/"+ref+"/messages", map[string]string{"text": msg, "threadId": *thread})
+		return withToken(http.MethodPost, "/api/bots/"+ref+"/messages", withSending(map[string]any{"text": msg, "threadId": *thread}))
 	case "routine":
 		// newRoutine is a new routine's fields, from its flags (with a token or in a turn).
 		newRoutine := func() (map[string]any, error) {
@@ -413,6 +449,9 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 			spec := map[string]any{"name": *name, "instructions": ins}
 			if visited["isolated"] { // unset, the routine runs in a session of its own (the server's default)
 				spec["isolatedSession"] = *isolated
+			}
+			if visited["posts-to-main"] {
+				spec["postsToMain"] = *postsToMain
 			}
 			for k, v := range map[string]string{"cron": *cron, "tz": *tz, "every": *every, "at": *at, "gateCommand": *gate, "overlapPolicy": *overlap, "modelClass": *modelClass, "status": *routineStatus} {
 				if v != "" {
@@ -501,6 +540,9 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 			}
 			if visited["isolated"] {
 				req["isolatedSession"] = *isolated
+			}
+			if visited["posts-to-main"] {
+				req["postsToMain"] = *postsToMain
 			}
 			for flagName, pair := range map[string]struct{ key, val string }{
 				"cron": {"cron", *cron}, "tz": {"tz", *tz}, "every": {"every", *every}, "at": {"at", *at},
@@ -645,7 +687,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 				req["maxRounds"] = *maxRounds
 			}
 		}
-		return withKey("/delegate", req)
+		return withKey("/delegate", withSending(req))
 	case "goal":
 		return runBotGoalCLI(c, botGoalCLIArgs{
 			sub: sub, pos: pos, visited: visited, inContainer: inContainer,
@@ -663,7 +705,28 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		if err != nil {
 			return usage(err)
 		}
-		return withKey("/notify", map[string]string{"title": *title, "body": b, "urgency": *urgency})
+		req := map[string]any{"title": *title, "body": b, "urgency": *urgency}
+		if *withdrawPost != "" {
+			return withKey("/notify", map[string]any{"withdraw": *withdrawPost})
+		}
+		if *reason != "" {
+			req["reason"] = *reason
+		}
+		if *asked != 0 {
+			req["asked"] = *asked
+		}
+		if *about != "" {
+			var ids []int64
+			for _, s := range strings.Split(*about, ",") {
+				id, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
+				if err != nil || id <= 0 {
+					return usage(errors.New("--about names messages by id: --about 12,15"))
+				}
+				ids = append(ids, id)
+			}
+			req["about"] = ids
+		}
+		return withKey("/notify", req)
 	case "done":
 		return withKey("/done", map[string]string{"summary": *summary})
 	case "fail":

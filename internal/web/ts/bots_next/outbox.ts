@@ -167,8 +167,8 @@ export class Outbox {
     return this.list.some((m) => m.status === "waiting" || m.status === "sending" || m.status === "uploading");
   }
 
-  /** send shows and posts text with files, as the answer to a goal or expressly not; it resolves once the server has it, and rejects if that fails. */
-  send(botId: string, threadId: string, text: string, files: SendFile[] = [], to: Pick<OutMessage, "goalId" | "notAnswer"> = {}, opts: { silent?: boolean } = {}): Promise<void> {
+  /** send shows and posts text with files, as the answer to a goal or post, or expressly not; it resolves once the server has it, and rejects if that fails. */
+  send(botId: string, threadId: string, text: string, files: SendFile[] = [], to: Pick<OutMessage, "goalId" | "postId" | "notAnswer"> = {}, opts: { silent?: boolean } = {}): Promise<void> {
     const m: OutMessage = {
       clientId: (this.deps.newId ?? (() => crypto.randomUUID()))(),
       botId,
@@ -399,7 +399,7 @@ export class Outbox {
         this.patch(clientId, { body, status: "sending" });
         void this.deps.fileStore?.drop(clientId).catch(() => {});
       }
-      const got = await (this.deps.post ?? postMessage)(m.botId, { text: body, threadId: m.threadId, clientMessageId: clientId, ...(m.goalId && { goalId: m.goalId }), ...(m.notAnswer && { notAnswer: true }), ...sentFrom() }, abortEntry.ac.signal);
+      const got = await (this.deps.post ?? postMessage)(m.botId, { text: body, threadId: m.threadId, clientMessageId: clientId, ...(m.goalId && { goalId: m.goalId }), ...(m.postId && { postId: m.postId }), ...(m.notAnswer && { notAnswer: true }), ...sentFrom() }, abortEntry.ac.signal);
       if (!this.get(clientId)) return;
       this.retryAttempt = 0;
       this.patch(clientId, { status: "sent", serverId: got.id });

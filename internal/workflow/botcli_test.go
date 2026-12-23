@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -98,6 +99,16 @@ func TestBotCLISendsEachCommandWithTheRightCredential(t *testing.T) {
 			"", "PUT", "/api/bots/chief", "Bearer iapt_test", map[string]any{"preferModel": false, "bgPreferModel": true}},
 		{[]string{"update", "chief", "--max-turns", "1"},
 			"", "PUT", "/api/bots/chief", "Bearer iapt_test", map[string]any{"maxTurns": 1.0}},
+		{[]string{"update", "chief", "--owner-main"},
+			"", "PUT", "/api/bots/chief", "Bearer iapt_test", map[string]any{"ownerMain": true}},
+		{[]string{"update", "chief", "--owner-main=false"},
+			"", "PUT", "/api/bots/chief", "Bearer iapt_test", map[string]any{"ownerMain": false}},
+		{[]string{"message", "chief", "--text", "Your line for the meeting?", "--urgent", "--no-answer"},
+			"", "POST", "/api/bots/chief/messages", "Bearer iapt_test", map[string]any{"urgent": true, "noAnswer": true}},
+		{[]string{"delegate", "--turn", testTurn, "--to", "ops", "--text", "Your line?", "--urgent", "--no-answer"},
+			"", "POST", "/api/bot-turns/" + testTurn + "/delegate", "Bearer test-host-key", map[string]any{"to": "ops", "urgent": true, "noAnswer": true}},
+		{[]string{"routine", "create", "chief", "--name", "Review", "--instructions", "Review the day.", "--cron", "0 18 * * *", "--posts-to-main"},
+			"", "POST", "/api/bots/chief/routines", "Bearer iapt_test", map[string]any{"postsToMain": true}},
 		{[]string{"delete", "chief"},
 			"", "DELETE", "/api/bots/chief", "Bearer iapt_test", nil},
 		{[]string{"propose", "create", "--slug", "scout", "--name", "Scout", "--model-group", "frontier_models_model", "--summary", "Create scout"},
@@ -135,6 +146,9 @@ func TestBotCLISendsEachCommandWithTheRightCredential(t *testing.T) {
 		{[]string{"advise", "--turn", testTurn, "--id", testWorkflow, "--revision", "1", "--withdraw"},
 			"", "POST", "/api/bot-turns/" + testTurn + "/advise", "Bearer test-host-key", map[string]any{"id": testWorkflow, "revision": 1.0, "withdraw": true}},
 		{[]string{"quiet", "--turn", testTurn, "--summary", "Nothing new."}, "", "POST", "/api/bot-turns/" + testTurn + "/quiet", "Bearer test-host-key", map[string]any{"summary": "Nothing new."}},
+		{[]string{"notify", "--turn", testTurn, "--title", "Which day?", "--body", "Friday, or Monday?", "--reason", "decision", "--about", "12, 15"}, "", "POST", "/api/bot-turns/" + testTurn + "/notify", "Bearer test-host-key", map[string]any{"reason": "decision", "about": []any{12.0, 15.0}}},
+		{[]string{"notify", "--turn", testTurn, "--title", "Booked", "--reason", "asked", "--asked", "7"}, "", "POST", "/api/bot-turns/" + testTurn + "/notify", "Bearer test-host-key", map[string]any{"reason": "asked", "asked": 7.0}},
+		{[]string{"notify", "--turn", testTurn, "--withdraw", testTurn}, "", "POST", "/api/bot-turns/" + testTurn + "/notify", "Bearer test-host-key", map[string]any{"withdraw": testTurn}},
 		{[]string{"notify", "--turn", testTurn, "--title", "Site down", "--body", "502s", "--urgency", "urgent"}, "", "POST", "/api/bot-turns/" + testTurn + "/notify", "Bearer test-host-key", map[string]any{"urgency": "urgent"}},
 		{[]string{"file", "write", "--turn", testTurn, "--path", "state/last.json", "--content", "{}"}, "", "POST", "/api/bot-turns/" + testTurn + "/files", "Bearer test-host-key", map[string]any{"op": "write", "content": "{}"}},
 		{[]string{"file", "search", "--turn", testTurn, "zebra", "crossing"}, "", "POST", "/api/bot-turns/" + testTurn + "/files", "Bearer test-host-key", map[string]any{"op": "search", "query": "zebra crossing"}},
@@ -171,7 +185,7 @@ func TestBotCLISendsEachCommandWithTheRightCredential(t *testing.T) {
 			t.Errorf("%v: sent %s %s %s, want %s %s %s", c.args, got.method, got.path, got.auth, c.method, c.path, c.auth)
 		}
 		for k, v := range c.body {
-			if got.body[k] != v {
+			if !reflect.DeepEqual(got.body[k], v) {
 				t.Errorf("%v: body %s = %#v, want %#v", c.args, k, got.body[k], v)
 			}
 		}

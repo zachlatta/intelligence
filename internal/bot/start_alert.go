@@ -46,8 +46,8 @@ func waitTheirTurn(ctx context.Context, q interface {
 	_, err := q.Exec(ctx, `UPDATE bot_turns t SET start_delayed_since = NULL FROM bots b
 		WHERE b.id = t.bot_id AND t.status = 'queued' AND t.start_delayed_since IS NOT NULL AND ($1 = '' OR t.bot_id::text = $1)
 		  AND (EXISTS (SELECT 1 FROM bot_turns a WHERE a.bot_id = t.bot_id AND `+blocksNextTurn("$2")+`
-				AND (a.lane_id = t.lane_id OR coalesce(b.max_turns, $3::int) = 1 OR b.runtime = 'paseo' AND (b.repo <> '' OR b.repo_url <> '')))
-			OR (SELECT count(*) FROM bot_turns r WHERE r.bot_id = t.bot_id AND r.status IN ('starting', 'running')) >= `+placesFor("t.kind", "coalesce(b.max_turns, $3::int)")+`)`,
+				AND (a.lane_id = t.lane_id OR coalesce(b.max_turns, $3::int) = 1 AND NOT b.owner_main OR b.runtime = 'paseo' AND (b.repo <> '' OR b.repo_url <> '')))
+			OR NOT (`+hasPlace("t", "b", "coalesce(b.max_turns, $3::int)")+`))`,
 		bot, now, DefaultMaxTurns)
 	return err
 }

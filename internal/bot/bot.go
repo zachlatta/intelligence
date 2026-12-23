@@ -191,7 +191,11 @@ type Bot struct {
 	NotifyPolicy  string `json:"notifyPolicy"`
 	// MaxTurns is how many of its turns run at once, one place always chat's; 0 for
 	// DefaultMaxTurns. 1 is one turn at a time, each in the bot's main folder.
-	MaxTurns              int             `json:"maxTurns"`
+	MaxTurns int `json:"maxTurns"`
+	// OwnerMain: its main chat is only the owner and the bot (sides.go). BackgroundThreadID is where the
+	// rest goes: "" until it was first turned on, and an ordinary thread while it is off.
+	OwnerMain             bool            `json:"ownerMain"`
+	BackgroundThreadID    string          `json:"backgroundThreadId,omitempty"`
 	QuietHours            json.RawMessage `json:"quietHours"`
 	CreatedBy             string          `json:"createdBy"`
 	CreatedByAgentTokenID *string         `json:"createdByAgentTokenId,omitempty"`
@@ -206,7 +210,8 @@ const botColumns = `b.id::text, b.account_id, b.slug, b.name, b.role, b.is_prima
 	coalesce((SELECT th.id::text FROM bot_threads th WHERE th.bot_id = b.id AND th.is_default), ''), b.emoji,
 	coalesce(b.model_group_id::text, ''), coalesce((SELECT g.name FROM model_groups g WHERE g.id = b.model_group_id), ''),
 	coalesce(b.bg_model_group_id::text, ''), coalesce((SELECT g.name FROM model_groups g WHERE g.id = b.bg_model_group_id), ''),
-	coalesce(b.max_turns, 0), b.prefer_model, b.bg_prefer_model`
+	coalesce(b.max_turns, 0), b.prefer_model, b.bg_prefer_model, b.owner_main,
+	coalesce((SELECT th.id::text FROM bot_threads th WHERE th.bot_id = b.id AND th.is_background), '')`
 
 func scanBot(row pgx.Row) (Bot, error) {
 	var b Bot
@@ -214,7 +219,7 @@ func scanBot(row pgx.Row) (Bot, error) {
 	err := row.Scan(&b.ID, &b.Account, &b.Slug, &b.Name, &b.Role, &b.Primary, &b.Template, &b.Status, &b.Provider, &b.Model,
 		&b.Thinking, &b.BGProvider, &b.BGModel, &b.BGThinking, &b.Runtime, &b.Host, &b.Repo, &b.RepoURL,
 		&b.NotifyPolicy, &quiet, &b.CreatedBy, &b.CreatedByAgentTokenID, &b.CreatedAt, &b.UpdatedAt, &b.DefaultThreadID, &b.Emoji,
-		&b.ModelGroupID, &b.ModelGroup, &b.BGModelGroupID, &b.BGModelGroup, &b.MaxTurns, &b.PreferModel, &b.BGPreferModel)
+		&b.ModelGroupID, &b.ModelGroup, &b.BGModelGroupID, &b.BGModelGroup, &b.MaxTurns, &b.PreferModel, &b.BGPreferModel, &b.OwnerMain, &b.BackgroundThreadID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return b, ErrNotFound
 	}
@@ -324,7 +329,8 @@ type Patch struct {
 	Repo          *string     `json:"repo"`
 	RepoURL       *string     `json:"repoUrl"`
 	NotifyPolicy  *string     `json:"notifyPolicy"`
-	MaxTurns      *int        `json:"maxTurns"` // 0 for the default
+	MaxTurns      *int        `json:"maxTurns"`  // 0 for the default
+	OwnerMain     *bool       `json:"ownerMain"` // its main chat is only the owner and the bot
 	QuietHours    *QuietHours `json:"quietHours"`
 }
 
@@ -501,6 +507,9 @@ func normalize(b *Bot, quiet QuietHours) error {
 	if b.MaxTurns < 0 || b.MaxTurns > maxMaxTurns {
 		return bad("maxTurns is 1 to %d turns at once, or 0 for the default (%d)", maxMaxTurns, DefaultMaxTurns)
 	}
+	if b.OwnerMain && b.sharesCheckout() {
+		return bad("its main chat cannot be only you and the bot while its turns share one checkout: two would edit it at once. Take its repository off first")
+	}
 	if _, err := oneLine("host", b.Host, maxHostLen, false); err != nil {
 		return err
 	}
@@ -646,11 +655,15 @@ func (s *Store) Create(ctx context.Context, account int64, actor Actor, spec Spe
 // saveSettings writes b's settings (not its slug, template or files) in tx. A change to the
 // foreground or background model settings is marked, so sessions choose their model again.
 func saveSettings(ctx context.Context, tx pgx.Tx, b Bot, now time.Time) error {
+	var was bool
+	if err := tx.QueryRow(ctx, `SELECT owner_main FROM bots WHERE id = $1`, b.ID).Scan(&was); err != nil {
+		return err
+	}
 	_, err := tx.Exec(ctx, `UPDATE bots SET name = $2, role = $3, is_primary = $4, status = $5, provider = $6, model = $7,
 			thinking = $8, bg_provider = $9, bg_model = $10, bg_thinking = $11, runtime = $12, host = $13, repo = $14,
 			repo_url = $15, notify_policy = $16, quiet_hours = $17, updated_at = $18, emoji = $19,
 			model_group_id = nullif($20, '')::uuid, bg_model_group_id = nullif($21, '')::uuid, max_turns = nullif($22, 0),
-			prefer_model = $23, bg_prefer_model = $24,
+			prefer_model = $23, bg_prefer_model = $24, owner_main = $25,
 			model_changed_at = CASE WHEN (provider, model, thinking, coalesce(model_group_id::text, ''), prefer_model)
 				IS DISTINCT FROM ($6, $7, $8, $20, $23) THEN $18 ELSE model_changed_at END,
 			bg_model_changed_at = CASE WHEN (bg_provider, bg_model, bg_thinking, coalesce(bg_model_group_id::text, ''), bg_prefer_model)
@@ -658,8 +671,11 @@ func saveSettings(ctx context.Context, tx pgx.Tx, b Bot, now time.Time) error {
 		WHERE id = $1`,
 		b.ID, b.Name, b.Role, b.Primary, b.Status, b.Provider, b.Model, b.Thinking, b.BGProvider, b.BGModel, b.BGThinking,
 		b.Runtime, b.Host, b.Repo, b.RepoURL, b.NotifyPolicy, b.QuietHours, now, b.Emoji, b.ModelGroupID, b.BGModelGroupID, b.MaxTurns,
-		b.PreferModel, b.BGPreferModel)
-	return err
+		b.PreferModel, b.BGPreferModel, b.OwnerMain)
+	if err != nil {
+		return err
+	}
+	return switchSidesTx(ctx, tx, b.ID, was, b.OwnerMain, now)
 }
 
 // Update applies p to the account's bot ref names (owner only: a browser).
@@ -710,6 +726,9 @@ func (s *Store) Update(ctx context.Context, account int64, actor Actor, ref stri
 			if b.BGModelGroupID, b.BGModelGroup, err = resolveModelGroup(ctx, tx, account, *p.BGModelGroup); err != nil {
 				return err
 			}
+		}
+		if p.OwnerMain != nil {
+			b.OwnerMain = *p.OwnerMain
 		}
 		p.prefer(&b)
 		if err := normalize(&b, quiet); err != nil {
@@ -819,17 +838,25 @@ type Message struct {
 	ClientID  string    `json:"clientMessageId,omitempty"` // the sending client's own id for it (Post)
 	CreatedAt time.Time `json:"createdAt" tstype:"string"`
 
+	// How it is bound to others (bot_messages has each, and its comments say what it is; 0, "" and false
+	// for none). reports: it has a turn of its own, whose answer goes on to the owner (bot_turns.reports).
+	askedID, answerTo, copyOf int64
+	fromTurn                  string
+	noAnswer, urgent, reports bool
+	passedOn                  string // the title of the post it answers, whose thread has a copy of it
+
 	// turnStatus is why a recalled message has no answer (threadHistory): its turn failed, was
 	// canceled or is still queued; "" otherwise. turnAgent is the agent that turn had, if any.
 	turnStatus, turnAgent string
 }
 
 // queueMessageTurn is the queued message turn of thread that message msg (by author, attaching
-// ids) joins: the thread's queued one while its files stay within the shared limits, else a new one.
-func queueMessageTurn(ctx context.Context, tx pgx.Tx, account int64, botID, thread string, msg int64, author string, ids []string, now time.Time) (string, error) {
+// ids) joins: the thread's queued one while its files stay within the shared limits, else a new one. One
+// that reports has a turn to itself.
+func queueMessageTurn(ctx context.Context, tx pgx.Tx, account int64, botID, thread string, msg int64, author string, ids []string, reports bool, now time.Time) (string, error) {
 	var turn string
-	err := tx.QueryRow(ctx, `SELECT id::text FROM bot_turns WHERE thread_id = $1 AND kind = 'message' AND status = 'queued' ORDER BY created_at LIMIT 1`,
-		thread).Scan(&turn)
+	err := tx.QueryRow(ctx, `SELECT id::text FROM bot_turns WHERE thread_id = $1 AND kind = 'message' AND status = 'queued' AND NOT reports AND NOT $2
+		ORDER BY created_at LIMIT 1`, thread, reports).Scan(&turn)
 	if err == nil {
 		// Its files go to the host with the queued turn's: past the limits, it gets a turn of its own.
 		join, jerr := joinsQueuedTurn(ctx, tx, account, turn, ids)
@@ -847,8 +874,8 @@ func queueMessageTurn(ctx context.Context, tx pgx.Tx, account int64, botID, thre
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return "", err
 	}
-	err = tx.QueryRow(ctx, `INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, model_class, trigger_message_id, created_by, created_at)
-		VALUES ($1, $2, $3, 'message', 'foreground', $4, $5, $6) RETURNING id::text`, account, botID, thread, msg, author, now).Scan(&turn)
+	err = tx.QueryRow(ctx, `INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, model_class, trigger_message_id, created_by, created_at, reports)
+		VALUES ($1, $2, $3, 'message', 'foreground', $4, $5, $6, $7) RETURNING id::text`, account, botID, thread, msg, author, now, reports).Scan(&turn)
 	return turn, err
 }
 
@@ -858,13 +885,13 @@ func queueMessageTurn(ctx context.Context, tx pgx.Tx, account int64, botID, thre
 // returns the turn and that command; "" when m is not steered. The engine follows the command
 // (Engine.steered): undelivered, m is queued for a turn after all.
 func steerTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, thread string, m Message, ids []string, now time.Time) (turn, command string, err error) {
-	if len(ids) > 0 {
+	if len(ids) > 0 || m.reports {
 		return "", "", nil
 	}
 	var host, agent string
 	err = tx.QueryRow(ctx, `SELECT t.id::text, t.host, t.agent_id FROM bot_turns t JOIN agents a ON a.host = t.host AND a.id = t.agent_id
 		WHERE t.thread_id = $1 AND t.kind = 'message' AND t.status = 'running' AND t.runtime = 'paseo' AND t.agent_id <> ''
-		  AND NOT t.replied AND t.outcome = '' AND a.status = 'running'
+		  AND NOT t.replied AND t.outcome = '' AND NOT t.reports AND a.status = 'running'
 		  AND NOT EXISTS (SELECT 1 FROM bot_turns q WHERE q.thread_id = t.thread_id AND q.kind = 'message' AND q.status = 'queued')
 		ORDER BY t.created_at DESC LIMIT 1 FOR UPDATE OF t`, thread).Scan(&turn, &host, &agent)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -877,6 +904,12 @@ func steerTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, thread string
 		"This came in while you were working on this turn. Answer it together with the earlier messages, in one final "+
 		"answer (posted to the thread for you). If you already posted with `intelligence bot reply`, reply again for this.\n",
 		turn, b.Slug, saidBy(m), m.CreatedAt.UTC().Format(time.RFC3339), m.Body)
+	if m.passedOn != "" {
+		text += "\n" + passedOnNote(m)
+	}
+	if m.askedID != 0 {
+		text += "\n" + askedNote(m.askedID)
+	}
 	var d Dispatch
 	err = pgx.BeginFunc(ctx, tx, func(sp pgx.Tx) error { // a savepoint: a refused command queues a turn instead
 		var err error
@@ -918,7 +951,10 @@ type NewMessage struct {
 	ThreadID, Text string
 	ClientID       string // the sending client's own id for it (Post)
 	GoalID         string // the goal of its thread whose question it answers
+	PostID         string // the post in the main chat it answers (owner_posts.go)
 	NotAnswer      bool   // it answers none, though one waits there
+	NoAnswer       bool   // an agent's: it wants no answer sent back
+	Urgent         bool   // an agent's: it cannot wait behind the bot's other background work
 	TimeZone       string // the IANA zone the owner sent it from, when their page says
 }
 
@@ -926,7 +962,9 @@ type NewMessage struct {
 // has a message with the client's id, it answers with that one (created is false) and posts, queues
 // and steers nothing; the same id with other words or in another thread is a conflict. An answer goes
 // to the goal it names while that waits for one, and is an ordinary message once it does not. One that
-// names none goes to the goal of its thread that asked last, unless it is NotAnswer.
+// names none goes to the goal of its thread that asked last, unless it is NotAnswer. With OwnerMain, one
+// in the main chat that names no post answers the decision open there, the same way: the main chat's turn
+// has it, and what asked gets a copy.
 func (s *Store) Post(ctx context.Context, account int64, actor Actor, ref string, in NewMessage) (out Message, created bool, err error) {
 	threadID, clientID := in.ThreadID, in.ClientID
 	text, err := checkBody(in.Text)
@@ -941,7 +979,7 @@ func (s *Store) Post(ctx context.Context, account int64, actor Actor, ref string
 		if err != nil {
 			return err
 		}
-		thread := b.DefaultThreadID
+		thread := b.threadFor(actor.Origin)
 		if strings.TrimSpace(threadID) != "" {
 			if !uuidRe.MatchString(strings.TrimSpace(threadID)) {
 				return ErrNotFound
@@ -1000,8 +1038,30 @@ func (s *Store) Post(ctx context.Context, account int64, actor Actor, ref string
 				return nameClientMessage(ctx, tx, &out, clientID)
 			}
 		}
-		if out, err = postUserMessage(ctx, tx, account, b, thread, actor.Origin, actor.Name, text, goalID, in.NotAnswer, ids, s.now()); err != nil {
+		m := Message{ThreadID: thread, Origin: actor.Origin, Author: actor.Name, Body: text}
+		var answers *ownerPost
+		if actor.Origin == OriginOwner {
+			if goalID == "" && !in.NotAnswer {
+				if answers, err = answeredPostTx(ctx, tx, b, thread, in.PostID); err != nil {
+					return err
+				}
+			}
+			if answers != nil {
+				m.passedOn = answers.Title
+			}
+		} else {
+			m.noAnswer, m.urgent = in.NoAnswer, in.Urgent
+			if m.fromTurn, m.askedID, err = askingTurnTx(ctx, tx, account, actor); err != nil {
+				return err
+			}
+		}
+		if out, err = postUserMessage(ctx, tx, account, b, m, goalID, in.NotAnswer || answers != nil, ids, s.now()); err != nil {
 			return err
+		}
+		if answers != nil {
+			if err := passAnswerOnTx(ctx, tx, account, b, *answers, out, ids, s.now()); err != nil {
+				return err
+			}
 		}
 		if err := nameClientMessage(ctx, tx, &out, clientID); err != nil {
 			return err
@@ -1043,24 +1103,27 @@ func nameClientMessage(ctx context.Context, tx pgx.Tx, m *Message, clientID stri
 
 // insertUserMessageTx records m, said to a bot, in its thread, and gives it its id.
 func insertUserMessageTx(ctx context.Context, tx pgx.Tx, account int64, m *Message) error {
-	if err := tx.QueryRow(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
-		VALUES ($1, $2, $3, 'user', $4, $5, $6, $7) RETURNING id`, account, m.BotID, m.ThreadID, m.Origin, m.Author, m.Body, m.CreatedAt).Scan(&m.ID); err != nil {
+	if err := tx.QueryRow(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at,
+			asked_message_id, answer_to_message_id, copy_of_message_id, from_turn_id, no_answer, urgent)
+		VALUES ($1, $2, $3, 'user', $4, $5, $6, $7, nullif($8, 0), nullif($9, 0), nullif($10, 0), nullif($11, '')::uuid, $12, $13) RETURNING id`,
+		account, m.BotID, m.ThreadID, m.Origin, m.Author, m.Body, m.CreatedAt, m.askedID, m.answerTo, m.copyOf, m.fromTurn, m.noAnswer, m.urgent).Scan(&m.ID); err != nil {
 		return err
 	}
 	_, err := tx.Exec(ctx, `UPDATE bot_threads SET last_message_at = $2 WHERE id = $1`, m.ThreadID, m.CreatedAt)
 	return err
 }
 
-// postUserMessage writes a user message to the bot's thread and binds it to a turn: a follow-up
+// postUserMessage writes user message m to its thread of the bot and binds it to a turn: a follow-up
 // to a turn still working on the thread joins it (steerTx); else it joins the thread's queued
 // turn, or queues one. The owner's answer to a goal that waits for one there (goalID, or with none
 // given the goal that asked last) goes to that goal instead, unless it is notAnswer. PostMessage and Delegate share it.
-func postUserMessage(ctx context.Context, tx pgx.Tx, account int64, b Bot, thread, origin, author, text, goalID string, notAnswer bool, ids []string, now time.Time) (Message, error) {
-	out := Message{BotID: b.ID, ThreadID: thread, Role: "user", Origin: origin, Author: author, Body: text, CreatedAt: now}
+func postUserMessage(ctx context.Context, tx pgx.Tx, account int64, b Bot, out Message, goalID string, notAnswer bool, ids []string, now time.Time) (Message, error) {
+	out.BotID, out.Role, out.CreatedAt = b.ID, "user", now
+	thread := out.ThreadID
 	if err := insertUserMessageTx(ctx, tx, account, &out); err != nil {
 		return Message{}, err
 	}
-	if origin == OriginOwner && !notAnswer {
+	if out.Origin == OriginOwner && !notAnswer {
 		g, err := scanGoal(tx.QueryRow(ctx, `SELECT `+goalColumns+` FROM bot_goals
 			WHERE account_id = $1 AND bot_id = $2::uuid AND thread_id = $3::uuid AND status = 'needs_input' AND ($4 = '' OR id::text = lower($4))
 			ORDER BY updated_at DESC, id LIMIT 1 FOR UPDATE`, account, b.ID, thread, goalID))
@@ -1077,7 +1140,7 @@ func postUserMessage(ctx context.Context, tx pgx.Tx, account int64, b Bot, threa
 		return Message{}, err
 	}
 	if turn == "" {
-		if turn, err = queueMessageTurn(ctx, tx, account, b.ID, thread, out.ID, author, ids, now); err != nil {
+		if turn, err = queueMessageTurn(ctx, tx, account, b.ID, thread, out.ID, out.Author, ids, out.reports, now); err != nil {
 			return Message{}, err
 		}
 	}
@@ -1100,7 +1163,8 @@ func (s *Store) MarkRead(ctx context.Context, account int64, ref string) (int64,
 }
 
 // MarkReadUpTo moves the account's read cursor on its bot ref to at most upTo (or the bot's newest
-// message when upTo is 0), clamped to the bot's newest message and never back.
+// message when upTo is 0), clamped to the bot's newest message and never back. With OwnerMain the cursor
+// is the main chat's: a client that read another thread's message (one from before that) moves nothing.
 func (s *Store) MarkReadUpTo(ctx context.Context, account int64, ref string, upTo int64) (int64, error) {
 	if upTo < 0 {
 		return 0, bad("lastReadMessageId must not be negative")
@@ -1110,6 +1174,17 @@ func (s *Store) MarkReadUpTo(ctx context.Context, account int64, ref string, upT
 		b, err := loadBot(ctx, tx, account, ref, false)
 		if err != nil {
 			return err
+		}
+		if b.OwnerMain && upTo > 0 {
+			var beside bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_messages WHERE id = $1 AND bot_id = $2 AND thread_id <> $3::uuid)`,
+				upTo, b.ID, b.DefaultThreadID).Scan(&beside); err != nil {
+				return err
+			}
+			if beside {
+				return tx.QueryRow(ctx, `SELECT coalesce((SELECT last_read_message_id FROM bot_reads WHERE account_id = $1 AND bot_id = $2), 0)`,
+					account, b.ID).Scan(&cursor)
+			}
 		}
 		var moved bool
 		if err := tx.QueryRow(ctx, `WITH newest AS (SELECT coalesce(max(id), 0) AS id FROM bot_messages WHERE bot_id = $2),

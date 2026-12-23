@@ -2,7 +2,7 @@
 // Stored in localStorage under cache:*; cleared on sign-out and whenever another account signs in.
 // Everything saved here is stripped of live/running state so nothing looks live when offline.
 
-import type { BotRosterRow } from "../api/types.gen";
+import type { BotRosterRow, BotStreamState } from "../api/types.gen";
 import { SHELL_CACHE } from "../lib/offline_clear";
 import type { ThreadState } from "./chatstate";
 import type { KeyValue } from "./memory";
@@ -64,6 +64,11 @@ export function sanitizeRosterRow(b: BotRosterRow): BotRosterRow {
   };
 }
 
+/** withoutBackground: what the bot did elsewhere is as live as what it did here. */
+function withoutBackground({ background: _, ...bot }: BotStreamState): BotStreamState {
+  return bot;
+}
+
 /** sanitizeThread keeps recent messages only and drops all live turns/streaming state. */
 export function sanitizeThread(t: ThreadState): ThreadState {
   const messages = t.messages.slice(-MAX_CACHED_MESSAGES);
@@ -72,7 +77,7 @@ export function sanitizeThread(t: ThreadState): ThreadState {
     messages,
     turns: [],
     starts: [],
-    bot: t.bot ? { ...t.bot, activeTurnId: "", activeTurnStatus: "", queuedTurns: 0, workingThreads: [], goals: [] } : null,
+    bot: t.bot ? { ...withoutBackground(t.bot), activeTurnId: "", activeTurnStatus: "", queuedTurns: 0, workingThreads: [], goals: [] } : null,
     live: {},
     posted: {},
     firstId: messages[0]?.id ?? 0,

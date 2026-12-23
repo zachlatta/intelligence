@@ -108,7 +108,7 @@ export function originLabel(origin: string): string {
 
 export function routinesQuery(botId: string): string {
   return `SELECT id::text, name, instructions, coalesce(cron, ''), tz, gate_command, overlap_policy, model_class, status, status_reason,
-every_seconds, run_at, next_at, isolated_session, max_consecutive_failures, fired, skipped
+every_seconds, run_at, next_at, isolated_session, max_consecutive_failures, fired, skipped, posts_to_main
 FROM bot_routine_status WHERE bot_id = ${sqlLiteral(botId)}::uuid
 ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'auto_paused' THEN 1 WHEN 'paused' THEN 2 ELSE 3 END, created_at LIMIT 200`;
 }
@@ -131,6 +131,7 @@ export interface RoutineRow {
   maxFailures: number;
   fired: number;
   skipped: number;
+  postsToMain: boolean;
 }
 
 export function routineRow(r: unknown[]): RoutineRow {
@@ -138,7 +139,7 @@ export function routineRow(r: unknown[]): RoutineRow {
   return {
     id: text(0), name: text(1), instructions: text(2), cron: text(3), tz: text(4), gate: text(5), overlap: text(6), modelClass: text(7),
     status: text(8), statusReason: text(9), everySeconds: r[10] == null ? null : Number(r[10]), runAt: text(11), nextAt: text(12),
-    isolated: r[13] === true, maxFailures: Number(r[14]), fired: Number(r[15]), skipped: Number(r[16]),
+    isolated: r[13] === true, maxFailures: Number(r[14]), fired: Number(r[15]), skipped: Number(r[16]), postsToMain: r[17] === true,
   };
 }
 
@@ -203,7 +204,7 @@ export function cadenceText(r: Pick<RoutineRow, "cron" | "everySeconds" | "runAt
 export function settingsQuery(botId: string): string {
   return `SELECT name, emoji, role, is_primary, coalesce(model_group_id::text, ''), coalesce(bg_model_group_id::text, ''), provider, model, thinking,
 bg_provider, bg_model, bg_thinking, runtime, host, notify_policy, coalesce(quiet_hours->>'start', ''), coalesce(quiet_hours->>'end', ''),
-coalesce(quiet_hours->>'tz', ''), repo, repo_url, prefer_model, bg_prefer_model FROM bot_status WHERE id = ${sqlLiteral(botId)}::uuid`;
+coalesce(quiet_hours->>'tz', ''), repo, repo_url, prefer_model, bg_prefer_model, owner_main FROM bot_status WHERE id = ${sqlLiteral(botId)}::uuid`;
 }
 
 // What the bot forms offer.

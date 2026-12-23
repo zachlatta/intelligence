@@ -121,6 +121,8 @@ type CreateGoalInput struct {
 
 	opened  bool // the caller posts the thread's opening message
 	replied bool // the caller tells the main chat it started
+
+	asked int64 // the owner's message it is for (bot_goals.asked_message_id)
 }
 
 // UpdateGoalInput edits mutable goal fields.
@@ -305,6 +307,9 @@ func answerGoalTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, g Goal, 
 	if _, err := tx.Exec(ctx, `UPDATE bot_messages SET goal_id = $2::uuid WHERE id = $1`, m.ID, g.ID); err != nil {
 		return err
 	}
+	if err := goalAnsweredTx(ctx, tx, g.ID, *m, now); err != nil {
+		return err
+	}
 	running, err := scanGoal(tx.QueryRow(ctx, `SELECT `+goalColumns+` FROM bot_goals WHERE bot_id = $1::uuid AND status IN ('active', 'auditing')
 		ORDER BY updated_at DESC LIMIT 1`, b.ID))
 	if err != nil && !errors.Is(err, ErrNotFound) {
@@ -481,15 +486,15 @@ func createGoalTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, in Creat
 	g, err := scanGoal(tx.QueryRow(ctx, `INSERT INTO bot_goals (
 			account_id, bot_id, thread_id, title, objective, criteria, status,
 			created_by, created_by_bot_id, source_turn_id, source_routine_id,
-			max_rounds, stall_limit, next_round_after, created_at, updated_at
+			max_rounds, stall_limit, next_round_after, created_at, updated_at, asked_message_id
 		) VALUES (
 			$1, $2::uuid, $3::uuid, $4, $5, $6, $7,
 			$8, $9, $10, $11,
-			$12, $13, $14, $15, $15
+			$12, $13, $14, $15, $15, nullif($16, 0)
 		) RETURNING `+goalColumns,
 		account, b.ID, thread, title, objective, criteria, status,
 		createdBy, createdByBotRef, sourceTurnRef, sourceRoutineRef,
-		maxRounds, stallLimit, nextAfter, now))
+		maxRounds, stallLimit, nextAfter, now, in.asked))
 	if err != nil {
 		return Goal{}, err
 	}
@@ -892,6 +897,7 @@ func (s *Store) HostCreateGoal(ctx context.Context, account int64, host, turnID 
 		}
 		in.CreatedByBotID = b.ID
 		in.SourceTurnID = t.ID
+		in.asked = t.AskedMessageID
 		if t.RoutineID != nil {
 			in.SourceRoutineID = *t.RoutineID
 		}
@@ -1092,6 +1098,7 @@ func (s *Store) handleGoalSlashCommand(ctx context.Context, tx pgx.Tx, account i
 			Objective: rest,
 			CreatedBy: GoalCreatedByOwner,
 			replied:   thread == b.DefaultThreadID,
+			asked:     userMsg.ID,
 		}, actor.Name, now)
 		if err != nil {
 			reply = "Could not create goal: " + err.Error()

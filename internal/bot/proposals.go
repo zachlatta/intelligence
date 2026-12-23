@@ -43,6 +43,7 @@ type BotSnapshot struct {
 	RepoURL        string            `json:"repoUrl,omitempty"`
 	NotifyPolicy   string            `json:"notifyPolicy"`
 	MaxTurns       int               `json:"maxTurns,omitempty"`
+	OwnerMain      bool              `json:"ownerMain,omitempty"`
 	QuietHours     *QuietHours       `json:"quietHours,omitempty"`
 	Deleted        bool              `json:"deleted"`
 	UpdatedAt      *time.Time        `json:"updatedAt,omitempty"`
@@ -69,7 +70,7 @@ func (p ProposalPatch) empty() bool {
 		p.BGProvider == nil && p.BGModel == nil && p.BGThinking == nil &&
 		p.ModelGroup == nil && p.BGModelGroup == nil && p.PreferModel == nil && p.BGPreferModel == nil &&
 		p.Runtime == nil && p.Host == nil && p.Repo == nil && p.RepoURL == nil &&
-		p.NotifyPolicy == nil && p.QuietHours == nil && p.MaxTurns == nil &&
+		p.NotifyPolicy == nil && p.QuietHours == nil && p.MaxTurns == nil && p.OwnerMain == nil &&
 		len(p.Files) == 0 && len(p.DeleteFiles) == 0
 }
 
@@ -131,6 +132,7 @@ func snapshotFromBot(b Bot, deleted bool, files map[string]string) BotSnapshot {
 		RepoURL:        b.RepoURL,
 		NotifyPolicy:   b.NotifyPolicy,
 		MaxTurns:       b.MaxTurns,
+		OwnerMain:      b.OwnerMain,
 		QuietHours:     quiet,
 		Deleted:        deleted,
 	}
@@ -182,7 +184,7 @@ func loadBotAnyTx(ctx context.Context, tx pgx.Tx, account int64, botID string) (
 		&b.ID, &b.Account, &b.Slug, &b.Name, &b.Role, &b.Primary, &b.Template, &b.Status, &b.Provider, &b.Model,
 		&b.Thinking, &b.BGProvider, &b.BGModel, &b.BGThinking, &b.Runtime, &b.Host, &b.Repo, &b.RepoURL,
 		&b.NotifyPolicy, &quiet, &b.CreatedBy, &b.CreatedByAgentTokenID, &b.CreatedAt, &b.UpdatedAt, &b.DefaultThreadID, &b.Emoji,
-		&b.ModelGroupID, &b.ModelGroup, &b.BGModelGroupID, &b.BGModelGroup, &b.MaxTurns, &b.PreferModel, &b.BGPreferModel, &deleted)
+		&b.ModelGroupID, &b.ModelGroup, &b.BGModelGroupID, &b.BGModelGroup, &b.MaxTurns, &b.PreferModel, &b.BGPreferModel, &b.OwnerMain, &b.BackgroundThreadID, &deleted)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Bot{}, false, ErrNotFound
 	}
@@ -403,6 +405,9 @@ func (s *Store) PrepareProposalTx(ctx context.Context, tx pgx.Tx, account int64,
 		if p.MaxTurns != nil {
 			next.MaxTurns = *p.MaxTurns
 		}
+		if p.OwnerMain != nil {
+			next.OwnerMain = *p.OwnerMain
+		}
 		if p.QuietHours != nil {
 			quiet = *p.QuietHours
 		}
@@ -514,7 +519,7 @@ func saveSnapshot(ctx context.Context, tx pgx.Tx, id string, s BotSnapshot, now 
 	return saveSettings(ctx, tx, Bot{ID: id, Name: s.Name, Role: s.Role, Primary: s.Primary, Status: s.Status, Provider: s.Provider,
 		Model: s.Model, Thinking: s.Thinking, BGProvider: s.BGProvider, BGModel: s.BGModel, BGThinking: s.BGThinking, Runtime: s.Runtime,
 		Host: s.Host, Repo: s.Repo, RepoURL: s.RepoURL, NotifyPolicy: s.NotifyPolicy, QuietHours: quietJSON, Emoji: s.Emoji,
-		ModelGroupID: s.ModelGroupID, BGModelGroupID: s.BGModelGroupID, MaxTurns: s.MaxTurns,
+		ModelGroupID: s.ModelGroupID, BGModelGroupID: s.BGModelGroupID, MaxTurns: s.MaxTurns, OwnerMain: s.OwnerMain,
 		PreferModel: s.PreferModel, BGPreferModel: s.BGPreferModel}, now)
 }
 

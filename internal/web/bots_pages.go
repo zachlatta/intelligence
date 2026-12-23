@@ -56,11 +56,15 @@ type botRow struct {
 	DeletedAt, LastMessageAt            *time.Time
 }
 
+// With owner_main it is about the main chat: what goes on in the background is on the bot's own page, and a
+// goal's question there is a post (bot_owner_posts), the last message.
 const botRowColumns = `id::text, slug, name, emoji, role, status, provider, model, coalesce(model_group, ''), host,
-	coalesce(active_turn_status, ''), coalesce(last_message_role, ''), coalesce(last_message_preview, ''),
-	coalesce(active_goal_title, ''), coalesce(active_goal_status, ''), is_primary, queued_turns, unread_count, open_goals,
+	coalesce(CASE WHEN owner_main THEN main_turn_status ELSE active_turn_status END, ''), coalesce(last_message_role, ''), coalesce(last_message_preview, ''),
+	CASE WHEN owner_main THEN '' ELSE coalesce(active_goal_title, '') END, CASE WHEN owner_main THEN '' ELSE coalesce(active_goal_status, '') END,
+	is_primary, CASE WHEN owner_main THEN main_queued_turns ELSE queued_turns END, unread_count, open_goals,
 	deleted_at, last_message_at, coalesce(last_message_from_owner, false), coalesce(last_message_sender, ''), waiting_goals,
-	coalesce(waiting_goal_id::text, ''), coalesce(waiting_goal_title, ''), coalesce(waiting_goal_thread_id::text, ''), coalesce(waiting_goal_question, ''), prefer_model`
+	CASE WHEN EXISTS (SELECT 1 FROM bot_owner_posts p WHERE p.goal_id = waiting_goal_id AND p.status IN ('waiting', 'posted', 'dismissed')) THEN ''
+		ELSE coalesce(waiting_goal_id::text, '') END, coalesce(waiting_goal_title, ''), coalesce(waiting_goal_thread_id::text, ''), coalesce(waiting_goal_question, ''), prefer_model`
 
 func scanBotRow(r pgx.CollectableRow) (botRow, error) {
 	var b botRow

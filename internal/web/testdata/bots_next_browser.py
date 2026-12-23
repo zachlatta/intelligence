@@ -834,20 +834,21 @@ def workspace(browser):
     expect(toast).to_contain_text("Write a gate command to test first.")
     check(len(asked) == 4, f"an empty gate was tested: {asked}")
     form.get_by_label("Gate command").fill("test -s other.txt")
-    check(form.get_by_role("checkbox").is_checked(), "the routine is isolated, and its form does not say so")
-    form.get_by_role("checkbox").uncheck()
+    isolated = form.locator("input[name=isolatedSession]")
+    check(isolated.is_checked(), "the routine is isolated, and its form does not say so")
+    isolated.uncheck()
     form.get_by_text("every", exact=True).click()
     form.locator("input[name=every]").fill("90m")
     form.get_by_role("button", name="Save routine").click()
     expect(card).to_contain_text("every 1h30m")
     card.get_by_role("button", name="Edit").click()
     form = drawer.get_by_role("form", name="Edit Morning sweep")
-    check(not form.get_by_role("checkbox").is_checked(), "the routine is no longer isolated, and its form says it is")
+    check(not isolated.is_checked(), "the routine is no longer isolated, and its form says it is")
     check(form.locator("input[name=every]").input_value() == "1h30m", "the form does not show how often it runs")
     form.get_by_role("button", name="Cancel").click()
     drawer.get_by_role("button", name="+ New routine").click()
     form = drawer.get_by_role("form", name="New routine")
-    check(form.get_by_role("checkbox").is_checked(), "a new routine is not isolated by default")
+    check(form.locator("input[name=isolatedSession]").is_checked(), "a new routine is not isolated by default")
     form.get_by_label("Name", exact=True).fill("Evening sweep")
     form.get_by_label("Instructions").fill("Check the example queue again.")
     form.locator("input[name=cron]").fill("0 18 * * 1-5")
@@ -3092,6 +3093,157 @@ def broken(browser):
     expect(app.rows).not_to_have_count(0)
     expect(line).to_have_count(0)
     app.ctx.close()
+
+
+def owner_main(browser):
+    """With "Only you and the bot in the main chat" on, other work is in the background: the main chat has posts that say why, and their answers go back."""
+    scout, chief = main_thread("scout"), main_thread("chief")
+    app = App(browser, f"{ROOT}/scout#settings")
+    switch = app.page.get_by_role("checkbox", name="Only you and the bot in the main chat")
+    expect(switch).not_to_be_checked()
+    switch.check()
+    app.page.get_by_role("button", name="Save settings").click()
+    eventually(lambda: sql("SELECT owner_main FROM bots WHERE slug = 'scout'")[0][0] is True, "the switch is on")
+    app.done()
+    back = sql("SELECT background_thread_id::text FROM bot_status WHERE slug = 'scout'")[0][0]
+
+    # what the owner asks is in the main chat; what Chief asks is in the background
+    asked = api("POST", "/api/bots/scout/messages", {"text": "What does the harbor tour cost for four?"})
+    first = control("start", thread=scout)
+    control("reply", turn=first, text="I will ask them and tell you here.")
+    control("finish", turn=first, status="succeeded")
+
+    def work(text, reply=""):
+        api("POST", "/api/bots/chief/messages", {"text": "Please have Scout look into it."})
+        ask = control("start", thread=chief)
+        control("host", turn=ask, path="delegate", body=json.dumps({"to": "scout", "text": text, "noAnswer": True}))
+        control("finish", turn=ask, status="succeeded")
+        turn = control("start", thread=back)
+        if reply:
+            control("reply", turn=turn, text=reply)
+        return turn
+
+    notify = lambda turn, **n: control("host", turn=turn, path="notify", body=json.dumps(n))
+    turn = work("The harbor office wrote back about the tour. Read it, and tell whoever asked.", "The tour is $96 for four, and Friday still has places. I told the owner.")
+    notify(turn, title="The harbor tour is $96 for four", body="Friday at 10:00 and 14:00 still have places. Booking closes Thursday evening.", reason="asked", asked=asked["id"])
+    control("finish", turn=turn, status="succeeded")
+    turn = work("The van for Saturday is not confirmed. Check it.", "The rental office needs the form today, so I asked the owner.")
+    notify(turn, title="The van is lost unless the form is sent today", body="The office closes at 18:00. The form is ready: it only needs your signature.", reason="urgent")
+    control("finish", turn=turn, status="succeeded")
+    turn = work("Book the picnic place for the example team.")
+    notify(turn, title="Which place for the picnic?", body="**Maple Park** is free and 10 minutes away. **The boathouse** has a roof, for $60.\n\nI would take the boathouse: rain is likely.", reason="decision")
+
+    for name, screen in [("phone", PHONE), ("desktop", {})]:
+        app = App(browser, **screen)
+        row = app.roster("scout")
+        expect(row.locator("[data-preview]")).to_contain_text("Which place for the picnic?")
+        if name == "phone":
+            expect(row.locator("[data-unread]")).to_have_text("4")  # its answer and three posts, none from the background
+        if OUT:
+            app.page.screenshot(path=f"{OUT}/bot-list-{name}.png")
+        app.open("scout")
+        posts = app.chat.locator("[data-post]")
+        expect(posts).to_have_count(3)
+        check([p.get_attribute("data-post") for p in posts.all()] == ["asked", "urgent", "decision"], "the posts")
+        expect(app.chat.locator("[data-background-line]")).to_contain_text("Working in the background")
+        expect(app.row("The van for Saturday is not confirmed")).to_have_count(0)
+        expect(app.chat.locator("[data-answering]")).to_contain_text("Which place for the picnic?")
+        check(app.page.evaluate(FITS), "the page is wider than the screen")
+        if OUT:
+            app.page.wait_for_timeout(400)
+            app.page.screenshot(path=f"{OUT}/main-chat-{name}.png")
+            app.chat.locator("[data-chat]").evaluate("e => e.scrollTo(0, e.scrollHeight)")
+            app.page.wait_for_timeout(400)
+            app.page.screenshot(path=f"{OUT}/main-chat-end-{name}.png")
+            posts.nth(0).scroll_into_view_if_needed()
+            app.chat.locator("[data-chat]").evaluate("e => e.scrollTo(0, 0)")
+            app.page.wait_for_timeout(400)
+            app.page.screenshot(path=f"{OUT}/main-chat-top-{name}.png")
+
+        # the message it is about, where it is; and back
+        posts.nth(2).get_by_role("link", name="See the background").click()
+        expect(app.chat).to_have_attribute("data-pane", back)
+        expect(app.row("Book the picnic place")).to_have_attribute("data-highlighted", "true")
+        expect(app.rows.filter(has_text="messages")).to_have_count(0)  # nothing is folded there
+        expect(app.row("The tour is $96 for four, and Friday")).to_be_visible()
+        expect(app.chat.locator("[data-answering]")).to_have_count(0)
+        check(app.page.evaluate(FITS), "the page is wider than the screen")
+        if OUT:
+            app.page.wait_for_timeout(2800)
+            app.page.screenshot(path=f"{OUT}/background-{name}.png")
+        app.chat.get_by_role("link", name="Main chat").click()
+        expect(app.chat).to_have_attribute("data-pane", scout)
+
+        # the quiet line and the thread menu open it too
+        app.chat.locator("[data-background-line]").click()
+        expect(app.chat).to_have_attribute("data-pane", back)
+        app.chat.get_by_role("button", name="Scout: threads").click()
+        menu = app.page.locator("[data-thread-menu]")
+        expect(menu.get_by_role("link").nth(1)).to_contain_text("Background")
+        if OUT:
+            app.page.screenshot(path=f"{OUT}/thread-menu-{name}.png")
+        menu.get_by_role("link").filter(has_text="Main").click()
+        expect(app.chat).to_have_attribute("data-pane", scout)
+
+        # what they asked for links to their words
+        posts.nth(0).get_by_role("link", name="What does the harbor tour cost").click()
+        expect(app.row("What does the harbor tour cost for four?").first).to_have_attribute("data-highlighted", "true")
+        app.done()
+
+    # reading the main chat read it all, though the background got more since
+    eventually(lambda: sql("SELECT unread_count FROM bot_status WHERE slug = 'scout'")[0][0] == 0, "read")
+
+    # the answer goes to the thread that asked, in their words; a declined one does not
+    app = App(browser, f"{ROOT}/scout", **PHONE)
+    app.chat.get_by_role("button", name="Do not answer this post").click()
+    app.box.fill("Is it raining now?")
+    app.chat.get_by_role("button", name="Send").click()
+    expect(app.row("Is it raining now?")).to_have_attribute("data-kind", "message")
+    decision = app.chat.locator("[data-post=decision]")
+    expect(decision).to_have_attribute("data-post-status", "posted")
+    decision.get_by_role("button", name="Answer").click()
+    expect(app.box).to_be_focused()
+    app.box.fill("The boathouse, please.")
+    app.chat.get_by_role("button", name="Send").click()
+    expect(decision).to_have_attribute("data-post-status", "answered")
+    expect(app.chat.locator("[data-answering]")).to_have_count(0)
+    got = sql(f"SELECT body FROM bot_messages WHERE thread_id = '{back}' AND copy_of_message_id IS NOT NULL")
+    check(got == [["The boathouse, please."]], f"passed on: {got}")
+    app.chat.locator("[data-background-line]").click()
+    copy = app.row("The boathouse, please.")
+    expect(copy).to_have_attribute("data-role", "user")
+    copy.get_by_role("link", name="Your answer in the main chat").click()
+    expect(app.chat).to_have_attribute("data-pane", scout)
+
+    # an urgent post takes a reply too, and a search finds the background where it is
+    app.chat.locator("[data-post=urgent]").get_by_role("button", name="Reply").click()
+    app.box.fill("Signed and sent.")
+    app.chat.get_by_role("button", name="Send").click()
+    expect(app.chat.locator("[data-post=urgent]")).to_have_attribute("data-post-status", "answered")
+    app.done()
+    app = App(browser)
+    app.page.get_by_role("searchbox", name="Search bots").fill("van for Saturday")
+    app.page.locator("[data-search-message]").first.locator("a").click()
+    expect(app.chat).to_have_attribute("data-pane", back)
+
+    # a decision the owner will not answer is dismissed
+    control("finish", turn=turn, status="succeeded")
+    control("sql", q=f"UPDATE bot_turns SET status = 'canceled', finished_at = now() WHERE status = 'queued'")
+    turn = work("Pick the picnic music.")
+    notify(turn, title="Which music?", body="Jazz or folk?", reason="decision")
+    app.page.goto(f"{base}{ROOT}/scout")
+    app.page.evaluate("window.samePage = true")
+    last = app.chat.locator("[data-post=decision]").last
+    last.get_by_role("button", name="Dismiss").click()
+    expect(last).to_have_attribute("data-post-status", "dismissed")
+    expect(app.chat.locator("[data-answering]")).to_have_count(0)
+
+    # off again: nothing is gone
+    before = sql("SELECT count(*) FROM bot_messages m JOIN bots b ON b.id = m.bot_id WHERE b.slug = 'scout'")
+    api("PUT", "/api/bots/scout", {"ownerMain": False})
+    expect(app.chat.locator("[data-background-line]")).to_have_count(0)
+    check(before == sql("SELECT count(*) FROM bot_messages m JOIN bots b ON b.id = m.bot_id WHERE b.slug = 'scout'"), "messages")
+    app.done()
 
 
 with sync_playwright() as p:

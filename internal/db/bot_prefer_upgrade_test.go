@@ -48,8 +48,8 @@ func TestPreferredModelMigrationsOnlyAppendToBotStatus(t *testing.T) {
 	}
 	rowsNow := func() (out string) {
 		t.Helper()
-		if err := d.Owner.QueryRow(ctx, `SELECT (to_jsonb(b) - '{prefer_model,bg_prefer_model,model_changed_at,bg_model_changed_at}'::text[])::text
-				|| (to_jsonb(s) - '{prefer_model,bg_prefer_model}'::text[])::text FROM bots b JOIN bot_status s ON s.id = b.id`).Scan(&out); err != nil {
+		if err := d.Owner.QueryRow(ctx, `SELECT (to_jsonb(b) - '{prefer_model,bg_prefer_model,model_changed_at,bg_model_changed_at,owner_main,stall_told_at}'::text[])::text
+				|| (to_jsonb(s) - '{prefer_model,bg_prefer_model,owner_main,background_thread_id,background_turns,main_queued_turns,main_turn_status}'::text[])::text FROM bots b JOIN bot_status s ON s.id = b.id`).Scan(&out); err != nil {
 			t.Fatal(err)
 		}
 		return out
@@ -61,7 +61,7 @@ func TestPreferredModelMigrationsOnlyAppendToBotStatus(t *testing.T) {
 	if err := db.MigrateFrom(ctx, d.Owner, shippedMigrations(t, "")); err != nil {
 		t.Fatalf("upgrade: %v", err)
 	}
-	if got, want := columns("bot_status"), append(before, "prefer_model boolean", "bg_prefer_model boolean"); !slices.Equal(got, want) {
+	if got, want := columns("bot_status"), append(before, "prefer_model boolean", "bg_prefer_model boolean"); len(got) < len(want) || !slices.Equal(got[:len(want)], want) { // later ones append theirs
 		t.Errorf("bot_status = %v\nwant %v", got, want)
 	}
 	if got := columns("bot_message_senders"); len(senders) == 0 || !slices.Equal(got, senders) {

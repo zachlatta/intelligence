@@ -42,7 +42,7 @@ function RoutineCard({ base, routine: r, onEdit }: { base: string; routine: Rout
   const [label, color] = STATUS[r.status] ?? [r.status, ""];
   return (
     <article data-routine={r.id} className="rounded-xl border border-solid border-line p-3.5">
-      <h3 className="flex flex-wrap items-center gap-1.5 text-[14.5px] font-semibold">{r.name} <span className={cx("badge", color)}>{label}</span><span className="badge">{r.modelClass} model</span>{r.isolated && <span className="badge">isolated</span>}</h3>
+      <h3 className="flex flex-wrap items-center gap-1.5 text-[14.5px] font-semibold">{r.name} <span className={cx("badge", color)}>{label}</span><span className="badge">{r.modelClass} model</span>{r.isolated && <span className="badge">isolated</span>}{r.postsToMain && <span className="badge">posts to the main chat</span>}</h3>
       <p className="meta mt-1">
         {cadenceText(r)}{r.runAt && <> at <Time at={r.runAt} /></>}{r.cron && ` (${r.tz})`}{r.nextAt && <> · next <Time at={r.nextAt} /></>} · {r.fired} fired, {r.skipped} skipped{r.statusReason && ` · ${r.statusReason}`}
       </p>
@@ -129,7 +129,7 @@ function RoutineForm({ base, routine: r, onDone }: { base: string; routine: Rout
     const v = (name: string): string => String(d.get(name) ?? "");
     const spec = routineSpec({
       name: v("name"), instructions: v("instructions"), cadence, cron: v("cron"), tz: v("tz"), every: v("every"), at: v("at"), gateCommand: v("gateCommand"),
-      overlapPolicy: v("overlapPolicy"), modelClass: v("modelClass"), maxConsecutiveFailures: v("maxConsecutiveFailures"), isolatedSession: d.has("isolatedSession"),
+      overlapPolicy: v("overlapPolicy"), modelClass: v("modelClass"), maxConsecutiveFailures: v("maxConsecutiveFailures"), isolatedSession: d.has("isolatedSession"), postsToMain: d.has("postsToMain"),
     }, browserTz());
     const ok = await engine.attempt(() => fetchJSON<BotRoutine, BotRoutineSpec>(r ? "PUT" : "POST", r ? `${base}/routines/${encodeURIComponent(r.id)}` : `${base}/routines`, spec,
       { redirectOnUnauthorized: true }), "Saved.");
@@ -166,6 +166,7 @@ function RoutineForm({ base, routine: r, onDone }: { base: string; routine: Rout
         <Field label="Pause after failures" hint="0 never"><input name="maxConsecutiveFailures" type="number" min={0} max={100} defaultValue={r?.maxFailures ?? 3} /></Field>
       </div>
       <label className="check"><input type="checkbox" name="isolatedSession" defaultChecked={r?.isolated ?? true} onChange={() => engine.haptics.play("tick")} /> isolated session (its own agent, not the chat's; uncheck to share it)</label>
+      <label className="check"><input type="checkbox" name="postsToMain" defaultChecked={r?.postsToMain ?? false} onChange={() => engine.haptics.play("tick")} /> posts to the main chat (for you to read, when that chat is only you and the bot; else its posts go to the background)</label>
       <div className="flex gap-2"><button className="btn primary" type="submit">Save routine</button><button className="btn" type="button" onClick={onDone}>Cancel</button></div>
     </form>
   );

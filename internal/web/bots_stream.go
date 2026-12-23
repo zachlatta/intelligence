@@ -9,6 +9,7 @@ import (
 	"html"
 	"log"
 	"net/http"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -50,7 +51,36 @@ type botStreamGoal struct {
 	TokensUsed    int64  `json:"tokensUsed"`
 	LastProgress  string `json:"lastProgress"`
 	BlockedReason string `json:"blockedReason"`
-	Question      string `json:"question"` // of a goal that waits for the owner: what it asks, as plain text
+	Question      string `json:"question"`         // of a goal that waits for the owner: what it asks, as plain text
+	Posted        bool   `json:"posted,omitempty"` // its question is brought to them as a post in the main chat (botStreamPost)
+}
+
+// botStreamPost is what the bot's background work brought to the owner in its main chat, and why
+// (bot_owner_posts; README, Bots: The main chat).
+type botStreamPost struct {
+	ID        string         `json:"id"`
+	MessageID int64          `json:"messageId"` // the post itself, in the main chat
+	Reason    string         `json:"reason"`    // decision, asked or urgent
+	Status    string         `json:"status"`    // posted (open), answered, dismissed or withdrawn
+	Title     string         `json:"title"`
+	About     []botStreamRef `json:"about"`              // the background messages it is about
+	Asked     *botStreamRef  `json:"asked,omitempty"`    // the owner's message it is the outcome of
+	AnswerID  int64          `json:"answerId,omitempty"` // the owner's answer, in the main chat
+}
+
+// botStreamRef is a message of the bot's that another links to, in its thread.
+type botStreamRef struct {
+	ID       int64  `json:"id"`
+	ThreadID string `json:"threadId"`
+	Text     string `json:"text"` // how it begins, as plain text
+}
+
+// botStreamBackground is what a bot with bots.owner_main does outside its main chat.
+type botStreamBackground struct {
+	ThreadID string `json:"threadId"`
+	Working  int    `json:"working"` // turns at work
+	Queued   int    `json:"queued"`
+	Doing    string `json:"doing"` // the goal or routine at work, by name; empty for messages
 }
 
 // botStreamState is "bot": what the bot is doing in the stream's thread, first and whenever it
@@ -74,6 +104,10 @@ type botStreamState struct {
 	Goals            []botStreamGoal `json:"goals,omitempty"` // every live goal, each with its thread, those that wait for the owner first; activeGoal is the first of this thread, or in the main chat of all
 	OpenGoals        int             `json:"openGoals"`
 	WorkingThreads   []string        `json:"workingThreads"`
+	// With bots.owner_main its main chat is only the owner and the bot: Background is the rest of its work.
+	OwnerMain  bool                 `json:"ownerMain,omitempty"`
+	Background *botStreamBackground `json:"background,omitempty"`
+	Posts      []botStreamPost      `json:"posts,omitempty"` // of the main chat: the open decision first, then the newest: a post changes after it was sent
 }
 
 // botStreamMessage is "message": one of the thread's messages, oldest first, with its Markdown
@@ -100,6 +134,10 @@ type botStreamMessage struct {
 	// chat folds it. About is what such a message is about, in a line.
 	BetweenBots bool   `json:"betweenBots,omitempty"`
 	About       string `json:"about,omitempty"`
+	// Post is why a message from the bot's background work is in the main chat. CopyOf is the message
+	// there that this one, in the thread that asked, is a copy of: the owner's answer to such a post.
+	Post   *botStreamPost `json:"post,omitempty"`
+	CopyOf *botStreamRef  `json:"copyOf,omitempty"`
 	// WaitedUntil is when a message to the bot stopped waiting: its turn (the first that tried it)
 	// started, or ended without a start. Null while it waits. What the bot posted before then came first.
 	WaitedUntil *time.Time      `json:"waitedUntil,omitempty" tstype:"string | null"`
@@ -297,12 +335,12 @@ func readBotStreamState(ctx context.Context, v viewer, ref botRef) (botStreamSta
 			coalesce((SELECT a.status FROM agents a WHERE a.host = t.host AND a.id = t.agent_id), ''),
 			(SELECT count(*) FROM bot_goals g WHERE g.bot_id = b.id AND g.status IN ('queued', 'active', 'auditing', 'needs_input', 'paused')),
 			ARRAY(SELECT DISTINCT w.thread_id::text FROM bot_turns w WHERE w.bot_id = b.id AND w.status IN ('starting', 'running') ORDER BY 1),
-			EXISTS (SELECT 1 FROM bot_threads th WHERE th.id = $2::uuid AND th.is_default)
+			EXISTS (SELECT 1 FROM bot_threads th WHERE th.id = $2::uuid AND th.is_default), b.owner_main
 		FROM bots b LEFT JOIN LATERAL (
 			SELECT x.id, x.status, x.host, x.agent_id FROM bot_turns x WHERE x.bot_id = b.id AND x.thread_id = $2::uuid AND x.status IN ('starting', 'running')
 			ORDER BY x.lane_id = x.thread_id DESC, x.created_at, x.id LIMIT 1) t ON true
 		WHERE b.id = $1`, ref.ID, ref.Thread).Scan(&st.Status, &queued, &st.ActiveTurnID, &st.ActiveTurnStatus, &st.Host, &st.AgentID, &st.AgentStatus, &openGoals,
-		&st.WorkingThreads, &mainChat)
+		&st.WorkingThreads, &mainChat, &st.OwnerMain)
 	if err != nil {
 		return st, err
 	}
@@ -312,7 +350,19 @@ func readBotStreamState(ctx context.Context, v viewer, ref botRef) (botStreamSta
 	if st.Host != "" && st.AgentID != "" {
 		st.AgentURL = "/hosts/" + st.Host + "/agents/" + st.AgentID
 	}
-	rows, err := v.pool.Query(ctx, `SELECT id::text, thread_id::text, title, status, round_count, max_rounds, elapsed_ms, tokens_used, last_progress, blocked_reason
+	if st.OwnerMain {
+		if st.Background, err = readBotBackground(ctx, v, ref.ID); err != nil {
+			return st, err
+		}
+	}
+	if mainChat {
+		if st.Posts, err = readBotPosts(ctx, v, `p.bot_id = $1::uuid AND p.status NOT IN ('waiting', 'released')
+			ORDER BY p.reason = 'decision' AND p.status = 'posted' DESC, p.posted_at DESC, p.id LIMIT 30`, ref.ID); err != nil {
+			return st, err
+		}
+	}
+	rows, err := v.pool.Query(ctx, `SELECT id::text, thread_id::text, title, status, round_count, max_rounds, elapsed_ms, tokens_used, last_progress, blocked_reason,
+			status = 'needs_input' AND EXISTS (SELECT 1 FROM bot_owner_posts p WHERE p.goal_id = bot_goals.id AND p.status IN ('waiting', 'posted', 'dismissed'))
 		FROM bot_goals WHERE bot_id = $1::uuid AND status IN ('active', 'auditing', 'needs_input')
 		ORDER BY CASE WHEN status = 'needs_input' THEN 0 ELSE 1 END, updated_at DESC, id LIMIT 50`, ref.ID)
 	if err != nil {
@@ -320,7 +370,7 @@ func readBotStreamState(ctx context.Context, v viewer, ref botRef) (botStreamSta
 	}
 	st.Goals, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (botStreamGoal, error) {
 		var g botStreamGoal
-		if err := r.Scan(&g.ID, &g.ThreadID, &g.Title, &g.Status, &g.RoundCount, &g.MaxRounds, &g.ElapsedMs, &g.TokensUsed, &g.LastProgress, &g.BlockedReason); err != nil {
+		if err := r.Scan(&g.ID, &g.ThreadID, &g.Title, &g.Status, &g.RoundCount, &g.MaxRounds, &g.ElapsedMs, &g.TokensUsed, &g.LastProgress, &g.BlockedReason, &g.Posted); err != nil {
 			return g, err
 		}
 		if g.Status == bot.GoalNeedsInput {
@@ -332,12 +382,60 @@ func readBotStreamState(ctx context.Context, v viewer, ref botRef) (botStreamSta
 		return st, err
 	}
 	for i := range st.Goals {
-		if mainChat || st.Goals[i].ThreadID == ref.Thread {
+		if mainChat && !st.OwnerMain || st.Goals[i].ThreadID == ref.Thread {
 			st.ActiveGoal = &st.Goals[i]
 			break
 		}
 	}
 	return st, nil
+}
+
+// readBotBackground is what bot id, with bots.owner_main, does outside its main chat; nil before it has
+// a background thread.
+func readBotBackground(ctx context.Context, v viewer, id string) (*botStreamBackground, error) {
+	var bg botStreamBackground
+	err := v.pool.QueryRow(ctx, `SELECT h.id::text, count(t.id) FILTER (WHERE t.status <> 'queued'), count(t.id) FILTER (WHERE t.status = 'queued'),
+			coalesce((array_agg(coalesce(g.title, r.name, '') ORDER BY t.created_at, t.id) FILTER (WHERE t.status <> 'queued'))[1], '')
+		FROM bot_threads h JOIN bot_threads m ON m.bot_id = h.bot_id AND m.is_default
+		LEFT JOIN bot_turns t ON t.bot_id = h.bot_id AND t.status IN ('queued', 'starting', 'running') AND t.lane_id <> m.id
+		LEFT JOIN bot_goals g ON g.id = t.goal_id LEFT JOIN bot_routines r ON r.id = t.routine_id
+		WHERE h.bot_id = $1::uuid AND h.is_background GROUP BY h.id`, id).Scan(&bg.ThreadID, &bg.Working, &bg.Queued, &bg.Doing)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	return &bg, err
+}
+
+// readBotPosts is the posts p that where names, with the messages they link to.
+func readBotPosts(ctx context.Context, v viewer, where string, args ...any) ([]botStreamPost, error) {
+	rows, err := v.pool.Query(ctx, `SELECT p.id::text, coalesce(p.message_id, 0), p.reason, p.status, p.title, coalesce(p.answer_message_id, 0),
+			coalesce(a.id, 0), coalesce(a.thread_id::text, ''), coalesce(left(a.body, 1000), ''),
+			coalesce((SELECT jsonb_agg(jsonb_build_object('id', m.id, 'threadId', m.thread_id, 'text', left(m.body, 1000)) ORDER BY m.id)
+				FROM bot_messages m WHERE m.id = ANY(p.about_message_ids)), '[]')
+		FROM bot_owner_posts p LEFT JOIN bot_messages a ON a.id = p.asked_message_id AND a.bot_id = p.bot_id
+		WHERE `+where, args...)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (botStreamPost, error) {
+		var p botStreamPost
+		var asked botStreamRef
+		var about []byte
+		if err := r.Scan(&p.ID, &p.MessageID, &p.Reason, &p.Status, &p.Title, &p.AnswerID, &asked.ID, &asked.ThreadID, &asked.Text, &about); err != nil {
+			return p, err
+		}
+		if err := json.Unmarshal(about, &p.About); err != nil {
+			return p, err
+		}
+		for i := range p.About {
+			p.About[i].Text = botAbout(p.About[i].Text)
+		}
+		if asked.ID != 0 {
+			asked.Text = botAbout(asked.Text)
+			p.Asked = &asked
+		}
+		return p, nil
+	})
 }
 
 // botTurnLabel is what a bot is doing, in a word: Running (a turn is starting or running), Queued
@@ -357,12 +455,14 @@ func botTurnLabel(status, activeTurn string, queued int64) string {
 }
 
 // readBotHistory is where the thread's messages begin and end, where its unread ones begin, and
-// the bot's newest message.
+// the bot's newest message: this thread's with bots.owner_main, as what is read there says nothing of
+// the main chat, or the other way round.
 func readBotHistory(ctx context.Context, v viewer, ref botRef) (h botStreamHistory, err error) {
 	err = v.pool.QueryRow(ctx, `SELECT coalesce((SELECT id FROM bot_messages WHERE thread_id = $2::uuid ORDER BY id LIMIT 1), 0),
 		coalesce((SELECT id FROM bot_messages WHERE thread_id = $2::uuid ORDER BY id DESC LIMIT 1), 0),
 		coalesce((SELECT min(message_id) FROM bot_unread_messages WHERE bot_id = $1::uuid AND thread_id = $2::uuid), 0),
-		coalesce((SELECT max(id) FROM bot_messages WHERE bot_id = $1::uuid), 0)`, ref.ID, ref.Thread).Scan(&h.FirstID, &h.LastID, &h.UnreadID, &h.LatestID)
+		coalesce((SELECT max(m.id) FROM bot_messages m JOIN bots b ON b.id = m.bot_id
+			WHERE m.bot_id = $1::uuid AND (NOT b.owner_main OR m.thread_id = $2::uuid)), 0)`, ref.ID, ref.Thread).Scan(&h.FirstID, &h.LastID, &h.UnreadID, &h.LatestID)
 	return h, err
 }
 
@@ -382,7 +482,8 @@ func (a *app) readBotMessagesOrdered(ctx context.Context, r *http.Request, v vie
 	}
 	rows, err := v.pool.Query(ctx, `SELECT m.id, m.thread_id::text, m.role, m.origin_class, m.author, m.body, coalesce(m.turn_id::text, ''), coalesce(m.client_message_id, ''), m.created_at,
 			s.from_owner, s.sender, CASE WHEN m.role = 'bot' AND t.backup_for <> '' THEN t.provider || '/' || t.model ELSE '' END, CASE WHEN m.role = 'bot' THEN coalesce(t.backup_for, '') ELSE '' END,
-			bs.between_bots,
+			bs.between_bots AND NOT h.is_background, -- there it is all there is, so nothing is folded
+			coalesce(o.id, 0), coalesce(o.thread_id::text, ''),
 			CASE WHEN m.role <> 'user' THEN NULL WHEN t.id IS NULL THEN m.created_at WHEN t.retry_of_turn_id IS NULL THEN coalesce(t.started_at, t.finished_at)
 				ELSE (WITH RECURSIVE tries AS (SELECT x.id, x.retry_of_turn_id, x.started_at FROM bot_turns x WHERE x.id = t.retry_of_turn_id
 					UNION SELECT x.id, x.retry_of_turn_id, x.started_at FROM bot_turns x JOIN tries y ON x.id = y.retry_of_turn_id)
@@ -390,14 +491,20 @@ func (a *app) readBotMessagesOrdered(ctx context.Context, r *http.Request, v vie
 		FROM (SELECT * FROM bot_messages WHERE thread_id = $1 AND id > $2 AND ($3::bigint = 0 OR id < $3) ORDER BY id `+order+` LIMIT $4) m
 		JOIN bot_message_senders s ON s.message_id = m.id
 		JOIN bot_message_search bs ON bs.id = m.id
+		JOIN bot_threads h ON h.id = m.thread_id
+		LEFT JOIN bot_messages o ON o.id = m.copy_of_message_id
 		LEFT JOIN bot_turns t ON t.id = m.turn_id ORDER BY m.id`, thread, after, before, limit)
 	if err != nil {
 		return nil, err
 	}
 	msgs, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (botStreamMessage, error) {
 		var m botStreamMessage
-		if err := r.Scan(&m.ID, &m.ThreadID, &m.Role, &m.OriginClass, &m.Author, &m.Body, &m.TurnID, &m.ClientMessageID, &m.CreatedAt, &m.FromOwner, &m.Sender, &m.BackupModel, &m.BackupFor, &m.BetweenBots, &m.WaitedUntil); err != nil {
+		var of botStreamRef
+		if err := r.Scan(&m.ID, &m.ThreadID, &m.Role, &m.OriginClass, &m.Author, &m.Body, &m.TurnID, &m.ClientMessageID, &m.CreatedAt, &m.FromOwner, &m.Sender, &m.BackupModel, &m.BackupFor, &m.BetweenBots, &of.ID, &of.ThreadID, &m.WaitedUntil); err != nil {
 			return m, err
+		}
+		if of.ID != 0 { // the owner's own words, passed on
+			m.CopyOf, m.FromOwner, m.Sender, m.BetweenBots = &of, true, "", false
 		}
 		if m.BetweenBots && m.Role == "bot" && botSpeaksTo(m.Body, v.acct.Username, botOwnerName) {
 			m.BetweenBots = false
@@ -431,7 +538,16 @@ func (a *app) readBotMessagesOrdered(ctx context.Context, r *http.Request, v vie
 	if err != nil {
 		return nil, err
 	}
+	posts, err := readBotPosts(ctx, v, `p.message_id = ANY($1) AND p.status <> 'released'`, msgIDs)
+	if err != nil {
+		return nil, err
+	}
+	postOf := map[int64]*botStreamPost{}
+	for i := range posts {
+		postOf[posts[i].MessageID] = &posts[i]
+	}
 	for i := range msgs {
+		msgs[i].Post = postOf[msgs[i].ID]
 		msgs[i].HTML = botMessageHTML(msgs[i].Body, files)
 		if cards := cardsByMsg[msgs[i].ID]; len(cards) > 0 {
 			msgs[i].Cards = cards
@@ -890,7 +1006,7 @@ func sameBotStreamState(a, b botStreamState) bool {
 		a.Label != b.Label || a.QueuedTurns != b.QueuedTurns || a.ActiveTurnID != b.ActiveTurnID ||
 		a.ActiveTurnStatus != b.ActiveTurnStatus || a.Host != b.Host || a.AgentID != b.AgentID ||
 		a.AgentStatus != b.AgentStatus || a.AgentURL != b.AgentURL || a.OpenGoals != b.OpenGoals ||
-		!slices.Equal(a.WorkingThreads, b.WorkingThreads) {
+		!slices.Equal(a.WorkingThreads, b.WorkingThreads) || a.OwnerMain != b.OwnerMain || !reflect.DeepEqual(a.Background, b.Background) || !reflect.DeepEqual(a.Posts, b.Posts) {
 		return false
 	}
 	return slices.Equal(a.Goals, b.Goals) // activeGoal is one of them, by the thread

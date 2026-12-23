@@ -979,6 +979,9 @@ body.bots-next-body {
 #bots-next .gap-x-3 {
   column-gap: calc(var(--spacing, 0.25rem) * 3);
 }
+#bots-next .gap-x-4 {
+  column-gap: calc(var(--spacing, 0.25rem) * 4);
+}
 #bots-next .gap-y-1 {
   row-gap: var(--spacing, 0.25rem);
 }
@@ -1492,8 +1495,14 @@ body.bots-next-body {
       background-color: color-mix(in oklab, var(--bg-muted) 60%, transparent);
     }
   }
+  #bots-next .hover\:bg-subtle:hover {
+    background-color: var(--bg-subtle);
+  }
   #bots-next .hover\:text-fg:hover {
     color: var(--fg);
+  }
+  #bots-next .hover\:text-muted:hover {
+    color: var(--muted);
   }
   #bots-next .hover\:text-on-accent:hover {
     color: var(--panel);

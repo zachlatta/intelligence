@@ -1,11 +1,11 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { installDom, type DomEnv } from "./testutil/dom.ts";
 import { FakeEventSource } from "./testutil/eventsource.ts";
-import type { BotRosterRow, BotStreamGoal, BotStreamMessage, BotStreamStart, BotStreamState, BotStreamTurn } from "./api/types.gen.ts";
+import type { BotRosterRow, BotStreamGoal, BotStreamMessage, BotStreamPost, BotStreamStart, BotStreamState, BotStreamTurn } from "./api/types.gen.ts";
 import { SKILLS_DIR } from "./bots/logic.ts";
 import { applyEvent, chatItems, emptyThread, hasNewer, hasOlder, isOpen, lastMessageId, openAt, startText, threadCancelTarget, threadGoals, threadStatus, withNewer, withOlder, withWindow, type OutMessage, type ThreadState } from "./bots_next/chatstate.ts";
 import { hitSpeaker, messageSearchQuery, parseSearchRow, searchTerms, snippetSegments } from "./bots_next/search.ts";
-import { answerTo, Engine } from "./bots_next/engine.ts";
+import { answerTo, Engine, type GoalRef } from "./bots_next/engine.ts";
 import { patchHTML } from "./bots_next/html.ts";
 import { Drafts, ScrollPlaces, type Draft, type KeyValue } from "./bots_next/memory.ts";
 import { Outbox, withFiles, type OutboxDeps } from "./bots_next/outbox.ts";
@@ -105,6 +105,11 @@ describe("a thread's state", () => {
     const asking = applyEvent(t, "th-1", "bot", state([{ id: "g1", threadId: "th-1", status: "active" }, { id: "g2", threadId: "th-2", status: "needs_input" }, { id: "g3", threadId: "th-1", status: "needs_input" }, { id: "g4", threadId: "th-2", status: "active" }]));
     expect(threadGoals(asking, "th-1").map((g) => g.id)).toEqual(["g3", "g1"]);
     expect(threadGoals(asking, "th-1", true).map((g) => g.id)).toEqual(["g2", "g3", "g1"]);
+    const posted = { ...asking, bot: { ...asking.bot, goals: (asking.bot?.goals ?? []).map((g) => ({ ...g, posted: true })) } } as ThreadState;
+    expect(threadGoals(posted, "th-1", true).map((g) => g.id)).toEqual(["g3", "g1"]); // its question is a post there
+    const p = { id: "p", reason: "decision", status: "posted" } as unknown as BotStreamPost;
+    const row = chatItems({ ...asking, messages: [msg(9, { post: p })], bot: { ...asking.bot, posts: [{ ...p, status: "answered" }] } as unknown as BotStreamState }, []);
+    expect(row[0]?.kind === "message" && row[0].post?.status).toBe("answered"); // as it is now
     expect(threadStatus(t)).toBe("");
     const queued = applyEvent(t, "th-1", "turns", { turns: [turn("b", "queued"), turn("a", "queued")] });
     expect(threadStatus(queued)).toBe("Queued (2)");
@@ -1154,6 +1159,29 @@ describe("in a page", () => {
       say("Maple Park");
       expect(sent()).toEqual(["", "not", "not", "g1"]);
       expect(to()).toBe(""); // on its way: the next one is not another answer
+    });
+
+    test("in a main chat that is only the owner's, a message answers the open decision, and Reply picks another post", () => {
+      begin();
+      const post = (id: string, reason: string, status = "posted"): object => ({ id, reason, status, title: id, messageId: 1, about: [] });
+      const posts = (...p: object[]): BotStreamState => ({ status: "active", ownerMain: true, goals: [], posts: p }) as unknown as BotStreamState;
+      const to = (): string => answerTo(engine.store.get(), "th-chief")?.id ?? "";
+      const say = (text: string): void => void engine.send("chief", "th-chief", text, []).catch(() => {});
+      last().emit("ready", posts(post("late", "urgent"), post("cost", "asked")));
+      expect(to()).toBe(""); // only a decision is answered without being picked
+      say("Hello");
+      last().emit("bot", posts(post("day", "decision"), post("late", "urgent")));
+      expect(to()).toBe("day");
+      expect(answerTo(engine.store.get(), "th-chief")).toBe(answerTo(engine.store.get(), "th-chief")); // or the box draws for ever
+      engine.answering("th-chief", engine.post("th-chief", "late") as GoalRef);
+      say("Sent");
+      expect(to()).toBe("day");
+      engine.decline("th-chief");
+      say("Is it raining?");
+      last().emit("bot", posts(post("place", "decision"), post("day", "decision", "dismissed"))); // the next one
+      say("The boathouse");
+      expect(engine.store.get().outbox.map((o) => o.postId ?? (o.notAnswer ? "not" : ""))).toEqual(["", "late", "not", "place"]);
+      expect([to(), engine.post("th-chief", "day")]).toEqual(["", undefined]);
     });
 
     test("an answer opens the goal's thread, and an edit of one that failed answers it still", () => {

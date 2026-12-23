@@ -2,13 +2,13 @@
 // under one key, as are a live reply and the reply it becomes, so each changes in place.
 
 import { memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import type { BotStreamCard, BotStreamMessage, BotStreamStart, BotStreamStep, BotStreamTurn } from "../api/types.gen";
+import type { BotStreamCard, BotStreamMessage, BotStreamPost, BotStreamStart, BotStreamStep, BotStreamTurn } from "../api/types.gen";
 import { elapsed } from "../bots/logic";
 import { mountMCPAppCard } from "../bots/mcp_host";
 import { showFiles } from "./attachments";
 import { startText, type ChatItem, type FoldItem, type OutMessage } from "./chatstate";
 import { patchHTML } from "./html";
-import { cx, Icon, Time, useEngine } from "./ui";
+import { AnswerButton, cx, Icon, MessageLink, Time, useApp, useEngine, type Chat } from "./ui";
 
 /** Html shows HTML the server rendered, changing only the blocks that changed. */
 export function Html({ html, className }: { html: string; className?: string }): ReactNode {
@@ -120,10 +120,49 @@ function Meta({ m, agentUrl, next }: { m: BotStreamMessage; agentUrl: string; ne
   );
 }
 
+const REASONS: Record<string, [string, string]> = {
+  decision: ["Needs your decision", "bg-orange-bg text-orange"], asked: ["What you asked for", "bg-raised text-fg-2"], urgent: ["Urgent", "bg-red-bg text-red"],
+};
+const CLOSED: Record<string, string> = { answered: "Answered", dismissed: "Dismissed", withdrawn: "No longer needed" };
+
+/** PostReason says why the bot's background work brought this message to the main chat. */
+function PostReason({ post, chat }: { post: BotStreamPost; chat: Chat }): ReactNode {
+  const [label, color] = REASONS[post.reason] ?? [post.reason, "bg-raised"];
+  return (
+    <div className="mb-1.5 flex min-w-0 items-center gap-2 text-[13px] text-muted">
+      <span className={cx("shrink-0 rounded-full px-2.5 py-0.5 text-[12px] font-semibold", color)}>{label}</span>
+      {post.asked && <MessageLink chat={chat} to={post.asked} className="tap flex min-w-0 items-center text-muted hover:text-fg"><span className="truncate">“{post.asked.text || "your message"}”</span></MessageLink>}
+    </div>
+  );
+}
+
+/** PostFoot links to the work a post is about, and takes the owner's answer. */
+function PostFoot({ post, chat }: { post: BotStreamPost; chat: Chat }): ReactNode {
+  const engine = useEngine();
+  const offline = useApp((s) => s.offlineUpdated !== "");
+  const [busy, setBusy] = useState(false);
+  const open = post.status === "posted" && !chat.bot.archived;
+  const decision = post.reason === "decision";
+  const dismiss = (): void => {
+    setBusy(true);
+    void engine.dismissPost(chat.bot.id, post.id).then((ok) => ok || setBusy(false));
+  };
+  const link = "tap inline-flex items-center text-[13px] text-muted hover:text-fg hover:underline";
+  return (
+    <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1">
+      {open && <AnswerButton bot={chat.bot} goal={{ id: post.id, threadId: chat.threadId, title: post.title, post: true }} label={decision ? "Answer" : "Reply"} quiet={!decision} />}
+      {open && decision && !offline && <button type="button" disabled={busy} onClick={dismiss} className={cx(link, "disabled:opacity-60")}>Dismiss</button>}
+      {CLOSED[post.status] && <span className="text-[13px] font-medium text-fg-2">{post.answerId
+        ? <MessageLink chat={chat} to={{ id: post.answerId, threadId: chat.threadId }} className="tap inline-flex items-center text-fg-2 hover:underline">{CLOSED[post.status]}</MessageLink> : CLOSED[post.status]}</span>}
+      {post.about.map((m, i) => <MessageLink key={m.id} chat={chat} to={m} className={link}>{post.about.length > 1 ? `Background message ${i + 1}` : "See the background"}</MessageLink>)}
+    </div>
+  );
+}
+
 /** BotReply is a bot's reply, live (turn) or posted (message). One for another bot (to) shows only what is being done: it will be folded. */
-function BotReply(props: { message: BotStreamMessage | null; turn: BotStreamTurn | null; html: string; doing: string; steps: BotStreamStep[]; startedAt?: string; to?: string; agentUrl: string; send: (text: string) => Promise<void> }): ReactNode {
+function BotReply(props: { message: BotStreamMessage | null; turn: BotStreamTurn | null; html: string; doing: string; steps: BotStreamStep[]; startedAt?: string; to?: string; agentUrl: string; send: (text: string) => Promise<void>; chat: Chat; post?: BotStreamPost }): ReactNode {
   const [open, setOpen] = useState(false); // steps the reader opened stay open as they change
-  const { message, turn, steps, startedAt, to } = props;
+  const { message, turn, steps, startedAt, to, chat, post } = props;
   const html = to ? "" : props.html;
   const now = props.doing || (turn?.status === "starting" ? "Getting started" : "Thinking…");
   const worked = message && startedAt ? Date.parse(message.createdAt) - Date.parse(startedAt) : 0;
@@ -131,7 +170,9 @@ function BotReply(props: { message: BotStreamMessage | null; turn: BotStreamTurn
   return (
     <>
       {(turn || steps.length > 0) && <Doing text={text} steps={steps} turn={turn} open={open} onToggle={setOpen} />}
+      {post && <PostReason post={post} chat={chat} />}
       {html && <Html html={html} className="text-base" />}
+      {post && <PostFoot post={post} chat={chat} />}
       {message?.cards?.map((c) => c.appUrl && <McpApp key={c.id} card={c} send={props.send} />)}
       {message?.backupModel && (
         <p className="mt-1.5 text-xs text-muted wrap-anywhere" data-backup>Answered by the backup model {message.backupModel}: {message.backupFor} could not run.</p>
@@ -150,7 +191,7 @@ function OutState({ out }: { out: OutMessage }): ReactNode {
   const act = "tap rounded-md px-1.5 font-medium text-fg underline underline-offset-2";
   const edit = (): void => {
     const words = engine.outbox.discard(out.clientId);
-    const goal = out.goalId && engine.goal(out.botId, out.goalId);
+    const goal = out.postId ? engine.post(out.threadId, out.postId) : out.goalId && engine.goal(out.botId, out.goalId);
     if (goal) engine.answering(out.threadId, goal);
     window.dispatchEvent(new CustomEvent("bots-next:edit", { detail: { threadId: out.threadId, text: words } }));
   };
@@ -214,7 +255,7 @@ function OtherMessage({ message, start, next, retry, retryLabel }: { message: Bo
 }
 
 /** UserMessage is the owner's own message, sent or being sent. */
-function UserMessage({ message, out, start, next, retry, retryLabel }: { message: BotStreamMessage | null; out: OutMessage | null; start?: BotStreamStart; next?: boolean; retry: (turnId: string) => Promise<boolean>; retryLabel?: string }): ReactNode {
+function UserMessage({ chat, message, out, start, next, retry, retryLabel }: { chat: Chat; message: BotStreamMessage | null; out: OutMessage | null; start?: BotStreamStart; next?: boolean; retry: (turnId: string) => Promise<boolean>; retryLabel?: string }): ReactNode {
   const bubble = "on-raised rounded-[20px] bg-raised px-4 py-2.5 text-[15px] leading-normal";
   return (
     <>
@@ -224,6 +265,7 @@ function UserMessage({ message, out, start, next, retry, retryLabel }: { message
           {out?.files.map((f, i) => <div key={i} className="text-[12.5px] text-muted">{f}</div>)}
         </div>
       )}
+      {message?.copyOf && <div className="mt-1 text-right text-xs text-muted"><MessageLink chat={chat} to={message.copyOf} className="tap inline-flex items-center text-muted hover:text-fg hover:underline">Your answer in the main chat</MessageLink></div>}
       {start && <StartLine start={start} retry={retry} retryLabel={retryLabel} className="mt-1.5 text-right" />}
       {message ? <Meta m={message} agentUrl="" next={next} /> : out && <OutState out={out} />}
     </>
@@ -266,7 +308,7 @@ export const FoldRow = memo(function FoldRow({ item, open, toggle }: { item: Fol
   );
 }, (a, b) => a.open === b.open && a.toggle === b.toggle && (["key", "who", "about", "count", "failed", "from", "to"] as const).every((k) => a.item[k] === b.item[k]));
 
-export const Row = memo(function Row({ item, highlighted = false, send, retry, retryLabel = "Retry" }: { item: Exclude<ChatItem, FoldItem>; highlighted?: boolean; send: (text: string) => Promise<void>; retry: (turnId: string) => Promise<boolean>; retryLabel?: string }): ReactNode {
+export const Row = memo(function Row({ chat, item, highlighted = false, send, retry, retryLabel = "Retry" }: { chat: Chat; item: Exclude<ChatItem, FoldItem>; highlighted?: boolean; send: (text: string) => Promise<void>; retry: (turnId: string) => Promise<boolean>; retryLabel?: string }): ReactNode {
   const role = item.kind === "message" ? item.message.role : item.kind === "out" ? "user" : item.kind === "start" ? "system" : "bot";
   const id = item.kind === "message" ? item.message.id : undefined;
   const turn = item.kind === "message" ? item.message.turnId : item.kind === "out" ? undefined : item.kind === "start" ? item.start.turnId : item.turn.id;
@@ -275,23 +317,23 @@ export const Row = memo(function Row({ item, highlighted = false, send, retry, r
   if (item.kind === "failed") body = <TurnFailed turn={item.turn} retry={retry} retryLabel={retryLabel} />;
   else if (item.kind === "start") body = <StartLine start={item.start} retry={retry} retryLabel={retryLabel} className="text-center" />;
   else if (other) body = <OtherMessage message={item.message} start={item.start} next={item.next} retry={retry} retryLabel={retryLabel} />;
-  else if (role === "user") body = <UserMessage message={item.kind === "message" ? item.message : null} out={item.kind === "out" ? item.out : null}
+  else if (role === "user") body = <UserMessage chat={chat} message={item.kind === "message" ? item.message : null} out={item.kind === "out" ? item.out : null}
     start={item.kind === "message" ? item.start : undefined} next={item.kind === "message" && item.next} retry={retry} retryLabel={retryLabel} />;
   else if (role === "bot") {
     body = item.kind === "message"
-      ? <BotReply message={item.message} turn={null} html={item.message.html} doing="" steps={item.steps} startedAt={item.startedAt} agentUrl={item.agentUrl} send={send} />
-      : item.kind === "live" && <BotReply message={null} turn={item.turn} html={item.activity?.html ?? ""} doing={item.activity?.doing ?? ""} steps={item.activity?.steps ?? []} to={item.to} agentUrl="" send={send} />;
+      ? <BotReply chat={chat} post={item.post} message={item.message} turn={null} html={item.message.html} doing="" steps={item.steps} startedAt={item.startedAt} agentUrl={item.agentUrl} send={send} />
+      : item.kind === "live" && <BotReply chat={chat} message={null} turn={item.turn} html={item.activity?.html ?? ""} doing={item.activity?.doing ?? ""} steps={item.activity?.steps ?? []} to={item.to} agentUrl="" send={send} />;
   } else if (item.kind === "message") body = <Html html={item.message.html} className="text-center text-[13px] text-muted" />;
   return (
-    <article data-key={item.key} data-role={role} data-kind={item.kind} data-message-id={id} data-from={other ? "other" : undefined} data-turn-id={turn || undefined} data-highlighted={highlighted || undefined}
+    <article data-key={item.key} data-role={role} data-kind={item.kind} data-message-id={id} data-from={other ? "other" : undefined} data-turn-id={turn || undefined} data-post={item.kind === "message" ? item.post?.reason : undefined} data-post-status={item.kind === "message" ? item.post?.status : undefined} data-highlighted={highlighted || undefined}
       className={cx("group/msg relative min-w-0 max-w-full", role === "user" ? cx("max-w-[85%] md:max-w-[72%]", other ? "self-start" : "self-end") : role === "bot" ? "self-stretch" : "max-w-[34rem] self-center", highlighted && "jump-highlight")}>
       {body}
     </article>
   );
-}, (a, b) => a.highlighted === b.highlighted && a.send === b.send && a.retry === b.retry && a.retryLabel === b.retryLabel && sameItem(a.item, b.item));
+}, (a, b) => a.chat === b.chat && a.highlighted === b.highlighted && a.send === b.send && a.retry === b.retry && a.retryLabel === b.retryLabel && sameItem(a.item, b.item));
 
 function sameItem(a: ChatItem, b: ChatItem): boolean {
-  if (a.kind === "message" && b.kind === "message") return a.message === b.message && a.agentUrl === b.agentUrl && a.start === b.start && a.next === b.next && (a.steps === b.steps || (!a.steps.length && !b.steps.length));
+  if (a.kind === "message" && b.kind === "message") return a.message === b.message && a.agentUrl === b.agentUrl && a.start === b.start && a.next === b.next && a.post === b.post && (a.steps === b.steps || (!a.steps.length && !b.steps.length));
   if (a.kind === "out" && b.kind === "out") return a.out === b.out;
   if (a.kind === "start" && b.kind === "start") return a.start === b.start;
   if (a.kind === "live" && b.kind === "live") return a.activity === b.activity && a.turn.id === b.turn.id && a.turn.agentUrl === b.turn.agentUrl && a.turn.status === b.turn.status && a.turn.startedAt === b.turn.startedAt && a.to === b.to;

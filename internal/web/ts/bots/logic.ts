@@ -32,6 +32,7 @@ export interface BotFormValues {
   role: string;
   template?: string;
   primary?: boolean;
+  ownerMain?: boolean; // its main chat is only the owner and the bot
   modelGroup: string; // a model group's id; "" for the fixed model alone
   bgModelGroup: string;
   preferModel: boolean; // with a group, the fixed model goes first and the group is its backup
@@ -112,6 +113,7 @@ export function botPatch(v: BotFormValues, browserTz = "UTC"): BotPatch {
     quietHours: quietHours(v, browserTz),
   };
   if (v.primary !== undefined) patch.primary = !!v.primary;
+  if (v.ownerMain !== undefined) patch.ownerMain = v.ownerMain;
   return patch;
 }
 
@@ -137,6 +139,7 @@ export interface RoutineFormValues {
   modelClass: string;
   maxConsecutiveFailures: string;
   isolatedSession: boolean;
+  postsToMain: boolean; // for the owner to read, where the main chat is only theirs
 }
 
 /** routineSpec is the routine form as POST (or PUT) /api/bots/{id}/routines's body: exactly one cadence. */
@@ -148,6 +151,7 @@ export function routineSpec(v: RoutineFormValues, browserTz = "UTC"): BotRoutine
     overlapPolicy: v.overlapPolicy || "skip",
     modelClass: v.modelClass || "background",
     isolatedSession: v.isolatedSession,
+    postsToMain: v.postsToMain,
   };
   const max = v.maxConsecutiveFailures.trim();
   if (max !== "") spec.maxConsecutiveFailures = Number(max);

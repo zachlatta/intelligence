@@ -652,9 +652,7 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 		if err != nil || wait {
 			return nil, err
 		}
-		// Its own folder, unless it is the main chat's (which keeps the bot's), a container's, or the
-		// bot runs one turn at a time.
-		ownFolder := b.Runtime == RuntimePaseo && lane != b.DefaultThreadID && !b.oneAtATime()
+		ownFolder := b.ownFolder(lane)
 		if !ownFolder && b.Runtime == RuntimePaseo && mainBusy {
 			return nil, waitsItsTurnTx(ctx, tx, t.ID)
 		}
@@ -700,20 +698,22 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 			return nil, err
 		}
 		if t.Kind == "message" || t.Kind == "goal" {
-			mrows, err := tx.Query(ctx, `SELECT id, origin_class, author, body, created_at FROM bot_messages WHERE turn_id = $1 AND role = 'user' ORDER BY id`, t.ID)
+			mrows, err := tx.Query(ctx, `SELECT id, origin_class, author, body, created_at, coalesce(answer_to_message_id, 0), coalesce(copy_of_message_id, 0),
+					coalesce((SELECT p.title FROM bot_owner_posts p WHERE p.answer_message_id IN (m.id, m.copy_of_message_id) ORDER BY p.created_at DESC LIMIT 1), '')
+				FROM bot_messages m WHERE turn_id = $1 AND role = 'user' ORDER BY id`, t.ID)
 			if err != nil {
 				return nil, err
 			}
 			in.Messages, err = pgx.CollectRows(mrows, func(r pgx.CollectableRow) (Message, error) {
 				var m Message
-				return m, r.Scan(&m.ID, &m.Origin, &m.Author, &m.Body, &m.CreatedAt)
+				return m, r.Scan(&m.ID, &m.Origin, &m.Author, &m.Body, &m.CreatedAt, &m.answerTo, &m.copyOf, &m.passedOn)
 			})
 			if err != nil {
 				return nil, err
 			}
 			// A new agent knows nothing of the thread: its prompt carries the thread's recent
 			// conversation (a warm agent gets the turn prompt alone, and has it already).
-			if in.History, err = threadHistory(ctx, tx, t); err != nil {
+			if in.History, err = threadHistory(ctx, tx, b, t); err != nil {
 				return nil, err
 			}
 		}
@@ -788,14 +788,16 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 		// on another model or not, never takes a thread's agent away from it); a routine that is not
 		// isolated, its own last turn's. No lane takes another's: both may be at work at once.
 		var prevAgent, prevHost, prevProvider, prevModel, prevRulesHash, prevAgentStatus string
-		var prevLastAt time.Time
+		var prevBeganAt, prevLastAt time.Time
+		var prevSeen *int64
 		var prevBaseJSON, prevWroteJSON, prevEndJSON []byte
 		warm := `SELECT t.agent_id, t.host, t.provider, t.model, t.prompt_rules_hash, t.base_files, t.written_files,
-				coalesce(t.end_files, 'null'::jsonb), coalesce(a.status, ''), coalesce(t.finished_at, t.created_at)
+				coalesce(t.end_files, 'null'::jsonb), coalesce(a.status, ''), coalesce(t.finished_at, t.created_at), coalesce(t.started_at, t.created_at),
+				coalesce(t.note_from_id, t.main_seen_id)
 			FROM bot_turns t LEFT JOIN agents a ON a.host = t.host AND a.id = t.agent_id
-			WHERE t.bot_id = $1 AND t.lane_id = $3 AND t.agent_id <> '' AND t.status = 'succeeded' AND NOT t.isolated_session AND t.runtime = $2
-			ORDER BY t.finished_at DESC LIMIT 1`
-		err = tx.QueryRow(ctx, warm, b.ID, b.Runtime, lane).Scan(&prevAgent, &prevHost, &prevProvider, &prevModel, &prevRulesHash, &prevBaseJSON, &prevWroteJSON, &prevEndJSON, &prevAgentStatus, &prevLastAt)
+			WHERE t.id = (SELECT p.id FROM bot_turns p WHERE p.bot_id = $1 AND ` + b.sessionOf(lane) + ` AND p.agent_id <> '' AND p.status = 'succeeded'
+				AND NOT p.isolated_session AND p.runtime = $2 ORDER BY p.finished_at DESC LIMIT 1)`
+		err = tx.QueryRow(ctx, warm, b.ID, b.Runtime).Scan(&prevAgent, &prevHost, &prevProvider, &prevModel, &prevRulesHash, &prevBaseJSON, &prevWroteJSON, &prevEndJSON, &prevAgentStatus, &prevLastAt, &prevBeganAt, &prevSeen)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return nil, err
 		}
@@ -806,7 +808,7 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 			}
 			// Build the new-session handoff from the lane's most recent session that did useful
 			// work, skipping newer failed attempts that did none (and noting them in the handoff).
-			if in.Handoff, hadPriorSession, err = loadLaneHandoff(ctx, tx, b.ID, lane); err != nil {
+			if in.Handoff, hadPriorSession, err = loadLaneHandoff(ctx, tx, b, lane); err != nil {
 				return nil, err
 			}
 		}
@@ -820,6 +822,9 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 		// Whether the turn may continue prevAgent, if its host, provider and model stay the same.
 		mayContinue := !args.IsolatedSession && t.RetryOfTurnID == nil && prevAgent != "" && rulesMatch && !routineClosed
 		in.Provider = args.Provider
+		if in.Other, err = loadOtherSide(ctx, tx, b, t, lane, false, nil, now, now, now); err != nil {
+			return nil, err
+		}
 		system, turn := BuildPrompt(in)
 		args.Prompt, args.TurnPrompt = system+"\n"+turn, turn
 		if ownFolder {
@@ -859,6 +864,9 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 			warmIn.Continuing = true
 			warmIn.AwayFor = now.Sub(prevLastAt)
 			warmIn.ChangedFiles = diffBotFiles(prevFiles, curAll)
+			if warmIn.Other, err = loadOtherSide(ctx, tx, b, t, lane, true, prevSeen, prevBeganAt, prevLastAt, now); err != nil {
+				return nil, err
+			}
 			_, args.TurnPrompt = BuildPrompt(warmIn)
 		}
 		// Only the files written into the directory are the agent's to load: the whole prompt
@@ -894,7 +902,7 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 				}
 			}
 			spec.ModelGroup = groupName
-			first, err := e.firstModels(ctx, tx, t, lane, b.Runtime, fixed, group, groupName, prefer, args.IsolatedSession)
+			first, err := e.firstModels(ctx, tx, b, t, lane, fixed, group, groupName, prefer, args.IsolatedSession)
 			if err != nil {
 				return nil, err
 			}
@@ -1005,13 +1013,19 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 				return nil, err
 			}
 		}
+		var mainSeen any
+		if b.OwnerMain {
+			if mainSeen, err = newestMainTx(ctx, tx, b); err != nil {
+				return nil, err
+			}
+		}
 		baseJSON, _ := json.Marshal(base)
 		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET status = 'starting', host = $2, runtime = $3, provider = $4, model = $5, thinking = $6,
 				isolated_session = $7, start_command_id = $8, base_files = $9, transcript_seq = $10, started_at = $11,
 				model_group_id = $12, model_suggestion_id = $13, own_folder = $14, backup_for = $15, start_retry_at = NULL,
-				prompt_rules_hash = $16, session_break_reason = $17, handoff_included = $18
+				prompt_rules_hash = $16, session_break_reason = $17, handoff_included = $18, main_seen_id = $19
 			WHERE id = $1`, t.ID, d.Host, b.Runtime, args.Provider, args.Model, args.Thinking, args.IsolatedSession, d.CommandID, baseJSON, seq, now,
-			groupRef, suggestionRef, args.LaneID != "", backupFor, rulesHash, breakReason, in.Handoff != ""); err != nil {
+			groupRef, suggestionRef, args.LaneID != "", backupFor, rulesHash, breakReason, in.Handoff != "", mainSeen); err != nil {
 			return nil, err
 		}
 		return nil, publish(ctx, tx, account, b.ID)
@@ -1062,12 +1076,20 @@ func (e *Engine) pickGroupModel(ctx context.Context, tx pgx.Tx, account int64, b
 // threadHistory is the thread's messages other than turn's new ones, oldest first: at most
 // historyMessages of them, within historyBudget (clipHistory). A turn that waited to start has
 // later ones there too. Each user message whose turn did not answer it says what became of that
-// turn.
-func threadHistory(ctx context.Context, tx pgx.Tx, turn Turn) ([]Message, error) {
+// turn. With OwnerMain, the main chat's leaves out what its bot and others said to each other there before,
+// and the background's goes on from what the main chat was until the thread was made.
+func threadHistory(ctx context.Context, tx pgx.Tx, b Bot, turn Turn) ([]Message, error) {
+	where := `m.thread_id = $1`
+	switch {
+	case b.OwnerMain && turn.ThreadID == b.DefaultThreadID:
+		where += ` AND NOT EXISTS (SELECT 1 FROM bot_message_search s WHERE s.id = m.id AND s.between_bots)`
+	case b.OwnerMain && turn.ThreadID == b.BackgroundThreadID:
+		where = `(m.thread_id = $1 OR m.thread_id = '` + b.DefaultThreadID + `'::uuid AND m.created_at < (SELECT created_at FROM bot_threads WHERE id = $1))`
+	}
 	rows, err := tx.Query(ctx, `SELECT * FROM (SELECT m.id, m.role, m.origin_class, m.author, m.body, m.created_at,
 				CASE WHEN m.role = 'user' AND NOT t.replied AND t.status IN ('failed', 'canceled', 'queued') THEN t.status ELSE '' END, coalesce(t.agent_id, '')
 			FROM bot_messages m LEFT JOIN bot_turns t ON t.id = m.turn_id
-			WHERE m.thread_id = $1 AND m.turn_id IS DISTINCT FROM $2::uuid ORDER BY m.id DESC LIMIT $3) m ORDER BY id`, turn.ThreadID, turn.ID, historyMessages)
+			WHERE `+where+` AND m.turn_id IS DISTINCT FROM $2::uuid ORDER BY m.id DESC LIMIT $3) m ORDER BY id`, turn.ThreadID, turn.ID, historyMessages)
 	if err != nil {
 		return nil, err
 	}
@@ -1158,6 +1180,9 @@ func (e *Engine) CommandUpdated(ctx context.Context, commandID string) error {
 // delivered once the turn had ended, it is queued for a turn as any message is. A send_message
 // that steered no message is no concern of the engine.
 func (e *Engine) steered(ctx context.Context, commandID string, c commandRow) error {
+	if err := e.noted(ctx, commandID, c); err != nil {
+		return err
+	}
 	var queued bool
 	err := e.inTx(ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) {
 		queued = false
@@ -1185,7 +1210,7 @@ func (e *Engine) steered(ctx context.Context, commandID string, c commandRow) er
 			return nil, publish(ctx, tx, account, botID)
 		}
 		e.logf("bot %s: follow-up %d not steered into its turn (%s %s): queued", botID, id, c.status, c.errText)
-		turn, err := queueMessageTurn(ctx, tx, account, botID, thread, id, author, nil, now)
+		turn, err := queueMessageTurn(ctx, tx, account, botID, thread, id, author, nil, false, now)
 		if err != nil {
 			return nil, err
 		}
@@ -1337,8 +1362,8 @@ func (e *Engine) reconcile(ctx context.Context) error {
 			coalesce(t.running_at, t.started_at, t.created_at), t.idle_since, t.replied,
 			EXISTS (SELECT 1 FROM transcript_entries x WHERE x.host = t.host AND x.agent_id = t.agent_id AND x.seq_start > t.transcript_seq
 				AND x.kind = 'assistant_message' AND x.text <> ''),
-			EXISTS (SELECT 1 FROM bot_messages m WHERE m.turn_id = t.id AND m.steer_command_id IS NOT NULL AND m.steered_at IS NULL),
-			(SELECT max(m.steered_at) FROM bot_messages m WHERE m.turn_id = t.id)
+			t.note_command_id IS NOT NULL OR EXISTS (SELECT 1 FROM bot_messages m WHERE m.turn_id = t.id AND m.steer_command_id IS NOT NULL AND m.steered_at IS NULL),
+			greatest(t.noted_at, (SELECT max(m.steered_at) FROM bot_messages m WHERE m.turn_id = t.id))
 		FROM bot_turns t LEFT JOIN agents a ON a.host = t.host AND a.id = t.agent_id
 		WHERE t.status = 'running' ORDER BY t.created_at LIMIT 500`)
 	if err != nil {
@@ -1583,8 +1608,14 @@ func takeFinalAnswer(ctx context.Context, tx pgx.Tx, account int64, t Turn, now 
 	if msg, ok := DetectProviderError(t.Provider, text); ok {
 		return "", msg, nil
 	}
+	quiet := isQuiet(text)
+	if quiet && t.Kind == "message" { // the owner is answered; others need not be, with OwnerMain
+		if err := tx.QueryRow(ctx, `SELECT owner_main AND NOT $2 FROM bots WHERE id = $1`, t.BotID, t.FromOwner).Scan(&quiet); err != nil {
+			return "", "", err
+		}
+	}
 	switch {
-	case t.Kind != "message" && isQuiet(text):
+	case quiet:
 		return "no_change", "", nil
 	case text == "":
 		return "", "", nil
@@ -1777,6 +1808,19 @@ func (e *Engine) settleTurn(ctx context.Context, account int64, id string) error
 		}
 		out = append(out, goalPushes...)
 		kick = kick || goalKick
+		returned, err := returnAnswersTx(ctx, tx, b, t, now)
+		if err != nil {
+			return nil, err
+		}
+		post, passed, err := reportTx(ctx, tx, b, t, now)
+		if err != nil {
+			return nil, err
+		}
+		out = addPending(out, post)
+		kick = kick || returned || passed
+		if post != nil {
+			goalNotified = true
+		}
 		if !goalNotified && t.NotifyCount == 0 && t.Status == TurnSucceeded {
 			replyTurnID := ""
 			if t.Replied {
@@ -1907,6 +1951,7 @@ func (e *Engine) sweep(ctx context.Context) error {
 			UNION ALL SELECT collect_command_id FROM bot_turns WHERE collect_command_id IS NOT NULL AND collected_at IS NULL
 			UNION ALL SELECT lane_collect_command_id FROM bot_turns WHERE lane_collect_command_id IS NOT NULL AND collected_at IS NULL
 			UNION ALL SELECT gate_command_id FROM bot_routine_firings WHERE status = 'gating' AND gate_command_id IS NOT NULL
+			UNION ALL SELECT note_command_id FROM bot_turns WHERE note_command_id IS NOT NULL
 			UNION ALL SELECT steer_command_id FROM bot_messages WHERE steer_command_id IS NOT NULL AND steered_at IS NULL)
 		AND (c.status IN ('succeeded', 'failed', 'expired') OR c.expires_at <= $1)
 		UNION ALL SELECT c.id::text FROM bot_turn_replaced_starts r JOIN commands c ON c.id = r.command_id

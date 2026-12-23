@@ -166,6 +166,15 @@ func botProposalChanges(a, b *bot.BotSnapshot) []proposalChange {
 		return strconv.Itoa(n)
 	}
 	add("Turns at once", turnsStr(a.MaxTurns), turnsStr(b.MaxTurns))
+	mainStr := func(on bool) string {
+		if on {
+			return "only you and the bot; other work in the background"
+		}
+		return "everyone"
+	}
+	if a.OwnerMain != b.OwnerMain {
+		add("Main chat", mainStr(a.OwnerMain), mainStr(b.OwnerMain))
+	}
 	quietStr := func(q *bot.QuietHours) string {
 		if q == nil || *q == (bot.QuietHours{}) {
 			return ""

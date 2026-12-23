@@ -163,7 +163,7 @@ export function Composer(props: { bot: BotRosterRow; threadId: string; shown: bo
         {answering && (
           <div data-answering={answering.id} className="flex items-center gap-1 pl-3.5 text-[12.5px] text-muted">
             <span className="min-w-0 flex-1 truncate"><span className="font-semibold text-orange">Answering:</span> {answering.title}</span>
-            <button type="button" aria-label="Do not answer this goal" title="Send an ordinary message: the goal goes on waiting" className="tap size-7 shrink-0 text-center text-base hover:text-fg pointer-coarse:size-11"
+            <button type="button" aria-label={answering.post ? "Do not answer this post" : "Do not answer this goal"} title={`Send an ordinary message: the ${answering.post ? "question" : "goal"} goes on waiting`} className="tap size-7 shrink-0 text-center text-base hover:text-fg pointer-coarse:size-11"
               onClick={() => engine.decline(threadId)}>×</button>
           </div>
         )}

@@ -91,6 +91,19 @@ func TestBotsThreadsQuery(t *testing.T) {
 	if rows := list(chief.DefaultThreadID); len(rows) != 100 || rows[0][1] != "Main" {
 		t.Errorf("%d threads, the first %v, want the newest 100, Main first", len(rows), rows[0])
 	}
+	// the background thread is in the list however long nothing happened there
+	if rec := call(t, h, http.MethodPut, "/api/bots/chief", `{"ownerMain":true}`, sameOriginFetch); rec.Code != http.StatusOK {
+		t.Fatalf("switch on = %d %s", rec.Code, rec.Body)
+	}
+	if _, err := d.Owner.Exec(t.Context(), `UPDATE bot_threads SET created_at = now() - interval '1 year', last_message_at = NULL WHERE is_background`); err != nil {
+		t.Fatal(err)
+	}
+	if rows := list(chief.DefaultThreadID); len(rows) != 100 || rows[1][1] != "Background" || rows[1][6] != true {
+		t.Errorf("%d threads, the second %v, want the background one", len(rows), rows[1])
+	}
+	if _, err := d.Owner.Exec(t.Context(), `DELETE FROM bot_threads WHERE is_background`); err != nil {
+		t.Fatal(err)
+	}
 	if rows := list(old); len(rows) != 101 || rows[0][1] != "Main" || rows[100][0] != old {
 		t.Errorf("%d threads, the first %v and the last %v, want the newest 100 and the one shown", len(rows), rows[0], rows[len(rows)-1])
 	}

@@ -56,7 +56,7 @@ func (b Bot) sharesCheckout() bool {
 // meanwhile, and if they could, how.
 func chatDuringGoal(b Bot) string {
 	switch {
-	case !b.oneAtATime():
+	case b.OwnerMain || !b.oneAtATime():
 		return "; you can keep chatting here."
 	case b.sharesCheckout():
 		return ". Messages here wait for the round at work, as this bot's turns share one checkout."
@@ -92,26 +92,40 @@ func goalBusy(now string) string {
 		OR EXISTS (SELECT 1 FROM bot_turns s WHERE s.id = g.source_turn_id AND s.bot_id = g.bot_id AND s.status IN ('starting', 'running')))`
 }
 
-// placesFor is how many of a bot's turns may run at once when one of kind is to start (SQL
-// expressions, as places is): one place is always left for chat.
-func placesFor(kind, places string) string {
-	return `CASE WHEN ` + kind + ` = 'message' THEN ` + places + ` ELSE greatest(` + places + ` - 1, 1) END`
+// ofMainChat is the condition on a turn a that it is its bot's main chat's own, not that of a routine
+// that posts there.
+func ofMainChat(a string) string {
+	return a + `.lane_id = (SELECT h.id FROM bot_threads h WHERE h.bot_id = ` + a + `.bot_id AND h.is_default)`
 }
 
-// dispatch starts the oldest queued turn of each free lane of each active bot, chat first, while
+// hasPlace is the condition that the bot b of a queued turn t has a place for it; n (an SQL
+// expression) is how many of its turns run at once. One place is always left for chat. A bot whose main chat is
+// the owner's alone (owner_main) keeps that place for the main chat, beside what else it runs: the owner waits for
+// none of it. Places in the function are counted as mustWait counts them.
+func hasPlace(t, b, n string) string {
+	active := func(and string) string {
+		return `(SELECT count(*) FROM bot_turns r WHERE r.bot_id = ` + t + `.bot_id AND r.status IN ('starting', 'running')` + and + `)`
+	}
+	return `CASE WHEN ` + b + `.owner_main THEN ` + ofMainChat(t) + ` OR ` + active(` AND NOT `+ofMainChat("r")) + ` < greatest(` + n + ` - 1, 1)
+			OR ` + t + `.from_owner AND ` + t + `.kind = 'message' AND ` + active("") + ` < ` + n + `
+		ELSE ` + active("") + ` < CASE WHEN ` + t + `.kind = 'message' THEN ` + n + ` ELSE greatest(` + n + ` - 1, 1) END END`
+}
+
+// dispatch starts the oldest queued turn of each free lane of each active bot, chat first (with
+// owner_main: the owner's, then what another bot or agent sent as urgent, then their other messages), while
 // the bot has a place for it. A turn whose start failed is left out until its next try is due, so it
 // holds up no other, of its lane or another. startTurn checks all of it again under the bot's lock.
 func (e *Engine) dispatch(ctx context.Context) error {
 	rows, err := e.Store.DB.Query(ctx, `SELECT q.id::text, q.account_id FROM (
-			SELECT DISTINCT ON (t.bot_id, t.lane_id) t.id, t.account_id, t.bot_id, t.kind, t.created_at,
-				coalesce(b.max_turns, $3::int) AS places FROM bot_turns t JOIN bots b ON b.id = t.bot_id
+			SELECT DISTINCT ON (t.bot_id, t.lane_id) t.id, t.account_id, t.created_at,
+				CASE WHEN t.kind <> 'message' THEN 4 WHEN NOT b.owner_main THEN 0 WHEN `+ofMainChat("t")+` THEN 0 WHEN t.from_owner THEN 1
+					WHEN t.urgent THEN 2 ELSE 3 END AS rank,
+				`+hasPlace("t", "b", "coalesce(b.max_turns, $3::int)")+` AS place FROM bot_turns t JOIN bots b ON b.id = t.bot_id
 			WHERE t.status = 'queued' AND b.status = 'active' AND b.deleted_at IS NULL
 			  AND (t.start_retry_at IS NULL OR t.start_retry_at <= $2)
 			  AND NOT EXISTS (SELECT 1 FROM bot_turns a WHERE a.bot_id = t.bot_id AND a.lane_id = t.lane_id AND `+blocksNextTurn("$2")+`)
 			ORDER BY t.bot_id, t.lane_id, t.created_at, t.id) q
-		WHERE (SELECT count(*) FROM bot_turns r WHERE r.bot_id = q.bot_id AND r.status IN ('starting', 'running'))
-			< `+placesFor("q.kind", "q.places")+`
-		ORDER BY q.kind = 'message' DESC, q.created_at, q.id LIMIT $1`, engineBatch, e.Store.now(), DefaultMaxTurns)
+		WHERE q.place ORDER BY q.rank, q.created_at, q.id LIMIT $1`, engineBatch, e.Store.now(), DefaultMaxTurns)
 	if err != nil {
 		return err
 	}
@@ -139,11 +153,16 @@ func (e *Engine) dispatch(ctx context.Context) error {
 // another turn has the bot's main folder. b must be locked.
 func (e *Engine) mustWait(ctx context.Context, tx pgx.Tx, b Bot, t Turn, lane string, now time.Time) (wait, mainBusy bool, err error) {
 	var laneBusy, anyBusy bool
-	var active int
+	var active, background int
 	if err := tx.QueryRow(ctx, `SELECT coalesce(bool_or(a.lane_id = $2::uuid), false), count(*) > 0, coalesce(bool_or(NOT a.own_folder AND a.runtime <> 'container'), false),
-			count(*) FILTER (WHERE a.status IN ('starting', 'running'))
-		FROM bot_turns a WHERE a.bot_id = $1 AND `+blocksNextTurn("$3"), b.ID, lane, now).Scan(&laneBusy, &anyBusy, &mainBusy, &active); err != nil {
+			count(*) FILTER (WHERE a.status IN ('starting', 'running')), count(*) FILTER (WHERE a.status IN ('starting', 'running') AND a.lane_id::text <> $4)
+		FROM bot_turns a WHERE a.bot_id = $1 AND `+blocksNextTurn("$3"), b.ID, lane, now, b.DefaultThreadID).Scan(&laneBusy, &anyBusy, &mainBusy, &active, &background); err != nil {
 		return false, false, err
+	}
+	if b.OwnerMain { // hasPlace
+		n := b.turnsAtOnce()
+		place := lane == b.DefaultThreadID || background < max(n-1, 1) || t.FromOwner && t.Kind == "message" && active < n
+		return laneBusy || !place, mainBusy, nil
 	}
 	places := b.turnsAtOnce()
 	if t.Kind != "message" { // one place is always left for chat
@@ -178,7 +197,7 @@ func otherTurns(ctx context.Context, tx pgx.Tx, botID, turn string) ([]OtherTurn
 // the routine itself, the bot's other threads and the owner all change them between its turns.
 func (e *Engine) gateArgs(ctx context.Context, tx pgx.Tx, b Bot, routine, command string, now time.Time) (hostclient.BotGateRunArgs, error) {
 	args := hostclient.BotGateRunArgs{BotID: b.ID, Command: command}
-	if routine == "" || b.Runtime != RuntimePaseo || b.oneAtATime() {
+	if routine == "" || !b.ownFolder(routine) {
 		return args, nil
 	}
 	args.LaneID = strings.ToLower(routine)

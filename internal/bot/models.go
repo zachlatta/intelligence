@@ -32,7 +32,7 @@ type firstModel struct {
 // firstModels are the models turn t of a bot with a model group runs on, when it can, without asking
 // the group, best first: the bot's fixed model when it prefers that (prefer), then the one its
 // session is on. A retry leaves out the model that failed.
-func (e *Engine) firstModels(ctx context.Context, tx pgx.Tx, t Turn, lane, runtime string, fixed turnModel, group, groupName string, prefer, isolated bool) ([]firstModel, error) {
+func (e *Engine) firstModels(ctx context.Context, tx pgx.Tx, b Bot, t Turn, lane string, fixed turnModel, group, groupName string, prefer, isolated bool) ([]firstModel, error) {
 	var out []firstModel
 	if prefer && fixed.route() != t.ExcludeModel {
 		out = append(out, firstModel{turnModel: fixed})
@@ -40,7 +40,7 @@ func (e *Engine) firstModels(ctx context.Context, tx pgx.Tx, t Turn, lane, runti
 	if isolated {
 		return out, nil
 	}
-	m, err := sessionModel(ctx, tx, t, lane, runtime)
+	m, err := sessionModel(ctx, tx, b, t, lane)
 	if err != nil || m.Model == "" || m.route() == t.ExcludeModel || prefer && m.route() == fixed.route() {
 		return out, err
 	}
@@ -60,18 +60,18 @@ func (e *Engine) firstModels(ctx context.Context, tx pgx.Tx, t Turn, lane, runti
 	return append(out, kept), nil
 }
 
-// sessionModel is the model the session turn t carries on is on: that of its lane's last succeeded
+// sessionModel is the model the session turn t of b carries on is on: that of its session's last succeeded
 // turn, whose agent t may go on with, else (none has succeeded yet) of the last that had an agent. It
 // is none for a session's first turn, and once the bot's model settings have changed since.
-func sessionModel(ctx context.Context, tx pgx.Tx, t Turn, lane, runtime string) (turnModel, error) {
+func sessionModel(ctx context.Context, tx pgx.Tx, b Bot, t Turn, lane string) (turnModel, error) {
 	var m turnModel
 	var stands bool
-	err := tx.QueryRow(ctx, `SELECT p.provider, p.model, p.thinking, p.model_class = $4 AND coalesce(p.started_at
-				>= CASE WHEN $4 = 'background' THEN b.bg_model_changed_at ELSE b.model_changed_at END, true)
+	err := tx.QueryRow(ctx, `SELECT p.provider, p.model, p.thinking, p.model_class = $3 AND coalesce(p.started_at
+				>= CASE WHEN $3 = 'background' THEN b.bg_model_changed_at ELSE b.model_changed_at END, true)
 			FROM bot_turns p JOIN bots b ON b.id = p.bot_id
-			WHERE p.bot_id = $1 AND p.lane_id = $2 AND p.runtime = $3 AND p.agent_id <> '' AND NOT p.isolated_session
+			WHERE p.bot_id = $1 AND `+b.sessionOf(lane)+` AND p.runtime = $2 AND p.agent_id <> '' AND NOT p.isolated_session
 			  AND p.status IN ('succeeded', 'failed', 'canceled')
-			ORDER BY p.status = 'succeeded' DESC, p.finished_at DESC LIMIT 1`, t.BotID, lane, runtime, t.ModelClass).
+			ORDER BY p.status = 'succeeded' DESC, p.finished_at DESC LIMIT 1`, t.BotID, b.Runtime, t.ModelClass).
 		Scan(&m.Provider, &m.Model, &m.Thinking, &stands)
 	if errors.Is(err, pgx.ErrNoRows) || err == nil && !stands {
 		return turnModel{}, nil

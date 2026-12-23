@@ -204,7 +204,7 @@ func (demo *botsNextDemo) asHost(ctx context.Context, path string, body any) err
 	}
 	rec := httptest.NewRecorder()
 	anon(demo.h).ServeHTTP(rec, req)
-	if rec.Code != http.StatusCreated {
+	if rec.Code/100 != 2 {
 		return fmt.Errorf("%d %s", rec.Code, rec.Body)
 	}
 	return nil
@@ -271,6 +271,8 @@ func (demo *botsNextDemo) control(ctx context.Context, action string, v func(str
 		return "", err
 	case "reply": // the turn posts its reply, as intelligence bot reply does
 		return "", demo.asHost(ctx, "/api/bot-turns/"+v("turn")+"/reply", map[string]string{"text": v("text")})
+	case "host": // the turn's agent runs another of intelligence bot's commands: delegate, notify
+		return "", demo.asHost(ctx, "/api/bot-turns/"+v("turn")+"/"+v("path"), json.RawMessage(v("body")))
 	case "propose": // a bot proposes a run
 		return "", demo.asHost(ctx, "/api/workflow-proposals", map[string]string{"operation": "run", "workflowId": demo.workflow,
 			"summary": v("summary"), "input": cmp.Or(v("input"), "Do the made-up job"), "proposedBy": "bot:" + v("bot")})
@@ -331,7 +333,7 @@ func TestBotsNextBrowser(t *testing.T) {
 	} else if skipped {
 		t.Skip(reason)
 	}
-	for _, part := range []string{"sending", "streaming", "switching", "scrolling", "phone", "workspace", "creating", "reconnecting", "details", "reading", "tabs", "starts", "threads", "reply", "contrast", "addresses", "waiting", "questions", "unread", "senders", "older", "folds", "thousand", "following", "needs", "needs_fold", "needs_cut", "offline", "search", "stored", "dropped", "broken"} {
+	for _, part := range []string{"sending", "streaming", "switching", "scrolling", "phone", "workspace", "creating", "reconnecting", "details", "reading", "tabs", "starts", "threads", "reply", "contrast", "addresses", "waiting", "questions", "unread", "senders", "older", "folds", "thousand", "following", "needs", "needs_fold", "needs_cut", "offline", "search", "stored", "dropped", "broken", "owner_main"} {
 		t.Run(part, func(t *testing.T) {
 			t.Parallel()
 			demo := newBotsNextDemo(t)
