@@ -651,14 +651,16 @@ func parseEmbedForm(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
+// formLines is a posted text area's text with the LF line ends it was typed with: a browser posts CRLF.
+func formLines(s string) string { return strings.ReplaceAll(s, "\r\n", "\n") }
+
 // embedFormSecrets is the secret fields filled in on a posted panel form: secret:<name> is a value.
-// A browser posts a text area's line ends as CRLF; a value keeps the LF it was typed with.
 func embedFormSecrets(r *http.Request) []workflow.LaunchSecretSubmission {
 	var out []workflow.LaunchSecretSubmission
 	for key, vals := range r.PostForm {
 		name, ok := strings.CutPrefix(key, "secret:")
 		if ok && name != "" && len(vals) > 0 && vals[0] != "" {
-			out = append(out, workflow.LaunchSecretSubmission{Name: name, Value: strings.ReplaceAll(vals[0], "\r\n", "\n")})
+			out = append(out, workflow.LaunchSecretSubmission{Name: name, Value: formLines(vals[0])})
 		}
 	}
 	return out

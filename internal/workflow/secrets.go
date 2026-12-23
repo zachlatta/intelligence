@@ -156,6 +156,20 @@ func validateLaunchSecrets(submissions []LaunchSecretSubmission) ([]LaunchSecret
 	return out, nil
 }
 
+// lineEnds writes every line end as LF: a browser posts a text area's as CRLF.
+var lineEnds = strings.NewReplacer("\r\n", "\n", "\r", "\n")
+
+// secretInText says whether text repeats a secret's value, whichever line ends either has and
+// whatever whitespace is around the value (text is often trimmed, a pasted key ends in a newline).
+// It compares copies: the value is stored as given.
+func secretInText(text, value string) bool {
+	text, value = lineEnds.Replace(text), lineEnds.Replace(value)
+	if trimmed := strings.TrimSpace(value); len(trimmed) >= minLeakCheckLen {
+		value = trimmed
+	}
+	return len(value) >= minLeakCheckLen && strings.Contains(text, value)
+}
+
 func checkLaunchSecretLeaks(submissions []LaunchSecretSubmission, texts ...string) error {
 	for _, s := range submissions {
 		if len(s.Value) < minLeakCheckLen {
@@ -448,7 +462,7 @@ func (e *Engine) checkSecretSubmissions(submissions []SecretSubmission, note str
 		if strings.ContainsRune(s.Value, 0) || !utf8.ValidString(s.Value) {
 			return nil, bad("a secret value must be UTF-8 text with no NUL character")
 		}
-		if len(s.Value) >= minLeakCheckLen && strings.Contains(note, s.Value) {
+		if secretInText(note, s.Value) {
 			return nil, bad("do not paste a secret value into the text reply box")
 		}
 		byID[s.ID] = s.Value
@@ -526,7 +540,7 @@ func (e *Engine) submitSecretsTx(ctx context.Context, tx pgx.Tx, account int64, 
 		fmt.Fprintf(&msg, "\n\nZach's note:\n\n%s", noteTrimmed)
 	}
 	for _, val := range byID {
-		if len(val) >= minLeakCheckLen && (strings.Contains(summary, val) || strings.Contains(msg.String(), val)) {
+		if secretInText(summary, val) || secretInText(msg.String(), val) {
 			return bad("a secret value appears in its name or purpose; not stored")
 		}
 	}

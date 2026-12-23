@@ -296,7 +296,7 @@ func (a *app) embedFormDecideSignoff(action string) http.HandlerFunc {
 			back("err", "bad_password")
 			return
 		}
-		d := workflow.SignoffDecision{Version: version, Action: action, Text: r.PostForm.Get("text"), WithoutSecrets: r.PostForm.Get("withoutSecrets") == "1"}
+		d := workflow.SignoffDecision{Version: version, Action: action, Text: formLines(r.PostForm.Get("text")), WithoutSecrets: r.PostForm.Get("withoutSecrets") == "1"}
 		for _, s := range embedFormSecrets(r) {
 			if strings.Contains(s.Value, password) {
 				record("refused", "the account password was given as a secret")

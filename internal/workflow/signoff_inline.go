@@ -289,7 +289,7 @@ func (e *Engine) DecideSignoffInline(ctx context.Context, account int64, actor, 
 		return bad("write a reply, or approve the sign-off")
 	}
 	for _, sec := range d.Secrets {
-		if len(sec.Value) >= minLeakCheckLen && strings.Contains(text, sec.Value) {
+		if secretInText(text, sec.Value) {
 			return ErrSecretInText
 		}
 	}

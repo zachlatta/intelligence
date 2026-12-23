@@ -1,6 +1,7 @@
 package web
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/url"
 	"strings"
@@ -319,4 +320,78 @@ func TestMCPSignoffSecretsOfAnotherAsk(t *testing.T) {
 		t.Errorf("panel still decides: %s", body)
 	}
 	g.refused(t, "approve", "approve", g.form(t, nil), "elsewhere")
+}
+
+// TestMCPSignoffSecretInNoteHoweverWritten: a secret repeated in the note is refused however the two
+// copies' line ends (a browser posts CRLF) and outer whitespace differ, and reaches no event or command.
+func TestMCPSignoffSecretInNoteHoweverWritten(t *testing.T) {
+	t.Parallel()
+	crlf := strings.ReplaceAll(slotPEM, "\n", "\r\n")
+	for name, tc := range map[string]struct{ token, pem, note string }{
+		"CRLF in both":                   {slotToken, crlf, "Here it is:\r\n" + crlf + "\r\nthanks"},
+		"LF in the note":                 {slotToken, crlf, "Here it is:\n" + slotPEM + "\nthanks"},
+		"lone CR in the note":            {slotToken, crlf, "Here it is: " + strings.ReplaceAll(slotPEM, "\n", "\r")},
+		"trailing newline in the secret": {slotToken, crlf + "\r\n", crlf + "\r\n"},
+		"whitespace around the secret":   {" \t" + slotToken + " \r\n", crlf, "it is " + slotToken + "."},
+	} {
+		for _, action := range []string{"approve", "reply"} {
+			t.Run(name+"/"+action, func(t *testing.T) {
+				t.Parallel()
+				g := askWithSecrets(t, false)
+				commands := func() (n int, all string) {
+					if err := g.d.Owner.QueryRow(t.Context(), `SELECT count(*), coalesce(string_agg(args::text, ' '), '') FROM commands`).Scan(&n, &all); err != nil {
+						t.Fatal(err)
+					}
+					return n, all
+				}
+				before, _ := commands()
+				g.refused(t, name, action, g.form(t, url.Values{"secret:" + g.ids[0]: {tc.token}, "secret:" + g.ids[1]: {tc.pem}, "text": {tc.note}}), "secret_in_text")
+				after, sent := commands()
+				if after != before {
+					t.Errorf("commands went from %d to %d", before, after)
+				}
+				assertNoLeak(t, g.d, g.run, map[string]string{"commands": sent}, slotToken, "NEVER_LEAK_PEM")
+			})
+		}
+	}
+}
+
+// TestMCPSignoffKeepsSecretWhitespace: the leak check trims only its own copy; the host gets the
+// value with its outer whitespace, and a note that does not repeat it is taken.
+func TestMCPSignoffKeepsSecretWhitespace(t *testing.T) {
+	t.Parallel()
+	g := askWithSecrets(t, false)
+	pem := strings.ReplaceAll(slotPEM, "\n", "\r\n") + "\r\n"
+	if code, q := decideSignoff(t, g.h, g.run, "approve", g.form(t, url.Values{"secret:" + g.ids[1]: {pem}, "text": {"Line one\r\nLine two"}}), opaqueForm); code != http.StatusSeeOther || q.Get("decided") != "approve" {
+		t.Fatalf("approve = %d %v", code, q)
+	}
+	if _, got, msg := fetchSecretAs(t, g.h, g.key, g.run, g.ids[1]); got != slotPEM+"\n" {
+		t.Errorf("the host fetches %q (%s), want the trailing newline kept", got, msg)
+	}
+}
+
+// TestRunPageSecretInNoteHoweverWritten: the run page's route makes the same check.
+func TestRunPageSecretInNoteHoweverWritten(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct{ pem, note string }{
+		"CRLF in the note":               {slotPEM, strings.ReplaceAll(slotPEM, "\n", "\r\n")},
+		"trailing newline in the secret": {slotPEM + "\n", "key: " + slotPEM},
+	} {
+		for _, approve := range []bool{true, false} {
+			g := askWithSecrets(t, false)
+			before := signoffEvents(t, g.h, g.run)
+			body, err := json.Marshal(map[string]any{"text": tc.note, "approve": approve, "secrets": []map[string]string{{"id": g.ids[0], "value": slotToken}, {"id": g.ids[1], "value": tc.pem}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec := call(t, g.h, http.MethodPost, "/api/workflow-runs/"+g.run+"/secrets", string(body), sameOriginFetch)
+			if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "secret value") || strings.Contains(rec.Body.String(), "NEVER_LEAK_PEM") {
+				t.Errorf("%s, approve %v: %d %s", name, approve, rec.Code, rec.Body)
+			}
+			if ev := signoffEvents(t, g.h, g.run); ev != before || g.secret(t, g.ids[1], "status") != "pending" {
+				t.Errorf("%s, approve %v: events %s, slot %s", name, approve, ev, g.secret(t, g.ids[1], "status"))
+			}
+			assertNoLeak(t, g.d, g.run, nil, "NEVER_LEAK_PEM")
+		}
+	}
 }
