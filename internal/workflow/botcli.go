@@ -100,7 +100,7 @@ approval link, and once they approve it every later turn of this bot manages run
       (--scope all | --workflow <id>[,<id>...]... | --repo <path>|.|origin|<host/owner/name> | --run <id>)
       [--launch-repo <repo>]... [--ttl 7d] [--reason <text>|@<file>|-]
   intelligence bot session status|revoke --turn <id>
-  intelligence bot runs approve|deny|reply|input|escalate --turn <id> --run <id or prefix> [--text <text>|@<file>|-]
+  intelligence bot runs approve|deny|reply|input|escalate|cancel --turn <id> --run <id or prefix> [--text|--why <text>|@<file>|-]
   intelligence bot runs launch --turn <id> --workflow <id> --input <text>|@<file>|- [--repo <repo>]
       [--idempotency-key <key>]
   intelligence bot proposals approve --turn <id> --proposal <id or prefix>
@@ -665,7 +665,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 			"ttl": *ttl, "reason": why}))
 	case "runs":
 		switch sub {
-		case AgentTokenApprove, AgentTokenDeny, "reply", AgentTokenInput, AgentTokenEscalate:
+		case AgentTokenApprove, AgentTokenDeny, "reply", AgentTokenInput, AgentTokenEscalate, AgentTokenCancel:
 			ref := strings.ToLower(strings.TrimSpace(*runRef))
 			if !botRunRefRe.MatchString(ref) {
 				return usage(errors.New("--run is the run's id or a prefix of it"))
@@ -674,7 +674,16 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 			if err != nil {
 				return usage(err)
 			}
-			if sub != AgentTokenApprove && sub != AgentTokenDeny && sub != AgentTokenEscalate && strings.TrimSpace(msg) == "" {
+			if strings.TrimSpace(msg) == "" && visited["why"] {
+				msg, err = readText("--why", *why)
+				if err != nil {
+					return usage(err)
+				}
+			}
+			if sub == AgentTokenCancel && strings.TrimSpace(msg) == "" {
+				return usage(errors.New("runs cancel needs --why (or --text) <text>|@<file>|-"))
+			}
+			if sub != AgentTokenApprove && sub != AgentTokenDeny && sub != AgentTokenEscalate && sub != AgentTokenCancel && strings.TrimSpace(msg) == "" {
 				return usage(fmt.Errorf("runs %s needs --text <text>|@<file>|-", sub))
 			}
 			p, err := turnPath("/runs/" + ref + "/" + sub)
@@ -701,7 +710,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 			}
 			return c.print(c.retrying(p, "", key, map[string]string{"input": in, "repo": *repo}))
 		}
-		return usage(fmt.Errorf("runs %q: want approve, deny, reply, input, escalate or launch", sub))
+		return usage(fmt.Errorf("runs %q: want approve, deny, reply, input, escalate, cancel or launch", sub))
 	case "proposals":
 		sub = strings.ToLower(strings.TrimSpace(sub))
 		ref := strings.ToLower(strings.TrimSpace(*proposalID))

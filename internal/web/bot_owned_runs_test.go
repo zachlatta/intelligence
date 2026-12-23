@@ -768,3 +768,163 @@ func TestBotOwnedRunFailureDoesNotNotifyOwner(t *testing.T) {
 		t.Fatalf("workflow_failed notifications for owner-owned run = %d, want 1", ownerNotifs)
 	}
 }
+
+// TestBotAndAgentCancelOwnRuns verifies that a bot (with launch on its session) can cancel runs it
+// owns and an agent (with launch on its live token) can cancel runs its token started, with a
+// reason, ending as canceled with who+why and no notice, while nobody can cancel another's or the
+// owner's runs and tokens without launch are refused.
+func TestBotAndAgentCancelOwnRuns(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	host := sendReport(t, h, wfReport())
+	key1 := keyOf(t, h, "host-1")
+	wf := agentTokenSignoffWorkflow(t, h, "/w/app")
+
+	// Bot A has launch; Bot B has launch; Bot C has only approve,deny,input (no launch).
+	_, turnA, _ := setupBotWithSession(t, h, key1, "cancel-bot-a", "Cancel Bot A", wf, []string{"approve", "deny", "input", "launch"}, "7d")
+	_, turnB, _ := setupBotWithSession(t, h, key1, "cancel-bot-b", "Cancel Bot B", wf, []string{"approve", "deny", "input", "launch"}, "7d")
+	_, turnC, _ := setupBotWithSession(t, h, key1, "cancel-bot-c", "Cancel Bot C", wf, []string{"approve", "deny", "input"}, "7d")
+
+	// Bot A launches a run and parks it at sign-off (or running).
+	botARun := launchBotRun(t, h, key1, turnA, wf, "Synthetic bot A task", "idem-cancel-a")
+	succeed(t, host, host.command(), `{"workspaceId":"w-bot-a","agentId":"orch-bot-a"}`)
+	// Owner launches a run.
+	ownerRun := startRun(t, h, wf, "Synthetic owner task")
+	succeed(t, host, host.command(), `{"workspaceId":"w-owner","agentId":"orch-owner"}`)
+
+	// Missing reason -> 400.
+	if rec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+turnA+"/runs/"+botARun+"/cancel", `{"text":"   "}`, hostJSON(key1)); rec.Code != http.StatusBadRequest {
+		t.Fatalf("blank reason cancel = %d %s, want 400", rec.Code, rec.Body.String())
+	}
+	// Bot B cannot cancel Bot A's run -> 403.
+	if rec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+turnB+"/runs/"+botARun+"/cancel", `{"text":"Not mine"}`, hostJSON(key1)); rec.Code != http.StatusForbidden {
+		t.Fatalf("bot B cancel bot A run = %d %s, want 403", rec.Code, rec.Body.String())
+	}
+	// Bot A cannot cancel owner's run -> 403.
+	if rec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+turnA+"/runs/"+ownerRun+"/cancel", `{"text":"Stopping owner run"}`, hostJSON(key1)); rec.Code != http.StatusForbidden {
+		t.Fatalf("bot A cancel owner run = %d %s, want 403", rec.Code, rec.Body.String())
+	}
+	// Bot C (no launch) cannot cancel even if it owns a run -> 403.
+	var botCID string
+	if err := d.Owner.QueryRow(t.Context(), `SELECT id::text FROM bots WHERE slug = 'cancel-bot-c'`).Scan(&botCID); err != nil {
+		t.Fatal(err)
+	}
+	botCRun := startRun(t, h, wf, "Synthetic bot C task")
+	succeed(t, host, host.command(), `{"workspaceId":"w-bot-c","agentId":"orch-bot-c"}`)
+	if _, err := d.Owner.Exec(t.Context(), `UPDATE workflow_runs SET owner_bot_id = $2, owner_bot_slug = 'cancel-bot-c' WHERE id = $1`, botCRun, botCID); err != nil {
+		t.Fatal(err)
+	}
+	if rec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+turnC+"/runs/"+botCRun+"/cancel", `{"text":"Stopping without launch"}`, hostJSON(key1)); rec.Code != http.StatusForbidden {
+		t.Fatalf("bot C without launch cancel = %d %s, want 403", rec.Code, rec.Body.String())
+	}
+
+	// Bot A cancels its own run with a reason -> 200, status canceled, cancel event has who+why, no notice.
+	reasonA := "Superseded by newer synthetic plan"
+	rec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+turnA+"/runs/"+botARun+"/cancel", `{"text":"`+reasonA+`"}`, hostJSON(key1))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("bot A cancel own run = %d %s, want 200", rec.Code, rec.Body.String())
+	}
+	var status, evText, evActor, evTok string
+	if err := d.Owner.QueryRow(t.Context(), `SELECT status FROM workflow_runs WHERE id = $1`, botARun).Scan(&status); err != nil {
+		t.Fatal(err)
+	}
+	if status != "canceled" {
+		t.Fatalf("bot A run status = %q, want canceled", status)
+	}
+	if err := d.Owner.QueryRow(t.Context(), `SELECT text, actor_agent_id, coalesce(agent_token_id::text, '') FROM workflow_run_events WHERE run_id = $1 AND kind = 'cancel' ORDER BY id DESC LIMIT 1`, botARun).Scan(&evText, &evActor, &evTok); err != nil {
+		t.Fatal(err)
+	}
+	if evText != reasonA || evActor != "bot:cancel-bot-a" || evTok == "" {
+		t.Fatalf("cancel event = text=%q actor=%q tok=%q", evText, evActor, evTok)
+	}
+	var notifs int
+	if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM notification_events WHERE conversation_id = $1`, "workflow-"+botARun).Scan(&notifs); err != nil {
+		t.Fatal(err)
+	}
+	if notifs != 0 {
+		t.Fatalf("notifications for bot-canceled run = %d, want 0", notifs)
+	}
+	// Already canceled -> 409.
+	if rec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+turnA+"/runs/"+botARun+"/cancel", `{"text":"Again"}`, hostJSON(key1)); rec.Code != http.StatusConflict {
+		t.Fatalf("repeat cancel = %d %s, want 409", rec.Code, rec.Body.String())
+	}
+	// Run page renders who and why.
+	page := get(t, h, "/workflow-runs/"+botARun, nil).Body.String()
+	if !strings.Contains(page, "bot:cancel-bot-a") || !strings.Contains(page, reasonA) {
+		t.Errorf("run page missing bot cancel attribution/reason")
+	}
+
+	// Agent approval token with launch: launches its own run, can cancel it, cannot cancel owner's or bot's.
+	askRec := call(t, anon(h), http.MethodPost, "/api/agent-tokens",
+		`{"scope":"workflow","scopeValue":"`+wf+`","actions":["launch","input"],"ttl":"1h","reason":"synthetic agent launch"}`, hostJSON(key1))
+	if askRec.Code != http.StatusCreated {
+		t.Fatalf("request agent token = %d %s", askRec.Code, askRec.Body.String())
+	}
+	var asked struct {
+		ID          string `json:"id"`
+		ClaimSecret string `json:"claimSecret"`
+	}
+	if err := json.Unmarshal(askRec.Body.Bytes(), &asked); err != nil {
+		t.Fatal(err)
+	}
+	if r := call(t, h, http.MethodPost, "/api/agent-tokens/"+asked.ID+"/approve", `{}`, sameOriginFetch); r.Code != http.StatusOK {
+		t.Fatalf("approve agent token = %d %s", r.Code, r.Body.String())
+	}
+	claimRec := call(t, anon(h), http.MethodPost, "/api/agent-tokens/"+asked.ID+"/claim", `{"claimSecret":"`+asked.ClaimSecret+`"}`, hostJSON(key1))
+	if claimRec.Code != http.StatusOK {
+		t.Fatalf("claim agent token = %d %s", claimRec.Code, claimRec.Body.String())
+	}
+	var claimed struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(claimRec.Body.Bytes(), &claimed); err != nil {
+		t.Fatal(err)
+	}
+	agentHdr := map[string]string{"Authorization": "Bearer " + claimed.Token, "Content-Type": "application/json", "X-Paseo-Agent-Id": "agent-synth-1"}
+
+	launchHdr := map[string]string{"Authorization": "Bearer " + claimed.Token, "Content-Type": "application/json", "X-Paseo-Agent-Id": "agent-synth-1", "Idempotency-Key": "idem-agent-cancel-1"}
+	launchRec := call(t, anon(h), http.MethodPost, "/api/agent-token/workflows/"+wf+"/runs", `{"input":"Synthetic agent run","repo":"/w/app"}`, launchHdr)
+	if launchRec.Code != http.StatusCreated {
+		t.Fatalf("agent launch = %d %s", launchRec.Code, launchRec.Body.String())
+	}
+	var launched struct {
+		RunID string `json:"runId"`
+	}
+	if err := json.Unmarshal(launchRec.Body.Bytes(), &launched); err != nil {
+		t.Fatal(err)
+	}
+	succeed(t, host, host.command(), `{"workspaceId":"w-agent","agentId":"orch-agent"}`)
+
+	// Agent cannot cancel owner's run or Bot C's run -> 403.
+	if r := call(t, anon(h), http.MethodPost, "/api/agent-token/runs/"+ownerRun+"/cancel", `{"text":"Nope"}`, agentHdr); r.Code != http.StatusForbidden {
+		t.Fatalf("agent cancel owner run = %d %s, want 403", r.Code, r.Body.String())
+	}
+	if r := call(t, anon(h), http.MethodPost, "/api/agent-token/runs/"+botCRun+"/cancel", `{"text":"Nope"}`, agentHdr); r.Code != http.StatusForbidden {
+		t.Fatalf("agent cancel bot run = %d %s, want 403", r.Code, r.Body.String())
+	}
+
+	// Agent cancels its own launched run with a reason -> 200, status canceled, who+why recorded, no notice.
+	reasonAgent := "No longer needed after synthetic check"
+	cancelRec := call(t, anon(h), http.MethodPost, "/api/agent-token/runs/"+launched.RunID+"/cancel", `{"text":"`+reasonAgent+`"}`, agentHdr)
+	if cancelRec.Code != http.StatusOK {
+		t.Fatalf("agent cancel own run = %d %s, want 200", cancelRec.Code, cancelRec.Body.String())
+	}
+	if err := d.Owner.QueryRow(t.Context(), `SELECT status FROM workflow_runs WHERE id = $1`, launched.RunID).Scan(&status); err != nil {
+		t.Fatal(err)
+	}
+	if status != "canceled" {
+		t.Fatalf("agent run status = %q, want canceled", status)
+	}
+	if err := d.Owner.QueryRow(t.Context(), `SELECT text, actor_agent_id, coalesce(agent_token_id::text, '') FROM workflow_run_events WHERE run_id = $1 AND kind = 'cancel' ORDER BY id DESC LIMIT 1`, launched.RunID).Scan(&evText, &evActor, &evTok); err != nil {
+		t.Fatal(err)
+	}
+	if evText != reasonAgent || evActor != "agent-synth-1" || evTok != asked.ID {
+		t.Fatalf("agent cancel event = text=%q actor=%q tok=%q", evText, evActor, evTok)
+	}
+	if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM notification_events WHERE conversation_id = $1`, "workflow-"+launched.RunID).Scan(&notifs); err != nil {
+		t.Fatal(err)
+	}
+	if notifs != 0 {
+		t.Fatalf("notifications for agent-canceled run = %d, want 0", notifs)
+	}
+}

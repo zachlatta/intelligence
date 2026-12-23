@@ -398,24 +398,34 @@ func (a *app) agentTokenRevokeSelf(t workflow.AgentToken) http.HandlerFunc {
 }
 
 // agentTokenRunAction: POST /api/agent-token/runs/{id}/{action} {"text"} with the token: approve
-// (a sign-off), deny (what a waiting run asked), reply (to an ask) or input (more input). {id} may
-// be a prefix of the run's id. 200 {"message", "runId", "status"}.
+// (a sign-off), deny (what a waiting run asked), reply (to an ask), input (more input), escalate
+// or cancel (for runs it owns/started, with launch). {id} may be a prefix of the run's id.
+// 200 {"message", "runId", "status"}.
 func (a *app) agentTokenRunAction(t workflow.AgentToken) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
-			Text string `json:"text"`
+			Text   string `json:"text"`
+			Reason string `json:"reason"`
+			Why    string `json:"why"`
 		}
 		if !decodeWorkflowJSON(w, r, &req) {
 			return
 		}
+		text := req.Text
+		if text == "" {
+			text = req.Reason
+		}
+		if text == "" {
+			text = req.Why
+		}
 		action := r.PathValue("action")
 		switch action {
-		case workflow.AgentTokenApprove, workflow.AgentTokenDeny, "reply", workflow.AgentTokenInput, workflow.AgentTokenEscalate:
+		case workflow.AgentTokenApprove, workflow.AgentTokenDeny, "reply", workflow.AgentTokenInput, workflow.AgentTokenEscalate, workflow.AgentTokenCancel:
 		default:
-			workflowMessage(w, http.StatusNotFound, "unknown action: want approve, deny, reply, input or escalate")
+			workflowMessage(w, http.StatusNotFound, "unknown action: want approve, deny, reply, input, escalate or cancel")
 			return
 		}
-		if len(req.Text) > workflow.MaxAPITextBytes {
+		if len(text) > workflow.MaxAPITextBytes {
 			workflowMessage(w, http.StatusRequestEntityTooLarge, "text exceeds 1 MiB limit")
 			return
 		}
@@ -436,7 +446,7 @@ func (a *app) agentTokenRunAction(t workflow.AgentToken) http.HandlerFunc {
 			workflowResult(w, "", err)
 			return
 		}
-		err = a.wf.ActWithAgentToken(r.Context(), t, id, action, req.Text, r.Header.Get(workflow.AgentHeader))
+		err = a.wf.ActWithAgentToken(r.Context(), t, id, action, text, r.Header.Get(workflow.AgentHeader))
 		if errors.Is(err, workflow.ErrAgentTokenInvalid) {
 			workflowMessage(w, http.StatusUnauthorized, err.Error())
 			return
@@ -445,9 +455,12 @@ func (a *app) agentTokenRunAction(t workflow.AgentToken) http.HandlerFunc {
 			workflowResult(w, "", err)
 			return
 		}
+		if action == workflow.AgentTokenCancel {
+			a.kickQueue(r.Context())
+		}
 		status := ""
 		_ = a.cfg.DB.QueryRow(r.Context(), "SELECT status FROM workflow_runs WHERE id = $1 AND account_id = $2", id, t.Account).Scan(&status)
-		done := map[string]string{"approve": "Approved the sign-off of", "deny": "Denied what was asked by", "reply": "Replied to", "input": "Sent input to", "escalate": "Escalated"}[action]
+		done := map[string]string{"approve": "Approved the sign-off of", "deny": "Denied what was asked by", "reply": "Replied to", "input": "Sent input to", "escalate": "Escalated", "cancel": "Canceled"}[action]
 		writeJSON(w, map[string]string{"message": done + " run " + id + " (" + status + ") with agent approval token " + short(t.ID) + ", on Zach's behalf.", "runId": id, "status": status})
 	}
 }

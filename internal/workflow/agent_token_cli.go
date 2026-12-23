@@ -54,6 +54,7 @@ time he allows (README, Agent approval tokens).
   deny    --run <id> [--text <text>|@<file>|-]   deny what the waiting run asked (needs deny)
   reply   --run <id> --text <text>|@<file>|-     answer the run's ask without approving (needs input)
   input   --run <id> --text <text>|@<file>|-     send a live run more input (needs input)
+  cancel  --run <id> --why <text>|@<file>|-      cancel a live run this token started (needs launch)
   launch  --workflow <id> --input <text>|@<file>|- [--repo <repo>] [--idempotency-key <key>]
                                 start a run of a selected workflow (needs launch), as the Workflows
                                 page would: its sign-off steps still apply. One key starts at most
@@ -147,11 +148,12 @@ func AgentTokenCLI(ctx context.Context, args []string, getenv func(string) strin
 			_ = os.Remove(path)
 		}
 		return code
-	case AgentTokenApprove, AgentTokenDeny, "reply", AgentTokenInput:
+	case AgentTokenApprove, AgentTokenDeny, "reply", AgentTokenInput, AgentTokenCancel:
 		fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
 		fs.SetOutput(io.Discard)
 		runRef := fs.String("run", "", "")
 		text := fs.String("text", "", "")
+		why := fs.String("why", "", "")
 		tokenFile := fs.String("token-file", "", "")
 		tokenID := fs.String("token", "", "")
 		if err := fs.Parse(rest); err != nil {
@@ -168,8 +170,18 @@ func AgentTokenCLI(ctx context.Context, args []string, getenv func(string) strin
 		if err := tf.resolve("--text", text); err != nil {
 			return usage(err)
 		}
-		if (cmd == "reply" || cmd == AgentTokenInput) && strings.TrimSpace(*text) == "" {
+		if err := tf.resolve("--why", why); err != nil {
+			return usage(err)
+		}
+		body := *text
+		if body == "" {
+			body = *why
+		}
+		if (cmd == "reply" || cmd == AgentTokenInput) && strings.TrimSpace(body) == "" {
 			return usage(fmt.Errorf("%s needs --text", cmd))
+		}
+		if cmd == AgentTokenCancel && strings.TrimSpace(body) == "" {
+			return usage(fmt.Errorf("%s needs --why (or --text)", cmd))
 		}
 		for _, w := range tf.warnings {
 			fmt.Fprintln(stderr, w)
@@ -179,7 +191,7 @@ func AgentTokenCLI(ctx context.Context, args []string, getenv func(string) strin
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
-		return c.print(c.do(http.MethodPost, "/api/agent-token/runs/"+ref+"/"+cmd, token, map[string]string{"text": *text}))
+		return c.print(c.do(http.MethodPost, "/api/agent-token/runs/"+ref+"/"+cmd, token, map[string]string{"text": body}))
 	case AgentTokenLaunch:
 		fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
 		fs.SetOutput(io.Discard)

@@ -1850,6 +1850,16 @@ func (e runEvent) Line() string {
 		if e.APIKeyName != "" {
 			return "Canceled by API key " + e.APIKeyName
 		}
+		if e.AgentTokenID != "" {
+			who := "agent token " + short(e.AgentTokenID)
+			if e.ActorAgentID != "" {
+				who = e.ActorAgentID + " (token " + short(e.AgentTokenID) + ")"
+			}
+			if e.Text != "" {
+				return "Canceled by " + who + ": " + e.Text
+			}
+			return "Canceled by " + who
+		}
 		if e.Text != "" {
 			return e.Text
 		}

@@ -184,14 +184,14 @@ func (a *app) actAsBot(acct accounts.Account, host, pathID string, h func(workfl
 }
 
 // botSessionRunAction: POST /api/bot-turns/{id}/runs/{run}/{action} {"text"}: approve, deny,
-// reply, input or escalate on run {run} (an id or a prefix of one) with the bot's session, as
-// /api/agent-token/runs/{id}/{action} does with a token.
+// reply, input, escalate or cancel on run {run} (an id or a prefix of one) with the bot's session,
+// as /api/agent-token/runs/{id}/{action} does with a token.
 func (a *app) botSessionRunAction(acct accounts.Account, host string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		switch strings.ToLower(r.PathValue("action")) {
-		case workflow.AgentTokenApprove, workflow.AgentTokenDeny, "reply", workflow.AgentTokenInput, workflow.AgentTokenEscalate:
+		case workflow.AgentTokenApprove, workflow.AgentTokenDeny, "reply", workflow.AgentTokenInput, workflow.AgentTokenEscalate, workflow.AgentTokenCancel:
 		default:
-			workflowMessage(w, http.StatusNotFound, "unknown action: want approve, deny, reply, input or escalate")
+			workflowMessage(w, http.StatusNotFound, "unknown action: want approve, deny, reply, input, escalate or cancel")
 			return
 		}
 		a.actAsBot(acct, host, "run", a.agentTokenRunAction)(w, r)

@@ -290,8 +290,8 @@ approved (yours alone, across turns); never ask for create.
 
 - ` + "`intelligence bot session status|revoke`" + `: see or give up yours
 - ` + "`intelligence bot session request --actions approve,deny,input[,launch] (--workflow <id>... | --scope all | --repo <r> | --run <id>) [--ttl 7d] --reason <why>`" + `: ask once (launch needs --workflow), then send the owner the approval link it prints
-- ` + "`intelligence bot runs approve|deny|reply|input|escalate --run <id or prefix> [--text <text>|@<file>|-]`" + `: decide on a waiting
-  run, or send a live one input. Runs you start or propose wait on you: answer them; escalate (with why) what only the owner can decide
+- ` + "`intelligence bot runs approve|deny|reply|input|escalate|cancel --run <id or prefix> [--text|--why <text>|@<file>|-]`" + `: decide on a waiting
+  run, send a live one input, or cancel one you own (with --why; needs launch). Runs you start or propose wait on you: answer them; escalate (with why) what only the owner can decide
 - ` + "`intelligence bot runs launch --workflow <id> --input <text>|@<file>|- [--repo <repo>]`" + `: start a run (safe to retry)
 - ` + "`intelligence bot proposals approve|reject|edit|withdraw --proposal <id or prefix> [--why <text>|@<file>|-]`" + `: proposals the session covers (never approves your own or edited ones)
 `)

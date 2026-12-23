@@ -144,6 +144,7 @@ func TestBotCLISendsEachCommandWithTheRightCredential(t *testing.T) {
 		{[]string{"session", "revoke", "--turn", testTurn}, "", "POST", "/api/bot-turns/" + testTurn + "/agent-session", "Bearer test-host-key", map[string]any{"op": "revoke"}},
 		{[]string{"runs", "approve", "--turn", testTurn, "--run", "0123abcd", "--text", "Approved."}, "", "POST", "/api/bot-turns/" + testTurn + "/runs/0123abcd/approve", "Bearer test-host-key", map[string]any{"text": "Approved."}},
 		{[]string{"runs", "input", "--turn", testTurn, "--run", "0123abcd", "--text", "-"}, "Also fix the README.", "POST", "/api/bot-turns/" + testTurn + "/runs/0123abcd/input", "Bearer test-host-key", map[string]any{"text": "Also fix the README."}},
+		{[]string{"runs", "cancel", "--turn", testTurn, "--run", "0123abcd", "--why", "Superseded."}, "", "POST", "/api/bot-turns/" + testTurn + "/runs/0123abcd/cancel", "Bearer test-host-key", map[string]any{"text": "Superseded."}},
 		{[]string{"runs", "launch", "--turn", testTurn, "--workflow", testWorkflow, "--input", "Fix the docs", "--repo", "/w/app", "--idempotency-key", "docs-1"},
 			"", "POST", "/api/bot-turns/" + testTurn + "/workflows/" + testWorkflow + "/runs", "Bearer test-host-key", map[string]any{"input": "Fix the docs", "repo": "/w/app"}},
 	}

@@ -8,11 +8,18 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/agenttext"
 )
 
 // AgentTokenEscalate is the run action a bot or agent uses to explicitly escalate a waiting ask
 // or sign-off to Zach.
 const AgentTokenEscalate = "escalate"
+
+// AgentTokenCancel is the run action a bot (for runs it owns) or an agent (for runs its live
+// approval token started) uses to cancel a run with a reason. It requires the existing launch
+// action on the session/token and never widens it to any other run.
+const AgentTokenCancel = "cancel"
 
 // OwnerOnlyBlockedBy reports whether a --blocked-by reason requires the account owner (Zach)
 // rather than a bot owner.
@@ -259,6 +266,74 @@ func (e *Engine) escalateWithAgentToken(ctx context.Context, t AgentToken, runID
 		return e.recordAgentTokenRefusal(ctx, t, AgentTokenEscalate, agentID, runRef, wfRef, "", err, "no such run in this account")
 	}
 	flushPushes()
+	return nil
+}
+
+// cancelWithAgentToken cancels a live run owned by the bot (for a bot session) or started by the
+// live approval token (for an agent token), requiring the existing launch action and a non-empty
+// reason. It records who and why on the cancel event, sends no notification, and keeps the branch.
+func (e *Engine) cancelWithAgentToken(ctx context.Context, t AgentToken, runID, reason, agentID string) error {
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		return bad("cancel needs a reason")
+	}
+	if err := agenttext.Validate(reason); err != nil {
+		return bad("%s", err)
+	}
+	var endedTitle string
+	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+		cur, err := e.lockAgentToken(ctx, tx, t.Account, t.ID)
+		if err != nil {
+			return err
+		}
+		if !agentTokenLive(cur, e.Now()) {
+			return ErrAgentTokenInvalid
+		}
+		if !cur.HasAction(AgentTokenLaunch) {
+			return forbidden("this agent approval token does not allow %s (needed to cancel runs it owns or started; it allows %s)", AgentTokenLaunch, strings.Join(cur.Actions, ", "))
+		}
+		r, err := e.lockQueueAndRun(ctx, tx, cur.Account, runID)
+		if err != nil {
+			return err
+		}
+		var ownerBotID, runTokenID string
+		if err := tx.QueryRow(ctx, `SELECT coalesce(owner_bot_id::text, ''), coalesce(agent_token_id::text, '') FROM workflow_runs WHERE id = $1`, r.ID).Scan(&ownerBotID, &runTokenID); err != nil {
+			return err
+		}
+		if cur.BotID != "" {
+			if ownerBotID != cur.BotID {
+				return forbidden("this bot can only cancel runs it owns")
+			}
+		} else {
+			if ownerBotID != "" || runTokenID != cur.ID {
+				return forbidden("this agent approval token can only cancel runs it started")
+			}
+		}
+		endedTitle = runLabel(r)
+		actx := withAgentTokenActor(ctx, agentTokenActor{TokenID: cur.ID, AgentID: agentID})
+		if err := e.cancelRunTx(actx, tx, r, reason); err != nil {
+			return err
+		}
+		now := e.Now()
+		if _, err := tx.Exec(ctx, `UPDATE agent_approval_tokens SET use_count = use_count + 1, last_used_at = $2 WHERE id = $1`, cur.ID, now); err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `INSERT INTO agent_approval_token_uses (token_id, account_id, run_id, workflow_id, action, agent_id, at, allowed, bot_turn_id)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, true, $8)`, cur.ID, cur.Account, r.ID, r.WorkflowID, AgentTokenCancel, agentID, now, botTurnOf(ctx))
+		return err
+	})
+	if err != nil {
+		var runRef, wfRef any
+		if uuidRe.MatchString(runID) {
+			var wf string
+			if qerr := e.p.QueryRow(ctx, `SELECT workflow_id::text FROM workflow_runs WHERE id = $1 AND account_id = $2`, runID, t.Account).Scan(&wf); qerr == nil {
+				runRef, wfRef = runID, wf
+			}
+		}
+		return e.recordAgentTokenRefusal(ctx, t, AgentTokenCancel, agentID, runRef, wfRef, "", err, "no such run in this account")
+	}
+	e.wakeWaitersBestEffort(ctx, t.Account, runID, endedTitle, Canceled)
+	e.reconcileDependenciesBestEffort(ctx)
 	return nil
 }
 

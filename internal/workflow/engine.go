@@ -3000,64 +3000,70 @@ func (e *Engine) CancelWithReason(ctx context.Context, account int64, runID, rea
 	}
 	var endedTitle string
 	err := e.forAccount(ctx, account, runID, func(tx pgx.Tx, r run) error {
-		switch r.Status {
-		case Succeeded, Failed, Canceled:
-			return conflict("this run is already over (%s)", r.Status)
-		}
 		endedTitle = runLabel(r)
-		for _, agent := range []string{r.Orchestrator, r.ProjectAgent} {
-			if r.Runtime == RuntimeContainer {
-				break // its container goes, with every agent in it (below)
-			}
-			if agent != "" {
-				args, _ := json.Marshal(hostclient.AgentArgs{AgentID: agent})
-				if _, err := fleet.EnqueueTx(ctx, tx, r.Host, hostclient.CancelAgentKind, args, commandTTL, e.Now()); err != nil {
-					return err
-				}
-				break
-			}
-		}
-		if r.Runtime == RuntimeContainer && r.Host != "" {
-			if err := e.archiveRun(ctx, tx, r); err != nil {
-				return err
-			}
-		} else if r.Runtime == RuntimeContainer && r.Host == "" {
-			var lostHost string
-			if err := tx.QueryRow(ctx, `SELECT lost_host FROM run_placements WHERE run_id = $1`, r.ID).Scan(&lostHost); err != nil && !errors.Is(err, pgx.ErrNoRows) {
-				return err
-			}
-			if lostHost != "" {
-				if err := scheduler.ArmAbandonedCleanupTx(ctx, tx, r.Account, r.ID, lostHost, scheduler.CleanupReasonTerminalLoss, e.Now()); err != nil {
-					return err
-				}
-			}
-		}
-		if _, err := e.resolveModelWait(ctx, tx, r.ID, "canceled", nil); err != nil {
-			return err
-		}
-		if err := fleet.CaptureWorkflowAgents(ctx, tx, r.Host, r.ID, e.Now()); err != nil {
-			return err
-		}
-		cancelText := reason
-		if actor := apiActorFrom(ctx); actor.KeyID != "" {
-			cancelText = fmt.Sprintf("Canceled by API key %q", actor.KeyName)
-		}
-		if err := e.event(ctx, tx, r, "cancel", nil, nil, cancelText); err != nil {
-			return err
-		}
-		if err := e.noteUnansweredSteers(ctx, tx, r, Canceled); err != nil {
-			return err
-		}
-		_, err := tx.Exec(ctx, `UPDATE workflow_runs SET status = $2, pending_command = NULL, start_retry_at=NULL, start_retry_queued=false,
-			park_command = NULL, resume_queued_at = NULL, resume_prompt = '', resume_event_id = NULL, queue_reason = '',
-			updated_at = $3, finished_at = $3 WHERE id = $1`,
-			r.ID, Canceled, e.Now())
-		return err
+		return e.cancelRunTx(ctx, tx, r, reason)
 	})
 	if err == nil {
 		e.wakeWaitersBestEffort(ctx, account, runID, endedTitle, Canceled)
 		e.reconcileDependenciesBestEffort(ctx)
 	}
+	return err
+}
+
+// cancelRunTx cancels locked run r inside tx, stopping its running agent/container while keeping
+// its git branch, recording a cancel event with any actor on ctx, and sending no failure notice.
+func (e *Engine) cancelRunTx(ctx context.Context, tx pgx.Tx, r run, reason string) error {
+	switch r.Status {
+	case Succeeded, Failed, Canceled:
+		return conflict("this run is already over (%s)", r.Status)
+	}
+	for _, agent := range []string{r.Orchestrator, r.ProjectAgent} {
+		if r.Runtime == RuntimeContainer {
+			break // its container goes, with every agent in it (below)
+		}
+		if agent != "" {
+			args, _ := json.Marshal(hostclient.AgentArgs{AgentID: agent})
+			if _, err := fleet.EnqueueTx(ctx, tx, r.Host, hostclient.CancelAgentKind, args, commandTTL, e.Now()); err != nil {
+				return err
+			}
+			break
+		}
+	}
+	if r.Runtime == RuntimeContainer && r.Host != "" {
+		if err := e.archiveRun(ctx, tx, r); err != nil {
+			return err
+		}
+	} else if r.Runtime == RuntimeContainer && r.Host == "" {
+		var lostHost string
+		if err := tx.QueryRow(ctx, `SELECT lost_host FROM run_placements WHERE run_id = $1`, r.ID).Scan(&lostHost); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		if lostHost != "" {
+			if err := scheduler.ArmAbandonedCleanupTx(ctx, tx, r.Account, r.ID, lostHost, scheduler.CleanupReasonTerminalLoss, e.Now()); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err := e.resolveModelWait(ctx, tx, r.ID, "canceled", nil); err != nil {
+		return err
+	}
+	if err := fleet.CaptureWorkflowAgents(ctx, tx, r.Host, r.ID, e.Now()); err != nil {
+		return err
+	}
+	cancelText := reason
+	if actor := apiActorFrom(ctx); actor.KeyID != "" {
+		cancelText = fmt.Sprintf("Canceled by API key %q", actor.KeyName)
+	}
+	if err := e.event(ctx, tx, r, "cancel", nil, nil, cancelText); err != nil {
+		return err
+	}
+	if err := e.noteUnansweredSteers(ctx, tx, r, Canceled); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, `UPDATE workflow_runs SET status = $2, pending_command = NULL, start_retry_at=NULL, start_retry_queued=false,
+		park_command = NULL, resume_queued_at = NULL, resume_prompt = '', resume_event_id = NULL, queue_reason = '',
+		updated_at = $3, finished_at = $3 WHERE id = $1`,
+		r.ID, Canceled, e.Now())
 	return err
 }
 
