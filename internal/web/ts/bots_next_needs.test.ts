@@ -240,6 +240,10 @@ describe("settling", () => {
     expect(plainRunQuestion("**https://example.com/a**: ok")).toBe("https://example.com/a: ok");
     expect(plainRunQuestion("_https://example.com/a_.")).toBe("https://example.com/a.");
     expect(plainRunQuestion("~~https://example.com/a~~.")).toBe("https://example.com/a.");
+    expect(plainRunQuestion("**_https://example.com/a_**")).toBe("https://example.com/a");
+    expect(plainRunQuestion("**_https://example.com/a_**.")).toBe("https://example.com/a.");
+    expect(plainRunQuestion("**_See https://example.com/a_** ok")).toBe("See https://example.com/a ok");
+    expect(plainRunQuestion("__*https://example.com/a*__")).toBe("https://example.com/a");
     const pv = previewOf("run", [["Paint the shed", raw, 42]]);
     expect(pv).toEqual({
       facts: [["Run", "Paint the shed"]],

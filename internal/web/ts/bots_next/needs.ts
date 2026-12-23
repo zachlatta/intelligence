@@ -121,8 +121,8 @@ export function plainRunQuestion(raw: string): string {
       if (d === "**") return /\*\*(?:\S|$)/.test(before.replace(/\*\*[^*]+\*\*/g, ""));
       if (d === "__") return /__(?:\S|$)/.test(before.replace(/__[^_]+__/g, ""));
       if (d === "~~") return /~~(?:\S|$)/.test(before.replace(/~~[^~]+~~/g, ""));
-      if (d === "*") return /(?:^|[\s(])\*(?:\S|$)/.test(before.replace(/\*\*/g, "").replace(/(^|[\s(])\*[^*\n]+\*(?=[\s).,!?:;]|$)/g, "$1"));
-      return /(?:^|[\s(])_(?:\S|$)/.test(before.replace(/__/g, "").replace(/(^|[\s(])_[^_\n]+_(?=[\s).,!?:;]|$)/g, "$1"));
+      if (d === "*") return /(?:^|[\s(])\*(?:\S|$)/.test(before.replace(/\*\*|__|~~/g, "").replace(/(^|[\s(])\*[^*\n]+\*(?=[\s).,!?:;]|$)/g, "$1"));
+      return /(?:^|[\s(])_(?:\S|$)/.test(before.replace(/\*\*|__|~~/g, "").replace(/(^|[\s(])_[^_\n]+_(?=[\s).,!?:;]|$)/g, "$1"));
     };
     const masked = line
       .replace(/(`+)([\s\S]+?)\1/g, (_, _ticks: string, code: string) => stash(code))
