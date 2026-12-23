@@ -1045,6 +1045,36 @@ describe("mcp review app", () => {
       expect(document.querySelector("iframe.embed-frame")).toBeNull();
       expect(document.querySelector('[data-action="retry"]')?.textContent).toBe("Try again");
       expect(document.querySelector('[data-action="open"]')?.textContent).toBe("Open in Intelligence");
+      host?.deliver({ jsonrpc: "2.0", id: 999, method: "ui/resource-teardown", params: {} });
+      await env?.cleanup();
+
+      // M4: deciding while embed is still loading after clicking Read must release holdSizeUntilEmbedHeight
+      let st = "pending";
+      let decAt: string | null = null;
+      h = start((sql) => (sql.includes("workflow_prefills") ? { isError: false, structuredContent: { columns: [], rows: [] } } : sqlResult({
+        id: PROPOSAL, operation: "run", summary: "Delayed read", input: "Prompt text", host: "host-1", repo: "/w/app",
+        asker_name: "Scout", workflow_name: "Docs", effective_status: st, decided_at: decAt, revision: 1, dep_count: 1,
+      })), ORIGIN, {}, chatHost);
+      await settle();
+      h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}`, embedURL } } });
+      await settle();
+      click("read");
+      await settle();
+      expect(document.querySelector("iframe.embed-frame")).not.toBeNull();
+      const sizeBefore = h.sent.filter((m) => m.method === "ui/notifications/size-changed").length;
+      // Decided elsewhere before embed-height arrives: clearEmbed releases hold and reports size
+      st = "rejected";
+      decAt = "2026-12-22T18:30:00Z";
+      // Trigger refresh via Details->Refresh or visibilitychange
+      env!.window.document.dispatchEvent(new Event("visibilitychange") as never);
+      await settle();
+      expect(document.querySelector(".decided-line")).not.toBeNull();
+      expect(document.querySelector("iframe.embed-frame")).toBeNull();
+      // Force height change so reportSize() is proven unblocked (not suppressed by holdSizeUntilEmbedHeight)
+      Object.defineProperty(document.documentElement, "getBoundingClientRect", { configurable: true, value: () => ({ height: 50 }) });
+      click("toggle-details");
+      await settle();
+      expect(h.sent.filter((m) => m.method === "ui/notifications/size-changed").length).toBeGreaterThan(sizeBefore);
     });
   });
 });

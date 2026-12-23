@@ -823,6 +823,8 @@ WHERE t.id = '$ID' LIMIT 1`;
   }
   function clearEmbed(slot, nextState) {
     clearTimeout(embedTimer);
+    if (nextState !== "loading")
+      holdSizeUntilEmbedHeight = false;
     embedFrame = null;
     embedState = nextState;
     if (slot)

@@ -851,7 +851,7 @@ func TestBotChatApprovalCardsBrowser(t *testing.T) {
 	seedSignoffCase("Replied without approving", "running", 0, []string{"ask", "reply"}, 3)
 	seedSignoffCase("Canceled without approving", "canceled", 0, []string{"ask", "cancel"}, 4)
 
-	args := []string{baseURL, "someone", testPassword, tokID, propID, schedID, runID, longPropResp.ID}
+	args := []string{baseURL, "someone", testPassword, tokID, propID, schedID, runID, longPropResp.ID, depPropResp.ID}
 	if shotDir := os.Getenv("APPROVAL_CARDS_SHOT_OUT"); shotDir != "" {
 		args = append(args, shotDir)
 	}

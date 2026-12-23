@@ -869,6 +869,7 @@ function teardown(): void {
 
 function clearEmbed(slot: Element | null, nextState: "idle" | "loading" | "unavailable"): void {
   clearTimeout(embedTimer);
+  if (nextState !== "loading") holdSizeUntilEmbedHeight = false;
   embedFrame = null;
   embedState = nextState;
   if (slot) slot.replaceChildren();

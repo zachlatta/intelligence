@@ -26,8 +26,8 @@ except Exception as exc:
     print(f"SKIP: playwright unavailable: {exc}")
     sys.exit(77)
 
-base_url, username, password, tok_id, prop_id, sched_id, run_id, long_prop_id = sys.argv[1:9]
-shot_dir = Path(sys.argv[9]) if len(sys.argv) > 9 and sys.argv[9] else None
+base_url, username, password, tok_id, prop_id, sched_id, run_id, long_prop_id, dep_prop_id = sys.argv[1:10]
+shot_dir = Path(sys.argv[10]) if len(sys.argv) > 10 and sys.argv[10] else None
 if shot_dir:
     shot_dir.mkdir(parents=True, exist_ok=True)
 
@@ -312,6 +312,39 @@ with sync_playwright() as p:
     cd_b.get_by_role("button", name="Open in Intelligence").wait_for(timeout=10000)
     print("M6: blocked embed fell back to Open in Intelligence")
     page_blocked.close()
+
+    # M4 (decided while embed panel is still loading after clicking Read):
+    # delay /embed/** so it never loads before we reject dep_prop_id elsewhere,
+    # then verify the iframe still shrinks to ~50px (not stuck) and grows when Details opens.
+    page_slow = ctx.new_page()
+    held_routes = []
+    page_slow.route("**/embed/**", lambda route: held_routes.append(route))
+    page_slow.goto(f"{base_url}/bots/read-gate-bot", wait_until="domcontentloaded")
+    fr_slow = page_slow.locator("iframe.mcp-app-frame").nth(1)
+    fr_slow.wait_for(timeout=15000)
+    fr_slow.scroll_into_view_if_needed()
+    cd_slow = page_slow.frame_locator("iframe.mcp-app-frame").nth(1)
+    cd_slow.get_by_role("button", name="Read").wait_for(timeout=15000)
+    cd_slow.get_by_role("button", name="Read").click()
+    # Reject dep_prop_id elsewhere while /embed/** is still hanging
+    rej_req = urllib.request.Request(
+        f"{base_url}/api/workflow-proposals/{dep_prop_id}/reject",
+        data=b'{"reason":"decided elsewhere while loading"}',
+        method="POST",
+        headers={"Content-Type": "application/json", "Sec-Fetch-Site": "same-origin", "Cookie": f"{cname}={cval}"},
+    )
+    with urllib.request.urlopen(rej_req) as resp:
+        check(resp.status == 200, f"reject dep proposal = {resp.status}")
+    cd_slow.locator(".decided-line").get_by_text("Declined: Dependent run").wait_for(timeout=6000)
+    page_slow.wait_for_timeout(300)
+    shrunk_h = fr_slow.bounding_box()["height"]
+    check(shrunk_h <= 64, f"M4: frame stuck after decided while loading: height={shrunk_h}px")
+    cd_slow.get_by_role("button", name="Details").click()
+    page_slow.wait_for_timeout(300)
+    grown_h = fr_slow.bounding_box()["height"]
+    check(grown_h > 120, f"M4: frame failed to grow when Details opened after decided-while-loading: height={grown_h}px")
+    print(f"M4 decided-while-loading: shrunk={int(shrunk_h)}px, details={int(grown_h)}px ok")
+    page_slow.close()
 
     # M2: real browser tests for sign-off decided states (approved+succeeded, approved+failed, approved+canceled, replied, canceled)
     page.goto(f"{base_url}/bots/signoff-states-bot", wait_until="domcontentloaded")
