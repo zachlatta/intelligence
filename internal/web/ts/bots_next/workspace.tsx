@@ -5,6 +5,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { APIError, fetchJSON, querySQLRows } from "../api/client";
 import type { BotFileRequest, BotRosterRow } from "../api/types.gen";
 import { fileQuery, highlightSegments, newFileContent, newFilePath, revisionsQuery, searchQuery, SKILLS_DIR } from "../bots/logic";
+import { AlertKeys } from "./alert_keys";
 import { Engine } from "./engine";
 import { Settings } from "./forms";
 import { GoalsTab } from "./goals";
@@ -121,7 +122,7 @@ function Files({ bot, tab, open }: { bot: BotRosterRow; tab: Tab; open: (path: s
       </div>
     );
   }
-  if (tab === "settings") return <div className="flex flex-col gap-5"><FileList files={files.soul} open={open} bot={bot} none="" /><Settings bot={bot} /></div>;
+  if (tab === "settings") return <div className="flex flex-col gap-5"><FileList files={files.soul} open={open} bot={bot} none="" /><Settings bot={bot} /><AlertKeys bot={bot} /></div>;
   return (
     <div className="flex flex-col gap-3">
       <Search bot={bot} open={open} />

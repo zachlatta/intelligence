@@ -244,7 +244,7 @@ func (a *app) startBrowserSession(w http.ResponseWriter, r *http.Request, acct a
 
 func requireJSON(w http.ResponseWriter, r *http.Request) bool {
 	if mt, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); mt != "application/json" {
-		if strings.HasPrefix(r.URL.Path, "/api/workflow-api/") {
+		if strings.HasPrefix(r.URL.Path, "/api/workflow-api/") || r.URL.Path == "/api/bot-alerts" {
 			apiError(w, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
 		} else {
 			http.Error(w, "send JSON", http.StatusUnsupportedMediaType)

@@ -1036,6 +1036,9 @@ body.bots-next-body {
 #bots-next .resize-y {
   resize: vertical;
 }
+#bots-next .grid-cols-1 {
+  grid-template-columns: repeat(1, minmax(0, 1fr));
+}
 #bots-next .grid-cols-\[auto_minmax\(0\,1fr\)\] {
   grid-template-columns: auto minmax(0,1fr);
 }
@@ -1099,6 +1102,9 @@ body.bots-next-body {
 #bots-next .gap-x-1 {
   column-gap: var(--spacing, 0.25rem);
 }
+#bots-next .gap-x-2 {
+  column-gap: calc(var(--spacing, 0.25rem) * 2);
+}
 #bots-next .gap-x-2\.5 {
   column-gap: calc(var(--spacing, 0.25rem) * 2.5);
 }
@@ -1107,6 +1113,9 @@ body.bots-next-body {
 }
 #bots-next .gap-x-4 {
   column-gap: calc(var(--spacing, 0.25rem) * 4);
+}
+#bots-next .gap-y-0\.5 {
+  row-gap: calc(var(--spacing, 0.25rem) * 0.5);
 }
 #bots-next .gap-y-1 {
   row-gap: var(--spacing, 0.25rem);
@@ -1382,6 +1391,9 @@ body.bots-next-body {
 }
 #bots-next .pt-3 {
   padding-top: calc(var(--spacing, 0.25rem) * 3);
+}
+#bots-next .pt-5 {
+  padding-top: calc(var(--spacing, 0.25rem) * 5);
 }
 #bots-next .pt-\[calc\(10px\+env\(safe-area-inset-top\,0px\)\)\] {
   padding-top: calc(10px + env(safe-area-inset-top,0px));
@@ -1786,6 +1798,11 @@ body.bots-next-body {
   }
   :is(#bots-next .max-md\:\*\:first\:flex-1 > *):first-child {
     flex: 1;
+  }
+}
+@media (width >= 40rem) {
+  #bots-next .sm\:grid-cols-2 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 @media (width >= 48rem) {

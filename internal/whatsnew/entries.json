@@ -1,5 +1,13 @@
 [
   {
+    "id": "bot-device-alert-keys",
+    "released": "2026-12-24",
+    "title": "Send phone alerts from a trusted device, even with every host offline",
+    "summary": "In any bot's Settings tab (/bots, the gear icon), Device alert keys lets you create a single-purpose, expiring key for one named trusted device (shown once and revocable anytime). The device can only post short plain-text normal or urgent alerts to POST /api/bot-alerts under that bot—no turns start, no hosts need to be online, duplicate IDs are deduplicated safely, and the key opens no other endpoint.",
+    "media": "bot-device-alert-keys.png",
+    "mediaAlt": "The Device alert keys section in Ops Watch's Settings tab at /bots/ops-watch#settings on a local instance with throwaway data, showing the Create device alert key form (Device name, Expires in days, Create alert key button) above two listed keys: garage-ups (Active, with Revoke button) and spare-ups (Revoked)."
+  },
+  {
     "id": "runs-move-to-a-free-computer",
     "released": "2026-12-24",
     "title": "Runs move to a free computer by themselves",
