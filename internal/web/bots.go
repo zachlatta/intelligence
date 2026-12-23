@@ -363,7 +363,7 @@ func (a *app) botOwnerRulesGet(w http.ResponseWriter, r *http.Request) {
 			signedInAs(r, t.Account)
 			actor := bot.Token(t.ID, r.Header.Get(workflow.AgentHeader))
 			if err := bot.TokenScopeAllows(t.Scope); err != nil {
-				botAnswer(w, a.bots.RecordTokenRefusal(r.Context(), t.Account, actor, bot.ActionBotOwnerRulesEdit, "", err))
+				botAnswer(w, a.bots.RecordTokenRefusal(r.Context(), t.Account, actor, bot.ActionBotOwnerRulesRead, "", err))
 				return
 			}
 			rules, err := a.bots.GetOwnerRules(r.Context(), t.Account)

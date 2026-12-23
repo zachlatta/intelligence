@@ -72,6 +72,21 @@ func TestBotOwnerRulesAPI(t *testing.T) {
 		t.Fatalf("PUT with launch token = %d, want 403", rec.Code)
 	}
 
+	// A token for one repository only is refused both, each recorded as what it tried.
+	scoped := map[string]string{"Authorization": "Bearer " + scopedBotToken(t, h, acct, "repo", "example.com/acme/widgets", "bot_edit"), "Content-Type": "application/json"}
+	for _, try := range []struct{ method, body, action string }{
+		{http.MethodGet, "", bot.ActionBotOwnerRulesRead},
+		{http.MethodPut, `{"content":"nope"}`, bot.ActionBotOwnerRulesEdit},
+	} {
+		if rec := call(t, anon(h), try.method, "/api/bots/owner-rules", try.body, scoped); rec.Code != http.StatusForbidden {
+			t.Fatalf("%s with a repo-scoped token = %d, want 403", try.method, rec.Code)
+		}
+		code, res := sqlPost(t, h, q("SELECT action, allowed FROM agent_approval_token_uses ORDER BY id DESC LIMIT 1"))
+		if code != http.StatusOK || len(res.Rows) != 1 || res.Rows[0][0] != try.action || res.Rows[0][1] != false {
+			t.Errorf("refused %s recorded as %v, want %s", try.method, res.Rows, try.action)
+		}
+	}
+
 	// Host key can GET, and gets 403 on PUT.
 	if rec := call(t, anon(h), http.MethodGet, "/api/bots/owner-rules", "", map[string]string{"Authorization": "Bearer " + hostKey}); rec.Code != http.StatusOK {
 		t.Fatalf("GET with host key = %d: %s", rec.Code, rec.Body)

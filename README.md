@@ -235,7 +235,7 @@ The hierarchy is hosts > workspaces > agents:
   Agent sessions, below); `workflow_run_events.agent_token_id` names the token an event came from:
   Agent approval tokens, below.
 - `bots` (each bot: slug, name, role, primary, template, status, foreground and background
-  models, each a fixed provider/model or a model group (`model_group_id`, `bg_model_group_id`), which goes first when both are set (`prefer_model`, `bg_prefer_model`), `legacy_prompt` (The prompt, below), runtime `paseo` or `container`, host, repository, notify policy,
+  models, each a fixed provider/model or a model group (`model_group_id`, `bg_model_group_id`), which goes first when both are set (`prefer_model`, `bg_prefer_model`), `legacy_prompt` (Bots: The owner's standing rules, below), runtime `paseo` or `container`, host, repository, notify policy,
   quiet hours, who made it), `bot_files` (each bot's own files, siloed per bot, with SHA-256 and
   provenance `origin_class`) and `bot_file_revisions` (append-only history of every write and
   delete), `bot_owner_rules` (the owner's standing rules, which every bot of the account follows) and
@@ -5331,7 +5331,7 @@ the new text at its next turn after a change (`bot_turns.owner_rules_hash`). As 
 them, only the owner writes them: **Standing rules** beside + New bot on `/bots`, `PUT
 /api/bots/owner-rules`, or `intelligence bot owner-rules set --content @rules.md --session-file
 <path>` with a signed-in browser's session cookie value. An agent token, whatever its actions, and a
-host key are refused (403), and a token's attempt is recorded (`bot_owner_rules_edit`). Any bot reads
+host key are refused (403), and a token's attempt is recorded (`bot_owner_rules_edit`; a refused read, `bot_owner_rules_read`). Any bot reads
 them (`intelligence bot owner-rules get`, or `/api/sql`). A bot with `legacy_prompt` (`legacyPrompt`, **Use legacy
 prompt** in its Settings; false unless set) keeps the prompt from before them: no standing
 rules, its skills as bare paths, and the earlier skill rules, byte for byte
@@ -5723,7 +5723,7 @@ turn settling asks for the next as soon as it is due:
   turn or not: Claude Code's `CLAUDE.md` or `CLAUDE.local.md`, Codex's `AGENTS.override.md`), an
   index of its own skills (each with its `SKILL.md` frontmatter `description`, else its first line of
   text, how many companion files it has, and a note when a `SKILL.md` is over 16 KiB), pages and
-  recent memory, the owner's standing rules (below), the rules (fleet-wide skills in PDW via
+  recent memory, the owner's standing rules (above), the rules (fleet-wide skills in PDW via
   `skills__skill_search`, `skills__skill_read`, `skills__skill_edit`, `skills__skill_write` and
   `skills__skill_delete`, with provenance naming the bot, turn ID and reason; bot-specific skills and
   files in its own directory), the `intelligence bot` commands, then the turn: the thread's new messages, or the routine's instructions (and what

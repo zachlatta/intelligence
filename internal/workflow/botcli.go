@@ -26,7 +26,9 @@ Bots are persistent AI teammates with their own files, threads, turns and routin
 Read (this host's key, through /api/sql):
   intelligence bot ls
   intelligence bot show <slug|id>
-  intelligence bot owner-rules get [--json]      the owner's standing rules, which every bot follows
+
+Read the owner's standing rules, which every bot follows (this host's key, or a token's with --token-file or --token):
+  intelligence bot owner-rules get [--json]
 
 Change the owner's standing rules, as the owner only (no agent token or host key may; /bots, Standing rules, does it too).
 The file holds the value of the intelligence_session cookie of a signed-in browser (or set INTELLIGENCE_SESSION_COOKIE):

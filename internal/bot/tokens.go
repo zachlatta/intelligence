@@ -33,6 +33,8 @@ const (
 	// ActionBotOwnerRulesEdit writes the owner's standing rules. No grant allows it (it is not in
 	// TokenGrants): every bot follows them, so only the owner writes them. It names a refused attempt.
 	ActionBotOwnerRulesEdit = "bot_owner_rules_edit"
+	// ActionBotOwnerRulesRead reads them, which any token of scope all may; it names a refused attempt.
+	ActionBotOwnerRulesRead = "bot_owner_rules_read"
 )
 
 // TokenGrants is which token actions (agent_approval_tokens.actions) allow each bot action: making
