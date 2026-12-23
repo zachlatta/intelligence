@@ -383,7 +383,7 @@ func (s *runPageStreamer) flushAll() error {
 // grown, a tool call finished, or more blocks followed), or, for a transcript it has not sent (or
 // one the host replaced), from its last runStreamTail entries; nothing when the tail is unchanged.
 func (s *runPageStreamer) flushAgent(agent string) error {
-	out, pos, ok, err := agentStreamBlocks(s.ctx, s.a.cfg.Now(), s.v, s.row.Host, agent, s.cursor.agents[agent], 0)
+	out, pos, ok, err := agentStreamBlocks(s.ctx, s.a.cfg.Now(), s.v, s.row.Host, agent, s.cursor.agents[agent])
 	if err != nil || pos == nil {
 		return err
 	}
@@ -397,9 +397,9 @@ func (s *runPageStreamer) flushAgent(agent string) error {
 // agentStreamBlocks is what a stream sends next of agent's transcript on host, given cur, where
 // it is (nil: nothing sent yet): its blocks from the start of the last one sent (its tail may have
 // grown, a tool call finished, or more blocks followed), or, for a transcript not sent yet (or one
-// the host replaced), from its last runStreamTail entries and never before seq floor. It answers
+// the host replaced), from its last runStreamTail entries. It answers
 // the stream's new position (nil: unchanged) and whether there is anything to send.
-func agentStreamBlocks(ctx context.Context, now time.Time, v viewer, host, agent string, cur *agentStreamPos, floor int) (runStreamBlocks, *agentStreamPos, bool, error) {
+func agentStreamBlocks(ctx context.Context, now time.Time, v viewer, host, agent string, cur *agentStreamPos) (runStreamBlocks, *agentStreamPos, bool, error) {
 	var none runStreamBlocks
 	var epoch string
 	err := v.pool.QueryRow(ctx, `SELECT epoch FROM transcripts WHERE host = $1 AND agent_id = $2`, host, agent).Scan(&epoch)
@@ -422,9 +422,6 @@ func agentStreamBlocks(ctx context.Context, now time.Time, v viewer, host, agent
 			return none, nil, false, err
 		default:
 			from, truncated = from+1, true
-		}
-		if floor > from {
-			from, truncated = floor, true
 		}
 	} else {
 		from = cur.seqStart

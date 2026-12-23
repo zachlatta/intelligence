@@ -507,6 +507,10 @@ func retryFailedTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, now time.Time)
 	if _, provider := DetectProviderError("", t.Error); provider && t.Provider != "" && t.Model != "" {
 		exclude = t.Provider + "/" + t.Model
 	}
+	// An alert of this failure that quiet hours held back has nothing left to say.
+	if _, err := tx.Exec(ctx, `UPDATE bot_turns SET retry_alerted_at = coalesce(retry_alerted_at, $2) WHERE id = $1`, t.ID, now); err != nil {
+		return "", err
+	}
 	return queueRetryTx(ctx, tx, t.ID, exclude, now)
 }
 

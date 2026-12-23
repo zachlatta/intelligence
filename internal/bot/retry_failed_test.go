@@ -101,3 +101,32 @@ func TestATurnThatRepliedOrIsARoutinesIsNotRetried(t *testing.T) {
 		t.Fatalf("turns = %d, want 1", n)
 	}
 }
+
+// TestARetriedFailureIsNotAlertedLater: a failure whose alert quiet hours held back is not told of
+// once the owner has had it tried again.
+func TestARetriedFailureIsNotAlertedLater(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	b := f.bot(f.ann, "chief")
+	f.exec(`UPDATE bots SET quiet_hours = '{"start":"11:00","end":"13:00","tz":"UTC"}'::jsonb WHERE id = $1`, b.ID)
+	m, _ := f.startChat("chief", "Which day is the picnic?", "agent-1")
+	if _, err := f.s.Fail(f.ctx, f.ann, "host-1", m.TurnID, "timed out after 1h0m0s"); err != nil {
+		t.Fatal(err)
+	}
+	second, err := f.s.RetryTurn(f.ctx, f.ann, owner, "chief", m.TurnID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// the retry fails as well, and is tried again
+	f.exec(`UPDATE bot_turns SET status = 'failed', outcome = 'failed', error = 'timed out after 1h0m0s', host = 'host-1', started_at = $2, finished_at = $2, settled_at = $2 WHERE id = $1`, second.ID, f.clock.Now())
+	third, err := f.s.RetryTurn(f.ctx, f.ann, owner, "chief", second.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.exec(`UPDATE bot_turns SET status = 'succeeded', outcome = 'replied', replied = true, host = 'host-1', started_at = $2, finished_at = $2, settled_at = $2 WHERE id = $1`, third.ID, f.clock.Now())
+	f.clock.Add(65 * time.Minute) // quiet hours are over
+	f.pass()
+	if n := f.count(`SELECT count(*) FROM notification_events WHERE account_id = $1 AND kind = 'bot_alert'`, f.ann); n != 0 {
+		t.Fatalf("alerts = %d for failures that were retried, want 0", n)
+	}
+}
