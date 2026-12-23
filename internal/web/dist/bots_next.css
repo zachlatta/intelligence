@@ -519,6 +519,9 @@ body.bots-next-body {
 #bots-next .pointer-events-none {
   pointer-events: none;
 }
+#bots-next .collapse {
+  visibility: collapse;
+}
 #bots-next .invisible {
   visibility: hidden;
 }

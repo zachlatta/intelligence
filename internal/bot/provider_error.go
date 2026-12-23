@@ -670,7 +670,15 @@ func tryGoalPausedAlertTx(ctx context.Context, tx pgx.Tx, account int64, goalID,
 	}
 	var msgID int64
 	if threadID != "" {
-		_ = tx.QueryRow(ctx, `SELECT coalesce((SELECT id FROM bot_messages WHERE thread_id = $1::uuid AND role = 'bot' ORDER BY id DESC LIMIT 1), 0)`, threadID).Scan(&msgID)
+		wantBody := clipText(strings.TrimSpace(noticeMsg), maxMessageBytes)
+		_ = tx.QueryRow(ctx, `SELECT coalesce(
+			(SELECT id FROM bot_messages
+			 WHERE thread_id = $1::uuid AND role = 'bot' AND body = $2
+			 ORDER BY (author = 'goal-engine') DESC, id DESC LIMIT 1),
+			(SELECT id FROM bot_messages
+			 WHERE thread_id = $1::uuid AND role = 'bot' AND author = 'goal-engine'
+			 ORDER BY id DESC LIMIT 1),
+			0)`, threadID, wantBody).Scan(&msgID)
 	}
 	p, err := noticeMessageTx(ctx, tx, b, threadID, msgID, "bot_alert", b.Name+": goal paused", noticeMsg, urgency, now)
 	if err != nil || p == nil {

@@ -220,6 +220,11 @@ describe("settling", () => {
     expect(plainRunQuestion("See [https://example.com/a](https://example.com/a)\n```sql\nSELECT * FROM __tbl__;\n```")).toBe(
       "See https://example.com/a\nSELECT * FROM __tbl__;",
     );
+    expect(plainRunQuestion("Read [docs](https://example.com/__init__.py) or https://example.com/__init__.py and https://example.com/*foo*")).toBe(
+      "Read docs (https://example.com/__init__.py) or https://example.com/__init__.py and https://example.com/*foo*",
+    );
+    expect(plainRunQuestion("Run ```npm test``` and **check** it.")).toBe("Run npm test and check it.");
+    expect(plainRunQuestion("```npm test```\nThen **check** it.")).toBe("npm test\nThen check it.");
     const pv = previewOf("run", [["Paint the shed", raw, 42]]);
     expect(pv).toEqual({
       facts: [["Run", "Paint the shed"]],

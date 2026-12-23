@@ -550,4 +550,50 @@ func TestGoalPausedAlertLinksToMessage(t *testing.T) {
 	if len(f.push.msgs) != 1 || f.push.msgs[0].URL != wantURL {
 		t.Fatalf("push = %+v, want URL %s", f.push.msgs, wantURL)
 	}
+
+	// Held quiet-hours retry: even if a newer bot message is posted in the thread before quiet
+	// hours end, the retried goal-paused alert still links to the goal's own pause notice.
+	var heldThread string
+	if err := f.d.Owner.QueryRow(f.ctx, `INSERT INTO bot_threads (account_id, bot_id, title, is_default, created_at)
+		VALUES ($1, $2, 'Held goal thread', false, $3) RETURNING id::text`, f.ann, b.ID, f.clock.Now()).Scan(&heldThread); err != nil {
+		t.Fatal(err)
+	}
+	heldNotice := `Paused goal "Fix fence" after repeated failures.`
+	var heldGoalID string
+	if err := f.d.Owner.QueryRow(f.ctx, `INSERT INTO bot_goals (account_id, bot_id, thread_id, title, objective, status, pause_reason, created_at, updated_at)
+		VALUES ($1, $2, $3::uuid, 'Fix fence', 'Fix it', 'paused', 'stalled', $4, $4) RETURNING id::text`, f.ann, b.ID, heldThread, f.clock.Now()).Scan(&heldGoalID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.d.Owner.Exec(f.ctx, `INSERT INTO bot_goal_events (account_id, goal_id, bot_id, kind, summary, created_at)
+		VALUES ($1, $2::uuid, $3, 'stalled', $4, $5)`, f.ann, heldGoalID, b.ID, heldNotice, f.clock.Now()); err != nil {
+		t.Fatal(err)
+	}
+	var pauseMsgID int64
+	if err := f.d.Owner.QueryRow(f.ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
+		VALUES ($1, $2, $3::uuid, 'bot', 'bot', 'goal-engine', $4, $5) RETURNING id`, f.ann, b.ID, heldThread, heldNotice, f.clock.Now()).Scan(&pauseMsgID); err != nil {
+		t.Fatal(err)
+	}
+	// Put chief in quiet hours so the first attempt is held back.
+	f.exec(`UPDATE bots SET quiet_hours = '{"start": "00:00", "end": "23:59", "tz": "UTC"}' WHERE id = $1`, b.ID)
+	f.pass()
+	if len(f.push.msgs) != 1 {
+		t.Fatalf("expected held goal-paused alert to be suppressed during quiet hours, got %d pushes", len(f.push.msgs))
+	}
+	// Another bot reply arrives in the same thread while the alert is held.
+	f.clock.Add(time.Minute)
+	if _, err := f.d.Owner.Exec(f.ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
+		VALUES ($1, $2, $3::uuid, 'bot', 'bot', '', 'Unrelated later reply in the thread.', $4)`, f.ann, b.ID, heldThread, f.clock.Now()); err != nil {
+		t.Fatal(err)
+	}
+	// Quiet hours end and the held alert retry fires: it must still point at pauseMsgID.
+	f.exec(`UPDATE bots SET quiet_hours = '{}' WHERE id = $1`, b.ID)
+	f.pass()
+	wantHeldURL := fmt.Sprintf("/bots/chief?thread=%s&message=%d", heldThread, pauseMsgID)
+	var gotHeldURL string
+	if err := f.d.Owner.QueryRow(f.ctx, `SELECT url FROM notification_events WHERE kind = 'bot_alert' ORDER BY id DESC LIMIT 1`).Scan(&gotHeldURL); err != nil || gotHeldURL != wantHeldURL {
+		t.Fatalf("held retry notification url = %q (err=%v), want %q", gotHeldURL, err, wantHeldURL)
+	}
+	if len(f.push.msgs) != 2 || f.push.msgs[1].URL != wantHeldURL {
+		t.Fatalf("held retry push = %+v, want URL %s", f.push.msgs, wantHeldURL)
+	}
 }

@@ -46,16 +46,21 @@ export function NeedsYou(): ReactNode {
   const [busy, setBusy] = useState<Marks>({});
   const [touched, setTouched] = useState<Marks>({});
   const active = (key: string): boolean => Boolean(opened[key] || busy[key]);
-  // If a run with a saved inline answer draft reappears after temporarily going running, keep it open.
+  const prevKeys = useRef<Set<string>>(new Set());
+  // If a run with a saved inline answer draft mounts or reappears after temporarily going running,
+  // reopen it once so the reader sees their draft (and any stale-question notice), without overriding
+  // an explicit Cancel or header collapse while the row stays present.
   useEffect(() => {
     const allNeeds = [...lists.recent, ...lists.older];
+    const nextKeys = new Set(allNeeds.map((n) => n.key));
     for (const n of allNeeds) {
-      if (n.kind === "run" && n.action === "answer" && runAnswerDrafts[n.id]?.text && !opened[n.key]) {
+      if (n.kind === "run" && n.action === "answer" && runAnswerDrafts[n.id]?.text && !prevKeys.current.has(n.key)) {
         if (!n.older) setTouched(mark(n.key, true));
         setOpened(mark(n.key, true));
       }
     }
-  }, [lists, runAnswerDrafts, opened]);
+    prevKeys.current = nextKeys;
+  }, [lists, runAnswerDrafts]);
   const fold = foldNeeds(lists, { all, olderOpen, touched, active });
   const order = [...fold.shown, ...(fold.showOlder && olderOpen ? fold.older : [])].map((n) => n.key).join(" ");
   const moved = useRef(0);

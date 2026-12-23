@@ -93,37 +93,44 @@ export function plainRunQuestion(raw: string): string {
   const withoutForm = raw.replace(ASK_FORM_RE, "$1").replace(/\r\n?/g, "\n");
   const lines = withoutForm.split("\n");
   const out: string[] = [];
-  let inFence = false;
+  let fenceLen = 0;
   for (const line of lines) {
-    if (/^\s*```/.test(line)) {
-      inFence = !inFence;
-      continue;
-    }
-    if (inFence) {
+    if (fenceLen > 0) {
+      const close = line.match(/^\s*(`{3,})\s*$/);
+      if (close && close[1]!.length >= fenceLen) {
+        fenceLen = 0;
+        continue;
+      }
       out.push(line);
       continue;
     }
-    const codes: string[] = [];
-    const masked = line.replace(/(`+)([^`]+?)\1/g, (_, _ticks: string, code: string) => {
-      const idx = codes.push(code) - 1;
-      return `\uE000${idx}\uE001`;
-    });
-    const stripped = masked
+    const open = line.match(/^\s*(`{3,})[^`]*$/);
+    if (open) {
+      fenceLen = open[1]!.length;
+      continue;
+    }
+    const saved: string[] = [];
+    const stash = (s: string): string => `\uE000${saved.push(s) - 1}\uE001`;
+    const masked = line
+      .replace(/(`+)([\s\S]+?)\1/g, (_, _ticks: string, code: string) => stash(code))
       .replace(/^\s{0,3}#{1,6}\s+/, "")
       .replace(/^\s*>\s?/, "")
-      .replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (_, alt: string, url: string) => alt.trim() || url.trim())
+      .replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (_, alt: string, url: string) => alt.trim() || stash(url.trim()))
       .replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_, label: string, url: string) => {
         const l = label.trim();
         const u = url.trim();
-        return l === u ? u : `${l} (${u})`;
+        const uToken = stash(u);
+        return l === u ? uToken : `${l} (${uToken})`;
       })
+      .replace(/https?:\/\/[^\s<>()]+/g, (url: string) => stash(url));
+    const stripped = masked
       .replace(/\*\*([^*]+)\*\*/g, "$1")
       .replace(/__([^_]+)__/g, "$1")
       .replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?:;]|$)/g, "$1$2")
       .replace(/(^|[\s(])_([^_\n]+)_(?=[\s).,!?:;]|$)/g, "$1$2")
       .replace(/~~([^~]+)~~/g, "$1")
       .replace(/\\([\\`*_{}[\]()#+\-.!])/g, "$1")
-      .replace(/\uE000(\d+)\uE001/g, (_, idx: string) => codes[Number(idx)] ?? "")
+      .replace(/\uE000(\d+)\uE001/g, (_, idx: string) => saved[Number(idx)] ?? "")
       .trimEnd();
     out.push(stripped);
   }

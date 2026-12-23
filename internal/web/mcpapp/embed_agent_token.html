@@ -110,7 +110,7 @@
       <dt>For</dt><dd>{{.Asked.Lifetime}}</dd>
     </dl>
     {{template "agent-token-open-launch" .Asked}}
-    <p class="muted">A token never approves a proposal its own agent or bot filed or edited, never approves workflow, schedule, secret or token changes without <b>proposal-approve-privileged</b>, never issues secrets or approves tokens, never answers a run waiting on secrets, and never retries, cancels or moves a run. Proposal actions, <b>launch</b> and <b>create</b> apply only while they stay checked.</p>
+    <p class="muted">A token never approves a proposal its own agent or bot filed or edited, never approves workflow, schedule, secret or token changes without <b>proposal-approve-privileged</b>, never issues secrets or approves tokens, never answers a run waiting on secrets, never retries or moves a run, and never cancels another's or the owner's own runs. Proposal actions, <b>launch</b> and <b>create</b> apply only while they stay checked.</p>
   </section>
   {{with .Granted}}
   <section class="substance grant" aria-label="What was granted">

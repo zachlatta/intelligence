@@ -2377,11 +2377,23 @@ def needs(browser):
         for i, url in [(secret, f"/workflow-proposals/{secret}"), (wide, f"/agent-tokens#token-{wide}")]:
             expect(need(i).locator("[data-approve]")).to_have_count(0)
             expect(need(i).locator("[data-review]")).to_have_attribute("href", url)
-        # a plain question on a waiting run opens in place, keeps its typed draft across waiting -> running -> waiting (new ask), and answers in the row
+        # a plain question on a waiting run opens in place, Cancel and header collapse close it even with a draft,
+        # and it keeps its typed draft across waiting -> running -> waiting (new ask) before answering in the row
         press(need(run).locator("[data-answer-run]"))
         expect(need(run).locator("[data-whole-text]")).to_have_text("Green or blue?")
         expect(need(run).locator("[data-page]")).to_have_attribute("href", f"/workflow-runs/{run}")
         need(run).locator("[data-answer-input]").fill("Green")
+        # Cancel closes the row and keeps it closed even with a non-empty draft
+        need(run).get_by_role("button", name="Cancel").click()
+        expect(need(run).locator("[data-whole]")).to_have_count(0)
+        expect(need(run).locator("[data-answer-run]")).to_be_visible()
+        # Reopening restores the draft, and collapsing via header also closes and keeps it closed
+        press(need(run).locator("[data-answer-run]"))
+        expect(need(run).locator("[data-answer-input]")).to_have_value("Green")
+        need(run).locator("[data-expand]").click()
+        expect(need(run).locator("[data-whole]")).to_have_count(0)
+        press(need(run).locator("[data-answer-run]"))
+        expect(need(run).locator("[data-answer-input]")).to_have_value("Green")
         # run goes running (row leaves Needs you), then asks a new question: draft is preserved with stale notice
         control("sql", q=f"UPDATE workflow_runs SET status = 'running', note = '', updated_at = now() WHERE id = '{run}'")
         expect(need(run)).to_have_count(0, timeout=6000)
