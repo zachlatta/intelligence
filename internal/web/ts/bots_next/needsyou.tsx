@@ -117,6 +117,8 @@ function NeedRow({ need: n, now, bot, steady, use }: { need: Need; now: number; 
   const ask = useRef<HTMLSpanElement>(null);
   const cut = useCut(ask, n.text);
   const preview = n.action === "preview" || (n.action === "decide" && cut);
+  const inlineAnswer = n.kind === "run" && n.action === "answer";
+  const expandable = preview || inlineAnswer;
   const wait = waited(n.askedAt, now);
   const act = (fn: () => Promise<boolean>) => (): void => {
     if (busy || !steady()) return;
@@ -146,9 +148,9 @@ function NeedRow({ need: n, now, bot, steady, use }: { need: Need; now: number; 
   const beside = !opened && n.action !== "decide" && n.kind !== "failed";
   return (
     <li data-need={n.kind} data-need-id={n.id} className={cx("flex flex-col gap-1.5 rounded-[14px] border border-solid border-line bg-raised px-3 py-2", beside && "max-md:flex-row max-md:items-center max-md:gap-3 max-md:*:first:flex-1")}>
-      {preview ? <button type="button" data-expand aria-expanded={opened} onClick={toggle} className={cx("tap text-left", body)}>{what}</button>
+      {expandable ? <button type="button" data-expand aria-expanded={opened} onClick={toggle} className={cx("tap text-left", body)}>{what}</button>
         : card ? <a href={card} onClick={open} className={body}>{what}</a> : chat ? <Link to={chat} className={body}>{what}</Link> : <div className={body}>{what}</div>}
-      {preview && opened && <Whole need={n} card={card} busy={busy} act={act} />}
+      {expandable && opened && <Whole need={n} card={card} busy={busy} act={act} close={() => setOpened(false)} />}
       <div className="flex flex-wrap gap-2 empty:hidden">
         {preview && !opened && <button type="button" data-look aria-label={`Read and decide: ${n.text}`} onClick={toggle} className={primaryPill}>Read</button>}
         {n.action === "decide" && !preview && <>
@@ -158,7 +160,7 @@ function NeedRow({ need: n, now, bot, steady, use }: { need: Need; now: number; 
         {n.action === "review" && <a data-review href={card} onClick={open} aria-label={`Open: ${n.text}`} className={quietPill}>Open</a>}
         {n.action === "answer" && (n.kind === "goal"
           ? bot && <AnswerButton bot={bot} goal={{ id: n.id, threadId: n.threadId, title: n.text }} />
-          : <a data-answer-run href={card} onClick={open} aria-label={`Answer: ${n.text}`} className={primaryPill}>Answer</a>)}
+          : !opened && <button type="button" data-answer-run aria-label={`Answer: ${n.text}`} onClick={toggle} className={primaryPill}>Answer</button>)}
         {n.action === "retry" && !n.lostFiles && !(n.kind === "failed" && bot?.archived) && (
           <button type="button" data-retry disabled={busy}
             aria-label={`${n.kind === "failed" && bot?.status === "paused" ? "Resume and retry" : "Retry"}: ${n.text}`}
@@ -188,10 +190,11 @@ function useCut(ref: { current: HTMLElement | null }, text: string): boolean {
   return cut;
 }
 
-/** Whole is all that an ask would allow, inside its row, and what decides it once that is on the screen. */
-function Whole({ need: n, card, busy, act }: { need: Need; card: string; busy: boolean; act: (fn: () => Promise<boolean>) => () => void }): ReactNode {
+/** Whole is all that an ask would allow, inside its row, and what decides or answers it once that is on the screen. */
+function Whole({ need: n, card, busy, act, close }: { need: Need; card: string; busy: boolean; act: (fn: () => Promise<boolean>) => () => void; close: () => void }): ReactNode {
   const engine = useEngine();
   const [all, setAll] = useState<Preview | "failed" | "gone" | null>(null);
+  const [reply, setReply] = useState("");
   const shown = useRef(0);
   const query = previewQuery(n);
   useEffect(() => {
@@ -208,6 +211,10 @@ function Whole({ need: n, card, busy, act }: { need: Need; card: string; busy: b
   const decide = (yes: boolean) => (): void => {
     if (performance.now() - shown.current >= MOVED_MS) act(() => engine.decide(n, yes))();
   };
+  const sendAnswer = (): void => {
+    if (!reply.trim() || performance.now() - shown.current < MOVED_MS) return;
+    act(() => engine.replyRun(n, reply))();
+  };
   const ready = all !== null && typeof all === "object";
   return (
     <div data-whole className="flex min-w-0 flex-col gap-2.5 text-[13.5px]">
@@ -222,11 +229,26 @@ function Whole({ need: n, card, busy, act }: { need: Need; card: string; busy: b
             className="max-h-[40dvh] overflow-y-auto overscroll-contain rounded-[10px] border border-solid border-line bg-bg px-2.5 py-2 whitespace-pre-wrap text-fg wrap-anywhere">{all.text}</div>
         </div>}
       </>}
-      <div className="flex flex-wrap items-center gap-2">
-        {ready && <button type="button" data-approve disabled={busy} onClick={decide(true)} className={primaryPill}>{n.kind === "proposal" ? "Start this run" : "Approve"}</button>}
-        <button type="button" data-not-now disabled={busy} aria-label={`Not now: ${n.text}`} onClick={decide(false)} className={quietPill}>Not now</button>
-        <a data-page href={card} className="tap ml-auto inline-flex items-center px-1 text-[13px] text-muted pointer-coarse:min-h-11">Open its page</a>
-      </div>
+      {n.kind === "run" ? (
+        <form className="flex min-w-0 flex-col gap-2" onSubmit={(e) => { e.preventDefault(); sendAnswer(); }}>
+          {ready && (
+            <textarea data-answer-input rows={2} aria-label="Your answer" placeholder="Your answer…" value={reply} disabled={busy}
+              onChange={(e) => setReply(e.target.value)}
+              className="w-full resize-y rounded-[10px] border border-solid border-line-strong bg-bg px-2.5 py-2 text-[14px] text-fg focus:border-muted focus:outline-none" />
+          )}
+          <div className="flex flex-wrap items-center gap-2">
+            {ready && <button type="submit" data-send-answer disabled={busy || !reply.trim()} className={primaryPill}>Send answer</button>}
+            <button type="button" disabled={busy} onClick={close} className={quietPill}>Cancel</button>
+            <a data-page href={card} className="tap ml-auto inline-flex items-center px-1 text-[13px] text-muted pointer-coarse:min-h-11">Open its page</a>
+          </div>
+        </form>
+      ) : (
+        <div className="flex flex-wrap items-center gap-2">
+          {ready && <button type="button" data-approve disabled={busy} onClick={decide(true)} className={primaryPill}>{n.kind === "proposal" ? "Start this run" : "Approve"}</button>}
+          <button type="button" data-not-now disabled={busy} aria-label={`Not now: ${n.text}`} onClick={decide(false)} className={quietPill}>Not now</button>
+          <a data-page href={card} className="tap ml-auto inline-flex items-center px-1 text-[13px] text-muted pointer-coarse:min-h-11">Open its page</a>
+        </div>
+      )}
     </div>
   );
 }

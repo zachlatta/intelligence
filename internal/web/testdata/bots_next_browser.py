@@ -2321,8 +2321,8 @@ def needs(browser):
         control("sql", q=f"""INSERT INTO agent_approval_tokens (account_id, requested_host, requested_agent_id, reason, requested_scope, requested_actions, requested_ttl_seconds, claim_hash, request_expires_at, bot_id)
             SELECT account_id, 'host-1', 'bot:scout', 'Answer the made-up runs {n}', 'all', ARRAY['approve', 'input'], 604800, 'x{n}', now() + interval '1 day', id FROM bots WHERE slug = 'scout'""")
         wide = sql(f"SELECT id::text FROM agent_approval_tokens WHERE reason = 'Answer the made-up runs {n}'")[0][0]
-        control("sql", q=f"""INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, task_summary, input, status, note, created_at, updated_at)
-            SELECT account_id, id, 1, 'host-1', 'x', CASE WHEN o THEN 'Old job {n} ' || i ELSE 'Paint the shed {n}' END, 'in', 'waiting', 'Green or blue?', now() - interval '20 days',
+        control("sql", q=f"""INSERT INTO workflow_runs (account_id, workflow_id, version, host, orchestrator_id, title, task_summary, input, status, note, created_at, updated_at)
+            SELECT account_id, id, 1, 'host-1', 'bot-agent-1', 'x', CASE WHEN o THEN 'Old job {n} ' || i ELSE 'Paint the shed {n}' END, 'in', 'waiting', 'Green or blue?', now() - interval '20 days',
                 now() - CASE WHEN o THEN interval '8 days' ELSE interval '3 hours' END FROM workflows, (SELECT i, i <= 6 AS o FROM generate_series(1, 7) i) x WHERE name = 'Task from Intelligence'""")
         run = sql(f"SELECT id::text FROM workflow_runs WHERE task_summary = 'Paint the shed {n}'")[0][0]
         api("POST", "/api/bots/chief/messages", {"text": f"Order the seeds {n}"})
@@ -2376,7 +2376,14 @@ def needs(browser):
         for i, url in [(secret, f"/workflow-proposals/{secret}"), (wide, f"/agent-tokens#token-{wide}")]:
             expect(need(i).locator("[data-approve]")).to_have_count(0)
             expect(need(i).locator("[data-review]")).to_have_attribute("href", url)
-        expect(need(run).locator("[data-answer-run]")).to_have_attribute("href", f"/workflow-runs/{run}")
+        # a plain question on a waiting run opens in place, shows the whole question, and answers in the row
+        press(need(run).locator("[data-answer-run]"))
+        expect(need(run).locator("[data-whole-text]")).to_have_text("Green or blue?")
+        expect(need(run).locator("[data-page]")).to_have_attribute("href", f"/workflow-runs/{run}")
+        need(run).locator("[data-answer-input]").fill("Green")
+        press(need(run).locator("[data-send-answer]"))
+        expect(need(run)).to_have_count(0)
+        check(sql(f"SELECT status FROM workflow_runs WHERE id = '{run}'") != [["waiting"]], "the run was not answered")
 
         # what a row cannot show in full opens in place, and is decided from there: two taps
         expect(need(big).locator("[data-asker]")).to_have_text("Scout")
@@ -2404,7 +2411,7 @@ def needs(browser):
         expect(need(big)).to_have_count(0)
         check(sql(f"SELECT status FROM workflow_proposals WHERE id = '{big}'") == [["applied"]], "the run was not started")
         control("sql", q="UPDATE workflow_runs SET status = 'canceled' WHERE title <> 'x'")
-        badge_says("6", "6 things need you")  # one settled elsewhere, one here
+        badge_says("5", "5 things need you")  # run answered inline, narrow settled elsewhere, big approved here
 
         # the old ones are one line until opened
         older = page.locator("[data-needs-older]")

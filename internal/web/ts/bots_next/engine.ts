@@ -752,6 +752,16 @@ export class Engine {
     return ok;
   }
 
+  /** replyRun answers a waiting workflow run's plain question from Needs you. */
+  async replyRun(n: Need, text: string): Promise<boolean> {
+    const body = text.trim();
+    if (!body) return false;
+    const ok = await this.attempt(() => fetchJSON("POST", `/api/workflow-runs/${encodeURIComponent(n.id)}/reply`, { text: body },
+      { redirectOnUnauthorized: true }), "Answer sent.");
+    if (ok) this.settle(n.key);
+    return ok;
+  }
+
   /** retryNeed sends a message again that was not sent, or has the bot try again to answer one. */
   async retryNeed(n: Need, resume = false): Promise<boolean> {
     if (n.kind === "unsent") {

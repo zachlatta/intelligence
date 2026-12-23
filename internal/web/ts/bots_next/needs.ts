@@ -87,6 +87,7 @@ export interface Preview {
 export function previewQuery(n: Pick<Need, "kind" | "id" | "revision">): string {
   const id = sqlLiteral(n.id);
   if (n.kind === "permission") return `SELECT title, detail FROM needs_you WHERE kind = 'permission' AND id = ${id}::uuid`;
+  if (n.kind === "run") return `SELECT title, detail FROM needs_you WHERE kind = 'run' AND id = ${id}::uuid AND action = 'answer'`;
   return `SELECT p.summary, p.input, p.before_state->>'name', p.repo, p.before_state->'definition'->'project'->>'mode', p.before_state->'definition'->'project'->>'directory',
 p.host, p.before_state->'definition'->>'host', (SELECT count(*) FROM workflow_proposal_dependencies d WHERE d.proposal_id = p.id)
 FROM workflow_proposals p WHERE p.id = ${id}::uuid AND p.revision = ${Math.trunc(n.revision)} AND p.status = 'pending'`;
@@ -97,6 +98,7 @@ export function previewOf(kind: string, rows: unknown[][]): Preview | null {
   const row = rows[0]?.map((v) => (v === null || v === undefined ? "" : String(v)));
   if (!row) return null;
   if (kind === "permission") return { facts: [["Asks", row[0] ?? ""]], textLabel: "Why", text: row[1] ?? "" };
+  if (kind === "run") return { facts: [["Run", row[0] ?? ""]], textLabel: "Question", text: row[1] ?? "" };
   const [summary = "", input = "", workflow = "", repo = "", mode = "", directory = "", host = "", ownHost = "", after = "0"] = row;
   const facts: Preview["facts"] = [
     ["What", summary],
