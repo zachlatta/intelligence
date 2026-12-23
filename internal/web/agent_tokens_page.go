@@ -488,7 +488,8 @@ func (u agentTokenUseView) Verb() string {
 
 // Nothing stands for the name of what a use touched when none is recorded.
 func (u agentTokenUseView) Nothing() string {
-	if u.Action == workflow.AgentTokenCreate || u.Action == bot.ActionBotCreate {
+	switch u.Action {
+	case workflow.AgentTokenCreate, bot.ActionBotCreate, bot.ActionBotOwnerRulesEdit, bot.ActionBotOwnerRulesRead:
 		return ""
 	}
 	return "(no record of which)"

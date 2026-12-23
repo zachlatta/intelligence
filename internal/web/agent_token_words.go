@@ -220,7 +220,7 @@ func agentTokenText(action, scope string, session bool) string {
 		if !all {
 			return needsAll
 		}
-		return "Reaches every bot, the primary one too. It can " + botPowers(action) + "."
+		return "Reaches every bot, the primary one too. It can " + botPowers(action) + ". It cannot change your standing rules for bots, or which bots follow them."
 	case workflow.AgentTokenBotDelete:
 		if !all {
 			return needsAll
@@ -238,7 +238,7 @@ func agentTokenText(action, scope string, session bool) string {
 		case all && session:
 			return "Also approves proposals that create, change or delete any workflow. Never a bot." + never
 		case all:
-			return "Also approves proposals that create, change or delete any workflow or bot." + never
+			return "Also approves proposals that create, change or delete any workflow or bot. Never one it filed or edited itself, or one that changes which bots follow your standing rules."
 		case scope == workflow.AgentTokenScopeRepo:
 			return "Also approves proposals that create, change or delete a workflow that works only in that repository." + never
 		}
@@ -285,4 +285,6 @@ var agentTokenUseWords = map[string]struct{ Did, Try, On string }{
 	bot.ActionBotTurnRetry:       {"Retried a turn of", "retry a turn of", "bot"},
 	bot.ActionBotGateTest:        {"Tested a gate of", "test a gate of", "bot"},
 	bot.ActionBotGateTestCommand: {"Ran a gate command on", "run a gate command on", "bot"},
+	bot.ActionBotOwnerRulesEdit:  {"Changed your standing rules for bots", "change your standing rules for bots", ""},
+	bot.ActionBotOwnerRulesRead:  {"Read your standing rules for bots", "read your standing rules for bots", ""},
 }

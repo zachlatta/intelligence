@@ -395,6 +395,43 @@ func TestAgentTokenEndSaysWhoInWords(t *testing.T) {
 	}
 }
 
+// TestAgentTokenWordsLeaveStandingRulesToTheOwner: the server lets no token write the owner's
+// standing rules or change which bots go without them; the permissions that come close say so, and a
+// refused try reads in words, with no bot missing from it.
+func TestAgentTokenWordsLeaveStandingRulesToTheOwner(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	sendReport(t, h, wfReport())
+	key := keyOf(t, h, "host-1")
+	needsExec(t, d, `INSERT INTO bots (account_id, slug, name, provider, model, bg_provider, bg_model) VALUES ($1, 'rain-keeper', 'Rain Keeper', 'example', 'example', 'example', 'example')`, h.(*testServer).fixture.acct.ID)
+	_, edits := issueAgentToken(t, h, key, `{"scope":"all","actions":["bot_edit"]}`)
+	_, narrow := issueAgentToken(t, h, key, `{"scope":"repo","scopeValue":"/srv/garden","actions":["input"]}`)
+	for _, c := range []struct{ method, path, body, token string }{
+		{http.MethodPut, "/api/bots/owner-rules", `{"content":"Mine now"}`, edits},
+		{http.MethodPut, "/api/bots/rain-keeper", `{"legacyPrompt":true}`, edits},
+		{http.MethodGet, "/api/bots/owner-rules", "", narrow},
+	} {
+		if rec := call(t, h, c.method, c.path, c.body, tokenJSON(c.token)); rec.Code != http.StatusForbidden {
+			t.Fatalf("%s %s = %d %s", c.method, c.path, rec.Code, rec.Body)
+		}
+	}
+	for _, action := range []string{workflow.AgentTokenBotEdit, workflow.AgentTokenProposalApprovePrivileged} {
+		if got := agentTokenPowerOf(action, "all", false).Text("all"); !strings.Contains(got, "standing rules") {
+			t.Errorf("%s does not say the standing rules stay the owner's: %s", action, got)
+		}
+	}
+	needsExec(t, d, `DELETE FROM agent_approval_token_uses WHERE action = 'bot_update'`)
+	history := shownText(htmlFind(tokenPage(t, h, "/agent-tokens"), "id", "uses"))
+	for _, want := range []string{"Tried to change your standing rules for bots", "Tried to read your standing rules for bots"} {
+		if !strings.Contains(history, want) {
+			t.Errorf("history lacks %q: %s", want, history)
+		}
+	}
+	if strings.Contains(history, "owner_rules") || strings.Contains(history, "no record of which") {
+		t.Errorf("a refused try at the standing rules reads as recorded: %s", history)
+	}
+}
+
 // TestAgentTokenEveryUseLinksToItsToken: each row of what tokens did names who as a link to the token
 // that did it, on the demo rows, some of which have no name to tell them apart; and nowhere on that
 // page does an actor read as the server records it.
