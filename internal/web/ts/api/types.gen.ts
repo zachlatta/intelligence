@@ -464,6 +464,7 @@ export interface NeedsYouRow {
   adviceReason: string;
   adviceAboutSelf: boolean;
   fromPrimaryBot: boolean;
+  waiting: number;
 }
 
 export interface NeedsYou {

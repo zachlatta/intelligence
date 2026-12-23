@@ -5338,15 +5338,23 @@ cannot have it (400), as its two sides would share the checkout. With it on:
   bot has one open `decision` at a time; the next is `waiting`, and is posted once the owner answers or
   dismisses that one, or the bot takes it back (`--withdraw <post id>`). A goal that needs input asks in
   the same way.
-- *The answer goes back.* What the owner writes in the main chat answers the open decision, or the
-  post whose **Answer** or **Reply** they tapped (`postId`), unless they say it answers none
-  (`notAnswer`, the × in the box). A copy in their words (`copy_of_message_id`) goes to the thread or
-  goal that asked, before its other work, and the main chat's turn is told that it was passed on.
+- *The answer goes back.* The owner taps **Answer** or **Reply** on a post, in the chat or in Needs you,
+  and what they write (`postId`) goes in their words (`copy_of_message_id`) to the thread or goal that asked,
+  before its other work. The post then says **Answered**, and the main chat has no turn for it: its next one is told.
+  Words they just type, or from a client that names no post, answer nothing by themselves. The main chat's
+  turn has them, with the open decision, and when they do answer it the bot runs `intelligence bot notify
+  --pass-on <post id>`: that copies the owner's own messages of the turn word for word, once, with no words
+  of the bot's. An open decision is a row in **Needs you** until it is answered or dismissed, so a forgotten one
+  does not hold back those behind it. Dismissing a goal's question pauses the goal.
 - *What the owner asked for comes back.* The id of their message (`asked_message_id`) goes along
   with what a turn hands on: a message to another bot, a goal, a one-time routine, a workflow run. The
   turn that hears the outcome is told what they asked (`bot_turns.reports`), and its answer is posted as
   `asked` unless it posted one itself or kept quiet. For each run the bot started for them, Intelligence
   says once in the background that it ended (`bot_run_outcomes`).
+- *Nothing asked for ends without a word.* A goal the owner gave or asked for tells them, or the bot that
+  handed it over, when it finishes, each time it pauses and when its bot stops it. When all the work on something they
+  asked for is over, with no turn, goal, run or ask of it open, and 10 minutes later no post has told them,
+  Intelligence posts that, with what was said last (`tellSilentEnds`).
 - *A bot's answer to another bot goes back by itself*, once (`answer_to_message_id`), to the thread
   that asked, when the bot that asked has the switch on. It asks for no answer, so two bots never go
   back and forth. `--no-answer` on `bot delegate` and `bot message` asks for none; `--urgent` puts the
@@ -5358,7 +5366,8 @@ cannot have it (400), as its two sides would share the checkout. With it on:
   `paseo` runtime. What other bots and agents wrote is quoted in both as untrusted, never as
   instructions.
 - *The owner never waits for it.* The place `max_turns` keeps for chat is the main chat's alone.
-  In the background urgent messages go first, then other messages, then goal rounds and routines. A
+  In the background, within one thread too, the owner's answers and urgent messages go first, then other
+  messages, then goal rounds and routines (`turnRank`). A
   bot that runs one turn at a time (`max_turns` 1, the default) runs one in the background and the
   main chat's beside it, so the owner's message starts at once. On a host whose client is older than
   lanes the two share the bot's main folder. When background work
@@ -5372,8 +5381,13 @@ cannot have it (400), as its two sides would share the checkout. With it on:
   the main chat go on in the background from their next round, and a queued message stays where it is.
   Turning it off moves nothing either: the background stays as an ordinary thread, its session goes
   back to the main chat with what that chat's own turns said, and decisions that waited are posted.
-- *Going back to an older server*: turn it off for every bot first (`SELECT slug FROM bots WHERE
-  owner_main`), as an older server sends everything to the main chat.
+- *Going back to an older server.* An older server works on this schema, but knows only one side, so turn the
+  switch off for every bot first. Turn every bot off without a server running with this one statement, as the
+  database's owner. A trigger (`bot_owner_main_off`) posts the decisions that waited, and no message goes:
+
+  ```sql
+  UPDATE bots SET owner_main = false, updated_at = now() WHERE owner_main;
+  ```
 
 A failure that nobody else would see reaches the owner in the main chat, as before.
 
@@ -5430,7 +5444,7 @@ containers and model groups:
   there in plain text, first, with an **Answer** button in place of Resume, and in the main chat and
   the bot list as well: Answer opens the goal's thread with the box ready for the answer. A long
   question shows its first lines and **Show all**; of more than two goals the first shows, and a
-  line that opens the rest. Whenever what you send in a thread answers a goal, the box says
+  line that opens the rest. Whenever what you send in a thread answers a goal, or a post you picked, the box says
   **Answering:** and which; its × makes what you send there ordinary messages, until the goal asks
   something else or you tap Answer.
 
@@ -5778,7 +5792,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `PUT /api/bots/{id}` | owner, token `bot_edit` | change any field (and `status` `active` or `paused`, and `maxTurns`, how many turns run at once) |
 | `DELETE /api/bots/{id}` | owner, token `bot_delete` | archive the bot |
 | `POST /api/bots/{id}/threads` `{"title"}` | owner, token `launch`/`input` | 201 the thread |
-| `POST /api/bots/{id}/messages` `{"text", "threadId"?, "clientMessageId"?, "goalId"?, "postId"?, "notAnswer"?, "timeZone"?, "noAnswer"?, "urgent"?}` | owner, token `launch`/`input` | 201 the message with its `turnId`; sent again with the same `clientMessageId` (a page's own id for it), 200 with the message already posted, and 409 when its text or thread differ; `goalId` names the goal of that thread the owner's message answers (404 for any other), and `notAnswer` that it answers none, though one waits there (an agent token's message never answers a goal); with `owner_main`, `postId` names the post in the main chat the owner's message answers, else the open decision, and another bot's `noAnswer` and `urgent` say how to take its message (The main chat, above); `timeZone` is the IANA zone the owner's page is in (Execution: The prompt), ignored from anyone else or when unknown; the owner's text may carry `[attachment:<uuid>]` references (Attachments, above) |
+| `POST /api/bots/{id}/messages` `{"text", "threadId"?, "clientMessageId"?, "goalId"?, "postId"?, "notAnswer"?, "timeZone"?, "noAnswer"?, "urgent"?}` | owner, token `launch`/`input` | 201 the message with its `turnId`; sent again with the same `clientMessageId` (a page's own id for it), 200 with the message already posted, and 409 when its text or thread differ; `goalId` names the goal of that thread the owner's message answers (404 for any other), and `notAnswer` that it answers none, though one waits there (an agent token's message never answers a goal); `postId` names the post in the main chat the owner's message answers (it then has no turn there, and goes to what asked), and another bot's `noAnswer` and `urgent` say how to take its message (The main chat, above); `timeZone` is the IANA zone the owner's page is in (Execution: The prompt), ignored from anyone else or when unknown; the owner's text may carry `[attachment:<uuid>]` references (Attachments, above) |
 | `PUT /api/bots/{id}/files` `{"path", "content", "expectSha256"?}`, `DELETE` `{"path"}` | owner, token `create` or `bot_edit` | write (with a revision), delete |
 | `POST /api/bots/{id}/routines` | owner, token `create` or `bot_edit` | 201 the routine (`name`, `instructions`, `cron`+`tz` or `every` or `at`, `gateCommand`, `isolatedSession`, `overlapPolicy`, `modelClass`, `maxConsecutiveFailures`, `postsToMain`: The main chat, above) |
 | `PUT`, `DELETE /api/bots/{id}/routines/{rid}` | owner, token `bot_edit` | change, remove |
@@ -5796,7 +5810,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `GET /api/bots/mcp/resource` (`?server=&uri=`) | owner | standard MCP `resources/read` proxy for Bot Chat MCP Apps (`ui://intelligence/review` in-process, or `ui://...` from PDW MCP under an opaque-origin CSP `sandbox allow-scripts allow-forms; img-src data:`) |
 | `POST /api/bots/mcp/tools/call` | owner | standard MCP Apps Host `tools/call` proxy for app-visible read-only tools (`query` for Intelligence via read-only `/api/sql`, or PDW tools verified as `readOnlyHint` + `visibility: ["app"]`) |
 | `POST /api/bot-turns/{id}/quiet` `{"summary"?}` | the turn's host | outcome `no_change`, nothing posted |
-| `POST /api/bot-turns/{id}/notify` `{"title", "body", "urgency", "reason"?, "about"?, "asked"?}`, or `{"withdraw"}` | the turn's host | with `owner_main`, from a turn outside the main chat, a post there that needs its `reason` (The main chat, above; also answers `postId` and `postStatus`), and a plain-text `bot_alert` `notification_events` row (conversation `bot-<id>`, link `/bots/<slug>?message=<id>` or `&message=<id>` for a side thread when the turn has a message, bot name first in title, `urgency` carried for channel routing) and a Web Push, unless the notify policy or quiet hours hold it back (`{"notified": false, "reason"}`); at most 1 ordinary and 1 urgent a turn (429) |
+| `POST /api/bot-turns/{id}/notify` `{"title", "body", "urgency", "reason"?, "about"?, "asked"?}`, or `{"withdraw"}`, or `{"passOn"}` | the turn's host | with `owner_main`, from a turn outside the main chat, a post there that needs its `reason` (The main chat, above; also answers `postId` and `postStatus`; `withdraw` takes a post back, and `passOn`, from the main chat's turn, passes the owner's words of it on as the answer to one), and a plain-text `bot_alert` `notification_events` row (conversation `bot-<id>`, link `/bots/<slug>?message=<id>` or `&message=<id>` for a side thread when the turn has a message, bot name first in title, `urgency` carried for channel routing) and a Web Push, unless the notify policy or quiet hours hold it back (`{"notified": false, "reason"}`); at most 1 ordinary and 1 urgent a turn (429) |
 | `GET /api/bot-turns/{id}/files` (`?path=`, `?q=`, `?prefix=`), `POST` `{"op": "list"\|"read"\|"search"\|"write"\|"delete", ...}` | the turn's host | its own bot's files |
 | `GET /api/bot-turns/{id}/routines`, `POST` `{"op": "list"\|"create"\|"update"\|"delete", ...}` | the turn's host | its own bot's routines (created active at once, no approval) |
 | `POST /api/bot-turns/{id}/done` `{"summary"?}`, `.../fail` `{"error"}` | the turn's host | end the turn; a routine's failures count toward its pause |
@@ -5852,6 +5866,7 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   | `kind` | what waits | settled by |
   | --- | --- | --- |
   | `goal` | a bot's goal that asks, whatever else the bot runs | **Answer**: its thread, the box ready |
+  | `decision` | the decision open in a bot's main chat (`owner_main`), a goal's too, which then has no row of its own; "2 more wait" counts those behind it (`more_waiting`) | **Answer**: the main chat, the box answering that post; or **Dismiss** |
   | `proposal` | a pending proposal that is not stale or expired | **Approve** or **Not now** on the row for a plain run, after **Read** when the row cannot show all of it; else **Open** |
   | `permission` | a request for an agent approval token | the same, for one run and at most 24 hours, only to answer, approve or refuse; else **Open** |
   | `run` | a workflow run that waits for the owner's answer (`workflow_run_wait_status.needs_owner`) | **Answer**, which opens the row in place with the whole question and a box for the reply, sent with the ask it answers (`askEventId`); for a sign-off or a secret, **Open**: the run's page |

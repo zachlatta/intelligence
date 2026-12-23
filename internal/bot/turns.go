@@ -381,6 +381,7 @@ type Notice struct {
 	About    []int64 `json:"about"`    // the messages it is about; the turn's newest when none
 	Asked    int64   `json:"asked"`    // the owner's message it is the outcome of; the turn's own when 0
 	Withdraw string  `json:"withdraw"` // a post of the bot's it needs answered no more (WithdrawPost), and nothing else
+	PassOn   string  `json:"passOn"`   // a post that the owner's messages of this turn answer (PassAnswerOn), and nothing else
 }
 
 // Notified is what became of a notice: delivered (a notification_events row, and a Web Push)

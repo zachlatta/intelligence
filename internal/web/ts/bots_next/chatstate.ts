@@ -228,11 +228,6 @@ export function openPosts(t: ThreadState | undefined): BotStreamPost[] {
   return (t?.bot?.posts ?? []).filter((p) => p.status === "posted");
 }
 
-/** openDecision is the one that an ordinary message in the main chat answers. */
-export function openDecision(t: ThreadState | undefined): BotStreamPost | undefined {
-  return t?.bot?.ownerMain ? openPosts(t).find((p) => p.reason === "decision") : undefined;
-}
-
 /**
  * threadCancelTarget is the turn Stop ends: the thread's active one (of two at once, the chat's or
  * goal's before a routine's), else its oldest queued one, else none.

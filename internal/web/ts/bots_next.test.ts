@@ -1161,26 +1161,29 @@ describe("in a page", () => {
       expect(to()).toBe(""); // on its way: the next one is not another answer
     });
 
-    test("in a main chat that is only the owner's, a message answers the open decision, and Reply picks another post", () => {
+    test("in a main chat that is only the owner's, a message answers a post only when it is picked", () => {
       begin();
       const post = (id: string, reason: string, status = "posted"): object => ({ id, reason, status, title: id, messageId: 1, about: [] });
       const posts = (...p: object[]): BotStreamState => ({ status: "active", ownerMain: true, goals: [], posts: p }) as unknown as BotStreamState;
       const to = (): string => answerTo(engine.store.get(), "th-chief")?.id ?? "";
       const say = (text: string): void => void engine.send("chief", "th-chief", text, []).catch(() => {});
-      last().emit("ready", posts(post("late", "urgent"), post("cost", "asked")));
-      expect(to()).toBe(""); // only a decision is answered without being picked
-      say("Hello");
-      last().emit("bot", posts(post("day", "decision"), post("late", "urgent")));
-      expect(to()).toBe("day");
-      expect(answerTo(engine.store.get(), "th-chief")).toBe(answerTo(engine.store.get(), "th-chief")); // or the box draws for ever
-      engine.answering("th-chief", engine.post("th-chief", "late") as GoalRef);
-      say("Sent");
-      expect(to()).toBe("day");
-      engine.decline("th-chief");
+      const pick = (id: string): void => engine.answering("th-chief", engine.post("th-chief", id) as GoalRef);
+      last().emit("ready", posts(post("day", "decision"), post("late", "urgent")));
+      expect(to()).toBe(""); // words just typed may be about anything
       say("Is it raining?");
-      last().emit("bot", posts(post("place", "decision"), post("day", "decision", "dismissed"))); // the next one
+      pick("late");
+      expect(to()).toBe("late");
+      expect(answerTo(engine.store.get(), "th-chief")).toBe(answerTo(engine.store.get(), "th-chief")); // or the box draws for ever
+      say("Sent");
+      pick("day");
+      engine.decline("th-chief");
+      say("And tomorrow?");
+      pick("day");
+      last().emit("bot", posts(post("place", "decision"), post("day", "decision", "dismissed"))); // on another device
+      expect(to()).toBe("");
+      pick("place");
       say("The boathouse");
-      expect(engine.store.get().outbox.map((o) => o.postId ?? (o.notAnswer ? "not" : ""))).toEqual(["", "late", "not", "place"]);
+      expect(engine.store.get().outbox.map((o) => o.postId ?? "")).toEqual(["", "late", "", "place"]);
       expect([to(), engine.post("th-chief", "day")]).toEqual(["", undefined]);
     });
 

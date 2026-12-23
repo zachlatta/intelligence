@@ -1,9 +1,14 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { createElement } from "react";
+import { flushSync } from "react-dom";
+import { createRoot } from "react-dom/client";
 import type { BotRosterRow, NeedsYouRow } from "./api/types.gen.ts";
 import type { OutMessage } from "./bots_next/chatstate.ts";
 import { Engine } from "./bots_next/engine.ts";
 import type { KeyValue } from "./bots_next/memory.ts";
 import { cardURL, foldNeeds, needLists, plainRunQuestion, previewOf, previewQuery, waited, type Need } from "./bots_next/needs.ts";
+import { NeedsYou } from "./bots_next/needsyou.tsx";
+import { EngineContext } from "./bots_next/ui.tsx";
 import { installDom, type DomEnv } from "./testutil/dom.ts";
 import { FakeEventSource } from "./testutil/eventsource.ts";
 
@@ -12,7 +17,7 @@ import { FakeEventSource } from "./testutil/eventsource.ts";
 const NOW = Date.parse("2026-12-21T12:00:00Z");
 const ago = (minutes: number): string => new Date(NOW - minutes * 60_000).toISOString();
 const need = (id: string, over: Partial<NeedsYouRow> = {}): NeedsYouRow =>
-  ({ kind: "proposal", id, botId: "", threadId: "", asker: "Scout", text: `ask ${id}`, action: "decide", revision: 1, askedAt: ago(10), older: false, adviceBotName: "", adviceVerdict: "", adviceReason: "", adviceAboutSelf: false, fromPrimaryBot: false, ...over });
+  ({ kind: "proposal", id, botId: "", threadId: "", asker: "Scout", text: `ask ${id}`, action: "decide", revision: 1, askedAt: ago(10), older: false, waiting: 0, adviceBotName: "", adviceVerdict: "", adviceReason: "", adviceAboutSelf: false, fromPrimaryBot: false, ...over });
 const out = (clientId: string, over: Partial<OutMessage> = {}): OutMessage =>
   ({ clientId, botId: "b1", threadId: "th-1", text: "Water the plants", body: "", files: [], status: "failed", error: "No connection.", createdAt: ago(5), serverId: 0, ...over });
 const nameOf = (id: string): string => (id === "b1" ? "Fern" : "a bot");
@@ -197,6 +202,33 @@ describe("settling", () => {
     await engine.dismiss(first());
     expect(calls).toEqual([{ url: "/api/bots/b1/turns/turn-1/dismiss", body: {} }]);
     expect(shown()).toEqual([]);
+  });
+
+  test("Dismiss closes a bot's open decision, on the server", async () => {
+    FakeEventSource.sources[0]?.emit("needs", { items: [need("post-1", { kind: "decision", botId: "b1", action: "answer_post", revision: 0, waiting: 2 })], total: 1 });
+    await engine.dismiss(first());
+    expect(calls).toEqual([{ url: "/api/bots/b1/posts/post-1/dismiss", body: {} }]);
+    expect(shown()).toEqual([]);
+  });
+
+  test("a decision has Answer, Dismiss and how many wait behind it; a row of a kind this page does not know is only read", () => {
+    FakeEventSource.sources[0]?.emit("needs", { items: [
+      need("post-1", { kind: "decision", botId: "b1", threadId: "th-1", text: "Which day?", action: "answer_post", revision: 0, waiting: 2, askedAt: ago(1) }),
+      need("x", { kind: "made_up_later", botId: "b1", threadId: "th-1", text: "Something new", action: "made_up_too", askedAt: ago(2) }),
+      need("y", { kind: "made_up_later", text: "Of no bot", action: "", askedAt: ago(3) }),
+    ], total: 3, recent: 3 });
+    const host = document.createElement("div");
+    const root = createRoot(host);
+    flushSync(() => root.render(createElement(EngineContext.Provider, { value: engine }, createElement(NeedsYou))));
+    const rows = [...host.querySelectorAll("[data-need]")];
+    const buttons = rows.map((r) => [...r.querySelectorAll("button")].map((b) => b.textContent));
+    expect(buttons).toEqual([["Answer", "Dismiss"], [], []]);
+    expect(rows.map((r) => r.querySelector("[data-ask]")?.textContent)).toEqual(["Which day?", "Something new", "Of no bot"]);
+    expect(rows.map((r) => r.querySelector("[data-more-waiting]")?.textContent)).toEqual(["2 more wait", undefined, undefined]);
+    expect(rows.map((r) => r.querySelector("a")?.getAttribute("href"))).toEqual(["/bots/fern", "/bots/fern", undefined]);
+    rows[0]?.querySelector<HTMLButtonElement>("[data-answer]")?.click();
+    expect(engine.store.get().answering["th-1"]).toEqual({ id: "post-1", threadId: "th-1", title: "Which day?", post: true });
+    flushSync(() => root.unmount());
   });
 
   test("the menu's badge counts the bots with unread messages, but no archived one", () => {

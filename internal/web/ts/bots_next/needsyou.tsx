@@ -186,6 +186,7 @@ function NeedRow({ need: n, now, bot, steady, use }: { need: Need; now: number; 
       </span>
       <span ref={setAsk} data-ask className="line-clamp-2 text-[13.5px] text-fg-2 wrap-anywhere">{n.text}</span>
       <NeedAdvice need={n} />
+      {n.waiting > 0 && <span data-more-waiting className="text-[12.5px] text-muted">{n.waiting} more {n.waiting === 1 ? "waits" : "wait"}</span>}
     </>
   );
   const body = "flex min-w-0 flex-col gap-0.5 text-fg no-underline hover:text-fg";
@@ -196,7 +197,7 @@ function NeedRow({ need: n, now, bot, steady, use }: { need: Need; now: number; 
     }
   };
   // on a phone one button goes beside the words; two would leave them too little room
-  const beside = !opened && n.action !== "decide" && n.kind !== "failed";
+  const beside = !opened && n.action !== "decide" && n.kind !== "failed" && n.kind !== "decision";
   return (
     <li data-need={n.kind} data-need-id={n.id} className={cx("flex flex-col gap-1.5 rounded-[14px] border border-solid border-line bg-raised px-3 py-2", beside && "max-md:flex-row max-md:items-center max-md:gap-3 max-md:*:first:flex-1")}>
       {expandable ? <button type="button" data-expand aria-expanded={opened} onClick={toggle} className={cx("tap text-left", body)}>{what}</button>
@@ -212,10 +213,11 @@ function NeedRow({ need: n, now, bot, steady, use }: { need: Need; now: number; 
         {n.action === "answer" && (n.kind === "goal"
           ? bot && <AnswerButton bot={bot} goal={{ id: n.id, threadId: n.threadId, title: n.text }} />
           : !opened && <button type="button" data-answer-run aria-label={`Answer: ${n.text}`} onClick={toggle} className={primaryPill}>Answer</button>)}
+        {n.action === "answer_post" && bot && <AnswerButton bot={bot} goal={{ id: n.id, threadId: n.threadId, title: n.text, post: true }} />}
         {n.action === "retry" && !n.lostFiles && !(n.kind === "failed" && bot?.archived) && (
           <button type="button" data-retry disabled={busy} aria-label={`${retryLabel}: ${n.text}`} onClick={act(() => engine.retryNeed(n, resume))} className={primaryPill}>{retryLabel}</button>)}
-        {n.kind === "failed" && (
-          <button type="button" data-dismiss disabled={busy} aria-label={`Never mind: ${n.text}`} onClick={act(() => engine.dismiss(n))} className={quietPill}>Never mind</button>)}
+        {(n.kind === "failed" || n.kind === "decision") && (
+          <button type="button" data-dismiss disabled={busy} aria-label={`${n.kind === "failed" ? "Never mind" : "Dismiss"}: ${n.text}`} onClick={act(() => engine.dismiss(n))} className={quietPill}>{n.kind === "failed" ? "Never mind" : "Dismiss"}</button>)}
         {n.lostFiles && chat && <Link to={chat} label={`Open: ${n.text}`} className={quietPill}>Open</Link>}
       </div>
     </li>

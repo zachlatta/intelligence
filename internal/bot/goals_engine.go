@@ -272,7 +272,11 @@ func (e *Engine) settleGoalTurnTx(ctx context.Context, tx pgx.Tx, account int64,
 		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET asked_owner = true WHERE id = $1`, t.ID); err != nil {
 			return err
 		}
-		if t.NotifyCount > 0 && !unansweredOwner {
+		told, sent, err := goalOutcomeTx(ctx, tx, b, t, g, goalPaused, noticeMsg, now)
+		if err != nil {
+			return err
+		}
+		if pushes = addPending(pushes, sent); told == toldBot || sent != nil || t.NotifyCount > 0 && !unansweredOwner {
 			if _, err := tx.Exec(ctx, `UPDATE bot_goals SET pause_alerted_at = $2 WHERE id = $1::uuid`, g.ID, now); err != nil {
 				return err
 			}
@@ -471,11 +475,11 @@ func (e *Engine) settleGoalTurnTx(ctx context.Context, tx pgx.Tx, account int64,
 		if err := goalNoteTx(ctx, tx, b, g, "Finished", cpSummary, now); err != nil {
 			return false, nil, false, err
 		}
-		told, p, err := goalOutcomeTx(ctx, tx, b, t, g, cpSummary, now)
+		told, p, err := goalOutcomeTx(ctx, tx, b, t, g, goalFinished, cpSummary, now)
 		if err != nil {
 			return false, nil, false, err
 		}
-		if told {
+		if told != toldNobody {
 			pushes = addPending(pushes, p)
 		} else if err := alertOwner(b.Name+": goal completed", fmt.Sprintf("%s — %s", g.Title, oneLineText(clipText(cpSummary, 240)))); err != nil {
 			return false, nil, false, err

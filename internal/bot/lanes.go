@@ -111,20 +111,27 @@ func hasPlace(t, b, n string) string {
 		ELSE ` + active("") + ` < CASE WHEN ` + t + `.kind = 'message' THEN ` + n + ` ELSE greatest(` + n + ` - 1, 1) END END`
 }
 
-// dispatch starts the oldest queued turn of each free lane of each active bot, chat first (with
-// owner_main: the owner's, then what another bot or agent sent as urgent, then their other messages), while
-// the bot has a place for it. A turn whose start failed is left out until its next try is due, so it
+// turnRank is what a queued turn t of bot b goes before, lowest first: chat before goal rounds and
+// routines. With owner_main also the main chat before the rest, there the owner's words, then what was sent as
+// urgent (an answer to a post is), then other messages.
+func turnRank(t, b string) string {
+	return `CASE WHEN ` + t + `.kind <> 'message' THEN 4 WHEN NOT ` + b + `.owner_main THEN 0 WHEN ` + ofMainChat(t) + ` THEN 0 WHEN ` + t + `.from_owner THEN 1
+		WHEN ` + t + `.urgent THEN 2 ELSE 3 END`
+}
+
+// dispatch starts the next queued turn of each free lane of each active bot, in turnRank's order, while
+// the bot has a place for it. In a lane that is the oldest one, but with owner_main turnRank decides there
+// too: all of the background is one lane. A turn whose start failed is left out until its next try is due, so it
 // holds up no other, of its lane or another. startTurn checks all of it again under the bot's lock.
 func (e *Engine) dispatch(ctx context.Context) error {
 	rows, err := e.Store.DB.Query(ctx, `SELECT q.id::text, q.account_id FROM (
 			SELECT DISTINCT ON (t.bot_id, t.lane_id) t.id, t.account_id, t.created_at,
-				CASE WHEN t.kind <> 'message' THEN 4 WHEN NOT b.owner_main THEN 0 WHEN `+ofMainChat("t")+` THEN 0 WHEN t.from_owner THEN 1
-					WHEN t.urgent THEN 2 ELSE 3 END AS rank,
+				`+turnRank("t", "b")+` AS rank,
 				`+hasPlace("t", "b", "coalesce(b.max_turns, $3::int)")+` AS place FROM bot_turns t JOIN bots b ON b.id = t.bot_id
 			WHERE t.status = 'queued' AND b.status = 'active' AND b.deleted_at IS NULL
 			  AND (t.start_retry_at IS NULL OR t.start_retry_at <= $2)
 			  AND NOT EXISTS (SELECT 1 FROM bot_turns a WHERE a.bot_id = t.bot_id AND a.lane_id = t.lane_id AND `+blocksNextTurn("$2")+`)
-			ORDER BY t.bot_id, t.lane_id, t.created_at, t.id) q
+			ORDER BY t.bot_id, t.lane_id, CASE WHEN b.owner_main THEN `+turnRank("t", "b")+` END, t.created_at, t.id) q
 		WHERE q.place ORDER BY q.rank, q.created_at, q.id LIMIT $1`, engineBatch, e.Store.now(), DefaultMaxTurns)
 	if err != nil {
 		return err

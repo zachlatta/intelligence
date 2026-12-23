@@ -3,9 +3,9 @@
     "id": "bots-owner-main-chat",
     "released": "2026-12-23",
     "title": "A bot's main chat can be only you and the bot",
-    "summary": "Turn on Only you and the bot in the main chat in a bot's settings (/bots, the gear), and its work for other bots, agents, goals and routines goes on in one Background thread. It reaches the main chat only as a post that says why: it needs your decision, it is what you asked for, or it is urgent. Answer it there and the answer goes back to the work that asked. Decisions come one at a time, the bot list counts only the main chat, and a quiet Working in the background line opens the rest. A routine you like to read can keep posting to the main chat. It is off until you turn it on.",
+    "summary": "Turn on Only you and the bot in the main chat in a bot's settings (/bots, the gear), and its work for other bots, agents, goals and routines goes on in one Background thread. It reaches the main chat only as a post that says why: it needs your decision, it is what you asked for, or it is urgent. Tap Answer, there or in Needs you, and your words go back to the work that asked. Decisions come one at a time, the bot list counts only the main chat, and a Working in the background line opens the rest. A routine you like to read can keep posting there. It is off until you turn it on.",
     "media": "bots-owner-main-chat.png",
-    "mediaAlt": "A bot's chat on a phone on a local instance with throwaway data: under a line that reads Working in the background, three posts marked What you asked for, Urgent and Needs your decision, each with Reply or Answer and a link to the background, and the message box says Answering: Which place for the picnic?"
+    "mediaAlt": "A bot's chat on a phone on a local instance with throwaway data: under a line that reads Working in the background, three posts marked What you asked for, Urgent and Needs your decision, each with Reply or Answer and a link to the background"
   },
   {
     "id": "needs-you-request-advice",

@@ -153,11 +153,18 @@ func BuildPrompt(in PromptInput) (system, turn string) {
 	b.WriteString("\nYou persist across turns. Your working directory is your own bot directory: your files are there, " +
 		"and edits you make to SOUL.md, AGENTS.md, USER.md, MEMORY.md, memory/*.md, " + hostclient.BotSkillPath("<name>") + ", pages/*.md and " +
 		"state/*.json are saved back to your files when the turn ends. Nothing else in it is kept.\n")
-	if bt.Runtime != RuntimeContainer && !bt.oneAtATime() {
-		b.WriteString("\nYou can work in several threads at once: your main chat, each goal and each routine run side by side, each in a " +
+	if bt.Runtime != RuntimeContainer && (bt.OwnerMain || !bt.oneAtATime()) {
+		at, folder := "your main chat, each goal and each routine run side by side", "main chat's"
+		if bt.OwnerMain {
+			at, folder = "your main chat and your background run side by side, and in the background each goal and each routine", "background's"
+			if bt.turnsAtOnce() <= 2 { // hasPlace
+				at = "your main chat and one turn of your background work (a message, a goal or a routine) run side by side"
+			}
+		}
+		b.WriteString("\nYou can work in several threads at once: " + at + ", each in a " +
 			"directory of its own with its own copy of your files. When a turn ends, its edits are merged with what the others saved. " +
-			"Work only in this turn's directory, never in another thread's. Where there is a `shared/` directory, it is your main " +
-			"chat's: scratch other threads need goes there. If your agent also loaded an AGENTS.md from a parent directory, the one in this directory is the current one.\n")
+			"Work only in this turn's directory, never in another thread's. Where there is a `shared/` directory, it is your " + folder +
+			": scratch other threads need goes there. If your agent also loaded an AGENTS.md from a parent directory, the one in this directory is the current one.\n")
 	}
 
 	for _, f := range []struct {
@@ -436,6 +443,8 @@ func boundNote(m Message) string {
 	switch {
 	case m.copyOf != 0:
 		return fmt.Sprintf("\nThe owner's answer in your main chat to your post %q, in their own words:\n", oneLiner(m.passedOn, 120))
+	case m.passedOn != "" && m.Origin == OriginOwner:
+		return fmt.Sprintf("\nThe owner's answer to your post %q:\n", oneLiner(m.passedOn, 120))
 	case m.answerTo != 0:
 		return fmt.Sprintf("\nThe answer to what you sent that bot (message %d). It wants no answer from you:\n", m.answerTo)
 	}
@@ -685,6 +694,7 @@ func isWordRune(r rune) bool {
 func SharedRulesHash(bt Bot) string {
 	norm := bt
 	norm.ID, norm.Slug, norm.Name, norm.Role = "bot-id", "bot-slug", "Bot", ""
+	norm.OwnerMain = false // switching it ends no session: a continuing one is told by besideNote
 	sys, _ := BuildPrompt(PromptInput{Bot: norm})
 	sum := sha256.Sum256([]byte(sys))
 	return hex.EncodeToString(sum[:])[:16]

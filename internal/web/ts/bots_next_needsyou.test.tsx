@@ -48,6 +48,7 @@ const need = (id: string, over: Partial<NeedsYouRow> = {}): NeedsYouRow => ({
   revision: 1,
   askedAt: new Date(Date.now() - 10 * 60_000).toISOString(),
   older: false,
+  waiting: 0,
   adviceBotName: "",
   adviceVerdict: "",
   adviceReason: "",

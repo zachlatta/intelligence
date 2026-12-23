@@ -188,67 +188,165 @@ func turnPostTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, n Notice, now tim
 	return newPostTx(ctx, tx, b, p, "", now)
 }
 
-// answeredPostTx is the post of b that the owner's message in thread answers: the one it names, while
-// that is not over, else the open decision. nil: none.
+// answeredPostTx is post postID of b, which the owner's message in thread names as what it answers; nil
+// when that is over, and the message an ordinary one.
 func answeredPostTx(ctx context.Context, tx pgx.Tx, b Bot, thread, postID string) (*ownerPost, error) {
-	postID = strings.TrimSpace(postID)
-	if postID != "" && !uuidRe.MatchString(postID) {
+	if postID = strings.TrimSpace(postID); !uuidRe.MatchString(postID) {
 		return nil, ErrNotFound
 	}
-	if !b.OwnerMain && postID == "" || thread != b.DefaultThreadID {
-		if postID != "" {
-			return nil, bad("a post is answered in the main chat")
-		}
-		return nil, nil
+	if thread != b.DefaultThreadID {
+		return nil, bad("a post is answered in the main chat")
 	}
-	if postID != "" {
-		p, err := scanPost(tx.QueryRow(ctx, `SELECT `+postColumns+` FROM bot_owner_posts WHERE id = $1::uuid AND bot_id = $2 FOR UPDATE`, postID, b.ID))
-		if err != nil {
-			return nil, err
-		}
-		if p.Status != PostPosted && p.Status != PostAnswered {
-			return nil, nil // an ordinary message now
-		}
-		return &p, nil
-	}
-	p, err := scanPost(tx.QueryRow(ctx, `SELECT `+postColumns+` FROM bot_owner_posts WHERE bot_id = $1 AND reason = 'decision' AND status = 'posted' FOR UPDATE`, b.ID))
-	if errors.Is(err, ErrNotFound) {
-		return nil, nil
-	}
+	p, err := scanPost(tx.QueryRow(ctx, `SELECT `+postColumns+` FROM bot_owner_posts WHERE id = $1::uuid AND bot_id = $2 FOR UPDATE`, postID, b.ID))
 	if err != nil {
 		return nil, err
+	}
+	if p.Status != PostPosted && p.Status != PostAnswered {
+		return nil, nil
 	}
 	return &p, nil
 }
 
-// passAnswerOnTx gives the thread or goal that asked post p the owner's message m, their words as they
-// are, and closes the post. The copy goes before the bot's other background work.
-func passAnswerOnTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, p ownerPost, m Message, ids []string, now time.Time) error {
-	if _, err := tx.Exec(ctx, `UPDATE bot_owner_posts SET status = 'answered', answer_message_id = coalesce(answer_message_id, $2), closed_at = coalesce(closed_at, $3)
-		WHERE id = $1`, p.ID, m.ID, now); err != nil {
+// closeAnsweredTx closes post p, which the owner's message answers.
+func closeAnsweredTx(ctx context.Context, tx pgx.Tx, p ownerPost, message int64, now time.Time) error {
+	_, err := tx.Exec(ctx, `UPDATE bot_owner_posts SET status = 'answered', answer_message_id = coalesce(answer_message_id, $2), closed_at = coalesce(closed_at, $3)
+		WHERE id = $1`, p.ID, message, now)
+	return err
+}
+
+// answerPostTx records the owner's message m, their answer to post p of b, in the main chat, and gives it
+// to what asked, as an answer to a goal goes to the goal: the main chat has no turn for it, and its next one is
+// told. With OwnerMain off the main chat is what asked, but for a goal that waits.
+func answerPostTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, p ownerPost, m Message, ids []string, now time.Time) (Message, error) {
+	if !b.OwnerMain {
+		var waits bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_goals WHERE id::text = $1 AND status = 'needs_input')`, p.GoalID).Scan(&waits); err != nil {
+			return m, err
+		}
+		if !waits {
+			m, err := postUserMessage(ctx, tx, account, b, m, "", true, ids, now)
+			if err != nil {
+				return m, err
+			}
+			return m, closeAnsweredTx(ctx, tx, p, m.ID, now)
+		}
+	}
+	m.BotID, m.Role, m.CreatedAt = b.ID, "user", now
+	if err := insertUserMessageTx(ctx, tx, account, &m); err != nil {
+		return m, err
+	}
+	return m, passAnswerOnTx(ctx, tx, account, b, p, []Message{m}, ids, now)
+}
+
+// passAnswerOnTx gives the thread or goal that asked post p the owner's messages list, their words as they
+// are, and closes the post. The copies are of one turn, which goes before the bot's other background work.
+func passAnswerOnTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, p ownerPost, list []Message, ids []string, now time.Time) error {
+	last := list[len(list)-1]
+	if err := closeAnsweredTx(ctx, tx, p, last.ID, now); err != nil {
 		return err
 	}
-	c := Message{BotID: b.ID, Origin: OriginSystem, Author: decisionAuthor, Body: m.Body, CreatedAt: now, copyOf: m.ID, askedID: m.ID, urgent: true}
+	thread, goal := "", (*Goal)(nil)
 	if p.GoalID != "" {
 		g, err := scanGoal(tx.QueryRow(ctx, `SELECT `+goalColumns+` FROM bot_goals WHERE id = $1::uuid AND status = 'needs_input' FOR UPDATE`, p.GoalID))
 		if err == nil {
-			c.ThreadID, c.askedID = g.ThreadID, 0
-			if err := insertUserMessageTx(ctx, tx, account, &c); err != nil {
-				return err
-			}
-			return answerGoalTx(ctx, tx, account, b, g, &c, now)
-		}
-		if !errors.Is(err, ErrNotFound) {
+			thread, goal = g.ThreadID, &g
+		} else if !errors.Is(err, ErrNotFound) {
 			return err
 		}
 	}
+	if goal == nil {
+		var err error
+		if thread, err = liveThreadTx(ctx, tx, b, p.ThreadID); err != nil {
+			return err
+		}
+	}
+	copyOf := func(m Message) Message {
+		c := Message{BotID: b.ID, ThreadID: thread, Origin: OriginSystem, Author: decisionAuthor, Body: m.Body, CreatedAt: now, copyOf: m.ID, urgent: true}
+		if goal == nil {
+			c.askedID, c.reports = m.ID, true
+		}
+		return c
+	}
+	var before []int64
+	for _, m := range list[:len(list)-1] {
+		c := copyOf(m)
+		if err := insertUserMessageTx(ctx, tx, account, &c); err != nil {
+			return err
+		}
+		before = append(before, c.ID)
+	}
+	c := copyOf(last)
 	var err error
-	if c.ThreadID, err = liveThreadTx(ctx, tx, b, p.ThreadID); err != nil {
+	if goal != nil {
+		if err = insertUserMessageTx(ctx, tx, account, &c); err == nil {
+			err = answerGoalTx(ctx, tx, account, b, *goal, &c, now)
+		}
+	} else {
+		c, err = postUserMessage(ctx, tx, account, b, c, "", true, ids, now)
+	}
+	if err != nil || len(before) == 0 {
 		return err
 	}
-	c.reports = true
-	_, err = postUserMessage(ctx, tx, account, b, c, "", true, ids, now)
+	_, err = tx.Exec(ctx, `UPDATE bot_messages m SET turn_id = c.turn_id, goal_id = c.goal_id FROM bot_messages c WHERE m.id = ANY($1) AND c.id = $2`, before, c.ID)
 	return err
+}
+
+// PassAnswerOn gives what asked decision id the owner's own messages of the main chat turn host is running,
+// word for word: the bot says which post they answer, and has no say in the words. Those passed on already are
+// not passed on again.
+func (s *Store) PassAnswerOn(ctx context.Context, account int64, host, turnID, id string) (Notified, error) {
+	id = strings.TrimSpace(id)
+	if !uuidRe.MatchString(id) {
+		return Notified{}, ErrNotFound
+	}
+	_, err := s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
+		b, err := loadBot(ctx, tx, account, t.BotID, true)
+		if err != nil {
+			return err
+		}
+		if !b.OwnerMain || t.Kind != "message" || t.ThreadID != b.DefaultThreadID {
+			return bad("only a turn of the main chat passes the owner's answer on")
+		}
+		p, err := scanPost(tx.QueryRow(ctx, `SELECT `+postColumns+` FROM bot_owner_posts WHERE id = $1::uuid AND bot_id = $2 AND reason = 'decision' FOR UPDATE`, id, b.ID))
+		if err != nil {
+			return err
+		}
+		rows, err := tx.Query(ctx, `SELECT m.id, m.body, EXISTS (SELECT 1 FROM bot_messages c WHERE c.copy_of_message_id = m.id) FROM bot_messages m
+			WHERE m.turn_id = $1 AND m.role = 'user' AND m.origin_class = 'owner' ORDER BY m.id`, t.ID)
+		if err != nil {
+			return err
+		}
+		var list []Message
+		var m Message
+		var passed, some bool
+		if _, err := pgx.ForEachRow(rows, []any{&m.ID, &m.Body, &passed}, func() error {
+			if some = some || passed; !passed {
+				list = append(list, m)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		switch {
+		case p.Status == PostAnswered && some && len(list) == 0:
+			return nil // the same again
+		case p.Status == PostAnswered && some: // they said more on it in this turn
+		case p.Status != PostPosted:
+			return conflict("this post was %s already", p.Status)
+		case len(list) == 0:
+			return bad("the owner said nothing in this turn: there is no answer to pass on")
+		}
+		var ids []string
+		for _, m := range list {
+			ids = append(ids, attachmentIDs(m.Body)...)
+		}
+		slices.Sort(ids)
+		if err := passAnswerOnTx(ctx, tx, account, b, p, list, slices.Compact(ids), now); err != nil {
+			return err
+		}
+		return publish(ctx, tx, account, b.ID)
+	})
+	return Notified{PostID: id, Post: PostAnswered}, err
 }
 
 // liveThreadTx is the thread of b beside its main chat that hears what thread waits for: thread, or the
@@ -274,37 +372,8 @@ func goalAnsweredTx(ctx context.Context, tx pgx.Tx, goal string, m Message, now 
 	return err
 }
 
-// releasePostsTx posts the decisions of bot id that wait, as OwnerMain is off now: nothing else would.
-func releasePostsTx(ctx context.Context, tx pgx.Tx, id string, now time.Time) error {
-	b, err := scanBot(tx.QueryRow(ctx, `SELECT `+botColumns+` FROM bots b WHERE b.id = $1`, id))
-	if err != nil {
-		return err
-	}
-	rows, err := tx.Query(ctx, `SELECT `+postColumns+` FROM bot_owner_posts WHERE bot_id = $1 AND status = 'waiting' ORDER BY created_at, id FOR UPDATE`, id)
-	if err != nil {
-		return err
-	}
-	posts, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (ownerPost, error) { return scanPost(r) })
-	if err != nil {
-		return err
-	}
-	for _, p := range posts {
-		if _, err := tx.Exec(ctx, `UPDATE bot_owner_posts SET status = 'released', closed_at = $2 WHERE id = $1`, p.ID, now); err != nil {
-			return err
-		}
-		if err := postNoticeMessageTx(ctx, tx, b, b.DefaultThreadID, postText(p.Title, p.Body), now); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `UPDATE bot_owner_posts SET message_id = (SELECT max(id) FROM bot_messages WHERE thread_id = $2) WHERE id = $1`,
-			p.ID, b.DefaultThreadID); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 // DismissPost closes post id of the account's bot ref names, which the owner will not answer: the next
-// decision need not wait for it. What asked is told in its next turn's prompt.
+// decision need not wait for it. What asked is told in its next turn's prompt; a goal that waited for it is paused.
 func (s *Store) DismissPost(ctx context.Context, account int64, actor Actor, ref, id string) error {
 	return s.closePost(ctx, account, id, PostDismissed, func(tx pgx.Tx) (Bot, error) { return loadBot(ctx, tx, account, ref, true) })
 }
@@ -348,6 +417,17 @@ func (s *Store) closePost(ctx context.Context, account int64, id, status string,
 		}
 		if _, err := tx.Exec(ctx, `UPDATE bot_owner_posts SET status = $2, closed_at = $3 WHERE id = $1`, p.ID, status, s.now()); err != nil {
 			return err
+		}
+		if status == PostDismissed && p.GoalID != "" { // it would wait for ever, with nothing to show for it
+			var waits bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_goals WHERE id = $1::uuid AND status = 'needs_input')`, p.GoalID).Scan(&waits); err != nil {
+				return err
+			}
+			if waits {
+				if _, err := pauseGoalTx(ctx, tx, account, b.ID, p.GoalID, "the owner dismissed its question", "owner", s.now()); err != nil {
+					return err
+				}
+			}
 		}
 		return publish(ctx, tx, account, b.ID)
 	})

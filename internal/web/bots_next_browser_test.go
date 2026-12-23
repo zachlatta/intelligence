@@ -235,6 +235,8 @@ func (demo *botsNextDemo) control(ctx context.Context, action string, v func(str
 	case "oldpages": // whether Bots pages are an older version's
 		demo.oldPages.Store(v("on") != "")
 		return "", nil
+	case "pass": // the engine's next pass, which nothing here runs by itself
+		return "", demo.ts.srv.botEngine.Pass(ctx)
 	case "posts": // how the next posted messages fare
 		demo.slow.Store(number("slow"))
 		demo.refuse.Store(number("refuse"))

@@ -921,11 +921,18 @@ func (s *Store) HostUpdateGoal(ctx context.Context, account int64, host, turnID,
 // HostPauseGoal pauses a goal of the bot whose turn host is running.
 func (s *Store) HostPauseGoal(ctx context.Context, account int64, host, turnID, idOrPrefix, reason string) (Goal, error) {
 	var out Goal
+	var p *pending
 	_, err := s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
 		var err error
-		out, err = pauseGoalTx(ctx, tx, account, t.BotID, idOrPrefix, reason, "turn:"+t.ID, now)
+		if out, err = pauseGoalTx(ctx, tx, account, t.BotID, idOrPrefix, reason, "turn:"+t.ID, now); err != nil {
+			return err
+		}
+		p, err = stoppedItselfTx(ctx, tx, account, *t, out, goalPaused, reason, now)
 		return err
 	})
+	if err == nil {
+		s.sendPushes(ctx, addPending(nil, p))
+	}
 	return out, err
 }
 
@@ -943,11 +950,18 @@ func (s *Store) HostResumeGoal(ctx context.Context, account int64, host, turnID,
 // HostCancelGoal cancels a goal of the bot whose turn host is running.
 func (s *Store) HostCancelGoal(ctx context.Context, account int64, host, turnID, idOrPrefix, reason string) (Goal, error) {
 	var out Goal
+	var p *pending
 	_, err := s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
 		var err error
-		out, err = cancelGoalTx(ctx, tx, account, t.BotID, idOrPrefix, reason, "turn:"+t.ID, now)
+		if out, err = cancelGoalTx(ctx, tx, account, t.BotID, idOrPrefix, reason, "turn:"+t.ID, now); err != nil {
+			return err
+		}
+		p, err = stoppedItselfTx(ctx, tx, account, *t, out, goalCanceled, reason, now)
 		return err
 	})
+	if err == nil {
+		s.sendPushes(ctx, addPending(nil, p))
+	}
 	return out, err
 }
 

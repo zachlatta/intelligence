@@ -40,12 +40,23 @@ function UseFirst({ name, label, model }: { name: string; label: string; model?:
   );
 }
 
+interface Choices {
+  groups: unknown[][];
+  hosts: unknown[][];
+  models: unknown[][];
+}
+
+/** useChoices are what ModelFields offer, or why there are none yet. A form without them is not sent: it would say that the bot has no model. */
+function useChoices(): Choices | string {
+  const asked = [useQuery(GROUPS_QUERY), useQuery(HOSTS_QUERY), useQuery(MODELS_QUERY)];
+  const [groups, hosts, models] = asked.map((q) => q.rows);
+  return groups && hosts && models ? { groups, hosts, models } : asked.find((q) => !q.rows && q.error)?.error || "Loading…";
+}
+
 /** ModelFields are what both forms say about how a bot runs. */
-function ModelFields({ now }: { now: Defaults }): ReactNode {
-  const groups = useQuery(GROUPS_QUERY).rows;
-  const hosts = useQuery(HOSTS_QUERY).rows;
-  const models = useQuery(MODELS_QUERY).rows;
-  if (!groups || !hosts || !models) return <p className="meta">Loading…</p>; // the choices first: a select cannot start on one it does not have
+function ModelFields({ now, choices }: { now: Defaults; choices: Choices | string }): ReactNode {
+  if (typeof choices === "string") return <p className="meta">{choices}</p>; // the choices first: a select cannot start on one it does not have
+  const { groups, hosts, models } = choices;
   const options = groups.map((g) => <option key={String(g[0])} value={String(g[0])}>{String(g[1])}</option>);
   return (
     <>
@@ -100,6 +111,7 @@ export function NewBot({ onClose }: { onClose: () => void }): ReactNode {
       if (!role) setRole(presets[0].role);
     }
   }, [bootRev, preset, presets, emoji, role]);
+  const choices = useChoices();
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState("");
   const form = useRef<HTMLFormElement>(null);
@@ -148,11 +160,11 @@ export function NewBot({ onClose }: { onClose: () => void }): ReactNode {
               <Field label="Slug" hint="its address"><input name="slug" className="mono" pattern="[a-z0-9][a-z0-9\-]{0,47}" placeholder="auto-generated" value={slug ?? (name ? slugify(name) : "")} onChange={(e) => setSlug(e.target.value || null)} /></Field>
               <Field label="Emoji"><input name="emoji" maxLength={16} value={emoji} onChange={(e) => setEmoji(e.target.value)} /></Field>
             </div>
-            <ModelFields now={{}} />
+            <ModelFields now={{}} choices={choices} />
           </div>
         </details>
         {problem && <p role="alert" className="text-red">{problem}</p>}
-        <div className="flex justify-end gap-2"><button type="button" className="btn" onClick={onClose}>Cancel</button><button type="submit" className="btn primary" disabled={busy}>{busy ? "Creating…" : "Create bot"}</button></div>
+        <div className="flex justify-end gap-2"><button type="button" className="btn" onClick={onClose}>Cancel</button><button type="submit" className="btn primary" disabled={busy || typeof choices === "string"}>{busy ? "Creating…" : "Create bot"}</button></div>
       </form>
     </Dialog>
   );
@@ -176,6 +188,7 @@ export function Settings({ bot }: { bot: BotRosterRow }): ReactNode {
 
 function SettingsForm({ bot, now }: { bot: BotRosterRow; now: Defaults }): ReactNode {
   const engine = useEngine();
+  const choices = useChoices();
   const base = `/api/bots/${encodeURIComponent(bot.id)}`;
   const put = (patch: BotPatch, done: string): Promise<boolean> =>
     engine.attempt(() => fetchJSON<Bot, BotPatch>("PUT", base, patch, { redirectOnUnauthorized: true }), done);
@@ -196,9 +209,9 @@ function SettingsForm({ bot, now }: { bot: BotRosterRow; now: Defaults }): React
       <Field label="Role"><textarea name="role" rows={3} maxLength={2000} className="min-h-0" defaultValue={now.role} /></Field>
       <label className="check"><input type="checkbox" name="primary" defaultChecked={now.primary} onChange={() => engine.haptics.play("tick")} /> Primary bot (Chief of Staff; pinned first and knows your live bot roster)</label>
       <label className="check"><input type="checkbox" name="ownerMain" defaultChecked={now.ownerMain} onChange={() => engine.haptics.play("tick")} /> Only you and the bot in the main chat (it does its other work in the background, and posts here when it needs you)</label>
-      <ModelFields now={now} />
+      <ModelFields now={now} choices={choices} />
       <div className="flex flex-wrap gap-2">
-        <button className="btn primary" type="submit" disabled={bot.archived}>Save settings</button>
+        <button className="btn primary" type="submit" disabled={bot.archived || typeof choices === "string"}>Save settings</button>
         {!bot.archived && (bot.status === "paused"
           ? <button className="btn" type="button" onClick={() => { engine.haptics.play("tick"); void put({ status: "active" }, "Resumed."); }}>Resume bot</button>
           : <button className="btn" type="button" onClick={() => { engine.haptics.play("tick"); void put({ status: "paused" }, "Paused."); }}>Pause bot</button>)}

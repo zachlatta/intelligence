@@ -97,6 +97,8 @@ the turn the bot's agent runs now: $INTELLIGENCE_BOT_DIR/.turns/$PASEO_AGENT_ID,
       deadline if they do not see it today). It links to the messages --about names, else to this turn's.
       Their answer comes back to this thread. One decision is open at a time; the next waits.
   intelligence bot notify --turn <id> --withdraw <post id>     (the owner is needed for it no more)
+  intelligence bot notify --turn <id> --pass-on <post id>      (in the main chat: the owner's messages of this turn
+      answer that decision; what asked gets them word for word)
   intelligence bot file ls|read|write|rm|search --turn <id> [--path <path>] [--content <text>|@<file>|-]
       [--expect <sha256>|new] [--query <words>] [--prefix <dir/>]
   intelligence bot routine ls --turn <id>
@@ -211,7 +213,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	primary := fs.Bool("primary", false, "")
 	ownerMain, postsToMain := fs.Bool("owner-main", false, ""), fs.Bool("posts-to-main", false, "")
 	noAnswer, urgent := fs.Bool("no-answer", false, ""), fs.Bool("urgent", false, "")
-	about, asked := str("about"), fs.Int64("asked", 0, "")
+	about, asked, passOn := str("about"), fs.Int64("asked", 0, ""), str("pass-on")
 	preferModel, bgPreferModel := fs.Bool("prefer-model", false, ""), fs.Bool("bg-prefer-model", false, "")
 	setBools := func(to map[string]any, visited map[string]bool) {
 		for flagName, f := range map[string]struct {
@@ -708,6 +710,9 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		req := map[string]any{"title": *title, "body": b, "urgency": *urgency}
 		if *withdrawPost != "" {
 			return withKey("/notify", map[string]any{"withdraw": *withdrawPost})
+		}
+		if *passOn != "" {
+			return withKey("/notify", map[string]any{"passOn": *passOn})
 		}
 		if *reason != "" {
 			req["reason"] = *reason

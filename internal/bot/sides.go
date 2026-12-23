@@ -86,13 +86,13 @@ func (b Bot) handoffFrom(lane string) string {
 // else goes on in it from its next turn. A turn that is queued or at work for a message stays where it
 // is: its answer belongs under the question.
 //
-// Off: decisions that waited behind an open one are posted, as nothing will make them wait any more.
+// Off: the database posts the decisions that waited behind an open one, as nothing will make them wait any more.
 func switchSidesTx(ctx context.Context, tx pgx.Tx, id string, was, on bool, now time.Time) error {
 	if was == on {
 		return nil
 	}
 	if !on {
-		return releasePostsTx(ctx, tx, id, now)
+		return nil // the trigger bot_owner_main_off
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO bot_threads (account_id, bot_id, title, is_background, created_by, created_at)
 		SELECT b.account_id, b.id, $2, true, 'system', $3 FROM bots b

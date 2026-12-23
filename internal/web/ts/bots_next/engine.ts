@@ -20,11 +20,11 @@ import { sqlLiteral } from "../bots/logic";
 import { openSSEStream } from "../api/sse";
 import { followBotsBadge } from "../lib/navbadges";
 import { clearOfflineData, subscribeOfflineClear } from "../lib/offline_clear";
-import { applyEvent, emptyThread, hasNewer, hasOlder, lastMessageId, openAt, openDecision, openEnd, openPosts, threadCancelTarget, waitingHere, withNewer, withOlder, withWindow, type OutMessage, type ThreadState } from "./chatstate";
+import { applyEvent, emptyThread, hasNewer, hasOlder, lastMessageId, openAt, openEnd, openPosts, threadCancelTarget, waitingHere, withNewer, withOlder, withWindow, type OutMessage, type ThreadState } from "./chatstate";
 import { uploadBlob } from "./attachments";
 import { completeBoot } from "./boot";
 import { Haptics } from "./haptics";
-import type { Need } from "./needs";
+import { needKey, type Need } from "./needs";
 import { browserStore, Drafts, ScrollPlaces, type Draft, type KeyValue } from "./memory";
 import { OfflineCache, warmOfflineShell, type OfflineSnapshot } from "./offline_cache";
 import { Outbox, type OutboxFileStore, type SendFile } from "./outbox";
@@ -103,31 +103,20 @@ export interface EngineDeps {
   stale?: boolean; // the page is of an older version: boot has defaults for what it lacked (boot.ts)
 }
 
-const postRefs = new WeakMap<BotStreamPost, GoalRef>();
-
-/** postRef names a post, in its thread: the same object each time, as components compare what they read. */
-function postRef(p: BotStreamPost, threadId: string): GoalRef {
-  let ref = postRefs.get(p);
-  if (!ref) postRefs.set(p, (ref = { id: p.id, threadId, title: p.title, post: true }));
-  return ref;
-}
-
-/** asks is what a thread's waiting goals and open decision ask: another question makes it another string. */
+/** asks is what a thread's waiting goals ask: another question makes it another string. */
 function asks(t: ThreadState | undefined, threadId: string): string {
-  const post = openDecision(t);
-  return JSON.stringify([...waitingHere(t, threadId).map((g) => [g.id, g.question]), ...(post ? [[post.id, post.title]] : [])]);
+  return JSON.stringify(waitingHere(t, threadId).map((g) => [g.id, g.question]));
 }
 
 /**
  * answerTo is the goal that a message sent in the thread now answers: the one picked, else the last
- * that asked there, else the main chat's open decision, else none, also once the reader has declined to
- * answer what is asked. A post is answered in the same way.
+ * that asked there, else none, also once the reader has declined to answer what is asked. A post of the
+ * main chat is answered only when picked: words just typed may be about anything, and the bot sees what is open.
  */
 export function answerTo(s: AppState, threadId: string): GoalRef | null {
   const t = s.threads[threadId];
   const sent = new Set(s.outbox.filter((m) => m.threadId === threadId && m.status !== "failed").map((m) => m.postId ?? m.goalId));
-  const post = openDecision(t);
-  const waits: GoalRef[] = [...waitingHere(t, threadId), ...(post ? [postRef(post, threadId)] : [])].filter((g) => !sent.has(g.id));
+  const waits: GoalRef[] = waitingHere(t, threadId).filter((g) => !sent.has(g.id));
   const picked = s.answering[threadId];
   if (picked && !sent.has(picked.id) && (!t?.ready || waits.some((g) => g.id === picked.id) || (picked.post && openPosts(t).some((p) => p.id === picked.id)))) return picked;
   const d = s.declined[threadId];
@@ -896,13 +885,16 @@ export class Engine {
   /** post is one of a main chat's posts that can be answered. */
   post(threadId: string, postId: string): GoalRef | undefined {
     const p = openPosts(this.store.get().threads[threadId]).find((x) => x.id === postId);
-    return p && postRef(p, threadId);
+    return p && { id: p.id, threadId, title: p.title, post: true };
   }
 
   /** dismissPost closes a decision the reader will not answer: the bot's next one need not wait for it. */
-  dismissPost(botId: string, postId: string): Promise<boolean> {
-    return this.attempt(() => fetchJSON("POST", `/api/bots/${encodeURIComponent(botId)}/posts/${encodeURIComponent(postId)}/dismiss`, {},
+  async dismissPost(botId: string, postId: string): Promise<boolean> {
+    const ok = await this.attempt(() => fetchJSON("POST", `/api/bots/${encodeURIComponent(botId)}/posts/${encodeURIComponent(postId)}/dismiss`, {},
       { redirectOnUnauthorized: true }));
+    if (ok) this.settle(needKey({ kind: "decision", id: postId, revision: 0 }));
+    this.haptics.once(`decision:dismiss:${postId}`, ok ? "confirm" : "reject");
+    return ok;
   }
 
   /** answering picks the goal the thread's box answers. */
@@ -1005,8 +997,9 @@ export class Engine {
     return ok;
   }
 
-  /** dismiss takes a failed message off the list on every device: it needs no answer any more. */
+  /** dismiss takes a failed message, or a decision, off the list on every device: it needs no answer any more. */
   async dismiss(n: Need): Promise<boolean> {
+    if (n.kind === "decision") return this.dismissPost(n.botId, n.id);
     const ok = await this.attempt(() => fetchJSON("POST", `/api/bots/${encodeURIComponent(n.botId)}/turns/${encodeURIComponent(n.id)}/dismiss`, {},
       { redirectOnUnauthorized: true }));
     if (ok) this.settle(n.key);

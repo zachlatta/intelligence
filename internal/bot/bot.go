@@ -889,11 +889,13 @@ func steerTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, thread string
 		return "", "", nil
 	}
 	var host, agent string
-	err = tx.QueryRow(ctx, `SELECT t.id::text, t.host, t.agent_id FROM bot_turns t JOIN agents a ON a.host = t.host AND a.id = t.agent_id
+	var seen *int64
+	var noting bool
+	err = tx.QueryRow(ctx, `SELECT t.id::text, t.host, t.agent_id, t.main_seen_id, t.note_command_id IS NOT NULL FROM bot_turns t JOIN agents a ON a.host = t.host AND a.id = t.agent_id
 		WHERE t.thread_id = $1 AND t.kind = 'message' AND t.status = 'running' AND t.runtime = 'paseo' AND t.agent_id <> ''
 		  AND NOT t.replied AND t.outcome = '' AND NOT t.reports AND a.status = 'running'
 		  AND NOT EXISTS (SELECT 1 FROM bot_turns q WHERE q.thread_id = t.thread_id AND q.kind = 'message' AND q.status = 'queued')
-		ORDER BY t.created_at DESC LIMIT 1 FOR UPDATE OF t`, thread).Scan(&turn, &host, &agent)
+		ORDER BY t.created_at DESC LIMIT 1 FOR UPDATE OF t`, thread).Scan(&turn, &host, &agent, &seen, &noting)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", "", nil
 	}
@@ -904,8 +906,19 @@ func steerTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, thread string
 		"This came in while you were working on this turn. Answer it together with the earlier messages, in one final "+
 		"answer (posted to the thread for you). If you already posted with `intelligence bot reply`, reply again for this.\n",
 		turn, b.Slug, saidBy(m), m.CreatedAt.UTC().Format(time.RFC3339), m.Body)
-	if m.passedOn != "" {
-		text += "\n" + passedOnNote(m)
+	tells := b.OwnerMain && thread == b.DefaultThreadID && m.Origin == OriginOwner && seen != nil
+	if tells { // what came into the chat after the turn began, which the owner may be speaking of
+		var o otherSide
+		if o.Posts, o.PostsMore, err = unseenPostsTx(ctx, tx, b, *seen, turn); err != nil {
+			return "", "", err
+		}
+		if o.Decisions, err = openDecisionTx(ctx, tx, b); err != nil {
+			return "", "", err
+		}
+		var also strings.Builder
+		o.writeWords(&also, b, alsoHere)
+		o.writeOpenDecision(&also)
+		text += also.String()
 	}
 	if m.askedID != 0 {
 		text += "\n" + askedNote(m.askedID)
@@ -920,7 +933,10 @@ func steerTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, thread string
 		log.Printf("bot %s: follow-up not steered into turn %s: %v", b.ID, turn, err)
 		return "", "", nil
 	}
-	return turn, d.CommandID, nil
+	if tells && !noting { // as tellRunning: undelivered, the next turn is told (Engine.noted)
+		_, err = tx.Exec(ctx, `UPDATE bot_turns SET note_command_id = $2, note_from_id = main_seen_id, main_seen_id = $3 WHERE id = $1`, turn, d.CommandID, m.ID)
+	}
+	return turn, d.CommandID, err
 }
 
 func checkBody(text string) (string, error) {
@@ -962,9 +978,9 @@ type NewMessage struct {
 // has a message with the client's id, it answers with that one (created is false) and posts, queues
 // and steers nothing; the same id with other words or in another thread is a conflict. An answer goes
 // to the goal it names while that waits for one, and is an ordinary message once it does not. One that
-// names none goes to the goal of its thread that asked last, unless it is NotAnswer. With OwnerMain, one
-// in the main chat that names no post answers the decision open there, the same way: the main chat's turn
-// has it, and what asked gets a copy.
+// names none goes to the goal of its thread that asked last, unless it is NotAnswer. One that names a post
+// goes to what asked it (answerPostTx). One in the main chat that names none is an ordinary message, though a
+// decision is open there: the turn that has it knows of that, and may pass it on (PassAnswerOn).
 func (s *Store) Post(ctx context.Context, account int64, actor Actor, ref string, in NewMessage) (out Message, created bool, err error) {
 	threadID, clientID := in.ThreadID, in.ClientID
 	text, err := checkBody(in.Text)
@@ -1005,6 +1021,9 @@ func (s *Store) Post(ctx context.Context, account int64, actor Actor, ref string
 			}
 		}
 		goalID := strings.TrimSpace(in.GoalID)
+		if in.PostID != "" && (goalID != "" || in.NotAnswer || actor.Origin != OriginOwner) {
+			return bad("postId is for the owner's answer to that post alone")
+		}
 		if goalID != "" && in.NotAnswer {
 			return bad("give goalId or notAnswer, not both")
 		}
@@ -1041,13 +1060,10 @@ func (s *Store) Post(ctx context.Context, account int64, actor Actor, ref string
 		m := Message{ThreadID: thread, Origin: actor.Origin, Author: actor.Name, Body: text}
 		var answers *ownerPost
 		if actor.Origin == OriginOwner {
-			if goalID == "" && !in.NotAnswer {
+			if in.PostID != "" {
 				if answers, err = answeredPostTx(ctx, tx, b, thread, in.PostID); err != nil {
 					return err
 				}
-			}
-			if answers != nil {
-				m.passedOn = answers.Title
 			}
 		} else {
 			m.noAnswer, m.urgent = in.NoAnswer, in.Urgent
@@ -1055,13 +1071,13 @@ func (s *Store) Post(ctx context.Context, account int64, actor Actor, ref string
 				return err
 			}
 		}
-		if out, err = postUserMessage(ctx, tx, account, b, m, goalID, in.NotAnswer || answers != nil, ids, s.now()); err != nil {
-			return err
-		}
 		if answers != nil {
-			if err := passAnswerOnTx(ctx, tx, account, b, *answers, out, ids, s.now()); err != nil {
-				return err
-			}
+			out, err = answerPostTx(ctx, tx, account, b, *answers, m, ids, s.now())
+		} else {
+			out, err = postUserMessage(ctx, tx, account, b, m, goalID, in.NotAnswer || in.PostID != "", ids, s.now())
+		}
+		if err != nil {
+			return err
 		}
 		if err := nameClientMessage(ctx, tx, &out, clientID); err != nil {
 			return err

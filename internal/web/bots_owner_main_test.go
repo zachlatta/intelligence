@@ -13,7 +13,7 @@ import (
 // shows; the owner's answer reaches the thread that asked; and a post is dismissed or taken back.
 func TestBotOwnerMainOverTheAPI(t *testing.T) {
 	t.Parallel()
-	h, _ := dbServer(t)
+	h, d := dbServer(t)
 	ts := h.(*testServer)
 	srv := serve(t, h)
 	key := keyOf(t, h, "host-1")
@@ -104,15 +104,37 @@ func TestBotOwnerMainOverTheAPI(t *testing.T) {
 		}
 	}
 
-	var said bot.Message
-	owner(http.MethodPost, "/api/bots/ops/messages", `{"text":"Friday."}`, http.StatusCreated, &said)
+	// it waits in Needs you too, one row with how many wait behind it
+	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO bot_owner_posts (account_id, bot_id, reason, status, title, body) VALUES ($1, $2, 'decision', 'waiting', 'Which color?', 'Blue or white?')`, ts.acct.ID, ops.ID); err != nil {
+		t.Fatal(err)
+	}
+	rows := needsRows(t, h)
+	if len(rows) != 1 || rows[0].Kind != "decision" || rows[0].ID != n.PostID || rows[0].Action != "answer_post" || rows[0].ThreadID != ops.DefaultThreadID ||
+		rows[0].Asker != "Ops" || rows[0].Text != "Which day? Friday or Monday?" || rows[0].Waiting != 1 {
+		t.Fatalf("Needs you = %+v, want the open decision, and that one more waits", rows)
+	}
+
+	// words just typed are an ordinary message; an answer names the post, and starts nothing in the main chat
+	var said, chat bot.Message
+	owner(http.MethodPost, "/api/bots/ops/messages", `{"text":"Is it raining?"}`, http.StatusCreated, &chat)
+	if st, _, _ = stream(""); chat.TurnID == "" || st.Posts[0].Status != "posted" {
+		t.Fatalf("an ordinary message: turn %q, posts %+v, want a turn and the decision open", chat.TurnID, st.Posts)
+	}
+	owner(http.MethodPost, "/api/bots/ops/messages", `{"text":"Friday.","postId":"`+n.PostID+`"}`, http.StatusCreated, &said)
 	_, msgs, _ = stream("?thread=" + ops.BackgroundThreadID)
 	if c := msgs["Friday."]; c.CopyOf == nil || c.CopyOf.ID != said.ID || c.CopyOf.ThreadID != ops.DefaultThreadID || !c.FromOwner {
 		t.Fatalf("the answer in the background = %+v, want the owner's words, linked", c)
 	}
-	if st, _, _ = stream(""); st.Posts[0].Status != "answered" || st.Posts[0].AnswerID != said.ID {
-		t.Fatalf("posts = %+v, want it answered", st.Posts)
+	if st, _, _ = stream(""); said.TurnID != "" || st.Posts[0].Status != "answered" || st.Posts[0].AnswerID != said.ID {
+		t.Fatalf("turn %q, posts = %+v, want it answered and no turn", said.TurnID, st.Posts)
 	}
+	if err := ts.srv.botEngine.Pass(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if rows = needsRows(t, h); len(rows) != 1 || rows[0].Text != "Which color? Blue or white?" || rows[0].Waiting != 0 {
+		t.Fatalf("Needs you = %+v, want the next decision", rows)
+	}
+	owner(http.MethodPost, "/api/bots/ops/posts/"+rows[0].ID+"/dismiss", `{}`, http.StatusNoContent, nil)
 
 	// what is answered stays so; another is taken back by the bot, and one more dismissed by the owner
 	owner(http.MethodPost, "/api/bots/ops/posts/"+n.PostID+"/dismiss", `{}`, http.StatusConflict, nil)
@@ -120,7 +142,7 @@ func TestBotOwnerMainOverTheAPI(t *testing.T) {
 	turn(work.TurnID, "/notify", `{"withdraw":"`+n.PostID+`"}`, http.StatusOK, nil)
 	owner(http.MethodPost, "/api/bots/ops/posts/"+n.PostID+"/dismiss", `{}`, http.StatusConflict, nil)
 	owner(http.MethodPost, "/api/bots/chief/posts/"+n.PostID+"/dismiss", `{}`, http.StatusNotFound, nil)
-	if st, _, _ = stream(""); len(st.Posts) != 2 || st.Posts[0].Status != "withdrawn" {
+	if st, _, _ = stream(""); len(st.Posts) != 3 || st.Posts[0].Status != "withdrawn" {
 		t.Fatalf("posts = %+v, want it taken back", st.Posts)
 	}
 }

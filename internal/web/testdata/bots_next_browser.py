@@ -3132,11 +3132,18 @@ def owner_main(browser):
     control("finish", turn=turn, status="succeeded")
     turn = work("Book the picnic place for the example team.")
     notify(turn, title="Which place for the picnic?", body="**Maple Park** is free and 10 minutes away. **The boathouse** has a roof, for $60.\n\nI would take the boathouse: rain is likely.", reason="decision")
+    control("finish", turn=turn, status="succeeded")
+    turn = work("Pick the picnic music.")
+    notify(turn, title="Which music?", body="Jazz or folk?", reason="decision")  # it waits behind the first
 
     for name, screen in [("phone", PHONE), ("desktop", {})]:
         app = App(browser, **screen)
         row = app.roster("scout")
         expect(row.locator("[data-preview]")).to_contain_text("Which place for the picnic?")
+        need = app.page.locator("[data-need=decision]")
+        expect(need).to_have_count(1)
+        expect(need.locator("[data-ask]")).to_contain_text("Which place for the picnic? Maple Park is free")
+        expect(need.locator("[data-more-waiting]")).to_have_text("1 more waits")
         if name == "phone":
             expect(row.locator("[data-unread]")).to_have_text("4")  # its answer and three posts, none from the background
         if OUT:
@@ -3147,7 +3154,7 @@ def owner_main(browser):
         check([p.get_attribute("data-post") for p in posts.all()] == ["asked", "urgent", "decision"], "the posts")
         expect(app.chat.locator("[data-background-line]")).to_contain_text("Working in the background")
         expect(app.row("The van for Saturday is not confirmed")).to_have_count(0)
-        expect(app.chat.locator("[data-answering]")).to_contain_text("Which place for the picnic?")
+        expect(app.chat.locator("[data-answering]")).to_have_count(0)  # until Answer is tapped
         check(app.page.evaluate(FITS), "the page is wider than the screen")
         if OUT:
             app.page.wait_for_timeout(400)
@@ -3193,22 +3200,44 @@ def owner_main(browser):
     # reading the main chat read it all, though the background got more since
     eventually(lambda: sql("SELECT unread_count FROM bot_status WHERE slug = 'scout'")[0][0] == 0, "read")
 
-    # the answer goes to the thread that asked, in their words; a declined one does not
+    # words just typed are an ordinary message; a tap on Answer, in the list or on the post, has them go to the thread that asked
     app = App(browser, f"{ROOT}/scout", **PHONE)
-    app.chat.get_by_role("button", name="Do not answer this post").click()
     app.box.fill("Is it raining now?")
     app.chat.get_by_role("button", name="Send").click()
     expect(app.row("Is it raining now?")).to_have_attribute("data-kind", "message")
-    decision = app.chat.locator("[data-post=decision]")
+    chat = control("start", thread=scout)
+    control("reply", turn=chat, text="Not yet. It starts at about three.")
+    control("finish", turn=chat, status="succeeded")
+    app.page.goto(base + "/bots")
+    app.page.evaluate("window.samePage = true")
+    app.page.locator("[data-need=decision]").get_by_role("button", name="Answer").click()
+    answering = app.chat.locator("[data-answering]")
+    expect(answering).to_contain_text("Which place for the picnic?")
+    expect(app.box).to_be_focused()
+    app.chat.get_by_role("button", name="Do not answer this post").click()
+    expect(answering).to_have_count(0)
+    decision = app.chat.locator("[data-post=decision]").first
     expect(decision).to_have_attribute("data-post-status", "posted")
     decision.get_by_role("button", name="Answer").click()
+    expect(answering).to_contain_text("Which place for the picnic?")
     expect(app.box).to_be_focused()
+    if OUT:
+        app.page.wait_for_timeout(400)
+        app.page.screenshot(path=f"{OUT}/answering-phone.png")
     app.box.fill("The boathouse, please.")
     app.chat.get_by_role("button", name="Send").click()
     expect(decision).to_have_attribute("data-post-status", "answered")
     expect(app.chat.locator("[data-answering]")).to_have_count(0)
     got = sql(f"SELECT body FROM bot_messages WHERE thread_id = '{back}' AND copy_of_message_id IS NOT NULL")
     check(got == [["The boathouse, please."]], f"passed on: {got}")
+    expect(decision).to_contain_text("Answered")
+    idle = sql(f"SELECT count(*) FROM bot_turns WHERE thread_id = '{scout}' AND status IN ('queued', 'starting', 'running')")
+    check(int(idle[0][0]) == 0, "the answer needs nothing more in the main chat, and starts no turn there")
+    control("pass")
+    expect(app.row("Which music?")).to_be_visible()  # the next decision
+    if OUT:
+        app.page.wait_for_timeout(400)
+        app.page.screenshot(path=f"{OUT}/answered-phone.png")
     app.chat.locator("[data-background-line]").click()
     copy = app.row("The boathouse, please.")
     expect(copy).to_have_attribute("data-role", "user")
@@ -3226,16 +3255,17 @@ def owner_main(browser):
     app.page.locator("[data-search-message]").first.locator("a").click()
     expect(app.chat).to_have_attribute("data-pane", back)
 
-    # a decision the owner will not answer is dismissed
-    control("finish", turn=turn, status="succeeded")
-    control("sql", q=f"UPDATE bot_turns SET status = 'canceled', finished_at = now() WHERE status = 'queued'")
-    turn = work("Pick the picnic music.")
-    notify(turn, title="Which music?", body="Jazz or folk?", reason="decision")
+    # a decision the owner will not answer is dismissed, in the list as on the post
     app.page.goto(f"{base}{ROOT}/scout")
     app.page.evaluate("window.samePage = true")
-    last = app.chat.locator("[data-post=decision]").last
-    last.get_by_role("button", name="Dismiss").click()
-    expect(last).to_have_attribute("data-post-status", "dismissed")
+    app.page.get_by_role("searchbox", name="Search bots").fill("")
+    need = app.page.locator("[data-need=decision]")
+    expect(need).to_contain_text("Which music?")
+    expect(need.locator("[data-more-waiting]")).to_have_count(0)
+    app.page.wait_for_timeout(600)  # a tap just after the rows moved does nothing
+    need.get_by_role("button", name="Dismiss").click()
+    expect(app.chat.locator("[data-post=decision]").last).to_have_attribute("data-post-status", "dismissed")
+    expect(need).to_have_count(0)
     expect(app.chat.locator("[data-answering]")).to_have_count(0)
 
     # off again: nothing is gone

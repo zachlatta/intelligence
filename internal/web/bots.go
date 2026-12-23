@@ -83,8 +83,8 @@ type botMessageRequest struct {
 	ThreadID        string `json:"threadId"`
 	ClientMessageID string `json:"clientMessageId,omitempty"`
 	GoalID          string `json:"goalId,omitempty"`    // the goal of that thread whose question it answers
-	NotAnswer       bool   `json:"notAnswer,omitempty"` // it answers none, though a goal waits in that thread or a decision is open
-	PostID          string `json:"postId,omitempty"`    // the owner's: the post in the main chat it answers (bot_owner_posts), else the open decision
+	NotAnswer       bool   `json:"notAnswer,omitempty"` // it answers none, though a goal waits in that thread
+	PostID          string `json:"postId,omitempty"`    // the owner's: the post in the main chat it answers (bot_owner_posts)
 	NoAnswer        bool   `json:"noAnswer,omitempty"`  // an agent's: it wants no answer sent back
 	Urgent          bool   `json:"urgent,omitempty"`    // an agent's: it cannot wait behind the bot's other background work
 	TimeZone        string `json:"timeZone,omitempty"`
@@ -648,7 +648,8 @@ func (a *app) botTurnQuiet(acct accounts.Account, host string) http.HandlerFunc 
 // botTurnNotify: POST /api/bot-turns/{id}/notify {"title", "body", "urgency", "reason"?, "about"?, "asked"?}:
 // 200 {"notified", "eventId"?, "reason"?, "postId"?, "postStatus"?}. With bots.owner_main it is a post in the
 // main chat too, from a turn that works elsewhere, and needs its reason. {"withdraw": <post id>} alone takes
-// a post back that needs no answer any more.
+// a post back that needs no answer any more. {"passOn": <post id>} alone, from a turn of the main chat, gives
+// what asked that decision the owner's messages of this turn, word for word.
 func (a *app) botTurnNotify(acct accounts.Account, host string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req bot.Notice
@@ -662,6 +663,16 @@ func (a *app) botTurnNotify(acct accounts.Account, host string) http.HandlerFunc
 			}
 			a.botEngine.Kick() // the next decision that waits, now
 			botJSON(w, http.StatusOK, bot.Notified{PostID: req.Withdraw, Post: bot.PostWithdrawn})
+			return
+		}
+		if req.PassOn != "" {
+			n, err := a.bots.PassAnswerOn(r.Context(), acct.ID, host, r.PathValue("id"), req.PassOn)
+			if err != nil {
+				botAnswer(w, err)
+				return
+			}
+			a.botEngine.Kick() // what asked goes on, now
+			botJSON(w, http.StatusOK, n)
 			return
 		}
 		n, err := a.bots.Notify(r.Context(), acct.ID, host, r.PathValue("id"), req)

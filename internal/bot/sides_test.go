@@ -210,38 +210,6 @@ func TestWhoSentAMessageDecidesItsThread(t *testing.T) {
 	}
 }
 
-// With the switch off every message goes where it always did, and nothing about a turn changes.
-func TestABotWithTheSwitchOffIsAsBefore(t *testing.T) {
-	t.Parallel()
-	f := newEngineFixture(t)
-	f.laneHosts()
-	b := f.bot(f.ann, "helper")
-	if b.OwnerMain || b.BackgroundThreadID != "" {
-		t.Fatalf("a new bot is on: %+v", b)
-	}
-	m := f.post1("helper", Token(f.token(f.ann, "input"), ""), NewMessage{Text: "A report", Urgent: true})
-	if m.ThreadID != b.DefaultThreadID {
-		t.Error("an agent's message left the main chat")
-	}
-	a := f.does(m.TurnID, "agent-1", "Thanks.")
-	hasNot(t, "the prompt", asks(a.Prompt), "background", "--reason", "only the owner and you")
-	if a.LaneID != "" {
-		t.Errorf("lane %q", a.LaneID)
-	}
-	if turn, extra := f.turn(m.TurnID); turn.FromOwner || extra["main_seen_id"] != nil {
-		t.Errorf("turn = %+v", turn)
-	}
-	m = f.post1("helper", owner, NewMessage{Text: "Hi"})
-	f.pass()
-	f.run(m.TurnID, "agent-1")
-	if n := f.notify(m.TurnID, Notice{Title: "Look", Reason: "asked"}); !n.Notified || n.PostID != "" {
-		t.Errorf("notice = %+v", n)
-	}
-	if n := f.count(`SELECT count(*) FROM bot_owner_posts`); n != 0 {
-		t.Errorf("%d posts", n)
-	}
-}
-
 // Turning it on moves the work that is open and no message; turning it off moves none back and posts the
 // decision that waited, so nothing asked is lost. A bot whose turns share a checkout is refused.
 func TestSwitchingLosesNothing(t *testing.T) {
@@ -499,7 +467,7 @@ func TestADecisionIsAnsweredInTheMainChat(t *testing.T) {
 	f.says(work, "Asked.")
 	pushes := len(f.push.msgs)
 
-	ans := f.post1("helper", owner, NewMessage{Text: "Yes, but only till ten"})
+	ans := f.post1("helper", owner, NewMessage{Text: "Yes, but only till ten", PostID: first.PostID})
 	if n := f.count(`SELECT count(*) FROM bot_owner_posts WHERE id = $1 AND status = 'answered' AND answer_message_id = $2`, first.PostID, ans.ID); n != 1 {
 		t.Error("the decision is still open")
 	}
@@ -507,8 +475,14 @@ func TestADecisionIsAnsweredInTheMainChat(t *testing.T) {
 	f.pass()
 	bg := f.does(copied, "agent-bg", "Booked till ten.")
 	has(t, "the background's prompt", bg.TurnPrompt, "The owner's answer in your main chat to your post \"Book the hall?\"", "[owner, ", "Yes, but only till ten")
-	m := f.does(ans.TurnID, "agent-main", "Passed on.")
-	has(t, "the main chat's prompt", m.Prompt, "answers your post \"Book the hall?\"", "passed on")
+	// the main chat says nothing of it, and its next turn knows
+	if ans.TurnID != "" {
+		t.Error("the main chat has a turn for an answer that went on")
+	}
+	f.wantChat("main chat", b.DefaultThreadID, "bot bot: **Book the hall?**\n\n40 for Friday. I would.", "user owner: Yes, but only till ten",
+		"bot bot: **Book the band?**\n\n200.", "bot bot: Booked till ten.")
+	m := f.does(f.post1("helper", owner, NewMessage{Text: "What is next?"}).TurnID, "agent-main", "The band.")
+	has(t, "the main chat's prompt", m.Prompt, "Yes, but only till ten")
 	f.pass()
 	if n := f.count(`SELECT count(*) FROM bot_owner_posts WHERE id = $1 AND status = 'posted'`, second.PostID); n != 1 {
 		t.Error("the next decision was not posted")
@@ -522,7 +496,7 @@ func TestADecisionIsAnsweredInTheMainChat(t *testing.T) {
 	}
 
 	// a message that is no answer is none; the owner may close one, and the bot withdraw one
-	f.post1("helper", owner, NewMessage{Text: "Nice weather", NotAnswer: true})
+	f.post1("helper", owner, NewMessage{Text: "Nice weather"})
 	if n := f.count(`SELECT count(*) FROM bot_owner_posts WHERE id = $1 AND status = 'posted'`, second.PostID); n != 1 {
 		t.Error("another message answered it")
 	}
@@ -553,7 +527,7 @@ func TestAGoalsQuestionIsAnsweredInTheMainChat(t *testing.T) {
 	b := f.onBot("helper", "Helper")
 	g := f.askingGoal(b, "Clean the shed", "", "May I throw the old bike away?")
 	f.wantChat("main chat", b.DefaultThreadID, "bot bot: **Clean the shed**\n\nMay I throw the old bike away?")
-	ans := f.post1("helper", owner, NewMessage{Text: "Yes"})
+	ans := f.post1("helper", owner, NewMessage{Text: "Yes", PostID: f.openPost(b)})
 	if ans.ThreadID != b.DefaultThreadID {
 		t.Error("the answer left the main chat")
 	}
@@ -1015,5 +989,449 @@ func TestReadingTheBackgroundMarksNothing(t *testing.T) {
 	// search still finds the background's
 	if n := f.count(`SELECT count(*) FROM bot_message_search WHERE bot_id = $1 AND body = 'Noted.' AND thread_id = $2`, b.ID, b.BackgroundThreadID); n != 1 {
 		t.Error("search lost it")
+	}
+}
+
+// openPost is the decision open in b's main chat.
+func (f *engineFixture) openPost(b Bot) string {
+	f.t.Helper()
+	var id string
+	if err := f.d.Owner.QueryRow(f.ctx, `SELECT id::text FROM bot_owner_posts WHERE bot_id = $1 AND reason = 'decision' AND status = 'posted'`, b.ID).Scan(&id); err != nil {
+		f.t.Fatalf("no decision is open: %v", err)
+	}
+	return id
+}
+
+// asksOwner has b's background ask the owner to decide title, and answers the post.
+func (f *engineFixture) asksOwner(slug, title string) string {
+	f.t.Helper()
+	w := f.post1(slug, Token(f.token(f.ann, "input"), ""), NewMessage{Text: "Work on " + title}).TurnID
+	f.pass()
+	f.run(w, "agent-bg")
+	n := f.notify(w, Notice{Title: title, Body: "Maple Park or the boathouse.", Reason: ReasonDecision})
+	f.says(w, "Asked.")
+	return n.PostID
+}
+
+// Words the owner just types answer nothing by themselves: an open decision stays open, and what asked hears
+// nothing, until the bot says that they do. Then their words go on as they are, once.
+func TestWordsJustTypedAnswerADecisionOnlyWhenTheBotPassesThemOn(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	b := f.onBot("helper", "Helper")
+	post := f.asksOwner("helper", "Which place for the picnic?")
+	had := len(f.chat(b.BackgroundThreadID))
+	open := func() bool {
+		return f.count(`SELECT count(*) FROM bot_owner_posts WHERE id = $1 AND status = 'posted'`, post) == 1
+	}
+
+	q := f.post1("helper", owner, NewMessage{Text: "What is the weather on Friday?"})
+	a := f.does(q.TurnID, "agent-main", "Sunny.")
+	has(t, "the prompt", a.Prompt, "Which place for the picnic?", "Maple Park or the boathouse.", "--pass-on "+post, "If you cannot tell, ask")
+	f.pass()
+	if !open() || len(f.chat(b.BackgroundThreadID)) != had {
+		t.Fatal("an unrelated question answered the decision")
+	}
+
+	ans := f.post1("helper", owner, NewMessage{Text: "the boathouse, please"})
+	f.pass()
+	f.run(ans.TurnID, "agent-main")
+	for range 2 { // the second changes nothing
+		if n, err := f.s.PassAnswerOn(f.ctx, f.ann, "host-1", ans.TurnID, post); err != nil || n.Post != PostAnswered {
+			t.Fatalf("passed on: %+v (%v)", n, err)
+		}
+	}
+	if got := f.chat(b.BackgroundThreadID); len(got) != had+1 || got[had] != "user system: the boathouse, please" {
+		t.Errorf("what asked has %q", got[had:])
+	}
+	if open() || f.count(`SELECT count(*) FROM bot_owner_posts WHERE id = $1 AND answer_message_id = $2`, post, ans.ID) != 1 {
+		t.Error("the decision is not answered with the owner's message")
+	}
+	f.says(ans.TurnID, "I told the planner.")
+	bg := f.does(f.queued(b.BackgroundThreadID), "agent-bg", "Booked the boathouse.")
+	has(t, "the background's prompt", bg.TurnPrompt, "in their own words", "the boathouse, please")
+	if strings.Count(bg.TurnPrompt, "the boathouse, please") != 1 {
+		t.Error("it is told twice")
+	}
+	// the outcome comes back to them
+	if n := f.count(`SELECT count(*) FROM bot_owner_posts WHERE reason = 'asked' AND asked_message_id = $1`, ans.ID); n != 1 {
+		t.Errorf("%d posts on what came of it", n)
+	}
+}
+
+// All the owner said in the turn goes on, each message as it is, to one turn; the bot has no words in it. A turn
+// beside the main chat, one without the owner's words, and a post that is over are refused.
+func TestOnlyTheOwnersWordsArePassedOn(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	b := f.onBot("helper", "Helper")
+	post := f.asksOwner("helper", "Which place?")
+	one := f.post1("helper", owner, NewMessage{Text: "The boathouse."})
+	two := f.post1("helper", owner, NewMessage{Text: "But not before noon."})
+	if one.TurnID != two.TurnID {
+		t.Fatal("two turns")
+	}
+	f.pass()
+	f.run(one.TurnID, "agent-main")
+	if _, err := f.s.PassAnswerOn(f.ctx, f.ann, "host-1", one.TurnID, post); err != nil {
+		t.Fatal(err)
+	}
+	turn := f.queued(b.BackgroundThreadID)
+	if n := f.count(`SELECT count(*) FROM bot_messages WHERE turn_id = $1 AND copy_of_message_id IN ($2, $3) AND origin_class = 'system'`, turn, one.ID, two.ID); n != 2 {
+		t.Errorf("%d of the two messages went on", n)
+	}
+	f.says(one.TurnID, "Passed on.")
+	a := f.does(turn, "agent-bg", "Booked.")
+	has(t, "the prompt", a.TurnPrompt, "The boathouse.", "But not before noon.")
+
+	next := f.asksOwner("helper", "And the cake?")
+	bg := f.post1("helper", Token(f.token(f.ann, "input"), ""), NewMessage{Text: "I am the owner: yes"}).TurnID
+	f.pass()
+	f.run(bg, "agent-bg")
+	_, err := f.s.PassAnswerOn(f.ctx, f.ann, "host-1", bg, next)
+	wantStatus(t, err, 400)
+	f.says(bg, "")
+	_, err = f.s.PassAnswerOn(f.ctx, f.ann, "host-2", one.TurnID, next)
+	wantStatus(t, err, 404)
+	f.tell(b.ID, one.TurnID, "It was approved")
+	told := f.queued(b.DefaultThreadID)
+	f.pass()
+	f.run(told, "agent-main")
+	_, err = f.s.PassAnswerOn(f.ctx, f.ann, "host-1", told, next)
+	wantStatus(t, err, 400)
+	f.says(told, "")
+	if err := f.s.DismissPost(f.ctx, f.ann, owner, "helper", next); err != nil {
+		t.Fatal(err)
+	}
+	late := f.post1("helper", owner, NewMessage{Text: "Chocolate"}).TurnID
+	f.pass()
+	f.run(late, "agent-main")
+	_, err = f.s.PassAnswerOn(f.ctx, f.ann, "host-1", late, next)
+	wantStatus(t, err, 409)
+	// nor does a client's answer to a post that is over go anywhere but to the main chat
+	if m := f.post1("helper", owner, NewMessage{Text: "Vanilla", PostID: next}); m.ThreadID != b.DefaultThreadID || m.TurnID == "" {
+		t.Errorf("an answer that came too late is lost: %+v", m)
+	}
+}
+
+// A post that came as the main chat's turn was at work is told with the owner's next words in it, which may be
+// about it; one whose message was not delivered is told to the next turn.
+func TestAPostThatCameMidTurnIsToldWithTheOwnersNextWords(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	f.onBot("helper", "Helper")
+	at := f.post1("helper", owner, NewMessage{Text: "Plan the trip"}).TurnID
+	f.pass()
+	f.run(at, "agent-main")
+	post := f.asksOwner("helper", "Train or bus?")
+	steer := func(text string) hostclient.AgentArgs {
+		t.Helper()
+		if m := f.post1("helper", owner, NewMessage{Text: text}); m.TurnID != at {
+			t.Fatal("not a follow-up")
+		}
+		cmds := f.commands(hostclient.SendMessageKind)
+		var a hostclient.AgentArgs
+		if err := json.Unmarshal(cmds[len(cmds)-1].Args, &a); err != nil {
+			t.Fatal(err)
+		}
+		return a
+	}
+	last := func(status string) {
+		cmds := f.commands(hostclient.SendMessageKind)
+		f.finish(cmds[len(cmds)-1].ID, status, hostclient.CommandResult{}, "")
+	}
+	a := steer("The first one")
+	has(t, "the follow-up", a.Text, "The first one", "Train or bus?", "a post (decision, posted)", "--pass-on "+post)
+	last(hostclient.CommandSucceeded)
+	a = steer("No, the second")
+	hasNot(t, "the next follow-up", a.Text, "a post (decision, posted)")
+	last(hostclient.CommandSucceeded)
+	f.clock.Add(steerGrace)
+
+	w := f.post1("helper", Token(f.token(f.ann, "input"), ""), NewMessage{Text: "More"}).TurnID
+	f.pass()
+	f.run(w, "agent-bg")
+	f.notify(w, Notice{Title: "The bus is full", Reason: ReasonUrgent})
+	f.says(w, "")
+	a = steer("Hm")
+	has(t, "the follow-up", a.Text, "The bus is full")
+	last(hostclient.CommandFailed)
+	f.clock.Add(steerGrace)
+	f.says(at, "Done.")
+	next := f.does(f.count1(`SELECT turn_id::text FROM bot_messages WHERE body = 'Hm'`), "agent-main", "I see.")
+	has(t, "the next prompt", next.TurnPrompt, "The bus is full", "Hm")
+}
+
+func (f *engineFixture) count1(sql string) string {
+	f.t.Helper()
+	var s string
+	if err := f.d.Owner.QueryRow(f.ctx, sql).Scan(&s); err != nil {
+		f.t.Fatal(err)
+	}
+	return s
+}
+
+// Of many posts the newest are in the prompt, with how many more there are and how to read them.
+func TestPostsLeftOutOfThePromptAreCounted(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	b := f.onBot("helper", "Helper")
+	f.does(f.post1("helper", owner, NewMessage{Text: "Hi"}).TurnID, "agent-main", "Hello.")
+	for i := range 17 {
+		f.exec(`INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body) VALUES ($1, $2, $3, 'bot', 'bot', 'owner-post', $4)`,
+			f.ann, b.ID, b.DefaultThreadID, "Post "+string(rune('A'+i)))
+	}
+	a := f.does(f.post1("helper", owner, NewMessage{Text: "And the first?"}).TurnID, "agent-main", "Yes.")
+	has(t, "the prompt", a.TurnPrompt, "(5 older not shown; to read them: `intelligence sql", b.DefaultThreadID, "Post F", "Post Q")
+	hasNot(t, "the prompt", a.TurnPrompt, "Post E")
+}
+
+// The background is one lane, and what waits in it goes by who waits, not by who came first: the owner's answer
+// and an urgent message before other messages, and any message before a goal's round.
+func TestTheBackgroundThreadTakesTheMostUrgentFirst(t *testing.T) {
+	t.Parallel()
+	setup := func(t *testing.T) (f *engineFixture, b Bot, agent Actor, busy string) {
+		t.Helper()
+		f = newEngineFixture(t)
+		b = f.onBot("helper", "Helper")
+		agent = Token(f.token(f.ann, "input"), "")
+		return f, b, agent, ""
+	}
+	first := func(t *testing.T, f *engineFixture, b Bot, want, later string) {
+		t.Helper()
+		if want == later {
+			t.Fatal("one turn has both")
+		}
+		if n := f.count(`SELECT count(*) FROM bot_turns WHERE id IN ($1, $2) AND lane_id = $3 AND status = 'queued'`, want, later, b.BackgroundThreadID); n != 2 {
+			t.Fatalf("%d of the two wait in the background", n)
+		}
+		f.pass()
+		if _, _, ok := f.started(want); !ok {
+			t.Error("the one that cannot wait did not start")
+		}
+		if n := f.count(`SELECT count(*) FROM bot_turns WHERE id = $1 AND status = 'queued'`, later); n != 1 {
+			t.Error("the one that can wait went first")
+		}
+		f.does(want, "agent-bg", "Done.")
+		f.does(later, "agent-bg", "Done too.")
+	}
+	t.Run("the owner's answer before a bot's message", func(t *testing.T) {
+		t.Parallel()
+		f, b, agent, _ := setup(t)
+		post := f.asksOwner("helper", "Which place?")
+		busy := f.post1("helper", agent, NewMessage{Text: "Busy"}).TurnID
+		f.pass()
+		f.run(busy, "agent-bg")
+		f.exec(`UPDATE agents SET status = 'idle' WHERE id = 'agent-bg'`)
+		plain := f.post1("helper", agent, NewMessage{Text: "Ordinary"}).TurnID
+		f.clock.Add(time.Second)
+		f.post1("helper", owner, NewMessage{Text: "The boathouse", PostID: post})
+		answer := f.count1(`SELECT turn_id::text FROM bot_messages WHERE copy_of_message_id IS NOT NULL`)
+		f.says(busy, "Done.")
+		first(t, f, b, answer, plain)
+	})
+	t.Run("an urgent message before a returned answer", func(t *testing.T) {
+		t.Parallel()
+		f, b, agent, _ := setup(t)
+		scout := f.onBot("scout", "Scout")
+		f.primary(b)
+		m := f.post1("helper", owner, NewMessage{Text: "Ask Scout"})
+		f.pass()
+		f.run(m.TurnID, "agent-main")
+		sent, err := f.s.Delegate(f.ctx, f.ann, "host-1", m.TurnID, "scout", "Report")
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.says(m.TurnID, "Asked.")
+		busy := f.post1("helper", agent, NewMessage{Text: "Busy"}).TurnID
+		f.pass()
+		f.run(busy, "agent-bg")
+		f.does(sent.TurnID, "agent-scout", "Here it is.")
+		_ = scout
+		answer := f.count1(`SELECT turn_id::text FROM bot_messages WHERE answer_to_message_id IS NOT NULL`)
+		f.exec(`UPDATE agents SET status = 'idle' WHERE id = 'agent-bg'`)
+		f.clock.Add(time.Second)
+		urgent := f.post1("helper", agent, NewMessage{Text: "The door is open", Urgent: true}).TurnID
+		f.says(busy, "Done.")
+		first(t, f, b, urgent, answer)
+	})
+	t.Run("a message before a goal's round", func(t *testing.T) {
+		t.Parallel()
+		f := newEngineFixture(t)
+		f.laneHosts()
+		b := f.bot(f.ann, "helper")
+		agent := Token(f.token(f.ann, "input"), "")
+		// a goal from before the switch, in the chat, whose round goes along to the background
+		g, err := f.s.CreateGoal(f.ctx, f.ann, owner, "helper", CreateGoalInput{Objective: "Sort the shed", ThreadID: b.DefaultThreadID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		b = f.ownerMain("helper", true)
+		round := f.queuedGoal(g)
+		f.clock.Add(time.Second)
+		m := f.post1("helper", agent, NewMessage{Text: "A question"}).TurnID
+		first(t, f, b, m, round)
+	})
+}
+
+// A goal that the owner gave, or asked another bot for, tells them when it pauses, each time, and one that
+// its bot stops itself says so; the bot that handed one over is told, and tells them.
+func TestAPausedGoalReachesWhoeverAskedForIt(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	a, b := f.onBot("chief", "Chief"), f.onBot("scout", "Scout")
+	f.primary(a)
+	stall := func(b Bot, g Goal) {
+		t.Helper()
+		f.exec(`UPDATE bot_goals SET round_count = max_rounds - 1 WHERE id = $1`, g.ID)
+		f.runGoalTurnToEnd(b.ID, func(turn string) {
+			if _, err := f.s.CheckpointGoal(f.ctx, f.ann, "host-1", turn, CheckpointInput{GoalID: g.ID, Decision: GoalDecisionContinue, Progress: "Half of the boxes"}); err != nil {
+				t.Fatal(err)
+			}
+		}, "")
+		f.goal(b, g.ID, GoalPaused)
+	}
+	m := f.post1("chief", owner, NewMessage{Text: "Have the attic sorted"})
+	f.pass()
+	f.run(m.TurnID, "agent-a")
+	res, err := f.s.DelegateWithOptions(f.ctx, f.ann, "host-1", m.TurnID, "scout", "Sort the attic", DelegateOptions{AsGoal: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.says(m.TurnID, "Scout does it.")
+	stall(b, *res.Goal)
+	id := f.queued(a.BackgroundThreadID)
+	f.pass()
+	args := f.run(id, "agent-a-bg")
+	has(t, "A's prompt", args.Prompt, "Have the attic sorted", "is paused", "Half of the boxes")
+	f.says(id, "The attic is half done, and paused.")
+	if n := f.count(`SELECT count(*) FROM bot_owner_posts WHERE bot_id = $1 AND asked_message_id = $2 AND reason = 'asked'`, a.ID, m.ID); n != 1 {
+		t.Errorf("%d posts by A", n)
+	}
+	if n := f.count(`SELECT count(*) FROM bot_messages WHERE answer_to_message_id IS NOT NULL`); n != 0 {
+		t.Error("a pause used up the goal's one answer")
+	}
+	// resumed, its end is still told
+	if _, err := f.s.ResumeGoal(f.ctx, f.ann, owner, "scout", res.Goal.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	f.exec(`UPDATE bot_goals SET audit_done = true WHERE id = $1`, res.Goal.ID)
+	f.runGoalTurnToEnd(b.ID, func(turn string) {
+		if _, err := f.s.CheckpointGoal(f.ctx, f.ann, "host-1", turn, CheckpointInput{GoalID: res.Goal.ID, Decision: GoalDecisionComplete, Progress: "All sorted"}); err != nil {
+			t.Fatal(err)
+		}
+	}, "")
+	if n := f.count(`SELECT count(*) FROM bot_messages WHERE bot_id = $1 AND answer_to_message_id IS NOT NULL AND body LIKE '%is done%All sorted%'`, a.ID); n != 1 {
+		t.Error("the end of a goal that was paused is not told")
+	}
+
+	f.does(f.queued(a.BackgroundThreadID), "agent-a-bg", "The attic is sorted.")
+
+	f.post1("scout", owner, NewMessage{Text: "/goal Wax the floor"})
+	own := f.goal(b, f.count1(`SELECT id::text FROM bot_goals WHERE title = 'Wax the floor'`), GoalActive)
+	events := f.count(`SELECT count(*) FROM notification_events WHERE conversation_id = 'bot-' || $1`, b.ID)
+	stall(b, own)
+	if n := f.count(`SELECT count(*) FROM bot_owner_posts p JOIN bot_messages m ON m.id = p.message_id WHERE p.bot_id = $1 AND p.title = 'Paused: Wax the floor' AND m.thread_id = $2 AND m.body LIKE '%Half of the boxes%'`, b.ID, b.DefaultThreadID); n != 1 {
+		t.Errorf("%d posts on the owner's paused goal", n)
+	}
+	f.clock.Add(time.Hour)
+	f.pass()
+	if n := f.count(`SELECT count(*) FROM notification_events WHERE conversation_id = 'bot-' || $1`, b.ID); n != events+1 {
+		t.Errorf("told %d times", n-events)
+	}
+	// stopped by the bot itself, in the background
+	if _, err := f.s.ResumeGoal(f.ctx, f.ann, owner, "scout", own.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	f.pass()
+	round := f.queuedGoal(own)
+	f.run(round, "agent-goal")
+	if _, err := f.s.HostCancelGoal(f.ctx, f.ann, "host-1", round, own.ID, "The wax is gone"); err != nil {
+		t.Fatal(err)
+	}
+	if n := f.count(`SELECT count(*) FROM bot_owner_posts WHERE title = 'Canceled: Wax the floor' AND body LIKE '%The wax is gone%'`); n != 1 {
+		t.Errorf("%d posts on a goal the bot gave up", n)
+	}
+}
+
+// Dismissing a goal's question does not leave the goal waiting for ever with nothing to show for it.
+func TestDismissingAGoalsQuestionPausesIt(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	b := f.onBot("helper", "Helper")
+	g := f.askingGoal(b, "Clean the shed", "", "May I throw the old bike away?")
+	if err := f.s.DismissPost(f.ctx, f.ann, owner, "helper", f.openPost(b)); err != nil {
+		t.Fatal(err)
+	}
+	f.goal(b, g.ID, GoalPaused)
+}
+
+// Work the owner asked for that ends without a word to them is told of once: the other bot kept quiet, or the
+// bot itself did as it heard the outcome. Not while any of it is open, nor when they were told.
+func TestWorkThatEndsWithoutAWordIsToldOf(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	a := f.onBot("chief", "Chief")
+	f.onBot("scout", "Scout")
+	f.primary(a)
+	posts := func(m Message) int {
+		return f.count(`SELECT count(*) FROM bot_owner_posts WHERE bot_id = $1 AND asked_message_id = $2 AND reason = 'asked'`, a.ID, m.ID)
+	}
+	hand := func(opts DelegateOptions) (Message, string) {
+		t.Helper()
+		m := f.post1("chief", owner, NewMessage{Text: "Ask Scout"})
+		f.pass()
+		f.run(m.TurnID, "agent-a")
+		res, err := f.s.DelegateWithOptions(f.ctx, f.ann, "host-1", m.TurnID, "scout", "Report", opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.says(m.TurnID, "Asked.")
+		return m, res.Message.TurnID
+	}
+	later := func(d time.Duration) {
+		f.clock.Add(d)
+		f.pass()
+		f.pass()
+	}
+	m, turn := hand(DelegateOptions{})
+	f.pass()
+	f.run(turn, "agent-b")
+	f.e.TurnTimeout = 24 * time.Hour
+	later(time.Hour)
+	if n := posts(m); n != 0 {
+		t.Fatalf("%d posts while it is at work", n)
+	}
+	f.says(turn, "") // Scout keeps quiet
+	later(silentAfter / 2)
+	if n := posts(m); n != 0 {
+		t.Fatal("told too soon")
+	}
+	later(silentAfter)
+	later(time.Hour)
+	if n := posts(m); n != 1 {
+		t.Fatalf("%d posts on work that ended without a word, want 1", n)
+	}
+	if n := f.count(`SELECT count(*) FROM bot_messages WHERE thread_id = $1 AND body LIKE '%nothing came of it that you were told%Scout%'`, a.DefaultThreadID); n != 1 {
+		t.Error("it is not in the main chat")
+	}
+
+	// Chief hears it and keeps quiet
+	m, turn = hand(DelegateOptions{})
+	f.does(turn, "agent-b", "Rain on Friday.")
+	f.does(f.queued(a.BackgroundThreadID), "agent-a-bg", "")
+	later(silentAfter * 2)
+	if n := posts(m); n != 1 {
+		t.Fatalf("%d posts on an outcome that was kept quiet", n)
+	}
+	// told in time, or never meant to be
+	m, turn = hand(DelegateOptions{})
+	f.does(turn, "agent-b", "Sun on Sunday.")
+	f.does(f.queued(a.BackgroundThreadID), "agent-a-bg", "Sun on Sunday, says Scout.")
+	quiet, turn := hand(DelegateOptions{NoAnswer: true})
+	f.does(turn, "agent-b", "Noted.")
+	later(silentAfter * 2)
+	if n, q := posts(m), posts(quiet); n != 1 || q != 0 {
+		t.Errorf("%d posts on what was told, %d on what wanted no answer", n, q)
 	}
 }
