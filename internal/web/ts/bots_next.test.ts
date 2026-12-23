@@ -343,6 +343,16 @@ describe("the outbox", () => {
     expect(box.all()).toEqual([]);
   });
 
+  test("a message says the time zone it was sent in", async () => {
+    const zones: unknown[] = [];
+    const { box } = make(async (_bot, body) => {
+      zones.push(body.timeZone);
+      return { id: 7 };
+    });
+    await box.send("bot-1", "th-1", "Hello");
+    expect(zones).toEqual([Intl.DateTimeFormat().resolvedOptions().timeZone]);
+  });
+
   test("an answer carries its goal, also when it is tried again", async () => {
     const goals: unknown[] = [];
     let fail = true;

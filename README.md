@@ -238,7 +238,7 @@ The hierarchy is hosts > workspaces > agents:
   models, each a fixed provider/model or a model group (`model_group_id`, `bg_model_group_id`), which goes first when both are set (`prefer_model`, `bg_prefer_model`), runtime `paseo` or `container`, host, repository, notify policy,
   quiet hours, who made it), `bot_files` (each bot's own files, siloed per bot, with SHA-256 and
   provenance `origin_class`) and `bot_file_revisions` (append-only history of every write and
-  delete), `bot_threads`, `bot_messages` (`client_message_id`: the sending page's own id for a message, once per bot; `goal_id`: the goal whose question it answers), `bot_mcp_app_invocations` (standard MCP App tool
+  delete), `bot_threads`, `bot_messages` (`client_message_id`: the sending page's own id for a message, once per bot; `goal_id`: the goal whose question it answers), `owner_time_zones` (the time zone the owner's page last reported with a message), `bot_mcp_app_invocations` (standard MCP App tool
   invocations captured from bot turns; never holds presigned `embedURL`s), `bot_turns` (execution turns, one at a time per lane),
   `bot_file_conflicts` (a turn's file edits that could not be merged),
   `bot_turn_replaced_starts` and `bot_start_outages` (starts a retry replaced, and which bots cannot
@@ -5493,10 +5493,20 @@ turn settling asks for the next as soon as it is due:
   bot` commands, then the turn: the thread's new messages, or the routine's instructions (and what
   its gate said) with the `HEARTBEAT_OK` / `NO_REPLY` convention. Its rules also say to read
   skills (start-here included) silently, never quoting or dumping one into a reply, to answer a
-  quick ping, check-in or simple question in a sentence or two without a full sweep, and to hand off
+  quick ping or simple question in a sentence or two without a full sweep, and to hand off
   building, changes/fixes and multi-step errands to a Factory Task (keeping thinking, planning,
   briefing, review and quick or urgent steps in its own turn, and verifying the brief's proof of
-  done before reporting done). A chat
+  done before reporting done). **Writing to the owner** covers only what the owner reads (briefs, notes,
+  messages to bots and guest or business messages keep their own rules, and a style in the bot's own files
+  wins): the answer or the ask first, about 80 words unless more is needed, plain words, one ask at a
+  time, full links, times in the owner's zone, and which decisions wake the bot by themselves (a proposal
+  it filed, its session request, a goal's answer), so it never asks for a "Done". These shared rules are no
+  longer than they were before that section (`TestSharedRulesDoNotGrow`): add a rule by cutting another.
+  Every turn, a continuing one too, starts with the time where the owner is, by its zone's name: the zone
+  their phone or browser last reported when they sent a bot a message (`owner_time_zones`). When the home
+  zone's clock (`NOTIFY_TIME_ZONE`) differs, its time is beside it, for the home and its guests. With no
+  zone known, neither is given. Both are in the turn, not in the rules that `prompt_rules_hash` covers, and
+  routines keep the zones of their own schedules. A chat
   turn's whole prompt (what a new agent gets: a first turn, a restart, a model switch, a host move
   or a container turn) ends with `## Recent conversation history`: the thread's newest 16 messages other
   than the turn's own, oldest first, within 16 KiB (each cut to 4,000 characters), each one whose
@@ -5664,7 +5674,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `PUT /api/bots/{id}` | owner, token `bot_edit` | change any field (and `status` `active` or `paused`, and `maxTurns`, how many turns run at once) |
 | `DELETE /api/bots/{id}` | owner, token `bot_delete` | archive the bot |
 | `POST /api/bots/{id}/threads` `{"title"}` | owner, token `launch`/`input` | 201 the thread |
-| `POST /api/bots/{id}/messages` `{"text", "threadId"?, "clientMessageId"?, "goalId"?, "notAnswer"?}` | owner, token `launch`/`input` | 201 the message with its `turnId`; sent again with the same `clientMessageId` (a page's own id for it), 200 with the message already posted, and 409 when its text or thread differ; `goalId` names the goal of that thread the owner's message answers (404 for any other), and `notAnswer` that it answers none, though one waits there (an agent token's message never answers a goal); the owner's text may carry `[attachment:<uuid>]` references (Attachments, above) |
+| `POST /api/bots/{id}/messages` `{"text", "threadId"?, "clientMessageId"?, "goalId"?, "notAnswer"?, "timeZone"?}` | owner, token `launch`/`input` | 201 the message with its `turnId`; sent again with the same `clientMessageId` (a page's own id for it), 200 with the message already posted, and 409 when its text or thread differ; `goalId` names the goal of that thread the owner's message answers (404 for any other), and `notAnswer` that it answers none, though one waits there (an agent token's message never answers a goal); `timeZone` is the IANA zone the owner's page is in (Execution: The prompt), ignored from anyone else or when unknown; the owner's text may carry `[attachment:<uuid>]` references (Attachments, above) |
 | `PUT /api/bots/{id}/files` `{"path", "content", "expectSha256"?}`, `DELETE` `{"path"}` | owner, token `create` or `bot_edit` | write (with a revision), delete |
 | `POST /api/bots/{id}/routines` | owner, token `create` or `bot_edit` | 201 the routine (`name`, `instructions`, `cron`+`tz` or `every` or `at`, `gateCommand`, `isolatedSession`, `overlapPolicy`, `modelClass`, `maxConsecutiveFailures`) |
 | `PUT`, `DELETE /api/bots/{id}/routines/{rid}` | owner, token `bot_edit` | change, remove |
@@ -7560,7 +7570,7 @@ token), for the phone notification when a host of `PDW_INTELLIGENCE_ACCOUNT`'s
 stops reporting (Silent hosts, above), and when one of its email or voice memo runs fails (Failed
 run alerts, above). It needs `PDW_URL` and `PDW_INTELLIGENCE_ACCOUNT`. Unset, silent hosts show
 only in the notification feed and as a banner, and failed runs only on their pages. `NOTIFY_TIME_ZONE` (default `America/New_York`) is the zone the
-notification gives times in.
+notification gives times in, and the home zone in bots' prompts (Bots: The prompt).
 
 `VOICE_MEMO_POLL_INTERVAL` is optional: a Go duration, default `1s`, minimum `1s`.
 

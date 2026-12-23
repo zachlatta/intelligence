@@ -74,13 +74,14 @@ type botThreadRequest struct {
 
 // botMessageRequest is POST /api/bots/{id}/messages; an empty threadId is the default thread.
 // clientMessageId is the sender's own id for the message: sending it again answers with the
-// message already posted.
+// message already posted. timeZone is the IANA zone the owner's page is in.
 type botMessageRequest struct {
 	Text            string `json:"text"`
 	ThreadID        string `json:"threadId"`
 	ClientMessageID string `json:"clientMessageId,omitempty"`
 	GoalID          string `json:"goalId,omitempty"`    // the goal of that thread whose question it answers
 	NotAnswer       bool   `json:"notAnswer,omitempty"` // it answers none, though a goal waits in that thread
+	TimeZone        string `json:"timeZone,omitempty"`
 }
 
 // botFileRequest is PUT /api/bots/{id}/files: expectSha256 is the content's SHA-256 the writer
@@ -282,7 +283,7 @@ func (a *app) createBotThread(account int64, actor bot.Actor) http.HandlerFunc {
 	}
 }
 
-// postBotMessage: POST /api/bots/{id}/messages {"text", "threadId"?, "goalId"? or "notAnswer"?}: 201 the message, with
+// postBotMessage: POST /api/bots/{id}/messages {"text", "threadId"?, "goalId"? or "notAnswer"?, "timeZone"?}: 201 the message, with
 // the turn queued to answer it.
 func (a *app) postBotMessage(account int64, actor bot.Actor) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -291,7 +292,7 @@ func (a *app) postBotMessage(account int64, actor bot.Actor) http.HandlerFunc {
 			return
 		}
 		m, created, err := a.bots.Post(r.Context(), account, actor, r.PathValue("id"), bot.NewMessage{
-			ThreadID: req.ThreadID, Text: req.Text, ClientID: req.ClientMessageID, GoalID: req.GoalID, NotAnswer: req.NotAnswer,
+			ThreadID: req.ThreadID, Text: req.Text, ClientID: req.ClientMessageID, GoalID: req.GoalID, NotAnswer: req.NotAnswer, TimeZone: req.TimeZone,
 		})
 		if err != nil {
 			botAnswer(w, err)

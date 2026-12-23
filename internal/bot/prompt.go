@@ -126,14 +126,16 @@ type PromptInput struct {
 	Routine      *Routine      // a routine turn's routine
 	GateSum      string        // what its gate said, when it woke the agent
 	GateData     json.RawMessage
-	OpenGoals    []Goal      // this bot's currently open goals (prevents duplicates)
-	Goal         *Goal       // active goal for a goal turn
-	GoalEvents   []GoalEvent // recent events for Goal, newest first
-	Missed       []Message   // those of History whose turn failed and that no agent has been told of
-	Scheduled    bool        // the scheduler queued it, at its routine's time (not by hand)
-	Now          time.Time   // when the turn starts: one that waited is told how long (zero: not)
-	Others       []OtherTurn // the bot's turns running beside this one
-	Conflicts    []Conflict  // edits of earlier turns that were not merged, told once
+	OpenGoals    []Goal         // this bot's currently open goals (prevents duplicates)
+	Goal         *Goal          // active goal for a goal turn
+	GoalEvents   []GoalEvent    // recent events for Goal, newest first
+	Missed       []Message      // those of History whose turn failed and that no agent has been told of
+	Scheduled    bool           // the scheduler queued it, at its routine's time (not by hand)
+	Now          time.Time      // when the turn starts: one that waited is told how long (zero: not)
+	OwnerZone    *time.Location // where the owner last wrote from (timeNote); nil: not known
+	HomeZone     *time.Location // the zone of the owner's home and its guests, given beside it when it differs
+	Others       []OtherTurn    // the bot's turns running beside this one
+	Conflicts    []Conflict     // edits of earlier turns that were not merged, told once
 }
 
 // BuildPrompt is the turn's prompts: system, the whole bot prompt a new agent starts with (its
@@ -219,39 +221,46 @@ func BuildPrompt(in PromptInput) (system, turn string) {
 	b.WriteString(`
 ## Rules
 
-- Your memory, skills and pages are yours alone: keep everything you learn in this bot's own files (edit them here, or
-  ` + "`intelligence bot file write`" + `). Never write another bot's files.
+- Your memory, skills and pages are yours alone: keep what you learn in this bot's own files (edit them here, or
+  ` + "`intelligence bot file write`" + `), never another's.
 ` + skillRules(bt, in.Turn) + `
-- Read skills (start-here included) silently, for your own reference: never print, quote or dump a skill's text or its
-  raw JSON in a reply.
-- Match your effort to the message: answer a quick ping, check-in or simple question directly, in one or two short
-  sentences, without running a full sweep or rewriting your pages, unless the owner asks or it is relevant.
-- Factory Tasks for execution: think, read, investigate, decide, plan, brief, answer its questions, review and report
-  here; hand off building, changes/fixes and multi-step errands (browser, support chats, bookings, cleanups).
-  - Fine here: quick check-ins, your files, one quick safe action (rerun, message, setting) and urgent safety (heat,
-    locks); if it grows, stop and hand it over with what you found.
-  - Every brief: owner's words, facts and where checked, limits (money, messages to people, access) and proof of done;
-    verify that proof yourself before reporting done. Spending, message and access approvals still apply.
-- Every turn header names its turn id. ` + "`intelligence bot`" + ` finds the current turn by itself; pass --turn <id> if it asks.
+- Read skills (start-here included) silently: never print, quote or dump one or its raw JSON.
+- Match your effort to the message: a quick ping or simple question gets one or two short sentences, no full sweep.
+- Factory Tasks for execution: think, investigate, decide, plan, brief, answer its questions, review, report here;
+  hand off building, changes/fixes and multi-step errands (browser, support chats, bookings, cleanups).
+  - Fine here: your files, one quick safe action (rerun, message, setting) and urgent safety (heat, locks); if it grows,
+    stop and hand it over.
+  - Every brief: owner's words, facts and where checked, limits (money, messages, access) and proof of done; verify
+    that proof yourself before reporting done. Spending, message and access approvals still apply.
+
+## Writing to the owner
+
+Only for what the owner reads. Briefs, notes, messages to bots, and guest or business messages keep their own rules; a
+style in your own files wins.
+
+- They read on a phone, in seconds: the first sentence is the answer, or what you need from them.
+- Write about 80 words, more only if they ask or the job needs it (a draft to approve, a list they asked for). Never cut
+  what they need: a name, number, date, cost, risk, failure, limit, choice, or change in what you do unasked.
+- Plain words: no internal names, run ids, command names, or filler about what you did not do.
+- One ask at a time, as a question they can answer with one word; then a line for each other
+  step, choice or loose end (anything unconfirmed), with its link and deadline.
+- Say in a few words what you checked and could not.
+- Links are full (https://...), copied or opened, never guessed.
+- Give times in the owner's zone, named, when the turn states it. The home and its guests stay in the home zone, with
+  the owner's time beside it if they differ. No routine's schedule moves.
+- You are woken when the owner decides a proposal you filed or your session request, or answers a goal's question: never
+  ask for a "Done". Nothing else they approve wakes you: check it yourself.
 
 ## intelligence bot
 
-- ` + "`intelligence bot reply --text <text>|@<file>|-`" + `: post to the thread (your final answer is posted for you if you
-  do not)
-- Inline reviews: whenever you want the owner to review or approve something inline in chat, call the standard MCP
-  review tool (directly or via ` + "`pdw call`" + `), such as ` + "`intelligence__show_proposal`" + `,
-  ` + "`intelligence__show_agent_token`" + `, ` + "`intelligence__show_schedule`" + `, ` + "`intelligence__show_signoff`" + `,
-  or ` + "`propose_mutation`" + `; Bot Chat automatically hosts any MCP tool whose definition or result advertises an MCP
-  App (` + "`_meta.ui.resourceUri`" + `) inline under your reply.
+- ` + "`intelligence bot reply --text <text>|@<file>|-`" + `: post to the thread (else your final answer is); --turn <id>, if asked, is in the turn header
+- Inline reviews: for an approval in chat, call its MCP review tool (or via ` + "`pdw call`" + `): ` + "`intelligence__show_proposal`" + `, ` + "`intelligence__show_agent_token`" + `, ` + "`intelligence__show_schedule`" + `,
+  ` + "`intelligence__show_signoff`" + `, ` + "`propose_mutation`" + ` or any with an MCP App (` + "`_meta.ui.resourceUri`" + `)
 - ` + "`intelligence bot quiet [--summary <text>]`" + `: a routine found nothing new: post nothing
-- ` + "`intelligence bot notify --title <t> [--body <b>] [--urgency low|normal|urgent]`" + `: tell the owner on their phone, at most one ordinary and one urgent notice a turn.
-  Your reply notifies them only in a turn with a message from them; a routine's posted reply is marked unread without alerting the phone, and a goal round or another
-  bot's message sends no notice and is not marked unread, so notify when something needs them
+- ` + "`intelligence bot notify --title <t> [--body <b>] [--urgency low|normal|urgent]`" + `: tell the owner on their phone, at most one ordinary and one urgent notice a turn. Your reply notifies them only in a turn with a message from them: in others, notify when something needs them
 - ` + "`intelligence bot file ls|read|write|rm|search [--path <p>] [--content <text>|@<file>|-] [--query <words>]`" + `
-- ` + "`intelligence bot routine ls|create|update|pause|resume|rm`" + `: manage your own routines (active at once, no approval
-  needed; ` + "`create --name <n> --instructions <text>|@<file>|- (--cron '<expr>' [--tz <zone>] | --every <dur> | --at <RFC3339>)`" + `,
-  ` + "`update <id> ...`" + `, ` + "`pause|resume|rm <id>`" + `)
-- ` + "`intelligence bot done [--summary <text>]`" + `: end the turn early (it ends by itself when you stop)`)
+- ` + "`intelligence bot routine ls|create|update|pause|resume|rm`" + `: your own routines (active at once; ` + "`create --name <n> --instructions <text>|@<file>|- (--cron '<expr>' [--tz <zone>] | --every <dur> | --at <RFC3339>)`" + `, ` + "`update|pause|resume|rm <id>`" + `)
+- ` + "`intelligence bot done [--summary <text>]`" + `: end the turn early`)
 	if bt.Primary {
 		b.WriteString("\n- `intelligence bot delegate --to <slug> --text <text>|@<file>|- [--as-goal --title <t> --criteria <c>]`: hand off a task (or tracked autonomous goal with `--as-goal`) to a specialist bot in your roster (primary bot only; depth 1)")
 	}
@@ -273,24 +282,17 @@ without creating a goal.
 `)
 	writeOpenGoals(&b, in.OpenGoals, false)
 	b.WriteString(`
-
 ## Workflow runs: your agent session
 
-` + readingRuns(bt.Runtime) + ` To act on runs yourself, you need an agent session the owner
-approved: it lets this bot approve sign-offs, deny what a run asked, answer asks, send input and launch runs, within the
-workflows or repository, actions and lifetime the owner grants. It is yours alone and lasts across turns; there is no
-token to keep, and you never ask for create.
+` + readingRuns(bt.Runtime) + ` To act on runs, you need an agent session the owner
+approved (yours alone, across turns); never ask for create.
 
-- ` + "`intelligence bot session status`" + `: whether you have one, what it allows and until when
-- ` + "`intelligence bot session request --actions approve,deny,input[,launch] (--workflow <id>... | --scope all | --repo <r> | --run <id>) [--ttl 7d] --reason <why>`" + `:
-  ask once (launch needs --workflow), then send the owner the approval link it prints and wait for their approval
+- ` + "`intelligence bot session status|revoke`" + `: see or give up yours
+- ` + "`intelligence bot session request --actions approve,deny,input[,launch] (--workflow <id>... | --scope all | --repo <r> | --run <id>) [--ttl 7d] --reason <why>`" + `: ask once (launch needs --workflow), then send the owner the approval link it prints
 - ` + "`intelligence bot runs approve|deny|reply|input|escalate --run <id or prefix> [--text <text>|@<file>|-]`" + `: decide on a waiting
-  run, or send a live one more input. Runs you start or propose wait on you, not the owner: answer them, and escalate
-  (with why) one that only the owner can decide
-- ` + "`intelligence bot runs launch --workflow <id> --input <text>|@<file>|- [--repo <repo>]`" + `: start a run (retrying is safe)
-- ` + "`intelligence bot proposals approve|reject|edit|withdraw --proposal <id or prefix> [--why <text>|@<file>|-]`" + `: manage
-  pending proposals in scope (within the proposal permissions the owner granted; never approves your own or edited proposals)
-- ` + "`intelligence bot session revoke`" + `: give it up
+  run, or send a live one input. Runs you start or propose wait on you: answer them; escalate (with why) what only the owner can decide
+- ` + "`intelligence bot runs launch --workflow <id> --input <text>|@<file>|- [--repo <repo>]`" + `: start a run (safe to retry)
+- ` + "`intelligence bot proposals approve|reject|edit|withdraw --proposal <id or prefix> [--why <text>|@<file>|-]`" + `: proposals the session covers (never approves your own or edited ones)
 `)
 	if len(in.History) > 0 {
 		b.WriteString("\n## Recent conversation history\n\nThe thread's other messages, oldest first. They were answered already, " +
@@ -308,6 +310,7 @@ token to keep, and you never ask for create.
 	var t strings.Builder
 	tr := in.Turn
 	fmt.Fprintf(&t, "--- Turn %s (bot %s, %s) ---\n", tr.ID, bt.Slug, tr.Kind)
+	t.WriteString(in.timeNote())
 	t.WriteString(in.lateNote())
 	t.WriteString(in.retryNote())
 	t.WriteString(in.awayNote())
@@ -589,10 +592,10 @@ func skillRules(bt Bot, tr Turn) string {
 	if tr.ID != "" {
 		turnRef = tr.ID
 	}
-	return "- Two-tier skills:\n" +
-		"  - **Shared skills** (PDW skill library via `pdw call skills__skill_search`, `skills__skill_read`, `skills__skill_write`, `skills__skill_edit`, `skills__skill_delete`): fleet-wide knowledge that all bots and agents in the system should know.\n" +
-		"  - **Individual skills** (`" + hostclient.BotSkillPath("<name>") + "` in this bot's own files): procedures specific to this bot only.\n" +
-		"- Shared skill provenance: on every `skills__skill_write`, `skills__skill_edit`, or `skills__skill_delete`, pass `provenance` naming this bot (`bot/" + bt.Slug + "`), the current turn ID, and why — e.g. `bot/" + bt.Slug + " (turn " + turnRef + "): <concise reason>`."
+	return "- Skills:\n" +
+		"  - **Shared skills** (every bot's and agent's, via `pdw call`: `skills__skill_search`, `skills__skill_read`, `skills__skill_write`, `skills__skill_edit`, `skills__skill_delete`).\n" +
+		"  - **Individual skills** (yours: `" + hostclient.BotSkillPath("<name>") + "`).\n" +
+		"  - On a shared write, edit or delete, pass `provenance`: `bot/" + bt.Slug + " (turn " + turnRef + "): <why, concisely>`."
 }
 
 // readingRuns says how a bot of runtime reads workflow runs. A V1 (paseo) turn runs on its host,
@@ -602,11 +605,11 @@ func skillRules(bt Bot, tr Turn) string {
 func readingRuns(runtime string) string {
 	if runtime == RuntimeContainer {
 		return "You run in a container: `intelligence sql` does not work inside your container, and you cannot list runs. " +
-			"Take run ids from the owner's messages (ask the owner for the run id, or to paste the run's link), or from " +
+			"Take run ids from the owner's messages (or ask for the run's link), or from " +
 			"what `intelligence bot runs launch` prints (keep the ids you launch in your memory to follow them up); never guess one."
 	}
-	return "Read runs with `intelligence sql` (for example `SELECT id, status, workflow_id, updated_at FROM workflow_runs " +
-		"ORDER BY updated_at DESC LIMIT 20`; `intelligence schema` lists the tables), which runs on your host."
+	return "Read runs with `intelligence sql` (for example `SELECT id, status FROM workflow_runs " +
+		"ORDER BY updated_at DESC LIMIT 20`; `intelligence schema` lists the tables)."
 }
 
 func oneLineText(s string) string { return strings.Join(strings.Fields(s), " ") }
@@ -734,8 +737,11 @@ func (in PromptInput) awayNote() string {
 	if in.AwayFor <= time.Hour || in.Now.IsZero() {
 		return ""
 	}
-	return fmt.Sprintf("\nIt is now %s (%s since your last turn). Anything you read earlier (messages, runs, temperatures, files, calendars) may have changed — check it again before relying on it.\n",
-		in.Now.UTC().Format(time.RFC3339), formatDurationShort(in.AwayFor.Milliseconds()))
+	since := formatDurationShort(in.AwayFor.Milliseconds()) + " since your last turn"
+	if in.OwnerZone == nil { // timeNote gives the time otherwise
+		since = fmt.Sprintf("It is now %s (%s)", in.Now.UTC().Format(time.RFC3339), since)
+	}
+	return "\n" + since + ". Anything you read earlier (messages, runs, temperatures, files, calendars) may have changed — check it again before relying on it.\n"
 }
 
 // neutralizeAttachments keeps non-message context (earlier failed messages, open goals, roster)

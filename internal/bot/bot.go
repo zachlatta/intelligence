@@ -919,6 +919,7 @@ type NewMessage struct {
 	ClientID       string // the sending client's own id for it (Post)
 	GoalID         string // the goal of its thread whose question it answers
 	NotAnswer      bool   // it answers none, though one waits there
+	TimeZone       string // the IANA zone the owner sent it from, when their page says
 }
 
 // Post is PostMessage for a client that may try again, or that answers a goal. When the bot already
@@ -988,6 +989,9 @@ func (s *Store) Post(ctx context.Context, account int64, actor Actor, ref string
 			return err
 		}
 		if actor.Origin == OriginOwner {
+			if err := reportZone(ctx, tx, account, in.TimeZone, s.now()); err != nil {
+				return err
+			}
 			if msg, handled, err := s.handleGoalSlashCommand(ctx, tx, account, b, thread, actor, text, s.now()); handled {
 				out = msg
 				if err != nil {

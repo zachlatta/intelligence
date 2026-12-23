@@ -354,6 +354,7 @@ export interface BotMessageRequest {
   clientMessageId?: string;
   goalId?: string;
   notAnswer?: boolean;
+  timeZone?: string;
 }
 
 export interface BotFileRequest {

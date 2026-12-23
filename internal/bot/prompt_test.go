@@ -73,13 +73,59 @@ func TestPromptKeepsSkillsOutOfRepliesAndQuickMessagesLight(t *testing.T) {
 		Bot:  Bot{ID: "11111111-2222-4333-8444-555555555555", Slug: "example-bot", Name: "Example Manager"},
 		Turn: Turn{ID: "66666666-7777-4888-9999-000000000000", Kind: "message"},
 	})
-	for _, want := range []string{"start-here", "never print, quote or dump", "raw JSON", "quick ping", "one or two short\n  sentences"} {
-		if !strings.Contains(system, want) {
+	for _, want := range []string{"start-here", "never print, quote or dump", "raw JSON", "quick ping", "one or two short sentences"} {
+		if !strings.Contains(strings.Join(strings.Fields(system), " "), want) {
 			t.Errorf("the bot prompt lacks %q", want)
 		}
 	}
 	if strings.Contains(strings.ToLower(system), "print its whole output") {
 		t.Error("the bot prompt tells it to print a skill")
+	}
+}
+
+// The prompt says how to write to the owner: what comes first, how long, one ask, links that open,
+// and which decisions reach the bot by themselves. It is for what the owner reads only.
+func TestPromptSaysHowToWriteToTheOwner(t *testing.T) {
+	t.Parallel()
+	for _, runtime := range []string{RuntimePaseo, RuntimeContainer} {
+		system, _ := BuildPrompt(PromptInput{Bot: Bot{ID: "11111111-2222-4333-8444-555555555555", Slug: "example-bot", Name: "Example Manager", Runtime: runtime}})
+		_, rest, ok := strings.Cut(system, "\n## Writing to the owner\n")
+		section, _, end := strings.Cut(rest, "\n## ")
+		if !ok || !end {
+			t.Fatalf("%s: no section on writing to the owner", runtime)
+		}
+		for _, want := range []string{
+			"first sentence", "about 80 words", "a draft to approve", "a list they asked for", "run ids", "command names",
+			"One ask at a time", "one word", "what you checked", "https://", "did not do",
+			"guest", "keep their own rules", "your own files",
+			"home zone", "routine",
+			"\"Done\"", "a proposal you filed", "session request", "a goal's question", "Nothing else",
+		} {
+			if !strings.Contains(strings.Join(strings.Fields(section), " "), want) {
+				t.Errorf("%s: the section lacks %q:\n%s", runtime, want, section)
+			}
+		}
+	}
+}
+
+// The shared rules reach every new session, so they do not grow: something new replaces something.
+// These were their sizes before the section on writing to the owner.
+func TestSharedRulesDoNotGrow(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		bot         Bot
+		bytes, most int
+	}{
+		"paseo":         {Bot{Runtime: RuntimePaseo}, 6829, 988},
+		"several turns": {Bot{Runtime: RuntimePaseo, MaxTurns: 3}, 7337, 1082},
+		"primary":       {Bot{Runtime: RuntimePaseo, Primary: true}, 7440, 1089},
+		"container":     {Bot{Runtime: RuntimeContainer}, 6950, 1019},
+	} {
+		c.bot.ID, c.bot.Slug, c.bot.Name = "bot-id", "bot-slug", "Bot"
+		system, _ := BuildPrompt(PromptInput{Bot: c.bot})
+		if words := len(strings.Fields(system)); len(system) > c.bytes || words > c.most {
+			t.Errorf("%s: %d bytes and %d words, want at most %d and %d", name, len(system), words, c.bytes, c.most)
+		}
 	}
 }
 
@@ -128,7 +174,7 @@ func TestPromptRequiresFactoryTasksForExecution(t *testing.T) {
 			"verify that proof yourself before reporting done",
 			"approvals still apply",
 		} {
-			if !strings.Contains(system, want) {
+			if !strings.Contains(strings.Join(strings.Fields(system), " "), want) {
 				t.Errorf("runtime %s: prompt lacks %q", runtime, want)
 			}
 		}

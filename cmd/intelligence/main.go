@@ -198,7 +198,7 @@ type serverSettings struct {
 	// PDW_NOTIFY_KEY (a PDW agent token, which reaches its notify tool) sends a phone notification
 	// through PDW when a host of PDW_INTELLIGENCE_ACCOUNT's stops reporting, and when it reports
 	// again; unset, the alert goes only to the notification feed, Web Push and the banner.
-	// NOTIFY_TIME_ZONE is the zone its times are given in, default America/New_York.
+	// NOTIFY_TIME_ZONE is the zone its times are given in, and the home zone in bots' prompts; default America/New_York.
 	PDWNotifyKey      string
 	NotifyLocation    *time.Location
 	VoiceMemoInterval time.Duration // VOICE_MEMO_POLL_INTERVAL, default 1s

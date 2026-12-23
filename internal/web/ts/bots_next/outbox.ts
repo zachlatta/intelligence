@@ -42,6 +42,12 @@ export function withFiles(text: string, files: Pick<SendFile, "isImage" | "refer
   return `${text ? `${text}\n\n` : ""}${heading}\n${files.map((f) => f.reference).join("\n")}`;
 }
 
+/** sentFrom is the time zone this device is in, so bots give the owner times in it. */
+function sentFrom(): Pick<BotMessageRequest, "timeZone"> {
+  const { timeZone } = Intl.DateTimeFormat().resolvedOptions();
+  return timeZone ? { timeZone } : {};
+}
+
 function problem(err: unknown): string {
   if (err instanceof Error) {
     if (err.name === "TimeoutError" || err.name === "AbortError") return "No answer from the server.";
@@ -167,7 +173,7 @@ export class Outbox {
         body = withFiles(m.text, files);
         this.patch(clientId, { body, status: "sending" });
       }
-      const got = await (this.deps.post ?? postMessage)(m.botId, { text: body, threadId: m.threadId, clientMessageId: clientId, ...(m.goalId && { goalId: m.goalId }), ...(m.notAnswer && { notAnswer: true }) });
+      const got = await (this.deps.post ?? postMessage)(m.botId, { text: body, threadId: m.threadId, clientMessageId: clientId, ...(m.goalId && { goalId: m.goalId }), ...(m.notAnswer && { notAnswer: true }), ...sentFrom() });
       if (!this.get(clientId)) return;
       this.patch(clientId, { status: "sent", serverId: got.id });
       const sent = this.get(clientId);

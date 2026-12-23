@@ -339,6 +339,9 @@ type Engine struct {
 	Changes Subscriber
 	// GateTestWait is how long TestGate waits for the host (DefaultGateTestWait when 0).
 	GateTestWait time.Duration
+	// HomeZone is the zone of the owner's home and its guests (NOTIFY_TIME_ZONE), which a turn's
+	// prompt gives beside the owner's own when the two differ; nil: it gives the owner's alone.
+	HomeZone *time.Location
 
 	kick chan struct{}
 
@@ -630,7 +633,10 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 		if !ownFolder && b.Runtime == RuntimePaseo && mainBusy {
 			return nil, waitsItsTurnTx(ctx, tx, t.ID)
 		}
-		in := PromptInput{Bot: b, Turn: t, Files: map[string]string{}, GateSum: gateSum, GateData: gateData, Scheduled: scheduled, Now: now}
+		in := PromptInput{Bot: b, Turn: t, Files: map[string]string{}, GateSum: gateSum, GateData: gateData, Scheduled: scheduled, Now: now, HomeZone: e.HomeZone}
+		if in.OwnerZone, err = ownerZone(ctx, tx, account); err != nil {
+			return nil, err
+		}
 		if in.Others, err = otherTurns(ctx, tx, b.ID, t.ID); err != nil {
 			return nil, err
 		}

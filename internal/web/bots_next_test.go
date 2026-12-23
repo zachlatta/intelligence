@@ -397,3 +397,19 @@ func TestBotsNextMovedToBots(t *testing.T) {
 		t.Errorf("signed out = %d %s", rec.Code, rec.Header().Get("Location"))
 	}
 }
+
+// A message may say the time zone its page is in; the account's last one is read with SQL.
+func TestBotMessageReportsTheOwnersTimeZone(t *testing.T) {
+	t.Parallel()
+	h, _ := dbServer(t)
+	seedBotPages(t, h)
+	for _, body := range []string{`{"text":"Hello","timeZone":"Europe/Berlin"}`, `{"text":"Again","timeZone":"Nowhere/AtAll"}`, `{"text":"And again"}`} {
+		if rec := call(t, h, http.MethodPost, "/api/bots/chief/messages", body, sameOriginFetch); rec.Code != http.StatusCreated {
+			t.Fatalf("%s = %d %s", body, rec.Code, rec.Body)
+		}
+	}
+	code, r := sqlPost(t, h, q("SELECT time_zone, reported_at IS NOT NULL FROM owner_time_zones"))
+	if code != http.StatusOK || len(r.Rows) != 1 || r.Rows[0][0] != "Europe/Berlin" || r.Rows[0][1] != true {
+		t.Fatalf("owner_time_zones = %d %+v", code, r)
+	}
+}
