@@ -97,6 +97,9 @@ func (e *Engine) TellAskers(ctx context.Context) error {
 			failures = append(failures, fmt.Errorf("tell the asker of %s: %w", r.ID, err))
 		}
 	}
+	if err := e.tellNotNowAdvice(ctx); err != nil {
+		failures = append(failures, err)
+	}
 	return errors.Join(failures...)
 }
 
@@ -217,4 +220,164 @@ func (a decidedAsk) text() string {
 	}
 	b.WriteString(" This message is from Intelligence, so Zach need not write to you: do not ask Zach to confirm it.")
 	return b.String()
+}
+
+type untoldNotNowAdvice struct {
+	entryID     string
+	proposal    bool
+	reqID       string
+	account     int64
+	advisorName string
+	what        string
+	reason      string
+	host, agent string
+	bot, turn   string
+}
+
+func (a untoldNotNowAdvice) text() string {
+	var b strings.Builder
+	who := clipRunes(oneLine(a.advisorName), 100)
+	if who == "" {
+		who = "The primary bot"
+	}
+	what := clipRunes(oneLine(a.what), 300)
+	reason := clipRunes(oneLine(a.reason), 200)
+	if a.proposal {
+		fmt.Fprintf(&b, "%s advised \"not now\" on your proposal %s (%s): %s", who, a.reqID, what, reason)
+	} else {
+		fmt.Fprintf(&b, "%s advised \"not now\" on your request for an agent approval token, %s (%s): %s", who, a.reqID, what, reason)
+	}
+	fmt.Fprintf(&b, "\n\nThis is advice from %s, not Zach's decision: your request is still open and waiting for Zach. Do not stop or start work because of this advice, but you may fix or withdraw your request before Zach reviews it. This message is from Intelligence: do not ask Zach to confirm it.", who)
+	return b.String()
+}
+
+// tellNotNowAdvice tells whoever asked for an open proposal or permission request when the primary
+// bot advises "not now", once per advice entry, using the same delivery path as TellAskers.
+func (e *Engine) tellNotNowAdvice(ctx context.Context) error {
+	now := e.Now()
+	rows, err := e.p.Query(ctx, `SELECT pf.id::text
+		FROM workflow_prefill_entries pf
+		JOIN bots b ON b.id = pf.bot_id AND b.deleted_at IS NULL AND b.is_primary
+		WHERE pf.status = 'pending'
+		  AND pf.bot_id IS NOT NULL
+		  AND pf.recommendation = 'not_now'
+		  AND pf.asker_told_at IS NULL
+		  AND (
+		      (pf.target_kind = 'proposal' AND EXISTS (
+		          SELECT 1 FROM workflow_proposals p JOIN workflow_proposal_status s ON s.id = p.id
+		          WHERE p.id = pf.proposal_id AND p.status = 'pending' AND s.effective_status = 'pending' AND p.revision = pf.revision))
+		      OR (pf.target_kind = 'permission' AND pf.revision = 0 AND EXISTS (
+		          SELECT 1 FROM agent_approval_tokens t
+		          WHERE t.id = pf.token_id AND t.status = 'pending' AND t.request_expires_at > $1))
+		  )
+		ORDER BY pf.created_at ASC, pf.id ASC
+		LIMIT $2`, now, tellAskersMost)
+	if err != nil {
+		return err
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return err
+	}
+	var failures []error
+	for _, id := range ids {
+		if err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error { return e.tellNotNowAdviceTx(ctx, tx, id) }); err != nil {
+			failures = append(failures, fmt.Errorf("tell asker of not_now advice %s: %w", id, err))
+		}
+	}
+	return errors.Join(failures...)
+}
+
+func (e *Engine) tellNotNowAdviceTx(ctx context.Context, tx pgx.Tx, entryID string) error {
+	now := e.Now()
+	var locked bool
+	err := tx.QueryRow(ctx, `SELECT true FROM workflow_prefill_entries WHERE id = $1::uuid AND status = 'pending' AND asker_told_at IS NULL FOR UPDATE SKIP LOCKED`, entryID).Scan(&locked)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+
+	var a untoldNotNowAdvice
+	a.entryID = entryID
+	var advisorBotID string
+	var botID, turnID *string
+	err = tx.QueryRow(ctx, `SELECT pf.target_kind = 'proposal',
+			coalesce(pf.proposal_id, pf.token_id)::text,
+			pf.account_id,
+			pf.bot_id::text,
+			b.name,
+			CASE WHEN pf.target_kind = 'proposal' THEN p.summary ELSE t.reason END,
+			pf.note,
+			CASE WHEN pf.target_kind = 'proposal'
+				THEN CASE WHEN p.proposer LIKE 'host:%' THEN substr(p.proposer, 6) ELSE '' END
+				ELSE t.requested_host END,
+			CASE WHEN pf.target_kind = 'proposal' THEN p.filed_by_agent_id ELSE t.requested_agent_id END,
+			CASE WHEN pf.target_kind = 'proposal' THEN kp.bot_id::text ELSE coalesce(t.bot_id, kt.bot_id)::text END,
+			CASE WHEN pf.target_kind = 'proposal' THEN kp.turn_id::text ELSE coalesce(t.requested_bot_turn_id, kt.turn_id)::text END
+		FROM workflow_prefill_entries pf
+		JOIN bots b ON b.id = pf.bot_id AND b.deleted_at IS NULL AND b.is_primary
+		LEFT JOIN workflow_proposals p ON pf.target_kind = 'proposal' AND p.id = pf.proposal_id
+		LEFT JOIN workflow_proposal_status ps ON pf.target_kind = 'proposal' AND ps.id = pf.proposal_id
+		LEFT JOIN LATERAL asking_bot(p.account_id, p.owner_bot_id,
+			CASE WHEN p.proposer LIKE 'host:%' THEN substr(p.proposer, 6) END,
+			p.filed_by_agent_id, p.proposed_by, p.created_at) kp ON pf.target_kind = 'proposal'
+		LEFT JOIN agent_approval_tokens t ON pf.target_kind = 'permission' AND t.id = pf.token_id
+		LEFT JOIN LATERAL asking_bot(t.account_id, t.bot_id, t.requested_host, t.requested_agent_id, t.requested_agent_id, t.created_at) kt ON pf.target_kind = 'permission'
+		WHERE pf.id = $1::uuid
+		  AND pf.status = 'pending'
+		  AND pf.recommendation = 'not_now'
+		  AND pf.asker_told_at IS NULL
+		  AND ((pf.target_kind = 'proposal' AND p.status = 'pending' AND ps.effective_status = 'pending' AND p.revision = pf.revision)
+		       OR (pf.target_kind = 'permission' AND pf.revision = 0 AND t.status = 'pending' AND t.request_expires_at > $2))`, entryID, now).Scan(
+		&a.proposal, &a.reqID, &a.account, &advisorBotID, &a.advisorName, &a.what, &a.reason, &a.host, &a.agent, &botID, &turnID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if botID != nil {
+		a.bot = *botID
+	}
+	if turnID != nil {
+		a.turn = *turnID
+	}
+	switch {
+	case a.bot != "" && a.bot != advisorBotID:
+		if e.BotProposals == nil {
+			return nil
+		}
+		err = e.BotProposals.TellDecisionTx(ctx, tx, a.account, a.bot, a.turn, a.text())
+	case a.bot == "" && a.agent != "" && a.host != "":
+		err = e.tellAgentTextTx(ctx, tx, a.account, a.host, a.agent, a.reqID, a.text())
+	}
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `UPDATE workflow_prefill_entries SET asker_told_at = $2 WHERE id = $1::uuid`, entryID, now)
+	return err
+}
+
+func (e *Engine) tellAgentTextTx(ctx context.Context, tx pgx.Tx, account int64, host, agent, refID, text string) error {
+	var there bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM agents g WHERE g.host = $1 AND g.id = $2
+		AND g.host IN (SELECT k.host FROM host_keys k WHERE k.account_id = $3))`, host, agent, account).Scan(&there); err != nil || !there {
+		return err
+	}
+	args, err := json.Marshal(hostclient.AgentArgs{AgentID: agent, Text: text, Behavior: hostclient.Steer})
+	if err != nil {
+		return err
+	}
+	err = pgx.BeginFunc(ctx, tx, func(sp pgx.Tx) error {
+		_, err := fleet.EnqueueTx(ctx, sp, host, hostclient.SendMessageKind, args, tellAgentFor, e.Now())
+		return err
+	})
+	var refused *fleet.BadCommandError
+	if errors.As(err, &refused) || errors.Is(err, fleet.ErrUnknownHost) {
+		log.Printf("agent %s on %s not told of advice on %s: %v", agent, host, refID, err)
+		return nil
+	}
+	return err
 }

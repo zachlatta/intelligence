@@ -69,7 +69,7 @@ func normalizePrefill(r PrefillRequest) (PrefillRequest, error) {
 		Input:     strings.TrimSpace(r.Input),
 		Repo:      strings.TrimSpace(r.Repo),
 		Host:      strings.TrimSpace(r.Host),
-		Recommend: strings.ToLower(strings.TrimSpace(r.Recommend)),
+		Recommend: strings.ToLower(strings.Join(strings.Fields(strings.ReplaceAll(strings.TrimSpace(r.Recommend), "-", " ")), "_")),
 		Note:      strings.TrimSpace(r.Note),
 	}
 	switch {
@@ -122,8 +122,8 @@ func (e *Engine) recordPrefill(ctx context.Context, tx pgx.Tx, account int64, cr
 		if m.propOp != "run" && (f.Summary != "" || f.Input != "" || f.Repo != "" || f.Host != "") {
 			return PrefillResult{}, prefillBad("can only prefill summary/repo/host/brief edits on a pending workflow run proposal (use recommend and note for workflow definition proposals)")
 		}
-		if f.Recommend != "" && f.Recommend != "approve" && f.Recommend != "deny" {
-			return PrefillResult{}, prefillBad("for a pending proposal, recommend must be approve or deny")
+		if f.Recommend != "" && f.Recommend != "approve" && f.Recommend != "deny" && f.Recommend != "not_now" && f.Recommend != "look_first" {
+			return PrefillResult{}, prefillBad("for a pending proposal, recommend must be approve, deny, not_now or look_first")
 		}
 		d, v2 := Definition{}, false
 		if m.propOp == "run" {

@@ -292,24 +292,42 @@
             ELSE jsonb_build_object('name', p.proposed_state->'name',
               'description', p.proposed_state->'description', 'definition', p.proposed_state->'definition') END AS proposed_doc,
        coalesce(adv.bot_name, '') AS advice_bot_name,
-       coalesce(adv.verdict, '') AS advice_verdict,
-       coalesce(adv.reason, '') AS advice_reason,
+       coalesce(adv.recommendation, '') AS advice_verdict,
+       coalesce(adv.note, '') AS advice_reason,
+       coalesce(adv.about_self, false) AS advice_about_self,
        coalesce((SELECT b.is_primary FROM bots b WHERE b.id = k.bot_id AND b.deleted_at IS NULL), false) AS from_primary_bot
 FROM workflow_proposal_status p
 LEFT JOIN workflow_proposals wp ON wp.id = p.id
 LEFT JOIN LATERAL asking_bot(wp.account_id, wp.owner_bot_id, CASE WHEN wp.proposer LIKE 'host:%' THEN substr(wp.proposer, 6) END, wp.filed_by_agent_id, wp.proposed_by, wp.created_at) k ON true
-LEFT JOIN request_advice_current adv ON adv.request_kind = 'proposal' AND adv.request_id = p.id AND adv.revision = p.revision
+LEFT JOIN LATERAL (
+  SELECT b.name AS bot_name, pf.recommendation, pf.note,
+         coalesce(p.operation IN ('bot_update', 'bot_delete') AND p.bot_id = pf.bot_id, false) AS about_self
+  FROM workflow_prefill_entries pf
+  JOIN bots b ON b.id = pf.bot_id AND b.deleted_at IS NULL AND b.is_primary
+  WHERE pf.status = 'pending' AND pf.target_kind = 'proposal' AND pf.proposal_id = p.id AND pf.revision = p.revision
+    AND p.effective_status = 'pending'
+  ORDER BY pf.created_at DESC, pf.id DESC LIMIT 1
+) adv ON true
 LEFT JOIN workflows w ON w.id = p.workflow_id
 LEFT JOIN workflow_runs r ON r.id = p.started_run_id
 WHERE p.id = '$ID' LIMIT 1`;
   var PROPOSAL_STATUS_SQL = `SELECT /* mcp-app:proposal-status */ p.id, p.operation, p.revision, p.effective_status, p.reject_reason,
        p.decided_at, p.started_run_id, r.status AS run_status,
        coalesce(adv.bot_name, '') AS advice_bot_name,
-       coalesce(adv.verdict, '') AS advice_verdict,
-       coalesce(adv.reason, '') AS advice_reason,
+       coalesce(adv.recommendation, '') AS advice_verdict,
+       coalesce(adv.note, '') AS advice_reason,
+       coalesce(adv.about_self, false) AS advice_about_self,
        md5(coalesce(p.summary, '') || E'\x1F' || coalesce(p.input, '') || E'\x1F' || coalesce(p.host, '') || E'\x1F' || coalesce(p.repo, '') || E'\x1F' || coalesce(p.proposed_state::text, '')) AS content_hash
 FROM workflow_proposal_status p
-LEFT JOIN request_advice_current adv ON adv.request_kind = 'proposal' AND adv.request_id = p.id AND adv.revision = p.revision
+LEFT JOIN LATERAL (
+  SELECT b.name AS bot_name, pf.recommendation, pf.note,
+         coalesce(p.operation IN ('bot_update', 'bot_delete') AND p.bot_id = pf.bot_id, false) AS about_self
+  FROM workflow_prefill_entries pf
+  JOIN bots b ON b.id = pf.bot_id AND b.deleted_at IS NULL AND b.is_primary
+  WHERE pf.status = 'pending' AND pf.target_kind = 'proposal' AND pf.proposal_id = p.id AND pf.revision = p.revision
+    AND p.effective_status = 'pending'
+  ORDER BY pf.created_at DESC, pf.id DESC LIMIT 1
+) adv ON true
 LEFT JOIN workflow_runs r ON r.id = p.started_run_id
 WHERE p.id = '$ID' LIMIT 1`;
   var RUN_SQL = `SELECT /* mcp-app:run */ r.id, coalesce(nullif(r.task_summary, ''), r.title) AS title, r.host,
@@ -346,7 +364,7 @@ WHERE r.id = '$ID' LIMIT 1`;
 FROM workflow_prefills WHERE id = '$ID' LIMIT 1`;
   var PROPOSAL_PREFILL_SQL = `SELECT /* mcp-app:proposal-prefill */ id, target_kind, recommendation, note, summary, input,
        reply_text, repo, host, status, active, created_by
-FROM workflow_prefills WHERE proposal_id = '$ID' AND target_kind = 'proposal' AND active
+FROM workflow_prefills WHERE proposal_id = '$ID' AND target_kind = 'proposal' AND active AND source <> 'primary_bot'
 ORDER BY created_at DESC, id LIMIT 1`;
   var SCHEDULE_SQL = `SELECT /* mcp-app:schedule */ s.id, s.name, s.status, s.approved_at, w.name AS workflow_name,
        s.cron, s.timezone, s.every_seconds, s.run_at, s.host, s.repo, s.input, s.overlap, s.max_runs,
@@ -376,12 +394,19 @@ WHERE s.id = '$ID' LIMIT 1`;
                'runtime', w.workflow_runtime) ORDER BY lower(w.workflow_name), w.workflow_id), '[]'::jsonb)
          FROM agent_approval_token_workflows w WHERE w.token_id = t.id) AS workflows,
        coalesce(adv.bot_name, '') AS advice_bot_name,
-       coalesce(adv.verdict, '') AS advice_verdict,
-       coalesce(adv.reason, '') AS advice_reason,
+       coalesce(adv.recommendation, '') AS advice_verdict,
+       coalesce(adv.note, '') AS advice_reason,
        coalesce((SELECT b.is_primary FROM bots b WHERE b.id = k.bot_id AND b.deleted_at IS NULL), false) AS from_primary_bot
 FROM agent_approval_token_status t
 LEFT JOIN LATERAL asking_bot(t.account_id, t.bot_id, t.requested_host, t.requested_agent_id, t.requested_agent_id, t.created_at) k ON true
-LEFT JOIN request_advice_current adv ON adv.request_kind = 'permission' AND adv.request_id = t.id AND adv.revision = 0
+LEFT JOIN LATERAL (
+  SELECT b.name AS bot_name, pf.recommendation, pf.note
+  FROM workflow_prefill_entries pf
+  JOIN bots b ON b.id = pf.bot_id AND b.deleted_at IS NULL AND b.is_primary
+  WHERE pf.status = 'pending' AND pf.target_kind = 'permission' AND pf.token_id = t.id AND pf.revision = 0
+    AND t.effective_status = 'pending'
+  ORDER BY pf.created_at DESC, pf.id DESC LIMIT 1
+) adv ON true
 WHERE t.id = '$ID' LIMIT 1`;
   var AGENT_TOKEN_FIELDS = new Set([
     "account_id",
@@ -1805,12 +1830,14 @@ WHERE t.id = '$ID' LIMIT 1`;
     const verdict = hasStatusAdvice ? str(s.advice_verdict) : str(d.advice_verdict);
     const botName = hasStatusAdvice ? str(s.advice_bot_name) : str(d.advice_bot_name);
     const reason = hasStatusAdvice ? str(s.advice_reason) : str(d.advice_reason);
+    const aboutSelf = hasStatusAdvice ? s.advice_about_self === true || str(s.advice_about_self) === "true" : d.advice_about_self === true || str(d.advice_about_self) === "true";
     const label = adviceVerdictLabel(verdict);
     if (label && reason) {
       const p = el("p", "card-advice v-" + verdict);
       p.dataset.advice = "";
       p.dataset.adviceVerdict = verdict;
-      p.append(el("strong", "", (botName || "Primary bot") + ": " + label + "."), document.createTextNode(" " + reason));
+      const speaker = (botName || "Primary bot") + (aboutSelf ? ", about itself" : "");
+      p.append(el("strong", "", speaker + ": " + label + "."), document.createTextNode(" " + reason));
       return p;
     }
     if (d.from_primary_bot === true || str(d.from_primary_bot) === "true") {
@@ -1819,6 +1846,8 @@ WHERE t.id = '$ID' LIMIT 1`;
       p.dataset.adviceSelf = "";
       return p;
     }
+    if (state.prefill)
+      return null;
     const p = el("p", "card-advice muted", "No advice yet.");
     p.dataset.advice = "";
     p.dataset.advicePending = "";

@@ -224,10 +224,18 @@ type proposalView struct {
 	Dependents                                                                                                                         []dependencyItem
 	Prefill                                                                                                                            *prefillView
 	AdviceBotName, AdviceVerdict, AdviceReason                                                                                         string
+	AdviceAboutSelf                                                                                                                    bool
 	FromPrimaryBot                                                                                                                     bool
 }
 
 func (p proposalView) AdviceVerdictLabel() string { return bot.AdviceVerdictLabel(p.AdviceVerdict) }
+
+func (p proposalView) AdviceSpeaker() string {
+	if p.AdviceAboutSelf {
+		return p.AdviceBotName + ", about itself"
+	}
+	return p.AdviceBotName
+}
 
 type proposalEventView struct {
 	Kind, Actor, ActorAgentID, AgentTokenID, Reason string
@@ -386,12 +394,17 @@ func readProposalViews(ctx context.Context, v viewer, id, wid string) ([]proposa
  (SELECT t.created_at FROM mcp_tokens t WHERE 'mcp:' || t.id::text = p.proposer) AS token_created_at,p.input,coalesce(p.started_run_id::text,''),p.secret_slots,p.host,p.repo,
  p.revision,p.decided_by,coalesce(p.decided_agent_token_id::text,''),p.decided_agent_id,
  p.operation='run' AND EXISTS (SELECT 1 FROM hosts h WHERE h.name=p.host AND h.ephemeral),
- coalesce(adv.bot_name, ''), coalesce(adv.verdict, ''), coalesce(adv.reason, ''),
+ coalesce(adv.bot_name, ''), coalesce(adv.recommendation, ''), coalesce(adv.note, ''), coalesce(adv.about_self, false),
  coalesce((SELECT b.is_primary FROM bots b WHERE b.id = k.bot_id AND b.deleted_at IS NULL), false)
  FROM workflow_proposal_status p
  LEFT JOIN workflow_proposals wp ON wp.id = p.id
  LEFT JOIN LATERAL asking_bot(wp.account_id, wp.owner_bot_id, CASE WHEN wp.proposer LIKE 'host:%' THEN substr(wp.proposer, 6) END, wp.filed_by_agent_id, wp.proposed_by, wp.created_at) k ON true
- LEFT JOIN request_advice_current adv ON adv.request_kind = 'proposal' AND adv.request_id = p.id AND adv.revision = p.revision
+ LEFT JOIN LATERAL (
+   SELECT pf.bot_name, pf.recommendation, pf.note, pf.about_self
+   FROM workflow_prefills pf
+   WHERE pf.active AND pf.source = 'primary_bot' AND pf.target_kind = 'proposal' AND pf.proposal_id = p.id AND pf.revision = p.revision
+   ORDER BY pf.created_at DESC, pf.id DESC LIMIT 1
+ ) adv ON true
  WHERE ($1='' OR p.id::text=$1) AND ($2='' OR p.workflow_id::text=$2)
  ORDER BY (p.effective_status='pending') DESC,p.created_at DESC,p.id LIMIT 200`, id, wid)
 	if err != nil {
@@ -401,7 +414,7 @@ func readProposalViews(ctx context.Context, v viewer, id, wid string) ([]proposa
 		var p proposalView
 		var before, after, applied, undo, slotsJSON []byte
 		var onDevbox bool
-		err := row.Scan(&p.ID, &p.WorkflowID, &p.BotID, &p.BotSlug, &p.BotName, &p.Summary, &p.Operation, &p.Proposer, &p.ProposedBy, &p.RunID, &p.Status, &p.Reason, &p.RejectReason, &p.ReplacesID, &p.Created, &p.Expiry, &p.Decided, &p.Undone, &before, &after, &applied, &undo, &p.TokenCreated, &p.Input, &p.StartedRunID, &slotsJSON, &p.Host, &p.Repo, &p.Revision, &p.DecidedBy, &p.DecidedAgentTokenID, &p.DecidedAgentID, &onDevbox, &p.AdviceBotName, &p.AdviceVerdict, &p.AdviceReason, &p.FromPrimaryBot)
+		err := row.Scan(&p.ID, &p.WorkflowID, &p.BotID, &p.BotSlug, &p.BotName, &p.Summary, &p.Operation, &p.Proposer, &p.ProposedBy, &p.RunID, &p.Status, &p.Reason, &p.RejectReason, &p.ReplacesID, &p.Created, &p.Expiry, &p.Decided, &p.Undone, &before, &after, &applied, &undo, &p.TokenCreated, &p.Input, &p.StartedRunID, &slotsJSON, &p.Host, &p.Repo, &p.Revision, &p.DecidedBy, &p.DecidedAgentTokenID, &p.DecidedAgentID, &onDevbox, &p.AdviceBotName, &p.AdviceVerdict, &p.AdviceReason, &p.AdviceAboutSelf, &p.FromPrimaryBot)
 		if err != nil {
 			return p, err
 		}

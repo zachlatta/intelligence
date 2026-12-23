@@ -72,7 +72,7 @@ make the first line of --summary say in plain words what changes for the owner, 
 Inside a turn, with this host's key, for the turn this host runs and its own bot only (--turn defaults to
 the turn the bot's agent runs now: $INTELLIGENCE_BOT_DIR/.turns/$PASEO_AGENT_ID, else .turn there, else $INTELLIGENCE_BOT_TURN_ID):
   intelligence bot reply --turn <id> --text <text>|@<file>|-
-  intelligence bot advise --turn <id> --id <request-id> [--revision <n>] --verdict approve|not_now|look_first --reason <text>|@<file>|-   (primary bot only; not on its own requests; reason <= 120 chars)
+  intelligence bot advise --turn <id> --id <request-id> [--revision <n>] (--verdict approve|not_now|look_first --reason <text>|@<file>|- | --withdraw)   (primary bot only; not on its own requests; reason <= 120 chars)
   intelligence bot delegate --turn <id> --to <slug|id> --text <text>|@<file>|- [--as-goal] [--title <t>] [--criteria <c>] [--max-rounds <n>]   (primary bot only; depth 1)
   intelligence bot goal ls [--bot <slug>] [--status open|all]
   intelligence bot goal show <id-or-prefix> [--bot <slug>]
@@ -209,6 +209,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	scope, runRef, actions, reason, input, idem := str("scope"), str("run"), str("actions"), str("reason"), str("input"), str("idempotency-key")
 	verdict := str("verdict")
 	revision := fs.Int("revision", 0, "")
+	withdraw := fs.Bool("withdraw", false, "")
 	proposalID := str("proposal")
 	why, proposedState := str("why"), str("proposed-state")
 	clearRepo := fs.Bool("clear-repo", false, "")
@@ -594,9 +595,16 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		if !uuidRe.MatchString(strings.ToLower(reqID)) {
 			return usage(errors.New("advise needs --id <request-uuid>"))
 		}
+		if *withdraw {
+			return withKey("/advise", map[string]any{
+				"id":       strings.ToLower(reqID),
+				"revision": *revision,
+				"withdraw": true,
+			})
+		}
 		v := strings.TrimSpace(*verdict)
 		if v == "" {
-			return usage(errors.New("advise needs --verdict approve|not_now|look_first"))
+			return usage(errors.New("advise needs --verdict approve|not_now|look_first (or --withdraw)"))
 		}
 		rText, err := readText("--reason", *reason)
 		if err != nil || strings.TrimSpace(rText) == "" {

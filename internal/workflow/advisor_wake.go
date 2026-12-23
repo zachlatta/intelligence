@@ -46,8 +46,8 @@ func (e *Engine) WakePrimaryBotForAdvice(ctx context.Context) error {
 		            AND e.effective_status = 'pending'
 		            AND p.advisor_woken_revision < p.revision
 		            AND k.bot_id IS DISTINCT FROM b.id
-		            AND NOT EXISTS (SELECT 1 FROM request_advice_current a
-		                            WHERE a.request_kind = 'proposal' AND a.request_id = p.id AND a.revision = p.revision)
+		            AND NOT EXISTS (SELECT 1 FROM workflow_prefills a
+		                            WHERE a.active AND a.source = 'primary_bot' AND a.target_kind = 'proposal' AND a.proposal_id = p.id AND a.revision = p.revision)
 		      )
 		      OR EXISTS (
 		          SELECT 1
@@ -58,8 +58,8 @@ func (e *Engine) WakePrimaryBotForAdvice(ctx context.Context) error {
 		            AND t.request_expires_at > $1
 		            AND t.advisor_woken_at IS NULL
 		            AND k.bot_id IS DISTINCT FROM b.id
-		            AND NOT EXISTS (SELECT 1 FROM request_advice_current a
-		                            WHERE a.request_kind = 'permission' AND a.request_id = t.id AND a.revision = 0)
+		            AND NOT EXISTS (SELECT 1 FROM workflow_prefills a
+		                            WHERE a.active AND a.source = 'primary_bot' AND a.target_kind = 'permission' AND a.token_id = t.id AND a.revision = 0)
 		      )
 		  )`, now)
 	if err != nil {
@@ -108,8 +108,8 @@ func (e *Engine) wakePrimaryBotForAdviceTx(ctx context.Context, tx pgx.Tx, accou
 		  AND e.effective_status = 'pending'
 		  AND p.advisor_woken_revision < p.revision
 		  AND k.bot_id IS DISTINCT FROM $2::uuid
-		  AND NOT EXISTS (SELECT 1 FROM request_advice_current a
-		                  WHERE a.request_kind = 'proposal' AND a.request_id = p.id AND a.revision = p.revision)
+		  AND NOT EXISTS (SELECT 1 FROM workflow_prefills a
+		                  WHERE a.active AND a.source = 'primary_bot' AND a.target_kind = 'proposal' AND a.proposal_id = p.id AND a.revision = p.revision)
 		ORDER BY p.created_at ASC, p.id ASC
 		LIMIT $3
 		FOR UPDATE OF p SKIP LOCKED`, account, botID, adviseWakeMost)
@@ -147,8 +147,8 @@ func (e *Engine) wakePrimaryBotForAdviceTx(ctx context.Context, tx pgx.Tx, accou
 			  AND t.request_expires_at > $2
 			  AND t.advisor_woken_at IS NULL
 			  AND k.bot_id IS DISTINCT FROM $3::uuid
-			  AND NOT EXISTS (SELECT 1 FROM request_advice_current a
-			                  WHERE a.request_kind = 'permission' AND a.request_id = t.id AND a.revision = 0)
+			  AND NOT EXISTS (SELECT 1 FROM workflow_prefills a
+			                  WHERE a.active AND a.source = 'primary_bot' AND a.target_kind = 'permission' AND a.token_id = t.id AND a.revision = 0)
 			ORDER BY t.created_at ASC, t.id ASC
 			LIMIT $4
 			FOR UPDATE OF t SKIP LOCKED`, account, now, botID, rem)

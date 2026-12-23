@@ -20,16 +20,19 @@ const (
 	adviceThreadTitle = "Request advice"
 )
 
-// Advice is the primary bot's one-line opinion on an open proposal or permission request.
+// Advice is the primary bot's one-line opinion on an open proposal or permission request,
+// stored in workflow_prefill_entries so one request never holds two competing opinions.
 type Advice struct {
-	Kind      string    `json:"kind"`
 	ID        string    `json:"id"`
+	Kind      string    `json:"kind"`
+	RequestID string    `json:"requestId"`
 	Revision  int       `json:"revision"`
 	BotID     string    `json:"botId"`
 	BotName   string    `json:"botName"`
 	TurnID    string    `json:"turnId"`
 	Verdict   string    `json:"verdict"`
 	Reason    string    `json:"reason"`
+	AboutSelf bool      `json:"aboutSelf,omitempty"`
 	AdvisedAt time.Time `json:"advisedAt"`
 }
 
@@ -58,8 +61,65 @@ func AdviceVerdictLabel(verdict string) string {
 	}
 }
 
-// Advise records the primary bot's opinion on an open proposal or permission request pinned to revision.
-// Only the account's live primary bot may call it, never on its own requests.
+// resolveAdviceTarget validates that reqID is an open proposal or permission request in account
+// matching revision and not filed by primaryBotID. It returns (kind, aboutSelf, err).
+func resolveAdviceTarget(ctx context.Context, tx pgx.Tx, account int64, primaryBotID, reqID string, revision int, now time.Time) (string, bool, error) {
+	var propStatus, effStatus, propOp, targetBotID, askerBotID string
+	var curRev int
+	err := tx.QueryRow(ctx, `SELECT p.status, e.effective_status, p.operation, coalesce(p.bot_id::text, ''), p.revision, coalesce(k.bot_id::text, '')
+		FROM workflow_proposals p
+		JOIN workflow_proposal_status e ON e.id = p.id
+		LEFT JOIN LATERAL asking_bot(p.account_id, p.owner_bot_id,
+			CASE WHEN p.proposer LIKE 'host:%' THEN substr(p.proposer, 6) END,
+			p.filed_by_agent_id, p.proposed_by, p.created_at) k ON true
+		WHERE p.account_id = $1 AND p.id = $2::uuid
+		FOR UPDATE OF p`, account, reqID).Scan(&propStatus, &effStatus, &propOp, &targetBotID, &curRev, &askerBotID)
+	switch {
+	case err == nil:
+		if propStatus != "pending" || effStatus != "pending" {
+			return "", false, conflict("proposal is no longer open")
+		}
+		if revision != curRev {
+			return "", false, conflict("proposal changed (now revision %d, you advised on revision %d); read it again", curRev, revision)
+		}
+		if askerBotID == primaryBotID {
+			return "", false, forbidden("the primary bot cannot advise on its own request")
+		}
+		aboutSelf := (propOp == "bot_update" || propOp == "bot_delete") && targetBotID == primaryBotID
+		return "proposal", aboutSelf, nil
+	case errors.Is(err, pgx.ErrNoRows):
+		var tokStatus string
+		var notExpired bool
+		err = tx.QueryRow(ctx, `SELECT t.status, t.request_expires_at > $3, coalesce(k.bot_id::text, '')
+			FROM agent_approval_tokens t
+			LEFT JOIN LATERAL asking_bot(t.account_id, t.bot_id, t.requested_host, t.requested_agent_id, t.requested_agent_id, t.created_at) k ON true
+			WHERE t.account_id = $1 AND t.id = $2::uuid
+			FOR UPDATE OF t`, account, reqID, now).Scan(&tokStatus, &notExpired, &askerBotID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", false, ErrNotFound
+		}
+		if err != nil {
+			return "", false, err
+		}
+		if tokStatus != "pending" || !notExpired {
+			return "", false, conflict("request is no longer open")
+		}
+		if revision != 0 {
+			return "", false, conflict("permission request revision is 0, not %d", revision)
+		}
+		if askerBotID == primaryBotID {
+			return "", false, forbidden("the primary bot cannot advise on its own request")
+		}
+		return "permission", false, nil
+	default:
+		return "", false, err
+	}
+}
+
+// Advise records or replaces the primary bot's opinion on an open proposal or permission request
+// in workflow_prefill_entries, pinned to revision. Only the account's live primary bot may call
+// it, never on its own requests. Re-submitting identical advice (same revision, verdict, reason)
+// is an idempotent no-op so asker_told_at is preserved and the asker is not told twice.
 func (s *Store) Advise(ctx context.Context, account int64, host, turnID, reqID string, revision int, verdict, reason string) (Advice, error) {
 	reqID = strings.ToLower(strings.TrimSpace(reqID))
 	if !uuidRe.MatchString(reqID) {
@@ -92,87 +152,120 @@ func (s *Store) Advise(ctx context.Context, account int64, host, turnID, reqID s
 		if !b.Primary {
 			return forbidden("only the primary bot may give advice")
 		}
-
-		// Check workflow_proposals first.
-		var propStatus, effStatus, askerBotID string
-		var curRev int
-		err = tx.QueryRow(ctx, `SELECT p.status, e.effective_status, p.revision, coalesce(k.bot_id::text, '')
-			FROM workflow_proposals p
-			JOIN workflow_proposal_status e ON e.id = p.id
-			LEFT JOIN LATERAL asking_bot(p.account_id, p.owner_bot_id,
-				CASE WHEN p.proposer LIKE 'host:%' THEN substr(p.proposer, 6) END,
-				p.filed_by_agent_id, p.proposed_by, p.created_at) k ON true
-			WHERE p.account_id = $1 AND p.id = $2::uuid
-			FOR UPDATE OF p`, account, reqID).Scan(&propStatus, &effStatus, &curRev, &askerBotID)
-		kind := ""
-		switch {
-		case err == nil:
-			if propStatus != "pending" || effStatus != "pending" {
-				return conflict("proposal is no longer open")
-			}
-			if revision != curRev {
-				return conflict("proposal changed (now revision %d, you advised on revision %d); read it again", curRev, revision)
-			}
-			if askerBotID == b.ID {
-				return forbidden("the primary bot cannot advise on its own request")
-			}
-			kind = "proposal"
-		case errors.Is(err, pgx.ErrNoRows):
-			// Check agent_approval_tokens.
-			var tokStatus string
-			var notExpired bool
-			err = tx.QueryRow(ctx, `SELECT t.status, t.request_expires_at > $3, coalesce(k.bot_id::text, '')
-				FROM agent_approval_tokens t
-				LEFT JOIN LATERAL asking_bot(t.account_id, t.bot_id, t.requested_host, t.requested_agent_id, t.requested_agent_id, t.created_at) k ON true
-				WHERE t.account_id = $1 AND t.id = $2::uuid
-				FOR UPDATE OF t`, account, reqID, now).Scan(&tokStatus, &notExpired, &askerBotID)
-			if errors.Is(err, pgx.ErrNoRows) {
-				return ErrNotFound
-			}
-			if err != nil {
-				return err
-			}
-			if tokStatus != "pending" || !notExpired {
-				return conflict("request is no longer open")
-			}
-			if revision != 0 {
-				return conflict("permission request revision is 0, not %d", revision)
-			}
-			if askerBotID == b.ID {
-				return forbidden("the primary bot cannot advise on its own request")
-			}
-			kind = "permission"
-		default:
+		kind, aboutSelf, err := resolveAdviceTarget(ctx, tx, account, b.ID, reqID, revision, now)
+		if err != nil {
 			return err
 		}
 
-		if _, err := tx.Exec(ctx, `INSERT INTO request_advice
-				(request_kind, request_id, account_id, revision, bot_id, turn_id, verdict, reason, advised_at)
-			VALUES ($1, $2::uuid, $3, $4, $5::uuid, $6::uuid, $7, $8, $9)
-			ON CONFLICT (request_kind, request_id) DO UPDATE
-			SET revision = EXCLUDED.revision,
-			    bot_id = EXCLUDED.bot_id,
-			    turn_id = EXCLUDED.turn_id,
-			    verdict = EXCLUDED.verdict,
-			    reason = EXCLUDED.reason,
-			    advised_at = EXCLUDED.advised_at`,
-			kind, reqID, account, revision, b.ID, t.ID, normVerdict, cleanReason, now); err != nil {
+		// If the active pending entry is already identical advice from this primary bot, keep it
+		// in place (preserving asker_told_at so TellAskers does not notify the asker twice).
+		var existingID, existingVerdict, existingNote, existingBotID string
+		var existingRev int
+		var existingAt time.Time
+		col := "proposal_id"
+		if kind == "permission" {
+			col = "token_id"
+		}
+		err = tx.QueryRow(ctx, `SELECT id::text, recommendation, note, coalesce(bot_id::text, ''), revision, updated_at
+			FROM workflow_prefill_entries
+			WHERE account_id = $1 AND target_kind = $2 AND `+col+` = $3::uuid AND status = 'pending'
+			ORDER BY created_at DESC, id DESC LIMIT 1`, account, kind, reqID).Scan(
+			&existingID, &existingVerdict, &existingNote, &existingBotID, &existingRev, &existingAt)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		if err == nil && existingBotID == b.ID && existingRev == revision && existingVerdict == normVerdict && existingNote == cleanReason {
+			out = Advice{
+				ID:        existingID,
+				Kind:      kind,
+				RequestID: reqID,
+				Revision:  revision,
+				BotID:     b.ID,
+				BotName:   b.Name,
+				TurnID:    t.ID,
+				Verdict:   normVerdict,
+				Reason:    cleanReason,
+				AboutSelf: aboutSelf,
+				AdvisedAt: existingAt.UTC(),
+			}
+			return nil
+		}
+
+		// Supersede any prior pending prefill or advice on this request: one request never holds two opinions.
+		if _, err := tx.Exec(ctx, `UPDATE workflow_prefill_entries
+			SET status = 'superseded', updated_at = $4
+			WHERE account_id = $1 AND target_kind = $2 AND `+col+` = $3::uuid AND status = 'pending'`,
+			account, kind, reqID, now); err != nil {
+			return err
+		}
+
+		var propID, tokID *string
+		if kind == "proposal" {
+			propID = &reqID
+		} else {
+			tokID = &reqID
+		}
+		var newID string
+		if err := tx.QueryRow(ctx, `INSERT INTO workflow_prefill_entries
+				(account_id, proposal_id, token_id, run_id, target_kind, ask_event_id, recommendation, note, created_by, revision, bot_id, turn_id, status, created_at, updated_at)
+			VALUES ($1, $2::uuid, $3::uuid, NULL, $4, 0, $5, $6, $7, $8, $9::uuid, $10::uuid, 'pending', $11, $11)
+			RETURNING id::text`,
+			account, propID, tokID, kind, normVerdict, cleanReason, "bot:"+b.Slug, revision, b.ID, t.ID, now).Scan(&newID); err != nil {
 			return err
 		}
 		out = Advice{
+			ID:        newID,
 			Kind:      kind,
-			ID:        reqID,
+			RequestID: reqID,
 			Revision:  revision,
 			BotID:     b.ID,
 			BotName:   b.Name,
 			TurnID:    t.ID,
 			Verdict:   normVerdict,
 			Reason:    cleanReason,
+			AboutSelf: aboutSelf,
 			AdvisedAt: now.UTC(),
 		}
 		return publish(ctx, tx, account, b.ID)
 	})
 	return out, err
+}
+
+// WithdrawAdvice withdraws the primary bot's active advice on an open proposal or permission
+// request matching revision.
+func (s *Store) WithdrawAdvice(ctx context.Context, account int64, host, turnID, reqID string, revision int) error {
+	reqID = strings.ToLower(strings.TrimSpace(reqID))
+	if !uuidRe.MatchString(reqID) {
+		return bad("id must be a request UUID")
+	}
+	if revision < 0 {
+		return bad("revision must be 0 or greater")
+	}
+	_, err := s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
+		b, err := loadBot(ctx, tx, account, t.BotID, false)
+		if err != nil {
+			return err
+		}
+		if !b.Primary {
+			return forbidden("only the primary bot may withdraw advice")
+		}
+		kind, _, err := resolveAdviceTarget(ctx, tx, account, b.ID, reqID, revision, now)
+		if err != nil {
+			return err
+		}
+		col := "proposal_id"
+		if kind == "permission" {
+			col = "token_id"
+		}
+		if _, err := tx.Exec(ctx, `UPDATE workflow_prefill_entries
+			SET status = 'withdrawn', updated_at = $4
+			WHERE account_id = $1 AND target_kind = $2 AND `+col+` = $3::uuid AND status = 'pending' AND bot_id IS NOT NULL`,
+			account, kind, reqID, now); err != nil {
+			return err
+		}
+		return publish(ctx, tx, account, b.ID)
+	})
+	return err
 }
 
 // WakeAdviceTx queues (or steers) one system wake in the primary bot's dedicated "Request advice"

@@ -76,7 +76,7 @@ func readActivePrefill(ctx context.Context, pool *pgxpool.Pool, kind, id string)
 		pf.created_by, pf.source, pf.created_at,
 		coalesce(p.summary, ''), coalesce(p.input, ''), coalesce(p.repo, ''), coalesce(p.host, '')
 		FROM workflow_prefills pf LEFT JOIN workflow_proposals p ON p.id = pf.proposal_id AND pf.target_kind = 'proposal'
-		WHERE pf.active AND pf.target_kind = $1 AND pf.`+column+` = $2::uuid
+		WHERE pf.active AND pf.source <> 'primary_bot' AND pf.target_kind = $1 AND pf.`+column+` = $2::uuid
 		ORDER BY pf.created_at DESC, pf.id DESC LIMIT 1`, kind, id).Scan(
 		&p.ID, &p.Summary, &p.Input, &p.Repo, &p.Host, &p.ReplyText, &p.Recommendation, &p.Note,
 		&p.CreatedBy, &p.Source, &p.Created, &p.CurSummary, &p.CurInput, &p.CurRepo, &p.CurHost)

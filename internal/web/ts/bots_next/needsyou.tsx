@@ -142,10 +142,11 @@ function NeedAdvice({ need: n }: { need: Need }): ReactNode {
   const label = adviceVerdictLabel(n.adviceVerdict);
   if (label && n.adviceReason) {
     const border = n.adviceVerdict === "approve" ? "border-green" : n.adviceVerdict === "look_first" ? "border-orange" : "border-line-strong";
+    const speaker = n.adviceAboutSelf ? `${n.adviceBotName}, about itself` : n.adviceBotName;
     return (
       <span data-advice data-advice-verdict={n.adviceVerdict}
         className={cx("mt-0.5 block border-0 border-l-2 border-solid pl-2 text-[12.5px] leading-snug text-fg-2 wrap-anywhere", border)}>
-        <strong className="font-semibold text-fg">{n.adviceBotName}: {label}.</strong> {n.adviceReason}
+        <strong className="font-semibold text-fg">{speaker}: {label}.</strong> {n.adviceReason}
       </span>
     );
   }

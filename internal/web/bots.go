@@ -529,8 +529,9 @@ func (a *app) botTurnReply(acct accounts.Account, host string) http.HandlerFunc 
 	}
 }
 
-// botTurnAdvise: POST /api/bot-turns/{id}/advise {"id", "revision", "verdict", "reason"}:
-// 200 the recorded Advice. Primary bot only; refused on its own requests, closed requests, or stale revisions.
+// botTurnAdvise: POST /api/bot-turns/{id}/advise {"id", "revision", "verdict", "reason"} or
+// {"id", "revision", "withdraw": true}: 200 the recorded Advice (or {"withdrawn": true}).
+// Primary bot only; refused on its own requests, closed requests, or stale revisions.
 func (a *app) botTurnAdvise(acct accounts.Account, host string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -538,14 +539,26 @@ func (a *app) botTurnAdvise(acct accounts.Account, host string) http.HandlerFunc
 			Revision int    `json:"revision"`
 			Verdict  string `json:"verdict"`
 			Reason   string `json:"reason"`
+			Withdraw bool   `json:"withdraw"`
 		}
 		if !decodeBot(w, r, &req) {
+			return
+		}
+		if req.Withdraw {
+			if err := a.bots.WithdrawAdvice(r.Context(), acct.ID, host, r.PathValue("id"), req.ID, req.Revision); err != nil {
+				botAnswer(w, err)
+				return
+			}
+			botJSON(w, http.StatusOK, map[string]any{"withdrawn": true, "id": strings.ToLower(strings.TrimSpace(req.ID))})
 			return
 		}
 		adv, err := a.bots.Advise(r.Context(), acct.ID, host, r.PathValue("id"), req.ID, req.Revision, req.Verdict, req.Reason)
 		if err != nil {
 			botAnswer(w, err)
 			return
+		}
+		if adv.Verdict == bot.AdviceNotNow && a.wf != nil {
+			_ = a.wf.TellAskers(r.Context())
 		}
 		botJSON(w, http.StatusOK, adv)
 	}

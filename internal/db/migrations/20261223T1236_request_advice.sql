@@ -1,42 +1,66 @@
--- Primary bot advice on open approval requests (proposals and agent approval token permissions):
+-- Primary bot advice on open approval requests (proposals and agent approval token permissions),
+-- built directly on workflow_prefill_entries / workflow_prefills so one request never has two
+-- competing opinions:
 --
--- 1. request_advice holds the primary bot's latest one-line opinion (approve, not_now, look_first)
---    and plain-text reason (at most 120 characters) pinned to a request's revision.
--- 2. request_advice_current exposes only advice from the account's live primary bot that still
---    matches an open request's current revision; edited, expired or decided requests never match.
--- 3. workflow_proposals.advisor_woken_revision and agent_approval_tokens.advisor_woken_at track
---    which open requests the primary bot has already been woken to advise on, so a burst is
---    coalesced into one wake and a new revision wakes it again.
--- 4. needs_you adds the current advice columns and from_primary_bot at the end.
+-- 1. workflow_prefill_entries gains token_id (for permission requests), revision (pinned to
+--    workflow_proposals.revision; 0 for permissions), bot_id, turn_id, and asker_told_at (for
+--    telling the asker when primary-bot advice is not_now). target_kind gains 'permission',
+--    recommendation gains 'not_now' and 'look_first', and status gains 'withdrawn'.
+-- 2. workflow_prefills exposes active advice/prefills with source = 'primary_bot' for the live
+--    primary bot's advice (pinned to current revision and open status), plus about_self when the
+--    request changes the primary bot itself.
+-- 3. Triggers supersede pending primary-bot advice whenever a proposal is edited to a new revision
+--    or leaves pending status, or when a permission request leaves pending status.
+-- 4. workflow_proposals.advisor_woken_revision and agent_approval_tokens.advisor_woken_at track
+--    which open requests the primary bot has already been woken to advise on, coalescing bursts
+--    into one wake and re-waking on new revisions.
+-- 5. needs_you adds the current primary-bot advice columns (including advice_about_self) and
+--    from_primary_bot at the end.
 
-CREATE TABLE request_advice (
-    request_kind text NOT NULL CHECK (request_kind IN ('proposal', 'permission')),
-    request_id   uuid NOT NULL,
-    account_id   bigint NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
-    revision     integer NOT NULL DEFAULT 0 CHECK (revision >= 0),
-    bot_id       uuid NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
-    turn_id      uuid REFERENCES bot_turns(id) ON DELETE SET NULL,
-    verdict      text NOT NULL CHECK (verdict IN ('approve', 'not_now', 'look_first')),
-    reason       text NOT NULL CHECK (char_length(reason) BETWEEN 1 AND 120),
-    advised_at   timestamptz NOT NULL DEFAULT now(),
-    PRIMARY KEY (request_kind, request_id)
-);
+ALTER TABLE workflow_prefill_entries
+    ADD COLUMN token_id      uuid REFERENCES agent_approval_tokens(id) ON DELETE CASCADE,
+    ADD COLUMN revision      integer NOT NULL DEFAULT 0 CHECK (revision >= 0),
+    ADD COLUMN bot_id        uuid REFERENCES bots(id) ON DELETE CASCADE,
+    ADD COLUMN turn_id       uuid REFERENCES bot_turns(id) ON DELETE SET NULL,
+    ADD COLUMN asker_told_at timestamptz;
 
-CREATE INDEX request_advice_account ON request_advice (account_id, advised_at DESC);
+COMMENT ON COLUMN workflow_prefill_entries.token_id IS 'Agent approval token request targeted by a permission prefill or advice';
+COMMENT ON COLUMN workflow_prefill_entries.revision IS 'workflow_proposals.revision the advice was given on; 0 for permission requests or non-pinned prefills';
+COMMENT ON COLUMN workflow_prefill_entries.bot_id IS 'Primary bot that gave advice; NULL for MCP client or account prefills';
+COMMENT ON COLUMN workflow_prefill_entries.turn_id IS 'Bot turn during which primary-bot advice was recorded; NULL otherwise';
+COMMENT ON COLUMN workflow_prefill_entries.asker_told_at IS 'When the asker was told of not_now primary-bot advice, or settled that no one is to be told; NULL until then';
 
-COMMENT ON TABLE request_advice IS 'The primary bot''s one-line opinion on an open proposal or permission request, pinned to the revision it read';
-COMMENT ON COLUMN request_advice.request_kind IS 'Kind of request advised on: proposal (workflow_proposals) or permission (agent_approval_tokens)';
-COMMENT ON COLUMN request_advice.request_id IS 'workflow_proposals.id or agent_approval_tokens.id';
-COMMENT ON COLUMN request_advice.account_id IS 'Account that owns the request and bot';
-COMMENT ON COLUMN request_advice.revision IS 'workflow_proposals.revision the advice was given on; 0 for permission requests';
-COMMENT ON COLUMN request_advice.bot_id IS 'Primary bot that gave this advice';
-COMMENT ON COLUMN request_advice.turn_id IS 'Bot turn during which the advice was given';
-COMMENT ON COLUMN request_advice.verdict IS 'Suggested action: approve, not_now or look_first';
-COMMENT ON COLUMN request_advice.reason IS 'Plain-text one-line reason, at most 120 characters';
-COMMENT ON COLUMN request_advice.advised_at IS 'When the primary bot recorded this advice';
+ALTER TABLE workflow_prefill_entries DROP CONSTRAINT workflow_prefill_entries_target_kind_check;
+ALTER TABLE workflow_prefill_entries ADD CONSTRAINT workflow_prefill_entries_target_kind_check
+    CHECK (target_kind IN ('proposal', 'ask', 'permission'));
 
-ALTER TABLE request_advice ENABLE ROW LEVEL SECURITY;
-CREATE POLICY own_rows ON request_advice FOR SELECT
+ALTER TABLE workflow_prefill_entries DROP CONSTRAINT workflow_prefill_entries_target_check;
+ALTER TABLE workflow_prefill_entries ADD CONSTRAINT workflow_prefill_entries_target_check
+    CHECK (
+        (target_kind = 'proposal' AND proposal_id IS NOT NULL)
+        OR (target_kind = 'ask' AND (run_id IS NOT NULL OR proposal_id IS NOT NULL))
+        OR (target_kind = 'permission' AND token_id IS NOT NULL)
+    );
+
+ALTER TABLE workflow_prefill_entries DROP CONSTRAINT workflow_prefill_entries_recommendation_check;
+ALTER TABLE workflow_prefill_entries ADD CONSTRAINT workflow_prefill_entries_recommendation_check
+    CHECK (recommendation IN ('', 'approve', 'send_back', 'deny', 'answer', 'not_now', 'look_first'));
+
+ALTER TABLE workflow_prefill_entries DROP CONSTRAINT workflow_prefill_entries_status_check;
+ALTER TABLE workflow_prefill_entries ADD CONSTRAINT workflow_prefill_entries_status_check
+    CHECK (status IN ('pending', 'accepted', 'dismissed', 'superseded', 'withdrawn'));
+
+CREATE INDEX workflow_prefill_entries_token_lookup
+    ON workflow_prefill_entries (token_id, status, created_at DESC)
+    WHERE token_id IS NOT NULL;
+
+CREATE INDEX workflow_prefill_entries_untold_not_now
+    ON workflow_prefill_entries (created_at)
+    WHERE status = 'pending' AND bot_id IS NOT NULL AND recommendation = 'not_now' AND asker_told_at IS NULL;
+
+-- Fix pre-existing bare current_account_id() in policy if needed, or keep own_rows using scalar subquery.
+DROP POLICY IF EXISTS own_rows ON workflow_prefill_entries;
+CREATE POLICY own_rows ON workflow_prefill_entries FOR SELECT
     USING (account_id = (SELECT current_account_id()));
 
 ALTER TABLE workflow_proposals
@@ -53,56 +77,73 @@ UPDATE agent_approval_tokens SET advisor_woken_at = coalesce(decided_at, now()) 
 CREATE INDEX agent_approval_tokens_unwoken_advisor ON agent_approval_tokens (created_at)
     WHERE status = 'pending' AND advisor_woken_at IS NULL;
 
-CREATE VIEW request_advice_current WITH (security_invoker = true) AS
-SELECT a.request_kind,
-       a.request_id,
-       a.account_id,
-       a.revision,
-       a.bot_id,
-       b.name AS bot_name,
-       b.slug AS bot_slug,
-       a.turn_id,
-       a.verdict,
-       a.reason,
-       a.advised_at
-FROM request_advice a
-JOIN bots b ON b.id = a.bot_id AND b.deleted_at IS NULL AND b.is_primary
-WHERE (
-    a.request_kind = 'proposal'
-    AND EXISTS (
-        SELECT 1
-        FROM workflow_proposals p
-        JOIN workflow_proposal_status e ON e.id = p.id
-        WHERE p.id = a.request_id
-          AND p.account_id = a.account_id
-          AND p.status = 'pending'
-          AND e.effective_status = 'pending'
-          AND p.revision = a.revision
-    )
-) OR (
-    a.request_kind = 'permission'
-    AND a.revision = 0
-    AND EXISTS (
-        SELECT 1
-        FROM agent_approval_tokens t
-        WHERE t.id = a.request_id
-          AND t.account_id = a.account_id
-          AND t.status = 'pending'
-          AND t.request_expires_at > now()
-    )
-);
+CREATE OR REPLACE VIEW workflow_prefills WITH (security_invoker = true) AS
+SELECT pf.id,
+       pf.account_id,
+       pf.target_kind,
+       pf.proposal_id,
+       coalesce(pf.run_id, p.started_run_id) AS run_id,
+       pf.ask_event_id,
+       pf.summary,
+       pf.input,
+       pf.repo,
+       pf.host,
+       pf.reply_text,
+       pf.recommendation,
+       pf.note,
+       pf.created_by,
+       CASE
+           WHEN pf.bot_id IS NOT NULL THEN 'primary_bot'
+           WHEN pf.created_by LIKE 'mcp:%' THEN 'mcp'
+           ELSE 'account'
+       END AS source,
+       pf.status,
+       pf.created_at,
+       pf.updated_at,
+       pf.status = 'pending'
+           AND (pf.bot_id IS NULL OR (b.id IS NOT NULL AND b.deleted_at IS NULL AND b.is_primary))
+           AND CASE pf.target_kind
+               WHEN 'proposal' THEN coalesce(ps.effective_status = 'pending', false)
+                   AND (pf.bot_id IS NULL OR pf.revision = p.revision)
+               WHEN 'permission' THEN coalesce(t.status = 'pending' AND t.request_expires_at > now(), false)
+                   AND (pf.bot_id IS NULL OR pf.revision = 0)
+               ELSE coalesce(r.status IN ('waiting', 'parked_signoff')
+                   AND pf.ask_event_id = coalesce((SELECT max(e.id) FROM workflow_run_events e WHERE e.run_id = r.id AND e.kind = 'ask'), 0::bigint), false)
+           END AS active,
+       pf.token_id,
+       pf.revision,
+       pf.bot_id,
+       coalesce(b.name, '') AS bot_name,
+       pf.turn_id,
+       pf.asker_told_at,
+       coalesce(pf.bot_id IS NOT NULL AND pf.target_kind = 'proposal'
+           AND p.operation IN ('bot_update', 'bot_delete') AND p.bot_id = pf.bot_id, false) AS about_self
+FROM workflow_prefill_entries pf
+LEFT JOIN workflow_proposals p ON p.id = pf.proposal_id
+LEFT JOIN workflow_proposal_status ps ON ps.id = pf.proposal_id
+LEFT JOIN agent_approval_tokens t ON t.id = pf.token_id
+LEFT JOIN workflow_runs r ON r.id = coalesce(pf.run_id, p.started_run_id)
+LEFT JOIN bots b ON b.id = pf.bot_id;
 
-COMMENT ON VIEW request_advice_current IS 'Active advice from the account''s live primary bot on currently open proposals (matching revision) and pending permission requests; stale or decided advice is never returned';
+COMMENT ON VIEW workflow_prefills IS 'Suggested edits, drafted replies, and primary-bot one-line advice on pending proposals, permission requests, and waiting asks. source is primary_bot for the account''s live primary bot advice, mcp for MCP clients, or account. active is true only while pending and matching the open target (and current revision for primary-bot advice).';
+COMMENT ON COLUMN workflow_prefills.token_id IS 'Agent approval token targeted by a permission prefill or advice';
+COMMENT ON COLUMN workflow_prefills.revision IS 'Proposal revision the advice was given on; 0 for permissions or non-pinned prefills';
+COMMENT ON COLUMN workflow_prefills.bot_id IS 'Primary bot that gave advice; NULL for MCP client or account prefills';
+COMMENT ON COLUMN workflow_prefills.bot_name IS 'Display name of the primary bot that gave advice; empty otherwise';
+COMMENT ON COLUMN workflow_prefills.turn_id IS 'Bot turn during which primary-bot advice was recorded';
+COMMENT ON COLUMN workflow_prefills.asker_told_at IS 'When the asker was told of not_now primary-bot advice; NULL until then';
+COMMENT ON COLUMN workflow_prefills.about_self IS 'True when primary-bot advice is on a proposal that changes or archives the primary bot itself';
 
 CREATE OR REPLACE VIEW needs_you WITH (security_invoker = true) AS
 SELECT x.*,
        x.asked_at < now() - interval '7 days' AS older,
        coalesce(a.bot_name, '') AS advice_bot_name,
-       coalesce(a.verdict, '') AS advice_verdict,
-       coalesce(a.reason, '') AS advice_reason,
+       coalesce(a.recommendation, '') AS advice_verdict,
+       coalesce(a.note, '') AS advice_reason,
        coalesce(a.revision, 0) AS advice_revision,
-       a.advised_at AS advice_at,
-       coalesce((SELECT b.is_primary FROM bots b WHERE b.id = x.bot_id AND b.deleted_at IS NULL), false) AS from_primary_bot
+       a.updated_at AS advice_at,
+       coalesce((SELECT b.is_primary FROM bots b WHERE b.id = x.bot_id AND b.deleted_at IS NULL), false) AS from_primary_bot,
+       coalesce(a.about_self, false) AS advice_about_self
 FROM (
     SELECT 'goal'::text AS kind,
            g.id,
@@ -249,7 +290,17 @@ FROM (
       AND NOT EXISTS (SELECT 1 FROM bot_messages l LEFT JOIN bot_turns n ON n.id = l.turn_id
                       WHERE l.bot_id = t.bot_id AND l.id > m.id AND (l.thread_id = t.thread_id OR l.created_at > coalesce(t.finished_at, t.created_at)) AND l.role = 'user' AND l.origin_class = 'owner' AND n.status IS DISTINCT FROM 'canceled')
 ) x
-LEFT JOIN request_advice_current a ON a.request_kind = x.kind AND a.request_id = x.id AND a.revision = x.revision;
+LEFT JOIN LATERAL (
+    SELECT pf.bot_name, pf.recommendation, pf.note, pf.revision, pf.updated_at, pf.about_self
+    FROM workflow_prefills pf
+    WHERE pf.active
+      AND pf.source = 'primary_bot'
+      AND pf.target_kind = x.kind
+      AND ((x.kind = 'proposal' AND pf.proposal_id = x.id AND pf.revision = x.revision)
+           OR (x.kind = 'permission' AND pf.token_id = x.id AND pf.revision = 0))
+    ORDER BY pf.created_at DESC, pf.id DESC
+    LIMIT 1
+) a ON true;
 
 COMMENT ON COLUMN needs_you.advice_bot_name IS 'Name of the primary bot that gave current advice on this request; empty when none';
 COMMENT ON COLUMN needs_you.advice_verdict IS 'Primary bot''s current advice verdict (approve, not_now or look_first); empty when none';
@@ -257,14 +308,17 @@ COMMENT ON COLUMN needs_you.advice_reason IS 'Primary bot''s plain-text reason f
 COMMENT ON COLUMN needs_you.advice_revision IS 'Request revision the current advice was given on; 0 when none or for a permission request';
 COMMENT ON COLUMN needs_you.advice_at IS 'When the primary bot recorded its current advice; NULL when none';
 COMMENT ON COLUMN needs_you.from_primary_bot IS 'True when this row was asked by the account''s live primary bot itself (which cannot advise on its own requests)';
+COMMENT ON COLUMN needs_you.advice_about_self IS 'True when the primary bot''s current advice is on a proposal that changes or archives the primary bot itself';
 
 CREATE FUNCTION clear_proposal_request_advice() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-    DELETE FROM request_advice WHERE request_kind = 'proposal' AND request_id = NEW.id;
+    UPDATE workflow_prefill_entries
+       SET status = 'superseded', updated_at = now()
+     WHERE target_kind = 'proposal' AND proposal_id = NEW.id AND status = 'pending' AND bot_id IS NOT NULL;
     RETURN NULL;
 END;
 $$;
-COMMENT ON FUNCTION clear_proposal_request_advice() IS 'Drops request_advice when a workflow proposal is edited to a new revision or leaves pending status';
+COMMENT ON FUNCTION clear_proposal_request_advice() IS 'Supersedes pending primary-bot advice in workflow_prefill_entries when a workflow proposal is edited to a new revision or leaves pending status';
 
 CREATE TRIGGER workflow_proposals_clear_advice
     AFTER UPDATE OF status, revision ON workflow_proposals
@@ -274,15 +328,16 @@ CREATE TRIGGER workflow_proposals_clear_advice
 
 CREATE FUNCTION clear_permission_request_advice() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-    DELETE FROM request_advice WHERE request_kind = 'permission' AND request_id = NEW.id;
+    UPDATE workflow_prefill_entries
+       SET status = 'superseded', updated_at = now()
+     WHERE target_kind = 'permission' AND token_id = NEW.id AND status = 'pending' AND bot_id IS NOT NULL;
     RETURN NULL;
 END;
 $$;
-COMMENT ON FUNCTION clear_permission_request_advice() IS 'Drops request_advice when an agent approval token request leaves pending status';
+COMMENT ON FUNCTION clear_permission_request_advice() IS 'Supersedes pending primary-bot advice in workflow_prefill_entries when an agent approval token request leaves pending status';
 
 CREATE TRIGGER agent_approval_tokens_clear_advice
     AFTER UPDATE OF status ON agent_approval_tokens
     FOR EACH ROW
     WHEN (NEW.status <> 'pending')
     EXECUTE FUNCTION clear_permission_request_advice();
-

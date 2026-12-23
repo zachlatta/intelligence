@@ -1271,6 +1271,24 @@ describe("mcp review app", () => {
       const selfAdv = document.querySelector("[data-advice]") as HTMLElement | null;
       expect(selfAdv?.hasAttribute("data-advice-self")).toBe(true);
       expect(selfAdv?.textContent).toBe("Own request — no separate advice.");
+      host?.deliver({ jsonrpc: "2.0", id: 999, method: "ui/resource-teardown", params: {} });
+      await env?.cleanup();
+
+      // Advice on a request that changes the primary bot itself says "<Bot>, about itself: ..."
+      const h3 = start((sql) => {
+        if (sql.includes("workflow_prefills")) return { isError: false, structuredContent: { columns: [], rows: [] } };
+        return sqlResult({
+          id: PROPOSAL, operation: "bot_update", summary: "Let Chief chat while a goal runs", workflow_name: "Chief of Staff",
+          asker_name: "Gardener", effective_status: "pending", revision: 1,
+          advice_bot_name: "Chief of Staff", advice_verdict: "approve", advice_reason: "Lets me answer chat during goals.",
+          advice_about_self: true, from_primary_bot: false,
+        });
+      }, ORIGIN, {}, chatHost);
+      await settle();
+      h3.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}`, embedURL } } });
+      await settle();
+      const aboutAdv = document.querySelector("[data-advice]") as HTMLElement | null;
+      expect(aboutAdv?.textContent).toBe("Chief of Staff, about itself: Approve. Lets me answer chat during goals.");
     });
   });
 });

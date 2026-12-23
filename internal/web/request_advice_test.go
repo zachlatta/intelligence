@@ -81,10 +81,10 @@ func TestRequestAdviceAPIAndLifecycle(t *testing.T) {
 		t.Fatalf("permission advise = %d, want 200", res.StatusCode)
 	}
 
-	// Verify read-only SQL contract on request_advice_current and needs_you.
-	code, sqlRes := sqlPost(t, h, q(`SELECT request_kind, request_id::text, bot_name, verdict, reason, revision FROM request_advice_current ORDER BY request_kind`))
+	// Verify read-only SQL contract on workflow_prefills (source = 'primary_bot') and needs_you.
+	code, sqlRes := sqlPost(t, h, q(`SELECT target_kind, coalesce(proposal_id, token_id)::text, bot_name, recommendation, note, revision FROM workflow_prefills WHERE active AND source = 'primary_bot' ORDER BY target_kind`))
 	if code != http.StatusOK || len(sqlRes.Rows) != 2 {
-		t.Fatalf("request_advice_current = %d %+v", code, sqlRes.Rows)
+		t.Fatalf("workflow_prefills primary_bot = %d %+v", code, sqlRes.Rows)
 	}
 	if sqlRes.Rows[0][0] != "permission" || sqlRes.Rows[0][2] != "Chief of Staff" || sqlRes.Rows[0][3] != "look_first" {
 		t.Fatalf("permission advice row = %+v", sqlRes.Rows[0])
@@ -104,13 +104,10 @@ func TestRequestAdviceAPIAndLifecycle(t *testing.T) {
 		}
 	}
 
-	// Editing the proposal to revision 2 invalidates and clears the revision-1 advice!
+	// Editing the proposal to revision 2 invalidates and supersedes the revision-1 advice!
 	needsExec(t, d, `UPDATE workflow_proposals SET revision = 2, summary = 'Water the south greenhouse' WHERE id = $1::uuid`, propID)
-	if n := needsValue[int](t, d, `SELECT count(*) FROM request_advice WHERE request_kind = 'proposal' AND request_id = $1::uuid`, propID); n != 0 {
-		t.Fatalf("advice count after revision bump = %d, want 0", n)
-	}
-	if n := needsValue[int](t, d, `SELECT count(*) FROM request_advice_current WHERE request_kind = 'proposal' AND request_id = $1::uuid`, propID); n != 0 {
-		t.Fatalf("current advice count after revision bump = %d, want 0", n)
+	if n := needsValue[int](t, d, `SELECT count(*) FROM workflow_prefills WHERE active AND source = 'primary_bot' AND target_kind = 'proposal' AND proposal_id = $1::uuid`, propID); n != 0 {
+		t.Fatalf("active advice count after revision bump = %d, want 0", n)
 	}
 	// Advising on revision 1 is now refused (409), while revision 2 succeeds (200).
 	if res := advise(chiefTurn, map[string]any{"id": propID, "revision": 1, "verdict": "approve", "reason": "Old rev."}); res.StatusCode != http.StatusConflict {
@@ -120,15 +117,15 @@ func TestRequestAdviceAPIAndLifecycle(t *testing.T) {
 		t.Fatalf("rev 2 advise = %d, want 200", res.StatusCode)
 	}
 
-	// Deciding the proposal or permission clears its advice immediately.
+	// Deciding the proposal or permission supersedes its advice immediately.
 	if rec := call(t, h, http.MethodPost, "/api/workflow-proposals/"+propID+"/reject", `{"reason":"Not today"}`, sameOriginFetch); rec.Code != http.StatusOK {
 		t.Fatalf("reject proposal = %d %s", rec.Code, rec.Body)
 	}
 	if rec := call(t, h, http.MethodPost, "/api/agent-tokens/"+permID+"/deny", `{"note":"No need"}`, sameOriginFetch); rec.Code != http.StatusOK {
 		t.Fatalf("deny permission = %d %s", rec.Code, rec.Body)
 	}
-	if n := needsValue[int](t, d, `SELECT count(*) FROM request_advice_current`); n != 0 {
-		t.Fatalf("current advice after decisions = %d, want 0", n)
+	if n := needsValue[int](t, d, `SELECT count(*) FROM workflow_prefills WHERE active AND source = 'primary_bot'`); n != 0 {
+		t.Fatalf("active primary_bot advice after decisions = %d, want 0", n)
 	}
 	// Advising on a decided proposal is refused (409).
 	if res := advise(chiefTurn, map[string]any{"id": propID, "revision": 2, "verdict": "approve", "reason": "Already rejected."}); res.StatusCode != http.StatusConflict {
@@ -272,5 +269,126 @@ func TestRequestAdvicePagesRenderPlainTextAndStates(t *testing.T) {
 	}
 	if r := needOf(rows, propOwn); r == nil || !r.FromPrimaryBot || r.AdviceVerdict != "" {
 		t.Fatalf("needsYou own proposal row = %+v", r)
+	}
+}
+
+func TestRequestAdviceAddendumNotNowTellAskersAboutSelfPrefillAndWithdraw(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	sendReport(t, h, wfReport())
+	key := keyOf(t, h, "host-1")
+	wf := fixedWorkflow(t, h)
+
+	chief, chiefTurn := startedBotTurn(t, h, "chief")
+	needsExec(t, d, `UPDATE bots SET name = 'Chief of Staff', is_primary = true WHERE id = $1`, chief.ID)
+	gardener, _ := startedBotTurn(t, h, "gardener")
+	needsExec(t, d, `UPDATE bots SET name = 'Gardener' WHERE id = $1`, gardener.ID)
+	needsExec(t, d, `UPDATE bot_turns SET status = 'succeeded', finished_at = now() WHERE bot_id = $1`, gardener.ID)
+
+	// 1. TellAskers on not_now + replace without duplicate + re-tell on changed reason + withdraw.
+	propID := needsProposal(t, h, key, wf, "Water the east beds", map[string]any{"proposedBy": "bot:gardener"}, nil)
+	advise := func(turnID string, body map[string]any) int {
+		b, _ := json.Marshal(body)
+		return call(t, anon(h), http.MethodPost, "/api/bot-turns/"+turnID+"/advise", string(b), hostJSON(key)).Code
+	}
+	gardenerAdviceMsgs := func() (int, string) {
+		var n int
+		var latest string
+		if err := d.Owner.QueryRow(t.Context(), `SELECT count(*), coalesce((SELECT body FROM bot_messages WHERE bot_id = $1 AND origin_class = 'system' ORDER BY id DESC LIMIT 1), '')
+			FROM bot_messages WHERE bot_id = $1 AND origin_class = 'system'`, gardener.ID).Scan(&n, &latest); err != nil {
+			t.Fatal(err)
+		}
+		return n, latest
+	}
+
+	if code := advise(chiefTurn, map[string]any{"id": propID, "revision": 1, "verdict": "not_now", "reason": "Rain starts in an hour."}); code != http.StatusOK {
+		t.Fatalf("not_now advise = %d, want 200", code)
+	}
+	n, msg := gardenerAdviceMsgs()
+	if n != 1 || !strings.Contains(msg, "Chief of Staff") || !strings.Contains(msg, "not Zach's decision") || !strings.Contains(msg, "Rain starts in an hour.") {
+		t.Fatalf("gardener not_now notice = (%d, %q)", n, msg)
+	}
+
+	// Re-submitting identical not_now advice must NOT tell Gardener again.
+	if code := advise(chiefTurn, map[string]any{"id": propID, "revision": 1, "verdict": "not_now", "reason": "Rain starts in an hour."}); code != http.StatusOK {
+		t.Fatalf("identical not_now advise = %d, want 200", code)
+	}
+	if err := h.(*testServer).srv.wf.TellAskers(t.Context()); err != nil {
+		t.Fatalf("TellAskers: %v", err)
+	}
+	if n2, _ := gardenerAdviceMsgs(); n2 != 1 {
+		t.Fatalf("duplicate not_now notice count = %d, want 1", n2)
+	}
+
+	// Replacing not_now with a changed reason DOES tell Gardener again.
+	if code := advise(chiefTurn, map[string]any{"id": propID, "revision": 1, "verdict": "not_now", "reason": "Pump valve is under repair."}); code != http.StatusOK {
+		t.Fatalf("updated not_now advise = %d, want 200", code)
+	}
+	n3, msg3 := gardenerAdviceMsgs()
+	if n3 != 2 || !strings.Contains(msg3, "Pump valve is under repair.") {
+		t.Fatalf("updated not_now notice = (%d, %q)", n3, msg3)
+	}
+
+	// Withdraw clears active advice; non-primary withdraw is refused (403).
+	_, scoutTurn := startedBotTurn(t, h, "scout")
+	if code := advise(scoutTurn, map[string]any{"id": propID, "revision": 1, "withdraw": true}); code != http.StatusForbidden {
+		t.Fatalf("non-primary withdraw = %d, want 403", code)
+	}
+	if code := advise(chiefTurn, map[string]any{"id": propID, "revision": 1, "withdraw": true}); code != http.StatusOK {
+		t.Fatalf("primary withdraw = %d, want 200", code)
+	}
+	if r := needOf(needsRows(t, h), propID); r == nil || r.AdviceVerdict != "" {
+		t.Fatalf("after withdraw needsYou row = %+v, want empty advice", r)
+	}
+
+	// 2. Single-opinion rule with workflow_prefill: MCP prefill does NOT look like primary bot advice,
+	// and primary bot advice supersedes it so a proposal never shows two opinions.
+	rec := call(t, anon(h), http.MethodPost, "/api/workflow-proposals", `{"operation":"run","workflowId":"`+wf+`","summary":"Check soil pH","input":"Test east bed pH","proposedBy":"Gardener"}`, hostJSON(key))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create p2 = %d %s", rec.Code, rec.Body)
+	}
+	var p2 struct {
+		ID string `json:"id"`
+	}
+	decodeBotBody(t, rec.Body.Bytes(), &p2)
+	needsExec(t, d, `INSERT INTO workflow_prefill_entries (account_id, proposal_id, target_kind, recommendation, note, created_by)
+		SELECT account_id, id, 'proposal', 'look_first', 'External client note', 'mcp:12345678-1234-4123-8123-123456789012' FROM workflow_proposals WHERE id = $1::uuid`, p2.ID)
+	// Needs you must NOT show MCP prefill as primary bot advice.
+	if r := needOf(needsRows(t, h), p2.ID); r == nil || r.AdviceVerdict != "" {
+		t.Fatalf("MCP prefill leaked into primary advice: %+v", r)
+	}
+	// Proposal page shows MCP Suggestion box, NOT "No advice yet." or primary bot advice.
+	page1 := call(t, h, http.MethodGet, "/workflow-proposals/"+p2.ID, "", nil).Body.String()
+	if !strings.Contains(page1, "External client note") || strings.Contains(page1, "No advice yet.") {
+		t.Fatalf("proposal page with MCP prefill unexpected:\n%s", page1)
+	}
+	// Primary bot advises on p2 -> supersedes MCP prefill so ONLY one opinion renders!
+	if code := advise(chiefTurn, map[string]any{"id": p2.ID, "revision": 1, "verdict": "approve", "reason": "Quick soil check is safe."}); code != http.StatusOK {
+		t.Fatalf("advise over prefill = %d, want 200", code)
+	}
+	page2 := call(t, h, http.MethodGet, "/workflow-proposals/"+p2.ID, "", nil).Body.String()
+	if !strings.Contains(page2, "Chief of Staff: Approve.") || strings.Contains(page2, "External client note") {
+		t.Fatalf("proposal page should show only primary bot advice (never two opinions):\n%s", page2)
+	}
+
+	// 3. Request about the primary bot itself filed by another bot -> "Chief of Staff, about itself: ..."
+	rec = call(t, anon(h), http.MethodPost, "/api/workflow-proposals",
+		`{"operation":"bot_update","botSlug":"chief","summary":"Let Chief of Staff chat while a goal runs","proposedBy":"bot:gardener","bot":{"maxTurns":3}}`, hostJSON(key))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create bot_update on chief = %d %s", rec.Code, rec.Body)
+	}
+	var aboutChief struct {
+		ID string `json:"id"`
+	}
+	decodeBotBody(t, rec.Body.Bytes(), &aboutChief)
+	if code := advise(chiefTurn, map[string]any{"id": aboutChief.ID, "revision": 1, "verdict": "approve", "reason": "Lets me answer chat while a goal runs."}); code != http.StatusOK {
+		t.Fatalf("advise about self = %d, want 200", code)
+	}
+	if r := needOf(needsRows(t, h), aboutChief.ID); r == nil || !r.AdviceAboutSelf || r.AdviceBotName != "Chief of Staff" {
+		t.Fatalf("needsYou about-self row = %+v", r)
+	}
+	aboutPage := call(t, h, http.MethodGet, "/workflow-proposals/"+aboutChief.ID, "", nil).Body.String()
+	if !strings.Contains(aboutPage, "Chief of Staff, about itself: Approve.") {
+		t.Fatalf("about-self proposal page missing 'Chief of Staff, about itself: Approve.'")
 	}
 }

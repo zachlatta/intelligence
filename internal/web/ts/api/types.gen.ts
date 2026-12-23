@@ -451,10 +451,11 @@ export interface NeedsYouRow {
   revision: number;
   askedAt: string;
   older: boolean;
-  adviceBotName?: string;
-  adviceVerdict?: string;
-  adviceReason?: string;
-  fromPrimaryBot?: boolean;
+  adviceBotName: string;
+  adviceVerdict: string;
+  adviceReason: string;
+  adviceAboutSelf: boolean;
+  fromPrimaryBot: boolean;
 }
 
 export interface NeedsYou {

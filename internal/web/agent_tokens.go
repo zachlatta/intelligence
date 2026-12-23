@@ -684,11 +684,16 @@ func agentTokensPage(cfg Config, v viewer) http.HandlerFunc {
 				s.created_at, s.request_expires_at, s.decided_at, s.expires_at, s.claimed_at, s.revoked_at, s.last_used_at,
 				s.decided_by, s.decision_note, s.token_prefix, s.revoked_by, s.revoke_reason, s.requested_launch_repos, s.launch_repos,
 				s.bot_slug, s.bot_name,
-				coalesce(adv.bot_name, ''), coalesce(adv.verdict, ''), coalesce(adv.reason, ''),
+				coalesce(adv.bot_name, ''), coalesce(adv.recommendation, ''), coalesce(adv.note, ''),
 				coalesce((SELECT b.is_primary FROM bots b WHERE b.id = k.bot_id AND b.deleted_at IS NULL), false)
 			FROM agent_approval_token_status s
 			LEFT JOIN LATERAL asking_bot(s.account_id, s.bot_id, s.requested_host, s.requested_agent_id, s.requested_agent_id, s.created_at) k ON true
-			LEFT JOIN request_advice_current adv ON adv.request_kind = 'permission' AND adv.request_id = s.id AND adv.revision = 0
+			LEFT JOIN LATERAL (
+				SELECT pf.bot_name, pf.recommendation, pf.note
+				FROM workflow_prefills pf
+				WHERE pf.active AND pf.source = 'primary_bot' AND pf.target_kind = 'permission' AND pf.token_id = s.id AND pf.revision = 0
+				ORDER BY pf.created_at DESC, pf.id DESC LIMIT 1
+			) adv ON true
 			ORDER BY s.created_at DESC, s.id DESC LIMIT 200`)
 		if err != nil {
 			fail(err)

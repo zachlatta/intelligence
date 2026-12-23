@@ -33,7 +33,9 @@ var (
 	botAddressRe = regexp.MustCompile(`(?m)^[\s>*_#-]*(?:\d+[.)]\s*)?[*_]*(?:(?i:for\s+)?([A-Z][a-z]{2,})[*_]*[,:]|@([A-Za-z]{3,})\b)|\b([A-Z][a-z]{2,}),[^.?\n]*\?|\b(?:[Ff]or|[Nn]eeds?)\s+([A-Z][a-z]{2,})\b`)
 	// what asks its reader for something, or links to what only the owner can approve
 	botAsksRe = regexp.MustCompile(`(?i)\bneeds? your\b|\bfor your (?:approval|ok)\b|\bwaiting (?:for|on) you\b|/agent-tokens#token-`)
-	botURLRe  = regexp.MustCompile(`https?://\S+`)
+	// a negative or no-action phrase immediately before "for <name>", "needs <name>", or an ask
+	botNegBeforeRe = regexp.MustCompile(`(?i)(?:^|[\s([—–-])(?:nothing|none|zero|no\s+(?:action|need|input|work|reply|response|change|changes|item|items|thing|things|approval|decision|further\s+\w+)|not|never|without|no\s+longer|(?:does|do|did|will|would|should|can)\s+not|(?:doesn|don|didn|won|wouldn|shouldn|can)['’]t)(?:\s+(?:needed|required|left|else|here|there|to\s+\w+))?\s*$`)
+	botURLRe       = regexp.MustCompile(`https?://\S+`)
 )
 
 // botReadableLines are the lines of Markdown s with words to read, code blocks left out, as plain text.
@@ -137,14 +139,45 @@ func botAbout(body string) string {
 // botOwnerName is what the app's own words, and so its bots, call the owner.
 const botOwnerName = "Zach"
 
+// botNegatedBefore reports whether the clause immediately before byte offset pos in body is a
+// negative or no-action lead-in ("nothing for ...", "does not need ...", "no action needed for ...").
+func botNegatedBefore(body string, pos int) bool {
+	if pos <= 0 {
+		return false
+	}
+	prefix := body[:pos]
+	if i := strings.LastIndexAny(prefix, "\n.!?;:"); i >= 0 {
+		prefix = prefix[i+1:]
+	}
+	return botNegBeforeRe.MatchString(prefix)
+}
+
 // botSpeaksTo reports whether body speaks to one of names (each what someone goes by, or a username
 // that starts with it): a line begins with it, a question names it, or something is for them or asked
-// of the reader. It is generous, as what it misses is folded away.
+// of the reader. Negative/no-action mentions ("Nothing for Ann to do", "Does not need Ann") fold.
 func botSpeaksTo(body string, names ...string) bool {
-	return botAsksRe.MatchString(body) || slices.ContainsFunc(botAddressRe.FindAllStringSubmatch(body, -1), func(m []string) bool {
-		name := strings.ToLower(m[1] + m[2] + m[3] + m[4])
-		return name != "" && slices.ContainsFunc(names, func(n string) bool { return strings.HasPrefix(strings.ToLower(n), name) })
-	})
+	for _, loc := range botAsksRe.FindAllStringIndex(body, -1) {
+		if !botNegatedBefore(body, loc[0]) {
+			return true
+		}
+	}
+	for _, idx := range botAddressRe.FindAllStringSubmatchIndex(body, -1) {
+		// Groups 1..4 are the captured name alternatives; group 4 is `\b(?:[Ff]or|[Nn]eeds?)\s+([A-Z][a-z]{2,})\b`.
+		if idx[8] >= 0 && botNegatedBefore(body, idx[0]) {
+			continue
+		}
+		var name string
+		for g := 2; g <= 8; g += 2 {
+			if idx[g] >= 0 {
+				name = strings.ToLower(body[idx[g]:idx[g+1]])
+				break
+			}
+		}
+		if name != "" && slices.ContainsFunc(names, func(n string) bool { return strings.HasPrefix(strings.ToLower(n), name) }) {
+			return true
+		}
+	}
+	return false
 }
 
 // botStepName says what a tool call does.

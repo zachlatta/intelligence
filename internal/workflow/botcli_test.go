@@ -132,6 +132,8 @@ func TestBotCLISendsEachCommandWithTheRightCredential(t *testing.T) {
 			"", "POST", "/api/bot-turns/" + testTurn + "/advise", "Bearer test-host-key", map[string]any{"id": testWorkflow, "revision": 2.0, "verdict": "approve", "reason": "Looks safe and bounded."}},
 		{[]string{"advise", "--turn", testTurn, testWorkflow, "--verdict", "look_first", "--reason", "Check the target repo first."},
 			"", "POST", "/api/bot-turns/" + testTurn + "/advise", "Bearer test-host-key", map[string]any{"id": testWorkflow, "revision": 0.0, "verdict": "look_first", "reason": "Check the target repo first."}},
+		{[]string{"advise", "--turn", testTurn, "--id", testWorkflow, "--revision", "1", "--withdraw"},
+			"", "POST", "/api/bot-turns/" + testTurn + "/advise", "Bearer test-host-key", map[string]any{"id": testWorkflow, "revision": 1.0, "withdraw": true}},
 		{[]string{"quiet", "--turn", testTurn, "--summary", "Nothing new."}, "", "POST", "/api/bot-turns/" + testTurn + "/quiet", "Bearer test-host-key", map[string]any{"summary": "Nothing new."}},
 		{[]string{"notify", "--turn", testTurn, "--title", "Site down", "--body", "502s", "--urgency", "urgent"}, "", "POST", "/api/bot-turns/" + testTurn + "/notify", "Bearer test-host-key", map[string]any{"urgency": "urgent"}},
 		{[]string{"file", "write", "--turn", testTurn, "--path", "state/last.json", "--content", "{}"}, "", "POST", "/api/bot-turns/" + testTurn + "/files", "Bearer test-host-key", map[string]any{"op": "write", "content": "{}"}},
