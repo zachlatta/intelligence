@@ -461,6 +461,19 @@ body.bots-next-body {
 #bots-next .search-pill:focus-within {
   outline: 2px solid var(--accent);
 }
+#bots-next .search-hit mark {
+  background: var(--orange-bg);
+  color: var(--fg);
+  border-radius: 3px;
+  padding: 0 2px;
+  font-weight: 600;
+}
+#bots-next .jump-highlight {
+  border-radius: 16px;
+  box-shadow: 0 0 0 2px var(--orange-line), 0 0 0 6px var(--orange-bg);
+  background: var(--orange-bg);
+  animation: bots-next-jump-mark 2.6s ease-out forwards;
+}
 #bots-next .dictation.large {
   border: 0;
   padding: 2px 4px;
@@ -1164,6 +1177,9 @@ body.bots-next-body {
 #bots-next .px-4 {
   padding-inline: calc(var(--spacing, 0.25rem) * 4);
 }
+#bots-next .py-0\.5 {
+  padding-block: calc(var(--spacing, 0.25rem) * 0.5);
+}
 #bots-next .py-1 {
   padding-block: var(--spacing, 0.25rem);
 }
@@ -1611,8 +1627,18 @@ body.bots-next-body {
     opacity: .5;
   }
 }
+@keyframes bots-next-jump-mark {
+  0%, 55% {
+    background: var(--orange-bg);
+    box-shadow: 0 0 0 2px var(--orange-line), 0 0 0 6px var(--orange-bg);
+  }
+  100% {
+    background: transparent;
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
 @media (prefers-reduced-motion: reduce) {
-  #bots-next .breathe {
+  #bots-next .breathe, #bots-next .jump-highlight {
     animation: none;
   }
 }

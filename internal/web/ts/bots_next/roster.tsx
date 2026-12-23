@@ -1,13 +1,37 @@
 // The roster: every bot, live, in the order people expect of an inbox. The left column on a wide
 // screen, the whole screen on a phone.
 
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { querySQLRows } from "../api/client";
 import type { BotRosterRow } from "../api/types.gen";
 import { matchesRosterFilter } from "../bots/logic";
 import { Engine } from "./engine";
 import { NeedsYou } from "./needsyou";
 import { formatOfflineUpdated } from "./offline_cache";
+import { hitSpeaker, messageSearchQuery, MIN_MESSAGE_QUERY, parseSearchRow, snippetSegments, type MessageHit } from "./search";
 import { AnswerButton, Avatar, cx, Icon, IconButton, Link, Time, useApp, useEngine } from "./ui";
+
+const SEARCH_DEBOUNCE_MS = 60;
+const SEARCH_PAGE_SIZE = 50;
+const SEARCH_QUERY_KEY = "bots-next:search-query";
+const SEARCH_SCROLL_KEY = "bots-next:search-scroll";
+
+function readSession(key: string): string {
+  try {
+    return sessionStorage.getItem(key) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function writeSession(key: string, value: string): void {
+  try {
+    if (value) sessionStorage.setItem(key, value);
+    else sessionStorage.removeItem(key);
+  } catch {
+    // ignore storage errors
+  }
+}
 
 /** preview is a row's second line, and how it reads. */
 export function preview(b: BotRosterRow, offline = false): { text: string; tone: "live" | "ask" | "" } {
@@ -36,14 +60,33 @@ export function Roster({ shown }: { shown: boolean }): ReactNode {
   const roster = useApp((s) => s.roster);
   const current = useApp((s) => s.route.bot);
   const offlineUpdated = useApp((s) => s.offlineUpdated);
+  const netOffline = useApp((s) => s.offline);
+  const browserOnline = useOnline();
   const offline = offlineUpdated !== "";
-  const [query, setQuery] = useState("");
+  const noConnection = offline || netOffline || !browserOnline;
+  const [query, setQuery] = useState(() => readSession(SEARCH_QUERY_KEY));
+  const trimmed = query.trim();
+  const { hits, hasMore, searching, loadingMore, searchedQuery, error: searchError, loadMore } = useMessageSearch(trimmed, noConnection);
+  const navRef = useRef<HTMLElement>(null);
+  const savedScroll = useRef(Number(readSession(SEARCH_SCROLL_KEY)) || 0);
   useMinute();
+  useEffect(() => {
+    writeSession(SEARCH_QUERY_KEY, query);
+    if (!query) {
+      savedScroll.current = 0;
+      writeSession(SEARCH_SCROLL_KEY, "");
+    }
+  }, [query]);
+  useLayoutEffect(() => {
+    if (!shown || !navRef.current || !trimmed || savedScroll.current <= 0) return;
+    navRef.current.scrollTop = savedScroll.current;
+  }, [shown, trimmed, hits.length]);
   const { active, paused, archived } = useMemo(() => groups(roster, query), [roster, query]);
+  const hasBots = active.length > 0 || paused.length > 0 || archived.length > 0;
   const primary = active.find((b) => b.primary);
   const list = (bots: BotRosterRow[]): ReactNode => (
     <ul className="flex flex-col gap-0.5">
-      {bots.map((b) => <RosterRow key={b.id} bot={b} hero={b === primary && !query} current={current !== "" && engine.botOf(current, roster)?.id === b.id} offline={offline} />)}
+      {bots.map((b) => <RosterRow key={b.id} bot={b} hero={b === primary && !trimmed} current={current !== "" && engine.botOf(current, roster)?.id === b.id} offline={offline} />)}
     </ul>
   );
   return (
@@ -54,7 +97,12 @@ export function Roster({ shown }: { shown: boolean }): ReactNode {
         <span className="size-9 shrink-0 pointer-coarse:size-11" />{/* the page switcher's place (bots_next.css) */}
         <label className="search-pill m-0 flex h-9 min-w-0 flex-1 items-center gap-2 rounded-full bg-raised px-3.5 font-normal text-muted pointer-coarse:h-11">
           <Icon name="search" size={16} />
-          <input type="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search" aria-label="Search bots" autoComplete="off"
+          <input type="search" value={query} onChange={(e) => {
+            savedScroll.current = 0;
+            writeSession(SEARCH_SCROLL_KEY, "");
+            if (navRef.current) navRef.current.scrollTop = 0;
+            setQuery(e.target.value);
+          }} placeholder="Search" aria-label="Search bots" autoComplete="off"
             className="h-full min-w-0 flex-1 border-0 bg-transparent p-0 text-[14.5px] text-fg shadow-none" />
         </label>
         <IconButton icon="plus" label="New bot" disabled={offline} title={offline ? "Unavailable offline" : "New bot"} className="bg-raised" onClick={() => engine.router.go({ creating: true })} />
@@ -64,9 +112,14 @@ export function Roster({ shown }: { shown: boolean }): ReactNode {
           {formatOfflineUpdated(offlineUpdated)}
         </p>
       )}
-      <nav aria-label="Bots" className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-2 pb-[calc(1.25rem+env(safe-area-inset-bottom,0px))] pt-2.5">
-        {!query && <NeedsYou />}
-        {primary && !query && (
+      <nav ref={navRef} aria-label="Bots" onScroll={(e) => {
+        if (!trimmed) return;
+        const top = Math.round(e.currentTarget.scrollTop);
+        savedScroll.current = top;
+        writeSession(SEARCH_SCROLL_KEY, top > 0 ? String(top) : "");
+      }} className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-2 pb-[calc(1.25rem+env(safe-area-inset-bottom,0px))] pt-2.5">
+        {!trimmed && <NeedsYou />}
+        {primary && !trimmed && (
           <div data-hero className="flex flex-col items-center pb-4 pt-4 md:hidden">
             <Link to={{ bot: primary.slug }} label={`${primary.name}, your primary bot. ${preview(primary, offline).text}${primary.unread ? `. ${primary.unread} unread` : ""}`}
               className="flex w-full min-w-0 flex-col items-center gap-1.5 px-4 text-fg">
@@ -77,13 +130,171 @@ export function Roster({ shown }: { shown: boolean }): ReactNode {
             {!offline && primary.waiting && <AnswerButton bot={primary} goal={primary.waiting} className="mt-2.5" />}
           </div>
         )}
+        {trimmed && hasBots && <div className="px-2.5 pb-1 pt-0.5 text-[12px] font-semibold text-muted">Bots</div>}
         {list(active)}
-        {!roster.length && <p className="px-3 py-6 text-center text-muted">No bots yet. Tap <strong>+</strong> to make one.</p>}
-        {roster.length > 0 && query && !active.length && !paused.length && !archived.length && <p className="px-3 py-6 text-center text-muted">No bot matches.</p>}
-        <Group name="Paused" bots={paused} open={query !== ""}>{list(paused)}</Group>
-        <Group name="Archived" bots={archived} open={query !== ""}>{list(archived)}</Group>
+        {!roster.length && !trimmed && <p className="px-3 py-6 text-center text-muted">No bots yet. Tap <strong>+</strong> to make one.</p>}
+        <Group name="Paused" bots={paused} open={trimmed !== ""}>{list(paused)}</Group>
+        <Group name="Archived" bots={archived} open={trimmed !== ""}>{list(archived)}</Group>
+        {trimmed && (
+          <MessageResults query={trimmed} searchedQuery={searchedQuery} hits={hits} hasMore={hasMore} searching={searching} loadingMore={loadingMore} error={searchError} hasBots={hasBots} offline={noConnection} loadMore={loadMore} />
+        )}
       </nav>
     </aside>
+  );
+}
+
+/** useMessageSearch queries search_bot_messages() asynchronously without blocking typing; stale answers are dropped. */
+function useMessageSearch(query: string, offline: boolean): { hits: MessageHit[]; hasMore: boolean; searching: boolean; loadingMore: boolean; searchedQuery: string; error: string; loadMore: () => void } {
+  const [hits, setHits] = useState<MessageHit[]>([]);
+  const [hasMore, setHasMore] = useState(false);
+  const [searching, setSearching] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [searchedQuery, setSearchedQuery] = useState("");
+  const [error, setError] = useState("");
+  const seqRef = useRef(0);
+  const moreCtrl = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    const seq = ++seqRef.current;
+    moreCtrl.current?.abort();
+    moreCtrl.current = null;
+    setLoadingMore(false);
+    if (query.length < MIN_MESSAGE_QUERY || offline) {
+      setHits([]);
+      setHasMore(false);
+      setSearching(false);
+      setSearchedQuery("");
+      setError("");
+      return;
+    }
+    const ctrl = new AbortController();
+    setSearching(true);
+    setError("");
+    const timer = setTimeout(() => {
+      const sql = messageSearchQuery(query, SEARCH_PAGE_SIZE + 1, 0);
+      if (!sql) return;
+      querySQLRows(sql, { redirectOnUnauthorized: true, signal: ctrl.signal }).then(
+        (rows) => {
+          if (seq !== seqRef.current) return;
+          const parsed = rows.map(parseSearchRow);
+          setHasMore(parsed.length > SEARCH_PAGE_SIZE);
+          setHits(parsed.slice(0, SEARCH_PAGE_SIZE));
+          setSearchedQuery(query);
+          setSearching(false);
+        },
+        () => {
+          if (seq !== seqRef.current || ctrl.signal.aborted) return;
+          setHits([]);
+          setHasMore(false);
+          setSearchedQuery(query);
+          setSearching(false);
+          setError("Search did not work. Try again.");
+        },
+      );
+    }, SEARCH_DEBOUNCE_MS);
+    return () => {
+      clearTimeout(timer);
+      ctrl.abort();
+    };
+  }, [query, offline]);
+
+  const loadMore = (): void => {
+    if (offline || searching || loadingMore || !hasMore || query.length < MIN_MESSAGE_QUERY) return;
+    const seq = seqRef.current;
+    const offset = hits.length;
+    const sql = messageSearchQuery(query, SEARCH_PAGE_SIZE + 1, offset);
+    if (!sql) return;
+    const ctrl = new AbortController();
+    moreCtrl.current?.abort();
+    moreCtrl.current = ctrl;
+    setLoadingMore(true);
+    querySQLRows(sql, { redirectOnUnauthorized: true, signal: ctrl.signal }).then(
+      (rows) => {
+        if (seq !== seqRef.current) return;
+        const parsed = rows.map(parseSearchRow);
+        setHasMore(parsed.length > SEARCH_PAGE_SIZE);
+        setHits((prev) => {
+          const seen = new Set(prev.map((x) => x.id));
+          return [...prev, ...parsed.slice(0, SEARCH_PAGE_SIZE).filter((x) => !seen.has(x.id))];
+        });
+        setLoadingMore(false);
+      },
+      () => {
+        if (seq !== seqRef.current || ctrl.signal.aborted) return;
+        setLoadingMore(false);
+        setError("Search did not work. Try again.");
+      },
+    );
+  };
+
+  return { hits, hasMore, searching, loadingMore, searchedQuery, error, loadMore };
+}
+
+function MessageResults(props: { query: string; searchedQuery: string; hits: MessageHit[]; hasMore: boolean; searching: boolean; loadingMore: boolean; error: string; hasBots: boolean; offline: boolean; loadMore: () => void }): ReactNode {
+  const { query, searchedQuery, hits, hasMore, searching, loadingMore, error, hasBots, offline, loadMore } = props;
+  const engine = useEngine();
+  const route = useApp((s) => s.route);
+  if (offline) {
+    return (
+      <section aria-label="Matching messages" data-search-messages className={cx(hasBots && "mt-4")}>
+        <div className="px-2.5 pb-1 pt-0.5 text-[12px] font-semibold text-muted">Messages</div>
+        <p role="status" className="px-2.5 py-2 text-[13px] text-muted">Message search needs a connection.</p>
+      </section>
+    );
+  }
+  if (query.length < MIN_MESSAGE_QUERY) {
+    return hasBots ? null : <p className="px-3 py-6 text-center text-muted">Type at least {MIN_MESSAGE_QUERY} characters to search messages.</p>;
+  }
+  const showEmpty = !searching && searchedQuery === query && !hasBots && hits.length === 0 && !error;
+  if (showEmpty) return <p className="px-3 py-6 text-center text-muted">No matches.</p>;
+  if (!searching && hits.length === 0 && !error) return null;
+  const highlightFor = searchedQuery || query;
+  return (
+    <section aria-label="Matching messages" data-search-messages className={cx(hasBots && "mt-4")}>
+      <div className="flex items-center justify-between px-2.5 pb-1 pt-0.5 text-[12px] font-semibold text-muted">
+        <span>Messages</span>
+        {searching && <span className="font-normal">Searching…</span>}
+      </div>
+      {error && <p role="alert" className="px-2.5 py-2 text-[13px] text-red">{error}</p>}
+      {hits.length > 0 && (
+        <ul className="flex flex-col gap-0.5">
+          {hits.map((h) => {
+            const botRef = h.archived ? h.botId : h.botSlug;
+            const threadRef = h.isDefaultThread ? "" : h.threadId;
+            const to = { bot: botRef, thread: threadRef, message: h.id };
+            const parts = snippetSegments(h.snippet, highlightFor);
+            const speaker = hitSpeaker(h);
+            return (
+              <li key={h.id} data-search-message={h.id} data-between-bots={h.betweenBots || undefined}>
+                <Link to={to} onGo={() => {
+                  if (route.bot === botRef && route.thread === threadRef && route.message === h.id) {
+                    engine.jumpToMessage(h.botId, h.threadId, h.id);
+                  }
+                }} className="search-hit flex min-w-0 flex-col gap-0.5 rounded-[14px] px-2.5 py-2 text-fg hover:bg-raised/60">
+                  <span className="flex items-center gap-1.5">
+                    <span className="min-w-0 flex-1 truncate text-[14.5px] font-semibold">{h.botName}</span>
+                    {h.archived && <span className="shrink-0 rounded-full bg-raised px-1.5 py-0.5 text-[11px] font-medium text-muted">Archived</span>}
+                    <Time inbox at={h.createdAt} className="shrink-0 text-[12px] text-muted" />
+                  </span>
+                  <span className="line-clamp-2 text-[13.5px] leading-snug text-fg-2 wrap-anywhere">
+                    <span className="font-medium text-fg">{speaker}: </span>
+                    {parts.map((p, i) => (p.hit ? <mark key={i}>{p.text}</mark> : p.text))}
+                  </span>
+                </Link>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      {hasMore && (
+        <div className="mt-2 flex justify-center px-2.5">
+          <button type="button" data-search-more disabled={loadingMore} onClick={loadMore}
+            className="tap rounded-full border border-solid border-line-strong px-3.5 py-1.5 text-[13px] font-medium text-fg hover:bg-raised disabled:opacity-60">
+            {loadingMore ? "Loading more…" : "Show more messages"}
+          </button>
+        </div>
+      )}
+    </section>
   );
 }
 
@@ -130,6 +341,22 @@ function RosterRow({ bot, current, hero, offline }: { bot: BotRosterRow; current
       {asks && <AnswerButton bot={bot} goal={asks} className="mr-2.5 md:mb-2.5 md:ml-16 md:self-start" />}
     </li>
   );
+}
+
+/** useOnline follows navigator.onLine so offline search responds immediately when signal drops. */
+function useOnline(): boolean {
+  const [online, setOnline] = useState(() => (typeof navigator === "undefined" ? true : navigator.onLine));
+  useEffect(() => {
+    const up = (): void => setOnline(true);
+    const down = (): void => setOnline(false);
+    window.addEventListener("online", up);
+    window.addEventListener("offline", down);
+    return () => {
+      window.removeEventListener("online", up);
+      window.removeEventListener("offline", down);
+    };
+  }, []);
+  return online;
 }
 
 /** useMinute renders again each minute, so "2m" does not stay "2m". */

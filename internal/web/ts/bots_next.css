@@ -180,6 +180,8 @@ body.bots-next-body { position: fixed; inset: var(--app-top, 0px) 0 auto 0; heig
 
   /* the box in it is plain, so the pill shows the focus */
   .search-pill:focus-within { outline: 2px solid var(--accent); }
+  .search-hit mark { background: var(--orange-bg); color: var(--fg); border-radius: 3px; padding: 0 2px; font-weight: 600; }
+  .jump-highlight { border-radius: 16px; box-shadow: 0 0 0 2px var(--orange-line), 0 0 0 6px var(--orange-bg); background: var(--orange-bg); animation: bots-next-jump-mark 2.6s ease-out forwards; }
 
   /* Dictation's bar (dictation.js) takes the composer's button row. */
   .dictation.large { border: 0; padding: 2px 4px; flex: 1 0 100%; }
@@ -201,4 +203,5 @@ body.bots-next-body { position: fixed; inset: var(--app-top, 0px) 0 auto 0; heig
 }
 
 @keyframes bots-next-breathe { 50% { opacity: .5; } }
-@media (prefers-reduced-motion: reduce) { #bots-next .breathe { animation: none; } }
+@keyframes bots-next-jump-mark { 0%, 55% { background: var(--orange-bg); box-shadow: 0 0 0 2px var(--orange-line), 0 0 0 6px var(--orange-bg); } 100% { background: transparent; box-shadow: 0 0 0 0 transparent; } }
+@media (prefers-reduced-motion: reduce) { #bots-next .breathe, #bots-next .jump-highlight { animation: none; } }

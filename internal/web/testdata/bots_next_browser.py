@@ -420,7 +420,7 @@ def switching(browser):
     search.fill("feeds")
     expect(app.page.locator("[data-roster] li")).to_have_count(1)
     search.fill("nobody-at-all")
-    expect(app.page.get_by_text("No bot matches.")).to_be_visible()
+    expect(app.page.get_by_text("No matches.")).to_be_visible()
     search.fill("")
     check(app.page.get_by_role("link", name=re.compile("classic", re.I)).count() == 0, "a link to another Bots app")
     app.page.get_by_text("Paused (1)").click()
@@ -2646,6 +2646,204 @@ def offline(browser):
     check("could not reach the server" in p3.content(), "signed-out offline page did not fall back to plain offline message")
     p3.close()
     app.done()
+
+
+def search(browser):
+    """Searching on /bots finds bots first, then messages (owner/replies before between-bots, newest first),
+    across all threads and archived bots, opens at the message in the top third highlighted, opens folds,
+    hides Needs you while searching, and loads both older and newer messages on scroll (phone 412x915 and desktop)."""
+    chief = main_thread("chief")
+    gone_id = sql("SELECT id::text FROM bots WHERE slug = 'gone'")[0][0]
+    gone_th = sql(f"SELECT id::text FROM bot_threads WHERE bot_id = '{gone_id}' AND is_default")[0][0]
+    chief_id = sql("SELECT id::text FROM bots WHERE slug = 'chief'")[0][0]
+    side = api("POST", f"/api/bots/{chief_id}/threads", {"title": "Side search"})["id"]
+
+    # Seed 320 messages in chief's main thread so target #160 is outside the 100-message tail,
+    # with plenty of older (#1..#159) AND newer (#161..#320) messages around it.
+    control("sql", q=f"DELETE FROM bot_messages WHERE thread_id = '{chief}'")
+    control("sql", q=f"""INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
+        SELECT account_id, bot_id, id,
+               CASE WHEN n % 2 = 1 THEN 'user' ELSE 'bot' END,
+               CASE WHEN n % 2 = 1 THEN 'owner' ELSE 'bot' END,
+               CASE WHEN n % 2 = 1 THEN 'account:demo' ELSE 'turn:00000000-0000-0000-0000-000000000000' END,
+               CASE WHEN n = 160 THEN 'Booked north ridge lantern pass ref-9941 at https://example.org/lot/9941'
+                    ELSE 'Chat line #' || n || ' for the weekend checklist.' END,
+               now() - interval '15 days' + n * interval '1 hour'
+        FROM bot_threads, generate_series(1, 320) n WHERE id = '{chief}'""")
+    target_id = int(sql(f"SELECT id FROM bot_messages WHERE thread_id = '{chief}' AND body LIKE '%ref-9941%'")[0][0])
+
+    # Add a side-thread owner message (newer than target_id).
+    control("sql", q=f"""INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
+        SELECT account_id, bot_id, id, 'user', 'owner', 'account:demo', 'Side thread lantern spare bulbs', now() - interval '2 hours'
+        FROM bot_threads WHERE id = '{side}'""")
+    side_msg_id = int(sql(f"SELECT id FROM bot_messages WHERE thread_id = '{side}' AND body LIKE '%spare bulbs%'")[0][0])
+
+    # Add an archived bot message.
+    control("sql", q=f"""INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
+        SELECT account_id, bot_id, id, 'bot', 'bot', 'turn:00000000-0000-0000-0000-000000000000', 'Archived lantern box in shed', now() - interval '1 day'
+        FROM bot_threads WHERE id = '{gone_th}'""")
+    arch_msg_id = int(sql(f"SELECT id FROM bot_messages WHERE thread_id = '{gone_th}' AND body LIKE '%lantern box%'")[0][0])
+
+    # Add a between-bots fold in chief's main thread (newest timestamp, must sort AFTER owner/reply hits).
+    control("sql", q=f"""WITH t AS (
+        INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, model_class, status, host, outcome, replied, created_by, created_at, started_at, finished_at)
+        SELECT account_id, bot_id, id, 'message', 'foreground', 'succeeded', 'host-1', 'replied', true, 'seed', now() - interval '5 minutes', now() - interval '5 minutes', now() - interval '4 minutes'
+        FROM bot_threads WHERE id = '{chief}' RETURNING id, account_id, bot_id, thread_id
+    ), m1 AS (
+        INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, turn_id, body, created_at)
+        SELECT account_id, bot_id, thread_id, 'user', 'bot', 'bot:scout', id, 'Between bots lantern handoff note', now() - interval '5 minutes' FROM t RETURNING id, turn_id
+    )
+    UPDATE bot_turns SET trigger_message_id = m1.id FROM m1 WHERE bot_turns.id = m1.turn_id""")
+    between_msg_id = int(sql(f"SELECT id FROM bot_messages WHERE thread_id = '{chief}' AND body LIKE '%handoff note%'")[0][0])
+
+    phone_412 = {"viewport": {"width": 412, "height": 915}, "is_mobile": True, "has_touch": True}
+    for label, screen in [("phone", phone_412), ("desktop", {})]:
+        app = App(browser, **screen)
+        page = app.page
+        box = page.get_by_role("searchbox", name="Search bots")
+
+        # Needs you visible before search, hidden while searching
+        expect(page.locator("[data-needs]")).to_be_visible()
+        box.fill("LANT")
+        expect(page.locator("[data-needs]")).to_have_count(0)
+
+        # Matching messages appear with highlighted <mark>, ordered: owner/replies newest first, then between-bots
+        hits = page.locator("[data-search-message]")
+        expect(hits).to_have_count(4)
+        got_ids = [int(hits.nth(i).get_attribute("data-search-message")) for i in range(4)]
+        check(got_ids == [side_msg_id, arch_msg_id, target_id, between_msg_id], f"{label}: order {got_ids}, want {[side_msg_id, arch_msg_id, target_id, between_msg_id]}")
+        expect(hits.first.locator("mark")).to_have_text(re.compile("^lant$", re.I))
+
+        # Pasted URL and ID match target_id
+        box.fill("https://example.org/lot/9941")
+        expect(hits).to_have_count(1)
+        check(int(hits.first.get_attribute("data-search-message")) == target_id, f"{label}: URL hit mismatch")
+
+        # Tapping target opens chat at target_id in the top third, highlighted for a moment
+        hits.first.locator("a").click()
+        target_el = app.chat.locator(f"article[data-message-id='{target_id}']")
+        expect(target_el).to_be_visible()
+        expect(target_el).to_have_attribute("data-highlighted", "true")
+        pos = page.evaluate(f"""() => {{
+            const b = document.querySelector('section[data-shown] [data-chat]').getBoundingClientRect();
+            const m = document.querySelector("section[data-shown] article[data-message-id='{target_id}']").getBoundingClientRect();
+            return {{ top: m.top - b.top, height: b.height }};
+        }}""")
+        check(0 <= pos["top"] <= pos["height"] / 3 + 20, f"{label}: target not in top third: {pos}")
+
+        # Both older and newer messages load around target_id as user scrolls
+        expect(app.chat.locator("[data-older]")).to_have_count(1)
+        expect(app.chat.locator("[data-newer]")).to_have_count(1)
+        page.wait_for_timeout(200)
+        before_ids = page.evaluate("() => [...document.querySelectorAll('section[data-shown] article[data-message-id]')].map(a => Number(a.dataset.messageId))")
+        first_before, last_before = min(before_ids), max(before_ids)
+        # Scroll up -> loads older messages
+        def scroll_up_loaded():
+            page.evaluate("() => { const b = document.querySelector('section[data-shown] [data-chat]'); b.scrollTop = 0; b.dispatchEvent(new WheelEvent('wheel', { deltaY: -300 })); }")
+            return page.evaluate("() => Math.min(...[...document.querySelectorAll('section[data-shown] article[data-message-id]')].map(a => Number(a.dataset.messageId)))") < first_before
+        eventually(scroll_up_loaded, f"{label}: older messages did not load on scroll up")
+        # Scroll down -> loads newer messages
+        def scroll_down_loaded():
+            page.evaluate("() => { const b = document.querySelector('section[data-shown] [data-chat]'); b.scrollTop = b.scrollHeight; b.dispatchEvent(new WheelEvent('wheel', { deltaY: 300 })); }")
+            return page.evaluate("() => Math.max(...[...document.querySelectorAll('section[data-shown] article[data-message-id]')].map(a => Number(a.dataset.messageId)))") > last_before
+        eventually(scroll_down_loaded, f"{label}: newer messages did not load on scroll down")
+
+        # Opening a between-bots result shows it (unfolded)
+        if screen:
+            app.chat.get_by_role("button", name="Back to Bots").click()
+        box.fill("handoff note")
+        expect(hits).to_have_count(1)
+        hits.first.locator("a").click()
+        between_el = app.chat.locator(f"article[data-message-id='{between_msg_id}']")
+        expect(between_el).to_be_visible()
+        expect(between_el).to_contain_text("handoff note")
+
+        # Opening an archived bot result opens the archived bot's chat
+        if screen:
+            app.chat.get_by_role("button", name="Back to Bots").click()
+        box.fill("lantern box")
+        expect(hits).to_have_count(1)
+        expect(hits.first).to_contain_text("Archived")
+        hits.first.locator("a").click()
+        expect(app.chat.locator(f"article[data-message-id='{arch_msg_id}']")).to_be_visible()
+
+        # Coming back preserves search query and scroll position in a long results list (phone),
+        # pagination loads past 50 results (M6), and typing another letter resets scroll to top (M7)
+        if screen:
+            app.chat.get_by_role("button", name="Back to Bots").click()
+            box.fill("checklist")
+            expect(hits).to_have_count(50)
+            more_btn = page.locator("[data-search-more]")
+            expect(more_btn).to_be_visible()
+            more_btn.click()
+            expect(hits).to_have_count(100)
+            page.evaluate("() => { document.querySelector('[data-roster] nav').scrollTop = 260; }")
+            page.wait_for_timeout(100)
+            hits.nth(10).locator("a").click()
+            expect(app.chat).to_be_visible()
+            app.chat.get_by_role("button", name="Back to Bots").click()
+            expect(box).to_have_value("checklist")
+            restored_top = page.evaluate("() => document.querySelector('[data-roster] nav').scrollTop")
+            check(restored_top >= 200, f"{label}: Back did not restore list scrollTop ({restored_top})")
+            # Typing another letter resets list scroll to top (M7)
+            box.fill("checklist #")
+            expect(hits).to_have_count(50)
+            check(page.evaluate("() => document.querySelector('[data-roster] nav').scrollTop") == 0, f"{label}: typing did not reset list scrollTop to 0")
+
+            # M1 & M3 & M8: Reading an old message + paging newer partway does NOT mark 3 unread messages read,
+            # and the bottom button stays "Latest" (not "New messages") when nothing new arrived
+            box.fill("")
+            control("sql", q=f"INSERT INTO bot_reads (account_id, bot_id, last_read_message_id) SELECT account_id, id, (SELECT max(id) FROM bot_messages WHERE bot_id = bots.id) FROM bots WHERE slug = 'chief' ON CONFLICT (account_id, bot_id) DO UPDATE SET last_read_message_id = EXCLUDED.last_read_message_id")
+            for k in range(3):
+                control("say", thread=chief, text=f"Unread news {k}")
+            expect(page.locator("[data-hero] [data-unread], li[data-bot='chief'] [data-unread]").first).to_have_text("3")
+            box.fill("ref-9941")
+            expect(hits).to_have_count(1)
+            hits.first.locator("a").click()
+            expect(app.chat.locator(f"article[data-message-id='{target_id}']")).to_be_in_viewport()
+            # Scroll partway down (loads newer page, still far from bottom): button stays "Latest" (M3) and unread stays 3 (M1)
+            page.evaluate("() => { const b = document.querySelector('section[data-shown] [data-chat]'); b.scrollTop += 600; }")
+            page.wait_for_timeout(300)
+            expect(app.chat.locator("[data-to-end]")).to_have_text("Latest")
+            app.chat.get_by_role("button", name="Back to Bots").click()
+            box.fill("")
+            expect(page.locator("[data-hero] [data-unread], li[data-bot='chief'] [data-unread]").first).to_have_text("3")
+            # R2: Opening a result near the end (unread already loaded) and tapping "Latest" clears unread
+            box.fill("ref-9941")
+            expect(hits).to_have_count(1)
+            hits.first.locator("a").click()
+            expect(app.chat.locator(f"article[data-message-id='{target_id}']")).to_be_in_viewport()
+            expect(app.chat.locator("[data-to-end]")).to_be_visible()
+            app.chat.locator("[data-to-end]").click()
+            # R1: Latest scrolls all the way to the bottom (hides Latest button) and clears unread
+            expect(app.chat.locator("[data-to-end]")).to_have_count(0)
+            dist = page.evaluate("() => { const b = document.querySelector('section[data-shown] [data-chat]'); return b.scrollHeight - b.clientHeight - b.scrollTop; }")
+            check(dist <= 5, f"{label}: Latest did not scroll to the end (dist={dist})")
+            app.chat.get_by_role("button", name="Back to Bots").click()
+            box.fill("")
+            expect(page.locator("[data-hero] [data-unread], li[data-bot='chief'] [data-unread]")).to_have_count(0)
+
+            # M2 + R1: Offline, "Latest" from an old window does NOT empty the chat and scrolls to end
+            box.fill("ref-9941")
+            expect(hits).to_have_count(1)
+            hits.first.locator("a").click()
+            expect(app.chat.locator(f"article[data-message-id='{target_id}']")).to_be_in_viewport()
+            expect(app.chat.locator("[data-to-end]")).to_be_visible()
+            app.ctx.set_offline(True)
+            app.chat.locator("[data-to-end]").click()
+            page.wait_for_timeout(200)
+            check(app.chat.locator("article[data-message-id]").count() > 0, f"{label}: offline Latest emptied the chat")
+            dist_off = page.evaluate("() => { const b = document.querySelector('section[data-shown] [data-chat]'); return b.scrollHeight - b.clientHeight - b.scrollTop; }")
+            check(dist_off <= 5, f"{label}: offline Latest did not scroll to the end (dist={dist_off})")
+            app.chat.get_by_role("button", name="Back to Bots").click()
+
+            # Offline search still filters bots and says messages need a connection
+            box.fill("scout")
+            expect(page.locator("li[data-bot='scout']")).to_be_visible()
+            expect(page.get_by_text("Message search needs a connection.")).to_be_visible()
+            app.ctx.set_offline(False)
+            box.fill("")
+        app.done()
 
 
 with sync_playwright() as p:

@@ -260,7 +260,7 @@ export const FoldRow = memo(function FoldRow({ item, open, toggle }: { item: Fol
   );
 }, (a, b) => a.open === b.open && a.toggle === b.toggle && (["key", "who", "about", "count", "failed", "from", "to"] as const).every((k) => a.item[k] === b.item[k]));
 
-export const Row = memo(function Row({ item, send, retry, retryLabel = "Retry" }: { item: Exclude<ChatItem, FoldItem>; send: (text: string) => Promise<void>; retry: (turnId: string) => Promise<boolean>; retryLabel?: string }): ReactNode {
+export const Row = memo(function Row({ item, highlighted = false, send, retry, retryLabel = "Retry" }: { item: Exclude<ChatItem, FoldItem>; highlighted?: boolean; send: (text: string) => Promise<void>; retry: (turnId: string) => Promise<boolean>; retryLabel?: string }): ReactNode {
   const role = item.kind === "message" ? item.message.role : item.kind === "out" ? "user" : item.kind === "start" ? "system" : "bot";
   const id = item.kind === "message" ? item.message.id : undefined;
   const turn = item.kind === "message" ? item.message.turnId : item.kind === "out" ? undefined : item.kind === "start" ? item.start.turnId : item.turn.id;
@@ -277,12 +277,12 @@ export const Row = memo(function Row({ item, send, retry, retryLabel = "Retry" }
       : item.kind === "live" && <BotReply message={null} turn={item.turn} html={item.activity?.html ?? ""} doing={item.activity?.doing ?? ""} steps={item.activity?.steps ?? []} to={item.to} agentUrl="" send={send} />;
   } else if (item.kind === "message") body = <Html html={item.message.html} className="text-center text-[13px] text-muted" />;
   return (
-    <article data-key={item.key} data-role={role} data-kind={item.kind} data-message-id={id} data-from={other ? "other" : undefined} data-turn-id={turn || undefined}
-      className={cx("group/msg relative min-w-0 max-w-full", role === "user" ? cx("max-w-[85%] md:max-w-[72%]", other ? "self-start" : "self-end") : role === "bot" ? "self-stretch" : "max-w-[34rem] self-center")}>
+    <article data-key={item.key} data-role={role} data-kind={item.kind} data-message-id={id} data-from={other ? "other" : undefined} data-turn-id={turn || undefined} data-highlighted={highlighted || undefined}
+      className={cx("group/msg relative min-w-0 max-w-full", role === "user" ? cx("max-w-[85%] md:max-w-[72%]", other ? "self-start" : "self-end") : role === "bot" ? "self-stretch" : "max-w-[34rem] self-center", highlighted && "jump-highlight")}>
       {body}
     </article>
   );
-}, (a, b) => a.send === b.send && a.retry === b.retry && a.retryLabel === b.retryLabel && sameItem(a.item, b.item));
+}, (a, b) => a.highlighted === b.highlighted && a.send === b.send && a.retry === b.retry && a.retryLabel === b.retryLabel && sameItem(a.item, b.item));
 
 function sameItem(a: ChatItem, b: ChatItem): boolean {
   if (a.kind === "message" && b.kind === "message") return a.message === b.message && a.agentUrl === b.agentUrl && a.start === b.start && a.next === b.next && (a.steps === b.steps || (!a.steps.length && !b.steps.length));

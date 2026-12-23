@@ -285,7 +285,7 @@ func TestBotsNextBrowser(t *testing.T) {
 	} else if skipped {
 		t.Skip(reason)
 	}
-	for _, part := range []string{"sending", "streaming", "switching", "scrolling", "phone", "workspace", "creating", "reconnecting", "details", "reading", "tabs", "starts", "threads", "reply", "contrast", "addresses", "waiting", "questions", "unread", "senders", "older", "folds", "thousand", "following", "needs", "needs_fold", "offline"} {
+	for _, part := range []string{"sending", "streaming", "switching", "scrolling", "phone", "workspace", "creating", "reconnecting", "details", "reading", "tabs", "starts", "threads", "reply", "contrast", "addresses", "waiting", "questions", "unread", "senders", "older", "folds", "thousand", "following", "needs", "needs_fold", "offline", "search"} {
 		t.Run(part, func(t *testing.T) {
 			t.Parallel()
 			demo := newBotsNextDemo(t)

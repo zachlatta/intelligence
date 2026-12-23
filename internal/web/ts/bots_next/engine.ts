@@ -19,7 +19,7 @@ import { sqlLiteral } from "../bots/logic";
 import { openSSEStream } from "../api/sse";
 import { followBotsBadge } from "../lib/navbadges";
 import { clearOfflineData, subscribeOfflineClear } from "../lib/offline_clear";
-import { applyEvent, emptyThread, hasOlder, lastMessageId, openAt, threadCancelTarget, waitingHere, withOlder, type OutMessage, type ThreadState } from "./chatstate";
+import { applyEvent, emptyThread, hasNewer, hasOlder, lastMessageId, openAt, openEnd, threadCancelTarget, waitingHere, withNewer, withOlder, withWindow, type OutMessage, type ThreadState } from "./chatstate";
 import { uploadBlob } from "./attachments";
 import type { Need } from "./needs";
 import { browserStore, Drafts, ScrollPlaces, type Draft, type KeyValue } from "./memory";
@@ -124,6 +124,7 @@ interface Chat {
   opening: ThreadState | null; // not shown yet: its first messages are still coming
   held: boolean; // opening is all here but for the older messages it opens at
   catching: boolean; // the connection has not said ready yet
+  replacingTail?: boolean; // jumpToLatest online: keep current messages shown until fresh tail arrives
   entry: "link" | "back" | ""; // how the reader came, until it is ready
   linked: number; // the message a link names, until the chat is there
   awayId: number; // the first message that came while the page was away
@@ -148,11 +149,13 @@ export class Engine {
   private linkedTo = 0; // the message the address names, once gone to
   private awayUntil = 0;
   private readonly paging = new Map<string, Promise<void>>(); // older messages being loaded, by thread
+  private readonly pagingNewer = new Map<string, Promise<void>>(); // newer messages being loaded, by thread
   private resumeFrom = 0; // where the chat's stream resumes, when before its last message
   private lastBeat = Date.now();
   private threadAsks = 0;
   private readonly threadsShown: Record<string, number> = {}; // which ask each bot's list is the answer to
   private readonly unread = new Set<string>(); // bots to mark read once in view
+  private readonly reachedUnread = new Set<string>(); // threads where the reader reached the end after jumping to an older message
   private offlineTimer: ReturnType<typeof setTimeout> | undefined;
   private toastTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly cleanups: (() => void)[] = [];
@@ -357,20 +360,31 @@ export class Engine {
       if (this.chat && linked && linked !== this.linkedTo) {
         this.linkedTo = linked;
         this.chat.linked = linked;
+        this.reachedUnread.delete(threadId);
         if (!this.chat.catching) {
           const t = this.threadOf(threadId);
-          if (linked > lastMessageId(t)) this.chat.live.reopen();
+          if (!t.windowed && linked > lastMessageId(t)) this.chat.live.reopen();
+          else if (t.windowed && linked > t.lastId) this.jumpToLatest(botId, threadId);
           else this.reach(this.chat, t, linked);
         }
       }
       return;
     }
     this.linkedTo = linked;
+    this.reachedUnread.delete(threadId);
     this.chat?.live.close();
     this.chat = null;
     this.resumeFrom = 0;
     this.places.save();
     if (!threadId) return;
+    // Opening a chat normally (not via ?message=) or for a message past a stale historical window
+    // must leave that window so notifications for new messages open the live chat.
+    const prev = this.store.get().threads[threadId];
+    if (prev?.windowed && (!linked || linked > lastMessageId(prev))) {
+      const cached = this.cache.load()?.threads[threadId];
+      const next = cached ?? emptyThread();
+      this.store.set({ threads: { ...this.store.get().threads, [threadId]: next } });
+    }
     this.unread.add(botId);
     const chat: Chat = { botId, threadId, live: { reopen: () => {}, close: () => {} }, opening: null, held: false, catching: true, entry, linked, awayId: 0 };
     this.chat = chat;
@@ -387,8 +401,13 @@ export class Engine {
   }
 
   private streamURL(botId: string, threadId: string): string {
+    if (this.chat?.replacingTail) {
+      this.resumeFrom = 0;
+      this.chat.catching = true;
+      return `/api/bots/${encodeURIComponent(botId)}/stream?${new URLSearchParams({ thread: threadId }).toString()}`;
+    }
     const t = this.store.get().threads[threadId] ?? emptyThread();
-    const last = lastMessageId(t);
+    const last = t.windowed ? Math.max(t.lastId, lastMessageId(t)) : lastMessageId(t);
     const after = this.resumeFrom > 0 ? Math.min(this.resumeFrom, last) : last;
     this.resumeFrom = 0;
     if (this.chat) this.chat.catching = true;
@@ -403,16 +422,35 @@ export class Engine {
   private received<K extends keyof BotSSEEventMap>(botId: string, threadId: string, name: K, data: BotSSEEventMap[K]): void {
     const chat = this.chat;
     if (!chat) return;
-    const was = this.threadOf(threadId);
+    const was = chat.replacingTail ? (chat.opening ?? emptyThread()) : this.threadOf(threadId);
     let next = applyEvent(was, threadId, name, data);
     if (name === "ready") {
       chat.catching = false;
       if (this.store.get().declined[threadId] === "") {
         this.store.set({ declined: { ...this.store.get().declined, [threadId]: asks(next, threadId) } });
       }
+      if (chat.replacingTail) {
+        chat.replacingTail = false;
+        chat.opening = null;
+        const cur = this.store.get().threads[threadId] ?? emptyThread();
+        if (chat.linked > 0 && next.messages.some((m) => m.id === chat.linked)) {
+          next = this.opened(chat, next);
+          this.publish(threadId, next);
+          if (this.accountId && next.ready && !next.windowed) this.cache.scheduleThread(this.accountId, botId, threadId, next);
+          this.markRead();
+          return;
+        }
+        next = { ...next, open: openEnd(cur).open };
+        this.publish(threadId, next);
+        if (this.accountId && next.ready && !next.windowed) this.cache.scheduleThread(this.accountId, botId, threadId, next);
+        return;
+      }
       const reach = this.openingAt(chat, next);
-      if (reach && reach < (next.messages[0]?.id ?? 0) && hasOlder(next)) {
-        // it opens at a message older than these: with it, unless it shows already
+      const first = next.messages[0]?.id ?? 0;
+      const last = lastMessageId(next);
+      const outside = reach > 0 && ((reach < first && hasOlder(next)) || (next.windowed && reach > last));
+      if (outside) {
+        // it opens at a message outside the loaded range: load a window around it before showing
         chat.held = !was.ready;
         this.publish(threadId, next);
         this.reach(chat, next, reach);
@@ -423,7 +461,7 @@ export class Engine {
       next = this.opened(chat, next, true);
     }
     this.publish(threadId, next);
-    if (this.accountId && next.ready && (name === "ready" || name === "message")) {
+    if (this.accountId && next.ready && !next.windowed && (name === "ready" || name === "message")) {
       this.cache.scheduleThread(this.accountId, botId, threadId, next);
     }
     if (name === "ready") this.markRead();
@@ -437,10 +475,13 @@ export class Engine {
     }
   }
 
-  /** reach opens the chat at message id once it and what follows it are here. */
+  /** reach opens the chat at message id once it (and for a link, a window around it) is here. */
   private reach(chat: Chat, t: ThreadState, id: number): void {
-    const { entry } = chat;
-    const older = id < (t.messages[0]?.id ?? 0) ? this.loadOlder(chat.botId, chat.threadId, id) : null;
+    const { entry, linked } = chat;
+    const first = t.messages[0]?.id ?? 0;
+    const last = lastMessageId(t);
+    const inRange = first > 0 && first <= id && id <= last;
+    const load = inRange ? null : linked ? this.loadAround(chat.botId, chat.threadId, id) : id < first ? this.loadOlder(chat.botId, chat.threadId, id) : null;
     const there = (): void => {
       if (this.chat !== chat) return;
       chat.held = false;
@@ -448,8 +489,99 @@ export class Engine {
       this.publish(chat.threadId, this.opened(chat, this.threadOf(chat.threadId)));
       this.markRead();
     };
-    if (older) void older.then(there);
+    if (load) void load.then(there);
     else there();
+  }
+
+  /** jumpToMessage jumps to message id in the currently shown thread (even if already on that route). */
+  jumpToMessage(botId: string, threadId: string, id: number): void {
+    if (!id || this.chat?.threadId !== threadId || this.chat.botId !== botId) return;
+    this.linkedTo = id;
+    this.chat.linked = id;
+    this.reachedUnread.delete(threadId);
+    if (!this.chat.catching) this.reach(this.chat, this.threadOf(threadId), id);
+  }
+
+  /** loadAround loads a window of messages centered on around (older + target + newer). */
+  private loadAround(botId: string, threadId: string, around: number): Promise<void> {
+    return aroundPage(botId, threadId, around).then(
+      ({ messages, firstId, lastId, unreadId }) => {
+        if (!messages.length) return;
+        this.publish(threadId, withWindow(this.threadOf(threadId), messages, firstId, lastId, unreadId));
+      },
+      () => {
+        void this.checkSignedIn();
+      },
+    );
+  }
+
+  /** loadNewer loads the next page of newer messages below a historical window. */
+  loadNewer(botId: string, threadId: string): Promise<void> {
+    const going = this.pagingNewer.get(threadId);
+    if (going) return going;
+    const t = this.threadOf(threadId);
+    const after = lastMessageId(t);
+    if (!hasNewer(t) || after <= 0) return Promise.resolve();
+    this.publish(threadId, { ...t, newer: "loading" });
+    const run = newerPage(botId, threadId, after).then(
+      ({ messages, lastId }) => {
+        this.pagingNewer.delete(threadId);
+        const updated = withNewer(this.threadOf(threadId), after, messages, lastId);
+        this.publish(threadId, updated);
+        if (!updated.windowed && this.accountId && updated.ready) {
+          this.cache.scheduleThread(this.accountId, botId, threadId, updated);
+        }
+      },
+      () => {
+        this.pagingNewer.delete(threadId);
+        this.publish(threadId, { ...this.threadOf(threadId), newer: "failed" });
+        void this.checkSignedIn();
+      },
+    );
+    this.pagingNewer.set(threadId, run);
+    return run;
+  }
+
+  private isOffline(): boolean {
+    const s = this.store.get();
+    return s.offline || s.offlineUpdated !== "" || (typeof navigator !== "undefined" && !navigator.onLine);
+  }
+
+  /** jumpToLatest leaves a historical window and restores the cached or live tail without ever emptying the chat, scrolling to the end. */
+  jumpToLatest(botId: string, threadId: string, forSend = false): void {
+    const t = this.threadOf(threadId);
+    if (!t.windowed || this.chat?.threadId !== threadId || this.chat.botId !== botId) return;
+    const cached = this.cache.load()?.threads[threadId];
+    if (this.isOffline()) {
+      if (cached && cached.messages.length > 0) {
+        this.publish(threadId, { ...cached, ready: true, windowed: false, windowHasNew: false, open: openEnd(t).open });
+      } else if (forSend) {
+        this.publish(threadId, openEnd({ ...t, windowed: false, windowHasNew: false, newer: "" }));
+      } else {
+        this.say("Offline: latest messages need a connection.");
+      }
+      return;
+    }
+    if (cached && cached.messages.length > 0) {
+      this.publish(threadId, { ...cached, ready: true, windowed: false, windowHasNew: false, open: openEnd(t).open });
+      this.resumeFrom = 0;
+      this.chat.live.reopen();
+      return;
+    }
+    this.chat.replacingTail = true;
+    this.chat.opening = emptyThread();
+    this.resumeFrom = 0;
+    this.chat.live.reopen();
+  }
+
+  /** reachedTail notes that the reader scrolled to the live end of a thread, so any unread messages there now count as read. */
+  reachedTail(botId: string, threadId: string): void {
+    if (this.chat?.threadId !== threadId || this.chat.botId !== botId) return;
+    const t = this.threadOf(threadId);
+    if (t.windowed) return;
+    if (this.reachedUnread.has(threadId)) return;
+    this.reachedUnread.add(threadId);
+    this.markRead();
   }
 
   /** threadOf is the thread as it is now, also while its first messages are still coming. */
@@ -460,7 +592,7 @@ export class Engine {
   /** publish shows the thread as t. A chat's first messages come one by one: they show together, once all are here. */
   private publish(threadId: string, t: ThreadState): void {
     if (this.chat?.threadId === threadId) {
-      const wait = this.chat.held || !t.ready;
+      const wait = this.chat.held || this.chat.replacingTail || !t.ready;
       this.chat.opening = wait ? t : null;
       if (wait) return;
     }
@@ -634,15 +766,20 @@ export class Engine {
 
   /**
    * markRead tells the server the shown bot is read, once its chat is in view: not under a living
-   * page, and not before the stream has said what was unread.
+   * page, not before the stream has said what was unread, and not while viewing an older message
+   * before newer unread ones have been reached.
    */
   private markRead(): void {
     const chat = this.chat;
     if (!chat || chat.catching || chat.held) return;
     const { panes, route } = this.store.get();
-    const botId = !route.page ? (panes[panes.length - 1]?.botId ?? "") : "";
+    const active = !route.page ? panes[panes.length - 1] : undefined;
+    const botId = active?.botId ?? "";
+    const threadId = active?.threadId ?? "";
     if (!this.unread.has(botId) || document.visibilityState !== "visible" || !document.hasFocus()) return;
-    const t = this.threadOf(chat.threadId);
+    const t = this.threadOf(threadId);
+    if (t.windowed) return;
+    if (t.open.linked && t.unreadId > 0 && t.open.id > 0 && t.open.id < t.unreadId && !this.reachedUnread.has(threadId)) return;
     const upTo = Math.max(t.latestId, lastMessageId(t));
     this.unread.delete(botId);
     if (!upTo) return;
@@ -686,6 +823,7 @@ export class Engine {
 
   /** send posts a message: as the answer to the goal answerTo says, which the box shows. */
   send(botId: string, threadId: string, text: string, files: SendFile[]): Promise<void> {
+    if (this.threadOf(threadId).windowed) this.jumpToLatest(botId, threadId, true);
     const s = this.store.get();
     const goal = answerTo(s, threadId);
     const { [threadId]: _, ...answering } = s.answering;
@@ -836,26 +974,46 @@ export class Engine {
   }
 }
 
+/** aroundPage is a window of a thread's messages around one message id, on a stream that ends. */
+function aroundPage(botId: string, threadId: string, around: number): Promise<{ messages: BotStreamMessage[]; firstId: number; lastId: number; unreadId: number }> {
+  return messagePage(botId, new URLSearchParams({ thread: threadId, around_event_id: String(around) }), "Messages around target did not load.");
+}
+
+/** newerPage is the next page of a thread's messages after one, on a stream that ends. */
+function newerPage(botId: string, threadId: string, after: number): Promise<{ messages: BotStreamMessage[]; firstId: number; lastId: number; unreadId: number }> {
+  return messagePage(botId, new URLSearchParams({ thread: threadId, newer_than: String(after) }), "Newer messages did not load.");
+}
+
 /** olderPage is the page of a thread's messages before one (or all from message through on), on a stream that ends. */
-function olderPage(botId: string, threadId: string, before: number, through: number): Promise<{ messages: BotStreamMessage[]; firstId: number }> {
+function olderPage(botId: string, threadId: string, before: number, through: number): Promise<{ messages: BotStreamMessage[]; firstId: number; lastId: number; unreadId: number }> {
+  const q = new URLSearchParams({ thread: threadId, before_event_id: String(before) });
+  if (through > 1) q.set("after_event_id", String(through - 1));
+  return messagePage(botId, q, "Older messages did not load.");
+}
+
+function messagePage(botId: string, q: URLSearchParams, errMsg: string): Promise<{ messages: BotStreamMessage[]; firstId: number; lastId: number; unreadId: number }> {
   return new Promise((resolve, reject) => {
     const messages: BotStreamMessage[] = [];
     let firstId = 0;
-    const q = new URLSearchParams({ thread: threadId, before_event_id: String(before) });
-    if (through > 1) q.set("after_event_id", String(through - 1));
+    let lastId = 0;
+    let unreadId = 0;
     const done = (fn: () => void): void => {
       clearTimeout(timer);
       stream.close();
       fn();
     };
-    const failed = (): void => done(() => reject(new Error("Older messages did not load.")));
+    const failed = (): void => done(() => reject(new Error(errMsg)));
     const timer = setTimeout(failed, OLDER_MS);
     const stream = openSSEStream<BotSSEEventMap>(`/api/bots/${encodeURIComponent(botId)}/stream?${q.toString()}`, {
       events: ["history", "message", "ready"],
       on: {
-        history: (h) => (firstId = h.firstId),
+        history: (h) => {
+          firstId = h.firstId;
+          lastId = h.lastId ?? 0;
+          unreadId = h.unreadId;
+        },
         message: (m) => messages.push(m),
-        ready: () => done(() => resolve({ messages, firstId })),
+        ready: () => done(() => resolve({ messages, firstId, lastId, unreadId })),
       },
       onError: failed,
     });

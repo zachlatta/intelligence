@@ -67,6 +67,16 @@ with sync_playwright() as p:
         sys.exit(1)
     # pages stream changes, so the network never goes idle: give the scripts a moment instead
     page.wait_for_timeout(800)
+    # WHATSNEW_SHOT_FILL: fill an input (WHATSNEW_SHOT_FILL_SELECTOR, default input[type=search]) before clicking/shooting.
+    fill = os.environ.get("WHATSNEW_SHOT_FILL", "")
+    if fill:
+        fill_sel = os.environ.get("WHATSNEW_SHOT_FILL_SELECTOR", "") or "input[type=search]"
+        try:
+            page.locator(fill_sel).first.fill(fill, timeout=15000)
+        except Exception:
+            print(f"FAIL: nothing fillable matches {fill_sel!r} on {page_path}")
+            sys.exit(1)
+        page.wait_for_timeout(600)
     # WHATSNEW_SHOT_CLICK: a CSS selector to click first, for a panel the page opens on a click.
     click = os.environ.get("WHATSNEW_SHOT_CLICK", "")
     if click:
@@ -75,7 +85,7 @@ with sync_playwright() as p:
         except Exception:
             print(f"FAIL: nothing clickable matches {click!r} on {page_path}")
             sys.exit(1)
-        page.wait_for_timeout(400)
+        page.wait_for_timeout(600)
     if selector:
         el = page.locator(selector).first
         try:

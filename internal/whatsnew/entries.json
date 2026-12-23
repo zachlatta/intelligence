@@ -1,5 +1,13 @@
 [
   {
+    "id": "bots-search-messages",
+    "released": "2026-12-23",
+    "title": "Search on Bots now finds messages, not only bots",
+    "summary": "The search box on Bots (/bots) now shows matching bots first, then matching messages newest first across every thread and archived bot, with the matched words marked. It finds words in any case, parts of words, and pasted IDs or links; talk between bots is found too and listed after your own conversations. Tap a result to open that chat at the message, highlighted in the top third of the screen, with older and newer messages loading as you scroll.",
+    "media": "bots-search-messages.png",
+    "mediaAlt": "The Bots app at /bots on a local instance with throwaway data: searching shelter lists the matching bot Scout first, then matching messages from Scout, Maple, archived Fern, and a between-bots message last, with shelter highlighted; on the right, Maple's chat is open at the tapped message highlighted in the top third of the screen."
+  },
+  {
     "id": "bots-inline-run-answer",
     "released": "2026-12-23",
     "title": "Bots: answer run questions in Needs you, and Resume and retry paused bots",

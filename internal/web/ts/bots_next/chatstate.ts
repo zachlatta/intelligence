@@ -29,9 +29,13 @@ export interface ThreadState {
   live: Record<string, BotStreamActivity>; // by turn
   posted: Record<string, Posted>; // by turn
   firstId: number; // the thread's very first message: older ones than messages[0] exist when it is before that
+  lastId: number; // the thread's newest message: newer ones than messages[last] exist when windowed and it is after that
   unreadId: number; // the first message not read yet, as the server last said; 0: none
   latestId: number; // the bot's newest message id as last seen on history; 0: none
   older: "" | "loading" | "failed"; // the messages before messages[0]
+  newer: "" | "loading" | "failed"; // the messages after messages[last], while windowed
+  windowed: boolean; // messages is a window around a jumped-to message, not yet connected to the live tail
+  windowHasNew: boolean; // a new message arrived at the tail while viewing this historical window
   pagedBefore: number; // messages before this id came with loadOlder; 0: none did
   open: OpenAt;
 }
@@ -42,11 +46,12 @@ export interface OpenAt {
   jump: boolean;
   n: number;
   linked?: boolean; // by a link to that message: it is not a new one, so no line
+  toEnd?: boolean; // jump straight to the bottom (e.g. Latest / sending from an old window)
 }
 
 export function emptyThread(): ThreadState {
   return { ready: false, messages: [], turns: [], starts: [], bot: null, live: {}, posted: {},
-    firstId: 0, unreadId: 0, latestId: 0, older: "", pagedBefore: 0, open: { id: 0, jump: false, n: 0 } };
+    firstId: 0, lastId: 0, unreadId: 0, latestId: 0, older: "", newer: "", windowed: false, windowHasNew: false, pagedBefore: 0, open: { id: 0, jump: false, n: 0 } };
 }
 
 const RUNNING = new Set(["starting", "running"]);
@@ -72,6 +77,12 @@ export function hasOlder(t: ThreadState): boolean {
   return first > 0 && t.firstId > 0 && t.firstId < first;
 }
 
+/** hasNewer: the thread is viewing a historical window with newer messages below the ones here. */
+export function hasNewer(t: ThreadState): boolean {
+  const last = lastMessageId(t);
+  return t.windowed && last > 0 && t.lastId > 0 && t.lastId > last;
+}
+
 /** withOlder puts messages, the ones right before id before, on top of what is here. */
 export function withOlder(t: ThreadState, before: number, messages: BotStreamMessage[], firstId: number): ThreadState {
   if (t.messages[0]?.id !== before) return t;
@@ -79,9 +90,32 @@ export function withOlder(t: ThreadState, before: number, messages: BotStreamMes
   return { ...t, messages: [...older, ...t.messages], firstId, pagedBefore: t.pagedBefore || before, older: "" };
 }
 
+/** withNewer puts messages, the ones right after id after, below what is here. */
+export function withNewer(t: ThreadState, after: number, messages: BotStreamMessage[], lastId: number): ThreadState {
+  if (lastMessageId(t) !== after) return t;
+  const newer = messages.filter((m) => m.id > after);
+  const next = [...t.messages, ...newer];
+  const end = next[next.length - 1]?.id ?? 0;
+  const top = Math.max(t.lastId, lastId, end);
+  const stillWindowed = newer.length > 0 && top > end;
+  return { ...t, messages: next, lastId: top, newer: "", windowed: stillWindowed, windowHasNew: stillWindowed ? t.windowHasNew : false };
+}
+
+/** withWindow replaces the loaded messages with a window around a target message. */
+export function withWindow(t: ThreadState, messages: BotStreamMessage[], firstId: number, lastId: number, unreadId: number): ThreadState {
+  const end = messages[messages.length - 1]?.id ?? 0;
+  const top = Math.max(lastId, end);
+  return { ...t, messages, firstId, lastId: top, unreadId, older: "", newer: "", windowed: end > 0 && top > end, windowHasNew: false, pagedBefore: end };
+}
+
 /** openAt marks message id as the first new one, and goes to it if jump. */
 export function openAt(t: ThreadState, id: number, jump: boolean, linked = false): ThreadState {
   return { ...t, open: { id, jump, n: t.open.n + 1, linked } };
+}
+
+/** openEnd jumps the chat to the bottom (used when leaving a historical window via Latest or Send). */
+export function openEnd(t: ThreadState): ThreadState {
+  return { ...t, open: { id: 0, jump: true, n: t.open.n + 1, toEnd: true } };
 }
 
 function withMessage(t: ThreadState, m: BotStreamMessage): ThreadState {
@@ -137,7 +171,7 @@ export function applyEvent<K extends keyof BotSSEEventMap>(t: ThreadState, threa
     case "bot":
       return { ...t, bot: data as BotSSEEventMap["bot"] };
     case "ready":
-      return { ...withoutEnded(t), bot: data as BotSSEEventMap["ready"], ready: true, older: t.older === "failed" ? "" : t.older };
+      return { ...withoutEnded(t), bot: data as BotSSEEventMap["ready"], ready: true, older: t.older === "failed" ? "" : t.older, newer: t.newer === "failed" ? "" : t.newer };
     case "turns": {
       const turns = (data as BotSSEEventMap["turns"]).turns;
       // a turn's end arrives just before its reply: its live bubble waits for that, or for the
@@ -147,12 +181,15 @@ export function applyEvent<K extends keyof BotSSEEventMap>(t: ThreadState, threa
     case "starts":
       return { ...t, starts: (data as BotSSEEventMap["starts"]).starts };
     case "history": {
-      const { firstId, unreadId, latestId } = data as BotSSEEventMap["history"];
-      return { ...t, firstId, unreadId, latestId: Math.max(t.latestId, latestId ?? 0) };
+      const { firstId, lastId, unreadId, latestId } = data as BotSSEEventMap["history"];
+      return { ...t, firstId, lastId: Math.max(t.lastId, lastId ?? 0), unreadId, latestId: Math.max(t.latestId, latestId ?? 0) };
     }
     case "message": {
       const m = data as BotSSEEventMap["message"];
-      return m.threadId === threadId ? withMessage(t, m) : t;
+      if (m.threadId !== threadId) return t;
+      if (t.windowed && m.id > lastMessageId(t)) return { ...t, lastId: Math.max(t.lastId, m.id), windowHasNew: true };
+      const next = withMessage(t, m);
+      return m.id > next.lastId ? { ...next, lastId: m.id } : next;
     }
     case "cards": {
       const { messageId, cards } = data as BotSSEEventMap["cards"];
@@ -395,13 +432,14 @@ export function chatItems(t: ThreadState, outbox: OutMessage[]): ChatItem[] {
     const turn = turns.get(m.turnId);
     const start = asked.get(m.turnId) === m.id ? starts.get(m.turnId) : undefined;
     items.push({ kind: "message", key, message: m, steps: first ? (t.posted[m.turnId]?.steps ?? []) : [], agentUrl: m.role === "bot" ? (turn?.agentUrl ?? "") : "",
-      ...(first && turn?.startedAt && { startedAt: turn.startedAt }), ...(start && { start }), ...(m.role === "user" && working && turn?.status === "queued" && !start && { next: true }) });
+      ...(first && turn?.startedAt && { startedAt: turn.startedAt }), ...(start && { start }), ...(!t.windowed && m.role === "user" && working && turn?.status === "queued" && !start && { next: true }) });
     if (turn?.status === "failed" && !starts.has(turn.id) && !replied.has(turn.id) && lastOfTurn.get(turn.id) === m.id) items.push({ kind: "failed", key: `failed-${turn.id}`, turn });
   };
   for (const m of read) {
     noticesBefore(Date.parse(m.createdAt));
     lay(m);
   }
+  if (t.windowed) return folded(t, items);
   noticesBefore(Infinity);
   const past = items;
   items = [];

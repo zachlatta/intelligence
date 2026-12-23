@@ -3,7 +3,7 @@
 
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { BotRosterRow, BotStreamGoal } from "../api/types.gen";
-import { chatItems, isOpen, type FoldItem, emptyThread, hasOlder, lastMessageId, threadGoals, threadStatus } from "./chatstate";
+import { chatItems, isOpen, type FoldItem, emptyThread, hasNewer, hasOlder, lastMessageId, threadGoals, threadStatus } from "./chatstate";
 import { Composer } from "./composer";
 import { Engine, threadName } from "./engine";
 import { goalStats, goalStatus } from "./goals";
@@ -41,9 +41,18 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
   const newest = items.findLast((i) => i.kind !== "start")?.key;
   const lastMessage = lastMessageId(thread);
   const more = hasOlder(thread);
-  const { open, older } = thread;
+  const moreNewer = hasNewer(thread);
+  const { open, older, newer } = thread;
   const [unfolded, setUnfolded] = useState<ReadonlySet<number>>(new Set()); // a message in each fold the reader opened
+  const [highlighted, setHighlighted] = useState(0);
   const newAt = open.id && !open.linked ? items.find((i) => i.kind === "message" && i.message.id >= open.id)?.key : undefined;
+
+  useEffect(() => {
+    if (!open.linked || !open.id) return;
+    setHighlighted(open.id);
+    const t = setTimeout(() => setHighlighted((cur) => (cur === open.id ? 0 : cur)), 2600);
+    return () => clearTimeout(t);
+  }, [open.id, open.linked, open.n]);
 
   const filled = useRef(0); // pages since the reader last went up
   const loadOlder = useCallback((screens = OLDER_SCREENS) => {
@@ -60,14 +69,38 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
   const wantsOlder = shown && more && older === "";
   const nearTop = useRef<(() => void) | null>(null);
   nearTop.current = wantsOlder ? loadOlder : null;
+
+  const loadNewer = useCallback((screens = OLDER_SCREENS) => {
+    const b = box.current;
+    if (!nearBottom.current || !b || b.clientHeight <= 0) return;
+    const dist = b.scrollHeight - b.clientHeight - b.scrollTop;
+    if (dist >= b.clientHeight * screens) return;
+    nearBottom.current = null;
+    void engine.loadNewer(botId, threadId);
+  }, [engine, botId, threadId]);
+  const goDown = useCallback(() => {
+    loadNewer(Infinity);
+  }, [loadNewer]);
+  const wantsNewer = shown && moreNewer && newer === "";
+  const nearBottom = useRef<(() => void) | null>(null);
+  nearBottom.current = wantsNewer ? loadNewer : null;
+
   useEffect(() => {
-    // at the top there is nothing to scroll: the wheel, or a finger that pulls down, asks for more
+    // at an edge there is nothing to scroll: the wheel, or a finger pull, asks for more
     const b = box.current;
     if (!b) return;
     let y = 0;
-    const wheel = (e: WheelEvent): void => { if (e.deltaY < 0 && b.scrollTop <= 0) goUp(); };
+    const atBottom = (): boolean => b.scrollHeight - b.clientHeight - b.scrollTop <= 2;
+    const wheel = (e: WheelEvent): void => {
+      if (e.deltaY < 0 && b.scrollTop <= 0) goUp();
+      else if (e.deltaY > 0 && atBottom()) goDown();
+    };
     const start = (e: TouchEvent): void => { y = e.touches[0]?.clientY ?? 0; };
-    const pull = (e: TouchEvent): void => { if ((e.touches[0]?.clientY ?? 0) > y + 10 && b.scrollTop <= 0) goUp(); };
+    const pull = (e: TouchEvent): void => {
+      const cy = e.touches[0]?.clientY ?? 0;
+      if (cy > y + 10 && b.scrollTop <= 0) goUp();
+      else if (cy < y - 10 && atBottom()) goDown();
+    };
     b.addEventListener("wheel", wheel, { passive: true });
     b.addEventListener("touchstart", start, { passive: true });
     b.addEventListener("touchmove", pull, { passive: true });
@@ -76,7 +109,10 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
       b.removeEventListener("touchstart", start);
       b.removeEventListener("touchmove", pull);
     };
-  }, [goUp]);
+  }, [goUp, goDown]);
+
+  const shownRef = useRef(shown);
+  shownRef.current = shown;
 
   useLayoutEffect(() => {
     if (!box.current || !content.current) return;
@@ -87,13 +123,17 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
       },
       moved: (byReader) => {
         engine.places.set(threadId, s.current());
-        if (byReader) filled.current = 0;
+        if (byReader) {
+          filled.current = 0;
+          if (shownRef.current && s.atEnd) engine.reachedTail(botId, threadId);
+        }
         nearTop.current?.();
+        nearBottom.current?.();
       },
     });
     scroller.current = s;
     return () => s.close();
-  }, [engine, threadId]);
+  }, [engine, botId, threadId]);
 
   // the first time there is something to show, go to what is new, or where the reader was
   const restored = useRef(false);
@@ -106,7 +146,10 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
     const marked = open.n !== opened.current;
     opened.current = open.n;
     if (first) restored.current = true;
-    if (marked && open.id && open.jump) {
+    if (marked && open.toEnd) {
+      scroller.current?.toEnd();
+      if (shownRef.current && !moreNewer) engine.reachedTail(botId, threadId);
+    } else if (marked && open.id && open.jump) {
       scroller.current?.openAt(open.id);
     } else if (first) {
       scroller.current?.restore(engine.places.get(threadId));
@@ -119,13 +162,35 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
   useEffect(() => {
     if (wantsOlder) loadOlder(FILL_SCREENS); // short enough to be near its top already
   }, [wantsOlder, items, loadOlder]);
-  const showed = useRef(false);
   useEffect(() => {
-    if (showed.current && scroller.current && !scroller.current.atEnd) setNews(true); // not for what it opened with
+    if (wantsNewer) loadNewer(FILL_SCREENS); // short enough to be near its bottom already
+  }, [wantsNewer, items, loadNewer]);
+  const showed = useRef(false);
+  const wasWindowed = useRef(thread.windowed);
+  const seenOpen = useRef(open.n);
+  const seenLastId = useRef(thread.lastId);
+  useEffect(() => {
+    const jumped = open.n !== seenOpen.current;
+    seenOpen.current = open.n;
+    const grew = thread.lastId > seenLastId.current && seenLastId.current > 0;
+    seenLastId.current = thread.lastId;
+    if (jumped || thread.windowed || wasWindowed.current) {
+      setNews(false);
+      wasWindowed.current = thread.windowed;
+      showed.current = restored.current;
+      return;
+    }
+    if (showed.current && grew && scroller.current && !scroller.current.atEnd) setNews(true); // only when a new message arrives at the tail
     showed.current = restored.current;
-  }, [newest]);
+  }, [newest, thread.windowed, thread.lastId, open.n]);
 
-  const toEnd = useCallback(() => scroller.current?.toEnd(), []);
+  const toEnd = useCallback(() => {
+    if (moreNewer) engine.jumpToLatest(botId, threadId);
+    else {
+      scroller.current?.toEnd();
+      if (shownRef.current) engine.reachedTail(botId, threadId);
+    }
+  }, [moreNewer, engine, botId, threadId]);
   const resizing = useCallback((fn: () => void) => (scroller.current ? scroller.current.resizing(fn) : fn()), []);
   const toggle = useCallback((fold: FoldItem) => {
     scroller.current?.keep(fold.key);
@@ -155,12 +220,12 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
             {items.map((item) => (
               <Fragment key={item.key}>
                 {item.key === newAt && <NewLine />}
-                {item.kind !== "fold" ? <Row item={item} send={sendFromCard} retry={retry} retryLabel={retryLabel} /> : (
+                {item.kind !== "fold" ? <Row item={item} highlighted={item.kind === "message" && highlighted === item.message.id} send={sendFromCard} retry={retry} retryLabel={retryLabel} /> : (
                   <>
                     <FoldRow item={item} open={isOpen(item, unfolded)} toggle={toggle} />
                     {isOpen(item, unfolded) && (
                       <>
-                        {item.items.map((i) => i.kind !== "fold" && <Row key={i.key} item={i} send={sendFromCard} retry={retry} retryLabel={retryLabel} />)}
+                        {item.items.map((i) => i.kind !== "fold" && <Row key={i.key} item={i} highlighted={i.kind === "message" && highlighted === i.message.id} send={sendFromCard} retry={retry} retryLabel={retryLabel} />)}
                         <button type="button" onClick={() => toggle(item)} data-fold-close
                           className="tap flex items-center justify-center gap-1.5 self-center rounded-full px-3.5 py-1 text-[13px] font-medium text-fg-2 hover:bg-raised">
                           <span className="inline-flex rotate-180"><Icon name="chevron" size={14} /></span>Fold {item.count === 1 ? "it" : `these ${item.count} messages`}
@@ -171,13 +236,14 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
                 )}
               </Fragment>
             ))}
+            {moreNewer && thread.ready && <Newer failed={newer === "failed"} retry={() => void engine.loadNewer(botId, threadId)} />}
             {!items.length && <p className="m-auto text-center text-[14.5px] text-muted">{gone ? "This thread is not here any more." : thread.ready ? "No messages in this thread yet. Say hello." : offlineSnapshot ? "Not saved on this device. Connect to load this chat." : "Loading…"}</p>}
           </div>
         </div>
-        {!atEnd && (
+        {(!atEnd || moreNewer) && (
           <button type="button" onClick={toEnd} data-to-end
             className="tap absolute bottom-3 left-1/2 inline-flex h-9 -translate-x-1/2 items-center gap-1.5 rounded-full border border-solid border-line-strong bg-panel px-3.5 text-[13px] font-medium shadow-md">
-            <Icon name="down" size={15} />{news ? "New messages" : "Latest"}
+            <Icon name="down" size={15} />{(thread.windowed ? thread.windowHasNew : news) ? "New messages" : "Latest"}
           </button>
         )}
       </div>
@@ -205,6 +271,16 @@ function Older({ failed, waits, retry, load }: { failed: boolean; waits: boolean
   return (
     <div data-older={failed ? "failed" : waits ? "waits" : "loading"} role="status" className="flex h-11 shrink-0 items-center justify-center gap-2 text-[13px] text-muted">
       {failed ? <>Older messages did not load.<button type="button" onClick={retry} className={button}>Retry</button></> : waits ? <button type="button" onClick={load} className={button}>Load older messages</button> : "Loading older messages…"}
+    </div>
+  );
+}
+
+/** Newer holds the place of messages after a jumped-to window while they load. */
+function Newer({ failed, retry }: { failed: boolean; retry: () => void }): ReactNode {
+  const button = "tap rounded-full border border-solid border-line-strong px-3.5 py-1 font-semibold text-fg hover:bg-raised";
+  return (
+    <div data-newer={failed ? "failed" : "loading"} role="status" className="flex h-11 shrink-0 items-center justify-center gap-2 text-[13px] text-muted">
+      {failed ? <>Newer messages did not load.<button type="button" onClick={retry} className={button}>Retry</button></> : "Loading newer messages…"}
     </div>
   );
 }

@@ -28,8 +28,11 @@ import (
 // botStreamTail is how many of a thread's newest messages a fresh bot stream starts from.
 const botStreamTail = 100
 
-// botStreamPage is how many older messages ?before_event_id= answers with.
+// botStreamPage is how many older or newer messages ?before_event_id= and ?newer_than= answer with.
 const botStreamPage = 50
+
+// botStreamAround is how many messages before and after ?around_event_id= a window includes.
+const botStreamAround = 25
 
 // botStreamCatchUp is how many messages at most are sent after a given one.
 const botStreamCatchUp = 1000
@@ -104,10 +107,12 @@ type botStreamMessage struct {
 	CreatedAt   time.Time       `json:"createdAt" tstype:"string"`
 }
 
-// botStreamHistory is "history": where the thread's messages begin, so a page knows whether there are
-// older ones than it has, the first the owner has not read (0: none), and the bot's newest message id.
+// botStreamHistory is "history": where the thread's messages begin and end, so a page knows
+// whether there are older or newer ones than it has, the first the owner has not read (0: none),
+// and the bot's newest message id.
 type botStreamHistory struct {
 	FirstID  int64 `json:"firstId"`
+	LastID   int64 `json:"lastId"`
 	UnreadID int64 `json:"unreadId"`
 	LatestID int64 `json:"latestId,omitempty"`
 }
@@ -351,32 +356,40 @@ func botTurnLabel(status, activeTurn string, queued int64) string {
 	return "Idle"
 }
 
-// readBotHistory is where the thread's messages, and its unread ones, begin, and the bot's newest message.
+// readBotHistory is where the thread's messages begin and end, where its unread ones begin, and
+// the bot's newest message.
 func readBotHistory(ctx context.Context, v viewer, ref botRef) (h botStreamHistory, err error) {
 	err = v.pool.QueryRow(ctx, `SELECT coalesce((SELECT id FROM bot_messages WHERE thread_id = $2::uuid ORDER BY id LIMIT 1), 0),
+		coalesce((SELECT id FROM bot_messages WHERE thread_id = $2::uuid ORDER BY id DESC LIMIT 1), 0),
 		coalesce((SELECT min(message_id) FROM bot_unread_messages WHERE bot_id = $1::uuid AND thread_id = $2::uuid), 0),
-		coalesce((SELECT max(id) FROM bot_messages WHERE bot_id = $1::uuid), 0)`, ref.ID, ref.Thread).Scan(&h.FirstID, &h.UnreadID, &h.LatestID)
+		coalesce((SELECT max(id) FROM bot_messages WHERE bot_id = $1::uuid), 0)`, ref.ID, ref.Thread).Scan(&h.FirstID, &h.LastID, &h.UnreadID, &h.LatestID)
 	return h, err
 }
 
 // readBotMessages is the thread's newest limit messages after id after and before id before (0: no
 // such bound), oldest first, with their attachments rendered and their cards hydrated.
 func (a *app) readBotMessages(ctx context.Context, r *http.Request, v viewer, thread string, after, before int64, limit int) ([]botStreamMessage, error) {
+	return a.readBotMessagesOrdered(ctx, r, v, thread, after, before, limit, true)
+}
+
+// readBotMessagesOrdered is readBotMessages with newest choosing whether to take the newest limit
+// messages (ORDER BY id DESC LIMIT) or the oldest limit messages (ORDER BY id ASC LIMIT), always
+// returned oldest first.
+func (a *app) readBotMessagesOrdered(ctx context.Context, r *http.Request, v viewer, thread string, after, before int64, limit int, newest bool) ([]botStreamMessage, error) {
+	order := "DESC"
+	if !newest {
+		order = "ASC"
+	}
 	rows, err := v.pool.Query(ctx, `SELECT m.id, m.thread_id::text, m.role, m.origin_class, m.author, m.body, coalesce(m.turn_id::text, ''), coalesce(m.client_message_id, ''), m.created_at,
 			s.from_owner, s.sender, CASE WHEN m.role = 'bot' AND t.backup_for <> '' THEN t.provider || '/' || t.model ELSE '' END, CASE WHEN m.role = 'bot' THEN coalesce(t.backup_for, '') ELSE '' END,
-			CASE m.role WHEN 'user' THEN m.origin_class <> 'owner'
-				WHEN 'bot' THEN t.kind = 'message' AND NOT t.asked_owner AND t.notify_count = 0
-					AND (t.trigger_message_id IS NOT NULL OR t.retry_of_turn_id IS NOT NULL)
-					AND NOT EXISTS (SELECT 1 FROM bot_messages u WHERE u.id = t.trigger_message_id AND u.role = 'user' AND u.origin_class = 'owner')
-					AND NOT EXISTS (SELECT 1 FROM bot_messages u WHERE u.turn_id = t.id AND u.role = 'user' AND u.origin_class = 'owner')
-					AND NOT EXISTS (SELECT 1 FROM bot_turns r JOIN bot_messages u ON u.turn_id = r.id AND u.role = 'user' AND u.origin_class = 'owner' WHERE r.retry_of_turn_id = t.id)
-				ELSE false END IS TRUE,
+			bs.between_bots,
 			CASE WHEN m.role <> 'user' THEN NULL WHEN t.id IS NULL THEN m.created_at WHEN t.retry_of_turn_id IS NULL THEN coalesce(t.started_at, t.finished_at)
 				ELSE (WITH RECURSIVE tries AS (SELECT x.id, x.retry_of_turn_id, x.started_at FROM bot_turns x WHERE x.id = t.retry_of_turn_id
 					UNION SELECT x.id, x.retry_of_turn_id, x.started_at FROM bot_turns x JOIN tries y ON x.id = y.retry_of_turn_id)
 					SELECT min(started_at) FROM tries) END
-		FROM (SELECT * FROM bot_messages WHERE thread_id = $1 AND id > $2 AND ($3::bigint = 0 OR id < $3) ORDER BY id DESC LIMIT $4) m
+		FROM (SELECT * FROM bot_messages WHERE thread_id = $1 AND id > $2 AND ($3::bigint = 0 OR id < $3) ORDER BY id `+order+` LIMIT $4) m
 		JOIN bot_message_senders s ON s.message_id = m.id
+		JOIN bot_message_search bs ON bs.id = m.id
 		LEFT JOIN bot_turns t ON t.id = m.turn_id ORDER BY m.id`, thread, after, before, limit)
 	if err != nil {
 		return nil, err
@@ -569,6 +582,24 @@ func (a *app) botPageStream(v viewer) http.HandlerFunc {
 			a.botOlderMessages(w, r, flusher, v, ref, cursor.eventID, before)
 			return
 		}
+		if raw := r.URL.Query().Get("around_event_id"); raw != "" {
+			around, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil || around <= 0 {
+				http.Error(w, "around_event_id must be a positive integer", http.StatusBadRequest)
+				return
+			}
+			a.botAroundMessages(w, r, flusher, v, ref, around)
+			return
+		}
+		if raw := r.URL.Query().Get("newer_than"); raw != "" {
+			after, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil || after <= 0 {
+				http.Error(w, "newer_than must be a positive integer", http.StatusBadRequest)
+				return
+			}
+			a.botNewerMessages(w, r, flusher, v, ref, after)
+			return
+		}
 		// Subscribe before the first reads, so no change between a read and the wait is missed.
 		botWake, stopBot := a.changes.Subscribe(fleet.BotTopic(ref.ID))
 		defer stopBot()
@@ -639,6 +670,37 @@ func (a *app) botOlderMessages(w http.ResponseWriter, r *http.Request, flusher h
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	a.writeBotMessagePage(w, r, flusher, v, ref, msgs)
+}
+
+// botAroundMessages answers botPageStream's ?around_event_id=<id>: up to botStreamAround messages
+// before id, id itself, and up to botStreamAround messages after id, oldest first.
+func (a *app) botAroundMessages(w http.ResponseWriter, r *http.Request, flusher http.Flusher, v viewer, ref botRef, around int64) {
+	before, err := a.readBotMessagesOrdered(r.Context(), r, v, ref.Thread, 0, around, botStreamAround, true)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	from, err := a.readBotMessagesOrdered(r.Context(), r, v, ref.Thread, around-1, 0, botStreamAround+1, false)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	a.writeBotMessagePage(w, r, flusher, v, ref, append(before, from...))
+}
+
+// botNewerMessages answers botPageStream's ?newer_than=<id>: the oldest botStreamPage messages
+// after id, oldest first.
+func (a *app) botNewerMessages(w http.ResponseWriter, r *http.Request, flusher http.Flusher, v viewer, ref botRef, after int64) {
+	msgs, err := a.readBotMessagesOrdered(r.Context(), r, v, ref.Thread, after, 0, botStreamPage, false)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	a.writeBotMessagePage(w, r, flusher, v, ref, msgs)
+}
+
+func (a *app) writeBotMessagePage(w http.ResponseWriter, r *http.Request, flusher http.Flusher, v viewer, ref botRef, msgs []botStreamMessage) {
 	hist, err := readBotHistory(r.Context(), v, ref)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)

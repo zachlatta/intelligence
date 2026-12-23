@@ -76,9 +76,13 @@ export function sanitizeThread(t: ThreadState): ThreadState {
     live: {},
     posted: {},
     firstId: messages[0]?.id ?? 0,
+    lastId: messages[messages.length - 1]?.id ?? 0,
     unreadId: 0,
     latestId: messages[messages.length - 1]?.id ?? 0,
     older: "",
+    newer: "",
+    windowed: false,
+    windowHasNew: false,
     pagedBefore: 0,
     open: { id: 0, jump: false, n: 0 },
   };
@@ -134,9 +138,9 @@ export class OfflineCache {
     this.scheduleFlush();
   }
 
-  /** scheduleThread coalesces thread writes and runs them when idle (or on flush). */
+  /** scheduleThread coalesces thread writes and runs them when idle (or on flush). Never saves a historical window. */
   scheduleThread(accountId: string, botId: string, threadId: string, thread: ThreadState): void {
-    if (this.disabled || !accountId || !threadId || !thread.ready) return;
+    if (this.disabled || !accountId || !threadId || !thread.ready || thread.windowed) return;
     this.pendingThreads.set(threadId, { accountId, botId, thread });
     this.scheduleFlush();
   }
@@ -200,7 +204,7 @@ export class OfflineCache {
   }
 
   saveThread(accountId: string, botId: string, threadId: string, thread: ThreadState): void {
-    if (this.disabled || !accountId || !threadId || !thread.ready) return;
+    if (this.disabled || !accountId || !threadId || !thread.ready || thread.windowed) return;
     const meta = this.ensureAccount(accountId);
     const clean = sanitizeThread(thread);
     const bytes = JSON.stringify(clean).length;

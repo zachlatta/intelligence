@@ -3,7 +3,8 @@ import { installDom, type DomEnv } from "./testutil/dom.ts";
 import { FakeEventSource } from "./testutil/eventsource.ts";
 import type { BotRosterRow, BotStreamGoal, BotStreamMessage, BotStreamStart, BotStreamState, BotStreamTurn } from "./api/types.gen.ts";
 import { SKILLS_DIR } from "./bots/logic.ts";
-import { applyEvent, chatItems, emptyThread, hasOlder, isOpen, lastMessageId, openAt, startText, threadCancelTarget, threadGoals, threadStatus, withOlder, type OutMessage, type ThreadState } from "./bots_next/chatstate.ts";
+import { applyEvent, chatItems, emptyThread, hasNewer, hasOlder, isOpen, lastMessageId, openAt, startText, threadCancelTarget, threadGoals, threadStatus, withNewer, withOlder, withWindow, type OutMessage, type ThreadState } from "./bots_next/chatstate.ts";
+import { hitSpeaker, messageSearchQuery, parseSearchRow, searchTerms, snippetSegments } from "./bots_next/search.ts";
 import { answerTo, Engine } from "./bots_next/engine.ts";
 import { patchHTML } from "./bots_next/html.ts";
 import { Drafts, ScrollPlaces, type Draft, type KeyValue } from "./bots_next/memory.ts";
@@ -169,7 +170,7 @@ describe("a thread's state", () => {
   });
 
   test("older messages go on top, and no row below them changes its key", () => {
-    let t = applyEvent(emptyThread(), "th-1", "history", { firstId: 1, unreadId: 6 });
+    let t = applyEvent(emptyThread(), "th-1", "history", { firstId: 1, lastId: 6, unreadId: 6 });
     expect(hasOlder(t)).toBe(false); // nothing to load before
     for (const m of [msg(5, { turnId: "a" }), msg(6, { turnId: "a" })]) t = applyEvent(t, "th-1", "message", m);
     expect([hasOlder(t), t.unreadId]).toEqual([true, 6]);
@@ -187,6 +188,67 @@ describe("a thread's state", () => {
     // a new connection tries again what did not load
     expect(applyEvent({ ...t, older: "failed" }, "th-1", "ready", state()).older).toBe("");
     expect(openAt(t, 6, true).open).toEqual({ id: 6, jump: true, n: 1, linked: false });
+  });
+
+  test("windowed jump supports loading both older and newer messages without gaps and hides live/outbox/future-notice items", () => {
+    let t = withWindow(emptyThread(), [msg(50, { createdAt: "2026-12-10T10:00:00Z" }), msg(51, { createdAt: "2026-12-10T10:01:00Z" }), msg(52, { createdAt: "2026-12-10T10:02:00Z" })], 1, 100, 0);
+    t = applyEvent(t, "th-1", "turns", { turns: [turn("live-1", "running", { messageIds: [100] })] });
+    t = applyEvent(t, "th-1", "starts", { starts: [start("future-r", { kind: "routine", createdAt: "2026-12-23T10:00:00Z" })] });
+    expect([hasOlder(t), hasNewer(t), t.windowed, t.windowHasNew]).toEqual([true, true, true, false]);
+    // in a window, no live reply, outbox message, or future notice sits under yesterday's messages
+    const windowItems = chatItems(t, [{ clientId: "c1", threadId: "th-1", status: "sending" } as OutMessage]);
+    expect(windowItems.some((i) => i.kind === "live" || i.kind === "out" || i.kind === "start")).toBe(false);
+    // a live message arriving at the tail while windowed updates lastId and marks windowHasNew without creating a gap
+    t = applyEvent(t, "th-1", "message", msg(101));
+    expect(t.messages.map((m) => m.id)).toEqual([50, 51, 52]);
+    expect([t.lastId, t.windowHasNew, hasNewer(t)]).toEqual([101, true, true]);
+    // loading a newer page appends below and stays windowed until lastId is reached
+    t = withNewer({ ...t, newer: "loading" }, 52, [msg(53), msg(54)], 101);
+    expect(t.messages.map((m) => m.id)).toEqual([50, 51, 52, 53, 54]);
+    expect([hasNewer(t), t.windowed, t.newer, t.windowHasNew]).toEqual([true, true, "", true]);
+    // reaching lastId clears windowed and windowHasNew so live messages resume appending
+    t = withNewer(t, 54, [msg(101)], 101);
+    expect([hasNewer(t), t.windowed, t.windowHasNew]).toEqual([false, false, false]);
+    t = applyEvent(t, "th-1", "message", msg(102));
+    expect(t.messages.map((m) => m.id)).toEqual([50, 51, 52, 53, 54, 101, 102]);
+  });
+
+  test("message search query requires 2+ chars, parses rows, speakers, and snippet highlights", () => {
+    expect(messageSearchQuery("   ")).toBe("");
+    expect(messageSearchQuery("a")).toBe("");
+    expect(messageSearchQuery("ok", 25)).toBe(
+      "SELECT id, bot_id, bot_slug, bot_name, archived, thread_id, is_default_thread, role, from_owner, sender, snippet, created_at, between_bots FROM search_bot_messages('ok', 25)",
+    );
+    expect(messageSearchQuery("ok", 51, 50)).toBe(
+      "SELECT id, bot_id, bot_slug, bot_name, archived, thread_id, is_default_thread, role, from_owner, sender, snippet, created_at, between_bots FROM search_bot_messages('ok', 51, 50)",
+    );
+    expect(messageSearchQuery("parking 'pass'", 25)).toBe(
+      "SELECT id, bot_id, bot_slug, bot_name, archived, thread_id, is_default_thread, role, from_owner, sender, snippet, created_at, between_bots FROM search_bot_messages('parking ''pass''', 25)",
+    );
+    expect(searchTerms("  Alpha beta ALPHA  gamma  ")).toEqual(["Alpha", "beta", "gamma"]);
+    const hit = parseSearchRow([42, "b-1", "maple", "Maple", true, "th-2", false, "user", false, "Scout", "Line one\nBooked north shelter ref-8842", "2026-12-23T08:00:00Z", true]);
+    expect(hit).toEqual({
+      id: 42, botId: "b-1", botSlug: "maple", botName: "Maple", archived: true,
+      threadId: "th-2", isDefaultThread: false, role: "user", fromOwner: false,
+      sender: "Scout", snippet: "Line one\nBooked north shelter ref-8842",
+      createdAt: "2026-12-23T08:00:00Z", betweenBots: true,
+    });
+    expect(hitSpeaker({ fromOwner: true, sender: "", role: "user", botName: "Maple" })).toBe("You");
+    expect(hitSpeaker({ fromOwner: false, sender: "Scout", role: "user", botName: "Maple" })).toBe("Scout");
+    expect(hitSpeaker({ fromOwner: false, sender: "", role: "bot", botName: "Maple" })).toBe("Maple");
+
+    expect(snippetSegments("First line\nBooked north shelter ref-8842 at https://example.org/lot-4", "SHELT 8842")).toEqual([
+      { text: "Booked north ", hit: false },
+      { text: "shelt", hit: true },
+      { text: "er ref-", hit: false },
+      { text: "8842", hit: true },
+      { text: " at https://example.org/lot-4", hit: false },
+    ]);
+    // long lines trim around the match with ellipsis
+    const long = "a".repeat(120) + " targetword " + "b".repeat(120);
+    const parts = snippetSegments(long, "targetword", 60);
+    expect(parts.some((p) => p.hit && p.text === "targetword")).toBe(true);
+    expect(parts.map((p) => p.text).join("")).toContain("…");
   });
 
   const at = (min: number): string => new Date(Date.UTC(2026, 0, 2, 10, min)).toISOString();
@@ -978,15 +1040,24 @@ describe("in a page", () => {
       expect(opened()).toEqual([6, true, true]);
       engine.router.go({ bot: "chief", message: 2 });
       const es = last();
-      expect(es.url).toContain("before_event_id=5");
-      expect(es.url).toContain("after_event_id=1");
-      es.emit("history", { firstId: 1, unreadId: 0 });
+      expect(es.url).toContain("around_event_id=2");
+      es.emit("history", { firstId: 1, lastId: 7, unreadId: 0 });
       for (const id of [2, 3, 4]) es.emit("message", m(id));
       es.emit("ready", {});
       await settle();
       await settle();
       expect(opened()).toEqual([2, true, true]);
+      expect(thread().messages.map((x) => x.id)).toEqual([2, 3, 4]);
+      expect([hasOlder(thread()), hasNewer(thread())]).toEqual([true, true]);
+      void engine.loadNewer("chief", "th-chief");
+      const newerEs = last();
+      expect(newerEs.url).toContain("newer_than=4");
+      newerEs.emit("history", { firstId: 1, lastId: 7, unreadId: 0 });
+      for (const id of [5, 6, 7]) newerEs.emit("message", m(id));
+      newerEs.emit("ready", {});
+      await settle();
       expect(thread().messages.map((x) => x.id)).toEqual([2, 3, 4, 5, 6, 7]);
+      expect(hasNewer(thread())).toBe(false);
     });
 
     test("with the browser's back keeps the reader's place, under the line all the same", () => {
@@ -1158,6 +1229,47 @@ describe("in a page", () => {
         { url: "/api/bots/chief/turns/t-1/retry", body: {} },
         { url: "/api/bots/chief/turns/t-2/retry", body: { resume: true } },
       ]);
+    });
+
+    test("windowed view never marks latestId as read, and a notification for a new message opens the live chat", async () => {
+      const reads: unknown[] = [];
+      globalThis.fetch = (async (url: string, init?: RequestInit) => {
+        if (String(url).endsWith("/read")) reads.push(init?.body ? JSON.parse(String(init.body)) : null);
+        return new Response(JSON.stringify({ columns: [], rows: [] }), { headers: { "Content-Type": "application/json" } });
+      }) as unknown as typeof fetch;
+      begin();
+      // Open chat normally with unread messages 98..100 at the end.
+      last().emit("history", { firstId: 1, lastId: 100, unreadId: 98, latestId: 100 });
+      last().emit("message", m(98));
+      last().emit("message", m(99));
+      last().emit("message", m(100));
+      last().emit("ready", state());
+      reads.length = 0;
+
+      // Put the thread into a historical window around message 20 (latestId is 105).
+      engine.store.set({
+        threads: {
+          ...engine.store.get().threads,
+          "th-chief": withWindow(thread(), [m(19), m(20), m(21)], 1, 100, 98),
+        },
+      });
+      // A newer message 105 arrives on the live stream while viewing the old window:
+      // it must stay windowed and MUST NOT send /read with latestId 105.
+      last().emit("message", m(105));
+      expect(thread().windowed).toBe(true);
+      expect(thread().windowHasNew).toBe(true);
+      expect(reads).toEqual([]);
+
+      // Tapping a notification for the new message (?message=106) exits the window and opens the live chat.
+      engine.router.go({ bot: "chief", message: 106 });
+      const reopened = last();
+      reopened.emit("history", { firstId: 1, lastId: 106, unreadId: 98, latestId: 106 });
+      reopened.emit("message", m(105));
+      reopened.emit("message", m(106));
+      reopened.emit("ready", state());
+      expect(thread().windowed).toBe(false);
+      expect(thread().open.id).toBe(106);
+      expect(reads).toEqual([{ lastReadMessageId: 106 }]);
     });
   });
 });

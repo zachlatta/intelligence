@@ -637,4 +637,22 @@ describe("OfflineCache", () => {
     drafts.set("b1", "th-1", "Hello there abc");
     expect(warnings).toBe(1);
   });
+
+  test("OfflineCache never saves a historical search window over the chat's last messages, and sanitizeThread populates window fields", () => {
+    type Msg = Parameters<typeof sanitizeThread>[0]["messages"][number];
+    const m = (id: number): Msg => ({ id, threadId: "th-1", role: "bot", originClass: "bot", html: "", turnId: "", createdAt: "2026-12-23T00:00:00Z" } as Msg);
+    const store = memory();
+    const cache = new OfflineCache(store);
+    const tail = { ...emptyThread(), ready: true, messages: [m(198), m(199), m(200)], firstId: 1, lastId: 200 };
+    cache.saveThread("acct-1", "bot-1", "th-1", tail);
+    const pastWindow = { ...emptyThread(), ready: true, messages: [m(10), m(11), m(12)], firstId: 1, lastId: 200, windowed: true, windowHasNew: true };
+    cache.saveThread("acct-1", "bot-1", "th-1", pastWindow);
+    cache.scheduleThread("acct-1", "bot-1", "th-1", pastWindow);
+    cache.flush();
+
+    const loaded = cache.load();
+    expect(loaded?.threads["th-1"]?.messages.map((x) => x.id)).toEqual([198, 199, 200]);
+    const clean = sanitizeThread(pastWindow);
+    expect([clean.lastId, clean.newer, clean.windowed, clean.windowHasNew]).toEqual([12, "", false, false]);
+  });
 });
