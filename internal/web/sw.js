@@ -10,8 +10,8 @@ const SHELL_ASSETS = [
   "/localtime.js",
 ];
 // If the server accepts TCP but does not answer within this window, serve the cached Bots shell
-// so opening the app offline or on a dead link stays under 1 s.
-const OFFLINE_NAV_TIMEOUT_MS = 850;
+// so a hung link opens the saved copy without treating a normal 1–3 s phone load as offline.
+const OFFLINE_NAV_TIMEOUT_MS = 4000;
 
 // Minimal unauthenticated Bots shell used only when the server is unreachable. Its assets use
 // ?offline=1 so this worker only intercepts subresources for the offline shell and adds 0 ms to
@@ -52,12 +52,9 @@ function offlineAssetPath(url) {
 
 function isProxyFailure(res) {
   if (!res || typeof res.status !== "number") return false;
-  if (res.status >= 500) return true;
-  if (res.status === 404) {
-    const appHeader = res.headers && typeof res.headers.get === "function" ? res.headers.get("X-Intelligence-App") : "";
-    return !appHeader;
-  }
-  return false;
+  const appHeader = res.headers && typeof res.headers.get === "function" ? res.headers.get("X-Intelligence-App") : "";
+  if (appHeader) return false;
+  return res.status === 404 || res.status >= 500;
 }
 
 function offlineShellResponse() {
@@ -90,8 +87,8 @@ function navigateBotsWithFallback(event, ev) {
   return Promise.all([caches.match("/bots_next.js"), caches.match("/__offline_has_copy")])
     .then(([shellHit, copyHit]) => {
       if (!shellHit) return network.catch(plainOfflineResponse);
-      // Only race against the 850 ms timeout when a saved offline copy actually exists on device;
-      // without one, a slow (>850 ms) working server must finish loading the live app.
+      // Only race against the 4 s timeout when a saved offline copy actually exists on device;
+      // without one, a slow (>4 s) working server must finish loading the live app.
       if (!copyHit) {
         return network.then(
           (res) => (isProxyFailure(res) ? offlineShellResponse() : res),

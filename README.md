@@ -5895,8 +5895,8 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   - `/bots` opens without a connection: `sw.js` serves a static shell, and the app shows the bot
     list and the last chats read from the browser's storage (`ts/bots_next/offline_cache.ts`),
     marked Offline with when they were saved and with nothing shown as live. `sw.js` does so when
-    the server cannot be reached, when a proxy answers for it (a 5xx, or a 404 without the app's
-    `X-Intelligence-App` header), or, if a copy is saved, after 850 ms without an answer. The copy
+    the server cannot be reached, when a proxy answers for it (a 404 or 5xx without the app's
+    `X-Intelligence-App` header), or, if a copy is saved, after 4 s without an answer. The copy
     is one account's, is dropped first when storage is full, and is deleted on sign-out or a 401
     (`ts/lib/offline_clear.ts`); drafts and unsent messages stay.
   - Message and page HTML is only what the server rendered; a living page's comes in a `<template>`

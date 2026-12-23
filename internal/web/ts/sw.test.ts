@@ -11,7 +11,7 @@ import { SHELL_CACHE } from "./lib/offline_clear.ts";
 
 type Listener = (event: any) => void;
 
-function loadWorker(opts: { windows?: unknown[]; opened?: string[]; preload?: boolean; fetch?: (req: unknown) => Promise<unknown>; caches?: Map<string, unknown> } = {}) {
+function loadWorker(opts: { windows?: unknown[]; opened?: string[]; preload?: boolean; fetch?: (req: unknown) => Promise<unknown>; caches?: Map<string, unknown>; setTimeout?: typeof setTimeout; clearTimeout?: typeof clearTimeout } = {}) {
   const listeners: Record<string, Listener> = {};
   const enabled: boolean[] = [];
   const self: any = {
@@ -58,7 +58,9 @@ function loadWorker(opts: { windows?: unknown[]; opened?: string[]; preload?: bo
     delete: async () => { cacheStore.clear(); return true; },
   } : undefined;
   const src = readFileSync(fileURLToPath(new URL("../sw.js", import.meta.url)), "utf8");
-  new Function("self", "fetch", "Response", "caches", src)(self, fetchFn, FakeResponse, fakeCaches);
+  new Function("self", "fetch", "Response", "caches", "setTimeout", "clearTimeout", src)(
+    self, fetchFn, FakeResponse, fakeCaches, opts.setTimeout ?? setTimeout, opts.clearTimeout ?? clearTimeout,
+  );
   const on = (type: string): Listener => {
     const fn = listeners[type];
     if (!fn) throw new Error("sw.js adds no " + type + " listener");
@@ -152,45 +154,82 @@ describe("service worker navigations", () => {
     expect(empty.init.status).toBe(503);
   });
 
-  test("proxy 502, proxy 404 without X-Intelligence-App, and hung server fall back to offline shell; real app 404 passes through", async () => {
+  test("proxy 502/404 without X-Intelligence-App and hung >4s server fall back to offline shell; app 404/5xx and slow <4s loads pass through", async () => {
     const mkRes = (status: number, headers: Record<string, string> = {}) => ({
       status,
       headers: { get: (k: string) => headers[k] ?? headers[k.toLowerCase()] ?? null },
     });
     const cached = new Map<string, unknown>([["/bots_next.js", "cached-js"]]);
 
-    // Proxy 502 -> offline shell
-    const w502 = loadWorker({ fetch: async () => mkRes(502), caches: cached });
-    const r502: any = await navigate(w502, undefined, "https://intelligence.test/bots");
-    expect(r502.init.status).toBe(200);
-    expect(r502.body).toContain("data-offline-shell");
+    // Proxy 502 and 404 (no X-Intelligence-App) -> offline shell
+    for (const status of [500, 502, 503, 404]) {
+      const w = loadWorker({ fetch: async () => mkRes(status), caches: cached });
+      const res: any = await navigate(w, undefined, "https://intelligence.test/bots");
+      expect(res.init.status).toBe(200);
+      expect(res.body).toContain("data-offline-shell");
+    }
 
-    // Proxy 404 (no X-Intelligence-App) -> offline shell
-    const w404 = loadWorker({ fetch: async () => mkRes(404), caches: cached });
-    const r404: any = await navigate(w404, undefined, "https://intelligence.test/bots");
-    expect(r404.init.status).toBe(200);
-    expect(r404.body).toContain("data-offline-shell");
+    // Real app errors (404, 500, 502, 503 WITH X-Intelligence-App: 1) -> pass through as-is
+    for (const status of [404, 500, 502, 503]) {
+      const wApp = loadWorker({ fetch: async () => mkRes(status, { "X-Intelligence-App": "1" }), caches: cached });
+      const rApp: any = await navigate(wApp, undefined, "https://intelligence.test/bots/missing");
+      expect(rApp.status).toBe(status);
+    }
 
-    // Real app 404 (with X-Intelligence-App: 1) -> passes through
-    const wApp404 = loadWorker({ fetch: async () => mkRes(404, { "X-Intelligence-App": "1" }), caches: cached });
-    const rApp404: any = await navigate(wApp404, undefined, "https://intelligence.test/bots/missing");
-    expect(rApp404.status).toBe(404);
-
-    // Hung server (never resolves) WITH saved copy marker -> offline shell within 1s
+    // Hung server WITH saved copy marker -> schedules 4000 ms timeout and falls back to offline shell
     cached.set("/__offline_has_copy", "1");
-    const wHang = loadWorker({ fetch: () => new Promise(() => {}), caches: cached });
-    const t0 = Date.now();
-    const rHang: any = await navigate(wHang, undefined, "https://intelligence.test/bots");
-    expect(Date.now() - t0 < 1500).toBe(true);
+    const scheduled: { ms: number; fn: () => void; cleared: boolean }[] = [];
+    const fakeSetTimeout = ((fn: () => void, ms: number) => {
+      const entry = { ms, fn, cleared: false };
+      scheduled.push(entry);
+      return entry as unknown as ReturnType<typeof setTimeout>;
+    }) as unknown as typeof setTimeout;
+    const fakeClearTimeout = ((id: any) => {
+      if (id && typeof id === "object") id.cleared = true;
+    }) as unknown as typeof clearTimeout;
+
+    const wHang = loadWorker({ fetch: () => new Promise(() => {}), caches: cached, setTimeout: fakeSetTimeout, clearTimeout: fakeClearTimeout });
+    const hangPromise = navigate(wHang, undefined, "https://intelligence.test/bots");
+    await new Promise((r) => setTimeout(r, 0));
+    expect(scheduled.map((s) => s.ms)).toEqual([4000]);
+    scheduled[0]?.fn();
+    const rHang: any = await hangPromise;
     expect(rHang.init.status).toBe(200);
     expect(rHang.body).toContain("data-offline-shell");
 
-    // Slow (>850 ms) working server WITHOUT saved copy marker -> waits for live response, does NOT time out to dead Offline page
-    cached.delete("/__offline_has_copy");
+    // Slow (<4 s) working server WITH saved copy marker -> returns live response and clears the 4 s timer
+    scheduled.length = 0;
+    let resolveSlow!: (v: unknown) => void;
     const liveRes = mkRes(200, { "X-Intelligence-App": "1" });
-    const wSlow = loadWorker({ fetch: () => new Promise((resolve) => setTimeout(() => resolve(liveRes), 950)), caches: cached });
-    const rSlow: any = await navigate(wSlow, undefined, "https://intelligence.test/bots");
-    expect(rSlow).toBe(liveRes);
+    const wSlowWithCopy = loadWorker({
+      fetch: () => new Promise((r) => { resolveSlow = r; }),
+      caches: cached,
+      setTimeout: fakeSetTimeout,
+      clearTimeout: fakeClearTimeout,
+    });
+    const slowPromise = navigate(wSlowWithCopy, undefined, "https://intelligence.test/bots");
+    await new Promise((r) => setTimeout(r, 0));
+    expect(scheduled.map((s) => s.ms)).toEqual([4000]);
+    resolveSlow(liveRes);
+    const rSlowWithCopy: any = await slowPromise;
+    expect(rSlowWithCopy).toBe(liveRes);
+    expect(scheduled[0]?.cleared).toBe(true);
+
+    // Slow (>4 s) working server WITHOUT saved copy marker -> schedules no timeout and returns live response
+    scheduled.length = 0;
+    cached.delete("/__offline_has_copy");
+    let resolveNoCopy!: (v: unknown) => void;
+    const wSlowNoCopy = loadWorker({
+      fetch: () => new Promise((r) => { resolveNoCopy = r; }),
+      caches: cached,
+      setTimeout: fakeSetTimeout,
+      clearTimeout: fakeClearTimeout,
+    });
+    const noCopyPromise = navigate(wSlowNoCopy, undefined, "https://intelligence.test/bots");
+    await new Promise((r) => setTimeout(r, 0));
+    expect(scheduled).toEqual([]);
+    resolveNoCopy(liveRes);
+    expect(await noCopyPromise).toBe(liveRes);
   });
 
   test("online subresources are not intercepted; ?offline=1 shell assets come from cache", async () => {
