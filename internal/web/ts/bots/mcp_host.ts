@@ -102,6 +102,7 @@ export interface MCPAppHostOptions {
   openLink?: (url: string) => void;
   confirmOpenLink?: (url: string) => boolean;
   sendMessage?: (text: string) => Promise<void>;
+  onDecision?: (outcome: "confirm" | "reject", key: string) => void;
   window?: Window;
   document?: Document;
 }
@@ -325,14 +326,30 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
         const url = method === "intelligence/undo-proposal"
           ? `/api/workflow-proposals/${encodeURIComponent(targetId)}/undo`
           : `/api/agent-tokens/${encodeURIComponent(targetId)}/revoke`;
+        const key = `${method === "intelligence/undo-proposal" ? "undo" : "revoke"}:${targetId}`;
         void fetchJSON<Obj, Obj>("POST", url, {}, { redirectOnUnauthorized: true })
           .then(() => {
+            opts.onDecision?.("confirm", key);
             if (id !== undefined) replyResult(id, {});
           })
           .catch((err: unknown) => {
+            opts.onDecision?.("reject", key);
             const message = err instanceof Error ? err.message : String(err);
             if (id !== undefined) replyError(id, -32000, message || "request failed");
           });
+        return;
+      }
+      case "intelligence/decision-result": {
+        // Only first-party ui://intelligence/review cards may report server-confirmed decision results.
+        if (!firstParty) return;
+        const outcome = params.outcome === "confirm" || params.outcome === "reject" ? params.outcome : null;
+        const rawKind = typeof params.targetKind === "string" ? params.targetKind : "";
+        const targetId = typeof params.targetId === "string" ? params.targetId : "";
+        const kindMap: Record<string, string> = { proposal: "proposal", schedule: "schedule", agent_token: "token", signoff: "signoff" };
+        const kind = kindMap[rawKind];
+        if (outcome && kind && targetId) {
+          opts.onDecision?.(outcome, `decision:${kind}:${targetId}`);
+        }
         return;
       }
       case "tools/call": {

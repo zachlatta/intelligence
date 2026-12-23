@@ -34,6 +34,10 @@ export interface OutboxFileStore {
 export interface OutboxDeps {
   stored: Entries<OutMessage>;
   changed: (list: readonly OutMessage[]) => void;
+  /** started: a manual send was queued by the user (not retry or automatic resend). */
+  started?: (m: OutMessage) => void;
+  /** failed: a send was refused or failed permanently during delivery (not reload or 12h expiry). */
+  failed?: (m: OutMessage) => void;
   /** posted: the server has it; the stream should bring it back soon. */
   posted?: (m: OutMessage) => void;
   post?: (botId: string, body: BotMessageRequest, signal?: AbortSignal) => Promise<Pick<BotMessage, "id">>;
@@ -185,6 +189,7 @@ export class Outbox {
       void this.deps.fileStore?.save(m.clientId, persist).catch(() => {});
     }
     this.set([...this.list, m]);
+    this.deps.started?.(m);
     return this.enqueue(m.clientId, false);
   }
 
@@ -385,6 +390,8 @@ export class Outbox {
         const files = await this.ensureFiles(m);
         if (!files) {
           this.patch(clientId, { status: "failed", lostFiles: true, error: "The page closed before it was sent." });
+          const failed = this.get(clientId);
+          if (failed) this.deps.failed?.(failed);
           return;
         }
         for (const f of files) f.reference ||= await f.upload();
@@ -417,6 +424,8 @@ export class Outbox {
         }
       } else {
         this.patch(clientId, { status: "failed", error: problem(err) });
+        const failed = this.get(clientId);
+        if (failed) this.deps.failed?.(failed);
       }
       throw err;
     } finally {

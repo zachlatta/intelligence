@@ -60,7 +60,7 @@ function RoutineCard({ base, routine: r, onEdit }: { base: string; routine: Rout
       </div>
       {gate.result && <GateResult result={gate.result} />}
       <details className="mt-2.5" onToggle={(e) => setLog(e.currentTarget.open)}>
-        <summary className="tap py-1 text-xs font-medium text-muted">Firing log</summary>
+        <summary className="tap py-1 text-xs font-medium text-muted" onClick={() => engine.haptics.play("tick")}>Firing log</summary>
         {log && <Firings routineId={r.id} />}
       </details>
     </article>
@@ -149,7 +149,7 @@ function RoutineForm({ base, routine: r, onDone }: { base: string; routine: Rout
       <Field label="Instructions"><textarea name="instructions" rows={4} required className="min-h-0" defaultValue={r?.instructions} /></Field>
       <div role="radiogroup" aria-label="When it runs" className="flex flex-wrap gap-4">
         {([["cron", "cron"], ["every", "every"], ["at", "once"]] as const).map(([value, label]) => (
-          <label key={value} className="check"><input type="radio" name="cadence" value={value} checked={cadence === value} onChange={() => setCadence(value)} /> {label}</label>
+          <label key={value} className="check"><input type="radio" name="cadence" value={value} checked={cadence === value} onChange={() => { engine.haptics.play("tick"); setCadence(value); }} /> {label}</label>
         ))}
       </div>
       {cadence === "cron" && <div className={FIELDS}><Field label="Cron"><input name="cron" className="mono" placeholder="0 7 * * *" defaultValue={r?.cron} /></Field><Field label="Time zone"><input name="tz" placeholder={browserTz()} defaultValue={r?.cron ? r.tz : ""} /></Field></div>}
@@ -165,7 +165,7 @@ function RoutineForm({ base, routine: r, onDone }: { base: string; routine: Rout
         <Field label="Model"><select name="modelClass" defaultValue={r?.modelClass ?? "background"}><option value="background">background</option><option value="foreground">foreground</option></select></Field>
         <Field label="Pause after failures" hint="0 never"><input name="maxConsecutiveFailures" type="number" min={0} max={100} defaultValue={r?.maxFailures ?? 3} /></Field>
       </div>
-      <label className="check"><input type="checkbox" name="isolatedSession" defaultChecked={r?.isolated ?? true} /> isolated session (its own agent, not the chat's; uncheck to share it)</label>
+      <label className="check"><input type="checkbox" name="isolatedSession" defaultChecked={r?.isolated ?? true} onChange={() => engine.haptics.play("tick")} /> isolated session (its own agent, not the chat's; uncheck to share it)</label>
       <div className="flex gap-2"><button className="btn primary" type="submit">Save routine</button><button className="btn" type="button" onClick={onDone}>Cancel</button></div>
     </form>
   );

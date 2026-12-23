@@ -925,15 +925,26 @@ function onEmbedMessage(raw: unknown): void {
       }
       return;
     case "intelligence:embed-decided":
+      if (state.target) {
+        notify("intelligence/decision-result", { outcome: "confirm", targetKind: state.target.kind, targetId: state.target.id });
+      }
       state.deferred = false;
       pollStarted = Date.now();
       void refreshStatus().then(() => schedulePoll());
+      return;
+    case "intelligence:embed-failed":
+      if (state.target) {
+        notify("intelligence/decision-result", { outcome: "reject", targetKind: state.target.kind, targetId: state.target.id });
+      }
       return;
     case "intelligence:embed-not-now":
       state.deferred = true;
       render();
       return;
     case "intelligence:embed-changed":
+      if (state.target) {
+        notify("intelligence/decision-result", { outcome: "reject", targetKind: state.target.kind, targetId: state.target.id });
+      }
       state.changedWhileOpen = true;
       state.readOpened = false;
       embedFor = "";

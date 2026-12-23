@@ -86,7 +86,7 @@ export function GoalsTab({ bot }: { bot: BotRosterRow }): ReactNode {
       {rows && !open.length && <p className="meta">No open goals. Type <span className="mono">/goal &lt;objective&gt;</span> in chat, or start one here.</p>}
       {past.length > 0 && (
         <details>
-          <summary className="tap py-1 text-[13px] font-medium text-muted">Completed &amp; canceled ({past.length})</summary>
+          <summary className="tap py-1 text-[13px] font-medium text-muted" onClick={() => engine.haptics.play("tick")}>Completed &amp; canceled ({past.length})</summary>
           <div className="mt-2 flex flex-col gap-3">{past.map((g) => <GoalCard key={g.id} bot={bot} goal={g} open={false} />)}</div>
         </details>
       )}
@@ -125,7 +125,7 @@ function GoalCard({ bot, goal: g, open }: { bot: BotRosterRow; goal: GoalRow; op
         </>
       ) : g.auditSummary ? <Part name="Audit summary" text={g.auditSummary} /> : <Part name="Last progress" text={g.lastProgress} />}
       <details className="mt-2.5" onToggle={(e) => setTimeline(e.currentTarget.open)}>
-        <summary className="tap py-1 text-xs font-medium text-muted">Activity timeline</summary>
+        <summary className="tap py-1 text-xs font-medium text-muted" onClick={() => engine.haptics.play("tick")}>Activity timeline</summary>
         {timeline && <Timeline goalId={g.id} />}
       </details>
     </article>

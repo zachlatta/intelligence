@@ -81,6 +81,7 @@ export function NeedsYou(): ReactNode {
   });
   const toggle = useRef<HTMLButtonElement>(null);
   const showAll = (on: boolean): void => {
+    engine.haptics.play("tick");
     if (!on) setTouched((marks) => Object.fromEntries(Object.keys(marks).filter(active).map((key) => [key, true])));
     engine.store.set({ needsAll: on, ...(on ? {} : { needsOlder: fold.older.some((n) => active(n.key)) }) });
     if (!on) requestAnimationFrame(() => toggle.current?.scrollIntoView({ block: "nearest" }));
@@ -104,7 +105,7 @@ export function NeedsYou(): ReactNode {
       {rows(fold.shown)}
       {fold.showOlder && (
         <details data-needs-older open={olderOpen} onToggle={(e) => engine.store.set({ needsOlder: e.currentTarget.open })} className="group/older mt-1.5">
-          <summary className="tap flex items-center gap-1 px-2.5 py-1 text-[12.5px] font-medium text-muted pointer-coarse:min-h-11">
+          <summary className="tap flex items-center gap-1 px-2.5 py-1 text-[12.5px] font-medium text-muted pointer-coarse:min-h-11" onClick={() => engine.haptics.play("tick")}>
             <span className="inline-flex -rotate-90 transition-transform group-open/older:rotate-0"><Icon name="chevron" size={14} /></span>
             {olderCount} older {olderCount === 1 ? "request" : "requests"}
           </summary>
@@ -160,7 +161,10 @@ function NeedRow({ need: n, now, bot, steady, use }: { need: Need; now: number; 
   );
   const body = "flex min-w-0 flex-col gap-0.5 text-fg no-underline hover:text-fg";
   const toggle = (): void => {
-    if (opened || steady()) setOpened(!opened);
+    if (opened || steady()) {
+      engine.haptics.play("tick");
+      setOpened(!opened);
+    }
   };
   // on a phone one button goes beside the words; two would leave them too little room
   const beside = !opened && n.action !== "decide" && n.kind !== "failed";

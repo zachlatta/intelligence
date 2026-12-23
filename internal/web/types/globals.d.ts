@@ -5,6 +5,8 @@
 interface Window {
   /** Set by dictation.js; used by the page templates. */
   dictation?: (options: any) => any;
+  /** Injected by the Android WebView (WebViewConfigurator.kt) for tactile cues on the same origin. */
+  IntelligenceHaptics?: { postMessage: (cue: string) => void };
   /** Set by model-groups.js. */
   modelGroups?: { groups: () => any; open: (...args: any[]) => any };
   /** Safari before 14.1 names AudioContext this way; dictation.js falls back to it. */

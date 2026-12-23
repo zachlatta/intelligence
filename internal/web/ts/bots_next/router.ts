@@ -61,11 +61,12 @@ export class Router {
   route: Route;
   private readonly onPop: () => void;
 
-  constructor(private readonly changed: (r: Route, popped: boolean) => void, private readonly win: Window = window) {
+  constructor(private readonly changed: (r: Route, popped: boolean, prev?: Route, how?: "push" | "replace") => void, private readonly win: Window = window) {
     this.route = parseRoute(win.location);
     this.onPop = () => {
+      const prev = this.route;
       this.route = parseRoute(this.win.location);
-      this.changed(this.route, true);
+      this.changed(this.route, true, prev);
     };
     win.addEventListener("popstate", this.onPop);
   }
@@ -79,11 +80,12 @@ export class Router {
   go(to: Partial<Route>, how: "push" | "replace" = "push"): void {
     const next = { ...ROSTER, ...to };
     if (sameRoute(next, this.route)) return;
+    const prev = this.route;
     const url = routeURL(next);
     if (how === "push") this.win.history.pushState({ depth: this.depth + 1 }, "", url);
     else this.win.history.replaceState({ depth: this.depth }, "", url);
     this.route = next;
-    this.changed(next, false);
+    this.changed(next, false, prev, how);
   }
 
   /** back leaves what was opened on top of to: a step back when that is where it came from, else to itself. */

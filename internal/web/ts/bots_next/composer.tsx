@@ -125,6 +125,10 @@ export function Composer(props: { bot: BotRosterRow; threadId: string; shown: bo
       label: () => "Send",
       active: () => latest.current.shown && !document.querySelector("#bots-next dialog[open]"),
       send: () => latest.current.submit(),
+      onstart: () => engine.haptics.play("tick"),
+      onstop: (_action: string, willSend: boolean) => {
+        if (!willSend) engine.haptics.play("tick");
+      },
       warn: (m: string) => engine.say(m, true),
     });
     return () => {

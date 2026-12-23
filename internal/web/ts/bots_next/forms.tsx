@@ -106,6 +106,7 @@ export function NewBot({ onClose }: { onClose: () => void }): ReactNode {
   const choose = (key: string): void => {
     const next = presets.find((p) => p.key === key);
     if (!next) return;
+    if (next.key !== preset?.key) engine.haptics.play("tick");
     if (role === "" || role === preset?.role) setRole(next.role); // keep what was written
     setEmoji(next.emoji);
     setPreset(next);
@@ -138,9 +139,9 @@ export function NewBot({ onClose }: { onClose: () => void }): ReactNode {
           </div>
           <textarea id="new-bot-role" name="role" rows={3} maxLength={2000} className="min-h-0" placeholder="Describe what it tracks, helps with, or watches in plain language…" value={role} onChange={(e) => setRole(e.target.value)} />
         </div>
-        {!hasPrimary && <label className="check"><input type="checkbox" name="primary" /> Primary bot (your Chief of Staff; pinned first and knows your live bot roster)</label>}
+        {!hasPrimary && <label className="check"><input type="checkbox" name="primary" onChange={() => engine.haptics.play("tick")} /> Primary bot (your Chief of Staff; pinned first and knows your live bot roster)</label>}
         <details>
-          <summary className="tap py-1 font-medium text-fg-2">Advanced settings</summary>
+          <summary className="tap py-1 font-medium text-fg-2" onClick={() => engine.haptics.play("tick")}>Advanced settings</summary>
           <div className="mt-3 flex flex-col gap-4">
             <Field label="Starter preset"><select value={preset?.key} onChange={(e) => choose(e.target.value)}>{presets.map((p) => <option key={p.key} value={p.key}>{p.label}</option>)}</select></Field>
             <div className={FIELDS}>
@@ -193,7 +194,7 @@ function SettingsForm({ bot, now }: { bot: BotRosterRow; now: Defaults }): React
         <Field label="Emoji"><input name="emoji" maxLength={16} defaultValue={now.emoji} /></Field>
       </div>
       <Field label="Role"><textarea name="role" rows={3} maxLength={2000} className="min-h-0" defaultValue={now.role} /></Field>
-      <label className="check"><input type="checkbox" name="primary" defaultChecked={now.primary} /> Primary bot (Chief of Staff; pinned first and knows your live bot roster)</label>
+      <label className="check"><input type="checkbox" name="primary" defaultChecked={now.primary} onChange={() => engine.haptics.play("tick")} /> Primary bot (Chief of Staff; pinned first and knows your live bot roster)</label>
       <ModelFields now={now} />
       <div className="flex flex-wrap gap-2">
         <button className="btn primary" type="submit" disabled={bot.archived}>Save settings</button>

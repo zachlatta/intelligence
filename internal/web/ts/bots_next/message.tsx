@@ -51,18 +51,22 @@ function addCopyButtons(root: HTMLElement): void {
 
 /** McpApp is one MCP App card: mounted once, so its frame is never loaded again while it shows. */
 const McpApp = memo(function McpApp({ card, send }: { card: BotStreamCard; send: (text: string) => Promise<void> }): ReactNode {
+  const engine = useEngine();
   const ref = useRef<HTMLDivElement>(null);
   const sendRef = useRef(send);
   sendRef.current = send;
   const cardRef = useRef(card);
   useLayoutEffect(() => {
-    const app = mountMCPAppCard(cardRef.current, { sendMessage: (text) => sendRef.current(text) });
+    const app = mountMCPAppCard(cardRef.current, {
+      sendMessage: (text) => sendRef.current(text),
+      onDecision: (outcome, key) => { engine.haptics.once(key, outcome); },
+    });
     ref.current?.append(app.element);
     return () => {
       app.destroy();
       app.element.remove();
     };
-  }, []);
+  }, [engine]);
   return <div ref={ref} />;
 }, (a, b) => a.card.id === b.card.id);
 
@@ -80,6 +84,7 @@ function Elapsed({ since }: { since: string }): ReactNode {
 
 /** Doing is one line: what the turn is doing now and for how long, or how long it worked. A tap shows the lines before it. */
 function Doing({ text, steps, turn, open, onToggle }: { text: string; steps: BotStreamStep[]; turn: BotStreamTurn | null; open: boolean; onToggle: (open: boolean) => void }): ReactNode {
+  const engine = useEngine();
   const line = (
     <>
       <span className={cx("inline-flex", turn !== null && "breathe")}><Icon name="tool" size={14} /></span>
@@ -91,7 +96,7 @@ function Doing({ text, steps, turn, open, onToggle }: { text: string; steps: Bot
   if (!steps.length) return <div className="mb-2 text-[13px] text-muted" data-doing><div className={row}>{line}</div></div>;
   return (
     <details className="group/steps mb-2 text-[13px] text-muted" open={open} onToggle={(e) => onToggle(e.currentTarget.open)} data-doing>
-      <summary className={cx(row, "hover:bg-raised")}>
+      <summary className={cx(row, "hover:bg-raised")} onClick={() => engine.haptics.play("tick")}>
         {line}
         <span className="inline-flex transition-transform group-open/steps:rotate-180"><Icon name="chevron" size={14} /></span>
       </summary>
@@ -227,6 +232,7 @@ function UserMessage({ message, out, start, next, retry, retryLabel }: { message
 
 /** TurnFailed says why a turn that did start ended without a reply, with a Retry; what the machine said is behind Details. */
 function TurnFailed({ turn, retry, retryLabel = "Retry" }: { turn: BotStreamTurn; retry: (turnId: string) => Promise<boolean>; retryLabel?: string }): ReactNode {
+  const engine = useEngine();
   return (
     <div className="rounded-xl bg-red-bg px-4 py-2 text-[13.5px]" role="status" data-turn-failed={turn.id}>
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
@@ -234,7 +240,7 @@ function TurnFailed({ turn, retry, retryLabel = "Retry" }: { turn: BotStreamTurn
         {turn.canRetry && retryLabel && <StartRetry retry={() => retry(turn.id)} label={retryLabel} />}
       </div>
       <details className="group/why text-[12.5px] text-fg-2">
-        <summary className="tap inline-flex items-center gap-1 py-1">Details<span className="inline-flex transition-transform group-open/why:rotate-180"><Icon name="chevron" size={13} /></span></summary>
+        <summary className="tap inline-flex items-center gap-1 py-1" onClick={() => engine.haptics.play("tick")}>Details<span className="inline-flex transition-transform group-open/why:rotate-180"><Icon name="chevron" size={13} /></span></summary>
         <p className="font-mono text-[12px] wrap-anywhere" data-raw-error>{turn.error}</p>
         {turn.agentUrl && <a className="tap inline-flex items-center py-1 text-fg underline" href={turn.agentUrl} target="_blank" rel="noopener">Transcript</a>}
       </details>
