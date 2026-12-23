@@ -1,26 +1,27 @@
 package com.zachlatta.intelligence
 
-import android.app.ForegroundServiceStartNotAllowedException
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.os.Build
 import android.util.Log
 
-class BootReceiver : BroadcastReceiver() {
+/**
+ * Starts the notification service again after the two events that stop it without the user asking:
+ * a reboot, and an update of this app (Android kills the old version's process).
+ */
+class BootReceiver(
+    private val logRefusal: (String, Throwable) -> Unit = { message, e -> Log.w("BootReceiver", message, e) },
+) : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action == Intent.ACTION_BOOT_COMPLETED) {
-            try {
-                NotificationStreamService.start(context)
-            } catch (e: SecurityException) {
-                Log.w("BootReceiver", "Unable to start notification service at boot", e)
-            } catch (e: IllegalStateException) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && e is ForegroundServiceStartNotAllowedException) {
-                    Log.w("BootReceiver", "Foreground service start not allowed at boot", e)
-                } else {
-                    Log.w("BootReceiver", "Unable to start notification service at boot", e)
-                }
-            }
+        val action = intent.action
+        if (action != Intent.ACTION_BOOT_COMPLETED && action != Intent.ACTION_MY_PACKAGE_REPLACED) return
+        try {
+            NotificationStreamService.start(context)
+        } catch (e: SecurityException) {
+            logRefusal("Unable to start notification service after $action", e)
+        } catch (e: IllegalStateException) {
+            // Includes ForegroundServiceStartNotAllowedException (Android 12+).
+            logRefusal("Unable to start notification service after $action", e)
         }
     }
 }

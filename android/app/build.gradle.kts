@@ -11,8 +11,8 @@ android {
         applicationId = "com.zachlatta.intelligence"
         minSdk = 30
         targetSdk = 36
-        versionCode = 2
-        versionName = "1.1"
+        versionCode = 3
+        versionName = "1.2"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -62,6 +62,11 @@ android {
 
     kotlinOptions {
         jvmTarget = "17"
+    }
+
+    testOptions {
+        // Lets local tests subclass Context and Intent instead of throwing from android.jar's stubs.
+        unitTests.isReturnDefaultValues = true
     }
 }
 
