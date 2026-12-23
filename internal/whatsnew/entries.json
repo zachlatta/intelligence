@@ -1,5 +1,13 @@
 [
   {
+    "id": "agent-tokens-at-a-glance",
+    "released": "2026-12-23",
+    "title": "Decide what an agent may do in one glance",
+    "summary": "Agent tokens (/agent-tokens) now reads each request as a sentence: who asks, what it could do, where and for how long. Below are each permission in plain words with its risk, the reason and your primary bot's advice, then Approve and Not now. Change it first lets you take things away, and lists every change before you approve. Live tokens show time left and last use. The history names the run, proposal or bot, and marks refusals. A link to a token always opens it, even an old or ended one.",
+    "media": "agent-tokens-at-a-glance.png",
+    "mediaAlt": "The Agent tokens page on a local instance with throwaway data: Water the seedlings wants to answer and instruct runs in Docs task for 8 hours, with what that allows, the reason, Head Gardener's advice to approve, Change it first, and the Approve and Not now buttons. A second request below wants 5 permissions in 6 workflows for 30 days."
+  },
+  {
     "id": "measured-light-runs",
     "released": "2026-12-23",
     "title": "Small jobs start even when a host's CPU is busy",

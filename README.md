@@ -4428,14 +4428,28 @@ selected its repository yet is covered by no repo scope.
    id, the approval URL to give Zach (`/agent-tokens#token-<id>`) and a claim secret, which the CLI
    keeps mode 600 in `~/.config/intelligence/agent-tokens/<id>.claim`. A request no one decides
    ends after 24 hours.
-2. **Decide.** **Agent tokens** (`/agent-tokens`, in the page switcher) lists each request with who
-   asked and why. Zach can change its scope (every run, a repository, a workflow, selected workflows or a
-   run), uncheck workflows of a selection, change its actions (every action asked for starts
-   checked; launch and create are marked and explained), its launch repositories and its lifetime, then **Approve** or **Deny** (`POST
+2. **Decide.** **Agent tokens** (`/agent-tokens`, in the page switcher) reads each request as a
+   sentence (who asks, by the bot's or agent's name; what it could do, where and for how long), then
+   lists every permission asked for in plain words with its risk, the workflows or repository it
+   reaches, where launches may start, the reason and the primary bot's advice, then **Approve** and
+   **Not now**. Nothing asked for is folded, except that more than four workflows show as a count
+   and the first names, with any "any repository" warning beside it. **Change it first** opens the
+   form: uncheck permissions or workflows, narrow the scope (every run, a repository, a workflow,
+   selected workflows or a run), shorten the lifetime, set launch repositories or add a note; what
+   was not asked for, a wider scope and a longer lifetime are one step deeper. Every change is
+   listed above **Approve with changes**, with the form folded or not; approved untouched, it sends
+   exactly what was asked. The words are `internal/web/agent_token_words.go`'s, written from the
+   checks on each action (the bot ones composed from `bot.TokenGrants`), and an action they do not
+   know shows its raw name with a warning. The calls are (`POST
    /api/agent-tokens/{id}/approve` with `{"scope"?, "scopeValue"?, "workflows"?, "actions"?,
    "launchRepos"?, "ttl"?, "note"?}`, each left out keeping what was asked, or `/deny`, signed-in
    browser only: a host key, MCP token or agent token gets 401). Live tokens are
-   listed with **Revoke** (`/revoke`), which stops one at once, and what agents did with them.
+   listed with what each may do, its time left and last use, and **Revoke** (`/revoke`), which
+   stops one at once. Below them are the latest uses, by the name of the run, workflow, proposal or
+   bot and with refusals marked, and the ended tokens. `/agent-tokens#token-<id>` opens and marks
+   that token in any state, with what was granted, what it did and how it ended: one the page does
+   not list is fetched as `/agent-tokens?token=<id>`, however old, and an id the account does not
+   have says so.
    `agent_approval_tokens.decided_via` says where each decision was made: `browser` or `mcp_card`.
    **Inline, in a chat.** In an MCP Apps host (T3 Code, or through PDW as
    `intelligence__show_agent_token`), the MCP tool `show_agent_token` shows a request in the
@@ -6317,7 +6331,7 @@ grants, across turns, with no token to keep:
   asks again only once its request is decided or ended (409 naming the one waiting), and never for
   `create` (400): its session manages runs.
 - **Deciding.** The owner decides it as any agent's request: on **Agent tokens**, where it reads
-  "by bot <name> (<slug>)", or inline with `show_agent_token`, whose card says "Asked by bot ...".
+  "<name> wants to ..." and "bot, <slug>", or inline with `show_agent_token`, whose card says "Asked by bot ...".
   Approving it makes it live at once (`claimed_at` set, its hash of a token no one keeps): no one
   ever claims or sees it (a claim is 403), and no bearer token for it exists. Approving a bot's new
   session revokes its earlier live one; approving with `create` is refused; an archived bot's is
@@ -7645,7 +7659,7 @@ origin (another site's request is refused with 403), and those with a body must 
   /api/agent-token/proposals/{id}/approve|reject|edit|withdraw`, `POST
   /api/agent-token/workflows/{id}/runs` `{"input", "repo"?}` with an `Idempotency-Key` header
   (launch) and `POST /api/agent-token/workflows` `{"name", "description"?, "definition"}` (create)
-  (Agent approval tokens, above). `GET /agent-tokens`: the page.
+  (Agent approval tokens, above). `GET /agent-tokens`: the page; `?token=<id>` adds and opens that token.
 - `POST /api/workflow-runs/replies` with `{"replies": [{"runId", "text"}]}` (1 to 50 different
   full run ids): same-origin browser session only, like `/reply`, with no MCP or API-key path.
   Sends each reply through the same engine call as `/reply` (without `approve`), each in its own

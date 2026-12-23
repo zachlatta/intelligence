@@ -189,7 +189,7 @@ func TestAgentTokenLaunchGrant(t *testing.T) {
 	}
 	req := requestAgentToken(t, h, key, `{"scope":"workflows","workflows":["`+factory+`"],"actions":["launch"],"launchRepos":["/w/app/"],"ttl":"1h","reason":"Start the docs task"}`)
 	page := get(t, h, "/agent-tokens", nil).Body.String()
-	if !strings.Contains(page, "Launch") || !strings.Contains(page, "/w/app") {
+	if !strings.Contains(page, "<b>start runs</b>") || !strings.Contains(page, "/w/app") {
 		t.Error("the review does not say the token may launch, or where")
 	}
 	if !strings.Contains(page, "restricts <b>launches only</b>") {
@@ -654,7 +654,7 @@ func TestAgentTokenShowsEachWorkflowsProjectReach(t *testing.T) {
 
 	req := requestAgentToken(t, h, key, `{"scope":"workflows","workflows":["`+fixed+`","`+mapped+`","`+match+`"],"actions":["launch"]}`)
 	page := get(t, h, "/agent-tokens", nil).Body.String()
-	for _, want := range []string{"fixed: /w/app", "routes: /w/app (example/app)", "match: any repository host host-1 reports", "data-open-launch"} {
+	for _, want := range []string{"works only in /w/app<", "works only in /w/app (example/app)", "works in any repository host-1 reports", "data-open-launch"} {
 		if !strings.Contains(page, want) {
 			t.Errorf("review form lacks %q", want)
 		}
@@ -682,7 +682,7 @@ func TestAgentTokenShowsEachWorkflowsProjectReach(t *testing.T) {
 	}
 	page = get(t, h, "/agent-tokens", nil).Body.String()
 	live := page[strings.Index(page, `id="live"`):]
-	for _, want := range []string{"fixed: /w/app", "routes: /w/app (example/app)", "match: any repository", "data-open-launch"} {
+	for _, want := range []string{"works only in /w/app<", "works only in /w/app (example/app)", "works in any repository host-1 reports", "data-open-launch"} {
 		if !strings.Contains(live, want) {
 			t.Errorf("live tokens lack %q", want)
 		}

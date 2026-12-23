@@ -93,7 +93,7 @@ func TestBotAgentSessionManagesRuns(t *testing.T) {
 		t.Fatalf("status row = %d %+v", code, res.Rows)
 	}
 	page := get(t, h, "/agent-tokens", nil).Body.String()
-	if !strings.Contains(page, "Manage the docs runs myself") || !strings.Contains(page, "bot <b>Example Manager</b>") {
+	if !strings.Contains(page, "Manage the docs runs myself") || !strings.Contains(page, "<b>Example Manager</b> wants") || !strings.Contains(page, `bot, <a href="/bots/example-bot">example-bot</a>`) {
 		t.Fatal("/agent-tokens does not show the bot's request as the bot's")
 	}
 	form := page[strings.Index(page, `data-approve-form="`+asked.ID+`"`):]

@@ -1782,7 +1782,7 @@ func (e runEvent) agentTokenActor() string {
 	if e.ActorAgentID != "" {
 		who = "Agent `" + e.ActorAgentID + "`"
 	}
-	return who + " with agent approval token [" + short(e.AgentTokenID) + "](/agent-tokens)"
+	return who + " with agent approval token [" + short(e.AgentTokenID) + "](/agent-tokens#token-" + e.AgentTokenID + ")"
 }
 
 // CancelWho is the human-readable name of the bot or agent that canceled the run.
