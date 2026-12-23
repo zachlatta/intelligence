@@ -3136,6 +3136,13 @@ def owner_main(browser):
     turn = work("Pick the picnic music.")
     notify(turn, title="Which music?", body="Jazz or folk?", reason="decision")  # it waits behind the first
 
+    # Chief's advice on a request, from its background, stands beside the decision
+    api("POST", "/api/bots/chief/messages", {"text": "Look at what waits."})
+    turn = control("start", thread=chief)
+    request = sql("SELECT id::text FROM needs_you WHERE kind = 'permission' AND NOT from_primary_bot LIMIT 1")[0][0]
+    control("host", turn=turn, path="advise", body=json.dumps({"id": request, "revision": 0, "verdict": "look_first", "reason": "It covers every run, not only this deploy."}))
+    control("finish", turn=turn, status="succeeded")
+
     for name, screen in [("phone", PHONE), ("desktop", {})]:
         app = App(browser, **screen)
         row = app.roster("scout")
@@ -3144,6 +3151,8 @@ def owner_main(browser):
         expect(need).to_have_count(1)
         expect(need.locator("[data-ask]")).to_contain_text("Which place for the picnic? Maple Park is free")
         expect(need.locator("[data-more-waiting]")).to_have_text("1 more waits")
+        expect(need.locator("[data-advice]")).to_have_count(0)
+        expect(app.page.locator("[data-need=permission] [data-advice]").first).to_have_text("Chief: Look first. It covers every run, not only this deploy.")
         if name == "phone":
             expect(row.locator("[data-unread]")).to_have_text("4")  # its answer and three posts, none from the background
         if OUT:

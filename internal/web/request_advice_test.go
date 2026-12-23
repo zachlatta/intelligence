@@ -581,3 +581,65 @@ func TestNotNowAdviceReachesAnAskingAgent(t *testing.T) {
 		t.Fatalf("the agent was told %q", sent)
 	}
 }
+
+// With the switch on (bots.owner_main), advice keeps to the background: the asker hears of it there, and
+// the primary bot is woken for it in its own thread. In Needs you it stands beside an open decision.
+func TestAdviceLeavesTheMainChatToTheOwner(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	sendReport(t, h, wfReport())
+	key := keyOf(t, h, "host-1")
+	wf := fixedWorkflow(t, h)
+	ts := h.(*testServer)
+	chief, chiefTurn := startedBotTurn(t, h, "chief")
+	gardener, _ := startedBotTurn(t, h, "gardener")
+	needsExec(t, d, `UPDATE bots SET name = 'Chief of Staff', is_primary = true WHERE id = $1`, chief.ID)
+	needsExec(t, d, `UPDATE bots SET name = 'Gardener' WHERE id = $1`, gardener.ID)
+	for _, slug := range []string{"chief", "gardener"} {
+		if rec := call(t, h, http.MethodPut, "/api/bots/"+slug, `{"ownerMain":true}`, sameOriginFetch); rec.Code != http.StatusOK {
+			t.Fatalf("switch %s on = %d %s", slug, rec.Code, rec.Body)
+		}
+	}
+	system := func(botID string) string {
+		t.Helper()
+		return needsValue[string](t, d, `SELECT coalesce(string_agg(CASE WHEN h.is_default THEN 'main' ELSE h.title END, ',' ORDER BY m.id), '')
+			FROM bot_messages m JOIN bot_threads h ON h.id = m.thread_id WHERE m.bot_id = $1 AND m.origin_class = 'system'`, botID)
+	}
+	decision := func(botID, title string) string {
+		t.Helper()
+		return needsValue[string](t, d, `INSERT INTO bot_owner_posts (account_id, bot_id, reason, status, title, body, posted_at)
+			SELECT account_id, id, 'decision', 'posted', $2, 'Say which.', now() FROM bots WHERE id = $1 RETURNING id::text`, botID, title)
+	}
+	ask, own := decision(gardener.ID, "Roses or tulips?"), decision(chief.ID, "Which week?")
+	needsExec(t, d, `INSERT INTO bot_owner_posts (account_id, bot_id, reason, status, title, body)
+		SELECT account_id, id, 'decision', 'waiting', 'Red or white?', 'Say which.' FROM bots WHERE id = $1`, gardener.ID)
+	prop := needsProposal(t, h, key, wf, "Water the beds", map[string]any{"proposedBy": "bot:gardener"}, nil)
+
+	if err := ts.srv.wf.WakePrimaryBotForAdvice(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := system(chief.ID); got != workflow.AdviceThreadTitle {
+		t.Errorf("the primary bot is woken in %q, want its own thread for it", got)
+	}
+	if rec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+chiefTurn+"/advise",
+		`{"id":"`+prop+`","revision":1,"verdict":"not_now","reason":"Rain starts in an hour."}`, hostJSON(key)); rec.Code != http.StatusOK {
+		t.Fatalf("advise = %d %s", rec.Code, rec.Body)
+	}
+	if got := system(gardener.ID); got != "Background" {
+		t.Errorf("the asker hears of the advice in %q, want its background", got)
+	}
+
+	rows := needsRows(t, h)
+	if len(rows) != 3 {
+		t.Fatalf("Needs you = %+v, want two decisions and the proposal", rows)
+	}
+	if r := needOf(rows, prop); r == nil || r.AdviceVerdict != "not_now" || r.AdviceBotName != "Chief of Staff" || r.AdviceReason != "Rain starts in an hour." || r.Waiting != 0 {
+		t.Errorf("the proposal = %+v, want its advice", r)
+	}
+	if r := needOf(rows, ask); r == nil || r.Kind != "decision" || r.Action != "answer_post" || r.Waiting != 1 || r.AdviceVerdict != "" || r.FromPrimaryBot {
+		t.Errorf("the decision = %+v, want one more waiting and no advice", r)
+	}
+	if r := needOf(rows, own); r == nil || r.Kind != "decision" || r.AdviceVerdict != "" || !r.FromPrimaryBot {
+		t.Errorf("the primary bot's decision = %+v, want it named as its own", r)
+	}
+}
