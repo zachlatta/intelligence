@@ -4167,7 +4167,8 @@ in its inline card (Inline review cards in MCP Apps hosts, above), with the acco
   field) as the primary action and **Send without them** next to it. With some fields filled in,
   Send asks to store them or clear them instead. When storage is not configured, the fields are
   disabled and Send goes straight through.
-- A reply that dismisses pending secret requests (from the page, an email or an API key) tells the
+- A reply that dismisses pending secret requests (from the page, the inline sign-off card, an email or
+  an API key) tells the
   orchestrator in the same resume prompt: "Zach replied without providing the requested secret(s)
   "A", "B"; they were dismissed. Ask again with --secret if you still need them." The run records a
   `secrets_dismissed` event, "Dismissed 2 requested secret(s) without values: "A", "B"" (names
@@ -4455,7 +4456,8 @@ selected its repository yet is covered by no repo scope.
    asked, and its orchestrator is told not to go ahead or past the step (a `denied` event). `reply`
    answers an ask without approving and `input` sends a live run more input (both need input; input
    alone is refused on a human sign-off step, 403, unless the token also allows approve, and past 10
-   token inputs per run per hour, 409). A run waiting on secrets is answered only on its page (409).
+   token inputs per run per hour, 409). A run waiting on secrets is
+   answered only by Zach, on its page or in its sign-off card (409).
    `cancel` (needs launch, and a reason: `--why` or `--text`) cancels a live run this token started,
    or, with a bot's session, one its bot owns; any other run is refused (403). The run ends
    `canceled`, its `cancel` event says who and why, no notice is sent and its branch stays.
@@ -5982,7 +5984,8 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   or result advertises `_meta.ui.resourceUri`) mount inline under bot replies inside a pure native
   MCP Apps Host (`ts/bots/mcp_host.ts`, `io.modelcontextprotocol/ui`, protocol `2026-01-26`),
   fetching `ui://` resources from `GET /api/bots/mcp/resource` with freshly minted presigned
-  `embedURL`s on read (never stored in Postgres). First-party `ui://intelligence/review` apps
+  `embedURL`s on read (never stored in Postgres). A card sent again reaches its running app only when
+  what it says changed or the app's link has expired, so a panel being filled in is not reloaded. First-party `ui://intelligence/review` apps
   forward read-only `query` calls through `/api/sql`, `ui/message` thread replies, and undoing a
   proposal or revoking an agent token, and draw compactly (Inline review cards in MCP Apps hosts); external /
   PDW MCP Apps run in an opaque-origin sandbox (`sandbox="allow-scripts allow-forms"`), forward
