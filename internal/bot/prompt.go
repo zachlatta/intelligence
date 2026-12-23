@@ -120,6 +120,8 @@ type PromptInput struct {
 	History      []Message     // the thread's other messages, oldest first (threadHistory)
 	Handoff      string        // compact transcript handoff from the lane's previous session (new sessions only)
 	ChangedFiles []FileChange  // bot files changed since the warm session's last turn (warm sessions only)
+	AwayFor      time.Duration // elapsed time since the warm session's last turn when > 1h (warm sessions only)
+	Continuing   bool          // true when rendering TurnPrompt for a continuing warm session (refreshes OpenGoals & Roster)
 	Roster       []RosterEntry // live account bots, populated when Bot.Primary is true
 	Routine      *Routine      // a routine turn's routine
 	GateSum      string        // what its gate said, when it woke the agent
@@ -211,31 +213,7 @@ func BuildPrompt(in PromptInput) (system, turn string) {
 			"You are the owner's primary front door. Handle general requests directly, OR delegate to a specialist bot " +
 			"(`intelligence bot delegate --to <slug> --text <text>`), OR " +
 			"when a new specialist would help, suggest the owner make one with + New bot on /bots — never scold the owner for messaging the \"wrong\" bot.\n")
-		b.WriteString("\n## Your Bot Roster (live)\n\n")
-		if len(in.Roster) == 0 {
-			b.WriteString("No other live bots yet.\n")
-		} else {
-			for _, r := range in.Roster {
-				var tags []string
-				if r.Primary {
-					tags = append(tags, "primary")
-				}
-				tags = append(tags, r.Status)
-				if r.ActiveTurnStatus != "" {
-					tags = append(tags, "turn: "+r.ActiveTurnStatus)
-				}
-				rWord := "routines"
-				if r.ActiveRoutines == 1 {
-					rWord = "routine"
-				}
-				tags = append(tags, fmt.Sprintf("%d %s", r.ActiveRoutines, rWord))
-				line := fmt.Sprintf("- **%s** (`%s`) [%s]", r.Name, r.Slug, strings.Join(tags, ", "))
-				if role := oneLineText(r.Role); role != "" {
-					line += ": " + role
-				}
-				b.WriteString(line + "\n")
-			}
-		}
+		writeRoster(&b, in.Roster)
 	}
 
 	b.WriteString(`
@@ -293,16 +271,7 @@ without creating a goal.
 - ` + "`intelligence bot goal checkpoint --id <id> --decision continue|needs_input|audit|complete --progress <summary> [--made-progress=true|false] [--reason <why>] [--criteria <c>]`" + `: record your per-round checkpoint before finishing a goal round
 - ` + "`intelligence bot goal pause|resume|cancel <id-or-prefix> [--reason <why>]`" + `: manage your goals
 `)
-	if len(in.OpenGoals) > 0 {
-		b.WriteString("\n### Your current open goals (avoid creating duplicates)\n\n")
-		for _, g := range in.OpenGoals {
-			fmt.Fprintf(&b, "- `%s` [%s] **%s** (Round %d/%d)", g.ID[:8], g.Status, g.Title, g.RoundCount, g.MaxRounds)
-			if g.LastProgress != "" {
-				fmt.Fprintf(&b, " — %s", oneLineText(clipText(g.LastProgress, 140)))
-			}
-			b.WriteString("\n")
-		}
-	}
+	writeOpenGoals(&b, in.OpenGoals)
 	b.WriteString(`
 
 ## Workflow runs: your agent session
@@ -341,7 +310,14 @@ token to keep, and you never ask for create.
 	fmt.Fprintf(&t, "--- Turn %s (bot %s, %s) ---\n", tr.ID, bt.Slug, tr.Kind)
 	t.WriteString(in.lateNote())
 	t.WriteString(in.retryNote())
+	t.WriteString(in.awayNote())
 	t.WriteString(changedFilesNote(in.ChangedFiles))
+	if in.Continuing {
+		writeOpenGoals(&t, in.OpenGoals)
+		if bt.Primary {
+			writeRoster(&t, in.Roster)
+		}
+	}
 	switch {
 	case in.Goal != nil:
 		g := in.Goal
@@ -752,20 +728,96 @@ func diffBotFiles(prev, cur map[string]string) []FileChange {
 
 const maxChangedFilesListed = 20
 
+func isCoreBotFile(p string) bool {
+	switch p {
+	case "SOUL.md", "AGENTS.md", "USER.md", "MEMORY.md":
+		return true
+	}
+	return false
+}
+
+func (in PromptInput) awayNote() string {
+	if in.AwayFor <= time.Hour || in.Now.IsZero() {
+		return ""
+	}
+	return fmt.Sprintf("\nIt is now %s (%s since your last turn). Anything you read earlier (messages, runs, temperatures, files, calendars) may have changed — check it again before relying on it.\n",
+		in.Now.UTC().Format(time.RFC3339), formatDurationShort(in.AwayFor.Milliseconds()))
+}
+
+func writeOpenGoals(b *strings.Builder, goals []Goal) {
+	if len(goals) == 0 {
+		return
+	}
+	b.WriteString("\n### Your current open goals (avoid creating duplicates)\n\n")
+	for _, g := range goals {
+		fmt.Fprintf(b, "- `%s` [%s] **%s** (Round %d/%d)", g.ID[:8], g.Status, g.Title, g.RoundCount, g.MaxRounds)
+		if g.LastProgress != "" {
+			fmt.Fprintf(b, " — %s", oneLineText(clipText(g.LastProgress, 140)))
+		}
+		b.WriteString("\n")
+	}
+}
+
+func writeRoster(b *strings.Builder, roster []RosterEntry) {
+	b.WriteString("\n## Your Bot Roster (live)\n\n")
+	if len(roster) == 0 {
+		b.WriteString("No other live bots yet.\n")
+		return
+	}
+	for _, r := range roster {
+		var tags []string
+		if r.Primary {
+			tags = append(tags, "primary")
+		}
+		tags = append(tags, r.Status)
+		if r.ActiveTurnStatus != "" {
+			tags = append(tags, "turn: "+r.ActiveTurnStatus)
+		}
+		rWord := "routines"
+		if r.ActiveRoutines == 1 {
+			rWord = "routine"
+		}
+		tags = append(tags, fmt.Sprintf("%d %s", r.ActiveRoutines, rWord))
+		line := fmt.Sprintf("- **%s** (`%s`) [%s]", r.Name, r.Slug, strings.Join(tags, ", "))
+		if role := oneLineText(r.Role); role != "" {
+			line += ": " + role
+		}
+		b.WriteString(line + "\n")
+	}
+}
+
 func changedFilesNote(changes []FileChange) string {
 	if len(changes) == 0 {
 		return ""
 	}
-	var b strings.Builder
-	b.WriteString("\n## Updated bot files (read these first)\n" +
-		"These bot files changed since your last turn (already updated in your working directory). " +
-		"Read the changed or added ones before acting so you never work from old instructions:\n")
-	for i, c := range changes {
-		if i == maxChangedFilesListed {
-			fmt.Fprintf(&b, "- ... and %d more\n", len(changes)-maxChangedFilesListed)
-			break
+	var coreReadFirst, otherChanged []FileChange
+	for _, c := range changes {
+		if isCoreBotFile(c.Path) && (c.Kind == "changed" || c.Kind == "added") {
+			coreReadFirst = append(coreReadFirst, c)
+		} else {
+			otherChanged = append(otherChanged, c)
 		}
-		fmt.Fprintf(&b, "- `%s` (%s)\n", c.Path, c.Kind)
+	}
+	var b strings.Builder
+	if len(coreReadFirst) > 0 {
+		b.WriteString("\n## Updated core files (read these first)\n" +
+			"These core instruction or memory files changed since your last turn (already updated in your working directory). " +
+			"Read them before acting so you never work from old instructions:\n")
+		for _, c := range coreReadFirst {
+			fmt.Fprintf(&b, "- `%s` (%s)\n", c.Path, c.Kind)
+		}
+	}
+	if len(otherChanged) > 0 {
+		b.WriteString("\n## Other changed bot files (read only if needed)\n" +
+			"These other bot files changed since your last turn (already updated in your working directory). " +
+			"Read them only if this message needs them:\n")
+		for i, c := range otherChanged {
+			if i == maxChangedFilesListed {
+				fmt.Fprintf(&b, "- ... and %d more\n", len(otherChanged)-maxChangedFilesListed)
+				break
+			}
+			fmt.Fprintf(&b, "- `%s` (%s)\n", c.Path, c.Kind)
+		}
 	}
 	return b.String()
 }

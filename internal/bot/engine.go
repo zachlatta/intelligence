@@ -757,13 +757,14 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 		// on another model or not, never takes a thread's agent away from it); a routine that is not
 		// isolated, its own last turn's. No lane takes another's: both may be at work at once.
 		var prevAgent, prevHost, prevProvider, prevModel, prevRulesHash, prevAgentStatus string
+		var prevLastAt *time.Time
 		var prevBaseJSON, prevWroteJSON, prevEndJSON []byte
 		warm := `SELECT t.agent_id, t.host, t.provider, t.model, t.prompt_rules_hash, t.base_files, t.written_files,
-				coalesce(t.end_files, 'null'::jsonb), coalesce(a.status, '')
+				coalesce(t.end_files, 'null'::jsonb), coalesce(a.status, ''), coalesce(t.finished_at, t.created_at)
 			FROM bot_turns t LEFT JOIN agents a ON a.host = t.host AND a.id = t.agent_id
 			WHERE t.bot_id = $1 AND t.lane_id = $3 AND t.agent_id <> '' AND t.status = 'succeeded' AND NOT t.isolated_session AND t.runtime = $2
 			ORDER BY t.finished_at DESC LIMIT 1`
-		err = tx.QueryRow(ctx, warm, b.ID, b.Runtime, lane).Scan(&prevAgent, &prevHost, &prevProvider, &prevModel, &prevRulesHash, &prevBaseJSON, &prevWroteJSON, &prevEndJSON, &prevAgentStatus)
+		err = tx.QueryRow(ctx, warm, b.ID, b.Runtime, lane).Scan(&prevAgent, &prevHost, &prevProvider, &prevModel, &prevRulesHash, &prevBaseJSON, &prevWroteJSON, &prevEndJSON, &prevAgentStatus, &prevLastAt)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return nil, err
 		}
@@ -802,23 +803,36 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 			return nil, err
 		}
 		base := map[string]string{}
+		curAll := map[string]string{}
 		size, budget := 0, maxSentFileBytes-(attached+2)/3*4
 		for _, f := range files {
-			if hostclient.BotFilePath(f.Path) != nil || size+len(f.Content) > budget {
+			if hostclient.BotFilePath(f.Path) != nil {
+				continue
+			}
+			// Track every valid bot file in curAll even if omitted from args.Files for budget,
+			// so a file left out because of a large attachment is never reported as "deleted".
+			curAll[f.Path] = f.sum
+			if size+len(f.Content) > budget {
 				continue
 			}
 			size += len(f.Content)
 			args.Files = append(args.Files, f.BotFile)
 			base[f.Path] = f.sum
 		}
-		// Tell a continued session which bot files changed since its last turn so it reads them first.
+		// Build the continuing session's TurnPrompt: tell it how long it was away (>1h), which
+		// bot files changed since its last turn (never calling an unsynced or budget-omitted file
+		// deleted), and its current OpenGoals and Roster.
 		if prevAgent != "" {
 			prevFiles := prevTurnFiles(prevBaseJSON, prevWroteJSON, prevEndJSON)
-			if changed := diffBotFiles(prevFiles, base); len(changed) > 0 {
-				warmIn := in
-				warmIn.ChangedFiles = changed
-				_, args.TurnPrompt = BuildPrompt(warmIn)
+			var awayFor time.Duration
+			if prevLastAt != nil {
+				awayFor = now.Sub(*prevLastAt)
 			}
+			warmIn := in
+			warmIn.Continuing = true
+			warmIn.AwayFor = awayFor
+			warmIn.ChangedFiles = diffBotFiles(prevFiles, curAll)
+			_, args.TurnPrompt = BuildPrompt(warmIn)
 		}
 		// Only the files written into the directory are the agent's to load: the whole prompt
 		// carries one that was left out.

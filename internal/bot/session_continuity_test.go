@@ -97,12 +97,13 @@ func TestSessionContinuityChangedFilesAndHandoff(t *testing.T) {
 	if a2.ReuseAgentID != "agent-1" {
 		t.Fatalf("turn 2 ReuseAgentID = %q, want agent-1", a2.ReuseAgentID)
 	}
-	if !strings.Contains(a2.TurnPrompt, "## Updated bot files (read these first)") ||
+	if !strings.Contains(a2.TurnPrompt, "## Updated core files (read these first)") ||
 		!strings.Contains(a2.TurnPrompt, "`SOUL.md` (changed)") ||
+		!strings.Contains(a2.TurnPrompt, "## Other changed bot files (read only if needed)") ||
 		!strings.Contains(a2.TurnPrompt, "`"+hostclient.BotSkillPath("triage")+"` (added)") {
-		t.Errorf("turn 2 TurnPrompt missing changed files notice:\n%s", a2.TurnPrompt)
+		t.Errorf("turn 2 TurnPrompt missing split core/other changed files notice:\n%s", a2.TurnPrompt)
 	}
-	if strings.Contains(a2.Prompt, "## Updated bot files (read these first)") {
+	if strings.Contains(a2.Prompt, "## Updated core files (read these first)") {
 		t.Errorf("turn 2 full Prompt should not duplicate changed files notice")
 	}
 	if !strings.Contains(a2.Prompt, "## Handoff from previous session") || !strings.Contains(a2.Prompt, "Checked engine.go") {
@@ -330,5 +331,154 @@ func TestPreMigrationRulesUntrackedAndFailedSessionHandoff(t *testing.T) {
 	}
 	if !strings.Contains(aRetry.Prompt, "### Recent failed attempt(s)") || !strings.Contains(aRetry.Prompt, "agent-503") {
 		t.Errorf("retry handoff did not mention failed attempt agent-503:\n%s", aRetry.Prompt)
+	}
+}
+
+func TestContinuingSessionAwayNoteGoalsRosterAndNeverFalselyDeleted(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	b := f.bot(f.ann, "chief-z")
+	// Make b the primary bot so its Roster is populated.
+	f.exec(`UPDATE bots SET is_primary = true WHERE id = $1`, b.ID)
+	if _, err := f.s.PutFile(f.ctx, f.ann, owner, b.ID, "SOUL.md", "v1 soul", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.PutFile(f.ctx, f.ann, owner, b.ID, "pages/week.md", "v1 week", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// Turn 1
+	m1, err := f.s.PostMessage(f.ctx, f.ann, owner, b.ID, "", "Morning check")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.pass()
+	c1, _ := f.turnStartArgs(t, m1.TurnID)
+	f.finish(c1, hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-bot", AgentID: "agent-z1"}, "")
+	f.agent("agent-z1", "idle", 1, "Good morning.")
+	f.clock.Add(2 * time.Second)
+	f.pass()
+	f.clock.Add(2 * time.Second)
+	f.pass()
+	f.collectAll(t)
+
+	// Turn 2 within 1 hour (30m later): awayNote MUST be omitted, but updated OpenGoals & Roster appear (Z1 + Z2).
+	f.clock.Add(30 * time.Minute)
+	// Add a second specialist bot and an open goal between turns.
+	_ = f.bot(f.ann, "specialist-z")
+	g, err := f.s.CreateGoal(f.ctx, f.ann, owner, b.ID, CreateGoalInput{
+		Title: "Ship release", Objective: "Verify release checklist", Criteria: "All checks green",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m2, err := f.s.PostMessage(f.ctx, f.ann, owner, b.ID, "", "Quick follow-up")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.pass()
+	c2, a2 := f.turnStartArgs(t, m2.TurnID)
+	if a2.ReuseAgentID != "agent-z1" {
+		t.Fatalf("turn 2 ReuseAgentID = %q, want agent-z1", a2.ReuseAgentID)
+	}
+	if strings.Contains(a2.TurnPrompt, "since your last turn") {
+		t.Errorf("Z1: TurnPrompt should omit awayNote at 30m:\n%s", a2.TurnPrompt)
+	}
+	if !strings.Contains(a2.TurnPrompt, "### Your current open goals") || !strings.Contains(a2.TurnPrompt, g.Title) {
+		t.Errorf("Z2: TurnPrompt missing fresh OpenGoals:\n%s", a2.TurnPrompt)
+	}
+	if !strings.Contains(a2.TurnPrompt, "## Your Bot Roster (live)") || !strings.Contains(a2.TurnPrompt, "specialist-z") {
+		t.Errorf("Z2: TurnPrompt missing fresh Roster:\n%s", a2.TurnPrompt)
+	}
+	f.finish(c2, hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-bot", AgentID: "agent-z1", Reused: true}, "")
+	f.agent("agent-z1", "idle", 2, "Noted.")
+	f.clock.Add(2 * time.Second)
+	f.pass()
+	f.clock.Add(2 * time.Second)
+	f.pass()
+	// Z4a: Leave Turn 2's collect failed / end_files NULL while updating pages/week.md in bot_files.
+	f.exec(`UPDATE bot_turns SET end_files = NULL, collected_at = $2 WHERE id = $1`, m2.TurnID, f.clock.Now())
+	if _, err := f.s.PutFile(f.ctx, f.ann, owner, b.ID, "pages/week.md", "v2 week", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.PutFile(f.ctx, f.ann, owner, b.ID, "SOUL.md", "v2 soul", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// Turn 3 after >1 hour (2h 15m later): awayNote MUST appear (Z1), core vs non-core split (Z3),
+	// and pages/week.md with NULL end_files is "changed", NEVER "deleted" (Z4a).
+	f.clock.Add(2*time.Hour + 15*time.Minute)
+	m3, err := f.s.PostMessage(f.ctx, f.ann, owner, b.ID, "", "Back after lunch")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.pass()
+	_, a3 := f.turnStartArgs(t, m3.TurnID)
+	if !strings.Contains(a3.TurnPrompt, "since your last turn") || !strings.Contains(a3.TurnPrompt, "check it again before relying on it") {
+		t.Errorf("Z1: TurnPrompt missing awayNote after >1h:\n%s", a3.TurnPrompt)
+	}
+	if !strings.Contains(a3.TurnPrompt, "## Updated core files (read these first)") ||
+		!strings.Contains(a3.TurnPrompt, "`SOUL.md` (changed)") {
+		t.Errorf("Z3: TurnPrompt missing core read-first section:\n%s", a3.TurnPrompt)
+	}
+	if !strings.Contains(a3.TurnPrompt, "## Other changed bot files (read only if needed)") ||
+		!strings.Contains(a3.TurnPrompt, "`pages/week.md` (changed)") {
+		t.Errorf("Z3/Z4a: TurnPrompt missing non-core changed section for pages/week.md:\n%s", a3.TurnPrompt)
+	}
+	if strings.Contains(a3.TurnPrompt, "(deleted)") {
+		t.Errorf("Z4a: existing file falsely reported as deleted when end_files was NULL:\n%s", a3.TurnPrompt)
+	}
+}
+
+func TestOmittedFileDueToAttachmentBudgetNeverReportedDeleted(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	b := f.bot(f.ann, "budget-z")
+	chunk := strings.Repeat("x", 220<<10)
+	for _, name := range []string{"pages/a.md", "pages/b.md", "pages/c.md", "pages/d.md", "pages/e.md", "pages/f.md", "pages/z-large.md"} {
+		if _, err := f.s.PutFile(f.ctx, f.ann, owner, b.ID, name, chunk, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m1, err := f.s.PostMessage(f.ctx, f.ann, owner, b.ID, "", "Turn 1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.pass()
+	c1, _ := f.turnStartArgs(t, m1.TurnID)
+	f.finish(c1, hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-bot", AgentID: "agent-b1"}, "")
+	f.agent("agent-b1", "idle", 1, "Done.")
+	f.clock.Add(2 * time.Second)
+	f.pass()
+	f.clock.Add(2 * time.Second)
+	f.pass()
+	f.collectAll(t)
+
+	// Attach two 4 MiB images (8 MiB raw -> ~10.67 MiB base64, leaving ~1.33 MiB file budget)
+	// so pages/z-large.md is omitted from args.Files for budget.
+	blob := make([]byte, 4<<20)
+	var refs []string
+	for i := 0; i < 2; i++ {
+		var id string
+		if err := f.d.Owner.QueryRow(f.ctx, `INSERT INTO attachments (account_id, name, media_type, data) VALUES ($1, 'huge.png', 'image/png', $2) RETURNING id::text`,
+			f.ann, blob).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		refs = append(refs, "[attachment:"+id+"]")
+	}
+	m2, err := f.s.PostMessage(f.ctx, f.ann, owner, b.ID, "", "Look at "+strings.Join(refs, " "))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.pass()
+	_, a2 := f.turnStartArgs(t, m2.TurnID)
+	// Confirm pages/z-large.md was omitted from args.Files, yet NOT called deleted in TurnPrompt.
+	for _, bf := range a2.Files {
+		if bf.Path == "pages/z-large.md" {
+			t.Fatalf("expected pages/z-large.md to be omitted from args.Files under tight attachment budget")
+		}
+	}
+	if strings.Contains(a2.TurnPrompt, "pages/z-large.md") || strings.Contains(a2.TurnPrompt, "(deleted)") {
+		t.Errorf("Z4b: budget-omitted file was falsely reported as deleted:\n%s", a2.TurnPrompt)
 	}
 }
