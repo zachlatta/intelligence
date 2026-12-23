@@ -2,6 +2,7 @@ package web
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -848,10 +849,11 @@ func TestBotAndAgentCancelOwnRuns(t *testing.T) {
 	if rec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+turnA+"/runs/"+botARun+"/cancel", `{"text":"Again"}`, hostJSON(key1)); rec.Code != http.StatusConflict {
 		t.Fatalf("repeat cancel = %d %s, want 409", rec.Code, rec.Body.String())
 	}
-	// Run page renders who and why.
+	// Run page renders the bot's display name and reason, with raw IDs in a tooltip.
 	page := get(t, h, "/workflow-runs/"+botARun, nil).Body.String()
-	if !strings.Contains(page, "bot:cancel-bot-a") || !strings.Contains(page, reasonA) {
-		t.Errorf("run page missing bot cancel attribution/reason")
+	wantSpan := `Canceled by <span title="bot:cancel-bot-a · token ` + short(evTok) + `">Cancel Bot A</span>: ` + reasonA
+	if !strings.Contains(page, wantSpan) {
+		t.Errorf("run page missing human-readable bot cancel span %q", wantSpan)
 	}
 
 	// Agent approval token with launch: launches its own run, can cancel it, cannot cancel owner's or bot's.
@@ -926,5 +928,160 @@ func TestBotAndAgentCancelOwnRuns(t *testing.T) {
 	}
 	if notifs != 0 {
 		t.Fatalf("notifications for agent-canceled run = %d, want 0", notifs)
+	}
+}
+
+// TestRetryTurnWithResumePermission checks that POST /api/bots/{id}/turns/{tid}/retry with
+// {"resume": true} refuses agent tokens lacking bot_edit (403, leaving the bot paused and no retry
+// queued) while allowing the owner and a token with bot_edit + input/launch.
+func TestRetryTurnWithResumePermission(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	sendReport(t, h, wfReport())
+	key1 := keyOf(t, h, "host-1")
+
+	// Create a bot, post a message, fail its turn, and pause the bot.
+	bRec := call(t, h, http.MethodPost, "/api/bots",
+		`{"slug":"resume-perm-bot","name":"Resume Perm Bot","role":"Test","host":"host-1","provider":"claude","model":"claude-opus-5-5"}`, sameOriginFetch)
+	if bRec.Code != http.StatusCreated {
+		t.Fatalf("create bot = %d %s", bRec.Code, bRec.Body.String())
+	}
+	var created struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(bRec.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	mRec := call(t, h, http.MethodPost, "/api/bots/"+created.ID+"/messages", `{"text":"Synthetic check"}`, sameOriginFetch)
+	if mRec.Code != http.StatusCreated {
+		t.Fatalf("post message = %d %s", mRec.Code, mRec.Body.String())
+	}
+	var msg struct {
+		TurnID string `json:"turnId"`
+	}
+	if err := json.Unmarshal(mRec.Body.Bytes(), &msg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Owner.Exec(t.Context(), `UPDATE bot_turns SET status = 'failed', outcome = 'failed', error = 'synthetic fail', finished_at = now() WHERE id = $1`, msg.TurnID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Owner.Exec(t.Context(), `UPDATE bots SET status = 'paused' WHERE id = $1`, created.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	mintToken := func(actions string) string {
+		t.Helper()
+		ask := call(t, anon(h), http.MethodPost, "/api/agent-tokens",
+			`{"scope":"all","actions":`+actions+`,"ttl":"1h","reason":"synthetic resume test"}`, hostJSON(key1))
+		if ask.Code != http.StatusCreated {
+			t.Fatalf("request token = %d %s", ask.Code, ask.Body.String())
+		}
+		var a struct {
+			ID          string `json:"id"`
+			ClaimSecret string `json:"claimSecret"`
+		}
+		if err := json.Unmarshal(ask.Body.Bytes(), &a); err != nil {
+			t.Fatal(err)
+		}
+		if r := call(t, h, http.MethodPost, "/api/agent-tokens/"+a.ID+"/approve", `{}`, sameOriginFetch); r.Code != http.StatusOK {
+			t.Fatalf("approve token = %d %s", r.Code, r.Body.String())
+		}
+		cl := call(t, anon(h), http.MethodPost, "/api/agent-tokens/"+a.ID+"/claim", `{"claimSecret":"`+a.ClaimSecret+`"}`, hostJSON(key1))
+		if cl.Code != http.StatusOK {
+			t.Fatalf("claim token = %d %s", cl.Code, cl.Body.String())
+		}
+		var c struct {
+			Token string `json:"token"`
+		}
+		if err := json.Unmarshal(cl.Body.Bytes(), &c); err != nil {
+			t.Fatal(err)
+		}
+		return c.Token
+	}
+
+	// Token with only input (no bot_edit) -> 403, bot stays paused, no retry queued.
+	inputOnly := mintToken(`["input"]`)
+	rec := call(t, anon(h), http.MethodPost, "/api/bots/"+created.ID+"/turns/"+msg.TurnID+"/retry",
+		`{"resume":true}`, map[string]string{"Authorization": "Bearer " + inputOnly, "Content-Type": "application/json"})
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("input-only token resume+retry = %d %s, want 403", rec.Code, rec.Body.String())
+	}
+	var st string
+	var turns int
+	if err := d.Owner.QueryRow(t.Context(), `SELECT status FROM bots WHERE id = $1`, created.ID).Scan(&st); err != nil || st != "paused" {
+		t.Fatalf("bot status after refused resume = %q (%v), want paused", st, err)
+	}
+	if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM bot_turns WHERE bot_id = $1`, created.ID).Scan(&turns); err != nil || turns != 1 {
+		t.Fatalf("turns after refused resume = %d (%v), want 1", turns, err)
+	}
+
+	// Token with input + bot_edit -> 200, bot becomes active, retry queued.
+	withEdit := mintToken(`["input","bot_edit"]`)
+	rec = call(t, anon(h), http.MethodPost, "/api/bots/"+created.ID+"/turns/"+msg.TurnID+"/retry",
+		`{"resume":true}`, map[string]string{"Authorization": "Bearer " + withEdit, "Content-Type": "application/json"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("bot_edit token resume+retry = %d %s, want 200", rec.Code, rec.Body.String())
+	}
+	if err := d.Owner.QueryRow(t.Context(), `SELECT status FROM bots WHERE id = $1`, created.ID).Scan(&st); err != nil || st != "active" {
+		t.Fatalf("bot status after allowed resume = %q (%v), want active", st, err)
+	}
+	if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM bot_turns WHERE bot_id = $1`, created.ID).Scan(&turns); err != nil || turns != 2 {
+		t.Fatalf("turns after allowed resume = %d (%v), want 2", turns, err)
+	}
+}
+
+// TestReplyToRunRejectsStaleAskEventID verifies that POST /api/workflow-runs/{id}/reply with
+// askEventId refuses (409) when the run has moved on to a newer ask, while accepting the matching
+// askEventId or an omitted askEventId (as the run's own page sends).
+func TestReplyToRunRejectsStaleAskEventID(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	host := sendReport(t, h, wfReport())
+	key1 := keyOf(t, h, "host-1")
+	wf := agentTokenSignoffWorkflow(t, h, "/w/app")
+
+	runID := startRun(t, h, wf, "Synthetic stale-ask test")
+	succeed(t, host, host.command(), `{"workspaceId":"w-stale","agentId":"orch-stale"}`)
+
+	// First ask.
+	if code, msg := move(t, h, key1, runID, map[string]string{"move": "ask", "note": "First synthetic question?"}); code != http.StatusOK {
+		t.Fatalf("first ask = %d %s", code, msg)
+	}
+	succeed(t, host, host.command(), `{}`)
+	var ask1 int64
+	if err := d.Owner.QueryRow(t.Context(), `SELECT max(id) FROM workflow_run_events WHERE run_id = $1 AND kind = 'ask'`, runID).Scan(&ask1); err != nil || ask1 == 0 {
+		t.Fatalf("ask1 = %d (%v)", ask1, err)
+	}
+
+	// Answered elsewhere (omitting askEventId), then the run asks a second question.
+	if r := call(t, h, http.MethodPost, "/api/workflow-runs/"+runID+"/reply", `{"text":"First answer"}`, sameOriginFetch); r.Code != http.StatusNoContent {
+		t.Fatalf("first reply = %d %s", r.Code, r.Body.String())
+	}
+	succeed(t, host, host.command(), `{}`)
+	if code, msg := move(t, h, key1, runID, map[string]string{"move": "ask", "note": "Second synthetic question?"}); code != http.StatusOK {
+		t.Fatalf("second ask = %d %s", code, msg)
+	}
+	succeed(t, host, host.command(), `{}`)
+	var ask2 int64
+	if err := d.Owner.QueryRow(t.Context(), `SELECT max(id) FROM workflow_run_events WHERE run_id = $1 AND kind = 'ask'`, runID).Scan(&ask2); err != nil || ask2 <= ask1 {
+		t.Fatalf("ask2 = %d (ask1=%d, %v)", ask2, ask1, err)
+	}
+
+	// Submitting an answer bound to stale ask1 -> 409 with the plain sentence, leaving ask2 waiting.
+	staleRec := call(t, h, http.MethodPost, "/api/workflow-runs/"+runID+"/reply",
+		fmt.Sprintf(`{"text":"Late answer to ask 1","askEventId":%d}`, ask1), sameOriginFetch)
+	if staleRec.Code != http.StatusConflict || !strings.Contains(staleRec.Body.String(), "This question was answered. Here is the new one.") {
+		t.Fatalf("stale ask reply = %d %s, want 409 with plain message", staleRec.Code, staleRec.Body.String())
+	}
+	var st string
+	if err := d.Owner.QueryRow(t.Context(), `SELECT status FROM workflow_runs WHERE id = $1`, runID).Scan(&st); err != nil || st != "waiting" {
+		t.Fatalf("run status after stale reply = %q (%v), want waiting", st, err)
+	}
+
+	// Submitting an answer bound to current ask2 -> 204.
+	okRec := call(t, h, http.MethodPost, "/api/workflow-runs/"+runID+"/reply",
+		fmt.Sprintf(`{"text":"Answer to ask 2","askEventId":%d}`, ask2), sameOriginFetch)
+	if okRec.Code != http.StatusNoContent {
+		t.Fatalf("matching ask2 reply = %d %s, want 204", okRec.Code, okRec.Body.String())
 	}
 }

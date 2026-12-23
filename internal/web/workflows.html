@@ -727,6 +727,8 @@
   {{- else if eq .InputStatus "pending"}}Delivery pending
   {{- else}}Delivery failed{{end -}}
 </span>{{if eq .InputStatus "failed"}}{{with .InputError}}<div>{{localText .}}</div>{{end}}{{end}}<div class="input-note">{{.Text}}</div></div>
+{{- else if and (eq .Kind "cancel") .AgentTokenID -}}
+<div class="md">Canceled by <span title="{{.CancelTooltip}}">{{.CancelWho}}</span>{{with .Text}}: {{localText .}}{{end}}</div>
 {{- else}}<div class="md">{{localMarkdown .Line}}</div>{{end}}
 {{- end}}
 

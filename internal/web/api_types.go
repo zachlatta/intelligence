@@ -78,8 +78,9 @@ type approveProposalsBatchResponse struct {
 }
 
 type replyToRunRequest struct {
-	Text    string `json:"text"`
-	Approve bool   `json:"approve,omitempty"`
+	Text       string `json:"text"`
+	Approve    bool   `json:"approve,omitempty"`
+	AskEventID int64  `json:"askEventId,omitempty"`
 }
 
 // bulkReplyRequest is POST /api/workflow-runs/replies: up to maxBulkReplies replies, each to a

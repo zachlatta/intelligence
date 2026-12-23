@@ -484,6 +484,9 @@ func (a *app) retryBotTurn(account int64, actor bot.Actor) http.HandlerFunc {
 			botAnswer(w, err)
 			return
 		}
+		if req.Resume && a.wf != nil {
+			_ = a.wf.RefreshBotWaitingRuns(r.Context(), account, t.BotID)
+		}
 		a.botEngine.Kick()
 		botJSON(w, http.StatusOK, t)
 	}

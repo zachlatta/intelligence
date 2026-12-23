@@ -2381,13 +2381,39 @@ func (e *Engine) Reply(ctx context.Context, account int64, runID, text string) e
 	return pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error { return e.replyTx(ctx, tx, account, runID, text, false, false) })
 }
 
+type expectedAskKey struct{}
+
+func withExpectedAskEventID(ctx context.Context, id int64) context.Context {
+	if id <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, expectedAskKey{}, id)
+}
+
+func expectedAskEventIDFrom(ctx context.Context) int64 {
+	if id, ok := ctx.Value(expectedAskKey{}).(int64); ok && id > 0 {
+		return id
+	}
+	return 0
+}
+
 // ReplyFromBrowser sends Zach's reply from an authenticated Intelligence browser session.
 // Only this path and ActWithAgentToken (an agent approval token Zach granted the approve action)
 // may pass approve=true to record an explicit signoff_approved decision.
 func (e *Engine) ReplyFromBrowser(ctx context.Context, account int64, runID, text string, approve bool) error {
+	return e.ReplyFromBrowserForAsk(ctx, account, runID, text, approve, 0)
+}
+
+// ReplyFromBrowserForAsk is ReplyFromBrowser bound to expectedAskEventID when > 0: if the run now
+// waits on a different ask event, it refuses with 409 so an answer never lands on a newer question.
+func (e *Engine) ReplyFromBrowserForAsk(ctx context.Context, account int64, runID, text string, approve bool, expectedAskEventID int64) error {
 	if !uuidRe.MatchString(runID) {
 		return ErrNotFound
 	}
+	if expectedAskEventID < 0 {
+		return bad("askEventId must not be negative")
+	}
+	ctx = withExpectedAskEventID(ctx, expectedAskEventID)
 	return pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error { return e.replyTx(ctx, tx, account, runID, text, true, approve) })
 }
 
@@ -2421,6 +2447,15 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 	}
 	if r.Status != Waiting && r.Status != Stalled && r.Status != ParkedSignoff && !ahead.Open {
 		return conflict("this run is not waiting for a reply (%s)", r.Status)
+	}
+	if wantAsk := expectedAskEventIDFrom(ctx); wantAsk > 0 {
+		var curAsk int64
+		if err := tx.QueryRow(ctx, `SELECT coalesce(max(id), 0) FROM workflow_run_events WHERE run_id = $1 AND kind = 'ask'`, r.ID).Scan(&curAsk); err != nil {
+			return err
+		}
+		if curAsk != wantAsk {
+			return conflict("This question was answered. Here is the new one.")
+		}
 	}
 	onSignoff := r.Step >= 0 && r.Step < len(r.Def.Steps) && r.Def.Steps[r.Step].Kind == KindSignoff
 	if approve && !onSignoff {

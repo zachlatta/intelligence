@@ -1,7 +1,7 @@
 // The app behind the page: what it knows (AppState), the streams that keep it live, and what can be
 // done. Components read the state and call the engine; they never fetch for the chat themselves.
 
-import { fetchJSON, querySQLRows } from "../api/client";
+import { APIError, fetchJSON, querySQLRows } from "../api/client";
 import type {
   Bot,
   BotReadResponse,
@@ -752,14 +752,26 @@ export class Engine {
     return ok;
   }
 
-  /** replyRun answers a waiting workflow run's plain question from Needs you. */
-  async replyRun(n: Need, text: string): Promise<boolean> {
+  /** replyRun answers a waiting workflow run's plain question from Needs you, bound to askEventId when known. */
+  async replyRun(n: Need, text: string, askEventId = 0): Promise<"ok" | "stale" | "error"> {
     const body = text.trim();
-    if (!body) return false;
-    const ok = await this.attempt(() => fetchJSON("POST", `/api/workflow-runs/${encodeURIComponent(n.id)}/reply`, { text: body },
-      { redirectOnUnauthorized: true }), "Answer sent.");
-    if (ok) this.settle(n.key);
-    return ok;
+    if (!body) return "error";
+    try {
+      await fetchJSON("POST", `/api/workflow-runs/${encodeURIComponent(n.id)}/reply`,
+        askEventId > 0 ? { text: body, askEventId } : { text: body },
+        { redirectOnUnauthorized: true });
+      this.say("Answer sent.");
+      this.settle(n.key);
+      return "ok";
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (err instanceof APIError && err.status === 409 && msg.includes("This question was answered")) {
+        this.say(msg, true);
+        return "stale";
+      }
+      this.say(msg, true);
+      return "error";
+    }
   }
 
   /** retryNeed sends a message again that was not sent, or has the bot try again to answer one. */

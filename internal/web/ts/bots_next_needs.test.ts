@@ -3,7 +3,7 @@ import type { BotRosterRow, NeedsYouRow } from "./api/types.gen.ts";
 import type { OutMessage } from "./bots_next/chatstate.ts";
 import { Engine } from "./bots_next/engine.ts";
 import type { KeyValue } from "./bots_next/memory.ts";
-import { cardURL, foldNeeds, needLists, previewOf, previewQuery, waited, type Need } from "./bots_next/needs.ts";
+import { cardURL, foldNeeds, needLists, plainRunQuestion, previewOf, previewQuery, waited, type Need } from "./bots_next/needs.ts";
 import { installDom, type DomEnv } from "./testutil/dom.ts";
 import { FakeEventSource } from "./testutil/eventsource.ts";
 
@@ -209,5 +209,33 @@ describe("settling", () => {
     expect([sw.hidden, sw.title]).toEqual([false, "1 bot with unread messages"]);
     stream?.emit("roster", { bots: [row("old", { archived: true, unread: 2 }), row("fern", {})] });
     expect(sw.hidden).toBe(true);
+  });
+
+  test("plainRunQuestion strips Blocked by prefix and Markdown while keeping the whole question", () => {
+    const raw = "**Blocked by:** other: Should we use **sage green** or `slate-blue` for [the shed](https://example.com)?\n\nSecond paragraph with _details_.";
+    expect(plainRunQuestion(raw)).toBe("Should we use sage green or slate-blue for the shed?\n\nSecond paragraph with details.");
+    const pv = previewOf("run", [["Paint the shed", raw, 42]]);
+    expect(pv).toEqual({
+      facts: [["Run", "Paint the shed"]],
+      textLabel: "Question",
+      text: "Should we use sage green or slate-blue for the shed?\n\nSecond paragraph with details.",
+      askEventId: 42,
+    });
+  });
+
+  test("replyRun sends askEventId and returns stale without settling on 409 stale ask", async () => {
+    FakeEventSource.sources[0]?.emit("needs", { items: [need("r-1", { kind: "run", action: "answer", revision: 0 })], total: 1 });
+    globalThis.fetch = (async (url: string, init?: RequestInit) => {
+      calls.push({ url: String(url), body: init?.body ? JSON.parse(String(init.body)) : null });
+      return new Response(JSON.stringify({ error: "This question was answered. Here is the new one." }), {
+        status: 409,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as unknown as typeof fetch;
+    const res = await engine.replyRun(first(), "Sage green", 42);
+    expect(res).toBe("stale");
+    expect(calls).toEqual([{ url: "/api/workflow-runs/r-1/reply", body: { text: "Sage green", askEventId: 42 } }]);
+    expect(shown()).toHaveLength(1); // not settled
+    expect(engine.store.get().toast?.text).toBe("This question was answered. Here is the new one.");
   });
 });

@@ -434,14 +434,28 @@ func (s *Store) RetryTurn(ctx context.Context, account int64, actor Actor, ref, 
 }
 
 // RetryTurnWithResume is RetryTurn, also resuming a paused bot atomically when resume is true.
+// Resuming requires the signed-in owner or an agent approval token that also carries bot_edit
+// (ActionBotUpdate); tokens without it are refused with 403 before anything changes.
 func (s *Store) RetryTurnWithResume(ctx context.Context, account int64, actor Actor, ref, turnID string, resume bool) (Turn, error) {
 	retry := ""
 	out, err := s.changeBotTurn(ctx, account, actor, ActionBotTurnRetry, ref, turnID, func(tx pgx.Tx, b Bot, t Turn, now time.Time) error {
-		if resume && b.Status == StatusPaused {
-			if _, err := tx.Exec(ctx, `UPDATE bots SET status = $2, updated_at = $3 WHERE id = $1`, b.ID, StatusActive, now); err != nil {
+		if resume {
+			if err := s.useToken(ctx, tx, account, actor, ActionBotUpdate, b.ID); err != nil {
 				return err
 			}
-			b.Status = StatusActive
+			if b.Status == StatusPaused {
+				locked, err := loadBot(ctx, tx, account, b.ID, true)
+				if err != nil {
+					return err
+				}
+				b = locked
+				if b.Status == StatusPaused {
+					b.Status = StatusActive
+					if err := saveSettings(ctx, tx, b, now); err != nil {
+						return err
+					}
+				}
+			}
 		}
 		if t.Status == TurnFailed && !t.StartFailed {
 			var err error

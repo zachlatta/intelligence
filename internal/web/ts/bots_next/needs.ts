@@ -80,14 +80,44 @@ export function waited(askedAt: string, now: number): { short: string; long: str
 export interface Preview {
   facts: [label: string, value: string][];
   textLabel: string;
-  text: string; // whole, as it was written
+  text: string; // whole, as it was written (or plain text for a run's ask)
+  askEventId?: number; // for a waiting run's question: the ask event id the answer is bound to
+}
+
+/** askFormRe mirrors needs_you.go's askFormRe: strips a leading "**Blocked by:** <category>: " line. */
+const ASK_FORM_RE = /^\s*\*\*blocked by:\*\*\s*[a-z-]+\s*(?:\(([^()\n]*)\)\s*$|\([^()\n]*\)\s*|:\s*)/i;
+
+/** plainRunQuestion turns a run's raw Markdown ask note into clean whole plain text (no truncation). */
+export function plainRunQuestion(raw: string): string {
+  const withoutForm = raw.replace(ASK_FORM_RE, "$1");
+  return withoutForm
+    .replace(/\r\n?/g, "\n")
+    .split("\n")
+    .map((line) =>
+      line
+        .replace(/^\s{0,3}#{1,6}\s+/, "")
+        .replace(/^\s*>\s?/, "")
+        .replace(/!\[([^\]]*)\]\([^)]+\)/g, "$1")
+        .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+        .replace(/`([^`]+)`/g, "$1")
+        .replace(/\*\*([^*]+)\*\*/g, "$1")
+        .replace(/__([^_]+)__/g, "$1")
+        .replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?:;]|$)/g, "$1$2")
+        .replace(/(^|[\s(])_([^_\n]+)_(?=[\s).,!?:;]|$)/g, "$1$2")
+        .replace(/~~([^~]+)~~/g, "$1")
+        .replace(/\\([\\`*_{}[\]()#+\-.!])/g, "$1")
+        .trimEnd(),
+    )
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
 }
 
 /** previewQuery reads it. A proposal that was changed since the row was shown has no answer. */
 export function previewQuery(n: Pick<Need, "kind" | "id" | "revision">): string {
   const id = sqlLiteral(n.id);
   if (n.kind === "permission") return `SELECT title, detail FROM needs_you WHERE kind = 'permission' AND id = ${id}::uuid`;
-  if (n.kind === "run") return `SELECT title, detail FROM needs_you WHERE kind = 'run' AND id = ${id}::uuid AND action = 'answer'`;
+  if (n.kind === "run") return `SELECT n.title, n.detail, coalesce((SELECT max(e.id) FROM workflow_run_events e WHERE e.run_id = n.id AND e.kind = 'ask'), 0) FROM needs_you n WHERE n.kind = 'run' AND n.id = ${id}::uuid AND n.action = 'answer'`;
   return `SELECT p.summary, p.input, p.before_state->>'name', p.repo, p.before_state->'definition'->'project'->>'mode', p.before_state->'definition'->'project'->>'directory',
 p.host, p.before_state->'definition'->>'host', (SELECT count(*) FROM workflow_proposal_dependencies d WHERE d.proposal_id = p.id)
 FROM workflow_proposals p WHERE p.id = ${id}::uuid AND p.revision = ${Math.trunc(n.revision)} AND p.status = 'pending'`;
@@ -98,7 +128,15 @@ export function previewOf(kind: string, rows: unknown[][]): Preview | null {
   const row = rows[0]?.map((v) => (v === null || v === undefined ? "" : String(v)));
   if (!row) return null;
   if (kind === "permission") return { facts: [["Asks", row[0] ?? ""]], textLabel: "Why", text: row[1] ?? "" };
-  if (kind === "run") return { facts: [["Run", row[0] ?? ""]], textLabel: "Question", text: row[1] ?? "" };
+  if (kind === "run") {
+    const askEventId = Number(row[2] || 0);
+    return {
+      facts: [["Run", row[0] ?? ""]],
+      textLabel: "Question",
+      text: plainRunQuestion(row[1] ?? ""),
+      ...(Number.isFinite(askEventId) && askEventId > 0 ? { askEventId } : {}),
+    };
+  }
   const [summary = "", input = "", workflow = "", repo = "", mode = "", directory = "", host = "", ownHost = "", after = "0"] = row;
   const facts: Preview["facts"] = [
     ["What", summary],

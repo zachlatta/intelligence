@@ -195,6 +195,8 @@ function Whole({ need: n, card, busy, act, close }: { need: Need; card: string; 
   const engine = useEngine();
   const [all, setAll] = useState<Preview | "failed" | "gone" | null>(null);
   const [reply, setReply] = useState("");
+  const [staleNotice, setStaleNotice] = useState("");
+  const [reload, setReload] = useState(0);
   const shown = useRef(0);
   const query = previewQuery(n);
   useEffect(() => {
@@ -203,7 +205,7 @@ function Whole({ need: n, card, busy, act, close }: { need: Need; card: string; 
       .then((rows) => setAll(previewOf(n.kind, rows) ?? "gone"))
       .catch(() => stop.signal.aborted || setAll("failed"));
     return () => stop.abort();
-  }, [query, n.kind]);
+  }, [query, n.kind, reload]);
   useLayoutEffect(() => {
     shown.current = performance.now();
   }, [all]);
@@ -211,11 +213,18 @@ function Whole({ need: n, card, busy, act, close }: { need: Need; card: string; 
   const decide = (yes: boolean) => (): void => {
     if (performance.now() - shown.current >= MOVED_MS) act(() => engine.decide(n, yes))();
   };
-  const sendAnswer = (): void => {
-    if (!reply.trim() || performance.now() - shown.current < MOVED_MS) return;
-    act(() => engine.replyRun(n, reply))();
-  };
   const ready = all !== null && typeof all === "object";
+  const sendAnswer = (): void => {
+    if (!ready || !reply.trim() || performance.now() - shown.current < MOVED_MS) return;
+    act(async () => {
+      const res = await engine.replyRun(n, reply, all.askEventId ?? 0);
+      if (res === "stale") {
+        setStaleNotice("This question was answered. Here is the new one.");
+        setReload((r) => r + 1);
+      }
+      return res === "ok";
+    })();
+  };
   return (
     <div data-whole className="flex min-w-0 flex-col gap-2.5 text-[13.5px]">
       {!ready && <p role="status" className="text-muted">{all === "failed" ? "It did not load. Open its page instead." : all === "gone" ? "This was changed or settled since." : "Loading…"}</p>}
@@ -231,9 +240,10 @@ function Whole({ need: n, card, busy, act, close }: { need: Need; card: string; 
       </>}
       {n.kind === "run" ? (
         <form className="flex min-w-0 flex-col gap-2" onSubmit={(e) => { e.preventDefault(); sendAnswer(); }}>
+          {staleNotice && <p role="alert" data-stale-ask className="m-0 text-[12.5px] font-medium text-orange">{staleNotice}</p>}
           {ready && (
             <textarea data-answer-input rows={2} aria-label="Your answer" placeholder="Your answer…" value={reply} disabled={busy}
-              onChange={(e) => setReply(e.target.value)}
+              onChange={(e) => { setReply(e.target.value); if (staleNotice) setStaleNotice(""); }}
               className="w-full resize-y rounded-[10px] border border-solid border-line-strong bg-bg px-2.5 py-2 text-[14px] text-fg focus:border-muted focus:outline-none" />
           )}
           <div className="flex flex-wrap items-center gap-2">

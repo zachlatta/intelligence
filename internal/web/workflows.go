@@ -279,14 +279,14 @@ func (a *app) addRunDependencies(v viewer) http.HandlerFunc {
 	}
 }
 
-// replyToRun: POST /api/workflow-runs/{id}/reply {"text", "approve"}: Zach's answer to the note the run waits on.
+// replyToRun: POST /api/workflow-runs/{id}/reply {"text", "approve"?, "askEventId"?}: Zach's answer to the note the run waits on.
 func (a *app) replyToRun(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req replyToRunRequest
 		if !decodeJSON(w, r, &req) {
 			return
 		}
-		if err := a.wf.ReplyFromBrowser(r.Context(), v.acct.ID, r.PathValue("id"), req.Text, req.Approve); err != nil {
+		if err := a.wf.ReplyFromBrowserForAsk(r.Context(), v.acct.ID, r.PathValue("id"), req.Text, req.Approve, req.AskEventID); err != nil {
 			workflowError(w, err)
 			return
 		}
@@ -944,6 +944,7 @@ type runEvent struct {
 	MCPTokenID      string
 	ActorHost       string // an agent on this host sent it with the host's key
 	ActorAgentID    string
+	ActorName       string // bot display name or agent title for ActorAgentID / AgentTokenID
 	StandingInputID string
 	AgentTokenID    string // an agent sent it with Zach's agent approval token
 }
@@ -1474,7 +1475,14 @@ func readRunPageEvents(ctx context.Context, p *pgxpool.Pool, runID string, after
                  WHEN i.pending THEN 'pending'
                  WHEN i.event_id IS NOT NULL THEN 'failed' ELSE '' END, COALESCE(c.error, ''),
             COALESCE(e.api_key_id::text, ''), COALESCE(ek.name, ''), COALESCE(e.mcp_token_id::text, ''),
-            COALESCE(e.actor_host, ''), COALESCE(e.actor_agent_id, ''), COALESCE(e.standing_input_id::text, ''),
+            COALESCE(e.actor_host, ''), COALESCE(e.actor_agent_id, ''),
+            COALESCE(
+                NULLIF((SELECT b.name FROM agent_approval_tokens at JOIN bots b ON b.id = at.bot_id WHERE at.id = e.agent_token_id), ''),
+                NULLIF((SELECT b.name FROM bots b WHERE e.actor_agent_id LIKE 'bot:%' AND b.slug = substr(e.actor_agent_id, 5) ORDER BY b.deleted_at NULLS FIRST LIMIT 1), ''),
+                NULLIF((SELECT a.title FROM agents a WHERE e.actor_agent_id <> '' AND a.id = e.actor_agent_id ORDER BY a.updated_at DESC LIMIT 1), ''),
+                ''
+            ),
+            COALESCE(e.standing_input_id::text, ''),
             COALESCE(e.agent_token_id::text, '')
             FROM workflow_run_events e
             LEFT JOIN workflow_model_suggestions s ON s.id=e.suggestion_id
@@ -1489,7 +1497,7 @@ func readRunPageEvents(ctx context.Context, p *pgxpool.Pool, runID string, after
 		var e runEvent
 		var selected []byte
 		var token *string
-		err := row.Scan(&e.ID, &e.Kind, &e.Step, &e.ToStep, &e.Text, &e.At, &selected, &token, &e.InputStatus, &e.InputError, &e.APIKeyID, &e.APIKeyName, &e.MCPTokenID, &e.ActorHost, &e.ActorAgentID, &e.StandingInputID, &e.AgentTokenID)
+		err := row.Scan(&e.ID, &e.Kind, &e.Step, &e.ToStep, &e.Text, &e.At, &selected, &token, &e.InputStatus, &e.InputError, &e.APIKeyID, &e.APIKeyName, &e.MCPTokenID, &e.ActorHost, &e.ActorAgentID, &e.ActorName, &e.StandingInputID, &e.AgentTokenID)
 		if err == nil && e.Kind == "model_suggestion" {
 			e.Text = modelSuggestionLine(selected, token)
 		}
@@ -1774,6 +1782,26 @@ func (e runEvent) agentTokenActor() string {
 	return who + " with agent approval token [" + short(e.AgentTokenID) + "](/agent-tokens)"
 }
 
+// CancelWho is the human-readable name of the bot or agent that canceled the run.
+func (e runEvent) CancelWho() string {
+	if e.ActorName != "" {
+		return e.ActorName
+	}
+	return "an agent"
+}
+
+// CancelTooltip holds the raw agent and token IDs for the tooltip on the cancel actor name.
+func (e runEvent) CancelTooltip() string {
+	var parts []string
+	if e.ActorAgentID != "" {
+		parts = append(parts, e.ActorAgentID)
+	}
+	if e.AgentTokenID != "" {
+		parts = append(parts, "token "+short(e.AgentTokenID))
+	}
+	return strings.Join(parts, " · ")
+}
+
 func (e runEvent) Line() string {
 	switch e.Kind {
 	case "status":
@@ -1851,14 +1879,10 @@ func (e runEvent) Line() string {
 			return "Canceled by API key " + e.APIKeyName
 		}
 		if e.AgentTokenID != "" {
-			who := "agent token " + short(e.AgentTokenID)
-			if e.ActorAgentID != "" {
-				who = e.ActorAgentID + " (token " + short(e.AgentTokenID) + ")"
-			}
 			if e.Text != "" {
-				return "Canceled by " + who + ": " + e.Text
+				return "Canceled by " + e.CancelWho() + ": " + e.Text
 			}
-			return "Canceled by " + who
+			return "Canceled by " + e.CancelWho()
 		}
 		if e.Text != "" {
 			return e.Text

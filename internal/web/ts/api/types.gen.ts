@@ -100,6 +100,7 @@ export interface ApproveProposalsBatchResponse {
 export interface ReplyToRunRequest {
   text: string;
   approve?: boolean;
+  askEventId?: number;
 }
 
 export interface BulkReplyRequest {
