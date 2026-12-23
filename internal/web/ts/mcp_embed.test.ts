@@ -280,4 +280,53 @@ describe("mcp_embed.ts", () => {
     (document.querySelector('[data-action="not-now"]') as HTMLButtonElement).click();
     expect(posted).toContainEqual({ type: "intelligence:embed-not-now" });
   });
+
+  test("server refusal posts intelligence:embed-failed for proposal API and native agent_token/signoff errors", async () => {
+    dom = installDom({
+      url: `https://intel.example.test/embed/workflow-proposals/${PROPOSAL_ID}?token=${EMBED_TOKEN}`,
+      html: `<body>
+        <div id="embed" class="panel" data-state="ready" data-proposal-id="${PROPOSAL_ID}" data-token="${EMBED_TOKEN}" data-revision="2" data-decided="">
+          <form id="approve-form"><button type="submit">Approve</button></form>
+          <p id="err" class="error" role="alert"></p>
+        </div></body>`,
+    });
+    const posted: unknown[] = [];
+    Object.defineProperty(window, "parent", { configurable: true, value: { postMessage: (msg: unknown) => posted.push(msg) } });
+    globalThis.fetch = (async () => new Response("Not allowed", { status: 403 })) as unknown as typeof fetch;
+    loadTSModule("mcp_embed.ts");
+    await tick();
+    (document.getElementById("approve-form") as unknown as HTMLFormElement).dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await tick();
+    expect(posted).toContainEqual({ type: "intelligence:embed-failed", proposalId: PROPOSAL_ID });
+    await dom.cleanup();
+
+    const tokenID = "44444444-5555-4666-8777-888888888888";
+    dom = installDom({
+      url: `https://intel.example.test/embed/agent-tokens/${tokenID}?token=${EMBED_TOKEN}`,
+      html: `<body>
+        <div id="embed" class="panel" data-kind="agent_token" data-state="ready" data-agent-token-id="${tokenID}" data-decided="">
+          <p id="err" class="error" role="alert">Request expired.</p>
+        </div></body>`,
+    });
+    const tokenPosted: unknown[] = [];
+    Object.defineProperty(window, "parent", { configurable: true, value: { postMessage: (msg: unknown) => tokenPosted.push(msg) } });
+    loadTSModule("mcp_embed.ts");
+    await tick();
+    expect(tokenPosted).toContainEqual({ type: "intelligence:embed-failed", agentTokenId: tokenID });
+    await dom.cleanup();
+
+    const runID = "55555555-6666-4777-8888-999999999999";
+    dom = installDom({
+      url: `https://intel.example.test/embed/signoffs/${runID}?token=${EMBED_TOKEN}`,
+      html: `<body>
+        <div id="embed" class="panel" data-kind="signoff" data-state="ready" data-run-id="${runID}" data-decided="">
+          <p id="err" class="error" role="alert">Wrong password.</p>
+        </div></body>`,
+    });
+    const signoffPosted: unknown[] = [];
+    Object.defineProperty(window, "parent", { configurable: true, value: { postMessage: (msg: unknown) => signoffPosted.push(msg) } });
+    loadTSModule("mcp_embed.ts");
+    await tick();
+    expect(signoffPosted).toContainEqual({ type: "intelligence:embed-failed", runId: runID });
+  });
 });

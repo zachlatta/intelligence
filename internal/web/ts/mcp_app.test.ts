@@ -1117,5 +1117,105 @@ describe("mcp review app", () => {
       expect(document.querySelector(".error")).toBeNull();
       expect(document.querySelector("iframe.embed-frame")).not.toBeNull();
     });
+
+    test("embed decided, failed, changed emit intelligence/decision-result with version/ask; Not now emits none", async () => {
+      const embedURL = `${ORIGIN}/embed/workflow-proposals/${PROPOSAL}?token=v1.1.1000.2000.sig`;
+      const row = () => ({
+        id: PROPOSAL, operation: "run", summary: "Run job", input: "Short prompt.",
+        host: "host-1", repo: "/w/app", asker_name: "Scout", effective_status: "pending",
+        workflow_name: "Docs", revision: 3, content_hash: "h3", dep_count: 0,
+      });
+      const h = start((sql) => (sql.includes("workflow_prefills") ? { isError: false, structuredContent: { columns: [], rows: [] } } : sqlResult(row())), ORIGIN, {}, chatHost);
+      await settle();
+      h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}`, embedURL } } });
+      await settle();
+
+      const sendEmbed = (data: Record<string, unknown>) => {
+        const frame = document.querySelector("iframe.embed-frame") as HTMLIFrameElement;
+        env!.window.dispatchEvent(new MessageEvent("message", {
+          origin: ORIGIN, source: frame.contentWindow as unknown as Window, data,
+        }) as never);
+      };
+      const results = () => h.sent.filter((m) => m.method === "intelligence/decision-result").map((m) => m.params);
+
+      // Failed and decided emit reject/confirm with revision.
+      sendEmbed({ type: "intelligence:embed-failed", proposalId: PROPOSAL });
+      await settle();
+      expect(results()).toEqual([{ outcome: "reject", targetKind: "proposal", targetId: PROPOSAL, targetVersion: "3" }]);
+
+      sendEmbed({ type: "intelligence:embed-decided", proposalId: PROPOSAL, decision: "approve" });
+      await settle();
+      expect(results()).toEqual([
+        { outcome: "reject", targetKind: "proposal", targetId: PROPOSAL, targetVersion: "3" },
+        { outcome: "confirm", targetKind: "proposal", targetId: PROPOSAL, targetVersion: "3" },
+      ]);
+
+      // Not now must NOT emit a decision-result (and collapses the embed).
+      sendEmbed({ type: "intelligence:embed-not-now" });
+      await settle();
+      expect(results()).toHaveLength(2);
+
+      // Fresh mount to verify embed-changed emits reject with revision.
+      host?.deliver({ jsonrpc: "2.0", id: 998, method: "ui/resource-teardown", params: {} });
+      await env?.cleanup();
+      env = undefined;
+      host = undefined;
+      const hChanged = start((sql) => (sql.includes("workflow_prefills") ? { isError: false, structuredContent: { columns: [], rows: [] } } : sqlResult(row())), ORIGIN, {}, chatHost);
+      await settle();
+      hChanged.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}`, embedURL } } });
+      await settle();
+      const changedFrame = document.querySelector("iframe.embed-frame") as HTMLIFrameElement;
+      env!.window.dispatchEvent(new MessageEvent("message", {
+        origin: ORIGIN, source: changedFrame.contentWindow as unknown as Window,
+        data: { type: "intelligence:embed-changed" },
+      }) as never);
+      await settle();
+      expect(hChanged.sent.filter((m) => m.method === "intelligence/decision-result").map((m) => m.params)).toEqual([
+        { outcome: "reject", targetKind: "proposal", targetId: PROPOSAL, targetVersion: "3" },
+      ]);
+    });
+
+    test("signoff and schedule decision-result include askEventId and version_us", async () => {
+      const signoffEmbed = `${ORIGIN}/embed/signoffs/${RUN}?ask=77&token=v1.1.1000.2000.sig`;
+      const h1 = start(() => sqlResult({
+        id: RUN, title: "Deploy release", workflow_name: "Factory Task", step_title: "Sign-off",
+        status: "parked_signoff", ask_event_id: 77, ask_text: "Ready?", secrets_pending: 0,
+      }), ORIGIN, {}, chatHost);
+      await settle();
+      h1.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: RUN, askEventId: 77, signoffURL: `${ORIGIN}/workflow-runs/${RUN}`, embedURL: signoffEmbed } } });
+      await settle();
+      const f1 = document.querySelector("iframe.embed-frame") as HTMLIFrameElement;
+      env!.window.dispatchEvent(new MessageEvent("message", {
+        origin: ORIGIN, source: f1.contentWindow as unknown as Window,
+        data: { type: "intelligence:embed-decided", runId: RUN, decision: "approve" },
+      }) as never);
+      await settle();
+      expect(h1.sent.filter((m) => m.method === "intelligence/decision-result").map((m) => m.params)).toEqual([
+        { outcome: "confirm", targetKind: "signoff", targetId: RUN, targetVersion: "77" },
+      ]);
+      host?.deliver({ jsonrpc: "2.0", id: 999, method: "ui/resource-teardown", params: {} });
+      await env?.cleanup();
+      env = undefined;
+      host = undefined;
+
+      const schedId = "33333333-4444-4555-8666-777777777777";
+      const schedEmbed = `${ORIGIN}/embed/workflow-schedules/${schedId}?token=v1.1.1000.2000.sig`;
+      const h2 = start(() => sqlResult({
+        id: schedId, name: "Nightly", workflow_name: "Docs", status: "pending_approval",
+        version_us: "1766145600123456", cadence_kind: "cron", cron_expr: "0 7 * * *", timezone: "UTC",
+      }), ORIGIN, {}, chatHost);
+      await settle();
+      h2.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: schedId, scheduleURL: `${ORIGIN}/workflow-schedules/${schedId}`, embedURL: schedEmbed } } });
+      await settle();
+      const f2 = document.querySelector("iframe.embed-frame") as HTMLIFrameElement;
+      env!.window.dispatchEvent(new MessageEvent("message", {
+        origin: ORIGIN, source: f2.contentWindow as unknown as Window,
+        data: { type: "intelligence:embed-decided", scheduleId: schedId, decision: "approve" },
+      }) as never);
+      await settle();
+      expect(h2.sent.filter((m) => m.method === "intelligence/decision-result").map((m) => m.params)).toEqual([
+        { outcome: "confirm", targetKind: "schedule", targetId: schedId, targetVersion: "1766145600123456" },
+      ]);
+    });
   });
 });

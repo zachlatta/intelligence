@@ -168,7 +168,7 @@ export class Outbox {
   }
 
   /** send shows and posts text with files, as the answer to a goal or expressly not; it resolves once the server has it, and rejects if that fails. */
-  send(botId: string, threadId: string, text: string, files: SendFile[] = [], to: Pick<OutMessage, "goalId" | "notAnswer"> = {}): Promise<void> {
+  send(botId: string, threadId: string, text: string, files: SendFile[] = [], to: Pick<OutMessage, "goalId" | "notAnswer"> = {}, opts: { silent?: boolean } = {}): Promise<void> {
     const m: OutMessage = {
       clientId: (this.deps.newId ?? (() => crypto.randomUUID()))(),
       botId,
@@ -189,7 +189,7 @@ export class Outbox {
       void this.deps.fileStore?.save(m.clientId, persist).catch(() => {});
     }
     this.set([...this.list, m]);
-    this.deps.started?.(m);
+    if (!opts.silent) this.deps.started?.(m);
     return this.enqueue(m.clientId, false);
   }
 

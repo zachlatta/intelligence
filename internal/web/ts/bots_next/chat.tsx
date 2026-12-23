@@ -490,7 +490,7 @@ function GoalStrip({ bot, goal, threadId, lines }: { bot: BotRosterRow; goal: Bo
         <span className="hidden truncate text-xs text-muted md:inline">{goalStats(goal)}</span>
       </button>
       <button type="button" className="tap shrink-0 rounded-full border border-solid border-line-strong bg-panel px-3 py-1 text-xs font-medium"
-        onClick={() => void engine.goalAction(bot.id, goal.id, "pause")}>Pause</button>
+        onClick={() => { engine.haptics.play("tick"); void engine.goalAction(bot.id, goal.id, "pause"); }}>Pause</button>
     </div>
   );
 }

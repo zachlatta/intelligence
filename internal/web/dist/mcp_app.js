@@ -839,6 +839,31 @@ WHERE t.id = '$ID' LIMIT 1`;
     if (slot)
       slot.replaceChildren();
   }
+  var embedVersionShown = "";
+  var embedRevisionShown = 0;
+  function notifyDecisionResult(outcome) {
+    const t = state.target;
+    if (!t)
+      return;
+    let targetVersion = "";
+    if (t.kind === "signoff") {
+      const ask = t.ask || Number(state.status?.ask_event_id ?? 0);
+      if (ask > 0)
+        targetVersion = String(ask);
+    } else if (t.kind === "schedule") {
+      targetVersion = str(state.details?.version_us) || str(state.status?.version_us) || embedVersionShown;
+    } else if (t.kind === "proposal") {
+      const rev = Number(state.details?.revision ?? state.status?.revision ?? embedRevisionShown);
+      if (rev > 0)
+        targetVersion = String(rev);
+    }
+    notify("intelligence/decision-result", {
+      outcome,
+      targetKind: t.kind,
+      targetId: t.id,
+      ...targetVersion ? { targetVersion } : {}
+    });
+  }
   function onEmbedMessage(raw) {
     if (!isObj(raw))
       return;
@@ -859,6 +884,10 @@ WHERE t.id = '$ID' LIMIT 1`;
           return;
         }
         embedState = "ready";
+        if (typeof raw.version === "string" && raw.version)
+          embedVersionShown = raw.version;
+        if (typeof raw.revision === "number" && raw.revision > 0)
+          embedRevisionShown = raw.revision;
         if (embedFrame)
           embedFrame.classList.remove("pending");
         if (currentTheme && embedFrame?.contentWindow && EMBED_ORIGIN) {
@@ -878,26 +907,20 @@ WHERE t.id = '$ID' LIMIT 1`;
         }
         return;
       case "intelligence:embed-decided":
-        if (state.target) {
-          notify("intelligence/decision-result", { outcome: "confirm", targetKind: state.target.kind, targetId: state.target.id });
-        }
+        notifyDecisionResult("confirm");
         state.deferred = false;
         pollStarted = Date.now();
         refreshStatus().then(() => schedulePoll());
         return;
       case "intelligence:embed-failed":
-        if (state.target) {
-          notify("intelligence/decision-result", { outcome: "reject", targetKind: state.target.kind, targetId: state.target.id });
-        }
+        notifyDecisionResult("reject");
         return;
       case "intelligence:embed-not-now":
         state.deferred = true;
         render();
         return;
       case "intelligence:embed-changed":
-        if (state.target) {
-          notify("intelligence/decision-result", { outcome: "reject", targetKind: state.target.kind, targetId: state.target.id });
-        }
+        notifyDecisionResult("reject");
         state.changedWhileOpen = true;
         state.readOpened = false;
         embedFor = "";

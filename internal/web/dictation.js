@@ -13,7 +13,7 @@
 //   send()    sends what the box holds
 //   warn(msg) shows a problem
 //   onstart() optional: clears a previous warning when a new dictation session starts
-//   onstop(action, willSend) optional: called when the user stops dictation (not programmatic stop)
+//   onstop(action) optional: called immediately when the user stops dictation (not programmatic stop)
 //   active()  optional: whether keyboard shortcuts should act on this box (e.g. an open dialog)
 //   insertOnly optional: always put the words in at the cursor and never send, even into an empty
 //             box (a form that saves only on its own button, like a schedule's edit form)
@@ -263,6 +263,7 @@ window.dictation = ({ text, tokenPath, mic, row, label, send = () => {}, warn, a
   async function finish(s, action, programmatic = false) {
     if (s.stopping) return;
     s.stopping = true;
+    if (!programmatic) onstop(action);
     s.flush?.();
     release(s);
     if (action === 'cancel') {
@@ -285,7 +286,6 @@ window.dictation = ({ text, tokenPath, mic, row, label, send = () => {}, warn, a
     text.dispatchEvent(new Event('input'));
     show(null);
     const shouldSend = action === 'send' && Boolean(words(s) || (large && text.value.trim()));
-    if (!programmatic) onstop(action, shouldSend);
     if (action === 'cancel' || shouldSend) {
       if (document.activeElement === text) text.blur();
       if (shouldSend) send();

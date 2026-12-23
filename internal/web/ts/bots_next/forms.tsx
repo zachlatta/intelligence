@@ -199,8 +199,8 @@ function SettingsForm({ bot, now }: { bot: BotRosterRow; now: Defaults }): React
       <div className="flex flex-wrap gap-2">
         <button className="btn primary" type="submit" disabled={bot.archived}>Save settings</button>
         {!bot.archived && (bot.status === "paused"
-          ? <button className="btn" type="button" onClick={() => void put({ status: "active" }, "Resumed.")}>Resume bot</button>
-          : <button className="btn" type="button" onClick={() => void put({ status: "paused" }, "Paused.")}>Pause bot</button>)}
+          ? <button className="btn" type="button" onClick={() => { engine.haptics.play("tick"); void put({ status: "active" }, "Resumed."); }}>Resume bot</button>
+          : <button className="btn" type="button" onClick={() => { engine.haptics.play("tick"); void put({ status: "paused" }, "Paused."); }}>Pause bot</button>)}
         {!bot.archived && <button className="btn ghost" type="button" onClick={() => void archive()}>Archive</button>}
       </div>
     </form>

@@ -856,13 +856,13 @@ export class Engine {
   }
 
   /** send posts a message: as the answer to the goal answerTo says, which the box shows. */
-  send(botId: string, threadId: string, text: string, files: SendFile[]): Promise<void> {
+  send(botId: string, threadId: string, text: string, files: SendFile[], opts: { silent?: boolean } = {}): Promise<void> {
     if (this.threadOf(threadId).windowed) this.jumpToLatest(botId, threadId, true);
     const s = this.store.get();
     const goal = answerTo(s, threadId);
     const { [threadId]: _, ...answering } = s.answering;
     this.store.set({ answering });
-    return this.outbox.send(botId, threadId, text, files, goal ? { goalId: goal.id } : threadId in s.declined ? { notAnswer: true } : {});
+    return this.outbox.send(botId, threadId, text, files, goal ? { goalId: goal.id } : threadId in s.declined ? { notAnswer: true } : {}, opts);
   }
 
   /** answer opens a waiting goal's thread, whose box then answers it. */
@@ -923,7 +923,8 @@ export class Engine {
       ? fetchJSON<unknown, Partial<DecideProposalRequest>>("POST", `${at}/${yes ? "approve" : "reject"}`, yes ? { revision: n.revision } : { reason: "Not now" }, opts)
       : fetchJSON("POST", `${at}/${yes ? "approve" : "deny"}`, yes ? {} : { note: "Not now" }, opts), yes ? "Approved." : "Turned down for now.");
     if (ok) this.settle(n.key);
-    this.haptics.once(`decision:${n.kind}:${n.id}`, ok ? "confirm" : "reject");
+    const key = n.kind === "proposal" && n.revision > 0 ? `decision:proposal:${n.id}:${n.revision}` : `decision:${n.kind}:${n.id}`;
+    this.haptics.once(key, ok ? "confirm" : "reject");
     return ok;
   }
 

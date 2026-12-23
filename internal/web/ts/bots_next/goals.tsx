@@ -117,9 +117,9 @@ function GoalCard({ bot, goal: g, open }: { bot: BotRosterRow; goal: GoalRow; op
           <Part name="Verifiable criteria" text={g.criteria} />
           {g.blockedReason ? <Part name="Its question" text={g.blockedReason} /> : <Part name="Latest progress" text={g.lastProgress} />}
           <div className="mt-3 flex flex-wrap gap-2">
-            {can("active", "auditing", "queued") && <button type="button" className="btn sm" onClick={() => void act("pause")}>Pause</button>}
+            {can("active", "auditing", "queued") && <button type="button" className="btn sm" onClick={() => { engine.haptics.play("tick"); void act("pause"); }}>Pause</button>}
             {can("needs_input") && !bot.archived && <AnswerButton bot={bot} goal={g} />}
-            {can("paused", "queued") && <button type="button" className="btn sm" onClick={() => void act("resume")}>Resume</button>}
+            {can("paused", "queued") && <button type="button" className="btn sm" onClick={() => { engine.haptics.play("tick"); void act("resume"); }}>Resume</button>}
             <button type="button" className="btn sm" onClick={() => void act("cancel")}>Cancel</button>
           </div>
         </>

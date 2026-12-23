@@ -51,8 +51,8 @@ function RoutineCard({ base, routine: r, onEdit }: { base: string; routine: Rout
       <div className="mt-3 flex flex-wrap gap-2">
         <button type="button" className="btn sm" onClick={() => void run()}>Run now</button>
         {r.gate && <button type="button" className="btn sm" disabled={gate.busy} title="Run its gate once now: no model, no turn, nothing recorded" onClick={() => void gate.test(`${url}/test-gate`, {})}>{gate.busy ? "Testing…" : "Test gate"}</button>}
-        {r.status === "active" && <button type="button" className="btn sm" onClick={() => void setStatus("paused", "Paused.")}>Pause</button>}
-        {(r.status === "paused" || r.status === "auto_paused") && <button type="button" className="btn sm" onClick={() => void setStatus("active", "Resumed.")}>Resume</button>}
+        {r.status === "active" && <button type="button" className="btn sm" onClick={() => { engine.haptics.play("tick"); void setStatus("paused", "Paused."); }}>Pause</button>}
+        {(r.status === "paused" || r.status === "auto_paused") && <button type="button" className="btn sm" onClick={() => { engine.haptics.play("tick"); void setStatus("active", "Resumed."); }}>Resume</button>}
         <button type="button" className="btn sm" onClick={onEdit}>Edit</button>
         <button type="button" className="btn sm ghost" onClick={() => {
           if (confirm(`Delete the routine ${r.name}?`)) void act(() => fetchJSON("DELETE", url, undefined, { redirectOnUnauthorized: true }), "Deleted.");
