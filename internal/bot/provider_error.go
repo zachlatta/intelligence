@@ -668,7 +668,11 @@ func tryGoalPausedAlertTx(ctx context.Context, tx pgx.Tx, account int64, goalID,
 		_, err := tx.Exec(ctx, `UPDATE bot_goals SET pause_alerted_at = $2 WHERE id = $1::uuid`, goalID, now)
 		return nil, err
 	}
-	p, err := noticeTx(ctx, tx, b, threadID, "bot_alert", b.Name+": goal paused", noticeMsg, urgency, now)
+	var msgID int64
+	if threadID != "" {
+		_ = tx.QueryRow(ctx, `SELECT coalesce((SELECT id FROM bot_messages WHERE thread_id = $1::uuid AND role = 'bot' ORDER BY id DESC LIMIT 1), 0)`, threadID).Scan(&msgID)
+	}
+	p, err := noticeMessageTx(ctx, tx, b, threadID, msgID, "bot_alert", b.Name+": goal paused", noticeMsg, urgency, now)
 	if err != nil || p == nil {
 		return nil, err
 	}

@@ -479,7 +479,7 @@ const AGENT_TOKEN_ACTIONS: Record<string, string> = {
   approve: "Approve a waiting run’s sign-off step",
   deny: "Deny what a waiting run asked (an ask or a sign-off)",
   input: "Reply to a run’s ask, or send a live run more input",
-  launch: "Launch a run of a selected workflow (Factory Task included) with its input, in its project",
+  launch: "Launch a run of a selected workflow (Factory Task included) with its input, in its project, and cancel live runs this token started (or its bot owns) with a reason",
   create: "Create a new workflow or non-primary bot (never starts a run, turns on a trigger or changes a default)",
   "proposal-approve": "Riskier: approve pending run proposals in scope on your behalf (never its own or edited proposals)",
   "proposal-reject": "Reject pending proposals in scope with a recorded reason",
@@ -1848,7 +1848,7 @@ function renderCompact(shell: Element, body: Element, embedSlot: Element, detail
     card.append(line);
     if (state.actionError) card.append(el("p", "error", state.actionError));
     if (state.readError) card.append(el("p", "error", state.readError));
-  else if (state.refreshWarning) card.append(el("p", "error", state.refreshWarning));
+    else if (state.refreshWarning) card.append(el("p", "error", state.refreshWarning));
     body.replaceWith(card);
     syncEmbed(embedSlot, t);
     if (state.detailsOpen) detailsSlot.replaceChildren(buildCompactDetails(t, d, s));

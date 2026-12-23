@@ -719,6 +719,9 @@ body.bots-next-body {
 #bots-next .hidden {
   display: none;
 }
+#bots-next .inline {
+  display: inline;
+}
 #bots-next .inline-flex {
   display: inline-flex;
 }

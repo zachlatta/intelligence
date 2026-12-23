@@ -87,30 +87,47 @@ export interface Preview {
 /** askFormRe mirrors needs_you.go's askFormRe: strips a leading "**Blocked by:** <category>: " line. */
 const ASK_FORM_RE = /^\s*\*\*blocked by:\*\*\s*[a-z-]+\s*(?:\(([^()\n]*)\)\s*$|\([^()\n]*\)\s*|:\s*)/i;
 
-/** plainRunQuestion turns a run's raw Markdown ask note into clean whole plain text (no truncation). */
+/** plainRunQuestion turns a run's raw Markdown ask note into clean whole plain text (no truncation),
+ * preserving exact characters inside inline code spans and fenced code blocks and keeping link URLs visible. */
 export function plainRunQuestion(raw: string): string {
-  const withoutForm = raw.replace(ASK_FORM_RE, "$1");
-  return withoutForm
-    .replace(/\r\n?/g, "\n")
-    .split("\n")
-    .map((line) =>
-      line
-        .replace(/^\s{0,3}#{1,6}\s+/, "")
-        .replace(/^\s*>\s?/, "")
-        .replace(/!\[([^\]]*)\]\([^)]+\)/g, "$1")
-        .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
-        .replace(/`([^`]+)`/g, "$1")
-        .replace(/\*\*([^*]+)\*\*/g, "$1")
-        .replace(/__([^_]+)__/g, "$1")
-        .replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?:;]|$)/g, "$1$2")
-        .replace(/(^|[\s(])_([^_\n]+)_(?=[\s).,!?:;]|$)/g, "$1$2")
-        .replace(/~~([^~]+)~~/g, "$1")
-        .replace(/\\([\\`*_{}[\]()#+\-.!])/g, "$1")
-        .trimEnd(),
-    )
-    .join("\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
+  const withoutForm = raw.replace(ASK_FORM_RE, "$1").replace(/\r\n?/g, "\n");
+  const lines = withoutForm.split("\n");
+  const out: string[] = [];
+  let inFence = false;
+  for (const line of lines) {
+    if (/^\s*```/.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) {
+      out.push(line);
+      continue;
+    }
+    const codes: string[] = [];
+    const masked = line.replace(/(`+)([^`]+?)\1/g, (_, _ticks: string, code: string) => {
+      const idx = codes.push(code) - 1;
+      return `\uE000${idx}\uE001`;
+    });
+    const stripped = masked
+      .replace(/^\s{0,3}#{1,6}\s+/, "")
+      .replace(/^\s*>\s?/, "")
+      .replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (_, alt: string, url: string) => alt.trim() || url.trim())
+      .replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_, label: string, url: string) => {
+        const l = label.trim();
+        const u = url.trim();
+        return l === u ? u : `${l} (${u})`;
+      })
+      .replace(/\*\*([^*]+)\*\*/g, "$1")
+      .replace(/__([^_]+)__/g, "$1")
+      .replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?:;]|$)/g, "$1$2")
+      .replace(/(^|[\s(])_([^_\n]+)_(?=[\s).,!?:;]|$)/g, "$1$2")
+      .replace(/~~([^~]+)~~/g, "$1")
+      .replace(/\\([\\`*_{}[\]()#+\-.!])/g, "$1")
+      .replace(/\uE000(\d+)\uE001/g, (_, idx: string) => codes[Number(idx)] ?? "")
+      .trimEnd();
+    out.push(stripped);
+  }
+  return out.join("\n").replace(/\n{3,}/g, "\n\n").trim();
 }
 
 /** previewQuery reads it. A proposal that was changed since the row was shown has no answer. */

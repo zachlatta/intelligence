@@ -2325,6 +2325,7 @@ def needs(browser):
             SELECT account_id, id, 1, 'host-1', 'bot-agent-1', 'x', CASE WHEN o THEN 'Old job {n} ' || i ELSE 'Paint the shed {n}' END, 'in', 'waiting', 'Green or blue?', now() - interval '20 days',
                 now() - CASE WHEN o THEN interval '8 days' ELSE interval '3 hours' END FROM workflows, (SELECT i, i <= 6 AS o FROM generate_series(1, 7) i) x WHERE name = 'Task from Intelligence'""")
         run = sql(f"SELECT id::text FROM workflow_runs WHERE task_summary = 'Paint the shed {n}'")[0][0]
+        control("sql", q=f"INSERT INTO workflow_run_events (run_id, account_id, at, kind, step, text) SELECT id, account_id, updated_at, 'ask', 0, note FROM workflow_runs WHERE id = '{run}'")
         api("POST", "/api/bots/chief/messages", {"text": f"Order the seeds {n}"})
         failed = sql(f"SELECT turn_id::text FROM bot_messages WHERE body = 'Order the seeds {n}'")[0][0]
         control("sql", q=f"UPDATE bot_turns SET status = 'failed', outcome = 'failed', error = 'its computer went away', finished_at = now() WHERE id = '{failed}'")
@@ -2376,11 +2377,19 @@ def needs(browser):
         for i, url in [(secret, f"/workflow-proposals/{secret}"), (wide, f"/agent-tokens#token-{wide}")]:
             expect(need(i).locator("[data-approve]")).to_have_count(0)
             expect(need(i).locator("[data-review]")).to_have_attribute("href", url)
-        # a plain question on a waiting run opens in place, shows the whole question, and answers in the row
+        # a plain question on a waiting run opens in place, keeps its typed draft across waiting -> running -> waiting (new ask), and answers in the row
         press(need(run).locator("[data-answer-run]"))
         expect(need(run).locator("[data-whole-text]")).to_have_text("Green or blue?")
         expect(need(run).locator("[data-page]")).to_have_attribute("href", f"/workflow-runs/{run}")
         need(run).locator("[data-answer-input]").fill("Green")
+        # run goes running (row leaves Needs you), then asks a new question: draft is preserved with stale notice
+        control("sql", q=f"UPDATE workflow_runs SET status = 'running', note = '', updated_at = now() WHERE id = '{run}'")
+        expect(need(run)).to_have_count(0, timeout=6000)
+        control("sql", q=f"INSERT INTO workflow_run_events (run_id, account_id, at, kind, step, text) SELECT id, account_id, now(), 'ask', 0, 'Sage or slate?' FROM workflow_runs WHERE id = '{run}'")
+        control("sql", q=f"UPDATE workflow_runs SET status = 'waiting', note = 'Sage or slate?', updated_at = now() WHERE id = '{run}'")
+        expect(need(run).locator("[data-whole-text]")).to_have_text("Sage or slate?", timeout=6000)
+        expect(need(run).locator("[data-answer-input]")).to_have_value("Green")
+        expect(need(run).locator("[data-stale-ask]")).to_have_text("This question was answered. Here is the new one.")
         press(need(run).locator("[data-send-answer]"))
         expect(need(run)).to_have_count(0)
         check(sql(f"SELECT status FROM workflow_runs WHERE id = '{run}'") != [["waiting"]], "the run was not answered")

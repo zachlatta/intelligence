@@ -35,7 +35,7 @@ var runAgentRoute = regexp.MustCompile(`^/api/workflow-runs/([0-9a-f]{8}-[0-9a-f
 // They include its agent session's (README, Bots: Agent sessions): asking for it, its status and
 // giving it up, deciding on a run (by id or prefix) and launching a workflow's run.
 var botTurnSockRoute = regexp.MustCompile(`^/v2/bot-turns/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/` +
-	`(reply|delegate|cards|quiet|notify|files|routines|goals|done|fail|agent-session|runs/[0-9a-f-]{1,36}/(?:approve|deny|reply|input|escalate)|` +
+	`(reply|delegate|cards|quiet|notify|files|routines|goals|done|fail|agent-session|runs/[0-9a-f-]{1,36}/(?:approve|deny|reply|input|escalate|cancel)|` +
 	`proposals/[0-9a-f-]{1,36}/(?:approve|reject|edit|withdraw)|` +
 	`workflows/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/runs)$`)
 

@@ -929,6 +929,18 @@ func TestBotAndAgentCancelOwnRuns(t *testing.T) {
 	if notifs != 0 {
 		t.Fatalf("notifications for agent-canceled run = %d, want 0", notifs)
 	}
+	// Run page renders the agent's title when known, with raw IDs in the tooltip.
+	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO agents (host, id, workspace_id, title, provider, model, status, created_at, updated_at)
+		SELECT 'host-1', 'agent-synth-1', id, 'Release Planner', 'claude', 'claude-opus-5-5', 'running', now(), now()
+		FROM workspaces WHERE host = 'host-1' LIMIT 1
+		ON CONFLICT (host, id) DO UPDATE SET title = EXCLUDED.title`); err != nil {
+		t.Fatal(err)
+	}
+	agentPage := get(t, h, "/workflow-runs/"+launched.RunID, nil).Body.String()
+	wantAgentSpan := `Canceled by <span title="agent-synth-1 · token ` + short(asked.ID) + `">Release Planner</span>: ` + reasonAgent
+	if !strings.Contains(agentPage, wantAgentSpan) {
+		t.Errorf("run page missing human-readable agent cancel span %q", wantAgentSpan)
+	}
 }
 
 // TestRetryTurnWithResumePermission checks that POST /api/bots/{id}/turns/{tid}/retry with

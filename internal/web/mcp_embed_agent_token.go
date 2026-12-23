@@ -49,7 +49,7 @@ var agentTokenActionText = map[string]string{
 	workflow.AgentTokenApprove:                   "Approve a waiting run’s sign-off step",
 	workflow.AgentTokenDeny:                      "Deny what a waiting run asked (an ask or a sign-off)",
 	workflow.AgentTokenInput:                     "Reply to a run’s ask, or send a live run more input",
-	workflow.AgentTokenLaunch:                    "Launch a run of a selected workflow (Factory Task included) with its input, in its project",
+	workflow.AgentTokenLaunch:                    "Launch a run of a selected workflow (Factory Task included) with its input, in its project, and cancel live runs this token started (or its bot owns) with a reason",
 	workflow.AgentTokenCreate:                    "Create a new workflow or non-primary bot (never starts a run, turns on a trigger or changes a default)",
 	workflow.AgentTokenProposalApprove:           "Riskier: approve pending run proposals in scope on your behalf (never its own or edited proposals)",
 	workflow.AgentTokenProposalReject:            "Reject pending proposals in scope with a recorded reason",

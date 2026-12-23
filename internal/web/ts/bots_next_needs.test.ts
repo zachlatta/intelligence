@@ -211,14 +211,20 @@ describe("settling", () => {
     expect(sw.hidden).toBe(true);
   });
 
-  test("plainRunQuestion strips Blocked by prefix and Markdown while keeping the whole question", () => {
-    const raw = "**Blocked by:** other: Should we use **sage green** or `slate-blue` for [the shed](https://example.com)?\n\nSecond paragraph with _details_.";
-    expect(plainRunQuestion(raw)).toBe("Should we use sage green or slate-blue for the shed?\n\nSecond paragraph with details.");
+  test("plainRunQuestion strips Blocked by prefix and Markdown while keeping code spans, fenced blocks, and link URLs", () => {
+    const raw = "**Blocked by:** other: Should we use **sage green** or `slate-blue` for [the shed](https://example.com/shed)?\n\nSecond paragraph with _details_.";
+    expect(plainRunQuestion(raw)).toBe("Should we use sage green or slate-blue for the shed (https://example.com/shed)?\n\nSecond paragraph with details.");
+    expect(plainRunQuestion("Rename `__init__.py` to `main.py`?")).toBe("Rename __init__.py to main.py?");
+    expect(plainRunQuestion("Run it at `0 * * * *` or `*/5 * * * *`?")).toBe("Run it at 0 * * * * or */5 * * * *?");
+    expect(plainRunQuestion("Use `SELECT * FROM a` or `SELECT * FROM b`?")).toBe("Use SELECT * FROM a or SELECT * FROM b?");
+    expect(plainRunQuestion("See [https://example.com/a](https://example.com/a)\n```sql\nSELECT * FROM __tbl__;\n```")).toBe(
+      "See https://example.com/a\nSELECT * FROM __tbl__;",
+    );
     const pv = previewOf("run", [["Paint the shed", raw, 42]]);
     expect(pv).toEqual({
       facts: [["Run", "Paint the shed"]],
       textLabel: "Question",
-      text: "Should we use sage green or slate-blue for the shed?\n\nSecond paragraph with details.",
+      text: "Should we use sage green or slate-blue for the shed (https://example.com/shed)?\n\nSecond paragraph with details.",
       askEventId: 42,
     });
   });

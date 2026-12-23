@@ -65,6 +65,7 @@ export interface AppState {
   outbox: readonly OutMessage[];
   answering: Record<string, GoalRef>; // the goal picked for each thread's box to answer (answerTo)
   declined: Record<string, string>; // by thread, what was asked there (asks) when the reader chose not to answer
+  runAnswerDrafts: Record<string, { text: string; askEventId: number }>; // typed inline answers for waiting runs, surviving temporary row unmounts
   offline: boolean; // the connection has been gone long enough to say so
   offlineUpdated: string; // non-empty ISO time when viewing cached offline data (nothing looks live)
   bootRev: number; // increments when boot config (presets, dictation) is hydrated after offline start
@@ -201,6 +202,7 @@ export class Engine {
       outbox: this.outbox.all(),
       answering: {},
       declined: {},
+      runAnswerDrafts: {},
       offline: Boolean(deps.offlineSnapshot),
       offlineUpdated: deps.offlineSnapshot?.savedAt ?? "",
       bootRev: 0,
@@ -752,6 +754,20 @@ export class Engine {
     return ok;
   }
 
+  /** setRunAnswerDraft persists a typed inline answer for runId (and the askEventId it was written for) across row unmounts. */
+  setRunAnswerDraft(runId: string, text: string, askEventId: number): void {
+    const cur = this.store.get().runAnswerDrafts;
+    if (!text) {
+      if (!(runId in cur)) return;
+      const { [runId]: _, ...rest } = cur;
+      this.store.set({ runAnswerDrafts: rest });
+      return;
+    }
+    const prev = cur[runId];
+    if (prev && prev.text === text && prev.askEventId === askEventId) return;
+    this.store.set({ runAnswerDrafts: { ...cur, [runId]: { text, askEventId } } });
+  }
+
   /** replyRun answers a waiting workflow run's plain question from Needs you, bound to askEventId when known. */
   async replyRun(n: Need, text: string, askEventId = 0): Promise<"ok" | "stale" | "error"> {
     const body = text.trim();
@@ -760,6 +776,7 @@ export class Engine {
       await fetchJSON("POST", `/api/workflow-runs/${encodeURIComponent(n.id)}/reply`,
         askEventId > 0 ? { text: body, askEventId } : { text: body },
         { redirectOnUnauthorized: true });
+      this.setRunAnswerDraft(n.id, "", 0);
       this.say("Answer sent.");
       this.settle(n.key);
       return "ok";

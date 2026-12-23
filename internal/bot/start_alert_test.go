@@ -1,9 +1,12 @@
 package bot
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/zachlatta/intelligence/internal/hostclient"
 )
@@ -196,7 +199,7 @@ func TestABotStillStuckAfterAnOutageAlerts(t *testing.T) {
 	f.post("chief", "One.")
 	f.pass()
 	f.failFor(5 * time.Minute)
-	f.post("other", "Two.")
+	mOther := f.post("other", "Two.")
 	f.pass()
 	f.failFor(20 * time.Minute)
 	f.alerts(1, "the outage")
@@ -208,8 +211,9 @@ func TestABotStillStuckAfterAnOutageAlerts(t *testing.T) {
 	f.alerts(1, "just after it")
 	f.failFor(10 * time.Minute)
 	f.alerts(2, "still stuck")
-	if f.push.msgs[1].URL != "/bots/other" {
-		t.Fatalf("alert = %+v", f.push.msgs[1])
+	wantURL := fmt.Sprintf("/bots/other?message=%d", mOther.ID)
+	if f.push.msgs[1].URL != wantURL {
+		t.Fatalf("alert = %+v, want URL %s", f.push.msgs[1], wantURL)
 	}
 }
 
@@ -509,4 +513,41 @@ func TestAGateWaitingForAFarSlotDoesNotAlertAfterTheOutage(t *testing.T) {
 		f.pass()
 	}
 	f.alerts(1, "after it")
+}
+
+// TestGoalPausedAlertLinksToMessage verifies that tryGoalPausedAlertTx links directly to the
+// goal's thread and its posted pause-notice message (?thread=<tid>&message=<id>).
+func TestGoalPausedAlertLinksToMessage(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	b := f.bot(f.ann, "chief")
+	var sideThread string
+	if err := f.d.Owner.QueryRow(f.ctx, `INSERT INTO bot_threads (account_id, bot_id, title, is_default, created_at)
+		VALUES ($1, $2, 'Goal thread', false, $3) RETURNING id::text`, f.ann, b.ID, f.clock.Now()).Scan(&sideThread); err != nil {
+		t.Fatal(err)
+	}
+	var goalID string
+	if err := f.d.Owner.QueryRow(f.ctx, `INSERT INTO bot_goals (account_id, bot_id, thread_id, title, objective, status, created_at, updated_at)
+		VALUES ($1, $2, $3::uuid, 'Paint shed', 'Paint it', 'paused', $4, $4) RETURNING id::text`, f.ann, b.ID, sideThread, f.clock.Now()).Scan(&goalID); err != nil {
+		t.Fatal(err)
+	}
+	var noticeMsgID int64
+	if err := f.d.Owner.QueryRow(f.ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, body, created_at)
+		VALUES ($1, $2, $3::uuid, 'bot', 'bot', 'Paused goal "Paint shed" after repeated failures.', $4) RETURNING id`, f.ann, b.ID, sideThread, f.clock.Now()).Scan(&noticeMsgID); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.e.inTx(f.ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) {
+		p, err := tryGoalPausedAlertTx(f.ctx, tx, f.ann, goalID, b.ID, sideThread, `Paused goal "Paint shed" after repeated failures.`, UrgencyNormal, now)
+		return addPending(nil, p), err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	wantURL := fmt.Sprintf("/bots/chief?thread=%s&message=%d", sideThread, noticeMsgID)
+	var gotURL string
+	if err := f.d.Owner.QueryRow(f.ctx, `SELECT url FROM notification_events WHERE kind = 'bot_alert' ORDER BY id DESC LIMIT 1`).Scan(&gotURL); err != nil || gotURL != wantURL {
+		t.Fatalf("notification url = %q (err=%v), want %q", gotURL, err, wantURL)
+	}
+	if len(f.push.msgs) != 1 || f.push.msgs[0].URL != wantURL {
+		t.Fatalf("push = %+v, want URL %s", f.push.msgs, wantURL)
+	}
 }

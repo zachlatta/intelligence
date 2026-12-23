@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -148,9 +149,11 @@ func TestStartRetriesAreLimitedThenTheOwnerIsToldAndMayRetry(t *testing.T) {
 	if !turn.StartFailed || turn.StartUncertain || turn.StartRetryAt != nil || turn.FinishedAt == nil || !strings.HasPrefix(turn.Error, "could not start: ") {
 		t.Fatalf("given up = %+v", turn)
 	}
-	// One turn sends at most one notice: the 10-minute urgent start alert already notified for this turn.
-	if k := f.count(`SELECT count(*) FROM notification_events WHERE kind = 'bot_alert' AND url = '/bots/chief'`); k != 1 || len(f.push.msgs) != 1 {
-		t.Fatalf("notices = %d, pushes = %d, want 1", k, len(f.push.msgs))
+	// One turn sends at most one notice: the 10-minute urgent start alert already notified for this turn,
+	// linking directly to the waiting message.
+	wantURL := fmt.Sprintf("/bots/chief?message=%d", m.ID)
+	if k := f.count(`SELECT count(*) FROM notification_events WHERE kind = 'bot_alert' AND url = $1`, wantURL); k != 1 || len(f.push.msgs) != 1 || f.push.msgs[0].URL != wantURL {
+		t.Fatalf("notices = %d, pushes = %+v, want 1 linking to %s", k, f.push.msgs, wantURL)
 	}
 	f.clock.Add(time.Hour)
 	f.pass()

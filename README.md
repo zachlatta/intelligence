@@ -65,7 +65,7 @@ One binary, with these commands:
   `message`, `file put|rm` and `routine create|run|test-gate` act with an agent approval token; `reply`,
   `quiet`, `notify`, `file ls|read|write|rm|search`, `routine ls|create|update|pause|resume|rm`,
   `done`, `fail`, `session request|status|revoke`,
-  `runs approve|deny|reply|input|escalate|launch` and `proposals approve|reject|edit|withdraw` take `--turn <id>` and act, with the host's key, only
+  `runs approve|deny|reply|input|escalate|cancel|launch` and `proposals approve|reject|edit|withdraw` take `--turn <id>` and act, with the host's key, only
   for the bot turn this host runs (`session`, `runs` and `proposals` with the bot's agent session: Bots, Agent
   sessions, below).
 - `intelligence hosts intermittent <host> on|off`: marks one of the account's hosts as one that
@@ -91,7 +91,7 @@ One binary, with these commands:
   stored for the run (Temporary secrets, below). It reaches the server with the host's key (in a
   V2 run container, through its agent socket). `intelligence secret dir` prints a V2 run
   container's private secret directory, the only place `get --to-file` writes there.
-- `intelligence agent-token request|claim|status|approve|deny|reply|input|launch|create|proposal|revoke`: an
+- `intelligence agent-token request|claim|status|approve|deny|reply|input|cancel|launch|create|proposal|revoke`: an
   agent asks Zach for a temporary agent approval token (with the host's key), claims it once he
   approves, and approves sign-offs, denies asks, answers runs, or approves, rejects, edits or
   withdraws proposals with it on his behalf, and, only when he grants it, launches runs of the
@@ -1860,7 +1860,7 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   /api/v2/run-credentials/git-credential`, with the run credential and the container id added) and
   this run's own `/api/workflow-runs/{id}/(moves|suggestions|answers|answer-resolution|secrets/fetch)`,
   with the host key added host-side. A container bot turn's socket forwards only its own turn's
-  `/v2/bot-turns/{id}/(reply|quiet|notify|files|done|fail|agent-session)`, `.../runs/<run>/(approve|deny|reply|input|escalate)`
+  `/v2/bot-turns/{id}/(reply|quiet|notify|files|done|fail|agent-session)`, `.../runs/<run>/(approve|deny|reply|input|escalate|cancel)`
   and `.../workflows/<id>/runs`, with the run credential and the container id added too, and of the
   agent's headers only `Accept`, `X-Paseo-Agent-Id` and `Idempotency-Key` (Bots, V2 container turns
   and Agent sessions).
@@ -4296,8 +4296,9 @@ may fill them, in Intelligence), never approves proposals that create or change 
 bot, schedule, secret, or token unless Zach separately grants `proposal-approve-privileged` (run
 proposals are the main case and need only `proposal-approve`), and a bot session never approves a
 bot proposal (`bot_create`, `bot_update`, `bot_delete`) at all. It never issues secrets or approves tokens, never answers a run
-waiting on secrets, and never retries, cancels or moves a run: those stay with Zach in
-Intelligence. Every proposal edit records a new revision in `workflow_proposal_revisions` and
+waiting on secrets, never retries or moves a run, and never cancels another's or Zach's own runs:
+those stay with Zach in Intelligence (a token or bot session with `launch` may cancel only live
+runs it started or its bot owns, with a reason). Every proposal edit records a new revision in `workflow_proposal_revisions` and
 resets any prior approval; every proposal action records which token or session acted, on Zach's
 behalf, in `workflow_proposal_events` and `agent_approval_token_uses`.
 
@@ -5697,21 +5698,21 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `POST /api/bots/{id}/routines/{rid}/run` | owner, token `launch`/`input` | 201 `{"turnId"}` |
 | `POST /api/bots/{id}/routines/{rid}/test-gate` `{}` | owner, token `launch`/`input` | 200 the gate test (Testing a gate, above) |
 | `POST /api/bots/{id}/test-gate` `{"gateCommand"}` | owner, token `create` or `bot_edit` | 200 the gate test of a command not yet saved |
-| `POST /api/bots/{id}/read` `{}` | owner | 200 `{"lastReadMessageId"}`: the bot is read up to its newest message (`bot_reads`, never moving back) |
+| `POST /api/bots/{id}/read` `{"lastReadMessageId"?}` | owner | 200 `{"lastReadMessageId"}`: the bot is read up to `lastReadMessageId` (clamped to its newest message, or its newest message when omitted/0; `bot_reads`, never moving back) |
 | `POST /api/bots/{id}/turns/{tid}/cancel` | owner, token `launch`/`input` | cancel an unfinished turn |
-| `POST /api/bots/{id}/turns/{tid}/retry` | owner, token `launch`/`input` | queue a turn that could not start again, or a message's turn that failed without a reply, in a new turn (409 for any other, or a second time) |
+| `POST /api/bots/{id}/turns/{tid}/retry` `{"resume"?}` | owner, token `launch`/`input` (`resume: true` also requires owner or `bot_edit`) | queue a turn that could not start again, or a message's turn that failed without a reply, in a new turn (409 for any other, or a second time); `resume: true` atomically resumes a paused bot first |
 | `POST /api/bots/{id}/turns/{tid}/dismiss` `{}` | owner | 200 the turn: its message, which the bot failed to answer, no longer needs the owner (`dismissed_at`); 409 for any other turn |
 | `POST /api/bot-turns/{id}/reply` `{"text"}` | the turn's host | post the bot's reply to the turn's thread (`replied`, outcome `replied`) |
 | `POST /api/bot-turns/{id}/delegate` `{"to", "text"}` | the turn's host (primary bot only) | 201 delegate a task from the primary bot's active turn to another live bot (`origin_class = 'bot'`, depth-1 guarded, at most 5 per turn) |
 | `GET /api/bots/mcp/resource` (`?server=&uri=`) | owner | standard MCP `resources/read` proxy for Bot Chat MCP Apps (`ui://intelligence/review` in-process, or `ui://...` from PDW MCP under an opaque-origin CSP `sandbox allow-scripts allow-forms; img-src data:`) |
 | `POST /api/bots/mcp/tools/call` | owner | standard MCP Apps Host `tools/call` proxy for app-visible read-only tools (`query` for Intelligence via read-only `/api/sql`, or PDW tools verified as `readOnlyHint` + `visibility: ["app"]`) |
 | `POST /api/bot-turns/{id}/quiet` `{"summary"?}` | the turn's host | outcome `no_change`, nothing posted |
-| `POST /api/bot-turns/{id}/notify` `{"title", "body", "urgency"}` | the turn's host | a plain-text `bot_alert` `notification_events` row (conversation `bot-<id>`, link `/bots/<slug>`, bot name first in title, `urgency` carried for channel routing) and a Web Push, unless the notify policy or quiet hours hold it back (`{"notified": false, "reason"}`); at most 1 ordinary and 1 urgent a turn (429) |
+| `POST /api/bot-turns/{id}/notify` `{"title", "body", "urgency"}` | the turn's host | a plain-text `bot_alert` `notification_events` row (conversation `bot-<id>`, link `/bots/<slug>?message=<id>` or `&message=<id>` for a side thread when the turn has a message, bot name first in title, `urgency` carried for channel routing) and a Web Push, unless the notify policy or quiet hours hold it back (`{"notified": false, "reason"}`); at most 1 ordinary and 1 urgent a turn (429) |
 | `GET /api/bot-turns/{id}/files` (`?path=`, `?q=`, `?prefix=`), `POST` `{"op": "list"\|"read"\|"search"\|"write"\|"delete", ...}` | the turn's host | its own bot's files |
 | `GET /api/bot-turns/{id}/routines`, `POST` `{"op": "list"\|"create"\|"update"\|"delete", ...}` | the turn's host | its own bot's routines (created active at once, no approval) |
 | `POST /api/bot-turns/{id}/done` `{"summary"?}`, `.../fail` `{"error"}` | the turn's host | end the turn; a routine's failures count toward its pause |
 | `GET /api/bot-turns/{id}/agent-session`, `POST` `{"op": "request"\|"status"\|"revoke", ...}` | the turn's host | its bot's agent session: ask the owner for one (201 `{"id", "status": "pending", "approvalURL"}`; 409 while one waits), where it stands, give it up (Agent sessions, below) |
-| `POST /api/bot-turns/{id}/runs/{run}/{action}` `{"text"?}` | the turn's host | approve, deny, reply, input or escalate (send its ask or sign-off to the owner, `text` saying why) on a run (id or prefix) with its bot's live session (401 without one) |
+| `POST /api/bot-turns/{id}/runs/{run}/{action}` `{"text"?}` | the turn's host | approve, deny, reply, input, escalate (send its ask or sign-off to the owner, `text` saying why) or cancel (with `launch` and a reason, only for runs this bot owns) on a run (id or prefix) with its bot's live session (401 without one) |
 | `POST /api/bot-turns/{id}/workflows/{workflow}/runs` `{"input", "repo"?}` + `Idempotency-Key` | the turn's host | launch a run with its bot's live session (201, or 200 for a retry) |
 
 **Pages** (`internal/web/bots_next.go`, `bots_next.html`, `ts/bots_next.tsx`, `ts/bots_next/`,
@@ -5956,7 +5957,7 @@ grants, across turns, with no token to keep:
   session revokes its earlier live one; approving with `create` is refused; an archived bot's is
   refused (409).
 - **Using it.** Only the bot's own running turns use it: `intelligence bot runs
-  approve|deny|reply|input|escalate --run <id or prefix> [--text ...]` and `intelligence bot runs launch
+  approve|deny|reply|input|escalate|cancel --run <id or prefix> [--text|--why ...]` and `intelligence bot runs launch
   --workflow <id> --input ... [--repo <r>]`, plus `intelligence bot proposals
   approve|reject|edit|withdraw --proposal <id or prefix> [--why ...]` (the bot-turn routes above, the agent token routes'
   own handlers and checks: scope, actions, launch repositories, sign-off rules, proposal self-approval
@@ -7254,7 +7255,7 @@ origin (another site's request is refused with 403), and those with a body must 
   `{id}` may be a prefix of the run's id, `X-Paseo-Agent-Id` names the agent, and it answers 200
   `{"message", "runId", "status"}`; 403 during a human sign-off, 409 past the per-run limit or for
   a run waiting on a reply, 404 for another account's run.
-- `POST /api/workflow-runs/{id}/reply` with `{"text", "approve"?}`: answers the note the run waits on (204;
+- `POST /api/workflow-runs/{id}/reply` with `{"text", "approve"?, "askEventId"?}`: answers the note the run waits on (204; when `askEventId` is given and no longer matches the run's current ask event, 409 `"This question was answered. Here is the new one."` so an inline answer never lands on a newer question;
   409 when it waits on none). `"approve": true` is valid only on a sign-off step and also records a
   `signoff_approved` event (empty text becomes “Approved”).
 - `POST /api/agent-tokens` with `{"scope", "scopeValue"?, "workflows"?, "actions", "launchRepos"?,

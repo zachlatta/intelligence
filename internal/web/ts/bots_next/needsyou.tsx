@@ -34,6 +34,7 @@ export function NeedsYou(): ReactNode {
   const needs = useApp((s) => s.needs);
   const outbox = useApp((s) => s.outbox);
   const settled = useApp((s) => s.settled);
+  const runAnswerDrafts = useApp((s) => s.runAnswerDrafts);
   const offlineSnapshot = useApp((s) => s.offlineUpdated !== "");
   const now = Date.now(); // the roster renders again each minute
   const lists = useMemo(() => needLists(needs, outbox, settled, (id) => roster.find((b) => b.id === id)?.name ?? "a bot", Date.now()),
@@ -45,6 +46,16 @@ export function NeedsYou(): ReactNode {
   const [busy, setBusy] = useState<Marks>({});
   const [touched, setTouched] = useState<Marks>({});
   const active = (key: string): boolean => Boolean(opened[key] || busy[key]);
+  // If a run with a saved inline answer draft reappears after temporarily going running, keep it open.
+  useEffect(() => {
+    const allNeeds = [...lists.recent, ...lists.older];
+    for (const n of allNeeds) {
+      if (n.kind === "run" && n.action === "answer" && runAnswerDrafts[n.id]?.text && !opened[n.key]) {
+        if (!n.older) setTouched(mark(n.key, true));
+        setOpened(mark(n.key, true));
+      }
+    }
+  }, [lists, runAnswerDrafts, opened]);
   const fold = foldNeeds(lists, { all, olderOpen, touched, active });
   const order = [...fold.shown, ...(fold.showOlder && olderOpen ? fold.older : [])].map((n) => n.key).join(" ");
   const moved = useRef(0);
@@ -194,7 +205,8 @@ function useCut(ref: { current: HTMLElement | null }, text: string): boolean {
 function Whole({ need: n, card, busy, act, close }: { need: Need; card: string; busy: boolean; act: (fn: () => Promise<boolean>) => () => void; close: () => void }): ReactNode {
   const engine = useEngine();
   const [all, setAll] = useState<Preview | "failed" | "gone" | null>(null);
-  const [reply, setReply] = useState("");
+  const savedDraft = n.kind === "run" ? engine.store.get().runAnswerDrafts[n.id] : undefined;
+  const [reply, setReply] = useState(() => savedDraft?.text ?? "");
   const [staleNotice, setStaleNotice] = useState("");
   const [reload, setReload] = useState(0);
   const shown = useRef(0);
@@ -202,10 +214,22 @@ function Whole({ need: n, card, busy, act, close }: { need: Need; card: string; 
   useEffect(() => {
     const stop = new AbortController();
     querySQLRows(query, { signal: stop.signal, redirectOnUnauthorized: true })
-      .then((rows) => setAll(previewOf(n.kind, rows) ?? "gone"))
+      .then((rows) => {
+        const pv = previewOf(n.kind, rows);
+        setAll(pv ?? "gone");
+        if (pv && n.kind === "run") {
+          const curDraft = engine.store.get().runAnswerDrafts[n.id];
+          const nextAsk = pv.askEventId ?? 0;
+          if (curDraft && curDraft.text.trim() && curDraft.askEventId > 0 && nextAsk > 0 && curDraft.askEventId !== nextAsk) {
+            setReply(curDraft.text);
+            setStaleNotice("This question was answered. Here is the new one.");
+            engine.setRunAnswerDraft(n.id, curDraft.text, nextAsk);
+          }
+        }
+      })
       .catch(() => stop.signal.aborted || setAll("failed"));
     return () => stop.abort();
-  }, [query, n.kind, reload]);
+  }, [query, n.kind, n.id, engine, reload]);
   useLayoutEffect(() => {
     shown.current = performance.now();
   }, [all]);
@@ -243,7 +267,12 @@ function Whole({ need: n, card, busy, act, close }: { need: Need; card: string; 
           {staleNotice && <p role="alert" data-stale-ask className="m-0 text-[12.5px] font-medium text-orange">{staleNotice}</p>}
           {ready && (
             <textarea data-answer-input rows={2} aria-label="Your answer" placeholder="Your answer…" value={reply} disabled={busy}
-              onChange={(e) => { setReply(e.target.value); if (staleNotice) setStaleNotice(""); }}
+              onChange={(e) => {
+                const next = e.target.value;
+                setReply(next);
+                engine.setRunAnswerDraft(n.id, next, all.askEventId ?? 0);
+                if (staleNotice) setStaleNotice("");
+              }}
               className="w-full resize-y rounded-[10px] border border-solid border-line-strong bg-bg px-2.5 py-2 text-[14px] text-fg focus:border-muted focus:outline-none" />
           )}
           <div className="flex flex-wrap items-center gap-2">
