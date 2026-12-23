@@ -5132,8 +5132,8 @@ and live use plus its unconsumed estimate remains below `WORKFLOW_QUEUE_MEM_PEAK
 ceiling. This bounded solo exit does not waive
 the peak ceiling. A head too large to fit even alone does not hold lighter work behind it:
 backfill and the hold-for-head rule below still apply. Such a run starts only when measured
-memory leaves room for its peak, or by **Start now**. CPU, load and telemetry checks still
-apply. Its whole headroom stays one of the peaks to come until it ends, so
+memory leaves room for its peak, or by **Start now**. Telemetry checks still apply, and so do the
+CPU and load limits unless its workflow is measured light (below). Its whole headroom stays one of the peaks to come until it ends, so
 only runs that fit beside its peak start beside it. This is an advisory estimate,
 not a guarantee that an oversized workload will fit or avoid an OOM kill.
 Failed, canceled, finder-only and empty-repository runs do not teach the estimator; without a
