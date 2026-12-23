@@ -1,0 +1,316 @@
+package com.zachlatta.intelligence
+
+import android.content.Context
+import android.content.SharedPreferences
+import org.json.JSONArray
+import org.json.JSONObject
+
+/**
+ * Minimal key-value storage abstraction so [PendingNoticeStore] runs identically over Android's
+ * [SharedPreferences] and in-memory maps during unit tests.
+ */
+interface KeyValueStore {
+    fun getString(key: String): String?
+    fun putString(key: String, value: String)
+}
+
+class SharedPrefsKeyValueStore(private val prefs: SharedPreferences) : KeyValueStore {
+    constructor(context: Context) : this(
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE),
+    )
+
+    override fun getString(key: String): String? = prefs.getString(key, null)
+
+    override fun putString(key: String, value: String) {
+        prefs.edit().putString(key, value).apply()
+    }
+
+    companion object {
+        private const val PREFS_NAME = "intelligence_alerts_store"
+    }
+}
+
+data class PendingNotice(
+    val eventId: Long,
+    val kind: String,
+    val conversationId: String,
+    val conversationTitle: String,
+    val title: String,
+    val body: String,
+    val url: String,
+    val tag: String,
+    val urgency: String,
+    val alertLevel: String,
+    val createdAtMs: Long,
+    val receivedAtMs: Long,
+    val awaitingMorningAlarm: Boolean,
+    val actions: List<NotificationAction> = emptyList(),
+) {
+    fun toEvent(): NotificationEvent = NotificationEvent(
+        id = eventId,
+        kind = kind,
+        conversationId = conversationId,
+        conversationTitle = conversationTitle,
+        title = title,
+        body = body,
+        url = url,
+        tag = tag,
+        urgency = urgency,
+        alertLevel = alertLevel,
+        createdAtMs = createdAtMs,
+        actions = actions,
+    )
+
+    fun effectiveTimeMs(): Long = if (createdAtMs > 0L) createdAtMs else receivedAtMs
+}
+
+/**
+ * Persists unread notices, alerted event IDs/fingerprints, and dismissed event IDs across app
+ * restarts, updates, and device reboots.
+ */
+class PendingNoticeStore(private val kv: KeyValueStore) {
+
+    @Synchronized
+    fun allPending(): List<PendingNotice> = readNotices()
+
+    @Synchronized
+    fun awaitingMorningNotices(): List<PendingNotice> =
+        readNotices().filter { it.awaitingMorningAlarm }.sortedBy { it.effectiveTimeMs() }
+
+    @Synchronized
+    fun upsert(notice: PendingNotice) {
+        val list = readNotices().toMutableList()
+        val level = QuietWindow.classify(notice.toEvent())
+        // Keep one latest pending notice per (conversationId, level) unless eventId differs during night/late batching.
+        if (notice.eventId > 0L) {
+            list.removeAll { it.eventId == notice.eventId }
+        } else {
+            list.removeAll {
+                it.conversationId == notice.conversationId &&
+                    QuietWindow.classify(it.toEvent()) == level
+            }
+        }
+        list.add(notice)
+        val trimmed = if (list.size > MAX_PENDING) list.takeLast(MAX_PENDING) else list
+        writeNotices(trimmed)
+    }
+
+    @Synchronized
+    fun markAllAwaitingMorningCleared(): List<PendingNotice> {
+        val list = readNotices()
+        val awaiting = list.filter { it.awaitingMorningAlarm }.sortedBy { it.effectiveTimeMs() }
+        if (awaiting.isEmpty()) return emptyList()
+        val updated = list.map { if (it.awaitingMorningAlarm) it.copy(awaitingMorningAlarm = false) else it }
+        writeNotices(updated)
+        return awaiting
+    }
+
+    @Synchronized
+    fun removeByConversation(
+        conversationId: String,
+        upToCreatedAtMs: Long? = null,
+        includeEmergency: Boolean = true,
+    ): List<PendingNotice> {
+        val list = readNotices()
+        val removed = mutableListOf<PendingNotice>()
+        val kept = mutableListOf<PendingNotice>()
+        for (n in list) {
+            val matchesConv = n.conversationId == conversationId
+            val isEmergency = QuietWindow.classify(n.toEvent()) == AlertLevel.EMERGENCY
+            val withinTime = upToCreatedAtMs == null || n.effectiveTimeMs() <= upToCreatedAtMs
+            if (matchesConv && withinTime && (includeEmergency || !isEmergency)) {
+                removed.add(n)
+            } else {
+                kept.add(n)
+            }
+        }
+        if (removed.isNotEmpty()) {
+            writeNotices(kept)
+            clearFingerprintsFor(removed)
+        }
+        return removed
+    }
+
+    @Synchronized
+    fun removeByEventIds(ids: Set<Long>): List<PendingNotice> {
+        if (ids.isEmpty()) return emptyList()
+        val list = readNotices()
+        val removed = list.filter { it.eventId in ids }
+        if (removed.isNotEmpty()) {
+            writeNotices(list.filterNot { it.eventId in ids })
+            clearFingerprintsFor(removed)
+        }
+        return removed
+    }
+
+    @Synchronized
+    fun hasAlerted(event: NotificationEvent, level: AlertLevel): Boolean {
+        if (event.id > 0L && event.id in readLongList(KEY_ALERTED_IDS)) {
+            return true
+        }
+        val fp = fingerprint(event.conversationId, level, event.title, event.body)
+        return fp in readStringList(KEY_ACTIVE_FINGERPRINTS)
+    }
+
+    @Synchronized
+    fun recordAlerted(event: NotificationEvent, level: AlertLevel) {
+        if (event.id > 0L) {
+            val ids = readLongList(KEY_ALERTED_IDS).toMutableList()
+            ids.remove(event.id)
+            ids.add(event.id)
+            writeLongList(KEY_ALERTED_IDS, ids.takeLast(MAX_HISTORY_IDS))
+        }
+        val fp = fingerprint(event.conversationId, level, event.title, event.body)
+        val fps = readStringList(KEY_ACTIVE_FINGERPRINTS).toMutableList()
+        fps.remove(fp)
+        fps.add(fp)
+        writeStringList(KEY_ACTIVE_FINGERPRINTS, fps.takeLast(MAX_HISTORY_IDS))
+    }
+
+    @Synchronized
+    fun isDismissed(eventId: Long): Boolean =
+        eventId > 0L && eventId in readLongList(KEY_DISMISSED_IDS)
+
+    @Synchronized
+    fun recordDismissed(eventIds: Collection<Long>) {
+        val valid = eventIds.filter { it > 0L }
+        if (valid.isEmpty()) return
+        val ids = readLongList(KEY_DISMISSED_IDS).toMutableList()
+        for (id in valid) {
+            ids.remove(id)
+            ids.add(id)
+        }
+        writeLongList(KEY_DISMISSED_IDS, ids.takeLast(MAX_HISTORY_IDS))
+    }
+
+    @Synchronized
+    fun containsEventId(eventId: Long): Boolean =
+        eventId > 0L && readNotices().any { it.eventId == eventId }
+
+    private fun clearFingerprintsFor(removed: List<PendingNotice>) {
+        val toRemove = removed.map {
+            fingerprint(it.conversationId, QuietWindow.classify(it.toEvent()), it.title, it.body)
+        }.toSet()
+        if (toRemove.isEmpty()) return
+        val fps = readStringList(KEY_ACTIVE_FINGERPRINTS).filterNot { it in toRemove }
+        writeStringList(KEY_ACTIVE_FINGERPRINTS, fps)
+    }
+
+    private fun fingerprint(convId: String, level: AlertLevel, title: String, body: String): String =
+        "${convId.trim()}|${level.name}|${title.trim()}|${body.trim()}"
+
+    private fun readNotices(): List<PendingNotice> {
+        val raw = kv.getString(KEY_PENDING_NOTICES) ?: return emptyList()
+        if (raw.isBlank()) return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            val out = mutableListOf<PendingNotice>()
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val convId = o.optString("conversationId", "").trim()
+                val url = o.optString("url", "").trim()
+                if (convId.isEmpty() || url.isEmpty()) continue
+                out.add(
+                    PendingNotice(
+                        eventId = o.optLong("eventId", 0L),
+                        kind = o.optString("kind", "bot_alert"),
+                        conversationId = convId,
+                        conversationTitle = o.optString("conversationTitle", ""),
+                        title = o.optString("title", ""),
+                        body = o.optString("body", ""),
+                        url = url,
+                        tag = o.optString("tag", convId),
+                        urgency = o.optString("urgency", "normal"),
+                        alertLevel = o.optString("alertLevel", ""),
+                        createdAtMs = o.optLong("createdAtMs", 0L),
+                        receivedAtMs = o.optLong("receivedAtMs", 0L),
+                        awaitingMorningAlarm = o.optBoolean("awaitingMorningAlarm", false),
+                        actions = SseParser.parseActions(o.optJSONArray("actions")),
+                    ),
+                )
+            }
+            out
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun writeNotices(list: List<PendingNotice>) {
+        val arr = JSONArray()
+        for (n in list) {
+            val o = JSONObject().apply {
+                put("eventId", n.eventId)
+                put("kind", n.kind)
+                put("conversationId", n.conversationId)
+                put("conversationTitle", n.conversationTitle)
+                put("title", n.title)
+                put("body", n.body)
+                put("url", n.url)
+                put("tag", n.tag)
+                put("urgency", n.urgency)
+                put("alertLevel", n.alertLevel)
+                put("createdAtMs", n.createdAtMs)
+                put("receivedAtMs", n.receivedAtMs)
+                put("awaitingMorningAlarm", n.awaitingMorningAlarm)
+                if (n.actions.isNotEmpty()) {
+                    val acts = JSONArray()
+                    for (a in n.actions) {
+                        acts.put(
+                            JSONObject().apply {
+                                put("action", a.action)
+                                put("title", a.title)
+                                put("url", a.url)
+                            },
+                        )
+                    }
+                    put("actions", acts)
+                }
+            }
+            arr.put(o)
+        }
+        kv.putString(KEY_PENDING_NOTICES, arr.toString())
+    }
+
+    private fun readLongList(key: String): List<Long> {
+        val raw = kv.getString(key) ?: return emptyList()
+        if (raw.isBlank()) return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).map { arr.optLong(it, 0L) }.filter { it > 0L }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun writeLongList(key: String, list: List<Long>) {
+        val arr = JSONArray()
+        for (v in list) arr.put(v)
+        kv.putString(key, arr.toString())
+    }
+
+    private fun readStringList(key: String): List<String> {
+        val raw = kv.getString(key) ?: return emptyList()
+        if (raw.isBlank()) return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).mapNotNull { arr.optString(it, "").takeIf { s -> s.isNotEmpty() } }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun writeStringList(key: String, list: List<String>) {
+        val arr = JSONArray()
+        for (v in list) arr.put(v)
+        kv.putString(key, arr.toString())
+    }
+
+    companion object {
+        private const val KEY_PENDING_NOTICES = "pending_notices_v1"
+        private const val KEY_ALERTED_IDS = "alerted_event_ids_v1"
+        private const val KEY_ACTIVE_FINGERPRINTS = "active_alert_fingerprints_v1"
+        private const val KEY_DISMISSED_IDS = "dismissed_event_ids_v1"
+        private const val MAX_PENDING = 50
+        private const val MAX_HISTORY_IDS = 250
+    }
+}

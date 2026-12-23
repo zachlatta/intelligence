@@ -286,8 +286,13 @@ Only for what the owner reads. Briefs, notes, bot, guest or business messages ke
 - ` + "`intelligence bot reply --text <text>|@<file>|-`" + `: post to the thread (or your final answer is); pass --turn <id> if asked
 - Inline reviews: for an approval in chat, call its MCP review tool (or via ` + "`pdw call`" + `): ` + "`intelligence__show_proposal`" + `, ` + "`intelligence__show_agent_token`" + `, ` + "`intelligence__show_schedule`" + `,
   ` + "`intelligence__show_signoff`" + `, ` + "`propose_mutation`" + ` or any with an MCP App (` + "`_meta.ui.resourceUri`" + `)
-- ` + "`intelligence bot quiet [--summary <text>]`" + `: a routine found nothing new: post nothing
-- ` + "`intelligence bot notify --title <t> [--body <b>] [--urgency low|normal|urgent]`" + `: tell the owner on their phone, at most one ordinary and one urgent notice a turn. Your reply notifies them only in a turn with a message from them: in others, notify when something needs them
+- ` + "`intelligence bot quiet [--summary <text>]`" + `: a routine found nothing new: post nothing`)
+	if bt.AllowEmergencyNotices {
+		b.WriteString("\n- `intelligence bot notify --title <t> [--body <b>] [--urgency low|normal|urgent|emergency]`: tell the owner on their phone, at most one ordinary, one urgent, and one emergency notice a turn. Your reply notifies them only in a turn with a message from them: in others, notify when something needs them. Use `--urgency emergency` (sounds even at night) ONLY for real emergencies: a guest cannot get in; heat failing with guests or a pet inside, or pipes about to freeze; fire, flood, a break-in or someone in danger. Never for a failed bot, a login or a deploy")
+	} else {
+		b.WriteString("\n- `intelligence bot notify --title <t> [--body <b>] [--urgency low|normal|urgent]`: tell the owner on their phone, at most one ordinary and one urgent notice a turn. Your reply notifies them only in a turn with a message from them: in others, notify when something needs them")
+	}
+	b.WriteString(`
 - ` + "`intelligence bot file ls|read|write|rm|search [--path <p>] [--content <text>|@<file>|-] [--query <words>]`" + `
 - ` + "`intelligence bot routine ls|create|update|pause|resume|rm`" + `: your own routines (active at once; ` + "`create --name <n> --instructions <text>|@<file>|- (--cron '<expr>' [--tz <zone>] | --every <dur> | --at <RFC3339>)`" + `, ` + "`update|pause|resume|rm <id>`" + `)
 - ` + "`intelligence bot done [--summary <text>]`" + `: end the turn early`)

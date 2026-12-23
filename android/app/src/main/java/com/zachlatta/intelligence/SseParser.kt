@@ -2,6 +2,7 @@ package com.zachlatta.intelligence
 
 import org.json.JSONArray
 import org.json.JSONObject
+import java.time.Instant
 
 data class SseEvent(
     val event: String,
@@ -19,8 +20,20 @@ data class NotificationEvent(
     val url: String,
     val tag: String,
     val urgency: String = "normal",
+    /** Top alert level above urgent ("emergency" or ""). Emergency events keep urgency = "urgent" for older apps. */
+    val alertLevel: String = "",
+    /** Server-side creation timestamp in epoch milliseconds (0 if omitted). */
+    val createdAtMs: Long = 0L,
     /** The notice's buttons (Retry on a run where nothing ran); empty for most events. */
     val actions: List<NotificationAction> = emptyList(),
+)
+
+/**
+ * Payload of an SSE `conversation_read` event sent when the owner reads a chat on another device.
+ */
+data class ConversationReadEvent(
+    val conversationId: String,
+    val readAtMs: Long,
 )
 
 /**
@@ -114,10 +127,35 @@ class SseParser {
                     url = url,
                     tag = obj.optString("tag", convId).trim(),
                     urgency = obj.optString("urgency", "normal").trim().lowercase().ifEmpty { "normal" },
+                    alertLevel = obj.optString("alertLevel", "").trim().lowercase(),
+                    createdAtMs = parseIsoTimestampMs(obj.optString("createdAt", "")),
                     actions = parseActions(obj.optJSONArray("actions")),
                 )
             } catch (_: Exception) {
                 null
+            }
+        }
+
+        fun parseConversationReadEvent(json: String): ConversationReadEvent? {
+            if (json.isBlank()) return null
+            return try {
+                val obj = JSONObject(json)
+                val convId = obj.optString("conversationId", "").trim()
+                val readAtMs = parseIsoTimestampMs(obj.optString("readAt", ""))
+                if (convId.isEmpty() || readAtMs <= 0L) return null
+                ConversationReadEvent(conversationId = convId, readAtMs = readAtMs)
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        fun parseIsoTimestampMs(raw: String?): Long {
+            val s = raw?.trim().orEmpty()
+            if (s.isEmpty()) return 0L
+            return try {
+                Instant.parse(s).toEpochMilli()
+            } catch (_: Exception) {
+                0L
             }
         }
     }

@@ -179,6 +179,15 @@ func botProposalChanges(a, b *bot.BotSnapshot) []proposalChange {
 	if a.OwnerMain != b.OwnerMain {
 		add("Main chat", mainStr(a.OwnerMain), mainStr(b.OwnerMain))
 	}
+	emergStr := func(on bool) string {
+		if on {
+			return "allowed (sounds day and night)"
+		}
+		return "off"
+	}
+	if a.AllowEmergencyNotices != b.AllowEmergencyNotices {
+		add("Emergency notices", emergStr(a.AllowEmergencyNotices), emergStr(b.AllowEmergencyNotices))
+	}
 	quietStr := func(q *bot.QuietHours) string {
 		if q == nil || *q == (bot.QuietHours{}) {
 			return ""

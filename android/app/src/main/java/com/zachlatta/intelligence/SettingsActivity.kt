@@ -20,6 +20,8 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var prefs: AppPrefs
     private lateinit var urlInput: EditText
     private lateinit var suppressCheck: CheckBox
+    private lateinit var quietStartInput: EditText
+    private lateinit var quietEndInput: EditText
     private lateinit var statusText: TextView
     private lateinit var feedbackText: TextView
 
@@ -30,11 +32,15 @@ class SettingsActivity : AppCompatActivity() {
         prefs = AppPrefs(this)
         urlInput = findViewById(R.id.input_server_url)
         suppressCheck = findViewById(R.id.checkbox_suppress_web_push)
+        quietStartInput = findViewById(R.id.input_quiet_start)
+        quietEndInput = findViewById(R.id.input_quiet_end)
         statusText = findViewById(R.id.text_status)
         feedbackText = findViewById(R.id.text_feedback)
 
         urlInput.setText(prefs.serverUrl)
         suppressCheck.isChecked = prefs.suppressPhoneWebPush
+        quietStartInput.setText(QuietWindow.formatHHMM(prefs.quietStartMinutes))
+        quietEndInput.setText(QuietWindow.formatHHMM(prefs.quietEndMinutes))
 
         lifecycleScope.launch {
             ActiveConversationTracker.streamStatus.collect { status ->
@@ -48,8 +54,17 @@ class SettingsActivity : AppCompatActivity() {
                 feedbackText.text = "Enter a valid http:// or https:// server URL."
                 return@setOnClickListener
             }
+            val startMin = QuietWindow.parseHHMM(quietStartInput.text.toString())
+            val endMin = QuietWindow.parseHHMM(quietEndInput.text.toString())
+            if (startMin == null || endMin == null) {
+                feedbackText.text = "Enter quiet hours in 24-hour HH:MM format (for example 23:00 and 08:00)."
+                return@setOnClickListener
+            }
             prefs.serverUrl = normalized
             prefs.suppressPhoneWebPush = suppressCheck.isChecked
+            prefs.quietStartMinutes = startMin
+            prefs.quietEndMinutes = endMin
+            AlertRuntime.coordinator(this).onTimezoneOrSettingsChanged()
             NotificationStreamService.start(this, forceReconnect = true)
             startActivity(
                 Intent(this, MainActivity::class.java).apply {

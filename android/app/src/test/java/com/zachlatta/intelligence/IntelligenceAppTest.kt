@@ -140,34 +140,51 @@ class IntelligenceAppTest {
     }
 
     @Test
-    fun urgentNoticesUseSeparateChannelAndNotificationId() {
+    fun urgentAndEmergencyNoticesUseDedicatedChannelsAndNormalNeverCan() {
         val normal = NotificationEvent(
             id = 10, kind = "bot_reply", conversationId = "bot-1",
             conversationTitle = "Chief", title = "Chief", body = "Done",
             url = "/bots/chief", tag = "bot-1", urgency = "normal",
         )
         val urgent = normal.copy(id = 11, kind = "bot_alert", title = "Chief: Server down", urgency = "urgent")
+        val emergency = urgent.copy(id = 12, title = "Chief: Guest locked out", alertLevel = "emergency")
 
         assertFalse(ConversationNotifier.isUrgent(normal))
         assertTrue(ConversationNotifier.isUrgent(urgent))
-        assertEquals(ConversationNotifier.CHANNEL_CONVERSATIONS, ConversationNotifier.channelFor(normal))
-        assertEquals(ConversationNotifier.CHANNEL_URGENT, ConversationNotifier.channelFor(urgent))
-        assertTrue(
-            ConversationNotifier.notificationIdFor("bot-1", urgent = true) !=
-                ConversationNotifier.notificationIdFor("bot-1", urgent = false),
-        )
+        assertTrue(ConversationNotifier.isUrgent(emergency))
 
-        val parsedUrgent = SseParser.parseNotificationEvent(
-            """{"id":12,"kind":"bot_alert","conversationId":"bot-1","conversationTitle":"Chief","title":"Chief: Alert","body":"Need you","url":"/bots/chief","urgency":"urgent"}""",
+        // Channel isolation: normal, low, empty, and unknown levels can NEVER use urgent/emergency channels.
+        for (u in listOf("normal", "low", "", "high", "critical", "alarm")) {
+            val ev = normal.copy(urgency = u, alertLevel = "")
+            assertEquals("urgency=$u day", ConversationNotifier.CHANNEL_CONVERSATIONS, ConversationNotifier.channelFor(ev, quiet = false))
+            assertEquals("urgency=$u night", ConversationNotifier.CHANNEL_CONVERSATIONS, ConversationNotifier.channelFor(ev, quiet = true))
+        }
+        assertEquals(ConversationNotifier.CHANNEL_URGENT_ALARM, ConversationNotifier.channelFor(urgent, quiet = false))
+        assertEquals(ConversationNotifier.CHANNEL_URGENT_SILENT, ConversationNotifier.channelFor(urgent, quiet = true))
+        assertEquals(ConversationNotifier.CHANNEL_EMERGENCY_ALARM, ConversationNotifier.channelFor(emergency, quiet = false))
+        assertEquals(ConversationNotifier.CHANNEL_EMERGENCY_ALARM, ConversationNotifier.channelFor(emergency, quiet = true))
+
+        val idNormal = ConversationNotifier.notificationIdFor("bot-1", AlertLevel.NORMAL)
+        val idUrgent = ConversationNotifier.notificationIdFor("bot-1", AlertLevel.URGENT)
+        val idEmergency = ConversationNotifier.notificationIdFor("bot-1", AlertLevel.EMERGENCY)
+        assertTrue(idNormal != idUrgent && idUrgent != idEmergency && idNormal != idEmergency)
+
+        val parsedEmergency = SseParser.parseNotificationEvent(
+            """{"id":12,"kind":"bot_alert","conversationId":"bot-1","conversationTitle":"Chief","title":"Chief: Alert","body":"Need you","url":"/bots/chief","urgency":"urgent","alertLevel":"emergency","createdAt":"2026-12-24T03:00:00Z"}""",
         )
-        assertNotNull(parsedUrgent)
-        assertEquals("urgent", parsedUrgent!!.urgency)
+        assertNotNull(parsedEmergency)
+        assertEquals("urgent", parsedEmergency!!.urgency)
+        assertEquals("emergency", parsedEmergency.alertLevel)
+        assertEquals(AlertLevel.EMERGENCY, QuietWindow.classify(parsedEmergency))
+        assertTrue(parsedEmergency.createdAtMs > 0L)
 
         val parsedDefault = SseParser.parseNotificationEvent(
             """{"id":13,"kind":"bot_reply","conversationId":"bot-1","conversationTitle":"Chief","title":"Chief","body":"Hi","url":"/bots/chief"}""",
         )
         assertNotNull(parsedDefault)
         assertEquals("normal", parsedDefault!!.urgency)
+        assertEquals("", parsedDefault.alertLevel)
+        assertEquals(AlertLevel.NORMAL, QuietWindow.classify(parsedDefault))
     }
 
     @Test
@@ -296,5 +313,8 @@ class IntelligenceAppTest {
     fun intentActionsAreScopedToApplicationId() {
         assertTrue(MainActivity.ACTION_NOTIFICATION_BUTTON.startsWith("${BuildConfig.APPLICATION_ID}."))
         assertTrue(NotificationStreamService.ACTION_RECONNECT.startsWith("${BuildConfig.APPLICATION_ID}."))
+        assertTrue(UrgentAlarmReceiver.ACTION_MORNING_WAKE.startsWith("${BuildConfig.APPLICATION_ID}."))
+        assertTrue(UrgentAlarmReceiver.ACTION_SILENCE_TIMEOUT.startsWith("${BuildConfig.APPLICATION_ID}."))
+        assertTrue(UrgentAlarmReceiver.ACTION_NOTIFICATION_DISMISSED.startsWith("${BuildConfig.APPLICATION_ID}."))
     }
 }

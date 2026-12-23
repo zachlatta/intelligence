@@ -197,8 +197,9 @@ type Bot struct {
 	MaxTurns int `json:"maxTurns"`
 	// OwnerMain: its main chat is only the owner and the bot (sides.go). BackgroundThreadID is where the
 	// rest goes: "" until it was first turned on, and an ordinary thread while it is off.
-	OwnerMain          bool   `json:"ownerMain"`
-	BackgroundThreadID string `json:"backgroundThreadId,omitempty"`
+	OwnerMain             bool   `json:"ownerMain"`
+	AllowEmergencyNotices bool   `json:"allowEmergencyNotices"`
+	BackgroundThreadID    string `json:"backgroundThreadId,omitempty"`
 	// CommsWakesEnabled lets topics wake it and it use Channels (comms.go); false, the default, leaves
 	// its prompt as it was before Channels.
 	CommsWakesEnabled     bool            `json:"commsWakesEnabled"`
@@ -217,7 +218,7 @@ const botColumns = `b.id::text, b.account_id, b.slug, b.name, b.role, b.is_prima
 	coalesce(b.model_group_id::text, ''), coalesce((SELECT g.name FROM model_groups g WHERE g.id = b.model_group_id), ''),
 	coalesce(b.bg_model_group_id::text, ''), coalesce((SELECT g.name FROM model_groups g WHERE g.id = b.bg_model_group_id), ''),
 	coalesce(b.max_turns, 0), b.prefer_model, b.bg_prefer_model, b.legacy_prompt, b.owner_main,
-	coalesce((SELECT th.id::text FROM bot_threads th WHERE th.bot_id = b.id AND th.is_background), ''), b.comms_wakes_enabled`
+	coalesce((SELECT th.id::text FROM bot_threads th WHERE th.bot_id = b.id AND th.is_background), ''), b.comms_wakes_enabled, b.allow_emergency_notices`
 
 func scanBot(row pgx.Row) (Bot, error) {
 	var b Bot
@@ -225,7 +226,7 @@ func scanBot(row pgx.Row) (Bot, error) {
 	err := row.Scan(&b.ID, &b.Account, &b.Slug, &b.Name, &b.Role, &b.Primary, &b.Template, &b.Status, &b.Provider, &b.Model,
 		&b.Thinking, &b.BGProvider, &b.BGModel, &b.BGThinking, &b.Runtime, &b.Host, &b.Repo, &b.RepoURL,
 		&b.NotifyPolicy, &quiet, &b.CreatedBy, &b.CreatedByAgentTokenID, &b.CreatedAt, &b.UpdatedAt, &b.DefaultThreadID, &b.Emoji,
-		&b.ModelGroupID, &b.ModelGroup, &b.BGModelGroupID, &b.BGModelGroup, &b.MaxTurns, &b.PreferModel, &b.BGPreferModel, &b.LegacyPrompt, &b.OwnerMain, &b.BackgroundThreadID, &b.CommsWakesEnabled)
+		&b.ModelGroupID, &b.ModelGroup, &b.BGModelGroupID, &b.BGModelGroup, &b.MaxTurns, &b.PreferModel, &b.BGPreferModel, &b.LegacyPrompt, &b.OwnerMain, &b.BackgroundThreadID, &b.CommsWakesEnabled, &b.AllowEmergencyNotices)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return b, ErrNotFound
 	}
@@ -300,46 +301,48 @@ type Spec struct {
 	// other way round: Provider/Model run whenever they can, and the group is the backup.
 	// BGModelGroup and BGPreferModel are the same for background turns. A background with neither a
 	// group nor a model follows the foreground.
-	ModelGroup    string            `json:"modelGroup"`
-	BGModelGroup  string            `json:"bgModelGroup"`
-	PreferModel   bool              `json:"preferModel"`
-	BGPreferModel bool              `json:"bgPreferModel"`
-	LegacyPrompt  bool              `json:"legacyPrompt"`
-	Runtime       string            `json:"runtime"`
-	Host          string            `json:"host"`
-	Repo          string            `json:"repo"`
-	RepoURL       string            `json:"repoUrl"`
-	NotifyPolicy  string            `json:"notifyPolicy"`
-	QuietHours    *QuietHours       `json:"quietHours"`
-	Files         map[string]string `json:"files" tstype:"Record<string, string>"` // initial files by path; they replace a template's
+	ModelGroup            string            `json:"modelGroup"`
+	BGModelGroup          string            `json:"bgModelGroup"`
+	PreferModel           bool              `json:"preferModel"`
+	BGPreferModel         bool              `json:"bgPreferModel"`
+	LegacyPrompt          bool              `json:"legacyPrompt"`
+	Runtime               string            `json:"runtime"`
+	Host                  string            `json:"host"`
+	Repo                  string            `json:"repo"`
+	RepoURL               string            `json:"repoUrl"`
+	NotifyPolicy          string            `json:"notifyPolicy"`
+	AllowEmergencyNotices bool              `json:"allowEmergencyNotices"`
+	QuietHours            *QuietHours       `json:"quietHours"`
+	Files                 map[string]string `json:"files" tstype:"Record<string, string>"` // initial files by path; they replace a template's
 }
 
 // Patch changes a bot (PUT /api/bots/{id}): each field given replaces the bot's.
 type Patch struct {
-	Name          *string     `json:"name"`
-	Emoji         *string     `json:"emoji"`
-	Role          *string     `json:"role"`
-	Primary       *bool       `json:"primary"`
-	Status        *string     `json:"status"`
-	Provider      *string     `json:"provider"`
-	Model         *string     `json:"model"`
-	Thinking      *string     `json:"thinking"`
-	BGProvider    *string     `json:"bgProvider"`
-	BGModel       *string     `json:"bgModel"`
-	BGThinking    *string     `json:"bgThinking"`
-	ModelGroup    *string     `json:"modelGroup"`   // a group's token, name or id; "" for the fixed model
-	BGModelGroup  *string     `json:"bgModelGroup"` // the same for background turns
-	PreferModel   *bool       `json:"preferModel"`  // the fixed model first, the group its backup; without a group, false
-	BGPreferModel *bool       `json:"bgPreferModel"`
-	LegacyPrompt  *bool       `json:"legacyPrompt"`
-	Runtime       *string     `json:"runtime"`
-	Host          *string     `json:"host"`
-	Repo          *string     `json:"repo"`
-	RepoURL       *string     `json:"repoUrl"`
-	NotifyPolicy  *string     `json:"notifyPolicy"`
-	MaxTurns      *int        `json:"maxTurns"`  // 0 for the default
-	OwnerMain     *bool       `json:"ownerMain"` // its main chat is only the owner and the bot
-	QuietHours    *QuietHours `json:"quietHours"`
+	Name                  *string     `json:"name"`
+	Emoji                 *string     `json:"emoji"`
+	Role                  *string     `json:"role"`
+	Primary               *bool       `json:"primary"`
+	Status                *string     `json:"status"`
+	Provider              *string     `json:"provider"`
+	Model                 *string     `json:"model"`
+	Thinking              *string     `json:"thinking"`
+	BGProvider            *string     `json:"bgProvider"`
+	BGModel               *string     `json:"bgModel"`
+	BGThinking            *string     `json:"bgThinking"`
+	ModelGroup            *string     `json:"modelGroup"`   // a group's token, name or id; "" for the fixed model
+	BGModelGroup          *string     `json:"bgModelGroup"` // the same for background turns
+	PreferModel           *bool       `json:"preferModel"`  // the fixed model first, the group its backup; without a group, false
+	BGPreferModel         *bool       `json:"bgPreferModel"`
+	LegacyPrompt          *bool       `json:"legacyPrompt"`
+	Runtime               *string     `json:"runtime"`
+	Host                  *string     `json:"host"`
+	Repo                  *string     `json:"repo"`
+	RepoURL               *string     `json:"repoUrl"`
+	NotifyPolicy          *string     `json:"notifyPolicy"`
+	MaxTurns              *int        `json:"maxTurns"`              // 0 for the default
+	OwnerMain             *bool       `json:"ownerMain"`             // its main chat is only the owner and the bot
+	AllowEmergencyNotices *bool       `json:"allowEmergencyNotices"` // owner-only: allows --urgency emergency
+	QuietHours            *QuietHours `json:"quietHours"`
 	// CommsWakesEnabled is the owner's alone to change: no agent token does, and no proposal.
 	CommsWakesEnabled *bool `json:"commsWakesEnabled,omitempty"`
 }
@@ -628,13 +631,14 @@ func (s *Store) Create(ctx context.Context, account int64, actor Actor, spec Spe
 		var id string
 		err := tx.QueryRow(ctx, `INSERT INTO bots (account_id, slug, name, role, is_primary, template, status, provider, model, thinking,
 				bg_provider, bg_model, bg_thinking, runtime, host, repo, repo_url, notify_policy, quiet_hours,
-				created_by, created_by_agent_token_id, created_at, updated_at, emoji, model_group_id, bg_model_group_id, prefer_model, bg_prefer_model, legacy_prompt)
+				created_by, created_by_agent_token_id, created_at, updated_at, emoji, model_group_id, bg_model_group_id, prefer_model, bg_prefer_model, legacy_prompt,
+				allow_emergency_notices)
 			VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $21, $22,
-				nullif($23, '')::uuid, nullif($24, '')::uuid, $25, $26, $27)
+				nullif($23, '')::uuid, nullif($24, '')::uuid, $25, $26, $27, $28)
 			RETURNING id::text`,
 			account, b.Slug, b.Name, b.Role, b.Primary, b.Template, b.Provider, b.Model, b.Thinking, b.BGProvider, b.BGModel,
 			b.BGThinking, b.Runtime, b.Host, b.Repo, b.RepoURL, b.NotifyPolicy, b.QuietHours, actor.Name, tokenRef, now, b.Emoji,
-			b.ModelGroupID, b.BGModelGroupID, b.PreferModel, b.BGPreferModel, b.LegacyPrompt).Scan(&id)
+			b.ModelGroupID, b.BGModelGroupID, b.PreferModel, b.BGPreferModel, b.LegacyPrompt, spec.AllowEmergencyNotices).Scan(&id)
 		switch {
 		case isUnique(err, "bots_account_slug"):
 			return conflict("this account already has a bot named %s", b.Slug)
@@ -646,6 +650,9 @@ func (s *Store) Create(ctx context.Context, account int64, actor Actor, spec Spe
 		actions, err := s.useTokenWithActions(ctx, tx, account, actor, ActionBotCreate, id)
 		if err != nil {
 			return err
+		}
+		if actor.TokenID != "" && spec.AllowEmergencyNotices {
+			return forbidden("only the owner (in settings or by approving a proposal) can grant emergency notice permission")
 		}
 		if actor.TokenID != "" && !slices.Contains(actions, "bot_edit") {
 			if b.Primary {
@@ -683,7 +690,7 @@ func saveSettings(ctx context.Context, tx pgx.Tx, b Bot, now time.Time) error {
 			thinking = $8, bg_provider = $9, bg_model = $10, bg_thinking = $11, runtime = $12, host = $13, repo = $14,
 			repo_url = $15, notify_policy = $16, quiet_hours = $17, updated_at = $18, emoji = $19,
 			model_group_id = nullif($20, '')::uuid, bg_model_group_id = nullif($21, '')::uuid, max_turns = nullif($22, 0),
-			prefer_model = $23, bg_prefer_model = $24, owner_main = $25, legacy_prompt = $26,
+			prefer_model = $23, bg_prefer_model = $24, owner_main = $25, legacy_prompt = $26, allow_emergency_notices = $27,
 			model_changed_at = CASE WHEN (provider, model, thinking, coalesce(model_group_id::text, ''), prefer_model)
 				IS DISTINCT FROM ($6, $7, $8, $20, $23) THEN $18 ELSE model_changed_at END,
 			bg_model_changed_at = CASE WHEN (bg_provider, bg_model, bg_thinking, coalesce(bg_model_group_id::text, ''), bg_prefer_model)
@@ -691,7 +698,7 @@ func saveSettings(ctx context.Context, tx pgx.Tx, b Bot, now time.Time) error {
 		WHERE id = $1`,
 		b.ID, b.Name, b.Role, b.Primary, b.Status, b.Provider, b.Model, b.Thinking, b.BGProvider, b.BGModel, b.BGThinking,
 		b.Runtime, b.Host, b.Repo, b.RepoURL, b.NotifyPolicy, b.QuietHours, now, b.Emoji, b.ModelGroupID, b.BGModelGroupID, b.MaxTurns,
-		b.PreferModel, b.BGPreferModel, b.OwnerMain, b.LegacyPrompt)
+		b.PreferModel, b.BGPreferModel, b.OwnerMain, b.LegacyPrompt, b.AllowEmergencyNotices)
 	if err != nil {
 		return err
 	}
@@ -755,6 +762,12 @@ func (s *Store) Update(ctx context.Context, account int64, actor Actor, ref stri
 		}
 		if p.OwnerMain != nil {
 			b.OwnerMain = *p.OwnerMain
+		}
+		if p.AllowEmergencyNotices != nil {
+			if actor.TokenID != "" && *p.AllowEmergencyNotices {
+				return forbidden("only the owner (in settings or by approving a proposal) can grant emergency notice permission")
+			}
+			b.AllowEmergencyNotices = *p.AllowEmergencyNotices
 		}
 		p.prefer(&b)
 		if err := normalize(&b, quiet); err != nil {
@@ -1253,6 +1266,9 @@ func (s *Store) MarkReadUpTo(ctx context.Context, account int64, ref string, upT
 		}
 		if !moved {
 			return nil
+		}
+		if _, err := tx.Exec(ctx, fleet.NotifySQL, fleet.NotificationsTopic(account)); err != nil {
+			return err
 		}
 		return publish(ctx, tx, account, b.ID)
 	})

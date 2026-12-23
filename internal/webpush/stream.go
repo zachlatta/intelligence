@@ -15,6 +15,10 @@ import (
 // count as actively suppressing duplicate Android browser Web Push notifications.
 const StreamClientFreshTTL = 2 * time.Minute
 
+// AlertLevelEmergency is the top alert level above urgent (sounds day and night).
+// Emergency events keep Urgency = "urgent" so older app versions still treat them as urgent.
+const AlertLevelEmergency = "emergency"
+
 // NotificationEvent is a single event written to notification_events and streamed over SSE to
 // native clients such as the Intelligence Android app (shown as standard Android notifications).
 type NotificationEvent struct {
@@ -26,19 +30,27 @@ type NotificationEvent struct {
 	Body              string `json:"body"`
 	URL               string `json:"url"`
 	Tag               string `json:"tag,omitempty"`
-	// Urgency is "low", "normal", or "urgent" (default "normal").
+	// Urgency is "low", "normal", or "urgent" (default "normal"). Emergency events keep "urgent"
+	// here for older app compatibility and set AlertLevel = "emergency".
 	Urgency string `json:"urgency,omitempty"`
+	// AlertLevel is "" or "emergency" (top level above urgent).
+	AlertLevel string `json:"alertLevel,omitempty"`
 	// Actions are the notice's buttons (notification_events.actions), as on a Web Push Message.
 	Actions   []Action  `json:"actions,omitempty"`
 	CreatedAt time.Time `json:"createdAt"`
 }
 
-func normalizeUrgency(u string) string {
-	switch strings.ToLower(strings.TrimSpace(u)) {
+func normalizeUrgencyAndLevel(u, level string) (string, string) {
+	uNorm := strings.ToLower(strings.TrimSpace(u))
+	lNorm := strings.ToLower(strings.TrimSpace(level))
+	if uNorm == AlertLevelEmergency || lNorm == AlertLevelEmergency {
+		return "urgent", AlertLevelEmergency
+	}
+	switch uNorm {
 	case "low", "normal", "urgent":
-		return strings.ToLower(strings.TrimSpace(u))
+		return uNorm, ""
 	default:
-		return "normal"
+		return "normal", ""
 	}
 }
 
@@ -61,15 +73,16 @@ func RecordEvent(ctx context.Context, q RowQuerier, accountID int64, ev Notifica
 	if actions == nil {
 		actions = []Action{}
 	}
+	urgency, alertLevel := normalizeUrgencyAndLevel(ev.Urgency, ev.AlertLevel)
 	var id int64
 	var ignored string
 	err := q.QueryRow(ctx, `WITH ins AS (
 		INSERT INTO notification_events
-			(account_id, kind, conversation_id, conversation_title, title, body, url, tag, urgency, created_at, actions)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $12)
+			(account_id, kind, conversation_id, conversation_title, title, body, url, tag, urgency, alert_level, created_at, actions)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $13)
 		RETURNING id
 	)
-	SELECT ins.id, pg_notify('fleet', $11)::text FROM ins`,
+	SELECT ins.id, pg_notify('fleet', $12)::text FROM ins`,
 		accountID,
 		strings.TrimSpace(ev.Kind),
 		strings.TrimSpace(ev.ConversationID),
@@ -78,7 +91,8 @@ func RecordEvent(ctx context.Context, q RowQuerier, accountID int64, ev Notifica
 		strings.TrimSpace(ev.Body),
 		strings.TrimSpace(ev.URL),
 		strings.TrimSpace(ev.Tag),
-		normalizeUrgency(ev.Urgency),
+		urgency,
+		alertLevel,
 		createdAt,
 		fleet.NotificationsTopic(accountID),
 		actions,

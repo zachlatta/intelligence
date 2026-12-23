@@ -80,7 +80,7 @@ func newPostTx(ctx context.Context, tx pgx.Tx, b Bot, p ownerPost, text string, 
 		return p, err
 	}
 	p.Status = PostPosted
-	if p.Reason == ReasonDecision {
+	if p.Reason == ReasonDecision && p.Urgency != UrgencyEmergency {
 		var open bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_owner_posts WHERE bot_id = $1 AND reason = 'decision' AND status IN ('waiting', 'posted'))`,
 			b.ID).Scan(&open); err != nil {
@@ -138,12 +138,15 @@ func postNoticeMessageTx(ctx context.Context, tx pgx.Tx, b Bot, thread, body str
 // turnPostTx is the post turn t of b brings to the owner with notice n, whose title and body are checked.
 func turnPostTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, n Notice, now time.Time) (ownerPost, error) {
 	p := ownerPost{Reason: n.Reason, Title: n.Title, Body: n.Body, Urgency: n.Urgency, TurnID: t.ID, ThreadID: t.ThreadID, About: n.About}
-	var urgent, ordinary int
-	if err := tx.QueryRow(ctx, `SELECT count(*) FILTER (WHERE urgency = 'urgent'), count(*) FILTER (WHERE urgency <> 'urgent') FROM bot_owner_posts WHERE turn_id = $1`,
-		t.ID).Scan(&urgent, &ordinary); err != nil {
+	var emergency, urgent, ordinary int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FILTER (WHERE urgency = 'emergency'), count(*) FILTER (WHERE urgency = 'urgent'), count(*) FILTER (WHERE urgency NOT IN ('urgent', 'emergency')) FROM bot_owner_posts WHERE turn_id = $1`,
+		t.ID).Scan(&emergency, &urgent, &ordinary); err != nil {
 		return p, err
 	}
-	if p.Urgency == UrgencyUrgent && urgent > 0 || p.Urgency != UrgencyUrgent && ordinary > 0 {
+	if p.Urgency == UrgencyEmergency && emergency > 0 {
+		return p, &Error{Status: 429, Msg: "a turn sends at most 1 emergency notice"}
+	}
+	if p.Urgency == UrgencyUrgent && urgent > 0 || (p.Urgency != UrgencyUrgent && p.Urgency != UrgencyEmergency) && ordinary > 0 {
 		return p, &Error{Status: 429, Msg: "a turn brings the owner at most 1 ordinary and 1 urgent post: put it in one"}
 	}
 	switch p.Reason {

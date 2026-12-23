@@ -5854,7 +5854,24 @@ turn settling asks for the next as soon as it is due:
   marked unread without alerting the phone, and turns with no owner message (delegated chats,
   intermediate goal rounds) send no reply notice and do not count as unread unless the bot calls
   `intelligence bot notify` (even if held back by policy or quiet hours) or a goal pauses,
-  completes, or needs owner input. A turn sends at most one ordinary notice and one urgent notice.
+  completes, or needs owner input. A turn sends at most one ordinary notice, one urgent notice, and
+  (when the bot has permission) one emergency notice.
+- **Notice urgency levels (`low`, `normal`, `urgent`, `emergency`).** `low` and `normal` follow the
+  bot's `notify_policy` and `quiet_hours`. `urgent` skips the bot's quiet hours; on Android (v4 /
+  1.3+) it sounds like an alarm (alarm audio stream, 25 s) by day and arrives silently during the
+  phone's local quiet hours (default 11 PM–8 AM, configurable in app Settings), sounding once at
+  8 AM if still unread. `emergency` (`--urgency emergency`) is one level above urgent and sounds
+  even at night and even when the chat is on screen; it is only for real emergencies (a guest cannot
+  get in; heat failing with guests or a pet inside, or pipes about to freeze; fire, flood, a
+  break-in or someone in danger; never a failed bot, a login or a deploy). Every bot has
+  `bots.allow_emergency_notices = false` by default, and only the owner can grant it (in bot
+  settings or by approving a proposal — never by an agent or agent token alone). A bot without
+  permission gets a 403 telling it to use `urgent`, and nothing is sent or lowered. Emergency
+  notices are never held back by `notify_policy`, `quiet_hours`, prior ordinary/urgent notices in
+  the turn, or an open decision; platform alerts never use `emergency`. On the wire
+  (`notification_events`), emergency events keep `urgency = "urgent"` and set
+  `alert_level = "emergency"` (`alertLevel: "emergency"` in SSE JSON) so older app versions (v3)
+  still treat them as urgent rather than normal.
 - **Gateway attribution on Paseo.** In gateway mode (`HOST_GATEWAY_URL`), a Paseo bot's agent
   reaches the host's loopback relay through a path of its lane (`/bot/<id>/anthropic`, and
   `/bot/<id>/openai/backend-api/codex` via the provider wrapper note's `botWorkspaces` map in

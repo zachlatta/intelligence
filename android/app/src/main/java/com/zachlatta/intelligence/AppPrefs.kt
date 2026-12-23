@@ -189,6 +189,30 @@ class AppPrefs(context: Context) {
             prefs.edit().putString(KEY_LAST_EVENT_ID, value).apply()
         }
 
+    var quietStartMinutes: Int
+        get() = prefs.getInt(KEY_QUIET_START_MINUTES, QuietWindow.DEFAULT_START_MINUTES)
+        set(value) {
+            prefs.edit().putInt(KEY_QUIET_START_MINUTES, QuietWindow.normalizeMinutes(value)).apply()
+        }
+
+    var quietEndMinutes: Int
+        get() = prefs.getInt(KEY_QUIET_END_MINUTES, QuietWindow.DEFAULT_END_MINUTES)
+        set(value) {
+            prefs.edit().putInt(KEY_QUIET_END_MINUTES, QuietWindow.normalizeMinutes(value)).apply()
+        }
+
+    var needsUnreadReplay: Boolean
+        get() = prefs.getBoolean(KEY_NEEDS_UNREAD_REPLAY, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_NEEDS_UNREAD_REPLAY, value).apply()
+        }
+
+    var lastAppVersionCode: Int
+        get() = prefs.getInt(KEY_LAST_APP_VERSION_CODE, 0)
+        set(value) {
+            prefs.edit().putInt(KEY_LAST_APP_VERSION_CODE, value).apply()
+        }
+
     fun getOrCreateClientId(): String {
         val existing = prefs.getString(KEY_CLIENT_ID, null)
         if (!existing.isNullOrBlank()) return existing
@@ -203,5 +227,9 @@ class AppPrefs(context: Context) {
         private const val KEY_CLIENT_ID = "client_id"
         private const val KEY_SUPPRESS_WEB_PUSH = "suppress_phone_web_push"
         private const val KEY_LAST_EVENT_ID = "last_event_id"
+        private const val KEY_QUIET_START_MINUTES = "quiet_start_minutes"
+        private const val KEY_QUIET_END_MINUTES = "quiet_end_minutes"
+        private const val KEY_NEEDS_UNREAD_REPLAY = "needs_unread_replay"
+        private const val KEY_LAST_APP_VERSION_CODE = "last_app_version_code"
     }
 }

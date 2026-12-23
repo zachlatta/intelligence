@@ -284,3 +284,188 @@ func TestHomeRedirectsToWorkflows(t *testing.T) {
 		}
 	}
 }
+
+// TestNotificationStreamEmergencyReadSyncAndUnreadReplay verifies:
+//   - An emergency event arrives over SSE with urgency="urgent" (so older app v3 treats it as urgent)
+//     and alertLevel="emergency" (so v4 treats it as emergency).
+//   - Marking a bot chat read emits an SSE conversation_read event (not event: notification, so v3 ignores it).
+//   - Connecting with replayUnread=true replays still-unread bot notices as event: unread_replay and
+//     excludes bots already read via bot_reads.
+func TestNotificationStreamEmergencyReadSyncAndUnreadReplay(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	h := newServer(t, d, d.Owner, "test")
+	ensureChanges(h)
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	signUp := func(user string) *http.Cookie {
+		t.Helper()
+		req, err := http.NewRequest("POST", srv.URL+"/api/accounts", strings.NewReader(`{"username":"`+user+`","password":"correct-horse-battery-staple"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("signup %s: %d", user, resp.StatusCode)
+		}
+		for _, ck := range resp.Cookies() {
+			if ck.Name == sessionCookie {
+				return ck
+			}
+		}
+		t.Fatalf("signup %s: no session cookie", user)
+		return nil
+	}
+	aliceCookie := signUp("alice")
+	var aliceID int64
+	if err := d.Owner.QueryRow(context.Background(), `SELECT id FROM accounts WHERE username = 'alice'`).Scan(&aliceID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create two bots: alpha (stays unread) and beta (will be marked read).
+	createBot := func(slug, name string) string {
+		t.Helper()
+		req, _ := http.NewRequest("POST", srv.URL+"/api/bots", strings.NewReader(`{"slug":"`+slug+`","name":"`+name+`","provider":"claude","model":"sonnet"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		req.AddCookie(aliceCookie)
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("create bot %s: status %d", slug, resp.StatusCode)
+		}
+		var out struct{ ID string }
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatal(err)
+		}
+		return out.ID
+	}
+	alphaID := createBot("alpha", "Alpha")
+	betaID := createBot("beta", "Beta")
+
+	// Open SSE stream for alice.
+	streamCtx, cancelStream := context.WithCancel(context.Background())
+	defer cancelStream()
+	req, _ := http.NewRequestWithContext(streamCtx, "GET", srv.URL+"/api/notifications/stream?clientId=phone-1", nil)
+	req.AddCookie(aliceCookie)
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	br := bufio.NewReader(resp.Body)
+	if ev := readSSEEvent(t, br, 5*time.Second); ev.Event != "connected" {
+		t.Fatalf("first event = %q, want connected", ev.Event)
+	}
+
+	// Emit an emergency event for alpha and an urgent event for beta.
+	now := time.Now().UTC()
+	if _, err := webpush.RecordEvent(context.Background(), d.Owner, aliceID, webpush.NotificationEvent{
+		Kind: "bot_alert", ConversationID: "bot-" + alphaID, ConversationTitle: "Alpha",
+		Title: "Alpha: Pipe freezing", Body: "Basement temp 31F", URL: "/bots/alpha",
+		Urgency: "urgent", AlertLevel: webpush.AlertLevelEmergency, CreatedAt: now.Add(-2 * time.Second),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	frame1 := readSSEEvent(t, br, 5*time.Second)
+	if frame1.Event != "notification" {
+		t.Fatalf("frame1 event = %q, want notification", frame1.Event)
+	}
+	// Verify raw wire JSON as an old app (v3) reads it: urgency MUST be "urgent", plus alertLevel "emergency".
+	var raw map[string]any
+	if err := json.Unmarshal([]byte(frame1.Data), &raw); err != nil {
+		t.Fatal(err)
+	}
+	if raw["urgency"] != "urgent" || raw["alertLevel"] != "emergency" {
+		t.Fatalf("wire emergency payload = %v, want urgency=urgent and alertLevel=emergency", raw)
+	}
+
+	if _, err := webpush.RecordEvent(context.Background(), d.Owner, aliceID, webpush.NotificationEvent{
+		Kind: "bot_alert", ConversationID: "bot-" + betaID, ConversationTitle: "Beta",
+		Title: "Beta: Check furnace", Body: "Filter due", URL: "/bots/beta",
+		Urgency: "urgent", CreatedAt: now.Add(-1 * time.Second),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	frame2 := readSSEEvent(t, br, 5*time.Second)
+	if frame2.Event != "notification" {
+		t.Fatalf("frame2 event = %q, want notification", frame2.Event)
+	}
+
+	// Post a message to beta so MarkRead advances its cursor, then mark beta read via HTTP API.
+	if _, err := d.Owner.Exec(context.Background(), `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
+		SELECT $1, $2::uuid, th.id, 'bot', 'bot', 'beta', 'Filter due', $3 FROM bot_threads th WHERE th.bot_id = $2::uuid AND th.is_default`,
+		aliceID, betaID, now); err != nil {
+		t.Fatal(err)
+	}
+	readReq, _ := http.NewRequest("POST", srv.URL+"/api/bots/"+betaID+"/read", strings.NewReader(`{}`))
+	readReq.Header.Set("Content-Type", "application/json")
+	readReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	readReq.AddCookie(aliceCookie)
+	readResp, err := srv.Client().Do(readReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readResp.Body.Close()
+	if readResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /read status = %d", readResp.StatusCode)
+	}
+
+	readFrame := readSSEEvent(t, br, 5*time.Second)
+	if readFrame.Event != "conversation_read" {
+		t.Fatalf("after MarkRead: event = %q, want conversation_read", readFrame.Event)
+	}
+	var readPayload struct {
+		ConversationID string    `json:"conversationId"`
+		ReadAt         time.Time `json:"readAt"`
+	}
+	if err := json.Unmarshal([]byte(readFrame.Data), &readPayload); err != nil {
+		t.Fatal(err)
+	}
+	if readPayload.ConversationID != "bot-"+betaID || readPayload.ReadAt.IsZero() {
+		t.Fatalf("conversation_read payload = %+v", readPayload)
+	}
+	cancelStream()
+	resp.Body.Close()
+
+	// Reconnect with replayUnread=true (simulating an app update): alpha should be replayed silently
+	// via event: unread_replay, while beta (already read) should NOT be replayed.
+	streamCtx2, cancelStream2 := context.WithCancel(context.Background())
+	defer cancelStream2()
+	req2, _ := http.NewRequestWithContext(streamCtx2, "GET", srv.URL+"/api/notifications/stream?clientId=phone-1&replayUnread=true", nil)
+	req2.AddCookie(aliceCookie)
+	req2.Header.Set("Last-Event-ID", frame2.ID)
+	resp2, err := srv.Client().Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp2.Body.Close()
+	br2 := bufio.NewReader(resp2.Body)
+	var replayedConvs []string
+	var sawDone bool
+	for !sawDone {
+		ev := readSSEEvent(t, br2, 5*time.Second)
+		switch ev.Event {
+		case "unread_replay":
+			var p webpush.NotificationEvent
+			if err := json.Unmarshal([]byte(ev.Data), &p); err != nil {
+				t.Fatal(err)
+			}
+			replayedConvs = append(replayedConvs, p.ConversationID)
+		case "unread_replay_done":
+			sawDone = true
+		}
+	}
+	if len(replayedConvs) != 1 || replayedConvs[0] != "bot-"+alphaID {
+		t.Fatalf("unread_replay convs = %v, want [bot-%s] (beta was already read)", replayedConvs, alphaID)
+	}
+}

@@ -9,10 +9,16 @@
     <string name="reconnect_stream">Reconnect Stream</string>
     <string name="settings_shortcut">Settings</string>
     <string name="grant_permissions">Grant Notification &amp; Mic Permissions</string>
+    <string name="quiet_hours_label">Quiet hours for urgent alerts (24-hour HH:MM)</string>
+    <string name="quiet_hours_desc">Urgent alerts stay silent during these hours in your phone\'s current time zone and sound once at the end if still unread. Emergency alerts always sound.</string>
     <string name="channel_service_name">Background Connection</string>
     <string name="channel_service_desc">Keeps Intelligence notifications connected in the background</string>
     <string name="channel_conversations_name">Workflow Asks</string>
     <string name="channel_conversations_desc">Notifications for workflow asks</string>
-    <string name="channel_urgent_name">Urgent Alerts</string>
-    <string name="channel_urgent_desc">Urgent notices that need your attention right away</string>
+    <string name="channel_urgent_alarm_name">Urgent Alerts (Alarm)</string>
+    <string name="channel_urgent_alarm_desc">Urgent notices that sound like an alarm by day and stay silent during quiet hours</string>
+    <string name="channel_urgent_silent_name">Urgent Alerts (Quiet Hours)</string>
+    <string name="channel_urgent_silent_desc">Urgent notices delivered silently during quiet hours until morning</string>
+    <string name="channel_emergency_alarm_name">Emergency Alerts</string>
+    <string name="channel_emergency_alarm_desc">Real emergencies that sound like an alarm day and night</string>
 </resources>

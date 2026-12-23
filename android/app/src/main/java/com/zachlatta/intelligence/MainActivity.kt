@@ -29,6 +29,8 @@ class MainActivity : AppCompatActivity() {
         const val ACTION_NOTIFICATION_BUTTON = "${BuildConfig.APPLICATION_ID}.NOTIFICATION_BUTTON"
         const val EXTRA_ACTION_URL = "action_url"
         const val EXTRA_NOTIFICATION_ID = "notification_id"
+        const val EXTRA_CONVERSATION_ID = "conversation_id"
+        const val EXTRA_EVENT_IDS = "event_ids"
         private const val REQ_INITIAL_PERMS = 4101
         private const val ACTIVITY_KEY = "main"
     }
@@ -40,10 +42,14 @@ class MainActivity : AppCompatActivity() {
         SystemInsets.apply(findViewById(R.id.main_root))
 
         prefs = AppPrefs(this)
+        if (prefs.lastAppVersionCode == 0) {
+            prefs.lastAppVersionCode = BuildConfig.VERSION_CODE
+        }
         ConversationNotifier(this).apply {
             ensureChannels()
             removeBubbleShortcuts()
         }
+        handleOpenedNotification(intent)
 
         // Allow optional server_url intent extra ONLY during first-time setup (when blank)
         // so third-party intents cannot hijack an already-configured server URL.
@@ -63,10 +69,12 @@ class MainActivity : AppCompatActivity() {
             onAddress = { url ->
                 currentConversationId = UrlNormalizer.conversationIdFromUrl(url)
                 ActiveConversationTracker.setVisible(ACTIVITY_KEY, currentConversationId)
+                currentConversationId?.let { AlertRuntime.coordinator(this).onConversationVisible(it) }
             },
             onUrlChanged = { url ->
                 currentConversationId = UrlNormalizer.conversationIdFromUrl(url)
                 ActiveConversationTracker.setVisible(ACTIVITY_KEY, currentConversationId)
+                currentConversationId?.let { AlertRuntime.coordinator(this).onConversationVisible(it) }
                 val server = prefs.serverUrl
                 if (UrlNormalizer.shouldRedirectHomeToBots(server, url, BuildConfig.BOTS_ONLY)) {
                     val cookies = CookieManager.getInstance().getCookie(server).orEmpty()
@@ -100,6 +108,7 @@ class MainActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        handleOpenedNotification(intent)
         if (prefs.serverUrl.isBlank()) {
             intent.getStringExtra(EXTRA_SERVER_URL)?.let { raw ->
                 UrlNormalizer.normalizeServerUrl(raw)?.let { normalized ->
@@ -187,6 +196,11 @@ class MainActivity : AppCompatActivity() {
         val fallback = intent.getStringExtra(EXTRA_TARGET_URL)
         val notificationId = intent.getIntExtra(EXTRA_NOTIFICATION_ID, -1)
         if (notificationId >= 0) {
+            AlertRuntime.coordinator(this).onNotificationOpened(
+                conversationId = intent.getStringExtra(EXTRA_CONVERSATION_ID),
+                notificationId = notificationId,
+                eventIds = intent.getLongArrayExtra(EXTRA_EVENT_IDS)?.toSet().orEmpty(),
+            )
             NotificationManagerCompat.from(this).cancel(notificationId)
         }
         val cookie = CookieManager.getInstance().getCookie(server).orEmpty()
@@ -197,6 +211,19 @@ class MainActivity : AppCompatActivity() {
             }
         }.start()
         return true
+    }
+
+    private fun handleOpenedNotification(intent: Intent?) {
+        if (intent == null) return
+        val notifId = intent.getIntExtra(EXTRA_NOTIFICATION_ID, -1)
+        val convId = intent.getStringExtra(EXTRA_CONVERSATION_ID)
+        val eventIds = intent.getLongArrayExtra(EXTRA_EVENT_IDS)?.toSet().orEmpty()
+        if (notifId >= 0 || !convId.isNullOrBlank() || eventIds.isNotEmpty()) {
+            AlertRuntime.coordinator(this).onNotificationOpened(convId, notifId, eventIds)
+            intent.removeExtra(EXTRA_NOTIFICATION_ID)
+            intent.removeExtra(EXTRA_CONVERSATION_ID)
+            intent.removeExtra(EXTRA_EVENT_IDS)
+        }
     }
 
     private fun requestNeededPermissions() {

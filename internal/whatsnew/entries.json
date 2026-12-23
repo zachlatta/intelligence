@@ -1,5 +1,13 @@
 [
   {
+    "id": "urgent-alarm-and-emergency-notices",
+    "released": "2026-12-23",
+    "title": "Urgent bot notices sound like an alarm by day, stay quiet at night, and emergency notices can wake you",
+    "summary": "In the Android app (v4 / 1.3), urgent bot notices now sound like an alarm with vibration for 25 seconds during the day even when the phone is on vibrate or silent, and arrive silently during quiet hours (11 PM to 8 AM in the phone's current time zone, adjustable in app Settings) before sounding once together at 8 AM if still unread. A new top level (--urgency emergency) sounds day and night, even when that chat is open on screen. It is off for every bot by default and can only be turned on by you in a bot's Settings (/bots, the gear) or by approving a proposal—never by an agent alone.",
+    "media": "urgent-alarm-and-emergency-notices.png",
+    "mediaAlt": "Caretaker's Settings tab on Bots (/bots) on a local instance with throwaway data, showing the checked Allow emergency notices option below Primary bot and Only you and the bot in the main chat."
+  },
+  {
     "id": "agent-tokens-at-a-glance",
     "released": "2026-12-23",
     "title": "Decide what an agent may do in one glance",

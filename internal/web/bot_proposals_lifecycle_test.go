@@ -165,3 +165,57 @@ func TestBotProposalsInProposalLifecycle(t *testing.T) {
 		t.Fatalf("events = %v, want %v", got, want)
 	}
 }
+
+// TestAgentTokenCannotApproveEmergencyNoticeGrantProposal proves that even an agent approval token
+// with proposal-approve-privileged cannot approve a proposal that grants allowEmergencyNotices;
+// only the owner in a signed-in browser can approve it.
+func TestAgentTokenCannotApproveEmergencyNoticeGrantProposal(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	ts := h.(*testServer)
+	acct := ts.acct.ID
+	hostKey := keyOf(t, h, "host-1")
+
+	rec := call(t, h, http.MethodPost, "/api/bots",
+		`{"slug":"watch","name":"Watch","provider":"claude","model":"claude-opus-5-5"}`,
+		sameOriginFetch)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create bot = %d %s", rec.Code, rec.Body)
+	}
+	var watch bot.Bot
+	decodeBotBody(t, rec.Body.Bytes(), &watch)
+
+	body, _ := json.Marshal(map[string]any{
+		"operation": "bot_update",
+		"botId":     watch.ID,
+		"summary":   "Allow Watch to send emergency notices",
+		"bot":       map[string]any{"allowEmergencyNotices": true},
+	})
+	hdr := hostJSON(hostKey)
+	hdr[workflow.AgentHeader] = "agent-filer"
+	propRec := call(t, anon(h), http.MethodPost, "/api/workflow-proposals", string(body), hdr)
+	if propRec.Code != http.StatusCreated {
+		t.Fatalf("propose allowEmergencyNotices = %d %s", propRec.Code, propRec.Body)
+	}
+	var prop struct {
+		ID string `json:"id"`
+	}
+	decodeBotBody(t, propRec.Body.Bytes(), &prop)
+
+	priv := botToken(t, h, acct, workflow.AgentTokenProposalApprove, workflow.AgentTokenProposalApprovePrivileged)
+	if rec := call(t, anon(h), http.MethodPost, "/api/agent-token/proposals/"+prop.ID+"/approve", `{}`, tokenJSON(priv)); rec.Code != http.StatusForbidden {
+		t.Fatalf("agent token approve allowEmergencyNotices proposal = %d %s, want 403", rec.Code, rec.Body)
+	}
+	var allowed bool
+	if err := d.Owner.QueryRow(t.Context(), `SELECT allow_emergency_notices FROM bots WHERE id = $1`, watch.ID).Scan(&allowed); err != nil || allowed {
+		t.Fatalf("after refused agent approval: allow_emergency_notices = %v (%v), want false", allowed, err)
+	}
+
+	// Owner in a signed-in browser CAN approve it.
+	if rec := call(t, h, http.MethodPost, "/api/workflow-proposals/"+prop.ID+"/approve", `{}`, sameOriginFetch); rec.Code != http.StatusOK {
+		t.Fatalf("owner approve allowEmergencyNotices proposal = %d %s", rec.Code, rec.Body)
+	}
+	if err := d.Owner.QueryRow(t.Context(), `SELECT allow_emergency_notices FROM bots WHERE id = $1`, watch.ID).Scan(&allowed); err != nil || !allowed {
+		t.Fatalf("after owner approval: allow_emergency_notices = %v (%v), want true", allowed, err)
+	}
+}

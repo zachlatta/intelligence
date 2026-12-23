@@ -218,6 +218,7 @@ export interface BotSpec {
   repo: string;
   repoUrl: string;
   notifyPolicy: string;
+  allowEmergencyNotices: boolean;
   quietHours?: BotQuietHours | null;
   files: Record<string, string>;
 }
@@ -246,6 +247,7 @@ export interface BotPatch {
   notifyPolicy?: string | null;
   maxTurns?: number | null;
   ownerMain?: boolean | null;
+  allowEmergencyNotices?: boolean | null;
   quietHours?: BotQuietHours | null;
   commsWakesEnabled?: boolean | null;
 }
@@ -279,6 +281,7 @@ export interface Bot {
   notifyPolicy: string;
   maxTurns: number;
   ownerMain: boolean;
+  allowEmergencyNotices: boolean;
   backgroundThreadId?: string;
   commsWakesEnabled: boolean;
   quietHours: unknown;

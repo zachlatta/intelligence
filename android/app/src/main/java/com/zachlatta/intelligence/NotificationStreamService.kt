@@ -2,11 +2,14 @@ package com.zachlatta.intelligence
 
 import android.app.NotificationManager
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.util.Log
 import android.webkit.CookieManager
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -60,9 +63,19 @@ class NotificationStreamService : Service() {
     private var streamJob: Job? = null
     @Volatile
     private var activeCall: Call? = null
+    private var foregroundStarted = false
+    private var timeReceiverRegistered = false
 
     private lateinit var prefs: AppPrefs
     private lateinit var notifier: ConversationNotifier
+
+    private val timeChangeReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action == Intent.ACTION_TIMEZONE_CHANGED || intent.action == Intent.ACTION_TIME_CHANGED) {
+                AlertRuntime.coordinator(context).onTimezoneOrSettingsChanged()
+            }
+        }
+    }
 
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
@@ -74,6 +87,7 @@ class NotificationStreamService : Service() {
     }
 
     companion object {
+        private const val TAG = "NotificationStreamSvc"
         const val ACTION_RECONNECT = "${BuildConfig.APPLICATION_ID}.ACTION_RECONNECT"
 
         private val connectingStatus: String
@@ -81,6 +95,27 @@ class NotificationStreamService : Service() {
 
         private val connectedStatus: String
             get() = if (BuildConfig.BOTS_ONLY) "Connected to Bots" else "Connected"
+
+        /**
+         * Runs [startForeground] and catches Android's start refusals ([SecurityException] and
+         * [IllegalStateException], including ForegroundServiceStartNotAllowedException) so
+         * [onCreate] logs and stops cleanly instead of crashing.
+         */
+        fun startForegroundSafe(
+            startForeground: () -> Unit,
+            onRefused: (Throwable) -> Unit,
+        ): Boolean {
+            return try {
+                startForeground()
+                true
+            } catch (e: SecurityException) {
+                onRefused(e)
+                false
+            } catch (e: IllegalStateException) {
+                onRefused(e)
+                false
+            }
+        }
 
         fun start(context: Context, forceReconnect: Boolean = false) {
             val prefs = AppPrefs(context)
@@ -106,12 +141,28 @@ class NotificationStreamService : Service() {
         } else {
             0
         }
-        ServiceCompat.startForeground(
-            this,
-            ConversationNotifier.SERVICE_NOTIFICATION_ID,
-            notifier.buildServiceNotification(connectingStatus),
-            fgsType,
+        foregroundStarted = startForegroundSafe(
+            startForeground = {
+                ServiceCompat.startForeground(
+                    this,
+                    ConversationNotifier.SERVICE_NOTIFICATION_ID,
+                    notifier.buildServiceNotification(connectingStatus),
+                    fgsType,
+                )
+            },
+            onRefused = { e ->
+                Log.w(TAG, "Foreground service start refused in onCreate; stopping cleanly", e)
+                stopSelf()
+            },
         )
+        if (!foregroundStarted) return
+
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_TIMEZONE_CHANGED)
+            addAction(Intent.ACTION_TIME_CHANGED)
+        }
+        ContextCompat.registerReceiver(this, timeChangeReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        timeReceiverRegistered = true
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
@@ -119,6 +170,10 @@ class NotificationStreamService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (!foregroundStarted) {
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
         if (intent?.action == ACTION_RECONNECT || streamJob == null || streamJob?.isActive != true) {
             restartStream()
         }
@@ -128,6 +183,13 @@ class NotificationStreamService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        if (timeReceiverRegistered) {
+            try {
+                unregisterReceiver(timeChangeReceiver)
+            } catch (_: IllegalArgumentException) {
+            }
+            timeReceiverRegistered = false
+        }
         activeCall?.cancel()
         streamJob?.cancel()
         scope.cancel()
@@ -143,6 +205,7 @@ class NotificationStreamService : Service() {
 
     private suspend fun runLoop() {
         var backoffMs = 2_000L
+        val coordinator = AlertRuntime.coordinator(this)
         while (scope.isActive) {
             val serverUrl = prefs.serverUrl.trimEnd('/')
             if (serverUrl.isBlank()) {
@@ -161,6 +224,7 @@ class NotificationStreamService : Service() {
             val clientId = prefs.getOrCreateClientId()
             val deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
             val suppress = prefs.suppressPhoneWebPush
+            val wantUnreadReplay = prefs.needsUnreadReplay || prefs.lastAppVersionCode < BuildConfig.VERSION_CODE
             val streamUrl = buildString {
                 append(serverUrl)
                 append("/api/notifications/stream?clientId=")
@@ -169,6 +233,9 @@ class NotificationStreamService : Service() {
                 append(URLEncoder.encode(deviceName, "UTF-8"))
                 append("&platform=android&suppressPhoneWebPush=")
                 append(suppress)
+                if (wantUnreadReplay) {
+                    append("&replayUnread=true")
+                }
             }
 
             val reqBuilder = Request.Builder()
@@ -205,13 +272,31 @@ class NotificationStreamService : Service() {
                             while (scope.isActive && !source.exhausted()) {
                                 val line = source.readUtf8Line() ?: break
                                 val frame = parser.feedLine(line) ?: continue
-                                if (frame.id.isNotBlank()) {
+                                if (frame.id.isNotBlank() && (frame.event == "notification" || frame.event == "connected")) {
                                     prefs.lastEventId = frame.id
                                 }
-                                if (frame.event == "notification") {
-                                    val ev = SseParser.parseNotificationEvent(frame.data)
-                                    if (ev != null && NotificationFilter.shouldNotify(BuildConfig.BOTS_ONLY, ev)) {
-                                        notifier.showConversationNotification(serverUrl, ev)
+                                when (frame.event) {
+                                    "notification" -> {
+                                        val ev = SseParser.parseNotificationEvent(frame.data)
+                                        if (ev != null && NotificationFilter.shouldNotify(BuildConfig.BOTS_ONLY, ev)) {
+                                            coordinator.onNotificationEvent(ev)
+                                        }
+                                    }
+                                    "conversation_read" -> {
+                                        val readEv = SseParser.parseConversationReadEvent(frame.data)
+                                        if (readEv != null) {
+                                            coordinator.onConversationReadElsewhere(readEv.conversationId, readEv.readAtMs)
+                                        }
+                                    }
+                                    "unread_replay" -> {
+                                        val ev = SseParser.parseNotificationEvent(frame.data)
+                                        if (ev != null && NotificationFilter.shouldNotify(BuildConfig.BOTS_ONLY, ev)) {
+                                            coordinator.onUnreadReplayEvent(ev)
+                                        }
+                                    }
+                                    "unread_replay_done" -> {
+                                        prefs.needsUnreadReplay = false
+                                        prefs.lastAppVersionCode = BuildConfig.VERSION_CODE
                                     }
                                 }
                             }

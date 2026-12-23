@@ -52,7 +52,8 @@ Change, as an agent with an agent approval token (INTELLIGENCE_AGENT_TOKEN, --to
       [--provider <p>] [--model <m>] [--thinking <t>] [--bg-provider <p>] [--bg-model <m>] [--bg-thinking <t>]
       [--prefer-model[=false]] [--bg-prefer-model[=false]]
       [--runtime paseo|container] [--host <host>] [--repo <path>] [--repo-url <host/owner/name>]
-      [--notify-policy all|important|urgent_only|none] [--max-turns <n>] [--owner-main[=false]]   (needs bot_edit)
+      [--notify-policy all|important|urgent_only|none] [--max-turns <n>] [--owner-main[=false]]
+      [--allow-emergency[=false]]                                                      (needs bot_edit; granting --allow-emergency requires owner approval in settings or via proposal)
       --max-turns lets it run that many turns at once (1 to 20), one place always kept for chat, so it chats
       while a goal or routine runs. The default is 1, one turn at a time; 0 goes back to it.
       --owner-main makes its main chat only the owner and the bot: messages from other bots and agents, goals
@@ -98,13 +99,16 @@ the turn the bot's agent runs now: $INTELLIGENCE_BOT_DIR/.turns/$PASEO_AGENT_ID,
   intelligence bot goal checkpoint --id <id> --decision continue|needs_input|audit|complete --progress <text> [--made-progress=true|false] [--reason <text>] [--criteria <text>]
   intelligence bot goal pause|resume|cancel <id-or-prefix> [--bot <slug>] [--reason <text>]
   intelligence bot quiet --turn <id> [--summary <text>]
-  intelligence bot notify --turn <id> --title <title> [--body <text>] [--urgency low|normal|urgent]
+  intelligence bot notify --turn <id> --title <title> [--body <text>] [--urgency low|normal|urgent|emergency]
       [--reason decision|asked|urgent] [--about <message id>[,...]] [--asked <message id>]
       The one way to bring background work to the owner. With --owner-main it is a post in the main chat and a
       notification, and needs its reason: decision (only the owner can decide it), asked (the outcome of
       something they asked for: --asked names their message, unless the turn knows it) or urgent (harm or a missed
       deadline if they do not see it today). It links to the messages --about names, else to this turn's.
       Their answer comes back to this thread. One decision is open at a time; the next waits.
+      --urgency emergency (only for bots explicitly granted emergency permission by the owner; sounds even at night,
+      never held back): ONLY for real emergencies — a guest cannot get in; heat failing with guests or a pet inside,
+      or pipes about to freeze; fire, flood, a break-in or someone in danger. Never a failed bot, a login or a deploy.
   intelligence bot notify --turn <id> --withdraw <post id>     (the owner is needed for it no more)
   intelligence bot notify --turn <id> --pass-on <post id>      (in the main chat: the owner's messages of this turn
       answer that decision; what asked gets them word for word)
@@ -233,6 +237,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	baseUpdatedAt := str("base-updated-at")
 	primary := fs.Bool("primary", false, "")
 	ownerMain, postsToMain := fs.Bool("owner-main", false, ""), fs.Bool("posts-to-main", false, "")
+	allowEmergency := fs.Bool("allow-emergency", false, "")
 	noAnswer, urgent := fs.Bool("no-answer", false, ""), fs.Bool("urgent", false, "")
 	about, asked, passOn := str("about"), fs.Int64("asked", 0, ""), str("pass-on")
 	preferModel, bgPreferModel := fs.Bool("prefer-model", false, ""), fs.Bool("bg-prefer-model", false, "")
@@ -242,7 +247,8 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 			key string
 			val *bool
 		}{"primary": {"primary", primary}, "prefer-model": {"preferModel", preferModel}, "bg-prefer-model": {"bgPreferModel", bgPreferModel},
-			"owner-main": {"ownerMain", ownerMain}, "legacy-prompt": {"legacyPrompt", legacyPrompt}} {
+			"owner-main": {"ownerMain", ownerMain}, "legacy-prompt": {"legacyPrompt", legacyPrompt},
+			"allow-emergency": {"allowEmergencyNotices", allowEmergency}} {
 			if visited[flagName] {
 				to[f.key] = *f.val
 			}

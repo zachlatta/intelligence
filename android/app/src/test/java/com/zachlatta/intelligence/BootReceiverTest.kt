@@ -15,7 +15,13 @@ import javax.xml.parsers.DocumentBuilderFactory
 class BootReceiverTest {
 
     private val logged = mutableListOf<Throwable>()
-    private val receiver = BootReceiver { _, e -> logged.add(e) }
+    private val restored = mutableListOf<String>()
+    private val tzChanged = mutableListOf<Boolean>()
+    private val receiver = BootReceiver(
+        logRefusal = { _, e -> logged.add(e) },
+        onRestore = { _, action -> restored.add(action) },
+        onTimezoneChange = { _ -> tzChanged.add(true) },
+    )
 
     @Test
     fun startsTheServiceAfterBootAndAfterAnAppUpdate() {
@@ -72,7 +78,7 @@ class BootReceiverTest {
     }
 
     @Test
-    fun manifestRegistersExactlyBootAndAppUpdate() {
+    fun manifestRegistersBootUpdateAndTimeChanges() {
         val manifest = DocumentBuilderFactory.newInstance().newDocumentBuilder()
             .parse(File("src/main/AndroidManifest.xml"))
         val receivers = manifest.getElementsByTagName("receiver")
@@ -80,9 +86,42 @@ class BootReceiverTest {
             .single { it.getAttribute("android:name") == ".BootReceiver" }
         val actions = boot.getElementsByTagName("action")
         assertEquals(
-            setOf(Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED),
+            setOf(
+                Intent.ACTION_BOOT_COMPLETED,
+                Intent.ACTION_MY_PACKAGE_REPLACED,
+                Intent.ACTION_TIMEZONE_CHANGED,
+                Intent.ACTION_TIME_CHANGED,
+            ),
             (0 until actions.length).map { (actions.item(it) as Element).getAttribute("android:name") }.toSet(),
         )
+    }
+
+    @Test
+    fun handlesTimezoneAndTimeChangesWithoutStartingService() {
+        for (action in listOf(Intent.ACTION_TIMEZONE_CHANGED, Intent.ACTION_TIME_CHANGED)) {
+            tzChanged.clear()
+            val context = FakeContext("https://intelligence.example.com")
+            receiver.onReceive(context, FakeIntent(action))
+            assertEquals(action, 0, context.starts)
+            assertEquals(action, 1, tzChanged.size)
+        }
+    }
+
+    @Test
+    fun serviceStartForegroundSafeCatchesRefusalWithoutCrashing() {
+        for (refusal in listOf(
+            ForegroundServiceStartNotAllowedException("blocked"),
+            SecurityException("denied"),
+            IllegalStateException("background"),
+        )) {
+            var caught: Throwable? = null
+            val ok = NotificationStreamService.startForegroundSafe(
+                startForeground = { throw refusal },
+                onRefused = { caught = it },
+            )
+            assertEquals(false, ok)
+            assertEquals(refusal, caught)
+        }
     }
 }
 

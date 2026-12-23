@@ -26,9 +26,10 @@ const (
 
 // Urgencies of a bot's notice, lowest first.
 const (
-	UrgencyLow    = "low"
-	UrgencyNormal = "normal"
-	UrgencyUrgent = "urgent"
+	UrgencyLow       = "low"
+	UrgencyNormal    = "normal"
+	UrgencyUrgent    = "urgent"
+	UrgencyEmergency = "emergency"
 )
 
 const (
@@ -406,8 +407,12 @@ type Notified struct {
 	Post     string `json:"postStatus,omitempty"` // posted, or waiting: a decision behind an open one
 }
 
-// passes: all lets everything through, important drops low, urgent_only keeps urgent, none nothing.
+// passes: emergency always passes; all lets everything through, important drops low,
+// urgent_only keeps urgent, none holds back everything else.
 func passes(policy, urgency string) bool {
+	if urgency == UrgencyEmergency {
+		return true
+	}
 	switch policy {
 	case NotifyAll:
 		return true
@@ -441,7 +446,7 @@ func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, 
 	default:
 		return Notified{}, bad("give %s, not %q", reasonsHelp, reason)
 	}
-	if reason == "" && urgency == UrgencyUrgent {
+	if reason == "" && (urgency == UrgencyUrgent || urgency == UrgencyEmergency) {
 		reason = ReasonUrgent
 	}
 	if reason == ReasonUrgent && urgency == "" {
@@ -451,20 +456,32 @@ func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, 
 		urgency = UrgencyNormal
 	}
 	switch urgency {
-	case UrgencyLow, UrgencyNormal, UrgencyUrgent:
+	case UrgencyLow, UrgencyNormal, UrgencyUrgent, UrgencyEmergency:
 	default:
-		return Notified{}, bad("urgency is low, normal or urgent, not %q", urgency)
+		return Notified{}, bad("urgency is low, normal, urgent or emergency, not %q", urgency)
 	}
 	var out Notified
 	var b Bot
 	var formattedTitle, formattedBody, noticeURL string
 	_, err = s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
-		var urgentNotified bool
-		if err := tx.QueryRow(ctx, `SELECT urgent_notified FROM bot_turns WHERE id = $1`, t.ID).Scan(&urgentNotified); err != nil {
+		var err error
+		if b, err = loadBot(ctx, tx, account, t.BotID, false); err != nil {
+			return err
+		}
+		isEmergency := urgency == UrgencyEmergency
+		if isEmergency && !b.AllowEmergencyNotices {
+			return forbidden("this bot does not have permission to send emergency notices; use --urgency urgent instead")
+		}
+		var urgentNotified, emergencyNotified bool
+		if err := tx.QueryRow(ctx, `SELECT urgent_notified, emergency_notified FROM bot_turns WHERE id = $1`, t.ID).Scan(&urgentNotified, &emergencyNotified); err != nil {
 			return err
 		}
 		isUrgent := urgency == UrgencyUrgent
 		switch {
+		case isEmergency && emergencyNotified:
+			return &Error{Status: 429, Msg: "a turn sends at most 1 emergency notice"}
+		case isEmergency:
+			// An emergency notice is never blocked by ordinary or urgent notices already sent in this turn.
 		case isUrgent && urgentNotified:
 			return &Error{Status: 429, Msg: "a turn sends at most 1 urgent notice"}
 		case !isUrgent && t.NotifyCount >= notifyLimitPerRun && urgentNotified:
@@ -475,10 +492,6 @@ func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, 
 		// Record that this turn asked the owner even if policy or quiet hours hold the push back,
 		// so the bot's reply stays visible in unread_count.
 		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET asked_owner = true WHERE id = $1`, t.ID); err != nil {
-			return err
-		}
-		var err error
-		if b, err = loadBot(ctx, tx, account, t.BotID, false); err != nil {
 			return err
 		}
 		thread, msgID := t.ThreadID, int64(0)
@@ -507,10 +520,10 @@ func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, 
 		var quiet QuietHours
 		_ = json.Unmarshal(b.QuietHours, &quiet)
 		switch {
-		case !passes(b.NotifyPolicy, urgency):
+		case !isEmergency && !passes(b.NotifyPolicy, urgency):
 			out.Reason = "held back: the bot's notify policy is " + b.NotifyPolicy
 			return nil
-		case urgency != UrgencyUrgent && quiet.quiet(now):
+		case !isEmergency && urgency != UrgencyUrgent && quiet.quiet(now):
 			out.Reason = "held back: quiet hours"
 			return nil
 		}
@@ -519,10 +532,17 @@ func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, 
 		if noticeURL, err = noticeURLTx(ctx, tx, b, thread, msgID); err != nil {
 			return err
 		}
+		eventUrgency := urgency
+		alertLevel := ""
+		if isEmergency {
+			// Keep urgency = "urgent" so older Android app versions (v3) treat it as urgent, not normal.
+			eventUrgency = UrgencyUrgent
+			alertLevel = webpush.AlertLevelEmergency
+		}
 		id, err := webpush.RecordEvent(ctx, tx, account, webpush.NotificationEvent{
 			Kind: "bot_alert", ConversationID: "bot-" + b.ID, ConversationTitle: b.Name,
 			Title: formattedTitle, Body: formattedBody, URL: noticeURL, Tag: "bot-" + b.ID,
-			Urgency: urgency, CreatedAt: now,
+			Urgency: eventUrgency, AlertLevel: alertLevel, CreatedAt: now,
 		})
 		if err != nil {
 			return err
@@ -531,8 +551,9 @@ func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, 
 		_, err = tx.Exec(ctx, `UPDATE bot_turns
 			SET notify_count = notify_count + 1,
 			    urgent_notified = urgent_notified OR $2,
+			    emergency_notified = emergency_notified OR $3,
 			    outcome = CASE WHEN outcome = '' THEN 'notified' ELSE outcome END
-			WHERE id = $1`, t.ID, isUrgent)
+			WHERE id = $1`, t.ID, isUrgent, isEmergency)
 		return err
 	})
 	if err != nil || !out.Notified || s.Push == nil {

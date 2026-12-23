@@ -490,7 +490,7 @@ func noticeTx(ctx context.Context, tx pgx.Tx, b Bot, thread, kind, title, body, 
 func noticeMessageTx(ctx context.Context, tx pgx.Tx, b Bot, thread string, msgID int64, kind, title, body, urgency string, now time.Time) (*pending, error) {
 	var quiet QuietHours
 	_ = json.Unmarshal(b.QuietHours, &quiet)
-	if !passes(b.NotifyPolicy, urgency) || urgency != UrgencyUrgent && quiet.quiet(now) {
+	if !passes(b.NotifyPolicy, urgency) || (urgency != UrgencyUrgent && urgency != UrgencyEmergency) && quiet.quiet(now) {
 		return nil, nil
 	}
 	title = clipText(noticeTitle(b.Name, title), maxNoticeTitle)
@@ -499,8 +499,14 @@ func noticeMessageTx(ctx context.Context, tx pgx.Tx, b Bot, thread string, msgID
 	if err != nil {
 		return nil, err
 	}
+	eventUrgency := urgency
+	alertLevel := ""
+	if urgency == UrgencyEmergency {
+		eventUrgency = UrgencyUrgent
+		alertLevel = webpush.AlertLevelEmergency
+	}
 	if _, err := webpush.RecordEvent(ctx, tx, b.Account, webpush.NotificationEvent{Kind: kind, ConversationID: "bot-" + b.ID,
-		ConversationTitle: b.Name, Title: title, Body: body, URL: url, Tag: "bot-" + b.ID, Urgency: urgency, CreatedAt: now}); err != nil {
+		ConversationTitle: b.Name, Title: title, Body: body, URL: url, Tag: "bot-" + b.ID, Urgency: eventUrgency, AlertLevel: alertLevel, CreatedAt: now}); err != nil {
 		return nil, err
 	}
 	return &pending{account: b.Account, msg: webpush.Message{Title: title, Body: body, URL: url, Tag: "bot-" + b.ID,

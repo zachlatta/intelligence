@@ -98,8 +98,104 @@ func (a *app) notificationStream(v viewer) http.HandlerFunc {
 			return
 		}
 
+		sentReadAt := map[string]time.Time{}
+		readCutoff := a.cfg.Now().Add(-7 * 24 * time.Hour)
+		flushReads := func() error {
+			rows, err := v.pool.Query(ctx, `SELECT 'bot-' || bot_id::text, updated_at
+				FROM bot_reads
+				WHERE updated_at >= $1
+				ORDER BY updated_at ASC`, readCutoff)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			type readEvt struct {
+				ConversationID string    `json:"conversationId"`
+				ReadAt         time.Time `json:"readAt"`
+			}
+			var updates []readEvt
+			for rows.Next() {
+				var u readEvt
+				if err := rows.Scan(&u.ConversationID, &u.ReadAt); err != nil {
+					return err
+				}
+				if prev, ok := sentReadAt[u.ConversationID]; ok && !u.ReadAt.After(prev) {
+					continue
+				}
+				updates = append(updates, u)
+			}
+			if err := rows.Err(); err != nil {
+				return err
+			}
+			for _, u := range updates {
+				if err := writeSSE(w, flusher, "conversation_read", "", u); err != nil {
+					return err
+				}
+				sentReadAt[u.ConversationID] = u.ReadAt
+				if u.ReadAt.After(readCutoff) {
+					readCutoff = u.ReadAt
+				}
+			}
+			return nil
+		}
+
+		flushUnreadReplay := func(upToID int64) error {
+			since := a.cfg.Now().Add(-7 * 24 * time.Hour)
+			rows, err := v.pool.Query(ctx, `SELECT id, kind, conversation_id, conversation_title, title, body, url, tag, urgency, alert_level, created_at, actions
+				FROM (
+					SELECT DISTINCT ON (ev.conversation_id, ev.urgency, ev.alert_level)
+					       ev.id, ev.kind, ev.conversation_id, ev.conversation_title, ev.title, ev.body, ev.url, ev.tag, ev.urgency, ev.alert_level, ev.created_at, ev.actions
+					FROM notification_events ev
+					WHERE ev.id <= $1
+					  AND ev.created_at >= $2
+					  AND (
+						(ev.conversation_id LIKE 'bot-%'
+						 AND EXISTS (
+							SELECT 1 FROM bots b
+							WHERE 'bot-' || b.id::text = ev.conversation_id
+							  AND b.deleted_at IS NULL
+						 )
+						 AND NOT EXISTS (
+							SELECT 1 FROM bot_reads br
+							WHERE 'bot-' || br.bot_id::text = ev.conversation_id
+							  AND br.updated_at >= ev.created_at
+						 ))
+						OR (ev.kind = 'workflow_ask'
+						 AND EXISTS (
+							SELECT 1 FROM workflow_runs wr
+							WHERE 'workflow-' || wr.id::text = ev.conversation_id
+							  AND wr.status = 'waiting'
+						 ))
+					  )
+					ORDER BY ev.conversation_id, ev.urgency, ev.alert_level, ev.id DESC
+				) latest
+				ORDER BY id ASC
+				LIMIT 30`, upToID, since)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			var events []webpush.NotificationEvent
+			for rows.Next() {
+				var ev webpush.NotificationEvent
+				if err := rows.Scan(&ev.ID, &ev.Kind, &ev.ConversationID, &ev.ConversationTitle, &ev.Title, &ev.Body, &ev.URL, &ev.Tag, &ev.Urgency, &ev.AlertLevel, &ev.CreatedAt, &ev.Actions); err != nil {
+					return err
+				}
+				events = append(events, ev)
+			}
+			if err := rows.Err(); err != nil {
+				return err
+			}
+			for _, ev := range events {
+				if err := writeSSE(w, flusher, "unread_replay", "", ev); err != nil {
+					return err
+				}
+			}
+			return writeSSE(w, flusher, "unread_replay_done", "", map[string]any{"count": len(events)})
+		}
+
 		flushNew := func() error {
-			rows, err := v.pool.Query(ctx, `SELECT id, kind, conversation_id, conversation_title, title, body, url, tag, urgency, created_at, actions
+			rows, err := v.pool.Query(ctx, `SELECT id, kind, conversation_id, conversation_title, title, body, url, tag, urgency, alert_level, created_at, actions
 				FROM notification_events
 				WHERE id > $1
 				ORDER BY id ASC
@@ -111,7 +207,7 @@ func (a *app) notificationStream(v viewer) http.HandlerFunc {
 			var events []webpush.NotificationEvent
 			for rows.Next() {
 				var ev webpush.NotificationEvent
-				if err := rows.Scan(&ev.ID, &ev.Kind, &ev.ConversationID, &ev.ConversationTitle, &ev.Title, &ev.Body, &ev.URL, &ev.Tag, &ev.Urgency, &ev.CreatedAt, &ev.Actions); err != nil {
+				if err := rows.Scan(&ev.ID, &ev.Kind, &ev.ConversationID, &ev.ConversationTitle, &ev.Title, &ev.Body, &ev.URL, &ev.Tag, &ev.Urgency, &ev.AlertLevel, &ev.CreatedAt, &ev.Actions); err != nil {
 					return err
 				}
 				events = append(events, ev)
@@ -128,6 +224,14 @@ func (a *app) notificationStream(v viewer) http.HandlerFunc {
 			return nil
 		}
 
+		if err := flushReads(); err != nil {
+			return
+		}
+		if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("replayUnread")), "true") {
+			if err := flushUnreadReplay(lastID); err != nil {
+				return
+			}
+		}
 		if hasResume {
 			if err := flushNew(); err != nil {
 				return
@@ -147,6 +251,9 @@ func (a *app) notificationStream(v viewer) http.HandlerFunc {
 				return
 			case <-wake:
 				if err := flushNew(); err != nil {
+					return
+				}
+				if err := flushReads(); err != nil {
 					return
 				}
 			case <-ticker.C:

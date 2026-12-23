@@ -33,6 +33,7 @@ export interface BotFormValues {
   template?: string;
   primary?: boolean;
   ownerMain?: boolean; // its main chat is only the owner and the bot
+  allowEmergencyNotices?: boolean; // owner-only: allows --urgency emergency
   modelGroup: string; // a model group's id; "" for the fixed model alone
   bgModelGroup: string;
   preferModel: boolean; // with a group, the fixed model goes first and the group is its backup
@@ -85,6 +86,7 @@ export function botSpec(v: BotFormValues, browserTz = "UTC"): BotSpec {
     repo: (v.repo ?? "").trim(),
     repoUrl: (v.repoUrl ?? "").trim(),
     notifyPolicy: v.notifyPolicy || "important",
+    allowEmergencyNotices: !!v.allowEmergencyNotices,
     quietHours: quietHours(v, browserTz),
     files: {},
   };
@@ -119,6 +121,7 @@ export function botPatch(v: BotFormValues, browserTz = "UTC"): BotPatch {
   if (v.ownerMain !== undefined) patch.ownerMain = v.ownerMain;
   if (v.legacyPrompt !== undefined) patch.legacyPrompt = v.legacyPrompt;
   if (v.commsWakes !== undefined) patch.commsWakesEnabled = v.commsWakes;
+  if (v.allowEmergencyNotices !== undefined) patch.allowEmergencyNotices = v.allowEmergencyNotices;
   return patch;
 }
 
