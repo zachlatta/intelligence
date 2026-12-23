@@ -757,7 +757,7 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 		// on another model or not, never takes a thread's agent away from it); a routine that is not
 		// isolated, its own last turn's. No lane takes another's: both may be at work at once.
 		var prevAgent, prevHost, prevProvider, prevModel, prevRulesHash, prevAgentStatus string
-		var prevLastAt *time.Time
+		var prevLastAt time.Time
 		var prevBaseJSON, prevWroteJSON, prevEndJSON []byte
 		warm := `SELECT t.agent_id, t.host, t.provider, t.model, t.prompt_rules_hash, t.base_files, t.written_files,
 				coalesce(t.end_files, 'null'::jsonb), coalesce(a.status, ''), coalesce(t.finished_at, t.created_at)
@@ -824,13 +824,9 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 		// deleted), and its current OpenGoals and Roster.
 		if prevAgent != "" {
 			prevFiles := prevTurnFiles(prevBaseJSON, prevWroteJSON, prevEndJSON)
-			var awayFor time.Duration
-			if prevLastAt != nil {
-				awayFor = now.Sub(*prevLastAt)
-			}
 			warmIn := in
 			warmIn.Continuing = true
-			warmIn.AwayFor = awayFor
+			warmIn.AwayFor = now.Sub(prevLastAt)
 			warmIn.ChangedFiles = diffBotFiles(prevFiles, curAll)
 			_, args.TurnPrompt = BuildPrompt(warmIn)
 		}

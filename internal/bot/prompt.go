@@ -120,7 +120,7 @@ type PromptInput struct {
 	History      []Message     // the thread's other messages, oldest first (threadHistory)
 	Handoff      string        // compact transcript handoff from the lane's previous session (new sessions only)
 	ChangedFiles []FileChange  // bot files changed since the warm session's last turn (warm sessions only)
-	AwayFor      time.Duration // elapsed time since the warm session's last turn when > 1h (warm sessions only)
+	AwayFor      time.Duration // elapsed time since the warm session's last turn, told when over 1h (warm sessions only)
 	Continuing   bool          // true when rendering TurnPrompt for a continuing warm session (refreshes OpenGoals & Roster)
 	Roster       []RosterEntry // live account bots, populated when Bot.Primary is true
 	Routine      *Routine      // a routine turn's routine
@@ -704,18 +704,10 @@ func diffBotFiles(prev, cur map[string]string) []FileChange {
 		}
 	}
 	priority := func(p string) int {
-		switch p {
-		case "SOUL.md":
-			return 0
-		case "AGENTS.md":
-			return 1
-		case "USER.md":
-			return 2
-		case "MEMORY.md":
-			return 3
-		default:
-			return 4
+		if i := slices.Index(coreBotFiles, p); i >= 0 {
+			return i
 		}
+		return len(coreBotFiles)
 	}
 	slices.SortFunc(out, func(a, b FileChange) int {
 		if pa, pb := priority(a.Path), priority(b.Path); pa != pb {
@@ -728,14 +720,12 @@ func diffBotFiles(prev, cur map[string]string) []FileChange {
 
 const maxChangedFilesListed = 20
 
-func isCoreBotFile(p string) bool {
-	switch p {
-	case "SOUL.md", "AGENTS.md", "USER.md", "MEMORY.md":
-		return true
-	}
-	return false
-}
+// coreBotFiles are the instruction and memory files a continued session re-reads first when they
+// changed, in the order it is told of them.
+var coreBotFiles = []string{"SOUL.md", "AGENTS.md", "USER.md", "MEMORY.md"}
 
+// awayNote tells a continued session that has been idle for over an hour what time it is now, so
+// it checks again what it read before.
 func (in PromptInput) awayNote() string {
 	if in.AwayFor <= time.Hour || in.Now.IsZero() {
 		return ""
@@ -750,6 +740,8 @@ func neutralizeAttachments(s string) string {
 	return strings.ReplaceAll(s, "[attachment:", "[attachment, not sent again: ")
 }
 
+// writeOpenGoals lists the bot's open goals. With none it writes nothing, or, with showEmpty, says
+// so: a continued session may remember goals that have closed since.
 func writeOpenGoals(b *strings.Builder, goals []Goal, showEmpty bool) {
 	if len(goals) == 0 {
 		if !showEmpty {
@@ -796,13 +788,14 @@ func writeRoster(b *strings.Builder, roster []RosterEntry) {
 	}
 }
 
+// changedFilesNote lists the changed bot files, the core ones to read first apart from the rest.
 func changedFilesNote(changes []FileChange) string {
 	if len(changes) == 0 {
 		return ""
 	}
 	var coreReadFirst, otherChanged []FileChange
 	for _, c := range changes {
-		if isCoreBotFile(c.Path) && (c.Kind == "changed" || c.Kind == "added") {
+		if slices.Contains(coreBotFiles, c.Path) && (c.Kind == "changed" || c.Kind == "added") {
 			coreReadFirst = append(coreReadFirst, c)
 		} else {
 			otherChanged = append(otherChanged, c)

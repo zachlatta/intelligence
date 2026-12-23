@@ -393,3 +393,20 @@ func TestHostRemovesEveryAgentsMDShadow(t *testing.T) {
 		}
 	}
 }
+
+// A bot's session continues only while its shared rules hash the same: its own details never change
+// the hash, its mode and runtime (which change the rules) do.
+func TestSharedRulesHashIgnoresTheBotsOwnDetails(t *testing.T) {
+	t.Parallel()
+	a := Bot{ID: "11111111-2222-4333-8444-555555555555", Slug: "one", Name: "One", Role: "Plans"}
+	b := Bot{ID: "66666666-7777-4888-9999-000000000000", Slug: "two", Name: "Two"}
+	want := SharedRulesHash(a)
+	if len(want) != 16 || SharedRulesHash(a) != want || SharedRulesHash(b) != want {
+		t.Errorf("hashes = %q, %q, want the same 16 characters", want, SharedRulesHash(b))
+	}
+	primary, container := a, a
+	primary.Primary, container.Runtime = true, RuntimeContainer
+	if SharedRulesHash(primary) == want || SharedRulesHash(container) == want {
+		t.Error("the hash misses a change of the rules: a primary or container bot has others")
+	}
+}

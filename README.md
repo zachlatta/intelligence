@@ -5500,8 +5500,12 @@ turn settling asks for the next as soon as it is due:
   goal turn's then has `## Handoff from previous session` (`internal/bot/handoff.go`): a compact summary of
   the lane's last useful session, from `transcript_entries` with secrets redacted, and one `intelligence sql`
   command to read the rest. A warm agent
-  gets the turn alone, as it has them, with any bot files that changed since its last turn listed first. The turn itself names the messages that went unanswered since
-  the thread's last succeeded turn, without their files.
+  gets the turn alone, as it has them, led by what may be stale in its session: the time now and how
+  long it was away (after more than an hour), the bot files that changed since its last turn (`SOUL.md`,
+  `AGENTS.md`, `USER.md` and `MEMORY.md` to read first, the others only if needed), its open goals
+  (`None.` when it has none) and, for the primary bot, the live roster. The turn itself names the messages that went unanswered since
+  the thread's last succeeded turn, without their files. An attachment reference in those messages, a goal
+  or the roster is not resolved: only the turn's own files are sent.
 - **Reconciling.** A running turn ends when its agent has been `idle` for a second after it replied,
   kept quiet or answered otherwise (`transcript_entries` after the turn's `transcript_seq`), so its
   last transcript entry, which may be a provider's error, arrives. Unless

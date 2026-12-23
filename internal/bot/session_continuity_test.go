@@ -218,7 +218,7 @@ func TestSessionContinuityChangedFilesAndHandoff(t *testing.T) {
 	f.pass()
 	f.collectAll(t)
 
-	// M1: Non-isolated routine whose previous agent is idle-closed starts a fresh session (agent_closed).
+	// Non-isolated routine whose previous agent is idle-closed starts a fresh session (agent_closed).
 	notIso := false
 	r2Name, r2Inst, r2Every := "Non-isolated check", "Check things", "3h"
 	r2, err := f.s.CreateRoutine(f.ctx, f.ann, owner, b.ID, RoutineSpec{
@@ -289,7 +289,7 @@ func TestPreMigrationRulesUntrackedAndFailedSessionHandoff(t *testing.T) {
 	f.pass()
 	f.collectAll(t)
 
-	// M5: Clear prompt_rules_hash on Turn 1 to simulate a pre-migration session.
+	// Clear prompt_rules_hash on Turn 1 to simulate a pre-migration session.
 	f.exec(`UPDATE bot_turns SET prompt_rules_hash = '' WHERE id = $1`, m1.TurnID)
 	m2, err := f.s.PostMessage(f.ctx, f.ann, owner, b.ID, "", "Continue please")
 	if err != nil {
@@ -310,7 +310,7 @@ func TestPreMigrationRulesUntrackedAndFailedSessionHandoff(t *testing.T) {
 		t.Fatalf("pre-migration turn: breakReason=%q handoff=%v, want rules_untracked true", breakReason, handoffInc)
 	}
 
-	// M4: Turn 2 (agent-503) fails immediately with a provider 503 error and no useful work.
+	// Turn 2 (agent-503) fails immediately with a provider 503 error and no useful work.
 	f.agent("agent-503", "error", 1, `API Error: 503 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`)
 	f.clock.Add(2 * time.Second)
 	f.pass()
@@ -362,7 +362,7 @@ func TestContinuingSessionAwayNoteGoalsRosterAndNeverFalselyDeleted(t *testing.T
 	f.pass()
 	f.collectAll(t)
 
-	// Turn 2 within 1 hour (30m later): awayNote MUST be omitted, but updated OpenGoals & Roster appear (Z1 + Z2).
+	// Turn 2 within 1 hour (30m later): awayNote MUST be omitted, but updated OpenGoals & Roster appear.
 	f.clock.Add(30 * time.Minute)
 	// Add a second specialist bot and an open goal between turns.
 	_ = f.bot(f.ann, "specialist-z")
@@ -382,13 +382,13 @@ func TestContinuingSessionAwayNoteGoalsRosterAndNeverFalselyDeleted(t *testing.T
 		t.Fatalf("turn 2 ReuseAgentID = %q, want agent-z1", a2.ReuseAgentID)
 	}
 	if strings.Contains(a2.TurnPrompt, "since your last turn") {
-		t.Errorf("Z1: TurnPrompt should omit awayNote at 30m:\n%s", a2.TurnPrompt)
+		t.Errorf("TurnPrompt should omit awayNote at 30m:\n%s", a2.TurnPrompt)
 	}
 	if !strings.Contains(a2.TurnPrompt, "### Your current open goals") || !strings.Contains(a2.TurnPrompt, g.Title) {
-		t.Errorf("Z2: TurnPrompt missing fresh OpenGoals:\n%s", a2.TurnPrompt)
+		t.Errorf("TurnPrompt missing fresh OpenGoals:\n%s", a2.TurnPrompt)
 	}
 	if !strings.Contains(a2.TurnPrompt, "## Your Bot Roster (live)") || !strings.Contains(a2.TurnPrompt, "specialist-z") {
-		t.Errorf("Z2: TurnPrompt missing fresh Roster:\n%s", a2.TurnPrompt)
+		t.Errorf("TurnPrompt missing fresh Roster:\n%s", a2.TurnPrompt)
 	}
 	f.finish(c2, hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-bot", AgentID: "agent-z1", Reused: true}, "")
 	f.agent("agent-z1", "idle", 2, "Noted.")
@@ -396,7 +396,7 @@ func TestContinuingSessionAwayNoteGoalsRosterAndNeverFalselyDeleted(t *testing.T
 	f.pass()
 	f.clock.Add(2 * time.Second)
 	f.pass()
-	// Z4a: Leave Turn 2's collect failed / end_files NULL while updating pages/week.md in bot_files.
+	// Leave Turn 2's collect failed / end_files NULL while updating pages/week.md in bot_files.
 	f.exec(`UPDATE bot_turns SET end_files = NULL, collected_at = $2 WHERE id = $1`, m2.TurnID, f.clock.Now())
 	if _, err := f.s.PutFile(f.ctx, f.ann, owner, b.ID, "pages/week.md", "v2 week", ""); err != nil {
 		t.Fatal(err)
@@ -405,8 +405,8 @@ func TestContinuingSessionAwayNoteGoalsRosterAndNeverFalselyDeleted(t *testing.T
 		t.Fatal(err)
 	}
 
-	// Turn 3 after >1 hour (2h 15m later): awayNote MUST appear (Z1), core vs non-core split (Z3),
-	// and pages/week.md with NULL end_files is "changed", NEVER "deleted" (Z4a).
+	// Turn 3 after >1 hour (2h 15m later): awayNote MUST appear, core vs non-core split,
+	// and pages/week.md with NULL end_files is "changed", NEVER "deleted".
 	f.clock.Add(2*time.Hour + 15*time.Minute)
 	m3, err := f.s.PostMessage(f.ctx, f.ann, owner, b.ID, "", "Back after lunch")
 	if err != nil {
@@ -415,18 +415,18 @@ func TestContinuingSessionAwayNoteGoalsRosterAndNeverFalselyDeleted(t *testing.T
 	f.pass()
 	_, a3 := f.turnStartArgs(t, m3.TurnID)
 	if !strings.Contains(a3.TurnPrompt, "since your last turn") || !strings.Contains(a3.TurnPrompt, "check it again before relying on it") {
-		t.Errorf("Z1: TurnPrompt missing awayNote after >1h:\n%s", a3.TurnPrompt)
+		t.Errorf("TurnPrompt missing awayNote after >1h:\n%s", a3.TurnPrompt)
 	}
 	if !strings.Contains(a3.TurnPrompt, "## Updated core files (read these first)") ||
 		!strings.Contains(a3.TurnPrompt, "`SOUL.md` (changed)") {
-		t.Errorf("Z3: TurnPrompt missing core read-first section:\n%s", a3.TurnPrompt)
+		t.Errorf("TurnPrompt missing core read-first section:\n%s", a3.TurnPrompt)
 	}
 	if !strings.Contains(a3.TurnPrompt, "## Other changed bot files (read only if needed)") ||
 		!strings.Contains(a3.TurnPrompt, "`pages/week.md` (changed)") {
-		t.Errorf("Z3/Z4a: TurnPrompt missing non-core changed section for pages/week.md:\n%s", a3.TurnPrompt)
+		t.Errorf("TurnPrompt missing non-core changed section for pages/week.md:\n%s", a3.TurnPrompt)
 	}
 	if strings.Contains(a3.TurnPrompt, "(deleted)") {
-		t.Errorf("Z4a: existing file falsely reported as deleted when end_files was NULL:\n%s", a3.TurnPrompt)
+		t.Errorf("existing file falsely reported as deleted when end_files was NULL:\n%s", a3.TurnPrompt)
 	}
 }
 
@@ -479,7 +479,7 @@ func TestOmittedFileDueToAttachmentBudgetNeverReportedDeleted(t *testing.T) {
 		}
 	}
 	if strings.Contains(a2.TurnPrompt, "pages/z-large.md") || strings.Contains(a2.TurnPrompt, "(deleted)") {
-		t.Errorf("Z4b: budget-omitted file was falsely reported as deleted:\n%s", a2.TurnPrompt)
+		t.Errorf("budget-omitted file was falsely reported as deleted:\n%s", a2.TurnPrompt)
 	}
 }
 
@@ -532,22 +532,22 @@ func TestContinuingEmptyGoalsAttachmentResolutionAndNeutralization(t *testing.T)
 	f.pass()
 	c2, a2 := f.turnStartArgs(t, m2.TurnID)
 
-	// B1: Continuing turn explicitly reports no open goals ("None.").
+	// Continuing turn explicitly reports no open goals ("None.").
 	if !strings.Contains(a2.TurnPrompt, "### Your current open goals (avoid creating duplicates)\n\nNone.") {
-		t.Errorf("B1: continuing TurnPrompt should explicitly report empty open goals:\n%s", a2.TurnPrompt)
+		t.Errorf("continuing TurnPrompt should explicitly report empty open goals:\n%s", a2.TurnPrompt)
 	}
-	// B2: Both TurnPrompt and Prompt (fallback/new-session) resolved the attachment to a file path.
+	// Both TurnPrompt and Prompt (fallback/new-session) resolved the attachment to a file path.
 	if len(a2.Attachments) != 1 || a2.Attachments[0].ID != attID {
-		t.Fatalf("B2: expected 1 resolved attachment %s, got %+v", attID, a2.Attachments)
+		t.Fatalf("expected 1 resolved attachment %s, got %+v", attID, a2.Attachments)
 	}
 	wantPath := a2.Attachments[0].Path()
 	if !strings.Contains(a2.TurnPrompt, wantPath) || strings.Contains(a2.TurnPrompt, attRef) {
-		t.Errorf("B2: TurnPrompt did not resolve attachment:\n%s", a2.TurnPrompt)
+		t.Errorf("TurnPrompt did not resolve attachment:\n%s", a2.TurnPrompt)
 	}
 	turnMarker := "--- Turn " + m2.TurnID + " ("
 	idx := strings.LastIndex(a2.Prompt, turnMarker)
 	if idx < 0 || !strings.Contains(a2.Prompt[idx:], wantPath) || strings.Contains(a2.Prompt[idx:], attRef) {
-		t.Errorf("B2: Prompt turn section did not resolve attachment:\n%s", a2.Prompt)
+		t.Errorf("Prompt turn section did not resolve attachment:\n%s", a2.Prompt)
 	}
 
 	f.finish(c2, hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-bot", AgentID: "agent-b1", Reused: true}, "")
@@ -558,7 +558,7 @@ func TestContinuingEmptyGoalsAttachmentResolutionAndNeutralization(t *testing.T)
 	f.pass()
 	f.collectAll(t)
 
-	// B2 (new session after rules change): attachment still resolves in Prompt.
+	// A new session after a rules change: the attachment still resolves in Prompt.
 	f.exec(`UPDATE bot_turns SET prompt_rules_hash = 'oldruleshash0000' WHERE id = $1`, m2.TurnID)
 	m3, err := f.s.PostMessage(f.ctx, f.ann, owner, b.ID, "", "After deploy "+attRef)
 	if err != nil {
@@ -571,7 +571,7 @@ func TestContinuingEmptyGoalsAttachmentResolutionAndNeutralization(t *testing.T)
 	}
 	idx3 := strings.LastIndex(a3.Prompt, "--- Turn "+m3.TurnID+" (")
 	if idx3 < 0 || !strings.Contains(a3.Prompt[idx3:], wantPath) || strings.Contains(a3.Prompt[idx3:], attRef) {
-		t.Errorf("B2: new-session Prompt after rules change did not resolve attachment:\n%s", a3.Prompt)
+		t.Errorf("new-session Prompt after rules change did not resolve attachment:\n%s", a3.Prompt)
 	}
 	f.finish(c3, hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-bot", AgentID: "agent-b2"}, "")
 	f.agent("agent-b2", "idle", 1, "OK.")
@@ -581,7 +581,7 @@ func TestContinuingEmptyGoalsAttachmentResolutionAndNeutralization(t *testing.T)
 	f.pass()
 	f.collectAll(t)
 
-	// B3: Unavailable [attachment:...] in a paused goal's progress or a roster bot's role must not
+	// Unavailable [attachment:...] in a paused goal's progress or a roster bot's role must not
 	// block an unrelated chat turn or trigger attachment resolution.
 	g2, err := f.s.CreateGoal(f.ctx, f.ann, owner, b.ID, CreateGoalInput{
 		Title: "Paused goal", Objective: "Wait", Criteria: "Done",
@@ -602,12 +602,12 @@ func TestContinuingEmptyGoalsAttachmentResolutionAndNeutralization(t *testing.T)
 	f.pass()
 	_, a4 := f.turnStartArgs(t, m4.TurnID)
 	if len(a4.Attachments) != 0 {
-		t.Errorf("B3: unrelated turn resolved unexpected attachments: %+v", a4.Attachments)
+		t.Errorf("unrelated turn resolved unexpected attachments: %+v", a4.Attachments)
 	}
 	if strings.Contains(a4.TurnPrompt, badGoalRef) || strings.Contains(a4.TurnPrompt, badRosterRef) {
-		t.Errorf("B3: TurnPrompt kept raw [attachment:...] in goal/roster:\n%s", a4.TurnPrompt)
+		t.Errorf("TurnPrompt kept raw [attachment:...] in goal/roster:\n%s", a4.TurnPrompt)
 	}
 	if !strings.Contains(a4.TurnPrompt, "[attachment, not sent again:") {
-		t.Errorf("B3: TurnPrompt missing neutralized attachment note:\n%s", a4.TurnPrompt)
+		t.Errorf("TurnPrompt missing neutralized attachment note:\n%s", a4.TurnPrompt)
 	}
 }
