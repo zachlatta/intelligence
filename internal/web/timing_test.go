@@ -212,3 +212,45 @@ func TestMCPRequestsAreTimedAsTheirAccount(t *testing.T) {
 		t.Fatalf("MCP request row = %+v, want account %d (all rows %+v)", mcp, h.acct.ID, rows)
 	}
 }
+
+// A page that failed to draw is one line of the server's log, whatever it sends.
+func TestPageErrorReport(t *testing.T) {
+	t.Parallel()
+	h, _ := timedServer(t)
+	good := `{"message":"TypeError: x is undefined","component":"NeedsYou < Roster","version":"v1"}`
+	for _, tc := range []struct {
+		name string
+		h    http.Handler
+		body string
+		want int
+	}{
+		{"good", h, good, http.StatusNoContent},
+		{"signed out", anon(h), good, http.StatusUnauthorized},
+		{"no message", h, `{"component":"NeedsYou"}`, http.StatusBadRequest},
+		{"long", h, `{"message":"` + strings.Repeat("a", 1001) + `"}`, http.StatusBadRequest},
+	} {
+		if res := call(t, tc.h, http.MethodPost, "/api/page-errors", tc.body, sameOriginFetch); res.Code != tc.want {
+			t.Errorf("%s: %d %s, want %d", tc.name, res.Code, res.Body, tc.want)
+		}
+	}
+	got := pageErrorLine(pageErrorReport{Message: "a\nb", Component: "NeedsYou", Version: "v1"}, 7, "v2")
+	if want := `page error: account=7 message="a\nb" component="NeedsYou" page_version="v1" server_version="v2"`; got != want {
+		t.Errorf("logged %s, want %s", got, want)
+	}
+}
+
+// No signed-in page is kept by the browser, and the first one drops those kept before, alone.
+func TestPagesAreNotKept(t *testing.T) {
+	t.Parallel()
+	h, _ := timedServer(t)
+	for _, path := range []string{"/bots", "/workflows", "/hosts"} {
+		first := get(t, h, path, nil)
+		if first.Code != http.StatusOK || first.Header().Get("Cache-Control") != "no-store" || first.Header().Get("Clear-Site-Data") != `"cache"` {
+			t.Errorf("%s: %d %v", path, first.Code, first.Header())
+		}
+		again := get(t, h, path, map[string]string{"Cookie": h.cookie.Name + "=" + h.cookie.Value + "; " + pagesDroppedCookie + "=1"})
+		if again.Code != http.StatusOK || again.Header().Get("Cache-Control") != "no-store" || again.Header().Get("Clear-Site-Data") != "" {
+			t.Errorf("%s again: %d %v", path, again.Code, again.Header())
+		}
+	}
+}

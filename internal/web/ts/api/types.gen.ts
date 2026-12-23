@@ -33,6 +33,12 @@ export interface MarkWhatsNewSeenRequest {
   ids: string[];
 }
 
+export interface PageErrorReport {
+  message: string;
+  component: string;
+  version: string;
+}
+
 export interface PageLoadReport {
   path: string;
   navigationType: string;

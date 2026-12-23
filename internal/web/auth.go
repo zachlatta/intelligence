@@ -19,6 +19,9 @@ import (
 // sessionCookie holds a signed-in browser's session token (accounts.Store.StartSession).
 const sessionCookie = "intelligence_session"
 
+// pagesDroppedCookie says that a browser has dropped the pages it kept in its HTTP cache (page).
+const pagesDroppedCookie = "intelligence_pages"
+
 // viewer is who a request is from: a signed-in account, and what it reads through. Everything
 // it reads goes through its own Postgres role, so it sees only its own rows.
 type viewer struct {
@@ -103,10 +106,17 @@ func (a *app) page(h func(v viewer) http.HandlerFunc) http.HandlerFunc {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		// A page the browser kept would be shown on going back however old it is, with the scripts of
+		// today. So none is kept, and those kept from before this was sent are dropped, once.
+		w.Header().Set("Cache-Control", "no-store")
+		if _, err := r.Cookie(pagesDroppedCookie); err != nil {
+			w.Header().Set("Clear-Site-Data", `"cache"`)
+			http.SetCookie(w, &http.Cookie{Name: pagesDroppedCookie, Value: "1", Path: "/", MaxAge: 400 * 24 * 60 * 60,
+				HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode})
+		}
 		if v.legacyCookie != nil {
 			// A direct visit can still carry an old Strict cookie. Reissue it
 			// with the original expiry so subsequent external links work.
-			w.Header().Set("Cache-Control", "no-store")
 			http.SetCookie(w, v.legacyCookie)
 		}
 		h(v)(w, r)

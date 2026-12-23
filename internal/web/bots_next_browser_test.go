@@ -9,6 +9,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -38,6 +40,7 @@ type botsNextDemo struct {
 	mu          sync.Mutex // the transcript, and one control call at a time
 	agents      int
 	down        atomic.Bool
+	oldPages    atomic.Bool  // Bots pages are what an older version sent (oldPage)
 	slow        atomic.Int64 // ms each posted message waits before it is handled
 	refuse      atomic.Int64 // posted messages to answer 400, refused
 	unavailable atomic.Int64 // posted messages to answer 503, server restarting
@@ -146,7 +149,47 @@ func (demo *botsNextDemo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			panic(http.ErrAbortHandler)
 		}
 	}
+	if demo.oldPages.Load() && r.Method == http.MethodGet && (r.URL.Path == "/bots" || strings.HasPrefix(r.URL.Path, "/bots/")) {
+		demo.oldPage(w, r)
+		return
+	}
 	anon(demo.h).ServeHTTP(w, r)
+}
+
+var bootScript = regexp.MustCompile(`(<script type="application/json" id="bots-next-data">)(.*?)(</script>)`)
+
+// oldPage answers with a Bots page as a version before most of its data sent it: its data has only
+// the version and the bots, without what a bot's row got later, and a browser may keep the page.
+func (demo *botsNextDemo) oldPage(w http.ResponseWriter, r *http.Request) {
+	rec := httptest.NewRecorder()
+	anon(demo.h).ServeHTTP(rec, r)
+	page := bootScript.ReplaceAllFunc(rec.Body.Bytes(), func(m []byte) []byte {
+		parts := bootScript.FindSubmatch(m)
+		var boot struct {
+			Version string `json:"version"`
+			Roster  struct {
+				Bots []map[string]any `json:"bots"`
+			} `json:"roster"`
+		}
+		if err := json.Unmarshal(parts[2], &boot); err != nil {
+			return []byte(err.Error())
+		}
+		boot.Version = "older"
+		for _, b := range boot.Roster.Bots {
+			for _, later := range []string{"waiting", "waitingGoals", "openGoals", "sender", "fromOwner"} {
+				delete(b, later)
+			}
+		}
+		data, err := json.Marshal(boot)
+		if err != nil {
+			return []byte(err.Error())
+		}
+		return slices.Concat(parts[1], data, parts[3])
+	})
+	w.Header().Set("Content-Type", rec.Header().Get("Content-Type"))
+	w.Header().Set("X-Intelligence-App", "1")
+	w.WriteHeader(rec.Code)
+	_, _ = w.Write(page)
 }
 
 // asHost posts body to path with the host's key, as the intelligence CLI does.
@@ -188,6 +231,9 @@ func (demo *botsNextDemo) control(ctx context.Context, action string, v func(str
 		return "", nil
 	case "up":
 		demo.down.Store(false)
+		return "", nil
+	case "oldpages": // whether Bots pages are an older version's
+		demo.oldPages.Store(v("on") != "")
 		return "", nil
 	case "posts": // how the next posted messages fare
 		demo.slow.Store(number("slow"))
@@ -285,7 +331,7 @@ func TestBotsNextBrowser(t *testing.T) {
 	} else if skipped {
 		t.Skip(reason)
 	}
-	for _, part := range []string{"sending", "streaming", "switching", "scrolling", "phone", "workspace", "creating", "reconnecting", "details", "reading", "tabs", "starts", "threads", "reply", "contrast", "addresses", "waiting", "questions", "unread", "senders", "older", "folds", "thousand", "following", "needs", "needs_fold", "offline", "search"} {
+	for _, part := range []string{"sending", "streaming", "switching", "scrolling", "phone", "workspace", "creating", "reconnecting", "details", "reading", "tabs", "starts", "threads", "reply", "contrast", "addresses", "waiting", "questions", "unread", "senders", "older", "folds", "thousand", "following", "needs", "needs_fold", "offline", "search", "stored", "dropped", "broken"} {
 		t.Run(part, func(t *testing.T) {
 			t.Parallel()
 			demo := newBotsNextDemo(t)

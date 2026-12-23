@@ -21,6 +21,7 @@ import { followBotsBadge } from "../lib/navbadges";
 import { clearOfflineData, subscribeOfflineClear } from "../lib/offline_clear";
 import { applyEvent, emptyThread, hasNewer, hasOlder, lastMessageId, openAt, openEnd, threadCancelTarget, waitingHere, withNewer, withOlder, withWindow, type OutMessage, type ThreadState } from "./chatstate";
 import { uploadBlob } from "./attachments";
+import { completeBoot } from "./boot";
 import type { Need } from "./needs";
 import { browserStore, Drafts, ScrollPlaces, type Draft, type KeyValue } from "./memory";
 import { OfflineCache, warmOfflineShell, type OfflineSnapshot } from "./offline_cache";
@@ -95,6 +96,7 @@ export interface EngineDeps {
   locks?: Locks;
   fileStore?: OutboxFileStore;
   offlineSnapshot?: OfflineSnapshot;
+  stale?: boolean; // the page is of an older version: boot has defaults for what it lacked (boot.ts)
 }
 
 /** asks is what a thread's waiting goals ask: another question makes it another string. */
@@ -139,11 +141,12 @@ export class Engine {
   boot: BotsNextBoot;
 
   private readonly tab: Tab;
-  private readonly bots: Set<string>; // the signed-in account's, when the page loaded
+  private bots: Set<string>; // the signed-in account's, when the page loaded
   private readonly cache: OfflineCache;
-  private readonly accountId: string;
+  private accountId: string;
   private streamDown: boolean;
   private needsBootHydration: boolean;
+  private stale: boolean; // its bots are not known to be all, so no words are dropped for want of theirs
   private roster: Live | null = null;
   private chat: Chat | null = null;
   private linkedTo = 0; // the message the address names, once gone to
@@ -166,9 +169,10 @@ export class Engine {
     const session = deps.session ?? browserStore(() => sessionStorage);
     this.tab = new Tab(local, session, deps.locks);
     this.cache = new OfflineCache(local);
-    this.accountId = deps.boot.account ?? deps.offlineSnapshot?.accountId ?? "";
+    this.accountId = deps.boot.account || deps.offlineSnapshot?.accountId || "";
     this.streamDown = Boolean(deps.offlineSnapshot);
-    this.needsBootHydration = Boolean(deps.offlineSnapshot);
+    this.stale = Boolean(deps.stale);
+    this.needsBootHydration = Boolean(deps.offlineSnapshot) || this.stale;
     this.drafts = new Drafts(
       this.tab.entries<Draft>("draft"),
       () => this.say("Storage is full — your draft is not saved on this device if you close the app.", true),
@@ -184,8 +188,7 @@ export class Engine {
       storageFull: () => this.say("Storage is full — this message is not saved on this device if you close the app.", true),
     });
     this.bots = new Set(deps.boot.roster.bots.map((b) => b.id));
-    this.outbox.keepBots(this.bots);
-    this.drafts.keepBots(this.bots);
+    if (!this.stale) this.keepBots();
     if (!deps.offlineSnapshot && this.accountId) {
       // Wipe any other account's cached chats immediately, then schedule the new roster write on idle.
       this.cache.ensureAccount(this.accountId);
@@ -262,7 +265,7 @@ export class Engine {
     const watch = setInterval(() => this.checkAlive(), this.boot.pingMs);
     this.cleanups.push(() => clearInterval(watch));
     this.routed();
-    void this.adopt().catch(() => {}); // it stays where it is, for the next tab
+    if (!this.stale) void this.adopt().catch(() => {}); // it stays where it is, for the next tab
   }
 
   /** asked goes where sw.js says a tapped notification leads, and answers once there; it cannot to a bot it does not know. */
@@ -287,6 +290,12 @@ export class Engine {
       }
     }
     e.ports[0]?.postMessage(true);
+  }
+
+  /** keepBots drops what was written to bots the signed-in account does not have. */
+  private keepBots(): void {
+    this.outbox.keepBots(this.bots);
+    this.drafts.keepBots(this.bots);
   }
 
   /** adopt takes over what tabs that are closed had not sent, and the drafts in them. */
@@ -683,7 +692,7 @@ export class Engine {
     this.offlineTimer ??= setTimeout(() => this.store.set({ offline: true }), OFFLINE_AFTER_MS);
   }
 
-  /** hydrateBoot fetches full boot config (presets, dictation) after an offline-opened app reconnects. */
+  /** hydrateBoot fetches full boot config (presets, dictation) once an app opened offline, or from an older page, is connected. */
   private async hydrateBoot(): Promise<void> {
     this.needsBootHydration = false;
     try {
@@ -704,8 +713,19 @@ export class Engine {
         this.needsBootHydration = true;
         return;
       }
-      const next = JSON.parse(raw) as BotsNextBoot;
+      const { boot: next, complete } = completeBoot(JSON.parse(raw));
       this.boot = { ...this.boot, version: next.version, account: next.account, presets: next.presets, dictation: next.dictation, pingMs: next.pingMs };
+      if (this.stale && complete) {
+        this.stale = false;
+        this.bots = new Set(next.roster.bots.map((b) => b.id));
+        this.keepBots();
+        this.accountId ||= next.account ?? "";
+        if (this.accountId) {
+          this.cache.ensureAccount(this.accountId);
+          this.cache.scheduleRoster(this.accountId, this.store.get().roster);
+        }
+        void this.adopt().catch(() => {});
+      }
       this.store.set({ bootRev: this.store.get().bootRev + 1 });
       if (next.dictation && !window.dictation && !document.querySelector('script[src="/dictation.js"]')) {
         const script = document.createElement("script");

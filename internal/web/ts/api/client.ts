@@ -4,6 +4,7 @@
 import { clearOfflineData } from "../lib/offline_clear";
 import type {
   MarkWhatsNewSeenRequest,
+  PageErrorReport,
   PageLoadReport,
   ResolveLoginIncidentRequest,
   SavePushSubscriptionRequest,
@@ -161,6 +162,13 @@ export async function markWhatsNewSeen(ids: string[]): Promise<void> {
 
 export async function reportPageLoad(report: PageLoadReport): Promise<void> {
   await fetchJSON<void, PageLoadReport>("POST", "/api/page-loads", report, {
+    keepalive: true,
+    credentials: "same-origin",
+  });
+}
+
+export async function reportPageError(report: PageErrorReport): Promise<void> {
+  await fetchJSON<void, PageErrorReport>("POST", "/api/page-errors", report, {
     keepalive: true,
     credentials: "same-origin",
   });

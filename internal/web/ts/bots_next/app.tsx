@@ -4,10 +4,16 @@ import { useEffect, type ReactNode } from "react";
 import { ChatPane } from "./chat";
 import { Engine } from "./engine";
 import { NewBot } from "./forms";
+import { NeedsYou } from "./needsyou";
 import { Reader } from "./reader";
 import { Roster, Welcome } from "./roster";
 import { cx, EngineContext, Link, useApp, useEngine } from "./ui";
 import { Workspace } from "./workspace";
+
+// The bundle's names are short ones: these are what an error report (guard.tsx) says it failed in.
+for (const [name, part] of Object.entries({ Layout, Roster, NeedsYou, ChatPane, Reader, Workspace, NewBot })) {
+  Object.defineProperty(part, "name", { value: name });
+}
 
 export function App({ engine }: { engine: Engine }): ReactNode {
   return <EngineContext value={engine}><Layout /></EngineContext>;

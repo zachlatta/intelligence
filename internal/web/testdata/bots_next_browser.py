@@ -2847,6 +2847,180 @@ def search(browser):
         app.done()
 
 
+PHONE = {"viewport": {"width": 412, "height": 915}, "has_touch": True, "is_mobile": True}
+BOOT = "() => JSON.parse(document.getElementById('bots-next-data').textContent)"
+# the message at the top of what is read, and where it is
+AT = """() => {
+    const b = document.querySelector('section[data-shown] [data-chat]'), top = b.getBoundingClientRect().top;
+    const el = [...b.querySelectorAll('article')].find(a => a.getBoundingClientRect().bottom > top + 1);
+    return [el.dataset.key, Math.round(el.getBoundingClientRect().top - top)];
+}"""
+
+
+def store_old(app, path):
+    """The browser keeps an older version's page of path."""
+    control("oldpages", on=1)
+    app.page.goto(base + path)
+    control("oldpages")
+
+
+def stored(browser):
+    """Going back to a page that the browser kept from an older version shows the chat, where it was left."""
+    chief = main_thread("chief")
+    side = api("POST", "/api/bots/chief/threads", {"title": "Side plan"})["id"]
+    # a card in each thread
+    control("sql", q=f"""INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
+        SELECT account_id, bot_id, id, 'bot', 'bot', 'seed', 'Side answer ' || n || E'\n\nMore\n\nwords', now() - interval '1 hour' + n * interval '1 second' FROM bot_threads, generate_series(1, 30) n WHERE id = '{side}'""")
+    control("sql", q=f"""INSERT INTO bot_mcp_app_invocations (account_id, bot_id, thread_id, message_id, server, resource_uri, tool_name, tool_result)
+        SELECT m.account_id, m.bot_id, m.thread_id, m.id, i.server, i.resource_uri, i.tool_name, i.tool_result
+        FROM bot_mcp_app_invocations i, bot_messages m WHERE m.id IN (SELECT max(id) FROM bot_messages WHERE thread_id IN ('{chief}', '{side}') GROUP BY thread_id)""")
+    control("propose", bot="chief", summary="Tidy the example shelf")
+    api("POST", "/api/bots/chief/read")
+    named = sql(f"SELECT id FROM bot_messages WHERE thread_id = '{chief}' AND body = 'Question 21'")[0][0]
+    for path in ["/bots/chief", f"/bots/chief?thread={side}", f"/bots/chief?message={named}", "/bots"]:
+        # its old copies were dropped before (the part "dropped"), and yet it has one
+        app = App(browser, wait=False, **PHONE)
+        app.ctx.add_cookies([{"name": "intelligence_pages", "value": "1", "url": base}])
+        store_old(app, path)
+        # in the app a chat's address is only set, so the copy stays as old as it is
+        if path != ROOT:
+            app.page.goto(base + ROOT)
+        expect(app.page.locator("[data-roster] li[data-need]")).not_to_have_count(0)
+        at = None
+        if path != ROOT:
+            app.page.evaluate("path => navigator.serviceWorker.dispatchEvent(new MessageEvent('message', { data: { type: 'open', path } }))", path)
+            if "message=" in path:
+                expect(app.row("Question 21")).to_be_in_viewport()
+            else:
+                expect(app.rows).not_to_have_count(0)
+                expect(app.chat.locator("iframe.mcp-app-frame")).not_to_have_count(0)
+                app.page.wait_for_timeout(500)
+                app.scroller("b => b.scrollBy(0, -900)")
+            app.page.wait_for_timeout(500)
+            at = app.page.evaluate(AT)
+        app.page.goto(base + "/workflows")
+        app.errors.clear()
+        app.page.go_back()
+        check("needs" not in app.page.evaluate(BOOT), f"{path}: the page is not the stored one")
+        app.page.evaluate("window.samePage = true")
+        app.page.wait_for_timeout(300)
+        shown = app.page.locator("#bots-next").evaluate("el => el.childElementCount")
+        check(shown and not app.errors, f"{path}: after going back the app shows {shown} elements, and failed with {app.errors}")
+        if path == ROOT:
+            expect(app.page.locator("[data-roster] li[data-need]")).not_to_have_count(0)
+            expect(app.roster("scout")).to_be_visible()
+            # what the old page lacks was fetched
+            app.page.get_by_role("button", name="New bot").first.click()
+            expect(app.page.get_by_role("dialog", name="New bot").get_by_text("Chief of staff").first).to_be_attached()
+        else:
+            expect(app.rows).not_to_have_count(0)
+            if "message=" in path:
+                expect(app.row("Question 21")).to_be_in_viewport()
+            else:
+                expect(app.chat.locator("iframe.mcp-app-frame")).not_to_have_count(0)
+                eventually(lambda: app.page.evaluate(AT)[0] == at[0] and abs(app.page.evaluate(AT)[1] - at[1]) <= 2, f"{path}: back where it was left, {at}")
+            expect(app.box).to_be_visible()
+        app.done()
+
+
+def dropped(browser):
+    """The first page after the deploy drops the pages the browser kept, once, and nothing else it keeps."""
+    app = App(browser, wait=False, **PHONE)
+    store_old(app, "/bots/chief")
+    app.page.evaluate("() => navigator.serviceWorker.ready.then(() => true)")
+    store_old(app, "/bots/chief")
+    app.page.evaluate("""async () => {
+        localStorage.setItem('kept', '1'); sessionStorage.setItem('kept', '1');
+        await (await caches.open('kept')).put('/kept', new Response('1'));
+        await new Promise(done => { const r = indexedDB.open('kept'); r.onsuccess = () => { r.result.close(); done(); }; });
+    }""")
+    app.ctx.add_cookies([{"name": "kept", "value": "1", "url": base}])
+    # the app has fetched a page of today for what the old one lacked, which drops them too
+    app.page.goto("about:blank")
+    app.ctx.clear_cookies(name="intelligence_pages")
+    first = app.page.goto(base + "/workflows")
+    check(first.from_service_worker, "the first page did not come through the service worker, as on the phone")
+    app.page.evaluate("history.go(-2)")
+    app.page.wait_for_url(base + "/bots/chief")
+    check("needs" in app.page.evaluate(BOOT), "the old copy was shown")
+    expect(app.rows).not_to_have_count(0)
+    kept = app.page.evaluate("""async () => [localStorage.getItem('kept'), sessionStorage.getItem('kept'), Boolean(await caches.match('/kept')),
+        (await indexedDB.databases()).some(d => d.name === 'kept'), Boolean((await navigator.serviceWorker.getRegistration())?.active)]""")
+    check(kept == ["1", "1", True, True, True], f"it dropped more than the cache: {kept}")
+    names = {c["name"] for c in app.ctx.cookies()}
+    check({"kept", cookie_name, "intelligence_pages"} <= names, f"cookies left: {names}")
+
+    # offline, the app still opens, and a message written there is sent later, also after going back
+    app.page.goto(base + "/bots/chief")
+    expect(app.rows).not_to_have_count(0)
+    eventually(lambda: app.page.evaluate("() => caches.match('/bots_next.js').then(Boolean)"), "shell assets cached")
+    app.ctx.set_offline(True)
+    app.box.fill("Written on the lift")
+    app.box.press("Control+Enter")
+    expect(app.row("Written on the lift").locator("[data-out=waiting]")).to_be_visible()
+    app.page.goto(base + "/bots")
+    expect(app.page.locator("[data-roster] [data-offline-banner]")).to_be_visible()
+    app.page.go_back()
+    expect(app.row("Written on the lift").locator("[data-out=waiting]")).to_be_visible()
+    app.ctx.set_offline(False)
+    eventually(lambda: int(sql("SELECT count(*) FROM bot_messages WHERE body = 'Written on the lift'")[0][0]) == 1, "the offline message is sent once", 20)
+    app.ctx.close()
+
+
+def broken(browser):
+    """An app that fails to draw says so with a Reload button, tries again once, and reports it without what it was drawing."""
+    app = App(browser, wait=False, **PHONE)
+    reports = []
+    app.page.on("request", lambda r: reports.append(r.post_data_json) if r.url.endswith("/api/page-errors") else None)
+    # what needs the reader cannot be read, for the first ms from when it is first drawn
+    app.page.add_init_script("""(() => {
+        const ms = Number(sessionStorage.getItem('broken') || 0), parse = JSON.parse;
+        let first = 0;
+        JSON.parse = (text, ...rest) => {
+            const v = parse(text, ...rest);
+            if (!v || !Array.isArray(v.items) || !('recent' in v)) return v;
+            const items = v.items;
+            return { ...v, get items() {
+                first ||= performance.now();
+                if (performance.now() - first < ms) throw new TypeError('No such thing as "the example secret" here');
+                return items;
+            } };
+        };
+    })()""")
+    line = app.page.locator("[data-broken]")
+
+    def reported(n):
+        app.page.wait_for_timeout(50)  # hears of requests
+        return len(reports) >= n
+
+    # it passes: drawn again by itself, on the same page
+    app.page.evaluate("sessionStorage.setItem('broken', '300')")
+    app.page.goto(base + "/bots/chief")
+    app.page.evaluate("window.samePage = true")
+    eventually(lambda: reported(1), "a report")
+    expect(app.rows).not_to_have_count(0)
+    expect(line).to_have_count(0)
+    check(app.page.evaluate("window.samePage === true"), "it was loaded again")
+    check(len(reports) == 1, f"{reports}")
+    check("NeedsYou" in reports[0]["component"], f"which component? {reports}")
+
+    # it does not: one line, not an empty page, and Reload once it can work
+    reports.clear()
+    app.page.evaluate("sessionStorage.setItem('broken', '1e9')")
+    app.page.goto(base + "/bots/chief")
+    expect(line).to_be_visible()
+    eventually(lambda: reported(2), "a report of each try")
+    app.page.wait_for_timeout(2500)
+    check(len(reports) == 2, f"it did not stop trying: {len(reports)}")
+    expect(line).to_contain_text("Bots could not be shown")
+    check("example secret" not in json.dumps(reports), f"the report has what was drawn: {reports}")
+    app.page.evaluate("sessionStorage.removeItem('broken')")
+    line.get_by_role("button", name="Reload").click()
+    expect(app.rows).not_to_have_count(0)
+    expect(line).to_have_count(0)
+    app.ctx.close()
+
+
 with sync_playwright() as p:
     exe = cached_chromium()
     args = ["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"]

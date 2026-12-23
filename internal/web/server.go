@@ -449,6 +449,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	mux.HandleFunc("GET /localtime.js", localTimeScript)
 	mux.HandleFunc("GET /pageload.js", pageLoadScript)
 	mux.HandleFunc("POST /api/page-loads", a.write(a.recordPageLoad))
+	mux.HandleFunc("POST /api/page-errors", a.write(a.recordPageError))
 	mux.HandleFunc("GET /whats-new/media/{name}", whatsNewMedia())
 	mux.HandleFunc("GET /whats-new", a.page(func(v viewer) http.HandlerFunc { return whatsNewPage(cfg, v) }))
 	mux.HandleFunc("POST /api/whats-new/seen", a.write(a.markWhatsNewSeen))

@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	_ "embed"
+	"fmt"
 	"log"
 	"math"
 	"net/http"
@@ -161,4 +162,33 @@ func (a *app) recordPageLoad(v viewer) http.HandlerFunc {
 		}
 		w.WriteHeader(http.StatusNoContent)
 	}
+}
+
+// pageErrorReport is a page that failed to draw: what the error says without what it quotes (the
+// browser cuts that: ts/bots_next/guard.tsx), the components it failed in, and the page's version.
+type pageErrorReport struct {
+	Message   string `json:"message"`
+	Component string `json:"component"`
+	Version   string `json:"version"`
+}
+
+// recordPageError writes a page's failure to the server's log (POST /api/page-errors).
+func (a *app) recordPageError(v viewer) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var p pageErrorReport
+		if !decode(w, r, &p) {
+			return
+		}
+		if p.Message == "" || max(len(p.Message), len(p.Component), len(p.Version)) > 1000 {
+			http.Error(w, "message is required, and each field is at most 1000 bytes", http.StatusBadRequest)
+			return
+		}
+		log.Print(pageErrorLine(p, v.acct.ID, a.cfg.Version))
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+// The fields are quoted, so that nothing a browser sends can add or forge a line of the log.
+func pageErrorLine(p pageErrorReport, account int64, server string) string {
+	return fmt.Sprintf("page error: account=%d message=%q component=%q page_version=%q server_version=%q", account, p.Message, p.Component, p.Version, server)
 }

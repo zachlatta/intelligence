@@ -5916,6 +5916,11 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
     `X-Intelligence-App` header), or, if a copy is saved, after 4 s without an answer. The copy
     is one account's, is dropped first when storage is full, and is deleted on sign-out or a 401
     (`ts/lib/offline_clear.ts`); drafts and unsent messages stay.
+  - The page's data can be older than the script. What it lacks gets a default
+    (`ts/bots_next/boot.ts`), and the app fetches the rest from `/bots` once connected, as it does
+    after an offline start.
+  - If the app fails to draw, it says so in one line with a Reload button, draws again by itself once
+    after a second, and reports each failure (`ts/bots_next/guard.tsx`, `POST /api/page-errors`).
   - Message and page HTML is only what the server rendered; a living page's comes in a `<template>`
     in its own address.
 - Its theme is darker and higher in contrast than the rest of Intelligence's, on the Bots pages
@@ -7090,6 +7095,13 @@ origin (another site's request is refused with 403), and those with a body must 
   never the path itself. `navigationType` is `navigate`, `reload`, `back_forward` or `prerender`;
   timings are milliseconds, 0 or more, clamped to ten minutes; 400 for anything else, an unknown
   field or a body over 8 KiB.
+- `POST /api/page-errors` with `{"message", "component", "version"}`: writes a page that failed to
+  draw to the server's log as one line, `page error: …` (204). The browser cuts the message at the
+  first thing it quotes, so it holds no chat text. 400 without a message or for a field over 1,000 bytes.
+- Signed-in pages are sent with `Cache-Control: no-store`, so going back always asks the server and
+  never shows an older version's page. The first page a browser gets also has
+  `Clear-Site-Data: "cache"`, which drops the pages it kept before, and sets the cookie
+  `intelligence_pages`, so that is once. Storage, cookies and the service worker's own copies stay.
 - `GET /localtime.js`: loaded by every page with its stylesheet. Pages show every time in the
   reader's own time zone and locale: the server writes each as an instant
   (`<time datetime="<RFC 3339, UTC>" data-format="…">`, with the time in UTC as its text for a

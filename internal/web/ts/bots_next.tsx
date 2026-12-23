@@ -4,20 +4,43 @@
 import { createRoot } from "react-dom/client";
 import type { BotsNextBoot } from "./api/types.gen";
 import { App } from "./bots_next/app";
+import { completeBoot } from "./bots_next/boot";
 import { Engine } from "./bots_next/engine";
+import { Failed, Guard } from "./bots_next/guard";
 import { browserStore } from "./bots_next/memory";
 import { OfflineCache, setOfflineCopyMarker } from "./bots_next/offline_cache";
 import { followTop, followViewport } from "./bots_next/viewport";
 
 const root = document.getElementById("bots-next");
-const data = document.getElementById("bots-next-data")?.textContent;
-if (root && data) {
-  const engine = new Engine({ boot: JSON.parse(data) as BotsNextBoot });
-  followViewport();
-  followTop(root);
-  engine.start();
-  createRoot(root).render(<App engine={engine} />);
-} else if (root && root.dataset.offlineShell) {
+
+/** pageData is the page's own data, or nothing when it cannot be read. */
+function pageData(): unknown {
+  try {
+    return JSON.parse(document.getElementById("bots-next-data")?.textContent ?? "null");
+  } catch {
+    return null;
+  }
+}
+
+function mount(at: HTMLElement, make: () => Engine): void {
+  let engine: Engine | undefined;
+  let app;
+  try {
+    engine = make();
+    followViewport();
+    followTop(at);
+    engine.start();
+    app = <App engine={engine} />;
+  } catch (error) {
+    app = <Failed error={error} />;
+  }
+  createRoot(at).render(<Guard version={() => engine?.boot.version ?? ""}>{app}</Guard>);
+}
+
+if (root && !root.dataset.offlineShell) {
+  const { boot, complete } = completeBoot(pageData());
+  mount(root, () => new Engine({ boot, stale: !complete }));
+} else if (root) {
   const snap = new OfflineCache(browserStore(() => localStorage)).load();
   if (!snap) {
     // No saved copy on this device: clear any stale copy marker and auto-reload as soon as /bots answers.
@@ -52,10 +75,6 @@ if (root && data) {
       dictation: "",
       pingMs: 30_000,
     };
-    const engine = new Engine({ boot, offlineSnapshot: snap });
-    followViewport();
-    followTop(root);
-    engine.start();
-    createRoot(root).render(<App engine={engine} />);
+    mount(root, () => new Engine({ boot, offlineSnapshot: snap }));
   }
 }
