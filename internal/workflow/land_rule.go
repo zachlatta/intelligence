@@ -1,0 +1,265 @@
+package workflow
+
+// Landing on an approved change (README, Workflows, Approved changes and holds). A sign-off approves
+// the change, so when the base branch moved under it the run does not go back only to rebase:
+//
+//   - a V1 run's land step runs `intelligence workflow land` in the run's worktree. The CLI rebases,
+//     runs the repository's checks and compares the result with the approved commit
+//     (runner.CheckLand); the move carries what it read, and the server decides and records it
+//     (land_checks): land, run the review gate again and keep the sign-off, or go back to the
+//     sign-off step with the reason.
+//   - a V2 run's land service compares them under its lease, just before the push (land.go).
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/zachlatta/intelligence/internal/runner"
+)
+
+// LandApprovalRule is appended to a V1 land step at runtime, so saved workflows get it too.
+const LandApprovalRule = "Main moved since the sign-off? The sign-off approves the change, not the commit of main it sat on, so this rule replaces what this step says about going back when main moved. " +
+	"Before any push, the worker runs intelligence workflow land --run {{run}} in the run's worktree, with everything committed. It fetches and rebases, runs the repository's checks on the result (when the repository declares none, add --test '<command>', its normal test command as its AGENTS.md or README names it), " +
+	"compares it with the approved commit, and says which of three things to do: push now; have a fresh checker run the review gate again, with the sign-off kept; or, when the rebase conflicts, the change is not the approved one or the checks fail, " +
+	"nothing more, because Intelligence has sent the run back to its sign-off step with the reason. Do not send the run back only to rebase, and do not rebase or edit by hand before running it. " +
+	"If the push is rejected because main moved again, run it again; never force. Pass this rule to the worker that pushes."
+
+// SignoffHoldRule is appended to each sign-off step at runtime, so saved workflows get it too.
+const SignoffHoldRule = "Sign-off and main: a sign-off approves the change, and it stays good when main moves. Whoever signs off: do not send this run back only to rebase, and do not hold back an approval because another run lands first. " +
+	"Approve; if this run must land after another one, approve with a hold on that run, \"land after run <id> lands\" or \"land after run <id>'s watch ends\" " +
+	"(intelligence bot runs approve or intelligence agent-token approve, with --hold '<that sentence>'; or the field beside Approve sign-off). A hold is never a time. " +
+	"Orchestrator: make the ask from the run's worktree with everything committed, so the approval records the commit; if a reply asks only for a rebase, that is no reason to go back: the land step rebases."
+
+// landApproval is the sign-off approval a run lands on (the land_approvals view).
+type landApproval struct {
+	change         int64
+	step           int
+	sha, base      string
+	patch          []string
+	reviewed       string // the commit whose repeated review at the land step passed last, "" none
+	pending        int64  // the land check whose repeated review is still to come, 0 none
+	pendingHead    string
+	pendingAgent   string
+	pendingVerdict string // why that review is needed
+}
+
+// approvalToLand is the approval r lands on, nil when none stands or it recorded no commit.
+func approvalToLand(ctx context.Context, tx pgx.Tx, runID string) (*landApproval, error) {
+	var a landApproval
+	err := tx.QueryRow(ctx, `SELECT a.change_id, a.step, a.sha, a.base, a.patch, a.reviewed_sha,
+			coalesce(k.id, 0), coalesce(k.head, ''), coalesce(k.agent_id, ''), coalesce(k.why, '')
+		FROM land_approvals a LEFT JOIN LATERAL (
+			SELECT * FROM land_checks WHERE change_id = a.change_id ORDER BY id DESC LIMIT 1
+		) k ON k.review = 'pending'
+		WHERE a.run_id = $1 AND a.sha <> ''`, runID).Scan(&a.change, &a.step, &a.sha, &a.base, &a.patch, &a.reviewed,
+		&a.pending, &a.pendingHead, &a.pendingAgent, &a.pendingVerdict)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	return &a, err
+}
+
+// recordLandCheck keeps c, decided outcome because of why, against r's approval a.
+func (e *Engine) recordLandCheck(ctx context.Context, tx pgx.Tx, r run, a landApproval, c runner.LandCheck, outcome, why string) error {
+	detail, err := json.Marshal(c)
+	if err != nil {
+		return err
+	}
+	var review *string
+	if outcome == runner.LandRuleReview {
+		p := "pending"
+		review = &p
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO land_checks (account_id, run_id, change_id, step, head, base, outcome, why, detail, agent_id, created_at, review)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`, r.Account, r.ID, a.change, r.Step, c.Head, c.Base, outcome, why, detail,
+		callerAgentIDFrom(ctx), e.Now(), review); err != nil {
+		return err
+	}
+	return e.event(ctx, tx, r, "land_check", ptr(r.Step), nil, map[string]string{
+		runner.LandRuleLand:    "Lands on the sign-off it has: ",
+		runner.LandRuleReview:  "The review runs again, and the sign-off stays: ",
+		runner.LandRuleSignoff: "Back to the sign-off: ",
+	}[outcome]+why+".")
+}
+
+// landV1 is the land move of a V1 run: what its rebased commit may do on the sign-off it has.
+func (e *Engine) landV1(ctx context.Context, tx pgx.Tx, r run, m Move) (string, error) {
+	if !onLandStep(r) {
+		return "", conflict("land runs at a step with id %q; this run is at step %d.", LandStepID, r.Step+1)
+	}
+	a, err := approvalToLand(ctx, tx, r.ID)
+	if err != nil {
+		return "", err
+	}
+	if a == nil {
+		return "No sign-off of this run recorded an approved commit, so there is nothing to compare: land it the way its land step says.", nil
+	}
+	c := m.Check
+	switch {
+	case c == nil:
+		return "", bad("land reads the run's commit itself: run intelligence workflow land --run %s in the run's worktree, a git checkout with an origin.", r.ID)
+	case (c.Head != "" && !commitRe.MatchString(c.Head)) || !commitRe.MatchString(c.Base) || !commitRe.MatchString(c.Approved) ||
+		(c.Head == "" && c.Conflict == ""):
+		return "", bad("the land check is not one the CLI makes: run intelligence workflow land in the run's worktree.")
+	case c.Approved != a.sha:
+		return "", conflict("The approval changed while this was checked: run intelligence workflow land --run %s again.", r.ID)
+	}
+	branch := c.Branch
+	if !runner.ValidBranch(branch) {
+		branch = "main"
+	}
+	outcome, why := c.Verdict()
+	if outcome != runner.LandRuleSignoff && !c.Tested {
+		return "", bad("The repository's tests have not run on %s: run intelligence workflow land --run %s --test '<its normal test command>' in the run's worktree. Do not push before.", shortSha(c.Head), r.ID)
+	}
+	if err := e.recordLandCheck(ctx, tx, r, *a, *c, outcome, why); err != nil {
+		return "", err
+	}
+	switch outcome {
+	case runner.LandRuleLand:
+		return fmt.Sprintf("Land it on the sign-off it has: %s. Checks: %s. No new sign-off and no new review.\n\n"+
+			"Push now, from this worktree and without a force: git push origin HEAD:%s. Then report it: intelligence workflow landed --run %s --range %s..%s. "+
+			"If the push is rejected because the base branch moved, run intelligence workflow land --run %s again. "+
+			"After the push, carry on with the rest of the land step.", why, c.Checks, branch, r.ID, c.Base, c.Head, r.ID), nil
+	case runner.LandRuleReview:
+		return e.reviewAgainText(r, *a, why, c.Head, c.Base), nil
+	}
+	return e.backToSignoff(ctx, tx, r, *a, why, "Back to the sign-off")
+}
+
+// reviewAgainText tells whoever lands r to have its review gate run again at head, on base.
+func (e *Engine) reviewAgainText(r run, a landApproval, why, head, base string) string {
+	gate, how := "review", ""
+	if gates := gatesBefore(r.Def, a.step); len(gates) > 0 {
+		s := r.Def.Steps[gates[0]]
+		gate = fmt.Sprintf("review gate (%s)", s.Title)
+		if t := strings.TrimSpace(s.Instructions); t != "" {
+			how = "\n\nThe gate's own instructions, for the checker:\n\n" + t
+		}
+	}
+	return fmt.Sprintf("Do not push yet: %s. The sign-off stays, and the %s runs once more at %s, on %s.\n\n"+
+		"Have a fresh checker, one that neither built nor lands this run, review the run's change (git diff %s %s) together with what the base branch changed under it, "+
+		"and record its verdict from this worktree: intelligence workflow review --run %s pass|fail --summary '<what it found>'. "+
+		"A pass: run intelligence workflow land --run %s again, and it lands on the sign-off it has. "+
+		"A fail: Intelligence sends the run back to its sign-off step with the finding, to fix it and ask again.%s",
+		why, gate, shortSha(head), shortSha(base), shortSha(base), shortSha(head), r.ID, r.ID, how)
+}
+
+// backToSignoff sends r from its land step back to the sign-off step whose approval does not hold
+// any more, and tells its orchestrator when someone else (a worker, a checker) made the move.
+func (e *Engine) backToSignoff(ctx context.Context, tx pgx.Tx, r run, a landApproval, why, what string) (string, error) {
+	if a.step >= len(r.Def.Steps) || a.step >= r.Step {
+		return "", conflict("%s, and the run's sign-off step is not before this one: ask Zach.", why)
+	}
+	msg, err := e.move(withServiceMove(ctx), tx, r, Move{Move: "back", Step: r.Def.Steps[a.step].ID, Why: why +
+		". Fix what this names (on top of the base branch, committed, with the tests passing), then ask for the sign-off again and say in the note what changed since the last approval."})
+	if err != nil {
+		return "", err
+	}
+	if err := e.checkpointContainer(ctx, tx, r, "back"); err != nil {
+		return "", err
+	}
+	if caller := callerAgentIDFrom(ctx); caller == "" || caller != r.Orchestrator {
+		back := r
+		back.Step = a.step
+		if err := e.sendInput(ctx, tx, back, "message", what, "This run went back to its sign-off step: "+why+".\n\n"+msg, nil); err != nil {
+			return "", err
+		}
+		return "Not landed: " + why + ". Intelligence sent the run back to its sign-off step and told its orchestrator. Do not push; report this and end your turn.", nil
+	}
+	return "Not landed: " + why + ".\n\n" + msg, nil
+}
+
+// landReview records the verdict of the review a land asked for again at r's land step (V1).
+func (e *Engine) landReview(ctx context.Context, tx pgx.Tx, r run, m Move) (string, error) {
+	a, err := approvalToLand(ctx, tx, r.ID)
+	if err != nil {
+		return "", err
+	}
+	if a == nil || a.pending == 0 {
+		return "", conflict("No review is due at this land step: intelligence workflow land --run %s says when one is.", r.ID)
+	}
+	reviewer := callerAgentIDFrom(ctx)
+	switch {
+	case reviewer == "":
+		return "", bad("review needs the reviewing agent's id (PASEO_AGENT_ID): run it as the reviewing agent.")
+	case reviewer == r.Orchestrator || reviewer == a.pendingAgent:
+		return "", forbidden("Whoever runs or lands the change does not review it: start a fresh sub-agent, and have it record its verdict.")
+	case m.Change == nil || m.Change.Head != a.pendingHead:
+		return "", conflict("The review is due at %s, and this checkout is not at it: review that commit, from the run's worktree. "+
+			"If the change moved on, run intelligence workflow land --run %s again first.", shortSha(a.pendingHead), r.ID)
+	}
+	return e.finishLandReview(ctx, tx, r, *a, reviewer, a.pendingHead, m)
+}
+
+// finishLandReview records reviewer's verdict (m) on the pending review of approval a at sha: a pass
+// keeps the sign-off, a fail sends r back to it with the finding.
+func (e *Engine) finishLandReview(ctx context.Context, tx pgx.Tx, r run, a landApproval, reviewer, sha string, m Move) (string, error) {
+	verdict, summary := strings.TrimSpace(m.Verdict), strings.TrimSpace(m.Summary)
+	if !slices.Contains([]string{runner.GatePass, runner.GateFail}, verdict) {
+		return "", bad("review needs a verdict: pass or fail.")
+	}
+	if verdict == runner.GateFail && summary == "" {
+		return "", bad("a failed review needs --summary: the sign-off sees what it found.")
+	}
+	if _, err := tx.Exec(ctx, `UPDATE land_checks SET review = $2, reviewed_sha = $3, review_summary = $4, reviewer_id = $5, reviewed_at = $6 WHERE id = $1`,
+		a.pending, verdict, sha, summary, reviewer, e.Now()); err != nil {
+		return "", err
+	}
+	if r.Runtime != RuntimeContainer { // a V2 run's review records the event itself
+		if err := e.event(ctx, tx, r, "review", ptr(r.Step), nil, strings.TrimSpace(fmt.Sprintf("Review again at %s by %s: %s. %s", shortSha(sha), reviewer, verdict, summary))); err != nil {
+			return "", err
+		}
+	}
+	if verdict == runner.GatePass {
+		return fmt.Sprintf("Review recorded at %s: pass. The sign-off stays: report your verdict, and whoever lands the run runs intelligence workflow land --run %s again.",
+			shortSha(sha), r.ID), nil
+	}
+	return e.backToSignoff(ctx, tx, r, a, "the review that ran again at the land step found: "+summary, "Back to the sign-off")
+}
+
+// landServiceApproval is what the land service compares V2 run r's land q with, nil when nothing.
+func landServiceApproval(ctx context.Context, tx pgx.Tx, r run, q landRequest) (*runner.LandApproval, error) {
+	if q.Kind == landKindRevert {
+		return nil, nil
+	}
+	a, err := approvalToLand(ctx, tx, r.ID)
+	if err != nil || a == nil {
+		return nil, err
+	}
+	return &runner.LandApproval{Sha: a.sha, Base: a.base, Patch: a.patch, Reviewed: a.reviewed, Repo: q.Repo[strings.LastIndex(q.Repo, "/")+1:]}, nil
+}
+
+// landCompared records what a land of V2 run r found when it compared its commit with the approved
+// one, and has the run do what that takes: told says its orchestrator was told.
+func (e *Engine) landCompared(ctx context.Context, tx pgx.Tx, r run, c runner.LandCheck) (told bool, err error) {
+	a, err := approvalToLand(ctx, tx, r.ID)
+	if err != nil || a == nil || a.sha != c.Approved {
+		return false, err
+	}
+	outcome, why := c.Verdict()
+	if err := e.recordLandCheck(ctx, tx, r, *a, c, outcome, why); err != nil {
+		return false, err
+	}
+	switch outcome {
+	case runner.LandRuleReview:
+		return true, e.sendInput(ctx, tx, r, "message", "The review runs again before the land", fmt.Sprintf("The land service rebased this run's commit and its checks passed, but it pushed nothing yet.\n\n"+
+			"First rebase the checkout, changing nothing else: git fetch origin, then git rebase origin/%s.\n\n%s", c.Branch, e.reviewAgainText(r, *a, why, "HEAD", c.Base)), nil)
+	case runner.LandRuleSignoff:
+		_, err := e.backToSignoff(withServiceMove(ctx), tx, r, *a, why, "Back to the sign-off")
+		return true, err
+	}
+	return false, nil
+}
+
+// landReviewedAgain says the review that a land of r asked for again passed at head.
+func landReviewedAgain(ctx context.Context, tx pgx.Tx, r run, head string) (bool, error) {
+	a, err := approvalToLand(ctx, tx, r.ID)
+	return a != nil && a.reviewed == head, err
+}

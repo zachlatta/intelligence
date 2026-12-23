@@ -166,7 +166,15 @@ func (e *Engine) decideSignoff(ctx context.Context, tx pgx.Tx, r run, id int64, 
 		if err := e.recordReview(ctx, tx, r, id, reviewAuto, &d, change, nil); err != nil {
 			return "", err
 		}
-		if err := e.event(ctx, tx, r, "signoff_auto", ptr(r.Step), nil, why); err != nil {
+		event, err := e.eventID(ctx, tx, r, "signoff_auto", ptr(r.Step), nil, why)
+		if err != nil {
+			return "", err
+		}
+		approved := ""
+		if head := signoffHead(ctx); head != nil {
+			approved = *head
+		}
+		if err := e.approveChange(ctx, tx, r, event, approved); err != nil {
 			return "", err
 		}
 		msg, err := e.move(ctx, tx, r, Move{Move: "next", Summary: "Sign-off approved automatically: " + why})

@@ -417,7 +417,8 @@ func TestV2FactoryTaskLandsOnlyTheReviewedChange(t *testing.T) {
 }
 
 // A V1 run's gates and land step are unchanged: it leaves a gate on its orchestrator's word, with no
-// attestation, `land` (the V2 land service) is refused, and it finishes from its land step as before.
+// attestation, `land` with no sign-off to compare with says to land as its step says (and queues no
+// land service), and it finishes from its land step as before.
 func TestV1LandStepUnchanged(t *testing.T) {
 	t.Parallel()
 	h, d := dbServer(t)
@@ -436,7 +437,8 @@ func TestV1LandStepUnchanged(t *testing.T) {
 			t.Fatalf("%v: %d %s", m, code, msg)
 		}
 	}
-	if code, msg := moveAny(t, h, key, run, map[string]string{"move": "land"}); code != http.StatusBadRequest || !strings.Contains(msg, "not V2") {
+	if code, msg := moveAny(t, h, key, run, map[string]string{"move": "land"}); code != http.StatusOK || !strings.Contains(msg, "nothing to compare") ||
+		countRows(t, d, `SELECT count(*) FROM repo_land_requests`) != 0 {
 		t.Fatalf("a V1 run's land: %d %s", code, msg)
 	}
 	if n := countRows(t, d, `SELECT count(*) FROM repo_land_requests WHERE run_id = $1`, run); n != 0 {
@@ -444,5 +446,66 @@ func TestV1LandStepUnchanged(t *testing.T) {
 	}
 	if code, msg := moveAny(t, h, key, run, map[string]string{"move": "next", "summary": "landed"}); code != http.StatusOK {
 		t.Fatalf("leaving a V1 land step: %d %s", code, msg)
+	}
+}
+
+// The land service follows the same rule as a V1 run's land step (signoff_land_test.go): when main
+// changed one of the run's files, the approved change does not land until its review ran again, at
+// the land step, and then lands on the sign-off it has; a finding sends it back to the sign-off.
+func TestV2LandRepeatsTheReviewAndKeepsTheSignoff(t *testing.T) {
+	t.Parallel()
+	for _, verdict := range []string{"pass", "fail"} {
+		t.Run(verdict, func(t *testing.T) {
+			t.Parallel()
+			f := newFactoryRun(t, "", true)
+			if err := os.WriteFile(f.flag, nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			f.g.commit(f.seed, "shared.txt", "one\n\ntwo\n\nthree\n\nfour\n")
+			e2eGit(t, f.seed, "push", "-q", "origin", "HEAD:main")
+			e2eGit(t, f.work, "pull", "-q", "--rebase", "origin", "main")
+			f.g.commit(f.work, "shared.txt", "one\n\ntwo\n\nthree\n\nFOUR\n")
+			f.build()
+			for _, gate := range []string{"meets", "fit", "main"} {
+				f.passGate(gate)
+			}
+			f.signOff()
+			f.passGate("public")
+			f.at(workflow.LandStepID)
+			f.g.commit(f.seed, "shared.txt", "ONE\n\ntwo\n\nthree\n\nfour\n")
+			e2eGit(t, f.seed, "push", "-q", "origin", "HEAD:main")
+			before := f.g.remoteGit("rev-parse", "main")
+
+			f.move(f.orch, `{"move":"land"}`)
+			f.g.deliver()
+			if n := countRows(t, f.g.d, `SELECT count(*) FROM repo_land_requests q JOIN land_checks c USING (run_id)
+				WHERE q.run_id = $1 AND q.status = 'review_needed' AND q.pushed IS FALSE AND c.review = 'pending' AND c.detail->'shared' = '["shared.txt"]'`, f.run); n != 1 {
+				var got string
+				_ = f.g.d.Owner.QueryRow(t.Context(), `SELECT status || ': ' || detail FROM repo_land_requests WHERE run_id = $1`, f.run).Scan(&got)
+				t.Fatalf("the land did not ask for a review: %s", got)
+			}
+			if now := f.g.remoteGit("rev-parse", "main"); now != before {
+				t.Fatal("it pushed before the review")
+			}
+			f.at(workflow.LandStepID)
+
+			e2eGit(t, f.work, "pull", "-q", "--rebase", "origin", "main")
+			f.addAgent("reviewer-again")
+			f.move("reviewer-again", `{"move":"review","verdict":"`+verdict+`","summary":"ONE and FOUR."}`)
+			if verdict == "fail" {
+				if _, _, step := f.g.run(f.run); step != f.step("signoff") {
+					t.Fatalf("a finding left the run at step %d", step)
+				}
+				return
+			}
+			f.g.deliver()
+			f.move(f.orch, `{"move":"land"}`)
+			f.g.deliverUntil("it lands", func() bool {
+				return countRows(t, f.g.d, `SELECT count(*) FROM repo_land_requests WHERE run_id = $1 AND status = 'landed'`, f.run) == 1
+			})
+			if asks := countRows(t, f.g.d, `SELECT count(*) FROM workflow_run_events WHERE run_id = $1 AND kind IN ('ask', 'back')`, f.run); asks != 1 {
+				t.Errorf("%d asks and backs, want the one ask", asks)
+			}
+		})
 	}
 }

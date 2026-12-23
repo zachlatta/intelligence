@@ -191,6 +191,23 @@ function bind(): void {
   const storeBtn = $<HTMLButtonElement>("#store-secrets");
   const storeApproveBtn = $<HTMLButtonElement>("#store-secrets-approve");
 
+  const holdKind = $<HTMLSelectElement>("#hold-kind");
+  const holdRun = $<HTMLInputElement>("#hold-run");
+  if (holdKind && holdRun) {
+    const showRun = (): void => {
+      holdRun.hidden = holdKind.value === "";
+    };
+    holdKind.onchange = showRun;
+    showRun(); // a reload may keep the choice
+  }
+  // signoffHold is the hold chosen beside Approve sign-off, "" for none, null when its run is missing.
+  const signoffHold = (): string | null => {
+    if (!holdKind?.value) return "";
+    const id = /[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|^[0-9a-f]{8}[0-9a-f-]*$/i.exec(holdRun?.value.trim() ?? "")?.[0];
+    if (!id) return null;
+    return holdKind.value === "watch" ? `land after run ${id}'s watch ends` : `land after run ${id} lands`;
+  };
+
   const submitReply = async (approve: boolean, withoutSecrets = false): Promise<void> => {
     if (sending) return;
     const raw = reply.value.trim();
@@ -200,6 +217,12 @@ function bind(): void {
       return;
     }
     const action = send.dataset.runAction ?? "reply";
+    const hold = approve ? signoffHold() : "";
+    if (hold === null) {
+      err("Name the run this one should land after: paste its id or link.");
+      $("#hold-run")?.focus();
+      return;
+    }
     // A plain reply dismisses the secrets the ask is waiting for: never drop them unasked.
     if (action === "reply" && !withoutSecrets && holdForSecrets(approve)) return;
     hideSecretsConfirm();
@@ -229,7 +252,7 @@ function bind(): void {
         location.href = "/workflow-runs/" + data.id;
         return;
       }
-      const body = approve ? { text, approve: true } : { text };
+      const body = approve ? { text, approve: true, ...(hold ? { hold } : {}) } : { text };
       await post(`/api/workflow-runs/${run}/${action}`, body);
       reply.value = "";
       replyAttachments?.clear();

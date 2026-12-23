@@ -50,7 +50,11 @@ time he allows (README, Agent approval tokens).
                                 fetch the token once Zach approved it (shown once): it is saved, mode
                                 600, in ~/.config/intelligence/agent-tokens/<id>.token, never printed
   status                        the token's scope, actions and expiry
-  approve --run <id> [--text <text>|@<file>|-]   approve the run's sign-off step (needs approve)
+  approve --run <id> [--text <text>|@<file>|-] [--hold 'land after run <id> lands']
+                                approve the run's sign-off step (needs approve). The approval stays good when
+                                main moves: never send a run back only to rebase. --hold has the run wait for
+                                another one: "land after run <id> lands" or "land after run <id>'s watch ends",
+                                never a time
   deny    --run <id> [--text <text>|@<file>|-]   deny what the waiting run asked (needs deny)
   reply   --run <id> --text <text>|@<file>|-     answer the run's ask without approving (needs input)
   input   --run <id> --text <text>|@<file>|-     send a live run more input (needs input)
@@ -154,6 +158,7 @@ func AgentTokenCLI(ctx context.Context, args []string, getenv func(string) strin
 		runRef := fs.String("run", "", "")
 		text := fs.String("text", "", "")
 		why := fs.String("why", "", "")
+		hold := fs.String("hold", "", "")
 		tokenFile := fs.String("token-file", "", "")
 		tokenID := fs.String("token", "", "")
 		if err := fs.Parse(rest); err != nil {
@@ -161,6 +166,9 @@ func AgentTokenCLI(ctx context.Context, args []string, getenv func(string) strin
 		}
 		if fs.NArg() > 0 {
 			return usage(fmt.Errorf("unexpected argument %q", fs.Arg(0)))
+		}
+		if *hold != "" && cmd != AgentTokenApprove {
+			return usage(errors.New("--hold goes with approve"))
 		}
 		ref := strings.ToLower(strings.TrimSpace(*runRef))
 		if ref == "" {
@@ -191,7 +199,7 @@ func AgentTokenCLI(ctx context.Context, args []string, getenv func(string) strin
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
-		return c.print(c.do(http.MethodPost, "/api/agent-token/runs/"+ref+"/"+cmd, token, map[string]string{"text": body}))
+		return c.print(c.do(http.MethodPost, "/api/agent-token/runs/"+ref+"/"+cmd, token, runActionBody(body, *hold)))
 	case AgentTokenLaunch:
 		fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
 		fs.SetOutput(io.Discard)

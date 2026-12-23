@@ -63,6 +63,7 @@ type LandRequest struct {
 	CommandID  string
 	Generation *int
 	Repo       string
+	Approval   *LandApproval // the sign-off approval it lands on; nil: nothing to compare
 	// Redelivery: the server sent this command before (its delivery attempt is past the first). A
 	// host that has no receipt of it, no record of the run, or another container than the one it
 	// was granted for cannot tell whether the earlier delivery pushed: it reports the land
@@ -390,6 +391,15 @@ func (m *Manager) Land(ctx context.Context, q LandRequest) (LandResult, error) {
 			return finish(started, notRun("the land token: "+err.Error())), nil
 		}
 	}
+	if q.Approval != nil {
+		ab, err := json.Marshal(q.Approval)
+		if err != nil {
+			return finish(started, notRun("the land's approval: "+err.Error())), nil
+		}
+		if err := writeFileAtomic(filepath.Join(out, LandApprovalName), ab, 0o600); err != nil {
+			return finish(started, notRun("the land's approval: "+err.Error())), nil
+		}
+	}
 	argv := []string{"intelligence", "runner", "land", "--sha", q.Sha}
 	if dl, ok := ctx.Deadline(); ok {
 		argv = append([]string{"env", LandDeadlineEnv + "=" + strconv.FormatInt(dl.Unix(), 10)}, argv...)
@@ -465,7 +475,7 @@ func checkLandResult(l LandResult) LandResult {
 		if l.Pushed || l.Landed != l.Sha || l.Range != "" || !shaRE.MatchString(l.Base) {
 			return bad("a no-op that claims a push or a range")
 		}
-	case LandConflict, LandChecksFailed, LandPublicFailed, LandPushFailed, LandEquivalent, LandUncertain, LandNotRun:
+	case LandConflict, LandChecksFailed, LandPublicFailed, LandPushFailed, LandEquivalent, LandReviewNeeded, LandPatchChanged, LandUncertain, LandNotRun:
 		if l.Pushed {
 			return bad(l.Outcome + " with a push")
 		}
@@ -507,9 +517,18 @@ func LandEvidenceProblem(l LandResult) string {
 		return "a finished " + l.Outcome + " result says it may still be in flight"
 	}
 	switch l.Outcome {
-	case LandLanded, LandAlreadyLanded, LandConflict, LandChecksFailed, LandPublicFailed, LandPushFailed, LandEquivalent:
+	case LandLanded, LandAlreadyLanded, LandConflict, LandChecksFailed, LandPublicFailed, LandPushFailed, LandEquivalent, LandReviewNeeded, LandPatchChanged:
 		if l.Attempts < 1 {
 			return "no attempt"
+		}
+	}
+	if l.Check == nil && (l.Outcome == LandReviewNeeded || l.Outcome == LandPatchChanged) {
+		return "a " + l.Outcome + " result with no comparison"
+	}
+	if l.Check != nil {
+		if want, _ := l.Check.Verdict(); (l.Outcome == LandReviewNeeded && want != LandRuleReview) || (l.Outcome == LandPatchChanged && want != LandRuleSignoff) ||
+			(l.Outcome == LandLanded && want != LandRuleLand) {
+			return "a " + l.Outcome + " result whose comparison says " + want
 		}
 	}
 	if l.Receipt != nil && l.Receipt.Branch != l.Branch {

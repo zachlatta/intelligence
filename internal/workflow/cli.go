@@ -37,14 +37,23 @@ The agents of a workflow run move it with these, on the run's host:
                                        current commit; --recheck runs failed checks again at the same commit (a flaky failure)
   review    --run <id> pass|fail [--summary <text>|@<file>|-]
                                        a V2 gate's reviewer records its verdict at the run's current commit; refused for the
-                                       orchestrator and any agent that worked on a build step
-  land      --run <id>                   a V2 run's land step: the land service lands the run's commit (one run of a
-                                       repository at a time: rebase, recheck, public checks, push); it says where it stands
+                                       orchestrator and any agent that worked on a build step. At a land step (any run):
+                                       the verdict of the review that land asked to run again
+  land      --run <id> [--test '<command>']
+                                       at the land step, before any push. In a V1 run's worktree, with everything
+                                       committed: fetches, rebases, runs the repository's checks, compares the result with
+                                       the commit the sign-off approved, and says to push, to have the review run again
+                                       with the sign-off kept, or that the run went back to its sign-off step. It pushes
+                                       nothing. A repository that declares no checks (.intelligence/gates.yaml, or make test in
+                                       its AGENTS.md) needs --test, its normal test command: land runs it on the rebased
+                                       commit and decides nothing until it has. A V2 run (no --test): the land service lands the run's commit (one run of a repository
+                                       at a time: rebase, recheck, compare, public checks, push); it says where it stands
   back      --run <id> <step id> --why <text>|@<file>|-
   skip      --run <id> --why <text>|@<file>|-
   ask       --run <id> --note <file>|- [--secret "<name>[: <purpose>]"]... [--multiline-secret "<name>[: <purpose>]"]...
             [--blocked-by destructive|credential|security|money|scope-change|other [--why <one line>|@<file>|-]]
-                                       ask Zach (Markdown); each --secret is a password field on the ask: Intelligence keeps
+                                       ask Zach (Markdown). At a sign-off step, ask from the run's worktree with everything
+                                       committed: the approval is of that commit. Each --secret is a password field on the ask: Intelligence keeps
                                        the value encrypted, fetchable with the run's host key (never in events or
                                        transcripts); fetch it with intelligence secret env or get --to-file (multiline:
                                        a text area, for a PEM key). A credential ask (--blocked-by credential, or a note
@@ -146,6 +155,20 @@ func CLI(ctx context.Context, args []string, getenv func(string) string, stdin i
 		}
 		if err == nil && m.Move == "landed" {
 			m.Landed, err = repoLandReport(ctx, getenv("PWD"), m.Landed)
+		}
+		if err == nil && (m.Move == "ask" || m.Move == "review") {
+			m.Change = repoChange(ctx, getenv("PWD"))
+		}
+		if err == nil && m.Test != "" && agentSock(getenv) != "" {
+			err = errors.New("--test is for a V1 run: the land service runs the checks a V2 run's repository declares")
+		}
+		if err == nil && m.Move == "land" && agentSock(getenv) == "" {
+			// A V2 run's land service checks its commit itself.
+			var cerr error
+			if m.Check, cerr = repoLandCheck(ctx, run, m.Test, getenv, stderr, client); cerr != nil {
+				fmt.Fprintf(stderr, "Not checked: %v\n", cerr)
+				return 1
+			}
 		}
 		body, _ = json.Marshal(m)
 		path = "/api/workflow-runs/" + run + "/moves"
@@ -506,6 +529,7 @@ func parseCLI(args []string, stdin io.Reader) (Move, string, []string, error) {
 	fs.StringVar(&m.BlockedBy, "blocked-by", "", "ask: what truly blocks the run, required when Zach pre-approved it")
 	fs.StringVar(&m.ForStep, "for-step", "", "ask: a later step's id: ask now for what it needs; the run keeps running")
 	fs.BoolVar(&m.Recheck, "recheck", false, "next: run a V2 gate's failed checks again at the same commit")
+	fs.StringVar(&m.Test, "test", "", "land: the test command of a repository that declares no checks")
 	landedRange := fs.String("range", "", "landed: <base>..<pushed commit>")
 	var secretFlags secretFlagSlice
 	fs.Var(secretFlag{&secretFlags, false}, "secret", "ask: request a secret (\"Name: Purpose\" or JSON); repeatable")
@@ -610,6 +634,9 @@ func parseCLI(args []string, stdin io.Reader) (Move, string, []string, error) {
 		if err == nil {
 			m.Secrets, err = validateSecretRequests(m.Move, m.Secrets)
 		}
+	}
+	if err == nil && m.Test != "" && m.Move != "land" {
+		err = errors.New("--test goes with land")
 	}
 	if err == nil && m.ForStep != "" && m.Move != "ask" {
 		err = errors.New("--for-step goes with ask")

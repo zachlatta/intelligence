@@ -102,8 +102,11 @@ type RunWaitQuerier interface {
 
 // RunWaitTarget is who a run's ask or sign-off waits on (workflow_run_waits).
 type RunWaitTarget struct {
-	// WaitingOn is "Zach", the owning bot's display name, or "the agent that started it".
+	// WaitingOn is "Zach", the owning bot's display name, "the agent that started it", or the run a
+	// sign-off's approval is held for.
 	WaitingOn string
+	// HeldFor is that run's id, "" when the approval has no hold.
+	HeldFor string
 	// NeedsOwner is true when the run belongs in Zach's Needs you list, counts, and notifications.
 	NeedsOwner bool
 	// FallbackNotice is non-empty when a run fell back to Zach because its bot or agent has not
@@ -116,14 +119,19 @@ type RunWaitTarget struct {
 //   - Zach's own runs wait on Zach;
 //   - a bot's run waits on its bot, and a run that an agent started with an agent approval token waits
 //     on that agent for 30 minutes, as long as the bot's session or the token can answer it;
+//   - an approved run held for another run waits on that run, and on no person;
 //   - asks with --blocked-by credential/money/destructive/security, pending secrets and explicit
 //     escalations always go to Zach, and so does a bot's run after 12 hours.
 func EvaluateRunWaitTarget(ctx context.Context, q RunWaitQuerier, runID string, now time.Time) (RunWaitTarget, error) {
 	var t RunWaitTarget
-	var name string
-	err := q.QueryRow(ctx, `SELECT owner_answers, bot_name, fallback_notice FROM workflow_run_waits($2) WHERE run_id = $1::uuid`, runID, now).
-		Scan(&t.NeedsOwner, &name, &t.FallbackNotice)
+	var name, waitingOn string
+	err := q.QueryRow(ctx, `SELECT owner_answers, bot_name, fallback_notice, waiting_on,
+		coalesce((SELECT c.hold_run_id::text FROM signoff_changes c WHERE c.run_id = $1::uuid AND c.hold_state = 'waiting'), '')
+		FROM workflow_run_waits($2) WHERE run_id = $1::uuid`, runID, now).
+		Scan(&t.NeedsOwner, &name, &t.FallbackNotice, &waitingOn, &t.HeldFor)
 	switch {
+	case t.HeldFor != "" && !t.NeedsOwner:
+		t.WaitingOn = waitingOn
 	case t.NeedsOwner:
 		t.WaitingOn = "Zach"
 	case name != "":

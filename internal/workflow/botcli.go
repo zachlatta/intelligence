@@ -121,6 +121,8 @@ approval link, and once they approve it every later turn of this bot manages run
       [--launch-repo <repo>]... [--ttl 7d] [--reason <text>|@<file>|-]
   intelligence bot session status|revoke --turn <id>
   intelligence bot runs approve|deny|reply|input|escalate|cancel --turn <id> --run <id or prefix> [--text|--why <text>|@<file>|-]
+      approve [--hold 'land after run <id> lands' or "land after run <id>'s watch ends"]: the run waits for that run, then
+      lands. A hold is never a time. An approval stays good when main moves: never send a run back only to rebase.
   intelligence bot runs launch --turn <id> --workflow <id> --input <text>|@<file>|- [--repo <repo>]
       [--idempotency-key <key>]
   intelligence bot proposals approve --turn <id> --proposal <id or prefix>
@@ -238,7 +240,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		fs.StringVar(withdrawPost, "withdraw", "", "")
 	}
 	proposalID := str("proposal")
-	why, proposedState := str("why"), str("proposed-state")
+	why, proposedState, hold := str("why"), str("proposed-state"), str("hold")
 	clearRepo := fs.Bool("clear-repo", false, "")
 	ttl := fs.String("ttl", "1h", "")
 	var wfs, launchRepos listFlag
@@ -782,6 +784,9 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 					return usage(err)
 				}
 			}
+			if *hold != "" && sub != AgentTokenApprove {
+				return usage(errors.New("--hold goes with runs approve"))
+			}
 			if sub == AgentTokenCancel && strings.TrimSpace(msg) == "" {
 				return usage(errors.New("runs cancel needs --why (or --text) <text>|@<file>|-"))
 			}
@@ -792,7 +797,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 			if err != nil {
 				return usage(err)
 			}
-			return c.print(c.do(http.MethodPost, p, "", map[string]string{"text": msg}))
+			return c.print(c.do(http.MethodPost, p, "", runActionBody(msg, *hold)))
 		case AgentTokenLaunch:
 			wf := strings.ToLower(strings.TrimSpace(strings.Join(wfs, ",")))
 			if !uuidRe.MatchString(wf) {

@@ -421,6 +421,12 @@ func TestCLILand(t *testing.T) {
 	if err != nil || got != run || m.Move != "land" {
 		t.Fatalf("land: %+v %q %v", m, got, err)
 	}
+	if m, _, _, err := parseCLI([]string{"land", "--run", run, "--test", "uv run pytest"}, nil); err != nil || m.Test != "uv run pytest" {
+		t.Fatalf("land --test: %+v %v", m, err)
+	}
+	if _, _, _, err := parseCLI([]string{"next", "--run", run, "--test", "uv run pytest"}, nil); err == nil {
+		t.Error("next took land's --test")
+	}
 	if _, _, _, err := parseCLI([]string{"land", "--run", run, "main"}, nil); err == nil {
 		t.Error("land took a branch")
 	}

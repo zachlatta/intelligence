@@ -58,6 +58,8 @@ function moveTitle(e: RunStreamEvent): string {
       return "↪ Reply sent";
     case "signoff_approved":
       return "✓ Sign-off approved";
+    case "land_check":
+      return "Land check";
     case "denied":
       return "✕ Denied";
     case "signoff_required":

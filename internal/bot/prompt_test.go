@@ -26,6 +26,9 @@ func TestPromptTellsTheBotAboutItsAgentSession(t *testing.T) {
 		"intelligence bot runs launch",
 		"approval link",
 		"never ask for create",
+		"never send a run back only to rebase",
+		"--hold 'land after run <id> lands'",
+		"never a time",
 	} {
 		if !strings.Contains(system, want) {
 			t.Errorf("the bot prompt lacks %q", want)

@@ -47,6 +47,7 @@ func claimHolderWait(ctx context.Context, tx pgx.Tx, r run, m Move) error {
 		c.deliverable
 		FROM workflow_run_claims c JOIN workflow_runs h ON h.id = c.run_id
 		WHERE c.account_id = $1 AND c.run_id::text <> $2 AND h.repo <> '' AND h.status IN `+claimWaitStatuses+`
+		AND NOT EXISTS (SELECT 1 FROM signoff_changes s WHERE s.run_id = h.id AND s.hold_state = 'waiting') -- approved, held for another run: not waiting on Zach
 		ORDER BY c.claimed_at, c.deliverable LIMIT 500`, r.Account, r.ID)
 	if err != nil {
 		return err

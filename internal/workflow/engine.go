@@ -1549,6 +1549,14 @@ type Move struct {
 	// base-check, next, skip: how the worktree's branch stands against origin's default branch, read
 	// by the CLI after fetching it; nil outside a git checkout
 	Base *runner.BaseCheck `json:"base,omitempty"`
+	// ask at a sign-off step, review at a V1 run's land step: the change the worktree holds, read by
+	// the CLI; nil outside a git checkout
+	Change *SignoffChange `json:"change,omitempty"`
+	// land: how a V1 run's rebased commit stands against the approved change, read by the CLI in its
+	// worktree (land_rule.go)
+	Check *runner.LandCheck `json:"check,omitempty"`
+	// land: the test command for a repository that declares no checks, which the CLI runs
+	Test string `json:"-"`
 }
 
 // MoveRun makes m on run, for host (whose key the caller checked): the run must be on host. It
@@ -1564,6 +1572,9 @@ func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (strin
 		return "", serr
 	} else {
 		m.Secrets = secrets
+	}
+	if err := validChange(m.Change); err != nil {
+		return "", err
 	}
 	if !uuidRe.MatchString(runID) {
 		return "", ErrNotFound
@@ -1840,6 +1851,13 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 	case Waiting, ParkedSignoff:
 		if m.Move == "cancel" {
 			return "", conflict("%s", cancelNeedsHumanAsk)
+		}
+		held, err := waitingHold(ctx, tx, r.ID)
+		if err != nil {
+			return "", err
+		}
+		if held != "" {
+			return "", conflict("The sign-off is approved with a hold: %s. End your turn: a message comes when the hold is over.", held)
 		}
 		return "", conflict("Zach has not replied yet. End your turn: his reply comes as your next message.")
 	}
@@ -2132,6 +2150,9 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 		}
 		askEventID, err := e.eventID(ctx, tx, r, "ask", ptr(r.Step), nil, note)
 		if err != nil {
+			return "", err
+		}
+		if err := e.recordAskedChange(ctx, tx, r, askEventID, m.Change); err != nil {
 			return "", err
 		}
 		var carriedSecrets int64
@@ -2461,6 +2482,10 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 	if approve && !onSignoff {
 		return bad("approve is only valid on a sign-off step")
 	}
+	hold := signoffHoldFrom(ctx)
+	if hold != "" && !approve {
+		return bad("a hold goes with an approval: %s", holdForms)
+	}
 	if approve && strings.TrimSpace(text) == "" {
 		text = "Approved"
 	}
@@ -2537,6 +2562,13 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 			}
 		}
 	}
+	if hold != "" {
+		held, note, err := e.holdApproval(ctx, tx, r, hold, heading+"\n\n"+text+signoffNote, recorded)
+		if err != nil || held {
+			return err
+		}
+		signoffNote += "\n\n" + note
+	}
 	prompt := fmt.Sprintf("%s\n\n%s%s\n\n"+
 		"Decide what it means for the run, then move it with intelligence workflow (next, back, skip, ask, fail or cancel) --run %s.", heading, text, signoffNote, r.ID)
 	if ahead.Open {
@@ -2568,6 +2600,17 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 	if r.Status == Waiting {
 		return e.resumeWaiting(ctx, tx, r, prompt, "reply", recorded, approve)
 	}
+	after := Running
+	if ahead.Open && (r.Status == WaitingQuota || r.Status == WaitingGateway) {
+		after = r.Status // an answer to the ask ahead does not end the wait on a model
+	}
+	return e.sendAnswer(ctx, tx, r, prompt, "reply", recorded, approve, after)
+}
+
+// sendAnswer sends prompt, the answer to r's ask, to its orchestrator, which needs no room, and
+// leaves r in status after, its ask over. kind is the input's event and recorded its text; approve
+// records a sign-off.
+func (e *Engine) sendAnswer(ctx context.Context, tx pgx.Tx, r run, prompt, kind, recorded string, approve bool, after string) error {
 	lost, err := undeliveredInputs(ctx, tx, r.ID, e.Now())
 	if err != nil {
 		return err
@@ -2580,7 +2623,7 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 	if err := e.carried(ctx, tx, r, lost, "redelivery", &c.ID); err != nil {
 		return err
 	}
-	if err := e.recordInput(ctx, tx, r, "reply", ptr(r.Step), recorded, c.ID); err != nil {
+	if err := e.recordInput(ctx, tx, r, kind, ptr(r.Step), recorded, c.ID); err != nil {
 		return err
 	}
 	if err := e.recordDecision(ctx, tx, r, approve, recorded); err != nil {
@@ -2588,10 +2631,6 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 	}
 	if err := e.dismissPendingSecrets(ctx, tx, r); err != nil {
 		return err
-	}
-	after := Running
-	if ahead.Open && (r.Status == WaitingQuota || r.Status == WaitingGateway) {
-		after = r.Status // an answer to the ask ahead does not end the wait on a model
 	}
 	if _, err = tx.Exec(ctx, "UPDATE workflow_runs SET status = $2, note = '', ask_blocked_by = '', escalated_to_owner = false, escalated_reason = '', updated_at = $3 WHERE id = $1", r.ID, after, e.Now()); err != nil {
 		return err
@@ -2601,11 +2640,18 @@ func (e *Engine) replyTxRecording(ctx context.Context, tx pgx.Tx, account int64,
 }
 
 // recordDecision records an explicit sign-off approval (signoff_approved) or an agent token's
-// denial (denied) beside the reply that carried it.
+// denial (denied) beside the reply that carried it. Any answer replaces a hold the run waits on.
 func (e *Engine) recordDecision(ctx context.Context, tx pgx.Tx, r run, approve bool, recorded string) error {
+	if err := e.withdrawHold(ctx, tx, r.ID, "a later answer replaced it"); err != nil {
+		return err
+	}
 	switch {
 	case approve:
-		return e.event(ctx, tx, r, "signoff_approved", ptr(r.Step), nil, recorded)
+		event, err := e.eventID(ctx, tx, r, "signoff_approved", ptr(r.Step), nil, recorded)
+		if err != nil {
+			return err
+		}
+		return e.approveChange(ctx, tx, r, event, "")
 	case agentTokenActorFrom(ctx).Deny:
 		return e.event(ctx, tx, r, "denied", ptr(r.Step), nil, recorded)
 	}
@@ -2983,7 +3029,8 @@ func hasHumanSignoffApproval(ctx context.Context, tx pgx.Tx, runID string, step 
 	}
 	var approved bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM workflow_run_events
-		WHERE run_id = $1 AND kind = 'signoff_approved' AND step = $2 AND api_key_id IS NULL AND mcp_token_id IS NULL AND actor_host IS NULL AND id > $3)`,
+		WHERE run_id = $1 AND kind = 'signoff_approved' AND step = $2 AND api_key_id IS NULL AND mcp_token_id IS NULL AND actor_host IS NULL AND id > $3
+		AND NOT EXISTS (SELECT 1 FROM signoff_changes c WHERE c.run_id = $1 AND c.approved_event_id = workflow_run_events.id AND c.hold_state NOT IN ('', 'released')))`,
 		runID, step, askID).Scan(&approved); err != nil {
 		return false, err
 	}

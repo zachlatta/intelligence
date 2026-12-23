@@ -107,6 +107,7 @@ export interface ReplyToRunRequest {
   text: string;
   approve?: boolean;
   askEventId?: number;
+  hold?: string;
 }
 
 export interface BulkReplyRequest {

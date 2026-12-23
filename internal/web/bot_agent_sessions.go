@@ -183,7 +183,7 @@ func (a *app) actAsBot(acct accounts.Account, host, pathID string, h func(workfl
 	}
 }
 
-// botSessionRunAction: POST /api/bot-turns/{id}/runs/{run}/{action} {"text"}: approve, deny,
+// botSessionRunAction: POST /api/bot-turns/{id}/runs/{run}/{action} {"text", "hold"?}: approve, deny,
 // reply, input, escalate or cancel on run {run} (an id or a prefix of one) with the bot's session,
 // as /api/agent-token/runs/{id}/{action} does with a token.
 func (a *app) botSessionRunAction(acct accounts.Account, host string) http.HandlerFunc {

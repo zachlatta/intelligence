@@ -1,0 +1,505 @@
+package web
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/zachlatta/intelligence/internal/dbtest"
+	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/runner"
+	"github.com/zachlatta/intelligence/internal/workflow"
+)
+
+// signoffRig is V1 runs of one repository with a sign-off and a land step, moved with the real CLI in
+// their own checkouts, and the repository's main.
+type signoffRig struct {
+	t         *testing.T
+	h         http.Handler
+	d         dbtest.DB
+	b         *rawHost
+	wf        string
+	origin    string
+	seed      string
+	getenv    func(agent, dir string) func(string) string
+	srv       *httptest.Server
+	runsSoFar int
+}
+
+func newSignoffRig(t *testing.T, name string) *signoffRig {
+	t.Helper()
+	h, d := dbServer(t)
+	sendReport(t, h, wfReport())
+	srv := httptest.NewServer(anon(h))
+	t.Cleanup(srv.Close)
+	dir := t.TempDir()
+	keyFile := filepath.Join(dir, "host.key")
+	if err := os.WriteFile(keyFile, []byte(keyOf(t, h, "host-1")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	g := &signoffRig{t: t, h: h, d: d, b: openStream(t, h, "host-1"), srv: srv, origin: filepath.Join(dir, name+".git"), seed: filepath.Join(dir, "seed")}
+	g.getenv = func(agent, dir string) func(string) string {
+		env := map[string]string{"HOST_SERVER": srv.URL, "HOST_KEY_FILE": keyFile, "PASEO_AGENT_ID": agent, "PWD": dir, "HOME": filepath.Dir(keyFile)}
+		return func(k string) string { return env[k] }
+	}
+	e2eGit(t, dir, "init", "-q", "--bare", "-b", "main", g.origin)
+	e2eGit(t, dir, "clone", "-q", g.origin, g.seed)
+	for p, body := range map[string]string{
+		runner.GatesFile:    "checks:\n  - {name: test, run: 'test ! -e BROKEN'}\n",
+		runner.LandListFile: "risk engine/\nuncounted README.md\nuncounted news/\nbuilt dist/\n",
+		"README.md":         "# App\n\none\n\ntwo\n\nthree\n\nfour\n\nfive\n",
+		"news/entries.txt":  "one\n\ntwo\n\nthree\n\nfour\n\nfive\n",
+		"dist/app.js":       "built 1\n",
+		"app.txt":           "one\n\ntwo\n\nthree\n\nfour\n\nfive\n",
+		"engine/core.txt":   "core\n",
+	} {
+		writeIn(t, g.seed, p, body)
+	}
+	e2eGit(t, g.seed, "add", ".")
+	e2eGit(t, g.seed, "commit", "-q", "-m", "start")
+	e2eGit(t, g.seed, "push", "-q", "origin", "HEAD:main")
+	def := workflow.Starting
+	def.Trigger, def.Project = workflow.TriggerManual, workflow.Project{Mode: workflow.ProjectFixed, Directory: "/w/app"}
+	def.Steps = []workflow.Step{
+		{ID: "build", Kind: workflow.KindStep, Title: "Do the work", Instructions: "Build."},
+		{ID: "meets", Kind: workflow.KindGate, Title: "Meets the request", Instructions: "Check that it does what was asked."},
+		{ID: "signoff", Kind: workflow.KindSignoff, Title: "Sign-off", Instructions: "Ask."},
+		{ID: "land", Kind: workflow.KindStep, Title: "Land", Instructions: "Push and watch."},
+	}
+	g.wf = createWorkflow(t, h, def)
+	return g
+}
+
+func writeIn(t *testing.T, dir, p, body string) {
+	t.Helper()
+	f := filepath.Join(dir, p)
+	if err := os.MkdirAll(filepath.Dir(f), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// main lands a commit on the repository's main, as another run would.
+func (g *signoffRig) main(files map[string]string) {
+	g.t.Helper()
+	e2eGit(g.t, g.seed, "pull", "-q", "--rebase", "origin", "main")
+	for p, body := range files {
+		writeIn(g.t, g.seed, p, body)
+	}
+	e2eGit(g.t, g.seed, "add", ".")
+	e2eGit(g.t, g.seed, "commit", "-q", "-m", "someone else's change")
+	e2eGit(g.t, g.seed, "push", "-q", "origin", "HEAD:main")
+}
+
+type v1Land struct {
+	g              *signoffRig
+	id, orch, work string
+}
+
+func (g *signoffRig) start(files map[string]string) *v1Land {
+	g.t.Helper()
+	g.runsSoFar++
+	r := &v1Land{g: g, orch: fmt.Sprintf("orch-%d", g.runsSoFar), work: filepath.Join(filepath.Dir(g.seed), fmt.Sprintf("work-%d", g.runsSoFar))}
+	r.id = startRun(g.t, g.h, g.wf, "Change the app")
+	for ws := g.b.command(); ; ws = g.b.command() {
+		if ws.Kind == hostclient.CreateWorkspaceKind { // past what earlier runs were sent
+			succeed(g.t, g.b, ws, `{"workspaceId":"w-`+r.orch+`","agentId":"`+r.orch+`"}`)
+			break
+		}
+	}
+	e2eGit(g.t, filepath.Dir(g.seed), "clone", "-q", g.origin, r.work)
+	// The CLI rebases with the checkout's own identity: the image build's host has none.
+	e2eGit(g.t, r.work, "config", "user.name", "Run")
+	e2eGit(g.t, r.work, "config", "user.email", "run@example.com")
+	r.commit(files)
+	return r
+}
+
+func (r *v1Land) commit(files map[string]string) {
+	r.g.t.Helper()
+	for p, body := range files {
+		writeIn(r.g.t, r.work, p, body)
+	}
+	e2eGit(r.g.t, r.work, "add", ".")
+	e2eGit(r.g.t, r.work, "commit", "-q", "-m", "the run's change")
+}
+
+func (r *v1Land) cli(agent string, args ...string) (int, string) {
+	r.g.t.Helper()
+	var out, errb bytes.Buffer
+	args = append([]string{args[0], "--run", r.id}, args[1:]...)
+	code := workflow.CLI(r.g.t.Context(), args, r.g.getenv(agent, r.work), strings.NewReader("Please approve."), &out, &errb, r.g.srv.Client())
+	return code, out.String() + errb.String()
+}
+
+func (r *v1Land) must(agent string, args ...string) string {
+	r.g.t.Helper()
+	code, out := r.cli(agent, args...)
+	if code != 0 {
+		r.g.t.Fatalf("%v: exit %d\n%s", args, code, out)
+	}
+	return out
+}
+
+// toSignoff takes the run to its sign-off step and asks.
+func (r *v1Land) toSignoff() *v1Land {
+	r.g.t.Helper()
+	r.must(r.orch, "next", "--summary", "built")
+	r.must(r.orch, "next", "--summary", "passed")
+	r.must(r.orch, "ask", "--note", "-")
+	return r
+}
+
+// answer is the owner's reply in the browser.
+func (r *v1Land) answer(body map[string]any) (int, string) {
+	r.g.t.Helper()
+	b, _ := json.Marshal(body)
+	rec := call(r.g.t, r.g.h, http.MethodPost, "/api/workflow-runs/"+r.id+"/reply", string(b), sameOriginFetch)
+	return rec.Code, rec.Body.String()
+}
+
+func (r *v1Land) approve(hold string) {
+	r.g.t.Helper()
+	if code, out := r.answer(map[string]any{"text": "Ship it", "approve": true, "hold": hold}); code != http.StatusNoContent {
+		r.g.t.Fatalf("approve %q: %d %s", hold, code, out)
+	}
+}
+
+// approved takes the run, approved, to its land step.
+func (r *v1Land) approved() *v1Land {
+	r.g.t.Helper()
+	r.toSignoff().approve("")
+	r.must(r.orch, "next", "--summary", "approved")
+	r.at("land")
+	return r
+}
+
+func (r *v1Land) step() (status, id string) {
+	r.g.t.Helper()
+	if err := r.g.d.Owner.QueryRow(r.g.t.Context(), `SELECT r.status, v.definition->'steps'->r.step->>'id' FROM workflow_runs r
+		JOIN workflow_versions v USING (workflow_id, version) WHERE r.id = $1`, r.id).Scan(&status, &id); err != nil {
+		r.g.t.Fatal(err)
+	}
+	return status, id
+}
+
+func (r *v1Land) at(id string) {
+	r.g.t.Helper()
+	if status, at := r.step(); status != workflow.Running || at != id {
+		r.g.t.Fatalf("the run is %s at %s, want running at %s", status, at, id)
+	}
+}
+
+func (r *v1Land) events(kind string) int {
+	r.g.t.Helper()
+	return countRows(r.g.t, r.g.d, `SELECT count(*) FROM workflow_run_events WHERE run_id = $1 AND kind = $2`, r.id, kind)
+}
+
+func (r *v1Land) lastBack() string {
+	r.g.t.Helper()
+	var text string
+	if err := r.g.d.Owner.QueryRow(r.g.t.Context(), `SELECT text FROM workflow_run_events WHERE run_id = $1 AND kind = 'back' ORDER BY id DESC LIMIT 1`, r.id).Scan(&text); err != nil {
+		r.g.t.Fatal(err)
+	}
+	return text
+}
+
+// lands asks to land, wants to be told to push, and pushes and reports as told.
+func (r *v1Land) lands() {
+	r.g.t.Helper()
+	out := r.must("worker", "land")
+	if !strings.Contains(out, "git push origin HEAD:main") || strings.Contains(out, "review --run") {
+		r.g.t.Fatalf("land does not say to push:\n%s", out)
+	}
+	base := strings.TrimSpace(e2eGit(r.g.t, r.work, "rev-parse", "origin/main"))
+	e2eGit(r.g.t, r.work, "push", "-q", "origin", "HEAD:main") // never a force: it is on main
+	r.must("worker", "landed", "--range", base+"..HEAD")
+}
+
+const appLine3 = "one\n\ntwo\n\nTHREE\n\nfour\n\nfive\n"
+
+// (a) and the approval's record.
+func TestAnApprovedRunLandsOverAnUnrelatedMainMove(t *testing.T) {
+	t.Parallel()
+	g := newSignoffRig(t, "app")
+	r := g.start(map[string]string{"app.txt": appLine3})
+	head := strings.TrimSpace(e2eGit(t, r.work, "rev-parse", "HEAD"))
+	base := strings.TrimSpace(e2eGit(t, r.work, "rev-parse", "origin/main"))
+	r.approved()
+	var sha, onBase string
+	var patch []string
+	if err := g.d.Owner.QueryRow(t.Context(), `SELECT sha, base, patch FROM signoff_changes WHERE run_id = $1 AND approved_at IS NOT NULL`, r.id).Scan(&sha, &onBase, &patch); err != nil {
+		t.Fatal(err)
+	}
+	if sha != head || onBase != base || len(patch) != 1 || !strings.HasSuffix(patch[0], " app.txt") {
+		t.Fatalf("the approval kept %s on %s, patch %q; want %s on %s", sha, onBase, patch, head, base)
+	}
+	g.main(map[string]string{"other.txt": "other\n"})
+	r.lands()
+	if asks, backs := r.events("ask"), r.events("back"); asks != 1 || backs != 0 {
+		t.Errorf("%d asks and %d backs, want one ask and no back", asks, backs)
+	}
+	if n := countRows(t, g.d, `SELECT count(*) FROM land_checks WHERE run_id = $1 AND outcome = 'land' AND review IS NULL AND (detail->>'moved')::boolean`, r.id); n != 1 {
+		t.Errorf("%d land checks that land, want 1", n)
+	}
+	if got := e2eGit(t, g.origin, "show", "main:app.txt"); strings.TrimSpace(got) != strings.TrimSpace(appLine3) {
+		t.Errorf("main has %q", got)
+	}
+}
+
+// (b) and the rule's other ways back to the sign-off: a conflict, and checks that fail.
+func TestALandThatIsNotTheApprovedChangeGoesBackToSignoff(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		do   func(g *signoffRig, r *v1Land)
+		want string
+	}{
+		{"the change was edited", func(g *signoffRig, r *v1Land) {
+			g.main(map[string]string{"other.txt": "other\n"})
+			r.commit(map[string]string{"app.txt": appLine3 + "more\n"})
+		}, "the change is not the approved one"},
+		{"the rebase conflicts", func(g *signoffRig, r *v1Land) {
+			g.main(map[string]string{"app.txt": "one\n\ntwo\n\n3\n\nfour\n\nfive\n"})
+		}, "the rebase on the base branch conflicts"},
+		{"the checks fail", func(g *signoffRig, r *v1Land) {
+			g.main(map[string]string{"BROKEN": "yes\n"})
+		}, "the checks failed on the rebased commit"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			g := newSignoffRig(t, "app")
+			r := g.start(map[string]string{"app.txt": appLine3}).approved()
+			tc.do(g, r)
+			out := r.must("worker", "land")
+			if !strings.Contains(out, tc.want) || strings.Contains(out, "git push origin") {
+				t.Fatalf("land says:\n%s\nwant %q", out, tc.want)
+			}
+			r.at("signoff")
+			if why := r.lastBack(); !strings.Contains(why, tc.want) {
+				t.Errorf("back's reason is %q, want %q", why, tc.want)
+			}
+			if st := e2eGit(t, r.work, "status", "--porcelain=v2", "--branch"); strings.Contains(st, "u ") || strings.Contains(st, "(detached)") {
+				t.Errorf("the rebase was left open:\n%s", st)
+			}
+			// The old approval does not land the new change: the run asks again.
+			if code, out := r.cli("worker", "land"); code == 0 {
+				t.Errorf("land at the sign-off step: %s", out)
+			}
+		})
+	}
+}
+
+// (c)
+func TestMainChangingARunsFileRepeatsTheReviewAndKeepsTheSignoff(t *testing.T) {
+	t.Parallel()
+	for _, verdict := range []string{"pass", "fail"} {
+		t.Run(verdict, func(t *testing.T) {
+			t.Parallel()
+			g := newSignoffRig(t, "app")
+			r := g.start(map[string]string{"app.txt": appLine3}).approved()
+			g.main(map[string]string{"app.txt": "ONE\n\ntwo\n\nthree\n\nfour\n\nfive\n"})
+			out := r.must("worker", "land")
+			if !strings.Contains(out, "app.txt") || !strings.Contains(out, "intelligence workflow review --run "+r.id) || strings.Contains(out, "git push origin") {
+				t.Fatalf("land does not ask for a review:\n%s", out)
+			}
+			r.at("land")
+			// The review comes from an agent that neither ran the build nor landed.
+			for _, agent := range []string{r.orch, "worker", ""} {
+				if code, out := r.cli(agent, "review", "pass"); code == 0 {
+					t.Errorf("%q reviewed: %s", agent, out)
+				}
+			}
+			if out := r.must("worker", "land"); strings.Contains(out, "git push origin") {
+				t.Fatalf("landed before the review:\n%s", out)
+			}
+			if verdict == "fail" {
+				r.must("reviewer", "review", "fail", "--summary", "ONE and THREE contradict each other.")
+				r.at("signoff")
+				if why := r.lastBack(); !strings.Contains(why, "ONE and THREE contradict each other.") {
+					t.Errorf("back's reason is %q", why)
+				}
+				return
+			}
+			r.must("reviewer", "review", "pass", "--summary", "Still right.")
+			g.main(map[string]string{"other.txt": "main moved again, elsewhere\n"})
+			r.lands()
+			if asks, backs := r.events("ask"), r.events("back"); asks != 1 || backs != 0 {
+				t.Errorf("%d asks and %d backs, want the kept sign-off", asks, backs)
+			}
+		})
+	}
+}
+
+// (d)
+func TestReadmeNewsAndBuiltFilesNeedNoSecondReview(t *testing.T) {
+	t.Parallel()
+	g := newSignoffRig(t, "app")
+	r := g.start(map[string]string{
+		"app.txt": appLine3, "README.md": "# App\n\none\n\ntwo\n\nthree\n\nfour\n\nFIVE\n",
+		"news/entries.txt": "one\n\ntwo\n\nthree\n\nfour\n\nFIVE\n",
+	}).approved()
+	g.main(map[string]string{"README.md": "# App\n\nONE\n\ntwo\n\nthree\n\nfour\n\nfive\n", "news/entries.txt": "ONE\n\ntwo\n\nthree\n\nfour\n\nfive\n",
+		"dist/app.js": "built 2\n"})
+	r.lands()
+}
+
+// (e)
+func TestARiskListFileOnMainCountsOnlyWhenTheRunHasOneToo(t *testing.T) {
+	t.Parallel()
+	g := newSignoffRig(t, "app")
+	plain := g.start(map[string]string{"app.txt": appLine3}).approved()
+	risky := g.start(map[string]string{"engine/other.txt": "other\n"}).approved()
+	g.main(map[string]string{"engine/core.txt": "CORE\n"})
+	if out := risky.must("worker", "land"); !strings.Contains(out, "risk list") || !strings.Contains(out, "engine/core.txt") || strings.Contains(out, "git push origin") {
+		t.Errorf("both on the risk list, and land says:\n%s", out)
+	}
+	plain.lands()
+}
+
+// (f)
+func TestPersonalDataWarehouseAlwaysReviewsAfterARebase(t *testing.T) {
+	t.Parallel()
+	g := newSignoffRig(t, "personal-data-warehouse")
+	r := g.start(map[string]string{"app.txt": appLine3}).approved()
+	for i := range 2 {
+		g.main(map[string]string{fmt.Sprintf("other-%d.txt", i): "other\n"})
+		if out := r.must("worker", "land"); !strings.Contains(out, "review --run") || strings.Contains(out, "git push origin") {
+			t.Fatalf("rebase %d landed with no review:\n%s", i+1, out)
+		}
+		r.must(fmt.Sprintf("reviewer-%d", i), "review", "pass")
+	}
+	r.lands()
+	if asks, backs := r.events("ask"), r.events("back"); asks != 1 || backs != 0 {
+		t.Errorf("%d asks and %d backs, want the kept sign-off", asks, backs)
+	}
+}
+
+// An approval that recorded no commit (an older CLI, or an ask made outside the checkout) changes
+// nothing: the run lands the way its step says.
+func TestAnApprovalWithNoCommitLandsAsBefore(t *testing.T) {
+	t.Parallel()
+	g := newSignoffRig(t, "app")
+	r := g.start(map[string]string{"app.txt": appLine3})
+	work := r.work
+	r.work = t.TempDir()
+	r.approved()
+	r.work = work
+	g.main(map[string]string{"other.txt": "other\n"})
+	if out := r.must("worker", "land"); !strings.Contains(out, "nothing to compare") {
+		t.Errorf("land says:\n%s", out)
+	}
+	r.at("land")
+}
+
+// undeclared is a rig whose repository declares no checks: neither gates.yaml nor make test in AGENTS.md.
+func undeclared(t *testing.T, name string) *signoffRig {
+	t.Helper()
+	g := newSignoffRig(t, name)
+	e2eGit(t, g.seed, "rm", "-q", runner.GatesFile)
+	e2eGit(t, g.seed, "commit", "-q", "-m", "no declared checks")
+	g.main(map[string]string{"AGENTS.md": "Run ./check before a commit.\n"})
+	return g
+}
+
+// A repository that declares no checks lands only once its own test command, which the worker names,
+// has passed on the rebased commit: not run, nothing is decided, and failing, the sign-off is off.
+func TestALandInARepositoryWithNoChecksNeedsItsTestsRun(t *testing.T) {
+	t.Parallel()
+	const tests = "echo ran >> \"$(git rev-parse --git-dir)/ran\"; test ! -e BROKEN || { echo app is broken; exit 1; }"
+	landChecks := func(r *v1Land) int {
+		return countRows(r.g.t, r.g.d, `SELECT count(*) FROM land_checks WHERE run_id = $1`, r.id)
+	}
+	// notRun wants land to refuse and to say how to go on, with nothing decided.
+	notRun := func(r *v1Land, args ...string) {
+		r.g.t.Helper()
+		before := landChecks(r)
+		code, out := r.cli("worker", append([]string{"land"}, args...)...)
+		if code == 0 || !strings.Contains(out, "--test") || strings.Contains(out, "git push origin") || strings.Contains(out, "review --run") {
+			r.g.t.Fatalf("land with no tests run: exit %d\n%s", code, out)
+		}
+		if n := landChecks(r); n != before {
+			r.g.t.Fatalf("land recorded %d checks with no tests run", n-before)
+		}
+		r.at("land")
+	}
+	for _, name := range []string{"app", "personal-data-warehouse"} {
+		always := name == "personal-data-warehouse"
+		t.Run(name+" pass", func(t *testing.T) {
+			t.Parallel()
+			g := undeclared(t, name)
+			r := g.start(map[string]string{"app.txt": appLine3}).approved()
+			g.main(map[string]string{"other.txt": "other\n"})
+			notRun(r)
+			notRun(r, "--test", "no-such-command-here") // it did not run, so it says nothing about the change
+			out := r.must("worker", "land", "--test", tests)
+			if always {
+				if !strings.Contains(out, "review --run") || strings.Contains(out, "git push origin") {
+					t.Fatalf("landed with no review:\n%s", out)
+				}
+				r.must("reviewer", "review", "pass")
+			}
+			r.lands() // the commit whose tests passed: not run again
+			if ran, err := os.ReadFile(filepath.Join(r.work, ".git", "ran")); err != nil || string(ran) != "ran\n" {
+				t.Errorf("the tests ran %q times (%v), want once", ran, err)
+			}
+			if n := countRows(t, g.d, `SELECT count(*) FROM land_checks WHERE run_id = $1 AND outcome = 'land' AND (detail->>'tested')::boolean AND detail->>'checks' LIKE '%BROKEN%passed'`, r.id); n == 0 {
+				t.Error("no land check names the tests that passed")
+			}
+		})
+		t.Run(name+" fail", func(t *testing.T) {
+			t.Parallel()
+			g := undeclared(t, name)
+			r := g.start(map[string]string{"app.txt": appLine3}).approved()
+			g.main(map[string]string{"BROKEN": "yes\n"})
+			if out := r.must("worker", "land", "--test", tests); strings.Contains(out, "git push origin") || strings.Contains(out, "review --run") {
+				t.Fatalf("land with failing tests:\n%s", out)
+			}
+			r.at("signoff")
+			if why := r.lastBack(); !strings.Contains(why, "the checks failed on the rebased commit") || !strings.Contains(why, "app is broken") {
+				t.Errorf("back's reason is %q", why)
+			}
+		})
+	}
+	t.Run("main has not moved", func(t *testing.T) {
+		t.Parallel()
+		r := undeclared(t, "app").start(map[string]string{"app.txt": appLine3}).approved()
+		notRun(r)
+		r.must("worker", "land", "--test", tests)
+		r.lands()
+	})
+	t.Run("main moves after the tests", func(t *testing.T) {
+		t.Parallel()
+		g := undeclared(t, "app")
+		r := g.start(map[string]string{"app.txt": appLine3}).approved()
+		r.must("worker", "land", "--test", tests)
+		g.main(map[string]string{"other.txt": "other\n"})
+		notRun(r)
+	})
+}
+
+// The server does not take a check that ran no tests for one whose tests passed.
+func TestTheServerRefusesALandWithNoTestsRun(t *testing.T) {
+	t.Parallel()
+	g := newSignoffRig(t, "app")
+	r := g.start(map[string]string{"app.txt": appLine3}).approved()
+	head, base := e2eGit(t, r.work, "rev-parse", "HEAD"), e2eGit(t, r.work, "rev-parse", "origin/main")
+	for _, always := range []bool{false, true} {
+		body := mustJSON(t, map[string]any{"move": "land", "check": runner.LandCheck{Approved: head, Head: head, Base: base, From: base, Moved: true, Always: always}})
+		rec := call(t, anon(g.h), http.MethodPost, "/api/workflow-runs/"+r.id+"/moves", body, map[string]string{"Authorization": "Bearer " + keyOf(t, g.h, "host-1")})
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "tests") {
+			t.Errorf("always %t: %d %s", always, rec.Code, rec.Body)
+		}
+	}
+	if n := countRows(t, g.d, `SELECT count(*) FROM land_checks WHERE run_id = $1`, r.id); n != 0 {
+		t.Errorf("%d land checks recorded, want none", n)
+	}
+}

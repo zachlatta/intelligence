@@ -728,7 +728,7 @@ var Starting = Definition{
 		{ID: "signoff", Kind: KindSignoff, Title: "Zach's sign-off", Instructions: "If the change is only what Zach asked for, with no broader architecture change " +
 			"(new tables, dependencies, contracts or boundaries), skip this step.\n\nOtherwise write him a note in Markdown: the original task, " +
 			"the architecture change before and after, before and after screenshots, and anything he needs to decide, with your recommendation. " +
-			"Ask, then do what his reply says."},
+			"Ask, then do what his reply says. Main moving is no reason to come back here: his approval is for the change, and the land step rebases it."},
 		{ID: "public", Kind: KindGate, Title: "Public repo check", Instructions: "Check the repository's visibility " +
 			"(gh repo view <owner/name> --json visibility). If it is private, skip this step.\n\n" +
 			"If it is public, have a fresh sub-agent review every outgoing commit, not only the final diff: list them with " +
@@ -743,7 +743,7 @@ var Starting = Definition{
 			"Aggregate-only and no-secrets do not make internal data publishable. " +
 			"It also checks for secrets, hostnames, private addresses, home-directory paths and personal emails, and fixes small ones here. " +
 			"Move on when no outgoing commit adds anything private."},
-		{ID: "land", Kind: KindStep, Title: "Land and deploy", Instructions: "Rebase on origin/main, land on main without a pull request (unless Zach's request asks for one), otherwise the way the repository's AGENTS.md says, " +
+		{ID: "land", Kind: KindStep, Title: "Land and deploy", Instructions: "Rebase on origin/main (intelligence workflow land does, and says whether the sign-off still stands), land on main without a pull request (unless Zach's request asks for one), otherwise the way the repository's AGENTS.md says, " +
 			"and wait until the deploy reports the new version. " +
 			"The landing step also applies the run's approved external changes (skill edits, queued mutations). " +
 			"Then move on, which finishes the run."},

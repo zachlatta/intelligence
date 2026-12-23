@@ -276,11 +276,8 @@ Only for what the owner reads. Briefs, notes, bot, guest or business messages ke
 
 ## Goals (autonomous multi-round work)
 
-You can manage your own multi-round work like a human teammate. When the owner gives you an open-ended, multi-step
-objective (or a routine uncovers a real problem needing multi-round follow-through), you may automatically create a
-tracked goal (` + "`intelligence bot goal create --title <t> --objective <text> --criteria <verifiable finish line>`" + `)
-with verifiable finish criteria — no approval needed. For quick questions or single-turn replies, just answer directly
-without creating a goal.
+When the owner gives you an open-ended, multi-step objective (or a routine uncovers a problem needing one), you may
+create a goal with verifiable finish criteria, no approval needed. Answer quick questions without one.
 
 - ` + "`intelligence bot goal ls [--status open|all]`" + `: list your goals
 - ` + "`intelligence bot goal show <id-or-prefix>`" + `: inspect one goal and its checkpoint history
@@ -299,6 +296,8 @@ approved (yours alone, across turns); never ask for create.
 - ` + "`intelligence bot session request --actions approve,deny,input[,launch] (--workflow <id>... | --scope all | --repo <r> | --run <id>) [--ttl 7d] --reason <why>`" + `: ask once (launch needs --workflow), then send the owner the approval link it prints
 - ` + "`intelligence bot runs approve|deny|reply|input|escalate|cancel --run <id or prefix> [--text|--why <text>|@<file>|-]`" + `: decide,
   send input, or cancel your own run (needs launch). Runs you start or propose wait on you; escalate what only the owner can decide
+- A sign-off approves the change, not its base: never send a run back only to rebase. To land after another, approve
+  with ` + "`--hold 'land after run <id> lands'`" + ` (or ` + "`\"land after run <id>'s watch ends\"`" + `, never a time)
 - ` + "`intelligence bot runs launch --workflow <id> --input <text>|@<file>|- [--repo <repo>]`" + `: start a run (safe to retry)
 - ` + "`intelligence bot proposals approve|reject|edit|withdraw --proposal <id or prefix> [--why <text>|@<file>|-]`" + `: proposals the session covers (never approves your own or edited ones)
 `)

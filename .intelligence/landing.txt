@@ -1,0 +1,40 @@
+# What a change on main means for a run whose sign-off was approved before it (README, Workflows,
+# Approved changes and holds). A rebase keeps the sign-off when the patch is the approved one; the
+# review gate runs again when main changed a file the run changes, or both changed a file on the
+# risk list. This is the one copy of the list: change it here.
+#
+#   risk <path> [<table>...]  on the risk list; with tables, an SQL file only when it changes one
+#   uncounted <path>          both may change it: it is not one of the run's files
+#   built <path>              made by a build: not one of the run's files, nor part of its patch
+#
+# A path ending in / is a folder and all in it; * matches within one name (also in a table's).
+
+uncounted README.md
+uncounted internal/whatsnew/
+built internal/web/dist/
+
+# Agents, hosts, the gateway and logins: a failure here stops every bot and run.
+risk internal/paseo/
+risk internal/hostclient/
+risk internal/fleet/
+risk internal/gateway/
+risk internal/gatewayrelay/
+risk internal/gatewayauth/
+risk internal/runcreds/
+risk internal/subbroker/
+# How a bot's turn starts and runs.
+risk internal/bot/engine.go
+risk internal/bot/turns.go
+risk internal/bot/scheduler.go
+risk internal/bot/start_retry.go
+risk internal/bot/container.go
+risk internal/bot/goals_engine.go
+risk internal/bot/lanes.go
+# The model picker.
+risk internal/workflow/model_*.go
+# The outage alert.
+risk internal/hostwatch/
+# Migrations of bot, host, command and credential tables.
+risk internal/db/migrations/ bot* host* command* *credential* *secret* *token* broker_* sessions accounts
+# This list.
+risk .intelligence/landing.txt

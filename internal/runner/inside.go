@@ -347,7 +347,7 @@ func git(ctx context.Context, env []string, dir string, args ...string) (string,
 		if len(msg) > 2000 {
 			msg = "…" + msg[len(msg)-2000:]
 		}
-		return "", fmt.Errorf("git %s: %v: %s", strings.Join(args[:min(1, len(args))], ""), err, Redact(msg))
+		return "", fmt.Errorf("git %s: %w: %s", strings.Join(args[:min(1, len(args))], ""), err, Redact(msg))
 	}
 	return strings.TrimSpace(out.String()), nil
 }

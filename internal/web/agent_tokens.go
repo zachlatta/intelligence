@@ -398,19 +398,24 @@ func (a *app) agentTokenRevokeSelf(t workflow.AgentToken) http.HandlerFunc {
 	}
 }
 
-// agentTokenRunAction: POST /api/agent-token/runs/{id}/{action} {"text"} with the token: approve
-// (a sign-off), deny (what a waiting run asked), reply (to an ask), input (more input), escalate
+// agentTokenRunAction: POST /api/agent-token/runs/{id}/{action} {"text", "hold"?} with the token: approve
+// (a sign-off, with a hold on another run if it should land after that one), deny (what a waiting run asked), reply (to an ask), input (more input), escalate
 // or cancel (for runs it owns/started, with launch). {id} may be a prefix of the run's id.
 // 200 {"message", "runId", "status"}.
 func (a *app) agentTokenRunAction(t workflow.AgentToken) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Text string `json:"text"`
+			Hold string `json:"hold"` // approve: "land after run <id> lands" or "land after run <id>'s watch ends"
 		}
 		if !decodeWorkflowJSON(w, r, &req) {
 			return
 		}
 		action := r.PathValue("action")
+		if req.Hold != "" && action != workflow.AgentTokenApprove {
+			workflowMessage(w, http.StatusBadRequest, "a hold goes with approve")
+			return
+		}
 		switch action {
 		case workflow.AgentTokenApprove, workflow.AgentTokenDeny, "reply", workflow.AgentTokenInput, workflow.AgentTokenEscalate, workflow.AgentTokenCancel:
 		default:
@@ -438,7 +443,7 @@ func (a *app) agentTokenRunAction(t workflow.AgentToken) http.HandlerFunc {
 			workflowResult(w, "", err)
 			return
 		}
-		err = a.wf.ActWithAgentToken(r.Context(), t, id, action, req.Text, r.Header.Get(workflow.AgentHeader))
+		err = a.wf.ActWithAgentToken(workflow.WithSignoffHold(r.Context(), req.Hold), t, id, action, req.Text, r.Header.Get(workflow.AgentHeader))
 		if errors.Is(err, workflow.ErrAgentTokenInvalid) {
 			workflowMessage(w, http.StatusUnauthorized, err.Error())
 			return

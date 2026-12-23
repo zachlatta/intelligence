@@ -127,6 +127,9 @@ type RunContainerLandArgs struct {
 	RequestID  int64  `json:"requestId"`
 	Generation *int   `json:"generation,omitempty"`
 	Repo       string `json:"repo,omitempty"`
+	// Approval is the sign-off approval the commit lands on (absent: nothing to compare it with, or
+	// an older server).
+	Approval *runner.LandApproval `json:"approval,omitempty"`
 }
 
 // RunContainerVerifyArgs verifies the deploy of Sha, which land request RequestID landed on Base
@@ -237,7 +240,7 @@ func parseRunContainer(kind string, decode func(any) error) (any, error) {
 			return nil, err
 		}
 		if !runIDOK(a.RunID) || !commitIDPattern.MatchString(a.Sha) || (a.Attested != "" && !commitIDPattern.MatchString(a.Attested)) || a.RequestID <= 0 ||
-			(a.Generation != nil && *a.Generation < 0) {
+			(a.Generation != nil && *a.Generation < 0) || (a.Approval != nil && !commitIDPattern.MatchString(a.Approval.Sha)) {
 			return nil, errors.New("run_container_land needs runId, a commit's sha and a requestId")
 		}
 		return a, nil
@@ -307,7 +310,7 @@ func executeRunContainer(ctx context.Context, rc RunContainers, cmd Command, par
 	case RunContainerLandArgs:
 		var r runner.LandResult
 		r, err = rc.Land(ctx, runner.LandRequest{RunID: a.RunID, Sha: a.Sha, Attested: a.Attested, RequestID: a.RequestID,
-			CommandID: cmd.ID, Generation: a.Generation, Repo: a.Repo, Redelivery: cmd.Attempt > 1})
+			CommandID: cmd.ID, Generation: a.Generation, Repo: a.Repo, Approval: a.Approval, Redelivery: cmd.Attempt > 1})
 		if err != nil {
 			return CommandResult{}, err
 		}

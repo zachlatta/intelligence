@@ -704,6 +704,8 @@
         return "↪ Reply sent";
       case "signoff_approved":
         return "✓ Sign-off approved";
+      case "land_check":
+        return "Land check";
       case "denied":
         return "✕ Denied";
       case "signoff_required":
@@ -1239,6 +1241,23 @@
     };
     const storeBtn = $("#store-secrets");
     const storeApproveBtn = $("#store-secrets-approve");
+    const holdKind = $("#hold-kind");
+    const holdRun = $("#hold-run");
+    if (holdKind && holdRun) {
+      const showRun = () => {
+        holdRun.hidden = holdKind.value === "";
+      };
+      holdKind.onchange = showRun;
+      showRun();
+    }
+    const signoffHold = () => {
+      if (!holdKind?.value)
+        return "";
+      const id = /[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|^[0-9a-f]{8}[0-9a-f-]*$/i.exec(holdRun?.value.trim() ?? "")?.[0];
+      if (!id)
+        return null;
+      return holdKind.value === "watch" ? `land after run ${id}'s watch ends` : `land after run ${id} lands`;
+    };
     const submitReply = async (approve, withoutSecrets = false) => {
       if (sending)
         return;
@@ -1249,6 +1268,12 @@
         return;
       }
       const action = send.dataset.runAction ?? "reply";
+      const hold = approve ? signoffHold() : "";
+      if (hold === null) {
+        err("Name the run this one should land after: paste its id or link.");
+        $("#hold-run")?.focus();
+        return;
+      }
       if (action === "reply" && !withoutSecrets && holdForSecrets(approve))
         return;
       hideSecretsConfirm();
@@ -1278,7 +1303,7 @@
           location.href = "/workflow-runs/" + data.id;
           return;
         }
-        const body = approve ? { text, approve: true } : { text };
+        const body = approve ? { text, approve: true, ...hold ? { hold } : {} } : { text };
         await post(`/api/workflow-runs/${run}/${action}`, body);
         reply.value = "";
         replyAttachments?.clear();

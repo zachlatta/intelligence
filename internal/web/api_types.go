@@ -81,6 +81,9 @@ type replyToRunRequest struct {
 	Text       string `json:"text"`
 	Approve    bool   `json:"approve,omitempty"`
 	AskEventID int64  `json:"askEventId,omitempty"`
+	// Hold has the approved run land after another one: "land after run <id> lands" or
+	// "land after run <id>'s watch ends". Only with approve.
+	Hold string `json:"hold,omitempty"`
 }
 
 // bulkReplyRequest is POST /api/workflow-runs/replies: up to maxBulkReplies replies, each to a

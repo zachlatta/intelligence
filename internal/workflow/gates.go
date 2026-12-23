@@ -359,10 +359,23 @@ func recordStepAgents(ctx context.Context, tx pgx.Tx, r run) error {
 // that already supplied a verdict on a different gate in the same run. Verdict updates on the same
 // gate and legitimate nested checkers are preserved.
 func (e *Engine) review(ctx context.Context, tx pgx.Tx, r run, m Move) (string, error) {
+	if r.Runtime != RuntimeContainer && onLandStep(r) {
+		return e.landReview(ctx, tx, r, m) // land_rule.go
+	}
 	if r.Runtime != RuntimeContainer {
 		return "", bad("review records a V2 run's gate verdict; this run is not V2: leave its gates to their instructions.")
 	}
-	if r.Step < 0 || r.Step >= len(r.Def.Steps) || r.Def.Steps[r.Step].Kind != KindGate {
+	var again *landApproval // the approval whose review a land asked for again (land_rule.go)
+	if landApplies(r) {
+		a, err := approvalToLand(ctx, tx, r.ID)
+		if err != nil {
+			return "", err
+		}
+		if a != nil && a.pending != 0 {
+			again = a
+		}
+	}
+	if again == nil && (r.Step < 0 || r.Step >= len(r.Def.Steps) || r.Def.Steps[r.Step].Kind != KindGate) {
 		return "", conflict("A review is recorded during a gate step; this run is not at one.")
 	}
 	if r.Repo == "" {
@@ -506,6 +519,21 @@ func (e *Engine) review(ctx context.Context, tx pgx.Tx, r run, m Move) (string, 
 	}
 	if err := e.event(ctx, tx, r, "review", ptr(r.Step), nil, text); err != nil {
 		return "", err
+	}
+	if again != nil {
+		if verdict == runner.GatePass {
+			// Its checks run at the reviewed commit, as they do for a gate.
+			g, err := latestGateRun(ctx, tx, r.ID, rep.Head)
+			if err != nil {
+				return "", err
+			}
+			if g == nil {
+				if err := e.queueGate(ctx, tx, r, rep.Head, r.Step); err != nil {
+					return "", err
+				}
+			}
+		}
+		return e.finishLandReview(ctx, tx, r, *again, reviewer, rep.Head, m)
 	}
 	return fmt.Sprintf("Review recorded at %s: %s. It counts for this gate at this commit only; a new commit needs a new review. "+
 		"Report your verdict to the orchestrator, then end your turn.", shortSha(rep.Head), verdict), nil

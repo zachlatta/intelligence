@@ -1,5 +1,13 @@
 [
   {
+    "id": "signoff-land-after-another-run",
+    "released": "2026-12-23",
+    "title": "Approve a sign-off once: it survives a rebase, and can wait for another run",
+    "summary": "A sign-off now approves the change itself. When main moves, the run rebases and lands on the approval it has; it asks you again only if the rebase conflicts, the change is different or the tests fail. If main touched the same files, the review runs again first. On a run's page (/workflow-runs), beside Approve sign-off, you can also have it land after another run lands or after that run's watch ends. It then waits on that run, not on you, and asks again if that run fails or is canceled.",
+    "media": "signoff-land-after-another-run.png",
+    "mediaAlt": "A workflow run's page on a local instance with throwaway data: Add a watering calendar is waiting on run 2b6f1c1e (Move the plant list to its own page) to land. A note says it is approved with a hold and lands by itself; below are Approve sign-off, Send reply and the Once approved, land menu."
+  },
+  {
     "id": "signoff-secrets-in-chat",
     "released": "2026-12-23",
     "title": "Give a sign-off's secrets right in the chat",

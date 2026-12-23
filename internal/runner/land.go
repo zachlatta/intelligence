@@ -45,6 +45,11 @@ const (
 	// outcome, the branch was already at the commit, or a delivery of this land started and never
 	// recorded how it ended). Nothing retries it on its own.
 	LandUncertain = "uncertain"
+	// LandReviewNeeded: rebased, the commit is the approved change and its checks passed, but the base
+	// branch moved in a way that wants the review gate again (LandCheck.Verdict). Nothing was pushed.
+	LandReviewNeeded = "review_needed"
+	// LandPatchChanged: the rebased commit is not the change the sign-off approved. Nothing was pushed.
+	LandPatchChanged = "patch_changed"
 	// LandNotRun: the land stopped before any push: nothing was pushed.
 	LandNotRun = "not_run"
 )
@@ -62,6 +67,10 @@ const maxLandText = 16 << 10
 // LandTokenName is the file, in a land's out directory, that holds the land-scoped gateway token
 // the host derived for this land only (GatewayToken JSON). The runner pushes with it.
 const LandTokenName = "land-token.json"
+
+// LandApprovalName is the file, in a land's out directory, with the approval the commit lands on
+// (LandApproval JSON); none when the run has no sign-off to compare it with.
+const LandApprovalName = "land-approval.json"
 
 // LandResultName is the result `runner land` writes in its out directory.
 const LandResultName = "land.json"
@@ -81,8 +90,10 @@ type LandResult struct {
 	Rechecked      bool          `json:"rechecked"`
 	RecheckSkipped string        `json:"recheckSkipped,omitempty"` // why the required checks did not run again
 	Checks         []GateOutcome `json:"checks,omitempty"`         // the last try's rechecks and public checks
-	Conflict       string        `json:"conflict,omitempty"`
-	Detail         string        `json:"detail,omitempty"`
+	// Check is how the rebased commit stood against the approved one (nil: nothing to compare).
+	Check    *LandCheck `json:"check,omitempty"`
+	Conflict string     `json:"conflict,omitempty"`
+	Detail   string     `json:"detail,omitempty"`
 	// Deploy is how the landed commit's gates.yaml verifies its deploy (landed only; nil: it does not).
 	Deploy *DeployConfig `json:"deploy,omitempty"`
 	// Protocol is LandProtocol (0: an older runner). Branch is the base branch landed on. Pushed says
@@ -99,10 +110,11 @@ type LandResult struct {
 
 // LandOptions: Attested is what lets a rebase that left the tree unchanged skip the recheck.
 type LandOptions struct {
-	Sha      string // the run's commit
-	Attested string // a commit whose checks passed ("" none): its tree needs no recheck
-	Branch   string // the base branch, like main
-	PushURL  string // where to fetch from and push to; "" is origin
+	Sha      string        // the run's commit
+	Approval *LandApproval // the approval it lands on; nil: nothing to compare
+	Attested string        // a commit whose checks passed ("" none): its tree needs no recheck
+	Branch   string        // the base branch, like main
+	PushURL  string        // where to fetch from and push to; "" is origin
 	PushEnv  []string
 	Scratch  string // a directory for the scratch worktree, outside the checkout
 	Tries    int    // zero: DefaultLandTries
@@ -161,7 +173,7 @@ func runLand(ctx context.Context, env []string, repo string, o LandOptions) (Lan
 	for attempt := 1; attempt <= tries; attempt++ {
 		res.Attempts = attempt
 		res.Checks, res.Rechecked, res.RecheckSkipped, res.Range, res.Landed = nil, false, "", "", ""
-		res.Files, res.Renamed, res.Deploy = 0, nil, nil
+		res.Files, res.Renamed, res.Deploy, res.Check = 0, nil, nil, nil
 		if _, err := git(ctx, netEnv, repo, "fetch", "--quiet", "--no-tags", remote,
 			"+refs/heads/"+o.Branch+":refs/remotes/origin/"+o.Branch); err != nil {
 			return res, fmt.Errorf("fetching %s: %w", o.Branch, err)
@@ -244,6 +256,17 @@ func landOnce(ctx context.Context, env, netEnv []string, repo, remote string, o 
 		return true, nil
 	}
 	res.Range = base + ".." + landed
+	if o.Approval != nil {
+		c, err := CheckLand(ctx, env, repo, o.Approval.query(landed, base))
+		if err != nil {
+			return false, fmt.Errorf("comparing %s with the approved commit, before any push: %w", short(landed), err)
+		}
+		c.Branch, res.Check = o.Branch, &c
+		if outcome, why := c.Verdict(); outcome == LandRuleSignoff {
+			res.Outcome, res.Detail = LandPatchChanged, why
+			return false, nil
+		}
+	}
 	cfg, _, err := gatesConfigAt(ctx, env, repo, landed)
 	if err != nil {
 		res.Outcome, res.Detail = LandChecksFailed, Redact(err.Error())
@@ -282,6 +305,13 @@ func landOnce(ctx context.Context, env, netEnv []string, repo, remote string, o 
 		if !ok {
 			res.Outcome = LandPublicFailed
 			res.Detail = fmt.Sprintf("a public-repository check failed on %s", res.Range)
+			return false, nil
+		}
+	}
+	if res.Check != nil {
+		// Last, so a review is asked for only of a commit whose checks pass.
+		if outcome, why := res.Check.Verdict(); outcome == LandRuleReview {
+			res.Outcome, res.Detail = LandReviewNeeded, why
 			return false, nil
 		}
 	}
@@ -491,6 +521,22 @@ func landPush(c *Config, out string) (string, []string, error) {
 	}, nil
 }
 
+// readLandApproval is the approval the host left in out, nil when it left none.
+func readLandApproval(out string) (*LandApproval, error) {
+	b, err := os.ReadFile(filepath.Join(out, LandApprovalName))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("the land's approval: %w", err)
+	}
+	var a LandApproval
+	if err := json.Unmarshal(b, &a); err != nil {
+		return nil, fmt.Errorf("the land's approval: %w", err)
+	}
+	return &a, nil
+}
+
 // landBranch is the base branch a run lands on: its configured base, else origin's default, else main.
 func landBranch(ctx context.Context, c *Config, repo string) string {
 	if c.Base != "" {
@@ -551,6 +597,10 @@ func mainLandLocked(ctx context.Context, c *Config, sha, attested, out string) (
 	if err != nil {
 		return LandResult{}, false, err
 	}
+	approval, err := readLandApproval(out)
+	if err != nil {
+		return LandResult{}, false, err
+	}
 	lands := filepath.Join(c.Work, ".land")
 	if err := os.MkdirAll(lands, 0o700); err != nil {
 		return LandResult{}, false, err
@@ -564,7 +614,7 @@ func mainLandLocked(ctx context.Context, c *Config, sha, attested, out string) (
 	if c.GitName != "" && c.GitEmail != "" {
 		env = withEnv(env, "GIT_COMMITTER_NAME="+c.GitName, "GIT_COMMITTER_EMAIL="+c.GitEmail)
 	}
-	res, err := RunLand(ctx, env, dir, LandOptions{Sha: sha, Attested: attested, Branch: landBranch(ctx, c, dir),
+	res, err := RunLand(ctx, env, dir, LandOptions{Sha: sha, Attested: attested, Approval: approval, Branch: landBranch(ctx, c, dir),
 		PushURL: push, PushEnv: pushEnv, Scratch: filepath.Join(lands, filepath.Base(out))})
 	if err != nil {
 		return res, false, err // before any push: RunLand never fails after one

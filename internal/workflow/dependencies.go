@@ -832,6 +832,7 @@ func (e *Engine) ReconcileDependencies(ctx context.Context) error {
 }
 
 func (e *Engine) reconcileDependenciesBestEffort(ctx context.Context) {
+	e.reconcileHoldsBestEffort(ctx) // what may end a dependency may end a sign-off's hold
 	if err := e.ReconcileDependencies(ctx); err != nil && ctx.Err() == nil {
 		log.Printf("workflow dependencies reconcile: %v", err)
 	}

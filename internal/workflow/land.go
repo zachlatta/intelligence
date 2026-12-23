@@ -39,7 +39,8 @@ import (
 //   - The outcome ends the request and releases the lease, and the next request gets it, so the
 //     runs of one repository land one at a time. Landed tells the orchestrator to carry on; a
 //     conflict, a failing check or a failing public check sends the run back to its build step with
-//     the text, and only the third send-back for the same reason has the orchestrator ask Zach.
+//     the text (a base branch that moved under the approved change may need the review again:
+//     land_rule.go), and only the third send-back for the same reason has the orchestrator ask Zach.
 //
 // The grant runs in a transaction of its own, never inside a move's: it writes rows that reference
 // other runs, whose own moves may hold their rows.
@@ -215,7 +216,7 @@ type landProblem struct {
 //   - the latest review of every gate before the land step is a pass, of head or of a commit head
 //     is an ordinary rebase of (runner.RebaseOf, which git proves on the whole tree when head's
 //     checks run: Up to date with main's rebase is one; an edit, wherever it is, is not), and the
-//     last gate's is of head itself;
+//     last gate's is of head itself, unless the review a land asked for again at the land step is;
 //   - the latest decision of every sign-off step before it approved head or a commit head is an
 //     ordinary rebase of (signoff_reviews.sha; one recorded before that was kept counts as the
 //     commit of the run's last review before it);
@@ -237,6 +238,20 @@ func landAttested(ctx context.Context, tx pgx.Tx, r run, head string) (string, e
 	// covers says a decision made at sha holds for head: the same commit, or one git proved head an
 	// ordinary rebase of. Anything else needs the decision made again.
 	covers := func(sha string) bool { return sha == head || rebases[sha] }
+	// The base branch moved under the approved change and the review ran again at this step, of head
+	// itself (land_rule.go): that is the last gate's review of it.
+	again, err := landReviewedAgain(ctx, tx, r, head)
+	if err != nil {
+		return "", err
+	}
+	g, err := latestGateRun(ctx, tx, r.ID, head)
+	if err != nil {
+		return "", err
+	}
+	if again && (g == nil || !g.finished()) {
+		return "", conflict("Not landed yet: the review ran again and passed at %s, and its mechanical checks are still running. Run intelligence workflow land --run %s again in a few minutes.",
+			shortSha(head), r.ID)
+	}
 	var problems []landProblem
 	last := gates[len(gates)-1]
 	for i := 0; i < r.Step; i++ {
@@ -255,7 +270,7 @@ func landAttested(ctx context.Context, tx pgx.Tx, r run, head string) (string, e
 			switch {
 			case result != runner.GatePass:
 				problems = append(problems, landProblem{i, fmt.Sprintf("its latest review is %s, at %s", result, shortSha(sha))})
-			case i == last && sha != head:
+			case i == last && sha != head && !again:
 				problems = append(problems, landProblem{i, fmt.Sprintf("its latest review passed %s, not this commit", shortSha(sha))})
 			case !covers(sha):
 				problems = append(problems, landProblem{i, fmt.Sprintf("its latest review passed %s, a different change (not this commit, nor one it is a clean rebase of)", shortSha(sha))})
@@ -269,10 +284,6 @@ func landAttested(ctx context.Context, tx pgx.Tx, r run, head string) (string, e
 				problems = append(problems, landProblem{i, why})
 			}
 		}
-	}
-	g, err := latestGateRun(ctx, tx, r.ID, head)
-	if err != nil {
-		return "", err
 	}
 	if g == nil || !g.finished() || !g.passed() {
 		problems = append(problems, landProblem{last, "the required mechanical checks have not passed at this commit"})
@@ -332,9 +343,8 @@ func signoffCovers(ctx context.Context, tx pgx.Tx, r run, i int, covers func(str
 // land is the land move: it asks the land service to land the run's HEAD, or says where its land
 // stands.
 func (e *Engine) land(ctx context.Context, tx pgx.Tx, r run, m Move) (string, error) {
-	_ = m
 	if r.Runtime != RuntimeContainer {
-		return "", bad("land is the V2 land service; this run is not V2: land it the way its land step says.")
+		return e.landV1(ctx, tx, r, m) // land_rule.go: its worker pushes
 	}
 	if !onLandStep(r) {
 		return "", conflict("land runs at a step with id %q; this run is at step %d.", LandStepID, r.Step+1)
@@ -588,8 +598,12 @@ func (e *Engine) grantLand(ctx context.Context, tx pgx.Tx, account int64, repo s
 		} else if !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
+		approval, err := landServiceApproval(ctx, tx, r, q)
+		if err != nil {
+			return err
+		}
 		args, err := json.Marshal(hostclient.RunContainerLandArgs{RunID: q.RunID, Sha: q.Sha, Attested: q.Attested, RequestID: q.ID,
-			Generation: gen, Repo: r.Repo})
+			Generation: gen, Repo: r.Repo, Approval: approval})
 		if err != nil {
 			return err
 		}
@@ -738,7 +752,17 @@ func (e *Engine) finishLand(ctx context.Context, c fleet.Command, res hostclient
 		if q.Kind == landKindRevert {
 			return e.finishRevert(ctx, tx, r, q) // verify.go: never a send-back
 		}
+		if l != nil && l.Check != nil && (status == runner.LandReviewNeeded || status == runner.LandPatchChanged || (status == landLanded && pushed)) {
+			told, err := e.landCompared(ctx, tx, r, *l.Check)
+			if err != nil || told {
+				return err
+			}
+		}
 		switch status {
+		case runner.LandReviewNeeded, runner.LandPatchChanged:
+			// The approval it was compared with no longer stands: a new land compares again.
+			return e.sendInput(ctx, tx, r, "message", "Land did not finish", fmt.Sprintf("Landing %s pushed nothing: the approval it was compared "+
+				"with changed meanwhile. Run intelligence workflow land --run %s again.", shortSha(q.Sha), r.ID), nil)
 		case landLanded:
 			if pushed && l != nil && l.Deploy != nil && l.Deploy.VersionURL != "" && commitRe.MatchString(q.LandedSha) {
 				// The deploy is verified before the orchestrator carries on (verify.go).
@@ -802,6 +826,8 @@ func landEventText(q landRequest) string {
 		}
 		return fmt.Sprintf("Landed %s on %s %s on %s, in %d %s; %s.", shortSha(q.Sha), q.Repo, how,
 			shortSha(q.BaseSha), q.Attempts, plural(q.Attempts, "try", "tries"), checks)
+	case runner.LandReviewNeeded, runner.LandPatchChanged:
+		return fmt.Sprintf("Landing %s on %s pushed nothing: %s.", shortSha(q.Sha), q.Repo, strings.TrimSpace(q.Detail))
 	case runner.LandConflict:
 		return fmt.Sprintf("Landing %s on %s conflicts with the base branch: nothing was pushed (repo_land_requests.detail has the conflict).",
 			shortSha(q.Sha), q.Repo)
@@ -1020,6 +1046,8 @@ func judgeLandResult(c fleet.Command, q landRequest, args hostclient.RunContaine
 		return landVerdict{status: runner.LandConflict, detail: l.Conflict, pushed: &no}
 	case runner.LandChecksFailed, runner.LandPublicFailed:
 		return landVerdict{status: l.Outcome, detail: failedChecksText(l), pushed: &no}
+	case runner.LandReviewNeeded, runner.LandPatchChanged:
+		return landVerdict{status: l.Outcome, detail: l.Detail, pushed: &no}
 	case runner.LandEquivalent:
 		return landVerdict{status: landEquivalent, detail: l.Detail, pushed: &no}
 	case runner.LandPushFailed, runner.LandNotRun:

@@ -32,6 +32,7 @@ import (
 	"os"
 	"os/exec"
 	"path"
+	"slices"
 	"strings"
 	"time"
 
@@ -173,7 +174,9 @@ func stepRules(d Definition, i int, v Vars) string {
 	case baseCheckGate(d, i):
 		rules = "\n\n" + v.fill(BaseCheckRule)
 	case d.Steps[i].ID == LandStepID && !d.IsV2(): // a V2 run's land service reports its lands
-		rules = "\n\n" + v.fill(LandReportRule)
+		rules = "\n\n" + v.fill(LandApprovalRule) + "\n\n" + v.fill(LandReportRule)
+	case d.Steps[i].Kind == KindSignoff:
+		rules = "\n\n" + v.fill(SignoffHoldRule)
 	}
 	if d.IsV2() {
 		rules += v2StepRules(d, i, v)
@@ -410,7 +413,7 @@ func (e *Engine) landed(ctx context.Context, tx pgx.Tx, r run, m Move) (string, 
 	return "Recorded: " + text + ".", nil
 }
 
-// reportText is the text a move's land report and base check carry, which MoveRun validates.
+// reportText is the text a move's land report, base check, change and land check carry, which MoveRun validates.
 func reportText(m Move) string {
 	var parts []string
 	if m.Landed != nil {
@@ -421,6 +424,13 @@ func reportText(m Move) string {
 		parts = append(parts, m.Base.Head, m.Base.Base, m.Base.BaseRef, m.Base.Detail)
 		parts = append(parts, m.Base.Conflicts...)
 		parts = append(parts, m.Base.Renamed...)
+	}
+	if m.Change != nil {
+		parts = append(parts, m.Change.Patch...)
+	}
+	if c := m.Check; c != nil {
+		parts = append(parts, c.Conflict, c.Changed, c.Failed, c.Checks)
+		parts = append(parts, slices.Concat(c.Shared, c.RiskMain, c.RiskRun)...)
 	}
 	return strings.Join(parts, "\n")
 }

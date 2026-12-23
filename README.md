@@ -369,10 +369,13 @@ The hierarchy is hosts > workspaces > agents:
   `read` or `land`, installation, permissions, land lease and expiry, and the token itself only
   sealed with `BROKER_SEALING_KEY` until it is deleted upstream, then NULL; a check refuses the
   `workflows`, `administration` and `secrets` permissions and `actions:write`).
+- Approved changes and holds: `signoff_changes` (what each sign-off ask showed, its approval and its
+  hold), `land_checks` (each commit about to land against the approved change) and the view
+  `land_approvals` (the approval each run lands on).
 - The land service (V2; nothing in V1 writes or reads it): `repo_land_requests` (each V2 run's ask
   to land a commit: the lease's repository key, the step, the commit and the run's newest attested
   commit, its status `waiting`, `landing`, `landed`, `conflict`, `checks_failed`, `public_failed`,
-  `failed`, `equivalent`, `uncertain` or `canceled`, its lease and `run_container_land` command, the tries, whether
+  `failed`, `equivalent`, `uncertain`, `review_needed`, `patch_changed` or `canceled`, its lease and `run_container_land` command, the tries, whether
   it rechecked, the base and landed commits, the conflict text or failing checks' output, and whether
   it sent the run back to Build; and, since land receipts, whether this land pushed, the branch, the
   pushed range, the files, why it did not recheck, the checks' outcomes without their output, the
@@ -3387,7 +3390,8 @@ or `back`):
 - **SQL.** `signoff_reviews` keeps each decision (`pending`, `auto`, `human`, or `stale` when the
   run moved first), its reasons, the changed files classified and the commit it decided on (`sha`:
   the one the risk policy's checkpoint read, else the HEAD the host reported as the run entered the
-  step), which a land checks (Land service).
+  step), which a land checks (Land service). `signoff_changes` keeps the change each ask showed and
+  the hold its approval may have (Approved changes and holds).
 
 Not yet: post-land verification (T3.5); a mapped project; the reviewer is deterministic, not a
 model; a parked run's container is not hibernated.
@@ -3496,8 +3500,8 @@ blocks the move until both are given again at it. V1 runs and their gates are un
 A V2 run with a repository lands through Intelligence, not by pushing from its container (which
 holds only read tokens): the runs of one repository land one at a time, each rebased on what the
 last one pushed, and a run that cannot land goes back to its build step by itself instead of
-asking Zach. `internal/workflow/land.go` drives it, `internal/runner/land.go` lands. V1 runs and
-their land steps are unchanged.
+asking Zach. `internal/workflow/land.go` drives it, `internal/runner/land.go` lands. V1 runs push
+themselves (Approved changes and holds).
 
 - **Asking.** At its step with id `land` (the Starting workflow's "Land and deploy"), the
   orchestrator keeps the reviewed HEAD, clean (with no gate before the step, it commits everything)
@@ -3524,7 +3528,7 @@ their land steps are unchanged.
   gate before it, the newest commit with passing checks is `attested`, as before. Asking again only
   says where it stands; once landed at the same HEAD it says so. Entering a land step says this.
   `next`, `skip`, `done` or `back` out of the land step is refused (409) while its land is waiting
-  or landing. A V1 run's `land` is 400.
+  or landing. A V1 run's `land` lands nothing: it compares (Approved changes and holds).
 - **Delivery.** A V2 run with a repository whose definition has a land step ends as succeeded
   (`done`, or `next` or `skip` at its last step), or leaves its land step (`next`, `skip` or
   `done`), only on the host's evidence that the land service delivered its work or it has none
@@ -3562,7 +3566,8 @@ their land steps are unchanged.
   configured base, else origin's default, else `main`), rebases the commit on it in a scratch
   worktree (`/work/.land/land-<request>-<sha>`, one land at a time per container under
   `/work/.land/.lock`; hooks off), runs the required checks again on the rebased
-  commit unless its tree is the attested one's (or `rebase_recheck: disjoint` applies), runs the
+  commit unless its tree is the attested one's (or `rebase_recheck: disjoint` applies), compares it
+  with the change the run's sign-off approved (Approved changes and holds), runs the
   `public` checks on the rebased range (`INTELLIGENCE_LAND_BASE`, `INTELLIGENCE_LAND_RANGE`) and
   pushes `<rebased>:refs/heads/<base>` without a force, through the gateway's `/git/` route, where
   the broker mints a `land` token only while the run holds the lease. A push rejected because the
@@ -3608,13 +3613,14 @@ their land steps are unchanged.
   could not record its result records `uncertain` (or nothing), never `not_run`, which only a
   failure before any push records. Anything else that may have pushed is `uncertain`.
 - **The outcome** ends the request (`landed`, `conflict`, `checks_failed`, `public_failed`,
-  `failed`, `equivalent` or `uncertain`), releases the lease (an `uncertain` one whose earlier delivery may still be
+  `failed`, `equivalent`, `uncertain`, `review_needed` or `patch_changed`), releases the lease (an `uncertain` one whose earlier delivery may still be
   running keeps it until it expires), records a `land_landed`, `land_refused` or `land_failed` event and
   gives the lease to the next request. Landed tells the orchestrator to carry on with the step, and
   tells the other live runs on the repository what landed (Sibling lands and stale branches, below).
   A conflict (the conflicted files and hunks, with the markers), a failing check or a failing
   public check (their output's tails) sends the run back to its build step (id `build`, else the
-  first work step) with that text, and messages the orchestrator; the third time for the same
+  first work step) with that text, and messages the orchestrator (`review_needed`, nothing pushed, has the
+  review run again at the land step; `patch_changed` goes back to the sign-off); the third time for the same
   reason the run stays and the orchestrator is told to ask Zach. `failed` (nothing was pushed: the
   host could not land it, the branch kept moving) tells the orchestrator to run `land` again.
   `equivalent` (the base branch already has every change, from other commits: an earlier push of
@@ -4456,7 +4462,8 @@ selected its repository yet is covered by no repo scope.
    asked, and its orchestrator is told not to go ahead or past the step (a `denied` event). `reply`
    answers an ask without approving and `input` sends a live run more input (both need input; input
    alone is refused on a human sign-off step, 403, unless the token also allows approve, and past 10
-   token inputs per run per hour, 409). A run waiting on secrets is
+   token inputs per run per hour, 409). `approve` takes `--hold 'land after run <id> lands'` or
+   `--hold "land after run <id>'s watch ends"` (Approved changes and holds). A run waiting on secrets is
    answered only by Zach, on its page or in its sign-off card (409).
    `cancel` (needs launch, and a reason: `--why` or `--text`) cancels a live run this token started,
    or, with a bot's session, one its bot owns; any other run is refused (403). The run ends
@@ -4842,6 +4849,69 @@ before sending it back only to rebase.
   build step at once with the check's text (and a message to the orchestrator when its checker
   found it); `next` or `skip` from a work step into such a gate is refused until it is rebased, and
   from one such gate into the next sends the run back.
+
+#### Approved changes and holds
+
+A sign-off approves the change, not the commit of the base branch it sat on. So an approved run whose
+base branch moves is rebased and lands on the approval it has, unless something about the change is
+new. `internal/runner/landrule.go` compares; `internal/workflow/land_rule.go` decides.
+
+- **What an approval records.** An `ask` at a sign-off step carries the checkout's HEAD, the base
+  commit it is on and its patch's identity (`runner.PatchIDs`: for each file, a hash of the lines it
+  adds and removes, whatever is around them). `signoff_changes` keeps them, and the approval with
+  them. A migration is named without its time, so one renamed past the base branch's newest (the
+  `make preflight` rule) is still the same patch, and built files are left out. A V2 run's approval
+  names the commit its sign-off review read.
+- **At the land step** a V1 run's worker, with everything committed, runs `intelligence workflow land
+  --run <id>` in the worktree. It fetches, rebases, runs the repository's required checks
+  (`.intelligence/gates.yaml`) and compares. Each decision is a `land_checks` row and a `land_check`
+  event on the run page. A repository that declares no checks (no required one in `gates.yaml` that is
+  not `public`, and no `make test` in its `AGENTS.md`) needs `--test '<its normal test command>'`,
+  which `land` runs on that commit. Until a command has passed or failed there, `land` refuses and
+  decides nothing: no push, no repeated review, no `land_checks` row (one that does not exist has not
+  run). A pass is kept for that commit on that base, with the command in `land_checks.detail`; a
+  failure goes back to the sign-off. The V2 land service makes the same comparison before its push (Land service).
+
+| After the rebase | What happens |
+| --- | --- |
+| Clean, the same patch, tests pass | It lands. No new sign-off, no new review. |
+| The same, but the base branch changed one of the run's files, or both changed a file on the risk list, or the repository is personal-data-warehouse (always, once rebased) | The review gate runs again at the land step, by a fresh checker (`intelligence workflow review`). It finds nothing: it lands on the sign-off it has. It finds something: back to the sign-off step with the finding. |
+| A conflict, another patch, or failing tests | Back to the sign-off step, saying which. |
+
+- **The risk list** is `.intelligence/landing.txt`, its one copy, read from the base branch's commit.
+  `risk` lines name the files where a failure stops every bot and run; `uncounted` (README, What's
+  New) and `built` (`internal/web/dist/`) lines name files that do not count as the run's. A risk list
+  file changed on the base branch matters only when the run changes one too.
+- **A repeated review counts for the commit it read.** If the base branch moves again before the push,
+  `land` compares again from that commit.
+- **No recorded commit** (an approval from before this, or an ask made outside the checkout) leaves
+  nothing to compare: `land` says so and the land step goes on as its text says.
+- **A hold.** An approver can make a run wait for another one: `land after run <id> lands` or `land
+  after run <id>'s watch ends` (that run succeeds, so its deploy was watched to the end). Those are
+  the only two. The run page has the choice beside Approve sign-off; agents use `--hold '<sentence>'`
+  with `intelligence bot runs approve` and `intelligence agent-token approve`; the routes take
+  `"hold"`. A time of day, date or duration is refused (400), as are a run that is not there, the run
+  itself, a run already over without landing and two runs that would wait on each other. What it
+  waits for having already happened, the run goes on at once.
+- **While held** the run is still parked at its sign-off step and waits on that run, not on Zach
+  (`workflow_run_waits`), so it is not under Needs you. Approving it with no hold sends it on now; a
+  plain reply takes the approval back.
+- **A hold always ends** (`Engine.ReconcileHolds`, as runs change and each minute). The other run
+  lands, or its watch ends: this one goes on and lands by the rule above. The other run fails, is
+  canceled or is steered into another run without landing: the approver was counting on something that
+  did not happen, so the approval no longer stands and the run asks again, with the reason above its
+  note. It neither waits forever nor lands unseen. A run that succeeds with no land reported releases
+  both kinds.
+- **Never a send-back only to rebase.** The bot prompt and every sign-off step's text tell whoever
+  signs off to approve, with a hold if another run must land first.
+
+SQL: `signoff_changes` (each ask's change, approval and hold), `land_checks` (each comparison, its
+outcome `land`, `review` or `signoff`, why, and the repeated review) and `land_approvals` (the
+approval each run lands on now). Whether an approved run still went back:
+
+```sql
+SELECT outcome, why, count(*) FROM land_checks GROUP BY 1, 2 ORDER BY 3 DESC;
+```
 
 #### Model groups
 
@@ -5841,7 +5911,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `GET /api/bot-turns/{id}/routines`, `POST` `{"op": "list"\|"create"\|"update"\|"delete", ...}` | the turn's host | its own bot's routines (created active at once, no approval) |
 | `POST /api/bot-turns/{id}/done` `{"summary"?}`, `.../fail` `{"error"}` | the turn's host | end the turn; a routine's failures count toward its pause |
 | `GET /api/bot-turns/{id}/agent-session`, `POST` `{"op": "request"\|"status"\|"revoke", ...}` | the turn's host | its bot's agent session: ask the owner for one (201 `{"id", "status": "pending", "approvalURL"}`; 409 while one waits), where it stands, give it up (Agent sessions, below) |
-| `POST /api/bot-turns/{id}/runs/{run}/{action}` `{"text"?}` | the turn's host | approve, deny, reply, input, escalate (send its ask or sign-off to the owner, `text` saying why) or cancel (with `launch` and a reason, only for runs this bot owns) on a run (id or prefix) with its bot's live session (401 without one) |
+| `POST /api/bot-turns/{id}/runs/{run}/{action}` `{"text"?, "hold"?}` | the turn's host | approve, deny, reply, input, escalate (send its ask or sign-off to the owner, `text` saying why) or cancel (with `launch` and a reason, only for runs this bot owns) on a run (id or prefix) with its bot's live session (401 without one) |
 | `POST /api/bot-turns/{id}/workflows/{workflow}/runs` `{"input", "repo"?}` + `Idempotency-Key` | the turn's host | launch a run with its bot's live session (201, or 200 for a retry) |
 
 **Pages** (`internal/web/bots_next.go`, `bots_next.html`, `ts/bots_next.tsx`, `ts/bots_next/`,
@@ -7419,7 +7489,7 @@ origin (another site's request is refused with 403), and those with a body must 
   `{id}` may be a prefix of the run's id, `X-Paseo-Agent-Id` names the agent, and it answers 200
   `{"message", "runId", "status"}`; 403 during a human sign-off, 409 past the per-run limit or for
   a run waiting on a reply, 404 for another account's run.
-- `POST /api/workflow-runs/{id}/reply` with `{"text", "approve"?, "askEventId"?}`: answers the note the run waits on (204; when `askEventId` is given and no longer matches the run's current ask event, 409 `"This question was answered. Here is the new one."` so an inline answer never lands on a newer question;
+- `POST /api/workflow-runs/{id}/reply` with `{"text", "approve"?, "hold"?, "askEventId"?}`: answers the note the run waits on (204; `hold`, with `approve`, is a run to land after: Approved changes and holds; when `askEventId` is given and no longer matches the run's current ask event, 409 `"This question was answered. Here is the new one."` so an inline answer never lands on a newer question;
   409 when it waits on none). `"approve": true` is valid only on a sign-off step and also records a
   `signoff_approved` event (empty text becomes “Approved”).
 - `POST /api/agent-tokens` with `{"scope", "scopeValue"?, "workflows"?, "actions", "launchRepos"?,
@@ -7430,7 +7500,7 @@ origin (another site's request is refused with 403), and those with a body must 
   `{"scope"?, "scopeValue"?, "workflows"?, "actions"?, "launchRepos"?, "ttl"?, "note"?}`, `/deny`
   `{"note"?}` and `/revoke` `{"reason"?}`: signed-in browser only. With the token
   (`Authorization: Bearer iapt_...`) only: `GET /api/agent-token`, `POST /api/agent-token/revoke`
-  `{}`, `POST /api/agent-token/runs/{id}/approve|deny|reply|input|escalate|cancel` `{"text"}`, `POST
+  `{}`, `POST /api/agent-token/runs/{id}/approve|deny|reply|input|escalate|cancel` `{"text", "hold"?}`, `POST
   /api/agent-token/proposals/{id}/approve|reject|edit|withdraw`, `POST
   /api/agent-token/workflows/{id}/runs` `{"input", "repo"?}` with an `Idempotency-Key` header
   (launch) and `POST /api/agent-token/workflows` `{"name", "description"?, "definition"}` (create)
@@ -7516,7 +7586,9 @@ origin (another site's request is refused with 403), and those with a body must 
 - `POST /api/workflow-runs/{id}/cancel` with `{}`: ends the run and
   stops its orchestrator (204).
 - `POST /api/workflow-runs/{id}/moves` with `{"move", "directory", "step", "summary", "why",
-  "note", "deliverable", "into", "secrets", "blockedBy"}` and `Authorization: Bearer <the run's host's key>`: `intelligence workflow`. Answers
+  "note", "deliverable", "into", "secrets", "blockedBy", "change", "check"}` and `Authorization: Bearer <the run's host's key>`:
+  `intelligence workflow`, which reads `change` (an ask's or review's commit, base and patch) and `check` (how a V1 run's
+  rebased commit stands against the approved one) from the worktree. Answers
   `{"message"}`, what the agent reads next; 400 or 409 (with the reason as the message) for a move
   that cannot be made, 404 for a run not on that host.
 - `GET /workflows/email`: the mailbox (connect, the account holder's own addresses, disconnect) and
