@@ -404,19 +404,10 @@ func (a *app) agentTokenRevokeSelf(t workflow.AgentToken) http.HandlerFunc {
 func (a *app) agentTokenRunAction(t workflow.AgentToken) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
-			Text   string `json:"text"`
-			Reason string `json:"reason"`
-			Why    string `json:"why"`
+			Text string `json:"text"`
 		}
 		if !decodeWorkflowJSON(w, r, &req) {
 			return
-		}
-		text := req.Text
-		if text == "" {
-			text = req.Reason
-		}
-		if text == "" {
-			text = req.Why
 		}
 		action := r.PathValue("action")
 		switch action {
@@ -425,7 +416,7 @@ func (a *app) agentTokenRunAction(t workflow.AgentToken) http.HandlerFunc {
 			workflowMessage(w, http.StatusNotFound, "unknown action: want approve, deny, reply, input, escalate or cancel")
 			return
 		}
-		if len(text) > workflow.MaxAPITextBytes {
+		if len(req.Text) > workflow.MaxAPITextBytes {
 			workflowMessage(w, http.StatusRequestEntityTooLarge, "text exceeds 1 MiB limit")
 			return
 		}
@@ -446,7 +437,7 @@ func (a *app) agentTokenRunAction(t workflow.AgentToken) http.HandlerFunc {
 			workflowResult(w, "", err)
 			return
 		}
-		err = a.wf.ActWithAgentToken(r.Context(), t, id, action, text, r.Header.Get(workflow.AgentHeader))
+		err = a.wf.ActWithAgentToken(r.Context(), t, id, action, req.Text, r.Header.Get(workflow.AgentHeader))
 		if errors.Is(err, workflow.ErrAgentTokenInvalid) {
 			workflowMessage(w, http.StatusUnauthorized, err.Error())
 			return

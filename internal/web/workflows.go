@@ -944,7 +944,7 @@ type runEvent struct {
 	MCPTokenID      string
 	ActorHost       string // an agent on this host sent it with the host's key
 	ActorAgentID    string
-	ActorName       string // bot display name or agent title for ActorAgentID / AgentTokenID
+	ActorName       string // of a cancel with an agent approval token: its bot's name, else its agent's title
 	StandingInputID string
 	AgentTokenID    string // an agent sent it with Zach's agent approval token
 }
@@ -1476,12 +1476,10 @@ func readRunPageEvents(ctx context.Context, p *pgxpool.Pool, runID string, after
                  WHEN i.event_id IS NOT NULL THEN 'failed' ELSE '' END, COALESCE(c.error, ''),
             COALESCE(e.api_key_id::text, ''), COALESCE(ek.name, ''), COALESCE(e.mcp_token_id::text, ''),
             COALESCE(e.actor_host, ''), COALESCE(e.actor_agent_id, ''),
-            COALESCE(
+            CASE WHEN e.kind = 'cancel' AND e.agent_token_id IS NOT NULL THEN COALESCE(
                 NULLIF((SELECT b.name FROM agent_approval_tokens at JOIN bots b ON b.id = at.bot_id WHERE at.id = e.agent_token_id), ''),
-                NULLIF((SELECT b.name FROM bots b WHERE e.actor_agent_id LIKE 'bot:%' AND b.slug = substr(e.actor_agent_id, 5) ORDER BY b.deleted_at NULLS FIRST LIMIT 1), ''),
-                NULLIF((SELECT a.title FROM agents a WHERE e.actor_agent_id <> '' AND a.id = e.actor_agent_id ORDER BY a.updated_at DESC LIMIT 1), ''),
-                ''
-            ),
+                (SELECT a.title FROM agents a WHERE a.id = e.actor_agent_id ORDER BY a.updated_at DESC LIMIT 1),
+                '') ELSE '' END,
             COALESCE(e.standing_input_id::text, ''),
             COALESCE(e.agent_token_id::text, '')
             FROM workflow_run_events e
@@ -1877,12 +1875,6 @@ func (e runEvent) Line() string {
 	case "cancel":
 		if e.APIKeyName != "" {
 			return "Canceled by API key " + e.APIKeyName
-		}
-		if e.AgentTokenID != "" {
-			if e.Text != "" {
-				return "Canceled by " + e.CancelWho() + ": " + e.Text
-			}
-			return "Canceled by " + e.CancelWho()
 		}
 		if e.Text != "" {
 			return e.Text

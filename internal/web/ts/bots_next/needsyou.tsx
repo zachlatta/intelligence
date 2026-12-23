@@ -135,6 +135,8 @@ function NeedRow({ need: n, now, bot, steady, use }: { need: Need; now: number; 
   const preview = n.action === "preview" || (n.action === "decide" && cut);
   const inlineAnswer = n.kind === "run" && n.action === "answer";
   const expandable = preview || inlineAnswer;
+  const resume = n.kind === "failed" && bot?.status === "paused"; // a paused bot's turn cannot be tried again until it is resumed
+  const retryLabel = resume ? "Resume and retry" : "Retry";
   const wait = waited(n.askedAt, now);
   const act = (fn: () => Promise<boolean>) => (): void => {
     if (busy || !steady()) return;
@@ -178,10 +180,7 @@ function NeedRow({ need: n, now, bot, steady, use }: { need: Need; now: number; 
           ? bot && <AnswerButton bot={bot} goal={{ id: n.id, threadId: n.threadId, title: n.text }} />
           : !opened && <button type="button" data-answer-run aria-label={`Answer: ${n.text}`} onClick={toggle} className={primaryPill}>Answer</button>)}
         {n.action === "retry" && !n.lostFiles && !(n.kind === "failed" && bot?.archived) && (
-          <button type="button" data-retry disabled={busy}
-            aria-label={`${n.kind === "failed" && bot?.status === "paused" ? "Resume and retry" : "Retry"}: ${n.text}`}
-            onClick={act(() => engine.retryNeed(n, n.kind === "failed" && bot?.status === "paused"))}
-            className={primaryPill}>{n.kind === "failed" && bot?.status === "paused" ? "Resume and retry" : "Retry"}</button>)}
+          <button type="button" data-retry disabled={busy} aria-label={`${retryLabel}: ${n.text}`} onClick={act(() => engine.retryNeed(n, resume))} className={primaryPill}>{retryLabel}</button>)}
         {n.kind === "failed" && (
           <button type="button" data-dismiss disabled={busy} aria-label={`Never mind: ${n.text}`} onClick={act(() => engine.dismiss(n))} className={quietPill}>Never mind</button>)}
         {n.lostFiles && chat && <Link to={chat} label={`Open: ${n.text}`} className={quietPill}>Open</Link>}

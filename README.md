@@ -2663,7 +2663,8 @@ or a run's sign-off inline in the chat:
   cut on the page or something Approve would allow is not shown, **Read** stands in for them: it
   opens the whole request (for a change, its diff) in the card, and the panel is framed only then.
   A request edited while it is open (its `revision`, content or `updated_at`) closes Read and says
-  so. It reads every 3 seconds while the ask waits and the page is visible, and folds to one line
+  so. It reads every 3 seconds while the ask waits and the page is visible (a read that fails leaves
+  the card as it is, and only the third in a row says so), and folds to one line
   once it is decided anywhere, with **Undo** or **Revoke** (asked once more in place) where those
   exist: the host makes them for first-party apps alone, as `intelligence/undo-proposal` and
   `intelligence/revoke-agent-token` `{"id"}`, through the signed-in `/api/` routes.
@@ -4408,7 +4409,7 @@ selected its repository yet is covered by no repo scope.
    revoked or expired. The token (`iapt_...`) is minted at the claim and shown that once; the CLI
    saves it mode 600 as `<id>.token`, never prints it, and removes the claim secret. Postgres keeps
    only SHA-256 hashes of the claim secret and the token, so `/api/sql` never reads either.
-4. **Act.** `intelligence agent-token approve|deny|reply|input --run <id or prefix> [--text
+4. **Act.** `intelligence agent-token approve|deny|reply|input|cancel --run <id or prefix> [--text
    <text>|@<file>|-]` (`POST /api/agent-token/runs/{id}/{action}` with `Authorization: Bearer
    iapt_...`). The token comes from `INTELLIGENCE_AGENT_TOKEN`, `--token-file`, `--token <id>`, or
    the only saved one. `approve` (needs approve) approves a waiting run's sign-off step, including a
@@ -4418,6 +4419,9 @@ selected its repository yet is covered by no repo scope.
    answers an ask without approving and `input` sends a live run more input (both need input; input
    alone is refused on a human sign-off step, 403, unless the token also allows approve, and past 10
    token inputs per run per hour, 409). A run waiting on secrets is answered only on its page (409).
+   `cancel` (needs launch, and a reason: `--why` or `--text`) cancels a live run this token started,
+   or, with a bot's session, one its bot owns; any other run is refused (403). The run ends
+   `canceled`, its `cancel` event says who and why, no notice is sent and its branch stays.
    The orchestrator reads each as an agent's, sent with Zach's token on his behalf, never as Zach's
    own words; the run page names the agent and the token. That holds for input queued before the
    orchestrator starts, and when a message that carried a reply or input fails and it goes again
@@ -5582,7 +5586,7 @@ turn settling asks for the next as soon as it is due:
   line, where the folder's wins only on lines it changed itself, a line both added is there once,
   and what cannot be told apart is a conflict as above. A turn with a message from the owner that
   replied notifies the owner (`bot_reply`, plain text, bot name first; conversation `bot-<id>`,
-  link `/bots/<slug>`), as `notify_policy` and `quiet_hours` allow; a routine's posted reply is
+  link `/bots/<slug>?message=<id>`), as `notify_policy` and `quiet_hours` allow; a routine's posted reply is
   marked unread without alerting the phone, and turns with no owner message (delegated chats,
   intermediate goal rounds) send no reply notice and do not count as unread unless the bot calls
   `intelligence bot notify` (even if held back by policy or quiet hours) or a goal pauses,
@@ -5757,8 +5761,8 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   | `goal` | a bot's goal that asks, whatever else the bot runs | **Answer**: its thread, the box ready |
   | `proposal` | a pending proposal that is not stale or expired | **Approve** or **Not now** on the row for a plain run, after **Read** when the row cannot show all of it; else **Open** |
   | `permission` | a request for an agent approval token | the same, for one run and at most 24 hours, only to answer, approve or refuse; else **Open** |
-  | `run` | a workflow run that waits for the owner's answer (`workflow_run_wait_status.needs_owner`) | **Answer** or, for a sign-off or a secret, **Open**: the run's page |
-  | `failed` | a chat turn that failed with the owner's message unanswered, until they write to that bot again in any thread (an answer to a goal that has to wait counts too) | **Retry**, or **Never mind** (`bot_turns.dismissed_at`), which takes it off on every device |
+  | `run` | a workflow run that waits for the owner's answer (`workflow_run_wait_status.needs_owner`) | **Answer**, which opens the row in place with the whole question and a box for the reply, sent with the ask it answers (`askEventId`); for a sign-off or a secret, **Open**: the run's page |
+  | `failed` | a chat turn that failed with the owner's message unanswered, until they write to that bot again in any thread (an answer to a goal that has to wait counts too) | **Retry** (**Resume and retry** while the bot is paused), or **Never mind** (`bot_turns.dismissed_at`), which takes it off on every device |
 
   A row says who asks, what, on at most two lines, and how long it has waited. `needs_you.action` is
   `review` where something needs a closer look: a proposal with secret slots, on a burst devbox or
@@ -5834,7 +5838,8 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   A message whose turn cannot start says so under it, in plain words, with when it is tried again or,
   once it is not, a **Retry** button; a routine's or goal's run that could not start is a line of
   its own, at its time (`startText` in `ts/bots_next/chatstate.ts`). A turn that failed later without
-  a reply says why in one plain sentence, with **Retry**, which answers the same message again, and
+  a reply says why in one plain sentence, with **Retry**, which answers the same message again
+  (**Resume and retry** while the bot is paused, which resumes it too), and
   the raw error and the transcript under Details. A
   message's attachments show where its references were: an image as a preview that opens the full
   image, any other file as its name, which downloads it; the page reads their bytes through
@@ -5860,7 +5865,8 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   so its memory). Opening the page, and each
   reply that arrives while it is in view and focused (else once it is), marks the bot read
   (`POST /api/bots/{id}/read`), but not while a living page covers it. A bot's notices (`bot_reply`, `bot_alert`, `bot_routine_paused`)
-  link to `/bots/<slug>`, so tapping one opens its chat: an open Bots window goes there itself,
+  link to the message they are about (`/bots/<slug>?message=<id>`, with `thread=` for a side thread;
+  to the chat when they have none), so tapping one opens the chat there: an open Bots window goes there itself,
   keeping its drafts (`goneTo` in `sw.js`), and any other is loaded there. The Workspace's tabs,
   each with how many it has:
   **Goals** lists the bot's goals, the open ones first, each with its rounds, last progress and
@@ -5883,7 +5889,8 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
     (the last two also over a reload, in the browser's storage). The last five chats stay on the
     page, hidden, so going back to one is instant and its MCP Apps keep running; one stream follows
     the thread shown, and a chat shown again resumes after its last message.
-    A bot is marked read only once the stream has said what was unread.
+    A bot is marked read only once the stream has said what was unread, and only up to the newest
+    message the page has seen.
   - A message shows on Enter as Sending, and is posted with a `clientMessageId`, the same on every
     try, so it is never posted twice (`ts/bots_next/outbox.ts`). One that fails for lack of a
     connection, a timeout or a restarting server says Will send when you're back online, and goes
@@ -5923,7 +5930,7 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   whether the retry route takes it, `canRetry`),
   `starts` (its turns that could not start and have not since: why,
   whether each is being retried and when, and whether the retry route takes it), `history` (`firstId`, the thread's very first message, and `unreadId`, its
-  first unread one or 0), `message` (each message, oldest first,
+  first unread one or 0, and `latestId`, the bot's newest message), `message` (each message, oldest first,
   with its rendered `html`, `fromOwner` or its `sender`, `betweenBots` when the chat folds it (with what it is `about`), `waitedUntil`, when its turn started,
   and hydrated `cards`; its id resumes the stream), `cards` (updated
   inline cards for an already-streamed message, such as a Living Page card attached after workspace
@@ -7266,7 +7273,7 @@ origin (another site's request is refused with 403), and those with a body must 
   `{"scope"?, "scopeValue"?, "workflows"?, "actions"?, "launchRepos"?, "ttl"?, "note"?}`, `/deny`
   `{"note"?}` and `/revoke` `{"reason"?}`: signed-in browser only. With the token
   (`Authorization: Bearer iapt_...`) only: `GET /api/agent-token`, `POST /api/agent-token/revoke`
-  `{}`, `POST /api/agent-token/runs/{id}/approve|deny|reply|input` `{"text"}`, `POST
+  `{}`, `POST /api/agent-token/runs/{id}/approve|deny|reply|input|escalate|cancel` `{"text"}`, `POST
   /api/agent-token/proposals/{id}/approve|reject|edit|withdraw`, `POST
   /api/agent-token/workflows/{id}/runs` `{"input", "repo"?}` with an `Idempotency-Key` header
   (launch) and `POST /api/agent-token/workflows` `{"name", "description"?, "definition"}` (create)
