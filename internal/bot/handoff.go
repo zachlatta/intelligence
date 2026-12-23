@@ -34,7 +34,6 @@ const (
 )
 
 type redactRule struct {
-	name string
 	re   *regexp.Regexp
 	repl string
 }
@@ -43,63 +42,51 @@ type redactRule struct {
 // JSON secret fields, CLI secret flags/basic-auth, and secret assignments before any transcript
 // text enters a new session's handoff prompt.
 var secretRedactRules = []redactRule{
-	{
-		name: "pem_private_key",
+	{ // pem_private_key
 		re:   regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)`),
 		repl: handoffRedactedMarker,
 	},
-	{
-		name: "intelligence_or_pdw_key",
+	{ // intelligence_or_pdw_key
 		re:   regexp.MustCompile(`pdw_[a-z0-9]{12,24}_[A-Za-z0-9_-]{30,}|(?:ibk_|imcp_|iwfk_|isql_)[A-Za-z0-9_-]{43,}|\b(?:irt_|igt_)[A-Za-z0-9_-]{43,}`),
 		repl: handoffRedactedMarker,
 	},
-	{
-		name: "provider_or_cloud_key",
+	{ // provider_or_cloud_key
 		re:   regexp.MustCompile(`\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}|\bya29\.[A-Za-z0-9._-]{20,}|\bAIza[0-9A-Za-z_-]{35}\b|\bAKIA[0-9A-Z]{16}\b`),
 		repl: handoffRedactedMarker,
 	},
-	{
-		name: "github_or_slack_token",
+	{ // github_or_slack_token
 		re:   regexp.MustCompile(`\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{20,}|\bgithub_pat_[A-Za-z0-9_]{20,}|\bxox[baprs]-[A-Za-z0-9-]{10,}`),
 		repl: handoffRedactedMarker,
 	},
-	{
-		name: "jwt",
+	{ // jwt
 		re:   regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`),
 		repl: handoffRedactedMarker,
 	},
-	{
-		name: "json_secret_field",
+	{ // json_secret_field
 		re:   regexp.MustCompile(`(?i)("[a-z0-9_.-]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|auth[_-]?key|client[_-]?secret|credential)[a-z0-9_.-]*"\s*:\s*")([^"\r\n]{4,})(")`),
 		repl: "${1}" + handoffRedactedMarker + "${3}",
 	},
-	{
-		name: "http_secret_header",
+	{ // http_secret_header
 		re:   regexp.MustCompile(`(?i)\b((?:x-api-key|x-auth-token|x-access-token|x-secret-key|x-session-token|api-key|proxy-authorization|authorization|cookie|set-cookie)\s*:\s*)(?:(?:Bearer|Basic|Token)\s+)?([^\s'"&;,\r\n<>]{4,})`),
 		repl: "${1}" + handoffRedactedMarker,
 	},
-	{
-		name: "auth_header",
+	{ // auth_header
 		re:   regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{16,}`),
 		repl: "$1 " + handoffRedactedMarker,
 	},
-	{
-		name: "cli_basic_auth",
+	{ // cli_basic_auth
 		re:   regexp.MustCompile(`(?i)((?:^|[\s;|&])(?:-u|--user)(?:\s+|=)['"]?[^/\s:'"@]{1,64}:)([^\s'"&;|\r\n]{3,})`),
 		repl: "${1}" + handoffRedactedMarker,
 	},
-	{
-		name: "cli_secret_flag",
+	{ // cli_secret_flag
 		re:   regexp.MustCompile(`(?i)(--[a-z0-9_-]*(?:password|passwd|secret|token|api-key|apikey|access-key|private-key|auth-key|client-secret)(?:\s+|=))(?:'[^'\r\n]{4,}'|"[^"\r\n]{4,}"|[^\s'"&;,<>()\[\]{}$]{4,})`),
 		repl: "${1}" + handoffRedactedMarker,
 	},
-	{
-		name: "url_credentials",
+	{ // url_credentials
 		re:   regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]{1,64}:)([^/\s@]{4,})(@)`),
 		repl: "${1}" + handoffRedactedMarker + "${3}",
 	},
-	{
-		name: "kv_secret_assignment",
+	{ // kv_secret_assignment
 		re:   regexp.MustCompile(`(?i)\b([A-Z0-9_-]*(?:PASSWORD|PASSWD|SECRET|TOKEN|API[_-]?KEY|APIKEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY|AUTH[_-]?KEY|CLIENT[_-]?SECRET)\s*[:=]\s*)(?:'[^'\r\n]{4,}'|"[^"\r\n]{4,}"|[^\s'"&;,<>()\[\]{}$]{6,})`),
 		repl: "${1}" + handoffRedactedMarker,
 	},
@@ -108,30 +95,10 @@ var secretRedactRules = []redactRule{
 // RedactSecrets replaces credentials, tokens, private keys, secret headers, JSON secret fields,
 // CLI secret flags/basic-auth, and secret assignments in s with [REDACTED].
 func RedactSecrets(s string) string {
-	out, _ := RedactSecretsWithCounts(s)
-	return out
-}
-
-// RedactSecretsWithCounts applies secretRedactRules and reports how many matches each rule
-// redacted.
-func RedactSecretsWithCounts(s string) (string, map[string]int) {
-	if s == "" {
-		return "", nil
-	}
-	var counts map[string]int
-	out := s
 	for _, r := range secretRedactRules {
-		matches := r.re.FindAllStringIndex(out, -1)
-		if len(matches) == 0 {
-			continue
-		}
-		if counts == nil {
-			counts = map[string]int{}
-		}
-		counts[r.name] += len(matches)
-		out = r.re.ReplaceAllString(out, r.repl)
+		s = r.re.ReplaceAllString(s, r.repl)
 	}
-	return out, counts
+	return s
 }
 
 // HandoffEntry is one stored transcript_entries row read to build a session handoff.

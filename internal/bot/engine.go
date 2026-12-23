@@ -649,7 +649,7 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 			}
 		}
 		args := hostclient.BotTurnStartArgs{BotID: b.ID, TurnID: t.ID, Title: "Bot " + b.Name,
-			Labels: map[string]string{"intelligence.bot-slug": b.Slug, "intelligence.bot-turn-kind": t.Kind}}
+			Labels: map[string]string{"intelligence.bot-slug": b.Slug, hostclient.BotTurnKindLabel: t.Kind}}
 		rows, err := tx.Query(ctx, `SELECT path, content, sha256 FROM bot_files WHERE bot_id = $1 ORDER BY path`, b.ID)
 		if err != nil {
 			return nil, err
@@ -785,6 +785,8 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 		// Non-isolated routines keep their prior behavior: an idle-closed routine agent starts a
 		// fresh session instead of growing one endless session.
 		routineClosed := t.Kind != "message" && t.Kind != "goal" && prevAgentStatus == "closed"
+		// Whether the turn may continue prevAgent, if its host, provider and model stay the same.
+		mayContinue := !args.IsolatedSession && t.RetryOfTurnID == nil && prevAgent != "" && rulesMatch && !routineClosed
 		in.Provider = args.Provider
 		system, turn := BuildPrompt(in)
 		args.Prompt, args.TurnPrompt = system+"\n"+turn, turn
@@ -826,7 +828,7 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 		}
 		system, _ = BuildPrompt(in)
 		args.Prompt = system + "\n" + turn
-		if !args.IsolatedSession && t.RetryOfTurnID == nil && prevAgent != "" && rulesMatch && !routineClosed && prevProvider == args.Provider && prevModel == args.Model {
+		if mayContinue && prevProvider == args.Provider && prevModel == args.Model {
 			args.ReuseAgentID = prevAgent
 		}
 		if prevHost == "" { // a lane's first turn goes where the bot's folder is
@@ -846,7 +848,7 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 				args.Prompt = system + "\n" + turn
 				// The warm agent carries over only on the same model and rules, and never on a provider-error retry.
 				args.ReuseAgentID = ""
-				if !args.IsolatedSession && t.RetryOfTurnID == nil && prevAgent != "" && rulesMatch && !routineClosed && host == prevHost && prevProvider == args.Provider && prevModel == args.Model {
+				if mayContinue && host == prevHost && prevProvider == args.Provider && prevModel == args.Model {
 					args.ReuseAgentID = prevAgent
 				}
 			}

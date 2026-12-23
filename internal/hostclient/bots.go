@@ -62,7 +62,6 @@ const (
 	botDirEnv            = "INTELLIGENCE_BOT_DIR"
 	botLabel             = "intelligence.bot"
 	botTurnLabel         = "intelligence.bot-turn"
-	botTurnKindLabel     = "intelligence.bot-turn-kind"
 	botEnvHashLabel      = "intelligence.bot-env-hash"
 	defaultBotsDirSuffix = ".local/share/intelligence/bots"
 )
@@ -508,14 +507,10 @@ func (w *Watcher) startBotTurn(ctx context.Context, cmd Command, a BotTurnStartA
 	if w.GatewayRelayAddr != "" && env["ANTHROPIC_BASE_URL"] != "" {
 		env["ANTHROPIC_BASE_URL"] = "http://" + w.GatewayRelayAddr + "/bot/" + lane.key() + "/anthropic"
 	}
-	loginEnv, loginErr := LoginEnv(w.Credentials, a.Provider, "")
-	wantEnvHash := ""
-	if loginErr == nil {
-		wantEnvHash = botEnvFingerprint(env, loginEnv)
-	}
+	envHash := botEnvFingerprint(env)
 	var skipReason string
 	if a.ReuseAgentID != "" && !a.IsolatedSession {
-		r, why, ok, err := w.continueBotAgent(ctx, c, cmd, a, dir, model, turnPrompt, wantEnvHash, loginErr)
+		r, why, ok, err := w.continueBotAgent(ctx, c, cmd, a, dir, model, turnPrompt, envHash)
 		if ok || err != nil {
 			return r, err
 		}
@@ -540,10 +535,7 @@ func (w *Watcher) startBotTurn(ctx context.Context, cmd Command, a BotTurnStartA
 	if err := w.ensureProviderReady(ctx, a.Provider); err != nil {
 		return CommandResult{WorkspaceID: wsID}, err
 	}
-	labels := map[string]string{botLabel: a.BotID, botTurnLabel: a.TurnID}
-	if wantEnvHash != "" {
-		labels[botEnvHashLabel] = wantEnvHash
-	}
+	labels := map[string]string{botLabel: a.BotID, botTurnLabel: a.TurnID, botEnvHashLabel: envHash}
 	if a.LaneID != "" {
 		labels[botLaneLabel] = a.LaneID
 	}
@@ -562,6 +554,9 @@ func (w *Watcher) startBotTurn(ctx context.Context, cmd Command, a BotTurnStartA
 	return res, nil
 }
 
+// BotTurnKindLabel is the label in which the server tells the host a turn's kind.
+const BotTurnKindLabel = "intelligence.bot-turn-kind"
+
 // reopenClosedForTurn reports whether a turn of kind may reload an idle-closed agent: chat and
 // goal turns do; routines and heartbeats stay on their prior behavior (a closed agent starts a
 // fresh session instead of growing one endless routine session). An empty kind (older server)
@@ -571,12 +566,11 @@ func reopenClosedForTurn(kind string) bool {
 }
 
 // botEnvFingerprint hashes the stable (non-turn-specific) launch environment of a bot agent so a
-// warm session whose gateway relay, proxy or credential directory changed since creation starts
-// fresh instead of reusing stale launchEnv.
-func botEnvFingerprint(base, login map[string]string) string {
-	merged := withAgentEnv(base, login)
-	keys := make([]string, 0, len(merged))
-	for k := range merged {
+// warm session whose gateway relay or proxy changed since creation starts fresh instead of
+// keeping the environment it was launched with.
+func botEnvFingerprint(env map[string]string) string {
+	keys := make([]string, 0, len(env))
+	for k := range env {
 		if k == botTurnIDEnv {
 			continue
 		}
@@ -587,7 +581,7 @@ func botEnvFingerprint(base, login map[string]string) string {
 	for _, k := range keys {
 		_, _ = h.Write([]byte(k))
 		_, _ = h.Write([]byte{'='})
-		_, _ = h.Write([]byte(merged[k]))
+		_, _ = h.Write([]byte(env[k]))
 		_, _ = h.Write([]byte{0})
 	}
 	return hex.EncodeToString(h.Sum(nil))[:16]
@@ -597,7 +591,7 @@ func botEnvFingerprint(base, login map[string]string) string {
 // directory, on the same provider, model and launch environment, not errored), reloading it first
 // if idle-closed or archived. It returns why it fell back when ok is false and err is nil, and
 // errors only when the agent may have got the turn: a new agent would then run it a second time.
-func (w *Watcher) continueBotAgent(ctx context.Context, c *paseo.Client, cmd Command, a BotTurnStartArgs, dir, model, text, wantEnvHash string, loginErr error) (CommandResult, string, bool, error) {
+func (w *Watcher) continueBotAgent(ctx context.Context, c *paseo.Client, cmd Command, a BotTurnStartArgs, dir, model, text, envHash string) (CommandResult, string, bool, error) {
 	ag, err := c.InspectAgent(ctx, a.ReuseAgentID)
 	if err != nil || ag == nil {
 		return CommandResult{}, "agent_missing", false, nil
@@ -611,13 +605,11 @@ func (w *Watcher) continueBotAgent(ctx context.Context, c *paseo.Client, cmd Com
 		return CommandResult{}, "model_changed", false, nil
 	case ag.Status == "error":
 		return CommandResult{}, "agent_errored", false, nil
-	case ag.Status == "closed" && !reopenClosedForTurn(a.Labels[botTurnKindLabel]):
+	case ag.Status == "closed" && !reopenClosedForTurn(a.Labels[BotTurnKindLabel]):
 		return CommandResult{}, "agent_closed", false, nil
-	case loginErr != nil:
-		return CommandResult{}, "credentials_invalid", false, nil
-	case wantEnvHash != "" && ag.Labels[botEnvHashLabel] == "":
+	case ag.Labels[botEnvHashLabel] == "":
 		return CommandResult{}, "env_untracked", false, nil
-	case wantEnvHash != "" && ag.Labels[botEnvHashLabel] != wantEnvHash:
+	case ag.Labels[botEnvHashLabel] != envHash:
 		return CommandResult{}, "env_changed", false, nil
 	}
 	if ag.Status == "closed" || !ag.ArchivedAt.IsZero() {
