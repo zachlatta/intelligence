@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -184,6 +185,51 @@ func TestCloseEndsAWebSocketStream(t *testing.T) {
 	}
 	if err := <-readErr; websocket.CloseStatus(err) != websocket.StatusGoingAway {
 		t.Errorf("client read %v, want a going-away close", err)
+	}
+}
+
+// hijackRecorder is a server's writer whose Hijack is the test's.
+type hijackRecorder struct {
+	*httptest.ResponseRecorder
+	hijack func() error
+}
+
+func (h hijackRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) { return nil, nil, h.hijack() }
+
+// A WebSocket upgrade is a stream before the server gives its connection up, since srv.Shutdown
+// can return from then on. One that fails is an ordinary response again.
+func TestHijackIsTrackedBeforeTheServerLetsGo(t *testing.T) {
+	t.Parallel()
+	for name, hijackErr := range map[string]error{"hijacked": nil, "failed": errors.New("no hijack")} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var s Tracker
+			open := func() int {
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				return len(s.open)
+			}
+			rec := hijackRecorder{httptest.NewRecorder(), func() error {
+				if n := open(); n != 1 {
+					t.Errorf("%d streams open during the hijack, want 1", n)
+				}
+				return hijackErr
+			}}
+			s.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusSwitchingProtocols)
+				_, _, err := http.NewResponseController(w).Hijack()
+				if !errors.Is(err, hijackErr) {
+					t.Errorf("hijack: %v, want %v", err, hijackErr)
+				}
+				s.End()
+				if ended := r.Context().Err() != nil; ended != (hijackErr == nil) {
+					t.Errorf("End canceled the request: %v, want %v", ended, hijackErr == nil)
+				}
+			})).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+			if n := open(); n != 0 {
+				t.Errorf("%d streams open once the handler returned, want 0", n)
+			}
+		})
 	}
 }
 

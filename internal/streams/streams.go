@@ -85,7 +85,7 @@ func (s *Tracker) add(w *writer) {
 	s.open[w] = struct{}{}
 }
 
-// remove forgets w, once its handler returned.
+// remove forgets w, once its handler returned or its hijack failed.
 func (s *Tracker) remove(w *writer) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -111,11 +111,8 @@ type writer struct {
 // Unwrap lets http.ResponseController reach the server's writer.
 func (w *writer) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
-// WriteHeader marks an event stream or protocol upgrade (101) before writing the status.
+// WriteHeader marks an event stream before writing the status.
 func (w *writer) WriteHeader(code int) {
-	if code == http.StatusSwitchingProtocols {
-		w.markStream()
-	}
 	w.sawHeader()
 	w.ResponseWriter.WriteHeader(code)
 }
@@ -134,8 +131,8 @@ func (w *writer) Flush() {
 	}
 }
 
-// Hijack marks the connection a stream before hijacking: once Hijack succeeds, srv.Shutdown stops
-// waiting for the connection, so the tracker must already know about it.
+// Hijack marks the connection a stream before hijacking it: srv.Shutdown stops waiting for it
+// partway through, so Wait must already know of it. A failed hijack leaves an ordinary response.
 func (w *writer) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	already := w.stream
 	w.markStream()
