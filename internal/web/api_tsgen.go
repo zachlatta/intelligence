@@ -111,6 +111,7 @@ var apiTypeRegistry = []tsNamedType{
 	{tsName: "BotStreamState", goType: reflect.TypeFor[botStreamState]()},
 	{tsName: "BotStreamPost", goType: reflect.TypeFor[botStreamPost]()},
 	{tsName: "BotStreamRef", goType: reflect.TypeFor[botStreamRef]()},
+	{tsName: "BotStreamPostRequest", goType: reflect.TypeFor[botStreamPostRequest]()},
 	{tsName: "BotStreamBackground", goType: reflect.TypeFor[botStreamBackground]()},
 	{tsName: "BotStreamGoal", goType: reflect.TypeFor[botStreamGoal]()},
 	{tsName: "BotGoal", goType: reflect.TypeFor[bot.Goal]()},

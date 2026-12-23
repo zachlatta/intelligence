@@ -2,7 +2,7 @@
 // Stored in localStorage under cache:*; cleared on sign-out and whenever another account signs in.
 // Everything saved here is stripped of live/running state so nothing looks live when offline.
 
-import type { BotRosterRow, BotStreamCard, BotStreamMessage, BotStreamPost, BotStreamRef, BotStreamState } from "../api/types.gen";
+import type { BotRosterRow, BotStreamCard, BotStreamMessage, BotStreamPost, BotStreamPostRequest, BotStreamRef, BotStreamState } from "../api/types.gen";
 import { SHELL_CACHE } from "../lib/offline_clear";
 import { completeBoot } from "./boot";
 import { emptyThread, type ThreadState } from "./chatstate";
@@ -102,11 +102,16 @@ const isRef = (v: unknown): v is BotStreamRef => {
   return r !== null && typeof r.id === "number" && texts(r, "threadId");
 };
 
+const isRequest = (v: unknown): v is BotStreamPostRequest => {
+  const r = record(v);
+  return r !== null && texts(r, "kind", "id");
+};
+
 /** completePost is what a saved message says of why it is in the main chat; none when it cannot be shown. */
 function completePost(raw: unknown): BotStreamPost | undefined {
   const p = record(raw);
   if (!p || !texts(p, "id", "reason", "status", "title")) return undefined;
-  return { ...(p as unknown as BotStreamPost), about: Array.isArray(p.about) ? p.about.filter(isRef) : [], asked: isRef(p.asked) ? p.asked : undefined };
+  return { ...(p as unknown as BotStreamPost), about: Array.isArray(p.about) ? p.about.filter(isRef) : [], asked: isRef(p.asked) ? p.asked : undefined, request: isRequest(p.request) ? p.request : undefined };
 }
 
 /** completeMessage is a saved message with a default for what an older version did not save; null when it cannot be shown. */

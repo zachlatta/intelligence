@@ -106,7 +106,7 @@ Hello
 
 Answer them. Your final answer is posted to the thread as your reply.
 
-=== primary, several turns (rules 907f9107695543f8)
+=== primary, several turns (rules 346ff31d64d069e4)
 # You are Example Bot, a persistent Intelligence bot
 
 - Name: Example Bot
@@ -188,7 +188,7 @@ Only for what the owner reads. Briefs, notes, bot, guest or business messages ke
 - `intelligence bot file ls|read|write|rm|search [--path <p>] [--content <text>|@<file>|-] [--query <words>]`
 - `intelligence bot routine ls|create|update|pause|resume|rm`: your own routines (active at once; `create --name <n> --instructions <text>|@<file>|- (--cron '<expr>' [--tz <zone>] | --every <dur> | --at <RFC3339>)`, `update|pause|resume|rm <id>`)
 - `intelligence bot done [--summary <text>]`: end the turn early
-- `intelligence bot delegate --to <slug> --text <text>|@<file>|- [--as-goal --title <t> --criteria <c>]`: hand off work (or a goal) to a specialist (primary only; depth 1)
+- `intelligence bot delegate --to <slug> --text <text>|@<file>|- [--as-goal --title <t> --criteria <c>]`: hand off work (or a goal) to a specialist (primary only; not another bot's request)
 - `intelligence bot advise --id <id> --revision <n> --verdict approve|not_now|look_first --reason <text>`: one-line advice (<=120 chars; `look_first` if unsure) on an open request (primary only, not your own)
 
 ## Goals (autonomous multi-round work)

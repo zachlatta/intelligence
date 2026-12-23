@@ -5484,8 +5484,24 @@ cannot have it (400), as its two sides would share the checkout. With it on:
   `urgent` (harm or a missed deadline if they do not see it today; also what `--urgency urgent`
   without a reason means). It links to the messages it is about (`--about`, else the turn's own). A
   bot has one open `decision` at a time (an emergency one goes past it, below); the next is `waiting`, and is posted once the owner answers or
-  dismisses that one, or the bot takes it back (`--withdraw <post id>`). A goal that needs input asks in
-  the same way.
+  dismisses that one, or the bot takes it back (`--withdraw <post id>`), or the request it is about is settled. A
+  goal that needs input asks in the same way.
+- *A decision about a request that waits by itself* (`internal/bot/post_requests.go`): a proposal, a permission
+  request or a run at its sign-off. The bot names it with `--request <id>` (400 for what is no whole id or goes with
+  another reason, 404 for one that is not the account's, 409 for one that does not wait for the owner now), and
+  with none named the server takes the one that the post links to, if exactly one of those waits. Links to two or
+  more that wait, or to none, make an ordinary decision. The two are one question
+  (`bot_owner_posts.request_kind`, `request_id`): Needs you has the request's row alone, with the post's words as
+  the reason, and the post in the chat has the request's buttons in place of **Answer**, with **Reply** for words.
+  A reply goes to the bot as any answer does and settles nothing: a post never approves a thing, and who may
+  approve what is as it was. When the request is approved, turned down, answered, withdrawn or canceled, by whoever
+  and wherever, triggers on its table close the post in the same transaction (`status` `withdrawn`,
+  `request_outcome`), and wake the engine (`fleet.BotPostsTopic`) to post the bot's next decision. What only expires or
+  goes out of date writes no row, so the list drops it at once and the engine's next pass closes the post. A goal
+  that asked goes on with what became of it, and the bot's other turns are told for 72 hours. A request that a bot
+  filed without its name counts as that bot's once its post names it (`asking_bot` with the request's id), unless a
+  known bot or agent filed it, the bot gave advice on it, or it was filed under another name while none of the bot's
+  turns was at work.
 - *The answer goes back.* The owner taps **Answer** or **Reply** on a post, in the chat or in Needs you,
   and what they write (`postId`) goes in their words (`copy_of_message_id`) to the thread or goal that asked,
   before its other work. The post then says **Answered**, and the main chat has no turn for it: its next one is told.
@@ -5511,7 +5527,11 @@ cannot have it (400), as its two sides would share the checkout. With it on:
   nothing too does Intelligence post it to the owner, with what was said last.
 - *A bot's answer to another bot goes back by itself*, once (`answer_to_message_id`), to the thread
   that asked, when the bot that asked has the switch on. It asks for no answer, so two bots never go
-  back and forth. `--no-answer` on `bot delegate` and `bot message` asks for none; `--urgent` puts the
+  back and forth by themselves. What another bot asked of a bot is not handed on (`bot delegate` answers 403), but
+  the answer to its own request is no such thing: with it the bot may ask for the next step, which carries the
+  owner's message along. The outcome is then still to come, so what that turn says is not posted to the owner. One
+  chain of requests and answers has at most 5 requests, whoever began it (`mayHandOnTx`); the sixth is refused, and
+  the bot tells the owner or stops. `--no-answer` on `bot delegate` and `bot message` asks for none; `--urgent` puts the
   message before the bot's other background work.
 - *Each side knows of the other.* The main chat's turn is given every post there that its session
   did not write, and at most 10 lines on what the background did since its last turn, with the query
@@ -6004,7 +6024,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `POST /api/bots/{id}/turns/{tid}/retry` `{"resume"?}` | owner, token `launch`/`input` (`resume: true` also requires owner or `bot_edit`) | queue a turn that could not start again, or a message's turn that failed without a reply, in a new turn (409 for any other, or a second time); `resume: true` atomically resumes a paused bot first |
 | `POST /api/bots/{id}/turns/{tid}/dismiss` `{}` | owner | 200 the turn: its message, which the bot failed to answer, no longer needs the owner (`dismissed_at`); 409 for any other turn |
 | `POST /api/bot-turns/{id}/reply` `{"text"}` | the turn's host | post the bot's reply to the turn's thread (`replied`, outcome `replied`) |
-| `POST /api/bot-turns/{id}/delegate` `{"to", "text", "noAnswer"?, "urgent"?}` | the turn's host (primary bot only) | 201 delegate a task from the primary bot's active turn to another live bot (`origin_class = 'bot'`, depth-1 guarded, at most 5 per turn) |
+| `POST /api/bot-turns/{id}/delegate` `{"to", "text", "noAnswer"?, "urgent"?}` | the turn's host (primary bot only) | 201 delegate a task from the primary bot's active turn to another live bot (`origin_class = 'bot'`, at most 5 per turn; 403 for what another bot asked of it, and past 5 requests in one chain of requests and answers) |
 | `POST /api/bot-turns/{id}/advise` `{"id", "revision", "verdict", "reason"}` or `{"id", "revision", "withdraw": true}` | the turn's host (primary bot only) | 200 the primary bot's one-line advice on an open proposal or permission (`workflow_prefills`, `source = 'primary_bot'`), recorded, replaced or withdrawn; 403 on its own request, 409 when it is closed or at another revision |
 | `GET /api/bots/mcp/resource` (`?server=&uri=`) | owner | standard MCP `resources/read` proxy for Bot Chat MCP Apps (`ui://intelligence/review` in-process, or `ui://...` from PDW MCP under an opaque-origin CSP `sandbox allow-scripts allow-forms; img-src data:`) |
 | `POST /api/bots/mcp/tools/call` | owner | standard MCP Apps Host `tools/call` proxy for app-visible read-only tools (`query` for Intelligence via read-only `/api/sql`, or PDW tools verified as `readOnlyHint` + `visibility: ["app"]`) |
@@ -6078,13 +6098,14 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   | `decision` | the decision open in a bot's main chat (`owner_main`), a goal's too, which then has no row of its own; "2 more wait" counts those behind it (`more_waiting`) | **Answer**: the main chat, the box answering that post; or **Dismiss** |
   | `proposal` | a pending proposal that is not stale or expired | **Approve** or **Not now** on the row for a plain run, after **Read** when the row cannot show all of it; else **Open** |
   | `permission` | a request for an agent approval token | the same, for one run and at most 24 hours, only to answer, approve or refuse; else **Open** |
-  | `run` | a workflow run that waits for the owner's answer (`workflow_run_wait_status.needs_owner`) | **Answer**, which opens the row in place with the whole question and a box for the reply, sent with the ask it answers (`askEventId`); for a sign-off or a secret, **Open**: the run's page |
+  | `run` | a workflow run that waits for the owner's answer (`workflow_run_wait_status.needs_owner`), or at a sign-off that a bot's open decision is about | **Answer**, which opens the row in place with the whole question and a box for the reply, sent with the ask it answers (`askEventId`); for a sign-off or a secret, **Open**: the run's page |
   | `failed` | a chat turn that failed with the owner's message unanswered, until they write to that bot again in any thread (an answer to a goal that has to wait counts too) | **Retry** (**Resume and retry** while the bot is paused), or **Never mind** (`bot_turns.dismissed_at`), which takes it off on every device |
   | `topic` | a topic of Channels that waits on the owner (`waiting_owner`), since a bot wrote `@owner` or its bots used up their turns | **Open**: the topic, where the owner's message or **Resolve** settles it |
 
   A row says who asks, what, on at most two lines, how long it has waited, and the primary bot's
   one-line advice when it gave any (`needs_you.advice_*`; `from_primary_bot` marks its own requests,
-  which get none). Advice changes no button. `needs_you.action` is
+  which get none). Where a bot's decision is about the request, the row has the bot's words too, as the reason
+  (`post_id`, `post_bot_name`, `post_title`, `post_body`), and no `decision` row stands beside it. Neither changes a button. `needs_you.action` is
   `review` where something needs a closer look: a proposal with secret slots, on a burst devbox or
   that changes a workflow or bot, and a wider or longer permission. Their row has no Approve, only
   the way to their page. Nothing else is approved unseen either. `decide` (one tap) is only for an ask
@@ -6194,7 +6215,8 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   is only the owner's (The main chat, above) the bot list shows that chat's last message, state and
   unread count, and nothing of the background. Each post says why it is there (**Needs your
   decision**, **What you asked for** or **Urgent**), links to their message and to the background, and
-  takes an answer; a decision can be dismissed. While the bot works elsewhere a quiet **Working in the
+  takes an answer; a decision can be dismissed. One about a request shows that request with its own buttons, **Read**
+  before **Approve** too, and says **Approved**, **Not now**, **Expired** and so on once it is settled. While the bot works elsewhere a quiet **Working in the
   background** line under the chat's header opens that thread, as the thread menu does; nothing is
   folded there. The Workspace's tabs,
   each with how many it has:

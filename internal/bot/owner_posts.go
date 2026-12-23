@@ -50,14 +50,19 @@ type ownerPost struct {
 	About                                    []int64
 	Asked, Message                           int64
 	CreatedAt                                time.Time
+	Request                                  postRequest // what a decision is about, when that waits by itself
+	Named                                    string      // the request the bot named, not yet looked up (newPostTx)
+	Outcome                                  string      // what became of Request, when that closed the post
 }
 
 const postColumns = `id::text, reason, status, title, body, urgency, coalesce(turn_id::text, ''), coalesce(thread_id::text, ''),
-	coalesce(goal_id::text, ''), about_message_ids, coalesce(asked_message_id, 0), coalesce(message_id, 0), created_at`
+	coalesce(goal_id::text, ''), about_message_ids, coalesce(asked_message_id, 0), coalesce(message_id, 0), created_at,
+	request_kind, coalesce(request_id::text, ''), request_ask_id, request_outcome`
 
 func scanPost(row pgx.Row) (ownerPost, error) {
 	var p ownerPost
-	err := row.Scan(&p.ID, &p.Reason, &p.Status, &p.Title, &p.Body, &p.Urgency, &p.TurnID, &p.ThreadID, &p.GoalID, &p.About, &p.Asked, &p.Message, &p.CreatedAt)
+	err := row.Scan(&p.ID, &p.Reason, &p.Status, &p.Title, &p.Body, &p.Urgency, &p.TurnID, &p.ThreadID, &p.GoalID, &p.About, &p.Asked, &p.Message, &p.CreatedAt,
+		&p.Request.Kind, &p.Request.ID, &p.Request.Ask, &p.Outcome)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return p, ErrNotFound
 	}
@@ -74,7 +79,8 @@ func postText(title, body string) string {
 }
 
 // newPostTx records p for bot b and posts it in the main chat as text (postText when empty), or, a
-// decision while another is open, has it wait: its text then stands in the thread that asked.
+// decision while another is open, has it wait: its text then stands in the thread that asked. A decision
+// is about the request that p.Named names, or that its words link to (postRequestTx).
 func newPostTx(ctx context.Context, tx pgx.Tx, b Bot, p ownerPost, text string, now time.Time) (ownerPost, error) {
 	if err := lockBot(ctx, tx, b.ID); err != nil {
 		return p, err
@@ -90,15 +96,23 @@ func newPostTx(ctx context.Context, tx pgx.Tx, b Bot, p ownerPost, text string, 
 			p.Status = PostWaiting
 		}
 	}
+	if p.Reason == ReasonDecision {
+		var err error
+		if p.Request, err = postRequestTx(ctx, tx, b.Account, p.Named, p.Title+"\n"+p.Body); err != nil {
+			return p, err
+		}
+	}
 	p.Urgency = cmp.Or(p.Urgency, UrgencyNormal)
 	if p.About == nil {
 		p.About = []int64{}
 	}
 	p.About = slices.DeleteFunc(p.About, func(id int64) bool { return id == 0 })
 	if err := tx.QueryRow(ctx, `INSERT INTO bot_owner_posts (account_id, bot_id, reason, status, title, body, urgency, turn_id, thread_id, goal_id,
-			about_message_ids, asked_message_id, created_at)
-		VALUES ($1, $2, $3, 'waiting', $4, $5, $6, nullif($7, '')::uuid, nullif($8, '')::uuid, nullif($9, '')::uuid, $10, nullif($11, 0), $12) RETURNING id::text`,
-		b.Account, b.ID, p.Reason, p.Title, p.Body, p.Urgency, p.TurnID, p.ThreadID, p.GoalID, p.About, p.Asked, now).Scan(&p.ID); err != nil {
+			about_message_ids, asked_message_id, created_at, request_kind, request_id, request_ask_id)
+		VALUES ($1, $2, $3, 'waiting', $4, $5, $6, nullif($7, '')::uuid, nullif($8, '')::uuid, nullif($9, '')::uuid, $10, nullif($11, 0), $12,
+			$13, nullif($14, '')::uuid, $15) RETURNING id::text`,
+		b.Account, b.ID, p.Reason, p.Title, p.Body, p.Urgency, p.TurnID, p.ThreadID, p.GoalID, p.About, p.Asked, now,
+		p.Request.Kind, p.Request.ID, p.Request.Ask).Scan(&p.ID); err != nil {
 		return p, err
 	}
 	if p.Status == PostPosted {
@@ -137,7 +151,7 @@ func postNoticeMessageTx(ctx context.Context, tx pgx.Tx, b Bot, thread, body str
 
 // turnPostTx is the post turn t of b brings to the owner with notice n, whose title and body are checked.
 func turnPostTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, n Notice, now time.Time) (ownerPost, error) {
-	p := ownerPost{Reason: n.Reason, Title: n.Title, Body: n.Body, Urgency: n.Urgency, TurnID: t.ID, ThreadID: t.ThreadID, About: n.About}
+	p := ownerPost{Reason: n.Reason, Title: n.Title, Body: n.Body, Urgency: n.Urgency, TurnID: t.ID, ThreadID: t.ThreadID, About: n.About, Named: n.Request}
 	var emergency, urgent, ordinary int
 	if err := tx.QueryRow(ctx, `SELECT count(*) FILTER (WHERE urgency = 'emergency'), count(*) FILTER (WHERE urgency = 'urgent'), count(*) FILTER (WHERE urgency NOT IN ('urgent', 'emergency')) FROM bot_owner_posts WHERE turn_id = $1`,
 		t.ID).Scan(&emergency, &urgent, &ordinary); err != nil {
@@ -453,13 +467,15 @@ func (s *Store) closePost(ctx context.Context, account int64, id, status string,
 	})
 }
 
-// tendPosts withdraws the decisions of goals that wait for the owner no more, and posts the oldest that
-// waits of each bot with none open, telling the owner.
+// tendPosts closes the decisions whose request was settled (settlePostsTx) and those of goals that wait for
+// the owner no more, and posts the oldest that waits of each bot with none open, telling the owner.
 func (e *Engine) tendPosts(ctx context.Context) error {
 	rows, err := e.Store.DB.Query(ctx, `SELECT DISTINCT p.bot_id::text, p.account_id FROM bot_owner_posts p JOIN bots b ON b.id = p.bot_id AND b.deleted_at IS NULL
 			LEFT JOIN bot_goals g ON g.id = p.goal_id
 		WHERE p.status = 'posted' AND p.reason = 'decision' AND g.status <> 'needs_input'
 		   OR p.status = 'waiting' AND NOT EXISTS (SELECT 1 FROM bot_owner_posts o WHERE o.bot_id = p.bot_id AND o.reason = 'decision' AND o.status = 'posted')
+		   OR p.request_id IS NOT NULL AND p.status IN ('waiting', 'posted') AND owner_request_outcome(p.request_kind, p.request_id, p.request_ask_id) <> ''
+		   OR `+settledGoals+`
 		LIMIT $1`, engineBatch)
 	if err != nil {
 		return err
@@ -474,16 +490,21 @@ func (e *Engine) tendPosts(ctx context.Context) error {
 	}
 	var errs []error
 	for _, r := range bots {
-		if err := e.inTx(ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) { return tendPostsTx(ctx, tx, r.Account, r.ID, now) }); err != nil {
+		if err := e.inTx(ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) {
+			return e.Store.tendPostsTx(ctx, tx, r.Account, r.ID, now)
+		}); err != nil {
 			errs = append(errs, fmt.Errorf("posts of bot %s: %w", r.ID, err))
 		}
 	}
 	return errors.Join(errs...)
 }
 
-func tendPostsTx(ctx context.Context, tx pgx.Tx, account int64, id string, now time.Time) ([]pending, error) {
+func (s *Store) tendPostsTx(ctx context.Context, tx pgx.Tx, account int64, id string, now time.Time) ([]pending, error) {
 	b, err := loadBot(ctx, tx, account, id, true)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.settlePostsTx(ctx, tx, account, b, now); err != nil {
 		return nil, err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE bot_owner_posts p SET status = 'withdrawn', closed_at = $2 FROM bot_goals g

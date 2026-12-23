@@ -559,7 +559,7 @@ func agentTokenViews(ctx context.Context, pool *pgxpool.Pool, now time.Time, ope
 			s.decided_by, s.decision_note, s.revoked_by, s.revoke_reason, s.bot_id IS NOT NULL, s.bot_slug, s.bot_name,
 			coalesce(adv.bot_name, ''), coalesce(adv.recommendation, ''), coalesce(adv.note, ''),
 			s.effective_status = 'pending' AND EXISTS (SELECT 1
-				FROM asking_bot(s.account_id, s.bot_id, s.requested_host, s.requested_agent_id, s.requested_agent_id, s.created_at) k
+				FROM asking_bot(s.account_id, s.bot_id, s.requested_host, s.requested_agent_id, s.requested_agent_id, s.created_at, s.id) k
 				JOIN bots b ON b.id = k.bot_id AND b.is_primary AND b.deleted_at IS NULL)
 		FROM agent_approval_token_status s
 		LEFT JOIN LATERAL (

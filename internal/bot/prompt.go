@@ -297,7 +297,7 @@ Only for what the owner reads. Briefs, notes, bot, guest or business messages ke
 - ` + "`intelligence bot routine ls|create|update|pause|resume|rm`" + `: your own routines (active at once; ` + "`create --name <n> --instructions <text>|@<file>|- (--cron '<expr>' [--tz <zone>] | --every <dur> | --at <RFC3339>)`" + `, ` + "`update|pause|resume|rm <id>`" + `)
 - ` + "`intelligence bot done [--summary <text>]`" + `: end the turn early`)
 	if bt.Primary {
-		b.WriteString("\n- `intelligence bot delegate --to <slug> --text <text>|@<file>|- [--as-goal --title <t> --criteria <c>]`: hand off work (or a goal) to a specialist (primary only; depth 1)")
+		b.WriteString("\n- `intelligence bot delegate --to <slug> --text <text>|@<file>|- [--as-goal --title <t> --criteria <c>]`: hand off work (or a goal) to a specialist (primary only; not another bot's request)")
 		b.WriteString("\n- `intelligence bot advise --id <id> --revision <n> --verdict approve|not_now|look_first --reason <text>`: one-line advice (<=120 chars; `look_first` if unsure) on an open request (primary only, not your own)")
 	}
 	b.WriteString(`

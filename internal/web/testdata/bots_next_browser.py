@@ -3809,6 +3809,89 @@ def owner_main(browser):
     app.done()
 
 
+def requests(browser):
+    """A bot's question about a request that waits by itself is one row, the request's own with the bot's words, and its post in the
+    chat has the request's buttons. Settled anywhere, both go, the post says what came of it, and the next question comes up."""
+    settle_all()
+    api("PUT", "/api/bots/scout", {"ownerMain": True})
+    main = main_thread("scout")
+    back = sql("SELECT background_thread_id::text FROM bot_status WHERE slug = 'scout'")[0][0]
+    for screen, size in [("phone", TALL), ("desktop", {})]:
+        app = App(browser, **size)
+        page = app.page
+        press = lambda button: (page.wait_for_timeout(550), button.tap() if size else button.click())  # a tap just after the rows moved is not taken
+        shot = lambda name: OUT and (page.wait_for_timeout(500), page.screenshot(path=f"{OUT}/{screen}-{name}.png"))
+        asks = page.locator("[data-needs] li[data-need]")
+
+        def ask(title, body, request=""):
+            api("POST", "/api/bots/scout/messages", {"text": "Look after the garden.", "threadId": back})
+            turn = control("start", thread=back)
+            control("host", turn=turn, path="notify", body=json.dumps({"title": title, "body": body, "reason": "decision", **({"request": request} if request else {})}))
+            control("finish", turn=turn, status="succeeded")
+
+        def fits(what):
+            check(page.evaluate(FITS), f"{what}: the page is wider than the screen")
+            small = page.locator("[data-need] button, [data-need] a[data-review], [data-post-request] button, [data-post-request] a").evaluate_all(
+                "list => list.filter(e => e.offsetParent).map(e => [e.innerText, e.getBoundingClientRect().height])")
+            check(not size or all(h >= 44 for _, h in small), f"{what}: touch targets {small}")
+
+        signs = propose_run(f"Print the garden signs ({screen})", prompt="Print twelve signs for the vegetable beds.\n\nUse the weatherproof card, and leave the back blank so that they can be turned next year.")
+        labels = propose_run(f"Order plant labels ({screen})")
+        # the first names no request, but links to it; the second names it
+        ask("Print the new signs?", f"The old ones cannot be read any more. Twelve cost 30, and are ready by Friday. I would do it before the open day. [The proposal]({base}/workflow-proposals/{signs})")
+        ask("Order the labels too?", "Forty cost 18, and the seedlings need them this week.", labels)
+        expect(asks).to_have_count(2, timeout=6000)
+        row = page.locator(f"li[data-need-id='{signs}']")
+        expect(row).to_have_attribute("data-need", "proposal")
+        expect(row.locator("[data-asker]")).to_have_text("Scout")
+        expect(row.locator("[data-ask]")).to_contain_text(f"Print the garden signs ({screen})")
+        expect(row.locator("[data-post-words]")).to_contain_text("Print the new signs? The old ones cannot be read any more.")
+        expect(row.locator("[data-answer], [data-dismiss], [data-approve]")).to_have_count(0)
+        expect(row.locator("[data-look]")).to_have_text("Read")  # before Approve, as without the post
+        fits("the list")
+        shot("list-before")
+
+        # in the chat: the same request, with a reply in words
+        app.open("scout")
+        post = app.chat.locator("[data-post=decision]").last
+        card = post.locator("[data-post-request]")
+        expect(card.locator("[data-ask]")).to_contain_text(f"Print the garden signs ({screen})")
+        check(card.locator("button").all_inner_texts() == ["Read", "Reply"], f"buttons: {card.locator('button').all_inner_texts()}")
+        expect(post.get_by_role("button", name="Dismiss")).to_have_count(0)
+        fits("the chat")
+        shot("post-before")
+        card.get_by_role("button", name="Reply").click()
+        expect(app.chat.locator("[data-answering]")).to_contain_text("Print the new signs?")
+        expect(app.box).to_be_focused()
+        app.chat.get_by_role("button", name="Do not answer this post").click()
+        press(card.locator("[data-look]"))
+        expect(card.locator("[data-whole-text]")).to_contain_text("leave the back blank")
+        fits("read in the chat")
+        shot("post-read")
+        press(card.get_by_role("button", name="Start this run"))
+        expect(post.locator("[data-closed]")).to_have_text("Approved")
+        expect(card).to_have_count(0)
+        check(sql(f"SELECT status FROM workflow_proposals WHERE id = '{signs}'") == [["applied"]], "the run was not started")
+        shot("post-after")
+
+        # the next question comes up, and is settled elsewhere: on the request's page, by an agent
+        control("pass")
+        post = app.chat.locator("[data-post=decision]").last
+        expect(post).to_contain_text("Order the labels too?")
+        check(post.locator("[data-post-request] button").all_inner_texts() == ["Approve", "Not now", "Reply"], "a request shown whole is settled in one tap")
+        api("POST", f"/api/workflow-proposals/{labels}/reject", {"reason": "Not now"})
+        expect(post.locator("[data-closed]")).to_have_text("Not now")
+        expect(post.locator("button")).to_have_count(0)
+        if size:
+            app.chat.get_by_role("link", name="Back").or_(app.chat.get_by_role("button", name="Back")).first.click()
+        expect(asks).to_have_count(0, timeout=6000)
+        expect(page.locator("[data-needs-none]")).to_have_text("Nothing needs you")
+        shot("list-after")
+        app.done()
+    check(sql(f"SELECT count(*) FROM bot_owner_posts WHERE status IN ('posted', 'waiting')")[0][0] == 0, "a post is still open")
+    check(main == main_thread("scout"), "the main chat")
+
+
 def run(parts):
     """run runs the part asked for, a function of parts, in a browser of its own."""
     with sync_playwright() as p:

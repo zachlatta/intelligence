@@ -152,10 +152,87 @@ function NeedAdvice({ need: n }: { need: Need }): ReactNode {
       </span>
     );
   }
-  if (n.fromPrimaryBot) {
+  if (n.fromPrimaryBot && !n.postText) {
     return <span data-advice data-advice-self className="mt-0.5 block text-[12px] text-muted">Own request — no separate advice.</span>;
   }
   return null;
+}
+
+/** PostWords is why a bot asks, in its own words: what it posted about the request. All of them, on a tap, when they are cut. */
+function PostWords({ need: n }: { need: Need }): ReactNode {
+  const engine = useEngine();
+  const [el, setEl] = useState<HTMLElement | null>(null);
+  const [all, setAll] = useState(false);
+  const cut = useCut(el, n.postText);
+  const words = <>{n.postBotName !== n.asker && <strong className="font-semibold text-fg">{n.postBotName}: </strong>}{n.postText}</>;
+  const look = "border-0 border-l-2 border-solid border-line-strong pl-2 text-[12.5px] leading-snug text-fg-2 wrap-anywhere";
+  return (
+    <div data-post-words className="min-w-0">
+      {/* measured where it is always cut, so that opening it does not take its button away */}
+      <div className="relative">
+        <p ref={setEl} aria-hidden={all} className={cx("m-0 line-clamp-3", look, all && "invisible absolute inset-x-0 top-0")}>{words}</p>
+        {all && <p className={cx("m-0", look)}>{words}</p>}
+      </div>
+      {(cut || all) && (
+        <button type="button" data-more-words aria-expanded={all} onClick={() => { engine.haptics.play("tick"); setAll(!all); }}
+          className="tap flex items-center pl-2.5 text-[12.5px] font-medium text-muted pointer-coarse:min-h-11">{all ? "Less" : "More"}</button>
+      )}
+    </div>
+  );
+}
+
+/** Settling is what decides a proposal or permission, or where that is done: on its row, and on a post about it. */
+function Settling({ need: n, preview, opened, busy, act, toggle, open }: { need: Need; preview: boolean; opened: boolean; busy: boolean;
+  act: (fn: () => Promise<boolean>) => () => void; toggle: () => void; open?: (e: MouseEvent) => void }): ReactNode {
+  const engine = useEngine();
+  return (
+    <>
+      {preview && !opened && <button type="button" data-look disabled={busy} aria-label={`Read and decide: ${n.text}`} onClick={toggle} className={primaryPill}>Read</button>}
+      {n.action === "decide" && !preview && <>
+        <button type="button" data-approve disabled={busy} aria-label={`Approve: ${n.text}`} onClick={act(() => engine.decide(n, true))} className={primaryPill}>Approve</button>
+        <button type="button" data-not-now disabled={busy} aria-label={`Not now: ${n.text}`} onClick={act(() => engine.decide(n, false))} className={quietPill}>Not now</button>
+      </>}
+      {n.action === "review" && (n.link
+        ? <Link to={parseRoute(new URL(n.link, location.origin))} label={`Open: ${n.text}`} className={quietPill}>Open</Link>
+        : <a data-review href={cardURL(n)} onClick={open} aria-label={`Open: ${n.text}`} className={quietPill}>Open</a>)}
+    </>
+  );
+}
+
+const REQUESTS: Record<string, string> = { proposal: "Proposal", permission: "Permission", run: "Sign-off" };
+
+/** PostRequest is the request that a decision in a chat is about, with what settles it there; children go beside its
+ *  buttons. In a saved copy of the chat (saved) nothing settles it: that may be done already. */
+export function PostRequest({ need: n, saved, children }: { need: Need; saved: boolean; children?: ReactNode }): ReactNode {
+  const engine = useEngine();
+  const [opened, setOpened] = useState(false);
+  const [acting, setActing] = useState(false);
+  const busy = acting || saved;
+  const [ask, setAsk] = useState<HTMLElement | null>(null);
+  const cut = useCut(ask, n.text);
+  const preview = n.action === "preview" || (n.action === "decide" && cut);
+  const act = (fn: () => Promise<boolean>) => (): void => {
+    if (busy) return;
+    setActing(true);
+    void fn().finally(() => setActing(false));
+  };
+  const toggle = (): void => {
+    engine.haptics.play("tick");
+    setOpened(!opened);
+  };
+  return (
+    <div data-post-request={n.kind} className="mt-2.5 flex min-w-0 flex-col gap-2 rounded-[14px] border border-solid border-line bg-raised px-3 py-2.5">
+      <div className="flex min-w-0 flex-col gap-0.5">
+        <span className="text-[12.5px] font-medium text-muted">{REQUESTS[n.kind]}</span>
+        <span ref={setAsk} data-ask className="line-clamp-2 text-[13.5px] text-fg wrap-anywhere">{n.text}</span>
+      </div>
+      {preview && opened && <Whole need={n} card={cardURL(n)} busy={busy} act={act} close={() => setOpened(false)} />}
+      <div className="flex flex-wrap items-center gap-2 empty:hidden">
+        <Settling need={n} preview={preview} opened={opened} busy={busy} act={act} toggle={toggle} />
+        {children}
+      </div>
+    </div>
+  );
 }
 
 function NeedRow({ need: n, now, bot, steady, use }: { need: Need; now: number; bot: BotRosterRow | undefined; steady: () => boolean; use: Use }): ReactNode {
@@ -180,6 +257,7 @@ function NeedRow({ need: n, now, bot, steady, use }: { need: Need; now: number; 
   };
   const card = cardURL(n);
   const chat = n.link ? parseRoute(new URL(n.link, location.origin)) : bot && { bot: Engine.refOf(bot), thread: n.threadId === bot.defaultThreadId ? "" : n.threadId };
+  const more = n.waiting > 0 && <span data-more-waiting className="text-[12.5px] text-muted">{n.waiting} more {n.waiting === 1 ? "waits" : "wait"}</span>;
   const what = (
     <>
       <span className="flex items-center gap-2">
@@ -188,7 +266,7 @@ function NeedRow({ need: n, now, bot, steady, use }: { need: Need; now: number; 
       </span>
       <span ref={setAsk} data-ask className="line-clamp-2 text-[13.5px] text-fg-2 wrap-anywhere">{n.text}</span>
       <NeedAdvice need={n} />
-      {n.waiting > 0 && <span data-more-waiting className="text-[12.5px] text-muted">{n.waiting} more {n.waiting === 1 ? "waits" : "wait"}</span>}
+      {!n.postText && more}
     </>
   );
   const body = "flex min-w-0 flex-col gap-0.5 text-fg no-underline hover:text-fg";
@@ -200,19 +278,14 @@ function NeedRow({ need: n, now, bot, steady, use }: { need: Need; now: number; 
   };
   // on a phone one button goes beside the words; two would leave them too little room
   const beside = !opened && n.action !== "decide" && n.kind !== "failed" && n.kind !== "decision";
+  const main = expandable ? <button type="button" data-expand aria-expanded={opened} onClick={toggle} className={cx("tap text-left", body)}>{what}</button>
+    : card ? <a href={card} onClick={open} className={body}>{what}</a> : chat ? <Link to={chat} className={body}>{what}</Link> : <div className={body}>{what}</div>;
   return (
     <li data-need={n.kind} data-need-id={n.id} className={cx("flex flex-col gap-1.5 rounded-[14px] border border-solid border-line bg-raised px-3 py-2", beside && "max-md:flex-row max-md:items-center max-md:gap-3 max-md:*:first:flex-1")}>
-      {expandable ? <button type="button" data-expand aria-expanded={opened} onClick={toggle} className={cx("tap text-left", body)}>{what}</button>
-        : card ? <a href={card} onClick={open} className={body}>{what}</a> : chat ? <Link to={chat} className={body}>{what}</Link> : <div className={body}>{what}</div>}
+      {n.postText ? <div className="flex min-w-0 flex-col gap-1">{main}<PostWords need={n} />{more}</div> : main}
       {expandable && opened && <Whole need={n} card={card} busy={busy} act={act} close={() => setOpened(false)} />}
       <div className="flex flex-wrap gap-2 empty:hidden">
-        {preview && !opened && <button type="button" data-look aria-label={`Read and decide: ${n.text}`} onClick={toggle} className={primaryPill}>Read</button>}
-        {n.action === "decide" && !preview && <>
-          <button type="button" data-approve disabled={busy} aria-label={`Approve: ${n.text}`} onClick={act(() => engine.decide(n, true))} className={primaryPill}>Approve</button>
-          <button type="button" data-not-now disabled={busy} aria-label={`Not now: ${n.text}`} onClick={act(() => engine.decide(n, false))} className={quietPill}>Not now</button>
-        </>}
-        {n.action === "review" && n.link && chat && <Link to={chat} label={`Open: ${n.text}`} className={quietPill}>Open</Link>}
-        {n.action === "review" && !n.link && <a data-review href={card} onClick={open} aria-label={`Open: ${n.text}`} className={quietPill}>Open</a>}
+        <Settling need={n} preview={preview} opened={opened} busy={busy} act={act} toggle={toggle} open={open} />
         {n.action === "answer" && (n.kind === "goal"
           ? bot && <AnswerButton bot={bot} goal={{ id: n.id, threadId: n.threadId, title: n.text }} />
           : !opened && <button type="button" data-answer-run aria-label={`Answer: ${n.text}`} onClick={toggle} className={primaryPill}>Answer</button>)}

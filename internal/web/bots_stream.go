@@ -67,6 +67,18 @@ type botStreamPost struct {
 	Topic     string         `json:"topic,omitempty"`    // the page of the topic in Channels it comes from
 	Asked     *botStreamRef  `json:"asked,omitempty"`    // the owner's message it is the outcome of
 	AnswerID  int64          `json:"answerId,omitempty"` // the owner's answer, in the main chat
+	// Request is what a decision is about, when that waits for the owner by itself: its row of Needs you, with
+	// its own buttons, settles it.
+	Request *botStreamPostRequest `json:"request,omitempty"`
+}
+
+// botStreamPostRequest is a proposal, a permission request or a run at its sign-off.
+type botStreamPostRequest struct {
+	Kind string `json:"kind"` // proposal, permission or run
+	ID   string `json:"id"`
+	// Outcome is what became of it, when that closed the post (withdrawn): approved, not_now, answered,
+	// withdrawn, expired, stale or canceled.
+	Outcome string `json:"outcome,omitempty"`
 }
 
 // botStreamRef is a message of the bot's that another links to, in its thread.
@@ -357,7 +369,7 @@ func readBotStreamState(ctx context.Context, v viewer, ref botRef) (botStreamSta
 		}
 	}
 	if mainChat {
-		if st.Posts, err = readBotPosts(ctx, v, `p.bot_id = $1::uuid AND p.status NOT IN ('waiting', 'released')
+		if st.Posts, err = readBotPosts(ctx, v, `p.bot_id = $1::uuid AND p.status NOT IN ('waiting', 'released') AND p.message_id IS NOT NULL
 			ORDER BY p.reason = 'decision' AND p.status = 'posted' DESC, p.posted_at DESC, p.id LIMIT 30`, ref.ID); err != nil {
 			return st, err
 		}
@@ -414,7 +426,8 @@ func readBotPosts(ctx context.Context, v viewer, where string, args ...any) ([]b
 			coalesce((SELECT jsonb_agg(jsonb_build_object('id', m.id, 'threadId', m.thread_id, 'text', left(m.body, 1000)) ORDER BY m.id)
 				FROM bot_messages m WHERE m.id = ANY(p.about_message_ids)), '[]'),
 			coalesce((SELECT '/bots/channels/' || c.slug || '/' || o.id FROM bot_threads h JOIN comms_topics o ON o.id = h.topic_id
-				JOIN comms_channels c ON c.id = o.channel_id WHERE h.id = p.thread_id), '')
+				JOIN comms_channels c ON c.id = o.channel_id WHERE h.id = p.thread_id), ''),
+			p.request_kind, coalesce(p.request_id::text, ''), p.request_outcome
 		FROM bot_owner_posts p LEFT JOIN bot_messages a ON a.id = p.asked_message_id AND a.bot_id = p.bot_id
 		WHERE `+where, args...)
 	if err != nil {
@@ -423,8 +436,10 @@ func readBotPosts(ctx context.Context, v viewer, where string, args ...any) ([]b
 	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (botStreamPost, error) {
 		var p botStreamPost
 		var asked botStreamRef
+		var request botStreamPostRequest
 		var about []byte
-		if err := r.Scan(&p.ID, &p.MessageID, &p.Reason, &p.Status, &p.Title, &p.AnswerID, &asked.ID, &asked.ThreadID, &asked.Text, &about, &p.Topic); err != nil {
+		if err := r.Scan(&p.ID, &p.MessageID, &p.Reason, &p.Status, &p.Title, &p.AnswerID, &asked.ID, &asked.ThreadID, &asked.Text, &about, &p.Topic,
+			&request.Kind, &request.ID, &request.Outcome); err != nil {
 			return p, err
 		}
 		if err := json.Unmarshal(about, &p.About); err != nil {
@@ -436,6 +451,9 @@ func readBotPosts(ctx context.Context, v viewer, where string, args ...any) ([]b
 		if asked.ID != 0 {
 			asked.Text = botAbout(asked.Text)
 			p.Asked = &asked
+		}
+		if request.Kind != "" {
+			p.Request = &request
 		}
 		return p, nil
 	})

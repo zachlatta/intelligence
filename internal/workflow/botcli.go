@@ -92,7 +92,9 @@ the turn the bot's agent runs now: $INTELLIGENCE_BOT_DIR/.turns/$PASEO_AGENT_ID,
   intelligence bot reply --turn <id> --text <text>|@<file>|-
   intelligence bot advise --turn <id> --id <request-id> [--revision <n>] (--verdict approve|not_now|look_first --reason <text>|@<file>|- | --withdraw)   (primary bot only; not on its own requests; reason <= 120 chars)
   intelligence bot delegate --turn <id> --to <slug|id> --text <text>|@<file>|- [--as-goal] [--title <t>] [--criteria <c>] [--max-rounds <n>]
-      [--urgent] [--no-answer]   (primary bot only; depth 1; its answer comes back by itself, once, unless --no-answer)
+      [--urgent] [--no-answer]   (primary bot only; its answer comes back by itself, once, unless --no-answer)
+      What another bot asked of you is not handed on. With the answer to your own request you may ask for the
+      next step, up to 5 requests in one chain; then tell the owner, or stop.
   intelligence bot goal ls [--bot <slug>] [--status open|all]
   intelligence bot goal show <id-or-prefix> [--bot <slug>]
   intelligence bot goal create [--bot <slug>] --objective <text>|@<file>|- [--title <t>] [--criteria <c>] [--max-rounds <n>] [--stall-limit <n>]
@@ -100,12 +102,15 @@ the turn the bot's agent runs now: $INTELLIGENCE_BOT_DIR/.turns/$PASEO_AGENT_ID,
   intelligence bot goal pause|resume|cancel <id-or-prefix> [--bot <slug>] [--reason <text>]
   intelligence bot quiet --turn <id> [--summary <text>]
   intelligence bot notify --turn <id> --title <title> [--body <text>] [--urgency low|normal|urgent|emergency]
-      [--reason decision|asked|urgent] [--about <message id>[,...]] [--asked <message id>]
+      [--reason decision|asked|urgent] [--about <message id>[,...]] [--asked <message id>] [--request <id>]
       The one way to bring background work to the owner. With --owner-main it is a post in the main chat and a
       notification, and needs its reason: decision (only the owner can decide it), asked (the outcome of
       something they asked for: --asked names their message, unless the turn knows it) or urgent (harm or a missed
       deadline if they do not see it today). It links to the messages --about names, else to this turn's.
       Their answer comes back to this thread. One decision is open at a time; the next waits.
+      --request names the proposal, permission request or run at its sign-off that a decision is about. The owner
+      then has one row for both, with the request's own buttons and your words, and the post closes by itself
+      when the request is settled. A post that links to exactly one that waits is about it without --request.
       --urgency emergency (only for bots explicitly granted emergency permission by the owner; sounds even at night,
       never held back): ONLY for real emergencies — a guest cannot get in; heat failing with guests or a pet inside,
       or pipes about to freeze; fire, flood, a break-in or someone in danger. Never a failed bot, a login or a deploy.
@@ -239,7 +244,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	ownerMain, postsToMain := fs.Bool("owner-main", false, ""), fs.Bool("posts-to-main", false, "")
 	allowEmergency := fs.Bool("allow-emergency", false, "")
 	noAnswer, urgent := fs.Bool("no-answer", false, ""), fs.Bool("urgent", false, "")
-	about, asked, passOn := str("about"), fs.Int64("asked", 0, ""), str("pass-on")
+	about, asked, passOn, request := str("about"), fs.Int64("asked", 0, ""), str("pass-on"), str("request")
 	preferModel, bgPreferModel := fs.Bool("prefer-model", false, ""), fs.Bool("bg-prefer-model", false, "")
 	legacyPrompt := fs.Bool("legacy-prompt", false, "")
 	setBools := func(to map[string]any, visited map[string]bool) {
@@ -769,6 +774,9 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		}
 		if *reason != "" {
 			req["reason"] = *reason
+		}
+		if *request != "" {
+			req["request"] = *request
 		}
 		if *asked != 0 {
 			req["asked"] = *asked

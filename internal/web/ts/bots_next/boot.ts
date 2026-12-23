@@ -11,6 +11,7 @@ const NEEDS: Required<NeedsYou> = BOOT.needs;
 const NEED: Required<NeedsYouRow> = {
   kind: "", id: "", botId: "", threadId: "", asker: "", text: "", action: "", revision: 0, askedAt: "", older: false,
   adviceBotName: "", adviceVerdict: "", adviceReason: "", adviceAboutSelf: false, fromPrimaryBot: false, waiting: 0, link: "",
+  postId: "", postBotName: "", postText: "",
 };
 const PRESET: Required<BotsNextPreset> = { key: "", label: "", template: "", emoji: "", role: "" };
 const BOT: Required<BotRosterRow> = {

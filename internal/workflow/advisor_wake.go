@@ -94,7 +94,7 @@ func (e *Engine) wakePrimaryBotForAdviceTx(ctx context.Context, tx pgx.Tx, accou
 		JOIN workflow_proposal_status e ON e.id = p.id
 		LEFT JOIN LATERAL asking_bot(p.account_id, p.owner_bot_id,
 			CASE WHEN p.proposer LIKE 'host:%' THEN substr(p.proposer, 6) END,
-			p.filed_by_agent_id, p.proposed_by, p.created_at) k ON true
+			p.filed_by_agent_id, p.proposed_by, p.created_at, p.id) k ON true
 		WHERE p.account_id = $1
 		  AND p.status = 'pending'
 		  AND e.effective_status = 'pending'
@@ -137,7 +137,7 @@ func (e *Engine) wakePrimaryBotForAdviceTx(ctx context.Context, tx pgx.Tx, accou
 					'An agent'),
 				t.reason
 			FROM agent_approval_tokens t
-			LEFT JOIN LATERAL asking_bot(t.account_id, t.bot_id, t.requested_host, t.requested_agent_id, t.requested_agent_id, t.created_at) k ON true
+			LEFT JOIN LATERAL asking_bot(t.account_id, t.bot_id, t.requested_host, t.requested_agent_id, t.requested_agent_id, t.created_at, t.id) k ON true
 			WHERE t.account_id = $1
 			  AND t.status = 'pending'
 			  AND t.request_expires_at > $2

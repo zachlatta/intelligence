@@ -42,17 +42,22 @@ type decidedAsk struct {
 	decider         string // the bot or agent that decided it for the owner; "" for the owner
 }
 
+// askedInPost is the turn from which the bot that asked brought the request to the owner as a decision
+// (bot_owner_posts), if it did: what waits for the answer is there.
+const askedInPost = `SELECT o.turn_id FROM bot_owner_posts o WHERE o.reason = 'decision' AND o.turn_id IS NOT NULL AND`
+
 // untoldAsks selects them. A bot or agent that decided its own ask with its token, or withdrew it,
 // knows.
 const untoldAsks = `SELECT true, p.id::text, p.account_id, p.status = 'applied', p.summary, p.reject_reason, coalesce(p.started_run_id::text, ''),
 		CASE WHEN p.proposer LIKE 'host:%' THEN substr(p.proposer, 6) ELSE '' END, p.filed_by_agent_id,
-		k.bot_id::text, k.turn_id::text, false, p.decided_at,
+		k.bot_id::text, coalesce(o.turn_id, k.turn_id)::text, false, p.decided_at,
 		CASE WHEN p.decided_agent_token_id IS NULL THEN '' ELSE coalesce(
 			(SELECT nullif(btrim(o.name), '') FROM bots o WHERE o.id = coalesce(d.bot_id, j.bot_id)),
 			(SELECT nullif(btrim(g.title), '') FROM agents g WHERE g.host = d.requested_host AND g.id = d.agent), 'Another agent') END
 	FROM workflow_proposals p
 	LEFT JOIN LATERAL asking_bot(p.account_id, p.owner_bot_id, CASE WHEN p.proposer LIKE 'host:%' THEN substr(p.proposer, 6) END,
-		p.filed_by_agent_id, p.proposed_by, p.created_at) k ON true
+		p.filed_by_agent_id, p.proposed_by, p.created_at, p.id) k ON true
+	LEFT JOIN LATERAL (` + askedInPost + ` o.request_id = p.id AND o.bot_id = k.bot_id ORDER BY o.created_at DESC LIMIT 1) o ON true
 	LEFT JOIN LATERAL (SELECT n.bot_id, n.requested_host, coalesce(nullif(p.decided_agent_id, ''), n.requested_agent_id) AS agent
 		FROM agent_approval_tokens n WHERE n.id = p.decided_agent_token_id) d ON true
 	LEFT JOIN LATERAL asking_bot(p.account_id, d.bot_id, d.requested_host, d.agent, '', p.decided_at) j ON true
@@ -62,12 +67,16 @@ const untoldAsks = `SELECT true, p.id::text, p.account_id, p.status = 'applied',
 	UNION ALL
 	SELECT false, a.id::text, a.account_id, a.status = 'approved', a.reason, a.decision_note, '',
 		a.requested_host, a.requested_agent_id,
-		coalesce(a.bot_id, t.bot_id)::text, t.id::text, a.claimed_at IS NOT NULL, a.decided_at, ''
+		coalesce(a.bot_id, t.bot_id, k.bot_id)::text, coalesce(o.turn_id, t.id)::text, a.claimed_at IS NOT NULL, a.decided_at, ''
 	FROM agent_approval_tokens a
 	LEFT JOIN LATERAL (SELECT bt.id, bt.bot_id FROM bot_turns bt
 		WHERE bt.id = a.requested_bot_turn_id
 			OR a.bot_id IS NULL AND bt.account_id = a.account_id AND bt.agent_id <> '' AND bt.agent_id = a.requested_agent_id AND bt.created_at <= a.created_at
 		ORDER BY bt.created_at DESC LIMIT 1) t ON true
+	LEFT JOIN LATERAL (SELECT s.bot_id FROM asking_bot(a.account_id, a.bot_id, a.requested_host, a.requested_agent_id, a.requested_agent_id, a.created_at, a.id) s
+		WHERE a.bot_id IS NULL AND t.bot_id IS NULL
+			AND NOT EXISTS (SELECT 1 FROM agents g WHERE g.host = a.requested_host AND g.id = a.requested_agent_id)) k ON true
+	LEFT JOIN LATERAL (` + askedInPost + ` o.request_id = a.id AND o.bot_id = coalesce(a.bot_id, t.bot_id, k.bot_id) ORDER BY o.created_at DESC LIMIT 1) o ON true
 	WHERE a.status IN ('approved', 'denied') AND (a.asker_told_at IS NULL OR a.asker_told_at < a.decided_at) AND a.decided_by LIKE 'account:%'
 		AND NOT (a.status = 'approved' AND a.bot_id IS NULL AND a.claimed_at IS NULL AND a.decided_at > $1)`
 
@@ -322,9 +331,9 @@ func (e *Engine) tellNotNowAdviceTx(ctx context.Context, tx pgx.Tx, entryID stri
 		LEFT JOIN workflow_proposal_status ps ON pf.target_kind = 'proposal' AND ps.id = pf.proposal_id
 		LEFT JOIN LATERAL asking_bot(p.account_id, p.owner_bot_id,
 			CASE WHEN p.proposer LIKE 'host:%' THEN substr(p.proposer, 6) END,
-			p.filed_by_agent_id, p.proposed_by, p.created_at) kp ON pf.target_kind = 'proposal'
+			p.filed_by_agent_id, p.proposed_by, p.created_at, p.id) kp ON pf.target_kind = 'proposal'
 		LEFT JOIN agent_approval_tokens t ON pf.target_kind = 'permission' AND t.id = pf.token_id
-		LEFT JOIN LATERAL asking_bot(t.account_id, t.bot_id, t.requested_host, t.requested_agent_id, t.requested_agent_id, t.created_at) kt ON pf.target_kind = 'permission'
+		LEFT JOIN LATERAL asking_bot(t.account_id, t.bot_id, t.requested_host, t.requested_agent_id, t.requested_agent_id, t.created_at, t.id) kt ON pf.target_kind = 'permission'
 		WHERE pf.id = $1::uuid
 		  AND pf.status = 'pending'
 		  AND pf.recommendation = 'not_now'

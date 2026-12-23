@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
-import type { BotRosterRow, BotStreamActivity, BotStreamCard, BotStreamMessage, BotStreamPost, BotStreamRef, BotStreamState, BotStreamTurn } from "./api/types.gen.ts";
+import type { BotRosterRow, BotStreamActivity, BotStreamCard, BotStreamMessage, BotStreamPost, BotStreamRef, BotStreamState, BotStreamTurn, NeedsYouRow } from "./api/types.gen.ts";
 import { ChatPane } from "./bots_next/chat.tsx";
 import { emptyThread, liveStatus, threadStatus, type ThreadState } from "./bots_next/chatstate.ts";
 import { answerTo, Engine } from "./bots_next/engine.ts";
@@ -651,8 +651,32 @@ describe("in a page", () => {
     expect(answerTo(engine.store.get(), TH)?.id).toBe("van");
   });
 
+  test("a request that a saved post is about cannot be read, approved, refused or replied to there; in the live chat it can", async () => {
+    const id = (n: number): string => `11111111-1111-4111-8111-11111111111${n}`;
+    const row = (n: number, action: string): NeedsYouRow => ({ kind: "proposal", id: id(n), botId: "chief", threadId: "", asker: "Chief", text: `Print sign ${n}`, action, revision: 1,
+      askedAt: "2026-01-02T03:04:05Z", older: false, waiting: 0, link: "", adviceBotName: "", adviceVerdict: "", adviceReason: "", adviceAboutSelf: false, fromPrimaryBot: false,
+      postId: `p${n}`, postBotName: "Chief", postText: "The old ones faded." });
+    const about = (n: number): BotStreamPost => post(`p${n}`, { request: { kind: "proposal", id: id(n) } });
+    const messages = [msg(3, { post: about(1) }), msg(4, { post: about(2) }), msg(5, { post: about(3) })];
+    save(thread([3, 4, 5], { messages }));
+    begin();
+    engine.store.set({ needs: { items: [row(1, "decide"), row(2, "preview")], total: 2, recent: 2 } });
+    const el = draw();
+    const buttons = (): [string, boolean][] => [...el.querySelectorAll<HTMLButtonElement>("[data-post] button")].map((b) => [b.textContent ?? "", b.disabled]);
+    const shownButtons = (disabled: boolean): [string, boolean][] => ["Approve", "Not now", "Reply", "Read", "Reply", "Reply"].map((label) => [label, disabled]);
+    expect(buttons()).toEqual(shownButtons(true));
+    for (const b of el.querySelectorAll<HTMLButtonElement>("[data-post] button")) flushSync(() => b.click());
+    await settle();
+    expect([posts.filter((p) => p.url.includes("workflow-proposals")), engine.store.get().answering, el.querySelector("[data-whole]")]).toEqual([[], {}, null]);
+    flushSync(() => {
+      for (const m of messages) last().emit("message", m);
+      last().emit("ready", state({ ownerMain: true, posts: [about(1), about(2), about(3)] }));
+    });
+    expect(buttons()).toEqual(shownButtons(false));
+  });
+
   test("a post saved in another format is left out, or shown with what it has", () => {
-    const odd = [null, "words", {}, { id: "p" }, { ...post("p"), about: null }, { ...post("p"), about: [null, { id: 1 }], asked: "words" }];
+    const odd = [null, "words", {}, { id: "p" }, { ...post("p"), about: null }, { ...post("p"), about: [null, { id: 1 }], asked: "words", request: { kind: "proposal" } }];
     save(thread([1], { messages: odd.map((p, i) => msg(i + 1, { post: p as BotStreamPost, copyOf: p as unknown as BotStreamRef })), bot: state({ ownerMain: true, posts: odd as BotStreamPost[] }) }));
     begin();
     const el = draw();

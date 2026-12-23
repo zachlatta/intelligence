@@ -72,7 +72,7 @@ func resolveAdviceTarget(ctx context.Context, tx pgx.Tx, account int64, primaryB
 		JOIN workflow_proposal_status e ON e.id = p.id
 		LEFT JOIN LATERAL asking_bot(p.account_id, p.owner_bot_id,
 			CASE WHEN p.proposer LIKE 'host:%' THEN substr(p.proposer, 6) END,
-			p.filed_by_agent_id, p.proposed_by, p.created_at) k ON true
+			p.filed_by_agent_id, p.proposed_by, p.created_at, p.id) k ON true
 		WHERE p.account_id = $1 AND p.id = $2::uuid
 		FOR UPDATE OF p`, account, reqID).Scan(&propStatus, &effStatus, &propOp, &targetBotID, &curRev, &askerBotID)
 	switch {
@@ -93,7 +93,7 @@ func resolveAdviceTarget(ctx context.Context, tx pgx.Tx, account int64, primaryB
 		var notExpired bool
 		err = tx.QueryRow(ctx, `SELECT t.status, t.request_expires_at > $3, coalesce(k.bot_id::text, '')
 			FROM agent_approval_tokens t
-			LEFT JOIN LATERAL asking_bot(t.account_id, t.bot_id, t.requested_host, t.requested_agent_id, t.requested_agent_id, t.created_at) k ON true
+			LEFT JOIN LATERAL asking_bot(t.account_id, t.bot_id, t.requested_host, t.requested_agent_id, t.requested_agent_id, t.created_at, t.id) k ON true
 			WHERE t.account_id = $1 AND t.id = $2::uuid
 			FOR UPDATE OF t`, account, reqID, now).Scan(&tokStatus, &notExpired, &askerBotID)
 		if errors.Is(err, pgx.ErrNoRows) {

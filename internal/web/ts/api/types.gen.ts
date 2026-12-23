@@ -594,6 +594,9 @@ export interface NeedsYouRow {
   fromPrimaryBot: boolean;
   waiting: number;
   link: string;
+  postId: string;
+  postBotName: string;
+  postText: string;
 }
 
 export interface NeedsYou {
@@ -652,12 +655,19 @@ export interface BotStreamPost {
   topic?: string;
   asked?: BotStreamRef | null;
   answerId?: number;
+  request?: BotStreamPostRequest | null;
 }
 
 export interface BotStreamRef {
   id: number;
   threadId: string;
   text: string;
+}
+
+export interface BotStreamPostRequest {
+  kind: string;
+  id: string;
+  outcome?: string;
 }
 
 export interface BotStreamBackground {

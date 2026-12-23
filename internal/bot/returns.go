@@ -141,7 +141,7 @@ func returnAnswersTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, now time.Tim
 }
 
 // reportTx sees that the outcome turn t of b heard (Turn.Reports) reaches the owner: its answer is a post
-// in the main chat, unless it posted one itself or kept quiet. Asked of another bot, it goes on to that
+// in the main chat, unless it posted one itself or kept quiet, or took the next step (handedOnTx). Asked of another bot, it goes on to that
 // one. When it failed, what it was to tell first wakes the bot the owner asked (wakeAskedTx); when that
 // was done before, it goes the way of an answer.
 func reportTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, now time.Time) (*pending, bool, error) {
@@ -152,6 +152,11 @@ func reportTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, now time.Time) (*pe
 	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_owner_posts WHERE turn_id IN ($1::uuid, $2::uuid))
 		OR EXISTS (SELECT 1 FROM comms_topics WHERE id = $3::uuid AND status = 'waiting_owner')`, t.ID, t.RetryOfTurnID, t.TopicID).Scan(&posted); err != nil || posted {
 		return nil, false, err // a topic that waits on them is where they are asked
+	}
+	if t.Status == TurnSucceeded && b.OwnerMain {
+		if on, err := handedOnTx(ctx, tx, t); err != nil || on {
+			return nil, false, err
+		}
 	}
 	text, said, err := turnSaidTx(ctx, tx, t)
 	if err != nil {
@@ -197,6 +202,16 @@ func reportTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, now time.Time) (*pe
 	}
 	p, err := askedPostTx(ctx, tx, b, t, ownerPost{ThreadID: t.ThreadID, Asked: t.AskedMessageID, About: []int64{said}}, cmp.Or(lost, text), now)
 	return p, false, err
+}
+
+// handedOnTx reports whether turn t took the answer it had from one bot on to another, whose answer it wants:
+// the outcome is still to come then, and what t said is not it.
+func handedOnTx(ctx context.Context, tx pgx.Tx, t Turn) (bool, error) {
+	var on bool
+	err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_messages WHERE turn_id = $1 AND role = 'user' AND answer_to_message_id IS NOT NULL)
+		AND EXISTS (SELECT 1 FROM bot_messages WHERE from_turn_id IN ($1::uuid, $2::uuid) AND answer_to_message_id IS NULL AND NOT no_answer AND bot_id <> $3)`,
+		t.ID, t.RetryOfTurnID, t.BotID).Scan(&on)
+	return on, err
 }
 
 // untoldLead begins the message that wakes the bot the owner asked for something (bot_messages.untold).

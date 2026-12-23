@@ -1419,6 +1419,9 @@ body.bots-next-body {
 #bots-next .pl-2 {
   padding-left: calc(var(--spacing, 0.25rem) * 2);
 }
+#bots-next .pl-2\.5 {
+  padding-left: calc(var(--spacing, 0.25rem) * 2.5);
+}
 #bots-next .pl-3 {
   padding-left: calc(var(--spacing, 0.25rem) * 3);
 }

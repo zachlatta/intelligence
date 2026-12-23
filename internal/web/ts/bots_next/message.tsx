@@ -8,6 +8,8 @@ import { mountMCPAppCard, type MountedMCPApp } from "../bots/mcp_host";
 import { showFiles } from "./attachments";
 import { doingNow, startText, type ChatItem, type FoldItem, type OutMessage } from "./chatstate";
 import { patchHTML } from "./html";
+import { cardURL, needKey } from "./needs";
+import { PostRequest } from "./needsyou";
 import { parseRoute } from "./router";
 import { AnswerButton, cx, Icon, Link, MessageLink, Time, useApp, useEngine, type Chat } from "./ui";
 
@@ -138,6 +140,10 @@ const REASONS: Record<string, [string, string]> = {
   decision: ["Needs your decision", "bg-orange-bg text-orange"], asked: ["What you asked for", "bg-raised text-fg-2"], urgent: ["Urgent", "bg-red-bg text-red"],
 };
 const CLOSED: Record<string, string> = { answered: "Answered", dismissed: "Dismissed", withdrawn: "No longer needed" };
+/** What became of the request a decision was about, when that closed it. */
+const OUTCOMES: Record<string, string> = {
+  approved: "Approved", not_now: "Not now", answered: "Answered", withdrawn: "Withdrawn", expired: "Expired", stale: "Out of date", canceled: "Canceled",
+};
 
 /** PostReason says why the bot's background work brought this message to the main chat. */
 function PostReason({ post, chat }: { post: BotStreamPost; chat: Chat }): ReactNode {
@@ -150,7 +156,9 @@ function PostReason({ post, chat }: { post: BotStreamPost; chat: Chat }): ReactN
   );
 }
 
-/** PostFoot links to the work a post is about, and takes the owner's answer, but not in a saved copy of the chat: it may have one already. */
+/** PostFoot links to the work a post is about, and takes the owner's answer, but not in a saved copy of the chat: it may
+ *  have one already. A decision about a request has that one's buttons, which alone settle it, and a reply in words,
+ *  which goes to the bot. */
 function PostFoot({ post, chat, saved }: { post: BotStreamPost; chat: Chat; saved: boolean }): ReactNode {
   const engine = useEngine();
   const [busy, setBusy] = useState(false);
@@ -161,16 +169,31 @@ function PostFoot({ post, chat, saved }: { post: BotStreamPost; chat: Chat; save
     void engine.dismissPost(chat.bot.id, post.id).then((ok) => ok || setBusy(false));
   };
   const link = "tap inline-flex items-center text-[13px] text-muted hover:text-fg hover:underline";
-  return (
+  const request = post.request;
+  const asked = open || (post.status === "answered" && !chat.bot.archived); // it may wait on after a reply in words
+  const need = useApp((s) => (request && asked ? s.needs.items.find((n) => n.kind === request.kind && n.id === request.id && (open || n.postId === post.id)) : undefined));
+  const key = need ? needKey(need) : "";
+  const settled = useApp((s) => Boolean(s.settled[key]));
+  const reply = (quiet: boolean, label: string): ReactNode => (
+    <AnswerButton bot={chat.bot} goal={{ id: post.id, threadId: chat.threadId, title: post.title, post: true }} label={label} quiet={quiet} disabled={saved} className={request ? "pointer-coarse:min-h-11" : ""} />
+  );
+  const closed = (post.status === "withdrawn" && OUTCOMES[request?.outcome ?? ""]) || CLOSED[post.status];
+  return (<>
+    {need && !settled && <PostRequest key={key} need={{ ...need, key, lostFiles: false }} saved={saved}>{open && reply(true, "Reply")}</PostRequest>}
     <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1">
-      {open && <AnswerButton bot={chat.bot} goal={{ id: post.id, threadId: chat.threadId, title: post.title, post: true }} label={decision ? "Answer" : "Reply"} quiet={!decision} disabled={saved} />}
-      {open && decision && <button type="button" disabled={busy || saved} onClick={dismiss} className={cx(link, "disabled:opacity-60")}>Dismiss</button>}
-      {CLOSED[post.status] && <span className="text-[13px] font-medium text-fg-2">{post.answerId
-        ? <MessageLink chat={chat} to={{ id: post.answerId, threadId: chat.threadId }} className="tap inline-flex items-center text-fg-2 hover:underline">{CLOSED[post.status]}</MessageLink> : CLOSED[post.status]}</span>}
+      {open && request && !need && <>
+        <a data-review href={cardURL(request)} aria-label={`Open: ${post.title}`}
+          className="tap inline-flex shrink-0 items-center rounded-full border border-solid border-line-strong px-3.5 py-1 text-[13px] font-semibold text-fg no-underline hover:bg-raised hover:text-fg pointer-coarse:min-h-11">Open</a>
+        {reply(true, "Reply")}
+      </>}
+      {open && !request && reply(!decision, decision ? "Answer" : "Reply")}
+      {open && decision && !request && <button type="button" disabled={busy || saved} onClick={dismiss} className={cx(link, "disabled:opacity-60")}>Dismiss</button>}
+      {closed && <span data-closed className="text-[13px] font-medium text-fg-2">{post.answerId
+        ? <MessageLink chat={chat} to={{ id: post.answerId, threadId: chat.threadId }} className="tap inline-flex items-center text-fg-2 hover:underline">{closed}</MessageLink> : closed}</span>}
       {post.about.map((m, i) => <MessageLink key={m.id} chat={chat} to={m} className={link}>{post.about.length > 1 ? `Background message ${i + 1}` : "See the background"}</MessageLink>)}
       {post.topic && <Link to={parseRoute(new URL(post.topic, location.origin))} className={link}>See the topic</Link>}
     </div>
-  );
+  </>);
 }
 
 /** BotReply is a bot's reply, live (turn) or posted (message). One for another bot (to) shows only what is being done: it will be folded. */

@@ -750,9 +750,10 @@ func (a *app) botTurnQuiet(acct accounts.Account, host string) http.HandlerFunc 
 	}
 }
 
-// botTurnNotify: POST /api/bot-turns/{id}/notify {"title", "body", "urgency", "reason"?, "about"?, "asked"?}:
+// botTurnNotify: POST /api/bot-turns/{id}/notify {"title", "body", "urgency", "reason"?, "about"?, "asked"?, "request"?}:
 // 200 {"notified", "eventId"?, "reason"?, "postId"?, "postStatus"?}. With bots.owner_main it is a post in the
-// main chat too, from a turn that works elsewhere, and needs its reason. {"withdraw": <post id>} alone takes
+// main chat too, from a turn that works elsewhere, and needs its reason. request is the id of the proposal,
+// permission request or run at its sign-off that a decision is about: the two are one question. {"withdraw": <post id>} alone takes
 // a post back that needs no answer any more. {"passOn": <post id>} alone, from a turn of the main chat, gives
 // what asked that decision the owner's messages of this turn, word for word.
 func (a *app) botTurnNotify(acct accounts.Account, host string) http.HandlerFunc {

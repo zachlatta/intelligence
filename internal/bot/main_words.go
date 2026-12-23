@@ -70,7 +70,7 @@ type otherSide struct {
 	Owner      []mainWord  // the owner's messages in the main chat since the session's last turn, or recent ones
 	OwnerMore  int         // older ones left out
 	OwnerSince bool        // Owner is all since then, not what is recent
-	Decisions  []ownerPost // the bot's own, open or waiting or dismissed not long ago; in the main chat the open one
+	Decisions  []ownerPost // the bot's own, open or waiting or dismissed or settled not long ago; in the main chat the open one
 	Asked      *mainWord   // what the owner asked for that the turn works on
 	AskedOf    string      // the other bot they asked, by name
 }
@@ -208,10 +208,10 @@ func backgroundWorkTx(ctx context.Context, tx pgx.Tx, b Bot, since time.Time) ([
 	return list, total - len(list), err
 }
 
-// ownDecisionsTx is what b asked the owner to decide that is open, waits or was dismissed in the last days.
+// ownDecisionsTx is what b asked the owner to decide that is open, waits, or was dismissed or settled with its request in the last days.
 func ownDecisionsTx(ctx context.Context, tx pgx.Tx, b Bot, now time.Time) ([]ownerPost, error) {
 	rows, err := tx.Query(ctx, `SELECT `+postColumns+` FROM bot_owner_posts WHERE bot_id = $1 AND reason = 'decision'
-		AND (status IN ('posted', 'waiting') OR status = 'dismissed' AND closed_at > $2) ORDER BY created_at DESC LIMIT $3`, b.ID, now.Add(-72*time.Hour), openPostsMost)
+		AND (status IN ('posted', 'waiting') OR (status = 'dismissed' OR request_outcome <> '') AND closed_at > $2) ORDER BY created_at DESC LIMIT $3`, b.ID, now.Add(-72*time.Hour), openPostsMost)
 	if err != nil {
 		return nil, err
 	}
@@ -234,6 +234,10 @@ func openDecisionsTx(ctx context.Context, tx pgx.Tx, b Bot) ([]ownerPost, error)
 func (o otherSide) writeOpenDecision(b *strings.Builder) {
 	for _, p := range o.Decisions {
 		fmt.Fprintf(b, "\nA decision is open in this chat. Your background work asked for it, and waits for it (post %s):\n%s\n", p.ID, quoted(postText(p.Title, p.Body), mainPostCap))
+		if p.Request.Kind != "" {
+			fmt.Fprintf(b, "It is about %s, which the owner settles with its own buttons, on the post or in Needs you. Their words approve nothing: "+
+				"if they say yes to it here, tell them to use those buttons.\n", p.Request.words())
+		}
 		fmt.Fprintf(b, "The owner's words above went to nobody but you. If they answer it, pass them on: `intelligence bot notify --pass-on %s`. That gives the work that asked their own "+
 			"messages of this turn, word for word, and closes the post; say in a few words that you did, and leave the work to it. "+
 			"If they are about something else, answer them and leave the decision open. If you cannot tell, ask.\n", p.ID)
@@ -324,6 +328,9 @@ func (in PromptInput) sideNote() string {
 			b.WriteString("\nWhat you asked the owner to decide. Do not ask it again:\n")
 			for _, p := range o.Decisions {
 				state := map[string]string{PostPosted: "open", PostWaiting: "waits behind the open one", PostDismissed: "they closed it without an answer"}[p.Status]
+				if p.Outcome != "" {
+					state = "settled: " + p.settledWords()
+				}
 				fmt.Fprintf(&b, "- %q (post %s): %s\n", oneLiner(p.Title, 120), p.ID, state)
 			}
 			b.WriteString("One you need no more: `intelligence bot notify --withdraw <post id>`.\n")
@@ -369,9 +376,14 @@ func (in PromptInput) backgroundRules() string {
 			return b.String()
 		}
 	}
+	if in.Bot.Primary && slices.ContainsFunc(in.Messages, func(m Message) bool { return m.answerTo != 0 }) {
+		b.WriteString("With that answer you may ask another bot for the next step (`intelligence bot delegate`). Its answer wakes you as this one did, and the owner is told nothing until then: " +
+			"what you say here is not posted.\n")
+	}
 	b.WriteString("Bring something to the owner only when it needs them, as a short post in your main chat that they can answer on the spot: " + notifyCommand +
 		" (`decision`: only they can decide it, one at a time, the next waits; `asked`: the outcome of something they asked for; `urgent`: harm or a missed deadline if they do not see it today). " +
-		"Their answer comes back here.")
+		"Their answer comes back here. A decision about a proposal, a permission request or a run's sign-off that waits for them names it: `--request <id>`. " +
+		"They then have one row for both, settle it there, and the post closes by itself.")
 	if in.Goal != nil {
 		b.WriteString(" A checkpoint with `--decision needs_input` asks them by itself, with `--reason` as the question: write it so it can be answered on the spot, and do not notify as well.")
 	}

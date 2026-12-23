@@ -33,8 +33,8 @@ func (e *Engine) Kick() {
 }
 
 // Run runs a pass every interval (Tick when 0), on each Kick, as soon as a pass asked for
-// (wakeIn: a turn settling), and, with Changes, when a host its turns run on reports its agents,
-// until ctx ends.
+// (wakeIn: a turn settling), and, with Changes, when a host its turns run on reports its agents or a
+// post closes with its request, until ctx ends.
 func (e *Engine) Run(ctx context.Context, interval time.Duration) {
 	if interval <= 0 {
 		interval = Tick
@@ -45,6 +45,9 @@ func (e *Engine) Run(ctx context.Context, interval time.Duration) {
 	t := time.NewTicker(interval)
 	defer t.Stop()
 	follows := map[string]func(){}
+	if e.Changes != nil {
+		defer e.kickOn(ctx, fleet.BotPostsTopic())()
+	}
 	defer func() {
 		for _, stop := range follows {
 			stop()
@@ -107,21 +110,7 @@ func (e *Engine) followHosts(ctx context.Context, follows map[string]func()) err
 		if follows[h] != nil {
 			continue
 		}
-		wake, stop := e.Changes.Subscribe(fleet.AgentsTopic(h))
-		done := make(chan struct{})
-		go func() {
-			for {
-				select {
-				case <-done:
-					return
-				case <-ctx.Done():
-					return
-				case <-wake:
-					e.Kick()
-				}
-			}
-		}()
-		follows[h] = func() { close(done); stop() }
+		follows[h] = e.kickOn(ctx, fleet.AgentsTopic(h))
 	}
 	for h, stop := range follows {
 		if !want[h] {
@@ -130,6 +119,25 @@ func (e *Engine) followHosts(ctx context.Context, follows map[string]func()) err
 		}
 	}
 	return nil
+}
+
+// kickOn wakes Run on each change to topic, until stop or ctx ends.
+func (e *Engine) kickOn(ctx context.Context, topic string) (stop func()) {
+	wake, unsubscribe := e.Changes.Subscribe(topic)
+	done := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-done:
+				return
+			case <-ctx.Done():
+				return
+			case <-wake:
+				e.Kick()
+			}
+		}
+	}()
+	return func() { close(done); unsubscribe() }
 }
 
 // Pass is one round of the engine: fire due routines (gating those with a gate command), follow

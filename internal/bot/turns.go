@@ -37,6 +37,7 @@ const (
 	maxNoticeTitle      = 200
 	maxNoticeBodyRune   = 2000
 	delegateLimitPerRun = 5
+	maxChainRequests    = 5 // of one chain: a request to another bot, its answer, the next request, and so on
 )
 
 // Turn's Host is the only host whose key acts for it once it starts.
@@ -393,6 +394,7 @@ type Notice struct {
 	Reason   string  `json:"reason"`   // decision, asked or urgent: why it needs the owner
 	About    []int64 `json:"about"`    // the messages it is about; the turn's newest when none
 	Asked    int64   `json:"asked"`    // the owner's message it is the outcome of; the turn's own when 0
+	Request  string  `json:"request"`  // the proposal, permission request or run at its sign-off a decision is about (postRequestTx)
 	Withdraw string  `json:"withdraw"` // a post of the bot's it needs answered no more (WithdrawPost), and nothing else
 	PassOn   string  `json:"passOn"`   // a post that the owner's messages of this turn answer (PassAnswerOn), and nothing else
 }
@@ -449,6 +451,9 @@ func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, 
 	if reason == "" && (urgency == UrgencyUrgent || urgency == UrgencyEmergency) {
 		reason = ReasonUrgent
 	}
+	if strings.TrimSpace(n.Request) != "" && reason != ReasonDecision {
+		return Notified{}, bad("--request goes with --reason decision: it is what the owner is to decide")
+	}
 	if reason == ReasonUrgent && urgency == "" {
 		urgency = UrgencyUrgent
 	}
@@ -504,7 +509,7 @@ func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, 
 				return err
 			}
 		} else if b.OwnerMain && t.ThreadID != b.DefaultThreadID {
-			p, err := turnPostTx(ctx, tx, b, *t, Notice{Title: title, Body: body, Urgency: urgency, Reason: reason, About: n.About, Asked: n.Asked}, now)
+			p, err := turnPostTx(ctx, tx, b, *t, Notice{Title: title, Body: body, Urgency: urgency, Reason: reason, About: n.About, Asked: n.Asked, Request: n.Request}, now)
 			if err != nil {
 				return err
 			}
@@ -654,6 +659,41 @@ func (s *Store) Delegate(ctx context.Context, account int64, host, turnID, targe
 	return res.Message, err
 }
 
+// mayHandOnTx refuses to have turn ask another bot for something when another bot asked it for something: that
+// one does its work itself. The answer to a request of the turn's own bot is no such thing, so with it the bot
+// may take the next step, until the chain of requests and answers that led here has maxChainRequests.
+func mayHandOnTx(ctx context.Context, tx pgx.Tx, turn string) error {
+	var asked bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_messages m WHERE m.turn_id = $1 AND m.role = 'user' AND m.origin_class = 'bot'
+		AND NOT EXISTS (SELECT 1 FROM bot_messages q JOIN bot_turns s ON s.id = q.from_turn_id JOIN bot_turns w ON w.id = m.from_turn_id
+			WHERE q.id = m.answer_to_message_id AND s.bot_id = m.bot_id AND w.bot_id = q.bot_id))`, turn).Scan(&asked); err != nil {
+		return err
+	}
+	if asked {
+		return forbidden("delegation depth limit reached: a delegated turn cannot delegate again")
+	}
+	// Back from the turn: an answer it had, the request that answers, the turn that made it (n more), and
+	// so on. A turn that was tried again has its messages in the later try; before keeps the way going back.
+	var n int
+	if err := tx.QueryRow(ctx, `WITH RECURSIVE chain (turn, before, n) AS (
+			SELECT $1::uuid, 9223372036854775807::bigint, 0
+			UNION
+			SELECT s.turn, s.before, chain.n + s.step FROM chain CROSS JOIN LATERAL (
+				SELECT q.from_turn_id, q.id, 1 FROM bot_messages a JOIN bot_messages q ON q.id = a.answer_to_message_id
+				WHERE a.turn_id = chain.turn AND a.id < chain.before AND a.role = 'user' AND a.origin_class = 'bot' AND q.from_turn_id IS NOT NULL
+				UNION ALL
+				SELECT r.id, chain.before, 0 FROM bot_turns r WHERE r.retry_of_turn_id = chain.turn
+			) s (turn, before, step) WHERE chain.n < $2)
+		SELECT max(n) FROM chain`, turn, maxChainRequests).Scan(&n); err != nil {
+		return err
+	}
+	if n >= maxChainRequests {
+		return forbidden("this is a chain of %d requests to other bots, each made with the answer to the one before, and that is the most: "+
+			"do not ask another. Instead tell the owner what came of it and what is missing, or stop", n)
+	}
+	return nil
+}
+
 // DelegateWithOptions delegates text from an active turn of the account's primary bot to another
 // live bot. When opts.AsGoal is true, it creates a tracked goal on the target bot (created_by =
 // 'delegate') instead of a plain one-off message turn.
@@ -674,13 +714,8 @@ func (s *Store) DelegateWithOptions(ctx context.Context, account int64, host, tu
 		if t.Kind == KindComms { // a topic's budget counts what it starts
 			return forbidden("a topic's turn does not delegate: mention the bot in the topic")
 		}
-		var fromBot bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_messages WHERE turn_id = $1 AND role = 'user' AND origin_class = 'bot')`,
-			t.ID).Scan(&fromBot); err != nil {
+		if err := mayHandOnTx(ctx, tx, t.ID); err != nil {
 			return err
-		}
-		if fromBot {
-			return forbidden("delegation depth limit reached: a delegated turn cannot delegate again")
 		}
 		author := "bot:" + src.Slug + ":turn:" + t.ID
 		var used int

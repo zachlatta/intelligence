@@ -54,6 +54,9 @@ const need = (id: string, over: Partial<NeedsYouRow> = {}): NeedsYouRow => ({
   adviceReason: "",
   adviceAboutSelf: false,
   fromPrimaryBot: false, link: "",
+  postId: "",
+  postBotName: "",
+  postText: "",
   ...over,
 });
 

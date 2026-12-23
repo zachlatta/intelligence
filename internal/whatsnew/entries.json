@@ -1,5 +1,13 @@
 [
   {
+    "id": "one-row-per-question",
+    "released": "2026-12-24",
+    "title": "One question from a bot is one row in Needs you",
+    "summary": "When a bot asks you to decide on a proposal, a permission or a run's sign-off, Needs you (/bots) now has one row for it, not two: the request's own, with its buttons and the bot's words as the reason. The bot's post in the chat has the same buttons, with Read before Approve where there is more to read, and Reply to answer in words instead. Settle it anywhere, on the row, in the chat or on its page, and the post closes by itself and says Approved, Not now or what else came of it. The bot's next question then comes up.",
+    "media": "one-row-per-question.png",
+    "mediaAlt": "A bot's chat at /bots on a phone, on a local instance with throwaway data: a post marked Needs your decision asks to print new garden signs, and below its words a box names the proposal, with Approve, Not now and Reply. An earlier post says Approved."
+  },
+  {
     "id": "urgent-alarm-and-emergency-notices",
     "released": "2026-12-23",
     "title": "Urgent bot notices sound like an alarm by day, stay quiet at night, and emergency notices can wake you",

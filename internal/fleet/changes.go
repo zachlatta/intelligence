@@ -24,6 +24,10 @@ func CommandTopic(id string) string { return "command:" + id }
 // StreamTopic: a stream attached for host, so any other stream it had is over.
 func StreamTopic(host string) string { return "stream:" + host }
 
+// BotPostsTopic: a bot's post to the owner closed as the request it is about was settled (a trigger of the
+// migration bot_post_about_a_request).
+func BotPostsTopic() string { return "botposts" }
+
 // Changes wakes the server's waiters when the fleet changes, whichever server instance changed
 // it: the registry announces each change with a Postgres NOTIFY, and Run listens on one
 // connection. Waking says only "look again": the state itself is in the tables.

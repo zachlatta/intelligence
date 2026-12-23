@@ -418,7 +418,7 @@ func readProposalViews(ctx context.Context, v viewer, id, wid string) ([]proposa
  p.operation='run' AND EXISTS (SELECT 1 FROM hosts h WHERE h.name=p.host AND h.ephemeral),
  coalesce(adv.bot_name, ''), coalesce(adv.recommendation, ''), coalesce(adv.note, ''), coalesce(adv.about_self, false),
  p.effective_status='pending' AND EXISTS (SELECT 1 FROM workflow_proposals wp
-   CROSS JOIN LATERAL asking_bot(wp.account_id, wp.owner_bot_id, CASE WHEN wp.proposer LIKE 'host:%' THEN substr(wp.proposer, 6) END, wp.filed_by_agent_id, wp.proposed_by, wp.created_at) k
+   CROSS JOIN LATERAL asking_bot(wp.account_id, wp.owner_bot_id, CASE WHEN wp.proposer LIKE 'host:%' THEN substr(wp.proposer, 6) END, wp.filed_by_agent_id, wp.proposed_by, wp.created_at, wp.id) k
    JOIN bots b ON b.id = k.bot_id AND b.is_primary AND b.deleted_at IS NULL
    WHERE wp.id = p.id)
  FROM workflow_proposal_status p
