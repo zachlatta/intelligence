@@ -482,3 +482,132 @@ func TestOmittedFileDueToAttachmentBudgetNeverReportedDeleted(t *testing.T) {
 		t.Errorf("Z4b: budget-omitted file was falsely reported as deleted:\n%s", a2.TurnPrompt)
 	}
 }
+
+func TestContinuingEmptyGoalsAttachmentResolutionAndNeutralization(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	b := f.bot(f.ann, "chief-b")
+	f.exec(`UPDATE bots SET is_primary = true WHERE id = $1`, b.ID)
+	if _, err := f.s.PutFile(f.ctx, f.ann, owner, b.ID, "SOUL.md", "v1 soul", ""); err != nil {
+		t.Fatal(err)
+	}
+	g, err := f.s.CreateGoal(f.ctx, f.ann, owner, b.ID, CreateGoalInput{
+		Title: "Initial goal", Objective: "Finish task", Criteria: "Done",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Turn 1 starts with an open goal.
+	m1, err := f.s.PostMessage(f.ctx, f.ann, owner, b.ID, "", "Start")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.pass()
+	c1, _ := f.turnStartArgs(t, m1.TurnID)
+	f.finish(c1, hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-bot", AgentID: "agent-b1"}, "")
+	f.agent("agent-b1", "idle", 1, "Started.")
+	f.clock.Add(2 * time.Second)
+	f.pass()
+	f.clock.Add(2 * time.Second)
+	f.pass()
+	f.collectAll(t)
+
+	// Cancel the goal, change SOUL.md, wait 3 hours, and attach a real image on Turn 2.
+	f.exec(`UPDATE bot_goals SET status = 'canceled' WHERE id = $1`, g.ID)
+	if _, err := f.s.PutFile(f.ctx, f.ann, owner, b.ID, "SOUL.md", "v2 soul", ""); err != nil {
+		t.Fatal(err)
+	}
+	f.clock.Add(3 * time.Hour)
+	var attID string
+	if err := f.d.Owner.QueryRow(f.ctx, `INSERT INTO attachments (account_id, name, media_type, data) VALUES ($1, 'shot.png', 'image/png', $2) RETURNING id::text`,
+		f.ann, []byte("fakepng")).Scan(&attID); err != nil {
+		t.Fatal(err)
+	}
+	attRef := "[attachment:" + attID + "]"
+	m2, err := f.s.PostMessage(f.ctx, f.ann, owner, b.ID, "", "Please check "+attRef)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.pass()
+	c2, a2 := f.turnStartArgs(t, m2.TurnID)
+
+	// B1: Continuing turn explicitly reports no open goals ("None.").
+	if !strings.Contains(a2.TurnPrompt, "### Your current open goals (avoid creating duplicates)\n\nNone.") {
+		t.Errorf("B1: continuing TurnPrompt should explicitly report empty open goals:\n%s", a2.TurnPrompt)
+	}
+	// B2: Both TurnPrompt and Prompt (fallback/new-session) resolved the attachment to a file path.
+	if len(a2.Attachments) != 1 || a2.Attachments[0].ID != attID {
+		t.Fatalf("B2: expected 1 resolved attachment %s, got %+v", attID, a2.Attachments)
+	}
+	wantPath := a2.Attachments[0].Path()
+	if !strings.Contains(a2.TurnPrompt, wantPath) || strings.Contains(a2.TurnPrompt, attRef) {
+		t.Errorf("B2: TurnPrompt did not resolve attachment:\n%s", a2.TurnPrompt)
+	}
+	turnMarker := "--- Turn " + m2.TurnID + " ("
+	idx := strings.LastIndex(a2.Prompt, turnMarker)
+	if idx < 0 || !strings.Contains(a2.Prompt[idx:], wantPath) || strings.Contains(a2.Prompt[idx:], attRef) {
+		t.Errorf("B2: Prompt turn section did not resolve attachment:\n%s", a2.Prompt)
+	}
+
+	f.finish(c2, hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-bot", AgentID: "agent-b1", Reused: true}, "")
+	f.agent("agent-b1", "idle", 2, "Checked.")
+	f.clock.Add(2 * time.Second)
+	f.pass()
+	f.clock.Add(2 * time.Second)
+	f.pass()
+	f.collectAll(t)
+
+	// B2 (new session after rules change): attachment still resolves in Prompt.
+	f.exec(`UPDATE bot_turns SET prompt_rules_hash = 'oldruleshash0000' WHERE id = $1`, m2.TurnID)
+	m3, err := f.s.PostMessage(f.ctx, f.ann, owner, b.ID, "", "After deploy "+attRef)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.pass()
+	c3, a3 := f.turnStartArgs(t, m3.TurnID)
+	if a3.ReuseAgentID != "" {
+		t.Fatalf("expected fresh session after rules change, got ReuseAgentID=%q", a3.ReuseAgentID)
+	}
+	idx3 := strings.LastIndex(a3.Prompt, "--- Turn "+m3.TurnID+" (")
+	if idx3 < 0 || !strings.Contains(a3.Prompt[idx3:], wantPath) || strings.Contains(a3.Prompt[idx3:], attRef) {
+		t.Errorf("B2: new-session Prompt after rules change did not resolve attachment:\n%s", a3.Prompt)
+	}
+	f.finish(c3, hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-bot", AgentID: "agent-b2"}, "")
+	f.agent("agent-b2", "idle", 1, "OK.")
+	f.clock.Add(2 * time.Second)
+	f.pass()
+	f.clock.Add(2 * time.Second)
+	f.pass()
+	f.collectAll(t)
+
+	// B3: Unavailable [attachment:...] in a paused goal's progress or a roster bot's role must not
+	// block an unrelated chat turn or trigger attachment resolution.
+	g2, err := f.s.CreateGoal(f.ctx, f.ann, owner, b.ID, CreateGoalInput{
+		Title: "Paused goal", Objective: "Wait", Criteria: "Done",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	badGoalRef := "[attachment:99999999-9999-4999-8999-999999999999]"
+	badRosterRef := "[attachment:88888888-8888-4888-8888-888888888888]"
+	f.exec(`UPDATE bot_goals SET status = 'paused', last_progress = $2 WHERE id = $1`, g2.ID, "Saw "+badGoalRef)
+	spec := f.bot(f.ann, "spec-b")
+	f.exec(`UPDATE bots SET role = $2 WHERE id = $1`, spec.ID, "Handles "+badRosterRef)
+
+	m4, err := f.s.PostMessage(f.ctx, f.ann, owner, b.ID, "", "Hello again")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.pass()
+	_, a4 := f.turnStartArgs(t, m4.TurnID)
+	if len(a4.Attachments) != 0 {
+		t.Errorf("B3: unrelated turn resolved unexpected attachments: %+v", a4.Attachments)
+	}
+	if strings.Contains(a4.TurnPrompt, badGoalRef) || strings.Contains(a4.TurnPrompt, badRosterRef) {
+		t.Errorf("B3: TurnPrompt kept raw [attachment:...] in goal/roster:\n%s", a4.TurnPrompt)
+	}
+	if !strings.Contains(a4.TurnPrompt, "[attachment, not sent again:") {
+		t.Errorf("B3: TurnPrompt missing neutralized attachment note:\n%s", a4.TurnPrompt)
+	}
+}

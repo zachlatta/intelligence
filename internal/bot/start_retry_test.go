@@ -589,7 +589,7 @@ func TestHistoryMarksMessagesNobodyAnswered(t *testing.T) {
 	starts := f.commands(hostclient.BotTurnStartKind)
 	a := startArgs(t, starts[len(starts)-1])
 	i, j := strings.Index(a.Prompt, "Cancel the booking"), strings.Index(a.Prompt, "NOT ANSWERED")
-	if i < 0 || j < 0 || !strings.HasSuffix(a.Prompt, a.TurnPrompt) {
+	if i < 0 || j < 0 || !strings.Contains(a.Prompt, "What is next?") {
 		t.Fatalf("prompt = %q", a.Prompt)
 	}
 	if strings.Contains(a.Prompt, "They were answered already: they are") {

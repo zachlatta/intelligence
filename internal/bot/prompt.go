@@ -271,7 +271,7 @@ without creating a goal.
 - ` + "`intelligence bot goal checkpoint --id <id> --decision continue|needs_input|audit|complete --progress <summary> [--made-progress=true|false] [--reason <why>] [--criteria <c>]`" + `: record your per-round checkpoint before finishing a goal round
 - ` + "`intelligence bot goal pause|resume|cancel <id-or-prefix> [--reason <why>]`" + `: manage your goals
 `)
-	writeOpenGoals(&b, in.OpenGoals)
+	writeOpenGoals(&b, in.OpenGoals, false)
 	b.WriteString(`
 
 ## Workflow runs: your agent session
@@ -313,7 +313,7 @@ token to keep, and you never ask for create.
 	t.WriteString(in.awayNote())
 	t.WriteString(changedFilesNote(in.ChangedFiles))
 	if in.Continuing {
-		writeOpenGoals(&t, in.OpenGoals)
+		writeOpenGoals(&t, in.OpenGoals, true)
 		if bt.Primary {
 			writeRoster(&t, in.Roster)
 		}
@@ -430,7 +430,7 @@ func (in PromptInput) missedNote() string {
 		"If one is still wanted and nothing since covers it, deal with it in this turn too (first check what may already be done):\n")
 	for _, m := range in.Missed {
 		// its files are not sent again: a reference left in would ask for them
-		body := strings.ReplaceAll(clip(m.Body, historyMessageCap, "this message"), "[attachment:", "[attachment, not sent again: ")
+		body := neutralizeAttachments(clip(m.Body, historyMessageCap, "this message"))
 		fmt.Fprintf(&b, "\n[%s, %s]\n%s\n", historyWho(m), m.CreatedAt.UTC().Format(time.RFC3339), body)
 	}
 	return b.String()
@@ -744,15 +744,25 @@ func (in PromptInput) awayNote() string {
 		in.Now.UTC().Format(time.RFC3339), formatDurationShort(in.AwayFor.Milliseconds()))
 }
 
-func writeOpenGoals(b *strings.Builder, goals []Goal) {
+// neutralizeAttachments keeps non-message context (earlier failed messages, open goals, roster)
+// from triggering fleet attachment resolution or failing unrelated turns.
+func neutralizeAttachments(s string) string {
+	return strings.ReplaceAll(s, "[attachment:", "[attachment, not sent again: ")
+}
+
+func writeOpenGoals(b *strings.Builder, goals []Goal, showEmpty bool) {
 	if len(goals) == 0 {
+		if !showEmpty {
+			return
+		}
+		b.WriteString("\n### Your current open goals (avoid creating duplicates)\n\nNone.\n")
 		return
 	}
 	b.WriteString("\n### Your current open goals (avoid creating duplicates)\n\n")
 	for _, g := range goals {
-		fmt.Fprintf(b, "- `%s` [%s] **%s** (Round %d/%d)", g.ID[:8], g.Status, g.Title, g.RoundCount, g.MaxRounds)
+		fmt.Fprintf(b, "- `%s` [%s] **%s** (Round %d/%d)", g.ID[:8], g.Status, neutralizeAttachments(g.Title), g.RoundCount, g.MaxRounds)
 		if g.LastProgress != "" {
-			fmt.Fprintf(b, " — %s", oneLineText(clipText(g.LastProgress, 140)))
+			fmt.Fprintf(b, " — %s", oneLineText(clipText(neutralizeAttachments(g.LastProgress), 140)))
 		}
 		b.WriteString("\n")
 	}
@@ -778,8 +788,8 @@ func writeRoster(b *strings.Builder, roster []RosterEntry) {
 			rWord = "routine"
 		}
 		tags = append(tags, fmt.Sprintf("%d %s", r.ActiveRoutines, rWord))
-		line := fmt.Sprintf("- **%s** (`%s`) [%s]", r.Name, r.Slug, strings.Join(tags, ", "))
-		if role := oneLineText(r.Role); role != "" {
+		line := fmt.Sprintf("- **%s** (`%s`) [%s]", neutralizeAttachments(r.Name), neutralizeAttachments(r.Slug), strings.Join(tags, ", "))
+		if role := oneLineText(neutralizeAttachments(r.Role)); role != "" {
 			line += ": " + role
 		}
 		b.WriteString(line + "\n")

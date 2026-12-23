@@ -21,17 +21,28 @@ func resolveImages(ctx context.Context, tx pgx.Tx, host, kind string, args json.
 	}
 	var text *string
 	var images *[]attachment.Image
-	var after func(before string)
+	var after func(before string, replacements [][2]string)
 	switch a := parsed.(type) {
 	case hostclient.BotTurnStartArgs:
 		// Only the turn's own part (its messages or routine) is resolved, never the bot's files
-		// in the rest of a new agent's prompt; the new agent's prompt ends with that part.
+		// or history in the rest of a new agent's prompt. When TurnPrompt carries continuing-only
+		// notes (away time, changed files, refreshed goals/roster) that Prompt omits, apply the
+		// same replacements to the turn section at the end of Prompt (after "--- Turn <turnId> (").
 		parsed = &a
 		text = &a.TurnPrompt
 		images = &a.Attachments
-		after = func(before string) {
+		after = func(before string, replacements [][2]string) {
 			if head, ok := strings.CutSuffix(a.Prompt, before); ok {
 				a.Prompt = head + a.TurnPrompt
+				return
+			}
+			marker := "--- Turn " + a.TurnID + " ("
+			if idx := strings.LastIndex(a.Prompt, marker); idx >= 0 {
+				tail := a.Prompt[idx:]
+				for _, rep := range replacements {
+					tail = strings.ReplaceAll(tail, rep[0], rep[1])
+				}
+				a.Prompt = a.Prompt[:idx] + tail
 			}
 		}
 	case hostclient.CreateAgentArgs:
@@ -63,6 +74,7 @@ func resolveImages(ctx context.Context, tx pgx.Tx, host, kind string, args json.
 	}
 	before := *text
 	seen := map[string]bool{}
+	var replacements [][2]string
 	total := 0
 	for _, m := range attachment.Reference.FindAllStringSubmatch(*text, -1) {
 		id := m[1]
@@ -90,9 +102,10 @@ func resolveImages(ctx context.Context, tx pgx.Tx, host, kind string, args json.
 			}
 		}
 		*text = strings.ReplaceAll(*text, m[0], label)
+		replacements = append(replacements, [2]string{m[0], label})
 	}
 	if after != nil {
-		after(before)
+		after(before, replacements)
 	}
 	return json.Marshal(parsed)
 }
