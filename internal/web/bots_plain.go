@@ -34,12 +34,14 @@ var (
 	// what asks its reader for something, or links to what only the owner can approve
 	botAsksRe = regexp.MustCompile(`(?i)\bneeds? your\b|\bfor your (?:approval|ok)\b|\bwaiting (?:for|on) you\b|/agent-tokens#token-`)
 	// a negative or no-action phrase immediately before "for <name>", "needs <name>", or an ask
-	botNegBeforeRe = regexp.MustCompile(`(?i)(?:^|[\s([—–-])(?:(?:nothing|none|zero)(?:\s+(?:more|new|else|left|further|pending|urgent))?|no\s+(?:action|need|input|work|reply|response|change|changes|item|items|thing|things|approval|decision|further\s+\w+)|not|never|without|no\s+longer|(?:does|do|did|will|would|should|can)\s+not|(?:doesn|don|didn|won|wouldn|shouldn|can)['’]t)(?:\s+(?:needed|required|left|else|here|there|to\s+\w+))?\s*$`)
-	// an exception or later obligation in the same sentence keeps a negative mention in view
-	botExceptionAfterRe = regexp.MustCompile(`(?i)\b(?:except|unless|but|other\s+than|apart\s+from|save\s+for|only\s+to|however)\b|\buntil\b[^.!?\n]*,\s*(?:then|after|when)\b`)
-	// a direct address whose whole sentence says nothing is needed ("Ann, nothing for you to do.")
-	botNoActionAfterRe = regexp.MustCompile(`(?i)^\s*(?:nothing(?:\s+(?:more|new|else|left|further))?(?:\s+(?:for\s+you|here|there))?(?:\s+to\s+do(?:\s+\w+)?)?|no\s+(?:action|need|input|work)(?:\s+(?:needed|required|from\s+you|for\s+you))?(?:\s+\w+)?|you\s+(?:do\s+not|don['’]t)\s+need\s+to\b[^.!?\n]*)\s*$`)
-	botURLRe           = regexp.MustCompile(`https?://\S+`)
+	botNegBeforeRe = regexp.MustCompile(`(?i)(?:^|[\s([—–-])(?:(?:nothing|none|zero)(?:\s+(?:more|new|else|left|further|pending|urgent))?|no\s+(?:(?:new|further)\s+)?(?:action|need|input|work|reply|response|change|changes|item|items|thing|things|approval|decision)|not|never|without|no\s+longer|(?:does|do|did|will|would|should|can)\s+not|(?:doesn|don|didn|won|wouldn|shouldn|can)['’]t)(?:\s+(?:needed|required|left|else|here|there|to\s+\w+))?\s*$`)
+	// harmless tail allowed after a negated "for <name>" / "needs <name>" or negated ask in the same sentence
+	botNoActionTailRe = regexp.MustCompile(`(?i)^(?:\s+(?:to\s+(?:do|approve|sign|review|handle|step\s+in|worry\s+about)|approval|ok|input|action|reply|response|review|help|attention|decision|here|there|today|right\s+now|anymore|any\s+more|at\s+all|yet|now))*\s*$`)
+	// a direct address whose entire sentence is purely a no-action statement (no comma-joined ask, no exception)
+	botNoActionAfterRe = regexp.MustCompile(`(?i)^\s*(?:nothing(?:\s+(?:more|new|else|left|further))?(?:\s+(?:needed|required))?(?:\s+(?:for|from)\s+you)?(?:\s+to\s+do)?(?:\s+(?:here|there|today|right\s+now|anymore|any\s+more|at\s+all|yet|now))*|no\s+(?:(?:new|further)\s+)?(?:action|need|input|work)(?:\s+(?:needed|required))?(?:\s+(?:for|from)\s+you)?(?:\s+(?:here|there|today|right\s+now|anymore|any\s+more|at\s+all|yet|now))*|you\s+(?:do\s+not|don['’]t)\s+need\s+to\s+[^,;.!?\n]+)\s*$`)
+	// a later sentence after a no-action opening that still asks or directs the owner
+	botFollowUpAskRe = regexp.MustCompile(`(?i)\?|\b(?:you|your|please|must|should|needs?\s+to|has\s+to|let\s+me\s+know)\b`)
+	botURLRe         = regexp.MustCompile(`https?://\S+`)
 )
 
 // botReadableLines are the lines of Markdown s with words to read, code blocks left out, as plain text.
@@ -156,38 +158,49 @@ func botNegatedBefore(body string, pos int) bool {
 	return botNegBeforeRe.MatchString(prefix)
 }
 
-// botSentenceAfter returns the remainder of the sentence starting at byte offset pos in body
-// (up to the next sentence-ending punctuation or newline).
-func botSentenceAfter(body string, pos int) string {
+// botSentenceSplit returns the remainder of the sentence starting at byte offset pos in body
+// (up to the next sentence-ending punctuation or newline) and everything after that sentence.
+func botSentenceSplit(body string, pos int) (rest, after string) {
 	if pos >= len(body) {
-		return ""
+		return "", ""
 	}
-	rest := body[pos:]
-	if i := strings.IndexAny(rest, "\n.!?"); i >= 0 {
-		rest = rest[:i]
+	s := body[pos:]
+	if i := strings.IndexAny(s, "\n.!?"); i >= 0 {
+		// Include '?' in rest so a question in the same sentence is never treated as pure no-action.
+		if s[i] == '?' {
+			return s[:i+1], s[i+1:]
+		}
+		return s[:i], s[i+1:]
 	}
-	return rest
+	return s, ""
+}
+
+// botHasFollowUpAsk reports whether text after a no-action sentence still asks or directs the owner.
+func botHasFollowUpAsk(after string) bool {
+	return strings.TrimSpace(after) != "" && botFollowUpAskRe.MatchString(after)
 }
 
 // botSpeaksTo reports whether body speaks to one of names (each what someone goes by, or a username
 // that starts with it): a line begins with it, a question names it, or something is for them or asked
 // of the reader. Pure negative/no-action mentions ("Nothing for Ann to do", "Nothing new for Ann",
-// "Ann, nothing for you to do") fold unless an exception or later ask follows in the same sentence.
+// "Ann, nothing for you to do") fold ONLY when nothing else in the same sentence or a later sentence
+// asks or directs the owner.
 func botSpeaksTo(body string, names ...string) bool {
 	for _, loc := range botAsksRe.FindAllStringIndex(body, -1) {
-		if !botNegatedBefore(body, loc[0]) || botExceptionAfterRe.MatchString(botSentenceAfter(body, loc[1])) {
+		rest, after := botSentenceSplit(body, loc[1])
+		if !botNegatedBefore(body, loc[0]) || !botNoActionTailRe.MatchString(rest) || botHasFollowUpAsk(after) {
 			return true
 		}
 	}
 	for _, idx := range botAddressRe.FindAllStringSubmatchIndex(body, -1) {
-		rest := botSentenceAfter(body, idx[1])
-		hasException := botExceptionAfterRe.MatchString(rest)
+		rest, after := botSentenceSplit(body, idx[1])
+		followUp := botHasFollowUpAsk(after)
 		// Group 4 is `\b(?:[Ff]or|[Nn]eeds?)\s+([A-Z][a-z]{2,})\b`.
-		if idx[8] >= 0 && botNegatedBefore(body, idx[0]) && !hasException {
+		if idx[8] >= 0 && botNegatedBefore(body, idx[0]) && botNoActionTailRe.MatchString(rest) && !followUp {
 			continue
 		}
 		// Groups 1 and 2 are line-start direct addresses ("Ann, ...", "@ann ...").
-		if (idx[2] >= 0 || idx[4] >= 0) && !hasException && botNoActionAfterRe.MatchString(rest) {
+		if (idx[2] >= 0 || idx[4] >= 0) && botNoActionAfterRe.MatchString(rest) && !followUp {
 			continue
 		}
 		var name string
