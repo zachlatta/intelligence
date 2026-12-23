@@ -1,5 +1,13 @@
 [
   {
+    "id": "bots-inline-run-answer",
+    "released": "2026-12-23",
+    "title": "Bots: answer run questions in Needs you, and Resume and retry paused bots",
+    "summary": "In Bots (/bots), tapping Answer on a waiting workflow run's plain question in Needs you now opens the row in place with the whole question and a reply box so you can answer without leaving Bots (sign-offs and secrets still open their run page). Failed turns on a paused bot now offer Resume and retry, resuming the bot and retrying the turn in one tap. Bot notifications also open directly at the message they are about.",
+    "media": "bots-inline-run-answer.png",
+    "mediaAlt": "The Bots app on a phone with throwaway data: under Needs you 1, Garden Tasks is expanded in place showing Run: Paint the garden shed, the full Question box asking whether to paint the shed sage green or slate blue, a Your answer textarea, Send answer and Cancel buttons, and an Open its page link."
+  },
+  {
     "id": "bots-offline-outbox",
     "released": "2026-12-23",
     "title": "Bots: messages sent without signal go out by themselves, and chats open offline",
