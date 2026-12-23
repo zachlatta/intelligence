@@ -117,6 +117,13 @@ export function plainRunQuestion(raw: string): string {
       if (d === "_") return (s.replace(/__/g, "").match(/_/g) ?? []).length;
       return s.split(d).length - 1;
     };
+    const hasOpenDelim = (before: string, d: string): boolean => {
+      if (d === "**") return /\*\*(?:\S|$)/.test(before.replace(/\*\*[^*]+\*\*/g, ""));
+      if (d === "__") return /__(?:\S|$)/.test(before.replace(/__[^_]+__/g, ""));
+      if (d === "~~") return /~~(?:\S|$)/.test(before.replace(/~~[^~]+~~/g, ""));
+      if (d === "*") return /(?:^|[\s(])\*(?:\S|$)/.test(before.replace(/\*\*/g, "").replace(/(^|[\s(])\*[^*\n]+\*(?=[\s).,!?:;]|$)/g, "$1"));
+      return /(?:^|[\s(])_(?:\S|$)/.test(before.replace(/__/g, "").replace(/(^|[\s(])_[^_\n]+_(?=[\s).,!?:;]|$)/g, "$1"));
+    };
     const masked = line
       .replace(/(`+)([\s\S]+?)\1/g, (_, _ticks: string, code: string) => stash(code))
       .replace(/^\s{0,3}#{1,6}\s+/, "")
@@ -130,13 +137,14 @@ export function plainRunQuestion(raw: string): string {
       })
       .replace(/https?:\/\/[^\s<>()]+/g, (rawUrl: string, offset: number, full: string) => {
         const before = full.slice(0, offset);
-        let url = rawUrl;
-        let trail = "";
+        const punct = rawUrl.match(/([.,!?:;]+)$/);
+        let url = punct ? rawUrl.slice(0, -punct[1]!.length) : rawUrl;
+        let trail = punct ? punct[1]! : "";
         let peeled = true;
         while (peeled) {
           peeled = false;
           for (const d of ["**", "__", "~~", "*", "_"]) {
-            if (url.endsWith(d) && countDelim(before, d) % 2 === 1 && countDelim(url, d) % 2 === 1) {
+            if (url.endsWith(d) && hasOpenDelim(before, d) && countDelim(url, d) % 2 === 1) {
               url = url.slice(0, -d.length);
               trail = d + trail;
               peeled = true;

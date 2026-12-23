@@ -231,6 +231,15 @@ describe("settling", () => {
     expect(plainRunQuestion("~~https://example.com/a~~")).toBe("https://example.com/a");
     expect(plainRunQuestion("https://example.com/`x`")).toBe("https://example.com/x");
     expect(plainRunQuestion("[a](`x`)")).toBe("a (x)");
+    expect(plainRunQuestion("* Allow https://example.com/*")).toBe("* Allow https://example.com/*");
+    expect(plainRunQuestion("* Allow https://example.com/* for this token?")).toBe("* Allow https://example.com/* for this token?");
+    expect(plainRunQuestion("2 * 3 https://example.com/*")).toBe("2 * 3 https://example.com/*");
+    expect(plainRunQuestion("See **https://example.com/a**.")).toBe("See https://example.com/a.");
+    expect(plainRunQuestion("**Merge https://example.com/pull/12**?")).toBe("Merge https://example.com/pull/12?");
+    expect(plainRunQuestion("**See https://example.com/a**, then go")).toBe("See https://example.com/a, then go");
+    expect(plainRunQuestion("**https://example.com/a**: ok")).toBe("https://example.com/a: ok");
+    expect(plainRunQuestion("_https://example.com/a_.")).toBe("https://example.com/a.");
+    expect(plainRunQuestion("~~https://example.com/a~~.")).toBe("https://example.com/a.");
     const pv = previewOf("run", [["Paint the shed", raw, 42]]);
     expect(pv).toEqual({
       facts: [["Run", "Paint the shed"]],
