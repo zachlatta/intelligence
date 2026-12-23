@@ -88,10 +88,17 @@ function navigateBotsWithFallback(event, ev) {
   if (typeof caches === "undefined" || !botsPathOf(ev.request.url)) {
     return network.catch(plainOfflineResponse);
   }
-  return caches
-    .match("/bots_next.js")
-    .then((hit) => {
-      if (!hit) return network.catch(plainOfflineResponse);
+  return Promise.all([caches.match("/bots_next.js"), caches.match("/__offline_has_copy")])
+    .then(([shellHit, copyHit]) => {
+      if (!shellHit) return network.catch(plainOfflineResponse);
+      // Only race against the 850 ms timeout when a saved offline copy actually exists on device;
+      // without one, a slow (>850 ms) working server must finish loading the live app.
+      if (!copyHit) {
+        return network.then(
+          (res) => (isProxyFailure(res) ? offlineShellResponse() : res),
+          () => offlineShellResponse()
+        );
+      }
       return new Promise((resolve) => {
         let settled = false;
         const finish = (res) => {

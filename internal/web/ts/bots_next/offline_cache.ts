@@ -14,6 +14,15 @@ const MAX_CACHED_MESSAGES = 100;
 const DEFAULT_DEBOUNCE_MS = 2500;
 const SHELL_CACHE = "intelligence-shell-v1";
 const SHELL_ASSETS = ["/ui.css", "/bots_next.css", "/bots_next.js", "/localtime.js"];
+export const OFFLINE_COPY_MARKER = "/__offline_has_copy";
+
+export function setOfflineCopyMarker(hasCopy: boolean): void {
+  if (typeof caches === "undefined") return;
+  void caches.open(SHELL_CACHE).then(async (c) => {
+    if (hasCopy) await c.put(OFFLINE_COPY_MARKER, new Response("1"));
+    else await c.delete(OFFLINE_COPY_MARKER);
+  }).catch(() => {});
+}
 
 interface ThreadMeta {
   threadId: string;
@@ -184,7 +193,8 @@ export class OfflineCache {
     meta.roster = roster.map(sanitizeRosterRow);
     meta.threads = kept;
     meta.savedAt = new Date(this.now()).toISOString();
-    this.store.write(META_KEY, meta);
+    const ok = this.store.write(META_KEY, meta) !== false;
+    setOfflineCopyMarker(ok);
   }
 
   saveThread(accountId: string, botId: string, threadId: string, thread: ThreadState): void {
@@ -206,10 +216,12 @@ export class OfflineCache {
       this.store.write(THREAD_PREFIX + evicted.threadId, null);
     }
 
-    this.store.write(THREAD_PREFIX + threadId, clean);
+    const wroteThread = this.store.write(THREAD_PREFIX + threadId, clean) !== false;
+    if (!wroteThread) return;
     meta.threads = rest;
     meta.savedAt = new Date(this.now()).toISOString();
-    this.store.write(META_KEY, meta);
+    const ok = this.store.write(META_KEY, meta) !== false;
+    setOfflineCopyMarker(ok);
   }
 
   load(): OfflineSnapshot | null {
@@ -242,6 +254,7 @@ export class OfflineCache {
     for (const k of this.store.keys("cache:")) {
       this.store.write(k, null);
     }
+    setOfflineCopyMarker(false);
   }
 }
 

@@ -57,6 +57,9 @@ export class Tab {
         const cached = this.local.keys("cache:");
         if (!cached.length) return false;
         for (const k of cached) this.local.write(k, null);
+        if (typeof caches !== "undefined") {
+          void caches.open("intelligence-shell-v1").then((c) => c.delete("/__offline_has_copy")).catch(() => {});
+        }
         return this.local.write(mine + key, value) !== false;
       },
     };

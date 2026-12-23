@@ -167,13 +167,21 @@ describe("service worker navigations", () => {
     const rApp404: any = await navigate(wApp404, undefined, "https://intelligence.test/bots/missing");
     expect(rApp404.status).toBe(404);
 
-    // Hung server (never resolves) -> offline shell within 1s
+    // Hung server (never resolves) WITH saved copy marker -> offline shell within 1s
+    cached.set("/__offline_has_copy", "1");
     const wHang = loadWorker({ fetch: () => new Promise(() => {}), caches: cached });
     const t0 = Date.now();
     const rHang: any = await navigate(wHang, undefined, "https://intelligence.test/bots");
     expect(Date.now() - t0 < 1500).toBe(true);
     expect(rHang.init.status).toBe(200);
     expect(rHang.body).toContain("data-offline-shell");
+
+    // Slow (>850 ms) working server WITHOUT saved copy marker -> waits for live response, does NOT time out to dead Offline page
+    cached.delete("/__offline_has_copy");
+    const liveRes = mkRes(200, { "X-Intelligence-App": "1" });
+    const wSlow = loadWorker({ fetch: () => new Promise((resolve) => setTimeout(() => resolve(liveRes), 950)), caches: cached });
+    const rSlow: any = await navigate(wSlow, undefined, "https://intelligence.test/bots");
+    expect(rSlow).toBe(liveRes);
   });
 
   test("online subresources are not intercepted; ?offline=1 shell assets come from cache", async () => {
