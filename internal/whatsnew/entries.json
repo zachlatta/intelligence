@@ -5,7 +5,7 @@
     "title": "Needs you: one-line advice from your primary bot on every open request",
     "summary": "Open proposals and permission requests in Needs you (/bots), their inline cards in chat, and their review pages now show one-line advice from your primary bot (Approve, Not now, or Look first, with a short plain-word reason), without changing any button or read-in-full check. Your primary bot wakes up on its own to review new requests in a batch, day or night, without alerting your phone or deciding anything itself. Advice clears as soon as a request is edited to a new revision or decided, and the primary bot's own requests say so instead.",
     "media": "needs-you-request-advice.png",
-    "mediaAlt": "The Bots app on a phone with throwaway data: under Needs you 3, Gardener's watering request shows Chief of Staff: Approve. Soil moisture dropped below 30% and no rain is forecast today. alongside Approve and Not now; a second request has no advice yet; and Chief of Staff's own request shows Own request — no separate advice."
+    "mediaAlt": "The Bots app on a phone with throwaway data: under Needs you 3, Chief of Staff's own request shows Own request — no separate advice. above Read; a second Gardener request has no advice yet above Read; and Gardener's watering request shows Chief of Staff: Approve. Soil moisture dropped below 30% and no rain is forecast today. above Read."
   },
   {
     "id": "bots-android-haptics",

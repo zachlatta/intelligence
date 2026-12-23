@@ -1125,7 +1125,7 @@ describe("mcp review app", () => {
         host: "host-1", repo: "/w/app", asker_name: "Scout", effective_status: "pending",
         workflow_name: "Docs", revision: 3, content_hash: "h3", dep_count: 0,
       });
-      const h = start((sql) => (sql.includes("workflow_prefills") ? { isError: false, structuredContent: { columns: [], rows: [] } } : sqlResult(row())), ORIGIN, {}, chatHost);
+      const h = start((sql) => (sql.includes("FROM workflow_prefills WHERE") ? { isError: false, structuredContent: { columns: [], rows: [] } } : sqlResult(row())), ORIGIN, {}, chatHost);
       await settle();
       h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}`, embedURL } } });
       await settle();
@@ -1160,7 +1160,7 @@ describe("mcp review app", () => {
       await env?.cleanup();
       env = undefined;
       host = undefined;
-      const hChanged = start((sql) => (sql.includes("workflow_prefills") ? { isError: false, structuredContent: { columns: [], rows: [] } } : sqlResult(row())), ORIGIN, {}, chatHost);
+      const hChanged = start((sql) => (sql.includes("FROM workflow_prefills WHERE") ? { isError: false, structuredContent: { columns: [], rows: [] } } : sqlResult(row())), ORIGIN, {}, chatHost);
       await settle();
       hChanged.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}`, embedURL } } });
       await settle();

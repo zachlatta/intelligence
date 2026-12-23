@@ -2298,6 +2298,79 @@ def needs_fold(browser):
     app.done()
 
 
+def needs_cut(browser):
+    """Clipped Needs you rows stay on Read across load, list updates, and landscape/portrait rotation, with or without advice."""
+    settle_all()
+    control("sql", q="UPDATE bot_goals SET status = 'canceled' WHERE status NOT IN ('completed', 'canceled')")
+    long_plain = propose_run(
+        "Run the full release checklist across every repository and verify all deployment gates pass before tagging the candidate release",
+    )
+    short_plain = propose_run("Restart worker")
+    long_advised = propose_run(
+        "Audit every standing permission across the staging cluster and rotate any expiring service credentials before the weekly freeze",
+    )
+    short_advised = propose_run("Water beds")
+    # Attach primary-bot advice to long_advised and short_advised via workflow_prefill_entries.
+    control("sql", q=f"""
+        INSERT INTO workflow_prefill_entries (account_id, proposal_id, target_kind, recommendation, note, created_by, revision, bot_id, status, created_at, updated_at)
+        SELECT p.account_id, p.id, 'proposal', 'approve', 'Routine check; all tests green.', 'bot:chief', p.revision, b.id, 'pending', now(), now()
+        FROM workflow_proposals p
+        JOIN bots b ON b.account_id = p.account_id AND b.slug = 'chief'
+        WHERE p.id IN ('{long_advised}'::uuid, '{short_advised}'::uuid)
+    """)
+
+    app = App(browser, **TALL)
+    page = app.page
+    need = lambda i: page.locator(f"li[data-need-id='{i}']")
+    # Show all 4 rows so both advised and unadvised clipped/fitting pairs are visible together.
+    expect(page.locator("[data-needs-more]")).to_be_visible()
+    page.locator("[data-needs-more]").tap()
+    expect(page.locator("[data-needs] li[data-need]")).to_have_count(4)
+
+    def assert_portrait(label):
+        # Allow any post-swap ResizeObserver ticks to settle before asserting.
+        page.wait_for_timeout(150)
+        for pid in (long_plain, long_advised):
+            row = need(pid)
+            expect(row.locator("[data-look]")).to_be_visible()
+            expect(row.locator("[data-approve]")).to_have_count(0)
+            expect(row.locator("[data-not-now]")).to_have_count(0)
+            clipped = row.locator("[data-ask]").evaluate("el => el.scrollHeight > el.clientHeight + 1")
+            check(clipped, f"{label}: expected {pid} to be clipped at 412x915")
+        for pid in (short_plain, short_advised):
+            row = need(pid)
+            expect(row.locator("[data-approve]")).to_be_visible()
+            expect(row.locator("[data-not-now]")).to_be_visible()
+            expect(row.locator("[data-look]")).to_have_count(0)
+        expect(need(long_advised).locator("[data-advice]")).to_contain_text("Approve.")
+        expect(need(short_advised).locator("[data-advice]")).to_contain_text("Approve.")
+
+    # 1. Right after initial load at 412x915
+    assert_portrait("initial load")
+
+    # 2. After a live list update arrives over the stream
+    extra = propose_run("Check greenhouse temperature")
+    expect(need(extra)).to_be_visible(timeout=5000)
+    assert_portrait("after list update")
+
+    # 3a. Widen single-column viewport (700x412) -> long rows fit on 2 lines and flip to Approve/Not now
+    page.set_viewport_size({"width": 700, "height": 412})
+    for pid in (long_plain, long_advised):
+        expect(need(pid).locator("[data-approve]")).to_be_visible(timeout=3000)
+        expect(need(pid).locator("[data-look]")).to_have_count(0)
+
+    # 3b. Turn phone to landscape (915x412, two-column split where sidebar is narrow) -> clipped rows return to Read
+    page.set_viewport_size({"width": 915, "height": 412})
+    for pid in (long_plain, long_advised):
+        expect(need(pid).locator("[data-look]")).to_be_visible(timeout=3000)
+        expect(need(pid).locator("[data-approve]")).to_have_count(0)
+
+    # 4. Turn back to portrait (412x915) -> clipped rows stay on Read, fitting rows show Approve/Not now
+    page.set_viewport_size({"width": 412, "height": 915})
+    assert_portrait("after landscape -> portrait")
+    app.done()
+
+
 def needs(browser):
     """The Needs you list: a row for each ask, on at most 3 lines, settled there in a tap or two; it follows what happens elsewhere."""
     settle_all()
@@ -2312,7 +2385,7 @@ def needs(browser):
 
         # each kind of ask shows by itself within 5 seconds, though nothing tells the page
         began = time.time()
-        plain = propose_run(f"Print the garden signs {n}")
+        plain = propose_run(f"Print {n}")
         expect(need(plain)).to_be_visible(timeout=5000)
         expect(page.locator("[data-needs-more]")).to_have_count(0)
         check(time.time() - began < 5, f"a new ask took {time.time() - began:.1f} s to show")
