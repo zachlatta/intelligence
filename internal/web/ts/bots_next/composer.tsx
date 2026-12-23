@@ -43,11 +43,11 @@ export function Composer(props: { bot: BotRosterRow; threadId: string; shown: bo
     });
   };
 
-  const submit = (): void => {
+  const submit = (fromDictation = false): void => {
     const el = box.current;
     const text = el?.value.trim() ?? "";
     if (!el || (!text && !files.length)) return;
-    engine.send(bot.id, threadId, text, files).catch(() => {}); // the message itself says so
+    engine.send(bot.id, threadId, text, files, fromDictation ? { silent: true } : undefined).catch(() => {}); // the message itself says so
     el.value = "";
     el.dispatchEvent(new Event("input"));
     setFiles([]);
@@ -124,7 +124,9 @@ export function Composer(props: { bot: BotRosterRow; threadId: string; shown: bo
       large: true,
       label: () => "Send",
       active: () => latest.current.shown && !document.querySelector("#bots-next dialog[open]"),
-      send: () => latest.current.submit(),
+      send: () => latest.current.submit(true),
+      onstart: () => engine.haptics.play("tick"),
+      onstop: () => engine.haptics.play("tick"),
       warn: (m: string) => engine.say(m, true),
     });
     return () => {

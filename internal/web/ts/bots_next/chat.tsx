@@ -193,9 +193,10 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
   }, [moreNewer, engine, botId, threadId]);
   const resizing = useCallback((fn: () => void) => (scroller.current ? scroller.current.resizing(fn) : fn()), []);
   const toggle = useCallback((fold: FoldItem) => {
+    engine.haptics.play("tick");
     scroller.current?.keep(fold.key);
     setUnfolded((was) => (isOpen(fold, was) ? new Set([...was].filter((id) => id < fold.from || id > fold.to)) : new Set(was).add(fold.to)));
-  }, []);
+  }, [engine]);
   const paused = bot?.status === "paused";
   const retry = useCallback((turnId: string) => engine.retryTurn(botId, turnId, paused), [engine, botId, paused]);
   const retryLabel = bot?.archived ? "" : paused ? "Resume and retry" : "Retry";
@@ -352,7 +353,7 @@ function ThreadMenu({ bot, threadId }: { bot: BotRosterRow; threadId: string }):
   return (
     <div ref={root}>
       {/* the whole of the name and its state opens the menu */}
-      <button ref={button} type="button" aria-expanded={open} aria-label={`${bot.name}: threads`} onClick={() => setOpen(!open)} className="absolute inset-0 rounded-lg" />
+      <button ref={button} type="button" aria-expanded={open} aria-label={`${bot.name}: threads`} onClick={() => { engine.haptics.play("tick"); setOpen(!open); }} className="absolute inset-0 rounded-lg" />
       <div className="pointer-events-none relative flex max-w-full items-center gap-1.5">
         <h1 className="truncate text-[17px] font-semibold leading-tight">{bot.name}</h1>
         {current && !current.main && <span className="truncate text-[13px] text-muted">{threadName(current)}</span>}
@@ -396,6 +397,7 @@ function LivingPages({ bot, onGo }: { bot: BotRosterRow; onGo: () => void }): Re
 
 /** GoalStrips are the chat's goals under its header. Of more than two the first shows, and a line that opens the rest. */
 function GoalStrips({ bot, goals, threadId }: { bot: BotRosterRow; goals: BotStreamGoal[]; threadId: string }): ReactNode {
+  const engine = useEngine();
   const [open, setOpen] = useState(false);
   const fold = goals.length > 2;
   const rest = goals.slice(1);
@@ -406,7 +408,7 @@ function GoalStrips({ bot, goals, threadId }: { bot: BotRosterRow; goals: BotStr
     <div className="shrink-0" data-goal-strips>
       {goals[0] && strip(goals[0], goals.length > 1 ? 2 : 4)}
       {fold && (
-        <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} data-more-goals
+        <button type="button" aria-expanded={open} onClick={() => { engine.haptics.play("tick"); setOpen(!open); }} data-more-goals
           className={cx("tap flex w-full items-center justify-center gap-1 border-0 border-b border-solid border-line px-4 py-1.5 text-[13px] font-semibold", asking ? "bg-orange-bg text-orange" : "bg-subtle text-fg-2")}>
           {more}<span className={cx("inline-flex transition-transform", open && "rotate-180")}><Icon name="chevron" size={15} /></span>
         </button>
@@ -418,6 +420,7 @@ function GoalStrips({ bot, goals, threadId }: { bot: BotRosterRow; goals: BotStr
 
 /** Question is what a goal asks: its first lines, and all of it on a tap when there is more. */
 function Question({ text, lines }: { text: string; lines: number }): ReactNode {
+  const engine = useEngine();
   const ref = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
   const [cut, setCut] = useState(false);
@@ -440,7 +443,7 @@ function Question({ text, lines }: { text: string; lines: number }): ReactNode {
     return (
       <>
         <div data-question tabIndex={0} role="region" aria-label="The whole question" className={cx(words, "goal-question overflow-y-auto overscroll-contain")}>{text}</div>
-        <button type="button" aria-expanded onClick={() => setOpen(false)} className="tap flex w-full items-center justify-end">{toggle("Show less")}</button>
+        <button type="button" aria-expanded onClick={() => { engine.haptics.play("tick"); setOpen(false); }} className="tap flex w-full items-center justify-end">{toggle("Show less")}</button>
       </>
     );
   }
@@ -451,7 +454,7 @@ function Question({ text, lines }: { text: string; lines: number }): ReactNode {
         <>
           {toggle("Show all")}
           {/* the whole of the question opens it */}
-          <button type="button" aria-expanded={false} aria-label="Show the whole question" onClick={() => setOpen(true)} className="absolute inset-0" />
+          <button type="button" aria-expanded={false} aria-label="Show the whole question" onClick={() => { engine.haptics.play("tick"); setOpen(true); }} className="absolute inset-0" />
         </>
       )}
     </div>
@@ -487,7 +490,7 @@ function GoalStrip({ bot, goal, threadId, lines }: { bot: BotRosterRow; goal: Bo
         <span className="hidden truncate text-xs text-muted md:inline">{goalStats(goal)}</span>
       </button>
       <button type="button" className="tap shrink-0 rounded-full border border-solid border-line-strong bg-panel px-3 py-1 text-xs font-medium"
-        onClick={() => void engine.goalAction(bot.id, goal.id, "pause")}>Pause</button>
+        onClick={() => { engine.haptics.play("tick"); void engine.goalAction(bot.id, goal.id, "pause"); }}>Pause</button>
     </div>
   );
 }

@@ -87,6 +87,10 @@ function init(): void {
     scheduleID
       ? { type: "intelligence:embed-decided", scheduleId: scheduleID, decision }
       : { type: "intelligence:embed-decided", proposalId: proposalID, decision };
+  const failedMessage = (): Record<string, unknown> =>
+    scheduleID
+      ? { type: "intelligence:embed-failed", scheduleId: scheduleID }
+      : { type: "intelligence:embed-failed", proposalId: proposalID };
 
   // An expired or invalid presigned link cannot approve anything: hand back to the card, which
   // drops the frame and offers Open in Intelligence instead.
@@ -139,6 +143,8 @@ function init(): void {
     const decidedToken = rootEl.dataset.decided ?? "";
     if (decidedToken === "approve" || decidedToken === "deny") {
       postToParent({ type: "intelligence:embed-decided", agentTokenId: rootEl.dataset.agentTokenId ?? "", decision: decidedToken });
+    } else if (errEl?.textContent?.trim()) {
+      postToParent({ type: "intelligence:embed-failed", agentTokenId: rootEl.dataset.agentTokenId ?? "" });
     }
     postReady();
     reportHeight();
@@ -155,6 +161,8 @@ function init(): void {
     const decidedSignoff = rootEl.dataset.decided ?? "";
     if (decidedSignoff === "approve" || decidedSignoff === "reply") {
       postToParent({ type: "intelligence:embed-decided", runId: rootEl.dataset.runId ?? "", decision: decidedSignoff });
+    } else if (errEl?.textContent?.trim()) {
+      postToParent({ type: "intelligence:embed-failed", runId: rootEl.dataset.runId ?? "" });
     }
     postReady();
     reportHeight();
@@ -216,6 +224,7 @@ function init(): void {
         }
         setError(msg);
         setButtonsDisabled(false);
+        postToParent(failedMessage());
         return;
       }
       postToParent(decidedMessage(action));
@@ -223,6 +232,7 @@ function init(): void {
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
       setButtonsDisabled(false);
+      postToParent(failedMessage());
     }
   }
 
@@ -250,6 +260,8 @@ function init(): void {
 
   if (decided === "approve" || decided === "reject") {
     postToParent(decidedMessage(decided));
+  } else if (errEl?.textContent?.trim()) {
+    postToParent(failedMessage());
   }
   postReady();
   reportHeight();

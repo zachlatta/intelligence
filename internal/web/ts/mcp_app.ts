@@ -110,6 +110,8 @@ let footEl: HTMLElement | null = null;
 let chatFor = ""; // the target the chat box was made for; it survives redraws
 let embedFor = ""; // the proposal id the approval frame was mounted for; it survives redraws
 let embedFrame: HTMLIFrameElement | null = null;
+let embedVersionShown = ""; // the schedule version_us the frame last said it shows
+let embedRevisionShown = 0; // the proposal revision the frame last said it shows
 let embedState: "idle" | "loading" | "ready" | "unavailable" = "idle";
 let embedTimer: ReturnType<typeof setTimeout> | undefined;
 let holdSizeUntilEmbedHeight = false; // M4: hold size-changed after clicking Read until embed reports its final height
@@ -889,6 +891,27 @@ function clearEmbed(slot: Element | null, nextState: "idle" | "loading" | "unava
   if (slot) slot.replaceChildren();
 }
 
+function notifyDecisionResult(outcome: "confirm" | "reject"): void {
+  const t = state.target;
+  if (!t) return;
+  let targetVersion = "";
+  if (t.kind === "signoff") {
+    const ask = t.ask || Number(state.status?.ask_event_id ?? 0);
+    if (ask > 0) targetVersion = String(ask);
+  } else if (t.kind === "schedule") {
+    targetVersion = str(state.details?.version_us) || str(state.status?.version_us) || embedVersionShown;
+  } else if (t.kind === "proposal") {
+    const rev = Number(state.details?.revision ?? state.status?.revision ?? embedRevisionShown);
+    if (rev > 0) targetVersion = String(rev);
+  }
+  notify("intelligence/decision-result", {
+    outcome,
+    targetKind: t.kind,
+    targetId: t.id,
+    ...(targetVersion ? { targetVersion } : {}),
+  });
+}
+
 function onEmbedMessage(raw: unknown): void {
   if (!isObj(raw)) return;
   const type = typeof raw.type === "string" ? raw.type : "";
@@ -909,6 +932,8 @@ function onEmbedMessage(raw: unknown): void {
         return;
       }
       embedState = "ready";
+      if (typeof raw.version === "string" && raw.version) embedVersionShown = raw.version;
+      if (typeof raw.revision === "number" && raw.revision > 0) embedRevisionShown = raw.revision;
       if (embedFrame) embedFrame.classList.remove("pending");
       if (currentTheme && embedFrame?.contentWindow && EMBED_ORIGIN) {
         embedFrame.contentWindow.postMessage({ type: "intelligence:embed-theme", theme: currentTheme }, window.origin === "null" ? "*" : EMBED_ORIGIN);
@@ -925,15 +950,20 @@ function onEmbedMessage(raw: unknown): void {
       }
       return;
     case "intelligence:embed-decided":
+      notifyDecisionResult("confirm");
       state.deferred = false;
       pollStarted = Date.now();
       void refreshStatus().then(() => schedulePoll());
+      return;
+    case "intelligence:embed-failed":
+      notifyDecisionResult("reject");
       return;
     case "intelligence:embed-not-now":
       state.deferred = true;
       render();
       return;
     case "intelligence:embed-changed":
+      notifyDecisionResult("reject");
       state.changedWhileOpen = true;
       state.readOpened = false;
       embedFor = "";

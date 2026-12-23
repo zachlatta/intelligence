@@ -22,6 +22,7 @@ import { clearOfflineData, subscribeOfflineClear } from "../lib/offline_clear";
 import { applyEvent, emptyThread, hasNewer, hasOlder, lastMessageId, openAt, openEnd, threadCancelTarget, waitingHere, withNewer, withOlder, withWindow, type OutMessage, type ThreadState } from "./chatstate";
 import { uploadBlob } from "./attachments";
 import { completeBoot } from "./boot";
+import { Haptics } from "./haptics";
 import type { Need } from "./needs";
 import { browserStore, Drafts, ScrollPlaces, type Draft, type KeyValue } from "./memory";
 import { OfflineCache, warmOfflineShell, type OfflineSnapshot } from "./offline_cache";
@@ -138,6 +139,7 @@ export class Engine {
   readonly outbox: Outbox;
   readonly drafts: Drafts;
   readonly places: ScrollPlaces;
+  readonly haptics: Haptics;
   boot: BotsNextBoot;
 
   private readonly tab: Tab;
@@ -162,6 +164,7 @@ export class Engine {
   private offlineTimer: ReturnType<typeof setTimeout> | undefined;
   private toastTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly cleanups: (() => void)[] = [];
+  private silentNav = false;
 
   constructor(deps: EngineDeps) {
     this.boot = deps.boot;
@@ -178,10 +181,13 @@ export class Engine {
       () => this.say("Storage is full — your draft is not saved on this device if you close the app.", true),
     );
     this.places = new ScrollPlaces(session);
+    this.haptics = new Haptics({ session });
     const fileStore = deps.fileStore ?? (deps.local ? undefined : indexedDBFileStore());
     this.outbox = new Outbox({
       stored: this.tab.entries<OutMessage>("out"),
       changed: (outbox) => this.store?.set({ outbox }),
+      started: (m) => this.haptics.once(`send:${m.clientId}`, "tick"),
+      failed: (m) => this.haptics.once(`send:${m.clientId}`, "reject"),
       posted: (m) => this.expectEcho(m),
       fileStore,
       uploadFile: uploadBlob,
@@ -194,7 +200,7 @@ export class Engine {
       this.cache.ensureAccount(this.accountId);
       this.cache.scheduleRoster(this.accountId, deps.boot.roster.bots);
     }
-    this.router = new Router((_, popped) => this.routed(popped));
+    this.router = new Router((_, popped, prev, how) => this.routed(popped, prev, how));
     this.store = new Store<AppState>({
       route: this.router.route,
       roster: deps.boot.roster.bots,
@@ -279,7 +285,12 @@ export class Engine {
     if (to.bot && !bot) return;
     const here = this.chat;
     if (to.message) this.linkedTo = 0; // tapping a notification always jumps to its message
-    this.router.go(to);
+    this.silentNav = true;
+    try {
+      this.router.go(to);
+    } finally {
+      this.silentNav = false;
+    }
     // the chat was open already: it still goes to what is new
     if (here && here === this.chat && bot && !to.message && here.threadId === (to.thread || bot.defaultThreadId)) {
       const t = this.threadOf(here.threadId);
@@ -342,7 +353,7 @@ export class Engine {
     return b.archived ? b.id : b.slug;
   }
 
-  private routed(popped = false): void {
+  private routed(popped = false, prev?: Route, how?: "push" | "replace"): void {
     const route = this.router.route;
     const bot = this.botOf(route.bot);
     if (this.store.get().route !== route) this.store.set({ route });
@@ -351,6 +362,9 @@ export class Engine {
       return;
     }
     const threadId = route.thread || bot.defaultThreadId;
+    if (how === "push" && !this.silentNav && prev && (route.bot !== prev.bot || route.thread !== prev.thread)) {
+      this.haptics.play("tick");
+    }
     const s = this.store.get();
     const last = s.panes[s.panes.length - 1];
     if (last?.threadId !== threadId) {
@@ -842,13 +856,13 @@ export class Engine {
   }
 
   /** send posts a message: as the answer to the goal answerTo says, which the box shows. */
-  send(botId: string, threadId: string, text: string, files: SendFile[]): Promise<void> {
+  send(botId: string, threadId: string, text: string, files: SendFile[], opts: { silent?: boolean } = {}): Promise<void> {
     if (this.threadOf(threadId).windowed) this.jumpToLatest(botId, threadId, true);
     const s = this.store.get();
     const goal = answerTo(s, threadId);
     const { [threadId]: _, ...answering } = s.answering;
     this.store.set({ answering });
-    return this.outbox.send(botId, threadId, text, files, goal ? { goalId: goal.id } : threadId in s.declined ? { notAnswer: true } : {});
+    return this.outbox.send(botId, threadId, text, files, goal ? { goalId: goal.id } : threadId in s.declined ? { notAnswer: true } : {}, opts);
   }
 
   /** answer opens a waiting goal's thread, whose box then answers it. */
@@ -909,6 +923,8 @@ export class Engine {
       ? fetchJSON<unknown, Partial<DecideProposalRequest>>("POST", `${at}/${yes ? "approve" : "reject"}`, yes ? { revision: n.revision } : { reason: "Not now" }, opts)
       : fetchJSON("POST", `${at}/${yes ? "approve" : "deny"}`, yes ? {} : { note: "Not now" }, opts), yes ? "Approved." : "Turned down for now.");
     if (ok) this.settle(n.key);
+    const key = n.kind === "proposal" && n.revision > 0 ? `decision:proposal:${n.id}:${n.revision}` : `decision:${n.kind}:${n.id}`;
+    this.haptics.once(key, ok ? "confirm" : "reject");
     return ok;
   }
 
@@ -937,9 +953,11 @@ export class Engine {
       this.setRunAnswerDraft(n.id, "", 0);
       this.say("Answer sent.");
       this.settle(n.key);
+      this.haptics.once(`decision:run:${n.id}:${askEventId}`, "confirm");
       return "ok";
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      this.haptics.once(`decision:run:${n.id}:${askEventId}`, "reject");
       if (err instanceof APIError && err.status === 409 && msg.includes("This question was answered")) {
         this.say(msg, true);
         return "stale";
@@ -965,6 +983,7 @@ export class Engine {
     const ok = await this.attempt(() => fetchJSON("POST", `/api/bots/${encodeURIComponent(n.botId)}/turns/${encodeURIComponent(n.id)}/dismiss`, {},
       { redirectOnUnauthorized: true }));
     if (ok) this.settle(n.key);
+    this.haptics.once(`decision:dismiss:${n.id}`, ok ? "confirm" : "reject");
     return ok;
   }
 

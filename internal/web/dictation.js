@@ -13,6 +13,7 @@
 //   send()    sends what the box holds
 //   warn(msg) shows a problem
 //   onstart() optional: clears a previous warning when a new dictation session starts
+//   onstop(action) optional: called immediately when the user stops dictation (not programmatic stop)
 //   active()  optional: whether keyboard shortcuts should act on this box (e.g. an open dialog)
 //   insertOnly optional: always put the words in at the cursor and never send, even into an empty
 //             box (a form that saves only on its own button, like a schedule's edit form)
@@ -23,7 +24,7 @@
 //             (pencil) and Send (arrow) on the right. It always offers Edit and Send, even over a
 //             draft (the words go in at the cursor; Send sends the whole box). A failure keeps the
 //             bar open with Retry and Cancel, and keeps the box as it is.
-window.dictation = ({ text, tokenPath, mic, row, label, send = () => {}, warn, active = () => true, onstart = () => {}, insertOnly = false, large = false }) => {
+window.dictation = ({ text, tokenPath, mic, row, label, send = () => {}, warn, active = () => true, onstart = () => {}, onstop = () => {}, insertOnly = false, large = false }) => {
   const bar = document.createElement('div');
   bar.className = large ? 'dictation large' : 'dictation';
   bar.hidden = true;
@@ -259,9 +260,10 @@ window.dictation = ({ text, tokenPath, mic, row, label, send = () => {}, warn, a
   }
 
   // finish stops the microphone, waits for the last words, then sends, keeps (edit, done) or drops them.
-  async function finish(s, action) {
+  async function finish(s, action, programmatic = false) {
     if (s.stopping) return;
     s.stopping = true;
+    if (!programmatic) onstop(action);
     s.flush?.();
     release(s);
     if (action === 'cancel') {
@@ -312,7 +314,7 @@ window.dictation = ({ text, tokenPath, mic, row, label, send = () => {}, warn, a
     else if (e.key === 'Enter') { e.preventDefault(); e.stopImmediatePropagation(); toggle(); }
   };
   document.addEventListener('keydown', onKey, true);
-  const stop = () => { if (session) finish(session, 'edit'); else if (failed) closeFailed(); };
+  const stop = () => { if (session) finish(session, 'edit', true); else if (failed) closeFailed(); };
   return {
     stop,
     destroy() {

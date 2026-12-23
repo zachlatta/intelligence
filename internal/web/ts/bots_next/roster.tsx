@@ -299,10 +299,11 @@ function MessageResults(props: { query: string; searchedQuery: string; hits: Mes
 }
 
 function Group({ name, bots, open, children }: { name: string; bots: BotRosterRow[]; open: boolean; children: ReactNode }): ReactNode {
+  const engine = useEngine();
   if (!bots.length) return null;
   return (
     <details className="group/fold mt-4" open={open || undefined}>
-      <summary className="tap flex items-center gap-1 px-2.5 py-1 text-[12.5px] font-medium text-muted">
+      <summary className="tap flex items-center gap-1 px-2.5 py-1 text-[12.5px] font-medium text-muted" onClick={() => engine.haptics.play("tick")}>
         <span className="inline-flex -rotate-90 transition-transform group-open/fold:rotate-0"><Icon name="chevron" size={14} /></span>{name} ({bots.length})
       </summary>
       {children}

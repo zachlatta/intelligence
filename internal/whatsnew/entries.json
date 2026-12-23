@@ -1,5 +1,13 @@
 [
   {
+    "id": "bots-android-haptics",
+    "released": "2026-12-23",
+    "title": "Haptic feedback in the Bots Android app",
+    "summary": "The Bots Android app now gives small, distinct tactile cues for actions in /bots: a light tick when sending a message by hand, opening or switching a chat, toggling a control, or starting and stopping dictation; a confirm feel when the server accepts an approval or other decision; and a reject feel when a send fails or a decision is refused. Streaming text, scrolling, incoming replies, background updates, and automatic offline resends stay silent, and turning off Android touch feedback silences everything.",
+    "media": "bots-android-haptics.png",
+    "mediaAlt": "Scout's chat at /bots/scout on a phone-sized touch viewport on a local instance with throwaway data, showing a sent message, Scout's reply, the thread menu header, and the message composer where tactile cues play on Android."
+  },
+  {
     "id": "bots-search-messages",
     "released": "2026-12-23",
     "title": "Search on Bots now finds messages, not only bots",

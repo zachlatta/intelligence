@@ -59,6 +59,7 @@
     const decided = rootEl.dataset.decided ?? "";
     const apiBase = scheduleID ? `/embed/api/workflow-schedules/${encodeURIComponent(scheduleID)}` : `/embed/api/workflow-proposals/${encodeURIComponent(proposalID)}`;
     const decidedMessage = (decision) => scheduleID ? { type: "intelligence:embed-decided", scheduleId: scheduleID, decision } : { type: "intelligence:embed-decided", proposalId: proposalID, decision };
+    const failedMessage = () => scheduleID ? { type: "intelligence:embed-failed", scheduleId: scheduleID } : { type: "intelligence:embed-failed", proposalId: proposalID };
     const pageState = rootEl.dataset.state ?? "";
     if (pageState === "expired" || pageState === "invalid") {
       postToParent({ type: "intelligence:embed-unavailable", reason: "link-" + pageState });
@@ -106,6 +107,8 @@
       const decidedToken = rootEl.dataset.decided ?? "";
       if (decidedToken === "approve" || decidedToken === "deny") {
         postToParent({ type: "intelligence:embed-decided", agentTokenId: rootEl.dataset.agentTokenId ?? "", decision: decidedToken });
+      } else if (errEl?.textContent?.trim()) {
+        postToParent({ type: "intelligence:embed-failed", agentTokenId: rootEl.dataset.agentTokenId ?? "" });
       }
       postReady();
       reportHeight();
@@ -121,6 +124,8 @@
       const decidedSignoff = rootEl.dataset.decided ?? "";
       if (decidedSignoff === "approve" || decidedSignoff === "reply") {
         postToParent({ type: "intelligence:embed-decided", runId: rootEl.dataset.runId ?? "", decision: decidedSignoff });
+      } else if (errEl?.textContent?.trim()) {
+        postToParent({ type: "intelligence:embed-failed", runId: rootEl.dataset.runId ?? "" });
       }
       postReady();
       reportHeight();
@@ -182,6 +187,7 @@
           }
           setError(msg);
           setButtonsDisabled(false);
+          postToParent(failedMessage());
           return;
         }
         postToParent(decidedMessage(action));
@@ -189,6 +195,7 @@
       } catch (e) {
         setError(e instanceof Error ? e.message : String(e));
         setButtonsDisabled(false);
+        postToParent(failedMessage());
       }
     }
     if (approveForm) {
@@ -213,6 +220,8 @@
     }
     if (decided === "approve" || decided === "reject") {
       postToParent(decidedMessage(decided));
+    } else if (errEl?.textContent?.trim()) {
+      postToParent(failedMessage());
     }
     postReady();
     reportHeight();
