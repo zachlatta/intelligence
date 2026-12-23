@@ -225,6 +225,14 @@ func (t agentTokenView) Who() string {
 	return "An agent on " + t.RequestedHost
 }
 
+// Named reports whether Who is a name. Without one, rows are told apart by the reason they gave.
+func (t agentTokenView) Named() bool { return t.BotName != "" || t.AgentTitle != "" }
+
+// WhoSaysAll reports whether Who already says all that is known of who asked.
+func (t agentTokenView) WhoSaysAll() bool {
+	return !t.Named() && t.BotSlug == "" && t.RequestedAgentID == ""
+}
+
 // Risk is the highest risk of what the token carries, or "".
 func (t agentTokenView) Risk() string {
 	if p := t.Carries().Powers; len(p) > 0 {
@@ -287,28 +295,48 @@ type agentTokenEnd struct {
 	Why         string
 }
 
+// tokenActorWords says who by, an actor as the server records it, is; never by its id.
 func tokenActorWords(by string) string {
 	switch {
 	case strings.HasPrefix(by, "account:"):
 		return "you"
 	case by == "agent" || strings.HasPrefix(by, "agent:"):
 		return "the agent itself"
+	case strings.HasPrefix(by, "agent-token:"):
+		return "an agent using another token"
 	case by == "system" || by == "":
 		return "Intelligence"
 	}
-	return by
+	return "someone this page does not know"
+}
+
+// tokenEndWhy is the reason given, or "" when it is the stock one that same says already.
+func tokenEndWhy(reason, same string) string {
+	if reason == same {
+		return ""
+	}
+	return reason
 }
 
 func (t agentTokenView) End() agentTokenEnd {
 	switch t.EffectiveStatus {
 	case "denied":
+		if strings.HasPrefix(t.DecidedBy, "turn:") {
+			return agentTokenEnd{"Withdrawn by the bot itself", "", derefTime(t.DecidedAt), tokenEndWhy(t.DecisionNote, "withdrawn by the bot")}
+		}
 		label := "You said not now"
 		if who := tokenActorWords(t.DecidedBy); who != "you" && t.DecidedBy != "" {
 			label = "Turned down by " + who
 		}
 		return agentTokenEnd{label, "", derefTime(t.DecidedAt), t.DecisionNote}
 	case "revoked":
-		return agentTokenEnd{"Revoked by " + tokenActorWords(t.RevokedBy), "red", derefTime(t.RevokedAt), t.RevokeReason}
+		label, why := "Revoked by "+tokenActorWords(t.RevokedBy), t.RevokeReason
+		if strings.HasPrefix(t.RevokedBy, "turn:") {
+			label, why = "Given up by the bot itself", tokenEndWhy(why, "given up by the bot")
+		} else if t.RevokedBy == "agent" || strings.HasPrefix(t.RevokedBy, "agent:") {
+			why = tokenEndWhy(why, "revoked by the agent holding it")
+		}
+		return agentTokenEnd{label, "red", derefTime(t.RevokedAt), why}
 	case "expired":
 		why := ""
 		if t.ClaimedAt == nil {

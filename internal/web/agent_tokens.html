@@ -58,14 +58,16 @@
   .rows > .fold > summary { padding: .7rem 1.1rem; }
   .rows > .fold > .tk { border-top: 1px solid var(--line); }
   .live { padding: .7rem 1.1rem .3rem; display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: .1rem 1.25rem;
-    grid-template-areas: "who left act" "does used act" "problem problem problem" "more more more"; }
+    grid-template-areas: "who left act" "quote quote act" "does used act" "problem problem problem" "more more more"; }
   .live > * { min-width: 0; }
   .live h3, .ended h3 { margin: 0; font-size: 14px; font-weight: 600; }
-  .live h3 { grid-area: who; } .live .does { grid-area: does; } .live .act { grid-area: act; } .live .problem { grid-area: problem; }
+  .live h3 { grid-area: who; } .live .quote { grid-area: quote; } .live .does { grid-area: does; } .live .act { grid-area: act; } .live .problem { grid-area: problem; }
   .live .left { grid-area: left; text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
   .live .used { grid-area: used; text-align: right; }
   .live > .fold { grid-area: more; }
   .live p, .ended p { margin: .1rem 0; font-size: 13.5px; }
+  .tk > .quote { display: flex; color: var(--fg-2); font-style: italic; }
+  .quote bdi { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   .ended { padding: .6rem 1.1rem .25rem; }
   .ended .how.red > b { color: var(--red); }
   .body { padding: 0 0 .75rem; }
@@ -77,7 +79,6 @@
   .uses .no { padding-left: .8rem; border-left: 3px solid var(--red); }
   .uses .no .badge { margin-right: .3rem; }
   .uses .why { display: block; color: var(--red); }
-  .uses .meta { display: block; }
   .history { padding: .3rem 1.1rem; }
   .history > .fold > summary { padding: .7rem 0; }
   .history .fold { border-top: 1px solid var(--line); }
@@ -94,14 +95,15 @@
     .edit label.pick, .edit label.check { padding: .7rem 0; min-height: 44px; }
     .edit select, .edit input[type=text] { min-height: 44px; font-size: 16px; }
     .live { grid-template-columns: minmax(0, 1fr) auto; padding: .75rem 1rem .4rem;
-      grid-template-areas: "who left" "does does" "used used" "problem problem" "more more"; }
+      grid-template-areas: "who left" "quote quote" "does does" "used used" "problem problem" "more more"; }
     .live .used { text-align: left; }
     .live .act { grid-area: more; justify-self: end; align-self: start; z-index: 1; }
     .live .act .btn { height: 2.75rem; padding: 0 1rem; }
     .page-head .btn { height: 2.75rem; }
     .ended, .history { padding-left: 1rem; padding-right: 1rem; }
-    /* a whole row is its link's touch target */
-    .uses li, .wfs li { position: relative; } .wfs li { padding: .7rem 0; min-height: 44px; }
+    /* a workflow's whole row is its link's touch target; a use's upper half is what it touched, its lower who did it */
+    .wfs li, .uses .did, .uses .by { position: relative; } .wfs li { padding: .7rem 0; min-height: 44px; }
+    .uses li { padding: 0; } .uses .did { padding: 1.05rem 0 .45rem; } .uses .by { padding: .4rem 0 1.15rem; }
     .uses a::after, .wfs a::after { content: ""; position: absolute; inset: 0; }
     .body dl { grid-template-columns: minmax(0, 1fr); gap: 0; } .body dd { margin-bottom: .4rem; }
   }
@@ -173,6 +175,10 @@ intelligence agent-token revoke</pre></details>
 
 {{define "tk-who"}}{{if .BotSlug}}bot, <a href="/bots/{{.BotSlug}}">{{.BotSlug}}</a>, for its own turns only{{else}}agent{{if .RequestedAgentID}} <span class="mono" title="{{.RequestedAgentID}}">{{short .RequestedAgentID}}</span>{{end}} on <span class="mono">{{.RequestedHost}}</span>{{end}}{{end}}
 
+{{/* the start of an unnamed asker's reason, on one line; the whole is in Details */}}
+{{define "tk-quote"}}{{if not .Named}}{{with .Reason}}
+  <p class="quote">“<bdi>{{.}}</bdi>”</p>{{end}}{{end}}{{end}}
+
 {{define "tk-risk"}}{{if .Risk}}<span class="badge {{if .High}}red{{else}}orange{{end}}">{{.Risk}}</span>{{end}}{{end}}
 
 {{define "tk-powers"}}{{$scope := .Scope}}<ul class="powers">{{range .Powers}}
@@ -193,7 +199,7 @@ intelligence agent-token revoke</pre></details>
 
 {{define "tk-pending"}}<article class="req tk" id="token-{{.ID}}" tabindex="-1" aria-labelledby="ask-{{.ID}}">
   {{with .Asked}}<h3 id="ask-{{$.ID}}"><b>{{$.Who}}</b> wants {{if .Many}}<b>{{.Does}}</b>{{else}}to <b>{{.Does}}</b>{{end}} <b>{{.Where}}</b> for <b>{{ttlLabel .TTLSeconds}}</b></h3>{{end}}
-  <p class="meta">{{template "tk-who" .}} · asked {{agoAt .Now .CreatedAt}} · {{.Left}} to decide</p>
+  <p class="meta">{{if .WhoSaysAll}}Asked{{else}}{{template "tk-who" .}} · asked{{end}} {{agoAt .Now .CreatedAt}} · {{.Left}} to decide</p>
   {{template "tk-powers" .Asked}}
   {{template "tk-where" .Asked}}
   {{with .Asked.DeletedWorkflows}}<p class="meta">{{.}} deleted since, and left out if you approve.</p>{{end}}
@@ -228,7 +234,7 @@ intelligence agent-token revoke</pre></details>
 {{define "tk-choice"}}<label class="pick" data-title="{{workflowName .Name}}"><input type="checkbox" name="workflows" value="{{.ID}}"{{if and .Requested (not .Deleted)}} checked{{end}}{{if .Deleted}} disabled{{end}}{{if .AnyRepository}} data-any-repository{{end}}><span>{{workflowName .Name}}{{if .Deleted}} <span class="badge red">deleted</span>{{end}} <span class="does">{{.Project}}</span></span></label>{{end}}
 
 {{define "tk-live"}}<article class="live tk" id="token-{{.ID}}" tabindex="-1" aria-labelledby="who-{{.ID}}">
-  <h3 id="who-{{.ID}}">{{.Who}}</h3>
+  <h3 id="who-{{.ID}}">{{.Who}}</h3>{{template "tk-quote" .}}
   <p class="does">{{with .Carries}}{{.Brief}} {{.Where}}{{end}} {{template "tk-risk" .}}{{if .Carries.Open}} <span class="badge red">any repository</span>{{end}}</p>
   <p class="meta used">{{if .LastUsedAt}}Last used {{agoAt .Now (deref .LastUsedAt)}} · {{plural .UseCount "use"}}{{else if and .Unclaimed (not .BotSlug)}}Approved, not picked up yet{{else}}Not used yet{{end}}</p>
   <div class="left"><b>{{.Left}}</b> left</div>
@@ -238,7 +244,7 @@ intelligence agent-token revoke</pre></details>
 </article>{{end}}
 
 {{define "tk-ended"}}<article class="ended tk" id="token-{{.ID}}" tabindex="-1" aria-labelledby="who-{{.ID}}">
-  <h3 id="who-{{.ID}}">{{.Who}}</h3>
+  <h3 id="who-{{.ID}}">{{.Who}}</h3>{{template "tk-quote" .}}
   {{with .End}}<p class="how {{.Tone}}"><b>{{.Label}}</b>{{if not .At.IsZero}} <span class="meta">{{agoAt $.Now .At}}</span>{{end}}{{with .Why}}: {{.}}{{end}}</p>{{end}}
   <p class="meta">{{if .Granted}}Could{{else}}Asked to{{end}} {{with .Carries}}{{if .Many}}use {{end}}{{.Does}} {{.Where}} for {{ttlLabel .TTLSeconds}}{{end}}{{if .Granted}} · {{plural .UseCount "use"}}{{end}}</p>
   {{template "tk-details" .}}
@@ -254,8 +260,8 @@ intelligence agent-token revoke</pre></details>
     {{with .Granted}}<dt>Approved</dt><dd>{{at (deref $.DecidedAt) "short"}} for {{ttlLabel .TTLSeconds}}{{with $.DecisionNote}}: {{.}}{{end}}</dd>{{end}}
     {{if and .Granted (not .BotSlug)}}<dt>Picked up</dt><dd>{{with .ClaimedAt}}{{at (deref .) "short"}}{{else}}{{if .Live}}not yet{{else}}never{{end}}{{end}}</dd>{{end}}
     {{if .Live}}<dt>Ends</dt><dd>{{at (deref .ExpiresAt) "short"}}</dd>{{else}}{{with .End}}<dt>{{.Label}}</dt><dd>{{at .At "short"}}{{with .Why}}: {{.}}{{end}}</dd>{{end}}{{end}}
-    <dt>Who</dt><dd>{{template "tk-who" .}}</dd><dt>Token id</dt><dd class="mono">{{.ID}}</dd></dl>
+    {{if not .WhoSaysAll}}<dt>Who</dt><dd>{{template "tk-who" .}}</dd>{{end}}<dt>Token id</dt><dd class="mono">{{.ID}}</dd></dl>
   {{if .Granted}}<h4>What it did</h4>{{if .Uses}}<ul class="uses">{{range .Uses}}{{template "tk-use" .}}{{end}}</ul>{{if gt .UsesHidden 0}}<p class="meta">And {{.UsesHidden}} earlier.</p>{{end}}{{else}}<p class="meta">Nothing.</p>{{end}}{{end}}
 </div></details>{{end}}
 
-{{define "tk-use"}}<li{{if not .Allowed}} class="no"{{end}}>{{if not .Allowed}}<span class="badge red">Refused</span>{{end}}{{.Verb}} {{$on := .On}}{{if eq $on "run"}}<a href="/workflow-runs/{{.RunID}}">{{.RunName}}</a>{{else if eq $on "proposal"}}<a href="/workflow-proposals/{{.ProposalID}}">{{.ProposalName}}</a>{{else if eq $on "workflow"}}<a href="/workflows/{{.WorkflowID}}">{{.WorkflowName}}</a>{{else if eq $on "bot"}}{{if .BotSlug}}<a href="/bots/{{.BotSlug}}">{{.BotName}}</a>{{else}}{{.BotName}}{{end}}{{else}}{{.Nothing}}{{end}}{{if .Refusal}}<span class="why">{{.Refusal}}</span>{{end}}<span class="meta">{{.Who}}{{if and (eq $on "run") .WorkflowName}} · {{.WorkflowName}}{{end}} · {{at .At "short"}}</span></li>{{end}}
+{{define "tk-use"}}<li{{if not .Allowed}} class="no"{{end}}><div class="did">{{if not .Allowed}}<span class="badge red">Refused</span>{{end}}{{.Verb}} {{$on := .On}}{{if eq $on "run"}}<a href="/workflow-runs/{{.RunID}}">{{.RunName}}</a>{{else if eq $on "proposal"}}<a href="/workflow-proposals/{{.ProposalID}}">{{.ProposalName}}</a>{{else if eq $on "workflow"}}<a href="/workflows/{{.WorkflowID}}">{{.WorkflowName}}</a>{{else if eq $on "bot"}}{{if .BotSlug}}<a href="/bots/{{.BotSlug}}">{{.BotName}}</a>{{else}}{{.BotName}}{{end}}{{else}}{{.Nothing}}{{end}}{{if .Refusal}}<span class="why">{{.Refusal}}</span>{{end}}</div><div class="meta by"><a href="#token-{{.TokenID}}">{{.Who}}</a>{{if and (eq $on "run") .WorkflowName}} · {{.WorkflowName}}{{end}} · {{at .At "short"}}</div></li>{{end}}

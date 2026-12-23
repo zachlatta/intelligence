@@ -4446,7 +4446,9 @@ selected its repository yet is covered by no repo scope.
    browser only: a host key, MCP token or agent token gets 401. Live tokens are
    listed with what each may do, its time left and last use, and **Revoke** (`/revoke`), which
    stops one at once. Below them are the latest uses, by the name of the run, workflow, proposal or
-   bot and with refusals marked, and the ended tokens. `/agent-tokens#token-<id>` opens and marks
+   bot, with refusals marked and each linked to its token, and the ended tokens, with who ended each
+   in words. A live or ended token whose agent has no known name shows the start of the reason it
+   gave, in quotes, under "An agent on <host>". `/agent-tokens#token-<id>` opens and marks
    that token in any state, with what was granted, what it did and how it ended: one the page does
    not list is fetched as `/agent-tokens?token=<id>`, however old, and an id the account does not
    have says so.

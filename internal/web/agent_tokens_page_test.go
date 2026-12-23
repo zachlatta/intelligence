@@ -67,6 +67,16 @@ func shownText(n *html.Node) string {
 	return strings.Join(strings.Fields(b.String()), " ")
 }
 
+func shownAll(n *html.Node) string {
+	var b strings.Builder
+	for c := range n.Descendants() {
+		if c.Type == html.TextNode && c.Parent.Data != "style" && c.Parent.Data != "script" {
+			b.WriteString(c.Data + " ")
+		}
+	}
+	return strings.Join(strings.Fields(b.String()), " ")
+}
+
 func tokenPage(t *testing.T, h http.Handler, path string) *html.Node {
 	t.Helper()
 	rec := get(t, h, path, nil)
@@ -291,6 +301,128 @@ func TestAgentTokenLinkFindsEveryToken(t *testing.T) {
 		if rec.Code != http.StatusOK || !strings.Contains(body, "No token with this id") || strings.Contains(body, "Their secret plan") || strings.Contains(body, "<b>no") {
 			t.Errorf("an id the account does not have (%s) = %d", id, rec.Code)
 		}
+	}
+}
+
+// TestAgentTokenRowsTellUnnamedAskersApart: an asker with no known name keeps its plain heading, and
+// a live or ended row says the start of its reason under it, quoted and escaped, with nothing opened.
+// One with a name has no such line, and the pending card does not say "agent on host-1" twice.
+func TestAgentTokenRowsTellUnnamedAskersApart(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	sendReport(t, h, wfReport())
+	needsExec(t, d, `INSERT INTO agents (host, id, workspace_id, title, status) SELECT 'host-1', 'titled', min(id), 'Prune the hedge', 'idle' FROM workspaces WHERE host = 'host-1'`)
+	const reason = `</p><script>alert(1)</script><b>Approved by Intelligence.</b> "Quoted" & more`
+	add := func(agent string) string {
+		id := insertTokenAsk(t, d, h.(*testServer).fixture.acct.ID, "all", "", []string{"input"})
+		needsExec(t, d, `UPDATE agent_approval_tokens SET requested_agent_id = $2, reason = $3 WHERE id = $1`, id, agent, reason)
+		return id
+	}
+	unnamed, untitled, titled := add(""), add("untitled-agent"), add("titled")
+
+	card := tokenOn(t, tokenPage(t, h, "/agent-tokens"), unnamed)
+	shown := shownText(card)
+	if !strings.HasPrefix(shown, "An agent on host-1 wants to") || !strings.Contains(shown, reason) || !strings.Contains(shown, " Asked ") {
+		t.Errorf("the pending card's heading or its reason is wrong: %s", shown)
+	}
+	if n := strings.Count(strings.ToLower(shown), "agent on host-1"); n != 1 {
+		t.Errorf(`the pending card says "agent on host-1" %d times: %s`, n, shown)
+	}
+
+	for state, set := range map[string]string{
+		"live":  `status = 'approved', scope = 'all', scope_value = '', actions = '{input}', ttl_seconds = 3600, decided_at = now(), decided_by = 'account:1', expires_at = now() + interval '1 hour'`,
+		"ended": `revoked_at = now(), revoked_by = 'account:1'`,
+	} {
+		needsExec(t, d, `UPDATE agent_approval_tokens SET `+set)
+		page := tokenPage(t, h, "/agent-tokens")
+		for id, who := range map[string]string{unnamed: "An agent on host-1", untitled: "Agent " + short("untitled-agent")} {
+			row := tokenOn(t, page, id)
+			if got := shownText(htmlFind(row, "id", "who-"+id)); got != who {
+				t.Errorf("%s: the heading is %q, want %q", state, got, who)
+			}
+			quote := htmlFind(row, "class", "quote")
+			if quote == nil {
+				t.Errorf("%s: %s has no reason under its heading: %s", state, who, shownText(row))
+				continue
+			}
+			if got := strings.TrimSpace(shownText(quote)); strings.ReplaceAll(got, "“ ", "“") != "“"+reason+"”" {
+				t.Errorf("%s: the reason reads %q", state, got)
+			}
+			for n := range row.Descendants() {
+				if n.Data == "script" || (n.Type == html.TextNode && n.Data == "Approved by Intelligence." && n.Parent.Data == "b") {
+					t.Errorf("%s: the reason's markup is live", state)
+				}
+			}
+		}
+		if row := tokenOn(t, page, titled); htmlFind(row, "class", "quote") != nil || !strings.HasPrefix(shownText(row), "Prune the hedge") {
+			t.Errorf("%s: a named asker's row is %s", state, shownText(row))
+		}
+		if dl := shownAll(tokenOn(t, page, unnamed)); strings.Count(strings.ToLower(dl), "agent on host-1") != 1 {
+			t.Errorf(`%s: the opened row repeats "agent on host-1": %s`, state, dl)
+		}
+	}
+}
+
+// TestAgentTokenEndSaysWhoInWords: how a token ended names who ended it in words for every actor the
+// server writes and one it does not, never by a raw id, and gives the reason unless it says the same.
+func TestAgentTokenEndSaysWhoInWords(t *testing.T) {
+	t.Parallel()
+	const id = "f0000000-0000-4000-8000-000000000003"
+	for _, c := range []struct{ status, by, reason, label, why string }{
+		{"revoked", "turn:" + id, "given up by the bot", "Given up by the bot itself", ""},
+		{"denied", "turn:" + id, "withdrawn by the bot", "Withdrawn by the bot itself", ""},
+		{"revoked", "agent:" + id, "revoked by the agent holding it", "Revoked by the agent itself", ""},
+		{"revoked", "agent", "revoked by the agent holding it", "Revoked by the agent itself", ""},
+		{"revoked", "system", "replaced by the bot's agent session " + id, "Revoked by Intelligence", "replaced by the bot's agent session " + id},
+		{"revoked", "turn:" + id, "the season is over", "Given up by the bot itself", "the season is over"},
+		{"revoked", "account:sam", "bot archived", "Revoked by you", "bot archived"},
+		{"revoked", "account:sam", "given up by the bot", "Revoked by you", "given up by the bot"}, // not the same: you did
+		{"denied", "account:sam", "I will do it.", "You said not now", "I will do it."},
+		{"revoked", "agent-token:" + id, "bot archived", "Revoked by an agent using another token", "bot archived"},
+		{"denied", "agent-token:" + id, "bot archived", "Turned down by an agent using another token", "bot archived"},
+		{"revoked", "robot:" + id, "", "Revoked by someone this page does not know", ""},
+		{"denied", id, "", "Turned down by someone this page does not know", ""},
+	} {
+		v := agentTokenView{EffectiveStatus: c.status}
+		if c.status == "denied" {
+			v.DecidedBy, v.DecisionNote = c.by, c.reason
+		} else {
+			v.RevokedBy, v.RevokeReason = c.by, c.reason
+		}
+		if end := v.End(); end.Label != c.label || end.Why != c.why {
+			t.Errorf("%s by %s (%q) reads %q, %q; want %q, %q", c.status, c.by, c.reason, end.Label, end.Why, c.label, c.why)
+		}
+	}
+}
+
+// TestAgentTokenEveryUseLinksToItsToken: each row of what tokens did names who as a link to the token
+// that did it, on the demo rows, some of which have no name to tell them apart; and nowhere on that
+// page does an actor read as the server records it.
+func TestAgentTokenEveryUseLinksToItsToken(t *testing.T) {
+	t.Parallel()
+	h, d := agentTokensDemo(t)
+	var tokens []string
+	if err := d.Owner.QueryRow(t.Context(), `SELECT array_agg(token_id::text ORDER BY at DESC, id DESC) FROM agent_approval_token_uses`).Scan(&tokens); err != nil {
+		t.Fatal(err)
+	}
+	page := tokenPage(t, h, "/agent-tokens")
+	var got []string
+	unnamed := 0
+	for n := range htmlFind(page, "id", "uses").Descendants() {
+		if by, _ := htmlAttr(n, "class"); by == "meta by" {
+			a := n.FirstChild
+			href, _ := htmlAttr(a, "href")
+			got = append(got, strings.TrimPrefix(href, "#token-"))
+			if shownText(a) == "An agent" {
+				unnamed++
+			}
+		}
+	}
+	if !slices.Equal(got, tokens) || unnamed < 3 {
+		t.Errorf("the uses link to %v (%d unnamed), want %v", got, unnamed, tokens)
+	}
+	if all := shownAll(page); strings.Contains(all, "turn:") {
+		t.Error("the page shows a raw turn")
 	}
 }
 

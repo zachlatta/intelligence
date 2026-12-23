@@ -81,11 +81,13 @@ with sync_playwright() as p:
                 page.add_style_tag(content=".topbar { position: static !important; }")
                 shot("one-action", page.locator(f"#token-{tok(1)}"))
                 shot("heaviest", page.locator(f"#token-{tok(2)}"))
+                shot("unnamed", page.locator(f"#token-{tok(5)}"))
                 shot("live-15", page.locator("#live"))
                 shot("history", page.locator("#uses"))
+                shot("ended", page.locator("#past"))
                 page.goto("about:blank")
-                page.goto(f"{PAGE}#token-{tok(31)}")
-                page.wait_for_selector(f"#token-{tok(31)}.linked")
+                page.goto(f"{PAGE}#token-{tok(36)}")
+                page.wait_for_selector(f"#token-{tok(36)}.linked")
                 shot("ended-link", page)
                 page.goto("about:blank")
                 page.goto(PAGE)
@@ -105,12 +107,17 @@ with sync_playwright() as p:
     page = open_page(390, 844)
     for n, words in {
         1: "wants to answer and instruct runs",
+        5: "An agent on host-1 wants to answer and instruct runs",
         11: "not picked up yet",
         12: "Start runs",
         31: "Revoked by you",
         32: "Expired",
         33: "You said not now",
         34: "No one decided in time",
+        35: "Revoked by the agent itself",
+        36: "Given up by the bot itself",
+        37: "Withdrawn by the bot itself",
+        38: "replaced by the bot's agent session",
     }.items():
         page.goto("about:blank")
         page.goto(f"{PAGE}#token-{tok(n).upper() if n == 32 else tok(n)}")
@@ -121,7 +128,8 @@ with sync_playwright() as p:
         box = el.bounding_box()
         expect(0 <= box["y"] < 700, f"token {n} is not in view: {box}")
         expect(page.evaluate("document.activeElement.id") == f"token-{tok(n)}", f"token {n} has no focus")
-        if n > 4:
+        expect("turn:" not in el.inner_text(), f"token {n} shows a raw turn: {el.inner_text()}")
+        if n > 5:
             expect("What happened" in el.inner_text(), f"token {n} is not opened")
         no_sideways_scroll(page, f"token {n}")
     page.goto("about:blank")
@@ -137,13 +145,40 @@ with sync_playwright() as p:
     page.goto(PAGE)
     card = page.locator(f"#token-{tok(1)}")
     expect(card.bounding_box()["height"] < 844, f"an ordinary request is {card.bounding_box()['height']}px tall")
-    small = """() => [...document.querySelectorAll('main button, main .btn, main summary, main select, main .edit input[type=text], main label.pick, main label.check, main .uses li, main .wfs li')]
+    small = """() => [...document.querySelectorAll('main button, main .btn, main summary, main select, main .edit input[type=text], main label.pick, main label.check, main .uses .did, main .uses .by, main .wfs li')]
         .filter(e => e.offsetParent && e.getBoundingClientRect().height < 43.5).map(e => e.outerHTML.slice(0, 90))"""
     expect(not page.evaluate(small), f"too small to touch: {page.evaluate(small)}")
     page.evaluate("document.querySelectorAll('main details').forEach(d => d.open = true)")
     expect(not page.evaluate(small), f"too small to touch with everything open: {page.evaluate(small)}")
     no_sideways_scroll(page, "everything open")
     page.context.close()
+
+    # Rows with no name say the start of their reason, on one line, at a phone's and a computer's width.
+    for width in (390, 1440):
+        page = open_page(width, 900)
+        page.goto(PAGE)
+        for n in (15, 20, 21, 22, 24):
+            row = page.locator(f"#token-{tok(n)}")
+            quote = row.locator(".quote")
+            who, said = row.locator("h3").bounding_box(), quote.bounding_box()
+            expect(row.locator("h3").inner_text() == "An agent on host-1", f"token {n} at {width} is headed {row.locator('h3').inner_text()!r}")
+            expect(quote.inner_text().startswith("“") and quote.inner_text().rstrip().endswith("”"), f"token {n}'s reason is not quoted")
+            expect(14 < said["height"] < 26 and 0 <= said["y"] - who["y"] - who["height"] < 8, f"token {n} at {width}: the reason is not one line under the heading: {who} {said}")
+            expect(quote.locator("bdi").evaluate("e => e.scrollWidth > e.clientWidth && getComputedStyle(e).textOverflow === 'ellipsis'"), f"token {n} at {width}: the reason is not cut with …")
+        expect(page.locator(f"#token-{tok(12)} .quote").count() == 0, "a named agent's row quotes its reason")
+        no_sideways_scroll(page, f"unnamed rows at {width}")
+        # In what they did, the two halves of a row go to what it touched and to the token that did it.
+        row = page.locator("#uses li", has=page.locator(f'a[href="#token-{tok(15)}"]')).first
+        row.scroll_into_view_if_needed()
+        by = row.locator(".by")
+        if width == 390:
+            hit = """(e, x) => { const b = e.getBoundingClientRect(); return document.elementFromPoint(b.left + b.width * x, b.top + b.height / 2)?.closest('a')?.getAttribute('href') }"""
+            expect(by.evaluate(hit, 0.95) == f"#token-{tok(15)}", "the lower half of a row does not go to its token")
+            expect((row.locator(".did").evaluate(hit, 0.95) or "").startswith("/workflow-runs/"), "the upper half of a row does not go to the run")
+        by.get_by_role("link", name="An agent").click()
+        page.wait_for_selector(f"#live #token-{tok(15)}.linked")
+        expect("thirty shelves" in page.locator(f"#token-{tok(15)} .body").inner_text(), "the token a use links to is not opened")
+        page.context.close()
 
     page = open_page(1280, 900)
     expect(page.goto(PAGE).ok, "the page does not load")
