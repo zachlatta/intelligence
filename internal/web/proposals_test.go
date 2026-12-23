@@ -330,7 +330,7 @@ func TestProposalsPageMatchesFullViewWithoutLoadingStateBlobs(t *testing.T) {
 
 	wfID := createWorkflow(t, h, workflow.Starting)
 	// 1. Pending workflow create
-	createID := propose(`{"operation":"create","summary":"Add release workflow","workflow":` + wfBody(t, "Release", workflow.Starting) + `}`)
+	propose(`{"operation":"create","summary":"Add release workflow","workflow":` + wfBody(t, "Release", workflow.Starting) + `}`)
 	// 2. Applied workflow update (has BaseVersion and ResultVersion)
 	appliedUpd := propose(`{"operation":"update","workflowId":"` + wfID + `","baseVersion":1,"summary":"Update prompt","workflow":` + wfBody(t, "Updated flow", workflow.Starting) + `}`)
 	if r := call(t, h, http.MethodPost, "/api/workflow-proposals/"+appliedUpd+"/approve", `{}`, sameOriginFetch); r.Code != http.StatusOK {
@@ -349,12 +349,9 @@ func TestProposalsPageMatchesFullViewWithoutLoadingStateBlobs(t *testing.T) {
 	if r := call(t, h, http.MethodPost, "/api/workflow-proposals/"+approvedRunProp+"/approve", `{}`, sameOriginFetch); r.Code != http.StatusOK {
 		t.Fatalf("approve run: %d %s", r.Code, r.Body)
 	}
-	pendingRunProp := propose(`{"operation":"run","workflowId":"` + wfID + `","summary":"Follow-up task","input":"After first","dependsOn":["` + approvedRunProp + `"]}`)
+	propose(`{"operation":"run","workflowId":"` + wfID + `","summary":"Follow-up task","input":"After first","dependsOn":["` + approvedRunProp + `"]}`)
 	// 5. Pending bot create proposal
-	botProp := propose(`{"operation":"bot_create","summary":"Create helper bot","bot":{"slug":"helper-bot","name":"Helper Bot","role":"Helps out","provider":"claude","model":"claude-opus-5-5","bgProvider":"claude","bgModel":"claude-haiku-4-5","host":"host-1","repo":"/w/app","runtime":"paseo"}}`)
-	_ = createID
-	_ = pendingRunProp
-	_ = botProp
+	propose(`{"operation":"bot_create","summary":"Create helper bot","bot":{"slug":"helper-bot","name":"Helper Bot","role":"Helps out","provider":"claude","model":"claude-opus-5-5","bgProvider":"claude","bgModel":"claude-haiku-4-5","host":"host-1","repo":"/w/app","runtime":"paseo"}}`)
 
 	v := viewer{pool: d.Owner}
 	for _, wid := range []string{"", wfID} {

@@ -47,13 +47,18 @@ ALTER TABLE workflow_run_agents
 COMMENT ON COLUMN workflow_run_agents.agent_workspace_id IS 'captured agent''s workspace_id (stored generated column for leakproof index pushdown under RLS)';
 COMMENT ON COLUMN workflow_run_agents.workspace_id IS 'captured workspace''s id (stored generated column for leakproof index pushdown under RLS)';
 
+-- workflow_run_agents_host (host, agent_id) is a prefix of workflow_run_agents_agent_latest, and
+-- the index on the expression (workspace ->> 'id') gives way to one on the column.
+DROP INDEX workflow_run_agents_host;
+DROP INDEX workflow_run_agents_workspace;
+
 CREATE INDEX workflow_run_agents_agent_workspace
     ON workflow_run_agents (host, agent_workspace_id, agent_id);
 
 CREATE INDEX workflow_run_agents_agent_latest
     ON workflow_run_agents (host, agent_id, captured_at DESC, run_id ASC);
 
-CREATE INDEX workflow_run_agents_workspace_col
+CREATE INDEX workflow_run_agents_workspace
     ON workflow_run_agents (host, workspace_id, captured_at DESC, run_id ASC);
 
 -- recorded_agents: exposes agent_workspace_id directly and keeps strictly one row per
@@ -80,7 +85,7 @@ WHERE NOT EXISTS (
 AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.host = h.host AND a.id = h.agent_id);
 
 -- recorded_workspaces: uses the stored generated workspace_id column so WHERE host = ... AND
--- id = ... pushes into workflow_run_agents_workspace_col under RLS.
+-- id = ... pushes into workflow_run_agents_workspace under RLS.
 CREATE OR REPLACE VIEW recorded_workspaces WITH (security_invoker = true) AS
 SELECT w.host, w.id, w.listed, w.name, w.kind, w.status, w.directory, w.project, w.branch, w.dirty, w.additions,
        w.deletions, w.created_at, w.activity_at, w.last_user_message_at, w.project_root, w.tags

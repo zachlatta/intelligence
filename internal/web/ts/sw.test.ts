@@ -4,7 +4,8 @@ import { fileURLToPath } from "node:url";
 import { OFFLINE_COPY_MARKER, SHELL_ASSETS } from "./bots_next/offline_cache.ts";
 import { SHELL_CACHE } from "./lib/offline_clear.ts";
 
-// The service worker answers every navigation, so a page's request waits for the worker to start
+// The service worker answers /bots navigations (other pages go straight to the network, by static
+// routing where the browser has it), so a page's request waits for the worker to start
 // unless navigation preload sends it at once. Production pages took milliseconds on the server
 // (GET / p95 17 ms) and seconds to their first byte in the browser (p95 7.3 s on reload,
 // 2026-12-01): the worker turns preload on, and a navigation answers with the preloaded response.
@@ -185,34 +186,10 @@ describe("service worker navigations", () => {
 
   test("online /bots navigation resolves immediately without waiting for slow cache reads", async () => {
     const liveRes = { status: 200, headers: { get: (k: string) => (k === "X-Intelligence-App" ? "1" : null) } };
-    const src = readFileSync(fileURLToPath(new URL("../sw.js", import.meta.url)), "utf8");
-    const listeners: Record<string, Listener> = {};
-    const selfObj: any = {
-      addEventListener: (type: string, fn: Listener) => { listeners[type] = fn; },
-      skipWaiting: () => {},
-      location: { origin: "https://intelligence.test" },
-      clients: { claim: () => Promise.resolve() },
-      registration: {},
-    };
-    const hangingCaches = {
-      match: () => new Promise(() => {}),
-    };
-    new Function("self", "fetch", "Response", "caches", src)(
-      selfObj,
-      () => Promise.resolve(liveRes),
-      class {},
-      hangingCaches,
-    );
-    let answer: Promise<unknown> | undefined;
-    const onFetch = listeners["fetch"];
-    if (!onFetch) throw new Error("sw.js adds no fetch listener");
-    onFetch({
-      request: { mode: "navigate", method: "GET", url: "https://intelligence.test/bots" },
-      preloadResponse: Promise.resolve(liveRes),
-      respondWith: (p: Promise<unknown>) => { answer = p; },
-      waitUntil: () => {},
-    });
-    expect(await answer).toBe(liveRes);
+    const hanging = new Map<string, unknown>();
+    hanging.get = () => new Promise(() => {});
+    const w = loadWorker({ caches: hanging });
+    expect(await navigate(w, Promise.resolve(liveRes), "https://intelligence.test/bots")).toBe(liveRes);
   });
 
   test("other requests are left to the browser", () => {

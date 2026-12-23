@@ -81,7 +81,7 @@ function isBotsURL(url) {
 
 function navigateBotsWithFallback(event, ev) {
   const network = Promise.resolve(ev.preloadResponse).then((preloaded) => preloaded || fetch(event.request));
-  if (typeof caches === "undefined" || !isBotsURL(ev.request.url)) {
+  if (typeof caches === "undefined") {
     return network.catch(plainOfflineResponse);
   }
   return new Promise((resolve) => {

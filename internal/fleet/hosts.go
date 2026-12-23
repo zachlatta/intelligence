@@ -10,7 +10,7 @@ import (
 )
 
 // RecordHost stores a host's host report, received at at. Minutes already stored (a retried send)
-// are replaced.
+// are replaced. The host gets its hosts row if it has none, since host_current reads through hosts.
 func (r *Registry) RecordHost(ctx context.Context, host string, rep resources.Report, at time.Time) error {
 	return pgx.BeginFunc(ctx, r.p, func(tx pgx.Tx) error {
 		b := &pgx.Batch{}

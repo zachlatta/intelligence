@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1434,4 +1435,64 @@ func TestRobotQuoteCachesMarketProductsAndOrderVerifiesLive(t *testing.T) {
 	if order := findReq(robot, http.MethodPost, "/order/server_market/transaction"); order.Form.Get("product_id") != "1000012" {
 		t.Errorf("ordered %q, want live substitute 1000012", order.Form.Get("product_id"))
 	}
+}
+
+// A listing that sells while a quote's auction fetch is on its way is not put back in the cache by
+// that fetch: the next quote reads the auction again.
+func TestRobotQuoteDropsAFetchTheOrderOutdated(t *testing.T) {
+	t.Parallel()
+	box := newFakeBox(t)
+	robot := newFakeRobot(t, box,
+		nvme(1000006, "Intel Core i7-8700", 64, 0.18, "FSN1-DC14", 13000),
+		nvme(1000012, "Intel Core i7-8700", 64, 0.195, "FSN1-DC14", 13000),
+	)
+	p := newRobotProvider(t, robot, box)
+	held := &holdFirstList{next: http.DefaultTransport, read: make(chan struct{}), release: make(chan struct{})}
+	p.Robot.HTTP = &http.Client{Transport: held}
+	q := devbox.QuoteRequest{MinRAMGiB: 48, MinCPUs: 8}
+
+	type quoted struct {
+		spec devbox.Spec
+		err  error
+	}
+	early := make(chan quoted, 1)
+	go func() {
+		spec, err := p.Quote(context.Background(), q)
+		early <- quoted{spec, err}
+	}()
+	<-held.read // the auction as it was, with 1000006 for sale
+
+	robot.with(func() { delete(robot.products, 1000006) })
+	_, err := p.Create(context.Background(), devbox.CreateReq{
+		HostName:      "devbox-outdated-fetch",
+		Spec:          devbox.Spec{Provider: devbox.ProviderHetznerAuction, ProductID: "1000006", CPUs: 12, RAMGiB: 64, HourlyUSD: usd(0.18)},
+		HardExpiresAt: testNow.Add(8 * time.Hour),
+		SpendCapUSD:   2.50,
+	})
+	close(held.release)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if e := <-early; e.err != nil || e.spec.ProductID != "1000006" {
+		t.Fatalf("early quote = %+v, %v", e.spec, e.err)
+	}
+	if spec, err := p.Quote(context.Background(), q); err == nil && spec.ProductID == "1000006" {
+		t.Errorf("quoted the sold listing %s from an outdated fetch", spec.ProductID)
+	}
+}
+
+// holdFirstList holds the first auction listing's answer, once read, until release is closed.
+type holdFirstList struct {
+	next          http.RoundTripper
+	held          atomic.Bool
+	read, release chan struct{}
+}
+
+func (h *holdFirstList) RoundTrip(r *http.Request) (*http.Response, error) {
+	res, err := h.next.RoundTrip(r)
+	if r.URL.Path == "/order/server_market/product" && h.held.CompareAndSwap(false, true) {
+		close(h.read)
+		<-h.release
+	}
+	return res, err
 }

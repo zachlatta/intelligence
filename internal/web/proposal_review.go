@@ -401,12 +401,9 @@ func (c proposalComment) AnswerPending() bool {
 	return c.State == "queued" || c.State == "starting" || c.State == "answering"
 }
 
-func readProposalViews(ctx context.Context, v viewer, id, wid string) ([]proposalView, error) {
-	rows, err := v.pool.Query(ctx, `SELECT p.id::text,coalesce(p.workflow_id::text,''),coalesce(p.bot_id::text,''),p.bot_slug,p.bot_name,p.summary,p.operation,p.proposer,p.proposed_by,p.run_id,p.effective_status,
- p.withdraw_reason,coalesce(p.reject_reason,''),coalesce(p.replaces_id::text,''),p.created_at,p.expires_at,p.decided_at,p.undone_at,p.before_state,p.proposed_state,p.after_state,p.undo_state,
- (SELECT t.created_at FROM mcp_tokens t WHERE 'mcp:' || t.id::text = p.proposer) AS token_created_at,p.input,coalesce(p.started_run_id::text,''),p.secret_slots,p.host,p.repo,
- p.revision,p.decided_by,coalesce(p.decided_agent_token_id::text,''),p.decided_agent_id,
- p.operation='run' AND EXISTS (SELECT 1 FROM hosts h WHERE h.name=p.host AND h.ephemeral),
+// proposalAdviceSQL ends the columns of a query over workflow_proposal_status p with the primary
+// bot's advice on a pending proposal and whether that bot asked for it, and is its FROM clause.
+const proposalAdviceSQL = `
  coalesce(adv.bot_name, ''), coalesce(adv.recommendation, ''), coalesce(adv.note, ''), coalesce(adv.about_self, false),
  p.effective_status='pending' AND EXISTS (SELECT 1 FROM workflow_proposals wp
    CROSS JOIN LATERAL asking_bot(wp.account_id, wp.owner_bot_id, CASE WHEN wp.proposer LIKE 'host:%' THEN substr(wp.proposer, 6) END, wp.filed_by_agent_id, wp.proposed_by, wp.created_at) k
@@ -418,9 +415,19 @@ func readProposalViews(ctx context.Context, v viewer, id, wid string) ([]proposa
    FROM workflow_prefills pf
    WHERE p.effective_status='pending' AND pf.active AND pf.source = 'primary_bot' AND pf.target_kind = 'proposal' AND pf.proposal_id = p.id AND pf.revision = p.revision
    ORDER BY pf.created_at DESC, pf.id DESC LIMIT 1
- ) adv ON true
+ ) adv ON true`
+
+// proposalOrderSQL puts pending proposals first, then the newest.
+const proposalOrderSQL = ` ORDER BY (p.effective_status='pending') DESC,p.created_at DESC,p.id LIMIT 200`
+
+func readProposalViews(ctx context.Context, v viewer, id, wid string) ([]proposalView, error) {
+	rows, err := v.pool.Query(ctx, `SELECT p.id::text,coalesce(p.workflow_id::text,''),coalesce(p.bot_id::text,''),p.bot_slug,p.bot_name,p.summary,p.operation,p.proposer,p.proposed_by,p.run_id,p.effective_status,
+ p.withdraw_reason,coalesce(p.reject_reason,''),coalesce(p.replaces_id::text,''),p.created_at,p.expires_at,p.decided_at,p.undone_at,p.before_state,p.proposed_state,p.after_state,p.undo_state,
+ (SELECT t.created_at FROM mcp_tokens t WHERE 'mcp:' || t.id::text = p.proposer) AS token_created_at,p.input,coalesce(p.started_run_id::text,''),p.secret_slots,p.host,p.repo,
+ p.revision,p.decided_by,coalesce(p.decided_agent_token_id::text,''),p.decided_agent_id,
+ p.operation='run' AND EXISTS (SELECT 1 FROM hosts h WHERE h.name=p.host AND h.ephemeral),`+proposalAdviceSQL+`
  WHERE ($1='' OR p.id::text=$1) AND ($2='' OR p.workflow_id::text=$2)
- ORDER BY (p.effective_status='pending') DESC,p.created_at DESC,p.id LIMIT 200`, id, wid)
+`+proposalOrderSQL, id, wid)
 	if err != nil {
 		return nil, err
 	}
@@ -588,21 +595,9 @@ func readProposalListViews(ctx context.Context, v viewer, wid string) ([]proposa
  CASE WHEN jsonb_typeof(p.before_state) = 'object' THEN coalesce((p.before_state->>'version')::int, 0) ELSE 0 END,
  CASE WHEN jsonb_typeof(p.undo_state) = 'object' THEN coalesce((p.undo_state->>'version')::int, 0)
       WHEN jsonb_typeof(p.after_state) = 'object' AND p.operation <> 'run' THEN coalesce((p.after_state->>'version')::int, 0)
-      ELSE 0 END,
- coalesce(adv.bot_name, ''), coalesce(adv.recommendation, ''), coalesce(adv.note, ''), coalesce(adv.about_self, false),
- p.effective_status='pending' AND EXISTS (SELECT 1 FROM workflow_proposals wp
-   CROSS JOIN LATERAL asking_bot(wp.account_id, wp.owner_bot_id, CASE WHEN wp.proposer LIKE 'host:%' THEN substr(wp.proposer, 6) END, wp.filed_by_agent_id, wp.proposed_by, wp.created_at) k
-   JOIN bots b ON b.id = k.bot_id AND b.is_primary AND b.deleted_at IS NULL
-   WHERE wp.id = p.id)
- FROM workflow_proposal_status p
- LEFT JOIN LATERAL (
-   SELECT pf.bot_name, pf.recommendation, pf.note, pf.about_self
-   FROM workflow_prefills pf
-   WHERE p.effective_status='pending' AND pf.active AND pf.source = 'primary_bot' AND pf.target_kind = 'proposal' AND pf.proposal_id = p.id AND pf.revision = p.revision
-   ORDER BY pf.created_at DESC, pf.id DESC LIMIT 1
- ) adv ON true
+      ELSE 0 END,`+proposalAdviceSQL+`
  WHERE ($1='' OR p.workflow_id::text=$1)
- ORDER BY (p.effective_status='pending') DESC,p.created_at DESC,p.id LIMIT 200`, wid)
+`+proposalOrderSQL, wid)
 	if err != nil {
 		return nil, err
 	}

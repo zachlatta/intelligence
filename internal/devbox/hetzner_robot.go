@@ -114,24 +114,22 @@ type RobotProvider struct {
 	BootTimeout    time.Duration // reset to SSH answering (Rescue or dropbear); default 8 min
 	InstallTimeout time.Duration // the installer run; default 15 min
 	WipeTimeout    time.Duration // one whole wipe job, and its WipeBudget; default DefaultRobotWipeTimeout
-	// MarketCacheTTL is how long Quote caches MarketProducts in memory (default DefaultMarketCacheTTL,
-	// 5 minutes; negative disables caching). Order/Create always verifies live availability.
-	MarketCacheTTL time.Duration
 	Now            func() time.Time
 	Logf           func(format string, args ...any)
 
 	mu    sync.Mutex
 	wipes map[string]*wipeJob
 
-	marketMu       sync.Mutex
+	marketMu       sync.Mutex // guards the auction listings Quote reuses (cachedMarketProducts)
 	marketProducts []RobotProduct
 	marketAt       time.Time
 	marketInflight *marketFetch
 }
 
-// DefaultMarketCacheTTL is how long RobotProvider.Quote reuses a cached auction listing snapshot.
-const DefaultMarketCacheTTL = 5 * time.Minute
+// marketCacheTTL is how long Quote reuses the auction's listings. An order always reads them live.
+const marketCacheTTL = 5 * time.Minute
 
+// marketFetch is one read of the auction that concurrent quotes share.
 type marketFetch struct {
 	done     chan struct{}
 	products []RobotProduct
@@ -348,33 +346,25 @@ func byPrice(ls []listing) {
 	})
 }
 
-func (p *RobotProvider) marketCacheTTL() time.Duration {
-	if p.MarketCacheTTL < 0 {
-		return 0
-	}
-	return orDefault(p.MarketCacheTTL, DefaultMarketCacheTTL)
-}
-
+// invalidateMarketCache drops the cached listings, and keeps a fetch already on its way, which may
+// have read the auction before it changed, from being cached.
 func (p *RobotProvider) invalidateMarketCache() {
 	p.marketMu.Lock()
 	p.marketProducts = nil
 	p.marketAt = time.Time{}
+	p.marketInflight = nil
 	p.marketMu.Unlock()
 }
 
-// cachedMarketProducts returns a cached auction snapshot for Quote within MarketCacheTTL,
+// cachedMarketProducts returns a cached auction snapshot for Quote within marketCacheTTL,
 // coalescing concurrent misses into one upstream request and never caching errors.
 func (p *RobotProvider) cachedMarketProducts(ctx context.Context) ([]RobotProduct, error) {
-	ttl := p.marketCacheTTL()
-	if ttl <= 0 {
-		return p.Robot.MarketProducts(ctx)
-	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	now := p.now()
 	p.marketMu.Lock()
-	if !p.marketAt.IsZero() && now.Sub(p.marketAt) < ttl {
+	if !p.marketAt.IsZero() && now.Sub(p.marketAt) < marketCacheTTL {
 		out := p.marketProducts
 		p.marketMu.Unlock()
 		return out, nil
@@ -389,12 +379,12 @@ func (p *RobotProvider) cachedMarketProducts(ctx context.Context) ([]RobotProduc
 			products, err := p.Robot.MarketProducts(fctx)
 			fetchedAt := p.now()
 			p.marketMu.Lock()
-			if err == nil {
-				p.marketProducts = products
-				p.marketAt = fetchedAt
-			}
 			if p.marketInflight == call {
 				p.marketInflight = nil
+				if err == nil {
+					p.marketProducts = products
+					p.marketAt = fetchedAt
+				}
 			}
 			p.marketMu.Unlock()
 			call.products, call.err = products, err
@@ -410,11 +400,11 @@ func (p *RobotProvider) cachedMarketProducts(ctx context.Context) ([]RobotProduc
 	}
 }
 
-// Quote returns the cheapest live auction listing that is hourly-billed NVMe in one of the
-// request's locations with at least its RAM (and the provider's floor) and threads, at or under
-// its price ceiling; q.PreferFast picks the highest CPU benchmark under the ceiling instead. Zero
-// fields take the provider's defaults. When nothing fits, the error is a *NoListingError with
-// the closest listings.
+// Quote returns the cheapest auction listing (read at most marketCacheTTL ago) that is
+// hourly-billed NVMe in one of the request's locations with at least its RAM (and the provider's
+// floor) and threads, at or under its price ceiling; q.PreferFast picks the highest CPU benchmark
+// under the ceiling instead. Zero fields take the provider's defaults. When nothing fits, the
+// error is a *NoListingError with the closest listings.
 func (p *RobotProvider) Quote(ctx context.Context, q QuoteRequest) (Spec, error) {
 	q = p.resolve(q)
 	products, err := p.cachedMarketProducts(ctx)

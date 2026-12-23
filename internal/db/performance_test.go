@@ -1,7 +1,6 @@
 package db_test
 
 import (
-	"context"
 	"regexp"
 	"strings"
 	"testing"
@@ -367,16 +366,8 @@ func TestHostCurrentUsesPerHostIndexLookup(t *testing.T) {
 		"all hosts": `SELECT * FROM host_current`,
 		"one host":  `SELECT * FROM host_current WHERE host = 'ann-h1'`,
 	} {
-		for role, pool := range map[string]interface {
-			Query(context.Context, string, ...any) (pgx.Rows, error)
-		}{"owner": d.Owner, "account": ann} {
-			_ = pool
-			var plan string
-			if role == "owner" {
-				plan = strings.Join(strings1(t, d.Owner, "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) "+q), "\n")
-			} else {
-				plan = strings.Join(strings1(t, ann, "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) "+q), "\n")
-			}
+		for role, pool := range map[string]*pgxpool.Pool{"owner": d.Owner, "account": ann} {
+			plan := strings.Join(strings1(t, pool, "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) "+q), "\n")
 			if strings.Contains(plan, "Seq Scan on host_minutes") {
 				t.Errorf("%s (%s): host_current seq-scanned host_minutes:\n%s", name, role, plan)
 			}

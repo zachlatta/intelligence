@@ -211,7 +211,7 @@ func (r *Registry) record(ctx context.Context, rep hostclient.Report, at time.Ti
 		}
 		if _, err := tx.Exec(ctx, `DELETE FROM workspace_diffs d WHERE d.host = $1
 			AND NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.host = d.host AND w.id = d.workspace_id AND w.listed)
-            AND NOT EXISTS (SELECT 1 FROM workflow_run_agents h WHERE h.host = d.host AND h.workspace->>'id' = d.workspace_id)`, rep.Name); err != nil {
+            AND NOT EXISTS (SELECT 1 FROM workflow_run_agents h WHERE h.host = d.host AND h.workspace_id = d.workspace_id)`, rep.Name); err != nil {
 			return err
 		}
 		if _, err = tx.Exec(ctx, `DELETE FROM transcripts t WHERE t.host = $1
