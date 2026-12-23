@@ -159,7 +159,7 @@ function NeedAdvice({ need: n }: { need: Need }): ReactNode {
 function NeedRow({ need: n, now, bot, steady, use }: { need: Need; now: number; bot: BotRosterRow | undefined; steady: () => boolean; use: Use }): ReactNode {
   const engine = useEngine();
   const { opened, busy, setOpened, setBusy } = use;
-  const ask = useRef<HTMLSpanElement>(null);
+  const [ask, setAsk] = useState<HTMLSpanElement | null>(null);
   const cut = useCut(ask, n.text);
   const preview = n.action === "preview" || (n.action === "decide" && cut);
   const inlineAnswer = n.kind === "run" && n.action === "answer";
@@ -184,7 +184,7 @@ function NeedRow({ need: n, now, bot, steady, use }: { need: Need; now: number; 
         <span data-asker className="min-w-0 flex-1 truncate text-[14.5px] font-semibold text-fg">{n.asker}</span>
         <time dateTime={n.askedAt} title={`Waits for ${wait.long}`} aria-label={`waits for ${wait.long}`} className="shrink-0 text-[12.5px] tabular-nums text-muted">{wait.short}</time>
       </span>
-      <span ref={ask} data-ask className="line-clamp-2 text-[13.5px] text-fg-2 wrap-anywhere">{n.text}</span>
+      <span ref={setAsk} data-ask className="line-clamp-2 text-[13.5px] text-fg-2 wrap-anywhere">{n.text}</span>
       <NeedAdvice need={n} />
     </>
   );
@@ -223,18 +223,20 @@ function NeedRow({ need: n, now, bot, steady, use }: { need: Need; now: number; 
 }
 
 /** useCut says whether the two lines of a row leave out some of its words. */
-function useCut(ref: { current: HTMLElement | null }, text: string): boolean {
+function useCut(el: HTMLElement | null, text: string): boolean {
   const [cut, setCut] = useState(false);
   useLayoutEffect(() => {
-    const el = ref.current;
     if (!el) return;
-    const look = (): void => setCut(el.scrollHeight > el.clientHeight + 1);
+    const look = (): void => {
+      if (!el.isConnected) return;
+      setCut(el.scrollHeight > el.clientHeight + 1);
+    };
     look();
     if (typeof ResizeObserver !== "function") return;
     const watch = new ResizeObserver(look);
     watch.observe(el);
     return () => watch.disconnect();
-  }, [ref, text]);
+  }, [el, text]);
   return cut;
 }
 
