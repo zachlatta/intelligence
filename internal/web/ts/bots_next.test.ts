@@ -494,7 +494,7 @@ describe("the outbox", () => {
 
 describe("addresses", () => {
   test("a route and its address are each other's", () => {
-    for (const path of ["/bots", "/bots?new=1", "/bots/chief", "/bots/chief?thread=th-1#goals", "/bots/chief?thread=th-1&message=12", "/bots/chief?message=12", "/bots/chief/pages/weekly-plan"]) {
+    for (const path of ["/bots", "/bots?new=1", "/bots?rules=1", "/bots/chief", "/bots/chief?thread=th-1#goals", "/bots/chief?thread=th-1&message=12", "/bots/chief?message=12", "/bots/chief/pages/weekly-plan"]) {
       expect(routeURL(parseRoute(new URL(path, "https://example.com")))).toBe(path);
     }
     expect(parseRoute(new URL("/bots/chief#nothing", "https://example.com")).tab).toBe("");

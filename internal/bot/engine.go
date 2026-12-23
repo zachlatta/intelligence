@@ -624,6 +624,9 @@ func addPending(ps []pending, p *pending) []pending {
 	return ps
 }
 
+// sentFileOrder sends companion skill files last: past maxSentFileBytes, they are what a turn goes without.
+const sentFileOrder = `path LIKE '` + hostclient.BotSkillsDir + `/%' AND path NOT LIKE '` + hostclient.BotSkillsDir + `/%/SKILL.md', path`
+
 // sentFile is one of a bot's files, with its SHA-256, as a turn's start may send it.
 type sentFile struct {
 	hostclient.BotFile
@@ -679,7 +682,7 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 		}
 		args := hostclient.BotTurnStartArgs{BotID: b.ID, TurnID: t.ID, Title: "Bot " + b.Name,
 			Labels: map[string]string{"intelligence.bot-slug": b.Slug, hostclient.BotTurnKindLabel: t.Kind}}
-		rows, err := tx.Query(ctx, `SELECT path, content, sha256 FROM bot_files WHERE bot_id = $1 ORDER BY path`, b.ID)
+		rows, err := tx.Query(ctx, `SELECT path, content, sha256 FROM bot_files WHERE bot_id = $1 ORDER BY `+sentFileOrder, b.ID)
 		if err != nil {
 			return nil, err
 		}
@@ -787,17 +790,17 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 		// The warm agent a turn continues: a chat turn, its thread's last chat turn's (so a routine,
 		// on another model or not, never takes a thread's agent away from it); a routine that is not
 		// isolated, its own last turn's. No lane takes another's: both may be at work at once.
-		var prevAgent, prevHost, prevProvider, prevModel, prevRulesHash, prevAgentStatus string
+		var prevAgent, prevHost, prevProvider, prevModel, prevRulesHash, prevOwnerRulesHash, prevAgentStatus string
 		var prevBeganAt, prevLastAt time.Time
 		var prevSeen *int64
 		var prevBaseJSON, prevWroteJSON, prevEndJSON []byte
-		warm := `SELECT t.agent_id, t.host, t.provider, t.model, t.prompt_rules_hash, t.base_files, t.written_files,
+		warm := `SELECT t.agent_id, t.host, t.provider, t.model, t.prompt_rules_hash, t.owner_rules_hash, t.base_files, t.written_files,
 				coalesce(t.end_files, 'null'::jsonb), coalesce(a.status, ''), coalesce(t.finished_at, t.created_at), coalesce(t.started_at, t.created_at),
 				coalesce(t.note_from_id, t.main_seen_id)
 			FROM bot_turns t LEFT JOIN agents a ON a.host = t.host AND a.id = t.agent_id
 			WHERE t.id = (SELECT p.id FROM bot_turns p WHERE p.bot_id = $1 AND ` + b.sessionOf(lane) + ` AND p.agent_id <> '' AND p.status = 'succeeded'
 				AND NOT p.isolated_session AND p.runtime = $2 ORDER BY p.finished_at DESC LIMIT 1)`
-		err = tx.QueryRow(ctx, warm, b.ID, b.Runtime).Scan(&prevAgent, &prevHost, &prevProvider, &prevModel, &prevRulesHash, &prevBaseJSON, &prevWroteJSON, &prevEndJSON, &prevAgentStatus, &prevLastAt, &prevBeganAt, &prevSeen)
+		err = tx.QueryRow(ctx, warm, b.ID, b.Runtime).Scan(&prevAgent, &prevHost, &prevProvider, &prevModel, &prevRulesHash, &prevOwnerRulesHash, &prevBaseJSON, &prevWroteJSON, &prevEndJSON, &prevAgentStatus, &prevLastAt, &prevBeganAt, &prevSeen)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return nil, err
 		}
@@ -811,6 +814,14 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 			if in.Handoff, hadPriorSession, err = loadLaneHandoff(ctx, tx, b, lane); err != nil {
 				return nil, err
 			}
+		}
+		var ownerRulesContent, curOwnerRulesHash string
+		if !b.LegacyPrompt {
+			ownerRulesContent, curOwnerRulesHash, err = loadOwnerRulesTx(ctx, tx, account)
+			if err != nil {
+				return nil, err
+			}
+			in.OwnerRules = ownerRulesContent
 		}
 		rulesHash := SharedRulesHash(b)
 		// Require a recorded matching rules hash so pre-migration sessions without one start
@@ -864,6 +875,7 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 			warmIn.Continuing = true
 			warmIn.AwayFor = now.Sub(prevLastAt)
 			warmIn.ChangedFiles = diffBotFiles(prevFiles, curAll)
+			warmIn.OwnerRulesChanged = !b.LegacyPrompt && prevOwnerRulesHash != curOwnerRulesHash
 			if warmIn.Other, err = loadOtherSide(ctx, tx, b, t, lane, true, prevSeen, prevBeganAt, prevLastAt, now); err != nil {
 				return nil, err
 			}
@@ -1023,9 +1035,9 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET status = 'starting', host = $2, runtime = $3, provider = $4, model = $5, thinking = $6,
 				isolated_session = $7, start_command_id = $8, base_files = $9, transcript_seq = $10, started_at = $11,
 				model_group_id = $12, model_suggestion_id = $13, own_folder = $14, backup_for = $15, start_retry_at = NULL,
-				prompt_rules_hash = $16, session_break_reason = $17, handoff_included = $18, main_seen_id = $19
+				prompt_rules_hash = $16, session_break_reason = $17, handoff_included = $18, main_seen_id = $19, owner_rules_hash = $20
 			WHERE id = $1`, t.ID, d.Host, b.Runtime, args.Provider, args.Model, args.Thinking, args.IsolatedSession, d.CommandID, baseJSON, seq, now,
-			groupRef, suggestionRef, args.LaneID != "", backupFor, rulesHash, breakReason, in.Handoff != "", mainSeen); err != nil {
+			groupRef, suggestionRef, args.LaneID != "", backupFor, rulesHash, breakReason, in.Handoff != "", mainSeen, curOwnerRulesHash); err != nil {
 			return nil, err
 		}
 		return nil, publish(ctx, tx, account, b.ID)

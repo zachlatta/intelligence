@@ -37,6 +37,7 @@ type BotSnapshot struct {
 	BGModelGroup   string            `json:"bgModelGroup,omitempty"`
 	PreferModel    bool              `json:"preferModel,omitempty"`
 	BGPreferModel  bool              `json:"bgPreferModel,omitempty"`
+	LegacyPrompt   bool              `json:"legacyPrompt,omitempty"`
 	Runtime        string            `json:"runtime"`
 	Host           string            `json:"host,omitempty"`
 	Repo           string            `json:"repo,omitempty"`
@@ -68,7 +69,7 @@ func (p ProposalPatch) empty() bool {
 	return p.Name == nil && p.Emoji == nil && p.Role == nil && p.Primary == nil && p.Status == nil &&
 		p.Provider == nil && p.Model == nil && p.Thinking == nil &&
 		p.BGProvider == nil && p.BGModel == nil && p.BGThinking == nil &&
-		p.ModelGroup == nil && p.BGModelGroup == nil && p.PreferModel == nil && p.BGPreferModel == nil &&
+		p.ModelGroup == nil && p.BGModelGroup == nil && p.PreferModel == nil && p.BGPreferModel == nil && p.LegacyPrompt == nil &&
 		p.Runtime == nil && p.Host == nil && p.Repo == nil && p.RepoURL == nil &&
 		p.NotifyPolicy == nil && p.QuietHours == nil && p.MaxTurns == nil && p.OwnerMain == nil &&
 		len(p.Files) == 0 && len(p.DeleteFiles) == 0
@@ -126,6 +127,7 @@ func snapshotFromBot(b Bot, deleted bool, files map[string]string) BotSnapshot {
 		BGModelGroup:   b.BGModelGroup,
 		PreferModel:    b.PreferModel,
 		BGPreferModel:  b.BGPreferModel,
+		LegacyPrompt:   b.LegacyPrompt,
 		Runtime:        b.Runtime,
 		Host:           b.Host,
 		Repo:           b.Repo,
@@ -184,7 +186,7 @@ func loadBotAnyTx(ctx context.Context, tx pgx.Tx, account int64, botID string) (
 		&b.ID, &b.Account, &b.Slug, &b.Name, &b.Role, &b.Primary, &b.Template, &b.Status, &b.Provider, &b.Model,
 		&b.Thinking, &b.BGProvider, &b.BGModel, &b.BGThinking, &b.Runtime, &b.Host, &b.Repo, &b.RepoURL,
 		&b.NotifyPolicy, &quiet, &b.CreatedBy, &b.CreatedByAgentTokenID, &b.CreatedAt, &b.UpdatedAt, &b.DefaultThreadID, &b.Emoji,
-		&b.ModelGroupID, &b.ModelGroup, &b.BGModelGroupID, &b.BGModelGroup, &b.MaxTurns, &b.PreferModel, &b.BGPreferModel, &b.OwnerMain, &b.BackgroundThreadID, &deleted)
+		&b.ModelGroupID, &b.ModelGroup, &b.BGModelGroupID, &b.BGModelGroup, &b.MaxTurns, &b.PreferModel, &b.BGPreferModel, &b.LegacyPrompt, &b.OwnerMain, &b.BackgroundThreadID, &deleted)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Bot{}, false, ErrNotFound
 	}
@@ -272,7 +274,7 @@ func (s *Store) PrepareProposalTx(ctx context.Context, tx pgx.Tx, account int64,
 		b := Bot{Account: account, Slug: slug, Name: spec.Name, Emoji: spec.Emoji, Role: spec.Role, Primary: spec.Primary, Template: tmpl, Status: StatusActive,
 			Provider: spec.Provider, Model: spec.Model, Thinking: spec.Thinking, BGProvider: spec.BGProvider, BGModel: spec.BGModel,
 			BGThinking: spec.BGThinking, Runtime: strings.TrimSpace(spec.Runtime), Host: spec.Host, Repo: spec.Repo, RepoURL: spec.RepoURL,
-			NotifyPolicy: strings.TrimSpace(spec.NotifyPolicy), PreferModel: spec.PreferModel, BGPreferModel: spec.BGPreferModel}
+			NotifyPolicy: strings.TrimSpace(spec.NotifyPolicy), PreferModel: spec.PreferModel, BGPreferModel: spec.BGPreferModel, LegacyPrompt: spec.LegacyPrompt}
 		if b.Runtime == "" {
 			b.Runtime = RuntimePaseo
 		}
@@ -402,6 +404,9 @@ func (s *Store) PrepareProposalTx(ctx context.Context, tx pgx.Tx, account int64,
 		if p.Primary != nil {
 			next.Primary = *p.Primary
 		}
+		if p.LegacyPrompt != nil {
+			next.LegacyPrompt = *p.LegacyPrompt
+		}
 		if p.MaxTurns != nil {
 			next.MaxTurns = *p.MaxTurns
 		}
@@ -520,7 +525,7 @@ func saveSnapshot(ctx context.Context, tx pgx.Tx, id string, s BotSnapshot, now 
 		Model: s.Model, Thinking: s.Thinking, BGProvider: s.BGProvider, BGModel: s.BGModel, BGThinking: s.BGThinking, Runtime: s.Runtime,
 		Host: s.Host, Repo: s.Repo, RepoURL: s.RepoURL, NotifyPolicy: s.NotifyPolicy, QuietHours: quietJSON, Emoji: s.Emoji,
 		ModelGroupID: s.ModelGroupID, BGModelGroupID: s.BGModelGroupID, MaxTurns: s.MaxTurns, OwnerMain: s.OwnerMain,
-		PreferModel: s.PreferModel, BGPreferModel: s.BGPreferModel}, now)
+		PreferModel: s.PreferModel, BGPreferModel: s.BGPreferModel, LegacyPrompt: s.LegacyPrompt}, now)
 }
 
 // ApplyProposalTx applies an approved bot_create, bot_update or bot_delete proposal atomically.
@@ -545,14 +550,14 @@ func (s *Store) ApplyProposalTx(ctx context.Context, tx pgx.Tx, account int64, a
 		var id string
 		err := tx.QueryRow(ctx, `INSERT INTO bots (account_id, slug, name, role, is_primary, template, status, provider, model, thinking,
 				bg_provider, bg_model, bg_thinking, runtime, host, repo, repo_url, notify_policy, quiet_hours,
-				created_by, created_at, updated_at, emoji, model_group_id, bg_model_group_id, prefer_model, bg_prefer_model)
+				created_by, created_at, updated_at, emoji, model_group_id, bg_model_group_id, prefer_model, bg_prefer_model, legacy_prompt)
 			VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $20, $21,
-				nullif($22, '')::uuid, nullif($23, '')::uuid, $24, $25)
+				nullif($22, '')::uuid, nullif($23, '')::uuid, $24, $25, $26)
 			RETURNING id::text`,
 			account, proposed.Slug, proposed.Name, proposed.Role, proposed.Primary, tmpl,
 			proposed.Provider, proposed.Model, proposed.Thinking, proposed.BGProvider, proposed.BGModel, proposed.BGThinking,
 			proposed.Runtime, proposed.Host, proposed.Repo, proposed.RepoURL, proposed.NotifyPolicy, quietJSON,
-			actorName, now, proposed.Emoji, proposed.ModelGroupID, proposed.BGModelGroupID, proposed.PreferModel, proposed.BGPreferModel).Scan(&id)
+			actorName, now, proposed.Emoji, proposed.ModelGroupID, proposed.BGModelGroupID, proposed.PreferModel, proposed.BGPreferModel, proposed.LegacyPrompt).Scan(&id)
 		switch {
 		case isUnique(err, "bots_account_slug"):
 			return "", nil, false, toWorkflowErr(conflict("this account already has a bot named %s", proposed.Slug))

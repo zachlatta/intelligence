@@ -26,13 +26,18 @@ Bots are persistent AI teammates with their own files, threads, turns and routin
 Read (this host's key, through /api/sql):
   intelligence bot ls
   intelligence bot show <slug|id>
+  intelligence bot owner-rules get [--json]      the owner's standing rules, which every bot follows
+
+Change the owner's standing rules, as the owner only (no agent token or host key may; /bots, Standing rules, does it too).
+The file holds the value of the intelligence_session cookie of a signed-in browser (or set INTELLIGENCE_SESSION_COOKIE):
+  intelligence bot owner-rules set --content <text>|@<file>|- [--expect <sha256>|new] --session-file <path>
 
 Change, as an agent with an agent approval token (INTELLIGENCE_AGENT_TOKEN, --token-file <path>,
 --token <request id>, or the only saved one; intelligence agent-token request ... --actions create,input):
   intelligence bot create --slug <slug> --name <name>
       (--model-group <group> | --provider <p> --model <m> [--thinking <t>])
       [--bg-model-group <group> | --bg-provider <p> --bg-model <m> [--bg-thinking <t>]]
-      [--prefer-model] [--bg-prefer-model]
+      [--prefer-model] [--bg-prefer-model] [--legacy-prompt]
       [--emoji <emoji>] [--role <text>] [--primary=true|false] [--template blank|chief-of-staff|monitor]
       [--runtime paseo|container] [--host <host>] [--repo <path>] [--repo-url <host/owner/name>]
       [--notify-policy all|important|urgent_only|none]                               (needs create; primary also needs bot_edit)
@@ -43,7 +48,7 @@ Change, as an agent with an agent approval token (INTELLIGENCE_AGENT_TOKEN, --to
   intelligence bot update <bot> [--name <name>] [--emoji <emoji>] [--role <text>] [--primary=true|false]
       [--status active|paused] [--model-group <group>] [--bg-model-group <group>]
       [--provider <p>] [--model <m>] [--thinking <t>] [--bg-provider <p>] [--bg-model <m>] [--bg-thinking <t>]
-      [--prefer-model[=false]] [--bg-prefer-model[=false]]
+      [--prefer-model[=false]] [--bg-prefer-model[=false]] [--legacy-prompt[=false]]
       [--runtime paseo|container] [--host <host>] [--repo <path>] [--repo-url <host/owner/name>]
       [--notify-policy all|important|urgent_only|none] [--max-turns <n>] [--owner-main[=false]]   (needs bot_edit)
       --max-turns lets it run that many turns at once (1 to 20), one place always kept for chat, so it chats
@@ -51,6 +56,7 @@ Change, as an agent with an agent approval token (INTELLIGENCE_AGENT_TOKEN, --to
       --owner-main makes its main chat only the owner and the bot: messages from other bots and agents, goals
       and routines go to its one background thread, and reach the owner only as posts with a reason (notify).
       --owner-main=false turns it off again; nothing is lost.
+      --legacy-prompt keeps it on the previous prompt text, without the owner's standing rules.
   intelligence bot delete <bot>                                                        (needs bot_delete)
   intelligence bot message <bot> --text <text>|@<file>|- [--thread <id>] [--urgent] [--no-answer]   (needs launch or input)
       From one bot to another, the answer comes back to the thread that asked by itself, once: --no-answer
@@ -179,7 +185,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		return 2
 	}
 	if len(args) == 0 {
-		return usage(errors.New("want ls, show, create, update, delete, propose, message, file, routine, reply, quiet, notify, done, fail, session or runs"))
+		return usage(errors.New("want ls, show, create, update, delete, propose, message, owner-rules, file, routine, reply, quiet, notify, done, fail, session or runs"))
 	}
 	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
 		fmt.Fprintln(stdout, BotCLIUsage)
@@ -195,7 +201,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	}
 	c := agentTokenClient{ctx: ctx, getenv: getenv, stdout: stdout, stderr: stderr, client: client, sleep: time.Sleep}
 	sub := ""
-	if (cmd == "file" || cmd == "routine" || cmd == "goal" || cmd == "session" || cmd == "runs" || cmd == "proposals" || cmd == "propose") && len(rest) > 0 {
+	if (cmd == "file" || cmd == "routine" || cmd == "goal" || cmd == "session" || cmd == "runs" || cmd == "proposals" || cmd == "propose" || cmd == "owner-rules") && len(rest) > 0 {
 		sub, rest = rest[0], rest[1:]
 	}
 	fs := flag.NewFlagSet("intelligence bot "+cmd, flag.ContinueOnError)
@@ -217,12 +223,13 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	noAnswer, urgent := fs.Bool("no-answer", false, ""), fs.Bool("urgent", false, "")
 	about, asked, passOn := str("about"), fs.Int64("asked", 0, ""), str("pass-on")
 	preferModel, bgPreferModel := fs.Bool("prefer-model", false, ""), fs.Bool("bg-prefer-model", false, "")
+	legacyPrompt := fs.Bool("legacy-prompt", false, "")
 	setBools := func(to map[string]any, visited map[string]bool) {
 		for flagName, f := range map[string]struct {
 			key string
 			val *bool
 		}{"primary": {"primary", primary}, "prefer-model": {"preferModel", preferModel}, "bg-prefer-model": {"bgPreferModel", bgPreferModel},
-			"owner-main": {"ownerMain", ownerMain}} {
+			"owner-main": {"ownerMain", ownerMain}, "legacy-prompt": {"legacyPrompt", legacyPrompt}} {
 			if visited[flagName] {
 				to[f.key] = *f.val
 			}
@@ -256,6 +263,8 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	madeProgress := fs.Bool("made-progress", true, "")
 	asGoal := fs.Bool("as-goal", false, "")
 	preempt := fs.Bool("preempt", false, "")
+	jsonOut := fs.Bool("json", false, "")
+	sessionFile := str("session-file")
 	pos, err := botFlags(fs, rest)
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -394,6 +403,29 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 			return usage(err)
 		}
 		return withToken(http.MethodDelete, "/api/bots/"+ref, nil)
+	case "owner-rules":
+		switch sub {
+		case "get":
+			token := "" // this host's key
+			if *tokenFile != "" || *tokenID != "" {
+				if token, err = tok(); err != nil {
+					fmt.Fprintln(stderr, err)
+					return 1
+				}
+			}
+			return c.ownerRulesGet(token, *jsonOut)
+		case "set":
+			if !visited["content"] {
+				return usage(errors.New("owner-rules set needs --content <text>|@<file>|-"))
+			}
+			text, err := readText("--content", *content)
+			if err != nil {
+				return usage(err)
+			}
+			return c.ownerRulesSet(*sessionFile, text, *expect)
+		default:
+			return usage(fmt.Errorf("owner-rules %q: want get or set", sub))
+		}
 	case "propose":
 		sum, err := readText("--summary", *summary)
 		if err != nil || strings.TrimSpace(sum) == "" {

@@ -208,7 +208,7 @@ export function cadenceText(r: Pick<RoutineRow, "cron" | "everySeconds" | "runAt
 export function settingsQuery(botId: string): string {
   return `SELECT name, emoji, role, is_primary, coalesce(model_group_id::text, ''), coalesce(bg_model_group_id::text, ''), provider, model, thinking,
 bg_provider, bg_model, bg_thinking, runtime, host, notify_policy, coalesce(quiet_hours->>'start', ''), coalesce(quiet_hours->>'end', ''),
-coalesce(quiet_hours->>'tz', ''), repo, repo_url, prefer_model, bg_prefer_model, owner_main FROM bot_status WHERE id = ${sqlLiteral(botId)}::uuid`;
+coalesce(quiet_hours->>'tz', ''), repo, repo_url, prefer_model, bg_prefer_model, owner_main, legacy_prompt FROM bot_status WHERE id = ${sqlLiteral(botId)}::uuid`;
 }
 
 // What the bot forms offer.

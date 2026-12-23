@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -23,8 +24,9 @@ const (
 	botLanesDir       = "threads"
 	botSharedLink     = "shared" // in a lane's folder: the bot's main folder
 	botLaneLabel      = "intelligence.bot-lane"
-	botAgentTurns     = ".turns"      // <agent id>: the turn that agent serves, for `intelligence bot`
-	botFilesNote      = ".files.json" // {path: sha256} of the bot files last written there
+	botAgentTurns     = ".turns"            // <agent id>: the turn that agent serves, for `intelligence bot`
+	botFilesNote      = ".files.json"       // {path: sha256} of the bot files last written there
+	botSkillNote      = ".skill-files.json" // the companion skill files the server has had (noteSkillFiles)
 	botAgentTurnsKept = 7 * 24 * time.Hour
 )
 
@@ -186,6 +188,15 @@ func (w *Watcher) refreshBotDir(dir string, a BotGateRunArgs) error {
 	if err := linkShared(dir); err != nil {
 		return err
 	}
+	skillFiles := slices.Collect(maps.Keys(notedSkillFiles(dir)))
+	for _, f := range a.Files {
+		if skillCompanion(f.Path) {
+			skillFiles = append(skillFiles, f.Path)
+		}
+	}
+	if err := noteSkillFiles(dir, skillFiles); err != nil {
+		return err
+	}
 	return writeFilesNote(dir, a.Files)
 }
 
@@ -228,11 +239,62 @@ func sharedLevels(main string) []string {
 	out := []string{"", "memory", "pages", "state", BotSkillsDir}
 	es, _ := os.ReadDir(filepath.Join(main, BotSkillsDir))
 	for _, e := range es {
-		if e.IsDir() && BotFilePath(e.Name()) == nil {
-			out = append(out, BotSkillsDir+"/"+e.Name())
+		skill := BotSkillsDir + "/" + e.Name()
+		if !e.IsDir() || !skillDir(skill) {
+			continue
+		}
+		out = append(out, skill)
+		sub, _ := os.ReadDir(filepath.Join(main, BotSkillsDir, e.Name()))
+		for _, s := range sub {
+			if rel := skill + "/" + s.Name(); s.IsDir() && skillDir(rel) {
+				out = append(out, rel)
+			}
 		}
 	}
 	return out
+}
+
+// skillDir reports whether rel is a skill's directory, or one directly in it: those hold bot files.
+func skillDir(rel string) bool {
+	n := strings.Count(rel, "/")
+	return (n == 1 || n == 2) && strings.HasPrefix(rel, BotSkillsDir+"/") && BotFilePath(rel) == nil
+}
+
+// skillCompanion reports whether rel is at the path of a text file beside a skill's SKILL.md.
+func skillCompanion(rel string) bool {
+	kind, _ := BotWorkspaceKind(rel)
+	return kind == "skill" && (strings.Count(rel, "/") != 2 || !strings.HasSuffix(rel, "/SKILL.md"))
+}
+
+// notedSkillFiles are the companion skill files of dir the server has had.
+func notedSkillFiles(dir string) map[string]bool {
+	var paths []string
+	if b, err := os.ReadFile(filepath.Join(dir, botSkillNote)); err == nil {
+		_ = json.Unmarshal(b, &paths) // unreadable: every file is kept, and collected again
+	}
+	noted := map[string]bool{}
+	for _, p := range paths {
+		noted[p] = true
+	}
+	return noted
+}
+
+// noteSkillFiles records which companion skill files of dir the server has had. A host kept them to
+// itself before they were synced, and still does a binary or a large one: only one noted here is
+// removed when a turn does not send it (materializeBotFiles).
+func noteSkillFiles(dir string, paths []string) error {
+	if len(paths) == 0 {
+		if err := os.Remove(filepath.Join(dir, botSkillNote)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	slices.Sort(paths)
+	b, err := json.Marshal(slices.Compact(paths))
+	if err != nil {
+		return err
+	}
+	return writeBotFile(dir, botSkillNote, string(b))
 }
 
 // notShared reports whether the entry at rel of the bot's main folder is its own there: its bot files
@@ -241,7 +303,7 @@ func notShared(rel string) bool {
 	if _, ok := BotWorkspaceKind(rel); ok {
 		return true
 	}
-	return slices.Contains([]string{"memory", "pages", "state", BotSkillsDir, botLanesDir, botTurnFile, botAgentTurns, botFilesNote, ".git", ".factory-scratch"}, rel) ||
+	return slices.Contains([]string{"memory", "pages", "state", BotSkillsDir, botLanesDir, botTurnFile, botAgentTurns, botFilesNote, botSkillNote, ".git", ".factory-scratch"}, rel) ||
 		slices.Contains(BotInstructionShadows, rel) || strings.HasPrefix(filepath.Base(rel), ".write-")
 }
 
@@ -259,6 +321,7 @@ func linkShared(lane string) error {
 	if err := link(main, botSharedLink); err != nil {
 		return err
 	}
+	synced := notedSkillFiles(main)
 	for _, level := range sharedLevels(main) {
 		st, err := os.Lstat(filepath.Join(main, filepath.FromSlash(level)))
 		if err != nil || !st.IsDir() {
@@ -270,7 +333,10 @@ func linkShared(lane string) error {
 		}
 		for _, e := range es {
 			rel := strings.TrimPrefix(level+"/"+e.Name(), "/")
-			if notShared(rel) || level == BotSkillsDir && e.IsDir() && BotFilePath(rel) == nil {
+			// A companion skill file the server never had is the main folder's alone: not collected yet, or
+			// one that cannot be (a binary). One it had is sent with the turn, or was deleted.
+			hostOnly := skillCompanion(rel) && !synced[rel]
+			if e.IsDir() && skillDir(rel) || notShared(rel) && !hostOnly {
 				continue
 			}
 			full, err := safeBotPath(lane, rel) // makes the directories on the way

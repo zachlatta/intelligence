@@ -275,7 +275,8 @@ func BotFilePath(p string) error {
 }
 
 // BotWorkspaceKind is the kind of a workspace file the host syncs back (SOUL.md, AGENTS.md,
-// USER.md, MEMORY.md, memory/*.md, each skill's SKILL.md (BotSkillPath), pages/*.md, state/*.json), or false.
+// USER.md, MEMORY.md, memory/*.md, each skill's SKILL.md and companion text files under
+// its skill directory up to one subdirectory deep, pages/*.md, state/*.json), or false.
 func BotWorkspaceKind(p string) (string, bool) {
 	switch p {
 	case "SOUL.md":
@@ -294,7 +295,7 @@ func BotWorkspaceKind(p string) (string, bool) {
 	switch {
 	case len(segs) == 2 && segs[0] == "memory" && strings.HasSuffix(segs[1], ".md"):
 		return "memory", true
-	case len(segs) == 3 && segs[0] == BotSkillsDir && segs[2] == "SKILL.md":
+	case (len(segs) == 3 || len(segs) == 4) && segs[0] == BotSkillsDir:
 		return "skill", true
 	case len(segs) == 2 && segs[0] == "pages" && strings.HasSuffix(segs[1], ".md"):
 		return "page", true
@@ -679,7 +680,7 @@ func safeBotPath(dir, rel string) (string, error) {
 	return full, nil
 }
 
-// writeBotFile writes content at rel in dir (0600) through a temporary file, so a reader never
+// writeBotFile writes content at rel in dir (0600, a skill's script 0700) through a temporary file, so a reader never
 // sees half of it.
 func writeBotFile(dir, rel, content string) error {
 	full, err := safeBotPath(dir, rel)
@@ -699,7 +700,11 @@ func writeBotFile(dir, rel, content string) error {
 		werr = cerr
 	}
 	if werr == nil {
-		werr = os.Chmod(tmp.Name(), 0o600)
+		mode := fs.FileMode(0o600)
+		if strings.HasPrefix(content, "#!") && skillCompanion(rel) { // a skill's script, run by its path
+			mode = 0o700
+		}
+		werr = os.Chmod(tmp.Name(), mode)
 	}
 	if werr == nil {
 		werr = os.Rename(tmp.Name(), full)
@@ -719,9 +724,11 @@ var BotInstructionShadows = []string{"CLAUDE.md", "CLAUDE.local.md", "AGENTS.ove
 
 // materializeBotFiles makes dir's workspace files exactly files: each is written, and a workspace
 // file (BotWorkspaceKind) or instruction shadow (BotInstructionShadows) the turn did not send is
-// removed. Anything else there stays.
+// removed. Anything else there stays, a companion skill file the server never had (noteSkillFiles)
+// included.
 func materializeBotFiles(dir string, files []BotFile) error {
 	want := map[string]bool{}
+	var skillFiles []string
 	for _, f := range files {
 		if err := BotFilePath(f.Path); err != nil {
 			return err
@@ -730,6 +737,9 @@ func materializeBotFiles(dir string, files []BotFile) error {
 			return err
 		}
 		want[f.Path] = true
+		if skillCompanion(f.Path) {
+			skillFiles = append(skillFiles, f.Path)
+		}
 	}
 	for _, name := range BotInstructionShadows {
 		st, err := os.Lstat(filepath.Join(dir, name))
@@ -743,12 +753,16 @@ func materializeBotFiles(dir string, files []BotFile) error {
 			return err
 		}
 	}
-	return walkBotWorkspace(dir, func(rel string, d fs.DirEntry) error {
-		if want[rel] || !d.Type().IsRegular() {
+	synced := notedSkillFiles(dir)
+	if err := walkBotWorkspace(dir, func(rel string, d fs.DirEntry) error {
+		if want[rel] || !d.Type().IsRegular() || skillCompanion(rel) && !synced[rel] {
 			return nil
 		}
 		return os.Remove(filepath.Join(dir, filepath.FromSlash(rel)))
-	})
+	}); err != nil {
+		return err
+	}
+	return noteSkillFiles(dir, skillFiles)
 }
 
 // walkBotWorkspace calls fn for each entry at a workspace file's path (BotWorkspaceKind) in dir,
@@ -774,7 +788,7 @@ func walkBotWorkspace(dir string, fn func(rel string, d fs.DirEntry) error) erro
 			switch {
 			case len(segs) == 1 && slices.Contains([]string{"memory", BotSkillsDir, "pages", "state"}, rel):
 				return nil
-			case len(segs) == 2 && segs[0] == BotSkillsDir && BotFilePath(rel) == nil:
+			case skillDir(rel):
 				return nil
 			}
 			return filepath.SkipDir
@@ -799,6 +813,9 @@ func collectBotWorkspace(dir string, base map[string]string) (BotFilesResult, er
 	err := walkBotWorkspace(dir, func(rel string, d fs.DirEntry) error {
 		present[rel] = true
 		if d.Type()&fs.ModeSymlink != 0 {
+			if to, err := os.Readlink(filepath.Join(dir, filepath.FromSlash(rel))); err == nil && to == filepath.Join(filepath.Dir(filepath.Dir(dir)), filepath.FromSlash(rel)) {
+				return nil // linkShared's: the main folder's file
+			}
 			r.Skipped = append(r.Skipped, rel+": a symlink")
 			return nil
 		}
@@ -851,6 +868,16 @@ func collectBotWorkspace(dir string, base map[string]string) (BotFilesResult, er
 	}
 	slices.Sort(r.Deleted)
 	slices.SortFunc(r.Changed, func(a, b BotFileChange) int { return strings.Compare(a.Path, b.Path) })
+	skillFiles := slices.Collect(maps.Keys(notedSkillFiles(dir)))
+	noted := len(skillFiles)
+	for _, c := range r.Changed {
+		if skillCompanion(c.Path) {
+			skillFiles = append(skillFiles, c.Path)
+		}
+	}
+	if len(skillFiles) > noted {
+		return r, noteSkillFiles(dir, skillFiles)
+	}
 	return r, nil
 }
 

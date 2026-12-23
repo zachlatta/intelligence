@@ -236,8 +236,13 @@ func TestALaneSeesTheBotsScratch(t *testing.T) {
 	main := filepath.Join(w.BotsDir, testBotID)
 	lane := filepath.Join(main, "threads", testLane)
 	for p, c := range map[string]string{"check.sh": "echo ok", "data/list.txt": "data", BotSkillsDir + "/triage/run.py": "run", BotSkillPath("triage"): "main's",
+		BotSkillsDir + "/triage/scripts/logo.png": "\x89PNG\x00", BotSkillsDir + "/triage/scripts/deep/data.txt": "deep", BotSkillsDir + "/triage/gone.md": "deleted on the server",
 		"MEMORY.md": "main's", "memory/2026-12-01.md": "main's", "CLAUDE.md": "main's", ".turn": testTurnID, "conflicts/a.md": "stale"} {
 		writeBot(t, c, main, p)
+	}
+	// The server had gone.md once: what is left of it in the main folder is not the lane's to see.
+	if err := noteSkillFiles(main, []string{BotSkillsDir + "/triage/gone.md"}); err != nil {
+		t.Fatal(err)
 	}
 	start := func(turn string, files map[string]string) {
 		t.Helper()
@@ -245,17 +250,23 @@ func TestALaneSeesTheBotsScratch(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	start(testLaneTurn, map[string]string{BotSkillPath("triage"): "Triage."})
-	for p, want := range map[string]string{"check.sh": "echo ok", "data/list.txt": "data", BotSkillsDir + "/triage/run.py": "run", BotSkillPath("triage"): "Triage.",
+	start(testLaneTurn, map[string]string{BotSkillPath("triage"): "Triage.", BotSkillsDir + "/triage/scripts/helper.sh": "#!/bin/sh\necho lane\n"})
+	for p, want := range map[string]string{"check.sh": "echo ok", "data/list.txt": "data", BotSkillPath("triage"): "Triage.",
+		BotSkillsDir + "/triage/scripts/helper.sh": "#!/bin/sh\necho lane\n", BotSkillsDir + "/triage/run.py": "run",
+		BotSkillsDir + "/triage/scripts/logo.png": "\x89PNG\x00", BotSkillsDir + "/triage/scripts/deep/data.txt": "deep",
 		"shared/check.sh": "echo ok", ".turn": testLaneTurn + "\n"} {
 		if got := readBot(t, lane, p); got != want {
 			t.Errorf("%s = %q, want %q", p, got, want)
 		}
 	}
-	for _, p := range []string{"MEMORY.md", "memory/2026-12-01.md", "CLAUDE.md", "threads"} {
+	for _, p := range []string{"MEMORY.md", "memory/2026-12-01.md", "CLAUDE.md", "threads", BotSkillsDir + "/triage/gone.md"} {
 		if _, err := os.Lstat(filepath.Join(lane, p)); !os.IsNotExist(err) {
 			t.Errorf("the lane has the main folder's %s (%v)", p, err)
 		}
+	}
+	// Verify the skill scripts subdirectory in the lane is a real directory, never a symlink to main.
+	if st, err := os.Lstat(filepath.Join(lane, BotSkillsDir, "triage", "scripts")); err != nil || st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+		t.Errorf("lane skill scripts subdir stat = %v (%v), want real directory", st, err)
 	}
 	// A bot file at a linked path replaces the link, and never writes through it.
 	start(testLaneTurn2, map[string]string{"conflicts/a.md": "new", "shared/notes.md": "mine", "check.sh": "echo new"})

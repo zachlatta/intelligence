@@ -4,7 +4,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { APIError, fetchJSON, querySQLRows } from "../api/client";
 import type { BotFileRequest, BotRosterRow } from "../api/types.gen";
-import { fileQuery, highlightSegments, newFileContent, newFilePath, revisionsQuery, searchQuery } from "../bots/logic";
+import { fileQuery, highlightSegments, newFileContent, newFilePath, revisionsQuery, searchQuery, SKILLS_DIR } from "../bots/logic";
 import { Engine } from "./engine";
 import { Settings } from "./forms";
 import { GoalsTab } from "./goals";
@@ -14,6 +14,8 @@ import { cx, Dialog, IconButton, Link, Time, useApp, useEngine } from "./ui";
 import { filesQuery, groupFiles, opening, originLabel, pageName, refresh, routinesQuery, useQuery, type FileRow } from "./workspace_data";
 
 const NAMES: Record<Tab, string> = { goals: "Goals", pages: "Pages", memory: "Memory", skills: "Skills", routines: "Routines", settings: "Settings" };
+const SKILL_SIZE_WARN_BYTES = 16 * 1024;
+const SKILL_MD_RE = new RegExp(`^${SKILLS_DIR}/[^/]+/SKILL\\.md$`);
 
 const showTab = (el: HTMLElement | null): void => el?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
 
@@ -105,9 +107,15 @@ function Files({ bot, tab, open }: { bot: BotRosterRow; tab: Tab; open: (path: s
     );
   }
   if (tab === "skills") {
+    const oversized = files.skills.filter((f) => SKILL_MD_RE.test(f.path) && f.size > SKILL_SIZE_WARN_BYTES);
     return (
       <div className="flex flex-col gap-3">
-        <p className="meta">These are this bot's own skills (a <span className="mono">SKILL.md</span> each). Fleet-wide skills live in PDW's shared skill library.</p>
+        <p className="meta">These are this bot's own skills (<span className="mono">SKILL.md</span> and companion text files under <span className="mono">{SKILLS_DIR}/&lt;name&gt;/</span>). Fleet-wide skills live in PDW's shared skill library.</p>
+        {oversized.length > 0 && (
+          <p role="note" data-skill-size-note className="rounded-lg border border-solid border-line bg-raised px-3 py-2 text-[13px] text-orange">
+            {oversized.map((f) => `${f.path} (${Math.ceil(f.size / 1024)} KiB)`).join(", ")} exceeds 16 KiB — consider moving detailed reference material into a companion file under <span className="mono">{SKILLS_DIR}/&lt;name&gt;/</span>.
+          </p>
+        )}
         <FileList files={files.skills} open={open} bot={bot} none="No skills of its own yet." />
         {add("skills", "skill name", "New skill")}
       </div>
@@ -133,7 +141,9 @@ function FileList({ files, bot, none, open }: { files: FileRow[]; bot: BotRoster
         return (
           <li key={f.path} className="flex flex-wrap items-center gap-x-2.5 border-0 border-b border-solid border-line py-1.5">
             {page ? <Link to={{ bot: Engine.refOf(bot), page }} className={name}>{f.path}</Link> : <button type="button" className={name} onClick={() => open(f.path)}>{f.path}</button>}
-            <span className="meta flex-1">{f.size} bytes · rev {f.revision} · {originLabel(f.origin)} · <Time at={f.updatedAt} /></span>
+            <span className="meta flex-1">
+              {f.size} bytes{SKILL_MD_RE.test(f.path) && f.size > SKILL_SIZE_WARN_BYTES && <span className="ml-1 text-orange font-medium">(&gt;16 KiB)</span>} · rev {f.revision} · {originLabel(f.origin)} · <Time at={f.updatedAt} />
+            </span>
             {page && <button type="button" className="btn sm" aria-label={`Edit ${f.path}`} onClick={() => open(f.path)}>Edit</button>}
           </li>
         );

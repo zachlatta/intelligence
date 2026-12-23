@@ -182,13 +182,16 @@ type Bot struct {
 	// PreferModel, with both a model group and a fixed Provider/Model, runs the fixed one whenever it
 	// can and the group only as its backup; false asks the group first. BGPreferModel is the same for
 	// background turns.
-	PreferModel   bool   `json:"preferModel"`
-	BGPreferModel bool   `json:"bgPreferModel"`
-	Runtime       string `json:"runtime"`
-	Host          string `json:"host"`
-	Repo          string `json:"repo"`
-	RepoURL       string `json:"repoUrl"`
-	NotifyPolicy  string `json:"notifyPolicy"`
+	PreferModel   bool `json:"preferModel"`
+	BGPreferModel bool `json:"bgPreferModel"`
+	// LegacyPrompt keeps a bot on the pre-two-tier prompt layout (bare skill paths, old skill rules)
+	// and omits account-level owner standing rules.
+	LegacyPrompt bool   `json:"legacyPrompt"`
+	Runtime      string `json:"runtime"`
+	Host         string `json:"host"`
+	Repo         string `json:"repo"`
+	RepoURL      string `json:"repoUrl"`
+	NotifyPolicy string `json:"notifyPolicy"`
 	// MaxTurns is how many of its turns run at once, one place always chat's; 0 for
 	// DefaultMaxTurns. 1 is one turn at a time, each in the bot's main folder.
 	MaxTurns int `json:"maxTurns"`
@@ -210,7 +213,7 @@ const botColumns = `b.id::text, b.account_id, b.slug, b.name, b.role, b.is_prima
 	coalesce((SELECT th.id::text FROM bot_threads th WHERE th.bot_id = b.id AND th.is_default), ''), b.emoji,
 	coalesce(b.model_group_id::text, ''), coalesce((SELECT g.name FROM model_groups g WHERE g.id = b.model_group_id), ''),
 	coalesce(b.bg_model_group_id::text, ''), coalesce((SELECT g.name FROM model_groups g WHERE g.id = b.bg_model_group_id), ''),
-	coalesce(b.max_turns, 0), b.prefer_model, b.bg_prefer_model, b.owner_main,
+	coalesce(b.max_turns, 0), b.prefer_model, b.bg_prefer_model, b.legacy_prompt, b.owner_main,
 	coalesce((SELECT th.id::text FROM bot_threads th WHERE th.bot_id = b.id AND th.is_background), '')`
 
 func scanBot(row pgx.Row) (Bot, error) {
@@ -219,7 +222,7 @@ func scanBot(row pgx.Row) (Bot, error) {
 	err := row.Scan(&b.ID, &b.Account, &b.Slug, &b.Name, &b.Role, &b.Primary, &b.Template, &b.Status, &b.Provider, &b.Model,
 		&b.Thinking, &b.BGProvider, &b.BGModel, &b.BGThinking, &b.Runtime, &b.Host, &b.Repo, &b.RepoURL,
 		&b.NotifyPolicy, &quiet, &b.CreatedBy, &b.CreatedByAgentTokenID, &b.CreatedAt, &b.UpdatedAt, &b.DefaultThreadID, &b.Emoji,
-		&b.ModelGroupID, &b.ModelGroup, &b.BGModelGroupID, &b.BGModelGroup, &b.MaxTurns, &b.PreferModel, &b.BGPreferModel, &b.OwnerMain, &b.BackgroundThreadID)
+		&b.ModelGroupID, &b.ModelGroup, &b.BGModelGroupID, &b.BGModelGroup, &b.MaxTurns, &b.PreferModel, &b.BGPreferModel, &b.LegacyPrompt, &b.OwnerMain, &b.BackgroundThreadID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return b, ErrNotFound
 	}
@@ -298,6 +301,7 @@ type Spec struct {
 	BGModelGroup  string            `json:"bgModelGroup"`
 	PreferModel   bool              `json:"preferModel"`
 	BGPreferModel bool              `json:"bgPreferModel"`
+	LegacyPrompt  bool              `json:"legacyPrompt"`
 	Runtime       string            `json:"runtime"`
 	Host          string            `json:"host"`
 	Repo          string            `json:"repo"`
@@ -324,6 +328,7 @@ type Patch struct {
 	BGModelGroup  *string     `json:"bgModelGroup"` // the same for background turns
 	PreferModel   *bool       `json:"preferModel"`  // the fixed model first, the group its backup; without a group, false
 	BGPreferModel *bool       `json:"bgPreferModel"`
+	LegacyPrompt  *bool       `json:"legacyPrompt"`
 	Runtime       *string     `json:"runtime"`
 	Host          *string     `json:"host"`
 	Repo          *string     `json:"repo"`
@@ -552,7 +557,7 @@ func (s *Store) Create(ctx context.Context, account int64, actor Actor, spec Spe
 	b := Bot{Account: account, Slug: slug, Name: spec.Name, Emoji: spec.Emoji, Role: spec.Role, Primary: spec.Primary, Template: tmpl, Status: StatusActive,
 		Provider: spec.Provider, Model: spec.Model, Thinking: spec.Thinking, BGProvider: spec.BGProvider, BGModel: spec.BGModel,
 		BGThinking: spec.BGThinking, Runtime: strings.TrimSpace(spec.Runtime), Host: spec.Host, Repo: spec.Repo, RepoURL: spec.RepoURL,
-		NotifyPolicy: strings.TrimSpace(spec.NotifyPolicy), PreferModel: spec.PreferModel, BGPreferModel: spec.BGPreferModel}
+		NotifyPolicy: strings.TrimSpace(spec.NotifyPolicy), PreferModel: spec.PreferModel, BGPreferModel: spec.BGPreferModel, LegacyPrompt: spec.LegacyPrompt}
 	if b.Runtime == "" {
 		b.Runtime = RuntimePaseo
 	}
@@ -608,13 +613,13 @@ func (s *Store) Create(ctx context.Context, account int64, actor Actor, spec Spe
 		var id string
 		err := tx.QueryRow(ctx, `INSERT INTO bots (account_id, slug, name, role, is_primary, template, status, provider, model, thinking,
 				bg_provider, bg_model, bg_thinking, runtime, host, repo, repo_url, notify_policy, quiet_hours,
-				created_by, created_by_agent_token_id, created_at, updated_at, emoji, model_group_id, bg_model_group_id, prefer_model, bg_prefer_model)
+				created_by, created_by_agent_token_id, created_at, updated_at, emoji, model_group_id, bg_model_group_id, prefer_model, bg_prefer_model, legacy_prompt)
 			VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $21, $22,
-				nullif($23, '')::uuid, nullif($24, '')::uuid, $25, $26)
+				nullif($23, '')::uuid, nullif($24, '')::uuid, $25, $26, $27)
 			RETURNING id::text`,
 			account, b.Slug, b.Name, b.Role, b.Primary, b.Template, b.Provider, b.Model, b.Thinking, b.BGProvider, b.BGModel,
 			b.BGThinking, b.Runtime, b.Host, b.Repo, b.RepoURL, b.NotifyPolicy, b.QuietHours, actor.Name, tokenRef, now, b.Emoji,
-			b.ModelGroupID, b.BGModelGroupID, b.PreferModel, b.BGPreferModel).Scan(&id)
+			b.ModelGroupID, b.BGModelGroupID, b.PreferModel, b.BGPreferModel, b.LegacyPrompt).Scan(&id)
 		switch {
 		case isUnique(err, "bots_account_slug"):
 			return conflict("this account already has a bot named %s", b.Slug)
@@ -663,7 +668,7 @@ func saveSettings(ctx context.Context, tx pgx.Tx, b Bot, now time.Time) error {
 			thinking = $8, bg_provider = $9, bg_model = $10, bg_thinking = $11, runtime = $12, host = $13, repo = $14,
 			repo_url = $15, notify_policy = $16, quiet_hours = $17, updated_at = $18, emoji = $19,
 			model_group_id = nullif($20, '')::uuid, bg_model_group_id = nullif($21, '')::uuid, max_turns = nullif($22, 0),
-			prefer_model = $23, bg_prefer_model = $24, owner_main = $25,
+			prefer_model = $23, bg_prefer_model = $24, owner_main = $25, legacy_prompt = $26,
 			model_changed_at = CASE WHEN (provider, model, thinking, coalesce(model_group_id::text, ''), prefer_model)
 				IS DISTINCT FROM ($6, $7, $8, $20, $23) THEN $18 ELSE model_changed_at END,
 			bg_model_changed_at = CASE WHEN (bg_provider, bg_model, bg_thinking, coalesce(bg_model_group_id::text, ''), bg_prefer_model)
@@ -671,7 +676,7 @@ func saveSettings(ctx context.Context, tx pgx.Tx, b Bot, now time.Time) error {
 		WHERE id = $1`,
 		b.ID, b.Name, b.Role, b.Primary, b.Status, b.Provider, b.Model, b.Thinking, b.BGProvider, b.BGModel, b.BGThinking,
 		b.Runtime, b.Host, b.Repo, b.RepoURL, b.NotifyPolicy, b.QuietHours, now, b.Emoji, b.ModelGroupID, b.BGModelGroupID, b.MaxTurns,
-		b.PreferModel, b.BGPreferModel, b.OwnerMain)
+		b.PreferModel, b.BGPreferModel, b.OwnerMain, b.LegacyPrompt)
 	if err != nil {
 		return err
 	}
@@ -710,6 +715,9 @@ func (s *Store) Update(ctx context.Context, account int64, actor Actor, ref stri
 		set(&b.NotifyPolicy, p.NotifyPolicy)
 		if p.Primary != nil {
 			b.Primary = *p.Primary
+		}
+		if p.LegacyPrompt != nil {
+			b.LegacyPrompt = *p.LegacyPrompt
 		}
 		if p.MaxTurns != nil {
 			b.MaxTurns = *p.MaxTurns

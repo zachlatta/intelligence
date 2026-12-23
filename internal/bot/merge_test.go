@@ -6,6 +6,8 @@ import (
 	"math/rand/v2"
 	"strings"
 	"testing"
+
+	"github.com/zachlatta/intelligence/internal/hostclient"
 )
 
 func TestMergeFile(t *testing.T) {
@@ -117,5 +119,23 @@ func TestOwnEditLosesNoLine(t *testing.T) {
 				t.Fatalf("%s: start %q, saved %q, folder %q: %q %v, want %q", p, start, wrote, folder, got, ok, want.String())
 			}
 		}
+	}
+}
+
+func TestMergeCompanionSkillFiles(t *testing.T) {
+	t.Parallel()
+	helperPath := hostclient.BotSkillsDir + "/triage/scripts/helper.sh"
+	cfgPath := hostclient.BotSkillsDir + "/triage/config.json"
+	merged, ok := mergeFile(helperPath, "line1\nline2\nline3\n", "line1-a\nline2\nline3\n", "line1\nline2\nline3-b\n")
+	if !ok || merged != "line1-a\nline2\nline3-b\n" {
+		t.Fatalf("merge companion script = (%q, %v), want merged lines", merged, ok)
+	}
+	mergedJSON, ok := mergeFile(cfgPath, `{"a":1,"b":2}`, `{"a":10,"b":2}`, `{"a":1,"b":20}`)
+	if !ok || !strings.Contains(mergedJSON, `"a": 10`) || !strings.Contains(mergedJSON, `"b": 20`) {
+		t.Fatalf("merge companion json = (%q, %v)", mergedJSON, ok)
+	}
+	cp := conflictPath("11111111-2222-3333-4444-555555555555", helperPath)
+	if _, err := CleanPath(cp); err != nil {
+		t.Fatalf("conflictPath %q invalid: %v", cp, err)
 	}
 }

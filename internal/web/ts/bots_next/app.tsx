@@ -7,11 +7,12 @@ import { NewBot } from "./forms";
 import { NeedsYou } from "./needsyou";
 import { Reader } from "./reader";
 import { Roster, Welcome } from "./roster";
+import { StandingRulesDialog } from "./standing_rules";
 import { cx, EngineContext, Link, useApp, useEngine } from "./ui";
 import { Workspace } from "./workspace";
 
 // The bundle's names are short ones: these are what an error report (guard.tsx) says it failed in.
-for (const [name, part] of Object.entries({ Layout, Roster, NeedsYou, ChatPane, Reader, Workspace, NewBot })) {
+for (const [name, part] of Object.entries({ Layout, Roster, NeedsYou, ChatPane, Reader, Workspace, NewBot, StandingRulesDialog })) {
   Object.defineProperty(part, "name", { value: name });
 }
 
@@ -45,6 +46,7 @@ function Layout(): ReactNode {
       </main>
       {bot && route.tab && !route.page && <Workspace key={bot.id} bot={bot} threadId={threadId} tab={route.tab} />}
       {route.creating && <NewBot onClose={() => engine.router.back({})} />}
+      {route.rules && <StandingRulesDialog onClose={() => engine.router.back({})} />}
       <Toast />
     </div>
   );

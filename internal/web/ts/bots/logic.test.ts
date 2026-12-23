@@ -167,4 +167,10 @@ describe("logic", () => {
     has(botPatch(form({ primary: true })), { primary: true });
     has(botPatch(form({ primary: false })), { primary: false });
   });
+
+  test("botPatch changes legacyPrompt only when the form has it", () => {
+    has(botPatch(form({ legacyPrompt: true })), { legacyPrompt: true });
+    has(botPatch(form({ legacyPrompt: false })), { legacyPrompt: false });
+    expect("legacyPrompt" in botPatch(form())).toBe(false);
+  });
 });

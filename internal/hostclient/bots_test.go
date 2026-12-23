@@ -432,6 +432,98 @@ func TestBotWorkspaceCollectReturnsChangedAllowedFiles(t *testing.T) {
 	}
 }
 
+func TestBotWorkspaceCollectCompanionSkillFiles(t *testing.T) {
+	t.Parallel()
+	w := &Watcher{BotsDir: t.TempDir()}
+	dir := filepath.Join(w.BotsDir, testBotID)
+	write := func(p, c string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, p)), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, p), []byte(c), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sk := func(rel string) string { return BotSkillsDir + "/triage/" + rel }
+	write(BotSkillPath("triage"), "---\nname: triage\n---\n# Triage\n")
+	write(sk("ref.md"), "reference notes")
+	write(sk("scripts/helper.sh"), "#!/bin/sh\necho ok\n")
+	write(sk("scripts/deep/ignored.txt"), "too deep")
+	write(sk(".hidden.md"), "hidden file")
+	write(sk(".hidden_dir/secret.md"), "hidden subdir")
+	write(sk("binary.dat"), "a\x00b")
+	write(sk("scripts/badutf8.bin"), "\xff\xfe")
+	if err := os.Symlink("/etc/hostname", filepath.Join(dir, BotSkillsDir, "triage", "link.md")); err != nil {
+		t.Fatal(err)
+	}
+	base := map[string]string{
+		sk("old.md"): sha256Hex("gone"),
+	}
+	args, _ := json.Marshal(BotWorkspaceCollectArgs{BotID: testBotID, TurnID: testTurnID, Base: base})
+	res, err := w.Execute(context.Background(), Command{ID: "c1", Kind: BotWorkspaceCollectKind, Args: args})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]BotFileChange{}
+	for _, c := range res.BotFiles.Changed {
+		got[c.Path] = c
+	}
+	want := []string{BotSkillPath("triage"), sk("ref.md"), sk("scripts/helper.sh")}
+	if len(got) != len(want) {
+		t.Fatalf("changed = %+v, want %v", res.BotFiles.Changed, want)
+	}
+	for _, p := range want {
+		if c, ok := got[p]; !ok || c.Kind != "skill" {
+			t.Errorf("%s = %+v, want kind skill", p, c)
+		}
+	}
+	if strings.Join(res.BotFiles.Deleted, ",") != sk("old.md") {
+		t.Errorf("deleted = %v, want [%s]", res.BotFiles.Deleted, sk("old.md"))
+	}
+	if len(res.BotFiles.Skipped) != 3 {
+		t.Errorf("skipped = %v, want 3 (binary.dat, badutf8.bin, link.md)", res.BotFiles.Skipped)
+	}
+}
+
+// Companion files a host had before they were synced, and those that never can be (a binary), outlive
+// a turn that does not send them; one the server had and dropped is removed.
+func TestBotSkillFilesOutliveATurnThatDoesNotKnowThem(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	sk := func(rel string) string { return BotSkillsDir + "/triage/" + rel }
+	for p, c := range map[string]string{sk("ref.md"): "mine", sk("scripts/run.sh"): "#!/bin/sh\n", sk("logo.png"): "\x89PNG\x00", BotSkillPath("stale"): "gone"} {
+		writeBot(t, c, dir, p)
+	}
+	has := func(p string) bool {
+		t.Helper()
+		_, err := os.Stat(filepath.Join(dir, p))
+		return err == nil
+	}
+	skill := BotFile{Path: BotSkillPath("triage"), Content: "Triage."}
+	if err := materializeBotFiles(dir, []BotFile{skill}); err != nil {
+		t.Fatal(err)
+	}
+	if !has(sk("ref.md")) || !has(sk("scripts/run.sh")) || !has(sk("logo.png")) || has(BotSkillPath("stale")) {
+		t.Fatalf("ref.md %v, run.sh %v, logo.png %v kept and the stale SKILL.md %v; want all but the last",
+			has(sk("ref.md")), has(sk("scripts/run.sh")), has(sk("logo.png")), has(BotSkillPath("stale")))
+	}
+	r, err := collectBotWorkspace(dir, map[string]string{skill.Path: sha256Hex(skill.Content)})
+	if err != nil || len(r.Changed) != 2 || r.Changed[0].Path != sk("ref.md") || r.Changed[1].Path != sk("scripts/run.sh") {
+		t.Fatalf("collect = %+v (%v), want ref.md and scripts/run.sh", r, err)
+	}
+	// The server has both now, then ref.md is deleted there.
+	if err := materializeBotFiles(dir, []BotFile{skill, {Path: sk("scripts/run.sh"), Content: "#!/bin/sh\necho new\n"}}); err != nil {
+		t.Fatal(err)
+	}
+	if has(sk("ref.md")) || !has(sk("logo.png")) {
+		t.Errorf("ref.md %v, logo.png %v; want the deleted file gone and the binary kept", has(sk("ref.md")), has(sk("logo.png")))
+	}
+	if st, err := os.Stat(filepath.Join(dir, sk("scripts/run.sh"))); err != nil || st.Mode().Perm() != 0o700 {
+		t.Errorf("run.sh = %v (%v), want it executable by the bot", st, err)
+	}
+}
+
 func TestBotGateRunDecidesWithoutAnAgent(t *testing.T) {
 	t.Parallel()
 	w := &Watcher{BotsDir: t.TempDir()}

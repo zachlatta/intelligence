@@ -105,6 +105,7 @@ export function Roster({ shown }: { shown: boolean }): ReactNode {
           }} placeholder="Search" aria-label="Search bots" autoComplete="off"
             className="h-full min-w-0 flex-1 border-0 bg-transparent p-0 text-[14.5px] text-fg shadow-none" />
         </label>
+        <IconButton icon="page" label="Standing rules" disabled={offline} title={offline ? "Unavailable offline" : "Standing rules (all bots)"} className="bg-raised" onClick={() => engine.router.go({ rules: true })} />
         <IconButton icon="plus" label="New bot" disabled={offline} title={offline ? "Unavailable offline" : "New bot"} className="bg-raised" onClick={() => engine.router.go({ creating: true })} />
       </div>
       {offline && (

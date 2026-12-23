@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -15,12 +16,15 @@ import (
 
 // Prompt budgets, in characters: a file longer than its budget is cut, with a note to read it whole.
 const (
-	identityFileBudget = 4000  // SOUL.md, AGENTS.md, USER.md each
-	memoryFileBudget   = 12000 // MEMORY.md
-	indexEntries       = 40    // skills and pages listed
-	recentMemoryFiles  = 7     // memory/*.md listed, newest first
-	messageBudget      = 16000 // the new messages of a chat turn
-	historyMessages    = 16    // the thread's earlier messages a new agent's prompt recalls
+	identityFileBudget = 4000     // SOUL.md, AGENTS.md, USER.md each
+	memoryFileBudget   = 12000    // MEMORY.md
+	ownerRulesBudget   = 4000     // account-level owner standing rules
+	skillDescMaxRunes  = 140      // max length of a skill's one-line description in the prompt index
+	skillSizeWarnBytes = 16 << 10 // non-blocking reminder when a SKILL.md exceeds 16 KiB
+	indexEntries       = 40       // skills and pages listed
+	recentMemoryFiles  = 7        // memory/*.md listed, newest first
+	messageBudget      = 16000    // the new messages of a chat turn
+	historyMessages    = 16       // the thread's earlier messages a new agent's prompt recalls
 	historyBudget      = 16 << 10
 	historyMessageCap  = 4000 // one recalled message, in characters
 	gateDataBudget     = 4000
@@ -115,28 +119,30 @@ type PromptInput struct {
 	Files    map[string]string // the bot's files by path
 	// InDirectory are the bot files written into the agent's directory for the turn (nil: all of
 	// Files): only those can be loaded by the agent, or shadow one it loads.
-	InDirectory  map[string]bool
-	Messages     []Message     // a chat (or resumed goal) turn's new messages, oldest first
-	History      []Message     // the thread's other messages, oldest first (threadHistory)
-	Handoff      string        // compact transcript handoff from the lane's previous session (new sessions only)
-	ChangedFiles []FileChange  // bot files changed since the warm session's last turn (warm sessions only)
-	AwayFor      time.Duration // elapsed time since the warm session's last turn, told when over 1h (warm sessions only)
-	Continuing   bool          // true when rendering TurnPrompt for a continuing warm session (refreshes OpenGoals & Roster)
-	Roster       []RosterEntry // live account bots, populated when Bot.Primary is true
-	Routine      *Routine      // a routine turn's routine
-	GateSum      string        // what its gate said, when it woke the agent
-	GateData     json.RawMessage
-	OpenGoals    []Goal         // this bot's currently open goals (prevents duplicates)
-	Goal         *Goal          // active goal for a goal turn
-	GoalEvents   []GoalEvent    // recent events for Goal, newest first
-	Missed       []Message      // those of History whose turn failed and that no agent has been told of
-	Scheduled    bool           // the scheduler queued it, at its routine's time (not by hand)
-	Now          time.Time      // when the turn starts: one that waited is told how long (zero: not)
-	OwnerZone    *time.Location // where the owner last wrote from (timeNote); nil: not known
-	HomeZone     *time.Location // the zone of the owner's home and its guests, given beside it when it differs
-	Others       []OtherTurn    // the bot's turns running beside this one
-	Other        otherSide      // with OwnerMain: which side it is on, and what it is told of the other
-	Conflicts    []Conflict     // edits of earlier turns that were not merged, told once
+	InDirectory       map[string]bool
+	Messages          []Message     // a chat (or resumed goal) turn's new messages, oldest first
+	History           []Message     // the thread's other messages, oldest first (threadHistory)
+	Handoff           string        // compact transcript handoff from the lane's previous session (new sessions only)
+	ChangedFiles      []FileChange  // bot files changed since the warm session's last turn (warm sessions only)
+	AwayFor           time.Duration // elapsed time since the warm session's last turn, told when over 1h (warm sessions only)
+	Continuing        bool          // true when rendering TurnPrompt for a continuing warm session (refreshes OpenGoals & Roster)
+	Roster            []RosterEntry // live account bots, populated when Bot.Primary is true
+	Routine           *Routine      // a routine turn's routine
+	GateSum           string        // what its gate said, when it woke the agent
+	GateData          json.RawMessage
+	OpenGoals         []Goal         // this bot's currently open goals (prevents duplicates)
+	Goal              *Goal          // active goal for a goal turn
+	GoalEvents        []GoalEvent    // recent events for Goal, newest first
+	Missed            []Message      // those of History whose turn failed and that no agent has been told of
+	Scheduled         bool           // the scheduler queued it, at its routine's time (not by hand)
+	Now               time.Time      // when the turn starts: one that waited is told how long (zero: not)
+	OwnerZone         *time.Location // where the owner last wrote from (timeNote); nil: not known
+	HomeZone          *time.Location // the zone of the owner's home and its guests, given beside it when it differs
+	Others            []OtherTurn    // the bot's turns running beside this one
+	Other             otherSide      // with OwnerMain: which side it is on, and what it is told of the other
+	Conflicts         []Conflict     // edits of earlier turns that were not merged, told once
+	OwnerRules        string         // account-level owner standing rules (omitted when empty)
+	OwnerRulesChanged bool           // true when OwnerRules changed since the warm session's last turn
 }
 
 // BuildPrompt is the turn's prompts: system, the whole bot prompt a new agent starts with (its
@@ -183,11 +189,14 @@ func BuildPrompt(in PromptInput) (system, turn string) {
 	}
 
 	var skills, pages, memory []string
+	companionCount := map[string]int{} // skill name -> count of companion files under each skill directory
 	for p := range in.Files {
 		segs := strings.Split(p, "/")
 		switch {
 		case len(segs) == 3 && segs[0] == hostclient.BotSkillsDir && segs[2] == "SKILL.md":
 			skills = append(skills, p)
+		case len(segs) >= 3 && segs[0] == hostclient.BotSkillsDir:
+			companionCount[segs[1]]++
 		case len(segs) == 2 && segs[0] == "pages" && strings.HasSuffix(p, ".md"):
 			pages = append(pages, p)
 		case len(segs) == 2 && segs[0] == "memory" && strings.HasSuffix(p, ".md"):
@@ -213,7 +222,11 @@ func BuildPrompt(in PromptInput) (system, turn string) {
 				fmt.Fprintf(&b, "- %s\n", p)
 			}
 		}
-		list("Your skills", skills, indexEntries)
+		if bt.LegacyPrompt {
+			list("Your skills", skills, indexEntries)
+		} else {
+			writeSkillIndex(&b, skills, companionCount, in.Files)
+		}
 		list("Your pages", pages, indexEntries)
 		list("Recent memory", memory, recentMemoryFiles)
 	}
@@ -225,12 +238,21 @@ func BuildPrompt(in PromptInput) (system, turn string) {
 		writeRoster(&b, in.Roster)
 	}
 
+	if !bt.LegacyPrompt && strings.TrimSpace(in.OwnerRules) != "" {
+		fmt.Fprintf(&b, "\n## Owner standing rules\n\n%s\n", ownerRulesText(bt, in.OwnerRules))
+	}
+
+	rulesLead := skillRules(bt, in.Turn)
+	if bt.LegacyPrompt {
+		rulesLead = "- Your memory, skills and pages are yours alone: keep what you learn in this bot's own files (edit them here, or\n" +
+			"  `intelligence bot file write`), never another's.\n" +
+			legacySkillRules(bt, in.Turn)
+	}
+
 	b.WriteString(`
 ## Rules
 
-- Your memory, skills and pages are yours alone: keep what you learn in this bot's own files (edit them here, or
-  ` + "`intelligence bot file write`" + `), never another's.
-` + skillRules(bt, in.Turn) + `
+` + rulesLead + `
 - Read skills (start-here included) silently: never print, quote or dump one or its raw JSON.
 - Match your effort to the message: no full sweep for a quick ping or simple question.
 - Factory Tasks for execution: think, investigate, decide, plan, brief, answer its questions, review, report here;
@@ -322,6 +344,9 @@ approved (yours alone, across turns); never ask for create.
 	t.WriteString(in.retryNote())
 	t.WriteString(in.awayNote())
 	t.WriteString(changedFilesNote(in.ChangedFiles))
+	if !bt.LegacyPrompt && in.OwnerRulesChanged {
+		t.WriteString(ownerRulesChangedNote(bt, in.OwnerRules))
+	}
 	if in.Continuing {
 		writeOpenGoals(&t, in.OpenGoals, true)
 		if bt.Primary {
@@ -614,9 +639,23 @@ func lostRefs(body, clipped string) string {
 	return strings.TrimSuffix(b.String(), "\n")
 }
 
-// skillRules describes the two-tier shared-vs-individual skill model and requires provenance
+// skillRules describes the two-tier fleet-wide vs bot-specific skill model and requires provenance
 // naming the bot slug, turn ID and reason on every shared skill write, edit or delete.
 func skillRules(bt Bot, tr Turn) string {
+	turnRef := "<turn-id>"
+	if tr.ID != "" {
+		turnRef = tr.ID
+	}
+	return "- **Shared skills** (fleet-wide: tools, APIs, hosts, repos, PDW/Coolify/HCB/file-share, all-agent rules): " +
+		"PDW (`skills__skill_search`, `skills__skill_read`, `skills__skill_edit`, `skills__skill_write`, `skills__skill_delete`), " +
+		"`provenance`: `bot/" + bt.Slug + " (turn " + turnRef + "): <concise reason>`.\n" +
+		"- **Individual skills** & files (bot-specific, yours alone): repeatable bot-only procedures in `" + hostclient.BotSkillPath("<name>") + "` " +
+		"(YAML `name`/`description`; companion text files beside it are saved too), identity `SOUL.md`, rules `AGENTS.md`, stakeholders `USER.md`, " +
+		"state `MEMORY.md`+`memory/YYYY-MM-DD.md`, trackers `pages/<slug>.md`, machine state `state/*.json`."
+}
+
+// legacySkillRules is the exact pre-two-tier skillRules text kept for bots with LegacyPrompt enabled.
+func legacySkillRules(bt Bot, tr Turn) string {
 	turnRef := "<turn-id>"
 	if tr.ID != "" {
 		turnRef = tr.ID
@@ -640,7 +679,134 @@ func readingRuns(runtime string) string {
 	return "Read runs with `intelligence sql` (`workflow_runs`; `intelligence schema` lists the tables)."
 }
 
+// writeSkillIndex lists the bot's skills with what each is for, its companion files only counted,
+// and says which SKILL.md files are large enough to split.
+func writeSkillIndex(b *strings.Builder, skills []string, companions map[string]int, files map[string]string) {
+	if len(skills) == 0 {
+		return
+	}
+	b.WriteString("Your skills:\n")
+	var oversized []string
+	for i, p := range skills {
+		if size := len(files[p]); size > skillSizeWarnBytes {
+			oversized = append(oversized, fmt.Sprintf("%s (%d KiB)", p, (size+1023)/1024))
+		}
+		switch {
+		case i == indexEntries:
+			fmt.Fprintf(b, "- ... and %d more\n", len(skills)-indexEntries)
+		case i < indexEntries:
+			b.WriteString("- " + p)
+			if n := companions[strings.Split(p, "/")[1]]; n == 1 {
+				b.WriteString(" (+1 file)")
+			} else if n > 1 {
+				fmt.Fprintf(b, " (+%d files)", n)
+			}
+			if desc := skillDescription(files[p]); desc != "" {
+				b.WriteString(" — " + desc)
+			}
+			b.WriteString("\n")
+		}
+	}
+	if len(oversized) > 0 {
+		fmt.Fprintf(b, "Note: over 16 KiB: %s. Move detailed reference material into companion files under %s/<name>/.\n",
+			strings.Join(oversized, ", "), hostclient.BotSkillsDir)
+	}
+}
+
 func oneLineText(s string) string { return strings.Join(strings.Fields(s), " ") }
+
+// skillDescription extracts a concise one-line description from a SKILL.md's optional YAML
+// frontmatter `description:` field (plain, quoted, or folded/literal block scalar), falling back to
+// the first non-heading, non-blank body line. Returns "" when no description text is found.
+func skillDescription(content string) string {
+	body := strings.ReplaceAll(content, "\r\n", "\n")
+	lines := strings.Split(body, "\n")
+	bodyStart := 0
+	if len(lines) > 0 && strings.TrimSpace(lines[0]) == "---" {
+		endIdx := -1
+		for i := 1; i < len(lines); i++ {
+			t := strings.TrimSpace(lines[i])
+			if t == "---" || t == "..." {
+				endIdx = i
+				break
+			}
+		}
+		if endIdx > 0 {
+			if desc := parseFrontmatterDescription(lines[1:endIdx]); desc != "" {
+				return clipDescription(oneLineText(desc), skillDescMaxRunes)
+			}
+			bodyStart = endIdx + 1
+		}
+	}
+	for _, line := range lines[bodyStart:] {
+		t := strings.TrimSpace(line)
+		if t == "" || strings.HasPrefix(t, "#") || t == "---" || t == "***" || t == "___" {
+			continue
+		}
+		return clipDescription(oneLineText(t), skillDescMaxRunes)
+	}
+	return ""
+}
+
+// blockScalarRe is a YAML block scalar's header: > or |, with an indent or chomping indicator.
+var blockScalarRe = regexp.MustCompile(`^[>|][0-9+-]*( #.*)?$`)
+
+// parseFrontmatterDescription reads a top-level `description:` value from YAML frontmatter lines,
+// plain, quoted or a block scalar, on one line or several, as one line.
+func parseFrontmatterDescription(lines []string) string {
+	for i := 0; i < len(lines); i++ {
+		line := lines[i]
+		// Only match top-level keys (no leading whitespace).
+		if strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t") {
+			continue
+		}
+		rest, ok := strings.CutPrefix(line, "description:")
+		if !ok {
+			continue
+		}
+		val := strings.TrimSpace(rest)
+		var parts []string
+		if !blockScalarRe.MatchString(val) {
+			parts = append(parts, val)
+		}
+		for _, l := range lines[i+1:] { // the value's indented lines
+			if t := strings.TrimSpace(l); t != "" {
+				if l[0] != ' ' && l[0] != '\t' {
+					break
+				}
+				parts = append(parts, t)
+			}
+		}
+		val = strings.TrimSpace(strings.Join(parts, " "))
+		if len(val) >= 2 && val[0] == '"' && val[len(val)-1] == '"' {
+			inner := val[1 : len(val)-1]
+			inner = strings.ReplaceAll(inner, `\"`, `"`)
+			inner = strings.ReplaceAll(inner, `\\`, `\`)
+			return inner
+		}
+		if len(val) >= 2 && val[0] == '\'' && val[len(val)-1] == '\'' {
+			return strings.ReplaceAll(val[1:len(val)-1], `''`, `'`)
+		}
+		return val
+	}
+	return ""
+}
+
+// clipDescription trims s to at most maxRunes runes, breaking at a word boundary when possible.
+func clipDescription(s string, maxRunes int) string {
+	r := []rune(strings.TrimSpace(s))
+	if len(r) <= maxRunes {
+		return string(r)
+	}
+	cut := r[:maxRunes]
+	for i := len(cut) - 1; i >= maxRunes/2; i-- {
+		if cut[i] == ' ' {
+			cut = cut[:i]
+			break
+		}
+	}
+	return strings.TrimRight(string(cut), " ,;:-") + "…"
+}
 
 // clip cuts s to budget characters, saying so.
 func clip(s string, budget int, what string) string {
@@ -871,4 +1037,30 @@ func changedFilesNote(changes []FileChange) string {
 		}
 	}
 	return b.String()
+}
+
+// ownerRulesChangedNote tells a continuing warm session that the account-level owner standing
+// rules changed since its last turn so it applies them immediately.
+func ownerRulesChangedNote(bt Bot, rules string) string {
+	if strings.TrimSpace(rules) == "" {
+		return "\n## Updated owner standing rules\nThe owner cleared the account-wide standing rules since your last turn.\n"
+	}
+	return fmt.Sprintf("\n## Updated owner standing rules (apply immediately)\n"+
+		"The owner updated the account-wide standing rules since your last turn. Apply these updated rules immediately:\n\n%s\n",
+		ownerRulesText(bt, rules))
+}
+
+// ownerRulesText is the owner's rules within their budget; past it, it says how to read the rest (a
+// container turn's agent socket serves no such command).
+func ownerRulesText(bt Bot, rules string) string {
+	rules = strings.TrimSpace(rules)
+	r := []rune(rules)
+	if len(r) <= ownerRulesBudget {
+		return rules
+	}
+	note := "the owner standing rules are longer: only their start is here"
+	if bt.Runtime != RuntimeContainer {
+		note = "the owner standing rules are longer: read them all with `intelligence bot owner-rules get`"
+	}
+	return string(r[:ownerRulesBudget]) + "\n\n[... " + note + "]"
 }

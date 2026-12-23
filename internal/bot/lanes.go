@@ -222,7 +222,7 @@ func (e *Engine) gateArgs(ctx context.Context, tx pgx.Tx, b Bot, routine, comman
 		b.ID, routine, now).Scan(&busy); err != nil || busy {
 		return args, err
 	}
-	rows, err := tx.Query(ctx, `SELECT path, content FROM bot_files WHERE bot_id = $1 ORDER BY path`, b.ID)
+	rows, err := tx.Query(ctx, `SELECT path, content FROM bot_files WHERE bot_id = $1 ORDER BY `+sentFileOrder, b.ID)
 	if err != nil {
 		return args, err
 	}

@@ -235,10 +235,11 @@ The hierarchy is hosts > workspaces > agents:
   Agent sessions, below); `workflow_run_events.agent_token_id` names the token an event came from:
   Agent approval tokens, below.
 - `bots` (each bot: slug, name, role, primary, template, status, foreground and background
-  models, each a fixed provider/model or a model group (`model_group_id`, `bg_model_group_id`), which goes first when both are set (`prefer_model`, `bg_prefer_model`), runtime `paseo` or `container`, host, repository, notify policy,
+  models, each a fixed provider/model or a model group (`model_group_id`, `bg_model_group_id`), which goes first when both are set (`prefer_model`, `bg_prefer_model`), `legacy_prompt` (The prompt, below), runtime `paseo` or `container`, host, repository, notify policy,
   quiet hours, who made it), `bot_files` (each bot's own files, siloed per bot, with SHA-256 and
   provenance `origin_class`) and `bot_file_revisions` (append-only history of every write and
-  delete), `bot_threads`, `bot_messages` (`client_message_id`: the sending page's own id for a message, once per bot; `goal_id`: the goal whose question it answers), `owner_time_zones` (the time zone the owner's page last reported with a message), `bot_mcp_app_invocations` (standard MCP App tool
+  delete), `bot_owner_rules` (the owner's standing rules, which every bot of the account follows) and
+  `bot_owner_rule_revisions` (each text they had), `bot_threads`, `bot_messages` (`client_message_id`: the sending page's own id for a message, once per bot; `goal_id`: the goal whose question it answers), `owner_time_zones` (the time zone the owner's page last reported with a message), `bot_mcp_app_invocations` (standard MCP App tool
   invocations captured from bot turns; never holds presigned `embedURL`s), `bot_turns` (execution turns, one at a time per lane),
   `bot_file_conflicts` (a turn's file edits that could not be merged),
   `bot_owner_posts` (what a bot's background work brought to the owner in its main chat, why, and their answer) and `bot_run_outcomes` (the ended runs a bot was told of): Bots, The main chat, below;
@@ -2435,7 +2436,7 @@ To propose bot lifecycle changes (`bot_create`, `bot_update`, `bot_delete`), use
 
 `bot_update` and `bot_delete` accept either `botId` or `botSlug` and an optional `baseUpdatedAt`
 RFC 3339 guard against `bots.updated_at`. `bot_update` takes a partial `bot` patch (name, emoji,
-role, primary, status, modelGroup, bgModelGroup, preferModel, bgPreferModel, provider/model/thinking, runtime, host, repo,
+role, primary, status, modelGroup, bgModelGroup, preferModel, bgPreferModel, legacyPrompt, provider/model/thinking, runtime, host, repo,
 repoUrl, notifyPolicy, quietHours, maxTurns, plus optional `files` upserts and `deleteFiles`).
 Review pages and inline MCP App review cards show field-by-field diffs. Approving records
 `workflow_proposals.bot_id` and supports **Undo**: undoing a promotion to primary restores the
@@ -5307,7 +5308,8 @@ history stay readable.
 
 **Files.** Each bot has its own files in Postgres, and no other bot's: `SOUL.md`, `AGENTS.md`,
 `USER.md`, `MEMORY.md`, `memory/YYYY-MM-DD.md`, a `SKILL.md` for each of its own individual skills
-(one directory per skill under its skills directory, for procedures specific to that bot),
+(one directory per skill under its skills directory, for procedures specific to that bot) with the
+skill's companion text files (scripts, templates and references beside it, up to one directory deeper),
 `pages/<slug>.md` and `state/*.json`. Fleet-wide knowledge lives in PDW's shared skill library
 (`skills__skill_read`, `skills__skill_write`, `skills__skill_edit`, `skills__skill_delete`), and
 bots are instructed to pass `provenance` naming the bot, turn ID and reason
@@ -5321,6 +5323,19 @@ chat turn), `routine` (a routine turn), `external_untrusted` (another agent, thr
 approval token) or `system` (a template). Creating a bot seeds `SOUL.md`, `AGENTS.md` and
 `MEMORY.md` from its template (`blank`, `chief-of-staff` or `monitor`); `files` in the request
 replace any of them.
+
+**The owner's standing rules.** One text of at most 16 KiB for the whole account (`bot_owner_rules`,
+each version kept in `bot_owner_rule_revisions`), which every bot's prompt carries as `## Owner
+standing rules` (its first 4,000 characters; nothing when it is empty). A continuing session is told
+the new text at its next turn after a change (`bot_turns.owner_rules_hash`). As every bot follows
+them, only the owner writes them: **Standing rules** beside + New bot on `/bots`, `PUT
+/api/bots/owner-rules`, or `intelligence bot owner-rules set --content @rules.md --session-file
+<path>` with a signed-in browser's session cookie value. An agent token, whatever its actions, and a
+host key are refused (403), and a token's attempt is recorded (`bot_owner_rules_edit`). Any bot reads
+them (`intelligence bot owner-rules get`, or `/api/sql`). A bot with `legacy_prompt` (`legacyPrompt`, **Use legacy
+prompt** in its Settings, `--legacy-prompt`; false unless set) keeps the prompt from before them: no standing
+rules, its skills as bare paths, and the earlier skill rules, byte for byte
+(`TestPromptLegacyOptOutMatchesPreChangeByteForByte`).
 
 **Threads, messages and turns.** Every bot has a default thread, made with it. A posted message
 queues a `bot_turns` row (`queued`), unless its thread already has a message turn waiting to
@@ -5676,11 +5691,12 @@ turn settling asks for the next as soon as it is due:
   `~/.local/share/intelligence/bots/<bot id>` (mode 0700; `hostclient.Watcher.BotsDir`), or with a
   `laneId` into `threads/<lane id>` under it (`internal/hostclient/botlanes.go`), refusing
   any path that is absolute, hidden, has `..` or passes through a symlink, and removes workspace
-  files the bot no longer has and any `CLAUDE.md`, `CLAUDE.local.md` or `AGENTS.override.md` the
+  files the bot no longer has (but a skill's companion file only once the server has had it,
+  `.skill-files.json`: one not collected yet, or a binary, stays) and any `CLAUDE.md`, `CLAUDE.local.md` or `AGENTS.override.md` the
   turn did not send (left from an earlier turn or written by the agent, one would stop its agent
   loading `AGENTS.md`); it writes the turn's id to `.turn`, and to `.turns/<agent id>` for the agent
-  that serves it. What the bot keeps in its main folder that is not a bot file (a skill's scripts,
-  data) is linked into a lane's folder at the same path, and the main folder itself at `shared`.
+  that serves it. A skill's script (`#!`) is written executable. What the bot keeps in its main folder that is not a
+  bot file (data, a skill's binary) is linked into a lane's folder at the same path, and the main folder itself at `shared`.
   Each folder is a Paseo
   directory workspace: no Git repository. Unless the turn is isolated (`isolatedSession`), the
   warm agent (for a chat or goal turn, its thread's last succeeded turn's, so a routine never evicts
@@ -5700,10 +5716,12 @@ turn settling asks for the next as soon as it is due:
   a one-line note stands in for it and it reaches the model once; it stays when the turn could not
   write it there, or when the bot has a file that stops the agent loading it, written there this
   turn or not: Claude Code's `CLAUDE.md` or `CLAUDE.local.md`, Codex's `AGENTS.override.md`), an
-  index of its own skills, pages and recent memory, the rules (its memory, skills and pages stay
-  in its own files; shared skills only through `pdw call skills__skill_search` and
-  `skills__skill_read`, never `skill_write`, `skill_edit` or `skill_delete`), the `intelligence
-  bot` commands, then the turn: the thread's new messages, or the routine's instructions (and what
+  index of its own skills (each with its `SKILL.md` frontmatter `description`, else its first line of
+  text, how many companion files it has, and a note when a `SKILL.md` is over 16 KiB), pages and
+  recent memory, the owner's standing rules (below), the rules (fleet-wide skills in PDW via
+  `skills__skill_search`, `skills__skill_read`, `skills__skill_edit`, `skills__skill_write` and
+  `skills__skill_delete`, with provenance naming the bot, turn ID and reason; bot-specific skills and
+  files in its own directory), the `intelligence bot` commands, then the turn: the thread's new messages, or the routine's instructions (and what
   its gate said) with the `HEARTBEAT_OK` / `NO_REPLY` convention. Its rules also say to read
   skills (start-here included) silently, never quoting or dumping one into a reply, to answer a
   quick ping or simple question in a sentence or two without a full sweep, and to hand off
@@ -5886,9 +5904,11 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 
 | Route | Who | Does |
 | --- | --- | --- |
-| `POST /api/bots` | owner, token `create` | 201 the bot (`slug`, `name`, `role`, `primary`, `template`, `modelGroup`, `bgModelGroup`, `preferModel`, `bgPreferModel`, `provider`, `model`, `thinking`, `bgProvider`, `bgModel`, `bgThinking`, `runtime`, `host`, `repo`, `repoUrl`, `notifyPolicy`, `quietHours`, `files`) |
+| `POST /api/bots` | owner, token `create` | 201 the bot (`slug`, `name`, `role`, `primary`, `template`, `modelGroup`, `bgModelGroup`, `preferModel`, `bgPreferModel`, `legacyPrompt`, `provider`, `model`, `thinking`, `bgProvider`, `bgModel`, `bgThinking`, `runtime`, `host`, `repo`, `repoUrl`, `notifyPolicy`, `quietHours`, `files`) |
 | `PUT /api/bots/{id}` | owner, token `bot_edit` | change any field (and `status` `active` or `paused`, and `maxTurns`, how many turns run at once) |
 | `DELETE /api/bots/{id}` | owner, token `bot_delete` | archive the bot |
+| `GET /api/bots/owner-rules` | owner, any token of scope `all`, a host key | 200 the owner's standing rules (`content`, `sha256`, `revision`, `updatedBy`, `updatedAt`; revision 0 when never set) |
+| `PUT /api/bots/owner-rules` `{"content", "expectSha256"?}` | owner only | 200 the rules saved, with a revision; 409 when they are not the ones `expectSha256` names (`new`: never set), 413 past 16 KiB, 403 for any agent token or host key |
 | `POST /api/bots/{id}/threads` `{"title"}` | owner, token `launch`/`input` | 201 the thread |
 | `POST /api/bots/{id}/messages` `{"text", "threadId"?, "clientMessageId"?, "goalId"?, "postId"?, "notAnswer"?, "timeZone"?, "noAnswer"?, "urgent"?}` | owner, token `launch`/`input` | 201 the message with its `turnId`; sent again with the same `clientMessageId` (a page's own id for it), 200 with the message already posted, and 409 when its text or thread differ; `goalId` names the goal of that thread the owner's message answers (404 for any other), and `notAnswer` that it answers none, though one waits there (an agent token's message never answers a goal); `postId` names the post in the main chat the owner's message answers (it then has no turn there, and goes to what asked), and another bot's `noAnswer` and `urgent` say how to take its message (The main chat, above); `timeZone` is the IANA zone the owner's page is in (Execution: The prompt), ignored from anyone else or when unknown; the owner's text may carry `[attachment:<uuid>]` references (Attachments, above) |
 | `PUT /api/bots/{id}/files` `{"path", "content", "expectSha256"?}`, `DELETE` `{"path"}` | owner, token `create` or `bot_edit` | write (with a revision), delete |
@@ -6087,8 +6107,9 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   **Goals** lists the bot's goals, the open ones first, each with its rounds, last progress and
   actions, its title a link to its thread; **Pages** lists each `pages/*.md` as a link to it, with an Edit button; **Memory** lists `MEMORY.md`, `USER.md`,
   `memory/*.md` and other files and searches them all (full text, through `/api/sql`);
-  **Skills** lists the bot's own skills (a `SKILL.md` each in its skills directory; shared skills
-  stay read-only to it);
+  **Skills** lists the bot's own skills (each skill's `SKILL.md` and companion text files in its
+  skills directory, with a note on a `SKILL.md` over 16 KiB; fleet-wide skills live in PDW's shared
+  skill library);
   **Routines** lists `bot_routine_status` with Run now, Pause, Resume, Edit, Delete and
   each routine's firing log (a gate that found nothing to do, `gate skipped · no model run`, apart
   from a started turn and its result, a failed gate with why and a skipped slot), **Test gate** on

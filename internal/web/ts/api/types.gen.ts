@@ -212,6 +212,7 @@ export interface BotSpec {
   bgModelGroup: string;
   preferModel: boolean;
   bgPreferModel: boolean;
+  legacyPrompt: boolean;
   runtime: string;
   host: string;
   repo: string;
@@ -237,6 +238,7 @@ export interface BotPatch {
   bgModelGroup?: string | null;
   preferModel?: boolean | null;
   bgPreferModel?: boolean | null;
+  legacyPrompt?: boolean | null;
   runtime?: string | null;
   host?: string | null;
   repo?: string | null;
@@ -268,6 +270,7 @@ export interface Bot {
   bgModelGroup: string;
   preferModel: boolean;
   bgPreferModel: boolean;
+  legacyPrompt: boolean;
   runtime: string;
   host: string;
   repo: string;
@@ -377,6 +380,19 @@ export interface BotFileRequest {
   path: string;
   content: string;
   expectSha256: string;
+}
+
+export interface BotOwnerRules {
+  content: string;
+  sha256: string;
+  revision: number;
+  updatedBy: string;
+  updatedAt: string;
+}
+
+export interface BotOwnerRulesRequest {
+  content: string;
+  expectSha256?: string;
 }
 
 export interface BotRunResponse {

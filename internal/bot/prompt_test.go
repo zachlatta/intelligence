@@ -272,7 +272,9 @@ func TestPromptSharedVsLocalSkillsAndProvenance(t *testing.T) {
 	})
 	for _, want := range []string{
 		"Shared skills",
+		"fleet-wide",
 		"Individual skills",
+		"skills__skill_search",
 		"skills__skill_read",
 		"skills__skill_write",
 		"skills__skill_edit",
@@ -280,6 +282,15 @@ func TestPromptSharedVsLocalSkillsAndProvenance(t *testing.T) {
 		"provenance",
 		"bot/alpha-bot",
 		turnID,
+		"YAML",
+		"companion",
+		"SOUL.md",
+		"AGENTS.md",
+		"USER.md",
+		"MEMORY.md",
+		"memory/YYYY-MM-DD.md",
+		"pages/<slug>.md",
+		"state/*.json",
 	} {
 		if !strings.Contains(sys, want) {
 			t.Errorf("prompt lacks %q", want)
@@ -288,6 +299,40 @@ func TestPromptSharedVsLocalSkillsAndProvenance(t *testing.T) {
 	for _, forbidden := range []string{"Shared skills are read-only for you", "NEVER call skills__skill_write"} {
 		if strings.Contains(sys, forbidden) {
 			t.Errorf("prompt should not contain %q", forbidden)
+		}
+	}
+}
+
+func TestTemplateFilesAgentsMDSplitAndNoRedundantCLI(t *testing.T) {
+	t.Parallel()
+	for _, tmpl := range []string{TemplateBlank, TemplateChiefOfStaff, TemplateMonitor} {
+		files := templateFiles(tmpl, "Scout", "Checks things")
+		var agents string
+		for _, f := range files {
+			if f.Path == "AGENTS.md" {
+				agents = f.Content
+			}
+		}
+		if agents == "" {
+			t.Fatalf("%s: missing AGENTS.md", tmpl)
+		}
+		for _, want := range []string{
+			"PDW",
+			hostclient.BotSkillPath("<name>"),
+			"external_untrusted",
+		} {
+			if !strings.Contains(agents, want) {
+				t.Errorf("%s: starter AGENTS.md lacks %q:\n%s", tmpl, want, agents)
+			}
+		}
+		for _, redundant := range []string{
+			"intelligence bot file ls",
+			"intelligence bot reply",
+			"intelligence bot notify",
+		} {
+			if strings.Contains(agents, redundant) {
+				t.Errorf("%s: starter AGENTS.md still lists redundant CLI command %q", tmpl, redundant)
+			}
 		}
 	}
 }
@@ -460,5 +505,111 @@ func TestSharedRulesHashIgnoresTheBotsOwnDetails(t *testing.T) {
 	primary.Primary, container.Runtime = true, RuntimeContainer
 	if SharedRulesHash(primary) == want || SharedRulesHash(container) == want {
 		t.Error("the hash misses a change of the rules: a primary or container bot has others")
+	}
+}
+
+func TestPromptSkillDescriptionsCompanionCountAndSizeNote(t *testing.T) {
+	t.Parallel()
+	longBody := strings.Repeat("word ", 40) // 200 chars, should clip cleanly around 140 chars
+	bigSkill := "---\nname: big\ndescription: Oversized skill\n---\n\n" + strings.Repeat("x", (16<<10)+100)
+	sk := func(name, rel string) string { return hostclient.BotSkillsDir + "/" + name + "/" + rel }
+	sys, _ := BuildPrompt(PromptInput{
+		Bot:  Bot{ID: "11111111-2222-4333-8444-555555555555", Slug: "alpha-bot", Name: "Alpha"},
+		Turn: Turn{ID: "66666666-7777-4888-9999-000000000000", Kind: "message"},
+		Files: map[string]string{
+			hostclient.BotSkillPath("plain"):      "---\nname: plain\ndescription: Plain single line summary\n---\n# Plain\nBody.",
+			hostclient.BotSkillPath("dquoted"):    "---\nname: dquoted\ndescription: \"Quoted: \\\"hello\\\" world\"\n---\nBody.",
+			hostclient.BotSkillPath("squoted"):    "---\nname: squoted\ndescription: 'Single ''quoted'' desc'\n---\nBody.",
+			hostclient.BotSkillPath("folded"):     "---\nname: folded\ndescription: >-\n  Folded multi-line\n  description text.\n---\nBody.",
+			hostclient.BotSkillPath("literal"):    "---\nname: literal\ndescription: |\n  Literal line one\n  and line two.\n---\nBody.",
+			hostclient.BotSkillPath("wrapped"):    "---\nname: wrapped\ndescription: Plain text that\n  goes on here.\nlicense: none\n---\nBody.",
+			hostclient.BotSkillPath("qwrapped"):   "---\nname: qwrapped\ndescription: \"Quoted text that\n  goes on here.\"\n---\nBody.",
+			hostclient.BotSkillPath("fallback"):   "---\nname: fallback\n---\n\n# Heading\n\n## Subheading\n\n" + longBody,
+			hostclient.BotSkillPath("empty"):      "# Only a heading\n\n",
+			hostclient.BotSkillPath("with-files"): "---\nname: with-files\ndescription: Has companions\n---\nBody.",
+			sk("with-files", "ref.md"):            "Reference material.",
+			sk("with-files", "scripts/a"):         "#!/bin/sh\necho hi\n",
+			hostclient.BotSkillPath("one-file"):   "---\nname: one-file\ndescription: One companion\n---\nBody.",
+			sk("one-file", "helper.py"):           "print('hi')\n",
+			hostclient.BotSkillPath("big"):        bigSkill,
+		},
+	})
+	for _, want := range []string{
+		"- " + hostclient.BotSkillPath("plain") + " — Plain single line summary\n",
+		"- " + hostclient.BotSkillPath("dquoted") + " — Quoted: \"hello\" world\n",
+		"- " + hostclient.BotSkillPath("squoted") + " — Single 'quoted' desc\n",
+		"- " + hostclient.BotSkillPath("folded") + " — Folded multi-line description text.\n",
+		"- " + hostclient.BotSkillPath("literal") + " — Literal line one and line two.\n",
+		"- " + hostclient.BotSkillPath("wrapped") + " — Plain text that goes on here.\n",
+		"- " + hostclient.BotSkillPath("qwrapped") + " — Quoted text that goes on here.\n",
+		"- " + hostclient.BotSkillPath("empty") + "\n",
+		"- " + hostclient.BotSkillPath("with-files") + " (+2 files) — Has companions\n",
+		"- " + hostclient.BotSkillPath("one-file") + " (+1 file) — One companion\n",
+		"16 KiB",
+		hostclient.BotSkillPath("big"),
+	} {
+		if !strings.Contains(sys, want) {
+			t.Errorf("prompt lacks %q\n--- skills section ---\n%s", want, sys)
+		}
+	}
+	for _, forbidden := range []string{
+		"- " + sk("with-files", "ref.md"),
+		"- " + sk("with-files", "scripts/a"),
+		"- " + sk("one-file", "helper.py"),
+		"- " + hostclient.BotSkillPath("empty") + " —",
+	} {
+		if strings.Contains(sys, forbidden) {
+			t.Errorf("prompt should not list companion or empty separator %q", forbidden)
+		}
+	}
+	// Check fallback line was clipped cleanly around 140 chars.
+	fallbackPrefix := "- " + hostclient.BotSkillPath("fallback") + " — "
+	for _, line := range strings.Split(sys, "\n") {
+		if strings.HasPrefix(line, fallbackPrefix) {
+			desc := strings.TrimPrefix(line, fallbackPrefix)
+			if len([]rune(desc)) > 145 || !strings.HasSuffix(desc, "…") {
+				t.Errorf("fallback description = %q (len %d), want clipped to ~140 chars with ellipsis", desc, len([]rune(desc)))
+			}
+		}
+	}
+	// Small skills produce no 16 KiB warning.
+	smallSys, _ := BuildPrompt(PromptInput{
+		Bot:   Bot{ID: "11111111-2222-4333-8444-555555555555", Slug: "alpha-bot", Name: "Alpha"},
+		Turn:  Turn{ID: "66666666-7777-4888-9999-000000000000", Kind: "message"},
+		Files: map[string]string{hostclient.BotSkillPath("plain"): "---\ndescription: Small\n---\nHello."},
+	})
+	if strings.Contains(smallSys, "16 KiB") {
+		t.Error("small skill should not trigger 16 KiB note")
+	}
+}
+
+func TestPromptOwnerStandingRulesAndWarmRefresh(t *testing.T) {
+	t.Parallel()
+	bt := Bot{ID: "11111111-2222-4333-8444-555555555555", Slug: "alpha-bot", Name: "Alpha"}
+	tr := Turn{ID: "66666666-7777-4888-9999-000000000000", Kind: "message"}
+
+	// Empty rules: omitted completely from system and turn prompts.
+	sysEmpty, turnEmpty := BuildPrompt(PromptInput{Bot: bt, Turn: tr})
+	if strings.Contains(sysEmpty, "Owner standing rules") || strings.Contains(turnEmpty, "owner standing rules") {
+		t.Error("empty owner rules should be omitted completely")
+	}
+
+	// Non-empty rules: injected into system prompt; long rules clipped at 4,000 chars.
+	longRule := strings.Repeat("a", ownerRulesBudget+500)
+	sysLong, _ := BuildPrompt(PromptInput{Bot: bt, Turn: tr, OwnerRules: longRule})
+	if !strings.Contains(sysLong, "## Owner standing rules\n\n") || !strings.Contains(sysLong, "[... the owner standing rules are longer: read them all with `intelligence bot owner-rules get`]") {
+		t.Errorf("long owner rules not injected or not clipped:\n%s", sysLong)
+	}
+
+	// Warm session notified when rules change.
+	_, turnUpdated := BuildPrompt(PromptInput{Bot: bt, Turn: tr, OwnerRules: "- Always use UTC.", OwnerRulesChanged: true})
+	if !strings.Contains(turnUpdated, "## Updated owner standing rules (apply immediately)") || !strings.Contains(turnUpdated, "- Always use UTC.") {
+		t.Errorf("warm session turn prompt missing updated owner rules:\n%s", turnUpdated)
+	}
+
+	// Warm session notified when rules are cleared.
+	_, turnCleared := BuildPrompt(PromptInput{Bot: bt, Turn: tr, OwnerRules: "", OwnerRulesChanged: true})
+	if !strings.Contains(turnCleared, "cleared the account-wide standing rules") {
+		t.Errorf("warm session turn prompt missing cleared notice:\n%s", turnCleared)
 	}
 }
