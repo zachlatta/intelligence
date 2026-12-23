@@ -135,7 +135,7 @@ func returnAnswersTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, now time.Tim
 // reportTx sees that the outcome turn t of b heard (Turn.Reports) reaches the owner: its answer is a post
 // in the main chat, unless it posted one itself or kept quiet. Asked of another bot, it goes on to that
 // one. When it failed, what it was to tell first wakes the bot the owner asked (wakeAskedTx); when that
-// turn failed too, the owner is told.
+// was done before, it goes the way of an answer.
 func reportTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, now time.Time) (*pending, bool, error) {
 	if !t.Reports || t.AskedMessageID == 0 || t.GoalID != nil || t.ThreadID == b.DefaultThreadID {
 		return nil, false, nil
@@ -161,9 +161,6 @@ func reportTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, now time.Time) (*pe
 			woken, err := wakeAskedTx(ctx, tx, b.Account, t.AskedMessageID, words, now)
 			if err != nil || woken {
 				return nil, woken, err
-			}
-			if of, err := askedOfTx(ctx, tx, t.AskedMessageID); err != nil || of != b.ID {
-				return nil, false, err // tellSilentEnds tells it
 			}
 			text = "There is news on this, but my turn to tell you of it failed. " + words
 		}

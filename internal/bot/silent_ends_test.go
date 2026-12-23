@@ -237,6 +237,46 @@ func TestTheOwnerIsToldWhenTheRecoveryFailsToo(t *testing.T) {
 	}
 }
 
+// Once something they asked was told of, a later outcome of it that is lost still reaches the bot they asked.
+func TestASecondLostOutcomeStillReachesTheBotAsked(t *testing.T) {
+	t.Parallel()
+	f := newAskedFixture(t)
+	f.e.TurnTimeout = 24 * time.Hour
+	id := f.hand(DelegateOptions{})
+	f.pass()
+	f.run(id, "agent-b")
+	one, two := f.clock.Now().Add(time.Hour).Format(time.RFC3339), f.clock.Now().Add(3*time.Hour).Format(time.RFC3339)
+	for name, at := range map[string]*string{"First check": &one, "Second check": &two} {
+		if _, err := f.s.HostCreateRoutine(f.ctx, f.ann, "host-1", id, RoutineSpec{Name: str(name), Instructions: str("Check."), At: at}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.says(id, "")
+	check := func() string {
+		t.Helper()
+		var id string
+		if err := f.d.Owner.QueryRow(f.ctx, `SELECT id::text FROM bot_turns WHERE bot_id = $1 AND kind = 'routine' AND status IN ('queued', 'starting') AND reports`, f.scout.ID).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	f.later(time.Hour + time.Minute)
+	f.fails(check(), "agent-b1", "crashed one")
+	f.does(f.heard(), "agent-a-bg", "The first check could not run.")
+	f.want("after the first", 1, 1)
+	f.later(2 * time.Hour)
+	f.fails(check(), "agent-b2", "crashed two")
+	if n := f.count(`SELECT count(*) FROM bot_messages WHERE bot_id = $1 AND thread_id = $2 AND body LIKE '%crashed two%'`, f.chief.ID, f.chief.BackgroundThreadID); n != 1 {
+		t.Fatalf("Chief heard of the second %d times, want once", n)
+	}
+	f.want("before Chief tells the second", 1, 1)
+	f.does(f.heard(), "agent-a-bg2", "The second check could not run either.")
+	for range 3 {
+		f.later(silentAfter * 2)
+	}
+	f.want("after the second", 2, 1)
+}
+
 // Nothing is over while it is at work, told of it, or never meant to be heard of.
 func TestWorkStillOpenOrToldIsNotTakenForLost(t *testing.T) {
 	t.Parallel()

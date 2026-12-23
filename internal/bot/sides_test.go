@@ -1370,5 +1370,3 @@ func TestDismissingAGoalsQuestionPausesIt(t *testing.T) {
 	}
 	f.goal(b, g.ID, GoalPaused)
 }
-
-// Work the owner asked for that ends without a word to them is told of once: the other bot kept quiet, or the
