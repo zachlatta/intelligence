@@ -111,8 +111,11 @@ type writer struct {
 // Unwrap lets http.ResponseController reach the server's writer.
 func (w *writer) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
-// WriteHeader marks an event stream before writing the status.
+// WriteHeader marks an event stream or protocol upgrade (101) before writing the status.
 func (w *writer) WriteHeader(code int) {
+	if code == http.StatusSwitchingProtocols {
+		w.markStream()
+	}
 	w.sawHeader()
 	w.ResponseWriter.WriteHeader(code)
 }
@@ -131,13 +134,19 @@ func (w *writer) Flush() {
 	}
 }
 
-// Hijack marks the connection a stream: srv.Shutdown never waits for one.
+// Hijack marks the connection a stream before hijacking: once Hijack succeeds, srv.Shutdown stops
+// waiting for the connection, so the tracker must already know about it.
 func (w *writer) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	already := w.stream
+	w.markStream()
 	conn, rw, err := http.NewResponseController(w.ResponseWriter).Hijack()
 	if err != nil {
+		if !already {
+			w.tracker.remove(w)
+			w.stream = false
+		}
 		return nil, nil, err
 	}
-	w.markStream()
 	return conn, rw, nil
 }
 
