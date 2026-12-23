@@ -214,13 +214,13 @@ func wakeAskedTx(ctx context.Context, tx pgx.Tx, account, asked int64, words str
 // untoldWordsTx is what came of turn t, of the bot called who, for one that has not heard it: what it said,
 // or how it ended with why, and what had come in to it for the owner.
 func untoldWordsTx(ctx context.Context, tx pgx.Tx, who string, t Turn) (string, error) {
-	quote := func(s string) string { return "\n\n> " + strings.ReplaceAll(clipText(s, 3000), "\n", "\n> ") }
+	const most = 3000
 	said, _, err := turnSaidTx(ctx, tx, t)
 	if err != nil {
 		return "", err
 	}
 	if said != "" {
-		return who + " said last:" + quote(said), nil
+		return who + " said last:\n\n" + quoted(said, most), nil
 	}
 	var text string
 	switch {
@@ -240,7 +240,7 @@ func untoldWordsTx(ctx context.Context, tx pgx.Tx, who string, t Turn) (string, 
 		}
 	}
 	if heard = strings.TrimSpace(strings.TrimPrefix(heard, untoldLead)); heard != "" {
-		text += " What came in:" + quote(heard)
+		text += " What came in:\n\n" + quoted(heard, most)
 	}
 	return text, nil
 }

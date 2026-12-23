@@ -202,6 +202,31 @@ func TestWhatReachedNobodyFirstWakesTheBotTheOwnerAsked(t *testing.T) {
 	}
 }
 
+// The words it is woken with ask for no files again: one that is gone would fail this turn as it did the last.
+func TestTheRecoveryAsksForNoFilesAgain(t *testing.T) {
+	t.Parallel()
+	f := newAskedFixture(t)
+	gone := "[attachment:99999999-9999-4999-8999-999999999999]"
+	f.does(f.hand(DelegateOptions{}), "agent-b", "Platform 3, see "+gone)
+	first := f.heard()
+	for range 3 {
+		f.later(2 * time.Second)
+	}
+	if tn, _ := f.turn(first); tn.Status != TurnFailed {
+		t.Fatalf("the turn whose file is gone is %s, want failed", tn.Status)
+	}
+	a := f.does(f.heard(), "agent-a-again", "It leaves from platform 3.")
+	has(t, "the prompt", asks(a.Prompt), askedAndUntold, "Platform 3, see")
+	hasNot(t, "the prompt", asks(a.Prompt), gone)
+	if n := f.count(`SELECT count(*) FROM bot_owner_posts WHERE body = 'It leaves from platform 3.' AND asked_message_id = $1`, f.asked.ID); n != 1 {
+		t.Errorf("%d posts with its words, want 1", n)
+	}
+	f.later(silentAfter * 2)
+	if n := f.count(`SELECT count(*) FROM bot_owner_posts`); n != 1 {
+		t.Errorf("%d posts in all, want 1", n)
+	}
+}
+
 // Only when the turn that was to recover it comes to nothing too does the owner get the post, once, with the words.
 func TestTheOwnerIsToldWhenTheRecoveryFailsToo(t *testing.T) {
 	t.Parallel()
