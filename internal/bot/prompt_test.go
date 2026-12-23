@@ -84,7 +84,8 @@ func TestPromptKeepsSkillsOutOfRepliesAndQuickMessagesLight(t *testing.T) {
 }
 
 // The prompt says how to write to the owner: what comes first, how long, one ask, links that open,
-// and which decisions reach the bot by themselves. It is for what the owner reads only.
+// and that only a goal's answer wakes the bot (answerGoalTx; nothing tells it of an approval). It is
+// for what the owner reads only.
 func TestPromptSaysHowToWriteToTheOwner(t *testing.T) {
 	t.Parallel()
 	for _, runtime := range []string{RuntimePaseo, RuntimeContainer} {
@@ -95,11 +96,13 @@ func TestPromptSaysHowToWriteToTheOwner(t *testing.T) {
 			t.Fatalf("%s: no section on writing to the owner", runtime)
 		}
 		for _, want := range []string{
-			"first sentence", "about 80 words", "a draft to approve", "a list they asked for", "run ids", "command names",
-			"One ask at a time", "one word", "what you checked", "https://", "did not do",
+			"The first sentence answers", "ask one thing next", "one word", "Never end with an ask",
+			"under 60 words", "about 80", "a draft to approve", "a list they asked for",
+			"your mistakes", "locked out", "unsafe, broken or unconfirmed", "waits on them", "deadline",
+			"run ids", "command names", "what you checked", "what you did not do", "https://",
 			"guest", "keep their own rules", "your own files",
-			"home zone", "routine",
-			"\"Done\"", "a proposal you filed", "session request", "a goal's question", "Nothing else",
+			"Every time", "home zone's first, then the owner's", "routine",
+			"answer to a goal's question wakes you", "\"Done\"", "No approval wakes you",
 		} {
 			if !strings.Contains(strings.Join(strings.Fields(section), " "), want) {
 				t.Errorf("%s: the section lacks %q:\n%s", runtime, want, section)

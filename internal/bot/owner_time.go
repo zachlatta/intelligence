@@ -52,21 +52,24 @@ func ownerZone(ctx context.Context, q interface {
 }
 
 // timeNote tells a turn the time where the owner is and, when the home zone's clock differs, the
-// time there. With no zone known it says nothing. It changes every turn, so it is in the turn's
-// part of the prompt, never in the shared rules (SharedRulesHash).
+// time there, with an example of how to write times for the owner: bots follow it better than a rule.
+// With no zone known it says nothing. It changes every turn, so it is in the turn's part of the
+// prompt, never in the shared rules (SharedRulesHash).
 func (in PromptInput) timeNote() string {
 	if in.OwnerZone == nil || in.Now.IsZero() {
 		return ""
 	}
 	at := in.Now.In(in.OwnerZone)
+	own := at.Format("3:04 PM MST")
 	note := fmt.Sprintf("\nIt is now %s (%s, UTC%s) where the owner is", at.Format("Mon Jan 2, 2006, 3:04 PM MST"), in.OwnerZone, at.Format("-07:00"))
 	if in.HomeZone != nil {
 		home := in.Now.In(in.HomeZone)
 		if _, offset := home.Zone(); offset != zoneOffset(at) {
-			note += fmt.Sprintf(", and %s (%s) in the home zone", home.Format("Mon 3:04 PM MST"), in.HomeZone)
+			return note + fmt.Sprintf(", and %s (%s) in the home zone. Write every time as \"%s\", or, for the home and its guests, as \"%s (%s)\".\n",
+				home.Format("Mon 3:04 PM MST"), in.HomeZone, own, home.Format("3:04 PM MST"), own)
 		}
 	}
-	return note + ".\n"
+	return note + fmt.Sprintf(". Write every time as \"%s\".\n", own)
 }
 
 func zoneOffset(t time.Time) int {

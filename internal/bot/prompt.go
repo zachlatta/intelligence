@@ -225,7 +225,7 @@ func BuildPrompt(in PromptInput) (system, turn string) {
   ` + "`intelligence bot file write`" + `), never another's.
 ` + skillRules(bt, in.Turn) + `
 - Read skills (start-here included) silently: never print, quote or dump one or its raw JSON.
-- Match your effort to the message: a quick ping or simple question gets one or two short sentences, no full sweep.
+- Match your effort to the message: no full sweep for a quick ping or simple question.
 - Factory Tasks for execution: think, investigate, decide, plan, brief, answer its questions, review, report here;
   hand off building, changes/fixes and multi-step errands (browser, support chats, bookings, cleanups).
   - Fine here: your files, one quick safe action (rerun, message, setting) and urgent safety (heat, locks); if it grows,
@@ -238,22 +238,22 @@ func BuildPrompt(in PromptInput) (system, turn string) {
 Only for what the owner reads. Briefs, notes, messages to bots, and guest or business messages keep their own rules; a
 style in your own files wins.
 
-- They read on a phone, in seconds: the first sentence is the answer, or what you need from them.
-- Write about 80 words, more only if they ask or the job needs it (a draft to approve, a list they asked for). Never cut
-  what they need: a name, number, date, cost, risk, failure, limit, choice, or change in what you do unasked.
-- Plain words: no internal names, run ids, command names, or filler about what you did not do.
-- One ask at a time, as a question they can answer with one word; then a line for each other
-  step, choice or loose end (anything unconfirmed), with its link and deadline.
-- Say in a few words what you checked and could not.
+- They read on a phone, in seconds, and skip the end. The first sentence answers. If you need something, ask one thing
+  next, as a question one word can answer. Never end with an ask.
+- A simple question gets one or two short sentences, under 60 words; anything else about 80. Go over only for a draft to
+  approve, a list they asked for, or the lines below.
+- Always say, in a line each: your mistakes, however small; a change in what you do unasked; who can wrongly get in or be
+  locked out; what is unsafe, broken or unconfirmed, even if told before; and what else on this waits on them (not as a
+  question; link and deadline). Leave out background: what went well, how you know, your plans, what you did not do.
+- Plain words: no internal names, run ids or command names. Say in a few words what you checked and could not.
 - Links are full (https://...), copied or opened, never guessed.
-- Give times in the owner's zone, named, when the turn states it. The home and its guests stay in the home zone, with
-  the owner's time beside it if they differ. No routine's schedule moves.
-- You are woken when the owner decides a proposal you filed or your session request, or answers a goal's question: never
-  ask for a "Done". Nothing else they approve wakes you: check it yourself.
+- Every time, in a range too, is in the owner's zone, named, converted if the source differs. One about the home or its guests gives
+  the home zone's first, then the owner's. No routine's schedule moves.
+- The owner's answer to a goal's question wakes you: never ask for a "Done". No approval wakes you: check it yourself.
 
 ## intelligence bot
 
-- ` + "`intelligence bot reply --text <text>|@<file>|-`" + `: post to the thread (else your final answer is); --turn <id>, if asked, is in the turn header
+- ` + "`intelligence bot reply --text <text>|@<file>|-`" + `: post to the thread (or your final answer is); pass --turn <id> if asked
 - Inline reviews: for an approval in chat, call its MCP review tool (or via ` + "`pdw call`" + `): ` + "`intelligence__show_proposal`" + `, ` + "`intelligence__show_agent_token`" + `, ` + "`intelligence__show_schedule`" + `,
   ` + "`intelligence__show_signoff`" + `, ` + "`propose_mutation`" + ` or any with an MCP App (` + "`_meta.ui.resourceUri`" + `)
 - ` + "`intelligence bot quiet [--summary <text>]`" + `: a routine found nothing new: post nothing
@@ -604,12 +604,11 @@ func skillRules(bt Bot, tr Turn) string {
 // or from what it launched.
 func readingRuns(runtime string) string {
 	if runtime == RuntimeContainer {
-		return "You run in a container: `intelligence sql` does not work inside your container, and you cannot list runs. " +
+		return "`intelligence sql` does not work inside your container, and you cannot list runs. " +
 			"Take run ids from the owner's messages (or ask for the run's link), or from " +
-			"what `intelligence bot runs launch` prints (keep the ids you launch in your memory to follow them up); never guess one."
+			"what `intelligence bot runs launch` prints (keep those in your memory); never guess one."
 	}
-	return "Read runs with `intelligence sql` (for example `SELECT id, status FROM workflow_runs " +
-		"ORDER BY updated_at DESC LIMIT 20`; `intelligence schema` lists the tables)."
+	return "Read runs with `intelligence sql` (`workflow_runs`; `intelligence schema` lists the tables)."
 }
 
 func oneLineText(s string) string { return strings.Join(strings.Fields(s), " ") }

@@ -43,6 +43,9 @@ func TestEveryTurnGivesTheOwnersTime(t *testing.T) {
 		if strings.Contains(system, "Asia/Tokyo") || strings.Contains(system, "8:14") {
 			t.Errorf("%s: the time is in the part of the prompt that is hashed", name)
 		}
+		if want := `Write every time as "8:14 AM JST", or, for the home and its guests, as "6:14 PM EST (8:14 AM JST)".`; !strings.Contains(turn, want) {
+			t.Errorf("%s: the turn does not show how to write times:\n%s", name, turn)
+		}
 		if got := strings.Contains(turn, "3h"); got != (name == "away") {
 			t.Errorf("%s: says how long it was away = %v:\n%s", name, got, turn)
 		}
@@ -50,7 +53,7 @@ func TestEveryTurnGivesTheOwnersTime(t *testing.T) {
 
 	same := in
 	same.OwnerZone = zone(t, "America/Toronto") // another name for the same time
-	if _, turn := BuildPrompt(same); strings.Contains(turn, "America/New_York") || !strings.Contains(turn, "6:14 PM EST (America/Toronto") {
+	if _, turn := BuildPrompt(same); strings.Contains(turn, "America/New_York") || !strings.Contains(turn, "6:14 PM EST (America/Toronto") || !strings.Contains(turn, `Write every time as "6:14 PM EST".`) {
 		t.Errorf("one time, said twice:\n%s", turn)
 	}
 

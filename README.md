@@ -5498,13 +5498,14 @@ turn settling asks for the next as soon as it is due:
   briefing, review and quick or urgent steps in its own turn, and verifying the brief's proof of
   done before reporting done). **Writing to the owner** covers only what the owner reads (briefs, notes,
   messages to bots and guest or business messages keep their own rules, and a style in the bot's own files
-  wins): the answer or the ask first, about 80 words unless more is needed, plain words, one ask at a
-  time, full links, times in the owner's zone, and which decisions wake the bot by themselves (a proposal
-  it filed, its session request, a goal's answer), so it never asks for a "Done". These shared rules are no
+  wins): the answer first, then one ask at most, never at the end; under 60 words for a simple question and about 80
+  for the rest, longer only for a draft, a list or what must be said (its mistakes, what is unsafe or broken, what
+  waits on the owner); plain words, full links, times in the owner's zone, and that a goal's answer wakes the bot by itself, so
+  it never asks for a "Done" (no approval wakes one). These shared rules are no
   longer than they were before that section (`TestSharedRulesDoNotGrow`): add a rule by cutting another.
   Every turn, a continuing one too, starts with the time where the owner is, by its zone's name: the zone
   their phone or browser last reported when they sent a bot a message (`owner_time_zones`). When the home
-  zone's clock (`NOTIFY_TIME_ZONE`) differs, its time is beside it, for the home and its guests. With no
+  zone's clock (`NOTIFY_TIME_ZONE`) differs, its time is beside it, for the home and its guests, and an example shows how to write both. With no
   zone known, neither is given. Both are in the turn, not in the rules that `prompt_rules_hash` covers, and
   routines keep the zones of their own schedules. A chat
   turn's whole prompt (what a new agent gets: a first turn, a restart, a model switch, a host move
