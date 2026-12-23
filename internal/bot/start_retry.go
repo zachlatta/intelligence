@@ -514,6 +514,18 @@ func retryFailedTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, now time.Time)
 	return queueRetryTx(ctx, tx, t.ID, exclude, now)
 }
 
+// DismissTurn takes the account's turn turnID of the bot ref names, which failed to answer a message,
+// off the owner's Needs you list: they need no answer any more. Doing it again changes nothing.
+func (s *Store) DismissTurn(ctx context.Context, account int64, actor Actor, ref, turnID string) (Turn, error) {
+	return s.changeBotTurn(ctx, account, actor, "", ref, turnID, func(tx pgx.Tx, _ Bot, t Turn, now time.Time) error {
+		if t.Status != TurnFailed || t.Kind != "message" {
+			return conflict("turn %s is a %s that is %s: only a message that a bot failed to answer is dismissed", t.ID, t.Kind, t.Status)
+		}
+		_, err := tx.Exec(ctx, `UPDATE bot_turns SET dismissed_at = coalesce(dismissed_at, $2) WHERE id = $1`, t.ID, now)
+		return err
+	})
+}
+
 // changeBotTurn runs fn on the account's turn turnID of the bot ref names, under the turn's row
 // lock, as actor (whose token, if any, must allow action), and returns the turn as fn left it.
 func (s *Store) changeBotTurn(ctx context.Context, account int64, actor Actor, action, ref, turnID string,

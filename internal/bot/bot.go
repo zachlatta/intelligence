@@ -873,14 +873,10 @@ func steerTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, thread string
 	if err != nil {
 		return "", "", err
 	}
-	who := "owner"
-	if m.Origin != OriginOwner {
-		who = m.Origin + " (" + m.Author + ")"
-	}
 	text := fmt.Sprintf("--- Follow-up in turn %s (bot %s) ---\n\n[%s, %s]\n%s\n\n"+
 		"This came in while you were working on this turn. Answer it together with the earlier messages, in one final "+
 		"answer (posted to the thread for you). If you already posted with `intelligence bot reply`, reply again for this.\n",
-		turn, b.Slug, who, m.CreatedAt.UTC().Format(time.RFC3339), m.Body)
+		turn, b.Slug, saidBy(m), m.CreatedAt.UTC().Format(time.RFC3339), m.Body)
 	var d Dispatch
 	err = pgx.BeginFunc(ctx, tx, func(sp pgx.Tx) error { // a savepoint: a refused command queues a turn instead
 		var err error
@@ -1041,17 +1037,23 @@ func nameClientMessage(ctx context.Context, tx pgx.Tx, m *Message, clientID stri
 	return err
 }
 
+// insertUserMessageTx records m, said to a bot, in its thread, and gives it its id.
+func insertUserMessageTx(ctx context.Context, tx pgx.Tx, account int64, m *Message) error {
+	if err := tx.QueryRow(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
+		VALUES ($1, $2, $3, 'user', $4, $5, $6, $7) RETURNING id`, account, m.BotID, m.ThreadID, m.Origin, m.Author, m.Body, m.CreatedAt).Scan(&m.ID); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, `UPDATE bot_threads SET last_message_at = $2 WHERE id = $1`, m.ThreadID, m.CreatedAt)
+	return err
+}
+
 // postUserMessage writes a user message to the bot's thread and binds it to a turn: a follow-up
 // to a turn still working on the thread joins it (steerTx); else it joins the thread's queued
 // turn, or queues one. The owner's answer to a goal that waits for one there (goalID, or with none
 // given the goal that asked last) goes to that goal instead, unless it is notAnswer. PostMessage and Delegate share it.
 func postUserMessage(ctx context.Context, tx pgx.Tx, account int64, b Bot, thread, origin, author, text, goalID string, notAnswer bool, ids []string, now time.Time) (Message, error) {
 	out := Message{BotID: b.ID, ThreadID: thread, Role: "user", Origin: origin, Author: author, Body: text, CreatedAt: now}
-	if err := tx.QueryRow(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
-		VALUES ($1, $2, $3, 'user', $4, $5, $6, $7) RETURNING id`, account, b.ID, thread, origin, author, text, now).Scan(&out.ID); err != nil {
-		return Message{}, err
-	}
-	if _, err := tx.Exec(ctx, `UPDATE bot_threads SET last_message_at = $2 WHERE id = $1`, thread, now); err != nil {
+	if err := insertUserMessageTx(ctx, tx, account, &out); err != nil {
 		return Message{}, err
 	}
 	if origin == OriginOwner && !notAnswer {

@@ -49,7 +49,7 @@ var agentTokenKnownColumns = map[string]bool{
 	"reason": true, "requested_scope": true, "requested_scope_value": true, "requested_actions": true,
 	"requested_ttl_seconds": true, "claim_hash": true, "created_at": true, "request_expires_at": true,
 	"scope": true, "scope_value": true, "actions": true, "ttl_seconds": true, "decided_at": true,
-	"decided_by": true, "decision_note": true, "expires_at": true, "claimed_at": true, "token_hash": true,
+	"decided_by": true, "asker_told_at": true, "requested_bot_turn_id": true, "decision_note": true, "expires_at": true, "claimed_at": true, "token_hash": true,
 	"token_prefix": true, "revoked_at": true, "revoked_by": true, "revoke_reason": true,
 	"last_used_at": true, "use_count": true, "decided_via": true,
 	// a workflows scope's selection and launch's repositories (agent_token_grants.go)
@@ -383,6 +383,9 @@ func (e *Engine) DecideAgentTokenInline(ctx context.Context, account int64, id, 
 		out, err = approveAgentTokenTx(ctx, tx, account, t.ID, shape, ttl, now, by, note, AgentTokenDecidedInMCPCard)
 		return err
 	})
+	if err == nil {
+		e.afterCommit(ctx, e.tellAskersBestEffort)
+	}
 	return out, err
 }
 

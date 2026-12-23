@@ -182,20 +182,7 @@ func readWaitingRuns(ctx context.Context, p *pgxpool.Pool, now time.Time) ([]wai
 		if !ok {
 			since = r.UpdatedAt
 		}
-		isSignoff := r.Status == workflow.ParkedSignoff || (r.Step >= 0 && r.Step < len(r.Steps) && (r.Steps[r.Step].Kind == workflow.KindSignoff || r.Steps[r.Step].RequireHumanSignoff))
-		target, err := workflow.EvaluateRunWaitTarget(ctx, p, workflow.RunWaitParams{
-			RunID:            r.ID,
-			WorkflowID:       r.WorkflowID,
-			Repo:             r.Repo,
-			RepoURL:          r.RepoURL,
-			IsSignoff:        isSignoff,
-			OwnerBotID:       r.OwnerBotID,
-			OwnerBotSlug:     r.OwnerBotSlug,
-			AskBlockedBy:     r.AskBlockedBy,
-			EscalatedToOwner: r.EscalatedToOwner,
-			HasPendingSecret: secrets[r.ID],
-			WaitedSince:      since,
-		}, now)
+		target, err := workflow.EvaluateRunWaitTarget(ctx, p, r.ID, now)
 		if err != nil {
 			return nil, nil, err
 		}

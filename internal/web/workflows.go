@@ -1657,27 +1657,7 @@ func runPage(cfg Config, v viewer) http.HandlerFunc {
 		}
 		var waitTarget workflow.RunWaitTarget
 		if run.Status == workflow.Waiting || run.Status == workflow.ParkedSignoff {
-			since := run.UpdatedAt
-			for _, ev := range events {
-				if ev.Kind == "ask" {
-					since = ev.At
-					break
-				}
-			}
-			isSignoff := run.Status == workflow.ParkedSignoff || (run.Step >= 0 && run.Step < len(run.Steps) && (run.Steps[run.Step].Kind == workflow.KindSignoff || run.Steps[run.Step].RequireHumanSignoff))
-			waitTarget, err = workflow.EvaluateRunWaitTarget(ctx, v.pool, workflow.RunWaitParams{
-				RunID:            run.ID,
-				WorkflowID:       run.WorkflowID,
-				Repo:             run.Repo,
-				RepoURL:          run.RepoURL,
-				IsSignoff:        isSignoff,
-				OwnerBotID:       run.OwnerBotID,
-				OwnerBotSlug:     run.OwnerBotSlug,
-				AskBlockedBy:     run.AskBlockedBy,
-				EscalatedToOwner: run.EscalatedToOwner,
-				HasPendingSecret: len(pendingSecrets) > 0,
-				WaitedSince:      since,
-			}, cfg.Now())
+			waitTarget, err = workflow.EvaluateRunWaitTarget(ctx, v.pool, run.ID, cfg.Now())
 			if err != nil {
 				http.Error(w, err.Error(), http.StatusInternalServerError)
 				return

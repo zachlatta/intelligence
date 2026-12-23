@@ -527,6 +527,9 @@ func (e *Engine) ApproveAgentToken(ctx context.Context, account int64, id, by st
 		out, err = approveAgentTokenTx(ctx, tx, account, t.ID, shape, ttl, now, by, note, AgentTokenDecidedInBrowser)
 		return err
 	})
+	if err == nil {
+		e.afterCommit(ctx, e.tellAskersBestEffort)
+	}
 	return out, err
 }
 
@@ -549,7 +552,7 @@ func (e *Engine) DenyAgentToken(ctx context.Context, account int64, id, by, note
 	if len(note) > maxAgentTokenReasonLen {
 		return bad("note must be at most %d characters", maxAgentTokenReasonLen)
 	}
-	return pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
 		t, err := e.lockAgentToken(ctx, tx, account, id)
 		if err != nil {
 			return err
@@ -561,6 +564,10 @@ func (e *Engine) DenyAgentToken(ctx context.Context, account int64, id, by, note
 			decided_via = $6 WHERE id = $1 AND account_id = $2`, t.ID, account, now, by, note, AgentTokenDecidedInBrowser)
 		return err
 	})
+	if err == nil {
+		e.afterCommit(ctx, e.tellAskersBestEffort)
+	}
+	return err
 }
 
 // RevokeAgentToken ends an approved token now (claimed or not). A pending request is denied instead.

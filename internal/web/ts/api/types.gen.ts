@@ -432,6 +432,25 @@ export interface BotRoster {
   bots: BotRosterRow[];
 }
 
+export interface NeedsYouRow {
+  kind: string;
+  id: string;
+  botId: string;
+  threadId: string;
+  asker: string;
+  text: string;
+  action: string;
+  revision: number;
+  askedAt: string;
+  older: boolean;
+}
+
+export interface NeedsYou {
+  items: NeedsYouRow[];
+  total: number;
+  recent: number;
+}
+
 export interface BotsNextPreset {
   key: string;
   label: string;
@@ -443,6 +462,7 @@ export interface BotsNextPreset {
 export interface BotsNextBoot {
   version: string;
   roster: BotRoster;
+  needs: NeedsYou;
   presets: BotsNextPreset[];
   dictation: string;
   pingMs: number;
@@ -843,12 +863,14 @@ export type BotSSEEvent =
 
 export interface BotRosterSSEEventMap {
   roster: BotRoster;
+  needs: NeedsYou;
   ready: BotStreamBeat;
   ping: BotStreamBeat;
 }
 
 export type BotRosterSSEEvent =
   | { type: "roster"; data: BotRoster; lastEventId: string }
+  | { type: "needs"; data: NeedsYou; lastEventId: string }
   | { type: "ready"; data: BotStreamBeat; lastEventId: string }
   | { type: "ping"; data: BotStreamBeat; lastEventId: string };
 

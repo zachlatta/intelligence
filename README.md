@@ -247,7 +247,8 @@ The hierarchy is hosts > workspaces > agents:
   bot's replies for the owner past that cursor — turns with an owner message, posted routine
   replies, or an explicit owner ask via `intelligence bot notify` or a goal needing owner
   attention; its `waiting_goal*` columns: the goal that waits for the owner's answer, also while
-  another runs), `bot_unread_messages` (those unread replies, one by one), `bot_message_senders` (who
+  another runs), `needs_you` (one row for each thing that waits on the owner: Needs you, below),
+  `bot_unread_messages` (those unread replies, one by one), `bot_message_senders` (who
   wrote each message: the owner, or a bot's or agent's name), `bot_thread_status` (each thread's own live activity) and `bot_routine_status`; `agent_approval_token_uses.bot_id` names the bot an agent token touched: Bots, below.
 - `gmail_connections` (the account's Gmail mailbox: its address, the account holder's own
   addresses, how far it is read, and its Google token, sealed with `CONNECTIONS_KEY`, so reading it
@@ -5673,6 +5674,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `POST /api/bots/{id}/read` `{}` | owner | 200 `{"lastReadMessageId"}`: the bot is read up to its newest message (`bot_reads`, never moving back) |
 | `POST /api/bots/{id}/turns/{tid}/cancel` | owner, token `launch`/`input` | cancel an unfinished turn |
 | `POST /api/bots/{id}/turns/{tid}/retry` | owner, token `launch`/`input` | queue a turn that could not start again, or a message's turn that failed without a reply, in a new turn (409 for any other, or a second time) |
+| `POST /api/bots/{id}/turns/{tid}/dismiss` `{}` | owner | 200 the turn: its message, which the bot failed to answer, no longer needs the owner (`dismissed_at`); 409 for any other turn |
 | `POST /api/bot-turns/{id}/reply` `{"text"}` | the turn's host | post the bot's reply to the turn's thread (`replied`, outcome `replied`) |
 | `POST /api/bot-turns/{id}/delegate` `{"to", "text"}` | the turn's host (primary bot only) | 201 delegate a task from the primary bot's active turn to another live bot (`origin_class = 'bot'`, depth-1 guarded, at most 5 per turn) |
 | `GET /api/bots/mcp/resource` (`?server=&uri=`) | owner | standard MCP `resources/read` proxy for Bot Chat MCP Apps (`ui://intelligence/review` in-process, or `ui://...` from PDW MCP under an opaque-origin CSP `sandbox allow-scripts allow-forms; img-src data:`) |
@@ -5707,17 +5709,59 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   long as one waits for you, whatever else runs) and, when it has replied since it was
   last opened, how many messages are unread (`bot_status.unread_count`); its models, runtime,
   routines and pages are in its chat's Workspace, not the list. A search pill at the top
-  filters it, on a phone too. The list stays live while a chat is open. The page switcher is a round
+  filters it, on a phone too. The list stays live while a chat is open. Above it is **Needs you** (below). The page switcher is a round
   button in the roster's corner, and the
   What's New note stays off the Bots pages (`data-quiet-whatsnew`; the switcher keeps its dot).
   The **Bots** menu item, and the page switcher
-  beside the proposals count, show how many bots have unread messages, on every page. New bot opens a form: a preset (Blank, Chief of staff,
+  beside the proposals count, show on every page how many things need you (`needs_you`, without those
+  over 7 days old), or, when none does, how many bots have unread messages. On an open `/bots` the count follows the roster's stream. New bot opens a form: a preset (Blank, Chief of staff,
   Personal Engineering Manager, Home Monitor, Host / Ops Assistant) fills in a stored template,
   an emoji and a role; then the slug (from the name), host, foreground and background models
   (each a model group from `model_groups`, Frontier Models preselected for the foreground, and an
   optional fixed `provider/model` offered from `provider_models`; with both, **Use first** says which
   runs first and which is the backup; a background left empty follows the foreground), runtime, notifications and quiet hours. It sends `POST
   /api/bots`.
+- **Needs you**, at the top of `/bots`: a row for each thing that waits on the owner, newest first, or
+  the line "Nothing needs you". The `needs_you` view is the one definition of what does, for the
+  list, the menu's count and, through `workflow_run_waits`, the alerts and the Workflows page:
+
+  | `kind` | what waits | settled by |
+  | --- | --- | --- |
+  | `goal` | a bot's goal that asks, whatever else the bot runs | **Answer**: its thread, the box ready |
+  | `proposal` | a pending proposal that is not stale or expired | **Approve** or **Not now** on the row for a plain run, after **Read and decide** when the row cannot show all of it; else **Open** |
+  | `permission` | a request for an agent approval token | the same, for one run and at most 24 hours, only to answer, approve or refuse; else **Open** |
+  | `run` | a workflow run that waits for the owner's answer (`workflow_run_wait_status.needs_owner`) | **Answer** or, for a sign-off or a secret, **Open**: the run's page |
+  | `failed` | a chat turn that failed with the owner's message unanswered, until they write to that bot again in any thread (an answer to a goal that has to wait counts too) | **Retry**, or **Never mind** (`bot_turns.dismissed_at`), which takes it off on every device |
+
+  A row says who asks, what, on at most two lines, and how long it has waited. `needs_you.action` is
+  `review` where something needs a closer look: a proposal with secret slots, on a burst devbox or
+  that changes a workflow or bot, and a wider or longer permission. Their row has no Approve, only
+  the way to their page. Nothing else is approved unseen either. `decide` (one tap) is only for an ask
+  that the row shows whole: a run's workflow, summary and prompt, or all that a permission would allow
+  and why. When its prompt or reason is longer, has formatting or a link that one line would hide, or
+  is cut on this screen, or the run names its own repository or computer or waits for another, it is
+  `preview`: the first tap opens the row in place, with the whole prompt (it scrolls inside the row),
+  the workflow, the repository and the computer, read through `/api/sql`, and the second is **Start
+  this run** (or **Approve**) or **Not now**. The asker goes by its name: a bot also when only its
+  words name it (`asking_bot`: `bot/<slug> turn <id>`, `bot:<slug>`), an agent by its title, and one with
+  neither is "An agent". A run's ask starts with its question or reason, without the "Blocked by"
+  line's own words. A run that waits for another run or a model says so without asking, so it is not
+  listed; one that asks the owner about a date or another run cannot be told from any other ask.
+  Approve and Not now call the same routes as those pages (`/api/workflow-proposals/{id}/approve`
+  with the revision that was shown, `/reject`, `/api/agent-tokens/{id}/approve`, `/deny`), with the
+  same checks, and a tap within half a second of the rows moving is not taken. What waits for over 7
+  days (`older`) folds into one line, "6 older requests". A message that was not sent is a row too,
+  with Retry; only the browser that holds it knows of it, so no other device or count does.
+- **Askers hear the decision** (`internal/workflow/askers.go`), so the owner need not write "Done". A
+  goal's answer, a run's input and a sign-off always went to the one that asked. When the owner
+  decides a proposal or a permission, or another bot or agent decides a proposal with its session or
+  token, whoever asked is told once, by the name of who decided, at once or within a minute
+  (`asker_told_at` on `workflow_proposals` and `agent_approval_tokens`): a bot by a message in the thread it
+  asked from (`origin_class = 'system'`, author `intelligence`), which a turn takes up, or, when the goal
+  that asked waits for the owner, by that goal going on with it; any other agent by a message in its
+  own chat, if it is still there. An approved token's agent has 20 seconds to claim it by itself
+  (`--wait` does) before it is told to. A bot or agent that decided its own
+  proposal is not told; a withdrawal and an ask that expired tell no one.
 - `/bots/{slug}` (`?thread=`, `?message=` to open the chat at one message, and a workspace tab's name after `#`, as in `#memory`; an archived bot
   by its id, read-only): the chat beside the roster
   (on a phone, the whole screen, with a back arrow to `/bots`). One slim header row names the bot,
@@ -5827,7 +5871,8 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   to the same address at `/bots`, its query kept.
 - `GET /api/bots/stream`: Server-Sent Events of the whole roster: `roster` (every
   bot as a row of the list shows it, in its order) first and whenever any bot changes
-  (`fleet.BotsTopic`), then `ready`, and a `ping` at each keepalive interval, so a page that slept
+  (`fleet.BotsTopic`), `needs` (the Needs you list) first and whenever it changes (looked at every 3
+  seconds too, as not every ask or decision has a topic), then `ready`, and a `ping` at each keepalive interval, so a page that slept
   can tell its connection died.
 - `GET /api/bots/{id}/stream` (`?thread=`, `?after_event_id=`, `?before_event_id=`, `?cards=all`: also the cards of
   messages before it, for a page that resumes): Server-Sent Events, as the run
@@ -5901,6 +5946,13 @@ grants, across turns, with no token to keep:
   The `workflow_run_wait_status` view says for every run who it waits on now (`waiting_on`), whether
   that is Zach (`needs_owner`), and why a bot's run came back to them (`fallback_reason`,
   `fallback_notice`); the stall watchdog's sweep keeps the stored `activity_waiting_on` in step.
+- **An agent's runs.** A run that an agent started with its agent approval token
+  (`workflow_runs.agent_token_id`) asks that agent first: while the token is live and lets it answer
+  (`input`, or `approve` at a sign-off, in its scope), the run neither alerts Zach nor is in their
+  Needs you list until its ask is 30 minutes old. Then, or as soon as the token can no longer answer,
+  it alerts them once (`ask_alerted_at`) and is listed. What only Zach can give goes to them at once,
+  as for a bot's runs, and a failure alerts as ever. `workflow_run_waits(as_of)` is the one rule for
+  every run, which the view above and the server both read.
 - **Ending.** It ends when it expires, when the owner revokes it on Agent tokens, when the bot
   gives it up (`intelligence bot session revoke`, which also withdraws a waiting request), or when
   the bot is archived (its live session revoked and a waiting request denied in the same

@@ -12,10 +12,14 @@ import type {
   BotsNextBoot,
   BotThread,
   BotThreadRequest,
+  DecideProposalRequest,
+  NeedsYou,
 } from "../api/types.gen";
 import { sqlLiteral } from "../bots/logic";
 import { openSSEStream } from "../api/sse";
+import { followBotsBadge } from "../lib/navbadges";
 import { applyEvent, emptyThread, hasOlder, lastMessageId, openAt, threadCancelTarget, waitingHere, withOlder, type OutMessage, type ThreadState } from "./chatstate";
+import type { Need } from "./needs";
 import { browserStore, Drafts, ScrollPlaces, type Draft, type KeyValue } from "./memory";
 import { Outbox, type SendFile } from "./outbox";
 import { BASE, parseRoute, Router, type Route } from "./router";
@@ -47,6 +51,8 @@ export interface Toast {
 export interface AppState {
   route: Route;
   roster: BotRosterRow[];
+  needs: NeedsYou; // what waits on the reader, as the server last said
+  settled: Record<string, true>; // rows of it settled here (needKey), until the server has said so too
   threads: Record<string, ThreadState>; // chats seen this visit, by thread
   threadLists: Record<string, ThreadRow[]>; // by bot
   panes: { botId: string; threadId: string }[]; // chats kept on the page, the one shown last
@@ -61,6 +67,8 @@ export interface AppState {
 const PANES = 5;
 const OFFLINE_AFTER_MS = 4000;
 const TOAST_MS = 6000;
+/** A row settled here stays away this long: what the server sends meanwhile may be from before. */
+const SETTLED_MS = 10_000;
 /** A sent message should come back on the stream; past this, the stream is asked again from before it. */
 const ECHO_MS = 3000;
 
@@ -152,6 +160,8 @@ export class Engine {
     this.store = new Store<AppState>({
       route: this.router.route,
       roster: deps.boot.roster.bots,
+      needs: deps.boot.needs,
+      settled: {},
       threads: {},
       threadLists: {},
       panes: [],
@@ -166,11 +176,16 @@ export class Engine {
   start(): void {
     this.roster = openLive<BotRosterSSEEventMap>({
       url: () => "/api/bots/stream",
-      events: ["roster", "ready", "ping"],
+      events: ["roster", "needs", "ready", "ping"],
       on: {
         roster: ({ bots }) => {
           this.store.set({ roster: bots });
+          this.badge();
           this.routed(); // the bot shown may be new here, renamed or archived
+        },
+        needs: (needs) => {
+          this.store.set({ needs });
+          this.badge();
         },
         ping: () => {},
       },
@@ -604,6 +619,50 @@ export class Engine {
   retryTurn(botId: string, turnId: string): Promise<boolean> {
     return this.attempt(() => fetchJSON("POST", `/api/bots/${encodeURIComponent(botId)}/turns/${encodeURIComponent(turnId)}/retry`, {},
       { redirectOnUnauthorized: true }));
+  }
+
+  /** decide approves a proposal or permission, or turns it down for now, as its own page does. */
+  async decide(n: Need, yes: boolean): Promise<boolean> {
+    const opts = { redirectOnUnauthorized: true };
+    const at = `/api/${n.kind === "proposal" ? "workflow-proposals" : "agent-tokens"}/${encodeURIComponent(n.id)}`;
+    const ok = await this.attempt(() => n.kind === "proposal"
+      ? fetchJSON<unknown, Partial<DecideProposalRequest>>("POST", `${at}/${yes ? "approve" : "reject"}`, yes ? { revision: n.revision } : { reason: "Not now" }, opts)
+      : fetchJSON("POST", `${at}/${yes ? "approve" : "deny"}`, yes ? {} : { note: "Not now" }, opts), yes ? "Approved." : "Turned down for now.");
+    if (ok) this.settle(n.key);
+    return ok;
+  }
+
+  /** retryNeed sends a message again that was not sent, or has the bot try again to answer one. */
+  async retryNeed(n: Need): Promise<boolean> {
+    if (n.kind === "unsent") {
+      this.outbox.retry(n.id);
+      return true;
+    }
+    const ok = await this.retryTurn(n.botId, n.id);
+    if (ok) this.settle(n.key);
+    return ok;
+  }
+
+  /** dismiss takes a failed message off the list on every device: it needs no answer any more. */
+  async dismiss(n: Need): Promise<boolean> {
+    const ok = await this.attempt(() => fetchJSON("POST", `/api/bots/${encodeURIComponent(n.botId)}/turns/${encodeURIComponent(n.id)}/dismiss`, {},
+      { redirectOnUnauthorized: true }));
+    if (ok) this.settle(n.key);
+    return ok;
+  }
+
+  /** badge keeps the menu's count, which other pages read as they load, with what the stream says. */
+  private badge(): void {
+    const { needs, roster } = this.store.get();
+    followBotsBadge(needs.recent, roster.filter((b) => !b.archived && b.unread > 0).length);
+  }
+
+  private settle(key: string): void {
+    this.store.set({ settled: { ...this.store.get().settled, [key]: true } });
+    setTimeout(() => {
+      const { [key]: _, ...settled } = this.store.get().settled;
+      this.store.set({ settled });
+    }, SETTLED_MS);
   }
 
   goalAction(botId: string, goalId: string, op: "pause" | "resume" | "cancel"): Promise<boolean> {

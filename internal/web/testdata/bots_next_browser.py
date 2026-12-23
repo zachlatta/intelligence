@@ -385,7 +385,7 @@ def switching(browser):
     expect(app.row("Two things")).to_be_visible()
 
     # the roster is live while another chat is open
-    order = lambda: app.page.locator("[data-roster] li").evaluate_all("els => els.slice(0, 2).map(e => e.dataset.bot)")
+    order = lambda: app.page.locator("[data-roster] li[data-bot]").evaluate_all("els => els.slice(0, 2).map(e => e.dataset.bot)")
     control("say", thread=scout, text="The **example feed** changed")
     expect(app.roster("scout").locator("[data-preview]")).to_have_text("The example feed changed")
     expect(app.roster("scout").locator("[data-unread]")).to_have_text("1")
@@ -2120,6 +2120,13 @@ def contrast(browser):
     print({k: {"text": min(t for t, _ in v), "borders": min(b for _, b in v)} for k, v in worst.items()})
 
 
+def settle_all():
+    """Nothing the demo was seeded with waits on the reader any more."""
+    control("sql", q="UPDATE agent_approval_tokens SET request_expires_at = now() WHERE status = 'pending'")
+    control("sql", q="UPDATE workflow_proposals SET expires_at = now() WHERE status = 'pending'")
+    control("sql", q="UPDATE workflow_runs SET status = 'canceled'")
+
+
 def addresses(browser):
     """Every address people and notifications already have opens what it names."""
     chief = main_thread("chief")
@@ -2183,9 +2190,14 @@ def addresses(browser):
     app.page.wait_for_url(base + "/bots/scout")
     expect(app.row("Please review")).to_be_visible()
 
-    # other pages' menu goes to Bots, and counts what is unread in it
+    # other pages' menu goes to Bots, and counts what needs the reader, else what is unread in it
     control("say", thread=chief, text="News from Chief")
     app.page.goto(base + "/workflows")
+    n = sql("SELECT count(*) FROM needs_you WHERE NOT older")[0][0]
+    expect(app.page.locator("#nav-sw-bots")).to_have_attribute("title", f"{n} things need you")
+    settle_all()
+    app.page.goto(base + "/workflows")
+    expect(app.page.locator("#nav-sw-bots")).to_have_attribute("title", "1 bot with unread messages")
     expect(app.page.locator("#nav-sw-bots")).to_have_text("1")
     app.page.locator(".nav-sw-btn").click()
     app.page.locator("#bots-nav").click()
@@ -2196,6 +2208,186 @@ def addresses(browser):
     expect(app.row("News from Chief")).to_be_visible()
     expect(app.roster("chief").locator("[data-unread]")).to_have_count(0)
     app.done()
+
+
+def propose_run(summary, slots="", prompt=""):
+    """Scout proposes a run, which nothing tells the page of; its id."""
+    control("propose", bot="scout", summary=summary, input=prompt)
+    if slots:
+        control("sql", q=f"UPDATE workflow_proposals SET secret_slots = '{slots}' WHERE summary = '{summary}'")
+    return sql(f"SELECT id::text FROM workflow_proposals WHERE summary = '{summary}'")[0][0]
+
+
+def needs(browser):
+    """The Needs you list: a row for each ask, on at most 3 lines, settled there in a tap or two; it follows what happens elsewhere."""
+    settle_all()
+    for n, screen in enumerate([TALL, {}]):
+        app = App(browser, **screen)
+        page = app.page
+        asks = page.locator("[data-needs] li[data-need]")
+        need = lambda i: page.locator(f"li[data-need-id='{i}']")
+        press = lambda button: (page.wait_for_timeout(550), button.tap() if screen else button.click())  # a tap just after the rows moved is not taken
+        expect(page.locator("[data-needs-none]")).to_have_text("Nothing needs you")
+        expect(asks).to_have_count(0)
+
+        # each kind of ask shows by itself within 5 seconds, though nothing tells the page
+        began = time.time()
+        plain = propose_run(f"Print the garden signs {n}")
+        expect(need(plain)).to_be_visible(timeout=5000)
+        check(time.time() - began < 5, f"a new ask took {time.time() - began:.1f} s to show")
+        secret = propose_run(f"Post the garden signs {n}", '[{"name":"EXAMPLE_TOKEN"}]')
+        add_goal("scout", f"Water the beds {n}", "active")
+        goal, side = add_goal("scout", f"Plan the beds {n}", "needs_input", "Which **bed** should I plant first, and should I keep the old labels? " + "The north one gets the sun and the south one the rain. " * 6)
+        control("sql", q=f"""INSERT INTO agent_approval_tokens (account_id, requested_host, requested_agent_id, reason, requested_scope, requested_actions, requested_ttl_seconds, claim_hash, request_expires_at, bot_id)
+            SELECT account_id, 'host-1', 'bot:scout', 'Answer the made-up runs {n}', 'all', ARRAY['approve', 'input'], 604800, 'x{n}', now() + interval '1 day', id FROM bots WHERE slug = 'scout'""")
+        wide = sql(f"SELECT id::text FROM agent_approval_tokens WHERE reason = 'Answer the made-up runs {n}'")[0][0]
+        control("sql", q=f"""INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, task_summary, input, status, note, created_at, updated_at)
+            SELECT account_id, id, 1, 'host-1', 'x', CASE WHEN o THEN 'Old job {n} ' || i ELSE 'Paint the shed {n}' END, 'in', 'waiting', 'Green or blue?', now() - interval '20 days',
+                now() - CASE WHEN o THEN interval '8 days' ELSE interval '3 hours' END FROM workflows, (SELECT i, i <= 6 AS o FROM generate_series(1, 7) i) x WHERE name = 'Task from Intelligence'""")
+        run = sql(f"SELECT id::text FROM workflow_runs WHERE task_summary = 'Paint the shed {n}'")[0][0]
+        api("POST", "/api/bots/chief/messages", {"text": f"Order the seeds {n}"})
+        failed = sql(f"SELECT turn_id::text FROM bot_messages WHERE body = 'Order the seeds {n}'")[0][0]
+        control("sql", q=f"UPDATE bot_turns SET status = 'failed', outcome = 'failed', error = 'its computer went away', finished_at = now() WHERE id = '{failed}'")
+        prompt = f"Print the big garden signs {n}.\n\n" + "\n".join(f"{i}. Then paint sign number {i} green." for i in range(1, 41)) + "\nLast, tidy the shed."
+        big = propose_run(f"Print the big garden signs {n}", prompt=prompt)
+        reason = "I would like to answer what this run asks while you garden. " * 5 + "That is all."
+        control("sql", q=f"""INSERT INTO agent_approval_tokens (account_id, requested_host, requested_agent_id, reason, requested_scope, requested_scope_value, requested_actions, requested_ttl_seconds, claim_hash, request_expires_at, bot_id)
+            SELECT account_id, 'host-1', 'bot:scout', '{reason}', 'run', '{run}', ARRAY['input'], 7200, 'y{n}', now() + interval '1 day', id FROM bots WHERE slug = 'scout'""")
+        narrow = sql(f"SELECT id::text FROM agent_approval_tokens WHERE claim_hash = 'y{n}'")[0][0]
+        for i in [secret, goal, wide, run, failed, big, narrow]:
+            expect(need(i)).to_be_visible(timeout=5000)
+        expect(asks).to_have_count(8 + 6)  # the six old runs are folded
+        expect(page.locator("[data-needs-count]")).to_have_text("8")
+
+        # the menu's badge and its title follow the list
+        badge = page.locator("#nav-sw-bots")
+        def badge_says(count, title):
+            expect(badge).to_have_text(count, timeout=5000)
+            expect(badge).to_have_attribute("title", title, timeout=5000)
+        badge_says("8", "8 things need you")
+        first_label = page.locator("#bots-unread").evaluate("e => e.parentElement.getAttribute('aria-label')")
+        check(first_label == "Bots, 8 need you", f"the menu says {first_label}")
+
+        # who, what and how long, on at most 3 lines, and nothing wider than the screen
+        expect(need(run).locator("[data-ask]")).to_have_text(f"Paint the shed {n}: Green or blue?")
+        expect(need(run).locator("time")).to_have_text("3h")
+        expect(need(goal).locator("[data-asker]")).to_have_text("Scout")
+        tall = page.evaluate("""() => [...document.querySelectorAll('[data-needs] > ul [data-need]')].flatMap(row => {
+            const lines = s => { const e = row.querySelector(s); return Math.round(e.getBoundingClientRect().height / parseFloat(getComputedStyle(e).lineHeight)); };
+            const n = lines('[data-asker]') + lines('[data-ask]');
+            return n > 3 ? [row.innerText + ' ' + n] : []; })""")
+        check(not tall, f"rows over 3 lines: {tall}")
+        check(page.evaluate(FITS), "the page is wider than the screen")
+
+        # what needs a closer look has no one-tap button: it opens its page
+        for i, url in [(secret, f"/workflow-proposals/{secret}"), (wide, f"/agent-tokens#token-{wide}")]:
+            expect(need(i).locator("[data-approve]")).to_have_count(0)
+            expect(need(i).locator("[data-review]")).to_have_attribute("href", url)
+        expect(need(run).locator("[data-answer-run]")).to_have_attribute("href", f"/workflow-runs/{run}")
+
+        # what a row cannot show in full opens in place, and is decided from there: two taps
+        expect(need(big).locator("[data-asker]")).to_have_text("Scout")
+        for i, yes, words, facts in [(narrow, "Approve", reason, {"Asks": f"May I answer asks for Paint the shed {n}, for 2 hours?"}),
+                                     (big, "Start this run", prompt, {"What": f"Print the big garden signs {n}", "Workflow": "Task from Intelligence", "Computer": "host-1"})]:
+            row = need(i)
+            expect(row.locator("[data-approve], [data-not-now]")).to_have_count(0)
+            press(row.get_by_role("button", name="Read and decide"))
+            expect(row.get_by_role("button", name=yes)).to_be_visible()
+            for label, value in facts.items():
+                expect(row.locator(f"[data-fact='{label}']")).to_have_text(value)
+            check(row.locator("[data-whole-text]").evaluate("e => e.textContent") == words, "the row does not show all of the words")
+            check(page.evaluate(FITS), "an open row is wider than the screen")
+            small = row.locator("button, a").evaluate_all("list => list.map(e => e.getBoundingClientRect().height)")
+            check(not screen or min(small) >= 44, f"touch targets of an open row: {small}")
+        box = need(big).locator("[data-whole-text]")
+        check(box.evaluate("e => e.scrollHeight > e.clientHeight && e.clientHeight < innerHeight / 2"), "a long prompt does not scroll inside its row")
+        expect(need(big).locator("[data-fact=Repository]")).not_to_be_empty()
+        if OUT:
+            need(big).screenshot(path=f"{OUT}/needs-open-{'phone' if screen else 'desktop'}.png")
+        # news of others does not close it
+        control("sql", q=f"UPDATE agent_approval_tokens SET status = 'denied', decided_at = now() WHERE id = '{narrow}'")
+        expect(need(narrow)).to_have_count(0, timeout=5000)
+        press(need(big).get_by_role("button", name="Start this run"))
+        expect(need(big)).to_have_count(0)
+        check(sql(f"SELECT status FROM workflow_proposals WHERE id = '{big}'") == [["applied"]], "the run was not started")
+        control("sql", q="UPDATE workflow_runs SET status = 'canceled' WHERE title <> 'x'")
+        badge_says("6", "6 things need you")  # one settled elsewhere, one here
+
+        # the old ones are one line until opened
+        older = page.locator("[data-needs-older]")
+        expect(older.locator("summary")).to_have_text("6 older requests")
+        expect(older.locator("li").first).to_be_hidden()
+        older.locator("summary").click()
+        expect(older.locator("li").first).to_be_visible()
+        older.locator("summary").click()
+
+        # one tap settles a plain ask, and the server has the decision
+        if OUT:
+            page.screenshot(path=f"{OUT}/needs-{'phone' if screen else 'desktop'}.png")
+        if n == 0:
+            press(need(plain).get_by_role("button", name="Not now"))
+            want = "rejected"
+        else:
+            press(need(plain).get_by_role("button", name="Approve"))
+            want = "applied"
+        expect(need(plain)).to_have_count(0)
+        check(sql(f"SELECT status FROM workflow_proposals WHERE id = '{plain}'") == [[want]], f"the proposal is not {want}")
+
+        # Never mind takes a failed message off for good
+        press(need(failed).get_by_role("button", name="Never mind"))
+        expect(need(failed)).to_have_count(0)
+        check(sql(f"SELECT dismissed_at IS NOT NULL FROM bot_turns WHERE id = '{failed}'") == [[True]], "Never mind is not kept on the server")
+
+        # Retry has the bot take the message on again
+        api("POST", "/api/bots/chief/messages", {"text": f"Order the bulbs {n}"})
+        failed = sql(f"SELECT turn_id::text FROM bot_messages WHERE body = 'Order the bulbs {n}'")[0][0]
+        control("sql", q=f"UPDATE bot_turns SET status = 'failed', outcome = 'failed', error = 'its computer went away', finished_at = now() WHERE id = '{failed}'")
+        expect(need(failed)).to_be_visible(timeout=5000)
+        press(need(failed).get_by_role("button", name="Retry"))
+        expect(need(failed)).to_have_count(0)
+        check(sql(f"SELECT status FROM bot_turns WHERE retry_of_turn_id = '{failed}'") == [["queued"]], "the message is not tried again")
+
+        # Answer goes to the goal's chat, its box ready; answered, its row goes
+        press(need(goal).get_by_role("button", name="Answer"))
+        expect(app.chat).to_have_attribute("data-pane", side)
+        expect(app.box).to_be_focused()
+        control("posts", refuse=1)
+        page.keyboard.type(f"The north one {n}")
+        app.chat.get_by_role("button", name="Send").click()
+        expect(app.row(f"The north one {n}").locator("[data-out=failed]")).to_be_visible()
+
+        # that answer was not sent: it is a row too, sent again from there
+        if screen:
+            app.chat.get_by_role("button", name="Back to Bots").tap()
+        unsent = page.locator("li[data-need=unsent]")
+        expect(unsent.locator("[data-asker]")).to_have_text("To Scout")
+        expect(unsent.locator("[data-ask]")).to_have_text(f"Not sent: “The north one {n}”")
+        control("posts")
+        press(unsent.get_by_role("button", name="Retry"))
+        expect(unsent).to_have_count(0)
+        expect(need(goal)).to_have_count(0)
+        eventually(lambda: sql(f"SELECT count(*) FROM bot_messages WHERE body = 'The north one {n}'") == [["1"]] or sql(f"SELECT count(*) FROM bot_messages WHERE body = 'The north one {n}'") == [[1]], "the answer was sent once")
+
+        # what is settled elsewhere goes within 5 seconds, down to nothing
+        began = time.time()
+        control("sql", q=f"UPDATE workflow_proposals SET status = 'rejected', decided_at = now() WHERE id = '{secret}'")
+        expect(need(secret)).to_have_count(0, timeout=5000)
+        check(time.time() - began < 5, f"a settled ask took {time.time() - began:.1f} s to go")
+        control("sql", q=f"UPDATE agent_approval_tokens SET status = 'denied', decided_at = now() WHERE id = '{wide}'")
+        control("sql", q=f"UPDATE workflow_runs SET status = 'canceled' WHERE id = '{run}'")
+        expect(page.locator("[data-needs] h2")).to_have_text("Nothing new needs you")
+        unread = lambda: sql("SELECT count(*) FROM bot_status WHERE deleted_at IS NULL AND unread_count > 0")[0][0]
+        main = main_thread("scout")
+        control("say", thread=main, text=f"Said while nothing waits {n}")
+        check(int(unread()) > 0, "no bot has unread messages")
+        badge_says(str(unread()), f"{unread()} {'bot' if int(unread()) == 1 else 'bots'} with unread messages")
+        for slug in [r[0] for r in sql("SELECT slug FROM bot_status WHERE deleted_at IS NULL AND unread_count > 0")]:
+            api("POST", f"/api/bots/{slug}/read", {})
+        expect(badge).to_be_hidden(timeout=5000)
+        control("sql", q="UPDATE workflow_runs SET status = 'canceled' WHERE status = 'waiting'")
+        expect(page.locator("[data-needs-none]")).to_have_text("Nothing needs you")
+        control("sql", q=f"UPDATE bot_goals SET status = 'canceled' WHERE status NOT IN ('completed', 'canceled')")
+        app.done()
 
 
 with sync_playwright() as p:

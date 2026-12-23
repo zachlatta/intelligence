@@ -1601,22 +1601,17 @@ func (e *Engine) MoveRun(ctx context.Context, host, runID string, m Move) (strin
 			return bad("%s", err)
 		}
 		if m.Move == "ask" {
-			var newStatus, summary, note string
+			var newStatus, note string
 			// An ask ahead leaves the run running with its note set: Zach is told at once all the same.
-			if err := tx.QueryRow(ctx, "SELECT status, task_summary, note FROM workflow_runs WHERE id = $1", r.ID).Scan(&newStatus, &summary, &note); err == nil &&
+			if err := tx.QueryRow(ctx, "SELECT status, note FROM workflow_runs WHERE id = $1", r.ID).Scan(&newStatus, &note); err == nil &&
 				(newStatus == Waiting || (m.ForStep != "" && newStatus == Running && note != "")) {
-				cur := r
-				cur.Status = newStatus
-				target, terr := e.runWaitTargetTx(ctx, tx, cur)
+				target, terr := EvaluateRunWaitTarget(ctx, tx, r.ID, e.Now())
 				if terr != nil {
 					return terr
 				}
 				if target.NeedsOwner {
-					label := runPushLabel(summary, r.Title)
-					p := askPush(r.Account, r.ID, label, m.Note)
-					p.msg.SuppressAndroidBrowserIfSSE = e.recordRunNotification(ctx, tx, r.Account, r.ID, "workflow_ask", label, p.msg)
-					if e.Push != nil {
-						addPush(ctx, p)
+					if err := e.alertAskTx(ctx, tx, r, m.Note); err != nil {
+						return err
 					}
 				}
 			}
@@ -1709,7 +1704,7 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 		at := e.Now()
 		waiting := strings.TrimSpace(m.WaitingOn)
 		if waitsOnPerson(r) {
-			target, err := e.runWaitTargetTx(ctx, tx, r)
+			target, err := EvaluateRunWaitTarget(ctx, tx, r.ID, e.Now())
 			if err != nil {
 				return "", err
 			}

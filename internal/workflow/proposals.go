@@ -26,6 +26,8 @@ type BotProposalHandler interface {
 	ApplyProposalTx(ctx context.Context, tx pgx.Tx, account int64, actorName, op, botID string, beforeJSON, proposedJSON []byte) (appliedBotID string, afterJSON []byte, stale bool, err error)
 	UndoProposalTx(ctx context.Context, tx pgx.Tx, account int64, actorName, op, botID string, beforeJSON, afterJSON []byte) (undoJSON []byte, err error)
 	CheckProposalFreshTx(ctx context.Context, tx pgx.Tx, account int64, op, botID string, beforeJSON []byte) (bool, error)
+	// TellDecisionTx has bot botID go on with text, the owner's decision of what turn turnID (if any) asked.
+	TellDecisionTx(ctx context.Context, tx pgx.Tx, account int64, botID, turnID, text string) error
 }
 
 type ProposalRequest struct {
@@ -726,6 +728,7 @@ func (e *Engine) DecideWithSecrets(ctx context.Context, account int64, actorUser
 		e.sendDependencyAlertsBestEffort(ctx)
 		e.reconcileDependenciesBestEffort(ctx)
 		flushPushes()
+		e.tellAskersBestEffort(ctx)
 	})
 	return refusal
 }

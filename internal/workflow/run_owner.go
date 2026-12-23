@@ -10,10 +10,6 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// BotOwnerWaitTimeout is how long a bot-owned run may wait on its bot before falling back to
-// Zach's Needs you list so no run can be lost by hiding it.
-const BotOwnerWaitTimeout = 12 * time.Hour
-
 // AgentTokenEscalate is the run action a bot or agent uses to explicitly escalate a waiting ask
 // or sign-off to Zach.
 const AgentTokenEscalate = "escalate"
@@ -92,217 +88,101 @@ func resolveBotOwnerTx(ctx context.Context, tx pgx.Tx, account int64, explicitBo
 	return "", "", nil
 }
 
-// RunWaitQuerier is the subset of pgx.Tx and pgxpool.Pool needed by EvaluateRunWaitTarget.
+// RunWaitQuerier is what EvaluateRunWaitTarget reads with: a transaction, or an account's pool.
 type RunWaitQuerier interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
-	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
 }
 
-// RunWaitParams holds the run fields needed to decide whether a waiting run belongs to its bot
-// owner or to Zach (via escalation or safety fallback).
-type RunWaitParams struct {
-	AccountID        int64 // 0 when querying through an account's RLS reader pool
-	RunID            string
-	WorkflowID       string
-	Repo             string
-	RepoURL          string
-	IsSignoff        bool
-	OwnerBotID       string
-	OwnerBotSlug     string
-	AskBlockedBy     string
-	EscalatedToOwner bool
-	HasPendingSecret bool
-	WaitedSince      time.Time // latest ask timestamp (or updated_at); zero if not yet waiting
-}
-
-// RunWaitTarget is the resolved waiting-on state for a run on an ask or sign-off.
+// RunWaitTarget is who a run's ask or sign-off waits on (workflow_run_waits).
 type RunWaitTarget struct {
-	// WaitingOn is "Zach" or the owning bot's display name.
+	// WaitingOn is "Zach", the owning bot's display name, or "the agent that started it".
 	WaitingOn string
 	// NeedsOwner is true when the run belongs in Zach's Needs you list, counts, and notifications.
 	NeedsOwner bool
-	// BotName is the owning bot's display name (or slug fallback), empty for Zach-owned runs.
-	BotName string
-	// FallbackNotice is non-empty when a bot-owned run fell back to Zach because the bot has not
-	// answered (waited > 12h, bot deleted, bot paused, or no active session that can answer it).
+	// FallbackNotice is non-empty when a run fell back to Zach because its bot or agent has not
+	// answered, or cannot.
 	FallbackNotice string
 }
 
-// EvaluateRunWaitTarget determines who a waiting run is waiting on at time now:
-//   - Zach-owned runs always wait on "Zach" (NeedsOwner = true).
-//   - Bot-owned runs wait on the bot's display name (NeedsOwner = false), EXCEPT:
-//   - asks with --blocked-by credential/money/destructive/security, pending secrets, or explicit
-//     escalation go to Zach;
-//   - safety fallbacks: if the bot is deleted, paused, has no active session that can answer this
-//     run, or the run has waited more than 12 hours, it falls back to Zach with a FallbackNotice
-//     saying which bot has not answered.
-func EvaluateRunWaitTarget(ctx context.Context, q RunWaitQuerier, p RunWaitParams, now time.Time) (RunWaitTarget, error) {
-	if p.OwnerBotID == "" && p.OwnerBotSlug == "" {
-		return RunWaitTarget{WaitingOn: "Zach", NeedsOwner: true}, nil
+// EvaluateRunWaitTarget is who an ask or sign-off of run runID waits on at time now, by the one rule
+// in SQL (workflow_run_waits, which the needs_you and workflow_run_wait_status views read too):
+//   - Zach's own runs wait on Zach;
+//   - a bot's run waits on its bot, and a run that an agent started with an agent approval token waits
+//     on that agent for 30 minutes, as long as the bot's session or the token can answer it;
+//   - asks with --blocked-by credential/money/destructive/security, pending secrets and explicit
+//     escalations always go to Zach, and so does a bot's run after 12 hours.
+func EvaluateRunWaitTarget(ctx context.Context, q RunWaitQuerier, runID string, now time.Time) (RunWaitTarget, error) {
+	var t RunWaitTarget
+	var name string
+	err := q.QueryRow(ctx, `SELECT owner_answers, bot_name, fallback_notice FROM workflow_run_waits($2) WHERE run_id = $1::uuid`, runID, now).
+		Scan(&t.NeedsOwner, &name, &t.FallbackNotice)
+	switch {
+	case t.NeedsOwner:
+		t.WaitingOn = "Zach"
+	case name != "":
+		t.WaitingOn = name
+	default:
+		t.WaitingOn = "the agent that started it"
 	}
-
-	botLabel := p.OwnerBotSlug
-	var botExists, botDeleted bool
-	var botStatus string
-	if uuidRe.MatchString(p.OwnerBotID) {
-		var name, slug string
-		var err error
-		if p.AccountID != 0 {
-			err = q.QueryRow(ctx, `SELECT name, slug, status, deleted_at IS NOT NULL FROM bots WHERE id = $1 AND account_id = $2`,
-				p.OwnerBotID, p.AccountID).Scan(&name, &slug, &botStatus, &botDeleted)
-		} else {
-			err = q.QueryRow(ctx, `SELECT name, slug, status, deleted_at IS NOT NULL FROM bots WHERE id = $1`,
-				p.OwnerBotID).Scan(&name, &slug, &botStatus, &botDeleted)
-		}
-		if err == nil {
-			botExists = true
-			if strings.TrimSpace(name) != "" {
-				botLabel = strings.TrimSpace(name)
-			} else if slug != "" {
-				botLabel = slug
-			}
-		} else if !errors.Is(err, pgx.ErrNoRows) {
-			return RunWaitTarget{}, err
-		}
-	}
-	if botLabel == "" {
-		botLabel = "bot"
-	}
-
-	if p.EscalatedToOwner || OwnerOnlyBlockedBy(p.AskBlockedBy) || p.HasPendingSecret {
-		return RunWaitTarget{WaitingOn: "Zach", NeedsOwner: true, BotName: botLabel}, nil
-	}
-
-	if !botExists || botDeleted || botStatus == "archived" {
-		return RunWaitTarget{
-			WaitingOn:      "Zach",
-			NeedsOwner:     true,
-			BotName:        botLabel,
-			FallbackNotice: botLabel + " has not answered (bot is deleted)",
-		}, nil
-	}
-	if botStatus == "paused" {
-		return RunWaitTarget{
-			WaitingOn:      "Zach",
-			NeedsOwner:     true,
-			BotName:        botLabel,
-			FallbackNotice: botLabel + " has not answered (bot is paused)",
-		}, nil
-	}
-
-	canAnswer, err := botHasActiveSessionForRun(ctx, q, p, now)
-	if err != nil {
-		return RunWaitTarget{}, err
-	}
-	if !canAnswer {
-		return RunWaitTarget{
-			WaitingOn:      "Zach",
-			NeedsOwner:     true,
-			BotName:        botLabel,
-			FallbackNotice: botLabel + " has not answered (no active session that can answer this run)",
-		}, nil
-	}
-
-	if !p.WaitedSince.IsZero() && now.Sub(p.WaitedSince) > BotOwnerWaitTimeout {
-		return RunWaitTarget{
-			WaitingOn:      "Zach",
-			NeedsOwner:     true,
-			BotName:        botLabel,
-			FallbackNotice: botLabel + " has not answered in over 12 hours",
-		}, nil
-	}
-
-	return RunWaitTarget{
-		WaitingOn:  botLabel,
-		NeedsOwner: false,
-		BotName:    botLabel,
-	}, nil
+	return t, err
 }
 
-func botHasActiveSessionForRun(ctx context.Context, q RunWaitQuerier, p RunWaitParams, now time.Time) (bool, error) {
-	if !uuidRe.MatchString(p.OwnerBotID) {
-		return false, nil
+// alertAskTx tells Zach that run r waits for his answer to note, and records that it did.
+func (e *Engine) alertAskTx(ctx context.Context, tx pgx.Tx, r run, note string) error {
+	var summary string
+	if err := tx.QueryRow(ctx, `UPDATE workflow_runs SET ask_alerted_at = $2 WHERE id = $1 RETURNING task_summary`, r.ID, e.Now()).Scan(&summary); err != nil {
+		return err
 	}
-	var rows pgx.Rows
-	var err error
-	if p.AccountID != 0 {
-		rows, err = q.Query(ctx, `SELECT scope, scope_value, coalesce(workflow_ids, '{}'::uuid[])::text[], coalesce(actions, '{}'::text[])
-			FROM agent_approval_tokens
-			WHERE bot_id = $1 AND account_id = $2 AND status = 'approved' AND claimed_at IS NOT NULL AND revoked_at IS NULL AND expires_at > $3`,
-			p.OwnerBotID, p.AccountID, now)
-	} else {
-		rows, err = q.Query(ctx, `SELECT scope, scope_value, coalesce(workflow_ids, '{}'::uuid[])::text[], coalesce(actions, '{}'::text[])
-			FROM agent_approval_tokens
-			WHERE bot_id = $1 AND status = 'approved' AND claimed_at IS NOT NULL AND revoked_at IS NULL AND expires_at > $2`,
-			p.OwnerBotID, now)
+	label := runPushLabel(summary, r.Title)
+	p := askPush(r.Account, r.ID, label, note)
+	p.msg.SuppressAndroidBrowserIfSSE = e.recordRunNotification(ctx, tx, r.Account, r.ID, "workflow_ask", label, p.msg)
+	if e.Push != nil {
+		addPush(ctx, p)
 	}
-	if err != nil {
-		return false, err
-	}
-	defer rows.Close()
+	return nil
+}
 
-	needAction := AgentTokenInput
-	if p.IsSignoff {
-		needAction = AgentTokenApprove
+// agentAsksDue selects the runs whose ask was left to the agent that started them, and is Zach's now:
+// its 30 minutes are over, or its token no longer lets it answer.
+const agentAsksDue = `SELECT r.id::text FROM workflow_runs r JOIN workflow_run_waits($1) w ON w.run_id = r.id
+	WHERE r.status = 'waiting' AND r.agent_token_id IS NOT NULL AND r.owner_bot_id IS NULL AND r.owner_bot_slug = ''
+	  AND w.needs_owner AND (r.ask_alerted_at IS NULL OR r.ask_alerted_at < w.waited_since)`
+
+// SendAgentAskAlerts alerts Zach, once each, of the asks that agentAsksDue selects.
+func (e *Engine) SendAgentAskAlerts(ctx context.Context) error {
+	rows, err := e.p.Query(ctx, agentAsksDue, e.Now())
+	if err != nil {
+		return err
 	}
-	for rows.Next() {
-		var tok AgentToken
-		if err := rows.Scan(&tok.Scope, &tok.ScopeValue, &tok.WorkflowIDs, &tok.Actions); err != nil {
-			return false, err
-		}
-		if !tok.HasAction(needAction) {
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return err
+	}
+	var failures []error
+	for _, id := range ids {
+		pctx, flush := e.CollectPushes(ctx)
+		err := pgx.BeginFunc(pctx, e.p, func(tx pgx.Tx) error {
+			// answered meanwhile, or locked by a move: the next pass looks again
+			r, err := scanRun(tx.QueryRow(pctx, runSelect+`WHERE r.id = $2 AND r.id::text IN (`+agentAsksDue+`) FOR UPDATE OF r SKIP LOCKED`, e.Now(), id))
+			if errors.Is(err, ErrNotFound) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			var note string
+			if err := tx.QueryRow(pctx, `SELECT note FROM workflow_runs WHERE id = $1`, id).Scan(&note); err != nil {
+				return err
+			}
+			return e.alertAskTx(pctx, tx, r, note)
+		})
+		if err != nil {
+			failures = append(failures, fmt.Errorf("run %s: %w", id, err))
 			continue
 		}
-		if agentTokenScopeMatches(tok, p.RunID, p.WorkflowID, p.Repo, p.RepoURL) {
-			return true, nil
-		}
+		flush()
 	}
-	return false, rows.Err()
-}
-
-// runWaitTargetTx loads the run's owner/ask/secret state inside tx and evaluates EvaluateRunWaitTarget.
-func (e *Engine) runWaitTargetTx(ctx context.Context, tx pgx.Tx, r run) (RunWaitTarget, error) {
-	var ownerBotID, ownerBotSlug, askBlockedBy, repoURL string
-	var escalated bool
-	var updatedAt time.Time
-	if err := tx.QueryRow(ctx, `SELECT coalesce(owner_bot_id::text, ''), owner_bot_slug, ask_blocked_by, escalated_to_owner, coalesce(repo_url, ''), updated_at
-		FROM workflow_runs WHERE id = $1`, r.ID).Scan(&ownerBotID, &ownerBotSlug, &askBlockedBy, &escalated, &repoURL, &updatedAt); err != nil {
-		return RunWaitTarget{}, err
-	}
-	if ownerBotID == "" && ownerBotSlug == "" {
-		return RunWaitTarget{WaitingOn: "Zach", NeedsOwner: true}, nil
-	}
-	var hasPendingSecret bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM workflow_run_secrets WHERE run_id = $1 AND status = 'pending')`, r.ID).Scan(&hasPendingSecret); err != nil {
-		return RunWaitTarget{}, err
-	}
-	var waitedSince time.Time
-	if r.Status == Waiting || r.Status == ParkedSignoff {
-		var askAt *time.Time
-		if err := tx.QueryRow(ctx, `SELECT max(at) FROM workflow_run_events WHERE run_id = $1 AND kind = 'ask'`, r.ID).Scan(&askAt); err != nil {
-			return RunWaitTarget{}, err
-		}
-		if askAt != nil {
-			waitedSince = *askAt
-		} else {
-			waitedSince = updatedAt
-		}
-	}
-	isSignoff := r.Status == ParkedSignoff || (r.Step >= 0 && r.Step < len(r.Def.Steps) && (r.Def.Steps[r.Step].Kind == KindSignoff || r.Def.Steps[r.Step].RequireHumanSignoff))
-	return EvaluateRunWaitTarget(ctx, tx, RunWaitParams{
-		AccountID:        r.Account,
-		RunID:            r.ID,
-		WorkflowID:       r.WorkflowID,
-		Repo:             r.Repo,
-		RepoURL:          repoURL,
-		IsSignoff:        isSignoff,
-		OwnerBotID:       ownerBotID,
-		OwnerBotSlug:     ownerBotSlug,
-		AskBlockedBy:     askBlockedBy,
-		EscalatedToOwner: escalated,
-		HasPendingSecret: hasPendingSecret,
-		WaitedSince:      waitedSince,
-	}, e.Now())
+	return errors.Join(failures...)
 }
 
 // escalateWithAgentToken explicitly escalates a waiting/parked_signoff run to Zach, updating
@@ -328,8 +208,8 @@ func (e *Engine) escalateWithAgentToken(ctx context.Context, t AgentToken, runID
 		if err != nil {
 			return err
 		}
-		var repoURL, ownerBotID, summary, note string
-		if err := tx.QueryRow(ctx, `SELECT coalesce(repo_url, ''), coalesce(owner_bot_id::text, ''), task_summary, note FROM workflow_runs WHERE id = $1`, r.ID).Scan(&repoURL, &ownerBotID, &summary, &note); err != nil {
+		var repoURL, ownerBotID, note string
+		if err := tx.QueryRow(ctx, `SELECT coalesce(repo_url, ''), coalesce(owner_bot_id::text, ''), note FROM workflow_runs WHERE id = $1`, r.ID).Scan(&repoURL, &ownerBotID, &note); err != nil {
 			return err
 		}
 		ownsRun := cur.BotID != "" && cur.BotID == ownerBotID
@@ -354,15 +234,12 @@ func (e *Engine) escalateWithAgentToken(ctx context.Context, t AgentToken, runID
 		if err := e.refreshActivity(ctx, tx, r); err != nil {
 			return err
 		}
-		label := runPushLabel(summary, r.Title)
 		pushNote := note
 		if reason != "" {
 			pushNote = reason + "\n\n" + note
 		}
-		p := askPush(r.Account, r.ID, label, pushNote)
-		p.msg.SuppressAndroidBrowserIfSSE = e.recordRunNotification(ctx, tx, r.Account, r.ID, "workflow_ask", label, p.msg)
-		if e.Push != nil {
-			addPush(ctx, p)
+		if err := e.alertAskTx(ctx, tx, r, pushNote); err != nil {
+			return err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE agent_approval_tokens SET use_count = use_count + 1, last_used_at = $2 WHERE id = $1`, cur.ID, now); err != nil {
 			return err
@@ -397,11 +274,13 @@ const botOwnedLive = `SELECT id::text FROM workflow_runs
 	WHERE (owner_bot_id IS NOT NULL OR owner_bot_slug <> '')
 	  AND status IN ('waiting', 'parked_signoff', 'running', 'stalled')`
 
-// ReconcileBotWaitFallbacks refreshes workflow_runs.activity_waiting_on for live bot-owned runs
-// whose effective wait target changed (for example after 12 hours, or when a bot is deleted,
-// paused, or loses its active session).
+// ReconcileBotWaitFallbacks refreshes workflow_runs.activity_waiting_on for live runs of a bot, or
+// that an agent started with its token, whose effective wait target changed (for example after 12
+// hours, or when a bot is deleted, paused, or loses its active session).
 func (e *Engine) ReconcileBotWaitFallbacks(ctx context.Context) error {
-	return e.refreshRunsWaitingOn(ctx, botOwnedLive+" ORDER BY id")
+	return e.refreshRunsWaitingOn(ctx, `SELECT id::text FROM workflow_runs
+		WHERE (owner_bot_id IS NOT NULL OR owner_bot_slug <> '' OR agent_token_id IS NOT NULL)
+		  AND status IN ('waiting', 'parked_signoff', 'running', 'stalled') ORDER BY id`)
 }
 
 // RefreshBotWaitingRuns updates workflow_runs.activity_waiting_on for live runs owned by the bot
@@ -461,7 +340,7 @@ func (e *Engine) refreshWaitingOnTx(ctx context.Context, tx pgx.Tx, id string) e
 	if err != nil || !waitsOnPerson(r) {
 		return err
 	}
-	target, err := e.runWaitTargetTx(ctx, tx, r)
+	target, err := EvaluateRunWaitTarget(ctx, tx, r.ID, e.Now())
 	if err != nil {
 		return err
 	}

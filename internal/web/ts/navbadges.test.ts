@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { installDom, type DomEnv } from "./testutil/dom.ts";
-import { BOTS_UNREAD_QUERY, PROPOSALS_QUERY, showNavBadges } from "./lib/navbadges.ts";
+import { BOTS_UNREAD_QUERY, followBotsBadge, NEEDS_YOU_QUERY, PROPOSALS_QUERY, showNavBadges } from "./lib/navbadges.ts";
 
 // lib/navbadges.ts: every signed-in page's menu shows the pending proposals and the bots with
 // unread messages, each read through the account's /api/sql.
@@ -34,6 +34,28 @@ describe("nav badges", () => {
     expect(sw.title).toBe("2 bots with unread messages");
     expect(BOTS_UNREAD_QUERY).toContain("unread_count > 0");
     expect(BOTS_UNREAD_QUERY).toContain("deleted_at IS NULL");
+  });
+
+  test("what needs the owner comes before what is unread", async () => {
+    dom = installDom({ html: NAV, url: "https://intelligence.test/hosts" });
+    await showNavBadges(answer({ [NEEDS_YOU_QUERY]: 1, [BOTS_UNREAD_QUERY]: 4 }) as typeof fetch);
+    expect(document.getElementById("bots-unread")?.textContent).toBe(" (1)");
+    expect(document.getElementById("bots-nav")?.getAttribute("aria-label")).toBe("Bots, 1 needs you");
+    expect((document.getElementById("nav-sw-bots") as HTMLElement).title).toBe("1 thing needs you");
+    await showNavBadges(answer({ [NEEDS_YOU_QUERY]: 3 }) as typeof fetch);
+    expect((document.getElementById("nav-sw-bots") as HTMLElement).title).toBe("3 things need you");
+  });
+
+  test("on a live page the bots' badge follows the page, not a slower read", async () => {
+    dom = installDom({ html: NAV, url: "https://intelligence.test/bots" });
+    const sw = document.getElementById("nav-sw-bots") as HTMLElement;
+    followBotsBadge(2, 1);
+    await showNavBadges(answer({ [PROPOSALS_QUERY]: 3, [NEEDS_YOU_QUERY]: 9 }) as typeof fetch);
+    expect([sw.textContent, sw.title, document.getElementById("proposals-count")?.textContent]).toEqual(["2", "2 things need you", " (3)"]);
+    followBotsBadge(0, 1);
+    expect([sw.textContent, sw.title]).toEqual(["1", "1 bot with unread messages"]);
+    followBotsBadge(0, 0);
+    expect([sw.hidden, sw.title, document.getElementById("bots-unread")?.textContent]).toEqual([true, "", ""]);
   });
 
   test("nothing unread shows nothing, and a failed read changes nothing", async () => {

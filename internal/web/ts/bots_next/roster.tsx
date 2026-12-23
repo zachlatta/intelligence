@@ -5,6 +5,7 @@ import { useEffect, useMemo, useState, type ReactNode } from "react";
 import type { BotRosterRow } from "../api/types.gen";
 import { matchesRosterFilter } from "../bots/logic";
 import { Engine } from "./engine";
+import { NeedsYou } from "./needsyou";
 import { AnswerButton, Avatar, cx, Icon, IconButton, Link, Time, useApp, useEngine } from "./ui";
 
 /** preview is a row's second line, and how it reads. */
@@ -54,6 +55,7 @@ export function Roster({ shown }: { shown: boolean }): ReactNode {
         <IconButton icon="plus" label="New bot" className="bg-raised" onClick={() => engine.router.go({ creating: true })} />
       </div>
       <nav aria-label="Bots" className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-2 pb-[calc(1.25rem+env(safe-area-inset-bottom,0px))] pt-2.5">
+        {!query && <NeedsYou />}
         {primary && !query && (
           <div data-hero className="flex flex-col items-center pb-4 pt-4 md:hidden">
             <Link to={{ bot: primary.slug }} label={`${primary.name}, your primary bot. ${preview(primary).text}${primary.unread ? `. ${primary.unread} unread` : ""}`}

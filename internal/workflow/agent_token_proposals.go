@@ -329,6 +329,7 @@ func (e *Engine) RejectProposalWithAgentToken(ctx context.Context, t AgentToken,
 		return refuse(refusal)
 	}
 	e.reconcileDependenciesBestEffort(ctx)
+	e.afterCommit(ctx, e.tellAskersBestEffort)
 	return out, nil
 }
 
@@ -911,6 +912,7 @@ func (e *Engine) ApproveProposalWithAgentToken(ctx context.Context, t AgentToken
 		e.sendDependencyAlertsBestEffort(ctx)
 		e.reconcileDependenciesBestEffort(ctx)
 		flushPushes()
+		e.tellAskersBestEffort(ctx)
 	})
 	return out, nil
 }

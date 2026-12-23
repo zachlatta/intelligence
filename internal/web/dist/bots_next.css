@@ -704,6 +704,9 @@ body.bots-next-body {
 #bots-next .block {
   display: block;
 }
+#bots-next .contents {
+  display: contents;
+}
 #bots-next .flex {
   display: flex;
 }
@@ -775,6 +778,9 @@ body.bots-next-body {
 }
 #bots-next .max-h-60 {
   max-height: calc(var(--spacing, 0.25rem) * 60);
+}
+#bots-next .max-h-\[40dvh\] {
+  max-height: 40dvh;
 }
 #bots-next .max-h-\[92dvh\] {
   max-height: 92dvh;
@@ -876,6 +882,9 @@ body.bots-next-body {
 #bots-next .resize {
   resize: both;
 }
+#bots-next .grid-cols-\[auto_minmax\(0\,1fr\)\] {
+  grid-template-columns: auto minmax(0,1fr);
+}
 #bots-next .flex-col {
   flex-direction: column;
 }
@@ -939,6 +948,9 @@ body.bots-next-body {
 #bots-next .gap-x-3 {
   column-gap: calc(var(--spacing, 0.25rem) * 3);
 }
+#bots-next .gap-y-1 {
+  row-gap: var(--spacing, 0.25rem);
+}
 #bots-next .gap-y-1\.5 {
   row-gap: calc(var(--spacing, 0.25rem) * 1.5);
 }
@@ -976,6 +988,9 @@ body.bots-next-body {
 }
 #bots-next .rounded-\[3px\] {
   border-radius: 3px;
+}
+#bots-next .rounded-\[10px\] {
+  border-radius: 10px;
 }
 #bots-next .rounded-\[14px\] {
   border-radius: 14px;
@@ -1113,6 +1128,9 @@ body.bots-next-body {
 #bots-next .p-8 {
   padding: calc(var(--spacing, 0.25rem) * 8);
 }
+#bots-next .px-1 {
+  padding-inline: var(--spacing, 0.25rem);
+}
 #bots-next .px-1\.5 {
   padding-inline: calc(var(--spacing, 0.25rem) * 1.5);
 }
@@ -1166,6 +1184,15 @@ body.bots-next-body {
 }
 #bots-next .pb-1 {
   padding-bottom: var(--spacing, 0.25rem);
+}
+#bots-next .pb-1\.5 {
+  padding-bottom: calc(var(--spacing, 0.25rem) * 1.5);
+}
+#bots-next .pb-2 {
+  padding-bottom: calc(var(--spacing, 0.25rem) * 2);
+}
+#bots-next .pb-3 {
+  padding-bottom: calc(var(--spacing, 0.25rem) * 3);
 }
 #bots-next .pb-4 {
   padding-bottom: calc(var(--spacing, 0.25rem) * 4);
@@ -1383,6 +1410,9 @@ body.bots-next-body {
 :is(:where(.group\/fold):is([open], :popover-open, :open) :is(#bots-next .group-open\/fold\:rotate-0)) {
   rotate: 0deg;
 }
+:is(:where(.group\/older):is([open], :popover-open, :open) :is(#bots-next .group-open\/older\:rotate-0)) {
+  rotate: 0deg;
+}
 :is(:where(.group\/steps):is([open], :popover-open, :open) :is(#bots-next .group-open\/steps\:rotate-180)) {
   rotate: 180deg;
 }
@@ -1402,6 +1432,9 @@ body.bots-next-body {
 }
 :is(#bots-next .\*\:first\:basis-44 > *):first-child {
   flex-basis: calc(var(--spacing, 0.25rem) * 44);
+}
+#bots-next .empty\:hidden:empty {
+  display: none;
 }
 #bots-next .focus-within\:border-muted:focus-within {
   border-color: var(--muted);
@@ -1430,6 +1463,9 @@ body.bots-next-body {
 }
 #bots-next .disabled\:opacity-30:disabled {
   opacity: 30%;
+}
+#bots-next .disabled\:opacity-50:disabled {
+  opacity: 50%;
 }
 #bots-next .disabled\:opacity-60:disabled {
   opacity: 60%;
@@ -1526,6 +1562,9 @@ body.bots-next-body {
   }
   #bots-next .pointer-coarse\:h-11 {
     height: calc(var(--spacing, 0.25rem) * 11);
+  }
+  #bots-next .pointer-coarse\:min-h-11 {
+    min-height: calc(var(--spacing, 0.25rem) * 11);
   }
 }
 @media (hover:none) {

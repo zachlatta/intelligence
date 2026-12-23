@@ -2,6 +2,7 @@
   // internal/web/ts/lib/navbadges.ts
   var PROPOSALS_QUERY = "SELECT count(*) FROM workflow_proposal_status WHERE effective_status='pending'";
   var BOTS_UNREAD_QUERY = "SELECT count(*) FROM bot_status WHERE deleted_at IS NULL AND unread_count > 0";
+  var NEEDS_YOU_QUERY = "SELECT count(*) FROM needs_you WHERE NOT older";
   async function count(fetchFn, query) {
     try {
       const r = await fetchFn("/api/sql?q=" + encodeURIComponent(query));
@@ -26,14 +27,22 @@
       sw.hidden = !n;
     }
   }
+  function showBots(needs, unread) {
+    if (needs) {
+      show("bots-unread", "nav-sw-bots", needs, (n) => n + " " + (n === 1 ? "thing needs" : "things need") + " you", (n) => "Bots, " + n + " " + (n === 1 ? "needs" : "need") + " you");
+    } else {
+      show("bots-unread", "nav-sw-bots", unread, (n) => n + " " + (n === 1 ? "bot" : "bots") + " with unread messages", (n) => "Bots, " + n + " with unread messages");
+    }
+  }
   async function showNavBadges(fetchFn = fetch) {
-    const [proposals, bots] = await Promise.all([count(fetchFn, PROPOSALS_QUERY), count(fetchFn, BOTS_UNREAD_QUERY)]);
+    const [proposals, bots, needs] = await Promise.all([count(fetchFn, PROPOSALS_QUERY), count(fetchFn, BOTS_UNREAD_QUERY), count(fetchFn, NEEDS_YOU_QUERY)]);
     if (proposals !== null) {
       show("proposals-count", "nav-sw-proposals", proposals, (n) => n + " pending " + (n === 1 ? "proposal" : "proposals"), (n) => "Proposals, " + n + " pending");
     }
-    if (bots !== null) {
-      show("bots-unread", "nav-sw-bots", bots, (n) => n + " " + (n === 1 ? "bot" : "bots") + " with unread messages", (n) => "Bots, " + n + " with unread messages");
-    }
+    if (document.getElementById("nav-sw-bots")?.hasAttribute("data-live"))
+      return;
+    if (needs !== null && (needs || bots !== null))
+      showBots(needs, bots ?? 0);
   }
 
   // internal/web/ts/proposalsbadge.ts

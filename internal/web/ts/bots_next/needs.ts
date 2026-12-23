@@ -1,0 +1,102 @@
+// What the Needs you list shows: what the server says waits on the reader (its needs_you view), and
+// the messages of theirs that were not sent, which only this browser knows of. No DOM.
+
+import type { NeedsYou, NeedsYouRow } from "../api/types.gen";
+import { sqlLiteral } from "../bots/logic";
+import type { OutMessage } from "./chatstate";
+
+/** Need is one row: the server's, or a message this browser did not get to send. */
+export interface Need extends Omit<NeedsYouRow, "revision"> {
+  key: string;
+  revision: number;
+  lostFiles: boolean; // unsent, and its files are gone: it is sent again from its chat
+}
+
+/** As the server's rows: older ones are folded. */
+const OLDER_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** needKey names a row; a proposal that was changed since is another one. */
+export function needKey(n: Pick<NeedsYouRow, "kind" | "id" | "revision">): string {
+  return `${n.kind}:${n.id}:${n.revision}`;
+}
+
+function unsent(m: OutMessage, nameOf: (botId: string) => string, now: number): Need {
+  const words = m.text.replace(/\s+/g, " ").trim() || m.files.join(", ");
+  return {
+    key: `unsent:${m.clientId}`, kind: "unsent", id: m.clientId, botId: m.botId, threadId: m.threadId, asker: `To ${nameOf(m.botId)}`,
+    text: `Not sent: “${words.length > 200 ? `${words.slice(0, 200).trimEnd()}…` : words}”`, action: "retry", revision: 0,
+    askedAt: m.createdAt, older: now - Date.parse(m.createdAt) > OLDER_MS, lostFiles: m.lostFiles === true,
+  };
+}
+
+export interface NeedLists {
+  recent: Need[];
+  older: Need[];
+  /** olderCount also counts those that the server left out of a very long list. */
+  olderCount: number;
+}
+
+/** needLists is every row, newest first, without those settled here that the server has yet to drop. */
+export function needLists(needs: NeedsYou, outbox: readonly OutMessage[], settled: Readonly<Record<string, true>>,
+  nameOf: (botId: string) => string, now: number): NeedLists {
+  const all = [
+    ...needs.items.map((n): Need => ({ ...n, key: needKey(n), lostFiles: false })).filter((n) => !settled[n.key]),
+    ...outbox.filter((m) => m.status === "failed").map((m) => unsent(m, nameOf, now)),
+  ].sort((a, b) => Date.parse(b.askedAt) - Date.parse(a.askedAt));
+  const older = all.filter((n) => n.older);
+  return { recent: all.filter((n) => !n.older), older, olderCount: older.length + Math.max(0, needs.total - needs.items.length) };
+}
+
+/** waited is how long a row has waited, in its biggest unit. */
+export function waited(askedAt: string, now: number): { short: string; long: string } {
+  const minutes = Math.max(0, Math.floor((now - Date.parse(askedAt)) / 60_000));
+  const say = (n: number, unit: string): { short: string; long: string } => ({ short: `${n}${unit[0]}`, long: `${n} ${unit}${n === 1 ? "" : "s"}` });
+  if (minutes < 1) return { short: "now", long: "less than a minute" };
+  if (minutes < 60) return say(minutes, "minute");
+  if (minutes < 48 * 60) return say(Math.floor(minutes / 60), "hour");
+  return say(Math.floor(minutes / 1440), "day");
+}
+
+/** What a row that opens in place shows before it is settled: all that Approve would allow. */
+export interface Preview {
+  facts: [label: string, value: string][];
+  textLabel: string;
+  text: string; // whole, as it was written
+}
+
+/** previewQuery reads it. A proposal that was changed since the row was shown has no answer. */
+export function previewQuery(n: Pick<Need, "kind" | "id" | "revision">): string {
+  const id = sqlLiteral(n.id);
+  if (n.kind === "permission") return `SELECT title, detail FROM needs_you WHERE kind = 'permission' AND id = ${id}::uuid`;
+  return `SELECT p.summary, p.input, p.before_state->>'name', p.repo, p.before_state->'definition'->'project'->>'mode', p.before_state->'definition'->'project'->>'directory',
+p.host, p.before_state->'definition'->>'host', (SELECT count(*) FROM workflow_proposal_dependencies d WHERE d.proposal_id = p.id)
+FROM workflow_proposals p WHERE p.id = ${id}::uuid AND p.revision = ${Math.trunc(n.revision)} AND p.status = 'pending'`;
+}
+
+/** previewOf is previewQuery's answer, or null when what was asked is gone or was changed. */
+export function previewOf(kind: string, rows: unknown[][]): Preview | null {
+  const row = rows[0]?.map((v) => (v === null || v === undefined ? "" : String(v)));
+  if (!row) return null;
+  if (kind === "permission") return { facts: [["Asks", row[0] ?? ""]], textLabel: "Why", text: row[1] ?? "" };
+  const [summary = "", input = "", workflow = "", repo = "", mode = "", directory = "", host = "", ownHost = "", after = "0"] = row;
+  const facts: Preview["facts"] = [
+    ["What", summary],
+    ["Workflow", workflow],
+    ["Repository", repo || (mode === "fixed" && directory) || (mode === "map" ? "Chosen by the workflow from its list" : "Found by the workflow")],
+    ["Computer", computer(host || ownHost)],
+  ];
+  if (Number(after) > 0) facts.push(["Starts", `after ${after === "1" ? "another run or request" : `${after} other runs or requests`}`]);
+  return { facts, textLabel: "Prompt", text: input };
+}
+
+const computer = (host: string): string => (host === "auto" ? "Whichever is free" : host || "The workflow's own");
+
+/** cardURL is the page that shows all of an ask, and settles it. "" for one that has only its chat. */
+export function cardURL(n: Pick<Need, "kind" | "id">): string {
+  switch (n.kind) {
+    case "proposal": return `/workflow-proposals/${encodeURIComponent(n.id)}`;
+    case "permission": return `/agent-tokens#token-${encodeURIComponent(n.id)}`;
+    case "run": return `/workflow-runs/${encodeURIComponent(n.id)}`;
+    default: return "";
+  }
+}

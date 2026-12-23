@@ -78,7 +78,7 @@ func (a *app) botSessionPost(acct accounts.Account, host string) http.HandlerFun
 		case "status":
 			a.botSessionStatus(w, r, acct.ID, b)
 		case "request":
-			t, err := a.wf.RequestBotAgentSession(r.Context(), acct.ID, host, b.ID, req.AgentTokenRequest)
+			t, err := a.wf.RequestBotAgentSession(workflow.WithBotTurn(r.Context(), turn.ID), acct.ID, host, b.ID, req.AgentTokenRequest)
 			if err != nil {
 				workflowResult(w, "", err)
 				return
@@ -90,7 +90,7 @@ func (a *app) botSessionPost(acct accounts.Account, host string) http.HandlerFun
 				"actions": t.RequestedActions, "launchRepos": t.RequestedLaunchRepos, "ttlSeconds": t.RequestedTTLSeconds,
 				"message": "Asked the owner for an agent session " + t.ID + " for bot " + b.Slug + ". Send them this link to approve or deny it: " +
 					approvalURL + " (in an MCP Apps chat, the Intelligence MCP tool show_agent_token, id " + t.ID + ", shows it inline). " +
-					"Once approved, this bot's turns use it at once; there is nothing to claim.",
+					"Once approved, this bot's turns use it at once; there is nothing to claim. You are told of the decision in this thread, so end your turn: they need not write back.",
 			})
 		case "revoke":
 			if err := a.wf.EndBotAgentSession(r.Context(), acct.ID, b.ID, "turn:"+turn.ID); err != nil {

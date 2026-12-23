@@ -354,7 +354,7 @@ func (e *Engine) SendSignoffDigests(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
-			target, err := e.runWaitTargetTx(ctx, tx, r)
+			target, err := EvaluateRunWaitTarget(ctx, tx, r.ID, e.Now())
 			if err != nil {
 				return err
 			}

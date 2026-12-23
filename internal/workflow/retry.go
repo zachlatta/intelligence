@@ -495,15 +495,17 @@ func (e *Engine) RunStartRetries(ctx context.Context) {
 // RunStallWatchdog bounds each pass and coordinates through row locks in Postgres. Each pass
 // checks V1 runs (ReconcileStalls), then V2 container runs (ReconcileContainerStalls), then
 // moves V2 runs into and out of their gateway and quota waits (ReconcileContainerWaits), decides
-// sign-off reviews whose change was read unheard (ReconcileSignoffReviews) and pushes sign-off
-// digests (SendSignoffDigests), then gives free land leases to waiting land requests and follows
+// sign-off reviews whose change was read unheard (ReconcileSignoffReviews), alerts Zach of asks
+// that the agent which started the run left unanswered (SendAgentAskAlerts), tells whoever asked for
+// a proposal or permission of its decision (TellAskers) and pushes sign-off digests
+// (SendSignoffDigests), then gives free land leases to waiting land requests and follows
 // lands that finished unheard (ReconcileLand).
 func (e *Engine) RunStallWatchdog(ctx context.Context) {
 	tick := time.NewTicker(time.Minute)
 	defer tick.Stop()
 	runStallWatchdog(ctx, tick.C, func(ctx context.Context) error {
 		return errors.Join(e.ReconcileStalls(ctx), e.ReconcileContainerStalls(ctx), e.ReconcileContainerWaits(ctx),
-			e.ReconcileSignoffReviews(ctx), e.ReconcileBotWaitFallbacks(ctx), e.SendSignoffDigests(ctx), e.ReconcileLand(ctx))
+			e.ReconcileSignoffReviews(ctx), e.ReconcileBotWaitFallbacks(ctx), e.SendAgentAskAlerts(ctx), e.TellAskers(ctx), e.SendSignoffDigests(ctx), e.ReconcileLand(ctx))
 	})
 }
 

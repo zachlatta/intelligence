@@ -831,7 +831,7 @@ describe("in a page", () => {
     document.hasFocus = () => focused;
     globalThis.fetch = (async (url: string) => (posts.push(String(url)), new Response(JSON.stringify({ columns: [], rows: [] }), { headers: { "Content-Type": "application/json" } }))) as unknown as typeof fetch;
     const row = { id: "b1", slug: "chief", name: "Chief", archived: false, defaultThreadId: "th-1" } as BotRosterRow;
-    const engine = new Engine({ boot: { version: "v", roster: { bots: [row] }, presets: [], dictation: "", pingMs: 60_000 }, local: memory(), session: memory() });
+    const engine = new Engine({ boot: { version: "v", roster: { bots: [row] }, needs: { items: [], total: 0, recent: 0 }, presets: [], dictation: "", pingMs: 60_000 }, local: memory(), session: memory() });
     try {
       engine.start();
       const live = (): FakeEventSource => {
@@ -918,7 +918,7 @@ describe("in a page", () => {
     });
     const begin = (): void => {
       const bots = ["chief", "scout"].map((slug) => ({ id: slug, slug, name: slug, archived: false, defaultThreadId: `th-${slug}` }) as BotRosterRow);
-      engine = new Engine({ boot: { version: "v", roster: { bots }, presets: [], dictation: "", pingMs: 60_000 }, local: memory(), session });
+      engine = new Engine({ boot: { version: "v", roster: { bots }, needs: { items: [], total: 0, recent: 0 }, presets: [], dictation: "", pingMs: 60_000 }, local: memory(), session });
       engine.start();
     };
     const last = (): FakeEventSource => FakeEventSource.sources.filter((x) => x.url.includes("/stream?")).at(-1) as FakeEventSource;

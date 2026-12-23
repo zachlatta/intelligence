@@ -158,20 +158,13 @@ func (e *Engine) keepAheadAsk(ctx context.Context, tx pgx.Tx, runID, msg string)
 	if err := e.parkRun(ctx, tx, r); err != nil {
 		return msg, err
 	}
-	target, err := e.runWaitTargetTx(ctx, tx, r)
+	target, err := EvaluateRunWaitTarget(ctx, tx, r.ID, e.Now())
 	if err != nil {
 		return msg, err
 	}
 	if target.NeedsOwner {
-		var summary string
-		if err := tx.QueryRow(ctx, "SELECT task_summary FROM workflow_runs WHERE id = $1", r.ID).Scan(&summary); err != nil {
+		if err := e.alertAskTx(ctx, tx, r, ahead.Note); err != nil {
 			return msg, err
-		}
-		label := runPushLabel(summary, r.Title)
-		p := askPush(r.Account, r.ID, label, ahead.Note)
-		p.msg.SuppressAndroidBrowserIfSSE = e.recordRunNotification(ctx, tx, r.Account, r.ID, "workflow_ask", label, p.msg)
-		if e.Push != nil {
-			addPush(ctx, p)
 		}
 	}
 	title := ""

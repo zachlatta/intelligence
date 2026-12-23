@@ -183,8 +183,8 @@ func readBotRoster(ctx context.Context, p *pgxpool.Pool) (botRoster, error) {
 }
 
 // botRosterStream is GET /api/bots/stream: Server-Sent Events that keep the account's whole roster
-// live, read through its read-only role. It sends roster (botRoster) first and whenever a bot
-// changes, ready after the first, and ping at each keepalive interval, which a page can hear: one
+// live, and what waits on the owner, read through its read-only role. It sends roster (botRoster) and
+// needs (needsYou) first and whenever one changes, ready after the first, and ping at each keepalive interval, which a page can hear: one
 // that stops hearing it (a phone back from sleep, a lost network) knows to connect again.
 func (a *app) botRosterStream(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -217,7 +217,22 @@ func (a *app) botRosterStream(v viewer) http.HandlerFunc {
 			last = next
 			return writeSSE(w, flusher, "roster", "", next)
 		}
-		if refresh() != nil || writeSSE(w, flusher, "ready", "", botStreamBeat{At: a.cfg.Now().UnixMilli()}) != nil {
+		var lastNeeds needsYou
+		refreshNeeds := func() error {
+			next, err := readNeedsYou(ctx, v.pool)
+			if err != nil {
+				if !errors.Is(err, context.Canceled) {
+					log.Printf("bot roster stream: needs you: %v", err)
+				}
+				return err
+			}
+			if reflect.DeepEqual(next, lastNeeds) {
+				return nil
+			}
+			lastNeeds = next
+			return writeSSE(w, flusher, "needs", "", next)
+		}
+		if refresh() != nil || refreshNeeds() != nil || writeSSE(w, flusher, "ready", "", botStreamBeat{At: a.cfg.Now().UnixMilli()}) != nil {
 			return
 		}
 		interval := a.sseKeepalive
@@ -226,12 +241,18 @@ func (a *app) botRosterStream(v viewer) http.HandlerFunc {
 		}
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
+		look := time.NewTicker(needsYouEvery)
+		defer look.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-wake:
-				if refresh() != nil {
+				if refresh() != nil || refreshNeeds() != nil {
+					return
+				}
+			case <-look.C:
+				if refreshNeeds() != nil {
 					return
 				}
 			case <-ticker.C:
@@ -257,6 +278,7 @@ type botsNextPreset struct {
 type botsNextBoot struct {
 	Version   string           `json:"version"`
 	Roster    botRoster        `json:"roster"`
+	Needs     needsYou         `json:"needs"`
 	Presets   []botsNextPreset `json:"presets"`
 	Dictation string           `json:"dictation"` // where dictation gets its token; "" when it is off
 	PingMs    int64            `json:"pingMs"`    // how often the roster stream sends ping
@@ -317,12 +339,12 @@ func (a *app) botsNextPage(v viewer) http.HandlerFunc {
 				data["UpdatedAt"] = f.UpdatedAt.UTC().Format(time.RFC3339)
 			}
 		}
-		roster, err := readBotRoster(ctx, v.pool)
+		roster, needs, err := readBotsHome(ctx, v.pool)
 		if err != nil {
 			fail(err)
 			return
 		}
-		boot := botsNextBoot{Version: a.cfg.Version, Roster: roster, Dictation: dictationPath(a.cfg), PingMs: defaultSSEInterval.Milliseconds()}
+		boot := botsNextBoot{Version: a.cfg.Version, Roster: roster, Needs: needs, Dictation: dictationPath(a.cfg), PingMs: defaultSSEInterval.Milliseconds()}
 		if a.sseKeepalive > 0 {
 			boot.PingMs = a.sseKeepalive.Milliseconds()
 		}

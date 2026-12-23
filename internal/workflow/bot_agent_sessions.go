@@ -43,7 +43,8 @@ func botTurnOf(ctx context.Context) any {
 // RequestBotAgentSession records bot botID's request, from its turn on host, for an agent session
 // shaped as req. It is refused while the bot has a request still waiting for the owner, and for
 // create: a bot's session manages runs, it does not make workflows. No claim secret is handed
-// out: the session is live once the owner approves it.
+// out: the session is live once the owner approves it, and the thread of the turn that ctx acts for
+// (WithBotTurn) is told of the decision (TellAskers).
 func (e *Engine) RequestBotAgentSession(ctx context.Context, account int64, host, botID string, req AgentTokenRequest) (AgentToken, error) {
 	now := e.Now().UTC()
 	ttl, reason, err := checkAgentTokenAsk(req, now)
@@ -85,11 +86,11 @@ func (e *Engine) RequestBotAgentSession(ctx context.Context, account int64, host
 		out, err = scanAgentToken(tx.QueryRow(ctx, `INSERT INTO agent_approval_tokens
 			(account_id, requested_host, requested_agent_id, reason, requested_scope, requested_scope_value,
 			 requested_actions, requested_ttl_seconds, claim_hash, created_at, request_expires_at,
-			 requested_workflow_ids, requested_launch_repos, bot_id)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::uuid[], $13, $14)
+			 requested_workflow_ids, requested_launch_repos, bot_id, requested_bot_turn_id)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::uuid[], $13, $14, $15)
 			RETURNING `+agentTokenColumns,
 			account, host, BotSessionAgentID(slug), reason, shape.scope, shape.value, shape.actions, ttl, hashSecret(secret), now,
-			now.Add(AgentTokenRequestTTL), shape.workflows, shape.launchRepos, botID))
+			now.Add(AgentTokenRequestTTL), shape.workflows, shape.launchRepos, botID, botTurnOf(ctx)))
 		return err
 	})
 	return out, err

@@ -33,6 +33,7 @@ type botsNextDemo struct {
 	srv        *httptest.Server
 	hostKey    string
 	transcript *runPageDemo
+	workflow   string // that bots propose runs of
 
 	mu     sync.Mutex // the transcript, and one control call at a time
 	agents int
@@ -101,6 +102,7 @@ func newBotsNextDemo(t *testing.T) *botsNextDemo {
 	}
 	demo.CookieName, demo.CookieValue = ts.cookie.Name, ts.cookie.Value
 	demo.h, demo.ts, demo.d, demo.hostKey = h, ts, d, keyOf(t, h, "host-1")
+	demo.workflow = fixedWorkflow(t, h)
 	demo.transcript = &runPageDemo{Host: "host-1", reg: fleet.New(d.Owner), seq: map[string]int{}}
 	demo.srv.Start()
 	return demo
@@ -138,6 +140,24 @@ func (demo *botsNextDemo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	anon(demo.h).ServeHTTP(w, r)
+}
+
+// asHost posts body to path with the host's key, as the intelligence CLI does.
+func (demo *botsNextDemo) asHost(ctx context.Context, path string, body any) error {
+	b, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, path, strings.NewReader(string(b)))
+	for name, value := range hostJSON(demo.hostKey) {
+		req.Header.Set(name, value)
+	}
+	rec := httptest.NewRecorder()
+	anon(demo.h).ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		return fmt.Errorf("%d %s", rec.Code, rec.Body)
+	}
+	return nil
 }
 
 // control does one thing a bot's host, or the connection, would; turns are named by their id.
@@ -196,17 +216,10 @@ func (demo *botsNextDemo) control(ctx context.Context, action string, v func(str
 		}
 		return "", err
 	case "reply": // the turn posts its reply, as intelligence bot reply does
-		body, _ := json.Marshal(map[string]string{"text": v("text")})
-		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/bot-turns/"+v("turn")+"/reply", strings.NewReader(string(body)))
-		for name, value := range hostJSON(demo.hostKey) {
-			req.Header.Set(name, value)
-		}
-		rec := httptest.NewRecorder()
-		anon(demo.h).ServeHTTP(rec, req)
-		if rec.Code != http.StatusCreated {
-			return "", fmt.Errorf("%d %s", rec.Code, rec.Body)
-		}
-		return "", nil
+		return "", demo.asHost(ctx, "/api/bot-turns/"+v("turn")+"/reply", map[string]string{"text": v("text")})
+	case "propose": // a bot proposes a run
+		return "", demo.asHost(ctx, "/api/workflow-proposals", map[string]string{"operation": "run", "workflowId": demo.workflow,
+			"summary": v("summary"), "input": cmp.Or(v("input"), "Do the made-up job"), "proposedBy": "bot:" + v("bot")})
 	case "finish":
 		var botID string
 		if err := db.QueryRow(ctx, `UPDATE bot_turns SET status = $2, error = $3, finished_at = now() WHERE id = $1 RETURNING bot_id::text`,
@@ -264,7 +277,7 @@ func TestBotsNextBrowser(t *testing.T) {
 	} else if skipped {
 		t.Skip(reason)
 	}
-	for _, part := range []string{"sending", "streaming", "switching", "scrolling", "phone", "workspace", "creating", "reconnecting", "details", "reading", "tabs", "starts", "threads", "reply", "contrast", "addresses", "waiting", "questions", "unread", "senders", "older", "folds", "thousand", "following"} {
+	for _, part := range []string{"sending", "streaming", "switching", "scrolling", "phone", "workspace", "creating", "reconnecting", "details", "reading", "tabs", "starts", "threads", "reply", "contrast", "addresses", "waiting", "questions", "unread", "senders", "older", "folds", "thousand", "following", "needs"} {
 		t.Run(part, func(t *testing.T) {
 			t.Parallel()
 			demo := newBotsNextDemo(t)

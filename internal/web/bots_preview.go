@@ -36,10 +36,15 @@ func botPreviewText(s string) string {
 	} else {
 		out = botPlainText(s)
 	}
-	if utf8.RuneCountInString(out) <= botPreviewRunes {
-		return out
+	return clipTo(out, botPreviewRunes)
+}
+
+// clipTo clamps s to most characters, with an ellipsis when cut.
+func clipTo(s string, most int) string {
+	if utf8.RuneCountInString(s) <= most {
+		return s
 	}
-	return strings.TrimRight(string([]rune(out)[:botPreviewRunes]), " ") + "…"
+	return strings.TrimRight(string([]rune(s)[:most]), " ") + "…"
 }
 
 // botQuestionText is what a goal asks its owner (bot_goals.blocked_reason, Markdown) as plain text,
