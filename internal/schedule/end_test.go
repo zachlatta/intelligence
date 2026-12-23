@@ -307,3 +307,43 @@ func TestEndOfAnEndedAndAResumedSchedule(t *testing.T) {
 		t.Fatalf("a replay ended a resumed schedule: %+v", s)
 	}
 }
+
+// A queued start waits for the account before it takes the workflow, the order a workflow's edit
+// takes them in, so the two cannot deadlock.
+func TestQueuedStartLocksTheAccountFirst(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	id := f.create(browser, Spec{Every: "1h", Overlap: OverlapQueue})
+	f.hour()
+	f.clock.Set(f.clock.Now().Add(time.Hour)) // the next slot is due, behind the first run
+
+	edit, err := f.pool.Begin(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = edit.Rollback(f.ctx) }()
+	if _, err := edit.Exec(f.ctx, `SELECT id FROM accounts WHERE id = $1 FOR NO KEY UPDATE`, f.account); err != nil {
+		t.Fatal(err)
+	}
+	ticked := make(chan error, 1)
+	go func() { ticked <- f.svc.Tick(f.ctx) }()
+	deadline := time.Now().Add(20 * time.Second)
+	for f.count(`SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the start never waited for the account")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, err := edit.Exec(f.ctx, `SELECT id FROM workflows WHERE id = $1 FOR UPDATE NOWAIT`, f.workflow); err != nil {
+		t.Fatalf("the start holds the workflow while it waits for the account: %v", err)
+	}
+	if err := edit.Rollback(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-ticked; err != nil {
+		t.Fatal(err)
+	}
+	if n := f.runs(id); n != 2 {
+		t.Fatalf("%d runs, want the queued one too", n)
+	}
+}

@@ -27,7 +27,11 @@ func TestMain(m *testing.M) {
 			os.Exit(runWebGroups(parallel))
 		}
 	}
-	os.Exit(dbtest.RunWithTemplate(m))
+	code := dbtest.RunWithTemplate(m)
+	if cliDir != "" {
+		_ = os.RemoveAll(cliDir)
+	}
+	os.Exit(code)
 }
 
 func TestDatabaseFixturesAreIsolated(t *testing.T) {

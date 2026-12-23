@@ -25,12 +25,16 @@ import (
 // runner's agent socket, the server's route, the scheduler and Postgres, with disposable accounts,
 // hosts, clocks and repositories.
 
+// cliDir is where cliBinary built, "" until it did. TestMain removes it.
+var cliDir string
+
 // cliBinary builds cmd/intelligence once for the package's tests.
 var cliBinary = sync.OnceValues(func() (string, error) {
 	dir, err := os.MkdirTemp("", "intelligence-cli")
 	if err != nil {
 		return "", err
 	}
+	cliDir = dir
 	bin := filepath.Join(dir, "intelligence")
 	build := exec.Command("go", "build", "-trimpath", "-buildvcs=false", "-o", bin, "../../cmd/intelligence")
 	build.Env = append(os.Environ(), "CGO_ENABLED=0", "GOFLAGS=")

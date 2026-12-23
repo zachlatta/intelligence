@@ -854,12 +854,10 @@ func runInput(sc Schedule, slot time.Time, kind string, v2 bool) string {
 func (s *Service) start(ctx context.Context, tx pgx.Tx, sc Schedule, slot, now time.Time, kind, actor string, deps []string, note string) (run string, refused error, err error) {
 	spCtx, commitPushes := s.Engine.CollectPushes(ctx)
 	err = pgx.BeginFunc(spCtx, tx, func(sp pgx.Tx) error {
-		v2, startErr := s.Engine.WorkflowIsV2Tx(spCtx, sp, sc.Account, sc.WorkflowID)
-		if startErr != nil {
-			return startErr
-		}
+		var startErr error
 		run, startErr = s.Engine.StartScheduledRunTx(spCtx, sp, sc.Account, workflow.ScheduledRun{
-			ScheduleID: sc.ID, WorkflowID: sc.WorkflowID, Title: sc.Name, Input: runInput(sc, slot, kind, v2), Host: sc.Host, Repo: sc.Repo,
+			ScheduleID: sc.ID, WorkflowID: sc.WorkflowID, Title: sc.Name, Host: sc.Host, Repo: sc.Repo,
+			Input:     func(v2 bool) string { return runInput(sc, slot, kind, v2) },
 			Override:  workflow.OrchestratorOverride{Provider: sc.Provider, Model: sc.Model, Thinking: sc.Thinking},
 			DependsOn: deps, RequestedAt: slot,
 		})
