@@ -244,9 +244,9 @@ details.review-full[open] > summary { margin-bottom: .75rem; }
   </div>
 </section>
 {{end}}
-{{with .Prefill}}<section class="prefill-box" id="prefill" data-prefill-id="{{.ID}}">
-  <div class="prefill-head"><h2>Suggestion</h2>{{with .RecommendText}}<span class="badge">{{.}}</span>{{end}}<span class="meta">from {{.Author}} · {{at .Created "minute"}}</span></div>
-  {{with .Note}}<p class="prefill-note">{{.}}</p>{{end}}
+{{with .Prefill}}{{if or (not $.AdviceVerdict) (and .HasEdits (eq $.Operation "run"))}}<section class="prefill-box" id="prefill" data-prefill-id="{{.ID}}">
+  <div class="prefill-head"><h2>{{if $.AdviceVerdict}}Suggested edits{{else}}Suggestion{{end}}</h2>{{if not $.AdviceVerdict}}{{with .RecommendText}}<span class="badge">{{.}}</span>{{end}}{{end}}<span class="meta">from {{.Author}} · {{at .Created "minute"}}</span></div>
+  {{if not $.AdviceVerdict}}{{with .Note}}<p class="prefill-note">{{.}}</p>{{end}}{{end}}
   {{if and .HasEdits (eq $.Operation "run")}}<p class="meta">The suggested edits are filled in below. Change anything, then Apply edits. Approving stays a separate step.</p>
   <label for="prefill-summary">Summary</label><input type="text" id="prefill-summary" maxlength="2000" value="{{.FormSummary}}">
   <label for="prefill-repo">Repository</label><input type="text" id="prefill-repo" maxlength="1000" value="{{.FormRepo}}" placeholder="Found by the workflow">
@@ -254,7 +254,7 @@ details.review-full[open] > summary { margin-bottom: .75rem; }
   <label for="prefill-input">Full task input</label><textarea id="prefill-input" rows="8">{{.FormInput}}</textarea>{{end}}
   <div class="review-actions">{{if and .HasEdits (eq $.Operation "run")}}<button type="button" class="btn" data-prefill-apply="{{.ID}}">Apply edits</button>{{end}}<button type="button" class="btn ghost" data-dismiss-prefill="{{.ID}}">Dismiss</button></div>
   <p id="prefill-error" role="alert"></p>
-</section>{{end}}
+</section>{{end}}{{end}}
 {{if or .Dependencies .Dependents}}<section class="review-card" id="dependencies"><div class="review-card-head"><div><p class="eyebrow">Order</p><h2>Dependency graph</h2></div></div>
 {{if .Dependencies}}<p class="dep-label">Waits on · starts automatically once satisfied after approval</p><ul class="dep-list">{{range .Dependencies}}<li><span class="pill s-{{.Status}}">{{.Status}}</span><a href="{{.URL}}">{{or .Title .ShortID}}</a><span class="chip">{{.Kind}} <code>{{.ShortID}}</code></span><span class="chip">{{.Condition}}</span><span class="chip">{{.State}}</span></li>{{end}}</ul>{{end}}
 {{if .Dependents}}<p class="dep-label">Depended on by</p><ul class="dep-list">{{range .Dependents}}<li><span class="pill s-{{.Status}}">{{.Status}}</span><a href="{{.URL}}">{{or .Title .ShortID}}</a><span class="chip">{{.Kind}} <code>{{.ShortID}}</code></span><span class="chip">{{.Condition}}</span></li>{{end}}</ul>{{end}}

@@ -48,6 +48,32 @@ func (s *Store) TellDecisionTx(ctx context.Context, tx pgx.Tx, account int64, bo
 	return publish(ctx, tx, account, b.ID)
 }
 
+// TellAdviceTx delivers primary-bot advice on an open request to the asking bot's thread (the
+// turn's thread when still unarchived, else the bot's main chat), without answering or resuming
+// any goal waiting on the owner and without recording an owner reply. A deleted bot is told nothing.
+func (s *Store) TellAdviceTx(ctx context.Context, tx pgx.Tx, account int64, botID, turnID, text string) error {
+	b, err := loadBot(ctx, tx, account, botID, true)
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	now := s.now()
+	thread := b.DefaultThreadID
+	if turnID != "" {
+		err = tx.QueryRow(ctx, `SELECT h.id::text FROM bot_turns t JOIN bot_threads h ON h.id = t.thread_id
+			WHERE t.id = $1::uuid AND t.bot_id = $2::uuid AND h.archived_at IS NULL`, turnID, b.ID).Scan(&thread)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+	}
+	if _, err := postUserMessage(ctx, tx, account, b, thread, OriginSystem, decisionAuthor, text, "", true, nil, now); err != nil {
+		return err
+	}
+	return publish(ctx, tx, account, b.ID)
+}
+
 // answerWithDecisionTx posts text in goal g's thread and has the goal go on with it.
 func (s *Store) answerWithDecisionTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, g Goal, text string, now time.Time) error {
 	m := Message{BotID: b.ID, ThreadID: g.ThreadID, Role: "user", Origin: OriginSystem, Author: decisionAuthor, Body: text, CreatedAt: now}

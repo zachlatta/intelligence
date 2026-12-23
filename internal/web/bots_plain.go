@@ -34,8 +34,12 @@ var (
 	// what asks its reader for something, or links to what only the owner can approve
 	botAsksRe = regexp.MustCompile(`(?i)\bneeds? your\b|\bfor your (?:approval|ok)\b|\bwaiting (?:for|on) you\b|/agent-tokens#token-`)
 	// a negative or no-action phrase immediately before "for <name>", "needs <name>", or an ask
-	botNegBeforeRe = regexp.MustCompile(`(?i)(?:^|[\s([—–-])(?:nothing|none|zero|no\s+(?:action|need|input|work|reply|response|change|changes|item|items|thing|things|approval|decision|further\s+\w+)|not|never|without|no\s+longer|(?:does|do|did|will|would|should|can)\s+not|(?:doesn|don|didn|won|wouldn|shouldn|can)['’]t)(?:\s+(?:needed|required|left|else|here|there|to\s+\w+))?\s*$`)
-	botURLRe       = regexp.MustCompile(`https?://\S+`)
+	botNegBeforeRe = regexp.MustCompile(`(?i)(?:^|[\s([—–-])(?:(?:nothing|none|zero)(?:\s+(?:more|new|else|left|further|pending|urgent))?|no\s+(?:action|need|input|work|reply|response|change|changes|item|items|thing|things|approval|decision|further\s+\w+)|not|never|without|no\s+longer|(?:does|do|did|will|would|should|can)\s+not|(?:doesn|don|didn|won|wouldn|shouldn|can)['’]t)(?:\s+(?:needed|required|left|else|here|there|to\s+\w+))?\s*$`)
+	// an exception or later obligation in the same sentence keeps a negative mention in view
+	botExceptionAfterRe = regexp.MustCompile(`(?i)\b(?:except|unless|but|other\s+than|apart\s+from|save\s+for|only\s+to|however)\b|\buntil\b[^.!?\n]*,\s*(?:then|after|when)\b`)
+	// a direct address whose whole sentence says nothing is needed ("Ann, nothing for you to do.")
+	botNoActionAfterRe = regexp.MustCompile(`(?i)^\s*(?:nothing(?:\s+(?:more|new|else|left|further))?(?:\s+(?:for\s+you|here|there))?(?:\s+to\s+do(?:\s+\w+)?)?|no\s+(?:action|need|input|work)(?:\s+(?:needed|required|from\s+you|for\s+you))?(?:\s+\w+)?|you\s+(?:do\s+not|don['’]t)\s+need\s+to\b[^.!?\n]*)\s*$`)
+	botURLRe           = regexp.MustCompile(`https?://\S+`)
 )
 
 // botReadableLines are the lines of Markdown s with words to read, code blocks left out, as plain text.
@@ -152,18 +156,38 @@ func botNegatedBefore(body string, pos int) bool {
 	return botNegBeforeRe.MatchString(prefix)
 }
 
+// botSentenceAfter returns the remainder of the sentence starting at byte offset pos in body
+// (up to the next sentence-ending punctuation or newline).
+func botSentenceAfter(body string, pos int) string {
+	if pos >= len(body) {
+		return ""
+	}
+	rest := body[pos:]
+	if i := strings.IndexAny(rest, "\n.!?"); i >= 0 {
+		rest = rest[:i]
+	}
+	return rest
+}
+
 // botSpeaksTo reports whether body speaks to one of names (each what someone goes by, or a username
 // that starts with it): a line begins with it, a question names it, or something is for them or asked
-// of the reader. Negative/no-action mentions ("Nothing for Ann to do", "Does not need Ann") fold.
+// of the reader. Pure negative/no-action mentions ("Nothing for Ann to do", "Nothing new for Ann",
+// "Ann, nothing for you to do") fold unless an exception or later ask follows in the same sentence.
 func botSpeaksTo(body string, names ...string) bool {
 	for _, loc := range botAsksRe.FindAllStringIndex(body, -1) {
-		if !botNegatedBefore(body, loc[0]) {
+		if !botNegatedBefore(body, loc[0]) || botExceptionAfterRe.MatchString(botSentenceAfter(body, loc[1])) {
 			return true
 		}
 	}
 	for _, idx := range botAddressRe.FindAllStringSubmatchIndex(body, -1) {
-		// Groups 1..4 are the captured name alternatives; group 4 is `\b(?:[Ff]or|[Nn]eeds?)\s+([A-Z][a-z]{2,})\b`.
-		if idx[8] >= 0 && botNegatedBefore(body, idx[0]) {
+		rest := botSentenceAfter(body, idx[1])
+		hasException := botExceptionAfterRe.MatchString(rest)
+		// Group 4 is `\b(?:[Ff]or|[Nn]eeds?)\s+([A-Z][a-z]{2,})\b`.
+		if idx[8] >= 0 && botNegatedBefore(body, idx[0]) && !hasException {
+			continue
+		}
+		// Groups 1 and 2 are line-start direct addresses ("Ann, ...", "@ann ...").
+		if (idx[2] >= 0 || idx[4] >= 0) && !hasException && botNoActionAfterRe.MatchString(rest) {
 			continue
 		}
 		var name string

@@ -28,6 +28,8 @@ type BotProposalHandler interface {
 	CheckProposalFreshTx(ctx context.Context, tx pgx.Tx, account int64, op, botID string, beforeJSON []byte) (bool, error)
 	// TellDecisionTx has bot botID go on with text, the owner's decision of what turn turnID (if any) asked.
 	TellDecisionTx(ctx context.Context, tx pgx.Tx, account int64, botID, turnID, text string) error
+	// TellAdviceTx delivers primary-bot advice to bot botID without answering or resuming any waiting goal.
+	TellAdviceTx(ctx context.Context, tx pgx.Tx, account int64, botID, turnID, text string) error
 	// WakeAdviceTx wakes the primary bot in its advice thread with a batched list of open requests to advise on.
 	WakeAdviceTx(ctx context.Context, tx pgx.Tx, account int64, botID, text string) error
 }

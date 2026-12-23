@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/zachlatta/intelligence/internal/bot"
+	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 func TestRequestAdviceAPIAndLifecycle(t *testing.T) {
@@ -341,8 +342,9 @@ func TestRequestAdviceAddendumNotNowTellAskersAboutSelfPrefillAndWithdraw(t *tes
 		t.Fatalf("after withdraw needsYou row = %+v, want empty advice", r)
 	}
 
-	// 2. Single-opinion rule with workflow_prefill: MCP prefill does NOT look like primary bot advice,
-	// and primary bot advice supersedes it so a proposal never shows two opinions.
+	// 2. M2: Advice and other agents' prefills must NEVER erase each other, while never showing two opinions.
+	// Order A: MCP prefill with suggested edits THEN primary-bot advice -> both stay active in DB,
+	// page shows primary bot's opinion + MCP suggested edits form WITHOUT MCP's recommendation/note.
 	rec := call(t, anon(h), http.MethodPost, "/api/workflow-proposals", `{"operation":"run","workflowId":"`+wf+`","summary":"Check soil pH","input":"Test east bed pH","proposedBy":"Gardener"}`, hostJSON(key))
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("create p2 = %d %s", rec.Code, rec.Body)
@@ -351,8 +353,8 @@ func TestRequestAdviceAddendumNotNowTellAskersAboutSelfPrefillAndWithdraw(t *tes
 		ID string `json:"id"`
 	}
 	decodeBotBody(t, rec.Body.Bytes(), &p2)
-	needsExec(t, d, `INSERT INTO workflow_prefill_entries (account_id, proposal_id, target_kind, recommendation, note, created_by)
-		SELECT account_id, id, 'proposal', 'look_first', 'External client note', 'mcp:12345678-1234-4123-8123-123456789012' FROM workflow_proposals WHERE id = $1::uuid`, p2.ID)
+	needsExec(t, d, `INSERT INTO workflow_prefill_entries (account_id, proposal_id, target_kind, summary, input, recommendation, note, created_by)
+		SELECT account_id, id, 'proposal', 'Check east soil pH', 'Run east bed pH test', 'look_first', 'External client note', 'mcp:12345678-1234-4123-8123-123456789012' FROM workflow_proposals WHERE id = $1::uuid`, p2.ID)
 	// Needs you must NOT show MCP prefill as primary bot advice.
 	if r := needOf(needsRows(t, h), p2.ID); r == nil || r.AdviceVerdict != "" {
 		t.Fatalf("MCP prefill leaked into primary advice: %+v", r)
@@ -362,13 +364,33 @@ func TestRequestAdviceAddendumNotNowTellAskersAboutSelfPrefillAndWithdraw(t *tes
 	if !strings.Contains(page1, "External client note") || strings.Contains(page1, "No advice yet.") {
 		t.Fatalf("proposal page with MCP prefill unexpected:\n%s", page1)
 	}
-	// Primary bot advises on p2 -> supersedes MCP prefill so ONLY one opinion renders!
+	// Primary bot advises on p2 -> MCP prefill stays active for its suggested edits, while page shows
+	// ONLY primary bot's opinion (no MCP recommendation/note) + usable suggested edits form!
 	if code := advise(chiefTurn, map[string]any{"id": p2.ID, "revision": 1, "verdict": "approve", "reason": "Quick soil check is safe."}); code != http.StatusOK {
 		t.Fatalf("advise over prefill = %d, want 200", code)
 	}
+	if n := needsValue[int](t, d, `SELECT count(*) FROM workflow_prefills WHERE active AND proposal_id = $1::uuid AND source = 'mcp'`, p2.ID); n != 1 {
+		t.Fatalf("MCP prefill active count after primary advice = %d, want 1 (must not be erased)", n)
+	}
 	page2 := call(t, h, http.MethodGet, "/workflow-proposals/"+p2.ID, "", nil).Body.String()
-	if !strings.Contains(page2, "Chief of Staff: Approve.") || strings.Contains(page2, "External client note") {
-		t.Fatalf("proposal page should show only primary bot advice (never two opinions):\n%s", page2)
+	if !strings.Contains(page2, "Chief of Staff: Approve.") || strings.Contains(page2, "External client note") || !strings.Contains(page2, "Run east bed pH test") {
+		t.Fatalf("proposal page should show primary opinion + MCP edits without second opinion:\n%s", page2)
+	}
+	// Order B: Primary-bot advice THEN MCP prefill -> primary-bot advice stays active (never erased)!
+	p3 := needsProposal(t, h, key, wf, "Check west soil pH", map[string]any{"proposedBy": "Gardener"}, nil)
+	if code := advise(chiefTurn, map[string]any{"id": p3, "revision": 1, "verdict": "not_now", "reason": "Wait for rain to stop."}); code != http.StatusOK {
+		t.Fatalf("advise p3 = %d, want 200", code)
+	}
+	if _, err := h.(*testServer).srv.wf.PrefillForAccount(t.Context(), needsValue[int64](t, d, `SELECT account_id FROM workflow_proposals WHERE id = $1::uuid`, p3),
+		"mcp:12345678-1234-4123-8123-123456789012", workflow.PrefillRequest{Target: p3, Recommend: "approve", Note: "Asker says approve", Input: "Updated west pH brief"}); err != nil {
+		t.Fatalf("PrefillForAccount after advice: %v", err)
+	}
+	if r := needOf(needsRows(t, h), p3); r == nil || r.AdviceVerdict != "not_now" || r.AdviceReason != "Wait for rain to stop." {
+		t.Fatalf("primary advice erased by later MCP prefill: %+v", r)
+	}
+	page3 := call(t, h, http.MethodGet, "/workflow-proposals/"+p3, "", nil).Body.String()
+	if !strings.Contains(page3, "Chief of Staff: Not now.") || strings.Contains(page3, "Asker says approve") || !strings.Contains(page3, "Updated west pH brief") {
+		t.Fatalf("proposal page after later MCP prefill unexpected:\n%s", page3)
 	}
 
 	// 3. Request about the primary bot itself filed by another bot -> "Chief of Staff, about itself: ..."
@@ -390,5 +412,146 @@ func TestRequestAdviceAddendumNotNowTellAskersAboutSelfPrefillAndWithdraw(t *tes
 	aboutPage := call(t, h, http.MethodGet, "/workflow-proposals/"+aboutChief.ID, "", nil).Body.String()
 	if !strings.Contains(aboutPage, "Chief of Staff, about itself: Approve.") {
 		t.Fatalf("about-self proposal page missing 'Chief of Staff, about itself: Approve.'")
+	}
+}
+
+// M1: "not now" advice delivered to an asking bot whose turn belongs to a needs_input goal must NOT
+// resume the goal, clear its question, remove it from Needs you, or log an owner reply.
+func TestNotNowAdviceDoesNotResumeWaitingGoal(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	sendReport(t, h, wfReport())
+	key := keyOf(t, h, "host-1")
+
+	chief, chiefTurn := startedBotTurn(t, h, "chief")
+	needsExec(t, d, `UPDATE bots SET name = 'Chief of Staff', is_primary = true WHERE id = $1`, chief.ID)
+	gardener, gardenerTurn := startedBotTurn(t, h, "gardener")
+	needsExec(t, d, `UPDATE bots SET name = 'Gardener' WHERE id = $1`, gardener.ID)
+
+	// Attach a needs_input goal to gardenerTurn, and request a bot session from that same turn.
+	goalID := needsValue[string](t, d, `INSERT INTO bot_goals (account_id, bot_id, thread_id, title, objective, status, blocked_reason, created_by)
+		SELECT account_id, id, $2, 'Plan spring beds', 'Plan beds', 'needs_input', 'Which bed first?', 'owner'
+		FROM bots WHERE id = $1 RETURNING id::text`, gardener.ID, gardener.DefaultThreadID)
+	needsExec(t, d, `UPDATE bot_turns SET goal_id = $2::uuid WHERE id = $1::uuid`, gardenerTurn, goalID)
+
+	rec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+gardenerTurn+"/agent-session",
+		`{"op":"request","scope":"all","actions":["input"],"ttl":"1h","reason":"Answer garden runs"}`, hostJSON(key))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("gardener session request = %d %s", rec.Code, rec.Body)
+	}
+	var perm struct {
+		ID string `json:"id"`
+	}
+	decodeBotBody(t, rec.Body.Bytes(), &perm)
+
+	// Chief advises not_now on Gardener's permission request (which triggers TellAskers).
+	if rec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+chiefTurn+"/advise",
+		`{"id":"`+perm.ID+`","revision":0,"verdict":"not_now","reason":"Too broad for now."}`, hostJSON(key)); rec.Code != http.StatusOK {
+		t.Fatalf("not_now advise = %d %s", rec.Code, rec.Body)
+	}
+
+	// Goal must STILL be needs_input with its question intact, STILL in needs_you, and NO owner reply event!
+	var status, reason string
+	if err := d.Owner.QueryRow(t.Context(), `SELECT status, blocked_reason FROM bot_goals WHERE id = $1::uuid`, goalID).Scan(&status, &reason); err != nil {
+		t.Fatal(err)
+	}
+	if status != "needs_input" || reason != "Which bed first?" {
+		t.Fatalf("goal after not_now advice = (%q, %q), want (needs_input, 'Which bed first?')", status, reason)
+	}
+	if r := needOf(needsRows(t, h), goalID); r == nil || r.Kind != "goal" {
+		t.Fatalf("goal missing from needs_you after not_now advice: %+v", r)
+	}
+	if n := needsValue[int](t, d, `SELECT count(*) FROM bot_goal_events WHERE goal_id = $1::uuid`, goalID); n != 0 {
+		t.Fatalf("unexpected bot_goal_events logged = %d, want 0", n)
+	}
+	// Advice message WAS still delivered to Gardener's thread.
+	if n := needsValue[int](t, d, `SELECT count(*) FROM bot_messages WHERE bot_id = $1 AND origin_class = 'system' AND body LIKE '%Too broad for now.%'`, gardener.ID); n != 1 {
+		t.Fatalf("delivered not_now advice count = %d, want 1", n)
+	}
+}
+
+// M3: A failed/unadvised wake retries after backoff (up to max attempts), while a deliberate
+// withdrawal never re-wakes for that revision.
+func TestWakePrimaryBotRetriesAfterFailedWakeAndSkipsWithdrawn(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	sendReport(t, h, wfReport())
+	key := keyOf(t, h, "host-1")
+	wf := fixedWorkflow(t, h)
+
+	chief, chiefTurn := startedBotTurn(t, h, "chief")
+	needsExec(t, d, `UPDATE bots SET name = 'Chief of Staff', is_primary = true WHERE id = $1`, chief.ID)
+	needsExec(t, d, `UPDATE bot_turns SET status = 'succeeded', finished_at = now() WHERE bot_id = $1`, chief.ID)
+
+	pRetry := needsProposal(t, h, key, wf, "Retryable request", nil, nil)
+	pWithdraw := needsProposal(t, h, key, wf, "Withdrawn advice request", nil, nil)
+
+	ts := h.(*testServer)
+	adviceWakeCount := func() int {
+		return needsValue[int](t, d, `SELECT count(*) FROM bot_messages m JOIN bot_threads th ON th.id = m.thread_id
+			WHERE m.bot_id = $1 AND th.title = 'Request advice'`, chief.ID)
+	}
+
+	// Attempt 1: initial wake queues a turn in "Request advice".
+	if err := ts.srv.wf.WakePrimaryBotForAdvice(t.Context()); err != nil {
+		t.Fatalf("wake 1: %v", err)
+	}
+	if n := adviceWakeCount(); n != 1 {
+		t.Fatalf("wake count after attempt 1 = %d, want 1", n)
+	}
+
+	// While the wake turn is still queued/running, no second wake happens even if time passed.
+	needsExec(t, d, `UPDATE workflow_proposals SET advisor_woken_at = now() - interval '10 minutes' WHERE id IN ($1::uuid, $2::uuid)`, pRetry, pWithdraw)
+	if err := ts.srv.wf.WakePrimaryBotForAdvice(t.Context()); err != nil {
+		t.Fatalf("wake while busy: %v", err)
+	}
+	if n := adviceWakeCount(); n != 1 {
+		t.Fatalf("wake count while active turn running = %d, want 1", n)
+	}
+
+	// Simulate the wake turn failing without advising, and Chief advising then deliberately withdrawing pWithdraw.
+	needsExec(t, d, `UPDATE bot_turns SET status = 'failed', finished_at = now() WHERE bot_id = $1 AND status IN ('queued', 'starting', 'running')`, chief.ID)
+	needsExec(t, d, `UPDATE bot_turns SET status = 'running', finished_at = NULL WHERE id = $1::uuid`, chiefTurn)
+	if rec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+chiefTurn+"/advise",
+		`{"id":"`+pWithdraw+`","revision":1,"verdict":"look_first","reason":"Checking."}`, hostJSON(key)); rec.Code != http.StatusOK {
+		t.Fatalf("advise pWithdraw = %d %s", rec.Code, rec.Body)
+	}
+	if rec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+chiefTurn+"/advise",
+		`{"id":"`+pWithdraw+`","revision":1,"withdraw":true}`, hostJSON(key)); rec.Code != http.StatusOK {
+		t.Fatalf("withdraw pWithdraw = %d %s", rec.Code, rec.Body)
+	}
+
+	// Attempt 2: after backoff, pRetry gets retried, and pWithdraw is NOT included!
+	if err := ts.srv.wf.WakePrimaryBotForAdvice(t.Context()); err != nil {
+		t.Fatalf("wake 2: %v", err)
+	}
+	if n := adviceWakeCount(); n != 2 {
+		t.Fatalf("wake count after retry = %d, want 2", n)
+	}
+	latestWake := needsValue[string](t, d, `SELECT m.body FROM bot_messages m JOIN bot_threads th ON th.id = m.thread_id
+		WHERE m.bot_id = $1 AND th.title = 'Request advice' ORDER BY m.id DESC LIMIT 1`, chief.ID)
+	if !strings.Contains(latestWake, pRetry) {
+		t.Errorf("retry wake missing %s:\n%s", pRetry, latestWake)
+	}
+	if strings.Contains(latestWake, pWithdraw) {
+		t.Errorf("retry wake must NOT re-wake deliberately withdrawn %s:\n%s", pWithdraw, latestWake)
+	}
+
+	// Attempt 3 succeeds, then attempt 4 is capped (max 3 attempts).
+	needsExec(t, d, `UPDATE bot_turns SET status = 'failed', finished_at = now() WHERE bot_id = $1 AND thread_id IN (SELECT id FROM bot_threads WHERE title = 'Request advice')`, chief.ID)
+	needsExec(t, d, `UPDATE workflow_proposals SET advisor_woken_at = now() - interval '10 minutes' WHERE id = $1::uuid`, pRetry)
+	if err := ts.srv.wf.WakePrimaryBotForAdvice(t.Context()); err != nil {
+		t.Fatalf("wake 3: %v", err)
+	}
+	if n := adviceWakeCount(); n != 3 {
+		t.Fatalf("wake count after attempt 3 = %d, want 3", n)
+	}
+	needsExec(t, d, `UPDATE bot_turns SET status = 'failed', finished_at = now() WHERE bot_id = $1 AND thread_id IN (SELECT id FROM bot_threads WHERE title = 'Request advice')`, chief.ID)
+	needsExec(t, d, `UPDATE workflow_proposals SET advisor_woken_at = now() - interval '10 minutes' WHERE id = $1::uuid`, pRetry)
+	if err := ts.srv.wf.WakePrimaryBotForAdvice(t.Context()); err != nil {
+		t.Fatalf("wake 4 (capped): %v", err)
+	}
+	if n := adviceWakeCount(); n != 3 {
+		t.Fatalf("wake count after cap = %d, want 3", n)
 	}
 }

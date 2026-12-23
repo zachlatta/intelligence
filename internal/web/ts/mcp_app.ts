@@ -2318,23 +2318,34 @@ function renderPrefill(card: HTMLElement): void {
   const args = state.args;
   const own = state.target?.prefillId ?? "";
   if (!state.target || (!own && !p)) return;
-  const rec = str(p?.recommendation) || (own ? str(args.recommend) : "");
+  const d = state.details ?? {};
+  const s = state.status ?? {};
+  const hasPrimaryAdvice = Boolean(("advice_verdict" in s ? str(s.advice_verdict) : str(d.advice_verdict)) && ("advice_reason" in s ? str(s.advice_reason) : str(d.advice_reason)));
+  const fromArgs = (k: string): string => (own ? str(args[k]) : "");
+  const sum = str(p?.summary) || fromArgs("summary");
+  const host = str(p?.host) || fromArgs("host");
+  const repo = str(p?.repo) || fromArgs("repo");
+  const inp = str(p?.input) || fromArgs("input");
+  const hasProposalEdits = state.target.kind === "proposal" && Boolean(sum || host || repo || inp);
+  // While primary-bot advice is active on a proposal, never show a second opinion from an MCP prefill;
+  // keep any suggested edits visible without the prefill's recommendation/note.
+  if (hasPrimaryAdvice && state.target.kind === "proposal" && !hasProposalEdits) return;
+  const rec = hasPrimaryAdvice && state.target.kind === "proposal" ? "" : (str(p?.recommendation) || (own ? str(args.recommend) : ""));
   const box = el("section", "prefill");
   const head = el("div", "prefill-head");
-  head.append(el("span", "label", "Suggestion for you"));
+  head.append(el("span", "label", hasPrimaryAdvice && state.target.kind === "proposal" ? "Suggested edits" : "Suggestion for you"));
   if (rec) head.append(pill("Recommends " + rec.replace("_", " "), rec === "deny" ? "bad" : rec === "approve" ? "ok" : "info"));
   if (p && p.active === false) head.append(pill(str(p.status) === "dismissed" ? "Dismissed" : "No longer waiting", "muted"));
   box.append(head);
-  const fromArgs = (k: string): string => (own ? str(args[k]) : "");
-  const note = str(p?.note) || fromArgs("note");
+  const note = hasPrimaryAdvice && state.target.kind === "proposal" ? "" : (str(p?.note) || fromArgs("note"));
   if (note) box.append(el("p", "note", note));
   if (state.target.kind === "ask") {
-    block(box, "Drafted reply", str(p?.reply_text) || str(p?.input) || fromArgs("input"));
+    block(box, "Drafted reply", str(p?.reply_text) || inp);
   } else {
-    field(box, "Summary", str(p?.summary) || fromArgs("summary"));
-    field(box, "Host", str(p?.host) || fromArgs("host"));
-    field(box, "Repo", str(p?.repo) || fromArgs("repo"));
-    block(box, "Suggested brief", str(p?.input) || fromArgs("input"));
+    field(box, "Summary", sum);
+    field(box, "Host", host);
+    field(box, "Repo", repo);
+    block(box, "Suggested brief", inp);
   }
   card.append(box);
 }

@@ -168,7 +168,7 @@ func (s *Store) Advise(ctx context.Context, account int64, host, turnID, reqID s
 		}
 		err = tx.QueryRow(ctx, `SELECT id::text, recommendation, note, coalesce(bot_id::text, ''), revision, updated_at
 			FROM workflow_prefill_entries
-			WHERE account_id = $1 AND target_kind = $2 AND `+col+` = $3::uuid AND status = 'pending'
+			WHERE account_id = $1 AND target_kind = $2 AND `+col+` = $3::uuid AND status = 'pending' AND bot_id IS NOT NULL
 			ORDER BY created_at DESC, id DESC LIMIT 1`, account, kind, reqID).Scan(
 			&existingID, &existingVerdict, &existingNote, &existingBotID, &existingRev, &existingAt)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
@@ -191,10 +191,11 @@ func (s *Store) Advise(ctx context.Context, account int64, host, turnID, reqID s
 			return nil
 		}
 
-		// Supersede any prior pending prefill or advice on this request: one request never holds two opinions.
+		// Supersede ONLY prior primary-bot advice on this request; preserve any other agent's
+		// suggested edits (bot_id IS NULL) so advice and prefills never erase each other.
 		if _, err := tx.Exec(ctx, `UPDATE workflow_prefill_entries
 			SET status = 'superseded', updated_at = $4
-			WHERE account_id = $1 AND target_kind = $2 AND `+col+` = $3::uuid AND status = 'pending'`,
+			WHERE account_id = $1 AND target_kind = $2 AND `+col+` = $3::uuid AND status = 'pending' AND bot_id IS NOT NULL`,
 			account, kind, reqID, now); err != nil {
 			return err
 		}

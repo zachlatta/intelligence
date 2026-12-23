@@ -146,9 +146,10 @@ func (e *Engine) recordPrefill(ctx context.Context, tx pgx.Tx, account int64, cr
 				return PrefillResult{}, err
 			}
 		}
+		// Supersede ONLY prior non-primary prefills; never erase primary-bot advice (bot_id IS NOT NULL).
 		if _, err := tx.Exec(ctx, `UPDATE workflow_prefill_entries
 			SET status = 'superseded', updated_at = $3
-			WHERE account_id = $1 AND proposal_id = $2 AND target_kind = 'proposal' AND status = 'pending'`,
+			WHERE account_id = $1 AND proposal_id = $2 AND target_kind = 'proposal' AND status = 'pending' AND bot_id IS NULL`,
 			account, m.propID, e.Now()); err != nil {
 			return PrefillResult{}, err
 		}

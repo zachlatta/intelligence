@@ -64,18 +64,24 @@ CREATE POLICY own_rows ON workflow_prefill_entries FOR SELECT
     USING (account_id = (SELECT current_account_id()));
 
 ALTER TABLE workflow_proposals
-    ADD COLUMN advisor_woken_revision integer NOT NULL DEFAULT 0 CHECK (advisor_woken_revision >= 0);
+    ADD COLUMN advisor_woken_revision integer NOT NULL DEFAULT 0 CHECK (advisor_woken_revision >= 0),
+    ADD COLUMN advisor_woken_at       timestamptz,
+    ADD COLUMN advisor_wake_attempts  integer NOT NULL DEFAULT 0 CHECK (advisor_wake_attempts >= 0);
 COMMENT ON COLUMN workflow_proposals.advisor_woken_revision IS 'Highest workflow_proposals.revision for which the primary bot was woken to give advice; 0 until woken';
-UPDATE workflow_proposals SET advisor_woken_revision = revision WHERE status <> 'pending';
+COMMENT ON COLUMN workflow_proposals.advisor_woken_at IS 'When the primary bot was last woken to advise on this proposal''s current revision; NULL until woken';
+COMMENT ON COLUMN workflow_proposals.advisor_wake_attempts IS 'Number of advice wake attempts sent for the current revision; resets to 1 on a new revision';
+UPDATE workflow_proposals SET advisor_woken_revision = revision, advisor_woken_at = coalesce(decided_at, now()) WHERE status <> 'pending';
 CREATE INDEX workflow_proposals_unwoken_advisor ON workflow_proposals (created_at)
-    WHERE status = 'pending' AND advisor_woken_revision < revision;
+    WHERE status = 'pending';
 
 ALTER TABLE agent_approval_tokens
-    ADD COLUMN advisor_woken_at timestamptz;
-COMMENT ON COLUMN agent_approval_tokens.advisor_woken_at IS 'When the primary bot was woken to give advice on this pending permission request; NULL until then';
+    ADD COLUMN advisor_woken_at      timestamptz,
+    ADD COLUMN advisor_wake_attempts integer NOT NULL DEFAULT 0 CHECK (advisor_wake_attempts >= 0);
+COMMENT ON COLUMN agent_approval_tokens.advisor_woken_at IS 'When the primary bot was last woken to give advice on this pending permission request; NULL until then';
+COMMENT ON COLUMN agent_approval_tokens.advisor_wake_attempts IS 'Number of advice wake attempts sent for this pending permission request';
 UPDATE agent_approval_tokens SET advisor_woken_at = coalesce(decided_at, now()) WHERE status <> 'pending';
 CREATE INDEX agent_approval_tokens_unwoken_advisor ON agent_approval_tokens (created_at)
-    WHERE status = 'pending' AND advisor_woken_at IS NULL;
+    WHERE status = 'pending';
 
 CREATE OR REPLACE VIEW workflow_prefills WITH (security_invoker = true) AS
 SELECT pf.id,

@@ -349,7 +349,7 @@ func (e *Engine) tellNotNowAdviceTx(ctx context.Context, tx pgx.Tx, entryID stri
 		if e.BotProposals == nil {
 			return nil
 		}
-		err = e.BotProposals.TellDecisionTx(ctx, tx, a.account, a.bot, a.turn, a.text())
+		err = e.BotProposals.TellAdviceTx(ctx, tx, a.account, a.bot, a.turn, a.text())
 	case a.bot == "" && a.agent != "" && a.host != "":
 		err = e.tellAgentTextTx(ctx, tx, a.account, a.host, a.agent, a.reqID, a.text())
 	}

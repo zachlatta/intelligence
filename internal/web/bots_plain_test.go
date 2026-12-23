@@ -127,7 +127,12 @@ func TestBotSpeaksToOwner(t *testing.T) {
 		"Anna, hello":                                                      false,
 		"Scout, all is done.":                                              false,
 		"Nothing for Ann to do.":                                           false,
+		"Nothing more for Ann to do.":                                      false,
+		"Nothing new for Ann.":                                             false,
 		"All clear — nothing for Ann to do today.":                         false,
+		"Ann, nothing for you to do.":                                      false,
+		"Ann: nothing to do.":                                              false,
+		"For Ann: nothing to do.":                                          false,
 		"No action needed for Ann.":                                        false,
 		"Ann does not need to approve this.":                               false,
 		"This does not need Ann.":                                          false,
@@ -135,6 +140,9 @@ func TestBotSpeaksToOwner(t *testing.T) {
 		"No longer needs Ann.":                                             false,
 		"Not waiting for you anymore.":                                     false,
 		"Does not need your approval.":                                     false,
+		"Nothing for Ann to do except pick a date by Friday.":              true,
+		"Nothing for Ann to do until noon, then Ann must sign the form.":   true,
+		"Ann, nothing for you to do except pick a date.":                   true,
 		"Nothing for Ann on the garden.\n\nAnn, which day suits you best?": true,
 	} {
 		if got := botSpeaksTo(body, "anniexample", botOwnerName); got != want {
