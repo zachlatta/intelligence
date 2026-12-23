@@ -222,7 +222,10 @@ function NeedRow({ need: n, now, bot, steady, use }: { need: Need; now: number; 
   );
 }
 
-/** useCut says whether the two lines of a row leave out some of its words. */
+/**
+ * useCut says whether the two lines of a row leave out some of its words. It takes the element, not a
+ * ref: a row that turns out cut goes from a link to a button, which mounts its words anew.
+ */
 function useCut(el: HTMLElement | null, text: string): boolean {
   const [cut, setCut] = useState(false);
   useLayoutEffect(() => {
