@@ -16,7 +16,6 @@ func TestQueueCPUExplanationsShowExecutingVsStealAndPreserveAdmission(t *testing
 		c := capacity{
 			host:   "vm-1",
 			limits: DefaultLimits(),
-			cpuRun: 10,
 			m: minute{
 				CPUs:     8,
 				CPU:      ptrFloat(75),
@@ -50,7 +49,6 @@ func TestQueueCPUExplanationsShowExecutingVsStealAndPreserveAdmission(t *testing
 			host:      "vm-1",
 			limits:    limits,
 			overrides: ov,
-			cpuRun:    10,
 			m: minute{
 				CPUs:     8,
 				CPU:      ptrFloat(70),
@@ -77,10 +75,8 @@ func TestQueueCPUExplanationsShowExecutingVsStealAndPreserveAdmission(t *testing
 	t.Run("load limit notes executing vs steal when cpu limit did not trigger", func(t *testing.T) {
 		t.Parallel()
 		c := capacity{
-			host:    "vm-1",
-			limits:  DefaultLimits(),
-			cpuRun:  10,
-			loadRun: 0.15,
+			host:   "vm-1",
+			limits: DefaultLimits(),
 			m: minute{
 				CPUs:     8,
 				CPU:      ptrFloat(70),
@@ -99,10 +95,8 @@ func TestQueueCPUExplanationsShowExecutingVsStealAndPreserveAdmission(t *testing
 	t.Run("load limit does not duplicate steal when cpu limit also triggered", func(t *testing.T) {
 		t.Parallel()
 		c := capacity{
-			host:    "vm-1",
-			limits:  DefaultLimits(),
-			cpuRun:  10,
-			loadRun: 0.15,
+			host:   "vm-1",
+			limits: DefaultLimits(),
 			m: minute{
 				CPUs:     8,
 				CPU:      ptrFloat(75),
@@ -124,7 +118,6 @@ func TestQueueCPUExplanationsShowExecutingVsStealAndPreserveAdmission(t *testing
 			c := capacity{
 				host:   "bare-1",
 				limits: DefaultLimits(),
-				cpuRun: 10,
 				m: minute{
 					CPUs:     8,
 					CPU:      ptrFloat(80),

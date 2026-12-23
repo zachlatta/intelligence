@@ -116,7 +116,6 @@ func TestReservedCPUsAndMaxConcurrentRunsOverride(t *testing.T) {
 		host:      "overflow-1",
 		limits:    limits,
 		overrides: ov,
-		cpuRun:    10,
 		m:         minute{MemTotal: 32 * g, MemMin: 24 * g, CPUs: 8, CPU: &cpuBusy},
 	}
 	reason := c.fits(candidate{Memory: g, Repo: "/w/app"}, false)
@@ -178,8 +177,6 @@ func TestOverrideQueueReasonMentionsHostOverride(t *testing.T) {
 		host:      "overflow-1",
 		limits:    limits,
 		overrides: ov,
-		cpuRun:    10,
-		loadRun:   0.15,
 		m:         minute{MemTotal: 32 * g, MemMin: 24 * g, CPUs: 8, CPU: &cpuBusy, Load1: 7.5},
 	}
 	reason := c.fits(candidate{Memory: g, Repo: "/w/app"}, false)
@@ -223,7 +220,6 @@ func TestFitsHardEnforcesGuardrailsOnlyWhenOverridden(t *testing.T) {
 		host:      "default-1",
 		limits:    base,
 		overrides: overrideFlags{summary: "none"},
-		cpuRun:    10,
 		m:         minute{MemTotal: 16 * g, MemMin: g, CPUs: 8, CPU: &cpuHigh},
 	}
 	if got := noOverride.fitsHard(candidate{Memory: 4 * g, Repo: "/w/app"}); got != "" {
@@ -242,7 +238,6 @@ func TestFitsHardEnforcesGuardrailsOnlyWhenOverridden(t *testing.T) {
 		host:      "overflow-1",
 		limits:    limits,
 		overrides: ov,
-		cpuRun:    10,
 		m:         minute{MemTotal: 16 * g, MemMin: 6 * g, CPUs: 8, CPU: &cpuBusy},
 		runs:      []hostRun{{ID: "r1", Active: true, Estimate: g, Resident: g}},
 	}
@@ -265,7 +260,6 @@ func TestFitsHardEnforcesGuardrailsOnlyWhenOverridden(t *testing.T) {
 		host:      "overflow-1",
 		limits:    softAndHard,
 		overrides: ovSoft,
-		cpuRun:    10,
 		m:         minute{MemTotal: 16 * g, MemMin: 9 * g, CPUs: 8, CPU: &cpuMid},
 	}
 	if got := guardedOK.fitsHard(candidate{Memory: 4 * g, Repo: "/w/app"}); got != "" {

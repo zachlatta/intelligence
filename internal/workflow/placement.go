@@ -300,9 +300,9 @@ func (e *Engine) firstWithRoom(ctx context.Context, tx pgx.Tx, hosts []string, n
 		}
 		var why string
 		if priority == PriorityImmediate {
-			why, err = e.roomImmediate(ctx, tx, h, candidateID, repo, est)
+			why, err = e.roomImmediate(ctx, tx, h, candidateID, workflowID, repo, est)
 		} else {
-			why, _, err = e.roomDecision(ctx, tx, h, candidateID, repo, est, false)
+			why, _, err = e.roomDecision(ctx, tx, h, candidateID, workflowID, repo, est, false)
 		}
 		if err != nil {
 			return "", err

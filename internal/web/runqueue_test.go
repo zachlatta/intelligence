@@ -223,8 +223,8 @@ func burst(t *testing.T, h http.Handler, wf string, n int) (queued int) {
 }
 
 // TestABurstOnAnIdleHostStartsWhatFits: a quiet minute says nothing of runs started since, so each
-// run started since counts at its estimated footprint (10% CPU a run with no history to learn
-// from): at 10% CPU, 7 of 10 runs started at once fit under 85%, and 3 queue.
+// run started since counts at its workflow's measured CPU (with no history, 10% of the host's): at
+// 10% CPU, 7 of 10 runs started at once fit under 85%, and 3 queue.
 func TestABurstOnAnIdleHostStartsWhatFits(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
@@ -269,38 +269,17 @@ func TestAnUnmonitoredHostStartsEveryRun(t *testing.T) {
 	}
 }
 
-// TestEachHostLearnsARunsFootprint: host_run_footprint fits the host's history (its load against
-// how many runs were going) to say what one run adds, which then projects its load.
-func TestEachHostLearnsARunsFootprint(t *testing.T) {
+// TestARunIsChargedItsWorkflowsMeasuredCPU: a run whose workflow has enough measured history is
+// projected to add that workflow's CPU, not the default.
+func TestARunIsChargedItsWorkflowsMeasuredCPU(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
 	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.QueueInterval = time.Hour })
 	sendReport(t, h, wfReport())
 	b := openStream(t, h, "host-1")
 	wf := fixedWorkflow(t, h)
-	code, r := sqlPost(t, h, q("SELECT cpu_learned, cpu_pct_per_run, mem_pct_per_run, load_per_cpu_per_run FROM host_run_footprint WHERE host = 'host-1'"))
-	if code != http.StatusOK || len(r.Rows) != 1 || r.Rows[0][0] != false || r.Rows[0][1] != float64(10) || r.Rows[0][2] != float64(5) || r.Rows[0][3] != 0.15 {
-		t.Fatalf("with no history, the defaults: %d %+v", code, r)
-	}
-	// two hours: the first with no runs at 10% CPU, the second with two runs at 50%
-	now := time.Now().UTC().Truncate(time.Minute)
-	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO host_minutes (host, minute, samples, cpus, cpu_avg_pct, load1, mem_total, mem_available_min)
-		SELECT 'host-1', $1::timestamptz - i * interval '1 minute', 12, 8, CASE WHEN i <= 60 THEN 50 ELSE 10 END, 1, 107374182400, 75161927680
-		FROM generate_series(1, 120) i`, now); err != nil {
-		t.Fatal(err)
-	}
-	for range 2 {
-		if _, err := d.Owner.Exec(t.Context(), `INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status,
-			created_at, updated_at, launched_at, finished_at)
-			SELECT account_id, id, 1, 'host-1', 'past', 'past', 'succeeded', $1, $1, $1, $2 FROM workflows WHERE id = $3`,
-			now.Add(-60*time.Minute-30*time.Second), now.Add(-30*time.Second), wf); err != nil {
-			t.Fatal(err)
-		}
-	}
-	code, r = sqlPost(t, h, q("SELECT cpu_learned, cpu_pct_per_run, mem_learned, mem_pct_per_run FROM host_run_footprint WHERE host = 'host-1'"))
-	if code != http.StatusOK || r.Rows[0][0] != true || r.Rows[0][1] != float64(20) || r.Rows[0][2] != false || r.Rows[0][3] != float64(5) {
-		t.Fatalf("learned = %+v, want 20%% CPU a run learned, and the default for memory, which did not move", r)
-	}
+	cpuRuns(t, d, wf, 1.6, 1.6, 1.6, 1.6, 1.6) // of host-1's 8 CPUs: 20%
+	hostMinute(t, b, time.Now().UTC().Truncate(time.Minute).Add(-time.Minute), 50, 0.3)
 	first := startRun(t, h, wf, "first") // 50% now, about 70% with it
 	b.command()
 	second := startRun(t, h, wf, "second")
@@ -393,34 +372,6 @@ func TestARunHoldsItsReservationUntilTheHostHasStartedIt(t *testing.T) {
 	hostMinute(t, b, start.Add(3*time.Minute), 10, 0.3)
 	if code, r = sqlPost(t, h, q("SELECT count(*) FROM workflow_run_queue")); code != http.StatusOK || r.Rows[0][0] != float64(0) {
 		t.Fatalf("with their load measured, the queue should start: %+v", r)
-	}
-}
-
-// TestContradictoryHistoryIsNotLearned: a fit that says runs lighten the host (here, two runs going
-// while CPU was low) is not a footprint: the default stands for that metric.
-func TestContradictoryHistoryIsNotLearned(t *testing.T) {
-	t.Parallel()
-	d := dbtest.New(t)
-	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.QueueInterval = time.Hour })
-	sendReport(t, h, wfReport())
-	wf := fixedWorkflow(t, h)
-	now := time.Now().UTC().Truncate(time.Minute)
-	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO host_minutes (host, minute, samples, cpus, cpu_avg_pct, load1, mem_total, mem_available_min)
-		SELECT 'host-1', $1::timestamptz - i * interval '1 minute', 12, 8, CASE WHEN i <= 60 THEN 10 ELSE 50 END, 1, 107374182400, 75161927680
-		FROM generate_series(1, 120) i`, now); err != nil {
-		t.Fatal(err)
-	}
-	for range 2 {
-		if _, err := d.Owner.Exec(t.Context(), `INSERT INTO workflow_runs (account_id, workflow_id, version, host, title, input, status,
-			created_at, updated_at, launched_at, finished_at)
-			SELECT account_id, id, 1, 'host-1', 'past', 'past', 'succeeded', $1, $1, $1, $2 FROM workflows WHERE id = $3`,
-			now.Add(-60*time.Minute-30*time.Second), now.Add(-30*time.Second), wf); err != nil {
-			t.Fatal(err)
-		}
-	}
-	code, r := sqlPost(t, h, q("SELECT cpu_pct_learned, cpu_learned, cpu_pct_per_run FROM host_run_footprint WHERE host = 'host-1'"))
-	if code != http.StatusOK || r.Rows[0][0] != float64(-20) || r.Rows[0][1] != false || r.Rows[0][2] != float64(10) {
-		t.Fatalf("footprint = %d %+v, want the -20 fit kept but not learned, and the default 10 used", code, r)
 	}
 }
 

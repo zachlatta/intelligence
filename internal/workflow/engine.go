@@ -1049,9 +1049,9 @@ func (e *Engine) startRunWithDepsAndSecretsTx(ctx context.Context, tx pgx.Tx, ac
 		switch {
 		case why != "": // queued, saying why
 		case priority != PriorityImmediate: // immediate skips normal queue thresholds
-			why, admitReason, err = e.roomDecision(ctx, tx, host, "", repo, estimate, false)
+			why, admitReason, err = e.roomDecision(ctx, tx, host, "", workflowID, repo, estimate, false)
 		default: // but not an away host or hard per-host headroom/concurrency overrides
-			why, err = e.roomImmediate(ctx, tx, host, "", repo, estimate)
+			why, err = e.roomImmediate(ctx, tx, host, "", workflowID, repo, estimate)
 			if why == "" {
 				admitReason = "immediate priority"
 			}
@@ -1813,9 +1813,9 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 		switch {
 		case why != "": // queued, saying why
 		case !r.skipsQueue():
-			why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, repo, estimate, false)
+			why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, r.WorkflowID, repo, estimate, false)
 		default:
-			why, err = e.roomImmediate(ctx, tx, r.Host, r.ID, repo, estimate)
+			why, err = e.roomImmediate(ctx, tx, r.Host, r.ID, r.WorkflowID, repo, estimate)
 			if why == "" {
 				admitReason = r.skipReason()
 			}
@@ -2708,12 +2708,12 @@ func (e *Engine) resumeWaiting(ctx context.Context, tx pgx.Tx, r run, prompt, ki
 	var why, admitReason string
 	var err error
 	if r.skipsQueue() {
-		why, err = e.roomImmediate(ctx, tx, r.Host, r.ID, r.Repo, r.estimate())
+		why, err = e.roomImmediate(ctx, tx, r.Host, r.ID, r.WorkflowID, r.Repo, r.estimate())
 		if why == "" {
 			admitReason = r.skipReason()
 		}
 	} else {
-		why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, r.Repo, r.estimate(), true)
+		why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, r.WorkflowID, r.Repo, r.estimate(), true)
 	}
 	if err != nil {
 		return err

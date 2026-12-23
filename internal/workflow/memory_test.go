@@ -217,13 +217,25 @@ func TestLightRunAdmissionBypassesActivePeakWithOOMSafety(t *testing.T) {
 		t.Fatal("light run burst bypassed 65% used safety bound")
 	}
 
-	// CPU limit still blocks light runs.
-	cpuBusy := base
-	cpu := 80.0
-	cpuBusy.m.CPU = &cpu
-	cpuBusy.cpuRun = 10.0
-	if block, _ := cpuBusy.fitsDecision(candidate{Memory: finderMemory}, false); block == "" {
-		t.Fatal("light run bypassed CPU limit")
+	// A small memory estimate says nothing of CPU: without its workflow's own measured CPU, or with
+	// more of it than a measured-light run uses, a light run still obeys the CPU and load limits.
+	busy := base
+	busy.m.CPUs = 8
+	busy.cores = map[string]float64{"wf-heavy": 0.51, "wf-light": 0.5}
+	for _, workflow := range []string{"", "wf-unmeasured", "wf-heavy"} {
+		k := candidate{Memory: finderMemory, Workflow: workflow}
+		busy.m.CPU, busy.m.Load1 = ptrFloat(80), 1
+		if block, _ := busy.fitsDecision(k, false); !strings.Contains(block, "CPU 80% now") {
+			t.Fatalf("light run of %q bypassed CPU limit: %q", workflow, block)
+		}
+		busy.m.CPU, busy.m.Load1 = ptrFloat(10), 16
+		if block, _ := busy.fitsDecision(k, false); !strings.Contains(block, "load 2.00 per CPU now") {
+			t.Fatalf("light run of %q bypassed load limit: %q", workflow, block)
+		}
+	}
+	busy.m.CPU = ptrFloat(97)
+	if block, admit := busy.fitsDecision(candidate{Memory: finderMemory, Workflow: "wf-light"}, false); block != "" || !strings.Contains(admit, "measured light") || !strings.Contains(admit, "light run (") {
+		t.Fatalf("measured-light run blocked by CPU or load: block %q, admit %q", block, admit)
 	}
 }
 
@@ -310,7 +322,6 @@ func TestSevenDayQueueReplaySimulation(t *testing.T) {
 					MemMin:     tc.memFree,
 					CPU:        &cpu,
 				},
-				cpuRun: 10,
 				runs: []hostRun{
 					{ID: "active-1", Active: true, Estimate: tc.activeEst, Resident: tc.activeRes},
 				},

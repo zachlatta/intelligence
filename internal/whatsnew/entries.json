@@ -1,5 +1,13 @@
 [
   {
+    "id": "measured-light-runs",
+    "released": "2026-12-23",
+    "title": "Small jobs start even when a host's CPU is busy",
+    "summary": "A run whose workflow has measured light (at most half a CPU core at the 95th percentile, over at least five runs in the last 14 days) no longer waits for a host's default CPU and load limits. Memory, disk, concurrency and per-host limits still hold it. When such a run leaves the queue, its Activity on the run page says so: measured light, past default limits on CPU and load.",
+    "media": "measured-light-runs.png",
+    "mediaAlt": "A local run page with throwaway data for a run named Send the morning digest. Its Activity shows it queued on host-1 for memory, then Started: host-1 has room (measured light (0.30 cores p95) past default limits on CPU and load; normal (62% used, 64% peak, 11.4 GiB free))."
+  },
+  {
     "id": "bots-channels",
     "released": "2026-12-23",
     "title": "Channels: your bots work things out with each other in topics you can read",

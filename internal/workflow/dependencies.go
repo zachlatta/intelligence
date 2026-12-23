@@ -681,9 +681,9 @@ func (e *Engine) releaseDependentRunTx(ctx context.Context, tx pgx.Tx, r run, ov
 	switch {
 	case why != "": // queued, saying why
 	case r.Priority != PriorityImmediate:
-		why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, repo, estimate, false)
+		why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, r.WorkflowID, repo, estimate, false)
 	default:
-		why, err = e.roomImmediate(ctx, tx, r.Host, r.ID, repo, estimate)
+		why, err = e.roomImmediate(ctx, tx, r.Host, r.ID, r.WorkflowID, repo, estimate)
 		if why == "" {
 			admitReason = "immediate priority"
 		}

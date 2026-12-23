@@ -92,9 +92,9 @@ func (e *Engine) ContinueEmailTx(ctx context.Context, tx pgx.Tx, account int64, 
 	priority := r.Def.EffectivePriority()
 	var why, admitReason string
 	if priority != PriorityImmediate {
-		why, admitReason, err = e.roomDecision(ctx, tx, r.Host, "", r.Repo, estimate, false)
+		why, admitReason, err = e.roomDecision(ctx, tx, r.Host, "", r.WorkflowID, r.Repo, estimate, false)
 	} else {
-		why, err = e.roomImmediate(ctx, tx, r.Host, "", r.Repo, estimate)
+		why, err = e.roomImmediate(ctx, tx, r.Host, "", r.WorkflowID, r.Repo, estimate)
 		if why == "" {
 			admitReason = "immediate priority"
 		}
@@ -203,9 +203,9 @@ func (e *Engine) emailContinued(ctx context.Context, tx pgx.Tx, r run, c fleet.C
 		var why, admitReason string
 		var err error
 		if !r.skipsQueue() {
-			why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, r.Repo, r.estimate(), false)
+			why, admitReason, err = e.roomDecision(ctx, tx, r.Host, r.ID, r.WorkflowID, r.Repo, r.estimate(), false)
 		} else {
-			why, err = e.roomImmediate(ctx, tx, r.Host, r.ID, r.Repo, r.estimate())
+			why, err = e.roomImmediate(ctx, tx, r.Host, r.ID, r.WorkflowID, r.Repo, r.estimate())
 			if why == "" {
 				admitReason = r.skipReason()
 			}

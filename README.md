@@ -5033,8 +5033,8 @@ host's measured load decides.
 
 The server projects the host's load from its newest minute of resources (Host resources, above):
 that minute's CPU, memory used (by the minute's least available) and 1-minute load per CPU.
-CPU and load add one run's footprint for each run still starting, whose load the minute cannot
-show yet, and one for the run about to start. Memory adds what each run still starting takes as it
+CPU and load add the measured CPU of its workflow (below) for each run still starting, whose load
+the minute cannot show yet, and for the run about to start. Memory adds what each run still starting takes as it
 starts, and keeps room for the largest peaks still to come, as described below. A run is starting from its launch (`workflow_runs.launched_at`) until
 its orchestrator has started: for its whole start-up. A run that finds its project first is
 starting all the while it finds it (its orchestrator is still to come), and every run is starting
@@ -5114,7 +5114,8 @@ runs whose peaks cannot both fit do not run together; lighter runs fit beside a 
 addition, a **light run** (estimate at most `1.5 GiB`, such as a `1.0 GiB` project finder) is
 admitted despite an active run's unconsumed peak when real free memory (minus other starting runs)
 is at least `6 GiB` and current used memory (plus other starting runs) is under `65%` of current
-`mem_total`; `WORKFLOW_QUEUE_MEM_PCT`, CPU and load limits still apply. This
+`mem_total`; `WORKFLOW_QUEUE_MEM_PCT` still applies, and so do the CPU and load limits unless its
+workflow is measured light (below). This
 counts no run's resident memory twice: it is in the measured minute. A run waiting for Zach's reply
 (clarification ask, sign-off or secret ask; status `waiting`) releases its host hold and parks its
 agents (`park_agents`, keeping its workspace and worktree intact) so other runs can start right
@@ -5145,18 +5146,21 @@ Project selection is recorded before a capacity wait. `queued_at_creation` disti
 initial submission from a run that already started finding its project and later requeued;
 its initial Started event is only shown as Submitted for an initial queue.
 
-CPU and load footprints remain learned per host (`host_run_footprint`, readable with SQL): over the host's
-last 3 days, each minute's CPU and load per CPU against how many runs were going then
-(launched, not finished), fitted with a straight line; its slope is what one run adds. Each metric
-is learned on its own (`cpu_learned`, `load_learned`) only when its fit can be
-trusted: 60 minutes or more, more than one count of runs among them, a slope above zero (history
-that says runs lighten the host is contradictory, not a footprint) and a fit explaining at least a
-fifth of the metric's variation (`regr_r2` at least 0.2). A learned footprint is kept between a
-quarter and three times the default. Otherwise the default stands, deliberately generous: 10% CPU,
-and 0.15 load per CPU a run. The view also retains its legacy memory fit for SQL readers,
-but admission uses repository memory estimates. It includes raw fits with their `*_r2`,
-the minutes and the run counts. RAM estimates are not hard limits: unsampled spikes and
-processes outside recorded agent trees can be missed.
+What a run adds to CPU and load is its own workflow's measured CPU (`workflow_cpu_estimate`,
+readable with SQL): a run's cores are the CPU time its recorded agents used together, averaged over
+the minutes they were measured in, and the workflow's estimate is the p95 (`p95_cores`) across its
+runs that succeeded in the last fourteen days, on any host (`observed_runs`). With at least five
+such runs, a run is charged that many of the host's CPUs, at most 30% of them so that an idle host
+has room for any run; otherwise the default stands, deliberately generous: 10% CPU and 0.15 load
+per CPU.
+
+A run is **measured light** when that estimate, over at least five runs, is at most half a core. It
+starts past the default CPU and load limits, which are there to hold builds: a small scheduled job
+does not wait hours for a busy host. Every other limit still holds it: memory, disk, concurrency, a
+host that is away or has no fresh measurement, and the host's own overrides, a `cpuPct` or
+`loadPerCpu` one and `reservedCpus` included. A small memory estimate does not make a run measured
+light: a finder reserves 1 GiB, and a build may follow it. RAM estimates are not hard limits:
+unsampled spikes and processes outside recorded agent trees can be missed.
 
 Without fresh telemetry the server cannot know the host's capacity:
 
@@ -5225,7 +5229,8 @@ the queue through `workflow_runs.start_retry_queued`. `workflow_runs.queue_reaso
 (every queued run's is kept current while it waits, and cleared on dequeue), `workflow_runs.admission_reason`
 records why it was last admitted (it starts with `normal`, `balloon ceiling`, `light run`, `solo`,
 `solo balloon ceiling`, `unmonitored`, `immediate priority`, `started by hand`, or
-`started by API key "..."`; memory reasons add the used share and free memory in brackets, also logged
+`started by API key "..."`; `measured light (0.30 cores p95) past default limits on CPU and load`
+comes before the memory reason of a run that started past those limits; memory reasons add the used share and free memory in brackets, also logged
 per run and included in `dequeued` event text), its events say when it was `queued` and
 `dequeued`, and `workflow_run_queue` lists each host's queue in order (`position` 1 is first in line; immediate runs, then answered runs re-entering at the front by `resume_queued_at`, then the rest by `created_at`; a later run that fits may start before runs that need more room). The
 runs list and the run page show it queued, where in line (“2nd in line for host-1”) and why, and
