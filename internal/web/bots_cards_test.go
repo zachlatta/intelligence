@@ -725,7 +725,7 @@ func TestBotChatApprovalCardsBrowser(t *testing.T) {
 	var rgBot bot.Bot
 	decodeBotBody(t, rgRec.Body.Bytes(), &rgBot)
 
-	longPrompt := strings.Repeat("Check every billing edge case and verify the report before sending. ", 12) + "FINAL_PROMPT_LINE_99"
+	longPrompt := strings.Repeat("Check every billing edge case and verify the report before sending. ", 30) + "FINAL_PROMPT_LINE_99"
 	longPropRec := call(t, anon(h), http.MethodPost, "/api/workflow-proposals",
 		`{"operation":"run","workflowId":"`+wfResp.ID+`","summary":"Long prompt run","input":"`+longPrompt+`","host":"host-1"}`, hostJSON(hostKey))
 	if longPropRec.Code != http.StatusCreated {
@@ -807,7 +807,7 @@ func TestBotChatApprovalCardsBrowser(t *testing.T) {
 		}
 	}
 
-	args := []string{baseURL, "someone", testPassword, tokID, propID, schedID, runID}
+	args := []string{baseURL, "someone", testPassword, tokID, propID, schedID, runID, longPropResp.ID}
 	if shotDir := os.Getenv("APPROVAL_CARDS_SHOT_OUT"); shotDir != "" {
 		args = append(args, shotDir)
 	}

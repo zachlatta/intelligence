@@ -326,7 +326,7 @@ func (e *Engine) EditRunProposal(ctx context.Context, account int64, proposalID 
 			}
 		}
 
-		if _, err := tx.Exec(ctx, `UPDATE workflow_proposals SET input = $2, summary = $3, host = $4, repo = $5 WHERE id = $1`,
+		if _, err := tx.Exec(ctx, `UPDATE workflow_proposals SET input = $2, summary = $3, host = $4, repo = $5, revision = revision + 1 WHERE id = $1`,
 			proposalID, finalInput, nextSummary, nextHost, nextRepo); err != nil {
 			return err
 		}

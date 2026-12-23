@@ -245,6 +245,7 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
             theme,
             styles: { variables },
             displayMode: "inline",
+            viewportHeight: win.innerHeight || 0,
             toolInfo: { tool: { name: card.toolName || "show_proposal" } },
           },
         });
@@ -399,6 +400,15 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
   };
   mq?.addEventListener?.("change", onThemeChange);
 
+  const onResize = (): void => {
+    postToApp({
+      jsonrpc: "2.0",
+      method: "ui/notifications/host-context-changed",
+      params: { viewportHeight: win.innerHeight || 0 },
+    });
+  };
+  win.addEventListener("resize", onResize);
+
   return {
     element: wrap,
     iframe,
@@ -407,6 +417,7 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
       postToApp({ jsonrpc: "2.0", method: "ui/resource-teardown", params: {} });
       destroyed = true;
       win.removeEventListener("message", onMessage);
+      win.removeEventListener("resize", onResize);
       mq?.removeEventListener?.("change", onThemeChange);
     },
   };

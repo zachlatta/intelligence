@@ -236,7 +236,7 @@ describe("mcp_embed.ts", () => {
     }) as unknown as typeof fetch;
     loadTSModule("mcp_embed.ts");
     await tick();
-    expect(posted).toContainEqual({ type: "intelligence:embed-ready" });
+    expect(posted).toContainEqual({ type: "intelligence:embed-ready", version: "abc" });
     const form = document.getElementById("decide-form") as unknown as HTMLFormElement;
     const first = new Event("submit", { bubbles: true, cancelable: true });
     form.dispatchEvent(first);

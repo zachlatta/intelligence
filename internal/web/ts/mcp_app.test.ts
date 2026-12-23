@@ -894,5 +894,154 @@ describe("mcp review app", () => {
       expect(undone).toEqual([PROPOSAL]);
       expect(visibleTextOutsideDetails()).toContain("Undone");
     });
+
+    test("M1/M3/M4: embed-ready revision mismatch reloads and closes Read; unchanged poll preserves DOM; viewportHeight sets --whole-max-h", async () => {
+      const embedURL = `${ORIGIN}/embed/workflow-proposals/${PROPOSAL}?token=v1.1.1000.2000.sig`;
+      let rev = 1;
+      let input = "Original prompt text.";
+      const row = () => ({
+        id: PROPOSAL, operation: "run", summary: "Run job", input,
+        host: "host-1", repo: "/w/app", asker_name: "Scout 2", effective_status: "pending",
+        workflow_name: "Docs", revision: rev, content_hash: "h" + rev, dep_count: 1,
+      });
+      const h = start((sql) => (sql.includes("workflow_prefills") ? { isError: false, structuredContent: { columns: [], rows: [] } } : sqlResult(row())), ORIGIN, { viewportHeight: 915 }, chatHost);
+      await settle();
+      expect(document.documentElement.style.getPropertyValue("--whole-max-h")).toBe("366px");
+      h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}`, embedURL } } });
+      await settle();
+      // M7: Scout 2 preserved verbatim
+      expect(visibleTextOutsideDetails()).toContain("Scout 2 wants to run Docs");
+      click("read");
+      await settle();
+      const wholeBefore = document.querySelector("[data-whole]");
+      expect(wholeBefore).not.toBeNull();
+      // M3: unchanged poll must NOT replace [data-whole]
+      click("refresh");
+      await settle();
+      expect(document.querySelector("[data-whole]")).toBe(wholeBefore);
+      // M1: embed-ready with mismatched revision closes Read and reloads updated prompt
+      const frame = document.querySelector("iframe.embed-frame") as HTMLIFrameElement;
+      rev = 2;
+      input = "Updated prompt text.";
+      env!.window.dispatchEvent(new MessageEvent("message", {
+        origin: ORIGIN, source: frame.contentWindow as unknown as Window,
+        data: { type: "intelligence:embed-ready", revision: 2 },
+      }) as never);
+      await settle();
+      expect(document.querySelector("iframe.embed-frame")).toBeNull();
+      expect(visibleTextOutsideDetails()).toContain("Edited");
+      click("read");
+      await settle();
+      expect(document.querySelector("[data-whole]")?.textContent).toContain("Updated prompt text.");
+    });
+
+    test("M2: signoff decided distinguishes Signed off, Replied, and Canceled", async () => {
+      for (const [over, want] of [
+        [{ status: "running", signoff_approved: true, decided_kind: "signoff_approved", decided_at: "2026-12-22T18:24:16Z" }, "Signed off: Deploy release"],
+        [{ status: "running", signoff_approved: false, decided_kind: "reply", decided_at: "2026-12-22T18:24:16Z" }, "Replied: Deploy release"],
+        [{ status: "canceled", signoff_approved: false, decided_kind: "cancel", decided_at: "2026-12-22T18:24:16Z" }, "Canceled: Deploy release"],
+      ] as const) {
+        const h = start(() => sqlResult({
+          id: RUN, title: "Deploy release", workflow_name: "Factory Task", step_title: "Sign-off",
+          ask_event_id: 0, ask_text: "Ready?", ...over,
+        }), ORIGIN, {}, chatHost);
+        await settle();
+        h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: RUN, askEventId: 77, signoffURL: `${ORIGIN}/workflow-runs/${RUN}` } } });
+        await settle();
+        expect(visibleTextOutsideDetails()).toContain(want);
+        host?.deliver({ jsonrpc: "2.0", id: 999, method: "ui/resource-teardown", params: {} });
+        await env?.cleanup();
+        env = undefined;
+        host = undefined;
+      }
+    });
+
+    test("M5/M6/M7/M8/M9/M10/M11: schedule tz+overlap+single end date, embed fallback, bot self-update, no UUIDs in Read, too-large diff, decided subject, readError blocks Read/Approve", async () => {
+      // M5: schedule shows timezone, single end date, and non-default overlap
+      let h = start(() => sqlResult({
+        id: SCHEDULE, name: "Morning", workflow_name: "Digest", status: "pending_approval",
+        cron: "0 8 * * *", timezone: "America/Los_Angeles", host: "host-1", overlap: "queue",
+        expires_at: "2026-12-30T16:00:00Z", input: "Check", asker_name: "Zoë", version_us: "100",
+      }), ORIGIN, {}, chatHost);
+      await settle();
+      h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: SCHEDULE, scheduleURL: `${ORIGIN}/schedules/${SCHEDULE}` } } });
+      await settle();
+      const sVis = visibleTextOutsideDetails();
+      expect(sVis).toContain("Zoë wants to schedule Digest daily at 08:00 (America/Los_Angeles).");
+      expect(sVis.match(/until /g)?.length ?? 0).toBe(1);
+      click("read");
+      await settle();
+      expect(document.querySelector("[data-whole]")?.textContent).toContain("Queue behind running");
+      host?.deliver({ jsonrpc: "2.0", id: 999, method: "ui/resource-teardown", params: {} });
+      await env?.cleanup();
+
+      // M6: embed-unavailable shows Open in Intelligence fallback button
+      const embedURL = `${ORIGIN}/embed/workflow-proposals/${PROPOSAL}?token=v1.1.1000.2000.sig`;
+      h = start((sql) => (sql.includes("workflow_prefills") ? { isError: false, structuredContent: { columns: [], rows: [] } } : sqlResult({
+        id: PROPOSAL, operation: "run", summary: "Quick run", input: "Do it", host: "host-1", repo: "/w/app",
+        asker_name: "Scout", workflow_name: "Docs", effective_status: "pending", revision: 1,
+      })), ORIGIN, {}, chatHost);
+      await settle();
+      h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}`, embedURL } } });
+      await settle();
+      const frame = document.querySelector("iframe.embed-frame") as HTMLIFrameElement;
+      env!.window.dispatchEvent(new MessageEvent("message", {
+        origin: ORIGIN, source: frame.contentWindow as unknown as Window,
+        data: { type: "intelligence:embed-unavailable", reason: "link-expired" },
+      }) as never);
+      await settle();
+      expect(document.querySelector('[data-action="open"]')?.textContent).toBe("Open in Intelligence");
+      host?.deliver({ jsonrpc: "2.0", id: 999, method: "ui/resource-teardown", params: {} });
+      await env?.cleanup();
+
+      // M7 (bot changing itself) + M9 (too-large diff never shows Approve)
+      const bigLines = Array.from({ length: 700 }, (_, i) => `line-${i}`);
+      const bigLines2 = Array.from({ length: 700 }, (_, i) => `changed-${i}`);
+      h = start((sql) => (sql.includes("workflow_prefills") ? { isError: false, structuredContent: { columns: [], rows: [] } } : sqlResult({
+        id: PROPOSAL, operation: "bot_update", summary: "Big edit", workflow_name: "Scout", asker_name: "Scout",
+        effective_status: "pending", revision: 1, before_doc: { role: bigLines }, proposed_doc: { role: bigLines2 },
+      })), ORIGIN, {}, chatHost);
+      await settle();
+      h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}`, embedURL } } });
+      await settle();
+      expect(visibleTextOutsideDetails()).toContain("Scout wants to update bot Scout.");
+      click("read");
+      await settle();
+      expect(document.querySelector("iframe.embed-frame")).toBeNull();
+      expect(document.querySelector('[data-action="open"]')?.textContent).toBe("Open in Intelligence");
+      host?.deliver({ jsonrpc: "2.0", id: 999, method: "ui/resource-teardown", params: {} });
+      await env?.cleanup();
+
+      // M8: many-workflows Read box omits full UUIDs
+      h = start(() => sqlResult({
+        request: {
+          id: AGENT_TOKEN, status: "pending", effective_status: "pending", requested_host: "host-1",
+          reason: "Run checks", requested_scope: "workflows", requested_actions: ["approve", "launch"],
+          requested_ttl_seconds: 3600,
+        },
+        asker_name: "Scout",
+        workflows: [{ id: WORKFLOW, name: "Deploy Alpha", requested: true, granted: false, project: { mode: "fixed", directory: "/w/app" } }],
+      }), ORIGIN, {}, chatHost);
+      await settle();
+      h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: AGENT_TOKEN, agentTokenURL: `${ORIGIN}/agent-tokens#token-${AGENT_TOKEN}` } } });
+      await settle();
+      click("read");
+      await settle();
+      const wholeTok = document.querySelector("[data-whole]")?.textContent ?? "";
+      expect(wholeTok).toContain("Deploy Alpha");
+      expect(wholeTok).not.toContain(WORKFLOW);
+      host?.deliver({ jsonrpc: "2.0", id: 999, method: "ui/resource-teardown", params: {} });
+      await env?.cleanup();
+
+      // M11: readError / missing details shows error + Try again + Open in Intelligence, NEVER Read or Approve
+      h = start(() => ({ isError: true, content: [{ type: "text", text: "database unavailable" }] }), ORIGIN, {}, chatHost);
+      await settle();
+      h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}`, embedURL } } });
+      await settle();
+      expect(document.querySelector('[data-action="read"]')).toBeNull();
+      expect(document.querySelector("iframe.embed-frame")).toBeNull();
+      expect(document.querySelector('[data-action="retry"]')?.textContent).toBe("Try again");
+      expect(document.querySelector('[data-action="open"]')?.textContent).toBe("Open in Intelligence");
+    });
   });
 });

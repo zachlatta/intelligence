@@ -90,6 +90,14 @@
     if (typeof ResizeObserver !== "undefined") {
       new ResizeObserver(() => reportHeight()).observe(document.documentElement);
     }
+    function postReady() {
+      const msg = { type: "intelligence:embed-ready" };
+      if (rootEl?.dataset.version)
+        msg.version = rootEl.dataset.version;
+      if (rootEl?.dataset.revision)
+        msg.revision = Number(rootEl.dataset.revision);
+      postToParent(msg);
+    }
     if (rootEl.dataset.kind === "agent_token") {
       const form = document.getElementById("decide-form");
       form?.addEventListener("submit", (ev) => {
@@ -99,7 +107,7 @@
       if (decidedToken === "approve" || decidedToken === "deny") {
         postToParent({ type: "intelligence:embed-decided", agentTokenId: rootEl.dataset.agentTokenId ?? "", decision: decidedToken });
       }
-      postToParent({ type: "intelligence:embed-ready" });
+      postReady();
       reportHeight();
       return;
     }
@@ -114,7 +122,7 @@
       if (decidedSignoff === "approve" || decidedSignoff === "reply") {
         postToParent({ type: "intelligence:embed-decided", runId: rootEl.dataset.runId ?? "", decision: decidedSignoff });
       }
-      postToParent({ type: "intelligence:embed-ready" });
+      postReady();
       reportHeight();
       return;
     }
@@ -206,7 +214,7 @@
     if (decided === "approve" || decided === "reject") {
       postToParent(decidedMessage(decided));
     }
-    postToParent({ type: "intelligence:embed-ready" });
+    postReady();
     reportHeight();
   }
   init();

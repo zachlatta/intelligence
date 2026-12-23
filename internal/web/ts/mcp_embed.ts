@@ -124,6 +124,13 @@ function init(): void {
     new ResizeObserver(() => reportHeight()).observe(document.documentElement);
   }
 
+  function postReady(): void {
+    const msg: Record<string, unknown> = { type: "intelligence:embed-ready" };
+    if (rootEl?.dataset.version) msg.version = rootEl.dataset.version;
+    if (rootEl?.dataset.revision) msg.revision = Number(rootEl.dataset.revision);
+    postToParent(msg);
+  }
+
   if (rootEl.dataset.kind === "agent_token") {
     const form = document.getElementById("decide-form") as HTMLFormElement | null;
     form?.addEventListener("submit", (ev) => {
@@ -133,7 +140,7 @@ function init(): void {
     if (decidedToken === "approve" || decidedToken === "deny") {
       postToParent({ type: "intelligence:embed-decided", agentTokenId: rootEl.dataset.agentTokenId ?? "", decision: decidedToken });
     }
-    postToParent({ type: "intelligence:embed-ready" });
+    postReady();
     reportHeight();
     return;
   }
@@ -149,7 +156,7 @@ function init(): void {
     if (decidedSignoff === "approve" || decidedSignoff === "reply") {
       postToParent({ type: "intelligence:embed-decided", runId: rootEl.dataset.runId ?? "", decision: decidedSignoff });
     }
-    postToParent({ type: "intelligence:embed-ready" });
+    postReady();
     reportHeight();
     return;
   }
@@ -244,7 +251,7 @@ function init(): void {
   if (decided === "approve" || decided === "reject") {
     postToParent(decidedMessage(decided));
   }
-  postToParent({ type: "intelligence:embed-ready" });
+  postReady();
   reportHeight();
 }
 

@@ -20,6 +20,7 @@
     readOpened: false,
     measuredCut: false,
     confirmRevoke: false,
+    changedWhileOpen: false,
     checkedAt: null,
     polling: false,
     unfamiliar: []
@@ -150,6 +151,10 @@
         embedFrame.contentWindow.postMessage({ type: "intelligence:embed-theme", theme: currentTheme }, window.origin === "null" ? "*" : EMBED_ORIGIN);
       }
     }
+    if (typeof ctx.viewportHeight === "number" && Number.isFinite(ctx.viewportHeight) && ctx.viewportHeight > 0) {
+      const h = Math.max(200, Math.min(480, Math.round(ctx.viewportHeight * 0.4)));
+      root.style.setProperty("--whole-max-h", h + "px");
+    }
     const styles = isObj(ctx.styles) ? ctx.styles : {};
     const vars = isObj(styles.variables) ? styles.variables : {};
     for (const [name, value] of Object.entries(vars)) {
@@ -168,6 +173,7 @@
     state.readOpened = false;
     state.measuredCut = false;
     state.confirmRevoke = false;
+    state.changedWhileOpen = false;
     state.unfamiliar = [];
     if (result.isError === true) {
       const content = Array.isArray(result.content) ? result.content : [];
@@ -257,6 +263,7 @@
   }
   var PROPOSAL_DETAILS_SQL = `SELECT /* mcp-app:proposal-details */ p.id, p.operation, p.summary, p.input, p.host, p.repo,
        p.proposer, p.proposed_by, p.revision, p.secret_slots, p.expires_at, p.effective_status, p.reject_reason, p.decided_at, p.started_run_id,
+       md5(coalesce(p.summary, '') || E'\x1F' || coalesce(p.input, '') || E'\x1F' || coalesce(p.host, '') || E'\x1F' || coalesce(p.repo, '') || E'\x1F' || coalesce(p.proposed_state::text, '')) AS content_hash,
        r.status AS run_status,
        p.bot_id, p.bot_slug, p.bot_name,
        coalesce(
@@ -286,7 +293,8 @@ LEFT JOIN workflows w ON w.id = p.workflow_id
 LEFT JOIN workflow_runs r ON r.id = p.started_run_id
 WHERE p.id = '$ID' LIMIT 1`;
   var PROPOSAL_STATUS_SQL = `SELECT /* mcp-app:proposal-status */ p.id, p.operation, p.revision, p.effective_status, p.reject_reason,
-       p.decided_at, p.started_run_id, r.status AS run_status
+       p.decided_at, p.started_run_id, r.status AS run_status,
+       md5(coalesce(p.summary, '') || E'\x1F' || coalesce(p.input, '') || E'\x1F' || coalesce(p.host, '') || E'\x1F' || coalesce(p.repo, '') || E'\x1F' || coalesce(p.proposed_state::text, '')) AS content_hash
 FROM workflow_proposal_status p
 LEFT JOIN workflow_runs r ON r.id = p.started_run_id
 WHERE p.id = '$ID' LIMIT 1`;
@@ -306,7 +314,9 @@ WHERE r.id = '$ID' LIMIT 1`;
           AND e.id > (SELECT coalesce(max(x.id), 0) FROM workflow_run_events x WHERE x.run_id = r.id AND x.to_step = r.step)
         ORDER BY e.id DESC LIMIT 1) AS ask_event_id,
        a.text AS ask_text, a.at AS asked_at,
-       (SELECT e.at FROM workflow_run_events e WHERE e.run_id = r.id AND e.id > a.id AND e.kind IN ('reply', 'signoff_approved') ORDER BY e.id ASC LIMIT 1) AS decided_at,
+       EXISTS (SELECT 1 FROM workflow_run_events e WHERE e.run_id = r.id AND e.id > a.id AND e.kind = 'signoff_approved' AND e.step = a.step) AS signoff_approved,
+       (SELECT e.kind FROM workflow_run_events e WHERE e.run_id = r.id AND e.id > a.id AND e.kind IN ('signoff_approved', 'reply', 'cancel') ORDER BY (e.kind = 'signoff_approved') DESC, e.id ASC LIMIT 1) AS decided_kind,
+       (SELECT e.at FROM workflow_run_events e WHERE e.run_id = r.id AND e.id > a.id AND e.kind IN ('signoff_approved', 'reply', 'cancel') ORDER BY (e.kind = 'signoff_approved') DESC, e.id ASC LIMIT 1) AS decided_at,
        (SELECT count(*) FROM workflow_run_secrets s WHERE s.run_id = r.id AND s.ask_event_id = a.id AND s.status = 'pending') AS secrets_pending,
        (SELECT jsonb_build_object('decision', sr.decision, 'reasons', sr.reasons, 'files', coalesce(jsonb_array_length(sr.files), 0))
           FROM signoff_reviews sr WHERE sr.run_id = r.id AND sr.step = a.step AND sr.created_at <= a.at
@@ -326,6 +336,7 @@ ORDER BY created_at DESC, id LIMIT 1`;
   var SCHEDULE_SQL = `SELECT /* mcp-app:schedule */ s.id, s.name, s.status, s.approved_at, w.name AS workflow_name,
        s.cron, s.timezone, s.every_seconds, s.run_at, s.host, s.repo, s.input, s.overlap, s.max_runs,
        s.expires_at, s.next_fire_at, s.created_by, s.updated_by, s.source, s.end_reason,
+       floor(extract(epoch from s.updated_at) * 1000000)::bigint::text AS version_us,
        coalesce(
          (SELECT o.name FROM bots o WHERE o.id = k.bot_id),
          substring(btrim(s.created_by) FROM '^[[:alpha:]][[:alpha:] .''-]{0,39}$'),
@@ -489,7 +500,7 @@ WHERE t.id = '$ID' LIMIT 1`;
     }
     return ["project mode " + str(p.mode), false];
   }
-  function agentTokenWorkflows(d, granted, launch, repos) {
+  function agentTokenWorkflows(d, granted, launch, repos, includeIds = true) {
     const lines = [];
     const open = [];
     for (const w of Array.isArray(d.workflows) ? d.workflows : []) {
@@ -497,7 +508,8 @@ WHERE t.id = '$ID' LIMIT 1`;
         continue;
       const [reach, any] = projectReach(w);
       const name = str(w.name) || "(no name)";
-      lines.push(name + (w.deleted === true ? " (deleted)" : "") + " (" + str(w.id) + `)
+      const idSuffix = includeIds ? " (" + str(w.id) + ")" : "";
+      lines.push(name + (w.deleted === true ? " (deleted)" : "") + idSuffix + `
   ` + reach + (launch && any && !repos.length ? " · any repository" : ""));
       if (launch && any && !repos.length)
         open.push(name);
@@ -690,9 +702,37 @@ WHERE t.id = '$ID' LIMIT 1`;
       const rows = await query(targetSQL(t, false));
       const row = readRow(t, rows[0]);
       if (row) {
-        state.status = row;
+        let changed = false;
+        if (t.kind === "proposal" && state.details) {
+          const revChanged = row.revision !== undefined && state.details.revision !== undefined && str(row.revision) !== str(state.details.revision);
+          const hashChanged = row.content_hash !== undefined && state.details.content_hash !== undefined && str(row.content_hash) !== str(state.details.content_hash);
+          if (revChanged || hashChanged)
+            changed = true;
+        } else if (t.kind === "schedule" && state.details) {
+          const verChanged = str(row.version_us) !== str(state.details.version_us) && (str(row.version_us) !== "" || str(state.details.version_us) !== "");
+          const bodyChanged = str(row.input) !== str(state.details.input) || str(row.cron) !== str(state.details.cron) || str(row.timezone) !== str(state.details.timezone) || str(row.overlap) !== str(state.details.overlap);
+          if (verChanged || bodyChanged) {
+            changed = true;
+            state.details = row;
+          }
+        }
+        state.status = state.status ? { ...state.status, ...row } : row;
         if (t.kind === "agent_token")
           state.details = row;
+        if (changed) {
+          state.changedWhileOpen = true;
+          state.readOpened = false;
+          embedFor = "";
+          clearEmbed(document.querySelector(".embed-slot"), "idle");
+          if (t.kind === "proposal") {
+            const fullRows = await query(targetSQL(t, true));
+            const fullRow = readRow(t, fullRows[0]);
+            if (fullRow) {
+              state.details = fullRow;
+              state.status = fullRow;
+            }
+          }
+        }
       }
       if (t.prefillId)
         state.prefill = (await query(prefillSQL(t)))[0] ?? state.prefill;
@@ -791,8 +831,20 @@ WHERE t.id = '$ID' LIMIT 1`;
       return;
     const type = typeof raw.type === "string" ? raw.type : "";
     switch (type) {
-      case "intelligence:embed-ready":
+      case "intelligence:embed-ready": {
         clearTimeout(embedTimer);
+        const t = state.target;
+        const d = state.details;
+        const propMismatch = compactMode && t?.kind === "proposal" && d && typeof raw.revision === "number" && raw.revision > 0 && Number(d.revision) > 0 && raw.revision !== Number(d.revision);
+        const schedMismatch = compactMode && t?.kind === "schedule" && d && typeof raw.version === "string" && raw.version !== "" && str(d.version_us) !== "" && raw.version !== str(d.version_us);
+        if (propMismatch || schedMismatch) {
+          state.changedWhileOpen = true;
+          state.readOpened = false;
+          embedFor = "";
+          clearEmbed(document.querySelector(".embed-slot"), "idle");
+          loadDetails().then(() => schedulePoll());
+          return;
+        }
         embedState = "ready";
         if (embedFrame)
           embedFrame.classList.remove("pending");
@@ -803,6 +855,7 @@ WHERE t.id = '$ID' LIMIT 1`;
           footEl.textContent = footText();
         reportSize();
         return;
+      }
       case "intelligence:embed-height":
         if (embedFrame && typeof raw.height === "number" && Number.isFinite(raw.height) && raw.height > 0) {
           embedFrame.style.height = Math.min(1200, Math.max(40, Math.ceil(raw.height))) + "px";
@@ -819,7 +872,10 @@ WHERE t.id = '$ID' LIMIT 1`;
         render();
         return;
       case "intelligence:embed-changed":
+        state.changedWhileOpen = true;
         state.readOpened = false;
+        embedFor = "";
+        clearEmbed(document.querySelector(".embed-slot"), "idle");
         pollStarted = Date.now();
         loadDetails().then(() => schedulePoll());
         return;
@@ -1225,8 +1281,8 @@ WHERE t.id = '$ID' LIMIT 1`;
       if (op === "delete" || op === "bot_delete") {
         risks.push({ danger: true, text: op === "bot_delete" ? "Deletes this bot and ends its active turns and routines." : "Deletes this workflow." });
       }
-      if (Number(d.revision) > 1) {
-        risks.push({ danger: false, text: "Edited (revision " + str(d.revision) + "): review the updated details before approving." });
+      if (Number(d.revision) > 1 || state.changedWhileOpen) {
+        risks.push({ danger: false, text: Number(d.revision) > 1 ? "Edited (revision " + str(d.revision) + "): review the updated details before approving." : "Edited: this request changed while open; review it again before approving." });
       }
       if (d.on_devbox === true || str(d.on_devbox) === "true") {
         risks.push({ danger: false, text: "Spending: runs on a burst devbox with hourly cost." });
@@ -1246,8 +1302,8 @@ WHERE t.id = '$ID' LIMIT 1`;
           risks.push({ danger: false, text: "Triggers automatically on incoming email." });
       }
     } else if (t.kind === "schedule") {
-      if (str(d.updated_by) && str(d.updated_by) !== str(d.created_by)) {
-        risks.push({ danger: false, text: "Edited by " + str(d.updated_by) + ": review the updated schedule before approving." });
+      if (state.changedWhileOpen || str(d.updated_by) && str(d.updated_by) !== str(d.created_by)) {
+        risks.push({ danger: false, text: str(d.updated_by) && str(d.updated_by) !== str(d.created_by) ? "Edited by " + str(d.updated_by) + ": review the updated schedule before approving." : "Edited: this schedule changed while open; review it again before approving." });
       }
     } else if (t.kind === "signoff") {
       if (str(s.secrets_pending) !== "0") {
@@ -1291,8 +1347,9 @@ WHERE t.id = '$ID' LIMIT 1`;
     if (t.kind === "proposal") {
       const op = str(d.operation) || str(state.args.operation);
       const wf = str(d.workflow_name) || str(d.title) || "a workflow";
-      const rawWho = str(d.asker_name) || str(d.proposed_by) || (str(d.bot_id) && !op.startsWith("bot_") ? str(d.bot_name) : "");
-      const who = rawWho && rawWho !== wf ? cleanAsker(rawWho) : "An agent";
+      const dbAsker = str(d.asker_name);
+      const fallbackAsker = str(d.proposed_by) || (str(d.bot_id) && !op.startsWith("bot_") ? str(d.bot_name) : "");
+      const who = dbAsker || (fallbackAsker ? cleanAsker(fallbackAsker) : "An agent");
       const summary = str(d.summary) || str(state.args.summary);
       if (op === "run") {
         const sentence = who + " wants to run " + wf + (summary ? ": " + summary : ".");
@@ -1339,14 +1396,21 @@ WHERE t.id = '$ID' LIMIT 1`;
       const who = str(d.asker_name) || cleanAsker(str(d.created_by));
       const wf = str(d.workflow_name) || str(d.name) || "a workflow";
       const cad = cadenceText(d);
+      const tz = !str(d.run_at) ? str(d.timezone) : "";
+      const whenText = cad && tz && !cad.includes(tz) ? cad + " (" + tz + ")" : cad;
       const exp = localShortTime(d.expires_at);
-      const sentence = who + " wants to schedule " + wf + (cad ? " " + cad : "") + (exp ? " until " + exp : "") + ".";
+      const sentence = who + " wants to schedule " + wf + (whenText ? " " + whenText : "") + ".";
       const facts = [];
       if (str(d.name) && str(d.name) !== wf)
         facts.push(["Schedule", str(d.name)]);
       facts.push(["Computer", compactComputer(str(d.host)) + (str(d.repo) ? " · " + str(d.repo) : "")]);
       const limits = [str(d.max_runs) ? "at most " + str(d.max_runs) + " runs" : "", exp ? "until " + exp : ""].filter(Boolean).join(" · ");
       facts.push(["Limit", limits || "No end date"]);
+      const overlap = str(d.overlap);
+      if (overlap === "queue")
+        facts.push(["Overlap", "Queue behind running"]);
+      else if (overlap === "allow")
+        facts.push(["Overlap", "Run alongside active"]);
       if (str(d.input))
         facts.push(["Input", str(d.input)]);
       const hasFoldedSubstance = facts.length > 3;
@@ -1383,6 +1447,7 @@ WHERE t.id = '$ID' LIMIT 1`;
       subject: str(d.title) || wf
     };
   }
+  var TOO_LARGE_DIFF = "(too large to diff here: open it in Intelligence)";
   function buildWholeBox(t, d, s, facts) {
     const box = el("div", "whole-box");
     box.dataset.whole = "";
@@ -1391,6 +1456,7 @@ WHERE t.id = '$ID' LIMIT 1`;
     let wholeLabel = "";
     let wholeText = "";
     let wholeProse = true;
+    let tooLarge = false;
     if (t.kind === "proposal") {
       if (op === "run") {
         const summary = str(d.summary) || str(state.args.summary);
@@ -1412,6 +1478,8 @@ WHERE t.id = '$ID' LIMIT 1`;
           wholeLabel = "Change";
           wholeText = lineDiff(pretty(d.before_doc), pretty(d.proposed_doc));
           wholeProse = false;
+          if (wholeText === TOO_LARGE_DIFF)
+            tooLarge = true;
         } else if (op === "create" || op === "bot_create") {
           wholeLabel = "Proposed";
           wholeText = pretty(d.proposed_doc);
@@ -1435,7 +1503,7 @@ WHERE t.id = '$ID' LIMIT 1`;
       if (actions.length)
         parts.push(`What it may do:
 ` + agentTokenActionsText(actions));
-      const { text: wfText } = agentTokenWorkflows(d, false, actions.includes("launch"), repos);
+      const { text: wfText } = agentTokenWorkflows(d, false, actions.includes("launch"), repos, false);
       if (wfText)
         parts.push(`Workflows:
 ` + wfText);
@@ -1448,7 +1516,7 @@ WHERE t.id = '$ID' LIMIT 1`;
         if (k !== "Input")
           dlFacts.push([k, v]);
       }
-      if (str(d.overlap))
+      if (str(d.overlap) && !facts.some(([k]) => k === "Overlap"))
         dlFacts.push(["Overlap", str(d.overlap)]);
       wholeLabel = "Input each run gets";
       wholeText = str(d.input);
@@ -1486,7 +1554,7 @@ WHERE t.id = '$ID' LIMIT 1`;
       pre.tabIndex = 0;
       box.append(pre);
     }
-    return box;
+    return { box, tooLarge };
   }
   var factsObserver = null;
   function measureFactsCut(root) {
@@ -1520,9 +1588,20 @@ WHERE t.id = '$ID' LIMIT 1`;
     }
     if (t.kind === "signoff") {
       const st = str(s.status);
-      const label = (st === "waiting" || st === "parked_signoff") && str(s.ask_event_id) ? "Asked again" : "Signed off";
+      const kind = str(s.decided_kind || d.decided_kind);
+      const approved = s.signoff_approved === true || str(s.signoff_approved) === "true" || d.signoff_approved === true || str(d.signoff_approved) === "true" || kind === "signoff_approved";
       const at = localShortTime(s.decided_at || d.decided_at);
-      return { label, tone, at, canUndo: false, canRevoke: false };
+      if (st === "canceled")
+        return { label: "Canceled", tone: "muted", at, canUndo: false, canRevoke: false };
+      if (st === "failed")
+        return { label: "Failed", tone: "bad", at, canUndo: false, canRevoke: false };
+      if (approved)
+        return { label: "Signed off", tone: "ok", at, canUndo: false, canRevoke: false };
+      if (kind === "reply")
+        return { label: "Replied", tone: "info", at, canUndo: false, canRevoke: false };
+      if ((st === "waiting" || st === "parked_signoff") && str(s.ask_event_id))
+        return { label: "Asked again", tone: "info", at, canUndo: false, canRevoke: false };
+      return { label: "Answered", tone: "info", at, canUndo: false, canRevoke: false };
     }
     return { label: rawLabel, tone, at: "", canUndo: false, canRevoke: false };
   }
@@ -1670,9 +1749,38 @@ WHERE t.id = '$ID' LIMIT 1`;
     if (!t || !state.details && !state.readError) {
       card.append(el("p", "foot", "Loading…"));
       body.replaceWith(card);
-      syncEmbed(embedSlot, null);
+      syncEmbed(embedSlot, null, false);
       detailsSlot.replaceChildren();
       chatSlot.replaceChildren();
+      footEl = null;
+      reportSize();
+      return;
+    }
+    if (state.readError || !state.details) {
+      factsObserver?.disconnect();
+      card.append(el("p", "error", state.readError || "Could not load this request."));
+      const acts = el("div", "actions");
+      const retry = el("button", "secondary", "Try again");
+      retry.type = "button";
+      retry.dataset.action = "retry";
+      retry.addEventListener("click", () => {
+        pollStarted = Date.now();
+        loadDetails().then(() => schedulePoll());
+      });
+      acts.append(retry);
+      if (t.url) {
+        const open = el("button", "primary", "Open in Intelligence");
+        open.type = "button";
+        open.dataset.action = "open";
+        open.addEventListener("click", () => openLink(t.url));
+        acts.append(open);
+      }
+      card.append(acts);
+      body.replaceWith(card);
+      syncEmbed(embedSlot, null, false);
+      detailsSlot.replaceChildren();
+      chatSlot.replaceChildren();
+      chatFor = "";
       footEl = null;
       reportSize();
       return;
@@ -1684,8 +1792,10 @@ WHERE t.id = '$ID' LIMIT 1`;
       const info = compactDecidedInfo(t, d, s);
       const line = el("div", "decided-line");
       line.append(el("span", "decided-dot " + info.tone));
-      const headText = [info.label, info.at].filter(Boolean).join(" · ");
-      line.append(el("span", "decided-text", headText));
+      const whatText = subject ? info.label + ": " + subject : info.label;
+      line.append(el("span", "decided-text", whatText));
+      if (info.at)
+        line.append(el("span", "decided-at", info.at));
       const acts = el("div", "decided-actions");
       if (info.canUndo) {
         const btn = el("button", "secondary", "Undo");
@@ -1785,8 +1895,11 @@ WHERE t.id = '$ID' LIMIT 1`;
       return;
     }
     card.append(el("p", "card-summary", sentence));
+    let tooLargeDiff = false;
     if (state.readOpened) {
-      card.append(buildWholeBox(t, d, s, facts));
+      const built = buildWholeBox(t, d, s, facts);
+      tooLargeDiff = built.tooLarge;
+      card.append(built.box);
     } else if (closedFacts.length) {
       const list = el("div", "card-facts");
       for (const [label, value] of closedFacts) {
@@ -1802,8 +1915,6 @@ WHERE t.id = '$ID' LIMIT 1`;
     for (const r of compactRisks(t, d, s)) {
       card.append(el("p", r.danger ? "risk-box danger" : "risk-box", r.text));
     }
-    if (state.readError)
-      card.append(el("p", "error", state.readError));
     body.replaceWith(card);
     factsObserver?.disconnect();
     let cutNow = false;
@@ -1823,7 +1934,20 @@ WHERE t.id = '$ID' LIMIT 1`;
       }
     }
     const needsRead = !state.readOpened && (hasFoldedSubstance || cutNow);
-    if (needsRead) {
+    if (tooLargeDiff) {
+      syncEmbed(embedSlot, null, false);
+      if (t.url) {
+        const acts = el("div", "read-actions");
+        const open = el("button", "primary", "Open in Intelligence");
+        open.type = "button";
+        open.dataset.action = "open";
+        open.addEventListener("click", () => openLink(t.url));
+        acts.append(open);
+        embedSlot.replaceChildren(acts);
+      } else {
+        embedSlot.replaceChildren();
+      }
+    } else if (needsRead) {
       syncEmbed(embedSlot, null, false);
       const acts = el("div", "read-actions");
       const readBtn = el("button", "primary", "Read");
@@ -1837,8 +1961,8 @@ WHERE t.id = '$ID' LIMIT 1`;
       embedSlot.replaceChildren(acts);
     } else {
       syncEmbed(embedSlot, t, true);
-      if (!embedFor && t.url) {
-        const acts = el("div", "actions");
+      if ((!embedFor || embedState === "unavailable") && t.url) {
+        const acts = el("div", "read-actions");
         const open = el("button", "primary", "Open in Intelligence");
         open.type = "button";
         open.dataset.action = "open";
@@ -1857,9 +1981,10 @@ WHERE t.id = '$ID' LIMIT 1`;
     const app = document.getElementById("app");
     if (!app)
       return;
-    const sig = JSON.stringify([compactMode, state.args, state.toolError, state.target, state.details, state.prefill, state.status, state.readError, state.actionError, state.actionBusy, state.deferred, state.detailsOpen, state.readOpened, state.measuredCut, state.confirmRevoke, state.polling, state.unfamiliar, embedState]);
-    if (sig === lastRender && footEl) {
-      footEl.textContent = footText();
+    const sig = JSON.stringify([compactMode, state.args, state.toolError, state.target, state.details, state.prefill, state.status, state.readError, state.actionError, state.actionBusy, state.deferred, state.detailsOpen, state.readOpened, state.measuredCut, state.confirmRevoke, state.changedWhileOpen, compactMode ? false : state.polling, state.unfamiliar, compactMode ? embedState === "unavailable" : embedState]);
+    if (sig === lastRender) {
+      if (footEl)
+        footEl.textContent = footText();
       return;
     }
     lastRender = sig;

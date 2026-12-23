@@ -136,7 +136,7 @@ button:focus-visible, textarea:focus-visible { outline: 2px solid var(--ring, va
   margin: 0; padding: 8px 10px; background: var(--c-muted-bg); border: 1px solid var(--c-border);
   border-radius: calc(var(--c-radius) - 2px); white-space: pre-wrap; overflow-wrap: anywhere;
   font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-  font-size: 12px; line-height: 1.45; max-height: 40vh; overflow-y: auto; overscroll-behavior: contain;
+  font-size: 12px; line-height: 1.45; max-height: var(--whole-max-h, 320px); overflow-y: auto; overscroll-behavior: contain;
 }
 .whole-text.prose { font-family: inherit; font-size: 13px; }
 .read-actions { display: flex; gap: 8px; align-items: center; }

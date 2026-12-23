@@ -26,8 +26,8 @@ except Exception as exc:
     print(f"SKIP: playwright unavailable: {exc}")
     sys.exit(77)
 
-base_url, username, password, tok_id, prop_id, sched_id, run_id = sys.argv[1:8]
-shot_dir = Path(sys.argv[8]) if len(sys.argv) > 8 and sys.argv[8] else None
+base_url, username, password, tok_id, prop_id, sched_id, run_id, long_prop_id = sys.argv[1:9]
+shot_dir = Path(sys.argv[9]) if len(sys.argv) > 9 and sys.argv[9] else None
 if shot_dir:
     shot_dir.mkdir(parents=True, exist_ok=True)
 
@@ -165,6 +165,7 @@ with sync_playwright() as p:
     signoff_inner.get_by_role("button", name="Approve").click()
     signoff_card.locator(".decided-line").wait_for(timeout=10000)
     page.wait_for_timeout(300)
+    check("Signed off: Deploy release" in signoff_card.locator(".decided-line").inner_text(), f"M2/M10 signoff decided text: {signoff_card.locator('.decided-line').inner_text()}")
     check(signoff_frame.bounding_box()["height"] <= 64, f"signoff decided height too tall: {signoff_frame.bounding_box()}")
 
     # Schedule: Not now defers locally, Review reopens, Approve folds to one line
@@ -183,7 +184,7 @@ with sync_playwright() as p:
     prop_frame = page.locator("iframe.mcp-app-frame").nth(0)
     prop_card.frame_locator("iframe.embed-frame").get_by_role("button", name="Approve").click()
     try:
-        prop_card.locator(".decided-line").get_by_text("Approved").wait_for(timeout=10000)
+        prop_card.locator(".decided-line").get_by_text("Approved: Ship docs update").wait_for(timeout=10000)
     except Exception:
         print("DIAG prop card:", prop_card.locator("#app").inner_text())
         try:
@@ -248,11 +249,53 @@ with sync_playwright() as p:
         cd.locator("[data-whole]").wait_for(timeout=10000)
         whole_text = cd.locator("[data-whole]").inner_text()
         check(sentinel in whole_text, f"phone read-gate {label} missing full content {sentinel!r}: {whole_text}")
+        # M8: no full UUIDs even inside opened Read box
+        check(not UUID_RE.search(whole_text), f"M8: phone read-gate {label} leaked UUID in Read box: {whole_text}")
         cd.frame_locator("iframe.embed-frame").get_by_role("button", name="Approve").wait_for(timeout=15000)
-        if shot_dir and label == "long_prompt":
-            page.wait_for_timeout(200)
-            page.screenshot(path=str(shot_dir / "after-read-gate-opened-phone.png"))
+        if label == "long_prompt":
+            page.wait_for_timeout(250)
+            # M4: opened text box should be ~40% of 915px viewport (~320-375px)
+            wt_box = cd.locator("[data-whole-text]").bounding_box()
+            check(wt_box is not None and 300 <= wt_box["height"] <= 385, f"M4: opened box height = {wt_box} (want ~320-375px on 915px phone)")
+            print(f"M4 opened long_prompt box height: {int(wt_box['height'])}px")
+            if shot_dir:
+                page.screenshot(path=str(shot_dir / "after-read-gate-opened-phone.png"))
+            # M3: scroll inside [data-whole-text] and verify scrollTop survives two 3s poll cycles
+            cd.locator("[data-whole-text]").evaluate("el => { el.scrollTop = 80; }")
+            page.wait_for_timeout(6500)
+            st = cd.locator("[data-whole-text]").evaluate("el => el.scrollTop")
+            check(st >= 70, f"M3: scrollTop jumped back during polling: got {st}")
+            print(f"M3 scrollTop preserved after 6.5s: {st}")
+            # M1: edit the run prompt via /api/workflow-proposals/{id}/edit -> card closes Read, shows Edited, and updates content
+            edit_req = urllib.request.Request(
+                f"{base_url}/api/workflow-proposals/{long_prop_id}/edit",
+                data=json.dumps({"input": "EDITED_PROMPT_CONTENT_V2 " + ("More details here. " * 25)}).encode(),
+                method="POST",
+                headers={"Content-Type": "application/json", "Sec-Fetch-Site": "same-origin", "Cookie": f"{cname}={cval}"},
+            )
+            with urllib.request.urlopen(edit_req) as resp:
+                check(resp.status == 204, f"edit proposal = {resp.status}")
+            cd.get_by_role("button", name="Read").wait_for(timeout=6000)
+            check(cd.locator("iframe.embed-frame").count() == 0, "M1: embed stayed mounted after edit")
+            check("Edited" in visible_text_outside_details(cd), "M1: missing Edited warning after edit")
+            cd.get_by_role("button", name="Read").click()
+            cd.locator("[data-whole]").get_by_text("EDITED_PROMPT_CONTENT_V2").wait_for(timeout=5000)
+            print("M1: live edit closed Read, showed Edited, and loaded V2 prompt")
         print(f"phone read-gate {label}: closed={int(box['height'])}px, gated behind Read ok")
+
+    # M6: when /embed/** is blocked/failing, card offers Open in Intelligence fallback
+    page_blocked = ctx.new_page()
+    page_blocked.route("**/embed/**", lambda route: route.abort())
+    page_blocked.goto(f"{base_url}/bots/read-gate-bot", wait_until="domcontentloaded")
+    fr_b = page_blocked.locator("iframe.mcp-app-frame").nth(0)
+    fr_b.wait_for(timeout=15000)
+    fr_b.scroll_into_view_if_needed()
+    cd_b = page_blocked.frame_locator("iframe.mcp-app-frame").nth(0)
+    cd_b.get_by_role("button", name="Read").wait_for(timeout=15000)
+    cd_b.get_by_role("button", name="Read").click()
+    cd_b.get_by_role("button", name="Open in Intelligence").wait_for(timeout=10000)
+    print("M6: blocked embed fell back to Open in Intelligence")
+    page_blocked.close()
 
     # Check /workflow-proposals still loads cleanly
     page.goto(f"{base_url}/workflow-proposals", wait_until="domcontentloaded")
