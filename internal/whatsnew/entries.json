@@ -1,5 +1,13 @@
 [
   {
+    "id": "bots-instant-live-status",
+    "released": "2026-12-23",
+    "title": "Bots: chats open at once, and the header says what your bot is doing",
+    "summary": "In Bots (/bots), a chat you have read on this device now opens at once with its saved messages and a small Updating… mark while new ones load, and you can write right away. While a bot works, the line under its name says what it is doing now, such as Running tests; tap it for the steps so far, the time taken and Stop, wherever you are in the chat.",
+    "media": "bots-instant-live-status.png",
+    "mediaAlt": "Garden Helper's chat in the Bots app on a phone with throwaway data: under its name the header reads Running tests with a green dot, and the panel opened from it lists Reading a skill, Checking the code and Running tests, with the time taken and a Stop button."
+  },
+  {
     "id": "bot-skills-and-standing-rules",
     "released": "2026-12-23",
     "title": "Standing rules across all bots, and richer bot-local skills",

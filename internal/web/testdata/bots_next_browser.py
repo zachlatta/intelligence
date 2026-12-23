@@ -252,7 +252,7 @@ def streaming(browser):
     turn = control("start", thread=chief)
     live = app.chat.locator(f"article[data-turn-id='{turn}'][data-role=bot]")
     expect(live).to_contain_text("Thinking…")
-    expect(app.chat.locator("[data-status]")).to_have_text("Working…")
+    expect(app.chat.locator("[data-status]")).to_have_text("Thinking…")
     expect(app.roster("chief").locator("[data-preview]")).to_have_text("Working…")
     app.mark(live)
 
@@ -336,7 +336,7 @@ def streaming(browser):
     expect(app.row("Goal thread words")).to_have_count(0)
     app.page.go_back()
     expect(app.row("Goal thread words")).to_have_count(1)
-    expect(app.chat.locator("[data-status]")).to_have_text("Working…")
+    expect(app.chat.locator("[data-status]")).to_have_text("Writing its reply")
     strip.get_by_role("button", name="Pause").click()
     expect(strip).to_have_count(0)
     app.done()
@@ -2746,6 +2746,184 @@ def offline(browser):
     p3.goto(base + ROOT, wait_until="domcontentloaded")
     check("could not reach the server" in p3.content(), "signed-out offline page did not fall back to plain offline message")
     p3.close()
+    app.done()
+
+
+SMALL_PHONE = {"viewport": {"width": 390, "height": 844}, "has_touch": True, "is_mobile": True, "device_scale_factor": 2}
+
+
+def shoot(app, name):
+    if OUT:
+        app.page.wait_for_timeout(300)
+        app.page.screenshot(path=f"{OUT}/{name}.png")
+
+
+def instant(browser):
+    """A chat read before opens from this device's copy at once, on a connection whose stream is slow, and is replaced in place."""
+    chief = main_thread("chief")
+    api("POST", "/api/bots/chief/read")
+    app = App(browser, f"{ROOT}/chief", **SMALL_PHONE)
+    expect(app.row("Answer 40.")).to_have_count(1)
+    expect(app.chat.locator("[data-status]")).not_to_have_text("Updating…")
+    status = lambda: app.chat.locator("[data-status]")
+    unread = lambda: sql("SELECT unread_count FROM bot_status WHERE slug = 'chief'")[0][0]
+    reads, held, slow = [], [], [False]
+    app.page.on("request", lambda r: reads.append(r.url) if r.url.endswith("/read") else None)
+    app.page.route(re.compile(r"/api/bots/[^/]+/stream\?"), lambda route: held.append(route) if slow[0] else route.continue_())
+
+    def visit(before=None):
+        """Open the app anew at its list, then the chat, whose stream does not answer yet; ms until its words show."""
+        slow[0] = False
+        app.page.goto(base + ROOT)  # which saves what was read
+        app.page.evaluate("window.samePage = true")
+        expect(app.page.locator("[data-hero] a")).to_be_visible()
+        if before:
+            before()
+        reads.clear()
+        slow[0] = True
+        return app.page.evaluate("""() => new Promise(done => {
+            const at = performance.now();
+            let loading = false;
+            document.querySelector('[data-hero] a').click();
+            const look = () => {
+                const el = document.querySelector('section[data-shown]');
+                loading ||= Boolean(el?.textContent.includes('Loading…'));
+                if (el?.querySelector('article')) done({ ms: performance.now() - at, loading });
+                else if (performance.now() - at > 5000) done({ ms: 5000, loading });
+                else requestAnimationFrame(look);
+            };
+            look();
+        })""")
+
+    def release():
+        eventually(lambda: app.page.wait_for_timeout(20) or held, "the stream was asked for")
+        slow[0] = False
+        for route in held:
+            route.continue_()
+        held.clear()
+        expect(app.chat.locator("[data-updating]")).to_have_count(0)
+
+    got = visit(lambda: control("say", thread=chief, text="Said while away"))
+    check(got["ms"] < 500 and not got["loading"], f"the saved copy: {got}")
+    print("saved copy shown in", got)
+    expect(status()).to_have_text("Updating…")
+    expect(app.row("Answer 40.")).to_be_visible()
+    expect(app.row("Said while away")).to_have_count(0)
+    shoot(app, "instant-updating")
+    # the box works, and what is sent goes out; nothing counts as read
+    app.box.fill("Sent before it caught up")
+    app.chat.get_by_role("button", name="Send").tap()
+    expect(app.row("Sent before it caught up")).to_have_count(1)
+    eventually(lambda: int(sql("SELECT count(*) FROM bot_messages WHERE body = 'Sent before it caught up'")[0][0]) == 1, "sent")
+    app.page.evaluate("window.dispatchEvent(new Event('focus'))")
+    app.page.wait_for_timeout(4000)  # past ECHO_MS
+    expect(status()).to_have_text("Updating…")
+    check(len(held) == 1, f"the stream was asked for {len(held)} times")
+    check(not reads and unread() == 1, f"read from a saved copy: {reads}, {unread()} unread")
+    release()
+    expect(app.row("Said while away")).to_have_count(1)
+    expect(app.row("Sent before it caught up")).to_have_count(1)
+    expect(app.row("Sent before it caught up")).to_have_attribute("data-kind", "message")
+    ids = app.page.evaluate("() => [...document.querySelectorAll('section[data-shown] article[data-message-id]')].map(a => a.dataset.messageId)")
+    check(len(ids) == len(set(ids)), f"shown twice: {ids}")
+    eventually(lambda: unread() == 0, "read once it caught up")
+
+    # a reader who scrolled up in the copy is not moved
+    visit(lambda: control("say", thread=chief, text="Said while scrolled"))
+    app.page.wait_for_timeout(200)
+    app.scroller("b => { b.scrollTop -= 900 }")
+    app.page.wait_for_timeout(200)
+    was = app.page.evaluate(AT)
+    release()
+    expect(app.row("Said while scrolled")).to_have_count(1)
+    app.page.wait_for_timeout(300)
+    now = app.page.evaluate(AT)
+    check(now[0] == was[0] and abs(now[1] - was[1]) <= 1, f"catching up moved {was} to {now}")
+
+    # a copy saved by an older version, without what later ones save, opens all the same
+    older = """() => {
+        const at = 'bots-next:cache:', meta = JSON.parse(localStorage.getItem(at + 'meta'));
+        localStorage.setItem(at + 'meta', JSON.stringify({ accountId: meta.accountId, roster: meta.roster.map(b => ({ id: b.id, slug: b.slug })), threads: meta.threads.map(t => ({ threadId: t.threadId, botId: t.botId })) }));
+        for (const t of meta.threads) {
+            const { messages } = JSON.parse(localStorage.getItem(at + 'thread:' + t.threadId));
+            localStorage.setItem(at + 'thread:' + t.threadId, JSON.stringify({ ready: true, messages: messages.map(m => ({ id: m.id, threadId: m.threadId, role: m.role, html: m.html, createdAt: m.createdAt })) }));
+        }
+    }"""
+    got = visit(lambda: app.page.evaluate(older))
+    check(got["ms"] < 500 and not got["loading"], f"the older copy: {got}")
+    expect(status()).to_have_text("Updating…")
+    expect(app.row("Answer 40.")).to_have_count(1)
+    release()
+    expect(app.row("Answer 40.")).to_have_count(1)
+    expect(app.page.locator("[data-broken]")).to_have_count(0)
+    app.done()
+
+
+def live(browser):
+    """The chat's header says what the bot is doing now; a tap on it shows the steps, with Stop, wherever the chat is scrolled."""
+    chief = main_thread("chief")
+    app = App(browser, f"{ROOT}/chief", **SMALL_PHONE)
+    expect(app.row("Answer 40.")).to_have_count(1)
+    status, button, log = app.chat.locator("[data-status]"), app.chat.locator("[data-live-status]"), app.chat.locator("[data-live-log]")
+    expect(status).to_have_text(re.compile("claude"))
+    expect(button).to_have_count(0)
+    height = "() => document.querySelector('section[data-shown] header').offsetHeight"
+    idle = app.page.evaluate(height)
+    app.send("Get the example notes ready")
+    app.chat.get_by_role("button", name="Send").tap()
+    expect(app.row("Get the example notes ready")).to_have_attribute("data-kind", "message")
+    expect(status).to_have_text("Queued")
+    turn = control("start", thread=chief)
+    expect(status).to_have_text("Thinking…")
+    check(app.page.evaluate(height) == idle, "the header changed its height")
+    for text in ["cat example/SKILL.md", "git status", "go test ./..."]:
+        control("tool", turn=turn, text=text, status="completed")
+    expect(status).to_have_text("Running tests")
+    app.scroller("b => { b.scrollTop = 0 }")
+    app.page.wait_for_timeout(200)
+    place = app.scroller("b => b.scrollTop")
+    button.tap()
+    expect(button).to_have_attribute("aria-expanded", "true")
+    expect(log.locator("li").last).to_have_text("Running tests")
+    check(log.locator("li").count() == 3, f"steps: {log.locator('li').all_inner_texts()}")
+    expect(log.locator("[data-elapsed]")).to_be_visible()
+    box = log.bounding_box()
+    check(box["x"] >= 0 and box["x"] + box["width"] <= 390, f"the steps are off the screen: {box}")
+    check(app.scroller("b => b.scrollTop") == place, "opening the steps moved the chat")
+    check(app.page.evaluate(FITS), "the page is wider than the screen")
+    shoot(app, "live-status")
+    # it goes on as the turn does; what is too long is cut on one line
+    long = "Going through every one of the example notes to see which of them still need a date"
+    control("write", turn=turn, text=long)
+    control("tool", turn=turn, text="git log", status="running")
+    expect(status).to_have_text(long)
+    expect(log).to_contain_text(long)
+    line = app.chat.locator("[data-live-text]").evaluate("e => [e.scrollWidth > e.clientWidth, e.getBoundingClientRect().height, e.getBoundingClientRect().right]")
+    check(line[0] and line[1] < 24 and line[2] < 390 - 3 * 44, f"the long step is not cut on one line: {line}")
+    app.page.touchscreen.tap(200, 500)
+    expect(log).to_have_count(0)
+    # the name still opens the threads, and each half of the title is its own button
+    menu = app.chat.get_by_role("button", name="Chief: threads")
+    a, b = menu.bounding_box(), button.bounding_box()
+    check(a["y"] + a["height"] <= b["y"] + .5 and min(a["height"], b["height"]) >= 27 and b["width"] > 150, f"the two buttons: {a}, {b}")
+    menu.tap()
+    expect(app.page.locator("[data-thread-menu]")).to_be_visible()
+    button.tap()
+    expect(app.page.locator("[data-thread-menu]")).to_have_count(0)
+    log.get_by_role("button", name="Stop").tap()
+    expect(button).to_have_count(0)
+    expect(log).to_have_count(0)
+    check(sql(f"SELECT status FROM bot_turns WHERE id = '{turn}'")[0][0] == "canceled", "Stop did not cancel the turn")
+    expect(status).to_have_text(re.compile("claude"))
+
+    # a turn in another thread
+    side = api("POST", "/api/bots/chief/threads", {"title": "Side plan"})["id"]
+    api("POST", "/api/bots/chief/messages", {"text": "On the side", "threadId": side})
+    turn = control("start", thread=side)
+    expect(status).to_have_text("Working in background…")
+    expect(button).to_have_count(0)
+    control("finish", turn=turn, status="succeeded")
+    expect(status).to_have_text(re.compile("claude"))
     app.done()
 
 

@@ -570,8 +570,14 @@ body.bots-next-body {
 #bots-next .inset-x-0 {
   inset-inline: 0px;
 }
+#bots-next .-top-1 {
+  top: calc(var(--spacing, 0.25rem) * -1);
+}
 #bots-next .top-0 {
   top: 0px;
+}
+#bots-next .top-1\/2 {
+  top: calc(1 / 2 * 100%);
 }
 #bots-next .top-\[calc\(4rem\+env\(safe-area-inset-top\,0px\)\)\] {
   top: calc(4rem + env(safe-area-inset-top,0px));
@@ -587,6 +593,12 @@ body.bots-next-body {
 }
 #bots-next .-bottom-0\.5 {
   bottom: calc(var(--spacing, 0.25rem) * -0.5);
+}
+#bots-next .-bottom-1 {
+  bottom: calc(var(--spacing, 0.25rem) * -1);
+}
+#bots-next .bottom-1\/2 {
+  bottom: calc(1 / 2 * 100%);
 }
 #bots-next .bottom-3 {
   bottom: calc(var(--spacing, 0.25rem) * 3);
@@ -741,8 +753,15 @@ body.bots-next-body {
 #bots-next .inline {
   display: inline;
 }
+#bots-next .inline-block {
+  display: inline-block;
+}
 #bots-next .inline-flex {
   display: inline-flex;
+}
+#bots-next .size-1\.5 {
+  width: calc(var(--spacing, 0.25rem) * 1.5);
+  height: calc(var(--spacing, 0.25rem) * 1.5);
 }
 #bots-next .size-2 {
   width: calc(var(--spacing, 0.25rem) * 2);
@@ -813,6 +832,9 @@ body.bots-next-body {
 #bots-next .max-h-\[92dvh\] {
   max-height: 92dvh;
 }
+#bots-next .max-h-\[min\(18rem\,40dvh\)\] {
+  max-height: min(18rem, 40dvh);
+}
 #bots-next .max-h-\[min\(28rem\,70dvh\)\] {
   max-height: min(28rem, 70dvh);
 }
@@ -845,6 +867,9 @@ body.bots-next-body {
 }
 #bots-next .w-72 {
   width: calc(var(--spacing, 0.25rem) * 72);
+}
+#bots-next .w-80 {
+  width: calc(var(--spacing, 0.25rem) * 80);
 }
 #bots-next .w-\[min\(40rem\,96vw\)\] {
   width: min(40rem, 96vw);
@@ -881,6 +906,9 @@ body.bots-next-body {
 }
 #bots-next .max-w-\[calc\(100vw-1\.5rem\)\] {
   max-width: calc(100vw - 1.5rem);
+}
+#bots-next .max-w-\[calc\(100vw-4\.5rem\)\] {
+  max-width: calc(100vw - 4.5rem);
 }
 #bots-next .max-w-\[min\(30rem\,90vw\)\] {
   max-width: min(30rem, 90vw);
@@ -930,6 +958,9 @@ body.bots-next-body {
 }
 #bots-next .flex-col {
   flex-direction: column;
+}
+#bots-next .flex-col-reverse {
+  flex-direction: column-reverse;
 }
 #bots-next .flex-wrap {
   flex-wrap: wrap;
@@ -1175,6 +1206,9 @@ body.bots-next-body {
 }
 #bots-next .p-2\.5 {
   padding: calc(var(--spacing, 0.25rem) * 2.5);
+}
+#bots-next .p-3 {
+  padding: calc(var(--spacing, 0.25rem) * 3);
 }
 #bots-next .p-3\.5 {
   padding: calc(var(--spacing, 0.25rem) * 3.5);
@@ -1650,6 +1684,12 @@ body.bots-next-body {
   }
 }
 @media (pointer: coarse) {
+  #bots-next .pointer-coarse\:-top-1\.5 {
+    top: calc(var(--spacing, 0.25rem) * -1.5);
+  }
+  #bots-next .pointer-coarse\:-bottom-1\.5 {
+    bottom: calc(var(--spacing, 0.25rem) * -1.5);
+  }
   #bots-next .pointer-coarse\:size-11 {
     width: calc(var(--spacing, 0.25rem) * 11);
     height: calc(var(--spacing, 0.25rem) * 11);
@@ -1659,6 +1699,9 @@ body.bots-next-body {
   }
   #bots-next .pointer-coarse\:min-h-11 {
     min-height: calc(var(--spacing, 0.25rem) * 11);
+  }
+  #bots-next .pointer-coarse\:min-h-14 {
+    min-height: calc(var(--spacing, 0.25rem) * 14);
   }
 }
 @media (hover:none) {

@@ -1,0 +1,368 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { flushSync } from "react-dom";
+import { createRoot, type Root } from "react-dom/client";
+import type { BotRosterRow, BotStreamActivity, BotStreamMessage, BotStreamState, BotStreamTurn } from "./api/types.gen.ts";
+import { ChatPane } from "./bots_next/chat.tsx";
+import { emptyThread, liveStatus, threadStatus, withCached, type ThreadState } from "./bots_next/chatstate.ts";
+import { answerTo, Engine } from "./bots_next/engine.ts";
+import type { KeyValue } from "./bots_next/memory.ts";
+import { OfflineCache } from "./bots_next/offline_cache.ts";
+import { EngineContext } from "./bots_next/ui.tsx";
+import { clearOfflineData } from "./lib/offline_clear.ts";
+import { installDom, type DomEnv } from "./testutil/dom.ts";
+import { FakeEventSource } from "./testutil/eventsource.ts";
+
+// A chat opened from its saved copy while its stream catches up, and what its header says of a turn at work.
+
+const TH = "th-chief";
+const msg = (id: number, over: Partial<BotStreamMessage> = {}): BotStreamMessage =>
+  ({ id, threadId: TH, role: "bot", originClass: "bot", html: `<p>Words ${id}</p>`, turnId: "", createdAt: "2024-01-02T10:00:00Z", ...over }) as BotStreamMessage;
+const turn = (id: string, status: string): BotStreamTurn =>
+  ({ id, status, agentId: `agent-${id}`, agentUrl: "", error: "", startedAt: "2024-01-02T10:00:00Z" }) as BotStreamTurn;
+const doing = (turnId: string, now: string, steps: string[] = []): BotStreamActivity =>
+  ({ turnId, agentId: "a", text: "", html: "", doing: now, steps: steps.map((text, seq) => ({ seq, text, said: false, status: "completed" })) });
+const state = (over: Partial<BotStreamState> = {}): BotStreamState => ({ status: "active", goals: [], workingThreads: [], ...over }) as unknown as BotStreamState;
+const thread = (ids: number[], over: Partial<ThreadState> = {}): ThreadState =>
+  ({ ...emptyThread(), ready: true, messages: ids.map((id) => msg(id)), firstId: ids[0] ?? 0, lastId: ids.at(-1) ?? 0, ...over });
+
+function memory(): KeyValue {
+  const data = new Map<string, string>();
+  return {
+    read: <T,>(k: string) => (data.has(k) ? (JSON.parse(data.get(k) ?? "") as T) : null),
+    write: (k, v) => void (v === null ? data.delete(k) : data.set(k, JSON.stringify(v))),
+    keys: (prefix) => [...data.keys()].filter((k) => k.startsWith(prefix)),
+  };
+}
+
+describe("a saved copy and the chat that replaces it", () => {
+  const ids = (t: ThreadState): number[] => t.messages.map((m) => m.id);
+  test("what comes right before the fresh messages is kept, each once; a copy with a gap after it is not", () => {
+    expect(ids(withCached(thread([4, 5, 6]), thread([2, 3, 4, 5])))).toEqual([2, 3, 4, 5, 6]);
+    const fresh = thread([4, 5]);
+    expect(withCached(fresh, thread([1, 2]))).toBe(fresh);
+    expect(withCached(fresh, thread([4, 5]))).toBe(fresh);
+    expect(ids(withCached(thread([]), thread([1, 2])))).toEqual([]);
+  });
+});
+
+describe("what the header says", () => {
+  test("this thread's own turn first, in its latest plain words", () => {
+    const t = thread([1], { turns: [turn("routine", "running"), turn("chat", "running")], bot: state({ activeTurnId: "chat", workingThreads: [TH, "th-2"] }),
+      live: { chat: doing("chat", "Running tests", ["Reading a skill"]) } });
+    const live = liveStatus(t);
+    expect([live?.turn.id, live?.text, live?.steps.map((x) => x.text)]).toEqual(["chat", "Running tests", ["Reading a skill"]]);
+    expect(liveStatus({ ...t, live: {} })?.text).toBe("Thinking…");
+    expect(liveStatus({ ...t, turns: [turn("chat", "starting")], live: {} })?.text).toBe("Getting started");
+    // it has replied, and is only finishing
+    expect(liveStatus({ ...t, live: {}, posted: { chat: { text: "Done", steps: [] } } })?.text).toBe("Finishing up");
+  });
+  test("then what waits here, then work in another thread; nothing when idle", () => {
+    const elsewhere = state({ workingThreads: ["th-2"] });
+    expect(liveStatus(thread([1], { bot: elsewhere }))).toBe(null);
+    expect(threadStatus(thread([1], { bot: elsewhere }), TH)).toBe("Working in background…");
+    expect(threadStatus(thread([1], { bot: elsewhere, turns: [turn("q", "queued")] }), TH)).toBe("Queued");
+    expect(threadStatus(thread([1], { bot: state() }), TH)).toBe("");
+  });
+});
+
+describe("in a page", () => {
+  const realES = globalThis.EventSource;
+  const realFetch = globalThis.fetch;
+  let dom: DomEnv;
+  let engine: Engine;
+  let local: KeyValue;
+  let session: KeyValue;
+  let posts: { url: string; body: unknown }[];
+  let root: Root | null;
+  let hold: Promise<void> | null; // what a posted message waits for
+
+  beforeEach(() => {
+    dom = installDom({ url: "https://example.com/bots/chief" });
+    FakeEventSource.sources.length = 0;
+    globalThis.EventSource = FakeEventSource as unknown as typeof EventSource;
+    document.hasFocus = () => true;
+    local = memory();
+    session = memory();
+    posts = [];
+    root = null;
+    hold = null;
+    globalThis.fetch = (async (url: string, init?: RequestInit) => {
+      posts.push({ url: String(url), body: init?.body ? JSON.parse(String(init.body)) : null });
+      if (String(url).endsWith("/messages")) await hold;
+      return new Response(JSON.stringify({ columns: [], rows: [], id: 9 }), { headers: { "Content-Type": "application/json" } });
+    }) as unknown as typeof fetch;
+  });
+  afterEach(async () => {
+    if (root) flushSync(() => root?.unmount());
+    engine.stop();
+    globalThis.EventSource = realES;
+    globalThis.fetch = realFetch;
+    await dom.cleanup();
+  });
+
+  const save = (t: ThreadState, account = "1", bot = "chief"): void => {
+    const cache = new OfflineCache(local);
+    cache.saveThread(account, bot, TH, t);
+  };
+  const begin = (path = "/bots/chief"): void => {
+    window.history.replaceState(null, "", path);
+    const bots = ["chief", "scout"].map((slug) => ({ id: slug, slug, name: slug, model: "example-model", archived: false, defaultThreadId: `th-${slug}` }) as BotRosterRow);
+    engine = new Engine({ boot: { version: "v", account: "1", roster: { bots }, needs: { items: [], total: 0, recent: 0 }, presets: [], dictation: "", pingMs: 60_000 }, local, session });
+    engine.start();
+  };
+  const draw = (): HTMLElement => {
+    const at = document.createElement("div");
+    document.body.append(at);
+    root = createRoot(at);
+    flushSync(() => root?.render(<EngineContext value={engine}><ChatPane botId="chief" threadId={TH} shown /></EngineContext>));
+    return at;
+  };
+  const last = (): FakeEventSource => FakeEventSource.sources.filter((x) => x.url.startsWith("/api/bots/chief/stream?")).at(-1) as FakeEventSource;
+  const shown = (): ThreadState => engine.store.get().threads[TH] as ThreadState;
+  const ids = (): number[] => shown().messages.map((m) => m.id);
+  const reads = (): unknown[] => posts.filter((p) => p.url.endsWith("/read")).map((p) => p.body);
+  const come = (es: FakeEventSource, messages: BotStreamMessage[], unreadId = 0, firstId = 1): void => {
+    es.emit("history", { firstId, lastId: messages.at(-1)?.id ?? 0, unreadId });
+    for (const m of messages) es.emit("message", m);
+    es.emit("ready", state());
+  };
+  const settle = (): Promise<void> => new Promise((r) => setTimeout(r, 5));
+
+  test("a chat shows its saved copy at once, and all that is new together once the stream is ready", () => {
+    save(thread([3, 4, 5]));
+    begin();
+    expect([ids(), shown().updating, shown().ready]).toEqual([[3, 4, 5], true, false]);
+    expect(last().url).toBe(`/api/bots/chief/stream?thread=${TH}`); // whole, not only what came after the copy
+    last().emit("history", { firstId: 1, lastId: 7, unreadId: 6 });
+    for (const id of [4, 5, 6]) last().emit("message", msg(id));
+    expect(ids()).toEqual([3, 4, 5]);
+    // a connection lost on the way starts over
+    engine.reconnect();
+    expect(last().url).toBe(`/api/bots/chief/stream?thread=${TH}`);
+    come(last(), [4, 5, 6, 7].map((id) => msg(id)), 6);
+    expect([ids(), shown().updating, shown().ready]).toEqual([[3, 4, 5, 6, 7], undefined, true]);
+    expect([shown().open.id, shown().open.jump]).toEqual([6, true]);
+    // from here on it resumes
+    engine.reconnect();
+    expect(last().url).toContain("after_event_id=7");
+  });
+
+  test("nothing in a saved copy counts as read, whatever the reader does, until the stream is ready", () => {
+    save(thread([3, 4, 5]));
+    begin();
+    window.dispatchEvent(new Event("focus"));
+    document.dispatchEvent(new Event("visibilitychange"));
+    engine.reachedTail("chief", TH);
+    last().emit("history", { firstId: 1, lastId: 7, unreadId: 6 });
+    last().emit("message", msg(6));
+    window.dispatchEvent(new Event("focus"));
+    expect(reads()).toEqual([]);
+    come(last(), [msg(6), msg(7)], 6);
+    expect(reads()).toEqual([{ lastReadMessageId: 7 }]);
+  });
+
+  test("the end of a saved copy, opened by a link into it, is not the end of what is unread", () => {
+    save(thread([3, 4, 5]));
+    begin("/bots/chief?message=4");
+    expect([shown().open.id, shown().open.linked]).toEqual([4, true]);
+    const { n } = shown().open;
+    engine.reachedTail("chief", TH);
+    come(last(), [3, 4, 5, 6].map((id) => msg(id)), 6);
+    expect([shown().open.id, shown().open.n]).toEqual([4, n]); // it is there already
+    expect(reads()).toEqual([]);
+    engine.reachedTail("chief", TH);
+    expect(reads()).toEqual([{ lastReadMessageId: 6 }]);
+  });
+
+  test("a link to a message the copy lacks goes there once it is here", () => {
+    save(thread([3, 4]));
+    begin("/bots/chief?message=6");
+    expect(shown().open.id).toBe(0);
+    come(last(), [3, 4, 5, 6].map((id) => msg(id)), 6);
+    expect([shown().open.id, shown().open.jump, shown().open.linked]).toEqual([6, true, true]);
+  });
+
+  test("a reader who scrolled up in the copy is not moved: the line shows where new messages begin", () => {
+    save(thread([3, 4, 5]));
+    begin();
+    engine.placed(TH, { end: false, key: "m-4", top: 0, id: 4 }, true);
+    come(last(), [5, 6].map((id) => msg(id)), 6);
+    expect(ids()).toEqual([3, 4, 5, 6]);
+    expect([shown().open.id, shown().open.jump]).toEqual([6, false]);
+  });
+
+  test("nor is one who sent something or went to its end: they stay at the end", () => {
+    save(thread([80, 81]));
+    session.write("scroll", [[TH, { end: false, key: "m-30", top: 0, id: 30 }]]);
+    begin();
+    const el = draw();
+    const box = el.querySelector("textarea") as HTMLTextAreaElement;
+    box.value = "On my way";
+    flushSync(() => el.querySelector("form")?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+    expect(engine.store.get().outbox).toHaveLength(1);
+    flushSync(() => come(last(), [81, 82].map((id) => msg(id)), 82));
+    expect([ids(), shown().open.id, shown().open.jump, shown().open.back]).toEqual([[80, 81, 82], 82, false, undefined]);
+    expect(engine.places.get(TH)).toEqual({ end: true });
+  });
+
+  test("nor when much came since: what lies between is loaded first, and rows keep their keys", async () => {
+    save(thread([3, 4, 5]));
+    begin();
+    engine.placed(TH, { end: false, key: "m-4", top: 0, id: 4 }, true);
+    come(last(), [80, 81].map((id) => msg(id)), 81);
+    expect([ids(), shown().updating]).toEqual([[3, 4, 5], true]);
+    expect(reads()).toEqual([]);
+    expect(last().url).toContain("before_event_id=80&after_event_id=3");
+    come(last(), [4, 5, 40].map((id) => msg(id)), 81);
+    await settle();
+    expect(ids()).toEqual([4, 5, 40, 80, 81]);
+    expect([shown().open.id, shown().open.jump, shown().pagedBefore]).toEqual([81, false, 0]);
+    expect(reads()).toHaveLength(1);
+  });
+
+  test("a place left further back than the copy goes is kept, and gone to once it is loaded", async () => {
+    save(thread([80, 81]));
+    const place = { end: false as const, key: "m-30", top: 0, id: 30 };
+    session.write("scroll", [[TH, place]]);
+    begin();
+    engine.placed(TH, { end: true }, false); // the copy opened at its end
+    expect(engine.places.get(TH)).toEqual(place);
+    come(last(), [80, 81].map((id) => msg(id)));
+    expect(last().url).toContain("before_event_id=80&after_event_id=29");
+    come(last(), [30, 31].map((id) => msg(id)));
+    await settle();
+    expect([ids(), shown().open.back, shown().open.id, engine.places.get(TH)]).toEqual([[30, 31, 80, 81], true, 0, place]);
+  });
+
+  test("a message sent meanwhile shows throughout, and once", async () => {
+    save(thread([3, 4]));
+    begin();
+    const el = draw();
+    await engine.send("chief", TH, "Sent early", []);
+    const { clientId } = engine.store.get().outbox[0] ?? { clientId: "" };
+    last().emit("message", msg(4));
+    last().emit("message", msg(9, { role: "user", fromOwner: true, clientMessageId: clientId, html: "<p>Sent early</p>" }));
+    await settle();
+    const rows = (): number => [...el.querySelectorAll("article")].filter((a) => a.textContent?.includes("Sent early")).length;
+    expect([rows(), engine.store.get().outbox.length]).toEqual([1, 1]);
+    flushSync(() => last().emit("ready", state()));
+    expect([rows(), engine.store.get().outbox.length, ids()]).toEqual([1, 0, [3, 4, 9]]);
+  });
+
+  test("a goal picked to answer stays picked: the copy does not say what waits", () => {
+    save(thread([3, 4]));
+    begin();
+    engine.answering(TH, { id: "g1", threadId: TH, title: "Plan" });
+    expect(answerTo(engine.store.get(), TH)?.id).toBe("g1");
+  });
+
+  test("a copy of another account or bot, or after a sign-out, is not shown", async () => {
+    save(thread([3]), "2");
+    begin();
+    expect(ids()).toEqual([]);
+    engine.stop();
+    save(thread([3]), "1", "scout");
+    begin();
+    expect(ids()).toEqual([]);
+    engine.stop();
+    save(thread([3]));
+    begin("/bots");
+    await clearOfflineData();
+    engine.router.go({ bot: "chief" });
+    expect(ids()).toEqual([]);
+  });
+
+  test("the header says Updating… over the copy, with the box ready, and never Loading…", () => {
+    save(thread([3, 4]));
+    begin();
+    const el = draw();
+    const status = (): string => el.querySelector("[data-status]")?.textContent ?? "";
+    expect(status()).toBe("Updating…");
+    expect(el.textContent).toContain("Words 4");
+    expect(el.textContent).not.toContain("Loading…");
+    expect(el.querySelector("textarea")?.disabled).toBe(false);
+    flushSync(() => come(last(), [msg(3), msg(4)], 0, 3));
+    expect(status()).toBe("example-model");
+  });
+
+  // What versions before this one saved, and what no version should have: a chat opens from the first and never fails over either.
+  const oldThread = {
+    ready: true,
+    messages: [
+      { id: 2, threadId: TH, role: "bot", createdAt: "2024-01-02T09:59:00Z" }, // no rendered words: it and what is before it are left out
+      { id: 3, threadId: TH, role: "user", html: "<p>Old question</p>", createdAt: "2024-01-02T10:00:00Z" },
+      { id: 4, threadId: TH, role: "bot", html: "<p>Old answer</p>", createdAt: "2024-01-02T10:01:00Z", cards: [null, { id: "c1" }] },
+    ],
+  };
+
+  test("a chat opens from a copy saved in an older format, and goes on from it", () => {
+    local.write("cache:meta", { accountId: "1", roster: [{ id: "chief", slug: "chief" }], threads: [{ threadId: TH, botId: "chief" }] });
+    local.write(`cache:thread:${TH}`, oldThread);
+    begin();
+    const el = draw();
+    expect(el.querySelector("[data-status]")?.textContent).toBe("Updating…");
+    expect([...el.querySelectorAll("article")].map((a) => a.querySelector(".prose")?.textContent)).toEqual(["Old question", "Old answer"]);
+    expect(el.querySelectorAll("article")[0]?.getAttribute("data-from")).toBe(null); // the owner's own
+    flushSync(() => come(last(), [3, 4, 5].map((id) => msg(id)), 5));
+    expect([ids(), shown().updating]).toEqual([[3, 4, 5], undefined]);
+    expect(el.textContent).toContain("Words 5");
+    engine.stop(); // saves it in today's format
+    expect(new OfflineCache(local).loadThread("1", "chief", TH)?.messages).toHaveLength(3);
+  });
+
+  test("an unusable copy is as none: the chat loads, and nothing fails", () => {
+    const meta = { accountId: "1", savedAt: "", roster: [], threads: [{ threadId: TH, botId: "chief" }] };
+    for (const [m, t] of [
+      [meta, null], [meta, "words"], [meta, []], [meta, { messages: null }], [meta, { messages: [null, 7, { id: "3" }] }], [meta, { ...oldThread, messages: oldThread.messages.slice(0, 1) }],
+      [{ ...meta, threads: undefined }, oldThread], [{ ...meta, threads: [null, 3, {}] }, oldThread], [{ ...meta, roster: undefined }, oldThread], ["words", oldThread], [[], oldThread],
+    ]) {
+      local = memory();
+      local.write("cache:meta", m);
+      local.write(`cache:thread:${TH}`, t);
+      begin();
+      expect(ids()).toEqual([]);
+      come(last(), [msg(5)]);
+      expect(ids()).toEqual([5]);
+      engine.stop();
+      expect(new OfflineCache(local).load()?.threads[TH]?.messages).toHaveLength(1);
+    }
+  });
+
+  test("offline, bots and chats saved in an older format open too", () => {
+    local.write("cache:meta", { accountId: "1", roster: [null, { id: "chief", slug: "chief", name: "Chief", defaultThreadId: TH }], threads: [{ threadId: TH, botId: "chief" }] });
+    local.write(`cache:thread:${TH}`, oldThread);
+    const snap = new OfflineCache(local).load();
+    expect(snap?.roster.map((b) => [b.name, b.label, b.unread])).toEqual([["Chief", "Idle", 0]]);
+    const t = snap?.threads[TH];
+    expect([t?.ready, t?.windowed, t?.open.id, t?.messages.map((m) => [m.id, m.sender, m.cards])]).toEqual([true, false, 0, [[3, "", []], [4, "", []]]]);
+  });
+
+  test("a turn at work: its step in the header opens what it did, with Stop, and goes with the turn", async () => {
+    begin();
+    const el = draw();
+    flushSync(() => {
+      last().emit("turns", { turns: [turn("t1", "running")] });
+      last().emit("activity", doing("t1", "Searching messages", ["Reading a skill", "Searching messages"]));
+      come(last(), [msg(1)]);
+    });
+    const button = (): HTMLButtonElement | null => el.querySelector("[data-live-status]");
+    const log = (): Element | null => el.querySelector("[data-live-log]");
+    expect(el.querySelector("[data-status]")?.textContent).toBe("Searching messages");
+    expect(button()?.getAttribute("aria-label")).toBe("Live activity: Searching messages");
+    expect(log()).toBe(null);
+    flushSync(() => button()?.click());
+    expect(button()?.getAttribute("aria-expanded")).toBe("true");
+    expect([...(log()?.querySelectorAll("li") ?? [])].map((li) => li.textContent)).toEqual(["Reading a skill", "Searching messages"]);
+    flushSync(() => last().emit("activity", doing("t1", "Running tests", ["Reading a skill", "Searching messages", "Running tests"])));
+    expect(log()?.querySelectorAll("li")).toHaveLength(3);
+    flushSync(() => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })));
+    expect(log()).toBe(null);
+    flushSync(() => button()?.click());
+    flushSync(() => log()?.querySelector<HTMLButtonElement>("[data-live-stop]")?.click());
+    await settle();
+    expect(posts.some((p) => p.url === "/api/bots/chief/turns/t1/cancel")).toBe(true);
+    flushSync(() => last().emit("turns", { turns: [turn("t1", "canceled")] }));
+    expect([button(), log()]).toEqual([null, null]);
+    expect(el.querySelector("[data-status]")?.textContent).toBe("example-model");
+  });
+});

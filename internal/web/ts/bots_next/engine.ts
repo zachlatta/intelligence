@@ -20,12 +20,12 @@ import { sqlLiteral } from "../bots/logic";
 import { openSSEStream } from "../api/sse";
 import { followBotsBadge } from "../lib/navbadges";
 import { clearOfflineData, subscribeOfflineClear } from "../lib/offline_clear";
-import { applyEvent, emptyThread, hasNewer, hasOlder, lastMessageId, openAt, openEnd, openPosts, threadCancelTarget, waitingHere, withNewer, withOlder, withWindow, type OutMessage, type ThreadState } from "./chatstate";
+import { applyEvent, emptyThread, hasNewer, hasOlder, lastMessageId, openAt, openEnd, openPosts, threadCancelTarget, waitingHere, withCached, withNewer, withOlder, withWindow, type OutMessage, type ThreadState } from "./chatstate";
 import { uploadBlob } from "./attachments";
 import { completeBoot } from "./boot";
 import { Haptics } from "./haptics";
 import { needKey, type Need } from "./needs";
-import { browserStore, Drafts, ScrollPlaces, type Draft, type KeyValue } from "./memory";
+import { browserStore, Drafts, ScrollPlaces, type Draft, type KeyValue, type ScrollPlace } from "./memory";
 import { OfflineCache, warmOfflineShell, type OfflineSnapshot } from "./offline_cache";
 import { Outbox, type OutboxFileStore, type SendFile } from "./outbox";
 import { indexedDBFileStore } from "./outbox_files";
@@ -135,6 +135,9 @@ interface Chat {
   entry: "link" | "back" | ""; // how the reader came, until it is ready
   linked: number; // the message a link names, until the chat is there
   awayId: number; // the first message that came while the page was away
+  shownLink: number; // the message a link names, once the saved copy was opened at it
+  moved: boolean; // the reader has scrolled in the saved copy, or sent something
+  lacksPlace: boolean; // the saved copy does not go back to where the reader was
 }
 
 export class Engine {
@@ -387,6 +390,7 @@ export class Engine {
       if (this.chat && linked && linked !== this.linkedTo) {
         this.linkedTo = linked;
         this.chat.linked = linked;
+        this.chat.shownLink = 0;
         this.reachedUnread.delete(threadId);
         if (!this.chat.catching) {
           const t = this.threadOf(threadId);
@@ -413,8 +417,9 @@ export class Engine {
       this.store.set({ threads: { ...this.store.get().threads, [threadId]: next } });
     }
     this.unread.add(botId);
-    const chat: Chat = { botId, threadId, live: { reopen: () => {}, close: () => {} }, opening: null, held: false, catching: true, entry, linked, awayId: 0 };
+    const chat: Chat = { botId, threadId, live: { reopen: () => {}, close: () => {} }, opening: null, held: false, catching: true, entry, linked, awayId: 0, shownLink: 0, moved: false, lacksPlace: false };
     this.chat = chat;
+    this.showCached(chat);
     chat.live = openLive<BotSSEEventMap>({
       url: () => this.streamURL(botId, threadId),
       events: CHAT_EVENTS,
@@ -427,13 +432,36 @@ export class Engine {
     void this.loadThreads(botId, threadId);
   }
 
+  /**
+   * showCached shows a chat's saved copy at once, until its stream has sent what there is. The stream
+   * is asked for the chat as if there were no copy, so what replaces it is whole and never out of date;
+   * until then nothing counts as read (markRead).
+   */
+  private showCached(chat: Chat): void {
+    const { threads, offlineUpdated } = this.store.get();
+    const cur = threads[chat.threadId];
+    if (cur?.ready || offlineUpdated) return;
+    let t = cur?.updating ? cur : this.cache.loadThread(this.accountId, chat.botId, chat.threadId);
+    if (!t) return;
+    if (chat.linked && t.messages.some((m) => m.id === chat.linked)) {
+      t = openAt(t, chat.linked, true, true);
+      chat.shownLink = chat.linked;
+    }
+    const place = this.places.get(chat.threadId);
+    const id = place.end ? 0 : (place.id ?? 0);
+    chat.lacksPlace = id > 0 && !t.messages.some((m) => m.id === id);
+    chat.opening = { ...emptyThread(), open: t.open };
+    this.store.set({ threads: { ...threads, [chat.threadId]: t } });
+  }
+
   private streamURL(botId: string, threadId: string): string {
     if (this.chat?.replacingTail) {
       this.resumeFrom = 0;
       this.chat.catching = true;
       return `/api/bots/${encodeURIComponent(botId)}/stream?${new URLSearchParams({ thread: threadId }).toString()}`;
     }
-    const t = this.store.get().threads[threadId] ?? emptyThread();
+    const cur = this.store.get().threads[threadId];
+    const t = cur && !cur.updating ? cur : emptyThread();
     const last = t.windowed ? Math.max(t.lastId, lastMessageId(t)) : lastMessageId(t);
     const after = this.resumeFrom > 0 ? Math.min(this.resumeFrom, last) : last;
     this.resumeFrom = 0;
@@ -472,6 +500,8 @@ export class Engine {
         if (this.accountId && next.ready && !next.windowed) this.cache.scheduleThread(this.accountId, botId, threadId, next);
         return;
       }
+      const copy = this.store.get().threads[threadId];
+      if (copy?.updating) next = withCached(next, copy);
       const reach = this.openingAt(chat, next);
       const first = next.messages[0]?.id ?? 0;
       const last = lastMessageId(next);
@@ -494,7 +524,7 @@ export class Engine {
     if (name === "ready") this.markRead();
     if (name === "message") {
       const m = data as BotSSEEventMap["message"];
-      if (m.clientMessageId) this.outbox.arrived(m.clientMessageId);
+      if (m.clientMessageId && !chat.opening) this.outbox.arrived(m.clientMessageId); // else once it shows (publish)
       if (m.role === "bot") {
         this.unread.add(botId);
         this.markRead();
@@ -513,7 +543,10 @@ export class Engine {
       if (this.chat !== chat) return;
       chat.held = false;
       chat.entry = entry;
-      this.publish(chat.threadId, this.opened(chat, this.threadOf(chat.threadId)));
+      let t = this.threadOf(chat.threadId);
+      // messages loaded under a saved copy keep the row keys they had in it
+      if (this.store.get().threads[chat.threadId]?.updating && !t.windowed) t = { ...t, pagedBefore: 0 };
+      this.publish(chat.threadId, this.opened(chat, t));
       this.markRead();
     };
     if (load) void load.then(there);
@@ -525,6 +558,7 @@ export class Engine {
     if (!id || this.chat?.threadId !== threadId || this.chat.botId !== botId) return;
     this.linkedTo = id;
     this.chat.linked = id;
+    this.chat.shownLink = 0;
     this.reachedUnread.delete(threadId);
     if (!this.chat.catching) this.reach(this.chat, this.threadOf(threadId), id);
   }
@@ -604,11 +638,22 @@ export class Engine {
   /** reachedTail notes that the reader scrolled to the live end of a thread, so any unread messages there now count as read. */
   reachedTail(botId: string, threadId: string): void {
     if (this.chat?.threadId !== threadId || this.chat.botId !== botId) return;
+    if (this.store.get().threads[threadId]?.updating) return; // the end of a saved copy is not the chat's
     const t = this.threadOf(threadId);
     if (t.windowed) return;
     if (this.reachedUnread.has(threadId)) return;
     this.reachedUnread.add(threadId);
     this.markRead();
+  }
+
+  /**
+   * placed notes where a chat is scrolled to. A reader who scrolled in a saved copy is not moved by
+   * what replaces it; one who did not goes back to where they were, when the copy lacked that.
+   */
+  placed(threadId: string, place: ScrollPlace, byReader: boolean): void {
+    const chat = this.chat?.threadId === threadId && this.store.get().threads[threadId]?.updating ? this.chat : null;
+    if (chat && byReader) chat.moved = true;
+    if (!chat?.lacksPlace || chat.moved) this.places.set(threadId, place);
   }
 
   /** threadOf is the thread as it is now, also while its first messages are still coming. */
@@ -618,6 +663,7 @@ export class Engine {
 
   /** publish shows the thread as t. A chat's first messages come one by one: they show together, once all are here. */
   private publish(threadId: string, t: ThreadState): void {
+    const waited = this.chat?.threadId === threadId && this.chat.opening !== null;
     if (this.chat?.threadId === threadId) {
       const wait = this.chat.held || this.chat.replacingTail || !t.ready;
       this.chat.opening = wait ? t : null;
@@ -625,6 +671,7 @@ export class Engine {
     }
     const { threads } = this.store.get();
     if (threads[threadId] !== t) this.store.set({ threads: { ...threads, [threadId]: t } });
+    if (waited) for (const m of t.messages) if (m.clientMessageId) this.outbox.arrived(m.clientMessageId);
   }
 
   /** away: what comes now came while the reader was not looking. */
@@ -638,6 +685,7 @@ export class Engine {
     const place = this.places.get(chat.threadId);
     const was = place.end ? 0 : (place.id ?? 0);
     if (!chat.entry) return this.woken() ? t.unreadId : 0;
+    if (chat.moved) return was;
     return t.unreadId && (chat.entry === "link" || place.end) ? t.unreadId : was;
   }
 
@@ -651,19 +699,26 @@ export class Engine {
    * of the chat, keeps their place; a chat being read is left alone.
    */
   private opened(chat: Chat, t: ThreadState, away = this.woken()): ThreadState {
-    const { entry, linked } = chat;
+    const { entry, linked, shownLink } = chat;
+    const place = this.places.get(chat.threadId);
+    const stay = chat.moved;
+    const back = chat.lacksPlace && !chat.moved;
     if (!chat.catching) {
       chat.entry = "";
       chat.linked = 0;
+      chat.shownLink = 0;
+      chat.moved = false;
+      chat.lacksPlace = false;
     }
-    if (linked) return openAt(t, linked, true, true);
+    if (linked) return linked === shownLink && !t.windowed ? t : openAt(t, linked, true, true);
     if (!entry && !away) return t;
+    if (back && !(t.unreadId && entry === "link")) return { ...t, open: { ...openAt(t, t.unreadId, false).open, back } };
     if (!t.unreadId) return entry && t.open.id ? openAt(t, 0, false) : t;
     if (!entry) {
       if (t.open.id === t.unreadId) return t;
       chat.awayId = t.unreadId;
     }
-    return openAt(t, t.unreadId, entry === "link" || this.places.get(chat.threadId).end);
+    return openAt(t, t.unreadId, !stay && (entry === "link" || place.end));
   }
 
   /** loadOlder loads the messages before the oldest here, back to message through if given. */
@@ -795,6 +850,7 @@ export class Engine {
     setTimeout(() => {
       const waiting = this.outbox.all().some((x) => x.clientId === m.clientId);
       if (!waiting || this.chat?.threadId !== m.threadId) return;
+      if (this.chat.catching) return this.expectEcho(m); // it may still come: asking again would start over
       this.resumeFrom = m.serverId - 1;
       this.chat.live.reopen();
     }, ECHO_MS);

@@ -6041,7 +6041,10 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   (on a phone, the whole screen, with a back arrow to `/bots`). One slim header row names the bot,
   with a ▾ menu of its threads (the 100 last active and the one shown;
   each says Working or Queued while it is) and its living
-  pages, a quiet second line (its model, or `Working…` while the thread shown has a turn at work)
+  pages, a quiet second line (its model, or, while the thread shown has a turn at work, what that turn is
+  doing now in plain words; a tap on it shows the turn's steps so far, for how long, and Stop, without
+  moving the chat; `Queued` while one only waits, and `Working in background…` while only other
+  threads work)
   and three icons: New chat, Workspace and Settings. The chat starts with the thread's last 100 messages, and scrolling up loads the ones before them, page by page to the first, without moving what you read; Markdown rendered (raw HTML shown as
   text) with local times, then follows `GET /api/bots/{id}/stream`: new messages, what the bot is
   doing, and the running turn's agent's activity, with a link to its live transcript. The bot's
@@ -6155,6 +6158,11 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
     `X-Intelligence-App` header), or, if a copy is saved, after 4 s without an answer. The copy
     is one account's, is dropped first when storage is full, and is deleted on sign-out or a 401
     (`ts/lib/offline_clear.ts`); drafts and unsent messages stay.
+  - A chat not yet seen this visit shows its saved copy at once, under **Updating…**, and its box
+    works, while its stream sends the chat as it is now, which then replaces the copy in one go
+    (`Engine.showCached`). Until then nothing is marked read, and no answer is taken from the copy
+    about what waits. A reader who scrolled in the copy is not moved. A copy that an older version
+    saved is made whole as it is read (`completeThread` in `offline_cache.ts`), or left out.
   - The page's data can be older than the script. What it lacks gets a default
     (`ts/bots_next/boot.ts`), and the app fetches the rest from `/bots` once connected, as it does
     after an offline start.

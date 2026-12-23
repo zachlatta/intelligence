@@ -23,6 +23,8 @@ interface Posted {
 export interface ThreadState {
   /** ready: the stream has sent what there is; before it, an empty thread may only be loading. */
   ready: boolean;
+  /** updating: messages are this device's saved copy, shown until the stream is ready; nothing else here is known yet. */
+  updating?: boolean;
   messages: BotStreamMessage[]; // by id, each once
   turns: BotStreamTurn[]; // this thread's newest, newest first
   starts: BotStreamStart[]; // its turns that could not start, newest first
@@ -47,6 +49,7 @@ export interface OpenAt {
   jump: boolean;
   n: number;
   linked?: boolean; // by a link to that message: it is not a new one, so no line
+  back?: boolean; // go back to the place the reader left (ScrollPlaces), which the saved copy shown until now lacked
   toEnd?: boolean; // jump straight to the bottom (e.g. Latest / sending from an old window)
 }
 
@@ -117,6 +120,18 @@ export function openAt(t: ThreadState, id: number, jump: boolean, linked = false
 /** openEnd jumps the chat to the bottom (used when leaving a historical window via Latest or Send). */
 export function openEnd(t: ThreadState): ThreadState {
   return { ...t, open: { id: 0, jump: true, n: t.open.n + 1, toEnd: true } };
+}
+
+/**
+ * withCached is t, a thread's newest messages, with those of the copy shown until now that come right
+ * before them, so a reader who has scrolled up in it keeps their place. A copy that ends before t
+ * begins is dropped: what lies between is not known.
+ */
+export function withCached(t: ThreadState, cached: ThreadState): ThreadState {
+  const first = t.messages[0]?.id ?? 0;
+  if (!first || lastMessageId(cached) < first) return t;
+  const before = cached.messages.filter((m) => m.id < first);
+  return before.length ? { ...t, messages: [...before, ...t.messages] } : t;
 }
 
 function withMessage(t: ThreadState, m: BotStreamMessage): ThreadState {
@@ -233,15 +248,41 @@ export function openPosts(t: ThreadState | undefined): BotStreamPost[] {
  * goal's before a routine's), else its oldest queued one, else none.
  */
 export function threadCancelTarget(t: ThreadState): string {
-  const running = runningTurns(t);
-  return (running.find((x) => x.id === t.bot?.activeTurnId) ?? running[0] ?? queuedTurns(t)[0])?.id ?? "";
+  return (activeTurn(t) ?? queuedTurns(t)[0])?.id ?? "";
 }
 
-/** threadStatus is the chat header's word for what this thread is doing; "" when idle. */
-export function threadStatus(t: ThreadState): string {
-  if (runningTurns(t).length) return "Working…";
+/** activeTurn is the thread's turn at work: of several, the one its stream follows. */
+function activeTurn(t: ThreadState): BotStreamTurn | undefined {
+  const running = runningTurns(t);
+  return running.find((x) => x.id === t.bot?.activeTurnId) ?? running[0];
+}
+
+/** doingNow is what a turn at work is doing, in plain words. */
+export function doingNow(turn: BotStreamTurn, doing: string | undefined): string {
+  return doing || (turn.status === "starting" ? "Getting started" : "Thinking…");
+}
+
+/** LiveStatus is the thread's turn at work: what it is doing now, and the steps before that, oldest first. */
+export interface LiveStatus {
+  turn: BotStreamTurn;
+  text: string;
+  steps: BotStreamStep[];
+}
+
+export function liveStatus(t: ThreadState): LiveStatus | null {
+  const turn = activeTurn(t);
+  if (!turn) return null;
+  const activity = t.live[turn.id];
+  const posted = t.posted[turn.id];
+  if (!activity && posted) return { turn, text: "Finishing up", steps: posted.steps };
+  return { turn, text: doingNow(turn, activity?.doing), steps: activity?.steps ?? [] };
+}
+
+/** threadStatus is the chat header's word for a thread with no turn at work (liveStatus); "" when idle. */
+export function threadStatus(t: ThreadState, threadId: string): string {
   const queued = queuedTurns(t).length;
   if (queued) return queued > 1 ? `Queued (${queued})` : "Queued";
+  if (t.bot?.workingThreads?.some((id) => id !== threadId)) return "Working in background…";
   if (t.bot?.status === "paused") return "Paused";
   if (t.bot?.status === "archived") return "Archived";
   return "";

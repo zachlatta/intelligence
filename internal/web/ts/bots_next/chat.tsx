@@ -1,13 +1,13 @@
 // One thread's chat: its header, its goals, the messages and the composer. The last few chats stay
 // on the page, hidden, so going back to one is instant and its MCP Apps keep running.
 
-import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import type { BotRosterRow, BotStreamBackground, BotStreamGoal } from "../api/types.gen";
-import { chatItems, isOpen, type FoldItem, emptyThread, hasNewer, hasOlder, lastMessageId, threadGoals, threadStatus } from "./chatstate";
+import { chatItems, isOpen, type FoldItem, emptyThread, hasNewer, hasOlder, lastMessageId, liveStatus, threadGoals, threadStatus, type LiveStatus, type ThreadState } from "./chatstate";
 import { Composer } from "./composer";
 import { Engine, threadName } from "./engine";
 import { goalStats, goalStatus } from "./goals";
-import { FoldRow, Row } from "./message";
+import { Elapsed, FoldRow, Row } from "./message";
 import { formatOfflineUpdated } from "./offline_cache";
 import { Scroller } from "./scroll";
 import { AnswerButton, cx, Icon, IconButton, Link, useApp, useEngine } from "./ui";
@@ -122,7 +122,7 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
         if (v) setNews(false);
       },
       moved: (byReader) => {
-        engine.places.set(threadId, s.current());
+        engine.placed(threadId, s.current(), byReader === true);
         if (byReader) {
           filled.current = 0;
           if (shownRef.current && s.atEnd) engine.reachedTail(botId, threadId);
@@ -137,16 +137,19 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
 
   // the first time there is something to show, go to what is new, or where the reader was
   const restored = useRef(false);
+  const here = thread.ready || thread.updating === true;
   const seenMessage = useRef(0);
   const opened = useRef(0);
   useLayoutEffect(() => {
     const fresh = lastMessage > seenMessage.current;
     seenMessage.current = lastMessage;
-    const first = !restored.current && thread.ready;
+    const first = !restored.current && here;
     const marked = open.n !== opened.current;
     opened.current = open.n;
     if (first) restored.current = true;
-    if (marked && open.toEnd) {
+    if (marked && open.back) {
+      scroller.current?.restore(engine.places.get(threadId));
+    } else if (marked && open.toEnd) {
       scroller.current?.toEnd();
       if (shownRef.current && !moreNewer) engine.reachedTail(botId, threadId);
     } else if (marked && open.id && open.jump) {
@@ -158,7 +161,7 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
     } else {
       scroller.current?.settle();
     }
-  }, [items, unfolded, lastMessage, thread.ready, open, more, older, engine, threadId]);
+  }, [items, unfolded, lastMessage, here, open, more, older, engine, threadId]);
   useEffect(() => {
     if (wantsOlder) loadOlder(FILL_SCREENS); // short enough to be near its top already
   }, [wantsOlder, items, loadOlder]);
@@ -187,6 +190,7 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
   const toEnd = useCallback(() => {
     if (moreNewer) engine.jumpToLatest(botId, threadId);
     else {
+      engine.placed(threadId, { end: true }, true);
       scroller.current?.toEnd();
       if (shownRef.current) engine.reachedTail(botId, threadId);
     }
@@ -210,7 +214,7 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
   return (
     <section aria-label={`Chat with ${bot.name}`} data-pane={threadId} data-shown={shown || undefined} inert={!shown}
       className={cx("absolute inset-0 flex min-w-0 flex-col bg-bg", !shown && "invisible")}>
-      <Header bot={bot} threadId={threadId} status={thread.ready && !offlineSnapshot ? threadStatus(thread) : ""} />
+      <Header bot={bot} threadId={threadId} thread={thread} />
       {offlineSnapshot && <Banner data-offline-banner>{formatOfflineUpdated(offlineUpdated)}</Banner>}
       {!offlineSnapshot && goals.length > 0 && (
         <GoalStrips bot={bot} goals={goals} threadId={threadId} />
@@ -316,21 +320,35 @@ function BackgroundLine({ bot, background: b }: { bot: BotRosterRow; background:
   );
 }
 
-function Header({ bot, threadId, status }: { bot: BotRosterRow; threadId: string; status: string }): ReactNode {
+function Header({ bot, threadId, thread: chat }: { bot: BotRosterRow; threadId: string; thread: ThreadState }): ReactNode {
   const engine = useEngine();
   const ref = Engine.refOf(bot);
   const thread = threadId === bot.defaultThreadId ? "" : threadId;
   const offline = useApp((s) => s.offline);
   const offlineUpdated = useApp((s) => s.offlineUpdated);
   const offlineSnapshot = offlineUpdated !== "";
+  const known = chat.ready && !offline && !offlineSnapshot;
+  const live = known ? liveStatus(chat) : null;
+  const status = known ? threadStatus(chat, threadId) : "";
+  let line: ReactNode;
+  if (offlineSnapshot) line = "Offline";
+  else if (offline) line = "Reconnecting…";
+  else if (chat.updating) line = <span data-updating className="inline-block rounded-full bg-raised px-2 text-[11px] leading-4 text-fg-2">Updating…</span>;
+  else if (live) {
+    line = (
+      <span className="flex min-w-0 items-center gap-1.5 text-fg-2">
+        <span className="breathe size-1.5 shrink-0 rounded-full bg-green" /><span className="truncate" data-live-text>{live.text}</span><span className="inline-flex shrink-0"><Icon name="chevron" size={12} /></span>
+      </span>
+    );
+  } else line = status || <span className={cx(!bot.modelIsGroup && "font-mono text-[11px]")}>{bot.model}</span>;
   return (
-    <header className="flex min-h-[52px] shrink-0 items-center gap-1 border-0 border-b border-solid border-line px-1.5 pt-[env(safe-area-inset-top,0px)] md:pl-4">
+    <header className="flex min-h-[52px] pointer-coarse:min-h-14 shrink-0 items-center gap-1 border-0 border-b border-solid border-line px-1.5 pt-[env(safe-area-inset-top,0px)] md:pl-4">
       <IconButton icon="back" label="Back to Bots" className="md:hidden" onClick={() => engine.router.go({})} />
       <div className="relative flex min-h-11 min-w-0 flex-1 flex-col justify-center">
-        <ThreadMenu bot={bot} threadId={threadId} />
-        <div className="pointer-events-none relative truncate text-xs text-muted" role="status" data-status>
-          {offlineSnapshot ? "Offline" : offline ? "Reconnecting…" : status ? <span className={cx(status === "Working…" && "breathe text-fg-2")}>{status}</span> : <span className={cx(!bot.modelIsGroup && "font-mono text-[11px]")}>{bot.model}</span>}
-        </div>
+        <ThreadMenu bot={bot} threadId={threadId} half={live !== null} />
+        {live && <LiveLog bot={bot} threadId={threadId} live={live} />}
+        {/* the steps of a turn come every few seconds: read out on demand (LiveLog's button), not each as it comes */}
+        <div className="pointer-events-none relative truncate text-xs text-muted" role="status" aria-live={live ? "off" : undefined} data-status>{line}</div>
       </div>
       {!bot.archived && <IconButton icon="compose" label="New chat" disabled={offlineSnapshot} title={offlineSnapshot ? "Unavailable offline" : "New chat: a fresh conversation; the bot keeps its memory"} onClick={() => void engine.newThread(bot)} />}
       <IconButton icon="panel" label="Workspace" disabled={offlineSnapshot} title={offlineSnapshot ? "Unavailable offline" : "Workspace: goals, pages, memory, skills and routines"} onClick={() => engine.router.go({ bot: ref, thread, tab: "pages" })} />
@@ -341,7 +359,69 @@ function Header({ bot, threadId, status }: { bot: BotRosterRow; threadId: string
 
 const POP_ITEM = "tap flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[14px] text-fg no-underline hover:bg-raised";
 
-function ThreadMenu({ bot, threadId }: { bot: BotRosterRow; threadId: string }): ReactNode {
+/** useDismiss closes what a button of root opened, on a press outside root or Escape. */
+function useDismiss(open: boolean, close: () => void, root: RefObject<HTMLElement | null>, button: RefObject<HTMLElement | null>): void {
+  const latest = useRef(close);
+  latest.current = close;
+  useEffect(() => {
+    if (!open) return;
+    const outside = (e: Event): void => {
+      if (!root.current?.contains(e.target as Node)) latest.current();
+    };
+    const escape = (e: KeyboardEvent): void => {
+      if (e.key !== "Escape") return;
+      latest.current();
+      button.current?.focus();
+    };
+    document.addEventListener("pointerdown", outside);
+    document.addEventListener("keydown", escape);
+    return () => {
+      document.removeEventListener("pointerdown", outside);
+      document.removeEventListener("keydown", escape);
+    };
+  }, [open, root, button]);
+}
+
+/** LiveLog makes the header's lower half, where the running turn's step is, open what the turn has done so far. */
+function LiveLog({ bot, threadId, live }: { bot: BotRosterRow; threadId: string; live: LiveStatus }): ReactNode {
+  const engine = useEngine();
+  const [open, setOpen] = useState(false);
+  const root = useRef<HTMLDivElement>(null);
+  const button = useRef<HTMLButtonElement>(null);
+  useDismiss(open, () => setOpen(false), root, button);
+  const { turn, text, steps } = live;
+  return (
+    <div ref={root}>
+      <button ref={button} type="button" data-live-status aria-expanded={open} aria-label={`Live activity: ${text}`} onClick={() => { engine.haptics.play("tick"); setOpen(!open); }}
+        className="absolute inset-x-0 -bottom-1 top-1/2 rounded-lg pointer-coarse:-bottom-1.5" />
+      {open && (
+        <div role="region" aria-label="Live activity" data-live-log
+          className="absolute -left-1 top-[calc(100%+6px)] z-20 w-80 max-w-[calc(100vw-4.5rem)] rounded-2xl border border-solid border-line-strong bg-panel p-3 text-[13px] shadow-md">
+          <div className="flex items-center gap-2 text-muted">
+            <span className="breathe size-2 shrink-0 rounded-full bg-green" />
+            <span className="min-w-0 flex-1 font-semibold text-fg wrap-anywhere">{text}</span>
+            {turn.startedAt && <Elapsed since={turn.startedAt} />}
+          </div>
+          {steps.length > 0 && (
+            // reversed, so it starts, and stays, at its end: the newest step
+            <div className="mt-2 flex max-h-[min(18rem,40dvh)] flex-col-reverse overflow-y-auto overscroll-contain">
+              <ul className="ml-1 grid gap-1.5 border-0 border-l border-solid border-line pl-3">
+                {steps.map((s) => <li key={s.seq} className={cx("wrap-anywhere", s.said ? "text-fg-2" : "text-muted")}>{s.text}</li>)}
+              </ul>
+            </div>
+          )}
+          {!bot.archived && (
+            <button type="button" data-live-stop onClick={() => void engine.stopTurn(bot.id, threadId)}
+              className="tap mt-2.5 w-full rounded-full border border-solid border-line-strong px-3.5 py-1 text-center font-semibold text-fg hover:bg-raised">Stop</button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** ThreadMenu opens from the bot's name and the line under it, or, half, from the name alone. */
+function ThreadMenu({ bot, threadId, half }: { bot: BotRosterRow; threadId: string; half: boolean }): ReactNode {
   const engine = useEngine();
   const [open, setOpen] = useState(false);
   const root = useRef<HTMLDivElement>(null);
@@ -358,28 +438,11 @@ function ThreadMenu({ bot, threadId }: { bot: BotRosterRow; threadId: string }):
   useEffect(() => {
     if (open) void engine.loadThreads(bot.id, threadId);
   }, [open, engine, bot.id, threadId, stamp]);
-  useEffect(() => {
-    if (!open) return;
-    const outside = (e: Event): void => {
-      if (!root.current?.contains(e.target as Node)) setOpen(false);
-    };
-    const escape = (e: KeyboardEvent): void => {
-      if (e.key !== "Escape") return;
-      setOpen(false);
-      button.current?.focus();
-    };
-    document.addEventListener("pointerdown", outside);
-    document.addEventListener("keydown", escape);
-    return () => {
-      document.removeEventListener("pointerdown", outside);
-      document.removeEventListener("keydown", escape);
-    };
-  }, [open]);
+  useDismiss(open, () => setOpen(false), root, button);
   const close = (): void => setOpen(false);
   return (
     <div ref={root}>
-      {/* the whole of the name and its state opens the menu */}
-      <button ref={button} type="button" aria-expanded={open} aria-label={`${bot.name}: threads`} onClick={() => { engine.haptics.play("tick"); setOpen(!open); }} className="absolute inset-0 rounded-lg" />
+      <button ref={button} type="button" aria-expanded={open} aria-label={`${bot.name}: threads`} onClick={() => { engine.haptics.play("tick"); setOpen(!open); }} className={cx("absolute rounded-lg", half ? "inset-x-0 -top-1 bottom-1/2 pointer-coarse:-top-1.5" : "inset-0")} />
       <div className="pointer-events-none relative flex max-w-full items-center gap-1.5">
         <h1 className="truncate text-[17px] font-semibold leading-tight">{bot.name}</h1>
         {current && !current.main && <span className="truncate text-[13px] text-muted">{threadName(current)}</span>}

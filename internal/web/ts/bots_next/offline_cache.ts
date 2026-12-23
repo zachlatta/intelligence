@@ -2,9 +2,10 @@
 // Stored in localStorage under cache:*; cleared on sign-out and whenever another account signs in.
 // Everything saved here is stripped of live/running state so nothing looks live when offline.
 
-import type { BotRosterRow, BotStreamState } from "../api/types.gen";
+import type { BotRosterRow, BotStreamCard, BotStreamMessage, BotStreamState } from "../api/types.gen";
 import { SHELL_CACHE } from "../lib/offline_clear";
-import type { ThreadState } from "./chatstate";
+import { completeBoot } from "./boot";
+import { emptyThread, type ThreadState } from "./chatstate";
 import type { KeyValue } from "./memory";
 
 const META_KEY = "cache:meta";
@@ -93,6 +94,39 @@ export function sanitizeThread(t: ThreadState): ThreadState {
   };
 }
 
+const record = (v: unknown): Record<string, unknown> | null => (v !== null && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null);
+const texts = (v: Record<string, unknown>, ...keys: string[]): boolean => keys.every((k) => typeof v[k] === "string");
+
+/** completeMessage is a saved message with a default for what an older version did not save; null when it cannot be shown. */
+function completeMessage(raw: unknown): BotStreamMessage | null {
+  const m = record(raw);
+  if (!m || typeof m.id !== "number" || m.id <= 0 || !texts(m, "threadId", "role", "html", "createdAt")) return null;
+  const cards = (Array.isArray(m.cards) ? m.cards : []).filter((c) => {
+    const card = record(c);
+    return card !== null && texts(card, "id", "server", "resourceUri", "appUrl");
+  }) as BotStreamCard[];
+  const text = (k: string): string => (typeof m[k] === "string" ? m[k] : "");
+  return { ...(m as unknown as BotStreamMessage), originClass: text("originClass"), author: text("author"), sender: text("sender"), body: text("body"), turnId: text("turnId"),
+    fromOwner: typeof m.fromOwner === "boolean" ? m.fromOwner : m.role === "user", cards };
+}
+
+/**
+ * completeThread is a saved chat made whole. The version that saved it may be older than this script,
+ * so nothing in it is trusted to be there. Of its messages it has those after the last one that cannot
+ * be shown, so that none is missing between them.
+ */
+function completeThread(raw: unknown): ThreadState | null {
+  const t = record(raw);
+  if (!t || !Array.isArray(t.messages)) return null;
+  let messages: BotStreamMessage[] = [];
+  for (const saved of t.messages) {
+    const m = completeMessage(saved);
+    if (!m) messages = [];
+    else if (m.id > (messages[messages.length - 1]?.id ?? 0)) messages.push(m);
+  }
+  return sanitizeThread({ ...emptyThread(), messages, bot: record(t.bot) as unknown as ThreadState["bot"] });
+}
+
 const timeFmt = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
 const dateTimeFmt = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
 
@@ -128,11 +162,23 @@ export class OfflineCache {
     this.clear();
   }
 
+  /** readMeta is what is saved, whichever version saved it; null when there is none, or it is not usable. */
+  private readMeta(): CacheMeta | null {
+    const m = record(this.store.read<unknown>(META_KEY));
+    if (!m || typeof m.accountId !== "string" || !m.accountId || !Array.isArray(m.roster)) return null;
+    const threads = (Array.isArray(m.threads) ? m.threads : []).flatMap((raw): ThreadMeta[] => {
+      const t = record(raw);
+      if (!t || !texts(t, "threadId", "botId")) return [];
+      return [{ threadId: String(t.threadId), botId: String(t.botId), accessedAt: Number(t.accessedAt) || 0, bytes: Number(t.bytes) || 0 }];
+    });
+    return { accountId: m.accountId, savedAt: typeof m.savedAt === "string" ? m.savedAt : "", roster: m.roster as BotRosterRow[], threads };
+  }
+
   /** ensureAccount wipes any cached data belonging to another account immediately. */
   ensureAccount(accountId: string): CacheMeta {
-    const existing = this.store.read<CacheMeta>(META_KEY);
-    if (existing && existing.accountId === accountId) return existing;
-    if (existing && existing.accountId !== accountId) this.clear();
+    const existing = this.readMeta();
+    if (existing?.accountId === accountId) return existing;
+    if (this.store.read(META_KEY)) this.clear();
     return { accountId, savedAt: new Date(this.now()).toISOString(), roster: [], threads: [] };
   }
 
@@ -236,19 +282,28 @@ export class OfflineCache {
   }
 
   load(): OfflineSnapshot | null {
-    const meta = this.store.read<CacheMeta>(META_KEY);
-    if (!meta || !meta.accountId || !Array.isArray(meta.roster)) return null;
+    const meta = this.readMeta();
+    if (!meta) return null;
     const threads: Record<string, ThreadState> = {};
-    for (const entry of meta.threads ?? []) {
-      const t = this.store.read<ThreadState>(THREAD_PREFIX + entry.threadId);
-      if (t) threads[entry.threadId] = sanitizeThread(t);
+    for (const entry of meta.threads) {
+      const t = completeThread(this.store.read(THREAD_PREFIX + entry.threadId));
+      if (t) threads[entry.threadId] = t;
     }
     return {
       accountId: meta.accountId,
       savedAt: meta.savedAt,
-      roster: meta.roster.map(sanitizeRosterRow),
+      roster: completeBoot({ roster: { bots: meta.roster } }).boot.roster.bots.map(sanitizeRosterRow),
       threads,
     };
+  }
+
+  /** loadThread is one chat's saved copy, to show while its stream catches up; null without one of this account and bot. */
+  loadThread(accountId: string, botId: string, threadId: string): ThreadState | null {
+    if (this.disabled || !accountId) return null;
+    const meta = this.readMeta();
+    if (meta?.accountId !== accountId || !meta.threads.some((t) => t.threadId === threadId && t.botId === botId)) return null;
+    const t = completeThread(this.store.read(THREAD_PREFIX + threadId));
+    return t?.messages.length ? { ...t, ready: false, updating: true } : null;
   }
 
   clear(): void {

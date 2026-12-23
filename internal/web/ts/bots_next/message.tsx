@@ -6,7 +6,7 @@ import type { BotStreamCard, BotStreamMessage, BotStreamPost, BotStreamStart, Bo
 import { elapsed } from "../bots/logic";
 import { mountMCPAppCard, type MountedMCPApp } from "../bots/mcp_host";
 import { showFiles } from "./attachments";
-import { startText, type ChatItem, type FoldItem, type OutMessage } from "./chatstate";
+import { doingNow, startText, type ChatItem, type FoldItem, type OutMessage } from "./chatstate";
 import { patchHTML } from "./html";
 import { AnswerButton, cx, Icon, MessageLink, Time, useApp, useEngine, type Chat } from "./ui";
 
@@ -76,7 +76,7 @@ const McpApp = memo(function McpApp({ card, send }: { card: BotStreamCard; send:
 }, (a, b) => a.card === b.card);
 
 /** Elapsed is how long ago since was, as it goes on. */
-function Elapsed({ since }: { since: string }): ReactNode {
+export function Elapsed({ since }: { since: string }): ReactNode {
   const [now, setNow] = useState(Date.now);
   const ms = Math.max(0, now - Date.parse(since));
   const soon = ms < 60_000;
@@ -169,7 +169,7 @@ function BotReply(props: { message: BotStreamMessage | null; turn: BotStreamTurn
   const [open, setOpen] = useState(false); // steps the reader opened stay open as they change
   const { message, turn, steps, startedAt, to, chat, post } = props;
   const html = to ? "" : props.html;
-  const now = props.doing || (turn?.status === "starting" ? "Getting started" : "Thinking…");
+  const now = turn ? doingNow(turn, props.doing) : "";
   const worked = message && startedAt ? Date.parse(message.createdAt) - Date.parse(startedAt) : 0;
   const text = turn ? (to ? `Answering ${to}: ${now}` : now) : worked >= 1000 ? `Worked for ${elapsed(worked)}` : "What it did";
   return (
