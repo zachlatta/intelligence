@@ -888,6 +888,9 @@ body.bots-next-body {
 #bots-next .resize {
   resize: both;
 }
+#bots-next .resize-y {
+  resize: vertical;
+}
 #bots-next .grid-cols-\[auto_minmax\(0\,1fr\)\] {
   grid-template-columns: auto minmax(0,1fr);
 }
@@ -1460,6 +1463,13 @@ body.bots-next-body {
   #bots-next .hover\:underline:hover {
     text-decoration-line: underline;
   }
+}
+#bots-next .focus\:border-muted:focus {
+  border-color: var(--muted);
+}
+#bots-next .focus\:outline-none:focus {
+  --tw-outline-style: none;
+  outline-style: none;
 }
 #bots-next .disabled\:pointer-events-none:disabled {
   pointer-events: none;
