@@ -617,6 +617,9 @@ body.bots-next-body {
 #bots-next .mx-1 {
   margin-inline: var(--spacing, 0.25rem);
 }
+#bots-next .mx-3 {
+  margin-inline: calc(var(--spacing, 0.25rem) * 3);
+}
 #bots-next .mx-auto {
   margin-inline: auto;
 }
@@ -1458,8 +1461,14 @@ body.bots-next-body {
     text-decoration-line: underline;
   }
 }
+#bots-next .disabled\:pointer-events-none:disabled {
+  pointer-events: none;
+}
 #bots-next .disabled\:opacity-30:disabled {
   opacity: 30%;
+}
+#bots-next .disabled\:opacity-40:disabled {
+  opacity: 40%;
 }
 #bots-next .disabled\:opacity-50:disabled {
   opacity: 50%;

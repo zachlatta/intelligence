@@ -1,9 +1,10 @@
 // The outbox: a message shows the moment it is sent, and is posted behind it. Each has an id of
-// its own (clientMessageId), which the server keeps, so trying again never posts it twice; one
-// that fails stays with its text until it is sent again or discarded, also over a reload. Messages
-// of one thread are posted one at a time, in the order they were sent. No DOM.
+// its own (clientMessageId), which the server keeps, so trying again never posts it twice. One that
+// fails for lack of a connection, a timeout or a restarting server waits and goes out by itself in
+// order once back online (up to 12 hours old); one the server refused or that waited over 12 hours
+// stays with its text until it is retried, edited or discarded. No DOM.
 
-import { fetchJSON } from "../api/client";
+import { APIError, fetchJSON } from "../api/client";
 import type { BotMessage, BotMessageRequest } from "../api/types.gen";
 import type { OutMessage } from "./chatstate";
 import type { Entries } from "./tabs";
@@ -13,7 +14,22 @@ export interface SendFile {
   name: string;
   isImage: boolean;
   reference: string;
+  blob?: Blob;
   upload: () => Promise<string>;
+}
+
+/** StoredOutboxFile is a file blob kept in IndexedDB so an offline message can send after reload. */
+export interface StoredOutboxFile {
+  name: string;
+  isImage: boolean;
+  blob: Blob;
+}
+
+export interface OutboxFileStore {
+  save(clientId: string, files: StoredOutboxFile[]): Promise<void>;
+  load(clientId: string): Promise<StoredOutboxFile[] | null>;
+  drop(clientId: string): Promise<void>;
+  clear(): Promise<void>;
 }
 
 export interface OutboxDeps {
@@ -24,13 +40,19 @@ export interface OutboxDeps {
   post?: (botId: string, body: BotMessageRequest) => Promise<Pick<BotMessage, "id">>;
   newId?: () => string;
   now?: () => Date;
+  fileStore?: OutboxFileStore;
+  uploadFile?: (file: StoredOutboxFile) => Promise<string>;
+  retryWaitsMs?: readonly number[];
 }
 
 const POST_TIMEOUT_MS = 30_000;
+export const EXPIRE_MS = 12 * 60 * 60 * 1000;
+const EXPIRE_ERROR = "Older than 12 hours, so it was not sent by itself.";
+const RETRY_WAITS_MS = [1000, 2000, 4000, 5000] as const;
 
 async function postMessage(botId: string, body: BotMessageRequest): Promise<BotMessage> {
   return fetchJSON<BotMessage, BotMessageRequest>("POST", `/api/bots/${encodeURIComponent(botId)}/messages`, body, {
-    redirectOnUnauthorized: true,
+    redirectOnUnauthorized: false,
     signal: AbortSignal.timeout(POST_TIMEOUT_MS),
   });
 }
@@ -48,7 +70,20 @@ function sentFrom(): Pick<BotMessageRequest, "timeZone"> {
   return timeZone ? { timeZone } : {};
 }
 
+/** isRetryable reports whether err is a transient offline/timeout/server-restarting failure. */
+export function isRetryable(err: unknown): boolean {
+  if (err instanceof APIError) {
+    return err.status === 408 || err.status === 502 || err.status === 503 || err.status === 504;
+  }
+  if (err instanceof Error) {
+    if (err.name === "TimeoutError" || err.name === "AbortError") return true;
+    if (err instanceof TypeError) return true;
+  }
+  return false;
+}
+
 function problem(err: unknown): string {
+  if (err instanceof APIError && err.status === 401) return "You are signed out.";
   if (err instanceof Error) {
     if (err.name === "TimeoutError" || err.name === "AbortError") return "No answer from the server.";
     if (err instanceof TypeError) return "No connection.";
@@ -57,14 +92,22 @@ function problem(err: unknown): string {
   return String(err);
 }
 
-/** interrupted is m once its page is gone: it may or may not have landed, and trying again is safe either way. */
-function interrupted(m: OutMessage): OutMessage {
-  return {
-    ...m,
-    status: "failed",
-    error: m.status === "failed" ? m.error : "The page closed before it was sent.",
-    lostFiles: m.lostFiles || (m.body === "" && m.files.length > 0),
-  };
+function isExpired(m: Pick<OutMessage, "createdAt">, nowMs: number): boolean {
+  const at = Date.parse(m.createdAt);
+  return !Number.isNaN(at) && nowMs - at >= EXPIRE_MS;
+}
+
+/** interrupted is m once its page is gone: a waiting/in-flight message will retry unless expired or missing files. */
+function interrupted(m: OutMessage, nowMs: number, hasFileStore: boolean): OutMessage {
+  if (m.status === "failed") return m;
+  const needsFiles = m.body === "" && m.files.length > 0;
+  if (needsFiles && !hasFileStore) {
+    return { ...m, status: "failed", error: "The page closed before it was sent.", lostFiles: true };
+  }
+  if (isExpired(m, nowMs)) {
+    return { ...m, status: "failed", expired: true, error: EXPIRE_ERROR };
+  }
+  return { ...m, status: "waiting", error: "" };
 }
 
 const bySent = (a: OutMessage, b: OutMessage): number => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0);
@@ -73,9 +116,25 @@ export class Outbox {
   private list: OutMessage[];
   private readonly files = new Map<string, SendFile[]>();
   private readonly queues = new Map<string, Promise<void>>();
+  private readonly inFlight = new Set<string>();
+  private retryTimer: ReturnType<typeof setTimeout> | undefined;
+  private retryAttempt = 0;
+  private closed = false;
 
   constructor(private readonly deps: OutboxDeps) {
-    this.list = deps.stored.own().map(([, m]) => interrupted(m)).sort(bySent);
+    const nowMs = this.nowMs();
+    const hasFileStore = Boolean(deps.fileStore);
+    this.list = deps.stored.own().map(([, m]) => interrupted(m, nowMs, hasFileStore)).sort(bySent);
+    for (const m of this.list) this.deps.stored.write(m.clientId, m.status === "sent" ? null : m);
+    if (this.list.some((m) => m.status === "waiting")) {
+      queueMicrotask(() => {
+        if (!this.closed) this.flush();
+      });
+    }
+  }
+
+  private nowMs(): number {
+    return (this.deps.now ?? (() => new Date()))().getTime();
   }
 
   all(): readonly OutMessage[] {
@@ -93,21 +152,55 @@ export class Outbox {
       files: files.map((f) => f.name),
       status: files.length ? "uploading" : "sending",
       error: "",
-      createdAt: (this.deps.now ?? (() => new Date()))().toISOString(),
+      createdAt: new Date(this.nowMs()).toISOString(),
       serverId: 0,
       ...to,
     };
     this.files.set(m.clientId, files);
+    const persist = files.filter((f): f is SendFile & { blob: Blob } => f.blob instanceof Blob)
+      .map((f) => ({ name: f.name, isImage: f.isImage, blob: f.blob }));
+    if (persist.length === files.length && persist.length > 0) {
+      void this.deps.fileStore?.save(m.clientId, persist).catch(() => {});
+    }
     this.set([...this.list, m]);
-    return this.enqueue(m.clientId);
+    return this.enqueue(m.clientId, false);
   }
 
-  /** retry sends a failed message again, under the same id. */
+  /** retry sends a failed message again, under the same id (including one that waited over 12 hours). */
   retry(clientId: string): void {
     const m = this.get(clientId);
     if (!m || m.status !== "failed" || m.lostFiles) return;
-    this.patch(clientId, { status: m.body ? "sending" : "uploading", error: "" });
-    this.enqueue(clientId).catch(() => {}); // it says so itself
+    this.patch(clientId, { status: m.body ? "sending" : "uploading", error: "", expired: false });
+    this.enqueue(clientId, true).catch(() => {}); // it says so itself
+  }
+
+  /** flush tries every waiting message in order (called on online, reconnect, visibility, or backoff timer). */
+  flush(resetBackoff = false): void {
+    if (this.closed) return;
+    if (resetBackoff) {
+      this.retryAttempt = 0;
+      clearTimeout(this.retryTimer);
+      this.retryTimer = undefined;
+    }
+    const nowMs = this.nowMs();
+    for (const m of [...this.list]) {
+      if (m.status !== "waiting") continue;
+      if (isExpired(m, nowMs)) {
+        this.patch(m.clientId, { status: "failed", expired: true, error: EXPIRE_ERROR });
+      }
+    }
+    const waiting = this.list.filter((m) => m.status === "waiting" && !this.inFlight.has(m.clientId));
+    if (!waiting.length) {
+      if (!this.list.some((m) => m.status === "waiting")) {
+        clearTimeout(this.retryTimer);
+        this.retryTimer = undefined;
+        this.retryAttempt = 0;
+      }
+      return;
+    }
+    for (const m of waiting) {
+      this.enqueue(m.clientId, false).catch(() => {});
+    }
   }
 
   /** discard drops a message that was not sent, and answers its words (to edit them). */
@@ -124,13 +217,46 @@ export class Outbox {
 
   /** adopt takes over a message that a closed tab did not send. */
   adopt(m: OutMessage): void {
-    if (!this.get(m.clientId)) this.set([...this.list, interrupted(m)].sort(bySent));
+    if (this.get(m.clientId)) return;
+    const next = interrupted(m, this.nowMs(), Boolean(this.deps.fileStore));
+    this.set([...this.list, next].sort(bySent));
+    if (next.status === "waiting") this.flush();
   }
 
   /** keepBots drops what is left of bots the signed-in account does not have. */
   keepBots(ids: Set<string>): void {
+    const dropped = this.list.filter((m) => !ids.has(m.botId));
     const kept = this.list.filter((m) => ids.has(m.botId));
-    if (kept.length !== this.list.length) this.set(kept);
+    if (kept.length !== this.list.length) {
+      for (const m of dropped) {
+        this.files.delete(m.clientId);
+        void this.deps.fileStore?.drop(m.clientId).catch(() => {});
+      }
+      this.set(kept);
+    }
+  }
+
+  close(): void {
+    this.closed = true;
+    clearTimeout(this.retryTimer);
+    this.retryTimer = undefined;
+  }
+
+  private scheduleRetry(): void {
+    if (this.closed || this.retryTimer !== undefined) return;
+    if (!this.list.some((m) => m.status === "waiting")) return;
+    const waits = this.deps.retryWaitsMs ?? RETRY_WAITS_MS;
+    const delay = waits[Math.min(this.retryAttempt, waits.length - 1)] ?? 5000;
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = undefined;
+      if (this.closed) return;
+      if (typeof navigator !== "undefined" && navigator.onLine === false) {
+        this.scheduleRetry();
+        return;
+      }
+      this.retryAttempt++;
+      this.flush();
+    }, delay);
   }
 
   private get(clientId: string): OutMessage | undefined {
@@ -152,34 +278,94 @@ export class Outbox {
 
   private remove(clientId: string): void {
     this.files.delete(clientId);
+    void this.deps.fileStore?.drop(clientId).catch(() => {});
     this.set(this.list.filter((m) => m.clientId !== clientId));
   }
 
-  private enqueue(clientId: string): Promise<void> {
+  private enqueue(clientId: string, manual: boolean): Promise<void> {
+    if (this.inFlight.has(clientId)) return Promise.resolve();
+    this.inFlight.add(clientId);
     const thread = this.get(clientId)?.threadId ?? "";
-    const run = (this.queues.get(thread) ?? Promise.resolve()).then(() => this.deliver(clientId));
+    const run = (this.queues.get(thread) ?? Promise.resolve()).then(() => this.deliver(clientId, manual)).finally(() => {
+      this.inFlight.delete(clientId);
+    });
     this.queues.set(thread, run.catch(() => {}));
     return run;
   }
 
-  private async deliver(clientId: string): Promise<void> {
+  private hasEarlierWaiting(m: OutMessage): boolean {
+    for (const other of this.list) {
+      if (other.clientId === m.clientId) break;
+      if (other.threadId === m.threadId && other.status === "waiting") return true;
+    }
+    return false;
+  }
+
+  private async ensureFiles(m: OutMessage): Promise<SendFile[] | null> {
+    const mem = this.files.get(m.clientId);
+    if (mem && mem.length === m.files.length) return mem;
+    const stored = await this.deps.fileStore?.load(m.clientId).catch(() => null);
+    if (!stored || stored.length !== m.files.length) return null;
+    const uploader = this.deps.uploadFile;
+    if (!uploader) return null;
+    const rebuilt: SendFile[] = stored.map((f) => ({
+      name: f.name,
+      isImage: f.isImage,
+      reference: "",
+      blob: f.blob,
+      upload: () => uploader(f),
+    }));
+    this.files.set(m.clientId, rebuilt);
+    return rebuilt;
+  }
+
+  private async deliver(clientId: string, manual: boolean): Promise<void> {
     const m = this.get(clientId);
-    if (!m) return; // discarded, or already back
+    if (!m || m.status === "sent") return; // discarded, or already back
+    if (!manual && this.hasEarlierWaiting(m)) {
+      if (m.status !== "waiting") this.patch(clientId, { status: "waiting", error: "" });
+      this.scheduleRetry();
+      return;
+    }
+    if (!manual && isExpired(m, this.nowMs())) {
+      this.patch(clientId, { status: "failed", expired: true, error: EXPIRE_ERROR });
+      return;
+    }
+    if (m.status === "waiting") {
+      this.patch(clientId, { status: m.body ? "sending" : "uploading", error: "" });
+    }
     try {
       let body = m.body;
-      if (!body) {
-        const files = this.files.get(clientId) ?? [];
+      if (!body && m.files.length > 0) {
+        const files = await this.ensureFiles(m);
+        if (!files) {
+          this.patch(clientId, { status: "failed", lostFiles: true, error: "The page closed before it was sent." });
+          return;
+        }
         for (const f of files) f.reference ||= await f.upload();
         body = withFiles(m.text, files);
         this.patch(clientId, { body, status: "sending" });
+        void this.deps.fileStore?.drop(clientId).catch(() => {});
       }
       const got = await (this.deps.post ?? postMessage)(m.botId, { text: body, threadId: m.threadId, clientMessageId: clientId, ...(m.goalId && { goalId: m.goalId }), ...(m.notAnswer && { notAnswer: true }), ...sentFrom() });
       if (!this.get(clientId)) return;
+      this.retryAttempt = 0;
       this.patch(clientId, { status: "sent", serverId: got.id });
+      void this.deps.fileStore?.drop(clientId).catch(() => {});
       const sent = this.get(clientId);
       if (sent) this.deps.posted?.(sent);
     } catch (err) {
-      this.patch(clientId, { status: "failed", error: problem(err) });
+      if (!this.get(clientId)) return;
+      if (isRetryable(err)) {
+        if (!manual && isExpired(m, this.nowMs())) {
+          this.patch(clientId, { status: "failed", expired: true, error: EXPIRE_ERROR });
+        } else {
+          this.patch(clientId, { status: "waiting", error: "" });
+          this.scheduleRetry();
+        }
+      } else {
+        this.patch(clientId, { status: "failed", error: problem(err) });
+      }
       throw err;
     }
   }

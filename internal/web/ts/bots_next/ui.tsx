@@ -48,16 +48,16 @@ export function Icon({ name, size = 19 }: { name: keyof typeof PATHS; size?: num
   );
 }
 
-export function IconButton(props: { icon: keyof typeof PATHS; label: string; onClick: () => void; className?: string; title?: string }): ReactNode {
+export function IconButton(props: { icon: keyof typeof PATHS; label: string; onClick: () => void; className?: string; title?: string; disabled?: boolean }): ReactNode {
   return (
-    <button type="button" aria-label={props.label} title={props.title ?? props.label} onClick={props.onClick}
-      className={cx("inline-flex size-9 shrink-0 items-center justify-center rounded-full text-fg-2 hover:bg-raised hover:text-fg pointer-coarse:size-11", props.className)}>
+    <button type="button" aria-label={props.label} title={props.title ?? props.label} onClick={props.onClick} disabled={props.disabled}
+      className={cx("inline-flex size-9 shrink-0 items-center justify-center rounded-full text-fg-2 hover:bg-raised hover:text-fg disabled:pointer-events-none disabled:opacity-40 pointer-coarse:size-11", props.className)}>
       <Icon name={props.icon} />
     </button>
   );
 }
 
-export function Avatar({ bot, size = "md" }: { bot: BotRosterRow; size?: "md" | "lg" }): ReactNode {
+export function Avatar({ bot, size = "md", offline = false }: { bot: BotRosterRow; size?: "md" | "lg"; offline?: boolean }): ReactNode {
   const dims = { md: "size-[42px] text-xl", lg: "size-[72px] text-[34px]" }[size];
   return (
     <span className="relative inline-flex shrink-0" aria-hidden="true">
@@ -65,8 +65,8 @@ export function Avatar({ bot, size = "md" }: { bot: BotRosterRow; size?: "md" | 
       {bot.primary && (
         <span title="Primary bot" className="absolute -bottom-0.5 -right-0.5 inline-flex size-[17px] items-center justify-center rounded-full bg-orange text-[10px] leading-none text-panel ring-2 ring-subtle">★</span>
       )}
-      {bot.label === "Running" && <span title="Working" className="breathe absolute right-0 top-0 size-2.5 rounded-full bg-green ring-2 ring-subtle" />}
-      {bot.label === "Queued" && <span title="Queued" className="absolute right-0 top-0 size-2.5 rounded-full bg-faint ring-2 ring-subtle" />}
+      {!offline && bot.label === "Running" && <span title="Working" className="breathe absolute right-0 top-0 size-2.5 rounded-full bg-green ring-2 ring-subtle" />}
+      {!offline && bot.label === "Queued" && <span title="Queued" className="absolute right-0 top-0 size-2.5 rounded-full bg-faint ring-2 ring-subtle" />}
     </span>
   );
 }

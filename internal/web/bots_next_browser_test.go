@@ -35,12 +35,13 @@ type botsNextDemo struct {
 	transcript *runPageDemo
 	workflow   string // that bots propose runs of
 
-	mu     sync.Mutex // the transcript, and one control call at a time
-	agents int
-	down   atomic.Bool
-	slow   atomic.Int64 // ms each posted message waits before it is handled
-	refuse atomic.Int64 // posted messages to answer 503, unhandled
-	lose   atomic.Int64 // posted messages to handle and then drop the connection of
+	mu          sync.Mutex // the transcript, and one control call at a time
+	agents      int
+	down        atomic.Bool
+	slow        atomic.Int64 // ms each posted message waits before it is handled
+	refuse      atomic.Int64 // posted messages to answer 400, refused
+	unavailable atomic.Int64 // posted messages to answer 503, server restarting
+	lose        atomic.Int64 // posted messages to handle and then drop the connection of
 }
 
 const botsNextAgents = 12
@@ -131,6 +132,10 @@ func (demo *botsNextDemo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if demo.refuse.Add(-1) >= 0 {
+			http.Error(w, "message refused by the example server", http.StatusBadRequest)
+			return
+		}
+		if demo.unavailable.Add(-1) >= 0 {
 			http.Error(w, "the example server is restarting", http.StatusServiceUnavailable)
 			return
 		}
@@ -185,6 +190,7 @@ func (demo *botsNextDemo) control(ctx context.Context, action string, v func(str
 	case "posts": // how the next posted messages fare
 		demo.slow.Store(number("slow"))
 		demo.refuse.Store(number("refuse"))
+		demo.unavailable.Store(number("unavailable"))
 		demo.lose.Store(number("lose"))
 		return "", nil
 	case "start": // the oldest queued turn of a thread starts, with an agent of its own
@@ -277,7 +283,7 @@ func TestBotsNextBrowser(t *testing.T) {
 	} else if skipped {
 		t.Skip(reason)
 	}
-	for _, part := range []string{"sending", "streaming", "switching", "scrolling", "phone", "workspace", "creating", "reconnecting", "details", "reading", "tabs", "starts", "threads", "reply", "contrast", "addresses", "waiting", "questions", "unread", "senders", "older", "folds", "thousand", "following", "needs", "needs_fold"} {
+	for _, part := range []string{"sending", "streaming", "switching", "scrolling", "phone", "workspace", "creating", "reconnecting", "details", "reading", "tabs", "starts", "threads", "reply", "contrast", "addresses", "waiting", "questions", "unread", "senders", "older", "folds", "thousand", "following", "needs", "needs_fold", "offline"} {
 		t.Run(part, func(t *testing.T) {
 			t.Parallel()
 			demo := newBotsNextDemo(t)

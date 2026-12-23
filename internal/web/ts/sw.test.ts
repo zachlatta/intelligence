@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 
 type Listener = (event: any) => void;
 
-function loadWorker(opts: { windows?: unknown[]; opened?: string[]; preload?: boolean; fetch?: (req: unknown) => Promise<unknown> } = {}) {
+function loadWorker(opts: { windows?: unknown[]; opened?: string[]; preload?: boolean; fetch?: (req: unknown) => Promise<unknown>; caches?: Map<string, unknown> } = {}) {
   const listeners: Record<string, Listener> = {};
   const enabled: boolean[] = [];
   const self: any = {
@@ -34,9 +34,29 @@ function loadWorker(opts: { windows?: unknown[]; opened?: string[]; preload?: bo
   };
   class FakeResponse {
     constructor(public body: string, public init: unknown) {}
+    clone() { return new FakeResponse(this.body, this.init); }
   }
+  const cacheStore = opts.caches;
+  const fakeCaches = cacheStore ? {
+    open: async () => ({
+      addAll: async (urls: string[]) => { for (const u of urls) cacheStore.set(u, new FakeResponse(`asset:${u}`, { status: 200 })); },
+      put: async (req: any, res: any) => {
+        const key = typeof req === "string" ? req : new URL(req.url).pathname;
+        cacheStore.set(key, res);
+      },
+      match: async (req: any) => {
+        const key = typeof req === "string" ? req : new URL(req.url).pathname;
+        return cacheStore.get(key);
+      },
+    }),
+    match: async (req: any) => {
+      const key = typeof req === "string" ? req : new URL(req.url).pathname;
+      return cacheStore.get(key);
+    },
+    delete: async () => { cacheStore.clear(); return true; },
+  } : undefined;
   const src = readFileSync(fileURLToPath(new URL("../sw.js", import.meta.url)), "utf8");
-  new Function("self", "fetch", "Response", src)(self, fetchFn, FakeResponse);
+  new Function("self", "fetch", "Response", "caches", src)(self, fetchFn, FakeResponse, fakeCaches);
   const on = (type: string): Listener => {
     const fn = listeners[type];
     if (!fn) throw new Error("sw.js adds no " + type + " listener");
@@ -51,11 +71,11 @@ async function activate(w: ReturnType<typeof loadWorker>) {
   await Promise.all(waits);
 }
 
-async function navigate(w: ReturnType<typeof loadWorker>, preloadResponse: Promise<unknown> | undefined) {
+async function navigate(w: ReturnType<typeof loadWorker>, preloadResponse: Promise<unknown> | undefined, url = "https://intelligence.test/") {
   let answer: Promise<unknown> | undefined;
   const waits: Promise<unknown>[] = [];
   w.on("fetch")({
-    request: { mode: "navigate", url: "https://intelligence.test/" },
+    request: { mode: "navigate", method: "GET", url },
     preloadResponse,
     respondWith: (p: Promise<unknown>) => { answer = p; },
     waitUntil: (p: Promise<unknown>) => waits.push(p),
@@ -101,8 +121,38 @@ describe("service worker navigations", () => {
   test("other requests are left to the browser", () => {
     const w = loadWorker();
     let answered = false;
-    w.on("fetch")({ request: { mode: "cors" }, respondWith: () => { answered = true; } });
+    w.on("fetch")({ request: { mode: "cors", method: "GET", url: "https://intelligence.test/api/sql" }, respondWith: () => { answered = true; } });
     expect(answered).toBe(false);
+  });
+
+  test("offline, /bots serves the static offline shell when assets are cached, and 503 when not", async () => {
+    const cached = new Map<string, unknown>([["/bots_next.js", "cached-js"]]);
+    const w = loadWorker({ fetch: () => Promise.reject(new Error("offline")), caches: cached });
+    const res: any = await navigate(w, undefined, "https://intelligence.test/bots/chief");
+    expect(res.init.status).toBe(200);
+    expect(res.body).toContain('id="bots-next"');
+    expect(res.body).toContain("data-offline-shell");
+
+    // Non-bots routes still return 503 offline.
+    const hosts: any = await navigate(w, undefined, "https://intelligence.test/hosts");
+    expect(hosts.init.status).toBe(503);
+
+    // Without cached assets (e.g. after sign-out), /bots falls back to 503.
+    cached.clear();
+    const empty: any = await navigate(w, undefined, "https://intelligence.test/bots");
+    expect(empty.init.status).toBe(503);
+  });
+
+  test("static shell assets use network first and fall back to cache when offline", async () => {
+    const cached = new Map<string, unknown>([["/bots_next.js", "cached-js"]]);
+    const w = loadWorker({ fetch: () => Promise.reject(new Error("offline")), caches: cached });
+    let answer: Promise<unknown> | undefined;
+    w.on("fetch")({
+      request: { mode: "no-cors", method: "GET", url: "https://intelligence.test/bots_next.js" },
+      respondWith: (p: Promise<unknown>) => { answer = p; },
+      waitUntil: () => {},
+    });
+    expect(await answer).toBe("cached-js");
   });
 });
 

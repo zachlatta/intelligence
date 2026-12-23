@@ -5,6 +5,8 @@ import { createRoot } from "react-dom/client";
 import type { BotsNextBoot } from "./api/types.gen";
 import { App } from "./bots_next/app";
 import { Engine } from "./bots_next/engine";
+import { browserStore } from "./bots_next/memory";
+import { OfflineCache } from "./bots_next/offline_cache";
 import { followTop, followViewport } from "./bots_next/viewport";
 
 const root = document.getElementById("bots-next");
@@ -15,4 +17,25 @@ if (root && data) {
   followTop(root);
   engine.start();
   createRoot(root).render(<App engine={engine} />);
+} else if (root && root.dataset.offlineShell) {
+  const snap = new OfflineCache(browserStore(() => localStorage)).load();
+  if (!snap) {
+    root.textContent = "Offline — Intelligence could not reach the server.";
+    root.style.padding = "1.5rem";
+  } else {
+    const boot: BotsNextBoot = {
+      version: "",
+      account: snap.accountId,
+      roster: { bots: snap.roster },
+      needs: { items: [], total: 0, recent: 0 },
+      presets: [],
+      dictation: "",
+      pingMs: 30_000,
+    };
+    const engine = new Engine({ boot, offlineSnapshot: snap });
+    followViewport();
+    followTop(root);
+    engine.start();
+    createRoot(root).render(<App engine={engine} />);
+  }
 }

@@ -210,11 +210,12 @@ export interface OutMessage {
   text: string; // what was written
   body: string; // what is posted: text with its files' references; "" until they are uploaded
   files: string[]; // their names
-  status: "uploading" | "sending" | "sent" | "failed";
+  status: "uploading" | "sending" | "waiting" | "sent" | "failed";
   error: string;
   createdAt: string;
   serverId: number;
-  lostFiles?: boolean; // reloaded before its files were uploaded
+  lostFiles?: boolean; // reloaded before its files were uploaded and the browser no longer has them
+  expired?: boolean; // waited over 12 hours: ask before sending
   goalId?: string; // the goal it answers
   notAnswer?: boolean; // it answers none, though one waits in its thread
 }

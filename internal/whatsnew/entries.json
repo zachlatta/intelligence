@@ -1,5 +1,13 @@
 [
   {
+    "id": "bots-offline-outbox",
+    "released": "2026-12-23",
+    "title": "Bots: messages sent without signal go out by themselves, and chats open offline",
+    "summary": "In Bots (/bots), a message that fails from no connection, a timeout or a server restart now says Will send when you're back online and sends by itself in order once back online, even after reopening the app or switching chats, with attached files where still on the device. It stays out of Needs you unless the server refused it or it waited over 12 hours. Opening /bots offline shows your bot list and recently read chats from the device, marked Offline, scoped to your account and cleared on sign-out.",
+    "media": "bots-offline-outbox.png",
+    "mediaAlt": "A bot chat on a phone on a local instance with throwaway data: under the user's message Check the morning train schedule, the status line reads Will send when you're back online, with Edit and Discard actions."
+  },
+  {
     "id": "bot-chat-compact-approval-cards",
     "released": "2026-12-23",
     "title": "Approval cards in a bot's chat fit on half a phone screen and fold to one line once decided",

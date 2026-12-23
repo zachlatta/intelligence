@@ -462,6 +462,7 @@ export interface BotsNextPreset {
 
 export interface BotsNextBoot {
   version: string;
+  account?: string;
   roster: BotRoster;
   needs: NeedsYou;
   presets: BotsNextPreset[];

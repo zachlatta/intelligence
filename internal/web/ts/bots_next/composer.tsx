@@ -26,6 +26,7 @@ export function Composer(props: { bot: BotRosterRow; threadId: string; shown: bo
   const [refused, setRefused] = useState(false);
   const [dropping, setDropping] = useState(false);
   const canStop = useApp((s) => {
+    if (s.offlineUpdated) return false;
     const t = s.threads[threadId];
     return t !== undefined && threadCancelTarget(t) !== "";
   });

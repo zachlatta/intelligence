@@ -8,6 +8,7 @@ import { Composer } from "./composer";
 import { Engine, threadName } from "./engine";
 import { goalStats, goalStatus } from "./goals";
 import { FoldRow, Row } from "./message";
+import { formatOfflineUpdated } from "./offline_cache";
 import { Scroller } from "./scroll";
 import { AnswerButton, cx, Icon, IconButton, Link, useApp, useEngine } from "./ui";
 import { livingPagesQuery, useQuery } from "./workspace_data";
@@ -24,6 +25,8 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
   const engine = useEngine();
   const bot = useApp((s) => s.roster.find((b) => b.id === botId));
   const thread = useApp((s) => s.threads[threadId]) ?? NO_THREAD;
+  const offlineUpdated = useApp((s) => s.offlineUpdated);
+  const offlineSnapshot = offlineUpdated !== "";
   const gone = useApp((s) => {
     const list = s.threadLists[botId];
     return list !== undefined && !list.some((t) => t.id === threadId);
@@ -136,8 +139,9 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
   return (
     <section aria-label={`Chat with ${bot.name}`} data-pane={threadId} data-shown={shown || undefined} inert={!shown}
       className={cx("absolute inset-0 flex min-w-0 flex-col bg-bg", !shown && "invisible")}>
-      <Header bot={bot} threadId={threadId} status={thread.ready ? threadStatus(thread) : ""} />
-      {goals.length > 0 && (
+      <Header bot={bot} threadId={threadId} status={thread.ready && !offlineSnapshot ? threadStatus(thread) : ""} />
+      {offlineSnapshot && <Banner data-offline-banner>{formatOfflineUpdated(offlineUpdated)}</Banner>}
+      {!offlineSnapshot && goals.length > 0 && (
         <GoalStrips bot={bot} goals={goals} threadId={threadId} />
       )}
       {bot.archived ? <Banner>This bot is archived: its history stays readable, and it takes no more turns.</Banner>
@@ -165,7 +169,7 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
                 )}
               </Fragment>
             ))}
-            {!items.length && <p className="m-auto text-center text-[14.5px] text-muted">{gone ? "This thread is not here any more." : thread.ready ? "No messages in this thread yet. Say hello." : "Loading…"}</p>}
+            {!items.length && <p className="m-auto text-center text-[14.5px] text-muted">{gone ? "This thread is not here any more." : thread.ready ? "No messages in this thread yet. Say hello." : offlineSnapshot ? "Not saved on this device. Connect to load this chat." : "Loading…"}</p>}
           </div>
         </div>
         {!atEnd && (
@@ -203,8 +207,8 @@ function Older({ failed, waits, retry, load }: { failed: boolean; waits: boolean
   );
 }
 
-function Banner({ children }: { children: ReactNode }): ReactNode {
-  return <p className="shrink-0 border-0 border-b border-solid border-line px-4 py-2 text-center text-[13px] text-muted">{children}</p>;
+function Banner({ children, ...rest }: { children: ReactNode; "data-offline-banner"?: boolean }): ReactNode {
+  return <p {...rest} className="shrink-0 border-0 border-b border-solid border-line px-4 py-2 text-center text-[13px] text-muted">{children}</p>;
 }
 
 function Header({ bot, threadId, status }: { bot: BotRosterRow; threadId: string; status: string }): ReactNode {
@@ -212,18 +216,20 @@ function Header({ bot, threadId, status }: { bot: BotRosterRow; threadId: string
   const ref = Engine.refOf(bot);
   const thread = threadId === bot.defaultThreadId ? "" : threadId;
   const offline = useApp((s) => s.offline);
+  const offlineUpdated = useApp((s) => s.offlineUpdated);
+  const offlineSnapshot = offlineUpdated !== "";
   return (
     <header className="flex min-h-[52px] shrink-0 items-center gap-1 border-0 border-b border-solid border-line px-1.5 pt-[env(safe-area-inset-top,0px)] md:pl-4">
       <IconButton icon="back" label="Back to Bots" className="md:hidden" onClick={() => engine.router.go({})} />
       <div className="relative flex min-h-11 min-w-0 flex-1 flex-col justify-center">
         <ThreadMenu bot={bot} threadId={threadId} />
         <div className="pointer-events-none relative truncate text-xs text-muted" role="status" data-status>
-          {offline ? "Reconnecting…" : status ? <span className={cx(status === "Working…" && "breathe text-fg-2")}>{status}</span> : <span className={cx(!bot.modelIsGroup && "font-mono text-[11px]")}>{bot.model}</span>}
+          {offlineSnapshot ? "Offline" : offline ? "Reconnecting…" : status ? <span className={cx(status === "Working…" && "breathe text-fg-2")}>{status}</span> : <span className={cx(!bot.modelIsGroup && "font-mono text-[11px]")}>{bot.model}</span>}
         </div>
       </div>
-      {!bot.archived && <IconButton icon="compose" label="New chat" title="New chat: a fresh conversation; the bot keeps its memory" onClick={() => void engine.newThread(bot)} />}
-      <IconButton icon="panel" label="Workspace" title="Workspace: goals, pages, memory, skills and routines" onClick={() => engine.router.go({ bot: ref, thread, tab: "pages" })} />
-      <IconButton icon="gear" label="Bot settings" onClick={() => engine.router.go({ bot: ref, thread, tab: "settings" })} />
+      {!bot.archived && <IconButton icon="compose" label="New chat" disabled={offlineSnapshot} title={offlineSnapshot ? "Unavailable offline" : "New chat: a fresh conversation; the bot keeps its memory"} onClick={() => void engine.newThread(bot)} />}
+      <IconButton icon="panel" label="Workspace" disabled={offlineSnapshot} title={offlineSnapshot ? "Unavailable offline" : "Workspace: goals, pages, memory, skills and routines"} onClick={() => engine.router.go({ bot: ref, thread, tab: "pages" })} />
+      <IconButton icon="gear" label="Bot settings" disabled={offlineSnapshot} title={offlineSnapshot ? "Unavailable offline" : "Bot settings"} onClick={() => engine.router.go({ bot: ref, thread, tab: "settings" })} />
     </header>
   );
 }

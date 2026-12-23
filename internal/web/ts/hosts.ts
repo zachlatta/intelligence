@@ -3,6 +3,7 @@
 
 import { mountDevboxWork } from "./hosts/devbox_work";
 import { mountDevboxes } from "./hosts/devboxes";
+import { clearOfflineData } from "./lib/offline_clear";
 
 const devboxes = document.getElementById("devboxes");
 if (devboxes) {
@@ -23,6 +24,7 @@ if (devboxes) {
 
 document.getElementById("sign-out")?.addEventListener("click", async () => {
   await fetch("/api/session", { method: "DELETE" });
+  await clearOfflineData();
   location.href = "/login";
 });
 

@@ -923,6 +923,35 @@
     };
   }
 
+  // internal/web/ts/lib/offline_clear.ts
+  var SHELL_CACHE = "intelligence-shell-v1";
+  var OUTBOX_FILES_DB = "intelligence-outbox";
+  var CLEAR_PREFIXES = ["bots-next:cache:", "bots-next:out:", "bots-next:draft:"];
+  async function clearOfflineData() {
+    try {
+      const keys = Object.keys(localStorage).filter((k) => CLEAR_PREFIXES.some((p) => k.startsWith(p)));
+      for (const k of keys)
+        localStorage.removeItem(k);
+    } catch {}
+    const tasks = [];
+    if (typeof indexedDB !== "undefined") {
+      tasks.push(new Promise((resolve) => {
+        try {
+          const req = indexedDB.deleteDatabase(OUTBOX_FILES_DB);
+          req.onsuccess = () => resolve();
+          req.onerror = () => resolve();
+          req.onblocked = () => resolve();
+        } catch {
+          resolve();
+        }
+      }));
+    }
+    if (typeof caches !== "undefined") {
+      tasks.push(caches.delete(SHELL_CACHE).catch(() => {}));
+    }
+    await Promise.all(tasks);
+  }
+
   // internal/web/ts/hosts.ts
   var devboxes = document.getElementById("devboxes");
   if (devboxes) {
@@ -940,6 +969,7 @@
   }
   document.getElementById("sign-out")?.addEventListener("click", async () => {
     await fetch("/api/session", { method: "DELETE" });
+    await clearOfflineData();
     location.href = "/login";
   });
   document.addEventListener("click", async (e) => {

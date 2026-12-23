@@ -142,10 +142,6 @@ function BotReply(props: { message: BotStreamMessage | null; turn: BotStreamTurn
 
 function OutState({ out }: { out: OutMessage }): ReactNode {
   const engine = useEngine();
-  if (out.status !== "failed") {
-    const text = { uploading: "Uploading…", sending: "Sending…", sent: "Sent" }[out.status];
-    return <div className="mt-1 min-h-[1.1rem] text-right text-xs text-muted" data-out={out.status}>{text}</div>;
-  }
   const act = "tap rounded-md px-1.5 font-medium text-fg underline underline-offset-2";
   const edit = (): void => {
     const words = engine.outbox.discard(out.clientId);
@@ -153,6 +149,19 @@ function OutState({ out }: { out: OutMessage }): ReactNode {
     if (goal) engine.answering(out.threadId, goal);
     window.dispatchEvent(new CustomEvent("bots-next:edit", { detail: { threadId: out.threadId, text: words } }));
   };
+  if (out.status === "waiting") {
+    return (
+      <div className="mt-1 flex flex-wrap items-center justify-end gap-x-1 text-xs text-muted" role="status" data-out="waiting">
+        <span>Will send when you're back online</span>
+        <button type="button" className={act} onClick={edit}>Edit</button>
+        <button type="button" className={act} onClick={() => engine.outbox.discard(out.clientId)}>Discard</button>
+      </div>
+    );
+  }
+  if (out.status !== "failed") {
+    const text = { uploading: "Uploading…", sending: "Sending…", sent: "Sent" }[out.status];
+    return <div className="mt-1 min-h-[1.1rem] text-right text-xs text-muted" data-out={out.status}>{text}</div>;
+  }
   return (
     <div className="mt-1 flex flex-wrap items-center justify-end gap-x-1 text-xs text-red" role="alert" data-out="failed">
       <span>Not sent. {out.error}{out.lostFiles && " Attach its files again."}</span>

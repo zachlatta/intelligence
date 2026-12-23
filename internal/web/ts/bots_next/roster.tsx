@@ -6,14 +6,17 @@ import type { BotRosterRow } from "../api/types.gen";
 import { matchesRosterFilter } from "../bots/logic";
 import { Engine } from "./engine";
 import { NeedsYou } from "./needsyou";
+import { formatOfflineUpdated } from "./offline_cache";
 import { AnswerButton, Avatar, cx, Icon, IconButton, Link, Time, useApp, useEngine } from "./ui";
 
 /** preview is a row's second line, and how it reads. */
-export function preview(b: BotRosterRow): { text: string; tone: "live" | "ask" | "" } {
-  // a goal that runs meanwhile does not hide one that waits
-  if (b.waiting) return { text: `${b.waitingGoals > 1 ? `${b.waitingGoals} questions · ` : ""}${b.waiting.question}`, tone: "ask" };
-  if (b.goalTitle && (b.label === "Running" || b.goalStatus === "active" || b.goalStatus === "auditing")) return { text: `Goal: ${b.goalTitle}`, tone: "live" };
-  if (b.label === "Running") return { text: "Working…", tone: "live" };
+export function preview(b: BotRosterRow, offline = false): { text: string; tone: "live" | "ask" | "" } {
+  if (!offline) {
+    // a goal that runs meanwhile does not hide one that waits
+    if (b.waiting) return { text: `${b.waitingGoals > 1 ? `${b.waitingGoals} questions · ` : ""}${b.waiting.question}`, tone: "ask" };
+    if (b.goalTitle && (b.label === "Running" || b.goalStatus === "active" || b.goalStatus === "auditing")) return { text: `Goal: ${b.goalTitle}`, tone: "live" };
+    if (b.label === "Running") return { text: "Working…", tone: "live" };
+  }
   if (b.preview) return { text: (b.fromOwner ? "You: " : b.lastMessageRole === "user" ? `${b.sender}: ` : "") + b.preview, tone: "" };
   return { text: b.role || "No messages yet", tone: "" };
 }
@@ -32,13 +35,15 @@ export function Roster({ shown }: { shown: boolean }): ReactNode {
   const engine = useEngine();
   const roster = useApp((s) => s.roster);
   const current = useApp((s) => s.route.bot);
+  const offlineUpdated = useApp((s) => s.offlineUpdated);
+  const offline = offlineUpdated !== "";
   const [query, setQuery] = useState("");
   useMinute();
   const { active, paused, archived } = useMemo(() => groups(roster, query), [roster, query]);
   const primary = active.find((b) => b.primary);
   const list = (bots: BotRosterRow[]): ReactNode => (
     <ul className="flex flex-col gap-0.5">
-      {bots.map((b) => <RosterRow key={b.id} bot={b} hero={b === primary && !query} current={current !== "" && engine.botOf(current, roster)?.id === b.id} />)}
+      {bots.map((b) => <RosterRow key={b.id} bot={b} hero={b === primary && !query} current={current !== "" && engine.botOf(current, roster)?.id === b.id} offline={offline} />)}
     </ul>
   );
   return (
@@ -52,19 +57,24 @@ export function Roster({ shown }: { shown: boolean }): ReactNode {
           <input type="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search" aria-label="Search bots" autoComplete="off"
             className="h-full min-w-0 flex-1 border-0 bg-transparent p-0 text-[14.5px] text-fg shadow-none" />
         </label>
-        <IconButton icon="plus" label="New bot" className="bg-raised" onClick={() => engine.router.go({ creating: true })} />
+        <IconButton icon="plus" label="New bot" disabled={offline} title={offline ? "Unavailable offline" : "New bot"} className="bg-raised" onClick={() => engine.router.go({ creating: true })} />
       </div>
+      {offline && (
+        <p data-offline-banner role="status" className="mx-3 mt-2 rounded-xl bg-raised px-3 py-1.5 text-center text-[12.5px] font-medium text-muted">
+          {formatOfflineUpdated(offlineUpdated)}
+        </p>
+      )}
       <nav aria-label="Bots" className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-2 pb-[calc(1.25rem+env(safe-area-inset-bottom,0px))] pt-2.5">
         {!query && <NeedsYou />}
         {primary && !query && (
           <div data-hero className="flex flex-col items-center pb-4 pt-4 md:hidden">
-            <Link to={{ bot: primary.slug }} label={`${primary.name}, your primary bot. ${preview(primary).text}${primary.unread ? `. ${primary.unread} unread` : ""}`}
+            <Link to={{ bot: primary.slug }} label={`${primary.name}, your primary bot. ${preview(primary, offline).text}${primary.unread ? `. ${primary.unread} unread` : ""}`}
               className="flex w-full min-w-0 flex-col items-center gap-1.5 px-4 text-fg">
-              <Avatar bot={primary} size="lg" />
+              <Avatar bot={primary} size="lg" offline={offline} />
               <span className="text-[17px] font-semibold">{primary.name}</span>
-              <span className="flex max-w-full items-center gap-2"><SecondLine bot={primary} /></span>
+              <span className="flex max-w-full items-center gap-2"><SecondLine bot={primary} offline={offline} /></span>
             </Link>
-            {primary.waiting && <AnswerButton bot={primary} goal={primary.waiting} className="mt-2.5" />}
+            {!offline && primary.waiting && <AnswerButton bot={primary} goal={primary.waiting} className="mt-2.5" />}
           </div>
         )}
         {list(active)}
@@ -90,9 +100,9 @@ function Group({ name, bots, open, children }: { name: string; bots: BotRosterRo
 }
 
 /** SecondLine is what a bot's row says under its name: what it asks, does or last heard, and how much is unread. */
-function SecondLine({ bot }: { bot: BotRosterRow }): ReactNode {
-  const line = preview(bot);
-  const unread = bot.archived ? 0 : bot.unread;
+function SecondLine({ bot, offline = false }: { bot: BotRosterRow; offline?: boolean }): ReactNode {
+  const line = preview(bot, offline);
+  const unread = bot.archived || offline ? 0 : bot.unread;
   return (
     <>
       <span data-preview className={cx("min-w-0 flex-1 text-[13.5px]", line.tone === "ask" ? "line-clamp-3 wrap-anywhere" : "truncate",
@@ -102,19 +112,19 @@ function SecondLine({ bot }: { bot: BotRosterRow }): ReactNode {
   );
 }
 
-function RosterRow({ bot, current, hero }: { bot: BotRosterRow; current: boolean; hero: boolean }): ReactNode {
-  const unread = bot.archived ? 0 : bot.unread;
-  const asks = bot.archived ? null : bot.waiting;
+function RosterRow({ bot, current, hero, offline }: { bot: BotRosterRow; current: boolean; hero: boolean; offline: boolean }): ReactNode {
+  const unread = bot.archived || offline ? 0 : bot.unread;
+  const asks = bot.archived || offline ? null : bot.waiting;
   return (
     <li data-bot={bot.slug} className={cx("flex items-center rounded-[14px]", asks !== null && "md:flex-col md:items-stretch", current ? "bg-raised" : "hover:bg-raised/60", hero && "max-md:hidden")}>
       <Link to={{ bot: Engine.refOf(bot) }} current={current} className="flex min-w-0 flex-1 items-center gap-3 rounded-[14px] px-2.5 py-2.5 text-fg hover:text-fg">
-        <Avatar bot={bot} />
+        <Avatar bot={bot} offline={offline} />
         <span className="flex min-w-0 flex-1 flex-col gap-0.5">
           <span className="flex items-center gap-2">
             <span className="min-w-0 flex-1 truncate text-[15.5px] font-semibold">{bot.name}</span>
             {bot.lastMessageAt && <Time inbox at={bot.lastMessageAt} className={cx("shrink-0 text-[12.5px]", unread ? "text-fg" : "text-muted")} />}
           </span>
-          <span className="flex items-center gap-2"><SecondLine bot={bot} /></span>
+          <span className="flex items-center gap-2"><SecondLine bot={bot} offline={offline} /></span>
         </span>
       </Link>
       {asks && <AnswerButton bot={bot} goal={asks} className="mr-2.5 md:mb-2.5 md:ml-16 md:self-start" />}

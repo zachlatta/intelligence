@@ -14,6 +14,7 @@ import (
 	"log"
 	"net/http"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -277,6 +278,7 @@ type botsNextPreset struct {
 // botsNextBoot is what the shell gives the app to start from, in its #bots-next-data script.
 type botsNextBoot struct {
 	Version   string           `json:"version"`
+	Account   string           `json:"account,omitempty"` // signed-in account id, to scope the offline cache
 	Roster    botRoster        `json:"roster"`
 	Needs     needsYou         `json:"needs"`
 	Presets   []botsNextPreset `json:"presets"`
@@ -344,7 +346,7 @@ func (a *app) botsNextPage(v viewer) http.HandlerFunc {
 			fail(err)
 			return
 		}
-		boot := botsNextBoot{Version: a.cfg.Version, Roster: roster, Needs: needs, Dictation: dictationPath(a.cfg), PingMs: defaultSSEInterval.Milliseconds()}
+		boot := botsNextBoot{Version: a.cfg.Version, Account: strconv.FormatInt(v.acct.ID, 10), Roster: roster, Needs: needs, Dictation: dictationPath(a.cfg), PingMs: defaultSSEInterval.Milliseconds()}
 		if a.sseKeepalive > 0 {
 			boot.PingMs = a.sseKeepalive.Milliseconds()
 		}

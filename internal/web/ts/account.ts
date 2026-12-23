@@ -1,6 +1,7 @@
 // Login, signup, and account settings pages (/login, /account).
 
 import { wireClientGatewayTokens } from "./lib/gatewaytokens";
+import { clearOfflineData } from "./lib/offline_clear";
 import { wireHostArchiveButtons } from "./lib/hostarchive";
 import { wireSQLTokens } from "./lib/sqltokens";
 
@@ -198,7 +199,8 @@ if (mcpCreate && mcpSecret && mcpValue && mcpOut && mcpTokens && mcpUrl) {
   }
 
   document.getElementById("sign-out")?.addEventListener("click", () => {
-    void send("DELETE", "/api/session", null, null, () => {
+    void send("DELETE", "/api/session", null, null, async () => {
+      await clearOfflineData();
       location.href = "/login";
     });
   });

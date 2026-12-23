@@ -167,6 +167,35 @@
     });
   }
 
+  // internal/web/ts/lib/offline_clear.ts
+  var SHELL_CACHE = "intelligence-shell-v1";
+  var OUTBOX_FILES_DB = "intelligence-outbox";
+  var CLEAR_PREFIXES = ["bots-next:cache:", "bots-next:out:", "bots-next:draft:"];
+  async function clearOfflineData() {
+    try {
+      const keys = Object.keys(localStorage).filter((k) => CLEAR_PREFIXES.some((p) => k.startsWith(p)));
+      for (const k of keys)
+        localStorage.removeItem(k);
+    } catch {}
+    const tasks = [];
+    if (typeof indexedDB !== "undefined") {
+      tasks.push(new Promise((resolve) => {
+        try {
+          const req = indexedDB.deleteDatabase(OUTBOX_FILES_DB);
+          req.onsuccess = () => resolve();
+          req.onerror = () => resolve();
+          req.onblocked = () => resolve();
+        } catch {
+          resolve();
+        }
+      }));
+    }
+    if (typeof caches !== "undefined") {
+      tasks.push(caches.delete(SHELL_CACHE).catch(() => {}));
+    }
+    await Promise.all(tasks);
+  }
+
   // internal/web/ts/lib/hostarchive.ts
   var archiveConfirm = (host) => "Archive " + host + "? It leaves Host monitoring, the machines page and the host pickers, and gets no new work, even if it reports again. Its key and history stay, and Unarchive brings it back.";
   async function setHostArchived(host, archived, out, reload = () => location.reload()) {
@@ -527,7 +556,8 @@
       }
     }
     document.getElementById("sign-out")?.addEventListener("click", () => {
-      send("DELETE", "/api/session", null, null, () => {
+      send("DELETE", "/api/session", null, null, async () => {
+        await clearOfflineData();
         location.href = "/login";
       });
     });

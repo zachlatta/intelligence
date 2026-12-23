@@ -1141,14 +1141,13 @@ def reconnecting(browser):
         control("say", thread=scout, text=f"Scout while away {round}")
         app.send(f"Written while offline {round}")
         mine = app.row(f"Written while offline {round}")
-        expect(mine.locator("[data-out=failed]")).to_be_visible()
+        expect(mine.locator("[data-out=waiting]")).to_be_visible()
         if round == 1:
             expect(app.chat.locator("[data-status]")).to_have_text("Reconnecting…")
         control("up")
         expect(app.row(f"Said while away {round}")).to_have_count(1, timeout=20000)
         expect(app.roster("scout").locator("[data-preview]")).to_have_text(f"Scout while away {round}")
-        mine.get_by_role("button", name="Retry").click()
-        expect(mine).to_have_attribute("data-kind", "message")
+        expect(mine).to_have_attribute("data-kind", "message", timeout=10000)
         turns.append(control("start", thread=chief))
         control("write", turn=turns[-1], text=f"Answer {round} begins")
         expect(app.row(f"Answer {round} begins")).to_have_count(1)
@@ -2482,6 +2481,143 @@ def needs(browser):
         expect(page.locator("[data-needs-none]")).to_have_text("Nothing needs you")
         control("sql", q=f"UPDATE bot_goals SET status = 'canceled' WHERE status NOT IN ('completed', 'canceled')")
         app.done()
+
+
+def offline(browser):
+    """Phone-sized (412x915) end-to-end test of offline outbox auto-retry, refusals, 12h expiry,
+    persisted attachments, Needs you filtering, and offline cached app opening."""
+    phone = {"viewport": {"width": 412, "height": 915}, "has_touch": True, "is_mobile": True}
+    app = App(browser, f"{ROOT}/chief", **phone)
+    expect(app.row("Question 40").or_(app.row("Answer 40"))).to_have_count(1)
+    # Wait for SW registration & install so offline shell assets are cached.
+    app.page.evaluate("() => navigator.serviceWorker?.ready")
+    eventually(lambda: app.page.evaluate("() => caches.match('/bots_next.js').then(Boolean)"), "shell assets cached")
+
+    # 1. Offline send: two messages show "Will send when you're back online", stay out of Needs you,
+    # and auto-send in order, exactly once, within 10s even while viewing another chat.
+    app.ctx.set_offline(True)
+    app.box.fill("First offline note")
+    app.box.press("Control+Enter")
+    app.box.fill("Second offline note")
+    app.box.press("Control+Enter")
+    for text in ["First offline note", "Second offline note"]:
+        expect(app.row(text).locator("[data-out=waiting]")).to_contain_text("Will send when you're back online")
+
+    # Go to roster: waiting messages must NOT appear in Needs you.
+    app.chat.get_by_role("button", name="Back to Bots").click()
+    expect(app.page.locator("li[data-need=unsent]")).to_have_count(0)
+
+    # Open another chat (Scout) while still offline, then reconnect.
+    app.open("scout")
+    expect(app.chat.locator("h1")).to_have_text("Scout")
+    began = time.time()
+    app.ctx.set_offline(False)
+
+    def both_in_order():
+        rows = sql("SELECT id, body FROM bot_messages WHERE body IN ('First offline note', 'Second offline note') ORDER BY id")
+        return rows if len(rows) == 2 else None
+
+    rows = eventually(both_in_order, "offline messages auto-sent while in another chat", seconds=10)
+    check(time.time() - began < 10, f"auto-send took {time.time() - began:.1f}s")
+    check([r[1] for r in rows] == ["First offline note", "Second offline note"], f"wrong order: {rows}")
+
+    # 2. Server restarting (503) is retried automatically within 10s.
+    app.chat.get_by_role("button", name="Back to Bots").click()
+    app.page.locator("[data-hero] a").click()
+    control("posts", unavailable=1)
+    app.box.fill("Sent during restart")
+    app.box.press("Control+Enter")
+    restart_row = app.row("Sent during restart")
+    expect(restart_row.locator("[data-out=waiting]")).to_contain_text("Will send when you're back online")
+    expect(restart_row).to_have_attribute("data-kind", "message", timeout=10000)
+    check(int(sql("SELECT count(*) FROM bot_messages WHERE body = 'Sent during restart'")[0][0]) == 1, "restart message sent more than once")
+
+    # 3. Server-refused (400) is NOT auto-retried, shows Retry/Edit/Discard, and appears in Needs you.
+    control("posts", refuse=1)
+    app.box.fill("Refused message")
+    app.box.press("Control+Enter")
+    refused = app.row("Refused message")
+    expect(refused.locator("[data-out=failed]")).to_contain_text("Not sent.")
+    expect(refused.get_by_role("button", name="Retry")).to_be_visible()
+    expect(refused.get_by_role("button", name="Edit")).to_be_visible()
+    expect(refused.get_by_role("button", name="Discard")).to_be_visible()
+    app.chat.get_by_role("button", name="Back to Bots").click()
+    expect(app.page.locator("li[data-need=unsent]")).to_have_count(1)
+    app.page.locator("[data-hero] a").click()
+    refused.get_by_role("button", name="Discard").click()
+    expect(refused).to_have_count(0)
+    control("posts")
+
+    # 4. Attached file persists across reload while offline and sends with the message once online.
+    app.ctx.set_offline(True)
+    app.chat.locator("input[type=file]").set_input_files([{"name": "lift.txt", "mimeType": "text/plain", "buffer": b"chairlift memo"}])
+    app.box.fill("With attachment offline")
+    app.box.press("Control+Enter")
+    att_row = app.row("With attachment offline")
+    expect(att_row.locator("[data-out=waiting]")).to_contain_text("Will send when you're back online")
+    app.ctx.set_offline(False)
+    app.page.reload()
+    app.page.evaluate("window.samePage = true")
+    expect(app.row("With attachment offline")).to_have_attribute("data-kind", "message", timeout=10000)
+    expect(app.row("With attachment offline").get_by_role("button", name="lift.txt")).to_be_visible()
+
+    # 5. Message older than 12 hours is NOT auto-sent on reload; it asks first and appears in Needs you.
+    chief_id = sql("SELECT id::text FROM bots WHERE slug = 'chief'")[0][0]
+    chief_th = main_thread("chief")
+    app.page.evaluate("""([botId, threadId]) => {
+        const old = new Date(Date.now() - 13 * 3600 * 1000).toISOString();
+        const tabKey = Object.keys(localStorage).find(k => k.startsWith('bots-next:out:'))?.split(':')[2] || 'stale-tab';
+        localStorage.setItem('bots-next:out:' + tabKey + ':old-msg-1', JSON.stringify({
+            clientId: 'old-msg-1', botId, threadId, text: 'Yesterday reminder', body: 'Yesterday reminder',
+            files: [], status: 'waiting', error: '', createdAt: old, serverId: 0
+        }));
+    }""", [chief_id, chief_th])
+    app.page.reload()
+    app.page.evaluate("window.samePage = true")
+    old_row = app.row("Yesterday reminder")
+    expect(old_row.locator("[data-out=failed]")).to_contain_text("Older than 12 hours")
+    expect(old_row.get_by_role("button", name="Retry")).to_be_visible()
+    check(int(sql("SELECT count(*) FROM bot_messages WHERE body = 'Yesterday reminder'")[0][0]) == 0, "12h+ message was auto-sent")
+    old_row.get_by_role("button", name="Discard").click()
+
+    # 6. Offline app open: opening /bots offline shows cached bot list and last-read chat within 1s,
+    # marked "Offline. Last updated ...", nothing looks live, and sign-out deletes the cached copy.
+    app.ctx.set_offline(True)
+    p2 = app.ctx.new_page()
+    t0 = time.time()
+    p2.goto(base + ROOT, wait_until="domcontentloaded")
+    banner = p2.locator("[data-roster] [data-offline-banner]")
+    expect(banner).to_be_visible(timeout=2000)
+    elapsed_s = time.time() - t0
+    check(elapsed_s < 2.0, f"offline open took {elapsed_s:.2f}s")
+    expect(banner).to_contain_text("Offline. Last updated ")
+    expect(p2.locator("[data-roster] li[data-bot=scout]")).to_be_visible()
+    expect(p2.locator("[data-roster] button[aria-label='New bot']")).to_be_disabled()
+    # Open Chief's cached chat offline
+    p2.locator("[data-hero] a").click()
+    chat_banner = p2.locator("section[data-shown] [data-offline-banner]")
+    expect(chat_banner).to_contain_text("Offline. Last updated ")
+    expect(p2.locator("section[data-shown] article").filter(has_text="Answer 40")).to_have_count(1)
+    expect(p2.locator("section[data-shown] button[aria-label='New chat']")).to_be_disabled()
+    expect(p2.locator("section[data-shown] button[aria-label='Bot settings']")).to_be_disabled()
+    check(p2.locator("section[data-shown] .breathe").count() == 0, "live breathing indicator shown offline")
+    p2.close()
+
+    # Sign out via /account deletes cached copy & shell cache.
+    app.ctx.set_offline(False)
+    p3 = app.ctx.new_page()
+    p3.goto(base + "/account", wait_until="domcontentloaded")
+    p3.locator("#sign-out").click()
+    p3.wait_for_url("**/login**")
+    leftover = p3.evaluate("() => Object.keys(localStorage).filter(k => k.startsWith('bots-next:cache:'))")
+    check(leftover == [], f"cache keys left after sign-out: {leftover}")
+    shell_left = p3.evaluate("() => caches.match('/bots_next.js').then(Boolean)")
+    check(not shell_left, "bots shell asset left after sign-out")
+    app.ctx.set_offline(True)
+    p3.goto(base + ROOT, wait_until="domcontentloaded")
+    check("could not reach the server" in p3.content(), "signed-out offline page did not fall back to plain offline message")
+    p3.close()
+    app.done()
 
 
 with sync_playwright() as p:

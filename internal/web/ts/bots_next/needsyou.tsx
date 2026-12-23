@@ -34,6 +34,7 @@ export function NeedsYou(): ReactNode {
   const needs = useApp((s) => s.needs);
   const outbox = useApp((s) => s.outbox);
   const settled = useApp((s) => s.settled);
+  const offlineSnapshot = useApp((s) => s.offlineUpdated !== "");
   const now = Date.now(); // the roster renders again each minute
   const lists = useMemo(() => needLists(needs, outbox, settled, (id) => roster.find((b) => b.id === id)?.name ?? "a bot", Date.now()),
     [needs, outbox, settled, roster]);
@@ -76,6 +77,7 @@ export function NeedsYou(): ReactNode {
   const count = lists.recent.length;
   const olderCount = lists.olderCount - (lists.older.length - fold.older.length);
   if (!count && !lists.olderCount) {
+    if (offlineSnapshot) return null;
     return <p data-needs data-needs-none role="status" className="px-2.5 pb-2 text-[13px] text-muted">Nothing needs you</p>;
   }
   return (

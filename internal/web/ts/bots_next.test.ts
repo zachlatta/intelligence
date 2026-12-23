@@ -385,15 +385,17 @@ describe("the outbox", () => {
     await Promise.all(all);
   });
 
-  test("a reload keeps what was not sent, as failed; files not uploaded are asked for again", () => {
+  test("a reload keeps what was not sent, as waiting; files not uploaded are asked for again when lost", () => {
     const { box, storage, tab } = make(() => new Promise(() => {}));
     void box.send("b", "th-1", "words");
     void box.send("b", "th-2", "with a file", [{ name: "a.png", isImage: true, reference: "", upload: () => new Promise(() => {}) }]);
     tab.hidden();
     const again = make(() => new Promise(() => {}), storage).box;
-    expect(again.all().map((m) => [m.text, m.status, Boolean(m.lostFiles)])).toEqual([["words", "failed", false], ["with a file", "failed", true]]);
+    expect(again.all().map((m) => [m.text, m.status, Boolean(m.lostFiles)])).toEqual([["words", "waiting", false], ["with a file", "failed", true]]);
     again.keepBots(new Set(["other"]));
     expect(again.all()).toEqual([]);
+    box.close();
+    again.close();
   });
 
   test("files are uploaded once, and their references go under the words", async () => {
@@ -488,10 +490,12 @@ describe("two tabs of one browser", () => {
     await settle();
     const c = open(local, locks);
     await Promise.all([b.adopt(), c.adopt()]);
-    expect([...b.box.all(), ...c.box.all()].map((m) => [m.text, m.status, m.error])).toEqual([["on its way", "failed", "The page closed before it was sent."]]);
+    expect([...b.box.all(), ...c.box.all()].map((m) => [m.text, m.status])).toEqual([["on its way", "sending"]]);
     expect([b.drafts.get("th-1"), b.drafts.get("th-2")]).toEqual(["draft A", "own words"]);
     expect(c.drafts.get("th-2")).toBe("other A"); // not lost to B's own words there
     expect(c.drafts.get("th-1")).toBe("");
+    b.box.close();
+    c.box.close();
   });
 });
 

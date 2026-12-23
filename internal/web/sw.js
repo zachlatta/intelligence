@@ -1,8 +1,90 @@
-// Intelligence service worker: enables PWA installability and delivers Web Push notifications.
+// Intelligence service worker: enables PWA installability, delivers Web Push notifications, and
+// serves the static unauthenticated Bots shell when offline so cached chats can be read on-device.
 // Never caches authenticated HTML or API responses.
 
-self.addEventListener("install", () => {
+const SHELL_CACHE = "intelligence-shell-v1";
+const SHELL_ASSETS = [
+  "/ui.css",
+  "/bots_next.css",
+  "/bots_next.js",
+  "/nav.js",
+  "/localtime.js",
+  "/pwa.js",
+  "/icon.svg",
+];
+
+// Minimal unauthenticated Bots shell used only when the server is unreachable. It contains no user
+// data; bots_next.js reads the account's device-cached chats from localStorage (cleared on sign-out).
+const OFFLINE_BOTS_SHELL = `<!doctype html>
+<html lang="en" class="bots-next">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#070809" media="(prefers-color-scheme: dark)">
+<title>Bots · Intelligence</title>
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/ui.css">
+<link rel="stylesheet" href="/bots_next.css">
+<script src="/localtime.js" defer></script>
+<script src="/bots_next.js" defer></script>
+</head>
+<body class="bots-next-body" data-quiet-whatsnew>
+<div id="bots-next" data-offline-shell="1"></div>
+</body>
+</html>`;
+
+function isBotsPath(pathname) {
+  return pathname === "/bots" || pathname.startsWith("/bots/");
+}
+
+function isShellAsset(url) {
+  try {
+    const u = new URL(url, self.location.origin);
+    return u.origin === self.location.origin && SHELL_ASSETS.includes(u.pathname);
+  } catch {
+    return false;
+  }
+}
+
+function offlineFallback(url) {
+  const plain = () =>
+    new Response("Offline — Intelligence could not reach the server.", {
+      status: 503,
+      headers: { "Content-Type": "text/plain; charset=utf-8" },
+    });
+  if (typeof caches === "undefined") return Promise.resolve(plain());
+  let pathname = "";
+  try {
+    pathname = new URL(url, self.location.origin).pathname;
+  } catch {
+    return Promise.resolve(plain());
+  }
+  if (!isBotsPath(pathname)) return Promise.resolve(plain());
+  return caches
+    .match("/bots_next.js")
+    .then((hit) =>
+      hit
+        ? new Response(OFFLINE_BOTS_SHELL, {
+            status: 200,
+            headers: { "Content-Type": "text/html; charset=utf-8" },
+          })
+        : plain()
+    )
+    .catch(plain);
+}
+
+self.addEventListener("install", (e) => {
+  const ev = /** @type {any} */ (e);
   self.skipWaiting();
+  if (typeof caches !== "undefined" && ev && ev.waitUntil) {
+    ev.waitUntil(
+      caches
+        .open(SHELL_CACHE)
+        .then((c) => c.addAll(SHELL_ASSETS))
+        .catch(() => {})
+    );
+  }
 });
 
 // Navigation preload: the browser sends a page's request while this worker starts, rather than
@@ -14,17 +96,31 @@ self.addEventListener("activate", (event) => {
 });
 
 self.addEventListener("fetch", (event) => {
-  if (event.request.mode !== "navigate") return;
-  event.respondWith(
-    Promise.resolve(/** @type {any} */ (event).preloadResponse)
-      .then((preloaded) => preloaded || fetch(event.request))
-      .catch(() =>
-        new Response("Offline — Intelligence could not reach the server.", {
-          status: 503,
-          headers: { "Content-Type": "text/plain; charset=utf-8" },
+  const ev = /** @type {any} */ (event);
+  if (event.request.mode === "navigate") {
+    event.respondWith(
+      Promise.resolve(ev.preloadResponse)
+        .then((preloaded) => preloaded || fetch(event.request))
+        .catch(() => offlineFallback(ev.request.url))
+    );
+    return;
+  }
+  if (ev.request.method === "GET" && typeof caches !== "undefined" && isShellAsset(ev.request.url)) {
+    ev.respondWith(
+      fetch(ev.request)
+        .then((res) => {
+          if (res && res.ok) {
+            const copy = res.clone();
+            caches
+              .open(SHELL_CACHE)
+              .then((c) => c.put(ev.request, copy))
+              .catch(() => {});
+          }
+          return res;
         })
-      )
-  );
+        .catch(() => caches.match(ev.request))
+    );
+  }
 });
 
 // pushActions keeps a payload's buttons whose URL is a same-origin API route: each is

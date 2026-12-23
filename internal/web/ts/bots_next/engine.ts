@@ -19,9 +19,12 @@ import { sqlLiteral } from "../bots/logic";
 import { openSSEStream } from "../api/sse";
 import { followBotsBadge } from "../lib/navbadges";
 import { applyEvent, emptyThread, hasOlder, lastMessageId, openAt, threadCancelTarget, waitingHere, withOlder, type OutMessage, type ThreadState } from "./chatstate";
+import { uploadBlob } from "./attachments";
 import type { Need } from "./needs";
 import { browserStore, Drafts, ScrollPlaces, type Draft, type KeyValue } from "./memory";
-import { Outbox, type SendFile } from "./outbox";
+import { OfflineCache, type OfflineSnapshot } from "./offline_cache";
+import { Outbox, type OutboxFileStore, type SendFile } from "./outbox";
+import { indexedDBFileStore } from "./outbox_files";
 import { BASE, parseRoute, Router, type Route } from "./router";
 import { Store } from "./store";
 import { openLive, type Live } from "./stream";
@@ -62,6 +65,7 @@ export interface AppState {
   answering: Record<string, GoalRef>; // the goal picked for each thread's box to answer (answerTo)
   declined: Record<string, string>; // by thread, what was asked there (asks) when the reader chose not to answer
   offline: boolean; // the connection has been gone long enough to say so
+  offlineUpdated: string; // non-empty ISO time when viewing cached offline data (nothing looks live)
   toast: Toast | null;
 }
 
@@ -86,6 +90,8 @@ export interface EngineDeps {
   local?: KeyValue;
   session?: KeyValue;
   locks?: Locks;
+  fileStore?: OutboxFileStore;
+  offlineSnapshot?: OfflineSnapshot;
 }
 
 /** asks is what a thread's waiting goals ask: another question makes it another string. */
@@ -129,6 +135,8 @@ export class Engine {
 
   private readonly tab: Tab;
   private readonly bots: Set<string>; // the signed-in account's, when the page loaded
+  private readonly cache: OfflineCache;
+  private readonly accountId: string;
   private roster: Live | null = null;
   private chat: Chat | null = null;
   private linkedTo = 0; // the message the address names, once gone to
@@ -148,16 +156,24 @@ export class Engine {
     const local = deps.local ?? browserStore(() => localStorage);
     const session = deps.session ?? browserStore(() => sessionStorage);
     this.tab = new Tab(local, session, deps.locks);
+    this.cache = new OfflineCache(local);
+    this.accountId = deps.boot.account ?? deps.offlineSnapshot?.accountId ?? "";
     this.drafts = new Drafts(this.tab.entries<Draft>("draft"));
     this.places = new ScrollPlaces(session);
+    const fileStore = deps.fileStore ?? (deps.local ? undefined : indexedDBFileStore());
     this.outbox = new Outbox({
       stored: this.tab.entries<OutMessage>("out"),
       changed: (outbox) => this.store?.set({ outbox }),
       posted: (m) => this.expectEcho(m),
+      fileStore,
+      uploadFile: uploadBlob,
     });
     this.bots = new Set(deps.boot.roster.bots.map((b) => b.id));
     this.outbox.keepBots(this.bots);
     this.drafts.keepBots(this.bots);
+    if (!deps.offlineSnapshot && this.accountId) {
+      this.cache.saveRoster(this.accountId, deps.boot.roster.bots);
+    }
     this.router = new Router((_, popped) => this.routed(popped));
     this.store = new Store<AppState>({
       route: this.router.route,
@@ -166,13 +182,14 @@ export class Engine {
       needsAll: false,
       needsOlder: false,
       settled: {},
-      threads: {},
+      threads: deps.offlineSnapshot?.threads ?? {},
       threadLists: {},
       panes: [],
       outbox: this.outbox.all(),
       answering: {},
       declined: {},
-      offline: false,
+      offline: Boolean(deps.offlineSnapshot),
+      offlineUpdated: deps.offlineSnapshot?.savedAt ?? "",
       toast: null,
     });
   }
@@ -184,6 +201,7 @@ export class Engine {
       on: {
         roster: ({ bots }) => {
           this.store.set({ roster: bots });
+          if (this.accountId) this.cache.saveRoster(this.accountId, bots);
           this.badge();
           this.routed(); // the bot shown may be new here, renamed or archived
         },
@@ -198,11 +216,15 @@ export class Engine {
     });
     this.listen(document, "visibilitychange", () => this.awake());
     this.listen(window, "focus", () => this.markRead());
-    this.listen(window, "online", () => this.reconnect());
+    this.listen(window, "online", () => {
+      this.reconnect();
+      this.outbox.flush(true);
+    });
     this.listen(window, "pageshow", (e) => {
       if (!(e as PageTransitionEvent).persisted) return;
       this.tab.shown();
       this.reconnect();
+      this.outbox.flush(true);
     });
     this.listen(window, "pagehide", () => {
       this.places.save();
@@ -260,6 +282,7 @@ export class Engine {
     this.chat?.live.close();
     this.chat = null;
     this.router.close();
+    this.outbox.close();
     this.tab.close();
   }
 
@@ -366,6 +389,9 @@ export class Engine {
       next = this.opened(chat, next, true);
     }
     this.publish(threadId, next);
+    if (this.accountId && next.ready && (name === "ready" || name === "message")) {
+      this.cache.saveThread(this.accountId, botId, threadId, next);
+    }
     if (name === "ready") this.markRead();
     if (name === "message") {
       const m = data as BotSSEEventMap["message"];
@@ -479,7 +505,9 @@ export class Engine {
       this.lastBeat = Date.now();
       clearTimeout(this.offlineTimer);
       this.offlineTimer = undefined;
-      if (this.store.get().offline) this.store.set({ offline: false });
+      const s = this.store.get();
+      if (s.offline || s.offlineUpdated) this.store.set({ offline: false, offlineUpdated: "" });
+      this.outbox.flush(true);
       return;
     }
     this.offlineTimer ??= setTimeout(() => this.store.set({ offline: true }), OFFLINE_AFTER_MS);
@@ -495,6 +523,7 @@ export class Engine {
     }
     if (this.awayUntil === Infinity) this.awayUntil = Date.now() + WOKEN_MS;
     if (Date.now() - this.lastBeat > this.boot.pingMs * 2) this.reconnect();
+    this.outbox.flush();
     this.markRead();
   }
 
