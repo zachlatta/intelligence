@@ -670,7 +670,7 @@ describe("mcp review app", () => {
       const h = start((sql) => {
         expect(sql).toContain("mcp-app:signoff");
         expect(sql).toContain(`'${RUN}'`);
-        expect(sql).toContain(`a.id = ${ASK} `);
+        expect(sql).toContain(`nullif(${ASK}, 0)`);
         return sqlResult(row);
       }, ORIGIN, { toolInfo: { id: 7, tool: { name: "intelligence__show_signoff" } } });
       await settle();
@@ -935,11 +935,13 @@ describe("mcp review app", () => {
       expect(document.querySelector("[data-whole]")?.textContent).toContain("Updated prompt text.");
     });
 
-    test("M2: signoff decided distinguishes Signed off, Replied, and Canceled", async () => {
+    test("M2: signoff decided distinguishes Signed off (even if run later fails/cancels/finishes), Replied, and Canceled with own timestamps", async () => {
       for (const [over, want] of [
-        [{ status: "running", signoff_approved: true, decided_kind: "signoff_approved", decided_at: "2026-12-22T18:24:16Z" }, "Signed off: Deploy release"],
-        [{ status: "running", signoff_approved: false, decided_kind: "reply", decided_at: "2026-12-22T18:24:16Z" }, "Replied: Deploy release"],
-        [{ status: "canceled", signoff_approved: false, decided_kind: "cancel", decided_at: "2026-12-22T18:24:16Z" }, "Canceled: Deploy release"],
+        [{ status: "succeeded", approved_at: "2026-12-22T18:24:16Z", finished_at: "2026-12-22T19:00:00Z" }, "Signed off: Deploy release"],
+        [{ status: "failed", approved_at: "2026-12-22T18:24:16Z", finished_at: "2026-12-22T19:00:00Z" }, "Signed off: Deploy release"],
+        [{ status: "canceled", approved_at: "2026-12-22T18:24:16Z", canceled_at: "2026-12-22T19:00:00Z" }, "Signed off: Deploy release"],
+        [{ status: "running", replied_at: "2026-12-22T18:24:16Z" }, "Replied: Deploy release"],
+        [{ status: "canceled", canceled_at: "2026-12-22T18:24:16Z" }, "Canceled: Deploy release"],
       ] as const) {
         const h = start(() => sqlResult({
           id: RUN, title: "Deploy release", workflow_name: "Factory Task", step_title: "Sign-off",
@@ -949,6 +951,7 @@ describe("mcp review app", () => {
         h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: RUN, askEventId: 77, signoffURL: `${ORIGIN}/workflow-runs/${RUN}` } } });
         await settle();
         expect(visibleTextOutsideDetails()).toContain(want);
+        expect(document.querySelector(".decided-at")?.textContent?.trim()).not.toBe("");
         host?.deliver({ jsonrpc: "2.0", id: 999, method: "ui/resource-teardown", params: {} });
         await env?.cleanup();
         env = undefined;

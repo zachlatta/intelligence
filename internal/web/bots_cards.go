@@ -501,11 +501,21 @@ func (a *app) hydrateReviewTarget(r *http.Request, accountID int64, targetKind, 
 			if qerr != nil {
 				return nil, false
 			}
+			var askID int64
+			var storedMap map[string]any
+			if json.Unmarshal(stored, &storedMap) == nil {
+				if v, ok := storedMap["askEventId"].(float64); ok && v > 0 {
+					askID = int64(v)
+				}
+			}
+			if askID <= 0 {
+				_ = a.cfg.DB.QueryRow(r.Context(), `SELECT coalesce((SELECT id FROM workflow_run_events WHERE run_id = $1::uuid AND account_id = $2 AND kind = 'ask' ORDER BY id DESC LIMIT 1), 0)`, targetID, accountID).Scan(&askID)
+			}
 			b, _ := json.Marshal(map[string]any{
 				"id":            targetID,
 				"status":        status,
 				"needsDecision": false,
-				"askEventId":    0,
+				"askEventId":    askID,
 				"signoffURL":    requestOrigin(a.cfg, r) + "/workflow-runs/" + targetID,
 			})
 			return b, true

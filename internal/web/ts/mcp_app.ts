@@ -105,6 +105,7 @@ let embedFor = ""; // the proposal id the approval frame was mounted for; it sur
 let embedFrame: HTMLIFrameElement | null = null;
 let embedState: "idle" | "loading" | "ready" | "unavailable" = "idle";
 let embedTimer: ReturnType<typeof setTimeout> | undefined;
+let holdSizeUntilEmbedHeight = false; // M4: hold size-changed after clicking Read until embed reports its final height
 let currentTheme = "";
 let initialized = false; // the host answered ui/initialize; nothing but it is sent before
 let compactMode = false; // true when hosted inside Intelligence Bot Chat
@@ -395,9 +396,10 @@ const SIGNOFF_SQL = `SELECT /* mcp-app:signoff */ r.id, coalesce(nullif(r.task_s
           AND e.id > (SELECT coalesce(max(x.id), 0) FROM workflow_run_events x WHERE x.run_id = r.id AND x.to_step = r.step)
         ORDER BY e.id DESC LIMIT 1) AS ask_event_id,
        a.text AS ask_text, a.at AS asked_at,
-       EXISTS (SELECT 1 FROM workflow_run_events e WHERE e.run_id = r.id AND e.id > a.id AND e.kind = 'signoff_approved' AND e.step = a.step) AS signoff_approved,
-       (SELECT e.kind FROM workflow_run_events e WHERE e.run_id = r.id AND e.id > a.id AND e.kind IN ('signoff_approved', 'reply', 'cancel') ORDER BY (e.kind = 'signoff_approved') DESC, e.id ASC LIMIT 1) AS decided_kind,
-       (SELECT e.at FROM workflow_run_events e WHERE e.run_id = r.id AND e.id > a.id AND e.kind IN ('signoff_approved', 'reply', 'cancel') ORDER BY (e.kind = 'signoff_approved') DESC, e.id ASC LIMIT 1) AS decided_at,
+       (SELECT e.at FROM workflow_run_events e WHERE e.run_id = r.id AND e.id > a.id AND e.kind = 'signoff_approved' AND e.step = a.step ORDER BY e.id ASC LIMIT 1) AS approved_at,
+       (SELECT e.at FROM workflow_run_events e WHERE e.run_id = r.id AND e.id > a.id AND e.kind = 'reply' AND e.step = a.step ORDER BY e.id ASC LIMIT 1) AS replied_at,
+       (SELECT e.at FROM workflow_run_events e WHERE e.run_id = r.id AND e.id > a.id AND e.kind = 'cancel' ORDER BY e.id ASC LIMIT 1) AS canceled_at,
+       r.finished_at,
        (SELECT count(*) FROM workflow_run_secrets s WHERE s.run_id = r.id AND s.ask_event_id = a.id AND s.status = 'pending') AS secrets_pending,
        (SELECT jsonb_build_object('decision', sr.decision, 'reasons', sr.reasons, 'files', coalesce(jsonb_array_length(sr.files), 0))
           FROM signoff_reviews sr WHERE sr.run_id = r.id AND sr.step = a.step AND sr.created_at <= a.at
@@ -405,7 +407,7 @@ const SIGNOFF_SQL = `SELECT /* mcp-app:signoff */ r.id, coalesce(nullif(r.task_s
 FROM workflow_runs r
 LEFT JOIN workflows w ON w.id = r.workflow_id
 LEFT JOIN workflow_versions v ON v.workflow_id = r.workflow_id AND v.version = r.version
-LEFT JOIN workflow_run_events a ON a.id = $ASK AND a.run_id = r.id AND a.kind = 'ask'
+LEFT JOIN workflow_run_events a ON a.id = coalesce(nullif($ASK, 0), (SELECT e.id FROM workflow_run_events e WHERE e.run_id = r.id AND e.kind = 'ask' ORDER BY e.id DESC LIMIT 1)) AND a.run_id = r.id AND a.kind = 'ask'
 WHERE r.id = '$ID' LIMIT 1`;
 
 const PREFILL_SQL = `SELECT /* mcp-app:prefill */ id, target_kind, recommendation, note, summary, input, reply_text,
@@ -897,12 +899,13 @@ function onEmbedMessage(raw: unknown): void {
         embedFrame.contentWindow.postMessage({ type: "intelligence:embed-theme", theme: currentTheme }, window.origin === "null" ? "*" : EMBED_ORIGIN);
       }
       if (footEl) footEl.textContent = footText();
-      reportSize();
+      if (!holdSizeUntilEmbedHeight) reportSize();
       return;
     }
     case "intelligence:embed-height":
       if (embedFrame && typeof raw.height === "number" && Number.isFinite(raw.height) && raw.height > 0) {
         embedFrame.style.height = Math.min(1200, Math.max(40, Math.ceil(raw.height))) + "px";
+        holdSizeUntilEmbedHeight = false;
         reportSize();
       }
       return;
@@ -924,6 +927,7 @@ function onEmbedMessage(raw: unknown): void {
       void loadDetails().then(() => schedulePoll());
       return;
     case "intelligence:embed-unavailable":
+      holdSizeUntilEmbedHeight = false;
       clearEmbed(document.querySelector(".embed-slot"), "unavailable");
       if (footEl) footEl.textContent = footText();
       if (compactMode) render();
@@ -974,6 +978,7 @@ function syncEmbed(slot: Element, t: Target | null, allowEmbed = true): void {
   slot.replaceChildren(frame);
   embedTimer = setTimeout(() => {
     if (embedState === "loading") {
+      holdSizeUntilEmbedHeight = false;
       clearEmbed(slot, "unavailable");
       if (footEl) footEl.textContent = footText();
       if (compactMode) render();
@@ -1578,15 +1583,18 @@ function compactDecidedInfo(t: Target, d: Row, s: Row): { label: string; tone: T
   }
   if (t.kind === "signoff") {
     const st = str(s.status);
-    const kind = str(s.decided_kind || d.decided_kind);
-    const approved = s.signoff_approved === true || str(s.signoff_approved) === "true" || d.signoff_approved === true || str(d.signoff_approved) === "true" || kind === "signoff_approved";
-    const at = localShortTime(s.decided_at || d.decided_at);
-    if (st === "canceled") return { label: "Canceled", tone: "muted", at, canUndo: false, canRevoke: false };
-    if (st === "failed") return { label: "Failed", tone: "bad", at, canUndo: false, canRevoke: false };
-    if (approved) return { label: "Signed off", tone: "ok", at, canUndo: false, canRevoke: false };
-    if (kind === "reply") return { label: "Replied", tone: "info", at, canUndo: false, canRevoke: false };
-    if ((st === "waiting" || st === "parked_signoff") && str(s.ask_event_id)) return { label: "Asked again", tone: "info", at, canUndo: false, canRevoke: false };
-    return { label: "Answered", tone: "info", at, canUndo: false, canRevoke: false };
+    const approvedAt = str(s.approved_at || d.approved_at);
+    const repliedAt = str(s.replied_at || d.replied_at);
+    const canceledAt = str(s.canceled_at || d.canceled_at);
+    const finishedAt = str(s.finished_at || d.finished_at);
+    // M2: a recorded decision (Signed off or Replied) wins over the run's later status,
+    // and each label is paired strictly with its own event's timestamp.
+    if (approvedAt) return { label: "Signed off", tone: "ok", at: localShortTime(approvedAt), canUndo: false, canRevoke: false };
+    if (repliedAt) return { label: "Replied", tone: "info", at: localShortTime(repliedAt), canUndo: false, canRevoke: false };
+    if (st === "canceled") return { label: "Canceled", tone: "muted", at: localShortTime(canceledAt || finishedAt), canUndo: false, canRevoke: false };
+    if (st === "failed") return { label: "Failed", tone: "bad", at: localShortTime(finishedAt), canUndo: false, canRevoke: false };
+    if ((st === "waiting" || st === "parked_signoff") && str(s.ask_event_id)) return { label: "Asked again", tone: "info", at: "", canUndo: false, canRevoke: false };
+    return { label: "Answered", tone: "info", at: localShortTime(finishedAt), canUndo: false, canRevoke: false };
   }
   return { label: rawLabel, tone, at: "", canUndo: false, canRevoke: false };
 }
@@ -1930,6 +1938,7 @@ function renderCompact(shell: Element, body: Element, embedSlot: Element, detail
     readBtn.type = "button";
     readBtn.dataset.action = "read";
     readBtn.addEventListener("click", () => {
+      holdSizeUntilEmbedHeight = true;
       state.readOpened = true;
       render();
     });
@@ -1949,6 +1958,7 @@ function renderCompact(shell: Element, body: Element, embedSlot: Element, detail
     }
   }
 
+  if (embedState !== "loading") holdSizeUntilEmbedHeight = false;
   detailsSlot.replaceChildren(buildCompactDetails(t, d, s));
   chatSlot.replaceChildren();
   chatFor = "";
@@ -2251,7 +2261,7 @@ function pill(text: string, tone: Tone): HTMLElement {
 }
 
 function reportSize(): void {
-  if (!initialized) return;
+  if (!initialized || holdSizeUntilEmbedHeight) return;
   const height = Math.ceil(document.documentElement.getBoundingClientRect().height);
   if (height === lastHeight) return;
   lastHeight = height;

@@ -245,6 +245,19 @@ with sync_playwright() as p:
         check(cd.get_by_role("button", name="Approve").count() == 0, f"phone read-gate {label} showed Approve before Read")
         if shot_dir and label == "long_prompt":
             page.screenshot(path=str(shot_dir / "after-read-gate-closed-phone.png"))
+        if label == "long_prompt":
+            # M4: observe iframe height mutations when Read opens; must settle in at most 1 height change.
+            fr.evaluate("""el => {
+                window.__readHeights = [];
+                const initial = el.style.height;
+                window.__readObs = new MutationObserver(() => {
+                    const h = el.style.height;
+                    if (h && h !== initial && window.__readHeights[window.__readHeights.length - 1] !== h) {
+                        window.__readHeights.push(h);
+                    }
+                });
+                window.__readObs.observe(el, { attributes: true, attributeFilter: ['style'] });
+            }""")
         read_btn.click()
         cd.locator("[data-whole]").wait_for(timeout=10000)
         whole_text = cd.locator("[data-whole]").inner_text()
@@ -253,7 +266,10 @@ with sync_playwright() as p:
         check(not UUID_RE.search(whole_text), f"M8: phone read-gate {label} leaked UUID in Read box: {whole_text}")
         cd.frame_locator("iframe.embed-frame").get_by_role("button", name="Approve").wait_for(timeout=15000)
         if label == "long_prompt":
-            page.wait_for_timeout(250)
+            page.wait_for_timeout(350)
+            read_heights = page.evaluate("() => { window.__readObs?.disconnect(); return window.__readHeights || []; }")
+            check(len(read_heights) <= 1, f"M4: iframe jumped multiple times on Read: {read_heights}")
+            print(f"M4 Read height jumps: {len(read_heights)} ({read_heights})")
             # M4: opened text box should be ~40% of 915px viewport (~320-375px)
             wt_box = cd.locator("[data-whole-text]").bounding_box()
             check(wt_box is not None and 300 <= wt_box["height"] <= 385, f"M4: opened box height = {wt_box} (want ~320-375px on 915px phone)")
@@ -296,6 +312,27 @@ with sync_playwright() as p:
     cd_b.get_by_role("button", name="Open in Intelligence").wait_for(timeout=10000)
     print("M6: blocked embed fell back to Open in Intelligence")
     page_blocked.close()
+
+    # M2: real browser tests for sign-off decided states (approved+succeeded, approved+failed, approved+canceled, replied, canceled)
+    page.goto(f"{base_url}/bots/signoff-states-bot", wait_until="domcontentloaded")
+    expected_signoffs = [
+        (0, "Signed off: Approved then succeeded"),
+        (1, "Signed off: Approved then failed"),
+        (2, "Signed off: Approved then canceled"),
+        (3, "Replied: Replied without approving"),
+        (4, "Canceled: Canceled without approving"),
+    ]
+    for idx, want_text in expected_signoffs:
+        fr_s = page.locator("iframe.mcp-app-frame").nth(idx)
+        fr_s.wait_for(timeout=15000)
+        fr_s.scroll_into_view_if_needed()
+        cd_s = page.frame_locator("iframe.mcp-app-frame").nth(idx)
+        cd_s.locator(".decided-line").wait_for(timeout=15000)
+        line_text = cd_s.locator(".decided-line").inner_text()
+        at_text = cd_s.locator(".decided-at").inner_text().strip()
+        check(want_text in line_text, f"M2 case {idx}: expected {want_text!r} in {line_text!r}")
+        check(len(at_text) > 0, f"M2 case {idx}: missing local timestamp in {line_text!r}")
+        print(f"M2 case {idx}: {want_text} ({at_text}) ok")
 
     # Check /workflow-proposals still loads cleanly
     page.goto(f"{base_url}/workflow-proposals", wait_until="domcontentloaded")

@@ -807,6 +807,50 @@ func TestBotChatApprovalCardsBrowser(t *testing.T) {
 		}
 	}
 
+	// Seed signoff-states-bot for M2 browser tests (approved+advanced/succeeded, approved+failed,
+	// approved+canceled, replied-only, canceled-only).
+	soRec := call(t, h, http.MethodPost, "/api/bots", `{"slug":"signoff-states-bot","name":"Signoff States Bot","provider":"claude","model":"claude-opus-5-5","bgProvider":"claude","bgModel":"claude-haiku-5-5"}`, sameOriginFetch)
+	if soRec.Code != http.StatusCreated {
+		t.Fatalf("create signoff-states-bot = %d %s", soRec.Code, soRec.Body)
+	}
+	var soBot bot.Bot
+	decodeBotBody(t, soRec.Body.Bytes(), &soBot)
+	seedSignoffCase := func(title, status string, step int, events []string, idx int) {
+		var rID string
+		if err := d.Owner.QueryRow(t.Context(), `INSERT INTO workflow_runs (account_id, workflow_id, version, host, orchestrator_id, title, input, step, status, created_at, updated_at, finished_at)
+			VALUES ($1, $2::uuid, 1, 'host-1', 'ag-so', $3, 'Run input', $4, $5, now() - interval '2 hours', now() - interval '10 minutes', CASE WHEN $5 IN ('succeeded','failed','canceled') THEN now() - interval '10 minutes' END)
+			RETURNING id::text`, ts.acct.ID, wfResp.ID, title, step, status).Scan(&rID); err != nil {
+			t.Fatal(err)
+		}
+		var askEvID int64
+		for j, kind := range events {
+			var evID int64
+			if err := d.Owner.QueryRow(t.Context(), `INSERT INTO workflow_run_events (account_id, run_id, kind, step, text, at)
+				VALUES ($1, $2::uuid, $3, 0, $4, now() - ($5 * interval '15 minutes')) RETURNING id`,
+				ts.acct.ID, rID, kind, "event "+kind, len(events)-j+1).Scan(&evID); err != nil {
+				t.Fatal(err)
+			}
+			if kind == "ask" {
+				askEvID = evID
+			}
+		}
+		resJSON := fmt.Sprintf(`{"id":%q,"askEventId":%d,"signoffURL":%q}`, rID, askEvID, baseURL+"/workflow-runs/"+rID)
+		if _, err := d.Owner.Exec(t.Context(), `WITH m AS (
+				INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
+				VALUES ($1, $2, $3, 'bot', 'bot', 'seed', $4, now() - $5 * interval '1 minute') RETURNING *
+			)
+			INSERT INTO bot_mcp_app_invocations (account_id, bot_id, thread_id, message_id, server, resource_uri, tool_name, tool_result)
+			SELECT account_id, bot_id, thread_id, id, 'intelligence', 'ui://intelligence/review', 'show_signoff', $6::jsonb FROM m`,
+			ts.acct.ID, soBot.ID, soBot.DefaultThreadID, title, 10-idx, resJSON); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seedSignoffCase("Approved then succeeded", "succeeded", 1, []string{"ask", "reply", "signoff_approved"}, 0)
+	seedSignoffCase("Approved then failed", "failed", 1, []string{"ask", "reply", "signoff_approved"}, 1)
+	seedSignoffCase("Approved then canceled", "canceled", 0, []string{"ask", "reply", "signoff_approved", "cancel"}, 2)
+	seedSignoffCase("Replied without approving", "running", 0, []string{"ask", "reply"}, 3)
+	seedSignoffCase("Canceled without approving", "canceled", 0, []string{"ask", "cancel"}, 4)
+
 	args := []string{baseURL, "someone", testPassword, tokID, propID, schedID, runID, longPropResp.ID}
 	if shotDir := os.Getenv("APPROVAL_CARDS_SHOT_OUT"); shotDir != "" {
 		args = append(args, shotDir)
