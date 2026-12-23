@@ -1,7 +1,9 @@
 package web
 
 import (
+	"context"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strconv"
 	"strings"
@@ -419,5 +421,24 @@ func TestBotMessageReportsTheOwnersTimeZone(t *testing.T) {
 	code, r := sqlPost(t, h, q("SELECT time_zone, reported_at IS NOT NULL FROM owner_time_zones"))
 	if code != http.StatusOK || len(r.Rows) != 1 || r.Rows[0][0] != "Europe/Berlin" || r.Rows[0][1] != true {
 		t.Fatalf("owner_time_zones = %d %+v", code, r)
+	}
+}
+
+// A failed session lookup on /bots returns HTTP 500 with X-Intelligence-App: 1 so sw.js shows
+// the app's own error instead of treating it as a proxy outage.
+func TestBotsPageSessionLookupErrorSetsAppHeader(t *testing.T) {
+	t.Parallel()
+	h, _ := dbServer(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/bots", nil)
+	req.AddCookie(h.(*testServer).cookie)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("GET /bots with canceled context = %d %s, want 500", rec.Code, rec.Body)
+	}
+	if got := rec.Header().Get("X-Intelligence-App"); got != "1" {
+		t.Fatalf("X-Intelligence-App = %q, want %q", got, "1")
 	}
 }

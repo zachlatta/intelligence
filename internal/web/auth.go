@@ -86,6 +86,9 @@ func (a *app) viewerOf(r *http.Request) (viewer, error) {
 // page serves h to a signed-in browser, and sends any other to sign in, then back.
 func (a *app) page(h func(v viewer) http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		// Marks responses from the app itself (including 500s on failed session lookup) so sw.js
+		// distinguishes real app errors from reverse-proxy 404/5xx pages during deploys.
+		w.Header().Set("X-Intelligence-App", "1")
 		v, err := a.viewerOf(r)
 		if errors.Is(err, accounts.ErrNoSession) {
 			next := r.URL.Path
