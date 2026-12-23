@@ -4,7 +4,7 @@
 
 import type { OutboxFileStore, StoredOutboxFile } from "./outbox";
 
-export const OUTBOX_FILES_DB = "intelligence-outbox";
+const OUTBOX_FILES_DB = "intelligence-outbox";
 const STORE = "files";
 
 function openDB(): Promise<IDBDatabase | null> {
@@ -55,22 +55,5 @@ export function indexedDBFileStore(): OutboxFileStore {
     async drop(clientId: string): Promise<void> {
       await run("readwrite", (s) => s.delete(clientId));
     },
-    async clear(): Promise<void> {
-      await run("readwrite", (s) => s.clear());
-    },
   };
-}
-
-export function clearOutboxFilesDB(): Promise<void> {
-  if (typeof indexedDB === "undefined") return Promise.resolve();
-  return new Promise((resolve) => {
-    try {
-      const req = indexedDB.deleteDatabase(OUTBOX_FILES_DB);
-      req.onsuccess = () => resolve();
-      req.onerror = () => resolve();
-      req.onblocked = () => resolve();
-    } catch {
-      resolve();
-    }
-  });
 }

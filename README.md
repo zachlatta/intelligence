@@ -5883,12 +5883,22 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
     page, hidden, so going back to one is instant and its MCP Apps keep running; one stream follows
     the thread shown, and a chat shown again resumes after its last message.
     A bot is marked read only once the stream has said what was unread.
-  - A message shows on Enter as Sending, and is posted with a `clientMessageId`. One that fails
-    keeps its words with Retry, Edit and Discard, also over a reload; Retry sends the same id, so
-    it is never posted twice (`ts/bots_next/outbox.ts`). Each tab keeps its own drafts and unsent
+  - A message shows on Enter as Sending, and is posted with a `clientMessageId`, the same on every
+    try, so it is never posted twice (`ts/bots_next/outbox.ts`). One that fails for lack of a
+    connection, a timeout or a restarting server says Will send when you're back online, and goes
+    out by itself, in its thread's order, also after a reload (its files wait in IndexedDB,
+    `ts/bots_next/outbox_files.ts`). One the server refused, or that waited over 12 hours, keeps its
+    words with Retry, Edit and Discard, and is in Needs you. Each tab keeps its own drafts and unsent
     messages; a tab that opens takes over what closed ones left (`ts/bots_next/tabs.ts`).
   - It connects again by itself, at once when the page wakes or is back online, and says
     Reconnecting… only after four seconds.
+  - `/bots` opens without a connection: `sw.js` serves a static shell, and the app shows the bot
+    list and the last chats read from the browser's storage (`ts/bots_next/offline_cache.ts`),
+    marked Offline with when they were saved and with nothing shown as live. `sw.js` does so when
+    the server cannot be reached, when a proxy answers for it (a 5xx, or a 404 without the app's
+    `X-Intelligence-App` header), or, if a copy is saved, after 850 ms without an answer. The copy
+    is one account's, is dropped first when storage is full, and is deleted on sign-out or a 401
+    (`ts/lib/offline_clear.ts`); drafts and unsent messages stay.
   - Message and page HTML is only what the server rendered; a living page's comes in a `<template>`
     in its own address.
 - Its theme is darker and higher in contrast than the rest of Intelligence's, on the Bots pages

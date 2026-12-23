@@ -4,7 +4,8 @@
 // so an ended session does not destroy words the user wrote; another account signing in drops
 // other accounts' bots via keepBots.
 
-const SHELL_CACHE = "intelligence-shell-v1";
+/** SHELL_CACHE holds the offline Bots shell; sw.js, which cannot import, names it too. */
+export const SHELL_CACHE = "intelligence-shell-v1";
 const CACHE_PREFIX = "bots-next:cache:";
 const SIGNOUT_SENTINEL = "bots-next:signout-signal";
 const CHANNEL_NAME = "intelligence-offline";

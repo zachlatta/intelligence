@@ -44,7 +44,6 @@ function memoryFiles(): OutboxFileStore & { map: Map<string, StoredOutboxFile[]>
     save: async (id, files) => { map.set(id, files); },
     load: async (id) => map.get(id) ?? null,
     drop: async (id) => { map.delete(id); },
-    clear: async () => { map.clear(); },
   };
 }
 
@@ -320,7 +319,7 @@ describe("outbox auto-retry, ordering, refusals, 12h expiry, and attachments", (
     }]).catch(() => {});
     third.box.close();
     third.tab.hidden();
-    await emptyStore.clear(); // browser lost the files
+    emptyStore.map.clear(); // browser lost the files
 
     const fourth = make({
       storage: storage2,
@@ -489,7 +488,7 @@ describe("OfflineCache", () => {
     }
   });
 
-  test("M1 & M6: clearOfflineData preserves unsent messages & drafts and permanently disables caching in open tabs", async () => {
+  test("clearOfflineData preserves unsent messages & drafts and permanently disables caching in open tabs", async () => {
     const dom = installDom({ url: "https://intelligence.test/bots" });
     try {
       localStorage.setItem("bots-next:cache:meta", JSON.stringify({ accountId: "1", roster: [] }));
@@ -518,7 +517,7 @@ describe("OfflineCache", () => {
     }
   });
 
-  test("M3: flush with abortInFlight cancels a hung POST and resends immediately", async () => {
+  test("flush with abortInFlight cancels a hung POST and resends immediately", async () => {
     let calls = 0;
     const delivered: string[] = [];
     const tab = new Tab(memory(), memory(), browserLocks());
@@ -558,7 +557,7 @@ describe("OfflineCache", () => {
     box.close();
   });
 
-  test("M4: streamed SSE events while connected do not reset backoff or hammer failing 503 POSTs", async () => {
+  test("streamed SSE events while connected do not reset backoff or hammer failing 503 POSTs", async () => {
     const dom = installDom({ url: "https://intelligence.test/bots" });
     const realES = globalThis.EventSource;
     const realFetch = globalThis.fetch;
@@ -605,7 +604,7 @@ describe("OfflineCache", () => {
     }
   });
 
-  test("M8: Drafts evicts offline cache on full store, and warns once if still full", () => {
+  test("Drafts evicts offline cache on full store, and warns once if still full", () => {
     const data = new Map<string, string>();
     let cap = 200;
     const totalLen = (): number => [...data.values()].reduce((n, v) => n + v.length, 0);

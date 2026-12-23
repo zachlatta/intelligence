@@ -118,7 +118,7 @@ function pick(file: File): Picked {
     blob: file,
     reference: "",
     async upload() {
-      const { reference } = await uploadAttachment({ name, data: await base64(file) }, { redirectOnUnauthorized: false });
+      const { reference } = await uploadAttachment({ name, data: await base64(name, file) }, { redirectOnUnauthorized: false });
       const id = /[0-9a-f]{8}-[0-9a-f-]{27}/.exec(reference)?.[0];
       if (id && preview) previews.set(id, preview); // its message shows the same picture at once
       return reference;
@@ -128,14 +128,14 @@ function pick(file: File): Picked {
 
 /** uploadBlob uploads a stored file blob (e.g. restored from IndexedDB after reload). */
 export async function uploadBlob(f: { name: string; blob: Blob }): Promise<string> {
-  const { reference } = await uploadAttachment({ name: f.name, data: await base64(f.blob) }, { redirectOnUnauthorized: false });
+  const { reference } = await uploadAttachment({ name: f.name, data: await base64(f.name, f.blob) }, { redirectOnUnauthorized: false });
   return reference;
 }
 
-function base64(file: Blob): Promise<string> {
+function base64(name: string, file: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
-    reader.onerror = () => reject(new Error(`Could not read attached file.`));
+    reader.onerror = () => reject(new Error(`Could not read ${name}.`));
     reader.onload = () => resolve(String(reader.result).split(",")[1] ?? "");
     reader.readAsDataURL(file);
   });

@@ -29,7 +29,6 @@ export interface OutboxFileStore {
   save(clientId: string, files: StoredOutboxFile[]): Promise<void>;
   load(clientId: string): Promise<StoredOutboxFile[] | null>;
   drop(clientId: string): Promise<void>;
-  clear(): Promise<void>;
 }
 
 export interface OutboxDeps {

@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { OFFLINE_COPY_MARKER, SHELL_ASSETS } from "./bots_next/offline_cache.ts";
+import { SHELL_CACHE } from "./lib/offline_clear.ts";
 
 // The service worker answers every navigation, so a page's request waits for the worker to start
 // unless navigation preload sends it at once. Production pages took milliseconds on the server
@@ -85,6 +87,13 @@ async function navigate(w: ReturnType<typeof loadWorker>, preloadResponse: Promi
 }
 
 describe("service worker navigations", () => {
+  test("it names the shell cache, its assets and the copy marker as the app does", () => {
+    const src = readFileSync(fileURLToPath(new URL("../sw.js", import.meta.url)), "utf8");
+    const cache = new Function("self", `${src}; return { SHELL_CACHE, SHELL_ASSETS };`)({ addEventListener: () => {} });
+    expect(cache).toEqual({ SHELL_CACHE, SHELL_ASSETS });
+    expect(src).toContain(`caches.match("${OFFLINE_COPY_MARKER}")`);
+  });
+
   test("activation turns navigation preload on", async () => {
     const w = loadWorker();
     await activate(w);

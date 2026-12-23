@@ -74,10 +74,9 @@ function plainOfflineResponse() {
   });
 }
 
-function botsPathOf(url) {
+function isBotsURL(url) {
   try {
-    const pathname = new URL(url, self.location.origin).pathname;
-    return isBotsPath(pathname);
+    return isBotsPath(new URL(url, self.location.origin).pathname);
   } catch {
     return false;
   }
@@ -85,7 +84,7 @@ function botsPathOf(url) {
 
 function navigateBotsWithFallback(event, ev) {
   const network = Promise.resolve(ev.preloadResponse).then((preloaded) => preloaded || fetch(event.request));
-  if (typeof caches === "undefined" || !botsPathOf(ev.request.url)) {
+  if (typeof caches === "undefined" || !isBotsURL(ev.request.url)) {
     return network.catch(plainOfflineResponse);
   }
   return Promise.all([caches.match("/bots_next.js"), caches.match("/__offline_has_copy")])
@@ -165,8 +164,7 @@ function pushActions(raw) {
 // what is on it, and says whether it did. A window's url may be where it was loaded, not where it
 // has gone to since, so it cannot be asked of the browser.
 function goneTo(client, path) {
-  const isBots = (p) => /^\/bots(\/|$)/.test(p);
-  if (!isBots(path.split(/[?#]/)[0]) || !isBots(new URL(client.url).pathname) || !client.postMessage) return Promise.resolve(false);
+  if (!isBotsPath(path.split(/[?#]/)[0]) || !isBotsPath(new URL(client.url).pathname) || !client.postMessage) return Promise.resolve(false);
   return new Promise((resolve) => {
     const channel = new MessageChannel();
     channel.port1.onmessage = () => resolve(true);

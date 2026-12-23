@@ -3,6 +3,7 @@
 // Everything saved here is stripped of live/running state so nothing looks live when offline.
 
 import type { BotRosterRow } from "../api/types.gen";
+import { SHELL_CACHE } from "../lib/offline_clear";
 import type { ThreadState } from "./chatstate";
 import type { KeyValue } from "./memory";
 
@@ -12,8 +13,8 @@ const DEFAULT_MAX_BYTES = 1_500_000;
 const DEFAULT_MAX_THREADS = 15;
 const MAX_CACHED_MESSAGES = 100;
 const DEFAULT_DEBOUNCE_MS = 2500;
-const SHELL_CACHE = "intelligence-shell-v1";
-const SHELL_ASSETS = ["/ui.css", "/bots_next.css", "/bots_next.js", "/localtime.js"];
+// sw.js, which cannot import, names these two as well (sw.test.ts compares them)
+export const SHELL_ASSETS = ["/ui.css", "/bots_next.css", "/bots_next.js", "/localtime.js"];
 export const OFFLINE_COPY_MARKER = "/__offline_has_copy";
 
 export function setOfflineCopyMarker(hasCopy: boolean): void {

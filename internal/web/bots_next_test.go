@@ -310,6 +310,9 @@ func TestBotsNextPages(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("%s = %d %s", path, rec.Code, rec.Body)
 		}
+		if rec.Header().Get("X-Intelligence-App") == "" {
+			t.Errorf("%s: no X-Intelligence-App, so sw.js cannot tell it from a proxy's answer", path)
+		}
 		body := rec.Body.String()
 		for _, want := range []string{
 			`<div id="bots-next"`, `src="/bots_next.js"`, `href="/bots_next.css"`, `id="bots-next-data"`, `viewport-fit=cover`,
@@ -342,6 +345,11 @@ func TestBotsNextPages(t *testing.T) {
 	for _, path := range []string{"/bots/nobody", "/bots/gone", "/bots/chief/pages/missing", "/bots/chief/pages/..%2fSOUL", "/bots/chief?thread=not-a-uuid", "/bots.js", "/bots-classic"} {
 		if rec := get(t, h, path, nil); rec.Code != http.StatusNotFound {
 			t.Errorf("%s = %d, want 404", path, rec.Code)
+		}
+	}
+	for _, path := range []string{"/bots/nobody", "/bots/chief/pages/missing"} {
+		if get(t, h, path, nil).Header().Get("X-Intelligence-App") == "" {
+			t.Errorf("%s: its 404 has no X-Intelligence-App, so sw.js would show the offline copy", path)
 		}
 	}
 	if rec := call(t, anon(h), http.MethodGet, "/bots/chief?thread=x", "", nil); rec.Code != http.StatusSeeOther || !strings.Contains(rec.Header().Get("Location"), "bots") {

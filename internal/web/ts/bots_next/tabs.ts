@@ -6,6 +6,7 @@
 // leaves alone, from what a closed one left behind, which it takes over (adopt).
 
 import type { KeyValue } from "./memory";
+import { setOfflineCopyMarker } from "./offline_cache";
 
 /** Entries are one kind of thing a tab keeps, each under a key of its own. */
 export interface Entries<T> {
@@ -57,9 +58,7 @@ export class Tab {
         const cached = this.local.keys("cache:");
         if (!cached.length) return false;
         for (const k of cached) this.local.write(k, null);
-        if (typeof caches !== "undefined") {
-          void caches.open("intelligence-shell-v1").then((c) => c.delete("/__offline_has_copy")).catch(() => {});
-        }
+        setOfflineCopyMarker(false);
         return this.local.write(mine + key, value) !== false;
       },
     };
