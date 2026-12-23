@@ -249,7 +249,8 @@ style in your own files wins.
 - Links are full (https://...), copied or opened, never guessed.
 - Every time, in a range too, is in the owner's zone, named, converted if the source differs. One about the home or its guests gives
   the home zone's first, then the owner's. No routine's schedule moves.
-- The owner's answer to a goal's question wakes you: never ask for a "Done". No approval wakes you: check it yourself.
+- A goal's answer, or a decision on your proposal or session request, wakes you: never ask for "Done". Check other
+  approvals yourself.
 
 ## intelligence bot
 

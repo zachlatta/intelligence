@@ -5500,8 +5500,9 @@ turn settling asks for the next as soon as it is due:
   messages to bots and guest or business messages keep their own rules, and a style in the bot's own files
   wins): the answer first, then one ask at most, never at the end; under 60 words for a simple question and about 80
   for the rest, longer only for a draft, a list or what must be said (its mistakes, what is unsafe or broken, what
-  waits on the owner); plain words, full links, times in the owner's zone, and that a goal's answer wakes the bot by itself, so
-  it never asks for a "Done" (no approval wakes one). These shared rules are no
+  waits on the owner); plain words, full links, times in the owner's zone, and that a goal's answer, or a decision on
+  the bot's own proposal or session request, wakes it by itself (Askers hear the decision, below), so it never asks for a
+  "Done" (other approvals it checks itself). These shared rules are no
   longer than they were before that section (`TestSharedRulesDoNotGrow`): add a rule by cutting another.
   Every turn, a continuing one too, starts with the time where the owner is, by its zone's name: the zone
   their phone or browser last reported when they sent a bot a message (`owner_time_zones`). When the home
