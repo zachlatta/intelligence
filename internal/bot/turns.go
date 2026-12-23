@@ -477,6 +477,10 @@ func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, 
 			return err
 		}
 		isUrgent := urgency == UrgencyUrgent
+		sent := t.NotifyCount // without the emergency one, which takes nothing from the others
+		if emergencyNotified {
+			sent--
+		}
 		switch {
 		case isEmergency && emergencyNotified:
 			return &Error{Status: 429, Msg: "a turn sends at most 1 emergency notice"}
@@ -484,9 +488,9 @@ func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, 
 			// An emergency notice is never blocked by ordinary or urgent notices already sent in this turn.
 		case isUrgent && urgentNotified:
 			return &Error{Status: 429, Msg: "a turn sends at most 1 urgent notice"}
-		case !isUrgent && t.NotifyCount >= notifyLimitPerRun && urgentNotified:
+		case !isUrgent && sent >= notifyLimitPerRun && urgentNotified:
 			return &Error{Status: 429, Msg: "a turn already sent an urgent notice"}
-		case !isUrgent && t.NotifyCount >= notifyLimitPerRun:
+		case !isUrgent && sent >= notifyLimitPerRun:
 			return &Error{Status: 429, Msg: "a turn sends at most 1 ordinary notice (an urgent notice is still allowed)"}
 		}
 		// Record that this turn asked the owner even if policy or quiet hours hold the push back,

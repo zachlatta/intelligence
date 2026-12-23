@@ -21,6 +21,9 @@ WHERE e.conversation_id = 'bot-' || m.bot_id::text
   AND m.account_id = e.account_id
   AND m.id = substring(e.url FROM '[?&]message=([0-9]{1,18})(?:&|$)')::bigint;
 
+-- The view looks up each notice's turn's messages, on every connect of a phone and every notice.
+CREATE INDEX bot_messages_bot_turn ON bot_messages (turn_id) WHERE role = 'bot' AND turn_id IS NOT NULL;
+
 CREATE VIEW notification_event_reads WITH (security_invoker = true) AS
 SELECT e.id AS event_id,
        e.account_id,

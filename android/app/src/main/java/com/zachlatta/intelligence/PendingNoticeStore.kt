@@ -94,8 +94,11 @@ class PendingNoticeStore(private val kv: KeyValueStore) {
             }
         }
         list.add(notice)
-        val trimmed = if (list.size > MAX_PENDING) list.takeLast(MAX_PENDING) else list
-        writeNotices(trimmed)
+        // Over the limit the oldest go, but one that still has to sound in the morning goes last.
+        while (list.size > MAX_PENDING) {
+            list.removeAt(list.indexOfFirst { !it.awaitingMorningAlarm }.coerceAtLeast(0))
+        }
+        writeNotices(list)
     }
 
     @Synchronized

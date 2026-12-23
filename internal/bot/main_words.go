@@ -124,7 +124,7 @@ func loadOtherSide(ctx context.Context, tx pgx.Tx, b Bot, t Turn, lane string, w
 				return o, err
 			}
 		}
-		if o.Decisions, err = openDecisionTx(ctx, tx, b); err != nil {
+		if o.Decisions, err = openDecisionsTx(ctx, tx, b); err != nil {
 			return o, err
 		}
 		o.Work, o.WorkMore, err = backgroundWorkTx(ctx, tx, b, since)
@@ -218,16 +218,18 @@ func ownDecisionsTx(ctx context.Context, tx pgx.Tx, b Bot, now time.Time) ([]own
 	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (ownerPost, error) { return scanPost(r) })
 }
 
-// openDecisionTx is the decision open in b's main chat, if one is.
-func openDecisionTx(ctx context.Context, tx pgx.Tx, b Bot) ([]ownerPost, error) {
-	p, err := scanPost(tx.QueryRow(ctx, `SELECT `+postColumns+` FROM bot_owner_posts WHERE bot_id = $1 AND reason = 'decision' AND status = 'posted'`, b.ID))
-	if errors.Is(err, ErrNotFound) {
-		return nil, nil
+// openDecisionsTx is what is open to decide in b's main chat: at most one decision, and any emergency
+// ones, which wait for no other and come first.
+func openDecisionsTx(ctx context.Context, tx pgx.Tx, b Bot) ([]ownerPost, error) {
+	rows, err := tx.Query(ctx, `SELECT `+postColumns+` FROM bot_owner_posts WHERE bot_id = $1 AND reason = 'decision' AND status = 'posted'
+		ORDER BY urgency = 'emergency' DESC, created_at DESC LIMIT $2`, b.ID, openPostsMost)
+	if err != nil {
+		return nil, err
 	}
-	return []ownerPost{p}, err
+	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (ownerPost, error) { return scanPost(r) })
 }
 
-// writeOpenDecision tells the main chat's turn of the decision open there: the owner may answer it in words
+// writeOpenDecision tells the main chat's turn of each decision open there: the owner may answer it in words
 // of their own, naming no post, and only the bot can tell.
 func (o otherSide) writeOpenDecision(b *strings.Builder) {
 	for _, p := range o.Decisions {

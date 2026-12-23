@@ -22,7 +22,7 @@ test("Save settings and Create bot wait for the models: a form without its model
   globalThis.fetch = (async (_url: string, init: RequestInit) => {
     const { query } = JSON.parse(String(init.body)) as { query: string };
     if (query === MODELS_QUERY) await slow;
-    const rows = query.includes("bot_model_groups") && !query.includes("WHERE") ? [["g1", "Main group"]] : [[...text, false, false, false]];
+    const rows = query.includes("bot_model_groups") && !query.includes("WHERE") ? [["g1", "Main group"]] : [[...text, false, false, false, false, true]];
     return new Response(JSON.stringify({ columns: [], rows }), { status: 200, headers: { "Content-Type": "application/json" } });
   }) as unknown as typeof fetch;
   const bot = { id: "b1", slug: "fern", name: "Fern", status: "active", archived: false, defaultThreadId: "th-1" } as BotRosterRow;
@@ -41,6 +41,8 @@ test("Save settings and Create bot wait for the models: a form without its model
   await refresh();
   await settle();
   expect([send(), host.querySelectorAll("[name=model]").length]).toEqual([[false, false], 2]);
+  // Settings shows what the bot has, or saving anything else would change it.
+  expect(["ownerMain", "legacyPrompt", "allowEmergencyNotices"].map((n) => host.querySelector<HTMLInputElement>(`[name=${n}]`)?.checked)).toEqual([false, false, true]);
   flushSync(() => root.unmount());
   globalThis.fetch = realFetch;
   await dom.cleanup();

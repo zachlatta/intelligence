@@ -163,6 +163,12 @@ describe("logic", () => {
     expect(matchesRosterFilter("Ops Monitor ops Watches hosts", "travel")).toBe(false);
   });
 
+  test("only a checked box allows emergency notices", () => {
+    has(botPatch(form({ allowEmergencyNotices: true })), { allowEmergencyNotices: true });
+    has(botPatch(form({ allowEmergencyNotices: false })), { allowEmergencyNotices: false });
+    has(botSpec(form()), { allowEmergencyNotices: false });
+  });
+
   test("botPatch includes primary when toggled in Settings", () => {
     has(botPatch(form({ primary: true })), { primary: true });
     has(botPatch(form({ primary: false })), { primary: false });

@@ -140,7 +140,7 @@ class IntelligenceAppTest {
     }
 
     @Test
-    fun urgentAndEmergencyNoticesUseDedicatedChannelsAndNormalNeverCan() {
+    fun onlyUrgentAndEmergencyNoticesAreAboveNormalAndEachLevelHasItsOwnNotification() {
         val normal = NotificationEvent(
             id = 10, kind = "bot_reply", conversationId = "bot-1",
             conversationTitle = "Chief", title = "Chief", body = "Done",
@@ -149,20 +149,11 @@ class IntelligenceAppTest {
         val urgent = normal.copy(id = 11, kind = "bot_alert", title = "Chief: Server down", urgency = "urgent")
         val emergency = urgent.copy(id = 12, title = "Chief: Guest locked out", alertLevel = "emergency")
 
-        assertFalse(ConversationNotifier.isUrgent(normal))
-        assertTrue(ConversationNotifier.isUrgent(urgent))
-        assertTrue(ConversationNotifier.isUrgent(emergency))
-
-        // Channel isolation: normal, low, empty, and unknown levels can NEVER use urgent/emergency channels.
+        assertEquals(AlertLevel.URGENT, QuietWindow.classify(urgent))
+        assertEquals(AlertLevel.EMERGENCY, QuietWindow.classify(emergency))
         for (u in listOf("normal", "low", "", "high", "critical", "alarm")) {
-            val ev = normal.copy(urgency = u, alertLevel = "")
-            assertEquals("urgency=$u day", ConversationNotifier.CHANNEL_CONVERSATIONS, ConversationNotifier.channelFor(ev, quiet = false))
-            assertEquals("urgency=$u night", ConversationNotifier.CHANNEL_CONVERSATIONS, ConversationNotifier.channelFor(ev, quiet = true))
+            assertEquals("urgency=$u", AlertLevel.NORMAL, QuietWindow.classify(normal.copy(urgency = u)))
         }
-        assertEquals(ConversationNotifier.CHANNEL_URGENT_ALARM, ConversationNotifier.channelFor(urgent, quiet = false))
-        assertEquals(ConversationNotifier.CHANNEL_URGENT_SILENT, ConversationNotifier.channelFor(urgent, quiet = true))
-        assertEquals(ConversationNotifier.CHANNEL_EMERGENCY_ALARM, ConversationNotifier.channelFor(emergency, quiet = false))
-        assertEquals(ConversationNotifier.CHANNEL_EMERGENCY_ALARM, ConversationNotifier.channelFor(emergency, quiet = true))
 
         val idNormal = ConversationNotifier.notificationIdFor("bot-1", AlertLevel.NORMAL)
         val idUrgent = ConversationNotifier.notificationIdFor("bot-1", AlertLevel.URGENT)

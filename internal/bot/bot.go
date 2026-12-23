@@ -957,7 +957,7 @@ func steerTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, thread string
 		if o.Posts, o.PostsMore, err = unseenPostsTx(ctx, tx, b, *seen, turn); err != nil {
 			return "", "", err
 		}
-		if o.Decisions, err = openDecisionTx(ctx, tx, b); err != nil {
+		if o.Decisions, err = openDecisionsTx(ctx, tx, b); err != nil {
 			return "", "", err
 		}
 		var also strings.Builder

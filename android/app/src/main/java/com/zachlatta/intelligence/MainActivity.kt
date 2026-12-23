@@ -10,7 +10,6 @@ import android.webkit.WebView
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
-import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 
 class MainActivity : AppCompatActivity() {
@@ -184,25 +183,17 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Handles a notification button's tap (Retry): clears the notice, POSTs the button's route with
-     * the session cookie off the main thread, then loads the page it names (the new run) or the
-     * notice's page. Returns false when [intent] is not a button tap. The tap is handled once: the
-     * intent loses its action URL, so a recreated activity does not retry again.
+     * Handles a notification button's tap (Retry): POSTs the button's route with the session cookie
+     * off the main thread, then loads the page it names (the new run) or the notice's page. The
+     * notice itself is already cleared, as for any tap ([handleOpenedNotification]). Returns false
+     * when [intent] is not a button tap. The tap is handled once: the intent loses its action URL, so
+     * a recreated activity does not retry again.
      */
     private fun performNotificationButton(server: String, intent: Intent?): Boolean {
         if (intent?.action != ACTION_NOTIFICATION_BUTTON) return false
         val actionUrl = intent.getStringExtra(EXTRA_ACTION_URL) ?: return false
         intent.removeExtra(EXTRA_ACTION_URL)
         val fallback = intent.getStringExtra(EXTRA_TARGET_URL)
-        val notificationId = intent.getIntExtra(EXTRA_NOTIFICATION_ID, -1)
-        if (notificationId >= 0) {
-            AlertRuntime.coordinator(this).onNotificationOpened(
-                conversationId = intent.getStringExtra(EXTRA_CONVERSATION_ID),
-                notificationId = notificationId,
-                eventIds = intent.getLongArrayExtra(EXTRA_EVENT_IDS)?.toSet().orEmpty(),
-            )
-            NotificationManagerCompat.from(this).cancel(notificationId)
-        }
         val cookie = CookieManager.getInstance().getCookie(server).orEmpty()
         Thread {
             val page = NotificationActions.perform(server, actionUrl, cookie, fallback)
@@ -213,6 +204,7 @@ class MainActivity : AppCompatActivity() {
         return true
     }
 
+    /** Clears the notice whose tap, or whose button's tap, opened the app, and stops its alarm. */
     private fun handleOpenedNotification(intent: Intent?) {
         if (intent == null) return
         val notifId = intent.getIntExtra(EXTRA_NOTIFICATION_ID, -1)

@@ -55,26 +55,6 @@ class ConversationNotifier(private val context: Context) : NotificationSink {
             }
         }
 
-        fun notificationIdFor(conversationId: String, urgent: Boolean): Int =
-            notificationIdFor(conversationId, if (urgent) AlertLevel.URGENT else AlertLevel.NORMAL)
-
-        fun alertLevelFor(event: NotificationEvent): AlertLevel = QuietWindow.classify(event)
-
-        fun isUrgent(event: NotificationEvent): Boolean =
-            alertLevelFor(event) != AlertLevel.NORMAL
-
-        /**
-         * Returns the channel ID for [event]. Only [AlertLevel.URGENT] and [AlertLevel.EMERGENCY]
-         * can ever map to the urgent/emergency channels; [AlertLevel.NORMAL] always maps to
-         * [CHANNEL_CONVERSATIONS].
-         */
-        fun channelFor(event: NotificationEvent, quiet: Boolean = false): String =
-            when (alertLevelFor(event)) {
-                AlertLevel.EMERGENCY -> CHANNEL_EMERGENCY_ALARM
-                AlertLevel.URGENT -> if (quiet) CHANNEL_URGENT_SILENT else CHANNEL_URGENT_ALARM
-                AlertLevel.NORMAL -> CHANNEL_CONVERSATIONS
-            }
-
         fun titleFor(event: NotificationEvent): String =
             event.title.ifBlank { event.conversationTitle }.take(80)
     }
@@ -200,7 +180,7 @@ class ConversationNotifier(private val context: Context) : NotificationSink {
             .setAutoCancel(true)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setSilent(silent)
-        addActions(builder, serverUrl, event, notificationId)
+        addActions(builder, serverUrl, event, eventIds, notificationId)
         show(notificationId, builder)
     }
 
@@ -227,7 +207,7 @@ class ConversationNotifier(private val context: Context) : NotificationSink {
             .setSilent(true)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
-        addActions(builder, serverUrl, event, notificationId)
+        addActions(builder, serverUrl, event, eventIds, notificationId)
         show(notificationId, builder)
     }
 
@@ -260,7 +240,7 @@ class ConversationNotifier(private val context: Context) : NotificationSink {
             .setAutoCancel(true)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setPriority(NotificationCompat.PRIORITY_MAX)
-        addActions(builder, serverUrl, event, notificationId)
+        addActions(builder, serverUrl, event, eventIds, notificationId)
         show(notificationId, builder)
         ring(notificationId, safeChannel)
     }
@@ -323,7 +303,7 @@ class ConversationNotifier(private val context: Context) : NotificationSink {
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
         snap.actions.take(3).forEachIndexed { i, action ->
-            builder.addAction(actionButton(serverUrl, snap.url, action, notificationId, i))
+            builder.addAction(actionButton(serverUrl, snap.url, action, snap.conversationId, snap.eventIds, notificationId, i))
         }
         show(notificationId, builder)
     }
@@ -445,10 +425,11 @@ class ConversationNotifier(private val context: Context) : NotificationSink {
         builder: NotificationCompat.Builder,
         serverUrl: String,
         event: NotificationEvent,
+        eventIds: LongArray,
         notificationId: Int,
     ) {
         event.actions.take(3).forEachIndexed { i, action ->
-            builder.addAction(actionButton(serverUrl, event.url, action, notificationId, i))
+            builder.addAction(actionButton(serverUrl, event.url, action, event.conversationId, eventIds, notificationId, i))
         }
     }
 
@@ -456,6 +437,8 @@ class ConversationNotifier(private val context: Context) : NotificationSink {
         serverUrl: String,
         targetUrl: String,
         action: NotificationAction,
+        conversationId: String,
+        eventIds: LongArray,
         notificationId: Int,
         index: Int,
     ): NotificationCompat.Action {
@@ -465,6 +448,8 @@ class ConversationNotifier(private val context: Context) : NotificationSink {
             putExtra(MainActivity.EXTRA_TARGET_URL, UrlNormalizer.resolveTargetUrl(serverUrl, targetUrl))
             putExtra(MainActivity.EXTRA_ACTION_URL, action.url)
             putExtra(MainActivity.EXTRA_NOTIFICATION_ID, notificationId)
+            putExtra(MainActivity.EXTRA_CONVERSATION_ID, conversationId)
+            putExtra(MainActivity.EXTRA_EVENT_IDS, eventIds)
         }
         val pi = PendingIntent.getActivity(
             context,

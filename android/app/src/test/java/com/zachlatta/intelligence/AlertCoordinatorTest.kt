@@ -234,6 +234,31 @@ class AlertCoordinatorTest {
     }
 
     @Test
+    fun aNoticeBelowUrgentNeverSoundsLikeAnAlarmByDayOrNight() {
+        for (hour in listOf(14, 2)) {
+            for (u in listOf("normal", "low", "", "high", "critical", "alarm")) {
+                val h = Harness(initialLocal = LocalDateTime.of(2026, 12, 24, hour, 0))
+                h.coordinator.onNotificationEvent(h.normalEvent(1).copy(urgency = u))
+                assertEquals("urgency=$u at $hour", listOf(ConversationNotifier.CHANNEL_CONVERSATIONS), h.sink.posts.map { it.channelId })
+                assertEquals("urgency=$u at $hour", 0, h.sink.alarmPosts().size)
+            }
+        }
+    }
+
+    @Test
+    fun aFailedRunWhoseRetryWasTappedDoesNotComeBackAfterARestart() {
+        val h = Harness()
+        val run = "workflow-r1"
+        h.coordinator.onNotificationEvent(h.normalEvent(1, conv = run).copy(kind = "workflow_failed", url = "/workflow-runs/r1"))
+        // The button's tap names the notice, as a tap on the notice does.
+        h.coordinator.onNotificationOpened(run, ConversationNotifier.notificationIdFor(run), setOf(1))
+        h.sink.posts.clear()
+        h.coordinator = h.newCoordinator()
+        h.coordinator.onBootOrAppUpdate()
+        assertTrue(h.sink.posts.isEmpty())
+    }
+
+    @Test
     fun timezoneChangeDuringNightInBothDirections() {
         // Direction 1 (westward: NY -> LA). At 6:00 AM EST, urgent arrives silently, scheduled for 8:00 AM EST (13:00Z).
         val ny = ZoneId.of("America/New_York")
@@ -387,6 +412,19 @@ class AlertCoordinatorTest {
         h.coordinator.onMorningAlarmFired()
         assertEquals(1, h.sink.alarmPosts().size)
         assertEquals("Scout: Leak check", h.sink.alarmPosts()[0].title)
+    }
+
+    @Test
+    fun aBusyNightDoesNotPushOutTheUrgentNoticeThatWaitsForMorning() {
+        val h = night()
+        h.coordinator.onNotificationEvent(h.serverEvent(1, "scout"))
+        for (id in 2L..80L) {
+            h.coordinator.onNotificationEvent(h.serverEvent(id, "maple", urgency = "normal"))
+        }
+        assertEquals("the store stays bounded, without the oldest others", listOf(1L) + (32L..80L), h.store.allPending().map { it.eventId })
+        h.setLocal(2026, 12, 24, 8, 0)
+        h.coordinator.onMorningAlarmFired()
+        assertEquals(listOf("scout: notice 1"), h.sink.alarmPosts().map { it.title })
     }
 
     @Test

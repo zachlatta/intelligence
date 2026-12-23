@@ -316,3 +316,56 @@ func TestANoticeIsLinkedToItsMessage(t *testing.T) {
 		t.Error("unread with its message read")
 	}
 }
+
+// An emergency takes nothing from the turn's other notices: its one ordinary notice still goes.
+func TestAnEmergencyLeavesTheTurnItsOrdinaryNotice(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	f.bot(f.ann, "caretaker")
+	allow, all := true, NotifyAll
+	if _, err := f.s.Update(f.ctx, f.ann, owner, "caretaker", Patch{AllowEmergencyNotices: &allow, NotifyPolicy: &all}); err != nil {
+		t.Fatal(err)
+	}
+	m, err := f.s.PostMessage(f.ctx, f.ann, owner, "caretaker", "", "Watch the front door.")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.StartTurn(f.ctx, f.ann, m.TurnID, "host-1", "ag-1"); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []Notice{{Title: "Guest locked out", Urgency: UrgencyEmergency}, {Title: "The spare key is back"}} {
+		if out := f.notify(m.TurnID, n); !out.Notified {
+			t.Fatalf("%s: %+v", n.Title, out)
+		}
+	}
+	_, err = f.s.Notify(f.ctx, f.ann, "host-1", m.TurnID, Notice{Title: "And another"})
+	wantStatus(t, err, 429)
+}
+
+// An emergency decision goes past an open one, so two can be open: the main chat's turn is told of
+// both, the emergency first, or the owner's answer to it would go to the other.
+func TestTheMainChatIsToldOfAnEmergencyDecisionBesideTheOpenOne(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	f.onBot("helper", "Helper")
+	allow := true
+	if _, err := f.s.Update(f.ctx, f.ann, owner, "helper", Patch{AllowEmergencyNotices: &allow}); err != nil {
+		t.Fatal(err)
+	}
+	first := f.asksOwner("helper", "Which place for the picnic?")
+	w := f.post1("helper", Token(f.token(f.ann, "input"), ""), NewMessage{Text: "The pipes"}).TurnID
+	f.pass()
+	f.run(w, "agent-pipes")
+	n := f.notify(w, Notice{Title: "Shut off the water?", Body: "A pipe burst.", Reason: ReasonDecision, Urgency: UrgencyEmergency})
+	if n.Post != PostPosted {
+		t.Fatalf("the emergency = %+v", n)
+	}
+	f.says(w, "Asked.")
+
+	q := f.post1("helper", owner, NewMessage{Text: "Yes, shut it off"})
+	prompt := f.does(q.TurnID, "agent-main", "Passed on.").Prompt
+	has(t, "the prompt", prompt, "--pass-on "+first, "--pass-on "+n.PostID)
+	if strings.Index(prompt, n.PostID) > strings.Index(prompt, first) {
+		t.Error("the emergency is not first")
+	}
+}
