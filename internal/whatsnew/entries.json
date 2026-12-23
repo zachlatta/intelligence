@@ -3,7 +3,7 @@
     "id": "bot-chat-compact-approval-cards",
     "released": "2026-12-23",
     "title": "Approval cards in a bot's chat fit on half a phone screen and fold to one line once decided",
-    "summary": "In a bot's chat (/bots), inline approval cards for agent tokens, proposals, schedules and run sign-offs now say each thing once: one sentence on who wants what and for how long, up to three key facts, and Not now and Approve side by side with Approve as the only filled button. Risk warnings (wide scope, spending, deleting, secrets or edited requests) stay in view, while IDs and full definitions fold under Details. Once decided here or elsewhere, the card folds to one line with your local time and a one-tap Undo or Revoke where available.",
+    "summary": "In a bot's chat (/bots), inline approval cards for agent tokens, proposals, schedules and run sign-offs now say each thing once: one sentence, key facts, and Not now and Approve side by side with Approve as the only filled button. When anything is cut off or folded (a long prompt, a dependency, a change diff, or a workflow list), Read opens the whole request before Approve appears. Warnings stay in view and raw details fold under Details. Once decided here or elsewhere, the card folds to one line in local time with Undo or confirmed Revoke.",
     "media": "bot-chat-compact-approval-cards.png",
     "mediaAlt": "A bot's chat on a phone-sized viewport with throwaway data showing three compact inline approval cards (a run proposal, a workflow schedule, and a run sign-off), each with a single summary sentence, up to three facts, side-by-side Not now and filled Approve buttons, and a collapsed Details toggle."
   },

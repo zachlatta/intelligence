@@ -711,6 +711,102 @@ func TestBotChatApprovalCardsBrowser(t *testing.T) {
 		}
 	}
 
+	// Give the plain schedule the same name as its workflow so it has 3 short facts (Computer, Limit, Input) and shows Approve at once.
+	if _, err := d.Owner.Exec(t.Context(), `UPDATE workflow_schedules SET name = 'Factory Task' WHERE id = $1`, schedID); err != nil {
+		t.Fatal(err)
+	}
+	// Seed read-gate-bot with all 5 required Read-gate test cases at 412x915:
+	// 1) long prompt, 2) prompt with dependency, 3) bot change whose summary omits a change,
+	// 4) permission with many workflows, 5) long sign-off question.
+	rgRec := call(t, h, http.MethodPost, "/api/bots", `{"slug":"read-gate-bot","name":"Read Gate Bot","role":"Initial bot role.","provider":"claude","model":"claude-opus-5-5","bgProvider":"claude","bgModel":"claude-haiku-5-5"}`, sameOriginFetch)
+	if rgRec.Code != http.StatusCreated {
+		t.Fatalf("create read-gate-bot = %d %s", rgRec.Code, rgRec.Body)
+	}
+	var rgBot bot.Bot
+	decodeBotBody(t, rgRec.Body.Bytes(), &rgBot)
+
+	longPrompt := strings.Repeat("Check every billing edge case and verify the report before sending. ", 12) + "FINAL_PROMPT_LINE_99"
+	longPropRec := call(t, anon(h), http.MethodPost, "/api/workflow-proposals",
+		`{"operation":"run","workflowId":"`+wfResp.ID+`","summary":"Long prompt run","input":"`+longPrompt+`","host":"host-1"}`, hostJSON(hostKey))
+	if longPropRec.Code != http.StatusCreated {
+		t.Fatalf("create long prompt proposal = %d %s", longPropRec.Code, longPropRec.Body)
+	}
+	var longPropResp struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(longPropRec.Body.Bytes(), &longPropResp)
+
+	depPropRec := call(t, anon(h), http.MethodPost, "/api/workflow-proposals",
+		`{"operation":"run","workflowId":"`+wfResp.ID+`","summary":"Dependent run","input":"DEP_PROMPT_BODY","host":"host-1","dependsOn":["`+propID+`"]}`, hostJSON(hostKey))
+	if depPropRec.Code != http.StatusCreated {
+		t.Fatalf("create dep proposal = %d %s", depPropRec.Code, depPropRec.Body)
+	}
+	var depPropResp struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(depPropRec.Body.Bytes(), &depPropResp)
+
+	botUpdRec := call(t, anon(h), http.MethodPost, "/api/workflow-proposals",
+		`{"operation":"bot_update","botSlug":"read-gate-bot","summary":"Update bot description","bot":{"name":"Read Gate Bot","role":"UNMENTIONED_ROLE_CHANGE","provider":"claude","model":"claude-opus-5-5","bgProvider":"claude","bgModel":"claude-haiku-5-5"}}`, hostJSON(hostKey))
+	if botUpdRec.Code != http.StatusCreated {
+		t.Fatalf("create bot_update proposal = %d %s", botUpdRec.Code, botUpdRec.Body)
+	}
+	var botUpdResp struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(botUpdRec.Body.Bytes(), &botUpdResp)
+
+	var wfIDs []string
+	for _, name := range []string{"Workflow One Alpha", "Workflow Two Beta", "Workflow Three Gamma", "Workflow Four Delta"} {
+		var id string
+		if err := d.Owner.QueryRow(t.Context(), `INSERT INTO workflows (account_id, name, description, version, created_at, updated_at)
+			VALUES ($1, $2, '', 1, now(), now()) RETURNING id::text`, ts.acct.ID, name).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.Owner.Exec(t.Context(), `INSERT INTO workflow_versions (account_id, workflow_id, version, definition, created_at)
+			VALUES ($1, $2::uuid, 1, '{"project":{"mode":"fixed","directory":"/w/docs"},"steps":[{"title":"Step"}]}'::jsonb, now())`, ts.acct.ID, id); err != nil {
+			t.Fatal(err)
+		}
+		wfIDs = append(wfIDs, id)
+	}
+	var manyWfTokID string
+	if err := d.Owner.QueryRow(t.Context(), `INSERT INTO agent_approval_tokens
+		(account_id, requested_host, requested_agent_id, reason, requested_scope, requested_scope_value, requested_workflow_ids, requested_actions, requested_ttl_seconds, claim_hash, request_expires_at, created_at)
+		VALUES ($1, 'host-1', 'ag-2', 'Run scheduled checks across four workflows', 'workflows', '', $2, ARRAY['approve','launch'], 3600, 'claim-many-wf', now() + interval '1 hour', now())
+		RETURNING id::text`, ts.acct.ID, wfIDs).Scan(&manyWfTokID); err != nil {
+		t.Fatal(err)
+	}
+
+	var longSignoffRunID string
+	if err := d.Owner.QueryRow(t.Context(), `INSERT INTO workflow_runs (account_id, workflow_id, version, host, orchestrator_id, title, input, step, status, created_at, updated_at)
+		VALUES ($1, $2::uuid, 1, 'host-1', 'ag-signoff-2', 'Release verification', 'Verify release', 0, 'waiting', now(), now()) RETURNING id::text`, ts.acct.ID, wfResp.ID).Scan(&longSignoffRunID); err != nil {
+		t.Fatal(err)
+	}
+	longAsk := strings.Repeat("Please review all migration steps, rollback checks, and release notes carefully before approving. ", 8) + "FINAL_SIGNOFF_CLAUSE_88"
+	if _, err := d.Owner.Exec(t.Context(), `INSERT INTO workflow_run_events (account_id, run_id, kind, step, text, at)
+		VALUES ($1, $2::uuid, 'ask', 0, $3, now())`, ts.acct.ID, longSignoffRunID, longAsk); err != nil {
+		t.Fatal(err)
+	}
+
+	rgSeeds := []cardSeed{
+		{"Long prompt card", "show_proposal", `{"id":"` + longPropResp.ID + `","approvalURL":"` + baseURL + `/workflow-proposals/` + longPropResp.ID + `"}`},
+		{"Dep prompt card", "show_proposal", `{"id":"` + depPropResp.ID + `","approvalURL":"` + baseURL + `/workflow-proposals/` + depPropResp.ID + `"}`},
+		{"Bot update card", "show_proposal", `{"id":"` + botUpdResp.ID + `","approvalURL":"` + baseURL + `/workflow-proposals/` + botUpdResp.ID + `"}`},
+		{"Many workflows token card", "show_agent_token", `{"id":"` + manyWfTokID + `","agentTokenURL":"` + baseURL + `/agent-tokens#token-` + manyWfTokID + `"}`},
+		{"Long signoff card", "show_signoff", `{"id":"` + longSignoffRunID + `","signoffURL":"` + baseURL + `/workflow-runs/` + longSignoffRunID + `"}`},
+	}
+	for i, s := range rgSeeds {
+		if _, err := d.Owner.Exec(t.Context(), `WITH m AS (
+				INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
+				VALUES ($1, $2, $3, 'bot', 'bot', 'seed', $4, now() - $5 * interval '1 minute') RETURNING *
+			)
+			INSERT INTO bot_mcp_app_invocations (account_id, bot_id, thread_id, message_id, server, resource_uri, tool_name, tool_result)
+			SELECT account_id, bot_id, thread_id, id, 'intelligence', 'ui://intelligence/review', $6, $7::jsonb FROM m`,
+			ts.acct.ID, rgBot.ID, rgBot.DefaultThreadID, s.body, len(rgSeeds)-i, s.tool, s.result); err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	args := []string{baseURL, "someone", testPassword, tokID, propID, schedID, runID}
 	if shotDir := os.Getenv("APPROVAL_CARDS_SHOT_OUT"); shotDir != "" {
 		args = append(args, shotDir)

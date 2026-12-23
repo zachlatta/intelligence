@@ -17,6 +17,9 @@
     actionBusy: false,
     deferred: false,
     detailsOpen: false,
+    readOpened: false,
+    measuredCut: false,
+    confirmRevoke: false,
     checkedAt: null,
     polling: false,
     unfamiliar: []
@@ -162,6 +165,9 @@
     state.actionError = "";
     state.deferred = false;
     state.detailsOpen = false;
+    state.readOpened = false;
+    state.measuredCut = false;
+    state.confirmRevoke = false;
     state.unfamiliar = [];
     if (result.isError === true) {
       const content = Array.isArray(result.content) ? result.content : [];
@@ -253,6 +259,11 @@
        p.proposer, p.proposed_by, p.revision, p.secret_slots, p.expires_at, p.effective_status, p.reject_reason, p.decided_at, p.started_run_id,
        r.status AS run_status,
        p.bot_id, p.bot_slug, p.bot_name,
+       coalesce(
+         (SELECT o.name FROM bots o WHERE o.id = k.bot_id),
+         (SELECT nullif(btrim(a.title), '') FROM agents a WHERE wp.filed_by_agent_id <> '' AND a.id = wp.filed_by_agent_id AND 'host:' || a.host = wp.proposer LIMIT 1),
+         substring(btrim(wp.proposed_by) FROM '^[[:alpha:]][[:alpha:] .''-]{0,39}$'),
+         'An agent') AS asker_name,
        coalesce(nullif(p.bot_name, ''), p.proposed_state->>'name', p.before_state->>'name', w.name) AS workflow_name,
        p.proposed_state->'definition'->>'host' AS workflow_host,
        p.before_state->'definition'->>'host' AS before_host,
@@ -269,6 +280,8 @@
             ELSE jsonb_build_object('name', p.proposed_state->'name',
               'description', p.proposed_state->'description', 'definition', p.proposed_state->'definition') END AS proposed_doc
 FROM workflow_proposal_status p
+LEFT JOIN workflow_proposals wp ON wp.id = p.id
+LEFT JOIN LATERAL asking_bot(wp.account_id, wp.owner_bot_id, CASE WHEN wp.proposer LIKE 'host:%' THEN substr(wp.proposer, 6) END, wp.filed_by_agent_id, wp.proposed_by, wp.created_at) k ON true
 LEFT JOIN workflows w ON w.id = p.workflow_id
 LEFT JOIN workflow_runs r ON r.id = p.started_run_id
 WHERE p.id = '$ID' LIMIT 1`;
@@ -312,11 +325,20 @@ FROM workflow_prefills WHERE proposal_id = '$ID' AND target_kind = 'proposal' AN
 ORDER BY created_at DESC, id LIMIT 1`;
   var SCHEDULE_SQL = `SELECT /* mcp-app:schedule */ s.id, s.name, s.status, s.approved_at, w.name AS workflow_name,
        s.cron, s.timezone, s.every_seconds, s.run_at, s.host, s.repo, s.input, s.overlap, s.max_runs,
-       s.expires_at, s.next_fire_at, s.created_by, s.updated_by, s.source, s.end_reason
+       s.expires_at, s.next_fire_at, s.created_by, s.updated_by, s.source, s.end_reason,
+       coalesce(
+         (SELECT o.name FROM bots o WHERE o.id = k.bot_id),
+         substring(btrim(s.created_by) FROM '^[[:alpha:]][[:alpha:] .''-]{0,39}$'),
+         'An agent') AS asker_name
 FROM workflow_schedules s
+LEFT JOIN LATERAL asking_bot(s.account_id, NULL, CASE WHEN s.created_by LIKE 'host:%' THEN substr(s.created_by, 6) END, '', s.created_by, s.created_at) k ON true
 LEFT JOIN workflows w ON w.id = s.workflow_id
 WHERE s.id = '$ID' LIMIT 1`;
   var AGENT_TOKEN_SQL = `SELECT /* mcp-app:agent-token */ to_jsonb(t) AS request,
+       coalesce(
+         (SELECT o.name FROM bots o WHERE o.id = k.bot_id),
+         (SELECT nullif(btrim(a.title), '') FROM agents a WHERE a.host = t.requested_host AND a.id = t.requested_agent_id),
+         'An agent') AS asker_name,
        (SELECT w.name FROM workflows w WHERE t.requested_scope = 'workflow' AND w.id::text = t.requested_scope_value) AS requested_workflow_name,
        (SELECT coalesce(nullif(r.task_summary, ''), r.title) FROM workflow_runs r
          WHERE t.requested_scope = 'run' AND r.id::text = t.requested_scope_value) AS requested_run_title,
@@ -328,6 +350,7 @@ WHERE s.id = '$ID' LIMIT 1`;
                'runtime', w.workflow_runtime) ORDER BY lower(w.workflow_name), w.workflow_id), '[]'::jsonb)
          FROM agent_approval_token_workflows w WHERE w.token_id = t.id) AS workflows
 FROM agent_approval_token_status t
+LEFT JOIN LATERAL asking_bot(t.account_id, t.bot_id, t.requested_host, t.requested_agent_id, t.requested_agent_id, t.created_at) k ON true
 WHERE t.id = '$ID' LIMIT 1`;
   var AGENT_TOKEN_FIELDS = new Set([
     "account_id",
@@ -421,7 +444,7 @@ WHERE t.id = '$ID' LIMIT 1`;
         unknown.push("action " + a);
     }
     const out = { ...req };
-    for (const k of ["requested_workflow_name", "requested_run_title", "workflow_name", "run_title"])
+    for (const k of ["asker_name", "requested_workflow_name", "requested_run_title", "workflow_name", "run_title"])
       out[k] = row[k] ?? null;
     let wfs = row.workflows;
     if (typeof wfs === "string") {
@@ -796,6 +819,7 @@ WHERE t.id = '$ID' LIMIT 1`;
         render();
         return;
       case "intelligence:embed-changed":
+        state.readOpened = false;
         pollStarted = Date.now();
         loadDetails().then(() => schedulePoll());
         return;
@@ -809,10 +833,10 @@ WHERE t.id = '$ID' LIMIT 1`;
         return;
     }
   }
-  function syncEmbed(slot, t) {
+  function syncEmbed(slot, t, allowEmbed = true) {
     let framed = false;
     if (compactMode) {
-      framed = !!t && !state.deferred && !!state.status && isPendingTarget() && (t.kind === "proposal" || t.kind === "schedule" || t.kind === "agent_token" && state.unfamiliar.length === 0 || t.kind === "signoff" && str(state.status.secrets_pending) === "0");
+      framed = allowEmbed && !!t && !state.deferred && !!state.status && isPendingTarget() && (t.kind === "proposal" || t.kind === "schedule" || t.kind === "agent_token" && state.unfamiliar.length === 0 || t.kind === "signoff" && str(state.status.secrets_pending) === "0");
     } else {
       framed = t?.kind === "proposal" || t?.kind === "schedule" && !(state.status && !scheduleNeedsApproval(state.status)) || t?.kind === "agent_token" && str(state.status?.effective_status) === "pending" && state.unfamiliar.length === 0 || t?.kind === "signoff" && !!state.status && signoffWaits(t, state.status) && str(state.status.secrets_pending) === "0";
     }
@@ -1102,13 +1126,10 @@ WHERE t.id = '$ID' LIMIT 1`;
     const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
     return sameDay ? d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : d.toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
   }
+  var PLAIN_NAME_RE = /^[A-Za-z][A-Za-z .'-]{0,39}$/;
   function cleanAsker(raw) {
     const s = raw.trim();
-    if (!s)
-      return "An agent";
-    if (s.startsWith("host:"))
-      return "An agent on " + s.slice(5);
-    if (s.startsWith("mcp:"))
+    if (!s || !PLAIN_NAME_RE.test(s))
       return "An agent";
     return s;
   }
@@ -1222,14 +1243,7 @@ WHERE t.id = '$ID' LIMIT 1`;
         if (def && str(def.pdw) === "write")
           risks.push({ danger: false, text: "Wide scope: requests read and write PDW access." });
         if (def && str(def.trigger) === "email")
-          risks.push({ danger: false, text: "Messages: triggers automatically on incoming email." });
-      }
-      const bodyText = (str(d.summary) + " " + str(d.input)).toLowerCase();
-      if (/\b(send\s+(an?\s+)?(email|slack|sms|message|dm)|post\s+to\s+slack|email\s+to)\b/.test(bodyText)) {
-        risks.push({ danger: false, text: "Messages to people: this request mentions sending an external message." });
-      }
-      if (!risks.some((r) => r.text.startsWith("Spending")) && /\b(spend|billing|charge|purchase|invoice|payment|stripe|\$[0-9]+)\b/.test(bodyText)) {
-        risks.push({ danger: false, text: "Spending: this request mentions billing or spending." });
+          risks.push({ danger: false, text: "Triggers automatically on incoming email." });
       }
     } else if (t.kind === "schedule") {
       if (str(d.updated_by) && str(d.updated_by) !== str(d.created_by)) {
@@ -1251,7 +1265,7 @@ WHERE t.id = '$ID' LIMIT 1`;
   }
   function compactSummaryAndFacts(t, d, s) {
     if (t.kind === "agent_token") {
-      const who = str(d.bot_id) ? str(d.bot_name) || "A bot" : str(d.requested_host) ? "An agent on " + str(d.requested_host) : "An agent";
+      const who = str(d.asker_name) || (str(d.bot_id) ? str(d.bot_name) || "A bot" : "An agent");
       const acts = strings(d.requested_actions).map((a) => SHORT_ACTION[a] ?? a);
       const what = acts.length ? joinList(acts) : "an approval token";
       const ttl = ttlText(Number(d.requested_ttl_seconds));
@@ -1265,17 +1279,19 @@ WHERE t.id = '$ID' LIMIT 1`;
       const repos = strings(d.requested_launch_repos);
       if (repos.length)
         facts.push(["Launch in", repos.join(", ")]);
-      else if (str(d.request_expires_at)) {
+      if (str(d.request_expires_at)) {
         const exp = localShortTime(d.request_expires_at);
         if (exp)
           facts.push(["Request ends", exp]);
       }
-      return { sentence, facts: facts.slice(0, 3), subject: str(d.reason) || what };
+      const reqWfs = (Array.isArray(d.workflows) ? d.workflows : []).filter((w) => isObj(w) && w.requested === true);
+      const hasFoldedSubstance = facts.length > 3 || reqWfs.length > 0;
+      return { sentence, facts, closedFacts: facts.slice(0, 3), hasFoldedSubstance, subject: str(d.reason) || what };
     }
     if (t.kind === "proposal") {
       const op = str(d.operation) || str(state.args.operation);
       const wf = str(d.workflow_name) || str(d.title) || "a workflow";
-      const rawWho = str(d.proposed_by) || (str(d.bot_id) && !op.startsWith("bot_") ? str(d.bot_name) : "");
+      const rawWho = str(d.asker_name) || str(d.proposed_by) || (str(d.bot_id) && !op.startsWith("bot_") ? str(d.bot_name) : "");
       const who = rawWho && rawWho !== wf ? cleanAsker(rawWho) : "An agent";
       const summary = str(d.summary) || str(state.args.summary);
       if (op === "run") {
@@ -1292,10 +1308,12 @@ WHERE t.id = '$ID' LIMIT 1`;
         const deps = Number(d.dep_count ?? 0);
         if (deps > 0) {
           facts.push(["Starts", "after " + (deps === 1 ? "another run or request" : deps + " other runs or requests")]);
-        } else if (str(d.input) || str(state.args.input)) {
-          facts.push(["Prompt", str(d.input) || str(state.args.input)]);
         }
-        return { sentence, facts: facts.slice(0, 3), subject: summary || wf };
+        const prompt = str(d.input) || str(state.args.input);
+        if (prompt)
+          facts.push(["Prompt", prompt]);
+        const hasFoldedSubstance = facts.length > 3;
+        return { sentence, facts, closedFacts: facts.slice(0, 3), hasFoldedSubstance, subject: summary || wf };
       }
       const verb = {
         create: "create workflow",
@@ -1313,12 +1331,12 @@ WHERE t.id = '$ID' LIMIT 1`;
       if (comp)
         facts.push(["Computer", compactComputer(comp)]);
       const exp = localShortTime(d.expires_at);
-      if (exp && facts.length < 3)
+      if (exp)
         facts.push(["Expires", exp]);
-      return { sentence, facts: facts.slice(0, 3), subject: summary || wf };
+      return { sentence, facts, closedFacts: facts.slice(0, 3), hasFoldedSubstance: true, subject: summary || wf };
     }
     if (t.kind === "schedule") {
-      const who = cleanAsker(str(d.created_by));
+      const who = str(d.asker_name) || cleanAsker(str(d.created_by));
       const wf = str(d.workflow_name) || str(d.name) || "a workflow";
       const cad = cadenceText(d);
       const exp = localShortTime(d.expires_at);
@@ -1329,7 +1347,10 @@ WHERE t.id = '$ID' LIMIT 1`;
       facts.push(["Computer", compactComputer(str(d.host)) + (str(d.repo) ? " · " + str(d.repo) : "")]);
       const limits = [str(d.max_runs) ? "at most " + str(d.max_runs) + " runs" : "", exp ? "until " + exp : ""].filter(Boolean).join(" · ");
       facts.push(["Limit", limits || "No end date"]);
-      return { sentence, facts: facts.slice(0, 3), subject: str(d.name) || wf };
+      if (str(d.input))
+        facts.push(["Input", str(d.input)]);
+      const hasFoldedSubstance = facts.length > 3;
+      return { sentence, facts, closedFacts: facts.slice(0, 3), hasFoldedSubstance, subject: str(d.name) || wf };
     }
     if (t.kind === "signoff") {
       const wf = str(d.workflow_name) || str(d.title) || "A run";
@@ -1344,17 +1365,137 @@ WHERE t.id = '$ID' LIMIT 1`;
       const place = [str(d.repo), str(d.host)].filter(Boolean).join(" · ");
       if (place)
         facts.push(["Where", place]);
-      return { sentence, facts: facts.slice(0, 3), subject: str(d.title) || step };
+      const review = parseJsonVal(s.review ?? d.review);
+      const files = isObj(review) ? Number(review.files ?? 0) : 0;
+      const hasFoldedSubstance = facts.length > 3 || files > 0;
+      return { sentence, facts, closedFacts: facts.slice(0, 3), hasFoldedSubstance, subject: str(d.title) || step };
     }
     const wf = str(d.workflow_name) || str(d.title) || "A run";
+    const facts = [
+      ...str(d.step_title) ? [["Step", str(d.step_title)]] : [],
+      ...str(s.note) || str(d.note) ? [["Asks", str(s.note) || str(d.note)]] : []
+    ];
     return {
       sentence: wf + " has a question for you.",
-      facts: [
-        ...str(d.step_title) ? [["Step", str(d.step_title)]] : [],
-        ...str(s.note) || str(d.note) ? [["Asks", str(s.note) || str(d.note)]] : []
-      ].slice(0, 3),
+      facts,
+      closedFacts: facts.slice(0, 3),
+      hasFoldedSubstance: facts.length > 3,
       subject: str(d.title) || wf
     };
+  }
+  function buildWholeBox(t, d, s, facts) {
+    const box = el("div", "whole-box");
+    box.dataset.whole = "";
+    const op = str(d.operation) || str(state.args.operation);
+    const dlFacts = [];
+    let wholeLabel = "";
+    let wholeText = "";
+    let wholeProse = true;
+    if (t.kind === "proposal") {
+      if (op === "run") {
+        const summary = str(d.summary) || str(state.args.summary);
+        const wf = str(d.workflow_name) || str(d.title);
+        if (summary)
+          dlFacts.push(["What", summary]);
+        if (wf)
+          dlFacts.push(["Workflow", wf]);
+        for (const [k, v] of facts) {
+          if (k !== "Prompt")
+            dlFacts.push([k, v]);
+        }
+        wholeLabel = "Prompt";
+        wholeText = str(d.input) || str(state.args.input);
+      } else {
+        for (const [k, v] of facts)
+          dlFacts.push([k, v]);
+        if ((op === "update" || op === "bot_update") && d.before_doc && d.proposed_doc) {
+          wholeLabel = "Change";
+          wholeText = lineDiff(pretty(d.before_doc), pretty(d.proposed_doc));
+          wholeProse = false;
+        } else if (op === "create" || op === "bot_create") {
+          wholeLabel = "Proposed";
+          wholeText = pretty(d.proposed_doc);
+          wholeProse = false;
+        } else if (op === "bot_delete" || op === "delete") {
+          wholeLabel = op === "bot_delete" ? "Bot to archive" : "Workflow to delete";
+          wholeText = pretty(d.before_doc);
+          wholeProse = false;
+        }
+      }
+    } else if (t.kind === "agent_token") {
+      for (const [k, v] of facts) {
+        if (k !== "Why")
+          dlFacts.push([k, v]);
+      }
+      const actions = strings(d.requested_actions);
+      const repos = strings(d.requested_launch_repos);
+      const parts = [];
+      if (str(d.reason))
+        parts.push("Why: " + str(d.reason));
+      if (actions.length)
+        parts.push(`What it may do:
+` + agentTokenActionsText(actions));
+      const { text: wfText } = agentTokenWorkflows(d, false, actions.includes("launch"), repos);
+      if (wfText)
+        parts.push(`Workflows:
+` + wfText);
+      wholeLabel = "Full request";
+      wholeText = parts.join(`
+
+`);
+    } else if (t.kind === "schedule") {
+      for (const [k, v] of facts) {
+        if (k !== "Input")
+          dlFacts.push([k, v]);
+      }
+      if (str(d.overlap))
+        dlFacts.push(["Overlap", str(d.overlap)]);
+      wholeLabel = "Input each run gets";
+      wholeText = str(d.input);
+      wholeProse = false;
+    } else if (t.kind === "signoff") {
+      for (const [k, v] of facts) {
+        if (k !== "Asks")
+          dlFacts.push([k, v]);
+      }
+      const review = parseJsonVal(s.review ?? d.review);
+      if (isObj(review) && Number(review.files ?? 0) > 0) {
+        dlFacts.push(["Changed", str(review.files) + " file" + (Number(review.files) === 1 ? "" : "s")]);
+      }
+      wholeLabel = "The run asks";
+      wholeText = str(s.ask_text) || str(d.ask_text);
+    } else {
+      for (const [k, v] of facts)
+        dlFacts.push([k, v]);
+    }
+    if (dlFacts.length) {
+      const dl = el("dl", "whole-facts");
+      for (const [k, v] of dlFacts) {
+        if (!v)
+          continue;
+        dl.append(el("dt", "", k), el("dd", "", v));
+      }
+      if (dl.childElementCount)
+        box.append(dl);
+    }
+    if (wholeText) {
+      if (wholeLabel)
+        box.append(el("span", "fact-label", wholeLabel));
+      const pre = el("pre", wholeProse ? "whole-text prose" : "whole-text", wholeText);
+      pre.dataset.wholeText = "";
+      pre.tabIndex = 0;
+      box.append(pre);
+    }
+    return box;
+  }
+  var factsObserver = null;
+  function measureFactsCut(root) {
+    const vals = root.querySelectorAll(".card-facts .fact-value");
+    for (const v of vals) {
+      if (v.scrollHeight > v.clientHeight + 1)
+        return true;
+    }
+    return false;
   }
   function compactDecidedInfo(t, d, s) {
     const [rawLabel, tone] = statusLabel();
@@ -1393,6 +1534,7 @@ WHERE t.id = '$ID' LIMIT 1`;
     render();
     request(method, { id }).then(() => {
       state.actionBusy = false;
+      state.confirmRevoke = false;
       state.actionError = "";
       pollStarted = Date.now();
       return refreshStatus().then(() => schedulePoll());
@@ -1535,9 +1677,10 @@ WHERE t.id = '$ID' LIMIT 1`;
       reportSize();
       return;
     }
-    const { sentence, facts, subject } = compactSummaryAndFacts(t, d, s);
+    const { sentence, facts, closedFacts, hasFoldedSubstance, subject } = compactSummaryAndFacts(t, d, s);
     const pending = isPendingTarget();
     if (!pending) {
+      factsObserver?.disconnect();
       const info = compactDecidedInfo(t, d, s);
       const line = el("div", "decided-line");
       line.append(el("span", "decided-dot " + info.tone));
@@ -1553,12 +1696,35 @@ WHERE t.id = '$ID' LIMIT 1`;
         acts.append(btn);
       }
       if (info.canRevoke) {
-        const btn = el("button", "secondary", "Revoke");
-        btn.type = "button";
-        btn.dataset.action = "revoke";
-        btn.disabled = state.actionBusy;
-        btn.addEventListener("click", () => runHostAction("intelligence/revoke-agent-token", t.id));
-        acts.append(btn);
+        if (state.confirmRevoke) {
+          const box = el("span", "confirm-revoke");
+          box.append(el("span", "", "Revoke?"));
+          const yes = el("button", "danger", "Yes");
+          yes.type = "button";
+          yes.dataset.action = "revoke-confirm";
+          yes.disabled = state.actionBusy;
+          yes.addEventListener("click", () => runHostAction("intelligence/revoke-agent-token", t.id));
+          const no = el("button", "secondary", "No");
+          no.type = "button";
+          no.dataset.action = "revoke-cancel";
+          no.disabled = state.actionBusy;
+          no.addEventListener("click", () => {
+            state.confirmRevoke = false;
+            render();
+          });
+          box.append(yes, no);
+          acts.append(box);
+        } else {
+          const btn = el("button", "secondary", "Revoke");
+          btn.type = "button";
+          btn.dataset.action = "revoke";
+          btn.disabled = state.actionBusy;
+          btn.addEventListener("click", () => {
+            state.confirmRevoke = true;
+            render();
+          });
+          acts.append(btn);
+        }
       }
       const runID = str(s.started_run_id);
       if (t.kind === "proposal" && UUID_RE.test(runID) && t.url) {
@@ -1619,9 +1785,11 @@ WHERE t.id = '$ID' LIMIT 1`;
       return;
     }
     card.append(el("p", "card-summary", sentence));
-    if (facts.length) {
+    if (state.readOpened) {
+      card.append(buildWholeBox(t, d, s, facts));
+    } else if (closedFacts.length) {
       const list = el("div", "card-facts");
-      for (const [label, value] of facts) {
+      for (const [label, value] of closedFacts) {
         if (!value)
           continue;
         const row = el("div", "fact");
@@ -1637,15 +1805,47 @@ WHERE t.id = '$ID' LIMIT 1`;
     if (state.readError)
       card.append(el("p", "error", state.readError));
     body.replaceWith(card);
-    syncEmbed(embedSlot, t);
-    if (!embedFor && t.url) {
-      const acts = el("div", "actions");
-      const open = el("button", "primary", "Open in Intelligence");
-      open.type = "button";
-      open.dataset.action = "open";
-      open.addEventListener("click", () => openLink(t.url));
-      acts.append(open);
+    factsObserver?.disconnect();
+    let cutNow = false;
+    if (!state.readOpened) {
+      cutNow = measureFactsCut(card);
+      state.measuredCut = cutNow;
+      const factsEl = card.querySelector(".card-facts");
+      if (factsEl && typeof ResizeObserver !== "undefined") {
+        factsObserver = new ResizeObserver(() => {
+          const nextCut = measureFactsCut(card);
+          if (nextCut !== state.measuredCut) {
+            state.measuredCut = nextCut;
+            render();
+          }
+        });
+        factsObserver.observe(factsEl);
+      }
+    }
+    const needsRead = !state.readOpened && (hasFoldedSubstance || cutNow);
+    if (needsRead) {
+      syncEmbed(embedSlot, null, false);
+      const acts = el("div", "read-actions");
+      const readBtn = el("button", "primary", "Read");
+      readBtn.type = "button";
+      readBtn.dataset.action = "read";
+      readBtn.addEventListener("click", () => {
+        state.readOpened = true;
+        render();
+      });
+      acts.append(readBtn);
       embedSlot.replaceChildren(acts);
+    } else {
+      syncEmbed(embedSlot, t, true);
+      if (!embedFor && t.url) {
+        const acts = el("div", "actions");
+        const open = el("button", "primary", "Open in Intelligence");
+        open.type = "button";
+        open.dataset.action = "open";
+        open.addEventListener("click", () => openLink(t.url));
+        acts.append(open);
+        embedSlot.replaceChildren(acts);
+      }
     }
     detailsSlot.replaceChildren(buildCompactDetails(t, d, s));
     chatSlot.replaceChildren();
@@ -1657,7 +1857,7 @@ WHERE t.id = '$ID' LIMIT 1`;
     const app = document.getElementById("app");
     if (!app)
       return;
-    const sig = JSON.stringify([compactMode, state.args, state.toolError, state.target, state.details, state.prefill, state.status, state.readError, state.actionError, state.actionBusy, state.deferred, state.detailsOpen, state.polling, state.unfamiliar, embedState]);
+    const sig = JSON.stringify([compactMode, state.args, state.toolError, state.target, state.details, state.prefill, state.status, state.readError, state.actionError, state.actionBusy, state.deferred, state.detailsOpen, state.readOpened, state.measuredCut, state.confirmRevoke, state.polling, state.unfamiliar, embedState]);
     if (sig === lastRender && footEl) {
       footEl.textContent = footText();
       return;

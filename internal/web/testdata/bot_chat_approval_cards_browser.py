@@ -194,7 +194,7 @@ with sync_playwright() as p:
     page.wait_for_timeout(300)
     check(prop_frame.bounding_box()["height"] <= 64, f"proposal decided height too tall: {prop_frame.bounding_box()}")
 
-    # Agent token: decided elsewhere via API folds within 5s, and 1-tap Revoke works
+    # Agent token: decided elsewhere via API folds within 5s, and in-place Revoke? Yes/No works
     tok_frame = page.locator("iframe.mcp-app-frame").nth(3)
     tok_card = page.frame_locator("iframe.mcp-app-frame").nth(3)
     t0 = time.monotonic()
@@ -213,7 +213,46 @@ with sync_playwright() as p:
     page.wait_for_timeout(300)
     check(tok_frame.bounding_box()["height"] <= 64, f"token decided height too tall: {tok_frame.bounding_box()}")
     tok_card.get_by_role("button", name="Revoke").click()
+    tok_card.get_by_text("Revoke?").wait_for(timeout=5000)
+    tok_card.get_by_role("button", name="No").click()
+    tok_card.get_by_role("button", name="Revoke").wait_for(timeout=5000)
+    tok_card.get_by_role("button", name="Revoke").click()
+    tok_card.get_by_role("button", name="Yes").click()
     tok_card.locator(".decided-line").get_by_text("Revoked").wait_for(timeout=10000)
+
+    # 3. Verify all 5 Read-gate cases at phone size (412x915): NO Approve before Read!
+    page.goto(f"{base_url}/bots/read-gate-bot", wait_until="domcontentloaded")
+    read_cases = [
+        (0, "long_prompt", "FINAL_PROMPT_LINE_99"),
+        (1, "dep_prompt", "DEP_PROMPT_BODY"),
+        (2, "bot_change", "UNMENTIONED_ROLE_CHANGE"),
+        (3, "many_workflows", "Workflow Four Delta"),
+        (4, "long_signoff", "FINAL_SIGNOFF_CLAUSE_88"),
+    ]
+    for idx, label, sentinel in read_cases:
+        fr = page.locator("iframe.mcp-app-frame").nth(idx)
+        fr.wait_for(timeout=15000)
+        fr.scroll_into_view_if_needed()
+        cd = page.frame_locator("iframe.mcp-app-frame").nth(idx)
+        cd.locator(".card-summary").first.wait_for(timeout=15000)
+        read_btn = cd.get_by_role("button", name="Read")
+        read_btn.wait_for(timeout=15000)
+        page.wait_for_timeout(300)
+        box = fr.bounding_box()
+        check(box is not None and box["height"] <= 400, f"phone read-gate {label} closed height = {box} (> 400px)")
+        check(cd.locator("iframe.embed-frame").count() == 0, f"phone read-gate {label} mounted embed before Read")
+        check(cd.get_by_role("button", name="Approve").count() == 0, f"phone read-gate {label} showed Approve before Read")
+        if shot_dir and label == "long_prompt":
+            page.screenshot(path=str(shot_dir / "after-read-gate-closed-phone.png"))
+        read_btn.click()
+        cd.locator("[data-whole]").wait_for(timeout=10000)
+        whole_text = cd.locator("[data-whole]").inner_text()
+        check(sentinel in whole_text, f"phone read-gate {label} missing full content {sentinel!r}: {whole_text}")
+        cd.frame_locator("iframe.embed-frame").get_by_role("button", name="Approve").wait_for(timeout=15000)
+        if shot_dir and label == "long_prompt":
+            page.wait_for_timeout(200)
+            page.screenshot(path=str(shot_dir / "after-read-gate-opened-phone.png"))
+        print(f"phone read-gate {label}: closed={int(box['height'])}px, gated behind Read ok")
 
     # Check /workflow-proposals still loads cleanly
     page.goto(f"{base_url}/workflow-proposals", wait_until="domcontentloaded")

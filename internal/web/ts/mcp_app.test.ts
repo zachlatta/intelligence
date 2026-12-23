@@ -788,7 +788,7 @@ describe("mcp review app", () => {
       expect(document.querySelector("details.card-details")).not.toBeNull();
     });
 
-    test("agent token decided folds to one line with local time and 1-tap Revoke", async () => {
+    test("agent token decided folds to one line with local time and in-place Revoke confirmation", async () => {
       let status = "active";
       let revokedAt: string | null = null;
       const row = () => ({
@@ -822,17 +822,28 @@ describe("mcp review app", () => {
       expect(vis).toContain("Approved");
       expect(vis).not.toContain("2026-12-22T18:24:16Z");
       expect(vis).not.toContain(AGENT_TOKEN);
+      // Clicking Revoke asks "Revoke? Yes / No" instead of revoking immediately.
       click("revoke");
+      await settle();
+      expect(revoked).toEqual([]);
+      expect(visibleTextOutsideDetails()).toContain("Revoke?");
+      click("revoke-cancel");
+      await settle();
+      expect(revoked).toEqual([]);
+      click("revoke");
+      await settle();
+      click("revoke-confirm");
       await settle();
       expect(revoked).toEqual([AGENT_TOKEN]);
       expect(visibleTextOutsideDetails()).toContain("Revoked");
     });
 
-    test("plain run proposal uses needs.ts words, facts and order, and shows edited/devbox risks", async () => {
+    test("plain run proposal with dependency gates Approve behind Read, uses needs.ts words/order, and filters raw asker ids", async () => {
       const embedURL = `${ORIGIN}/embed/workflow-proposals/${PROPOSAL}?token=v1.1.1000.2000.sig`;
       const row = {
         id: PROPOSAL, operation: "run", summary: "Fix the billing job", input: "Investigate invoice rounding.",
-        host: "auto", repo: "", proposer: "agent", proposed_by: "Scout", effective_status: "pending",
+        host: "auto", repo: "", proposer: "agent", proposed_by: "bot/scout turn a5ef1a00-1111-4222-8333-444444444444",
+        asker_name: "Scout", effective_status: "pending",
         workflow_name: "Factory Task", workflow_host: "host-1", revision: 2, on_devbox: true, dep_count: 1,
         project_mode: "match", project_directory: "", before_host: "host-1", secret_slots: "[]",
       };
@@ -842,12 +853,19 @@ describe("mcp review app", () => {
       await settle();
 
       const vis = visibleTextOutsideDetails();
+      expect(vis).toContain("Scout wants to run Factory Task");
+      expect(vis).not.toContain("a5ef1a00");
       expect(vis).toContain("Found by the workflow");
       expect(vis).toContain("Whichever is free");
       expect(vis).toContain("after another run or request");
       expect(vis).toContain("Edited");
       expect(vis).toContain("devbox");
       expect(vis).not.toContain(PROPOSAL);
+      // Prompt was omitted from closed facts because Starts took the 3rd slot -> must Read first (no embed iframe yet).
+      expect(document.querySelector("iframe.embed-frame")).toBeNull();
+      click("read");
+      await settle();
+      expect(document.querySelector("[data-whole]")?.textContent).toContain("Investigate invoice rounding.");
       expect((document.querySelector("iframe.embed-frame") as HTMLIFrameElement | null)?.src).toContain("compact=1");
     });
 
