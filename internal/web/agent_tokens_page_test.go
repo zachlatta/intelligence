@@ -314,3 +314,72 @@ func TestAgentTokensPageShowsNoSecret(t *testing.T) {
 		}
 	}
 }
+
+// TestAgentTokenInputWordsOnSignoffsMatchTheServer: a reply from a token with input alone does not
+// move a run past a sign-off step with requireHumanSignoff, but at an ordinary one the run may go on
+// with it as the go-ahead. The card that asks for input says both, at every scope.
+func TestAgentTokenInputWordsOnSignoffsMatchTheServer(t *testing.T) {
+	t.Parallel()
+	words := map[bool]string{
+		true:  "It cannot approve a sign-off that needs your explicit approval",
+		false: "at an ordinary sign-off step the run may take its answer as the go-ahead",
+	}
+	for _, scope := range agentTokenScopes {
+		for _, session := range []bool{false, true} {
+			text := agentTokenPowerOf(workflow.AgentTokenInput, scope, session).Text(scope)
+			for required, want := range words {
+				if !strings.Contains(text, want) {
+					t.Errorf("input at scope %s (session %v) does not say what holds with requireHumanSignoff %v: %q", scope, session, required, text)
+				}
+			}
+		}
+	}
+	for required, want := range words {
+		t.Run(fmt.Sprintf("requireHumanSignoff %v", required), func(t *testing.T) {
+			t.Parallel()
+			h, _ := dbServer(t)
+			host := sendReport(t, h, wfReport())
+			key := keyOf(t, h, "host-1")
+			def := workflow.Starting
+			def.Project = workflow.Project{Mode: workflow.ProjectFixed, Directory: "/w/app"}
+			def.Steps = []workflow.Step{
+				{ID: "build", Kind: workflow.KindStep, Title: "Build", Instructions: "Build {{input}}."},
+				{ID: "signoff", Kind: workflow.KindSignoff, Title: "Sign-off", Instructions: "Ask for approval.", RequireHumanSignoff: required},
+				{ID: "land", Kind: workflow.KindStep, Title: "Land", Instructions: "Land it."},
+			}
+			run := launchedRun(t, h, host, createWorkflow(t, h, def), "the bean rows", "orch-beans")
+			for _, m := range []map[string]string{{"move": "next", "summary": "Built"}, {"move": "ask", "note": "Land the bean rows?"}} {
+				if code, msg := move(t, h, key, run, m); code != http.StatusOK {
+					t.Fatalf("%s = %d %s", m["move"], code, msg)
+				}
+			}
+
+			req := requestAgentToken(t, h, key, `{"scope":"run","scopeValue":"`+run+`","actions":["input"]}`)
+			if shown := shownText(tokenOn(t, tokenPage(t, h, "/agent-tokens"), req.ID)); !strings.Contains(shown, want) {
+				t.Errorf("the closed card lacks %q: %s", want, shown)
+			}
+			if rec := approveToken(t, h, req.ID, `{}`); rec.Code != http.StatusOK {
+				t.Fatalf("approve = %d %s", rec.Code, rec.Body)
+			}
+			token := claimed(t, h, key, req)
+			if rec := call(t, h, http.MethodPost, "/api/agent-token/runs/"+run+"/reply", `{"text":"Looks good, go ahead"}`, tokenJSON(token)); rec.Code != http.StatusOK {
+				t.Fatalf("reply = %d %s", rec.Code, rec.Body)
+			}
+			cmd := nextMessage(t, host)
+			if told := strings.Contains(string(cmd.Args), "does NOT approve sign-off"); told != required {
+				t.Errorf("the run is told the reply approves nothing: %v, want %v: %s", told, required, cmd.Args)
+			}
+			succeed(t, host, cmd, `{}`)
+			wantCode, wantStep := http.StatusOK, float64(2)
+			if required {
+				wantCode, wantStep = http.StatusConflict, 1
+			}
+			if code, msg := move(t, h, key, run, map[string]string{"move": "next", "summary": "Go-ahead"}); code != wantCode {
+				t.Errorf("moving on after the reply = %d %s, want %d", code, msg, wantCode)
+			}
+			if step := runField(t, h, run, "step"); step != wantStep {
+				t.Errorf("the run is at step %v, want %v", step, wantStep)
+			}
+		})
+	}
+}

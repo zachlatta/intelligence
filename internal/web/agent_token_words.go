@@ -194,7 +194,7 @@ func agentTokenText(action, scope string, session bool) string {
 	case workflow.AgentTokenDeny:
 		return "Refuses a question or sign-off from " + runs + ". The run is told not to do what it asked."
 	case workflow.AgentTokenInput:
-		s := "Answers questions from " + runs + " and sends it more instructions while it works. An answer never approves a sign-off."
+		s := "Answers questions from " + runs + " and sends it more instructions while it works. It cannot approve a sign-off that needs your explicit approval, but at an ordinary sign-off step the run may take its answer as the go-ahead."
 		if all && !session {
 			s += " It also reaches every bot. It can " + botPowers(action) + "."
 		}
