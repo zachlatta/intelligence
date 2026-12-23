@@ -33,7 +33,15 @@ var (
 	botAddressRe = regexp.MustCompile(`(?m)^[\s>*_#-]*(?:\d+[.)]\s*)?[*_]*(?:(?i:for\s+)?([A-Z][a-z]{2,})[*_]*[,:]|@([A-Za-z]{3,})\b)|\b([A-Z][a-z]{2,}),[^.?\n]*\?|\b(?:[Ff]or|[Nn]eeds?)\s+([A-Z][a-z]{2,})\b`)
 	// what asks its reader for something, or links to what only the owner can approve
 	botAsksRe = regexp.MustCompile(`(?i)\bneeds? your\b|\bfor your (?:approval|ok)\b|\bwaiting (?:for|on) you\b|/agent-tokens#token-`)
-	botURLRe  = regexp.MustCompile(`https?://\S+`)
+	// a negative or no-action lead-in immediately before "for <name>", "needs <name>", or an ask
+	botNegBeforeRe = regexp.MustCompile(`(?i)^\s*(?:(?:all\s+clear|all\s+good|done)\s*[—–-]\s*)?(?:(?:this|it)\s+)?(?:(?:nothing|none|zero)(?:\s+(?:more|new|else|left|further|pending|urgent))?|no\s+(?:(?:new|further)\s+)?(?:action|need|input|work|reply|response|change|changes|item|items|thing|things|approval|decision)|not|never|without|no\s+longer|(?:does|do|did|will|would|should|can)\s+not|(?:doesn|don|didn|won|wouldn|shouldn|can)['’]t)(?:\s+(?:needed|required|left|else|here|there|to\s+\w+))?\s*$`)
+	// strict allowlist of harmless tails after a negated "for <name>" / "needs <name>" or negated ask
+	botNoActionTailRe = regexp.MustCompile(`(?i)^(?:\s+(?:to\s+(?:do|approve|sign|review|handle|step\s+in|worry\s+about)|approval|ok|input|action|reply|response|review|help|attention|decision|here|there|today|right\s+now|anymore|any\s+more|at\s+all|at\s+this\s+time|on\s+this|for\s+now|either|yet|now))*\s*$`)
+	// strict allowlist for a direct address whose entire sentence says nothing is needed
+	botNoActionAfterRe = regexp.MustCompile(`(?i)^\s*(?:nothing(?:\s+(?:more|new|else|left|further))?(?:\s+(?:needed|required))?(?:\s+(?:for|from)\s+you)?(?:\s+to\s+do)?|no\s+(?:(?:new|further)\s+)?(?:action|need|input|work)(?:\s+(?:needed|required))?(?:\s+(?:for|from)\s+you)?|you\s+(?:do\s+not|don['’]t)\s+need\s+to\s+(?:do\s+anything|approve(?:\s+(?:this|it))?|act|reply|respond|review(?:\s+(?:this|it))?|sign(?:\s+(?:this|it))?|weigh\s+in|step\s+in|intervene))(?:\s+(?:here|there|today|right\s+now|anymore|any\s+more|at\s+all|at\s+this\s+time|on\s+this|for\s+now|either|yet|now))*\s*$`)
+	// strict allowlist of short declarative status sentences allowed alongside a pure no-action sentence
+	botHarmlessStatusRe = regexp.MustCompile(`(?i)^\s*(?:all\s+(?:clear|good|done|set|green|ok|okay|tests?\s+pass(?:ed|ing)?|checks?\s+pass(?:ed|ing)?)|(?:the\s+)?(?:tests?|checks?|build|ci|deploy|run|sync)\s+(?:pass(?:ed|es|ing)?|succeeded|is\s+green|is\s+done|finished|completed)|done|ok|okay|no\s+(?:issues?|errors?|failures?|changes?|problems?|alerts?)(?:\s+found)?|nothing\s+(?:changed|new|failed|broken))\s*$`)
+	botURLRe            = regexp.MustCompile(`https?://\S+`)
 )
 
 // botReadableLines are the lines of Markdown s with words to read, code blocks left out, as plain text.
@@ -137,14 +145,95 @@ func botAbout(body string) string {
 // botOwnerName is what the app's own words, and so its bots, call the owner.
 const botOwnerName = "Zach"
 
+// botSentenceBounds returns the [start, end) byte bounds of the sentence containing [matchStart, matchEnd)
+// (splitting on newline, '.', '!', '?'; keeping '?' inside the sentence so questions never match no-action).
+func botSentenceBounds(body string, matchStart, matchEnd int) (start, end int) {
+	if i := strings.LastIndexAny(body[:matchStart], "\n.!?"); i >= 0 {
+		start = i + 1
+	}
+	end = len(body)
+	if i := strings.IndexAny(body[matchEnd:], "\n.!?"); i >= 0 {
+		end = matchEnd + i
+		if body[end] == '?' {
+			end++
+		}
+	}
+	return start, end
+}
+
+// botOtherSentencesHarmless reports whether every non-empty sentence outside [sentStart, sentEnd)
+// in body is strictly allowlisted as a harmless status sentence. Any other sentence (imperative,
+// question, exception, etc.) returns false so the message stays in view.
+func botOtherSentencesHarmless(body string, sentStart, sentEnd int) bool {
+	check := func(part string) bool {
+		for len(part) > 0 {
+			var seg string
+			if i := strings.IndexAny(part, "\n.!?;"); i >= 0 {
+				if part[i] == '?' {
+					seg = part[:i+1]
+				} else {
+					seg = part[:i]
+				}
+				part = part[i+1:]
+			} else {
+				seg = part
+				part = ""
+			}
+			if strings.TrimSpace(seg) == "" {
+				continue
+			}
+			if !botHarmlessStatusRe.MatchString(seg) {
+				return false
+			}
+		}
+		return true
+	}
+	before := body[:sentStart]
+	after := ""
+	if sentEnd < len(body) {
+		after = body[sentEnd:]
+		if len(after) > 0 && (after[0] == '.' || after[0] == '!' || after[0] == '\n') {
+			after = after[1:]
+		}
+	}
+	return check(before) && check(after)
+}
+
 // botSpeaksTo reports whether body speaks to one of names (each what someone goes by, or a username
 // that starts with it): a line begins with it, a question names it, or something is for them or asked
-// of the reader. It is generous, as what it misses is folded away.
+// of the reader. Pure negative/no-action mentions fold ONLY when the match's entire sentence matches
+// a strict no-action allowlist AND every other sentence in the message is allowlisted as harmless status.
 func botSpeaksTo(body string, names ...string) bool {
-	return botAsksRe.MatchString(body) || slices.ContainsFunc(botAddressRe.FindAllStringSubmatch(body, -1), func(m []string) bool {
-		name := strings.ToLower(m[1] + m[2] + m[3] + m[4])
-		return name != "" && slices.ContainsFunc(names, func(n string) bool { return strings.HasPrefix(strings.ToLower(n), name) })
-	})
+	for _, loc := range botAsksRe.FindAllStringIndex(body, -1) {
+		sentStart, sentEnd := botSentenceBounds(body, loc[0], loc[1])
+		prefix, rest := body[sentStart:loc[0]], body[loc[1]:sentEnd]
+		if !botNegBeforeRe.MatchString(prefix) || !botNoActionTailRe.MatchString(rest) || !botOtherSentencesHarmless(body, sentStart, sentEnd) {
+			return true
+		}
+	}
+	for _, idx := range botAddressRe.FindAllStringSubmatchIndex(body, -1) {
+		sentStart, sentEnd := botSentenceBounds(body, idx[0], idx[1])
+		prefix, rest := body[sentStart:idx[0]], body[idx[1]:sentEnd]
+		// Group 4 is `\b(?:[Ff]or|[Nn]eeds?)\s+([A-Z][a-z]{2,})\b`.
+		if idx[8] >= 0 && botNegBeforeRe.MatchString(prefix) && botNoActionTailRe.MatchString(rest) && botOtherSentencesHarmless(body, sentStart, sentEnd) {
+			continue
+		}
+		// Groups 1 and 2 are line-start direct addresses ("Ann, ...", "@ann ...").
+		if (idx[2] >= 0 || idx[4] >= 0) && botNoActionAfterRe.MatchString(rest) && botOtherSentencesHarmless(body, sentStart, sentEnd) {
+			continue
+		}
+		var name string
+		for g := 2; g <= 8; g += 2 {
+			if idx[g] >= 0 {
+				name = strings.ToLower(body[idx[g]:idx[g+1]])
+				break
+			}
+		}
+		if name != "" && slices.ContainsFunc(names, func(n string) bool { return strings.HasPrefix(strings.ToLower(n), name) }) {
+			return true
+		}
+	}
+	return false
 }
 
 // botStepName says what a tool call does.

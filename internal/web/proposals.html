@@ -35,6 +35,11 @@
 .review-hero-eyebrow { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .5rem; margin-bottom: .4rem; color: var(--muted); font-size: 12.5px; font-weight: 500; }
 .review-hero h1 { margin: 0; font-size: 1.3rem; font-weight: 600; line-height: 1.3; overflow-wrap: anywhere; }
 .review-summary { margin: .45rem 0 .9rem; color: var(--fg-2); font-size: 14px; line-height: 1.55; overflow-wrap: anywhere; max-width: 60rem; }
+.review-advice { margin: 0 0 .85rem; padding: .45rem .7rem; border-left: 3px solid var(--line-strong); border-radius: 0 var(--radius) var(--radius) 0; background: var(--bg-subtle); color: var(--fg-2); font-size: 13.5px; line-height: 1.45; overflow-wrap: anywhere; }
+.review-advice strong { color: var(--fg); font-weight: 600; }
+.review-advice.v-approve { border-left-color: var(--green); }
+.review-advice.v-look_first { border-left-color: var(--orange); }
+.review-advice.muted { border-left-color: var(--line); color: var(--muted); font-size: 12.5px; }
 .review-facts { display: flex; flex-wrap: wrap; gap: .35rem 1.35rem; margin: 0; padding-top: .8rem; border-top: 1px solid var(--line); font-size: 12.5px; }
 .review-facts > div { display: inline-flex; gap: .4rem; align-items: baseline; min-width: 0; }
 .review-facts dt { color: var(--muted); }
@@ -194,6 +199,7 @@ details.review-full[open] > summary { margin-bottom: .75rem; }
 <div class="review-hero-eyebrow"><span class="pill s-{{.Status}}">{{.Status}}</span><span class="badge">{{.Operation}}</span><span>{{.Target}}{{if .IsBot}}{{if .BotSlug}} · <code>{{.BotSlug}}</code>{{end}}{{else if .BaseVersion}} · v{{.BaseVersion}}{{else}} · new workflow{{end}}</span></div>
 <h1>Review {{.Target}}</h1>
 <div class="review-summary md">{{if .Summary}}{{markdown .Summary}}{{else}}<p>Proposed {{.Operation}} to {{.Target}}:</p><ul>{{range .Changes}}<li>{{.Label}}</li>{{else}}<li>No editable fields changed.</li>{{end}}</ul>{{end}}</div>
+{{if .Pending}}{{if .AdviceVerdict}}<p class="review-advice v-{{.AdviceVerdict}}" data-advice data-advice-verdict="{{.AdviceVerdict}}"><strong>{{.AdviceSpeaker}}: {{.AdviceVerdictLabel}}.</strong> {{.AdviceReason}}</p>{{else if .FromPrimaryBot}}<p class="review-advice muted" data-advice data-advice-self>Own request — no separate advice.</p>{{else if not .Prefill}}<p class="review-advice muted" data-advice data-advice-pending>No advice yet.</p>{{end}}{{end}}
 <dl class="review-facts"><div><dt>Created</dt><dd>{{at .Created "minute"}}</dd></div>{{if not .Decided}}<div><dt>Expires</dt><dd>{{at .Expiry "minute"}}</dd></div>{{end}}{{with .Decided}}<div><dt>Decided</dt><dd>{{at . "minute"}}</dd></div>{{end}}{{with .Undone}}<div><dt>Undone</dt><dd>{{at . "minute"}}</dd></div>{{end}}
 {{with .HostName}}<div><dt>Host</dt><dd>{{.}}</dd></div>{{end}}{{with .Repo}}<div><dt>Repository</dt><dd><code>{{.}}</code></dd></div>{{end}}
 <div><dt>Proposed from</dt><dd>{{.Proposer}}{{with .TokenCreated}} · MCP token created {{at . "minute"}}{{end}}{{with .ProposedBy}} · Agent: {{.}}{{end}}</dd></div>{{with .RunID}}<div><dt>From run</dt><dd><code>{{.}}</code></dd></div>{{end}}
@@ -238,9 +244,9 @@ details.review-full[open] > summary { margin-bottom: .75rem; }
   </div>
 </section>
 {{end}}
-{{with .Prefill}}<section class="prefill-box" id="prefill" data-prefill-id="{{.ID}}">
-  <div class="prefill-head"><h2>Suggestion</h2>{{with .RecommendText}}<span class="badge">{{.}}</span>{{end}}<span class="meta">from {{.Author}} · {{at .Created "minute"}}</span></div>
-  {{with .Note}}<p class="prefill-note">{{.}}</p>{{end}}
+{{with .Prefill}}{{if or (not $.AdviceVerdict) (and .HasEdits (eq $.Operation "run"))}}<section class="prefill-box" id="prefill" data-prefill-id="{{.ID}}">
+  <div class="prefill-head"><h2>{{if $.AdviceVerdict}}Suggested edits{{else}}Suggestion{{end}}</h2>{{if not $.AdviceVerdict}}{{with .RecommendText}}<span class="badge">{{.}}</span>{{end}}{{end}}<span class="meta">from {{.Author}} · {{at .Created "minute"}}</span></div>
+  {{if not $.AdviceVerdict}}{{with .Note}}<p class="prefill-note">{{.}}</p>{{end}}{{end}}
   {{if and .HasEdits (eq $.Operation "run")}}<p class="meta">The suggested edits are filled in below. Change anything, then Apply edits. Approving stays a separate step.</p>
   <label for="prefill-summary">Summary</label><input type="text" id="prefill-summary" maxlength="2000" value="{{.FormSummary}}">
   <label for="prefill-repo">Repository</label><input type="text" id="prefill-repo" maxlength="1000" value="{{.FormRepo}}" placeholder="Found by the workflow">
@@ -248,7 +254,7 @@ details.review-full[open] > summary { margin-bottom: .75rem; }
   <label for="prefill-input">Full task input</label><textarea id="prefill-input" rows="8">{{.FormInput}}</textarea>{{end}}
   <div class="review-actions">{{if and .HasEdits (eq $.Operation "run")}}<button type="button" class="btn" data-prefill-apply="{{.ID}}">Apply edits</button>{{end}}<button type="button" class="btn ghost" data-dismiss-prefill="{{.ID}}">Dismiss</button></div>
   <p id="prefill-error" role="alert"></p>
-</section>{{end}}
+</section>{{end}}{{end}}
 {{if or .Dependencies .Dependents}}<section class="review-card" id="dependencies"><div class="review-card-head"><div><p class="eyebrow">Order</p><h2>Dependency graph</h2></div></div>
 {{if .Dependencies}}<p class="dep-label">Waits on · starts automatically once satisfied after approval</p><ul class="dep-list">{{range .Dependencies}}<li><span class="pill s-{{.Status}}">{{.Status}}</span><a href="{{.URL}}">{{or .Title .ShortID}}</a><span class="chip">{{.Kind}} <code>{{.ShortID}}</code></span><span class="chip">{{.Condition}}</span><span class="chip">{{.State}}</span></li>{{end}}</ul>{{end}}
 {{if .Dependents}}<p class="dep-label">Depended on by</p><ul class="dep-list">{{range .Dependents}}<li><span class="pill s-{{.Status}}">{{.Status}}</span><a href="{{.URL}}">{{or .Title .ShortID}}</a><span class="chip">{{.Kind}} <code>{{.ShortID}}</code></span><span class="chip">{{.Condition}}</span></li>{{end}}</ul>{{end}}
@@ -280,6 +286,7 @@ details.review-full[open] > summary { margin-bottom: .75rem; }
 {{if .}}<div class="proposal-list">{{range .}}<article class="proposal-row{{if .Pending}} pending{{end}}"><span class="review-hero-icon op-{{.Operation}}" aria-hidden="true">{{.OperationIcon}}</span><div class="proposal-row-main">
 <div class="review-hero-eyebrow"><span class="pill s-{{.Status}}">{{.Status}}</span><span class="badge">{{.Operation}}</span><span>{{.Target}}{{if .IsBot}}{{if .BotSlug}} · <code>{{.BotSlug}}</code>{{end}}{{else if .BaseVersion}} · v{{.BaseVersion}}{{else}} · new workflow{{end}}{{with .StartedRunID}} → <a href="/workflow-runs/{{.}}">Run</a>{{end}}{{if .ResultVersion}} → <a href="/workflows/{{.WorkflowID}}/versions/{{.ResultVersion}}">v{{.ResultVersion}}</a>{{end}}</span></div>
 <h2><a href="/workflow-proposals/{{.ID}}">{{.Headline}}</a></h2>
+{{if and .Pending .AdviceVerdict}}<p class="review-advice v-{{.AdviceVerdict}}" data-advice data-advice-verdict="{{.AdviceVerdict}}"><strong>{{.AdviceSpeaker}}: {{.AdviceVerdictLabel}}.</strong> {{.AdviceReason}}</p>{{else if and .Pending .FromPrimaryBot}}<p class="review-advice muted" data-advice data-advice-self>Own request — no separate advice.</p>{{end}}
 <p class="proposal-row-meta"><span>Created {{at .Created "minute"}}</span>{{if not .Decided}}<span>Expires {{at .Expiry "minute"}}</span>{{else}}<span>Decided {{at .Decided "minute"}}</span>{{end}}{{with .Undone}}<span>Undone {{at . "minute"}}</span>{{end}}<span>{{.Proposer}}{{with .TokenCreated}} · MCP token created {{at . "minute"}}{{end}}{{with .ProposedBy}} · {{.}}{{end}}{{with .RunID}} · {{.}}{{end}}</span></p>
 {{if or .Dependencies .Dependents}}<p class="proposal-row-meta">{{if .Dependencies}}<span>Waits on: {{range $i, $d := .Dependencies}}{{if $i}}, {{end}}<a href="{{$d.URL}}">{{or $d.Title $d.ShortID}}</a> ({{$d.Status}}){{end}}</span>{{end}}{{if .Dependents}}<span>Blocks: {{range $i, $d := .Dependents}}{{if $i}}, {{end}}<a href="{{$d.URL}}">{{or $d.Title $d.ShortID}}</a> ({{$d.Status}}){{end}}</span>{{end}}</p>{{end}}
 </div></article>{{end}}</div>{{else}}<p class="empty-state">No proposals yet.</p>{{end}}</main></body></html>{{end}}

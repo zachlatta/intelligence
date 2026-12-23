@@ -13,6 +13,11 @@
   .tok:target { box-shadow: 0 0 0 3px var(--ring); }
   .tok-head { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .6rem; }
   .tok-reason { margin: .45rem 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13.5px; }
+  .tok-advice { margin: .4rem 0 .5rem; padding: .4rem .65rem; border-left: 3px solid var(--line-strong); border-radius: 0 var(--radius) var(--radius) 0; background: var(--bg); color: var(--fg-2); font-size: 13px; line-height: 1.4; overflow-wrap: anywhere; }
+  .tok-advice strong { color: var(--fg); font-weight: 600; }
+  .tok-advice.v-approve { border-left-color: var(--green); }
+  .tok-advice.v-look_first { border-left-color: var(--orange); }
+  .tok-advice.muted { border-left-color: var(--line); color: var(--muted); font-size: 12.5px; }
   .tok-form { display: flex; flex-direction: column; gap: .5rem; margin-top: .55rem; }
   .tok-row { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem .7rem; }
   .tok-row label.check { display: inline-flex; align-items: center; gap: .3rem; font-size: 13px; }
@@ -57,6 +62,7 @@
       <div class="tok-head"><span class="badge orange">Asked</span><b>{{scopeLabel .RequestedScope .RequestedScopeValue}}</b><span class="badge">{{join .RequestedActions ", "}}</span><span class="badge">{{ttlLabel .RequestedTTLSeconds}}</span>{{if .Requested "launch"}}<span class="badge orange">may start runs</span>{{end}}{{if .Requested "create"}}<span class="badge orange">may create workflows/bots</span>{{end}}{{if .Requested "bot_edit"}}<span class="badge orange">may edit bots</span>{{end}}{{if .Requested "bot_delete"}}<span class="badge orange">may delete bots</span>{{end}}{{if .Requested "proposal-approve"}}<span class="badge red">may approve proposals</span>{{end}}{{if .Requested "proposal-approve-privileged"}}<span class="badge red">may approve privileged changes</span>{{end}}
         <span class="meta">by {{if .BotSlug}}bot <b>{{.BotName}}</b> (<a class="mono" href="/bots/{{.BotSlug}}">{{.BotSlug}}</a>), its agent session: only its own turns use it, from your approval, with nothing to claim{{else}}{{if .RequestedAgentID}}agent <span class="mono">{{.RequestedAgentID}}</span> on {{end}}<span class="mono">{{.RequestedHost}}</span>{{end}} · {{at .CreatedAt "short"}} · request ends {{at .RequestExpiresAt "short"}}</span></div>
       {{if .Reason}}<div class="tok-reason">{{.Reason}}</div>{{end}}
+      {{if .AdviceVerdict}}<p class="tok-advice v-{{.AdviceVerdict}}" data-advice data-advice-verdict="{{.AdviceVerdict}}"><strong>{{.AdviceBotName}}: {{.AdviceVerdictLabel}}.</strong> {{.AdviceReason}}</p>{{else if .FromPrimaryBot}}<p class="tok-advice muted" data-advice data-advice-self>Own request — no separate advice.</p>{{else}}<p class="tok-advice muted" data-advice data-advice-pending>No advice yet.</p>{{end}}
       {{with .RequestedWorkflows}}<div class="meta">Asked for these workflows (and the repositories a launch of each could work in):</div><ul class="wf-list">{{range .}}<li>{{if .Name}}{{.Name}}{{else}}(unknown workflow){{end}} <span class="mono meta">{{.ID}}</span>{{if .Deleted}} <span class="badge red">deleted</span>{{end}} <span class="meta" data-project-reach>{{.Project}}</span>{{if .AnyRepository}} <span class="badge orange">any repository</span>{{end}}</li>{{end}}</ul>{{end}}
       {{if and (.Requested "launch") (not .RequestedLaunchRepos) .AnyRequestedOpen}}<p class="refusal" data-open-launch>No launch repositories asked for: with launch, the agent may name any repository the host reports for the workflows marked any repository. Set Launch only in below to limit it.</p>{{end}}
       {{with .RequestedLaunchRepos}}<div class="meta">Asked to launch only in: {{range $i, $r := .}}{{if $i}}, {{end}}<span class="mono">{{$r}}</span>{{end}}</div>{{end}}

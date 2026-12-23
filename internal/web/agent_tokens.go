@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/zachlatta/intelligence/internal/accounts"
+	"github.com/zachlatta/intelligence/internal/bot"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -582,9 +583,13 @@ type agentTokenView struct {
 	BotSlug, BotName string
 	// Named are the workflows the token names (agent_approval_token_workflows), Choices what the
 	// approve form offers: the ones asked for first (checked), then the account's others.
-	Named   []workflow.AgentTokenWorkflow
-	Choices []agentTokenChoice
+	Named                                      []workflow.AgentTokenWorkflow
+	Choices                                    []agentTokenChoice
+	AdviceBotName, AdviceVerdict, AdviceReason string
+	FromPrimaryBot                             bool
 }
+
+func (t agentTokenView) AdviceVerdictLabel() string { return bot.AdviceVerdictLabel(t.AdviceVerdict) }
 
 // Requested reports whether the agent asked for action.
 func (t agentTokenView) Requested(action string) bool {
@@ -673,13 +678,24 @@ func agentTokensPage(cfg Config, v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 		fail := func(err error) { http.Error(w, err.Error(), http.StatusInternalServerError) }
-		rows, err := v.pool.Query(ctx, `SELECT id::text, status, effective_status, requested_host, requested_agent_id, reason,
-				requested_scope, requested_scope_value, coalesce(scope, ''), coalesce(scope_value, ''),
-				requested_actions, coalesce(actions, '{}'), requested_ttl_seconds, coalesce(ttl_seconds, 0), use_count,
-				created_at, request_expires_at, decided_at, expires_at, claimed_at, revoked_at, last_used_at,
-				decided_by, decision_note, token_prefix, revoked_by, revoke_reason, requested_launch_repos, launch_repos,
-				bot_slug, bot_name
-			FROM agent_approval_token_status ORDER BY created_at DESC, id DESC LIMIT 200`)
+		rows, err := v.pool.Query(ctx, `SELECT s.id::text, s.status, s.effective_status, s.requested_host, s.requested_agent_id, s.reason,
+				s.requested_scope, s.requested_scope_value, coalesce(s.scope, ''), coalesce(s.scope_value, ''),
+				s.requested_actions, coalesce(s.actions, '{}'), s.requested_ttl_seconds, coalesce(s.ttl_seconds, 0), s.use_count,
+				s.created_at, s.request_expires_at, s.decided_at, s.expires_at, s.claimed_at, s.revoked_at, s.last_used_at,
+				s.decided_by, s.decision_note, s.token_prefix, s.revoked_by, s.revoke_reason, s.requested_launch_repos, s.launch_repos,
+				s.bot_slug, s.bot_name,
+				coalesce(adv.bot_name, ''), coalesce(adv.recommendation, ''), coalesce(adv.note, ''),
+				s.effective_status = 'pending' AND EXISTS (SELECT 1
+					FROM asking_bot(s.account_id, s.bot_id, s.requested_host, s.requested_agent_id, s.requested_agent_id, s.created_at) k
+					JOIN bots b ON b.id = k.bot_id AND b.is_primary AND b.deleted_at IS NULL)
+			FROM agent_approval_token_status s
+			LEFT JOIN LATERAL (
+				SELECT pf.bot_name, pf.recommendation, pf.note
+				FROM workflow_prefills pf
+				WHERE s.effective_status = 'pending' AND pf.active AND pf.source = 'primary_bot' AND pf.target_kind = 'permission' AND pf.token_id = s.id AND pf.revision = 0
+				ORDER BY pf.created_at DESC, pf.id DESC LIMIT 1
+			) adv ON true
+			ORDER BY s.created_at DESC, s.id DESC LIMIT 200`)
 		if err != nil {
 			fail(err)
 			return
@@ -691,7 +707,7 @@ func agentTokensPage(cfg Config, v viewer) http.HandlerFunc {
 				&t.RequestedActions, &t.Actions, &t.RequestedTTLSeconds, &t.TTLSeconds, &t.UseCount,
 				&t.CreatedAt, &t.RequestExpiresAt, &t.DecidedAt, &t.ExpiresAt, &t.ClaimedAt, &t.RevokedAt, &t.LastUsedAt,
 				&t.DecidedBy, &t.DecisionNote, &t.TokenPrefix, &t.RevokedBy, &t.RevokeReason, &t.RequestedLaunchRepos, &t.LaunchRepos,
-				&t.BotSlug, &t.BotName)
+				&t.BotSlug, &t.BotName, &t.AdviceBotName, &t.AdviceVerdict, &t.AdviceReason, &t.FromPrimaryBot)
 			return t, err
 		})
 		if err != nil {

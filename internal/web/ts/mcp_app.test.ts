@@ -125,7 +125,7 @@ describe("mcp review app", () => {
     let status = "pending";
     const h = start((sql) => {
       expect(sql).toContain(`'${PROPOSAL}'`);
-      if (sql.includes("workflow_prefills")) {
+      if (sql.includes("FROM workflow_prefills WHERE")) {
         // The query reads only active prefills: approval ends this one.
         if (status !== "pending") return { isError: false, structuredContent: { columns: [], rows: [], rowCount: 0, truncated: false }, content: [] };
         return sqlResult({ id: PREFILL, recommendation: "approve", note: "Small and safe", status: "pending", active: true });
@@ -171,7 +171,7 @@ describe("mcp review app", () => {
 
   test("a prefill on a waiting ask shows the question and the drafted reply", async () => {
     const h = start((sql) => {
-      if (sql.includes("workflow_prefills")) {
+      if (sql.includes("FROM workflow_prefills WHERE")) {
         expect(sql).toContain(`'${PREFILL}'`);
         return sqlResult({ id: PREFILL, recommendation: "answer", note: "Matches production", reply_text: "us-east-1", status: "pending", active: true });
       }
@@ -739,7 +739,7 @@ describe("mcp review app", () => {
 
   test("a prefill on a run parked for its sign-off still waits on the owner", async () => {
     const h = start((sql) => {
-      if (sql.includes("workflow_prefills")) return sqlResult({ id: PREFILL, recommendation: "approve", note: "Safe", reply_text: "", status: "pending", active: true });
+      if (sql.includes("FROM workflow_prefills WHERE")) return sqlResult({ id: PREFILL, recommendation: "approve", note: "Safe", reply_text: "", status: "pending", active: true });
       return sqlResult({ id: RUN, title: "Add a table", workflow_name: "Factory Task", step_title: "Sign-off", status: "parked_signoff", note: "Sign off?", host: "host-1" });
     });
     await settle();
@@ -847,7 +847,7 @@ describe("mcp review app", () => {
         workflow_name: "Factory Task", workflow_host: "host-1", revision: 2, on_devbox: true, dep_count: 1,
         project_mode: "match", project_directory: "", before_host: "host-1", secret_slots: "[]",
       };
-      const h = start((sql) => (sql.includes("workflow_prefills") ? { isError: false, structuredContent: { columns: [], rows: [] } } : sqlResult(row)), ORIGIN, {}, chatHost);
+      const h = start((sql) => (sql.includes("FROM workflow_prefills WHERE") ? { isError: false, structuredContent: { columns: [], rows: [] } } : sqlResult(row)), ORIGIN, {}, chatHost);
       await settle();
       h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}`, embedURL } } });
       await settle();
@@ -876,7 +876,7 @@ describe("mcp review app", () => {
         effective_status: eff, decided_at: "2026-12-22T18:24:16Z", revision: 1,
       });
       const undone: string[] = [];
-      const h = start((sql) => (sql.includes("workflow_prefills") ? { isError: false, structuredContent: { columns: [], rows: [] } } : sqlResult(row())), ORIGIN, {}, chatHost, (method, params) => {
+      const h = start((sql) => (sql.includes("FROM workflow_prefills WHERE") ? { isError: false, structuredContent: { columns: [], rows: [] } } : sqlResult(row())), ORIGIN, {}, chatHost, (method, params) => {
         if (method === "intelligence/undo-proposal") {
           undone.push(String(params.id));
           eff = "undone";
@@ -904,7 +904,7 @@ describe("mcp review app", () => {
         host: "host-1", repo: "/w/app", asker_name: "Scout 2", effective_status: "pending",
         workflow_name: "Docs", revision: rev, content_hash: "h" + rev, dep_count: 1,
       });
-      const h = start((sql) => (sql.includes("workflow_prefills") ? { isError: false, structuredContent: { columns: [], rows: [] } } : sqlResult(row())), ORIGIN, { viewportHeight: 915 }, chatHost);
+      const h = start((sql) => (sql.includes("FROM workflow_prefills WHERE") ? { isError: false, structuredContent: { columns: [], rows: [] } } : sqlResult(row())), ORIGIN, { viewportHeight: 915 }, chatHost);
       await settle();
       expect(document.documentElement.style.getPropertyValue("--whole-max-h")).toBe("366px");
       h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}`, embedURL } } });
@@ -980,7 +980,7 @@ describe("mcp review app", () => {
 
       // M6: embed-unavailable shows Open in Intelligence fallback button
       const embedURL = `${ORIGIN}/embed/workflow-proposals/${PROPOSAL}?token=v1.1.1000.2000.sig`;
-      h = start((sql) => (sql.includes("workflow_prefills") ? { isError: false, structuredContent: { columns: [], rows: [] } } : sqlResult({
+      h = start((sql) => (sql.includes("FROM workflow_prefills WHERE") ? { isError: false, structuredContent: { columns: [], rows: [] } } : sqlResult({
         id: PROPOSAL, operation: "run", summary: "Quick run", input: "Do it", host: "host-1", repo: "/w/app",
         asker_name: "Scout", workflow_name: "Docs", effective_status: "pending", revision: 1,
       })), ORIGIN, {}, chatHost);
@@ -1000,7 +1000,7 @@ describe("mcp review app", () => {
       // M7 (bot changing itself) + M9 (too-large diff never shows Approve)
       const bigLines = Array.from({ length: 700 }, (_, i) => `line-${i}`);
       const bigLines2 = Array.from({ length: 700 }, (_, i) => `changed-${i}`);
-      h = start((sql) => (sql.includes("workflow_prefills") ? { isError: false, structuredContent: { columns: [], rows: [] } } : sqlResult({
+      h = start((sql) => (sql.includes("FROM workflow_prefills WHERE") ? { isError: false, structuredContent: { columns: [], rows: [] } } : sqlResult({
         id: PROPOSAL, operation: "bot_update", summary: "Big edit", workflow_name: "Scout", asker_name: "Scout",
         effective_status: "pending", revision: 1, before_doc: { role: bigLines }, proposed_doc: { role: bigLines2 },
       })), ORIGIN, {}, chatHost);
@@ -1051,7 +1051,7 @@ describe("mcp review app", () => {
       // M4: deciding while embed is still loading after clicking Read must release holdSizeUntilEmbedHeight
       let st = "pending";
       let decAt: string | null = null;
-      h = start((sql) => (sql.includes("workflow_prefills") ? { isError: false, structuredContent: { columns: [], rows: [] } } : sqlResult({
+      h = start((sql) => (sql.includes("FROM workflow_prefills WHERE") ? { isError: false, structuredContent: { columns: [], rows: [] } } : sqlResult({
         id: PROPOSAL, operation: "run", summary: "Delayed read", input: "Prompt text", host: "host-1", repo: "/w/app",
         asker_name: "Scout", workflow_name: "Docs", effective_status: st, decided_at: decAt, revision: 1, dep_count: 1,
       })), ORIGIN, {}, chatHost);
@@ -1082,7 +1082,7 @@ describe("mcp review app", () => {
       let failQuery = false;
       const h = start((sql) => {
         if (failQuery) return { isError: true, content: [{ type: "text", text: "network blip" }] };
-        if (sql.includes("workflow_prefills")) return { isError: false, structuredContent: { columns: [], rows: [] } };
+        if (sql.includes("FROM workflow_prefills WHERE")) return { isError: false, structuredContent: { columns: [], rows: [] } };
         return sqlResult({
           id: PROPOSAL, operation: "run", summary: "Run docs build", input: "Build docs", host: "host-1", repo: "/w/app",
           asker_name: "Scout", workflow_name: "Docs", effective_status: "pending", revision: 1, dep_count: 0,
@@ -1125,7 +1125,7 @@ describe("mcp review app", () => {
         host: "host-1", repo: "/w/app", asker_name: "Scout", effective_status: "pending",
         workflow_name: "Docs", revision: 3, content_hash: "h3", dep_count: 0,
       });
-      const h = start((sql) => (sql.includes("workflow_prefills") ? { isError: false, structuredContent: { columns: [], rows: [] } } : sqlResult(row())), ORIGIN, {}, chatHost);
+      const h = start((sql) => (sql.includes("FROM workflow_prefills WHERE") ? { isError: false, structuredContent: { columns: [], rows: [] } } : sqlResult(row())), ORIGIN, {}, chatHost);
       await settle();
       h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}`, embedURL } } });
       await settle();
@@ -1160,7 +1160,7 @@ describe("mcp review app", () => {
       await env?.cleanup();
       env = undefined;
       host = undefined;
-      const hChanged = start((sql) => (sql.includes("workflow_prefills") ? { isError: false, structuredContent: { columns: [], rows: [] } } : sqlResult(row())), ORIGIN, {}, chatHost);
+      const hChanged = start((sql) => (sql.includes("FROM workflow_prefills WHERE") ? { isError: false, structuredContent: { columns: [], rows: [] } } : sqlResult(row())), ORIGIN, {}, chatHost);
       await settle();
       hChanged.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}`, embedURL } } });
       await settle();
@@ -1216,6 +1216,79 @@ describe("mcp review app", () => {
       expect(h2.sent.filter((m) => m.method === "intelligence/decision-result").map((m) => m.params)).toEqual([
         { outcome: "confirm", targetKind: "schedule", targetId: schedId, targetVersion: "1766145600123456" },
       ]);
+    });
+
+    test("compact cards show primary bot advice, self-request note, or no-advice note without changing buttons", async () => {
+      const embedURL = `${ORIGIN}/embed/workflow-proposals/${PROPOSAL}?token=tok1`;
+      let adviceVerdict = "approve";
+      let adviceBot = "Chief of Staff";
+      let adviceReason = "The seedlings <b>need water</b> today.";
+      let fromPrimary = false;
+      const h = start((sql) => {
+        if (sql.includes("FROM workflow_prefills WHERE")) return { isError: false, structuredContent: { columns: [], rows: [] } };
+        return sqlResult({
+          id: PROPOSAL, operation: "run", summary: "Refresh nursery inventory", input: "Run inventory sync", host: "host-1", repo: "/w/app",
+          asker_name: "Gardener", workflow_name: "Nursery", effective_status: "pending", revision: 1, dep_count: 0,
+          advice_bot_name: adviceBot, advice_verdict: adviceVerdict, advice_reason: adviceReason, from_primary_bot: fromPrimary,
+        });
+      }, ORIGIN, {}, chatHost);
+      await settle();
+      h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}`, embedURL } } });
+      await settle();
+      const adv = document.querySelector("[data-advice]") as HTMLElement | null;
+      expect(adv).not.toBeNull();
+      expect(adv?.dataset.adviceVerdict).toBe("approve");
+      expect(adv?.textContent).toBe("Chief of Staff: Approve. The seedlings <b>need water</b> today.");
+      // Untrusted HTML in reason must NOT be parsed as DOM nodes (plain text only).
+      expect(adv?.querySelector("b")).toBeNull();
+      expect(document.querySelector("iframe.embed-frame")).not.toBeNull();
+
+      // When advice is cleared on refresh (e.g. proposal edited), the card falls back to "No advice yet."
+      adviceVerdict = "";
+      adviceBot = "";
+      adviceReason = "";
+      env!.window.document.dispatchEvent(new Event("visibilitychange") as never);
+      await settle();
+      const pendingAdv = document.querySelector("[data-advice]") as HTMLElement | null;
+      expect(pendingAdv?.hasAttribute("data-advice-pending")).toBe(true);
+      expect(pendingAdv?.textContent).toBe("No advice yet.");
+      host?.deliver({ jsonrpc: "2.0", id: 999, method: "ui/resource-teardown", params: {} });
+      await env?.cleanup();
+
+      // Primary bot's own request shows self-request note.
+      fromPrimary = true;
+      const h2 = start((sql) => {
+        if (sql.includes("FROM workflow_prefills WHERE")) return { isError: false, structuredContent: { columns: [], rows: [] } };
+        return sqlResult({
+          id: PROPOSAL, operation: "run", summary: "Chief's own run", input: "Do work", host: "host-1", repo: "/w/app",
+          asker_name: "Chief of Staff", workflow_name: "Nursery", effective_status: "pending", revision: 1, dep_count: 0,
+          advice_bot_name: "", advice_verdict: "", advice_reason: "", from_primary_bot: true,
+        });
+      }, ORIGIN, {}, chatHost);
+      await settle();
+      h2.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}`, embedURL } } });
+      await settle();
+      const selfAdv = document.querySelector("[data-advice]") as HTMLElement | null;
+      expect(selfAdv?.hasAttribute("data-advice-self")).toBe(true);
+      expect(selfAdv?.textContent).toBe("Own request — no separate advice.");
+      host?.deliver({ jsonrpc: "2.0", id: 999, method: "ui/resource-teardown", params: {} });
+      await env?.cleanup();
+
+      // Advice on a request that changes the primary bot itself says "<Bot>, about itself: ..."
+      const h3 = start((sql) => {
+        if (sql.includes("FROM workflow_prefills WHERE")) return { isError: false, structuredContent: { columns: [], rows: [] } };
+        return sqlResult({
+          id: PROPOSAL, operation: "bot_update", summary: "Let Chief chat while a goal runs", workflow_name: "Chief of Staff",
+          asker_name: "Gardener", effective_status: "pending", revision: 1,
+          advice_bot_name: "Chief of Staff", advice_verdict: "approve", advice_reason: "Lets me answer chat during goals.",
+          advice_about_self: true, from_primary_bot: false,
+        });
+      }, ORIGIN, {}, chatHost);
+      await settle();
+      h3.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}`, embedURL } } });
+      await settle();
+      const aboutAdv = document.querySelector("[data-advice]") as HTMLElement | null;
+      expect(aboutAdv?.textContent).toBe("Chief of Staff, about itself: Approve. Lets me answer chat during goals.");
     });
   });
 });

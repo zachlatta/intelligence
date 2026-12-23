@@ -128,10 +128,38 @@ const pill = "tap inline-flex shrink-0 items-center justify-center rounded-full 
 const primaryPill = cx(pill, "border-accent bg-accent text-on-accent hover:text-on-accent");
 const quietPill = cx(pill, "border-line-strong bg-transparent text-fg hover:text-fg");
 
+function adviceVerdictLabel(v: string | undefined): string {
+  switch (v) {
+    case "approve": return "Approve";
+    case "not_now": return "Not now";
+    case "look_first": return "Look first";
+    default: return "";
+  }
+}
+
+function NeedAdvice({ need: n }: { need: Need }): ReactNode {
+  if (n.kind !== "proposal" && n.kind !== "permission") return null;
+  const label = adviceVerdictLabel(n.adviceVerdict);
+  if (label && n.adviceReason) {
+    const border = n.adviceVerdict === "approve" ? "border-green" : n.adviceVerdict === "look_first" ? "border-orange" : "border-line-strong";
+    const speaker = n.adviceAboutSelf ? `${n.adviceBotName}, about itself` : n.adviceBotName;
+    return (
+      <span data-advice data-advice-verdict={n.adviceVerdict}
+        className={cx("mt-0.5 block border-0 border-l-2 border-solid pl-2 text-[12.5px] leading-snug text-fg-2 wrap-anywhere", border)}>
+        <strong className="font-semibold text-fg">{speaker}: {label}.</strong> {n.adviceReason}
+      </span>
+    );
+  }
+  if (n.fromPrimaryBot) {
+    return <span data-advice data-advice-self className="mt-0.5 block text-[12px] text-muted">Own request — no separate advice.</span>;
+  }
+  return null;
+}
+
 function NeedRow({ need: n, now, bot, steady, use }: { need: Need; now: number; bot: BotRosterRow | undefined; steady: () => boolean; use: Use }): ReactNode {
   const engine = useEngine();
   const { opened, busy, setOpened, setBusy } = use;
-  const ask = useRef<HTMLSpanElement>(null);
+  const [ask, setAsk] = useState<HTMLSpanElement | null>(null);
   const cut = useCut(ask, n.text);
   const preview = n.action === "preview" || (n.action === "decide" && cut);
   const inlineAnswer = n.kind === "run" && n.action === "answer";
@@ -156,7 +184,8 @@ function NeedRow({ need: n, now, bot, steady, use }: { need: Need; now: number; 
         <span data-asker className="min-w-0 flex-1 truncate text-[14.5px] font-semibold text-fg">{n.asker}</span>
         <time dateTime={n.askedAt} title={`Waits for ${wait.long}`} aria-label={`waits for ${wait.long}`} className="shrink-0 text-[12.5px] tabular-nums text-muted">{wait.short}</time>
       </span>
-      <span ref={ask} data-ask className="line-clamp-2 text-[13.5px] text-fg-2 wrap-anywhere">{n.text}</span>
+      <span ref={setAsk} data-ask className="line-clamp-2 text-[13.5px] text-fg-2 wrap-anywhere">{n.text}</span>
+      <NeedAdvice need={n} />
     </>
   );
   const body = "flex min-w-0 flex-col gap-0.5 text-fg no-underline hover:text-fg";
@@ -193,19 +222,24 @@ function NeedRow({ need: n, now, bot, steady, use }: { need: Need; now: number; 
   );
 }
 
-/** useCut says whether the two lines of a row leave out some of its words. */
-function useCut(ref: { current: HTMLElement | null }, text: string): boolean {
+/**
+ * useCut says whether the two lines of a row leave out some of its words. It takes the element, not a
+ * ref: a row that turns out cut goes from a link to a button, which mounts its words anew.
+ */
+function useCut(el: HTMLElement | null, text: string): boolean {
   const [cut, setCut] = useState(false);
   useLayoutEffect(() => {
-    const el = ref.current;
     if (!el) return;
-    const look = (): void => setCut(el.scrollHeight > el.clientHeight + 1);
+    const look = (): void => {
+      if (!el.isConnected) return;
+      setCut(el.scrollHeight > el.clientHeight + 1);
+    };
     look();
     if (typeof ResizeObserver !== "function") return;
     const watch = new ResizeObserver(look);
     watch.observe(el);
     return () => watch.disconnect();
-  }, [ref, text]);
+  }, [el, text]);
   return cut;
 }
 

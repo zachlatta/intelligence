@@ -12,7 +12,7 @@ import { FakeEventSource } from "./testutil/eventsource.ts";
 const NOW = Date.parse("2026-12-21T12:00:00Z");
 const ago = (minutes: number): string => new Date(NOW - minutes * 60_000).toISOString();
 const need = (id: string, over: Partial<NeedsYouRow> = {}): NeedsYouRow =>
-  ({ kind: "proposal", id, botId: "", threadId: "", asker: "Scout", text: `ask ${id}`, action: "decide", revision: 1, askedAt: ago(10), older: false, ...over });
+  ({ kind: "proposal", id, botId: "", threadId: "", asker: "Scout", text: `ask ${id}`, action: "decide", revision: 1, askedAt: ago(10), older: false, adviceBotName: "", adviceVerdict: "", adviceReason: "", adviceAboutSelf: false, fromPrimaryBot: false, ...over });
 const out = (clientId: string, over: Partial<OutMessage> = {}): OutMessage =>
   ({ clientId, botId: "b1", threadId: "th-1", text: "Water the plants", body: "", files: [], status: "failed", error: "No connection.", createdAt: ago(5), serverId: 0, ...over });
 const nameOf = (id: string): string => (id === "b1" ? "Fern" : "a bot");

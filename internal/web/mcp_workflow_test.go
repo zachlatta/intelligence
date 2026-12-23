@@ -203,7 +203,7 @@ func TestMCPWorkflowPrefillOnAPendingRunProposal(t *testing.T) {
 		want string
 	}{
 		{map[string]any{"target": prop[:8]}, "at least one"},
-		{map[string]any{"target": prop, "recommend": "send_back"}, "approve or deny"},
+		{map[string]any{"target": prop, "recommend": "send_back"}, "approve, deny, not_now or look_first"},
 		{map[string]any{"target": prop, "note": "a\x00b"}, "NUL"},
 		{map[string]any{"target": prop, "summary": strings.Repeat("s", 2001)}, "2000"},
 		{map[string]any{"target": prop, "host": "no-such-host"}, "host"},

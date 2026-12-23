@@ -223,6 +223,18 @@ type proposalView struct {
 	Dependencies                                                                                                                       []dependencyItem
 	Dependents                                                                                                                         []dependencyItem
 	Prefill                                                                                                                            *prefillView
+	AdviceBotName, AdviceVerdict, AdviceReason                                                                                         string
+	AdviceAboutSelf                                                                                                                    bool
+	FromPrimaryBot                                                                                                                     bool
+}
+
+func (p proposalView) AdviceVerdictLabel() string { return bot.AdviceVerdictLabel(p.AdviceVerdict) }
+
+func (p proposalView) AdviceSpeaker() string {
+	if p.AdviceAboutSelf {
+		return p.AdviceBotName + ", about itself"
+	}
+	return p.AdviceBotName
 }
 
 type proposalEventView struct {
@@ -377,13 +389,25 @@ func (c proposalComment) AnswerPending() bool {
 }
 
 func readProposalViews(ctx context.Context, v viewer, id, wid string) ([]proposalView, error) {
-	rows, err := v.pool.Query(ctx, `SELECT id::text,coalesce(workflow_id::text,''),coalesce(bot_id::text,''),bot_slug,bot_name,summary,operation,proposer,proposed_by,run_id,effective_status,
- withdraw_reason,coalesce(reject_reason,''),coalesce(replaces_id::text,''),created_at,expires_at,decided_at,undone_at,before_state,proposed_state,after_state,undo_state,
- (SELECT t.created_at FROM mcp_tokens t WHERE 'mcp:' || t.id::text = proposer) AS token_created_at,input,coalesce(started_run_id::text,''),secret_slots,host,repo,
- revision,decided_by,coalesce(decided_agent_token_id::text,''),decided_agent_id,
- operation='run' AND EXISTS (SELECT 1 FROM hosts h WHERE h.name=host AND h.ephemeral)
- FROM workflow_proposal_status WHERE ($1='' OR id::text=$1) AND ($2='' OR workflow_id::text=$2)
- ORDER BY (effective_status='pending') DESC,created_at DESC,id LIMIT 200`, id, wid)
+	rows, err := v.pool.Query(ctx, `SELECT p.id::text,coalesce(p.workflow_id::text,''),coalesce(p.bot_id::text,''),p.bot_slug,p.bot_name,p.summary,p.operation,p.proposer,p.proposed_by,p.run_id,p.effective_status,
+ p.withdraw_reason,coalesce(p.reject_reason,''),coalesce(p.replaces_id::text,''),p.created_at,p.expires_at,p.decided_at,p.undone_at,p.before_state,p.proposed_state,p.after_state,p.undo_state,
+ (SELECT t.created_at FROM mcp_tokens t WHERE 'mcp:' || t.id::text = p.proposer) AS token_created_at,p.input,coalesce(p.started_run_id::text,''),p.secret_slots,p.host,p.repo,
+ p.revision,p.decided_by,coalesce(p.decided_agent_token_id::text,''),p.decided_agent_id,
+ p.operation='run' AND EXISTS (SELECT 1 FROM hosts h WHERE h.name=p.host AND h.ephemeral),
+ coalesce(adv.bot_name, ''), coalesce(adv.recommendation, ''), coalesce(adv.note, ''), coalesce(adv.about_self, false),
+ p.effective_status='pending' AND EXISTS (SELECT 1 FROM workflow_proposals wp
+   CROSS JOIN LATERAL asking_bot(wp.account_id, wp.owner_bot_id, CASE WHEN wp.proposer LIKE 'host:%' THEN substr(wp.proposer, 6) END, wp.filed_by_agent_id, wp.proposed_by, wp.created_at) k
+   JOIN bots b ON b.id = k.bot_id AND b.is_primary AND b.deleted_at IS NULL
+   WHERE wp.id = p.id)
+ FROM workflow_proposal_status p
+ LEFT JOIN LATERAL (
+   SELECT pf.bot_name, pf.recommendation, pf.note, pf.about_self
+   FROM workflow_prefills pf
+   WHERE p.effective_status='pending' AND pf.active AND pf.source = 'primary_bot' AND pf.target_kind = 'proposal' AND pf.proposal_id = p.id AND pf.revision = p.revision
+   ORDER BY pf.created_at DESC, pf.id DESC LIMIT 1
+ ) adv ON true
+ WHERE ($1='' OR p.id::text=$1) AND ($2='' OR p.workflow_id::text=$2)
+ ORDER BY (p.effective_status='pending') DESC,p.created_at DESC,p.id LIMIT 200`, id, wid)
 	if err != nil {
 		return nil, err
 	}
@@ -391,7 +415,7 @@ func readProposalViews(ctx context.Context, v viewer, id, wid string) ([]proposa
 		var p proposalView
 		var before, after, applied, undo, slotsJSON []byte
 		var onDevbox bool
-		err := row.Scan(&p.ID, &p.WorkflowID, &p.BotID, &p.BotSlug, &p.BotName, &p.Summary, &p.Operation, &p.Proposer, &p.ProposedBy, &p.RunID, &p.Status, &p.Reason, &p.RejectReason, &p.ReplacesID, &p.Created, &p.Expiry, &p.Decided, &p.Undone, &before, &after, &applied, &undo, &p.TokenCreated, &p.Input, &p.StartedRunID, &slotsJSON, &p.Host, &p.Repo, &p.Revision, &p.DecidedBy, &p.DecidedAgentTokenID, &p.DecidedAgentID, &onDevbox)
+		err := row.Scan(&p.ID, &p.WorkflowID, &p.BotID, &p.BotSlug, &p.BotName, &p.Summary, &p.Operation, &p.Proposer, &p.ProposedBy, &p.RunID, &p.Status, &p.Reason, &p.RejectReason, &p.ReplacesID, &p.Created, &p.Expiry, &p.Decided, &p.Undone, &before, &after, &applied, &undo, &p.TokenCreated, &p.Input, &p.StartedRunID, &slotsJSON, &p.Host, &p.Repo, &p.Revision, &p.DecidedBy, &p.DecidedAgentTokenID, &p.DecidedAgentID, &onDevbox, &p.AdviceBotName, &p.AdviceVerdict, &p.AdviceReason, &p.AdviceAboutSelf, &p.FromPrimaryBot)
 		if err != nil {
 			return p, err
 		}

@@ -41,19 +41,21 @@ const bot = (slug: string, id = `bot-${slug}`): BotRosterRow => ({
   openGoals: 0, model: "claude/claude-opus-5-6", modelIsGroup: false, host: "host-1", defaultThreadId: `th-${slug}`,
 });
 
+const noAdvice = { adviceBotName: "", adviceVerdict: "", adviceReason: "", adviceAboutSelf: false, fromPrimaryBot: false };
+
 const proposalNeed = (id = "00000000-0000-0000-0000-000000000010"): Need => ({
   key: `proposal:${id}`, kind: "proposal", id, asker: "Scout", text: "Run a test workflow",
-  askedAt: "2026-12-23T10:00:00Z", action: "decide", botId: "bot-scout", threadId: "th-scout", revision: 1, older: false, lostFiles: false,
+  askedAt: "2026-12-23T10:00:00Z", action: "decide", botId: "bot-scout", threadId: "th-scout", revision: 1, older: false, lostFiles: false, ...noAdvice,
 });
 
 const runNeed = (id = "00000000-0000-0000-0000-000000000020"): Need => ({
   key: `run:${id}`, kind: "run", id, asker: "Scout", text: "Which color?",
-  askedAt: "2026-12-23T10:00:00Z", action: "answer", botId: "bot-scout", threadId: "th-scout", revision: 0, older: false, lostFiles: false,
+  askedAt: "2026-12-23T10:00:00Z", action: "answer", botId: "bot-scout", threadId: "th-scout", revision: 0, older: false, lostFiles: false, ...noAdvice,
 });
 
 const failedNeed = (id = "00000000-0000-0000-0000-000000000030"): Need => ({
   key: `failed:${id}`, kind: "failed", id, asker: "Scout", text: "Turn failed",
-  askedAt: "2026-12-23T10:00:00Z", action: "retry", botId: "bot-scout", threadId: "th-scout", revision: 0, older: false, lostFiles: false,
+  askedAt: "2026-12-23T10:00:00Z", action: "retry", botId: "bot-scout", threadId: "th-scout", revision: 0, older: false, lostFiles: false, ...noAdvice,
 });
 
 const settle = (): Promise<void> => new Promise((r) => setTimeout(r, 0));
@@ -287,7 +289,7 @@ describe("bots_next haptics", () => {
     const permId = "00000000-0000-0000-0000-000000000066";
     const permNeed: Need = {
       key: `permission:${permId}:0`, kind: "permission", id: permId, asker: "Scout", text: "Grant temporary access",
-      askedAt: "2026-12-23T10:00:00Z", action: "decide", botId: "bot-scout", threadId: "th-scout", revision: 0, older: false, lostFiles: false,
+      askedAt: "2026-12-23T10:00:00Z", action: "decide", botId: "bot-scout", threadId: "th-scout", revision: 0, older: false, lostFiles: false, ...noAdvice,
     };
     globalThis.fetch = (async () => new Response(JSON.stringify({ error: "Expired" }), { status: 409, headers: { "Content-Type": "application/json" } })) as unknown as typeof fetch;
     expect(await engine.decide(permNeed, true)).toBe(false);

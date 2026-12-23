@@ -370,18 +370,39 @@ const PROPOSAL_DETAILS_SQL = `SELECT /* mcp-app:proposal-details */ p.id, p.oper
        CASE WHEN p.proposed_state IS NULL THEN NULL
             WHEN p.operation LIKE 'bot_%' THEN p.proposed_state - 'updatedAt'
             ELSE jsonb_build_object('name', p.proposed_state->'name',
-              'description', p.proposed_state->'description', 'definition', p.proposed_state->'definition') END AS proposed_doc
+              'description', p.proposed_state->'description', 'definition', p.proposed_state->'definition') END AS proposed_doc,
+       coalesce(adv.bot_name, '') AS advice_bot_name,
+       coalesce(adv.recommendation, '') AS advice_verdict,
+       coalesce(adv.note, '') AS advice_reason,
+       coalesce(adv.about_self, false) AS advice_about_self,
+       coalesce((SELECT b.is_primary FROM bots b WHERE b.id = k.bot_id AND b.deleted_at IS NULL), false) AS from_primary_bot
 FROM workflow_proposal_status p
 LEFT JOIN workflow_proposals wp ON wp.id = p.id
 LEFT JOIN LATERAL asking_bot(wp.account_id, wp.owner_bot_id, CASE WHEN wp.proposer LIKE 'host:%' THEN substr(wp.proposer, 6) END, wp.filed_by_agent_id, wp.proposed_by, wp.created_at) k ON true
+LEFT JOIN LATERAL (
+  SELECT pf.bot_name, pf.recommendation, pf.note, pf.about_self
+  FROM workflow_prefills pf
+  WHERE pf.active AND pf.source = 'primary_bot' AND pf.target_kind = 'proposal' AND pf.proposal_id = p.id
+  ORDER BY pf.created_at DESC, pf.id DESC LIMIT 1
+) adv ON true
 LEFT JOIN workflows w ON w.id = p.workflow_id
 LEFT JOIN workflow_runs r ON r.id = p.started_run_id
 WHERE p.id = '$ID' LIMIT 1`;
 
 const PROPOSAL_STATUS_SQL = `SELECT /* mcp-app:proposal-status */ p.id, p.operation, p.revision, p.effective_status, p.reject_reason,
        p.decided_at, p.started_run_id, r.status AS run_status,
+       coalesce(adv.bot_name, '') AS advice_bot_name,
+       coalesce(adv.recommendation, '') AS advice_verdict,
+       coalesce(adv.note, '') AS advice_reason,
+       coalesce(adv.about_self, false) AS advice_about_self,
        md5(coalesce(p.summary, '') || E'\x1f' || coalesce(p.input, '') || E'\x1f' || coalesce(p.host, '') || E'\x1f' || coalesce(p.repo, '') || E'\x1f' || coalesce(p.proposed_state::text, '')) AS content_hash
 FROM workflow_proposal_status p
+LEFT JOIN LATERAL (
+  SELECT pf.bot_name, pf.recommendation, pf.note, pf.about_self
+  FROM workflow_prefills pf
+  WHERE pf.active AND pf.source = 'primary_bot' AND pf.target_kind = 'proposal' AND pf.proposal_id = p.id
+  ORDER BY pf.created_at DESC, pf.id DESC LIMIT 1
+) adv ON true
 LEFT JOIN workflow_runs r ON r.id = p.started_run_id
 WHERE p.id = '$ID' LIMIT 1`;
 
@@ -425,7 +446,7 @@ FROM workflow_prefills WHERE id = '$ID' LIMIT 1`;
 
 const PROPOSAL_PREFILL_SQL = `SELECT /* mcp-app:proposal-prefill */ id, target_kind, recommendation, note, summary, input,
        reply_text, repo, host, status, active, created_by
-FROM workflow_prefills WHERE proposal_id = '$ID' AND target_kind = 'proposal' AND active
+FROM workflow_prefills WHERE proposal_id = '$ID' AND target_kind = 'proposal' AND active AND source <> 'primary_bot'
 ORDER BY created_at DESC, id LIMIT 1`;
 
 const SCHEDULE_SQL = `SELECT /* mcp-app:schedule */ s.id, s.name, s.status, s.approved_at, w.name AS workflow_name,
@@ -458,9 +479,19 @@ const AGENT_TOKEN_SQL = `SELECT /* mcp-app:agent-token */ to_jsonb(t) AS request
        (SELECT coalesce(jsonb_agg(jsonb_build_object('id', w.workflow_id, 'name', w.workflow_name, 'deleted', w.workflow_deleted,
                'requested', w.requested, 'granted', w.granted, 'project', w.project, 'host', w.workflow_host,
                'runtime', w.workflow_runtime) ORDER BY lower(w.workflow_name), w.workflow_id), '[]'::jsonb)
-         FROM agent_approval_token_workflows w WHERE w.token_id = t.id) AS workflows
+         FROM agent_approval_token_workflows w WHERE w.token_id = t.id) AS workflows,
+       coalesce(adv.bot_name, '') AS advice_bot_name,
+       coalesce(adv.recommendation, '') AS advice_verdict,
+       coalesce(adv.note, '') AS advice_reason,
+       coalesce((SELECT b.is_primary FROM bots b WHERE b.id = k.bot_id AND b.deleted_at IS NULL), false) AS from_primary_bot
 FROM agent_approval_token_status t
 LEFT JOIN LATERAL asking_bot(t.account_id, t.bot_id, t.requested_host, t.requested_agent_id, t.requested_agent_id, t.created_at) k ON true
+LEFT JOIN LATERAL (
+  SELECT pf.bot_name, pf.recommendation, pf.note
+  FROM workflow_prefills pf
+  WHERE pf.active AND pf.source = 'primary_bot' AND pf.target_kind = 'permission' AND pf.token_id = t.id
+  ORDER BY pf.created_at DESC, pf.id DESC LIMIT 1
+) adv ON true
 WHERE t.id = '$ID' LIMIT 1`;
 
 // Every column of agent_approval_token_status the card knows how to show. Any other column that
@@ -1745,6 +1776,46 @@ function buildCompactDetails(t: Target, d: Row, s: Row): HTMLElement {
   return details;
 }
 
+function adviceVerdictLabel(v: string): string {
+  switch (v) {
+    case "approve": return "Approve";
+    case "not_now": return "Not now";
+    case "look_first": return "Look first";
+    default: return "";
+  }
+}
+
+function buildAdviceEl(t: Target, d: Row, s: Row): HTMLElement | null {
+  if (t.kind !== "proposal" && t.kind !== "agent_token") return null;
+  const hasStatusAdvice = "advice_verdict" in s;
+  const verdict = hasStatusAdvice ? str(s.advice_verdict) : str(d.advice_verdict);
+  const botName = hasStatusAdvice ? str(s.advice_bot_name) : str(d.advice_bot_name);
+  const reason = hasStatusAdvice ? str(s.advice_reason) : str(d.advice_reason);
+  const aboutSelf = hasStatusAdvice
+    ? (s.advice_about_self === true || str(s.advice_about_self) === "true")
+    : (d.advice_about_self === true || str(d.advice_about_self) === "true");
+  const label = adviceVerdictLabel(verdict);
+  if (label && reason) {
+    const p = el("p", "card-advice v-" + verdict);
+    p.dataset.advice = "";
+    p.dataset.adviceVerdict = verdict;
+    const speaker = (botName || "Primary bot") + (aboutSelf ? ", about itself" : "");
+    p.append(el("strong", "", speaker + ": " + label + "."), document.createTextNode(" " + reason));
+    return p;
+  }
+  if (d.from_primary_bot === true || str(d.from_primary_bot) === "true") {
+    const p = el("p", "card-advice muted", "Own request — no separate advice.");
+    p.dataset.advice = "";
+    p.dataset.adviceSelf = "";
+    return p;
+  }
+  if (state.prefill) return null;
+  const p = el("p", "card-advice muted", "No advice yet.");
+  p.dataset.advice = "";
+  p.dataset.advicePending = "";
+  return p;
+}
+
 function renderCompact(shell: Element, body: Element, embedSlot: Element, detailsSlot: Element, chatSlot: Element): void {
   shell.classList.add("compact");
   const card = el("div", "card-body");
@@ -1915,6 +1986,8 @@ function renderCompact(shell: Element, body: Element, embedSlot: Element, detail
   }
 
   card.append(el("p", "card-summary", sentence));
+  const adviceEl = buildAdviceEl(t, d, s);
+  if (adviceEl) card.append(adviceEl);
   let tooLargeDiff = false;
   if (state.readOpened) {
     const built = buildWholeBox(t, d, s, facts);
@@ -2111,6 +2184,10 @@ function render(): void {
   if (meta.childElementCount) card.append(meta);
 
   const s = state.status ?? {};
+  if (t && isPendingTarget()) {
+    const adviceEl = buildAdviceEl(t, d, s);
+    if (adviceEl) card.append(adviceEl);
+  }
   if (t?.kind === "signoff") {
     const waits = !!state.status && signoffWaits(t, state.status);
     block(card, waits ? "The run asks" : "The run asked", str(s.ask_text) || str(d.ask_text), "prose");
@@ -2233,23 +2310,34 @@ function renderPrefill(card: HTMLElement): void {
   const args = state.args;
   const own = state.target?.prefillId ?? "";
   if (!state.target || (!own && !p)) return;
-  const rec = str(p?.recommendation) || (own ? str(args.recommend) : "");
+  const d = state.details ?? {};
+  const s = state.status ?? {};
+  const hasPrimaryAdvice = Boolean(("advice_verdict" in s ? str(s.advice_verdict) : str(d.advice_verdict)) && ("advice_reason" in s ? str(s.advice_reason) : str(d.advice_reason)));
+  const fromArgs = (k: string): string => (own ? str(args[k]) : "");
+  const sum = str(p?.summary) || fromArgs("summary");
+  const host = str(p?.host) || fromArgs("host");
+  const repo = str(p?.repo) || fromArgs("repo");
+  const inp = str(p?.input) || fromArgs("input");
+  const hasProposalEdits = state.target.kind === "proposal" && Boolean(sum || host || repo || inp);
+  // While primary-bot advice is active on a proposal, never show a second opinion from an MCP prefill;
+  // keep any suggested edits visible without the prefill's recommendation/note.
+  if (hasPrimaryAdvice && state.target.kind === "proposal" && !hasProposalEdits) return;
+  const rec = hasPrimaryAdvice && state.target.kind === "proposal" ? "" : (str(p?.recommendation) || (own ? str(args.recommend) : ""));
   const box = el("section", "prefill");
   const head = el("div", "prefill-head");
-  head.append(el("span", "label", "Suggestion for you"));
+  head.append(el("span", "label", hasPrimaryAdvice && state.target.kind === "proposal" ? "Suggested edits" : "Suggestion for you"));
   if (rec) head.append(pill("Recommends " + rec.replace("_", " "), rec === "deny" ? "bad" : rec === "approve" ? "ok" : "info"));
   if (p && p.active === false) head.append(pill(str(p.status) === "dismissed" ? "Dismissed" : "No longer waiting", "muted"));
   box.append(head);
-  const fromArgs = (k: string): string => (own ? str(args[k]) : "");
-  const note = str(p?.note) || fromArgs("note");
+  const note = hasPrimaryAdvice && state.target.kind === "proposal" ? "" : (str(p?.note) || fromArgs("note"));
   if (note) box.append(el("p", "note", note));
   if (state.target.kind === "ask") {
-    block(box, "Drafted reply", str(p?.reply_text) || str(p?.input) || fromArgs("input"));
+    block(box, "Drafted reply", str(p?.reply_text) || inp);
   } else {
-    field(box, "Summary", str(p?.summary) || fromArgs("summary"));
-    field(box, "Host", str(p?.host) || fromArgs("host"));
-    field(box, "Repo", str(p?.repo) || fromArgs("repo"));
-    block(box, "Suggested brief", str(p?.input) || fromArgs("input"));
+    field(box, "Summary", sum);
+    field(box, "Host", host);
+    field(box, "Repo", repo);
+    block(box, "Suggested brief", inp);
   }
   card.append(box);
 }

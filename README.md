@@ -60,10 +60,10 @@ One binary, with these commands:
   their descriptions, `intelligence describe <name>` one relation's columns, and `intelligence
   readme` prints the SQL guide (the MCP readme, with these commands for its tools). Not inside a V2
   run's container: its agent socket serves only the run's own moves.
-- `intelligence bot ls|show|create|message|file|routine|reply|quiet|notify|done|fail|session|runs`: bots
+- `intelligence bot ls|show|create|message|file|routine|reply|advise|quiet|notify|done|fail|session|runs`: bots
   (Bots, below). `ls` and `show <slug|id>` read through `/api/sql` with the host's key; `create`,
   `message`, `file put|rm` and `routine create|run|test-gate` act with an agent approval token; `reply`,
-  `quiet`, `notify`, `file ls|read|write|rm|search`, `routine ls|create|update|pause|resume|rm`,
+  `advise`, `quiet`, `notify`, `file ls|read|write|rm|search`, `routine ls|create|update|pause|resume|rm`,
   `done`, `fail`, `session request|status|revoke`,
   `runs approve|deny|reply|input|escalate|cancel|launch` and `proposals approve|reject|edit|withdraw` take `--turn <id>` and act, with the host's key, only
   for the bot turn this host runs (`session`, `runs` and `proposals` with the bot's agent session: Bots, Agent
@@ -292,8 +292,10 @@ The hierarchy is hosts > workspaces > agents:
   starts; the same for every account, as they hold no account's state), `whats_new_seen` (which
   entries the account has seen) and the view `whats_new_unseen` (those it has not): What's New, below.
 - `workflow_prefill_entries` (MCP clients' suggested edits to pending run proposals and drafted
-  replies to waiting asks; the view `workflow_prefills` reads them with whether each is still
-  active): MCP reads and reviewed proposals, below.
+  replies to waiting asks, plus the primary bot's one-line advice on open proposals and permission
+  requests via `intelligence bot advise` / `POST /api/bot-turns/{id}/advise`, pinned to revision;
+  the view `workflow_prefills` reads them with `source` (`primary_bot`, `mcp` or `account`),
+  `active`, `bot_name` and `about_self`): MCP reads and reviewed proposals, below.
 - `broker_provider_logins` (the subscription broker's own logins: provider, login, status, when
   the held access token and the sign-in end, refresh schedule and last error, and the grant only as
   AES-256-GCM ciphertext sealed with `INTELLIGENCE_SECRETS_KEY` and bound to its row),
@@ -1861,7 +1863,7 @@ container with no checkout: its agents work in `/work/home`, and it keeps no che
   /api/v2/run-credentials/git-credential`, with the run credential and the container id added) and
   this run's own `/api/workflow-runs/{id}/(moves|suggestions|answers|answer-resolution|secrets/fetch)`,
   with the host key added host-side. A container bot turn's socket forwards only its own turn's
-  `/v2/bot-turns/{id}/(reply|quiet|notify|files|done|fail|agent-session)`, `.../runs/<run>/(approve|deny|reply|input|escalate|cancel)`
+  `/v2/bot-turns/{id}/(reply|advise|quiet|notify|files|done|fail|agent-session)`, `.../runs/<run>/(approve|deny|reply|input|escalate|cancel)`
   and `.../workflows/<id>/runs`, with the run credential and the container id added too, and of the
   agent's headers only `Accept`, `X-Paseo-Agent-Id` and `Idempotency-Key` (Bots, V2 container turns
   and Agent sessions).
@@ -2814,7 +2816,18 @@ approves it) and Dismiss (`POST /api/workflow-prefills/{id}/dismiss`); the run p
 prefill above the reply box, which holds the drafted reply, and when several waiting runs have
 drafted replies, Needs you on `/workflows` offers Review N prefilled replies to send them together
 (`POST /api/workflow-runs/replies`). These routes need the browser session.
-The view `workflow_prefills` lists every prefill with `source` and `active`.
+The view `workflow_prefills` lists every prefill and primary-bot advice entry with `source`
+(`primary_bot`, `mcp` or `account`), `active`, `bot_name`, `revision`, `token_id` and `about_self`.
+For open proposals and permission requests (`target_kind` `proposal` or `permission`), the account's
+live primary bot records, replaces or withdraws one-line advice (`approve`, `not_now` or `look_first`,
+reason at most 120 plain-text characters) via `intelligence bot advise` (`POST /api/bot-turns/{id}/advise`),
+never on its own requests. Primary-bot advice and other agents' prefills do not erase each other:
+while primary-bot advice is active, only the primary bot's opinion is shown (never two opinions),
+while any suggested edits from another agent's prefill remain usable. Advice is superseded automatically
+when a proposal changes revision or a request is decided; `not_now` advice is also delivered once to the
+asker via `TellAskers` without resuming any waiting goal. `WakePrimaryBotForAdvice` (in `RunStallWatchdog`)
+coalesces newly opened unadvised requests into one quiet wake for the primary bot, retrying up to 3 times
+with a 5-minute backoff if a wake ends without advising (and never re-waking after a deliberate withdrawal).
 
 The guide returns Markdown text. The three SQL tools return `columns`, `rows`, `rowCount`, `truncated`, as both JSON text and
 MCP `structuredContent`. The default is 1000 rows, maximum 10000, with the SQL timeout (5 seconds
@@ -5713,6 +5726,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `POST /api/bots/{id}/turns/{tid}/dismiss` `{}` | owner | 200 the turn: its message, which the bot failed to answer, no longer needs the owner (`dismissed_at`); 409 for any other turn |
 | `POST /api/bot-turns/{id}/reply` `{"text"}` | the turn's host | post the bot's reply to the turn's thread (`replied`, outcome `replied`) |
 | `POST /api/bot-turns/{id}/delegate` `{"to", "text"}` | the turn's host (primary bot only) | 201 delegate a task from the primary bot's active turn to another live bot (`origin_class = 'bot'`, depth-1 guarded, at most 5 per turn) |
+| `POST /api/bot-turns/{id}/advise` `{"id", "revision", "verdict", "reason"}` or `{"id", "revision", "withdraw": true}` | the turn's host (primary bot only) | 200 the primary bot's one-line advice on an open proposal or permission (`workflow_prefills`, `source = 'primary_bot'`), recorded, replaced or withdrawn; 403 on its own request, 409 when it is closed or at another revision |
 | `GET /api/bots/mcp/resource` (`?server=&uri=`) | owner | standard MCP `resources/read` proxy for Bot Chat MCP Apps (`ui://intelligence/review` in-process, or `ui://...` from PDW MCP under an opaque-origin CSP `sandbox allow-scripts allow-forms; img-src data:`) |
 | `POST /api/bots/mcp/tools/call` | owner | standard MCP Apps Host `tools/call` proxy for app-visible read-only tools (`query` for Intelligence via read-only `/api/sql`, or PDW tools verified as `readOnlyHint` + `visibility: ["app"]`) |
 | `POST /api/bot-turns/{id}/quiet` `{"summary"?}` | the turn's host | outcome `no_change`, nothing posted |
@@ -5777,7 +5791,9 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   | `run` | a workflow run that waits for the owner's answer (`workflow_run_wait_status.needs_owner`) | **Answer**, which opens the row in place with the whole question and a box for the reply, sent with the ask it answers (`askEventId`); for a sign-off or a secret, **Open**: the run's page |
   | `failed` | a chat turn that failed with the owner's message unanswered, until they write to that bot again in any thread (an answer to a goal that has to wait counts too) | **Retry** (**Resume and retry** while the bot is paused), or **Never mind** (`bot_turns.dismissed_at`), which takes it off on every device |
 
-  A row says who asks, what, on at most two lines, and how long it has waited. `needs_you.action` is
+  A row says who asks, what, on at most two lines, how long it has waited, and the primary bot's
+  one-line advice when it gave any (`needs_you.advice_*`; `from_primary_bot` marks its own requests,
+  which get none). Advice changes no button. `needs_you.action` is
   `review` where something needs a closer look: a proposal with secret slots, on a burst devbox or
   that changes a workflow or bot, and a wider or longer permission. Their row has no Approve, only
   the way to their page. Nothing else is approved unseen either. `decide` (one tap) is only for an ask

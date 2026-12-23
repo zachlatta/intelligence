@@ -40,7 +40,7 @@ func workflowMCPTools() []mcpTool {
 				"input":     map[string]any{"type": "string", "maxLength": workflow.MaxAPITextBytes, "description": "Pending run proposal: suggested full brief. Waiting ask: drafted reply"},
 				"repo":      str("Pending run proposal: suggested repository directory on the run's host", 1000),
 				"host":      str("Pending run proposal: suggested host, one of the account's hosts, or auto", 100),
-				"recommend": map[string]any{"type": "string", "enum": []string{"approve", "deny", "send_back", "answer"}, "description": "Pending proposal: approve or deny. Waiting ask: approve, send_back, answer or deny"},
+				"recommend": map[string]any{"type": "string", "enum": []string{"approve", "deny", "not_now", "look_first", "send_back", "answer"}, "description": "Pending proposal: approve, deny, not_now or look_first. Waiting ask: approve, send_back, answer or deny"},
 				"note":      str("Why, for the human", 2000),
 			}}, write, mcpUIToolMeta()},
 		{"suggest_model", "Pick a model from one of this account's model groups for an agent to launch, outside any workflow run (a run's agents use intelligence workflow suggest --run instead). The group is its token (such as frontier_models_model, with or without {{ }}), name or id: read model_groups with query. Returns the provider, model, thinking, login, host and launch flags (--provider ... --mode ...), or eligible=false with why nothing qualifies. Each suggestion is recorded in workflow_model_suggestions and briefly holds back its quota pool, like a run's, so ask once per agent you launch. It never launches an agent or switches a host's login.",
