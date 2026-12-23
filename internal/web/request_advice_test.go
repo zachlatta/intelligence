@@ -1,0 +1,276 @@
+package web
+
+import (
+	"encoding/json"
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/zachlatta/intelligence/internal/bot"
+)
+
+func TestRequestAdviceAPIAndLifecycle(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	host := sendReport(t, h, wfReport())
+	key := keyOf(t, h, "host-1")
+	wf := fixedWorkflow(t, h)
+
+	// Create primary bot ("Chief of Staff") and a specialist bot ("Gardener").
+	chief, chiefTurn := startedBotTurn(t, h, "chief")
+	needsExec(t, d, `UPDATE bots SET name = 'Chief of Staff', is_primary = true WHERE id = $1`, chief.ID)
+	gardener, gardenerTurn := startedBotTurn(t, h, "gardener")
+	needsExec(t, d, `UPDATE bots SET name = 'Gardener' WHERE id = $1`, gardener.ID)
+
+	// 1. Gardener proposes a run; another agent requests a permission.
+	propID := needsProposal(t, h, key, wf, "Water the north greenhouse", map[string]any{
+		"proposedBy": "bot:gardener",
+	}, nil)
+	run := askedRun(t, h, host, key, wf, "greenhouse job", "agent-a")
+	permID := requestAgentToken(t, h, key, `{"scope":"run","scopeValue":"`+run+`","actions":["input"],"ttl":"2h","reason":"Answer questions while the run works"}`).ID
+
+	// Primary bot also proposes a run (its own request) and asks for a session (its own permission).
+	ownPropID := needsProposal(t, h, key, wf, "Clean up old drafts", map[string]any{
+		"proposedBy": "bot:chief",
+	}, nil)
+	rec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+chiefTurn+"/agent-session",
+		`{"op":"request","scope":"all","actions":["input"],"ttl":"1h","reason":"Help answer runs"}`, hostJSON(key))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("chief session request = %d %s", rec.Code, rec.Body)
+	}
+	var ownPerm struct {
+		ID string `json:"id"`
+	}
+	decodeBotBody(t, rec.Body.Bytes(), &ownPerm)
+
+	advise := func(turnID string, body map[string]any) *http.Response {
+		b, _ := json.Marshal(body)
+		r := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+turnID+"/advise", string(b), hostJSON(key))
+		return r.Result()
+	}
+
+	// Non-primary bot is refused (403).
+	if res := advise(gardenerTurn, map[string]any{"id": propID, "revision": 1, "verdict": "approve", "reason": "Looks good."}); res.StatusCode != http.StatusForbidden {
+		t.Fatalf("non-primary advise = %d, want 403", res.StatusCode)
+	}
+
+	// Primary bot cannot advise on its own proposal or permission (403).
+	if res := advise(chiefTurn, map[string]any{"id": ownPropID, "revision": 1, "verdict": "approve", "reason": "I made this."}); res.StatusCode != http.StatusForbidden {
+		t.Fatalf("own proposal advise = %d, want 403", res.StatusCode)
+	}
+	if res := advise(chiefTurn, map[string]any{"id": ownPerm.ID, "revision": 0, "verdict": "approve", "reason": "My own session."}); res.StatusCode != http.StatusForbidden {
+		t.Fatalf("own permission advise = %d, want 403", res.StatusCode)
+	}
+
+	// Validation: reason > 120 chars, empty reason, invalid verdict, wrong revision.
+	if res := advise(chiefTurn, map[string]any{"id": propID, "revision": 1, "verdict": "approve", "reason": strings.Repeat("a", bot.MaxAdviceReason+1)}); res.StatusCode != http.StatusBadRequest {
+		t.Fatalf("too-long reason = %d, want 400", res.StatusCode)
+	}
+	if res := advise(chiefTurn, map[string]any{"id": propID, "revision": 1, "verdict": "maybe", "reason": "Unsure."}); res.StatusCode != http.StatusBadRequest {
+		t.Fatalf("bad verdict = %d, want 400", res.StatusCode)
+	}
+	if res := advise(chiefTurn, map[string]any{"id": propID, "revision": 2, "verdict": "approve", "reason": "Stale rev."}); res.StatusCode != http.StatusConflict {
+		t.Fatalf("wrong revision = %d, want 409", res.StatusCode)
+	}
+
+	// Primary bot advises on proposal (with "not now" normalized to "not_now") and permission ("look first" -> "look_first").
+	if res := advise(chiefTurn, map[string]any{"id": propID, "revision": 1, "verdict": "not now", "reason": "Wait until the irrigation sensor is back online."}); res.StatusCode != http.StatusOK {
+		t.Fatalf("proposal advise = %d, want 200", res.StatusCode)
+	}
+	if res := advise(chiefTurn, map[string]any{"id": permID, "revision": 0, "verdict": "look first", "reason": "Check whether this run still needs input."}); res.StatusCode != http.StatusOK {
+		t.Fatalf("permission advise = %d, want 200", res.StatusCode)
+	}
+
+	// Verify read-only SQL contract on request_advice_current and needs_you.
+	code, sqlRes := sqlPost(t, h, q(`SELECT request_kind, request_id::text, bot_name, verdict, reason, revision FROM request_advice_current ORDER BY request_kind`))
+	if code != http.StatusOK || len(sqlRes.Rows) != 2 {
+		t.Fatalf("request_advice_current = %d %+v", code, sqlRes.Rows)
+	}
+	if sqlRes.Rows[0][0] != "permission" || sqlRes.Rows[0][2] != "Chief of Staff" || sqlRes.Rows[0][3] != "look_first" {
+		t.Fatalf("permission advice row = %+v", sqlRes.Rows[0])
+	}
+	if sqlRes.Rows[1][0] != "proposal" || sqlRes.Rows[1][2] != "Chief of Staff" || sqlRes.Rows[1][3] != "not_now" {
+		t.Fatalf("proposal advice row = %+v", sqlRes.Rows[1])
+	}
+
+	// Verify needs_you marks primary bot's own requests with from_primary_bot = true and no advice.
+	code, ownRes := sqlPost(t, h, q(`SELECT id::text, from_primary_bot, advice_verdict FROM needs_you WHERE id IN ('`+ownPropID+`'::uuid, '`+ownPerm.ID+`'::uuid) ORDER BY kind`))
+	if code != http.StatusOK || len(ownRes.Rows) != 2 {
+		t.Fatalf("own requests in needs_you = %d %+v", code, ownRes.Rows)
+	}
+	for _, r := range ownRes.Rows {
+		if r[1] != true || r[2] != "" {
+			t.Fatalf("own request row = %+v, want from_primary_bot=true and empty advice_verdict", r)
+		}
+	}
+
+	// Editing the proposal to revision 2 invalidates and clears the revision-1 advice!
+	needsExec(t, d, `UPDATE workflow_proposals SET revision = 2, summary = 'Water the south greenhouse' WHERE id = $1::uuid`, propID)
+	if n := needsValue[int](t, d, `SELECT count(*) FROM request_advice WHERE request_kind = 'proposal' AND request_id = $1::uuid`, propID); n != 0 {
+		t.Fatalf("advice count after revision bump = %d, want 0", n)
+	}
+	if n := needsValue[int](t, d, `SELECT count(*) FROM request_advice_current WHERE request_kind = 'proposal' AND request_id = $1::uuid`, propID); n != 0 {
+		t.Fatalf("current advice count after revision bump = %d, want 0", n)
+	}
+	// Advising on revision 1 is now refused (409), while revision 2 succeeds (200).
+	if res := advise(chiefTurn, map[string]any{"id": propID, "revision": 1, "verdict": "approve", "reason": "Old rev."}); res.StatusCode != http.StatusConflict {
+		t.Fatalf("stale rev advise after edit = %d, want 409", res.StatusCode)
+	}
+	if res := advise(chiefTurn, map[string]any{"id": propID, "revision": 2, "verdict": "approve", "reason": "South greenhouse is dry."}); res.StatusCode != http.StatusOK {
+		t.Fatalf("rev 2 advise = %d, want 200", res.StatusCode)
+	}
+
+	// Deciding the proposal or permission clears its advice immediately.
+	if rec := call(t, h, http.MethodPost, "/api/workflow-proposals/"+propID+"/reject", `{"reason":"Not today"}`, sameOriginFetch); rec.Code != http.StatusOK {
+		t.Fatalf("reject proposal = %d %s", rec.Code, rec.Body)
+	}
+	if rec := call(t, h, http.MethodPost, "/api/agent-tokens/"+permID+"/deny", `{"note":"No need"}`, sameOriginFetch); rec.Code != http.StatusOK {
+		t.Fatalf("deny permission = %d %s", rec.Code, rec.Body)
+	}
+	if n := needsValue[int](t, d, `SELECT count(*) FROM request_advice_current`); n != 0 {
+		t.Fatalf("current advice after decisions = %d, want 0", n)
+	}
+	// Advising on a decided proposal is refused (409).
+	if res := advise(chiefTurn, map[string]any{"id": propID, "revision": 2, "verdict": "approve", "reason": "Already rejected."}); res.StatusCode != http.StatusConflict {
+		t.Fatalf("decided proposal advise = %d, want 409", res.StatusCode)
+	}
+}
+
+func TestWakePrimaryBotForAdviceCoalescesAndStaysQuiet(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	host := sendReport(t, h, wfReport())
+	key := keyOf(t, h, "host-1")
+	wf := fixedWorkflow(t, h)
+
+	// Set up an active primary bot with 24/7 quiet hours (day or night wake still runs!).
+	chief, _ := startedBotTurn(t, h, "chief")
+	needsExec(t, d, `UPDATE bots SET name = 'Chief of Staff', is_primary = true, quiet_hours = '{"start":"00:00","end":"23:59","tz":"UTC"}'::jsonb WHERE id = $1`, chief.ID)
+	// Finish the initial turn so we can cleanly count new turns.
+	needsExec(t, d, `UPDATE bot_turns SET status = 'succeeded', finished_at = now() WHERE bot_id = $1`, chief.ID)
+
+	// Create 2 proposals + 1 permission from others, plus 1 proposal from chief itself.
+	p1 := needsProposal(t, h, key, wf, "Refresh the nursery inventory", nil, nil)
+	p2 := needsProposal(t, h, key, wf, "Order compost bags", nil, nil)
+	ownP := needsProposal(t, h, key, wf, "Chief's own task", map[string]any{"proposedBy": "bot:chief"}, nil)
+	run := askedRun(t, h, host, key, wf, "nursery job", "agent-a")
+	perm := requestAgentToken(t, h, key, `{"scope":"run","scopeValue":"`+run+`","actions":["input"],"ttl":"2h","reason":"Answer questions"}`).ID
+
+	notifsBefore := needsValue[int](t, d, `SELECT count(*) FROM notification_events`)
+	ts := h.(*testServer)
+	if err := ts.srv.wf.WakePrimaryBotForAdvice(t.Context()); err != nil {
+		t.Fatalf("WakePrimaryBotForAdvice: %v", err)
+	}
+
+	// Exactly ONE wake message in Chief's "Request advice" thread containing p1, p2, and perm, and NOT ownP!
+	var msgCount int
+	var body, threadTitle string
+	if err := d.Owner.QueryRow(t.Context(), `SELECT count(*), coalesce(min(m.body), ''), coalesce(min(th.title), '')
+		FROM bot_messages m JOIN bot_threads th ON th.id = m.thread_id
+		WHERE m.bot_id = $1 AND m.origin_class = 'system' AND th.title = 'Request advice'`, chief.ID).Scan(&msgCount, &body, &threadTitle); err != nil {
+		t.Fatal(err)
+	}
+	if msgCount != 1 {
+		t.Fatalf("advice wake message count = %d, want 1 (coalesced)", msgCount)
+	}
+	for _, want := range []string{p1, p2, perm, "intelligence bot advise", "look_first", "intelligence bot quiet"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("wake body missing %q:\n%s", want, body)
+		}
+	}
+	if strings.Contains(body, ownP) {
+		t.Errorf("wake body should not include primary bot's own request %s", ownP)
+	}
+
+	// No owner notification and no unread increment!
+	if n := needsValue[int](t, d, `SELECT count(*) FROM notification_events`); n != notifsBefore {
+		t.Fatalf("notification_events = %d, want %d (no new owner notice)", n, notifsBefore)
+	}
+	if n := needsValue[int](t, d, `SELECT unread_count FROM bot_status WHERE id = $1`, chief.ID); n != 0 {
+		t.Fatalf("unread_count = %d, want 0", n)
+	}
+
+	// Running WakePrimaryBotForAdvice again does NOT wake a second time.
+	if err := ts.srv.wf.WakePrimaryBotForAdvice(t.Context()); err != nil {
+		t.Fatalf("second WakePrimaryBotForAdvice: %v", err)
+	}
+	if n := needsValue[int](t, d, `SELECT count(*) FROM bot_messages m JOIN bot_threads th ON th.id = m.thread_id WHERE m.bot_id = $1 AND th.title = 'Request advice'`, chief.ID); n != 1 {
+		t.Fatalf("wake count after idempotent pass = %d, want 1", n)
+	}
+
+	// Editing p1 to revision 2 wakes Chief again for the new revision!
+	needsExec(t, d, `UPDATE workflow_proposals SET revision = 2, summary = 'Refresh nursery inventory (updated)' WHERE id = $1::uuid`, p1)
+	if err := ts.srv.wf.WakePrimaryBotForAdvice(t.Context()); err != nil {
+		t.Fatalf("rev 2 WakePrimaryBotForAdvice: %v", err)
+	}
+	if n := needsValue[int](t, d, `SELECT count(*) FROM bot_messages m JOIN bot_threads th ON th.id = m.thread_id WHERE m.bot_id = $1 AND th.title = 'Request advice'`, chief.ID); n != 2 {
+		t.Fatalf("wake count after revision 2 = %d, want 2", n)
+	}
+}
+
+func TestRequestAdvicePagesRenderPlainTextAndStates(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	host := sendReport(t, h, wfReport())
+	key := keyOf(t, h, "host-1")
+	wf := fixedWorkflow(t, h)
+
+	chief, chiefTurn := startedBotTurn(t, h, "chief")
+	needsExec(t, d, `UPDATE bots SET name = 'Chief of Staff', is_primary = true WHERE id = $1`, chief.ID)
+
+	propAdvised := needsProposal(t, h, key, wf, "Water the north greenhouse", map[string]any{"proposedBy": "Gardener"}, nil)
+	propNone := needsProposal(t, h, key, wf, "Prune the hedges", map[string]any{"proposedBy": "Gardener"}, nil)
+	propOwn := needsProposal(t, h, key, wf, "Chief's own cleanup", map[string]any{"proposedBy": "bot:chief"}, nil)
+	run := askedRun(t, h, host, key, wf, "greenhouse job", "agent-a")
+	permAdvised := requestAgentToken(t, h, key, `{"scope":"run","scopeValue":"`+run+`","actions":["input"],"ttl":"2h","reason":"Answer while watering"}`).ID
+
+	// Record advice with HTML-like characters to confirm plain-text escaping.
+	for _, body := range []string{
+		`{"id":"` + propAdvised + `","revision":1,"verdict":"approve","reason":"Safe & <script>alert(1)</script> bounded."}`,
+		`{"id":"` + permAdvised + `","revision":0,"verdict":"look_first","reason":"Check the scope first."}`,
+	} {
+		if rec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+chiefTurn+"/advise", body, hostJSON(key)); rec.Code != http.StatusOK {
+			t.Fatalf("advise = %d %s", rec.Code, rec.Body)
+		}
+	}
+
+	// 1. Advised proposal page shows escaped plain text.
+	rec := call(t, h, http.MethodGet, "/workflow-proposals/"+propAdvised, "", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET advised proposal = %d", rec.Code)
+	}
+	html := rec.Body.String()
+	if !strings.Contains(html, "Chief of Staff: Approve.") || !strings.Contains(html, "&lt;script&gt;alert(1)&lt;/script&gt;") {
+		t.Fatalf("advised proposal page missing escaped advice:\n%s", html)
+	}
+	if strings.Contains(html, "<script>alert(1)</script>") {
+		t.Fatalf("advised proposal page rendered unescaped script tag")
+	}
+
+	// 2. Unadvised proposal page shows "No advice yet."
+	rec = call(t, h, http.MethodGet, "/workflow-proposals/"+propNone, "", nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "No advice yet.") {
+		t.Fatalf("unadvised proposal page = %d, missing No advice yet.", rec.Code)
+	}
+
+	// 3. Primary bot's own proposal page shows self-request note.
+	rec = call(t, h, http.MethodGet, "/workflow-proposals/"+propOwn, "", nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Own request — no separate advice.") {
+		t.Fatalf("own proposal page = %d, missing self-request note", rec.Code)
+	}
+
+	// 4. Agent tokens page shows advice on the pending permission request.
+	rec = call(t, h, http.MethodGet, "/agent-tokens", "", nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Chief of Staff: Look first.") || !strings.Contains(rec.Body.String(), "Check the scope first.") {
+		t.Fatalf("agent tokens page = %d, missing permission advice", rec.Code)
+	}
+
+	// 5. Needs you boot payload includes advice fields and fromPrimaryBot.
+	rows := needsRows(t, h)
+	if r := needOf(rows, propAdvised); r == nil || r.AdviceBotName != "Chief of Staff" || r.AdviceVerdict != "approve" {
+		t.Fatalf("needsYou advised proposal row = %+v", r)
+	}
+	if r := needOf(rows, propOwn); r == nil || !r.FromPrimaryBot || r.AdviceVerdict != "" {
+		t.Fatalf("needsYou own proposal row = %+v", r)
+	}
+}

@@ -52,7 +52,8 @@ Change, as an agent with an agent approval token (INTELLIGENCE_AGENT_TOKEN, --to
   intelligence bot file put <bot> --path <path> --content <text>|@<file>|- [--expect <sha256>|new]   (create or bot_edit)
   intelligence bot file rm <bot> --path <path>                                         (needs create or bot_edit)
 
-Propose bot changes for human review (this host's key, no agent token needed; prints id and approvalURL):
+Propose bot changes for human review (this host's key, no agent token needed; prints id and approvalURL;
+make the first line of --summary say in plain words what changes for the owner, with no settings names):
   intelligence bot propose create --slug <slug> --name <name> --summary <text> [...]
   intelligence bot propose update <bot> --summary <text> [--base-updated-at <RFC3339>] [...]
       e.g. to let one bot run three turns at once: intelligence bot propose update <bot> --max-turns 3 --summary "Chat while it works"
@@ -71,6 +72,7 @@ Propose bot changes for human review (this host's key, no agent token needed; pr
 Inside a turn, with this host's key, for the turn this host runs and its own bot only (--turn defaults to
 the turn the bot's agent runs now: $INTELLIGENCE_BOT_DIR/.turns/$PASEO_AGENT_ID, else .turn there, else $INTELLIGENCE_BOT_TURN_ID):
   intelligence bot reply --turn <id> --text <text>|@<file>|-
+  intelligence bot advise --turn <id> --id <request-id> [--revision <n>] --verdict approve|not_now|look_first --reason <text>|@<file>|-   (primary bot only; not on its own requests; reason <= 120 chars)
   intelligence bot delegate --turn <id> --to <slug|id> --text <text>|@<file>|- [--as-goal] [--title <t>] [--criteria <c>] [--max-rounds <n>]   (primary bot only; depth 1)
   intelligence bot goal ls [--bot <slug>] [--status open|all]
   intelligence bot goal show <id-or-prefix> [--bot <slug>]
@@ -167,8 +169,8 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	// Inside a container bot's turn (README, Bots: V2 container turns) the agent socket carries its
 	// turn's commands, and nothing else: the host adds its key and the turn's run credential.
 	inContainer := agentSock(getenv) != ""
-	if inContainer && !slices.Contains([]string{"reply", "delegate", "goal", "quiet", "notify", "file", "routine", "done", "fail", "session", "runs"}, cmd) {
-		fmt.Fprintln(stderr, "inside a container, intelligence bot serves only its turn: reply, delegate, goal, quiet, notify, file, routine, done, fail, session and runs")
+	if inContainer && !slices.Contains([]string{"reply", "advise", "delegate", "goal", "quiet", "notify", "file", "routine", "done", "fail", "session", "runs"}, cmd) {
+		fmt.Fprintln(stderr, "inside a container, intelligence bot serves only its turn: reply, advise, delegate, goal, quiet, notify, file, routine, done, fail, session and runs")
 		return 1
 	}
 	c := agentTokenClient{ctx: ctx, getenv: getenv, stdout: stdout, stderr: stderr, client: client, sleep: time.Sleep}
@@ -205,6 +207,8 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 	instructions, cron, tz, every, at, gate, overlap := str("instructions"), str("cron"), str("tz"), str("every"), str("at"), str("gate"), str("overlap")
 	modelClass, routineStatus := str("model-class"), str("status")
 	scope, runRef, actions, reason, input, idem := str("scope"), str("run"), str("actions"), str("reason"), str("input"), str("idempotency-key")
+	verdict := str("verdict")
+	revision := fs.Int("revision", 0, "")
 	proposalID := str("proposal")
 	why, proposedState := str("why"), str("proposed-state")
 	clearRepo := fs.Bool("clear-repo", false, "")
@@ -582,6 +586,28 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 			return usage(errors.Join(errors.New("reply needs --text <text>|@<file>|-"), err))
 		}
 		return withKey("/reply", map[string]string{"text": msg})
+	case "advise":
+		reqID := strings.TrimSpace(*goalIDFlag)
+		if reqID == "" && len(pos) > 0 {
+			reqID = strings.TrimSpace(pos[0])
+		}
+		if !uuidRe.MatchString(strings.ToLower(reqID)) {
+			return usage(errors.New("advise needs --id <request-uuid>"))
+		}
+		v := strings.TrimSpace(*verdict)
+		if v == "" {
+			return usage(errors.New("advise needs --verdict approve|not_now|look_first"))
+		}
+		rText, err := readText("--reason", *reason)
+		if err != nil || strings.TrimSpace(rText) == "" {
+			return usage(errors.Join(errors.New("advise needs --reason <text>|@<file>|-"), err))
+		}
+		return withKey("/advise", map[string]any{
+			"id":       strings.ToLower(reqID),
+			"revision": *revision,
+			"verdict":  v,
+			"reason":   rText,
+		})
 	case "delegate":
 		target := strings.TrimSpace(*to)
 		if target == "" && len(pos) > 0 {

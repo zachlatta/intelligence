@@ -1217,5 +1217,60 @@ describe("mcp review app", () => {
         { outcome: "confirm", targetKind: "schedule", targetId: schedId, targetVersion: "1766145600123456" },
       ]);
     });
+
+    test("compact cards show primary bot advice, self-request note, or no-advice note without changing buttons", async () => {
+      const embedURL = `${ORIGIN}/embed/workflow-proposals/${PROPOSAL}?token=tok1`;
+      let adviceVerdict = "approve";
+      let adviceBot = "Chief of Staff";
+      let adviceReason = "The seedlings <b>need water</b> today.";
+      let fromPrimary = false;
+      const h = start((sql) => {
+        if (sql.includes("workflow_prefills")) return { isError: false, structuredContent: { columns: [], rows: [] } };
+        return sqlResult({
+          id: PROPOSAL, operation: "run", summary: "Refresh nursery inventory", input: "Run inventory sync", host: "host-1", repo: "/w/app",
+          asker_name: "Gardener", workflow_name: "Nursery", effective_status: "pending", revision: 1, dep_count: 0,
+          advice_bot_name: adviceBot, advice_verdict: adviceVerdict, advice_reason: adviceReason, from_primary_bot: fromPrimary,
+        });
+      }, ORIGIN, {}, chatHost);
+      await settle();
+      h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}`, embedURL } } });
+      await settle();
+      const adv = document.querySelector("[data-advice]") as HTMLElement | null;
+      expect(adv).not.toBeNull();
+      expect(adv?.dataset.adviceVerdict).toBe("approve");
+      expect(adv?.textContent).toBe("Chief of Staff: Approve. The seedlings <b>need water</b> today.");
+      // Untrusted HTML in reason must NOT be parsed as DOM nodes (plain text only).
+      expect(adv?.querySelector("b")).toBeNull();
+      expect(document.querySelector("iframe.embed-frame")).not.toBeNull();
+
+      // When advice is cleared on refresh (e.g. proposal edited), the card falls back to "No advice yet."
+      adviceVerdict = "";
+      adviceBot = "";
+      adviceReason = "";
+      env!.window.document.dispatchEvent(new Event("visibilitychange") as never);
+      await settle();
+      const pendingAdv = document.querySelector("[data-advice]") as HTMLElement | null;
+      expect(pendingAdv?.hasAttribute("data-advice-pending")).toBe(true);
+      expect(pendingAdv?.textContent).toBe("No advice yet.");
+      host?.deliver({ jsonrpc: "2.0", id: 999, method: "ui/resource-teardown", params: {} });
+      await env?.cleanup();
+
+      // Primary bot's own request shows self-request note.
+      fromPrimary = true;
+      const h2 = start((sql) => {
+        if (sql.includes("workflow_prefills")) return { isError: false, structuredContent: { columns: [], rows: [] } };
+        return sqlResult({
+          id: PROPOSAL, operation: "run", summary: "Chief's own run", input: "Do work", host: "host-1", repo: "/w/app",
+          asker_name: "Chief of Staff", workflow_name: "Nursery", effective_status: "pending", revision: 1, dep_count: 0,
+          advice_bot_name: "", advice_verdict: "", advice_reason: "", from_primary_bot: true,
+        });
+      }, ORIGIN, {}, chatHost);
+      await settle();
+      h2.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}`, embedURL } } });
+      await settle();
+      const selfAdv = document.querySelector("[data-advice]") as HTMLElement | null;
+      expect(selfAdv?.hasAttribute("data-advice-self")).toBe(true);
+      expect(selfAdv?.textContent).toBe("Own request — no separate advice.");
+    });
   });
 });

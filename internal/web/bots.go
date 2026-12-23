@@ -54,6 +54,7 @@ func (a *app) botRoutes(mux *http.ServeMux) {
 	// a turn's host, with its key: only for the turn it runs, only its own bot; a container
 	// turn's also with its container's run token (botTurnBound)
 	mux.HandleFunc("POST /api/bot-turns/{id}/reply", a.hostWrite(a.botTurnBound(a.botTurnReply)))
+	mux.HandleFunc("POST /api/bot-turns/{id}/advise", a.hostWrite(a.botTurnBound(a.botTurnAdvise)))
 	mux.HandleFunc("POST /api/bot-turns/{id}/delegate", a.hostWrite(a.botTurnBound(a.botTurnDelegate)))
 	mux.HandleFunc("POST /api/bot-turns/{id}/quiet", a.hostWrite(a.botTurnBound(a.botTurnQuiet)))
 	mux.HandleFunc("POST /api/bot-turns/{id}/notify", a.hostWrite(a.botTurnBound(a.botTurnNotify)))
@@ -525,6 +526,28 @@ func (a *app) botTurnReply(acct accounts.Account, host string) http.HandlerFunc 
 		}
 		a.botEngine.Kick() // its turn settles once its agent idles, not at the next tick
 		botJSON(w, http.StatusCreated, m)
+	}
+}
+
+// botTurnAdvise: POST /api/bot-turns/{id}/advise {"id", "revision", "verdict", "reason"}:
+// 200 the recorded Advice. Primary bot only; refused on its own requests, closed requests, or stale revisions.
+func (a *app) botTurnAdvise(acct accounts.Account, host string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID       string `json:"id"`
+			Revision int    `json:"revision"`
+			Verdict  string `json:"verdict"`
+			Reason   string `json:"reason"`
+		}
+		if !decodeBot(w, r, &req) {
+			return
+		}
+		adv, err := a.bots.Advise(r.Context(), acct.ID, host, r.PathValue("id"), req.ID, req.Revision, req.Verdict, req.Reason)
+		if err != nil {
+			botAnswer(w, err)
+			return
+		}
+		botJSON(w, http.StatusOK, adv)
 	}
 }
 

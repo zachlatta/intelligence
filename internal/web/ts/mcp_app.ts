@@ -370,18 +370,27 @@ const PROPOSAL_DETAILS_SQL = `SELECT /* mcp-app:proposal-details */ p.id, p.oper
        CASE WHEN p.proposed_state IS NULL THEN NULL
             WHEN p.operation LIKE 'bot_%' THEN p.proposed_state - 'updatedAt'
             ELSE jsonb_build_object('name', p.proposed_state->'name',
-              'description', p.proposed_state->'description', 'definition', p.proposed_state->'definition') END AS proposed_doc
+              'description', p.proposed_state->'description', 'definition', p.proposed_state->'definition') END AS proposed_doc,
+       coalesce(adv.bot_name, '') AS advice_bot_name,
+       coalesce(adv.verdict, '') AS advice_verdict,
+       coalesce(adv.reason, '') AS advice_reason,
+       coalesce((SELECT b.is_primary FROM bots b WHERE b.id = k.bot_id AND b.deleted_at IS NULL), false) AS from_primary_bot
 FROM workflow_proposal_status p
 LEFT JOIN workflow_proposals wp ON wp.id = p.id
 LEFT JOIN LATERAL asking_bot(wp.account_id, wp.owner_bot_id, CASE WHEN wp.proposer LIKE 'host:%' THEN substr(wp.proposer, 6) END, wp.filed_by_agent_id, wp.proposed_by, wp.created_at) k ON true
+LEFT JOIN request_advice_current adv ON adv.request_kind = 'proposal' AND adv.request_id = p.id AND adv.revision = p.revision
 LEFT JOIN workflows w ON w.id = p.workflow_id
 LEFT JOIN workflow_runs r ON r.id = p.started_run_id
 WHERE p.id = '$ID' LIMIT 1`;
 
 const PROPOSAL_STATUS_SQL = `SELECT /* mcp-app:proposal-status */ p.id, p.operation, p.revision, p.effective_status, p.reject_reason,
        p.decided_at, p.started_run_id, r.status AS run_status,
+       coalesce(adv.bot_name, '') AS advice_bot_name,
+       coalesce(adv.verdict, '') AS advice_verdict,
+       coalesce(adv.reason, '') AS advice_reason,
        md5(coalesce(p.summary, '') || E'\x1f' || coalesce(p.input, '') || E'\x1f' || coalesce(p.host, '') || E'\x1f' || coalesce(p.repo, '') || E'\x1f' || coalesce(p.proposed_state::text, '')) AS content_hash
 FROM workflow_proposal_status p
+LEFT JOIN request_advice_current adv ON adv.request_kind = 'proposal' AND adv.request_id = p.id AND adv.revision = p.revision
 LEFT JOIN workflow_runs r ON r.id = p.started_run_id
 WHERE p.id = '$ID' LIMIT 1`;
 
@@ -458,9 +467,14 @@ const AGENT_TOKEN_SQL = `SELECT /* mcp-app:agent-token */ to_jsonb(t) AS request
        (SELECT coalesce(jsonb_agg(jsonb_build_object('id', w.workflow_id, 'name', w.workflow_name, 'deleted', w.workflow_deleted,
                'requested', w.requested, 'granted', w.granted, 'project', w.project, 'host', w.workflow_host,
                'runtime', w.workflow_runtime) ORDER BY lower(w.workflow_name), w.workflow_id), '[]'::jsonb)
-         FROM agent_approval_token_workflows w WHERE w.token_id = t.id) AS workflows
+         FROM agent_approval_token_workflows w WHERE w.token_id = t.id) AS workflows,
+       coalesce(adv.bot_name, '') AS advice_bot_name,
+       coalesce(adv.verdict, '') AS advice_verdict,
+       coalesce(adv.reason, '') AS advice_reason,
+       coalesce((SELECT b.is_primary FROM bots b WHERE b.id = k.bot_id AND b.deleted_at IS NULL), false) AS from_primary_bot
 FROM agent_approval_token_status t
 LEFT JOIN LATERAL asking_bot(t.account_id, t.bot_id, t.requested_host, t.requested_agent_id, t.requested_agent_id, t.created_at) k ON true
+LEFT JOIN request_advice_current adv ON adv.request_kind = 'permission' AND adv.request_id = t.id AND adv.revision = 0
 WHERE t.id = '$ID' LIMIT 1`;
 
 // Every column of agent_approval_token_status the card knows how to show. Any other column that
@@ -1745,6 +1759,41 @@ function buildCompactDetails(t: Target, d: Row, s: Row): HTMLElement {
   return details;
 }
 
+function adviceVerdictLabel(v: string): string {
+  switch (v) {
+    case "approve": return "Approve";
+    case "not_now": return "Not now";
+    case "look_first": return "Look first";
+    default: return "";
+  }
+}
+
+function buildAdviceEl(t: Target, d: Row, s: Row): HTMLElement | null {
+  if (t.kind !== "proposal" && t.kind !== "agent_token") return null;
+  const hasStatusAdvice = "advice_verdict" in s;
+  const verdict = hasStatusAdvice ? str(s.advice_verdict) : str(d.advice_verdict);
+  const botName = hasStatusAdvice ? str(s.advice_bot_name) : str(d.advice_bot_name);
+  const reason = hasStatusAdvice ? str(s.advice_reason) : str(d.advice_reason);
+  const label = adviceVerdictLabel(verdict);
+  if (label && reason) {
+    const p = el("p", "card-advice v-" + verdict);
+    p.dataset.advice = "";
+    p.dataset.adviceVerdict = verdict;
+    p.append(el("strong", "", (botName || "Primary bot") + ": " + label + "."), document.createTextNode(" " + reason));
+    return p;
+  }
+  if (d.from_primary_bot === true || str(d.from_primary_bot) === "true") {
+    const p = el("p", "card-advice muted", "Own request — no separate advice.");
+    p.dataset.advice = "";
+    p.dataset.adviceSelf = "";
+    return p;
+  }
+  const p = el("p", "card-advice muted", "No advice yet.");
+  p.dataset.advice = "";
+  p.dataset.advicePending = "";
+  return p;
+}
+
 function renderCompact(shell: Element, body: Element, embedSlot: Element, detailsSlot: Element, chatSlot: Element): void {
   shell.classList.add("compact");
   const card = el("div", "card-body");
@@ -1915,6 +1964,8 @@ function renderCompact(shell: Element, body: Element, embedSlot: Element, detail
   }
 
   card.append(el("p", "card-summary", sentence));
+  const adviceEl = buildAdviceEl(t, d, s);
+  if (adviceEl) card.append(adviceEl);
   let tooLargeDiff = false;
   if (state.readOpened) {
     const built = buildWholeBox(t, d, s, facts);
@@ -2111,6 +2162,10 @@ function render(): void {
   if (meta.childElementCount) card.append(meta);
 
   const s = state.status ?? {};
+  if (t && isPendingTarget()) {
+    const adviceEl = buildAdviceEl(t, d, s);
+    if (adviceEl) card.append(adviceEl);
+  }
   if (t?.kind === "signoff") {
     const waits = !!state.status && signoffWaits(t, state.status);
     block(card, waits ? "The run asks" : "The run asked", str(s.ask_text) || str(d.ask_text), "prose");

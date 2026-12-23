@@ -99,7 +99,7 @@ func TestPromptSaysHowToWriteToTheOwner(t *testing.T) {
 			"The first sentence answers", "ask one thing next", "one word", "Never end with an ask",
 			"under 60 words", "about 80", "a draft to approve", "a list they asked for",
 			"your mistakes", "locked out", "unsafe, broken or unconfirmed", "waits on them", "deadline",
-			"run ids", "command names", "what you checked", "what you did not do", "https://",
+			"run ids", "command names", "settings names", "first line says what changes", "what you checked", "what you did not do", "https://",
 			"guest", "keep their own rules", "your own files",
 			"Every time", "home zone's first, then the owner's", "routine",
 			"A goal's answer, or a decision on your proposal or session request, wakes you", "\"Done\"", "Check other approvals yourself",

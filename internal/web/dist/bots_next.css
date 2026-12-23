@@ -642,6 +642,9 @@ body.bots-next-body {
 #bots-next .my-1 {
   margin-block: var(--spacing, 0.25rem);
 }
+#bots-next .mt-0\.5 {
+  margin-top: calc(var(--spacing, 0.25rem) * 0.5);
+}
 #bots-next .mt-1 {
   margin-top: var(--spacing, 0.25rem);
 }
@@ -1061,6 +1064,10 @@ body.bots-next-body {
   border-left-style: var(--tw-border-style);
   border-left-width: 1px;
 }
+#bots-next .border-l-2 {
+  border-left-style: var(--tw-border-style);
+  border-left-width: 2px;
+}
 #bots-next .border-dashed {
   --tw-border-style: dashed;
   border-style: dashed;
@@ -1072,6 +1079,9 @@ body.bots-next-body {
 #bots-next .border-accent {
   border-color: var(--accent);
 }
+#bots-next .border-green {
+  border-color: var(--green);
+}
 #bots-next .border-line {
   border-color: var(--line);
 }
@@ -1080,6 +1090,9 @@ body.bots-next-body {
 }
 #bots-next .border-muted {
   border-color: var(--muted);
+}
+#bots-next .border-orange {
+  border-color: var(--orange);
 }
 #bots-next .border-transparent {
   border-color: transparent;
@@ -1233,6 +1246,9 @@ body.bots-next-body {
 }
 #bots-next .pb-\[calc\(1rem\+env\(safe-area-inset-bottom\,0px\)\)\] {
   padding-bottom: calc(1rem + env(safe-area-inset-bottom,0px));
+}
+#bots-next .pl-2 {
+  padding-left: calc(var(--spacing, 0.25rem) * 2);
 }
 #bots-next .pl-3 {
   padding-left: calc(var(--spacing, 0.25rem) * 3);

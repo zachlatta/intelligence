@@ -28,16 +28,20 @@ const needsYouRunes = 260
 
 // needsYouRow is one thing that waits on the owner.
 type needsYouRow struct {
-	Kind     string    `json:"kind"` // goal, proposal, permission, run or failed
-	ID       string    `json:"id"`   // the goal, proposal, token, run or turn
-	BotID    string    `json:"botId"`
-	ThreadID string    `json:"threadId"`
-	Asker    string    `json:"asker"`
-	Text     string    `json:"text"`   // what is asked, as plain text on one line
-	Action   string    `json:"action"` // answer, decide, preview, review or retry (needs_you.action)
-	Revision int       `json:"revision"`
-	AskedAt  time.Time `json:"askedAt" tstype:"string"`
-	Older    bool      `json:"older"` // for over 7 days: folded
+	Kind           string    `json:"kind"` // goal, proposal, permission, run or failed
+	ID             string    `json:"id"`   // the goal, proposal, token, run or turn
+	BotID          string    `json:"botId"`
+	ThreadID       string    `json:"threadId"`
+	Asker          string    `json:"asker"`
+	Text           string    `json:"text"`   // what is asked, as plain text on one line
+	Action         string    `json:"action"` // answer, decide, preview, review or retry (needs_you.action)
+	Revision       int       `json:"revision"`
+	AskedAt        time.Time `json:"askedAt" tstype:"string"`
+	Older          bool      `json:"older"` // for over 7 days: folded
+	AdviceBotName  string    `json:"adviceBotName,omitempty"`
+	AdviceVerdict  string    `json:"adviceVerdict,omitempty"` // approve, not_now, look_first
+	AdviceReason   string    `json:"adviceReason,omitempty"`
+	FromPrimaryBot bool      `json:"fromPrimaryBot,omitempty"`
 }
 
 // needsYou is "needs": what waits on the owner, newest first, first and whenever it changes.
@@ -50,14 +54,16 @@ type needsYou struct {
 
 func readNeedsYou(ctx context.Context, p *pgxpool.Pool) (needsYou, error) {
 	rows, err := p.Query(ctx, `SELECT kind, id::text, coalesce(bot_id::text, ''), coalesce(thread_id::text, ''), asker, left(title, 1000), left(detail, 2000), action, revision,
-		asked_at, older, count(*) OVER ()::int, count(*) FILTER (WHERE NOT older) OVER ()::int FROM needs_you ORDER BY older, asked_at DESC, id LIMIT $1`, needsYouMost)
+		asked_at, older, advice_bot_name, advice_verdict, advice_reason, from_primary_bot,
+		count(*) OVER ()::int, count(*) FILTER (WHERE NOT older) OVER ()::int FROM needs_you ORDER BY older, asked_at DESC, id LIMIT $1`, needsYouMost)
 	if err != nil {
 		return needsYou{}, err
 	}
 	out := needsYou{Items: []needsYouRow{}}
 	var r needsYouRow
 	var title, detail string
-	_, err = pgx.ForEachRow(rows, []any{&r.Kind, &r.ID, &r.BotID, &r.ThreadID, &r.Asker, &title, &detail, &r.Action, &r.Revision, &r.AskedAt, &r.Older, &out.Total, &out.Recent}, func() error {
+	_, err = pgx.ForEachRow(rows, []any{&r.Kind, &r.ID, &r.BotID, &r.ThreadID, &r.Asker, &title, &detail, &r.Action, &r.Revision, &r.AskedAt, &r.Older,
+		&r.AdviceBotName, &r.AdviceVerdict, &r.AdviceReason, &r.FromPrimaryBot, &out.Total, &out.Recent}, func() error {
 		r.AskedAt = r.AskedAt.UTC()
 		r.Text = needsYouText(r.Kind, title, detail)
 		if r.Action == "decide" && !(needsYouShows(title) && needsYouShows(detail)) {
