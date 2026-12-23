@@ -188,7 +188,7 @@ func (e *Engine) startContainerRunTx(ctx context.Context, tx pgx.Tx, account int
 	if waits {
 		place = scheduler.Hold
 	}
-	if err := poolRefusal(place(ctx, tx, id, scheduler.Request{Host: affinity}, now)); err != nil {
+	if err := poolRefusal(place(ctx, tx, id, d.containerRequest(affinity), now)); err != nil {
 		return "", err
 	}
 	if waits {
@@ -519,13 +519,22 @@ func isGitCloneOrFetchAuthError(errLower string) bool {
 	return false
 }
 
+// bookedSize is the CPUs and memory the pool scheduler booked for V2 run r, which every new
+// container of the run gets again; what its workflow asks for if its placement is gone.
+func bookedSize(ctx context.Context, tx pgx.Tx, r run) (cpus float64, mem int64, err error) {
+	err = tx.QueryRow(ctx, `SELECT req_cpus, req_mem FROM run_placements WHERE run_id = $1`, r.ID).Scan(&cpus, &mem)
+	if errors.Is(err, pgx.ErrNoRows) {
+		req := r.Def.containerRequest("")
+		return req.CPUs, req.Mem, nil
+	}
+	return cpus, mem, err
+}
+
 // retryContainerCreate removes the failed container and enqueues one next-generation create with
 // freshly minted credentials, counting it in start_retries without raising a failure alert.
 func (e *Engine) retryContainerCreate(ctx context.Context, tx pgx.Tx, r run, reason string, at time.Time) error {
-	var cpus float64
-	var mem int64
-	err := tx.QueryRow(ctx, `SELECT req_cpus, req_mem FROM run_placements WHERE run_id = $1`, r.ID).Scan(&cpus, &mem)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+	cpus, mem, err := bookedSize(ctx, tx, r)
+	if err != nil {
 		return err
 	}
 	if err := e.event(ctx, tx, r, "start_retry", nil, nil, fmt.Sprintf("Retry %d of %d now, in a new container. The container start failed (%s).", r.StartRetries+1, containerStartRetryLimit, reason)); err != nil {
@@ -658,9 +667,8 @@ func (e *Engine) containerProject(ctx context.Context, tx pgx.Tx, r run, choice 
 		return "Project selected: none. The orchestrator starts in this container. Stop now: end your turn.", nil
 	}
 	// The finder's container goes with the new generation that replaces it.
-	var cpus float64
-	var mem int64
-	if err := tx.QueryRow(ctx, `SELECT req_cpus, req_mem FROM run_placements WHERE run_id = $1`, r.ID).Scan(&cpus, &mem); err != nil {
+	cpus, mem, err := bookedSize(ctx, tx, r)
+	if err != nil {
 		return "", err
 	}
 	if err := e.createContainer(ctx, tx, r, cpus, mem); err != nil {

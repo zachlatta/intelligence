@@ -62,6 +62,13 @@ interface WorkflowStep {
   [key: string]: unknown;
 }
 
+// What a V2 workflow's run containers ask for; a part left out takes the pool scheduler's default.
+interface ContainerResources {
+  cpus?: number;
+  memoryMB?: number;
+  diskGB?: number;
+}
+
 interface WorkflowDefinition {
   trigger: string;
   apiTrigger?: boolean;
@@ -72,6 +79,8 @@ interface WorkflowDefinition {
   signoff?: string;
   // A V2 workflow's PDW access its runs ask for: "" (read, the default), "read", "write" or "none" (opted out); granted on its own.
   pdw?: string;
+  // The size of a V2 workflow's run containers.
+  resources?: ContainerResources;
   host?: string;
   project: ProjectConfig;
   orchestrator: AgentConfig;
@@ -143,6 +152,7 @@ interface WorkflowEditorData {
   others: OtherEmailWorkflow[];
   providers: string[];
   apiKeys: APIKeyInfo[] | null;
+  resourceDefaults: Required<ContainerResources>;
 }
 
 const dataEl = document.getElementById("workflow-editor-data");
@@ -201,6 +211,30 @@ const opts = (list: [string, string][], cur: string): string =>
   list.map(([v, l]) => `<option value="${esc(v)}"${v === cur ? " selected" : ""}>${esc(l)}</option>`).join("");
 const tierSelect = (o: AgentConfig): string =>
   isCodex(o) ? opts(TIERS, o.serviceTier || "") : `<option value="">codex only</option>`;
+const RESOURCES: { key: keyof ContainerResources; label: string; min: number; step: string }[] = [
+  { key: "cpus", label: "CPUs", min: 0.25, step: "any" },
+  { key: "memoryMB", label: "Memory (MB)", min: 512, step: "1" },
+  { key: "diskGB", label: "Disk (GB)", min: 1, step: "1" },
+];
+
+function resourceFields(r: ContainerResources | undefined, defaults: Required<ContainerResources>): string {
+  return `<div class="fields" id="container-resources" style="row-gap:.6rem">${RESOURCES.map(
+    (f) =>
+      `<div><label for="resource-${f.key}">${f.label}</label><input id="resource-${f.key}" data-r="${f.key}" type="number" min="${f.min}" step="${f.step}" value="${esc(r?.[f.key])}" placeholder="${esc(defaults[f.key])} (default)"></div>`,
+  ).join("")}</div>`;
+}
+
+// setResource keeps value for one part of d's resources; blank drops it, and the last one dropped
+// drops resources, so a workflow on the defaults saves none.
+function setResource(d: { resources?: ContainerResources }, key: keyof ContainerResources, value: string): void {
+  const r = { ...d.resources };
+  if (value.trim() === "") delete r[key];
+  else r[key] = Number(value);
+  if (Object.keys(r).length) d.resources = r;
+  else delete d.resources;
+}
+// end of container resources
+
 const err = (m: string): void => {
   const e = $("#error");
   if (!e) return;
@@ -628,7 +662,10 @@ function inspector(): string {
     <p class="hint">Each run gets its own container on a container host of the pool, from the published runtime image, and its project finder, orchestrator and sub-agents all run in it, with model calls through the Agent API gateway. The host below pins it; leave it empty for any container host. The server must have WORKFLOW_CONTAINER_RUNTIME on. Off: runs use the host's Paseo (V1).</p>
     ${
       isV2(d)
-        ? `<label>Sign-off</label><select data-d="signoff">${opts(
+        ? `<label>Container size</label>
+    ${resourceFields(d.resources, data.resourceDefaults)}
+    <p class="hint">What each run's container gets; leave one blank for its default. 1024 MB is 1 GB. CPUs and memory are its limits, and a run waits until a host has all three free. A run no host of the pool could ever fit is refused when it starts. Save to apply to future runs.</p>
+    <label>Sign-off</label><select data-d="signoff">${opts(
             [
               ["", "Risk — Zach signs off only risky changes"],
               ["none", "None — approve every sign-off step"],
@@ -791,9 +828,16 @@ function bindRuntime(): void {
       delete def().runtime;
       delete def().signoff; // a sign-off policy is V2's
       delete def().pdw; // and so is PDW through the proxy
+      delete def().resources; // and so is a container's size
     }
     markDirty(true);
   };
+  $$<HTMLInputElement>("#inspector [data-r]").forEach((el) => {
+    el.oninput = () => {
+      setResource(def(), el.dataset.r as keyof ContainerResources, el.value);
+      markDirty(false);
+    };
+  });
 }
 
 function bindAPIKeys(): void {

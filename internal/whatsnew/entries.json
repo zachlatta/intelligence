@@ -1,5 +1,13 @@
 [
   {
+    "id": "workflow-container-resources",
+    "released": "2026-12-23",
+    "title": "Choose how big a workflow's containers are",
+    "summary": "A workflow that runs in a V2 container can now ask for its own CPUs, memory and disk, for builds that need more than the usual 1 CPU, 4 GB of memory and 20 GB of disk. Open the workflow from Workflows (/workflows), pick its Trigger card and fill in CPUs, Memory (MB) or Disk (GB) under Container size (shown once Run in a V2 container is ticked); leave one blank to keep its default. A run too big for every host is refused when it starts, and a proposal that changes the size shows it in its review.",
+    "media": "workflow-container-resources.png",
+    "mediaAlt": "The workflow editor's Trigger panel on a local instance with throwaway data: Run in a V2 container is ticked, and under Container size are three fields, CPUs set to 4, Memory (MB) set to 16384, and Disk (GB) left blank showing 20 (default)."
+  },
+  {
     "id": "agent-tokens-at-a-glance",
     "released": "2026-12-23",
     "title": "Decide what an agent may do in one glance",

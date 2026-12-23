@@ -569,6 +569,9 @@ func (a *app) embedProposalPage(w http.ResponseWriter, r *http.Request) {
 					if proposedState.Definition.Trigger != "" {
 						parts = append(parts, "Trigger: "+proposedState.Definition.Trigger)
 					}
+					if proposedState.Definition.Resources != nil {
+						parts = append(parts, "Container: "+proposedState.Definition.ResourcesText())
+					}
 					if len(proposedState.Definition.Steps) > 0 {
 						titles := make([]string, 0, len(proposedState.Definition.Steps))
 						for _, st := range proposedState.Definition.Steps {

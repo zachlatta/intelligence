@@ -499,7 +499,7 @@
     <div class="form-actions"><button class="btn primary" value="ok">Start</button><button class="btn" value="cancel" formnovalidate>Cancel</button>{{if .Dictation}}{{template "dictationbutton"}}{{end}}</div>
   </form>
 </dialog>
-<script id="workflow-editor-data" type="application/json">{"workflow":{{json .Workflow}},"repos":{{json .Repos}},"hosts":{{json .Hosts}},"emailOn":{{json .EmailOn}},"mailbox":{{json .Mailbox}},"emails":{{json .Emails}},"others":{{json .Others}},"providers":{{json .Providers}},"apiKeys":{{json .APIKeys}}}</script>
+<script id="workflow-editor-data" type="application/json">{"workflow":{{json .Workflow}},"repos":{{json .Repos}},"hosts":{{json .Hosts}},"emailOn":{{json .EmailOn}},"mailbox":{{json .Mailbox}},"emails":{{json .Emails}},"others":{{json .Others}},"providers":{{json .Providers}},"apiKeys":{{json .APIKeys}},"resourceDefaults":{{json .ResourceDefaults}}}</script>
 {{if .Dictation}}<script src="/dictation.js" defer></script>{{end}}
 <script src="/workflows_editor.js" defer></script>
 {{template "wffoot" .}}{{end}}

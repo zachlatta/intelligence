@@ -477,6 +477,25 @@
   var isCodex = (o) => (o.provider || "").trim() === "codex";
   var opts = (list, cur) => list.map(([v, l]) => `<option value="${esc2(v)}"${v === cur ? " selected" : ""}>${esc2(l)}</option>`).join("");
   var tierSelect = (o) => isCodex(o) ? opts(TIERS, o.serviceTier || "") : `<option value="">codex only</option>`;
+  var RESOURCES = [
+    { key: "cpus", label: "CPUs", min: 0.25, step: "any" },
+    { key: "memoryMB", label: "Memory (MB)", min: 512, step: "1" },
+    { key: "diskGB", label: "Disk (GB)", min: 1, step: "1" }
+  ];
+  function resourceFields(r, defaults) {
+    return `<div class="fields" id="container-resources" style="row-gap:.6rem">${RESOURCES.map((f) => `<div><label for="resource-${f.key}">${f.label}</label><input id="resource-${f.key}" data-r="${f.key}" type="number" min="${f.min}" step="${f.step}" value="${esc2(r?.[f.key])}" placeholder="${esc2(defaults[f.key])} (default)"></div>`).join("")}</div>`;
+  }
+  function setResource(d, key, value) {
+    const r = { ...d.resources };
+    if (value.trim() === "")
+      delete r[key];
+    else
+      r[key] = Number(value);
+    if (Object.keys(r).length)
+      d.resources = r;
+    else
+      delete d.resources;
+  }
   var err = (m) => {
     const e = $("#error");
     if (!e)
@@ -785,7 +804,10 @@
     <p class="hint">Automatic uses Immediate for email and voice memos, Normal otherwise. Immediate starts ahead of waiting runs, even when the host is busy. It can increase host load. Startup retries still wait for a ready host. Save to apply to future runs.</p>
     <label style="display:flex;align-items:center;gap:.45rem;margin-top:.7rem;font-weight:500"><input type="checkbox" id="runtime-v2-toggle"${isV2(d) ? " checked" : ""}> Run in a V2 container (runtime v2)</label>
     <p class="hint">Each run gets its own container on a container host of the pool, from the published runtime image, and its project finder, orchestrator and sub-agents all run in it, with model calls through the Agent API gateway. The host below pins it; leave it empty for any container host. The server must have WORKFLOW_CONTAINER_RUNTIME on. Off: runs use the host's Paseo (V1).</p>
-    ${isV2(d) ? `<label>Sign-off</label><select data-d="signoff">${opts([
+    ${isV2(d) ? `<label>Container size</label>
+    ${resourceFields(d.resources, data.resourceDefaults)}
+    <p class="hint">What each run's container gets; leave one blank for its default. 1024 MB is 1 GB. CPUs and memory are its limits, and a run waits until a host has all three free. A run no host of the pool could ever fit is refused when it starts. Save to apply to future runs.</p>
+    <label>Sign-off</label><select data-d="signoff">${opts([
         ["", "Risk — Zach signs off only risky changes"],
         ["none", "None — approve every sign-off step"],
         ["always", "Always — Zach signs off every run"]
@@ -926,9 +948,16 @@ Otherwise write Zach a note in Markdown with …, ask him, and do what his reply
         delete def().runtime;
         delete def().signoff;
         delete def().pdw;
+        delete def().resources;
       }
       markDirty(true);
     };
+    $$("#inspector [data-r]").forEach((el) => {
+      el.oninput = () => {
+        setResource(def(), el.dataset.r, el.value);
+        markDirty(false);
+      };
+    });
   }
   function bindAPIKeys() {
     const toggle = $("#api-trigger-toggle");

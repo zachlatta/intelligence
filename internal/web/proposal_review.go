@@ -63,6 +63,9 @@ func proposalChanges(a, b *workflow.WorkflowState) []proposalChange {
 	add("Host", x.Host, y.Host)
 	add("Trigger", x.Trigger, y.Trigger)
 	add("Priority", x.Priority, y.Priority)
+	if x.Resources != nil || y.Resources != nil {
+		add("Container resources", x.ResourcesText(), y.ResourcesText())
+	}
 	add("Email filter", prettyProposal(x.Email), prettyProposal(y.Email))
 	add("Voice memo filter", prettyProposal(x.VoiceMemo), prettyProposal(y.VoiceMemo))
 	add("Project mode", x.Project.Mode, y.Project.Mode)
