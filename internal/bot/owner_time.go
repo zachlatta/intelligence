@@ -50,9 +50,11 @@ func ownerZone(ctx context.Context, q querier, account int64) (*time.Location, e
 }
 
 // timeNote tells a turn the time where the owner is and, when the home zone's clock differs, the
-// time there, with an example of how to write times for the owner: bots follow it better than a rule.
-// With no zone known it says nothing. It changes every turn, so it is in the turn's part of the
-// prompt, never in the shared rules (SharedRulesHash).
+// time there, with an example of how to write times to the owner: bots follow it better than a rule.
+// It says what the example is not for, as it is the last word on times that a turn reads: a message
+// for someone else has one zone, and a command keeps its own format. With no zone known it says
+// nothing. It changes every turn, so it is in the turn's part of the prompt, never in the shared
+// rules (SharedRulesHash).
 func (in PromptInput) timeNote() string {
 	if in.OwnerZone == nil || in.Now.IsZero() {
 		return ""
@@ -60,14 +62,16 @@ func (in PromptInput) timeNote() string {
 	at := in.Now.In(in.OwnerZone)
 	own := at.Format("3:04 PM MST")
 	note := fmt.Sprintf("\nIt is now %s (%s, UTC%s) where the owner is", at.Format("Mon Jan 2, 2006, 3:04 PM MST"), in.OwnerZone, at.Format("-07:00"))
+	example := fmt.Sprintf(". Write times to the owner as \"%s\"", own)
 	if in.HomeZone != nil {
 		home := in.Now.In(in.HomeZone)
 		if _, offset := home.Zone(); offset != zoneOffset(at) {
-			return note + fmt.Sprintf(", and %s (%s) in the home zone. Write every time as \"%s\", or, for the home and its guests, as \"%s (%s)\".\n",
-				home.Format("Mon 3:04 PM MST"), in.HomeZone, own, home.Format("3:04 PM MST"), own)
+			note += fmt.Sprintf(", and %s (%s) in the home zone", home.Format("Mon 3:04 PM MST"), in.HomeZone)
+			example += fmt.Sprintf(", or, for the home and its guests, as \"%s (%s)\"", home.Format("3:04 PM MST"), own)
 		}
 	}
-	return note + fmt.Sprintf(". Write every time as \"%s\".\n", own)
+	return note + example + ". A message for someone else, a draft of one too, gives only the time where they or the place are. " +
+		"Commands, schedules and files keep the format they need.\n"
 }
 
 func zoneOffset(t time.Time) int {

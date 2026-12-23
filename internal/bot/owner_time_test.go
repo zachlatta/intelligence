@@ -26,6 +26,8 @@ func TestEveryTurnGivesTheOwnersTime(t *testing.T) {
 		HomeZone:  zone(t, "America/New_York"),
 	}
 	const owner, home = "It is now Wed Jan 7, 2026, 8:14 AM JST (Asia/Tokyo, UTC+09:00) where the owner is", "Tue 6:14 PM EST (America/New_York)"
+	// The example is for the owner's eyes only: not for a guest's message, nor a command.
+	const limits = " A message for someone else, a draft of one too, gives only the time where they or the place are. Commands, schedules and files keep the format they need."
 	for name, change := range map[string]func(*PromptInput){
 		"message":    func(in *PromptInput) { in.Messages = []Message{{ID: 1, Role: "user", Origin: OriginOwner, Body: "Hi"}} },
 		"continuing": func(in *PromptInput) { in.Continuing, in.AwayFor = true, time.Minute },
@@ -43,7 +45,7 @@ func TestEveryTurnGivesTheOwnersTime(t *testing.T) {
 		if strings.Contains(system, "Asia/Tokyo") || strings.Contains(system, "8:14") {
 			t.Errorf("%s: the time is in the part of the prompt that is hashed", name)
 		}
-		if want := `Write every time as "8:14 AM JST", or, for the home and its guests, as "6:14 PM EST (8:14 AM JST)".`; !strings.Contains(turn, want) {
+		if want := `Write times to the owner as "8:14 AM JST", or, for the home and its guests, as "6:14 PM EST (8:14 AM JST)".` + limits; !strings.Contains(turn, want) {
 			t.Errorf("%s: the turn does not show how to write times:\n%s", name, turn)
 		}
 		if got := strings.Contains(turn, "3h"); got != (name == "away") {
@@ -53,7 +55,7 @@ func TestEveryTurnGivesTheOwnersTime(t *testing.T) {
 
 	same := in
 	same.OwnerZone = zone(t, "America/Toronto") // another name for the same time
-	if _, turn := BuildPrompt(same); strings.Contains(turn, "America/New_York") || !strings.Contains(turn, "6:14 PM EST (America/Toronto") || !strings.Contains(turn, `Write every time as "6:14 PM EST".`) {
+	if _, turn := BuildPrompt(same); strings.Contains(turn, "America/New_York") || !strings.Contains(turn, "6:14 PM EST (America/Toronto") || !strings.Contains(turn, `Write times to the owner as "6:14 PM EST".`+limits) {
 		t.Errorf("one time, said twice:\n%s", turn)
 	}
 
