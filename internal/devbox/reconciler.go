@@ -1270,49 +1270,23 @@ func (r *Reconciler) sweepOrphans(ctx context.Context, now time.Time) error {
 			if r.runningJob(key) != nil {
 				continue // its teardown or sweep wipe is underway
 			}
-			var (
-				rowID         string
-				accountID     int64
-				hostName      string
-				state         string
-				hardExpiresAt time.Time
-				wipeAt        *time.Time
-			)
-			err := r.DB.QueryRow(ctx, `SELECT id, account_id, host_name, state, hard_expires_at, wipe_verified_at
-				FROM devbox_instances
-				WHERE provider = $1 AND provider_instance_id = $2
-				ORDER BY created_at DESC LIMIT 1`, // a provider reuses ids: the newest box has it now
-				provName, pi.ProviderInstanceID).
-				Scan(&rowID, &accountID, &hostName, &state, &hardExpiresAt, &wipeAt)
-
-			isOrphan := false
-			hasRow := true
-			orphanKind := ""
-			if errors.Is(err, pgx.ErrNoRows) {
-				// An order still in flight has no server id yet (Create reports it once the order
-				// is ready): leave untracked servers alone until it is recorded or times out.
-				var inFlight bool
-				if err := r.DB.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM devbox_instances
-					WHERE provider = $1 AND state IN ('provisioning', 'bootstrapping') AND created_at > $3
-					  AND (provider_instance_id = '' OR ($2 <> '' AND host_name = $2)))`,
-					provName, pi.HostName, now.Add(-ProvisionTimeout(provName))).Scan(&inFlight); err != nil {
-					return err
-				}
-				if inFlight {
-					continue
-				}
+			row, err := r.sweepRow(ctx, provName, pi, now)
+			if err != nil {
+				return err
 			}
+			isOrphan := false
+			orphanKind := ""
 			switch {
-			case errors.Is(err, pgx.ErrNoRows):
-				hasRow = false
+			case !row.found && row.orderInFlight:
+				// It may be the server that order brings: leave it alone until the order's server is
+				// recorded or the order times out.
+			case !row.found:
 				isOrphan = true
 				orphanKind = "untracked at database"
-			case err != nil:
-				return err
-			case state == "deleted" || state == "failed":
+			case row.state == "deleted" || row.state == "failed":
 				isOrphan = true
-				orphanKind = "still active after " + state
-			case !now.Before(hardExpiresAt.Add(OrphanHardGrace)):
+				orphanKind = "still active after " + row.state
+			case !now.Before(row.hardExpiresAt.Add(OrphanHardGrace)):
 				isOrphan = true
 				orphanKind = "past hard cap grace window"
 			}
@@ -1322,9 +1296,9 @@ func (r *Reconciler) sweepOrphans(ctx context.Context, now time.Time) error {
 
 			// Wipe (best effort, within the budget), record, cancel and alert in a background
 			// job: a Robot wipe takes minutes, longer than a tick.
-			o := orphanJob{provName: provName, providerID: pi.ProviderInstanceID, hostName: hostName,
-				orphanKind: orphanKind, hasRow: hasRow, needsWipe: !hasRow || wipeAt == nil,
-				rowID: rowID, state: state, accountID: accountID}
+			o := orphanJob{provName: provName, providerID: pi.ProviderInstanceID, hostName: row.hostName,
+				orphanKind: orphanKind, hasRow: row.found, needsWipe: !row.found || !row.wiped,
+				rowID: row.id, state: row.state, accountID: row.accountID}
 			if o.hostName == "" {
 				o.hostName = pi.HostName
 			}
@@ -1338,6 +1312,34 @@ func (r *Reconciler) sweepOrphans(ctx context.Context, now time.Time) error {
 	}
 	r.awaitJobs(ctx, started)
 	return nil
+}
+
+// sweptRow is what the database knows of a server the provider lists: its box's row, if found, and
+// whether an order that may yet bring the server is in flight.
+type sweptRow struct {
+	found, orderInFlight bool
+	id, hostName, state  string
+	accountID            int64
+	hardExpiresAt        time.Time
+	wiped                bool
+}
+
+// sweepRow reads pi's row and the orders in flight in one statement, so in one snapshot. An order
+// in flight has no server id until Create reports its server; read apart, one recorded between the
+// two reads would be in neither, and the sweep would cancel the box's own server.
+func (r *Reconciler) sweepRow(ctx context.Context, provName string, pi ProviderInstance, now time.Time) (s sweptRow, err error) {
+	err = r.DB.QueryRow(ctx, `SELECT d.id IS NOT NULL, coalesce(d.id::text, ''), coalesce(d.account_id, 0), coalesce(d.host_name, ''),
+			coalesce(d.state, ''), coalesce(d.hard_expires_at, $4), d.wipe_verified_at IS NOT NULL,
+			EXISTS (SELECT 1 FROM devbox_instances
+				WHERE provider = $1 AND state IN ('provisioning', 'bootstrapping') AND created_at > $5
+				  AND (provider_instance_id = '' OR ($3 <> '' AND host_name = $3)))
+		FROM (VALUES (1)) AS one
+		LEFT JOIN (SELECT * FROM devbox_instances
+			WHERE provider = $1 AND provider_instance_id = $2
+			ORDER BY created_at DESC LIMIT 1) AS d ON true`, // a provider reuses ids: the newest box has it now
+		provName, pi.ProviderInstanceID, pi.HostName, now, now.Add(-ProvisionTimeout(provName))).
+		Scan(&s.found, &s.id, &s.accountID, &s.hostName, &s.state, &s.hardExpiresAt, &s.wiped, &s.orderInFlight)
+	return s, err
 }
 
 // lateOrderWindow is how long after a box was given up on its order may still deliver a server the

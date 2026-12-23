@@ -4,10 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/zachlatta/intelligence/internal/devbox"
 	"github.com/zachlatta/intelligence/internal/hostclient"
@@ -86,7 +91,7 @@ func TestProvisioningWaitingOnAnOrderSurvivesARestart(t *testing.T) {
 	robot.with(func() { robot.readyAfter = 1 << 30 })
 	p := newRobotProvider(t, robot, box)
 	p.Now = nil
-	p.SharedAccount = true // as in production; otherwise the orphan sweep can race the resumed order
+	p.SharedAccount = false // the sweep takes every untracked server for ours, so it must know this one
 
 	first, stop := startServer(t, f, p)
 	eventually(t, "the reconciler to run", first.Running)
@@ -378,6 +383,159 @@ func TestOrphanSweepLeavesAReusedNumberOnASharedAccount(t *testing.T) {
 			sweep()
 			if robot.cancelled(42) || findReq(robot, "POST", "/boot/42/rescue").Path != "" {
 				t.Error("wiped or cancelled another person's server")
+			}
+		})
+	}
+}
+
+// beforeStatement is a tracer that calls do just before the nth statement of its pool is sent.
+type beforeStatement struct {
+	n    int64
+	do   func()
+	sent atomic.Int64
+}
+
+func (b *beforeStatement) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryStartData) context.Context {
+	if b.sent.Add(1) == b.n {
+		b.do()
+	}
+	return ctx
+}
+
+func (b *beforeStatement) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+// robotCancels counts the cancellations Robot was asked for of server n.
+func robotCancels(robot *fakeRobot, n int) (c int) {
+	for _, r := range robot.requests() {
+		if r.Method == "POST" && r.Path == fmt.Sprintf("/server/%d/cancellation", n) {
+			c++
+		}
+	}
+	return c
+}
+
+// An order's server is listed, unnamed, before its box's row has its number. Whichever of the
+// sweep's reads the number is saved before, the sweep knows the server is the box's.
+func TestOrphanSweepLeavesAServerRecordedDuringTheSweep(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	ctx := context.Background()
+	box := newFakeBox(t)
+	robot := newFakeRobot(t, box, standardListings()...)
+	robot.with(func() {
+		robot.servers[2300101] = &fakeServer{Number: 2300101, IP: "203.0.113.101", Status: "ready"}
+	})
+	p := newRobotProvider(t, robot, box)
+	p.Now = nil
+	p.SharedAccount = false
+	id := f.interrupted("devbox-saving-1", "order", "B1", "")
+
+	// sweep runs one sweep that finds the number saved before its nth statement, and reports whether
+	// it had that many.
+	sweep := func(n int64) bool {
+		t.Helper()
+		f.exec(`UPDATE devbox_instances SET state = 'provisioning', provider_instance_id = '' WHERE id = $1`, id)
+		trace := &beforeStatement{n: n, do: func() {
+			if _, err := f.d.Owner.Exec(ctx, `UPDATE devbox_instances SET state = 'bootstrapping', provider_instance_id = '2300101' WHERE id = $1`, id); err != nil {
+				t.Error(err)
+			}
+		}}
+		cfg := f.d.Owner.Config()
+		cfg.ConnConfig.Tracer = trace
+		db, err := pgxpool.NewWithConfig(ctx, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		rec := &devbox.Reconciler{DB: db, Providers: map[string]devbox.Provider{"hetzner_auction": p}}
+		if err := rec.SweepOrphansNow(ctx); err != nil {
+			t.Fatal(err)
+		}
+		rec.WaitJobs()
+		return trace.sent.Load() >= n
+	}
+	n := int64(1)
+	for ; sweep(n); n++ {
+		if robotCancels(robot, 2300101) != 0 || findReq(robot, "POST", "/boot/2300101/rescue").Path != "" {
+			t.Fatalf("wiped or cancelled the box's server, recorded before statement %d of the sweep", n)
+		}
+	}
+	if n == 1 {
+		t.Fatal("the sweep read nothing")
+	}
+}
+
+// With the account to ourselves, a server with no row is a leak once no order could have brought it.
+func TestOrphanSweepCancelsAnUntrackedServerOnce(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	box := newFakeBox(t)
+	robot := newFakeRobot(t, box, standardListings()...)
+	robot.with(func() {
+		robot.servers[2300101] = &fakeServer{Number: 2300101, IP: "203.0.113.101", Status: "ready"}
+	})
+	p := newRobotProvider(t, robot, box)
+	p.Now = nil
+	p.SharedAccount = false
+	rec := &devbox.Reconciler{DB: f.d.Owner, Providers: map[string]devbox.Provider{"hetzner_auction": p}}
+	for range 2 {
+		if err := rec.SweepOrphansNow(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		rec.WaitJobs()
+		if n := robotCancels(robot, 2300101); n != 1 {
+			t.Fatalf("cancelled the untracked server %d times, want once", n)
+		}
+	}
+}
+
+// While an order is in flight an untracked server may be the one it brings, so an abandoned server
+// waits for that order to settle. The next sweep cancels it, and leaves the order's own server.
+func TestOrphanSweepCancelsAnAbandonedServerOnceTheOrderInFlightSettles(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, settle string }{
+		{"delivered", `state = 'bootstrapping', provider_instance_id = '2300101'`},
+		{"failed", `state = 'failed', last_error = 'no such listing', create_lease_until = NULL`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := setup(t)
+			box := newFakeBox(t)
+			robot := newFakeRobot(t, box, standardListings()...)
+			robot.with(func() {
+				robot.servers[2300100] = &fakeServer{Number: 2300100, IP: "203.0.113.100", Status: "ready"}
+			})
+			p := newRobotProvider(t, robot, box)
+			p.Now = nil
+			p.SharedAccount = false
+			rec := &devbox.Reconciler{DB: f.d.Owner, Providers: map[string]devbox.Provider{"hetzner_auction": p}}
+			sweep := func() {
+				t.Helper()
+				if err := rec.SweepOrphansNow(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				rec.WaitJobs()
+			}
+			id := f.interrupted("devbox-other-1", "order", "", "")
+			for range 2 {
+				sweep()
+				if robotCancels(robot, 2300100) != 0 || findReq(robot, "POST", "/boot/2300100/rescue").Path != "" {
+					t.Fatal("wiped or cancelled a server the order in flight may have brought")
+				}
+			}
+
+			if tc.name == "delivered" {
+				robot.with(func() {
+					robot.servers[2300101] = &fakeServer{Number: 2300101, IP: "203.0.113.101", Status: "ready"}
+				})
+			}
+			f.exec(`UPDATE devbox_instances SET `+tc.settle+` WHERE id = $1`, id)
+			sweep()
+			if n := robotCancels(robot, 2300100); n != 1 {
+				t.Errorf("cancelled the abandoned server %d times once the order settled, want once", n)
+			}
+			if robotCancels(robot, 2300101) != 0 {
+				t.Error("cancelled the order's own server")
 			}
 		})
 	}
