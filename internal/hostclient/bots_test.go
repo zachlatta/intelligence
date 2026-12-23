@@ -342,6 +342,28 @@ func TestBotTurnStartReopensIdleClosedAgentAndRecordsSkipReasons(t *testing.T) {
 	if err != nil || res.Reused || res.AgentID == fourth || res.ReuseSkipReason != "env_changed" {
 		t.Fatalf("env changed fallback = %+v (%v), want fresh agent with env_changed", res, err)
 	}
+	fifth := res.AgentID
+
+	// M1: A closed agent is NOT reopened for a routine turn (keeps prior behavior: fresh session with agent_closed),
+	// whereas a chat/goal turn reopens it.
+	d.MoveAgent(fifth, "closed")
+	res, err = w.Execute(ctx, Command{ID: "turn-routine-closed", Kind: BotTurnStartKind, Args: json.RawMessage(botStartArgs(t, nil,
+		map[string]any{"reuseAgentId": fifth, "labels": map[string]string{"intelligence.bot-turn-kind": "routine"}}))})
+	if err != nil || res.Reused || res.AgentID == fifth || res.ReuseSkipReason != "agent_closed" {
+		t.Fatalf("routine closed fallback = %+v (%v), want fresh agent with agent_closed", res, err)
+	}
+
+	// M5: A pre-migration agent with no intelligence.bot-env-hash label starts fresh with env_untracked.
+	dir := filepath.Join(w.BotsDir, testBotID)
+	d.SetAgents(map[string]any{
+		"id": "agent-legacy", "workspaceId": first.WorkspaceID, "provider": "claude",
+		"model": "claude-opus-5-5", "status": "idle", "cwd": dir, "labels": map[string]any{},
+	})
+	res, err = w.Execute(ctx, Command{ID: "turn-env-untracked", Kind: BotTurnStartKind, Args: json.RawMessage(botStartArgs(t, nil,
+		map[string]any{"reuseAgentId": "agent-legacy"}))})
+	if err != nil || res.Reused || res.AgentID == "agent-legacy" || res.ReuseSkipReason != "env_untracked" {
+		t.Fatalf("env untracked fallback = %+v (%v), want fresh agent with env_untracked", res, err)
+	}
 }
 
 func TestBotWorkspaceCollectReturnsChangedAllowedFiles(t *testing.T) {

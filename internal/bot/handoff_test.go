@@ -32,7 +32,7 @@ func TestRedactSecrets(t *testing.T) {
 			name:     "bearer jwt and url credentials",
 			in:       "Authorization: Bearer " + strings.Repeat("c", 24) + " https://alice:" + "myval1234@" + "db.example.com/app " + "eyJ" + strings.Repeat("a", 16) + "." + "eyJ" + strings.Repeat("b", 16) + "." + strings.Repeat("c", 16),
 			mustHide: []string{strings.Repeat("c", 24), "myval1234", "eyJ" + strings.Repeat("a", 16)},
-			mustKeep: []string{"Bearer " + handoffRedactedMarker, "https://alice:" + handoffRedactedMarker + "@db.example.com/app"},
+			mustKeep: []string{"Authorization: " + handoffRedactedMarker, "https://alice:" + handoffRedactedMarker + "@db.example.com/app"},
 		},
 		{
 			name:     "kv assignment keeps env var refs",
@@ -45,6 +45,22 @@ func TestRedactSecrets(t *testing.T) {
 			in:       "before -----BEGIN " + "RSA PRIVATE KEY-----\n" + strings.Repeat("M", 24) + "\n-----END " + "RSA PRIVATE KEY----- after",
 			mustHide: []string{strings.Repeat("M", 24), "BEGIN " + "RSA PRIVATE KEY"},
 			mustKeep: []string{"before", "after", handoffRedactedMarker},
+		},
+		{
+			name: "json fields headers cli flags and curl basic auth",
+			in: `{"password": "` + "valpass123" + `", "api_key":"` + "valkey4567" + `"} ` +
+				`X-API-Key: ` + "valhdr8901" + ` ` +
+				`--password ` + "valflag234" + ` --token ` + "valtok5678" + ` ` +
+				`curl -u alice:` + "valcurl901" + ` https://api.example.com/v1`,
+			mustHide: []string{"valpass123", "valkey4567", "valhdr8901", "valflag234", "valtok5678", "valcurl901"},
+			mustKeep: []string{
+				`"password": "` + handoffRedactedMarker + `"`,
+				`"api_key":"` + handoffRedactedMarker + `"`,
+				`X-API-Key: ` + handoffRedactedMarker,
+				`--password ` + handoffRedactedMarker,
+				`--token ` + handoffRedactedMarker,
+				`curl -u alice:` + handoffRedactedMarker,
+			},
 		},
 	}
 	for _, tc := range cases {
@@ -110,7 +126,7 @@ func TestBuildSessionHandoff(t *testing.T) {
 		"agent-prev-1",
 		"MEMORY.md",
 		"internal/bot/engine.go",
-		"Bearer " + handoffRedactedMarker,
+		"Authorization: " + handoffRedactedMarker,
 		"Found that idle sessions were closed after 60m",
 		`intelligence sql "SELECT seq_start, kind, tool, status, left(text, 400) AS text FROM transcript_entries WHERE host = 'host-1' AND agent_id = 'agent-prev-1' ORDER BY seq_start DESC LIMIT 40"`,
 	} {
@@ -125,5 +141,46 @@ func TestBuildSessionHandoff(t *testing.T) {
 	}
 	if len([]rune(got)) > handoffBudget {
 		t.Errorf("handoff len = %d > %d", len([]rune(got)), handoffBudget)
+	}
+}
+
+func TestBuildSessionHandoffPreservesReadMoreCommandAtCap(t *testing.T) {
+	t.Parallel()
+	var entries []HandoffEntry
+	seq := 1
+	for i := 0; i < 12; i++ {
+		item, _ := json.Marshal(map[string]any{
+			"type": "tool_call", "name": "Write", "status": "completed",
+			"detail": map[string]any{"type": "write", "filePath": "internal/pkg/very_long_file_name_" + strings.Repeat("x", 40) + "_" + string(rune('a'+i)) + ".go"},
+		})
+		entries = append(entries, HandoffEntry{SeqStart: seq, Kind: "tool_call", Tool: "Write", Status: "completed", Item: item})
+		seq++
+	}
+	for i := 0; i < 10; i++ {
+		item, _ := json.Marshal(map[string]any{
+			"type": "tool_call", "name": "Bash", "status": "completed",
+			"detail": map[string]any{"type": "shell", "command": "go test ./internal/pkg/" + strings.Repeat("y", 110) + string(rune('a'+i))},
+		})
+		entries = append(entries, HandoffEntry{SeqStart: seq, Kind: "tool_call", Tool: "Bash", Status: "completed", Item: item})
+		seq++
+	}
+	for i := 0; i < 4; i++ {
+		entries = append(entries, HandoffEntry{
+			SeqStart: seq,
+			Kind:     "assistant_message",
+			Text:     "Detailed finding " + string(rune('1'+i)) + ": " + strings.Repeat("analysis text ", 40),
+		})
+		seq++
+	}
+	prev := HandoffSession{
+		Host: "host-1", AgentID: "agent-large-1", Provider: "claude", Model: "claude-opus-5-6", Status: "succeeded", Runtime: RuntimePaseo,
+	}
+	got := BuildSessionHandoff(prev, entries)
+	if n := len([]rune(got)); n > handoffBudget {
+		t.Fatalf("handoff rune len = %d > %d", n, handoffBudget)
+	}
+	wantCmd := `intelligence sql "SELECT seq_start, kind, tool, status, left(text, 400) AS text FROM transcript_entries WHERE host = 'host-1' AND agent_id = 'agent-large-1' ORDER BY seq_start DESC LIMIT 40"`
+	if !strings.Contains(got, wantCmd) {
+		t.Fatalf("large handoff dropped the read-more command:\n%s", got)
 	}
 }

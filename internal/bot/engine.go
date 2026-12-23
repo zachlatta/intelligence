@@ -649,7 +649,7 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 			}
 		}
 		args := hostclient.BotTurnStartArgs{BotID: b.ID, TurnID: t.ID, Title: "Bot " + b.Name,
-			Labels: map[string]string{"intelligence.bot-slug": b.Slug}}
+			Labels: map[string]string{"intelligence.bot-slug": b.Slug, "intelligence.bot-turn-kind": t.Kind}}
 		rows, err := tx.Query(ctx, `SELECT path, content, sha256 FROM bot_files WHERE bot_id = $1 ORDER BY path`, b.ID)
 		if err != nil {
 			return nil, err
@@ -756,37 +756,35 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 		// The warm agent a turn continues: a chat turn, its thread's last chat turn's (so a routine,
 		// on another model or not, never takes a thread's agent away from it); a routine that is not
 		// isolated, its own last turn's. No lane takes another's: both may be at work at once.
-		var prevAgent, prevHost, prevProvider, prevModel, prevRulesHash string
+		var prevAgent, prevHost, prevProvider, prevModel, prevRulesHash, prevAgentStatus string
 		var prevBaseJSON, prevWroteJSON, prevEndJSON []byte
-		warm := `SELECT agent_id, host, provider, model, prompt_rules_hash, base_files, written_files, coalesce(end_files, 'null'::jsonb) FROM bot_turns
-			WHERE bot_id = $1 AND lane_id = $3 AND agent_id <> '' AND status = 'succeeded' AND NOT isolated_session AND runtime = $2
-			ORDER BY finished_at DESC LIMIT 1`
-		err = tx.QueryRow(ctx, warm, b.ID, b.Runtime, lane).Scan(&prevAgent, &prevHost, &prevProvider, &prevModel, &prevRulesHash, &prevBaseJSON, &prevWroteJSON, &prevEndJSON)
+		warm := `SELECT t.agent_id, t.host, t.provider, t.model, t.prompt_rules_hash, t.base_files, t.written_files,
+				coalesce(t.end_files, 'null'::jsonb), coalesce(a.status, '')
+			FROM bot_turns t LEFT JOIN agents a ON a.host = t.host AND a.id = t.agent_id
+			WHERE t.bot_id = $1 AND t.lane_id = $3 AND t.agent_id <> '' AND t.status = 'succeeded' AND NOT t.isolated_session AND t.runtime = $2
+			ORDER BY t.finished_at DESC LIMIT 1`
+		err = tx.QueryRow(ctx, warm, b.ID, b.Runtime, lane).Scan(&prevAgent, &prevHost, &prevProvider, &prevModel, &prevRulesHash, &prevBaseJSON, &prevWroteJSON, &prevEndJSON, &prevAgentStatus)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return nil, err
 		}
-		var handoffPrev HandoffSession
+		var hadPriorSession bool
 		if (t.Kind == "message" || t.Kind == "goal") && !args.IsolatedSession {
 			if in.Missed, err = missedMessages(ctx, tx, t.ThreadID, prevAgent, in.History); err != nil {
 				return nil, err
 			}
-			// For the new-session handoff, use the lane's most recent non-isolated turn with an
-			// agent (even if it failed), so a failed session still hands off what it was doing.
-			err = tx.QueryRow(ctx, `SELECT host, agent_id, provider, model, status, error, runtime FROM bot_turns
-				WHERE bot_id = $1 AND lane_id = $2 AND agent_id <> '' AND NOT isolated_session
-				ORDER BY coalesce(finished_at, started_at, created_at) DESC LIMIT 1`, b.ID, lane).
-				Scan(&handoffPrev.Host, &handoffPrev.AgentID, &handoffPrev.Provider, &handoffPrev.Model, &handoffPrev.Status, &handoffPrev.Error, &handoffPrev.Runtime)
-			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			// Build the new-session handoff from the lane's most recent session that did useful
+			// work, skipping newer failed attempts that did none (and noting them in the handoff).
+			if in.Handoff, hadPriorSession, err = loadLaneHandoff(ctx, tx, b.ID, lane); err != nil {
 				return nil, err
-			}
-			if handoffPrev.AgentID != "" {
-				if in.Handoff, err = loadSessionHandoff(ctx, tx, handoffPrev); err != nil {
-					return nil, err
-				}
 			}
 		}
 		rulesHash := SharedRulesHash(b)
-		rulesMatch := prevRulesHash == "" || prevRulesHash == rulesHash
+		// Require a recorded matching rules hash so pre-migration sessions without one start
+		// fresh once with a handoff instead of continuing on unknown older rules.
+		rulesMatch := prevRulesHash != "" && prevRulesHash == rulesHash
+		// Non-isolated routines keep their prior behavior: an idle-closed routine agent starts a
+		// fresh session instead of growing one endless session.
+		routineClosed := t.Kind != "message" && t.Kind != "goal" && prevAgentStatus == "closed"
 		in.Provider = args.Provider
 		system, turn := BuildPrompt(in)
 		args.Prompt, args.TurnPrompt = system+"\n"+turn, turn
@@ -828,7 +826,7 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 		}
 		system, _ = BuildPrompt(in)
 		args.Prompt = system + "\n" + turn
-		if !args.IsolatedSession && t.RetryOfTurnID == nil && prevAgent != "" && rulesMatch && prevProvider == args.Provider && prevModel == args.Model {
+		if !args.IsolatedSession && t.RetryOfTurnID == nil && prevAgent != "" && rulesMatch && !routineClosed && prevProvider == args.Provider && prevModel == args.Model {
 			args.ReuseAgentID = prevAgent
 		}
 		if prevHost == "" { // a lane's first turn goes where the bot's folder is
@@ -848,7 +846,7 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 				args.Prompt = system + "\n" + turn
 				// The warm agent carries over only on the same model and rules, and never on a provider-error retry.
 				args.ReuseAgentID = ""
-				if !args.IsolatedSession && t.RetryOfTurnID == nil && prevAgent != "" && rulesMatch && host == prevHost && prevProvider == args.Provider && prevModel == args.Model {
+				if !args.IsolatedSession && t.RetryOfTurnID == nil && prevAgent != "" && rulesMatch && !routineClosed && host == prevHost && prevProvider == args.Provider && prevModel == args.Model {
 					args.ReuseAgentID = prevAgent
 				}
 			}
@@ -938,11 +936,15 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 			case b.Runtime == RuntimeContainer:
 				breakReason = "container_runtime"
 			case prevAgent == "":
-				if handoffPrev.AgentID != "" {
+				if hadPriorSession {
 					breakReason = "prev_turn_failed"
 				} else {
 					breakReason = "no_prior_session"
 				}
+			case routineClosed:
+				breakReason = "agent_closed"
+			case prevRulesHash == "":
+				breakReason = "rules_untracked"
 			case !rulesMatch:
 				breakReason = "rules_changed"
 			case prevHost != "" && d.Host != prevHost:

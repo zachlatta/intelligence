@@ -5464,12 +5464,12 @@ turn settling asks for the next as soon as it is due:
   data) is linked into a lane's folder at the same path, and the main folder itself at `shared`.
   Each folder is a Paseo
   directory workspace: no Git repository. Unless the turn is isolated (`isolatedSession`), the
-  warm agent (for a chat turn, its thread's last succeeded chat turn's, so a routine never evicts
+  warm agent (for a chat or goal turn, its thread's last succeeded turn's, so a routine never evicts
   it; for a routine that is not isolated, that routine's own last succeeded turn's, never a thread's
-  or another routine's; on the same host, provider and model) is unparked if archived and gets the turn with steer (a send whose outcome is
-  unknown fails the turn: a second agent would do its work twice); if it is gone, errored or refuses
+  or another routine's; on the same host, provider, model, shared rules and launch environment) is reloaded via `RefreshAgent` if archived or (for chat/goal turns) idle-closed and gets the turn with steer (a send whose outcome is
+  unknown fails the turn: a second agent would do its work twice); if it is gone, errored, env-changed, closed for a routine, or refuses
   it a new agent starts there with the whole bot prompt and `INTELLIGENCE_BOT_ID`, `INTELLIGENCE_BOT_TURN_ID` and
-  `INTELLIGENCE_BOT_DIR` in its env. `intelligence bot reply|card|quiet|notify|file|done|fail` take the
+  `INTELLIGENCE_BOT_DIR` in its env, recording why in `bot_turns.session_break_reason`. `intelligence bot reply|card|quiet|notify|file|done|fail` take the
   turn from `--turn`, else `$INTELLIGENCE_BOT_DIR/.turns/$PASEO_AGENT_ID`, else
   `$INTELLIGENCE_BOT_DIR/.turn`, else `$INTELLIGENCE_BOT_TURN_ID`, so an agent never acts as another's turn.
 - **The prompt** (`internal/bot/prompt.go`) gives the bot's identity (name, slug, role, bot and
@@ -5492,8 +5492,8 @@ turn settling asks for the next as soon as it is due:
   turn's whole prompt (what a new agent gets: a first turn, a restart, a model switch, a host move
   or a container turn) ends with `## Recent conversation history`: the thread's newest 16 messages other
   than the turn's own, oldest first, within 16 KiB (each cut to 4,000 characters), each one whose
-  turn failed marked `NOT ANSWERED`, and one whose turn was canceled marked to be left; a warm agent
-  gets the turn alone, as it has them. The turn itself names the messages that went unanswered since
+  turn failed marked `NOT ANSWERED`, and one whose turn was canceled marked to be left, plus `## Handoff from previous session` (a compact, secret-redacted summary of the lane's last useful session from `transcript_entries` with one `intelligence sql` command to read the rest); a warm agent
+  gets the turn alone (with any bot files that changed since its last turn listed first), as it has them. The turn itself names the messages that went unanswered since
   the thread's last succeeded turn, without their files.
 - **Reconciling.** A running turn ends when its agent has been `idle` for a second after it replied,
   kept quiet or answered otherwise (`transcript_entries` after the turn's `transcript_seq`), so its

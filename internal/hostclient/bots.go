@@ -62,6 +62,7 @@ const (
 	botDirEnv            = "INTELLIGENCE_BOT_DIR"
 	botLabel             = "intelligence.bot"
 	botTurnLabel         = "intelligence.bot-turn"
+	botTurnKindLabel     = "intelligence.bot-turn-kind"
 	botEnvHashLabel      = "intelligence.bot-env-hash"
 	defaultBotsDirSuffix = ".local/share/intelligence/bots"
 )
@@ -561,6 +562,14 @@ func (w *Watcher) startBotTurn(ctx context.Context, cmd Command, a BotTurnStartA
 	return res, nil
 }
 
+// reopenClosedForTurn reports whether a turn of kind may reload an idle-closed agent: chat and
+// goal turns do; routines and heartbeats stay on their prior behavior (a closed agent starts a
+// fresh session instead of growing one endless routine session). An empty kind (older server)
+// keeps chat-style reopening.
+func reopenClosedForTurn(kind string) bool {
+	return kind == "" || kind == "message" || kind == "goal"
+}
+
 // botEnvFingerprint hashes the stable (non-turn-specific) launch environment of a bot agent so a
 // warm session whose gateway relay, proxy or credential directory changed since creation starts
 // fresh instead of reusing stale launchEnv.
@@ -602,9 +611,13 @@ func (w *Watcher) continueBotAgent(ctx context.Context, c *paseo.Client, cmd Com
 		return CommandResult{}, "model_changed", false, nil
 	case ag.Status == "error":
 		return CommandResult{}, "agent_errored", false, nil
+	case ag.Status == "closed" && !reopenClosedForTurn(a.Labels[botTurnKindLabel]):
+		return CommandResult{}, "agent_closed", false, nil
 	case loginErr != nil:
 		return CommandResult{}, "credentials_invalid", false, nil
-	case ag.Labels[botEnvHashLabel] != "" && wantEnvHash != "" && ag.Labels[botEnvHashLabel] != wantEnvHash:
+	case wantEnvHash != "" && ag.Labels[botEnvHashLabel] == "":
+		return CommandResult{}, "env_untracked", false, nil
+	case wantEnvHash != "" && ag.Labels[botEnvHashLabel] != wantEnvHash:
 		return CommandResult{}, "env_changed", false, nil
 	}
 	if ag.Status == "closed" || !ag.ArchivedAt.IsZero() {

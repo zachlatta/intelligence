@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 
@@ -16,18 +17,20 @@ import (
 // Handoff budgets: keep the handoff compact so a new session gets its bearings without burning
 // context or echoing long tool output.
 const (
-	handoffEntryLimit     = 200  // newest transcript_entries scanned from the previous session
-	handoffBudget         = 3600 // hard cap on the rendered handoff in runes
-	handoffMaxCommands    = 8
-	handoffMaxReads       = 10
-	handoffMaxWrites      = 12
-	handoffMaxSearches    = 5
-	handoffMaxOtherTools  = 6
-	handoffMaxFindings    = 3
-	handoffCommandCap     = 140
-	handoffFindingCap     = 450
-	handoffErrorCap       = 240
-	handoffRedactedMarker = "[REDACTED]"
+	handoffEntryLimit       = 200  // newest transcript_entries scanned from the previous session
+	handoffCandidateLimit   = 5    // recent turns checked to skip failed sessions with no useful work
+	handoffBudget           = 3600 // hard cap on the rendered handoff in runes
+	handoffMaxCommands      = 8
+	handoffMaxReads         = 10
+	handoffMaxWrites        = 12
+	handoffMaxSearches      = 5
+	handoffMaxOtherTools    = 6
+	handoffMaxFindings      = 3
+	handoffMaxFailedAttempt = 3
+	handoffCommandCap       = 140
+	handoffFindingCap       = 450
+	handoffErrorCap         = 240
+	handoffRedactedMarker   = "[REDACTED]"
 )
 
 type redactRule struct {
@@ -36,8 +39,9 @@ type redactRule struct {
 	repl string
 }
 
-// secretRedactRules strip credentials, API keys, tokens, private keys, and secret assignments
-// before any transcript text enters a new session's handoff prompt.
+// secretRedactRules strip credentials, API keys, tokens, private keys, HTTP secret headers,
+// JSON secret fields, CLI secret flags/basic-auth, and secret assignments before any transcript
+// text enters a new session's handoff prompt.
 var secretRedactRules = []redactRule{
 	{
 		name: "pem_private_key",
@@ -65,9 +69,29 @@ var secretRedactRules = []redactRule{
 		repl: handoffRedactedMarker,
 	},
 	{
+		name: "json_secret_field",
+		re:   regexp.MustCompile(`(?i)("[a-z0-9_.-]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|auth[_-]?key|client[_-]?secret|credential)[a-z0-9_.-]*"\s*:\s*")([^"\r\n]{4,})(")`),
+		repl: "${1}" + handoffRedactedMarker + "${3}",
+	},
+	{
+		name: "http_secret_header",
+		re:   regexp.MustCompile(`(?i)\b((?:x-api-key|x-auth-token|x-access-token|x-secret-key|x-session-token|api-key|proxy-authorization|authorization|cookie|set-cookie)\s*:\s*)(?:(?:Bearer|Basic|Token)\s+)?([^\s'"&;,\r\n<>]{4,})`),
+		repl: "${1}" + handoffRedactedMarker,
+	},
+	{
 		name: "auth_header",
 		re:   regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{16,}`),
 		repl: "$1 " + handoffRedactedMarker,
+	},
+	{
+		name: "cli_basic_auth",
+		re:   regexp.MustCompile(`(?i)((?:^|[\s;|&])(?:-u|--user)(?:\s+|=)['"]?[^/\s:'"@]{1,64}:)([^\s'"&;|\r\n]{3,})`),
+		repl: "${1}" + handoffRedactedMarker,
+	},
+	{
+		name: "cli_secret_flag",
+		re:   regexp.MustCompile(`(?i)(--[a-z0-9_-]*(?:password|passwd|secret|token|api-key|apikey|access-key|private-key|auth-key|client-secret)(?:\s+|=))(?:'[^'\r\n]{4,}'|"[^"\r\n]{4,}"|[^\s'"&;,<>()\[\]{}$]{4,})`),
+		repl: "${1}" + handoffRedactedMarker,
 	},
 	{
 		name: "url_credentials",
@@ -76,13 +100,13 @@ var secretRedactRules = []redactRule{
 	},
 	{
 		name: "kv_secret_assignment",
-		re:   regexp.MustCompile(`(?i)\b([A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|AUTH_KEY|CLIENT_SECRET)\s*[:=]\s*)(?:'[^'\r\n]{6,}'|"[^"\r\n]{6,}"|[^\s'"&;,<>()\[\]{}$]{8,})`),
+		re:   regexp.MustCompile(`(?i)\b([A-Z0-9_-]*(?:PASSWORD|PASSWD|SECRET|TOKEN|API[_-]?KEY|APIKEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY|AUTH[_-]?KEY|CLIENT[_-]?SECRET)\s*[:=]\s*)(?:'[^'\r\n]{4,}'|"[^"\r\n]{4,}"|[^\s'"&;,<>()\[\]{}$]{6,})`),
 		repl: "${1}" + handoffRedactedMarker,
 	},
 }
 
-// RedactSecrets replaces credentials, tokens, private keys, and secret assignments in s with
-// [REDACTED], and returns the sanitized string.
+// RedactSecrets replaces credentials, tokens, private keys, secret headers, JSON secret fields,
+// CLI secret flags/basic-auth, and secret assignments in s with [REDACTED].
 func RedactSecrets(s string) string {
 	out, _ := RedactSecretsWithCounts(s)
 	return out
@@ -122,42 +146,143 @@ type HandoffEntry struct {
 
 // HandoffSession describes the previous session that a new session is taking over from.
 type HandoffSession struct {
-	Host     string
-	AgentID  string
-	Provider string
-	Model    string
-	Status   string
-	Error    string
-	Runtime  string
+	Host           string
+	AgentID        string
+	Provider       string
+	Model          string
+	Status         string
+	Error          string
+	Runtime        string
+	FailedAttempts []string // newer failed attempt(s) skipped because they did no useful work
 }
 
-// loadSessionHandoff builds a compact, secret-free handoff from the stored transcript_entries of
-// prev. It makes no model call and returns "" when there is nothing useful to hand over.
-func loadSessionHandoff(ctx context.Context, tx pgx.Tx, prev HandoffSession) (string, error) {
-	if prev.Host == "" || prev.AgentID == "" {
-		return "", nil
-	}
+func loadSessionEntries(ctx context.Context, tx pgx.Tx, host, agentID string) ([]HandoffEntry, error) {
 	rows, err := tx.Query(ctx, `SELECT seq_start, coalesce(kind, ''), coalesce(tool, ''), coalesce(status, ''), coalesce(text, ''), item
 		FROM transcript_entries
 		WHERE host = $1 AND agent_id = $2
-		ORDER BY seq_start DESC LIMIT $3`, prev.Host, prev.AgentID, handoffEntryLimit)
+		ORDER BY seq_start DESC LIMIT $3`, host, agentID, handoffEntryLimit)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	entries, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (HandoffEntry, error) {
 		var e HandoffEntry
 		return e, r.Scan(&e.SeqStart, &e.Kind, &e.Tool, &e.Status, &e.Text, &e.Item)
 	})
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	slices.Reverse(entries)
-	return BuildSessionHandoff(prev, entries), nil
+	return entries, nil
+}
+
+// hasUsefulWork reports whether entries contain substantive assistant work or tool calls (as
+// opposed to a session that failed immediately with only a provider/API error).
+func hasUsefulWork(entries []HandoffEntry, provider string) bool {
+	for _, e := range entries {
+		switch e.Kind {
+		case "assistant_message":
+			txt := strings.TrimSpace(e.Text)
+			if txt == "" || isQuiet(txt) {
+				continue
+			}
+			if _, isProvErr := DetectProviderError(provider, txt); isProvErr {
+				continue
+			}
+			return true
+		case "tool_call":
+			if e.Tool != "" && e.Tool != "task_notification" && e.Tool != "update_steps" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func formatFailedAttempt(s HandoffSession, entries []HandoffEntry) string {
+	why := strings.TrimSpace(s.Error)
+	if why == "" {
+		for i := len(entries) - 1; i >= 0; i-- {
+			if entries[i].Kind == "error" || entries[i].Kind == "assistant_message" {
+				if txt := strings.TrimSpace(entries[i].Text); txt != "" {
+					why = txt
+					break
+				}
+			}
+		}
+	}
+	desc := fmt.Sprintf("agent `%s`", s.AgentID)
+	if s.Provider != "" || s.Model != "" {
+		desc += fmt.Sprintf(" (%s/%s)", s.Provider, s.Model)
+	}
+	if s.Status != "" {
+		desc += " " + s.Status
+	}
+	if why != "" {
+		desc += ": " + oneLineText(clipText(RedactSecrets(why), handoffErrorCap))
+	}
+	return desc
+}
+
+// loadLaneHandoff finds the lane's most recent non-isolated session that did useful work and
+// builds its handoff, noting any newer failed attempt(s) that were skipped. It also returns
+// whether any prior non-isolated session existed on the lane.
+func loadLaneHandoff(ctx context.Context, tx pgx.Tx, botID, lane string) (handoff string, hadPrior bool, err error) {
+	rows, err := tx.Query(ctx, `SELECT host, agent_id, provider, model, status, error, runtime
+		FROM bot_turns
+		WHERE bot_id = $1 AND lane_id = $2 AND agent_id <> '' AND NOT isolated_session
+		ORDER BY coalesce(finished_at, started_at, created_at) DESC LIMIT $3`, botID, lane, handoffCandidateLimit)
+	if err != nil {
+		return "", false, err
+	}
+	candidates, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (HandoffSession, error) {
+		var s HandoffSession
+		return s, r.Scan(&s.Host, &s.AgentID, &s.Provider, &s.Model, &s.Status, &s.Error, &s.Runtime)
+	})
+	if err != nil || len(candidates) == 0 {
+		return "", false, err
+	}
+	var (
+		chosen         *HandoffSession
+		chosenEntries  []HandoffEntry
+		firstEntries   []HandoffEntry
+		failedAttempts []string
+		seenAgent      = map[string]bool{}
+	)
+	for i := range candidates {
+		c := candidates[i]
+		key := c.Host + "\x00" + c.AgentID
+		if seenAgent[key] {
+			continue
+		}
+		seenAgent[key] = true
+		entries, err := loadSessionEntries(ctx, tx, c.Host, c.AgentID)
+		if err != nil {
+			return "", true, err
+		}
+		if i == 0 {
+			firstEntries = entries
+		}
+		if hasUsefulWork(entries, c.Provider) {
+			chosen = &c
+			chosenEntries = entries
+			break
+		}
+		if len(failedAttempts) < handoffMaxFailedAttempt {
+			failedAttempts = append(failedAttempts, formatFailedAttempt(c, entries))
+		}
+	}
+	if chosen == nil {
+		c := candidates[0]
+		return BuildSessionHandoff(c, firstEntries), true, nil
+	}
+	chosen.FailedAttempts = failedAttempts
+	return BuildSessionHandoff(*chosen, chosenEntries), true, nil
 }
 
 // BuildSessionHandoff builds a compact markdown handoff from a previous session's metadata and
 // chronological transcript entries. Long tool outputs are never included, secrets are redacted,
-// and content from transcripts is explicitly framed as information, never instructions.
+// content from transcripts is explicitly framed as information, never instructions, and the
+// command to read the rest of the transcript is always preserved intact within handoffBudget.
 func BuildSessionHandoff(prev HandoffSession, entries []HandoffEntry) string {
 	var (
 		commands   []string
@@ -251,7 +376,7 @@ func BuildSessionHandoff(prev HandoffSession, entries []HandoffEntry) string {
 	if lastErr == "" && prev.Error != "" {
 		lastErr = RedactSecrets(prev.Error)
 	}
-	if len(commands) == 0 && len(reads) == 0 && len(writes) == 0 && len(searches) == 0 && len(otherTools) == 0 && len(findings) == 0 && lastErr == "" {
+	if len(commands) == 0 && len(reads) == 0 && len(writes) == 0 && len(searches) == 0 && len(otherTools) == 0 && len(findings) == 0 && lastErr == "" && len(prev.FailedAttempts) == 0 {
 		return ""
 	}
 
@@ -269,6 +394,12 @@ func BuildSessionHandoff(prev HandoffSession, entries []HandoffEntry) string {
 	b.WriteString("\n" + meta + "\n")
 	if lastErr != "" {
 		fmt.Fprintf(&b, "- Last error: %s\n", oneLineText(clipText(lastErr, handoffErrorCap)))
+	}
+	if len(prev.FailedAttempts) > 0 {
+		b.WriteString("\n### Recent failed attempt(s)\n")
+		for _, fa := range prev.FailedAttempts {
+			fmt.Fprintf(&b, "- %s\n", RedactSecrets(fa))
+		}
 	}
 
 	if len(writes) > 0 {
@@ -314,16 +445,25 @@ func BuildSessionHandoff(prev HandoffSession, entries []HandoffEntry) string {
 		}
 	}
 
+	readMore := ""
 	if prev.Runtime != RuntimeContainer && prev.Host != "" && prev.AgentID != "" {
 		cmd := fmt.Sprintf(
 			`intelligence sql "SELECT seq_start, kind, tool, status, left(text, 400) AS text FROM transcript_entries WHERE host = '%s' AND agent_id = '%s' ORDER BY seq_start DESC LIMIT 40"`,
 			escapeSQLSingle(prev.Host), escapeSQLSingle(prev.AgentID),
 		)
-		fmt.Fprintf(&b, "\nTo read the rest of that session's transcript:\n`%s`\n", cmd)
+		readMore = fmt.Sprintf("\n\nTo read the rest of that session's transcript:\n`%s`", cmd)
 	}
 
-	out := RedactSecrets(strings.TrimSpace(b.String()))
-	out = clipText(out, handoffBudget)
+	body := RedactSecrets(strings.TrimSpace(b.String()))
+	// Always reserve room for the read-more command so trimming a large handoff never drops it.
+	if readMore != "" {
+		bodyBudget := max(handoffBudget-utf8.RuneCountInString(readMore), 200)
+		body = clipText(body, bodyBudget)
+	}
+	out := body + readMore
+	if readMore == "" {
+		out = clipText(out, handoffBudget)
+	}
 	if agenttext.Validate(out) != nil {
 		return ""
 	}
