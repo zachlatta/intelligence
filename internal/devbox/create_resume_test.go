@@ -86,7 +86,7 @@ func TestProvisioningWaitingOnAnOrderSurvivesARestart(t *testing.T) {
 	robot.with(func() { robot.readyAfter = 1 << 30 })
 	p := newRobotProvider(t, robot, box)
 	p.Now = nil
-	p.SharedAccount = true
+	p.SharedAccount = true // as in production; otherwise the orphan sweep can race the resumed order
 
 	first, stop := startServer(t, f, p)
 	eventually(t, "the reconciler to run", first.Running)
