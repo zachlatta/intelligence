@@ -718,6 +718,9 @@ func (w *Watcher) Execute(ctx context.Context, cmd Command) (CommandResult, erro
 			if err := w.unparkIfArchived(ctx, c, a.AgentID); err != nil {
 				return r, err
 			}
+			if err := w.refreshIfErroredLeasedAntigravity(ctx, c, a.AgentID); err != nil {
+				return r, err
+			}
 			var failedUnparks []string
 			for _, subID := range a.UnparkAgents {
 				if subID == "" || subID == a.AgentID {
@@ -963,6 +966,25 @@ func (w *Watcher) unparkIfArchived(ctx context.Context, c *paseo.Client, agentID
 		w.agents[agentID] = *ag
 	}
 	w.mu.Unlock()
+	return nil
+}
+
+// refreshIfErroredLeasedAntigravity reloads an errored Antigravity agent on a leased host before
+// delivering a message so a cached expired 1-hour OAuth token is replaced from the fresh lease
+// file on disk rather than immediately failing the new turn again.
+func (w *Watcher) refreshIfErroredLeasedAntigravity(ctx context.Context, c *paseo.Client, agentID string) error {
+	if w.Credentials == nil {
+		return nil
+	}
+	w.mu.Lock()
+	ag, live := w.agents[agentID]
+	w.mu.Unlock()
+	if !live || ag.Provider != "antigravity" || ag.Status != "error" {
+		return nil
+	}
+	if err := c.RefreshAgent(ctx, agentID); err != nil {
+		return fmt.Errorf("refresh errored antigravity agent %s: %w", agentID, err)
+	}
 	return nil
 }
 

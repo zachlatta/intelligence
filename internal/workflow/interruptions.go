@@ -12,6 +12,7 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/interrupt"
 )
 
 // Login recovery bounds. An agent resumed this many times within the window and failing again is
@@ -132,9 +133,29 @@ func (e *Engine) recoverInterruption(ctx context.Context, tx pgx.Tx, x interrupt
 	if err != nil || !healthy {
 		return err
 	}
+	// Count recent recoveries in recoveryWindow. For leased Antigravity hourly token expiries
+	// (login_expired), a prior recovery after which the agent produced normal non-interrupted work
+	// succeeded and does not count toward the failure streak — otherwise any 3+ hour devbox run
+	// hits gave_up permanently even when the broker login is healthy. Consecutive failures without
+	// progress still back off (2m, 5m, 15m) and give up after recoveryLimit tries.
 	var recent int
-	if err := tx.QueryRow(ctx, `SELECT count(*) FROM agent_interruptions WHERE host = $1 AND agent_id = $2
-		AND status IN ('resumed', 'parent_notified') AND acted_at > $3`, x.Host, x.Agent, now.Add(-recoveryWindow)).Scan(&recent); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM agent_interruptions prev
+		WHERE prev.host = $1 AND prev.agent_id = $2
+		AND prev.status IN ('resumed', 'parent_notified') AND prev.acted_at > $3
+		AND NOT (
+			$4 = $5 AND $6 = $7
+			AND EXISTS (
+				SELECT 1 FROM transcript_entries t
+				WHERE t.host = prev.host AND t.agent_id = prev.agent_id
+				AND t.seq_start > prev.seq AND t.seq_start < $8
+				AND t.kind IN ('assistant_message', 'tool_call')
+				AND NOT EXISTS (
+					SELECT 1 FROM agent_interruptions o
+					WHERE o.host = t.host AND o.agent_id = t.agent_id AND o.seq = t.seq_start
+				)
+			)
+		)`,
+		x.Host, x.Agent, now.Add(-recoveryWindow), x.Provider, antigravity, x.Reason, interrupt.LoginExpired, x.Seq).Scan(&recent); err != nil {
 		return err
 	}
 	if recent >= recoveryLimit {

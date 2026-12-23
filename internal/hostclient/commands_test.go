@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zachlatta/intelligence/internal/devboxsecrets"
 	"github.com/zachlatta/intelligence/internal/paseo/paseotest"
 )
 
@@ -946,5 +947,47 @@ func TestRefreshAgentCommand(t *testing.T) {
 	res, err = execute(t, w, RefreshAgentKind, `{"agentId":"does-not-exist"}`)
 	if err == nil || !res.AgentGone {
 		t.Fatalf("missing agent: res=%+v err=%v, want AgentGone=true and error", res, err)
+	}
+}
+
+func TestRefreshIdleAntigravityAgentsReloadsOnlyIdleAntigravity(t *testing.T) {
+	t.Parallel()
+	d := daemon(t)
+	d.SetAgents(
+		map[string]any{"id": "agy-idle", "workspaceId": "w1", "provider": "antigravity", "status": "idle"},
+		map[string]any{"id": "agy-run", "workspaceId": "w1", "provider": "antigravity", "status": "running"},
+		map[string]any{"id": "claude-idle", "workspaceId": "w1", "provider": "claude", "status": "idle"},
+	)
+	w := watcher(t, d)
+	eventually(t, w, "agents", func(s PaseoStatus) bool { return len(s.Agents) == 3 })
+
+	w.RefreshIdleAntigravityAgents(t.Context())
+	refreshes := d.Requests("refresh_agent_request")
+	if len(refreshes) != 1 || refreshes[0]["agentId"] != "agy-idle" {
+		t.Fatalf("refresh_agent_request = %v, want only agy-idle", refreshes)
+	}
+}
+
+func TestSendMessageRefreshesErroredLeasedAntigravityAgent(t *testing.T) {
+	t.Parallel()
+	d := daemon(t)
+	d.SetAgents(
+		map[string]any{"id": "agy-err", "workspaceId": "w1", "provider": "antigravity", "status": "error"},
+	)
+	w := watcher(t, d)
+	creds := devboxsecrets.Dir{Path: t.TempDir()}
+	w.Credentials = &creds
+	eventually(t, w, "agents", func(s PaseoStatus) bool { return len(s.Agents) == 1 })
+
+	if _, err := execute(t, w, SendMessageKind, `{"agentId":"agy-err","text":"continue"}`); err != nil {
+		t.Fatalf("send_message failed: %v", err)
+	}
+	refreshes := d.Requests("refresh_agent_request")
+	if len(refreshes) != 1 || refreshes[0]["agentId"] != "agy-err" {
+		t.Fatalf("refresh_agent_request = %v, want agy-err reloaded before send_message", refreshes)
+	}
+	msgs := d.Requests("send_agent_message_request")
+	if len(msgs) != 1 || msgs[0]["agentId"] != "agy-err" {
+		t.Fatalf("send_agent_message_request = %v, want agy-err", msgs)
 	}
 }

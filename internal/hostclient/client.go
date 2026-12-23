@@ -52,6 +52,7 @@ type Client struct {
 	SteadyGap       time.Duration
 	SteadyBudget    int
 	DiffEvery       time.Duration // fallback interval to re-read diffs while an agent works; default 30s
+	DiffEditMinGap  time.Duration // minimum gap between transcript-edit-triggered diff reads; default 5s (capped by DiffEvery)
 	Settle          time.Duration // gather a burst of daemon updates into one report; default 1s
 	FastSettle      time.Duration // settle window for LiveFast agent status flips; default 25ms
 	PermissionEvery time.Duration // between permission watchdog passes; default 1s
@@ -85,6 +86,9 @@ func (b *Client) Run(ctx context.Context) error {
 	}
 	if b.DiffEvery == 0 {
 		b.DiffEvery = 30 * time.Second
+	}
+	if b.DiffEditMinGap == 0 {
+		b.DiffEditMinGap = min(5*time.Second, b.DiffEvery)
 	}
 	if b.Settle == 0 {
 		b.Settle = time.Second
@@ -138,6 +142,9 @@ func (b *Client) Run(ctx context.Context) error {
 					}
 				}
 			}
+		}
+		if b.Leases.OnAntigravityRotated == nil && b.Watcher != nil {
+			b.Leases.OnAntigravityRotated = b.Watcher.RefreshIdleAntigravityAgents
 		}
 		runs = append(runs, b.Leases.Run)
 	}
@@ -431,12 +438,22 @@ func (p *livePace) take(agents []Agent, now time.Time) ([]Agent, time.Duration) 
 }
 
 // syncDiffs sends the git workspaces' diffs that changed: after each stored report those whose
-// diff stat moved, when a transcript shows an agent editing its workspace's, and every busy one on
-// a DiffEvery (default 30s) fallback while an agent works.
+// diff stat moved, when a transcript shows an agent editing its workspace's (coalesced by
+// DiffEditMinGap so rapid tool bursts never hammer the daemon), and every busy one on a
+// DiffEvery (default 30s) fallback while an agent works.
 func (b *Client) syncDiffs(ctx context.Context, reported *latest, edited *edits) {
 	ds := &DiffSync{Read: b.Watcher.CheckoutDiff, Send: b.Link.Diff}
 	tick := time.NewTicker(b.DiffEvery)
 	defer tick.Stop()
+	var editDue *time.Timer
+	var editDueC <-chan time.Time
+	defer func() {
+		if editDue != nil {
+			editDue.Stop()
+		}
+	}()
+	pending := map[string]bool{}
+	var lastEditSync time.Time
 	lastErr := ""
 	for {
 		var snap PaseoStatus
@@ -452,12 +469,51 @@ func (b *Client) syncDiffs(ctx context.Context, reported *latest, edited *edits)
 				ds.Reset() // the server may have lost them while the stream was down
 			}
 		case <-edited.wake:
-			snap, changed = b.Watcher.Snapshot(), edited.take()
+			for id := range edited.take() {
+				pending[id] = true
+			}
+			if len(pending) == 0 {
+				continue
+			}
+			if wait := b.DiffEditMinGap - time.Since(lastEditSync); wait > 0 && !lastEditSync.IsZero() {
+				if editDue == nil {
+					editDue = time.NewTimer(wait)
+				} else if editDueC == nil {
+					editDue.Reset(wait)
+				}
+				editDueC = editDue.C
+				continue
+			}
+			snap, changed, pending = b.Watcher.Snapshot(), pending, map[string]bool{}
+			lastEditSync = time.Now()
+		case <-editDueC:
+			editDueC = nil
+			for id := range edited.take() {
+				pending[id] = true
+			}
+			if len(pending) == 0 {
+				continue
+			}
+			snap, changed, pending = b.Watcher.Snapshot(), pending, map[string]bool{}
+			lastEditSync = time.Now()
 		case <-tick.C:
 			if snap = b.Watcher.Snapshot(); !anyRunning(snap.Agents) {
 				continue
 			}
 			all = true
+		}
+		if all && len(pending) > 0 {
+			pending = map[string]bool{}
+			if editDue != nil && editDueC != nil {
+				if !editDue.Stop() {
+					select {
+					case <-editDue.C:
+					default:
+					}
+				}
+				editDueC = nil
+			}
+			lastEditSync = time.Now()
 		}
 		syncCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 		var err error

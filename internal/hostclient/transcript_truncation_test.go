@@ -204,3 +204,61 @@ func TestTranscriptSyncReconcilesOnIdleTransitionWithSameUpdatedAt(t *testing.T)
 		t.Fatalf("stored[13] after idle transition = %q, want %q", stored[13], fullReply)
 	}
 }
+
+func TestTranscriptSyncDoesNotReuploadOrRefireOnFileEditForUnchangedToolCall(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC()
+	var sends, edits int
+
+	all := []paseo.TimelineEntry{
+		{SeqStart: 6, SeqEnd: 6, Timestamp: now, Item: json.RawMessage(`{"type":"user_message","text":"edit it"}`)},
+		{SeqStart: 7, SeqEnd: 7, Timestamp: now, Item: json.RawMessage(`{"type":"assistant_message","text":"Editing now"}`)},
+		{SeqStart: 8, SeqEnd: 8, Timestamp: now, Item: json.RawMessage(`{"type":"tool_call","callId":"c1","name":"Edit","detail":{"type":"edit"}}`)},
+	}
+
+	ts := &TranscriptSync{
+		Host: "host-1",
+		Cursors: func(context.Context) (map[string]TranscriptCursor, error) {
+			return map[string]TranscriptCursor{}, nil
+		},
+		Timeline: func(_ context.Context, _ string, after *paseo.Cursor) (paseo.Timeline, error) {
+			seq := 0
+			if after != nil {
+				seq = after.Seq
+			}
+			var out []paseo.TimelineEntry
+			for _, e := range all {
+				if e.SeqEnd > seq {
+					out = append(out, e)
+				}
+			}
+			return paseo.Timeline{Epoch: "e1", Entries: out}, nil
+		},
+		Send: func(_ context.Context, b TranscriptBatch) error {
+			sends++
+			return nil
+		},
+		OnFileEdit: func(string) {
+			edits++
+		},
+	}
+
+	// First Sync uploads entries 6..8 and fires OnFileEdit once.
+	if err := ts.Sync(t.Context(), []Agent{{ID: "b1", Status: "running", UpdatedAt: now}}); err != nil {
+		t.Fatalf("first Sync: %v", err)
+	}
+	if sends != 1 || edits != 1 {
+		t.Fatalf("after first Sync: sends=%d edits=%d, want 1, 1", sends, edits)
+	}
+
+	// Repeated Syncs while running with the exact same timeline must neither re-upload nor
+	// re-fire OnFileEdit (which previously caused back-to-back checkout.diff.get storms).
+	for i := 1; i <= 3; i++ {
+		if err := ts.Sync(t.Context(), []Agent{{ID: "b1", Status: "running", UpdatedAt: now.Add(time.Duration(i) * time.Second)}}); err != nil {
+			t.Fatalf("repeat Sync %d: %v", i, err)
+		}
+	}
+	if sends != 1 || edits != 1 {
+		t.Fatalf("after repeat unchanged Syncs: sends=%d edits=%d, want 1, 1", sends, edits)
+	}
+}

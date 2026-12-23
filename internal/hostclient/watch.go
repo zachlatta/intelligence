@@ -625,6 +625,32 @@ func (w *Watcher) Timeline(ctx context.Context, agentID string, after *paseo.Cur
 	return c.Timeline(ctx, agentID, after)
 }
 
+// RefreshIdleAntigravityAgents reloads every currently-idle Antigravity agent so its process picks
+// up a newly rotated leased OAuth token before the cached 1-hour access token expires. Running and
+// initializing agents are left alone so active turns are never interrupted.
+func (w *Watcher) RefreshIdleAntigravityAgents(ctx context.Context) {
+	w.mu.Lock()
+	c := w.client
+	var ids []string
+	for id, a := range w.agents {
+		if a.Provider == "antigravity" && a.Status == "idle" {
+			ids = append(ids, id)
+		}
+	}
+	w.mu.Unlock()
+	if c == nil || len(ids) == 0 {
+		return
+	}
+	for _, id := range ids {
+		if ctx.Err() != nil {
+			return
+		}
+		rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		_ = c.RefreshAgent(rctx, id)
+		cancel()
+	}
+}
+
 func (w *Watcher) enrichProjects(ctx context.Context, raw []paseo.Project) []Project {
 	home := ""
 	if w.DevboxOps != nil {

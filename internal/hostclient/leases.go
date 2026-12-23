@@ -42,8 +42,12 @@ type LeaseSync struct {
 	// Changed runs after the files change (a new token, a lease added or ended), to send a fresh
 	// usage read and refresh Paseo's provider catalog.
 	Changed func(context.Context)
-	Every   time.Duration // default 1m
-	Logf    func(format string, args ...any)
+	// OnAntigravityRotated runs when an existing Antigravity lease token file on disk is replaced
+	// with new bytes (a broker refresh), so idle Antigravity agents can be reloaded to pick up the
+	// fresh 1-hour access token before their cached in-memory token expires.
+	OnAntigravityRotated func(context.Context)
+	Every                time.Duration // default 1m
+	Logf                 func(format string, args ...any)
 }
 
 // SyncOnce fetches the leases and applies them. A failed fetch changes nothing: the files the
@@ -59,9 +63,17 @@ func (s *LeaseSync) SyncOnce(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	agyPath := filepath.Join(s.Dir.Path, devboxsecrets.AntigravityFile)
+	prevAgy, prevAgyErr := os.ReadFile(agyPath)
 	changed, err := s.Dir.ApplyBundle(bundle.Leases, bundle.Git, bundle.PDW, time.Now())
 	if err != nil {
 		return err
+	}
+	agyRotated := false
+	if prevAgyErr == nil {
+		if nextAgy, nextErr := os.ReadFile(agyPath); nextErr == nil && !bytes.Equal(prevAgy, nextAgy) {
+			agyRotated = true
+		}
 	}
 	if bundle.PDW != nil && strings.TrimSpace(bundle.PDW.Token) != "" && s.PDWHome != "" {
 		if perr := LinkDevboxPDW(s.PDWHome, s.Dir.PDWConfigPath()); perr != nil {
@@ -83,6 +95,9 @@ func (s *LeaseSync) SyncOnce(ctx context.Context) error {
 	}
 	if changed && s.Changed != nil {
 		s.Changed(ctx)
+	}
+	if agyRotated && s.OnAntigravityRotated != nil {
+		s.OnAntigravityRotated(ctx)
 	}
 	return nil
 }

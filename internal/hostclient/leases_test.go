@@ -318,3 +318,62 @@ func TestFetchLeaseBundleReadsPDW(t *testing.T) {
 		t.Fatalf("bundle %+v %v", b.PDW, err)
 	}
 }
+
+func TestLeaseSyncTriggersAntigravityRotationCallbackOnlyOnRotation(t *testing.T) {
+	t.Parallel()
+	dir := devboxsecrets.Dir{Path: t.TempDir()}
+	var leases []devboxsecrets.Lease
+	rotations := 0
+	s := &LeaseSync{
+		Dir: dir,
+		Fetch: func(context.Context) ([]devboxsecrets.Lease, error) {
+			return leases, nil
+		},
+		OnAntigravityRotated: func(context.Context) {
+			rotations++
+		},
+		Logf: t.Logf,
+	}
+
+	// Initial write of Antigravity lease is not a rotation.
+	leases = []devboxsecrets.Lease{
+		{Provider: "antigravity", Login: "a@example.com", File: []byte(`{"access_token":"tok-1"}`)},
+	}
+	if err := s.SyncOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if rotations != 0 {
+		t.Fatalf("after initial write: rotations=%d, want 0", rotations)
+	}
+
+	// Identical sync is not a rotation.
+	if err := s.SyncOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if rotations != 0 {
+		t.Fatalf("after unchanged sync: rotations=%d, want 0", rotations)
+	}
+
+	// Token refresh on Antigravity triggers rotation callback.
+	leases = []devboxsecrets.Lease{
+		{Provider: "antigravity", Login: "a@example.com", File: []byte(`{"access_token":"tok-2"}`)},
+	}
+	if err := s.SyncOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if rotations != 1 {
+		t.Fatalf("after agy token refresh: rotations=%d, want 1", rotations)
+	}
+
+	// Updating only a Claude lease does not trigger Antigravity rotation.
+	leases = []devboxsecrets.Lease{
+		{Provider: "antigravity", Login: "a@example.com", File: []byte(`{"access_token":"tok-2"}`)},
+		{Provider: "claude", Login: "c@example.com", Slot: 1, File: []byte(`{"access_token":"c-1"}`)},
+	}
+	if err := s.SyncOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if rotations != 1 {
+		t.Fatalf("after claude-only change: rotations=%d, want 1", rotations)
+	}
+}

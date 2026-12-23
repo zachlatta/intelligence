@@ -199,3 +199,66 @@ func TestAntigravityLeaseExpiryReloadsBeforeResuming(t *testing.T) {
 		t.Fatalf("parent notice = %+v, want reload instruction for sub-1 and no AfterCommand", msgs[1])
 	}
 }
+
+// On a burst devbox with 1-hour leased Antigravity tokens, a long-running orchestrator can hit
+// hourly lease expiry more than 3 times in 6 hours. When each previous recovery succeeded (the
+// agent produced normal assistant/tool activity afterward), the 4th hourly expiry must still
+// reload and resume instead of giving up permanently.
+func TestAntigravityHourlyLeaseExpiriesAfterProgressDoNotGiveUp(t *testing.T) {
+	t.Parallel()
+	g := newAgyRig(t, true)
+	const sysErr = `[System Error] agent executor error: generating and executing: request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": oauth2: token expired and refresh token is not set`
+	// Simulate 4 hourly lease expiries over 4 hours, each followed by normal progress after reload.
+	first := true
+	sendEntry := func(seq int, text string) {
+		t.Helper()
+		item, _ := json.Marshal(map[string]string{"type": "assistant_message", "text": text})
+		if ack := g.b.call(hostclient.Frame{Type: hostclient.TranscriptFrame, Transcript: &hostclient.TranscriptBatch{Host: "host-1", AgentID: "orch-1",
+			Epoch: "e", Replace: first, Entries: []hostclient.TranscriptEntry{
+				{SeqStart: seq, SeqEnd: seq, Provider: "antigravity", At: g.clock.Now(), Item: item}}}}); ack.Error != "" {
+			t.Fatal(ack.Error)
+		}
+		first = false
+	}
+	for i := range 4 {
+		seq := 20 + i*10
+		sendEntry(seq, sysErr)
+		agyUsage(t, g)
+		g.clock.Add(3 * time.Minute)
+		g.recover(t)
+		if s := g.status(t, "orch-1"); s != "resumed" {
+			t.Fatalf("hour %d: status = %q, want resumed", i+1, s)
+		}
+		if msgs := g.messages(t); len(msgs) != i+1 {
+			t.Fatalf("hour %d: messages = %d, want %d", i+1, len(msgs), i+1)
+		}
+		// Agent resumes and does normal work before the next hour's lease expires.
+		g.clock.Add(time.Minute)
+		sendEntry(seq+2, "Checked builder status; continuing workflow.")
+		g.clock.Add(55 * time.Minute)
+	}
+	// If the login then genuinely breaks and fails repeatedly with no progress between tries,
+	// it must still back off and give up after 3 consecutive failed recoveries.
+	baseMsgs := len(g.messages(t))
+	for i, wait := range []time.Duration{2 * time.Minute, 5 * time.Minute, 15 * time.Minute} {
+		seq := 100 + i*2
+		sendEntry(seq, sysErr)
+		agyUsage(t, g)
+		g.clock.Add(wait + time.Minute)
+		g.recover(t)
+		if s := g.status(t, "orch-1"); s != "resumed" {
+			t.Fatalf("broken try %d: status = %q, want resumed", i+1, s)
+		}
+		if msgs := g.messages(t); len(msgs) != baseMsgs+i+1 {
+			t.Fatalf("broken try %d: messages = %d, want %d", i+1, len(msgs), baseMsgs+i+1)
+		}
+		g.clock.Add(time.Minute)
+	}
+	sendEntry(120, sysErr)
+	agyUsage(t, g)
+	g.clock.Add(20 * time.Minute)
+	g.recover(t)
+	if s := g.status(t, "orch-1"); s != "gave_up" {
+		t.Fatalf("4th consecutive failure without progress: status = %q, want gave_up", s)
+	}
+}

@@ -3,6 +3,8 @@ package hostclient
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -61,7 +63,43 @@ type TranscriptSync struct {
 	streamDirty      map[string]bool                       // agents that received PushStreamEvent since last full Sync
 	active           map[string]TranscriptEntry            // latest projected entry per agent for chunk merging
 	toolCalls        map[string]map[string]TranscriptEntry // agentID -> callId -> latest tool_call entry
-	lastTextSeqStart map[string]int                        // SeqStart of last text entry in the current turn
+	lastTextSeqStart map[string]int                        // earliest stream-pushed text SeqStart not yet reconciled by Sync
+	sentDigest       map[string]map[int][32]byte           // agentID -> SeqStart -> sha256(SeqEnd, Item) last sent
+}
+
+func entryDigest(seqEnd int, item json.RawMessage) [32]byte {
+	h := sha256.New()
+	var buf [8]byte
+	binary.LittleEndian.PutUint64(buf[:], uint64(seqEnd))
+	_, _ = h.Write(buf[:])
+	_, _ = h.Write(item)
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum
+}
+
+func (s *TranscriptSync) sameDigest(agentID string, seqStart, seqEnd int, item json.RawMessage) bool {
+	if s.sentDigest == nil {
+		return false
+	}
+	bySeq := s.sentDigest[agentID]
+	if bySeq == nil {
+		return false
+	}
+	prev, ok := bySeq[seqStart]
+	return ok && prev == entryDigest(seqEnd, item)
+}
+
+func (s *TranscriptSync) recordDigest(agentID string, seqStart, seqEnd int, item json.RawMessage) {
+	if s.sentDigest == nil {
+		s.sentDigest = map[string]map[int][32]byte{}
+	}
+	bySeq := s.sentDigest[agentID]
+	if bySeq == nil {
+		bySeq = map[int][32]byte{}
+		s.sentDigest[agentID] = bySeq
+	}
+	bySeq[seqStart] = entryDigest(seqEnd, item)
 }
 
 // itemMayEditFiles reports whether a timeline item is a tool call that may have modified files
@@ -213,6 +251,7 @@ func (s *TranscriptSync) PushStreamEvent(ctx context.Context, ev paseo.TimelineS
 	if err != nil {
 		return false, err
 	}
+	s.recordDigest(ev.AgentID, entry.SeqStart, entry.SeqEnd, entry.Item)
 	if updateActive {
 		s.active[ev.AgentID] = entry
 		cur.LastSeqStart = entry.SeqStart
@@ -323,7 +362,7 @@ func mergeToolCallItem(prevRaw json.RawMessage, incoming map[string]any) (json.R
 // Reset forgets what the server has, so the next Sync reads its cursors again (a new stream: the
 // server may have changed meanwhile).
 func (s *TranscriptSync) Reset() {
-	s.cursors, s.synced, s.syncedStatus, s.streamDirty, s.active, s.toolCalls, s.lastTextSeqStart = nil, nil, nil, nil, nil, nil, nil
+	s.cursors, s.synced, s.syncedStatus, s.streamDirty, s.active, s.toolCalls, s.lastTextSeqStart, s.sentDigest = nil, nil, nil, nil, nil, nil, nil, nil
 }
 
 // loaded statuses: the daemon holds these agents' timelines, so reading one starts nothing.
@@ -404,6 +443,19 @@ func (s *TranscriptSync) syncAgent(ctx context.Context, id string, running bool)
 		return err
 	}
 	whole := !have || after == nil || tl.Reset
+	if !whole && len(tl.Entries) > 0 {
+		allSent := true
+		for _, e := range tl.Entries {
+			if !s.sameDigest(id, e.SeqStart, e.SeqEnd, e.Item) {
+				allSent = false
+				break
+			}
+		}
+		if allSent {
+			delete(s.lastTextSeqStart, id)
+			return nil
+		}
+	}
 	if !whole && len(tl.Entries) == 1 && tl.Entries[0].SeqStart == cur.LastSeqStart && tl.Entries[0].SeqEnd == cur.LastSeqEnd {
 		skip := true
 		if isTextItem(tl.Entries[0].Item) {
@@ -444,6 +496,9 @@ func (s *TranscriptSync) upload(ctx context.Context, id string, tl paseo.Timelin
 	}
 	edited := false
 	for _, e := range tl.Entries {
+		if !whole && s.sameDigest(id, e.SeqStart, e.SeqEnd, e.Item) {
+			continue
+		}
 		te := TranscriptEntry{SeqStart: e.SeqStart, SeqEnd: e.SeqEnd, TurnID: e.TurnID, Provider: e.Provider, At: e.Timestamp, Item: e.Item}
 		if !edited && s.OnFileEdit != nil && itemMayEditFiles(e.Item) {
 			edited = true
@@ -461,6 +516,12 @@ func (s *TranscriptSync) upload(ctx context.Context, id string, tl paseo.Timelin
 			return err
 		}
 	}
+	if whole && s.sentDigest != nil {
+		delete(s.sentDigest, id)
+	}
+	for _, e := range tl.Entries {
+		s.recordDigest(id, e.SeqStart, e.SeqEnd, e.Item)
+	}
 	if edited && s.OnFileEdit != nil {
 		s.OnFileEdit(id)
 	}
@@ -477,23 +538,8 @@ func (s *TranscriptSync) upload(ctx context.Context, id string, tl paseo.Timelin
 		}
 		s.active[id] = TranscriptEntry{SeqStart: last.SeqStart, SeqEnd: last.SeqEnd, TurnID: last.TurnID, Provider: last.Provider, At: last.Timestamp, Item: last.Item}
 	}
-	lastText, sawUser := 0, false
-	for _, e := range tl.Entries {
-		switch itemType(e.Item) {
-		case "user_message":
-			lastText, sawUser = 0, true
-		case "assistant_message", "reasoning":
-			lastText = e.SeqStart
-		}
-	}
-	if lastText > 0 {
-		if s.lastTextSeqStart == nil {
-			s.lastTextSeqStart = map[string]int{}
-		}
-		s.lastTextSeqStart[id] = lastText
-	} else if whole || sawUser {
-		delete(s.lastTextSeqStart, id)
-	}
+	// Authoritative Timeline reconciliation supersedes any stream-pushed text repair marker.
+	delete(s.lastTextSeqStart, id)
 	if whole && s.toolCalls != nil {
 		delete(s.toolCalls, id)
 	}
