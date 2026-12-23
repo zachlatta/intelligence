@@ -225,6 +225,12 @@ describe("settling", () => {
     );
     expect(plainRunQuestion("Run ```npm test``` and **check** it.")).toBe("Run npm test and check it.");
     expect(plainRunQuestion("```npm test```\nThen **check** it.")).toBe("npm test\nThen check it.");
+    expect(plainRunQuestion("Open **https://example.com/a** now")).toBe("Open https://example.com/a now");
+    expect(plainRunQuestion("**See https://example.com/a** now")).toBe("See https://example.com/a now");
+    expect(plainRunQuestion("_https://example.com/a_")).toBe("https://example.com/a");
+    expect(plainRunQuestion("~~https://example.com/a~~")).toBe("https://example.com/a");
+    expect(plainRunQuestion("https://example.com/`x`")).toBe("https://example.com/x");
+    expect(plainRunQuestion("[a](`x`)")).toBe("a (x)");
     const pv = previewOf("run", [["Paint the shed", raw, 42]]);
     expect(pv).toEqual({
       facts: [["Run", "Paint the shed"]],

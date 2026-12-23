@@ -110,7 +110,13 @@ export function plainRunQuestion(raw: string): string {
       continue;
     }
     const saved: string[] = [];
-    const stash = (s: string): string => `\uE000${saved.push(s) - 1}\uE001`;
+    const restore = (s: string): string => s.replace(/\uE000(\d+)\uE001/g, (_, idx: string) => saved[Number(idx)] ?? "");
+    const stash = (s: string): string => `\uE000${saved.push(restore(s)) - 1}\uE001`;
+    const countDelim = (s: string, d: string): number => {
+      if (d === "*") return (s.replace(/\*\*/g, "").match(/\*/g) ?? []).length;
+      if (d === "_") return (s.replace(/__/g, "").match(/_/g) ?? []).length;
+      return s.split(d).length - 1;
+    };
     const masked = line
       .replace(/(`+)([\s\S]+?)\1/g, (_, _ticks: string, code: string) => stash(code))
       .replace(/^\s{0,3}#{1,6}\s+/, "")
@@ -122,16 +128,33 @@ export function plainRunQuestion(raw: string): string {
         const uToken = stash(u);
         return l === u ? uToken : `${l} (${uToken})`;
       })
-      .replace(/https?:\/\/[^\s<>()]+/g, (url: string) => stash(url));
-    const stripped = masked
-      .replace(/\*\*([^*]+)\*\*/g, "$1")
-      .replace(/__([^_]+)__/g, "$1")
-      .replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?:;]|$)/g, "$1$2")
-      .replace(/(^|[\s(])_([^_\n]+)_(?=[\s).,!?:;]|$)/g, "$1$2")
-      .replace(/~~([^~]+)~~/g, "$1")
-      .replace(/\\([\\`*_{}[\]()#+\-.!])/g, "$1")
-      .replace(/\uE000(\d+)\uE001/g, (_, idx: string) => saved[Number(idx)] ?? "")
-      .trimEnd();
+      .replace(/https?:\/\/[^\s<>()]+/g, (rawUrl: string, offset: number, full: string) => {
+        const before = full.slice(0, offset);
+        let url = rawUrl;
+        let trail = "";
+        let peeled = true;
+        while (peeled) {
+          peeled = false;
+          for (const d of ["**", "__", "~~", "*", "_"]) {
+            if (url.endsWith(d) && countDelim(before, d) % 2 === 1 && countDelim(url, d) % 2 === 1) {
+              url = url.slice(0, -d.length);
+              trail = d + trail;
+              peeled = true;
+              break;
+            }
+          }
+        }
+        return stash(url) + trail;
+      });
+    const stripped = restore(
+      masked
+        .replace(/\*\*([^*]+)\*\*/g, "$1")
+        .replace(/__([^_]+)__/g, "$1")
+        .replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?:;]|$)/g, "$1$2")
+        .replace(/(^|[\s(])_([^_\n]+)_(?=[\s).,!?:;]|$)/g, "$1$2")
+        .replace(/~~([^~]+)~~/g, "$1")
+        .replace(/\\([\\`*_{}[\]()#+\-.!])/g, "$1"),
+    ).trimEnd();
     out.push(stripped);
   }
   return out.join("\n").replace(/\n{3,}/g, "\n\n").trim();
