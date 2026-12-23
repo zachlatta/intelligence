@@ -121,6 +121,11 @@ func TestPageLoadBeacon(t *testing.T) {
 	if res := call(t, h, http.MethodPost, "/api/page-loads", detailed, sameOriginFetch); res.Code != http.StatusNoContent {
 		t.Fatalf("detailed beacon: %d %s", res.Code, res.Body)
 	}
+	// explicit JSON nulls (sent when requestStart is 0) store SQL NULL without changing ttfb_ms
+	noReqStart := `{"path":"/hosts","navigationType":"navigate","ttfbMs":42.5,"domContentLoadedMs":90,"loadMs":130,"durationMs":131,"workerStartMs":0,"connectMs":null,"serverWaitMs":null}`
+	if res := call(t, h, http.MethodPost, "/api/page-loads", noReqStart, sameOriginFetch); res.Code != http.StatusNoContent {
+		t.Fatalf("null breakdown beacon: %d %s", res.Code, res.Body)
+	}
 	res := call(t, h, http.MethodPost, "/api/sql", `{"query":"SELECT route, navigation_type, ttfb_ms, dom_content_loaded_ms, load_ms, duration_ms, worker_start_ms, connect_ms, server_wait_ms FROM page_loads ORDER BY id"}`, sameOriginFetch)
 	if res.Code != http.StatusOK {
 		t.Fatalf("SQL: %d %s", res.Code, res.Body)
@@ -128,6 +133,7 @@ func TestPageLoadBeacon(t *testing.T) {
 	for _, want := range []string{
 		`["/workflow-runs/{id}","navigate",12.5,80,120,121.25,null,null,null]`,
 		`["/{$}","reload",45.5,80,120,600000,10.25,5.5,600000]`,
+		`["/hosts","navigate",42.5,90,130,131,0,null,null]`,
 	} {
 		if !strings.Contains(res.Body.String(), want) {
 			t.Errorf("SQL result lacks %s: %s", want, res.Body)

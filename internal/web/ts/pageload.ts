@@ -11,8 +11,8 @@ if (document.querySelector("nav.topnav")) {
     const fetchStart = nav.fetchStart || 0;
     const requestStart = nav.requestStart || 0;
     const workerStartMs = nav.workerStart > 0 ? ms(fetchStart - nav.workerStart) : 0;
-    const connectMs = ms(requestStart - fetchStart);
-    const serverWaitMs = ms(nav.responseStart - requestStart);
+    const connectMs = requestStart > 0 ? ms(requestStart - fetchStart) : null;
+    const serverWaitMs = requestStart > 0 ? ms(nav.responseStart - requestStart) : null;
     reportPageLoad({
       path: location.pathname,
       navigationType: nav.type || "navigate",

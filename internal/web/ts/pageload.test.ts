@@ -159,4 +159,29 @@ describe("pageload.ts", () => {
       serverWaitMs: 0,
     });
   });
+
+  test("sends null for connectMs and serverWaitMs when requestStart is 0 while keeping ttfbMs unchanged", async () => {
+    const posts = await runMode("load", {
+      startTime: 0,
+      workerStart: 0,
+      fetchStart: 5,
+      requestStart: 0,
+      responseStart: 42.5,
+      domContentLoadedEventEnd: 90,
+      loadEventEnd: 130,
+      duration: 131,
+    });
+    expect(posts.length).toBe(1);
+    expect(posts[0]?.body).toEqual({
+      path: "/workflow-runs/42",
+      navigationType: "navigate",
+      ttfbMs: 42.5,
+      domContentLoadedMs: 90,
+      loadMs: 130,
+      durationMs: 131,
+      workerStartMs: 0,
+      connectMs: null,
+      serverWaitMs: null,
+    });
+  });
 });
