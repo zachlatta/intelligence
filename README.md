@@ -5430,7 +5430,10 @@ turn settling asks for the next as soon as it is due:
   turn is `failed` with `start_failed` (and `start_uncertain`), and the owner gets a `bot_alert`
   (unless the 10-minute delayed-start alert already went out for this start attempt): for
   a message, a one-time routine, or a recurring routine's first run in a row to fail so. `POST
-  /api/bots/{id}/turns/{tid}/retry` queues that same turn again; a goal's round is not retried
+  /api/bots/{id}/turns/{tid}/retry` queues that same turn again (a message's turn that did run, and
+  failed without a reply, is replaced by a new one instead, `retry_of_turn_id`, which takes its
+  messages and is told what it is, once; one that failed at its provider is tried on another model,
+  if a group has one); a goal's round is not retried
   (409): the goal goes on by its own rules, and its next round takes the message a round that
   never started had. A start that turns out to have worked after its turn was given up on is that
   turn's agent after all, or is stopped if its lane runs another turn by then (not for another lane's,
@@ -5669,7 +5672,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `POST /api/bots/{id}/test-gate` `{"gateCommand"}` | owner, token `create` or `bot_edit` | 200 the gate test of a command not yet saved |
 | `POST /api/bots/{id}/read` `{}` | owner | 200 `{"lastReadMessageId"}`: the bot is read up to its newest message (`bot_reads`, never moving back) |
 | `POST /api/bots/{id}/turns/{tid}/cancel` | owner, token `launch`/`input` | cancel an unfinished turn |
-| `POST /api/bots/{id}/turns/{tid}/retry` | owner, token `launch`/`input` | queue a turn that could not start again (409 for any other) |
+| `POST /api/bots/{id}/turns/{tid}/retry` | owner, token `launch`/`input` | queue a turn that could not start again, or a message's turn that failed without a reply, in a new turn (409 for any other, or a second time) |
 | `POST /api/bot-turns/{id}/reply` `{"text"}` | the turn's host | post the bot's reply to the turn's thread (`replied`, outcome `replied`) |
 | `POST /api/bot-turns/{id}/delegate` `{"to", "text"}` | the turn's host (primary bot only) | 201 delegate a task from the primary bot's active turn to another live bot (`origin_class = 'bot'`, depth-1 guarded, at most 5 per turn) |
 | `GET /api/bots/mcp/resource` (`?server=&uri=`) | owner | standard MCP `resources/read` proxy for Bot Chat MCP Apps (`ui://intelligence/review` in-process, or `ui://...` from PDW MCP under an opaque-origin CSP `sandbox allow-scripts allow-forms; img-src data:`) |
@@ -5715,7 +5718,7 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   optional fixed `provider/model` offered from `provider_models`; with both, **Use first** says which
   runs first and which is the backup; a background left empty follows the foreground), runtime, notifications and quiet hours. It sends `POST
   /api/bots`.
-- `/bots/{slug}` (`?thread=`, and a workspace tab's name after `#`, as in `#memory`; an archived bot
+- `/bots/{slug}` (`?thread=`, `?message=` to open the chat at one message, and a workspace tab's name after `#`, as in `#memory`; an archived bot
   by its id, read-only): the chat beside the roster
   (on a phone, the whole screen, with a back arrow to `/bots`). One slim header row names the bot,
   with a ▾ menu of its threads (the 100 last active and the one shown;
@@ -5731,9 +5734,18 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   and each has a quiet line
   under it with its time and, once its turn's agent is known, a Transcript link. A reply from a backup
   model has one more ("Answered by the backup model X: Y could not run."). While a turn
-  runs, its reply appears at the foot of the chat as its agent writes it, its tool steps folded
-  into one line above it ("Searching PDW · 3 steps", open on a tap), only its changed blocks
-  redrawn; the posted reply takes over its row. A chat with
+  runs, its reply appears at the foot of the chat as its agent writes it, only its changed blocks
+  redrawn, under one line of what it is doing and for how long: its agent's last words on the way,
+  else the step in plain words ("Checking the database · 12s"), never a command, a prompt or an id
+  (`internal/web/bots_plain.go`). A tap shows the lines before it; the live transcript, linked under
+  it, has everything. The posted reply takes over its row. A message sent meanwhile waits below the
+  live reply, marked "Next, after this reply", and the mark goes when its turn starts.
+  What bots and agents write to the bot, and its replies to them, fold into one line with who, about
+  what and how many messages; a tap opens it in place. A reply that speaks to the owner or asks them
+  something, one with a card, a routine's, one that notified, the first unread message and one that a
+  link names are never in a fold. An open fold stays open, and what you read in it stays put, as more
+  comes. A chat that folds to less than a screen loads at most two older pages by itself; going up, or
+  **Load older messages**, loads more. A chat with
   unread messages opens with the first of them near the top of the screen, under a small **New**
   line, whether from the list, a notification or a cold start, and when the page comes back from the
   background at the chat's end; when less than a screen follows it, the chat opens at its end with
@@ -5748,7 +5760,8 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   A message whose turn cannot start says so under it, in plain words, with when it is tried again or,
   once it is not, a **Retry** button; a routine's or goal's run that could not start is a line of
   its own, at its time (`startText` in `ts/bots_next/chatstate.ts`). A turn that failed later without
-  a reply says so too. A
+  a reply says why in one plain sentence, with **Retry**, which answers the same message again, and
+  the raw error and the transcript under Details. A
   message's attachments show where its references were: an image as a preview that opens the full
   image, any other file as its name, which downloads it; the page reads their bytes through
   `/api/sql` (`attachments`), a file's only when it is downloaded. Standard MCP App invocations
@@ -5820,17 +5833,18 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   messages before it, for a page that resumes): Server-Sent Events, as the run
   page's: `bot` (the thread's state: `label`, queued turns, its active turn, that turn's host, agent, agent
   status and transcript link; the bot's live `goals`, each with its `threadId` and, when it waits, its `question`, those first; and `workingThreads`, every
-  thread of the bot with a turn at work), `turns` (the thread's newest 10),
+  thread of the bot with a turn at work), `turns` (the thread's newest 10, each with its `messageIds` and, when it failed without a reply, a plain `failure` and
+  whether the retry route takes it, `canRetry`),
   `starts` (its turns that could not start and have not since: why,
   whether each is being retried and when, and whether the retry route takes it), `history` (`firstId`, the thread's very first message, and `unreadId`, its
   first unread one or 0), `message` (each message, oldest first,
-  with its rendered `html`, `fromOwner` or its `sender`, and hydrated `cards`; its id resumes the stream), `cards` (updated
+  with its rendered `html`, `fromOwner` or its `sender`, `betweenBots` when the chat folds it (with what it is `about`), `waitedUntil`, when its turn started,
+  and hydrated `cards`; its id resumes the stream), `cards` (updated
   inline cards for an already-streamed message, such as a Living Page card attached after workspace
-  collection), `blocks` (the running turn's agent's
-  transcript from the turn's first entry, as the run page renders it), `activity` (the running
-  turn's live reply: its agent's newest `assistant_message` since the turn began, `text` and
-  rendered `html`, and its latest 4 tool calls, each a short `label` such as `Reading MEMORY.md`,
-  `Running intelligence sql` or `Searching PDW`, with its `status`; an empty one once the turn
+  collection), `activity` (the running turn's live reply: its agent's newest `assistant_message`
+  since the turn began, `text` and rendered `html`; `doing`, what it does now; and `steps`, its last
+  12 lines, each `text` with its `seq` and `status`, `said` when the agent wrote it; all in plain
+  words, with no command, prompt or tool output; an empty one once the turn
   ends), then `ready`, then the same as things change. It listens on `fleet.BotTopic`, the running agent's host's agents and its
   transcript, subscribed before each read, and resumes from `Last-Event-ID`.
   `?before_event_id=<message id>` answers with `history`, the 50 messages before that one (with

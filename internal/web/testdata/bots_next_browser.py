@@ -256,9 +256,10 @@ def streaming(browser):
     expect(app.roster("chief").locator("[data-preview]")).to_have_text("Working…")
     app.mark(live)
 
+    # what it does is said in plain words, never as the command
     control("tool", turn=turn, text="git status", status="running")
-    steps = live.locator("details[data-tools]")
-    expect(steps).to_contain_text("git status")
+    steps = live.locator("details[data-doing]")
+    expect(steps.locator("summary")).to_contain_text("Checking the code")
     steps.locator("summary").click()
     expect(live.get_by_role("link", name="Open the live transcript")).to_be_visible()
     control("retool", turn=turn, text="git status", status="completed")
@@ -296,7 +297,11 @@ def streaming(browser):
     expect(app.row("Try it again")).to_have_attribute("data-kind", "message")
     turn = control("start", thread=chief)
     control("finish", turn=turn, status="failed", error="the example host went away")
-    expect(app.chat.locator(f"[data-turn-failed='{turn}']")).to_contain_text("the example host went away")
+    failed = app.chat.locator(f"[data-turn-failed='{turn}']")
+    expect(failed).to_contain_text("Not answered.")
+    expect(failed.get_by_text("the example host went away")).to_be_hidden()
+    failed.locator("summary").click()
+    expect(failed.get_by_text("the example host went away")).to_be_visible()
 
     # code can be copied
     control("say", thread=chief, text="Run this:\n\n```\nmake example\n```")
@@ -961,8 +966,13 @@ def details(browser):
     control("sql", q="UPDATE bot_goals SET status = 'needs_input', blocked_reason = 'Which floor?'")
     api("POST", "/api/bots/scout/messages", {"text": "Waiting for its turn"})
     app = App(browser, f"{ROOT}/scout")
+    fold = app.chat.locator("[data-fold]")
+    expect(fold).to_contain_text("An agent and Another bot")
+    at = []  # the app above it moves it while it loads
+    eventually(lambda: at.append(fold.bounding_box()["y"]) or app.page.wait_for_timeout(100) or len(at) > 8 and len(set(at[-8:])) == 1, "the chat to stand still")
+    fold.locator("button").click()
     for text, who in [("From an agent", "An agent"), ("From the chief", "Another bot"), ("From a routine", "Routine")]:
-        expect(app.row(text)).to_contain_text(who)
+        expect(app.chat.locator("article[data-message-id]").filter(has_text=text)).to_contain_text(who)
     expect(app.row("A system note")).to_have_attribute("data-role", "system")
     expect(app.roster("scout").get_by_title("Queued")).to_be_visible()
     expect(app.roster("chief").locator("[data-preview]")).to_have_text("Which floor?")
@@ -1116,6 +1126,8 @@ def tabs(browser):
 
 
 def reconnecting(browser):
+    # the seeded question did not wait: it is read before the answer
+    control("sql", q="UPDATE bot_turns t SET finished_at = m.created_at FROM bot_messages m WHERE m.turn_id = t.id AND t.status = 'canceled'")
     app = App(browser, f"{ROOT}/chief")
     chief, scout = main_thread("chief"), main_thread("scout")
     expect(app.row("Two things")).to_have_count(1)
@@ -1421,7 +1433,11 @@ def senders(browser):
         sides = "a => { const b = a.closest('[role=log]').getBoundingClientRect(), r = a.getBoundingClientRect(); return r.left - b.left < b.right - r.right ? 'left' : 'right'; }"
         expect(app.row("Mine to say")).to_have_count(1)
         check(app.row("Mine to say").evaluate(sides) == "right", "the owner's message is not on their side")
-        other = app.row("Chief has a request")
+        fold = app.chat.locator("[data-fold]")
+        expect(fold.locator("[data-fold-who]")).to_have_text("Chief")
+        fold.locator("button").click()
+        other = app.chat.locator("[data-from=other]").filter(has_text="Chief has a request")
+        expect(other).to_have_count(1)
         check(other.evaluate(sides) == "left", "another bot's message is on the owner's side")
         expect(other.locator("[data-sender]")).to_have_text("Chief")
         check("on-raised" not in other.inner_html(), "it is in the owner's bubble")
@@ -1443,6 +1459,241 @@ def senders(browser):
         app.done()
 
 
+# watches the row at the top of the view, over every frame, between scrolls
+WATCH = """() => { const b = document.querySelector('section[data-shown] [data-chat]'), at = () => b.getBoundingClientRect().top;
+    window.moved = 0; let el, was;
+    const look = () => {
+        if (window.scrolling) el = null; // also when what loaded above made up for just as much
+        if (!el || !el.isConnected) { el = [...b.querySelectorAll('article')].find(a => a.getBoundingClientRect().bottom > at() + 1); was = el.getBoundingClientRect().top; window.scrolling = false; }
+        window.moved = Math.max(window.moved, Math.abs(el.getBoundingClientRect().top - was)); requestAnimationFrame(look); };
+    look(); }"""
+
+
+def folds(browser):
+    """Talk between bots is one line that opens in place; what is linked or unread in it shows, and scrolling back past many holds still."""
+    chief = main_thread("chief")
+    control("sql", q=f"DELETE FROM bot_messages WHERE thread_id = '{chief}'")
+    # 125 exchanges, every tenth the owner's, each with its turn
+    control("sql", q=f"""WITH x AS (SELECT n, gen_random_uuid() AS turn, n % 10 = 0 AS own, now() - interval '1 day' + n * interval '5 minutes' AS at FROM generate_series(1, 125) n),
+        t AS (INSERT INTO bot_turns (id, account_id, bot_id, thread_id, lane_id, kind, status, created_by, created_at, started_at, finished_at, host)
+            SELECT turn, account_id, bot_id, th.id, th.id, 'message', 'succeeded', 'seed', at, at, at + interval '50 seconds', 'host-1' FROM x, bot_threads th WHERE th.id = '{chief}' RETURNING id)
+        INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, turn_id, body, created_at)
+            SELECT account_id, bot_id, th.id, role, CASE WHEN role = 'bot' OR NOT own THEN 'bot' ELSE 'owner' END, CASE WHEN own THEN 'account:ann' ELSE 'bot:scout' END, turn,
+                CASE WHEN role = 'user' THEN 'Ask ' ELSE 'Reply ' END || n || E'.\\n\\n- One\\n- Two\\n- Three', at + s * interval '40 seconds'
+            FROM x, bot_threads th, (VALUES (0, 'user'), (1, 'bot')) AS r(s, role) WHERE th.id = '{chief}' ORDER BY n, s""")
+    control("sql", q="UPDATE bot_turns t SET trigger_message_id = (SELECT min(id) FROM bot_messages WHERE turn_id = t.id) WHERE created_by = 'seed'")
+    api("POST", "/api/bots/chief/read")
+    ids = [str(r[0]) for r in sql(f"SELECT id FROM bot_messages WHERE thread_id = '{chief}' ORDER BY id")]
+    inside = sql(f"SELECT id::text FROM bot_messages WHERE thread_id = '{chief}' AND body LIKE 'Reply 33.%'")[0][0]
+    for screen in [TALL, {}]:
+        app = App(browser, f"{ROOT}/chief", **screen)
+        expect(app.row("Reply 120.")).to_have_count(1)
+        fold = app.chat.locator("[data-fold]").last
+        expect(fold.locator("[data-fold-who]")).to_have_text("Scout")
+        expect(fold.locator("[data-fold-about]")).to_have_text("Ask 125.")
+        expect(fold.locator("[data-fold-count]")).to_have_text("10 messages")
+        expect(app.row("Reply 125.")).to_have_count(0)
+        check(app.page.evaluate(FITS), "a fold is wider than the screen")
+        app.page.wait_for_timeout(300)
+
+        # it opens and closes in place
+        y = lambda: fold.bounding_box()["y"]
+        was = y()
+        fold.locator("button").click()
+        expect(app.row("Reply 125.")).to_have_count(1)
+        check(abs(y() - was) <= 1, f"opening a fold moved it from {was} to {y()}")
+        app.chat.locator("[data-fold-close]").click()
+        expect(app.row("Reply 125.")).to_have_count(0)
+        expect(fold).to_be_in_viewport()
+
+        # back to the first message, opening folds on the way: what is read stays where it is
+        app.page.evaluate("() => { const b = document.querySelector('section[data-shown] [data-chat]'); b.scrollTop = b.scrollHeight; }")
+        app.page.wait_for_timeout(200)
+        app.page.evaluate(WATCH)
+        opened = 0
+        for _ in range(300):
+            if app.chat.locator("[data-older]").count() == 0 and app.scroller("b => b.scrollTop") == 0:
+                break
+            if opened < 4:  # one that is whole in the view
+                opened += app.page.evaluate("""() => { const b = document.querySelector('section[data-shown] [data-chat]').getBoundingClientRect();
+                    const f = [...document.querySelectorAll('section[data-shown] [data-fold=closed] button')].find(e => { const r = e.getBoundingClientRect(); return r.top > b.top + 80 && r.bottom < b.bottom; });
+                    if (!f) return 0;
+                    const was = f.getBoundingClientRect().top; f.click(); return new Promise(d => requestAnimationFrame(() => requestAnimationFrame(() => d(Math.abs(f.getBoundingClientRect().top - was) <= 1 ? 1 : 100)))); }""")
+            app.page.evaluate("() => { const b = document.querySelector('section[data-shown] [data-chat]'); const was = b.scrollTop; b.scrollTop = Math.max(0, was - 700); window.scrolling = b.scrollTop !== was; }")
+            app.page.wait_for_timeout(50)
+        check(opened == 4, f"opened {opened} folds: more than 4 is one that moved")
+        expect(app.row("Ask 10.")).to_have_count(1)
+        moved = app.page.evaluate("window.moved")
+        check(moved <= 1, f"what was read moved {moved} px")
+        for _ in range(20):  # all are there, in order
+            if app.chat.locator("[data-fold=closed]").count() == 0:
+                break
+            app.chat.locator("[data-fold=closed] button").first.evaluate("e => e.click()")
+        got = app.page.evaluate("() => [...document.querySelectorAll('section[data-shown] article[data-message-id]')].map(a => a.dataset.messageId)")
+        check(got == ids, f"{len(got)} messages of {len(ids)}, or out of order")
+        app.done()
+
+        # a link to a message in a fold, an old one, shows it
+        app = App(browser, f"{ROOT}/chief?message={inside}", **screen)
+        linked = app.chat.locator(f"article[data-message-id='{inside}']")
+        expect(linked).to_contain_text("Reply 33.")
+        expect(linked).to_be_in_viewport()
+        app.done()
+
+        # what is unread between bots' talk is not in a fold
+        add(chief, "user", "bot", "bot:scout", "A last ask")
+        control("say", thread=chief, text="News for the owner")
+        add(chief, "user", "bot", "bot:scout", "Another ask")
+        app = App(browser, f"{ROOT}/chief", **screen)
+        expect(app.row("News for the owner")).to_be_in_viewport()
+        app.done()
+        api("POST", "/api/bots/chief/read")
+        control("sql", q=f"DELETE FROM bot_messages WHERE thread_id = '{chief}' AND id > {ids[-1]}")
+
+
+def thousand(browser):
+    """A chat of 1,000 messages between bots opens with few requests, says so, and gives the rest to who goes up; one open keeps its place as more come."""
+    chief = main_thread("chief")
+    control("sql", q=f"DELETE FROM bot_messages WHERE thread_id = '{chief}'")
+    talk = lambda first, last, status: control("sql", q=f"""WITH x AS (SELECT n, gen_random_uuid() AS turn, now() - interval '1 day' + n * interval '1 minute' AS at FROM generate_series({first}, {last}) n),
+        t AS (INSERT INTO bot_turns (id, account_id, bot_id, thread_id, lane_id, kind, status, created_by, created_at, started_at, finished_at, host)
+            SELECT turn, account_id, bot_id, th.id, th.id, 'message', '{status}', 'seed', at, at, at + interval '50 seconds', 'host-1' FROM x, bot_threads th WHERE th.id = '{chief}' RETURNING id)
+        INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, turn_id, body, created_at)
+            SELECT account_id, bot_id, th.id, role, 'bot', 'bot:scout', turn, CASE WHEN role = 'user' THEN 'Ask ' ELSE 'Reply ' END || n || E'.\\n\\n- One\\n- Two', at + s * interval '40 seconds'
+            FROM x, bot_threads th, (VALUES (0, 'user'), (1, 'bot')) AS r(s, role) WHERE th.id = '{chief}' ORDER BY n, s""")
+    talk(1, 500, "succeeded")
+    trigger = "UPDATE bot_turns t SET trigger_message_id = (SELECT min(id) FROM bot_messages WHERE turn_id = t.id) WHERE created_by = 'seed' AND trigger_message_id IS NULL"
+    control("sql", q=trigger)
+    api("POST", "/api/bots/chief/read")
+    more = 501
+    for screen in [TALL, {}]:
+        app = App(browser, **screen)
+        asked = []
+        app.page.on("request", lambda r: asked.append(r.url) if "/api/bots/" in r.url and "/stream" in r.url and "/api/bots/stream" not in r.url else None)
+        if screen:  # a phone's connection
+            net = app.ctx.new_cdp_session(app.page)
+            net.send("Network.enable")
+            net.send("Network.emulateNetworkConditions", {"offline": False, "latency": 150, "downloadThroughput": 200_000, "uploadThroughput": 90_000})
+            app.page.locator("[data-hero] a").click()
+        else:
+            app.open("chief")
+        began = time.time()
+        fold = app.chat.locator("[data-fold]")
+        expect(fold).to_have_count(1)
+        first = time.time() - began
+        waits = app.chat.locator("[data-older=waits]")
+        expect(waits).to_be_visible()
+        took = time.time() - began
+        app.page.wait_for_timeout(1000)
+        check(len(asked) == 3, f"opening took {len(asked)} requests: {asked}")
+        expect(fold.locator("[data-fold-count]")).to_have_text("200 messages")
+        check(waits.bounding_box()["height"] == 44, "the row for older messages changed height")
+        print("phone" if screen else "desktop", f"{len(asked)} requests; its line after {first:.2f} s, all settled after {took:.2f} s")
+
+        # more on a tap, and with the wheel, though nothing can be scrolled
+        waits.get_by_role("button", name="Load older messages").click()
+        expect(fold.locator("[data-fold-count]")).to_have_text("300 messages")
+        if not screen:
+            app.chat.locator("[data-chat]").hover()
+            app.page.mouse.wheel(0, -300)
+            expect(fold.locator("[data-fold-count]")).to_have_text("400 messages")
+        app.page.wait_for_timeout(300)
+
+        # open, and read in its middle: what bots write meanwhile moves nothing and closes nothing
+        fold.locator("button").click()
+        expect(app.row("Reply 500.")).to_have_count(1)
+        app.scroller("b => { b.scrollTop = b.scrollHeight / 2; }")
+        app.page.wait_for_timeout(300)
+        rows = app.rows.count()
+        app.page.evaluate(WATCH)
+        for n in (more, more + 1):
+            talk(n, n, "succeeded")
+            control("sql", q=trigger)
+            control("wake", thread=chief)
+            expect(app.row(f"Reply {n}.")).to_have_count(1)
+        more += 2
+        app.page.wait_for_timeout(300)
+        moved = app.page.evaluate("window.moved")
+        check(moved <= 1, f"what was read moved {moved} px as more came into an open fold")
+        expect(app.chat.locator("[data-fold=open]")).to_have_count(1)
+        check(app.rows.count() == rows + 4, f"{rows} rows became {app.rows.count()}")
+        print("moved", moved)
+        app.done()
+
+
+def following(browser):
+    """What a bot is doing, in plain words; the next message below it; a turn that failed, tried again once."""
+    chief = main_thread("chief")
+    for screen in [TALL, {}]:
+        n = "phone" if screen else "desktop"
+        app = App(browser, f"{ROOT}/chief", **screen)
+        expect(app.row("Two things")).to_have_count(1)
+
+        def post(text):
+            app.box.fill(text)
+            app.chat.get_by_role("button", name="Send").click()
+            expect(app.row(text)).to_have_attribute("data-kind", "message")
+        post(f"First {n}")
+        turn = control("start", thread=chief)
+        live = app.chat.locator(f"article[data-turn-id='{turn}'][data-role=bot]")
+        control("write", turn=turn, kind="user_message", text="--- Turn (bot chief) ---\n\nSecret prompt words")
+        for text in ["cat MEMORY.md", "intelligence sql 'SELECT 1'"]:
+            control("tool", turn=turn, text=text, status="completed")
+        doing = live.locator("[data-doing]")
+        now = doing.locator("summary")
+        expect(now).to_contain_text("Checking the database")
+        expect(now.locator("[data-elapsed]")).to_have_text(re.compile(r"\d+s"))
+        control("write", turn=turn, text="Counting the example seeds first.")
+        control("tool", turn=turn, text="intelligence sql 'SELECT 2'", status="running")
+        expect(now).to_contain_text("Counting the example seeds first.")
+        check(now.bounding_box()["height"] <= 48, "what it does is more than a line")
+        now.click()
+        expect(doing.locator("li").first).to_have_text("Reading its notes")
+        seen = app.chat.inner_text()
+        check(not re.search(r"SELECT|MEMORY|Secret prompt|--- Turn", seen), f"a command or the prompt shows: {seen[-500:]}")
+        expect(live.locator("[data-live-transcript]")).to_have_attribute("href", re.compile("bot-agent-"))
+
+        # the next message waits below; when it starts, only its mark goes
+        post(f"Second {n}")
+        second = app.row(f"Second {n}")
+        expect(second.locator("[data-next]")).to_be_visible()
+        order = "() => [...document.querySelectorAll('section[data-shown] article')].slice(-3).map(a => a.dataset.kind + ':' + a.dataset.role)"
+        check(app.page.evaluate(order) == ["message:user", "live:bot", "message:user"], f"{app.page.evaluate(order)}")
+        control("reply", turn=turn, text=f"First answer {n}")
+        control("finish", turn=turn, status="succeeded")
+        expect(live).to_have_attribute("data-kind", "message")
+        app.page.wait_for_timeout(300)
+        app.mark(second)
+        gap = "a => a.getBoundingClientRect().top - a.previousElementSibling.getBoundingClientRect().bottom"
+        was = second.evaluate(gap)
+        turn = control("start", thread=chief)
+        expect(app.chat.locator("[data-kind=live]")).to_have_count(1)
+        expect(second.locator("[data-next]")).to_have_count(0)
+        check(app.marked(second) and abs(second.evaluate(gap) - was) <= 1, "the message was moved or drawn again when it started")
+
+        # it fails: a plain sentence, the raw error behind Details, and a Retry that answers it once
+        raw = 'API Error: 529 {"type":"error","error":{"type":"overloaded_error"}}'
+        control("finish", turn=turn, status="failed", error=raw)
+        failed = app.chat.locator(f"[data-turn-failed='{turn}']")
+        expect(failed).to_contain_text("The model was too busy to answer.")
+        expect(failed.locator("[data-raw-error]")).to_be_hidden()
+        failed.locator("summary").click()
+        expect(failed.locator("[data-raw-error]")).to_have_text(raw)
+        button = failed.get_by_role("button", name="Retry")
+        check(not screen or button.bounding_box()["height"] >= 43.5, "Retry is too small for a finger")
+        check(app.page.evaluate(FITS), "the page is wider than the screen")
+        button.dblclick()
+        expect(failed).to_have_count(0)
+        made = sql(f"SELECT count(*) FROM bot_turns WHERE retry_of_turn_id = '{turn}'")[0][0]
+        check(int(made) == 1, f"Retry made {made} turns")
+        turn = control("start", thread=chief)
+        control("reply", turn=turn, text=f"Second answer {n}")
+        control("finish", turn=turn, status="succeeded")
+        expect(app.row(f"Second answer {n}")).to_have_count(1)
+        expect(second).to_have_count(1)
+        app.done()
+
+
 def older(browser):
     """Scrolling up loads what is older, to the first message, and what is read stays where it is."""
     chief = main_thread("chief")
@@ -1456,27 +1707,19 @@ def older(browser):
     api("POST", "/api/bots/chief/read")
     ids = [str(r[0]) for r in sql(f"SELECT id FROM bot_messages WHERE thread_id = '{chief}' ORDER BY id")]
     shown = "() => [...document.querySelectorAll('section[data-shown] article')].map(a => a.dataset.messageId)"
-    # watches the row at the top of the view, over every frame, between scrolls
-    watch = """() => { const b = document.querySelector('section[data-shown] [data-chat]'), at = () => b.getBoundingClientRect().top;
-        window.moved = 0; let el, was, top;
-        const look = () => {
-            if (el && b.scrollTop !== top && window.scrolling) el = null;
-            if (!el) { el = [...b.querySelectorAll('article')].find(a => a.getBoundingClientRect().bottom > at() + 1); was = el.getBoundingClientRect().top; window.scrolling = false; }
-            top = b.scrollTop; window.moved = Math.max(window.moved, Math.abs(el.getBoundingClientRect().top - was)); requestAnimationFrame(look); };
-        look(); }"""
     for screen in [TALL, {}]:
         app = App(browser, f"{ROOT}/chief", **screen)
         expect(app.row("Entry 250.")).to_be_visible()
         app.page.wait_for_timeout(300)
         check(len(app.page.evaluate(shown)) == 100, "opening loaded more than it shows")
         expect(app.chat.locator("[data-backup]")).to_have_count(0)
-        app.page.evaluate(watch)
+        app.page.evaluate(WATCH)
 
         def up(until):
             for _ in range(200):
                 if until():
                     return
-                app.page.evaluate("() => { const b = document.querySelector('section[data-shown] [data-chat]'); window.scrolling = true; b.scrollTop = Math.max(0, b.scrollTop - 700); }")
+                app.page.evaluate("() => { const b = document.querySelector('section[data-shown] [data-chat]'); const was = b.scrollTop; b.scrollTop = Math.max(0, was - 700); window.scrolling = b.scrollTop !== was; }")
                 app.page.wait_for_timeout(50)
             check(False, "scrolling up never got there")
         up(lambda: len(app.page.evaluate(shown)) > 100)
@@ -1732,7 +1975,7 @@ MEASURE = """() => {
         if (!words || !seen(e) || e.closest('script, style, template, :disabled')) continue;
         const r = document.createRange(); r.selectNodeContents(walk.currentNode);
         const b = r.getBoundingClientRect(); if (b.width < 2 || b.height < 2) continue;
-        const dim = chain(e).reduce((o, x) => o * getComputedStyle(x).opacity, 1);
+        const dim = chain(e).reduce((o, x) => o * (x.matches('.breathe') ? 1 : getComputedStyle(x).opacity), 1); // one that breathes, at its brightest
         if (dim < .05) continue;
         const bg = behind(e), color = rgba(getComputedStyle(e).color); color[3] *= dim;
         text.push([...row(over(color, bg), bg, words.slice(0, 40)), !!e.closest('.prose') && !e.closest('th, blockquote, .code-copy, .bot-attachment')]);
@@ -1777,6 +2020,12 @@ def contrast(browser):
     api("POST", "/api/bots/scout/messages", {"text": "Asked of Scout"})
     fail_start("Asked of Scout")
     control("say", thread=chief, text="From Chief")
+    # a fold with a message not answered, a turn that failed, and one at work with a message after it
+    add(scout, "user", "bot", "bot:chief", "Asked by Chief")
+    for text, status in [("Failed ask", "failed"), ("Live ask", "running"), ("Next ask", "queued")]:
+        api("POST", "/api/bots/scout/messages", {"text": text})
+        control("sql", q=f"""UPDATE bot_turns SET status = '{status}', host = 'host-1', error = '{'exit status 1' if status == 'failed' else ''}', started_at = {'NULL' if status == 'queued' else 'now()'},
+            finished_at = {'now()' if status == 'failed' else 'NULL'} WHERE id = (SELECT turn_id FROM bot_messages WHERE body = '{text}')""")
     worst = {}
     for scheme in ["dark", "light"]:
         for screen in [{}, PHONE]:
@@ -1793,6 +2042,9 @@ def contrast(browser):
                 worst.setdefault(scheme, []).append((min(t[0] for t in got["text"]), min([b[0] for b in got["borders"]] or [21])))
                 return got
             expect(app.row("Asked of Scout").locator("[data-start]")).to_be_visible()
+            expect(app.chat.locator("[data-fold]")).to_be_visible()
+            expect(app.chat.locator("[data-next]")).to_be_visible()
+            app.chat.locator("[data-turn-failed] summary").click()
             got = look("a chat")
             check(max(got["page"]) <= 12 if scheme == "dark" else min(got["page"]) >= 240, f"{where}: the page is {got['page']}")
             hexed = "#" + "".join(f"{v:02x}" for v in got["page"])

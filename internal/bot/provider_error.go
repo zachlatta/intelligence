@@ -206,22 +206,7 @@ func providerErrorFailedTx(ctx context.Context, tx pgx.Tx, account int64, t Turn
 			if t.Provider != "" && t.Model != "" {
 				exclude = t.Provider + "/" + t.Model
 			}
-			var retryID string
-			err := tx.QueryRow(ctx, `INSERT INTO bot_turns (
-					account_id, bot_id, thread_id, lane_id, kind, model_class, routine_id, goal_id, goal_round, goal_phase,
-					created_by, created_at, gate_summary, gate_data, retry_of_turn_id, exclude_model
-				)
-				SELECT account_id, bot_id, thread_id, lane_id, kind, model_class, routine_id, goal_id, goal_round, goal_phase,
-					created_by, $2, gate_summary, gate_data, id, $3
-				FROM bot_turns WHERE id = $1
-				RETURNING id::text`, t.ID, now, exclude).Scan(&retryID)
-			if err != nil {
-				return false, nil, err
-			}
-			if _, err := tx.Exec(ctx, `UPDATE bot_messages SET turn_id = $2 WHERE turn_id = $1 AND role = 'user'`, t.ID, retryID); err != nil {
-				return false, nil, err
-			}
-			if _, err := tx.Exec(ctx, `UPDATE bot_routine_firings SET turn_id = $2 WHERE turn_id = $1`, t.ID, retryID); err != nil {
+			if _, err := queueRetryTx(ctx, tx, t.ID, exclude, now); err != nil {
 				return false, nil, err
 			}
 			if err := publish(ctx, tx, account, t.BotID); err != nil {
@@ -235,6 +220,27 @@ func providerErrorFailedTx(ctx context.Context, tx pgx.Tx, account int64, t Turn
 	}
 	p, err := finishFailedRetryNoticeTx(ctx, tx, account, t, why, true, now)
 	return false, p, err
+}
+
+// queueRetryTx queues a turn that tries failed turn id again, on another route than exclude
+// (provider/model, or ""), and moves id's messages and routine firing to it.
+func queueRetryTx(ctx context.Context, tx pgx.Tx, id, exclude string, now time.Time) (string, error) {
+	var retry string
+	if err := tx.QueryRow(ctx, `INSERT INTO bot_turns (
+			account_id, bot_id, thread_id, lane_id, kind, model_class, routine_id, goal_id, goal_round, goal_phase,
+			created_by, created_at, gate_summary, gate_data, retry_of_turn_id, exclude_model
+		)
+		SELECT account_id, bot_id, thread_id, lane_id, kind, model_class, routine_id, goal_id, goal_round, goal_phase,
+			created_by, $2, gate_summary, gate_data, id, $3
+		FROM bot_turns WHERE id = $1
+		RETURNING id::text`, id, now, exclude).Scan(&retry); err != nil {
+		return "", err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE bot_messages SET turn_id = $2 WHERE turn_id = $1 AND role = 'user'`, id, retry); err != nil {
+		return "", err
+	}
+	_, err := tx.Exec(ctx, `UPDATE bot_routine_firings SET turn_id = $2 WHERE turn_id = $1`, id, retry)
+	return retry, err
 }
 
 // finishFailedRetryNoticeTx handles routine failure counting and owner notification when a turn

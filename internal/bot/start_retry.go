@@ -425,13 +425,20 @@ func turnRunsTx(ctx context.Context, tx pgx.Tx, id string, c commandRow, now tim
 	return outagePassedTx(ctx, tx, id, now)
 }
 
-// RetryTurn has the account's turn turnID of the bot ref names, which could not start, tried again
-// now and, if need be, for another while. It is the same turn: its messages, or its routine's
-// instructions, are done once.
+// RetryTurn has the account's turn turnID of the bot ref names, which failed, tried again. One that
+// could not start is the same turn, tried now and, if need be, for another while: its messages, or
+// its routine's instructions, are done once. One that ran and failed without a reply keeps its
+// failure, and a new turn (the one returned) takes its messages, so they are answered once.
 func (s *Store) RetryTurn(ctx context.Context, account int64, actor Actor, ref, turnID string) (Turn, error) {
-	return s.changeBotTurn(ctx, account, actor, ActionBotTurnRetry, ref, turnID, func(tx pgx.Tx, b Bot, t Turn, now time.Time) error {
-		if t.Status != TurnFailed || !t.StartFailed {
-			return conflict("turn %s is %s: only a turn that could not start is retried", t.ID, t.Status)
+	retry := ""
+	out, err := s.changeBotTurn(ctx, account, actor, ActionBotTurnRetry, ref, turnID, func(tx pgx.Tx, b Bot, t Turn, now time.Time) error {
+		if t.Status == TurnFailed && !t.StartFailed {
+			var err error
+			retry, err = retryFailedTx(ctx, tx, b, t, now)
+			return err
+		}
+		if t.Status != TurnFailed {
+			return conflict("turn %s is %s: only a turn that failed is retried", t.ID, t.Status)
 		}
 		if t.Kind == "goal" {
 			return conflict("this was a goal's round: resume the goal, and its next round takes the message")
@@ -471,6 +478,36 @@ func (s *Store) RetryTurn(ctx context.Context, account int64, actor Actor, ref, 
 		}
 		return oneTimeWaitsTx(ctx, tx, t.RoutineID, "its run is being retried", now)
 	})
+	if err != nil || retry == "" {
+		return out, err
+	}
+	return s.GetTurn(ctx, account, retry)
+}
+
+// retryFailedTx queues a turn that answers the messages of failed turn t, which ran, and returns it.
+func retryFailedTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, now time.Time) (string, error) {
+	if t.Kind != "message" {
+		return "", conflict("turn %s answers no message: a goal goes on by itself, and a routine has Run now", t.ID)
+	}
+	if t.Replied {
+		return "", conflict("turn %s did reply before it failed", t.ID)
+	}
+	if b.Status != StatusActive {
+		return "", conflict("the bot is %s: resume it first", b.Status)
+	}
+	var waiting bool // its messages move to its retry
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_messages WHERE turn_id = $1 AND role = 'user')
+		AND NOT EXISTS (SELECT 1 FROM bot_turns WHERE retry_of_turn_id = $1)`, t.ID).Scan(&waiting); err != nil {
+		return "", err
+	}
+	if !waiting {
+		return "", conflict("turn %s has been retried already", t.ID)
+	}
+	exclude := ""
+	if _, provider := DetectProviderError("", t.Error); provider && t.Provider != "" && t.Model != "" {
+		exclude = t.Provider + "/" + t.Model
+	}
+	return queueRetryTx(ctx, tx, t.ID, exclude, now)
 }
 
 // changeBotTurn runs fn on the account's turn turnID of the bot ref names, under the turn's row

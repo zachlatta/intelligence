@@ -107,7 +107,7 @@ type FileChange struct {
 type PromptInput struct {
 	Bot  Bot
 	Turn Turn
-	// RetryOf is set when Turn is an automatic retry of an earlier turn that ended in a provider error.
+	// RetryOf is set when Turn retries an earlier turn that failed.
 	RetryOf *RetryContext
 	// Provider is the provider the turn's agent runs on: a bot file its agent loads by itself
 	// (runtimeLoadedFiles) is left out of the prompt, so it reaches the model once.
@@ -464,7 +464,7 @@ func (in PromptInput) retryNote() string {
 		return ""
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "\n## Retry context\nThis turn is an automatic retry of earlier turn %s, which failed with: %s\n",
+	fmt.Fprintf(&b, "\n## Retry context\nThis turn is a retry of earlier turn %s, which failed with: %s\n",
 		in.RetryOf.TurnID, oneLineText(clipText(in.RetryOf.Error, 300)))
 	if in.RetryOf.Replied {
 		b.WriteString("The earlier try already posted a reply to this thread before failing.\n")

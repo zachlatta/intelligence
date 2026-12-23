@@ -533,6 +533,9 @@ export interface BotStreamMessage {
   backupModel?: string;
   backupFor?: string;
   clientMessageId?: string;
+  betweenBots?: boolean;
+  about?: string;
+  waitedUntil?: string | null;
   cards?: BotStreamCard[];
   createdAt: string;
 }
@@ -553,12 +556,16 @@ export interface BotStreamTurn {
   status: string;
   outcome: string;
   error: string;
+  failure: string;
+  canRetry: boolean;
+  messageIds: number[];
   summary: string;
   routineName: string;
   host: string;
   agentId: string;
   agentUrl: string;
   createdAt: string;
+  startedAt?: string | null;
   finishedAt?: string | null;
 }
 
@@ -588,13 +595,14 @@ export interface BotStreamActivity {
   agentId: string;
   text: string;
   html: string;
-  tools: BotStreamTool[];
+  doing: string;
+  steps: BotStreamStep[];
 }
 
-export interface BotStreamTool {
+export interface BotStreamStep {
   seq: number;
-  tool: string;
-  label: string;
+  text: string;
+  said: boolean;
   status: string;
 }
 
@@ -819,7 +827,6 @@ export interface BotSSEEventMap {
   history: BotStreamHistory;
   message: BotStreamMessage;
   cards: BotStreamMessageCards;
-  blocks: RunStreamBlocks;
   activity: BotStreamActivity;
   ready: BotStreamState;
 }
@@ -831,7 +838,6 @@ export type BotSSEEvent =
   | { type: "history"; data: BotStreamHistory; lastEventId: string }
   | { type: "message"; data: BotStreamMessage; lastEventId: string }
   | { type: "cards"; data: BotStreamMessageCards; lastEventId: string }
-  | { type: "blocks"; data: RunStreamBlocks; lastEventId: string }
   | { type: "activity"; data: BotStreamActivity; lastEventId: string }
   | { type: "ready"; data: BotStreamState; lastEventId: string };
 

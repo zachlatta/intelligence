@@ -4,6 +4,7 @@ import {
   botPatch,
   botSpec,
   cancelTarget,
+  elapsed,
   HIT_START,
   HIT_STOP,
   highlightSegments,
@@ -17,7 +18,6 @@ import {
   splitModel,
   sqlLiteral,
   streamURL,
-  toolSummary,
   type BotFormValues,
 } from "./logic.ts";
 
@@ -147,12 +147,8 @@ describe("logic", () => {
     expect(inboxTime(new Date(2025, 11, 2, 9, 0), now)).toBe("Dec 2, 2025");
   });
 
-  test("toolSummary is one quiet line for a turn's tool steps", () => {
-    const t = (label: string, status: string) => ({ seq: 1, tool: "Bash", label, status });
-    expect(toolSummary([])).toBe("");
-    expect(toolSummary([t("Reading MEMORY.md", "completed")])).toBe("Reading MEMORY.md");
-    expect(toolSummary([t("Reading MEMORY.md", "completed"), t("Searching PDW", "running")])).toBe("Searching PDW · 2 steps");
-    expect(toolSummary([t("Reading MEMORY.md", "completed"), t("Searching PDW", "completed")])).toBe("Ran 2 steps · Searching PDW");
+  test("elapsed is short", () => {
+    expect([0, 12_900, 60_000, 3_599_000, 3_600_000, 3_900_000].map(elapsed)).toEqual(["0s", "12s", "1m", "59m", "1h", "1h 5m"]);
   });
 
   test("streamURL is a thread's stream, after what the page has", () => {

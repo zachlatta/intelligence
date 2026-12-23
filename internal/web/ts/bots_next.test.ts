@@ -3,7 +3,7 @@ import { installDom, type DomEnv } from "./testutil/dom.ts";
 import { FakeEventSource } from "./testutil/eventsource.ts";
 import type { BotRosterRow, BotStreamGoal, BotStreamMessage, BotStreamStart, BotStreamState, BotStreamTurn } from "./api/types.gen.ts";
 import { SKILLS_DIR } from "./bots/logic.ts";
-import { applyEvent, chatItems, emptyThread, hasOlder, lastMessageId, openAt, startText, threadCancelTarget, threadGoals, threadStatus, withOlder, type OutMessage, type ThreadState } from "./bots_next/chatstate.ts";
+import { applyEvent, chatItems, emptyThread, hasOlder, isOpen, lastMessageId, openAt, startText, threadCancelTarget, threadGoals, threadStatus, withOlder, type OutMessage, type ThreadState } from "./bots_next/chatstate.ts";
 import { answerTo, Engine } from "./bots_next/engine.ts";
 import { patchHTML } from "./bots_next/html.ts";
 import { Drafts, ScrollPlaces, type Draft, type KeyValue } from "./bots_next/memory.ts";
@@ -21,7 +21,7 @@ const msg = (id: number, over: Partial<BotStreamMessage> = {}): BotStreamMessage
   ({ id, threadId: "th-1", role: "bot", originClass: "bot", html: `<p>${id}</p>`, turnId: "", createdAt: "2026-12-21T10:00:00Z", ...over }) as BotStreamMessage;
 const turn = (id: string, status: string, over: Partial<BotStreamTurn> = {}): BotStreamTurn =>
   ({ id, status, agentId: `agent-${id}`, agentUrl: "", error: "", ...over }) as BotStreamTurn;
-const activity = (turnId: string, text: string) => ({ turnId, agentId: `agent-${turnId}`, text, html: `<p>${text}</p>`, tools: [] });
+const activity = (turnId: string, text: string) => ({ turnId, agentId: `agent-${turnId}`, text, html: `<p>${text}</p>`, doing: "Writing its reply", steps: [] });
 const start = (turnId: string, over: Partial<BotStreamStart> = {}): BotStreamStart => ({
   turnId, kind: "message", routineName: "", retrying: false, retryAt: null, reason: "no model was available",
   detail: "could not start: No eligible model", uncertain: false, canRetry: true, createdAt: "2026-12-21T10:30:00Z", ...over,
@@ -186,7 +186,110 @@ describe("a thread's state", () => {
     expect(hasOlder(t)).toBe(false);
     // a new connection tries again what did not load
     expect(applyEvent({ ...t, older: "failed" }, "th-1", "ready", state()).older).toBe("");
-    expect(openAt(t, 6, true).open).toEqual({ id: 6, jump: true, n: 1 });
+    expect(openAt(t, 6, true).open).toEqual({ id: 6, jump: true, n: 1, linked: false });
+  });
+
+  const at = (min: number): string => new Date(Date.UTC(2026, 0, 2, 10, min)).toISOString();
+  const all = (messages: BotStreamMessage[], turns: BotStreamTurn[] = []): ThreadState => {
+    let t = applyEvent(emptyThread(), "th-1", "turns", { turns });
+    for (const m of messages) t = applyEvent(t, "th-1", "message", m);
+    return t;
+  };
+
+  test("a message that waits is below the live reply and marked; when it starts the mark goes and nothing moves", () => {
+    const first = msg(1, { role: "user", fromOwner: true, turnId: "a", createdAt: at(0), waitedUntil: at(0) });
+    const second = msg(2, { role: "user", fromOwner: true, turnId: "b", createdAt: at(1) });
+    const next = (t: ThreadState): boolean[] => chatItems(t, []).map((i) => i.kind === "message" && !!i.next);
+    let t = all([first, second], [turn("b", "queued", { messageIds: [2] }), turn("a", "running", { messageIds: [1], startedAt: at(0) })]);
+    expect(keys(t)).toEqual(["message:m-1", "live:turn-a", "message:m-2"]);
+    expect(next(t)).toEqual([false, false, true]);
+    // one being sent waits below as well
+    expect(keys(t, [{ clientId: "x", threadId: "th-1", status: "sending" } as OutMessage]).at(-1)).toBe("out:c-x");
+    t = applyEvent(t, "th-1", "message", msg(3, { turnId: "a", createdAt: at(2) }));
+    expect(keys(t)).toEqual(["message:m-1", "message:turn-a", "message:m-2"]);
+    t = applyEvent(t, "th-1", "turns", { turns: [turn("b", "running", { messageIds: [2], startedAt: at(3) }), turn("a", "succeeded", { messageIds: [1], startedAt: at(0) })] });
+    expect(keys(t)).toEqual(["message:m-1", "message:turn-a", "message:m-2", "live:turn-b"]);
+    expect(next(t)).toEqual([false, false, false, false]);
+    t = applyEvent(t, "th-1", "message", msg(4, { turnId: "b", createdAt: at(4) }));
+    const was = ["message:m-1", "message:turn-a", "message:m-2", "message:turn-b"];
+    expect(keys(t)).toEqual(was);
+    // the same after a reload, from what the messages say themselves
+    expect(keys(all([first, { ...second, waitedUntil: at(3) }, ...t.messages.slice(2)]))).toEqual(was);
+  });
+
+  test("a follow-up the running turn took is above its reply, and what a routine posts later moves no message", () => {
+    const t = all([
+      msg(1, { role: "user", turnId: "a", createdAt: at(0), waitedUntil: at(0) }), msg(2, { role: "user", turnId: "a", createdAt: at(1), waitedUntil: at(0) }),
+      msg(3, { turnId: "a", createdAt: at(2) }), msg(4, { turnId: "r", originClass: "routine", createdAt: at(9) }),
+    ]);
+    expect(keys(t)).toEqual(["message:m-1", "message:m-2", "message:turn-a", "message:turn-r"]);
+  });
+
+  test("a message that waited holds back only what was posted meanwhile", () => {
+    const ask = (id: number, min: number, until = min): BotStreamMessage => msg(id, { role: "user", fromOwner: true, turnId: `t${id}`, createdAt: at(min), waitedUntil: at(until) });
+    // its times are not in the order of the messages, or it waited until after all of them
+    expect(keys(all([ask(1, 50, 59), ask(2, 1), msg(3, { createdAt: at(2) }), ask(4, 3), msg(5, { createdAt: at(4) })]))).toEqual([1, 2, 3, 4, 5].map((n) => `message:m-${n}`));
+    expect(keys(all([ask(1, 1, 5), msg(2, { createdAt: at(2) }), ask(3, 6), msg(4, { createdAt: at(7) })]))).toEqual([2, 1, 3, 4].map((n) => `message:m-${n}`));
+  });
+
+  test("a failed turn's message goes with its retry, and the failure with it", () => {
+    let t = all([msg(1, { role: "user", turnId: "a", createdAt: at(0), waitedUntil: at(0) }), msg(2, { turnId: "c", createdAt: at(3) })], [turn("a", "failed", { messageIds: [1] })]);
+    expect(keys(t)).toEqual(["message:m-1", "failed:failed-a", "message:turn-c"]);
+    t = applyEvent(t, "th-1", "turns", { turns: [turn("b", "queued", { messageIds: [1] }), turn("a", "failed", { messageIds: [] })] });
+    expect(keys(t)).toEqual(["message:m-1", "message:turn-c"]);
+    t = applyEvent(t, "th-1", "turns", { turns: [turn("b", "running", { messageIds: [1], startedAt: at(5) }), turn("a", "failed", { messageIds: [] })] });
+    expect(keys(t)).toEqual(["message:m-1", "message:turn-c", "live:turn-b"]);
+  });
+
+  describe("talk between bots", () => {
+    const ask = (id: number, turnId: string, over: Partial<BotStreamMessage> = {}): BotStreamMessage => msg(id, { role: "user", originClass: "bot", sender: "Scout", betweenBots: true, about: `About ${id}`, turnId, createdAt: at(id), waitedUntil: at(id), ...over });
+    const answer = (id: number, turnId: string, over: Partial<BotStreamMessage> = {}): BotStreamMessage => msg(id, { sender: "Chief", betweenBots: true, turnId, createdAt: at(id), ...over });
+    const own = (id: number): BotStreamMessage => msg(id, { role: "user", fromOwner: true, turnId: `o${id}`, createdAt: at(id), waitedUntil: at(id) });
+    const folds = (t: ThreadState) => chatItems(t, []).filter((i) => i.kind === "fold");
+
+    test("folds into one line: who, about what, how many", () => {
+      const t = all([own(1), msg(2, { turnId: "o1" }), ask(3, "a"), answer(4, "a"), ask(5, "b", { sender: "Helper" }), answer(6, "b"), own(7), msg(8, { originClass: "routine", turnId: "r" }), ask(9, "c")]);
+      expect(keys(t)).toEqual(["message:m-1", "message:turn-o1", "fold:fold-3", "message:m-7", "message:turn-r", "fold:fold-9"]);
+      expect(folds(t).map((f) => f.kind === "fold" && [f.who, f.about, f.count, f.from, f.to, f.items.length])).toEqual([["Scout and Helper", "About 5", 4, 3, 6, 4], ["Scout", "About 9", 1, 9, 9, 1]]);
+    });
+
+    test("never hides a card, what is unread, or what the chat was opened at", () => {
+      const t = all([ask(1, "a"), answer(2, "a", { cards: [{ id: "c" }] as NonNullable<BotStreamMessage["cards"]> }), ask(3, "b"), answer(4, "b"), ask(5, "c"), answer(6, "c")]);
+      expect(keys(t)).toEqual(["fold:fold-1", "message:turn-a", "fold:fold-3"]);
+      expect(keys({ ...t, unreadId: 4 })).toEqual(["fold:fold-1", "message:turn-a", "fold:fold-3", "message:turn-b", "fold:fold-5"]);
+      expect(keys(openAt(t, 6, true))).toEqual(["fold:fold-1", "message:turn-a", "fold:fold-3", "message:turn-c"]);
+    });
+
+    test("keeps its key as it grows at either end", () => {
+      let t = { ...all([ask(10, "a"), answer(11, "a"), own(12), ask(13, "b")]), firstId: 1 };
+      expect(keys(t)).toEqual(["fold:fold-10", "message:m-12", "fold:fold-13"]);
+      t = applyEvent(t, "th-1", "message", answer(14, "b"));
+      t = withOlder(t, 10, [own(6), ask(7, "x"), answer(8, "x"), ask(9, "y")], 1);
+      expect(keys(t)).toEqual(["message:m-6", "fold:fold-10", "message:m-12", "fold:fold-13"]);
+      t = withOlder(t, 6, [ask(4, "z"), answer(5, "z")], 1);
+      expect(keys(t)[0]).toBe("fold:fold-5");
+      t = withOlder(t, 4, [ask(2, "w"), answer(3, "w")], 1);
+      expect(keys(t)[0]).toBe("fold:fold-5");
+    });
+
+    test("one that is open stays open as it grows, and when a message that waited joins it", () => {
+      const open = (t: ThreadState, ids: number[]) => folds(t).map((f) => f.kind === "fold" && isOpen(f, new Set(ids)));
+      let t = all([ask(1, "a"), answer(2, "a"), own(3), ask(4, "b")], [turn("b", "running", { messageIds: [4], startedAt: at(4) })]);
+      expect(open(t, [4])).toEqual([false, true]);
+      t = applyEvent(t, "th-1", "turns", { turns: [turn("c", "queued", { messageIds: [5] }), turn("b", "running", { messageIds: [4], startedAt: at(4) })] });
+      t = applyEvent(t, "th-1", "message", ask(5, "c", { waitedUntil: undefined }));
+      expect(keys(t)).toEqual(["fold:fold-1", "message:m-3", "fold:fold-4", "live:turn-b", "fold:fold-5"]);
+      expect(open(t, [5])).toEqual([false, false, true]);
+      t = applyEvent(applyEvent(t, "th-1", "message", answer(6, "b")), "th-1", "turns", { turns: [turn("c", "queued", { messageIds: [5] }), turn("b", "succeeded", { messageIds: [4], startedAt: at(4) })] });
+      expect(keys(t)).toEqual(["fold:fold-1", "message:m-3", "fold:fold-4"]);
+      expect(open(t, [5])).toEqual([false, true]);
+    });
+
+    test("says what was not answered, and a turn at work for a bot shows no draft", () => {
+      const t = all([ask(1, "a"), ask(2, "b")], [turn("b", "running", { messageIds: [2], startedAt: at(2) }), turn("a", "failed", { messageIds: [1] })]);
+      expect(folds(t).map((f) => f.kind === "fold" && [f.count, f.failed])).toEqual([[2, 1]]);
+      expect(chatItems(t, []).map((i) => i.kind === "live" && i.to)).toEqual([false, "Scout"]);
+    });
   });
 
   test("cards reach the message they belong to", () => {
@@ -293,7 +396,7 @@ describe("the outbox", () => {
 
 describe("addresses", () => {
   test("a route and its address are each other's", () => {
-    for (const path of ["/bots", "/bots?new=1", "/bots/chief", "/bots/chief?thread=th-1#goals", "/bots/chief/pages/weekly-plan"]) {
+    for (const path of ["/bots", "/bots?new=1", "/bots/chief", "/bots/chief?thread=th-1#goals", "/bots/chief?thread=th-1&message=12", "/bots/chief?message=12", "/bots/chief/pages/weekly-plan"]) {
       expect(routeURL(parseRoute(new URL(path, "https://example.com")))).toBe(path);
     }
     expect(parseRoute(new URL("/bots/chief#nothing", "https://example.com")).tab).toBe("");
@@ -534,6 +637,39 @@ describe("in a page", () => {
     c.heights[0] = 440;
     c.s.settle();
     expect(c.box.scrollTop).toBe(210);
+  });
+
+  test("what is opened or closed under a row leaves the row where it is, also at the end", () => {
+    const c = chat([200, 60, 0, 40]); // the third is what the second opens
+    c.s.settle();
+    expect([c.box.scrollTop, c.s.atEnd]).toEqual([200, true]);
+    c.s.keep("k1");
+    c.heights[2] = 500;
+    c.s.settle();
+    expect([c.box.scrollTop, c.s.atEnd]).toEqual([200, false]);
+    c.s.keep("k1");
+    c.heights[2] = 0;
+    c.s.settle();
+    expect([c.box.scrollTop, c.s.atEnd]).toEqual([200, true]); // the end again: it follows what comes
+    // closed from below, a row scrolled past is at the top
+    c.heights[2] = 500;
+    c.scroll(400);
+    c.s.keep("k1");
+    c.heights[2] = 0;
+    c.heights[3] = 400;
+    c.s.settle();
+    expect(c.box.scrollTop).toBe(200);
+  });
+
+  test("a place inside a fold is the fold's row, while it is closed", () => {
+    const c = chat([100, 40, 300]);
+    const rows = [...c.box.querySelectorAll<HTMLElement>("[data-key]")];
+    Object.assign((rows[1] as HTMLElement).dataset, { messageId: "9", fromId: "3" });
+    (rows[2] as HTMLElement).dataset.messageId = "10";
+    c.s.restore({ end: false, key: "m-5", top: 0, id: 5 });
+    expect(c.box.scrollTop).toBe(100);
+    c.s.restore({ end: false, key: "m-2", top: 0, id: 2 });
+    expect(c.s.atEnd).toBe(true);
   });
 
   test("the end counts as reached once scrolled down to near it, and any move up lets go", () => {
@@ -806,6 +942,25 @@ describe("in a page", () => {
       engine.router.go({ bot: "chief" });
       come(last(), [], 0);
       expect(at()).toEqual([0, false]);
+    });
+
+    test("by a link to a message goes there, without the line, also when it is open or the message is old", async () => {
+      begin();
+      const opened = () => [thread().open.id, thread().open.jump, thread().open.linked];
+      come(last(), [5, 6, 7], 7);
+      engine.router.go({ bot: "chief", message: 6 });
+      expect(opened()).toEqual([6, true, true]);
+      engine.router.go({ bot: "chief", message: 2 });
+      const es = last();
+      expect(es.url).toContain("before_event_id=5");
+      expect(es.url).toContain("after_event_id=1");
+      es.emit("history", { firstId: 1, unreadId: 0 });
+      for (const id of [2, 3, 4]) es.emit("message", m(id));
+      es.emit("ready", {});
+      await settle();
+      await settle();
+      expect(opened()).toEqual([2, true, true]);
+      expect(thread().messages.map((x) => x.id)).toEqual([2, 3, 4, 5, 6, 7]);
     });
 
     test("with the browser's back keeps the reader's place, under the line all the same", () => {

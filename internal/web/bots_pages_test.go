@@ -172,7 +172,7 @@ func openBotStream(t *testing.T, srv *httptest.Server, cookie *http.Cookie, path
 
 // TestBotStreamSendsMessagesTurnsAndTheRunningAgent: GET /api/bots/{id}/stream opens with the
 // bot's state and its thread's messages, then sends each new message, each change of its turns,
-// and the running turn's agent's transcript as rendered blocks; a reconnect with Last-Event-ID
+// and what the running turn's agent does; a reconnect with Last-Event-ID
 // resends nothing it had; and it is the account's own.
 func TestBotStreamSendsMessagesTurnsAndTheRunningAgent(t *testing.T) {
 	t.Parallel()
@@ -242,25 +242,22 @@ func TestBotStreamSendsMessagesTurnsAndTheRunningAgent(t *testing.T) {
 	if running.ActiveTurnID == "" || running.AgentURL != "/hosts/host-1/agents/bot-agent" {
 		t.Fatalf("running state = %+v", running)
 	}
-	blk := decodeFrame[runStreamBlocks](t, log.read(t, r, func(f sseFrame) bool { return f.Event == "blocks" }))
-	if blk.AgentID != "bot-agent" || !strings.Contains(streamedHTML([]runStreamBlocks{blk}), "cat pages/weekly-plan.md") {
-		t.Fatalf("blocks = %+v", blk)
+	act := log.read(t, r, func(f sseFrame) bool { return f.Event == "activity" })
+	if a := decodeFrame[botStreamActivity](t, act); a.AgentID != "bot-agent" || a.Doing != "Looking at the example launch checklist." {
+		t.Fatalf("activity = %+v", a)
 	}
 	ts := decodeFrame[botStreamTurns](t, log.of("turns")[len(log.of("turns"))-1])
-	if ts.Turns[0].Status != "running" {
+	if ts.Turns[0].Status != "running" || ts.Turns[0].StartedAt == nil || len(ts.Turns[0].MessageIDs) != 2 {
 		t.Fatalf("turns after start = %+v", ts)
 	}
 
-	// Reconnecting with the last id resends no message or block it had.
+	// Reconnecting with the last id resends no message it had.
 	_ = resp.Body.Close()
 	_, r2 := openBotStream(t, srv, h.cookie, "/api/bots/"+chief.ID+"/stream", log.lastID)
 	var log2 runStreamLog
 	log2.read(t, r2, func(f sseFrame) bool { return f.Event == "ready" })
 	if n := len(log2.of("message")); n != 0 {
 		t.Fatalf("resumed stream resent %d messages", n)
-	}
-	if n := len(log2.of("blocks")); n != 0 {
-		t.Fatalf("resumed stream resent %d blocks", n)
 	}
 
 	// The account's own only.

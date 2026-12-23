@@ -1,14 +1,14 @@
 // One row of a chat. A sent message and the same message back from the server are one component
 // under one key, as are a live reply and the reply it becomes, so each changes in place.
 
-import { memo, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import type { BotStreamCard, BotStreamMessage, BotStreamStart, BotStreamTool, BotStreamTurn } from "../api/types.gen";
-import { toolSummary } from "../bots/logic";
+import { memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import type { BotStreamCard, BotStreamMessage, BotStreamStart, BotStreamStep, BotStreamTurn } from "../api/types.gen";
+import { elapsed } from "../bots/logic";
 import { mountMCPAppCard } from "../bots/mcp_host";
 import { showFiles } from "./attachments";
-import { startText, type ChatItem, type OutMessage } from "./chatstate";
+import { startText, type ChatItem, type FoldItem, type OutMessage } from "./chatstate";
 import { patchHTML } from "./html";
-import { cx, Icon, Time, useApp, useEngine } from "./ui";
+import { cx, Icon, Time, useEngine } from "./ui";
 
 /** Html shows HTML the server rendered, changing only the blocks that changed. */
 export function Html({ html, className }: { html: string; className?: string }): ReactNode {
@@ -66,66 +66,67 @@ const McpApp = memo(function McpApp({ card, send }: { card: BotStreamCard; send:
   return <div ref={ref} />;
 }, (a, b) => a.card.id === b.card.id);
 
-function Steps({ tools, turn, open, onToggle }: { tools: BotStreamTool[]; turn: BotStreamTurn | null; open: boolean; onToggle: (open: boolean) => void }): ReactNode {
-  const text = toolSummary(tools);
-  if (!text) return null;
-  const last = tools[tools.length - 1];
-  const busy = turn !== null && (last?.status === "running" || last?.status === "");
+/** Elapsed is how long ago since was, as it goes on. */
+function Elapsed({ since }: { since: string }): ReactNode {
+  const [now, setNow] = useState(Date.now);
+  const ms = Math.max(0, now - Date.parse(since));
+  const soon = ms < 60_000;
+  useEffect(() => {
+    const tick = setInterval(() => setNow(Date.now()), soon ? 1000 : 10_000);
+    return () => clearInterval(tick);
+  }, [soon]);
+  return <span className="shrink-0 tabular-nums" aria-live="off" data-elapsed>· {elapsed(ms)}</span>;
+}
+
+/** Doing is one line: what the turn is doing now and for how long, or how long it worked. A tap shows the lines before it. */
+function Doing({ text, steps, turn, open, onToggle }: { text: string; steps: BotStreamStep[]; turn: BotStreamTurn | null; open: boolean; onToggle: (open: boolean) => void }): ReactNode {
+  const line = (
+    <>
+      <span className={cx("inline-flex", turn !== null && "breathe")}><Icon name="tool" size={14} /></span>
+      <span className="truncate" data-doing-now>{text}</span>
+      {turn?.startedAt && <Elapsed since={turn.startedAt} />}
+    </>
+  );
+  const row = "tap -ml-2 inline-flex max-w-full items-center gap-2 rounded-lg px-2 py-1";
+  if (!steps.length) return <div className="mb-2 text-[13px] text-muted" data-doing><div className={row}>{line}</div></div>;
   return (
-    <details className="group/steps mb-2 text-[13px] text-muted" open={open} onToggle={(e) => onToggle(e.currentTarget.open)} data-tools>
-      <summary className="tap -ml-2 inline-flex max-w-full items-center gap-2 rounded-lg px-2 py-1 hover:bg-raised">
-        <span className={cx("inline-flex", busy && "breathe")}><Icon name="tool" size={14} /></span>
-        <span className="truncate">{text}</span>
+    <details className="group/steps mb-2 text-[13px] text-muted" open={open} onToggle={(e) => onToggle(e.currentTarget.open)} data-doing>
+      <summary className={cx(row, "hover:bg-raised")}>
+        {line}
         <span className="inline-flex transition-transform group-open/steps:rotate-180"><Icon name="chevron" size={14} /></span>
       </summary>
       <ul className="ml-1 mt-1 grid gap-1 border-0 border-l border-solid border-line pl-3">
-        {tools.map((t) => (
-          <li key={t.seq} title={t.tool} className={cx("text-[12.5px] wrap-anywhere", t.status === "failed" && "text-red", (t.status === "running" || !t.status) && "text-fg-2")}>{t.label}</li>
-        ))}
+        {steps.map((s) => <li key={s.seq} className={cx("text-[12.5px] wrap-anywhere", s.said && "text-fg-2")}>{s.text}</li>)}
       </ul>
-      {open && turn && <LiveTranscript turn={turn} />}
     </details>
   );
 }
 
-/** LiveTranscript is the running turn's agent's own transcript, as its page shows it. */
-function LiveTranscript({ turn }: { turn: BotStreamTurn }): ReactNode {
-  const blocks = useApp((s) => {
-    const t = Object.values(s.threads).find((x) => x.transcript.agentId !== "" && x.transcript.agentId === turn.agentId);
-    return t?.transcript.blocks;
-  });
-  if (!turn.agentUrl) return null;
-  return (
-    <div className="mt-2 pl-1" data-live-steps>
-      {blocks && blocks.length > 0 && (
-        <div className="max-h-52 overflow-y-auto border-0 border-l border-solid border-line pl-3 text-[12.5px]">
-          {blocks.map((b) => <Html key={b.seq} html={b.html} />)}
-        </div>
-      )}
-    </div>
-  );
-}
-
-function Meta({ m, agentUrl }: { m: BotStreamMessage; agentUrl: string }): ReactNode {
+function Meta({ m, agentUrl, next }: { m: BotStreamMessage; agentUrl: string; next?: boolean }): ReactNode {
   const who = m.role === "bot" && m.originClass === "routine" ? "Routine" : "";
   return (
-    <div className={cx("mt-1 flex min-h-[1.1rem] items-center gap-2 text-xs text-muted", !who && "opacity-0 transition-opacity group-hover/msg:opacity-100 group-focus-within/msg:opacity-100 [@media(hover:none)]:opacity-100",
+    <div className={cx("mt-1 flex min-h-[1.1rem] items-center gap-2 text-xs text-muted", !who && !next && "opacity-0 transition-opacity group-hover/msg:opacity-100 group-focus-within/msg:opacity-100 [@media(hover:none)]:opacity-100",
       m.fromOwner && "justify-end")}>
       {who && <span className="font-medium">{who}</span>}
+      {next && <span className="font-medium text-fg-2" data-next>Next, after this reply</span>}
       <Time at={m.createdAt} />
       {agentUrl && <a data-transcript className="text-muted hover:text-fg hover:underline" href={agentUrl} target="_blank" rel="noopener">Transcript</a>}
     </div>
   );
 }
 
-/** BotReply is a bot's reply, live (turn) or posted (message). */
-function BotReply(props: { message: BotStreamMessage | null; turn: BotStreamTurn | null; html: string; tools: BotStreamTool[]; agentUrl: string; send: (text: string) => Promise<void> }): ReactNode {
+/** BotReply is a bot's reply, live (turn) or posted (message). One for another bot (to) shows only what is being done: it will be folded. */
+function BotReply(props: { message: BotStreamMessage | null; turn: BotStreamTurn | null; html: string; doing: string; steps: BotStreamStep[]; startedAt?: string; to?: string; agentUrl: string; send: (text: string) => Promise<void> }): ReactNode {
   const [open, setOpen] = useState(false); // steps the reader opened stay open as they change
-  const { message, turn, html } = props;
+  const { message, turn, steps, startedAt, to } = props;
+  const html = to ? "" : props.html;
+  const now = props.doing || (turn?.status === "starting" ? "Getting started" : "Thinking…");
+  const worked = message && startedAt ? Date.parse(message.createdAt) - Date.parse(startedAt) : 0;
+  const text = turn ? (to ? `Answering ${to}: ${now}` : now) : worked >= 1000 ? `Worked for ${elapsed(worked)}` : "What it did";
   return (
     <>
-      <Steps tools={props.tools} turn={turn} open={open} onToggle={setOpen} />
-      {html ? <Html html={html} className="text-base" /> : <p className="breathe text-[15px] text-muted">Thinking…</p>}
+      {(turn || steps.length > 0) && <Doing text={text} steps={steps} turn={turn} open={open} onToggle={setOpen} />}
+      {html && <Html html={html} className="text-base" />}
       {message?.cards?.map((c) => c.appUrl && <McpApp key={c.id} card={c} send={props.send} />)}
       {message?.backupModel && (
         <p className="mt-1.5 text-xs text-muted wrap-anywhere" data-backup>Answered by the backup model {message.backupModel}: {message.backupFor} could not run.</p>
@@ -169,12 +170,12 @@ function StartLine({ start, retry, className }: { start: BotStreamStart; retry: 
     <div className={cx("text-[13px] leading-normal", start.retrying ? "text-muted" : "text-fg-2", className)} role="status" title={start.detail}
       data-start={start.turnId} data-retrying={start.retrying || undefined}>
       <span>{before}{at && <Time at={at} />}{after}</span>
-      {start.canRetry && <StartRetry retry={() => retry(start.turnId)} />}
+      {start.canRetry && <StartRetry retry={() => retry(start.turnId)} className="ml-2" />}
     </div>
   );
 }
 
-function StartRetry({ retry }: { retry: () => Promise<boolean> }): ReactNode {
+function StartRetry({ retry, className }: { retry: () => Promise<boolean>; className?: string }): ReactNode {
   const [busy, setBusy] = useState(false); // until the stream says it is being tried again
   const click = (): void => {
     setBusy(true);
@@ -182,24 +183,24 @@ function StartRetry({ retry }: { retry: () => Promise<boolean> }): ReactNode {
   };
   return (
     <button type="button" disabled={busy} onClick={click}
-      className="tap ml-2 rounded-full border border-solid border-line-strong px-3.5 py-1 font-semibold text-fg hover:bg-raised disabled:opacity-60">Retry</button>
+      className={cx("tap rounded-full border border-solid border-line-strong px-3.5 py-1 font-semibold text-fg hover:bg-raised disabled:opacity-60", className)}>Retry</button>
   );
 }
 
 /** OtherMessage is what another bot or an agent wrote to this one: on the other side from the owner's words, under its name. */
-function OtherMessage({ message, start, retry }: { message: BotStreamMessage; start?: BotStreamStart; retry: (turnId: string) => Promise<boolean> }): ReactNode {
+function OtherMessage({ message, start, next, retry }: { message: BotStreamMessage; start?: BotStreamStart; next?: boolean; retry: (turnId: string) => Promise<boolean> }): ReactNode {
   return (
     <>
       <div className="mb-1 text-[13px] font-semibold text-fg-2 wrap-anywhere" data-sender>{message.sender}</div>
       <Html html={message.html} className="rounded-[20px] border border-solid border-line-strong px-4 py-2.5 text-[15px] leading-normal" />
       {start && <StartLine start={start} retry={retry} className="mt-1.5" />}
-      <Meta m={message} agentUrl="" />
+      <Meta m={message} agentUrl="" next={next} />
     </>
   );
 }
 
 /** UserMessage is the owner's own message, sent or being sent. */
-function UserMessage({ message, out, start, retry }: { message: BotStreamMessage | null; out: OutMessage | null; start?: BotStreamStart; retry: (turnId: string) => Promise<boolean> }): ReactNode {
+function UserMessage({ message, out, start, next, retry }: { message: BotStreamMessage | null; out: OutMessage | null; start?: BotStreamStart; next?: boolean; retry: (turnId: string) => Promise<boolean> }): ReactNode {
   const bubble = "on-raised rounded-[20px] bg-raised px-4 py-2.5 text-[15px] leading-normal";
   return (
     <>
@@ -210,36 +211,61 @@ function UserMessage({ message, out, start, retry }: { message: BotStreamMessage
         </div>
       )}
       {start && <StartLine start={start} retry={retry} className="mt-1.5 text-right" />}
-      {message ? <Meta m={message} agentUrl="" /> : out && <OutState out={out} />}
+      {message ? <Meta m={message} agentUrl="" next={next} /> : out && <OutState out={out} />}
     </>
   );
 }
 
-/** TurnFailed says a turn that did start ended without a reply. */
-function TurnFailed({ turn }: { turn: BotStreamTurn }): ReactNode {
+/** TurnFailed says why a turn that did start ended without a reply, with a Retry; what the machine said is behind Details. */
+function TurnFailed({ turn, retry }: { turn: BotStreamTurn; retry: (turnId: string) => Promise<boolean> }): ReactNode {
   return (
-    <div className="rounded-xl bg-red-bg px-4 py-2.5 text-[13.5px] text-red" role="status" data-turn-failed={turn.id}>
-      <strong className="font-semibold">This turn failed.</strong> <span className="wrap-anywhere">{turn.error}</span>
-      {turn.agentUrl && <a className="ml-2 text-red underline" href={turn.agentUrl} target="_blank" rel="noopener">Transcript</a>}
+    <div className="rounded-xl bg-red-bg px-4 py-2 text-[13.5px]" role="status" data-turn-failed={turn.id}>
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+        <span className="min-w-0 text-red"><strong className="font-semibold">Not answered.</strong> {turn.failure}</span>
+        {turn.canRetry && <StartRetry retry={() => retry(turn.id)} />}
+      </div>
+      <details className="group/why text-[12.5px] text-fg-2">
+        <summary className="tap inline-flex items-center gap-1 py-1">Details<span className="inline-flex transition-transform group-open/why:rotate-180"><Icon name="chevron" size={13} /></span></summary>
+        <p className="font-mono text-[12px] wrap-anywhere" data-raw-error>{turn.error}</p>
+        {turn.agentUrl && <a className="tap inline-flex items-center py-1 text-fg underline" href={turn.agentUrl} target="_blank" rel="noopener">Transcript</a>}
+      </details>
     </div>
   );
 }
 
-export const Row = memo(function Row({ item, send, retry }: { item: ChatItem; send: (text: string) => Promise<void>; retry: (turnId: string) => Promise<boolean> }): ReactNode {
+/** FoldRow is talk between bots as one line: who, about what, how many messages. A tap opens it in place, under itself. */
+export const FoldRow = memo(function FoldRow({ item, open, toggle }: { item: FoldItem; open: boolean; toggle: (fold: FoldItem) => void }): ReactNode {
+  const many = `${item.count} ${item.count === 1 ? "message" : "messages"}`;
+  const failed = item.failed ? `${item.failed} not answered` : "";
+  return (
+    <article data-key={item.key} data-role="fold" data-kind="fold" data-fold={open ? "open" : "closed"} data-message-id={open ? undefined : item.to} data-from-id={open ? undefined : item.from} className="min-w-0 max-w-full">
+      <button type="button" aria-expanded={open} aria-label={[item.who, item.about, many, failed].filter(Boolean).join(", ")} onClick={() => toggle(item)}
+        className="tap flex w-full min-w-0 items-center gap-2 rounded-xl bg-subtle px-3 py-2 text-left text-[13px] text-muted hover:bg-raised">
+        <span className="inline-flex shrink-0"><Icon name="thread" size={14} /></span>
+        <span className="max-w-[42%] shrink-0 truncate font-semibold text-fg-2" data-fold-who>{item.who}</span>
+        <span className="min-w-0 flex-1 truncate" data-fold-about>{item.about}</span>
+        <span className="shrink-0" data-fold-count>{failed ? <span className="text-red">{failed}</span> : many}</span>
+        <span className={cx("inline-flex shrink-0 transition-transform", open && "rotate-180")}><Icon name="chevron" size={14} /></span>
+      </button>
+    </article>
+  );
+}, (a, b) => a.open === b.open && a.toggle === b.toggle && (["key", "who", "about", "count", "failed", "from", "to"] as const).every((k) => a.item[k] === b.item[k]));
+
+export const Row = memo(function Row({ item, send, retry }: { item: Exclude<ChatItem, FoldItem>; send: (text: string) => Promise<void>; retry: (turnId: string) => Promise<boolean> }): ReactNode {
   const role = item.kind === "message" ? item.message.role : item.kind === "out" ? "user" : item.kind === "start" ? "system" : "bot";
   const id = item.kind === "message" ? item.message.id : undefined;
   const turn = item.kind === "message" ? item.message.turnId : item.kind === "out" ? undefined : item.kind === "start" ? item.start.turnId : item.turn.id;
   const other = item.kind === "message" && role === "user" && !item.message.fromOwner;
   let body: ReactNode;
-  if (item.kind === "failed") body = <TurnFailed turn={item.turn} />;
+  if (item.kind === "failed") body = <TurnFailed turn={item.turn} retry={retry} />;
   else if (item.kind === "start") body = <StartLine start={item.start} retry={retry} className="text-center" />;
-  else if (other) body = <OtherMessage message={item.message} start={item.start} retry={retry} />;
+  else if (other) body = <OtherMessage message={item.message} start={item.start} next={item.next} retry={retry} />;
   else if (role === "user") body = <UserMessage message={item.kind === "message" ? item.message : null} out={item.kind === "out" ? item.out : null}
-    start={item.kind === "message" ? item.start : undefined} retry={retry} />;
+    start={item.kind === "message" ? item.start : undefined} next={item.kind === "message" && item.next} retry={retry} />;
   else if (role === "bot") {
     body = item.kind === "message"
-      ? <BotReply message={item.message} turn={null} html={item.message.html} tools={item.tools} agentUrl={item.agentUrl} send={send} />
-      : item.kind === "live" && <BotReply message={null} turn={item.turn} html={item.activity?.html ?? ""} tools={item.activity?.tools ?? []} agentUrl="" send={send} />;
+      ? <BotReply message={item.message} turn={null} html={item.message.html} doing="" steps={item.steps} startedAt={item.startedAt} agentUrl={item.agentUrl} send={send} />
+      : item.kind === "live" && <BotReply message={null} turn={item.turn} html={item.activity?.html ?? ""} doing={item.activity?.doing ?? ""} steps={item.activity?.steps ?? []} to={item.to} agentUrl="" send={send} />;
   } else if (item.kind === "message") body = <Html html={item.message.html} className="text-center text-[13px] text-muted" />;
   return (
     <article data-key={item.key} data-role={role} data-kind={item.kind} data-message-id={id} data-from={other ? "other" : undefined} data-turn-id={turn || undefined}
@@ -250,9 +276,9 @@ export const Row = memo(function Row({ item, send, retry }: { item: ChatItem; se
 }, (a, b) => a.send === b.send && a.retry === b.retry && sameItem(a.item, b.item));
 
 function sameItem(a: ChatItem, b: ChatItem): boolean {
-  if (a.kind === "message" && b.kind === "message") return a.message === b.message && a.agentUrl === b.agentUrl && a.start === b.start && (a.tools === b.tools || (!a.tools.length && !b.tools.length));
+  if (a.kind === "message" && b.kind === "message") return a.message === b.message && a.agentUrl === b.agentUrl && a.start === b.start && a.next === b.next && (a.steps === b.steps || (!a.steps.length && !b.steps.length));
   if (a.kind === "out" && b.kind === "out") return a.out === b.out;
   if (a.kind === "start" && b.kind === "start") return a.start === b.start;
-  if (a.kind === "live" && b.kind === "live") return a.activity === b.activity && a.turn.id === b.turn.id && a.turn.agentUrl === b.turn.agentUrl;
-  return a.kind === "failed" && b.kind === "failed" && a.turn.error === b.turn.error && a.turn.agentUrl === b.turn.agentUrl;
+  if (a.kind === "live" && b.kind === "live") return a.activity === b.activity && a.turn.id === b.turn.id && a.turn.agentUrl === b.turn.agentUrl && a.turn.status === b.turn.status && a.turn.startedAt === b.turn.startedAt && a.to === b.to;
+  return a.kind === "failed" && b.kind === "failed" && a.turn.error === b.turn.error && a.turn.canRetry === b.turn.canRetry && a.turn.agentUrl === b.turn.agentUrl;
 }

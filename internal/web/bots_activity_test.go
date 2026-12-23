@@ -11,8 +11,8 @@ import (
 )
 
 // TestBotStreamSendsTheRunningTurnsLiveActivity: while a turn runs, GET /api/bots/{id}/stream
-// sends "activity": the reply its agent is writing (rendered, raw HTML as text) and a short label
-// for each of its latest tool calls, again as they change; once the turn ends, an empty one.
+// sends "activity": the reply its agent is writing (rendered, raw HTML as text) and what it is
+// doing in plain words, with each line so far, again as they change; once the turn ends, an empty one.
 func TestBotStreamSendsTheRunningTurnsLiveActivity(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
@@ -59,11 +59,14 @@ func TestBotStreamSendsTheRunningTurnsLiveActivity(t *testing.T) {
 		t.Fatalf("activity = %+v", act)
 	}
 	var labels []string
-	for _, tl := range act.Tools {
-		labels = append(labels, tl.Label+"/"+tl.Status)
+	for _, st := range act.Steps {
+		labels = append(labels, st.Text+"/"+st.Status)
 	}
-	if got := strings.Join(labels, ", "); got != "Reading MEMORY.md/completed, Running intelligence sql/completed, Searching PDW/running" {
-		t.Fatalf("tools = %s", got)
+	if got := strings.Join(labels, ", "); got != "Reading its notes/completed, Checking the database/completed, Searching your data/running" {
+		t.Fatalf("steps = %s", got)
+	}
+	if act.Doing != "Writing its reply" {
+		t.Fatalf("doing = %q", act.Doing)
 	}
 
 	// The reply grows: the stream sends it again.
@@ -77,6 +80,32 @@ func TestBotStreamSendsTheRunningTurnsLiveActivity(t *testing.T) {
 		t.Fatalf("grown = %+v", grown)
 	}
 
+	// A step after it: those were words on the way, and say what it is doing. No command shows.
+	if err := demo.add(ctx, "bot-agent", time.Now(), demoTool("Bash", "running", map[string]any{"type": "shell", "command": "intelligence sql 'SELECT secret'"}),
+		demoTool("Bash", "running", map[string]any{"type": "shell", "command": "intelligence sql 'SELECT secret again'"})); err != nil {
+		t.Fatal(err)
+	}
+	onTheWay := log.read(t, r, func(f sseFrame) bool {
+		return f.Event == "activity" && len(decodeFrame[botStreamActivity](t, f).Steps) == 5
+	})
+	if a := decodeFrame[botStreamActivity](t, onTheWay); a.Text != "" || a.HTML != "" || a.Doing != "Looking at the example launch now. Two items are due." || !a.Steps[3].Said || a.Steps[4].Text != "Checking the database" {
+		t.Fatalf("on the way = %+v", a)
+	}
+	if strings.Contains(onTheWay.Data, "secret") {
+		t.Fatalf("a command is sent: %s", onTheWay.Data)
+	}
+	// A long answer stays while a last step runs.
+	long := "Two items are due.\n\nThe first is the example launch review."
+	if err := demo.add(ctx, "bot-agent", time.Now(), demoText("assistant_message", long), demoTool("Read", "running", map[string]any{"type": "read", "filePath": "MEMORY.md"})); err != nil {
+		t.Fatal(err)
+	}
+	kept := decodeFrame[botStreamActivity](t, log.read(t, r, func(f sseFrame) bool {
+		return f.Event == "activity" && decodeFrame[botStreamActivity](t, f).Doing == "Reading its notes"
+	}))
+	if kept.Text != long {
+		t.Fatalf("kept = %+v", kept)
+	}
+
 	// The turn ends: its activity is cleared.
 	if _, err := d.Owner.Exec(ctx, `UPDATE bot_turns SET status = 'succeeded', finished_at = now() WHERE id = $1`, turnID); err != nil {
 		t.Fatal(err)
@@ -87,32 +116,7 @@ func TestBotStreamSendsTheRunningTurnsLiveActivity(t *testing.T) {
 	done := decodeFrame[botStreamActivity](t, log.read(t, r, func(f sseFrame) bool {
 		return f.Event == "activity" && decodeFrame[botStreamActivity](t, f).TurnID == ""
 	}))
-	if done.Text != "" || len(done.Tools) != 0 {
+	if done.Text != "" || len(done.Steps) != 0 {
 		t.Fatalf("after the turn = %+v", done)
-	}
-}
-
-func TestBotToolLabels(t *testing.T) {
-	t.Parallel()
-	for _, c := range []struct {
-		name   string
-		detail map[string]any
-		want   string
-	}{
-		{"Read", map[string]any{"type": "read", "filePath": "/work/bot/memory/2026-12-20.md"}, "Reading memory/2026-12-20.md"},
-		{"Edit", map[string]any{"type": "edit", "filePath": "pages/plan.md"}, "Editing pages/plan.md"},
-		{"Write", map[string]any{"type": "write", "filePath": "MEMORY.md"}, "Writing MEMORY.md"},
-		{"Bash", map[string]any{"type": "shell", "command": "pdw call skills__skill_read --data '{}'"}, "Reading a skill"},
-		{"Bash", map[string]any{"type": "shell", "command": "pdw sql 'select 1'"}, "Searching PDW"},
-		{"Bash", map[string]any{"type": "shell", "command": "intelligence bot reply --text hi"}, "Posting a reply"},
-		{"Bash", map[string]any{"type": "shell", "command": "cd /work/bot && git status --short"}, "Running git status"},
-		{"Grep", map[string]any{"type": "search", "query": "launch"}, "Searching for launch"},
-		{"WebFetch", map[string]any{"type": "fetch", "url": "https://example.com/a/b"}, "Fetching example.com"},
-		{"mcp__thing", map[string]any{"type": "unknown"}, "Using mcp__thing"},
-	} {
-		e := fleet.Entry{TranscriptEntry: hostclient.TranscriptEntry{Item: []byte(demoTool(c.name, "running", c.detail))}}
-		if got := botToolLabel(parseTool(e), c.name); got != c.want {
-			t.Errorf("%s %v = %q, want %q", c.name, c.detail, got, c.want)
-		}
 	}
 }

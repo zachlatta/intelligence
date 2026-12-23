@@ -773,9 +773,6 @@ body.bots-next-body {
 #bots-next .max-h-48 {
   max-height: calc(var(--spacing, 0.25rem) * 48);
 }
-#bots-next .max-h-52 {
-  max-height: calc(var(--spacing, 0.25rem) * 52);
-}
 #bots-next .max-h-60 {
   max-height: calc(var(--spacing, 0.25rem) * 60);
 }
@@ -829,6 +826,9 @@ body.bots-next-body {
 }
 #bots-next .max-w-\[34rem\] {
   max-width: 34rem;
+}
+#bots-next .max-w-\[42\%\] {
+  max-width: 42%;
 }
 #bots-next .max-w-\[46rem\] {
   max-width: 46rem;
@@ -935,6 +935,12 @@ body.bots-next-body {
 }
 #bots-next .gap-x-2\.5 {
   column-gap: calc(var(--spacing, 0.25rem) * 2.5);
+}
+#bots-next .gap-x-3 {
+  column-gap: calc(var(--spacing, 0.25rem) * 3);
+}
+#bots-next .gap-y-1\.5 {
+  row-gap: calc(var(--spacing, 0.25rem) * 1.5);
 }
 #bots-next .self-center {
   align-self: center;
@@ -1176,9 +1182,6 @@ body.bots-next-body {
 #bots-next .pb-\[calc\(1rem\+env\(safe-area-inset-bottom\,0px\)\)\] {
   padding-bottom: calc(1rem + env(safe-area-inset-bottom,0px));
 }
-#bots-next .pl-1 {
-  padding-left: var(--spacing, 0.25rem);
-}
 #bots-next .pl-3 {
   padding-left: calc(var(--spacing, 0.25rem) * 3);
 }
@@ -1381,6 +1384,9 @@ body.bots-next-body {
   rotate: 0deg;
 }
 :is(:where(.group\/steps):is([open], :popover-open, :open) :is(#bots-next .group-open\/steps\:rotate-180)) {
+  rotate: 180deg;
+}
+:is(:where(.group\/why):is([open], :popover-open, :open) :is(#bots-next .group-open\/why\:rotate-180)) {
   rotate: 180deg;
 }
 :is(:where(.group\/msg):focus-within :is(#bots-next .group-focus-within\/msg\:opacity-100)) {

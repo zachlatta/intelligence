@@ -1,6 +1,7 @@
 package web
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -183,7 +184,7 @@ func (demo *botsNextDemo) control(ctx context.Context, action string, v func(str
 		if err := db.QueryRow(ctx, `SELECT agent_id, bot_id::text FROM bot_turns WHERE id = $1`, v("turn")).Scan(&agent, &botID); err != nil {
 			return "", err
 		}
-		item := demoText("assistant_message", v("text"))
+		item := demoText(cmp.Or(v("kind"), "assistant_message"), v("text"))
 		if strings.HasSuffix(action, "tool") {
 			item = demoTool("Bash", v("status"), map[string]any{"type": "shell", "command": v("text")})
 		}
@@ -263,7 +264,7 @@ func TestBotsNextBrowser(t *testing.T) {
 	} else if skipped {
 		t.Skip(reason)
 	}
-	for _, part := range []string{"sending", "streaming", "switching", "scrolling", "phone", "workspace", "creating", "reconnecting", "details", "reading", "tabs", "starts", "threads", "reply", "contrast", "addresses", "waiting", "questions", "unread", "senders", "older"} {
+	for _, part := range []string{"sending", "streaming", "switching", "scrolling", "phone", "workspace", "creating", "reconnecting", "details", "reading", "tabs", "starts", "threads", "reply", "contrast", "addresses", "waiting", "questions", "unread", "senders", "older", "folds", "thousand", "following"} {
 		t.Run(part, func(t *testing.T) {
 			t.Parallel()
 			demo := newBotsNextDemo(t)

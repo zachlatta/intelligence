@@ -3,11 +3,11 @@
 
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { BotRosterRow, BotStreamGoal } from "../api/types.gen";
-import { chatItems, emptyThread, hasOlder, lastMessageId, threadGoals, threadStatus } from "./chatstate";
+import { chatItems, isOpen, type FoldItem, emptyThread, hasOlder, lastMessageId, threadGoals, threadStatus } from "./chatstate";
 import { Composer } from "./composer";
 import { Engine, threadName } from "./engine";
 import { goalStats, goalStatus } from "./goals";
-import { Row } from "./message";
+import { FoldRow, Row } from "./message";
 import { Scroller } from "./scroll";
 import { AnswerButton, cx, Icon, IconButton, Link, useApp, useEngine } from "./ui";
 import { livingPagesQuery, useQuery } from "./workspace_data";
@@ -15,6 +15,10 @@ import { livingPagesQuery, useQuery } from "./workspace_data";
 const NO_THREAD = emptyThread();
 /** Older messages load once the reader is this many screens from the top. */
 const OLDER_SCREENS = 2;
+/** By themselves, without a scroll, they load until the chat is this many screens longer than its box: folds leave few rows of a page. */
+const FILL_SCREENS = 0.5;
+/** At most this many pages in a row: talk between bots may fold a thousand messages into one line. A reader who goes up gets as many again. */
+const FILL_PAGES = 2;
 
 export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { botId: string; threadId: string; shown: boolean }): ReactNode {
   const engine = useEngine();
@@ -35,15 +39,41 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
   const lastMessage = lastMessageId(thread);
   const more = hasOlder(thread);
   const { open, older } = thread;
-  const newAt = open.id ? items.find((i) => i.kind === "message" && i.message.id >= open.id)?.key : undefined;
+  const [unfolded, setUnfolded] = useState<ReadonlySet<number>>(new Set()); // a message in each fold the reader opened
+  const newAt = open.id && !open.linked ? items.find((i) => i.kind === "message" && i.message.id >= open.id)?.key : undefined;
 
-  const loadOlder = useCallback(() => {
+  const filled = useRef(0); // pages since the reader last went up
+  const loadOlder = useCallback((screens = OLDER_SCREENS) => {
     const b = box.current;
-    if (b && b.clientHeight > 0 && b.scrollTop < b.clientHeight * OLDER_SCREENS) void engine.loadOlder(botId, threadId);
+    if (!nearTop.current || !b || b.clientHeight <= 0 || b.scrollTop >= b.clientHeight * screens || filled.current >= FILL_PAGES) return;
+    nearTop.current = null; // until this one is here
+    filled.current++;
+    void engine.loadOlder(botId, threadId);
   }, [engine, botId, threadId]);
+  const goUp = useCallback(() => {
+    filled.current = 0;
+    loadOlder();
+  }, [loadOlder]);
   const wantsOlder = shown && more && older === "";
   const nearTop = useRef<(() => void) | null>(null);
   nearTop.current = wantsOlder ? loadOlder : null;
+  useEffect(() => {
+    // at the top there is nothing to scroll: the wheel, or a finger that pulls down, asks for more
+    const b = box.current;
+    if (!b) return;
+    let y = 0;
+    const wheel = (e: WheelEvent): void => { if (e.deltaY < 0 && b.scrollTop <= 0) goUp(); };
+    const start = (e: TouchEvent): void => { y = e.touches[0]?.clientY ?? 0; };
+    const pull = (e: TouchEvent): void => { if ((e.touches[0]?.clientY ?? 0) > y + 10 && b.scrollTop <= 0) goUp(); };
+    b.addEventListener("wheel", wheel, { passive: true });
+    b.addEventListener("touchstart", start, { passive: true });
+    b.addEventListener("touchmove", pull, { passive: true });
+    return () => {
+      b.removeEventListener("wheel", wheel);
+      b.removeEventListener("touchstart", start);
+      b.removeEventListener("touchmove", pull);
+    };
+  }, [goUp]);
 
   useLayoutEffect(() => {
     if (!box.current || !content.current) return;
@@ -52,8 +82,9 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
         setAtEnd(v);
         if (v) setNews(false);
       },
-      moved: () => {
+      moved: (byReader) => {
         engine.places.set(threadId, s.current());
+        if (byReader) filled.current = 0;
         nearTop.current?.();
       },
     });
@@ -81,9 +112,9 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
     } else {
       scroller.current?.settle();
     }
-  }, [items, lastMessage, thread.ready, open, more, older, engine, threadId]);
+  }, [items, unfolded, lastMessage, thread.ready, open, more, older, engine, threadId]);
   useEffect(() => {
-    if (wantsOlder) loadOlder(); // short enough to be near its top already
+    if (wantsOlder) loadOlder(FILL_SCREENS); // short enough to be near its top already
   }, [wantsOlder, items, loadOlder]);
   const showed = useRef(false);
   useEffect(() => {
@@ -93,6 +124,10 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
 
   const toEnd = useCallback(() => scroller.current?.toEnd(), []);
   const resizing = useCallback((fn: () => void) => (scroller.current ? scroller.current.resizing(fn) : fn()), []);
+  const toggle = useCallback((fold: FoldItem) => {
+    scroller.current?.keep(fold.key);
+    setUnfolded((was) => (isOpen(fold, was) ? new Set([...was].filter((id) => id < fold.from || id > fold.to)) : new Set(was).add(fold.to)));
+  }, []);
   const retry = useCallback((turnId: string) => engine.retryTurn(botId, turnId), [engine, botId]);
   const sendFromCard = useCallback((text: string) => engine.send(botId, threadId, text, []), [engine, botId, threadId]);
 
@@ -109,12 +144,25 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
         : bot.status === "paused" && <Banner>This bot is paused: messages wait until you resume it in Settings.</Banner>}
       <div className="relative min-h-0 flex-1">
         <div ref={box} className="chat-scroll absolute inset-0" data-chat tabIndex={-1}>
-          <div ref={content} role="log" aria-live="polite" className="mx-auto flex min-h-full max-w-[46rem] flex-col gap-4 px-4 py-6 md:px-6">
-            {more && thread.ready && <Older failed={older === "failed"} retry={() => void engine.loadOlder(botId, threadId)} />}
+          <div ref={content} role="log" aria-live="polite" className={cx("mx-auto flex min-h-full max-w-[46rem] flex-col gap-4 px-4 py-6 md:px-6", (more || thread.pagedBefore > 0) && "justify-end")}>
+            {more && thread.ready && <Older failed={older === "failed"} waits={older === "" && filled.current >= FILL_PAGES} retry={() => void engine.loadOlder(botId, threadId)} load={goUp} />}
             {items.map((item) => (
               <Fragment key={item.key}>
                 {item.key === newAt && <NewLine />}
-                <Row item={item} send={sendFromCard} retry={retry} />
+                {item.kind !== "fold" ? <Row item={item} send={sendFromCard} retry={retry} /> : (
+                  <>
+                    <FoldRow item={item} open={isOpen(item, unfolded)} toggle={toggle} />
+                    {isOpen(item, unfolded) && (
+                      <>
+                        {item.items.map((i) => i.kind !== "fold" && <Row key={i.key} item={i} send={sendFromCard} retry={retry} />)}
+                        <button type="button" onClick={() => toggle(item)} data-fold-close
+                          className="tap flex items-center justify-center gap-1.5 self-center rounded-full px-3.5 py-1 text-[13px] font-medium text-fg-2 hover:bg-raised">
+                          <span className="inline-flex rotate-180"><Icon name="chevron" size={14} /></span>Fold {item.count === 1 ? "it" : `these ${item.count} messages`}
+                        </button>
+                      </>
+                    )}
+                  </>
+                )}
               </Fragment>
             ))}
             {!items.length && <p className="m-auto text-center text-[14.5px] text-muted">{gone ? "This thread is not here any more." : thread.ready ? "No messages in this thread yet. Say hello." : "Loading…"}</p>}
@@ -145,11 +193,12 @@ function NewLine(): ReactNode {
   );
 }
 
-/** Older holds the place, and the height, of the messages before these while they load. */
-function Older({ failed, retry }: { failed: boolean; retry: () => void }): ReactNode {
+/** Older holds the place, and the height, of the messages before these while they load, or wait to be asked for. */
+function Older({ failed, waits, retry, load }: { failed: boolean; waits: boolean; retry: () => void; load: () => void }): ReactNode {
+  const button = "tap rounded-full border border-solid border-line-strong px-3.5 py-1 font-semibold text-fg hover:bg-raised";
   return (
-    <div data-older={failed ? "failed" : "loading"} role="status" className="flex h-11 shrink-0 items-center justify-center gap-2 text-[13px] text-muted">
-      {failed ? <>Older messages did not load.<button type="button" onClick={retry} className="tap rounded-full border border-solid border-line-strong px-3.5 py-1 font-semibold text-fg hover:bg-raised">Retry</button></> : "Loading older messages…"}
+    <div data-older={failed ? "failed" : waits ? "waits" : "loading"} role="status" className="flex h-11 shrink-0 items-center justify-center gap-2 text-[13px] text-muted">
+      {failed ? <>Older messages did not load.<button type="button" onClick={retry} className={button}>Retry</button></> : waits ? <button type="button" onClick={load} className={button}>Load older messages</button> : "Loading older messages…"}
     </div>
   );
 }

@@ -9,7 +9,6 @@ import (
 	"html"
 	"log"
 	"net/http"
-	"net/url"
 	"regexp"
 	"slices"
 	"strconv"
@@ -92,9 +91,17 @@ type botStreamMessage struct {
 	BackupModel string `json:"backupModel,omitempty"`
 	BackupFor   string `json:"backupFor,omitempty"`
 	// ClientMessageID is the sending client's own id for it, so a page matches the message it sent.
-	ClientMessageID string          `json:"clientMessageId,omitempty"`
-	Cards           []botStreamCard `json:"cards,omitempty"`
-	CreatedAt       time.Time       `json:"createdAt" tstype:"string"`
+	ClientMessageID string `json:"clientMessageId,omitempty"`
+	// BetweenBots is talk that is not the owner's: another bot's or an agent's message, or a reply to
+	// these alone, that nothing marks as for the owner (bot_unread_messages has the same rule). The
+	// chat folds it. About is what such a message is about, in a line.
+	BetweenBots bool   `json:"betweenBots,omitempty"`
+	About       string `json:"about,omitempty"`
+	// WaitedUntil is when a message to the bot stopped waiting: its turn (the first that tried it)
+	// started, or ended without a start. Null while it waits. What the bot posted before then came first.
+	WaitedUntil *time.Time      `json:"waitedUntil,omitempty" tstype:"string | null"`
+	Cards       []botStreamCard `json:"cards,omitempty"`
+	CreatedAt   time.Time       `json:"createdAt" tstype:"string"`
 }
 
 // botStreamHistory is "history": where the thread's messages begin, so a page knows whether there are
@@ -111,12 +118,16 @@ type botStreamTurn struct {
 	Status      string     `json:"status"`
 	Outcome     string     `json:"outcome"`
 	Error       string     `json:"error"`
+	Failure     string     `json:"failure"`    // failed after it started: why, in a plain sentence
+	CanRetry    bool       `json:"canRetry"`   // so failed without a reply: POST /api/bots/{id}/turns/{tid}/retry answers its messages again
+	MessageIDs  []int64    `json:"messageIds"` // the messages it answers, of the thread's newest
 	Summary     string     `json:"summary"`
 	RoutineName string     `json:"routineName"`
 	Host        string     `json:"host"`
 	AgentID     string     `json:"agentId"`
 	AgentURL    string     `json:"agentUrl"`
 	CreatedAt   time.Time  `json:"createdAt" tstype:"string"`
+	StartedAt   *time.Time `json:"startedAt" tstype:"string | null"`
 	FinishedAt  *time.Time `json:"finishedAt" tstype:"string | null"`
 }
 
@@ -126,44 +137,58 @@ type botStreamTurns struct {
 }
 
 // botStreamActivity is "activity": what the running turn's agent is doing, for the chat's live
-// bubble. Text is the reply it is writing (its newest assistant_message since the turn began),
-// HTML that rendered (raw HTML shown as text); Tools its latest tool calls, oldest first. Sent
-// when it changes; once the turn ends, an empty one (TurnID "") clears the bubble.
+// reply. Text is the reply it is writing: its newest assistant_message since the turn began, unless
+// it is a short word on the way to its next step. HTML is that rendered (raw HTML shown as text).
+// Doing says what it is doing in plain words, and Steps are those lines so far, oldest first. Sent
+// when it changes; once the turn ends, an empty one (TurnID "") clears the live reply.
 type botStreamActivity struct {
 	TurnID  string          `json:"turnId"`
 	AgentID string          `json:"agentId"`
 	Text    string          `json:"text"`
 	HTML    string          `json:"html"`
-	Tools   []botStreamTool `json:"tools"`
+	Doing   string          `json:"doing"`
+	Steps   []botStreamStep `json:"steps"`
 }
 
-// botStreamTool is one tool call of a running turn, as its chat's status pill shows it.
-type botStreamTool struct {
+// botStreamStep is one line of what a running turn did, for a reader: no command, prompt or id.
+type botStreamStep struct {
 	Seq    int    `json:"seq"`
-	Tool   string `json:"tool"`   // the provider's tool name (Bash, Read, ...)
-	Label  string `json:"label"`  // what it does, in a few words: "Reading MEMORY.md"
-	Status string `json:"status"` // running, completed, failed, ...
+	Text   string `json:"text"`
+	Said   bool   `json:"said"`   // the agent's own words, not a step's name
+	Status string `json:"status"` // a step's: running, completed, failed, ...
 }
 
 // Live activity limits.
 const (
-	botActivityTools  = 4        // tool calls an activity lists
-	botActivityText   = 32 << 10 // bytes of the reply being written it sends
-	botActivityScan   = 200      // newest transcript entries it reads
-	botToolLabelRunes = 60
+	botActivitySteps = 12       // lines an activity lists
+	botActivityText  = 32 << 10 // bytes of the reply being written it sends
+	botActivityScan  = 200      // newest transcript entries it reads
+	botRemarkRunes   = 280      // a longer text, or one of several paragraphs, is a reply, not a remark
 )
+
+// botRemark reports whether text is a short word on the way, not a reply.
+func botRemark(text string) bool {
+	text = strings.TrimSpace(text)
+	return utf8.RuneCountInString(text) <= botRemarkRunes && !strings.Contains(text, "\n\n")
+}
 
 // readBotActivity is what agent on host has done since seq floor (the turn's first entry), for turn.
 func readBotActivity(ctx context.Context, v viewer, host, agent string, floor int, turn string) (botStreamActivity, error) {
-	act := botStreamActivity{TurnID: turn, AgentID: agent, Tools: []botStreamTool{}}
-	rows, err := v.pool.Query(ctx, `SELECT seq_start, kind, text, item FROM transcript_entries
+	act := botStreamActivity{TurnID: turn, AgentID: agent, Steps: []botStreamStep{}}
+	// of a tool call only what names it: its output can be large
+	rows, err := v.pool.Query(ctx, `SELECT seq_start, kind, CASE WHEN kind = 'assistant_message' THEN text ELSE '' END,
+			CASE WHEN kind = 'tool_call' THEN jsonb_build_object('name', item->'name', 'status', item->'status', 'detail',
+				jsonb_build_object('type', item->'detail'->'type', 'command', left(item->'detail'->>'command', 4000), 'filePath', item->'detail'->'filePath')) END
+		FROM transcript_entries
 		WHERE host = $1 AND agent_id = $2 AND seq_start >= $3 AND kind IN ('assistant_message', 'tool_call')
 		ORDER BY seq_start DESC LIMIT $4`, host, agent, floor, botActivityScan)
 	if err != nil {
 		return act, err
 	}
 	defer rows.Close()
-	var tools []botStreamTool
+	var steps []botStreamStep // newest first
+	newest, words, step := true, "", ""
+	since := false // a step came after the newest text
 	for rows.Next() {
 		var seq int
 		var kind, text string
@@ -171,23 +196,55 @@ func readBotActivity(ctx context.Context, v viewer, host, agent string, floor in
 		if err := rows.Scan(&seq, &kind, &text, &item); err != nil {
 			return act, err
 		}
-		switch {
-		case kind == "assistant_message" && act.Text == "" && strings.TrimSpace(text) != "":
-			act.Text = text
-		case kind == "tool_call" && len(tools) < botActivityTools:
+		if kind == "tool_call" {
 			tv := parseTool(fleet.Entry{TranscriptEntry: hostclient.TranscriptEntry{Item: item}})
 			var it struct {
 				Name string `json:"name"`
 			}
 			_ = json.Unmarshal(item, &it)
-			tools = append(tools, botStreamTool{Seq: seq, Tool: it.Name, Label: botToolLabel(tv, it.Name), Status: tv.Status})
+			if tv.Type == "plain_text" || it.Name == "ToolSearch" { // the harness's own
+				continue
+			}
+			line := botStepName(tv, it.Name)
+			step = cmp.Or(step, line)
+			if n := len(steps); n > 0 && !steps[n-1].Said && steps[n-1].Text == line {
+				steps[n-1].Seq = seq // the same again: one line, that keeps its first seq as more come
+			} else {
+				steps = append(steps, botStreamStep{Seq: seq, Text: line, Status: tv.Status})
+			}
+			continue
+		}
+		if strings.TrimSpace(text) == "" {
+			continue
+		}
+		said := botWords(text)
+		writing := newest && said != "" && (step == "" || !botRemark(text))
+		if newest {
+			newest, since = false, step != ""
+		}
+		if writing {
+			act.Text = text
+			continue
+		}
+		if said != "" {
+			words = cmp.Or(words, said)
+			steps = append(steps, botStreamStep{Seq: seq, Text: said, Said: true})
 		}
 	}
 	if err := rows.Err(); err != nil {
 		return act, err
 	}
-	slices.Reverse(tools)
-	act.Tools = append(act.Tools, tools...)
+	switch {
+	case act.Text != "" && since:
+		act.Doing = step
+	case act.Text != "":
+		act.Doing = "Writing its reply"
+	default:
+		act.Doing = cmp.Or(words, step)
+	}
+	steps = steps[:min(len(steps), botActivitySteps)]
+	slices.Reverse(steps)
+	act.Steps = append(act.Steps, steps...)
 	if len(act.Text) > botActivityText {
 		act.Text = strings.ToValidUTF8(act.Text[len(act.Text)-botActivityText:], "") // the end is what is new
 	}
@@ -195,95 +252,6 @@ func readBotActivity(ctx context.Context, v viewer, host, agent string, floor in
 		act.HTML = string(localMarkdown(act.Text))
 	}
 	return act, nil
-}
-
-// botToolLabel says in a few words what a tool call does ("Reading MEMORY.md", "Searching PDW").
-func botToolLabel(t toolView, name string) string {
-	var label string
-	switch t.Type {
-	case "read":
-		label = "Reading " + botPath(t.Path)
-	case "write":
-		label = "Writing " + botPath(t.Path)
-	case "edit":
-		label = "Editing " + botPath(t.Path)
-	case "search":
-		label = strings.TrimSpace("Searching for " + t.Query)
-	case "fetch":
-		label = "Fetching the web"
-		if u, err := url.Parse(t.URL); err == nil && u.Hostname() != "" {
-			label = "Fetching " + u.Hostname()
-		}
-	case "sub_agent":
-		label = "Running a sub-agent"
-	case "plan":
-		label = "Planning"
-	case "shell":
-		label = shellLabel(t.Command)
-	default:
-		label = "Using " + cmp.Or(name, "a tool")
-	}
-	if utf8.RuneCountInString(label) > botToolLabelRunes {
-		label = string([]rune(label)[:botToolLabelRunes-1]) + "…"
-	}
-	return label
-}
-
-// shellLabel names what a shell command runs: its last command after any cd, as one or two words.
-func shellLabel(command string) string {
-	cmdline := firstLine(command)
-	for _, sep := range []string{"&&", ";"} {
-		if i := strings.LastIndex(cmdline, sep); i >= 0 {
-			cmdline = cmdline[i+len(sep):]
-		}
-	}
-	if i := strings.Index(cmdline, "|"); i >= 0 {
-		cmdline = cmdline[:i]
-	}
-	f := strings.Fields(cmdline)
-	for len(f) > 0 && strings.Contains(f[0], "=") { // VAR=value prefixes
-		f = f[1:]
-	}
-	if len(f) == 0 {
-		return "Running a command"
-	}
-	prog := f[0]
-	if i := strings.LastIndex(prog, "/"); i >= 0 {
-		prog = prog[i+1:]
-	}
-	sub := ""
-	if len(f) > 1 && !strings.HasPrefix(f[1], "-") {
-		sub = f[1]
-	}
-	switch {
-	case prog == "pdw" && sub == "call" && len(f) > 2 && strings.HasPrefix(f[2], "skills__"):
-		return "Reading a skill"
-	case prog == "pdw":
-		return "Searching PDW"
-	case prog == "intelligence" && sub == "bot" && len(f) > 2 && f[2] == "reply":
-		return "Posting a reply"
-	case prog == "intelligence" && sub == "bot" && len(f) > 2 && f[2] == "file":
-		return "Working on its files"
-	}
-	return strings.TrimSpace("Running " + prog + " " + sub)
-}
-
-// botPath is a path as the bot knows it: relative to its directory when inside it.
-func botPath(p string) string {
-	for _, marker := range []string{"/work/bot/", "/bots/"} {
-		if i := strings.Index(p, marker); i >= 0 {
-			rest := p[i+len(marker):]
-			if marker == "/bots/" {
-				if j := strings.Index(rest, "/"); j >= 0 {
-					rest = rest[j+1:]
-				} else {
-					continue
-				}
-			}
-			return rest
-		}
-	}
-	return p
 }
 
 // botRef is the bot (and thread) a bot stream follows.
@@ -393,17 +361,38 @@ func readBotHistory(ctx context.Context, v viewer, ref botRef) (h botStreamHisto
 // such bound), oldest first, with their attachments rendered and their cards hydrated.
 func (a *app) readBotMessages(ctx context.Context, r *http.Request, v viewer, thread string, after, before int64, limit int) ([]botStreamMessage, error) {
 	rows, err := v.pool.Query(ctx, `SELECT m.id, m.thread_id::text, m.role, m.origin_class, m.author, m.body, coalesce(m.turn_id::text, ''), coalesce(m.client_message_id, ''), m.created_at,
-			s.from_owner, s.sender, CASE WHEN t.backup_for <> '' THEN t.provider || '/' || t.model ELSE '' END, coalesce(t.backup_for, '')
+			s.from_owner, s.sender, CASE WHEN m.role = 'bot' AND t.backup_for <> '' THEN t.provider || '/' || t.model ELSE '' END, CASE WHEN m.role = 'bot' THEN coalesce(t.backup_for, '') ELSE '' END,
+			CASE m.role WHEN 'user' THEN m.origin_class <> 'owner'
+				WHEN 'bot' THEN t.kind = 'message' AND NOT t.asked_owner AND t.notify_count = 0
+					AND (t.trigger_message_id IS NOT NULL OR t.retry_of_turn_id IS NOT NULL)
+					AND NOT EXISTS (SELECT 1 FROM bot_messages u WHERE u.id = t.trigger_message_id AND u.role = 'user' AND u.origin_class = 'owner')
+					AND NOT EXISTS (SELECT 1 FROM bot_messages u WHERE u.turn_id = t.id AND u.role = 'user' AND u.origin_class = 'owner')
+					AND NOT EXISTS (SELECT 1 FROM bot_turns r JOIN bot_messages u ON u.turn_id = r.id AND u.role = 'user' AND u.origin_class = 'owner' WHERE r.retry_of_turn_id = t.id)
+				ELSE false END IS TRUE,
+			CASE WHEN m.role <> 'user' THEN NULL WHEN t.id IS NULL THEN m.created_at WHEN t.retry_of_turn_id IS NULL THEN coalesce(t.started_at, t.finished_at)
+				ELSE (WITH RECURSIVE tries AS (SELECT x.id, x.retry_of_turn_id, x.started_at FROM bot_turns x WHERE x.id = t.retry_of_turn_id
+					UNION SELECT x.id, x.retry_of_turn_id, x.started_at FROM bot_turns x JOIN tries y ON x.id = y.retry_of_turn_id)
+					SELECT min(started_at) FROM tries) END
 		FROM (SELECT * FROM bot_messages WHERE thread_id = $1 AND id > $2 AND ($3::bigint = 0 OR id < $3) ORDER BY id DESC LIMIT $4) m
 		JOIN bot_message_senders s ON s.message_id = m.id
-		LEFT JOIN bot_turns t ON t.id = m.turn_id AND m.role = 'bot' ORDER BY m.id`, thread, after, before, limit)
+		LEFT JOIN bot_turns t ON t.id = m.turn_id ORDER BY m.id`, thread, after, before, limit)
 	if err != nil {
 		return nil, err
 	}
 	msgs, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (botStreamMessage, error) {
 		var m botStreamMessage
-		if err := r.Scan(&m.ID, &m.ThreadID, &m.Role, &m.OriginClass, &m.Author, &m.Body, &m.TurnID, &m.ClientMessageID, &m.CreatedAt, &m.FromOwner, &m.Sender, &m.BackupModel, &m.BackupFor); err != nil {
+		if err := r.Scan(&m.ID, &m.ThreadID, &m.Role, &m.OriginClass, &m.Author, &m.Body, &m.TurnID, &m.ClientMessageID, &m.CreatedAt, &m.FromOwner, &m.Sender, &m.BackupModel, &m.BackupFor, &m.BetweenBots, &m.WaitedUntil); err != nil {
 			return m, err
+		}
+		if m.BetweenBots && m.Role == "bot" && botSpeaksTo(m.Body, v.acct.Username, botOwnerName) {
+			m.BetweenBots = false
+		}
+		if m.BetweenBots && m.Role == "user" {
+			m.About = botAbout(m.Body)
+		}
+		if m.WaitedUntil != nil {
+			at := m.WaitedUntil.UTC()
+			m.WaitedUntil = &at
 		}
 		m.CreatedAt = m.CreatedAt.UTC()
 		return m, nil
@@ -487,7 +476,11 @@ func botMessageHTML(body string, files map[string]botAttachment) string {
 // readBotTurns is the thread's newest turns, newest first.
 func readBotTurns(ctx context.Context, v viewer, thread string, limit int) ([]botStreamTurn, error) {
 	rows, err := v.pool.Query(ctx, `SELECT t.id::text, t.kind, t.status, t.outcome, t.error, t.summary, coalesce(r.name, ''), t.host, t.agent_id,
-			t.created_at, t.finished_at
+			t.created_at, t.started_at, t.finished_at, t.status = 'failed' AND NOT t.start_failed,
+			t.status = 'failed' AND NOT t.start_failed AND t.kind = 'message' AND NOT t.replied
+				AND NOT EXISTS (SELECT 1 FROM bot_turns x WHERE x.retry_of_turn_id = t.id),
+			ARRAY(SELECT m.id FROM (SELECT id, role, turn_id FROM bot_messages WHERE thread_id = $1 ORDER BY id DESC LIMIT 200) m
+				WHERE m.turn_id = t.id AND m.role = 'user' ORDER BY m.id)
 		FROM bot_turns t LEFT JOIN bot_routines r ON r.id = t.routine_id
 		WHERE t.thread_id = $1 ORDER BY t.created_at DESC, t.id LIMIT $2`, thread, limit)
 	if err != nil {
@@ -495,10 +488,18 @@ func readBotTurns(ctx context.Context, v viewer, thread string, limit int) ([]bo
 	}
 	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (botStreamTurn, error) {
 		var t botStreamTurn
-		if err := r.Scan(&t.ID, &t.Kind, &t.Status, &t.Outcome, &t.Error, &t.Summary, &t.RoutineName, &t.Host, &t.AgentID, &t.CreatedAt, &t.FinishedAt); err != nil {
+		var ran bool
+		if err := r.Scan(&t.ID, &t.Kind, &t.Status, &t.Outcome, &t.Error, &t.Summary, &t.RoutineName, &t.Host, &t.AgentID, &t.CreatedAt, &t.StartedAt, &t.FinishedAt, &ran, &t.CanRetry, &t.MessageIDs); err != nil {
 			return t, err
 		}
 		t.CreatedAt = t.CreatedAt.UTC()
+		if ran {
+			t.Failure = botFailure(t.Error)
+		}
+		if t.StartedAt != nil {
+			at := t.StartedAt.UTC()
+			t.StartedAt = &at
+		}
 		if t.FinishedAt != nil {
 			at := t.FinishedAt.UTC()
 			t.FinishedAt = &at
@@ -522,10 +523,9 @@ func readBotTurns(ctx context.Context, v viewer, thread string, limit int) ([]bo
 //     messages and whenever it changes;
 //   - message: each of the thread's messages (botStreamMessage), oldest first: its newest
 //     botStreamTail, or those after ?after_event_id= or Last-Event-ID;
-//   - blocks: the running turn's agent's transcript as rendered blocks (runStreamBlocks), from the
-//     turn's first entry (at most its last runStreamTail), then its tail whenever it changes;
-//   - activity: the running turn's live reply and latest tool calls (botStreamActivity) whenever
-//     they change, and an empty one when the turn ends;
+//   - activity: the running turn's live reply and what its agent is doing, in plain words
+//     (botStreamActivity), whenever they change, and an empty one when the turn ends. The agent's
+//     transcript, prompt and commands included, is on its own page (agentUrl), never here;
 //   - cards: a message's MCP App cards captured after it was sent (botStreamMessageCards); with
 //     ?cards=all, also those of recent messages it does not resend, for a page that was away;
 //   - ready, once the above have been sent; then the same events as things change.
@@ -617,7 +617,7 @@ func (a *app) botPageStream(v viewer) http.HandlerFunc {
 					return
 				}
 			case <-s.wake:
-				if err := s.flushBlocks(); err != nil {
+				if err := s.sendActivity(); err != nil {
 					s.fail(err)
 					return
 				}
@@ -666,7 +666,7 @@ type botPageStreamer struct {
 	flusher http.Flusher
 	ctx     context.Context
 	ref     botRef
-	cursor  *streamCursor // eventID: the last message sent; agents: the followed agent's transcript
+	cursor  *streamCursor // eventID: the last message sent
 
 	state    botStreamState
 	sent     bool // state was sent
@@ -762,7 +762,7 @@ func (s *botPageStreamer) refresh(first bool) error {
 	if err := s.follow(); err != nil {
 		return err
 	}
-	return s.flushBlocks()
+	return s.sendActivity()
 }
 
 func cardFingerprint(cards []botStreamCard) string {
@@ -815,7 +815,8 @@ func (s *botPageStreamer) refreshCards(first bool) error {
 
 func sameBotTurn(a, b botStreamTurn) bool {
 	return a.ID == b.ID && a.Status == b.Status && a.Outcome == b.Outcome && a.Error == b.Error && a.AgentID == b.AgentID &&
-		a.Summary == b.Summary && (a.FinishedAt == nil) == (b.FinishedAt == nil)
+		a.Summary == b.Summary && (a.FinishedAt == nil) == (b.FinishedAt == nil) && (a.StartedAt == nil) == (b.StartedAt == nil) &&
+		a.CanRetry == b.CanRetry && slices.Equal(a.MessageIDs, b.MessageIDs)
 }
 
 func sameBotStreamState(a, b botStreamState) bool {
@@ -901,41 +902,24 @@ func (s *botPageStreamer) clearActivity() error {
 		return nil
 	}
 	s.activity = nil
-	return s.send("activity", "", botStreamActivity{Tools: []botStreamTool{}})
+	return s.send("activity", "", botStreamActivity{Steps: []botStreamStep{}})
 }
 
 // sendActivity sends the followed agent's activity when it changed.
 func (s *botPageStreamer) sendActivity() error {
+	if s.agent == "" {
+		return nil
+	}
 	act, err := readBotActivity(s.ctx, s.v, s.host, s.agent, s.floor, s.turn)
 	if err != nil {
 		return err
 	}
-	if act.Text == "" && len(act.Tools) == 0 {
+	if act.Text == "" && len(act.Steps) == 0 {
 		return s.clearActivity()
 	}
-	if s.activity != nil && s.activity.TurnID == act.TurnID && s.activity.Text == act.Text && slices.Equal(s.activity.Tools, act.Tools) {
+	if s.activity != nil && s.activity.TurnID == act.TurnID && s.activity.Text == act.Text && s.activity.Doing == act.Doing && slices.Equal(s.activity.Steps, act.Steps) {
 		return nil
 	}
 	s.activity = &act
 	return s.send("activity", "", act)
-}
-
-// flushBlocks sends the followed agent's new transcript blocks, and its activity.
-func (s *botPageStreamer) flushBlocks() error {
-	if s.agent == "" {
-		return nil
-	}
-	if err := s.sendActivity(); err != nil {
-		return err
-	}
-	out, pos, ok, err := agentStreamBlocks(s.ctx, s.a.cfg.Now(), s.v, s.host, s.agent, s.cursor.agents[s.agent], s.floor)
-	if err != nil || pos == nil {
-		return err
-	}
-	clear(s.cursor.agents) // only the running agent's place is worth keeping
-	s.cursor.agents[s.agent] = pos
-	if !ok {
-		return nil
-	}
-	return s.send("blocks", s.cursor.encode(), out)
 }

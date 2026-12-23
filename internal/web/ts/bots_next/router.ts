@@ -1,7 +1,7 @@
 // The app's addresses, and moving between them without loading a page:
 //
 //   /bots                         the roster (?new=1: with the New bot form)
-//   /bots/{bot}                   a bot's main thread (?thread= another), {bot} its slug, or its
+//   /bots/{bot}                   a bot's main thread (?thread= another, ?message= at one message), {bot} its slug, or its
 //                                 id once archived; #goals, #pages, ... with its workspace open
 //   /bots/{bot}/pages/{name}      one of its living pages
 
@@ -12,12 +12,13 @@ export type Tab = (typeof TABS)[number];
 export interface Route {
   bot: string; // "" on the roster
   thread: string; // "" for the bot's main thread
+  message: number; // the message of the thread to open at; 0 for where the chat opens by itself
   page: string; // a living page's name
   tab: Tab | "";
   creating: boolean;
 }
 
-export const ROSTER: Route = { bot: "", thread: "", page: "", tab: "", creating: false };
+export const ROSTER: Route = { bot: "", thread: "", message: 0, page: "", tab: "", creating: false };
 
 export function parseRoute(url: Pick<URL, "pathname" | "search" | "hash">): Route {
   const parts = url.pathname.slice(BASE.length).split("/").filter(Boolean).map(decode);
@@ -27,6 +28,7 @@ export function parseRoute(url: Pick<URL, "pathname" | "search" | "hash">): Rout
   return {
     bot,
     thread: bot ? (q.get("thread") ?? "").toLowerCase() : "",
+    message: bot && /^[1-9]\d{0,14}$/.test(q.get("message") ?? "") ? Number(q.get("message")) : 0,
     page: parts[1] === "pages" ? (parts[2] ?? "") : "",
     tab: bot && (TABS as readonly string[]).includes(tab) ? (tab as Tab) : "",
     creating: !bot && q.get("new") === "1",
@@ -45,12 +47,13 @@ export function routeURL(r: Partial<Route>): string {
   let path = BASE;
   if (r.bot) path += `/${encodeURIComponent(r.bot)}`;
   if (r.bot && r.page) path += `/pages/${encodeURIComponent(r.page)}`;
-  const q = r.thread ? `?thread=${encodeURIComponent(r.thread)}` : r.creating && !r.bot ? "?new=1" : "";
+  const query = [r.thread && `thread=${encodeURIComponent(r.thread)}`, r.bot && r.message && `message=${r.message}`, r.creating && !r.bot && "new=1"].filter(Boolean);
+  const q = query.length ? `?${query.join("&")}` : "";
   return path + q + (r.bot && r.tab ? `#${r.tab}` : "");
 }
 
 export function sameRoute(a: Route, b: Route): boolean {
-  return a.bot === b.bot && a.thread === b.thread && a.page === b.page && a.tab === b.tab && a.creating === b.creating;
+  return a.bot === b.bot && a.thread === b.thread && a.message === b.message && a.page === b.page && a.tab === b.tab && a.creating === b.creating;
 }
 
 /** Router keeps the current route in step with the browser's history; popped: the browser went back (or forward) to it. */

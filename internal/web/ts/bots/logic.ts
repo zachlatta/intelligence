@@ -294,13 +294,12 @@ export function inboxTime(then: Date, now: Date = new Date()): string {
   return then.getFullYear() === now.getFullYear() ? date : `${date}, ${then.getFullYear()}`;
 }
 
-/** toolSummary is the one quiet line a turn's tool steps fold behind: the newest while it runs, else how many ran. */
-export function toolSummary(tools: { label: string; status: string }[]): string {
-  const last = tools[tools.length - 1];
-  if (!last) return "";
-  if (tools.length === 1) return last.label;
-  if (last.status === "running" || last.status === "") return `${last.label} · ${tools.length} steps`;
-  return `Ran ${tools.length} steps · ${last.label}`;
+/** elapsed is how long ms is, as a reader says it: "12s", "3m", "1h 5m". */
+export function elapsed(ms: number): string {
+  const s = Math.floor(ms / 1000);
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  return m < 60 ? `${m}m` : m % 60 ? `${Math.floor(m / 60)}h ${m % 60}m` : `${m / 60}h`;
 }
 
 /** streamURL is the bot's stream for a thread, after the newest message the page already shows. */

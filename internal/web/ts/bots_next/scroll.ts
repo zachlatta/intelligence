@@ -19,8 +19,8 @@ const ACTIVITY = ["wheel", "touchstart", "touchmove", "pointerdown", "pointermov
 export interface ScrollerOptions {
   /** atEnd changed. */
   end?: (atEnd: boolean) => void;
-  /** moved: the reader scrolled, or was put somewhere. */
-  moved?: () => void;
+  /** moved: the reader scrolled (byReader), or was put somewhere. */
+  moved?: (byReader?: boolean) => void;
 }
 
 /** Scroller keeps one chat's place. Its items are box's [data-key] descendants, in order. */
@@ -30,6 +30,7 @@ export class Scroller {
   // within a tall item, the block being read and its top: what is above it there may grow as well
   private inner: { el: Element; top: number } | null = null;
   private aim: { key: string; until: number } | null = null; // openAt's message, until the reader moves
+  private kept = false; // place is a row held by keep
   private lastTop = 0;
   private lastHeight = 0;
   private lastActive = Date.now();
@@ -61,6 +62,21 @@ export class Scroller {
     const off = this.topOf(el) - (inner ?? this.place).top;
     if (Math.abs(off) >= 1) this.moveTo(this.box.scrollTop + off);
     this.remember();
+    if (!this.kept) return;
+    this.kept = false;
+    if (this.box.scrollHeight - this.box.clientHeight - this.box.scrollTop <= 2) this.setEnd(true);
+  }
+
+  /** keep holds row key where it is (at the top, when scrolled past) while what follows it is about to open or close; settle then does. */
+  keep(key: string): void {
+    this.catchUp();
+    const el = this.item(key);
+    if (!el) return;
+    this.aim = null;
+    this.setEnd(false);
+    this.place = { key, top: Math.max(0, this.topOf(el)) };
+    this.inner = null;
+    this.kept = true;
   }
 
   /** arrived is settle for a new message: a reader who has gone away finds it at the end, or where unread, its first new one, starts. */
@@ -140,7 +156,8 @@ export class Scroller {
   private readonly onScroll = (): void => {
     const top = this.box.scrollTop;
     // moved, and not by a change of the page
-    if (top !== this.lastTop && this.box.scrollHeight === this.lastHeight) this.active();
+    const byReader = top !== this.lastTop && this.box.scrollHeight === this.lastHeight;
+    if (byReader) this.active();
     const left = this.box.scrollHeight - this.box.clientHeight - top;
     // any move up lets go of the end, however small: it means they are reading
     if (top < this.lastTop - 1 && left > 2) this.setEnd(false);
@@ -148,7 +165,7 @@ export class Scroller {
     this.lastTop = top;
     this.lastHeight = this.box.scrollHeight;
     this.remember();
-    this.opts.moved?.();
+    this.opts.moved?.(byReader);
   };
 
   /** catchUp takes in a scroll the browser has made and not yet told of, so settle does not undo it. */
@@ -223,7 +240,8 @@ export class Scroller {
   private message(id: number, exact = false): HTMLElement | null {
     for (const el of this.box.querySelectorAll<HTMLElement>("[data-key][data-message-id]")) {
       const at = Number(el.dataset.messageId);
-      if (at === id || (at > id && !exact)) return el;
+      const from = Number(el.dataset.fromId ?? at); // a closed fold's first
+      if ((from <= id && id <= at) || (at > id && !exact)) return el;
     }
     return null;
   }

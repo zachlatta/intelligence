@@ -9,15 +9,14 @@ import type {
   BotStreamMessage,
   BotStreamStart,
   BotStreamState,
-  BotStreamTool,
+  BotStreamStep,
   BotStreamTurn,
-  RunStreamBlock,
 } from "../api/types.gen";
 
-/** A reply a turn posted: the text its live bubble showed then (not to be shown again) and its tool steps. */
+/** A reply a turn posted: the text its live bubble showed then (not to be shown again) and what it did on the way. */
 interface Posted {
   text: string;
-  tools: BotStreamTool[];
+  steps: BotStreamStep[];
 }
 
 export interface ThreadState {
@@ -29,7 +28,6 @@ export interface ThreadState {
   bot: BotStreamState | null; // what the bot is doing in this thread, and which of its threads are at work
   live: Record<string, BotStreamActivity>; // by turn
   posted: Record<string, Posted>; // by turn
-  transcript: { agentId: string; blocks: RunStreamBlock[] };
   firstId: number; // the thread's very first message: older ones than messages[0] exist when it is before that
   unreadId: number; // the first message not read yet, as the server last said; 0: none
   older: "" | "loading" | "failed"; // the messages before messages[0]
@@ -42,10 +40,11 @@ export interface OpenAt {
   id: number;
   jump: boolean;
   n: number;
+  linked?: boolean; // by a link to that message: it is not a new one, so no line
 }
 
 export function emptyThread(): ThreadState {
-  return { ready: false, messages: [], turns: [], starts: [], bot: null, live: {}, posted: {}, transcript: { agentId: "", blocks: [] },
+  return { ready: false, messages: [], turns: [], starts: [], bot: null, live: {}, posted: {},
     firstId: 0, unreadId: 0, older: "", pagedBefore: 0, open: { id: 0, jump: false, n: 0 } };
 }
 
@@ -80,8 +79,8 @@ export function withOlder(t: ThreadState, before: number, messages: BotStreamMes
 }
 
 /** openAt marks message id as the first new one, and goes to it if jump. */
-export function openAt(t: ThreadState, id: number, jump: boolean): ThreadState {
-  return { ...t, open: { id, jump, n: t.open.n + 1 } };
+export function openAt(t: ThreadState, id: number, jump: boolean, linked = false): ThreadState {
+  return { ...t, open: { id, jump, n: t.open.n + 1, linked } };
 }
 
 function withMessage(t: ThreadState, m: BotStreamMessage): ThreadState {
@@ -94,10 +93,28 @@ function withMessage(t: ThreadState, m: BotStreamMessage): ThreadState {
   if (m.role === "bot" && m.turnId) {
     // what its live bubble was showing becomes this reply; its steps stay above it
     const was = t.live[m.turnId];
-    next.posted = { ...t.posted, [m.turnId]: { text: was?.text ?? t.posted[m.turnId]?.text ?? "", tools: was?.tools ?? t.posted[m.turnId]?.tools ?? [] } };
+    next.posted = { ...t.posted, [m.turnId]: { text: was?.text ?? t.posted[m.turnId]?.text ?? "", steps: was?.steps ?? t.posted[m.turnId]?.steps ?? [] } };
     next.live = without(t.live, m.turnId);
   }
   return next;
+}
+
+/**
+ * withTurns has each message go with the turn that has it now (a retry takes a failed turn's), and
+ * notes when one that waited for its turn stopped waiting.
+ */
+function withTurns(messages: BotStreamMessage[], turns: BotStreamTurn[]): BotStreamMessage[] {
+  const by = new Map(turns.flatMap((x) => (x.messageIds ?? []).map((id) => [id, x] as const)));
+  let changed = false;
+  const next = messages.map((m) => {
+    const turn = by.get(m.id);
+    if (!turn) return m;
+    const waitedUntil = m.waitedUntil ?? turn.startedAt ?? (ENDED.has(turn.status) ? turn.finishedAt : null) ?? null;
+    if (m.turnId === turn.id && waitedUntil === (m.waitedUntil ?? null)) return m;
+    changed = true;
+    return { ...m, turnId: turn.id, waitedUntil };
+  });
+  return changed ? next : messages;
 }
 
 /** withoutEnded drops what turns that ended while the stream was away had been writing. */
@@ -124,8 +141,7 @@ export function applyEvent<K extends keyof BotSSEEventMap>(t: ThreadState, threa
       const turns = (data as BotSSEEventMap["turns"]).turns;
       // a turn's end arrives just before its reply: its live bubble waits for that, or for the
       // empty activity that follows, so the reply takes its place without a gap
-      const running = turns.some((x) => RUNNING.has(x.status));
-      return { ...t, turns, transcript: running ? t.transcript : { agentId: "", blocks: [] } };
+      return { ...t, turns, messages: withTurns(t.messages, turns) };
     }
     case "starts":
       return { ...t, starts: (data as BotSSEEventMap["starts"]).starts };
@@ -146,14 +162,8 @@ export function applyEvent<K extends keyof BotSSEEventMap>(t: ThreadState, threa
       const a = data as BotSSEEventMap["activity"];
       if (!a.turnId) return Object.keys(t.live).length ? { ...t, live: {} } : t;
       const posted = t.posted[a.turnId];
-      if (posted && posted.text === a.text) return t; // the reply it posted, still in its transcript
+      if (posted && (!a.text || posted.text === a.text)) return t; // the reply it posted, still in its transcript, or what it does after
       return { ...t, live: { ...t.live, [a.turnId]: a } };
-    }
-    case "blocks": {
-      const b = data as BotSSEEventMap["blocks"];
-      const fresh = b.reset || b.agentId !== t.transcript.agentId;
-      const kept = fresh ? [] : t.transcript.blocks.filter((x) => x.seq < b.from);
-      return { ...t, transcript: { agentId: b.agentId, blocks: [...kept, ...b.blocks] } };
     }
   }
   return t;
@@ -211,11 +221,31 @@ export interface OutMessage {
 
 /** ChatItem is one row of a chat, with the key that keeps its place on the page. */
 export type ChatItem =
-  | { kind: "message"; key: string; message: BotStreamMessage; tools: BotStreamTool[]; agentUrl: string; start?: BotStreamStart }
+  | { kind: "message"; key: string; message: BotStreamMessage; steps: BotStreamStep[]; agentUrl: string; startedAt?: string; start?: BotStreamStart; next?: boolean }
   | { kind: "out"; key: string; out: OutMessage }
-  | { kind: "live"; key: string; turn: BotStreamTurn; activity: BotStreamActivity | null }
+  | { kind: "live"; key: string; turn: BotStreamTurn; activity: BotStreamActivity | null; to: string }
   | { kind: "failed"; key: string; turn: BotStreamTurn }
-  | { kind: "start"; key: string; start: BotStreamStart };
+  | { kind: "start"; key: string; start: BotStreamStart }
+  | FoldItem;
+
+/** FoldItem is talk between bots or agents, with none of the owner's words between, as one line; its rows show once it is opened. */
+export interface FoldItem {
+  kind: "fold";
+  key: string;
+  items: ChatItem[];
+  who: string; // who talked
+  about: string; // what its last message to the bot is about
+  count: number; // its messages
+  failed: number; // those not answered
+  from: number; // its first message, and its last
+  to: number;
+}
+
+/** isOpen: a fold the reader opened, at any of its messages (ids), stays open when it grows or joins the next one. */
+export function isOpen(f: FoldItem, ids: ReadonlySet<number>): boolean {
+  for (const id of ids) if (f.from <= id && id <= f.to) return true;
+  return false;
+}
 
 /** startText is what a chat says of a turn that could not start; at, when given, is a time to show between before and after. */
 export function startText(s: BotStreamStart): { before: string; at: string; after: string } {
@@ -230,17 +260,94 @@ export function startText(s: BotStreamStart): { before: string; at: string; afte
   return { before, at: "", after: "" };
 }
 
+const time = (iso: string | null | undefined): number => (iso ? Date.parse(iso) : NaN);
+
+/**
+ * inOrder is the messages as they are read: a message that waited for its turn comes after what the
+ * bot posted meanwhile, so each is right above its own reply. waiting are those that wait still.
+ */
+function inOrder(messages: BotStreamMessage[], turns: Map<string, BotStreamTurn>): { read: BotStreamMessage[]; waiting: BotStreamMessage[] } {
+  const waiting: BotStreamMessage[] = [];
+  const held: { m: BotStreamMessage; until: number }[] = [];
+  const read: BotStreamMessage[] = [];
+  // those are held only over what was posted while they waited
+  const release = (at: number, turn = "none"): void => {
+    while (held[0] && (at > held[0].until || at < time(held[0].m.createdAt) || held[0].m.turnId === turn)) read.push((held.shift() as { m: BotStreamMessage }).m);
+  };
+  for (const m of messages) {
+    release(time(m.createdAt), (m.role !== "user" && m.turnId) || undefined);
+    if (m.role !== "user") {
+      read.push(m);
+      continue;
+    }
+    const turn = turns.get(m.turnId);
+    const until = time(m.waitedUntil);
+    if (Number.isNaN(until) && turn && !ENDED.has(turn.status) && !turn.startedAt) waiting.push(m);
+    else if (until > time(m.createdAt)) held.push({ m, until });
+    else {
+      // not before one posted earlier
+      if (held.length) held.push({ m, until: held[held.length - 1]?.until ?? 0 });
+      else read.push(m);
+    }
+  }
+  read.push(...held.map((h) => h.m));
+  return { read, waiting };
+}
+
+/** names is a few names as a reader says them: "Scout, Helper and Chief". */
+function names(all: string[]): string {
+  const list = [...new Set(all.filter(Boolean))];
+  return list.length < 2 ? (list[0] ?? "") : `${list.slice(0, -1).join(", ")} and ${list[list.length - 1]}`;
+}
+
+/**
+ * folded puts each run of talk between bots in one FoldItem. What the owner may have to see is
+ * never in one: a message with a card, the first unread one, and the one the chat was opened at
+ * (the server marks no question or notice to them as betweenBots). Its key stays as it grows: at
+ * its end with what arrives, and at its start with older messages (from before pagedBefore).
+ */
+function folded(t: ThreadState, items: ChatItem[]): ChatItem[] {
+  const shown = new Set([t.unreadId, t.open.id]);
+  const out: ChatItem[] = [];
+  let run: ChatItem[] = [];
+  const close = (): void => {
+    const messages = run.flatMap((i) => (i.kind === "message" ? [i.message] : []));
+    if (messages.length) {
+      const ids = messages.map((m) => m.id);
+      const recent = ids.filter((id) => id >= t.pagedBefore);
+      const asked = messages.filter((m) => m.role === "user");
+      out.push({
+        kind: "fold", key: `fold-${recent.length ? Math.min(...recent) : Math.max(...ids)}`, items: run,
+        who: names((asked.length ? asked : messages).map((m) => m.sender)),
+        about: asked.findLast((m) => m.about)?.about ?? "",
+        count: messages.length, failed: run.filter((i) => i.kind === "failed" || (i.kind === "message" && i.start && !i.start.retrying)).length,
+        from: Math.min(...ids), to: Math.max(...ids),
+      });
+    }
+    run = [];
+  };
+  for (const i of items) {
+    const fold = i.kind === "message" ? i.message.betweenBots && !i.message.cards?.length && !shown.has(i.message.id) : i.kind === "failed" && run.length > 0;
+    if (!fold) close();
+    (fold ? run : out).push(i);
+  }
+  close();
+  return out;
+}
+
 /**
  * chatItems lays the thread out: its messages; a note after a turn that failed without a reply;
- * what is still being sent; then each live turn's reply. A turn that could not start is said with
- * the last message it had, or, for a routine's or goal's that had none, in a row at its time. A
- * message keeps the key it was sent under, and a turn's reply the key its live bubble had, so each
- * is replaced in place. Older messages loaded on top (withOlder) go by their own ids, so they
- * change no key below them.
+ * then each live turn's reply; then what waits for its turn, and what is still being sent. A turn
+ * that could not start is said with the last message it had, or, for a routine's or goal's that had
+ * none, in a row at its time. A message keeps the key it was sent under, and a turn's reply the key
+ * its live reply had, so each is replaced in place. Older messages loaded on top (withOlder) go by
+ * their own ids, so they change no key below them. Talk between bots is folded.
  */
 export function chatItems(t: ThreadState, outbox: OutMessage[]): ChatItem[] {
-  const items: ChatItem[] = [];
+  let items: ChatItem[] = [];
   const turns = new Map(t.turns.map((x) => [x.id, x]));
+  const { read, waiting } = inOrder(t.messages, turns);
+  const ordered = [...read, ...waiting];
   const replies = new Map<string, number>();
   const replyKey = (turn: string): string => {
     const n = replies.get(turn) ?? 0;
@@ -249,13 +356,18 @@ export function chatItems(t: ThreadState, outbox: OutMessage[]): ChatItem[] {
   const arrived = new Set<string>();
   const lastOfTurn = new Map<string, number>();
   const asked = new Map<string, number>(); // each turn's last message to the bot
-  t.messages.forEach((m, i) => {
+  const askers = new Map<string, BotStreamMessage[]>();
+  for (const m of ordered) {
     if (m.clientMessageId) arrived.add(m.clientMessageId);
-    if (m.turnId) lastOfTurn.set(m.turnId, i);
-    if (m.turnId && m.role === "user") asked.set(m.turnId, i);
-  });
+    if (!m.turnId) continue;
+    lastOfTurn.set(m.turnId, m.id);
+    if (m.role !== "user") continue;
+    asked.set(m.turnId, m.id);
+    askers.set(m.turnId, [...(askers.get(m.turnId) ?? []), m]);
+  }
   const replied = new Set(t.messages.filter((m) => m.role !== "user" && m.turnId).map((m) => m.turnId));
   const starts = new Map(t.starts.map((s) => [s.turnId, s]));
+  const working = t.turns.some((x) => RUNNING.has(x.status));
   const notices = t.starts.filter((s) => s.kind !== "message" && !asked.has(s.turnId))
     .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
   // one from before what is here comes with the messages around it
@@ -267,23 +379,33 @@ export function chatItems(t: ThreadState, outbox: OutMessage[]): ChatItem[] {
       items.push({ kind: "start", key: `start-${s.turnId}`, start: s });
     }
   };
-  t.messages.forEach((m, i) => {
-    noticesBefore(Date.parse(m.createdAt));
+  const lay = (m: BotStreamMessage): void => {
     const reply = m.role === "bot" && m.turnId !== "" && m.id >= t.pagedBefore;
     const first = reply && !replies.has(m.turnId);
     const key = reply ? replyKey(m.turnId) : m.clientMessageId ? `c-${m.clientMessageId}` : `m-${m.id}`;
     if (reply) replies.set(m.turnId, (replies.get(m.turnId) ?? 0) + 1);
-    items.push({ kind: "message", key, message: m, tools: first ? (t.posted[m.turnId]?.tools ?? []) : [], agentUrl: m.role === "bot" ? (turns.get(m.turnId)?.agentUrl ?? "") : "",
-      ...(asked.get(m.turnId) === i && starts.has(m.turnId) && { start: starts.get(m.turnId) }) });
     const turn = turns.get(m.turnId);
-    if (turn?.status === "failed" && !starts.has(turn.id) && !replied.has(turn.id) && lastOfTurn.get(turn.id) === i) items.push({ kind: "failed", key: `failed-${turn.id}`, turn });
-  });
+    const start = asked.get(m.turnId) === m.id ? starts.get(m.turnId) : undefined;
+    items.push({ kind: "message", key, message: m, steps: first ? (t.posted[m.turnId]?.steps ?? []) : [], agentUrl: m.role === "bot" ? (turn?.agentUrl ?? "") : "",
+      ...(first && turn?.startedAt && { startedAt: turn.startedAt }), ...(start && { start }), ...(m.role === "user" && working && turn?.status === "queued" && !start && { next: true }) });
+    if (turn?.status === "failed" && !starts.has(turn.id) && !replied.has(turn.id) && lastOfTurn.get(turn.id) === m.id) items.push({ kind: "failed", key: `failed-${turn.id}`, turn });
+  };
+  for (const m of read) {
+    noticesBefore(Date.parse(m.createdAt));
+    lay(m);
+  }
   noticesBefore(Infinity);
-  for (const o of outbox) if (!arrived.has(o.clientId)) items.push({ kind: "out", key: `c-${o.clientId}`, out: o });
+  const past = items;
+  items = [];
+  const live: ChatItem[] = [];
   for (const turn of t.turns.filter((x) => RUNNING.has(x.status) || t.live[x.id]).reverse()) {
     const activity = t.live[turn.id] ?? null;
     if (!activity && t.posted[turn.id]) continue; // it has replied, and is only finishing
-    items.push({ kind: "live", key: replyKey(turn.id), turn, activity });
+    const from = askers.get(turn.id) ?? [];
+    live.push({ kind: "live", key: replyKey(turn.id), turn, activity, to: from.every((m) => m.betweenBots) ? names(from.map((m) => m.sender)) : "" });
   }
-  return items;
+  for (const m of waiting) lay(m);
+  const all = live.length ? [...folded(t, past), ...live, ...folded(t, items)] : folded(t, [...past, ...items]);
+  for (const o of outbox) if (!arrived.has(o.clientId)) all.push({ kind: "out", key: `c-${o.clientId}`, out: o });
+  return all;
 }

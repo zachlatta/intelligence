@@ -1,5 +1,13 @@
 [
   {
+    "id": "bots-chat-folds-and-status",
+    "released": "2026-12-22",
+    "title": "A bot's chat shows your conversation, and what the bot is doing in plain words",
+    "summary": "In a bot's chat (/bots), messages between bots and agents now fold into one line that says who, about what and how many; tap it to read them in place. Anything that asks you something stays in view. While a bot works, one line says what it is doing and for how long, and a tap shows the steps before it. A message you send meanwhile waits below the reply, marked Next. If a turn fails, the chat says why in one sentence, with a Retry button that answers your message again.",
+    "media": "bots-chat-folds-and-status.png",
+    "mediaAlt": "A bot's chat on a local instance with throwaway data: a folded line, Scout, The second spot is free on Saturday, 4 messages; under a question about a garden, the line Comparing the seed list with last year first, 9s, opened to show four plain steps; and a second message below it marked Next, after this reply."
+  },
+  {
     "id": "bot-preferred-model",
     "released": "2026-12-22",
     "title": "Bots keep their model, and can have a backup",

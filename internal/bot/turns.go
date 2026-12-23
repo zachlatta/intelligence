@@ -70,7 +70,7 @@ type Turn struct {
 	StartRetryAt   *time.Time `json:"startRetryAt,omitempty"`
 	StartFailed    bool       `json:"startFailed,omitempty"`
 	StartUncertain bool       `json:"startUncertain,omitempty"`
-	// RetryOfTurnID is set on an automatic retry queued after a provider/API error; ExcludeModel is
+	// RetryOfTurnID is set on a retry queued after a provider/API error, or by the owner; ExcludeModel is
 	// the failed provider/model route avoided when the bot uses a model group.
 	RetryOfTurnID *string `json:"retryOfTurnId,omitempty"`
 	ExcludeModel  string  `json:"excludeModel,omitempty"`

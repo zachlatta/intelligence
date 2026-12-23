@@ -69,7 +69,7 @@ const WOKEN_MS = 30_000;
 /** An older page that has not come by then failed. */
 const OLDER_MS = 20_000;
 
-const CHAT_EVENTS = ["bot", "turns", "starts", "history", "message", "cards", "blocks", "activity", "ready"] as const;
+const CHAT_EVENTS = ["bot", "turns", "starts", "history", "message", "cards", "activity", "ready"] as const;
 
 export interface EngineDeps {
   boot: BotsNextBoot;
@@ -105,6 +105,7 @@ interface Chat {
   held: boolean; // opening is all here but for the older messages it opens at
   catching: boolean; // the connection has not said ready yet
   entry: "link" | "back" | ""; // how the reader came, until it is ready
+  linked: number; // the message a link names, until the chat is there
   awayId: number; // the first message that came while the page was away
 }
 
@@ -120,6 +121,7 @@ export class Engine {
   private readonly bots: Set<string>; // the signed-in account's, when the page loaded
   private roster: Live | null = null;
   private chat: Chat | null = null;
+  private linkedTo = 0; // the message the address names, once gone to
   private awayUntil = 0;
   private readonly paging = new Map<string, Promise<void>>(); // older messages being loaded, by thread
   private resumeFrom = 0; // where the chat's stream resumes, when before its last message
@@ -206,7 +208,7 @@ export class Engine {
     const here = this.chat;
     this.router.go(to);
     // the chat was open already: it still goes to what is new
-    if (here && here === this.chat && bot && here.threadId === (to.thread || bot.defaultThreadId)) {
+    if (here && here === this.chat && bot && !to.message && here.threadId === (to.thread || bot.defaultThreadId)) {
       const t = this.threadOf(here.threadId);
       if (here.awayId) this.publish(here.threadId, openAt(t, here.awayId, true));
       else if (!here.entry) {
@@ -276,20 +278,28 @@ export class Engine {
         threads: s.threads[threadId] ? s.threads : { ...s.threads, [threadId]: emptyThread() },
       });
     }
-    this.follow(bot.id, threadId, popped ? "back" : "link");
+    this.follow(bot.id, threadId, popped ? "back" : "link", popped ? 0 : route.message);
     this.markRead(); // a living page that covered the chat may have closed
   }
 
   /** follow keeps the shown thread's stream open, and only that one: the rest catch up when shown. */
-  private follow(botId: string, threadId: string, entry: Chat["entry"] = ""): void {
-    if ((this.chat?.threadId ?? "") === threadId) return;
+  private follow(botId: string, threadId: string, entry: Chat["entry"] = "", linked = 0): void {
+    if ((this.chat?.threadId ?? "") === threadId) {
+      if (this.chat && linked && linked !== this.linkedTo) {
+        this.linkedTo = linked;
+        this.chat.linked = linked;
+        if (!this.chat.catching) this.reach(this.chat, this.threadOf(threadId), linked);
+      }
+      return;
+    }
+    this.linkedTo = linked;
     this.chat?.live.close();
     this.chat = null;
     this.resumeFrom = 0;
     this.places.save();
     if (!threadId) return;
     this.unread.add(botId);
-    const chat: Chat = { botId, threadId, live: { reopen: () => {}, close: () => {} }, opening: null, held: false, catching: true, entry, awayId: 0 };
+    const chat: Chat = { botId, threadId, live: { reopen: () => {}, close: () => {} }, opening: null, held: false, catching: true, entry, linked, awayId: 0 };
     this.chat = chat;
     chat.live = openLive<BotSSEEventMap>({
       url: () => this.streamURL(botId, threadId),
@@ -328,15 +338,8 @@ export class Engine {
       if (reach && reach < (next.messages[0]?.id ?? 0) && hasOlder(next)) {
         // it opens at a message older than these: with it, unless it shows already
         chat.held = !was.ready;
-        const entry = chat.entry;
         this.publish(threadId, next);
-        void this.loadOlder(botId, threadId, reach).then(() => {
-          if (this.chat !== chat) return;
-          chat.held = false;
-          chat.entry = entry;
-          this.publish(threadId, this.opened(chat, this.threadOf(threadId)));
-          this.markRead();
-        });
+        this.reach(chat, next, reach);
         return;
       }
       next = this.opened(chat, next);
@@ -353,6 +356,21 @@ export class Engine {
         this.markRead();
       }
     }
+  }
+
+  /** reach opens the chat at message id once it and what follows it are here. */
+  private reach(chat: Chat, t: ThreadState, id: number): void {
+    const { entry } = chat;
+    const older = id < (t.messages[0]?.id ?? 0) ? this.loadOlder(chat.botId, chat.threadId, id) : null;
+    const there = (): void => {
+      if (this.chat !== chat) return;
+      chat.held = false;
+      chat.entry = entry;
+      this.publish(chat.threadId, this.opened(chat, this.threadOf(chat.threadId)));
+      this.markRead();
+    };
+    if (older) void older.then(there);
+    else there();
   }
 
   /** threadOf is the thread as it is now, also while its first messages are still coming. */
@@ -378,6 +396,7 @@ export class Engine {
 
   /** openingAt is the message the chat opens at: the first unread one, else where the reader was; 0 for its end. */
   private openingAt(chat: Chat, t: ThreadState): number {
+    if (chat.linked) return chat.linked;
     const place = this.places.get(chat.threadId);
     const was = place.end ? 0 : (place.id ?? 0);
     if (!chat.entry) return this.woken() ? t.unreadId : 0;
@@ -394,8 +413,12 @@ export class Engine {
    * of the chat, keeps their place; a chat being read is left alone.
    */
   private opened(chat: Chat, t: ThreadState, away = this.woken()): ThreadState {
-    const { entry } = chat;
-    if (!chat.catching) chat.entry = "";
+    const { entry, linked } = chat;
+    if (!chat.catching) {
+      chat.entry = "";
+      chat.linked = 0;
+    }
+    if (linked) return openAt(t, linked, true, true);
     if (!entry && !away) return t;
     if (!t.unreadId) return entry && t.open.id ? openAt(t, 0, false) : t;
     if (!entry) {
@@ -416,14 +439,16 @@ export class Engine {
     let more = false;
     const run = olderPage(botId, threadId, before, through).then(
       ({ messages, firstId }) => {
+        this.paging.delete(threadId); // showing these may ask for the next
         more = through > 0 && messages.length > 0;
         this.publish(threadId, { ...withOlder(this.threadOf(threadId), before, messages, messages.length || through ? firstId : before), older: "" });
       },
       () => {
+        this.paging.delete(threadId);
         this.publish(threadId, { ...this.threadOf(threadId), older: "failed" });
         void this.checkSignedIn();
       },
-    ).finally(() => this.paging.delete(threadId));
+    );
     this.paging.set(threadId, run);
     return run.then(() => (more ? this.loadOlder(botId, threadId, through) : undefined));
   }
