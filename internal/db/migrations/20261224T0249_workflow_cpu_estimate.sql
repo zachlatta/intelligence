@@ -24,6 +24,7 @@ GROUP BY r.account_id, r.workflow_id;
 
 COMMENT ON VIEW workflow_cpu_estimate IS 'Each workflow''s measured CPU: the p95, across its runs that succeeded in the last 14 days, of the cores a run''s agents used together on average';
 
--- A server from before this migration reads this view for every queue decision: to go back to one,
--- first create the view again as 0030_workflow_run_queue has it.
-DROP VIEW host_run_footprint;
+-- host_run_footprint stays for one release, though this server no longer reads it. A server from
+-- before this migration reads it for every queue decision, and going back to an older image does not
+-- undo migrations: with the view in place, a rolling deploy or a rollback needs no downtime and no
+-- SQL by hand. A follow-up migration drops it.
