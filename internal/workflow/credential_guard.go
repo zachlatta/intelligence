@@ -123,6 +123,20 @@ func defaultCredentialSlot() SecretRequest {
 	}
 }
 
+// insertInferredCredentialSlot records an optional "Credential" password slot guessed only from
+// the ask text heuristic (not from --secret or --blocked-by credential). Because inferred=true,
+// it still offers a masked password field on the run page and is reused when a secret is pasted
+// in a plain reply, without setting ask_blocked_by='credential', escalating the run to the owner,
+// or blocking bot/agent approval.
+func (e *Engine) insertInferredCredentialSlot(ctx context.Context, tx pgx.Tx, r run, askEventID int64) error {
+	slot := defaultCredentialSlot()
+	_, err := tx.Exec(ctx, `INSERT INTO workflow_run_secrets
+		(run_id, account_id, ask_event_id, position, name, purpose, username, multiline, inferred, created_at)
+		VALUES ($1, $2, $3, 0, $4, $5, $6, $7, true, $8)`,
+		r.ID, r.Account, askEventID, slot.Name, slot.Purpose, slot.Username, slot.Multiline, e.Now())
+	return err
+}
+
 // LooksLikeSecretReply reports whether a plain reply to an ask looks like it contains a secret
 // (a secret-sharing URL, a prefixed token or PEM key, or a long high-entropy word).
 func LooksLikeSecretReply(text string) bool {

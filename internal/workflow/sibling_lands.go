@@ -342,7 +342,7 @@ func (e *Engine) tellOpenAsk(ctx context.Context, tx pgx.Tx, account int64, runI
 		return err
 	}
 	var secrets bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM workflow_run_secrets WHERE run_id = $1 AND status = 'pending')`, r.ID).Scan(&secrets); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM workflow_run_secrets WHERE run_id = $1 AND status = 'pending' AND NOT inferred)`, r.ID).Scan(&secrets); err != nil {
 		return err
 	}
 	if ahead.Open || secrets {

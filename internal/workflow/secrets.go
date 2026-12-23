@@ -366,20 +366,23 @@ func (e *Engine) insertSecretRequests(ctx context.Context, tx pgx.Tx, r run, ask
 // when there were any, records a secrets_dismissed event naming them: names only, never a value.
 func (e *Engine) dismissPendingSecrets(ctx context.Context, tx pgx.Tx, r run) error {
 	names, err := pendingSecretNames(ctx, tx, r.ID)
-	if err != nil || len(names) == 0 {
+	if err != nil {
 		return err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE workflow_run_secrets SET status = 'dismissed' WHERE run_id = $1 AND status = 'pending'`, r.ID); err != nil {
 		return err
 	}
+	if len(names) == 0 {
+		return nil
+	}
 	return e.event(ctx, tx, r, "secrets_dismissed", ptr(r.Step), nil,
 		fmt.Sprintf("Dismissed %d requested secret(s) without values: %s", len(names), quotedNames(names)))
 }
 
-// pendingSecretNames is the names of runID's pending secret requests, in the order they were asked,
-// each once.
+// pendingSecretNames is the names of runID's explicit pending secret requests (excluding
+// heuristically inferred optional Credential slots), in the order they were asked, each once.
 func pendingSecretNames(ctx context.Context, tx pgx.Tx, runID string) ([]string, error) {
-	rows, err := tx.Query(ctx, `SELECT name FROM workflow_run_secrets WHERE run_id = $1 AND status = 'pending'
+	rows, err := tx.Query(ctx, `SELECT name FROM workflow_run_secrets WHERE run_id = $1 AND status = 'pending' AND NOT inferred
 		ORDER BY ask_event_id NULLS FIRST, position, created_at`, runID)
 	if err != nil {
 		return nil, err

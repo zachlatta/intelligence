@@ -78,6 +78,7 @@ type embedSignoffPageData struct {
 	Waiting, Decide             bool   // it waits on its ask; the panel may decide it
 	PendingSecrets              []string
 	Secrets                     []workflow.SignoffSecret
+	OptionalSecrets             bool
 	SecretsConfigured           bool
 	Review                      *workflow.SignoffReview
 }
@@ -173,6 +174,7 @@ func (a *app) embedSignoffPage(w http.ResponseWriter, r *http.Request) {
 			data.Status = s.Status
 			data.StatusText, data.StatusTone = signoffStatusText(s)
 			data.Waiting, data.PendingSecrets, data.Secrets, data.Review = s.Waiting, s.PendingSecrets, s.Secrets, s.Review
+			data.OptionalSecrets = len(s.Secrets) > 0 && !s.HasExplicitSecrets()
 			data.SecretsConfigured = a.cfg.SecretBox != nil
 			data.Version = s.Version()
 			data.Decide = s.Decidable()

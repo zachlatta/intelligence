@@ -430,7 +430,7 @@ const SIGNOFF_SQL = `SELECT /* mcp-app:signoff */ r.id, coalesce(nullif(r.task_s
        (SELECT e.at FROM workflow_run_events e WHERE e.run_id = r.id AND e.id > a.id AND e.kind = 'reply' AND e.step = a.step ORDER BY e.id ASC LIMIT 1) AS replied_at,
        (SELECT e.at FROM workflow_run_events e WHERE e.run_id = r.id AND e.id > a.id AND e.kind = 'cancel' ORDER BY e.id ASC LIMIT 1) AS canceled_at,
        r.finished_at,
-       (SELECT count(*) FROM workflow_run_secrets s WHERE s.run_id = r.id AND s.ask_event_id = a.id AND s.status = 'pending') AS secrets_pending,
+       (SELECT count(*) FROM workflow_run_secrets s WHERE s.run_id = r.id AND s.ask_event_id = a.id AND s.status = 'pending' AND NOT s.inferred) AS secrets_pending,
        (SELECT jsonb_build_object('decision', sr.decision, 'reasons', sr.reasons, 'files', coalesce(jsonb_array_length(sr.files), 0))
           FROM signoff_reviews sr WHERE sr.run_id = r.id AND sr.step = a.step AND sr.created_at <= a.at
          ORDER BY sr.id DESC LIMIT 1) AS review

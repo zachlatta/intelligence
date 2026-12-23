@@ -104,14 +104,19 @@ func (e *Engine) askAhead(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 	if err != nil {
 		return "", err
 	}
+	askBlocked := strings.ToLower(strings.TrimSpace(m.BlockedBy))
 	secrets := m.Secrets
-	if len(secrets) == 0 && AskNeedsCredentialSlot(m.BlockedBy, m.Note) {
+	if len(secrets) == 0 && askBlocked == "credential" {
 		secrets = []SecretRequest{defaultCredentialSlot()}
 	}
 	if err := e.insertSecretRequests(ctx, tx, r, id, secrets); err != nil {
 		return "", err
 	}
-	askBlocked := strings.ToLower(strings.TrimSpace(m.BlockedBy))
+	if len(secrets) == 0 && AskNeedsCredentialSlot(m.BlockedBy, m.Note) {
+		if err := e.insertInferredCredentialSlot(ctx, tx, r, id); err != nil {
+			return "", err
+		}
+	}
 	if askBlocked == "" && len(secrets) > 0 {
 		askBlocked = "credential"
 	}

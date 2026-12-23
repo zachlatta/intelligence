@@ -203,25 +203,31 @@ label.check input { width: auto; margin: 2px 0 0; }
     {{if .Compact}}<input type="hidden" name="compact" value="1">{{end}}
     <input type="hidden" name="version" value="{{.Version}}">
     <section class="agent-asks" aria-labelledby="agent-asks-head">
+      {{if .OptionalSecrets}}
+      <p class="agent-asks-head" id="agent-asks-head">Optional password or code field (shown because the ask mentions a password). Leave blank to decide without one; never put a password in the note.</p>
+      {{else}}
       <p class="agent-asks-head" id="agent-asks-head">The agent asks for {{if eq (len .Secrets) 1}}a secret{{else}}{{len .Secrets}} secrets{{end}}. {{if eq (len .Secrets) 1}}Its name and purpose are{{else}}Names and purposes are{{end}} written by the agent, not by Intelligence.</p>
+      {{end}}
       <fieldset id="secret-fields" class="slots"{{if not .SecretsConfigured}} disabled{{end}}>
         {{range .Secrets}}
         <div class="field">
           <label for="secret-{{.ID}}">“<bdi>{{.Name}}</bdi>”{{if .Username}} <span class="slot-user">(username: <bdi class="mono">{{.Username}}</bdi>)</span>{{end}}</label>
-          {{if .Purpose}}<p class="slot-purpose">Agent: “<bdi>{{.Purpose}}</bdi>”</p>{{end}}
+          {{if .Purpose}}<p class="slot-purpose">{{if .Inferred}}{{.Purpose}}{{else}}Agent: “<bdi>{{.Purpose}}</bdi>”{{end}}</p>{{end}}
           {{if $.SecretsConfigured}}<div class="slot-input">
-            {{if .Multiline}}<textarea class="masked" id="secret-{{.ID}}" name="secret:{{.ID}}" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" rows="3" placeholder="Paste the value (several lines allowed)" required></textarea>
-            {{else}}<input type="password" id="secret-{{.ID}}" name="secret:{{.ID}}" autocomplete="new-password" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="Secret value" required>{{end}}
+            {{if .Multiline}}<textarea class="masked" id="secret-{{.ID}}" name="secret:{{.ID}}" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" rows="3" placeholder="Paste the value (several lines allowed)"{{if not .Inferred}} required{{end}}></textarea>
+            {{else}}<input type="password" id="secret-{{.ID}}" name="secret:{{.ID}}" autocomplete="new-password" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="{{if .Inferred}}Optional secret value{{else}}Secret value{{end}}"{{if not .Inferred}} required{{end}}>{{end}}
             <button type="button" data-toggle-secret="secret-{{.ID}}" aria-label="Show “{{.Name}}”">Show</button>
           </div>{{end}}
         </div>
         {{end}}
       </fieldset>
+      {{if not .OptionalSecrets}}
       {{if .SecretsConfigured}}
       <label class="check"><input type="checkbox" id="without-secrets" name="withoutSecrets" value="1"><span>Answer without {{if eq (len .Secrets) 1}}it{{else}}them (it takes all or none){{end}}; the agent is told</span></label>
       {{else}}
       <input type="hidden" name="withoutSecrets" value="1">
       <p class="muted">Secret storage is not configured on this server, so you can only answer without {{if eq (len .Secrets) 1}}it{{else}}them{{end}}.</p>
+      {{end}}
       {{end}}
     </section>
     <p class="muted">{{if not .Compact}}Intelligence encrypts secrets for this run’s host and wipes them when the run ends or after 7 days. {{end}}Never type your Intelligence password in the agent’s box.</p>{{end}}

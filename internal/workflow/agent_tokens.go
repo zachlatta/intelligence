@@ -853,8 +853,8 @@ func (e *Engine) ActWithAgentToken(ctx context.Context, t AgentToken, runID, act
 		if err != nil {
 			return err
 		}
-		var repoURL string
-		if err := tx.QueryRow(ctx, `SELECT coalesce(repo_url, '') FROM workflow_runs WHERE id = $1`, r.ID).Scan(&repoURL); err != nil {
+		var repoURL, askBlockedBy string
+		if err := tx.QueryRow(ctx, `SELECT coalesce(repo_url, ''), ask_blocked_by FROM workflow_runs WHERE id = $1`, r.ID).Scan(&repoURL, &askBlockedBy); err != nil {
 			return err
 		}
 		if !agentTokenScopeMatches(cur, r.ID, r.WorkflowID, r.Repo, repoURL) {
@@ -872,6 +872,9 @@ func (e *Engine) ActWithAgentToken(ctx context.Context, t AgentToken, runID, act
 			}
 			if len(pending) > 0 {
 				return conflict("this run asks for secret(s) %s only Zach can give: answer it on its page", quotedNames(pending))
+			}
+			if strings.EqualFold(strings.TrimSpace(askBlockedBy), "credential") {
+				return conflict("this run asks for a credential only Zach can give: answer it on its page")
 			}
 			err = e.replyTxRecording(actx, tx, cur.Account, r.ID, text, "", false, action == AgentTokenApprove)
 			if err != nil {

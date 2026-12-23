@@ -71,10 +71,12 @@ type SignoffReview struct {
 	More     bool // the change was too large to read in full, or has more files than are listed
 }
 
-// SignoffSecret is a secret the ask waits on: what the agent said of it, never a value.
+// SignoffSecret is a secret slot on the ask: what the agent said of it (or an optional inferred
+// Credential slot added when the ask text mentions a password), never a value.
 type SignoffSecret struct {
 	ID, Name, Purpose, Username string
 	Multiline                   bool
+	Inferred                    bool
 }
 
 // SignoffAsk is a run on a sign-off step and the ask it waits on, if it waits.
@@ -107,20 +109,34 @@ func (s SignoffAsk) Version() string {
 // Decidable says whether the inline panel may decide the ask.
 func (s SignoffAsk) Decidable() bool { return s.Waiting && !s.SecretsElsewhere }
 
-// signoffSecretsTx is the secrets the ask askEventID of run runID waits on, in order, and whether
-// the run waits on any of another ask.
+// HasExplicitSecrets reports whether s has any explicitly requested secret slot (as opposed to
+// only a heuristically inferred optional Credential slot).
+func (s SignoffAsk) HasExplicitSecrets() bool {
+	for _, sec := range s.Secrets {
+		if !sec.Inferred {
+			return true
+		}
+	}
+	return false
+}
+
+// signoffSecretsTx is the pending secret slots on askEventID of run runID, in order, and whether
+// the run waits on explicit secrets of another ask. An inferred optional Credential slot on this
+// ask is included (Inferred=true) so the inline panel still offers a masked password field for
+// short passwords while keeping blank approval one tap; inferred slots on other asks do not set
+// elsewhere.
 func signoffSecretsTx(ctx context.Context, tx pgx.Tx, runID string, askEventID int64) (own []SignoffSecret, elsewhere bool, err error) {
-	rows, err := tx.Query(ctx, `SELECT id::text, name, purpose, username, multiline, coalesce(ask_event_id, 0) = $2
+	rows, err := tx.Query(ctx, `SELECT id::text, name, purpose, username, multiline, inferred, coalesce(ask_event_id, 0) = $2
 		FROM workflow_run_secrets WHERE run_id = $1 AND status = 'pending' ORDER BY position, id`, runID, askEventID)
 	if err != nil {
 		return nil, false, err
 	}
 	var s SignoffSecret
 	var mine bool
-	_, err = pgx.ForEachRow(rows, []any{&s.ID, &s.Name, &s.Purpose, &s.Username, &s.Multiline, &mine}, func() error {
+	_, err = pgx.ForEachRow(rows, []any{&s.ID, &s.Name, &s.Purpose, &s.Username, &s.Multiline, &s.Inferred, &mine}, func() error {
 		if mine {
 			own = append(own, s)
-		} else {
+		} else if !s.Inferred {
 			elsewhere = true
 		}
 		return nil
@@ -329,10 +345,30 @@ func (e *Engine) DecideSignoffInline(ctx context.Context, account int64, actor, 
 	})
 }
 
-// answerSignoffTx answers s as d says, with its secrets: all of them stored, or all dismissed.
+// answerSignoffTx answers s as d says, with its secrets: all explicit ones stored or all dismissed,
+// while an optional inferred Credential slot may be left blank in one tap or filled to seal a value.
 func (e *Engine) answerSignoffTx(ctx context.Context, tx pgx.Tx, account int64, actor, runID string, s SignoffAsk, d SignoffDecision, text string) error {
 	approve := d.Action == SignoffInlineApprove
-	if d.WithoutSecrets || len(s.Secrets) == 0 {
+	if len(s.Secrets) == 0 {
+		if len(d.Secrets) > 0 {
+			return ErrSignoffNeedsSecrets // values the answer would drop
+		}
+		return e.replyTx(ctx, tx, account, runID, text, true, approve)
+	}
+	if !s.HasExplicitSecrets() {
+		if len(d.Secrets) == 0 {
+			return e.replyTx(ctx, tx, account, runID, text, true, approve)
+		}
+		if d.WithoutSecrets {
+			return ErrSignoffNeedsSecrets // values the answer would drop
+		}
+		byID, err := e.checkSecretSubmissions(d.Secrets, text)
+		if err != nil {
+			return err
+		}
+		return e.submitSecretsTx(ctx, tx, account, actor, runID, byID, text, approve)
+	}
+	if d.WithoutSecrets {
 		if len(d.Secrets) > 0 {
 			return ErrSignoffNeedsSecrets // values the answer would drop
 		}
@@ -343,7 +379,7 @@ func (e *Engine) answerSignoffTx(ctx context.Context, tx pgx.Tx, account int64, 
 		given[sec.ID] = true
 	}
 	for _, slot := range s.Secrets {
-		if !given[slot.ID] {
+		if !slot.Inferred && !given[slot.ID] {
 			return ErrSignoffNeedsSecrets
 		}
 	}

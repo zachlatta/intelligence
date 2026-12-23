@@ -2155,24 +2155,46 @@ func (e *Engine) moveOnce(ctx context.Context, tx pgx.Tx, r run, m Move) (string
 		if err := e.recordAskedChange(ctx, tx, r, askEventID, m.Change); err != nil {
 			return "", err
 		}
-		var carriedSecrets int64
+		askBlocked := strings.ToLower(strings.TrimSpace(m.BlockedBy))
+		var carriedExplicit, carriedInferred int64
 		if ahead.Open {
-			tag, err := tx.Exec(ctx, `UPDATE workflow_run_secrets SET ask_event_id = $2 WHERE run_id = $1 AND ask_event_id = $3 AND status = 'pending'`,
-				r.ID, askEventID, ahead.Event)
-			if err != nil {
+			if len(m.Secrets) > 0 {
+				if _, err := tx.Exec(ctx, `UPDATE workflow_run_secrets SET status = 'dismissed'
+					WHERE run_id = $1 AND ask_event_id = $2 AND status = 'pending' AND inferred`,
+					r.ID, ahead.Event); err != nil {
+					return "", err
+				}
+			}
+			if askBlocked == "credential" {
+				if _, err := tx.Exec(ctx, `UPDATE workflow_run_secrets SET inferred = false
+					WHERE run_id = $1 AND ask_event_id = $2 AND status = 'pending' AND inferred`,
+					r.ID, ahead.Event); err != nil {
+					return "", err
+				}
+			}
+			if err := tx.QueryRow(ctx, `WITH moved AS (
+					UPDATE workflow_run_secrets SET ask_event_id = $2
+					WHERE run_id = $1 AND ask_event_id = $3 AND status = 'pending'
+					RETURNING inferred
+				)
+				SELECT count(*) FILTER (WHERE NOT inferred), count(*) FILTER (WHERE inferred) FROM moved`,
+				r.ID, askEventID, ahead.Event).Scan(&carriedExplicit, &carriedInferred); err != nil {
 				return "", err
 			}
-			carriedSecrets = tag.RowsAffected()
 		}
 		secrets := m.Secrets
-		if len(secrets) == 0 && carriedSecrets == 0 && AskNeedsCredentialSlot(m.BlockedBy, m.Note) {
+		if len(secrets) == 0 && carriedExplicit == 0 && askBlocked == "credential" {
 			secrets = []SecretRequest{defaultCredentialSlot()}
 		}
 		if err := e.insertSecretRequests(ctx, tx, r, askEventID, secrets); err != nil {
 			return "", err
 		}
-		askBlocked := strings.ToLower(strings.TrimSpace(m.BlockedBy))
-		if askBlocked == "" && (len(secrets) > 0 || carriedSecrets > 0) {
+		if len(secrets) == 0 && carriedExplicit == 0 && carriedInferred == 0 && AskNeedsCredentialSlot(m.BlockedBy, m.Note) {
+			if err := e.insertInferredCredentialSlot(ctx, tx, r, askEventID); err != nil {
+				return "", err
+			}
+		}
+		if askBlocked == "" && (len(secrets) > 0 || carriedExplicit > 0) {
 			askBlocked = "credential"
 		}
 		if ahead.Open && !OwnerOnlyBlockedBy(askBlocked) {

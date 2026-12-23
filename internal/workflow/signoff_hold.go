@@ -246,6 +246,9 @@ func (e *Engine) holdApproval(ctx context.Context, tx pgx.Tx, r run, hold, promp
 		r.ID, e.Now()); err != nil {
 		return false, "", err
 	}
+	if err := e.dismissPendingSecrets(ctx, tx, r); err != nil {
+		return false, "", err
+	}
 	return true, "", e.refreshActivity(ctx, tx, r)
 }
 
