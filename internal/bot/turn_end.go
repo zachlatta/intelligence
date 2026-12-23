@@ -64,16 +64,16 @@ func runningTurns(ctx context.Context, q interface {
 	})
 }
 
-// lockRunning locks turn id and reads it again, as it is now; ok is false when it no longer runs.
-func lockRunning(ctx context.Context, tx pgx.Tx, account int64, id string) (x running, ok bool, err error) {
-	if _, err := lockTurn(ctx, tx, account, id); err != nil {
-		return x, false, err
+// lockRunning locks turn id and reads it, and its agent, as they are now; ok is false when it no longer runs.
+func lockRunning(ctx context.Context, tx pgx.Tx, account int64, id string) (t Turn, x running, ok bool, err error) {
+	if t, err = lockTurn(ctx, tx, account, id); err != nil {
+		return t, x, false, err
 	}
 	list, err := runningTurns(ctx, tx, id)
 	if err != nil || len(list) == 0 {
-		return x, false, err
+		return t, x, false, err
 	}
-	return list[0], true, nil
+	return t, list[0], true, nil
 }
 
 // evidence: the turn has answered, replied or kept quiet.

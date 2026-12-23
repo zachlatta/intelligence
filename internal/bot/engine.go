@@ -1416,7 +1416,7 @@ func (e *Engine) reconcile(ctx context.Context) error {
 func (e *Engine) reconcileOne(ctx context.Context, x running, now time.Time) error {
 	fail := func(why string) error {
 		return e.inTx(ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) {
-			if y, ok, err := lockRunning(ctx, tx, x.account, x.id); err != nil || !ok || !y.sameAgent(x) {
+			if _, y, ok, err := lockRunning(ctx, tx, x.account, x.id); err != nil || !ok || !y.sameAgent(x) {
 				return nil, err // it moved since it was read: the next pass sees how
 			}
 			p, err := failTurnTx(ctx, tx, x.account, x.id, why, now)
@@ -1509,11 +1509,8 @@ func (e *Engine) failAgentError(ctx context.Context, account int64, id string, i
 	var kick, settled bool
 	err := e.inTx(ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) {
 		kick, settled = false, false
-		t, err := lockTurn(ctx, tx, account, id)
-		if err != nil || t.Status != TurnRunning {
-			return nil, err
-		}
-		if x, ok, err := lockRunning(ctx, tx, account, id); err != nil || !ok || x.agentStatus != "error" || x.stale() {
+		t, x, ok, err := lockRunning(ctx, tx, account, id)
+		if err != nil || !ok || x.agentStatus != "error" || x.stale() {
 			return nil, err // it moved since it was read: the next pass sees how
 		}
 		if t.AgentID != "" {
@@ -1559,11 +1556,8 @@ func (e *Engine) finalize(ctx context.Context, account int64, id string) error {
 	var kick bool
 	err := e.inTx(ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) {
 		kick = false
-		t, err := lockTurn(ctx, tx, account, id)
-		if err != nil || t.Status != TurnRunning {
-			return nil, err
-		}
-		if x, ok, err := lockRunning(ctx, tx, account, id); err != nil || !ok || x.agentKnown && !x.over(e.settle(), now) {
+		t, x, ok, err := lockRunning(ctx, tx, account, id)
+		if err != nil || !ok || x.agentKnown && !x.over(e.settle(), now) {
 			return nil, err // it moved since it was read: the next pass sees how
 		}
 		if t.AgentID != "" {
