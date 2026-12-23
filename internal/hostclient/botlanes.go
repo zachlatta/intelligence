@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -26,7 +25,7 @@ const (
 	botLaneLabel      = "intelligence.bot-lane"
 	botAgentTurns     = ".turns"            // <agent id>: the turn that agent serves, for `intelligence bot`
 	botFilesNote      = ".files.json"       // {path: sha256} of the bot files last written there
-	botSkillNote      = ".skill-files.json" // the companion skill files the server has had (noteSkillFiles)
+	botSkillNote      = ".skill-files.json" // {path: sha256} of the companion skill files the server sent (noteSkillFiles)
 	botAgentTurnsKept = 7 * 24 * time.Hour
 )
 
@@ -133,7 +132,7 @@ func (w *Watcher) prepareBotDir(l botLane, a BotTurnStartArgs) (string, error) {
 			return "", err
 		}
 	}
-	if err := materializeBotFiles(dir, a.Files); err != nil {
+	if err := materializeBotFiles(dir, a.Files, a.KeepFiles); err != nil {
 		return "", err
 	}
 	if err := materializeImages(dir, a.Attachments); err != nil {
@@ -174,7 +173,7 @@ func (w *Watcher) refreshBotDir(dir string, a BotGateRunArgs) error {
 		delete(had, f.Path)
 	}
 	for p := range had { // deleted on the server
-		if BotFilePath(p) != nil {
+		if BotFilePath(p) != nil || slices.Contains(a.KeepFiles, p) {
 			continue
 		}
 		full, err := safeBotPath(dir, p)
@@ -188,13 +187,13 @@ func (w *Watcher) refreshBotDir(dir string, a BotGateRunArgs) error {
 	if err := linkShared(dir); err != nil {
 		return err
 	}
-	skillFiles := slices.Collect(maps.Keys(notedSkillFiles(dir)))
+	noted := notedSkillFiles(dir)
 	for _, f := range a.Files {
-		if skillCompanion(f.Path) {
-			skillFiles = append(skillFiles, f.Path)
+		if BotSkillCompanion(f.Path) {
+			noted[f.Path] = sha256Hex(f.Content)
 		}
 	}
-	if err := noteSkillFiles(dir, skillFiles); err != nil {
+	if err := noteSkillFiles(dir, noted); err != nil {
 		return err
 	}
 	return writeFilesNote(dir, a.Files)
@@ -260,37 +259,34 @@ func skillDir(rel string) bool {
 	return (n == 1 || n == 2) && strings.HasPrefix(rel, BotSkillsDir+"/") && BotFilePath(rel) == nil
 }
 
-// skillCompanion reports whether rel is at the path of a text file beside a skill's SKILL.md.
-func skillCompanion(rel string) bool {
+// BotSkillCompanion reports whether rel is at the path of a text file beside a skill's SKILL.md.
+func BotSkillCompanion(rel string) bool {
 	kind, _ := BotWorkspaceKind(rel)
 	return kind == "skill" && (strings.Count(rel, "/") != 2 || !strings.HasSuffix(rel, "/SKILL.md"))
 }
 
-// notedSkillFiles are the companion skill files of dir the server has had.
-func notedSkillFiles(dir string) map[string]bool {
-	var paths []string
-	if b, err := os.ReadFile(filepath.Join(dir, botSkillNote)); err == nil {
-		_ = json.Unmarshal(b, &paths) // unreadable: every file is kept, and collected again
-	}
-	noted := map[string]bool{}
-	for _, p := range paths {
-		noted[p] = true
+// notedSkillFiles are the companion skill files of dir that the server sent, each with the SHA-256
+// it was last sent with. One a collect reported is not among them: only a turn that sends it back
+// shows that the server got the report.
+func notedSkillFiles(dir string) map[string]string {
+	noted := map[string]string{}
+	if b, err := os.ReadFile(filepath.Join(dir, botSkillNote)); err == nil && json.Unmarshal(b, &noted) != nil {
+		return map[string]string{} // unreadable: every file is kept, and collected again
 	}
 	return noted
 }
 
-// noteSkillFiles records which companion skill files of dir the server has had. A host kept them to
-// itself before they were synced, and still does a binary or a large one: only one noted here is
-// removed when a turn does not send it (materializeBotFiles).
-func noteSkillFiles(dir string, paths []string) error {
-	if len(paths) == 0 {
+// noteSkillFiles records noted as dir's notedSkillFiles. A host kept companion files to itself before
+// they were synced, and still does a binary or a large one: only one noted here is removed when a
+// turn does not send it (materializeBotFiles).
+func noteSkillFiles(dir string, noted map[string]string) error {
+	if len(noted) == 0 {
 		if err := os.Remove(filepath.Join(dir, botSkillNote)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
 		return nil
 	}
-	slices.Sort(paths)
-	b, err := json.Marshal(slices.Compact(paths))
+	b, err := json.Marshal(noted)
 	if err != nil {
 		return err
 	}
@@ -333,9 +329,10 @@ func linkShared(lane string) error {
 		}
 		for _, e := range es {
 			rel := strings.TrimPrefix(level+"/"+e.Name(), "/")
-			// A companion skill file the server never had is the main folder's alone: not collected yet, or
-			// one that cannot be (a binary). One it had is sent with the turn, or was deleted.
-			hostOnly := skillCompanion(rel) && !synced[rel]
+			// A companion skill file the server never sent is the main folder's alone: not collected yet, or
+			// one that cannot be (a binary). One it did is sent with the turn too, or was deleted.
+			_, had := synced[rel]
+			hostOnly := BotSkillCompanion(rel) && !had
 			if e.IsDir() && skillDir(rel) || notShared(rel) && !hostOnly {
 				continue
 			}

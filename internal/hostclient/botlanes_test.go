@@ -241,7 +241,7 @@ func TestALaneSeesTheBotsScratch(t *testing.T) {
 		writeBot(t, c, main, p)
 	}
 	// The server had gone.md once: what is left of it in the main folder is not the lane's to see.
-	if err := noteSkillFiles(main, []string{BotSkillsDir + "/triage/gone.md"}); err != nil {
+	if err := noteSkillFiles(main, map[string]string{BotSkillsDir + "/triage/gone.md": ""}); err != nil {
 		t.Fatal(err)
 	}
 	start := func(turn string, files map[string]string) {

@@ -94,7 +94,7 @@ func (w *Watcher) startInBotContainer(ctx context.Context, cmd Command, a BotTur
 	if err != nil {
 		return CommandResult{}, err
 	}
-	if err := materializeBotFiles(dir, a.Files); err != nil {
+	if err := materializeBotFiles(dir, a.Files, a.KeepFiles); err != nil {
 		return CommandResult{}, err
 	}
 	if err := materializeImages(dir, a.Attachments); err != nil {

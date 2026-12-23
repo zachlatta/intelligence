@@ -37,7 +37,7 @@ Change, as an agent with an agent approval token (INTELLIGENCE_AGENT_TOKEN, --to
   intelligence bot create --slug <slug> --name <name>
       (--model-group <group> | --provider <p> --model <m> [--thinking <t>])
       [--bg-model-group <group> | --bg-provider <p> --bg-model <m> [--bg-thinking <t>]]
-      [--prefer-model] [--bg-prefer-model] [--legacy-prompt]
+      [--prefer-model] [--bg-prefer-model]
       [--emoji <emoji>] [--role <text>] [--primary=true|false] [--template blank|chief-of-staff|monitor]
       [--runtime paseo|container] [--host <host>] [--repo <path>] [--repo-url <host/owner/name>]
       [--notify-policy all|important|urgent_only|none]                               (needs create; primary also needs bot_edit)
@@ -48,7 +48,7 @@ Change, as an agent with an agent approval token (INTELLIGENCE_AGENT_TOKEN, --to
   intelligence bot update <bot> [--name <name>] [--emoji <emoji>] [--role <text>] [--primary=true|false]
       [--status active|paused] [--model-group <group>] [--bg-model-group <group>]
       [--provider <p>] [--model <m>] [--thinking <t>] [--bg-provider <p>] [--bg-model <m>] [--bg-thinking <t>]
-      [--prefer-model[=false]] [--bg-prefer-model[=false]] [--legacy-prompt[=false]]
+      [--prefer-model[=false]] [--bg-prefer-model[=false]]
       [--runtime paseo|container] [--host <host>] [--repo <path>] [--repo-url <host/owner/name>]
       [--notify-policy all|important|urgent_only|none] [--max-turns <n>] [--owner-main[=false]]   (needs bot_edit)
       --max-turns lets it run that many turns at once (1 to 20), one place always kept for chat, so it chats
@@ -56,7 +56,6 @@ Change, as an agent with an agent approval token (INTELLIGENCE_AGENT_TOKEN, --to
       --owner-main makes its main chat only the owner and the bot: messages from other bots and agents, goals
       and routines go to its one background thread, and reach the owner only as posts with a reason (notify).
       --owner-main=false turns it off again; nothing is lost.
-      --legacy-prompt keeps it on the previous prompt text, without the owner's standing rules.
   intelligence bot delete <bot>                                                        (needs bot_delete)
   intelligence bot message <bot> --text <text>|@<file>|- [--thread <id>] [--urgent] [--no-answer]   (needs launch or input)
       From one bot to another, the answer comes back to the thread that asked by itself, once: --no-answer
@@ -69,6 +68,8 @@ make the first line of --summary say in plain words what changes for the owner, 
   intelligence bot propose create --slug <slug> --name <name> --summary <text> [...]
   intelligence bot propose update <bot> --summary <text> [--base-updated-at <RFC3339>] [...]
       e.g. to let one bot run three turns at once: intelligence bot propose update <bot> --max-turns 3 --summary "Chat while it works"
+      [--legacy-prompt[=false]], on create too, keeps a bot on the previous prompt text, without the owner's
+      standing rules: only the owner changes it (/bots, Settings) or approves it, never an agent token.
   intelligence bot propose delete <bot> --summary <text> [--base-updated-at <RFC3339>]
   intelligence bot routine create <bot> --name <name> --instructions <text>|@<file>|-
       (--cron '<expr>' [--tz <zone>] | --every <duration> | --at <RFC 3339>)

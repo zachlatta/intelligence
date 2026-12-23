@@ -18,6 +18,7 @@ type Report struct {
 	StartRetryKeys bool          `json:"startRetryKeys"`         // understands stable creation keys on retry deliveries
 	ScopedRemove   bool          `json:"scopedRemove,omitempty"` // understands container-scoped abandoned run_container_remove
 	BotLanes       bool          `json:"botLanes"`               // gives each bot thread and routine a folder of its own (laneId)
+	BotKeepFiles   bool          `json:"botKeepFiles,omitempty"` // syncs companion skill files, and keeps those a bot command names (keepFiles)
 	Identity       *HostIdentity `json:"identity,omitempty"`
 }
 

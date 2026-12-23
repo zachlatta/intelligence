@@ -142,6 +142,19 @@ func TestBotOwnerRulesAPI(t *testing.T) {
 		t.Fatal("legacyPrompt should be true after PUT")
 	}
 
+	// It takes a bot off the owner's rules, so no agent token changes it: not on, not off, not at creation.
+	denied := func(when, method, path, body string) {
+		t.Helper()
+		if rec := call(t, anon(h), method, path, body, tokenJSON(botToken(t, h, acct, "create", "bot_edit"))); rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "owner") {
+			t.Errorf("a token %s = %d %s, want 403", when, rec.Code, rec.Body)
+		}
+	}
+	denied("turning legacyPrompt off", http.MethodPut, "/api/bots/example-bot", `{"legacyPrompt":false}`)
+	denied("creating a bot with legacyPrompt", http.MethodPost, "/api/bots", strings.Replace(strings.Replace(createBody, "example-bot", "third-bot", 1), "{", `{"legacyPrompt":true,`, 1))
+	if rec := call(t, anon(h), http.MethodPut, "/api/bots/example-bot", `{"legacyPrompt":true,"role":"Helps."}`, tokenJSON(editTok)); rec.Code != http.StatusOK {
+		t.Errorf("a token's update that leaves legacyPrompt as it is = %d %s", rec.Code, rec.Body)
+	}
+
 	// A proposal changes it too, alone, and creates a bot with it.
 	isLegacy := func(slug string) any {
 		t.Helper()
@@ -151,9 +164,12 @@ func TestBotOwnerRulesAPI(t *testing.T) {
 		}
 		return res.Rows[0][0]
 	}
+	approver := botToken(t, h, acct, workflow.AgentTokenProposalApprove, workflow.AgentTokenProposalApprovePrivileged)
 	approve := func(proposal string) {
 		t.Helper()
-		rec := call(t, h, http.MethodPost, "/api/workflow-proposals", proposal, hostJSON(hostKey))
+		as := hostJSON(hostKey)
+		as[workflow.AgentHeader] = "agent-filer" // not the one that approves it
+		rec := call(t, h, http.MethodPost, "/api/workflow-proposals", proposal, as)
 		if rec.Code/100 != 2 {
 			t.Fatalf("propose = %d %s", rec.Code, rec.Body)
 		}
@@ -162,6 +178,10 @@ func TestBotOwnerRulesAPI(t *testing.T) {
 		if page := call(t, h, http.MethodGet, "/workflow-proposals/"+p.ID, "", nil).Body.String(); !strings.Contains(page, "Legacy prompt") {
 			t.Error("the proposal's review does not name the legacy prompt")
 		}
+		denied := call(t, anon(h), http.MethodPost, "/api/agent-token/proposals/"+p.ID+"/approve", `{}`, tokenJSON(approver))
+		if denied.Code != http.StatusForbidden || !strings.Contains(denied.Body.String(), "legacyPrompt") {
+			t.Errorf("a token approving a legacyPrompt change = %d %s, want 403", denied.Code, denied.Body)
+		}
 		if rec := call(t, h, http.MethodPost, "/api/workflow-proposals/"+p.ID+"/approve", `{}`, sameOriginFetch); rec.Code/100 != 2 {
 			t.Fatalf("approve = %d %s", rec.Code, rec.Body)
 		}
@@ -169,6 +189,10 @@ func TestBotOwnerRulesAPI(t *testing.T) {
 	approve(`{"operation":"bot_update","botSlug":"example-bot","summary":"Use the new prompt","bot":{"legacyPrompt":false}}`)
 	if got := isLegacy("example-bot"); got != false {
 		t.Errorf("after the update proposal legacy_prompt = %v", got)
+	}
+	denied("turning legacyPrompt on", http.MethodPut, "/api/bots/example-bot", `{"legacyPrompt":true}`)
+	if got := isLegacy("example-bot"); got != false {
+		t.Errorf("after a refused token legacy_prompt = %v", got)
 	}
 	approve(`{"operation":"bot_create","summary":"Another bot","bot":{"slug":"second-bot","name":"Second Bot","provider":"claude","model":"claude-opus-5-5","legacyPrompt":true}}`)
 	if got := isLegacy("second-bot"); got != true {

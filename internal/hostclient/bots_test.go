@@ -9,6 +9,8 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -501,7 +503,7 @@ func TestBotSkillFilesOutliveATurnThatDoesNotKnowThem(t *testing.T) {
 		return err == nil
 	}
 	skill := BotFile{Path: BotSkillPath("triage"), Content: "Triage."}
-	if err := materializeBotFiles(dir, []BotFile{skill}); err != nil {
+	if err := materializeBotFiles(dir, []BotFile{skill}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if !has(sk("ref.md")) || !has(sk("scripts/run.sh")) || !has(sk("logo.png")) || has(BotSkillPath("stale")) {
@@ -512,15 +514,122 @@ func TestBotSkillFilesOutliveATurnThatDoesNotKnowThem(t *testing.T) {
 	if err != nil || len(r.Changed) != 2 || r.Changed[0].Path != sk("ref.md") || r.Changed[1].Path != sk("scripts/run.sh") {
 		t.Fatalf("collect = %+v (%v), want ref.md and scripts/run.sh", r, err)
 	}
-	// The server has both now, then ref.md is deleted there.
-	if err := materializeBotFiles(dir, []BotFile{skill, {Path: sk("scripts/run.sh"), Content: "#!/bin/sh\necho new\n"}}); err != nil {
+	// The server never got that report: its next turn knows neither file, and both are collected again.
+	if err := materializeBotFiles(dir, []BotFile{skill}, nil); err != nil {
 		t.Fatal(err)
+	}
+	if again, err := collectBotWorkspace(dir, map[string]string{skill.Path: sha256Hex(skill.Content)}); err != nil || !reflect.DeepEqual(again, r) {
+		t.Fatalf("after a lost report, collect = %+v (%v), want %+v", again, err, r)
+	}
+	// It has both now, then ref.md is deleted there.
+	run := BotFile{Path: sk("scripts/run.sh"), Content: "#!/bin/sh\necho new\n"}
+	for _, files := range [][]BotFile{{skill, run, {Path: sk("ref.md"), Content: "mine"}}, {skill, run}} {
+		if err := materializeBotFiles(dir, files, nil); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if has(sk("ref.md")) || !has(sk("logo.png")) {
 		t.Errorf("ref.md %v, logo.png %v; want the deleted file gone and the binary kept", has(sk("ref.md")), has(sk("logo.png")))
 	}
 	if st, err := os.Stat(filepath.Join(dir, sk("scripts/run.sh"))); err != nil || st.Mode().Perm() != 0o700 {
 		t.Errorf("run.sh = %v (%v), want it executable by the bot", st, err)
+	}
+}
+
+// A companion file the server has but had no room to send stays as it is on disk, and only an edit of
+// it is collected.
+func TestBotSkillFilesWithNoRoomToSendStay(t *testing.T) {
+	t.Parallel()
+	w := &Watcher{BotsDir: t.TempDir()}
+	lane := filepath.Join(w.BotsDir, testBotID, botLanesDir, testLane)
+	if err := os.MkdirAll(lane, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ref, notes := BotFile{Path: BotSkillsDir + "/triage/ref.md", Content: "ref"}, BotFile{Path: BotSkillsDir + "/triage/notes.md", Content: "notes"}
+	skill := BotFile{Path: BotSkillPath("triage"), Content: "Triage."}
+	base := map[string]string{skill.Path: sha256Hex(skill.Content)}
+	start := func(files []BotFile, keep ...string) {
+		t.Helper()
+		if _, err := w.prepareBotDir(botLane{testBotID, testLane}, BotTurnStartArgs{TurnID: testTurnID, Files: files, KeepFiles: keep}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	collected := func(want ...string) {
+		t.Helper()
+		r, err := collectBotWorkspace(lane, base)
+		var got []string
+		for _, c := range r.Changed {
+			got = append(got, c.Path)
+		}
+		if err != nil || !slices.Equal(got, want) || len(r.Deleted) != 0 {
+			t.Errorf("collect = %v, deleted %v (%v), want %v", got, r.Deleted, err, want)
+		}
+	}
+	start([]BotFile{skill, ref, notes})
+	start([]BotFile{skill}, ref.Path) // notes.md is deleted on the server
+	if got := readBot(t, lane, ref.Path); got != ref.Content {
+		t.Errorf("ref.md = %q, want it kept", got)
+	}
+	if _, err := os.Stat(filepath.Join(lane, notes.Path)); !os.IsNotExist(err) {
+		t.Errorf("notes.md is still there (%v)", err)
+	}
+	collected()
+	// A routine's gate refreshes its folder by the same rule.
+	start([]BotFile{skill, ref})
+	if err := w.refreshBotDir(lane, BotGateRunArgs{Files: []BotFile{skill}, KeepFiles: []string{ref.Path}, AfterTurn: testTurnID}); err != nil {
+		t.Fatal(err)
+	}
+	if got := readBot(t, lane, ref.Path); got != ref.Content {
+		t.Errorf("after a gate's refresh ref.md = %q, want it kept", got)
+	}
+	writeBot(t, "edited", lane, ref.Path)
+	collected(ref.Path)
+	start([]BotFile{skill}, ref.Path) // that report was lost
+	collected(ref.Path)
+}
+
+// A skill folder of any size never keeps the bot's other files from being saved.
+func TestBotWorkspaceCollectCapsCompanionSkillFiles(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	data := func(i int) string { return fmt.Sprintf("%s/triage/data/%04d.txt", BotSkillsDir, i) }
+	for i := range 2100 {
+		writeBot(t, "x", dir, data(i))
+	}
+	big := strings.Repeat("b", BotFileMaxBytes)
+	for i := range 40 { // over the 8 MiB one collect returns
+		writeBot(t, big, dir, fmt.Sprintf("%s/bulk/%02d.txt", BotSkillsDir, i))
+	}
+	others := []string{"MEMORY.md", "memory/2026-12-20.md", BotSkillPath("triage"), BotSkillPath("zebra"), "state/seen.json"}
+	for _, p := range others {
+		writeBot(t, "{}", dir, p)
+	}
+	r, err := collectBotWorkspace(dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	companions, got := 0, map[string]bool{}
+	for _, c := range r.Changed {
+		got[c.Path] = true
+		if BotSkillCompanion(c.Path) {
+			companions++
+		}
+	}
+	for _, p := range others {
+		if !got[p] {
+			t.Errorf("%s was not collected", p)
+		}
+	}
+	if companions != botMaxSkillFiles || len(r.Skipped) > 41 {
+		t.Errorf("%d companion files and %d reasons, want %d and one for all past it", companions, len(r.Skipped), botMaxSkillFiles)
+	}
+	// Those the folder already syncs count: a later turn adds none.
+	base := map[string]string{}
+	for _, c := range r.Changed {
+		base[c.Path] = c.SHA256
+	}
+	if r, err = collectBotWorkspace(dir, base); err != nil || len(r.Changed) != 0 || len(r.Deleted) != 0 {
+		t.Errorf("the next collect = %d changed, %d deleted (%v), want none", len(r.Changed), len(r.Deleted), err)
 	}
 }
 
@@ -696,7 +805,7 @@ func TestMaterializeBotFilesRemovesLeftoverInstructionShadows(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := materializeBotFiles(dir, []BotFile{{Path: "AGENTS.md", Content: "Example rules."}}); err != nil {
+	if err := materializeBotFiles(dir, []BotFile{{Path: "AGENTS.md", Content: "Example rules."}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range BotInstructionShadows {
@@ -713,7 +822,7 @@ func TestMaterializeBotFilesRemovesLeftoverInstructionShadows(t *testing.T) {
 	for _, name := range BotInstructionShadows {
 		sent = append(sent, BotFile{Path: name, Content: "Sent " + name})
 	}
-	if err := materializeBotFiles(dir, sent); err != nil {
+	if err := materializeBotFiles(dir, sent, nil); err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range BotInstructionShadows {
@@ -730,7 +839,7 @@ func TestMaterializeBotFilesLeavesADirectoryAtAShadowsName(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(dir, "CLAUDE.md", "notes"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := materializeBotFiles(dir, nil); err != nil {
+	if err := materializeBotFiles(dir, nil, nil); err != nil {
 		t.Fatalf("materialize: %v", err)
 	}
 	if st, err := os.Stat(filepath.Join(dir, "CLAUDE.md")); err != nil || !st.IsDir() {

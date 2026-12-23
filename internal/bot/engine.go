@@ -284,6 +284,13 @@ func (p PaseoLauncher) StartTurn(ctx context.Context, tx pgx.Tx, s StartSpec) (D
 			}
 		}
 	}
+	if len(s.Args.KeepFiles) > 0 {
+		if ok, err := hostKeepsFiles(ctx, tx, host); err != nil {
+			return Dispatch{}, err
+		} else if !ok { // an older host refuses the field, and removes no companion file
+			s.Args.KeepFiles = nil
+		}
+	}
 	return enqueue(ctx, tx, host, hostclient.BotTurnStartKind, s.Args, startTTL, s.Now)
 }
 
@@ -302,10 +309,17 @@ func (p PaseoLauncher) RunGate(ctx context.Context, tx pgx.Tx, s GateSpec) (Disp
 			return Dispatch{}, err
 		}
 		if !lanes {
-			s.Args.LaneID, s.Args.Files = "", nil
+			s.Args.LaneID, s.Args.Files, s.Args.KeepFiles = "", nil, nil
 		} else if err := tx.QueryRow(ctx, `SELECT coalesce((SELECT id::text FROM bot_turns WHERE lane_id = $1 AND host = $2 AND own_folder
 			ORDER BY started_at DESC LIMIT 1), '')`, s.Args.LaneID, host).Scan(&s.Args.AfterTurn); err != nil {
 			return Dispatch{}, err
+		}
+	}
+	if len(s.Args.KeepFiles) > 0 {
+		if ok, err := hostKeepsFiles(ctx, tx, host); err != nil {
+			return Dispatch{}, err
+		} else if !ok {
+			s.Args.KeepFiles = nil
 		}
 	}
 	return enqueue(ctx, tx, host, hostclient.BotGateRunKind, s.Args, cmp.Or(s.TTL, gateTTL), s.Now)
@@ -624,8 +638,30 @@ func addPending(ps []pending, p *pending) []pending {
 	return ps
 }
 
-// sentFileOrder sends companion skill files last: past maxSentFileBytes, they are what a turn goes without.
-const sentFileOrder = `path LIKE '` + hostclient.BotSkillsDir + `/%' AND path NOT LIKE '` + hostclient.BotSkillsDir + `/%/SKILL.md', path`
+// sentFileOrder is the order a turn's files are sent in, up to a sendRoom: what the bot is and keeps
+// (its files at the top, each SKILL.md, state) first, and companion skill files last.
+const sentFileOrder = `CASE WHEN path !~ '/' OR path LIKE 'state/%' OR path ~ '^` + hostclient.BotSkillsDir + `/[^/]+/SKILL[.]md$' THEN 0
+	WHEN path LIKE '` + hostclient.BotSkillsDir + `/%' THEN 2 ELSE 1 END, path`
+
+// sendRoom is how many more bot files, and bytes of them, a command to a host takes.
+type sendRoom struct{ files, bytes int }
+
+// take reports whether content still fits, and if so counts it.
+func (r *sendRoom) take(content string) bool {
+	if r.files < 1 || len(content) > r.bytes {
+		return false
+	}
+	r.files--
+	r.bytes -= len(content)
+	return true
+}
+
+// hostKeepsFiles reports whether host takes keepFiles (hosts.bot_keep_files).
+func hostKeepsFiles(ctx context.Context, tx pgx.Tx, host string) (bool, error) {
+	var ok bool
+	err := tx.QueryRow(ctx, `SELECT coalesce((SELECT bot_keep_files FROM hosts WHERE name = $1), false)`, host).Scan(&ok)
+	return ok, err
+}
 
 // sentFile is one of a bot's files, with its SHA-256, as a turn's start may send it.
 type sentFile struct {
@@ -851,7 +887,7 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 		}
 		base := map[string]string{}
 		curAll := map[string]string{}
-		size, budget := 0, maxSentFileBytes-(attached+2)/3*4
+		room := sendRoom{hostclient.BotMaxFiles, maxSentFileBytes - (attached+2)/3*4}
 		for _, f := range files {
 			if hostclient.BotFilePath(f.Path) != nil {
 				continue
@@ -859,10 +895,12 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 			// Track every valid bot file in curAll even if omitted from args.Files for budget,
 			// so a file left out because of a large attachment is never reported as "deleted".
 			curAll[f.Path] = f.sum
-			if size+len(f.Content) > budget {
+			if !room.take(f.Content) {
+				if hostclient.BotSkillCompanion(f.Path) && b.Runtime == RuntimePaseo {
+					args.KeepFiles = append(args.KeepFiles, f.Path)
+				}
 				continue
 			}
-			size += len(f.Content)
 			args.Files = append(args.Files, f.BotFile)
 			base[f.Path] = f.sum
 		}

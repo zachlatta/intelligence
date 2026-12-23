@@ -5333,9 +5333,11 @@ them, only the owner writes them: **Standing rules** beside + New bot on `/bots`
 <path>` with a signed-in browser's session cookie value. An agent token, whatever its actions, and a
 host key are refused (403), and a token's attempt is recorded (`bot_owner_rules_edit`). Any bot reads
 them (`intelligence bot owner-rules get`, or `/api/sql`). A bot with `legacy_prompt` (`legacyPrompt`, **Use legacy
-prompt** in its Settings, `--legacy-prompt`; false unless set) keeps the prompt from before them: no standing
+prompt** in its Settings; false unless set) keeps the prompt from before them: no standing
 rules, its skills as bare paths, and the earlier skill rules, byte for byte
-(`TestPromptLegacyOptOutMatchesPreChangeByteForByte`).
+(`TestPromptLegacyOptOutMatchesPreChangeByteForByte`). As that takes a bot off the rules, only the owner
+changes it, either way, or approves a proposal that does (`intelligence bot propose update <bot>
+--legacy-prompt`): an agent token is refused (403), also when it creates a bot or approves a proposal.
 
 **Threads, messages and turns.** Every bot has a default thread, made with it. A posted message
 queues a `bot_turns` row (`queued`), unless its thread already has a message turn waiting to
@@ -5691,11 +5693,14 @@ turn settling asks for the next as soon as it is due:
   `~/.local/share/intelligence/bots/<bot id>` (mode 0700; `hostclient.Watcher.BotsDir`), or with a
   `laneId` into `threads/<lane id>` under it (`internal/hostclient/botlanes.go`), refusing
   any path that is absolute, hidden, has `..` or passes through a symlink, and removes workspace
-  files the bot no longer has (but a skill's companion file only once the server has had it,
-  `.skill-files.json`: one not collected yet, or a binary, stays) and any `CLAUDE.md`, `CLAUDE.local.md` or `AGENTS.override.md` the
+  files the bot no longer has (but a skill's companion file only once the server has sent it,
+  `.skill-files.json`: one whose collect was lost, or a binary, stays) and any `CLAUDE.md`, `CLAUDE.local.md` or `AGENTS.override.md` the
   turn did not send (left from an earlier turn or written by the agent, one would stop its agent
   loading `AGENTS.md`); it writes the turn's id to `.turn`, and to `.turns/<agent id>` for the agent
-  that serves it. A skill's script (`#!`) is written executable. What the bot keeps in its main folder that is not a
+  that serves it. A start (and a gate's refresh) carries at most 2,000 files and 12 MiB, attachments included:
+  companion files are left out first, and named (`keepFiles`) so the host keeps its copies
+  (`hosts.bot_keep_files`). A folder syncs at most 1,000 companion files; the rest stay on the host.
+  A skill's script (`#!`) is written executable. What the bot keeps in its main folder that is not a
   bot file (data, a skill's binary) is linked into a lane's folder at the same path, and the main folder itself at `shared`.
   Each folder is a Paseo
   directory workspace: no Git repository. Unless the turn is isolated (`isolatedSession`), the
@@ -5904,8 +5909,8 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 
 | Route | Who | Does |
 | --- | --- | --- |
-| `POST /api/bots` | owner, token `create` | 201 the bot (`slug`, `name`, `role`, `primary`, `template`, `modelGroup`, `bgModelGroup`, `preferModel`, `bgPreferModel`, `legacyPrompt`, `provider`, `model`, `thinking`, `bgProvider`, `bgModel`, `bgThinking`, `runtime`, `host`, `repo`, `repoUrl`, `notifyPolicy`, `quietHours`, `files`) |
-| `PUT /api/bots/{id}` | owner, token `bot_edit` | change any field (and `status` `active` or `paused`, and `maxTurns`, how many turns run at once) |
+| `POST /api/bots` | owner, token `create` | 201 the bot (`slug`, `name`, `role`, `primary`, `template`, `modelGroup`, `bgModelGroup`, `preferModel`, `bgPreferModel`, `legacyPrompt` (owner only), `provider`, `model`, `thinking`, `bgProvider`, `bgModel`, `bgThinking`, `runtime`, `host`, `repo`, `repoUrl`, `notifyPolicy`, `quietHours`, `files`) |
+| `PUT /api/bots/{id}` | owner, token `bot_edit` | change any field (`legacyPrompt`: owner only; and `status` `active` or `paused`, and `maxTurns`, how many turns run at once) |
 | `DELETE /api/bots/{id}` | owner, token `bot_delete` | archive the bot |
 | `GET /api/bots/owner-rules` | owner, any token of scope `all`, a host key | 200 the owner's standing rules (`content`, `sha256`, `revision`, `updatedBy`, `updatedAt`; revision 0 when never set) |
 | `PUT /api/bots/owner-rules` `{"content", "expectSha256"?}` | owner only | 200 the rules saved, with a revision; 409 when they are not the ones `expectSha256` names (`new`: never set), 413 past 16 KiB, 403 for any agent token or host key |

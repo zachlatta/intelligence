@@ -60,6 +60,11 @@ ALTER TABLE bots
 
 COMMENT ON COLUMN bots.legacy_prompt IS 'When true, BuildPrompt uses the legacy prompt layout (pre-two-tier rules, bare skill paths) and omits account-level owner standing rules';
 
+ALTER TABLE hosts
+    ADD COLUMN bot_keep_files boolean NOT NULL DEFAULT false;
+
+COMMENT ON COLUMN hosts.bot_keep_files IS 'Its host client, as it last reported, syncs companion skill files and keeps on disk those a turn could not send (keepFiles); false for an older one, which neither syncs nor removes them';
+
 CREATE OR REPLACE VIEW bot_status WITH (security_invoker = true) AS
 SELECT b.id,
        b.account_id,

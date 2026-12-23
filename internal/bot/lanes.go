@@ -230,11 +230,14 @@ func (e *Engine) gateArgs(ctx context.Context, tx pgx.Tx, b Bot, routine, comman
 	if err != nil {
 		return args, err
 	}
-	size := 0
+	room := sendRoom{hostclient.BotMaxFiles, maxSentFileBytes}
 	for _, f := range files {
-		if hostclient.BotFilePath(f.Path) == nil && size+len(f.Content) <= maxSentFileBytes {
-			size += len(f.Content)
+		switch {
+		case hostclient.BotFilePath(f.Path) != nil:
+		case room.take(f.Content):
 			args.Files = append(args.Files, f)
+		case hostclient.BotSkillCompanion(f.Path):
+			args.KeepFiles = append(args.KeepFiles, f.Path)
 		}
 	}
 	return args, nil

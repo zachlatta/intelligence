@@ -539,10 +539,17 @@ func isUnique(err error, constraint string) bool {
 	return errors.As(err, &pg) && pg.Code == "23505" && (constraint == "" || pg.ConstraintName == constraint)
 }
 
+// errLegacyPromptOwnerOnly: legacyPrompt decides whether a bot follows the owner's standing rules, so
+// like the rules themselves (PutOwnerRules) it is not an agent token's to change, either way.
+var errLegacyPromptOwnerOnly = forbidden("only the account's owner changes legacyPrompt, which takes a bot off the owner's standing rules: propose it (intelligence bot propose update) for them to approve")
+
 // Create makes a bot, its default thread and its starter files (the template's, replaced by any
 // spec.Files gives), each file with its first revision. An agent's token must carry create; it
 // cannot make a primary bot.
 func (s *Store) Create(ctx context.Context, account int64, actor Actor, spec Spec) (Bot, error) {
+	if spec.LegacyPrompt && actor.TokenID != "" {
+		return Bot{}, errLegacyPromptOwnerOnly
+	}
 	slug := strings.TrimSpace(spec.Slug)
 	if !slugRe.MatchString(slug) {
 		return Bot{}, bad("slug %q: 1 to 48 lower-case letters, digits and -, starting with a letter or digit", slug)
@@ -716,7 +723,10 @@ func (s *Store) Update(ctx context.Context, account int64, actor Actor, ref stri
 		if p.Primary != nil {
 			b.Primary = *p.Primary
 		}
-		if p.LegacyPrompt != nil {
+		if p.LegacyPrompt != nil && *p.LegacyPrompt != b.LegacyPrompt {
+			if actor.TokenID != "" {
+				return errLegacyPromptOwnerOnly
+			}
 			b.LegacyPrompt = *p.LegacyPrompt
 		}
 		if p.MaxTurns != nil {

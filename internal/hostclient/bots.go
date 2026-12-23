@@ -53,7 +53,8 @@ const (
 	botCollectMaxBytes   = 8 << 20   // all the content one collect returns
 	botGateMaxOutput     = 1 << 20   // a gate's stdout (and, apart, its stderr)
 	botGateDefaultLimit  = 30 * time.Second
-	botMaxFiles          = 2000
+	BotMaxFiles          = 2000 // the bot files one command carries
+	botMaxSkillFiles     = 1000 // the companion skill files of a folder that are synced: leaves the others room in BotMaxFiles
 	botMaxPathBytes      = 512
 	botMaxPathDepth      = 8
 	botTurnFile          = ".turn" // the turn the bot's directory serves now, for `intelligence bot`
@@ -90,8 +91,12 @@ type BotTurnStartArgs struct {
 	// LaneID, a thread's or a routine's id, runs the turn in that lane's own folder, beside the
 	// bot's other turns; empty: in the bot's main folder. A host that does not report BotLanes
 	// refuses the field, so the server never sends it one.
-	LaneID          string            `json:"laneId,omitempty"`
-	Files           []BotFile         `json:"files,omitempty"`
+	LaneID string    `json:"laneId,omitempty"`
+	Files  []BotFile `json:"files,omitempty"`
+	// KeepFiles are the companion skill files the server has but had no room to send: what the folder
+	// has at those paths stays. A host that does not report BotKeepFiles refuses the field, and
+	// removes no such file anyway, so the server never sends it one.
+	KeepFiles       []string          `json:"keepFiles,omitempty"`
 	Provider        string            `json:"provider"`
 	Model           string            `json:"model,omitempty"`
 	Thinking        string            `json:"thinking,omitempty"`
@@ -135,6 +140,7 @@ type BotGateRunArgs struct {
 	// last turn on this host as the server knew it: once a newer one has the folder, they are stale
 	// and not written.
 	Files     []BotFile `json:"files,omitempty"`
+	KeepFiles []string  `json:"keepFiles,omitempty"` // as BotTurnStartArgs.KeepFiles
 	AfterTurn string    `json:"afterTurn,omitempty"`
 }
 
@@ -332,8 +338,8 @@ func parseBot(kind string, decode func(any) error) (any, error) {
 		if a.Container != nil && (a.Container.Image == "" || a.ReuseAgentID != "") {
 			return nil, errors.New("bot_turn_start: a container turn needs its image, and starts a fresh agent")
 		}
-		if len(a.Files) > botMaxFiles {
-			return nil, fmt.Errorf("bot_turn_start: at most %d files", botMaxFiles)
+		if len(a.Files) > BotMaxFiles {
+			return nil, fmt.Errorf("bot_turn_start: at most %d files", BotMaxFiles)
 		}
 		if len(a.Attachments) > attachment.MaxCount {
 			return nil, fmt.Errorf("bot_turn_start: at most %d attachments", attachment.MaxCount)
@@ -347,6 +353,11 @@ func parseBot(kind string, decode func(any) error) (any, error) {
 				return nil, fmt.Errorf("bot_turn_start: %s twice", f.Path)
 			}
 			seen[f.Path] = true
+		}
+		for _, p := range a.KeepFiles {
+			if err := BotFilePath(p); err != nil {
+				return nil, fmt.Errorf("bot_turn_start: %w", err)
+			}
 		}
 		return a, nil
 	case BotWorkspaceCollectKind:
@@ -380,8 +391,8 @@ func parseBot(kind string, decode func(any) error) (any, error) {
 		if strings.TrimSpace(a.Command) == "" || len(a.Command) > 4096 || strings.ContainsRune(a.Command, 0) {
 			return nil, errors.New("bot_gate_run needs a command of at most 4096 bytes")
 		}
-		if len(a.Files) > botMaxFiles || len(a.Files) > 0 && a.LaneID == "" {
-			return nil, fmt.Errorf("bot_gate_run: at most %d files, and only for a lane's folder", botMaxFiles)
+		if len(a.Files) > BotMaxFiles || len(a.Files) > 0 && a.LaneID == "" {
+			return nil, fmt.Errorf("bot_gate_run: at most %d files, and only for a lane's folder", BotMaxFiles)
 		}
 		for _, f := range a.Files {
 			if err := BotFilePath(f.Path); err != nil {
@@ -701,7 +712,7 @@ func writeBotFile(dir, rel, content string) error {
 	}
 	if werr == nil {
 		mode := fs.FileMode(0o600)
-		if strings.HasPrefix(content, "#!") && skillCompanion(rel) { // a skill's script, run by its path
+		if strings.HasPrefix(content, "#!") && BotSkillCompanion(rel) { // a skill's script, run by its path
 			mode = 0o700
 		}
 		werr = os.Chmod(tmp.Name(), mode)
@@ -724,11 +735,16 @@ var BotInstructionShadows = []string{"CLAUDE.md", "CLAUDE.local.md", "AGENTS.ove
 
 // materializeBotFiles makes dir's workspace files exactly files: each is written, and a workspace
 // file (BotWorkspaceKind) or instruction shadow (BotInstructionShadows) the turn did not send is
-// removed. Anything else there stays, a companion skill file the server never had (noteSkillFiles)
-// included.
-func materializeBotFiles(dir string, files []BotFile) error {
+// removed. Anything else there stays, a companion skill file the server never sent (notedSkillFiles)
+// or names in keep included.
+func materializeBotFiles(dir string, files []BotFile, keep []string) error {
 	want := map[string]bool{}
-	var skillFiles []string
+	synced, note := notedSkillFiles(dir), map[string]string{}
+	for _, p := range keep {
+		if sum, ok := synced[p]; ok && BotSkillCompanion(p) {
+			want[p], note[p] = true, sum
+		}
+	}
 	for _, f := range files {
 		if err := BotFilePath(f.Path); err != nil {
 			return err
@@ -737,8 +753,8 @@ func materializeBotFiles(dir string, files []BotFile) error {
 			return err
 		}
 		want[f.Path] = true
-		if skillCompanion(f.Path) {
-			skillFiles = append(skillFiles, f.Path)
+		if BotSkillCompanion(f.Path) {
+			note[f.Path] = sha256Hex(f.Content)
 		}
 	}
 	for _, name := range BotInstructionShadows {
@@ -753,16 +769,15 @@ func materializeBotFiles(dir string, files []BotFile) error {
 			return err
 		}
 	}
-	synced := notedSkillFiles(dir)
 	if err := walkBotWorkspace(dir, func(rel string, d fs.DirEntry) error {
-		if want[rel] || !d.Type().IsRegular() || skillCompanion(rel) && !synced[rel] {
+		if _, had := synced[rel]; want[rel] || !d.Type().IsRegular() || BotSkillCompanion(rel) && !had {
 			return nil
 		}
 		return os.Remove(filepath.Join(dir, filepath.FromSlash(rel)))
 	}); err != nil {
 		return err
 	}
-	return noteSkillFiles(dir, skillFiles)
+	return noteSkillFiles(dir, note)
 }
 
 // walkBotWorkspace calls fn for each entry at a workspace file's path (BotWorkspaceKind) in dir,
@@ -805,13 +820,21 @@ func sha256Hex(s string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// collectBotWorkspace is dir's workspace files that differ from base, and base's that are gone.
+// collectBotWorkspace is dir's workspace files that differ from base, and base's that are gone. The
+// companion skill files come last, so no number or size of them keeps another file from being saved;
+// a new one is taken only while the folder syncs fewer than botMaxSkillFiles.
 func collectBotWorkspace(dir string, base map[string]string) (BotFilesResult, error) {
 	r := BotFilesResult{Changed: []BotFileChange{}}
 	total := 0
 	present := map[string]bool{}
-	err := walkBotWorkspace(dir, func(rel string, d fs.DirEntry) error {
-		present[rel] = true
+	synced := notedSkillFiles(dir)
+	for p, sum := range base {
+		if BotSkillCompanion(p) {
+			synced[p] = sum
+		}
+	}
+	room, over := botMaxSkillFiles-len(synced), 0
+	take := func(rel string, d fs.DirEntry) error {
 		if d.Type()&fs.ModeSymlink != 0 {
 			if to, err := os.Readlink(filepath.Join(dir, filepath.FromSlash(rel))); err == nil && to == filepath.Join(filepath.Dir(filepath.Dir(dir)), filepath.FromSlash(rel)) {
 				return nil // linkShared's: the main folder's file
@@ -821,6 +844,12 @@ func collectBotWorkspace(dir string, base map[string]string) (BotFilesResult, er
 		}
 		if !d.Type().IsRegular() {
 			r.Skipped = append(r.Skipped, rel+": not a regular file")
+			return nil
+		}
+		start, had := synced[rel]
+		fresh := BotSkillCompanion(rel) && !had
+		if fresh && room <= 0 {
+			over++
 			return nil
 		}
 		info, err := d.Info()
@@ -846,7 +875,7 @@ func collectBotWorkspace(dir string, base map[string]string) (BotFilesResult, er
 		}
 		content := string(b)
 		sum := sha256Hex(content)
-		if base[rel] == sum {
+		if base[rel] == sum || had && start == sum {
 			return nil
 		}
 		if total+len(b) > botCollectMaxBytes {
@@ -856,10 +885,34 @@ func collectBotWorkspace(dir string, base map[string]string) (BotFilesResult, er
 		total += len(b)
 		kind, _ := BotWorkspaceKind(rel)
 		r.Changed = append(r.Changed, BotFileChange{Path: rel, Kind: kind, Content: content, SHA256: sum})
+		if fresh {
+			room--
+		}
 		return nil
+	}
+	type entry struct {
+		rel string
+		d   fs.DirEntry
+	}
+	var companions []entry
+	err := walkBotWorkspace(dir, func(rel string, d fs.DirEntry) error {
+		present[rel] = true
+		if BotSkillCompanion(rel) {
+			companions = append(companions, entry{rel, d})
+			return nil
+		}
+		return take(rel, d)
 	})
 	if err != nil {
 		return r, err
+	}
+	for _, c := range companions {
+		if err := take(c.rel, c.d); err != nil {
+			return r, err
+		}
+	}
+	if over > 0 {
+		r.Skipped = append(r.Skipped, fmt.Sprintf("%d files beside a SKILL.md: past the %d a bot's folder syncs", over, botMaxSkillFiles))
 	}
 	for p := range base {
 		if _, ok := BotWorkspaceKind(p); ok && !present[p] {
@@ -868,16 +921,6 @@ func collectBotWorkspace(dir string, base map[string]string) (BotFilesResult, er
 	}
 	slices.Sort(r.Deleted)
 	slices.SortFunc(r.Changed, func(a, b BotFileChange) int { return strings.Compare(a.Path, b.Path) })
-	skillFiles := slices.Collect(maps.Keys(notedSkillFiles(dir)))
-	noted := len(skillFiles)
-	for _, c := range r.Changed {
-		if skillCompanion(c.Path) {
-			skillFiles = append(skillFiles, c.Path)
-		}
-	}
-	if len(skillFiles) > noted {
-		return r, noteSkillFiles(dir, skillFiles)
-	}
 	return r, nil
 }
 
