@@ -259,4 +259,25 @@ describe("mcp_embed.ts", () => {
     await tick();
     expect(after).toContainEqual({ type: "intelligence:embed-decided", agentTokenId: id, decision: "deny" });
   });
+
+  test("compact Not now button posts intelligence:embed-not-now and time tags format locally without Z", async () => {
+    const schedID = "33333333-4444-4555-8666-777777777777";
+    dom = installDom({
+      url: `https://intel.example.test/embed/workflow-schedules/${schedID}?token=${EMBED_TOKEN}&compact=1`,
+      html: `<body>
+        <div id="embed" class="panel compact" data-kind="schedule" data-state="ready" data-schedule-id="${schedID}" data-token="${EMBED_TOKEN}" data-version="1766145600123456" data-status="pending_approval" data-decided="">
+          <time datetime="2026-12-22T18:24:16Z">2026-12-22T18:24:16Z</time>
+          <button type="button" data-action="not-now">Not now</button>
+          <p id="err" class="error" role="alert"></p>
+        </div></body>`,
+    });
+    const posted: unknown[] = [];
+    Object.defineProperty(window, "parent", { configurable: true, value: { postMessage: (msg: unknown) => posted.push(msg) } });
+    loadTSModule("mcp_embed.ts");
+    await tick();
+    const timeEl = document.querySelector("time");
+    expect(timeEl?.textContent).not.toContain("2026-12-22T18:24:16Z");
+    (document.querySelector('[data-action="not-now"]') as HTMLButtonElement).click();
+    expect(posted).toContainEqual({ type: "intelligence:embed-not-now" });
+  });
 });

@@ -86,6 +86,7 @@ type embedAgentTokenGrant struct {
 type embedChoice struct{ Value, Label string }
 
 type embedAgentTokenPageData struct {
+	Compact                         bool
 	State, Theme, Username, TokenID string
 	Token, Version, Decided, Error  string
 
@@ -214,6 +215,7 @@ func (a *app) embedAgentTokenPage(w http.ResponseWriter, r *http.Request) {
 	}
 	tok := r.URL.Query().Get("token")
 	data := embedAgentTokenPageData{
+		Compact: r.URL.Query().Get("compact") == "1",
 		State:   "invalid",
 		Theme:   normalizeEmbedTheme(r.URL.Query().Get("theme")),
 		TokenID: id,
@@ -401,8 +403,13 @@ func (a *app) embedFormDecideAgentToken(action string) http.HandlerFunc {
 			return
 		}
 		ctx := r.Context()
+		compact := r.PostForm.Get("compact") == "1"
 		back := func(key, value string) {
-			http.Redirect(w, r, embedRedirectURL("/embed/agent-tokens/"+id, tok, r.PostForm.Get("theme"), url.Values{key: {value}}), http.StatusSeeOther)
+			q := url.Values{key: {value}}
+			if compact {
+				q.Set("compact", "1")
+			}
+			http.Redirect(w, r, embedRedirectURL("/embed/agent-tokens/"+id, tok, r.PostForm.Get("theme"), q), http.StatusSeeOther)
 		}
 		record := func(outcome, detail string) {
 			if err := a.wf.RecordAgentTokenInlineAttempt(ctx, v.acct.ID, id, action, outcome, detail); err != nil {

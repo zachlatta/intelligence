@@ -79,7 +79,7 @@ def run_approval_on_bots_page(browser, page_origin, bot_slug):
 
     page.goto(f"{page_origin}/bots/{bot_slug}", wait_until="domcontentloaded")
     card = page.frame_locator("iframe.mcp-app-frame").first
-    card.get_by_text("Waiting for your decision").first.wait_for(timeout=15000)
+    card.locator(".card-summary").first.wait_for(timeout=15000)
 
     inner = card.frame_locator("iframe.embed-frame")
     approve_btn = inner.get_by_role("button", name="Approve")
@@ -87,7 +87,7 @@ def run_approval_on_bots_page(browser, page_origin, bot_slug):
     approve_btn.click()
 
     try:
-        card.get_by_text("Approved · waiting for the agent to claim it").first.wait_for(timeout=10000)
+        card.locator(".decided-line").get_by_text("Approved").first.wait_for(timeout=10000)
     except Exception:
         print("DIAG form_statuses:", form_statuses)
         print("DIAG console_msgs:", console_msgs)

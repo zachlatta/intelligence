@@ -17,8 +17,9 @@ import { fetchJSON, querySQL } from "../api/client";
 import type { BotStreamCard, SQLResponse } from "../api/types.gen";
 
 export const MCP_APPS_PROTOCOL = "2026-01-26";
-const MIN_FRAME_HEIGHT = 84;
+const MIN_FRAME_HEIGHT = 40;
 const MAX_FRAME_HEIGHT = 1400;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 type Obj = Record<string, unknown>;
 
@@ -306,6 +307,30 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
           .catch((err: unknown) => {
             const message = err instanceof Error ? err.message : String(err);
             if (id !== undefined) replyError(id, -32000, message || "could not send message");
+          });
+        return;
+      }
+      case "intelligence/undo-proposal":
+      case "intelligence/revoke-agent-token": {
+        if (!firstParty) {
+          if (id !== undefined) replyError(id, -32601, "action is only available to first-party apps");
+          return;
+        }
+        const targetId = typeof params.id === "string" ? params.id : "";
+        if (!UUID_RE.test(targetId)) {
+          if (id !== undefined) replyError(id, -32602, "valid id is required");
+          return;
+        }
+        const url = method === "intelligence/undo-proposal"
+          ? `/api/workflow-proposals/${encodeURIComponent(targetId)}/undo`
+          : `/api/agent-tokens/${encodeURIComponent(targetId)}/revoke`;
+        void fetchJSON<Obj, Obj>("POST", url, {}, { redirectOnUnauthorized: true })
+          .then(() => {
+            if (id !== undefined) replyResult(id, {});
+          })
+          .catch((err: unknown) => {
+            const message = err instanceof Error ? err.message : String(err);
+            if (id !== undefined) replyError(id, -32000, message || "request failed");
           });
         return;
       }

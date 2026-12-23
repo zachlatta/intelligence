@@ -76,11 +76,18 @@ button:focus-visible, input:focus-visible, textarea:focus-visible { outline: 2px
 .facts dt { color: var(--i-muted); font-weight: 600; }
 .facts dd { margin: 0; overflow-wrap: anywhere; }
 .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
+.panel.compact { border: 0; padding: 0; gap: 6px; }
+.compact-actions { display: flex; gap: 8px; align-items: center; }
+.compact-actions > form { flex: 1 1 0; display: flex; margin: 0; }
+.compact-actions button { flex: 1 1 0; min-height: 36px; }
+details.compact-more > summary { cursor: pointer; font-size: 12px; color: var(--i-muted); list-style: none; }
+details.compact-more > summary::-webkit-details-marker { display: none; }
+details.compact-more[open] > summary { margin-bottom: 6px; }
 </style>
 </head>
 {{end}}{{template "embedhead" .}}
 <body>
-<div id="embed" class="panel"
+<div id="embed" class="panel{{if .Compact}} compact{{end}}"
   data-state="{{.State}}"
   data-proposal-id="{{.ProposalID}}"
   data-revision="{{.Revision}}"
@@ -96,6 +103,48 @@ button:focus-visible, input:focus-visible, textarea:focus-visible { outline: 2px
   <p id="err" class="error" role="alert">{{.Error}}</p>
 {{else if eq .State "not-found"}}
   <p class="muted">Proposal not found in {{.Username}}’s account.</p>
+  <p id="err" class="error" role="alert">{{.Error}}</p>
+{{else if and .Compact .Pending}}
+  {{if .SecretSlots}}
+  <div class="slots">
+    {{if not .SecretsConfigured}}
+    <p class="muted">Optional secrets are unavailable (server secrets key not configured).</p>
+    {{else}}
+    {{range .SecretSlots}}
+    <div class="field">
+      <label for="secret-{{.Name}}">Secret: {{.Name}} (optional)</label>
+      {{if .Purpose}}<p class="slot-purpose">{{.Purpose}}</p>{{end}}
+      {{if .Multiline}}
+      <textarea id="secret-{{.Name}}" name="secret:{{.Name}}" form="approve-form" data-secret-name="{{.Name}}" autocomplete="off"></textarea>
+      {{else}}
+      <input id="secret-{{.Name}}" type="password" name="secret:{{.Name}}" form="approve-form" data-secret-name="{{.Name}}" autocomplete="off">
+      {{end}}
+    </div>
+    {{end}}
+    {{end}}
+  </div>
+  {{end}}
+  {{with .HostWarning}}<p class="status-bad" id="host-warning">{{.}}</p>{{end}}
+  <div class="compact-actions">
+    <form id="reject-form" class="action-form" method="POST" action="/embed/form/workflow-proposals/{{.ProposalID}}/reject">
+      <input type="hidden" name="token" value="{{.Token}}">
+      <input type="hidden" name="theme" value="{{.Theme}}">
+      <input type="hidden" name="compact" value="1">
+      <button type="submit" data-action="reject">Not now</button>
+    </form>
+    <form id="approve-form" class="action-form" method="POST" action="/embed/form/workflow-proposals/{{.ProposalID}}/approve">
+      <input type="hidden" name="token" value="{{.Token}}">
+      <input type="hidden" name="theme" value="{{.Theme}}">
+      <input type="hidden" name="compact" value="1">
+      <input type="hidden" name="revision" value="{{.Revision}}">
+      {{if .HostWarning}}<input type="hidden" name="acceptNoLogins" value="true">{{end}}
+      <button type="submit" class="primary" data-action="approve">Approve</button>
+    </form>
+  </div>
+  <details class="compact-more">
+    <summary>Add note</summary>
+    <input id="reject-reason" class="reject-reason" name="reason" form="reject-form" type="text" placeholder="Optional reason if declining" aria-label="Optional reason">
+  </details>
   <p id="err" class="error" role="alert">{{.Error}}</p>
 {{else if .Pending}}
   <div class="row">

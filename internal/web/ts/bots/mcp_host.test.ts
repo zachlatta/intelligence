@@ -236,4 +236,38 @@ describe("mcp_host", () => {
     expect(failReply.error.code).toBe(-32000);
     expect(failReply.error.message).toBe("bot paused");
   });
+
+  test("first-party undo/revoke actions call the existing API endpoints and size-changed allows 40px one-line cards", async () => {
+    env = installDom({ url: "https://intelligence.example.com/bots/chief" });
+    const win = env.window as unknown as Window;
+    const calls: Array<{ method: string; url: string }> = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      calls.push({ method: init?.method ?? "GET", url: String(url) });
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "Content-Type": "application/json" } });
+    }) as typeof fetch;
+    try {
+      mounted = mountMCPAppCard(sampleCard, {
+        window: win,
+        document: env.window.document as unknown as Document,
+      });
+      const frame = makeFakeFrame(win, mounted.iframe);
+      frame.send({ jsonrpc: "2.0", method: "ui/notifications/size-changed", params: { height: 44 } });
+      expect(mounted.iframe.style.height).toBe("44px");
+
+      const propId = "11111111-2222-4333-8444-555555555555";
+      const tokId = "44444444-5555-4666-8777-888888888888";
+      frame.send({ jsonrpc: "2.0", id: 20, method: "intelligence/undo-proposal", params: { id: propId } });
+      frame.send({ jsonrpc: "2.0", id: 21, method: "intelligence/revoke-agent-token", params: { id: tokId } });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(calls).toEqual([
+        { method: "POST", url: `/api/workflow-proposals/${propId}/undo` },
+        { method: "POST", url: `/api/agent-tokens/${tokId}/revoke` },
+      ]);
+      expect(frame.posted[0]).toEqual({ jsonrpc: "2.0", id: 20, result: {} });
+      expect(frame.posted[1]).toEqual({ jsonrpc: "2.0", id: 21, result: {} });
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });

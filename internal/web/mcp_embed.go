@@ -323,6 +323,7 @@ func embedErrorMessage(code string) string {
 }
 
 type embedProposalPageData struct {
+	Compact           bool
 	State             string
 	Theme             string
 	Username          string
@@ -419,6 +420,7 @@ func (a *app) embedProposalPage(w http.ResponseWriter, r *http.Request) {
 	theme := normalizeEmbedTheme(r.URL.Query().Get("theme"))
 	tok := r.URL.Query().Get("token")
 	data := embedProposalPageData{
+		Compact:    r.URL.Query().Get("compact") == "1",
 		State:      "invalid",
 		Theme:      theme,
 		ProposalID: id,
@@ -695,15 +697,23 @@ func (a *app) embedFormDecideProposal(action string) http.HandlerFunc {
 				ctx = workflow.WithDevboxAccepted(ctx)
 			}
 		}
+		compact := r.PostForm.Get("compact") == "1"
+		extra := func(k, val string) url.Values {
+			q := url.Values{k: {val}}
+			if compact {
+				q.Set("compact", "1")
+			}
+			return q
+		}
 		if err := a.wf.DecideWithSecrets(ctx, v.acct.ID, v.acct.Username, id, action, reason, secrets); err != nil {
 			errCode := "decide_failed"
 			var ref *workflow.Refusal
 			if errors.As(err, &ref) && ref.Conflict && strings.Contains(ref.Msg, "revision") {
 				errCode = "proposal_changed"
 			}
-			http.Redirect(w, r, embedRedirectURL("/embed/workflow-proposals/"+id, tok, theme, url.Values{"err": {errCode}}), http.StatusSeeOther)
+			http.Redirect(w, r, embedRedirectURL("/embed/workflow-proposals/"+id, tok, theme, extra("err", errCode)), http.StatusSeeOther)
 			return
 		}
-		http.Redirect(w, r, embedRedirectURL("/embed/workflow-proposals/"+id, tok, theme, url.Values{"decided": {action}}), http.StatusSeeOther)
+		http.Redirect(w, r, embedRedirectURL("/embed/workflow-proposals/"+id, tok, theme, extra("decided", action)), http.StatusSeeOther)
 	}
 }

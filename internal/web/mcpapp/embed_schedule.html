@@ -1,6 +1,6 @@
 {{template "embedhead" .}}
 <body>
-<div id="embed" class="panel"
+<div id="embed" class="panel{{if .Compact}} compact{{end}}"
   data-kind="schedule"
   data-state="{{.State}}"
   data-schedule-id="{{.ScheduleID}}"
@@ -16,6 +16,18 @@
   <p id="err" class="error" role="alert">{{.Error}}</p>
 {{else if eq .State "not-found"}}
   <p class="muted">Schedule not found in {{.Username}}’s account. It may have been deleted.</p>
+  <p id="err" class="error" role="alert">{{.Error}}</p>
+{{else if and .Compact .NeedsApproval}}
+  <div class="compact-actions">
+    <button type="button" data-action="not-now">Not now</button>
+    <form id="approve-form" class="action-form" method="POST" action="/embed/form/workflow-schedules/{{.ScheduleID}}/approve">
+      <input type="hidden" name="token" value="{{.Token}}">
+      <input type="hidden" name="theme" value="{{.Theme}}">
+      <input type="hidden" name="compact" value="1">
+      <input type="hidden" name="version" value="{{.Version}}">
+      <button type="submit" class="primary" data-action="approve">Approve</button>
+    </form>
+  </div>
   <p id="err" class="error" role="alert">{{.Error}}</p>
 {{else if .NeedsApproval}}
   <div class="row">

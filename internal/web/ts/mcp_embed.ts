@@ -46,8 +46,27 @@ async function readErrorText(resp: Response): Promise<string> {
   return text || `Request failed (${resp.status})`;
 }
 
+function formatLocalTimes(): void {
+  document.querySelectorAll<HTMLTimeElement>("time[datetime]").forEach((el) => {
+    const raw = el.getAttribute("datetime") ?? "";
+    if (!raw) return;
+    const d = new Date(raw);
+    if (!Number.isNaN(d.getTime())) el.textContent = d.toLocaleString();
+  });
+}
+
 function init(): void {
   if (!rootEl) return;
+  formatLocalTimes();
+
+  document.querySelectorAll<HTMLButtonElement>('[data-action="not-now"]').forEach((btn) => {
+    btn.addEventListener("click", () => {
+      postToParent({ type: "intelligence:embed-not-now" });
+    });
+  });
+  document.querySelectorAll<HTMLDetailsElement>("details.compact-more").forEach((el) => {
+    el.addEventListener("toggle", () => reportHeight());
+  });
 
   // When an outer host sandbox omits allow-same-origin (e.g. T3 Code's allow-scripts allow-forms),
   // this frame has an opaque origin ("null"), so fetch() sends Origin: null and is refused by
@@ -173,6 +192,7 @@ function init(): void {
       });
       if (scheduleID && resp.status === 412) {
         // The schedule changed since this panel drew it: draw the new version, saying why.
+        postToParent({ type: "intelligence:embed-changed" });
         const u = new URL(window.location.href);
         u.searchParams.set("err", "schedule_changed");
         window.location.replace(u.toString());
@@ -181,6 +201,7 @@ function init(): void {
       if (!resp.ok) {
         const msg = await readErrorText(resp);
         if (!scheduleID && action === "approve" && resp.status === 409 && msg.includes("revision")) {
+          postToParent({ type: "intelligence:embed-changed" });
           const u = new URL(window.location.href);
           u.searchParams.set("err", "proposal_changed");
           window.location.replace(u.toString());

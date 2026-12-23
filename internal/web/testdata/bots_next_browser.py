@@ -357,7 +357,7 @@ def switching(browser):
     # an MCP App stays as it is, whatever else happens (its page is loaded once)
     frame = app.chat.locator("iframe.mcp-app-frame")
     expect(frame).to_have_count(1)
-    app.chat.frame_locator("iframe.mcp-app-frame").get_by_text("Waiting for your decision").first.wait_for()
+    app.chat.frame_locator("iframe.mcp-app-frame").locator(".card-summary").first.wait_for()
     app.chat.frame_locator("iframe.mcp-app-frame").frame_locator("iframe.embed-frame").get_by_role("button", name="Approve").wait_for()
     loads = []
     app.page.on("framenavigated", lambda f: loads.append(f.url) if f != app.page.main_frame else None)

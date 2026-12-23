@@ -1,0 +1,225 @@
+"""Headless Chromium E2E test of all 4 approval card types in Bot Chat at 412x915 and desktop.
+
+Verifies:
+- Pending card height <= 400 px at 412x915 and 1100x800 for agent token, proposal, schedule, and sign-off.
+- Not now and Approve sit side by side, with Approve the only filled (.primary) button.
+- No full UUID, Z time, or raw JSON outside Details.
+- Details toggles cleanly.
+- Sign-off wrong password shows one plain sentence error and leaves buttons usable; right password folds to one line.
+- Schedule Not now defers locally with Review to reopen; Approve folds to one line.
+- Proposal Approve folds to one line.
+- Agent token decided elsewhere folds within 5s and 1-tap Revoke works.
+- /workflow-proposals page still loads cleanly.
+Exit 77 skips when Playwright/Chromium is unavailable.
+"""
+import glob
+import json
+import re
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+try:
+    from playwright.sync_api import sync_playwright
+except Exception as exc:
+    print(f"SKIP: playwright unavailable: {exc}")
+    sys.exit(77)
+
+base_url, username, password, tok_id, prop_id, sched_id, run_id = sys.argv[1:8]
+shot_dir = Path(sys.argv[8]) if len(sys.argv) > 8 and sys.argv[8] else None
+if shot_dir:
+    shot_dir.mkdir(parents=True, exist_ok=True)
+
+UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
+Z_TIME_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z")
+
+
+def cached_chromium():
+    for pat in [
+        Path.home() / ".cache" / "ms-playwright" / "chromium_headless_shell-*" / "chrome-headless-shell-*" / "chrome-headless-shell",
+        Path.home() / "Library" / "Caches" / "ms-playwright" / "chromium_headless_shell-*" / "chrome-headless-shell-*" / "chrome-headless-shell",
+    ]:
+        found = sorted(glob.glob(str(pat)))
+        if found:
+            return found[-1]
+    return None
+
+
+def check(cond, msg):
+    if not cond:
+        print("FAIL:", msg)
+        sys.exit(1)
+
+
+def login_cookie(origin):
+    req = urllib.request.Request(
+        origin + "/api/session",
+        data=json.dumps({"username": username, "password": password}).encode(),
+        method="POST",
+        headers={"Content-Type": "application/json", "Sec-Fetch-Site": "same-origin"},
+    )
+    with urllib.request.urlopen(req) as resp:
+        raw = resp.headers.get("Set-Cookie", "")
+    pair = raw.split(";", 1)[0]
+    name, value = pair.split("=", 1)
+    return name, value
+
+
+def visible_text_outside_details(card_frame):
+    return card_frame.locator("#app").evaluate("""el => {
+        const clone = el.cloneNode(true);
+        clone.querySelectorAll('details').forEach(d => d.remove());
+        return clone.textContent || '';
+    }""")
+
+
+def check_pending_card(page, idx, label, viewport_name):
+    frame = page.locator("iframe.mcp-app-frame").nth(idx)
+    frame.wait_for(timeout=15000)
+    frame.scroll_into_view_if_needed()
+    card = page.frame_locator("iframe.mcp-app-frame").nth(idx)
+    try:
+        card.locator(".card-summary").first.wait_for(timeout=10000)
+    except Exception:
+        print(f"DIAG {viewport_name} {label} #app:", card.locator("#app").inner_text())
+        raise
+    inner = card.frame_locator("iframe.embed-frame")
+    approve_btn = inner.get_by_role("button", name="Approve")
+    not_now_btn = inner.get_by_role("button", name="Not now")
+    approve_btn.wait_for(timeout=15000)
+    not_now_btn.wait_for(timeout=15000)
+    page.wait_for_timeout(350)
+
+    box = frame.bounding_box()
+    check(box is not None and box["height"] <= 400, f"{viewport_name} {label} height = {box} (> 400px)")
+
+    # Side-by-side buttons: tops within 6px of each other, Approve is the only .primary button.
+    b_not = not_now_btn.bounding_box()
+    b_app = approve_btn.bounding_box()
+    check(b_not and b_app and abs(b_not["y"] - b_app["y"]) <= 6, f"{viewport_name} {label} buttons not side by side: {b_not} vs {b_app}")
+    primary_count = card.locator("button.primary").count() + inner.locator("button.primary").count()
+    check(primary_count == 1, f"{viewport_name} {label} expected 1 filled primary button, got {primary_count}")
+
+    vis = visible_text_outside_details(card)
+    check(not UUID_RE.search(vis), f"{viewport_name} {label} leaked full UUID outside Details: {vis}")
+    check(not Z_TIME_RE.search(vis), f"{viewport_name} {label} leaked Z time outside Details: {vis}")
+    check('{"' not in vis, f"{viewport_name} {label} leaked raw JSON outside Details: {vis}")
+    print(f"{viewport_name} {label}: height={int(box['height'])}px")
+    return box["height"]
+
+
+with sync_playwright() as p:
+    exe = cached_chromium()
+    try:
+        browser = p.chromium.launch(executable_path=exe) if exe else p.chromium.launch()
+    except Exception as exc:
+        print(f"SKIP: chromium unavailable: {exc}")
+        sys.exit(77)
+
+    cname, cval = login_cookie(base_url)
+
+    # 1. Measure all 4 cards at Desktop (1100x800)
+    ctx_desk = browser.new_context(viewport={"width": 1100, "height": 800})
+    ctx_desk.add_cookies([{"name": cname, "value": cval, "url": base_url}])
+    page_desk = ctx_desk.new_page()
+    page_desk.goto(f"{base_url}/bots/cards-bot", wait_until="domcontentloaded")
+    for idx, label in [(0, "proposal"), (1, "schedule"), (2, "signoff"), (3, "agent_token")]:
+        check_pending_card(page_desk, idx, label, "desktop")
+    ctx_desk.close()
+
+    # 2. Measure and exercise all 4 cards at Phone (412x915)
+    ctx = browser.new_context(viewport={"width": 412, "height": 915}, is_mobile=True, has_touch=True)
+    ctx.add_cookies([{"name": cname, "value": cval, "url": base_url}])
+    page = ctx.new_page()
+    page.goto(f"{base_url}/bots/cards-bot", wait_until="domcontentloaded")
+    for idx, label in [(0, "proposal"), (1, "schedule"), (2, "signoff"), (3, "agent_token")]:
+        check_pending_card(page, idx, label, "phone")
+
+    if shot_dir:
+        page.locator("iframe.mcp-app-frame").nth(0).scroll_into_view_if_needed()
+        page.wait_for_timeout(200)
+        page.screenshot(path=str(shot_dir / "after-proposal-phone-pending.png"))
+        page.locator("iframe.mcp-app-frame").nth(1).scroll_into_view_if_needed()
+        page.wait_for_timeout(200)
+        page.screenshot(path=str(shot_dir / "after-schedule-phone-pending.png"))
+        page.locator("iframe.mcp-app-frame").nth(2).scroll_into_view_if_needed()
+        page.wait_for_timeout(200)
+        page.screenshot(path=str(shot_dir / "after-signoff-phone-pending.png"))
+
+    # Details toggle on proposal
+    prop_card = page.frame_locator("iframe.mcp-app-frame").nth(0)
+    prop_card.locator("details.card-details > summary").click()
+    prop_card.get_by_text(prop_id).first.wait_for(timeout=5000)
+    prop_card.locator("details.card-details > summary").click()
+
+    # Sign-off: wrong password shows plain error and leaves buttons usable; right password approves & folds
+    signoff_frame = page.locator("iframe.mcp-app-frame").nth(2)
+    signoff_card = page.frame_locator("iframe.mcp-app-frame").nth(2)
+    signoff_inner = signoff_card.frame_locator("iframe.embed-frame")
+    signoff_inner.locator("#approve-password").fill("wrong-password")
+    signoff_inner.get_by_role("button", name="Approve").click()
+    signoff_inner.locator("#err").get_by_text("password").wait_for(timeout=10000)
+    check(not signoff_inner.get_by_role("button", name="Approve").is_disabled(), "signoff Approve disabled after error")
+    signoff_inner.locator("#approve-password").fill(password)
+    signoff_inner.get_by_role("button", name="Approve").click()
+    signoff_card.locator(".decided-line").wait_for(timeout=10000)
+    page.wait_for_timeout(300)
+    check(signoff_frame.bounding_box()["height"] <= 64, f"signoff decided height too tall: {signoff_frame.bounding_box()}")
+
+    # Schedule: Not now defers locally, Review reopens, Approve folds to one line
+    sched_frame = page.locator("iframe.mcp-app-frame").nth(1)
+    sched_card = page.frame_locator("iframe.mcp-app-frame").nth(1)
+    sched_card.frame_locator("iframe.embed-frame").get_by_role("button", name="Not now").click()
+    sched_card.locator(".decided-line").get_by_text("Left for later").wait_for(timeout=5000)
+    sched_card.get_by_role("button", name="Review").click()
+    sched_card.frame_locator("iframe.embed-frame").get_by_role("button", name="Approve").wait_for(timeout=10000)
+    sched_card.frame_locator("iframe.embed-frame").get_by_role("button", name="Approve").click()
+    sched_card.locator(".decided-line").get_by_text("Approved").wait_for(timeout=10000)
+    page.wait_for_timeout(300)
+    check(sched_frame.bounding_box()["height"] <= 64, f"schedule decided height too tall: {sched_frame.bounding_box()}")
+
+    # Proposal: Approve folds to one line
+    prop_frame = page.locator("iframe.mcp-app-frame").nth(0)
+    prop_card.frame_locator("iframe.embed-frame").get_by_role("button", name="Approve").click()
+    try:
+        prop_card.locator(".decided-line").get_by_text("Approved").wait_for(timeout=10000)
+    except Exception:
+        print("DIAG prop card:", prop_card.locator("#app").inner_text())
+        try:
+            print("DIAG prop err:", prop_card.frame_locator("iframe.embed-frame").locator("#err").inner_text())
+        except Exception as e:
+            print("DIAG prop err read failed:", e)
+        raise
+    page.wait_for_timeout(300)
+    check(prop_frame.bounding_box()["height"] <= 64, f"proposal decided height too tall: {prop_frame.bounding_box()}")
+
+    # Agent token: decided elsewhere via API folds within 5s, and 1-tap Revoke works
+    tok_frame = page.locator("iframe.mcp-app-frame").nth(3)
+    tok_card = page.frame_locator("iframe.mcp-app-frame").nth(3)
+    t0 = time.monotonic()
+    req = urllib.request.Request(
+        f"{base_url}/api/agent-tokens/{tok_id}/approve",
+        data=b"{}",
+        method="POST",
+        headers={"Content-Type": "application/json", "Sec-Fetch-Site": "same-origin", "Cookie": f"{cname}={cval}"},
+    )
+    with urllib.request.urlopen(req) as resp:
+        check(resp.status == 200, f"approve elsewhere = {resp.status}")
+    tok_card.locator(".decided-line").get_by_text("Approved").wait_for(timeout=5000)
+    fold_sec = time.monotonic() - t0
+    check(fold_sec <= 5.0, f"live fold took {fold_sec:.2f}s (> 5s)")
+    print(f"live fold elsewhere: {fold_sec:.2f}s")
+    page.wait_for_timeout(300)
+    check(tok_frame.bounding_box()["height"] <= 64, f"token decided height too tall: {tok_frame.bounding_box()}")
+    tok_card.get_by_role("button", name="Revoke").click()
+    tok_card.locator(".decided-line").get_by_text("Revoked").wait_for(timeout=10000)
+
+    # Check /workflow-proposals still loads cleanly
+    page.goto(f"{base_url}/workflow-proposals", wait_until="domcontentloaded")
+    check("Workflow proposals" in page.content() or "Proposals" in page.content(), "/workflow-proposals did not render")
+
+    ctx.close()
+    browser.close()
+
+print("ok")

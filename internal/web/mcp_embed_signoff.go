@@ -60,6 +60,7 @@ func parseAsk(raw string) int64 {
 }
 
 type embedSignoffPageData struct {
+	Compact                        bool
 	State, Theme, Username, RunID  string
 	Ask                            int64
 	Token, Version, Decided, Error string
@@ -117,11 +118,12 @@ func (a *app) embedSignoffPage(w http.ResponseWriter, r *http.Request) {
 	tok := r.URL.Query().Get("token")
 	ask := parseAsk(r.URL.Query().Get("ask"))
 	data := embedSignoffPageData{
-		State: "invalid",
-		Theme: normalizeEmbedTheme(r.URL.Query().Get("theme")),
-		RunID: id,
-		Ask:   ask,
-		Error: signoffEmbedError(r.URL.Query().Get("err")),
+		Compact: r.URL.Query().Get("compact") == "1",
+		State:   "invalid",
+		Theme:   normalizeEmbedTheme(r.URL.Query().Get("theme")),
+		RunID:   id,
+		Ask:     ask,
+		Error:   signoffEmbedError(r.URL.Query().Get("err")),
 	}
 	vw, err := viewer{}, errEmbedTokenInvalid
 	if ask > 0 {
@@ -244,9 +246,13 @@ func (a *app) embedFormDecideSignoff(action string) http.HandlerFunc {
 			return
 		}
 		ctx := r.Context()
+		compact := r.PostForm.Get("compact") == "1"
 		back := func(key, value string) {
-			http.Redirect(w, r, embedRedirectURL("/embed/signoffs/"+id, tok, r.PostForm.Get("theme"),
-				url.Values{"ask": {strconv.FormatInt(ask, 10)}, key: {value}}), http.StatusSeeOther)
+			q := url.Values{"ask": {strconv.FormatInt(ask, 10)}, key: {value}}
+			if compact {
+				q.Set("compact", "1")
+			}
+			http.Redirect(w, r, embedRedirectURL("/embed/signoffs/"+id, tok, r.PostForm.Get("theme"), q), http.StatusSeeOther)
 		}
 		record := func(outcome, detail string) {
 			if err := a.wf.RecordSignoffInlineAttempt(ctx, v.acct.ID, id, ask, action, outcome, detail); err != nil {

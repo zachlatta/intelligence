@@ -29,9 +29,28 @@
     const text = (await resp.text()).trim();
     return text || `Request failed (${resp.status})`;
   }
+  function formatLocalTimes() {
+    document.querySelectorAll("time[datetime]").forEach((el) => {
+      const raw = el.getAttribute("datetime") ?? "";
+      if (!raw)
+        return;
+      const d = new Date(raw);
+      if (!Number.isNaN(d.getTime()))
+        el.textContent = d.toLocaleString();
+    });
+  }
   function init() {
     if (!rootEl)
       return;
+    formatLocalTimes();
+    document.querySelectorAll('[data-action="not-now"]').forEach((btn) => {
+      btn.addEventListener("click", () => {
+        postToParent({ type: "intelligence:embed-not-now" });
+      });
+    });
+    document.querySelectorAll("details.compact-more").forEach((el) => {
+      el.addEventListener("toggle", () => reportHeight());
+    });
     const opaqueOrigin = window.origin === "null";
     let submitting = false;
     const proposalID = rootEl.dataset.proposalId ?? "";
@@ -138,6 +157,7 @@
           body: JSON.stringify(payload)
         });
         if (scheduleID && resp.status === 412) {
+          postToParent({ type: "intelligence:embed-changed" });
           const u = new URL(window.location.href);
           u.searchParams.set("err", "schedule_changed");
           window.location.replace(u.toString());
@@ -146,6 +166,7 @@
         if (!resp.ok) {
           const msg = await readErrorText(resp);
           if (!scheduleID && action === "approve" && resp.status === 409 && msg.includes("revision")) {
+            postToParent({ type: "intelligence:embed-changed" });
             const u = new URL(window.location.href);
             u.searchParams.set("err", "proposal_changed");
             window.location.replace(u.toString());

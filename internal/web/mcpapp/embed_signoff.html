@@ -18,7 +18,7 @@ details.reply-instead[open] > summary { margin-bottom: 6px; }
   .confirm button { flex: 1 1 100%; }
 }
 </style>
-<div id="embed" class="panel"
+<div id="embed" class="panel{{if .Compact}} compact{{end}}"
   data-kind="signoff"
   data-state="{{.State}}"
   data-run-id="{{.RunID}}"
@@ -58,6 +58,34 @@ details.reply-instead[open] > summary { margin-bottom: 6px; }
 {{else if eq .State "not-signoff"}}
   <p class="muted">This run is no longer on a sign-off step. Open it in Intelligence to see where it is.</p>
   <p id="err" class="error" role="alert">{{.Error}}</p>
+{{else if and .Compact .Decide}}
+  <p id="err" class="error" role="alert">{{.Error}}</p>
+  <form id="approve-form" class="decide" style="border-top:0;padding-top:0;" method="POST" action="/embed/form/signoffs/{{.RunID}}/approve" autocomplete="off">
+    <input type="hidden" name="token" value="{{.Token}}">
+    <input type="hidden" name="theme" value="{{.Theme}}">
+    <input type="hidden" name="compact" value="1">
+    <input type="hidden" name="version" value="{{.Version}}">
+    <input id="approve-password" type="password" name="password" placeholder="Intelligence password to approve" aria-label="Your Intelligence password" autocomplete="current-password" required>
+    <div class="compact-actions">
+      <button type="button" data-action="not-now">Not now</button>
+      <button type="submit" class="primary" data-action="approve">Approve</button>
+    </div>
+  </form>
+  <details class="reply-instead compact-more">
+    <summary>Reply without approving</summary>
+    <form id="reply-form" class="decide" style="border-top:0;padding-top:4px;" method="POST" action="/embed/form/signoffs/{{.RunID}}/reply" autocomplete="off">
+      <input type="hidden" name="token" value="{{.Token}}">
+      <input type="hidden" name="theme" value="{{.Theme}}">
+      <input type="hidden" name="compact" value="1">
+      <input type="hidden" name="version" value="{{.Version}}">
+      <textarea name="text" maxlength="20000" required placeholder="What should the run change or answer?" aria-label="Reply without approving"></textarea>
+      <input id="reply-password" type="password" name="password" placeholder="Intelligence password" aria-label="Your Intelligence password" autocomplete="current-password" required>
+      <button type="submit" data-action="reply">Send reply</button>
+    </form>
+  </details>
+{{else if .Compact}}
+  <p class="status tone-{{.StatusTone}}">{{.StatusText}}</p>
+  <p id="err" class="error" role="alert">{{.Error}}</p>
 {{else}}
   <div class="row">
     <p class="status tone-{{.StatusTone}}">{{.StatusText}}</p>
@@ -67,7 +95,7 @@ details.reply-instead[open] > summary { margin-bottom: 6px; }
   <section class="substance" aria-label="What the run asks you to sign off">
     <div class="substance-head">
       <span class="substance-op">{{.KindText}}</span>
-      {{if .AskedAt}}<span class="substance-meta">asked {{.AskedAt}}</span>{{end}}
+      {{if .AskedAt}}<span class="substance-meta">asked <time datetime="{{.AskedAt}}">{{.AskedAt}}</time></span>{{end}}
     </div>
     {{if .Title}}<p class="substance-wf">{{.Title}}</p>{{end}}
     <dl class="facts">

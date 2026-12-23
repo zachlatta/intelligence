@@ -40,7 +40,13 @@ afterEach(async () => {
   env = undefined;
 });
 
-function start(answer: (sql: string) => unknown, embedOrigin = "", hostContext: Record<string, unknown> = {}): Host {
+function start(
+  answer: (sql: string) => unknown,
+  embedOrigin = "",
+  hostContext: Record<string, unknown> = {},
+  hostInfo: { name: string; version: string } = { name: "fake-host", version: "1" },
+  onMethod?: (method: string, params: Record<string, unknown>) => { result?: unknown; error?: { code: number; message: string } } | undefined,
+): Host {
   const attr = embedOrigin ? ` data-embed-origin="${embedOrigin}"` : "";
   env = installDom({ html: `<head></head><body><main id="app"${attr}></main></body>` });
   const win = env.window as unknown as Window;
@@ -57,10 +63,11 @@ function start(answer: (sql: string) => unknown, embedOrigin = "", hostContext: 
       h.sent.push(msg);
       if (msg.id === undefined || !msg.method) return;
       let result: unknown = {};
+      let error: { code: number; message: string } | undefined;
       if (msg.method === "ui/initialize") {
         result = {
           protocolVersion: "2026-01-26",
-          hostInfo: { name: "fake-host", version: "1" },
+          hostInfo,
           hostCapabilities: { openLinks: {}, serverTools: {} },
           hostContext: { theme: "dark", styles: { variables: { "--background": "#101010", "--primary": "#5b8def", "bad name": "x" } }, ...hostContext },
         };
@@ -68,8 +75,12 @@ function start(answer: (sql: string) => unknown, embedOrigin = "", hostContext: 
         const sql = String((msg.params?.arguments as Record<string, unknown>)?.query ?? "");
         h.queries.push(sql);
         result = h.answer(sql);
+      } else if (onMethod) {
+        const custom = onMethod(msg.method, msg.params ?? {});
+        if (custom?.error) error = custom.error;
+        else if (custom && "result" in custom) result = custom.result;
       }
-      queueMicrotask(() => h.deliver({ jsonrpc: "2.0", id: msg.id, result }));
+      queueMicrotask(() => h.deliver(error ? { jsonrpc: "2.0", id: msg.id, error } as never : { jsonrpc: "2.0", id: msg.id, result }));
     },
   };
   Object.defineProperty(win, "parent", { configurable: true, value: parent });
@@ -737,5 +748,133 @@ describe("mcp review app", () => {
     expect(text()).toContain("Waiting on your sign-off");
     expect(text()).not.toContain("Answered");
     expect(text()).toContain("The run asks");
+  });
+
+  describe("bot chat compact mode", () => {
+    const chatHost = { name: "intelligence-bot-chat", version: "1" };
+
+    function visibleTextOutsideDetails(): string {
+      const clone = document.getElementById("app")!.cloneNode(true) as HTMLElement;
+      clone.querySelectorAll("details").forEach((d) => d.remove());
+      return clone.textContent ?? "";
+    }
+
+    test("agent token pending shows one sentence, up to 3 facts, wide-scope warning, compact embed, and no full id or Z time outside Details", async () => {
+      const embedURL = `${ORIGIN}/embed/agent-tokens/${AGENT_TOKEN}?token=v1.1.1000.2000.sig`;
+      const row = {
+        request: {
+          id: AGENT_TOKEN, status: "pending", effective_status: "pending",
+          requested_host: "host-1", requested_agent_id: "ag-99", reason: "Approve routine deploys",
+          requested_scope: "all", requested_scope_value: "", requested_actions: ["approve"],
+          requested_ttl_seconds: 3600, request_expires_at: "2026-12-22T18:24:16Z",
+          bot_id: "", bot_name: "", bot_slug: "",
+        },
+        workflows: [],
+      };
+      const h = start(() => sqlResult(row), ORIGIN, {}, chatHost);
+      await settle();
+      h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: AGENT_TOKEN, agentTokenURL: `${ORIGIN}/agent-tokens#token-${AGENT_TOKEN}`, embedURL } } });
+      await settle();
+
+      const vis = visibleTextOutsideDetails();
+      expect(vis).toContain("1 hour");
+      expect(vis).toContain("Approve routine deploys");
+      expect(vis).toContain("Wide scope");
+      expect(vis).not.toContain(AGENT_TOKEN);
+      expect(vis).not.toContain("2026-12-22T18:24:16Z");
+      expect(document.querySelectorAll(".card-facts .fact").length <= 3).toBe(true);
+      const frame = document.querySelector("iframe.embed-frame") as HTMLIFrameElement | null;
+      expect(frame?.src).toContain("compact=1");
+      expect(document.querySelector("details.card-details")).not.toBeNull();
+    });
+
+    test("agent token decided folds to one line with local time and 1-tap Revoke", async () => {
+      let status = "active";
+      let revokedAt: string | null = null;
+      const row = () => ({
+        request: {
+          id: AGENT_TOKEN, status: "approved", effective_status: status,
+          requested_host: "host-1", requested_agent_id: "ag-99", reason: "Approve routine deploys",
+          requested_scope: "repo", requested_scope_value: "org/app", requested_actions: ["approve"],
+          requested_ttl_seconds: 3600, decided_at: "2026-12-22T18:24:16Z", decided_by: "owner",
+          decided_via: "mcp_card", revoked_at: revokedAt,
+          scope: "repo", scope_value: "org/app", actions: ["approve"], ttl_seconds: 3600,
+        },
+        workflows: [],
+      });
+      const revoked: string[] = [];
+      const h = start(() => sqlResult(row()), ORIGIN, {}, chatHost, (method, params) => {
+        if (method === "intelligence/revoke-agent-token") {
+          revoked.push(String(params.id));
+          status = "revoked";
+          revokedAt = "2026-12-22T18:30:00Z";
+          return { result: {} };
+        }
+        return undefined;
+      });
+      await settle();
+      h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: AGENT_TOKEN, agentTokenURL: `${ORIGIN}/agent-tokens#token-${AGENT_TOKEN}`, embedURL: `${ORIGIN}/embed/agent-tokens/${AGENT_TOKEN}?token=v1.1.1000.2000.sig` } } });
+      await settle();
+
+      expect(document.querySelector(".decided-line")).not.toBeNull();
+      expect(document.querySelector("iframe.embed-frame")).toBeNull();
+      const vis = visibleTextOutsideDetails();
+      expect(vis).toContain("Approved");
+      expect(vis).not.toContain("2026-12-22T18:24:16Z");
+      expect(vis).not.toContain(AGENT_TOKEN);
+      click("revoke");
+      await settle();
+      expect(revoked).toEqual([AGENT_TOKEN]);
+      expect(visibleTextOutsideDetails()).toContain("Revoked");
+    });
+
+    test("plain run proposal uses needs.ts words, facts and order, and shows edited/devbox risks", async () => {
+      const embedURL = `${ORIGIN}/embed/workflow-proposals/${PROPOSAL}?token=v1.1.1000.2000.sig`;
+      const row = {
+        id: PROPOSAL, operation: "run", summary: "Fix the billing job", input: "Investigate invoice rounding.",
+        host: "auto", repo: "", proposer: "agent", proposed_by: "Scout", effective_status: "pending",
+        workflow_name: "Factory Task", workflow_host: "host-1", revision: 2, on_devbox: true, dep_count: 1,
+        project_mode: "match", project_directory: "", before_host: "host-1", secret_slots: "[]",
+      };
+      const h = start((sql) => (sql.includes("workflow_prefills") ? { isError: false, structuredContent: { columns: [], rows: [] } } : sqlResult(row)), ORIGIN, {}, chatHost);
+      await settle();
+      h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}`, embedURL } } });
+      await settle();
+
+      const vis = visibleTextOutsideDetails();
+      expect(vis).toContain("Found by the workflow");
+      expect(vis).toContain("Whichever is free");
+      expect(vis).toContain("after another run or request");
+      expect(vis).toContain("Edited");
+      expect(vis).toContain("devbox");
+      expect(vis).not.toContain(PROPOSAL);
+      expect((document.querySelector("iframe.embed-frame") as HTMLIFrameElement | null)?.src).toContain("compact=1");
+    });
+
+    test("applied edit proposal folds to one line with 1-tap Undo", async () => {
+      let eff = "applied";
+      const row = () => ({
+        id: PROPOSAL, operation: "update", summary: "Tighten deploy step", workflow_name: "Deploy",
+        effective_status: eff, decided_at: "2026-12-22T18:24:16Z", revision: 1,
+      });
+      const undone: string[] = [];
+      const h = start((sql) => (sql.includes("workflow_prefills") ? { isError: false, structuredContent: { columns: [], rows: [] } } : sqlResult(row())), ORIGIN, {}, chatHost, (method, params) => {
+        if (method === "intelligence/undo-proposal") {
+          undone.push(String(params.id));
+          eff = "undone";
+          return { result: {} };
+        }
+        return undefined;
+      });
+      await settle();
+      h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}` } } });
+      await settle();
+
+      expect(document.querySelector(".decided-line")).not.toBeNull();
+      click("undo");
+      await settle();
+      expect(undone).toEqual([PROPOSAL]);
+      expect(visibleTextOutsideDetails()).toContain("Undone");
+    });
   });
 });

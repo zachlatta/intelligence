@@ -18,6 +18,7 @@ import (
 	"testing"
 
 	"github.com/zachlatta/intelligence/internal/bot"
+	"github.com/zachlatta/intelligence/internal/hostclient"
 )
 
 func seedCardTestTargets(t *testing.T, ts *testServer, accountID int64) (proposalID, signoffRunID, scheduleID, tokenID string) {
@@ -621,6 +622,107 @@ func TestBotChatMCPAppApprovalBrowser(t *testing.T) {
 			t.Errorf("%s token %s status = %q %v, want approved", name, tokID, status, err)
 		}
 	}
+}
+
+// TestBotChatApprovalCardsBrowser verifies all 4 approval card types (proposal, schedule, sign-off,
+// agent token) in Bot Chat at 412x915 and desktop: <=400px height before decision, side-by-side
+// Not now / Approve with Approve the only filled button, no full IDs / Z times / raw JSON outside
+// Details, live folding within 5s when decided elsewhere, 1-tap Revoke, password step-up error
+// recovery, and /workflow-proposals unaffected.
+func TestBotChatApprovalCardsBrowser(t *testing.T) {
+	t.Parallel()
+	runner := uvPlaywrightRunner{require: botChatMCPAppBrowserRequired(os.Getenv(botChatMCPAppBrowserEnv))}
+	if skipped, reason, err := runner.check(t.Context()); err != nil {
+		t.Fatal(err)
+	} else if skipped {
+		t.Skip(reason)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseURL := "http://" + ln.Addr().String()
+	h, d := dbServerWithPublicURL(t, baseURL, func(c *Config) {
+		c.EmbedSigningKey = []byte("test-embed-signing-key-32-bytes!!")
+	})
+	ts := h.(*testServer)
+	srv := &httptest.Server{Listener: ln, Config: &http.Server{Handler: anon(h)}}
+	srv.Start()
+	t.Cleanup(srv.Close)
+
+	hostKey := keyOf(t, h, "host-1")
+	report := wfReport()
+	if ack := openStream(t, h, "host-1").call(hostclient.Frame{Type: hostclient.ReportFrame, Report: &report}); ack.Error != "" {
+		t.Fatal(ack.Error)
+	}
+	_, runID, schedID, tokID := seedCardTestTargets(t, ts, ts.acct.ID)
+	if _, err := d.Owner.Exec(t.Context(), `UPDATE workflow_runs SET orchestrator_id = 'ag-signoff' WHERE id = $1`, runID); err != nil {
+		t.Fatal(err)
+	}
+	// Create a valid workflow and run proposal via the real APIs so Approve starts a run cleanly.
+	wfRec := call(t, h, http.MethodPost, "/api/workflows",
+		`{"name":"Docs Sync","description":"Sync docs","definition":{"trigger":"task","host":"host-1","project":{"mode":"fixed","directory":"/w/docs"},"orchestrator":{"provider":"claude","model":"claude-opus-5-5","instructions":"Run the docs sync."},"steps":[{"id":"signoff","title":"Human sign-off","kind":"signoff","instructions":"Review and sign off."}]}}`, sameOriginFetch)
+	if wfRec.Code != http.StatusCreated {
+		t.Fatalf("create workflow = %d %s", wfRec.Code, wfRec.Body)
+	}
+	var wfResp struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(wfRec.Body.Bytes(), &wfResp); err != nil || wfResp.ID == "" {
+		t.Fatalf("decode workflow id: %v %s", err, wfRec.Body)
+	}
+	propRec := call(t, anon(h), http.MethodPost, "/api/workflow-proposals",
+		`{"operation":"run","workflowId":"`+wfResp.ID+`","summary":"Ship docs update","input":"Update README","host":"host-1"}`, hostJSON(hostKey))
+	if propRec.Code != http.StatusCreated {
+		t.Fatalf("create run proposal = %d %s", propRec.Code, propRec.Body)
+	}
+	var propResp struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(propRec.Body.Bytes(), &propResp); err != nil || propResp.ID == "" {
+		t.Fatalf("decode proposal id: %v %s", err, propRec.Body)
+	}
+	propID := propResp.ID
+	rec := call(t, h, http.MethodPost, "/api/bots", `{"slug":"cards-bot","name":"Cards Bot","provider":"claude","model":"claude-opus-5-5","bgProvider":"claude","bgModel":"claude-haiku-5-5"}`, sameOriginFetch)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create bot = %d %s", rec.Code, rec.Body)
+	}
+	var b bot.Bot
+	decodeBotBody(t, rec.Body.Bytes(), &b)
+
+	type cardSeed struct {
+		body, tool, result string
+	}
+	seeds := []cardSeed{
+		{"Proposal card", "show_proposal", `{"id":"` + propID + `","approvalURL":"` + baseURL + `/workflow-proposals/` + propID + `"}`},
+		{"Schedule card", "show_schedule", `{"id":"` + schedID + `","scheduleURL":"` + baseURL + `/schedules/` + schedID + `"}`},
+		{"Signoff card", "show_signoff", `{"id":"` + runID + `","signoffURL":"` + baseURL + `/workflow-runs/` + runID + `"}`},
+		{"Token card", "show_agent_token", `{"id":"` + tokID + `","agentTokenURL":"` + baseURL + `/agent-tokens#token-` + tokID + `"}`},
+	}
+	for i, s := range seeds {
+		if _, err := d.Owner.Exec(t.Context(), `WITH m AS (
+				INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
+				VALUES ($1, $2, $3, 'bot', 'bot', 'seed', $4, now() - $5 * interval '1 minute') RETURNING *
+			)
+			INSERT INTO bot_mcp_app_invocations (account_id, bot_id, thread_id, message_id, server, resource_uri, tool_name, tool_result)
+			SELECT account_id, bot_id, thread_id, id, 'intelligence', 'ui://intelligence/review', $6, $7::jsonb FROM m`,
+			ts.acct.ID, b.ID, b.DefaultThreadID, s.body, len(seeds)-i, s.tool, s.result); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	args := []string{baseURL, "someone", testPassword, tokID, propID, schedID, runID}
+	if shotDir := os.Getenv("APPROVAL_CARDS_SHOT_OUT"); shotDir != "" {
+		args = append(args, shotDir)
+	}
+	skipped, out, err := runner.runDriver(t.Context(), filepath.Join("testdata", "bot_chat_approval_cards_browser.py"), args...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if skipped {
+		t.Skip(out)
+	}
+	t.Log(strings.TrimSpace(out))
 }
 
 func TestBotChatMCPAppBrowserRunner(t *testing.T) {

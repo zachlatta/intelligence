@@ -18,7 +18,7 @@
 .any-repo { color: var(--i-bad); font-size: 11px; font-weight: 600; }
 .narrow-row .wf-list { display: flex; flex-direction: column; gap: 2px; flex: 1 1 100%; }
 </style>
-<div id="embed" class="panel"
+<div id="embed" class="panel{{if .Compact}} compact{{end}}"
   data-kind="agent_token"
   data-state="{{.State}}"
   data-agent-token-id="{{.TokenID}}"
@@ -34,6 +34,61 @@
 {{else if eq .State "not-found"}}
   <p class="muted">Agent token request not found in {{.Username}}’s account.</p>
   <p id="err" class="error" role="alert">{{.Error}}</p>
+{{else if and .Compact .Pending}}
+  <p id="err" class="error" role="alert">{{.Error}}</p>
+  {{if .Unfamiliar}}<p class="warn-box">This request has permissions this panel cannot show ({{range $i, $u := .Unfamiliar}}{{if $i}}, {{end}}{{$u}}{{end}}). Open it in Intelligence to review it all.</p>{{end}}
+  <form id="decide-form" class="narrow" style="border-top:0;padding-top:0;" method="POST" action="/embed/form/agent-tokens/{{.TokenID}}/deny" autocomplete="off">
+    <input type="hidden" name="token" value="{{.Token}}">
+    <input type="hidden" name="theme" value="{{.Theme}}">
+    <input type="hidden" name="compact" value="1">
+    <input type="hidden" name="version" value="{{.Version}}">
+    {{if not .Unfamiliar}}
+    <input type="hidden" name="actionsShown" value="1">
+    {{if eq .Asked.Scope "workflows"}}<input type="hidden" name="workflowsShown" value="1">{{end}}
+    {{if .Asked.Launch}}<input type="hidden" name="launchReposShown" value="1">{{end}}
+    {{end}}
+    <div class="compact-actions">
+      <button type="submit" data-action="deny" formaction="/embed/form/agent-tokens/{{.TokenID}}/deny">Not now</button>
+      {{if not .Unfamiliar}}<button type="submit" class="primary" data-action="approve" formaction="/embed/form/agent-tokens/{{.TokenID}}/approve">Approve</button>{{end}}
+    </div>
+    <details class="compact-more">
+      <summary>Narrow or add note</summary>
+      <div class="narrow" style="border-top:0;padding-top:4px;">
+        {{if not .Unfamiliar}}
+        <div class="narrow-row">
+          <span class="muted">Allow</span>
+          {{range .Asked.Actions}}<label class="check"><input type="checkbox" name="actions" value="{{.Name}}"{{if .Default}} checked{{end}}>{{.Name}}</label>{{end}}
+          <label class="muted" for="ttl">for</label>
+          <select id="ttl" name="ttl"><option value="" selected>{{.Asked.Lifetime}}</option>{{range .TTLChoices}}<option value="{{.Value}}">{{.Label}} from approval</option>{{end}}</select>
+        </div>
+        {{if eq .Asked.Scope "workflows"}}
+        <div class="narrow-row">
+          <span class="muted">Workflows</span>
+          <div class="wf-list">{{range .Asked.Workflows}}<label class="check"><input type="checkbox" name="workflows" value="{{.ID}}" checked>{{.Name}}</label>{{end}}</div>
+        </div>
+        {{end}}
+        {{if .Asked.Launch}}
+        <div class="narrow-row">
+          <label class="muted" for="launch-repos">Launch only in</label>
+          <input id="launch-repos" class="grow" type="text" name="launchRepos" value="{{range $i, $r := .Asked.LaunchRepos}}{{if $i}}, {{end}}{{$r}}{{end}}" placeholder="github.com/owner/name, comma separated" aria-label="Launch only in">
+        </div>
+        {{end}}
+        {{if .ScopeChoices}}
+        <div class="narrow-row">
+          <label class="muted" for="scope">Scope</label>
+          <select id="scope" name="scope"><option value="" selected>As asked: {{.Asked.ScopeLabel}}</option>{{range .ScopeChoices}}<option value="{{.Value}}">Narrow to {{.Label}}</option>{{end}}</select>
+          <input class="grow" type="text" name="scopeValue" placeholder="Workflow, run, or repository" aria-label="Narrow to" list="narrow-values">
+          <datalist id="narrow-values">{{range .Workflows}}<option value="{{.Value}}">Workflow: {{.Label}}</option>{{end}}{{range .Runs}}<option value="{{.Value}}">Run: {{.Label}}</option>{{end}}</datalist>
+        </div>
+        {{end}}
+        {{end}}
+        <div class="narrow-row"><input class="grow" type="text" name="note" maxlength="2000" placeholder="Optional note" aria-label="Note"></div>
+      </div>
+    </details>
+  </form>
+{{else if .Compact}}
+  <p class="status tone-{{.StatusTone}}">{{.StatusText}}</p>
+  <p id="err" class="error" role="alert">{{.Error}}</p>
 {{else}}
   <div class="row">
     <p class="status tone-{{.StatusTone}}">{{.StatusText}}</p>
@@ -43,7 +98,7 @@
   <section class="substance" aria-label="What the agent asks for">
     <div class="substance-head">
       <span class="substance-op">Agent token request</span>
-      <span class="substance-meta">asked {{.CreatedAt}}{{if .Pending}} · ends {{.RequestExpiresAt}} if undecided{{end}}</span>
+      <span class="substance-meta">asked <time datetime="{{.CreatedAt}}">{{.CreatedAt}}</time>{{if .Pending}} · ends <time datetime="{{.RequestExpiresAt}}">{{.RequestExpiresAt}}</time> if undecided{{end}}</span>
     </div>
     <dl class="facts">
       <dt>Asked by</dt><dd>{{if .AgentID}}agent <span class="mono">{{.AgentID}}</span> on {{end}}host <span class="mono">{{.Host}}</span></dd>
