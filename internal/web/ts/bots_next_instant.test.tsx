@@ -389,6 +389,26 @@ describe("in a page", () => {
     expect(sent.map((m) => (m as { params: { structuredContent: unknown } }).params.structuredContent)).toEqual([{ id: "c", status: "denied" }]);
   });
 
+  test("the live chat's card has a frame of its own, which it then keeps when it is sent again: what is typed in it stays", () => {
+    const cards = (status: string): BotStreamCard[] => [card("c", { status })];
+    save(thread([3], { messages: [msg(3, { cards: cards("saved") })] }));
+    begin();
+    const el = draw();
+    const copy = frame(el, "c");
+    flushSync(() => come(last(), [msg(3, { cards: cards("asks") })]));
+    const live = frame(el, "c");
+    expect(live).not.toBe(copy);
+    const sent: unknown[] = [];
+    const w = { postMessage: (m: unknown) => void sent.push(m) };
+    Object.defineProperty(live, "contentWindow", { value: w });
+    window.dispatchEvent(Object.assign(new Event("message"), { source: w, origin: location.origin, data: { jsonrpc: "2.0", method: "ui/notifications/initialized" } }));
+    engine.reconnect();
+    flushSync(() => last().emit("cards", { messageId: 3, cards: cards("asks") }));
+    expect([frame(el, "c") === live, sent.length]).toEqual([true, 1]); // nothing new: it is left alone
+    flushSync(() => last().emit("cards", { messageId: 3, cards: cards("answered") }));
+    expect([frame(el, "c") === live, sent.length]).toEqual([true, 2]);
+  });
+
   test("a copy opened offline, or gone back to with Latest, is held the same way until its stream is ready", async () => {
     const cards = [card("c", { embedURL: "old" })];
     save(thread([80, 81], { messages: [msg(80), msg(81, { cards })] }));

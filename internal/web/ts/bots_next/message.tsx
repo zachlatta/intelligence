@@ -50,9 +50,10 @@ function addCopyButtons(root: HTMLElement): void {
 }
 
 /**
- * McpApp is one MCP App card: mounted once, so its frame is never loaded again while it shows; the card sent again updates it in place. In a
- * saved copy of the chat (saved) nothing in it can be used, as what it asks may be answered already:
- * the live chat's card then takes its place, in a frame of its own that knows nothing of the copy's.
+ * McpApp is one MCP App card: mounted once, so its frame is never loaded again while it shows; the card
+ * sent again updates it in place. In a saved copy of the chat (saved) nothing in it can be used, as what
+ * it asks may be answered already: the live chat's card then takes its place, in a frame of its own that
+ * knows nothing of the copy's.
  */
 const McpApp = memo(function McpApp({ card, saved, send }: { card: BotStreamCard; saved: boolean; send: (text: string) => Promise<void> }): ReactNode {
   const engine = useEngine();
