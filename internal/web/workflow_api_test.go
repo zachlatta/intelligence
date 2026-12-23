@@ -561,7 +561,7 @@ func TestWorkflowAPIStreamLiveAgentsWorkersGraceAndResume(t *testing.T) {
 	defer cancel()
 	h := newServer(t, d, d.Owner, "test", func(c *Config) { c.Context = ctx })
 	ensureChanges(h)
-	h.srv.sseTerminalGrace = 600 * time.Millisecond
+	h.srv.sseTerminalGrace = 2 * time.Second
 	reg := fleet.New(d.Owner)
 	wfEng := workflow.NewEngine(d.Owner, nil)
 
@@ -682,19 +682,12 @@ func TestWorkflowAPIStreamLiveAgentsWorkersGraceAndResume(t *testing.T) {
 		t.Fatalf("M2d resumed transcript = (%+v, %v), want only 'After resume line'", m2, err)
 	}
 
-	// M2c: Finish the run (`done`), then 150ms later store "FINAL VERDICT" transcript -> stream must deliver it BEFORE `done`!
+	// M2c: Finish the run (`done`), wait for the stream to observe the terminal status (entering
+	// the grace window without closing), then store "FINAL VERDICT" -> stream must deliver it BEFORE `done`!
 	if code, msg := move(t, h, hostKey, runA.ID, map[string]string{"move": "done", "summary": "All done"}); code != http.StatusOK {
 		t.Fatalf("move done = %d %s", code, msg)
 	}
-	go func() {
-		time.Sleep(20 * time.Millisecond)
-		_ = reg.StoreTranscript(ctx, hostclient.TranscriptBatch{
-			Host: "host-1", AgentID: "orch-s", Epoch: "ep1", Replace: false,
-			Entries: []hostclient.TranscriptEntry{
-				{SeqStart: 3, SeqEnd: 3, Provider: "claude", Item: json.RawMessage(`{"type":"assistant_message","text":"FINAL VERDICT"}`)},
-			},
-		}, time.Now())
-	}()
+	storedFinal := false
 	sawFinal := false
 	sawDone := false
 	for {
@@ -705,6 +698,17 @@ func TestWorkflowAPIStreamLiveAgentsWorkersGraceAndResume(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if !storedFinal && m.Event == "run" && strings.Contains(m.Data, `"status":"succeeded"`) {
+			storedFinal = true
+			if err := reg.StoreTranscript(ctx, hostclient.TranscriptBatch{
+				Host: "host-1", AgentID: "orch-s", Epoch: "ep1", Replace: false,
+				Entries: []hostclient.TranscriptEntry{
+					{SeqStart: 3, SeqEnd: 3, Provider: "claude", Item: json.RawMessage(`{"type":"assistant_message","text":"FINAL VERDICT"}`)},
+				},
+			}, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+		}
 		if m.Event == "transcript" && strings.Contains(m.Data, "FINAL VERDICT") {
 			sawFinal = true
 		}
@@ -712,8 +716,8 @@ func TestWorkflowAPIStreamLiveAgentsWorkersGraceAndResume(t *testing.T) {
 			sawDone = true
 		}
 	}
-	if !sawFinal || !sawDone {
-		t.Fatalf("M2c: sawFinal=%v sawDone=%v, want both true", sawFinal, sawDone)
+	if !storedFinal || !sawFinal || !sawDone {
+		t.Fatalf("M2c: storedFinal=%v sawFinal=%v sawDone=%v, want all true", storedFinal, sawFinal, sawDone)
 	}
 
 	// Revocation closes an open stream immediately with event: error!
