@@ -112,6 +112,7 @@ export function Composer(props: { bot: BotRosterRow; threadId: string; shown: bo
   }, [shown]);
 
   const dictation = useRef<{ stop(): void; destroy(): void } | null>(null);
+  const bootRev = useApp((s) => s.bootRev);
   const tokenPath = engine.boot.dictation;
   useEffect(() => {
     if (!tokenPath || !window.dictation || !box.current || !mic.current || !row.current) return;
@@ -130,7 +131,7 @@ export function Composer(props: { bot: BotRosterRow; threadId: string; shown: bo
       dictation.current?.destroy();
       dictation.current = null;
     };
-  }, [engine, tokenPath]);
+  }, [engine, tokenPath, bootRev]);
   useEffect(() => {
     if (!shown) dictation.current?.stop(); // the words stay in this thread's box
   }, [shown]);

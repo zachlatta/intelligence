@@ -37,7 +37,7 @@ export interface OutboxDeps {
   changed: (list: readonly OutMessage[]) => void;
   /** posted: the server has it; the stream should bring it back soon. */
   posted?: (m: OutMessage) => void;
-  post?: (botId: string, body: BotMessageRequest) => Promise<Pick<BotMessage, "id">>;
+  post?: (botId: string, body: BotMessageRequest, signal?: AbortSignal) => Promise<Pick<BotMessage, "id">>;
   newId?: () => string;
   now?: () => Date;
   fileStore?: OutboxFileStore;
@@ -52,10 +52,24 @@ export const EXPIRE_MS = 12 * 60 * 60 * 1000;
 const EXPIRE_ERROR = "Older than 12 hours, so it was not sent by itself.";
 export const RETRY_WAITS_MS = [2000, 5000, 10_000, 20_000, 30_000] as const;
 
-async function postMessage(botId: string, body: BotMessageRequest): Promise<BotMessage> {
+function combineSignals(timeout: AbortSignal, cancel?: AbortSignal): AbortSignal {
+  if (!cancel) return timeout;
+  if (typeof AbortSignal.any === "function") return AbortSignal.any([timeout, cancel]);
+  const ac = new AbortController();
+  const abort = (s: AbortSignal): void => ac.abort(s.reason);
+  if (timeout.aborted) abort(timeout);
+  else if (cancel.aborted) abort(cancel);
+  else {
+    timeout.addEventListener("abort", () => abort(timeout), { once: true });
+    cancel.addEventListener("abort", () => abort(cancel), { once: true });
+  }
+  return ac.signal;
+}
+
+async function postMessage(botId: string, body: BotMessageRequest, signal?: AbortSignal): Promise<BotMessage> {
   return fetchJSON<BotMessage, BotMessageRequest>("POST", `/api/bots/${encodeURIComponent(botId)}/messages`, body, {
     redirectOnUnauthorized: false,
-    signal: AbortSignal.timeout(POST_TIMEOUT_MS),
+    signal: combineSignals(AbortSignal.timeout(POST_TIMEOUT_MS), signal),
   });
 }
 
@@ -120,6 +134,7 @@ export class Outbox {
   private readonly files = new Map<string, SendFile[]>();
   private readonly queues = new Map<string, Promise<void>>();
   private readonly inFlight = new Set<string>();
+  private readonly aborters = new Map<string, { ac: AbortController; startedAt: number; abortedForRetry: boolean }>();
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
   private retryAttempt = 0;
   private closed = false;
@@ -142,6 +157,11 @@ export class Outbox {
 
   all(): readonly OutMessage[] {
     return this.list;
+  }
+
+  /** hasWaiting reports whether any message is waiting to send or stuck in flight. */
+  hasWaiting(): boolean {
+    return this.list.some((m) => m.status === "waiting" || m.status === "sending" || m.status === "uploading");
   }
 
   /** send shows and posts text with files, as the answer to a goal or expressly not; it resolves once the server has it, and rejects if that fails. */
@@ -177,13 +197,22 @@ export class Outbox {
     this.enqueue(clientId, true).catch(() => {}); // it says so itself
   }
 
-  /** flush tries every waiting message in order (called on online, reconnect, visibility, or backoff timer). */
-  flush(resetBackoff = false): void {
+  /** flush tries every waiting message in order; abortInFlight cancels stuck posts on dead connections so they resend immediately. */
+  flush(resetBackoff = false, opts: { abortInFlight?: boolean; minAgeMs?: number } = {}): void {
     if (this.closed) return;
     if (resetBackoff) {
       this.retryAttempt = 0;
       clearTimeout(this.retryTimer);
       this.retryTimer = undefined;
+    }
+    if (opts.abortInFlight && this.aborters.size) {
+      const now = Date.now();
+      for (const entry of this.aborters.values()) {
+        if (!opts.minAgeMs || now - entry.startedAt >= opts.minAgeMs) {
+          entry.abortedForRetry = true;
+          entry.ac.abort();
+        }
+      }
     }
     const nowMs = this.nowMs();
     for (const m of [...this.list]) {
@@ -243,6 +272,8 @@ export class Outbox {
     this.closed = true;
     clearTimeout(this.retryTimer);
     this.retryTimer = undefined;
+    for (const entry of this.aborters.values()) entry.ac.abort();
+    this.aborters.clear();
   }
 
   private scheduleRetry(): void {
@@ -347,6 +378,8 @@ export class Outbox {
     if (m.status === "waiting") {
       this.patch(clientId, { status: m.body ? "sending" : "uploading", error: "" });
     }
+    const abortEntry = { ac: new AbortController(), startedAt: Date.now(), abortedForRetry: false };
+    this.aborters.set(clientId, abortEntry);
     try {
       let body = m.body;
       if (!body && m.files.length > 0) {
@@ -360,7 +393,7 @@ export class Outbox {
         this.patch(clientId, { body, status: "sending" });
         void this.deps.fileStore?.drop(clientId).catch(() => {});
       }
-      const got = await (this.deps.post ?? postMessage)(m.botId, { text: body, threadId: m.threadId, clientMessageId: clientId, ...(m.goalId && { goalId: m.goalId }), ...(m.notAnswer && { notAnswer: true }), ...sentFrom() });
+      const got = await (this.deps.post ?? postMessage)(m.botId, { text: body, threadId: m.threadId, clientMessageId: clientId, ...(m.goalId && { goalId: m.goalId }), ...(m.notAnswer && { notAnswer: true }), ...sentFrom() }, abortEntry.ac.signal);
       if (!this.get(clientId)) return;
       this.retryAttempt = 0;
       this.patch(clientId, { status: "sent", serverId: got.id });
@@ -369,6 +402,13 @@ export class Outbox {
       if (sent) this.deps.posted?.(sent);
     } catch (err) {
       if (!this.get(clientId)) return;
+      if (abortEntry.abortedForRetry) {
+        this.patch(clientId, { status: "waiting", error: "" });
+        setTimeout(() => {
+          if (!this.closed) this.flush(true);
+        }, 0);
+        return;
+      }
       if (isRetryable(err)) {
         if (!manual && isExpired(m, this.nowMs())) {
           this.patch(clientId, { status: "failed", expired: true, error: EXPIRE_ERROR });
@@ -380,6 +420,8 @@ export class Outbox {
         this.patch(clientId, { status: "failed", error: problem(err) });
       }
       throw err;
+    } finally {
+      if (this.aborters.get(clientId) === abortEntry) this.aborters.delete(clientId);
     }
   }
 }

@@ -2,12 +2,15 @@ import { describe, expect, test } from "bun:test";
 import { APIError, fetchJSON, NetworkError } from "./api/client.ts";
 import type { BotRosterRow, BotStreamMessage } from "./api/types.gen.ts";
 import { emptyThread, type OutMessage, type ThreadState } from "./bots_next/chatstate.ts";
-import type { KeyValue } from "./bots_next/memory.ts";
+import { Engine } from "./bots_next/engine.ts";
+import { Drafts, type Draft, type KeyValue } from "./bots_next/memory.ts";
 import { needLists } from "./bots_next/needs.ts";
 import { formatOfflineUpdated, OfflineCache, sanitizeRosterRow, sanitizeThread } from "./bots_next/offline_cache.ts";
 import { isRetryable, Outbox, RETRY_WAITS_MS, type OutboxDeps, type OutboxFileStore, type StoredOutboxFile } from "./bots_next/outbox.ts";
 import { Tab, type Locks } from "./bots_next/tabs.ts";
+import { clearOfflineData, subscribeOfflineClear } from "./lib/offline_clear.ts";
 import { installDom } from "./testutil/dom.ts";
+import { FakeEventSource } from "./testutil/eventsource.ts";
 
 function memory(): KeyValue & { data: Map<string, string> } {
   const data = new Map<string, string>();
@@ -484,5 +487,155 @@ describe("OfflineCache", () => {
       globalThis.fetch = realFetch;
       await dom.cleanup();
     }
+  });
+
+  test("M1 & M6: clearOfflineData preserves unsent messages & drafts and permanently disables caching in open tabs", async () => {
+    const dom = installDom({ url: "https://intelligence.test/bots" });
+    try {
+      localStorage.setItem("bots-next:cache:meta", JSON.stringify({ accountId: "1", roster: [] }));
+      localStorage.setItem("bots-next:out:tab1:m1", JSON.stringify({ clientId: "m1", text: "keep me" }));
+      localStorage.setItem("bots-next:draft:tab1:th1", JSON.stringify({ botId: "b1", text: "draft words" }));
+
+      const kv = memory();
+      const cache = new OfflineCache(kv, { debounceMs: 50 });
+      cache.scheduleThread("1", "helper", "th-1", threadWith(2));
+      const stop = subscribeOfflineClear(() => cache.disable());
+
+      await clearOfflineData();
+      stop();
+
+      // Offline cache is wiped, but unsent message and draft are preserved!
+      expect(localStorage.getItem("bots-next:cache:meta")).toBeNull();
+      expect(localStorage.getItem("bots-next:out:tab1:m1")).toContain("keep me");
+      expect(localStorage.getItem("bots-next:draft:tab1:th1")).toContain("draft words");
+
+      // Pending and future writes in the open tab are blocked!
+      cache.flush();
+      cache.saveThread("1", "helper", "th-1", threadWith(3));
+      expect(cache.load()).toBeNull();
+    } finally {
+      await dom.cleanup();
+    }
+  });
+
+  test("M3: flush with abortInFlight cancels a hung POST and resends immediately", async () => {
+    let calls = 0;
+    const delivered: string[] = [];
+    const tab = new Tab(memory(), memory(), browserLocks());
+    const box = new Outbox({
+      stored: tab.entries<OutMessage>("out"),
+      changed: () => {},
+      post: (_bot, body, signal) => {
+        calls++;
+        if (calls === 1) {
+          // First POST hangs forever until aborted
+          return new Promise((_res, rej) => {
+            signal?.addEventListener("abort", () => {
+              const e = new Error("aborted");
+              e.name = "AbortError";
+              rej(e);
+            });
+          });
+        }
+        delivered.push(body.text);
+        return Promise.resolve({ id: calls });
+      },
+      retryWaitsMs: [30_000],
+    });
+
+    const p = box.send("b1", "th-1", "Stuck on dead link").catch(() => {});
+    await settle(15);
+    expect(calls).toBe(1);
+    expect(box.all()[0]?.status).toBe("sending");
+
+    // Reconnect aborts the hung POST and immediately resends!
+    box.flush(true, { abortInFlight: true });
+    await p;
+    await settle(30);
+    expect(calls).toBe(2);
+    expect(delivered).toEqual(["Stuck on dead link"]);
+    expect(box.all()[0]?.status).toBe("sent");
+    box.close();
+  });
+
+  test("M4: streamed SSE events while connected do not reset backoff or hammer failing 503 POSTs", async () => {
+    const dom = installDom({ url: "https://intelligence.test/bots" });
+    const realES = globalThis.EventSource;
+    const realFetch = globalThis.fetch;
+    let posts = 0;
+    try {
+      globalThis.EventSource = FakeEventSource as unknown as typeof EventSource;
+      FakeEventSource.sources.length = 0;
+      globalThis.fetch = (async (url: string) => {
+        if (String(url).includes("/messages")) {
+          posts++;
+          return new Response("restarting", { status: 503 });
+        }
+        return new Response("{}", { status: 200 });
+      }) as unknown as typeof fetch;
+
+      const engine = new Engine({
+        boot: { version: "v", account: "1", roster: { bots: [bot("helper")] }, needs: { items: [], total: 0, recent: 0 }, presets: [], dictation: "", pingMs: 60_000 },
+        local: memory(),
+        session: memory(),
+      });
+      engine.start();
+      const stream = FakeEventSource.sources[0];
+      stream?.emit("ready", { at: Date.now() });
+
+      await engine.send("helper", "th-helper", "Hold on", []).catch(() => {});
+      expect(posts).toBe(1);
+
+      // 20 incoming SSE pings/roster events while connected must NOT trigger extra POSTs!
+      for (let i = 0; i < 20; i++) stream?.emit("ping", { at: Date.now() });
+      await settle(30);
+      expect(posts).toBe(1);
+
+      // Only a real down -> up transition triggers an immediate retry!
+      stream?.onerror?.();
+      await settle(350);
+      FakeEventSource.sources[FakeEventSource.sources.length - 1]?.emit("ready", { at: Date.now() });
+      await settle(30);
+      expect(posts).toBe(2);
+      engine.stop();
+    } finally {
+      globalThis.EventSource = realES;
+      globalThis.fetch = realFetch;
+      await dom.cleanup();
+    }
+  });
+
+  test("M8: Drafts evicts offline cache on full store, and warns once if still full", () => {
+    const data = new Map<string, string>();
+    let cap = 200;
+    const totalLen = (): number => [...data.values()].reduce((n, v) => n + v.length, 0);
+    const bounded: KeyValue = {
+      keys: (p) => [...data.keys()].filter((k) => k.startsWith(p)),
+      read: <T>(k: string) => (data.has(k) ? (JSON.parse(data.get(k) ?? "") as T) : null),
+      write: (k, v) => {
+        if (v === null) { data.delete(k); return true; }
+        const raw = JSON.stringify(v);
+        const prev = data.get(k)?.length ?? 0;
+        if (totalLen() - prev + raw.length > cap) return false;
+        data.set(k, raw);
+        return true;
+      },
+    };
+    bounded.write("cache:meta", { pad: "x".repeat(160) });
+    let warnings = 0;
+    const tab = new Tab(bounded, memory(), browserLocks());
+    const drafts = new Drafts(tab.entries<Draft>("draft"), () => { warnings++; });
+
+    // First draft evicts cache and persists without warning.
+    drafts.set("b1", "th-1", "Hello there");
+    expect(bounded.keys("cache:")).toEqual([]);
+    expect(warnings).toBe(0);
+
+    // If still full, warns ONCE across multiple keystrokes (not spammed per keystroke).
+    cap = 5;
+    drafts.set("b1", "th-1", "Hello there a");
+    drafts.set("b1", "th-1", "Hello there ab");
+    drafts.set("b1", "th-1", "Hello there abc");
+    expect(warnings).toBe(1);
   });
 });

@@ -169,31 +169,36 @@
 
   // internal/web/ts/lib/offline_clear.ts
   var SHELL_CACHE = "intelligence-shell-v1";
-  var OUTBOX_FILES_DB = "intelligence-outbox";
-  var CLEAR_PREFIXES = ["bots-next:cache:", "bots-next:out:", "bots-next:draft:"];
-  async function clearOfflineData() {
+  var CACHE_PREFIX = "bots-next:cache:";
+  var SIGNOUT_SENTINEL = "bots-next:signout-signal";
+  var CHANNEL_NAME = "intelligence-offline";
+  var LOCAL_EVENT = "intelligence:offline-cleared";
+  function notifyCleared() {
     try {
-      const keys = Object.keys(localStorage).filter((k) => CLEAR_PREFIXES.some((p) => k.startsWith(p)));
+      window.dispatchEvent(new CustomEvent(LOCAL_EVENT));
+    } catch {}
+    try {
+      if (typeof BroadcastChannel !== "undefined") {
+        const ch = new BroadcastChannel(CHANNEL_NAME);
+        ch.postMessage({ type: "cleared" });
+        ch.close();
+      }
+    } catch {}
+    try {
+      localStorage.setItem(SIGNOUT_SENTINEL, String(Date.now()));
+      localStorage.removeItem(SIGNOUT_SENTINEL);
+    } catch {}
+  }
+  async function clearOfflineData() {
+    notifyCleared();
+    try {
+      const keys = Object.keys(localStorage).filter((k) => k.startsWith(CACHE_PREFIX));
       for (const k of keys)
         localStorage.removeItem(k);
     } catch {}
-    const tasks = [];
-    if (typeof indexedDB !== "undefined") {
-      tasks.push(new Promise((resolve) => {
-        try {
-          const req = indexedDB.deleteDatabase(OUTBOX_FILES_DB);
-          req.onsuccess = () => resolve();
-          req.onerror = () => resolve();
-          req.onblocked = () => resolve();
-        } catch {
-          resolve();
-        }
-      }));
-    }
     if (typeof caches !== "undefined") {
-      tasks.push(caches.delete(SHELL_CACHE).catch(() => {}));
+      await caches.delete(SHELL_CACHE).catch(() => {});
     }
-    await Promise.all(tasks);
   }
 
   // internal/web/ts/lib/hostarchive.ts

@@ -18,6 +18,7 @@ import type {
 import { sqlLiteral } from "../bots/logic";
 import { openSSEStream } from "../api/sse";
 import { followBotsBadge } from "../lib/navbadges";
+import { clearOfflineData, subscribeOfflineClear } from "../lib/offline_clear";
 import { applyEvent, emptyThread, hasOlder, lastMessageId, openAt, threadCancelTarget, waitingHere, withOlder, type OutMessage, type ThreadState } from "./chatstate";
 import { uploadBlob } from "./attachments";
 import type { Need } from "./needs";
@@ -66,6 +67,7 @@ export interface AppState {
   declined: Record<string, string>; // by thread, what was asked there (asks) when the reader chose not to answer
   offline: boolean; // the connection has been gone long enough to say so
   offlineUpdated: string; // non-empty ISO time when viewing cached offline data (nothing looks live)
+  bootRev: number; // increments when boot config (presets, dictation) is hydrated after offline start
   toast: Toast | null;
 }
 
@@ -131,12 +133,14 @@ export class Engine {
   readonly outbox: Outbox;
   readonly drafts: Drafts;
   readonly places: ScrollPlaces;
-  readonly boot: BotsNextBoot;
+  boot: BotsNextBoot;
 
   private readonly tab: Tab;
   private readonly bots: Set<string>; // the signed-in account's, when the page loaded
   private readonly cache: OfflineCache;
   private readonly accountId: string;
+  private streamDown: boolean;
+  private needsBootHydration: boolean;
   private roster: Live | null = null;
   private chat: Chat | null = null;
   private linkedTo = 0; // the message the address names, once gone to
@@ -158,7 +162,12 @@ export class Engine {
     this.tab = new Tab(local, session, deps.locks);
     this.cache = new OfflineCache(local);
     this.accountId = deps.boot.account ?? deps.offlineSnapshot?.accountId ?? "";
-    this.drafts = new Drafts(this.tab.entries<Draft>("draft"));
+    this.streamDown = Boolean(deps.offlineSnapshot);
+    this.needsBootHydration = Boolean(deps.offlineSnapshot);
+    this.drafts = new Drafts(
+      this.tab.entries<Draft>("draft"),
+      () => this.say("Storage is full — your draft is not saved on this device if you close the app.", true),
+    );
     this.places = new ScrollPlaces(session);
     const fileStore = deps.fileStore ?? (deps.local ? undefined : indexedDBFileStore());
     this.outbox = new Outbox({
@@ -193,6 +202,7 @@ export class Engine {
       declined: {},
       offline: Boolean(deps.offlineSnapshot),
       offlineUpdated: deps.offlineSnapshot?.savedAt ?? "",
+      bootRev: 0,
       toast: null,
     });
   }
@@ -216,21 +226,23 @@ export class Engine {
       },
       connected: (up) => this.connected(up),
       failing: () => void this.checkSignedIn(),
+      maxWaitMs: () => (document.visibilityState === "visible" && this.outbox.hasWaiting() ? 5000 : 15_000),
     });
+    this.cleanups.push(subscribeOfflineClear(() => this.cache.disable()));
     this.listen(document, "visibilitychange", () => this.awake());
     this.listen(window, "focus", () => {
-      this.outbox.flush(true);
+      this.outbox.flush(true, { abortInFlight: true, minAgeMs: 1500 });
       this.markRead();
     });
     this.listen(window, "online", () => {
       this.reconnect();
-      this.outbox.flush(true);
+      this.outbox.flush(true, { abortInFlight: true });
     });
     this.listen(window, "pageshow", (e) => {
       if (!(e as PageTransitionEvent).persisted) return;
       this.tab.shown();
       this.reconnect();
-      this.outbox.flush(true);
+      this.outbox.flush(true, { abortInFlight: true });
     });
     this.listen(window, "pagehide", () => {
       this.places.save();
@@ -241,7 +253,7 @@ export class Engine {
       this.cleanups.push(warmOfflineShell());
     }
     if (navigator.serviceWorker) this.listen(navigator.serviceWorker, "message", (e) => this.asked(e as MessageEvent));
-    const watch = setInterval(() => this.awake(), this.boot.pingMs);
+    const watch = setInterval(() => this.checkAlive(), this.boot.pingMs);
     this.cleanups.push(() => clearInterval(watch));
     this.routed();
     void this.adopt().catch(() => {}); // it stays where it is, for the next tab
@@ -516,15 +528,62 @@ export class Engine {
       this.lastBeat = Date.now();
       clearTimeout(this.offlineTimer);
       this.offlineTimer = undefined;
+      const reconnected = this.streamDown;
+      this.streamDown = false;
       const s = this.store.get();
       if (s.offline || s.offlineUpdated) this.store.set({ offline: false, offlineUpdated: "" });
-      this.outbox.flush(true);
+      if (reconnected) this.outbox.flush(true, { abortInFlight: true });
+      if (this.needsBootHydration) void this.hydrateBoot();
       return;
     }
+    this.streamDown = true;
     this.offlineTimer ??= setTimeout(() => this.store.set({ offline: true }), OFFLINE_AFTER_MS);
   }
 
-  /** awake looks, whenever the page is shown and now and then, for a connection that died quietly. */
+  /** hydrateBoot fetches full boot config (presets, dictation) after an offline-opened app reconnects. */
+  private async hydrateBoot(): Promise<void> {
+    this.needsBootHydration = false;
+    try {
+      const res = await fetch("/bots", { credentials: "same-origin", cache: "no-store" });
+      if (res.status === 401 || new URL(res.url, location.origin).pathname === "/login") {
+        void clearOfflineData();
+        location.href = "/login?next=" + encodeURIComponent(location.pathname);
+        return;
+      }
+      if (!res.ok) {
+        this.needsBootHydration = true;
+        return;
+      }
+      const html = await res.text();
+      const doc = new DOMParser().parseFromString(html, "text/html");
+      const raw = doc.getElementById("bots-next-data")?.textContent;
+      if (!raw) {
+        this.needsBootHydration = true;
+        return;
+      }
+      const next = JSON.parse(raw) as BotsNextBoot;
+      this.boot = { ...this.boot, version: next.version, account: next.account, presets: next.presets, dictation: next.dictation, pingMs: next.pingMs };
+      this.store.set({ bootRev: this.store.get().bootRev + 1 });
+      if (next.dictation && !window.dictation && !document.querySelector('script[src="/dictation.js"]')) {
+        const script = document.createElement("script");
+        script.src = "/dictation.js";
+        script.onload = () => this.store.set({ bootRev: this.store.get().bootRev + 1 });
+        document.head.append(script);
+      }
+      this.cleanups.push(warmOfflineShell());
+    } catch {
+      this.needsBootHydration = true;
+    }
+  }
+
+  /** checkAlive runs on the periodic ping timer: reconnects dead streams without bypassing outbox backoff. */
+  private checkAlive(): void {
+    if (document.visibilityState !== "visible") return;
+    if (Date.now() - this.lastBeat > this.boot.pingMs * 2) this.reconnect();
+    this.markRead();
+  }
+
+  /** awake runs on visibilitychange: flushes cache when hidden and immediately retries waiting messages on return. */
   private awake(): void {
     if (document.visibilityState !== "visible") {
       this.places.save();
@@ -536,7 +595,7 @@ export class Engine {
     const returning = this.awayUntil === Infinity;
     if (returning) this.awayUntil = Date.now() + WOKEN_MS;
     if (Date.now() - this.lastBeat > this.boot.pingMs * 2) this.reconnect();
-    this.outbox.flush(returning);
+    if (returning) this.outbox.flush(true, { abortInFlight: true, minAgeMs: 1500 });
     this.markRead();
   }
 

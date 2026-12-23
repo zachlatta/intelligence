@@ -14,6 +14,8 @@ export interface LiveOptions<TMap extends object> {
   connected?: (up: boolean) => void;
   /** failing is told after each few attempts in a row that never connected (signed out?). */
   failing?: () => void;
+  /** maxWaitMs optionally caps the reconnect wait (e.g. 5s while offline messages wait and page is visible). */
+  maxWaitMs?: () => number;
 }
 
 const WAITS_MS = [300, 1000, 2000, 4000, 8000, 15_000];
@@ -57,7 +59,9 @@ export function openLive<TMap extends object>(opts: LiveOptions<TMap>): Live {
         drop();
         failures++;
         if (failures % FAILING_AFTER === 0) opts.failing?.();
-        timer = setTimeout(open, WAITS_MS[Math.min(failures, WAITS_MS.length) - 1]);
+        const base = WAITS_MS[Math.min(failures, WAITS_MS.length) - 1] ?? 15_000;
+        const wait = opts.maxWaitMs ? Math.min(base, opts.maxWaitMs()) : base;
+        timer = setTimeout(open, wait);
       },
     });
     stream = mine.s;

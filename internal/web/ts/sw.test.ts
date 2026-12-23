@@ -143,6 +143,39 @@ describe("service worker navigations", () => {
     expect(empty.init.status).toBe(503);
   });
 
+  test("proxy 502, proxy 404 without X-Intelligence-App, and hung server fall back to offline shell; real app 404 passes through", async () => {
+    const mkRes = (status: number, headers: Record<string, string> = {}) => ({
+      status,
+      headers: { get: (k: string) => headers[k] ?? headers[k.toLowerCase()] ?? null },
+    });
+    const cached = new Map<string, unknown>([["/bots_next.js", "cached-js"]]);
+
+    // Proxy 502 -> offline shell
+    const w502 = loadWorker({ fetch: async () => mkRes(502), caches: cached });
+    const r502: any = await navigate(w502, undefined, "https://intelligence.test/bots");
+    expect(r502.init.status).toBe(200);
+    expect(r502.body).toContain("data-offline-shell");
+
+    // Proxy 404 (no X-Intelligence-App) -> offline shell
+    const w404 = loadWorker({ fetch: async () => mkRes(404), caches: cached });
+    const r404: any = await navigate(w404, undefined, "https://intelligence.test/bots");
+    expect(r404.init.status).toBe(200);
+    expect(r404.body).toContain("data-offline-shell");
+
+    // Real app 404 (with X-Intelligence-App: 1) -> passes through
+    const wApp404 = loadWorker({ fetch: async () => mkRes(404, { "X-Intelligence-App": "1" }), caches: cached });
+    const rApp404: any = await navigate(wApp404, undefined, "https://intelligence.test/bots/missing");
+    expect(rApp404.status).toBe(404);
+
+    // Hung server (never resolves) -> offline shell within 1s
+    const wHang = loadWorker({ fetch: () => new Promise(() => {}), caches: cached });
+    const t0 = Date.now();
+    const rHang: any = await navigate(wHang, undefined, "https://intelligence.test/bots");
+    expect(Date.now() - t0 < 1500).toBe(true);
+    expect(rHang.init.status).toBe(200);
+    expect(rHang.body).toContain("data-offline-shell");
+  });
+
   test("online subresources are not intercepted; ?offline=1 shell assets come from cache", async () => {
     const cached = new Map<string, unknown>([["/bots_next.js", "cached-js"]]);
     const w = loadWorker({ fetch: () => Promise.reject(new Error("offline")), caches: cached });

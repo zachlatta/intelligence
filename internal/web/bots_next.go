@@ -302,6 +302,8 @@ func botsNextMoved(w http.ResponseWriter, r *http.Request) {
 // takes every page's HTML from.
 func (a *app) botsNextPage(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		// Marks responses from the app itself so sw.js distinguishes real 404s from proxy 404/5xx during deploys.
+		w.Header().Set("X-Intelligence-App", "1")
 		ctx := r.Context()
 		fail := func(err error) { http.Error(w, err.Error(), http.StatusInternalServerError) }
 		data := map[string]any{"Title": "Bots", "Dictation": dictationPath(a.cfg)}

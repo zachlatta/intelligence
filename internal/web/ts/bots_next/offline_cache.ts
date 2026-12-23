@@ -93,12 +93,19 @@ export class OfflineCache {
   private readonly pendingThreads = new Map<string, { accountId: string; botId: string; thread: ThreadState }>();
   private debounceTimer: ReturnType<typeof setTimeout> | undefined;
   private idleHandle: number | undefined;
+  private disabled = false;
 
   constructor(private readonly store: KeyValue, opts: OfflineCacheOptions = {}) {
     this.maxBytes = opts.maxBytes ?? DEFAULT_MAX_BYTES;
     this.maxThreads = opts.maxThreads ?? DEFAULT_MAX_THREADS;
     this.debounceMs = opts.debounceMs ?? DEFAULT_DEBOUNCE_MS;
     this.now = opts.now ?? (() => Date.now());
+  }
+
+  /** disable cancels all pending writes, wipes cached data, and blocks all future writes in this tab. */
+  disable(): void {
+    this.disabled = true;
+    this.clear();
   }
 
   /** ensureAccount wipes any cached data belonging to another account immediately. */
@@ -111,14 +118,14 @@ export class OfflineCache {
 
   /** scheduleRoster coalesces roster writes and runs them when idle (or on flush). */
   scheduleRoster(accountId: string, roster: BotRosterRow[]): void {
-    if (!accountId) return;
+    if (this.disabled || !accountId) return;
     this.pendingRoster = { accountId, roster };
     this.scheduleFlush();
   }
 
   /** scheduleThread coalesces thread writes and runs them when idle (or on flush). */
   scheduleThread(accountId: string, botId: string, threadId: string, thread: ThreadState): void {
-    if (!accountId || !threadId || !thread.ready) return;
+    if (this.disabled || !accountId || !threadId || !thread.ready) return;
     this.pendingThreads.set(threadId, { accountId, botId, thread });
     this.scheduleFlush();
   }
@@ -140,6 +147,11 @@ export class OfflineCache {
 
   /** flush writes all pending roster and thread updates immediately (call on pagehide / hidden). */
   flush(): void {
+    if (this.disabled) {
+      this.pendingRoster = null;
+      this.pendingThreads.clear();
+      return;
+    }
     if (this.debounceTimer !== undefined) {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = undefined;
@@ -161,7 +173,7 @@ export class OfflineCache {
   }
 
   saveRoster(accountId: string, roster: BotRosterRow[]): void {
-    if (!accountId) return;
+    if (this.disabled || !accountId) return;
     const meta = this.ensureAccount(accountId);
     const botIds = new Set(roster.map((b) => b.id));
     const kept: ThreadMeta[] = [];
@@ -176,7 +188,7 @@ export class OfflineCache {
   }
 
   saveThread(accountId: string, botId: string, threadId: string, thread: ThreadState): void {
-    if (!accountId || !threadId || !thread.ready) return;
+    if (this.disabled || !accountId || !threadId || !thread.ready) return;
     const meta = this.ensureAccount(accountId);
     const clean = sanitizeThread(thread);
     const bytes = JSON.stringify(clean).length;

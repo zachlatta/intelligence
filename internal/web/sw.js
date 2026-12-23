@@ -9,6 +9,9 @@ const SHELL_ASSETS = [
   "/bots_next.js",
   "/localtime.js",
 ];
+// If the server accepts TCP but does not answer within this window, serve the cached Bots shell
+// so opening the app offline or on a dead link stays under 1 s.
+const OFFLINE_NAV_TIMEOUT_MS = 850;
 
 // Minimal unauthenticated Bots shell used only when the server is unreachable. Its assets use
 // ?offline=1 so this worker only intercepts subresources for the offline shell and adds 0 ms to
@@ -47,31 +50,64 @@ function offlineAssetPath(url) {
   }
 }
 
-function offlineFallback(url) {
-  const plain = () =>
-    new Response("Offline — Intelligence could not reach the server.", {
-      status: 503,
-      headers: { "Content-Type": "text/plain; charset=utf-8" },
-    });
-  if (typeof caches === "undefined") return Promise.resolve(plain());
-  let pathname = "";
-  try {
-    pathname = new URL(url, self.location.origin).pathname;
-  } catch {
-    return Promise.resolve(plain());
+function isProxyFailure(res) {
+  if (!res || typeof res.status !== "number") return false;
+  if (res.status >= 500) return true;
+  if (res.status === 404) {
+    const appHeader = res.headers && typeof res.headers.get === "function" ? res.headers.get("X-Intelligence-App") : "";
+    return !appHeader;
   }
-  if (!isBotsPath(pathname)) return Promise.resolve(plain());
+  return false;
+}
+
+function offlineShellResponse() {
+  return new Response(OFFLINE_BOTS_SHELL, {
+    status: 200,
+    headers: { "Content-Type": "text/html; charset=utf-8" },
+  });
+}
+
+function plainOfflineResponse() {
+  return new Response("Offline — Intelligence could not reach the server.", {
+    status: 503,
+    headers: { "Content-Type": "text/plain; charset=utf-8" },
+  });
+}
+
+function botsPathOf(url) {
+  try {
+    const pathname = new URL(url, self.location.origin).pathname;
+    return isBotsPath(pathname);
+  } catch {
+    return false;
+  }
+}
+
+function navigateBotsWithFallback(event, ev) {
+  const network = Promise.resolve(ev.preloadResponse).then((preloaded) => preloaded || fetch(event.request));
+  if (typeof caches === "undefined" || !botsPathOf(ev.request.url)) {
+    return network.catch(plainOfflineResponse);
+  }
   return caches
     .match("/bots_next.js")
-    .then((hit) =>
-      hit
-        ? new Response(OFFLINE_BOTS_SHELL, {
-            status: 200,
-            headers: { "Content-Type": "text/html; charset=utf-8" },
-          })
-        : plain()
-    )
-    .catch(plain);
+    .then((hit) => {
+      if (!hit) return network.catch(plainOfflineResponse);
+      return new Promise((resolve) => {
+        let settled = false;
+        const finish = (res) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(res);
+        };
+        const timer = setTimeout(() => finish(offlineShellResponse()), OFFLINE_NAV_TIMEOUT_MS);
+        network.then(
+          (res) => finish(isProxyFailure(res) ? offlineShellResponse() : res),
+          () => finish(offlineShellResponse())
+        );
+      });
+    })
+    .catch(() => network.catch(plainOfflineResponse));
 }
 
 self.addEventListener("install", () => {
@@ -89,11 +125,7 @@ self.addEventListener("activate", (event) => {
 self.addEventListener("fetch", (event) => {
   const ev = /** @type {any} */ (event);
   if (event.request.mode === "navigate") {
-    event.respondWith(
-      Promise.resolve(ev.preloadResponse)
-        .then((preloaded) => preloaded || fetch(event.request))
-        .catch(() => offlineFallback(ev.request.url))
-    );
+    event.respondWith(navigateBotsWithFallback(event, ev));
     return;
   }
   if (ev.request.method === "GET" && typeof caches !== "undefined") {

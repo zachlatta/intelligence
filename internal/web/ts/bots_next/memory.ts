@@ -53,7 +53,8 @@ export interface Draft {
 /** Drafts are the words left in each thread's box, in this tab. */
 export class Drafts {
   private readonly byThread: Map<string, Draft>;
-  constructor(private readonly stored: Entries<Draft>) {
+  private fullWarned = false;
+  constructor(private readonly stored: Entries<Draft>, private readonly onFull?: () => void) {
     this.byThread = new Map(stored.own());
   }
   get(threadId: string): string {
@@ -64,7 +65,15 @@ export class Drafts {
     const d = text === "" ? null : { botId, text };
     if (d) this.byThread.set(threadId, d);
     else this.byThread.delete(threadId);
-    this.stored.write(threadId, d);
+    const ok = this.stored.write(threadId, d);
+    if (!ok && d !== null) {
+      if (!this.fullWarned) {
+        this.fullWarned = true;
+        this.onFull?.();
+      }
+    } else if (ok) {
+      this.fullWarned = false;
+    }
   }
   /** adopt takes over a closed tab's draft, unless this tab has words of its own there. */
   adopt(threadId: string, d: Draft): boolean {

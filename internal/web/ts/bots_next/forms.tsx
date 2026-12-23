@@ -1,7 +1,7 @@
 // The New bot form and a bot's settings: the same fields, sent as ../bots/logic.ts
 // botSpec and botPatch make them.
 
-import { cloneElement, useId, useRef, useState, type FormEvent, type ReactElement, type ReactNode } from "react";
+import { cloneElement, useEffect, useId, useRef, useState, type FormEvent, type ReactElement, type ReactNode } from "react";
 import { fetchJSON } from "../api/client";
 import type { Bot, BotPatch, BotRosterRow, BotSpec } from "../api/types.gen";
 import { botPatch, botSpec, slugify, type BotFormValues } from "../bots/logic";
@@ -86,12 +86,20 @@ const STARTERS: [string, string][] = [["chief-of-staff", "🧭 Chief of Staff"],
 export function NewBot({ onClose }: { onClose: () => void }): ReactNode {
   const engine = useEngine();
   const hasPrimary = useApp((s) => s.roster.some((b) => b.primary && !b.archived));
+  const bootRev = useApp((s) => s.bootRev);
   const presets = engine.boot.presets;
   const [preset, setPreset] = useState(presets[0]);
   const [name, setName] = useState("");
   const [slug, setSlug] = useState<string | null>(null); // null until edited: made from the name
   const [emoji, setEmoji] = useState(presets[0]?.emoji ?? "");
   const [role, setRole] = useState(presets[0]?.role ?? "");
+  useEffect(() => {
+    if (!preset && presets[0]) {
+      setPreset(presets[0]);
+      if (!emoji) setEmoji(presets[0].emoji);
+      if (!role) setRole(presets[0].role);
+    }
+  }, [bootRev, preset, presets, emoji, role]);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState("");
   const form = useRef<HTMLFormElement>(null);
