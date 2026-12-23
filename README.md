@@ -5354,7 +5354,13 @@ cannot have it (400), as its two sides would share the checkout. With it on:
 - *Nothing asked for ends without a word.* A goal the owner gave or asked for tells them, or the bot that
   handed it over, when it finishes, each time it pauses and when its bot stops it. When all the work on something they
   asked for is over, with no turn, goal, run or ask of it open, and 10 minutes later no post has told them,
-  Intelligence posts that, with what was said last (`tellSilentEnds`).
+  it depends on the last turn (`tellSilentEnds`). When the bot they asked had it and kept quiet on purpose
+  (`intelligence bot quiet --summary <why>`, or `NO_REPLY`), that is its decision: nothing is posted, and the
+  main chat's next turn has it, with why, in its list of background work. When the turn failed, or another
+  bot's ended and its words reached nobody, the bot they asked is woken in its background, once
+  (`bot_messages.untold`), with those words and that the owner asked for this and has not been told. It tells
+  them or keeps quiet. A turn that fails as it hears an outcome wakes it at once. Only when that turn comes to
+  nothing too does Intelligence post it to the owner, with what was said last.
 - *A bot's answer to another bot goes back by itself*, once (`answer_to_message_id`), to the thread
   that asked, when the bot that asked has the switch on. It asks for no answer, so two bots never go
   back and forth. `--no-answer` on `bot delegate` and `bot message` asks for none; `--urgent` puts the

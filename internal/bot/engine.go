@@ -1608,11 +1608,9 @@ func takeFinalAnswer(ctx context.Context, tx pgx.Tx, account int64, t Turn, now 
 	if msg, ok := DetectProviderError(t.Provider, text); ok {
 		return "", msg, nil
 	}
-	quiet := isQuiet(text)
-	if quiet && t.Kind == "message" { // the owner is answered; others need not be, with OwnerMain
-		if err := tx.QueryRow(ctx, `SELECT owner_main AND NOT $2 FROM bots WHERE id = $1`, t.BotID, t.FromOwner).Scan(&quiet); err != nil {
-			return "", "", err
-		}
+	quiet, err := keepsQuietTx(ctx, tx, t, text)
+	if err != nil {
+		return "", "", err
 	}
 	switch {
 	case quiet:
@@ -1637,6 +1635,27 @@ func takeFinalAnswer(ctx context.Context, tx pgx.Tx, account int64, t Turn, now 
 	}
 	_, err = tx.Exec(ctx, `UPDATE bot_turns SET replied = true WHERE id = $1`, t.ID)
 	return "replied", "", err
+}
+
+// keepsQuietTx reports whether text, turn t's final answer, posts nothing (isQuiet). With OwnerMain a message
+// turn may keep quiet too, unless the owner's own message waits for an answer, and what it says beside that is kept as why (summary).
+func keepsQuietTx(ctx context.Context, tx pgx.Tx, t Turn, text string) (bool, error) {
+	if !isQuiet(text) {
+		return false, nil
+	}
+	var on bool
+	if err := tx.QueryRow(ctx, `SELECT owner_main FROM bots WHERE id = $1`, t.BotID).Scan(&on); err != nil {
+		return false, err
+	}
+	if !on || t.Kind == "message" && t.FromOwner {
+		return t.Kind != "message", nil
+	}
+	why := quietWhy(text)
+	if why == "" {
+		return true, nil
+	}
+	_, err := tx.Exec(ctx, `UPDATE bot_turns SET summary = $2 WHERE id = $1`, t.ID, clipText(why, maxSummaryBytes/4))
+	return true, err
 }
 
 // settleFinished settles every recently finished turn not yet settled (one a host ended with

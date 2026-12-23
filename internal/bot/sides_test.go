@@ -671,11 +671,11 @@ func TestWhichAnswersComeBack(t *testing.T) {
 	}
 	f.clock.Add(2 * time.Second)
 	f.pass()
-	var body string
-	if err := f.d.Owner.QueryRow(f.ctx, `SELECT body FROM bot_owner_posts WHERE asked_message_id = $1`, asked.ID).Scan(&body); err != nil {
-		t.Fatalf("the owner is not told: %v", err)
+	if n := f.count(`SELECT count(*) FROM bot_messages WHERE asked_message_id = $1 AND untold AND thread_id = $2 AND body LIKE '%crashed%no network%'`, asked.ID, a.BackgroundThreadID); n != 1 {
+		t.Errorf("it was woken %d times with what failed", n)
 	}
-	has(t, "the post", body, "crashed", "no network")
+	f.collectAll(t)
+	f.does(f.queued(a.BackgroundThreadID), "agent-a-bg", "")
 	for _, slug := range []string{"chief", "scout"} {
 		f.collectAll(t)
 		f.ownerMain(slug, false)
@@ -1372,71 +1372,3 @@ func TestDismissingAGoalsQuestionPausesIt(t *testing.T) {
 }
 
 // Work the owner asked for that ends without a word to them is told of once: the other bot kept quiet, or the
-// bot itself did as it heard the outcome. Not while any of it is open, nor when they were told.
-func TestWorkThatEndsWithoutAWordIsToldOf(t *testing.T) {
-	t.Parallel()
-	f := newEngineFixture(t)
-	a := f.onBot("chief", "Chief")
-	f.onBot("scout", "Scout")
-	f.primary(a)
-	posts := func(m Message) int {
-		return f.count(`SELECT count(*) FROM bot_owner_posts WHERE bot_id = $1 AND asked_message_id = $2 AND reason = 'asked'`, a.ID, m.ID)
-	}
-	hand := func(opts DelegateOptions) (Message, string) {
-		t.Helper()
-		m := f.post1("chief", owner, NewMessage{Text: "Ask Scout"})
-		f.pass()
-		f.run(m.TurnID, "agent-a")
-		res, err := f.s.DelegateWithOptions(f.ctx, f.ann, "host-1", m.TurnID, "scout", "Report", opts)
-		if err != nil {
-			t.Fatal(err)
-		}
-		f.says(m.TurnID, "Asked.")
-		return m, res.Message.TurnID
-	}
-	later := func(d time.Duration) {
-		f.clock.Add(d)
-		f.pass()
-		f.pass()
-	}
-	m, turn := hand(DelegateOptions{})
-	f.pass()
-	f.run(turn, "agent-b")
-	f.e.TurnTimeout = 24 * time.Hour
-	later(time.Hour)
-	if n := posts(m); n != 0 {
-		t.Fatalf("%d posts while it is at work", n)
-	}
-	f.says(turn, "") // Scout keeps quiet
-	later(silentAfter / 2)
-	if n := posts(m); n != 0 {
-		t.Fatal("told too soon")
-	}
-	later(silentAfter)
-	later(time.Hour)
-	if n := posts(m); n != 1 {
-		t.Fatalf("%d posts on work that ended without a word, want 1", n)
-	}
-	if n := f.count(`SELECT count(*) FROM bot_messages WHERE thread_id = $1 AND body LIKE '%nothing came of it that you were told%Scout%'`, a.DefaultThreadID); n != 1 {
-		t.Error("it is not in the main chat")
-	}
-
-	// Chief hears it and keeps quiet
-	m, turn = hand(DelegateOptions{})
-	f.does(turn, "agent-b", "Rain on Friday.")
-	f.does(f.queued(a.BackgroundThreadID), "agent-a-bg", "")
-	later(silentAfter * 2)
-	if n := posts(m); n != 1 {
-		t.Fatalf("%d posts on an outcome that was kept quiet", n)
-	}
-	// told in time, or never meant to be
-	m, turn = hand(DelegateOptions{})
-	f.does(turn, "agent-b", "Sun on Sunday.")
-	f.does(f.queued(a.BackgroundThreadID), "agent-a-bg", "Sun on Sunday, says Scout.")
-	quiet, turn := hand(DelegateOptions{NoAnswer: true})
-	f.does(turn, "agent-b", "Noted.")
-	later(silentAfter * 2)
-	if n, q := posts(m), posts(quiet); n != 1 || q != 0 {
-		t.Errorf("%d posts on what was told, %d on what wanted no answer", n, q)
-	}
-}

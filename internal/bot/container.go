@@ -174,7 +174,11 @@ func (s *Store) FinishContainer(ctx context.Context, account int64, host, turnID
 		if !needsAnswer(*t) || answer == "" {
 			return nil
 		}
-		if t.Kind != "message" && isQuiet(answer) {
+		quiet, err := keepsQuietTx(ctx, tx, *t, answer)
+		if err != nil {
+			return err
+		}
+		if quiet {
 			_, err := tx.Exec(ctx, `UPDATE bot_turns SET outcome = 'no_change' WHERE id = $1`, t.ID)
 			return err
 		}
@@ -186,7 +190,7 @@ func (s *Store) FinishContainer(ctx context.Context, account int64, host, turnID
 		if _, err := tx.Exec(ctx, `UPDATE bot_threads SET last_message_at = $2 WHERE id = $1`, t.ThreadID, now); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, `UPDATE bot_turns SET replied = true, outcome = 'replied' WHERE id = $1`, t.ID)
+		_, err = tx.Exec(ctx, `UPDATE bot_turns SET replied = true, outcome = 'replied' WHERE id = $1`, t.ID)
 		return err
 	})
 	if err != nil {

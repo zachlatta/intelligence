@@ -843,6 +843,7 @@ type Message struct {
 	askedID, answerTo, copyOf int64
 	fromTurn                  string
 	noAnswer, urgent, reports bool
+	untold                    bool
 	passedOn                  string // the title of the post it answers, whose thread has a copy of it
 
 	// turnStatus is why a recalled message has no answer (threadHistory): its turn failed, was
@@ -1120,9 +1121,9 @@ func nameClientMessage(ctx context.Context, tx pgx.Tx, m *Message, clientID stri
 // insertUserMessageTx records m, said to a bot, in its thread, and gives it its id.
 func insertUserMessageTx(ctx context.Context, tx pgx.Tx, account int64, m *Message) error {
 	if err := tx.QueryRow(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at,
-			asked_message_id, answer_to_message_id, copy_of_message_id, from_turn_id, no_answer, urgent)
-		VALUES ($1, $2, $3, 'user', $4, $5, $6, $7, nullif($8, 0), nullif($9, 0), nullif($10, 0), nullif($11, '')::uuid, $12, $13) RETURNING id`,
-		account, m.BotID, m.ThreadID, m.Origin, m.Author, m.Body, m.CreatedAt, m.askedID, m.answerTo, m.copyOf, m.fromTurn, m.noAnswer, m.urgent).Scan(&m.ID); err != nil {
+			asked_message_id, answer_to_message_id, copy_of_message_id, from_turn_id, no_answer, urgent, untold)
+		VALUES ($1, $2, $3, 'user', $4, $5, $6, $7, nullif($8, 0), nullif($9, 0), nullif($10, 0), nullif($11, '')::uuid, $12, $13, $14) RETURNING id`,
+		account, m.BotID, m.ThreadID, m.Origin, m.Author, m.Body, m.CreatedAt, m.askedID, m.answerTo, m.copyOf, m.fromTurn, m.noAnswer, m.urgent, m.untold).Scan(&m.ID); err != nil {
 		return err
 	}
 	_, err := tx.Exec(ctx, `UPDATE bot_threads SET last_message_at = $2 WHERE id = $1`, m.ThreadID, m.CreatedAt)

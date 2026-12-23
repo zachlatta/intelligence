@@ -303,7 +303,8 @@ func (s *Store) finish(ctx context.Context, account int64, host, turnID, status,
 		case outcome == "":
 			outcome = "done"
 		}
-		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET status = $2, outcome = $3, summary = CASE WHEN $4 = '' THEN summary ELSE $4 END,
+		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET status = $2, outcome = $3,
+			summary = CASE WHEN $4 = '' OR $3 = 'no_change' AND summary <> '' AND main_seen_id IS NOT NULL THEN summary ELSE $4 END, -- why it kept quiet stays
 			error = $5, finished_at = $6 WHERE id = $1`, t.ID, status, outcome, summary, errText, now); err != nil {
 			return err
 		}

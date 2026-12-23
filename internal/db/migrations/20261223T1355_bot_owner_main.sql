@@ -51,7 +51,9 @@ ALTER TABLE bot_messages
     ADD COLUMN copy_of_message_id   bigint REFERENCES bot_messages(id) ON DELETE SET NULL,
     ADD COLUMN from_turn_id         uuid REFERENCES bot_turns(id) ON DELETE SET NULL,
     ADD COLUMN no_answer            boolean NOT NULL DEFAULT false,
-    ADD COLUMN urgent               boolean NOT NULL DEFAULT false;
+    ADD COLUMN urgent               boolean NOT NULL DEFAULT false,
+    ADD COLUMN untold               boolean NOT NULL DEFAULT false;
+CREATE UNIQUE INDEX bot_messages_one_untold ON bot_messages (asked_message_id) WHERE untold;
 CREATE UNIQUE INDEX bot_messages_one_answer ON bot_messages (answer_to_message_id) WHERE answer_to_message_id IS NOT NULL;
 CREATE INDEX bot_messages_asked ON bot_messages (asked_message_id) WHERE asked_message_id IS NOT NULL;
 CREATE INDEX bot_messages_copy ON bot_messages (copy_of_message_id) WHERE copy_of_message_id IS NOT NULL;
@@ -61,6 +63,7 @@ COMMENT ON COLUMN bot_messages.answer_to_message_id IS 'The message it brings an
 COMMENT ON COLUMN bot_messages.copy_of_message_id IS 'The owner''s message in the main chat it is a copy of: their answer to a post, passed on to the thread that asked';
 COMMENT ON COLUMN bot_messages.from_turn_id IS 'The turn of the bot that sent it to this one, when known: the answer goes back to that turn''s thread';
 COMMENT ON COLUMN bot_messages.no_answer IS 'Its sender wants no answer sent back';
+COMMENT ON COLUMN bot_messages.untold IS 'It wakes the bot the owner asked, once for each thing they asked (asked_message_id): the work on it failed, or ended with words that reached nobody. Only if the bot''s turn on it comes to nothing too does Intelligence tell the owner';
 COMMENT ON COLUMN bot_messages.urgent IS 'Its sender said it cannot wait behind the bot''s other background work';
 
 -- Which turns are the owner's, and which message of theirs a turn works for, follow its messages

@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -133,7 +134,8 @@ func returnAnswersTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, now time.Tim
 
 // reportTx sees that the outcome turn t of b heard (Turn.Reports) reaches the owner: its answer is a post
 // in the main chat, unless it posted one itself or kept quiet. Asked of another bot, it goes on to that
-// one. A turn that failed says so, with what it was to tell.
+// one. When it failed, what it was to tell first wakes the bot the owner asked (wakeAskedTx); when that
+// turn failed too, the owner is told.
 func reportTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, now time.Time) (*pending, bool, error) {
 	if !t.Reports || t.AskedMessageID == 0 || t.GoalID != nil || t.ThreadID == b.DefaultThreadID {
 		return nil, false, nil
@@ -152,14 +154,18 @@ func reportTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, now time.Time) (*pe
 			return nil, false, err
 		}
 		if text == "" {
-			var heard string
-			if err := tx.QueryRow(ctx, `SELECT coalesce((SELECT body FROM bot_messages WHERE turn_id = $1 AND role = 'user' ORDER BY id DESC LIMIT 1), '')`, t.ID).Scan(&heard); err != nil {
+			words, err := untoldWordsTx(ctx, tx, b.Name, t)
+			if err != nil {
 				return nil, false, err
 			}
-			text = "There is news on this, but my turn to tell you of it failed (" + clipText(oneLineText(t.Error), 200) + ")."
-			if heard = clipText(heard, 1500); heard != "" {
-				text += " What came in:\n\n> " + strings.ReplaceAll(heard, "\n", "\n> ")
+			woken, err := wakeAskedTx(ctx, tx, b.Account, t.AskedMessageID, words, now)
+			if err != nil || woken {
+				return nil, woken, err
 			}
+			if of, err := askedOfTx(ctx, tx, t.AskedMessageID); err != nil || of != b.ID {
+				return nil, false, err // tellSilentEnds tells it
+			}
+			text = "There is news on this, but my turn to tell you of it failed. " + words
 		}
 	}
 	if text == "" {
@@ -178,6 +184,77 @@ func reportTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, now time.Time) (*pe
 	}
 	p, err := askedPostTx(ctx, tx, b, t, ownerPost{ThreadID: t.ThreadID, Asked: t.AskedMessageID, About: []int64{said}}, text, now)
 	return p, false, err
+}
+
+// untoldLead begins the message that wakes the bot the owner asked for something (bot_messages.untold).
+const untoldLead = "The owner asked for this and has not been told. You decide, once: tell them what came of it, or keep quiet and say why."
+
+// wakeAskedTx wakes the bot the owner sent message asked to, in its background, with words that reached
+// nobody: once for each thing they asked. It reports false when that was done before, or the bot has no OwnerMain.
+func wakeAskedTx(ctx context.Context, tx pgx.Tx, account, asked int64, words string, now time.Time) (bool, error) {
+	of, err := askedOfTx(ctx, tx, asked)
+	if err != nil || of == "" {
+		return false, err
+	}
+	a, err := loadBot(ctx, tx, account, of, true)
+	if errors.Is(err, ErrNotFound) || err == nil && !a.OwnerMain {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var done bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_messages WHERE asked_message_id = $1 AND untold)`, asked).Scan(&done); err != nil || done {
+		return false, err
+	}
+	m := Message{ThreadID: a.workThread(), Origin: OriginSystem, Author: decisionAuthor, Body: untoldLead + "\n\n" + words, askedID: asked, reports: true, untold: true}
+	if _, err := postUserMessage(ctx, tx, account, a, m, "", true, nil, now); err != nil {
+		return false, err
+	}
+	return true, publish(ctx, tx, account, a.ID)
+}
+
+// untoldWordsTx is what came of turn t, of the bot called who, for one that has not heard it: what it said,
+// or how it ended with why, and what had come in to it for the owner.
+func untoldWordsTx(ctx context.Context, tx pgx.Tx, who string, t Turn) (string, error) {
+	quote := func(s string) string { return "\n\n> " + strings.ReplaceAll(clipText(s, 3000), "\n", "\n> ") }
+	said, _, err := turnSaidTx(ctx, tx, t)
+	if err != nil {
+		return "", err
+	}
+	if said != "" {
+		return who + " said last:" + quote(said), nil
+	}
+	var text string
+	switch {
+	case t.Status == TurnFailed:
+		text = who + "'s last turn on it failed: " + clipText(oneLineText(cmp.Or(t.Error, "it gave no reason")), 300) + "."
+	case t.Status == TurnCanceled:
+		text = who + "'s last turn on it was stopped."
+	case t.Summary != "":
+		text = who + " had the last turn on it, and kept quiet. Its reason: " + clipText(oneLineText(t.Summary), 500)
+	default:
+		text = who + " had the last turn on it, and said nothing."
+	}
+	var heard string
+	if t.Reports {
+		if err := tx.QueryRow(ctx, `SELECT coalesce((SELECT body FROM bot_messages WHERE turn_id = $1 AND role = 'user' ORDER BY id DESC LIMIT 1), '')`, t.ID).Scan(&heard); err != nil {
+			return "", err
+		}
+	}
+	if heard = strings.TrimSpace(strings.TrimPrefix(heard, untoldLead)); heard != "" {
+		text += " What came in:" + quote(heard)
+	}
+	return text, nil
+}
+
+// askedBotHearsTx reports whether the failure of turn t, at work on something the owner asked for, is heard by the
+// bot they asked: as an answer, or as what wakes it (wakeAskedTx). They are told only if that comes to nothing.
+func askedBotHearsTx(ctx context.Context, tx pgx.Tx, t Turn) (bool, error) {
+	var hears bool
+	err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_turns t JOIN bot_messages m ON m.id = t.asked_message_id JOIN bots b ON b.id = m.bot_id AND b.owner_main AND b.deleted_at IS NULL
+		WHERE t.id = $1 AND `+worksForAsked+` AND `+askedWithOwnerMain+`)`, t.ID).Scan(&hears)
+	return hears, err
 }
 
 // askedPostTx posts text as the outcome of what the owner asked b for in p.Asked, and tells them.
@@ -371,23 +448,31 @@ const (
 	silentWithin = 24 * time.Hour
 )
 
-// tellSilentEnds tells the owner, once, that what a bot handed on for them is over and nothing came of it that
-// they saw: a turn that heard the outcome and kept quiet, another bot that answered nothing. While any of the
-// work is still open (a turn, a goal, a one-time routine, a run, an ask that waits for them), and where a post
-// told them of it, there is nothing to tell.
+// worksForAsked: turn t works for the owner's message m beside the main chat, and not only for messages that want no answer.
+const worksForAsked = `t.asked_message_id = m.id AND NOT (t.bot_id = m.bot_id AND t.lane_id = m.thread_id)
+	AND (t.kind <> 'message' OR EXISTS (SELECT 1 FROM bot_messages u WHERE u.turn_id = t.id AND u.role = 'user' AND NOT u.no_answer
+		OR u.turn_id = t.id AND u.answer_to_message_id IS NOT NULL OR u.turn_id = t.id AND t.reports))`
+
+// askedWithOwnerMain: the bot the owner sent m to had OwnerMain on as it worked on it.
+const askedWithOwnerMain = `EXISTS (SELECT 1 FROM bot_turns s WHERE s.asked_message_id = m.id AND s.bot_id = m.bot_id AND s.main_seen_id IS NOT NULL)`
+
+// tellSilentEnds sees to what the owner asked for whose work is over with nothing told: a turn that ended
+// without a word, another bot that answered nothing. First, once, it wakes the bot they asked, which tells them
+// or keeps quiet; only when that comes to nothing too are they told by a post. When that bot itself had the
+// last turn and kept quiet on purpose, that is its decision: the main chat's next turn is told of it
+// (backgroundWorkTx), and the owner of nothing. While any of the work is still open (a turn, a goal, a one-time
+// routine, a run, an ask that waits for them), and where a post told them of it, there is nothing to do.
 func (e *Engine) tellSilentEnds(ctx context.Context) error {
-	// of: a turn t that works for message m beside the main chat, and not only for messages that want no answer
-	const of = `t.asked_message_id = m.id AND NOT (t.bot_id = m.bot_id AND t.lane_id = m.thread_id)
-		AND (t.kind <> 'message' OR EXISTS (SELECT 1 FROM bot_messages u WHERE u.turn_id = t.id AND u.role = 'user' AND NOT u.no_answer
-			OR u.turn_id = t.id AND u.answer_to_message_id IS NOT NULL OR u.turn_id = t.id AND t.reports))`
 	now := e.Store.now()
-	rows, err := e.Store.DB.Query(ctx, `SELECT m.id, m.account_id, m.bot_id::text, last.id::text
+	rows, err := e.Store.DB.Query(ctx, `SELECT m.id, m.account_id, m.bot_id::text, last.id::text,
+			EXISTS (SELECT 1 FROM bot_messages u WHERE u.asked_message_id = m.id AND u.untold)
 		FROM (SELECT DISTINCT asked_message_id AS id FROM bot_turns WHERE asked_message_id IS NOT NULL AND finished_at BETWEEN $1 AND $2) c
 		JOIN bot_messages m ON m.id = c.id
 		JOIN bots b ON b.id = m.bot_id AND b.owner_main AND b.deleted_at IS NULL
-		CROSS JOIN LATERAL (SELECT t.id, t.finished_at FROM bot_turns t WHERE `+of+` ORDER BY t.finished_at DESC NULLS FIRST, t.id LIMIT 1) last
+		CROSS JOIN LATERAL (SELECT t.id, t.bot_id, t.status, t.outcome, t.finished_at FROM bot_turns t WHERE `+worksForAsked+` ORDER BY t.finished_at DESC NULLS FIRST, t.created_at DESC, t.id LIMIT 1) last
 		WHERE last.finished_at BETWEEN $1 AND $2
-		  AND EXISTS (SELECT 1 FROM bot_turns s WHERE s.asked_message_id = m.id AND s.bot_id = m.bot_id AND s.main_seen_id IS NOT NULL)
+		  AND NOT (last.bot_id = m.bot_id AND last.status = 'succeeded' AND last.outcome = 'no_change')
+		  AND `+askedWithOwnerMain+`
 		  AND NOT EXISTS (SELECT 1 FROM bot_owner_posts p LEFT JOIN bot_turns s ON s.id = p.turn_id WHERE p.account_id = m.account_id AND (p.asked_message_id = m.id OR s.asked_message_id = m.id))
 		  AND NOT EXISTS (SELECT 1 FROM bot_turns s WHERE s.asked_message_id = m.id AND s.status IN ('queued', 'starting', 'running'))
 		  AND NOT EXISTS (SELECT 1 FROM bot_goals g WHERE g.asked_message_id = m.id AND g.status IN ('queued', 'active', 'auditing', 'needs_input'))
@@ -408,6 +493,7 @@ func (e *Engine) tellSilentEnds(ctx context.Context) error {
 		Asked     int64
 		Account   int64
 		Bot, Turn string
+		Woken     bool
 	}
 	list, err := pgx.CollectRows(rows, pgx.RowToStructByPos[over])
 	if err != nil {
@@ -420,29 +506,32 @@ func (e *Engine) tellSilentEnds(ctx context.Context) error {
 			if err != nil {
 				return nil, err
 			}
-			var asked, who, errText string
+			var asked, who string
 			var told bool
-			if err := tx.QueryRow(ctx, `SELECT m.body, o.name, t.error, EXISTS (SELECT 1 FROM bot_owner_posts p WHERE p.asked_message_id = m.id)
-				FROM bot_messages m, bot_turns t JOIN bots o ON o.id = t.bot_id WHERE m.id = $1 AND t.id = $2`, x.Asked, x.Turn).Scan(&asked, &who, &errText, &told); err != nil || told {
+			if err := tx.QueryRow(ctx, `SELECT m.body, o.name, EXISTS (SELECT 1 FROM bot_owner_posts p WHERE p.asked_message_id = m.id)
+				FROM bot_messages m, bot_turns t JOIN bots o ON o.id = t.bot_id WHERE m.id = $1 AND t.id = $2`, x.Asked, x.Turn).Scan(&asked, &who, &told); err != nil || told {
 				return nil, err
 			}
 			t, err := scanTurn(tx.QueryRow(ctx, `SELECT `+turnColumns+` FROM bot_turns WHERE id = $1`, x.Turn))
 			if err != nil {
 				return nil, err
 			}
-			said, about, err := turnSaidTx(ctx, tx, t)
+			words, err := untoldWordsTx(ctx, tx, who, t)
 			if err != nil {
 				return nil, err
 			}
-			text := "The work on this in the background is over, and nothing came of it that you were told. "
-			switch {
-			case said != "":
-				text += who + " said last:\n\n> " + strings.ReplaceAll(clipText(said, 1500), "\n", "\n> ")
-			case errText != "":
-				text += who + "'s last turn on it failed: " + clipText(oneLineText(errText), 300)
-			default:
-				text += who + " had the last turn on it, and said nothing."
+			if !x.Woken {
+				woken, err := wakeAskedTx(ctx, tx, x.Account, x.Asked, words, now)
+				if woken {
+					e.wakeIn(0)
+				}
+				return nil, err
 			}
+			_, about, err := turnSaidTx(ctx, tx, t)
+			if err != nil {
+				return nil, err
+			}
+			text := "The work on this in the background is over, and nothing came of it that you were told. " + words
 			p := ownerPost{Reason: ReasonAsked, Title: "You asked: " + clipText(oneLineText(neutralizeAttachments(asked)), 120), Body: text,
 				ThreadID: b.BackgroundThreadID, Asked: x.Asked}
 			if t.BotID == b.ID {

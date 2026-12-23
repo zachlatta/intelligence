@@ -56,6 +56,7 @@ type mainWord struct {
 type backgroundWork struct {
 	At                  time.Time
 	Kind, Title, Status string
+	Quiet               string // what the owner asked that it kept quiet on, on purpose; Said is then why
 	Said                string
 }
 
@@ -187,13 +188,13 @@ func askedWordTx(ctx context.Context, tx pgx.Tx, b Bot, id int64) (*mainWord, st
 	return &w, name, err
 }
 
-// backgroundWorkTx is what b's turns beside its main chat did since then: the newest workLines, and how many more.
+// backgroundWorkTx is what b's turns beside its main chat did since then (one that kept quiet only when the owner had asked for it): the newest workLines, and how many more.
 func backgroundWorkTx(ctx context.Context, tx pgx.Tx, b Bot, since time.Time) ([]backgroundWork, int, error) {
 	rows, err := tx.Query(ctx, `SELECT t.finished_at, t.kind, coalesce(g.title, r.name, h.title), t.status,
 			CASE WHEN t.status = 'failed' THEN t.error ELSE coalesce((SELECT left(m.body, 1000) FROM bot_messages m WHERE m.turn_id = t.id AND m.role = 'bot' ORDER BY m.id DESC LIMIT 1), t.summary) END,
-			count(*) OVER ()
+			CASE WHEN t.outcome = 'no_change' THEN coalesce((SELECT left(m.body, 200) FROM bot_messages m WHERE m.id = t.asked_message_id), '') ELSE '' END, count(*) OVER ()
 		FROM bot_turns t JOIN bot_threads h ON h.id = t.thread_id LEFT JOIN bot_goals g ON g.id = t.goal_id LEFT JOIN bot_routines r ON r.id = t.routine_id
-		WHERE t.bot_id = $1 AND NOT (t.thread_id = $2::uuid) AND t.finished_at > $3 AND t.status IN ('succeeded', 'failed') AND t.outcome <> 'no_change'
+		WHERE t.bot_id = $1 AND NOT (t.thread_id = $2::uuid) AND t.finished_at > $3 AND t.status IN ('succeeded', 'failed') AND (t.outcome <> 'no_change' OR t.asked_message_id IS NOT NULL AND t.goal_id IS NULL)
 		ORDER BY t.finished_at DESC LIMIT $4`, b.ID, b.DefaultThreadID, since, workLines)
 	if err != nil {
 		return nil, 0, err
@@ -201,7 +202,7 @@ func backgroundWorkTx(ctx context.Context, tx pgx.Tx, b Bot, since time.Time) ([
 	total := 0
 	list, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (backgroundWork, error) {
 		var w backgroundWork
-		return w, r.Scan(&w.At, &w.Kind, &w.Title, &w.Status, &w.Said, &total)
+		return w, r.Scan(&w.At, &w.Kind, &w.Title, &w.Status, &w.Said, &w.Quiet, &total)
 	})
 	return list, total - len(list), err
 }
@@ -270,6 +271,9 @@ func (in PromptInput) sideNote() string {
 				line := fmt.Sprintf("%s %s %q", clockUTC(w.At), w.Kind, title)
 				if w.Status == TurnFailed {
 					line += " failed"
+				}
+				if w.Quiet != "" {
+					line += fmt.Sprintf(" kept quiet on purpose about what the owner asked (%q)", oneLiner(w.Quiet, 60))
 				}
 				if said := oneLiner(w.Said, workLineRunes); said != "" {
 					line += ": " + said
@@ -353,7 +357,8 @@ func (in PromptInput) backgroundRules() string {
 			to = "goes to " + oneLiner(in.Other.AskedOf, 80) + ", which tells the owner"
 		}
 		fmt.Fprintf(&b, "This turn is to bring them the outcome: your final answer %s. Say what came of it, for someone who sees only that. "+
-			"If there is nothing to tell them yet, answer exactly %s.\n", to, NoReply)
+			"If there is nothing to tell them yet, run `intelligence bot quiet --summary \"<why>\"`: nothing is posted, and your main chat is told why, in case they ask. "+
+			"(Or answer exactly %s.)\n", to, NoReply)
 		if in.Other.AskedOf != "" {
 			return b.String()
 		}

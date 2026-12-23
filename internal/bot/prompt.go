@@ -670,6 +670,15 @@ func isQuiet(text string) bool {
 	return false
 }
 
+// quietWhy is what a quiet answer says beside its word for it ("NO_REPLY: they know already").
+func quietWhy(text string) string {
+	t := strings.TrimSpace(text)
+	for _, tok := range []string{HeartbeatOK, NoReply} {
+		t = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(t, tok), tok))
+	}
+	return strings.TrimSpace(strings.TrimLeft(t, " \n:;,.–—-()"))
+}
+
 func wordRune(rest string) bool {
 	r, _ := utf8.DecodeRuneInString(rest)
 	return isWordRune(r)
