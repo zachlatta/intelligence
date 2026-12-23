@@ -486,7 +486,6 @@ export class Engine {
       }
       if (chat.replacingTail) {
         chat.replacingTail = false;
-        chat.opening = null;
         const cur = this.store.get().threads[threadId] ?? emptyThread();
         if (chat.linked > 0 && next.messages.some((m) => m.id === chat.linked)) {
           next = this.opened(chat, next);

@@ -249,6 +249,21 @@ describe("in a page", () => {
     expect([rows(), engine.store.get().outbox.length, ids()]).toEqual([1, 0, [3, 4, 9]]);
   });
 
+  test("one sent from an old window counts as arrived with the newest messages that replace it", async () => {
+    begin("/bots/chief?message=4");
+    come(last(), [80, 81].map((id) => msg(id)));
+    expect(last().url).toContain("around_event_id=4");
+    last().emit("history", { firstId: 1, lastId: 81, unreadId: 0 });
+    for (const id of [3, 4, 5]) last().emit("message", msg(id));
+    last().emit("ready", state());
+    await settle();
+    expect([ids(), shown().windowed]).toEqual([[3, 4, 5], true]);
+    await engine.send("chief", TH, "Sent from there", []);
+    const { clientId } = engine.store.get().outbox[0] ?? { clientId: "" };
+    come(last(), [msg(81), msg(82, { role: "user", fromOwner: true, clientMessageId: clientId })]);
+    expect([ids(), engine.store.get().outbox.length]).toEqual([[81, 82], 0]);
+  });
+
   test("a goal picked to answer stays picked: the copy does not say what waits", () => {
     save(thread([3, 4]));
     begin();
