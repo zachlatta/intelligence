@@ -383,47 +383,6 @@ func TestMCPShowSignoffRequiredV1(t *testing.T) {
 	}
 }
 
-// TestMCPShowSignoffLeavesSecretsToTheRunPage: a sign-off ask that waits on secrets gets no inline
-// panel: show_signoff names the secrets (never values) and gives no embedURL, and a form posted
-// anyway is refused, so a reply cannot dismiss them.
-func TestMCPShowSignoffLeavesSecretsToTheRunPage(t *testing.T) {
-	t.Parallel()
-	h, d := dbServerWithPublicURL(t, "https://intel.example.test")
-	key, run := setupRunningWorkflowWith(t, h, d, workflow.Step{ID: "signoff", Kind: workflow.KindSignoff, Title: "Sign-off", Instructions: "Ask."})
-	_, token := mintMCP(t, h)
-	if code, msg := moveAny(t, h, key, run, map[string]any{"move": "ask", "note": "Approve, and give me the token?", "secrets": []map[string]string{{"name": "Deploy token"}}}); code != http.StatusOK {
-		t.Fatalf("ask with a secret = %d %s", code, msg)
-	}
-	s := showSignoff(t, h, token, run)
-	if !s.NeedsDecision || s.EmbedURL != "" || len(s.SecretsPending) != 1 || s.SecretsPending[0] != "Deploy token" {
-		t.Fatalf("show_signoff with a secret = %+v", s)
-	}
-	// A link signed for the run anyway (as one handed out before the secret was asked for).
-	var account int64
-	if err := d.Owner.QueryRow(t.Context(), `SELECT account_id FROM workflow_runs WHERE id = $1`, run).Scan(&account); err != nil {
-		t.Fatal(err)
-	}
-	link := h.(*testServer).srv.embedSignoffURL(account, run, s.AskEventID)
-	body, version := signoffPanel(t, h, link)
-	if strings.Contains(body, `name="password"`) || !strings.Contains(body, "Deploy token") || version == "" {
-		t.Errorf("panel of a run waiting on secrets: %s", body)
-	}
-	tok := extractEmbedToken(t, link)
-	for _, action := range []string{"approve", "reply"} {
-		code, q := decideSignoff(t, h, run, action, url.Values{"token": {tok}, "version": {version}, "password": {testPassword}, "text": {"no"}}, opaqueForm)
-		if code != http.StatusSeeOther || q.Get("err") != "secrets" {
-			t.Errorf("%s while secrets wait = %d %v, want err=secrets", action, code, q)
-		}
-	}
-	var pending int
-	if err := d.Owner.QueryRow(t.Context(), `SELECT count(*) FROM workflow_run_secrets WHERE run_id = $1 AND status = 'pending'`, run).Scan(&pending); err != nil || pending != 1 {
-		t.Errorf("pending secrets after inline tries = %d (%v)", pending, err)
-	}
-	if st := runStatus(t, h, run); st != workflow.Waiting {
-		t.Errorf("run is %s", st)
-	}
-}
-
 // TestMCPSignoffInlineLockout: wrong passwords in the sign-off panel count against one budget per
 // account; past it, the sign-off panel refuses even the right password, while the agent token
 // panel, which asks for none, still decides.
@@ -687,20 +646,20 @@ func TestMCPSignoffBrowser(t *testing.T) {
 		t.Fatal(err)
 	}
 	baseURL := "http://" + ln.Addr().String()
-	h, d := dbServerWithPublicURL(t, baseURL)
+	h, d := dbServerWithPublicURL(t, baseURL, func(c *Config) { c.SecretBox = testSecretBox(t) })
 	srv := &httptest.Server{Listener: ln, Config: &http.Server{Handler: anon(h)}}
 	srv.Start()
 	t.Cleanup(srv.Close)
 
 	host := sendReport(t, h, wfReport())
 	key := keyOf(t, h, "host-1")
-	asked := func(required bool, input, agent, note string) string {
+	asked := func(required bool, input, agent, note string, secrets ...map[string]any) string {
 		wf := v1SignoffWorkflow(t, h, "/w/"+agent, required)
 		run := launchedRun(t, h, host, wf, input, agent)
 		if code, msg := move(t, h, key, run, map[string]string{"move": "next", "summary": "Built"}); code != http.StatusOK {
 			t.Fatalf("next = %d %s", code, msg)
 		}
-		if code, msg := move(t, h, key, run, map[string]string{"move": "ask", "note": note}); code != http.StatusOK {
+		if code, msg := moveAny(t, h, key, run, map[string]any{"move": "ask", "note": note, "secrets": secrets}); code != http.StatusOK {
 			t.Fatalf("ask = %d %s", code, msg)
 		}
 		succeed(t, host, host.command(), `{}`)
@@ -713,10 +672,12 @@ func TestMCPSignoffBrowser(t *testing.T) {
 	if _, err := d.Owner.Exec(t.Context(), `UPDATE workflow_runs SET status = 'parked_signoff', runtime = 'container' WHERE id = $1`, parked); err != nil {
 		t.Fatal(err)
 	}
+	secret := asked(true, "Publish the docs site", "orch-d", "Publish it? I need the deploy token and the signing key.",
+		map[string]any{"name": "Deploy token", "purpose": "Publishes the docs site", "username": "deployer"}, map[string]any{"name": "Signing key", "multiline": true})
 	_, token := mintMCP(t, h)
 
 	cmd := exec.CommandContext(t.Context(), "uv", "run", "--with", "playwright", "python",
-		filepath.Join("testdata", "mcp_signoff_browser.py"), baseURL, token, testPassword, ordinary, required, parked, out)
+		filepath.Join("testdata", "mcp_signoff_browser.py"), baseURL, token, testPassword, ordinary, required, parked, out, secret, slotToken, slotPEM)
 	cmd.Env = os.Environ()
 	b, err := cmd.CombinedOutput()
 	if err != nil {
@@ -732,4 +693,13 @@ func TestMCPSignoffBrowser(t *testing.T) {
 	if ev := signoffEvents(t, h, required); ev != "ask,reply,signoff_approved" {
 		t.Errorf("required run events = %s", ev)
 	}
+	if ev := signoffEvents(t, h, secret); ev != "ask,reply,signoff_approved" {
+		t.Errorf("run asking for secrets: events = %s", ev)
+	}
+	for i, want := range []string{slotToken, slotPEM} {
+		if _, got, msg := fetchSecretAs(t, h, key, secret, secretIDs(t, d, secret)[i]); got != want {
+			t.Errorf("secret %d stored as %q (%s), want %q", i, got, msg, want)
+		}
+	}
+	assertNoLeak(t, d, secret, nil, slotToken, "NEVER_LEAK_PEM", testPassword)
 }

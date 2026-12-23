@@ -207,8 +207,9 @@ func init() {
 	log.SetOutput(logTapWriter{})
 }
 
-func TestWorkflowSecretAskStoreFetchNeverLeaksValue(t *testing.T) {
-	t.Parallel()
+// captureServerLog returns what the server logs from now on, until the test ends.
+func captureServerLog(t *testing.T) func() string {
+	t.Helper()
 	var logs bytes.Buffer
 	logTapMu.Lock()
 	logTaps[&logs] = struct{}{}
@@ -218,6 +219,16 @@ func TestWorkflowSecretAskStoreFetchNeverLeaksValue(t *testing.T) {
 		delete(logTaps, &logs)
 		logTapMu.Unlock()
 	})
+	return func() string {
+		logTapMu.Lock()
+		defer logTapMu.Unlock()
+		return logs.String()
+	}
+}
+
+func TestWorkflowSecretAskStoreFetchNeverLeaksValue(t *testing.T) {
+	t.Parallel()
+	logs := captureServerLog(t)
 	box := testSecretBox(t)
 	h, d := dbServerWithSecrets(t, box)
 	ctx := context.Background()
@@ -414,9 +425,7 @@ func TestWorkflowSecretAskStoreFetchNeverLeaksValue(t *testing.T) {
 
 	// 11. Everywhere else, the values are nowhere: not in the page, the message, the log, nor any table.
 	afterHTML := call(t, h, http.MethodGet, "/workflow-runs/"+runID, "", nil).Body.String()
-	logTapMu.Lock()
-	capturedLogs := logs.String()
-	logTapMu.Unlock()
+	capturedLogs := logs()
 	assertNoLeak(t, d, runID, map[string]string{"run page HTML": afterHTML, "orchestrator message": cmdText, "server log": capturedLogs},
 		secret1, secret2, "NEVERLEAKPEMLINE2222222")
 

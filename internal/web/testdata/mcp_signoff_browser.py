@@ -12,6 +12,9 @@ sandbox is allow-scripts allow-forms, and like PDW, which lists every tool as in
    reply and the card turns Answered, with no sign-off.
 2. A required V1 sign-off in a same-origin sandbox: the owner approves with the password.
 3. A V2 run parked for its sign-off, at 390 px: the card says so and frames the panel.
+4. A sign-off that also asks for secrets, light and dark, in T3 Code's sandbox: the panel has a masked
+   field for each. Enter in a field, or a blank one, sends nothing; the owner gives them and approves
+   with the password, and no value reaches the card, the host page or a URL.
 Writes PNG frames to out_dir. Exit 77 skips when Playwright/Chromium is unavailable.
 """
 import glob
@@ -30,7 +33,7 @@ except Exception as exc:
     print(f"SKIP: playwright unavailable: {exc}")
     sys.exit(77)
 
-base, token, password, ordinary_id, required_id, parked_id, out_dir = sys.argv[1:8]
+base, token, password, ordinary_id, required_id, parked_id, out_dir, secret_id, secret_token, secret_pem = sys.argv[1:11]
 os.makedirs(out_dir, exist_ok=True)
 
 
@@ -103,7 +106,7 @@ iframe { width: 100%; border: 0; display: block; height: 80px; }
 # An MCP Apps host. With prefixed set it knows only intelligence__<tool> (as PDW lists them) and
 # tells the card its own tool's name in hostContext.toolInfo, as the spec's host context does.
 HOST_JS = """
-([doc, theme, input, result, sandbox, prefixed]) => {
+([doc, theme, input, result, sandbox, prefixed, mode]) => {
   const frame = document.createElement('iframe');
   frame.setAttribute('sandbox', sandbox);
   frame.srcdoc = doc;
@@ -120,7 +123,7 @@ HOST_JS = """
       case 'ui/initialize':
         reply(msg.id, { protocolVersion: '2026-01-26', hostInfo: { name: 'test-host', version: '1' },
           hostCapabilities: { openLinks: {}, serverTools: {} },
-          hostContext: { theme: 'light', styles: { variables: theme }, displayMode: 'inline',
+          hostContext: { theme: mode, styles: { variables: theme }, displayMode: 'inline',
             toolInfo: { id: 1, tool: { name: toolName, inputSchema: { type: 'object' } } } } });
         return;
       case 'ui/notifications/initialized':
@@ -153,17 +156,25 @@ HOST_JS = """
 }
 """
 
+DARK = {
+    "--background": "#09090b", "--foreground": "#fafafa", "--card": "#18181b", "--card-foreground": "#fafafa",
+    "--border": "#27272a", "--primary": "#fafafa", "--primary-foreground": "#18181b",
+    "--destructive": "#f87171", "--muted": "#27272a", "--muted-foreground": "#a1a1aa", "--radius": "10px",
+}
+
 errors = []
 
 
-def open_card(browser, rid, sandbox, width, prefixed=False):
+def open_card(browser, rid, sandbox, width, prefixed=False, theme="light"):
     ctx = browser.new_context(viewport={"width": width, "height": 1400}, device_scale_factor=2)
     page = ctx.new_page()
     page.on("pageerror", lambda e: errors.append(str(e)))
     page.expose_function("hostToolsCall", lambda raw: mcp("tools/call", json.loads(raw)))
     page.set_content(HOST)
     shown = show(rid)
-    page.evaluate(HOST_JS, [DOC, THEME, {"id": rid[:8]}, shown, sandbox, prefixed])
+    if theme == "dark":
+        page.add_style_tag(content="body { background: #09090b !important; color: #fafafa !important }")
+    page.evaluate(HOST_JS, [DOC, DARK if theme == "dark" else THEME, {"id": rid[:8]}, shown, sandbox, prefixed, theme])
     card = page.frame_locator('iframe[data-name="card"]')
     return ctx, page, card, shown
 
@@ -285,6 +296,49 @@ def parked(browser):
     ctx.close()
 
 
+def with_secrets(browser):
+    for width, theme in ((390, "light"), (760, "light"), (390, "dark")):
+        # The system is light throughout: a dark host's card and panel follow the host.
+        ctx, page, card, shown = open_card(browser, secret_id, "allow-scripts allow-forms", width, theme=theme)
+        check(shown["structuredContent"]["secretsPending"] == ["Deploy token", "Signing key"], f"secretsPending: {shown}")
+        inner = card.frame_locator("iframe.embed-frame")
+        inner.get_by_text("written by the agent, not by Intelligence").wait_for(timeout=10000)
+        card.get_by_text("It also asks for 2 secrets").wait_for(timeout=5000)
+        page.wait_for_timeout(300)
+        scheme = inner.locator("html").evaluate("el => getComputedStyle(el).colorScheme")
+        check(scheme == theme, f"panel colour scheme {scheme} in a {theme} host")
+        fits(page, width, "secrets")
+        gap = inner.locator("#decide-form").evaluate("""f => f.querySelector('[data-action=approve]').getBoundingClientRect().top
+            - f.querySelector('#approve-password').getBoundingClientRect().bottom""")
+        check(gap <= 12, f"{gap}px between the password and Approve")
+        page.screenshot(path=os.path.join(out_dir, f"signoff-secrets-{theme}-{width}.png"), full_page=True)
+        if (width, theme) != (390, "dark"):
+            ctx.close()
+            continue
+        urls = []
+        page.on("request", lambda r: urls.append(r.url))
+        token_field, key_field = inner.locator(".slots input"), inner.locator(".slots textarea")
+        token_field.fill(secret_token)
+        check(token_field.get_attribute("type") == "password", "the token shows")
+        check(key_field.evaluate("el => getComputedStyle(el).webkitTextSecurity") == "disc", "the key shows")
+        # A blank field, and Enter, send nothing.
+        inner.locator("#approve-password").fill(password)
+        inner.get_by_role("button", name="Approve sign-off").click()
+        inner.locator("#approve-password").press("Enter")
+        key_field.fill(secret_pem)
+        inner.locator("#approve-password").press("Enter")
+        page.wait_for_timeout(400)
+        check(events_of(secret_id) == "ask", "a blank field or Enter answered the ask")
+        inner.get_by_role("button", name="Approve sign-off").click()
+        card.get_by_text("Answered").first.wait_for(timeout=10000)
+        check(events_of(secret_id) == "ask,reply,signoff_approved", f"events with secrets: {events_of(secret_id)}")
+        seen = card_text(page) + page.content() + " ".join(urls)
+        for value in (secret_token, "NEVER_LEAK_PEM", password):
+            check(value not in seen, "a value reached the card, the host or a URL")
+        no_cookies(ctx)
+        ctx.close()
+
+
 with sync_playwright() as p:
     exe = cached_chromium()
     try:
@@ -295,6 +349,7 @@ with sync_playwright() as p:
     ordinary_reply(browser)
     required_approve(browser)
     parked(browser)
+    with_secrets(browser)
     check(not errors, f"page errors: {errors}")
     browser.close()
 print("ok")

@@ -2634,7 +2634,7 @@ or a run's sign-off inline in the chat:
   `id`, `status`, `kind` (`ordinary`, `required` or `parked`), `step`, `stepTitle`,
   `needsDecision`, `askEventId` (the ask, a `workflow_run_events` id), `secretsPending` (names of
   secrets the run also asks for, never values), `signoffURL` (`/workflow-runs/{id}`, the fallback)
-  and, while the run waits on that ask with no secrets and `PUBLIC_URL` is configured, a presigned
+  and, while the run waits on that ask and `PUBLIC_URL` is configured, a presigned
   `embedURL` (`<PUBLIC_URL>/embed/signoffs/{id}?ask=<askEventId>&token=...`). A run on another step
   is an error that points to `workflow_prefill`. It writes nothing. The link is signed with the
   scope `signoff:<askEventId>`: one account, one run, one ask, 24 hours, dies with a password
@@ -2644,13 +2644,13 @@ or a run's sign-off inline in the chat:
   The panel shows the run, the step, the ask and, for a V2 run, the sign-off policy's reasons and
   the changed files, and offers **Approve sign-off** (optional note) and, apart from it, **Reply
   without approving**. Both decide only by native form post, `POST
-  /embed/form/signoffs/{id}/approve|reply` (fields `token`, `version`, `password`, `text`, `theme`),
+  /embed/form/signoffs/{id}/approve|reply` (fields `token`, `version`, `password`, `text`, `theme`,
+  and for secrets, below, `secret:<request id>` and `withoutSecrets`),
   with the origin, content-type and `Authorization` rules of a proposal's form, and there is no JSON
   route, so no script ever handles the password. The server checks the account password, that the
   link's ask is the one `version` names, and, under the run's lock, that the run still waits on that
   very ask (a re-ask, even in the same words, is a new one and refused as changed), on a sign-off
-  step, with no secrets pending (a reply would dismiss them, so those stay on the run page); then it
-  answers as the run page does (`signoff_approved` for an approval; a reply never approves, and on a
+  step; then it answers as the run page does (`signoff_approved` for an approval; a reply never approves, and on a
   required or V2 sign-off the orchestrator is told so). The decision and its audit row in
   `signoff_inline_attempts` commit in one transaction; every refused try is a row too (`bad_password`,
   `locked` or `refused` with why; never the password or the reply). Wrong passwords
@@ -2658,6 +2658,22 @@ or a run's sign-off inline in the chat:
   decisions for a while. The owner-input runs query lists runs `waiting` or
   `parked_signoff`, with `needs` (`signoff` or `reply`), and sends agents to `show_signoff`. The card
   reads the run through `query` and stops framing the panel once the run no longer waits on its ask.
+- **Secrets with a sign-off.** When the ask also asks for secrets (`secretsPending`), the same panel,
+  full or compact, has a masked field for each (a masked text area for a multiline one). Their names,
+  usernames and purposes stand in a dashed box headed "written by the agent, not by Intelligence",
+  escaped, quoted and apart from the account password's field. Approving or replying takes every value,
+  or an explicit **Answer without them** (`withoutSecrets=1`), which dismisses them and tells the
+  orchestrator; a blank one is refused (`secrets`), and Enter in a field decides nothing. They are
+  stored as on the run page (Temporary secrets, below: `workflow_run_secrets`, encrypted), in the
+  transaction of the decision, and only after the password, lockout, ask and version checks. A value
+  repeated in the note is refused, as is one that contains the account password (typed in the wrong
+  box). Values travel only in the form's body to Intelligence: never in a URL, the redirect, an error,
+  a log, `signoff_inline_attempts`, an event, a tool result or a `postMessage`, and the panel's script
+  does not read them. A refused form comes back empty. A run whose pending secrets belong to another
+  ask than the link's is not decided here: it gets no `embedURL` and stays on the run page.
+- **Colours.** The card and panels follow the host's `theme` and CSS variables. Where the host names
+  none, they use the Bots page's own high-contrast light and dark palettes (`TestMCPAppColorsMatchBots`
+  keeps them equal), set before the first paint, so a dark chat never flashes a light or gray panel.
 - **The compact card in a bot's chat.** When the host names itself `intelligence-bot-chat` (the
   Bots page's own MCP Apps host), the same card draws compactly (`renderCompact` in `mcp_app.ts`)
   and frames the same panel with `compact=1`, which leaves out what the card already says and is
@@ -2691,9 +2707,10 @@ schedule, and nothing else. `show_agent_token`'s `embedURL` likewise lets its ho
 narrow or deny that one agent token request, with no account password: only keeping or narrowing
 what was asked, only the version the panel showed, and never a request holding a permission the
 panel does not know (agents are instructed to leave the decision to the human and never to approve
-a token for themselves or another agent). `show_signoff`'s `embedURL` likewise only shows the ask:
-approving a sign-off or replying to it also takes the account password, so the agent that asked
-can never sign off its own work. Each presigned embed token is strictly scoped to one account
+a token for themselves or another agent). `show_signoff`'s `embedURL` likewise only shows the ask
+(with the names and purposes of the secrets it asks for, never a value):
+approving a sign-off, replying to it or giving its secrets also takes the account password, so the agent
+that asked can never sign off its own work. Each presigned embed token is strictly scoped to one account
 and one proposal, schedule, agent token request or run (a run's for one ask) (never a general session, never
 accepted on `/api/*` or `/api/sql`, never valid for another, and never able to undo, sign off or answer
 asks on its own: a sign-off's link does so only with the account password typed beside it), expires after 24
@@ -2706,9 +2723,9 @@ shows is set as text, never parsed as HTML; it interpolates only checked UUIDs i
 no network access of its own. Tests:
 `TestMCPApps*`, `TestMCPEmbed*`, `TestMCPReviewApp*`, `TestMCPShowSchedule*`, `TestScheduleEmbed*`,
 `TestMCPShowAgentToken*`, `TestAgentTokenInline*`, `TestAgentTokenKnownColumnsMatchTheSchema`,
-`TestMCPShowSignoff*`, `TestMCPSignoff*`, `TestMCPOwnerInputListsParkedSignoffs`,
+`TestMCPShowSignoff*`, `TestMCPSignoff*`, `TestMCPAppColorsMatchBots`, `TestMCPOwnerInputListsParkedSignoffs`,
 `ts/mcp_app.test.ts`, `ts/mcp_embed.test.ts`,
-`TestMCPAppBrowser`, `TestMCPEmbedApprovalBrowser`, `TestMCPAgentTokenBrowser`, `TestMCPSignoffBrowser` (390 and 760 px; set `MCP_APP_BROWSER_OUT`), `TestBotChatApprovalCardsBrowser` (the compact cards at 412x915 and desktop; set `APPROVAL_CARDS_SHOT_OUT`) and `TestBotChatMCPAppApprovalBrowser` (run offline when `uv` has Playwright and Chromium cached; set `BOT_CHAT_MCP_APP_BROWSER=1` to require it to run and fail when unprovisioned) in headless
+`TestMCPAppBrowser`, `TestMCPEmbedApprovalBrowser`, `TestMCPAgentTokenBrowser`, `TestMCPSignoffBrowser` (390 and 760 px; set `MCP_APP_BROWSER_OUT`), `TestBotChatApprovalCardsBrowser` (the compact cards at 412x915 and desktop; set `APPROVAL_CARDS_SHOT_OUT`), `TestBotChatSecretSignoffBrowser` (all four cards in light and dark at 390 px and desktop, and a sign-off's secrets given in the chat) and `TestBotChatMCPAppApprovalBrowser` (run offline when `uv` has Playwright and Chromium cached; set `BOT_CHAT_MCP_APP_BROWSER=1` to require it to run and fail when unprovisioned) in headless
 Chromium.
 
 ### Accounts and host keys
@@ -4141,7 +4158,8 @@ retries (`RetryRun`) or `--after` dependent runs.
 
 **In-run asks.** When the orchestrator asks with `--secret`, the ask shows a password field for each
 (`autocomplete="new-password"`, with Show/Hide), and Zach stores them all with one button, with or
-without a note; a plain reply instead dismisses them.
+without a note; a plain reply instead dismisses them. On a sign-off step's ask they can also be given
+in its inline card (Inline review cards in MCP Apps hosts, above), with the account password.
 
 - A plain reply never drops them unnoticed. On the run page, Send (or Approve sign-off) with every
   secret field blank shows a confirmation above the reply box first: "2 requested secret(s) are

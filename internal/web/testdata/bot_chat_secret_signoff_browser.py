@@ -1,0 +1,167 @@
+"""Headless Chromium test of one bot turn's four MCP App cards in Bot Chat, one of them a sign-off
+that also asks for secrets, in light and dark at 390x844 and 1100x800.
+
+- Every card, and the panel framed in it, has the Bots page's own colours: no other gray, and field
+  borders of 3:1 or more. Nothing scrolls sideways.
+- Coming back to the chat from another, and opening it from a cached copy whose links have ended,
+  shows the cards and a working panel.
+- The owner answers there: one press on Approve with the secrets and the password; the card folds.
+  No value reaches the card, the page, the browser's storage or a URL.
+Exit 77 skips when Playwright/Chromium is unavailable.
+"""
+import glob
+import json
+import re
+import sys
+import urllib.request
+from pathlib import Path
+
+try:
+    from playwright.sync_api import sync_playwright
+except Exception as exc:
+    print(f"SKIP: playwright unavailable: {exc}")
+    sys.exit(77)
+
+base, username, password, secret_token, secret_pem, shots = sys.argv[1:7]
+shot_dir = Path(shots) if shots else None
+if shot_dir:
+    shot_dir.mkdir(parents=True, exist_ok=True)
+
+CARDS = ["propose_mutation", "show_schedule", "show_agent_token", "show_signoff"]
+
+
+def cached_chromium():
+    found = sorted(glob.glob(str(Path.home() / ".cache/ms-playwright/chromium_headless_shell-*/chrome-headless-shell-*/chrome-headless-shell"))
+                   + glob.glob(str(Path.home() / "Library/Caches/ms-playwright/chromium_headless_shell-*/chrome-headless-shell-*/chrome-headless-shell")))
+    return found[-1] if found else None
+
+
+def check(cond, msg):
+    if not cond:
+        print("FAIL:", msg)
+        sys.exit(1)
+
+
+def login_cookie():
+    req = urllib.request.Request(base + "/api/session", data=json.dumps({"username": username, "password": password}).encode(),
+                                 method="POST", headers={"Content-Type": "application/json", "Sec-Fetch-Site": "same-origin"})
+    with urllib.request.urlopen(req) as resp:
+        name, value = resp.headers.get("Set-Cookie", "").split(";", 1)[0].split("=", 1)
+    return {"name": name, "value": value, "url": base}
+
+
+def luminance(rgb):
+    parts = [c / 255 for c in rgb]
+    r, g, b = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in parts]
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def rgb(css):
+    return tuple(int(float(n)) for n in re.findall(r"[\d.]+", css)[:3])
+
+
+def contrast(a, b):
+    la, lb = sorted((luminance(a), luminance(b)), reverse=True)
+    return (la + 0.05) / (lb + 0.05)
+
+
+def style(locator, prop):
+    return rgb(locator.first.evaluate("(el, p) => getComputedStyle(el)[p]", prop))
+
+
+def panel_of(page, tool):
+    frame = page.locator(f'iframe.mcp-app-frame[title="{tool}"]')
+    frame.wait_for(timeout=15000)
+    frame.scroll_into_view_if_needed()
+    card = page.frame_locator(f'iframe.mcp-app-frame[title="{tool}"]')
+    inner = card.frame_locator("iframe.embed-frame")
+    # What the card had to shorten is read in full before its Approve shows.
+    card.locator("iframe.embed-frame").or_(card.get_by_role("button", name="Read")).first.wait_for(timeout=15000)
+    if card.get_by_role("button", name="Read").count():
+        card.get_by_role("button", name="Read").click()
+    inner.get_by_role("button", name="Approve").wait_for(timeout=15000)
+    return frame, card, inner
+
+
+def looks(page, scheme, width):
+    colour = {}
+    for name in ("bg", "panel", "fg", "accent", "line-strong"):
+        colour[name] = rgb(page.evaluate("""n => { const e = document.createElement('i'); e.style.color = `var(--${n})`;
+            document.body.append(e); const c = getComputedStyle(e).color; e.remove(); return c; }""", name))
+    for tool in CARDS:
+        frame, card, inner = panel_of(page, tool)
+        page.wait_for_timeout(200)
+        where = f"{scheme} {width}px {tool}"
+        check(style(card.locator("article.card"), "backgroundColor") == colour["panel"], f"{where}: card background")
+        for what, at in (("card", card), ("panel", inner)):
+            check(style(at.locator("body"), "color") == colour["fg"], f"{where}: {what} text")
+            wide = at.locator("html").evaluate("el => el.scrollWidth - el.clientWidth")
+            check(wide <= 0, f"{where}: {what} scrolls sideways by {wide}px")
+        check(inner.locator("html").evaluate("el => getComputedStyle(el).colorScheme") == scheme, f"{where}: panel colour scheme")
+        check(inner.locator("body").evaluate("el => getComputedStyle(el).backgroundColor") == "rgba(0, 0, 0, 0)", f"{where}: the panel paints its own background")
+        approve = inner.get_by_role("button", name="Approve")
+        check(style(approve, "backgroundColor") == colour["accent"] and style(approve, "color") == colour["panel"], f"{where}: Approve")
+        edge = style(inner.get_by_role("button", name="Not now"), "borderTopColor")
+        check(edge == colour["line-strong"] and contrast(edge, colour["panel"]) >= 3, f"{where}: button border {edge}")
+        if shot_dir:
+            page.screenshot(path=str(shot_dir / f"bots-{tool}-{scheme}-{width}.png"))
+        if tool == "show_signoff":
+            check(style(inner.locator("#approve-password"), "borderTopColor") == colour["line-strong"], f"{where}: field border")
+            check(style(inner.locator("#approve-password"), "backgroundColor") == colour["bg"], f"{where}: field background")
+            print(f"{where}: height={int(frame.bounding_box()['height'])}px")
+
+
+with sync_playwright() as p:
+    exe = cached_chromium()
+    try:
+        browser = p.chromium.launch(executable_path=exe) if exe else p.chromium.launch()
+    except Exception as exc:
+        print(f"SKIP: chromium unavailable: {exc}")
+        sys.exit(77)
+    cookie = login_cookie()
+    for scheme in ("light", "dark"):
+        for width, height in ((1100, 800), (390, 844)):
+            ctx = browser.new_context(viewport={"width": width, "height": height}, color_scheme=scheme, device_scale_factor=2)
+            ctx.add_cookies([cookie])
+            page = ctx.new_page()
+            page.goto(base + "/bots/release-bot", wait_until="domcontentloaded")
+            looks(page, scheme, width)
+            if (scheme, width) != ("dark", 390):
+                ctx.close()
+
+    # Another chat and back; then the cached copy, its links ended.
+    page.get_by_role("button", name="Back to Bots").click()
+    page.locator("li[data-bot=other-bot] a").click()
+    page.wait_for_url("**/bots/other-bot")
+    page.get_by_role("button", name="Back to Bots").click()
+    page.locator("li[data-bot=release-bot] a").click()
+    panel_of(page, "show_signoff")
+    page.wait_for_function("Object.keys(localStorage).some(k => k.startsWith('bots-next:cache:thread:') && localStorage[k].includes('show_signoff'))", timeout=10000)
+    ended = page.evaluate("""() => {
+        let n = 0;
+        for (const k of Object.keys(localStorage)) {
+            if (!k.startsWith('bots-next:cache:thread:')) continue;
+            localStorage[k] = localStorage[k].replace(/(token=v1\\.\\d+\\.\\d+\\.)\\d+/g, (_, a) => { n++; return a + '1000'; });
+        }
+        return n;
+    }""")
+    check(ended >= len(CARDS), f"cached links ended: {ended}")
+    page.reload(wait_until="domcontentloaded")
+    frame, card, inner = panel_of(page, "show_signoff")
+
+    urls = []
+    page.on("request", lambda r: urls.append(r.url))
+    inner.locator(".slots input").fill(secret_token)
+    inner.locator(".slots textarea").fill(secret_pem)
+    page.wait_for_timeout(3500)  # a poll later the panel is still the one being filled in
+    check(inner.locator(".slots input").input_value() == secret_token, "the panel was loaded again while in use")
+    inner.locator("#approve-password").fill(password)
+    inner.get_by_role("button", name="Approve").click()
+    card.locator(".decided-line").get_by_text("Signed off").wait_for(timeout=10000)
+    page.wait_for_timeout(300)
+    check(frame.bounding_box()["height"] <= 64, f"decided card height {frame.bounding_box()}")
+    kept = card.locator("#app").inner_text() + page.content() + " ".join(urls) + page.evaluate("JSON.stringify(localStorage) + JSON.stringify(sessionStorage)")
+    for value in (secret_token, "NEVER_LEAK_PEM", password):
+        check(value not in kept, "a value reached the card, the page, storage or a URL")
+    browser.close()
+print("ok")

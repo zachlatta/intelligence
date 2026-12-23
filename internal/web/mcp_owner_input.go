@@ -89,7 +89,8 @@ func ownerInputGuide(origin string) string {
 		"the step, what it asks and, for a V2 run, why the sign-off policy needs the owner and the changed files,\n" +
 		"and frames Approve sign-off and a separate Reply (which never approves). It writes nothing, and its\n" +
 		"link cannot decide: each decision takes the owner's account password, typed into Intelligence's own\n" +
-		"frame, and names the exact ask it showed. A run that also waits on secrets is answered on its page.\n" +
+		"frame, and names the exact ask it showed. Secrets the ask wants are given there\n" +
+		"too, never in the chat (without an `embedURL`, on the run's page).\n" +
 		"Never approve a sign-off for the owner or ask for the password in the chat; without MCP Apps, send\n" +
 		"the owner to `" + origin + "/workflow-runs/<id>`. Other waiting runs (`needs = 'reply'`): `workflow_prefill`\n" +
 		"can draft a reply for the owner to review.\n"

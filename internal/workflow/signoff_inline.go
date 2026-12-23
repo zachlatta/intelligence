@@ -28,8 +28,9 @@ import (
 // (workflow_run_events.id), so a re-ask, even with the same words, is a new ask and a panel showing
 // the old one decides nothing. Approving and replying stay two separate actions: Approve sign-off
 // records signoff_approved as the run page's Approve sign-off does; Reply sends text only, never
-// an approval. A run waiting on secrets is left to its page, where they can be given: an inline
-// reply would dismiss them.
+// an approval. When the ask also asks for secrets, either decision stores the values given with it
+// as the run's page does (submitSecretsTx), or dismisses them when the owner says to answer without
+// them; it never drops them unsaid.
 
 // The kinds of sign-off ask (SignoffAsk.Kind).
 const (
@@ -48,9 +49,16 @@ const (
 // it was answered elsewhere, the run moved, or it asked again.
 var ErrSignoffAskChanged = errors.New("this sign-off ask changed since it was shown; review it again")
 
-// ErrSignoffNeedsSecrets is an inline decision on a run that waits on secrets: give them (or reply
-// without them) on its page in Intelligence.
-var ErrSignoffNeedsSecrets = errors.New("this run waits on secrets: answer it on its page in Intelligence")
+// ErrSignoffNeedsSecrets is an inline decision on an ask for secrets that neither gives every one
+// nor says to answer without them.
+var ErrSignoffNeedsSecrets = errors.New("this ask waits on secrets: give all of them, or answer without them")
+
+// ErrSignoffSecretsElsewhere is an inline decision on a run with secrets pending from another ask,
+// which the panel does not show: answer it on its page in Intelligence.
+var ErrSignoffSecretsElsewhere = errors.New("this run waits on secrets of another ask: answer it on its page in Intelligence")
+
+// ErrSecretInText is a secret's value repeated in the text sent with it.
+var ErrSecretInText = errors.New("a secret value is also in the note")
 
 // ErrNotSignoff is a run that is not on a sign-off step.
 var ErrNotSignoff = errors.New("this run is not on a sign-off step")
@@ -61,6 +69,12 @@ type SignoffReview struct {
 	Reasons  []string
 	Files    []signoff.File
 	More     bool // the change was too large to read in full, or has more files than are listed
+}
+
+// SignoffSecret is a secret the ask waits on: what the agent said of it, never a value.
+type SignoffSecret struct {
+	ID, Name, Purpose, Username string
+	Multiline                   bool
 }
 
 // SignoffAsk is a run on a sign-off step and the ask it waits on, if it waits.
@@ -76,7 +90,9 @@ type SignoffAsk struct {
 	AskedAt                            time.Time
 	Waiting                            bool     // it waits on that ask (waiting or parked_signoff)
 	Replaced                           bool     // a bound ask the run no longer waits on: shown as asked, with nothing later
-	PendingSecrets                     []string // secrets it waits on: decide on its page
+	PendingSecrets                     []string // names of the secrets the run waits on
+	Secrets                            []SignoffSecret
+	SecretsElsewhere                   bool // it also waits on secrets of another ask: decide on its page
 	Review                             *SignoffReview
 }
 
@@ -86,6 +102,30 @@ func (s SignoffAsk) Version() string {
 		return ""
 	}
 	return s.RunID + ":" + strconv.FormatInt(s.AskEventID, 10)
+}
+
+// Decidable says whether the inline panel may decide the ask.
+func (s SignoffAsk) Decidable() bool { return s.Waiting && !s.SecretsElsewhere }
+
+// signoffSecretsTx is the secrets the ask askEventID of run runID waits on, in order, and whether
+// the run waits on any of another ask.
+func signoffSecretsTx(ctx context.Context, tx pgx.Tx, runID string, askEventID int64) (own []SignoffSecret, elsewhere bool, err error) {
+	rows, err := tx.Query(ctx, `SELECT id::text, name, purpose, username, multiline, coalesce(ask_event_id, 0) = $2
+		FROM workflow_run_secrets WHERE run_id = $1 AND status = 'pending' ORDER BY position, id`, runID, askEventID)
+	if err != nil {
+		return nil, false, err
+	}
+	var s SignoffSecret
+	var mine bool
+	_, err = pgx.ForEachRow(rows, []any{&s.ID, &s.Name, &s.Purpose, &s.Username, &s.Multiline, &mine}, func() error {
+		if mine {
+			own = append(own, s)
+		} else {
+			elsewhere = true
+		}
+		return nil
+	})
+	return own, elsewhere, err
 }
 
 func signoffKind(r run) string { return signoffKindAt(r, r.Step) }
@@ -158,6 +198,9 @@ func (e *Engine) signoffAskTx(ctx context.Context, tx pgx.Tx, r run, bound int64
 	if s.PendingSecrets, err = pendingSecretNames(ctx, tx, r.ID); err != nil {
 		return SignoffAsk{}, err
 	}
+	if s.Secrets, s.SecretsElsewhere, err = signoffSecretsTx(ctx, tx, r.ID, s.AskEventID); err != nil {
+		return SignoffAsk{}, err
+	}
 	if r.Runtime == RuntimeContainer {
 		var decision string
 		var reasons, files []byte
@@ -218,22 +261,37 @@ func (e *Engine) SignoffAskOf(ctx context.Context, account int64, runID string, 
 // passwords (InlinePasswordFailures).
 var ErrInlineLocked = errors.New("too many wrong passwords in inline panels; wait, or decide in Intelligence")
 
-// DecideSignoffInline answers account's run runID from the inline panel, as the account (whose
-// password the caller has checked): action approve (Approve sign-off, with an optional note) or
-// reply (text only, never an approval). version is the SignoffAsk.Version the panel showed: the run
-// must still wait on that very ask, on a sign-off step, with no secrets asked for, and the account's
-// inline panels must not be locked out since lockedSince. The decision and its audit row
-// (signoff_inline_attempts, approved or replied) commit together, or neither does.
-func (e *Engine) DecideSignoffInline(ctx context.Context, account int64, runID, version, action, text string, lockedSince time.Time) error {
+// SignoffDecision is what the owner decided in the inline panel: Action approve (Approve sign-off,
+// with an optional note) or reply (never an approval), and the ask's secrets: a value for every one,
+// or WithoutSecrets, which dismisses them.
+type SignoffDecision struct {
+	Version        string // the SignoffAsk.Version the panel showed
+	Action, Text   string
+	Secrets        []SecretSubmission // the slots filled in
+	WithoutSecrets bool
+}
+
+// DecideSignoffInline answers account's run runID from the inline panel, as the account actor (whose
+// password the caller has checked). The run must still wait on the very ask d.Version names, on a
+// sign-off step, and the account's inline panels must not be locked out since lockedSince. The
+// decision, any secrets stored with it and its audit row (signoff_inline_attempts, approved or
+// replied) commit together, or none does.
+func (e *Engine) DecideSignoffInline(ctx context.Context, account int64, actor, runID string, d SignoffDecision, lockedSince time.Time) error {
+	action := d.Action
 	if action != SignoffInlineApprove && action != SignoffInlineReply {
 		return bad("unknown sign-off action %q: want approve or reply", action)
 	}
 	if !uuidRe.MatchString(runID) {
 		return ErrNotFound
 	}
-	text = strings.TrimSpace(text)
-	if action == SignoffInlineReply && text == "" {
+	text := strings.TrimSpace(d.Text)
+	if action == SignoffInlineReply && text == "" && len(d.Secrets) == 0 {
 		return bad("write a reply, or approve the sign-off")
+	}
+	for _, sec := range d.Secrets {
+		if len(sec.Value) >= minLeakCheckLen && strings.Contains(text, sec.Value) {
+			return ErrSecretInText
+		}
 	}
 	if apiActorFrom(ctx).KeyID != "" || agentTokenActorFrom(ctx).TokenID != "" {
 		return forbidden("inline sign-off is the owner's alone")
@@ -257,18 +315,43 @@ func (e *Engine) DecideSignoffInline(ctx context.Context, account int64, runID, 
 		if err != nil {
 			return err
 		}
-		if !s.Waiting || strings.TrimSpace(version) == "" || version != s.Version() {
+		if !s.Waiting || strings.TrimSpace(d.Version) == "" || d.Version != s.Version() {
 			return ErrSignoffAskChanged
 		}
-		if len(s.PendingSecrets) > 0 {
-			return ErrSignoffNeedsSecrets
+		if s.SecretsElsewhere {
+			return ErrSignoffSecretsElsewhere
 		}
-		if err := e.replyTx(ctx, tx, account, runID, text, true, action == SignoffInlineApprove); err != nil {
+		if err := e.answerSignoffTx(ctx, tx, account, actor, runID, s, d, text); err != nil {
 			return err
 		}
 		outcome := map[string]string{SignoffInlineApprove: "approved", SignoffInlineReply: "replied"}[action]
 		return recordSignoffInlineAttemptTx(ctx, tx, account, runID, s.AskEventID, action, outcome, "", e.Now())
 	})
+}
+
+// answerSignoffTx answers s as d says, with its secrets: all of them stored, or all dismissed.
+func (e *Engine) answerSignoffTx(ctx context.Context, tx pgx.Tx, account int64, actor, runID string, s SignoffAsk, d SignoffDecision, text string) error {
+	approve := d.Action == SignoffInlineApprove
+	if d.WithoutSecrets || len(s.Secrets) == 0 {
+		if len(d.Secrets) > 0 {
+			return ErrSignoffNeedsSecrets // values the answer would drop
+		}
+		return e.replyTx(ctx, tx, account, runID, text, true, approve)
+	}
+	given := make(map[string]bool, len(d.Secrets))
+	for _, sec := range d.Secrets {
+		given[sec.ID] = true
+	}
+	for _, slot := range s.Secrets {
+		if !given[slot.ID] {
+			return ErrSignoffNeedsSecrets
+		}
+	}
+	byID, err := e.checkSecretSubmissions(d.Secrets, text)
+	if err != nil {
+		return err
+	}
+	return e.submitSecretsTx(ctx, tx, account, actor, runID, byID, text, approve)
 }
 
 // RecordSignoffInlineAttempt records one decision tried and refused in the inline sign-off panel

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { installDom, type DomEnv } from "../testutil/dom.ts";
 import type { BotStreamCard, SQLResponse } from "../api/types.gen.ts";
-import { isSafeAppFrameURL, isSafeOpenLinkURL, mountMCPAppCard, type MountedMCPApp } from "./mcp_host.ts";
+import { currentHostTheme, isSafeAppFrameURL, isSafeOpenLinkURL, mountMCPAppCard, type MountedMCPApp } from "./mcp_host.ts";
 
 let env: DomEnv | undefined;
 let mounted: MountedMCPApp | undefined;
@@ -269,5 +269,44 @@ describe("mcp_host", () => {
     } finally {
       globalThis.fetch = origFetch;
     }
+  });
+
+  test("gives apps the page's own colours, field borders and text colours included", () => {
+    env = installDom({ url: "https://intelligence.example.com/bots/chief" });
+    const root = env.window.document.documentElement as unknown as HTMLElement;
+    const page = { "--bg": "#070809", "--panel": "#15181b", "--line-strong": "#757c85", "--accent": "#fafbfc", "--link": "#9db7f5", "--red": "#ff9089" };
+    for (const [name, value] of Object.entries(page)) root.style.setProperty(name, value);
+    const { variables } = currentHostTheme(env.window.document as unknown as Document, env.window as unknown as Window);
+    const want: Record<string, string> = {
+      "--card": "#15181b", "--input": "#070809", "--color-border-secondary": "#757c85", "--ring": "#fafbfc",
+      "--primary": "#fafbfc", "--primary-foreground": "#15181b", "--info": "#9db7f5", "--color-text-danger": "#ff9089",
+    };
+    for (const [name, value] of Object.entries(want)) expect(`${name}: ${variables[name]}`).toBe(`${name}: ${value}`);
+  });
+
+  test("a card sent again reaches its app only when it says something new or the app's link has expired", () => {
+    env = installDom({ url: "https://intelligence.example.com/bots/chief" });
+    const win = env.window as unknown as Window;
+    const at = (secs: number): number => Math.floor(Date.now() / 1000) + secs;
+    const card = (ask: number, exp: number, sig: string): BotStreamCard => ({ ...sampleCard, toolName: "show_signoff", structuredContent: {
+      id: "22222222-3333-4444-8555-666666666666", askEventId: ask, secretsPending: ["Deploy token"],
+      embedURL: `https://intelligence.example.com/embed/signoffs/22222222-3333-4444-8555-666666666666?ask=${ask}&token=v1.1.1000.${exp}.${sig}`,
+    } });
+    mounted = mountMCPAppCard(card(1, at(-60), "cached"), { window: win, document: env.window.document as unknown as Document });
+    const frame = makeFakeFrame(win, mounted.iframe);
+    const links = (): string[] => frame.posted.map((m) => (m as { params: { structuredContent: { embedURL: string } } }).params.structuredContent.embedURL.replace(/.*\.(\w+)$/, "$1"));
+
+    // The server's fresh copy arrives before the app is ready: the app gets that one.
+    mounted.update(card(1, at(-30), "early"));
+    expect(frame.posted).toHaveLength(0);
+    frame.send({ jsonrpc: "2.0", method: "ui/notifications/initialized", params: {} });
+    expect(links()).toEqual(["early"]);
+
+    mounted.update(card(1, at(3600), "renewed")); // the app's link had expired
+    expect(links()).toEqual(["early", "renewed"]);
+    mounted.update(card(1, at(7200), "again")); // same ask, link still good: the panel is left alone
+    expect(links()).toEqual(["early", "renewed"]);
+    mounted.update(card(2, at(7200), "asked")); // it asked again
+    expect(links()).toEqual(["early", "renewed", "asked"]);
   });
 });

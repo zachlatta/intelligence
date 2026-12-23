@@ -703,7 +703,7 @@ describe("mcp review app", () => {
       expect(text()).not.toContain("updating live");
     });
 
-    test("an approved sign-off reads as answered; one waiting on secrets frames nothing", async () => {
+    test("an ask that also asks for secrets frames its panel; without a link it sends the owner to its page; once approved it reads as answered", async () => {
       let row = signoffRow({ secrets_pending: 1, runtime: "paseo", status: "waiting", require_human: true });
       const h = start(() => sqlResult(row), ORIGIN);
       await settle();
@@ -711,7 +711,12 @@ describe("mcp review app", () => {
       await settle();
       expect(text()).toContain("Required sign-off");
       expect(text()).toContain("it also asks for secrets");
+      expect(text()).toContain("give it in Intelligence's panel below, never in the chat");
+      expect((document.querySelector("iframe.embed-frame") as HTMLIFrameElement | null)?.src).toBe(`${embedURL}&theme=dark`);
+      h.deliver(signoffResult(""));
+      await settle();
       expect(document.querySelector("iframe.embed-frame")).toBeNull();
+      expect(text()).toContain("give it on its page in Intelligence");
       // With no prefix, the plain tool name.
       expect(new Set(h.sent.filter((m) => m.method === "tools/call").map((m) => m.params?.name))).toEqual(new Set(["query"]));
       row = signoffRow({ status: "running", runtime: "paseo" });
@@ -1173,6 +1178,24 @@ describe("mcp review app", () => {
       expect(hChanged.sent.filter((m) => m.method === "intelligence/decision-result").map((m) => m.params)).toEqual([
         { outcome: "reject", targetKind: "proposal", targetId: PROPOSAL, targetVersion: "3" },
       ]);
+    });
+
+    test("a sign-off asking for secrets frames the compact panel and says how many", async () => {
+      const embed = `${ORIGIN}/embed/signoffs/${RUN}?ask=77&token=v1.1.1000.2000.sig`;
+      const h = start(() => sqlResult({
+        id: RUN, title: "Deploy release", workflow_name: "Factory Task", step_title: "Sign-off",
+        status: "waiting", ask_event_id: 77, ask_text: "Ready?", secrets_pending: 2,
+      }), ORIGIN, {}, chatHost);
+      await settle();
+      const deliver = (embedURL: string): void => h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: RUN, askEventId: 77, signoffURL: `${ORIGIN}/workflow-runs/${RUN}`, embedURL } } });
+      deliver(embed);
+      await settle();
+      expect(text()).toContain("Also asks for 2 secrets.");
+      expect(new URL((document.querySelector("iframe.embed-frame") as HTMLIFrameElement).src).searchParams.get("compact")).toBe("1");
+      deliver("");
+      await settle();
+      expect(document.querySelector("iframe.embed-frame")).toBeNull();
+      expect(text()).toContain("open in Intelligence so secrets are not dismissed");
     });
 
     test("signoff and schedule decision-result include askEventId and version_us", async () => {

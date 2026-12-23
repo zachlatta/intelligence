@@ -1,17 +1,33 @@
 {{template "embedhead" .}}
 <body>
 <style>
-.tone-ok { color: var(--i-ok); } .tone-warn { color: var(--i-info); } .tone-muted { color: var(--i-muted); }
+.tone-ok { color: var(--i-ok); } .tone-warn { color: var(--i-warn); } .tone-muted { color: var(--i-muted); }
 .status { margin: 0; font-size: 12px; font-weight: 600; }
 .warn-box { margin: 0; font-size: 12px; color: var(--i-bad); border: 1px solid var(--i-bad); border-radius: var(--i-radius); padding: 6px 8px; overflow-wrap: anywhere; }
 .reasons, .files { margin: 0; padding-left: 16px; font-size: 12px; overflow-wrap: anywhere; }
 .files { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; max-height: 160px; overflow: auto; }
 .decide { display: flex; flex-direction: column; gap: 6px; border-top: 1px solid var(--i-border); padding-top: 8px; margin: 0; }
+.decide > .field { flex: 0 0 auto; }
 .confirm { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; }
 .confirm .field { flex: 1 1 200px; }
 .confirm button { flex: 0 0 auto; }
 details.reply-instead > summary { cursor: pointer; font-size: 12px; font-weight: 600; color: var(--i-muted); }
 details.reply-instead[open] > summary { margin-bottom: 6px; }
+/* What the agent wrote of a secret stands in a box of its own that says so, apart from what
+   Intelligence says and from the account password. */
+.agent-asks { display: flex; flex-direction: column; gap: 8px; border: 1px dashed var(--i-warn); border-radius: var(--i-radius); padding: 8px 10px; }
+.agent-asks-head { margin: 0; font-size: 12px; font-weight: 600; color: var(--i-warn); }
+.agent-asks fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
+.agent-asks fieldset:disabled { opacity: .5; }
+.agent-asks .field { flex: 0 0 auto; }
+.agent-asks .field label { font-size: 12px; color: var(--i-fg); overflow-wrap: anywhere; }
+.agent-asks .slot-purpose, .slot-user { overflow-wrap: anywhere; font-weight: 400; color: var(--i-muted); }
+.slot-input { display: flex; gap: 6px; align-items: flex-start; }
+.slot-input input, .slot-input textarea { flex: 1 1 0; min-width: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.slot-input button { padding: 5px 9px; font-weight: 500; }
+textarea.masked { -webkit-text-security: disc; }
+label.check { display: flex; align-items: flex-start; gap: 6px; font-size: 12px; }
+label.check input { width: auto; margin: 2px 0 0; }
 @media (max-width: 420px) {
   .facts { grid-template-columns: 1fr; }
   .facts dt { margin-top: 4px; }
@@ -58,6 +74,23 @@ details.reply-instead[open] > summary { margin-bottom: 6px; }
 {{else if eq .State "not-signoff"}}
   <p class="muted">This run is no longer on a sign-off step. Open it in Intelligence to see where it is.</p>
   <p id="err" class="error" role="alert">{{.Error}}</p>
+{{else if and .Compact .Decide .Secrets}}
+  <p id="err" class="error" role="alert">{{.Error}}</p>
+  <form id="decide-form" class="decide" style="border-top:0;padding-top:0;" method="POST" action="/embed/form/signoffs/{{.RunID}}/reply" autocomplete="off">
+    {{template "signoff-secrets-start" .}}
+    <input id="approve-password" type="password" name="password" placeholder="Intelligence password to decide" aria-label="Your Intelligence password" autocomplete="current-password" required>
+    <div class="compact-actions">
+      <button type="button" data-action="not-now">Not now</button>
+      <button type="submit" class="primary" data-action="approve" formaction="/embed/form/signoffs/{{.RunID}}/approve">Approve</button>
+    </div>
+    <details class="reply-instead compact-more">
+      <summary>Add a note, or send without approving</summary>
+      <div class="decide" style="border-top:0;padding-top:4px;">
+        <textarea name="text" maxlength="20000" placeholder="Never put a secret here" aria-label="Note or reply"></textarea>
+        <button type="submit" data-action="reply" formaction="/embed/form/signoffs/{{.RunID}}/reply">Send without approving</button>
+      </div>
+    </details>
+  </form>
 {{else if and .Compact .Decide}}
   <p id="err" class="error" role="alert">{{.Error}}</p>
   <form id="approve-form" class="decide" style="border-top:0;padding-top:0;" method="POST" action="/embed/form/signoffs/{{.RunID}}/approve" autocomplete="off">
@@ -110,9 +143,23 @@ details.reply-instead[open] > summary { margin-bottom: 6px; }
     {{if .Files}}<div><span class="substance-op">Changed files</span><ul class="files">{{range .Files}}<li>{{.Status}} {{.Path}}{{if .Binary}} (binary){{else}} +{{.Added}} −{{.Deleted}}{{end}}</li>{{end}}</ul>{{if .More}}<p class="muted">More than this changed: see it all in Intelligence.</p>{{end}}</div>{{end}}
     {{end}}
   </section>
-  {{if .Secrets}}<p class="warn-box">It also asks for secrets ({{range $i, $n := .Secrets}}{{if $i}}, {{end}}{{$n}}{{end}}). Give them, or reply without them, on its page in Intelligence: an answer here would dismiss them.</p>{{end}}
+  {{if and .PendingSecrets (not .Decide)}}<p class="warn-box">It also waits on secrets of another ask ({{range $i, $n := .PendingSecrets}}{{if $i}}, {{end}}<bdi>{{$n}}</bdi>{{end}}). Answer it on its page in Intelligence.</p>{{end}}
   {{if .Decide}}
   {{if eq .Kind "ordinary"}}<p class="muted">Approve sign-off records your explicit approval. A reply goes to the run as your words, and is not an approval.</p>{{else}}<p class="muted">Only Approve sign-off moves this run past the step. A reply goes to the run as your words, and never approves it.</p>{{end}}
+  {{if .Secrets}}
+  <form id="decide-form" class="decide" method="POST" action="/embed/form/signoffs/{{.RunID}}/reply" autocomplete="off">
+    {{template "signoff-secrets-start" .}}
+    <textarea name="text" maxlength="20000" placeholder="Optional note with your approval, or your reply. Never put a secret here." aria-label="Note or reply"></textarea>
+    <div class="field">
+      <label for="approve-password">Your Intelligence password, to confirm it is you ({{.Username}})</label>
+      <input id="approve-password" type="password" name="password" autocomplete="current-password" required>
+    </div>
+    <div class="confirm">
+      <button type="submit" class="primary" data-action="approve" formaction="/embed/form/signoffs/{{.RunID}}/approve">Approve sign-off</button>
+      <button type="submit" data-action="reply" formaction="/embed/form/signoffs/{{.RunID}}/reply">Send without approving</button>
+    </div>
+  </form>
+  {{else}}
   <form id="approve-form" class="decide" method="POST" action="/embed/form/signoffs/{{.RunID}}/approve" autocomplete="off">
     <input type="hidden" name="token" value="{{.Token}}">
     <input type="hidden" name="theme" value="{{.Theme}}">
@@ -142,6 +189,7 @@ details.reply-instead[open] > summary { margin-bottom: 6px; }
       </div>
     </form>
   </details>
+  {{end}}
   <p class="muted">Only you decide: the chat, the agent that asked and this card’s link cannot. Never paste your password into the chat.</p>
   {{end}}
 {{end}}
@@ -149,3 +197,31 @@ details.reply-instead[open] > summary { margin-bottom: 6px; }
 <script src="/embed/embed.js"></script>
 </body>
 </html>
+{{define "signoff-secrets-start"}}<button type="submit" disabled hidden></button>{{/* Enter in a field presses a form's first submit button: this one, which does nothing, so only a click approves or sends */}}
+    <input type="hidden" name="token" value="{{.Token}}">
+    <input type="hidden" name="theme" value="{{.Theme}}">
+    {{if .Compact}}<input type="hidden" name="compact" value="1">{{end}}
+    <input type="hidden" name="version" value="{{.Version}}">
+    <section class="agent-asks" aria-labelledby="agent-asks-head">
+      <p class="agent-asks-head" id="agent-asks-head">The agent asks for {{if eq (len .Secrets) 1}}a secret{{else}}{{len .Secrets}} secrets{{end}}. {{if eq (len .Secrets) 1}}Its name and purpose are{{else}}Names and purposes are{{end}} written by the agent, not by Intelligence.</p>
+      <fieldset id="secret-fields" class="slots"{{if not .SecretsConfigured}} disabled{{end}}>
+        {{range .Secrets}}
+        <div class="field">
+          <label for="secret-{{.ID}}">“<bdi>{{.Name}}</bdi>”{{if .Username}} <span class="slot-user">(username: <bdi class="mono">{{.Username}}</bdi>)</span>{{end}}</label>
+          {{if .Purpose}}<p class="slot-purpose">Agent: “<bdi>{{.Purpose}}</bdi>”</p>{{end}}
+          {{if $.SecretsConfigured}}<div class="slot-input">
+            {{if .Multiline}}<textarea class="masked" id="secret-{{.ID}}" name="secret:{{.ID}}" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" rows="3" placeholder="Paste the value (several lines allowed)" required></textarea>
+            {{else}}<input type="password" id="secret-{{.ID}}" name="secret:{{.ID}}" autocomplete="new-password" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="Secret value" required>{{end}}
+            <button type="button" data-toggle-secret="secret-{{.ID}}" aria-label="Show “{{.Name}}”">Show</button>
+          </div>{{end}}
+        </div>
+        {{end}}
+      </fieldset>
+      {{if .SecretsConfigured}}
+      <label class="check"><input type="checkbox" id="without-secrets" name="withoutSecrets" value="1"><span>Answer without {{if eq (len .Secrets) 1}}it{{else}}them (it takes all or none){{end}}; the agent is told</span></label>
+      {{else}}
+      <input type="hidden" name="withoutSecrets" value="1">
+      <p class="muted">Secret storage is not configured on this server, so you can only answer without {{if eq (len .Secrets) 1}}it{{else}}them{{end}}.</p>
+      {{end}}
+    </section>
+    <p class="muted">{{if not .Compact}}Intelligence encrypts secrets for this run’s host and wipes them when the run ends or after 7 days. {{end}}Never type your Intelligence password in the agent’s box.</p>{{end}}

@@ -19,6 +19,7 @@ import (
 
 	"github.com/zachlatta/intelligence/internal/bot"
 	"github.com/zachlatta/intelligence/internal/hostclient"
+	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 func seedCardTestTargets(t *testing.T, ts *testServer, accountID int64) (proposalID, signoffRunID, scheduleID, tokenID string) {
@@ -863,6 +864,94 @@ func TestBotChatApprovalCardsBrowser(t *testing.T) {
 		t.Skip(out)
 	}
 	t.Log(strings.TrimSpace(out))
+}
+
+// TestBotChatSecretSignoffBrowser runs testdata/bot_chat_secret_signoff_browser.py: the cards of one
+// bot turn, captured from its transcript as in real use (a sign-off asking for secrets among them),
+// in light and dark at 390 px and on a desktop. Every card and panel has the Bots page's own colours,
+// nothing scrolls sideways, and the sign-off's secrets are given in the chat.
+func TestBotChatSecretSignoffBrowser(t *testing.T) {
+	t.Parallel()
+	runner := uvPlaywrightRunner{require: botChatMCPAppBrowserRequired(os.Getenv(botChatMCPAppBrowserEnv))}
+	if skipped, reason, err := runner.check(t.Context()); err != nil {
+		t.Fatal(err)
+	} else if skipped {
+		t.Skip(reason)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseURL := "http://" + ln.Addr().String()
+	h, d := dbServerWithPublicURL(t, baseURL, func(c *Config) {
+		c.EmbedSigningKey = []byte("test-embed-signing-key-32-bytes!!")
+		c.SecretBox = testSecretBox(t)
+	})
+	ts := h.(*testServer)
+	srv := &httptest.Server{Listener: ln, Config: &http.Server{Handler: anon(h)}}
+	srv.Start()
+	t.Cleanup(srv.Close)
+
+	hostKey, runID := setupRunningWorkflowWith(t, h, d, workflow.Step{ID: "signoff", Kind: workflow.KindSignoff, Title: "Sign-off", Instructions: "Ask."})
+	if code, msg := moveAny(t, h, hostKey, runID, map[string]any{"move": "ask", "note": "Release the docs site?", "secrets": []map[string]any{
+		{"name": "Deploy token", "purpose": "Publishes the docs site"}, {"name": "Signing key", "multiline": true},
+	}}); code != http.StatusOK {
+		t.Fatalf("ask = %d %s", code, msg)
+	}
+	propID, _, schedID, tokID := seedCardTestTargets(t, ts, ts.acct.ID)
+	for _, slug := range []string{"release-bot", "other-bot"} {
+		if rec := call(t, h, http.MethodPost, "/api/bots", `{"slug":"`+slug+`","name":"`+slug+`","provider":"claude","model":"claude-opus-5-5","bgProvider":"claude","bgModel":"claude-haiku-5-5"}`, sameOriginFetch); rec.Code != http.StatusCreated {
+			t.Fatalf("create bot = %d %s", rec.Code, rec.Body)
+		}
+	}
+	rec := call(t, h, http.MethodPost, "/api/bots/release-bot/messages", `{"text":"What waits on me?"}`, sameOriginFetch)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("post message = %d %s", rec.Code, rec.Body)
+	}
+	var asked bot.Message
+	decodeBotBody(t, rec.Body.Bytes(), &asked)
+	if _, err := (&bot.Store{DB: d.Owner}).StartTurn(t.Context(), ts.acct.ID, asked.TurnID, "host-1", "ag-release"); err != nil {
+		t.Fatal(err)
+	}
+	for i, c := range []struct{ tool, id, urlField, path string }{
+		{"propose_mutation", propID, "approvalURL", "/workflow-proposals/" + propID},
+		{"show_schedule", schedID, "scheduleURL", "/schedules/" + schedID},
+		{"show_agent_token", tokID, "agentTokenURL", "/agent-tokens#token-" + tokID},
+		{"show_signoff", runID, "signoffURL", "/workflow-runs/" + runID},
+	} {
+		insertTestToolCall(t, ts, "host-1", "ag-release", i+1, map[string]any{
+			"type": "tool_call", "name": "mcp__intelligence__" + c.tool, "status": "completed",
+			"mcp":    map[string]any{"server": "intelligence", "tool": c.tool},
+			"detail": map[string]any{"type": "unknown", "output": map[string]any{"output": map[string]any{"id": c.id, c.urlField: baseURL + c.path}}},
+		})
+	}
+	if rec := call(t, anon(h), http.MethodPost, "/api/bot-turns/"+asked.TurnID+"/reply", `{"text":"These four wait on you."}`, hostJSON(hostKey)); rec.Code != http.StatusCreated {
+		t.Fatalf("reply = %d %s", rec.Code, rec.Body)
+	}
+
+	skipped, out, err := runner.runDriver(t.Context(), filepath.Join("testdata", "bot_chat_secret_signoff_browser.py"),
+		baseURL, "someone", testPassword, slotToken, slotPEM, os.Getenv("APPROVAL_CARDS_SHOT_OUT"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if skipped {
+		t.Skip(out)
+	}
+	t.Log(strings.TrimSpace(out))
+	if ev := signoffEvents(t, h, runID); ev != "ask,reply,signoff_approved" {
+		t.Errorf("events = %s", ev)
+	}
+	for i, want := range []string{slotToken, slotPEM} {
+		if _, got, msg := fetchSecretAs(t, h, hostKey, runID, secretIDs(t, d, runID)[i]); got != want {
+			t.Errorf("secret %d stored as %q (%s), want %q", i, got, msg, want)
+		}
+	}
+	var said string
+	if err := d.Owner.QueryRow(t.Context(), `SELECT (SELECT string_agg(m::text, ' ') FROM bot_messages m) || (SELECT string_agg(i::text, ' ') FROM bot_mcp_app_invocations i) ||
+		(SELECT string_agg(e::text, ' ') FROM transcript_entries e) || (SELECT string_agg(a::text, ' ') FROM signoff_inline_attempts a)`).Scan(&said); err != nil {
+		t.Fatal(err)
+	}
+	assertNoLeak(t, d, runID, map[string]string{"the chat, its cards, transcript and attempts": said}, slotToken, "NEVER_LEAK_PEM", testPassword)
 }
 
 func TestBotChatMCPAppBrowserRunner(t *testing.T) {

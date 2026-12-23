@@ -1,5 +1,13 @@
 [
   {
+    "id": "signoff-secrets-in-chat",
+    "released": "2026-12-23",
+    "title": "Give a sign-off's secrets right in the chat",
+    "summary": "When a workflow run asks for a sign-off and also needs secrets (an API token, a key), its card in the chat now has the secret fields too, so you can approve and hand them over in one step instead of opening the run page. The fields are masked, the card marks which words the agent wrote, and it still asks for your Intelligence password. Cards in Bots (/bots) also use the same high-contrast light and dark colours as the rest of the page.",
+    "media": "signoff-secrets-in-chat.png",
+    "mediaAlt": "A bot's chat at /bots on a phone in dark mode, on a local instance with throwaway data: a sign-off card asks for a Deploy token and a Signing key in a dashed box that says their names are written by the agent, not by Intelligence, above a password field, Not now and Approve."
+  },
+  {
     "id": "bots-owner-main-chat",
     "released": "2026-12-23",
     "title": "A bot's main chat can be only you and the bot",

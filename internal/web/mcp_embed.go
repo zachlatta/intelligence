@@ -651,6 +651,19 @@ func parseEmbedForm(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
+// embedFormSecrets is the secret fields filled in on a posted panel form: secret:<name> is a value.
+// A browser posts a text area's line ends as CRLF; a value keeps the LF it was typed with.
+func embedFormSecrets(r *http.Request) []workflow.LaunchSecretSubmission {
+	var out []workflow.LaunchSecretSubmission
+	for key, vals := range r.PostForm {
+		name, ok := strings.CutPrefix(key, "secret:")
+		if ok && name != "" && len(vals) > 0 && vals[0] != "" {
+			out = append(out, workflow.LaunchSecretSubmission{Name: name, Value: strings.ReplaceAll(vals[0], "\r\n", "\n")})
+		}
+	}
+	return out
+}
+
 func (a *app) embedFormDecideProposal(action string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -681,15 +694,7 @@ func (a *app) embedFormDecideProposal(action string) http.HandlerFunc {
 		if action == "reject" {
 			reason = strings.TrimSpace(r.PostForm.Get("reason"))
 		} else {
-			for key, vals := range r.PostForm {
-				if !strings.HasPrefix(key, "secret:") || len(vals) == 0 || vals[0] == "" {
-					continue
-				}
-				name := strings.TrimPrefix(key, "secret:")
-				if name != "" {
-					secrets = append(secrets, workflow.LaunchSecretSubmission{Name: name, Value: vals[0]})
-				}
-			}
+			secrets = embedFormSecrets(r)
 		}
 		ctx := r.Context()
 		if action == "approve" {

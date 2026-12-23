@@ -6,7 +6,8 @@
 // its native form post (no password, like the other panels): this script never reads that form's
 // fields and never submits it, it only stops a second submission and tells the card a decision was
 // made. A run's sign-off panel (/embed/signoffs/{run}, data-kind="signoff") is the same: its
-// Approve sign-off and Reply forms each carry the owner's password, and this script never reads them.
+// forms carry the owner's password and the secrets the ask asks for, and this script never reads
+// those: it only shows or masks a secret's field and turns the fields off for an answer without them.
 //
 // Security boundary: this script never accepts approve/reject commands over postMessage.
 // Only direct user clicks in this document call /embed/api/* (or submit /embed/form/* in
@@ -152,12 +153,30 @@ function init(): void {
   }
 
   if (rootEl.dataset.kind === "signoff") {
-    for (const id of ["approve-form", "reply-form"]) {
+    for (const id of ["approve-form", "reply-form", "decide-form"]) {
       (document.getElementById(id) as HTMLFormElement | null)?.addEventListener("submit", (ev) => {
         guardNativeSubmit(ev);
       });
     }
     document.querySelector("details.reply-instead")?.addEventListener("toggle", () => reportHeight());
+    document.querySelectorAll<HTMLButtonElement>("[data-toggle-secret]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const field = document.getElementById(btn.dataset.toggleSecret ?? "");
+        const show = btn.textContent === "Show";
+        if (field instanceof HTMLInputElement) field.type = show ? "text" : "password";
+        else field?.classList.toggle("masked", !show);
+        btn.textContent = show ? "Hide" : "Show";
+        btn.setAttribute("aria-label", (btn.getAttribute("aria-label") ?? "").replace(/^(Show|Hide)/, btn.textContent));
+      });
+    });
+    // Disabled fields are neither required nor sent.
+    const without = document.getElementById("without-secrets") as HTMLInputElement | null;
+    const syncFields = (): void => {
+      const fields = document.getElementById("secret-fields") as HTMLFieldSetElement | null;
+      if (fields && without) fields.disabled = without.checked;
+    };
+    without?.addEventListener("change", syncFields);
+    syncFields(); // a browser may restore the box as it was
     const decidedSignoff = rootEl.dataset.decided ?? "";
     if (decidedSignoff === "approve" || decidedSignoff === "reply") {
       postToParent({ type: "intelligence:embed-decided", runId: rootEl.dataset.runId ?? "", decision: decidedSignoff });

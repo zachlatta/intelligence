@@ -329,4 +329,45 @@ describe("mcp_embed.ts", () => {
     await tick();
     expect(signoffPosted).toContainEqual({ type: "intelligence:embed-failed", runId: runID });
   });
+
+  test("a sign-off's secret fields are shown, masked and turned off, but never read or passed on", async () => {
+    const run = "44444444-5555-4666-8777-888888888888";
+    dom = installDom({
+      url: `https://intel.example.test/embed/signoffs/${run}?ask=7&token=${EMBED_TOKEN}`,
+      html: `<!doctype html><html><body><div id="embed" data-kind="signoff" data-state="ready" data-run-id="${run}" data-version="${run}:7">
+        <p id="err"></p><form id="decide-form" method="POST"><fieldset id="secret-fields">
+          <input type="password" id="secret-a" name="secret:a" required><button type="button" data-toggle-secret="secret-a" aria-label="Show “A”">Show</button>
+          <textarea class="masked" id="secret-b" name="secret:b" required></textarea><button type="button" data-toggle-secret="secret-b" aria-label="Show “B”">Show</button>
+        </fieldset><input type="checkbox" id="without-secrets" name="withoutSecrets" value="1">
+        <input type="password" id="approve-password" name="password"></form></div></body></html>`,
+    });
+    const posted: unknown[] = [];
+    Object.defineProperty(window, "parent", { configurable: true, value: { postMessage: (msg: unknown) => posted.push(msg) } });
+    const field = (id: string): HTMLInputElement => document.getElementById(id) as unknown as HTMLInputElement;
+    for (const id of ["secret-a", "secret-b", "approve-password"]) {
+      Object.defineProperty(field(id), "value", { get: () => { throw new Error("the script read " + id); } });
+    }
+    loadTSModule("mcp_embed.ts");
+    const [a, b] = [...document.querySelectorAll<HTMLButtonElement>("[data-toggle-secret]")];
+    a!.click();
+    b!.click();
+    expect([field("secret-a").type, field("secret-b").className, a!.textContent, a!.getAttribute("aria-label")]).toEqual(["text", "", "Hide", "Hide “A”"]);
+    a!.click();
+    b!.click();
+    expect([field("secret-a").type, field("secret-b").className, a!.textContent]).toEqual(["password", "masked", "Show"]);
+
+    const without = field("without-secrets");
+    for (const on of [true, false]) {
+      without.checked = on;
+      without.dispatchEvent(new Event("change"));
+      expect((document.getElementById("secret-fields") as unknown as HTMLFieldSetElement).disabled).toBe(on);
+    }
+
+    // The form goes once, by the browser: the script stops only a second submission.
+    const submit = (): boolean => document.getElementById("decide-form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    expect(submit()).toBe(true);
+    expect(submit()).toBe(false);
+    await tick();
+    expect(posted.every((m) => /^intelligence:embed-(ready|height)$/.test((m as { type: string }).type))).toBe(true);
+  });
 });

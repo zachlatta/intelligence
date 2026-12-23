@@ -5,23 +5,28 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Intelligence approval</title>
 <style>
+/* The Bots pages' high-contrast colours (html.bots-next in ts/bots_next.css), so a panel framed in a
+   bot's chat has no edge of another gray, whatever host frames it. TestMCPAppColorsMatchBots holds
+   them to that style sheet. --i-control is for the borders of fields and buttons, 3:1 or more. */
 :root {
   color-scheme: light dark;
-  --i-bg: transparent; --i-fg: #18181b; --i-surface: #f4f4f5; --i-border: #e4e4e7; --i-muted: #71717a;
-  --i-primary: #18181b; --i-primary-fg: #fafafa; --i-bad: #dc2626; --i-ok: #16a34a; --i-info: #2563eb;
+  --i-bg: transparent; --i-fg: #141313; --i-surface: #f6f5f4; --i-border: #cfcbc9; --i-control: #858180; --i-muted: #4e4c4b;
+  --i-primary: #141313; --i-primary-fg: #ffffff; --i-bad: #a82822; --i-ok: #0c6640; --i-info: #2f55b3; --i-warn: #8f4006;
   --i-input: #ffffff; --i-radius: 6px;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
-    --i-fg: #fafafa; --i-surface: #27272a; --i-border: #3f3f46; --i-muted: #a1a1aa;
-    --i-primary: #fafafa; --i-primary-fg: #18181b; --i-bad: #f87171; --i-ok: #4ade80; --i-info: #60a5fa;
-    --i-input: #18181b;
+    --i-bg: transparent; --i-fg: #fafbfc; --i-surface: #1d2125; --i-border: #363c43; --i-control: #757c85; --i-muted: #b0b5bc;
+    --i-primary: #fafbfc; --i-primary-fg: #15181b; --i-bad: #ff9089; --i-ok: #4fd394; --i-info: #9db7f5; --i-warn: #f7b160;
+    --i-input: #070809;
   }
 }
+:root[data-theme="light"] { color-scheme: light; }
 :root[data-theme="dark"] {
-  --i-fg: #fafafa; --i-surface: #27272a; --i-border: #3f3f46; --i-muted: #a1a1aa;
-  --i-primary: #fafafa; --i-primary-fg: #18181b; --i-bad: #f87171; --i-ok: #4ade80; --i-info: #60a5fa;
-  --i-input: #18181b;
+  color-scheme: dark;
+  --i-bg: transparent; --i-fg: #fafbfc; --i-surface: #1d2125; --i-border: #363c43; --i-control: #757c85; --i-muted: #b0b5bc;
+  --i-primary: #fafbfc; --i-primary-fg: #15181b; --i-bad: #ff9089; --i-ok: #4fd394; --i-info: #9db7f5; --i-warn: #f7b160;
+  --i-input: #070809;
 }
 * { box-sizing: border-box; }
 html, body { margin: 0; padding: 0; background: var(--i-bg); color: var(--i-fg); }
@@ -57,7 +62,7 @@ body { font: 13px/1.45 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans
 .field label { font-size: 11px; font-weight: 600; color: var(--i-muted); }
 input, textarea {
   font: inherit; color: var(--i-fg); background: var(--i-input);
-  border: 1px solid var(--i-border); border-radius: var(--i-radius); padding: 5px 8px; width: 100%;
+  border: 1px solid var(--i-control); border-radius: var(--i-radius); padding: 5px 8px; width: 100%;
 }
 textarea { resize: vertical; min-height: 52px; }
 .slots { display: flex; flex-direction: column; gap: 6px; padding-top: 2px; }
@@ -66,8 +71,9 @@ textarea { resize: vertical; min-height: 52px; }
 .reject-reason { flex: 1 1 180px; min-width: 140px; }
 button {
   font: inherit; font-weight: 600; cursor: pointer; border-radius: var(--i-radius);
-  padding: 6px 12px; border: 1px solid var(--i-border); background: transparent; color: var(--i-fg);
+  padding: 6px 12px; border: 1px solid var(--i-control); background: transparent; color: var(--i-fg);
 }
+input::placeholder, textarea::placeholder { color: var(--i-muted); opacity: 1; }
 button:disabled { opacity: .5; cursor: default; }
 button.primary { background: var(--i-primary); color: var(--i-primary-fg); border-color: var(--i-primary); }
 button.danger { color: var(--i-bad); border-color: var(--i-bad); }

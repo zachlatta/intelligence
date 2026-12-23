@@ -17,14 +17,15 @@ import (
 // show_signoff: the review card for a run waiting on its sign-off (README, Inline review cards in
 // MCP Apps hosts): an ordinary V1 sign-off step's ask, a requireHumanSignoff step's, or a V2 run
 // parked for its sign-off. Like show_agent_token it writes nothing and, while the run waits on that
-// ask (and on no secrets), returns a presigned embedURL for the card to frame. That link only shows
-// the ask: approving the sign-off or replying to it takes the owner's account password, typed into
-// Intelligence's own framed panel, which no tool result, host key, MCP token or agent token
-// carries, so the agent that asked can never sign off its own work.
+// ask, returns a presigned embedURL for the card to frame. That link only shows the ask: approving
+// the sign-off or replying to it takes the owner's account password, typed into Intelligence's own
+// framed panel, which no tool result, host key, MCP token or agent token carries, so the agent that
+// asked can never sign off its own work. Secrets the ask asks for are typed into that panel too:
+// this tool gives their names, never a value.
 
 func signoffMCPTools() []mcpTool {
 	return []mcpTool{
-		{"show_signoff", "Show a workflow run waiting on the human's sign-off, by run id or unique prefix, for the human to decide: when a run asks for sign-off, or the human asks what needs their input, call this for each run waiting on a sign-off step (workflow_runs.status 'parked_signoff', or 'waiting' on a step of kind signoff). Returns id, status, kind (ordinary, required or parked), stepTitle, needsDecision, askEventId (the exact ask), secretsPending (names of secrets it also waits on), signoffURL (the run page in Intelligence) and, while it waits on that ask with no secrets and PUBLIC_URL is configured, a presigned embedURL so the MCP App card frames the ask inline: the run, the step, what it asks, why the sign-off needs the human and the changed files, with Approve sign-off and a separate Reply that never approves. It changes nothing, and its result cannot decide: each decision takes the human's account password, which only the human types, in Intelligence's own frame, and applies only to the ask shown. Never approve for the human, and never ask for their password in the chat.", map[string]any{"type": "object", "additionalProperties": false, "required": []string{"id"}, "properties": map[string]any{"id": map[string]any{"type": "string", "maxLength": 36, "description": "workflow_runs.id, or a unique prefix of it"}}}, map[string]any{"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}, mcpUIToolMeta()},
+		{"show_signoff", "Show a workflow run waiting on the human's sign-off, by run id or unique prefix, for the human to decide: when a run asks for sign-off, or the human asks what needs their input, call this for each run waiting on a sign-off step (workflow_runs.status 'parked_signoff', or 'waiting' on a step of kind signoff). Returns id, status, kind (ordinary, required or parked), stepTitle, needsDecision, askEventId (the exact ask), secretsPending (names of secrets it also asks for, never values), signoffURL (the run page in Intelligence) and, while it waits on that ask and PUBLIC_URL is configured, a presigned embedURL so the MCP App card frames the ask inline: the run, the step, what it asks, why the sign-off needs the human and the changed files, with Approve sign-off and a separate Reply that never approves. An ask for secrets renders inline too: the panel has a masked field for each, stored encrypted for the run, so do not send the human elsewhere to give them. It changes nothing, and its result cannot decide: each decision takes the human's account password, which only the human types, in Intelligence's own frame, and applies only to the ask shown. Never approve for the human, and never ask for their password or a secret's value in the chat.", map[string]any{"type": "object", "additionalProperties": false, "required": []string{"id"}, "properties": map[string]any{"id": map[string]any{"type": "string", "maxLength": 36, "description": "workflow_runs.id, or a unique prefix of it"}}}, map[string]any{"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}, mcpUIToolMeta()},
 	}
 }
 
@@ -52,7 +53,7 @@ func (a *app) mcpSignoffCall(w http.ResponseWriter, r *http.Request, id json.Raw
 }
 
 // mcpShowSignoff: the account's run that ref (an id or unique prefix) names, on its sign-off step,
-// with its page and, while it waits on its ask with no secrets, a freshly presigned embedURL.
+// with its page and, while the panel may decide its ask, a freshly presigned embedURL.
 func (a *app) mcpShowSignoff(r *http.Request, account int64, ref string) (map[string]any, error) {
 	ref = strings.ToLower(strings.TrimSpace(ref))
 	switch {
@@ -91,7 +92,7 @@ func (a *app) mcpShowSignoff(r *http.Request, account int64, ref string) (map[st
 	res := map[string]any{"id": s.RunID, "status": s.Status, "kind": s.Kind, "step": s.Step, "stepTitle": s.StepTitle,
 		"needsDecision": s.Waiting, "askEventId": s.AskEventID, "secretsPending": secrets,
 		"signoffURL": requestOrigin(a.cfg, r) + "/workflow-runs/" + s.RunID}
-	if s.Waiting && len(s.PendingSecrets) == 0 {
+	if s.Decidable() {
 		if embedURL := a.embedSignoffURL(account, s.RunID, s.AskEventID); embedURL != "" {
 			res["embedURL"] = embedURL
 		}

@@ -407,124 +407,130 @@ func (e *Engine) SubmitSecretsFromBrowser(ctx context.Context, account int64, ac
 	if !uuidRe.MatchString(runID) {
 		return ErrNotFound
 	}
+	byID, err := e.checkSecretSubmissions(submissions, note)
+	if err != nil {
+		return err
+	}
+	return pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+		return e.submitSecretsTx(ctx, tx, account, actorUsername, runID, byID, note, approve)
+	})
+}
+
+// checkSecretSubmissions checks the values given for an ask's secrets, and that the note beside
+// them repeats none, and returns them by request id. Its errors never quote a value.
+func (e *Engine) checkSecretSubmissions(submissions []SecretSubmission, note string) (map[string]string, error) {
 	if e.SecretBox == nil {
-		return ErrSecretsNotConfigured
+		return nil, ErrSecretsNotConfigured
 	}
 	if len(submissions) == 0 {
-		return bad("at least one secret value is required")
+		return nil, bad("at least one secret value is required")
 	}
 	if strings.ContainsRune(note, 0) {
-		return bad("a reply cannot contain a NUL character")
+		return nil, bad("a reply cannot contain a NUL character")
 	}
 	if err := agenttext.Validate(note); err != nil {
-		return bad("%s", err)
+		return nil, bad("%s", err)
 	}
 	byID := make(map[string]string, len(submissions))
 	for _, s := range submissions {
 		if !uuidRe.MatchString(s.ID) {
-			return bad("invalid secret request id")
+			return nil, bad("invalid secret request id")
 		}
 		if _, dup := byID[s.ID]; dup {
-			return bad("duplicate secret request id")
+			return nil, bad("duplicate secret request id")
 		}
 		if s.Value == "" {
-			return bad("every requested secret must have a non-empty value")
+			return nil, bad("every requested secret must have a non-empty value")
 		}
 		if len(s.Value) > maxSecretValue {
-			return bad("a secret value can be at most %d KiB", maxSecretValue>>10)
+			return nil, bad("a secret value can be at most %d KiB", maxSecretValue>>10)
 		}
 		if strings.ContainsRune(s.Value, 0) || !utf8.ValidString(s.Value) {
-			return bad("a secret value must be UTF-8 text with no NUL character")
+			return nil, bad("a secret value must be UTF-8 text with no NUL character")
 		}
 		if len(s.Value) >= minLeakCheckLen && strings.Contains(note, s.Value) {
-			return bad("do not paste a secret value into the text reply box")
+			return nil, bad("do not paste a secret value into the text reply box")
 		}
 		byID[s.ID] = s.Value
 	}
-	return pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
-		var host string
-		if err := tx.QueryRow(ctx, "SELECT host FROM workflow_runs WHERE id = $1 AND account_id = $2", runID, account).Scan(&host); err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return ErrNotFound
-			}
+	return byID, nil
+}
+
+// submitSecretsTx seals byID (checkSecretSubmissions) for the ask account's run runID waits on and
+// answers it, in tx: SubmitSecretsFromBrowser and the inline sign-off panel (DecideSignoffInline).
+func (e *Engine) submitSecretsTx(ctx context.Context, tx pgx.Tx, account int64, actorUsername, runID string, byID map[string]string, note string, approve bool) error {
+	r, err := e.lockQueueAndRun(ctx, tx, account, runID)
+	if err != nil {
+		return err
+	}
+	ahead := aheadAsk{}
+	if AheadAnswerable(r.Status) {
+		// A run not waiting on an ask takes secrets only for its open ask ahead, in any live status.
+		if ahead, err = openAheadAsk(ctx, tx, r.ID); err != nil {
 			return err
 		}
-		if err := lockQueue(ctx, tx, host); err != nil {
-			return err
+	}
+	if r.Status != Waiting && r.Status != ParkedSignoff && !ahead.Open {
+		return conflict("this run is not waiting for a reply (%s)", r.Status)
+	}
+	onSignoff := r.Step >= 0 && r.Step < len(r.Def.Steps) && r.Def.Steps[r.Step].Kind == KindSignoff
+	if approve && (!onSignoff || ahead.Open) {
+		return bad("approve is only valid on a sign-off step")
+	}
+	pending, err := loadPendingSecrets(ctx, tx, runID)
+	if err != nil {
+		return err
+	}
+	if len(pending) == 0 {
+		return conflict("this ask has no pending secret requests")
+	}
+	if len(pending) != len(byID) {
+		return bad("fill in all %d requested secret(s), or leave them blank to send a plain reply", len(pending))
+	}
+	for _, p := range pending {
+		if _, ok := byID[p.ID]; !ok {
+			return bad("submitted secrets do not match the pending secret requests for this ask")
 		}
-		r, err := e.lockRun(ctx, tx, account, runID)
+	}
+	now := e.Now()
+	expires := now.Add(SecretTTL)
+	names := make([]string, 0, len(pending))
+	var lines []string
+	for _, p := range pending {
+		sealed, err := e.SecretBox.Seal([]byte(byID[p.ID]), secretAAD(p.ID, r.ID, r.Account))
 		if err != nil {
+			return errors.New("could not seal the secret")
+		}
+		if _, err := tx.Exec(ctx, `UPDATE workflow_run_secrets
+			SET status = 'stored', ciphertext = $2, stored_by = $3, stored_at = $4, expires_at = $5
+			WHERE id = $1 AND run_id = $6 AND status = 'pending'`,
+			p.ID, sealed, actorUsername, now, expires, r.ID); err != nil {
 			return err
 		}
-		ahead := aheadAsk{}
-		if AheadAnswerable(r.Status) {
-			// A run not waiting on an ask takes secrets only for its open ask ahead, in any live status.
-			if ahead, err = openAheadAsk(ctx, tx, r.ID); err != nil {
-				return err
-			}
-		}
-		if r.Status != Waiting && !ahead.Open {
-			return conflict("this run is not waiting for a reply (%s)", r.Status)
-		}
-		onSignoff := r.Step >= 0 && r.Step < len(r.Def.Steps) && r.Def.Steps[r.Step].Kind == KindSignoff
-		if approve && (!onSignoff || ahead.Open) {
-			return bad("approve is only valid on a sign-off step")
-		}
-		pending, err := loadPendingSecrets(ctx, tx, runID)
-		if err != nil {
+		if err := e.event(ctx, tx, r, "secret_stored", ptr(r.Step), nil,
+			fmt.Sprintf("Stored secret %q (encrypted; expires %s or when the run ends)", p.Name, expires.UTC().Format(time.RFC3339))); err != nil {
 			return err
 		}
-		if len(pending) == 0 {
-			return conflict("this ask has no pending secret requests")
+		names = append(names, strconv.Quote(p.Name))
+		lines = append(lines, secretFetchLine(r.ID, r.Runtime == RuntimeContainer, p))
+	}
+	noteTrimmed := strings.TrimSpace(note)
+	summary := fmt.Sprintf("Stored %d secret(s) in Intelligence: %s", len(pending), strings.Join(names, ", "))
+	if noteTrimmed != "" {
+		summary += "\n\n" + noteTrimmed
+	}
+	var msg strings.Builder
+	fmt.Fprintf(&msg, "Zach stored %d secret(s) for this run in Intelligence. They are encrypted, fetchable only with the host key of %s (by any agent of this run there), and wiped at %s or when the run ends, whichever is first.\n\n%s\n\n%s",
+		len(pending), r.Host, expires.UTC().Format(time.RFC3339), strings.Join(lines, "\n"), secretFetchRules(r.Runtime == RuntimeContainer))
+	if noteTrimmed != "" {
+		fmt.Fprintf(&msg, "\n\nZach's note:\n\n%s", noteTrimmed)
+	}
+	for _, val := range byID {
+		if len(val) >= minLeakCheckLen && (strings.Contains(summary, val) || strings.Contains(msg.String(), val)) {
+			return bad("a secret value appears in its name or purpose; not stored")
 		}
-		if len(pending) != len(byID) {
-			return bad("fill in all %d requested secret(s), or leave them blank to send a plain reply", len(pending))
-		}
-		for _, p := range pending {
-			if _, ok := byID[p.ID]; !ok {
-				return bad("submitted secrets do not match the pending secret requests for this ask")
-			}
-		}
-		now := e.Now()
-		expires := now.Add(SecretTTL)
-		names := make([]string, 0, len(pending))
-		var lines []string
-		for _, p := range pending {
-			sealed, err := e.SecretBox.Seal([]byte(byID[p.ID]), secretAAD(p.ID, r.ID, r.Account))
-			if err != nil {
-				return errors.New("could not seal the secret")
-			}
-			if _, err := tx.Exec(ctx, `UPDATE workflow_run_secrets
-				SET status = 'stored', ciphertext = $2, stored_by = $3, stored_at = $4, expires_at = $5
-				WHERE id = $1 AND run_id = $6 AND status = 'pending'`,
-				p.ID, sealed, actorUsername, now, expires, r.ID); err != nil {
-				return err
-			}
-			if err := e.event(ctx, tx, r, "secret_stored", ptr(r.Step), nil,
-				fmt.Sprintf("Stored secret %q (encrypted; expires %s or when the run ends)", p.Name, expires.UTC().Format(time.RFC3339))); err != nil {
-				return err
-			}
-			names = append(names, strconv.Quote(p.Name))
-			lines = append(lines, secretFetchLine(r.ID, r.Runtime == RuntimeContainer, p))
-		}
-		noteTrimmed := strings.TrimSpace(note)
-		summary := fmt.Sprintf("Stored %d secret(s) in Intelligence: %s", len(pending), strings.Join(names, ", "))
-		if noteTrimmed != "" {
-			summary += "\n\n" + noteTrimmed
-		}
-		var msg strings.Builder
-		fmt.Fprintf(&msg, "Zach stored %d secret(s) for this run in Intelligence. They are encrypted, fetchable only with the host key of %s (by any agent of this run there), and wiped at %s or when the run ends, whichever is first.\n\n%s\n\n%s",
-			len(pending), r.Host, expires.UTC().Format(time.RFC3339), strings.Join(lines, "\n"), secretFetchRules(r.Runtime == RuntimeContainer))
-		if noteTrimmed != "" {
-			fmt.Fprintf(&msg, "\n\nZach's note:\n\n%s", noteTrimmed)
-		}
-		for _, val := range byID {
-			if len(val) >= minLeakCheckLen && (strings.Contains(summary, val) || strings.Contains(msg.String(), val)) {
-				return bad("a secret value appears in its name or purpose; not stored")
-			}
-		}
-		return e.replyTxRecording(ctx, tx, account, runID, msg.String(), summary, true, approve)
-	})
+	}
+	return e.replyTxRecording(ctx, tx, account, runID, msg.String(), summary, true, approve)
 }
 
 // secretFetchRules tells the orchestrator how to fetch a stored secret without ever seeing or

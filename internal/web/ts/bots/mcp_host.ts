@@ -81,11 +81,22 @@ export function currentHostTheme(doc: Document = document, win: Window = window)
       ["--color-text-secondary", "--muted"],
       ["--muted", "--bg-subtle"],
       ["--color-background-secondary", "--bg-subtle"],
+      ["--color-border-secondary", "--line-strong"],
+      ["--input", "--bg"],
+      ["--ring", "--accent"],
+      ["--color-ring-primary", "--accent"],
       ["--primary", "--accent"],
+      ["--primary-foreground", "--panel"],
       ["--destructive", "--red"],
+      ["--color-text-danger", "--red"],
       ["--success", "--green"],
+      ["--color-text-success", "--green"],
       ["--warning", "--orange"],
-      ["--info", "--accent"],
+      ["--color-text-warning", "--orange"],
+      ["--info", "--link"],
+      ["--color-text-info", "--link"],
+      ["--font-sans", "--font"],
+      ["--font-mono", "--mono"],
       ["--radius", "--radius"],
     ];
     for (const [target, source] of map) {
@@ -133,9 +144,31 @@ function extractUIMessageText(params: Obj): string {
   return parts.join("\n").trim();
 }
 
+/**
+ * shownState is what a card's result says, as one string: its embedURL without its token, which is
+ * new each time the server sends the card and alone is no reason to draw the app again.
+ */
+function shownState(card: BotStreamCard): string {
+  const sc = isObj(card.structuredContent) ? card.structuredContent : {};
+  return JSON.stringify(sc, (key, v: unknown) => (key === "embedURL" && typeof v === "string" ? v.replace(/([?&]token=)[^&]*/, "$1") : v));
+}
+
+/** embedExpired says whether the card's presigned link (token v1.<account>.<iat ms>.<exp s>.<sig>) has ended. */
+function embedExpired(card: BotStreamCard, now: number): boolean {
+  const raw = isObj(card.structuredContent) ? card.structuredContent.embedURL : "";
+  const exp = typeof raw === "string" ? /[?&]token=v1\.\d+\.\d+\.(\d+)\./.exec(raw)?.[1] : undefined;
+  return exp !== undefined && Number(exp) * 1000 <= now;
+}
+
 export interface MountedMCPApp {
   element: HTMLElement;
   iframe: HTMLIFrameElement;
+  /**
+   * update takes the same card as the server sent it again (a chat opened from its cached copy, or
+   * back after a break). A running app hears of it only when what it says changed or the app's link
+   * has expired, so a panel the owner is typing in is never loaded again for nothing.
+   */
+  update(card: BotStreamCard): void;
   destroy(): void;
 }
 
@@ -185,6 +218,8 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
   wrap.append(iframe);
 
   let destroyed = false;
+  let current = card; // what the app was last given, or will be once it is ready
+  let ready = false;
 
   const postToApp = (msg: Obj): void => {
     if (destroyed) return;
@@ -205,7 +240,7 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
   };
 
   const deliverToolResult = (): void => {
-    const sc = isObj(card.structuredContent) ? card.structuredContent : {};
+    const sc = isObj(current.structuredContent) ? current.structuredContent : {};
     postToApp({
       jsonrpc: "2.0",
       method: "ui/notifications/tool-result",
@@ -253,6 +288,7 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
         return;
       }
       case "ui/notifications/initialized": {
+        ready = true;
         deliverToolResult();
         return;
       }
@@ -438,6 +474,13 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
   return {
     element: wrap,
     iframe,
+    update(next: BotStreamCard): void {
+      if (destroyed || next === current) return;
+      const tell = shownState(next) !== shownState(current) || embedExpired(current, Date.now());
+      if (ready && !tell) return; // keep the link the app is using, so its expiry is known
+      current = next;
+      if (ready) deliverToolResult();
+    },
     destroy(): void {
       if (destroyed) return;
       postToApp({ jsonrpc: "2.0", method: "ui/resource-teardown", params: {} });

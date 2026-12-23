@@ -7,24 +7,27 @@
 <style>
 /* The host's theme variables (--background, --foreground, --card, --border, --primary,
    --destructive, --radius and the MCP Apps --color-* names) win; the --i-* values are
-   fallbacks for a host that sends none. */
+   fallbacks for a host that sends none, and what shows before it does: the Bots pages' high-contrast
+   colours (html.bots-next in ts/bots_next.css; TestMCPAppColorsMatchBots). */
 :root {
   color-scheme: light dark;
-  --i-bg: #ffffff; --i-fg: #18181b; --i-card: #ffffff; --i-border: #e4e4e7; --i-muted: #71717a;
-  --i-muted-bg: #f4f4f5; --i-primary: #18181b; --i-primary-fg: #fafafa; --i-bad: #dc2626;
-  --i-ok: #16a34a; --i-warn: #b45309; --i-info: #2563eb;
+  --i-bg: #ffffff; --i-fg: #141313; --i-card: #ffffff; --i-border: #cfcbc9; --i-control: #858180; --i-muted: #4e4c4b;
+  --i-muted-bg: #f6f5f4; --i-primary: #141313; --i-primary-fg: #ffffff; --i-bad: #a82822;
+  --i-ok: #0c6640; --i-warn: #8f4006; --i-info: #2f55b3;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
-    --i-bg: #09090b; --i-fg: #fafafa; --i-card: #18181b; --i-border: #27272a; --i-muted: #a1a1aa;
-    --i-muted-bg: #27272a; --i-primary: #fafafa; --i-primary-fg: #18181b; --i-bad: #f87171;
-    --i-ok: #4ade80; --i-warn: #fbbf24; --i-info: #60a5fa;
+    --i-bg: #070809; --i-fg: #fafbfc; --i-card: #15181b; --i-border: #363c43; --i-control: #757c85; --i-muted: #b0b5bc;
+    --i-muted-bg: #1d2125; --i-primary: #fafbfc; --i-primary-fg: #15181b; --i-bad: #ff9089;
+    --i-ok: #4fd394; --i-warn: #f7b160; --i-info: #9db7f5;
   }
 }
+:root[data-theme="light"] { color-scheme: light; }
 :root[data-theme="dark"] {
-  --i-bg: #09090b; --i-fg: #fafafa; --i-card: #18181b; --i-border: #27272a; --i-muted: #a1a1aa;
-  --i-muted-bg: #27272a; --i-primary: #fafafa; --i-primary-fg: #18181b; --i-bad: #f87171;
-  --i-ok: #4ade80; --i-warn: #fbbf24; --i-info: #60a5fa;
+  color-scheme: dark;
+  --i-bg: #070809; --i-fg: #fafbfc; --i-card: #15181b; --i-border: #363c43; --i-control: #757c85; --i-muted: #b0b5bc;
+  --i-muted-bg: #1d2125; --i-primary: #fafbfc; --i-primary-fg: #15181b; --i-bad: #ff9089;
+  --i-ok: #4fd394; --i-warn: #f7b160; --i-info: #9db7f5;
 }
 :root {
   --c-bg: var(--background, var(--color-background-primary, var(--i-bg)));
@@ -32,6 +35,7 @@
   --c-card: var(--card, var(--c-bg));
   --c-card-fg: var(--card-foreground, var(--c-fg));
   --c-border: var(--border, var(--color-border-primary, var(--i-border)));
+  --c-control: var(--color-border-secondary, var(--i-control));
   --c-muted: var(--muted-foreground, var(--color-text-secondary, var(--i-muted)));
   --c-muted-bg: var(--muted, var(--color-background-secondary, var(--i-muted-bg)));
   --c-primary: var(--primary, var(--i-primary));
@@ -90,7 +94,7 @@ body {
 .actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; padding-top: 2px; }
 button {
   font: inherit; font-weight: 600; cursor: pointer; border-radius: calc(var(--c-radius) - 2px);
-  padding: 6px 12px; border: 1px solid var(--c-border); background: transparent; color: var(--c-fg);
+  padding: 6px 12px; border: 1px solid var(--c-control); background: transparent; color: var(--c-fg);
 }
 button:disabled { opacity: .5; cursor: default; }
 button.primary { background: var(--c-primary); color: var(--c-primary-fg); border-color: var(--c-primary); }
@@ -100,7 +104,7 @@ button:focus-visible, textarea:focus-visible { outline: 2px solid var(--ring, va
 .chat { display: flex; gap: 6px; align-items: flex-start; flex-wrap: wrap; border-top: 1px solid var(--c-border); padding-top: 8px; }
 .chat-input {
   flex: 1 1 200px; min-height: 30px; resize: vertical; font: inherit; color: var(--c-fg);
-  background: var(--input, transparent); border: 1px solid var(--c-border); border-radius: calc(var(--c-radius) - 2px); padding: 5px 8px;
+  background: var(--input, transparent); border: 1px solid var(--c-control); border-radius: calc(var(--c-radius) - 2px); padding: 5px 8px;
 }
 .chat-note { font-size: 11px; color: var(--c-muted); align-self: center; }
 .chat-note:empty { display: none; }

@@ -132,8 +132,8 @@ prefix) shows an agent's request for an approval token, writing nothing, with a 
 while it waits on the human (its panel shows the request with everything asked checked, and the
 human approves, narrows or denies it there, as with a schedule); `show_signoff` (`id`, a run UUID or unique prefix) shows a
 run on a sign-off step and the ask it waits on (ordinary or required sign-off, or `parked_signoff`),
-writing nothing, with a signed `embedURL` while it waits on that ask and no secrets (its panel
-shows the ask; Approve sign-off and a separate Reply there each take the account password, and name
+writing nothing, with a signed `embedURL` while it waits on that ask (its panel
+shows the ask, and masked fields for any secrets it asks for; Approve sign-off and a separate Reply there each take the account password, and name
 the exact ask shown); `resources/list` and
 `resources/read` serve that one app as a self-contained HTML document
 (`mimeType: "text/html;profile=mcp-app"`), with `_meta.ui.csp` naming no domains. An unknown URI
@@ -164,7 +164,8 @@ for itself or for another agent: show the card and leave the decision to the hum
 `agentTokenURL` (`/agent-tokens#token-<id>`). `show_signoff`'s `embedURL` is different: it only shows the ask. Approving a
 sign-off or replying to it there takes the account password, so an agent holding the result can
 never sign off its own work; a decision applies only to the very ask the panel showed (a re-ask, even
-in the same words, needs a fresh look), and a run waiting on secrets is answered on its page
+in the same words, needs a fresh look). The human gives any secrets the ask wants in that panel too,
+never in the chat; a run still waiting on secrets of another ask is answered on its page
 (`signoffURL`, `/workflow-runs/<id>`). When
 `PUBLIC_URL` is not configured, no `embedURL` is returned and approval requires opening
 `approvalURL` (or a schedule's `scheduleURL`) in a signed-in browser; undo, sign-off and answering asks otherwise require a signed-in

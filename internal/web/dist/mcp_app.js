@@ -645,6 +645,9 @@ WHERE t.id = '$ID' LIMIT 1`;
     const st = str(s.status);
     return t.ask > 0 && str(s.ask_event_id) === String(t.ask) && (st === "waiting" || st === "parked_signoff");
   }
+  function secretsPending(s) {
+    return Number(s.secrets_pending ?? 0) || 0;
+  }
   function signoffKind(d) {
     if (str(d.runtime) === "container" || str(d.status) === "parked_signoff")
       return "parked";
@@ -973,9 +976,9 @@ WHERE t.id = '$ID' LIMIT 1`;
   function syncEmbed(slot, t, allowEmbed = true) {
     let framed = false;
     if (compactMode) {
-      framed = allowEmbed && !!t && !state.deferred && !!state.status && isPendingTarget() && (t.kind === "proposal" || t.kind === "schedule" || t.kind === "agent_token" && state.unfamiliar.length === 0 || t.kind === "signoff" && str(state.status.secrets_pending) === "0");
+      framed = allowEmbed && !!t && !state.deferred && !!state.status && isPendingTarget() && (t.kind === "proposal" || t.kind === "schedule" || t.kind === "agent_token" && state.unfamiliar.length === 0 || t.kind === "signoff");
     } else {
-      framed = t?.kind === "proposal" || t?.kind === "schedule" && !(state.status && !scheduleNeedsApproval(state.status)) || t?.kind === "agent_token" && str(state.status?.effective_status) === "pending" && state.unfamiliar.length === 0 || t?.kind === "signoff" && !!state.status && signoffWaits(t, state.status) && str(state.status.secrets_pending) === "0";
+      framed = t?.kind === "proposal" || t?.kind === "schedule" && !(state.status && !scheduleNeedsApproval(state.status)) || t?.kind === "agent_token" && str(state.status?.effective_status) === "pending" && state.unfamiliar.length === 0 || t?.kind === "signoff" && !!state.status && signoffWaits(t, state.status);
     }
     const baseURL = t && framed && EMBED_ORIGIN && safeOrigin(t.url) === EMBED_ORIGIN ? t.embedUrl : "";
     const wantURL = baseURL ? (() => {
@@ -1050,7 +1053,7 @@ WHERE t.id = '$ID' LIMIT 1`;
     }
     if (t.kind === "signoff") {
       if (signoffWaits(t, s))
-        return [str(s.secrets_pending) !== "0" ? "Waiting on you · it also asks for secrets" : "Waiting on your sign-off", "warn"];
+        return [secretsPending(s) ? "Waiting on you · it also asks for secrets" : "Waiting on your sign-off", "warn"];
       const st = str(s.status);
       if ((st === "waiting" || st === "parked_signoff") && str(s.ask_event_id))
         return ["It asked again · show it again", "info"];
@@ -1226,8 +1229,6 @@ WHERE t.id = '$ID' LIMIT 1`;
       const t = state.target;
       if (state.status && !signoffWaits(t, state.status))
         return checked + "This card was for one ask; it no longer waits on it. See where the run is in Intelligence.";
-      if (state.status && str(state.status.secrets_pending) !== "0")
-        return checked + "It also asks for secrets: answer it on its page in Intelligence.";
       if (embedState === "ready")
         return checked + "Only you can sign off or reply, with your Intelligence password in the panel below; this chat and the agent cannot.";
       return checked + "Sign off in Intelligence; this card cannot sign off.";
@@ -1381,8 +1382,9 @@ WHERE t.id = '$ID' LIMIT 1`;
         risks.push({ danger: false, text: str(d.updated_by) && str(d.updated_by) !== str(d.created_by) ? "Edited by " + str(d.updated_by) + ": review the updated schedule before approving." : "Edited: this schedule changed while open; review it again before approving." });
       }
     } else if (t.kind === "signoff") {
-      if (str(s.secrets_pending) !== "0") {
-        risks.push({ danger: true, text: "Secrets: open in Intelligence so secrets are not dismissed." });
+      const n = secretsPending(s);
+      if (n) {
+        risks.push(t.embedUrl ? { danger: false, text: "Also asks for " + (n === 1 ? "a secret" : n + " secrets") + "." } : { danger: true, text: "Secrets: open in Intelligence so secrets are not dismissed." });
       }
       const review = parseJsonVal(s.review ?? d.review);
       if (isObj(review)) {
@@ -2232,8 +2234,9 @@ WHERE t.id = '$ID' LIMIT 1`;
       }
       if (signoffKind(d) !== "ordinary")
         field(card, "Approval", "Only Approve sign-off moves the run past this step; a reply never does");
-      if (waits && str(s.secrets_pending) !== "0") {
-        card.append(el("p", "error", "It also asks for secrets, so it is answered on its page in Intelligence: an answer here would dismiss them."));
+      const n = waits ? secretsPending(s) : 0;
+      if (n) {
+        card.append(el("p", "note", "It also asks for " + (n === 1 ? "a secret" : n + " secrets") + ": give " + (n === 1 ? "it" : "them") + (t.embedUrl ? " in Intelligence's panel below, never in the chat." : " on its page in Intelligence, never in the chat.")));
       }
     } else if (t?.kind === "ask") {
       const waits = str(s.status) === "waiting" || str(s.status) === "parked_signoff";

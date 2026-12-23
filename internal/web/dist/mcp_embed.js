@@ -115,12 +115,32 @@
       return;
     }
     if (rootEl.dataset.kind === "signoff") {
-      for (const id of ["approve-form", "reply-form"]) {
+      for (const id of ["approve-form", "reply-form", "decide-form"]) {
         document.getElementById(id)?.addEventListener("submit", (ev) => {
           guardNativeSubmit(ev);
         });
       }
       document.querySelector("details.reply-instead")?.addEventListener("toggle", () => reportHeight());
+      document.querySelectorAll("[data-toggle-secret]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const field = document.getElementById(btn.dataset.toggleSecret ?? "");
+          const show = btn.textContent === "Show";
+          if (field instanceof HTMLInputElement)
+            field.type = show ? "text" : "password";
+          else
+            field?.classList.toggle("masked", !show);
+          btn.textContent = show ? "Hide" : "Show";
+          btn.setAttribute("aria-label", (btn.getAttribute("aria-label") ?? "").replace(/^(Show|Hide)/, btn.textContent));
+        });
+      });
+      const without = document.getElementById("without-secrets");
+      const syncFields = () => {
+        const fields = document.getElementById("secret-fields");
+        if (fields && without)
+          fields.disabled = without.checked;
+      };
+      without?.addEventListener("change", syncFields);
+      syncFields();
       const decidedSignoff = rootEl.dataset.decided ?? "";
       if (decidedSignoff === "approve" || decidedSignoff === "reply") {
         postToParent({ type: "intelligence:embed-decided", runId: rootEl.dataset.runId ?? "", decision: decidedSignoff });

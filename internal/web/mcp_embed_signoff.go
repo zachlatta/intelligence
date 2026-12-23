@@ -25,8 +25,13 @@ import (
 // sign-off and Reply (which never approves), take the account password, typed by the owner into
 // this frame and sent by a native form post that no script reads, and each names the ask it showed
 // (workflow.SignoffAsk.Version, its event id): a re-ask, even in the same words, is refused until
-// the panel shows it. A run that also waits on secrets is left to its page, where they can be given.
-// Wrong passwords are counted by workflow.InlinePasswordFailures.
+// the panel shows it. Wrong passwords are counted by workflow.InlinePasswordFailures.
+//
+// An ask that also asks for secrets shows a masked field for each (form field secret:<request id>).
+// The same post carries them, so the same password, link, origin and lockout checks guard them, and
+// the workflow engine seals them as the run's page does. Nothing sends a value back: a refused form
+// comes back empty. A slot's name and purpose are the agent's words, so the panel says so, and a slot
+// holding the account password (which an agent could name one to ask for) is refused.
 
 const embedScopeSignoff = "signoff"
 
@@ -70,8 +75,10 @@ type embedSignoffPageData struct {
 	Note, AskedAt               string
 	Status, StatusText          string
 	StatusTone                  string // ok, warn or muted
-	Waiting, Decide             bool   // it waits on its ask; the panel may decide it (no secrets)
-	Secrets                     []string
+	Waiting, Decide             bool   // it waits on its ask; the panel may decide it
+	PendingSecrets              []string
+	Secrets                     []workflow.SignoffSecret
+	SecretsConfigured           bool
 	Review                      *workflow.SignoffReview
 }
 
@@ -165,9 +172,10 @@ func (a *app) embedSignoffPage(w http.ResponseWriter, r *http.Request) {
 			data.Note, data.AskedAt = s.Note, embedTime(&s.AskedAt)
 			data.Status = s.Status
 			data.StatusText, data.StatusTone = signoffStatusText(s)
-			data.Waiting, data.Secrets, data.Review = s.Waiting, s.PendingSecrets, s.Review
+			data.Waiting, data.PendingSecrets, data.Secrets, data.Review = s.Waiting, s.PendingSecrets, s.Secrets, s.Review
+			data.SecretsConfigured = a.cfg.SecretBox != nil
 			data.Version = s.Version()
-			data.Decide = s.Waiting && len(s.PendingSecrets) == 0
+			data.Decide = s.Decidable()
 			if data.Decide {
 				data.Token = tok
 			}
@@ -190,7 +198,13 @@ func signoffEmbedError(code string) string {
 	case "changed":
 		return "This ask changed since you read it: it was answered elsewhere, the run moved, or it asked again. Here it is as it is now."
 	case "secrets":
-		return "This run also asks for secrets. Give them, or reply without them, on its page in Intelligence."
+		return "Nothing was sent. Fill in every secret, or choose to answer without them. Values are not kept, so type them again."
+	case "secret_in_text":
+		return "Nothing was sent: a secret’s value was also in your note. Values are not kept, so type them again."
+	case "password_as_secret":
+		return "Nothing was sent: a secret field held your Intelligence password, which the agent must never get."
+	case "elsewhere":
+		return "This run waits on secrets from another ask too. Answer it on its page in Intelligence."
 	case "refused":
 		return "Could not record that. A reply needs text; or open the run in Intelligence."
 	}
@@ -212,7 +226,8 @@ func askOfVersion(run, version string) int64 {
 
 // embedFormDecideSignoff: POST /embed/form/signoffs/{run}/approve or /reply, a native form post
 // from the panel with the presigned token, the version (ask) shown, the owner's password and text
-// (an optional note with an approval; the reply itself), answered with a 303 back to the panel.
+// (an optional note with an approval; the reply itself) and, for an ask for secrets, a secret:<id>
+// for each or withoutSecrets=1, answered with a 303 back to the panel.
 // There is deliberately no JSON route: no script handles the password.
 func (a *app) embedFormDecideSignoff(action string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -281,8 +296,17 @@ func (a *app) embedFormDecideSignoff(action string) http.HandlerFunc {
 			back("err", "bad_password")
 			return
 		}
+		d := workflow.SignoffDecision{Version: version, Action: action, Text: r.PostForm.Get("text"), WithoutSecrets: r.PostForm.Get("withoutSecrets") == "1"}
+		for _, s := range embedFormSecrets(r) {
+			if strings.Contains(s.Value, password) {
+				record("refused", "the account password was given as a secret")
+				back("err", "password_as_secret")
+				return
+			}
+			d.Secrets = append(d.Secrets, workflow.SecretSubmission{ID: s.Name, Value: s.Value})
+		}
 		// The decision records its own audit row in its transaction; only refusals are recorded here.
-		err = a.wf.DecideSignoffInline(ctx, v.acct.ID, id, version, action, r.PostForm.Get("text"), since)
+		err = a.wf.DecideSignoffInline(ctx, v.acct.ID, v.acct.Username, id, d, since)
 		var refusal *workflow.Refusal
 		switch {
 		case err == nil:
@@ -296,7 +320,13 @@ func (a *app) embedFormDecideSignoff(action string) http.HandlerFunc {
 		case errors.Is(err, workflow.ErrSignoffNeedsSecrets):
 			record("refused", err.Error())
 			back("err", "secrets")
-		case errors.Is(err, workflow.ErrNotFound), errors.As(err, &refusal):
+		case errors.Is(err, workflow.ErrSecretInText):
+			record("refused", err.Error())
+			back("err", "secret_in_text")
+		case errors.Is(err, workflow.ErrSignoffSecretsElsewhere):
+			record("refused", err.Error())
+			back("err", "elsewhere")
+		case errors.Is(err, workflow.ErrNotFound), errors.Is(err, workflow.ErrSecretsNotConfigured), errors.As(err, &refusal):
 			record("refused", err.Error())
 			back("err", "refused")
 		default:

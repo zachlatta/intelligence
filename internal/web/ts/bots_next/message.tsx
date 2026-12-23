@@ -4,7 +4,7 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import type { BotStreamCard, BotStreamMessage, BotStreamPost, BotStreamStart, BotStreamStep, BotStreamTurn } from "../api/types.gen";
 import { elapsed } from "../bots/logic";
-import { mountMCPAppCard } from "../bots/mcp_host";
+import { mountMCPAppCard, type MountedMCPApp } from "../bots/mcp_host";
 import { showFiles } from "./attachments";
 import { startText, type ChatItem, type FoldItem, type OutMessage } from "./chatstate";
 import { patchHTML } from "./html";
@@ -49,26 +49,31 @@ function addCopyButtons(root: HTMLElement): void {
   }
 }
 
-/** McpApp is one MCP App card: mounted once, so its frame is never loaded again while it shows. */
+/** McpApp is one MCP App card: mounted once, so its frame is never loaded again while it shows. The card sent again updates it in place. */
 const McpApp = memo(function McpApp({ card, send }: { card: BotStreamCard; send: (text: string) => Promise<void> }): ReactNode {
   const engine = useEngine();
   const ref = useRef<HTMLDivElement>(null);
   const sendRef = useRef(send);
   sendRef.current = send;
   const cardRef = useRef(card);
+  cardRef.current = card;
+  const appRef = useRef<MountedMCPApp | null>(null);
   useLayoutEffect(() => {
     const app = mountMCPAppCard(cardRef.current, {
       sendMessage: (text) => sendRef.current(text),
       onDecision: (outcome, key) => { engine.haptics.once(key, outcome); },
     });
+    appRef.current = app;
     ref.current?.append(app.element);
     return () => {
+      appRef.current = null;
       app.destroy();
       app.element.remove();
     };
   }, [engine]);
+  useLayoutEffect(() => appRef.current?.update(card), [card]);
   return <div ref={ref} />;
-}, (a, b) => a.card.id === b.card.id);
+}, (a, b) => a.card === b.card);
 
 /** Elapsed is how long ago since was, as it goes on. */
 function Elapsed({ since }: { since: string }): ReactNode {
