@@ -417,6 +417,9 @@ func TestBackgroundWorkReachesTheOwnerAsAPostWithAReason(t *testing.T) {
 	if u.Post != PostPosted {
 		t.Fatalf("urgent = %+v", u)
 	}
+	if c := f.count(`SELECT count(*) FROM notification_events e JOIN bot_owner_posts p ON p.message_id = e.message_id WHERE p.id = $1 AND e.id = $2`, n.PostID, n.EventID); c != 1 {
+		t.Error("the notice does not know its post")
+	}
 	var reason, url string
 	var msg, asked int64
 	var about []int64

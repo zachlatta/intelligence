@@ -272,3 +272,47 @@ func TestEmergencyGuidanceOnlyInPermittedBotPrompt(t *testing.T) {
 		})
 	}
 }
+
+// A notice knows the message to read for it: the post in the main chat that shows it, or whatever its
+// turn posts after it.
+func TestANoticeIsLinkedToItsMessage(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	f.bot(f.ann, "caretaker")
+	m, err := f.s.PostMessage(f.ctx, f.ann, owner, "caretaker", "", "Watch the front door.")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.StartTurn(f.ctx, f.ann, m.TurnID, "host-1", "ag-1"); err != nil {
+		t.Fatal(err)
+	}
+	n, err := f.s.Notify(f.ctx, f.ann, "host-1", m.TurnID, Notice{Title: "Door open", Urgency: UrgencyUrgent})
+	if err != nil || !n.Notified {
+		t.Fatalf("notice = %+v (%v)", n, err)
+	}
+	read := func() bool {
+		t.Helper()
+		return f.count(`SELECT count(*) FROM notification_event_reads WHERE event_id = $1`, n.EventID) == 1
+	}
+	if got := f.count(`SELECT count(*) FROM notification_events WHERE id = $1 AND turn_id = $2::uuid AND message_id = 0`, n.EventID, m.TurnID); got != 1 {
+		t.Fatal("the notice does not know its turn")
+	}
+	f.clock.t = f.clock.t.Add(time.Minute)
+	if _, err := f.s.MarkRead(f.ctx, f.ann, "caretaker"); err != nil {
+		t.Fatal(err)
+	}
+	if read() {
+		t.Error("read before the turn said anything")
+	}
+	f.clock.t = f.clock.t.Add(time.Minute)
+	f.says(m.TurnID, "The front door is open.")
+	if read() {
+		t.Error("read with its message unread")
+	}
+	if _, err := f.s.MarkRead(f.ctx, f.ann, "caretaker"); err != nil {
+		t.Fatal(err)
+	}
+	if !read() {
+		t.Error("unread with its message read")
+	}
+}

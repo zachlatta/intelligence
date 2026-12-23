@@ -38,6 +38,10 @@ type NotificationEvent struct {
 	// Actions are the notice's buttons (notification_events.actions), as on a Web Push Message.
 	Actions   []Action  `json:"actions,omitempty"`
 	CreatedAt time.Time `json:"createdAt"`
+	// TurnID is the bot turn that sends the notice while it runs, MessageID the bot message it is about:
+	// the notice counts as read once that message is (the notification_event_reads view).
+	TurnID    string `json:"-"`
+	MessageID int64  `json:"-"`
 }
 
 func normalizeUrgencyAndLevel(u, level string) (string, string) {
@@ -78,8 +82,8 @@ func RecordEvent(ctx context.Context, q RowQuerier, accountID int64, ev Notifica
 	var ignored string
 	err := q.QueryRow(ctx, `WITH ins AS (
 		INSERT INTO notification_events
-			(account_id, kind, conversation_id, conversation_title, title, body, url, tag, urgency, alert_level, created_at, actions)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $13)
+			(account_id, kind, conversation_id, conversation_title, title, body, url, tag, urgency, alert_level, created_at, actions, turn_id, message_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $13, nullif($14, '')::uuid, $15)
 		RETURNING id
 	)
 	SELECT ins.id, pg_notify('fleet', $12)::text FROM ins`,
@@ -96,6 +100,8 @@ func RecordEvent(ctx context.Context, q RowQuerier, accountID int64, ev Notifica
 		createdAt,
 		fleet.NotificationsTopic(accountID),
 		actions,
+		ev.TurnID,
+		ev.MessageID,
 	).Scan(&id, &ignored)
 	return id, err
 }

@@ -425,13 +425,13 @@ func TestNotificationStreamEmergencyReadSyncAndUnreadReplay(t *testing.T) {
 		t.Fatalf("after MarkRead: event = %q, want conversation_read", readFrame.Event)
 	}
 	var readPayload struct {
-		ConversationID string    `json:"conversationId"`
-		ReadAt         time.Time `json:"readAt"`
+		ConversationID string  `json:"conversationId"`
+		EventIDs       []int64 `json:"eventIds"`
 	}
 	if err := json.Unmarshal([]byte(readFrame.Data), &readPayload); err != nil {
 		t.Fatal(err)
 	}
-	if readPayload.ConversationID != "bot-"+betaID || readPayload.ReadAt.IsZero() {
+	if readPayload.ConversationID != "bot-"+betaID || len(readPayload.EventIDs) != 1 || strconv.FormatInt(readPayload.EventIDs[0], 10) != frame2.ID {
 		t.Fatalf("conversation_read payload = %+v", readPayload)
 	}
 	cancelStream()

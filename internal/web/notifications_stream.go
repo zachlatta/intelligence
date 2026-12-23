@@ -4,15 +4,25 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/zachlatta/intelligence/internal/fleet"
 	"github.com/zachlatta/intelligence/internal/webpush"
 )
 
 const notificationReplayLimit = 50
+
+// unreadReplayLimit is how many waiting notices an updated app gets back, the newest ones. Android
+// shows at most 50 notifications of one app (25 on Android 11) and refuses any after that.
+const unreadReplayLimit = 30
+
+// notificationReadWindow is how old a notice may be for its read state or its replay to be sent.
+const notificationReadWindow = 7 * 24 * time.Hour
 
 // notificationStream is GET /api/notifications/stream.
 // Streams live per-account notification_events over Server-Sent Events for native clients
@@ -98,49 +108,37 @@ func (a *app) notificationStream(v viewer) http.HandlerFunc {
 			return
 		}
 
-		sentReadAt := map[string]time.Time{}
-		readCutoff := a.cfg.Now().Add(-7 * 24 * time.Hour)
+		// Each notice read on any device is sent once: all of the past week's on connecting, so a phone
+		// that was offline does not sound for one, then each as it is read.
+		sentReads := []int64{}
 		flushReads := func() error {
-			rows, err := v.pool.Query(ctx, `SELECT 'bot-' || bot_id::text, updated_at
-				FROM bot_reads
-				WHERE updated_at >= $1
-				ORDER BY updated_at ASC`, readCutoff)
+			rows, err := v.pool.Query(ctx, `SELECT conversation_id, array_agg(event_id ORDER BY event_id)
+				FROM notification_event_reads
+				WHERE created_at >= $1 AND event_id <> ALL ($2::bigint[])
+				GROUP BY conversation_id
+				ORDER BY min(event_id)`, a.cfg.Now().Add(-notificationReadWindow), sentReads)
 			if err != nil {
 				return err
 			}
-			defer rows.Close()
 			type readEvt struct {
-				ConversationID string    `json:"conversationId"`
-				ReadAt         time.Time `json:"readAt"`
+				ConversationID string  `json:"conversationId"`
+				EventIDs       []int64 `json:"eventIds"`
 			}
-			var updates []readEvt
-			for rows.Next() {
-				var u readEvt
-				if err := rows.Scan(&u.ConversationID, &u.ReadAt); err != nil {
-					return err
-				}
-				if prev, ok := sentReadAt[u.ConversationID]; ok && !u.ReadAt.After(prev) {
-					continue
-				}
-				updates = append(updates, u)
-			}
-			if err := rows.Err(); err != nil {
+			updates, err := pgx.CollectRows(rows, pgx.RowToStructByPos[readEvt])
+			if err != nil {
 				return err
 			}
 			for _, u := range updates {
 				if err := writeSSE(w, flusher, "conversation_read", "", u); err != nil {
 					return err
 				}
-				sentReadAt[u.ConversationID] = u.ReadAt
-				if u.ReadAt.After(readCutoff) {
-					readCutoff = u.ReadAt
-				}
+				sentReads = append(sentReads, u.EventIDs...)
 			}
 			return nil
 		}
 
 		flushUnreadReplay := func(upToID int64) error {
-			since := a.cfg.Now().Add(-7 * 24 * time.Hour)
+			since := a.cfg.Now().Add(-notificationReadWindow)
 			rows, err := v.pool.Query(ctx, `SELECT id, kind, conversation_id, conversation_title, title, body, url, tag, urgency, alert_level, created_at, actions
 				FROM (
 					SELECT DISTINCT ON (ev.conversation_id, ev.urgency, ev.alert_level)
@@ -156,21 +154,29 @@ func (a *app) notificationStream(v viewer) http.HandlerFunc {
 							  AND b.deleted_at IS NULL
 						 )
 						 AND NOT EXISTS (
-							SELECT 1 FROM bot_reads br
-							WHERE 'bot-' || br.bot_id::text = ev.conversation_id
-							  AND br.updated_at >= ev.created_at
+							SELECT 1 FROM notification_event_reads rd
+							WHERE rd.event_id = ev.id
 						 ))
 						OR (ev.kind = 'workflow_ask'
 						 AND EXISTS (
 							SELECT 1 FROM workflow_runs wr
+							JOIN workflow_run_wait_status ws ON ws.run_id = wr.id
 							WHERE 'workflow-' || wr.id::text = ev.conversation_id
-							  AND wr.status = 'waiting'
+							  AND wr.status IN ('waiting', 'parked_signoff')
+							  AND ws.needs_owner
+						 ))
+						OR (ev.kind = 'workflow_failed'
+						 AND EXISTS (
+							SELECT 1 FROM workflow_runs wr
+							WHERE 'workflow-' || wr.id::text = ev.conversation_id
+							  AND wr.status = 'failed'
+							  AND NOT EXISTS (SELECT 1 FROM workflow_runs again WHERE again.retried_from_run_id = wr.id)
 						 ))
 					  )
 					ORDER BY ev.conversation_id, ev.urgency, ev.alert_level, ev.id DESC
 				) latest
-				ORDER BY id ASC
-				LIMIT 30`, upToID, since)
+				ORDER BY id DESC
+				LIMIT $3`, upToID, since, unreadReplayLimit)
 			if err != nil {
 				return err
 			}
@@ -186,6 +192,7 @@ func (a *app) notificationStream(v viewer) http.HandlerFunc {
 			if err := rows.Err(); err != nil {
 				return err
 			}
+			slices.Reverse(events) // oldest first, so the newest is on top in the shade
 			for _, ev := range events {
 				if err := writeSSE(w, flusher, "unread_replay", "", ev); err != nil {
 					return err

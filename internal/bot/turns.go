@@ -514,6 +514,7 @@ func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, 
 				return nil
 			}
 		}
+		postMsgID := msgID // the turn's own message comes when it ends
 		if msgID == 0 {
 			msgID = turnMessageIDTx(ctx, tx, t.ID)
 		}
@@ -542,7 +543,7 @@ func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, 
 		id, err := webpush.RecordEvent(ctx, tx, account, webpush.NotificationEvent{
 			Kind: "bot_alert", ConversationID: "bot-" + b.ID, ConversationTitle: b.Name,
 			Title: formattedTitle, Body: formattedBody, URL: noticeURL, Tag: "bot-" + b.ID,
-			Urgency: eventUrgency, AlertLevel: alertLevel, CreatedAt: now,
+			Urgency: eventUrgency, AlertLevel: alertLevel, CreatedAt: now, TurnID: t.ID, MessageID: postMsgID,
 		})
 		if err != nil {
 			return err

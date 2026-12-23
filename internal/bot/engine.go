@@ -506,7 +506,7 @@ func noticeMessageTx(ctx context.Context, tx pgx.Tx, b Bot, thread string, msgID
 		alertLevel = webpush.AlertLevelEmergency
 	}
 	if _, err := webpush.RecordEvent(ctx, tx, b.Account, webpush.NotificationEvent{Kind: kind, ConversationID: "bot-" + b.ID,
-		ConversationTitle: b.Name, Title: title, Body: body, URL: url, Tag: "bot-" + b.ID, Urgency: eventUrgency, AlertLevel: alertLevel, CreatedAt: now}); err != nil {
+		ConversationTitle: b.Name, Title: title, Body: body, URL: url, Tag: "bot-" + b.ID, Urgency: eventUrgency, AlertLevel: alertLevel, CreatedAt: now, MessageID: msgID}); err != nil {
 		return nil, err
 	}
 	return &pending{account: b.Account, msg: webpush.Message{Title: title, Body: body, URL: url, Tag: "bot-" + b.ID,

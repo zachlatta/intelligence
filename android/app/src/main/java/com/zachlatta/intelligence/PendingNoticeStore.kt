@@ -109,30 +109,7 @@ class PendingNoticeStore(private val kv: KeyValueStore) {
     }
 
     @Synchronized
-    fun removeByConversation(
-        conversationId: String,
-        upToCreatedAtMs: Long? = null,
-        includeEmergency: Boolean = true,
-    ): List<PendingNotice> {
-        val list = readNotices()
-        val removed = mutableListOf<PendingNotice>()
-        val kept = mutableListOf<PendingNotice>()
-        for (n in list) {
-            val matchesConv = n.isOf(conversationId)
-            val isEmergency = QuietWindow.classify(n.toEvent()) == AlertLevel.EMERGENCY
-            val withinTime = upToCreatedAtMs == null || n.effectiveTimeMs() <= upToCreatedAtMs
-            if (matchesConv && withinTime && (includeEmergency || !isEmergency)) {
-                removed.add(n)
-            } else {
-                kept.add(n)
-            }
-        }
-        if (removed.isNotEmpty()) {
-            writeNotices(kept)
-            clearFingerprintsFor(removed)
-        }
-        return removed
-    }
+    fun removeByConversation(conversationId: String): List<PendingNotice> = removeWhere { it.isOf(conversationId) }
 
     /** Removes what the notification [notificationId] of [conversationId] stood for: one level's notices. */
     @Synchronized
@@ -148,6 +125,11 @@ class PendingNoticeStore(private val kv: KeyValueStore) {
         return removeWhere { it.eventId in ids }
     }
 
+    /** Removes the notices [ids] that were read on another device, except emergencies. */
+    @Synchronized
+    fun removeRead(ids: Set<Long>): List<PendingNotice> =
+        removeWhere { it.eventId in ids && QuietWindow.classify(it.toEvent()) != AlertLevel.EMERGENCY }
+
     private fun removeWhere(gone: (PendingNotice) -> Boolean): List<PendingNotice> {
         val (removed, kept) = readNotices().partition(gone)
         if (removed.isNotEmpty()) {
@@ -157,11 +139,17 @@ class PendingNoticeStore(private val kv: KeyValueStore) {
         return removed
     }
 
+    /**
+     * Whether [event] already sounded: the same event, or for an urgent notice the same words while
+     * the earlier one still waits. Two emergencies with the same words are two emergencies: the server
+     * sends at most one in a turn.
+     */
     @Synchronized
     fun hasAlerted(event: NotificationEvent, level: AlertLevel): Boolean {
         if (event.id > 0L && event.id in readLongList(KEY_ALERTED_IDS)) {
             return true
         }
+        if (level == AlertLevel.EMERGENCY) return false
         val fp = fingerprint(event.conversationId, level, event.title, event.body)
         return fp in readStringList(KEY_ACTIVE_FINGERPRINTS)
     }
@@ -174,6 +162,7 @@ class PendingNoticeStore(private val kv: KeyValueStore) {
             ids.add(event.id)
             writeLongList(KEY_ALERTED_IDS, ids.takeLast(MAX_HISTORY_IDS))
         }
+        if (level == AlertLevel.EMERGENCY) return
         val fp = fingerprint(event.conversationId, level, event.title, event.body)
         val fps = readStringList(KEY_ACTIVE_FINGERPRINTS).toMutableList()
         fps.remove(fp)

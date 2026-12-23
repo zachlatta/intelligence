@@ -80,8 +80,8 @@ class AlertCoordinator(
 ) {
     private val lateBatch = mutableListOf<PendingNotice>()
 
-    /** When each conversation was last read on any device. The server sends these on every connect. */
-    private val readElsewhereAt = mutableMapOf<String, Long>()
+    /** The notices read on any device. The server sends the past week's on every connect. */
+    private val readElsewhere = mutableSetOf<Long>()
 
     @Synchronized
     fun onNotificationEvent(event: NotificationEvent) {
@@ -91,9 +91,7 @@ class AlertCoordinator(
             (now.toEpochMilli() - event.createdAtMs) >= QuietWindow.LATE_DELIVERY_THRESHOLD_MS
 
         // Sent while the phone was offline and read on another device since: nothing left to show.
-        if (level != AlertLevel.EMERGENCY && isLate &&
-            event.createdAtMs <= (readElsewhereAt[event.conversationId] ?: 0L)
-        ) {
+        if (level != AlertLevel.EMERGENCY && event.id in readElsewhere) {
             return
         }
         val zone = zoneProvider()
@@ -377,28 +375,29 @@ class AlertCoordinator(
     }
 
     /**
-     * Called when the server tells the phone that [conversationId] was read on another device at
-     * [readAtMs] (server clock). Clears any pending notices for that conversation created at or
-     * before [readAtMs] and cancels the 8 AM alarm if none remain. Emergency notices stay until they
-     * are opened or swiped away on the phone: a chat left open on a screen reads each message as it
-     * arrives, also when no one is looking.
+     * Called when the server tells the phone that the notices [eventIds] of [conversationId] were read
+     * on another device. Clears those and cancels the 8 AM alarm if none remain; the bot's notices in
+     * chats that were not read stay. Emergency notices stay until they are opened or swiped away on the
+     * phone: a chat left open on a screen reads each message as it arrives, also when no one is looking.
      */
     @Synchronized
-    fun onConversationReadElsewhere(conversationId: String, readAtMs: Long) {
-        if (conversationId.isBlank()) return
-        readElsewhereAt[conversationId] = maxOf(readAtMs, readElsewhereAt[conversationId] ?: 0L)
-        val removed = store.removeByConversation(
-            conversationId = conversationId,
-            upToCreatedAtMs = readAtMs,
-            includeEmergency = false,
-        )
-        lateBatch.removeAll { it.conversationId == conversationId && it.effectiveTimeMs() <= readAtMs }
+    fun onConversationReadElsewhere(conversationId: String, eventIds: Set<Long>) {
+        readElsewhere.addAll(eventIds)
+        lateBatch.removeAll { it.eventId in eventIds }
+        val removed = store.removeRead(eventIds)
         if (removed.isNotEmpty()) {
             store.recordDismissed(removed.map { it.eventId })
             val left = store.allPending().filter { it.conversationId == conversationId }
-                .map { QuietWindow.classify(it.toEvent()) }
-            for (level in AlertLevel.entries - AlertLevel.EMERGENCY - left.toSet()) {
-                cancelId(ConversationNotifier.notificationIdFor(conversationId, level))
+            for ((level, gone) in removed.groupBy { QuietWindow.classify(it.toEvent()) }) {
+                val id = ConversationNotifier.notificationIdFor(conversationId, level)
+                val shown = left.filter { QuietWindow.classify(it.toEvent()) == level }.maxByOrNull { it.eventId }
+                if (shown == null) {
+                    cancelId(id)
+                } else if (gone.any { it.eventId > shown.eventId }) {
+                    // One notification shows a bot's latest notice of a level, and that one is read.
+                    onSilenceTimeout(id)
+                    repostSilently(shown, zoneProvider())
+                }
             }
             silenceSummaries()
         }
@@ -493,7 +492,7 @@ class AlertCoordinator(
 
     /** Drops and cancels every notice of [conversationId]; reports whether there were any. */
     private fun clearConversation(conversationId: String): Boolean {
-        val removed = store.removeByConversation(conversationId, includeEmergency = true)
+        val removed = store.removeByConversation(conversationId)
         store.recordDismissed(removed.map { it.eventId })
         lateBatch.removeAll { it.isOf(conversationId) }
         removed.map { it.conversationId }.distinct().forEach { cancelAllIdsForConversation(it) }

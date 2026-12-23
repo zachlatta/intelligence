@@ -287,7 +287,10 @@ The hierarchy is hosts > workspaces > agents:
 - `notification_events` and `notification_stream_clients`: per-account notification feed streamed
   over Server-Sent Events (`GET /api/notifications/stream`) to native clients such as the minimal
   Kotlin Android app in `android/`, which shows them as standard Android notifications for workflow
-  asks and opens the run in its WebView. An event's `actions` are its
+  asks and opens the run in its WebView. `notification_event_reads` (a view) is the bot notices the
+  account has read on any device: the notice's own message (`message_id`, or what the turn `turn_id`
+  posts after it) is read, not just another chat of the bot. The stream tells phones of them
+  (`conversation_read`), so a notice read elsewhere does not sound there. An event's `actions` are its
   buttons (`{action, title, url}`, `url` a same-origin `/api/` route): a run that failed before any
   agent started carries Retry, which the app POSTs, then opens the new run. While an Android
   SSE client is connected with `suppress_phone_web_push = true` and a fresh heartbeat, Android

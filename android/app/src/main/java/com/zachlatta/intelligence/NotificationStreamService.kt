@@ -285,7 +285,7 @@ class NotificationStreamService : Service() {
                                     "conversation_read" -> {
                                         val readEv = SseParser.parseConversationReadEvent(frame.data)
                                         if (readEv != null) {
-                                            coordinator.onConversationReadElsewhere(readEv.conversationId, readEv.readAtMs)
+                                            coordinator.onConversationReadElsewhere(readEv.conversationId, readEv.eventIds)
                                         }
                                     }
                                     "unread_replay" -> {

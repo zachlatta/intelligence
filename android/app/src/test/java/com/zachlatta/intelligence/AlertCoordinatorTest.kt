@@ -343,13 +343,12 @@ class AlertCoordinatorTest {
         assertEquals(0, swiped.sink.alarmPosts().size)
 
         // Case 3c: Read in chat on another device before 8:00 AM -> NO sound at 8:00 AM.
-        // But a NEW urgent notice arriving AFTER readAt still sounds at 8:00 AM!
+        // But a NEW urgent notice, which that read did not cover, still sounds at 8:00 AM!
         val elsewhere = Harness(initialZone = la, initialLocal = LocalDateTime.of(2026, 12, 24, 2, 0))
         elsewhere.coordinator.onNotificationEvent(elsewhere.urgentEvent(35, conv = "bot-a"))
-        val readAt = ZonedDateTime.of(2026, 12, 24, 3, 0, 0, 0, la).toInstant().toEpochMilli()
-        elsewhere.coordinator.onConversationReadElsewhere("bot-a", readAt)
+        elsewhere.coordinator.onConversationReadElsewhere("bot-a", setOf(35))
         assertNull(elsewhere.scheduler.morningWakeAt)
-        // Now a newer urgent arrives at 4:00 AM (after readAt).
+        // Now a newer urgent arrives at 4:00 AM.
         elsewhere.setLocal(2026, 12, 24, 4, 0)
         elsewhere.coordinator.onNotificationEvent(elsewhere.urgentEvent(36, conv = "bot-a", title = "Scout: New issue"))
         assertNotNull(elsewhere.scheduler.morningWakeAt)
@@ -408,6 +407,63 @@ class AlertCoordinatorTest {
         // Distinct urgent alert -> DOES ring once.
         h.coordinator.onNotificationEvent(ev.copy(id = 52, title = "Scout: Power lost", body = "UPS on battery"))
         assertEquals(2, h.sink.alarmPosts().size)
+    }
+
+    @Test
+    fun aNewEmergencyWithTheSameWordsSoundsAgain() {
+        val h = Harness()
+        val first = h.emergencyEvent(70, title = "Caretaker: Guest cannot get in", body = "Front door")
+        h.coordinator.onNotificationEvent(first)
+        val id = h.sink.alarmPosts().single().id
+        h.coordinator.onSilenceTimeout(id)
+        h.coordinator.onConversationReadElsewhere("bot-1", setOf(70))
+
+        // The same event again is a repeat, also after a restart.
+        h.coordinator = h.newCoordinator()
+        h.coordinator.onNotificationEvent(first)
+        assertEquals(1, h.sink.alarmPosts().size)
+
+        // The same words days later, or a minute later, are another guest at the door.
+        h.now = h.now.plusSeconds(5 * 86_400)
+        h.coordinator.onNotificationEvent(first.copy(id = 71, createdAtMs = h.now.toEpochMilli()))
+        assertEquals(2, h.sink.alarmPosts().size)
+        assertEquals("the second one stops by itself too", h.now.plusMillis(QuietWindow.ALARM_DURATION_MS), h.scheduler.silenceTimers[id])
+        h.now = h.now.plusSeconds(60)
+        h.coordinator.onNotificationEvent(first.copy(id = 72, createdAtMs = h.now.toEpochMilli()))
+        assertEquals(3, h.sink.alarmPosts().size)
+    }
+
+    @Test
+    fun readingOneChatOfABotLeavesItsNoticeInAnotherChat() {
+        val h = night()
+        val urgent = ConversationNotifier.notificationIdFor("bot-id-of-scout", AlertLevel.URGENT)
+        h.coordinator.onNotificationEvent(h.serverEvent(1, "scout"))
+        h.coordinator.onNotificationEvent(h.serverEvent(2, "scout"))
+        h.sink.posts.clear()
+        h.coordinator.onConversationReadElsewhere("bot-id-of-scout", setOf(2))
+
+        // The shade showed the newer notice, which is read: it shows the unread one again, silently.
+        assertFalse(urgent in h.sink.cancelled)
+        assertEquals(listOf("Body 1"), h.sink.posts.map { it.body.substringAfter("— ") })
+        assertEquals(listOf("silent_urgent"), h.sink.posts.map { it.kind })
+        assertNotNull(h.scheduler.morningWakeAt)
+        h.setLocal(2026, 12, 24, 8, 0)
+        h.coordinator.onMorningAlarmFired()
+        assertEquals(1, h.sink.alarmPosts().size)
+
+        h.coordinator.onConversationReadElsewhere("bot-id-of-scout", setOf(1))
+        assertTrue(urgent in h.sink.cancelled)
+        assertTrue(h.store.allPending().isEmpty())
+    }
+
+    @Test
+    fun aReadEventNamesTheNoticesThatWereRead() {
+        assertEquals(
+            ConversationReadEvent("bot-1", setOf(5L, 7L)),
+            SseParser.parseConversationReadEvent("""{"conversationId":"bot-1","eventIds":[5,7]}"""),
+        )
+        assertNull(SseParser.parseConversationReadEvent("""{"conversationId":"bot-1"}"""))
+        assertNull(SseParser.parseConversationReadEvent("""{"conversationId":"","eventIds":[5]}"""))
     }
 
     @Test
@@ -505,7 +561,7 @@ class AlertCoordinatorTest {
         val id = ConversationNotifier.notificationIdFor("bot-id-of-scout", AlertLevel.EMERGENCY)
         assertEquals(listOf(id), h.sink.alarmPosts().map { it.id })
         // A chat open on any screen reads the message at once; no one may be looking.
-        h.coordinator.onConversationReadElsewhere("bot-id-of-scout", h.now.toEpochMilli() + 300)
+        h.coordinator.onConversationReadElsewhere("bot-id-of-scout", setOf(1))
 
         assertFalse("the alarm goes on", id in h.sink.cancelled)
         assertNotNull(h.scheduler.silenceTimers[id])
@@ -587,15 +643,15 @@ class AlertCoordinatorTest {
         val h = Harness(initialLocal = LocalDateTime.of(2026, 12, 24, 15, 0))
         val sent = h.now.minusSeconds(1800).toEpochMilli()
         // On reconnecting, the server first says what was read, then sends what the phone missed.
-        h.coordinator.onConversationReadElsewhere("bot-id-of-scout", sent + 60_000)
+        h.coordinator.onConversationReadElsewhere("bot-id-of-scout", setOf(1, 2, 4))
         h.coordinator.onNotificationEvent(h.serverEvent(1, "scout", createdAtMs = sent))
         h.coordinator.onNotificationEvent(h.serverEvent(2, "scout", urgency = "normal", createdAtMs = sent))
         h.coordinator.flushLateBatch()
         assertTrue(h.sink.posts.isEmpty())
         assertTrue(h.store.allPending().isEmpty())
 
-        // One sent after that read is unread, and an emergency always sounds.
-        h.coordinator.onNotificationEvent(h.serverEvent(3, "scout", createdAtMs = sent + 120_000))
+        // One that was not read sounds, and an emergency always does.
+        h.coordinator.onNotificationEvent(h.serverEvent(3, "scout", createdAtMs = sent))
         h.coordinator.flushLateBatch()
         h.coordinator.onNotificationEvent(h.serverEvent(4, "scout", level = "emergency", createdAtMs = sent))
         assertEquals(2, h.sink.alarmPosts().size)

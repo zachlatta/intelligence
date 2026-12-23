@@ -29,11 +29,13 @@ data class NotificationEvent(
 )
 
 /**
- * Payload of an SSE `conversation_read` event sent when the owner reads a chat on another device.
+ * Payload of an SSE `conversation_read` event, sent when the owner reads notices' messages on another
+ * device, and for all of the past week's on every connect.
  */
 data class ConversationReadEvent(
     val conversationId: String,
-    val readAtMs: Long,
+    /** The [NotificationEvent.id]s of its notices that are read; its other notices are not. */
+    val eventIds: Set<Long>,
 )
 
 /**
@@ -141,9 +143,10 @@ class SseParser {
             return try {
                 val obj = JSONObject(json)
                 val convId = obj.optString("conversationId", "").trim()
-                val readAtMs = parseIsoTimestampMs(obj.optString("readAt", ""))
-                if (convId.isEmpty() || readAtMs <= 0L) return null
-                ConversationReadEvent(conversationId = convId, readAtMs = readAtMs)
+                val arr = obj.optJSONArray("eventIds") ?: return null
+                val ids = (0 until arr.length()).map { arr.optLong(it, 0L) }.filter { it > 0L }.toSet()
+                if (convId.isEmpty() || ids.isEmpty()) return null
+                ConversationReadEvent(conversationId = convId, eventIds = ids)
             } catch (_: Exception) {
                 null
             }
