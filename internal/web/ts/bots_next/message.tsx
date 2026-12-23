@@ -49,8 +49,12 @@ function addCopyButtons(root: HTMLElement): void {
   }
 }
 
-/** McpApp is one MCP App card: mounted once, so its frame is never loaded again while it shows. The card sent again updates it in place. */
-const McpApp = memo(function McpApp({ card, send }: { card: BotStreamCard; send: (text: string) => Promise<void> }): ReactNode {
+/**
+ * McpApp is one MCP App card: mounted once, so its frame is never loaded again while it shows; the card sent again updates it in place. In a
+ * saved copy of the chat (saved) nothing in it can be used, as what it asks may be answered already:
+ * the live chat's card then takes its place, in a frame of its own that knows nothing of the copy's.
+ */
+const McpApp = memo(function McpApp({ card, saved, send }: { card: BotStreamCard; saved: boolean; send: (text: string) => Promise<void> }): ReactNode {
   const engine = useEngine();
   const ref = useRef<HTMLDivElement>(null);
   const sendRef = useRef(send);
@@ -58,22 +62,25 @@ const McpApp = memo(function McpApp({ card, send }: { card: BotStreamCard; send:
   const cardRef = useRef(card);
   cardRef.current = card;
   const appRef = useRef<MountedMCPApp | null>(null);
+  const height = useRef(""); // the frame before's, so its place does not jump
   useLayoutEffect(() => {
     const app = mountMCPAppCard(cardRef.current, {
       sendMessage: (text) => sendRef.current(text),
       onDecision: (outcome, key) => { engine.haptics.once(key, outcome); },
     });
+    app.iframe.style.height = height.current;
     appRef.current = app;
     ref.current?.append(app.element);
     return () => {
+      height.current = app.iframe.style.height;
       appRef.current = null;
       app.destroy();
       app.element.remove();
     };
-  }, [engine]);
+  }, [engine, saved]);
   useLayoutEffect(() => appRef.current?.update(card), [card]);
-  return <div ref={ref} />;
-}, (a, b) => a.card === b.card);
+  return <div ref={ref} inert={saved} data-saved-card={saved || undefined} className={cx(saved && "opacity-60")} />;
+}, (a, b) => a.card === b.card && a.saved === b.saved);
 
 /** Elapsed is how long ago since was, as it goes on. */
 export function Elapsed({ since }: { since: string }): ReactNode {
@@ -165,7 +172,7 @@ function PostFoot({ post, chat }: { post: BotStreamPost; chat: Chat }): ReactNod
 }
 
 /** BotReply is a bot's reply, live (turn) or posted (message). One for another bot (to) shows only what is being done: it will be folded. */
-function BotReply(props: { message: BotStreamMessage | null; turn: BotStreamTurn | null; html: string; doing: string; steps: BotStreamStep[]; startedAt?: string; to?: string; agentUrl: string; send: (text: string) => Promise<void>; chat: Chat; post?: BotStreamPost }): ReactNode {
+function BotReply(props: { message: BotStreamMessage | null; turn: BotStreamTurn | null; html: string; doing: string; steps: BotStreamStep[]; startedAt?: string; to?: string; agentUrl: string; saved: boolean; send: (text: string) => Promise<void>; chat: Chat; post?: BotStreamPost }): ReactNode {
   const [open, setOpen] = useState(false); // steps the reader opened stay open as they change
   const { message, turn, steps, startedAt, to, chat, post } = props;
   const html = to ? "" : props.html;
@@ -178,7 +185,7 @@ function BotReply(props: { message: BotStreamMessage | null; turn: BotStreamTurn
       {post && <PostReason post={post} chat={chat} />}
       {html && <Html html={html} className="text-base" />}
       {post && <PostFoot post={post} chat={chat} />}
-      {message?.cards?.map((c) => c.appUrl && <McpApp key={c.id} card={c} send={props.send} />)}
+      {message?.cards?.map((c) => c.appUrl && <McpApp key={c.id} card={c} saved={props.saved} send={props.send} />)}
       {message?.backupModel && (
         <p className="mt-1.5 text-xs text-muted wrap-anywhere" data-backup>Answered by the backup model {message.backupModel}: {message.backupFor} could not run.</p>
       )}
@@ -313,7 +320,7 @@ export const FoldRow = memo(function FoldRow({ item, open, toggle }: { item: Fol
   );
 }, (a, b) => a.open === b.open && a.toggle === b.toggle && (["key", "who", "about", "count", "failed", "from", "to"] as const).every((k) => a.item[k] === b.item[k]));
 
-export const Row = memo(function Row({ chat, item, highlighted = false, send, retry, retryLabel = "Retry" }: { chat: Chat; item: Exclude<ChatItem, FoldItem>; highlighted?: boolean; send: (text: string) => Promise<void>; retry: (turnId: string) => Promise<boolean>; retryLabel?: string }): ReactNode {
+export const Row = memo(function Row({ chat, item, saved = false, highlighted = false, send, retry, retryLabel = "Retry" }: { chat: Chat; item: Exclude<ChatItem, FoldItem>; saved?: boolean; highlighted?: boolean; send: (text: string) => Promise<void>; retry: (turnId: string) => Promise<boolean>; retryLabel?: string }): ReactNode {
   const role = item.kind === "message" ? item.message.role : item.kind === "out" ? "user" : item.kind === "start" ? "system" : "bot";
   const id = item.kind === "message" ? item.message.id : undefined;
   const turn = item.kind === "message" ? item.message.turnId : item.kind === "out" ? undefined : item.kind === "start" ? item.start.turnId : item.turn.id;
@@ -326,8 +333,8 @@ export const Row = memo(function Row({ chat, item, highlighted = false, send, re
     start={item.kind === "message" ? item.start : undefined} next={item.kind === "message" && item.next} retry={retry} retryLabel={retryLabel} />;
   else if (role === "bot") {
     body = item.kind === "message"
-      ? <BotReply chat={chat} post={item.post} message={item.message} turn={null} html={item.message.html} doing="" steps={item.steps} startedAt={item.startedAt} agentUrl={item.agentUrl} send={send} />
-      : item.kind === "live" && <BotReply chat={chat} message={null} turn={item.turn} html={item.activity?.html ?? ""} doing={item.activity?.doing ?? ""} steps={item.activity?.steps ?? []} to={item.to} agentUrl="" send={send} />;
+      ? <BotReply chat={chat} post={item.post} message={item.message} turn={null} html={item.message.html} doing="" steps={item.steps} startedAt={item.startedAt} agentUrl={item.agentUrl} saved={saved} send={send} />
+      : item.kind === "live" && <BotReply chat={chat} message={null} turn={item.turn} html={item.activity?.html ?? ""} doing={item.activity?.doing ?? ""} steps={item.activity?.steps ?? []} to={item.to} agentUrl="" saved={saved} send={send} />;
   } else if (item.kind === "message") body = <Html html={item.message.html} className="text-center text-[13px] text-muted" />;
   return (
     <article data-key={item.key} data-role={role} data-kind={item.kind} data-message-id={id} data-from={other ? "other" : undefined} data-turn-id={turn || undefined} data-post={item.kind === "message" ? item.post?.reason : undefined} data-post-status={item.kind === "message" ? item.post?.status : undefined} data-highlighted={highlighted || undefined}
@@ -335,7 +342,7 @@ export const Row = memo(function Row({ chat, item, highlighted = false, send, re
       {body}
     </article>
   );
-}, (a, b) => a.chat === b.chat && a.highlighted === b.highlighted && a.send === b.send && a.retry === b.retry && a.retryLabel === b.retryLabel && sameItem(a.item, b.item));
+}, (a, b) => a.chat === b.chat && a.saved === b.saved && a.highlighted === b.highlighted && a.send === b.send && a.retry === b.retry && a.retryLabel === b.retryLabel && sameItem(a.item, b.item));
 
 function sameItem(a: ChatItem, b: ChatItem): boolean {
   if (a.kind === "message" && b.kind === "message") return a.message === b.message && a.agentUrl === b.agentUrl && a.start === b.start && a.next === b.next && a.post === b.post && (a.steps === b.steps || (!a.steps.length && !b.steps.length));

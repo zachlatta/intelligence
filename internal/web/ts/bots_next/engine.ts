@@ -20,7 +20,7 @@ import { sqlLiteral } from "../bots/logic";
 import { openSSEStream } from "../api/sse";
 import { followBotsBadge } from "../lib/navbadges";
 import { clearOfflineData, subscribeOfflineClear } from "../lib/offline_clear";
-import { applyEvent, emptyThread, hasNewer, hasOlder, lastMessageId, openAt, openEnd, openPosts, threadCancelTarget, waitingHere, withCached, withNewer, withOlder, withWindow, type OutMessage, type ThreadState } from "./chatstate";
+import { applyEvent, emptyThread, hasNewer, hasOlder, lastMessageId, openAt, openEnd, openPosts, threadCancelTarget, waitingHere, withNewer, withOlder, withWindow, type OutMessage, type ThreadState } from "./chatstate";
 import { uploadBlob } from "./attachments";
 import { completeBoot } from "./boot";
 import { Haptics } from "./haptics";
@@ -412,9 +412,7 @@ export class Engine {
     // must leave that window so notifications for new messages open the live chat.
     const prev = this.store.get().threads[threadId];
     if (prev?.windowed && (!linked || linked > lastMessageId(prev))) {
-      const cached = this.cache.load()?.threads[threadId];
-      const next = cached ?? emptyThread();
-      this.store.set({ threads: { ...this.store.get().threads, [threadId]: next } });
+      this.store.set({ threads: { ...this.store.get().threads, [threadId]: emptyThread() } });
     }
     this.unread.add(botId);
     const chat: Chat = { botId, threadId, live: { reopen: () => {}, close: () => {} }, opening: null, held: false, catching: true, entry, linked, awayId: 0, shownLink: 0, moved: false, lacksPlace: false };
@@ -438,9 +436,8 @@ export class Engine {
    * until then nothing counts as read (markRead).
    */
   private showCached(chat: Chat): void {
-    const { threads, offlineUpdated } = this.store.get();
-    const cur = threads[chat.threadId];
-    if (cur?.ready || offlineUpdated) return;
+    const cur = this.store.get().threads[chat.threadId];
+    if (cur?.ready) return;
     let t = cur?.updating ? cur : this.cache.loadThread(this.accountId, chat.botId, chat.threadId);
     if (!t) return;
     if (chat.linked && t.messages.some((m) => m.id === chat.linked)) {
@@ -450,8 +447,14 @@ export class Engine {
     const place = this.places.get(chat.threadId);
     const id = place.end ? 0 : (place.id ?? 0);
     chat.lacksPlace = id > 0 && !t.messages.some((m) => m.id === id);
+    this.showCopy(chat, t);
+  }
+
+  /** showCopy shows the saved copy t until the stream, opened after this, is ready. */
+  private showCopy(chat: Chat, t: ThreadState): void {
+    chat.catching = true;
     chat.opening = { ...emptyThread(), open: t.open };
-    this.store.set({ threads: { ...threads, [chat.threadId]: t } });
+    this.store.set({ threads: { ...this.store.get().threads, [chat.threadId]: t } });
   }
 
   private streamURL(botId: string, threadId: string): string {
@@ -499,8 +502,6 @@ export class Engine {
         if (this.accountId && next.ready && !next.windowed) this.cache.scheduleThread(this.accountId, botId, threadId, next);
         return;
       }
-      const copy = this.store.get().threads[threadId];
-      if (copy?.updating) next = withCached(next, copy);
       const reach = this.openingAt(chat, next);
       const first = next.messages[0]?.id ?? 0;
       const last = lastMessageId(next);
@@ -611,21 +612,19 @@ export class Engine {
   jumpToLatest(botId: string, threadId: string, forSend = false): void {
     const t = this.threadOf(threadId);
     if (!t.windowed || this.chat?.threadId !== threadId || this.chat.botId !== botId) return;
-    const cached = this.cache.load()?.threads[threadId];
+    const cached = this.cache.loadThread(this.accountId, botId, threadId);
+    if (cached) {
+      this.showCopy(this.chat, { ...cached, open: openEnd(t).open });
+      this.resumeFrom = 0;
+      this.chat.live.reopen();
+      return;
+    }
     if (this.isOffline()) {
-      if (cached && cached.messages.length > 0) {
-        this.publish(threadId, { ...cached, ready: true, windowed: false, windowHasNew: false, open: openEnd(t).open });
-      } else if (forSend) {
+      if (forSend) {
         this.publish(threadId, openEnd({ ...t, windowed: false, windowHasNew: false, newer: "" }));
       } else {
         this.say("Offline: latest messages need a connection.");
       }
-      return;
-    }
-    if (cached && cached.messages.length > 0) {
-      this.publish(threadId, { ...cached, ready: true, windowed: false, windowHasNew: false, open: openEnd(t).open });
-      this.resumeFrom = 0;
-      this.chat.live.reopen();
       return;
     }
     this.chat.replacingTail = true;

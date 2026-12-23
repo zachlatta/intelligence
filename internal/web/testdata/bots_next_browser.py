@@ -2859,6 +2859,112 @@ def instant(browser):
     app.done()
 
 
+def saved_cards(browser):
+    """In a chat shown from its saved copy no approval card and no Stop works until the live chat is here; a card answered meanwhile never does."""
+    chief = main_thread("chief")
+    add(chief, "bot", "bot", "seed", "Two requests wait for you")
+    for reason in ["Open request", "Request answered meanwhile"]:
+        control("sql", q=f"""WITH t AS (INSERT INTO agent_approval_tokens (account_id, requested_host, requested_agent_id, reason, requested_scope, requested_scope_value, requested_actions, requested_ttl_seconds, claim_hash, request_expires_at, created_at)
+                SELECT account_id, 'host-1', 'ag-1', '{reason}', 'all', '', ARRAY['approve'], 3600, 'claim-{reason}', now() + interval '1 hour', now() FROM bot_threads WHERE id = '{chief}' RETURNING *),
+            m AS (SELECT * FROM bot_messages WHERE thread_id = '{chief}' AND body = 'Two requests wait for you')
+            INSERT INTO bot_mcp_app_invocations (account_id, bot_id, thread_id, message_id, server, resource_uri, tool_name, tool_result)
+            SELECT m.account_id, m.bot_id, m.thread_id, m.id, 'intelligence', 'ui://intelligence/review', 'show_agent_token', jsonb_build_object('id', t.id, 'agentTokenURL', '{base}/agent-tokens#token-' || t.id) FROM m, t""")
+    token = lambda reason: sql(f"SELECT id::text, status FROM agent_approval_tokens WHERE reason = '{reason}'")[0]
+    open_id, answered_id = token("Open request")[0], token("Request answered meanwhile")[0]
+    api("POST", "/api/bots/chief/messages", {"text": "Work on the example notes"})
+    turn = control("start", thread=chief)
+    control("tool", turn=turn, text="go test ./...", status="running")
+    turn_status = lambda: sql(f"SELECT status FROM bot_turns WHERE id = '{turn}'")[0][0]
+
+    app = App(browser, f"{ROOT}/chief", **SMALL_PHONE)
+    cards = app.chat.locator("iframe.mcp-app-frame")
+    inside = lambda n: app.chat.frame_locator("iframe.mcp-app-frame").nth(n)
+    approve = lambda n: inside(n).frame_locator("iframe.embed-frame").get_by_role("button", name="Approve")
+    stop = app.chat.get_by_role("button", name="Stop")
+    # live, both can be used: so the copy that is saved has them open, with the turn at work
+    expect(cards).to_have_count(2)
+    here, gone = order = [0, 1]  # in the order they were made
+    for n in order:
+        cards.nth(n).scroll_into_view_if_needed()
+        expect(approve(n)).to_be_visible()
+        check(cards.nth(n).evaluate("f => !f.closest('[inert]')"), "a live card cannot be used")
+    expect(app.chat.locator("[data-live-status]")).to_be_visible()
+
+    asked, held, slow = [], [], [False]
+    app.page.on("request", lambda r: asked.append(f"{r.method} {r.url}") if r.method == "POST" and not re.search(r"/api/(sql|bots/[^/]+/read)$", r.url) else None)
+    app.page.route(re.compile(r"/api/bots/[^/]+/stream\?"), lambda route: held.append(route) if slow[0] else route.continue_())
+    app.page.goto(base + ROOT)
+    app.page.evaluate("window.samePage = true")
+    expect(app.page.locator("[data-hero] a")).to_be_visible()
+    # nor does a turn that a copy says is at work, as none of ours does, bring Stop
+    app.page.evaluate("""([thread, turn]) => {
+        const at = 'bots-next:cache:thread:' + thread, t = JSON.parse(localStorage.getItem(at));
+        localStorage.setItem(at, JSON.stringify({ ...t, turns: [{ id: turn, status: 'running', messageIds: [], startedAt: new Date().toISOString() }],
+            live: { [turn]: { turnId: turn, text: '', html: '', doing: 'Running tests', steps: [] } }, bot: { ...t.bot, activeTurnId: turn, activeTurnStatus: 'running' } }));
+    }""", [chief, turn])
+    slow[0] = True
+    app.page.locator("[data-hero] a").tap()
+    expect(app.chat.locator("[data-status]")).to_have_text("Updating…")
+    expect(cards).to_have_count(2)
+    api("POST", f"/api/agent-tokens/{answered_id}/deny", {"note": "Not now"})
+    asked.clear()
+    for n in order:
+        frame = cards.nth(n)
+        frame.evaluate("f => f.scrollIntoView({ block: 'center' })")
+        inside(n).locator("#app").wait_for()
+        app.page.wait_for_timeout(800)  # what the card asks for is here
+        if n == here:
+            expect(approve(n)).to_be_visible()  # it is drawn, and does nothing
+            shoot(app, "saved-cards-held")
+        check(frame.evaluate("f => Boolean(f.closest('[inert]'))"), "a card of a saved copy can be used")
+        # each place in it, by finger and by mouse, and by keyboard
+        box = frame.bounding_box()
+        spots = [approve(n).bounding_box()] if approve(n).count() else []
+        for x, y in [(s["x"] + s["width"] / 2, s["y"] + s["height"] / 2) for s in spots] + [(box["x"] + box["width"] * i / 6, box["y"] + box["height"] * j / 6) for i in range(1, 6) for j in range(1, 6)]:
+            app.page.touchscreen.tap(x, y)
+            app.page.mouse.click(x, y)
+        for _ in range(12):
+            app.page.keyboard.press("Tab")
+            check(app.page.evaluate("() => document.activeElement?.tagName !== 'IFRAME'"), "the keyboard reaches a card of a saved copy")
+        app.box.evaluate("el => el.blur()")
+    expect(stop).to_have_count(0)
+    expect(app.chat.locator("[data-live-status], [data-live-log]")).to_have_count(0)
+    # only the box works
+    app.box.fill("Written meanwhile")
+    expect(app.chat.get_by_role("button", name="Send")).to_be_enabled()
+    app.box.fill("")
+    app.page.wait_for_timeout(300)
+    expect(app.chat.locator("[data-status]")).to_have_text("Updating…")
+    check(not asked, f"asked from a saved copy: {asked}")
+    check(token("Open request")[1] == "pending" and token("Request answered meanwhile")[1] == "denied" and turn_status() == "running", "something was decided or stopped from a saved copy")
+
+    # live: the open one and Stop work, and the answered one says so with nothing to approve
+    for n in order:
+        app.mark(cards.nth(n), "copy")
+    eventually(lambda: app.page.wait_for_timeout(20) or held, "the stream was asked for")
+    slow[0] = False
+    for route in held:
+        route.continue_()
+    expect(app.chat.locator("[data-updating]")).to_have_count(0)
+    expect(cards).to_have_count(2)
+    for n in order:
+        check(not app.marked(cards.nth(n), "copy") and cards.nth(n).evaluate("f => !f.closest('[inert]')"), "the saved copy's card is still here, or cannot be used")
+    cards.nth(gone).evaluate("f => f.scrollIntoView({ block: 'center' })")
+    expect(inside(gone).locator(".decided-line")).to_contain_text("Denied")
+    app.page.wait_for_timeout(500)
+    check(inside(gone).locator("iframe.embed-frame").count() == 0 and approve(gone).count() == 0 and inside(gone).get_by_role("button", name=re.compile("Approve|Not now")).count() == 0, "an answered card can be answered again")
+    expect(app.chat.locator("[data-live-status]")).to_be_visible()
+    app.chat.locator("[data-live-status]").tap()
+    app.chat.locator("[data-live-stop]").tap()
+    eventually(lambda: turn_status() == "canceled", "Stop works once live")
+    cards.nth(here).evaluate("f => f.scrollIntoView({ block: 'center' })")
+    approve(here).tap()
+    eventually(lambda: token("Open request")[1] == "approved", "the open card works once live")
+    expect(inside(here).locator(".decided-line")).to_contain_text("Approved")
+    check(token("Request answered meanwhile")[1] == "denied", "the answered request changed")
+    app.done()
+
+
 def live(browser):
     """The chat's header says what the bot is doing now; a tap on it shows the steps, with Stop, wherever the chat is scrolled."""
     chief = main_thread("chief")

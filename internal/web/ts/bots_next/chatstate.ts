@@ -23,7 +23,7 @@ interface Posted {
 export interface ThreadState {
   /** ready: the stream has sent what there is; before it, an empty thread may only be loading. */
   ready: boolean;
-  /** updating: messages are this device's saved copy, shown until the stream is ready; nothing else here is known yet. */
+  /** updating: messages are this device's saved copy, shown until the stream is ready; nothing else here is known yet, so no card in them can be used. */
   updating?: boolean;
   messages: BotStreamMessage[]; // by id, each once
   turns: BotStreamTurn[]; // this thread's newest, newest first
@@ -120,18 +120,6 @@ export function openAt(t: ThreadState, id: number, jump: boolean, linked = false
 /** openEnd jumps the chat to the bottom (used when leaving a historical window via Latest or Send). */
 export function openEnd(t: ThreadState): ThreadState {
   return { ...t, open: { id: 0, jump: true, n: t.open.n + 1, toEnd: true } };
-}
-
-/**
- * withCached is t, a thread's newest messages, with those of the copy shown until now that come right
- * before them, so a reader who has scrolled up in it keeps their place. A copy that ends before t
- * begins is dropped: what lies between is not known.
- */
-export function withCached(t: ThreadState, cached: ThreadState): ThreadState {
-  const first = t.messages[0]?.id ?? 0;
-  if (!first || lastMessageId(cached) < first) return t;
-  const before = cached.messages.filter((m) => m.id < first);
-  return before.length ? { ...t, messages: [...before, ...t.messages] } : t;
 }
 
 function withMessage(t: ThreadState, m: BotStreamMessage): ThreadState {

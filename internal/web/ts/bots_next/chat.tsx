@@ -234,12 +234,12 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
             {items.map((item) => (
               <Fragment key={item.key}>
                 {item.key === newAt && <NewLine />}
-                {item.kind !== "fold" ? <Row chat={chat} item={item} highlighted={item.kind === "message" && highlighted === item.message.id} send={sendFromCard} retry={retry} retryLabel={retryLabel} /> : (
+                {item.kind !== "fold" ? <Row chat={chat} item={item} saved={thread.updating === true} highlighted={item.kind === "message" && highlighted === item.message.id} send={sendFromCard} retry={retry} retryLabel={retryLabel} /> : (
                   <>
                     <FoldRow item={item} open={isOpen(item, unfolded)} toggle={toggle} />
                     {isOpen(item, unfolded) && (
                       <>
-                        {item.items.map((i) => i.kind !== "fold" && <Row key={i.key} chat={chat} item={i} highlighted={i.kind === "message" && highlighted === i.message.id} send={sendFromCard} retry={retry} retryLabel={retryLabel} />)}
+                        {item.items.map((i) => i.kind !== "fold" && <Row key={i.key} chat={chat} item={i} saved={thread.updating === true} highlighted={i.kind === "message" && highlighted === i.message.id} send={sendFromCard} retry={retry} retryLabel={retryLabel} />)}
                         <button type="button" onClick={() => toggle(item)} data-fold-close
                           className="tap flex items-center justify-center gap-1.5 self-center rounded-full px-3.5 py-1 text-[13px] font-medium text-fg-2 hover:bg-raised">
                           <span className="inline-flex rotate-180"><Icon name="chevron" size={14} /></span>Fold {item.count === 1 ? "it" : `these ${item.count} messages`}

@@ -113,7 +113,8 @@ function completeMessage(raw: unknown): BotStreamMessage | null {
 /**
  * completeThread is a saved chat made whole. The version that saved it may be older than this script,
  * so nothing in it is trusted to be there. Of its messages it has those after the last one that cannot
- * be shown, so that none is missing between them.
+ * be shown, so that none is missing between them. It is updating: nothing in it is live until its
+ * stream is ready.
  */
 function completeThread(raw: unknown): ThreadState | null {
   const t = record(raw);
@@ -124,7 +125,7 @@ function completeThread(raw: unknown): ThreadState | null {
     if (!m) messages = [];
     else if (m.id > (messages[messages.length - 1]?.id ?? 0)) messages.push(m);
   }
-  return sanitizeThread({ ...emptyThread(), messages, bot: record(t.bot) as unknown as ThreadState["bot"] });
+  return { ...sanitizeThread({ ...emptyThread(), messages, bot: record(t.bot) as unknown as ThreadState["bot"] }), ready: false, updating: true };
 }
 
 const timeFmt = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
@@ -303,7 +304,7 @@ export class OfflineCache {
     const meta = this.readMeta();
     if (meta?.accountId !== accountId || !meta.threads.some((t) => t.threadId === threadId && t.botId === botId)) return null;
     const t = completeThread(this.store.read(THREAD_PREFIX + threadId));
-    return t?.messages.length ? { ...t, ready: false, updating: true } : null;
+    return t?.messages.length ? t : null;
   }
 
   clear(): void {

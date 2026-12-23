@@ -1473,6 +1473,9 @@ body.bots-next-body {
 #bots-next .opacity-0 {
   opacity: 0%;
 }
+#bots-next .opacity-60 {
+  opacity: 60%;
+}
 #bots-next .shadow-md {
   --tw-shadow: var(--shadow-md);
   box-shadow: var(--tw-inset-shadow), var(--tw-inset-ring-shadow), var(--tw-ring-offset-shadow), var(--tw-ring-shadow), var(--tw-shadow);

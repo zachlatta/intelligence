@@ -1,12 +1,12 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
-import type { BotRosterRow, BotStreamActivity, BotStreamMessage, BotStreamState, BotStreamTurn } from "./api/types.gen.ts";
+import type { BotRosterRow, BotStreamActivity, BotStreamCard, BotStreamMessage, BotStreamState, BotStreamTurn } from "./api/types.gen.ts";
 import { ChatPane } from "./bots_next/chat.tsx";
-import { emptyThread, liveStatus, threadStatus, withCached, type ThreadState } from "./bots_next/chatstate.ts";
+import { emptyThread, liveStatus, threadStatus, type ThreadState } from "./bots_next/chatstate.ts";
 import { answerTo, Engine } from "./bots_next/engine.ts";
 import type { KeyValue } from "./bots_next/memory.ts";
-import { OfflineCache } from "./bots_next/offline_cache.ts";
+import { OfflineCache, type OfflineSnapshot } from "./bots_next/offline_cache.ts";
 import { EngineContext } from "./bots_next/ui.tsx";
 import { clearOfflineData } from "./lib/offline_clear.ts";
 import { installDom, type DomEnv } from "./testutil/dom.ts";
@@ -33,17 +33,6 @@ function memory(): KeyValue {
     keys: (prefix) => [...data.keys()].filter((k) => k.startsWith(prefix)),
   };
 }
-
-describe("a saved copy and the chat that replaces it", () => {
-  const ids = (t: ThreadState): number[] => t.messages.map((m) => m.id);
-  test("what comes right before the fresh messages is kept, each once; a copy with a gap after it is not", () => {
-    expect(ids(withCached(thread([4, 5, 6]), thread([2, 3, 4, 5])))).toEqual([2, 3, 4, 5, 6]);
-    const fresh = thread([4, 5]);
-    expect(withCached(fresh, thread([1, 2]))).toBe(fresh);
-    expect(withCached(fresh, thread([4, 5]))).toBe(fresh);
-    expect(ids(withCached(thread([]), thread([1, 2])))).toEqual([]);
-  });
-});
 
 describe("what the header says", () => {
   test("this thread's own turn first, in its latest plain words", () => {
@@ -104,10 +93,10 @@ describe("in a page", () => {
     const cache = new OfflineCache(local);
     cache.saveThread(account, bot, TH, t);
   };
-  const begin = (path = "/bots/chief"): void => {
+  const begin = (path = "/bots/chief", offlineSnapshot?: OfflineSnapshot): void => {
     window.history.replaceState(null, "", path);
     const bots = ["chief", "scout"].map((slug) => ({ id: slug, slug, name: slug, model: "example-model", archived: false, defaultThreadId: `th-${slug}` }) as BotRosterRow);
-    engine = new Engine({ boot: { version: "v", account: "1", roster: { bots }, needs: { items: [], total: 0, recent: 0 }, presets: [], dictation: "", pingMs: 60_000 }, local, session });
+    engine = new Engine({ boot: { version: "v", account: "1", roster: { bots }, needs: { items: [], total: 0, recent: 0 }, presets: [], dictation: "", pingMs: 60_000 }, local, session, offlineSnapshot });
     engine.start();
   };
   const draw = (): HTMLElement => {
@@ -140,7 +129,7 @@ describe("in a page", () => {
     engine.reconnect();
     expect(last().url).toBe(`/api/bots/chief/stream?thread=${TH}`);
     come(last(), [4, 5, 6, 7].map((id) => msg(id)), 6);
-    expect([ids(), shown().updating, shown().ready]).toEqual([[3, 4, 5, 6, 7], undefined, true]);
+    expect([ids(), shown().updating, shown().ready]).toEqual([[4, 5, 6, 7], undefined, true]); // nothing of the copy is left
     expect([shown().open.id, shown().open.jump]).toEqual([6, true]);
     // from here on it resumes
     engine.reconnect();
@@ -186,7 +175,7 @@ describe("in a page", () => {
     save(thread([3, 4, 5]));
     begin();
     engine.placed(TH, { end: false, key: "m-4", top: 0, id: 4 }, true);
-    come(last(), [5, 6].map((id) => msg(id)), 6);
+    come(last(), [3, 4, 5, 6].map((id) => msg(id)), 6);
     expect(ids()).toEqual([3, 4, 5, 6]);
     expect([shown().open.id, shown().open.jump]).toEqual([6, false]);
   });
@@ -201,7 +190,7 @@ describe("in a page", () => {
     flushSync(() => el.querySelector("form")?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
     expect(engine.store.get().outbox).toHaveLength(1);
     flushSync(() => come(last(), [81, 82].map((id) => msg(id)), 82));
-    expect([ids(), shown().open.id, shown().open.jump, shown().open.back]).toEqual([[80, 81, 82], 82, false, undefined]);
+    expect([ids(), shown().open.id, shown().open.jump, shown().open.back]).toEqual([[81, 82], 82, false, undefined]);
     expect(engine.places.get(TH)).toEqual({ end: true });
   });
 
@@ -246,7 +235,7 @@ describe("in a page", () => {
     const rows = (): number => [...el.querySelectorAll("article")].filter((a) => a.textContent?.includes("Sent early")).length;
     expect([rows(), engine.store.get().outbox.length]).toEqual([1, 1]);
     flushSync(() => last().emit("ready", state()));
-    expect([rows(), engine.store.get().outbox.length, ids()]).toEqual([1, 0, [3, 4, 9]]);
+    expect([rows(), engine.store.get().outbox.length, ids()]).toEqual([1, 0, [4, 9]]);
   });
 
   test("one sent from an old window counts as arrived with the newest messages that replace it", async () => {
@@ -349,7 +338,86 @@ describe("in a page", () => {
     const snap = new OfflineCache(local).load();
     expect(snap?.roster.map((b) => [b.name, b.label, b.unread])).toEqual([["Chief", "Idle", 0]]);
     const t = snap?.threads[TH];
-    expect([t?.ready, t?.windowed, t?.open.id, t?.messages.map((m) => [m.id, m.sender, m.cards])]).toEqual([true, false, 0, [[3, "", []], [4, "", []]]]);
+    expect([t?.ready, t?.windowed, t?.open.id, t?.messages.map((m) => [m.id, m.sender, m.cards])]).toEqual([false, false, 0, [[3, "", []], [4, "", []]]]);
+  });
+
+  const card = (id: string, over: Record<string, unknown> = {}): BotStreamCard =>
+    ({ id, server: "intelligence", resourceUri: "ui://intelligence/review", toolName: "show_agent_token", appUrl: "/api/bots/mcp/resource?server=intelligence&uri=ui%3A%2F%2Fintelligence%2Freview", structuredContent: { id, ...over } });
+  const frame = (el: HTMLElement, id: string): HTMLIFrameElement => el.querySelector(`[data-card-id="${id}"] iframe`) as HTMLIFrameElement;
+  const usable = (f: HTMLIFrameElement): boolean => f.isConnected && f.closest("[inert]") === null;
+
+  test("in a saved copy no card and no Stop can be used; what the stream brings replaces the cards, and then they can", async () => {
+    save(thread([3], {
+      messages: [msg(3, { cards: [card("open", { embedURL: "old" }), card("answered", { embedURL: "old" })] })],
+      turns: [turn("t1", "running")], live: { t1: doing("t1", "Running tests") }, bot: state({ activeTurnId: "t1", workingThreads: [TH] }),
+    }));
+    begin();
+    const el = draw();
+    const old = [frame(el, "open"), frame(el, "answered")];
+    expect(old.map(usable)).toEqual([false, false]);
+    expect(el.querySelector("[data-live-status], [data-live-stop], [aria-label=Stop]")).toBe(null);
+    await engine.stopTurn("chief", TH);
+    expect(posts.filter((p) => p.url.endsWith("/cancel"))).toEqual([]);
+    // the box is not part of that
+    expect(el.querySelector("textarea")?.closest("[inert]")).toBe(null);
+    // still held while the stream is only on its way
+    flushSync(() => last().emit("message", msg(3, { cards: [card("open", { embedURL: "new" })] })));
+    expect(old.map(usable)).toEqual([false, false]);
+    flushSync(() => {
+      last().emit("turns", { turns: [turn("t1", "running")] });
+      last().emit("activity", doing("t1", "Running tests"));
+      last().emit("ready", state({ activeTurnId: "t1" }));
+    });
+    // the frames that had the copy's data are gone, not only enabled
+    expect(old.map((f) => f.isConnected)).toEqual([false, false]);
+    expect(usable(frame(el, "open"))).toBe(true);
+    expect(el.querySelector("[data-live-status]")).not.toBe(null);
+    await engine.stopTurn("chief", TH);
+    expect(posts.filter((p) => p.url.endsWith("/turns/t1/cancel"))).toHaveLength(1);
+  });
+
+  test("a card is drawn anew from what the stream says of it, so an answered one does not come back", () => {
+    const sent: unknown[] = [];
+    save(thread([3], { messages: [msg(3, { cards: [card("c", { status: "pending", embedURL: "old" })] })] }));
+    begin();
+    const el = draw();
+    const old = frame(el, "c");
+    flushSync(() => come(last(), [msg(3, { cards: [card("c", { status: "denied" })] })]));
+    const now = frame(el, "c");
+    expect([now === old, usable(now)]).toEqual([false, true]);
+    const w = { postMessage: (m: unknown) => void sent.push(m) }; // what is in the frame
+    Object.defineProperty(now, "contentWindow", { value: w });
+    window.dispatchEvent(Object.assign(new Event("message"), { source: w, origin: location.origin, data: { jsonrpc: "2.0", method: "ui/notifications/initialized" } }));
+    expect(sent.map((m) => (m as { params: { structuredContent: unknown } }).params.structuredContent)).toEqual([{ id: "c", status: "denied" }]);
+  });
+
+  test("a copy opened offline, or gone back to with Latest, is held the same way until its stream is ready", async () => {
+    const cards = [card("c", { embedURL: "old" })];
+    save(thread([80, 81], { messages: [msg(80), msg(81, { cards })] }));
+    const snap = new OfflineCache(local).load();
+    if (!snap) throw new Error("no copy");
+    begin("/bots/chief", snap);
+    let el = draw();
+    expect(usable(frame(el, "c"))).toBe(false);
+    flushSync(() => last().emit("bot", state())); // connected, and no more than that
+    expect([engine.store.get().offlineUpdated, usable(frame(el, "c")), el.querySelector("[data-status]")?.textContent]).toEqual(["", false, "Updating…"]);
+    flushSync(() => come(last(), [msg(80), msg(81, { cards })]));
+    expect(usable(frame(el, "c"))).toBe(true);
+    flushSync(() => root?.unmount());
+    engine.stop();
+
+    begin("/bots/chief?message=4");
+    come(last(), [msg(80), msg(81, { cards })]);
+    come(last(), [3, 4].map((id) => msg(id)));
+    last().emit("ready", state());
+    await settle();
+    engine.store.set({ threads: { ...engine.store.get().threads, [TH]: { ...shown(), messages: [msg(4)], windowed: true, lastId: 81 } } });
+    el = draw();
+    flushSync(() => engine.jumpToLatest("chief", TH));
+    expect([ids(), shown().updating, usable(frame(el, "c"))]).toEqual([[80, 81], true, false]);
+    expect(last().url).toBe(`/api/bots/chief/stream?thread=${TH}`);
+    flushSync(() => come(last(), [msg(80), msg(81, { cards })]));
+    expect([shown().updating, usable(frame(el, "c")), shown().open.toEnd]).toEqual([undefined, true, true]);
   });
 
   test("a turn at work: its step in the header opens what it did, with Stop, and goes with the turn", async () => {

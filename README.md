@@ -6160,8 +6160,10 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
     (`ts/lib/offline_clear.ts`); drafts and unsent messages stay.
   - A chat not yet seen this visit shows its saved copy at once, under **Updating…**, and its box
     works, while its stream sends the chat as it is now, which then replaces the copy in one go
-    (`Engine.showCached`). Until then nothing is marked read, and no answer is taken from the copy
-    about what waits. A reader who scrolled in the copy is not moved. A copy that an older version
+    (`Engine.showCached`). Until then nothing is marked read, no answer is taken from the copy
+    about what waits, its cards (approvals) are drawn dimmed and cannot be used, and there is no Stop:
+    only the box works. Each card is then drawn anew from the live data, so one answered meanwhile
+    never works again. A copy opened offline, or by **Latest**, is held the same way. A reader who scrolled in the copy is not moved. A copy that an older version
     saved is made whole as it is read (`completeThread` in `offline_cache.ts`), or left out.
   - The page's data can be older than the script. What it lacks gets a default
     (`ts/bots_next/boot.ts`), and the app fetches the rest from `/bots` once connected, as it does
