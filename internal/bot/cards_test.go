@@ -67,8 +67,8 @@ func (f *engineFixture) addToolCallEntry(host, agentID string, seq int, item any
 		f.t.Fatal(err)
 	}
 	f.exec(`INSERT INTO transcripts (host, agent_id, epoch, synced_at) VALUES ($1, $2, 'e1', now()) ON CONFLICT DO NOTHING`, host, agentID)
-	f.exec(`INSERT INTO transcript_entries (host, agent_id, seq_start, seq_end, item) VALUES ($1, $2, $3, $3, $4::jsonb)`,
-		host, agentID, seq, string(b))
+	f.exec(`INSERT INTO transcript_entries (host, agent_id, seq_start, seq_end, item, received_at) VALUES ($1, $2, $3, $3, $4::jsonb, $5)`,
+		host, agentID, seq, string(b), f.clock.Now())
 }
 
 func TestCaptureMCPAppsFromTranscriptStripsEmbedURLAndEnforcesAccountBoundary(t *testing.T) {

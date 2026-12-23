@@ -34,7 +34,7 @@ const (
 	defaultSettle    = time.Second      // an agent stays idle this long before its turn is reconciled, so a trailing transcript entry arrives
 	steerGrace       = 10 * time.Second // an agent that got a steered follow-up has this long to pick it up before its turn may end
 	steerTTL         = 2 * time.Minute  // a steered follow-up's send_message lives this long
-	idlePoll         = 2 * time.Second  // how soon a pass looks again at an idle agent whose answer has not arrived
+	idlePoll         = time.Second      // how soon a pass looks again at an idle agent whose transcript, or newer status, has not arrived
 	defaultTimeout   = 2 * time.Hour    // a turn running longer fails
 	agentGoneGrace   = 5 * time.Minute  // a running turn whose agent is missing this long ends
 	silentIdleGrace  = 10 * time.Minute // an idle agent that never answered this long ends its turn
@@ -1396,33 +1396,10 @@ func (e *Engine) collected(ctx context.Context, commandID string, c commandRow) 
 	})
 }
 
-// running is a running turn as the reconciler sees it, with its agent.
-type running struct {
-	id, host, agentID, outcome, agentStatus, runtime string
-	account                                          int64
-	since                                            time.Time
-	idleSince, steeredAt                             *time.Time
-	replied, agentKnown, answered, steerPending      bool
-}
-
-// reconcile ends running turns whose agents finished (idle, after answering, for Settle), errored
+// reconcile ends running turns whose agents finished (idle, after answering: turn_end.go), errored
 // or went missing, and those running past TurnTimeout.
 func (e *Engine) reconcile(ctx context.Context) error {
-	rows, err := e.Store.DB.Query(ctx, `SELECT t.id::text, t.account_id, t.host, t.agent_id, t.runtime, t.outcome, coalesce(a.status, ''), a.id IS NOT NULL,
-			coalesce(t.running_at, t.started_at, t.created_at), t.idle_since, t.replied,
-			EXISTS (SELECT 1 FROM transcript_entries x WHERE x.host = t.host AND x.agent_id = t.agent_id AND x.seq_start > t.transcript_seq
-				AND x.kind = 'assistant_message' AND x.text <> ''),
-			t.note_command_id IS NOT NULL OR EXISTS (SELECT 1 FROM bot_messages m WHERE m.turn_id = t.id AND m.steer_command_id IS NOT NULL AND m.steered_at IS NULL),
-			greatest(t.noted_at, (SELECT max(m.steered_at) FROM bot_messages m WHERE m.turn_id = t.id))
-		FROM bot_turns t LEFT JOIN agents a ON a.host = t.host AND a.id = t.agent_id
-		WHERE t.status = 'running' ORDER BY t.created_at LIMIT 500`)
-	if err != nil {
-		return err
-	}
-	list, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (running, error) {
-		var x running
-		return x, r.Scan(&x.id, &x.account, &x.host, &x.agentID, &x.runtime, &x.outcome, &x.agentStatus, &x.agentKnown, &x.since, &x.idleSince, &x.replied, &x.answered, &x.steerPending, &x.steeredAt)
-	})
+	list, err := runningTurns(ctx, e.Store.DB, "")
 	if err != nil {
 		return err
 	}
@@ -1439,6 +1416,9 @@ func (e *Engine) reconcile(ctx context.Context) error {
 func (e *Engine) reconcileOne(ctx context.Context, x running, now time.Time) error {
 	fail := func(why string) error {
 		return e.inTx(ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) {
+			if y, ok, err := lockRunning(ctx, tx, x.account, x.id); err != nil || !ok || !y.sameAgent(x) {
+				return nil, err // it moved since it was read: the next pass sees how
+			}
 			p, err := failTurnTx(ctx, tx, x.account, x.id, why, now)
 			if err == nil && x.agentID != "" && x.agentKnown {
 				// stop what it is doing; a failure here leaves the turn failed all the same
@@ -1450,7 +1430,6 @@ func (e *Engine) reconcileOne(ctx context.Context, x running, now time.Time) err
 			return addPending(nil, p), err
 		})
 	}
-	evidence := x.replied || x.outcome != "" || x.answered
 	switch {
 	case now.Sub(x.since) > e.timeout():
 		return fail(fmt.Sprintf("timed out after %s", e.timeout()))
@@ -1464,10 +1443,14 @@ func (e *Engine) reconcileOne(ctx context.Context, x running, now time.Time) err
 		if now.Sub(x.since) < agentGoneGrace {
 			return nil
 		}
-		if evidence {
+		if x.evidence() {
 			return e.finalize(ctx, x.account, x.id)
 		}
 		return fail("its agent is gone")
+	case x.stale():
+		// no news: a report from before what the turn has since had, still to be followed by a newer one
+		e.wakeIn(idlePoll)
+		return e.notIdle(ctx, x)
 	case x.agentStatus == "error":
 		return e.failAgentError(ctx, x.account, x.id, x.idleSince)
 	case x.agentStatus == "closed":
@@ -1479,11 +1462,7 @@ func (e *Engine) reconcileOne(ctx context.Context, x running, now time.Time) err
 		}
 		return fail("its agent " + x.agentStatus)
 	case x.agentStatus != "idle":
-		if x.idleSince != nil {
-			_, err := e.Store.DB.Exec(ctx, `UPDATE bot_turns SET idle_since = NULL WHERE id = $1`, x.id)
-			return err
-		}
-		return nil
+		return e.notIdle(ctx, x)
 	case x.steerPending:
 		// a follow-up is on its way to the agent: the turn is not over until it has had it
 		return nil
@@ -1491,26 +1470,35 @@ func (e *Engine) reconcileOne(ctx context.Context, x running, now time.Time) err
 		// it has a follow-up it may not have picked up yet (the host's report lags)
 		e.wakeIn(steerGrace - now.Sub(*x.steeredAt))
 		return nil
-	case !evidence:
+	case !x.evidence():
 		if now.Sub(x.since) > silentIdleGrace {
 			return fail("its agent stopped without answering")
 		}
 		e.wakeIn(idlePoll) // its answer may be in a transcript still on its way
 		return nil
 	}
-	// Wait Settle after the agent goes idle (even if it already replied or went quiet) so a
-	// trailing transcript entry — including a provider error — has time to arrive before finalizing.
-	settle := e.settle()
-	switch {
-	case settle > 0 && x.idleSince == nil:
-		e.wakeIn(settle)
-		_, err := e.Store.DB.Exec(ctx, `UPDATE bot_turns SET idle_since = $2 WHERE id = $1 AND status = 'running'`, x.id, now)
-		return err
-	case settle > 0 && now.Sub(*x.idleSince) < settle:
-		e.wakeIn(settle - now.Sub(*x.idleSince))
+	// Wait after the agent goes idle (even if it already replied or went quiet) so the end of its
+	// transcript — including a provider error — has time to arrive before finalizing.
+	if x.idleSince == nil {
+		x.idleSince = &now
+		if _, err := e.Store.DB.Exec(ctx, `UPDATE bot_turns SET idle_since = $2 WHERE id = $1 AND status = 'running'`, x.id, now); err != nil {
+			return err
+		}
+	}
+	if left := x.settleLeft(e.settle(), now); left > 0 {
+		e.wakeIn(min(left, idlePoll))
 		return nil
 	}
 	return e.finalize(ctx, x.account, x.id)
+}
+
+// notIdle forgets when x's agent went idle, if it had: it works, or is not known to have finished.
+func (e *Engine) notIdle(ctx context.Context, x running) error {
+	if x.idleSince == nil {
+		return nil
+	}
+	_, err := e.Store.DB.Exec(ctx, `UPDATE bot_turns SET idle_since = NULL WHERE id = $1`, x.id)
+	return err
 }
 
 // failAgentError ends a running turn whose agent transitioned to Paseo's "error" status: when its
@@ -1524,6 +1512,9 @@ func (e *Engine) failAgentError(ctx context.Context, account int64, id string, i
 		t, err := lockTurn(ctx, tx, account, id)
 		if err != nil || t.Status != TurnRunning {
 			return nil, err
+		}
+		if x, ok, err := lockRunning(ctx, tx, account, id); err != nil || !ok || x.agentStatus != "error" || x.stale() {
+			return nil, err // it moved since it was read: the next pass sees how
 		}
 		if t.AgentID != "" {
 			text, err := lastTurnAssistantMessage(ctx, tx, t)
@@ -1571,6 +1562,9 @@ func (e *Engine) finalize(ctx context.Context, account int64, id string) error {
 		t, err := lockTurn(ctx, tx, account, id)
 		if err != nil || t.Status != TurnRunning {
 			return nil, err
+		}
+		if x, ok, err := lockRunning(ctx, tx, account, id); err != nil || !ok || x.agentKnown && !x.over(e.settle(), now) {
+			return nil, err // it moved since it was read: the next pass sees how
 		}
 		if t.AgentID != "" {
 			text, err := lastTurnAssistantMessage(ctx, tx, t)

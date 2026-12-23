@@ -606,6 +606,7 @@ func TestEngineReplyThenDelayedProviderError(t *testing.T) {
 	// Error arrives shortly after, then settle completes.
 	f.clock.Add(500 * time.Millisecond)
 	f.agent("agent-1", "idle", 1, "API Error: Connection lost mid-response. The response above may be incomplete.")
+	f.pass()
 	f.clock.Add(time.Second)
 	f.pass()
 	t1, _ := f.turn(m.TurnID)

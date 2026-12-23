@@ -59,7 +59,7 @@ func TestSessionContinuityChangedFilesAndHandoff(t *testing.T) {
 	}
 	f.finish(c1, hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-bot", AgentID: "agent-1"}, "")
 	f.agent("agent-1", "idle", 2, "Checked engine.go and found the idle close path.")
-	f.exec(`INSERT INTO transcript_entries (host, agent_id, seq_start, seq_end, item) VALUES ('host-1', 'agent-1', 1, 1, $1)`,
+	f.entry("agent-1", 1, f.clock.Now(),
 		map[string]any{
 			"type": "tool_call", "name": "Read", "status": "completed",
 			"detail": map[string]any{"type": "read", "filePath": "internal/bot/engine.go"},
@@ -278,7 +278,7 @@ func TestPreMigrationRulesUntrackedAndFailedSessionHandoff(t *testing.T) {
 	c1, _ := f.turnStartArgs(t, m1.TurnID)
 	f.finish(c1, hostclient.CommandSucceeded, hostclient.CommandResult{WorkspaceID: "wks-bot", AgentID: "agent-work"}, "")
 	f.agent("agent-work", "idle", 2, "Found root cause in internal/bot/engine.go and prepared the fix.")
-	f.exec(`INSERT INTO transcript_entries (host, agent_id, seq_start, seq_end, item) VALUES ('host-1', 'agent-work', 1, 1, $1)`,
+	f.entry("agent-work", 1, f.clock.Now(),
 		map[string]any{
 			"type": "tool_call", "name": "Read", "status": "completed",
 			"detail": map[string]any{"type": "read", "filePath": "internal/bot/engine.go"},

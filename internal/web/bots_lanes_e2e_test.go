@@ -38,10 +38,18 @@ type laneRig struct {
 
 func newLaneRig(t *testing.T) *laneRig {
 	t.Helper()
+	return newLaneRigVia(t, func(url string) string { return url }, time.Millisecond)
+}
+
+// newLaneRigVia is newLaneRig with the host's stream going to via(the server's URL), and an agent's idle
+// settling for settle.
+func newLaneRigVia(t *testing.T, via func(url string) string, settle time.Duration) *laneRig {
+	t.Helper()
 	d := dbtest.New(t)
 	h := newServer(t, d, d.Owner, "v", func(c *Config) { c.BotInterval = 50 * time.Millisecond })
 	srv := serve(t, h)
 	daemon := paseotest.New(t, "tok")
+	daemon.Live()
 	r := &laneRig{t: t, h: h, d: d, daemon: daemon, url: srv.URL, botsDir: filepath.Join(t.TempDir(), "bots"), keyFile: filepath.Join(t.TempDir(), "host.key")}
 	ctx, cancel := context.WithCancel(context.Background())
 	key := keyOf(t, h, "host-1")
@@ -52,10 +60,10 @@ func newLaneRig(t *testing.T) *laneRig {
 		Watcher: &hostclient.Watcher{RetryEvery: 20 * time.Millisecond, BotsDir: r.botsDir, Dial: func(ctx context.Context) (*paseo.Client, error) {
 			return paseo.Dial(ctx, paseo.Target{URL: daemon.URL(), Token: "tok", ClientID: "test"})
 		}},
-		Link: &hostclient.Link{Server: srv.URL, Token: key, Host: "host-1", RetryEvery: 20 * time.Millisecond}}
+		Link: &hostclient.Link{Server: via(srv.URL), Token: key, Host: "host-1", RetryEvery: 20 * time.Millisecond}}
 	var running sync.WaitGroup
 	running.Go(func() { _ = host.Run(ctx) })
-	h.srv.botEngine.Settle = time.Millisecond
+	h.srv.botEngine.Settle = settle
 	running.Go(func() { h.srv.botEngine.Run(ctx, 50*time.Millisecond) })
 	t.Cleanup(func() { cancel(); running.Wait() })
 
@@ -249,17 +257,15 @@ func TestAReplyArrivesDuringAGoalsLongRound(t *testing.T) {
 	agentOf := func(turn string) string { return r.str(`SELECT agent_id FROM bot_turns WHERE id = $1`, turn) }
 	worker := agentOf(round)
 
-	timelines, want := map[string][]map[string]any{}, map[string][]string{} // by agent
+	want := map[string][]string{} // by agent
 	write := func(agent, kind, text string) {
 		t.Helper()
-		seq := len(timelines[agent]) + 1
-		timelines[agent] = append(timelines[agent], paseotest.Entry(seq, seq, paseotest.Message(kind, text)))
 		want[agent] = append(want[agent], kind+": "+text)
-		r.daemon.SetTimeline(agent, "e-"+agent, timelines[agent]...)
+		r.daemon.Write(agent, paseotest.Message(kind, text))
 		r.daemon.MoveAgent(agent, "running")
 	}
-	stored := func(agent string) string {
-		return r.str(`SELECT string_agg(kind || ': ' || text, E'\n' ORDER BY seq_start) FROM transcript_entries WHERE host = 'host-1' AND agent_id = $1`, agent)
+	stored := func(agent string) string { // what it said
+		return r.str(`SELECT string_agg(kind || ': ' || text, E'\n' ORDER BY seq_start) FROM transcript_entries WHERE host = 'host-1' AND agent_id = $1 AND kind <> 'user_message'`, agent)
 	}
 	stillWorking := func(when string) {
 		t.Helper()
@@ -370,7 +376,7 @@ func TestAReplyArrivesDuringAGoalsLongRound(t *testing.T) {
 			t.Errorf("agent %s's transcript = %q, want %q", agent, got, lines)
 		}
 	}
-	if n := r.str(`SELECT count(*) FROM transcript_entries`); n != strconv.Itoa(entries) {
+	if n := r.str(`SELECT count(*) FROM transcript_entries WHERE kind <> 'user_message'`); n != strconv.Itoa(entries) {
 		t.Errorf("%s transcript entries, want %d", n, entries)
 	}
 	// An entry's turn is its agent's (bot_turns.host, agent_id): never one of another thread.

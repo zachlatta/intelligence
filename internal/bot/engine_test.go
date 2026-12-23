@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/zachlatta/intelligence/internal/hostclient"
 )
 
@@ -46,8 +48,8 @@ func (f *engineFixture) host(account int64, name string) {
 
 func (f *engineFixture) pass() {
 	f.t.Helper()
-	// hosts stay connected as the clock moves
-	f.exec(`UPDATE hosts SET last_seen = $1`, f.clock.Now())
+	// hosts stay connected and go on reporting as the clock moves
+	f.exec(`UPDATE hosts SET last_seen = $1, report_received_at = $1`, f.clock.Now())
 	if err := f.e.Pass(f.ctx); err != nil {
 		f.t.Fatal(err)
 	}
@@ -89,17 +91,54 @@ func (f *engineFixture) finish(id, status string, result any, errText string) {
 	}
 }
 
-// agent puts agent id of host-1 in the fleet with status, answering text after seq.
+// agent has host-1 report agent id now, with status, once its transcript has the messages it was sent
+// and, unless text is "", its answer text at seq.
 func (f *engineFixture) agent(id, status string, seq int, text string) {
+	f.t.Helper()
+	now := f.clock.Now()
+	f.heard(id, now)
+	if text != "" {
+		f.entry(id, seq, now, map[string]any{"type": "assistant_message", "text": text})
+	}
+	f.report(id, status, &now)
+}
+
+// report has host-1 report agent id with status, as Paseo last changed it at updated (nil: it does not say).
+func (f *engineFixture) report(id, status string, updated *time.Time) {
 	f.t.Helper()
 	f.exec(`INSERT INTO workspaces (host, id, name, kind, status, directory) VALUES ('host-1', 'wks-bot', 'Bot', 'directory', 'done', '/b')
 		ON CONFLICT DO NOTHING`)
-	f.exec(`INSERT INTO agents (host, id, workspace_id, status, provider, model) VALUES ('host-1', $1, 'wks-bot', $2, 'claude', 'm')
-		ON CONFLICT (host, id) DO UPDATE SET status = $2`, id, status)
-	if text != "" {
-		f.exec(`INSERT INTO transcripts (host, agent_id, epoch, synced_at) VALUES ('host-1', $1, 'e1', now()) ON CONFLICT DO NOTHING`, id)
-		f.exec(`INSERT INTO transcript_entries (host, agent_id, seq_start, seq_end, item) VALUES ('host-1', $1, $2, $2, $3)`,
-			id, seq, map[string]any{"type": "assistant_message", "text": text})
+	f.exec(`INSERT INTO agents (host, id, workspace_id, status, provider, model, updated_at) VALUES ('host-1', $1, 'wks-bot', $2, 'claude', 'm', $3)
+		ON CONFLICT (host, id) DO UPDATE SET status = $2, updated_at = $3`, id, status, updated)
+	f.exec(`UPDATE hosts SET report_received_at = $1 WHERE name = 'host-1'`, f.clock.Now())
+}
+
+// entry copies item, written at at, to agent id's transcript as its entry seq, or in place of it.
+func (f *engineFixture) entry(id string, seq int, at time.Time, item map[string]any) {
+	f.t.Helper()
+	f.exec(`INSERT INTO transcripts (host, agent_id, epoch, synced_at) VALUES ('host-1', $1, 'e1', now()) ON CONFLICT DO NOTHING`, id)
+	f.exec(`INSERT INTO transcript_entries (host, agent_id, seq_start, seq_end, at, item, received_at) VALUES ('host-1', $1, $2, $2, $3, $4, $5)
+		ON CONFLICT (host, agent_id, seq_start) DO UPDATE SET at = $3, item = $4, received_at = $5`, id, seq, at, item, f.clock.Now())
+}
+
+// heard copies to agent id's transcript, as sent at at, the messages delivered to it that are not there
+// yet, before all else in it: the tests number what the agent says from 1.
+func (f *engineFixture) heard(id string, at time.Time) {
+	f.t.Helper()
+	rows, err := f.d.Owner.Query(f.ctx, `SELECT c.id::text FROM commands c WHERE c.host = 'host-1' AND c.status = 'succeeded'
+			AND (c.kind = 'send_message' AND c.args->>'agentId' = $1 OR c.kind = 'bot_turn_start' AND c.result->>'agentId' = $1)
+			AND NOT EXISTS (SELECT 1 FROM transcript_entries e WHERE e.host = c.host AND e.agent_id = $1 AND e.item->>'clientMessageId' = c.id::text)
+		ORDER BY c.created_at`, id)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	sent, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	for _, c := range sent {
+		seq := f.count(`SELECT coalesce(min(seq_start), 0) - 1 FROM transcript_entries WHERE host = 'host-1' AND agent_id = $1 AND seq_start < 0`, id)
+		f.entry(id, seq, at, map[string]any{"type": "user_message", "text": "said", "clientMessageId": c})
 	}
 }
 

@@ -5759,12 +5759,19 @@ turn settling asks for the next as soon as it is due:
   (`None.` when it has none) and, for the primary bot, the live roster. The turn itself names the messages that went unanswered since
   the thread's last succeeded turn, without their files. An attachment reference in those messages, a goal
   or the roster is not resolved: only the turn's own files are sent.
-- **Reconciling.** A running turn ends when its agent has been `idle` for a second after it replied,
-  kept quiet or answered otherwise (`transcript_entries` after the turn's `transcript_seq`), so its
-  last transcript entry, which may be a provider's error, arrives. Unless
+- **Reconciling.** A running turn ends when its agent has finished (`internal/bot/turn_end.go`): it is
+  `idle` after it replied, kept quiet or answered otherwise (`transcript_entries` after the turn's
+  `transcript_seq`), and that idle is news of this turn. A host's reports and its transcripts arrive apart,
+  each as late as it may be, so an idle whose `agents.updated_at` is older than the turn's newest entry
+  (`at`; both are the host's clock), or from before a message its transcript does not show yet, ends
+  nothing: the turn stays open. The same goes for an `error` or `closed`. The turn then ends a second after
+  the idle and the end of the transcript are both here, so a provider's error, which comes last, is seen.
+  When more may be on its way (the last entry is not text, or is over half a second older than the idle), it waits
+  for it, for at most 30 seconds. A status that never catches up, or has no time, is believed once the host has still
+  reported it 2 minutes after the turn's last news, so such a turn ends within about 3 minutes. Unless
   the bot already replied or kept quiet, its final `assistant_message` is posted to the thread as
   its reply (outcome `replied`), so no answer is dropped (a turn the agent ended with `intelligence
-  bot done` has its final answer read the same way when it settles); a routine's `HEARTBEAT_OK`
+  bot done` has its final answer read when it settles, a second later); a routine's `HEARTBEAT_OK`
   or `NO_REPLY` (alone, or as the first or last word) posts nothing (`no_change`). It fails when its
   agent errors, goes missing for 5 minutes or stops for 10 without
   answering, or it runs for 2 hours (its agent is canceled); a routine's failure counts toward its

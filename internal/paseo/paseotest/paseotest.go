@@ -50,7 +50,8 @@ type Daemon struct {
 	created            map[string]map[string]any // what each creation idempotency key made
 	createdRequest     map[string]string         // each creation key's request, to refuse a different one
 	refuseCreateAgent  func(msg map[string]any) string
-	moves              int // MoveAgent calls
+	moves              int  // MoveAgent calls
+	live               bool // Live
 	nextID             int
 
 	schedules   []map[string]any  // schedules.go
@@ -174,6 +175,9 @@ func (f *Daemon) MoveAgent(id, status string) {
 	f.moves++
 	f.agents[i]["status"] = status
 	f.agents[i]["updatedAt"] = time.Date(2026, 11, 8, 11, 0, f.moves, 0, time.UTC).Format(time.RFC3339)
+	if f.live {
+		f.agents[i]["updatedAt"] = f.now()
+	}
 	f.pushLocked("agent_update", map[string]any{"kind": "upsert", "agent": f.agents[i]})
 }
 
@@ -562,6 +566,9 @@ func (f *Daemon) change(c *websocket.Conn, id string, msg map[string]any) bool {
 		if m, _ := cfg["model"].(string); m != "" {
 			a["model"] = m
 		}
+		if f.live {
+			f.startLocked(a)
+		}
 		f.agents = append(f.agents, a)
 		f.remember(key, msg, a)
 		f.pushLocked("agent_update", map[string]any{"kind": "upsert", "agent": a, "project": map[string]any{}})
@@ -656,6 +663,10 @@ func (f *Daemon) change(c *websocket.Conn, id string, msg map[string]any) bool {
 			}
 			// a message starts a turn (or joins the running one)
 			f.agents[i]["status"] = "running"
+			if f.live {
+				f.writeLocked(ag, map[string]any{"type": "user_message", "text": msg["text"], "clientMessageId": msg["messageId"]}, false)
+				f.agents[i]["updatedAt"] = f.now()
+			}
 			f.pushLocked("agent_update", map[string]any{"kind": "upsert", "agent": f.agents[i]})
 			f.write(c, session("send_agent_message_response", map[string]any{"requestId": id, "agentId": ag, "accepted": true, "error": nil}))
 		case "cancel_agent_request":
