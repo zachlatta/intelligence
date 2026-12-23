@@ -65,7 +65,6 @@ func botPowers(action string) string {
 // heading.
 type agentTokenPower struct {
 	Action, Do, Title, Risk string
-	Unknown                 bool // the page has no words for it, and says so
 	Texts                   []agentTokenScopeText
 }
 
@@ -101,7 +100,7 @@ func agentTokenPowerOf(action, scope string, session bool) agentTokenPower {
 	do, risk := agentTokenDo(action, scope, session)
 	p := agentTokenPower{Action: action, Do: do, Risk: risk}
 	if do == "" {
-		p.Do, p.Title, p.Risk, p.Unknown = action, action, tokenHighRisk, true
+		p.Do, p.Title, p.Risk = action, action, tokenHighRisk
 		p.Texts = []agentTokenScopeText{{Scopes: strings.Join(agentTokenScopes, " "), Text: "This page does not know what this allows. Do not approve it unless you do."}}
 		return p
 	}

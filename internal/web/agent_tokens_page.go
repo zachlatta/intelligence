@@ -31,6 +31,7 @@ var agentTokensJS []byte
 var (
 	agentTokensTmpl = template.Must(template.New("agent-tokens").Funcs(localFuncs).Funcs(template.FuncMap{
 		"short": short, "deref": derefTime, "join": strings.Join, "ttlLabel": ttlLabel,
+		"plural": plural, "workflowName": workflowName,
 	}).Parse(agentTokensHTML + layoutHTML))
 	agentTokensScript = asset("agent_tokens.js", "text/javascript; charset=utf-8", agentTokensJS)
 )
@@ -231,6 +232,9 @@ func (t agentTokenView) Risk() string {
 	}
 	return ""
 }
+
+// High reports whether Risk is the higher of the two.
+func (t agentTokenView) High() bool { return t.Risk() == tokenHighRisk }
 
 func (t agentTokenView) Pending() bool { return t.EffectiveStatus == "pending" }
 

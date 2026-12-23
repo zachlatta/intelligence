@@ -146,8 +146,7 @@ with sync_playwright() as p:
     page.context.close()
 
     page = open_page(1280, 900)
-    no_shift = page.goto(PAGE)
-    expect(no_shift.ok, "the page does not load")
+    expect(page.goto(PAGE).ok, "the page does not load")
 
     def decide(n, button):
         with page.expect_event("load"), page.expect_request(lambda r: r.method == "POST" and tok(n) in r.url) as info:

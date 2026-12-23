@@ -4440,10 +4440,10 @@ selected its repository yet is covered by no repo scope.
    listed above **Approve with changes**, with the form folded or not; approved untouched, it sends
    exactly what was asked. The words are `internal/web/agent_token_words.go`'s, written from the
    checks on each action (the bot ones composed from `bot.TokenGrants`), and an action they do not
-   know shows its raw name with a warning. The calls are (`POST
+   know shows its raw name with a warning. The calls are `POST
    /api/agent-tokens/{id}/approve` with `{"scope"?, "scopeValue"?, "workflows"?, "actions"?,
-   "launchRepos"?, "ttl"?, "note"?}`, each left out keeping what was asked, or `/deny`, signed-in
-   browser only: a host key, MCP token or agent token gets 401). Live tokens are
+   "launchRepos"?, "ttl"?, "note"?}`, each left out keeping what was asked, and `/deny`, signed-in
+   browser only: a host key, MCP token or agent token gets 401. Live tokens are
    listed with what each may do, its time left and last use, and **Revoke** (`/revoke`), which
    stops one at once. Below them are the latest uses, by the name of the run, workflow, proposal or
    bot and with refusals marked, and the ended tokens. `/agent-tokens#token-<id>` opens and marks

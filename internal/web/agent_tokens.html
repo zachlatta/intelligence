@@ -179,7 +179,7 @@ intelligence agent-token revoke</pre></details>
   <li data-power="{{.Action}}"{{if .High}} class="high"{{else if .Risk}} class="risky"{{end}}><b>{{.Title}}</b>{{template "tk-risk" .}}{{range .Texts}}<span class="does" data-scopes="{{.Scopes}}"{{if not (.At $scope)}} hidden{{end}}>{{.Text}}</span>{{end}}</li>{{end}}
 </ul>{{end}}
 
-{{define "tk-workflow"}}<li><a href="/workflows/{{.ID}}">{{if .Name}}{{.Name}}{{else}}(unknown workflow){{end}}</a>{{if .Deleted}} <span class="badge red">deleted</span>{{end}} <span class="meta" data-project-reach>{{.Project}}</span></li>{{end}}
+{{define "tk-workflow"}}<li><a href="/workflows/{{.ID}}">{{workflowName .Name}}</a>{{if .Deleted}} <span class="badge red">deleted</span>{{end}} <span class="meta" data-project-reach>{{.Project}}</span></li>{{end}}
 
 {{define "tk-where"}}<div class="where">
   {{if .Workflows}}{{if .FoldWorkflows}}<p><b>{{len .Workflows}} workflows:</b> {{.WorkflowNames}}</p><details class="fold"><summary>Show all {{len .Workflows}}</summary><ul class="wfs">{{range .Workflows}}{{template "tk-workflow" .}}{{end}}</ul></details>
@@ -225,24 +225,22 @@ intelligence agent-token revoke</pre></details>
   </form>
 </article>{{end}}
 
-{{define "tk-choice"}}<label class="pick" data-title="{{if .Name}}{{.Name}}{{else}}(unknown workflow){{end}}"><input type="checkbox" name="workflows" value="{{.ID}}"{{if and .Requested (not .Deleted)}} checked{{end}}{{if .Deleted}} disabled{{end}}{{if .AnyRepository}} data-any-repository{{end}}><span>{{if .Name}}{{.Name}}{{else}}(unknown workflow){{end}}{{if .Deleted}} <span class="badge red">deleted</span>{{end}} <span class="does">{{.Project}}</span></span></label>{{end}}
+{{define "tk-choice"}}<label class="pick" data-title="{{workflowName .Name}}"><input type="checkbox" name="workflows" value="{{.ID}}"{{if and .Requested (not .Deleted)}} checked{{end}}{{if .Deleted}} disabled{{end}}{{if .AnyRepository}} data-any-repository{{end}}><span>{{workflowName .Name}}{{if .Deleted}} <span class="badge red">deleted</span>{{end}} <span class="does">{{.Project}}</span></span></label>{{end}}
 
 {{define "tk-live"}}<article class="live tk" id="token-{{.ID}}" tabindex="-1" aria-labelledby="who-{{.ID}}">
   <h3 id="who-{{.ID}}">{{.Who}}</h3>
-  <p class="does">{{with .Carries}}{{.Brief}} {{.Where}}{{end}} {{template "tk-top-risk" .}}{{if .Carries.Open}} <span class="badge red">any repository</span>{{end}}</p>
-  <p class="meta used">{{if .LastUsedAt}}Last used {{agoAt .Now (deref .LastUsedAt)}} · {{.UseCount}} {{if eq .UseCount 1}}use{{else}}uses{{end}}{{else if and .Unclaimed (not .BotSlug)}}Approved, not picked up yet{{else}}Not used yet{{end}}</p>
+  <p class="does">{{with .Carries}}{{.Brief}} {{.Where}}{{end}} {{template "tk-risk" .}}{{if .Carries.Open}} <span class="badge red">any repository</span>{{end}}</p>
+  <p class="meta used">{{if .LastUsedAt}}Last used {{agoAt .Now (deref .LastUsedAt)}} · {{plural .UseCount "use"}}{{else if and .Unclaimed (not .BotSlug)}}Approved, not picked up yet{{else}}Not used yet{{end}}</p>
   <div class="left"><b>{{.Left}}</b> left</div>
   <div class="act"><button type="button" class="btn" data-revoke-token="{{.ID}}" aria-label="Revoke {{.Who}}’s token">Revoke</button></div>
   <p class="problem" data-problem role="alert"></p>
   {{template "tk-details" .}}
 </article>{{end}}
 
-{{define "tk-top-risk"}}{{with .Risk}}<span class="badge {{if eq . "High risk"}}red{{else}}orange{{end}}">{{.}}</span>{{end}}{{end}}
-
 {{define "tk-ended"}}<article class="ended tk" id="token-{{.ID}}" tabindex="-1" aria-labelledby="who-{{.ID}}">
   <h3 id="who-{{.ID}}">{{.Who}}</h3>
   {{with .End}}<p class="how {{.Tone}}"><b>{{.Label}}</b>{{if not .At.IsZero}} <span class="meta">{{agoAt $.Now .At}}</span>{{end}}{{with .Why}}: {{.}}{{end}}</p>{{end}}
-  <p class="meta">{{if .Granted}}Could{{else}}Asked to{{end}} {{with .Carries}}{{if .Many}}use {{end}}{{.Does}} {{.Where}} for {{ttlLabel .TTLSeconds}}{{end}}{{if .Granted}} · {{.UseCount}} {{if eq .UseCount 1}}use{{else}}uses{{end}}{{end}}</p>
+  <p class="meta">{{if .Granted}}Could{{else}}Asked to{{end}} {{with .Carries}}{{if .Many}}use {{end}}{{.Does}} {{.Where}} for {{ttlLabel .TTLSeconds}}{{end}}{{if .Granted}} · {{plural .UseCount "use"}}{{end}}</p>
   {{template "tk-details" .}}
 </article>{{end}}
 

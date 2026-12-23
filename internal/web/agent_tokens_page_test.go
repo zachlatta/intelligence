@@ -99,7 +99,7 @@ func TestAgentTokenWordsFollowTheEnforcement(t *testing.T) {
 		for _, scope := range agentTokenScopes {
 			for _, session := range []bool{false, true} {
 				p := agentTokenPowerOf(action, scope, session)
-				if p.Unknown || p.Title == "" || p.Title == action || len(p.Text(scope)) < 20 {
+				if p.Title == "" || p.Title == action || len(p.Text(scope)) < 20 {
 					t.Errorf("%s at scope %s has no plain words: %+v", action, scope, p)
 				}
 				for botAction, needs := range bot.TokenGrants {
