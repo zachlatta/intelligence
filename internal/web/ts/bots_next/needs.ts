@@ -46,6 +46,26 @@ export function needLists(needs: NeedsYou, outbox: readonly OutMessage[], settle
   return { recent: all.filter((n) => !n.older), older, olderCount: older.length + Math.max(0, needs.total - needs.items.length) };
 }
 
+/** The newest rows that always show; the rest wait behind one line, so the bots stay on a phone's first screen. */
+export const NEEDS_SHOWN = 3;
+
+export interface NeedFold {
+  shown: Need[];
+  hidden: number; // recent rows behind "Show N more"
+  older: Need[];
+  showOlder: boolean;
+}
+
+/** foldNeeds picks the rows to show. One that the reader opened or pressed among the recent ones (touched) is never
+ *  hidden from under them, nor is the list of older ones while they have it open or one of its rows is in use. */
+export function foldNeeds(lists: NeedLists, by: { all: boolean; olderOpen: boolean; touched: Readonly<Record<string, true>>; active: (key: string) => boolean }): NeedFold {
+  const aged = lists.older.filter((n) => by.touched[n.key]);
+  const older = lists.older.filter((n) => !by.touched[n.key]);
+  const shown = [...lists.recent.filter((n, i) => by.all || i < NEEDS_SHOWN || by.touched[n.key]), ...aged];
+  const hidden = lists.recent.length + aged.length - shown.length;
+  return { shown, hidden, older, showOlder: lists.olderCount > aged.length && (hidden === 0 || by.olderOpen || older.some((n) => by.active(n.key))) };
+}
+
 /** waited is how long a row has waited, in its biggest unit. */
 export function waited(askedAt: string, now: number): { short: string; long: string } {
   const minutes = Math.max(0, Math.floor((now - Date.parse(askedAt)) / 60_000));

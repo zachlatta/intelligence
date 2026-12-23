@@ -52,6 +52,8 @@ export interface AppState {
   route: Route;
   roster: BotRosterRow[];
   needs: NeedsYou; // what waits on the reader, as the server last said
+  needsAll: boolean; // the reader opened Show N more
+  needsOlder: boolean; // and the older requests
   settled: Record<string, true>; // rows of it settled here (needKey), until the server has said so too
   threads: Record<string, ThreadState>; // chats seen this visit, by thread
   threadLists: Record<string, ThreadRow[]>; // by bot
@@ -161,6 +163,8 @@ export class Engine {
       route: this.router.route,
       roster: deps.boot.roster.bots,
       needs: deps.boot.needs,
+      needsAll: false,
+      needsOlder: false,
       settled: {},
       threads: {},
       threadLists: {},

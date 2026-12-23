@@ -3,7 +3,7 @@ import type { BotRosterRow, NeedsYouRow } from "./api/types.gen.ts";
 import type { OutMessage } from "./bots_next/chatstate.ts";
 import { Engine } from "./bots_next/engine.ts";
 import type { KeyValue } from "./bots_next/memory.ts";
-import { cardURL, needLists, previewOf, previewQuery, waited, type Need } from "./bots_next/needs.ts";
+import { cardURL, foldNeeds, needLists, previewOf, previewQuery, waited, type Need } from "./bots_next/needs.ts";
 import { installDom, type DomEnv } from "./testutil/dom.ts";
 import { FakeEventSource } from "./testutil/eventsource.ts";
 
@@ -45,6 +45,42 @@ describe("needLists", () => {
     const l = needLists({ items: [], total: 0, recent: 0 }, [out("x", { text: "", files: ["a.png", "b.png"], lostFiles: true }), out("y", { text: "word ".repeat(80) })], {}, nameOf, NOW);
     expect([l.recent[0]?.text, l.recent[0]?.lostFiles]).toEqual(["Not sent: “a.png, b.png”", true]);
     expect((l.recent[1]?.text ?? "").length < 215).toBe(true);
+  });
+});
+
+describe("foldNeeds", () => {
+  const lists = (recent: string[], older: string[] = []) => ({
+    recent: recent.map((id): Need => ({ ...need(id), key: id, lostFiles: false })),
+    older: older.map((id): Need => ({ ...need(id, { older: true }), key: id, lostFiles: false })), olderCount: older.length,
+  });
+  const quiet = { all: false, olderOpen: false, touched: {}, active: () => false };
+
+  test("shows the 3 newest, and says how many more there are", () => {
+    const f = foldNeeds(lists(["g", "f", "e", "d", "c", "b", "a"], ["old"]), quiet);
+    expect([keys(f.shown), f.hidden, f.showOlder]).toEqual([["g", "f", "e"], 4, false]);
+    const all = foldNeeds(lists(["g", "f", "e", "d", "c", "b", "a"], ["old"]), { ...quiet, all: true });
+    expect([all.shown.length, all.hidden, all.showOlder]).toEqual([7, 0, true]);
+  });
+
+  test("with 3 or fewer nothing hides the older ones", () => {
+    for (const recent of [[], ["a"], ["c", "b", "a"]]) {
+      const f = foldNeeds(lists(recent, ["old"]), quiet);
+      expect([f.shown.length, f.hidden, f.showOlder]).toEqual([recent.length, 0, true]);
+    }
+    expect(foldNeeds(lists(["a"]), quiet).showOlder).toBe(false);
+  });
+
+  test("a row that the reader opened or pressed stays when newer ones arrive", () => {
+    const f = foldNeeds(lists(["g", "f", "e", "d", "c", "mine", "a"]), { ...quiet, touched: { mine: true } });
+    expect([keys(f.shown), f.hidden]).toEqual([["g", "f", "e", "mine"], 3]);
+  });
+
+  test("so do the older ones that the reader opened, though they or a row in use turn a week old", () => {
+    const four = ["d", "c", "b", "a"];
+    expect(foldNeeds(lists(four, ["old"]), { ...quiet, olderOpen: true }).showOlder).toBe(true);
+    expect(foldNeeds(lists(four, ["old"]), { ...quiet, active: (key) => key === "old" }).showOlder).toBe(true);
+    const f = foldNeeds(lists(four, ["mine", "old"]), { ...quiet, touched: { mine: true } });
+    expect([keys(f.shown), f.showOlder]).toEqual([["d", "c", "b", "mine"], false]);
   });
 });
 

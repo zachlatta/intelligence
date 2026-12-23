@@ -876,6 +876,9 @@ body.bots-next-body {
 #bots-next .-rotate-90 {
   rotate: calc(90deg * -1);
 }
+#bots-next .rotate-0 {
+  rotate: 0deg;
+}
 #bots-next .rotate-180 {
   rotate: 180deg;
 }
@@ -1185,14 +1188,8 @@ body.bots-next-body {
 #bots-next .pb-1 {
   padding-bottom: var(--spacing, 0.25rem);
 }
-#bots-next .pb-1\.5 {
-  padding-bottom: calc(var(--spacing, 0.25rem) * 1.5);
-}
 #bots-next .pb-2 {
   padding-bottom: calc(var(--spacing, 0.25rem) * 2);
-}
-#bots-next .pb-3 {
-  padding-bottom: calc(var(--spacing, 0.25rem) * 3);
 }
 #bots-next .pb-4 {
   padding-bottom: calc(var(--spacing, 0.25rem) * 4);
@@ -1486,9 +1483,21 @@ body.bots-next-body {
   #bots-next .max-md\:w-full {
     width: 100%;
   }
+  #bots-next .max-md\:flex-row {
+    flex-direction: row;
+  }
+  #bots-next .max-md\:items-center {
+    align-items: center;
+  }
+  #bots-next .max-md\:gap-3 {
+    gap: calc(var(--spacing, 0.25rem) * 3);
+  }
   #bots-next .max-md\:rounded-b-none {
     border-bottom-right-radius: 0;
     border-bottom-left-radius: 0;
+  }
+  :is(#bots-next .max-md\:\*\:first\:flex-1 > *):first-child {
+    flex: 1;
   }
 }
 @media (width >= 48rem) {

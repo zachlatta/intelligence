@@ -5728,7 +5728,7 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   | `kind` | what waits | settled by |
   | --- | --- | --- |
   | `goal` | a bot's goal that asks, whatever else the bot runs | **Answer**: its thread, the box ready |
-  | `proposal` | a pending proposal that is not stale or expired | **Approve** or **Not now** on the row for a plain run, after **Read and decide** when the row cannot show all of it; else **Open** |
+  | `proposal` | a pending proposal that is not stale or expired | **Approve** or **Not now** on the row for a plain run, after **Read** when the row cannot show all of it; else **Open** |
   | `permission` | a request for an agent approval token | the same, for one run and at most 24 hours, only to answer, approve or refuse; else **Open** |
   | `run` | a workflow run that waits for the owner's answer (`workflow_run_wait_status.needs_owner`) | **Answer** or, for a sign-off or a secret, **Open**: the run's page |
   | `failed` | a chat turn that failed with the owner's message unanswered, until they write to that bot again in any thread (an answer to a goal that has to wait counts too) | **Retry**, or **Never mind** (`bot_turns.dismissed_at`), which takes it off on every device |
@@ -5749,8 +5749,11 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   listed; one that asks the owner about a date or another run cannot be told from any other ask.
   Approve and Not now call the same routes as those pages (`/api/workflow-proposals/{id}/approve`
   with the revision that was shown, `/reject`, `/api/agent-tokens/{id}/approve`, `/deny`), with the
-  same checks, and a tap within half a second of the rows moving is not taken. What waits for over 7
-  days (`older`) folds into one line, "6 older requests". A message that was not sent is a row too,
+  same checks, and a tap within half a second of the rows moving is not taken. The 3 newest rows
+  show, so a phone's first screen has the first bots too, and **Show 4 more** opens the rest in place
+  until **Show fewer**, also while the list changes; the count is of all of them. A row that is open,
+  or that was opened or pressed, stays when newer ones arrive. What waits for over 7
+  days (`older`) folds into one line, "6 older requests", last (after Show more, when there is more). A message that was not sent is a row too,
   with Retry; only the browser that holds it knows of it, so no other device or count does.
 - **Askers hear the decision** (`internal/workflow/askers.go`), so the owner need not write "Done". A
   goal's answer, a run's input and a sign-off always went to the one that asked. When the owner

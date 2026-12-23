@@ -3,9 +3,9 @@
     "id": "bots-needs-you",
     "released": "2026-12-23",
     "title": "Bots: everything that needs you, in one list",
-    "summary": "The top of Bots (/bots) now has one row for each thing that waits on you: a bot's question, a request to approve, a workflow run that asks, and a message that was not sent or answered. Settle it there with Approve or Not now, Answer, Retry or Never mind. A longer request opens in its row first, so you read the whole prompt before you start the run; a secret or a wide permission opens its page. Whoever asked is told what you decided and goes on by itself. Requests over 7 days old fold into one line. A run that an agent started and can answer itself alerts you only after 30 minutes.",
+    "summary": "The top of Bots (/bots) now has one row for each thing that waits on you: a bot's question, a request to approve, a workflow run that asks, and a message that was not sent or answered. Settle it there with Approve or Not now, Answer, Retry or Never mind. A longer request opens in its row first, so you read the whole prompt before you start the run; a secret or a wide permission opens its page. Whoever asked is told what you decided and goes on by itself. The 3 newest show, and Show more opens the rest. A run that an agent started and can answer itself alerts you only after 30 minutes.",
     "media": "bots-needs-you.png",
-    "mediaAlt": "The Bots app on a phone, on a local instance with throwaway data: under Needs you, six rows. Pixel asks to start a run that prints a poster, with Approve and Not now; Fern asks to start one with a longer prompt, with Read and decide; Maple asks which day to book the shelter, with Answer; Scout asks for a wide permission, with Open; Fern could not answer a message, with Retry and Never mind; and a run asks whether the signs should be green or blue. Below is the line 6 older requests."
+    "mediaAlt": "The Bots app on a phone, on a local instance with throwaway data: under Needs you, 7, the three newest rows. Pixel asks to start a run that prints a poster, with Approve and Not now; Fern asks to start one with a longer prompt, with Read; and Maple asks which day to book the shelter, with Answer. Below is the line Show 4 more, and then the bots: Maple, and the first of the others."
   },
   {
     "id": "bots-chat-folds-and-status",

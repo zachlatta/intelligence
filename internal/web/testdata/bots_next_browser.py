@@ -2218,6 +2218,86 @@ def propose_run(summary, slots="", prompt=""):
     return sql(f"SELECT id::text FROM workflow_proposals WHERE summary = '{summary}'")[0][0]
 
 
+def needs_fold(browser):
+    """With 7 rows waiting the first two bots are on a phone's first screen, and a row in use is never folded away."""
+    settle_all()
+    control("sql", q="UPDATE bot_goals SET status = 'canceled' WHERE status NOT IN ('completed', 'canceled')")
+    # the tallest there is: a primary bot that asks on 3 lines, and two lines and two buttons in each of the newest rows
+    add_goal("chief", "Plan the garden day", "needs_input", "Which day should I plan the garden day for, and who should bring the seeds, the tools and the lunch? " * 3)
+    for i in range(3):
+        add_goal("scout", f"Sort the shelf {i}", "needs_input", f"Which shelf should I sort first, number {i}, or one of the others in the shed?")
+    ids = [propose_run(f"Print the garden signs in size {i}") for i in range(3)]
+    app = App(browser, **TALL)
+    page = app.page
+    asks = page.locator("[data-needs] li[data-need]")
+    need = lambda i: page.locator(f"li[data-need-id='{i}']")
+    more = page.locator("[data-needs-more]")
+    press = lambda button: (page.wait_for_timeout(550), button.tap())
+    expect(page.locator("[data-needs-count]")).to_have_text("7")
+    expect(asks).to_have_count(3)
+    expect(more).to_have_text("Show 4 more")
+    expect(need(ids[0]).locator("[data-approve]")).to_be_visible()
+    measure = lambda: page.evaluate("""() => { const at = e => { const r = e.getBoundingClientRect(); return [Math.round(r.top), Math.round(r.bottom)]; };
+        const bots = [document.querySelector('[data-hero]'), ...document.querySelectorAll('[data-roster] li[data-bot]')].filter(e => e && e.offsetParent && e.getBoundingClientRect().height);
+        return {height: innerHeight, scrolled: document.querySelector('[data-roster] nav').scrollTop, rows: [...document.querySelectorAll('[data-needs] li[data-need]')].map(at), more: at(document.querySelector('[data-needs-more]')), bots: bots.slice(0, 2).map(at),
+            targets: [...document.querySelectorAll('[data-needs] li button:not([data-expand]), [data-needs] li a[data-review], [data-needs] li a[data-answer-run], [data-needs-more]')].map(e => Math.round(e.getBoundingClientRect().height * 10) / 10)}; }""")
+    seen = measure()
+    print("7 rows at 412x915:", json.dumps(seen))
+    check(seen["height"] == 915 and seen["scrolled"] == 0 and len(seen["bots"]) == 2 and seen["bots"][1][1] <= 915, f"the first two bots are not on the first screen: {seen}")
+    check(min(seen["targets"]) >= 44, f"touch targets: {seen['targets']}")
+    check(page.evaluate(FITS), "the page is wider than the screen")
+    if OUT:
+        page.screenshot(path=f"{OUT}/needs-7rows.png")
+
+    # opened, it stays open through what the stream brings and while a chat or a search is in front
+    more.tap()
+    expect(asks).to_have_count(7)
+    small = measure()["targets"]
+    check(min(small) >= 44, f"touch targets of all the rows: {small}")
+    ids.append(propose_run("Print the garden signs in size 3"))
+    expect(asks).to_have_count(8, timeout=5000)
+    page.get_by_role("searchbox", name="Search bots").fill("scout")
+    expect(asks).to_have_count(0)
+    page.get_by_role("searchbox", name="Search bots").fill("")
+    expect(asks).to_have_count(8)
+    more.tap()
+    expect(asks).to_have_count(3)
+    expect(more).to_have_text("Show 5 more")
+
+    # a row open for reading stays, and open, when newer ones arrive above it
+    big = propose_run("Print the big garden signs", prompt="Paint every sign green. " * 40)
+    expect(need(big)).to_be_visible(timeout=5000)
+    press(need(big).get_by_role("button", name="Read and decide"))
+    expect(need(big).locator("[data-whole-text]")).to_be_visible()
+    newer = [propose_run(f"Fold the garden signs {i}") for i in range(4)]
+    expect(more).to_have_text("Show 9 more", timeout=5000)
+    expect(asks).to_have_count(4)
+    expect(need(big).locator("[data-whole-text]")).to_be_visible()
+    # closed, it is not taken away either, until the reader folds the list
+    press(need(big).locator("[data-expand]"))
+    expect(need(big).locator("[data-whole-text]")).to_have_count(0)
+    expect(need(big)).to_be_visible()
+    more.tap()
+    more.tap()
+    expect(asks).to_have_count(3)
+
+    # nor one whose button was just pressed, while the server has yet to answer, or when it refuses
+    held = []
+    page.route("**/api/workflow-proposals/*/approve", lambda route: held.append(route))
+    press(need(newer[1]).get_by_role("button", name="Approve"))
+    eventually(lambda: len(held) == 1, "the approval was sent")
+    for i in range(4, 8):
+        propose_run(f"Fold the garden signs {i}")
+    expect(page.locator("[data-needs-count]")).to_have_text("17", timeout=5000)
+    expect(need(newer[1])).to_be_visible()
+    expect(asks).to_have_count(4)
+    held[0].fulfill(status=409, json={"error": "try again"})
+    expect(need(newer[1]).get_by_role("button", name="Approve")).to_be_enabled()
+    expect(need(newer[1])).to_be_visible()
+    page.unroute("**/api/workflow-proposals/*/approve")
+    app.done()
+
+
 def needs(browser):
     """The Needs you list: a row for each ask, on at most 3 lines, settled there in a tap or two; it follows what happens elsewhere."""
     settle_all()
@@ -2234,6 +2314,7 @@ def needs(browser):
         began = time.time()
         plain = propose_run(f"Print the garden signs {n}")
         expect(need(plain)).to_be_visible(timeout=5000)
+        expect(page.locator("[data-needs-more]")).to_have_count(0)
         check(time.time() - began < 5, f"a new ask took {time.time() - began:.1f} s to show")
         secret = propose_run(f"Post the garden signs {n}", '[{"name":"EXAMPLE_TOKEN"}]')
         add_goal("scout", f"Water the beds {n}", "active")
@@ -2254,6 +2335,19 @@ def needs(browser):
         control("sql", q=f"""INSERT INTO agent_approval_tokens (account_id, requested_host, requested_agent_id, reason, requested_scope, requested_scope_value, requested_actions, requested_ttl_seconds, claim_hash, request_expires_at, bot_id)
             SELECT account_id, 'host-1', 'bot:scout', '{reason}', 'run', '{run}', ARRAY['input'], 7200, 'y{n}', now() + interval '1 day', id FROM bots WHERE slug = 'scout'""")
         narrow = sql(f"SELECT id::text FROM agent_approval_tokens WHERE claim_hash = 'y{n}'")[0][0]
+        expect(page.locator("[data-needs-count]")).to_have_text("8", timeout=5000)
+
+        # the 3 newest show; one line opens the rest, the old ones last, and closes them again
+        more = page.locator("[data-needs-more]")
+        expect(asks).to_have_count(3)
+        expect(more).to_have_text("Show 5 more")
+        expect(page.locator("[data-needs-older]")).to_have_count(0)
+        more.click()
+        expect(more).to_have_text("Show fewer")
+        expect(asks).to_have_count(8 + 6)
+        more.click()
+        expect(asks).to_have_count(3)
+        more.click()
         for i in [secret, goal, wide, run, failed, big, narrow]:
             expect(need(i)).to_be_visible(timeout=5000)
         expect(asks).to_have_count(8 + 6)  # the six old runs are folded

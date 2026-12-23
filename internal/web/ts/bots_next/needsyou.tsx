@@ -6,13 +6,30 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent,
 import { querySQLRows } from "../api/client";
 import type { BotRosterRow } from "../api/types.gen";
 import { Engine } from "./engine";
-import { cardURL, needLists, previewOf, previewQuery, waited, type Need, type Preview } from "./needs";
+import { cardURL, foldNeeds, needLists, NEEDS_SHOWN, previewOf, previewQuery, waited, type Need, type Preview } from "./needs";
 import { AnswerButton, cx, Icon, Link, useApp, useEngine } from "./ui";
 
 /** A tap this soon after the rows moved was meant for the one that was there. */
 const MOVED_MS = 500;
 
+/** Marks is a set of rows, by key. */
+type Marks = Readonly<Record<string, true>>;
+
+const mark = (key: string, on: boolean) => (marks: Marks): Marks => {
+  const { [key]: _, ...rest } = marks;
+  return on ? { ...rest, [key]: true } : rest;
+};
+
+/** Use is what a row is told of the reader's use of it, and says of it. */
+interface Use {
+  opened: boolean;
+  busy: boolean;
+  setOpened: (on: boolean) => void;
+  setBusy: (on: boolean) => void;
+}
+
 export function NeedsYou(): ReactNode {
+  const engine = useEngine();
   const roster = useApp((s) => s.roster);
   const needs = useApp((s) => s.needs);
   const outbox = useApp((s) => s.outbox);
@@ -20,7 +37,15 @@ export function NeedsYou(): ReactNode {
   const now = Date.now(); // the roster renders again each minute
   const lists = useMemo(() => needLists(needs, outbox, settled, (id) => roster.find((b) => b.id === id)?.name ?? "a bot", Date.now()),
     [needs, outbox, settled, roster]);
-  const order = [...lists.recent, ...lists.older].map((n) => n.key).join(" ");
+  const all = useApp((s) => s.needsAll);
+  const olderOpen = useApp((s) => s.needsOlder);
+  // what the reader does with the rows: those they opened or pressed keep their place among the shown
+  const [opened, setOpened] = useState<Marks>({});
+  const [busy, setBusy] = useState<Marks>({});
+  const [touched, setTouched] = useState<Marks>({});
+  const active = (key: string): boolean => Boolean(opened[key] || busy[key]);
+  const fold = foldNeeds(lists, { all, olderOpen, touched, active });
+  const order = [...fold.shown, ...(fold.showOlder && olderOpen ? fold.older : [])].map((n) => n.key).join(" ");
   const moved = useRef(0);
   const first = useRef(true);
   useLayoutEffect(() => {
@@ -28,30 +53,53 @@ export function NeedsYou(): ReactNode {
     else moved.current = performance.now();
   }, [order]);
   const steady = (): boolean => performance.now() - moved.current >= MOVED_MS;
+  // an older row is in its own list, which stays while it is used
+  const touch = (n: Need): void => {
+    if (!n.older) setTouched(mark(n.key, true));
+  };
+  const use = (n: Need): Use => ({
+    opened: opened[n.key] === true, busy: busy[n.key] === true,
+    setOpened: (on) => { touch(n); setOpened(mark(n.key, on)); },
+    setBusy: (on) => { if (on) touch(n); setBusy(mark(n.key, on)); },
+  });
+  const toggle = useRef<HTMLButtonElement>(null);
+  const showAll = (on: boolean): void => {
+    if (!on) setTouched((marks) => Object.fromEntries(Object.keys(marks).filter(active).map((key) => [key, true])));
+    engine.store.set({ needsAll: on, ...(on ? {} : { needsOlder: fold.older.some((n) => active(n.key)) }) });
+    if (!on) requestAnimationFrame(() => toggle.current?.scrollIntoView({ block: "nearest" }));
+  };
   const rows = (list: Need[]): ReactNode => (
     <ul className="flex flex-col gap-1.5">
-      {list.map((n) => <NeedRow key={n.key} need={n} now={now} bot={roster.find((b) => b.id === n.botId)} steady={steady} />)}
+      {list.map((n) => <NeedRow key={n.key} need={n} now={now} bot={roster.find((b) => b.id === n.botId)} steady={steady} use={use(n)} />)}
     </ul>
   );
   const count = lists.recent.length;
+  const olderCount = lists.olderCount - (lists.older.length - fold.older.length);
   if (!count && !lists.olderCount) {
     return <p data-needs data-needs-none role="status" className="px-2.5 pb-2 text-[13px] text-muted">Nothing needs you</p>;
   }
   return (
-    <section data-needs aria-label="Needs you" className="pb-3">
-      <h2 className="flex items-center gap-2 px-2.5 pb-1.5 text-[13px] font-semibold text-muted">
+    <section data-needs aria-label="Needs you" className="pb-1">
+      <h2 className="flex items-center gap-2 px-2.5 pb-1 text-[13px] font-semibold text-muted">
         {count ? <>Needs you <span data-needs-count className="tabular-nums text-orange">{count}</span></> : "Nothing new needs you"}
       </h2>
-      {rows(lists.recent)}
-      {lists.olderCount > 0 && (
-        <details data-needs-older className="group/older mt-1.5">
+      {rows(fold.shown)}
+      {fold.showOlder && (
+        <details data-needs-older open={olderOpen} onToggle={(e) => engine.store.set({ needsOlder: e.currentTarget.open })} className="group/older mt-1.5">
           <summary className="tap flex items-center gap-1 px-2.5 py-1 text-[12.5px] font-medium text-muted pointer-coarse:min-h-11">
             <span className="inline-flex -rotate-90 transition-transform group-open/older:rotate-0"><Icon name="chevron" size={14} /></span>
-            {lists.olderCount} older {lists.olderCount === 1 ? "request" : "requests"}
+            {olderCount} older {olderCount === 1 ? "request" : "requests"}
           </summary>
-          {rows(lists.older)}
-          {lists.olderCount > lists.older.length && <p className="px-2.5 py-1 text-[12.5px] text-muted">The oldest {lists.olderCount - lists.older.length} are not listed here.</p>}
+          {rows(fold.older)}
+          {olderCount > fold.older.length && <p className="px-2.5 py-1 text-[12.5px] text-muted">The oldest {olderCount - fold.older.length} are not listed here.</p>}
         </details>
+      )}
+      {(fold.hidden > 0 || (all && lists.recent.length > NEEDS_SHOWN)) && (
+        <button ref={toggle} type="button" data-needs-more aria-expanded={all} onClick={() => showAll(!all)}
+          className="tap flex w-full items-center gap-1 px-2.5 py-1 text-left text-[12.5px] font-medium text-muted pointer-coarse:min-h-11">
+          <span className={cx("inline-flex transition-transform", all ? "rotate-180" : "rotate-0")}><Icon name="chevron" size={14} /></span>
+          {all ? "Show fewer" : `Show ${fold.hidden} more`}
+        </button>
       )}
     </section>
   );
@@ -61,10 +109,9 @@ const pill = "tap inline-flex shrink-0 items-center justify-center rounded-full 
 const primaryPill = cx(pill, "border-accent bg-accent text-on-accent hover:text-on-accent");
 const quietPill = cx(pill, "border-line-strong bg-transparent text-fg hover:text-fg");
 
-function NeedRow({ need: n, now, bot, steady }: { need: Need; now: number; bot: BotRosterRow | undefined; steady: () => boolean }): ReactNode {
+function NeedRow({ need: n, now, bot, steady, use }: { need: Need; now: number; bot: BotRosterRow | undefined; steady: () => boolean; use: Use }): ReactNode {
   const engine = useEngine();
-  const [busy, setBusy] = useState(false);
-  const [opened, setOpened] = useState(false);
+  const { opened, busy, setOpened, setBusy } = use;
   const ask = useRef<HTMLSpanElement>(null);
   const cut = useCut(ask, n.text);
   const preview = n.action === "preview" || (n.action === "decide" && cut);
@@ -93,13 +140,15 @@ function NeedRow({ need: n, now, bot, steady }: { need: Need; now: number; bot: 
   const toggle = (): void => {
     if (opened || steady()) setOpened(!opened);
   };
+  // on a phone one button goes beside the words; two would leave them too little room
+  const beside = !opened && n.action !== "decide" && n.kind !== "failed";
   return (
-    <li data-need={n.kind} data-need-id={n.id} className="flex flex-col gap-2 rounded-[14px] border border-solid border-line bg-raised px-3 py-2.5">
+    <li data-need={n.kind} data-need-id={n.id} className={cx("flex flex-col gap-1.5 rounded-[14px] border border-solid border-line bg-raised px-3 py-2", beside && "max-md:flex-row max-md:items-center max-md:gap-3 max-md:*:first:flex-1")}>
       {preview ? <button type="button" data-expand aria-expanded={opened} onClick={toggle} className={cx("tap text-left", body)}>{what}</button>
         : card ? <a href={card} onClick={open} className={body}>{what}</a> : chat ? <Link to={chat} className={body}>{what}</Link> : <div className={body}>{what}</div>}
       {preview && opened && <Whole need={n} card={card} busy={busy} act={act} />}
       <div className="flex flex-wrap gap-2 empty:hidden">
-        {preview && !opened && <button type="button" data-look aria-label={`Read and decide: ${n.text}`} onClick={toggle} className={primaryPill}>Read and decide</button>}
+        {preview && !opened && <button type="button" data-look aria-label={`Read and decide: ${n.text}`} onClick={toggle} className={primaryPill}>Read</button>}
         {n.action === "decide" && !preview && <>
           <button type="button" data-approve disabled={busy} aria-label={`Approve: ${n.text}`} onClick={act(() => engine.decide(n, true))} className={primaryPill}>Approve</button>
           <button type="button" data-not-now disabled={busy} aria-label={`Not now: ${n.text}`} onClick={act(() => engine.decide(n, false))} className={quietPill}>Not now</button>
