@@ -5665,7 +5665,9 @@ turn settling asks for the next as soon as it is due:
   outage passed gets an alert of its own, and a gate gets one until it runs again. An outage nothing
   was seen of for two days is over. For a bot that runs several turns at once, each lane's delay is
   its own: a chat that starts neither puts off the alert of a routine that cannot start beside it nor
-  has it sent again. A turn that waits only for its lane or for a place is not delayed.
+  has it sent again. A turn that waits only for its lane or for a place is not delayed, also when its
+  own start had failed before: it waits for a turn that has an agent. Behind turns that are themselves
+  only starting it goes on being delayed, so several that all fail, tried by turns, alert on time too.
   A one-time job that starts over 5 minutes late is told so, and to check first that it is still
   wanted and not already done, else to do nothing but say it skipped it. For example, what waits or
   was given up on: `SELECT bot_id, kind, status, error, start_failures, start_retry_at FROM bot_turns

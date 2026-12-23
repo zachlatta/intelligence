@@ -597,3 +597,242 @@ func TestGoalPausedAlertLinksToMessage(t *testing.T) {
 		t.Fatalf("held retry push = %+v, want URL %s", f.push.msgs, wantHeldURL)
 	}
 }
+
+// twoTurns are the ways a bot's two turns, first and second, share what only one can have at a time.
+var twoTurns = map[string]func(f *engineFixture) (first, second string){
+	"one turn at a time": func(f *engineFixture) (string, string) {
+		f.laneHosts()
+		f.bot(f.ann, "chief")
+		return f.twoChats()
+	},
+	"routines at two places, one kept for chat": func(f *engineFixture) (string, string) {
+		f.laneHosts()
+		f.bot(f.ann, "chief")
+		f.maxTurns("chief", 2)
+		return f.twoRoutines()
+	},
+	"routines beside a main chat that is the owner's": func(f *engineFixture) (string, string) {
+		f.onBot("chief", "Chief")
+		return f.twoRoutines()
+	},
+	"routines at two places beside a main chat that is the owner's": func(f *engineFixture) (string, string) {
+		f.onBot("chief", "Chief")
+		f.maxTurns("chief", 2)
+		return f.twoRoutines()
+	},
+	"one folder, on a host that keeps no lanes": func(f *engineFixture) (string, string) {
+		f.bot(f.ann, "chief")
+		f.maxTurns("chief", 3)
+		return f.twoChats()
+	},
+}
+
+func (f *engineFixture) twoChats() (first, second string) {
+	f.t.Helper()
+	first = f.say("chief", f.thread("chief", "Side"), "One.")
+	f.clock.Add(time.Second)
+	return first, f.say("chief", f.thread("chief", "More"), "Two.")
+}
+
+func (f *engineFixture) twoRoutines() (first, second string) {
+	f.t.Helper()
+	var runs [2]string
+	for i, name := range []string{"Sweep", "Digest"} {
+		r, err := f.s.CreateRoutine(f.ctx, f.ann, owner, "chief", RoutineSpec{Name: str(name), Instructions: str("Go."), Every: str("240h")})
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		if runs[i], err = f.s.RunRoutine(f.ctx, f.ann, owner, "chief", r.ID); err != nil {
+			f.t.Fatal(err)
+		}
+		f.clock.Add(time.Second)
+	}
+	return runs[0], runs[1]
+}
+
+// tryOnly has the next pass try turn id and no other that waits.
+func (f *engineFixture) tryOnly(id string) {
+	f.t.Helper()
+	f.exec(`UPDATE bot_turns SET start_retry_at = CASE WHEN id = $1 THEN $2::timestamptz ELSE $2::timestamptz + interval '1 day' END WHERE status = 'queued'`, id, f.clock.Now())
+}
+
+// Two turns that both cannot start, and cannot be tried at once, alert once, 10 minutes after the
+// first failed, whichever is tried when: the try of one is no reason to forget how long the other waits.
+func TestTwoTurnsThatCannotStartAlertOnTimeInEveryOrder(t *testing.T) {
+	t.Parallel()
+	const tries = 4 // an order is of this many tries, over and over
+	for name, setup := range twoTurns {
+		for order := range 1 << tries {
+			t.Run(fmt.Sprintf("%s/%0*b", name, tries, order), func(t *testing.T) {
+				t.Parallel()
+				f := newEngineFixture(t)
+				first, second := setup(f)
+				f.allDay("chief")
+				turns := [2]string{first, second}
+				for n := range 14 {
+					f.tryOnly(turns[order>>(n%tries)&1])
+					f.pass()
+					f.exec(`UPDATE bot_turns SET start_retry_at = NULL WHERE status = 'queued'`)
+					f.pass() // the other's time comes while this one is starting
+					f.refuseAll()
+					want := 0
+					if n >= 10 {
+						want = 1
+					}
+					f.alerts(want, fmt.Sprintf("after %d minutes", n))
+					f.clock.Add(time.Minute)
+				}
+			})
+		}
+	}
+}
+
+// Two turns with nowhere to start alert on time as well.
+func TestTwoTurnsWithNoHostAlertOnTime(t *testing.T) {
+	t.Parallel()
+	for name, sql := range map[string]string{
+		"their bot's own host is gone": `UPDATE bots SET host = 'gone'`,
+		"no host is connected":         `UPDATE hosts SET connected = false`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newEngineFixture(t)
+			f.bot(f.ann, "chief")
+			f.allDay("chief")
+			f.exec(sql)
+			f.twoChats()
+			f.pass()
+			f.clock.Add(alertAfter - time.Second)
+			f.pass()
+			f.alerts(0, "before 10 minutes")
+			f.clock.Add(time.Second)
+			f.pass()
+			f.alerts(1, "at 10 minutes")
+			f.failFor(30 * time.Minute)
+			f.alerts(1, "later")
+		})
+	}
+}
+
+// The same with the tries the engine makes of itself, on its own tick.
+func TestTwoTurnsThatCannotStartAlertOnTimeAsTheEngineRetriesThem(t *testing.T) {
+	t.Parallel()
+	for name, setup := range twoTurns {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newEngineFixture(t)
+			setup(f)
+			f.allDay("chief")
+			f.pass()
+			from := f.clock.Now()
+			f.refuseAll()
+			for f.clock.Now().Before(from.Add(40 * time.Minute)) {
+				f.clock.Add(Tick)
+				f.pass()
+				f.refuseAll()
+				switch waited := f.clock.Now().Sub(from); {
+				case waited < alertAfter:
+					f.alerts(0, waited.String())
+				case waited >= alertAfter+Tick:
+					f.alerts(1, waited.String())
+				}
+			}
+		})
+	}
+}
+
+// A turn that only waits for one that works alerts nobody, however long that takes: not one that was
+// never tried, nor one that failed to start before the other did start, slowly.
+func TestATurnBehindOneThatWorksIsNotAlerted(t *testing.T) {
+	t.Parallel()
+	for name, setup := range twoTurns {
+		for _, failed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/failed once %v", name, failed), func(t *testing.T) {
+				t.Parallel()
+				f := newEngineFixture(t)
+				waits, works := setup(f)
+				f.allDay("chief")
+				if failed {
+					f.tryOnly(waits)
+					f.pass()
+					f.refuseTurn(waits)
+				}
+				f.tryOnly(works)
+				f.pass()
+				f.exec(`UPDATE bot_turns SET start_retry_at = NULL WHERE id = $1`, waits)
+				for range 3 { // its agent takes a while to start
+					f.clock.Add(time.Minute)
+					f.pass()
+				}
+				if n := f.count(`SELECT count(*) FROM bot_turns WHERE start_delayed_since IS NOT NULL`); (n == 1) != failed {
+					t.Fatalf("%d turns are delayed while the other starts", n)
+				}
+				f.run(works, "agent-works")
+				for range 60 {
+					f.clock.Add(time.Minute)
+					f.pass()
+				}
+				f.alerts(0, "while the other works")
+				if n := f.count(`SELECT count(*) FROM bot_turns WHERE start_delayed_since IS NOT NULL`); n != 0 {
+					t.Fatalf("%d turns are delayed, want none: one works, and one waits for it", n)
+				}
+
+				f.end(works, nil)
+				for range 9 { // from here it cannot start: its 10 minutes begin now
+					f.tryOnly(waits)
+					f.pass()
+					f.refuseAll()
+					f.clock.Add(time.Minute)
+				}
+				f.alerts(0, "9 minutes after its turn came")
+				for range 2 {
+					f.tryOnly(waits)
+					f.pass()
+					f.refuseAll()
+					f.clock.Add(time.Minute)
+				}
+				f.alerts(1, "11 minutes after its turn came")
+			})
+		}
+	}
+}
+
+// Once two turns that could not start do, one after the other, nobody is told again, and the next
+// outage is a new one.
+func TestTwoTurnsThatRecoverAlertNoMore(t *testing.T) {
+	t.Parallel()
+	for name, setup := range twoTurns {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newEngineFixture(t)
+			first, second := setup(f)
+			f.allDay("chief")
+			turns := [2]string{first, second}
+			fail := func(minutes int) {
+				for n := range minutes {
+					f.tryOnly(turns[n%2])
+					f.pass()
+					f.refuseAll()
+					f.clock.Add(time.Minute)
+				}
+			}
+			fail(12)
+			f.alerts(1, "the outage")
+			for i, id := range turns {
+				f.tryOnly(id)
+				f.pass()
+				f.run(id, fmt.Sprintf("agent-%d", i))
+				f.exec(`UPDATE bot_turns SET start_retry_at = NULL WHERE status = 'queued'`)
+				for range 40 {
+					f.clock.Add(time.Minute)
+					f.pass()
+				}
+				f.end(id, nil)
+			}
+			f.alerts(1, "once both ran")
+			turns[0], turns[1] = f.twoChats()
+			fail(12)
+			f.alerts(2, "the next outage")
+		})
+	}
+}

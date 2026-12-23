@@ -654,7 +654,7 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 		}
 		ownFolder := b.ownFolder(lane)
 		if !ownFolder && b.Runtime == RuntimePaseo && mainBusy {
-			return nil, waitsItsTurnTx(ctx, tx, t.ID)
+			return nil, waitsItsTurnTx(ctx, tx, t.ID, now)
 		}
 		in := PromptInput{Bot: b, Turn: t, Files: map[string]string{}, GateSum: gateSum, GateData: gateData, Scheduled: scheduled, Now: now, HomeZone: e.HomeZone}
 		if in.OwnerZone, err = ownerZone(ctx, tx, account); err != nil {
@@ -962,7 +962,7 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 		var be *Error
 		switch {
 		case errors.Is(err, errFolderBusy):
-			return nil, waitsItsTurnTx(ctx, tx, t.ID)
+			return nil, waitsItsTurnTx(ctx, tx, t.ID, now)
 		case errors.Is(err, ErrNoHost):
 			return nil, noHostTx(ctx, tx, account, t, now) // stays queued until a host connects
 		case errors.As(err, &be):

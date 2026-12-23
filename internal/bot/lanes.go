@@ -83,6 +83,12 @@ func blocksNextTurn(now string) string {
 		OR a.settled_at IS NULL AND a.agent_id <> '' AND a.finished_at > ` + now + `::timestamptz - interval '1 day'))`
 }
 
+// heldByWork is the condition that a turn a, as of now, has an agent and keeps the folder it works in
+// (blocksNextTurn). A turn that is only starting has none yet, and may never get one.
+func heldByWork(now string) string {
+	return `(a.status <> 'starting' AND ` + blocksNextTurn(now) + `)`
+}
+
 // goalBusy is the condition on a goal g, as of now, that holds back its next round: its thread has
 // a turn queued or one that blocks the next, or the turn of the bot that made it is still at work.
 // A message there that waits to be tried again holds the goal up no more than another thread does.
@@ -102,9 +108,12 @@ func ofMainChat(a string) string {
 // expression) is how many of its turns run at once. One place is always left for chat. A bot whose main chat is
 // the owner's alone (owner_main) keeps that place for the main chat, beside what else it runs: the owner waits for
 // none of it. Places in the function are counted as mustWait counts them.
-func hasPlace(t, b, n string) string {
+func hasPlace(t, b, n string) string { return hasPlaceBeside(t, b, n, `'starting', 'running'`) }
+
+// hasPlaceBeside is hasPlace with only the turns of the given statuses (an SQL list) taking places.
+func hasPlaceBeside(t, b, n, statuses string) string {
 	active := func(and string) string {
-		return `(SELECT count(*) FROM bot_turns r WHERE r.bot_id = ` + t + `.bot_id AND r.status IN ('starting', 'running')` + and + `)`
+		return `(SELECT count(*) FROM bot_turns r WHERE r.bot_id = ` + t + `.bot_id AND r.status IN (` + statuses + `)` + and + `)`
 	}
 	return `CASE WHEN ` + b + `.owner_main THEN ` + ofMainChat(t) + ` OR ` + active(` AND NOT `+ofMainChat("r")) + ` < greatest(` + n + ` - 1, 1)
 			OR ` + t + `.from_owner AND ` + t + `.kind = 'message' AND ` + active("") + ` < ` + n + `

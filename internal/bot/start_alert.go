@@ -39,22 +39,25 @@ func noHostTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, now time.Ti
 }
 
 // waitTheirTurn forgets the delay of the queued turns that wait for others of their bot to end (their
-// lane's, or for a place): they are not, or no longer, ones that cannot start. bot "" is every bot's.
+// lane's, or for a place): they are not, or no longer, ones that cannot start. Only a turn that has an
+// agent counts as one to wait for. One that is starting may fail too, and turns that all fail to start,
+// tried by turns, would forget each other's delay for ever. bot "" is every bot's.
 func waitTheirTurn(ctx context.Context, q interface {
 	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
 }, bot string, now time.Time) error {
 	_, err := q.Exec(ctx, `UPDATE bot_turns t SET start_delayed_since = NULL FROM bots b
 		WHERE b.id = t.bot_id AND t.status = 'queued' AND t.start_delayed_since IS NOT NULL AND ($1 = '' OR t.bot_id::text = $1)
-		  AND (EXISTS (SELECT 1 FROM bot_turns a WHERE a.bot_id = t.bot_id AND `+blocksNextTurn("$2")+`
+		  AND (EXISTS (SELECT 1 FROM bot_turns a WHERE a.bot_id = t.bot_id AND `+heldByWork("$2")+`
 				AND (a.lane_id = t.lane_id OR coalesce(b.max_turns, $3::int) = 1 AND NOT b.owner_main OR b.runtime = 'paseo' AND (b.repo <> '' OR b.repo_url <> '')))
-			OR NOT (`+hasPlace("t", "b", "coalesce(b.max_turns, $3::int)")+`))`,
+			OR NOT (`+hasPlaceBeside("t", "b", "coalesce(b.max_turns, $3::int)", "'running'")+`))`,
 		bot, now, DefaultMaxTurns)
 	return err
 }
 
 // waitsItsTurnTx is waitTheirTurn of turn id, which waits for the bot's main folder.
-func waitsItsTurnTx(ctx context.Context, tx pgx.Tx, id string) error {
-	_, err := tx.Exec(ctx, `UPDATE bot_turns SET start_delayed_since = NULL WHERE id = $1 AND start_delayed_since IS NOT NULL`, id)
+func waitsItsTurnTx(ctx context.Context, tx pgx.Tx, id string, now time.Time) error {
+	_, err := tx.Exec(ctx, `UPDATE bot_turns t SET start_delayed_since = NULL WHERE t.id = $1 AND t.start_delayed_since IS NOT NULL
+		AND EXISTS (SELECT 1 FROM bot_turns a WHERE a.bot_id = t.bot_id AND NOT a.own_folder AND a.runtime <> 'container' AND `+heldByWork("$2")+`)`, id, now)
 	return err
 }
 
