@@ -66,6 +66,52 @@ func TestAnAnswerIsNoRequestSoTheNextStepCanBeHandedOn(t *testing.T) {
 	}
 }
 
+// What the owner should know before the outcome A tells them itself, as it asks C. C's answer then changes
+// nothing for them, so A keeps quiet: one post in all. The prompt of the turn that hears an answer says how.
+func TestTheOwnerIsToldOnceBetweenTwoSteps(t *testing.T) {
+	t.Parallel()
+	f := newEngineFixture(t)
+	a, c := f.onBot("chief", "Chief"), f.onBot("moss", "Moss")
+	f.onBot("scout", "Scout")
+	f.primary(a)
+	asked := f.post1("chief", owner, NewMessage{Text: "Is the boathouse free on Friday?"})
+	f.pass()
+	f.run(asked.TurnID, "agent-a")
+	toB, err := f.s.Delegate(f.ctx, f.ann, "host-1", asked.TurnID, "scout", "Is the boathouse free on Friday?")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.says(asked.TurnID, "Scout is looking.")
+	f.does(toB.TurnID, "agent-b", "It is free.")
+
+	heard := f.hears(a, "agent-a-bg")
+	has(t, "the prompt with an answer", f.promptOf(heard), "the owner is told nothing until then: what you say here is not posted",
+		"`intelligence bot notify --reason asked`, in a sentence or two", "another post only if it changes something for them")
+	if n := f.notify(heard, Notice{Title: "The boathouse is free", Body: "Moss will hold it for Friday.", Reason: ReasonAsked}); n.Post != PostPosted {
+		t.Fatalf("A's word to the owner = %+v", n)
+	}
+	toC, err := f.s.Delegate(f.ctx, f.ann, "host-1", heard, "moss", "Hold the boathouse for Friday.")
+	if err != nil {
+		t.Fatalf("A told the owner, and cannot take the next step: %v", err)
+	}
+	f.says(heard, "Told them, and Moss is asked.")
+	f.does(toC.TurnID, "agent-c", "It is held.")
+	f.says(f.hears(a, "agent-a-bg"), "")
+	for range 3 {
+		f.clock.Add(time.Minute)
+		f.pass()
+	}
+	f.wantChat("A's main chat", a.DefaultThreadID, "user owner: Is the boathouse free on Friday?", "bot bot: Scout is looking.",
+		"bot bot: **The boathouse is free**\n\nMoss will hold it for Friday.")
+	f.wantChat("C's main chat", c.DefaultThreadID)
+	if n := f.count(`SELECT count(*) FROM bot_owner_posts`); n != 1 {
+		t.Errorf("the owner got %d posts, want one", n)
+	}
+	if n := f.count(`SELECT count(*) FROM bot_turns WHERE status IN ('queued', 'starting', 'running')`); n != 0 {
+		t.Errorf("%d turns go on", n)
+	}
+}
+
 // A and B that answer each other stop: a chain has five requests, whoever began it, and the sixth is
 // refused in words that say what to do instead. A turn begun by something else begins a chain anew.
 func TestAChainOfRequestsAndAnswersStops(t *testing.T) {

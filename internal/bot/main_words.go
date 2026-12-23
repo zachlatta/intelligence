@@ -378,7 +378,12 @@ func (in PromptInput) backgroundRules() string {
 	}
 	if in.Bot.Primary && slices.ContainsFunc(in.Messages, func(m Message) bool { return m.answerTo != 0 }) {
 		b.WriteString("With that answer you may ask another bot for the next step (`intelligence bot delegate`). Its answer wakes you as this one did, and the owner is told nothing until then: " +
-			"what you say here is not posted.\n")
+			"what you say here is not posted.")
+		if in.Other.Asked != nil {
+			b.WriteString(" If they should know something now, say so with `intelligence bot notify --reason asked`, in a sentence or two; " +
+				"the later outcome then comes as another post only if it changes something for them, else keep quiet.")
+		}
+		b.WriteString("\n")
 	}
 	b.WriteString("Bring something to the owner only when it needs them, as a short post in your main chat that they can answer on the spot: " + notifyCommand +
 		" (`decision`: only they can decide it, one at a time, the next waits; `asked`: the outcome of something they asked for; `urgent`: harm or a missed deadline if they do not see it today). " +
