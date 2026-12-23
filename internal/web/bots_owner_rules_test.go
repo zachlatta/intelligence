@@ -10,12 +10,13 @@ import (
 	"testing"
 
 	"github.com/zachlatta/intelligence/internal/bot"
+	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
 func TestBotOwnerRulesAPI(t *testing.T) {
 	t.Parallel()
-	h, _ := dbServer(t)
+	h, d := dbServer(t)
 	ts := h.(*testServer)
 	acct := ts.acct.ID
 	hostKey := keyOf(t, h, "host-1")
@@ -201,9 +202,40 @@ func TestBotOwnerRulesAPI(t *testing.T) {
 			t.Fatalf("approve = %d %s", rec.Code, rec.Body)
 		}
 	}
+	// What the bot is told: the old prompt until the owner approves the new one, then that and their rules.
+	rep := wfReport()
+	rep.Paseo.Providers = withStartingOrchestrator([]hostclient.Provider{{Name: "claude", Available: true, Models: []hostclient.Model{{ID: "claude-opus-5-5"}, {ID: "claude-haiku-5-5"}}}})
+	sendReport(t, h, rep)
+	firstTurn := func(text string) (args hostclient.BotTurnStartArgs) {
+		t.Helper()
+		rec := call(t, h, http.MethodPost, "/api/bots/example-bot/messages", `{"text":"`+text+`"}`, sameOriginFetch)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("message = %d %s", rec.Code, rec.Body)
+		}
+		var m bot.Message
+		decodeBotBody(t, rec.Body.Bytes(), &m)
+		if err := ts.srv.botEngine.Pass(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		var raw []byte
+		if err := d.Owner.QueryRow(t.Context(), `SELECT args FROM commands WHERE kind = $1 AND args->>'turnId' = $2`, hostclient.BotTurnStartKind, m.TurnID).Scan(&raw); err != nil {
+			t.Fatalf("the turn did not start: %v", err)
+		}
+		decodeBotBody(t, raw, &args)
+		if rec := call(t, h, http.MethodPost, "/api/bots/example-bot/turns/"+m.TurnID+"/cancel", `{}`, sameOriginFetch); rec.Code/100 != 2 {
+			t.Fatalf("cancel = %d %s", rec.Code, rec.Body)
+		}
+		return args
+	}
+	if args := firstTurn("Before"); strings.Contains(args.Prompt, "Owner standing rules") || strings.Contains(args.Prompt, "fleet-wide") {
+		t.Errorf("a bot on the legacy prompt got the new one:\n%s", args.Prompt)
+	}
 	approve(`{"operation":"bot_update","botSlug":"example-bot","summary":"Use the new prompt","bot":{"legacyPrompt":false}}`)
 	if got := isLegacy("example-bot"); got != false {
 		t.Errorf("after the update proposal legacy_prompt = %v", got)
+	}
+	if args := firstTurn("After"); !strings.Contains(args.Prompt, "## Owner standing rules\n\n- By the CLI.") || !strings.Contains(args.Prompt, "fleet-wide") {
+		t.Errorf("after the owner approved the new prompt, the bot's lacks the rules:\n%s", args.Prompt)
 	}
 	denied("turning legacyPrompt on", http.MethodPut, "/api/bots/example-bot", `{"legacyPrompt":true}`)
 	if got := isLegacy("example-bot"); got != false {

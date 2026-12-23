@@ -89,7 +89,7 @@ export function StandingRulesDialog({ onClose }: { onClose: () => void }): React
         <header className="flex items-start gap-2">
           <div className="min-w-0 flex-1">
             <h2 className="text-base font-semibold">Standing rules</h2>
-            <p className="meta">Shared across all your bots and injected into every turn. Leave empty for no prompt overhead.</p>
+            <p className="meta">Your bots follow these on every turn, except a bot whose Settings say Use legacy prompt: untick it there first.</p>
           </div>
           <IconButton icon="close" label="Close standing rules" onClick={leave} />
         </header>

@@ -58,7 +58,11 @@ COMMENT ON COLUMN bot_turns.owner_rules_hash IS 'SHA-256 of bot_owner_rules.cont
 ALTER TABLE bots
     ADD COLUMN legacy_prompt boolean NOT NULL DEFAULT false;
 
-COMMENT ON COLUMN bots.legacy_prompt IS 'When true, BuildPrompt uses the legacy prompt layout (pre-two-tier rules, bare skill paths) and omits account-level owner standing rules';
+-- Every bot there now keeps the prompt it has: its owner moves it to the new one when they choose.
+-- Bots made from here on start with the new one. updated_at stays, so open proposals stay valid.
+UPDATE bots SET legacy_prompt = true;
+
+COMMENT ON COLUMN bots.legacy_prompt IS 'When true, BuildPrompt uses the legacy prompt layout (pre-two-tier rules, bare skill paths) and omits account-level owner standing rules. True for every bot made before this column, false for a new one';
 
 ALTER TABLE hosts
     ADD COLUMN bot_keep_files boolean NOT NULL DEFAULT false;

@@ -3,7 +3,7 @@
     "id": "bot-skills-and-standing-rules",
     "released": "2026-12-23",
     "title": "Standing rules across all bots, and richer bot-local skills",
-    "summary": "In Bots (/bots), tap the Standing rules button beside + New bot to set the rules every bot follows (up to 16 KiB, with history); only you can change them. A bot's Settings can keep it on its previous prompt, without them. Bot-local skills now show their frontmatter descriptions in prompts, sync companion text files inside each skill's directory (up to one subdirectory deep) across hosts and containers, and show a non-blocking size note in prompts and the Skills tab when a SKILL.md exceeds 16 KiB.",
+    "summary": "In Bots (/bots), tap the Standing rules button beside + New bot to set rules for all your bots (up to 16 KiB, with history); only you can change them. The bots you already have keep the prompt they had, without the rules, until you untick Use legacy prompt in their Settings; new bots follow the rules from the start. Bot-local skills now show their frontmatter descriptions in prompts, sync companion text files inside each skill's directory (up to one subdirectory deep) across hosts and containers, and show a non-blocking size note in prompts and the Skills tab when a SKILL.md exceeds 16 KiB.",
     "media": "bot-skills-and-standing-rules.png",
     "mediaAlt": "The Bots app at /bots on a local instance with throwaway data, showing the Standing rules dialog open over the bot roster with account-wide rules, revision metadata, byte counter, and Save, History, and Close buttons."
   },

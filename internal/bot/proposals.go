@@ -37,7 +37,7 @@ type BotSnapshot struct {
 	BGModelGroup   string            `json:"bgModelGroup,omitempty"`
 	PreferModel    bool              `json:"preferModel,omitempty"`
 	BGPreferModel  bool              `json:"bgPreferModel,omitempty"`
-	LegacyPrompt   bool              `json:"legacyPrompt,omitempty"`
+	LegacyPrompt   *bool             `json:"legacyPrompt,omitempty"` // nil in a snapshot from before it: the bot keeps what it has
 	Runtime        string            `json:"runtime"`
 	Host           string            `json:"host,omitempty"`
 	Repo           string            `json:"repo,omitempty"`
@@ -127,7 +127,7 @@ func snapshotFromBot(b Bot, deleted bool, files map[string]string) BotSnapshot {
 		BGModelGroup:   b.BGModelGroup,
 		PreferModel:    b.PreferModel,
 		BGPreferModel:  b.BGPreferModel,
-		LegacyPrompt:   b.LegacyPrompt,
+		LegacyPrompt:   &b.LegacyPrompt,
 		Runtime:        b.Runtime,
 		Host:           b.Host,
 		Repo:           b.Repo,
@@ -521,11 +521,17 @@ func saveSnapshot(ctx context.Context, tx pgx.Tx, id string, s BotSnapshot, now 
 		quiet = *s.QuietHours
 	}
 	quietJSON, _ := json.Marshal(quiet)
+	var legacy bool
+	if s.LegacyPrompt != nil {
+		legacy = *s.LegacyPrompt
+	} else if err := tx.QueryRow(ctx, `SELECT legacy_prompt FROM bots WHERE id = $1`, id).Scan(&legacy); err != nil {
+		return err
+	}
 	return saveSettings(ctx, tx, Bot{ID: id, Name: s.Name, Role: s.Role, Primary: s.Primary, Status: s.Status, Provider: s.Provider,
 		Model: s.Model, Thinking: s.Thinking, BGProvider: s.BGProvider, BGModel: s.BGModel, BGThinking: s.BGThinking, Runtime: s.Runtime,
 		Host: s.Host, Repo: s.Repo, RepoURL: s.RepoURL, NotifyPolicy: s.NotifyPolicy, QuietHours: quietJSON, Emoji: s.Emoji,
 		ModelGroupID: s.ModelGroupID, BGModelGroupID: s.BGModelGroupID, MaxTurns: s.MaxTurns, OwnerMain: s.OwnerMain,
-		PreferModel: s.PreferModel, BGPreferModel: s.BGPreferModel, LegacyPrompt: s.LegacyPrompt}, now)
+		PreferModel: s.PreferModel, BGPreferModel: s.BGPreferModel, LegacyPrompt: legacy}, now)
 }
 
 // ApplyProposalTx applies an approved bot_create, bot_update or bot_delete proposal atomically.
@@ -557,7 +563,7 @@ func (s *Store) ApplyProposalTx(ctx context.Context, tx pgx.Tx, account int64, a
 			account, proposed.Slug, proposed.Name, proposed.Role, proposed.Primary, tmpl,
 			proposed.Provider, proposed.Model, proposed.Thinking, proposed.BGProvider, proposed.BGModel, proposed.BGThinking,
 			proposed.Runtime, proposed.Host, proposed.Repo, proposed.RepoURL, proposed.NotifyPolicy, quietJSON,
-			actorName, now, proposed.Emoji, proposed.ModelGroupID, proposed.BGModelGroupID, proposed.PreferModel, proposed.BGPreferModel, proposed.LegacyPrompt).Scan(&id)
+			actorName, now, proposed.Emoji, proposed.ModelGroupID, proposed.BGModelGroupID, proposed.PreferModel, proposed.BGPreferModel, proposed.LegacyPrompt != nil && *proposed.LegacyPrompt).Scan(&id)
 		switch {
 		case isUnique(err, "bots_account_slug"):
 			return "", nil, false, toWorkflowErr(conflict("this account already has a bot named %s", proposed.Slug))

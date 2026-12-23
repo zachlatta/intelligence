@@ -5326,14 +5326,14 @@ replace any of them.
 
 **The owner's standing rules.** One text of at most 16 KiB for the whole account (`bot_owner_rules`,
 each version kept in `bot_owner_rule_revisions`), which every bot's prompt carries as `## Owner
-standing rules` (its first 4,000 characters; nothing when it is empty). A continuing session is told
+standing rules` (its first 4,000 characters; nothing when it is empty), but for a bot with `legacy_prompt` (below). A continuing session is told
 the new text at its next turn after a change (`bot_turns.owner_rules_hash`). As every bot follows
 them, only the owner writes them: **Standing rules** beside + New bot on `/bots`, `PUT
 /api/bots/owner-rules`, or `intelligence bot owner-rules set --content @rules.md --session-file
 <path>` with a signed-in browser's session cookie value. An agent token, whatever its actions, and a
 host key are refused (403), and a token's attempt is recorded (`bot_owner_rules_edit`; a refused read, `bot_owner_rules_read`). Any bot reads
 them (`intelligence bot owner-rules get`, or `/api/sql`). A bot with `legacy_prompt` (`legacyPrompt`, **Use legacy
-prompt** in its Settings; false unless set) keeps the prompt from before them: no standing
+prompt** in its Settings; true for each bot made before the setting came, false for a new one) keeps the prompt from before them: no standing
 rules, its skills as bare paths, and the earlier skill rules, byte for byte
 (`TestPromptLegacyOptOutMatchesPreChangeByteForByte`). As that takes a bot off the rules, only the owner
 changes it, either way, or approves a proposal that does (`intelligence bot propose update <bot>

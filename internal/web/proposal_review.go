@@ -154,8 +154,9 @@ func botProposalChanges(a, b *bot.BotSnapshot) []proposalChange {
 	add("Background provider", a.BGProvider, b.BGProvider)
 	add("Background model", a.BGModel, b.BGModel)
 	add("Background thinking", a.BGThinking, b.BGThinking)
-	if a.LegacyPrompt != b.LegacyPrompt {
-		add("Legacy prompt (no standing rules)", strconv.FormatBool(a.LegacyPrompt), strconv.FormatBool(b.LegacyPrompt))
+	legacy := func(s *bot.BotSnapshot) bool { return s.LegacyPrompt != nil && *s.LegacyPrompt }
+	if legacy(a) != legacy(b) {
+		add("Legacy prompt (no standing rules)", strconv.FormatBool(legacy(a)), strconv.FormatBool(legacy(b)))
 	}
 	add("Runtime", a.Runtime, b.Runtime)
 	add("Host", a.Host, b.Host)
