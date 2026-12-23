@@ -1076,5 +1076,46 @@ describe("mcp review app", () => {
       await settle();
       expect(h.sent.filter((m) => m.method === "ui/notifications/size-changed").length).toBeGreaterThan(sizeBefore);
     });
+
+    test("transient refreshStatus failures keep the approval card and warn only after three failures in a row", async () => {
+      const embedURL = `${ORIGIN}/embed/workflow-proposals/${PROPOSAL}?token=tok1`;
+      let failQuery = false;
+      const h = start((sql) => {
+        if (failQuery) return { isError: true, content: [{ type: "text", text: "network blip" }] };
+        if (sql.includes("workflow_prefills")) return { isError: false, structuredContent: { columns: [], rows: [] } };
+        return sqlResult({
+          id: PROPOSAL, operation: "run", summary: "Run docs build", input: "Build docs", host: "host-1", repo: "/w/app",
+          asker_name: "Scout", workflow_name: "Docs", effective_status: "pending", revision: 1, dep_count: 0,
+        });
+      }, ORIGIN, {}, chatHost);
+      await settle();
+      h.deliver({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: { id: PROPOSAL, approvalURL: `${ORIGIN}/workflow-proposals/${PROPOSAL}`, embedURL } } });
+      await settle();
+      expect(document.querySelector("iframe.embed-frame")).not.toBeNull();
+      expect(document.querySelector(".error")).toBeNull();
+
+      // 1st and 2nd failures in a row: keep the card and embed, no error shown.
+      failQuery = true;
+      for (let i = 0; i < 2; i++) {
+        env!.window.document.dispatchEvent(new Event("visibilitychange") as never);
+        await settle();
+        expect(document.querySelector("iframe.embed-frame")).not.toBeNull();
+        expect(document.querySelector(".card-summary")).not.toBeNull();
+        expect(document.querySelector(".error")).toBeNull();
+      }
+      // 3rd failure in a row: still keep the card and embed, and show the warning inline.
+      env!.window.document.dispatchEvent(new Event("visibilitychange") as never);
+      await settle();
+      expect(document.querySelector("iframe.embed-frame")).not.toBeNull();
+      expect(document.querySelector(".card-summary")).not.toBeNull();
+      expect(document.querySelector(".error")?.textContent).toContain("network blip");
+
+      // A successful refresh clears the warning and resets the failure count.
+      failQuery = false;
+      env!.window.document.dispatchEvent(new Event("visibilitychange") as never);
+      await settle();
+      expect(document.querySelector(".error")).toBeNull();
+      expect(document.querySelector("iframe.embed-frame")).not.toBeNull();
+    });
   });
 });

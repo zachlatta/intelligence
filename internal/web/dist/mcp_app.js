@@ -13,6 +13,8 @@
     prefill: null,
     status: null,
     readError: "",
+    refreshFailures: 0,
+    refreshWarning: "",
     actionError: "",
     actionBusy: false,
     deferred: false,
@@ -687,6 +689,8 @@ WHERE t.id = '$ID' LIMIT 1`;
       state.status = state.details;
       if (wantsPrefill(t))
         state.prefill = (await query(prefillSQL(t)))[0] ?? null;
+      state.refreshFailures = 0;
+      state.refreshWarning = "";
       state.readError = state.details ? "" : "Not found in this account.";
     } catch (e) {
       state.readError = "Could not read live status: " + (e instanceof Error ? e.message : String(e));
@@ -740,9 +744,14 @@ WHERE t.id = '$ID' LIMIT 1`;
         state.prefill = (await query(prefillSQL(t)))[0] ?? state.prefill;
       else if (wantsPrefill(t))
         state.prefill = (await query(prefillSQL(t)))[0] ?? null;
+      state.refreshFailures = 0;
+      state.refreshWarning = "";
       state.readError = "";
     } catch (e) {
-      state.readError = "Could not read live status: " + (e instanceof Error ? e.message : String(e));
+      state.refreshFailures++;
+      if (state.refreshFailures >= 3) {
+        state.refreshWarning = "Could not check live status: " + (e instanceof Error ? e.message : String(e));
+      }
     }
     state.checkedAt = new Date;
     render();
@@ -1859,6 +1868,8 @@ WHERE t.id = '$ID' LIMIT 1`;
         card.append(el("p", "error", state.actionError));
       if (state.readError)
         card.append(el("p", "error", state.readError));
+      else if (state.refreshWarning)
+        card.append(el("p", "error", state.refreshWarning));
       body.replaceWith(card);
       syncEmbed(embedSlot, t);
       if (state.detailsOpen)
@@ -1915,6 +1926,8 @@ WHERE t.id = '$ID' LIMIT 1`;
     for (const r of compactRisks(t, d, s)) {
       card.append(el("p", r.danger ? "risk-box danger" : "risk-box", r.text));
     }
+    if (state.refreshWarning)
+      card.append(el("p", "error", state.refreshWarning));
     body.replaceWith(card);
     factsObserver?.disconnect();
     let cutNow = false;
@@ -1984,7 +1997,7 @@ WHERE t.id = '$ID' LIMIT 1`;
     const app = document.getElementById("app");
     if (!app)
       return;
-    const sig = JSON.stringify([compactMode, state.args, state.toolError, state.target, state.details, state.prefill, state.status, state.readError, state.actionError, state.actionBusy, state.deferred, state.detailsOpen, state.readOpened, state.measuredCut, state.confirmRevoke, state.changedWhileOpen, compactMode ? false : state.polling, state.unfamiliar, compactMode && embedState === "unavailable"]);
+    const sig = JSON.stringify([compactMode, state.args, state.toolError, state.target, state.details, state.prefill, state.status, state.readError, state.refreshWarning, state.actionError, state.actionBusy, state.deferred, state.detailsOpen, state.readOpened, state.measuredCut, state.confirmRevoke, state.changedWhileOpen, compactMode ? false : state.polling, state.unfamiliar, compactMode && embedState === "unavailable"]);
     if (sig === lastRender) {
       if (footEl)
         footEl.textContent = footText();
@@ -2165,6 +2178,8 @@ WHERE t.id = '$ID' LIMIT 1`;
     renderPrefill(card);
     if (state.readError)
       card.append(el("p", "error", state.readError));
+    else if (state.refreshWarning)
+      card.append(el("p", "error", state.refreshWarning));
     const actions = el("div", "actions");
     const open = el("button", "primary", t?.kind === "ask" || t?.kind === "signoff" ? "Open in Intelligence to answer" : "Open in Intelligence");
     open.type = "button";

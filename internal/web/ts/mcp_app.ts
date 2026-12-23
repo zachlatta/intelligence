@@ -59,6 +59,8 @@ interface State {
   prefill: Row | null;
   status: Row | null;
   readError: string;
+  refreshFailures: number;
+  refreshWarning: string;
   actionError: string;
   actionBusy: boolean;
   deferred: boolean;
@@ -80,6 +82,8 @@ const state: State = {
   prefill: null,
   status: null,
   readError: "",
+  refreshFailures: 0,
+  refreshWarning: "",
   actionError: "",
   actionBusy: false,
   deferred: false,
@@ -744,6 +748,8 @@ async function loadDetails(): Promise<void> {
     state.details = readRow(t, rows[0]);
     state.status = state.details;
     if (wantsPrefill(t)) state.prefill = (await query(prefillSQL(t)))[0] ?? null;
+    state.refreshFailures = 0;
+    state.refreshWarning = "";
     state.readError = state.details ? "" : "Not found in this account.";
   } catch (e) {
     state.readError = "Could not read live status: " + (e instanceof Error ? e.message : String(e));
@@ -792,9 +798,14 @@ async function refreshStatus(): Promise<void> {
     }
     if (t.prefillId) state.prefill = (await query(prefillSQL(t)))[0] ?? state.prefill;
     else if (wantsPrefill(t)) state.prefill = (await query(prefillSQL(t)))[0] ?? null;
+    state.refreshFailures = 0;
+    state.refreshWarning = "";
     state.readError = "";
   } catch (e) {
-    state.readError = "Could not read live status: " + (e instanceof Error ? e.message : String(e));
+    state.refreshFailures++;
+    if (state.refreshFailures >= 3) {
+      state.refreshWarning = "Could not check live status: " + (e instanceof Error ? e.message : String(e));
+    }
   }
   state.checkedAt = new Date();
   render();
@@ -1837,6 +1848,7 @@ function renderCompact(shell: Element, body: Element, embedSlot: Element, detail
     card.append(line);
     if (state.actionError) card.append(el("p", "error", state.actionError));
     if (state.readError) card.append(el("p", "error", state.readError));
+  else if (state.refreshWarning) card.append(el("p", "error", state.refreshWarning));
     body.replaceWith(card);
     syncEmbed(embedSlot, t);
     if (state.detailsOpen) detailsSlot.replaceChildren(buildCompactDetails(t, d, s));
@@ -1891,6 +1903,7 @@ function renderCompact(shell: Element, body: Element, embedSlot: Element, detail
   for (const r of compactRisks(t, d, s)) {
     card.append(el("p", r.danger ? "risk-box danger" : "risk-box", r.text));
   }
+  if (state.refreshWarning) card.append(el("p", "error", state.refreshWarning));
 
   body.replaceWith(card);
   factsObserver?.disconnect();
@@ -1968,7 +1981,7 @@ function render(): void {
   const app = document.getElementById("app");
   if (!app) return;
   // M3: omit state.polling and transient embedState in compactMode so unchanged polls never redraw or reset scrollTop.
-  const sig = JSON.stringify([compactMode, state.args, state.toolError, state.target, state.details, state.prefill, state.status, state.readError, state.actionError, state.actionBusy, state.deferred, state.detailsOpen, state.readOpened, state.measuredCut, state.confirmRevoke, state.changedWhileOpen, compactMode ? false : state.polling, state.unfamiliar, compactMode && embedState === "unavailable"]);
+  const sig = JSON.stringify([compactMode, state.args, state.toolError, state.target, state.details, state.prefill, state.status, state.readError, state.refreshWarning, state.actionError, state.actionBusy, state.deferred, state.detailsOpen, state.readOpened, state.measuredCut, state.confirmRevoke, state.changedWhileOpen, compactMode ? false : state.polling, state.unfamiliar, compactMode && embedState === "unavailable"]);
   if (sig === lastRender) {
     if (footEl) footEl.textContent = footText();
     return;
@@ -2142,6 +2155,7 @@ function render(): void {
   renderPrefill(card);
 
   if (state.readError) card.append(el("p", "error", state.readError));
+  else if (state.refreshWarning) card.append(el("p", "error", state.refreshWarning));
 
   const actions = el("div", "actions");
   const open = el("button", "primary", t?.kind === "ask" || t?.kind === "signoff" ? "Open in Intelligence to answer" : "Open in Intelligence");
