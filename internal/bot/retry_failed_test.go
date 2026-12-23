@@ -100,6 +100,14 @@ func TestATurnThatRepliedOrIsARoutinesIsNotRetried(t *testing.T) {
 	if n := f.count(`SELECT count(*) FROM bot_turns`); n != 1 {
 		t.Fatalf("turns = %d, want 1", n)
 	}
+	// RetryTurnWithResume atomically resumes the paused bot and queues the retry turn.
+	resumed, err := f.s.RetryTurnWithResume(f.ctx, f.ann, owner, "chief", m.TurnID, true)
+	if err != nil || resumed.Status != TurnQueued {
+		t.Fatalf("RetryTurnWithResume = %+v (%v)", resumed, err)
+	}
+	if b, err := f.s.Get(f.ctx, f.ann, "chief"); err != nil || b.Status != StatusActive {
+		t.Fatalf("bot status after resume+retry = %+v (%v)", b, err)
+	}
 }
 
 // TestARetriedFailureIsNotAlertedLater: a failure whose alert quiet hours held back is not told of

@@ -173,18 +173,18 @@ function OutState({ out }: { out: OutMessage }): ReactNode {
 }
 
 /** StartLine says why a turn could not start and whether it is being tried again, with a Retry once it is not. */
-function StartLine({ start, retry, className }: { start: BotStreamStart; retry: (turnId: string) => Promise<boolean>; className?: string }): ReactNode {
+function StartLine({ start, retry, retryLabel = "Retry", className }: { start: BotStreamStart; retry: (turnId: string) => Promise<boolean>; retryLabel?: string; className?: string }): ReactNode {
   const { before, at, after } = startText(start);
   return (
     <div className={cx("text-[13px] leading-normal", start.retrying ? "text-muted" : "text-fg-2", className)} role="status" title={start.detail}
       data-start={start.turnId} data-retrying={start.retrying || undefined}>
       <span>{before}{at && <Time at={at} />}{after}</span>
-      {start.canRetry && <StartRetry retry={() => retry(start.turnId)} className="ml-2" />}
+      {start.canRetry && retryLabel && <StartRetry retry={() => retry(start.turnId)} label={retryLabel} className="ml-2" />}
     </div>
   );
 }
 
-function StartRetry({ retry, className }: { retry: () => Promise<boolean>; className?: string }): ReactNode {
+function StartRetry({ retry, label = "Retry", className }: { retry: () => Promise<boolean>; label?: string; className?: string }): ReactNode {
   const [busy, setBusy] = useState(false); // until the stream says it is being tried again
   const click = (): void => {
     setBusy(true);
@@ -192,24 +192,24 @@ function StartRetry({ retry, className }: { retry: () => Promise<boolean>; class
   };
   return (
     <button type="button" disabled={busy} onClick={click}
-      className={cx("tap rounded-full border border-solid border-line-strong px-3.5 py-1 font-semibold text-fg hover:bg-raised disabled:opacity-60", className)}>Retry</button>
+      className={cx("tap rounded-full border border-solid border-line-strong px-3.5 py-1 font-semibold text-fg hover:bg-raised disabled:opacity-60", className)}>{label}</button>
   );
 }
 
 /** OtherMessage is what another bot or an agent wrote to this one: on the other side from the owner's words, under its name. */
-function OtherMessage({ message, start, next, retry }: { message: BotStreamMessage; start?: BotStreamStart; next?: boolean; retry: (turnId: string) => Promise<boolean> }): ReactNode {
+function OtherMessage({ message, start, next, retry, retryLabel }: { message: BotStreamMessage; start?: BotStreamStart; next?: boolean; retry: (turnId: string) => Promise<boolean>; retryLabel?: string }): ReactNode {
   return (
     <>
       <div className="mb-1 text-[13px] font-semibold text-fg-2 wrap-anywhere" data-sender>{message.sender}</div>
       <Html html={message.html} className="rounded-[20px] border border-solid border-line-strong px-4 py-2.5 text-[15px] leading-normal" />
-      {start && <StartLine start={start} retry={retry} className="mt-1.5" />}
+      {start && <StartLine start={start} retry={retry} retryLabel={retryLabel} className="mt-1.5" />}
       <Meta m={message} agentUrl="" next={next} />
     </>
   );
 }
 
 /** UserMessage is the owner's own message, sent or being sent. */
-function UserMessage({ message, out, start, next, retry }: { message: BotStreamMessage | null; out: OutMessage | null; start?: BotStreamStart; next?: boolean; retry: (turnId: string) => Promise<boolean> }): ReactNode {
+function UserMessage({ message, out, start, next, retry, retryLabel }: { message: BotStreamMessage | null; out: OutMessage | null; start?: BotStreamStart; next?: boolean; retry: (turnId: string) => Promise<boolean>; retryLabel?: string }): ReactNode {
   const bubble = "on-raised rounded-[20px] bg-raised px-4 py-2.5 text-[15px] leading-normal";
   return (
     <>
@@ -219,19 +219,19 @@ function UserMessage({ message, out, start, next, retry }: { message: BotStreamM
           {out?.files.map((f, i) => <div key={i} className="text-[12.5px] text-muted">{f}</div>)}
         </div>
       )}
-      {start && <StartLine start={start} retry={retry} className="mt-1.5 text-right" />}
+      {start && <StartLine start={start} retry={retry} retryLabel={retryLabel} className="mt-1.5 text-right" />}
       {message ? <Meta m={message} agentUrl="" next={next} /> : out && <OutState out={out} />}
     </>
   );
 }
 
 /** TurnFailed says why a turn that did start ended without a reply, with a Retry; what the machine said is behind Details. */
-function TurnFailed({ turn, retry }: { turn: BotStreamTurn; retry: (turnId: string) => Promise<boolean> }): ReactNode {
+function TurnFailed({ turn, retry, retryLabel = "Retry" }: { turn: BotStreamTurn; retry: (turnId: string) => Promise<boolean>; retryLabel?: string }): ReactNode {
   return (
     <div className="rounded-xl bg-red-bg px-4 py-2 text-[13.5px]" role="status" data-turn-failed={turn.id}>
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
         <span className="min-w-0 text-red"><strong className="font-semibold">Not answered.</strong> {turn.failure}</span>
-        {turn.canRetry && <StartRetry retry={() => retry(turn.id)} />}
+        {turn.canRetry && retryLabel && <StartRetry retry={() => retry(turn.id)} label={retryLabel} />}
       </div>
       <details className="group/why text-[12.5px] text-fg-2">
         <summary className="tap inline-flex items-center gap-1 py-1">Details<span className="inline-flex transition-transform group-open/why:rotate-180"><Icon name="chevron" size={13} /></span></summary>
@@ -260,17 +260,17 @@ export const FoldRow = memo(function FoldRow({ item, open, toggle }: { item: Fol
   );
 }, (a, b) => a.open === b.open && a.toggle === b.toggle && (["key", "who", "about", "count", "failed", "from", "to"] as const).every((k) => a.item[k] === b.item[k]));
 
-export const Row = memo(function Row({ item, send, retry }: { item: Exclude<ChatItem, FoldItem>; send: (text: string) => Promise<void>; retry: (turnId: string) => Promise<boolean> }): ReactNode {
+export const Row = memo(function Row({ item, send, retry, retryLabel = "Retry" }: { item: Exclude<ChatItem, FoldItem>; send: (text: string) => Promise<void>; retry: (turnId: string) => Promise<boolean>; retryLabel?: string }): ReactNode {
   const role = item.kind === "message" ? item.message.role : item.kind === "out" ? "user" : item.kind === "start" ? "system" : "bot";
   const id = item.kind === "message" ? item.message.id : undefined;
   const turn = item.kind === "message" ? item.message.turnId : item.kind === "out" ? undefined : item.kind === "start" ? item.start.turnId : item.turn.id;
   const other = item.kind === "message" && role === "user" && !item.message.fromOwner;
   let body: ReactNode;
-  if (item.kind === "failed") body = <TurnFailed turn={item.turn} retry={retry} />;
-  else if (item.kind === "start") body = <StartLine start={item.start} retry={retry} className="text-center" />;
-  else if (other) body = <OtherMessage message={item.message} start={item.start} next={item.next} retry={retry} />;
+  if (item.kind === "failed") body = <TurnFailed turn={item.turn} retry={retry} retryLabel={retryLabel} />;
+  else if (item.kind === "start") body = <StartLine start={item.start} retry={retry} retryLabel={retryLabel} className="text-center" />;
+  else if (other) body = <OtherMessage message={item.message} start={item.start} next={item.next} retry={retry} retryLabel={retryLabel} />;
   else if (role === "user") body = <UserMessage message={item.kind === "message" ? item.message : null} out={item.kind === "out" ? item.out : null}
-    start={item.kind === "message" ? item.start : undefined} next={item.kind === "message" && item.next} retry={retry} />;
+    start={item.kind === "message" ? item.start : undefined} next={item.kind === "message" && item.next} retry={retry} retryLabel={retryLabel} />;
   else if (role === "bot") {
     body = item.kind === "message"
       ? <BotReply message={item.message} turn={null} html={item.message.html} doing="" steps={item.steps} startedAt={item.startedAt} agentUrl={item.agentUrl} send={send} />
@@ -282,7 +282,7 @@ export const Row = memo(function Row({ item, send, retry }: { item: Exclude<Chat
       {body}
     </article>
   );
-}, (a, b) => a.send === b.send && a.retry === b.retry && sameItem(a.item, b.item));
+}, (a, b) => a.send === b.send && a.retry === b.retry && a.retryLabel === b.retryLabel && sameItem(a.item, b.item));
 
 function sameItem(a: ChatItem, b: ChatItem): boolean {
   if (a.kind === "message" && b.kind === "message") return a.message === b.message && a.agentUrl === b.agentUrl && a.start === b.start && a.next === b.next && (a.steps === b.steps || (!a.steps.length && !b.steps.length));

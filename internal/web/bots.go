@@ -468,15 +468,18 @@ func (a *app) cancelBotTurn(account int64, actor bot.Actor) http.HandlerFunc {
 	}
 }
 
-// retryBotTurn: POST /api/bots/{id}/turns/{tid}/retry {}: 200 the queued turn: the same one when it
-// could not start, else a new one with its messages; 409 for a turn that is not to be retried.
+// retryBotTurn: POST /api/bots/{id}/turns/{tid}/retry {"resume"?}: 200 the queued turn: the same
+// one when it could not start, else a new one with its messages; 409 for a turn that is not to be
+// retried. When resume is true, a paused bot is resumed in the same transaction.
 func (a *app) retryBotTurn(account int64, actor bot.Actor) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		var req struct{}
+		var req struct {
+			Resume bool `json:"resume,omitempty"`
+		}
 		if !decodeBot(w, r, &req) {
 			return
 		}
-		t, err := a.bots.RetryTurn(r.Context(), account, actor, r.PathValue("id"), r.PathValue("tid"))
+		t, err := a.bots.RetryTurnWithResume(r.Context(), account, actor, r.PathValue("id"), r.PathValue("tid"), req.Resume)
 		if err != nil {
 			botAnswer(w, err)
 			return

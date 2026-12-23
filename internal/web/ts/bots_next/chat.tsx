@@ -131,7 +131,9 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
     scroller.current?.keep(fold.key);
     setUnfolded((was) => (isOpen(fold, was) ? new Set([...was].filter((id) => id < fold.from || id > fold.to)) : new Set(was).add(fold.to)));
   }, []);
-  const retry = useCallback((turnId: string) => engine.retryTurn(botId, turnId), [engine, botId]);
+  const paused = bot?.status === "paused";
+  const retry = useCallback((turnId: string) => engine.retryTurn(botId, turnId, paused), [engine, botId, paused]);
+  const retryLabel = bot?.archived ? "" : paused ? "Resume and retry" : "Retry";
   const sendFromCard = useCallback((text: string) => engine.send(botId, threadId, text, []), [engine, botId, threadId]);
 
   if (!bot) return null;
@@ -153,12 +155,12 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
             {items.map((item) => (
               <Fragment key={item.key}>
                 {item.key === newAt && <NewLine />}
-                {item.kind !== "fold" ? <Row item={item} send={sendFromCard} retry={retry} /> : (
+                {item.kind !== "fold" ? <Row item={item} send={sendFromCard} retry={retry} retryLabel={retryLabel} /> : (
                   <>
                     <FoldRow item={item} open={isOpen(item, unfolded)} toggle={toggle} />
                     {isOpen(item, unfolded) && (
                       <>
-                        {item.items.map((i) => i.kind !== "fold" && <Row key={i.key} item={i} send={sendFromCard} retry={retry} />)}
+                        {item.items.map((i) => i.kind !== "fold" && <Row key={i.key} item={i} send={sendFromCard} retry={retry} retryLabel={retryLabel} />)}
                         <button type="button" onClick={() => toggle(item)} data-fold-close
                           className="tap flex items-center justify-center gap-1.5 self-center rounded-full px-3.5 py-1 text-[13px] font-medium text-fg-2 hover:bg-raised">
                           <span className="inline-flex rotate-180"><Icon name="chevron" size={14} /></span>Fold {item.count === 1 ? "it" : `these ${item.count} messages`}

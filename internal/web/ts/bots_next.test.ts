@@ -1144,5 +1144,20 @@ describe("in a page", () => {
       expect(thread().open.id).toBe(5);
       expect(thread().open.jump).toBe(true);
     });
+
+    test("retryTurn sends resume: true when resuming a paused bot", async () => {
+      const bodies: { url: string; body: unknown }[] = [];
+      globalThis.fetch = (async (url: string, init?: RequestInit) => {
+        bodies.push({ url: String(url), body: init?.body ? JSON.parse(String(init.body)) : null });
+        return new Response(JSON.stringify({}), { headers: { "Content-Type": "application/json" } });
+      }) as unknown as typeof fetch;
+      begin();
+      await engine.retryTurn("chief", "t-1");
+      await engine.retryTurn("chief", "t-2", true);
+      expect(bodies.filter((b) => b.url.endsWith("/retry"))).toEqual([
+        { url: "/api/bots/chief/turns/t-1/retry", body: {} },
+        { url: "/api/bots/chief/turns/t-2/retry", body: { resume: true } },
+      ]);
+    });
   });
 });

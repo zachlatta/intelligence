@@ -430,8 +430,19 @@ func turnRunsTx(ctx context.Context, tx pgx.Tx, id string, c commandRow, now tim
 // its routine's instructions, are done once. One that ran and failed without a reply keeps its
 // failure, and a new turn (the one returned) takes its messages, so they are answered once.
 func (s *Store) RetryTurn(ctx context.Context, account int64, actor Actor, ref, turnID string) (Turn, error) {
+	return s.RetryTurnWithResume(ctx, account, actor, ref, turnID, false)
+}
+
+// RetryTurnWithResume is RetryTurn, also resuming a paused bot atomically when resume is true.
+func (s *Store) RetryTurnWithResume(ctx context.Context, account int64, actor Actor, ref, turnID string, resume bool) (Turn, error) {
 	retry := ""
 	out, err := s.changeBotTurn(ctx, account, actor, ActionBotTurnRetry, ref, turnID, func(tx pgx.Tx, b Bot, t Turn, now time.Time) error {
+		if resume && b.Status == StatusPaused {
+			if _, err := tx.Exec(ctx, `UPDATE bots SET status = $2, updated_at = $3 WHERE id = $1`, b.ID, StatusActive, now); err != nil {
+				return err
+			}
+			b.Status = StatusActive
+		}
 		if t.Status == TurnFailed && !t.StartFailed {
 			var err error
 			retry, err = retryFailedTx(ctx, tx, b, t, now)

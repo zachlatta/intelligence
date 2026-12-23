@@ -736,8 +736,8 @@ export class Engine {
   }
 
   /** retryTurn puts a turn that could not start back in the queue; the stream then says so. */
-  retryTurn(botId: string, turnId: string): Promise<boolean> {
-    return this.attempt(() => fetchJSON("POST", `/api/bots/${encodeURIComponent(botId)}/turns/${encodeURIComponent(turnId)}/retry`, {},
+  retryTurn(botId: string, turnId: string, resume = false): Promise<boolean> {
+    return this.attempt(() => fetchJSON("POST", `/api/bots/${encodeURIComponent(botId)}/turns/${encodeURIComponent(turnId)}/retry`, resume ? { resume: true } : {},
       { redirectOnUnauthorized: true }));
   }
 
@@ -753,12 +753,12 @@ export class Engine {
   }
 
   /** retryNeed sends a message again that was not sent, or has the bot try again to answer one. */
-  async retryNeed(n: Need): Promise<boolean> {
+  async retryNeed(n: Need, resume = false): Promise<boolean> {
     if (n.kind === "unsent") {
       this.outbox.retry(n.id);
       return true;
     }
-    const ok = await this.retryTurn(n.botId, n.id);
+    const ok = await this.retryTurn(n.botId, n.id, resume);
     if (ok) this.settle(n.key);
     return ok;
   }

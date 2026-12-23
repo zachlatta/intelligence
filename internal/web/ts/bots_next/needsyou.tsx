@@ -159,8 +159,11 @@ function NeedRow({ need: n, now, bot, steady, use }: { need: Need; now: number; 
         {n.action === "answer" && (n.kind === "goal"
           ? bot && <AnswerButton bot={bot} goal={{ id: n.id, threadId: n.threadId, title: n.text }} />
           : <a data-answer-run href={card} onClick={open} aria-label={`Answer: ${n.text}`} className={primaryPill}>Answer</a>)}
-        {n.action === "retry" && !n.lostFiles && (
-          <button type="button" data-retry disabled={busy} aria-label={`Retry: ${n.text}`} onClick={act(() => engine.retryNeed(n))} className={primaryPill}>Retry</button>)}
+        {n.action === "retry" && !n.lostFiles && !(n.kind === "failed" && bot?.archived) && (
+          <button type="button" data-retry disabled={busy}
+            aria-label={`${n.kind === "failed" && bot?.status === "paused" ? "Resume and retry" : "Retry"}: ${n.text}`}
+            onClick={act(() => engine.retryNeed(n, n.kind === "failed" && bot?.status === "paused"))}
+            className={primaryPill}>{n.kind === "failed" && bot?.status === "paused" ? "Resume and retry" : "Retry"}</button>)}
         {n.kind === "failed" && (
           <button type="button" data-dismiss disabled={busy} aria-label={`Never mind: ${n.text}`} onClick={act(() => engine.dismiss(n))} className={quietPill}>Never mind</button>)}
         {n.lostFiles && chat && <Link to={chat} label={`Open: ${n.text}`} className={quietPill}>Open</Link>}
