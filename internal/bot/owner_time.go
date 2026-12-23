@@ -37,9 +37,7 @@ func reportZone(ctx context.Context, tx pgx.Tx, account int64, name string, now 
 }
 
 // ownerZone is the zone the account's owner last reported, or nil when none is known.
-func ownerZone(ctx context.Context, q interface {
-	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
-}, account int64) (*time.Location, error) {
+func ownerZone(ctx context.Context, q querier, account int64) (*time.Location, error) {
 	var name string
 	err := q.QueryRow(ctx, `SELECT time_zone FROM owner_time_zones WHERE account_id = $1`, account).Scan(&name)
 	if errors.Is(err, pgx.ErrNoRows) {
