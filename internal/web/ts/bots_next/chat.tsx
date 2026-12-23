@@ -329,7 +329,7 @@ function Header({ bot, threadId, thread: chat }: { bot: BotRosterRow; threadId: 
   const offlineSnapshot = offlineUpdated !== "";
   const known = chat.ready && !offline && !offlineSnapshot;
   const live = known ? liveStatus(chat) : null;
-  const status = known ? threadStatus(chat, threadId) : "";
+  const status = known ? threadStatus(chat) : "";
   let line: ReactNode;
   if (offlineSnapshot) line = "Offline";
   else if (offline) line = "Reconnecting…";

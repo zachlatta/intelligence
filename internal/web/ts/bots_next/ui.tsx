@@ -123,7 +123,7 @@ export function MessageLink({ chat, to, children, className }: { chat: Chat; to:
 }
 
 /** AnswerButton opens the thread of a goal that waits, its box ready to answer. */
-export function AnswerButton({ bot, goal, className, label = "Answer", quiet = false }: { bot: BotRosterRow; goal: GoalRef; className?: string; label?: string; quiet?: boolean }): ReactNode {
+export function AnswerButton({ bot, goal, className, label = "Answer", quiet = false, disabled = false }: { bot: BotRosterRow; goal: GoalRef; className?: string; label?: string; quiet?: boolean; disabled?: boolean }): ReactNode {
   const engine = useEngine();
   const answer = (): void => {
     // within the tap itself: a phone opens its keyboard only for a box focused there
@@ -131,8 +131,8 @@ export function AnswerButton({ bot, goal, className, label = "Answer", quiet = f
     window.dispatchEvent(new CustomEvent("bots-next:answer", { detail: { threadId: goal.threadId } }));
   };
   return (
-    <button type="button" data-answer={goal.id} aria-label={`${label}: ${goal.title}`} onClick={answer}
-      className={cx("tap shrink-0 rounded-full border border-solid px-3.5 py-1 text-[13px] font-semibold", quiet ? "border-line-strong text-fg hover:bg-raised" : "border-accent bg-accent text-on-accent", className)}>{label}</button>
+    <button type="button" data-answer={goal.id} aria-label={`${label}: ${goal.title}`} disabled={disabled} onClick={answer}
+      className={cx("tap shrink-0 rounded-full border border-solid px-3.5 py-1 text-[13px] font-semibold disabled:pointer-events-none disabled:opacity-60", quiet ? "border-line-strong text-fg hover:bg-raised" : "border-accent bg-accent text-on-accent", className)}>{label}</button>
   );
 }
 

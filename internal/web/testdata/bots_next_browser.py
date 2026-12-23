@@ -2965,6 +2965,57 @@ def saved_cards(browser):
     app.done()
 
 
+def saved_posts(browser):
+    """In a chat shown from its saved copy a post in the main chat cannot be answered or dismissed until the live chat is here; one closed meanwhile never can."""
+    api("PUT", "/api/bots/scout", {"ownerMain": True})
+    back = sql("SELECT background_thread_id::text FROM bot_status WHERE slug = 'scout'")[0][0]
+    api("POST", "/api/bots/scout/messages", {"text": "Look into both", "threadId": back})
+    turn = control("start", thread=back)
+    for post in [{"title": "Which place for the picnic?", "body": "Maple Park or the boathouse?", "reason": "decision"}, {"title": "The van needs its form today", "body": "The office closes at 18:00.", "reason": "urgent"}]:
+        control("host", turn=turn, path="notify", body=json.dumps(post))
+    app = App(browser, f"{ROOT}/scout", **SMALL_PHONE)
+    decision, urgent = app.chat.locator("[data-post=decision]"), app.chat.locator("[data-post=urgent]")
+    line = app.chat.locator("[data-background-line]")
+    expect(decision.get_by_role("button", name="Dismiss")).to_be_enabled()
+    expect(line).to_have_count(1)
+
+    asked, held, slow = [], [], [True]
+    app.page.goto(base + ROOT)
+    app.page.evaluate("window.samePage = true")
+    expect(app.roster("scout")).to_be_visible()
+    app.page.route(re.compile(r"/api/bots/[^/]+/stream\?"), lambda route: held.append(route) if slow[0] else route.continue_())
+    app.page.on("request", lambda r: asked.append(f"{r.method} {r.url}") if r.method == "POST" and not re.search(r"/api/sql$", r.url) else None)
+    app.roster("scout").locator("a").tap()
+    expect(app.chat.locator("[data-status]")).to_have_text("Updating…")
+    expect(line).to_have_count(0)
+    buttons = [decision.get_by_role("button", name="Answer"), decision.get_by_role("button", name="Dismiss"), urgent.get_by_role("button", name="Reply")]
+    for b in buttons:
+        expect(b).to_be_disabled()
+        b.scroll_into_view_if_needed()
+        box = b.bounding_box()
+        app.page.touchscreen.tap(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+    shoot(app, "saved-posts-held")
+    # dismissed on another device
+    post = sql("SELECT id::text FROM bot_owner_posts WHERE reason = 'decision'")[0][0]
+    req = urllib.request.Request(f"{base}/api/bots/scout/posts/{post}/dismiss", data=b"{}", method="POST", headers={"Content-Type": "application/json", "Sec-Fetch-Site": "same-origin", "Cookie": f"{cookie_name}={cookie_value}"})
+    with urllib.request.urlopen(req) as resp:
+        check(resp.status == 204, f"dismiss answered {resp.status}")
+    app.page.wait_for_timeout(300)
+    expect(app.chat.locator("[data-answering]")).to_have_count(0)
+    check(not asked, f"asked from a saved copy: {asked}")
+
+    slow[0] = False
+    for route in held:
+        route.continue_()
+    expect(app.chat.locator("[data-updating]")).to_have_count(0)
+    expect(decision).to_have_attribute("data-post-status", "dismissed")
+    expect(decision.get_by_role("button")).to_have_count(0)
+    expect(line).to_have_count(1)
+    urgent.get_by_role("button", name="Reply").tap()
+    expect(app.chat.locator("[data-answering]")).to_contain_text("The van needs its form today")
+    app.done()
+
+
 def live(browser):
     """The chat's header says what the bot is doing now; a tap on it shows the steps, with Stop, wherever the chat is scrolled."""
     chief = main_thread("chief")
@@ -3026,10 +3077,34 @@ def live(browser):
     side = api("POST", "/api/bots/chief/threads", {"title": "Side plan"})["id"]
     api("POST", "/api/bots/chief/messages", {"text": "On the side", "threadId": side})
     turn = control("start", thread=side)
-    expect(status).to_have_text("Working in background…")
+    expect(app.roster("chief").locator("[data-preview]")).to_have_text("Working…")
+    expect(status).to_have_text(re.compile("claude"))
     expect(button).to_have_count(0)
     control("finish", turn=turn, status="succeeded")
+
+    # with a background, its line says so, once; this chat's own step stays in the header, and each opens its own
+    line = app.chat.locator("[data-background-line]")
+    api("PUT", "/api/bots/chief", {"ownerMain": True})
+    back = eventually(lambda: sql("SELECT background_thread_id::text FROM bot_status WHERE slug = 'chief' AND background_thread_id IS NOT NULL"), "the background")[0][0]
+    api("POST", "/api/bots/chief/messages", {"text": "For the background", "threadId": back})
+    aside = control("start", thread=back)
+    expect(line).to_have_text("Working in the background")
     expect(status).to_have_text(re.compile("claude"))
+    check(app.chat.get_by_text(re.compile("in (the )?background", re.I)).count() == 1, "the background is said twice")
+    api("POST", "/api/bots/chief/messages", {"text": "And here"})
+    here = control("start", thread=chief)
+    control("tool", turn=here, text="git status", status="running")
+    expect(status).to_have_text("Checking the code")
+    expect(line).to_have_count(1)
+    button.tap()
+    expect(log.locator("li")).to_have_text(["Checking the code"])
+    shoot(app, "live-and-background")
+    app.page.keyboard.press("Escape")
+    control("tool", turn=aside, text="go test ./...", status="running")
+    line.tap()
+    expect(app.chat).to_have_attribute("data-pane", back)
+    expect(status).to_have_text("Running tests")
+    check(app.page.evaluate(FITS), "the page is wider than the screen")
     app.done()
 
 

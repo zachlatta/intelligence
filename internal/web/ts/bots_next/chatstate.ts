@@ -23,7 +23,7 @@ interface Posted {
 export interface ThreadState {
   /** ready: the stream has sent what there is; before it, an empty thread may only be loading. */
   ready: boolean;
-  /** updating: messages are this device's saved copy, shown until the stream is ready; nothing else here is known yet, so no card in them can be used. */
+  /** updating: messages are this device's saved copy, shown until the stream is ready; nothing else here is known yet, so no card or post in them can be used. */
   updating?: boolean;
   messages: BotStreamMessage[]; // by id, each once
   turns: BotStreamTurn[]; // this thread's newest, newest first
@@ -267,10 +267,9 @@ export function liveStatus(t: ThreadState): LiveStatus | null {
 }
 
 /** threadStatus is the chat header's word for a thread with no turn at work (liveStatus); "" when idle. */
-export function threadStatus(t: ThreadState, threadId: string): string {
+export function threadStatus(t: ThreadState): string {
   const queued = queuedTurns(t).length;
   if (queued) return queued > 1 ? `Queued (${queued})` : "Queued";
-  if (t.bot?.workingThreads?.some((id) => id !== threadId)) return "Working in background…";
   if (t.bot?.status === "paused") return "Paused";
   if (t.bot?.status === "archived") return "Archived";
   return "";

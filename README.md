@@ -6043,8 +6043,7 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   each says Working or Queued while it is) and its living
   pages, a quiet second line (its model, or, while the thread shown has a turn at work, what that turn is
   doing now in plain words; a tap on it shows the turn's steps so far, for how long, and Stop, without
-  moving the chat; `Queued` while one only waits, and `Working in background…` while only other
-  threads work)
+  moving the chat; `Queued` while one only waits)
   and three icons: New chat, Workspace and Settings. The chat starts with the thread's last 100 messages, and scrolling up loads the ones before them, page by page to the first, without moving what you read; Markdown rendered (raw HTML shown as
   text) with local times, then follows `GET /api/bots/{id}/stream`: new messages, what the bot is
   doing, and the running turn's agent's activity, with a link to its live transcript. The bot's
@@ -6161,7 +6160,8 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   - A chat not yet seen this visit shows its saved copy at once, under **Updating…**, and its box
     works, while its stream sends the chat as it is now, which then replaces the copy in one go
     (`Engine.showCached`). Until then nothing is marked read, no answer is taken from the copy
-    about what waits, its cards (approvals) are drawn dimmed and cannot be used, and there is no Stop:
+    about what waits, its cards (approvals) and posts (**Answer**, **Dismiss**) are drawn dimmed
+    and cannot be used, and there is no Stop:
     only the box works. Each card is then drawn anew from the live data, so one answered meanwhile
     never works again. A copy opened offline, or by **Latest**, is held the same way. A reader who scrolled in the copy is not moved. A copy that an older version
     saved is made whole as it is read (`completeThread` in `offline_cache.ts`), or left out.

@@ -8,7 +8,7 @@ import { mountMCPAppCard, type MountedMCPApp } from "../bots/mcp_host";
 import { showFiles } from "./attachments";
 import { doingNow, startText, type ChatItem, type FoldItem, type OutMessage } from "./chatstate";
 import { patchHTML } from "./html";
-import { AnswerButton, cx, Icon, MessageLink, Time, useApp, useEngine, type Chat } from "./ui";
+import { AnswerButton, cx, Icon, MessageLink, Time, useEngine, type Chat } from "./ui";
 
 /** Html shows HTML the server rendered, changing only the blocks that changed. */
 export function Html({ html, className }: { html: string; className?: string }): ReactNode {
@@ -148,10 +148,9 @@ function PostReason({ post, chat }: { post: BotStreamPost; chat: Chat }): ReactN
   );
 }
 
-/** PostFoot links to the work a post is about, and takes the owner's answer. */
-function PostFoot({ post, chat }: { post: BotStreamPost; chat: Chat }): ReactNode {
+/** PostFoot links to the work a post is about, and takes the owner's answer, but not in a saved copy of the chat: it may have one already. */
+function PostFoot({ post, chat, saved }: { post: BotStreamPost; chat: Chat; saved: boolean }): ReactNode {
   const engine = useEngine();
-  const offline = useApp((s) => s.offlineUpdated !== "");
   const [busy, setBusy] = useState(false);
   const open = post.status === "posted" && !chat.bot.archived;
   const decision = post.reason === "decision";
@@ -162,8 +161,8 @@ function PostFoot({ post, chat }: { post: BotStreamPost; chat: Chat }): ReactNod
   const link = "tap inline-flex items-center text-[13px] text-muted hover:text-fg hover:underline";
   return (
     <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1">
-      {open && <AnswerButton bot={chat.bot} goal={{ id: post.id, threadId: chat.threadId, title: post.title, post: true }} label={decision ? "Answer" : "Reply"} quiet={!decision} />}
-      {open && decision && !offline && <button type="button" disabled={busy} onClick={dismiss} className={cx(link, "disabled:opacity-60")}>Dismiss</button>}
+      {open && <AnswerButton bot={chat.bot} goal={{ id: post.id, threadId: chat.threadId, title: post.title, post: true }} label={decision ? "Answer" : "Reply"} quiet={!decision} disabled={saved} />}
+      {open && decision && <button type="button" disabled={busy || saved} onClick={dismiss} className={cx(link, "disabled:opacity-60")}>Dismiss</button>}
       {CLOSED[post.status] && <span className="text-[13px] font-medium text-fg-2">{post.answerId
         ? <MessageLink chat={chat} to={{ id: post.answerId, threadId: chat.threadId }} className="tap inline-flex items-center text-fg-2 hover:underline">{CLOSED[post.status]}</MessageLink> : CLOSED[post.status]}</span>}
       {post.about.map((m, i) => <MessageLink key={m.id} chat={chat} to={m} className={link}>{post.about.length > 1 ? `Background message ${i + 1}` : "See the background"}</MessageLink>)}
@@ -184,7 +183,7 @@ function BotReply(props: { message: BotStreamMessage | null; turn: BotStreamTurn
       {(turn || steps.length > 0) && <Doing text={text} steps={steps} turn={turn} open={open} onToggle={setOpen} />}
       {post && <PostReason post={post} chat={chat} />}
       {html && <Html html={html} className="text-base" />}
-      {post && <PostFoot post={post} chat={chat} />}
+      {post && <PostFoot post={post} chat={chat} saved={props.saved} />}
       {message?.cards?.map((c) => c.appUrl && <McpApp key={c.id} card={c} saved={props.saved} send={props.send} />)}
       {message?.backupModel && (
         <p className="mt-1.5 text-xs text-muted wrap-anywhere" data-backup>Answered by the backup model {message.backupModel}: {message.backupFor} could not run.</p>

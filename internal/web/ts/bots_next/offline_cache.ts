@@ -2,7 +2,7 @@
 // Stored in localStorage under cache:*; cleared on sign-out and whenever another account signs in.
 // Everything saved here is stripped of live/running state so nothing looks live when offline.
 
-import type { BotRosterRow, BotStreamCard, BotStreamMessage, BotStreamState } from "../api/types.gen";
+import type { BotRosterRow, BotStreamCard, BotStreamMessage, BotStreamPost, BotStreamRef, BotStreamState } from "../api/types.gen";
 import { SHELL_CACHE } from "../lib/offline_clear";
 import { completeBoot } from "./boot";
 import { emptyThread, type ThreadState } from "./chatstate";
@@ -97,6 +97,18 @@ export function sanitizeThread(t: ThreadState): ThreadState {
 const record = (v: unknown): Record<string, unknown> | null => (v !== null && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null);
 const texts = (v: Record<string, unknown>, ...keys: string[]): boolean => keys.every((k) => typeof v[k] === "string");
 
+const isRef = (v: unknown): v is BotStreamRef => {
+  const r = record(v);
+  return r !== null && typeof r.id === "number" && texts(r, "threadId");
+};
+
+/** completePost is what a saved message says of why it is in the main chat; none when it cannot be shown. */
+function completePost(raw: unknown): BotStreamPost | undefined {
+  const p = record(raw);
+  if (!p || !texts(p, "id", "reason", "status", "title")) return undefined;
+  return { ...(p as unknown as BotStreamPost), about: Array.isArray(p.about) ? p.about.filter(isRef) : [], asked: isRef(p.asked) ? p.asked : undefined };
+}
+
 /** completeMessage is a saved message with a default for what an older version did not save; null when it cannot be shown. */
 function completeMessage(raw: unknown): BotStreamMessage | null {
   const m = record(raw);
@@ -107,7 +119,7 @@ function completeMessage(raw: unknown): BotStreamMessage | null {
   }) as BotStreamCard[];
   const text = (k: string): string => (typeof m[k] === "string" ? m[k] : "");
   return { ...(m as unknown as BotStreamMessage), originClass: text("originClass"), author: text("author"), sender: text("sender"), body: text("body"), turnId: text("turnId"),
-    fromOwner: typeof m.fromOwner === "boolean" ? m.fromOwner : m.role === "user", cards };
+    fromOwner: typeof m.fromOwner === "boolean" ? m.fromOwner : m.role === "user", cards, post: completePost(m.post), copyOf: isRef(m.copyOf) ? m.copyOf : undefined };
 }
 
 /**
@@ -125,7 +137,9 @@ function completeThread(raw: unknown): ThreadState | null {
     if (!m) messages = [];
     else if (m.id > (messages[messages.length - 1]?.id ?? 0)) messages.push(m);
   }
-  return { ...sanitizeThread({ ...emptyThread(), messages, bot: record(t.bot) as unknown as ThreadState["bot"] }), ready: false, updating: true };
+  const saved = record(t.bot);
+  const bot = saved && { ...(saved as unknown as BotStreamState), posts: (Array.isArray(saved.posts) ? saved.posts : []).flatMap((p) => completePost(p) ?? []) };
+  return { ...sanitizeThread({ ...emptyThread(), messages, bot }), ready: false, updating: true };
 }
 
 const timeFmt = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });

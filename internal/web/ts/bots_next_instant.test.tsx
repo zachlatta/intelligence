@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
-import type { BotRosterRow, BotStreamActivity, BotStreamCard, BotStreamMessage, BotStreamState, BotStreamTurn } from "./api/types.gen.ts";
+import type { BotRosterRow, BotStreamActivity, BotStreamCard, BotStreamMessage, BotStreamPost, BotStreamRef, BotStreamState, BotStreamTurn } from "./api/types.gen.ts";
 import { ChatPane } from "./bots_next/chat.tsx";
 import { emptyThread, liveStatus, threadStatus, type ThreadState } from "./bots_next/chatstate.ts";
 import { answerTo, Engine } from "./bots_next/engine.ts";
@@ -45,12 +45,10 @@ describe("what the header says", () => {
     // it has replied, and is only finishing
     expect(liveStatus({ ...t, live: {}, posted: { chat: { text: "Done", steps: [] } } })?.text).toBe("Finishing up");
   });
-  test("then what waits here, then work in another thread; nothing when idle", () => {
+  test("then what waits here; nothing of work in another thread, nor when idle", () => {
     const elsewhere = state({ workingThreads: ["th-2"] });
-    expect(liveStatus(thread([1], { bot: elsewhere }))).toBe(null);
-    expect(threadStatus(thread([1], { bot: elsewhere }), TH)).toBe("Working in background…");
-    expect(threadStatus(thread([1], { bot: elsewhere, turns: [turn("q", "queued")] }), TH)).toBe("Queued");
-    expect(threadStatus(thread([1], { bot: state() }), TH)).toBe("");
+    expect([liveStatus(thread([1], { bot: elsewhere })), threadStatus(thread([1], { bot: elsewhere }))]).toEqual([null, ""]);
+    expect(threadStatus(thread([1], { bot: elsewhere, turns: [turn("q", "queued")] }))).toBe("Queued");
   });
 });
 
@@ -418,6 +416,55 @@ describe("in a page", () => {
     expect(last().url).toBe(`/api/bots/chief/stream?thread=${TH}`);
     flushSync(() => come(last(), [msg(80), msg(81, { cards })]));
     expect([shown().updating, usable(frame(el, "c")), shown().open.toEnd]).toEqual([undefined, true, true]);
+  });
+
+  const post = (id: string, over: Partial<BotStreamPost> = {}): BotStreamPost => ({ id, messageId: 0, reason: "decision", status: "posted", title: id, about: [{ id: 1, threadId: "th-back", text: "Where" }], ...over });
+
+  test("what waits for a decision in a saved copy cannot be answered or dismissed there; the live chat says what still can", async () => {
+    save(thread([3, 4], { messages: [msg(3, { post: post("place") }), msg(4, { post: post("van", { reason: "urgent" }) })] }));
+    begin();
+    const el = draw();
+    const buttons = (): [string, boolean][] => [...el.querySelectorAll<HTMLButtonElement>("[data-post] button")].map((b) => [b.textContent ?? "", b.disabled]);
+    expect(buttons()).toEqual([["Answer", true], ["Dismiss", true], ["Reply", true]]);
+    for (const b of el.querySelectorAll<HTMLButtonElement>("[data-post] button")) flushSync(() => b.click());
+    await settle();
+    expect([posts.filter((p) => p.url.includes("/posts/")), engine.store.get().answering]).toEqual([[], {}]);
+    flushSync(() => {
+      for (const m of [msg(3, { post: post("place", { status: "answered" }) }), msg(4, { post: post("van", { reason: "urgent" }) })]) last().emit("message", m);
+      last().emit("ready", state({ ownerMain: true, posts: [post("place", { status: "answered" }), post("van", { reason: "urgent" })] }));
+    });
+    expect(buttons()).toEqual([["Reply", false]]);
+    flushSync(() => el.querySelector<HTMLButtonElement>("[data-post=urgent] button")?.click());
+    expect(answerTo(engine.store.get(), TH)?.id).toBe("van");
+  });
+
+  test("a post saved in another format is left out, or shown with what it has", () => {
+    const odd = [null, "words", {}, { id: "p" }, { ...post("p"), about: null }, { ...post("p"), about: [null, { id: 1 }], asked: "words" }];
+    save(thread([1], { messages: odd.map((p, i) => msg(i + 1, { post: p as BotStreamPost, copyOf: p as unknown as BotStreamRef })), bot: state({ ownerMain: true, posts: odd as BotStreamPost[] }) }));
+    begin();
+    const el = draw();
+    expect(el.querySelectorAll("article")).toHaveLength(odd.length);
+    expect(el.querySelectorAll("[data-post]")).toHaveLength(2);
+  });
+
+  test("work in the background has its one line under the header, beside this chat's own step, and none over a saved copy", () => {
+    const background = { threadId: "th-back", working: 1, queued: 0, doing: "Morning sweep" };
+    save(thread([3], { bot: state({ ownerMain: true, background }) }));
+    begin();
+    const el = draw();
+    const lines = (): string[] => [...el.querySelectorAll("[data-background-line]")].map((x) => x.textContent ?? "");
+    const status = (): string => el.querySelector("[data-status]")?.textContent ?? "";
+    expect([lines(), status()]).toEqual([[], "Updating…"]);
+    flushSync(() => {
+      last().emit("message", msg(3));
+      last().emit("ready", state({ ownerMain: true, background, workingThreads: ["th-back"] }));
+    });
+    expect([lines(), status()]).toEqual([["Working in the backgroundMorning sweep"], "example-model"]);
+    flushSync(() => {
+      last().emit("turns", { turns: [turn("t1", "running")] });
+      last().emit("activity", doing("t1", "Running tests"));
+    });
+    expect([lines().length, status()]).toEqual([1, "Running tests"]);
   });
 
   test("a turn at work: its step in the header opens what it did, with Stop, and goes with the turn", async () => {
