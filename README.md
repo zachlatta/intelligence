@@ -2654,6 +2654,19 @@ or a run's sign-off inline in the chat:
   decisions for a while. The owner-input runs query lists runs `waiting` or
   `parked_signoff`, with `needs` (`signoff` or `reply`), and sends agents to `show_signoff`. The card
   reads the run through `query` and stops framing the panel once the run no longer waits on its ask.
+- **The compact card in a bot's chat.** When the host names itself `intelligence-bot-chat` (the
+  Bots page's own MCP Apps host), the same card draws compactly (`renderCompact` in `mcp_app.ts`)
+  and frames the same panel with `compact=1`, which leaves out what the card already says and is
+  carried through the panel's form redirects; every other host gets the full card. The routes,
+  tokens, version checks and password step-ups are the same. It shows one sentence, up to three
+  facts and any warnings that come from the data, then **Not now** and **Approve**. When a fact is
+  cut on the page or something Approve would allow is not shown, **Read** stands in for them: it
+  opens the whole request (for a change, its diff) in the card, and the panel is framed only then.
+  A request edited while it is open (its `revision`, content or `updated_at`) closes Read and says
+  so. It reads every 3 seconds while the ask waits and the page is visible, and folds to one line
+  once it is decided anywhere, with **Undo** or **Revoke** (asked once more in place) where those
+  exist: the host makes them for first-party apps alone, as `intelligence/undo-proposal` and
+  `intelligence/revoke-agent-token` `{"id"}`, through the signed-in `/api/` routes.
 - **Tool prefixes.** The card reads through the `query` tool as its host knows it: when the host's
   `hostContext.toolInfo.tool.name` is one of the card's tools behind a prefix (PDW lists them as
   `intelligence__<tool>`), it calls `<prefix>query`; otherwise `query`.
@@ -2686,7 +2699,7 @@ no network access of its own. Tests:
 `TestMCPShowAgentToken*`, `TestAgentTokenInline*`, `TestAgentTokenKnownColumnsMatchTheSchema`,
 `TestMCPShowSignoff*`, `TestMCPSignoff*`, `TestMCPOwnerInputListsParkedSignoffs`,
 `ts/mcp_app.test.ts`, `ts/mcp_embed.test.ts`,
-`TestMCPAppBrowser`, `TestMCPEmbedApprovalBrowser`, `TestMCPAgentTokenBrowser`, `TestMCPSignoffBrowser` (390 and 760 px; set `MCP_APP_BROWSER_OUT`) and `TestBotChatMCPAppApprovalBrowser` (runs offline when `uv` has Playwright and Chromium cached; set `BOT_CHAT_MCP_APP_BROWSER=1` to require it to run and fail when unprovisioned) in headless
+`TestMCPAppBrowser`, `TestMCPEmbedApprovalBrowser`, `TestMCPAgentTokenBrowser`, `TestMCPSignoffBrowser` (390 and 760 px; set `MCP_APP_BROWSER_OUT`), `TestBotChatApprovalCardsBrowser` (the compact cards at 412x915 and desktop; set `APPROVAL_CARDS_SHOT_OUT`) and `TestBotChatMCPAppApprovalBrowser` (run offline when `uv` has Playwright and Chromium cached; set `BOT_CHAT_MCP_APP_BROWSER=1` to require it to run and fail when unprovisioned) in headless
 Chromium.
 
 ### Accounts and host keys
@@ -5830,7 +5843,8 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   MCP Apps Host (`ts/bots/mcp_host.ts`, `io.modelcontextprotocol/ui`, protocol `2026-01-26`),
   fetching `ui://` resources from `GET /api/bots/mcp/resource` with freshly minted presigned
   `embedURL`s on read (never stored in Postgres). First-party `ui://intelligence/review` apps
-  forward read-only `query` calls through `/api/sql` and `ui/message` thread replies; external /
+  forward read-only `query` calls through `/api/sql`, `ui/message` thread replies, and undoing a
+  proposal or revoking an agent token, and draw compactly (Inline review cards in MCP Apps hosts); external /
   PDW MCP Apps run in an opaque-origin sandbox (`sandbox="allow-scripts allow-forms"`), forward
   `tools/call` strictly to app-visible read-only tools via `POST /api/bots/mcp/tools/call`, and
   confirm before opening external links. Living pages open from the header's ▾ menu and

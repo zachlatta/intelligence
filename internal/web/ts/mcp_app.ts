@@ -22,6 +22,9 @@
 // link signed for that one ask, where Approve sign-off and a separate Reply each take the account
 // password typed into that frame. Once the run no longer waits on that ask it says so and frames
 // nothing: a later ask needs show_signoff again.
+// Inside Intelligence's own bot chat (compactMode: the host names itself intelligence-bot-chat) it
+// draws compactly instead (renderCompact): a sentence and a few facts, Read before Approve when
+// anything is cut or folded, and one line once decided.
 // It reads through the host's tools/call bridge with the read-only query tool, named as the host
 // knows it: a proxy that lists tools as <prefix>query (PDW's intelligence__query, for one) shows the
 // card its own tool's prefixed name in hostContext.toolInfo, and the card calls <prefix>query.
@@ -338,7 +341,7 @@ async function query(sql: string): Promise<Row[]> {
 // The app's reads. Each is one whole statement, marked so a Go test can run it against the
 // schema; $ID is replaced with a checked UUID.
 const PROPOSAL_DETAILS_SQL = `SELECT /* mcp-app:proposal-details */ p.id, p.operation, p.summary, p.input, p.host, p.repo,
-       p.proposer, p.proposed_by, p.revision, p.secret_slots, p.expires_at, p.effective_status, p.reject_reason, p.decided_at, p.started_run_id,
+       p.proposer, p.revision, p.secret_slots, p.expires_at, p.effective_status, p.reject_reason, p.decided_at, p.started_run_id,
        md5(coalesce(p.summary, '') || E'\x1f' || coalesce(p.input, '') || E'\x1f' || coalesce(p.host, '') || E'\x1f' || coalesce(p.repo, '') || E'\x1f' || coalesce(p.proposed_state::text, '')) AS content_hash,
        r.status AS run_status,
        p.bot_id, p.bot_slug, p.bot_name,
@@ -1197,13 +1200,6 @@ function localShortTime(v: Json | undefined): string {
     : d.toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
 }
 
-const PLAIN_NAME_RE = /^[A-Za-z][A-Za-z .'-]{0,39}$/;
-
-function cleanAsker(raw: string): string {
-  const s = raw.trim();
-  if (!s || !PLAIN_NAME_RE.test(s)) return "An agent";
-  return s;
-}
 function compactComputer(host: string): string {
   return host === "auto" ? "Whichever is free" : host || "The workflow's own";
 }
@@ -1341,7 +1337,7 @@ interface CompactSummary {
 
 function compactSummaryAndFacts(t: Target, d: Row, s: Row): CompactSummary {
   if (t.kind === "agent_token") {
-    const who = str(d.asker_name) || (str(d.bot_id) ? (str(d.bot_name) || "A bot") : "An agent");
+    const who = str(d.asker_name) || "An agent";
     const acts = strings(d.requested_actions).map((a) => SHORT_ACTION[a] ?? a);
     const what = acts.length ? joinList(acts) : "an approval token";
     const ttl = ttlText(Number(d.requested_ttl_seconds));
@@ -1363,9 +1359,7 @@ function compactSummaryAndFacts(t: Target, d: Row, s: Row): CompactSummary {
   if (t.kind === "proposal") {
     const op = str(d.operation) || str(state.args.operation);
     const wf = str(d.workflow_name) || str(d.title) || "a workflow";
-    const dbAsker = str(d.asker_name);
-    const fallbackAsker = str(d.proposed_by) || (str(d.bot_id) && !op.startsWith("bot_") ? str(d.bot_name) : "");
-    const who = dbAsker || (fallbackAsker ? cleanAsker(fallbackAsker) : "An agent");
+    const who = str(d.asker_name) || "An agent";
     const summary = str(d.summary) || str(state.args.summary);
     if (op === "run") {
       // Match previewOf in internal/web/ts/bots_next/needs.ts: exact words, facts and order.
@@ -1407,7 +1401,7 @@ function compactSummaryAndFacts(t: Target, d: Row, s: Row): CompactSummary {
     return { sentence, facts, closedFacts: facts.slice(0, 3), hasFoldedSubstance: true, subject: summary || wf };
   }
   if (t.kind === "schedule") {
-    const who = str(d.asker_name) || cleanAsker(str(d.created_by));
+    const who = str(d.asker_name) || "An agent";
     const wf = str(d.workflow_name) || str(d.name) || "a workflow";
     const cad = cadenceText(d);
     const tz = !str(d.run_at) ? str(d.timezone) : "";
@@ -1974,7 +1968,7 @@ function render(): void {
   const app = document.getElementById("app");
   if (!app) return;
   // M3: omit state.polling and transient embedState in compactMode so unchanged polls never redraw or reset scrollTop.
-  const sig = JSON.stringify([compactMode, state.args, state.toolError, state.target, state.details, state.prefill, state.status, state.readError, state.actionError, state.actionBusy, state.deferred, state.detailsOpen, state.readOpened, state.measuredCut, state.confirmRevoke, state.changedWhileOpen, compactMode ? false : state.polling, state.unfamiliar, compactMode ? embedState === "unavailable" : embedState]);
+  const sig = JSON.stringify([compactMode, state.args, state.toolError, state.target, state.details, state.prefill, state.status, state.readError, state.actionError, state.actionBusy, state.deferred, state.detailsOpen, state.readOpened, state.measuredCut, state.confirmRevoke, state.changedWhileOpen, compactMode ? false : state.polling, state.unfamiliar, compactMode && embedState === "unavailable"]);
   if (sig === lastRender) {
     if (footEl) footEl.textContent = footText();
     return;

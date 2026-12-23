@@ -307,6 +307,14 @@ func embedRedirectURL(path, token, theme string, extra url.Values) string {
 	return path
 }
 
+// keepCompact adds compact=1 to q when the panel that posted r is the compact one (a bot's chat).
+func keepCompact(r *http.Request, q url.Values) url.Values {
+	if r.PostForm.Get("compact") == "1" {
+		q.Set("compact", "1")
+	}
+	return q
+}
+
 func embedErrorMessage(code string) string {
 	switch code {
 	case "decide_failed":
@@ -697,23 +705,15 @@ func (a *app) embedFormDecideProposal(action string) http.HandlerFunc {
 				ctx = workflow.WithDevboxAccepted(ctx)
 			}
 		}
-		compact := r.PostForm.Get("compact") == "1"
-		extra := func(k, val string) url.Values {
-			q := url.Values{k: {val}}
-			if compact {
-				q.Set("compact", "1")
-			}
-			return q
-		}
 		if err := a.wf.DecideWithSecrets(ctx, v.acct.ID, v.acct.Username, id, action, reason, secrets); err != nil {
 			errCode := "decide_failed"
 			var ref *workflow.Refusal
 			if errors.As(err, &ref) && ref.Conflict && strings.Contains(ref.Msg, "revision") {
 				errCode = "proposal_changed"
 			}
-			http.Redirect(w, r, embedRedirectURL("/embed/workflow-proposals/"+id, tok, theme, extra("err", errCode)), http.StatusSeeOther)
+			http.Redirect(w, r, embedRedirectURL("/embed/workflow-proposals/"+id, tok, theme, keepCompact(r, url.Values{"err": {errCode}})), http.StatusSeeOther)
 			return
 		}
-		http.Redirect(w, r, embedRedirectURL("/embed/workflow-proposals/"+id, tok, theme, extra("decided", action)), http.StatusSeeOther)
+		http.Redirect(w, r, embedRedirectURL("/embed/workflow-proposals/"+id, tok, theme, keepCompact(r, url.Values{"decided": {action}})), http.StatusSeeOther)
 	}
 }

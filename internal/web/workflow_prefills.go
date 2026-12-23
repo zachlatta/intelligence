@@ -112,7 +112,7 @@ func (a *app) editProposal(v viewer) http.HandlerFunc {
 			http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
 			return
 		}
-		if err := a.wf.EditRunProposal(r.Context(), v.acct.ID, r.PathValue("id"), req); err != nil {
+		if err := a.wf.EditRunProposal(r.Context(), v.acct.ID, v.acct.Username, r.PathValue("id"), req); err != nil {
 			prefillError(w, err)
 			return
 		}

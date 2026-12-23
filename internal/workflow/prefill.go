@@ -220,8 +220,9 @@ func (e *Engine) DismissAccountPrefill(ctx context.Context, account int64, prefi
 
 // EditRunProposal lets the signed-in human edit any pending, unexpired run proposal in the
 // account (the proposal review page), for example to apply an MCP client's prefill. It accepts
-// the proposal's pending prefills; it never approves the proposal.
-func (e *Engine) EditRunProposal(ctx context.Context, account int64, proposalID string, edit RunProposalEdit) error {
+// the proposal's pending prefills; it never approves the proposal. The edit is a new revision by
+// actorUsername (workflow_proposal_revisions), so a decision on what was shown before it is refused.
+func (e *Engine) EditRunProposal(ctx context.Context, account int64, actorUsername, proposalID string, edit RunProposalEdit) error {
 	if !uuidRe.MatchString(proposalID) {
 		return prefillRefuse(404, "no such workflow proposal")
 	}
@@ -326,12 +327,26 @@ func (e *Engine) EditRunProposal(ctx context.Context, account int64, proposalID 
 			}
 		}
 
+		if err := keepFirstRevisionTx(ctx, tx, proposalID); err != nil {
+			return err
+		}
+		now, actor := e.Now(), "account:"+actorUsername
 		if _, err := tx.Exec(ctx, `UPDATE workflow_proposals SET input = $2, summary = $3, host = $4, repo = $5, revision = revision + 1 WHERE id = $1`,
 			proposalID, finalInput, nextSummary, nextHost, nextRepo); err != nil {
 			return err
 		}
+		if _, err := tx.Exec(ctx, `INSERT INTO workflow_proposal_revisions
+			(proposal_id, account_id, revision, summary, input, repo, proposed_state, actor, at)
+			SELECT id, account_id, revision, summary, input, repo, proposed_state, $2, $3
+			FROM workflow_proposals WHERE id = $1`, proposalID, actor, now); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO workflow_proposal_events (proposal_id, account_id, kind, actor, revision, on_behalf_of, at)
+			SELECT id, account_id, 'edited', $2, revision, false, $3 FROM workflow_proposals WHERE id = $1`, proposalID, actor, now); err != nil {
+			return err
+		}
 		_, err = tx.Exec(ctx, `UPDATE workflow_prefill_entries SET status = 'accepted', updated_at = $2
-			WHERE proposal_id = $1 AND target_kind = 'proposal' AND status = 'pending'`, proposalID, e.Now())
+			WHERE proposal_id = $1 AND target_kind = 'proposal' AND status = 'pending'`, proposalID, now)
 		return err
 	})
 }

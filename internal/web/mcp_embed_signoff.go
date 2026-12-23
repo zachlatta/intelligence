@@ -246,13 +246,9 @@ func (a *app) embedFormDecideSignoff(action string) http.HandlerFunc {
 			return
 		}
 		ctx := r.Context()
-		compact := r.PostForm.Get("compact") == "1"
 		back := func(key, value string) {
-			q := url.Values{"ask": {strconv.FormatInt(ask, 10)}, key: {value}}
-			if compact {
-				q.Set("compact", "1")
-			}
-			http.Redirect(w, r, embedRedirectURL("/embed/signoffs/"+id, tok, r.PostForm.Get("theme"), q), http.StatusSeeOther)
+			http.Redirect(w, r, embedRedirectURL("/embed/signoffs/"+id, tok, r.PostForm.Get("theme"),
+				keepCompact(r, url.Values{"ask": {strconv.FormatInt(ask, 10)}, key: {value}})), http.StatusSeeOther)
 		}
 		record := func(outcome, detail string) {
 			if err := a.wf.RecordSignoffInlineAttempt(ctx, v.acct.ID, id, ask, action, outcome, detail); err != nil {

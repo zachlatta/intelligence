@@ -263,7 +263,7 @@
     });
   }
   var PROPOSAL_DETAILS_SQL = `SELECT /* mcp-app:proposal-details */ p.id, p.operation, p.summary, p.input, p.host, p.repo,
-       p.proposer, p.proposed_by, p.revision, p.secret_slots, p.expires_at, p.effective_status, p.reject_reason, p.decided_at, p.started_run_id,
+       p.proposer, p.revision, p.secret_slots, p.expires_at, p.effective_status, p.reject_reason, p.decided_at, p.started_run_id,
        md5(coalesce(p.summary, '') || E'\x1F' || coalesce(p.input, '') || E'\x1F' || coalesce(p.host, '') || E'\x1F' || coalesce(p.repo, '') || E'\x1F' || coalesce(p.proposed_state::text, '')) AS content_hash,
        r.status AS run_status,
        p.bot_id, p.bot_slug, p.bot_name,
@@ -1190,13 +1190,6 @@ WHERE t.id = '$ID' LIMIT 1`;
     const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
     return sameDay ? d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : d.toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
   }
-  var PLAIN_NAME_RE = /^[A-Za-z][A-Za-z .'-]{0,39}$/;
-  function cleanAsker(raw) {
-    const s = raw.trim();
-    if (!s || !PLAIN_NAME_RE.test(s))
-      return "An agent";
-    return s;
-  }
   function compactComputer(host) {
     return host === "auto" ? "Whichever is free" : host || "The workflow's own";
   }
@@ -1329,7 +1322,7 @@ WHERE t.id = '$ID' LIMIT 1`;
   }
   function compactSummaryAndFacts(t, d, s) {
     if (t.kind === "agent_token") {
-      const who = str(d.asker_name) || (str(d.bot_id) ? str(d.bot_name) || "A bot" : "An agent");
+      const who = str(d.asker_name) || "An agent";
       const acts = strings(d.requested_actions).map((a) => SHORT_ACTION[a] ?? a);
       const what = acts.length ? joinList(acts) : "an approval token";
       const ttl = ttlText(Number(d.requested_ttl_seconds));
@@ -1355,9 +1348,7 @@ WHERE t.id = '$ID' LIMIT 1`;
     if (t.kind === "proposal") {
       const op = str(d.operation) || str(state.args.operation);
       const wf = str(d.workflow_name) || str(d.title) || "a workflow";
-      const dbAsker = str(d.asker_name);
-      const fallbackAsker = str(d.proposed_by) || (str(d.bot_id) && !op.startsWith("bot_") ? str(d.bot_name) : "");
-      const who = dbAsker || (fallbackAsker ? cleanAsker(fallbackAsker) : "An agent");
+      const who = str(d.asker_name) || "An agent";
       const summary = str(d.summary) || str(state.args.summary);
       if (op === "run") {
         const sentence = who + " wants to run " + wf + (summary ? ": " + summary : ".");
@@ -1401,7 +1392,7 @@ WHERE t.id = '$ID' LIMIT 1`;
       return { sentence, facts, closedFacts: facts.slice(0, 3), hasFoldedSubstance: true, subject: summary || wf };
     }
     if (t.kind === "schedule") {
-      const who = str(d.asker_name) || cleanAsker(str(d.created_by));
+      const who = str(d.asker_name) || "An agent";
       const wf = str(d.workflow_name) || str(d.name) || "a workflow";
       const cad = cadenceText(d);
       const tz = !str(d.run_at) ? str(d.timezone) : "";
@@ -1993,7 +1984,7 @@ WHERE t.id = '$ID' LIMIT 1`;
     const app = document.getElementById("app");
     if (!app)
       return;
-    const sig = JSON.stringify([compactMode, state.args, state.toolError, state.target, state.details, state.prefill, state.status, state.readError, state.actionError, state.actionBusy, state.deferred, state.detailsOpen, state.readOpened, state.measuredCut, state.confirmRevoke, state.changedWhileOpen, compactMode ? false : state.polling, state.unfamiliar, compactMode ? embedState === "unavailable" : embedState]);
+    const sig = JSON.stringify([compactMode, state.args, state.toolError, state.target, state.details, state.prefill, state.status, state.readError, state.actionError, state.actionBusy, state.deferred, state.detailsOpen, state.readOpened, state.measuredCut, state.confirmRevoke, state.changedWhileOpen, compactMode ? false : state.polling, state.unfamiliar, compactMode && embedState === "unavailable"]);
     if (sig === lastRender) {
       if (footEl)
         footEl.textContent = footText();

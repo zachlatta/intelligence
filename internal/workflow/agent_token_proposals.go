@@ -426,6 +426,17 @@ func (e *Engine) WithdrawProposalWithAgentToken(ctx context.Context, t AgentToke
 	return out, nil
 }
 
+// keepFirstRevisionTx records a proposal as it was filed as revision 1, before its first edit, so
+// its whole history is kept. Every edit calls it before changing the proposal.
+func keepFirstRevisionTx(ctx context.Context, tx pgx.Tx, proposalID string) error {
+	_, err := tx.Exec(ctx, `INSERT INTO workflow_proposal_revisions
+		(proposal_id, account_id, revision, summary, input, repo, proposed_state, actor, actor_agent_id, at)
+		SELECT id, account_id, 1, summary, input, repo, proposed_state, proposer, proposed_by, created_at
+		FROM workflow_proposals WHERE id = $1 AND revision = 1
+		ON CONFLICT (proposal_id, revision) DO NOTHING`, proposalID)
+	return err
+}
+
 // EditProposalWithAgentToken edits a pending proposal's summary, input, repo, or proposed state
 // using token t. It records a new revision in workflow_proposal_revisions, resets any prior
 // approval, and records the edit in workflow_proposal_events and agent_approval_token_uses.
@@ -456,17 +467,16 @@ func (e *Engine) EditProposalWithAgentToken(ctx context.Context, t AgentToken, p
 		if err := lockWorkflowAccount(ctx, tx, cur.Account); err != nil {
 			return err
 		}
-		var status, op, proposer, proposedBy, curSummary, curInput, curHost, curRepo string
+		var status, op, curSummary, curInput, curHost, curRepo string
 		var wid *string
 		var beforeRaw, proposedRaw []byte
 		var expired bool
 		var curRev int
-		var createdAt time.Time
-		err = tx.QueryRow(ctx, `SELECT status, operation, proposer, proposed_by, workflow_id::text, summary, input, host, repo,
-			before_state, proposed_state, expires_at <= $3, revision, created_at
+		err = tx.QueryRow(ctx, `SELECT status, operation, workflow_id::text, summary, input, host, repo,
+			before_state, proposed_state, expires_at <= $3, revision
 			FROM workflow_proposals WHERE id = $1 AND account_id = $2 FOR UPDATE`, proposalID, cur.Account, e.Now()).Scan(
-			&status, &op, &proposer, &proposedBy, &wid, &curSummary, &curInput, &curHost, &curRepo,
-			&beforeRaw, &proposedRaw, &expired, &curRev, &createdAt)
+			&status, &op, &wid, &curSummary, &curInput, &curHost, &curRepo,
+			&beforeRaw, &proposedRaw, &expired, &curRev)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}
@@ -619,18 +629,8 @@ func (e *Engine) EditProposalWithAgentToken(ctx context.Context, t AgentToken, p
 		now := e.Now()
 		actor := agentTokenActorLabel(cur, agentID)
 
-		// Snapshot revision 1 before the first edit so the full revision history is preserved.
-		var hasRev1 bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM workflow_proposal_revisions WHERE proposal_id = $1 AND revision = 1)`, proposalID).Scan(&hasRev1); err != nil {
+		if err := keepFirstRevisionTx(ctx, tx, proposalID); err != nil {
 			return err
-		}
-		if !hasRev1 && curRev == 1 {
-			if _, err := tx.Exec(ctx, `INSERT INTO workflow_proposal_revisions
-				(proposal_id, account_id, revision, summary, input, repo, proposed_state, actor, actor_agent_id, at)
-				VALUES ($1, $2, 1, $3, $4, $5, $6, $7, $8, $9)`,
-				proposalID, cur.Account, curSummary, curInput, curRepo, proposedRaw, proposer, proposedBy, createdAt); err != nil {
-				return err
-			}
 		}
 
 		nextRev := curRev + 1

@@ -403,13 +403,8 @@ func (a *app) embedFormDecideAgentToken(action string) http.HandlerFunc {
 			return
 		}
 		ctx := r.Context()
-		compact := r.PostForm.Get("compact") == "1"
 		back := func(key, value string) {
-			q := url.Values{key: {value}}
-			if compact {
-				q.Set("compact", "1")
-			}
-			http.Redirect(w, r, embedRedirectURL("/embed/agent-tokens/"+id, tok, r.PostForm.Get("theme"), q), http.StatusSeeOther)
+			http.Redirect(w, r, embedRedirectURL("/embed/agent-tokens/"+id, tok, r.PostForm.Get("theme"), keepCompact(r, url.Values{key: {value}})), http.StatusSeeOther)
 		}
 		record := func(outcome, detail string) {
 			if err := a.wf.RecordAgentTokenInlineAttempt(ctx, v.acct.ID, id, action, outcome, detail); err != nil {

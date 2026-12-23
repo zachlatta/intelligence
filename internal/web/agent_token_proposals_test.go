@@ -626,3 +626,41 @@ func TestBotSessionCannotApproveOwnTurnAgentProposal(t *testing.T) {
 		t.Fatalf("bot session approve of its own turn agent's proposal = %d %s, want 403", rec.Code, rec.Body)
 	}
 }
+
+// TestHumanRunProposalEditRecordsRevision: the owner's own edit of a run proposal is a new revision
+// with its history, like an agent's: the original is kept as revision 1, the edit is on record as
+// theirs, a decision on the old revision is refused, and an agent's later edit continues the count.
+func TestHumanRunProposalEditRecordsRevision(t *testing.T) {
+	t.Parallel()
+	h, _ := dbServer(t)
+	sendReport(t, h, wfReport())
+	key := keyOf(t, h, "host-1")
+	wf := agentTokenSignoffWorkflow(t, h, "/w/app")
+	req := requestAgentToken(t, h, key, `{"scope":"all","actions":["proposal-edit"],"ttl":"1h","reason":"Edit proposals"}`)
+	if rec := call(t, h, http.MethodPost, "/api/agent-tokens/"+req.ID+"/approve", `{}`, sameOriginFetch); rec.Code != http.StatusOK {
+		t.Fatalf("approve token = %d %s", rec.Code, rec.Body)
+	}
+	_, tok := claimAgentToken(t, h, key, req.ID, req.ClaimSecret)
+
+	p := proposeRunForTest(t, h, key, wf, "Original summary", "Original input", "agent-other", "")
+	if rec := call(t, h, http.MethodPost, "/api/workflow-proposals/"+p+"/edit", `{"summary":"Owner summary","input":"Owner input"}`, sameOriginFetch); rec.Code != http.StatusNoContent {
+		t.Fatalf("owner edit = %d %s", rec.Code, rec.Body)
+	}
+	if rec := call(t, h, http.MethodPost, "/api/workflow-proposals/"+p+"/approve", `{"revision":1}`, sameOriginFetch); rec.Code != http.StatusConflict {
+		t.Fatalf("approve the revision before the owner's edit = %d %s, want 409", rec.Code, rec.Body)
+	}
+	if rec := call(t, anon(h), http.MethodPost, "/api/agent-token/proposals/"+p+"/edit", `{"input":"Agent input"}`, tokenJSON(tok)); rec.Code != http.StatusOK {
+		t.Fatalf("agent edit = %d %s", rec.Code, rec.Body)
+	}
+
+	owner := "account:" + h.(*testServer).acct.Username
+	code, res := sqlPost(t, h, q(`SELECT string_agg(concat_ws('|', revision, summary, input, actor = `+sqlString(owner)+`, agent_token_id IS NOT NULL), E'\n' ORDER BY revision) FROM workflow_proposal_revisions WHERE proposal_id = `+sqlString(p)))
+	want := "1|Original summary|Original input|f|f\n2|Owner summary|Owner input|t|f\n3|Owner summary|Agent input|f|t"
+	if code != http.StatusOK || len(res.Rows) != 1 || res.Rows[0][0] != want {
+		t.Fatalf("revisions = %d %+v, want %q", code, res.Rows, want)
+	}
+	code, res = sqlPost(t, h, q(`SELECT string_agg(concat_ws('|', kind, revision, actor = `+sqlString(owner)+`, on_behalf_of), E'\n' ORDER BY id) FROM workflow_proposal_events WHERE proposal_id = `+sqlString(p)))
+	if want := "edited|2|t|f\nedited|3|f|t"; code != http.StatusOK || len(res.Rows) != 1 || res.Rows[0][0] != want {
+		t.Fatalf("events = %d %+v, want %q", code, res.Rows, want)
+	}
+}

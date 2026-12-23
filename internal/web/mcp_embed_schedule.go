@@ -257,12 +257,8 @@ func (a *app) embedFormApproveSchedule(w http.ResponseWriter, r *http.Request) {
 		writeEmbedTokenError(w, err)
 		return
 	}
-	compact := r.PostForm.Get("compact") == "1"
 	back := func(extra url.Values) {
-		if compact {
-			extra.Set("compact", "1")
-		}
-		http.Redirect(w, r, embedRedirectURL("/embed/workflow-schedules/"+id, tok, r.PostForm.Get("theme"), extra), http.StatusSeeOther)
+		http.Redirect(w, r, embedRedirectURL("/embed/workflow-schedules/"+id, tok, r.PostForm.Get("theme"), keepCompact(r, extra)), http.StatusSeeOther)
 	}
 	seen, ok := parseScheduleVersion(r.PostForm.Get("version"))
 	if !ok {
