@@ -10,7 +10,8 @@ import type { KeyValue } from "./memory";
 /** Entries are one kind of thing a tab keeps, each under a key of its own. */
 export interface Entries<T> {
   own(): [string, T][];
-  write(key: string, value: T | null): void;
+  /** write returns false when the store could not save value (e.g. full even after dropping cache). */
+  write(key: string, value: T | null): boolean;
 }
 
 export type Locks = Pick<LockManager, "request" | "query">;
@@ -49,7 +50,15 @@ export class Tab {
         const v = this.local.read<T>(k);
         return v === null ? [] : [[k.slice(mine.length), v] as [string, T]];
       }),
-      write: (key, value) => this.local.write(mine + key, value),
+      write: (key, value) => {
+        const ok = this.local.write(mine + key, value) !== false;
+        if (ok || value === null) return true;
+        // Unsent messages and drafts win over the offline cache: drop the cached copy and retry once.
+        const cached = this.local.keys("cache:");
+        if (!cached.length) return false;
+        for (const k of cached) this.local.write(k, null);
+        return this.local.write(mine + key, value) !== false;
+      },
     };
   }
 

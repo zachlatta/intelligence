@@ -216,6 +216,7 @@ export interface OutMessage {
   serverId: number;
   lostFiles?: boolean; // reloaded before its files were uploaded and the browser no longer has them
   expired?: boolean; // waited over 12 hours: ask before sending
+  notSaved?: boolean; // browser storage is full even after dropping the offline cache
   goalId?: string; // the goal it answers
   notAnswer?: boolean; // it answers none, though one waits in its thread
 }

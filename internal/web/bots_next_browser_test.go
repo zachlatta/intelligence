@@ -132,7 +132,9 @@ func (demo *botsNextDemo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if demo.refuse.Add(-1) >= 0 {
-			http.Error(w, "message refused by the example server", http.StatusBadRequest)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"message refused by the example server"}`))
 			return
 		}
 		if demo.unavailable.Add(-1) >= 0 {

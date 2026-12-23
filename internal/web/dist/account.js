@@ -380,6 +380,9 @@
 
   // internal/web/ts/account.ts
   var jsonHeaders3 = { "Content-Type": "application/json" };
+  if (document.getElementById("login")) {
+    clearOfflineData();
+  }
   for (const [id, path] of [
     ["login", "/api/session"],
     ["signup", "/api/accounts"]

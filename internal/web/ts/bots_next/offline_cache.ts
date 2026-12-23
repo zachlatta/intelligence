@@ -11,6 +11,9 @@ const THREAD_PREFIX = "cache:thread:";
 const DEFAULT_MAX_BYTES = 1_500_000;
 const DEFAULT_MAX_THREADS = 15;
 const MAX_CACHED_MESSAGES = 100;
+const DEFAULT_DEBOUNCE_MS = 2500;
+const SHELL_CACHE = "intelligence-shell-v1";
+const SHELL_ASSETS = ["/ui.css", "/bots_next.css", "/bots_next.js", "/localtime.js"];
 
 interface ThreadMeta {
   threadId: string;
@@ -36,6 +39,7 @@ export interface OfflineSnapshot {
 export interface OfflineCacheOptions {
   maxBytes?: number;
   maxThreads?: number;
+  debounceMs?: number;
   now?: () => number;
 }
 
@@ -83,19 +87,77 @@ export function formatOfflineUpdated(iso: string, now = new Date()): string {
 export class OfflineCache {
   private readonly maxBytes: number;
   private readonly maxThreads: number;
+  private readonly debounceMs: number;
   private readonly now: () => number;
+  private pendingRoster: { accountId: string; roster: BotRosterRow[] } | null = null;
+  private readonly pendingThreads = new Map<string, { accountId: string; botId: string; thread: ThreadState }>();
+  private debounceTimer: ReturnType<typeof setTimeout> | undefined;
+  private idleHandle: number | undefined;
 
   constructor(private readonly store: KeyValue, opts: OfflineCacheOptions = {}) {
     this.maxBytes = opts.maxBytes ?? DEFAULT_MAX_BYTES;
     this.maxThreads = opts.maxThreads ?? DEFAULT_MAX_THREADS;
+    this.debounceMs = opts.debounceMs ?? DEFAULT_DEBOUNCE_MS;
     this.now = opts.now ?? (() => Date.now());
   }
 
-  private ensureAccount(accountId: string): CacheMeta {
+  /** ensureAccount wipes any cached data belonging to another account immediately. */
+  ensureAccount(accountId: string): CacheMeta {
     const existing = this.store.read<CacheMeta>(META_KEY);
     if (existing && existing.accountId === accountId) return existing;
     if (existing && existing.accountId !== accountId) this.clear();
     return { accountId, savedAt: new Date(this.now()).toISOString(), roster: [], threads: [] };
+  }
+
+  /** scheduleRoster coalesces roster writes and runs them when idle (or on flush). */
+  scheduleRoster(accountId: string, roster: BotRosterRow[]): void {
+    if (!accountId) return;
+    this.pendingRoster = { accountId, roster };
+    this.scheduleFlush();
+  }
+
+  /** scheduleThread coalesces thread writes and runs them when idle (or on flush). */
+  scheduleThread(accountId: string, botId: string, threadId: string, thread: ThreadState): void {
+    if (!accountId || !threadId || !thread.ready) return;
+    this.pendingThreads.set(threadId, { accountId, botId, thread });
+    this.scheduleFlush();
+  }
+
+  private scheduleFlush(): void {
+    if (this.debounceTimer !== undefined || this.idleHandle !== undefined) return;
+    this.debounceTimer = setTimeout(() => {
+      this.debounceTimer = undefined;
+      if (typeof globalThis.requestIdleCallback === "function") {
+        this.idleHandle = globalThis.requestIdleCallback(() => {
+          this.idleHandle = undefined;
+          this.flush();
+        }, { timeout: 2000 });
+      } else {
+        this.flush();
+      }
+    }, this.debounceMs);
+  }
+
+  /** flush writes all pending roster and thread updates immediately (call on pagehide / hidden). */
+  flush(): void {
+    if (this.debounceTimer !== undefined) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = undefined;
+    }
+    if (this.idleHandle !== undefined && typeof globalThis.cancelIdleCallback === "function") {
+      globalThis.cancelIdleCallback(this.idleHandle);
+      this.idleHandle = undefined;
+    }
+    const r = this.pendingRoster;
+    this.pendingRoster = null;
+    if (r) this.saveRoster(r.accountId, r.roster);
+    if (this.pendingThreads.size) {
+      const entries = [...this.pendingThreads.entries()];
+      this.pendingThreads.clear();
+      for (const [threadId, item] of entries) {
+        this.saveThread(item.accountId, item.botId, threadId, item.thread);
+      }
+    }
   }
 
   saveRoster(accountId: string, roster: BotRosterRow[]): void {
@@ -155,8 +217,40 @@ export class OfflineCache {
   }
 
   clear(): void {
+    this.pendingRoster = null;
+    this.pendingThreads.clear();
+    if (this.debounceTimer !== undefined) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = undefined;
+    }
+    if (this.idleHandle !== undefined && typeof globalThis.cancelIdleCallback === "function") {
+      globalThis.cancelIdleCallback(this.idleHandle);
+      this.idleHandle = undefined;
+    }
     for (const k of this.store.keys("cache:")) {
       this.store.write(k, null);
     }
   }
+}
+
+/** warmOfflineShell caches the 4 static Bots shell assets on idle so online loads pay 0 ms SW overhead. */
+export function warmOfflineShell(): () => void {
+  if (typeof caches === "undefined") return () => {};
+  let canceled = false;
+  const run = (): void => {
+    if (canceled) return;
+    void caches.open(SHELL_CACHE).then((c) => c.addAll(SHELL_ASSETS)).catch(() => {});
+  };
+  if (typeof globalThis.requestIdleCallback === "function") {
+    const id = globalThis.requestIdleCallback(run, { timeout: 2000 });
+    return () => {
+      canceled = true;
+      globalThis.cancelIdleCallback(id);
+    };
+  }
+  const timer = setTimeout(run, 1000);
+  return () => {
+    canceled = true;
+    clearTimeout(timer);
+  };
 }

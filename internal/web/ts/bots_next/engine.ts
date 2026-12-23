@@ -22,7 +22,7 @@ import { applyEvent, emptyThread, hasOlder, lastMessageId, openAt, threadCancelT
 import { uploadBlob } from "./attachments";
 import type { Need } from "./needs";
 import { browserStore, Drafts, ScrollPlaces, type Draft, type KeyValue } from "./memory";
-import { OfflineCache, type OfflineSnapshot } from "./offline_cache";
+import { OfflineCache, warmOfflineShell, type OfflineSnapshot } from "./offline_cache";
 import { Outbox, type OutboxFileStore, type SendFile } from "./outbox";
 import { indexedDBFileStore } from "./outbox_files";
 import { BASE, parseRoute, Router, type Route } from "./router";
@@ -167,12 +167,15 @@ export class Engine {
       posted: (m) => this.expectEcho(m),
       fileStore,
       uploadFile: uploadBlob,
+      storageFull: () => this.say("Storage is full — this message is not saved on this device if you close the app.", true),
     });
     this.bots = new Set(deps.boot.roster.bots.map((b) => b.id));
     this.outbox.keepBots(this.bots);
     this.drafts.keepBots(this.bots);
     if (!deps.offlineSnapshot && this.accountId) {
-      this.cache.saveRoster(this.accountId, deps.boot.roster.bots);
+      // Wipe any other account's cached chats immediately, then schedule the new roster write on idle.
+      this.cache.ensureAccount(this.accountId);
+      this.cache.scheduleRoster(this.accountId, deps.boot.roster.bots);
     }
     this.router = new Router((_, popped) => this.routed(popped));
     this.store = new Store<AppState>({
@@ -201,7 +204,7 @@ export class Engine {
       on: {
         roster: ({ bots }) => {
           this.store.set({ roster: bots });
-          if (this.accountId) this.cache.saveRoster(this.accountId, bots);
+          if (this.accountId) this.cache.scheduleRoster(this.accountId, bots);
           this.badge();
           this.routed(); // the bot shown may be new here, renamed or archived
         },
@@ -215,7 +218,10 @@ export class Engine {
       failing: () => void this.checkSignedIn(),
     });
     this.listen(document, "visibilitychange", () => this.awake());
-    this.listen(window, "focus", () => this.markRead());
+    this.listen(window, "focus", () => {
+      this.outbox.flush(true);
+      this.markRead();
+    });
     this.listen(window, "online", () => {
       this.reconnect();
       this.outbox.flush(true);
@@ -228,8 +234,12 @@ export class Engine {
     });
     this.listen(window, "pagehide", () => {
       this.places.save();
+      this.cache.flush();
       this.tab.hidden();
     });
+    if (!this.store.get().offlineUpdated) {
+      this.cleanups.push(warmOfflineShell());
+    }
     if (navigator.serviceWorker) this.listen(navigator.serviceWorker, "message", (e) => this.asked(e as MessageEvent));
     const watch = setInterval(() => this.awake(), this.boot.pingMs);
     this.cleanups.push(() => clearInterval(watch));
@@ -282,6 +292,7 @@ export class Engine {
     this.chat?.live.close();
     this.chat = null;
     this.router.close();
+    this.cache.flush();
     this.outbox.close();
     this.tab.close();
   }
@@ -390,7 +401,7 @@ export class Engine {
     }
     this.publish(threadId, next);
     if (this.accountId && next.ready && (name === "ready" || name === "message")) {
-      this.cache.saveThread(this.accountId, botId, threadId, next);
+      this.cache.scheduleThread(this.accountId, botId, threadId, next);
     }
     if (name === "ready") this.markRead();
     if (name === "message") {
@@ -517,13 +528,15 @@ export class Engine {
   private awake(): void {
     if (document.visibilityState !== "visible") {
       this.places.save();
+      this.cache.flush();
       if (this.chat && this.awayUntil !== Infinity) this.chat.awayId = 0;
       this.awayUntil = Infinity;
       return;
     }
-    if (this.awayUntil === Infinity) this.awayUntil = Date.now() + WOKEN_MS;
+    const returning = this.awayUntil === Infinity;
+    if (returning) this.awayUntil = Date.now() + WOKEN_MS;
     if (Date.now() - this.lastBeat > this.boot.pingMs * 2) this.reconnect();
-    this.outbox.flush();
+    this.outbox.flush(returning);
     this.markRead();
   }
 

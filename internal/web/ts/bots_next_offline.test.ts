@@ -1,12 +1,13 @@
 import { describe, expect, test } from "bun:test";
-import { APIError } from "./api/client.ts";
+import { APIError, fetchJSON, NetworkError } from "./api/client.ts";
 import type { BotRosterRow, BotStreamMessage } from "./api/types.gen.ts";
 import { emptyThread, type OutMessage, type ThreadState } from "./bots_next/chatstate.ts";
 import type { KeyValue } from "./bots_next/memory.ts";
 import { needLists } from "./bots_next/needs.ts";
 import { formatOfflineUpdated, OfflineCache, sanitizeRosterRow, sanitizeThread } from "./bots_next/offline_cache.ts";
-import { isRetryable, Outbox, type OutboxDeps, type OutboxFileStore, type StoredOutboxFile } from "./bots_next/outbox.ts";
+import { isRetryable, Outbox, RETRY_WAITS_MS, type OutboxDeps, type OutboxFileStore, type StoredOutboxFile } from "./bots_next/outbox.ts";
 import { Tab, type Locks } from "./bots_next/tabs.ts";
+import { installDom } from "./testutil/dom.ts";
 
 function memory(): KeyValue & { data: Map<string, string> } {
   const data = new Map<string, string>();
@@ -47,8 +48,8 @@ function memoryFiles(): OutboxFileStore & { map: Map<string, StoredOutboxFile[]>
 const settle = (ms = 10): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
 describe("isRetryable", () => {
-  test("treats network errors, timeouts, and 408/502/503/504 as retryable", () => {
-    expect(isRetryable(new TypeError("Failed to fetch"))).toBe(true);
+  test("treats fetch NetworkError, timeouts, 408/502/503/504, and non-app-JSON 404/5xx as retryable", () => {
+    expect(isRetryable(new NetworkError("No connection."))).toBe(true);
     const timeout = new Error("timed out");
     timeout.name = "TimeoutError";
     expect(isRetryable(timeout)).toBe(true);
@@ -56,15 +57,24 @@ describe("isRetryable", () => {
     abort.name = "AbortError";
     expect(isRetryable(abort)).toBe(true);
     for (const status of [408, 502, 503, 504]) {
-      expect(isRetryable(new APIError("restarting", status, "", null))).toBe(true);
+      expect(isRetryable(new APIError("restarting", status, "", null, false))).toBe(true);
     }
+    // Reverse proxy HTML/text error page during deploy (non-app JSON) is retryable.
+    expect(isRetryable(new APIError("<html>404 Not Found</html>", 404, "Not Found", "<html>404</html>", false))).toBe(true);
+    expect(isRetryable(new APIError("Bad Gateway", 500, "Internal Server Error", "Bad Gateway", false))).toBe(true);
   });
 
-  test("treats 4xx refusals and 500 as non-retryable", () => {
+  test("treats app JSON refusals (4xx/500) and arbitrary TypeErrors as non-retryable", () => {
     for (const status of [400, 401, 403, 404, 409, 413, 422, 500]) {
-      expect(isRetryable(new APIError("refused", status, "", null))).toBe(false);
+      expect(isRetryable(new APIError("refused", status, "", { error: "refused" }, true))).toBe(false);
     }
+    // An arbitrary TypeError (e.g. a bug in our code after fetch) is NOT treated as offline.
+    expect(isRetryable(new TypeError("Cannot read properties of undefined"))).toBe(false);
     expect(isRetryable(new Error("something else"))).toBe(false);
+  });
+
+  test("periodic retry backoff caps at 30 seconds", () => {
+    expect(RETRY_WAITS_MS[RETRY_WAITS_MS.length - 1]).toBe(30_000);
   });
 });
 
@@ -100,7 +110,7 @@ describe("outbox auto-retry, ordering, refusals, 12h expiry, and attachments", (
     const sent: string[] = [];
     const { box } = make({
       post: async (_bot, body) => {
-        if (!online) throw new TypeError("Failed to fetch");
+        if (!online) throw new NetworkError("No connection.");
         sent.push(`${body.clientMessageId}:${body.text}`);
         return { id: sent.length };
       },
@@ -190,7 +200,7 @@ describe("outbox auto-retry, ordering, refusals, 12h expiry, and attachments", (
     const { box, storage, tab } = make({
       now: () => new Date(nowMs),
       post: async (_bot, body) => {
-        if (!online) throw new TypeError("Failed to fetch");
+        if (!online) throw new NetworkError("No connection.");
         sent.push(body.text);
         return { id: sent.length };
       },
@@ -243,7 +253,7 @@ describe("outbox auto-retry, ordering, refusals, 12h expiry, and attachments", (
       session,
       fileStore,
       post: async (_bot, body) => {
-        if (!online) throw new TypeError("Failed to fetch");
+        if (!online) throw new NetworkError("No connection.");
         posted.push(body.text);
         return { id: posted.length };
       },
@@ -256,7 +266,7 @@ describe("outbox auto-retry, ordering, refusals, 12h expiry, and attachments", (
       reference: "",
       blob,
       upload: async () => {
-        if (!online) throw new TypeError("Failed to fetch");
+        if (!online) throw new NetworkError("No connection.");
         return "[attachment:file-1]";
       },
     }]).catch(() => {});
@@ -303,7 +313,7 @@ describe("outbox auto-retry, ordering, refusals, 12h expiry, and attachments", (
       name: "photo.png",
       isImage: true,
       reference: "",
-      upload: async () => { throw new TypeError("Failed to fetch"); },
+      upload: async () => { throw new NetworkError("No connection."); },
     }]).catch(() => {});
     third.box.close();
     third.tab.hidden();
@@ -391,5 +401,88 @@ describe("OfflineCache", () => {
     const text = formatOfflineUpdated(iso, new Date("2026-12-22T10:30:00"));
     expect(text).toContain("Offline. Last updated ");
     expect(text).toContain("10:12");
+  });
+
+  test("full storage: unsent message evicts offline cache and persists; if still full, warns", async () => {
+    const data = new Map<string, string>();
+    let cap = 500;
+    const totalLen = (): number => [...data.values()].reduce((n, v) => n + v.length, 0);
+    const bounded: KeyValue = {
+      keys: (p) => [...data.keys()].filter((k) => k.startsWith(p)),
+      read: <T>(k: string) => (data.has(k) ? (JSON.parse(data.get(k) ?? "") as T) : null),
+      write: (k, v) => {
+        if (v === null) {
+          data.delete(k);
+          return true;
+        }
+        const raw = JSON.stringify(v);
+        const prev = data.get(k)?.length ?? 0;
+        if (totalLen() - prev + raw.length > cap) return false;
+        data.set(k, raw);
+        return true;
+      },
+    };
+    // Fill storage with offline cache first.
+    bounded.write("cache:meta", { accountId: "acct-1", savedAt: "2026-12-22T10:00:00Z", pad: "x".repeat(380) });
+    expect(bounded.keys("cache:")).toHaveLength(1);
+
+    let fullWarnings = 0;
+    const tab = new Tab(bounded, memory(), browserLocks());
+    const box = new Outbox({
+      stored: tab.entries<OutMessage>("out"),
+      changed: () => {},
+      post: async () => { throw new NetworkError("No connection."); },
+      retryWaitsMs: [30_000],
+      storageFull: () => { fullWarnings++; },
+    });
+
+    // Sending an unsent message evicts the offline cache and succeeds in persisting!
+    await box.send("b1", "th-1", "Important message").catch(() => {});
+    expect(bounded.keys("cache:")).toEqual([]);
+    expect(bounded.keys("out:").length).toBe(1);
+    expect(fullWarnings).toBe(0);
+    expect(box.all()[0]?.notSaved).toBeFalsy();
+
+    // If storage is STILL full even with no cache left, warns and marks notSaved.
+    cap = 10;
+    await box.send("b1", "th-1", "Cannot fit anywhere").catch(() => {});
+    expect(fullWarnings).toBeGreaterThan(0);
+    expect(box.all()[1]?.notSaved).toBe(true);
+    box.close();
+  });
+
+  test("scheduleThread coalesces bursts and flushes on demand", () => {
+    let writes = 0;
+    const base = memory();
+    const counted: KeyValue = {
+      keys: (p) => base.keys(p),
+      read: <T>(k: string) => base.read<T>(k),
+      write: (k, v) => { writes++; return base.write(k, v); },
+    };
+    const cache = new OfflineCache(counted, { debounceMs: 5000 });
+    for (let i = 0; i < 10; i++) {
+      cache.scheduleThread("acct-1", "helper", "th-1", threadWith(i + 1, 20));
+    }
+    expect(writes).toBe(0); // nothing serialized synchronously on the hot path
+    cache.flush();
+    expect(writes).toBe(2); // 1 thread write + 1 meta write for all 10 updates
+    expect(cache.load()?.threads["th-1"]?.messages).toHaveLength(10);
+  });
+
+  test("401 from fetchJSON clears offline cache immediately", async () => {
+    const dom = installDom({ url: "https://intelligence.test/bots" });
+    const realFetch = globalThis.fetch;
+    try {
+      localStorage.setItem("bots-next:cache:meta", JSON.stringify({ accountId: "1", roster: [] }));
+      globalThis.fetch = (async () => new Response(JSON.stringify({ error: "sign in first" }), {
+        status: 401,
+        headers: { "Content-Type": "application/json" },
+      })) as unknown as typeof fetch;
+      await fetchJSON("POST", "/api/sql", { query: "SELECT 1" }).catch(() => {});
+      expect(localStorage.getItem("bots-next:cache:meta")).toBeNull();
+    } finally {
+      globalThis.fetch = realFetch;
+      await dom.cleanup();
+    }
   });
 });

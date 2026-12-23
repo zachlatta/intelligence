@@ -1,20 +1,18 @@
 // Intelligence service worker: enables PWA installability, delivers Web Push notifications, and
 // serves the static unauthenticated Bots shell when offline so cached chats can be read on-device.
-// Never caches authenticated HTML or API responses.
+// Never caches authenticated HTML or API responses, and never intercepts online subresource loads.
 
 const SHELL_CACHE = "intelligence-shell-v1";
 const SHELL_ASSETS = [
   "/ui.css",
   "/bots_next.css",
   "/bots_next.js",
-  "/nav.js",
   "/localtime.js",
-  "/pwa.js",
-  "/icon.svg",
 ];
 
-// Minimal unauthenticated Bots shell used only when the server is unreachable. It contains no user
-// data; bots_next.js reads the account's device-cached chats from localStorage (cleared on sign-out).
+// Minimal unauthenticated Bots shell used only when the server is unreachable. Its assets use
+// ?offline=1 so this worker only intercepts subresources for the offline shell and adds 0 ms to
+// online page loads. bots_next.js reads the account's device-cached chats from localStorage.
 const OFFLINE_BOTS_SHELL = `<!doctype html>
 <html lang="en" class="bots-next">
 <head>
@@ -23,11 +21,10 @@ const OFFLINE_BOTS_SHELL = `<!doctype html>
 <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#070809" media="(prefers-color-scheme: dark)">
 <title>Bots · Intelligence</title>
-<link rel="icon" href="/icon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="/ui.css">
-<link rel="stylesheet" href="/bots_next.css">
-<script src="/localtime.js" defer></script>
-<script src="/bots_next.js" defer></script>
+<link rel="stylesheet" href="/ui.css?offline=1">
+<link rel="stylesheet" href="/bots_next.css?offline=1">
+<script src="/localtime.js?offline=1" defer></script>
+<script src="/bots_next.js?offline=1" defer></script>
 </head>
 <body class="bots-next-body" data-quiet-whatsnew>
 <div id="bots-next" data-offline-shell="1"></div>
@@ -38,12 +35,15 @@ function isBotsPath(pathname) {
   return pathname === "/bots" || pathname.startsWith("/bots/");
 }
 
-function isShellAsset(url) {
+function offlineAssetPath(url) {
   try {
     const u = new URL(url, self.location.origin);
-    return u.origin === self.location.origin && SHELL_ASSETS.includes(u.pathname);
+    if (u.origin === self.location.origin && u.search === "?offline=1" && SHELL_ASSETS.includes(u.pathname)) {
+      return u.pathname;
+    }
+    return "";
   } catch {
-    return false;
+    return "";
   }
 }
 
@@ -74,17 +74,8 @@ function offlineFallback(url) {
     .catch(plain);
 }
 
-self.addEventListener("install", (e) => {
-  const ev = /** @type {any} */ (e);
+self.addEventListener("install", () => {
   self.skipWaiting();
-  if (typeof caches !== "undefined" && ev && ev.waitUntil) {
-    ev.waitUntil(
-      caches
-        .open(SHELL_CACHE)
-        .then((c) => c.addAll(SHELL_ASSETS))
-        .catch(() => {})
-    );
-  }
 });
 
 // Navigation preload: the browser sends a page's request while this worker starts, rather than
@@ -105,21 +96,11 @@ self.addEventListener("fetch", (event) => {
     );
     return;
   }
-  if (ev.request.method === "GET" && typeof caches !== "undefined" && isShellAsset(ev.request.url)) {
-    ev.respondWith(
-      fetch(ev.request)
-        .then((res) => {
-          if (res && res.ok) {
-            const copy = res.clone();
-            caches
-              .open(SHELL_CACHE)
-              .then((c) => c.put(ev.request, copy))
-              .catch(() => {});
-          }
-          return res;
-        })
-        .catch(() => caches.match(ev.request))
-    );
+  if (ev.request.method === "GET" && typeof caches !== "undefined") {
+    const assetPath = offlineAssetPath(ev.request.url);
+    if (assetPath) {
+      ev.respondWith(caches.match(assetPath).then((hit) => hit || fetch(assetPath)));
+    }
   }
 });
 

@@ -4,7 +4,7 @@
 // order once back online (up to 12 hours old); one the server refused or that waited over 12 hours
 // stays with its text until it is retried, edited or discarded. No DOM.
 
-import { APIError, fetchJSON } from "../api/client";
+import { APIError, fetchJSON, NetworkError } from "../api/client";
 import type { BotMessage, BotMessageRequest } from "../api/types.gen";
 import type { OutMessage } from "./chatstate";
 import type { Entries } from "./tabs";
@@ -43,12 +43,14 @@ export interface OutboxDeps {
   fileStore?: OutboxFileStore;
   uploadFile?: (file: StoredOutboxFile) => Promise<string>;
   retryWaitsMs?: readonly number[];
+  /** storageFull: called when an unsent message could not be saved even after evicting cache. */
+  storageFull?: () => void;
 }
 
 const POST_TIMEOUT_MS = 30_000;
 export const EXPIRE_MS = 12 * 60 * 60 * 1000;
 const EXPIRE_ERROR = "Older than 12 hours, so it was not sent by itself.";
-const RETRY_WAITS_MS = [1000, 2000, 4000, 5000] as const;
+export const RETRY_WAITS_MS = [2000, 5000, 10_000, 20_000, 30_000] as const;
 
 async function postMessage(botId: string, body: BotMessageRequest): Promise<BotMessage> {
   return fetchJSON<BotMessage, BotMessageRequest>("POST", `/api/bots/${encodeURIComponent(botId)}/messages`, body, {
@@ -72,21 +74,22 @@ function sentFrom(): Pick<BotMessageRequest, "timeZone"> {
 
 /** isRetryable reports whether err is a transient offline/timeout/server-restarting failure. */
 export function isRetryable(err: unknown): boolean {
+  if (err instanceof NetworkError) return true;
   if (err instanceof APIError) {
-    return err.status === 408 || err.status === 502 || err.status === 503 || err.status === 504;
+    if (err.status === 408 || err.status === 502 || err.status === 503 || err.status === 504) return true;
+    // During a deploy, a proxy may answer 404 or 5xx with a non-JSON error page (not the app itself).
+    if (!err.isAppJSON && (err.status === 404 || err.status >= 500)) return true;
+    return false;
   }
-  if (err instanceof Error) {
-    if (err.name === "TimeoutError" || err.name === "AbortError") return true;
-    if (err instanceof TypeError) return true;
-  }
+  if (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError")) return true;
   return false;
 }
 
 function problem(err: unknown): string {
+  if (err instanceof NetworkError) return "No connection.";
   if (err instanceof APIError && err.status === 401) return "You are signed out.";
   if (err instanceof Error) {
     if (err.name === "TimeoutError" || err.name === "AbortError") return "No answer from the server.";
-    if (err instanceof TypeError) return "No connection.";
     return err.message;
   }
   return String(err);
@@ -246,7 +249,7 @@ export class Outbox {
     if (this.closed || this.retryTimer !== undefined) return;
     if (!this.list.some((m) => m.status === "waiting")) return;
     const waits = this.deps.retryWaitsMs ?? RETRY_WAITS_MS;
-    const delay = waits[Math.min(this.retryAttempt, waits.length - 1)] ?? 5000;
+    const delay = waits[Math.min(this.retryAttempt, waits.length - 1)] ?? 30_000;
     this.retryTimer = setTimeout(() => {
       this.retryTimer = undefined;
       if (this.closed) return;
@@ -267,9 +270,19 @@ export class Outbox {
     const was = new Set(this.list);
     const ids = new Set(list.map((m) => m.clientId));
     for (const m of was) if (!ids.has(m.clientId)) this.deps.stored.write(m.clientId, null);
-    for (const m of list) if (!was.has(m)) this.deps.stored.write(m.clientId, m.status === "sent" ? null : m);
-    this.list = list;
-    this.deps.changed(list);
+    let warned = false;
+    const saved = list.map((m) => {
+      if (was.has(m)) return m;
+      const ok = this.deps.stored.write(m.clientId, m.status === "sent" ? null : m);
+      if (!ok && m.status !== "sent") {
+        warned = true;
+        return m.notSaved ? m : { ...m, notSaved: true };
+      }
+      return m.notSaved ? { ...m, notSaved: false } : m;
+    });
+    this.list = saved;
+    this.deps.changed(saved);
+    if (warned) this.deps.storageFull?.();
   }
 
   private patch(clientId: string, change: Partial<OutMessage>): void {

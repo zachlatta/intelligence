@@ -7,7 +7,7 @@ export interface KeyValue {
   /** keys are those that start with prefix. */
   keys(prefix: string): string[];
   read<T>(key: string): T | null;
-  write(key: string, value: unknown): void;
+  write(key: string, value: unknown): boolean | void;
 }
 
 const PREFIX = "bots-next:";
@@ -32,10 +32,14 @@ export function browserStore(s: () => Storage): KeyValue {
     },
     write(key, value) {
       try {
-        if (value === null || (Array.isArray(value) && !value.length)) s().removeItem(PREFIX + key);
-        else s().setItem(PREFIX + key, JSON.stringify(value));
+        if (value === null || (Array.isArray(value) && !value.length)) {
+          s().removeItem(PREFIX + key);
+          return true;
+        }
+        s().setItem(PREFIX + key, JSON.stringify(value));
+        return true;
       } catch {
-        // storage full or turned off
+        return false; // storage full or turned off
       }
     },
   };

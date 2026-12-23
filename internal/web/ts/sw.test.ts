@@ -143,12 +143,22 @@ describe("service worker navigations", () => {
     expect(empty.init.status).toBe(503);
   });
 
-  test("static shell assets use network first and fall back to cache when offline", async () => {
+  test("online subresources are not intercepted; ?offline=1 shell assets come from cache", async () => {
     const cached = new Map<string, unknown>([["/bots_next.js", "cached-js"]]);
     const w = loadWorker({ fetch: () => Promise.reject(new Error("offline")), caches: cached });
-    let answer: Promise<unknown> | undefined;
+    // Online request for /bots_next.js is left to the browser (0 ms SW overhead).
+    let onlineAnswered = false;
     w.on("fetch")({
       request: { mode: "no-cors", method: "GET", url: "https://intelligence.test/bots_next.js" },
+      respondWith: () => { onlineAnswered = true; },
+      waitUntil: () => {},
+    });
+    expect(onlineAnswered).toBe(false);
+
+    // Offline shell request for /bots_next.js?offline=1 is served directly from cache.
+    let answer: Promise<unknown> | undefined;
+    w.on("fetch")({
+      request: { mode: "no-cors", method: "GET", url: "https://intelligence.test/bots_next.js?offline=1" },
       respondWith: (p: Promise<unknown>) => { answer = p; },
       waitUntil: () => {},
     });

@@ -8,6 +8,11 @@ import { wireSQLTokens } from "./lib/sqltokens";
 
 const jsonHeaders = { "Content-Type": "application/json" };
 
+// Opening /login means the session is gone (signed out here or elsewhere): wipe any cached chats.
+if (document.getElementById("login")) {
+  void clearOfflineData();
+}
+
 // Login & signup forms (/login).
 for (const [id, path] of [
   ["login", "/api/session"],
