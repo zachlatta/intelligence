@@ -38,6 +38,8 @@ type botsNextDemo struct {
 	workflow   string // that bots propose runs of
 
 	mu          sync.Mutex // the transcript, and one control call at a time
+	hitsMu      sync.Mutex
+	navHits     map[string]int
 	agents      int
 	down        atomic.Bool
 	oldPages    atomic.Bool  // Bots pages are what an older version sent (oldPage)
@@ -153,6 +155,14 @@ func (demo *botsNextDemo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		demo.oldPage(w, r)
 		return
 	}
+	if r.Method == http.MethodGet {
+		demo.hitsMu.Lock()
+		if demo.navHits == nil {
+			demo.navHits = map[string]int{}
+		}
+		demo.navHits[r.URL.Path]++
+		demo.hitsMu.Unlock()
+	}
 	anon(demo.h).ServeHTTP(w, r)
 }
 
@@ -235,6 +245,14 @@ func (demo *botsNextDemo) control(ctx context.Context, action string, v func(str
 	case "oldpages": // whether Bots pages are an older version's
 		demo.oldPages.Store(v("on") != "")
 		return "", nil
+	case "navhits": // server GET request count per path (or reset)
+		demo.hitsMu.Lock()
+		defer demo.hitsMu.Unlock()
+		if v("reset") != "" {
+			demo.navHits = map[string]int{}
+			return "", nil
+		}
+		return strconv.Itoa(demo.navHits[v("path")]), nil
 	case "pass": // the engine's next pass, which nothing here runs by itself
 		return "", demo.ts.srv.botEngine.Pass(ctx)
 	case "posts": // how the next posted messages fare

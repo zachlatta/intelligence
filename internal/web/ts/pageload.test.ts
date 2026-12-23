@@ -9,7 +9,10 @@ interface Posted {
   body: Record<string, unknown>;
 }
 
-async function runMode(mode: "load" | "complete" | "complete-then-load" | "loading" | "signedout"): Promise<Posted[]> {
+async function runMode(
+  mode: "load" | "complete" | "complete-then-load" | "loading" | "signedout",
+  navOverride: Record<string, unknown> = {},
+): Promise<Posted[]> {
   const dom = installDom({
     url: "https://intelligence.test/workflow-runs/42?q=secret",
     html: mode === "signedout" ? "<body></body>" : '<body><nav class="topnav"></nav></body>',
@@ -30,11 +33,14 @@ async function runMode(mode: "load" | "complete" | "complete-then-load" | "loadi
               {
                 type: "navigate",
                 startTime: 0,
+                workerStart: 0,
+                fetchStart: 1,
                 requestStart: 3,
                 responseStart: 12.5,
                 domContentLoadedEventEnd: 80.4,
                 loadEventEnd: 120,
                 duration: 121,
+                ...navOverride,
               },
             ]
           : [],
@@ -77,6 +83,9 @@ describe("pageload.ts", () => {
         domContentLoadedMs: 80.4,
         loadMs: 120,
         durationMs: 121,
+        workerStartMs: 0,
+        connectMs: 2,
+        serverWaitMs: 9.5,
       },
     },
   ];
@@ -99,5 +108,55 @@ describe("pageload.ts", () => {
 
   test("posts nothing on signed-out pages without nav.topnav", async () => {
     expect(await runMode("signedout")).toEqual([]);
+  });
+
+  test("records workerStartMs, connectMs, and serverWaitMs while keeping ttfbMs unchanged", async () => {
+    const posts = await runMode("load", {
+      startTime: 0,
+      workerStart: 2.25,
+      fetchStart: 42.5,
+      requestStart: 60.75,
+      responseStart: 85.25,
+      domContentLoadedEventEnd: 140,
+      loadEventEnd: 200,
+      duration: 205,
+    });
+    expect(posts.length).toBe(1);
+    expect(posts[0]?.body).toEqual({
+      path: "/workflow-runs/42",
+      navigationType: "navigate",
+      ttfbMs: 85.25,
+      domContentLoadedMs: 140,
+      loadMs: 200,
+      durationMs: 205,
+      workerStartMs: 40.25,
+      connectMs: 18.25,
+      serverWaitMs: 24.5,
+    });
+  });
+
+  test("clamps negative breakdown deltas to 0", async () => {
+    const posts = await runMode("load", {
+      startTime: 0,
+      workerStart: 50,
+      fetchStart: 40,
+      requestStart: 30,
+      responseStart: 20,
+      domContentLoadedEventEnd: 100,
+      loadEventEnd: 120,
+      duration: 120,
+    });
+    expect(posts.length).toBe(1);
+    expect(posts[0]?.body).toEqual({
+      path: "/workflow-runs/42",
+      navigationType: "navigate",
+      ttfbMs: 20,
+      domContentLoadedMs: 100,
+      loadMs: 120,
+      durationMs: 120,
+      workerStartMs: 0,
+      connectMs: 0,
+      serverWaitMs: 0,
+    });
   });
 });

@@ -3397,8 +3397,8 @@ def dropped(browser):
     # the app has fetched a page of today for what the old one lacked, which drops them too
     app.page.goto("about:blank")
     app.ctx.clear_cookies(name="intelligence_pages")
-    first = app.page.goto(base + "/workflows")
-    check(first.from_service_worker, "the first page did not come through the service worker, as on the phone")
+    first = app.page.goto(base + "/bots")
+    check(first.from_service_worker, "the first /bots page did not come through the service worker, as on the phone")
     app.page.evaluate("history.go(-2)")
     app.page.wait_for_url(base + "/bots/chief")
     check("needs" in app.page.evaluate(BOOT), "the old copy was shown")
@@ -3408,6 +3408,20 @@ def dropped(browser):
     check(kept == ["1", "1", True, True, True], f"it dropped more than the cache: {kept}")
     names = {c["name"] for c in app.ctx.cookies()}
     check({"kept", cookie_name, "intelligence_pages"} <= names, f"cookies left: {names}")
+
+    # non-/bots navigations bypass the service worker completely and send exactly 1 server request
+    # (no discarded navigationPreload double-fetch); /bots navigations also send 1 server request
+    control("navhits", reset="1")
+    for _ in range(3):
+        hosts_res = app.page.goto(base + "/hosts")
+        check(not hosts_res.from_service_worker, "non-/bots navigation unexpectedly went through the service worker")
+    hosts_hits = int(control("navhits", path="/hosts"))
+    check(hosts_hits == 3, f"expected 3 server GET /hosts requests for 3 navigations, got {hosts_hits}")
+    for _ in range(3):
+        bots_res = app.page.goto(base + "/bots")
+        check(bots_res.from_service_worker, "/bots navigation did not go through the service worker")
+    bots_hits = int(control("navhits", path="/bots"))
+    check(bots_hits == 3, f"expected 3 server GET /bots requests for 3 navigations, got {bots_hits}")
 
     # offline, the app still opens, and a message written there is sent later, also after going back
     app.page.goto(base + "/bots/chief")

@@ -14,6 +14,7 @@ import (
 func (r *Registry) RecordHost(ctx context.Context, host string, rep resources.Report, at time.Time) error {
 	return pgx.BeginFunc(ctx, r.p, func(tx pgx.Tx) error {
 		b := &pgx.Batch{}
+		b.Queue(`INSERT INTO hosts (name, last_seen) VALUES ($1, $2) ON CONFLICT (name) DO NOTHING`, host, at)
 		var newest *resources.Minute
 		for i, m := range rep.Minutes {
 			b.Queue(`INSERT INTO host_minutes (host, minute, samples, cpus, cpu_avg_pct, cpu_max_pct, cpu_steal_avg_pct, cpu_steal_max_pct, load1, load5, load15,

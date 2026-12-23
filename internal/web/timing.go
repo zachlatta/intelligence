@@ -114,12 +114,15 @@ const maxPageLoadMS = 600000
 var navigationTypes = map[string]bool{"navigate": true, "reload": true, "back_forward": true, "prerender": true}
 
 type pageLoadReport struct {
-	Path               string  `json:"path"`
-	NavigationType     string  `json:"navigationType"`
-	TTFBMS             float64 `json:"ttfbMs"`
-	DOMContentLoadedMS float64 `json:"domContentLoadedMs"`
-	LoadMS             float64 `json:"loadMs"`
-	DurationMS         float64 `json:"durationMs"`
+	Path               string   `json:"path"`
+	NavigationType     string   `json:"navigationType"`
+	TTFBMS             float64  `json:"ttfbMs"`
+	DOMContentLoadedMS float64  `json:"domContentLoadedMs"`
+	LoadMS             float64  `json:"loadMs"`
+	DurationMS         float64  `json:"durationMs"`
+	WorkerStartMS      *float64 `json:"workerStartMs,omitempty"`
+	ConnectMS          *float64 `json:"connectMs,omitempty"`
+	ServerWaitMS       *float64 `json:"serverWaitMs,omitempty"`
 }
 
 // recordPageLoad stores a page's own navigation timing (POST /api/page-loads), under the route
@@ -139,6 +142,11 @@ func (a *app) recordPageLoad(v viewer) http.HandlerFunc {
 			return
 		}
 		ms := []*float64{&p.TTFBMS, &p.DOMContentLoadedMS, &p.LoadMS, &p.DurationMS}
+		for _, opt := range []*float64{p.WorkerStartMS, p.ConnectMS, p.ServerWaitMS} {
+			if opt != nil {
+				ms = append(ms, opt)
+			}
+		}
 		for _, m := range ms {
 			if math.IsNaN(*m) || *m < 0 {
 				http.Error(w, "timings must be milliseconds, 0 or more", http.StatusBadRequest)
@@ -154,7 +162,8 @@ func (a *app) recordPageLoad(v viewer) http.HandlerFunc {
 		_, pattern := a.routes.Handler(&http.Request{Method: http.MethodGet, URL: &url.URL{Path: u.Path}, Host: r.Host})
 		err = timing.RecordPageLoad(r.Context(), a.cfg.DB, timing.PageLoad{At: a.cfg.Now(), AccountID: v.acct.ID,
 			Route: routeOf(pattern), NavigationType: p.NavigationType,
-			TTFBMS: p.TTFBMS, DOMContentLoadedMS: p.DOMContentLoadedMS, LoadMS: p.LoadMS, DurationMS: p.DurationMS})
+			TTFBMS: p.TTFBMS, DOMContentLoadedMS: p.DOMContentLoadedMS, LoadMS: p.LoadMS, DurationMS: p.DurationMS,
+			WorkerStartMS: p.WorkerStartMS, ConnectMS: p.ConnectMS, ServerWaitMS: p.ServerWaitMS})
 		if err != nil {
 			log.Print(err)
 			http.Error(w, "could not record the page load", http.StatusInternalServerError)

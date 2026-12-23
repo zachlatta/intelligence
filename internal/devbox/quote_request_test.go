@@ -105,9 +105,10 @@ func TestRobotQuoteNoMatchCarriesTheClosestListings(t *testing.T) {
 		t.Errorf("closest for nbg1 = %+v, want 1000006 (fits, in fsn1)", nl.Closest)
 	}
 
-	// An unreachable auction is a plain error, not a no-match.
-	p.Robot.Password = "wrong-password-not-real"
-	if _, err := p.Quote(context.Background(), devbox.QuoteRequest{MinRAMGiB: 64}); err == nil || errors.Is(err, devbox.ErrNoListing) {
+	// An unreachable auction is a plain error, not a no-match (on a fresh provider without a warm cache).
+	pBad := newRobotProvider(t, robot, box)
+	pBad.Robot.Password = "wrong-password-not-real"
+	if _, err := pBad.Quote(context.Background(), devbox.QuoteRequest{MinRAMGiB: 64}); err == nil || errors.Is(err, devbox.ErrNoListing) {
 		t.Errorf("unreachable auction err = %v", err)
 	}
 }

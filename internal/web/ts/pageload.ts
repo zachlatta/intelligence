@@ -8,6 +8,11 @@ if (document.querySelector("nav.topnav")) {
   function report(): void {
     const nav = performance.getEntriesByType && (performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined);
     if (!nav || !nav.loadEventEnd) return;
+    const fetchStart = nav.fetchStart || 0;
+    const requestStart = nav.requestStart || 0;
+    const workerStartMs = nav.workerStart > 0 ? ms(fetchStart - nav.workerStart) : 0;
+    const connectMs = ms(requestStart - fetchStart);
+    const serverWaitMs = ms(nav.responseStart - requestStart);
     reportPageLoad({
       path: location.pathname,
       navigationType: nav.type || "navigate",
@@ -15,6 +20,9 @@ if (document.querySelector("nav.topnav")) {
       domContentLoadedMs: ms(nav.domContentLoadedEventEnd - nav.startTime),
       loadMs: ms(nav.loadEventEnd - nav.startTime),
       durationMs: ms(nav.duration),
+      workerStartMs,
+      connectMs,
+      serverWaitMs,
     }).catch(() => {});
   }
   // loadEventEnd is set once the load handlers have run, so report on the next turn

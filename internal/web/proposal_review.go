@@ -573,6 +573,68 @@ func proposalPage(cfg Config, v viewer) http.HandlerFunc {
 	}
 }
 
+// readProposalListViews loads only the scalar columns and lightweight JSON extracts rendered by
+// /workflow-proposals, avoiding fetching, unmarshaling, pretty-printing, or diffing the four full
+// state JSONB blobs on every row.
+func readProposalListViews(ctx context.Context, v viewer, wid string) ([]proposalView, error) {
+	rows, err := v.pool.Query(ctx, `SELECT p.id::text,coalesce(p.workflow_id::text,''),p.bot_slug,p.bot_name,
+ p.summary,p.operation,p.proposer,p.proposed_by,p.run_id,p.effective_status,
+ p.created_at,p.expires_at,p.decided_at,p.undone_at,
+ (SELECT t.created_at FROM mcp_tokens t WHERE 'mcp:' || t.id::text = p.proposer) AS token_created_at,
+ coalesce(p.started_run_id::text,''),
+ CASE WHEN jsonb_typeof(p.before_state) = 'object' THEN coalesce(p.before_state->>'name', '')
+      WHEN jsonb_typeof(p.proposed_state) = 'object' THEN coalesce(p.proposed_state->>'name', '')
+      ELSE '' END,
+ CASE WHEN jsonb_typeof(p.before_state) = 'object' THEN coalesce((p.before_state->>'version')::int, 0) ELSE 0 END,
+ CASE WHEN jsonb_typeof(p.undo_state) = 'object' THEN coalesce((p.undo_state->>'version')::int, 0)
+      WHEN jsonb_typeof(p.after_state) = 'object' AND p.operation <> 'run' THEN coalesce((p.after_state->>'version')::int, 0)
+      ELSE 0 END,
+ coalesce(adv.bot_name, ''), coalesce(adv.recommendation, ''), coalesce(adv.note, ''), coalesce(adv.about_self, false),
+ p.effective_status='pending' AND EXISTS (SELECT 1 FROM workflow_proposals wp
+   CROSS JOIN LATERAL asking_bot(wp.account_id, wp.owner_bot_id, CASE WHEN wp.proposer LIKE 'host:%' THEN substr(wp.proposer, 6) END, wp.filed_by_agent_id, wp.proposed_by, wp.created_at) k
+   JOIN bots b ON b.id = k.bot_id AND b.is_primary AND b.deleted_at IS NULL
+   WHERE wp.id = p.id)
+ FROM workflow_proposal_status p
+ LEFT JOIN LATERAL (
+   SELECT pf.bot_name, pf.recommendation, pf.note, pf.about_self
+   FROM workflow_prefills pf
+   WHERE p.effective_status='pending' AND pf.active AND pf.source = 'primary_bot' AND pf.target_kind = 'proposal' AND pf.proposal_id = p.id AND pf.revision = p.revision
+   ORDER BY pf.created_at DESC, pf.id DESC LIMIT 1
+ ) adv ON true
+ WHERE ($1='' OR p.workflow_id::text=$1)
+ ORDER BY (p.effective_status='pending') DESC,p.created_at DESC,p.id LIMIT 200`, wid)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (proposalView, error) {
+		var p proposalView
+		var wfTarget string
+		var baseVer, resultVer int
+		err := row.Scan(&p.ID, &p.WorkflowID, &p.BotSlug, &p.BotName,
+			&p.Summary, &p.Operation, &p.Proposer, &p.ProposedBy, &p.RunID, &p.Status,
+			&p.Created, &p.Expiry, &p.Decided, &p.Undone,
+			&p.TokenCreated, &p.StartedRunID,
+			&wfTarget, &baseVer, &resultVer,
+			&p.AdviceBotName, &p.AdviceVerdict, &p.AdviceReason, &p.AdviceAboutSelf, &p.FromPrimaryBot)
+		if err != nil {
+			return p, err
+		}
+		p.Pending = p.Status == "pending"
+		if workflow.IsBotOperation(p.Operation) {
+			p.IsBot = true
+			p.Target = p.BotName
+			if p.Target == "" {
+				p.Target = p.BotSlug
+			}
+			return p, nil
+		}
+		p.Target = wfTarget
+		p.BaseVersion = baseVer
+		p.ResultVersion = resultVer
+		return p, nil
+	})
+}
+
 func proposalsPage(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		wid := r.URL.Query().Get("workflow")
@@ -580,7 +642,7 @@ func proposalsPage(v viewer) http.HandlerFunc {
 			http.NotFound(w, r)
 			return
 		}
-		ps, err := readProposalViews(r.Context(), v, "", wid)
+		ps, err := readProposalListViews(r.Context(), v, wid)
 		if err != nil {
 			http.Error(w, err.Error(), 500)
 			return
