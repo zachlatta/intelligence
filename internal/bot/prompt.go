@@ -1,6 +1,8 @@
 package bot
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -95,6 +97,12 @@ type RetryContext struct {
 	Replied bool
 }
 
+// FileChange describes one bot file that changed since a continued session's last turn.
+type FileChange struct {
+	Path string
+	Kind string // "changed", "added", or "deleted"
+}
+
 // PromptInput is what a turn's prompt is made of.
 type PromptInput struct {
 	Bot  Bot
@@ -107,21 +115,23 @@ type PromptInput struct {
 	Files    map[string]string // the bot's files by path
 	// InDirectory are the bot files written into the agent's directory for the turn (nil: all of
 	// Files): only those can be loaded by the agent, or shadow one it loads.
-	InDirectory map[string]bool
-	Messages    []Message     // a chat (or resumed goal) turn's new messages, oldest first
-	History     []Message     // the thread's other messages, oldest first (threadHistory)
-	Roster      []RosterEntry // live account bots, populated when Bot.Primary is true
-	Routine     *Routine      // a routine turn's routine
-	GateSum     string        // what its gate said, when it woke the agent
-	GateData    json.RawMessage
-	OpenGoals   []Goal      // this bot's currently open goals (prevents duplicates)
-	Goal        *Goal       // active goal for a goal turn
-	GoalEvents  []GoalEvent // recent events for Goal, newest first
-	Missed      []Message   // those of History whose turn failed and that no agent has been told of
-	Scheduled   bool        // the scheduler queued it, at its routine's time (not by hand)
-	Now         time.Time   // when the turn starts: one that waited is told how long (zero: not)
-	Others      []OtherTurn // the bot's turns running beside this one
-	Conflicts   []Conflict  // edits of earlier turns that were not merged, told once
+	InDirectory  map[string]bool
+	Messages     []Message     // a chat (or resumed goal) turn's new messages, oldest first
+	History      []Message     // the thread's other messages, oldest first (threadHistory)
+	Handoff      string        // compact transcript handoff from the lane's previous session (new sessions only)
+	ChangedFiles []FileChange  // bot files changed since the warm session's last turn (warm sessions only)
+	Roster       []RosterEntry // live account bots, populated when Bot.Primary is true
+	Routine      *Routine      // a routine turn's routine
+	GateSum      string        // what its gate said, when it woke the agent
+	GateData     json.RawMessage
+	OpenGoals    []Goal      // this bot's currently open goals (prevents duplicates)
+	Goal         *Goal       // active goal for a goal turn
+	GoalEvents   []GoalEvent // recent events for Goal, newest first
+	Missed       []Message   // those of History whose turn failed and that no agent has been told of
+	Scheduled    bool        // the scheduler queued it, at its routine's time (not by hand)
+	Now          time.Time   // when the turn starts: one that waited is told how long (zero: not)
+	Others       []OtherTurn // the bot's turns running beside this one
+	Conflicts    []Conflict  // edits of earlier turns that were not merged, told once
 }
 
 // BuildPrompt is the turn's prompts: system, the whole bot prompt a new agent starts with (its
@@ -321,6 +331,9 @@ token to keep, and you never ask for create.
 			fmt.Fprintf(&b, "\n[%s, %s%s]\n%s\n", historyWho(m), m.CreatedAt.UTC().Format(time.RFC3339), historyMark(m), m.Body)
 		}
 	}
+	if in.Handoff != "" {
+		b.WriteString("\n## Handoff from previous session\n\n" + in.Handoff + "\n")
+	}
 	system = b.String()
 
 	var t strings.Builder
@@ -328,6 +341,7 @@ token to keep, and you never ask for create.
 	fmt.Fprintf(&t, "--- Turn %s (bot %s, %s) ---\n", tr.ID, bt.Slug, tr.Kind)
 	t.WriteString(in.lateNote())
 	t.WriteString(in.retryNote())
+	t.WriteString(changedFilesNote(in.ChangedFiles))
 	switch {
 	case in.Goal != nil:
 		g := in.Goal
@@ -656,4 +670,102 @@ func wordRuneEnd(rest string) bool {
 
 func isWordRune(r rune) bool {
 	return r == '_' || r >= '0' && r <= '9' || r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z'
+}
+
+// SharedRulesHash is a short SHA-256 fingerprint of the static shared rules and runtime/mode flags
+// that BuildPrompt puts into a new session's system prompt. When a deploy changes those rules, a
+// follow-up turn's hash differs from its previous turn's, so the engine starts a fresh session
+// with a handoff instead of continuing on stale rules. Per-bot metadata (name, slug, id, role) is
+// normalized out so renaming a bot never breaks its active session.
+func SharedRulesHash(bt Bot) string {
+	norm := bt
+	norm.ID, norm.Slug, norm.Name, norm.Role = "bot-id", "bot-slug", "Bot", ""
+	sys, _ := BuildPrompt(PromptInput{Bot: norm})
+	sum := sha256.Sum256([]byte(sys))
+	return hex.EncodeToString(sum[:])[:16]
+}
+
+// prevTurnFiles reconstructs the {path: sha256} map of bot files as the previous turn left them:
+// end_files when recorded after workspace sync, otherwise base_files overlaid with written_files.
+func prevTurnFiles(baseJSON, wroteJSON, endJSON []byte) map[string]string {
+	var end map[string]string
+	if len(endJSON) > 0 && string(endJSON) != "null" && json.Unmarshal(endJSON, &end) == nil && len(end) > 0 {
+		return end
+	}
+	out := map[string]string{}
+	_ = json.Unmarshal(baseJSON, &out)
+	var wrote map[string]string
+	if json.Unmarshal(wroteJSON, &wrote) == nil {
+		for p, sum := range wrote {
+			if sum == "" {
+				delete(out, p)
+			} else {
+				out[p] = sum
+			}
+		}
+	}
+	return out
+}
+
+// diffBotFiles compares prev ({path: sha256}) against cur ({path: sha256}) and returns the sorted
+// list of changed, added, or deleted bot files, core instruction/memory files first.
+func diffBotFiles(prev, cur map[string]string) []FileChange {
+	if len(prev) == 0 && len(cur) == 0 {
+		return nil
+	}
+	var out []FileChange
+	for p, sum := range cur {
+		old, ok := prev[p]
+		if !ok {
+			out = append(out, FileChange{Path: p, Kind: "added"})
+		} else if old != sum {
+			out = append(out, FileChange{Path: p, Kind: "changed"})
+		}
+	}
+	for p := range prev {
+		if _, ok := cur[p]; !ok {
+			out = append(out, FileChange{Path: p, Kind: "deleted"})
+		}
+	}
+	priority := func(p string) int {
+		switch p {
+		case "SOUL.md":
+			return 0
+		case "AGENTS.md":
+			return 1
+		case "USER.md":
+			return 2
+		case "MEMORY.md":
+			return 3
+		default:
+			return 4
+		}
+	}
+	slices.SortFunc(out, func(a, b FileChange) int {
+		if pa, pb := priority(a.Path), priority(b.Path); pa != pb {
+			return pa - pb
+		}
+		return strings.Compare(a.Path, b.Path)
+	})
+	return out
+}
+
+const maxChangedFilesListed = 20
+
+func changedFilesNote(changes []FileChange) string {
+	if len(changes) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("\n## Updated bot files (read these first)\n" +
+		"These bot files changed since your last turn (already updated in your working directory). " +
+		"Read the changed or added ones before acting so you never work from old instructions:\n")
+	for i, c := range changes {
+		if i == maxChangedFilesListed {
+			fmt.Fprintf(&b, "- ... and %d more\n", len(changes)-maxChangedFilesListed)
+			break
+		}
+		fmt.Fprintf(&b, "- `%s` (%s)\n", c.Path, c.Kind)
+	}
+	return b.String()
 }

@@ -178,7 +178,8 @@ func requeueTurnTx(ctx context.Context, tx pgx.Tx, id, why string, at *time.Time
 			start_failed = false, start_uncertain = false, finished_at = NULL, settled_at = NULL, started_at = NULL, running_at = NULL,
 			idle_since = NULL, host = '', runtime = '', provider = '', model = '', thinking = '', isolated_session = false,
 			start_command_id = NULL, workspace_id = '', container_id = '', base_files = '{}', transcript_seq = -1,
-			model_group_id = NULL, model_suggestion_id = NULL, backup_for = ''
+			model_group_id = NULL, model_suggestion_id = NULL, backup_for = '',
+			session_break_reason = '', handoff_included = false, prompt_rules_hash = ''
 		WHERE id = $1`, id, why, at, until)
 	return err
 }
@@ -409,10 +410,13 @@ func stopAgentTx(ctx context.Context, tx pgx.Tx, host, agent string, now time.Ti
 
 // turnRunsTx records turn id's agent, from its start's result, and that its bot starts again.
 func turnRunsTx(ctx context.Context, tx pgx.Tx, id string, c commandRow, now time.Time) error {
+	skipReason := clipText(c.result.ReuseSkipReason, 64)
 	if _, err := tx.Exec(ctx, `UPDATE bot_turns SET status = 'running', agent_id = $2, workspace_id = $3, reused_agent = $4,
 			transcript_seq = CASE WHEN $4 THEN transcript_seq ELSE -1 END, running_at = coalesce(running_at, $5),
+			session_break_reason = CASE WHEN $4 THEN '' WHEN $6 <> '' THEN $6 ELSE session_break_reason END,
+			handoff_included = handoff_included AND NOT $4,
 			error = '', start_retry_at = NULL, start_failed = false, start_uncertain = false, start_delayed_since = NULL
-		WHERE id = $1`, id, cleanAgentID(c.result.AgentID), c.result.WorkspaceID, c.result.Reused, now); err != nil {
+		WHERE id = $1`, id, cleanAgentID(c.result.AgentID), c.result.WorkspaceID, c.result.Reused, now, skipReason); err != nil {
 		return err
 	}
 	if err := oneTimeRanTx(ctx, tx, id, now); err != nil {

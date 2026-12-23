@@ -756,19 +756,37 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 		// The warm agent a turn continues: a chat turn, its thread's last chat turn's (so a routine,
 		// on another model or not, never takes a thread's agent away from it); a routine that is not
 		// isolated, its own last turn's. No lane takes another's: both may be at work at once.
-		var prevAgent, prevHost, prevProvider, prevModel string
-		warm := `SELECT agent_id, host, provider, model FROM bot_turns
+		var prevAgent, prevHost, prevProvider, prevModel, prevRulesHash string
+		var prevBaseJSON, prevWroteJSON, prevEndJSON []byte
+		warm := `SELECT agent_id, host, provider, model, prompt_rules_hash, base_files, written_files, coalesce(end_files, 'null'::jsonb) FROM bot_turns
 			WHERE bot_id = $1 AND lane_id = $3 AND agent_id <> '' AND status = 'succeeded' AND NOT isolated_session AND runtime = $2
 			ORDER BY finished_at DESC LIMIT 1`
-		err = tx.QueryRow(ctx, warm, b.ID, b.Runtime, lane).Scan(&prevAgent, &prevHost, &prevProvider, &prevModel)
+		err = tx.QueryRow(ctx, warm, b.ID, b.Runtime, lane).Scan(&prevAgent, &prevHost, &prevProvider, &prevModel, &prevRulesHash, &prevBaseJSON, &prevWroteJSON, &prevEndJSON)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return nil, err
 		}
-		if t.Kind == "message" || t.Kind == "goal" {
+		var handoffPrev HandoffSession
+		if (t.Kind == "message" || t.Kind == "goal") && !args.IsolatedSession {
 			if in.Missed, err = missedMessages(ctx, tx, t.ThreadID, prevAgent, in.History); err != nil {
 				return nil, err
 			}
+			// For the new-session handoff, use the lane's most recent non-isolated turn with an
+			// agent (even if it failed), so a failed session still hands off what it was doing.
+			err = tx.QueryRow(ctx, `SELECT host, agent_id, provider, model, status, error, runtime FROM bot_turns
+				WHERE bot_id = $1 AND lane_id = $2 AND agent_id <> '' AND NOT isolated_session
+				ORDER BY coalesce(finished_at, started_at, created_at) DESC LIMIT 1`, b.ID, lane).
+				Scan(&handoffPrev.Host, &handoffPrev.AgentID, &handoffPrev.Provider, &handoffPrev.Model, &handoffPrev.Status, &handoffPrev.Error, &handoffPrev.Runtime)
+			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				return nil, err
+			}
+			if handoffPrev.AgentID != "" {
+				if in.Handoff, err = loadSessionHandoff(ctx, tx, handoffPrev); err != nil {
+					return nil, err
+				}
+			}
 		}
+		rulesHash := SharedRulesHash(b)
+		rulesMatch := prevRulesHash == "" || prevRulesHash == rulesHash
 		in.Provider = args.Provider
 		system, turn := BuildPrompt(in)
 		args.Prompt, args.TurnPrompt = system+"\n"+turn, turn
@@ -793,6 +811,15 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 			args.Files = append(args.Files, f.BotFile)
 			base[f.Path] = f.sum
 		}
+		// Tell a continued session which bot files changed since its last turn so it reads them first.
+		if prevAgent != "" {
+			prevFiles := prevTurnFiles(prevBaseJSON, prevWroteJSON, prevEndJSON)
+			if changed := diffBotFiles(prevFiles, base); len(changed) > 0 {
+				warmIn := in
+				warmIn.ChangedFiles = changed
+				_, args.TurnPrompt = BuildPrompt(warmIn)
+			}
+		}
 		// Only the files written into the directory are the agent's to load: the whole prompt
 		// carries one that was left out.
 		in.InDirectory = map[string]bool{}
@@ -801,7 +828,7 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 		}
 		system, _ = BuildPrompt(in)
 		args.Prompt = system + "\n" + turn
-		if !args.IsolatedSession && t.RetryOfTurnID == nil && prevAgent != "" && prevProvider == args.Provider && prevModel == args.Model {
+		if !args.IsolatedSession && t.RetryOfTurnID == nil && prevAgent != "" && rulesMatch && prevProvider == args.Provider && prevModel == args.Model {
 			args.ReuseAgentID = prevAgent
 		}
 		if prevHost == "" { // a lane's first turn goes where the bot's folder is
@@ -819,9 +846,9 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 				in.Provider = args.Provider
 				system, _ := BuildPrompt(in)
 				args.Prompt = system + "\n" + turn
-				// The warm agent carries over only on the same model, and never on a provider-error retry.
+				// The warm agent carries over only on the same model and rules, and never on a provider-error retry.
 				args.ReuseAgentID = ""
-				if !args.IsolatedSession && t.RetryOfTurnID == nil && prevAgent != "" && host == prevHost && prevProvider == args.Provider && prevModel == args.Model {
+				if !args.IsolatedSession && t.RetryOfTurnID == nil && prevAgent != "" && rulesMatch && host == prevHost && prevProvider == args.Provider && prevModel == args.Model {
 					args.ReuseAgentID = prevAgent
 				}
 			}
@@ -901,6 +928,31 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 			}
 			return nil, err
 		}
+		breakReason := ""
+		if args.ReuseAgentID == "" {
+			switch {
+			case args.IsolatedSession:
+				breakReason = "isolated_session"
+			case t.RetryOfTurnID != nil:
+				breakReason = "provider_error_retry"
+			case b.Runtime == RuntimeContainer:
+				breakReason = "container_runtime"
+			case prevAgent == "":
+				if handoffPrev.AgentID != "" {
+					breakReason = "prev_turn_failed"
+				} else {
+					breakReason = "no_prior_session"
+				}
+			case !rulesMatch:
+				breakReason = "rules_changed"
+			case prevHost != "" && d.Host != prevHost:
+				breakReason = "host_moved"
+			case prevProvider != args.Provider || prevModel != args.Model:
+				breakReason = "model_changed"
+			default:
+				breakReason = "new_session"
+			}
+		}
 		seq := -1
 		if args.ReuseAgentID != "" {
 			if err := tx.QueryRow(ctx, `SELECT coalesce(max(seq_end), -1) FROM transcript_entries WHERE host = $1 AND agent_id = $2`,
@@ -911,9 +963,10 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 		baseJSON, _ := json.Marshal(base)
 		if _, err := tx.Exec(ctx, `UPDATE bot_turns SET status = 'starting', host = $2, runtime = $3, provider = $4, model = $5, thinking = $6,
 				isolated_session = $7, start_command_id = $8, base_files = $9, transcript_seq = $10, started_at = $11,
-				model_group_id = $12, model_suggestion_id = $13, own_folder = $14, backup_for = $15, start_retry_at = NULL
+				model_group_id = $12, model_suggestion_id = $13, own_folder = $14, backup_for = $15, start_retry_at = NULL,
+				prompt_rules_hash = $16, session_break_reason = $17, handoff_included = $18
 			WHERE id = $1`, t.ID, d.Host, b.Runtime, args.Provider, args.Model, args.Thinking, args.IsolatedSession, d.CommandID, baseJSON, seq, now,
-			groupRef, suggestionRef, args.LaneID != "", backupFor); err != nil {
+			groupRef, suggestionRef, args.LaneID != "", backupFor, rulesHash, breakReason, in.Handoff != ""); err != nil {
 			return nil, err
 		}
 		return nil, publish(ctx, tx, account, b.ID)
@@ -1164,6 +1217,7 @@ func (e *Engine) collected(ctx context.Context, commandID string, c commandRow) 
 		if err != nil {
 			return nil, err
 		}
+		var endFilesJSON any
 		if t.Status == TurnCanceled {
 			// a canceled turn's container was removed unread (removeCanceledContainer)
 		} else if c.status == hostclient.CommandSucceeded && c.result.BotFiles != nil {
@@ -1177,6 +1231,7 @@ func (e *Engine) collected(ctx context.Context, commandID string, c commandRow) 
 			base, wrote := map[string]string{}, map[string]string{} // wrote: with intelligence bot file
 			_ = json.Unmarshal(baseJSON, &base)
 			_ = json.Unmarshal(wroteJSON, &wrote)
+			endFiles := prevTurnFiles(baseJSON, wroteJSON, nil)
 			changed := false
 			for _, f := range c.result.BotFiles.Changed {
 				p, err := CleanPath(f.Path)
@@ -1187,6 +1242,9 @@ func (e *Engine) collected(ctx context.Context, commandID string, c commandRow) 
 				saved, err := e.syncTurnEdit(ctx, tx, t, p, f.Content, base[p], wrote, now)
 				if err != nil {
 					return nil, err
+				}
+				if f.SHA256 != "" {
+					endFiles[p] = f.SHA256
 				}
 				changed = changed || saved
 			}
@@ -1199,7 +1257,11 @@ func (e *Engine) collected(ctx context.Context, commandID string, c commandRow) 
 				if err != nil {
 					return nil, err
 				}
+				delete(endFiles, p)
 				changed = changed || gone
+			}
+			if b, err := json.Marshal(endFiles); err == nil {
+				endFilesJSON = b
 			}
 			if changed {
 				if err := publish(ctx, tx, t.Account, t.BotID); err != nil {
@@ -1209,7 +1271,7 @@ func (e *Engine) collected(ctx context.Context, commandID string, c commandRow) 
 		} else {
 			e.logf("bot %s turn %s: workspace sync %s: %s", t.BotID, t.ID, c.status, c.errText)
 		}
-		_, err = tx.Exec(ctx, `UPDATE bot_turns SET collected_at = $2 WHERE id = $1`, t.ID, now)
+		_, err = tx.Exec(ctx, `UPDATE bot_turns SET collected_at = $2, end_files = coalesce($3, end_files) WHERE id = $1`, t.ID, now, endFilesJSON)
 		return nil, err
 	})
 }
@@ -1289,6 +1351,12 @@ func (e *Engine) reconcileOne(ctx context.Context, x running, now time.Time) err
 	case x.agentStatus == "error":
 		return e.failAgentError(ctx, x.account, x.id, x.idleSince)
 	case x.agentStatus == "closed":
+		// A freshly reopened idle-closed session may still read as "closed" in agents until the
+		// host's next report arrives. Give it steerGrace before treating it as closed mid-turn.
+		if now.Sub(x.since) < steerGrace {
+			e.wakeIn(steerGrace - now.Sub(x.since))
+			return nil
+		}
 		return fail("its agent " + x.agentStatus)
 	case x.agentStatus != "idle":
 		if x.idleSince != nil {
