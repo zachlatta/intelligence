@@ -88,11 +88,8 @@ func (b Bot) handoffFrom(lane string) string {
 //
 // Off: the database posts the decisions that waited behind an open one, as nothing will make them wait any more.
 func switchSidesTx(ctx context.Context, tx pgx.Tx, id string, was, on bool, now time.Time) error {
-	if was == on {
+	if was == on || !on { // off is the trigger bot_owner_main_off's
 		return nil
-	}
-	if !on {
-		return nil // the trigger bot_owner_main_off
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO bot_threads (account_id, bot_id, title, is_background, created_by, created_at)
 		SELECT b.account_id, b.id, $2, true, 'system', $3 FROM bots b

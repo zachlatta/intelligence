@@ -577,10 +577,8 @@ func historyWho(m Message) string {
 		return "you (a routine)"
 	case m.Role == "bot":
 		return "you"
-	case m.Role == "user" && m.Origin == OriginOwner:
-		return "owner"
 	case m.Role == "user":
-		return m.Origin + " (" + m.Author + ")"
+		return saidBy(m)
 	}
 	return m.Role
 }

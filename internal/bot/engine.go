@@ -1087,7 +1087,7 @@ func threadHistory(ctx context.Context, tx pgx.Tx, b Bot, turn Turn) ([]Message,
 		where = `(m.thread_id = $1 OR m.thread_id = '` + b.DefaultThreadID + `'::uuid AND m.created_at < (SELECT created_at FROM bot_threads WHERE id = $1))`
 	}
 	rows, err := tx.Query(ctx, `SELECT * FROM (SELECT m.id, m.role, m.origin_class, m.author, m.body, m.created_at,
-				CASE WHEN m.role = 'user' AND NOT t.replied AND t.status IN ('failed', 'canceled', 'queued') THEN t.status ELSE '' END, coalesce(t.agent_id, '')
+				CASE WHEN m.role = 'user' AND NOT t.replied AND t.status IN ('failed', 'canceled', 'queued') THEN t.status ELSE '' END, coalesce(t.agent_id, ''), coalesce(m.copy_of_message_id, 0)
 			FROM bot_messages m LEFT JOIN bot_turns t ON t.id = m.turn_id
 			WHERE `+where+` AND m.turn_id IS DISTINCT FROM $2::uuid ORDER BY m.id DESC LIMIT $3) m ORDER BY id`, turn.ThreadID, turn.ID, historyMessages)
 	if err != nil {
@@ -1095,7 +1095,7 @@ func threadHistory(ctx context.Context, tx pgx.Tx, b Bot, turn Turn) ([]Message,
 	}
 	hist, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (Message, error) {
 		var m Message
-		return m, r.Scan(&m.ID, &m.Role, &m.Origin, &m.Author, &m.Body, &m.CreatedAt, &m.turnStatus, &m.turnAgent)
+		return m, r.Scan(&m.ID, &m.Role, &m.Origin, &m.Author, &m.Body, &m.CreatedAt, &m.turnStatus, &m.turnAgent, &m.copyOf)
 	})
 	if err != nil {
 		return nil, err

@@ -2,6 +2,7 @@ package bot
 
 import (
 	"encoding/json"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -506,7 +507,10 @@ func TestADecisionIsAnsweredInTheMainChat(t *testing.T) {
 	wantStatus(t, f.s.DismissPost(f.ctx, f.bob, Owner("bob"), "helper", second.PostID), 404)
 	work = f.post1("helper", agent, NewMessage{Text: "And more"}).TurnID
 	f.pass()
-	f.run(work, "agent-bg")
+	later := f.run(work, "agent-bg")
+	if !regexp.MustCompile(`\[owner, [^]]*\]\nYes, but only till ten`).MatchString(later.Prompt) {
+		t.Error("the thread's history does not give the owner's answer as theirs")
+	}
 	third := f.notify(work, Notice{Title: "Third?", Body: "x", Reason: "decision"})
 	if third.Post != PostPosted {
 		t.Fatalf("a closed decision still blocks: %+v", third)
@@ -1126,6 +1130,7 @@ func TestAPostThatCameMidTurnIsToldWithTheOwnersNextWords(t *testing.T) {
 	post := f.asksOwner("helper", "Train or bus?")
 	steer := func(text string) hostclient.AgentArgs {
 		t.Helper()
+		f.clock.Add(time.Second) // or the commands of two follow-ups have no order
 		if m := f.post1("helper", owner, NewMessage{Text: text}); m.TurnID != at {
 			t.Fatal("not a follow-up")
 		}
