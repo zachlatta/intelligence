@@ -79,7 +79,8 @@ func TestBotMessageViews(t *testing.T) {
 }
 
 // A message sent with a bot's token is from that bot, by the name it has now, whatever its agent is
-// titled; one of an agent without a bot is from the agent, by its title.
+// titled: the bot the token names, else the one whose turn its agent ran. One of an agent without a
+// bot is from the agent, by its title.
 func TestAMessageSentWithABotsTokenIsFromTheBot(t *testing.T) {
 	t.Parallel()
 	d := dbtest.New(t)
@@ -96,15 +97,25 @@ func TestAMessageSentWithABotsTokenIsFromTheBot(t *testing.T) {
 	thread := one(`INSERT INTO bot_threads (account_id, bot_id, is_default) VALUES (1, $1, true) RETURNING id::text`, bot)
 	one(`INSERT INTO hosts (name, last_seen) VALUES ('host-1', now()) ON CONFLICT (name) DO UPDATE SET last_seen = now() RETURNING name`)
 	one(`INSERT INTO workspaces (host, id) VALUES ('host-1', 'wks') RETURNING id`)
-	one(`INSERT INTO agents (host, id, workspace_id, title, provider, status) VALUES ('host-1', 'agent-1', 'wks', 'Sort the example shelf', 'claude', 'idle') RETURNING id`)
-	message := func(botID any) string {
+	for _, id := range []string{"agent-1", "bots-agent", ""} {
+		one(`INSERT INTO agents (host, id, workspace_id, title, provider, status) VALUES ('host-1', $1, 'wks', 'Sort the example shelf', 'claude', 'idle') RETURNING id`, id)
+	}
+	other := one(`INSERT INTO bots (account_id, slug, name, provider, model, bg_provider, bg_model) VALUES (1, 'other', 'Other', 'claude', 'opus', 'claude', 'haiku') RETURNING id::text`)
+	otherThread := one(`INSERT INTO bot_threads (account_id, bot_id, is_default) VALUES (1, $1, true) RETURNING id::text`, other)
+	// the same agent id on another host is another agent, and a turn that waits has none yet
+	for _, turn := range [][4]string{{bot, thread, "host-1", "bots-agent"}, {other, otherThread, "host-2", "agent-1"}, {other, otherThread, "host-1", ""}, {other, otherThread, "", ""}} {
+		one(`INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, host, agent_id) VALUES (1, $1, $2, 'message', $3, $4) RETURNING id::text`, turn[0], turn[1], turn[2], turn[3])
+	}
+	message := func(host, agent string, botID any) string {
 		t.Helper()
 		token := one(`INSERT INTO agent_approval_tokens (account_id, requested_host, requested_agent_id, requested_scope, requested_actions, requested_ttl_seconds, claim_hash, request_expires_at, bot_id)
-			VALUES (1, 'host-1', 'agent-1', 'all', '{input}', 3600, gen_random_uuid()::text, now() + interval '1 hour', $1::uuid) RETURNING id::text`, botID)
+			VALUES (1, $1, $2, 'all', '{input}', 3600, gen_random_uuid()::text, now() + interval '1 hour', $3::uuid) RETURNING id::text`, host, agent, botID)
 		return one(`INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body)
 			VALUES (1, $1, $2, 'user', 'external_untrusted', 'agent-token:' || $3::text, 'hi') RETURNING id::text`, bot, thread, token)
 	}
-	ofBot, ofAgent := message(bot), message(nil)
+	ofBot, ofAgent := message("host-1", "agent-1", bot), message("host-1", "agent-1", nil)
+	ofBotsAgent, named := message("host-1", "bots-agent", nil), message("host-1", "bots-agent", other)
+	titled, unknown := message("host-1", "", nil), message("host-2", "", nil)
 	want := func(when, id, sender string) {
 		t.Helper()
 		if got := one(`SELECT sender FROM bot_message_senders WHERE message_id = $1::bigint`, id); got != sender {
@@ -113,7 +124,12 @@ func TestAMessageSentWithABotsTokenIsFromTheBot(t *testing.T) {
 	}
 	want("a bot's token", ofBot, "Scout")
 	want("an agent without a bot", ofAgent, "Sort the example shelf")
+	want("the agent of a bot's turn", ofBotsAgent, "Scout")
+	want("a bot's token, used by another bot's agent", named, "Other")
+	want("no agent named, on a host with a turn that has none", titled, "Sort the example shelf")
+	want("no agent named and no title", unknown, "An agent")
 	one(`UPDATE bots SET name = 'Lookout' WHERE id = $1 RETURNING name`, bot)
 	want("the bot renamed", ofBot, "Lookout")
+	want("the bot whose turn it was renamed", ofBotsAgent, "Lookout")
 	want("the agent, after that", ofAgent, "Sort the example shelf")
 }

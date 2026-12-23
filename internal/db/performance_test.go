@@ -244,7 +244,8 @@ func TestRecordedViewsMatchTheirJSONDefinitions(t *testing.T) {
 	}
 }
 
-// Naming who wrote a message looks its turn, its token and its bot up by index, as an account's role.
+// Naming who wrote a message looks its turn, its token, the turn the token's agent ran and its bot up
+// by index, as an account's role.
 // Under row-level security a condition with a regex in it (substring is not leakproof) cannot use
 // one: bot_message_senders then read all of bot_turns for each message, which gets slower as turns
 // add up. The database's owner has no policies to keep, so only a role that has them shows it.
@@ -255,9 +256,9 @@ func TestMessageSendersAreLookedUpByIndex(t *testing.T) {
 	if _, err := d.Owner.Exec(ctx, `
 		INSERT INTO bots (account_id, slug, name, provider, model, bg_provider, bg_model) SELECT 1, 'bot-' || n, 'Bot ' || n, 'claude', 'opus', 'claude', 'haiku' FROM generate_series(1, 5) n;
 		INSERT INTO bot_threads (account_id, bot_id, is_default) SELECT 1, id, true FROM bots;
-		INSERT INTO bot_turns (account_id, bot_id, thread_id, kind) SELECT 1, bot_id, id, 'message' FROM bot_threads, generate_series(1, 1000);
-		INSERT INTO agent_approval_tokens (account_id, requested_host, requested_scope, requested_actions, requested_ttl_seconds, claim_hash, request_expires_at, bot_id)
-			SELECT 1, 'ann-host', 'all', '{input}', 3600, b.slug || '-' || n, now(), b.id FROM bots b, generate_series(1, 400) n;
+		INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, host, agent_id) SELECT 1, bot_id, id, 'message', 'ann-host', CASE WHEN n % 10 > 0 THEN bot_id || '-' || n / 3 ELSE '' END FROM bot_threads, generate_series(1, 1000) n;
+		INSERT INTO agent_approval_tokens (account_id, requested_host, requested_agent_id, requested_scope, requested_actions, requested_ttl_seconds, claim_hash, request_expires_at, bot_id)
+			SELECT 1, 'ann-host', b.id || '-' || n % 300, 'all', '{input}', 3600, b.slug || '-' || n, now(), CASE WHEN n % 2 = 0 THEN b.id END FROM bots b, generate_series(1, 400) n;
 		INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body)
 			SELECT 1, th.bot_id, th.id, 'user', 'bot', x.author, 'hi' FROM bot_threads th CROSS JOIN LATERAL (
 				(SELECT 'turn:' || id AS author FROM bot_turns LIMIT 70) UNION ALL (SELECT 'bot:bot-1:turn:' || id FROM bot_turns LIMIT 70)
@@ -283,6 +284,9 @@ func TestMessageSendersAreLookedUpByIndex(t *testing.T) {
 			}
 			if !strings.Contains(plan, "Index Scan using "+table+"_pkey on "+table) {
 				t.Errorf("%s: %s is not looked up by its id:\n%s", name, table, plan)
+			}
+			if table == "bot_turns" && !strings.Contains(plan, "Index Scan using bot_turns_agent on bot_turns") {
+				t.Errorf("%s: a token's agent's turn is not looked up by its agent:\n%s", name, plan)
 			}
 			if name != "bot_status" && strings.Contains(plan, "Seq Scan on "+table) { // bot_status counts a bot's turns too
 				t.Errorf("%s: all of %s is read:\n%s", name, table, plan)
