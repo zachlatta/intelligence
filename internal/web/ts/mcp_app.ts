@@ -110,6 +110,8 @@ let footEl: HTMLElement | null = null;
 let chatFor = ""; // the target the chat box was made for; it survives redraws
 let embedFor = ""; // the proposal id the approval frame was mounted for; it survives redraws
 let embedFrame: HTMLIFrameElement | null = null;
+let embedVersionShown = ""; // the schedule version_us the frame last said it shows
+let embedRevisionShown = 0; // the proposal revision the frame last said it shows
 let embedState: "idle" | "loading" | "ready" | "unavailable" = "idle";
 let embedTimer: ReturnType<typeof setTimeout> | undefined;
 let holdSizeUntilEmbedHeight = false; // M4: hold size-changed after clicking Read until embed reports its final height
@@ -888,9 +890,6 @@ function clearEmbed(slot: Element | null, nextState: "idle" | "loading" | "unava
   embedState = nextState;
   if (slot) slot.replaceChildren();
 }
-
-let embedVersionShown = "";
-let embedRevisionShown = 0;
 
 function notifyDecisionResult(outcome: "confirm" | "reject"): void {
   const t = state.target;

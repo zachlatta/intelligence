@@ -352,7 +352,8 @@ export function mountMCPAppCard(card: BotStreamCard, opts: MCPAppHostOptions = {
             : typeof rawVersion === "number" && Number.isFinite(rawVersion) && rawVersion > 0
               ? String(rawVersion)
               : "";
-        const kindMap: Record<string, string> = { proposal: "proposal", schedule: "schedule", agent_token: "permission", signoff: "signoff" };
+        // The kinds Needs you names them by, so one decision has one key in both views.
+        const kindMap: Record<string, string> = { proposal: "proposal", schedule: "schedule", agent_token: "permission", signoff: "run" };
         const kind = kindMap[rawKind];
         if (outcome && kind && targetId) {
           const suffix = targetVersion ? `:${targetVersion}` : "";

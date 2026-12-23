@@ -21,7 +21,7 @@ export interface HapticsOptions {
 }
 
 function defaultBridge(): HapticsBridge | undefined {
-  return (globalThis as { IntelligenceHaptics?: HapticsBridge }).IntelligenceHaptics;
+  return window.IntelligenceHaptics;
 }
 
 /**

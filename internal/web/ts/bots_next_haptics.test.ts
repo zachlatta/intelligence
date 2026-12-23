@@ -17,6 +17,8 @@ import type { KeyValue } from "./bots_next/memory.ts";
 import type { Need } from "./bots_next/needs.ts";
 import { RoutinesTab } from "./bots_next/routines.tsx";
 import { EngineContext } from "./bots_next/ui.tsx";
+import { Workspace } from "./bots_next/workspace.tsx";
+import { opening } from "./bots_next/workspace_data.ts";
 
 function memory(): KeyValue & { data: Map<string, string> } {
   const data = new Map<string, string>();
@@ -69,7 +71,7 @@ describe("bots_next haptics", () => {
     origFetch = globalThis.fetch;
     (globalThis as unknown as { EventSource: unknown }).EventSource = FakeEventSource;
     FakeEventSource.sources = [];
-    (globalThis as unknown as { IntelligenceHaptics?: { postMessage: (c: string) => void } }).IntelligenceHaptics = {
+    window.IntelligenceHaptics = {
       postMessage: (cue: string) => { played.push(cue); },
     };
   });
@@ -77,12 +79,11 @@ describe("bots_next haptics", () => {
   afterEach(async () => {
     engine?.stop();
     globalThis.fetch = origFetch;
-    delete (globalThis as unknown as { IntelligenceHaptics?: unknown }).IntelligenceHaptics;
     await dom.cleanup();
   });
 
   test("Haptics is a silent no-op without the native bridge and deduplicates across reloads", () => {
-    delete (globalThis as unknown as { IntelligenceHaptics?: unknown }).IntelligenceHaptics;
+    delete window.IntelligenceHaptics;
     const session = memory();
     const noBridge = new Haptics({ session });
     expect(noBridge.play("tick")).toBe(false);
@@ -269,6 +270,9 @@ describe("bots_next haptics", () => {
     sendCardDecision({ outcome: "confirm", targetKind: "signoff", targetId: runId, targetVersion: "77" });
     sendCardDecision({ outcome: "confirm", targetKind: "signoff", targetId: runId, targetVersion: "88" });
     expect(played).toEqual(["confirm", "confirm"]);
+
+    // A sign-off decided in the card shares its key with the same ask answered in Needs you.
+    expect(engine.haptics.once(`decision:run:${runId}:77`, "confirm")).toBe(false);
 
     // M1: A re-edited schedule (new version_us) plays confirm again; repeat of the same version does not.
     played.length = 0;
@@ -581,6 +585,35 @@ describe("bots_next haptics", () => {
     resumeBotBtn.click();
     expect(played).toEqual(["tick"]);
 
+    flushSync(() => root.unmount());
+  });
+
+  test("workspace tabs tick on a switch, and the current tab still closes an open editor", async () => {
+    engine = new Engine({
+      boot: { version: "v", account: "1", roster: { bots: [bot("scout")] }, needs: { items: [], total: 0, recent: 0 }, presets: [], dictation: "", pingMs: 60_000 },
+      local: memory(),
+      session: memory(),
+    });
+    globalThis.fetch = (async () => new Response(JSON.stringify({ columns: [], rows: [] }), { status: 200, headers: { "Content-Type": "application/json" } })) as unknown as typeof fetch;
+    engine.router.go({ bot: "scout", tab: "pages" });
+    opening.path = "pages/notes.md";
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root: Root = createRoot(host);
+    flushSync(() => {
+      root.render(createElement(EngineContext.Provider, { value: engine }, createElement(Workspace, { bot: bot("scout"), threadId: "th-scout", tab: "pages" })));
+    });
+    await settle();
+    expect(host.querySelector("[data-editor]")).not.toBeNull();
+    played.length = 0;
+
+    const tab = (selected: boolean) => host.querySelector<HTMLButtonElement>(`[role="tab"][aria-selected="${selected}"]`)!;
+    flushSync(() => tab(true).click());
+    expect(host.querySelector("[data-editor]")).toBeNull();
+    expect(played).toEqual([]);
+
+    flushSync(() => tab(false).click());
+    expect(played).toEqual(["tick"]);
     flushSync(() => root.unmount());
   });
 });

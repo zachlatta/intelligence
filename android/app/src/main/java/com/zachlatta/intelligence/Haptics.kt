@@ -20,7 +20,7 @@ enum class HapticCue(val wireName: String) {
     /** Send failed, or a decision was refused or failed. */
     REJECT("reject"),
 
-    /** Long-press menu activation. */
+    /** Long-press menu activation. No page sends it yet: none has a long-press menu. */
     LONG_PRESS("long_press"),
     ;
 
@@ -32,24 +32,16 @@ enum class HapticCue(val wireName: String) {
     }
 }
 
-/**
- * Maps [HapticCue]s to [HapticFeedbackConstants] for a given API level, falling back to
- * constants available on older releases (minSdk 30) while using richer Android 14+ cues when present.
- */
+/** Maps [HapticCue]s to [HapticFeedbackConstants]: all exist at minSdk 30 but Android 14's SEGMENT_TICK. */
 object HapticConstants {
-    @SuppressLint("InlinedApi") // Every newer constant is guarded by an explicit sdkInt check.
+    @SuppressLint("InlinedApi") // SEGMENT_TICK is guarded by the sdkInt check.
     fun forCue(cue: HapticCue, sdkInt: Int): Int = when (cue) {
         HapticCue.TICK ->
             if (sdkInt >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) HapticFeedbackConstants.SEGMENT_TICK
             else HapticFeedbackConstants.CLOCK_TICK
-        HapticCue.CONFIRM ->
-            if (sdkInt >= Build.VERSION_CODES.R) HapticFeedbackConstants.CONFIRM
-            else HapticFeedbackConstants.VIRTUAL_KEY
-        HapticCue.REJECT ->
-            if (sdkInt >= Build.VERSION_CODES.R) HapticFeedbackConstants.REJECT
-            else HapticFeedbackConstants.LONG_PRESS
-        HapticCue.LONG_PRESS ->
-            HapticFeedbackConstants.LONG_PRESS
+        HapticCue.CONFIRM -> HapticFeedbackConstants.CONFIRM
+        HapticCue.REJECT -> HapticFeedbackConstants.REJECT
+        HapticCue.LONG_PRESS -> HapticFeedbackConstants.LONG_PRESS
     }
 }
 

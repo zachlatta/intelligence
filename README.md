@@ -2668,7 +2668,11 @@ or a run's sign-off inline in the chat:
   the card as it is, and only the third in a row says so), and folds to one line
   once it is decided anywhere, with **Undo** or **Revoke** (asked once more in place) where those
   exist: the host makes them for first-party apps alone, as `intelligence/undo-proposal` and
-  `intelligence/revoke-agent-token` `{"id"}`, through the signed-in `/api/` routes.
+  `intelligence/revoke-agent-token` `{"id"}`, through the signed-in `/api/` routes. When the server
+  accepts or refuses a decision made in the panel, the card tells its host with the notification
+  `intelligence/decision-result` `{"outcome": "confirm"|"reject", "targetKind", "targetId",
+  "targetVersion"}`, which the Bots page plays as a haptic in the Android app, once per decision,
+  and takes from first-party apps alone.
 - **Tool prefixes.** The card reads through the `query` tool as its host knows it: when the host's
   `hostContext.toolInfo.tool.name` is one of the card's tools behind a prefix (PDW lists them as
   `intelligence__<tool>`), it calls `<prefix>query`; otherwise `query`.

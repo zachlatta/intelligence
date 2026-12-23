@@ -52,11 +52,8 @@ class WebViewConfigurator(
     private var pendingFileCallback: ValueCallback<Array<Uri>>? = null
     private var webView: WebView? = null
 
-    /** The origin the blob download listener accepts, or null when none is registered. */
-    private var downloadListenerOrigin: String? = null
-
-    /** The origin the haptics listener accepts, or null when none is registered. */
-    private var hapticsListenerOrigin: String? = null
+    /** The origin each registered page message listener accepts, by listener name. */
+    private val listenerOrigins = mutableMapOf<String, String>()
 
     private val fileChooserLauncher = activity.registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
@@ -242,7 +239,7 @@ class WebViewConfigurator(
             url.startsWith("blob:") -> {
                 if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
                     toast("This WebView can't save the file. Update Android System WebView.")
-                } else if (downloadListenerOrigin == null || downloadListenerOrigin != UrlNormalizer.originOf(server)) {
+                } else if (listenerOrigins[DOWNLOAD_LISTENER] == null || listenerOrigins[DOWNLOAD_LISTENER] != UrlNormalizer.originOf(server)) {
                     toast(CANT_SAVE_RELOAD)
                 } else {
                     webView.evaluateJavascript(FileTransfers.blobFetchScript(url, DOWNLOAD_LISTENER)) { result ->
@@ -289,62 +286,47 @@ class WebViewConfigurator(
     }
 
     /**
-     * Receives tactile cue names from the page and plays them through [View.performHapticFeedback].
-     * Only the server's own origin, in the main frame, can post to it; unknown cue names are ignored.
+     * Lets the server's own origin post to [name] in the page, following the origin when the server
+     * changes. [onMessage] checks the frame and origin of each message itself.
      */
-    private fun syncHapticsListener() {
+    private fun syncListener(name: String, onMessage: (data: String?, sourceOrigin: String, isMainFrame: Boolean) -> Unit) {
         val view = webView ?: return
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) return
         val wanted = UrlNormalizer.originOf(serverUrlProvider())
-        val change = FileTransfers.listenerChange(hapticsListenerOrigin, wanted)
+        val change = FileTransfers.listenerChange(listenerOrigins[name], wanted)
         if (change == FileTransfers.ListenerChange.REMOVE || change == FileTransfers.ListenerChange.REPLACE) {
-            WebViewCompat.removeWebMessageListener(view, Haptics.LISTENER_NAME)
-            hapticsListenerOrigin = null
+            WebViewCompat.removeWebMessageListener(view, name)
+            listenerOrigins.remove(name)
         }
         if (wanted == null || (change != FileTransfers.ListenerChange.ADD && change != FileTransfers.ListenerChange.REPLACE)) {
             return
         }
-        val player = Haptics.viewPlayer(view)
-        WebViewCompat.addWebMessageListener(view, Haptics.LISTENER_NAME, setOf(wanted)) { _, message, sourceOrigin, isMainFrame, _ ->
-            Haptics.handleMessage(
-                serverUrl = serverUrlProvider(),
-                sourceOrigin = sourceOrigin.toString(),
-                isMainFrame = isMainFrame,
-                raw = message.data,
-                player = player,
-            )
+        WebViewCompat.addWebMessageListener(view, name, setOf(wanted)) { _, message, sourceOrigin, isMainFrame, _ ->
+            onMessage(message.data, sourceOrigin.toString(), isMainFrame)
         }
-        hapticsListenerOrigin = wanted
+        listenerOrigins[name] = wanted
+    }
+
+    /** Receives tactile cue names from the page and plays them; see [Haptics.handleMessage] for what is ignored. */
+    private fun syncHapticsListener() {
+        val player = Haptics.viewPlayer(webView ?: return)
+        syncListener(Haptics.LISTENER_NAME) { data, sourceOrigin, isMainFrame ->
+            Haptics.handleMessage(serverUrlProvider(), sourceOrigin, isMainFrame, data, player)
+        }
     }
 
     /**
      * Receives blob: downloads that [FileTransfers.blobFetchScript] reads in the page. Only the
      * server's own origin, in the main frame, can post to it.
      */
-    private fun syncDownloadListener() {
-        val view = webView ?: return
-        if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) return
-        val wanted = UrlNormalizer.originOf(serverUrlProvider())
-        val change = FileTransfers.listenerChange(downloadListenerOrigin, wanted)
-        if (change == FileTransfers.ListenerChange.REMOVE || change == FileTransfers.ListenerChange.REPLACE) {
-            WebViewCompat.removeWebMessageListener(view, DOWNLOAD_LISTENER)
-            downloadListenerOrigin = null
+    private fun syncDownloadListener() = syncListener(DOWNLOAD_LISTENER) { data, sourceOrigin, isMainFrame ->
+        if (!isMainFrame || !UrlNormalizer.isSameOrigin(serverUrlProvider(), sourceOrigin)) return@syncListener
+        val download = data?.let { FileTransfers.decodeBlobDownload(it) }
+        if (download == null) {
+            toast("Couldn't read the file to download")
+            return@syncListener
         }
-        if (wanted == null || (change != FileTransfers.ListenerChange.ADD && change != FileTransfers.ListenerChange.REPLACE)) {
-            return
-        }
-        WebViewCompat.addWebMessageListener(view, DOWNLOAD_LISTENER, setOf(wanted)) { _, message, sourceOrigin, isMainFrame, _ ->
-            if (!isMainFrame || !UrlNormalizer.isSameOrigin(serverUrlProvider(), sourceOrigin.toString())) {
-                return@addWebMessageListener
-            }
-            val download = message.data?.let { FileTransfers.decodeBlobDownload(it) }
-            if (download == null) {
-                toast("Couldn't read the file to download")
-                return@addWebMessageListener
-            }
-            saveExecutor.execute { saveToDownloads(download) }
-        }
-        downloadListenerOrigin = wanted
+        saveExecutor.execute { saveToDownloads(download) }
     }
 
     private fun saveToDownloads(download: FileTransfers.BlobDownload) {
@@ -385,8 +367,7 @@ class WebViewConfigurator(
         pendingAudioRequest = null
         pendingFileCallback?.onReceiveValue(null)
         pendingFileCallback = null
-        downloadListenerOrigin = null
-        hapticsListenerOrigin = null
+        listenerOrigins.clear()
         webView = null
     }
 }

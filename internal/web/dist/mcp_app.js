@@ -40,6 +40,8 @@
   var chatFor = "";
   var embedFor = "";
   var embedFrame = null;
+  var embedVersionShown = "";
+  var embedRevisionShown = 0;
   var embedState = "idle";
   var embedTimer;
   var holdSizeUntilEmbedHeight = false;
@@ -839,8 +841,6 @@ WHERE t.id = '$ID' LIMIT 1`;
     if (slot)
       slot.replaceChildren();
   }
-  var embedVersionShown = "";
-  var embedRevisionShown = 0;
   function notifyDecisionResult(outcome) {
     const t = state.target;
     if (!t)

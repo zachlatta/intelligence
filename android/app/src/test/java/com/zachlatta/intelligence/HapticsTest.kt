@@ -39,10 +39,6 @@ class HapticsTest {
         assertEquals(HapticFeedbackConstants.CONFIRM, HapticConstants.forCue(HapticCue.CONFIRM, Build.VERSION_CODES.R))
         assertEquals(HapticFeedbackConstants.REJECT, HapticConstants.forCue(HapticCue.REJECT, Build.VERSION_CODES.R))
         assertEquals(HapticFeedbackConstants.LONG_PRESS, HapticConstants.forCue(HapticCue.LONG_PRESS, Build.VERSION_CODES.R))
-
-        // Pre-API 30 fallbacks remain distinct.
-        assertEquals(HapticFeedbackConstants.VIRTUAL_KEY, HapticConstants.forCue(HapticCue.CONFIRM, Build.VERSION_CODES.Q))
-        assertEquals(HapticFeedbackConstants.LONG_PRESS, HapticConstants.forCue(HapticCue.REJECT, Build.VERSION_CODES.Q))
     }
 
     @Test

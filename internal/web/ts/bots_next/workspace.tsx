@@ -70,10 +70,9 @@ export function Workspace({ bot, threadId, tab }: { bot: BotRosterRow; threadId:
           {TABS.map((t) => (
             <button key={t} type="button" role="tab" aria-selected={t === tab} ref={t === tab ? showTab : undefined}
               onClick={() => {
-                if (t !== tab && leaveEditor()) {
-                  engine.haptics.play("tick");
-                  engine.router.go({ bot: ref, thread, tab: t }, "replace");
-                }
+                if (!leaveEditor() || t === tab) return; // the current tab closes an open file
+                engine.haptics.play("tick");
+                engine.router.go({ bot: ref, thread, tab: t }, "replace");
               }}
               className={cx("tap min-w-11 shrink-0 border-0 border-b-2 border-solid px-2.5 py-2 text-[13.5px]", t === tab ? "border-accent font-semibold" : "border-transparent text-muted hover:text-fg")}>
               {NAMES[t]}{counts[t] ? ` · ${counts[t]}` : ""}
