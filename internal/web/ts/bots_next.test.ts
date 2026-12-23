@@ -213,6 +213,13 @@ describe("a thread's state", () => {
     expect(t.messages.map((m) => m.id)).toEqual([50, 51, 52, 53, 54, 101, 102]);
   });
 
+  test("a message that arrives while a window loads is still newer than the window", () => {
+    let t = applyEvent(emptyThread(), "th-1", "history", { firstId: 1, lastId: 100, unreadId: 0 });
+    for (const m of [msg(99), msg(100), msg(101)]) t = applyEvent(t, "th-1", "message", m);
+    t = withWindow(t, [msg(98), msg(99), msg(100)], 1, 100, 0); // the server read it before 101 came
+    expect([t.lastId, t.windowed, hasNewer(t)]).toEqual([101, true, true]);
+  });
+
   test("message search query requires 2+ chars, parses rows, speakers, and snippet highlights", () => {
     expect(messageSearchQuery("   ")).toBe("");
     expect(messageSearchQuery("a")).toBe("");

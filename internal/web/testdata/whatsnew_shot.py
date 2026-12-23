@@ -2,7 +2,7 @@
 
 Arguments: base URL, cookie name, cookie value, page path, output PNG, viewport width, viewport
 height, and a CSS selector ("" for the whole viewport). Loads the page signed in, waits for it to
-settle, clicks WHATSNEW_SHOT_CLICK (a CSS selector) when it is set, in the colour scheme
+settle, types WHATSNEW_SHOT_FILL in the page's first search box when it is set, clicks WHATSNEW_SHOT_CLICK (a CSS selector) when it is set, in the colour scheme
 WHATSNEW_SHOT_SCHEME (light, the default, or dark), as a phone with WHATSNEW_SHOT_TOUCH=1, and saves the PNG at one device pixel per CSS pixel, so a demo stays small. Exit 77 when
 Playwright or Chromium is missing; 1 when the page throws or the selector matches nothing.
 """
@@ -67,14 +67,13 @@ with sync_playwright() as p:
         sys.exit(1)
     # pages stream changes, so the network never goes idle: give the scripts a moment instead
     page.wait_for_timeout(800)
-    # WHATSNEW_SHOT_FILL: fill an input (WHATSNEW_SHOT_FILL_SELECTOR, default input[type=search]) before clicking/shooting.
+    # WHATSNEW_SHOT_FILL: words to type in the page's first search box, before any click.
     fill = os.environ.get("WHATSNEW_SHOT_FILL", "")
     if fill:
-        fill_sel = os.environ.get("WHATSNEW_SHOT_FILL_SELECTOR", "") or "input[type=search]"
         try:
-            page.locator(fill_sel).first.fill(fill, timeout=15000)
+            page.locator("input[type=search]").first.fill(fill, timeout=15000)
         except Exception:
-            print(f"FAIL: nothing fillable matches {fill_sel!r} on {page_path}")
+            print(f"FAIL: no search box to fill on {page_path}")
             sys.exit(1)
         page.wait_for_timeout(600)
     # WHATSNEW_SHOT_CLICK: a CSS selector to click first, for a panel the page opens on a click.

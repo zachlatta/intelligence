@@ -249,7 +249,8 @@ The hierarchy is hosts > workspaces > agents:
   attention; its `waiting_goal*` columns: the goal that waits for the owner's answer, also while
   another runs), `needs_you` (one row for each thing that waits on the owner: Needs you, below),
   `bot_unread_messages` (those unread replies, one by one), `bot_message_senders` (who
-  wrote each message: the owner, or a bot's or agent's name), `bot_thread_status` (each thread's own live activity) and `bot_routine_status`; `agent_approval_token_uses.bot_id` names the bot an agent token touched: Bots, below.
+  wrote each message: the owner, or a bot's or agent's name), `bot_message_search` (every message, with
+  whether it is talk `between_bots`; the function `search_bot_messages` searches it), `bot_thread_status` (each thread's own live activity) and `bot_routine_status`; `agent_approval_token_uses.bot_id` names the bot an agent token touched: Bots, below.
 - `gmail_connections` (the account's Gmail mailbox: its address, the account holder's own
   addresses, how far it is read, and its Google token, sealed with `CONNECTIONS_KEY`, so reading it
   gives nothing) and `emails` (every email it received, and what it did and why): Email triggers,
@@ -5740,7 +5741,15 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   long as one waits for you, whatever else runs) and, when it has replied since it was
   last opened, how many messages are unread (`bot_status.unread_count`); its models, runtime,
   routines and pages are in its chat's Workspace, not the list. A search pill at the top
-  filters it, on a phone too. The list stays live while a chat is open. Above it is **Needs you** (below). The page switcher is a round
+  filters it, on a phone too, and from 2 characters also finds messages in every thread, archived bots'
+  included: `search_bot_messages(query, lim, off)`, called through `/api/sql`, answers those with every
+  word in them, in any case and also inside a word, newest first, with talk between bots
+  (`bot_message_search.between_bots`, the same rule the chat folds by) after the owner's own
+  conversations. The function runs as its owner so it can use the trigram and two-character indexes, and
+  keeps to the caller's account itself (`current_account_id()`). A result opens the chat at that message,
+  marked for a moment, with a window of messages around it: older and newer ones load as the reader
+  scrolls, what is unread below it stays unread, and **Latest** goes back to the live end. Offline, only
+  bots are searched. The list stays live while a chat is open. Above it is **Needs you** (below). The page switcher is a round
   button in the roster's corner, and the
   What's New note stays off the Bots pages (`data-quiet-whatsnew`; the switcher keeps its dot).
   The **Bots** menu item, and the page switcher
@@ -5922,14 +5931,14 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   (`fleet.BotsTopic`), `needs` (the Needs you list) first and whenever it changes (looked at every 3
   seconds too, as not every ask or decision has a topic), then `ready`, and a `ping` at each keepalive interval, so a page that slept
   can tell its connection died.
-- `GET /api/bots/{id}/stream` (`?thread=`, `?after_event_id=`, `?before_event_id=`, `?cards=all`: also the cards of
+- `GET /api/bots/{id}/stream` (`?thread=`, `?after_event_id=`, `?before_event_id=`, `?around_event_id=`, `?newer_than=`, `?cards=all`: also the cards of
   messages before it, for a page that resumes): Server-Sent Events, as the run
   page's: `bot` (the thread's state: `label`, queued turns, its active turn, that turn's host, agent, agent
   status and transcript link; the bot's live `goals`, each with its `threadId` and, when it waits, its `question`, those first; and `workingThreads`, every
   thread of the bot with a turn at work), `turns` (the thread's newest 10, each with its `messageIds` and, when it failed without a reply, a plain `failure` and
   whether the retry route takes it, `canRetry`),
   `starts` (its turns that could not start and have not since: why,
-  whether each is being retried and when, and whether the retry route takes it), `history` (`firstId`, the thread's very first message, and `unreadId`, its
+  whether each is being retried and when, and whether the retry route takes it), `history` (`firstId` and `lastId`, the thread's very first and newest messages, `unreadId`, its
   first unread one or 0, and `latestId`, the bot's newest message), `message` (each message, oldest first,
   with its rendered `html`, `fromOwner` or its `sender`, `betweenBots` when the chat folds it (with what it is `about`), `waitedUntil`, when its turn started,
   and hydrated `cards`; its id resumes the stream), `cards` (updated
@@ -5941,7 +5950,9 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   ends), then `ready`, then the same as things change. It listens on `fleet.BotTopic`, the running agent's host's agents and its
   transcript, subscribed before each read, and resumes from `Last-Event-ID`.
   `?before_event_id=<message id>` answers with `history`, the 50 messages before that one (with
-  `?after_event_id=`, all after it, at most 1,000) and `ready`, and ends.
+  `?after_event_id=`, all after it, at most 1,000) and `ready`, and ends. `?around_event_id=<message id>`
+  answers the same way with that message and up to 25 on each side of it, and
+  `?newer_than=<message id>` with the 50 messages after that one.
 
 **Agent sessions** (`internal/workflow/bot_agent_sessions.go`, `internal/web/bot_agent_sessions.go`).
 A bot manages workflow runs itself with an agent session: an agent approval token (Agent approval
@@ -6180,7 +6191,7 @@ what's new and Dismiss.
 - `make whatsnew-shot PAGE=/path OUT=internal/whatsnew/media/<id>.png` captures a screenshot
   demo that way (`TestWhatsNewShot` in `internal/web`): the server on its own test database,
   signed in, with `host-1` reporting, plus the rows in `SEED=<file.sql>`; the page loads in headless
-  Chromium (Playwright through uv), clicks `CLICK` (a CSS selector) first if given, for a panel
+  Chromium (Playwright through uv), types `FILL` in the page's first search box if given, clicks `CLICK` (a CSS selector) first if given, for a panel
   the page opens on a click, and saves as a PNG, cropped to `SELECTOR` if given, failing over
   1.5 MiB; `SCHEME=dark` shows it in the dark theme (light by default), `TOUCH=1` as a touch phone.
 - `make preflight` fails when the branch changes a page template, style sheet, browser script or

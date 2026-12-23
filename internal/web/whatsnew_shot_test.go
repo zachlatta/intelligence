@@ -23,7 +23,8 @@ const maxDemo = 1536 << 10
 // signed in, with host-1 reporting a few workspaces and agents (wfReport) and the What's New
 // entries synced (the branch's new one too), runs the SQL in
 // WHATSNEW_SHOT_SEED if set (more throwaway rows for the page to show), then loads
-// WHATSNEW_SHOT_PAGE in headless Chromium (testdata/whatsnew_shot.py), clicks
+// WHATSNEW_SHOT_PAGE in headless Chromium (testdata/whatsnew_shot.py), types
+// WHATSNEW_SHOT_FILL in its first search box when set, clicks
 // WHATSNEW_SHOT_CLICK first when set (a panel the page opens on a click), and saves a PNG to
 // WHATSNEW_SHOT_OUT: the viewport (WHATSNEW_SHOT_WIDTH by WHATSNEW_SHOT_HEIGHT, 1000 by 760), or
 // only the element WHATSNEW_SHOT_SELECTOR matches. It fails when the page answers an error or

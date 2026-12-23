@@ -534,8 +534,8 @@ func readBotTurns(ctx context.Context, v viewer, thread string, limit int) ([]bo
 //   - starts: the thread's turns that could not start, being retried or given up on
 //     (botStreamStarts), first and whenever they change;
 //   - turns: its newest turns (botStreamTurns), first and whenever they change;
-//   - history: where the thread's messages and its unread ones begin (botStreamHistory), before the
-//     messages and whenever it changes;
+//   - history: where the thread's messages begin and end, and its unread ones begin
+//     (botStreamHistory), before the messages and whenever it changes;
 //   - message: each of the thread's messages (botStreamMessage), oldest first: its newest
 //     botStreamTail, or those after ?after_event_id= or Last-Event-ID;
 //   - activity: the running turn's live reply and what its agent is doing, in plain words
@@ -550,7 +550,9 @@ func readBotTurns(ctx context.Context, v viewer, thread string, limit int) ([]bo
 //
 // ?before_event_id=<message id> is the way back instead: history, then the botStreamPage messages
 // before that one (with ?after_event_id=, all those after it, at most botStreamCatchUp), then ready,
-// and the stream ends.
+// and the stream ends. ?around_event_id=<message id> answers the same way with that message and up to
+// botStreamAround on each side of it, and ?newer_than=<message id> with the botStreamPage messages
+// after that one.
 func (a *app) botPageStream(v viewer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		cursor, err := parseStreamCursor(r)

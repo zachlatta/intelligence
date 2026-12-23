@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/zachlatta/intelligence/internal/bot"
 )
 
 // botMessageSearchSQL builds the exact read-only SQL query the /bots search box sends to /api/sql.
@@ -675,5 +674,4 @@ FROM th, generate_series(1, 5000) n;`
 			t.Fatal(err)
 		}
 	}
-	_ = bot.StatusActive // ensure import stays if needed
 }

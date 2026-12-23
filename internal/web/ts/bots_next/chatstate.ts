@@ -104,7 +104,7 @@ export function withNewer(t: ThreadState, after: number, messages: BotStreamMess
 /** withWindow replaces the loaded messages with a window around a target message. */
 export function withWindow(t: ThreadState, messages: BotStreamMessage[], firstId: number, lastId: number, unreadId: number): ThreadState {
   const end = messages[messages.length - 1]?.id ?? 0;
-  const top = Math.max(lastId, end);
+  const top = Math.max(t.lastId, lastId, end);
   return { ...t, messages, firstId, lastId: top, unreadId, older: "", newer: "", windowed: end > 0 && top > end, windowHasNew: false, pagedBefore: end };
 }
 

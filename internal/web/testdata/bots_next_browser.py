@@ -2284,7 +2284,8 @@ def needs_fold(browser):
     held = []
     page.route("**/api/workflow-proposals/*/approve", lambda route: held.append(route))
     press(need(newer[1]).get_by_role("button", name="Approve"))
-    eventually(lambda: len(held) == 1, "the approval was sent")
+    # wait_for_timeout, not only eventually's sleep: route handlers run only inside a Playwright call
+    eventually(lambda: page.wait_for_timeout(20) or len(held) == 1, "the approval was sent")
     for i in range(4, 8):
         propose_run(f"Fold the garden signs {i}")
     expect(page.locator("[data-needs-count]")).to_have_text("17", timeout=5000)

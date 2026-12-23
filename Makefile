@@ -107,9 +107,9 @@ test-pkg:
 # PAGE loaded in headless Chromium (uv + Playwright, as the browser tests use) and saved as a PNG
 # under 1.5 MiB. SELECTOR crops to one element; WIDTH and HEIGHT size the viewport (1000x760).
 whatsnew-shot:
-	@test -n "$(PAGE)" && test -n "$(OUT)" || { echo "usage: make whatsnew-shot PAGE=/whats-new OUT=internal/whatsnew/media/<id>.png [SELECTOR='#id'] [CLICK='#id'] [SEED=rows.sql] [WIDTH=1000] [HEIGHT=760] [SCHEME=light|dark] [TOUCH=1]"; exit 1; }
+	@test -n "$(PAGE)" && test -n "$(OUT)" || { echo "usage: make whatsnew-shot PAGE=/whats-new OUT=internal/whatsnew/media/<id>.png [SELECTOR='#id'] [FILL='words'] [CLICK='#id'] [SEED=rows.sql] [WIDTH=1000] [HEIGHT=760] [SCHEME=light|dark] [TOUCH=1]"; exit 1; }
 	scripts/with-test-postgres env WHATSNEW_SHOT_PAGE='$(PAGE)' WHATSNEW_SHOT_OUT='$(abspath $(OUT))' \
-		WHATSNEW_SHOT_SELECTOR='$(SELECTOR)' WHATSNEW_SHOT_CLICK='$(CLICK)' WHATSNEW_SHOT_SEED='$(if $(SEED),$(abspath $(SEED)))' \
+		WHATSNEW_SHOT_SELECTOR='$(SELECTOR)' WHATSNEW_SHOT_FILL='$(FILL)' WHATSNEW_SHOT_CLICK='$(CLICK)' WHATSNEW_SHOT_SEED='$(if $(SEED),$(abspath $(SEED)))' \
 		WHATSNEW_SHOT_SCHEME='$(SCHEME)' WHATSNEW_SHOT_TOUCH='$(TOUCH)' \
 		WHATSNEW_SHOT_WIDTH='$(WIDTH)' WHATSNEW_SHOT_HEIGHT='$(HEIGHT)' \
 		go test -count=1 -run '^TestWhatsNewShot$$' -v ./internal/web
