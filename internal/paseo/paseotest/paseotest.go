@@ -612,6 +612,9 @@ func (f *Daemon) change(c *websocket.Conn, id string, msg map[string]any) bool {
 			f.write(c, session("rpc_error", map[string]any{"requestId": id, "error": "Workspace directory is missing"}))
 		} else {
 			delete(a, "archivedAt")
+			if a["status"] == "closed" {
+				a["status"] = "idle"
+			}
 			if f.find(f.agents, ag) < 0 {
 				f.agents = append(f.agents, a)
 			}

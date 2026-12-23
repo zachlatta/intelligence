@@ -254,15 +254,93 @@ func TestBotTurnStartContinuesTheWarmAgent(t *testing.T) {
 	}
 
 	// An isolated turn never continues it; a missing agent falls back to a fresh one.
-	for name, extra := range map[string]map[string]any{
-		"isolated": {"reuseAgentId": first.AgentID, "isolatedSession": true},
-		"missing":  {"reuseAgentId": "agent-gone"},
-		"model":    {"reuseAgentId": first.AgentID, "model": "claude-haiku-5-5"},
+	for name, tc := range map[string]struct {
+		extra map[string]any
+		why   string
+	}{
+		"isolated": {map[string]any{"reuseAgentId": first.AgentID, "isolatedSession": true}, ""},
+		"missing":  {map[string]any{"reuseAgentId": "agent-gone"}, "agent_missing"},
+		"model":    {map[string]any{"reuseAgentId": first.AgentID, "model": "claude-haiku-5-5"}, "model_changed"},
 	} {
-		res, err := w.Execute(ctx, Command{ID: "turn-" + name, Kind: BotTurnStartKind, Args: json.RawMessage(botStartArgs(t, nil, extra))})
+		res, err := w.Execute(ctx, Command{ID: "turn-" + name, Kind: BotTurnStartKind, Args: json.RawMessage(botStartArgs(t, nil, tc.extra))})
 		if err != nil || res.Reused || res.AgentID == first.AgentID {
 			t.Fatalf("%s: %+v (%v), want a fresh agent", name, res, err)
 		}
+		if res.ReuseSkipReason != tc.why {
+			t.Errorf("%s: ReuseSkipReason = %q, want %q", name, res.ReuseSkipReason, tc.why)
+		}
+	}
+}
+
+func TestBotTurnStartReopensIdleClosedAgentAndRecordsSkipReasons(t *testing.T) {
+	t.Parallel()
+	d := daemon(t)
+	w := botWatcher(t, d)
+	first, err := execute(t, w, BotTurnStartKind, botStartArgs(t, map[string]string{"MEMORY.md": "m"}, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate Paseo idle-runtime-cleanup: status becomes "closed" without archiving.
+	d.MoveAgent(first.AgentID, "closed")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	res, err := w.Execute(ctx, Command{ID: "turn-closed-reopen", Kind: BotTurnStartKind, Args: json.RawMessage(botStartArgs(t, map[string]string{"MEMORY.md": "m2"},
+		map[string]any{"reuseAgentId": first.AgentID, "turnPrompt": "After quiet hour."}))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Reused || res.AgentID != first.AgentID || res.ReuseSkipReason != "" {
+		t.Fatalf("idle-closed reopen = %+v, want Reused=true AgentID=%s ReuseSkipReason=\"\"", res, first.AgentID)
+	}
+	if n := len(d.Requests("refresh_agent_request")); n != 1 {
+		t.Fatalf("refreshes = %d, want 1", n)
+	}
+	if n := len(d.Requests("agent.create.request")); n != 1 {
+		t.Fatalf("agent creates = %d, want 1", n)
+	}
+
+	// Errored agent falls back to a fresh session with reason agent_errored.
+	d.MoveAgent(first.AgentID, "error")
+	res, err = w.Execute(ctx, Command{ID: "turn-errored", Kind: BotTurnStartKind, Args: json.RawMessage(botStartArgs(t, nil,
+		map[string]any{"reuseAgentId": first.AgentID}))})
+	if err != nil || res.Reused || res.AgentID == first.AgentID || res.ReuseSkipReason != "agent_errored" {
+		t.Fatalf("errored fallback = %+v (%v), want fresh agent with agent_errored", res, err)
+	}
+	second := res.AgentID
+
+	// Refresh failure on a closed agent falls back to a fresh session with reason refresh_failed.
+	d.MoveAgent(second, "closed")
+	d.FailRequest("refresh_agent_request", "session file corrupted")
+	res, err = w.Execute(ctx, Command{ID: "turn-refresh-fail", Kind: BotTurnStartKind, Args: json.RawMessage(botStartArgs(t, nil,
+		map[string]any{"reuseAgentId": second}))})
+	if err != nil || res.Reused || res.AgentID == second || res.ReuseSkipReason != "refresh_failed" {
+		t.Fatalf("refresh failure fallback = %+v (%v), want fresh agent with refresh_failed", res, err)
+	}
+	third := res.AgentID
+	d.FailRequest("refresh_agent_request", "")
+
+	// Refused send_agent_message_request falls back to a fresh session with reason send_refused.
+	d.FailRequest("send_agent_message_request", "agent cannot accept message")
+	res, err = w.Execute(ctx, Command{ID: "turn-send-refused", Kind: BotTurnStartKind, Args: json.RawMessage(botStartArgs(t, nil,
+		map[string]any{"reuseAgentId": third}))})
+	if err != nil || res.Reused || res.AgentID == third || res.ReuseSkipReason != "send_refused" {
+		t.Fatalf("send refused fallback = %+v (%v), want fresh agent with send_refused", res, err)
+	}
+	fourth := res.AgentID
+	d.FailRequest("send_agent_message_request", "")
+
+	// Host env/gateway change starts a fresh session with reason env_changed.
+	env, err := GatewayAgentEnv("127.0.0.1:13128", "https://intelligence.example.com", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.AgentEnv = env
+	w.GatewayRelayAddr = "127.0.0.1:13128"
+	res, err = w.Execute(ctx, Command{ID: "turn-env-changed", Kind: BotTurnStartKind, Args: json.RawMessage(botStartArgs(t, nil,
+		map[string]any{"reuseAgentId": fourth}))})
+	if err != nil || res.Reused || res.AgentID == fourth || res.ReuseSkipReason != "env_changed" {
+		t.Fatalf("env changed fallback = %+v (%v), want fresh agent with env_changed", res, err)
 	}
 }
 

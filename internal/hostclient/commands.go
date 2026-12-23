@@ -223,22 +223,23 @@ type CommandResult struct {
 	ParkedAgents         *[]string           `json:"parkedAgents,omitempty"`   // park_agents: IDs of agents actually archived
 	WorktreeDiff         *WorktreeDiffResult `json:"worktreeDiff,omitempty"`   // worktree_diff: uncommitted changes snapshot
 	WorktreeBaseFallback bool                `json:"worktreeBaseFallback,omitempty"`
-	Login                string              `json:"login,omitempty"`          // switch_login: the login now active
-	Slot                 int                 `json:"slot,omitempty"`           // switch_login: its cswap slot when switched
-	Content              string              `json:"content,omitempty"`        // read_git_file / read_file: UTF-8 or base64 contents
-	MediaType            string              `json:"mediaType,omitempty"`      // read_file: detected MIME type
-	Encoding             string              `json:"encoding,omitempty"`       // read_file: "utf-8" or "base64"
-	Size                 int64               `json:"size,omitempty"`           // read_file: file size in bytes
-	SSHHostKey           string              `json:"sshHostKey,omitempty"`     // devbox_sync_ssh: host's OpenSSH ed25519 public key
-	SSHFingerprint       string              `json:"sshFingerprint,omitempty"` // devbox_sync_ssh: SHA256 fingerprint
-	Directory            string              `json:"directory,omitempty"`      // devbox_ensure_repo: checkout directory
-	ProjectID            string              `json:"projectId,omitempty"`      // devbox_ensure_repo: registered Paseo project id
-	Readiness            *ReadinessReport    `json:"readiness,omitempty"`      // devbox_check_readiness: structured gate report
-	RunContainer         *RunContainerResult `json:"runContainer,omitempty"`   // run_container_*: what it did
-	Reused               bool                `json:"reused,omitempty"`         // bot_turn_start: it continued the bot's warm agent
-	NotStarted           bool                `json:"notStarted,omitempty"`     // bot_turn_start failed, and certainly no agent got the turn
-	BotFiles             *BotFilesResult     `json:"botFiles,omitempty"`       // bot_workspace_collect: what changed (bots.go)
-	Gate                 *BotGateResult      `json:"gate,omitempty"`           // bot_gate_run: the gate's verdict (bots.go)
+	Login                string              `json:"login,omitempty"`           // switch_login: the login now active
+	Slot                 int                 `json:"slot,omitempty"`            // switch_login: its cswap slot when switched
+	Content              string              `json:"content,omitempty"`         // read_git_file / read_file: UTF-8 or base64 contents
+	MediaType            string              `json:"mediaType,omitempty"`       // read_file: detected MIME type
+	Encoding             string              `json:"encoding,omitempty"`        // read_file: "utf-8" or "base64"
+	Size                 int64               `json:"size,omitempty"`            // read_file: file size in bytes
+	SSHHostKey           string              `json:"sshHostKey,omitempty"`      // devbox_sync_ssh: host's OpenSSH ed25519 public key
+	SSHFingerprint       string              `json:"sshFingerprint,omitempty"`  // devbox_sync_ssh: SHA256 fingerprint
+	Directory            string              `json:"directory,omitempty"`       // devbox_ensure_repo: checkout directory
+	ProjectID            string              `json:"projectId,omitempty"`       // devbox_ensure_repo: registered Paseo project id
+	Readiness            *ReadinessReport    `json:"readiness,omitempty"`       // devbox_check_readiness: structured gate report
+	RunContainer         *RunContainerResult `json:"runContainer,omitempty"`    // run_container_*: what it did
+	Reused               bool                `json:"reused,omitempty"`          // bot_turn_start: it continued the bot's warm agent
+	ReuseSkipReason      string              `json:"reuseSkipReason,omitempty"` // bot_turn_start: why it did not continue ReuseAgentID
+	NotStarted           bool                `json:"notStarted,omitempty"`      // bot_turn_start failed, and certainly no agent got the turn
+	BotFiles             *BotFilesResult     `json:"botFiles,omitempty"`        // bot_workspace_collect: what changed (bots.go)
+	Gate                 *BotGateResult      `json:"gate,omitempty"`            // bot_gate_run: the gate's verdict (bots.go)
 }
 
 // ParseCommand decodes args for kind strictly (no unknown fields) and checks what it needs. The

@@ -62,6 +62,7 @@ const (
 	botDirEnv            = "INTELLIGENCE_BOT_DIR"
 	botLabel             = "intelligence.bot"
 	botTurnLabel         = "intelligence.bot-turn"
+	botEnvHashLabel      = "intelligence.bot-env-hash"
 	defaultBotsDirSuffix = ".local/share/intelligence/bots"
 )
 
@@ -501,11 +502,23 @@ func (w *Watcher) startBotTurn(ctx context.Context, cmd Command, a BotTurnStartA
 	if turnPrompt == "" {
 		turnPrompt = a.Prompt
 	}
+	env := map[string]string{botIDEnv: a.BotID, botTurnIDEnv: a.TurnID, botDirEnv: dir}
+	maps.Copy(env, w.AgentEnv)
+	if w.GatewayRelayAddr != "" && env["ANTHROPIC_BASE_URL"] != "" {
+		env["ANTHROPIC_BASE_URL"] = "http://" + w.GatewayRelayAddr + "/bot/" + lane.key() + "/anthropic"
+	}
+	loginEnv, loginErr := LoginEnv(w.Credentials, a.Provider, "")
+	wantEnvHash := ""
+	if loginErr == nil {
+		wantEnvHash = botEnvFingerprint(env, loginEnv)
+	}
+	var skipReason string
 	if a.ReuseAgentID != "" && !a.IsolatedSession {
-		r, ok, err := w.continueBotAgent(ctx, c, cmd, a, dir, model, turnPrompt)
+		r, why, ok, err := w.continueBotAgent(ctx, c, cmd, a, dir, model, turnPrompt, wantEnvHash, loginErr)
 		if ok || err != nil {
 			return r, err
 		}
+		skipReason = why
 	}
 	wsID := ""
 	w.mu.Lock()
@@ -527,19 +540,18 @@ func (w *Watcher) startBotTurn(ctx context.Context, cmd Command, a BotTurnStartA
 		return CommandResult{WorkspaceID: wsID}, err
 	}
 	labels := map[string]string{botLabel: a.BotID, botTurnLabel: a.TurnID}
+	if wantEnvHash != "" {
+		labels[botEnvHashLabel] = wantEnvHash
+	}
 	if a.LaneID != "" {
 		labels[botLaneLabel] = a.LaneID
 	}
 	maps.Copy(labels, a.Labels)
-	env := map[string]string{botIDEnv: a.BotID, botTurnIDEnv: a.TurnID, botDirEnv: dir}
-	maps.Copy(env, w.AgentEnv)
-	if w.GatewayRelayAddr != "" && env["ANTHROPIC_BASE_URL"] != "" {
-		env["ANTHROPIC_BASE_URL"] = "http://" + w.GatewayRelayAddr + "/bot/" + lane.key() + "/anthropic"
-	}
 	ag := CreateAgentArgs{WorkspaceID: wsID, Cwd: dir, Provider: a.Provider, Model: model, Thinking: thinking, Mode: a.Mode,
 		Title: a.Title, Prompt: a.Prompt, Labels: labels}
 	res, err := createBotAgent(ctx, c, w.Credentials, env, ag, key, key+":agent", key+":agent:retry:"+cmd.ID)
 	res.WorkspaceID = cmp.Or(res.WorkspaceID, wsID)
+	res.ReuseSkipReason = skipReason
 	if err != nil {
 		return res, fmt.Errorf("bot agent: %w", err)
 	}
@@ -549,24 +561,66 @@ func (w *Watcher) startBotTurn(ctx context.Context, cmd Command, a BotTurnStartA
 	return res, nil
 }
 
+// botEnvFingerprint hashes the stable (non-turn-specific) launch environment of a bot agent so a
+// warm session whose gateway relay, proxy or credential directory changed since creation starts
+// fresh instead of reusing stale launchEnv.
+func botEnvFingerprint(base, login map[string]string) string {
+	merged := withAgentEnv(base, login)
+	keys := make([]string, 0, len(merged))
+	for k := range merged {
+		if k == botTurnIDEnv {
+			continue
+		}
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	h := sha256.New()
+	for _, k := range keys {
+		_, _ = h.Write([]byte(k))
+		_, _ = h.Write([]byte{'='})
+		_, _ = h.Write([]byte(merged[k]))
+		_, _ = h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))[:16]
+}
+
 // continueBotAgent steers the turn into the bot's warm agent when it is still the bot's (in its
-// directory, on the same provider and model, not errored), unparking it first if archived. It
+// directory, on the same provider, model and launch environment, not errored), reloading it first
+// if idle-closed or archived. It returns why it fell back when ok is false and err is nil, and
 // errors only when the agent may have got the turn: a new agent would then run it a second time.
-func (w *Watcher) continueBotAgent(ctx context.Context, c *paseo.Client, cmd Command, a BotTurnStartArgs, dir, model, text string) (CommandResult, bool, error) {
+func (w *Watcher) continueBotAgent(ctx context.Context, c *paseo.Client, cmd Command, a BotTurnStartArgs, dir, model, text, wantEnvHash string, loginErr error) (CommandResult, string, bool, error) {
 	ag, err := c.InspectAgent(ctx, a.ReuseAgentID)
 	if err != nil || ag == nil {
-		return CommandResult{}, false, nil
+		return CommandResult{}, "agent_missing", false, nil
 	}
 	switch {
-	case ag.Cwd != "" && filepath.Clean(ag.Cwd) != dir,
-		ag.Provider != a.Provider,
-		a.Model != "" && ag.Model != a.Model && ag.Model != model && ag.ModelName() != a.Model && ag.ModelName() != model,
-		ag.Status == "error" || ag.Status == "closed":
-		return CommandResult{}, false, nil
+	case ag.Cwd != "" && filepath.Clean(ag.Cwd) != dir:
+		return CommandResult{}, "cwd_changed", false, nil
+	case ag.Provider != a.Provider:
+		return CommandResult{}, "provider_changed", false, nil
+	case a.Model != "" && ag.Model != a.Model && ag.Model != model && ag.ModelName() != a.Model && ag.ModelName() != model:
+		return CommandResult{}, "model_changed", false, nil
+	case ag.Status == "error":
+		return CommandResult{}, "agent_errored", false, nil
+	case loginErr != nil:
+		return CommandResult{}, "credentials_invalid", false, nil
+	case ag.Labels[botEnvHashLabel] != "" && wantEnvHash != "" && ag.Labels[botEnvHashLabel] != wantEnvHash:
+		return CommandResult{}, "env_changed", false, nil
 	}
-	if !ag.ArchivedAt.IsZero() {
+	if ag.Status == "closed" || !ag.ArchivedAt.IsZero() {
 		if err := c.RefreshAgent(ctx, ag.ID); err != nil {
-			return CommandResult{}, false, nil
+			return CommandResult{}, "refresh_failed", false, nil
+		}
+		if refreshed, ierr := c.InspectAgent(ctx, ag.ID); ierr == nil && refreshed != nil {
+			ag = refreshed
+		} else {
+			ag.ArchivedAt = time.Time{}
+			if ag.Status == "closed" {
+				ag.Status = "idle"
+			}
+		}
+		if ag.Status == "error" || ag.Status == "closed" {
+			return CommandResult{}, "refresh_failed", false, nil
 		}
 		w.mu.Lock()
 		if w.agents != nil {
@@ -577,15 +631,15 @@ func (w *Watcher) continueBotAgent(ctx context.Context, c *paseo.Client, cmd Com
 	}
 	// before the message: the agent may run a command for the turn as soon as it has it
 	if err := noteAgentTurn(dir, ag.ID, a.TurnID); err != nil {
-		return CommandResult{}, false, nil
+		return CommandResult{}, "note_turn_failed", false, nil
 	}
 	if err := c.SendMessage(ctx, ag.ID, text, cmd.ID, paseo.Steer); err != nil {
 		if paseo.NotSent(err) || paseo.Refused(err) {
-			return CommandResult{}, false, nil
+			return CommandResult{}, "send_refused", false, nil
 		}
-		return CommandResult{}, false, &mayHaveStartedError{fmt.Errorf("sending the turn to the bot's agent: %w", err)}
+		return CommandResult{}, "", false, &mayHaveStartedError{fmt.Errorf("sending the turn to the bot's agent: %w", err)}
 	}
-	return CommandResult{WorkspaceID: ag.WorkspaceID, AgentID: ag.ID, Reused: true}, true, nil
+	return CommandResult{WorkspaceID: ag.WorkspaceID, AgentID: ag.ID, Reused: true}, "", true, nil
 }
 
 // safeBotPath is rel under dir, refusing any symlink or non-directory on the way, and making the
