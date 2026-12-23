@@ -18,7 +18,7 @@ import type { Need } from "./bots_next/needs.ts";
 import { RoutinesTab } from "./bots_next/routines.tsx";
 import { EngineContext } from "./bots_next/ui.tsx";
 import { Workspace } from "./bots_next/workspace.tsx";
-import { opening } from "./bots_next/workspace_data.ts";
+import { opening, resetQueriesForTest } from "./bots_next/workspace_data.ts";
 
 function memory(): KeyValue & { data: Map<string, string> } {
   const data = new Map<string, string>();
@@ -67,6 +67,7 @@ describe("bots_next haptics", () => {
   let origFetch: typeof globalThis.fetch;
 
   beforeEach(() => {
+    resetQueriesForTest();
     dom = installDom({ url: "https://intelligence.example.com/bots" });
     played = [];
     engine = null;
@@ -82,6 +83,7 @@ describe("bots_next haptics", () => {
     engine?.stop();
     globalThis.fetch = origFetch;
     await dom.cleanup();
+    resetQueriesForTest();
   });
 
   test("Haptics is a silent no-op without the native bridge and deduplicates across reloads", () => {

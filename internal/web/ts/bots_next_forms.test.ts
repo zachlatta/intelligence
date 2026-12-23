@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
 import { createElement } from "react";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
@@ -6,8 +6,11 @@ import type { BotRosterRow } from "./api/types.gen.ts";
 import { Engine } from "./bots_next/engine.ts";
 import { NewBot, Settings } from "./bots_next/forms.tsx";
 import { EngineContext } from "./bots_next/ui.tsx";
-import { MODELS_QUERY, refresh } from "./bots_next/workspace_data.ts";
+import { MODELS_QUERY, refresh, resetQueriesForTest } from "./bots_next/workspace_data.ts";
 import { installDom } from "./testutil/dom.ts";
+
+beforeEach(() => resetQueriesForTest());
+afterEach(() => resetQueriesForTest());
 
 test("Save settings and Create bot wait for the models: a form without its model fields would clear them", async () => {
   const dom = installDom({ html: "<main></main>", url: "https://intelligence.test/bots" });

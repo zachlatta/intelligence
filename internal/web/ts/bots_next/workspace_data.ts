@@ -32,6 +32,10 @@ export async function refresh(): Promise<void> {
   await Promise.all([...shown.keys()].map(ask));
 }
 
+export function resetQueriesForTest(): void {
+  answers.clear();
+}
+
 const subscribe = (fn: () => void): (() => void) => {
   listeners.add(fn);
   return () => listeners.delete(fn);
