@@ -625,6 +625,21 @@ var twoTurns = map[string]func(f *engineFixture) (first, second string){
 		f.maxTurns("chief", 3)
 		return f.twoChats()
 	},
+	"two topics of a bot that runs three turns at once": func(f *engineFixture) (string, string) {
+		f.inChannels("chief", 3)
+		return f.asked("chief", "First"), f.asked("chief", "Second")
+	},
+	"a topic beside a chat, one turn at a time": func(f *engineFixture) (string, string) {
+		f.inChannels("chief", 1)
+		return f.asked("chief", "First"), f.say("chief", f.thread("chief", "Side"), "One.")
+	},
+	"a topic beside a routine, at two places": func(f *engineFixture) (string, string) {
+		f.inChannels("chief", 2)
+		topic, routine := f.asked("chief", "First"), ""
+		routine, _ = f.twoRoutines()
+		f.exec(`UPDATE bot_turns SET status = 'canceled', finished_at = now(), settled_at = now() WHERE kind = 'routine' AND id <> $1`, routine)
+		return topic, routine
+	},
 }
 
 func (f *engineFixture) twoChats() (first, second string) {

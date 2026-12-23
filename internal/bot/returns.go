@@ -45,6 +45,11 @@ func askedOfTx(ctx context.Context, tx pgx.Tx, id int64) (string, error) {
 func turnSaidTx(ctx context.Context, tx pgx.Tx, t Turn) (string, int64, error) {
 	var body string
 	var id int64
+	if t.Kind == KindComms { // it speaks in its topic, whose messages are no links of the chat's
+		err := tx.QueryRow(ctx, `SELECT coalesce((SELECT body FROM comms_messages WHERE sender_type = 'bot' AND turn_id IN ($1::uuid, $2::uuid) ORDER BY id DESC LIMIT 1), '')`,
+			t.ID, t.RetryOfTurnID).Scan(&body)
+		return clipText(body, maxReportRunes), 0, err
+	}
 	err := tx.QueryRow(ctx, `SELECT body, id FROM bot_messages WHERE role = 'bot' AND turn_id IN ($1::uuid, $2::uuid) AND author <> 'goal-engine' ORDER BY id DESC LIMIT 1`,
 		t.ID, t.RetryOfTurnID).Scan(&body, &id)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -141,8 +146,9 @@ func reportTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, now time.Time) (*pe
 		return nil, false, nil
 	}
 	var posted bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_owner_posts WHERE turn_id IN ($1::uuid, $2::uuid))`, t.ID, t.RetryOfTurnID).Scan(&posted); err != nil || posted {
-		return nil, false, err
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_owner_posts WHERE turn_id IN ($1::uuid, $2::uuid))
+		OR EXISTS (SELECT 1 FROM comms_topics WHERE id = $3::uuid AND status = 'waiting_owner')`, t.ID, t.RetryOfTurnID, t.TopicID).Scan(&posted); err != nil || posted {
+		return nil, false, err // a topic that waits on them is where they are asked
 	}
 	text, said, err := turnSaidTx(ctx, tx, t)
 	if err != nil {
@@ -458,7 +464,7 @@ const askedWithOwnerMain = `EXISTS (SELECT 1 FROM bot_turns s WHERE s.asked_mess
 // or keeps quiet; only when that comes to nothing too are they told by a post. When that bot itself had the
 // last turn and kept quiet on purpose, that is its decision: the main chat's next turn is told of it
 // (backgroundWorkTx), and the owner of nothing. While any of the work is still open (a turn, a goal, a one-time
-// routine, a run, an ask that waits for them), and where a post told them of it, there is nothing to do.
+// routine, a run, an ask or a topic that waits for them), and where a post told them of it, there is nothing to do.
 func (e *Engine) tellSilentEnds(ctx context.Context) error {
 	now := e.Store.now()
 	rows, err := e.Store.DB.Query(ctx, `SELECT m.id, m.account_id, m.bot_id::text, last.id::text,
@@ -472,6 +478,7 @@ func (e *Engine) tellSilentEnds(ctx context.Context) error {
 		  AND `+askedWithOwnerMain+`
 		  AND NOT EXISTS (SELECT 1 FROM bot_owner_posts p LEFT JOIN bot_turns s ON s.id = p.turn_id WHERE p.account_id = m.account_id AND (p.asked_message_id = m.id OR s.asked_message_id = m.id))
 		  AND NOT EXISTS (SELECT 1 FROM bot_turns s WHERE s.asked_message_id = m.id AND s.status IN ('queued', 'starting', 'running'))
+		  AND NOT EXISTS (SELECT 1 FROM bot_turns s JOIN comms_messages c ON c.turn_id = s.id JOIN comms_topics o ON o.id = c.topic_id WHERE s.asked_message_id = m.id AND o.status = 'waiting_owner')
 		  AND NOT EXISTS (SELECT 1 FROM bot_goals g WHERE g.asked_message_id = m.id AND g.status IN ('queued', 'active', 'auditing', 'needs_input'))
 		  AND NOT EXISTS (SELECT 1 FROM bot_routines r WHERE r.asked_message_id = m.id AND r.status IN ('active', 'pending_approval') AND r.next_at IS NOT NULL)
 		  AND NOT EXISTS (SELECT 1 FROM agent_approval_tokens k JOIN bot_turns s ON s.id = k.requested_bot_turn_id WHERE s.asked_message_id = m.id AND k.status = 'pending' AND k.request_expires_at > $3)

@@ -611,7 +611,8 @@ func verifyAccountReviewTarget(ctx context.Context, tx pgx.Tx, account int64, ki
 // captureTurnMCPAppsTx scans turn t's transcript_entries (tool_call items since t's
 // transcript_seq) for standard MCP App tool invocations and records them on msgID in
 // bot_mcp_app_invocations (deduplicated, capped at MaxMCPAppsPerMessage, with presigned
-// embedURLs stripped). Returns true if any new invocation was inserted.
+// embedURLs stripped). Returns true if any new invocation was inserted. msgID 0 records them on the
+// turn alone: a topic's turn has no bot_messages row.
 func captureTurnMCPAppsTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, msgID int64, now time.Time) (bool, error) {
 	if t.Host == "" || t.AgentID == "" {
 		return false, nil
@@ -643,7 +644,8 @@ func captureTurnMCPAppsTx(ctx context.Context, tx pgx.Tx, account int64, t Turn,
 		return false, nil
 	}
 
-	existingRows, err := tx.Query(ctx, `SELECT `+mcpAppColumns+` FROM bot_mcp_app_invocations WHERE message_id = $1 ORDER BY created_at, id`, msgID)
+	existingRows, err := tx.Query(ctx, `SELECT `+mcpAppColumns+` FROM bot_mcp_app_invocations
+		WHERE message_id = $1 OR $1 = 0 AND turn_id = $2 AND message_id IS NULL ORDER BY created_at, id`, msgID, t.ID)
 	if err != nil {
 		return false, err
 	}
@@ -689,7 +691,7 @@ func captureTurnMCPAppsTx(ctx context.Context, tx pgx.Tx, account int64, t Turn,
 		}
 		var newID string
 		if err := tx.QueryRow(ctx, `INSERT INTO bot_mcp_app_invocations (account_id, bot_id, thread_id, message_id, turn_id, server, resource_uri, tool_name, tool_result, created_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id::text`,
+			VALUES ($1, $2, $3, nullif($4::bigint, 0), $5, $6, $7, $8, $9, $10) RETURNING id::text`,
 			account, t.BotID, t.ThreadID, msgID, t.ID, ext.Server, ext.ResourceURI, ext.ToolName, ext.ToolResult, now).Scan(&newID); err != nil {
 			return added, err
 		}

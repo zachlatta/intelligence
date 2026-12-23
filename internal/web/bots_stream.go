@@ -64,6 +64,7 @@ type botStreamPost struct {
 	Status    string         `json:"status"`    // posted (open), answered, dismissed or withdrawn
 	Title     string         `json:"title"`
 	About     []botStreamRef `json:"about"`              // the background messages it is about
+	Topic     string         `json:"topic,omitempty"`    // the page of the topic in Channels it comes from
 	Asked     *botStreamRef  `json:"asked,omitempty"`    // the owner's message it is the outcome of
 	AnswerID  int64          `json:"answerId,omitempty"` // the owner's answer, in the main chat
 }
@@ -397,7 +398,7 @@ func readBotBackground(ctx context.Context, v viewer, id string) (*botStreamBack
 	err := v.pool.QueryRow(ctx, `SELECT h.id::text, count(t.id) FILTER (WHERE t.status <> 'queued'), count(t.id) FILTER (WHERE t.status = 'queued'),
 			coalesce((array_agg(coalesce(g.title, r.name, '') ORDER BY t.created_at, t.id) FILTER (WHERE t.status <> 'queued'))[1], '')
 		FROM bot_threads h JOIN bot_threads m ON m.bot_id = h.bot_id AND m.is_default
-		LEFT JOIN bot_turns t ON t.bot_id = h.bot_id AND t.status IN ('queued', 'starting', 'running') AND t.lane_id <> m.id
+		LEFT JOIN bot_turns t ON t.bot_id = h.bot_id AND t.status IN ('queued', 'starting', 'running') AND t.lane_id <> m.id AND t.kind <> 'comms'
 		LEFT JOIN bot_goals g ON g.id = t.goal_id LEFT JOIN bot_routines r ON r.id = t.routine_id
 		WHERE h.bot_id = $1::uuid AND h.is_background GROUP BY h.id`, id).Scan(&bg.ThreadID, &bg.Working, &bg.Queued, &bg.Doing)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -411,7 +412,9 @@ func readBotPosts(ctx context.Context, v viewer, where string, args ...any) ([]b
 	rows, err := v.pool.Query(ctx, `SELECT p.id::text, coalesce(p.message_id, 0), p.reason, p.status, p.title, coalesce(p.answer_message_id, 0),
 			coalesce(a.id, 0), coalesce(a.thread_id::text, ''), coalesce(left(a.body, 1000), ''),
 			coalesce((SELECT jsonb_agg(jsonb_build_object('id', m.id, 'threadId', m.thread_id, 'text', left(m.body, 1000)) ORDER BY m.id)
-				FROM bot_messages m WHERE m.id = ANY(p.about_message_ids)), '[]')
+				FROM bot_messages m WHERE m.id = ANY(p.about_message_ids)), '[]'),
+			coalesce((SELECT '/bots/channels/' || c.slug || '/' || o.id FROM bot_threads h JOIN comms_topics o ON o.id = h.topic_id
+				JOIN comms_channels c ON c.id = o.channel_id WHERE h.id = p.thread_id), '')
 		FROM bot_owner_posts p LEFT JOIN bot_messages a ON a.id = p.asked_message_id AND a.bot_id = p.bot_id
 		WHERE `+where, args...)
 	if err != nil {
@@ -421,7 +424,7 @@ func readBotPosts(ctx context.Context, v viewer, where string, args ...any) ([]b
 		var p botStreamPost
 		var asked botStreamRef
 		var about []byte
-		if err := r.Scan(&p.ID, &p.MessageID, &p.Reason, &p.Status, &p.Title, &p.AnswerID, &asked.ID, &asked.ThreadID, &asked.Text, &about); err != nil {
+		if err := r.Scan(&p.ID, &p.MessageID, &p.Reason, &p.Status, &p.Title, &p.AnswerID, &asked.ID, &asked.ThreadID, &asked.Text, &about, &p.Topic); err != nil {
 			return p, err
 		}
 		if err := json.Unmarshal(about, &p.About); err != nil {

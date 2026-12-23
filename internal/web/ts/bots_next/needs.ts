@@ -25,7 +25,7 @@ function unsent(m: OutMessage, nameOf: (botId: string) => string, now: number): 
     key: `unsent:${m.clientId}`, kind: "unsent", id: m.clientId, botId: m.botId, threadId: m.threadId, asker: `To ${nameOf(m.botId)}`,
     text: `Not sent: “${words.length > 200 ? `${words.slice(0, 200).trimEnd()}…` : words}”`, action: "retry", revision: 0,
     askedAt: m.createdAt, older: now - Date.parse(m.createdAt) > OLDER_MS,
-    adviceBotName: "", adviceVerdict: "", adviceReason: "", adviceAboutSelf: false, fromPrimaryBot: false, waiting: 0,
+    adviceBotName: "", adviceVerdict: "", adviceReason: "", adviceAboutSelf: false, fromPrimaryBot: false, waiting: 0, link: "",
     lostFiles: m.lostFiles === true,
   };
 }

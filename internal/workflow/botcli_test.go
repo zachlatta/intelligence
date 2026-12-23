@@ -153,6 +153,16 @@ func TestBotCLISendsEachCommandWithTheRightCredential(t *testing.T) {
 		{[]string{"notify", "--turn", testTurn, "--title", "Site down", "--body", "502s", "--urgency", "urgent"}, "", "POST", "/api/bot-turns/" + testTurn + "/notify", "Bearer test-host-key", map[string]any{"urgency": "urgent"}},
 		{[]string{"file", "write", "--turn", testTurn, "--path", "state/last.json", "--content", "{}"}, "", "POST", "/api/bot-turns/" + testTurn + "/files", "Bearer test-host-key", map[string]any{"op": "write", "content": "{}"}},
 		{[]string{"file", "search", "--turn", testTurn, "zebra", "crossing"}, "", "POST", "/api/bot-turns/" + testTurn + "/files", "Bearer test-host-key", map[string]any{"op": "search", "query": "zebra crossing"}},
+		{[]string{"comms", "channels", "--turn", testTurn}, "", "POST", "/api/bot-turns/" + testTurn + "/comms/channels", "Bearer test-host-key", nil},
+		{[]string{"comms", "topics", "--turn", testTurn, "--channel", "#general", "--status", "all"}, "", "POST", "/api/bot-turns/" + testTurn + "/comms/topics", "Bearer test-host-key",
+			map[string]any{"channel": "general", "status": "all"}},
+		{[]string{"comms", "read", "--turn", testTurn, testWorkflow}, "", "POST", "/api/bot-turns/" + testTurn + "/comms/read", "Bearer test-host-key", map[string]any{"topic": testWorkflow}},
+		{[]string{"comms", "post", "--turn", testTurn, "--channel", "general", "--topic", "Late feed", "--text", "-", "--escalate", "--owner", "@beta-bot"}, "@beta-bot look", "POST",
+			"/api/bot-turns/" + testTurn + "/comms/post", "Bearer test-host-key", map[string]any{"channel": "general", "topic": "Late feed", "text": "@beta-bot look", "escalate": true, "owner": "beta-bot"}},
+		{[]string{"comms", "react", "--turn", testTurn, "m12", "✅"}, "", "POST", "/api/bot-turns/" + testTurn + "/comms/react", "Bearer test-host-key", map[string]any{"message": 12.0, "emoji": "✅", "remove": false}},
+		{[]string{"comms", "resolve", "--turn", testTurn, testWorkflow, "--decision", "Restarted"}, "", "POST", "/api/bot-turns/" + testTurn + "/comms/resolve", "Bearer test-host-key",
+			map[string]any{"topic": testWorkflow, "decision": "Restarted"}},
+		{[]string{"page", "read", "--turn", testTurn, "beta-bot", "pages/plan.md"}, "", "POST", "/api/bot-turns/" + testTurn + "/peer-page", "Bearer test-host-key", map[string]any{"bot": "beta-bot", "path": "pages/plan.md"}},
 		{[]string{"done", "--turn", testTurn, "--summary", "ok"}, "", "POST", "/api/bot-turns/" + testTurn + "/done", "Bearer test-host-key", nil},
 		{[]string{"fail", "--turn", testTurn, "--error", "broke"}, "", "POST", "/api/bot-turns/" + testTurn + "/fail", "Bearer test-host-key", map[string]any{"error": "broke"}},
 		// its agent session (README, Bots: Agent sessions), with the host's key, for the turn
@@ -340,7 +350,7 @@ func TestBotCLIInsideABotContainerUsesTheAgentSocket(t *testing.T) {
 	}
 	for _, args := range [][]string{{"reply", "--text", "hi"}, {"delegate", "--to", "ops", "--text", "check disk"}, {"quiet"}, {"file", "read", "--path", "MEMORY.md"},
 		{"routine", "ls"}, {"routine", "pause", testTurn}, {"session", "status"},
-		{"runs", "approve", "--run", "0123abcd"}, {"done"}} {
+		{"runs", "approve", "--run", "0123abcd"}, {"comms", "read", testWorkflow}, {"page", "read", "beta-bot", "pages/plan.md"}, {"done"}} {
 		if code := run(args...); code != 0 {
 			t.Fatalf("%v: exit %d", args, code)
 		}
@@ -348,7 +358,8 @@ func TestBotCLIInsideABotContainerUsesTheAgentSocket(t *testing.T) {
 	want := []string{"POST /v2/bot-turns/" + testTurn + "/reply", "POST /v2/bot-turns/" + testTurn + "/delegate", "POST /v2/bot-turns/" + testTurn + "/quiet",
 		"POST /v2/bot-turns/" + testTurn + "/files", "POST /v2/bot-turns/" + testTurn + "/routines",
 		"POST /v2/bot-turns/" + testTurn + "/routines", "POST /v2/bot-turns/" + testTurn + "/agent-session",
-		"POST /v2/bot-turns/" + testTurn + "/runs/0123abcd/approve", "POST /v2/bot-turns/" + testTurn + "/done"}
+		"POST /v2/bot-turns/" + testTurn + "/runs/0123abcd/approve", "POST /v2/bot-turns/" + testTurn + "/comms/read", "POST /v2/bot-turns/" + testTurn + "/peer-page",
+		"POST /v2/bot-turns/" + testTurn + "/done"}
 	mu.Lock()
 	defer mu.Unlock()
 	if strings.Join(paths, "\n") != strings.Join(want, "\n") {

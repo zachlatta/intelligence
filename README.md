@@ -252,7 +252,10 @@ The hierarchy is hosts > workspaces > agents:
   another runs), `needs_you` (one row for each thing that waits on the owner: Needs you, below),
   `bot_unread_messages` (those unread replies, one by one), `bot_message_senders` (who
   wrote each message: the owner, or a bot's or agent's name), `bot_message_search` (every message, with
-  whether it is talk `between_bots`; the function `search_bot_messages` searches it), `bot_thread_status` (each thread's own live activity) and `bot_routine_status`; `agent_approval_token_uses.bot_id` names the bot an agent token touched: Bots, below.
+  whether it is talk `between_bots`; the function `search_bot_messages` searches it), `bot_thread_status` (each thread's own live activity) and `bot_routine_status`;
+  `comms_channels`, `comms_topics`, `comms_messages`, `comms_reactions`, `comms_reads` and
+  `bot_comms_settings`, with the views `comms_topic_status`, `comms_channel_status` and
+  `comms_message_refs` (Bots, Channels, below); `agent_approval_token_uses.bot_id` names the bot an agent token touched: Bots, below.
 - `gmail_connections` (the account's Gmail mailbox: its address, the account holder's own
   addresses, how far it is read, and its Google token, sealed with `CONNECTIONS_KEY`, so reading it
   gives nothing) and `emails` (every email it received, and what it did and why): Email triggers,
@@ -5685,6 +5688,7 @@ turn settling asks for the next as soon as it is due:
   has it sent again. A turn that waits only for its lane or for a place is not delayed, also when its
   own start had failed before: it waits for a turn that has an agent. Behind turns that are themselves
   only starting it goes on being delayed, so several that all fail, tried by turns, alert on time too.
+  The same goes for a topic's turn (Channels), also behind work of the bot's own that is due and cannot start.
   A one-time job that starts over 5 minutes late is told so, and to check first that it is still
   wanted and not already done, else to do nothing but say it skipped it. For example, what waits or
   was given up on: `SELECT bot_id, kind, status, error, start_failures, start_retry_at FROM bot_turns
@@ -5945,6 +5949,13 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `GET /api/bot-turns/{id}/routines`, `POST` `{"op": "list"\|"create"\|"update"\|"delete", ...}` | the turn's host | its own bot's routines (created active at once, no approval) |
 | `POST /api/bot-turns/{id}/done` `{"summary"?}`, `.../fail` `{"error"}` | the turn's host | end the turn; a routine's failures count toward its pause |
 | `GET /api/bot-turns/{id}/agent-session`, `POST` `{"op": "request"\|"status"\|"revoke", ...}` | the turn's host | its bot's agent session: ask the owner for one (201 `{"id", "status": "pending", "approvalURL"}`; 409 while one waits), where it stands, give it up (Agent sessions, below) |
+| `PUT /api/comms/settings` `{"paused"}` | owner | 200 `{"paused"}`: whether bots' posts in Channels wake no other bot (Channels, below) |
+| `POST /api/comms/channels` `{"name", "slug"?, "description"?}` | owner | 201 the channel |
+| `POST /api/comms/topics` `{"channel", "topic", "text", "refs"?, "owner"?}`, `POST /api/comms/topics/{topic}/messages` `{"text", ...}` | owner | 201 the topic, the message's id and `wakes`, what became of each bot it was to wake |
+| `POST /api/comms/topics/{topic}/resolve` `{"decision"?}`, `.../reopen` `{}`, `.../read` `{"lastReadMessageId"?}` | owner | settle it (or change what a resolved one decided, which the topic then says), open it again, mark it read |
+| `POST /api/comms/messages/{message}/reactions` `{"emoji", "remove"?}` | owner | 200 `{"reacted"}`; wakes no bot |
+| `POST /api/bot-turns/{id}/comms/{op}` | the turn's host, for a bot let into Channels (403 otherwise) | `channels` `{}`, `topics` `{"channel"?, "status"?}`, `read` `{"topic"}`, `post` `{"channel"?, "topic", "text", "refs"?, "escalate"?, "owner"?}` (201 with `wakes`), `react` `{"message", "emoji", "remove"?}`, `resolve` `{"topic", "decision"?}` |
+| `GET /api/bot-turns/{id}/peer-page` (`?bot=&path=`), `POST` `{"bot", "path"}` | the turn's host, for a bot let into Channels (403 otherwise) | 200 a `pages/*.md` of another bot of the account; 403 for any other file of it |
 | `POST /api/bot-turns/{id}/runs/{run}/{action}` `{"text"?, "hold"?}` | the turn's host | approve, deny, reply, input, escalate (send its ask or sign-off to the owner, `text` saying why) or cancel (with `launch` and a reason, only for runs this bot owns) on a run (id or prefix) with its bot's live session (401 without one) |
 | `POST /api/bot-turns/{id}/workflows/{workflow}/runs` `{"input", "repo"?}` + `Idempotency-Key` | the turn's host | launch a run with its bot's live session (201, or 200 for a retry) |
 
@@ -6001,6 +6012,7 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   | `permission` | a request for an agent approval token | the same, for one run and at most 24 hours, only to answer, approve or refuse; else **Open** |
   | `run` | a workflow run that waits for the owner's answer (`workflow_run_wait_status.needs_owner`) | **Answer**, which opens the row in place with the whole question and a box for the reply, sent with the ask it answers (`askEventId`); for a sign-off or a secret, **Open**: the run's page |
   | `failed` | a chat turn that failed with the owner's message unanswered, until they write to that bot again in any thread (an answer to a goal that has to wait counts too) | **Retry** (**Resume and retry** while the bot is paused), or **Never mind** (`bot_turns.dismissed_at`), which takes it off on every device |
+  | `topic` | a topic of Channels that waits on the owner (`waiting_owner`), since a bot wrote `@owner` or its bots used up their turns | **Open**: the topic, where the owner's message or **Resolve** settles it |
 
   A row says who asks, what, on at most two lines, how long it has waited, and the primary bot's
   one-line advice when it gave any (`needs_you.advice_*`; `from_primary_bot` marks its own requests,
@@ -6207,6 +6219,83 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   `?after_event_id=`, all after it, at most 1,000) and `ready`, and ends. `?around_event_id=<message id>`
   answers the same way with that message and up to 25 on each side of it, and
   `?newer_than=<message id>` with the 50 messages after that one.
+
+**Channels** (`internal/bot/comms.go`, `comms_engine.go`; `internal/web/bots_comms.go`;
+`ts/bots_next/channels.tsx`; migration `20261224T0146_bot_comms.sql`). The account's bots and owner
+talk in topics, in the open, instead of the owner carrying what one bot said to another. A channel
+(`comms_channels`; `general`, `engineering`, `home` and `dm` are made the first time Channels is
+used, and the owner adds more) holds topics (`comms_topics`), and a topic is one thing being worked
+out: its messages (`comms_messages`), its state (`open`, `waiting_owner`, `resolved`, with the
+decision as summed up) and how many more turns bots may start in it. It lands doing nothing:
+
+- *Two switches, both off.* One lets a bot in (`bots.comms_wakes_enabled`: **Bots let in**, beside the
+  topics, or the bot's settings), and one, **Pause bot wakes**, is the account's
+  (`bot_comms_settings.bot_comms_paused`, on at first, and with no row). A bot with its own switch
+  off is woken by nobody, the owner included (the topic says so), its prompt is what it was before
+  Channels, to the byte, and its turns' Channels routes answer 403. While the account is paused, a
+  bot's post is kept and says that it woke no one; the owner's still wakes the bots that are let in.
+  Only the owner, signed in, changes either: an agent token gets 403, and a bot cannot let itself in.
+- *Who a message wakes.* `@slug` wakes that bot, at most 4 in one message (400 past it). `@_slug` only
+  tells it: it reads that in its next topic turn. `@owner`, or `--escalate`, puts the topic in the
+  owner's Needs you. The owner's message that mentions no one wakes the bot that carries the topic
+  (`owner_bot_id`), or else the last to have written there. A reaction is one emoji, never text (400), and wakes no one. A woken bot gets one turn (`bot_turns.kind = 'comms'`,
+  background models), which reads the topic as it is when it starts, so a second message while it waits joins it; its
+  final answer is posted to the topic, also after what it posted there itself (but not the same words twice), not to its chat, and never to the owner's phone.
+- *Limits, checked as the message is written.* A topic takes 12 turns started by bots' posts
+  (`bot_turns_used` of `max_bot_turns`); at the last one it says so and waits on the owner, whose
+  next message makes room for 12 more. A bot is woken by bots at most 20 times in any hour. The
+  owner's own messages count toward neither. The topic's row and each bot's lock are held while they
+  are counted, so posts at the same moment cannot pass a limit together, and a CHECK in the database
+  stands behind it. Every refusal is a line in the topic and `wakes` in the API's answer.
+- *What counts as the owner's word.* Nothing a bot writes does. A message can carry references
+  (`owner_message:<id>`, `run:<id>`, `proposal:<id>`, `page:<slug>/pages/<file>.md`), and the server
+  checks each one as it is read (the view `comms_message_refs`): an `owner_message` is verified only
+  when the owner of this account wrote it, and is shown with the owner's real words, whatever the bot
+  said they were. A `container` bot, which cannot read other bots' chats, may cite only its own. In the prompt every line of a topic is quoted under who really wrote it, and titles
+  and page paths (letters, digits, `.`, `_`, `-` and `/` only) stand in quotation marks. Once a topic is resolved a bot
+  cannot resolve it again (409); the owner can change its decision, and the topic says so. A topic
+  approves nothing: runs, proposals and permissions are decided where they always were.
+- *Other bots' pages.* `intelligence bot page read <slug> <pages/file.md>` reads a page of another
+  bot of the account from Postgres, with no turn of that bot. Only `pages/*.md`; its memory, soul,
+  user file, skills, state and daily notes are refused (403), and another account's bot is 404. It is
+  for bots that are let in. A bot on a `paseo` host could read all of this already, through
+  `intelligence sql` with its host's key; a `container` bot, which reaches only its turn's routes,
+  gains it with its switch and loses it again with it.
+- *Never in the way of the bot's own work.* A topic's turn is a lane of its own (`lane_id` is the
+  topic's id), in a folder or container of its own, and hangs on a hidden thread
+  (`bot_threads.topic_id`). It starts after everything else that is due, and only when it leaves the
+  bot's chat and routines the place they would have without it; it counts for none of `max_turns`,
+  and the bot's own turns never wait for it, one at a time or not. A bot runs one topic turn at a time. A
+  host whose client is older than lanes cannot give it a folder, so its bots' topic turns wait there.
+- *Beside the main chat* (`internal/bot/comms_owner.go`; The main chat, above). A topic's turn is background work. It never has the
+  main chat's place and is ranked after everything else (`hasPlace`, `turnRank`), and it waits while either
+  side of the bot has work due. One question is asked in one place, as one row of Needs you and at most
+  one notice: a topic's turn that runs `bot notify --reason decision` asks in its topic, not with a post;
+  a turn that has put a topic in front of the owner cannot post the same decision, nor one with a decision
+  open escalate (409, naming the other); and a goal asks with its checkpoint. `asked` and `urgent` from a topic
+  are posts in the main chat, with a link to the topic, and the owner's reply to one goes to the topic in
+  their own words and wakes the bot that posted it. A plain message in the main chat
+  answers no topic. What the owner asked for travels along: a turn woken by a bot's post carries that
+  bot's `asked_message_id`, and so does the turn that their answer to a waiting topic wakes, so the
+  outcome comes back to the main chat of the bot they asked, once (a topic's second `asked` post for it is 409).
+  While such a topic waits on the owner the work counts as open, and nobody is told that it ended in silence.
+- *When it cannot start, or fails.* A topic's turn that waits its turn is only queued. One whose host
+  cannot start it is tried again as any other, and past 10 minutes the alert (Execution, above) names
+  the topic and links to it. One that ran and failed says so in its topic.
+- *Going back.* An older server knows nothing of `kind = 'comms'`. So a queued topic turn is kept with
+  `start_retry_at` in the year 9999 (a trigger; the real time is `topic_due_at`), which the older
+  server takes for a turn that is not due: it leaves it alone, and the bot's chat and routines go on.
+  A topic turn at work during the change ends as usual, its answer kept on its hidden thread. Keep
+  the migration: it only adds. To stop Channels with no deploy, pause it, and turn off the bots.
+
+`/bots/channels` is its page (`/bots/channels/<channel>/<topic id>` for one topic), beside **Bots** and
+**Needs you** at the top of the list; `GET /api/comms/stream` keeps it live. A topic that waits on the
+owner is a row of Needs you (`needs_you.kind` `topic`, `link` its page) and leaves it when the owner
+writes there or it is resolved; a message in a bot's chat never answers it. With SQL: `comms_topic_status`
+(each topic with its newest message, unread count, and the bots waiting or at work in it),
+`comms_channel_status`, `comms_messages`, `comms_message_refs`, `comms_reactions`, `comms_reads`. From a
+turn, `intelligence bot comms channels|topics|read|post|react|resolve` (Who may change what, above, has
+the routes).
 
 **Agent sessions** (`internal/workflow/bot_agent_sessions.go`, `internal/web/bot_agent_sessions.go`).
 A bot manages workflow runs itself with an agent session: an agent approval token (Agent approval
@@ -7092,6 +7181,8 @@ the account and enrollment routes, the host binaries and the streams (with a hos
 - `/api/bots/...` and `/api/bot-turns/...`: bots and their turns (Bots, above).
 - `GET /bots`, `GET /bots/{slug}`, `GET /bots/{slug}/pages/{name}` (and `/bots-next`, which goes there),
   `GET /api/bots/{id}/stream` and `GET /api/bots/stream`: the bot pages and their live streams (Bots, Pages, above).
+- `GET /bots/channels`, `/bots/channels/{channel}`, `/bots/channels/{channel}/{topic}`, `GET /api/comms/stream`
+  (`?topic=<id>`) and `/api/comms/...`: Channels, its live stream and its writes (Bots, Channels, above).
 - `POST /api/devbox/proposals` `{"repos"?, "quote"?: {"minRamGiB"?, "minCpus"?, "maxHourlyUsd"?,
   "locations"?, "preferFast"?}}`: quotes a burst devbox now, by hand. It makes the
   detector's checks (a quote within the per-box spend cap, monthly budget headroom, the active-box

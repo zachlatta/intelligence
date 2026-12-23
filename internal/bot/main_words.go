@@ -191,7 +191,8 @@ func askedWordTx(ctx context.Context, tx pgx.Tx, b Bot, id int64) (*mainWord, st
 // backgroundWorkTx is what b's turns beside its main chat did since then (one that kept quiet only when the owner had asked for it): the newest workLines, and how many more.
 func backgroundWorkTx(ctx context.Context, tx pgx.Tx, b Bot, since time.Time) ([]backgroundWork, int, error) {
 	rows, err := tx.Query(ctx, `SELECT t.finished_at, t.kind, coalesce(g.title, r.name, h.title), t.status,
-			CASE WHEN t.status = 'failed' THEN t.error ELSE coalesce((SELECT left(m.body, 1000) FROM bot_messages m WHERE m.turn_id = t.id AND m.role = 'bot' ORDER BY m.id DESC LIMIT 1), t.summary) END,
+			CASE WHEN t.status = 'failed' THEN t.error ELSE coalesce((SELECT left(m.body, 1000) FROM bot_messages m WHERE m.turn_id = t.id AND m.role = 'bot' ORDER BY m.id DESC LIMIT 1),
+				(SELECT left(m.body, 1000) FROM comms_messages m WHERE m.turn_id = t.id AND m.sender_type = 'bot' ORDER BY m.id DESC LIMIT 1), t.summary) END,
 			CASE WHEN t.outcome = 'no_change' THEN coalesce((SELECT left(m.body, 200) FROM bot_messages m WHERE m.id = t.asked_message_id), '') ELSE '' END, count(*) OVER ()
 		FROM bot_turns t JOIN bot_threads h ON h.id = t.thread_id LEFT JOIN bot_goals g ON g.id = t.goal_id LEFT JOIN bot_routines r ON r.id = t.routine_id
 		WHERE t.bot_id = $1 AND NOT (t.thread_id = $2::uuid) AND t.finished_at > $3 AND t.status IN ('succeeded', 'failed') AND (t.outcome <> 'no_change' OR t.asked_message_id IS NOT NULL AND t.goal_id IS NULL)
@@ -345,6 +346,9 @@ func (in PromptInput) backgroundRules() string {
 	if in.Other.Side == sideReads {
 		b.WriteString("\nThe owner reads this routine: your final answer is posted in your main chat, which else is only the owner and you.\n")
 		return b.String()
+	}
+	if in.Topic != nil {
+		return in.topicRules()
 	}
 	b.WriteString("\nYou are in the background: the owner does not see this thread, or hear of an answer here." + in.besideNote())
 	if in.Goal == nil && in.Routine == nil {

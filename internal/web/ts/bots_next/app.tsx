@@ -1,6 +1,7 @@
 // The app's layout: the roster beside (on a phone, instead of) the chat, and what opens over them.
 
 import { useEffect, type ReactNode } from "react";
+import { Channels } from "./channels";
 import { ChatPane } from "./chat";
 import { Engine } from "./engine";
 import { NewBot } from "./forms";
@@ -9,10 +10,11 @@ import { Reader } from "./reader";
 import { Roster, Welcome } from "./roster";
 import { StandingRulesDialog } from "./standing_rules";
 import { cx, EngineContext, Link, useApp, useEngine } from "./ui";
+import { Views } from "./views";
 import { Workspace } from "./workspace";
 
 // The bundle's names are short ones: these are what an error report (guard.tsx) says it failed in.
-for (const [name, part] of Object.entries({ Layout, Roster, NeedsYou, ChatPane, Reader, Workspace, NewBot, StandingRulesDialog })) {
+for (const [name, part] of Object.entries({ Layout, Roster, Views, NeedsYou, Channels, ChatPane, Reader, Workspace, NewBot, StandingRulesDialog })) {
   Object.defineProperty(part, "name", { value: name });
 }
 
@@ -30,15 +32,16 @@ function Layout(): ReactNode {
   useEffect(() => {
     // logins.js and hostalerts.js put what needs attention first: it stays there
     const alert = /^⚠ [^·]+ · /.exec(document.title)?.[0] ?? "";
-    document.title = `${alert}${route.page || bot?.name || "Bots"} · Intelligence`;
-    document.body.dataset.view = inChat ? "chat" : "roster";
-  }, [route.page, bot?.name, inChat]);
+    document.title = `${alert}${route.page || bot?.name || (route.channels ? "Channels" : "Bots")} · Intelligence`;
+    document.body.dataset.view = inChat || route.channel ? "chat" : "roster";
+  }, [route.page, bot?.name, inChat, route.channels, route.channel]);
   // the panes keep one order on the page: moving a pane would load its MCP Apps again
   const ordered = [...panes].sort((a, b) => (a.threadId < b.threadId ? -1 : 1));
   return (
     <div className="flex h-full">
-      <Roster shown={!inChat} />
-      <main className={cx("absolute inset-0 min-w-0 flex-1 md:relative", !inChat && "max-md:invisible")}>
+      {route.channels && <Channels />}
+      <Roster shown={!inChat && !route.channels} hidden={route.channels} />
+      <main hidden={route.channels} className={cx("absolute inset-0 min-w-0 flex-1 md:relative", !inChat && "max-md:invisible")}>
         {ordered.map((p) => <ChatPane key={p.threadId} botId={p.botId} threadId={p.threadId} shown={p.threadId === threadId && !route.page} />)}
         {!inChat && <Welcome />}
         {inChat && !bot && <NotFound />}

@@ -50,6 +50,7 @@ export interface BotFormValues {
   quietTz: string;
   repo?: string;
   repoUrl?: string;
+  commsWakes?: boolean; // topics may wake it; only the settings have it
 }
 
 function quietHours(v: BotFormValues, browserTz: string): BotQuietHours {
@@ -117,6 +118,7 @@ export function botPatch(v: BotFormValues, browserTz = "UTC"): BotPatch {
   if (v.primary !== undefined) patch.primary = !!v.primary;
   if (v.ownerMain !== undefined) patch.ownerMain = v.ownerMain;
   if (v.legacyPrompt !== undefined) patch.legacyPrompt = v.legacyPrompt;
+  if (v.commsWakes !== undefined) patch.commsWakesEnabled = v.commsWakes;
   return patch;
 }
 

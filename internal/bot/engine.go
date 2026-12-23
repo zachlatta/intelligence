@@ -85,6 +85,9 @@ type StartSpec struct {
 	// MainFolderBusy: another turn has the bot's main folder. A launcher that cannot give the turn
 	// the folder of its own Args.LaneID asks for clears LaneID and, then, refuses it (errFolderBusy).
 	MainFolderBusy bool
+	// Topic: it is a topic's turn, which has a folder of its own or does not start: in the main one it
+	// would hold up the bot's chat.
+	Topic bool
 }
 
 // pickModel runs s.PickModel for host, if any.
@@ -276,6 +279,9 @@ func (p PaseoLauncher) StartTurn(ctx context.Context, tx pgx.Tx, s StartSpec) (D
 		lanes, err := hostKeepsLanes(ctx, tx, host)
 		if err != nil {
 			return Dispatch{}, err
+		}
+		if !lanes && s.Topic {
+			return Dispatch{}, &Error{Status: 409, Msg: "its host cannot run a topic's turn in a folder of its own yet: update Intelligence there"}
 		}
 		if !lanes { // an older host refuses laneId, and has the bot's main folder only
 			s.Args.LaneID = ""
@@ -489,7 +495,10 @@ func noticeMessageTx(ctx context.Context, tx pgx.Tx, b Bot, thread string, msgID
 	}
 	title = clipText(noticeTitle(b.Name, title), maxNoticeTitle)
 	body = clipText(webpush.PlainText(body), maxNoticeBodyRune)
-	url := messageURL(b, thread, msgID)
+	url, err := noticeURLTx(ctx, tx, b, thread, msgID)
+	if err != nil {
+		return nil, err
+	}
 	if _, err := webpush.RecordEvent(ctx, tx, b.Account, webpush.NotificationEvent{Kind: kind, ConversationID: "bot-" + b.ID,
 		ConversationTitle: b.Name, Title: title, Body: body, URL: url, Tag: "bot-" + b.ID, Urgency: urgency, CreatedAt: now}); err != nil {
 		return nil, err
@@ -687,15 +696,28 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 		if err != nil || t.Status != TurnQueued || b.Status != StatusActive || t.StartRetryAt != nil && t.StartRetryAt.After(now) {
 			return nil, err
 		}
+		var topic *TopicPrompt
+		if t.Kind == KindComms {
+			var dropped bool
+			if topic, dropped, err = topicForTurnTx(ctx, tx, account, b, t, now); err != nil || dropped {
+				return nil, err
+			}
+		}
 		wait, mainBusy, err := e.mustWait(ctx, tx, b, t, lane, now)
 		if err != nil || wait {
 			return nil, err
 		}
-		ownFolder := b.ownFolder(lane)
+		// a topic's turn runs beside the bot's own work, so it always has a folder of its own
+		ownFolder := b.ownFolder(lane) || t.Kind == KindComms && b.Runtime == RuntimePaseo
 		if !ownFolder && b.Runtime == RuntimePaseo && mainBusy {
 			return nil, waitsItsTurnTx(ctx, tx, t.ID, now)
 		}
-		in := PromptInput{Bot: b, Turn: t, Files: map[string]string{}, GateSum: gateSum, GateData: gateData, Scheduled: scheduled, Now: now, HomeZone: e.HomeZone}
+		if topic != nil {
+			if err := joinTopicTurnsTx(ctx, tx, t, now); err != nil {
+				return nil, err
+			}
+		}
+		in := PromptInput{Bot: b, Turn: t, Topic: topic, Files: map[string]string{}, GateSum: gateSum, GateData: gateData, Scheduled: scheduled, Now: now, HomeZone: e.HomeZone}
 		if in.OwnerZone, err = ownerZone(ctx, tx, account); err != nil {
 			return nil, err
 		}
@@ -797,7 +819,7 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 		if t.RetryOfTurnID != nil {
 			var prevErr string
 			var prevReplied bool
-			if err := tx.QueryRow(ctx, `SELECT error, replied FROM bot_turns WHERE id = $1::uuid`, *t.RetryOfTurnID).Scan(&prevErr, &prevReplied); err == nil {
+			if err := tx.QueryRow(ctx, `SELECT error, replied OR kind = 'comms' AND EXISTS (SELECT 1 FROM comms_messages c WHERE c.turn_id = t.id AND c.sender_type = 'bot') FROM bot_turns t WHERE id = $1::uuid`, *t.RetryOfTurnID).Scan(&prevErr, &prevReplied); err == nil {
 				in.RetryOf = &RetryContext{TurnID: *t.RetryOfTurnID, Error: prevErr, Replied: prevReplied}
 			} else if !errors.Is(err, pgx.ErrNoRows) {
 				return nil, err
@@ -935,7 +957,7 @@ func (e *Engine) startTurn(ctx context.Context, account int64, id string) error 
 				return nil, err
 			}
 		}
-		spec := StartSpec{Account: account, Failures: t.StartFailures, Bot: b, Now: now, ReuseHost: prevHost, Args: &args, MainFolderBusy: mainBusy}
+		spec := StartSpec{Account: account, Failures: t.StartFailures, Bot: b, Now: now, ReuseHost: prevHost, Args: &args, MainFolderBusy: mainBusy, Topic: t.Kind == KindComms}
 		var groupRef, suggestionRef any
 		var backupFor string
 		if group != "" {
@@ -1651,6 +1673,9 @@ func takeFinalAnswer(ctx context.Context, tx pgx.Tx, account int64, t Turn, now 
 		return "", "", err
 	}
 	switch {
+	case quiet && t.Kind == KindComms && t.Outcome == "replied": // it has said it in its topic
+		_, err := tx.Exec(ctx, `UPDATE bot_turns SET replied = true WHERE id = $1`, t.ID)
+		return "replied", "", err
 	case quiet:
 		return "no_change", "", nil
 	case text == "":
@@ -1658,6 +1683,9 @@ func takeFinalAnswer(ctx context.Context, tx pgx.Tx, account int64, t Turn, now 
 	}
 	if len(text) > maxMessageBytes {
 		text = strings.ToValidUTF8(text[:maxMessageBytes-len("\n[cut]")], "") + "\n[cut]"
+	}
+	if t.Kind == KindComms {
+		return "replied", "", finalAnswerInTopicTx(ctx, tx, account, t, text, now)
 	}
 	a := turnActor(t)
 	var msgID int64
@@ -1833,7 +1861,7 @@ func (e *Engine) settleTurn(ctx context.Context, account int64, id string) error
 					return nil, err
 				}
 			}
-		} else if t.Replied && t.Host != "" && t.AgentID != "" {
+		} else if t.Kind != KindComms && t.Replied && t.Host != "" && t.AgentID != "" {
 			msgID, err := latestTurnBotMessageID(ctx, tx, t.ID)
 			if err != nil {
 				return nil, err
@@ -1848,6 +1876,14 @@ func (e *Engine) settleTurn(ctx context.Context, account int64, id string) error
 						return nil, err
 					}
 				}
+			}
+		}
+		if t.Kind == KindComms {
+			if _, err := captureTurnMCPAppsTx(ctx, tx, account, t, 0, now); err != nil {
+				return nil, err
+			}
+			if err := topicTurnSettledTx(ctx, tx, account, t, now); err != nil {
+				return nil, err
 			}
 		}
 		b, err := loadBotAny(ctx, tx, account, t.BotID)

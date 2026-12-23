@@ -150,10 +150,18 @@ func turnPostTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, n Notice, now tim
 	case "":
 		return p, bad("say why the owner is needed: %s. What needs them for none of these stays here, in the background", reasonsHelp)
 	case ReasonDecision:
+		if err := askedInTopicTx(ctx, tx, t); err != nil {
+			return p, err
+		}
 		if p.Body == "" {
 			return p, bad("a decision needs --body: what is to be decided, your advice, and enough to answer it on the spot")
 		}
 	case ReasonAsked:
+		if t.Kind == KindComms {
+			if err := toldAlreadyTx(ctx, tx, cmp.Or(n.Asked, t.AskedMessageID)); err != nil {
+				return p, err
+			}
+		}
 		if p.Asked = cmp.Or(n.Asked, t.AskedMessageID); p.Asked == 0 {
 			return p, bad("this turn is not known to work for something the owner asked for: name their message with --asked <message id>, or give another reason")
 		}
@@ -255,7 +263,13 @@ func passAnswerOnTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, p owne
 		}
 	}
 	if goal == nil {
-		var err error
+		topic, err := askingTopicTx(ctx, tx, b, p.ThreadID)
+		if err != nil {
+			return err
+		}
+		if topic != "" {
+			return answerInTopicTx(ctx, tx, account, b, topic, list, now)
+		}
 		if thread, err = liveThreadTx(ctx, tx, b, p.ThreadID); err != nil {
 			return err
 		}
@@ -300,6 +314,9 @@ func (s *Store) PassAnswerOn(ctx context.Context, account int64, host, turnID, i
 		return Notified{}, ErrNotFound
 	}
 	_, err := s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
+		if err := lockPostTopicTx(ctx, tx, account, id); err != nil {
+			return err
+		}
 		b, err := loadBot(ctx, tx, account, t.BotID, true)
 		if err != nil {
 			return err

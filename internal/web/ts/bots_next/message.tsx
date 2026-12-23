@@ -8,7 +8,8 @@ import { mountMCPAppCard, type MountedMCPApp } from "../bots/mcp_host";
 import { showFiles } from "./attachments";
 import { doingNow, startText, type ChatItem, type FoldItem, type OutMessage } from "./chatstate";
 import { patchHTML } from "./html";
-import { AnswerButton, cx, Icon, MessageLink, Time, useEngine, type Chat } from "./ui";
+import { parseRoute } from "./router";
+import { AnswerButton, cx, Icon, Link, MessageLink, Time, useApp, useEngine, type Chat } from "./ui";
 
 /** Html shows HTML the server rendered, changing only the blocks that changed. */
 export function Html({ html, className }: { html: string; className?: string }): ReactNode {
@@ -55,7 +56,7 @@ function addCopyButtons(root: HTMLElement): void {
  * it asks may be answered already: the live chat's card then takes its place, in a frame of its own that
  * knows nothing of the copy's.
  */
-const McpApp = memo(function McpApp({ card, saved, send }: { card: BotStreamCard; saved: boolean; send: (text: string) => Promise<void> }): ReactNode {
+export const McpApp = memo(function McpApp({ card, saved, send }: { card: BotStreamCard; saved: boolean; send: (text: string) => Promise<void> }): ReactNode {
   const engine = useEngine();
   const ref = useRef<HTMLDivElement>(null);
   const sendRef = useRef(send);
@@ -167,6 +168,7 @@ function PostFoot({ post, chat, saved }: { post: BotStreamPost; chat: Chat; save
       {CLOSED[post.status] && <span className="text-[13px] font-medium text-fg-2">{post.answerId
         ? <MessageLink chat={chat} to={{ id: post.answerId, threadId: chat.threadId }} className="tap inline-flex items-center text-fg-2 hover:underline">{CLOSED[post.status]}</MessageLink> : CLOSED[post.status]}</span>}
       {post.about.map((m, i) => <MessageLink key={m.id} chat={chat} to={m} className={link}>{post.about.length > 1 ? `Background message ${i + 1}` : "See the background"}</MessageLink>)}
+      {post.topic && <Link to={parseRoute(new URL(post.topic, location.origin))} className={link}>See the topic</Link>}
     </div>
   );
 }

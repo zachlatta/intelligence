@@ -143,6 +143,7 @@ type PromptInput struct {
 	Conflicts         []Conflict     // edits of earlier turns that were not merged, told once
 	OwnerRules        string         // account-level owner standing rules (omitted when empty)
 	OwnerRulesChanged bool           // true when OwnerRules changed since the warm session's last turn
+	Topic             *TopicPrompt   // a topic turn's topic (comms_engine.go)
 }
 
 // BuildPrompt is the turn's prompts: system, the whole bot prompt a new agent starts with (its
@@ -308,6 +309,9 @@ create a goal with verifiable finish criteria, no approval needed. Answer quick 
 - ` + "`intelligence bot goal pause|resume|cancel <id-or-prefix> [--reason <why>]`" + `: manage your goals
 `)
 	writeOpenGoals(&b, in.OpenGoals, false)
+	if bt.CommsWakesEnabled { // off, the default, leaves the prompt as it was before Channels
+		b.WriteString(channelsPrompt)
+	}
 	b.WriteString(`
 ## Workflow runs: your agent session
 
@@ -412,6 +416,8 @@ approved (yours alone, across turns); never ask for create.
 				"On intermediate rounds (`continue` or `audit`), call `intelligence bot quiet` (or reply `%s`) unless you have an important update for the owner. "+
 				"A reply on its own does not notify the owner: if they need to see it now, also run `intelligence bot notify`.\n", g.ID, NoReply)
 		}
+	case in.Topic != nil:
+		in.Topic.write(&t, bt)
 	case in.Routine != nil:
 		fmt.Fprintf(&t, "\nRoutine %q fired. Its instructions:\n\n%s\n", in.Routine.Name, in.Routine.Instructions)
 		if in.GateSum != "" || len(in.GateData) > 0 {
@@ -551,7 +557,7 @@ func historyMark(m Message) string {
 
 // OtherTurn is a turn of the bot running beside the one a prompt is for.
 type OtherTurn struct {
-	Kind, Title string // message, goal or routine; the thread's, goal's or routine's name
+	Kind, Title string // message, goal, routine or comms; the thread's, goal's, routine's or topic's name
 	Main        bool   // the main chat
 }
 
@@ -566,6 +572,8 @@ func writeOthers(b *strings.Builder, others []OtherTurn) {
 			fmt.Fprintf(b, "- the goal %q\n", title)
 		case o.Kind == "routine":
 			fmt.Fprintf(b, "- the routine %q\n", title)
+		case o.Kind == KindComms:
+			fmt.Fprintf(b, "- the topic %q in Channels\n", title)
 		case o.Main:
 			b.WriteString("- a message in your main chat\n")
 		default:

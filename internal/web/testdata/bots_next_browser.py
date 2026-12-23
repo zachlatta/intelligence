@@ -3461,7 +3461,7 @@ def broken(browser):
     expect(line).to_have_count(0)
     check(app.page.evaluate("window.samePage === true"), "it was loaded again")
     check(len(reports) == 1, f"{reports}")
-    check("NeedsYou" in reports[0]["component"], f"which component? {reports}")
+    check("Views < Roster" in reports[0]["component"], f"which component? {reports}")  # the first that reads the broken list
 
     # it does not: one line, not an empty page, and Reload once it can work
     reports.clear()
@@ -3670,21 +3670,27 @@ def owner_main(browser):
     app.done()
 
 
-with sync_playwright() as p:
-    exe = cached_chromium()
-    args = ["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"]
-    try:
-        chromium = p.chromium.launch(executable_path=exe, args=args) if exe else p.chromium.launch(args=args)
-    except Exception as exc:
-        print(f"SKIP: chromium unavailable: {exc}")
-        sys.exit(77)
-    began = time.time()
-    try:
-        globals()[part](chromium)
-    except Exception:
-        for ctx in chromium.contexts:
-            for page in ctx.pages:
-                print("AT", page.url, page.evaluate("[...document.querySelectorAll('main section, dialog[open], [data-toast]')].map(e => e.innerText).join(' | ').slice(-300).replace(/\\n+/g, ' / ')"))
-        raise
-    print(f"ok {part} in {time.time() - began:.1f}s")
-    chromium.close()
+def run(parts):
+    """run runs the part asked for, a function of parts, in a browser of its own."""
+    with sync_playwright() as p:
+        exe = cached_chromium()
+        args = ["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"]
+        try:
+            chromium = p.chromium.launch(executable_path=exe, args=args) if exe else p.chromium.launch(args=args)
+        except Exception as exc:
+            print(f"SKIP: chromium unavailable: {exc}")
+            sys.exit(77)
+        began = time.time()
+        try:
+            parts[part](chromium)
+        except Exception:
+            for ctx in chromium.contexts:
+                for page in ctx.pages:
+                    print("AT", page.url, page.evaluate("[...document.querySelectorAll('main section, dialog[open], [data-toast]')].map(e => e.innerText).join(' | ').slice(-300).replace(/\\n+/g, ' / ')"))
+            raise
+        print(f"ok {part} in {time.time() - began:.1f}s")
+        chromium.close()
+
+
+if __name__ == "__main__":
+    run(globals())

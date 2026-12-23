@@ -48,7 +48,7 @@ func TestPreferredModelMigrationsOnlyAppendToBotStatus(t *testing.T) {
 	}
 	rowsNow := func() (out string) {
 		t.Helper()
-		if err := d.Owner.QueryRow(ctx, `SELECT (to_jsonb(b) - '{prefer_model,bg_prefer_model,model_changed_at,bg_model_changed_at,owner_main,stall_told_at,legacy_prompt}'::text[])::text
+		if err := d.Owner.QueryRow(ctx, `SELECT (to_jsonb(b) - '{prefer_model,bg_prefer_model,model_changed_at,bg_model_changed_at,owner_main,stall_told_at,legacy_prompt,comms_wakes_enabled}'::text[])::text
 				|| (to_jsonb(s) - '{prefer_model,bg_prefer_model,owner_main,background_thread_id,background_turns,main_queued_turns,main_turn_status,legacy_prompt}'::text[])::text FROM bots b JOIN bot_status s ON s.id = b.id`).Scan(&out); err != nil {
 			t.Fatal(err)
 		}

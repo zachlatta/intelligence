@@ -10,6 +10,7 @@ import { NeedsYou } from "./needsyou";
 import { formatOfflineUpdated } from "./offline_cache";
 import { hitSpeaker, messageSearchQuery, MIN_MESSAGE_QUERY, parseSearchRow, snippetSegments, type MessageHit } from "./search";
 import { AnswerButton, Avatar, cx, Icon, IconButton, Link, Time, useApp, useEngine } from "./ui";
+import { Views } from "./views";
 
 const SEARCH_DEBOUNCE_MS = 60;
 const SEARCH_PAGE_SIZE = 50;
@@ -55,10 +56,11 @@ export function groups(roster: BotRosterRow[], query: string): { active: BotRost
   };
 }
 
-export function Roster({ shown }: { shown: boolean }): ReactNode {
+export function Roster({ shown, hidden = false }: { shown: boolean; hidden?: boolean }): ReactNode {
   const engine = useEngine();
   const roster = useApp((s) => s.roster);
   const current = useApp((s) => s.route.bot);
+  const onlyNeeds = useApp((s) => s.route.needs);
   const offlineUpdated = useApp((s) => s.offlineUpdated);
   const netOffline = useApp((s) => s.offline);
   const browserOnline = useOnline();
@@ -90,7 +92,7 @@ export function Roster({ shown }: { shown: boolean }): ReactNode {
     </ul>
   );
   return (
-    <aside aria-label="Bot roster" data-roster
+    <aside aria-label="Bot roster" data-roster hidden={hidden}
       className={cx("absolute inset-0 z-10 flex flex-col border-0 border-solid border-line bg-bg pt-[calc(10px+env(safe-area-inset-top,0px))] md:static md:border-r md:bg-subtle md:w-[18.5rem] md:shrink-0", !shown && "max-md:invisible")}>
       <div className="flex shrink-0 items-center gap-2 px-3">
         <h1 className="sr-only">Bots</h1>
@@ -108,6 +110,7 @@ export function Roster({ shown }: { shown: boolean }): ReactNode {
         <IconButton icon="page" label="Standing rules" disabled={offline} title={offline ? "Unavailable offline" : "Standing rules (all bots)"} className="bg-raised" onClick={() => engine.router.go({ rules: true })} />
         <IconButton icon="plus" label="New bot" disabled={offline} title={offline ? "Unavailable offline" : "New bot"} className="bg-raised" onClick={() => engine.router.go({ creating: true })} />
       </div>
+      <Views className="mx-3 mt-2 max-md:mt-1.5" />
       {offline && (
         <p data-offline-banner role="status" className="mx-3 mt-2 rounded-xl bg-raised px-3 py-1.5 text-center text-[12.5px] font-medium text-muted">
           {formatOfflineUpdated(offlineUpdated)}
@@ -118,17 +121,18 @@ export function Roster({ shown }: { shown: boolean }): ReactNode {
         const top = Math.round(e.currentTarget.scrollTop);
         savedScroll.current = top;
         writeSession(SEARCH_SCROLL_KEY, top > 0 ? String(top) : "");
-      }} className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-2 pb-[calc(1.25rem+env(safe-area-inset-bottom,0px))] pt-2.5">
+      }} className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-2 pb-[calc(1.25rem+env(safe-area-inset-bottom,0px))] pt-2.5 max-md:pt-1.5">
         {!trimmed && <NeedsYou />}
+        {(!onlyNeeds || trimmed) && <>
         {primary && !trimmed && (
-          <div data-hero className="flex flex-col items-center pb-4 pt-4 md:hidden">
+          <div data-hero className="flex flex-col items-center pb-1.5 pt-2 md:hidden">
             <Link to={{ bot: primary.slug }} label={`${primary.name}, your primary bot. ${preview(primary, offline).text}${primary.unread ? `. ${primary.unread} unread` : ""}`}
-              className="flex w-full min-w-0 flex-col items-center gap-1.5 px-4 text-fg">
+              className="flex w-full min-w-0 flex-col items-center gap-1 px-4 text-fg">
               <Avatar bot={primary} size="lg" offline={offline} />
               <span className="text-[17px] font-semibold">{primary.name}</span>
               <span className="flex max-w-full items-center gap-2"><SecondLine bot={primary} offline={offline} /></span>
             </Link>
-            {!offline && primary.waiting && <AnswerButton bot={primary} goal={primary.waiting} className="mt-2.5" />}
+            {!offline && primary.waiting && <AnswerButton bot={primary} goal={primary.waiting} className="mt-1.5" />}
           </div>
         )}
         {trimmed && hasBots && <div className="px-2.5 pb-1 pt-0.5 text-[12px] font-semibold text-muted">Bots</div>}
@@ -139,6 +143,7 @@ export function Roster({ shown }: { shown: boolean }): ReactNode {
         {trimmed && (
           <MessageResults query={trimmed} searchedQuery={searchedQuery} hits={hits} hasMore={hasMore} searching={searching} loadingMore={loadingMore} error={searchError} hasBots={hasBots} offline={noConnection} loadMore={loadMore} />
         )}
+        </>}
       </nav>
     </aside>
   );

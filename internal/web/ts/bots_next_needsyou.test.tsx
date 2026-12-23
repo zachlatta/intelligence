@@ -53,7 +53,7 @@ const need = (id: string, over: Partial<NeedsYouRow> = {}): NeedsYouRow => ({
   adviceVerdict: "",
   adviceReason: "",
   adviceAboutSelf: false,
-  fromPrimaryBot: false,
+  fromPrimaryBot: false, link: "",
   ...over,
 });
 

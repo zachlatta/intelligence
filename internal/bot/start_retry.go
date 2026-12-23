@@ -117,6 +117,9 @@ func startFailedNoticeTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, 
 	if t.Kind == "goal" {
 		return nil, nil
 	}
+	if t.Kind == KindComms { // the topic says so, and alertDelayed tells the owner of what lasts
+		return nil, topicTurnFailedTx(ctx, tx, account, t, "it could not start", now)
+	}
 	body := "Your message was not answered: the bot could not start. Open the chat to retry it."
 	if t.Kind != "message" {
 		if t.RoutineID == nil {
@@ -464,6 +467,9 @@ func (s *Store) RetryTurnWithResume(ctx context.Context, account int64, actor Ac
 		}
 		if t.Status != TurnFailed {
 			return conflict("turn %s is %s: only a turn that failed is retried", t.ID, t.Status)
+		}
+		if t.Kind == KindComms {
+			return conflict("this was a topic's turn: post in the topic to wake the bot again")
 		}
 		if t.Kind == "goal" {
 			return conflict("this was a goal's round: resume the goal, and its next round takes the message")

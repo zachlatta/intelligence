@@ -28,8 +28,8 @@ const needsYouRunes = 260
 
 // needsYouRow is one thing that waits on the owner.
 type needsYouRow struct {
-	Kind            string    `json:"kind"` // goal, decision, proposal, permission, run or failed
-	ID              string    `json:"id"`   // the goal, post, proposal, token, run or turn
+	Kind            string    `json:"kind"` // goal, decision, proposal, permission, run, failed or topic
+	ID              string    `json:"id"`   // the goal, post, proposal, token, run, turn or topic
 	BotID           string    `json:"botId"`
 	ThreadID        string    `json:"threadId"`
 	Asker           string    `json:"asker"`
@@ -44,6 +44,7 @@ type needsYouRow struct {
 	AdviceAboutSelf bool      `json:"adviceAboutSelf"`
 	FromPrimaryBot  bool      `json:"fromPrimaryBot"`
 	Waiting         int       `json:"waiting"` // more decisions of the bot that wait for this one
+	Link            string    `json:"link"`    // where a topic is read; "" for the rest
 }
 
 // needsYou is "needs": what waits on the owner, newest first, first and whenever it changes.
@@ -56,7 +57,7 @@ type needsYou struct {
 
 func readNeedsYou(ctx context.Context, p *pgxpool.Pool) (needsYou, error) {
 	rows, err := p.Query(ctx, `SELECT kind, id::text, coalesce(bot_id::text, ''), coalesce(thread_id::text, ''), asker, left(title, 1000), left(detail, 2000), action, revision,
-		asked_at, older, advice_bot_name, advice_verdict, advice_reason, advice_about_self, from_primary_bot, more_waiting,
+		asked_at, older, advice_bot_name, advice_verdict, advice_reason, advice_about_self, from_primary_bot, more_waiting, link,
 		count(*) OVER ()::int, count(*) FILTER (WHERE NOT older) OVER ()::int FROM needs_you ORDER BY older, asked_at DESC, id LIMIT $1`, needsYouMost)
 	if err != nil {
 		return needsYou{}, err
@@ -65,7 +66,7 @@ func readNeedsYou(ctx context.Context, p *pgxpool.Pool) (needsYou, error) {
 	var r needsYouRow
 	var title, detail string
 	_, err = pgx.ForEachRow(rows, []any{&r.Kind, &r.ID, &r.BotID, &r.ThreadID, &r.Asker, &title, &detail, &r.Action, &r.Revision, &r.AskedAt, &r.Older,
-		&r.AdviceBotName, &r.AdviceVerdict, &r.AdviceReason, &r.AdviceAboutSelf, &r.FromPrimaryBot, &r.Waiting, &out.Total, &out.Recent}, func() error {
+		&r.AdviceBotName, &r.AdviceVerdict, &r.AdviceReason, &r.AdviceAboutSelf, &r.FromPrimaryBot, &r.Waiting, &r.Link, &out.Total, &out.Recent}, func() error {
 		r.AskedAt = r.AskedAt.UTC()
 		r.Text = needsYouText(r.Kind, title, detail)
 		if r.Action == "decide" && !(needsYouShows(title) && needsYouShows(detail)) {
@@ -83,6 +84,11 @@ func needsYouText(kind, title, detail string) string {
 	switch kind {
 	case "goal":
 		return clipTo(strings.ReplaceAll(botQuestionText(detail), "\n", " "), needsYouRunes)
+	case "topic":
+		if detail = needsYouPlain(detail); detail != "" {
+			return clipTo("“"+title+"”: "+detail, needsYouRunes)
+		}
+		return "“" + title + "”"
 	case "failed":
 		return "Could not answer you: “" + title + "”"
 	case "proposal":

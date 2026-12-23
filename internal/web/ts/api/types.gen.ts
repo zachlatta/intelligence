@@ -247,6 +247,7 @@ export interface BotPatch {
   maxTurns?: number | null;
   ownerMain?: boolean | null;
   quietHours?: BotQuietHours | null;
+  commsWakesEnabled?: boolean | null;
 }
 
 export interface Bot {
@@ -279,6 +280,7 @@ export interface Bot {
   maxTurns: number;
   ownerMain: boolean;
   backgroundThreadId?: string;
+  commsWakesEnabled: boolean;
   quietHours: unknown;
   createdBy: string;
   createdByAgentTokenId?: string | null;
@@ -465,6 +467,112 @@ export interface BotRoster {
   bots: BotRosterRow[];
 }
 
+export interface CommsChannel {
+  id: string;
+  slug: string;
+  name: string;
+  description: string;
+  openTopics: number;
+  waitingTopics: number;
+  lastMessageAt?: string | null;
+}
+
+export interface CommsTopic {
+  id: string;
+  channel: string;
+  title: string;
+  status: string;
+  ownerBot: string;
+  decision: string;
+  botTurnsUsed: number;
+  maxBotTurns: number;
+  createdAt: string;
+  lastMessageAt: string;
+  waitingSince?: string | null;
+  messages: number;
+  lastMessageId: number;
+  lastSender: string;
+  preview: string;
+  bots: string[];
+  unread: number;
+  queued: string[];
+  working: string[];
+}
+
+export interface CommsRef {
+  kind: string;
+  id?: string;
+  bot?: string;
+  path?: string;
+}
+
+export interface CommsReaction {
+  emoji: string;
+  by: string[];
+}
+
+export interface CommsWake {
+  bot: string;
+  status: string;
+  reason?: string;
+  turnId?: string;
+}
+
+export interface CommsMessage {
+  id: number;
+  sender: string;
+  bot: string;
+  turnId: string;
+  body: string;
+  html: string;
+  mentions: string[];
+  silent: string[];
+  refs: CommsCheckedRef[];
+  reactions: CommsReaction[];
+  cards: BotStreamCard[];
+  createdAt: string;
+}
+
+export interface CommsCheckedRef {
+  kind: string;
+  id: string;
+  bot: string;
+  path: string;
+  verified: boolean;
+  title: string;
+  body: string;
+  link: string;
+}
+
+export interface CommsOverview {
+  paused: boolean;
+  enabled: string[];
+  channels: CommsChannel[];
+  topics: CommsTopic[];
+}
+
+export interface CommsThread {
+  topic: CommsTopic;
+  messages: CommsMessage[];
+  earlier: number;
+}
+
+export interface CommsPostRequest {
+  channel?: string;
+  topic?: string;
+  text: string;
+  refs?: CommsRef[];
+  owner?: string;
+}
+
+export interface CommsPosted {
+  topic: CommsTopic;
+  messageId: number;
+  wakes: CommsWake[];
+  notice: string;
+  unknown: string[];
+}
+
 export interface NeedsYouRow {
   kind: string;
   id: string;
@@ -482,6 +590,7 @@ export interface NeedsYouRow {
   adviceAboutSelf: boolean;
   fromPrimaryBot: boolean;
   waiting: number;
+  link: string;
 }
 
 export interface NeedsYou {
@@ -537,6 +646,7 @@ export interface BotStreamPost {
   status: string;
   title: string;
   about: BotStreamRef[];
+  topic?: string;
   asked?: BotStreamRef | null;
   answerId?: number;
 }
@@ -943,6 +1053,19 @@ export interface BotRosterSSEEventMap {
 export type BotRosterSSEEvent =
   | { type: "roster"; data: BotRoster; lastEventId: string }
   | { type: "needs"; data: NeedsYou; lastEventId: string }
+  | { type: "ready"; data: BotStreamBeat; lastEventId: string }
+  | { type: "ping"; data: BotStreamBeat; lastEventId: string };
+
+export interface CommsSSEEventMap {
+  overview: CommsOverview;
+  topic: CommsThread;
+  ready: BotStreamBeat;
+  ping: BotStreamBeat;
+}
+
+export type CommsSSEEvent =
+  | { type: "overview"; data: CommsOverview; lastEventId: string }
+  | { type: "topic"; data: CommsThread; lastEventId: string }
   | { type: "ready"; data: BotStreamBeat; lastEventId: string }
   | { type: "ping"; data: BotStreamBeat; lastEventId: string };
 

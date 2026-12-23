@@ -275,6 +275,9 @@ func (demo *botsNextDemo) control(ctx context.Context, action string, v func(str
 		return "", demo.asHost(ctx, "/api/bot-turns/"+v("turn")+"/reply", map[string]string{"text": v("text")})
 	case "host": // the turn's agent runs another of intelligence bot's commands: delegate, notify
 		return "", demo.asHost(ctx, "/api/bot-turns/"+v("turn")+"/"+v("path"), json.RawMessage(v("body")))
+	case "comms": // the turn posts in a topic of Channels
+		return "", demo.asHost(ctx, "/api/bot-turns/"+v("turn")+"/comms/post", map[string]any{"channel": v("channel"), "topic": v("topic"), "text": v("text"),
+			"refs": json.RawMessage(cmp.Or(v("refs"), "[]"))})
 	case "propose": // a bot proposes a run
 		return "", demo.asHost(ctx, "/api/workflow-proposals", map[string]string{"operation": "run", "workflowId": demo.workflow,
 			"summary": v("summary"), "input": cmp.Or(v("input"), "Do the made-up job"), "proposedBy": "bot:" + v("bot")})

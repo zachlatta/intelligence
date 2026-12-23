@@ -228,10 +228,10 @@ func queueRetryTx(ctx context.Context, tx pgx.Tx, id, exclude string, now time.T
 	var retry string
 	if err := tx.QueryRow(ctx, `INSERT INTO bot_turns (
 			account_id, bot_id, thread_id, lane_id, kind, model_class, routine_id, goal_id, goal_round, goal_phase,
-			created_by, created_at, gate_summary, gate_data, retry_of_turn_id, exclude_model, urgent, asked_message_id, reports
+			created_by, created_at, gate_summary, gate_data, retry_of_turn_id, exclude_model, urgent, asked_message_id, reports, topic_id
 		)
 		SELECT account_id, bot_id, thread_id, lane_id, kind, model_class, routine_id, goal_id, goal_round, goal_phase,
-			created_by, $2, gate_summary, gate_data, id, $3, urgent, asked_message_id, reports
+			created_by, $2, gate_summary, gate_data, id, $3, urgent, asked_message_id, reports, topic_id
 		FROM bot_turns WHERE id = $1
 		RETURNING id::text`, id, now, exclude).Scan(&retry); err != nil {
 		return "", err
@@ -248,6 +248,9 @@ func queueRetryTx(ctx context.Context, tx pgx.Tx, id, exclude string, now time.T
 func finishFailedRetryNoticeTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, why string, providerErr bool, now time.Time) (*pending, error) {
 	var p *pending
 	var err error
+	if t.Kind == KindComms {
+		return nil, topicTurnFailedTx(ctx, tx, account, t, why, now)
+	}
 	if t.RoutineID != nil {
 		var pausedNow bool
 		if pausedNow, p, err = routineFailedTx(ctx, tx, *t.RoutineID, t.ID, now); err != nil {

@@ -79,18 +79,24 @@ type Turn struct {
 	FromOwner      bool  `json:"fromOwner,omitempty"`
 	AskedMessageID int64 `json:"askedMessageId,omitempty"`
 	Reports        bool  `json:"reports,omitempty"`
+	// TopicID is the topic a comms turn answers in (comms.go).
+	TopicID *string `json:"topicId,omitempty"`
 }
 
 const turnColumns = `id::text, account_id, bot_id::text, thread_id::text, kind, model_class, routine_id::text, goal_id::text, goal_round, goal_phase, status, outcome, replied,
 	notify_count, host, provider, model, agent_id, summary, error, created_at, started_at, finished_at,
-	start_failures, start_retry_at, start_failed, start_uncertain, retry_of_turn_id::text, exclude_model,
-	from_owner, coalesce(asked_message_id, 0), reports`
+	start_failures, ` + startDue + `, start_failed, start_uncertain, retry_of_turn_id::text, exclude_model,
+	from_owner, coalesce(asked_message_id, 0), reports, topic_id::text`
+
+// startDue is when a queued turn's next start is due (NULL: at once). A topic's turn has it in a
+// column of its own: a server from before Channels, which must not start one, reads start_retry_at.
+const startDue = `CASE WHEN kind = 'comms' THEN topic_due_at ELSE start_retry_at END`
 
 func scanTurn(row pgx.Row) (Turn, error) {
 	var t Turn
 	err := row.Scan(&t.ID, &t.Account, &t.BotID, &t.ThreadID, &t.Kind, &t.ModelClass, &t.RoutineID, &t.GoalID, &t.GoalRound, &t.GoalPhase, &t.Status, &t.Outcome, &t.Replied,
 		&t.NotifyCount, &t.Host, &t.Provider, &t.Model, &t.AgentID, &t.Summary, &t.Error, &t.CreatedAt, &t.StartedAt, &t.FinishedAt,
-		&t.StartFailures, &t.StartRetryAt, &t.StartFailed, &t.StartUncertain, &t.RetryOfTurnID, &t.ExcludeModel, &t.FromOwner, &t.AskedMessageID, &t.Reports)
+		&t.StartFailures, &t.StartRetryAt, &t.StartFailed, &t.StartUncertain, &t.RetryOfTurnID, &t.ExcludeModel, &t.FromOwner, &t.AskedMessageID, &t.Reports, &t.TopicID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return t, ErrNotFound
 	}
@@ -229,7 +235,7 @@ func turnActor(t Turn) Actor {
 	return Actor{Name: "turn:" + t.ID, Origin: origin, TurnID: t.ID}
 }
 
-// Reply posts text to the thread of the turn host is running, as the bot.
+// Reply posts text to the thread of the turn host is running, as the bot; in a topic's turn, to the topic.
 func (s *Store) Reply(ctx context.Context, account int64, host, turnID, text string) (Message, error) {
 	text, err := checkBody(text)
 	if err != nil {
@@ -238,6 +244,11 @@ func (s *Store) Reply(ctx context.Context, account int64, host, turnID, text str
 	var out Message
 	_, err = s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
 		a := turnActor(*t)
+		if t.Kind == KindComms {
+			posted, err := replyInTopicTx(ctx, tx, account, *t, text, now)
+			out = Message{ID: posted.Message.ID, BotID: t.BotID, ThreadID: t.ThreadID, Role: "bot", Origin: a.Origin, Author: a.Name, Body: text, TurnID: t.ID, CreatedAt: now}
+			return err
+		}
 		out = Message{BotID: t.BotID, ThreadID: t.ThreadID, Role: "bot", Origin: a.Origin, Author: a.Name, Body: text, TurnID: t.ID, CreatedAt: now}
 		if err := tx.QueryRow(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, turn_id, created_at)
 			VALUES ($1, $2, $3, 'bot', $4, $5, $6, $7, $8) RETURNING id`, account, t.BotID, t.ThreadID, a.Origin, a.Name, text, t.ID, now).Scan(&out.ID); err != nil {
@@ -271,7 +282,7 @@ func (s *Store) Quiet(ctx context.Context, account int64, host, turnID, summary 
 		return Turn{}, err
 	}
 	return s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
-		if t.Replied {
+		if t.Replied || t.Kind == KindComms && t.Outcome == "replied" {
 			return conflict("turn %s already replied: it changed something", t.ID)
 		}
 		_, err := tx.Exec(ctx, `UPDATE bot_turns SET outcome = 'no_change', summary = CASE WHEN $2 = '' THEN summary ELSE $2 END WHERE id = $1`, t.ID, summary)
@@ -414,6 +425,7 @@ func passes(policy, urgency string) bool {
 // one urgent notice (never refusing urgent because an ordinary notice was already sent). From a turn
 // beside the main chat of a bot with OwnerMain it is a post there too, which says why it needs the owner
 // (Notice.Reason), and the notice links to the post. A decision that waits behind an open one is told of when posted.
+// A decision that a topic's turn needs is asked in the topic, which then waits on the owner, and nowhere else.
 func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, n Notice) (Notified, error) {
 	title, err := oneLine("title", n.Title, maxNoticeTitle, true)
 	if err != nil {
@@ -470,7 +482,11 @@ func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, 
 			return err
 		}
 		thread, msgID := t.ThreadID, int64(0)
-		if b.OwnerMain && t.ThreadID != b.DefaultThreadID {
+		if t.Kind == KindComms && reason == ReasonDecision {
+			if err := askInTopicTx(ctx, tx, account, b, *t, title, body, now); err != nil {
+				return err
+			}
+		} else if b.OwnerMain && t.ThreadID != b.DefaultThreadID {
 			p, err := turnPostTx(ctx, tx, b, *t, Notice{Title: title, Body: body, Urgency: urgency, Reason: reason, About: n.About, Asked: n.Asked}, now)
 			if err != nil {
 				return err
@@ -500,7 +516,9 @@ func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, 
 		}
 		formattedTitle = clipText(noticeTitle(b.Name, title), maxNoticeTitle)
 		formattedBody = clipText(webpush.PlainText(body), maxNoticeBodyRune)
-		noticeURL = messageURL(b, thread, msgID)
+		if noticeURL, err = noticeURLTx(ctx, tx, b, thread, msgID); err != nil {
+			return err
+		}
 		id, err := webpush.RecordEvent(ctx, tx, account, webpush.NotificationEvent{
 			Kind: "bot_alert", ConversationID: "bot-" + b.ID, ConversationTitle: b.Name,
 			Title: formattedTitle, Body: formattedBody, URL: noticeURL, Tag: "bot-" + b.ID,
@@ -626,6 +644,9 @@ func (s *Store) DelegateWithOptions(ctx context.Context, account int64, host, tu
 		}
 		if !src.Primary {
 			return forbidden("only the account's primary bot can delegate to another bot")
+		}
+		if t.Kind == KindComms { // a topic's budget counts what it starts
+			return forbidden("a topic's turn does not delegate: mention the bot in the topic")
 		}
 		var fromBot bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM bot_messages WHERE turn_id = $1 AND role = 'user' AND origin_class = 'bot')`,

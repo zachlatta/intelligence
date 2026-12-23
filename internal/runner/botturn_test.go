@@ -112,7 +112,7 @@ func TestABotTurnContainerIsBoundToItsTurn(t *testing.T) {
 	}
 	// Its routines, goals and agent session's routes (README, Bots: Agent sessions) go through too, a
 	// launch with its Idempotency-Key, so a retry never starts a second run.
-	for _, p := range []string{"/routines", "/goals", "/agent-session", "/runs/0123abcd/approve", "/runs/0123abcd/escalate", "/runs/0123abcd/cancel", "/runs/" + otherTurn + "/input",
+	for _, p := range []string{"/routines", "/goals", "/agent-session", "/runs/0123abcd/approve", "/runs/0123abcd/escalate", "/runs/0123abcd/cancel", "/runs/" + otherTurn + "/input", "/comms/post", "/comms/read", "/comms/react", "/peer-page",
 		"/workflows/" + otherTurn + "/runs"} {
 		if code := post("/v2/bot-turns/" + botTurnRun + p); code != http.StatusOK {
 			t.Fatalf("own turn's %s: %d", p, code)
@@ -125,7 +125,7 @@ func TestABotTurnContainerIsBoundToItsTurn(t *testing.T) {
 		}
 	}
 	before := len(calls)
-	for _, p := range []string{"/v2/bot-turns/" + otherTurn + "/reply", "/v2/bot-turns/" + otherTurn + "/goals", "/v2/bot-turns/" + botTurnRun + "/finish",
+	for _, p := range []string{"/v2/bot-turns/" + otherTurn + "/reply", "/v2/bot-turns/" + otherTurn + "/goals", "/v2/bot-turns/" + otherTurn + "/comms/post", "/v2/bot-turns/" + botTurnRun + "/comms/settings", "/api/comms/settings", "/v2/bot-turns/" + botTurnRun + "/finish",
 		"/api/workflow-runs/" + botTurnRun + "/moves", gitCredentialRoute, "/v2/bot-turns/" + botTurnRun + "/../" + otherTurn + "/reply",
 		"/v2/bot-turns/" + botTurnRun + "/runs/" + otherTurn + "/merge", "/v2/bot-turns/" + botTurnRun + "/workflows/x/runs",
 		"/v2/bot-turns/" + botTurnRun + "/agent-session/claim"} {

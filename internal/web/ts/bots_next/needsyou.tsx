@@ -7,6 +7,7 @@ import { querySQLRows } from "../api/client";
 import type { BotRosterRow } from "../api/types.gen";
 import { Engine } from "./engine";
 import { cardURL, foldNeeds, needLists, NEEDS_SHOWN, previewOf, previewQuery, waited, type Need, type Preview } from "./needs";
+import { parseRoute } from "./router";
 import { AnswerButton, cx, Icon, Link, useApp, useEngine } from "./ui";
 
 /** A tap this soon after the rows moved was meant for the one that was there. */
@@ -39,7 +40,8 @@ export function NeedsYou(): ReactNode {
   const now = Date.now(); // the roster renders again each minute
   const lists = useMemo(() => needLists(needs, outbox, settled, (id) => roster.find((b) => b.id === id)?.name ?? "a bot", Date.now()),
     [needs, outbox, settled, roster]);
-  const all = useApp((s) => s.needsAll);
+  const all = useApp((s) => s.needsAll || s.route.needs);
+  const alone = useApp((s) => s.route.needs); // the whole list, as its own view
   const olderOpen = useApp((s) => s.needsOlder);
   // what the reader does with the rows: those they opened or pressed keep their place among the shown
   const [opened, setOpened] = useState<Marks>({});
@@ -99,7 +101,7 @@ export function NeedsYou(): ReactNode {
   }
   return (
     <section data-needs aria-label="Needs you" className="pb-1">
-      <h2 className="flex items-center gap-2 px-2.5 pb-1 text-[13px] font-semibold text-muted">
+      <h2 className={cx("flex items-center gap-2 px-2.5 pb-1 text-[13px] font-semibold text-muted", count > 0 && "max-md:sr-only")}>{/* on a phone the switch above says it */}
         {count ? <>Needs you <span data-needs-count className="tabular-nums text-orange">{count}</span></> : "Nothing new needs you"}
       </h2>
       {rows(fold.shown)}
@@ -113,7 +115,7 @@ export function NeedsYou(): ReactNode {
           {olderCount > fold.older.length && <p className="px-2.5 py-1 text-[12.5px] text-muted">The oldest {olderCount - fold.older.length} are not listed here.</p>}
         </details>
       )}
-      {(fold.hidden > 0 || (all && lists.recent.length > NEEDS_SHOWN)) && (
+      {!alone && (fold.hidden > 0 || (all && lists.recent.length > NEEDS_SHOWN)) && (
         <button ref={toggle} type="button" data-needs-more aria-expanded={all} onClick={() => showAll(!all)}
           className="tap flex w-full items-center gap-1 px-2.5 py-1 text-left text-[12.5px] font-medium text-muted pointer-coarse:min-h-11">
           <span className={cx("inline-flex transition-transform", all ? "rotate-180" : "rotate-0")}><Icon name="chevron" size={14} /></span>
@@ -177,7 +179,7 @@ function NeedRow({ need: n, now, bot, steady, use }: { need: Need; now: number; 
     if (!steady()) e.preventDefault();
   };
   const card = cardURL(n);
-  const chat = bot && { bot: Engine.refOf(bot), thread: n.threadId === bot.defaultThreadId ? "" : n.threadId };
+  const chat = n.link ? parseRoute(new URL(n.link, location.origin)) : bot && { bot: Engine.refOf(bot), thread: n.threadId === bot.defaultThreadId ? "" : n.threadId };
   const what = (
     <>
       <span className="flex items-center gap-2">
@@ -209,7 +211,8 @@ function NeedRow({ need: n, now, bot, steady, use }: { need: Need; now: number; 
           <button type="button" data-approve disabled={busy} aria-label={`Approve: ${n.text}`} onClick={act(() => engine.decide(n, true))} className={primaryPill}>Approve</button>
           <button type="button" data-not-now disabled={busy} aria-label={`Not now: ${n.text}`} onClick={act(() => engine.decide(n, false))} className={quietPill}>Not now</button>
         </>}
-        {n.action === "review" && <a data-review href={card} onClick={open} aria-label={`Open: ${n.text}`} className={quietPill}>Open</a>}
+        {n.action === "review" && n.link && chat && <Link to={chat} label={`Open: ${n.text}`} className={quietPill}>Open</Link>}
+        {n.action === "review" && !n.link && <a data-review href={card} onClick={open} aria-label={`Open: ${n.text}`} className={quietPill}>Open</a>}
         {n.action === "answer" && (n.kind === "goal"
           ? bot && <AnswerButton bot={bot} goal={{ id: n.id, threadId: n.threadId, title: n.text }} />
           : !opened && <button type="button" data-answer-run aria-label={`Answer: ${n.text}`} onClick={toggle} className={primaryPill}>Answer</button>)}

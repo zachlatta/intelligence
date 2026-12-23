@@ -4,6 +4,8 @@
 //   /bots/{bot}                   a bot's main thread (?thread= another, ?message= at one message), {bot} its slug, or its
 //                                 id once archived; #goals, #pages, ... with its workspace open
 //   /bots/{bot}/pages/{name}      one of its living pages
+//   /bots?needs=1                 only what needs the reader
+//   /bots/channels/{channel}/{topic}  Channels, a channel of it, a topic of that
 
 export const BASE = "/bots";
 export const TABS = ["goals", "pages", "memory", "skills", "routines", "settings"] as const;
@@ -17,16 +19,25 @@ export interface Route {
   tab: Tab | "";
   creating: boolean;
   rules: boolean;
+  needs: boolean; // on the roster: only Needs you
+  channels: boolean; // Channels, not the bots' chats
+  channel: string; // its slug; "" for all of them
+  topic: string; // the id of a topic of channel
 }
 
-export const ROSTER: Route = { bot: "", thread: "", message: 0, page: "", tab: "", creating: false, rules: false };
+export const ROSTER: Route = { bot: "", thread: "", message: 0, page: "", tab: "", creating: false, rules: false, needs: false, channels: false, channel: "", topic: "" };
+
+/** CHANNELS is where a bot's slug would be; no bot has it. */
+const CHANNELS = "channels";
 
 export function parseRoute(url: Pick<URL, "pathname" | "search" | "hash">): Route {
   const parts = url.pathname.slice(BASE.length).split("/").filter(Boolean).map(decode);
   const q = new URLSearchParams(url.search);
   const tab = url.hash.replace(/^#/, "");
   const bot = parts[0] ?? "";
+  if (bot === CHANNELS) return { ...ROSTER, channels: true, channel: parts[1] ?? "", topic: parts[1] ? (parts[2] ?? "") : "" };
   return {
+    ...ROSTER,
     bot,
     thread: bot ? (q.get("thread") ?? "").toLowerCase() : "",
     message: bot && /^[1-9]\d{0,14}$/.test(q.get("message") ?? "") ? Number(q.get("message")) : 0,
@@ -34,6 +45,7 @@ export function parseRoute(url: Pick<URL, "pathname" | "search" | "hash">): Rout
     tab: bot && (TABS as readonly string[]).includes(tab) ? (tab as Tab) : "",
     creating: !bot && q.get("new") === "1",
     rules: !bot && q.get("rules") === "1",
+    needs: !bot && q.get("needs") === "1",
   };
 }
 
@@ -46,16 +58,17 @@ function decode(s: string): string {
 }
 
 export function routeURL(r: Partial<Route>): string {
+  if (r.channels) return [BASE, CHANNELS, ...(r.channel ? [r.channel, ...(r.topic ? [r.topic] : [])] : []).map(encodeURIComponent)].join("/");
   let path = BASE;
   if (r.bot) path += `/${encodeURIComponent(r.bot)}`;
   if (r.bot && r.page) path += `/pages/${encodeURIComponent(r.page)}`;
-  const query = [r.thread && `thread=${encodeURIComponent(r.thread)}`, r.bot && r.message && `message=${r.message}`, r.creating && !r.bot && "new=1", r.rules && !r.bot && "rules=1"].filter(Boolean);
+  const query = [r.thread && `thread=${encodeURIComponent(r.thread)}`, r.bot && r.message && `message=${r.message}`, r.creating && !r.bot && "new=1", r.rules && !r.bot && "rules=1", r.needs && !r.bot && "needs=1"].filter(Boolean);
   const q = query.length ? `?${query.join("&")}` : "";
   return path + q + (r.bot && r.tab ? `#${r.tab}` : "");
 }
 
 export function sameRoute(a: Route, b: Route): boolean {
-  return a.bot === b.bot && a.thread === b.thread && a.message === b.message && a.page === b.page && a.tab === b.tab && a.creating === b.creating && a.rules === b.rules;
+  return (Object.keys(ROSTER) as (keyof Route)[]).every((k) => a[k] === b[k]);
 }
 
 /** Router keeps the current route in step with the browser's history; popped: the browser went back (or forward) to it. */

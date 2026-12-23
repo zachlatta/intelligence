@@ -612,6 +612,9 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 	mux.HandleFunc("GET /bots", a.page(a.botsNextPage))
 	mux.HandleFunc("GET /bots/{slug}", a.page(a.botsNextPage))
 	mux.HandleFunc("GET /bots/{slug}/pages/{name}", a.page(a.botsNextPage))
+	mux.HandleFunc("GET /bots/channels", a.page(a.commsPage))
+	mux.HandleFunc("GET /bots/channels/{channel}", a.page(a.commsPage))
+	mux.HandleFunc("GET /bots/{slug}/{channel}/{topic}", a.page(a.commsPage)) // only /bots/channels/...: a pattern of its own would clash with pages'
 	moved := a.page(func(viewer) http.HandlerFunc { return botsNextMoved })
 	mux.HandleFunc("GET /bots-next", moved)
 	mux.HandleFunc("GET /bots-next/{rest...}", moved)

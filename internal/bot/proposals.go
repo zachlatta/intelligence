@@ -71,7 +71,7 @@ func (p ProposalPatch) empty() bool {
 		p.BGProvider == nil && p.BGModel == nil && p.BGThinking == nil &&
 		p.ModelGroup == nil && p.BGModelGroup == nil && p.PreferModel == nil && p.BGPreferModel == nil && p.LegacyPrompt == nil &&
 		p.Runtime == nil && p.Host == nil && p.Repo == nil && p.RepoURL == nil &&
-		p.NotifyPolicy == nil && p.QuietHours == nil && p.MaxTurns == nil && p.OwnerMain == nil &&
+		p.NotifyPolicy == nil && p.QuietHours == nil && p.MaxTurns == nil && p.OwnerMain == nil && p.CommsWakesEnabled == nil &&
 		len(p.Files) == 0 && len(p.DeleteFiles) == 0
 }
 
@@ -186,7 +186,7 @@ func loadBotAnyTx(ctx context.Context, tx pgx.Tx, account int64, botID string) (
 		&b.ID, &b.Account, &b.Slug, &b.Name, &b.Role, &b.Primary, &b.Template, &b.Status, &b.Provider, &b.Model,
 		&b.Thinking, &b.BGProvider, &b.BGModel, &b.BGThinking, &b.Runtime, &b.Host, &b.Repo, &b.RepoURL,
 		&b.NotifyPolicy, &quiet, &b.CreatedBy, &b.CreatedByAgentTokenID, &b.CreatedAt, &b.UpdatedAt, &b.DefaultThreadID, &b.Emoji,
-		&b.ModelGroupID, &b.ModelGroup, &b.BGModelGroupID, &b.BGModelGroup, &b.MaxTurns, &b.PreferModel, &b.BGPreferModel, &b.LegacyPrompt, &b.OwnerMain, &b.BackgroundThreadID, &deleted)
+		&b.ModelGroupID, &b.ModelGroup, &b.BGModelGroupID, &b.BGModelGroup, &b.MaxTurns, &b.PreferModel, &b.BGPreferModel, &b.LegacyPrompt, &b.OwnerMain, &b.BackgroundThreadID, &b.CommsWakesEnabled, &deleted)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Bot{}, false, ErrNotFound
 	}
@@ -256,6 +256,9 @@ func (s *Store) PrepareProposalTx(ctx context.Context, tx pgx.Tx, account int64,
 		slug := strings.TrimSpace(spec.Slug)
 		if !slugRe.MatchString(slug) {
 			return "", nil, nil, toWorkflowErr(bad("slug %q: 1 to 48 lower-case letters, digits and -, starting with a letter or digit", slug))
+		}
+		if err := takenByChannels(slug); err != nil {
+			return "", nil, nil, toWorkflowErr(err)
 		}
 		tmpl := strings.TrimSpace(spec.Template)
 		if tmpl == "" {
@@ -378,6 +381,9 @@ func (s *Store) PrepareProposalTx(ctx context.Context, tx pgx.Tx, account int64,
 			afterFiles[path] = content
 		}
 
+		if p.CommsWakesEnabled != nil {
+			return "", nil, nil, toWorkflowErr(forbidden("a proposal cannot change commsWakesEnabled: the owner turns it on or off in the bot's settings"))
+		}
 		next := b
 		var quiet QuietHours
 		_ = json.Unmarshal(next.QuietHours, &quiet)

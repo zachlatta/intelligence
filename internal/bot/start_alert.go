@@ -45,11 +45,10 @@ func noHostTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, now time.Ti
 func waitTheirTurn(ctx context.Context, q interface {
 	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
 }, bot string, now time.Time) error {
+	const places = "coalesce(b.max_turns, $3::int)"
 	_, err := q.Exec(ctx, `UPDATE bot_turns t SET start_delayed_since = NULL FROM bots b
 		WHERE b.id = t.bot_id AND t.status = 'queued' AND t.start_delayed_since IS NOT NULL AND ($1 = '' OR t.bot_id::text = $1)
-		  AND (EXISTS (SELECT 1 FROM bot_turns a WHERE a.bot_id = t.bot_id AND `+heldByWork("$2")+`
-				AND (a.lane_id = t.lane_id OR coalesce(b.max_turns, $3::int) = 1 AND NOT b.owner_main OR b.runtime = 'paseo' AND (b.repo <> '' OR b.repo_url <> '')))
-			OR NOT (`+hasPlaceBeside("t", "b", "coalesce(b.max_turns, $3::int)", "'running'")+`))`,
+		  AND CASE WHEN t.kind = 'comms' THEN `+topicWaitsForWork(places, "$2")+` ELSE `+waitsForWork("t", places, "$2")+` END`,
 		bot, now, DefaultMaxTurns)
 	return err
 }
@@ -101,16 +100,16 @@ func passOutageTx(ctx context.Context, tx pgx.Tx, bot string, itself bool, now t
 // know: turns that wait or were given up on untold, and gates no host could run. A start its host
 // has not taken yet waits too, but not a gate whose next try is only its next slot, far off: whether
 // a host can run it is not known until then. A goal's round counts while it holds a message.
-const delayedSQL = `SELECT d.account_id, d.bot_id, d.since, d.gate, d.thread, d.msg_id FROM (
+const delayedSQL = `SELECT d.account_id, d.bot_id, d.since, d.gate, d.thread, d.msg_id, d.topic FROM (
 		SELECT t.account_id, t.bot_id, coalesce(t.start_delayed_since, t.started_at) AS since, '' AS gate, t.thread_id::text AS thread,
-			coalesce(t.trigger_message_id, (SELECT id FROM bot_messages m WHERE m.turn_id = t.id AND m.role = 'user' ORDER BY m.id DESC LIMIT 1), 0) AS msg_id FROM bot_turns t
+			coalesce(t.trigger_message_id, (SELECT id FROM bot_messages m WHERE m.turn_id = t.id AND m.role = 'user' ORDER BY m.id DESC LIMIT 1), 0) AS msg_id, t.kind = 'comms' AS topic FROM bot_turns t
 		 WHERE (t.status = 'queued' AND t.start_delayed_since <= $1
 		     OR t.status = 'failed' AND t.start_failed AND t.start_delayed_since <= $1 AND t.finished_at > $2::timestamptz - interval '1 day'
 		     OR t.status = 'starting' AND coalesce(t.start_delayed_since, t.started_at) <= $1
 		        AND EXISTS (SELECT 1 FROM commands c WHERE c.id = t.start_command_id AND c.status = 'queued' AND c.sent_at IS NULL))
 		   AND (t.kind <> 'goal' OR EXISTS (SELECT 1 FROM bot_messages m WHERE m.turn_id = t.id AND m.role = 'user'))
 		UNION ALL
-		SELECT r.account_id, r.bot_id, r.gate_failing_since, r.name, '', 0::bigint FROM bot_routines r
+		SELECT r.account_id, r.bot_id, r.gate_failing_since, r.name, '', 0::bigint, false FROM bot_routines r
 		 WHERE r.status IN ('active', 'ended') AND r.gate_failing_since <= $1 AND r.gate_alerted_at IS NULL
 		   AND (r.next_at IS NULL OR r.next_at <= $2::timestamptz + interval '20 minutes'
 		     OR EXISTS (SELECT 1 FROM bot_routine_firings f WHERE f.routine_id = r.id AND f.status = 'gating'))) d
@@ -149,6 +148,7 @@ type delayedBot struct {
 	id, gate, thread string
 	msgID            int64
 	since            time.Time
+	topic            bool // the turn answers in a topic, not in the bot's chat
 }
 
 func alertAccountTx(ctx context.Context, tx pgx.Tx, account int64, now time.Time) ([]pending, error) {
@@ -157,7 +157,7 @@ func alertAccountTx(ctx context.Context, tx pgx.Tx, account int64, now time.Time
 		return nil, err
 	}
 	// Each bot's newest delay decides: one that began after an outage passed is of another.
-	rows, err := tx.Query(ctx, `SELECT x.bot_id::text, x.since, x.gate, x.thread, x.msg_id, o.bot_id IS NOT NULL, o.told_at IS NOT NULL, o.passed_at,
+	rows, err := tx.Query(ctx, `SELECT x.bot_id::text, x.since, x.gate, x.thread, x.msg_id, x.topic, o.bot_id IS NOT NULL, o.told_at IS NOT NULL, o.passed_at,
 			EXISTS (SELECT 1 FROM bot_start_outages a WHERE a.account_id = $3 AND a.told_at IS NOT NULL AND a.passed_at IS NULL)
 		FROM (SELECT DISTINCT ON (bot_id) * FROM (`+delayedSQL+`) d WHERE account_id = $3 ORDER BY bot_id, since DESC) x
 		LEFT JOIN bot_start_outages o ON o.bot_id = x.bot_id ORDER BY x.since, x.bot_id`, now.Add(-alertAfter), now, account)
@@ -171,7 +171,7 @@ func alertAccountTx(ctx context.Context, tx pgx.Tx, account int64, now time.Time
 		var d delayedBot
 		var known, told bool
 		var passed *time.Time
-		if err := rows.Scan(&d.id, &d.since, &d.gate, &d.thread, &d.msgID, &known, &told, &passed, &open); err != nil {
+		if err := rows.Scan(&d.id, &d.since, &d.gate, &d.thread, &d.msgID, &d.topic, &known, &told, &passed, &open); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -240,6 +240,9 @@ func alertAccountTx(ctx context.Context, tx pgx.Tx, account int64, now time.Time
 func delayedNotice(b Bot, d delayedBot, others []Bot) (title, body string) {
 	title = b.Name + " cannot start"
 	body = "It has been unable to start for over 10 minutes. What it was asked is kept: open the chat to see why, and whether it is being retried."
+	if d.topic {
+		body = "It has been unable to start for over 10 minutes, so it has not answered in the topic. It is being retried: open the topic to see what it was asked."
+	}
 	if d.gate != "" {
 		title = b.Name + ": routine cannot run"
 		body = fmt.Sprintf("The gate of %q has been unable to run for over 10 minutes, so the routine has not run. It is being retried.", d.gate)

@@ -23,7 +23,7 @@ describe("a page's data", () => {
 
   test("is kept as it is when whole", () => {
     const whole = completeBoot({ roster: { bots: [bot] } }).boot;
-    const need = { kind: "run", id: "1", botId: "", threadId: "", asker: "a", text: "t", action: "review", revision: 0, askedAt: "2026-01-01T00:00:00Z", older: false, adviceBotName: "", adviceVerdict: "", adviceReason: "", adviceAboutSelf: false, fromPrimaryBot: false, waiting: 0 };
+    const need = { kind: "run", id: "1", botId: "", threadId: "", asker: "a", text: "t", action: "review", revision: 0, askedAt: "2026-01-01T00:00:00Z", older: false, adviceBotName: "", adviceVerdict: "", adviceReason: "", adviceAboutSelf: false, fromPrimaryBot: false, waiting: 0, link: "" };
     whole.needs = { items: [need], total: 1, recent: 1 };
     expect(completeBoot(whole)).toEqual({ boot: whole, complete: true });
     const { older: _, ...lacking } = need;

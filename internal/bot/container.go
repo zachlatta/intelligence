@@ -178,9 +178,15 @@ func (s *Store) FinishContainer(ctx context.Context, account int64, host, turnID
 		if err != nil {
 			return err
 		}
+		if quiet && t.Kind == KindComms && t.Outcome == "replied" { // it has said it in its topic
+			return nil
+		}
 		if quiet {
 			_, err := tx.Exec(ctx, `UPDATE bot_turns SET outcome = 'no_change' WHERE id = $1`, t.ID)
 			return err
+		}
+		if t.Kind == KindComms {
+			return finalAnswerInTopicTx(ctx, tx, account, *t, answer, now)
 		}
 		a := turnActor(*t)
 		if _, err := tx.Exec(ctx, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, turn_id, created_at)

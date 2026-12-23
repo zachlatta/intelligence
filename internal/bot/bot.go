@@ -197,8 +197,11 @@ type Bot struct {
 	MaxTurns int `json:"maxTurns"`
 	// OwnerMain: its main chat is only the owner and the bot (sides.go). BackgroundThreadID is where the
 	// rest goes: "" until it was first turned on, and an ordinary thread while it is off.
-	OwnerMain             bool            `json:"ownerMain"`
-	BackgroundThreadID    string          `json:"backgroundThreadId,omitempty"`
+	OwnerMain          bool   `json:"ownerMain"`
+	BackgroundThreadID string `json:"backgroundThreadId,omitempty"`
+	// CommsWakesEnabled lets topics wake it and it use Channels (comms.go); false, the default, leaves
+	// its prompt as it was before Channels.
+	CommsWakesEnabled     bool            `json:"commsWakesEnabled"`
 	QuietHours            json.RawMessage `json:"quietHours"`
 	CreatedBy             string          `json:"createdBy"`
 	CreatedByAgentTokenID *string         `json:"createdByAgentTokenId,omitempty"`
@@ -214,7 +217,7 @@ const botColumns = `b.id::text, b.account_id, b.slug, b.name, b.role, b.is_prima
 	coalesce(b.model_group_id::text, ''), coalesce((SELECT g.name FROM model_groups g WHERE g.id = b.model_group_id), ''),
 	coalesce(b.bg_model_group_id::text, ''), coalesce((SELECT g.name FROM model_groups g WHERE g.id = b.bg_model_group_id), ''),
 	coalesce(b.max_turns, 0), b.prefer_model, b.bg_prefer_model, b.legacy_prompt, b.owner_main,
-	coalesce((SELECT th.id::text FROM bot_threads th WHERE th.bot_id = b.id AND th.is_background), '')`
+	coalesce((SELECT th.id::text FROM bot_threads th WHERE th.bot_id = b.id AND th.is_background), ''), b.comms_wakes_enabled`
 
 func scanBot(row pgx.Row) (Bot, error) {
 	var b Bot
@@ -222,7 +225,7 @@ func scanBot(row pgx.Row) (Bot, error) {
 	err := row.Scan(&b.ID, &b.Account, &b.Slug, &b.Name, &b.Role, &b.Primary, &b.Template, &b.Status, &b.Provider, &b.Model,
 		&b.Thinking, &b.BGProvider, &b.BGModel, &b.BGThinking, &b.Runtime, &b.Host, &b.Repo, &b.RepoURL,
 		&b.NotifyPolicy, &quiet, &b.CreatedBy, &b.CreatedByAgentTokenID, &b.CreatedAt, &b.UpdatedAt, &b.DefaultThreadID, &b.Emoji,
-		&b.ModelGroupID, &b.ModelGroup, &b.BGModelGroupID, &b.BGModelGroup, &b.MaxTurns, &b.PreferModel, &b.BGPreferModel, &b.LegacyPrompt, &b.OwnerMain, &b.BackgroundThreadID)
+		&b.ModelGroupID, &b.ModelGroup, &b.BGModelGroupID, &b.BGModelGroup, &b.MaxTurns, &b.PreferModel, &b.BGPreferModel, &b.LegacyPrompt, &b.OwnerMain, &b.BackgroundThreadID, &b.CommsWakesEnabled)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return b, ErrNotFound
 	}
@@ -337,6 +340,8 @@ type Patch struct {
 	MaxTurns      *int        `json:"maxTurns"`  // 0 for the default
 	OwnerMain     *bool       `json:"ownerMain"` // its main chat is only the owner and the bot
 	QuietHours    *QuietHours `json:"quietHours"`
+	// CommsWakesEnabled is the owner's alone to change: no agent token does, and no proposal.
+	CommsWakesEnabled *bool `json:"commsWakesEnabled,omitempty"`
 }
 
 // prefer applies p's PreferModel and BGPreferModel to b, whose groups are already set: a bot that
@@ -554,6 +559,9 @@ func (s *Store) Create(ctx context.Context, account int64, actor Actor, spec Spe
 	if !slugRe.MatchString(slug) {
 		return Bot{}, bad("slug %q: 1 to 48 lower-case letters, digits and -, starting with a letter or digit", slug)
 	}
+	if err := takenByChannels(slug); err != nil {
+		return Bot{}, err
+	}
 	tmpl := strings.TrimSpace(spec.Template)
 	if tmpl == "" {
 		tmpl = TemplateBlank
@@ -751,6 +759,11 @@ func (s *Store) Update(ctx context.Context, account int64, actor Actor, ref stri
 		p.prefer(&b)
 		if err := normalize(&b, quiet); err != nil {
 			return err
+		}
+		if p.CommsWakesEnabled != nil {
+			if err := setCommsWakesTx(ctx, tx, actor, b, *p.CommsWakesEnabled); err != nil {
+				return err
+			}
 		}
 		if b.Primary {
 			// Promoting this bot to primary cleanly demotes any previous primary bot in one transaction.
@@ -1010,6 +1023,11 @@ func (s *Store) Post(ctx context.Context, account int64, actor Actor, ref string
 		return Message{}, false, bad("clientMessageId is 1 to 64 letters, digits, - or _")
 	}
 	err = pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+		if in.PostID != "" && actor.Origin == OriginOwner {
+			if err := lockPostTopicTx(ctx, tx, account, in.PostID); err != nil {
+				return err
+			}
+		}
 		b, err := loadBot(ctx, tx, account, ref, true)
 		if err != nil {
 			return err

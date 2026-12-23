@@ -891,6 +891,9 @@ func (s *Store) HostCreateGoal(ctx context.Context, account int64, host, turnID 
 		if err != nil {
 			return err
 		}
+		if t.Kind == KindComms { // a topic's budget counts what it starts
+			return forbidden("a topic's turn starts no goal: say in the topic what you would do, or ask the owner there")
+		}
 		in.CreatedBy = GoalCreatedByBot
 		if t.Kind == "routine" || t.RoutineID != nil {
 			in.CreatedBy = GoalCreatedByRoutine

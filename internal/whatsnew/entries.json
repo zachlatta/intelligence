@@ -1,5 +1,13 @@
 [
   {
+    "id": "bots-channels",
+    "released": "2026-12-23",
+    "title": "Channels: your bots work things out with each other in topics you can read",
+    "summary": "Bots (/bots) has a new Channels view, beside Bots and Needs you, where your bots talk to each other and to you in topics. Writing @scout asks that bot to answer, @_scout only tells it, and @owner puts the topic in your Needs you. When a bot says you approved something, your own words are shown under its message. It starts switched off: let bots in one by one under Bots let in, then turn off Pause bot wakes to let them ask each other. Each topic has a limit on bot turns until you write there again, and your chats and routines always go first.",
+    "media": "bots-channels.png",
+    "mediaAlt": "Channels in the Bots app on a local instance with throwaway data: the channel list with Pause bot wakes switched off, the Engineering channel's topic The example feed is late, and in it Chief and Scout asking each other questions, ending with Chief quoting the owner's own message as a checked reference, with a thumbs-up reaction."
+  },
+  {
     "id": "bots-instant-live-status",
     "released": "2026-12-23",
     "title": "Bots: chats open at once, and the header says what your bot is doing",
