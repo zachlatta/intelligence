@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"sync"
@@ -369,12 +370,13 @@ func TestTurnLifecycleIsHostScoped(t *testing.T) {
 	if err != nil || !n.Notified || n.EventID == 0 {
 		t.Fatalf("notify %+v (%v)", n, err)
 	}
+	wantURL := fmt.Sprintf("/bots/chief?message=%d", reply.ID)
 	var kind, conv, url string
 	if err := f.d.Owner.QueryRow(f.ctx, `SELECT kind, conversation_id, url FROM notification_events WHERE id = $1`, n.EventID).Scan(&kind, &conv, &url); err != nil ||
-		kind != "bot_alert" || conv != "bot-"+b.ID || url != "/bots/chief" {
-		t.Fatalf("event %s %s %s (%v)", kind, conv, url, err)
+		kind != "bot_alert" || conv != "bot-"+b.ID || url != wantURL {
+		t.Fatalf("event %s %s %s (want %s; %v)", kind, conv, url, wantURL, err)
 	}
-	if len(f.push.msgs) != 1 || f.push.msgs[0].URL != "/bots/chief" {
+	if len(f.push.msgs) != 1 || f.push.msgs[0].URL != wantURL {
 		t.Fatalf("pushes %+v", f.push.msgs)
 	}
 	done, err := f.s.Done(f.ctx, f.ann, "host-1", turn, "Summarized.")

@@ -270,6 +270,7 @@ export class Engine {
     const bot = this.botOf(to.bot);
     if (to.bot && !bot) return;
     const here = this.chat;
+    if (to.message) this.linkedTo = 0; // tapping a notification always jumps to its message
     this.router.go(to);
     // the chat was open already: it still goes to what is new
     if (here && here === this.chat && bot && !to.message && here.threadId === (to.thread || bot.defaultThreadId)) {
@@ -354,7 +355,11 @@ export class Engine {
       if (this.chat && linked && linked !== this.linkedTo) {
         this.linkedTo = linked;
         this.chat.linked = linked;
-        if (!this.chat.catching) this.reach(this.chat, this.threadOf(threadId), linked);
+        if (!this.chat.catching) {
+          const t = this.threadOf(threadId);
+          if (linked > lastMessageId(t)) this.chat.live.reopen();
+          else this.reach(this.chat, t, linked);
+        }
       }
       return;
     }

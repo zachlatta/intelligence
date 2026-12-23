@@ -1119,5 +1119,30 @@ describe("in a page", () => {
       const readCall = bodies.find((b) => b.url === "/api/bots/chief/read");
       expect(readCall?.body).toEqual({ lastReadMessageId: 9 });
     });
+
+    test("a notification link to a message opens at that message even inside a fold or when newer than loaded", () => {
+      begin();
+      const first = last();
+      first.emit("history", { firstId: 1, unreadId: 0, latestId: 3 });
+      first.emit("message", msg(1, { threadId: "th-chief", betweenBots: true }));
+      first.emit("message", msg(2, { threadId: "th-chief", betweenBots: true }));
+      first.emit("message", msg(3, { threadId: "th-chief", betweenBots: true }));
+      first.emit("ready", state());
+      // Initially all three between-bot messages are folded into one FoldItem.
+      expect(chatItems(thread(), []).map((i) => i.kind)).toEqual(["fold"]);
+      // Navigating to ?message=2 pulls message 2 out of the fold and opens at it.
+      engine.router.go({ bot: "chief", message: 2 });
+      expect(thread().open.id).toBe(2);
+      expect(thread().open.jump).toBe(true);
+      expect(chatItems(thread(), []).some((i) => i.kind === "message" && i.message.id === 2)).toBe(true);
+      // Navigating to ?message=5 (newer than loaded) reopens the stream and jumps once message 5 arrives.
+      engine.router.go({ bot: "chief", message: 5 });
+      const reopened = last();
+      expect(reopened).not.toBe(first);
+      reopened.emit("message", msg(5, { threadId: "th-chief" }));
+      reopened.emit("ready", state());
+      expect(thread().open.id).toBe(5);
+      expect(thread().open.jump).toBe(true);
+    });
   });
 });

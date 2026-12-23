@@ -320,11 +320,12 @@ func finishFailedRetryNoticeTx(ctx context.Context, tx pgx.Tx, account int64, t 
 			if err != nil {
 				return nil, err
 			}
+			var replyMsgID int64
 			var body string
-			if err := tx.QueryRow(ctx, `SELECT body FROM bot_messages WHERE turn_id = $1 AND role = 'bot' ORDER BY id DESC LIMIT 1`, replyTurnID).Scan(&body); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			if err := tx.QueryRow(ctx, `SELECT id, body FROM bot_messages WHERE turn_id = $1 AND role = 'bot' ORDER BY id DESC LIMIT 1`, replyTurnID).Scan(&replyMsgID, &body); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 				return nil, err
 			}
-			return turnNoticeTx(ctx, tx, b, t.ID, t.ThreadID, "bot_reply", b.Name, body, now)
+			return turnNoticeMessageTx(ctx, tx, b, t.ID, t.ThreadID, replyMsgID, "bot_reply", b.Name, body, now)
 		}
 	}
 	// If this turn already sent a notice (for example, a routine that called bot notify), skip the
@@ -398,7 +399,7 @@ func retryFailedNoticeTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, why stri
 			body = fmt.Sprintf("A routine failed after retrying: %s", detail)
 		}
 	}
-	return noticeTx(ctx, tx, b, t.ThreadID, "bot_alert", title, body, urgency, now)
+	return noticeMessageTx(ctx, tx, b, t.ThreadID, turnMessageIDTx(ctx, tx, t.ID), "bot_alert", title, body, urgency, now)
 }
 
 // alertPendingFailures delivers failed-turn, repeated-gate-error and pause alerts that were held back by

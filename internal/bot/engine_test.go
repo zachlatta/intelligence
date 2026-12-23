@@ -201,17 +201,19 @@ func TestEngineRunsAChatTurnPostsItsAnswerAndSyncsItsWorkspace(t *testing.T) {
 	if turn.Status != TurnSucceeded || turn.Outcome != "replied" || !turn.Replied {
 		t.Fatalf("after idle = %+v", turn)
 	}
+	var replyID int64
 	var body, origin string
-	if err := f.d.Owner.QueryRow(f.ctx, `SELECT body, origin_class FROM bot_messages WHERE turn_id = $1 AND role = 'bot'`, m.TurnID).Scan(&body, &origin); err != nil ||
+	if err := f.d.Owner.QueryRow(f.ctx, `SELECT id, body, origin_class FROM bot_messages WHERE turn_id = $1 AND role = 'bot'`, m.TurnID).Scan(&replyID, &body, &origin); err != nil ||
 		body != "Three meetings and a launch on Thursday." || origin != OriginBot {
 		t.Fatalf("reply %q %s (%v)", body, origin, err)
 	}
+	wantURL := fmt.Sprintf("/bots/chief?message=%d", replyID)
 	var kind, conv, url string
 	if err := f.d.Owner.QueryRow(f.ctx, `SELECT kind, conversation_id, url FROM notification_events WHERE account_id = $1`, f.ann).Scan(&kind, &conv, &url); err != nil ||
-		kind != "bot_reply" || conv != "bot-"+b.ID || url != "/bots/chief" {
-		t.Fatalf("notice %s %s %s (%v)", kind, conv, url, err)
+		kind != "bot_reply" || conv != "bot-"+b.ID || url != wantURL {
+		t.Fatalf("notice %s %s %s (want %s; %v)", kind, conv, url, wantURL, err)
 	}
-	if len(f.push.msgs) != 1 || f.push.msgs[0].URL != "/bots/chief" {
+	if len(f.push.msgs) != 1 || f.push.msgs[0].URL != wantURL {
 		t.Fatalf("pushes = %+v", f.push.msgs)
 	}
 	if extra["settled_at"] == nil || extra["collect_command_id"] == nil {

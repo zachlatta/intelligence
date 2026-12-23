@@ -165,6 +165,18 @@ func threadURL(b Bot, thread string) string {
 	return "/bots/" + b.Slug + "?thread=" + thread
 }
 
+// messageURL is threadURL with ?message=<id> (or &message=<id>) when msgID > 0.
+func messageURL(b Bot, thread string, msgID int64) string {
+	u := threadURL(b, thread)
+	if msgID <= 0 {
+		return u
+	}
+	if strings.Contains(u, "?") {
+		return fmt.Sprintf("%s&message=%d", u, msgID)
+	}
+	return fmt.Sprintf("%s?message=%d", u, msgID)
+}
+
 // settleGoalTurnTx applies the goal state machine when a goal turn (or a turn that recorded a
 // goal checkpoint after self-creating a goal) finishes. notified is true only when settleGoalTurnTx
 // already emitted its own goal alert (auto-pause, complete, or needs_input), so settleTurn skips

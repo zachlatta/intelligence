@@ -155,7 +155,7 @@ func startFailedNoticeTx(ctx context.Context, tx pgx.Tx, account int64, t Turn, 
 	if err != nil {
 		return nil, err
 	}
-	p, err := noticeTx(ctx, tx, b, t.ThreadID, "bot_alert", b.Name+" could not start", body, UrgencyNormal, now)
+	p, err := noticeMessageTx(ctx, tx, b, t.ThreadID, turnMessageIDTx(ctx, tx, t.ID), "bot_alert", b.Name+" could not start", body, UrgencyNormal, now)
 	if err != nil || p == nil {
 		return p, err
 	}

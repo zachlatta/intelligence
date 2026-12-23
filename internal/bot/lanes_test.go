@@ -683,8 +683,13 @@ func TestAGoalTellsTheMainChatWithALink(t *testing.T) {
 	if n := f.count(`SELECT count(*) FROM bot_messages WHERE thread_id = $1 AND body LIKE '%What is the budget?%'`, g.ThreadID); n != 1 {
 		t.Fatalf("the question is in the goal's thread %d times", n)
 	}
-	if url := ""; f.d.Owner.QueryRow(f.ctx, `SELECT url FROM notification_events WHERE kind = 'bot_alert' ORDER BY id DESC LIMIT 1`).Scan(&url) != nil || url != link {
-		t.Fatalf("the notice links to %q, not %q", url, link)
+	var qMsgID int64
+	if err := f.d.Owner.QueryRow(f.ctx, `SELECT id FROM bot_messages WHERE thread_id = $1 AND body LIKE '%What is the budget?%'`, g.ThreadID).Scan(&qMsgID); err != nil {
+		t.Fatalf("question message not found: %v", err)
+	}
+	wantNoticeURL := fmt.Sprintf("%s&message=%d", link, qMsgID)
+	if url := ""; f.d.Owner.QueryRow(f.ctx, `SELECT url FROM notification_events WHERE kind = 'bot_alert' ORDER BY id DESC LIMIT 1`).Scan(&url) != nil || url != wantNoticeURL {
+		t.Fatalf("the notice links to %q, not %q", url, wantNoticeURL)
 	}
 	// a reply in the goal's thread answers it
 	resumed := f.say("chief", g.ThreadID, "Two thousand.")

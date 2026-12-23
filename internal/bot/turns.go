@@ -416,7 +416,7 @@ func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, 
 	}
 	var out Notified
 	var b Bot
-	var formattedTitle, formattedBody string
+	var formattedTitle, formattedBody, noticeURL string
 	_, err = s.hostTurn(ctx, account, host, turnID, func(tx pgx.Tx, t *Turn, now time.Time) error {
 		var urgentNotified bool
 		if err := tx.QueryRow(ctx, `SELECT urgent_notified FROM bot_turns WHERE id = $1`, t.ID).Scan(&urgentNotified); err != nil {
@@ -452,9 +452,10 @@ func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, 
 		}
 		formattedTitle = clipText(noticeTitle(b.Name, title), maxNoticeTitle)
 		formattedBody = clipText(webpush.PlainText(body), maxNoticeBodyRune)
+		noticeURL = messageURL(b, t.ThreadID, turnMessageIDTx(ctx, tx, t.ID))
 		id, err := webpush.RecordEvent(ctx, tx, account, webpush.NotificationEvent{
 			Kind: "bot_alert", ConversationID: "bot-" + b.ID, ConversationTitle: b.Name,
-			Title: formattedTitle, Body: formattedBody, URL: "/bots/" + b.Slug, Tag: "bot-" + b.ID,
+			Title: formattedTitle, Body: formattedBody, URL: noticeURL, Tag: "bot-" + b.ID,
 			Urgency: urgency, CreatedAt: now,
 		})
 		if err != nil {
@@ -471,7 +472,7 @@ func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, 
 	if err != nil || !out.Notified || s.Push == nil {
 		return out, err
 	}
-	if _, _, perr := s.Push.SendAccount(ctx, account, webpush.Message{Title: formattedTitle, Body: formattedBody, URL: "/bots/" + b.Slug,
+	if _, _, perr := s.Push.SendAccount(ctx, account, webpush.Message{Title: formattedTitle, Body: formattedBody, URL: noticeURL,
 		Tag: "bot-" + b.ID, SuppressAndroidBrowserIfSSE: true}); perr != nil {
 		log.Printf("bot %s: push: %v", b.ID, perr)
 	}

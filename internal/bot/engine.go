@@ -463,6 +463,11 @@ func noticeTitle(botName, title string) string {
 // notify policy or quiet hours hold it back, and returns the push to send after commit. It links
 // to thread, or to the bot's page for its main chat.
 func noticeTx(ctx context.Context, tx pgx.Tx, b Bot, thread, kind, title, body, urgency string, now time.Time) (*pending, error) {
+	return noticeMessageTx(ctx, tx, b, thread, 0, kind, title, body, urgency, now)
+}
+
+// noticeMessageTx is noticeTx linking directly to msgID (when > 0) inside thread.
+func noticeMessageTx(ctx context.Context, tx pgx.Tx, b Bot, thread string, msgID int64, kind, title, body, urgency string, now time.Time) (*pending, error) {
 	var quiet QuietHours
 	_ = json.Unmarshal(b.QuietHours, &quiet)
 	if !passes(b.NotifyPolicy, urgency) || urgency != UrgencyUrgent && quiet.quiet(now) {
@@ -470,13 +475,25 @@ func noticeTx(ctx context.Context, tx pgx.Tx, b Bot, thread, kind, title, body, 
 	}
 	title = clipText(noticeTitle(b.Name, title), maxNoticeTitle)
 	body = clipText(webpush.PlainText(body), maxNoticeBodyRune)
-	url := threadURL(b, thread)
+	url := messageURL(b, thread, msgID)
 	if _, err := webpush.RecordEvent(ctx, tx, b.Account, webpush.NotificationEvent{Kind: kind, ConversationID: "bot-" + b.ID,
 		ConversationTitle: b.Name, Title: title, Body: body, URL: url, Tag: "bot-" + b.ID, Urgency: urgency, CreatedAt: now}); err != nil {
 		return nil, err
 	}
 	return &pending{account: b.Account, msg: webpush.Message{Title: title, Body: body, URL: url, Tag: "bot-" + b.ID,
 		SuppressAndroidBrowserIfSSE: true}}, nil
+}
+
+func turnMessageIDTx(ctx context.Context, tx pgx.Tx, turnID string) int64 {
+	if turnID == "" {
+		return 0
+	}
+	var id int64
+	_ = tx.QueryRow(ctx, `SELECT coalesce(
+		(SELECT id FROM bot_messages WHERE turn_id = $1 AND role = 'bot' ORDER BY id DESC LIMIT 1),
+		(SELECT coalesce(trigger_message_id, 0) FROM bot_turns WHERE id = $1),
+		0)`, turnID).Scan(&id)
+	return id
 }
 
 func clipText(s string, n int) string {
@@ -488,8 +505,13 @@ func clipText(s string, n int) string {
 }
 
 // turnNoticeTx is noticeTx for a notice of turn turnID, which sends at most notifyLimitPerRun: it
-// counts this one, or sends nothing once the turn has sent its own.
+// counts this one, or sends nothing once the turn has sent its own. It links to the turn's latest
+// bot message (or trigger message if none was posted).
 func turnNoticeTx(ctx context.Context, tx pgx.Tx, b Bot, turnID, thread, kind, title, body string, now time.Time) (*pending, error) {
+	return turnNoticeMessageTx(ctx, tx, b, turnID, thread, 0, kind, title, body, now)
+}
+
+func turnNoticeMessageTx(ctx context.Context, tx pgx.Tx, b Bot, turnID, thread string, msgID int64, kind, title, body string, now time.Time) (*pending, error) {
 	var sent int
 	if err := tx.QueryRow(ctx, `SELECT notify_count FROM bot_turns WHERE id = $1`, turnID).Scan(&sent); err != nil {
 		return nil, err
@@ -497,7 +519,10 @@ func turnNoticeTx(ctx context.Context, tx pgx.Tx, b Bot, turnID, thread, kind, t
 	if sent >= notifyLimitPerRun {
 		return nil, nil
 	}
-	p, err := noticeTx(ctx, tx, b, thread, kind, title, body, UrgencyNormal, now)
+	if msgID == 0 {
+		msgID = turnMessageIDTx(ctx, tx, turnID)
+	}
+	p, err := noticeMessageTx(ctx, tx, b, thread, msgID, kind, title, body, UrgencyNormal, now)
 	if err != nil || p == nil {
 		return nil, err
 	}
@@ -1775,8 +1800,9 @@ func (e *Engine) settleTurn(ctx context.Context, account int64, id string) error
 					return nil, err
 				}
 				if hasOwner {
+					var replyMsgID int64
 					var body string
-					err := tx.QueryRow(ctx, `SELECT body FROM bot_messages WHERE turn_id = $1 AND role = 'bot' ORDER BY id DESC LIMIT 1`, replyTurnID).Scan(&body)
+					err := tx.QueryRow(ctx, `SELECT id, body FROM bot_messages WHERE turn_id = $1 AND role = 'bot' ORDER BY id DESC LIMIT 1`, replyTurnID).Scan(&replyMsgID, &body)
 					if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 						return nil, err
 					}
@@ -1791,7 +1817,7 @@ func (e *Engine) settleTurn(ctx context.Context, account int64, id string) error
 							title = b.Name + ": " + name
 						}
 					}
-					p, err := turnNoticeTx(ctx, tx, b, t.ID, t.ThreadID, kind, title, body, now)
+					p, err := turnNoticeMessageTx(ctx, tx, b, t.ID, t.ThreadID, replyMsgID, kind, title, body, now)
 					if err != nil {
 						return nil, err
 					}
