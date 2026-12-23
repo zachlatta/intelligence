@@ -120,7 +120,7 @@ func askFirstLine(s string) string {
 
 // readWaitingRuns reads the runs waiting on Zach's reply, oldest ask first, each with the start
 // of its note and the time since its latest ask (its last update when it has no ask event).
-// Bot-owned runs that are currently handled by their bot are excluded and returned in botHandledIDs.
+// Runs that wait on their bot, or on the agent that started them, are excluded and returned in botHandledIDs.
 func readWaitingRuns(ctx context.Context, p *pgxpool.Pool, now time.Time) ([]waitingRun, []string, error) {
 	rows, err := p.Query(ctx, runRowSelect+"WHERE r.status = ANY($1) ORDER BY r.created_at, r.id", []string{workflow.Waiting, workflow.ParkedSignoff})
 	if err != nil {

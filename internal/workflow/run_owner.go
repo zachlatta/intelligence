@@ -127,7 +127,7 @@ func EvaluateRunWaitTarget(ctx context.Context, q RunWaitQuerier, runID string, 
 	return t, err
 }
 
-// alertAskTx tells Zach that run r waits for his answer to note, and records that it did.
+// alertAskTx tells Zach that run r waits for an answer to note, and records that it did.
 func (e *Engine) alertAskTx(ctx context.Context, tx pgx.Tx, r run, note string) error {
 	var summary string
 	if err := tx.QueryRow(ctx, `UPDATE workflow_runs SET ask_alerted_at = $2 WHERE id = $1 RETURNING task_summary`, r.ID, e.Now()).Scan(&summary); err != nil {

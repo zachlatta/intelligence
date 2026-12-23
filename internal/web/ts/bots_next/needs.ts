@@ -6,9 +6,8 @@ import { sqlLiteral } from "../bots/logic";
 import type { OutMessage } from "./chatstate";
 
 /** Need is one row: the server's, or a message this browser did not get to send. */
-export interface Need extends Omit<NeedsYouRow, "revision"> {
+export interface Need extends NeedsYouRow {
   key: string;
-  revision: number;
   lostFiles: boolean; // unsent, and its files are gone: it is sent again from its chat
 }
 

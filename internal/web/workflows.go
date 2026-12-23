@@ -1297,7 +1297,7 @@ func workflowsPage(cfg Config, v viewer) http.HandlerFunc {
 			return
 		}
 		// Attention banners must not depend on the list's filter, search or pagination.
-		// Bot-owned waiting runs currently handled by their bot are excluded from Needs you and
+		// Runs that wait on their bot, or on the agent that started them, are excluded from Needs you and
 		// from the Needs you tab count and list.
 		waitingRuns, botHandledWaiting, err := readWaitingRuns(ctx, v.pool, cfg.Now())
 		if err != nil {
