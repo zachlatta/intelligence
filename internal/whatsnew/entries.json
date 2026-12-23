@@ -1,5 +1,13 @@
 [
   {
+    "id": "bots-short-answers-your-time",
+    "released": "2026-12-23",
+    "title": "Bots write shorter, answer first, and use your time zone",
+    "summary": "In Bots (/bots), a bot's reply now starts with the answer, then asks at most one thing, in plain words and with less background. Times are in the zone you are in now, which your phone or browser sends with each message, so they follow you when you travel. A time about your home or its guests shows the home's zone first, then yours. A message a bot drafts for someone else gives only the time where they or the place are. There is nothing to set up.",
+    "media": "bots-short-answers-your-time.png",
+    "mediaAlt": "A bot's chat on a local instance with throwaway data: asked when Saturday's guests get in, Maple answers They check in at 3:00 PM EST (9:00 PM CET), asks whether to send the parking note, and says the spare key is still missing; asked about a call, it answers tomorrow at 10:30 AM CET."
+  },
+  {
     "id": "bots-needs-you",
     "released": "2026-12-23",
     "title": "Bots: everything that needs you, in one list",

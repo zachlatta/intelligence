@@ -5506,7 +5506,8 @@ turn settling asks for the next as soon as it is due:
   longer than they were before that section (`TestSharedRulesDoNotGrow`): add a rule by cutting another.
   Every turn, a continuing one too, starts with the time where the owner is, by its zone's name: the zone
   their phone or browser last reported when they sent a bot a message (`owner_time_zones`). When the home
-  zone's clock (`NOTIFY_TIME_ZONE`) differs, its time is beside it, for the home and its guests, and an example shows how to write both. With no
+  zone's clock (`NOTIFY_TIME_ZONE`) differs, its time is beside it, for the home and its guests, and an example shows how to write both
+  to the owner (a message for someone else gives only the time where they or the place are; commands, schedules and files keep their format). With no
   zone known, neither is given. Both are in the turn, not in the rules that `prompt_rules_hash` covers, and
   routines keep the zones of their own schedules. A chat
   turn's whole prompt (what a new agent gets: a first turn, a restart, a model switch, a host move
