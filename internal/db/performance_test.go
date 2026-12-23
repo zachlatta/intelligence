@@ -243,3 +243,50 @@ func TestRecordedViewsMatchTheirJSONDefinitions(t *testing.T) {
 		}
 	}
 }
+
+// Naming who wrote a message looks its turn, its token and its bot up by index, as an account's role.
+// Under row-level security a condition with a regex in it (substring is not leakproof) cannot use
+// one: bot_message_senders then read all of bot_turns for each message, which gets slower as turns
+// add up. The database's owner has no policies to keep, so only a role that has them shows it.
+func TestMessageSendersAreLookedUpByIndex(t *testing.T) {
+	t.Parallel()
+	d := dbtest.New(t)
+	_, ann, _ := twoAccounts(t, d)
+	if _, err := d.Owner.Exec(ctx, `
+		INSERT INTO bots (account_id, slug, name, provider, model, bg_provider, bg_model) SELECT 1, 'bot-' || n, 'Bot ' || n, 'claude', 'opus', 'claude', 'haiku' FROM generate_series(1, 5) n;
+		INSERT INTO bot_threads (account_id, bot_id, is_default) SELECT 1, id, true FROM bots;
+		INSERT INTO bot_turns (account_id, bot_id, thread_id, kind) SELECT 1, bot_id, id, 'message' FROM bot_threads, generate_series(1, 1000);
+		INSERT INTO agent_approval_tokens (account_id, requested_host, requested_scope, requested_actions, requested_ttl_seconds, claim_hash, request_expires_at, bot_id)
+			SELECT 1, 'ann-host', 'all', '{input}', 3600, b.slug || '-' || n, now(), b.id FROM bots b, generate_series(1, 400) n;
+		INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body)
+			SELECT 1, th.bot_id, th.id, 'user', 'bot', x.author, 'hi' FROM bot_threads th CROSS JOIN LATERAL (
+				(SELECT 'turn:' || id AS author FROM bot_turns LIMIT 70) UNION ALL (SELECT 'bot:bot-1:turn:' || id FROM bot_turns LIMIT 70)
+				UNION ALL (SELECT 'agent-token:' || id FROM agent_approval_tokens LIMIT 70)) x;
+		ANALYZE`); err != nil {
+		t.Fatal(err)
+	}
+	var bypass bool
+	if err := ann.QueryRow(ctx, `SELECT rolsuper OR rolbypassrls OR pg_has_role(current_user, (SELECT relowner FROM pg_class WHERE oid = 'bot_turns'::regclass), 'MEMBER')
+		FROM pg_roles WHERE rolname = current_user`).Scan(&bypass); err != nil || bypass {
+		t.Fatalf("the role skips row-level security (%v)", err)
+	}
+	for name, q := range map[string]string{
+		"a thread's newest 100 messages": `SELECT m.id, s.sender FROM (SELECT * FROM bot_messages WHERE thread_id = (SELECT min(id::text)::uuid FROM bot_threads) ORDER BY id DESC LIMIT 100) m
+			JOIN bot_message_senders s ON s.message_id = m.id ORDER BY m.id`,
+		"bot_status": `SELECT * FROM bot_status`,
+	} {
+		plan := strings.Join(strings1(t, ann, "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) "+q), "\n")
+		for _, table := range []string{"bot_turns", "agent_approval_tokens"} {
+			// a filter that computes the id from the message's author, on every row of the table
+			if regexp.MustCompile(`Scan[^\n]* on ` + table + `\b[^\n]*\n\s+Filter: [^\n]*substring`).MatchString(plan) {
+				t.Errorf("%s: all of %s is read for each message:\n%s", name, table, plan)
+			}
+			if !strings.Contains(plan, "Index Scan using "+table+"_pkey on "+table) {
+				t.Errorf("%s: %s is not looked up by its id:\n%s", name, table, plan)
+			}
+			if name != "bot_status" && strings.Contains(plan, "Seq Scan on "+table) { // bot_status counts a bot's turns too
+				t.Errorf("%s: all of %s is read:\n%s", name, table, plan)
+			}
+		}
+	}
+}

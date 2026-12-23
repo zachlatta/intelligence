@@ -1,6 +1,10 @@
 -- A message sent with a bot's token is from that bot, by the name it has now: its agent's title is
--- what the agent last worked on. The title still names an agent that has no bot. The view is
--- otherwise as 20261222T2210 made it.
+-- what the agent last worked on. The title still names an agent that has no bot.
+--
+-- Each lookup takes its id or slug out of the author first, in a subquery that OFFSET 0 keeps apart,
+-- and then finds it by index. Compared with a regex straight away, as 20261222T2210 did, an account's
+-- role read the whole table for each message: row-level security must come before substring, which is
+-- not leakproof. The view is otherwise as that made it.
 CREATE OR REPLACE VIEW bot_message_senders WITH (security_invoker = true) AS
 SELECT m.id AS message_id,
        m.account_id,
@@ -12,16 +16,18 @@ SELECT m.id AS message_id,
            WHEN m.role = 'system' THEN 'System'
            WHEN m.role = 'bot' THEN (SELECT o.name FROM bots o WHERE o.id = m.bot_id)
            ELSE coalesce(
-               (SELECT s.name FROM bot_turns t JOIN bots s ON s.id = t.bot_id
-                WHERE t.id = substring(m.author FROM '^(?:bot:[^:]*:)?turn:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$')::uuid),
-               (SELECT s.name FROM bots s
-                WHERE s.account_id = m.account_id AND s.slug = substring(m.author FROM '^bot:([^:]+)')
+               (SELECT s.name
+                FROM (SELECT substring(m.author FROM '^(?:bot:[^:]*:)?turn:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$')::uuid AS id OFFSET 0) x
+                JOIN bot_turns t ON t.id = x.id JOIN bots s ON s.id = t.bot_id),
+               (SELECT s.name
+                FROM (SELECT substring(m.author FROM '^bot:([^:]+)') AS slug OFFSET 0) x
+                JOIN bots s ON s.account_id = m.account_id AND s.slug = x.slug
                 ORDER BY s.deleted_at DESC NULLS FIRST LIMIT 1),
                (SELECT coalesce(s.name, nullif(btrim(a.title), ''))
-                FROM agent_approval_tokens k
+                FROM (SELECT substring(m.author FROM '^agent-token:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$')::uuid AS id OFFSET 0) x
+                JOIN agent_approval_tokens k ON k.id = x.id
                 LEFT JOIN agents a ON a.host = k.requested_host AND a.id = k.requested_agent_id
-                LEFT JOIN bots s ON s.id = k.bot_id
-                WHERE k.id = substring(m.author FROM '^agent-token:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$')::uuid),
+                LEFT JOIN bots s ON s.id = k.bot_id),
                CASE m.origin_class WHEN 'external_untrusted' THEN 'An agent' WHEN 'bot' THEN 'Another bot' WHEN 'routine' THEN 'A routine' ELSE 'System' END)
        END AS sender
 FROM bot_messages m;
