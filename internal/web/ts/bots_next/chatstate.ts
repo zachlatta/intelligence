@@ -354,15 +354,20 @@ export function chatItems(t: ThreadState, outbox: OutMessage[]): ChatItem[] {
     return n ? `turn-${turn}-n${n}` : `turn-${turn}`;
   };
   const arrived = new Set<string>();
+  // the message that says its turn failed or could not start: the owner's last one in it, which no
+  // fold hides, else its last one
   const lastOfTurn = new Map<string, number>();
-  const asked = new Map<string, number>(); // each turn's last message to the bot
+  const asked = new Map<string, number>(); // the same, of the messages to the bot
+  const owners = new Set<string>(); // turns with a message of the owner's
   const askers = new Map<string, BotStreamMessage[]>();
   for (const m of ordered) {
     if (m.clientMessageId) arrived.add(m.clientMessageId);
     if (!m.turnId) continue;
-    lastOfTurn.set(m.turnId, m.id);
+    if (m.fromOwner) owners.add(m.turnId);
+    const says = m.fromOwner || !owners.has(m.turnId);
+    if (says) lastOfTurn.set(m.turnId, m.id);
     if (m.role !== "user") continue;
-    asked.set(m.turnId, m.id);
+    if (says) asked.set(m.turnId, m.id);
     askers.set(m.turnId, [...(askers.get(m.turnId) ?? []), m]);
   }
   const replied = new Set(t.messages.filter((m) => m.role !== "user" && m.turnId).map((m) => m.turnId));

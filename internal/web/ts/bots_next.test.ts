@@ -272,6 +272,18 @@ describe("a thread's state", () => {
       expect(keys(t)[0]).toBe("fold:fold-5");
     });
 
+    test("never hides that the owner was not answered, also when a bot wrote to the same turn after them", () => {
+      const mixed = (over: Partial<BotStreamMessage>) => all([{ ...own(1), turnId: "a" }, ask(2, "a"), ask(3, "b"), answer(4, "b")].map((m, i) => (i ? m : { ...m, ...over })), [turn("a", "failed", { messageIds: [1, 2], canRetry: true })]);
+      expect(keys(mixed({}))).toEqual(["message:m-1", "failed:failed-a", "fold:fold-2"]);
+      const start = { turnId: "a", kind: "message", reason: "no model was available", canRetry: true, createdAt: at(2) } as BotStreamStart;
+      const t = { ...mixed({}), starts: [start] };
+      expect(chatItems(t, []).map((i) => [i.key, i.kind === "message" && i.start?.turnId])).toEqual([["m-1", "a"], ["fold-2", false]]);
+      // a turn with nothing of the owner's folds with its messages
+      const bots = all([ask(1, "a"), ask(2, "a")], [turn("a", "failed", { messageIds: [1, 2] })]);
+      expect(folds(bots).map((f) => f.kind === "fold" && f.failed)).toEqual([1]);
+      expect(folds({ ...bots, starts: [start] }).map((f) => f.kind === "fold" && f.failed)).toEqual([1]);
+    });
+
     test("one that is open stays open as it grows, and when a message that waited joins it", () => {
       const open = (t: ThreadState, ids: number[]) => folds(t).map((f) => f.kind === "fold" && isOpen(f, new Set(ids)));
       let t = all([ask(1, "a"), answer(2, "a"), own(3), ask(4, "b")], [turn("b", "running", { messageIds: [4], startedAt: at(4) })]);

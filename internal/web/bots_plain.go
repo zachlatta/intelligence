@@ -17,9 +17,12 @@ const botWordsRunes = 160
 
 var (
 	// an id, with the quotes or brackets around it, and what names it before
-	botIDsRe   = regexp.MustCompile("(?i)(\\b(?:runs?|commits?|sessions?|agents?|tasks?|messages?|turns?|builds?|goals?|routines?|proposals?|tokens?|ids?)\\s+)?([(\\[]?`*)((?:[0-9a-z_./]+-)*[0-9a-z_./]+)(`*[)\\]]?)")
-	botUUIDRe  = regexp.MustCompile("(?i)^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
-	botHexRe   = regexp.MustCompile("(?i)^[0-9a-f]{7,}$")
+	botIDsRe  = regexp.MustCompile("(?i)(\\b(?:runs?|commits?|sessions?|agents?|tasks?|messages?|turns?|builds?|goals?|routines?|proposals?|tokens?|ids?)\\s+)?([(\\[]?`*)((?:[0-9a-z_./]+-)*[0-9a-z_./]+)(`*[)\\]]?)")
+	botUUIDRe = regexp.MustCompile("(?i)^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
+	botHexRe  = regexp.MustCompile("(?i)^[0-9a-f]{7,}$")
+	// an id that says what it is of: "wks_1a2b3c4d5e6f", "agent-1a2b3c4d" (a machine's name is neither)
+	botTypedRe = regexp.MustCompile(`(?i)^(?:[a-z]+_)+([0-9a-z]{8,})$`)
+	botOfRe    = regexp.MustCompile(`(?i)^(?:run|commit|session|agent|task|message|turn|build|goal|routine|proposal|token|thread|workspace|request)-(.+)$`)
 	botSpanRe  = regexp.MustCompile("`[^`]*`")
 	botCodeRe  = regexp.MustCompile(`[\s$|<>{]`)
 	botJSONRe  = regexp.MustCompile(`[{\[]\s*"|"\s*:\s*["{\[0-9]`)
@@ -53,8 +56,15 @@ func botReadableLines(s string) []string {
 	return out
 }
 
-// botIsID reports whether a word is an id: a UUID, a commit or the start of either, or a long number.
+// botIsID reports whether a word is an id: a UUID, a commit or the start of either, a long number, or
+// one with what it is of before it.
 func botIsID(w string) bool {
+	if m := botOfRe.FindStringSubmatch(w); m != nil {
+		w = m[1]
+	}
+	if m := botTypedRe.FindStringSubmatch(w); m != nil {
+		return strings.ContainsAny(m[1], "0123456789")
+	}
 	return botUUIDRe.MatchString(w) || botHexRe.MatchString(w) && (len(w) >= 8 || strings.ContainsAny(w, "abcdefABCDEF")) && strings.ContainsAny(w, "0123456789")
 }
 
