@@ -6022,7 +6022,7 @@ owner in a `USER.md`; one a bot has stays its own.
 
 A bot with `legacy_prompt` (`legacyPrompt`, **Use legacy
 prompt** in its Settings; true for each bot made before the setting came, false for a new one) keeps the prompt from before it: nothing
-of About you, its skills as bare paths, and the earlier skill rules, byte for byte
+of About you, its skills as bare paths, and the earlier skill rules and rules on replies to the owner, byte for byte
 (`TestPromptLegacyOptOutMatchesPreChangeByteForByte`). As that keeps About you from a bot, only the owner
 changes it, either way, or approves a proposal that does (`intelligence bot propose update <bot>
 --legacy-prompt`): an agent token is refused (403), also when it creates a bot or approves a proposal.
@@ -6061,7 +6061,7 @@ same bot).
 **Threads, messages and turns.** Every bot has a default thread, made with it. A posted message
 queues a `bot_turns` row (`queued`), unless its thread already has a message turn waiting to
 start, which reads every new message. A follow-up to the thread's running chat turn (a `paseo`
-turn whose agent is `running`, that has neither replied nor ended itself, with no turn queued
+turn whose agent is `running`, that has neither replied, nor had its reply sent back, nor ended itself, with no turn queued
 behind it, and the message attaches no file) joins that turn instead: it is steered into the
 turn's agent (`send_message`, `steer`, headed with the turn's id and asking for one answer to
 both), and `bot_messages.steer_command_id` records the command. Until the host delivers it
@@ -6145,6 +6145,43 @@ writes the files under the bot's directory (`.factory-scratch/attachments/<uuid>
 `/work/bot` for a container turn) before the agent gets the turn. They are not bot files: the
 workspace sync never reads them back. The bot files the turn carries make room in the host frame
 for the files, base64.
+
+**Details of a reply** (`internal/bot/details.go`). A bot ends a reply with what the owner may also want
+to know, under a line that has only the word `Details`. The chat shows what is above the line, then
+that word as one quiet line that opens the rest in place. The message is kept as it was written
+(`bot_messages.body`), so search, the transcript, SQL and any reader that does not know of details have all of it,
+with the line in it. The last such line counts, outside code, with something to read above it and under
+it; a heading, bold or quoted "Details" (in a draft, say) stays in view.
+
+- *Elsewhere there is only what is above the line*: the notice on the phone, the bot list and Needs you.
+- *The chat's HTML* has the details as one block at the end (`<div data-details>`, its first line
+  "Details": `botReplyHTML`), which the app folds (`ts/bots_next/details.ts`). An older app shows that
+  block open, as plain text, and the app shows older HTML, without the block, whole.
+- *Copying* a reply whose closed line is in the selection copies the details too. A search result whose words are not
+  all in view opens them (`&find=` in its address has the words).
+- *Only for the owner*: what a bot answers another bot, what bots and agents write to it, and the
+  owner's own messages are shown and passed on as written.
+
+**Length of a reply** (`internal/bot/reply_length.go`). A reply to the owner whose part in view (above its
+details) has more than 60 words is sent back to the bot once: `intelligence bot reply` fails (422) and says
+why, and how to use details. The second try is posted, whatever its length.
+
+- *What counts*: words in view, but for quoted lines (`>`) and blocks of code, which drafts come in. A
+  long list the owner asked for is sent back once, and posted when the bot sends it again as it is.
+- *No reply is lost, or waits for more than that one try*: the first is kept in `bot_turns.held_reply`
+  (`reply_held_at` says when it was sent back). It is posted when the turn ends, however it does, with no
+  second try (the trigger `bot_turn_post_held_reply`, so whichever server ends it), or after two minutes. Until
+  then a new message gets a turn of its own, and what the owner says in the main chat is told to the next one.
+- *Only for the owner*: the first reply of a turn with a message of theirs. Not a reply to another bot,
+  a routine's, one in a topic of Channels, or one in the background to the owner's words passed on. Nor any reply of a bot with
+  `legacy_prompt`, whose prompt does not say how to be short: once that is off, both hold for it.
+- *A final answer* that does not go through that command cannot be sent back without another turn, so it is
+  posted as it is. One that follows a reply that was sent back is not posted: that reply is.
+- *To turn it off*: `BOT_REPLY_LENGTH_CHECK=off`, and restart the server. What was sent back by then is still posted.
+  How often it sends one back, and what the second try took: `SELECT date(t.reply_held_at) AS day, count(*),
+  percentile_cont(0.5) WITHIN GROUP (ORDER BY m.created_at - t.reply_held_at) AS median_wait FROM bot_turns t
+  JOIN LATERAL (SELECT min(created_at) AS created_at FROM bot_messages WHERE turn_id = t.id AND role = 'bot') m
+  ON true WHERE t.reply_held_at IS NOT NULL GROUP BY 1 ORDER BY 1`.
 
 **The main chat** (`bots.owner_main`, `internal/bot/sides.go`, `owner_posts.go`, `returns.go`,
 `main_words.go`). A bot's main chat can be only its owner and the bot. The switch is per bot and off
@@ -6499,12 +6536,12 @@ turn settling asks for the next as soon as it is due:
   briefing, review and quick or urgent steps in its own turn, and verifying the brief's proof of
   done before reporting done). **Writing to the owner** covers only what the owner reads (briefs, notes,
   messages to bots and guest or business messages keep their own rules, and a style in the bot's own files
-  wins): the answer first, then one ask at most, never at the end; under 60 words for a simple question and about 80
-  for the rest, longer only for a draft, a list or what must be said (its mistakes, what is unsafe or broken, what
-  waits on the owner); plain words, full links, times in the owner's zone, and that a goal's answer, or a decision on
+  wins): the answer first, then one ask at most, in at most 60 words, and the rest as the reply's details (above),
+  with no limit for a draft to approve or a list the owner asked for. Its mistakes, who can wrongly get in or is locked out, what is
+  unsafe or broken and any question are never only in the details; what was checked, timing, small risks and what is unconfirmed go there. Plain words, full links, times in the owner's zone, and that a goal's answer, or a decision on
   the bot's own proposal or session request, wakes it by itself (Askers hear the decision, below), so it never asks for a
   "Done" (other approvals it checks itself). These shared rules are no
-  longer than they were before that section (`TestSharedRulesDoNotGrow`): add a rule by cutting another.
+  longer than they were before replies had details (`TestSharedRulesDoNotGrow`): add a rule by cutting another.
   Every turn, a continuing one too, starts with the time where the owner is, by its zone's name: the zone
   their phone or browser last reported when they sent a bot a message (`owner_time_zones`). When the home
   zone's clock (`NOTIFY_TIME_ZONE`) differs, its time is beside it, for the home and its guests, and an example shows how to write both
@@ -6578,7 +6615,7 @@ turn settling asks for the next as soon as it is due:
   version (`ownEdit`): a copy made from the save replaces it; else they are put together line by
   line, where the folder's wins only on lines it changed itself, a line both added is there once,
   and what cannot be told apart is a conflict as above. A turn with a message from the owner that
-  replied notifies the owner (`bot_reply`, plain text, bot name first; conversation `bot-<id>`,
+  replied notifies the owner (`bot_reply`, plain text without the reply's details, bot name first; conversation `bot-<id>`,
   link `/bots/<slug>?message=<id>`), as `notify_policy` and `quiet_hours` allow; a routine's posted reply is
   marked unread without alerting the phone, and turns with no owner message (delegated chats,
   intermediate goal rounds) send no reply notice and do not count as unread unless the bot calls
@@ -6744,7 +6781,7 @@ A bot route's `{id}` is the bot's id or slug; another account's bot is 404.
 | `POST /api/bots/{id}/alert-keys` `{"deviceName", "ttlDays"? or "expiresAt"?}` | owner only | 201 the device alert key, its `key` shown this once (90 days when neither is given, at most 365; Device alert keys, above) |
 | `POST /api/bots/{id}/alert-keys/{keyId}/revoke` `{}` | owner only | 200 `{"id", "revoked"}`; 404 when the bot has no such live key |
 | `POST /api/bot-alerts` `{"id", "title", "body"?, "urgency"}` | a device alert key (`ibak_`) only | 201 the alert recorded for the key's bot, 200 when `id` was sent before, 409 when the bot's notify policy or quiet hours hold it back, 429 with `Retry-After` past the key's limits (Device alert keys, above) |
-| `POST /api/bot-turns/{id}/reply` `{"text", "ack"?}` | the turn's host | post the bot's reply to the turn's thread (`replied`, outcome `replied`); with `"ack": true`, posts a short word of what it is checking, before the answer (`bot_messages.ack`), and leaves `replied` false: the owner's follow-ups still steer into the turn, its final answer is still posted and notified, and failing after it is failing to answer |
+| `POST /api/bot-turns/{id}/reply` `{"text", "ack"?}` | the turn's host | 201 post the bot's reply to the turn's thread (`replied`, outcome `replied`); 422, once a turn, when it is too long for the owner (Length of a reply, above); with `"ack": true`, posts a short word of what it is checking, before the answer (`bot_messages.ack`), and leaves `replied` false: the owner's follow-ups still steer into the turn, its final answer is still posted and notified, and failing after it is failing to answer |
 | `POST /api/bot-turns/{id}/delegate` `{"to", "text", "noAnswer"?, "urgent"?}` | the turn's host (primary bot only) | 201 delegate a task from the primary bot's active turn to another live bot (`origin_class = 'bot'`, at most 5 per turn; 403 for what another bot asked of it, and past 5 requests in one chain of requests and answers) |
 | `POST /api/bot-turns/{id}/advise` `{"id", "revision", "verdict", "reason"}` or `{"id", "revision", "withdraw": true}` | the turn's host (primary bot only) | 200 the primary bot's one-line advice on an open proposal or permission (`workflow_prefills`, `source = 'primary_bot'`), recorded, replaced or withdrawn; 403 on its own request, 409 when it is closed or at another revision |
 | `GET /api/bots/mcp/resource` (`?server=&uri=`) | owner | standard MCP `resources/read` proxy for Bot Chat MCP Apps (`ui://intelligence/review` in-process, or `ui://...` from PDW MCP under an opaque-origin CSP `sandbox allow-scripts allow-forms; img-src data:`) |
@@ -6879,7 +6916,7 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   own chat, if it is still there. An approved token's agent has 20 seconds to claim it by itself
   (`--wait` does) before it is told to. A bot or agent that decided its own
   proposal is not told; a withdrawal and an ask that expired tell no one.
-- `/bots/{slug}` (`?thread=`, `?message=` to open the chat at one message, and a workspace tab's name after `#`, as in `#memory`; an archived bot
+- `/bots/{slug}` (`?thread=`, `?message=` to open the chat at one message, with `&find=` the words a search found it by, and a workspace tab's name after `#`, as in `#memory`; an archived bot
   by its id, read-only): the chat beside the roster
   (on a phone, the whole screen, with a back arrow to `/bots`). One slim header row names the bot,
   with a ▾ menu of its threads (the 100 last active and the one shown;
@@ -6895,7 +6932,8 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   sideways inside themselves, with a shade at the edge that has more), yours sit in a tinted bubble
   on the right, what another bot or an agent wrote to the bot is on the left under its sender's name,
   and each has a quiet line
-  under it with its time and, once its turn's agent is known, a Transcript link. A reply from a backup
+  under it with its time and, once its turn's agent is known, a Transcript link. A reply's details are
+  closed under one line, Details (Details of a reply, above). A reply from a backup
   model has one more ("Answered by the backup model X: Y could not run."). While a turn
   runs, its reply appears at the foot of the chat as its agent writes it, only its changed blocks
   redrawn, under one line of what it is doing and for how long: its agent's last words on the way,
@@ -7157,7 +7195,8 @@ writes there or it is resolved; a message in a bot's chat never answers it. With
 (each topic with its newest message, unread count, and the bots waiting or at work in it),
 `comms_channel_status`, `comms_messages`, `comms_message_refs`, `comms_reactions`, `comms_reads`. From a
 turn, `intelligence bot comms channels|topics|read|post|react|resolve` (Who may change what, above, has
-the routes).
+the routes). The `--text` of `post`, and of `intelligence bot reply`, may start with a mention: it is read
+as `@<file>` only when a file has that whole name.
 
 **Agent sessions** (`internal/workflow/bot_agent_sessions.go`, `internal/web/bot_agent_sessions.go`).
 A bot manages workflow runs itself with an agent session: an agent approval token (Agent approval
@@ -8925,6 +8964,9 @@ Server:
 - `WORKFLOW_CONTAINER_RUNTIME`: optional (V2); `on` lets a workflow with `"runtime": "v2"` start
   runs, each in its own run container placed by the pool scheduler (V2 workflow runs); unset or
   `off`, such a run is refused (400) and V1 is untouched. Anything else stops the server.
+- `BOT_REPLY_LENGTH_CHECK`: optional; `off` posts every reply of a bot at once. Unset or `on`, one whose part
+  in view is too long for the owner is sent back to the bot once (Length of a reply, above). Anything else
+  stops the server.
 - `HOST_MONITORING_ORDER`: optional; comma-separated host names to list first on Host monitoring
   (`/resources`), in that order (for example `host-a,host-b,host-c`). Remaining hosts follow by
   name. Unset, all hosts are listed by name.

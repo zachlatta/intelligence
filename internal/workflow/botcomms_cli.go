@@ -6,10 +6,35 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
+	"os"
+	"regexp"
 	"strconv"
 	"strings"
 )
+
+// mentionStartRe is a text that starts with a mention: @ or @_ and a word a slug could be (bot.go's slugRe,
+// in any case), then white space, or punctuation with white space or the end after it. A slash is a path's.
+var mentionStartRe = regexp.MustCompile(`^@_?[A-Za-z0-9][A-Za-z0-9-]{0,47}(?:[\s\p{Z}]|[^\P{P}/\\]+(?:[\s\p{Z}]|$))`)
+
+// postTextFlag is readTextFlag for the --text of what a bot posts, which often starts with a mention: when
+// no file has the whole rest of raw as its name, such a text is sent as it is, however long. The server
+// knows whom it names.
+func postTextFlag(raw string, stdin io.Reader, stdinUsed *bool) (string, error) {
+	if path, ok := strings.CutPrefix(raw, "@"); ok {
+		// any error will do: a long message is no "not found" but "file name too long"
+		if st, err := os.Stat(path); (err != nil || st.IsDir()) && mentionStartRe.MatchString(strings.TrimSpace(raw)) {
+			return raw, nil
+		}
+	}
+	text, err := readTextFlag("--text", raw, stdin, stdinUsed)
+	var unread *fs.PathError
+	if errors.As(err, &unread) {
+		err = fmt.Errorf("%w; to post text that starts with @, use --text - and standard input", err)
+	}
+	return text, err
+}
 
 // commsRef is s (kind:id, or page:<slug>/pages/<file>.md) as the server takes a reference.
 func commsRef(s string) (map[string]string, error) {
@@ -96,7 +121,7 @@ func botCommsCLI(c agentTokenClient, cmd string, args []string, inContainer bool
 		}
 		return post("/comms/read", map[string]string{"topic": pos[0]})
 	case "post":
-		body, err := readTextFlag("--text", *text, stdin, &stdinUsed)
+		body, err := postTextFlag(*text, stdin, &stdinUsed)
 		if err != nil || strings.TrimSpace(body) == "" || strings.TrimSpace(*topic) == "" {
 			return usage(errors.Join(errors.New("comms post needs --topic <title or id> and --text <text>|@<file>|-"), err))
 		}

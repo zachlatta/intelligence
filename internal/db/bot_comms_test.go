@@ -57,7 +57,7 @@ func TestChannelsMigrationChangesNothingForABotAtWork(t *testing.T) {
 	exec(`INSERT INTO bot_turns (account_id, bot_id, thread_id, kind, start_retry_at) SELECT 1, bot_id, id, 'message', '2026-12-24 09:00+00' FROM bot_threads`)
 	exec(`INSERT INTO bot_goals (account_id, bot_id, thread_id, title, objective, status, blocked_reason, created_by) SELECT 1, bot_id, id, 'Plan', 'Plan it', 'needs_input', 'Which?', 'owner' FROM bot_threads`)
 	status := `SELECT (to_jsonb(s) - 'allow_emergency_notices')::text FROM bot_status s`
-	turns := `SELECT string_agg((to_jsonb(t) - '{topic_id,topic_due_at,emergency_notified}'::text[])::text, E'\n' ORDER BY created_at, id) FROM bot_turns t`
+	turns := `SELECT string_agg((to_jsonb(t) - '{topic_id,topic_due_at,emergency_notified,held_reply,reply_held_at}'::text[])::text, E'\n' ORDER BY created_at, id) FROM bot_turns t`
 	// without the columns that this migration, the posts and the bot proposal groups after it add at the end
 	needs := `SELECT string_agg((to_jsonb(n) - '{link,post_id,post_bot_id,post_bot_name,post_title,post_body,asker_kind,asker_verified,asker_run_id,asker_host,asker_claimed,reason,operation,group_key,group_count,group_ids,post_request_id}'::text[])::text, E'\n' ORDER BY id) FROM needs_you n`
 	was := map[string]string{status: one(status), turns: one(turns), needs: one(needs)}

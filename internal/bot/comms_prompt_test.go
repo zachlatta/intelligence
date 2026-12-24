@@ -54,27 +54,26 @@ func promptCases() map[string]PromptInput {
 }
 
 // promptsBeforeChannels are the SHA-256 of each case's system and turn prompts, recorded by this test on
-// a server without Channels, never on this one: main at 6f6c9556 with About you (owner_profile.go) added. legacy_prompt's is
-// still that of main at 5b506024.
-// Three were recorded again for words that have nothing to do with Channels: who may delegate ("primary"), and a decision that
-// names its request ("owner_main, background" and "goes on"). Without those words they are as they were.
+// a server without Channels, never on this one: main at 6f6c9556 with About you (owner_profile.go) and the rules on
+// replies to the owner (ownerReplyRules, and bot notify's --reason) added. legacy_prompt has none of those, and its
+// hash is still that of main at 5b506024.
 var promptsBeforeChannels = map[string]string{
-	"chat":                        "578e995487412863a56cd3d45ee3ae96364905adf2700d90a12c2d85461317c8",
-	"container":                   "33b0e30ff6692499064a8640abc17512fca6c0dfd93c1faef149f3341e1254bd",
-	"heartbeat":                   "ca40aab98ecbf8cfa947db16fb51fe49ddf1ceb0c269a10f72c97849b0003ffe",
-	"lanes":                       "d2004d3fd4269b4eb21ba24b8a52aef28af52094a6a4823b61ebc5df60873790",
-	"primary":                     "9a9bbe74f2ad56651738ac48e74472242817b4012dc1509b55feb08a03415ac3",
-	"routine":                     "b0cee085fefc8a1bcdb637868ed1c5d260f562a4984456cf8749cd2af2ea2199",
+	"chat":                        "726495e4c661b971e5d6b5166d48a05511dd1c8981d06ae065e980c9de8a39b1",
+	"container":                   "8bfd6777a2e13b7ce0e5a2624907f69292eaac7fb21e1013ca0ce914af6772c3",
+	"heartbeat":                   "eb38c23595b0143754ddf8e56c3bd88486d9b22005d1594d8fb9dfaf157c3304",
+	"lanes":                       "de7b331f2290795582b55b5efe99b44c04c3d28926320cc4ec29fe1312e4acbe",
+	"primary":                     "18d3b92d5a3ac1c492357449eff651583cec5d86933ab90047ab5c0d82d02a01",
+	"routine":                     "4c9e73ed9c8253e73c14027474471f07432b11658d262a04d99c3da10f5d0204",
 	"legacy_prompt":               "38d82e982dda6706af2e5810bdfce8eaa707e2ff87df8672e4af5c3f10a0111a",
-	"owner_rules":                 "5c13b77b564c623e0ad6a374eb3c97ed847337a70ce943f360b9f01492ff718f",
-	"owner_main, container":       "ec6c1b6df6234807994f3907b98cec9ec69c30ae00af5174e44d2d2f9230bd77",
-	"owner_main, just turned off": "83ba28bcaa58b2cc08a1d29ec878f505fc767fb209fc02decdad0c7f168ab219",
-	"broken lines":                "525b257a7a0f453ac8ca48a9f1656befb24f20bed3860afea302c5cb725c1865",
-	"owner_main, background":      "30eda6ca009d4257185a9d16b2cebffef93105708e44c35c6406763bbb94ab1d",
-	"owner_main, goes on":         "e01ca30cb7697a4054591de257648e0e33bbb2544a35e984b9770e3e4d6e9be5",
-	"owner_main, for another":     "807c3d9cc4f0e43ee97a2513bb1021545753162b5b4f1e7efc572460e6aff456",
-	"owner_main, routine":         "a0ffee4957436e1f1e4066f1dae8591e76d994f2d4b0c2b177fe98028522f7ee",
-	"owner_main, main":            "63e664763ce7cc5619fd7dd9a52f9c944b7d52a80498ffb07a9673a053377370",
+	"owner_rules":                 "a44483e29d1e692cd6190dd6fb484e114ce026e6b73e64fa72f8825d651866f0",
+	"owner_main, container":       "fd12f3f42fc0218963fc3724f3ce3d1152bff585da64d19cd9b76080f0998d5b",
+	"owner_main, just turned off": "f5e27a59b0388f709efe3c821f1a15e5843e8cdd3849aaeaabd14e637d815b2a",
+	"broken lines":                "2f4f6cb59f64481daa053676b57685440165a546c3108cd2e6fd4d2b9f2fd28d",
+	"owner_main, background":      "ea07aa7f2f5c3369cff4945577cb0caebe189ed5776d9522bd53cd49c7e6995f",
+	"owner_main, goes on":         "4a5db5a62df8c816415d1c5ef9f02ff3f5d42fa0e523c6098bf6aba9b9a9e692",
+	"owner_main, for another":     "785cff11e7cc9fbd0def3fcef062b34930576dd024fc0a032c1db09121d17f22",
+	"owner_main, routine":         "d9b1acb7ed3ed80e6a16538de755406a56695af36b28d2ee4658d5aad580ff8e",
+	"owner_main, main":            "49d5bf6d74881f3b5fbe4195df24ec0a38fbefd6635bc72b66e81cff358460a5",
 }
 
 // A bot whose topic wakes are off (every bot, until its owner turns them on) gets byte for byte the

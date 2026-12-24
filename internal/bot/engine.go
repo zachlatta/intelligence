@@ -489,13 +489,14 @@ func noticeTx(ctx context.Context, tx pgx.Tx, b Bot, thread, kind, title, body, 
 	return noticeMessageTx(ctx, tx, b, thread, 0, kind, title, body, urgency, now)
 }
 
-// noticeMessageTx is noticeTx linking directly to msgID (when > 0) inside thread.
+// noticeMessageTx is noticeTx linking directly to msgID (when > 0) inside thread. The details of what a bot
+// wrote (SplitDetails) are for the chat.
 func noticeMessageTx(ctx context.Context, tx pgx.Tx, b Bot, thread string, msgID int64, kind, title, body, urgency string, now time.Time) (*pending, error) {
 	if noticeHeldBackReason(b.NotifyPolicy, b.QuietHours, urgency, now) != "" {
 		return nil, nil
 	}
 	title = clipText(noticeTitle(b.Name, title), maxNoticeTitle)
-	body = clipText(webpush.PlainText(body), maxNoticeBodyRune)
+	body = clipText(webpush.PlainText(InView(body)), maxNoticeBodyRune)
 	url, err := noticeURLTx(ctx, tx, b, thread, msgID)
 	if err != nil {
 		return nil, err
@@ -1697,9 +1698,10 @@ func lastTurnAssistantMessage(ctx context.Context, tx pgx.Tx, t Turn) (string, e
 	return strings.TrimSpace(text), err
 }
 
-// needsAnswer: t has neither replied nor kept quiet, so its agent's final answer is still to be read.
+// needsAnswer: t has neither replied nor kept quiet, so its agent's final answer is still to be read. A reply
+// that was sent back (Held) is its answer.
 func needsAnswer(t Turn) bool {
-	return !t.Replied && t.Outcome != "no_change" && t.AgentID != ""
+	return !t.Replied && !t.Held && t.Outcome != "no_change" && t.AgentID != ""
 }
 
 // takeFinalAnswer reads the last assistant_message t's agent wrote after the turn began

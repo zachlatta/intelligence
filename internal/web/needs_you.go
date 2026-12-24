@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/zachlatta/intelligence/internal/bot"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
 
@@ -278,6 +279,9 @@ func readBotUpdateGroupsByKey(ctx context.Context, p *pgxpool.Pool, keys []strin
 // needsYouText says in one line what a row of kind asks.
 func needsYouText(kind, title, detail string) string {
 	title = needsYouPlain(title)
+	if kind == "goal" || kind == "decision" { // a bot's words to the owner: their details are in the chat
+		detail = bot.InView(detail)
+	}
 	switch kind {
 	case "goal":
 		return clipTo(strings.ReplaceAll(botQuestionText(detail), "\n", " "), needsYouRunes)

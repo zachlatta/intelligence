@@ -79,6 +79,19 @@ export class Scroller {
     this.kept = true;
   }
 
+  /** hold keeps el, in a row, where it is while what follows it opens or closes, now. */
+  hold(el: Element): void {
+    this.catchUp();
+    const row = el.closest<HTMLElement>("[data-key]");
+    if (!row) return;
+    this.aim = null;
+    this.setEnd(false);
+    this.place = { key: row.dataset.key ?? "", top: this.topOf(row) };
+    this.inner = { el, top: this.topOf(el) };
+    this.kept = true;
+    requestAnimationFrame(() => this.settle()); // a chat that still fits its box changes no size, so nothing else would
+  }
+
   /** arrived is settle for a new message: a reader who has gone away finds it at the end, or where unread, its first new one, starts. */
   arrived(unread = 0): void {
     if (Date.now() - this.lastActive < INACTIVE_MS) this.settle();

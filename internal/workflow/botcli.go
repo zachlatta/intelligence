@@ -94,6 +94,10 @@ Inside a turn, with this host's key, for the turn this host runs and its own bot
 the turn the bot's agent runs now: $INTELLIGENCE_BOT_DIR/.turns/$PASEO_AGENT_ID, else .turn there, else $INTELLIGENCE_BOT_TURN_ID):
   intelligence bot reply [--ack] --turn <id> --text <text>|@<file>|-
       --ack posts a short progress acknowledgment without replacing your final answer or blocking follow-up steering.
+      What is under a line with only "Details" is closed in the owner's chat until they tap that line; their phone's
+      notice has only what is above it. A first answer to the owner with more than 60 words above it is sent back
+      once (exit 1, saying why): send it again, shorter or as it is, and it is posted. A bot with legacyPrompt is never sent one back.
+      Text that starts with a mention (@<slug> ...) is posted as it is, unless a file has that whole name; so it is in comms post.
   intelligence bot advise --turn <id> --id <request-id> [--revision <n>] (--verdict approve|not_now|look_first --reason <text>|@<file>|- | --withdraw)   (primary bot only; not on its own requests; reason <= 120 chars)
   intelligence bot delegate --turn <id> --to <slug|id> --text <text>|@<file>|- [--as-goal] [--title <t>] [--criteria <c>] [--max-rounds <n>]
       [--urgent] [--no-answer]   (primary bot only; its answer comes back by itself, once, unless --no-answer)
@@ -752,7 +756,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		}
 		return c.printJSON(a)
 	case "reply":
-		msg, err := readText("--text", *text)
+		msg, err := postTextFlag(*text, stdin, &stdinUsed)
 		if err != nil || strings.TrimSpace(msg) == "" {
 			return usage(errors.Join(errors.New("reply needs --text <text>|@<file>|-"), err))
 		}

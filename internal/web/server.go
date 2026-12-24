@@ -72,6 +72,9 @@ type Config struct {
 	// the pool scheduler places each and launches its container, where its agents run. It also
 	// runs container bots' turns (bot.ContainerLauncher).
 	WorkflowContainerRuntime bool
+	// BotReplyWords is the most words of a bot's reply its owner is to see at once: a longer one is sent back
+	// to the bot once (bot.Store.ReplyWords; BOT_REPLY_LENGTH_CHECK). 0: none is.
+	BotReplyWords int
 	// HostMonitoringOrder is the hosts Host monitoring (/resources) lists first, in order
 	// (HOST_MONITORING_ORDER); remaining hosts follow in their existing order.
 	HostMonitoringOrder []string
@@ -281,7 +284,7 @@ func newHandlerApp(cfg Config, workers bool) (http.Handler, *app) {
 		}
 		a.wf.Push = a.push
 	}
-	a.bots = &bot.Store{DB: cfg.DB, Now: cfg.Now}
+	a.bots = &bot.Store{DB: cfg.DB, Now: cfg.Now, ReplyWords: cfg.BotReplyWords}
 	a.wf.BotProposals = a.bots
 	if a.push != nil {
 		a.bots.Push = a.push

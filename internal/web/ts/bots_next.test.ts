@@ -6,6 +6,7 @@ import { SKILLS_DIR } from "./bots/logic.ts";
 import { applyEvent, chatItems, emptyThread, hasNewer, hasOlder, isOpen, lastMessageId, liveStatus, openAt, startText, threadCancelTarget, threadGoals, threadStatus, withNewer, withOlder, withWindow, type OutMessage, type ThreadState } from "./bots_next/chatstate.ts";
 import { hitSpeaker, messageSearchQuery, parseSearchRow, searchTerms, snippetSegments } from "./bots_next/search.ts";
 import { answerTo, Engine, type GoalRef } from "./bots_next/engine.ts";
+import { hitInDetails, splitDetails } from "./bots_next/details.ts";
 import { patchHTML } from "./bots_next/html.ts";
 import { Drafts, ScrollPlaces, type Draft, type KeyValue } from "./bots_next/memory.ts";
 import { Outbox, withFiles, type OutboxDeps } from "./bots_next/outbox.ts";
@@ -1323,5 +1324,36 @@ describe("in a page", () => {
       expect(thread().open.id).toBe(106);
       expect(reads).toEqual([{ lastReadMessageId: 106 }]);
     });
+  });
+});
+
+describe("a reply's details", () => {
+  let dom: DomEnv;
+  beforeEach(() => { dom = installDom({ url: "https://example.com/bots/chief" }); });
+  afterEach(() => dom.cleanup());
+  const html = '<p>The pump is on.</p>\n<div data-details><p>Details</p>\n<p>Checked at noon by the <b>second valve</b></p>\n</div>';
+
+  test("are what the server marked, and a reply without the mark is shown whole", () => {
+    expect(splitDetails(html)).toEqual({ view: "<p>The pump is on.</p>\n", details: "\n<p>Checked at noon by the <b>second valve</b></p>\n" });
+    // what an older server sent, or a browser saved then
+    const old = "<p>The pump is on.</p>\n<p>Details</p>\n<p>Checked at noon</p>";
+    expect(splitDetails(old)).toEqual({ view: old, details: "" });
+  });
+
+  test("open for a search whose words are not all in view", () => {
+    const { view } = splitDetails(html);
+    expect(hitInDetails(view, "pump")).toBe(false);
+    expect(hitInDetails(view, "PUMP on")).toBe(false);
+    expect(hitInDetails(view, "valve")).toBe(true);
+    expect(hitInDetails(view, "pump valve")).toBe(true);
+    expect(hitInDetails(view, "")).toBe(false);
+  });
+
+  test("the words searched for go along to the message", () => {
+    const url = routeURL({ bot: "chief", message: 7, find: "second valve & more" });
+    expect(url).toBe("/bots/chief?message=7&find=second%20valve%20%26%20more");
+    expect(parseRoute(new URL(url, "https://example.com")).find).toBe("second valve & more");
+    expect(parseRoute(new URL("https://example.com/bots/chief?find=x")).find).toBe("");
+    expect(routeURL({ bot: "chief", find: "x" })).toBe("/bots/chief");
   });
 });

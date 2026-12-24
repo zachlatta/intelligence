@@ -1,7 +1,8 @@
 // The app's addresses, and moving between them without loading a page:
 //
 //   /bots                         the roster (?new=1: with the New bot form; ?about=1: with About you)
-//   /bots/{bot}                   a bot's main thread (?thread= another, ?message= at one message), {bot} its slug, or its
+//   /bots/{bot}                   a bot's main thread (?thread= another, ?message= at one message, with
+//                                 &find= the words a search found it by), {bot} its slug, or its
 //                                 id once archived; #goals, #pages, ... with its workspace open
 //   /bots/{bot}/pages/{name}      one of its living pages
 //   /bots?needs=1                 only what needs the reader
@@ -15,6 +16,7 @@ export interface Route {
   bot: string; // "" on the roster
   thread: string; // "" for the bot's main thread
   message: number; // the message of the thread to open at; 0 for where the chat opens by itself
+  find: string; // the words a search found that message by
   page: string; // a living page's name
   tab: Tab | "";
   creating: boolean;
@@ -25,7 +27,7 @@ export interface Route {
   topic: string; // the id of a topic of channel
 }
 
-export const ROSTER: Route = { bot: "", thread: "", message: 0, page: "", tab: "", creating: false, about: false, needs: false, channels: false, channel: "", topic: "" };
+export const ROSTER: Route = { bot: "", thread: "", message: 0, find: "", page: "", tab: "", creating: false, about: false, needs: false, channels: false, channel: "", topic: "" };
 
 /** CHANNELS is where a bot's slug would be; no bot has it. */
 const CHANNELS = "channels";
@@ -36,11 +38,13 @@ export function parseRoute(url: Pick<URL, "pathname" | "search" | "hash">): Rout
   const tab = url.hash.replace(/^#/, "");
   const bot = parts[0] ?? "";
   if (bot === CHANNELS) return { ...ROSTER, channels: true, channel: parts[1] ?? "", topic: parts[1] ? (parts[2] ?? "") : "" };
+  const message = bot && /^[1-9]\d{0,14}$/.test(q.get("message") ?? "") ? Number(q.get("message")) : 0;
   return {
     ...ROSTER,
     bot,
     thread: bot ? (q.get("thread") ?? "").toLowerCase() : "",
-    message: bot && /^[1-9]\d{0,14}$/.test(q.get("message") ?? "") ? Number(q.get("message")) : 0,
+    message,
+    find: message ? (q.get("find") ?? "").slice(0, 200) : "",
     page: parts[1] === "pages" ? (parts[2] ?? "") : "",
     tab: bot && (TABS as readonly string[]).includes(tab) ? (tab as Tab) : "",
     creating: !bot && q.get("new") === "1",
@@ -62,7 +66,7 @@ export function routeURL(r: Partial<Route>): string {
   let path = BASE;
   if (r.bot) path += `/${encodeURIComponent(r.bot)}`;
   if (r.bot && r.page) path += `/pages/${encodeURIComponent(r.page)}`;
-  const query = [r.thread && `thread=${encodeURIComponent(r.thread)}`, r.bot && r.message && `message=${r.message}`, r.creating && !r.bot && "new=1", r.about && !r.bot && "about=1", r.needs && !r.bot && "needs=1"].filter(Boolean);
+  const query = [r.thread && `thread=${encodeURIComponent(r.thread)}`, r.bot && r.message && `message=${r.message}`, r.bot && r.message && r.find && `find=${encodeURIComponent(r.find)}`, r.creating && !r.bot && "new=1", r.about && !r.bot && "about=1", r.needs && !r.bot && "needs=1"].filter(Boolean);
   const q = query.length ? `?${query.join("&")}` : "";
   return path + q + (r.bot && r.tab ? `#${r.tab}` : "");
 }

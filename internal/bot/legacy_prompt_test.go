@@ -54,8 +54,8 @@ func withOwnerRules(in PromptInput) PromptInput {
 }
 
 // A bot with LegacyPrompt keeps the prompt it had before skill descriptions, the two-tier skill
-// rules and About you, byte for byte, and its rules hash, so its warm session goes
-// on. The golden file is what legacyPrompts printed on the commit before them (without
+// rules, About you and the details of a reply, byte for byte, and its rules hash, so
+// its warm session goes on. The golden file is what legacyPrompts printed on the commit before them (without
 // LegacyPrompt and OwnerRules, which it lacked). A later change to the rules both kinds of prompt
 // share changes it too: check the diff is only that, then rewrite it with UPDATE_GOLDEN=1.
 func TestPromptLegacyOptOutMatchesPreChangeByteForByte(t *testing.T) {

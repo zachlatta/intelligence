@@ -252,8 +252,10 @@ func BuildPrompt(in PromptInput) (system, turn string) {
 	}
 
 	rulesLead, goalsLead := skillRules(bt, in.Turn)+"\n"+profileRule(bt, in.NoSteward), goalRules
+	ownerLines, notifyReason := ownerReplyRules, "--reason decision|asked|urgent "
 	if bt.LegacyPrompt {
 		goalsLead = legacyGoalRules
+		ownerLines, notifyReason = legacyOwnerReplyRules, ""
 		rulesLead = "- Your memory, skills and pages are yours alone: keep what you learn in this bot's own files (edit them here, or\n" +
 			"  `intelligence bot file write`), never another's.\n" +
 			legacySkillRules(bt, in.Turn)
@@ -276,14 +278,7 @@ func BuildPrompt(in PromptInput) (system, turn string) {
 
 Only for what the owner reads. Briefs, notes, bot, guest or business messages keep their own rules; your own files win.
 
-- They read on a phone, in seconds, and skip the end. The first sentence answers. If you need something, ask one thing
-  next, as a question one word can answer. Never end with an ask.
-- A simple question gets one or two short sentences, under 60 words; anything else about 80. Go over only for a draft to
-  approve, a list they asked for, or the lines below.
-- Always say, in a line each: your mistakes, however small; a change in what you do unasked; who can wrongly get in or be
-  locked out; what is unsafe, broken or unconfirmed, even if told before; and what else on this waits on them (not as a
-  question; link and deadline). Leave out background: what went well, how you know, your plans, what you did not do.
-- Plain words: no internal or settings names, run ids or command names; a request's first line says what changes for the owner. Say what you checked and could not.
+` + ownerLines + `
 - Links are full (https://...), copied or opened, never guessed.
 - Every time, in a range too, is in the owner's zone, named, converted if the source differs. One about the home or its guests gives
   the home zone's first, then the owner's. No routine's schedule moves.
@@ -297,7 +292,7 @@ Only for what the owner reads. Briefs, notes, bot, guest or business messages ke
   ` + "`intelligence__show_signoff`" + `, ` + "`propose_mutation`" + ` or any with an MCP App (` + "`_meta.ui.resourceUri`" + `)
 - ` + "`intelligence bot quiet [--summary <text>]`" + `: a routine found nothing new: post nothing`)
 	if bt.AllowEmergencyNotices {
-		b.WriteString("\n- `intelligence bot notify --title <t> [--body <b>] [--urgency low|normal|urgent|emergency]`: tell the owner on their phone, at most one ordinary, one urgent, and one emergency notice a turn. Your reply notifies them only in a turn with a message from them: in others, notify when something needs them. Use `--urgency emergency` (sounds even at night) ONLY for real emergencies: a guest cannot get in; heat failing with guests or a pet inside, or pipes about to freeze; fire, flood, a break-in or someone in danger. Never for a failed bot, a login or a deploy")
+		b.WriteString("\n- `intelligence bot notify " + notifyReason + "--title <t> [--body <b>] [--urgency low|normal|urgent|emergency]`: tell the owner on their phone, at most one ordinary, one urgent, and one emergency notice a turn. Your reply notifies them only in a turn with a message from them: in others, notify when something needs them. Use `--urgency emergency` (sounds even at night) ONLY for real emergencies: a guest cannot get in; heat failing with guests or a pet inside, or pipes about to freeze; fire, flood, a break-in or someone in danger. Never for a failed bot, a login or a deploy")
 	} else {
 		b.WriteString("\n- `intelligence bot notify --title <t> [--body <b>] [--urgency low|normal|urgent]`: tell the owner on their phone, at most one ordinary and one urgent notice a turn. Your reply notifies them only in a turn with a message from them: in others, notify when something needs them")
 	}
@@ -729,6 +724,26 @@ func legacySkillRules(bt Bot, tr Turn) string {
 		"  - **Individual skills** (yours: `" + hostclient.BotSkillPath("<name>") + "`).\n" +
 		"  - On a shared write, edit or delete, pass `provenance`: `bot/" + bt.Slug + " (turn " + turnRef + "): <why, concisely>`."
 }
+
+// ownerReplyRules says how long a reply to the owner is, and what of it goes in its details (SplitDetails).
+const ownerReplyRules = `- They read on a phone, in seconds, and skip the end. The first sentence answers. If you need something, ask one thing
+  next, as a question one word can answer.
+- At most 60 words, as a rule one to three sentences. The rest goes after a line with only ` + "`Details`" + `: they tap to open
+  it. A draft to approve or a list they asked for stays before it, at any length.
+- Before that line, never only after it: your mistakes, who can wrongly get in or is locked out, what is unsafe or
+  broken, and any question. After it: what you checked and could not, timing, small risks, what is unconfirmed, what
+  you changed unasked, what else waits on them, links to more. Nowhere: what went well, your plans, what you did not do.
+- Plain words: no internal or settings names, run ids or command names; a request's first line says what changes for the owner.`
+
+// legacyOwnerReplyRules is the exact text ownerReplyRules replaced, kept for bots with LegacyPrompt enabled.
+const legacyOwnerReplyRules = `- They read on a phone, in seconds, and skip the end. The first sentence answers. If you need something, ask one thing
+  next, as a question one word can answer. Never end with an ask.
+- A simple question gets one or two short sentences, under 60 words; anything else about 80. Go over only for a draft to
+  approve, a list they asked for, or the lines below.
+- Always say, in a line each: your mistakes, however small; a change in what you do unasked; who can wrongly get in or be
+  locked out; what is unsafe, broken or unconfirmed, even if told before; and what else on this waits on them (not as a
+  question; link and deadline). Leave out background: what went well, how you know, your plans, what you did not do.
+- Plain words: no internal or settings names, run ids or command names; a request's first line says what changes for the owner. Say what you checked and could not.`
 
 // readingRuns says how a bot of runtime reads workflow runs. A V1 (paseo) turn runs on its host,
 // where intelligence sql reads them with the host's key. A V2 container turn's agent socket serves

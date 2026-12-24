@@ -482,7 +482,7 @@ func (e *Engine) tellRunning(ctx context.Context) error {
 	rows, err := e.Store.DB.Query(ctx, `SELECT t.id::text, t.account_id FROM bot_turns t JOIN bots b ON b.id = t.bot_id AND b.owner_main
 			JOIN bot_threads h ON h.bot_id = b.id AND h.is_default JOIN agents a ON a.host = t.host AND a.id = t.agent_id
 		WHERE t.status = 'running' AND t.runtime = 'paseo' AND t.agent_id <> '' AND a.status = 'running' AND t.lane_id <> h.id
-		  AND t.main_seen_id IS NOT NULL AND t.note_command_id IS NULL AND NOT t.replied AND t.outcome = ''
+		  AND t.main_seen_id IS NOT NULL AND t.note_command_id IS NULL AND NOT t.replied AND t.reply_held_at IS NULL AND t.outcome = ''
 		  AND EXISTS (SELECT 1 FROM bot_messages m WHERE m.thread_id = h.id AND m.id > t.main_seen_id AND m.role = 'user' AND m.origin_class = 'owner')
 		LIMIT $1`, engineBatch)
 	if err != nil {
@@ -500,7 +500,7 @@ func (e *Engine) tellRunning(ctx context.Context) error {
 	for _, r := range turns {
 		errs = append(errs, e.inTx(ctx, func(tx pgx.Tx, now time.Time) ([]pending, error) {
 			t, err := lockTurn(ctx, tx, r.Account, r.ID)
-			if err != nil || t.Status != TurnRunning || t.Replied || t.Outcome != "" {
+			if err != nil || t.Status != TurnRunning || t.Replied || t.Held || t.Outcome != "" {
 				return nil, err
 			}
 			b, err := loadBot(ctx, tx, r.Account, t.BotID, false)

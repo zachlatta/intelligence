@@ -1718,6 +1718,9 @@ body.bots-next-body {
 :is(:where(.group\/fold):is([open], :popover-open, :open) :is(#bots-next .group-open\/fold\:rotate-0)) {
   rotate: 0deg;
 }
+:is(:where(.group\/more):is([open], :popover-open, :open) :is(#bots-next .group-open\/more\:rotate-180)) {
+  rotate: 180deg;
+}
 :is(:where(.group\/older):is([open], :popover-open, :open) :is(#bots-next .group-open\/older\:rotate-0)) {
   rotate: 0deg;
 }
