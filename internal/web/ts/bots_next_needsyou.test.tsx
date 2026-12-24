@@ -115,6 +115,8 @@ describe("NeedsYou useCut across <a> <-> <button> swaps", () => {
     engine.stop();
     globalThis.EventSource = realES;
     globalThis.ResizeObserver = realRO;
+    // every page of a run has the same HTMLElement: left there, these would lay out the test files after this one
+    for (const name of ["scrollHeight", "clientHeight"]) Reflect.deleteProperty(dom.window.HTMLElement.prototype, name);
     await dom.cleanup();
   });
 
