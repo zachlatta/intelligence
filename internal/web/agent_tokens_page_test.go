@@ -552,3 +552,64 @@ func TestAgentTokenInputWordsOnSignoffsMatchTheServer(t *testing.T) {
 		})
 	}
 }
+
+// TestAgentTokenWordsOnCredentialsMatchTheServer: a token cannot approve, refuse or answer a run
+// that asks for secrets or a credential, and the plain words for approve, deny and input say so at
+// every scope.
+func TestAgentTokenWordsOnCredentialsMatchTheServer(t *testing.T) {
+	t.Parallel()
+	words := map[string]string{
+		workflow.AgentTokenApprove: "It cannot approve one that asks you for secrets or a credential.",
+		workflow.AgentTokenDeny:    "It cannot refuse one that asks you for secrets or a credential.",
+		workflow.AgentTokenInput:   "It cannot answer when a run asks you for secrets or a credential.",
+	}
+	for action, want := range words {
+		for _, scope := range agentTokenScopes {
+			for _, session := range []bool{false, true} {
+				if text := agentTokenPowerOf(action, scope, session).Text(scope); !strings.Contains(text, want) {
+					t.Errorf("%s at scope %s (session %v) lacks %q: %q", action, scope, session, want, text)
+				}
+			}
+		}
+	}
+
+	h, _ := dbServer(t)
+	host := sendReport(t, h, wfReport())
+	key := keyOf(t, h, "host-1")
+	def := workflow.Starting
+	def.Project = workflow.Project{Mode: workflow.ProjectFixed, Directory: "/w/app"}
+	def.Steps = []workflow.Step{
+		{ID: "build", Kind: workflow.KindStep, Title: "Build", Instructions: "Build {{input}}."},
+		{ID: "signoff", Kind: workflow.KindSignoff, Title: "Sign-off", Instructions: "Ask for approval.", RequireHumanSignoff: true},
+		{ID: "land", Kind: workflow.KindStep, Title: "Land", Instructions: "Land it."},
+	}
+	run := launchedRun(t, h, host, createWorkflow(t, h, def), "the seed cabinet", "orch-seeds")
+	if code, msg := moveAny(t, h, key, run, workflow.Move{Move: "next", Summary: "Built"}); code != http.StatusOK {
+		t.Fatalf("next = %d %s", code, msg)
+	}
+	if code, msg := moveAny(t, h, key, run, workflow.Move{Move: "ask", Note: "Blocked on greenhouse access before finishing.", BlockedBy: "credential"}); code != http.StatusOK {
+		t.Fatalf("ask = %d %s", code, msg)
+	}
+
+	req := requestAgentToken(t, h, key, `{"scope":"run","scopeValue":"`+run+`","actions":["approve","deny","input"]}`)
+	shown := shownText(tokenOn(t, tokenPage(t, h, "/agent-tokens"), req.ID))
+	for action, want := range words {
+		if !strings.Contains(shown, want) {
+			t.Errorf("closed card for %s lacks %q: %s", action, want, shown)
+		}
+	}
+	if rec := approveToken(t, h, req.ID, `{}`); rec.Code != http.StatusOK {
+		t.Fatalf("approve = %d %s", rec.Code, rec.Body)
+	}
+	token := claimed(t, h, key, req)
+	for endpoint, body := range map[string]string{
+		"approve": `{}`,
+		"deny":    `{"text":"No"}`,
+		"reply":   `{"text":"Go ahead"}`,
+	} {
+		rec := call(t, h, http.MethodPost, "/api/agent-token/runs/"+run+"/"+endpoint, body, tokenJSON(token))
+		if rec.Code != http.StatusConflict || !strings.Contains(strings.ToLower(rec.Body.String()), "credential") {
+			t.Errorf("%s on a credential ask = %d %s, want 409 naming credential", endpoint, rec.Code, rec.Body)
+		}
+	}
+}
