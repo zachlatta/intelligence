@@ -136,6 +136,7 @@ var routeAuditPolicy = map[string]auditRouteSpec{
 	"POST /api/workflow-proposals/{id}/questions/{question}/retry": {Trail: "audit_events"},
 	"POST /api/workflow-proposals/{id}/withdraw":                   {Trail: "audit_events"},
 	"POST /api/workflow-proposals/approve-batch":                   {Trail: "workflow_proposal_events"},
+	"POST /api/workflow-proposals/reject-batch":                    {Trail: "workflow_proposal_events"},
 	"POST /api/workflow-proposals/{id}/edit":                       {Trail: "workflow_proposal_events"},
 	"POST /api/workflow-proposals/{id}/approve":                    {Trail: "workflow_proposal_events"},
 	"POST /api/workflow-proposals/{id}/reject":                     {Trail: "workflow_proposal_events"},

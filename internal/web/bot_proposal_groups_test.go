@@ -553,3 +553,40 @@ func TestBotUpdateGroupRejectBatchLeavesUntickedOpen(t *testing.T) {
 		t.Errorf("unticked p3 status = %q, want pending", st)
 	}
 }
+
+// "Not now" on a group is in the audit log as each bot's own refusal, once, with who made it and
+// from which browser, as approving it is. The unticked bot's request has none.
+func TestBotUpdateGroupRejectBatchIsAudited(t *testing.T) {
+	t.Parallel()
+	h, d := dbServer(t)
+	ts := h.(*testServer)
+	sendReport(t, h, wfReport())
+	key := keyOf(t, h, "host-1")
+	ids := map[string]string{}
+	for _, slug := range []string{"fern", "maple", "clover"} {
+		createLegacyBotForTest(t, h, slug, slug, "", true)
+		ids[slug] = proposeBotUpdateForTest(t, h, key, slug, "Update "+slug, map[string]any{"legacyPrompt": false}, nil, nil)
+	}
+	card := drawnGroup(t, h, ids["fern"], ids["maple"], ids["clover"])
+	card.IDs = slices.DeleteFunc(card.IDs, func(id string) bool { return id == ids["clover"] })
+	delete(card.Revisions, ids["clover"])
+	payload, _ := json.Marshal(rejectProposalsBatchRequest{IDs: card.IDs, Revisions: card.Revisions, Reason: "Not now"})
+	rec := call(t, h, http.MethodPost, "/api/workflow-proposals/reject-batch", string(payload), map[string]string{
+		"Sec-Fetch-Site":  "same-origin",
+		"User-Agent":      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0.0.0 Safari/537.36",
+		"X-Forwarded-For": "203.0.113.10",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("reject-batch = %d %s", rec.Code, rec.Body)
+	}
+
+	session := needsValue[string](t, d, `SELECT id::text FROM sessions WHERE account_id = $1`, ts.acct.ID)
+	who := "browser|" + ts.acct.Username + "|" + session + "|Chrome on Mac|203.0.113.10|done"
+	for slug, want := range map[string]string{"fern": who, "maple": who, "clover": ""} {
+		got := needsValue[string](t, d, `SELECT coalesce(string_agg(concat_ws('|', actor_kind, actor_id, session_id, device, client_addr, result), ' and '), '')
+			FROM audit_log WHERE account_id = $1 AND action = 'workflow_proposal.rejected' AND object_type = 'workflow_proposal' AND object_id = $2`, ts.acct.ID, ids[slug])
+		if got != want {
+			t.Errorf("%s's refusal is in the audit log as %q, want %q", slug, got, want)
+		}
+	}
+}
