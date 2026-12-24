@@ -1042,3 +1042,113 @@ func TestACheckpointIsRestoredOntoACopy(t *testing.T) {
 		t.Errorf("restored with %q", s)
 	}
 }
+
+// A start whose container never ran leaves no copy behind it, and its removal reports no work.
+func TestAFailedStartLeavesNoCopy(t *testing.T) {
+	t.Parallel()
+	c := newCopyRig(t)
+	c.start(t)
+	run := copyRun(c.n)
+	c.n++
+	dir, err := c.m.runDir(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	left := filepath.Join(dir, "work", RepoCopyDir)
+	given := false
+	c.eng.mu.Lock()
+	c.eng.refuse = func(ContainerSpec) error {
+		given = exists(left)
+		return errors.New("docker run failed")
+	}
+	c.eng.mu.Unlock()
+	if _, err := c.begin(run, 0); err == nil {
+		t.Fatal("the start did not fail")
+	}
+	c.settle()
+	if !given {
+		t.Fatal("the start had no copy when its container was to run")
+	}
+	if exists(left) {
+		t.Fatal("the failed start left its copy in the work directory")
+	}
+	gen := 0
+	name, _ := ContainerName(run, gen)
+	res, err := c.m.RemoveCommand(t.Context(), RemoveRequest{RunID: run, ContainerID: name, Generation: &gen, Abandoned: true, CommandID: removeCmd1})
+	if err != nil || res.RecoveryKept {
+		t.Fatalf("its removal = (%+v, %v), want no work recovered", res, err)
+	}
+	if exists(dir) {
+		t.Fatal("its directory is still there")
+	}
+}
+
+// A copy that a host's or container's death left in the work directory is not the run's work.
+func TestAnAbandonedCopyIsNotWork(t *testing.T) {
+	t.Parallel()
+	for _, recorded := range []bool{true, false} {
+		for _, work := range []bool{true, false} {
+			t.Run(fmt.Sprintf("recorded=%v/work=%v", recorded, work), func(t *testing.T) {
+				t.Parallel()
+				f := newFinalRig(t)
+				writeFile(t, filepath.Join(f.dir, "work", RepoCopyDir, "pack-1.pack"), "objects")
+				if work {
+					writeFile(t, filepath.Join(f.dir, "work", "notes.txt"), "mine\n")
+				}
+				if !recorded { // so the repository's name is unknown
+					if err := os.Remove(filepath.Join(f.dir, "run.json")); err != nil {
+						t.Fatal(err)
+					}
+					f.restart(t)
+				}
+				gen := 0
+				name, _ := ContainerName(startRun, gen)
+				res, err := f.m.RemoveCommand(t.Context(), RemoveRequest{RunID: startRun, ContainerID: name, Generation: &gen, Abandoned: true, CommandID: removeCmd1})
+				if err != nil || res.RecoveryKept != work {
+					t.Fatalf("removal = (%+v, %v), want RecoveryKept=%v", res, err, work)
+				}
+				if exists(f.dir) {
+					t.Fatal("the run's directory is still there")
+				}
+				if !work {
+					return
+				}
+				kept := filepath.Join(f.cfg.StateDir, filepath.FromSlash(res.RecoveryDir), recoveredWorkSubdir)
+				if !exists(filepath.Join(kept, "notes.txt")) || exists(filepath.Join(kept, RepoCopyDir)) {
+					t.Fatal("want the notes recovered and the copy not")
+				}
+			})
+		}
+	}
+}
+
+// A kept checkout is kept without the copy, whether or not its name is known.
+func TestAKeptCheckoutKeepsNoCopy(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"app", ""} {
+		dir := t.TempDir()
+		writeFile(t, filepath.Join(dir, "work", "app", "mine.txt"), "mine\n")
+		writeFile(t, filepath.Join(dir, "work", RepoCopyDir, "pack-1.pack"), "objects")
+		if err := keepOnlyCheckout(dir, name); err != nil {
+			t.Fatal(err)
+		}
+		if !exists(filepath.Join(dir, "work", "app", "mine.txt")) || exists(filepath.Join(dir, "work", RepoCopyDir)) {
+			t.Fatalf("checkout %q: want its files kept and the copy gone", name)
+		}
+	}
+}
+
+// The host's git takes no configuration from a repository its directory is in.
+func TestTheHostsGitIgnoresARepositoryAbove(t *testing.T) {
+	t.Parallel()
+	above := t.TempDir()
+	gitT(t, above, "init", "-q")
+	gitT(t, above, "config", "planted.key", "yes")
+	dir := filepath.Join(above, "copy")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := (hostGit{dir: dir, home: dir}).run(t.Context(), "", "config", "--get", "planted.key"); err == nil {
+		t.Fatalf("git read %q from the repository above", out)
+	}
+}

@@ -33,10 +33,11 @@ type serviceEngine struct {
 	pullErr  error
 	pullErrs []error // the next pulls', before pullErr
 	images   map[string]bool
-	inUse    map[string]bool // images RemoveUnusedImage leaves
-	onRun    func()          // as a service starts
-	environ  []string        // more of the run containers' environment
-	ran      []ContainerSpec // the run containers started
+	inUse    map[string]bool           // images RemoveUnusedImage leaves
+	onRun    func()                    // as a service starts
+	environ  []string                  // more of the run containers' environment
+	ran      []ContainerSpec           // the run containers started
+	refuse   func(ContainerSpec) error // a run container does not start: why
 }
 
 func (e *serviceEngine) note(s string) {
@@ -52,6 +53,14 @@ func (e *serviceEngine) events() []string {
 }
 
 func (e *serviceEngine) Run(_ context.Context, s ContainerSpec) error {
+	e.mu.Lock()
+	refuse := e.refuse
+	e.mu.Unlock()
+	if refuse != nil {
+		if err := refuse(s); err != nil {
+			return err
+		}
+	}
 	env := map[string]string{}
 	for k, v := range s.Env {
 		for _, m := range s.Mounts {

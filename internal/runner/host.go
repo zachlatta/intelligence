@@ -1444,9 +1444,10 @@ func hasKeptCheckout(dir, name string) bool {
 	return false
 }
 
-// keepOnlyCheckout removes all of the run directory dir but its work directory, and, for the
-// checkout name ("" unknown), the clone in progress beside it (<name>.clone, Prepare). What stays
-// is the work directory and a note naming its checkout (keptName), with no record or credential.
+// keepOnlyCheckout removes all of the run directory dir but its work directory, and from that the
+// saved copy a start did not get to use (RepoCopyDir) and, for the checkout name ("" unknown), the
+// clone in progress beside it (<name>.clone, Prepare). What stays is the work directory and a note
+// naming its checkout (keptName), with no record or credential.
 func keepOnlyCheckout(dir, name string) error {
 	var errs []error
 	entries, err := os.ReadDir(dir)
@@ -1458,6 +1459,7 @@ func keepOnlyCheckout(dir, name string) error {
 			errs = append(errs, os.RemoveAll(filepath.Join(dir, e.Name())))
 		}
 	}
+	errs = append(errs, os.RemoveAll(filepath.Join(dir, "work", RepoCopyDir)))
 	if name != "" {
 		errs = append(errs, os.RemoveAll(filepath.Join(dir, "work", name+".clone")))
 		b, err := json.Marshal(keptCheckout{Checkout: name})
@@ -1540,6 +1542,9 @@ func (m *Manager) teardownWithStatus(ctx context.Context, r *run, reason string,
 	case how == failedStart:
 		if err := os.RemoveAll(filepath.Join(r.dir, "io")); err != nil {
 			errs = append(errs, fmt.Errorf("removing its io directory: %w", err))
+		}
+		if err := os.RemoveAll(filepath.Join(r.dir, "work", RepoCopyDir)); err != nil {
+			errs = append(errs, fmt.Errorf("removing its saved copy: %w", err))
 		}
 		r.st.Failed = true
 		if err := m.save(r); err != nil {
