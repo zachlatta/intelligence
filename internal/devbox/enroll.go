@@ -25,8 +25,8 @@ import (
 //     which starts once host.env exists. HOST_DEVBOX_WIPE=on lets the host run the teardown's
 //     live header wipe (devbox_header_wipe).
 //   - /etc/intelligence/probe.env for the image's intelligence-probe unit, which starts once it exists.
-//   - A one-time Tailscale join: the server, and the box's own SSH (UFW allows only tailscale0), are
-//     reachable only on the tailnet. The auth key goes in a root-only file that a tailscaled drop-in
+//   - A one-time Tailscale join: the server, and the box's own SSH (UFW allows in only tailscale0 and
+//     the box's own containers), are reachable only on the tailnet. The auth key goes in a root-only file that a tailscaled drop-in
 //     feeds to `tailscale up` when tailscaled starts, then deletes once the box has joined.
 //   - With AgentProxy, HOST_AGENT_PROXY (and HOST_AGENT_NO_PROXY) in host.env: the host client
 //     starts every agent with the proxy env (hostclient.AgentProxyEnv), so the agents' provider

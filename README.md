@@ -416,9 +416,9 @@ The hierarchy is hosts > workspaces > agents:
   `devbox_credential_leases` (each
   host's lease of a broker login: slot, the Claude login it starts on, end, syncs, revocation),
   `broker_lease_hosts` (the hosts the broker leases to on its own; `pdw` marks those that also get
-  an ephemeral PDW token) and `host_pdw_tokens` (each PDW token minted for a host: PDW's token id,
-  its end and idle timeout, syncs, last use, why and when it was revoked here and in PDW, and the token only
-  as ciphertext sealed with `INTELLIGENCE_SECRETS_KEY`): Subscription broker, below.
+  read-only PDW access) and `host_pdw_tokens` (each PDW token minted for a host: PDW's token id,
+  its end and idle timeout, syncs, last use, why and when it was revoked here and in PDW, the token
+  only as ciphertext sealed with `INTELLIGENCE_SECRETS_KEY`, and the host's own key only as a hash): Subscription broker, below.
 - Run credentials and the agent API gateway (V2; only the run-credential routes below write
   them, and nothing in V1 calls those):
   `run_credentials` (each run container's root credential: its run, host, container id, generation, scopes, the token's SHA-256
@@ -519,10 +519,9 @@ The hierarchy is hosts > workspaces > agents:
 - `devbox_allowed_work` (`workflow_id`, `repository` as `owner/name`, `created_by`): the work known to
   need no login, which the system may put on a burst devbox. Nothing else goes to one by itself. The
   function `devbox_allows(account, workflow, run, directories)` is the rule itself, and
-  `workflow_runs.burst_barred` (`scheduled`, `returned` from a box for a missing login, `landing`: it left one to land, or `scheduled_landing`: the first and
-  the last) and
-  `burst_accepted_at` (a person chose the box, warned) are what it remembers of a run (Burst
-  devboxes and logins, below).
+  `workflow_runs.burst_barred` (`scheduled`, `returned` from a box for a missing login, `landing`: it left
+  one to land, or `scheduled_landing`: the first and the last) and `burst_accepted_at` (a person
+  chose the box, warned) are what it remembers of a run (Burst devboxes and logins, below).
 - `devbox_listing_refusals`: the devbox orders Hetzner refused (Robot's 412), with its message, until
   when the listing is left alone (`retry_after`) and, from the second in a row, until when a long
   queue proposes no devbox (`orders_paused_until`). `deploy/devbox/README.md` has the rules.

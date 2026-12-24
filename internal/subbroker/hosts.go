@@ -41,7 +41,7 @@ type LeaseHost struct {
 	Providers  []string `json:"providers"`
 	LeaseHours int      `json:"leaseHours"`
 	Enabled    bool     `json:"enabled"`
-	// PDW: the host also gets an ephemeral PDW token (internal/pdwtokens). Always on for a
+	// PDW: the host also gets read-only PDW access (internal/pdwtokens). Always on for a
 	// devbox; off by default for a long-lived host, which keeps its own pdw login. Nil in a
 	// request keeps the host's current setting; an answer always sets it.
 	PDW       *bool     `json:"pdw"`
@@ -457,7 +457,7 @@ func (b *Broker) RenewHosts(ctx context.Context) (int, error) {
 }
 
 // EnableDevboxTx makes a devbox that just turned ready one the broker leases every provider to on
-// its own, with an ephemeral PDW token (internal/pdwtokens); its first lease sync (within a
+// its own, with read-only PDW access (internal/pdwtokens); its first lease sync (within a
 // minute) gets them. In the reconciler's transaction.
 func EnableDevboxTx(ctx context.Context, tx pgx.Tx, account int64, host string, now time.Time) error {
 	if _, err := tx.Exec(ctx, `INSERT INTO broker_lease_hosts (account_id, host, kind, providers, lease_hours, enabled, pdw, created_at, updated_at)

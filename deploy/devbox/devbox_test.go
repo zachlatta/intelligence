@@ -931,6 +931,35 @@ func TestSecretsMountUploaderAndDockerUserRules(t *testing.T) {
 	}
 }
 
+// The VM dry run's judge takes the firewall the image is built with, and no wider one.
+func TestTheDryRunJudgeKnowsTheImagesFirewall(t *testing.T) {
+	t.Parallel()
+	need(t, "python3")
+	var rules []string
+	for _, m := range regexp.MustCompile(`ufw allow in on (\S+) `).FindAllStringSubmatch(readFile(t, "image/Dockerfile"), -1) {
+		rules = append(rules, "Anywhere on "+m[1]+"  ALLOW IN  Anywhere", "Anywhere (v6) on "+m[1]+"  ALLOW IN  Anywhere (v6)")
+	}
+	for name, tc := range map[string]struct {
+		extra string
+		pass  bool
+	}{"the image's": {"", true}, "one more rule": {"22/tcp  ALLOW IN  Anywhere", false}} {
+		work := t.TempDir()
+		report, err := json.Marshal(map[string]string{"ufw": "Status: active\nDefault: deny (incoming), allow (outgoing), deny (routed)\n" + strings.Join(rules, "\n") + "\n" + tc.extra})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(work, "boot.serial.log"), []byte("DEVBOX-DRYRUN-REPORT "+string(report)+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// it fails as a whole, with nothing else to judge: only the firewall's line matters here
+		out, errOut, _ := run(t, nil, "", "python3", "vm/judge", work)
+		line := regexp.MustCompile(`(?m)^.*UFW active.*$`).FindString(out)
+		if line == "" || strings.Contains(line, "PASS") != tc.pass {
+			t.Errorf("%s: %q, want pass %v\n%s", name, line, tc.pass, errOut)
+		}
+	}
+}
+
 // fakeBucketS3 is an S3 endpoint with one bucket (devboxes-test): exists says whether it is
 // there; public whether an unsigned listing is allowed; foreign whether it belongs to someone else.
 func fakeBucketS3(t *testing.T, exists, public, foreign bool) (*httptest.Server, func() []s3Request) {

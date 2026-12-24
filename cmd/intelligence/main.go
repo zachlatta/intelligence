@@ -1127,7 +1127,7 @@ func runHost(ctx context.Context) error {
 			Dir:         dir,
 			FetchBundle: hostclient.FetchLeaseBundle(nil, c.Server, b.Link.Keys, b.Watcher.SessionUploader.Status),
 			GitHome:     home,
-			PDWHome:     home, // an ephemeral PDW token signs in ~/.config/pdw (pdwtokens)
+			PDWHome:     home, // a key to read-only PDW signs in ~/.config/pdw (pdwtokens)
 		}
 		b.Watcher.Credentials = &dir
 		log.Printf("credential leases: syncing into %s", dir.Path)

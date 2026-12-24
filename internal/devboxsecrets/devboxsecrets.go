@@ -40,7 +40,7 @@ const (
 	CodexFile          = "codex-auth.json"
 	AntigravityFile    = "agy-oauth-token"
 	GitCredentialsFile = "git-credentials" // RAM-only git-credential-store file
-	PDWConfigFile      = "pdw-config.json" // the pdw CLI's config.json, for an ephemeral PDW token
+	PDWConfigFile      = "pdw-config.json" // the pdw CLI's config.json, for a host's read-only PDW key
 	PDWIngestFile      = "pdw-ingest.env"  // the PDW uploader's env file, which starts its unit when it appears
 	StateFile          = "leases.json"     // which logins are leased and which Claude login is active; no token
 )
@@ -313,7 +313,7 @@ func (d Dir) Apply(leases []Lease, now time.Time) (bool, error) {
 }
 
 // ApplyBundle is Apply plus an optional RAM-only git-credentials file for git fetch and push,
-// an optional ephemeral PDW token, kept as the pdw CLI's config.json (PDWConfigFile) for
+// an optional read-only PDW key, kept as the pdw CLI's config.json (PDWConfigFile) for
 // ~/.config/pdw/config.json to link to, and an optional upload-only PDW key, kept as the
 // agent-sessions uploader's env file (PDWIngestFile). When one of them is nil or has an empty
 // token, any existing file for it is wiped.

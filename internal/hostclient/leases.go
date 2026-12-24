@@ -40,7 +40,7 @@ type LeaseSync struct {
 	// Git credentials arrive.
 	GitHome string
 	// PDWHome, when set, links PDWHome/.config/pdw/config.json to the RAM-only PDW config
-	// whenever an ephemeral PDW token arrives, unless the host has its own pdw login there.
+	// whenever a read-only PDW key arrives, unless the host has its own pdw login there.
 	PDWHome string
 	// Changed runs after the files change (a new token, a lease added or ended), to send a fresh
 	// usage read and refresh Paseo's provider catalog.
@@ -223,7 +223,7 @@ func FetchLeaseBundle(client *http.Client, server string, keys *Keys, uploader f
 }
 
 // LinkDevboxPDW points home's ~/.config/pdw/config.json (where `pdw login` writes and the pdw
-// CLI reads) at ramConfig, the RAM-only config holding the host's ephemeral PDW token, so every
+// CLI reads) at ramConfig, the RAM-only config holding the host's read-only PDW key, so every
 // agent's pdw is signed in with no token on disk. A config that is already there and is not a
 // link into ramConfig's directory is the host's own login, and stays.
 func LinkDevboxPDW(home, ramConfig string) error {

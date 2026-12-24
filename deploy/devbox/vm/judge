@@ -93,9 +93,9 @@ check("LUKS sits on an NVMe RAID0", array and sorted(re.sub(r"\[\d+\]", "", m) f
 swaps = rep.get("swaps", "")
 check("swap is zram only", swaps.startswith("/dev/zram0") and len(swaps.splitlines()) == 1, {"swaps": swaps})
 ufw = rep.get("ufw", "")
-check("UFW active, deny incoming, tailscale0 only", "Status: active" in ufw and "Default: deny (incoming)" in ufw
-      and re.search(r"Anywhere on tailscale0\s+ALLOW IN", ufw)
-      and len(re.findall(r"ALLOW IN", ufw)) == 2,  # the v4 and v6 tailscale0 rules, nothing else
+check("UFW active, deny incoming, tailscale0 and docker0 only", "Status: active" in ufw and "Default: deny (incoming)" in ufw
+      and all(re.search(rf"Anywhere on {i}\s+ALLOW IN", ufw) for i in ("tailscale0", "docker0"))
+      and len(re.findall(r"ALLOW IN", ufw)) == 4,  # the v4 and v6 rule of each, nothing else
       {"ufw": ufw})
 check("public SSH port closed after boot (sshd listens, UFW drops)",
       read("boot-public-ssh-state.txt") == "closed" and ":22 " in rep.get("listening_tcp", ""),

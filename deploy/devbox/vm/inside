@@ -183,7 +183,7 @@ set -e
 log "unlock rc $(cat "$W/results/unlock.rc"); waiting for the boot report"
 
 # once the box reports it is up, its public SSH port (OpenSSH listens on all addresses) must be
-# closed: UFW admits tailscale0 only
+# closed: UFW admits only tailscale0 and the box's own containers
 for _ in $(seq 1 300); do
   grep -q 'DEVBOX-DRYRUN-PROBE-NOW' "$W/boot.serial.log" 2>/dev/null && break
   kill -0 $qemu_pid 2>/dev/null || break
