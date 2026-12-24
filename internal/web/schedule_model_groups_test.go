@@ -1,10 +1,12 @@
 package web
 
 import (
+	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
 
+	"github.com/zachlatta/intelligence/internal/hostclient"
 	"github.com/zachlatta/intelligence/internal/schedule"
 	"github.com/zachlatta/intelligence/internal/workflow"
 )
@@ -133,6 +135,68 @@ func TestHostKeysModelChangeKeepsTheScheduleFiring(t *testing.T) {
 	if rec := call(t, anon(h), http.MethodPut, "/api/workflow-schedules/"+id, `{"modelGroup":"missing_model"}`, asHost); rec.Code != http.StatusBadRequest {
 		t.Fatalf("unknown group: %d, want 400", rec.Code)
 	}
+}
+
+// After a group's token changes, what names it by the old one goes on: a workflow's orchestrator and
+// finder start on it, and a schedule runs on it, shows its name and keeps it from being deleted.
+func TestOrchestratorsAndSchedulesFollowAGroupsNewToken(t *testing.T) {
+	t.Parallel()
+	h, d, _, _, b, _, token := setupModelQuotaFixture(t)
+	setGroupQuota(t, d, 10)
+	wf := createWorkflow(t, h, groupDefinition(token, true))
+	body := func(group string) string {
+		return `{"workflowId":"` + scheduleWorkflow(t, h) + `","name":"Nightly ` + group + `","input":"Check.","cron":"0 2 * * *","modelGroup":"` + group + `"}`
+	}
+	_, _, id := createSchedule(t, h, sameOriginFetch, body(token))
+	if _, err := d.Owner.Exec(t.Context(), `UPDATE model_groups SET name='S Tier', token='s_tier_model', token_aliases=ARRAY[token] WHERE token=$1`, token); err != nil {
+		t.Fatal(err)
+	}
+
+	startRun(t, h, wf, "Fix the widget")
+	var finder hostclient.CreateAgentArgs
+	cmd := b.command()
+	if err := json.Unmarshal(cmd.Args, &finder); err != nil || cmd.Kind != hostclient.CreateAgentKind {
+		t.Fatalf("finder: %s %v", cmd.Kind, err)
+	}
+	wantGroupModel(t, "the finder", finder.Provider, finder.Model, finder.Thinking, finder.Mode)
+	if rec := call(t, h, http.MethodPost, "/api/workflow-schedules/"+id+"/run", `{}`, sameOriginFetch); rec.Code != http.StatusCreated {
+		t.Fatalf("run: %d %s", rec.Code, rec.Body)
+	}
+	ws := startedWorkspace(t, b.command())
+	wantGroupModel(t, "the scheduled run", ws.Agent.Provider, ws.Agent.Model, ws.Agent.Thinking, ws.Agent.Mode)
+
+	page := get(t, h, "/schedules/"+id, nil).Body.String()
+	if !strings.Contains(page, "model group S Tier") || !strings.Contains(page, `<option value="s_tier_model" selected>`) || strings.Contains(page, "(deleted)") {
+		t.Error("the schedule's page does not show its group")
+	}
+	// A schedule keeps the token of now, whichever one names the group.
+	code, msg, id2 := createSchedule(t, h, sameOriginFetch, body(token))
+	if code != http.StatusCreated {
+		t.Fatalf("create: %d %s", code, msg)
+	}
+	if got := oneRow(t, h, "SELECT orchestrator_model_group FROM workflow_schedules WHERE id='"+id2+"'")[0]; got != "s_tier_model" {
+		t.Errorf("a new schedule's group: %v", got)
+	}
+	exec := func(sql string) {
+		t.Helper()
+		if _, err := d.Owner.Exec(t.Context(), sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Each use by the old token keeps the group: a workflow, then a schedule, then an unfinished run.
+	group := oneRow(t, h, "SELECT id FROM model_groups")[0].(string)
+	refused := func(why string) {
+		t.Helper()
+		if rec := call(t, h, http.MethodDelete, "/api/model-groups/"+group, "", sameOriginFetch); rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), why) {
+			t.Errorf("delete: %d %s, want 409 about %q", rec.Code, rec.Body, why)
+		}
+	}
+	refused("used by a workflow")
+	exec(`UPDATE workflow_versions SET definition = replace(definition::text, '` + token + `', 'another_model')::jsonb`)
+	exec(`DELETE FROM workflow_schedules WHERE id='` + id2 + `'`)
+	refused("the model of schedule")
+	exec(`UPDATE workflow_schedules SET status='ended', ended_at=now(), next_fire_at=NULL`)
+	refused("the orchestrator's model of an unfinished run")
 }
 
 func TestProposalReviewShowsModelGroups(t *testing.T) {

@@ -529,9 +529,11 @@ func (s *Service) check(ctx context.Context, q pgx.Tx, account int64, sc *Schedu
 		if sc.Provider != "" {
 			return bad("give a modelGroup or a provider, model and thinking, not both")
 		}
-		if err := workflow.CheckModelGroup(ctx, q, account, "schedule", sc.ModelGroup); err != nil {
+		token, err := workflow.CheckModelGroup(ctx, q, account, "schedule", sc.ModelGroup)
+		if err != nil {
 			return bad("%v", err)
 		}
+		sc.ModelGroup = token
 	}
 	switch sc.Overlap {
 	case "":
@@ -988,7 +990,7 @@ func (s *Service) approve(ctx context.Context, account int64, actor Actor, id st
 			sc.use(sc.PendingModel.Model)
 			sc.PendingModel, sc.UpdatedBy = nil, actor.label()
 			if sc.ModelGroup != "" {
-				if err := workflow.CheckModelGroup(ctx, tx, account, "schedule", sc.ModelGroup); err != nil {
+				if _, err := workflow.CheckModelGroup(ctx, tx, account, "schedule", sc.ModelGroup); err != nil {
 					return conflict("%v", err)
 				}
 			}

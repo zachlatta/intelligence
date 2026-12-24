@@ -472,7 +472,7 @@ ORDER BY created_at DESC, id LIMIT 1`;
        s.expires_at, s.next_fire_at, s.created_by, s.updated_by, s.source, s.end_reason, s.runs_may_end,
        CASE WHEN s.pending_model IS NOT NULL THEN jsonb_build_object('modelGroup', s.orchestrator_model_group,
          'provider', s.orchestrator_provider, 'model', s.orchestrator_model, 'thinking', s.orchestrator_thinking) END AS model_now,
-       s.pending_model, (SELECT jsonb_object_agg(g.token, g.name) FROM model_groups g WHERE g.deleted_at IS NULL) AS group_names,
+       s.pending_model, (SELECT jsonb_object_agg(t, g.name) FROM model_groups g, unnest(g.token || g.token_aliases) t WHERE g.deleted_at IS NULL) AS group_names,
        floor(extract(epoch from s.updated_at) * 1000000)::bigint::text AS version_us,
        coalesce(
          (SELECT o.name FROM bots o WHERE o.id = k.bot_id),
