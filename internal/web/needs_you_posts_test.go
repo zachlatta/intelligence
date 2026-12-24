@@ -470,3 +470,34 @@ func TestNeedsYouPostWords(t *testing.T) {
 		}
 	}
 }
+
+// Beside "What you asked for" the chat quotes the owner's message, or, when that was an answer to a post or a
+// word right after one, the title of that post. It links to their message either way.
+func TestAnOutcomeQuotesWhatWasAsked(t *testing.T) {
+	t.Parallel()
+	r := newPostRig(t)
+	message := func(role, body string) int64 {
+		return needsValue[int64](t, r.d, `INSERT INTO bot_messages (account_id, bot_id, thread_id, role, origin_class, author, body, created_at)
+			SELECT account_id, bot_id, id, $2, CASE $2 WHEN 'user' THEN 'owner' ELSE 'bot' END, 'x', $3, now() FROM bot_threads WHERE bot_id = $1 AND is_default RETURNING id`, r.bot.ID, role, body)
+	}
+	post := func(title string, asked, answer int64) string {
+		return needsValue[string](t, r.d, `INSERT INTO bot_owner_posts (account_id, bot_id, reason, status, title, body, message_id, posted_at, asked_message_id, answer_message_id)
+			SELECT account_id, id, 'asked', 'posted', $2, '', $3, now(), nullif($4, 0), nullif($5, 0) FROM bots WHERE id = $1 RETURNING id::text`, r.bot.ID, title, message("bot", title), asked, answer)
+	}
+	quotes := func(what, id string, asked int64, want string) {
+		t.Helper()
+		if p := r.chatPost(r.bot, id); p.Asked == nil || p.Asked.ID != asked || p.Asked.Text != want {
+			t.Errorf("%s: quotes %+v, want %q of message %d", what, p.Asked, want, asked)
+		}
+	}
+	first := message("user", "What would the boathouse cost?")
+	quotes("a question", post("The boathouse costs 120.", first, 0), first, "What would the boathouse cost?")
+	short := message("user", "Book it")
+	quotes("a word after a post", post("It is booked.", short, 0), short, "The boathouse costs 120.")
+	answer := message("user", "Yes, and ask for the second key as well")
+	post("Shall I ask for the key?", 0, answer)
+	quotes("an answer to a post", post("Two keys are ready.", answer, 0), answer, "Shall I ask for the key?")
+	if p := r.chatPost(r.bot, post("The tap burst", 0, 0)); p.Asked != nil {
+		t.Errorf("a post that nobody asked for quotes %+v", p.Asked)
+	}
+}
