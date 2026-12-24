@@ -54,24 +54,26 @@ func promptCases() map[string]PromptInput {
 }
 
 // promptsBeforeChannels are the SHA-256 of each case's system and turn prompts, recorded by this test on
-// the server before Channels, never on this one: main at 5b506024 (including legacy_prompt and owner standing rules).
+// the server before Channels, never on this one: main at 6f6c9556, with only prompt.go's rules on replies to the
+// owner changed since (ownerReplyRules, and bot notify's --reason). legacy_prompt has none of those, and its
+// hash is the one from 5b506024.
 var promptsBeforeChannels = map[string]string{
-	"chat":                        "e5c899c5a3113a9cd085f8655ce7461a9393c91294075d1726330acbceace92e",
-	"container":                   "d03f441f3b49ab565e5a0ccf24990cbdef60d3ab809da9be017f8ced22728ba8",
-	"heartbeat":                   "961164e6225ff52ba0a0f8f2302c44893fdf3c1e324af586319323c4f4ee952b",
-	"lanes":                       "526b22bbda2030589fc846dab2aeabe72156a14703312bf5fd938772e77d5c03",
-	"primary":                     "07b510ef81682073c5217d88f60efe9a5ac7fb6291495f2d02e9db86f102df6d",
-	"routine":                     "3205932cbb51ed08213510344425b7fa0fad94165920984a74e68cdcfc5fef9a",
+	"chat":                        "726495e4c661b971e5d6b5166d48a05511dd1c8981d06ae065e980c9de8a39b1",
+	"container":                   "8bfd6777a2e13b7ce0e5a2624907f69292eaac7fb21e1013ca0ce914af6772c3",
+	"heartbeat":                   "eb38c23595b0143754ddf8e56c3bd88486d9b22005d1594d8fb9dfaf157c3304",
+	"lanes":                       "de7b331f2290795582b55b5efe99b44c04c3d28926320cc4ec29fe1312e4acbe",
+	"primary":                     "18d3b92d5a3ac1c492357449eff651583cec5d86933ab90047ab5c0d82d02a01",
+	"routine":                     "4c9e73ed9c8253e73c14027474471f07432b11658d262a04d99c3da10f5d0204",
 	"legacy_prompt":               "38d82e982dda6706af2e5810bdfce8eaa707e2ff87df8672e4af5c3f10a0111a",
-	"owner_rules":                 "c2831f655948b946a0b78db77a7adc36a2e887bd44536c398e155fbce4e357f0",
-	"owner_main, container":       "66071c4fe267998d386693df882a25faa8b5e8052bba64f02750d26b04fcbb20",
-	"owner_main, just turned off": "82b926f9dbe8f6b6dc77c90145b0a650bd8a805e8fd3d69ae53619c94799e514",
-	"broken lines":                "f5418e0a670e6b6b9d8678764204463f441dc8b000ac9421e166397a9f2df6f0",
-	"owner_main, background":      "4435785ffb9e05e8154c803c213a4e5bb1a741b21aecf9e3777477faa05fc932",
-	"owner_main, goes on":         "1c71d3332bc819bb7cf8ca4c51a2c9ce17ccd50c204c133046c1a9845d4fca14",
-	"owner_main, for another":     "98760dbc95a9094827481521bddc4fb1e590c9e87371f385b86d7615c0f41466",
-	"owner_main, routine":         "eaaa0476981d087ab4d1afac75e5d270206da9866dc7d7fb153acb27794449bc",
-	"owner_main, main":            "1ee68ba929f0d12ded5ea4839266bb35db7aad87d3eabf0a49e944742a99479c",
+	"owner_rules":                 "a44483e29d1e692cd6190dd6fb484e114ce026e6b73e64fa72f8825d651866f0",
+	"owner_main, container":       "fd12f3f42fc0218963fc3724f3ce3d1152bff585da64d19cd9b76080f0998d5b",
+	"owner_main, just turned off": "f5e27a59b0388f709efe3c821f1a15e5843e8cdd3849aaeaabd14e637d815b2a",
+	"broken lines":                "2f4f6cb59f64481daa053676b57685440165a546c3108cd2e6fd4d2b9f2fd28d",
+	"owner_main, background":      "ea07aa7f2f5c3369cff4945577cb0caebe189ed5776d9522bd53cd49c7e6995f",
+	"owner_main, goes on":         "4a5db5a62df8c816415d1c5ef9f02ff3f5d42fa0e523c6098bf6aba9b9a9e692",
+	"owner_main, for another":     "785cff11e7cc9fbd0def3fcef062b34930576dd024fc0a032c1db09121d17f22",
+	"owner_main, routine":         "d9b1acb7ed3ed80e6a16538de755406a56695af36b28d2ee4658d5aad580ff8e",
+	"owner_main, main":            "49d5bf6d74881f3b5fbe4195df24ec0a38fbefd6635bc72b66e81cff358460a5",
 }
 
 // A bot whose topic wakes are off (every bot, until its owner turns them on) gets byte for byte the

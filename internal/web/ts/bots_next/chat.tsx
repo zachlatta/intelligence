@@ -3,8 +3,9 @@
 
 import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import type { BotRosterRow, BotStreamBackground, BotStreamGoal } from "../api/types.gen";
-import { chatItems, isOpen, type FoldItem, emptyThread, hasNewer, hasOlder, lastMessageId, liveStatus, threadGoals, threadStatus, type LiveStatus, type ThreadState } from "./chatstate";
+import { chatItems, isOpen, type ChatItem, type FoldItem, emptyThread, hasNewer, hasOlder, lastMessageId, liveStatus, threadGoals, threadStatus, type LiveStatus, type ThreadState } from "./chatstate";
 import { Composer } from "./composer";
+import { copyWithDetails } from "./details";
 import { Engine, threadName } from "./engine";
 import { goalStats, goalStatus } from "./goals";
 import { Elapsed, FoldRow, Row } from "./message";
@@ -45,6 +46,8 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
   const { open, older, newer } = thread;
   const [unfolded, setUnfolded] = useState<ReadonlySet<number>>(new Set()); // a message in each fold the reader opened
   const [highlighted, setHighlighted] = useState(0);
+  const linked = useApp((s) => (shown ? s.route.message : 0)); // the message the address names, and the words it was found by
+  const find = useApp((s) => (shown ? s.route.find : ""));
   const newAt = open.id && !open.linked ? items.find((i) => i.kind === "message" && i.message.id >= open.id)?.key : undefined;
 
   useEffect(() => {
@@ -132,7 +135,15 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
       },
     });
     scroller.current = s;
-    return () => s.close();
+    const b = box.current;
+    const hold = (e: Event): void => { if (e.target instanceof Element) s.hold(e.target); };
+    b.addEventListener("bots-next:hold", hold);
+    b.addEventListener("copy", copyWithDetails);
+    return () => {
+      b.removeEventListener("bots-next:hold", hold);
+      b.removeEventListener("copy", copyWithDetails);
+      s.close();
+    };
   }, [engine, botId, threadId]);
 
   // the first time there is something to show, go to what is new, or where the reader was
@@ -208,6 +219,11 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
   const sendFromCard = useCallback((text: string) => engine.send(botId, threadId, text, []), [engine, botId, threadId]);
 
   if (!bot || !chat) return null;
+  const row = (i: Exclude<ChatItem, FoldItem>, key?: string): ReactNode => {
+    const id = i.kind === "message" ? i.message.id : 0;
+    return <Row key={key} chat={chat} item={i} saved={thread.updating === true} highlighted={id > 0 && highlighted === id} find={id > 0 && linked === id ? find : ""} foundAt={id > 0 && linked === id ? open.n : 0}
+      send={sendFromCard} retry={retry} retryLabel={retryLabel} />;
+  };
   const main = threadId === bot.defaultThreadId;
   const goals = threadGoals(thread, threadId, main);
   const background = thread.bot?.ownerMain && !offlineSnapshot ? thread.bot.background : undefined;
@@ -234,12 +250,12 @@ export const ChatPane = memo(function ChatPane({ botId, threadId, shown }: { bot
             {items.map((item) => (
               <Fragment key={item.key}>
                 {item.key === newAt && <NewLine />}
-                {item.kind !== "fold" ? <Row chat={chat} item={item} saved={thread.updating === true} highlighted={item.kind === "message" && highlighted === item.message.id} send={sendFromCard} retry={retry} retryLabel={retryLabel} /> : (
+                {item.kind !== "fold" ? row(item) : (
                   <>
                     <FoldRow item={item} open={isOpen(item, unfolded)} toggle={toggle} />
                     {isOpen(item, unfolded) && (
                       <>
-                        {item.items.map((i) => i.kind !== "fold" && <Row key={i.key} chat={chat} item={i} saved={thread.updating === true} highlighted={i.kind === "message" && highlighted === i.message.id} send={sendFromCard} retry={retry} retryLabel={retryLabel} />)}
+                        {item.items.map((i) => i.kind !== "fold" && row(i, i.key))}
                         <button type="button" onClick={() => toggle(item)} data-fold-close
                           className="tap flex items-center justify-center gap-1.5 self-center rounded-full px-3.5 py-1 text-[13px] font-medium text-fg-2 hover:bg-raised">
                           <span className="inline-flex rotate-180"><Icon name="chevron" size={14} /></span>Fold {item.count === 1 ? "it" : `these ${item.count} messages`}

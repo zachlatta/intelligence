@@ -2027,6 +2027,154 @@ RING = """() => {
 }"""
 
 
+DETAILS_TEXT = """The greenhouse pump is on again. Shall I leave it on tonight?
+
+Details
+
+- Checked: the pump at noon and again at two
+- Not confirmed: the *second* valve
+
+```
+pump status
+```"""
+
+
+def reply_details(browser):
+    """A reply's details are one quiet line that opens in place, live and posted; a copy and a search have what is in them."""
+    chief = main_thread("chief")
+    for screen in [TALL, {}]:
+        app = App(browser, f"{ROOT}/chief", permissions=["clipboard-read", "clipboard-write"], **screen)
+        app.box.fill("Is the pump on?")
+        app.chat.get_by_role("button", name="Send").click()  # Enter is a new line on touch
+        expect(app.row("Is the pump on?").last).to_have_attribute("data-kind", "message")
+        turn = control("start", thread=chief)
+        live = app.chat.locator(f"article[data-turn-id='{turn}'][data-role=bot]")
+        control("write", turn=turn, text=DETAILS_TEXT[:90])
+        more, line = live.locator("details[data-reply-details]"), live.locator("details[data-reply-details] > summary")
+        expect(line).to_have_text("Details")
+        line.click()
+        control("rewrite", turn=turn, text=DETAILS_TEXT)
+        expect(more.locator("em")).to_be_visible()
+        app.mark(more)
+        control("reply", turn=turn, text=DETAILS_TEXT)
+        control("finish", turn=turn, status="succeeded")
+        expect(live).to_have_attribute("data-kind", "message")
+        check(app.marked(more) and more.evaluate("d => d.open"), "what the reader opened closed as the reply was posted")
+        line.click()
+        expect(more.locator("em")).to_be_hidden()
+        expect(live).to_contain_text("Shall I leave it on tonight?")
+        check(live.evaluate("el => [...el.querySelectorAll('.prose')].map(p => p.innerText).join().includes('Details')") is False, "the line is there twice")
+        expect(more.get_by_role("button", name="Copy code", include_hidden=True)).to_have_count(1)
+        app.page.wait_for_timeout(300)
+
+        # it opens where it is, also at the chat's end, and closes the same
+        y = lambda: line.bounding_box()["y"]
+        was = y()
+        check(line.bounding_box()["height"] >= (43.5 if screen else 20), f"the line is {line.bounding_box()['height']} high")
+        for state in [True, False, True, False]:
+            line.click()
+            check(more.evaluate("d => d.open") is state, "the line does not open and close it")
+            app.page.wait_for_timeout(150)
+            check(abs(y() - was) <= 1 or not state, f"opening the details moved their line from {was} to {y()}")
+            was = y()
+        check(app.page.evaluate(FITS), "the page is wider than the screen")
+        end = app.scroller("b => b.scrollHeight - b.clientHeight - b.scrollTop <= 2")
+        expect(app.chat.locator("[data-to-end]")).to_have_count(0 if end else 1)
+
+        # selected whole and copied while closed, the reply has its details; one paragraph alone has not
+        copied = """([el, inside]) => {
+            const r = document.createRange();
+            if (inside) r.selectNodeContents(el.querySelector('.prose p')); else r.selectNodeContents(el);
+            getSelection().removeAllRanges(); getSelection().addRange(r);
+            document.execCommand('copy');
+            return navigator.clipboard.readText();
+        }"""
+        text = app.page.evaluate(copied, [live.element_handle(), False])
+        check("tonight?" in text and "Details" in text and "second valve" in text, f"copied {text!r}")
+        text = app.page.evaluate(copied, [live.element_handle(), True])
+        check("tonight?" in text and "valve" not in text, f"copied of one paragraph {text!r}")
+        check(not more.evaluate("d => d.open"), "a copy left the details open")
+
+        # a search hit in them opens them; one in view does not; going to the same hit again does
+        page, box = app.page, app.page.get_by_role("searchbox", name="Search bots")
+        id = live.get_attribute("data-message-id")
+        for words, opens in [("pump", False), ("second", True)]:
+            page.goto(base + ROOT)
+            box.fill(words)  # the box keeps the words before, and their hits until these have theirs
+            hit = page.locator(f"[data-search-message='{id}'] a[href$='find={words}']")
+            hit.click()
+            target = app.chat.locator(f"article[data-message-id='{id}']")
+            expect(target).to_have_attribute("data-highlighted", "true")
+            page.wait_for_timeout(200)
+            check(target.locator("details[data-reply-details]").evaluate("d => d.open") is opens, f"a hit for {words!r}: open is not {opens}")
+        if not screen:  # the list is beside the chat
+            target.locator("details[data-reply-details] > summary").click()
+            expect(target.locator("details[data-reply-details] em")).to_be_hidden()
+            hit.click()
+            expect(target.locator("details[data-reply-details] em")).to_be_visible()
+        page.evaluate("window.samePage = true")
+        app.done()
+
+    # in a chat that fits its screen, open or closed, there is nothing to scroll to
+    control("sql", q=f"DELETE FROM bot_messages WHERE thread_id = '{chief}'")
+    add(chief, "bot", "bot", "seed", DETAILS_TEXT)
+    app = App(browser, f"{ROOT}/chief", **TALL)
+    app.chat.locator("details[data-reply-details] > summary").tap()
+    expect(app.chat.locator("details[data-reply-details] em")).to_be_visible()
+    expect(app.chat.locator("[data-to-end]")).to_have_count(0)
+    app.done()
+
+    # a chat's saved copy, shown while its stream is slow, folds them too, and what the reader opens in it stays
+    # open as the live chat takes over; a copy saved before replies had details shows all of the reply
+    for older in [False, True]:
+        app = App(browser, f"{ROOT}/chief", **TALL)
+        more = app.chat.locator("details[data-reply-details]")
+        expect(more).to_have_count(1)
+        app.page.goto(base + ROOT)  # which saves what was read
+        if older:
+            app.page.goto(base + "/workflows")  # no Bots page is here to save it again
+            changed = app.page.evaluate("""() => Object.keys(localStorage).filter(k => k.includes('cache:thread:')).filter(k => {
+                const was = localStorage.getItem(k), now = was.replaceAll('<div data-details><p>Details</p>', '<p>Details</p>');
+                localStorage.setItem(k, now);
+                return was !== now;
+            }).length""")
+            check(changed == 1, f"{changed} saved chats have details")
+        held, slow = [], [True]
+        app.page.route(re.compile(r"/api/bots/[^/]+/stream\?"), lambda route: held.append(route) if slow[0] else route.continue_())
+        app.page.goto(base + ROOT)
+        app.page.evaluate("window.samePage = true")
+        app.page.locator("[data-hero] a").tap()
+        expect(app.chat.locator("[data-status]")).to_have_text("Updating…")
+        if older:
+            expect(more).to_have_count(0)
+            expect(app.row("Shall I leave it on tonight?").locator("em")).to_be_visible()
+            check("\nDetails\n" in app.row("Shall I leave it on tonight?").inner_text(), "the saved reply lacks its line")
+        else:
+            expect(more.locator("em")).to_be_hidden()
+            more.locator("summary").tap()
+            expect(more.locator("em")).to_be_visible()
+        eventually(lambda: app.page.wait_for_timeout(20) or held, "the stream was asked for")
+        slow[0] = False
+        for route in held:
+            route.continue_()
+        expect(app.chat.locator("[data-updating]")).to_have_count(0)
+        expect(more).to_have_count(1)
+        app.page.wait_for_timeout(200)
+        check(more.evaluate("d => d.open") is not older, f"with the live chat, open is {older}")
+        app.done()
+
+    # the owner's own words are as they were written
+    add(chief, "user", "owner", "account:ann", "My note\n\nDetails\n\nmine alone")
+    app = App(browser, f"{ROOT}/chief")
+    expect(app.row("mine alone")).to_be_visible()
+    expect(app.row("mine alone").locator("details")).to_have_count(0)
+    # what the server sends, to an app that does not know of details: all of it, with the line
+    page = app.ctx.new_page()
+    page.set_content('<p>In view</p><div data-details><p>Details</p><p>the rest</p></div>')
+    check(page.evaluate("document.body.innerText").split() == ["In", "view", "Details", "the", "rest"], page.evaluate("document.body.innerText"))
+    app.done()
+
+
 def luminance(css):
     f = lambda v: v / 12.92 if v <= .04045 else ((v + .055) / 1.055) ** 2.4
     r, g, b = (f(int(v) / 255) for v in re.match(r"rgb\((\d+), (\d+), (\d+)\)$", css).groups())

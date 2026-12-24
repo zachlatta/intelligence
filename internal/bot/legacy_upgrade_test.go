@@ -138,13 +138,16 @@ func TestUpgradeKeepsEveryBotsPromptUntilItsOwnerChangesIt(t *testing.T) {
 	}
 	newPrompt := func(slug string, args hostclient.BotTurnStartArgs) {
 		t.Helper()
-		for _, want := range []string{rules, "- " + hostclient.BotSkillPath("alpha") + " — Alpha summary\n", "**Shared skills** (fleet-wide:"} {
+		for _, want := range []string{rules, "- " + hostclient.BotSkillPath("alpha") + " — Alpha summary\n", "**Shared skills** (fleet-wide:",
+			"after a line with only `Details`", "bot notify --reason decision|asked|urgent"} {
 			if !strings.Contains(args.Prompt, want) {
 				t.Errorf("%s's prompt lacks %q", slug, want)
 			}
 		}
-		if old := "Your memory, skills and pages are yours alone"; strings.Contains(args.Prompt, old) {
-			t.Errorf("%s's prompt has the earlier skill rules (%q)", slug, old)
+		for _, old := range []string{"Your memory, skills and pages are yours alone", "Always say, in a line each", "bot notify --title"} {
+			if strings.Contains(args.Prompt, old) {
+				t.Errorf("%s's prompt has an earlier rule (%q)", slug, old)
+			}
 		}
 	}
 	_, args := start("new-bot")

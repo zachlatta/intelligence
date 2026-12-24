@@ -38,7 +38,7 @@ func templateFiles(tmpl, name, role string) []StarterFile {
 	case TemplateMonitor:
 		soul += "You watch something for the owner and speak up only when it changes in a way that matters.\n"
 		agents += "- On every routine turn, compare what you see with state/last.json; if nothing changed, end quietly.\n" +
-			"- Notify only for a change that needs the owner; record what you saw in state/last.json.\n"
+			"- Notify (`--reason decision|asked|urgent`) only for a change that needs the owner; record what you saw in state/last.json.\n"
 	default:
 		soul += "Be concise, careful and honest about what you do not know.\n"
 	}

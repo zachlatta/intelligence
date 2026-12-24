@@ -76,7 +76,7 @@ func TestPromptKeepsSkillsOutOfRepliesAndQuickMessagesLight(t *testing.T) {
 		Bot:  Bot{ID: "11111111-2222-4333-8444-555555555555", Slug: "example-bot", Name: "Example Manager"},
 		Turn: Turn{ID: "66666666-7777-4888-9999-000000000000", Kind: "message"},
 	})
-	for _, want := range []string{"start-here", "never print, quote or dump", "raw JSON", "quick ping", "one or two short sentences"} {
+	for _, want := range []string{"start-here", "never print, quote or dump", "raw JSON", "quick ping", "one to three sentences"} {
 		if !strings.Contains(strings.Join(strings.Fields(system), " "), want) {
 			t.Errorf("the bot prompt lacks %q", want)
 		}
@@ -99,10 +99,10 @@ func TestPromptSaysHowToWriteToTheOwner(t *testing.T) {
 			t.Fatalf("%s: no section on writing to the owner", runtime)
 		}
 		for _, want := range []string{
-			"The first sentence answers", "ask one thing next", "one word", "Never end with an ask",
-			"under 60 words", "about 80", "a draft to approve", "a list they asked for",
-			"your mistakes", "locked out", "unsafe, broken or unconfirmed", "waits on them", "deadline",
-			"run ids", "command names", "settings names", "first line says what changes", "what you checked", "what you did not do", "https://",
+			"The first sentence answers", "ask one thing next", "one word",
+			"At most 60 words, as a rule one to three sentences", "The rest goes after a line with only `Details`",
+			"A draft to approve or a list they asked for stays before it, at any length",
+			"run ids", "command names", "settings names", "first line says what changes", "what you did not do", "https://",
 			"guest", "keep their own rules", "your own files",
 			"Every time", "home zone's first, then the owner's", "routine",
 			"A goal's answer, or a decision on your proposal or session request, wakes you", "\"Done\"", "Check other approvals yourself",
@@ -111,21 +111,38 @@ func TestPromptSaysHowToWriteToTheOwner(t *testing.T) {
 				t.Errorf("%s: the section lacks %q:\n%s", runtime, want, section)
 			}
 		}
+		words := strings.Join(strings.Fields(section), " ")
+		_, rest, _ = strings.Cut(words, "Before that line, never only after it: ")
+		before, rest, _ := strings.Cut(rest, "After it: ")
+		after, _, _ := strings.Cut(rest, "Nowhere: ")
+		for part, wants := range map[string][]string{
+			before: {"your mistakes", "wrongly get in or is locked out", "what is unsafe or broken", "any question"},
+			after:  {"what you checked and could not", "timing", "small risks", "unconfirmed", "waits on them", "links to more"},
+		} {
+			for _, want := range wants {
+				if !strings.Contains(part, want) {
+					t.Errorf("%s: %q is not said where it belongs:\n%s", runtime, want, section)
+				}
+			}
+		}
+		if strings.Contains(words, "Always say, in a line each") {
+			t.Errorf("%s: the section still asks for a line each:\n%s", runtime, section)
+		}
 	}
 }
 
 // The shared rules reach every new session, so they do not grow: something new replaces something.
-// These were their sizes before the section on writing to the owner.
+// These were their sizes before a reply had details (SplitDetails).
 func TestSharedRulesDoNotGrow(t *testing.T) {
 	t.Parallel()
 	for name, c := range map[string]struct {
 		bot         Bot
 		bytes, most int
 	}{
-		"paseo":         {Bot{Runtime: RuntimePaseo}, 6829, 988},
-		"several turns": {Bot{Runtime: RuntimePaseo, MaxTurns: 3}, 7337, 1082},
-		"primary":       {Bot{Runtime: RuntimePaseo, Primary: true}, 7440, 1089},
-		"container":     {Bot{Runtime: RuntimeContainer}, 6950, 1019},
+		"paseo":         {Bot{Runtime: RuntimePaseo}, 6726, 981},
+		"several turns": {Bot{Runtime: RuntimePaseo, MaxTurns: 3}, 7234, 1075},
+		"primary":       {Bot{Runtime: RuntimePaseo, Primary: true}, 7370, 1080},
+		"container":     {Bot{Runtime: RuntimeContainer}, 6880, 1012},
 	} {
 		c.bot.ID, c.bot.Slug, c.bot.Name = "bot-id", "bot-slug", "Bot"
 		system, _ := BuildPrompt(PromptInput{Bot: c.bot})
@@ -299,6 +316,22 @@ func TestPromptSharedVsLocalSkillsAndProvenance(t *testing.T) {
 	for _, forbidden := range []string{"Shared skills are read-only for you", "NEVER call skills__skill_write"} {
 		if strings.Contains(sys, forbidden) {
 			t.Errorf("prompt should not contain %q", forbidden)
+		}
+	}
+}
+
+// With the main chat only the owner's, a notice without its reason is refused, so whatever tells a new bot of
+// notices names the reasons: the rules, and the starter file that asks for them.
+func TestNewBotsLearnToNotifyWithAReason(t *testing.T) {
+	t.Parallel()
+	const reason = "--reason decision|asked|urgent"
+	system, _ := BuildPrompt(PromptInput{Bot: Bot{Runtime: RuntimePaseo}})
+	if !strings.Contains(system, "`intelligence bot notify "+reason+" ") {
+		t.Errorf("the rules show bot notify without %s", reason)
+	}
+	for _, f := range templateFiles(TemplateMonitor, "Scout", "Checks things") {
+		if f.Path == "AGENTS.md" && !strings.Contains(f.Content, "Notify (`"+reason+"`) only for a change") {
+			t.Errorf("the monitor's starter file asks for notices without %s:\n%s", reason, f.Content)
 		}
 	}
 }

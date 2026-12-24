@@ -89,6 +89,8 @@ make the first line of --summary say in plain words what changes for the owner, 
 Inside a turn, with this host's key, for the turn this host runs and its own bot only (--turn defaults to
 the turn the bot's agent runs now: $INTELLIGENCE_BOT_DIR/.turns/$PASEO_AGENT_ID, else .turn there, else $INTELLIGENCE_BOT_TURN_ID):
   intelligence bot reply --turn <id> --text <text>|@<file>|-
+      What is under a line with only "Details" is closed in the owner's chat until they tap that line; their phone's
+      notice has only what is above it.
   intelligence bot advise --turn <id> --id <request-id> [--revision <n>] (--verdict approve|not_now|look_first --reason <text>|@<file>|- | --withdraw)   (primary bot only; not on its own requests; reason <= 120 chars)
   intelligence bot delegate --turn <id> --to <slug|id> --text <text>|@<file>|- [--as-goal] [--title <t>] [--criteria <c>] [--max-rounds <n>]
       [--urgent] [--no-answer]   (primary bot only; depth 1; its answer comes back by itself, once, unless --no-answer)

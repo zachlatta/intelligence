@@ -515,7 +515,7 @@ func (s *Store) Notify(ctx context.Context, account int64, host, turnID string, 
 			return nil
 		}
 		formattedTitle = clipText(noticeTitle(b.Name, title), maxNoticeTitle)
-		formattedBody = clipText(webpush.PlainText(body), maxNoticeBodyRune)
+		formattedBody = clipText(webpush.PlainText(InView(body)), maxNoticeBodyRune)
 		if noticeURL, err = noticeURLTx(ctx, tx, b, thread, msgID); err != nil {
 			return err
 		}

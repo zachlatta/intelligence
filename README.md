@@ -5342,7 +5342,7 @@ them, only the owner writes them: **Standing rules** beside + New bot on `/bots`
 host key are refused (403), and a token's attempt is recorded (`bot_owner_rules_edit`; a refused read, `bot_owner_rules_read`). Any bot reads
 them (`intelligence bot owner-rules get`, or `/api/sql`). A bot with `legacy_prompt` (`legacyPrompt`, **Use legacy
 prompt** in its Settings; true for each bot made before the setting came, false for a new one) keeps the prompt from before them: no standing
-rules, its skills as bare paths, and the earlier skill rules, byte for byte
+rules, its skills as bare paths, and the earlier skill rules and rules on replies to the owner, byte for byte
 (`TestPromptLegacyOptOutMatchesPreChangeByteForByte`). As that takes a bot off the rules, only the owner
 changes it, either way, or approves a proposal that does (`intelligence bot propose update <bot>
 --legacy-prompt`): an agent token is refused (403), also when it creates a bot or approves a proposal.
@@ -5428,6 +5428,22 @@ writes the files under the bot's directory (`.factory-scratch/attachments/<uuid>
 `/work/bot` for a container turn) before the agent gets the turn. They are not bot files: the
 workspace sync never reads them back. The bot files the turn carries make room in the host frame
 for the files, base64.
+
+**Details of a reply** (`internal/bot/details.go`). A bot ends a reply with what the owner may also want
+to know, under a line that has only the word `Details`. The chat shows what is above the line, then
+that word as one quiet line that opens the rest in place. The message is kept as it was written
+(`bot_messages.body`), so search, the transcript, SQL and any reader that does not know of details have all of it,
+with the line in it. The last such line counts, outside code, with something to read above it and under
+it; a heading, bold or quoted "Details" (in a draft, say) stays in view.
+
+- *Elsewhere there is only what is above the line*: the notice on the phone, the bot list and Needs you.
+- *The chat's HTML* has the details as one block at the end (`<div data-details>`, its first line
+  "Details": `botReplyHTML`), which the app folds (`ts/bots_next/details.ts`). An older app shows that
+  block open, as plain text, and the app shows older HTML, without the block, whole.
+- *Copying* a reply whose closed line is in the selection copies the details too. A search result whose words are not
+  all in view opens them (`&find=` in its address has the words).
+- *Only for the owner*: what a bot answers another bot, what bots and agents write to it, and the
+  owner's own messages are shown and passed on as written.
 
 **The main chat** (`bots.owner_main`, `internal/bot/sides.go`, `owner_posts.go`, `returns.go`,
 `main_words.go`). A bot's main chat can be only its owner and the bot. The switch is per bot and off
@@ -5743,12 +5759,12 @@ turn settling asks for the next as soon as it is due:
   briefing, review and quick or urgent steps in its own turn, and verifying the brief's proof of
   done before reporting done). **Writing to the owner** covers only what the owner reads (briefs, notes,
   messages to bots and guest or business messages keep their own rules, and a style in the bot's own files
-  wins): the answer first, then one ask at most, never at the end; under 60 words for a simple question and about 80
-  for the rest, longer only for a draft, a list or what must be said (its mistakes, what is unsafe or broken, what
-  waits on the owner); plain words, full links, times in the owner's zone, and that a goal's answer, or a decision on
+  wins): the answer first, then one ask at most, in at most 60 words, and the rest as the reply's details (above),
+  with no limit for a draft to approve or a list the owner asked for. Its mistakes, who can wrongly get in or is locked out, what is
+  unsafe or broken and any question are never only in the details; what was checked, timing, small risks and what is unconfirmed go there. Plain words, full links, times in the owner's zone, and that a goal's answer, or a decision on
   the bot's own proposal or session request, wakes it by itself (Askers hear the decision, below), so it never asks for a
   "Done" (other approvals it checks itself). These shared rules are no
-  longer than they were before that section (`TestSharedRulesDoNotGrow`): add a rule by cutting another.
+  longer than they were before replies had details (`TestSharedRulesDoNotGrow`): add a rule by cutting another.
   Every turn, a continuing one too, starts with the time where the owner is, by its zone's name: the zone
   their phone or browser last reported when they sent a bot a message (`owner_time_zones`). When the home
   zone's clock (`NOTIFY_TIME_ZONE`) differs, its time is beside it, for the home and its guests, and an example shows how to write both
@@ -5819,7 +5835,7 @@ turn settling asks for the next as soon as it is due:
   version (`ownEdit`): a copy made from the save replaces it; else they are put together line by
   line, where the folder's wins only on lines it changed itself, a line both added is there once,
   and what cannot be told apart is a conflict as above. A turn with a message from the owner that
-  replied notifies the owner (`bot_reply`, plain text, bot name first; conversation `bot-<id>`,
+  replied notifies the owner (`bot_reply`, plain text without the reply's details, bot name first; conversation `bot-<id>`,
   link `/bots/<slug>?message=<id>`), as `notify_policy` and `quiet_hours` allow; a routine's posted reply is
   marked unread without alerting the phone, and turns with no owner message (delegated chats,
   intermediate goal rounds) send no reply notice and do not count as unread unless the bot calls
@@ -6053,7 +6069,7 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   own chat, if it is still there. An approved token's agent has 20 seconds to claim it by itself
   (`--wait` does) before it is told to. A bot or agent that decided its own
   proposal is not told; a withdrawal and an ask that expired tell no one.
-- `/bots/{slug}` (`?thread=`, `?message=` to open the chat at one message, and a workspace tab's name after `#`, as in `#memory`; an archived bot
+- `/bots/{slug}` (`?thread=`, `?message=` to open the chat at one message, with `&find=` the words a search found it by, and a workspace tab's name after `#`, as in `#memory`; an archived bot
   by its id, read-only): the chat beside the roster
   (on a phone, the whole screen, with a back arrow to `/bots`). One slim header row names the bot,
   with a ▾ menu of its threads (the 100 last active and the one shown;
@@ -6069,7 +6085,8 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   sideways inside themselves, with a shade at the edge that has more), yours sit in a tinted bubble
   on the right, what another bot or an agent wrote to the bot is on the left under its sender's name,
   and each has a quiet line
-  under it with its time and, once its turn's agent is known, a Transcript link. A reply from a backup
+  under it with its time and, once its turn's agent is known, a Transcript link. A reply's details are
+  closed under one line, Details (Details of a reply, above). A reply from a backup
   model has one more ("Answered by the backup model X: Y could not run."). While a turn
   runs, its reply appears at the foot of the chat as its agent writes it, only its changed blocks
   redrawn, under one line of what it is doing and for how long: its agent's last words on the way,

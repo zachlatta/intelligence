@@ -134,6 +134,7 @@ type botStreamMessage struct {
 	// these alone, that nothing marks as for the owner (bot_unread_messages has the same rule). The
 	// chat folds it. About is what such a message is about, in a line.
 	BetweenBots bool   `json:"betweenBots,omitempty"`
+	toBots      bool   // between bots, folded or not: a reply's details then stay as they were written
 	About       string `json:"about,omitempty"`
 	// Post is why a message from the bot's background work is in the main chat. CopyOf is the message
 	// there that this one, in the thread that asked, is a copy of: the owner's answer to such a post.
@@ -217,8 +218,9 @@ func botRemark(text string) bool {
 	return utf8.RuneCountInString(text) <= botRemarkRunes && !strings.Contains(text, "\n\n")
 }
 
-// readBotActivity is what agent on host has done since seq floor (the turn's first entry), for turn.
-func readBotActivity(ctx context.Context, v viewer, host, agent string, floor int, turn string) (botStreamActivity, error) {
+// readBotActivity is what agent on host has done since seq floor (the turn's first entry), for turn; toBots:
+// that turn answers other bots, not the owner.
+func readBotActivity(ctx context.Context, v viewer, host, agent string, floor int, turn string, toBots bool) (botStreamActivity, error) {
 	act := botStreamActivity{TurnID: turn, AgentID: agent, Steps: []botStreamStep{}}
 	// of a tool call only what names it: its output can be large
 	rows, err := v.pool.Query(ctx, `SELECT seq_start, kind, CASE WHEN kind = 'assistant_message' THEN text ELSE '' END,
@@ -295,6 +297,9 @@ func readBotActivity(ctx context.Context, v viewer, host, agent string, floor in
 	}
 	if act.Text != "" {
 		act.HTML = string(localMarkdown(act.Text))
+		if !toBots {
+			act.HTML = botReplyHTML(act.Text, func(s string) string { return string(localMarkdown(s)) })
+		}
 	}
 	return act, nil
 }
@@ -485,7 +490,7 @@ func (a *app) readBotMessagesOrdered(ctx context.Context, r *http.Request, v vie
 	}
 	rows, err := v.pool.Query(ctx, `SELECT m.id, m.thread_id::text, m.role, m.origin_class, m.author, m.body, coalesce(m.turn_id::text, ''), coalesce(m.client_message_id, ''), m.created_at,
 			s.from_owner, s.sender, CASE WHEN m.role = 'bot' AND t.backup_for <> '' THEN t.provider || '/' || t.model ELSE '' END, CASE WHEN m.role = 'bot' THEN coalesce(t.backup_for, '') ELSE '' END,
-			bs.between_bots AND NOT h.is_background, -- there it is all there is, so nothing is folded
+			bs.between_bots, bs.between_bots AND NOT h.is_background, -- there it is all there is, so nothing is folded
 			coalesce(o.id, 0), coalesce(o.thread_id::text, ''),
 			CASE WHEN m.role <> 'user' THEN NULL WHEN t.id IS NULL THEN m.created_at WHEN t.retry_of_turn_id IS NULL THEN coalesce(t.started_at, t.finished_at)
 				ELSE (WITH RECURSIVE tries AS (SELECT x.id, x.retry_of_turn_id, x.started_at FROM bot_turns x WHERE x.id = t.retry_of_turn_id
@@ -503,7 +508,7 @@ func (a *app) readBotMessagesOrdered(ctx context.Context, r *http.Request, v vie
 	msgs, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (botStreamMessage, error) {
 		var m botStreamMessage
 		var of botStreamRef
-		if err := r.Scan(&m.ID, &m.ThreadID, &m.Role, &m.OriginClass, &m.Author, &m.Body, &m.TurnID, &m.ClientMessageID, &m.CreatedAt, &m.FromOwner, &m.Sender, &m.BackupModel, &m.BackupFor, &m.BetweenBots, &of.ID, &of.ThreadID, &m.WaitedUntil); err != nil {
+		if err := r.Scan(&m.ID, &m.ThreadID, &m.Role, &m.OriginClass, &m.Author, &m.Body, &m.TurnID, &m.ClientMessageID, &m.CreatedAt, &m.FromOwner, &m.Sender, &m.BackupModel, &m.BackupFor, &m.toBots, &m.BetweenBots, &of.ID, &of.ThreadID, &m.WaitedUntil); err != nil {
 			return m, err
 		}
 		if of.ID != 0 { // the owner's own words, passed on
@@ -551,7 +556,12 @@ func (a *app) readBotMessagesOrdered(ctx context.Context, r *http.Request, v vie
 	}
 	for i := range msgs {
 		msgs[i].Post = postOf[msgs[i].ID]
-		msgs[i].HTML = botMessageHTML(msgs[i].Body, files)
+		render := func(s string) string { return botMessageHTML(s, files) }
+		if msgs[i].Role == "bot" && !msgs[i].toBots {
+			msgs[i].HTML = botReplyHTML(msgs[i].Body, render)
+		} else {
+			msgs[i].HTML = render(msgs[i].Body)
+		}
 		if cards := cardsByMsg[msgs[i].ID]; len(cards) > 0 {
 			msgs[i].Cards = cards
 		}
@@ -605,6 +615,17 @@ func botMessageHTML(body string, files map[string]botAttachment) string {
 		return `<span class="bot-attachment" data-attachment-id="` + id + `" data-media-type="` + html.EscapeString(a.MediaType) +
 			`" data-name="` + html.EscapeString(name) + `">` + html.EscapeString(name) + `</span>`
 	})
+}
+
+// botReplyHTML is what a bot says to its owner, rendered. Its details (bot.SplitDetails) are one block at the
+// end that starts with the line "Details": the app folds that block, and one that does not know it shows it
+// all. Raw HTML is escaped, so no message has such a block of its own making.
+func botReplyHTML(body string, render func(string) string) string {
+	view, details := bot.SplitDetails(body)
+	if details == "" {
+		return render(body)
+	}
+	return render(view) + "<div data-details><p>Details</p>\n" + render(details) + "</div>"
 }
 
 // readBotTurns is the thread's newest turns, newest first.
@@ -865,6 +886,7 @@ type botPageStreamer struct {
 	host, agent string
 	turn        string
 	floor       int
+	toBots      bool               // that turn answers other bots
 	activity    *botStreamActivity // the last activity sent; nil: none (or an empty one)
 	agents      <-chan struct{}
 	stopFollow  func()
@@ -1041,7 +1063,7 @@ func (s *botPageStreamer) follow() error {
 		return s.clearActivity()
 	}
 	var seq int
-	if err := s.v.pool.QueryRow(s.ctx, `SELECT transcript_seq FROM bot_turns WHERE id = $1`, s.state.ActiveTurnID).Scan(&seq); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+	if err := s.v.pool.QueryRow(s.ctx, `SELECT transcript_seq, kind = 'message' AND NOT from_owner FROM bot_turns WHERE id = $1`, s.state.ActiveTurnID).Scan(&seq, &s.toBots); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return err
 	}
 	s.floor = max(seq+1, 0)
@@ -1095,7 +1117,7 @@ func (s *botPageStreamer) sendActivity() error {
 	if s.agent == "" {
 		return nil
 	}
-	act, err := readBotActivity(s.ctx, s.v, s.host, s.agent, s.floor, s.turn)
+	act, err := readBotActivity(s.ctx, s.v, s.host, s.agent, s.floor, s.turn, s.toBots)
 	if err != nil {
 		return err
 	}

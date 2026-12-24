@@ -486,7 +486,8 @@ func noticeTx(ctx context.Context, tx pgx.Tx, b Bot, thread, kind, title, body, 
 	return noticeMessageTx(ctx, tx, b, thread, 0, kind, title, body, urgency, now)
 }
 
-// noticeMessageTx is noticeTx linking directly to msgID (when > 0) inside thread.
+// noticeMessageTx is noticeTx linking directly to msgID (when > 0) inside thread. The details of what a bot
+// wrote (SplitDetails) are for the chat.
 func noticeMessageTx(ctx context.Context, tx pgx.Tx, b Bot, thread string, msgID int64, kind, title, body, urgency string, now time.Time) (*pending, error) {
 	var quiet QuietHours
 	_ = json.Unmarshal(b.QuietHours, &quiet)
@@ -494,7 +495,7 @@ func noticeMessageTx(ctx context.Context, tx pgx.Tx, b Bot, thread string, msgID
 		return nil, nil
 	}
 	title = clipText(noticeTitle(b.Name, title), maxNoticeTitle)
-	body = clipText(webpush.PlainText(body), maxNoticeBodyRune)
+	body = clipText(webpush.PlainText(InView(body)), maxNoticeBodyRune)
 	url, err := noticeURLTx(ctx, tx, b, thread, msgID)
 	if err != nil {
 		return nil, err

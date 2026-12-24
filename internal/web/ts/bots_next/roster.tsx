@@ -267,7 +267,7 @@ function MessageResults(props: { query: string; searchedQuery: string; hits: Mes
           {hits.map((h) => {
             const botRef = h.archived ? h.botId : h.botSlug;
             const threadRef = h.isDefaultThread ? "" : h.threadId;
-            const to = { bot: botRef, thread: threadRef, message: h.id };
+            const to = { bot: botRef, thread: threadRef, message: h.id, find: highlightFor };
             const parts = snippetSegments(h.snippet, highlightFor);
             const speaker = hitSpeaker(h);
             return (

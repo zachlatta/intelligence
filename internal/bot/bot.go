@@ -185,7 +185,7 @@ type Bot struct {
 	PreferModel   bool `json:"preferModel"`
 	BGPreferModel bool `json:"bgPreferModel"`
 	// LegacyPrompt keeps a bot on the pre-two-tier prompt layout (bare skill paths, old skill rules)
-	// and omits account-level owner standing rules.
+	// and the old rules on replies to the owner, and omits account-level owner standing rules.
 	LegacyPrompt bool   `json:"legacyPrompt"`
 	Runtime      string `json:"runtime"`
 	Host         string `json:"host"`

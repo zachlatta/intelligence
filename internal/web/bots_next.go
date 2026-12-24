@@ -22,6 +22,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/zachlatta/intelligence/internal/bot"
 	"github.com/zachlatta/intelligence/internal/fleet"
 )
 
@@ -175,7 +176,7 @@ func readBotRoster(ctx context.Context, p *pgxpool.Pool) (botRoster, error) {
 				row.LastMessageAt = &at
 			}
 			if b.WaitingGoalID != "" {
-				row.Waiting = &botWaitingGoal{ID: b.WaitingGoalID, ThreadID: b.WaitingGoalThread, Title: b.WaitingGoalTitle, Question: botQuestionText(b.WaitingQuestion)}
+				row.Waiting = &botWaitingGoal{ID: b.WaitingGoalID, ThreadID: b.WaitingGoalThread, Title: b.WaitingGoalTitle, Question: botQuestionText(bot.InView(b.WaitingQuestion))}
 			}
 			out.Bots = append(out.Bots, row)
 		}

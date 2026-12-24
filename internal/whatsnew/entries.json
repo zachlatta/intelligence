@@ -1,5 +1,13 @@
 [
   {
+    "id": "bot-reply-details",
+    "released": "2026-12-24",
+    "title": "Bots answer short, with the details one tap away",
+    "summary": "A bot's reply in Bots (/bots) now shows the answer first. What it checked, timing, small risks and what it could not confirm are under one quiet line, Details: tap it and they open in place. Mistakes, questions and what is unsafe or broken are never only in there. The notice on your phone, the bot list and Needs you show just the answer. Copy and search still have all of it, and a search result inside the details opens them. A bot whose Settings say Use legacy prompt writes as before until you untick it.",
+    "media": "bot-reply-details.gif",
+    "mediaAlt": "A bot's chat on a phone at /bots, on a local instance with throwaway data: a two-sentence reply about a cactus bed with a line, Details, under it. A tap on the line opens a list of what was checked, changed and not confirmed."
+  },
+  {
     "id": "measured-light-runs",
     "released": "2026-12-23",
     "title": "Small jobs start even when a host's CPU is busy",

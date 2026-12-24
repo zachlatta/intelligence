@@ -7,6 +7,7 @@ import { elapsed } from "../bots/logic";
 import { mountMCPAppCard, type MountedMCPApp } from "../bots/mcp_host";
 import { showFiles } from "./attachments";
 import { doingNow, startText, type ChatItem, type FoldItem, type OutMessage } from "./chatstate";
+import { hitInDetails, splitDetails } from "./details";
 import { patchHTML } from "./html";
 import { parseRoute } from "./router";
 import { AnswerButton, cx, Icon, Link, MessageLink, Time, useApp, useEngine, type Chat } from "./ui";
@@ -22,6 +23,33 @@ export function Html({ html, className }: { html: string; className?: string }):
     void showFiles(added, (text, warn) => engine.say(text, warn));
   }, [html, engine]);
   return <div ref={ref} className={cx("prose", className)} />;
+}
+
+/** ReplyText is a bot's reply: what it says at once, then one quiet line that opens its details in place. */
+function ReplyText({ html, find, foundAt }: { html: string; find: string; foundAt: number }): ReactNode {
+  const { view, details } = splitDetails(html);
+  return (
+    <>
+      <Html html={view} className="text-base" />
+      {details && <ReplyDetails html={details} found={find !== "" && hitInDetails(view, find)} foundAt={foundAt} />}
+    </>
+  );
+}
+
+function ReplyDetails({ html, found, foundAt }: { html: string; found: boolean; foundAt: number }): ReactNode {
+  const engine = useEngine();
+  const [open, setOpen] = useState(false);
+  useLayoutEffect(() => { if (found) setOpen(true); }, [found, foundAt]); // a search hit in it opens it, each time it is gone to
+  return (
+    <details className="group/more mt-1" open={open} onToggle={(e) => setOpen(e.currentTarget.open)} data-reply-details>
+      <summary className="tap -ml-2 inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[13.5px] text-muted hover:bg-raised"
+        onClick={(e) => { engine.haptics.play("tick"); e.currentTarget.dispatchEvent(new CustomEvent("bots-next:hold", { bubbles: true })); }}>
+        <span data-details-label>Details</span>
+        <span className="inline-flex transition-transform group-open/more:rotate-180"><Icon name="chevron" size={14} /></span>
+      </summary>
+      <Html html={html} className="mt-1 text-base" />
+    </details>
+  );
 }
 
 function addCopyButtons(root: HTMLElement): void {
@@ -174,7 +202,7 @@ function PostFoot({ post, chat, saved }: { post: BotStreamPost; chat: Chat; save
 }
 
 /** BotReply is a bot's reply, live (turn) or posted (message). One for another bot (to) shows only what is being done: it will be folded. */
-function BotReply(props: { message: BotStreamMessage | null; turn: BotStreamTurn | null; html: string; doing: string; steps: BotStreamStep[]; startedAt?: string; to?: string; agentUrl: string; saved: boolean; send: (text: string) => Promise<void>; chat: Chat; post?: BotStreamPost }): ReactNode {
+function BotReply(props: { message: BotStreamMessage | null; turn: BotStreamTurn | null; html: string; doing: string; steps: BotStreamStep[]; startedAt?: string; to?: string; agentUrl: string; saved: boolean; send: (text: string) => Promise<void>; chat: Chat; post?: BotStreamPost; find?: string; foundAt?: number }): ReactNode {
   const [open, setOpen] = useState(false); // steps the reader opened stay open as they change
   const { message, turn, steps, startedAt, to, chat, post } = props;
   const html = to ? "" : props.html;
@@ -185,7 +213,7 @@ function BotReply(props: { message: BotStreamMessage | null; turn: BotStreamTurn
     <>
       {(turn || steps.length > 0) && <Doing text={text} steps={steps} turn={turn} open={open} onToggle={setOpen} />}
       {post && <PostReason post={post} chat={chat} />}
-      {html && <Html html={html} className="text-base" />}
+      {html && <ReplyText html={html} find={props.find ?? ""} foundAt={props.foundAt ?? 0} />}
       {post && <PostFoot post={post} chat={chat} saved={props.saved} />}
       {message?.cards?.map((c) => c.appUrl && <McpApp key={c.id} card={c} saved={props.saved} send={props.send} />)}
       {message?.backupModel && (
@@ -322,7 +350,7 @@ export const FoldRow = memo(function FoldRow({ item, open, toggle }: { item: Fol
   );
 }, (a, b) => a.open === b.open && a.toggle === b.toggle && (["key", "who", "about", "count", "failed", "from", "to"] as const).every((k) => a.item[k] === b.item[k]));
 
-export const Row = memo(function Row({ chat, item, saved = false, highlighted = false, send, retry, retryLabel = "Retry" }: { chat: Chat; item: Exclude<ChatItem, FoldItem>; saved?: boolean; highlighted?: boolean; send: (text: string) => Promise<void>; retry: (turnId: string) => Promise<boolean>; retryLabel?: string }): ReactNode {
+export const Row = memo(function Row({ chat, item, saved = false, highlighted = false, find = "", foundAt = 0, send, retry, retryLabel = "Retry" }: { chat: Chat; item: Exclude<ChatItem, FoldItem>; saved?: boolean; highlighted?: boolean; find?: string; foundAt?: number; send: (text: string) => Promise<void>; retry: (turnId: string) => Promise<boolean>; retryLabel?: string }): ReactNode {
   const role = item.kind === "message" ? item.message.role : item.kind === "out" ? "user" : item.kind === "start" ? "system" : "bot";
   const id = item.kind === "message" ? item.message.id : undefined;
   const turn = item.kind === "message" ? item.message.turnId : item.kind === "out" ? undefined : item.kind === "start" ? item.start.turnId : item.turn.id;
@@ -335,7 +363,7 @@ export const Row = memo(function Row({ chat, item, saved = false, highlighted = 
     start={item.kind === "message" ? item.start : undefined} next={item.kind === "message" && item.next} retry={retry} retryLabel={retryLabel} />;
   else if (role === "bot") {
     body = item.kind === "message"
-      ? <BotReply chat={chat} post={item.post} message={item.message} turn={null} html={item.message.html} doing="" steps={item.steps} startedAt={item.startedAt} agentUrl={item.agentUrl} saved={saved} send={send} />
+      ? <BotReply chat={chat} post={item.post} message={item.message} turn={null} html={item.message.html} doing="" steps={item.steps} startedAt={item.startedAt} agentUrl={item.agentUrl} saved={saved} send={send} find={find} foundAt={foundAt} />
       : item.kind === "live" && <BotReply chat={chat} message={null} turn={item.turn} html={item.activity?.html ?? ""} doing={item.activity?.doing ?? ""} steps={item.activity?.steps ?? []} to={item.to} agentUrl="" saved={saved} send={send} />;
   } else if (item.kind === "message") body = <Html html={item.message.html} className="text-center text-[13px] text-muted" />;
   return (
@@ -344,7 +372,7 @@ export const Row = memo(function Row({ chat, item, saved = false, highlighted = 
       {body}
     </article>
   );
-}, (a, b) => a.chat === b.chat && a.saved === b.saved && a.highlighted === b.highlighted && a.send === b.send && a.retry === b.retry && a.retryLabel === b.retryLabel && sameItem(a.item, b.item));
+}, (a, b) => a.chat === b.chat && a.saved === b.saved && a.highlighted === b.highlighted && a.find === b.find && a.foundAt === b.foundAt && a.send === b.send && a.retry === b.retry && a.retryLabel === b.retryLabel && sameItem(a.item, b.item));
 
 function sameItem(a: ChatItem, b: ChatItem): boolean {
   if (a.kind === "message" && b.kind === "message") return a.message === b.message && a.agentUrl === b.agentUrl && a.start === b.start && a.next === b.next && a.post === b.post && (a.steps === b.steps || (!a.steps.length && !b.steps.length));
