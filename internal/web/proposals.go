@@ -17,6 +17,43 @@ func (a *app) proposalURL(r *http.Request, id string) string {
 	return requestOrigin(a.cfg, r) + "/workflow-proposals/" + id
 }
 
+// proposedAnswer is what the proposer hears: the proposal, and where the owner decides it. Of a change for
+// several bots (botIds) it is the first one, whose page shows all that are the same change, with each in Proposals.
+type proposedAnswer struct {
+	ID          string        `json:"id"`
+	ApprovalURL string        `json:"approvalURL"`
+	EmbedURL    string        `json:"embedURL,omitempty"` // the MCP tool's, for the card in the chat
+	Warning     string        `json:"warning,omitempty"`
+	Proposals   []proposedBot `json:"proposals,omitempty"`
+}
+
+type proposedBot struct {
+	Bot         string `json:"bot"` // as the request names it
+	ID          string `json:"id"`
+	ApprovalURL string `json:"approvalURL"`
+}
+
+// propose files req as proposer's, for each bot when it names several.
+func (a *app) propose(ctx context.Context, r *http.Request, account int64, proposer string, req workflow.ProposalRequest) (proposedAnswer, error) {
+	if req.BotIDs == nil {
+		id, err := a.wf.Propose(ctx, account, proposer, req)
+		if err != nil {
+			return proposedAnswer{}, err
+		}
+		return proposedAnswer{ID: id, ApprovalURL: a.proposalURL(r, id), Warning: a.proposalHostWarning(ctx, req)}, nil
+	}
+	filed, err := a.wf.ProposeEach(ctx, account, proposer, req)
+	var out proposedAnswer
+	for i, p := range filed {
+		one := proposedBot{Bot: p.Bot, ID: p.ID, ApprovalURL: a.proposalURL(r, p.ID)}
+		if i == 0 {
+			out.ID, out.ApprovalURL = one.ID, one.ApprovalURL
+		}
+		out.Proposals = append(out.Proposals, one)
+	}
+	return out, err
+}
+
 func (a *app) proposeWorkflow(acct accounts.Account, host string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req workflow.ProposalRequest
@@ -24,19 +61,14 @@ func (a *app) proposeWorkflow(acct accounts.Account, host string) http.HandlerFu
 			return
 		}
 		ctx := workflow.WithProposalFilerAgent(r.Context(), r.Header.Get(workflow.AgentHeader))
-		id, err := a.wf.Propose(ctx, acct.ID, "host:"+host, req)
+		out, err := a.propose(ctx, r, acct.ID, "host:"+host, req)
 		if err != nil {
 			workflowError(w, err)
 			return
 		}
-		url := a.proposalURL(r, id)
-		w.Header().Set("Location", url)
+		w.Header().Set("Location", out.ApprovalURL)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(201)
-		out := map[string]string{"id": id, "approvalURL": url}
-		if warning := a.proposalHostWarning(ctx, req); warning != "" {
-			out["warning"] = warning
-		}
 		_ = json.NewEncoder(w).Encode(out)
 	}
 }
@@ -112,7 +144,7 @@ func (a *app) decideProposal(action string) func(viewer) http.HandlerFunc {
 // maxBatchMixed: one card shows one change once and lists every bot it is for, so however many bots
 // that is, all of it was read. Other proposals each say something of their own.
 const (
-	maxBatchApprove = 100
+	maxBatchApprove = workflow.MaxBotsAtOnce
 	maxBatchMixed   = 10
 )
 
@@ -193,13 +225,14 @@ func (a *app) approveProposalsBatch(v viewer) http.HandlerFunc {
 					Message: "declares " + slots + "; approve it on its own"})
 				continue
 			}
-			ctx := r.Context()
+			ctx := workflow.DecidedTogether(r.Context())
 			if rev := revisions[id]; rev > 0 {
 				ctx = workflow.WithExpectedProposalRevision(ctx, rev)
 			}
 			err := a.wf.DecideWithSecrets(ctx, v.acct.ID, v.acct.Username, id, "approve", "", nil)
 			results = append(results, batchApproveResult(id, err))
 		}
+		a.wf.TellOfDecisions(r.Context())
 		writeJSON(w, approveProposalsBatchResponse{Results: results})
 	}
 }
@@ -223,13 +256,14 @@ func (a *app) rejectProposalsBatch(v viewer) http.HandlerFunc {
 		}
 		results := make([]rejectProposalsBatchResult, 0, len(body.IDs))
 		for _, id := range body.IDs {
-			ctx := r.Context()
+			ctx := workflow.DecidedTogether(r.Context())
 			if rev := revisions[id]; rev > 0 {
 				ctx = workflow.WithExpectedProposalRevision(ctx, rev)
 			}
 			err := a.wf.DecideWithSecrets(ctx, v.acct.ID, v.acct.Username, id, "reject", reason, nil)
 			results = append(results, batchRejectResult(id, err))
 		}
+		a.wf.TellOfDecisions(r.Context())
 		writeJSON(w, rejectProposalsBatchResponse{Results: results})
 	}
 }

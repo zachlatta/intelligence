@@ -161,7 +161,8 @@ type needsYouRow struct {
 	PostID      string `json:"postId"`
 	PostBotName string `json:"postBotName"`
 	PostText    string `json:"postText"` // as plain text on one line
-	// PostRequestID is the request it is about: ID, or another of the group's (BotUpdate.Members).
+	// PostRequestID is the request it is about: ID, or another of the group's (BotUpdate.Members). "" when it links
+	// to several of the group.
 	PostRequestID string `json:"postRequestId"`
 }
 
@@ -176,7 +177,9 @@ type needsYou struct {
 func readNeedsYou(ctx context.Context, p *pgxpool.Pool) (needsYou, error) {
 	rows, err := p.Query(ctx, `SELECT kind, id::text, coalesce(bot_id::text, ''), coalesce(thread_id::text, ''), asker, left(title, 1000), left(detail, 2000), action, revision,
 		asked_at, older, advice_bot_name, advice_verdict, advice_reason, advice_about_self, from_primary_bot, more_waiting, link,
-		coalesce(post_id::text, ''), post_bot_name, post_title, left(post_body, 4000), coalesce(post_request_id::text, ''),
+		coalesce(post_id::text, ''), post_bot_name, post_title, left(post_body, 4000), 
+		CASE WHEN (SELECT count(*) FROM unnest(group_ids) g WHERE position('/workflow-proposals/' || g IN lower(post_title || ' ' || post_body)) > 0) > 1 THEN ''
+			ELSE coalesce(post_request_id::text, '') END,
 		asker_kind, asker_verified, coalesce(asker_run_id::text, ''), asker_host, asker_claimed, reason, operation, group_key, group_count,
 		count(*) OVER ()::int, count(*) FILTER (WHERE NOT older) OVER ()::int FROM needs_you ORDER BY older, asked_at DESC, id LIMIT $1`, needsYouMost)
 	if err != nil {

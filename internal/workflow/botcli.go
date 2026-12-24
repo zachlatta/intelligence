@@ -77,7 +77,9 @@ Change, as an agent with an agent approval token (INTELLIGENCE_AGENT_TOKEN, --to
 Propose bot changes for human review (this host's key, no agent token needed; prints id and approvalURL;
 include --reason saying which request of the owner's this belongs to, and make the first line of --summary say in plain words what changes for the owner):
   intelligence bot propose create --slug <slug> --name <name> --summary <text> [--reason <text>] [--run <id>] [--proposed-by <name>] [...]
-  intelligence bot propose update <bot> --summary <text> [--reason <text>] [--run <id>] [--proposed-by <name>] [--base-updated-at <RFC3339>] [...]
+  intelligence bot propose update <bot>[,<bot>...] --summary <text> [--reason <text>] [--run <id>] [--proposed-by <name>] [--base-updated-at <RFC3339>] [...]
+      Several bots, separated by commas, get the same change with one summary: it is proposed for all of them or
+      for none, and the owner sees one card for those it changes from the same values. One link shows the card.
       e.g. to let one bot run three turns at once: intelligence bot propose update <bot> --max-turns 3 --summary "Chat while it works" --reason "Owner asked in chat"
       [--legacy-prompt[=false]], on create too, keeps a bot on the previous prompt text, without About
       you: only the owner changes it (/bots, Settings) or approves it, never an agent token.
@@ -333,6 +335,22 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 		}
 		return pos[0], nil
 	}
+	// bots is bot, or several in one word with commas between them.
+	bots := func() ([]string, error) {
+		if len(pos) > 1 {
+			return nil, fmt.Errorf("name several bots in one word, with commas and no spaces: %s", strings.Join(pos, ","))
+		}
+		if len(pos) == 0 {
+			return nil, errors.New("name the bot: its slug or id, or several with commas between them")
+		}
+		refs := strings.Split(pos[0], ",")
+		for _, ref := range refs {
+			if !botRefRe.MatchString(ref) {
+				return nil, fmt.Errorf("%q does not name each bot by its slug or id, with commas between them", pos[0])
+			}
+		}
+		return refs, nil
+	}
 	tok := func() (string, error) {
 		t, _, err := c.token(*tokenFile, *tokenID)
 		return t, err
@@ -525,7 +543,7 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 			req["operation"] = "bot_create"
 			req["bot"] = buildCreateSpec()
 		case "update":
-			ref, err := bot()
+			refs, err := bots()
 			if err != nil {
 				return usage(err)
 			}
@@ -534,7 +552,11 @@ func BotCLI(ctx context.Context, args []string, getenv func(string) string, stdi
 				return usage(errors.New("propose update needs at least one field flag"))
 			}
 			req["operation"] = "bot_update"
-			req["botId"] = ref
+			if len(refs) == 1 {
+				req["botId"] = refs[0]
+			} else if req["botIds"] = refs; *baseUpdatedAt != "" {
+				return usage(errors.New("--base-updated-at goes with one bot"))
+			}
 			if *baseUpdatedAt != "" {
 				req["baseUpdatedAt"] = *baseUpdatedAt
 			}

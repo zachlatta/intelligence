@@ -45,6 +45,7 @@ type ProposalRequest struct {
 	// Bot lifecycle proposal fields (bot_create, bot_update, bot_delete, bot_unarchive).
 	BotID         string          `json:"botId,omitempty"`
 	BotSlug       string          `json:"botSlug,omitempty"`
+	BotIDs        []string        `json:"botIds,omitempty"` // of a bot_update for several, ids or slugs: ProposeEach
 	BaseUpdatedAt string          `json:"baseUpdatedAt,omitempty"`
 	Bot           json.RawMessage `json:"bot,omitempty"`
 	ReplacesID    string          `json:"replacesId,omitempty"`
@@ -68,6 +69,7 @@ type ProposalRequest struct {
 
 type proposalFilerAgentKey struct{}
 type expectedProposalRevisionKey struct{}
+type decidedTogetherKey struct{}
 
 // WithProposalFilerAgent attaches the server-observed filing agent identity (e.g. X-Paseo-Agent
 // header) to ctx so Propose records it in workflow_proposals.filed_by_agent_id.
@@ -94,6 +96,15 @@ func expectedProposalRevisionOf(ctx context.Context) int {
 	}
 	return 0
 }
+
+// DecidedTogether marks a decision made with ctx as one of several that one act of the owner's makes. Its
+// caller has the askers told after the last of them (TellOfDecisions), so that each hears of them once.
+func DecidedTogether(ctx context.Context) context.Context {
+	return context.WithValue(ctx, decidedTogetherKey{}, true)
+}
+
+// TellOfDecisions tells the askers of decisions made with DecidedTogether.
+func (e *Engine) TellOfDecisions(ctx context.Context) { e.afterCommit(ctx, e.TellAskersBestEffort) }
 
 // Withdraw only removes the caller's pending proposal; it never edits workflows.
 func (e *Engine) Withdraw(ctx context.Context, account int64, proposer, id, reason string) error {
@@ -146,161 +157,232 @@ func (e *Engine) auditProposal(ctx context.Context, tx pgx.Tx, account int64, id
 	})
 }
 
+// MaxBotsAtOnce is the most bots that one request proposes a change for, and one decision takes.
+const MaxBotsAtOnce = 100
+
+// FiledProposal is a proposal of a request for several bots, and the bot it is for as the request names it.
+type FiledProposal struct{ Bot, ID string }
+
 // Propose records a reviewed workflow edit or run request without applying it.
 func (e *Engine) Propose(ctx context.Context, account int64, proposer string, r ProposalRequest) (string, error) {
+	if r.BotIDs != nil {
+		return "", bad("one proposal is for one bot: botIds files several")
+	}
+	var id string
+	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+		var err error
+		id, _, err = e.proposeTx(ctx, tx, account, proposer, r)
+		return err
+	})
+	return id, err
+}
+
+// ProposeEach proposes the bot_update r for each bot that r.BotIDs names: for all of them or for none.
+func (e *Engine) ProposeEach(ctx context.Context, account int64, proposer string, r ProposalRequest) ([]FiledProposal, error) {
+	switch {
+	case r.Operation != "bot_update":
+		return nil, bad("botIds is only supported for bot_update")
+	case r.BotID != "" || r.BotSlug != "":
+		return nil, bad("give either botIds, or botId or botSlug for one bot")
+	case r.BaseUpdatedAt != "" || r.ReplacesID != "":
+		return nil, bad("baseUpdatedAt and replacesId go with one bot, not with botIds")
+	case len(r.BotIDs) == 0 || len(r.BotIDs) > MaxBotsAtOnce:
+		return nil, bad("botIds names 1 to %d bots", MaxBotsAtOnce)
+	}
+	refs := r.BotIDs
+	r.BotIDs = nil
+	filed := make([]FiledProposal, 0, len(refs))
+	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+		named := map[string]string{} // by the bot's id, how the request names it
+		for _, ref := range refs {
+			if r.BotID = strings.TrimSpace(ref); r.BotID == "" {
+				return bad("botIds names each bot by its id or slug")
+			}
+			id, botID, err := e.proposeTx(ctx, tx, account, proposer, r)
+			if err != nil {
+				return ofBot(r.BotID, err)
+			}
+			if other, twice := named[botID]; twice {
+				return bad("botIds names one bot twice: %s and %s", other, r.BotID)
+			}
+			named[botID] = r.BotID
+			filed = append(filed, FiledProposal{Bot: r.BotID, ID: id})
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return filed, nil
+}
+
+// ofBot says which of several bots err is about, and that none was proposed for.
+func ofBot(ref string, err error) error {
+	var refusal *Refusal
+	switch {
+	case errors.Is(err, ErrNotFound):
+		return bad("no bot %s: nothing was proposed", ref)
+	case errors.As(err, &refusal):
+		return &Refusal{Conflict: refusal.Conflict, Forbidden: refusal.Forbidden, Msg: ref + ": " + refusal.Msg + " (nothing was proposed)"}
+	default:
+		return err
+	}
+}
+
+// proposeTx checks and records r, and is the proposal's id and that of the bot it changes, if any.
+func (e *Engine) proposeTx(ctx context.Context, tx pgx.Tx, account int64, proposer string, r ProposalRequest) (string, string, error) {
 	if r.ReplacesID != "" && !uuidRe.MatchString(r.ReplacesID) {
-		return "", bad("replacesId must be a proposal UUID")
+		return "", "", bad("replacesId must be a proposal UUID")
 	}
 	if len(r.ProposedBy) > 500 || len(r.RunID) > 200 {
-		return "", bad("proposedBy or runId is too long")
+		return "", "", bad("proposedBy or runId is too long")
 	}
 	r.Reason = strings.TrimSpace(r.Reason)
 	if strings.ContainsRune(r.Reason, 0) {
-		return "", bad("reason cannot contain a NUL character")
+		return "", "", bad("reason cannot contain a NUL character")
 	}
 	if len(r.Reason) > 500 {
-		return "", bad("reason is longer than 500 bytes")
+		return "", "", bad("reason is longer than 500 bytes")
 	}
 	if strings.TrimSpace(r.Summary) == "" || len(r.Summary) > 2000 {
-		return "", bad("summary is required (up to 2000 characters)")
+		return "", "", bad("summary is required (up to 2000 characters)")
 	}
 	isBot := IsBotOperation(r.Operation)
 	hasBot := len(bytes.TrimSpace(r.Bot)) > 0 && string(bytes.TrimSpace(r.Bot)) != "null"
 	switch r.Operation {
 	case "create":
 		if r.WorkflowID != "" || r.BaseVersion != 0 {
-			return "", bad("create takes no workflowId or baseVersion")
+			return "", "", bad("create takes no workflowId or baseVersion")
 		}
 	case "update", "delete":
 		if !uuidRe.MatchString(r.WorkflowID) || r.BaseVersion < 1 {
-			return "", bad("workflowId and baseVersion are required")
+			return "", "", bad("workflowId and baseVersion are required")
 		}
 	case "run": // baseVersion is an optional drift guard; the current state is snapshotted.
 		if !uuidRe.MatchString(r.WorkflowID) || r.BaseVersion < 0 {
-			return "", bad("run requires workflowId; baseVersion is optional")
+			return "", "", bad("run requires workflowId; baseVersion is optional")
 		}
 		if strings.TrimSpace(r.Input) == "" || len(r.Input) > 1<<20 {
-			return "", bad("run input must contain 1 to 1048576 bytes")
+			return "", "", bad("run input must contain 1 to 1048576 bytes")
 		}
 	case "bot_create":
 		if r.BotID != "" || r.BotSlug != "" || r.BaseUpdatedAt != "" {
-			return "", bad("bot_create takes no botId, botSlug or baseUpdatedAt")
+			return "", "", bad("bot_create takes no botId, botSlug or baseUpdatedAt")
 		}
 		if !hasBot {
-			return "", bad("bot is required for bot_create")
+			return "", "", bad("bot is required for bot_create")
 		}
 	case "bot_update":
 		if strings.TrimSpace(r.BotID) != "" && strings.TrimSpace(r.BotSlug) != "" {
-			return "", bad("give either botId or botSlug, not both")
+			return "", "", bad("give either botId or botSlug, not both")
 		}
 		if strings.TrimSpace(r.BotID) == "" && strings.TrimSpace(r.BotSlug) == "" {
-			return "", bad("botId or botSlug is required for bot_update")
+			return "", "", bad("botId or botSlug is required for bot_update")
 		}
 		if !hasBot {
-			return "", bad("bot is required for bot_update")
+			return "", "", bad("bot is required for bot_update")
 		}
 	case "bot_delete":
 		if strings.TrimSpace(r.BotID) != "" && strings.TrimSpace(r.BotSlug) != "" {
-			return "", bad("give either botId or botSlug, not both")
+			return "", "", bad("give either botId or botSlug, not both")
 		}
 		if strings.TrimSpace(r.BotID) == "" && strings.TrimSpace(r.BotSlug) == "" {
-			return "", bad("botId or botSlug is required for bot_delete")
+			return "", "", bad("botId or botSlug is required for bot_delete")
 		}
 		if hasBot {
-			return "", bad("bot_delete takes no bot")
+			return "", "", bad("bot_delete takes no bot")
 		}
 	case "bot_unarchive": // bot is optional: {"slug": <a new short name>} when a live bot has its own
 		if strings.TrimSpace(r.BotID) != "" && strings.TrimSpace(r.BotSlug) != "" {
-			return "", bad("give either botId or botSlug, not both")
+			return "", "", bad("give either botId or botSlug, not both")
 		}
 		if strings.TrimSpace(r.BotID) == "" && strings.TrimSpace(r.BotSlug) == "" {
-			return "", bad("botId or botSlug is required for bot_unarchive")
+			return "", "", bad("botId or botSlug is required for bot_unarchive")
 		}
 	default:
-		return "", bad("operation must be create, update, delete, run, bot_create, bot_update, bot_delete or bot_unarchive")
+		return "", "", bad("operation must be create, update, delete, run, bot_create, bot_update, bot_delete or bot_unarchive")
 	}
 	if isBot {
 		if r.WorkflowID != "" || r.BaseVersion != 0 || r.Workflow != nil {
-			return "", bad("%s takes no workflowId, baseVersion or workflow", r.Operation)
+			return "", "", bad("%s takes no workflowId, baseVersion or workflow", r.Operation)
 		}
 		if e.BotProposals == nil {
-			return "", bad("bot proposals are not enabled on this server")
+			return "", "", bad("bot proposals are not enabled on this server")
 		}
 	} else {
 		if r.BotID != "" || r.BotSlug != "" || r.BaseUpdatedAt != "" || hasBot {
-			return "", bad("botId, botSlug, baseUpdatedAt and bot are only supported for bot_create, bot_update, bot_delete and bot_unarchive proposals")
+			return "", "", bad("botId, botSlug, baseUpdatedAt and bot are only supported for bot_create, bot_update, bot_delete and bot_unarchive proposals")
 		}
 	}
 	if r.Operation != "run" && r.Input != "" {
-		return "", bad("input is only supported for run proposals")
+		return "", "", bad("input is only supported for run proposals")
 	}
 	if r.Operation != "run" && (len(r.DependsOn) > 0 || strings.TrimSpace(r.DependencyCondition) != "") {
-		return "", bad("dependsOn and dependencyCondition are only supported for run proposals")
+		return "", "", bad("dependsOn and dependencyCondition are only supported for run proposals")
 	}
 	if len(r.SecretSlots) > 0 {
 		if r.Operation != "run" {
-			return "", bad("secretSlots is only supported for run proposals")
+			return "", "", bad("secretSlots is only supported for run proposals")
 		}
 		var err error
 		r.SecretSlots, err = ValidateSecretSlots(r.SecretSlots)
 		if err != nil {
-			return "", err
+			return "", "", err
 		}
 	}
 	if len(r.DependsOn) > 0 || strings.TrimSpace(r.DependencyCondition) != "" {
 		if _, err := normalizeDependencyCondition(r.DependencyCondition); err != nil {
-			return "", err
+			return "", "", err
 		}
 	}
 	r.Host = strings.TrimSpace(r.Host)
 	if r.Host != "" {
 		if r.Operation != "run" {
-			return "", bad("host is only supported for run proposals")
+			return "", "", bad("host is only supported for run proposals")
 		}
 		if !hostclient.ValidName(r.Host) {
-			return "", bad("%q is not a host's name", r.Host)
+			return "", "", bad("%q is not a host's name", r.Host)
 		}
 	}
 	r.Repo = strings.TrimSpace(r.Repo)
 	if r.Repo != "" {
 		if r.Operation != "run" {
-			return "", bad("repo is only supported for run proposals")
+			return "", "", bad("repo is only supported for run proposals")
 		}
 		if strings.ContainsRune(r.Repo, 0) {
-			return "", bad("repo cannot contain a NUL character")
+			return "", "", bad("repo cannot contain a NUL character")
 		}
 	}
 	switch {
 	case isBot: // e.BotProposals.PrepareProposalTx validates the bot payload in the transaction.
 	case r.Operation == "delete" || r.Operation == "run":
 		if r.Workflow != nil {
-			return "", bad("%s takes no workflow", r.Operation)
+			return "", "", bad("%s takes no workflow", r.Operation)
 		}
 	default:
 		if r.Workflow == nil {
-			return "", bad("workflow is required")
+			return "", "", bad("workflow is required")
 		}
 		name, err := checkName(r.Workflow.Name)
 		if err != nil {
-			return "", err
+			return "", "", err
 		}
 		r.Workflow.Name = name
 		r.Workflow.Description = strings.TrimSpace(r.Workflow.Description)
 		if r.Workflow.Version != 0 || r.Workflow.IsDefault || r.Workflow.Deleted {
-			return "", bad("workflow takes only name, description and definition")
+			return "", "", bad("workflow takes only name, description and definition")
 		}
 		if err := r.Workflow.Definition.Validate(); err != nil {
-			return "", bad("%s", err)
+			return "", "", bad("%s", err)
 		}
 	}
-	var id string
-	err := pgx.BeginFunc(ctx, e.p, func(tx pgx.Tx) error {
+	var id, botID string
+	err := func() error { // what follows is one transaction, tx, of the caller's
 		// Use the same lock order as decisions, including replacement withdrawal.
 		if err := lockWorkflowAccount(ctx, tx, account); err != nil {
 			return err
 		}
 		var b, p []byte
-		var botID string
 		var deps []resolvedDep
 		if isBot {
 			botRef := strings.TrimSpace(r.BotID)
@@ -469,8 +551,8 @@ func (e *Engine) Propose(ctx context.Context, account int64, proposer string, r 
 			}
 		}
 		return e.auditProposal(ctx, tx, account, id, "created", filed)
-	})
-	return id, err
+	}()
+	return id, botID, err
 }
 
 // Decide serializes on the proposal and workflow. The before/after comparison includes
@@ -759,13 +841,16 @@ func (e *Engine) DecideWithSecrets(ctx context.Context, account int64, actorUser
 	if err != nil {
 		return err
 	}
+	together, _ := ctx.Value(decidedTogetherKey{}).(bool)
 	// the decision has committed; Zach's answer need not wait for what follows it
 	e.afterCommit(ctx, func(ctx context.Context) {
 		e.sendFailureAlertsBestEffort(ctx)
 		e.sendDependencyAlertsBestEffort(ctx)
 		e.reconcileDependenciesBestEffort(ctx)
 		flushPushes()
-		e.TellAskersBestEffort(ctx)
+		if !together {
+			e.TellAskersBestEffort(ctx)
+		}
 	})
 	return refusal
 }

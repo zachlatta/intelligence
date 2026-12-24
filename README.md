@@ -2814,6 +2814,14 @@ access stay ended. A `bot_unarchive` proposal names an archived bot, by its slug
 bot had it; its card says what comes back and what does not, it goes stale once the bot changed, and
 `"bot": {"slug": "scout-2"}` brings the bot back under another slug when a live bot has its own.
 
+A `bot_update` for several bots names them in `botIds` (1 to 100 ids or slugs) in place of `botId` or
+`botSlug`: the same change with one summary, one proposal for each bot, all of them or none (the refusal
+names the bot it is about). It takes no `baseUpdatedAt` or `replacesId`. The response adds
+`"proposals": [{"bot", "id", "approvalURL"}]`; its own `id` and `approvalURL` are the first one's, whose page shows
+every bot of its group. Bots that the change takes from different values are different groups, so more than
+one card. On a host: `intelligence bot propose update <bot>,<bot>,... --summary <text> [fields]`. The MCP
+`propose_mutation` tool takes `botIds` too; its card in the chat is of the first bot's proposal alone.
+
 The response is `201 {"id", "approvalURL"}`. `POST /api/workflow-proposals/{id}/withdraw` with
 `{"reason":"Why this is no longer needed"}` and the same host's bearer key withdraws a pending
 proposal. The reason is required and remains visible on its review page. Optional `proposedBy`
@@ -3269,7 +3277,8 @@ while primary-bot advice is active, only the primary bot's opinion is shown (nev
 while any suggested edits from another agent's prefill remain usable. Advice is superseded automatically
 when a proposal changes revision or a request is decided; `not_now` advice is also delivered once to the
 asker via `TellAskers` without resuming any waiting goal. `WakePrimaryBotForAdvice` (in `RunStallWatchdog`)
-coalesces newly opened unadvised requests into one quiet wake for the primary bot, retrying up to 3 times
+coalesces newly opened unadvised requests into one quiet wake for the primary bot (a group of equal bot
+changes is one of them: Needs you, below), retrying up to 3 times
 with a 5-minute backoff if a wake ends without advising (and never re-waking after a deliberate withdrawal).
 
 The guide returns Markdown text. The three SQL tools return `columns`, `rows`, `rowCount`, `truncated`, as both JSON text and
@@ -7135,6 +7144,15 @@ SQL) and `ts/bots/mcp_host.ts` (MCP Apps) are its parts that need no React.
   group, the group's row has its words and says which bot they are about (`needs_you.post_request_id`);
   the post in the chat opens that one request on its page. In another app's chat the card's Approve is
   for its one bot, and it says so.
+- **A group is asked, posted and answered once.** The primary bot is asked of a group by one id, with its
+  bots named, and what it says of that id goes for all of them (`workflow_prefill_entries.given_on`), also for
+  one filed later; advice it gives on one bot's change after that is that one's alone, and taking the group's
+  back takes it from all that had it from there. A bot's decision that links to several of a group (whose asker the
+  server verified) is about the group, and while it has one open a second one is that same post, with no new
+  notice (the answer says so). If the one it stands for expires or goes out of date, it is about the next that it links
+  to and that still waits; it closes when the owner decides the one it stands for. Whoever asked hears of what was decided
+  the same way in one message that names each bot and proposal, after the last of a batch, and of `not_now`
+  advice in one too. `bot_update_group_key(<proposal id>)` is the group of a decided one.
 - **Askers hear the decision** (`internal/workflow/askers.go`), so the owner need not write "Done". A
   goal's answer, a run's input and a sign-off always went to the one that asked. When the owner
   decides a proposal or a permission, or another bot or agent decides a proposal with its session or

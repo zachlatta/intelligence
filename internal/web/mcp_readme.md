@@ -75,7 +75,8 @@ queues a workflow (`create`, `update`, `delete`, `run`) or bot (`bot_create`, `b
 `bot_delete`, `bot_unarchive`) proposal and returns its id and approvalURL. Share that
 URL for browser review; opening it alone applies nothing. Workflow updates/deletes require the
 current workflowId and baseVersion. Bot updates/deletes require `botId` or `botSlug` (and accept an
-optional `baseUpdatedAt` RFC 3339 guard against `bots.updated_at`); `bot_update` takes a partial
+optional `baseUpdatedAt` RFC 3339 guard against `bots.updated_at`); an update takes `botIds` instead to
+propose the same change for several bots, all or none; `bot_update` takes a partial
 `bot` patch (including model groups, `preferModel` to run the fixed model first and the group only
 as its backup, runtime, primary, and optional `files` / `deleteFiles`), displays a field-by-field diff, and supports Undo;
 `bot_unarchive` brings an archived bot back, and takes `bot: {"slug": ...}` only when a live bot has

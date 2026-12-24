@@ -53,6 +53,7 @@ type ownerPost struct {
 	Request                                  postRequest // what a decision is about, when that waits by itself
 	Named                                    string      // the request the bot named, not yet looked up (newPostTx)
 	Outcome                                  string      // what became of Request, when that closed the post
+	Again                                    bool        // it was there already, about the same group of bot changes
 }
 
 const postColumns = `id::text, reason, status, title, body, urgency, coalesce(turn_id::text, ''), coalesce(thread_id::text, ''),
@@ -208,6 +209,21 @@ func turnPostTx(ctx context.Context, tx pgx.Tx, b Bot, t Turn, n Notice, now tim
 		p.About = slices.Compact(p.About)
 		if len(p.About) > maxPostAbout || known != len(p.About) {
 			return p, bad("--about names up to %d messages of your own threads", maxPostAbout)
+		}
+	}
+	if p.Reason == ReasonDecision && p.Urgency != UrgencyEmergency {
+		q, err := postRequestTx(ctx, tx, b.Account, p.Named, p.Title+"\n"+p.Body)
+		if err != nil {
+			return p, err
+		}
+		if err := lockBot(ctx, tx, b.ID); err != nil {
+			return p, err
+		}
+		if open, err := openGroupPostTx(ctx, tx, b, q); err != nil {
+			return p, err
+		} else if open != nil {
+			open.Again = true
+			return *open, nil
 		}
 	}
 	return newPostTx(ctx, tx, b, p, "", now)

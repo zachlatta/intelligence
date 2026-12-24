@@ -43,7 +43,8 @@ const requestsSQL = `SELECT x.kind, x.id::text, x.ask, owner_request_outcome(x.k
 			FROM workflow_runs r WHERE r.account_id = $1 AND r.id = ANY($2::uuid[])) x`
 
 // postRequestTx is the request a decision with text is about: named, which must be one that waits for the
-// owner, or, with none named, the one that text links to, if exactly one of those does.
+// owner, or, with none named, the one that text links to, if exactly one of those does. Several of one group of
+// bot changes are one request, and the first of them that text links to stands for it.
 func postRequestTx(ctx context.Context, tx pgx.Tx, account int64, named, text string) (postRequest, error) {
 	var ids []string
 	if named = strings.ToLower(strings.TrimSpace(named)); named != "" {
@@ -78,6 +79,22 @@ func postRequestTx(ctx context.Context, tx pgx.Tx, account int64, named, text st
 	}); err != nil {
 		return postRequest{}, err
 	}
+	if len(open) > 1 {
+		var one bool
+		of := make([]string, 0, len(open))
+		for _, o := range open {
+			of = append(of, o.ID)
+		}
+		// Of an asker that is known only by its post the others would not be: they stay together as they are.
+		if err := tx.QueryRow(ctx, `SELECT count(*) = cardinality($2::uuid[]) AND count(DISTINCT group_key) = 1 AND bool_and(asker_verified)
+			FROM bot_update_proposal_groups WHERE account_id = $1 AND proposal_id = ANY($2::uuid[])`, account, of).Scan(&one); err != nil {
+			return postRequest{}, err
+		}
+		if one {
+			first := slices.IndexFunc(ids, func(id string) bool { return slices.Contains(of, id) })
+			return postRequest{Kind: "proposal", ID: ids[first]}, nil
+		}
+	}
 	switch {
 	case len(open) == 1:
 		return open[0], nil
@@ -88,6 +105,37 @@ func postRequestTx(ctx context.Context, tx pgx.Tx, account int64, named, text st
 	default:
 		return postRequest{}, conflict("%s does not wait for the owner now: it was settled, or is a run that is not at a sign-off", named)
 	}
+}
+
+// openGroupPostTx is b's open decision about the group of bot changes that q is one of, nil when it has none: the
+// owner has it before them already.
+func openGroupPostTx(ctx context.Context, tx pgx.Tx, b Bot, q postRequest) (*ownerPost, error) {
+	if q.Kind != "proposal" {
+		return nil, nil
+	}
+	p, err := scanPost(tx.QueryRow(ctx, `SELECT `+postColumns+` FROM bot_owner_posts
+		WHERE bot_id = $1 AND reason = 'decision' AND status IN ('waiting', 'posted') AND request_kind = 'proposal'
+		  AND request_id IN (SELECT m.proposal_id FROM bot_update_proposal_groups l JOIN bot_update_proposal_groups m ON m.account_id = l.account_id AND m.group_key = l.group_key
+			WHERE l.account_id = $2 AND l.proposal_id = $3::uuid AND l.group_count > 1)
+		ORDER BY status = 'posted' DESC, created_at, id LIMIT 1`, b.ID, b.Account, q.ID))
+	if errors.Is(err, ErrNotFound) {
+		return nil, nil
+	}
+	return &p, err
+}
+
+// moveGroupPostsTx has b's decisions about a proposal that ended without the owner (it expired, or went out of
+// date) be about another that they link to, of the same group of bot changes, if one still waits: they ask about both.
+func moveGroupPostsTx(ctx context.Context, tx pgx.Tx, b Bot) error {
+	_, err := tx.Exec(ctx, `UPDATE bot_owner_posts p SET request_id = n.id
+		FROM bot_owner_posts o
+		CROSS JOIN LATERAL (SELECT m.proposal_id AS id FROM bot_update_proposal_groups m
+			WHERE m.account_id = o.account_id AND m.group_key = bot_update_group_key(o.request_id)
+			  AND position('/workflow-proposals/' || m.proposal_id IN lower(o.title || ' ' || o.body)) > 0
+			ORDER BY m.proposal_id LIMIT 1) n
+		WHERE p.id = o.id AND o.bot_id = $1 AND o.request_kind = 'proposal' AND o.status IN ('waiting', 'posted')
+		  AND owner_request_outcome(o.request_kind, o.request_id, o.request_ask_id) IN ('expired', 'stale')`, b.ID)
+	return err
 }
 
 // settledWords says what became of the request of a post that closed with it (ownerPost.Outcome).
@@ -119,6 +167,9 @@ const settledGoals = `p.reason = 'decision' AND p.request_outcome <> '' AND p.cl
 // settlePostsTx closes b's decisions whose request is settled and which no trigger closed (it expired, or
 // went out of date), and has the goals that waited for one go on.
 func (s *Store) settlePostsTx(ctx context.Context, tx pgx.Tx, account int64, b Bot, now time.Time) error {
+	if err := moveGroupPostsTx(ctx, tx, b); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(ctx, `UPDATE bot_owner_posts p SET status = 'withdrawn', closed_at = now(), request_outcome = owner_request_outcome(p.request_kind, p.request_id, p.request_ask_id)
 		WHERE p.bot_id = $1 AND p.request_id IS NOT NULL AND p.status IN ('waiting', 'posted')
 		  AND owner_request_outcome(p.request_kind, p.request_id, p.request_ask_id) <> ''`, b.ID); err != nil {
