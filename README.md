@@ -7738,7 +7738,9 @@ origin (another site's request is refused with 403), and those with a body must 
 - `GET /pageload.js`: loaded by every page with its stylesheet. On a signed-in page, after its load
   event, it reads the page's navigation timing (`performance.getEntriesByType('navigation')`) and
   posts it once to `POST /api/page-loads` (`fetch` with `keepalive`), with the page's path but not
-  its query.
+  its query. On every page, signed in or not, it then asks again for each style sheet that was lost
+  while the page loaded, as when a phone changes networks: after 0.5, 1 and 2 seconds
+  (`ts/lib/pagestyles.ts`).
 - `POST /api/page-loads` with `{"path": "/workflow-runs/…", "navigationType": "navigate",
   "ttfbMs": 12.5, "domContentLoadedMs": 80, "loadMs": 120, "durationMs": 121}`: stores the page
   load in `page_loads` (204) under the route pattern that serves the path (`/workflow-runs/{id}`),
