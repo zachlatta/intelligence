@@ -176,3 +176,41 @@ func TestRepoIdentityFindsOneRepositoryInEveryForm(t *testing.T) {
 		t.Errorf("checkouts with no origin: %q %q %q (%q)", a, b, c, shown)
 	}
 }
+
+func TestNoticeTextAdvisesTargetedTestsAndNoFullSuite(t *testing.T) {
+	t.Parallel()
+	n := landNotice{
+		runID:   "11111111-1111-4111-8111-111111111111",
+		title:   "Update billing module",
+		base:    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		landed:  "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		files:   3,
+		renamed: []string{"pkg/a.go → pkg/b.go"},
+	}
+	what, text := noticeText(n, "example.com/acme/app")
+	if what != "Another run landed on this repository's main" {
+		t.Fatalf("what = %q", what)
+	}
+	for _, want := range []string{
+		"paseo send",
+		"git fetch origin",
+		"git diff --stat " + n.base + " " + n.landed,
+		"targeted tests",
+		"git rebase origin/main",
+		"waste work",
+		"Do not run the full test suite on a sibling landing",
+		"when the run is next to land",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("noticeText missing %q:\n%s", want, text)
+		}
+	}
+	for _, unwanted := range []string{
+		"re-runs its tests and commits",
+		"it rebases now",
+	} {
+		if strings.Contains(text, unwanted) {
+			t.Errorf("noticeText still contains old wording %q:\n%s", unwanted, text)
+		}
+	}
+}

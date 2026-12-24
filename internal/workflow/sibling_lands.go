@@ -381,9 +381,10 @@ func noticeText(n landNotice, shown string) (what, text string) {
 		}
 	}
 	text = fmt.Sprintf("Run %s (“%s”) %s %s on %s: %s; %s.\n\n"+
-		"If a builder of this run is working now, pass this on to it (paseo send <its id> \"<this message>\"). It fetches (git fetch origin) and reads what landed "+
-		"(git diff --stat %s %s). If that touches files it changes, or renames or moves paths, it rebases now (git rebase origin/main), resolves, re-runs its tests and commits, "+
-		"rather than building on the old tree until a gate finds a stale base. If nothing it works on changed, it carries on. "+
+		"If a builder of this run is working now, pass this on to it (paseo send <its id> \"<this message>\"). "+
+		"It fetches (git fetch origin) and reads what landed (git diff --stat %s %s), then carries on with targeted tests. "+
+		"Rebase early (git rebase origin/main) only if building on the old tree would waste work. "+
+		"Do not run the full test suite on a sibling landing: the full suite runs once, on the commit to be pushed, when the run is next to land. "+
 		"A run at a gate or later needs nothing now: the gates check the base before any full test run (intelligence workflow base-check).",
 		n.runID, oneLine(n.title), kind, at, shown, changed, moved, n.base, n.landed)
 	return what, text
