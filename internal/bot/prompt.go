@@ -484,11 +484,11 @@ approved (yours alone, across turns); never ask for create.
 		if !bt.LegacyPrompt && hasOwnerMessage(in.Messages) {
 			t.WriteString(ackPrompt)
 		}
-		if bt.LegacyPrompt {
-			t.WriteString("\nAnswer them. Your final answer is posted to the thread as your reply.\n")
-		} else {
-			t.WriteString("\nAnswer them. Your final answer is posted to the thread as your reply. It is posted after a `bot reply` too, so if the whole answer is already sent, answer exactly " + NoReply + ".\n")
+		t.WriteString("\nAnswer them. Your final answer is posted to the thread as your reply.")
+		if !bt.LegacyPrompt {
+			t.WriteString(" It is posted after a `bot reply` too, so if the whole answer is already sent, answer exactly " + NoReply + ".")
 		}
+		t.WriteString("\n")
 	default:
 		t.WriteString("\nThis is a heartbeat: check on your work. If there is nothing to tell the owner, answer exactly " + HeartbeatOK + ".\n")
 	}
